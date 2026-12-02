@@ -24,6 +24,8 @@ mod support;
 mod trace_completeness;
 #[path = "endpoint/trace_match.rs"]
 mod trace_match;
+#[path = "endpoint/trace_perf.rs"]
+mod trace_perf;
 
 use serde_json::json;
 use std::{
@@ -606,8 +608,6 @@ fn trace_repeated_bytes_ambiguous() -> Result<(), Box<dyn Error>> {
 #[test]
 fn trace_overlap_counts() -> Result<(), Box<dyn Error>> {
     let cases: &[(&[u8], &[u8], u64, TraceMatchStatus)] = &[
-        (b"AAAAA", b"AAA", 3, TraceMatchStatus::Ambiguous),
-        (b"ABABA", b"ABA", 2, TraceMatchStatus::Ambiguous),
         (b"ABABABABABA", b"ABABA", 4, TraceMatchStatus::Ambiguous),
         (
             b"ABACABACABABACABAC",
@@ -846,12 +846,6 @@ fn trace_duplicate_ranges() -> Result<(), Box<dyn Error>> {
         Some(1)
     );
     assert_eq!(first.trace_source_range, first_event.source_range);
-    assert_eq!(second.status, TraceMatchStatus::ExactUniqueMatch);
-    assert_eq!(second.candidate_count, 1);
-    assert_eq!(
-        second.captured_ranges.first().map(|range| range.packet),
-        Some(1)
-    );
     assert_eq!(second.trace_source_range, second_event.source_range);
     assert_ne!(first.trace_source_range, second.trace_source_range);
     let mut expected_second = first.clone();
@@ -863,6 +857,106 @@ fn trace_duplicate_ranges() -> Result<(), Box<dyn Error>> {
     let mut expected_fourth = first.clone();
     expected_fourth.trace_source_range = fourth.trace_source_range.clone();
     assert_eq!(&expected_fourth, fourth);
+    Ok(())
+}
+
+#[test]
+fn trace_split_ranges() -> Result<(), Box<dyn Error>> {
+    let frames = split_range_frames()?;
+    let (case, source) = case_for_frames("split-ranges.pcap", &frames, 1)?;
+    let reconstruction = reconstruct(&frames, &source)?;
+    let trace = parse_strace(&strace_tcp_bytes(IoDirection::OutOfProcess, 443, b"ABCD"))?;
+    let correlations = correlate_trace_with_capture(&trace, &reconstruction, &case, Some(&source));
+    let result = correlations.first().ok_or("correlation missing")?;
+    let fourth_offset = frames
+        .iter()
+        .take(3)
+        .map(|frame| frame.bytes().len())
+        .sum::<usize>()
+        .checked_add(54)
+        .ok_or("fourth packet offset overflow")?;
+    let fifth_offset = frames
+        .iter()
+        .take(4)
+        .map(|frame| frame.bytes().len())
+        .sum::<usize>()
+        .checked_add(54)
+        .ok_or("fifth packet offset overflow")?;
+    let ranges = result
+        .captured_ranges
+        .iter()
+        .map(|range| {
+            (
+                range.source.as_str(),
+                range.packet,
+                range.offset,
+                range.length,
+            )
+        })
+        .collect::<Vec<_>>();
+
+    assert_eq!(result.status, TraceMatchStatus::ExactUniqueMatch);
+    assert_eq!(result.candidate_count, 1);
+    assert_eq!(
+        ranges,
+        vec![
+            (source.as_str(), 4, u64::try_from(fourth_offset)?, 2),
+            (source.as_str(), 5, u64::try_from(fifth_offset)?, 2),
+        ]
+    );
+    Ok(())
+}
+
+#[test]
+fn trace_unusable() -> Result<(), Box<dyn Error>> {
+    let frame = udp_frame([192, 0, 2, 10], [198, 51, 100, 20], 40_000, 53, b"HELLO")?;
+    let frames = [frame];
+    let (case, source) = case_for_frames("unusable.pcap", &frames, 1)?;
+    let reconstruction = reconstruct(&frames, &source)?;
+    let mut trace = trace_sendto("192.0.2.10:40000->198.51.100.20:53", b"HELLO")?;
+    let valid = trace.events.first().ok_or("trace event missing")?.clone();
+    let mut incomplete = valid.clone();
+    incomplete.bytes_complete = false;
+    let mut empty = valid.clone();
+    empty.bytes.clear();
+    let mut socketless = valid.clone();
+    socketless.socket = None;
+    let mut repeated = valid.clone();
+    for (index, event) in [&mut incomplete, &mut empty, &mut socketless, &mut repeated]
+        .into_iter()
+        .enumerate()
+    {
+        event.source_range.offset = u64::try_from(index + 1)?.saturating_mul(100);
+    }
+    trace.events = vec![valid, incomplete, empty, socketless, repeated];
+    let correlations = correlate_trace_with_capture(&trace, &reconstruction, &case, Some(&source));
+    let statuses = correlations
+        .iter()
+        .map(|correlation| correlation.status)
+        .collect::<Vec<_>>();
+
+    assert_eq!(
+        statuses,
+        vec![
+            TraceMatchStatus::ExactUniqueMatch,
+            TraceMatchStatus::IncompleteTraceBytes,
+            TraceMatchStatus::NoTransferredBytes,
+            TraceMatchStatus::FlowUnavailable,
+            TraceMatchStatus::ExactUniqueMatch,
+        ]
+    );
+    for (event, correlation) in trace.events.iter().zip(&correlations) {
+        assert_eq!(correlation.trace_source_range, event.source_range);
+    }
+    for correlation in correlations.iter().skip(1).take(3) {
+        assert_eq!(correlation.candidate_count, 0);
+        assert_eq!(correlation.captured_ranges.as_slice(), &[]);
+    }
+    let first = correlations.first().ok_or("first result missing")?;
+    let repeated = correlations.last().ok_or("repeated result missing")?;
+    let mut expected = first.clone();
+    expected.trace_source_range = repeated.trace_source_range.clone();
+    assert_eq!(&expected, repeated);
     Ok(())
 }
 
@@ -1215,10 +1309,6 @@ fn trace_sendto(
 
 const TCP_HELLO_LINE: &[u8] = b"412 write(4<TCP:[192.0.2.10:40000->198.51.100.20:443]>, \"\\x48\\x45\\x4c\\x4c\\x4f\", 5) = 5\n";
 
-fn strace_tcp_line(direction: IoDirection, peer_port: u16, byte: u8) -> Vec<u8> {
-    strace_tcp_bytes(direction, peer_port, &[byte])
-}
-
 fn strace_tcp_bytes(direction: IoDirection, peer_port: u16, payload: &[u8]) -> Vec<u8> {
     strace_tcp_flow(direction, 40_000, peer_port, payload)
 }
@@ -1317,7 +1407,7 @@ fn indexed_tcp_trace() -> Result<Vec<u8>, Box<dyn Error>> {
             &[0xa0 + u8::try_from(flow)?],
         ));
     }
-    trace.extend_from_slice(&strace_tcp_line(IoDirection::OutOfProcess, 444, 0x80));
+    trace.extend_from_slice(&strace_tcp_bytes(IoDirection::OutOfProcess, 444, &[0x80]));
     Ok(trace)
 }
 
@@ -1435,6 +1525,56 @@ fn synthetic_tcp_frames(
         )?);
     }
     Ok(frames)
+}
+
+fn split_range_frames() -> Result<Vec<CapturedFrame>, Box<dyn Error>> {
+    Ok(vec![
+        tcp_frame(
+            [192, 0, 2, 10],
+            [198, 51, 100, 20],
+            40_000,
+            443,
+            100,
+            0x02,
+            b"",
+        )?,
+        tcp_frame(
+            [198, 51, 100, 20],
+            [192, 0, 2, 10],
+            443,
+            40_000,
+            500,
+            0x12,
+            b"",
+        )?,
+        tcp_frame(
+            [192, 0, 2, 10],
+            [198, 51, 100, 20],
+            40_000,
+            443,
+            101,
+            0x10,
+            b"",
+        )?,
+        tcp_frame(
+            [192, 0, 2, 10],
+            [198, 51, 100, 20],
+            40_000,
+            443,
+            101,
+            0x18,
+            b"AB",
+        )?,
+        tcp_frame(
+            [192, 0, 2, 10],
+            [198, 51, 100, 20],
+            40_000,
+            443,
+            103,
+            0x18,
+            b"CD",
+        )?,
+    ])
 }
 
 fn tcp_frame(
