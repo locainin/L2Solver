@@ -5,12 +5,14 @@ use super::{CdpError, CdpField, CdpFrame, CdpLimits, MAX_CDP_BYTES};
 const HEADER_BYTES: usize = 4;
 const DEVICE_ID: u16 = 1;
 const PORT_ID: u16 = 3;
+const CAPABILITIES: u16 = 4;
 
 /// Decode one CDP packet beginning at its version byte
 ///
 /// The caller removes Ethernet and LLC/SNAP framing first. Unknown TLVs stay
 /// opaque, while device and port IDs must each appear exactly once and be
-/// nonempty. The caller chooses the identity size and TLV count limits
+/// nonempty. Capabilities are retained only when exactly one four-byte TLV is present
+/// The caller chooses the identity size and TLV count limits
 ///
 /// # Errors
 /// Returns a framing, checksum, supported-version, identity, or limit error
@@ -33,22 +35,25 @@ pub fn decode_cdp(input: &[u8], limits: CdpLimits) -> Result<CdpFrame<'_>, CdpEr
     if !checksum_valid(input) {
         return Err(CdpError::InvalidChecksum);
     }
-    let (device, port, tlv_count) = decode_identities(remaining, limits)?;
+    let (device, port, capabilities_raw, tlv_count) = decode_fields(remaining, limits)?;
     Ok(CdpFrame {
         version,
         hold_seconds,
         device,
         port,
+        capabilities_raw,
         tlv_count,
     })
 }
 
-fn decode_identities(
+fn decode_fields(
     mut remaining: &[u8],
     limits: CdpLimits,
-) -> Result<(CdpField<'_>, CdpField<'_>, usize), CdpError> {
+) -> Result<(CdpField<'_>, CdpField<'_>, Option<u32>, usize), CdpError> {
     let mut device = None;
     let mut port = None;
+    // The outer option tracks whether a capabilities TLV was already seen
+    let mut capabilities = None;
     let mut count = 0;
     let mut offset = HEADER_BYTES;
     while !remaining.is_empty() {
@@ -59,6 +64,12 @@ fn decode_identities(
         }
         let (kind, field, next) = decode_tlv(remaining, offset)?;
         record_identity(kind, field, limits, &mut device, &mut port)?;
+        if kind == CAPABILITIES {
+            capabilities = Some(match capabilities {
+                None => field.value.try_into().ok().map(u32::from_be_bytes),
+                Some(_) => None,
+            });
+        }
         offset += remaining.len() - next.len();
         remaining = next;
         count += 1;
@@ -66,6 +77,7 @@ fn decode_identities(
     Ok((
         device.ok_or(CdpError::MissingIdentity { kind: DEVICE_ID })?,
         port.ok_or(CdpError::MissingIdentity { kind: PORT_ID })?,
+        capabilities.flatten(),
         count,
     ))
 }
