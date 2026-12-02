@@ -27,7 +27,7 @@ fn limits() -> ResourceLimits {
         child_memory_bytes: nz(4_000),
         child_swap_bytes: 0,
         child_tasks: nz(16),
-        timeout: Duration::from_secs(120),
+        timeout: Duration::from_mins(2),
         tmpfs_bytes: nz(500),
         shm_bytes: nz(500),
     }
