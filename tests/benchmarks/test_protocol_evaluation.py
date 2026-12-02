@@ -19,7 +19,9 @@ def _write_capture(root, name, payload):
     }
 
 
-def _case(root, case_id, split, family_id, group_id, payload=b"capture"):
+def _case(root, case_id, split, family_id, group_id, payload=None):
+    if payload is None:
+        payload = f"capture-{case_id}".encode()
     return {
         "case_id": case_id,
         **_write_capture(root, f"{case_id}.pcap", payload),
@@ -59,13 +61,66 @@ def test_blind_manifest_loads_hash_checked_cases_without_oracle_fields(tmp_path)
     assert len(manifest.cases) == 1
     case = manifest.cases[0]
     assert case.case_id == "heldout-b"
-    assert case.capture.read_bytes() == b"capture"
-    assert case.capture_sha256 == hashlib.sha256(b"capture").hexdigest()
+    assert case.capture.read_bytes() == b"capture-heldout-b"
+    assert case.capture_sha256 == hashlib.sha256(b"capture-heldout-b").hexdigest()
     assert case.message_count == 1
     assert not hasattr(case, "expected_output")
     assert not hasattr(case, "grammar_family_id")
     assert not hasattr(case, "capture_group_id")
     assert not hasattr(manifest, "oracle")
+
+
+@pytest.mark.parametrize(
+    ("first_split", "second_split"),
+    [
+        ("development", "validation"),
+        ("development", "heldout"),
+        ("development", "negative"),
+        ("validation", "heldout"),
+        ("validation", "negative"),
+        ("heldout", "negative"),
+    ],
+)
+def test_cross_split_capture_rejected(
+    tmp_path, first_split, second_split
+):
+    cases = [
+        _case(
+            tmp_path, "first", first_split,
+            None if first_split == "negative" else "family-a", "group-a", b"same capture",
+        ),
+        _case(
+            tmp_path, "second", second_split,
+            None if second_split == "negative" else "family-b", "group-b", b"same capture",
+        ),
+    ]
+    path = _manifest(tmp_path, cases)
+
+    # Duplicate content must be rejected even when only one split is requested
+    with pytest.raises(ValueError, match="capture.*crosses splits"):
+        load_blind_manifest(path, split=first_split)
+
+
+def test_same_split_capture_duplicates_allowed(tmp_path):
+    cases = [
+        _case(tmp_path, "first", "development", "family-a", "group-a", b"same capture"),
+        _case(tmp_path, "second", "development", "family-a", "group-a", b"same capture"),
+    ]
+
+    assert len(load_blind_manifest(_manifest(tmp_path, cases)).cases) == 2
+
+
+def test_capture_hash_checked_before_duplicates(tmp_path):
+    first = _case(
+        tmp_path, "first", "development", "family-a", "group-a", b"first capture"
+    )
+    second = _case(
+        tmp_path, "second", "heldout", "family-b", "group-b", b"other capture"
+    )
+    second["capture_sha256"] = first["capture_sha256"]
+
+    with pytest.raises(ValueError, match="capture hash mismatch"):
+        load_blind_manifest(_manifest(tmp_path, [first, second]))
 
 
 @pytest.mark.parametrize(
@@ -134,7 +189,7 @@ def test_blind_manifest_rejects_duplicate_case_ids_and_unknown_fields(tmp_path):
 
 def test_blind_manifest_rejects_capture_digest_mismatch(tmp_path):
     case = _case(tmp_path, "sample", "development", "family-a", "group-a")
-    (tmp_path / case["capture_file"]).write_bytes(b"changed")
+    (tmp_path / case["capture_file"]).write_bytes(b"x" * case["capture_bytes"])
     _manifest(tmp_path, [case])
 
     with pytest.raises(ValueError, match="capture hash"):
@@ -145,7 +200,7 @@ def test_blind_manifest_verifies_captures_outside_the_selected_split(tmp_path):
     development = _case(tmp_path, "development", "development", "family-a", "group-a")
     heldout = _case(tmp_path, "heldout", "heldout", "family-b", "group-b")
     manifest_path = _manifest(tmp_path, [development, heldout])
-    (tmp_path / development["capture_file"]).write_bytes(b"changed")
+    (tmp_path / development["capture_file"]).write_bytes(b"x" * development["capture_bytes"])
 
     with pytest.raises(ValueError, match="capture hash"):
         load_blind_manifest(manifest_path, split="heldout")

@@ -61,7 +61,7 @@ fn malformed_management_keeps_identity() -> Result<(), Box<dyn std::error::Error
 }
 
 #[test]
-fn management_correlates_station_and_bssid() -> Result<(), Box<dyn std::error::Error>> {
+fn association_request_unassociated() -> Result<(), Box<dyn std::error::Error>> {
     let frame = association();
     let mut survey = Survey::new(SurveyLimits::default())?;
 
@@ -73,12 +73,7 @@ fn management_correlates_station_and_bssid() -> Result<(), Box<dyn std::error::E
     );
     let station = survey.stations().next().ok_or("missing station")?;
     assert_eq!(station.address().octets(), STATION);
-    assert_eq!(
-        station
-            .associated_bssid()
-            .map(wifi_core::MacAddress::octets),
-        Some(AP)
-    );
+    assert_eq!(station.associated_bssid(), None);
     Ok(())
 }
 

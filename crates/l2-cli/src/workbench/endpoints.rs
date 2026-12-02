@@ -191,8 +191,14 @@ fn read_trace_capture(
     let collection_summary = capture.collection_summary();
     let digest = format!("{:x}", hash.finalize());
     let source_sha256 = format!("sha256:{digest}");
-    let (case, mut reconstruction) =
-        build_trace_case(path, &digest, &source_sha256, source_length, &records)?;
+    let (case, mut reconstruction) = build_trace_case(
+        path,
+        &digest,
+        &source_sha256,
+        source_length,
+        frames_seen,
+        &records,
+    )?;
     let retained_records = u64::try_from(records.len())?;
     let input_complete = frames_seen == retained_records
         && truncated_frames == 0
@@ -219,6 +225,7 @@ fn build_trace_case(
     digest: &str,
     source_sha256: &str,
     source_length: u64,
+    source_records: u64,
     records: &[Record],
 ) -> Result<(Case, ReconstructionReport), Box<dyn Error>> {
     let mut case = Case::new();
@@ -236,7 +243,7 @@ fn build_trace_case(
         }
         add_packet_range(&mut case, source_sha256, record)?;
     }
-    let report = reconstructor.finish()?;
+    let report = reconstructor.finish_for_source(source_sha256, source_records)?;
     Ok((case, report))
 }
 

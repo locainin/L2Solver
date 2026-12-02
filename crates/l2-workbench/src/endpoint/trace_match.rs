@@ -3,7 +3,7 @@ use super::strace::{
 };
 use crate::{
     evidence::{Case, Node, SourceRange},
-    reconstruction::{Origin, ReconstructionReport, Stream, UdpMessage},
+    reconstruction::{HandshakeStatus, Origin, ReconstructionReport, Stream, UdpMessage},
 };
 use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, hash_map::Entry};
@@ -63,7 +63,8 @@ pub struct TraceCorrelation {
 /// Correlate complete strace I/O bytes with retained reconstructed flows
 ///
 /// Only exact address, direction, and byte matches can produce a unique result
-/// `capture_scope` identifies the source used for reconstruction when packet numbers overlap
+/// `capture_scope` may select the bound source explicitly when packet numbers overlap
+/// Incomplete collection or unresolved reconstruction cannot establish uniqueness or absence
 ///
 #[must_use]
 pub fn correlate_trace_with_capture(
@@ -72,18 +73,52 @@ pub fn correlate_trace_with_capture(
     case: &Case,
     capture_scope: Option<&str>,
 ) -> Vec<TraceCorrelation> {
-    let packet_ranges = packet_source_map(case, capture_scope);
+    let effective_scope = capture_scope.or(reconstruction.source_id.as_deref());
+    let case_has_source =
+        effective_scope.is_some_and(|scope| case.sources().iter().any(|source| source.id == scope));
+    let source_matches = case_has_source && reconstruction.source_id.as_deref() == effective_scope;
+    let packet_ranges = match (source_matches, effective_scope) {
+        (true, Some(scope)) => packet_source_map(case, scope),
+        _ => HashMap::new(),
+    };
+    let capture_complete = case.collection_complete()
+        && source_matches
+        && packet_map_covers_reconstruction(&packet_ranges, reconstruction)
+        && !reconstruction.has_unresolved_evidence();
     trace
         .events
         .iter()
-        .map(|event| correlate_event(event, reconstruction, &packet_ranges))
+        .map(|event| {
+            correlate_event(
+                event,
+                reconstruction,
+                &packet_ranges,
+                source_matches,
+                capture_complete,
+            )
+        })
         .collect()
+}
+
+fn packet_map_covers_reconstruction(
+    packet_ranges: &HashMap<u32, PacketSource>,
+    reconstruction: &ReconstructionReport,
+) -> bool {
+    let Some(last_record) = u32::try_from(reconstruction.frames).ok() else {
+        return false;
+    };
+    usize::try_from(reconstruction.frames).ok() == Some(packet_ranges.len())
+        && packet_ranges
+            .keys()
+            .all(|packet| (1..=last_record).contains(packet))
 }
 
 fn correlate_event(
     event: &TraceIoEvent,
     reconstruction: &ReconstructionReport,
     packet_ranges: &HashMap<u32, PacketSource>,
+    source_matches: bool,
+    capture_complete: bool,
 ) -> TraceCorrelation {
     let mut result = empty_correlation(event);
     if !event.bytes_complete {
@@ -107,6 +142,14 @@ fn correlate_event(
         );
         return result;
     };
+    if !source_matches {
+        result.status = TraceMatchStatus::CaptureProvenanceUnavailable;
+        set_explanation(
+            &mut result,
+            "The requested capture source is not bound to both the reconstruction and case",
+        );
+        return result;
+    }
     let mut candidates = CandidateAccumulator::default();
     match socket.transport {
         TraceTransport::Tcp => {
@@ -129,7 +172,7 @@ fn correlate_event(
         }
     }
     result.candidate_count = candidates.candidate_count;
-    finalize_correlation(&mut result, candidates, reconstruction.complete);
+    finalize_correlation(&mut result, candidates, capture_complete);
     result
 }
 
@@ -149,7 +192,6 @@ fn empty_correlation(event: &TraceIoEvent) -> TraceCorrelation {
 
 struct Candidate {
     ranges: Vec<TracePacketRange>,
-    ambiguous: bool,
     provenance_complete: bool,
 }
 
@@ -174,7 +216,9 @@ fn scan_tcp(
                 continue;
             }
             candidates.flow_found = true;
-            let is_ambiguous = session.generation_ambiguous || stream.sequence_ambiguous;
+            let is_ambiguous = session.generation_ambiguous
+                || session.handshake.status == HandshakeStatus::Ambiguous
+                || stream.sequence_ambiguous;
             for run in stream.runs() {
                 for (relative, _) in run
                     .bytes
@@ -190,8 +234,12 @@ fn scan_tcp(
                         candidates.ambiguous_candidate = true;
                         continue;
                     };
-                    let candidate = tcp_candidate(stream, start, end, packet_ranges, is_ambiguous);
-                    record_candidate(candidate, candidates);
+                    if is_ambiguous || candidates.candidate_count != 0 {
+                        record_match(None, candidates);
+                    } else {
+                        let candidate = tcp_candidate(stream, start, end, packet_ranges);
+                        record_match(Some(candidate), candidates);
+                    }
                 }
             }
         }
@@ -215,7 +263,6 @@ fn tcp_candidate(
     start: usize,
     end: usize,
     packet_ranges: &HashMap<u32, PacketSource>,
-    ambiguous: bool,
 ) -> Candidate {
     let mut ranges = Vec::new();
     let mut covered = Vec::new();
@@ -225,7 +272,6 @@ fn tcp_candidate(
     let provenance_complete = covers_interval(&covered, start, end);
     Candidate {
         ranges,
-        ambiguous,
         provenance_complete,
     }
 }
@@ -291,8 +337,12 @@ fn scan_udp(
             .enumerate()
             .filter(|(_, window)| *window == event.bytes.as_slice())
         {
-            let candidate = udp_candidate(message, start, event.bytes.len(), packet_ranges);
-            record_candidate(candidate, candidates);
+            if message.fragment_candidate.is_some() || candidates.candidate_count != 0 {
+                record_match(None, candidates);
+            } else {
+                let candidate = udp_candidate(message, start, event.bytes.len(), packet_ranges);
+                record_match(Some(candidate), candidates);
+            }
         }
     }
 }
@@ -327,16 +377,14 @@ fn udp_candidate(
     Candidate {
         provenance_complete: covers_interval(&covered, start, end),
         ranges,
-        ambiguous: message.fragment_candidate.is_some(),
     }
 }
 
-fn record_candidate(candidate: Candidate, candidates: &mut CandidateAccumulator) {
+fn record_match(candidate: Option<Candidate>, candidates: &mut CandidateAccumulator) {
     candidates.candidate_count = candidates.candidate_count.saturating_add(1);
-    if candidate.ambiguous || candidates.unique_candidate.is_some() {
-        candidates.ambiguous_candidate = true;
-    } else {
-        candidates.unique_candidate = Some(candidate);
+    match candidate {
+        Some(candidate) => candidates.unique_candidate = Some(candidate),
+        None => candidates.ambiguous_candidate = true,
     }
 }
 
@@ -345,12 +393,7 @@ fn finalize_correlation(
     candidates: CandidateAccumulator,
     capture_complete: bool,
 ) {
-    if candidates.ambiguous_candidate
-        || candidates
-            .unique_candidate
-            .as_ref()
-            .is_some_and(|value| value.ambiguous)
-    {
+    if candidates.ambiguous_candidate {
         result.status = TraceMatchStatus::Ambiguous;
         set_explanation(
             result,
@@ -359,17 +402,17 @@ fn finalize_correlation(
         return;
     }
     let Some(candidate) = candidates.unique_candidate else {
-        result.status = if candidates.flow_found {
-            TraceMatchStatus::BytesNotObserved
-        } else if !capture_complete {
+        result.status = if !capture_complete {
             TraceMatchStatus::CaptureIncomplete
+        } else if candidates.flow_found {
+            TraceMatchStatus::BytesNotObserved
         } else {
             TraceMatchStatus::NoMatchingFlow
         };
-        let explanation = if candidates.flow_found {
+        let explanation = if !capture_complete {
+            "The capture is incomplete, so missing matches remain unresolved"
+        } else if candidates.flow_found {
             "A flow matched the endpoint tuple, but the complete trace bytes were not observed in it"
-        } else if !capture_complete {
-            "The capture is incomplete, so the absence of a matching flow is unresolved"
         } else {
             "No reconstructed flow matched the observed address, port, protocol, and direction"
         };
@@ -432,14 +475,14 @@ impl PacketSource {
     }
 }
 
-fn packet_source_map(case: &Case, capture_scope: Option<&str>) -> HashMap<u32, PacketSource> {
+fn packet_source_map(case: &Case, capture_scope: &str) -> HashMap<u32, PacketSource> {
     let mut candidates = HashMap::new();
     for node in case.nodes().iter().filter(|node| node.kind == "packet") {
         for range in &node.ranges {
             let Some((packet, source)) = packet_source(node, range) else {
                 continue;
             };
-            if capture_scope.is_none_or(|scope| scope == source.source.as_str()) {
+            if capture_scope == source.source {
                 retain_packet_source(&mut candidates, packet, source);
             }
         }

@@ -3,18 +3,20 @@ mod ipv4;
 #[path = "../reconstruction/tcp.rs"]
 mod tcp;
 
+use l2_capture::CapturedFrame;
 use l2_workbench::{
     protocol::{
-        self, BoundaryStatus, ByteRange, FramingKind, FramingValidationBasis, ProtocolLimits,
-        ReconstructedFramingInputOmissionReason, ReconstructedFramingRun,
+        self, BoundaryStatus, ByteRange, FramingKind, FramingValidationBasis, ProtocolError,
+        ProtocolLimits, ReconstructedFramingInputOmissionReason, ReconstructedFramingRun,
     },
-    reconstruction::{ReconstructionReport, Reconstructor},
+    reconstruction::{Limits, ReconstructionReport, Reconstructor},
 };
 use std::error::Error;
 
+const SOURCE_ID: &str = "sha256:0000000000000000000000000000000000000000000000000000000000000000";
+
 #[test]
-fn reconstructed_delimiter_and_length_prefix_candidates_use_session_holdout()
--> Result<(), Box<dyn Error>> {
+fn reconstructed_framing_uses_holdout() -> Result<(), Box<dyn Error>> {
     let delimiter_capture = reconstruction(&[b"one\ntwo\n", b"red\nfox\n"])?;
     let delimiter_report = protocol::discover_reconstructed_framing_with_limits(
         "sha256:source",
@@ -84,7 +86,7 @@ fn reconstructed_delimiter_and_length_prefix_candidates_use_session_holdout()
 }
 
 #[test]
-fn unstructured_fixed_size_false_positives_remain_discovery_only() -> Result<(), Box<dyn Error>> {
+fn fixed_size_false_positive_is_discovery_only() -> Result<(), Box<dyn Error>> {
     let unstructured = [
         0x02, 0xd7, 0x31, 0x95, 0xa8, 0x4c, 0xef, 0x60, 0xbb, 0x13, 0x72, 0x0e, 0xdc, 0x49, 0x86,
         0xf1,
@@ -126,7 +128,7 @@ fn unstructured_fixed_size_false_positives_remain_discovery_only() -> Result<(),
 }
 
 #[test]
-fn reconstructed_gap_facts_and_frame_origins_remain_exact() -> Result<(), Box<dyn Error>> {
+fn gap_facts_and_origins_are_exact() -> Result<(), Box<dyn Error>> {
     let mut reconstructor = Reconstructor::new();
     reconstructor.observe_selected(1, &tcp::tcp_ports(false, (40_000, 9_000), 100, 0x02, b"")?)?;
     reconstructor.observe_selected(
@@ -219,7 +221,7 @@ fn assert_mapped_origin_offsets(run: &ReconstructedFramingRun<'_>) -> Result<(),
 }
 
 #[test]
-fn candidate_and_input_budget_omissions_are_explicit() -> Result<(), Box<dyn Error>> {
+fn budget_omissions_are_explicit() -> Result<(), Box<dyn Error>> {
     let reconstruction = reconstruction(&[b"one\ntwo\n", b"red\nfox\n"])?;
     let limits = ProtocolLimits {
         max_samples: 1,
@@ -291,6 +293,279 @@ fn reconstructed_run_order_is_deterministic() -> Result<(), Box<dyn Error>> {
         second_bootstrap.holdout_samples
     );
     Ok(())
+}
+
+#[test]
+fn complete_consecutive_records() -> Result<(), Box<dyn Error>> {
+    let reconstruction = consecutive_reconstruction(&complete_frames()?)?;
+    let report = protocol::discover_reconstructed_framing_with_limits(
+        SOURCE_ID,
+        &reconstruction,
+        ProtocolLimits::default(),
+    )?;
+    assert!(!report.is_partial());
+    Ok(())
+}
+
+#[test]
+fn partial_unbound_records() -> Result<(), Box<dyn Error>> {
+    let reconstruction = consecutive_reconstructor(&complete_frames()?)?.finish()?;
+    assert!(reconstruction.complete);
+    assert!(reconstruction.source_records.is_none());
+    let source = "unbound-source";
+    let report = protocol::discover_reconstructed_framing_with_limits(
+        source,
+        &reconstruction,
+        ProtocolLimits::default(),
+    )?;
+    assert!(report.is_partial());
+    assert!(!report.streams.is_empty());
+    assert!(
+        report
+            .streams
+            .iter()
+            .all(|stream| stream.context.source == source)
+    );
+    Ok(())
+}
+
+#[test]
+fn mismatched_source_rejected() -> Result<(), Box<dyn Error>> {
+    let reconstruction = consecutive_reconstruction(&complete_frames()?)?;
+    let other_source = "sha256:1111111111111111111111111111111111111111111111111111111111111111";
+    let result = protocol::discover_reconstructed_framing_with_limits(
+        other_source,
+        &reconstruction,
+        ProtocolLimits::default(),
+    );
+    assert!(matches!(result, Err(ProtocolError::InvalidSourceIdentity)));
+    Ok(())
+}
+
+#[test]
+fn partial_unprocessed_suffix() -> Result<(), Box<dyn Error>> {
+    let frames = complete_frames()?;
+    let reconstruction = consecutive_reconstructor(&frames)?.finish_for_source(SOURCE_ID, 5)?;
+    assert!(reconstruction.complete);
+    assert_eq!(reconstruction.frames, 4);
+    assert_eq!(reconstruction.source_records, Some(5));
+    assert_partial(&reconstruction)
+}
+
+#[test]
+fn partial_consecutive_suffix() -> Result<(), Box<dyn Error>> {
+    let frames = complete_frames()?;
+    let mut reconstructor = Reconstructor::with_limits_at(Limits::default(), 2)?;
+    for (index, frame) in frames.iter().enumerate() {
+        reconstructor.observe(u32::try_from(index + 2)?, frame)?;
+    }
+    let reconstruction = reconstructor.finish_for_source(SOURCE_ID, 5)?;
+    assert!(reconstruction.complete);
+    assert_partial(&reconstruction)
+}
+
+#[test]
+fn complete_non_transport_frame() -> Result<(), Box<dyn Error>> {
+    let mut frames = complete_frames()?;
+    frames.push(ipv4::ipv4(0, 1, false, &[8, 0, 0, 0])?);
+    let reconstruction = consecutive_reconstruction(&frames)?;
+    assert!(reconstruction.complete);
+    assert_eq!(reconstruction.unsupported_frames, 0);
+    let report = protocol::discover_reconstructed_framing_with_limits(
+        SOURCE_ID,
+        &reconstruction,
+        ProtocolLimits::default(),
+    )?;
+    assert!(!report.is_partial());
+    Ok(())
+}
+
+#[test]
+fn partial_opaque_tunnel() -> Result<(), Box<dyn Error>> {
+    let mut frames = complete_frames()?;
+    frames.push(ipv4::ipv4(0, 4, false, &[0x45, 0, 0, 20])?);
+    let reconstruction = consecutive_reconstruction(&frames)?;
+    assert!(reconstruction.complete);
+    assert_eq!(reconstruction.unsupported_frames, 1);
+    assert_partial(&reconstruction)
+}
+
+#[test]
+fn partial_ambiguous_fragment_identity() -> Result<(), Box<dyn Error>> {
+    let mut frames = complete_frames()?;
+    frames.push(ipv4::ipv4(
+        0x2000,
+        17,
+        false,
+        &[0x9c, 0x40, 0, 53, 0, 16, 0, 0],
+    )?);
+    frames.push(ipv4::ipv4(1, 17, false, b"abcdefgh")?);
+    let reconstruction = consecutive_reconstruction(&frames)?;
+    let datagram = reconstruction
+        .datagrams
+        .first()
+        .ok_or("missing fragment candidate")?;
+    assert!(datagram.complete);
+    assert!(datagram.identity_ambiguous);
+    assert_partial(&reconstruction)
+}
+
+#[test]
+fn partial_unsupported_frame() -> Result<(), Box<dyn Error>> {
+    let mut frames = complete_frames()?;
+    let packet = tcp::tcp(false, 101, 0x18, b"hidden")?;
+    let bytes = packet
+        .bytes()
+        .get(..35)
+        .ok_or("missing TCP prefix")?
+        .to_vec();
+    frames.push(CapturedFrame::new(bytes, packet.metadata().clone())?);
+    let reconstruction = consecutive_reconstruction(&frames)?;
+    assert!(reconstruction.complete);
+    assert_eq!(reconstruction.unsupported_frames, 1);
+    assert_partial(&reconstruction)
+}
+
+#[test]
+fn partial_sequence_gap() -> Result<(), Box<dyn Error>> {
+    let frames = vec![
+        tcp::tcp(false, 100, 0x02, b"")?,
+        tcp::tcp(false, 101, 0x18, b"one\n")?,
+        tcp::tcp(false, 107, 0x18, b"two\n")?,
+        tcp::tcp_ports(false, (40_001, 9_000), 100, 0x02, b"")?,
+        tcp::tcp_ports(false, (40_001, 9_000), 101, 0x18, b"red\nfox\n")?,
+    ];
+    let reconstruction = consecutive_reconstruction(&frames)?;
+    assert!(reconstruction.complete);
+    assert!(
+        reconstruction
+            .sessions
+            .iter()
+            .flat_map(|session| &session.directions)
+            .filter_map(|stream| stream.coverage.as_ref())
+            .any(|coverage| coverage.missing_bytes == 2)
+    );
+    assert_partial(&reconstruction)
+}
+
+#[test]
+fn partial_conflict() -> Result<(), Box<dyn Error>> {
+    let mut frames = complete_frames()?;
+    frames.push(tcp::tcp(false, 101, 0x18, b"oXe\ntwo\n")?);
+    let reconstruction = consecutive_reconstruction(&frames)?;
+    assert!(reconstruction.complete);
+    assert!(
+        reconstruction
+            .sessions
+            .iter()
+            .flat_map(|session| &session.directions)
+            .filter_map(|stream| stream.coverage.as_ref())
+            .any(|coverage| coverage.conflicting_bytes > 0)
+    );
+    assert_partial(&reconstruction)
+}
+
+#[test]
+fn partial_sequence_ambiguity() -> Result<(), Box<dyn Error>> {
+    let mut frames = complete_frames()?;
+    frames.push(tcp::tcp(false, 0x8000_0065, 0x18, b"outside")?);
+    let reconstruction = consecutive_reconstruction(&frames)?;
+    assert!(reconstruction.complete);
+    assert!(
+        reconstruction
+            .sessions
+            .iter()
+            .flat_map(|session| &session.directions)
+            .any(|stream| stream.sequence_ambiguous)
+    );
+    assert_partial(&reconstruction)
+}
+
+#[test]
+fn partial_generation_ambiguity() -> Result<(), Box<dyn Error>> {
+    let mut frames = complete_frames()?;
+    frames.push(tcp::tcp(false, 200, 0x02, b"")?);
+    frames.push(tcp::tcp(false, 201, 0x18, b"new\n")?);
+    let reconstruction = consecutive_reconstruction(&frames)?;
+    assert!(reconstruction.complete);
+    assert!(
+        reconstruction
+            .sessions
+            .iter()
+            .any(|session| session.generation_ambiguous)
+    );
+    assert_partial(&reconstruction)
+}
+
+#[test]
+fn partial_unknown_direction_start() -> Result<(), Box<dyn Error>> {
+    let mut frames = complete_frames()?;
+    frames.push(tcp::tcp(true, 900, 0x18, b"reply\n")?);
+    let reconstruction = consecutive_reconstruction(&frames)?;
+    assert!(reconstruction.complete);
+    assert!(
+        reconstruction
+            .sessions
+            .iter()
+            .all(|session| !session.generation_ambiguous)
+    );
+    assert!(
+        reconstruction
+            .sessions
+            .iter()
+            .flat_map(|session| &session.directions)
+            .any(|stream| !stream.start_known && !stream.packets.is_empty())
+    );
+    assert_partial(&reconstruction)
+}
+
+#[test]
+fn partial_incomplete_fragment() -> Result<(), Box<dyn Error>> {
+    let mut frames = complete_frames()?;
+    frames.push(ipv4::ipv4(0x2000, 6, false, &[0; 24])?);
+    let reconstruction = consecutive_reconstruction(&frames)?;
+    assert!(reconstruction.complete);
+    assert!(
+        reconstruction
+            .datagrams
+            .iter()
+            .any(|datagram| !datagram.complete)
+    );
+    assert_partial(&reconstruction)
+}
+
+fn assert_partial(reconstruction: &ReconstructionReport) -> Result<(), Box<dyn Error>> {
+    let report = protocol::discover_reconstructed_framing_with_limits(
+        SOURCE_ID,
+        reconstruction,
+        ProtocolLimits::default(),
+    )?;
+    assert!(report.is_partial());
+    Ok(())
+}
+
+fn complete_frames() -> Result<Vec<CapturedFrame>, Box<dyn Error>> {
+    Ok(vec![
+        tcp::tcp(false, 100, 0x02, b"")?,
+        tcp::tcp(false, 101, 0x18, b"one\ntwo\n")?,
+        tcp::tcp_ports(false, (40_001, 9_000), 100, 0x02, b"")?,
+        tcp::tcp_ports(false, (40_001, 9_000), 101, 0x18, b"red\nfox\n")?,
+    ])
+}
+
+fn consecutive_reconstruction(
+    frames: &[CapturedFrame],
+) -> Result<ReconstructionReport, Box<dyn Error>> {
+    Ok(consecutive_reconstructor(frames)?
+        .finish_for_source(SOURCE_ID, u64::try_from(frames.len())?)?)
+}
+
+fn consecutive_reconstructor(frames: &[CapturedFrame]) -> Result<Reconstructor, Box<dyn Error>> {
+    let mut reconstruction = Reconstructor::new();
+    for (index, frame) in frames.iter().enumerate() {
+        reconstruction.observe(u32::try_from(index + 1)?, frame)?;
+    }
+    Ok(reconstruction)
 }
 
 fn reconstruction(payloads: &[&[u8]]) -> Result<ReconstructionReport, Box<dyn Error>> {

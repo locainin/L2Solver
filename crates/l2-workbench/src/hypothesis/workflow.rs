@@ -13,7 +13,7 @@ pub use model::{
 
 use crate::{
     protocol::{self, HoldoutBasis},
-    reconstruction::ReconstructionReport,
+    reconstruction::{InputSelection, ReconstructionReport},
 };
 use extraction::{Extraction, extract_sessions, session_split};
 use holdout::{HeldoutContext, assess_heldout_frames};
@@ -22,6 +22,8 @@ use search::search_discovery_frames;
 
 /// Run framing, transform search, and whole-session held-out checks over reconstructed TCP data
 ///
+/// The source identity must match a bound reconstruction; unbound labels remain caller-provided
+///
 /// # Errors
 /// Rejects invalid source identity, plans, budgets, ambiguous source maps, or derivation failures
 pub fn run_reconstructed(
@@ -29,9 +31,9 @@ pub fn run_reconstructed(
     reconstruction: &ReconstructionReport,
     plan: &WorkflowPlan,
 ) -> Result<WorkflowReport, WorkflowError> {
-    if source_id.is_empty() {
+    if !reconstruction.accepts_source_label(source_id) {
         return Err(WorkflowError::InvalidPlan(
-            "source identity cannot be empty",
+            "source identity must be nonempty and match the bound reconstruction",
         ));
     }
     let limits = plan.limits;
@@ -47,6 +49,14 @@ pub fn run_reconstructed(
     // Keep complete, confidently attributed sessions intact across the evidence split
     let (discovery, holdout, has_eligible_sessions) = session_split(&reconstruction.sessions)?;
     let extracted = extract_sessions(source_id, reconstruction, plan, limits)?;
+    // Unbound selected records are an explicit flow view, not a whole-source claim
+    let flow_scoped = reconstruction.source_id.is_none()
+        && reconstruction.input_selection == Some(InputSelection::SelectedRecords);
+    let source_evidence_partial = if flow_scoped {
+        reconstruction.has_unresolved_flow_evidence()
+    } else {
+        reconstruction.has_unresolved_evidence()
+    };
     build_report(WorkflowEvidence {
         source_id,
         plan,
@@ -54,6 +64,7 @@ pub fn run_reconstructed(
         discovery,
         holdout,
         has_eligible_sessions,
+        source_evidence_partial,
         extracted,
     })
 }
@@ -65,6 +76,7 @@ struct WorkflowEvidence<'a> {
     discovery: std::collections::BTreeSet<u32>,
     holdout: std::collections::BTreeSet<u32>,
     has_eligible_sessions: bool,
+    source_evidence_partial: bool,
     extracted: Extraction,
 }
 
@@ -76,6 +88,7 @@ fn build_report(evidence: WorkflowEvidence<'_>) -> Result<WorkflowReport, Workfl
         discovery,
         holdout,
         has_eligible_sessions,
+        source_evidence_partial,
         extracted,
     } = evidence;
     let discovery_sessions = discovery.iter().copied().collect();
@@ -98,6 +111,7 @@ fn build_report(evidence: WorkflowEvidence<'_>) -> Result<WorkflowReport, Workfl
     )?;
     let recipes = assessments.recipes;
     let partial = workflow_is_partial(
+        source_evidence_partial,
         &extracted,
         &search_output.searches,
         search_output.omitted_searches,
@@ -135,13 +149,14 @@ fn build_report(evidence: WorkflowEvidence<'_>) -> Result<WorkflowReport, Workfl
             "roles remain unknown unless separately established by observed evidence",
             "same-session framing aliases are collapsed when counting observations",
             "held-out sessions are disjoint within this capture and are not independent corroboration",
-            "ambiguous TCP generations remain in discovery and cannot serve as held-out observations",
+            "ambiguous TCP generations and handshakes remain in discovery and cannot serve as held-out observations",
             "satisfied constraints test only the explicit recipe requirements",
         ],
     })
 }
 
 fn workflow_is_partial(
+    source_evidence_partial: bool,
     extracted: &Extraction,
     searches: &[model::FrameSearch],
     omitted_searches: usize,
@@ -149,7 +164,8 @@ fn workflow_is_partial(
     omitted_heldout_checks: usize,
     recipes: &[model::RecipeAssessment],
 ) -> bool {
-    !extracted.reconstruction.complete
+    source_evidence_partial
+        || !extracted.reconstruction.complete
         || extracted.reconstruction.unsupported_frames != 0
         || extracted.omitted_streams != 0
         || extracted.partial_streams != 0

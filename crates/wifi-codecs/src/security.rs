@@ -1,6 +1,6 @@
 use crate::{
-    AkmSuite, CipherSuite, ElementKind, InformationElement, MAX_SECURITY_LIST_ENTRIES, PmfMode,
-    SecurityError, SecurityProfile, SecurityProtocol,
+    AkmSuite, CipherSuite, ElementKind, GroupManagementCipherSuite, InformationElement,
+    MAX_SECURITY_LIST_ENTRIES, PmfMode, SecurityError, SecurityProfile, SecurityProtocol,
 };
 
 /// Decode a bounded RSN or WPA security element
@@ -34,13 +34,14 @@ pub fn parse_security(element: &InformationElement<'_>) -> Result<SecurityProfil
     let group_cipher = cipher(cursor.read_suite("group cipher")?);
     let pairwise_ciphers = parse_ciphers(&mut cursor)?;
     let akms = parse_akms(&mut cursor)?;
-    let pmf = parse_tail(&mut cursor, protocol)?;
+    let (pmf, group_management_cipher) = parse_tail(&mut cursor, protocol)?;
     Ok(SecurityProfile::new(
         protocol,
         group_cipher,
         pairwise_ciphers,
         akms,
         pmf,
+        group_management_cipher,
     ))
 }
 
@@ -82,17 +83,20 @@ fn list_count(cursor: &mut Cursor<'_>, context: &'static str) -> Result<usize, S
 fn parse_tail(
     cursor: &mut Cursor<'_>,
     protocol: SecurityProtocol,
-) -> Result<PmfMode, SecurityError> {
+) -> Result<(PmfMode, Option<GroupManagementCipherSuite>), SecurityError> {
     if protocol == SecurityProtocol::WpaLegacy {
         // WPA may append one two-byte capabilities field after its AKM list
         if cursor.remaining() == 2 {
             let _ = cursor.read_u16("WPA capabilities")?;
         }
         ensure_empty(cursor)?;
-        return Ok(PmfMode::Disabled);
+        return Ok((PmfMode::Disabled, None));
     }
     if cursor.remaining() == 0 {
-        return Ok(PmfMode::Disabled);
+        return Ok((
+            PmfMode::Disabled,
+            Some(GroupManagementCipherSuite::BipCmac128),
+        ));
     }
     let capabilities = cursor.read_u16("RSN capabilities")?;
     let capable = capabilities & 0x0080 != 0;
@@ -101,19 +105,22 @@ fn parse_tail(
     if required && !capable {
         return Err(SecurityError::InvalidPmf);
     }
-    parse_optional_pmkids(cursor)?;
-    if required {
-        Ok(PmfMode::Required)
+    let group_management_cipher = parse_optional_pmkids(cursor)?;
+    let pmf = if required {
+        PmfMode::Required
     } else if capable {
-        Ok(PmfMode::Capable)
+        PmfMode::Capable
     } else {
-        Ok(PmfMode::Disabled)
-    }
+        PmfMode::Disabled
+    };
+    Ok((pmf, Some(group_management_cipher)))
 }
 
-fn parse_optional_pmkids(cursor: &mut Cursor<'_>) -> Result<(), SecurityError> {
+fn parse_optional_pmkids(
+    cursor: &mut Cursor<'_>,
+) -> Result<GroupManagementCipherSuite, SecurityError> {
     if cursor.remaining() == 0 {
-        return Ok(());
+        return Ok(GroupManagementCipherSuite::BipCmac128);
     }
     let count = usize::from(cursor.read_u16("PMKID count")?);
     if count > MAX_SECURITY_LIST_ENTRIES {
@@ -126,10 +133,24 @@ fn parse_optional_pmkids(cursor: &mut Cursor<'_>) -> Result<(), SecurityError> {
     // Each PMKID is exactly sixteen bytes on the wire
     let bytes = count.checked_mul(16).ok_or(SecurityError::LengthOverflow)?;
     cursor.skip(bytes, "PMKID list")?;
-    if cursor.remaining() == 4 {
-        let _ = cursor.read_suite("group management cipher")?;
+    let group_management_cipher = if cursor.remaining() == 4 {
+        group_management_cipher(cursor.read_suite("group management cipher")?)
+    } else {
+        GroupManagementCipherSuite::BipCmac128
+    };
+    ensure_empty(cursor)?;
+    Ok(group_management_cipher)
+}
+
+const fn group_management_cipher(selector: [u8; 4]) -> GroupManagementCipherSuite {
+    match selector {
+        [0x00, 0x0f, 0xac, 6] => GroupManagementCipherSuite::BipCmac128,
+        [0x00, 0x0f, 0xac, 7] => GroupManagementCipherSuite::NoGroupAddressedTraffic,
+        [0x00, 0x0f, 0xac, 11] => GroupManagementCipherSuite::BipGmac128,
+        [0x00, 0x0f, 0xac, 12] => GroupManagementCipherSuite::BipGmac256,
+        [0x00, 0x0f, 0xac, 13] => GroupManagementCipherSuite::BipCmac256,
+        other => GroupManagementCipherSuite::Unknown(other),
     }
-    ensure_empty(cursor)
 }
 
 const fn ensure_empty(cursor: &Cursor<'_>) -> Result<(), SecurityError> {

@@ -70,6 +70,15 @@ fn assess_exposures(access_point: &AccessPoint, output: &mut Vec<Exposure>) {
     if let Some((id, severity, title)) = security_exposure(access_point.security()) {
         output.push(exposure(id, severity, title, bssid, &evidence));
     }
+    if let Some(sequence) = access_point.psk_sae_sequence() {
+        output.push(exposure(
+            "WIFI-ENC-TRANSITION",
+            Severity::Medium,
+            "WPA2 PSK and WPA3 SAE are both advertised",
+            bssid,
+            &[sequence],
+        ));
+    }
     if access_point.tkip() {
         output.push(exposure(
             "WIFI-ENC-TKIP",
@@ -124,11 +133,6 @@ const fn security_exposure(mode: SecurityMode) -> Option<(&'static str, Severity
             "WIFI-ENC-MIXED",
             Severity::High,
             "Legacy WPA compatibility remains advertised",
-        )),
-        SecurityMode::Wpa2Wpa3PersonalTransition => Some((
-            "WIFI-ENC-TRANSITION",
-            Severity::Medium,
-            "WPA2/WPA3 personal transition mode observed",
         )),
         _ => None,
     }
@@ -226,7 +230,12 @@ fn assess_pmf(access_point: &AccessPoint, requirement: PmfRequirement, output: &
         PmfRequirement::Required => !access_point.pmf_required(),
     };
     if mismatch {
-        let (verdict, observed) = if pmf_is_incompatible(access_point.security()) {
+        let (verdict, observed) = if access_point.security() == SecurityMode::WpaMixedLegacy {
+            (
+                Verdict::Potential,
+                "legacy WPA does not support PMF across all advertised profiles".to_owned(),
+            )
+        } else if pmf_is_incompatible(access_point.security()) {
             // Open and legacy-only modes cannot make a meaningful PMF claim
             (
                 Verdict::Potential,
@@ -278,10 +287,7 @@ const fn pmf_is_applicable(mode: SecurityMode) -> bool {
 const fn pmf_is_incompatible(mode: SecurityMode) -> bool {
     matches!(
         mode,
-        SecurityMode::Open
-            | SecurityMode::Wep
-            | SecurityMode::WpaLegacy
-            | SecurityMode::WpaMixedLegacy
+        SecurityMode::Open | SecurityMode::Wep | SecurityMode::WpaLegacy
     )
 }
 

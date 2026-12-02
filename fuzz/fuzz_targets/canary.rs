@@ -8,24 +8,19 @@ use libfuzzer_sys::fuzz_target;
 
 // Exercise hostile bytes and a valid structure on every iteration
 fuzz_target!(|data: &[u8]| {
-    let Some(canary) = structured_canary(data) else {
-        return;
-    };
-    let Ok(agent_key) = AgentKey::new(canary.source_agent_id(), &[0x42; 32]) else {
-        return;
-    };
-    let Ok(key) = SessionKey::derive(&agent_key, &canary.identity()) else {
-        return;
-    };
+    let canary =
+        structured_canary(data).unwrap_or_else(|| panic!("valid canary fixture was rejected"));
+    let agent_key = AgentKey::new(canary.source_agent_id(), &[0x42; 32])
+        .unwrap_or_else(|error| panic!("valid agent key was rejected: {error}"));
+    let key = SessionKey::derive(&agent_key, &canary.identity())
+        .unwrap_or_else(|error| panic!("valid session key was rejected: {error}"));
     let _ = l2_canary::verify(UnverifiedCanary::new(data), &key);
 
-    let Ok(encoded) = l2_canary::encode(&canary, &key) else {
-        return;
-    };
+    let encoded = l2_canary::encode(&canary, &key)
+        .unwrap_or_else(|error| panic!("valid canary was not encoded: {error}"));
     assert_eq!(encoded.len(), WIRE_LEN);
-    let Ok(verified) = l2_canary::verify(UnverifiedCanary::new(&encoded), &key) else {
-        return;
-    };
+    let verified = l2_canary::verify(UnverifiedCanary::new(&encoded), &key)
+        .unwrap_or_else(|error| panic!("encoded canary was not verified: {error}"));
     assert_eq!(verified.as_canary(), &canary);
 
     let mut replay = ReplayGuard::new();

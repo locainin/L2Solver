@@ -1,0 +1,69 @@
+Performance log
+===============
+
+2026-12-01 — repeated-byte trace correlation
+------------------------------------------------
+
+Hypothesis: once an exact trace match has more than one candidate, building,
+sorting, and cloning provenance ranges for every later candidate is unnecessary.
+Candidate counting must continue because candidate_count is report-visible.
+
+Builds and workload
+-------------------
+
+- Optimized release builds pinned to CPU 0 with taskset
+- Baseline: the dirty implementation immediately before lazy provenance
+  materialization, including the same source-scope changes as the candidate
+- Candidate: the same implementation with lazy provenance materialization
+- Classic PCAP containing 256 UDP packets with 1,024-byte payloads
+- Repeated case: sixteen one-byte A trace events, producing 262,139 candidates
+  per event
+- Unique control: sixteen HELLO trace events, producing one candidate per event
+- ABBA execution order with two observations for each build
+
+The measurement shape was:
+
+  taskset -c 0 perf stat -x, -o RUN.perf \
+    -e task-clock:u,cpu_core/cycles/u,cpu_core/instructions/u -- \
+    BINARY workbench endpoint TRACE --format strace --capture sample.pcap
+
+Fixture SHA-256 values:
+
+- sample.pcap: c0095f52a987f59faff687304912fedc333e00de0e2bd8493a5b700c75928386
+- repeated.trace: 54b8ab534536f2491c0ab1429544c5c3efc215ee5e5a4cf85ae4cc884a6f259b
+- unique.trace: 0203f59c1182881912d08b123f0a2af275ae58665eb9b76c35b6bf146693934a
+- oracle.trace: af8177984b0b5db1614c8510ee9d0230fe4d5b83e95999e79a39d1e246c74306
+
+Correctness oracle
+------------------
+
+- A remains ambiguous with 262,139 candidates and no unique packet ranges
+- HELLO remains exact_unique_match with one candidate at packet 1, offset 82,
+  length 5
+- Q remains bytes_not_observed with zero candidates
+- Baseline and candidate /correlations JSON compared byte-for-byte
+
+Results
+-------
+
+Workload  Build      Task-clock       Core instructions
+Repeated  Baseline   236.78–236.87 ms 3,898,964,388–3,904,345,435
+Repeated  Candidate   21.71–21.74 ms   206,366,805–207,635,828
+Unique    Baseline    17.30–17.77 ms   219,872,688–220,424,983
+Unique    Candidate   17.45–17.58 ms   220,386,735–221,355,680
+
+Decision: keep the lazy provenance materialization. The repeated workload used
+about 10.9 times less task-clock and 18.9 times fewer core instructions. The
+unique control's median task-clock was effectively unchanged. The nominal
+unique-workload instruction difference is not treated as a regression result:
+only two observations were collected and hybrid-PMU core coverage varied.
+
+Blind spots
+-----------
+
+perf stat measured the complete CLI process, including startup, PCAP parsing,
+reconstruction, correlation, serialization, and exit. It did not isolate the
+correlator or measure live capture and TCP workloads. perf record sampling was
+blocked by perf_event_paranoid=2 and unavailable CAP_PERFMON. The binaries and
+generated fixtures were retained only in the run's temporary directory, so the
+baseline source snapshot is not reconstructible from repository HEAD alone.

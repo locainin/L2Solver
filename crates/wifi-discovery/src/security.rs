@@ -1,11 +1,15 @@
-use wifi_codecs::{AkmSuite, CipherSuite, PmfMode, SecurityProfile, SecurityProtocol};
+use wifi_codecs::{
+    AkmSuite, CipherSuite, GroupManagementCipherSuite, PmfMode, SecurityProfile, SecurityProtocol,
+};
 
 use crate::{PmfStatus, SecurityMode, model::fingerprint::SecurityFingerprint};
 
 pub struct SecuritySummary {
     pub mode: SecurityMode,
+    pub psk_sae_advertised: bool,
     pub tkip: bool,
     pub pmf: PmfStatus,
+    pub suites_classified: bool,
     pub(crate) fingerprint: SecurityFingerprint,
 }
 
@@ -14,12 +18,22 @@ pub fn summarize(
     profiles: &[SecurityProfile],
     absence_is_complete: bool,
 ) -> SecuritySummary {
-    let pmf_capable = profiles
-        .iter()
-        .any(|profile| profile.pmf() != PmfMode::Disabled);
-    let pmf_required = profiles
-        .iter()
-        .any(|profile| profile.pmf() == PmfMode::Required);
+    // Unknown selectors cannot support a definitive security classification
+    let selectors_classified = profiles.iter().all(|profile| {
+        !matches!(profile.group_cipher(), CipherSuite::Unknown(_))
+            && !profile
+                .pairwise_ciphers()
+                .iter()
+                .any(|suite| matches!(suite, CipherSuite::Unknown(_)))
+            && !profile
+                .akms()
+                .iter()
+                .any(|suite| matches!(suite, AkmSuite::Unknown(_)))
+            && !matches!(
+                profile.group_management_cipher(),
+                Some(GroupManagementCipherSuite::Unknown(_))
+            )
+    });
     let tkip = profiles.iter().any(|profile| {
         profile.group_cipher() == CipherSuite::Tkip
             || profile.pairwise_ciphers().contains(&CipherSuite::Tkip)
@@ -30,54 +44,89 @@ pub fn summarize(
     let has_rsn = profiles
         .iter()
         .any(|profile| profile.protocol() == SecurityProtocol::Rsn);
+    let (known_rsn_mode, personal_transition_advertised) = rsn_mode(profiles);
+    let rsn_mode = if has_rsn && selectors_classified {
+        known_rsn_mode
+    } else if has_rsn && personal_transition_advertised {
+        // Retain positive PSK+SAE evidence without claiming the full profile is valid
+        SecurityMode::Wpa2Wpa3PersonalTransition
+    } else {
+        SecurityMode::UnknownProtected
+    };
+    let suites_classified =
+        selectors_classified && (!has_rsn || !matches!(rsn_mode, SecurityMode::UnknownProtected));
     let mode = match (has_wpa, has_rsn) {
         (true, true) => SecurityMode::WpaMixedLegacy,
         (true, false) => SecurityMode::WpaLegacy,
-        (false, true) => rsn_mode(profiles),
+        (false, true) => rsn_mode,
         (false, false) if !absence_is_complete => SecurityMode::Unknown,
         (false, false) if privacy => SecurityMode::Wep,
         (false, false) => SecurityMode::Open,
     };
-    let pmf = if !absence_is_complete && profiles.is_empty() {
-        PmfStatus::Unknown
-    } else if pmf_required {
-        PmfStatus::Required
-    } else if pmf_capable {
-        PmfStatus::Capable
-    } else {
-        PmfStatus::Disabled
+    // The least protective profile limits the aggregate PMF claim
+    let pmf = match profiles.iter().map(SecurityProfile::pmf).min() {
+        Some(PmfMode::Disabled) => PmfStatus::Disabled,
+        Some(PmfMode::Capable) => PmfStatus::Capable,
+        Some(PmfMode::Required) => PmfStatus::Required,
+        None if absence_is_complete => PmfStatus::Disabled,
+        None => PmfStatus::Unknown,
     };
     SecuritySummary {
         mode,
+        psk_sae_advertised: personal_transition_advertised,
         tkip,
         pmf,
+        suites_classified,
         fingerprint: SecurityFingerprint::from_profiles(profiles, mode),
     }
 }
 
-fn rsn_mode(profiles: &[SecurityProfile]) -> SecurityMode {
+fn rsn_mode(profiles: &[SecurityProfile]) -> (SecurityMode, bool) {
     let rsn_profiles = || {
         profiles
             .iter()
             .filter(|profile| profile.protocol() == SecurityProtocol::Rsn)
     };
-    let has_psk = rsn_profiles().any(|profile| profile.akms().contains(&AkmSuite::Psk));
+    let has_psk = rsn_profiles()
+        .flat_map(SecurityProfile::akms)
+        .any(|akm| matches!(akm, AkmSuite::Psk | AkmSuite::FtPsk));
     let has_sae = rsn_profiles()
         .flat_map(SecurityProfile::akms)
         .any(|akm| matches!(akm, AkmSuite::Sae | AkmSuite::FtSae));
-    let has_enterprise = rsn_profiles().flat_map(SecurityProfile::akms).any(|akm| {
-        matches!(
-            akm,
-            AkmSuite::Ieee8021x | AkmSuite::FtIeee8021x | AkmSuite::SuiteB | AkmSuite::SuiteB192
-        )
-    });
     let has_owe = rsn_profiles().any(|profile| profile.akms().contains(&AkmSuite::Owe));
     let has_suite_b = rsn_profiles()
         .flat_map(SecurityProfile::akms)
         .any(|akm| matches!(akm, AkmSuite::SuiteB | AkmSuite::SuiteB192));
-    let has_tkip =
-        rsn_profiles().any(|profile| profile.pairwise_ciphers().contains(&CipherSuite::Tkip));
-    if has_psk && has_sae {
+    let has_legacy_enterprise = rsn_profiles()
+        .flat_map(SecurityProfile::akms)
+        .any(|akm| matches!(akm, AkmSuite::Ieee8021x | AkmSuite::FtIeee8021x));
+    let has_enterprise = has_suite_b || has_legacy_enterprise;
+    let incompatible_cipher = rsn_profiles().any(|profile| {
+        std::iter::once(profile.group_cipher())
+            .chain(profile.pairwise_ciphers().iter().copied())
+            .any(|cipher| {
+                matches!(
+                    cipher,
+                    CipherSuite::UseGroup
+                        | CipherSuite::Wep40
+                        | CipherSuite::Wep104
+                        | CipherSuite::BipCmac128
+                ) || (has_sae && cipher == CipherSuite::Tkip)
+            })
+    });
+    let personal_transition_advertised = has_psk && has_sae;
+    // The single-mode model cannot claim one of several incompatible AKM families
+    if incompatible_cipher
+        || (has_enterprise && (has_psk || has_sae || has_owe))
+        || (has_owe && (has_psk || has_sae))
+        || (has_suite_b && has_legacy_enterprise)
+    {
+        return (
+            SecurityMode::UnknownProtected,
+            personal_transition_advertised,
+        );
+    }
+    let mode = if personal_transition_advertised {
         SecurityMode::Wpa2Wpa3PersonalTransition
     } else if has_sae {
         SecurityMode::Wpa3Personal
@@ -89,9 +138,8 @@ fn rsn_mode(profiles: &[SecurityProfile]) -> SecurityMode {
         SecurityMode::Wpa2Enterprise
     } else if has_psk {
         SecurityMode::Wpa2Personal
-    } else if has_tkip {
-        SecurityMode::WpaMixedLegacy
     } else {
         SecurityMode::UnknownProtected
-    }
+    };
+    (mode, personal_transition_advertised)
 }

@@ -7,29 +7,41 @@ use wifi_discovery::{
 
 const AP: [u8; 6] = [0x02, 0, 0, 0, 0, 1];
 
-fn rsn_sae() -> Vec<u8> {
-    let mut element = vec![48, 20];
-    element.extend_from_slice(&1_u16.to_le_bytes());
-    element.extend_from_slice(&[0x00, 0x0f, 0xac, 4]);
-    element.extend_from_slice(&1_u16.to_le_bytes());
-    element.extend_from_slice(&[0x00, 0x0f, 0xac, 4]);
-    element.extend_from_slice(&1_u16.to_le_bytes());
-    element.extend_from_slice(&[0x00, 0x0f, 0xac, 8]);
-    element.extend_from_slice(&0x00c0_u16.to_le_bytes());
+fn rsn_akms(akms: &[u8]) -> Vec<u8> {
+    rsn_akms_with_capabilities(akms, 0x00c0)
+}
+
+#[expect(
+    clippy::expect_used,
+    reason = "test fixtures must fit RSN field widths"
+)]
+fn rsn_akms_with_capabilities(akms: &[u8], capabilities: u16) -> Vec<u8> {
+    let mut body = Vec::from(1_u16.to_le_bytes());
+    body.extend_from_slice(&[0x00, 0x0f, 0xac, 4]);
+    body.extend_from_slice(&1_u16.to_le_bytes());
+    body.extend_from_slice(&[0x00, 0x0f, 0xac, 4]);
+    let count = u16::try_from(akms.len()).expect("test AKM count must fit in u16");
+    body.extend_from_slice(&count.to_le_bytes());
+    for akm in akms {
+        body.extend_from_slice(&[0x00, 0x0f, 0xac, *akm]);
+    }
+    body.extend_from_slice(&capabilities.to_le_bytes());
+    let length = u8::try_from(body.len()).expect("test RSN body length must fit in u8");
+    let mut element = vec![48, length];
+    element.extend_from_slice(&body);
     element
 }
 
-fn rsn_unknown_akm() -> Vec<u8> {
-    // An unknown selector is valid evidence but cannot be classified by policy
-    let mut element = vec![48, 20];
-    element.extend_from_slice(&1_u16.to_le_bytes());
-    element.extend_from_slice(&[0x00, 0x0f, 0xac, 4]);
-    element.extend_from_slice(&1_u16.to_le_bytes());
-    element.extend_from_slice(&[0x00, 0x0f, 0xac, 4]);
-    element.extend_from_slice(&1_u16.to_le_bytes());
-    element.extend_from_slice(&[0x00, 0x0f, 0xac, 99]);
+fn rsn_sae() -> Vec<u8> {
+    rsn_akms(&[8])
+}
+
+fn rsn_sae_group_management(selector: u8) -> Result<Vec<u8>, &'static str> {
+    let mut element = rsn_sae();
+    *element.get_mut(1).ok_or("missing RSN length")? = 26;
     element.extend_from_slice(&0_u16.to_le_bytes());
-    element
+    element.extend_from_slice(&[0x00, 0x0f, 0xac, selector]);
+    Ok(element)
 }
 
 fn beacon(
@@ -93,9 +105,194 @@ mod incomplete_security {
     use super::*;
 
     #[test]
+    fn unknown_akm_incomplete() -> Result<(), Box<dyn std::error::Error>> {
+        let element = rsn_akms(&[8, 99]);
+        let frame = beacon(Some(b"Corp"), Some(36), 0x0010, &element)?;
+        let mut survey = Survey::new(SurveyLimits::default())?;
+        survey.observe(
+            WirelessInput::Ieee80211(&frame),
+            ObservationContext::new(1, 10),
+        );
+
+        let assessment = assess(&survey, &policy()?, &[])?;
+        assert_eq!(
+            verdict(&assessment, "WIFI-SEC-POLICY-001"),
+            Some(Verdict::Potential)
+        );
+        assert!(assessment.exposure("WIFI-ENC-TRANSITION").is_none());
+        assert_eq!(passive_status(&assessment)?, CoverageStatus::Incomplete);
+        Ok(())
+    }
+
+    #[test]
+    fn transition_with_enterprise_akm() -> Result<(), Box<dyn std::error::Error>> {
+        for (unknown, akms) in [(true, &[2, 8, 1, 99][..]), (false, &[2, 8, 1][..])] {
+            let element = rsn_akms(akms);
+            let frame = beacon(Some(b"Corp"), Some(36), 0x0010, &element)?;
+            let mut survey = Survey::new(SurveyLimits::default())?;
+            survey.observe(
+                WirelessInput::Ieee80211(&frame),
+                ObservationContext::new(1, 10),
+            );
+            let access_point = survey
+                .access_points()
+                .next()
+                .ok_or("missing access point")?;
+            assert!(
+                !access_point.security_complete(),
+                "unknown selector: {unknown}"
+            );
+            if !unknown {
+                assert_eq!(access_point.security(), SecurityMode::UnknownProtected);
+            }
+            let assessment = assess(&survey, &policy()?, &[])?;
+            assert_eq!(
+                assessment
+                    .exposures()
+                    .iter()
+                    .filter(|exposure| exposure.id() == "WIFI-ENC-TRANSITION")
+                    .count(),
+                1,
+                "unknown selector: {unknown}"
+            );
+            assert_eq!(
+                assessment
+                    .exposure("WIFI-ENC-TRANSITION")
+                    .ok_or("missing transition exposure")?
+                    .evidence_sequences(),
+                &[1]
+            );
+            assert_eq!(passive_status(&assessment)?, CoverageStatus::Incomplete);
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn transition_survives_security_drift() -> Result<(), Box<dyn std::error::Error>> {
+        let element = rsn_akms(&[2, 8]);
+        let transition = beacon(Some(b"Corp"), Some(36), 0x0010, &element)?;
+        let wep = beacon(Some(b"Corp"), Some(36), 0x0010, &[])?;
+
+        let mut survey = Survey::new(SurveyLimits::default())?;
+        for (index, frame) in [&wep, &transition, &wep].into_iter().enumerate() {
+            survey.observe(
+                WirelessInput::Ieee80211(frame),
+                ObservationContext::new(u64::try_from(index)? + 1, 10),
+            );
+        }
+        assert_eq!(
+            survey
+                .access_points()
+                .next()
+                .ok_or("missing access point")?
+                .frames(),
+            3
+        );
+        let assessment = assess(&survey, &policy()?, &[])?;
+        assert!(assessment.exposure("WIFI-ENC-WEP").is_some());
+        assert_eq!(
+            assessment
+                .exposure("WIFI-ENC-TRANSITION")
+                .ok_or("missing transition exposure")?
+                .evidence_sequences(),
+            &[2]
+        );
+        survey.observe(
+            WirelessInput::Ieee80211(&transition),
+            ObservationContext::new(4, 10),
+        );
+        assert_eq!(
+            survey
+                .access_points()
+                .next()
+                .ok_or("missing access point")?
+                .frames(),
+            4
+        );
+        assert_eq!(
+            assess(&survey, &policy()?, &[])?
+                .exposure("WIFI-ENC-TRANSITION")
+                .ok_or("missing transition exposure")?
+                .evidence_sequences(),
+            &[2]
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn separate_psk_sae_not_transition() -> Result<(), Box<dyn std::error::Error>> {
+        let mut survey = Survey::new(SurveyLimits::default())?;
+        for (index, akms) in [&[2][..], &[8][..]].into_iter().enumerate() {
+            let frame = beacon(Some(b"Corp"), Some(36), 0x0010, &rsn_akms(akms))?;
+            survey.observe(
+                WirelessInput::Ieee80211(&frame),
+                ObservationContext::new(u64::try_from(index)? + 1, 10),
+            );
+        }
+        assert_eq!(
+            survey
+                .access_points()
+                .next()
+                .ok_or("missing access point")?
+                .frames(),
+            2
+        );
+        let assessment = assess(&survey, &policy()?, &[])?;
+        assert!(assessment.exposure("WIFI-ENC-TRANSITION").is_none());
+        Ok(())
+    }
+
+    #[test]
+    fn invalid_group_management_incomplete() -> Result<(), Box<dyn std::error::Error>> {
+        let frame = beacon(
+            Some(b"Corp"),
+            Some(36),
+            0x0010,
+            &rsn_sae_group_management(4)?,
+        )?;
+        let mut survey = Survey::new(SurveyLimits::default())?;
+        survey.observe(
+            WirelessInput::Ieee80211(&frame),
+            ObservationContext::new(1, 10),
+        );
+
+        let assessment = assess(&survey, &policy()?, &[])?;
+        assert_eq!(
+            verdict(&assessment, "WIFI-SEC-POLICY-001"),
+            Some(Verdict::Potential)
+        );
+        assert_eq!(passive_status(&assessment)?, CoverageStatus::Incomplete);
+        Ok(())
+    }
+
+    #[test]
+    fn fragmented_probe_incomplete() -> Result<(), Box<dyn std::error::Error>> {
+        let mut frame = beacon(Some(b"Corp"), Some(36), 0x0010, &rsn_sae())?;
+        *frame.first_mut().ok_or("missing subtype")? = 0x50;
+        *frame.get_mut(1).ok_or("missing flags")? |= 0x04;
+        let mut survey = Survey::new(SurveyLimits::default())?;
+        assert_eq!(
+            survey.observe(
+                WirelessInput::Ieee80211(&frame),
+                ObservationContext::new(1, 10)
+            ),
+            ObservationStatus::Incomplete
+        );
+
+        let assessment = assess(&survey, &policy()?, &[])?;
+        assert_eq!(passive_status(&assessment)?, CoverageStatus::Incomplete);
+        Ok(())
+    }
+
+    #[test]
     fn unknown_protected_mismatch_potential_incomplete() -> Result<(), Box<dyn std::error::Error>> {
         let mut survey = Survey::new(SurveyLimits::default())?;
-        let frame = beacon(Some(b"Corp"), Some(36), 0x0010, &rsn_unknown_akm())?;
+        let frame = beacon(
+            Some(b"Corp"),
+            Some(36),
+            0x0010,
+            &rsn_akms_with_capabilities(&[99], 0),
+        )?;
         assert_eq!(
             survey.observe(
                 WirelessInput::Ieee80211(&frame),

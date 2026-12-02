@@ -19,6 +19,8 @@ mod assembly_plan_fuzz;
 mod extensions;
 #[path = "workbench/observation.rs"]
 mod observation;
+#[path = "workbench/reconstruction.rs"]
+mod reconstruction;
 #[path = "workbench/recovery.rs"]
 mod recovery;
 #[path = "workbench/stream_messages.rs"]
@@ -498,26 +500,21 @@ fn receipt_entry_matches(
 
 fn exercise_reconstruction(input: &[u8]) {
     // Use paired fragments and TCP records with generated metadata and bounded payloads
-    let Some(frames) = generated_frames(input) else {
-        return;
-    };
-    let frame_lengths = frames
-        .iter()
-        .map(|frame| frame.bytes().len())
-        .collect::<Vec<_>>();
+    let bounded = input
+        .split_at(input.len().min(MAX_RECONSTRUCTION_PAYLOAD_BYTES))
+        .0;
+    let payload = if bounded.is_empty() { &[0] } else { bounded };
+    let frames = generated_frames(input, payload)
+        .unwrap_or_else(|| panic!("valid reconstruction fixture was rejected"));
     let report = reconstruct_frames(&frames)
         .unwrap_or_else(|_| panic!("generated bounded frames exceeded reconstruction limits"));
-    check_reconstruction_report(&report, &frame_lengths);
+    reconstruction::check_report(&report, &frames, payload);
     recovery::exercise_reconstructed_framing(&report);
 }
 
-fn generated_frames(input: &[u8]) -> Option<[CapturedFrame; 4]> {
-    let bounded = input
-        .get(..input.len().min(MAX_RECONSTRUCTION_PAYLOAD_BYTES))
-        .unwrap_or_default();
-    let tail = if bounded.is_empty() { &[0] } else { bounded };
+fn generated_frames(input: &[u8], payload: &[u8]) -> Option<[CapturedFrame; 4]> {
     let interface = u32::from(byte_at(input, 10));
-    let [first_fragment, last_fragment] = udp_fragments(input, interface, tail)?;
+    let [first_fragment, last_fragment] = udp_fragments(input, interface, payload)?;
     let sequence = u32::from_be_bytes([
         byte_at(input, 0),
         byte_at(input, 1),
@@ -525,8 +522,8 @@ fn generated_frames(input: &[u8]) -> Option<[CapturedFrame; 4]> {
         byte_at(input, 3),
     ]);
     let syn = tcp_frame(input, interface, sequence, 0x02, &[])?;
-    let payload = tcp_frame(input, interface, sequence.wrapping_add(1), 0x10, tail)?;
-    Some([first_fragment, last_fragment, syn, payload])
+    let tcp_payload = tcp_frame(input, interface, sequence.wrapping_add(1), 0x10, payload)?;
+    Some([first_fragment, last_fragment, syn, tcp_payload])
 }
 
 fn reconstruct_frames(
@@ -550,58 +547,6 @@ fn reconstruct_frames(
         reconstructor.observe(packet, frame)?;
     }
     reconstructor.finish()
-}
-
-fn check_reconstruction_report(
-    report: &l2_workbench::reconstruction::ReconstructionReport,
-    frame_lengths: &[usize],
-) {
-    assert_eq!(report.frames, 4);
-    assert_eq!(report.omitted_frames, 0);
-    assert!(
-        report
-            .datagrams
-            .iter()
-            .flat_map(|item| &item.origins)
-            .all(|origin| {
-                origin_is_bounded(
-                    origin.packet,
-                    origin.frame_offset,
-                    origin.length,
-                    frame_lengths,
-                )
-            })
-    );
-    assert!(report.udp.iter().all(|message| {
-        message.origins.iter().all(|origin| {
-            origin_is_bounded(
-                origin.packet,
-                origin.frame_offset,
-                origin.length,
-                frame_lengths,
-            ) && origin
-                .offset
-                .checked_add(origin.length)
-                .is_some_and(|end| end <= message.bytes.len())
-        })
-    }));
-    assert!(report.sessions.iter().all(|session| {
-        session.directions.iter().all(|direction| {
-            direction.origins.iter().all(|origin| {
-                origin_is_bounded(
-                    origin.packet,
-                    origin.frame_offset,
-                    origin.length,
-                    frame_lengths,
-                ) && direction.coverage.as_ref().is_some_and(|coverage| {
-                    origin
-                        .offset
-                        .checked_add(origin.length)
-                        .is_some_and(|end| end <= coverage.length)
-                })
-            })
-        })
-    }));
 }
 
 fn udp_fragments(input: &[u8], interface: u32, payload: &[u8]) -> Option<[CapturedFrame; 2]> {
@@ -685,19 +630,4 @@ fn ipv4_frame(
 
 fn byte_at(input: &[u8], offset: usize) -> u8 {
     input.get(offset).copied().unwrap_or_default()
-}
-
-fn origin_is_bounded(packet: u32, offset: usize, length: usize, frames: &[usize]) -> bool {
-    let Some(index) = packet
-        .checked_sub(1)
-        .and_then(|value| usize::try_from(value).ok())
-    else {
-        return false;
-    };
-    let Some(frame_length) = frames.get(index) else {
-        return false;
-    };
-    offset
-        .checked_add(length)
-        .is_some_and(|end| end <= *frame_length)
 }

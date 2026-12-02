@@ -4,7 +4,7 @@ use crate::{
         Direction, MessageContext, MessageRecord, ProtocolError, StreamExtractionReport,
         StreamMessageParser, StreamTransition, report_size,
     },
-    reconstruction::{ReconstructionReport, Stream, TcpSession},
+    reconstruction::{HandshakeStatus, ReconstructionReport, Stream, TcpSession},
 };
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -29,7 +29,7 @@ pub(super) fn session_split(
             ));
         }
         let scope = serde_json::to_string(&session.scope)?;
-        if session.generation_ambiguous {
+        if session.generation_ambiguous || session.handshake.status == HandshakeStatus::Ambiguous {
             ambiguous_group
                 .entry(AmbiguousGroupKey {
                     scope,
@@ -67,6 +67,8 @@ pub(super) fn extract_sessions(
 ) -> Result<Extraction, WorkflowError> {
     let receipt = ReconstructionReceipt {
         frames: reconstruction.frames,
+        first_record: reconstruction.first_record,
+        source_records: reconstruction.source_records,
         input_selection: reconstruction.input_selection,
         complete: reconstruction.complete,
         omitted_frames: reconstruction.omitted_frames,
