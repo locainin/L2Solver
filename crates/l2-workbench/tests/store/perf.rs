@@ -389,3 +389,103 @@ fn cohort_perf() -> Result<(), Box<dyn Error>> {
     );
     Ok(())
 }
+
+#[test]
+#[ignore = "manual performance contract"]
+fn cohort_prefix_perf() -> Result<(), Box<dyn Error>> {
+    let count = std::env::var("L2_PREFIX_RECORDS")
+        .ok()
+        .map(|value| value.parse::<usize>())
+        .transpose()?
+        .unwrap_or(65_536);
+    if count < 128 || count % 64 != 0 {
+        return Err("prefix benchmark requires at least 128 records divisible by 64".into());
+    }
+    let iterations = iterations("L2_PAIR_BENCH_ITERS")?;
+    let divisors = [64, 32, 16, 8, 4, 2];
+    let mut pairs = Vec::new();
+    for group in 0..divisors.len() {
+        let port = 40_000 + u16::try_from(group * 2)?;
+        pairs.push((
+            frames::tcp_ports(false, (port, 80), 0, 0x10, b"x")?,
+            frames::tcp_ports(false, (port + 1, 80), 0, 0x10, b"x")?,
+        ));
+    }
+    // Keep the first two records of every selection near the start of the capture
+    let mut frames = Vec::with_capacity(count);
+    for (first, second) in &pairs {
+        frames.extend([first.clone(), second.clone()]);
+    }
+    for (divisor, (first, second)) in divisors.into_iter().zip(&pairs) {
+        for record in 0..count / divisor - 2 {
+            frames.push(if record % 2 == 0 {
+                first.clone()
+            } else {
+                second.clone()
+            });
+        }
+    }
+    let filler = frames::tcp_ports(false, (41_000, 80), 0, 0x10, b"x")?;
+    frames.resize(count, filler);
+    let frame_length = frames.first().ok_or("prefix frame missing")?.bytes().len();
+    let directory = tempfile::tempdir()?;
+    let mut store = Store::create(directory.path(), Options::default())?;
+    let source = store
+        .ingest("prefix-perf.pcap", Cursor::new(capture(&frames)?))?
+        .source_id;
+    let mut fixture = Fixture {
+        _directory: directory,
+        store,
+        source,
+        source_records: count,
+        selected: 0,
+        expected_packets: Vec::new(),
+        frame_length,
+        flows: Vec::new(),
+        limits: Limits::default(),
+    };
+    for (mode, limits) in [
+        (
+            "frames",
+            Limits {
+                frames: 1,
+                ..Limits::default()
+            },
+        ),
+        (
+            "bytes",
+            Limits {
+                bytes: frame_length,
+                ..Limits::default()
+            },
+        ),
+    ] {
+        fixture.limits = limits;
+        for (group, divisor) in divisors.into_iter().enumerate() {
+            let first = u32::try_from(group * 2 + 1)?;
+            fixture.flows = [first, first + 1]
+                .into_iter()
+                .map(|number| {
+                    fixture
+                        .store
+                        .packet(&fixture.source, number)?
+                        .flow
+                        .ok_or("prefix flow missing".into())
+                })
+                .collect::<Result<Vec<_>, Box<dyn Error>>>()?;
+            fixture.selected = u64::try_from(count / divisor)?;
+            fixture.expected_packets = vec![first];
+            let hash = validate(&fixture, &investigate(&fixture)?)?;
+            let started = Instant::now();
+            for _ in 0..iterations {
+                black_box(investigate(black_box(&fixture))?);
+            }
+            println!(
+                "case=prefix_{mode}_1_{divisor} iterations={iterations} source_records={count} selected={} case_sha256={hash} elapsed_ns={}",
+                fixture.selected,
+                started.elapsed().as_nanos()
+            );
+        }
+    }
+    Ok(())
+}
