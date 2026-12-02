@@ -34,6 +34,8 @@ impl Survey {
         if !address.is_usable_unicast() {
             return true;
         }
+        // Group and unspecified BSSIDs cannot identify an associated access point
+        let bssid = bssid.filter(|address| address.is_usable_unicast());
         if let Some(existing) = self.stations.get_mut(&address) {
             existing.observe(bssid, sequence);
             return true;
@@ -63,12 +65,14 @@ impl Survey {
         normal_status
     }
 
+    #[must_use = "iterators are lazy and do nothing unless consumed"]
     pub fn access_points(
         &self,
     ) -> impl DoubleEndedIterator<Item = &AccessPoint> + ExactSizeIterator {
         self.access_points.values()
     }
 
+    #[must_use = "iterators are lazy and do nothing unless consumed"]
     pub fn stations(&self) -> impl DoubleEndedIterator<Item = &Station> + ExactSizeIterator {
         self.stations.values()
     }

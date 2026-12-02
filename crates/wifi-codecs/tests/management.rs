@@ -1,7 +1,7 @@
 pub use wifi_codecs::{
-    AkmSuite, CipherSuite, ElementKind, InformationElement, MAX_SECURITY_LIST_ENTRIES,
-    ManagementBody, ManagementError, PmfMode, SecurityError, SecurityProtocol, parse_management,
-    parse_security,
+    AkmSuite, CipherSuite, ElementKind, GroupManagementCipherSuite, InformationElement,
+    MAX_SECURITY_LIST_ENTRIES, ManagementBody, ManagementError, PmfMode, SecurityError,
+    SecurityProtocol, parse_management, parse_security,
 };
 use wifi_core::decode;
 
@@ -15,6 +15,7 @@ impl SecurityProfile {
         _pairwise_ciphers: Vec<CipherSuite>,
         _akms: Vec<AkmSuite>,
         _pmf: PmfMode,
+        _group_management_cipher: Option<GroupManagementCipherSuite>,
     ) -> Self {
         Self
     }
@@ -49,7 +50,10 @@ pub mod security {
 
         let mut exact = vec![16, 0];
         exact.extend_from_slice(&vec![0; 16 * 16]);
-        assert_eq!(parse_optional_pmkids(&mut Cursor::new(&exact)), Ok(()));
+        assert_eq!(
+            parse_optional_pmkids(&mut Cursor::new(&exact)),
+            Ok(GroupManagementCipherSuite::BipCmac128)
+        );
 
         let mut over = vec![17, 0];
         over.extend_from_slice(&vec![0; 17 * 16]);
@@ -73,10 +77,16 @@ pub mod security {
 
         let mut one = vec![1, 0];
         one.extend_from_slice(&[0; 16]);
-        assert_eq!(parse_optional_pmkids(&mut Cursor::new(&one)), Ok(()));
+        assert_eq!(
+            parse_optional_pmkids(&mut Cursor::new(&one)),
+            Ok(GroupManagementCipherSuite::BipCmac128)
+        );
 
         let group = [0, 0, 0, 0, 0, 0];
-        assert_eq!(parse_optional_pmkids(&mut Cursor::new(&group)), Ok(()));
+        assert_eq!(
+            parse_optional_pmkids(&mut Cursor::new(&group)),
+            Ok(GroupManagementCipherSuite::Unknown([0; 4]))
+        );
         assert_eq!(
             ensure_empty(&Cursor::new(&[1])),
             Err(SecurityError::TrailingBytes(1))
@@ -88,10 +98,28 @@ pub mod security {
         use crate::{PmfMode, SecurityError, SecurityProtocol};
 
         for (capabilities, expected) in [
-            (0_u16, Ok(PmfMode::Disabled)),
-            (0x0080, Ok(PmfMode::Capable)),
+            (
+                0_u16,
+                Ok((
+                    PmfMode::Disabled,
+                    Some(GroupManagementCipherSuite::BipCmac128),
+                )),
+            ),
+            (
+                0x0080,
+                Ok((
+                    PmfMode::Capable,
+                    Some(GroupManagementCipherSuite::BipCmac128),
+                )),
+            ),
             (0x0040, Err(SecurityError::InvalidPmf)),
-            (0x00c0, Ok(PmfMode::Required)),
+            (
+                0x00c0,
+                Ok((
+                    PmfMode::Required,
+                    Some(GroupManagementCipherSuite::BipCmac128),
+                )),
+            ),
         ] {
             let bytes = capabilities.to_le_bytes();
             assert_eq!(
@@ -102,7 +130,7 @@ pub mod security {
 
         assert_eq!(
             parse_tail(&mut Cursor::new(&[1, 0]), SecurityProtocol::WpaLegacy),
-            Ok(PmfMode::Disabled)
+            Ok((PmfMode::Disabled, None))
         );
     }
 }
@@ -172,6 +200,48 @@ fn beacon_exposes_fixed_fields_rsn() -> Result<(), Box<dyn std::error::Error>> {
     assert_eq!(security.pairwise_ciphers(), &[CipherSuite::Ccmp128]);
     assert_eq!(security.akms(), &[AkmSuite::Psk]);
     assert_eq!(security.pmf(), PmfMode::Required);
+    assert_eq!(
+        security.group_management_cipher(),
+        Some(GroupManagementCipherSuite::BipCmac128)
+    );
+    Ok(())
+}
+
+#[test]
+fn group_management_ciphers() -> Result<(), Box<dyn std::error::Error>> {
+    for (selector, expected) in [
+        (6, GroupManagementCipherSuite::BipCmac128),
+        (7, GroupManagementCipherSuite::NoGroupAddressedTraffic),
+        (11, GroupManagementCipherSuite::BipGmac128),
+        (12, GroupManagementCipherSuite::BipGmac256),
+        (13, GroupManagementCipherSuite::BipCmac256),
+        (
+            2,
+            GroupManagementCipherSuite::Unknown([0x00, 0x0f, 0xac, 2]),
+        ),
+        (
+            4,
+            GroupManagementCipherSuite::Unknown([0x00, 0x0f, 0xac, 4]),
+        ),
+        (
+            99,
+            GroupManagementCipherSuite::Unknown([0x00, 0x0f, 0xac, 99]),
+        ),
+    ] {
+        let mut raw = rsn_ie();
+        *raw.get_mut(1).ok_or("missing RSN length")? = 26;
+        raw.extend_from_slice(&0_u16.to_le_bytes());
+        raw.extend_from_slice(&[0x00, 0x0f, 0xac, selector]);
+        let bytes = management_frame(4, &raw);
+        let frame = decode(&bytes)?;
+        let decoded = parse_management(&frame)?;
+        let ManagementBody::ProbeRequest(probe) = decoded.body() else {
+            return Err("probe request was not recognized".into());
+        };
+        let element = probe.elements().first().ok_or("missing RSN element")?;
+        let security = parse_security(element)?;
+        assert_eq!(security.group_management_cipher(), Some(expected));
+    }
     Ok(())
 }
 
@@ -266,6 +336,22 @@ fn protected_management_body_not_parsed() -> Result<(), Box<dyn std::error::Erro
         parse_management(&frame),
         Err(ManagementError::ProtectedBody)
     );
+    Ok(())
+}
+
+#[test]
+fn fragmented_management_rejected() -> Result<(), Box<dyn std::error::Error>> {
+    for (more_fragments, fragment_number) in [(true, 0), (false, 1)] {
+        let mut bytes = management_frame(8, &[0; 12]);
+        if more_fragments {
+            *bytes.get_mut(1).ok_or("missing frame flags")? |= 0x04;
+        }
+        *bytes.get_mut(22).ok_or("missing sequence")? = fragment_number;
+        assert_eq!(
+            parse_management(&decode(&bytes)?),
+            Err(ManagementError::FragmentedBody)
+        );
+    }
     Ok(())
 }
 

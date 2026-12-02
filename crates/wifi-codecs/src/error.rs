@@ -5,6 +5,7 @@ use core::fmt;
 pub enum ManagementError {
     NotManagement,
     ProtectedBody,
+    FragmentedBody,
     TruncatedBody {
         context: &'static str,
         needed: usize,
@@ -45,6 +46,9 @@ impl fmt::Display for ManagementError {
             Self::NotManagement => formatter.write_str("802.11 frame is not management traffic"),
             Self::ProtectedBody => {
                 formatter.write_str("protected 802.11 management body cannot be decoded")
+            }
+            Self::FragmentedBody => {
+                formatter.write_str("fragmented 802.11 management body must be reassembled")
             }
             Self::TruncatedBody {
                 context,

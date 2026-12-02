@@ -95,6 +95,61 @@ fn pmf_policy_is_checked() -> Result<(), Box<dyn std::error::Error>> {
 }
 
 #[test]
+fn mixed_wpa_pmf_mismatch() -> Result<(), Box<dyn std::error::Error>> {
+    let mut elements = wpa();
+    elements.extend_from_slice(&rsn_sae_with(0x00c0));
+    let frame = beacon_with(EXPECTED_AP, b"Corp", 0x0010, &elements);
+    let mut survey = Survey::new(SurveyLimits::default())?;
+    survey.observe(
+        WirelessInput::Ieee80211(&frame),
+        ObservationContext::new(1, 10),
+    );
+
+    let assessment = assess(&survey, &policy_with_pmf(PmfRequirement::Required)?, &[])?;
+    assert_eq!(
+        assessment
+            .finding("WIFI-PMF-POLICY-001")
+            .map(wifi_audit::Finding::verdict),
+        Some(Verdict::Potential)
+    );
+    assert!(
+        assessment
+            .finding("WIFI-PMF-POLICY-001")
+            .ok_or("missing PMF finding")?
+            .observed()
+            .contains("legacy WPA")
+    );
+    assert_eq!(
+        assessment
+            .finding("WIFI-SEC-POLICY-001")
+            .map(wifi_audit::Finding::verdict),
+        Some(Verdict::Fail)
+    );
+    assert!(assessment.exposure("WIFI-ENC-MIXED").is_some());
+    Ok(())
+}
+
+#[test]
+fn weakest_rsn_pmf_policy() -> Result<(), Box<dyn std::error::Error>> {
+    let elements = [rsn_sae_with(0x0080), rsn_sae_with(0x00c0)].concat();
+    let frame = beacon_with(EXPECTED_AP, b"Corp", 0x0010, &elements);
+    let mut survey = Survey::new(SurveyLimits::default())?;
+    survey.observe(
+        WirelessInput::Ieee80211(&frame),
+        ObservationContext::new(1, 10),
+    );
+
+    let assessment = assess(&survey, &policy_with_pmf(PmfRequirement::Required)?, &[])?;
+    assert_eq!(
+        assessment
+            .finding("WIFI-PMF-POLICY-001")
+            .map(wifi_audit::Finding::verdict),
+        Some(Verdict::Fail)
+    );
+    Ok(())
+}
+
+#[test]
 fn incompatible_pmf_policy_stays_conservative() -> Result<(), Box<dyn std::error::Error>> {
     let cases = vec![
         (

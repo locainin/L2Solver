@@ -5,8 +5,7 @@ use super::{
     parsing::{channel_from_frequency, combine_status, ds_channel, ssid},
 };
 use crate::{
-    DiagnosticKind, ObservationContext, ObservationStatus, SecurityEvidence, SecurityMode,
-    WirelessInput,
+    DiagnosticKind, ObservationContext, ObservationStatus, SecurityEvidence, WirelessInput,
     model::{AccessPointObservation, fingerprint::MAX_SECURITY_PROFILES},
     security::summarize,
 };
@@ -76,7 +75,12 @@ impl Survey {
             (Some(previous_sequence), _, _) => context.sequence() < previous_sequence,
             (None, _, _) => false,
         };
-        if order_regressed {
+        // Untimed observations cannot erase the last known clock watermark
+        let time_regressed = context
+            .monotonic_ns()
+            .zip(self.monotonic_watermark_ns)
+            .is_some_and(|(current, previous)| current < previous);
+        if order_regressed || time_regressed {
             return Err(self.diagnostic(
                 context,
                 DiagnosticKind::Capture,
@@ -88,6 +92,9 @@ impl Survey {
         // Commit ordering only after every context invariant has passed
         self.last_sequence = Some(context.sequence());
         self.last_monotonic_ns = context.monotonic_ns();
+        if let Some(time) = context.monotonic_ns() {
+            self.monotonic_watermark_ns = Some(time);
+        }
         Ok(())
     }
 
@@ -209,6 +216,23 @@ impl Survey {
         radio: RadioMetadata,
         context: ObservationContext,
     ) -> ObservationStatus {
+        // A single management fragment cannot establish complete body evidence
+        if matches!(frame.kind(), FrameKind::Management(_)) && frame.is_fragmented() {
+            if matches!(
+                frame.kind(),
+                FrameKind::Management(ManagementSubtype::Beacon | ManagementSubtype::ProbeResponse)
+            ) && let Some(bssid) = frame.address3().filter(|value| value.is_usable_unicast())
+                && !self.store_partial_access_point(bssid, radio, context.sequence())
+            {
+                return ObservationStatus::ResourceLimited;
+            }
+            return self.diagnostic(
+                context,
+                DiagnosticKind::Management,
+                "fragmented management frame was not reassembled".into(),
+                ObservationStatus::Incomplete,
+            );
+        }
         match frame.kind() {
             FrameKind::Management(ManagementSubtype::Beacon | ManagementSubtype::ProbeResponse) => {
                 self.observe_access_point(frame, radio, context)
@@ -302,8 +326,7 @@ impl Survey {
             advertisement_complete,
         );
         // Unknown selectors remain valid evidence but cannot support a definite policy result
-        let security_complete =
-            advertisement_complete && !matches!(summary.mode, SecurityMode::UnknownProtected);
+        let security_complete = advertisement_complete && summary.suites_classified;
         let mut status = if malformed_security {
             ObservationStatus::Malformed
         } else {
@@ -509,8 +532,42 @@ impl Survey {
         frame: &WifiFrame<'_>,
         context: ObservationContext,
     ) -> ObservationStatus {
-        let Some((address, bssid)) = management_station(frame) else {
+        let Some((address, observed_bssid)) = management_station(frame) else {
             return ObservationStatus::Unsupported;
+        };
+        let bssid = if matches!(
+            frame.kind(),
+            FrameKind::Management(
+                ManagementSubtype::AssociationResponse | ManagementSubtype::ReassociationResponse
+            )
+        ) {
+            // A rejected response cannot replace an existing association
+            if frame.control().protected() {
+                None
+            } else {
+                match parse_management(frame) {
+                    Ok(decoded) => match decoded.body() {
+                        ManagementBody::AssociationResponse(body)
+                        | ManagementBody::ReassociationResponse(body)
+                            if body.status == 0 =>
+                        {
+                            observed_bssid.filter(|bssid| frame.transmitter() == Some(*bssid))
+                        }
+                        _ => None,
+                    },
+                    Err(error) => {
+                        return self.diagnostic(
+                            context,
+                            DiagnosticKind::Management,
+                            error.to_string(),
+                            ObservationStatus::Malformed,
+                        );
+                    }
+                }
+            }
+        } else {
+            // Management exchanges identify a station but do not prove association
+            None
         };
         if self.store_station(address, bssid, context.sequence()) {
             if frame.control().protected() {

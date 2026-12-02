@@ -277,6 +277,13 @@ impl<'a> WifiFrame<'a> {
         self.fields.sequence_control
     }
 
+    /// Return whether more fragments exist or this is a later fragment
+    #[must_use]
+    pub const fn is_fragmented(&self) -> bool {
+        self.control.raw() & 0x0400 != 0
+            || matches!(self.fields.sequence_control, Some(value) if value & 0x000f != 0)
+    }
+
     #[must_use]
     pub const fn qos_control(&self) -> Option<u16> {
         self.fields.qos_control
