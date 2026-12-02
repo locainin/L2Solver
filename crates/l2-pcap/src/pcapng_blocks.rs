@@ -196,15 +196,18 @@ pub fn read_block<R: Read>(
         };
         bytes.extend_from_slice(&magic);
     }
-    let mut body = vec![0; remaining];
+    // Read into the final block allocation so each body is copied only by the reader
+    bytes.resize(declared_length_usize, 0);
+    let body = bytes
+        .get_mut(prefix_length..)
+        .ok_or(Error::InvalidHeaderLayout)?;
     read_exact_counted(
         reader,
-        &mut body,
+        body,
         input_bytes,
         "PCAPNG block body",
         max_input_bytes,
     )?;
-    bytes.extend_from_slice(&body);
     let trailing = read_u32(&bytes, bytes.len() - BLOCK_TRAILER_LENGTH, order)?;
     if trailing != declared_length {
         return Err(Error::BlockLengthMismatch {
