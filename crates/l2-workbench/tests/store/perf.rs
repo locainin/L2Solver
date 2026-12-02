@@ -390,6 +390,53 @@ fn cohort_perf() -> Result<(), Box<dyn Error>> {
     Ok(())
 }
 
+fn prefix_fixture(count: usize, divisors: [usize; 6]) -> Result<Fixture, Box<dyn Error>> {
+    let mut pairs = Vec::new();
+    // Give each group its own two flows
+    for group in 0..divisors.len() {
+        let port = 40_000 + u16::try_from(group * 2)?;
+        pairs.push((
+            frames::tcp_ports(false, (port, 80), 0, 0x10, b"x")?,
+            frames::tcp_ports(false, (port + 1, 80), 0, 0x10, b"x")?,
+        ));
+    }
+    // Keep the first two records of every selection near the start of the capture
+    let mut frames = Vec::with_capacity(count);
+    for (first, second) in &pairs {
+        frames.extend([first.clone(), second.clone()]);
+    }
+    // Add records until each pair reaches its share of the capture
+    for (divisor, (first, second)) in divisors.into_iter().zip(&pairs) {
+        for record in 0..count / divisor - 2 {
+            frames.push(if record % 2 == 0 {
+                first.clone()
+            } else {
+                second.clone()
+            });
+        }
+    }
+    // Fill the rest with a separate flow to keep the selected shares fixed
+    let filler = frames::tcp_ports(false, (41_000, 80), 0, 0x10, b"x")?;
+    frames.resize(count, filler);
+    let frame_length = frames.first().ok_or("prefix frame missing")?.bytes().len();
+    let directory = tempfile::tempdir()?;
+    let mut store = Store::create(directory.path(), Options::default())?;
+    let source = store
+        .ingest("prefix-perf.pcap", Cursor::new(capture(&frames)?))?
+        .source_id;
+    Ok(Fixture {
+        _directory: directory,
+        store,
+        source,
+        source_records: count,
+        selected: 0,
+        expected_packets: Vec::new(),
+        frame_length,
+        flows: Vec::new(),
+        limits: Limits::default(),
+    })
+}
+
 #[test]
 #[ignore = "manual performance contract"]
 fn cohort_prefix_perf() -> Result<(), Box<dyn Error>> {
@@ -403,47 +450,7 @@ fn cohort_prefix_perf() -> Result<(), Box<dyn Error>> {
     }
     let iterations = iterations("L2_PAIR_BENCH_ITERS")?;
     let divisors = [64, 32, 16, 8, 4, 2];
-    let mut pairs = Vec::new();
-    for group in 0..divisors.len() {
-        let port = 40_000 + u16::try_from(group * 2)?;
-        pairs.push((
-            frames::tcp_ports(false, (port, 80), 0, 0x10, b"x")?,
-            frames::tcp_ports(false, (port + 1, 80), 0, 0x10, b"x")?,
-        ));
-    }
-    // Keep the first two records of every selection near the start of the capture
-    let mut frames = Vec::with_capacity(count);
-    for (first, second) in &pairs {
-        frames.extend([first.clone(), second.clone()]);
-    }
-    for (divisor, (first, second)) in divisors.into_iter().zip(&pairs) {
-        for record in 0..count / divisor - 2 {
-            frames.push(if record % 2 == 0 {
-                first.clone()
-            } else {
-                second.clone()
-            });
-        }
-    }
-    let filler = frames::tcp_ports(false, (41_000, 80), 0, 0x10, b"x")?;
-    frames.resize(count, filler);
-    let frame_length = frames.first().ok_or("prefix frame missing")?.bytes().len();
-    let directory = tempfile::tempdir()?;
-    let mut store = Store::create(directory.path(), Options::default())?;
-    let source = store
-        .ingest("prefix-perf.pcap", Cursor::new(capture(&frames)?))?
-        .source_id;
-    let mut fixture = Fixture {
-        _directory: directory,
-        store,
-        source,
-        source_records: count,
-        selected: 0,
-        expected_packets: Vec::new(),
-        frame_length,
-        flows: Vec::new(),
-        limits: Limits::default(),
-    };
+    let mut fixture = prefix_fixture(count, divisors)?;
     for (mode, limits) in [
         (
             "frames",
@@ -455,7 +462,7 @@ fn cohort_prefix_perf() -> Result<(), Box<dyn Error>> {
         (
             "bytes",
             Limits {
-                bytes: frame_length,
+                bytes: fixture.frame_length,
                 ..Limits::default()
             },
         ),
@@ -470,7 +477,7 @@ fn cohort_prefix_perf() -> Result<(), Box<dyn Error>> {
                         .store
                         .packet(&fixture.source, number)?
                         .flow
-                        .ok_or("prefix flow missing".into())
+                        .ok_or_else(|| "prefix flow missing".into())
                 })
                 .collect::<Result<Vec<_>, Box<dyn Error>>>()?;
             fixture.selected = u64::try_from(count / divisor)?;
