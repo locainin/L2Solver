@@ -151,9 +151,7 @@ pub struct ByteRun<'a> {
     pub bytes: &'a [u8],
 }
 impl Stream {
-    /// Borrow contiguous unique values; gaps, overlaps, and omitted observations split runs
-    #[must_use]
-    pub fn runs(&self) -> Vec<ByteRun<'_>> {
+    pub(crate) fn iter_runs(&self) -> impl Iterator<Item = ByteRun<'_>> {
         self.coverage
             .as_ref()
             .into_iter()
@@ -165,7 +163,12 @@ impl Stream {
                     bytes,
                 })
             })
-            .collect()
+    }
+
+    /// Borrow contiguous unique values; gaps, overlaps, and omitted observations split runs
+    #[must_use]
+    pub fn runs(&self) -> Vec<ByteRun<'_>> {
+        self.iter_runs().collect()
     }
 }
 

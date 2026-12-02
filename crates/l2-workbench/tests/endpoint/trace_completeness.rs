@@ -1,6 +1,6 @@
 use super::{
-    capture_source_id, case_for_frames, reconstruct, synthetic_capture, synthetic_tcp_frames,
-    tcp_frame, trace_sendto,
+    capture_source_id, case_for_frames, reconstruct, support::strace_sendto_line,
+    synthetic_capture, synthetic_tcp_frames, tcp_frame, trace_sendto, udp_frame,
 };
 use l2_capture::{CaptureMetadata, CapturedFrame, InterfaceId};
 use l2_workbench::{
@@ -289,6 +289,62 @@ fn ambiguous_fragment_id_match_unresolved() -> Result<(), Box<dyn Error>> {
     assert!(datagram.complete);
     assert!(datagram.identity_ambiguous);
     assert_incomplete_results(&case, &reconstruction, 4)
+}
+
+#[test]
+fn fragment_match_index() -> Result<(), Box<dyn Error>> {
+    let mut frames = (0_u16..128)
+        .map(|offset| {
+            udp_frame(
+                [192, 0, 2, 10],
+                [198, 51, 100, 20],
+                41_000 + offset,
+                53,
+                b"filler",
+            )
+        })
+        .collect::<Result<Vec<_>, _>>()?;
+    frames.extend(complete_udp_fragments()?);
+    let (case, source) = case_for_frames("fragment-index.pcap", &frames, 1)?;
+    let reconstruction = reconstruct(&frames, &source)?;
+    let mut needles = vec![b"abcdefgh".to_vec()];
+    for start in 0..8 {
+        for end in start + 1..=8 {
+            let needle = b"abcdefgh"
+                .get(start..end)
+                .ok_or("fragment needle missing")?;
+            if needle != b"abcdefgh" {
+                needles.push(needle.to_vec());
+            }
+            if needles.len() == 32 {
+                break;
+            }
+        }
+        if needles.len() == 32 {
+            break;
+        }
+    }
+    let trace_bytes = needles.iter().fold(Vec::new(), |mut bytes, needle| {
+        bytes.extend_from_slice(&strace_sendto_line(
+            "203.0.113.10:40000->203.0.113.20:53",
+            needle,
+        ));
+        bytes
+    });
+    let trace = parse_strace(&trace_bytes)?;
+    let mut unindexed_trace = trace.clone();
+    unindexed_trace.events.truncate(1);
+    let unindexed =
+        correlate_trace_with_capture(&unindexed_trace, &reconstruction, &case, Some(&source));
+    let indexed = correlate_trace_with_capture(&trace, &reconstruction, &case, Some(&source));
+    let first = indexed.first().ok_or("fragment correlation missing")?;
+
+    assert_eq!(trace.events.len(), 32);
+    assert_eq!(unindexed.first(), Some(first));
+    assert_eq!(first.status, TraceMatchStatus::Ambiguous);
+    assert_eq!(first.candidate_count, 1);
+    assert_eq!(first.captured_ranges, Vec::new());
+    Ok(())
 }
 
 #[test]

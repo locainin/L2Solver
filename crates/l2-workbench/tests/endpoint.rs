@@ -22,6 +22,8 @@ mod isolation;
 mod support;
 #[path = "endpoint/trace_completeness.rs"]
 mod trace_completeness;
+#[path = "endpoint/trace_match.rs"]
+mod trace_match;
 
 use serde_json::json;
 use std::{
@@ -602,6 +604,406 @@ fn trace_repeated_bytes_ambiguous() -> Result<(), Box<dyn Error>> {
 }
 
 #[test]
+fn trace_overlap_counts() -> Result<(), Box<dyn Error>> {
+    let cases: &[(&[u8], &[u8], u64, TraceMatchStatus)] = &[
+        (b"AAAAA", b"AAA", 3, TraceMatchStatus::Ambiguous),
+        (b"ABABA", b"ABA", 2, TraceMatchStatus::Ambiguous),
+        (b"ABABABABABA", b"ABABA", 4, TraceMatchStatus::Ambiguous),
+        (
+            b"ABACABACABABACABAC",
+            b"ABAC",
+            4,
+            TraceMatchStatus::Ambiguous,
+        ),
+        (b"UNIQUE", b"UNIQUE", 1, TraceMatchStatus::ExactUniqueMatch),
+        (b"SHORT", b"LONGER", 0, TraceMatchStatus::BytesNotObserved),
+    ];
+
+    for &(payload, needle, expected_count, expected_status) in cases {
+        let frame = udp_frame([192, 0, 2, 10], [198, 51, 100, 20], 40_000, 53, payload)?;
+        let mut case = Case::new();
+        let source = add_packet_source(&mut case, "overlap.pcap", 1, &frame)?;
+        let mut reconstructor = Reconstructor::new();
+        reconstructor.observe(1, &frame)?;
+        let reconstruction = reconstructor.finish_for_source(&source, 1)?;
+        let trace = trace_sendto("192.0.2.10:40000->198.51.100.20:53", needle)?;
+        let correlations =
+            correlate_trace_with_capture(&trace, &reconstruction, &case, Some(&source));
+        let result = correlations.first().ok_or("correlation missing")?;
+
+        assert_eq!(
+            result.candidate_count, expected_count,
+            "payload {payload:?}"
+        );
+        assert_eq!(result.status, expected_status, "payload {payload:?}");
+    }
+    Ok(())
+}
+
+#[test]
+fn trace_byte_matches() -> Result<(), Box<dyn Error>> {
+    let frame = udp_frame([192, 0, 2, 10], [198, 51, 100, 20], 40_000, 53, b"AZA")?;
+    let frames = [frame];
+    let (case, source) = case_for_frames("byte-match.pcap", &frames, 1)?;
+    let reconstruction = reconstruct(&frames, &source)?;
+
+    let unique = trace_sendto("192.0.2.10:40000->198.51.100.20:53", b"Z")?;
+    let result = correlate_trace_with_capture(&unique, &reconstruction, &case, Some(&source));
+    let result = result.first().ok_or("unique byte result missing")?;
+    assert_eq!(result.status, TraceMatchStatus::ExactUniqueMatch);
+    assert_eq!(result.candidate_count, 1);
+    assert_eq!(
+        result.captured_ranges.first().map(|range| range.offset),
+        Some(43)
+    );
+
+    let repeated = trace_sendto("192.0.2.10:40000->198.51.100.20:53", b"A")?;
+    let result = correlate_trace_with_capture(&repeated, &reconstruction, &case, Some(&source));
+    let result = result.first().ok_or("repeated byte result missing")?;
+    assert_eq!(result.status, TraceMatchStatus::Ambiguous);
+    assert_eq!(result.candidate_count, 2);
+    assert_eq!(result.captured_ranges, Vec::new());
+
+    let absent = trace_sendto("192.0.2.10:40000->198.51.100.20:53", b"Q")?;
+    let result = correlate_trace_with_capture(&absent, &reconstruction, &case, Some(&source));
+    let result = result.first().ok_or("absent byte result missing")?;
+    assert_eq!(result.status, TraceMatchStatus::BytesNotObserved);
+    assert_eq!(result.candidate_count, 0);
+
+    let frames = [
+        udp_frame([192, 0, 2, 10], [198, 51, 100, 20], 40_000, 53, b"Z")?,
+        udp_frame([192, 0, 2, 10], [198, 51, 100, 20], 40_000, 53, b"Z")?,
+    ];
+    let (case, source) = case_for_frames("byte-messages.pcap", &frames, 1)?;
+    let reconstruction = reconstruct(&frames, &source)?;
+    let result = correlate_trace_with_capture(&unique, &reconstruction, &case, Some(&source));
+    let result = result.first().ok_or("cross-message result missing")?;
+    assert_eq!(result.status, TraceMatchStatus::Ambiguous);
+    assert_eq!(result.candidate_count, 2);
+    Ok(())
+}
+
+#[test]
+fn trace_tcp_matches() -> Result<(), Box<dyn Error>> {
+    let mut frames = synthetic_tcp_frames(false)?;
+    frames.push(tcp_frame(
+        [192, 0, 2, 10],
+        [198, 51, 100, 20],
+        40_000,
+        443,
+        106,
+        0x18,
+        b"AAAAA",
+    )?);
+    let (case, source) = case_for_frames("tcp-match.pcap", &frames, 1)?;
+    let reconstruction = reconstruct(&frames, &source)?;
+    let cases: &[(&[u8], u64, TraceMatchStatus)] = &[
+        (b"AAA", 3, TraceMatchStatus::Ambiguous),
+        (b"AA", 4, TraceMatchStatus::Ambiguous),
+        (b"A", 5, TraceMatchStatus::Ambiguous),
+        (b"AAAAA", 1, TraceMatchStatus::ExactUniqueMatch),
+        (b"Z", 0, TraceMatchStatus::BytesNotObserved),
+        (b"AAAAAA", 0, TraceMatchStatus::BytesNotObserved),
+    ];
+
+    for &(needle, count, status) in cases {
+        let trace = parse_strace(&strace_tcp_bytes(IoDirection::OutOfProcess, 443, needle))?;
+        let result = correlate_trace_with_capture(&trace, &reconstruction, &case, Some(&source));
+        let result = result.first().ok_or("TCP match result missing")?;
+        assert_eq!(result.candidate_count, count, "needle {needle:?}");
+        assert_eq!(result.status, status, "needle {needle:?}");
+        if status == TraceMatchStatus::ExactUniqueMatch {
+            assert_eq!(
+                result.captured_ranges.first().map(|range| range.packet),
+                Some(5)
+            );
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn trace_tcp_gaps() -> Result<(), Box<dyn Error>> {
+    let mut frames = synthetic_tcp_frames(false)?;
+    frames.pop().ok_or("TCP payload missing")?;
+    frames.push(tcp_frame(
+        [192, 0, 2, 10],
+        [198, 51, 100, 20],
+        40_000,
+        443,
+        101,
+        0x18,
+        b"AB",
+    )?);
+    frames.push(tcp_frame(
+        [192, 0, 2, 10],
+        [198, 51, 100, 20],
+        40_000,
+        443,
+        105,
+        0x18,
+        b"CD",
+    )?);
+    let (case, source) = case_for_frames("tcp-gap.pcap", &frames, 1)?;
+    let reconstruction = reconstruct(&frames, &source)?;
+    let trace = parse_strace(&strace_tcp_bytes(IoDirection::OutOfProcess, 443, b"BC"))?;
+    let correlations = correlate_trace_with_capture(&trace, &reconstruction, &case, Some(&source));
+    let result = correlations.first().ok_or("gap result missing")?;
+
+    assert_eq!(result.candidate_count, 0);
+    assert_eq!(result.status, TraceMatchStatus::CaptureIncomplete);
+    Ok(())
+}
+
+#[test]
+fn trace_tcp_overflow() -> Result<(), Box<dyn Error>> {
+    let (case, mut reconstruction) = synthetic_capture(false)?;
+    let stream = reconstruction
+        .sessions
+        .first_mut()
+        .and_then(|session| session.directions.first_mut())
+        .ok_or("TCP stream missing")?;
+    let span = stream
+        .coverage
+        .as_mut()
+        .and_then(|coverage| coverage.spans.iter_mut().find(|span| span.bytes.is_some()))
+        .ok_or("observed TCP span missing")?;
+    span.offset = usize::MAX - 1;
+    let cases: &[(&[u8], u64, TraceMatchStatus)] = &[
+        (b"H", 1, TraceMatchStatus::CaptureProvenanceUnavailable),
+        (b"E", 0, TraceMatchStatus::Ambiguous),
+        (b"Z", 0, TraceMatchStatus::BytesNotObserved),
+    ];
+
+    for &(needle, count, status) in cases {
+        let trace = parse_strace(&strace_tcp_bytes(IoDirection::OutOfProcess, 443, needle))?;
+        let results = correlate_trace_with_capture(
+            &trace,
+            &reconstruction,
+            &case,
+            Some(capture_source_id(&case)?),
+        );
+        let result = results.first().ok_or("overflow result missing")?;
+        assert_eq!(result.candidate_count, count, "needle {needle:?}");
+        assert_eq!(result.status, status, "needle {needle:?}");
+    }
+
+    reconstruction
+        .sessions
+        .first_mut()
+        .and_then(|session| session.directions.first_mut())
+        .and_then(|stream| stream.coverage.as_mut())
+        .and_then(|coverage| coverage.spans.iter_mut().find(|span| span.bytes.is_some()))
+        .ok_or("observed TCP span missing")?
+        .offset = usize::MAX - 3;
+    for &(needle, count) in &[(b"LL".as_slice(), 0), (b"L".as_slice(), 1)] {
+        let trace = parse_strace(&strace_tcp_bytes(IoDirection::OutOfProcess, 443, needle))?;
+        let results = correlate_trace_with_capture(
+            &trace,
+            &reconstruction,
+            &case,
+            Some(capture_source_id(&case)?),
+        );
+        let result = results.first().ok_or("boundary result missing")?;
+        assert_eq!(result.candidate_count, count, "needle {needle:?}");
+        assert_eq!(
+            result.status,
+            TraceMatchStatus::Ambiguous,
+            "needle {needle:?}"
+        );
+    }
+    Ok(())
+}
+
+#[test]
+fn trace_duplicate_ranges() -> Result<(), Box<dyn Error>> {
+    let frame = udp_frame([192, 0, 2, 10], [198, 51, 100, 20], 40_000, 53, b"HELLO")?;
+    let mut case = Case::new();
+    let source = add_packet_source(&mut case, "duplicates.pcap", 1, &frame)?;
+    let mut reconstructor = Reconstructor::new();
+    reconstructor.observe(1, &frame)?;
+    let reconstruction = reconstructor.finish_for_source(&source, 1)?;
+    let line = strace_sendto_line("192.0.2.10:40000->198.51.100.20:53", b"HELLO");
+    let changed = strace_sendto_line("192.0.2.10:40000->198.51.100.20:54", b"HELLO");
+    let mut trace_bytes = line.clone();
+    trace_bytes.extend_from_slice(&line);
+    trace_bytes.extend_from_slice(&changed);
+    trace_bytes.extend_from_slice(&line);
+    let trace = parse_strace(&trace_bytes)?;
+    let correlations = correlate_trace_with_capture(&trace, &reconstruction, &case, Some(&source));
+    let first = correlations.first().ok_or("first correlation missing")?;
+    let second = correlations.get(1).ok_or("second correlation missing")?;
+    let changed = correlations.get(2).ok_or("changed correlation missing")?;
+    let fourth = correlations.get(3).ok_or("fourth correlation missing")?;
+    let first_event = trace.events.first().ok_or("first trace event missing")?;
+    let second_event = trace.events.get(1).ok_or("second trace event missing")?;
+    let fourth_event = trace.events.get(3).ok_or("fourth trace event missing")?;
+
+    assert_eq!(first.status, TraceMatchStatus::ExactUniqueMatch);
+    assert_eq!(first.candidate_count, 1);
+    assert_eq!(
+        first.captured_ranges.first().map(|range| range.packet),
+        Some(1)
+    );
+    assert_eq!(first.trace_source_range, first_event.source_range);
+    assert_eq!(second.status, TraceMatchStatus::ExactUniqueMatch);
+    assert_eq!(second.candidate_count, 1);
+    assert_eq!(
+        second.captured_ranges.first().map(|range| range.packet),
+        Some(1)
+    );
+    assert_eq!(second.trace_source_range, second_event.source_range);
+    assert_ne!(first.trace_source_range, second.trace_source_range);
+    let mut expected_second = first.clone();
+    expected_second.trace_source_range = second.trace_source_range.clone();
+    assert_eq!(&expected_second, second);
+    assert_eq!(changed.status, TraceMatchStatus::NoMatchingFlow);
+    assert_eq!(changed.candidate_count, 0);
+    assert_eq!(fourth.trace_source_range, fourth_event.source_range);
+    let mut expected_fourth = first.clone();
+    expected_fourth.trace_source_range = fourth.trace_source_range.clone();
+    assert_eq!(&expected_fourth, fourth);
+    Ok(())
+}
+
+#[test]
+fn trace_index_boundary() -> Result<(), Box<dyn Error>> {
+    let mut frames = (0_u16..31)
+        .map(|offset| {
+            udp_frame(
+                [192, 0, 2, 10],
+                [198, 51, 100, 20],
+                40_000 + offset,
+                53,
+                b"MATCH",
+            )
+        })
+        .collect::<Result<Vec<_>, _>>()?;
+    frames.push(udp6_frame(IPV6_CLIENT, IPV6_SERVER, 40_000, 53, b"MATCH")?);
+    frames.push(udp_frame(
+        [192, 0, 2, 10],
+        [198, 51, 100, 20],
+        40_000,
+        53,
+        b"MATCH",
+    )?);
+    let (case, source) = case_for_frames("indexed.pcap", &frames, 1)?;
+    let reconstruction = reconstruct(&frames, &source)?;
+    let mut trace_bytes = (0_u16..31).fold(Vec::new(), |mut bytes, offset| {
+        bytes.extend_from_slice(&strace_sendto_line(
+            &format!("192.0.2.10:{}->198.51.100.20:53", 40_000 + offset),
+            b"MATCH",
+        ));
+        bytes
+    });
+    trace_bytes.extend_from_slice(&strace_sendto_line(
+        "[2001:db8::1]:40000->[2001:db8::2]:53",
+        b"MATCH",
+    ));
+    let trace = parse_strace(&trace_bytes)?;
+    let mut below_threshold = trace.clone();
+    below_threshold.events.pop().ok_or("trace event missing")?;
+    let unindexed =
+        correlate_trace_with_capture(&below_threshold, &reconstruction, &case, Some(&source));
+    let correlations = correlate_trace_with_capture(&trace, &reconstruction, &case, Some(&source));
+
+    assert_eq!(
+        unindexed.as_slice(),
+        correlations.get(..31).ok_or("indexed results missing")?
+    );
+    assert_eq!(correlations.len(), 32);
+    for (index, correlation) in correlations.iter().enumerate() {
+        if index == 0 {
+            assert_eq!(correlation.status, TraceMatchStatus::Ambiguous);
+            assert_eq!(correlation.candidate_count, 2);
+            assert_eq!(correlation.captured_ranges, Vec::new());
+            continue;
+        }
+        assert_eq!(correlation.status, TraceMatchStatus::ExactUniqueMatch);
+        assert_eq!(correlation.candidate_count, 1);
+        let range = correlation
+            .captured_ranges
+            .first()
+            .ok_or("indexed packet range missing")?;
+        let (packet, offset) = if index == 31 {
+            (32, 31 * 47 + 62)
+        } else {
+            (index + 1, index * 47 + 42)
+        };
+        assert_eq!(range.packet, u64::try_from(packet)?);
+        assert_eq!(range.source, source);
+        assert_eq!(range.offset, u64::try_from(offset)?);
+        assert_eq!(range.length, 5);
+        assert_eq!(
+            correlation.trace_source_range,
+            trace
+                .events
+                .get(index)
+                .ok_or("indexed trace event missing")?
+                .source_range
+        );
+    }
+    Ok(())
+}
+
+#[test]
+fn trace_tcp_index() -> Result<(), Box<dyn Error>> {
+    let frames = indexed_tcp_frames()?;
+    let (case, source) = case_for_frames("indexed-tcp.pcap", &frames, 1)?;
+    let mut reconstruction = reconstruct(&frames, &source)?;
+    let trace_bytes = indexed_tcp_trace()?;
+    let trace = parse_strace(&trace_bytes)?;
+    let correlations = correlate_trace_with_capture(&trace, &reconstruction, &case, Some(&source));
+
+    assert_eq!(correlations.len(), 33);
+    for (index, correlation) in correlations
+        .get(..32)
+        .ok_or("TCP correlations missing")?
+        .iter()
+        .enumerate()
+    {
+        assert_eq!(correlation.status, TraceMatchStatus::ExactUniqueMatch);
+        assert_eq!(correlation.candidate_count, 1);
+        let packet = index / 2 * 5 + if index % 2 == 0 { 4 } else { 5 };
+        assert_eq!(
+            correlation
+                .captured_ranges
+                .first()
+                .map(|range| range.packet),
+            Some(u64::try_from(packet)?)
+        );
+    }
+    let missing = correlations.get(32).ok_or("missing-flow result missing")?;
+    assert_eq!(missing.status, TraceMatchStatus::NoMatchingFlow);
+    assert_eq!(missing.candidate_count, 0);
+
+    assert_eq!(reconstruction.sessions.len(), 16);
+    for session in &mut reconstruction.sessions {
+        session.handshake.status = HandshakeStatus::Ambiguous;
+    }
+    let ambiguous = correlate_trace_with_capture(&trace, &reconstruction, &case, Some(&source));
+    assert!(
+        ambiguous
+            .get(..32)
+            .ok_or("ambiguous correlations missing")?
+            .iter()
+            .all(|correlation| {
+                correlation.status == TraceMatchStatus::Ambiguous
+                    && correlation.candidate_count == 1
+                    && correlation.captured_ranges.is_empty()
+            })
+    );
+    assert_eq!(
+        ambiguous
+            .get(32)
+            .ok_or("ambiguous missing-flow result missing")?
+            .status,
+        TraceMatchStatus::CaptureIncomplete
+    );
+    Ok(())
+}
+
+#[test]
 fn trace_ambiguous_generation() -> Result<(), Box<dyn Error>> {
     let (case, mut reconstruction) = synthetic_capture(false)?;
     reconstruction
@@ -811,10 +1213,116 @@ fn trace_sendto(
     Ok(parse_strace(&line)?)
 }
 
+const TCP_HELLO_LINE: &[u8] = b"412 write(4<TCP:[192.0.2.10:40000->198.51.100.20:443]>, \"\\x48\\x45\\x4c\\x4c\\x4f\", 5) = 5\n";
+
+fn strace_tcp_line(direction: IoDirection, peer_port: u16, byte: u8) -> Vec<u8> {
+    strace_tcp_bytes(direction, peer_port, &[byte])
+}
+
+fn strace_tcp_bytes(direction: IoDirection, peer_port: u16, payload: &[u8]) -> Vec<u8> {
+    strace_tcp_flow(direction, 40_000, peer_port, payload)
+}
+
+fn strace_tcp_flow(
+    direction: IoDirection,
+    local_port: u16,
+    peer_port: u16,
+    payload: &[u8],
+) -> Vec<u8> {
+    let syscall = match direction {
+        IoDirection::IntoProcess => "read",
+        IoDirection::OutOfProcess => "write",
+    };
+    let mut line =
+        format!("412 {syscall}(4<TCP:[192.0.2.10:{local_port}->198.51.100.20:{peer_port}]>, \"")
+            .into_bytes();
+    for byte in payload {
+        line.extend_from_slice(format!("\\x{byte:02x}").as_bytes());
+    }
+    line.extend_from_slice(format!("\", {}) = {}\n", payload.len(), payload.len()).as_bytes());
+    line
+}
+
+fn indexed_tcp_frames() -> Result<Vec<CapturedFrame>, Box<dyn Error>> {
+    let mut frames = Vec::new();
+    for flow in 0_u16..16 {
+        let port = 40_000 + flow;
+        let outgoing = 0x80 + u8::try_from(flow)?;
+        let incoming = 0xa0 + u8::try_from(flow)?;
+        frames.extend([
+            tcp_frame(
+                [192, 0, 2, 10],
+                [198, 51, 100, 20],
+                port,
+                443,
+                100,
+                0x02,
+                b"",
+            )?,
+            tcp_frame(
+                [198, 51, 100, 20],
+                [192, 0, 2, 10],
+                443,
+                port,
+                500,
+                0x12,
+                b"",
+            )?,
+            tcp_frame(
+                [192, 0, 2, 10],
+                [198, 51, 100, 20],
+                port,
+                443,
+                101,
+                0x10,
+                b"",
+            )?,
+            tcp_frame(
+                [192, 0, 2, 10],
+                [198, 51, 100, 20],
+                port,
+                443,
+                101,
+                0x18,
+                &[outgoing],
+            )?,
+            tcp_frame(
+                [198, 51, 100, 20],
+                [192, 0, 2, 10],
+                443,
+                port,
+                501,
+                0x18,
+                &[incoming],
+            )?,
+        ]);
+    }
+    Ok(frames)
+}
+
+fn indexed_tcp_trace() -> Result<Vec<u8>, Box<dyn Error>> {
+    let mut trace = Vec::new();
+    for flow in 0_u16..16 {
+        let port = 40_000 + flow;
+        trace.extend_from_slice(&strace_tcp_flow(
+            IoDirection::OutOfProcess,
+            port,
+            443,
+            &[0x80 + u8::try_from(flow)?],
+        ));
+        trace.extend_from_slice(&strace_tcp_flow(
+            IoDirection::IntoProcess,
+            port,
+            443,
+            &[0xa0 + u8::try_from(flow)?],
+        ));
+    }
+    trace.extend_from_slice(&strace_tcp_line(IoDirection::OutOfProcess, 444, 0x80));
+    Ok(trace)
+}
+
 fn tcp_hello_trace() -> Result<l2_workbench::endpoint::TraceIoReport, Box<dyn Error>> {
-    Ok(parse_strace(
-        b"412 write(4<TCP:[192.0.2.10:40000->198.51.100.20:443]>, \"\\x48\\x45\\x4c\\x4c\\x4f\", 5) = 5\n",
-    )?)
+    Ok(parse_strace(TCP_HELLO_LINE)?)
 }
 
 fn capture_source_id(case: &Case) -> Result<&str, Box<dyn Error>> {
@@ -1021,6 +1529,41 @@ fn udp_frame(
         ),
     )?)
 }
+
+fn udp6_frame(
+    source: [u8; 16],
+    destination: [u8; 16],
+    source_port: u16,
+    destination_port: u16,
+    payload: &[u8],
+) -> Result<CapturedFrame, Box<dyn Error>> {
+    let udp_length = u16::try_from(8 + payload.len())?;
+    let mut bytes = vec![2, 0, 0, 0, 0, 2, 2, 0, 0, 0, 0, 1, 0x86, 0xdd];
+    bytes.extend_from_slice(&[0x60, 0, 0, 0]);
+    bytes.extend_from_slice(&udp_length.to_be_bytes());
+    bytes.extend_from_slice(&[17, 64]);
+    bytes.extend_from_slice(&source);
+    bytes.extend_from_slice(&destination);
+    bytes.extend_from_slice(&source_port.to_be_bytes());
+    bytes.extend_from_slice(&destination_port.to_be_bytes());
+    bytes.extend_from_slice(&udp_length.to_be_bytes());
+    bytes.extend_from_slice(&0_u16.to_be_bytes());
+    bytes.extend_from_slice(payload);
+    let original_length = u32::try_from(bytes.len())?;
+    Ok(CapturedFrame::new(
+        bytes,
+        CaptureMetadata::unknown(
+            InterfaceId {
+                section: 0,
+                index: 0,
+            },
+            original_length,
+        ),
+    )?)
+}
+
+const IPV6_CLIENT: [u8; 16] = [0x20, 1, 0x0d, 0xb8, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1];
+const IPV6_SERVER: [u8; 16] = [0x20, 1, 0x0d, 0xb8, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 2];
 
 fn add_packet_source(
     case: &mut Case,
