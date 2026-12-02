@@ -51,6 +51,27 @@ fn trace_match_differential() -> Result<(), Box<dyn Error>> {
 }
 
 #[test]
+fn short_then_match() -> Result<(), Box<dyn Error>> {
+    let frames = [
+        udp_frame([192, 0, 2, 10], [198, 51, 100, 20], 40_000, 53, b"A")?,
+        udp_frame([192, 0, 2, 10], [198, 51, 100, 20], 40_000, 53, b"ABC")?,
+    ];
+    let (case, source) = case_for_frames("lazy-matcher.pcap", &frames, 1)?;
+    let reconstruction = reconstruct(&frames, &source)?;
+    let trace = trace_sendto("192.0.2.10:40000->198.51.100.20:53", b"ABC")?;
+    let results = correlate_trace_with_capture(&trace, &reconstruction, &case, Some(&source));
+    let result = results.first().ok_or("correlation missing")?;
+
+    assert_eq!(result.status, TraceMatchStatus::ExactUniqueMatch);
+    assert_eq!(result.candidate_count, 1);
+    assert_eq!(
+        result.captured_ranges.first().map(|range| range.packet),
+        Some(2)
+    );
+    Ok(())
+}
+
+#[test]
 fn udp_origin_coverage() -> Result<(), Box<dyn Error>> {
     let frame = udp_frame([192, 0, 2, 10], [198, 51, 100, 20], 40_000, 53, b"HELLO")?;
     let frames = [frame];
