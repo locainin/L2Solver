@@ -1,5 +1,10 @@
-use super::{case_for_frames, reconstruct, trace_sendto, udp_frame};
-use l2_workbench::endpoint::{TraceMatchStatus, correlate_trace_with_capture};
+use super::{
+    case_for_frames, reconstruct, strace_tcp_bytes, synthetic_tcp_frames, tcp_frame, trace_sendto,
+    udp_frame,
+};
+use l2_workbench::endpoint::{
+    IoDirection, TraceMatchStatus, correlate_trace_with_capture, parse_strace,
+};
 use std::error::Error;
 
 #[test]
@@ -41,6 +46,100 @@ fn trace_match_differential() -> Result<(), Box<dyn Error>> {
                 }
             }
         }
+    }
+    Ok(())
+}
+
+#[test]
+fn udp_origin_coverage() -> Result<(), Box<dyn Error>> {
+    let frame = udp_frame([192, 0, 2, 10], [198, 51, 100, 20], 40_000, 53, b"HELLO")?;
+    let frames = [frame];
+    let (case, source) = case_for_frames("udp-origins.pcap", &frames, 1)?;
+    let mut reconstruction = reconstruct(&frames, &source)?;
+    let origin = reconstruction
+        .udp
+        .first()
+        .and_then(|message| message.origins.first())
+        .ok_or("UDP origin missing")?
+        .clone();
+    assert_eq!(origin.length, 5);
+    let trace = trace_sendto("192.0.2.10:40000->198.51.100.20:53", b"HELLO")?;
+
+    for length in [5, 4, 0] {
+        let message = reconstruction
+            .udp
+            .first_mut()
+            .ok_or("UDP message missing")?;
+        message.origins.clear();
+        if length > 0 {
+            let mut partial = origin.clone();
+            partial.length = length;
+            message.origins.push(partial);
+        }
+        let correlations =
+            correlate_trace_with_capture(&trace, &reconstruction, &case, Some(&source));
+        let result = correlations.first().ok_or("correlation missing")?;
+        assert_eq!(result.candidate_count, 1, "origin length {length}");
+        if length == 5 {
+            assert_eq!(result.status, TraceMatchStatus::ExactUniqueMatch);
+            let range = result
+                .captured_ranges
+                .first()
+                .ok_or("packet range missing")?;
+            assert_eq!(
+                (&range.source, range.packet, range.offset, range.length),
+                (&source, 1, 42, 5)
+            );
+            assert_eq!(result.captured_ranges.len(), 1);
+        } else {
+            assert_eq!(
+                result.status,
+                TraceMatchStatus::CaptureProvenanceUnavailable,
+                "origin length {length}"
+            );
+            assert!(result.captured_ranges.is_empty(), "origin length {length}");
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn tcp_gap_ambiguity() -> Result<(), Box<dyn Error>> {
+    let mut frames = synthetic_tcp_frames(false)?;
+    frames.push(tcp_frame(
+        [192, 0, 2, 10],
+        [198, 51, 100, 20],
+        40_000,
+        443,
+        111,
+        0x18,
+        b"ELLO",
+    )?);
+    let (case, source) = case_for_frames("tcp-gap-ambiguity.pcap", &frames, 1)?;
+    let mut reconstruction = reconstruct(&frames, &source)?;
+    let stream = reconstruction
+        .sessions
+        .first_mut()
+        .and_then(|session| session.directions.first_mut())
+        .ok_or("TCP stream missing")?;
+    assert_eq!(stream.runs().len(), 2);
+    stream.origins.retain(|origin| origin.packet != 4);
+
+    for (needle, status, count) in [
+        (
+            b"HELLO".as_slice(),
+            TraceMatchStatus::CaptureProvenanceUnavailable,
+            1,
+        ),
+        (b"ELLO".as_slice(), TraceMatchStatus::Ambiguous, 2),
+    ] {
+        let trace = parse_strace(&strace_tcp_bytes(IoDirection::OutOfProcess, 443, needle))?;
+        let correlations =
+            correlate_trace_with_capture(&trace, &reconstruction, &case, Some(&source));
+        let result = correlations.first().ok_or("correlation missing")?;
+        assert_eq!(result.status, status, "needle {needle:?}");
+        assert_eq!(result.candidate_count, count, "needle {needle:?}");
+        assert!(result.captured_ranges.is_empty(), "needle {needle:?}");
     }
     Ok(())
 }
