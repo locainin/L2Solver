@@ -5,6 +5,9 @@ use std::io::{self, Cursor, Read};
 pub mod common;
 use common::pcapng::*;
 
+#[path = "pcapng/stream.rs"]
+mod stream;
+
 #[test]
 fn reads_enhanced_packet_metadata() -> Result<(), Box<dyn std::error::Error>> {
     let tsresol = [9];
