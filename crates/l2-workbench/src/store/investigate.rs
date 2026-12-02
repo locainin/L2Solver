@@ -474,9 +474,7 @@ fn flow_prefix_end(store: &Store, flow: i64, prefix_records: u64) -> Result<u32>
     if prefix_records == 0 {
         return Ok(0);
     }
-    let offset = prefix_records
-        .checked_sub(1)
-        .ok_or_else(|| invalid("retained flow prefix offset underflowed"))?;
+    let offset = prefix_records - 1;
     Ok(store.connection.query_row(
         "SELECT number FROM packets WHERE flow=?1 ORDER BY number LIMIT 1 OFFSET ?2",
         rusqlite::params![flow, i64::try_from(offset)?],
@@ -576,15 +574,14 @@ fn build_flow_page(
         flow_selected_records: request.total_records,
         prefix_records_skipped: request.prefix_records,
         selected_records,
-        retained_records: selected_records,
-        omitted_records: 0,
     };
     // Keep page and selection receipts before optional analysis can exhaust Case quotas
     let mut initial = initial_store_case(source, budget)?;
     add_flow_page_evidence(&mut initial, source, metadata)?;
     let mut result =
         build_selected_with_case(input, selected_records, request.limits, initial.case)?;
-    let retained_records = capture_summary_retained_records(&result)?;
+    let retained_records = capture_summary_retained_records(&result)
+        .ok_or_else(|| invalid("flow page is missing its retained record count"))?;
     if retained_records != selected_records {
         return Err(invalid(
             "bounded flow page did not retain every selected record",
@@ -652,8 +649,6 @@ struct FlowPageMetadata {
     flow_selected_records: u64,
     prefix_records_skipped: u64,
     selected_records: u64,
-    retained_records: u64,
-    omitted_records: u64,
 }
 
 fn add_flow_page_evidence(
@@ -661,24 +656,23 @@ fn add_flow_page_evidence(
     source: &super::Source,
     metadata: FlowPageMetadata,
 ) -> Result<()> {
-    let retention_limits: [RecordRetentionLimit; 0] = [];
-    let requested_flows = [metadata.flow];
-    let selected_flows = [metadata.flow];
+    let flows = [metadata.flow];
     let flow_counts = [FlowContribution {
         flow_id: metadata.flow,
         packet_records: metadata.selected_records,
     }];
+    // Each page must retain every selected record or the analysis returns an error
     add_flow_evidence(
         result,
         &FlowEvidence {
-            requested_flows: &requested_flows,
-            selected_flows: &selected_flows,
+            requested_flows: &flows,
+            selected_flows: &flows,
             flow_counts: &flow_counts,
             source_id: &source.source_id,
             total: metadata.selected_records,
-            retained: metadata.retained_records,
-            omitted: metadata.omitted_records,
-            retention_limits: &retention_limits,
+            retained: metadata.selected_records,
+            omitted: 0,
+            retention_limits: &[],
         },
     )?;
     result.case.add_node(
@@ -693,14 +687,14 @@ fn add_flow_page_evidence(
             "flow_selected_records": metadata.flow_selected_records,
             "prefix_records_skipped": metadata.prefix_records_skipped,
             "selected_records": metadata.selected_records,
-            "retained_records": metadata.retained_records,
-            "omitted_records": metadata.omitted_records,
+            "retained_records": metadata.selected_records,
+            "omitted_records": 0,
         }),
     )?;
     Ok(())
 }
 
-fn capture_summary_retained_records(result: &BuildResult) -> Result<u64> {
+pub(super) fn capture_summary_retained_records(result: &BuildResult) -> Option<u64> {
     result
         .case
         .nodes()
@@ -708,7 +702,6 @@ fn capture_summary_retained_records(result: &BuildResult) -> Result<u64> {
         .find(|node| node.kind == "capture_summary")
         .and_then(|node| node.details.get("retained_frames"))
         .and_then(serde_json::Value::as_u64)
-        .ok_or_else(|| invalid("flow page is missing its retained record count"))
 }
 
 fn add_flow_evidence(result: &mut BuildResult, evidence: &FlowEvidence<'_>) -> Result<()> {
@@ -741,57 +734,46 @@ fn add_flow_evidence(result: &mut BuildResult, evidence: &FlowEvidence<'_>) -> R
 fn flow_selection_details(
     evidence: &FlowEvidence<'_>,
 ) -> serde_json::Map<String, serde_json::Value> {
-    let mut details = serde_json::Map::new();
-    details.insert("representation".to_owned(), serde_json::json!("json_blob"));
-    details.insert(
-        "receipt_schema_version".to_owned(),
-        serde_json::json!(FLOW_SELECTION_RECEIPT_SCHEMA_VERSION),
-    );
-    details.insert(
-        "flow_count".to_owned(),
-        serde_json::json!(evidence.selected_flows.len()),
-    );
-    details.insert(
-        "requested_flow_count".to_owned(),
-        serde_json::json!(evidence.requested_flows.len()),
-    );
-    details.insert(
-        "duplicate_flow_selections_removed".to_owned(),
-        serde_json::json!(evidence.requested_flows.len() - evidence.selected_flows.len()),
-    );
-    details.insert(
-        "selected_records".to_owned(),
-        serde_json::json!(evidence.total),
-    );
-    details.insert(
-        "retained_input_records".to_owned(),
-        serde_json::json!(evidence.retained),
-    );
-    details.insert(
-        "omitted_records".to_owned(),
-        serde_json::json!(evidence.omitted),
-    );
     let retention_status = if evidence.omitted == 0 {
         RecordRetentionStatus::Complete
     } else {
         RecordRetentionStatus::ResourceTruncatedPrefix
     };
-    details.insert(
-        "retention_status".to_owned(),
-        serde_json::json!(retention_status),
-    );
-    details.insert(
-        "retention_limits".to_owned(),
-        serde_json::json!(evidence.retention_limits),
-    );
-    details.insert(
-        "source_id".to_owned(),
-        serde_json::json!(evidence.source_id),
-    );
-    details.insert(
-        "predicate".to_owned(),
-        serde_json::json!(FLOW_SELECTION_PREDICATE),
-    );
+    let mut details: serde_json::Map<String, serde_json::Value> = [
+        ("representation", serde_json::json!("json_blob")),
+        (
+            "receipt_schema_version",
+            serde_json::json!(FLOW_SELECTION_RECEIPT_SCHEMA_VERSION),
+        ),
+        (
+            "flow_count",
+            serde_json::json!(evidence.selected_flows.len()),
+        ),
+        (
+            "requested_flow_count",
+            serde_json::json!(evidence.requested_flows.len()),
+        ),
+        (
+            "duplicate_flow_selections_removed",
+            serde_json::json!(evidence.requested_flows.len() - evidence.selected_flows.len()),
+        ),
+        ("selected_records", serde_json::json!(evidence.total)),
+        (
+            "retained_input_records",
+            serde_json::json!(evidence.retained),
+        ),
+        ("omitted_records", serde_json::json!(evidence.omitted)),
+        ("retention_status", serde_json::json!(retention_status)),
+        (
+            "retention_limits",
+            serde_json::json!(evidence.retention_limits),
+        ),
+        ("source_id", serde_json::json!(evidence.source_id)),
+        ("predicate", serde_json::json!(FLOW_SELECTION_PREDICATE)),
+    ]
+    .into_iter()
+    .map(|(key, value)| (key.to_owned(), value))
+    .collect();
     if let [flow_id] = evidence.requested_flows {
         details.insert("flow_id".to_owned(), serde_json::json!(flow_id));
     }
