@@ -8,8 +8,8 @@ const CACHE_ENTRIES: usize = 4;
 
 #[derive(Clone, Copy, Eq, PartialEq)]
 struct EventKey<'a> {
-    // Most distinct trace buffers fail this comparison before the full payload check
-    byte_tag: u8,
+    // A scalar tail tag rejects common long-prefix misses before full payload equality
+    byte_tag: u64,
     direction: IoDirection,
     socket: &'a SocketTuple,
     bytes: &'a [u8],
@@ -20,8 +20,13 @@ impl<'a> EventKey<'a> {
         if !event.bytes_complete || event.bytes.is_empty() {
             return None;
         }
+        let byte_tag = if let Some(tail) = event.bytes.last_chunk::<8>() {
+            u64::from_le_bytes(*tail)
+        } else {
+            u64::from(*event.bytes.last()?)
+        };
         Some(Self {
-            byte_tag: *event.bytes.last()?,
+            byte_tag,
             direction: event.direction,
             socket: event.socket.as_ref()?,
             bytes: &event.bytes,
