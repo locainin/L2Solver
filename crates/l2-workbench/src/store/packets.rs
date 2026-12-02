@@ -38,7 +38,26 @@ pub(super) fn read_frame(
     file: &mut File,
     packet: &Packet,
 ) -> Result<CapturedFrame> {
-    let (original, ticks, framing, format, context,digest): (u32,Option<Vec<u8>>,u64,u32,String,Vec<u8>) = connection.prepare_cached("SELECT p.original_length,p.ticks,p.framing_offset,p.format,c.value,p.sha256 FROM packets p JOIN sources s ON s.id=p.source JOIN contexts c ON c.id=p.context WHERE s.sha256=?1 AND p.number=?2")?.query_row(params![packet.source_id,packet.number], |row| Ok((row.get(0)?,row.get(1)?,row.get(2)?,row.get(3)?,row.get(4)?,row.get(5)?)))?;
+    // Stable parameter types let SQLite reuse this fixed STAT4 query plan for every frame
+    let (original, ticks, framing, format, context, digest): (
+        u32,
+        Option<Vec<u8>>,
+        u64,
+        u32,
+        String,
+        Vec<u8>,
+    ) = connection
+        .prepare_cached("SELECT p.original_length,p.ticks,p.framing_offset,p.format,c.value,p.sha256 FROM packets p JOIN sources s ON s.id=p.source JOIN contexts c ON c.id=p.context WHERE s.sha256=CAST(?1 AS TEXT) AND p.number=CAST(?2 AS INTEGER)")?
+        .query_row(params![packet.source_id, packet.number], |row| {
+            Ok((
+                row.get(0)?,
+                row.get(1)?,
+                row.get(2)?,
+                row.get(3)?,
+                row.get(4)?,
+                row.get(5)?,
+            ))
+        })?;
     if packet.range.length > u64::from(l2_pcap::MAX_FRAME_LENGTH)
         || packet
             .range
