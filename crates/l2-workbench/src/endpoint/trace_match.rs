@@ -292,7 +292,7 @@ fn scan_tcp_stream(
             .then(|| {
                 let start = run.offset + summary.first;
                 let end = start + event.bytes.len();
-                tcp_candidate(stream, start, end, packet_ranges)
+                provenance_candidate(&stream.origins, start, end, packet_ranges)
             });
         record_matches(summary.count, candidate, candidates);
 
@@ -318,18 +318,18 @@ fn endpoint_matches(captured: &crate::reconstruction::Endpoint, observed: &Socke
     network_address_matches(captured.address, observed.address) && captured.port == observed.port
 }
 
-fn tcp_candidate(
-    stream: &Stream,
+fn provenance_candidate(
+    origins: &[Origin],
     start: usize,
     end: usize,
     packet_ranges: &HashMap<u32, PacketSource>,
 ) -> Candidate {
     let mut ranges = Vec::new();
     let mut covered = Vec::new();
-    for origin in &stream.origins {
+    for origin in origins {
         append_origin_intersection(origin, start, end, packet_ranges, &mut ranges, &mut covered);
     }
-    let provenance_complete = covers_interval(&covered, start, end);
+    let provenance_complete = covers_interval(&mut covered, start, end);
     Candidate {
         ranges,
         provenance_complete,
@@ -363,11 +363,10 @@ fn append_origin_intersection(
     covered.push((start, end));
 }
 
-fn covers_interval(ranges: &[(usize, usize)], start: usize, end: usize) -> bool {
-    let mut intervals = ranges.to_vec();
-    intervals.sort_unstable();
+fn covers_interval(ranges: &mut [(usize, usize)], start: usize, end: usize) -> bool {
+    ranges.sort_unstable();
     let mut cursor = start;
-    for (range_start, range_end) in intervals {
+    for &(range_start, range_end) in ranges.iter() {
         if range_start > cursor {
             return false;
         }
@@ -418,7 +417,14 @@ fn scan_udp_message(
     let candidate = (summary.count == 1
         && candidates.candidate_count == 0
         && message.fragment_candidate.is_none())
-    .then(|| udp_candidate(message, summary.first, event.bytes.len(), packet_ranges));
+    .then(|| {
+        provenance_candidate(
+            &message.origins,
+            summary.first,
+            summary.first.saturating_add(event.bytes.len()),
+            packet_ranges,
+        )
+    });
     record_matches(summary.count, candidate, candidates);
 }
 
@@ -435,24 +441,6 @@ fn udp_direction_matches(
         && message.source.port == source.port
         && network_address_matches(message.destination.address, destination.address)
         && message.destination.port == destination.port
-}
-
-fn udp_candidate(
-    message: &UdpMessage,
-    start: usize,
-    length: usize,
-    packet_ranges: &HashMap<u32, PacketSource>,
-) -> Candidate {
-    let end = start.saturating_add(length);
-    let mut ranges = Vec::new();
-    let mut covered = Vec::new();
-    for origin in &message.origins {
-        append_origin_intersection(origin, start, end, packet_ranges, &mut ranges, &mut covered);
-    }
-    Candidate {
-        provenance_complete: covers_interval(&covered, start, end),
-        ranges,
-    }
 }
 
 fn record_matches(count: u64, candidate: Option<Candidate>, candidates: &mut CandidateAccumulator) {
