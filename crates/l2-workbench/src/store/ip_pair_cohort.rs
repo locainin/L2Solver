@@ -1,8 +1,8 @@
-use super::{Flow, FlowCohortAnalysis, FlowCohortCoverage, Result, Store, invalid};
-use crate::{
-    investigation::BuildResult,
-    reconstruction::{Limits, Reconstructor},
+use super::{
+    Flow, FlowCohortAnalysis, FlowCohortCoverage, Result, Store, invalid,
+    investigate::capture_summary_retained_records,
 };
+use crate::reconstruction::{Limits, Reconstructor};
 use rusqlite::params;
 
 struct PairKey {
@@ -151,7 +151,8 @@ impl Store {
             ));
         }
         let result = self.investigate_flows(&flow_ids, limits)?;
-        let retained = retained_records(&result)?;
+        let retained = capture_summary_retained_records(&result)
+            .ok_or_else(|| invalid("cohort analysis is missing its retained record count"))?;
         if retained > selected {
             return Err(invalid("cohort retained more records than it selected"));
         }
@@ -325,17 +326,6 @@ fn chunk_record_count(flows: &[Flow]) -> Result<u64> {
     flows
         .iter()
         .try_fold(0_u64, |count, flow| add(count, flow.packets))
-}
-
-fn retained_records(result: &BuildResult) -> Result<u64> {
-    result
-        .case
-        .nodes()
-        .iter()
-        .find(|node| node.kind == "capture_summary")
-        .and_then(|node| node.details.get("retained_frames"))
-        .and_then(serde_json::Value::as_u64)
-        .ok_or_else(|| invalid("cohort analysis is missing its retained record count"))
 }
 
 fn add(current: u64, increment: u64) -> Result<u64> {

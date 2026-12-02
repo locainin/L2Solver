@@ -1,5 +1,6 @@
 use super::{capture, frames};
 use l2_workbench::{
+    evidence::{ReceiptVerificationLimits, verify_index_flow_selection},
     reconstruction::Limits,
     sha256,
     store::{FlowPageError, Options, Store},
@@ -7,7 +8,7 @@ use l2_workbench::{
 use std::{error::Error, fs, io::Cursor};
 
 #[test]
-fn flow_frame_packet_exact_bytes() -> Result<(), Box<dyn Error>> {
+fn frame_bytes() -> Result<(), Box<dyn Error>> {
     let temporary = tempfile::tempdir()?;
     let frames = [
         frames::tcp(false, 100, 2, b"")?,
@@ -44,7 +45,7 @@ fn flow_frame_packet_exact_bytes() -> Result<(), Box<dyn Error>> {
 }
 
 #[test]
-fn flow_frame_retained_source_bytes() -> Result<(), Box<dyn Error>> {
+fn retained_bytes() -> Result<(), Box<dyn Error>> {
     let temporary = tempfile::tempdir()?;
     let capture_bytes = capture(&[frames::tcp(false, 100, 2, b"hello")?])?;
     let mut store = Store::create(temporary.path(), Options::default())?;
@@ -72,7 +73,7 @@ fn flow_frame_retained_source_bytes() -> Result<(), Box<dyn Error>> {
 }
 
 #[test]
-fn flow_pages_preserve_order_ranges_and_exact_counts() -> Result<(), Box<dyn Error>> {
+fn page_order() -> Result<(), Box<dyn Error>> {
     let temporary = tempfile::tempdir()?;
     let frames = [
         frames::tcp(false, 100, 0x18, b"same")?,
@@ -115,6 +116,26 @@ fn flow_pages_preserve_order_ranges_and_exact_counts() -> Result<(), Box<dyn Err
     assert_eq!(coverage.selected_records, 4);
     assert_eq!(coverage.retained_records, 4);
     assert_eq!(coverage.omitted_records, 0);
+    let mut pages = Vec::new();
+    let coverage = store.visit_flow_pages_after_prefix(flow, 0, limits, |page| {
+        pages.push((page.first_packet, page.last_packet, page.selected_records));
+        Ok(())
+    })?;
+    assert_eq!(pages, [(1, 3, 2), (4, 6, 2), (7, 7, 1)]);
+    assert_eq!(
+        (coverage.selected_records, coverage.retained_records),
+        (5, 5)
+    );
+
+    let coverage = store.visit_flow_pages_after_prefix(flow, 5, limits, |_| {
+        Err("a complete prefix must not produce a page".into())
+    })?;
+    assert_eq!((coverage.pages, coverage.selected_records), (0, 0));
+    let error = store
+        .visit_flow_pages_after_prefix(flow, 6, limits, |_| Ok(()))
+        .err()
+        .ok_or("a prefix beyond the indexed count must fail")?;
+    assert!(error.to_string().contains("prefix exceeds"));
     Ok(())
 }
 
@@ -139,9 +160,15 @@ fn assert_flow_page(
                 .ok_or_else(|| "packet record number is missing".into())
         })
         .collect::<Result<Vec<_>, Box<dyn Error>>>()?;
-    let expected_numbers = match page.page_index {
-        1 => [3_u64, 4],
-        2 => [6_u64, 7],
+    let (expected_numbers, expected_hash) = match page.page_index {
+        1 => (
+            [3_u64, 4],
+            "eb088d6cac772c9adf18e4780060301de4fda233fed79f9b3e1c87e94428bc48",
+        ),
+        2 => (
+            [6_u64, 7],
+            "005b0b5dae63f4750c1ab068ca3c1fd4581d32d50894f7b9fd8e6cbad7c005e4",
+        ),
         _ => return Err("unexpected supplementary page index".into()),
     };
     assert_eq!(packet_numbers, expected_numbers);
@@ -155,6 +182,29 @@ fn assert_flow_page(
     assert!(page.result.case.limitations().iter().any(|message| {
         message.contains("TCP/session/application state was not joined across page boundaries")
     }));
+    // Pin the complete Case bytes as well as the independently verified receipt
+    assert_eq!(sha256(&page.result.case.to_json()?), expected_hash);
+    let selection = page
+        .result
+        .case
+        .nodes()
+        .iter()
+        .find(|node| node.kind == "index_flow_selection")
+        .ok_or("flow page selection is missing")?;
+    let receipt = verify_index_flow_selection(
+        &page.result.case,
+        selection.id,
+        ReceiptVerificationLimits::default(),
+    )?;
+    assert!(receipt.verified);
+    assert_eq!(
+        (
+            receipt.selected_records,
+            receipt.retained_input_records,
+            receipt.omitted_records
+        ),
+        (2, 2, 0)
+    );
     assert_page_packet_ranges(store, source_id, &packet_records)?;
     Ok(())
 }
@@ -177,7 +227,7 @@ fn assert_page_packet_ranges(
 }
 
 #[test]
-fn flow_page_rejects_oversized_record() -> Result<(), Box<dyn Error>> {
+fn oversized_page() -> Result<(), Box<dyn Error>> {
     let temporary = tempfile::tempdir()?;
     let frames = [frames::tcp(false, 100, 0x18, b"too large")?];
     let mut store = Store::create(temporary.path(), Options::default())?;
