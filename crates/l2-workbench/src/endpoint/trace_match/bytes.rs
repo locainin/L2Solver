@@ -9,20 +9,23 @@ pub(super) struct MatchSummary {
 
 pub(super) struct ByteMatcher<'a> {
     needle: &'a [u8],
-    finder: Option<Finder<'a>>,
+    finder: OnceCell<Finder<'a>>,
     prefix: OnceCell<Option<Vec<u32>>>,
 }
 
 impl<'a> ByteMatcher<'a> {
-    pub(super) fn new(needle: &'a [u8]) -> Self {
+    pub(super) const fn new(needle: &'a [u8]) -> Self {
         Self {
             needle,
-            finder: (needle.len() > 1).then(|| Finder::new(needle)),
+            finder: OnceCell::new(),
             prefix: OnceCell::new(),
         }
     }
 
     pub(super) fn summary(&self, haystack: &[u8]) -> MatchSummary {
+        if haystack.len() < self.needle.len() {
+            return MatchSummary::default();
+        }
         let Some(&first_byte) = self.needle.first() else {
             return MatchSummary::default();
         };
@@ -32,7 +35,7 @@ impl<'a> ByteMatcher<'a> {
                 first: memchr(first_byte, haystack).unwrap_or_default(),
             };
         }
-        let Some(finder) = &self.finder else {
+        let Some(finder) = self.finder() else {
             return MatchSummary::default();
         };
         // Two finder probes keep absent and unique patterns allocation-free
@@ -90,14 +93,20 @@ impl<'a> ByteMatcher<'a> {
     }
 
     pub(super) fn contains(&self, haystack: &[u8]) -> bool {
+        if haystack.len() < self.needle.len() {
+            return false;
+        }
         match self.needle {
             [byte] => memchr(*byte, haystack).is_some(),
             [] => false,
             _ => self
-                .finder
-                .as_ref()
+                .finder()
                 .is_some_and(|finder| finder.find(haystack).is_some()),
         }
+    }
+
+    fn finder(&self) -> Option<&Finder<'a>> {
+        (self.needle.len() > 1).then(|| self.finder.get_or_init(|| Finder::new(self.needle)))
     }
 }
 
