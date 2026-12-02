@@ -12,8 +12,12 @@ const SEGMENT_BYTES: usize = 60_000;
 const SEGMENTS: usize = 64;
 const EVENTS: usize = 512;
 const SATURATION_FILL: usize = 4096;
-const FIRST_PATTERN: &[u8] = b"TRACE-PATTERN-01";
-const SECOND_PATTERN: &[u8] = b"TRACE-PATTERN-02";
+const PATTERNS: [&[u8]; 4] = [
+    b"TRACE-PATTERN-01",
+    b"TRACE-PATTERN-02",
+    b"TRACE-PATTERN-03",
+    b"TRACE-PATTERN-04",
+];
 
 #[test]
 #[ignore = "manual performance contract"]
@@ -54,71 +58,29 @@ struct Fixture {
 }
 
 fn fixture(name: &str) -> Result<Fixture, Box<dyn Error>> {
-    if name == "small" {
-        return small_fixture();
+    match name {
+        "small" => small_fixture(),
+        "short_distinct" => short_distinct_fixture(),
+        "saturated" => saturated_fixture(),
+        _ => large_fixture(name),
     }
-    if name == "short_distinct" {
-        let mut fixture = small_fixture()?;
-        let template = fixture
-            .trace
-            .events
-            .first()
-            .ok_or("benchmark event missing")?
-            .clone();
-        fixture.trace.events = (0..EVENTS)
-            .map(|index| {
-                let mut event = template.clone();
-                event.bytes = distinct_pattern(index);
-                event.source_range.offset = u64::try_from(index)?;
-                Ok(event)
-            })
-            .collect::<Result<_, Box<dyn Error>>>()?;
-        return Ok(fixture);
-    }
+}
 
+fn large_fixture(name: &str) -> Result<Fixture, Box<dyn Error>> {
     let (case, reconstruction, source) = large_capture()?;
-    if name == "saturated" {
-        let mut trace = l2_workbench::endpoint::parse_strace(&strace_tcp_bytes(
-            IoDirection::OutOfProcess,
-            443,
-            FIRST_PATTERN,
-        ))?;
-        let template = trace
-            .events
-            .first()
-            .ok_or("benchmark event missing")?
-            .clone();
-        let mut events = Vec::with_capacity(SATURATION_FILL + EVENTS);
-        for index in 0..SATURATION_FILL {
-            let mut event = template.clone();
-            event
-                .socket
-                .as_mut()
-                .ok_or("benchmark socket missing")?
-                .local
-                .port = u16::try_from(index + 1)?;
-            event.source_range.offset = u64::try_from(index)?;
-            events.push(event);
-        }
-        for index in 0..EVENTS {
-            let mut event = template.clone();
-            event.source_range.offset = u64::try_from(SATURATION_FILL + index)?;
-            events.push(event);
-        }
-        trace.events = events;
-        return Ok(Fixture {
-            case,
-            reconstruction,
-            source,
-            trace,
-        });
-    }
     let mut trace_bytes = Vec::new();
     for index in 0..EVENTS {
         let payload = match name {
-            "adjacent" if index < EVENTS / 2 => FIRST_PATTERN.to_vec(),
-            "alternating" if index % 2 == 0 => FIRST_PATTERN.to_vec(),
-            "adjacent" | "alternating" => SECOND_PATTERN.to_vec(),
+            "adjacent" if index < EVENTS / 2 => PATTERNS[0].to_vec(),
+            "adjacent" => PATTERNS[1].to_vec(),
+            "alternating" => PATTERNS
+                .get(index % 2)
+                .ok_or("alternating pattern missing")?
+                .to_vec(),
+            "rotating" => PATTERNS
+                .get(index % PATTERNS.len())
+                .ok_or("rotating pattern missing")?
+                .to_vec(),
             "distinct" => distinct_pattern(index),
             _ => return Err(format!("unknown trace benchmark case: {name}").into()),
         };
@@ -129,6 +91,63 @@ fn fixture(name: &str) -> Result<Fixture, Box<dyn Error>> {
         reconstruction,
         source,
         trace: l2_workbench::endpoint::parse_strace(&trace_bytes)?,
+    })
+}
+
+fn short_distinct_fixture() -> Result<Fixture, Box<dyn Error>> {
+    let mut fixture = small_fixture()?;
+    let template = fixture
+        .trace
+        .events
+        .first()
+        .ok_or("benchmark event missing")?
+        .clone();
+    fixture.trace.events = (0..EVENTS)
+        .map(|index| {
+            let mut event = template.clone();
+            event.bytes = distinct_pattern(index);
+            event.source_range.offset = u64::try_from(index)?;
+            Ok(event)
+        })
+        .collect::<Result<_, Box<dyn Error>>>()?;
+    Ok(fixture)
+}
+
+fn saturated_fixture() -> Result<Fixture, Box<dyn Error>> {
+    let (case, reconstruction, source) = large_capture()?;
+    let mut trace = l2_workbench::endpoint::parse_strace(&strace_tcp_bytes(
+        IoDirection::OutOfProcess,
+        443,
+        PATTERNS[0],
+    ))?;
+    let template = trace
+        .events
+        .first()
+        .ok_or("benchmark event missing")?
+        .clone();
+    let mut events = Vec::with_capacity(SATURATION_FILL + EVENTS);
+    for index in 0..SATURATION_FILL {
+        let mut event = template.clone();
+        event
+            .socket
+            .as_mut()
+            .ok_or("benchmark socket missing")?
+            .local
+            .port = u16::try_from(index + 1)?;
+        event.source_range.offset = u64::try_from(index)?;
+        events.push(event);
+    }
+    for index in 0..EVENTS {
+        let mut event = template.clone();
+        event.source_range.offset = u64::try_from(SATURATION_FILL + index)?;
+        events.push(event);
+    }
+    trace.events = events;
+    Ok(Fixture {
+        case,
+        reconstruction,
+        source,
+        trace,
     })
 }
 
@@ -180,14 +199,13 @@ fn large_capture() -> Result<(Case, ReconstructionReport, String), Box<dyn Error
     for segment in 0..SEGMENTS {
         let mut payload = vec![0x55; SEGMENT_BYTES];
         if segment == 0 {
-            payload
-                .get_mut(128..128 + FIRST_PATTERN.len())
-                .ok_or("first pattern range missing")?
-                .copy_from_slice(FIRST_PATTERN);
-            payload
-                .get_mut(512..512 + SECOND_PATTERN.len())
-                .ok_or("second pattern range missing")?
-                .copy_from_slice(SECOND_PATTERN);
+            for (index, pattern) in PATTERNS.iter().enumerate() {
+                let start = 128 + index * 128;
+                payload
+                    .get_mut(start..start + pattern.len())
+                    .ok_or("pattern range missing")?
+                    .copy_from_slice(pattern);
+            }
         }
         frames.push(tcp_frame(
             [192, 0, 2, 10],
@@ -208,7 +226,7 @@ fn large_capture() -> Result<(Case, ReconstructionReport, String), Box<dyn Error
 }
 
 fn distinct_pattern(index: usize) -> Vec<u8> {
-    let mut pattern = vec![0xf0; FIRST_PATTERN.len()];
+    let mut pattern = vec![0xf0; PATTERNS[0].len()];
     let encoded = index.to_be_bytes();
     let start = pattern.len() - encoded.len();
     if let Some(destination) = pattern.get_mut(start..) {
