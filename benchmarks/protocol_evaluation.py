@@ -78,7 +78,7 @@ def load_blind_manifest(path, *, split=None, limits=DEFAULT_LIMITS):
 
     cases = []
     case_ids, capture_paths = set(), set()
-    family_splits, group_splits = {}, {}
+    family_splits, group_splits, capture_splits = {}, {}, {}
     aggregate_bytes = 0
     root = path.parent
     for row in rows:
@@ -138,6 +138,10 @@ def load_blind_manifest(path, *, split=None, limits=DEFAULT_LIMITS):
             raise _ManifestInputError(f"capture length mismatch: {case_id}") from error
         if actual_digest != digest:
             raise _ManifestInputError(f"capture hash mismatch: {case_id}")
+        # Compare verified bytes across the full manifest, including unselected splits
+        prior = capture_splits.setdefault((actual_digest, capture_bytes), split_name)
+        if prior != split_name:
+            raise _ManifestInputError("capture content crosses splits")
 
         cases.append(
             BlindCase(
