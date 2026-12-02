@@ -2,7 +2,7 @@ use super::{
     ByteRange, FramingBootstrapReport, FramingBootstrapRunReport, MessageContext, ProtocolError,
     ProtocolLimits, bootstrap_framing_with_limits, sampling::validate_limits,
 };
-use crate::reconstruction::{InputSelection, Origin, ReconstructionReport, Stream};
+use crate::reconstruction::{Origin, ReconstructionReport, Stream};
 use serde::Serialize;
 
 const MAX_INPUT_OMISSION_EXAMPLES: usize = 32;
@@ -12,16 +12,17 @@ const MAX_INPUT_OMISSION_EXAMPLES: usize = 32;
 /// The result borrows exact run bytes, stream coverage, and source origins from the
 /// reconstruction report. Candidate frame ranges can be mapped back to capture bytes
 /// without copying or reinterpreting the reconstructed data
+/// The source identity must match a bound reconstruction; an unbound label remains partial
 ///
 /// # Errors
-/// Rejects empty source identities, invalid protocol limits, or inconsistent reconstructed contexts
+/// Rejects empty or mismatched source identities, invalid limits, or inconsistent contexts
 pub fn discover_reconstructed_framing_with_limits<'a>(
     source_id: &str,
     reconstruction: &'a ReconstructionReport,
     limits: ProtocolLimits,
 ) -> Result<ReconstructedFramingReport<'a>, ProtocolError> {
     validate_limits(limits)?;
-    if source_id.is_empty() {
+    if !reconstruction.accepts_source_label(source_id) {
         return Err(ProtocolError::InvalidSourceIdentity);
     }
 
@@ -235,11 +236,10 @@ pub struct ReconstructedFramingReport<'a> {
 }
 
 impl ReconstructedFramingReport<'_> {
-    /// Whether capture, candidate reporting, or input budgets left evidence incomplete
+    /// Whether capture, reconstruction, or candidate reporting left evidence unresolved
     #[must_use]
     pub fn is_partial(&self) -> bool {
-        !self.reconstruction.complete
-            || self.reconstruction.input_selection == Some(InputSelection::SelectedRecords)
+        self.reconstruction.has_unresolved_evidence()
             || self.input_omissions.omitted_runs != 0
             || self.bootstrap.is_none()
             || self.bootstrap.as_ref().is_some_and(|report| {

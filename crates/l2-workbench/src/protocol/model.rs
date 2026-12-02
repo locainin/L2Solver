@@ -454,7 +454,7 @@ pub enum ProtocolError {
     InsufficientSessionGroups { count: usize },
     /// A context has an empty source/scope or zero session identity
     InvalidContext { sample: u64 },
-    /// The source identity for reconstructed byte-run analysis is empty
+    /// The source identity is empty or does not match the bound reconstruction
     InvalidSourceIdentity,
     /// A requested source mapping interval is outside its reconstructed run
     InvalidBoundaryRange {

@@ -106,7 +106,7 @@ fn syn_payload_part_acknowledgement_constraints() -> Result<(), Box<dyn Error>> 
 }
 
 #[test]
-fn truncated_syn_payload_advances_both_sequences() -> Result<(), Box<dyn Error>> {
+fn truncated_syn_payload_advances_sequences() -> Result<(), Box<dyn Error>> {
     let mut engine = Reconstructor::new();
     engine.observe(1, &truncated(&tcp(false, 100, 2, b"abcde")?, 2)?)?;
     engine.observe(
@@ -129,20 +129,127 @@ fn truncated_syn_payload_advances_both_sequences() -> Result<(), Box<dyn Error>>
 }
 
 #[test]
-fn bare_syn_and_uncaptured_payload_are_distinct() -> Result<(), Box<dyn Error>> {
+fn truncated_syn_retransmits_one_episode() -> Result<(), Box<dyn Error>> {
+    for (first_missing, second_missing) in [(2, 1), (5, 0), (0, 5)] {
+        let mut engine = Reconstructor::new();
+        engine.observe(
+            1,
+            &truncated(&tcp(false, 100, 2, b"abcde")?, first_missing)?,
+        )?;
+        engine.observe(
+            2,
+            &truncated(&tcp(false, 100, 2, b"abcde")?, second_missing)?,
+        )?;
+        engine.observe(3, &ack(&tcp(true, 900, 0x12, b"")?, 106)?)?;
+        engine.observe(4, &ack(&tcp(false, 106, 0x10, b"")?, 901)?)?;
+
+        let report = engine.finish()?;
+        assert_eq!(report.sessions.len(), 1);
+        let session = report.sessions.first().ok_or("missing episode")?;
+        assert!(!session.generation_ambiguous);
+        assert_eq!(session.handshake.status, HandshakeStatus::ThreeWayObserved);
+        assert_eq!(session.handshake.matches.len(), 1);
+        let witness = session.handshake.matches.first().ok_or("missing witness")?;
+        assert_eq!(witness.syn_packet, 1);
+        assert_eq!(witness.initiator_next_sequence, 106);
+        assert_eq!(witness.ack_packet, Some(4));
+    }
+    Ok(())
+}
+
+#[test]
+fn repeated_syn_splits_after_handshake() -> Result<(), Box<dyn Error>> {
     let mut engine = Reconstructor::new();
-    engine.observe(1, &tcp(false, 100, 2, b"")?)?;
-    engine.observe(2, &truncated(&tcp(false, 100, 2, b"abcde")?, 5)?)?;
-    engine.observe(3, &ack(&tcp(true, 900, 0x12, b"")?, 106)?)?;
-    engine.observe(4, &ack(&tcp(false, 106, 0x10, b"")?, 901)?)?;
+    engine.observe(1, &tcp(false, 100, 2, b"abcde")?)?;
+    engine.observe(2, &ack(&tcp(true, 900, 0x12, b"")?, 106)?)?;
+    engine.observe(3, &ack(&tcp(false, 106, 0x10, b"")?, 901)?)?;
+    engine.observe(4, &tcp(false, 100, 2, b"abcde")?)?;
+
     let report = engine.finish()?;
-    let handshake = &report.sessions.first().ok_or("missing episode")?.handshake;
-    assert_eq!(handshake.status, HandshakeStatus::ThreeWayObserved);
-    assert_eq!(handshake.mismatched_synack_packets, Vec::<u32>::new());
-    assert_eq!(
-        handshake.matches.first().map(|item| item.syn_packet),
-        Some(2)
+    assert_eq!(report.sessions.len(), 2);
+    assert!(
+        report
+            .sessions
+            .iter()
+            .all(|session| session.generation_ambiguous)
     );
+    assert_eq!(
+        report
+            .sessions
+            .first()
+            .map(|session| session.handshake.status),
+        Some(HandshakeStatus::ThreeWayObserved)
+    );
+    Ok(())
+}
+
+#[test]
+fn different_syn_extent_splits_episode() -> Result<(), Box<dyn Error>> {
+    let mut engine = Reconstructor::new();
+    engine.observe(1, &truncated(&tcp(false, 100, 2, b"abcde")?, 2)?)?;
+    engine.observe(2, &truncated(&tcp(false, 100, 2, b"abcd")?, 1)?)?;
+    let report = engine.finish()?;
+    assert_eq!(report.sessions.len(), 2);
+    assert!(
+        report
+            .sessions
+            .iter()
+            .all(|session| session.generation_ambiguous)
+    );
+    Ok(())
+}
+
+#[test]
+fn syn_retransmission_reports_conflict() -> Result<(), Box<dyn Error>> {
+    let mut engine = Reconstructor::new();
+    engine.observe(1, &tcp(false, 100, 2, b"abcde")?)?;
+    engine.observe(2, &tcp(false, 100, 2, b"abXde")?)?;
+    let report = engine.finish()?;
+    assert_eq!(report.sessions.len(), 1);
+    let session = report.sessions.first().ok_or("missing episode")?;
+    let stream = session
+        .directions
+        .iter()
+        .find(|stream| stream.packets.contains(&1))
+        .ok_or("missing stream")?;
+    assert_eq!(
+        stream
+            .coverage
+            .as_ref()
+            .map(|coverage| coverage.conflicting_bytes),
+        Some(1)
+    );
+    Ok(())
+}
+
+#[test]
+fn syn_payload_order_completes_handshake() -> Result<(), Box<dyn Error>> {
+    for (bare_first, expected_syn) in [(true, 2), (false, 1)] {
+        let mut engine = Reconstructor::new();
+        let bare = tcp(false, 100, 2, b"")?;
+        let payload = truncated(&tcp(false, 100, 2, b"abcde")?, 5)?;
+        let (first, second) = if bare_first {
+            (&bare, &payload)
+        } else {
+            (&payload, &bare)
+        };
+        engine.observe(1, first)?;
+        engine.observe(2, second)?;
+        engine.observe(3, &tcp(false, 100, 2, b"abcde")?)?;
+        engine.observe(4, &ack(&tcp(true, 900, 0x12, b"")?, 106)?)?;
+        engine.observe(5, &ack(&tcp(false, 106, 0x10, b"")?, 901)?)?;
+
+        let report = engine.finish()?;
+        assert_eq!(report.sessions.len(), 1);
+        let handshake = &report.sessions.first().ok_or("missing episode")?.handshake;
+        assert_eq!(handshake.status, HandshakeStatus::ThreeWayObserved);
+        assert_eq!(handshake.mismatched_synack_packets.len(), 0);
+        assert_eq!(handshake.matches.len(), 1);
+        assert_eq!(
+            handshake.matches.first().map(|item| item.syn_packet),
+            Some(expected_syn)
+        );
+    }
     Ok(())
 }
 
