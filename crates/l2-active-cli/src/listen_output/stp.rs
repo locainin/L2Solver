@@ -31,6 +31,8 @@ struct Timers {
 struct Decoded {
     version: u8,
     bpdu_type: u8,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    flags_raw: Option<u8>,
     root: Option<Bridge>,
     bridge: Option<Bridge>,
     port_id: Option<u16>,
@@ -79,6 +81,8 @@ pub fn write(
         let decoded = item.decoded().map(|decoded| Decoded {
             version: decoded.version_id,
             bpdu_type: decoded.type_id,
+            // TCN decoding uses an internal zero placeholder because no flags byte exists
+            flags_raw: decoded.root.map(|_| decoded.flags.raw),
             root: decoded.root.map(|root| Bridge {
                 priority_and_extension: root.wire_priority_and_extension(),
                 mac: format_mac(root.mac),
