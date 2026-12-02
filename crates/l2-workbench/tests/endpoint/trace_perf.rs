@@ -11,6 +11,7 @@ use std::{error::Error, hint::black_box, time::Instant};
 const SEGMENT_BYTES: usize = 60_000;
 const SEGMENTS: usize = 64;
 const EVENTS: usize = 512;
+const SATURATION_FILL: usize = 4096;
 const FIRST_PATTERN: &[u8] = b"TRACE-PATTERN-01";
 const SECOND_PATTERN: &[u8] = b"TRACE-PATTERN-02";
 
@@ -54,20 +55,64 @@ struct Fixture {
 
 fn fixture(name: &str) -> Result<Fixture, Box<dyn Error>> {
     if name == "small" {
-        let (case, reconstruction) = synthetic_capture(false)?;
-        let source = reconstruction
-            .source_id
-            .clone()
-            .ok_or("benchmark source missing")?;
+        return small_fixture();
+    }
+    if name == "short_distinct" {
+        let mut fixture = small_fixture()?;
+        let template = fixture
+            .trace
+            .events
+            .first()
+            .ok_or("benchmark event missing")?
+            .clone();
+        fixture.trace.events = (0..EVENTS)
+            .map(|index| {
+                let mut event = template.clone();
+                event.bytes = distinct_pattern(index);
+                event.source_range.offset = u64::try_from(index)?;
+                Ok(event)
+            })
+            .collect::<Result<_, Box<dyn Error>>>()?;
+        return Ok(fixture);
+    }
+
+    let (case, reconstruction, source) = large_capture()?;
+    if name == "saturated" {
+        let mut trace = l2_workbench::endpoint::parse_strace(&strace_tcp_bytes(
+            IoDirection::OutOfProcess,
+            443,
+            FIRST_PATTERN,
+        ))?;
+        let template = trace
+            .events
+            .first()
+            .ok_or("benchmark event missing")?
+            .clone();
+        let mut events = Vec::with_capacity(SATURATION_FILL + EVENTS);
+        for index in 0..SATURATION_FILL {
+            let mut event = template.clone();
+            event
+                .socket
+                .as_mut()
+                .ok_or("benchmark socket missing")?
+                .local
+                .port = u16::try_from(index + 1)?;
+            event.source_range.offset = u64::try_from(index)?;
+            events.push(event);
+        }
+        for index in 0..EVENTS {
+            let mut event = template.clone();
+            event.source_range.offset = u64::try_from(SATURATION_FILL + index)?;
+            events.push(event);
+        }
+        trace.events = events;
         return Ok(Fixture {
             case,
             reconstruction,
             source,
-            trace: tcp_hello_trace()?,
+            trace,
         });
     }
-
-    let (case, reconstruction, source) = large_capture()?;
     let mut trace_bytes = Vec::new();
     for index in 0..EVENTS {
         let payload = match name {
@@ -84,6 +129,20 @@ fn fixture(name: &str) -> Result<Fixture, Box<dyn Error>> {
         reconstruction,
         source,
         trace: l2_workbench::endpoint::parse_strace(&trace_bytes)?,
+    })
+}
+
+fn small_fixture() -> Result<Fixture, Box<dyn Error>> {
+    let (case, reconstruction) = synthetic_capture(false)?;
+    let source = reconstruction
+        .source_id
+        .clone()
+        .ok_or("benchmark source missing")?;
+    Ok(Fixture {
+        case,
+        reconstruction,
+        source,
+        trace: tcp_hello_trace()?,
     })
 }
 
@@ -168,22 +227,31 @@ fn correlate(fixture: &Fixture) -> Vec<TraceCorrelation> {
 }
 
 fn validate(name: &str, correlations: &[TraceCorrelation]) -> Result<(), Box<dyn Error>> {
-    let expected_len = if name == "small" { 1 } else { EVENTS };
+    let expected_len = match name {
+        "small" => 1,
+        "saturated" => SATURATION_FILL + EVENTS,
+        _ => EVENTS,
+    };
     if correlations.len() != expected_len {
         return Err("benchmark correlation count changed".into());
     }
-    let (status, count, ranges) = if name == "distinct" {
-        (TraceMatchStatus::BytesNotObserved, 0, 0)
-    } else {
-        (TraceMatchStatus::ExactUniqueMatch, 1, 1)
-    };
-    if let Some(correlation) = correlations.iter().find(|correlation| {
-        correlation.status != status
-            || correlation.candidate_count != count
-            || correlation.captured_ranges.len() != ranges
-    }) {
+    if let Some((index, correlation, status, count, ranges)) = correlations
+        .iter()
+        .enumerate()
+        .find_map(|(index, correlation)| {
+            let expected = match name {
+                "distinct" | "short_distinct" => (TraceMatchStatus::BytesNotObserved, 0, 0),
+                "saturated" if index < SATURATION_FILL => (TraceMatchStatus::NoMatchingFlow, 0, 0),
+                _ => (TraceMatchStatus::ExactUniqueMatch, 1, 1),
+            };
+            (correlation.status != expected.0
+                || correlation.candidate_count != expected.1
+                || correlation.captured_ranges.len() != expected.2)
+                .then_some((index, correlation, expected.0, expected.1, expected.2))
+        })
+    {
         return Err(format!(
-            "benchmark output changed: status={:?} count={} ranges={}",
+            "benchmark output {index} changed: expected={status:?}/{count}/{ranges} actual={:?}/{}/{}",
             correlation.status,
             correlation.candidate_count,
             correlation.captured_ranges.len()
