@@ -14,7 +14,7 @@ use crate::{
         read_u64,
     },
     pcapng_model::{InterfaceDescription, PcapNgOption},
-    pcapng_options::{OptionScope, parse_options},
+    pcapng_options::{OptionScope, padded_length, parse_options},
 };
 
 const PACKET_DATA_START: usize = 28;
@@ -382,13 +382,4 @@ fn packet_flags(
         };
     }
     Ok((direction, fcs))
-}
-
-fn padded_length(length: usize) -> Result<usize, Error> {
-    length
-        .checked_add(3)
-        .map(|value| value & !3)
-        .ok_or_else(|| Error::LengthOverflow {
-            length: u32::try_from(length).unwrap_or(u32::MAX),
-        })
 }
