@@ -4,7 +4,7 @@ use l2_workbench::{
     investigation::BuildResult,
     reconstruction::Limits,
     sha256,
-    store::{Options, Store},
+    store::{FlowCohortCoverage, Options, Store},
 };
 use std::{error::Error, hint::black_box, io::Cursor, time::Instant};
 
@@ -14,14 +14,7 @@ const RECORDS: usize = 10_000;
 #[ignore = "manual performance contract"]
 fn flow_perf() -> Result<(), Box<dyn Error>> {
     let name = std::env::var("L2_FLOW_BENCH_CASE").unwrap_or_else(|_| "small".to_owned());
-    let iterations = std::env::var("L2_FLOW_BENCH_ITERS")
-        .ok()
-        .map(|value| value.parse::<usize>())
-        .transpose()?
-        .unwrap_or(1);
-    if iterations == 0 {
-        return Err("benchmark requires at least one iteration".into());
-    }
+    let iterations = iterations("L2_FLOW_BENCH_ITERS")?;
     let fixture = fixture(&name)?;
     let expected = investigate(&fixture)?;
     let digest = validate(&fixture, &expected)?;
@@ -40,6 +33,18 @@ fn flow_perf() -> Result<(), Box<dyn Error>> {
         elapsed.as_nanos()
     );
     Ok(())
+}
+
+fn iterations(variable: &str) -> Result<usize, Box<dyn Error>> {
+    let value = std::env::var(variable)
+        .ok()
+        .map(|value| value.parse())
+        .transpose()?
+        .unwrap_or(1);
+    if value == 0 {
+        return Err("benchmark requires at least one iteration".into());
+    }
+    Ok(value)
 }
 
 struct Fixture {
@@ -191,4 +196,196 @@ fn validate(fixture: &Fixture, result: &BuildResult) -> Result<String, Box<dyn E
         .collect::<Result<Vec<_>, Box<dyn Error>>>()?;
     assert_eq!(ranges, expected);
     Ok(sha256(&json))
+}
+
+type GroupPackets = Vec<(u32, i64)>;
+
+fn pair_frame(
+    group: usize,
+    side: u16,
+    record: usize,
+) -> Result<l2_capture::CapturedFrame, Box<dyn Error>> {
+    let [high, low] = u16::try_from(group)?.to_be_bytes();
+    let sequence = u32::try_from(record)?;
+    let frame = frames::tcp_ports(false, (40_000 + side, 80), sequence, 0x10, b"x")?;
+    let mut bytes = frame.bytes().to_vec();
+    bytes
+        .get_mut(26..34)
+        .ok_or("IPv4 addresses missing")?
+        .copy_from_slice(&[10, high, low, 1, 10, high, low, 2]);
+    Ok(l2_capture::CapturedFrame::new(
+        bytes,
+        frame.metadata().clone(),
+    )?)
+}
+
+fn pair_fixture(
+    groups: usize,
+    filler: usize,
+    repeats: usize,
+) -> Result<(Fixture, Vec<GroupPackets>), Box<dyn Error>> {
+    let mut frames = Vec::new();
+    for side in 0..2 {
+        for group in 0..groups {
+            for record in 0..repeats {
+                frames.push(pair_frame(group, side, record)?);
+            }
+        }
+        // Single-flow pairs separate the two selected waves in source order
+        if side == 0 {
+            for group in groups..groups + filler {
+                frames.push(pair_frame(group, 0, 0)?);
+            }
+        }
+    }
+    let frame_length = frames.first().ok_or("pair frame missing")?.bytes().len();
+    let directory = tempfile::tempdir()?;
+    let mut store = Store::create(directory.path(), Options::default())?;
+    let source = store
+        .ingest("pair-perf.pcap", Cursor::new(capture(&frames)?))?
+        .source_id;
+    let mut maps = Vec::new();
+    for group in 0..groups {
+        let first = group * repeats + 1;
+        let second = groups * repeats + filler + first;
+        let mut packets = Vec::new();
+        for start in [first, second] {
+            let flow = store
+                .packet(&source, u32::try_from(start)?)?
+                .flow
+                .ok_or("pair flow missing")?;
+            for number in start..start + repeats {
+                packets.push((u32::try_from(number)?, flow));
+            }
+        }
+        maps.push(packets);
+    }
+    let first = maps.first().ok_or("pair group missing")?;
+    let first_flow = first.first().ok_or("pair packet missing")?.1;
+    let second_flow = first.last().ok_or("pair packet missing")?.1;
+    let fixture = Fixture {
+        _directory: directory,
+        store,
+        source,
+        source_records: frames.len(),
+        selected: u64::try_from(first.len())?,
+        expected_packets: first.iter().map(|(number, _)| *number).collect(),
+        frame_length,
+        flows: vec![second_flow, first_flow],
+        limits: Limits::default(),
+    };
+    Ok((fixture, maps))
+}
+
+fn cohort_hashes(fixture: &Fixture, maps: &[GroupPackets]) -> Result<Vec<String>, Box<dyn Error>> {
+    let mut hashes = Vec::new();
+    let coverage = fixture
+        .store
+        .visit_ip_pair_cohort_analyses(Limits::default(), |analysis| {
+            let expected = maps.get(hashes.len()).ok_or("extra pair group")?;
+            let first = expected.first().ok_or("first pair packet missing")?.1;
+            let last = expected.last().ok_or("last pair packet missing")?.1;
+            assert_eq!(
+                analysis
+                    .member_flows
+                    .iter()
+                    .map(|flow| flow.id)
+                    .collect::<Vec<_>>(),
+                [first, last]
+            );
+            assert_eq!(&analysis.packet_flow_ids, expected);
+            assert!(analysis.result.complete && !analysis.split);
+            let case = &analysis.result.case;
+            let candidates = case
+                .nodes()
+                .iter()
+                .filter(|node| node.kind == "tcp_episode")
+                .count();
+            assert_eq!(candidates, 2);
+            hashes.push(sha256(&case.to_json()?));
+            Ok(())
+        })?;
+    let groups = u64::try_from(maps.len())?;
+    let records = u64::try_from(maps.iter().map(Vec::len).sum::<usize>())?;
+    assert_eq!(
+        coverage,
+        FlowCohortCoverage {
+            multi_flow_groups: groups,
+            complete_groups: groups,
+            analysis_chunks: groups,
+            complete_chunks: groups,
+            reanalyzed_flows: groups * 2,
+            selected_records: records,
+            retained_records: records,
+            ..FlowCohortCoverage::default()
+        }
+    );
+    assert_eq!(hashes.len(), maps.len());
+    Ok(hashes)
+}
+
+#[test]
+fn cohort_contract() -> Result<(), Box<dyn Error>> {
+    let (fixture, maps) = pair_fixture(3, 18, 1)?;
+    assert_eq!(fixture.store.inventory()?.flows, 24);
+    assert_eq!(
+        validate(&fixture, &investigate(&fixture)?)?,
+        "88371a939e20d499f9f7c8a2247d41ad89a4f1d469838ef07b5a0648b2c7d659"
+    );
+    assert_eq!(
+        cohort_hashes(&fixture, &maps)?,
+        [
+            "b0825272e5cca15f437959002e19d64a68fe57878b713607df5801a1ddcaf2a0",
+            "1b0bfd6b688d4ca1beae115c66afd1a62c83f2269c666cf1b067083918c4ddd4",
+            "383bf10b30c7f0e7763646a9c1e14b3aaee166f962bd7c89a0d0d0ffe32ffef6",
+        ]
+    );
+    let (fixture, maps) = pair_fixture(1, 0, 4)?;
+    assert_eq!(
+        validate(&fixture, &investigate(&fixture)?)?,
+        "b7172f81c8e14d6689452da0253ab2923850530b2a8b2735efe353c45743a29a"
+    );
+    assert_eq!(
+        cohort_hashes(&fixture, &maps)?,
+        ["157c36a83e09acbcbaa401b8c21467ed0cf458b8df47dc3860b726217a5c2c15"]
+    );
+    Ok(())
+}
+
+#[test]
+#[ignore = "manual performance contract"]
+fn cohort_perf() -> Result<(), Box<dyn Error>> {
+    let name = std::env::var("L2_PAIR_BENCH_CASE").unwrap_or_else(|_| "sparse_many".to_owned());
+    let iterations = iterations("L2_PAIR_BENCH_ITERS")?;
+    let (fixture, maps) = match name.as_str() {
+        "sparse_many" | "sparse_direct" => pair_fixture(64, RECORDS - 128, 1)?,
+        "dense" => pair_fixture(1, 0, 128)?,
+        _ => return Err(format!("unknown pair benchmark case: {name}").into()),
+    };
+    let direct_hash = validate(&fixture, &investigate(&fixture)?)?;
+    let cohort_hash = sha256(&serde_json::to_vec(&cohort_hashes(&fixture, &maps)?)?);
+    let started = Instant::now();
+    for _ in 0..iterations {
+        if name == "sparse_many" {
+            black_box(fixture.store.visit_ip_pair_cohort_analyses(
+                Limits::default(),
+                |analysis| {
+                    black_box(analysis);
+                    Ok(())
+                },
+            )?);
+        } else {
+            black_box(investigate(black_box(&fixture))?);
+        }
+    }
+    let elapsed = started.elapsed();
+    println!(
+        "case={name} iterations={iterations} source_records={} source_flows={} groups={} selected_per_group={} direct_case_sha256={direct_hash} cohort_cases_sha256={cohort_hash} elapsed_ns={}",
+        fixture.source_records,
+        fixture.store.inventory()?.flows,
+        maps.len(),
+        fixture.selected,
+        elapsed.as_nanos()
+    );
+    Ok(())
 }
