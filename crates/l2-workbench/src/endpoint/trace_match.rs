@@ -1,3 +1,7 @@
+mod bytes;
+mod cache;
+mod index;
+
 use super::strace::{
     IoDirection, SocketEndpoint, SocketTuple, TraceIoEvent, TraceIoReport, TraceTransport,
 };
@@ -7,6 +11,10 @@ use crate::{
 };
 use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, hash_map::Entry};
+
+use bytes::ByteMatcher;
+use cache::CorrelationCache;
+use index::FlowIndex;
 
 /// Result state for exact syscall-to-capture byte correlation
 #[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
@@ -85,19 +93,29 @@ pub fn correlate_trace_with_capture(
         && source_matches
         && packet_map_covers_reconstruction(&packet_ranges, reconstruction)
         && !reconstruction.has_unresolved_evidence();
-    trace
-        .events
-        .iter()
-        .map(|event| {
-            correlate_event(
-                event,
-                reconstruction,
-                &packet_ranges,
-                source_matches,
-                capture_complete,
-            )
-        })
-        .collect()
+    let mut correlations = Vec::with_capacity(trace.events.len());
+    let mut cache = CorrelationCache::new(&trace.events);
+    let (tcp_lookups, udp_lookups) = cache.indexed_lookups();
+    let flow_index = source_matches
+        .then(|| FlowIndex::new(reconstruction, &trace.events, tcp_lookups, udp_lookups))
+        .flatten();
+    for event in &trace.events {
+        if let Some(correlation) = cache.reuse(event, &correlations) {
+            correlations.push(correlation);
+            continue;
+        }
+        let correlation = correlate_event(
+            event,
+            reconstruction,
+            flow_index.as_ref(),
+            &packet_ranges,
+            source_matches,
+            capture_complete,
+        );
+        cache.record(event, correlations.len());
+        correlations.push(correlation);
+    }
+    correlations
 }
 
 fn packet_map_covers_reconstruction(
@@ -116,6 +134,7 @@ fn packet_map_covers_reconstruction(
 fn correlate_event(
     event: &TraceIoEvent,
     reconstruction: &ReconstructionReport,
+    flow_index: Option<&FlowIndex<'_>>,
     packet_ranges: &HashMap<u32, PacketSource>,
     source_matches: bool,
     capture_complete: bool,
@@ -151,12 +170,15 @@ fn correlate_event(
         return result;
     }
     let mut candidates = CandidateAccumulator::default();
+    let matcher = ByteMatcher::new(&event.bytes);
     match socket.transport {
         TraceTransport::Tcp => {
             scan_tcp(
                 event,
+                &matcher,
                 socket,
                 reconstruction,
+                flow_index,
                 packet_ranges,
                 &mut candidates,
             );
@@ -164,8 +186,10 @@ fn correlate_event(
         TraceTransport::Udp => {
             scan_udp(
                 event,
+                &matcher,
                 socket,
                 reconstruction,
+                flow_index,
                 packet_ranges,
                 &mut candidates,
             );
@@ -205,11 +229,30 @@ struct CandidateAccumulator {
 
 fn scan_tcp(
     event: &TraceIoEvent,
+    matcher: &ByteMatcher<'_>,
     socket: &SocketTuple,
     reconstruction: &ReconstructionReport,
+    flow_index: Option<&FlowIndex<'_>>,
     packet_ranges: &HashMap<u32, PacketSource>,
     candidates: &mut CandidateAccumulator,
 ) {
+    if let Some(flow_index) = flow_index.filter(|index| index.indexes_tcp()) {
+        let Some(flows) = flow_index.tcp(socket, event.direction) else {
+            return;
+        };
+        candidates.flow_found = true;
+        for flow in flows {
+            scan_tcp_stream(
+                event,
+                matcher,
+                flow.stream,
+                flow.ambiguous,
+                packet_ranges,
+                candidates,
+            );
+        }
+        return;
+    }
     for session in &reconstruction.sessions {
         for stream in &session.directions {
             if !tcp_direction_matches(stream, socket, event.direction) {
@@ -219,28 +262,45 @@ fn scan_tcp(
             let is_ambiguous = session.generation_ambiguous
                 || session.handshake.status == HandshakeStatus::Ambiguous
                 || stream.sequence_ambiguous;
-            for run in stream.runs() {
-                for (relative, _) in run
-                    .bytes
-                    .windows(event.bytes.len())
-                    .enumerate()
-                    .filter(|(_, window)| *window == event.bytes.as_slice())
-                {
-                    let Some(start) = run.offset.checked_add(relative) else {
-                        candidates.ambiguous_candidate = true;
-                        continue;
-                    };
-                    let Some(end) = start.checked_add(event.bytes.len()) else {
-                        candidates.ambiguous_candidate = true;
-                        continue;
-                    };
-                    if is_ambiguous || candidates.candidate_count != 0 {
-                        record_match(None, candidates);
-                    } else {
-                        let candidate = tcp_candidate(stream, start, end, packet_ranges);
-                        record_match(Some(candidate), candidates);
-                    }
-                }
+            scan_tcp_stream(
+                event,
+                matcher,
+                stream,
+                is_ambiguous,
+                packet_ranges,
+                candidates,
+            );
+        }
+    }
+}
+
+fn scan_tcp_stream(
+    event: &TraceIoEvent,
+    matcher: &ByteMatcher<'_>,
+    stream: &Stream,
+    is_ambiguous: bool,
+    packet_ranges: &HashMap<u32, PacketSource>,
+    candidates: &mut CandidateAccumulator,
+) {
+    for run in stream.iter_runs() {
+        // The exclusive match end must remain representable before it counts as a candidate
+        let available = usize::MAX - run.offset;
+        let valid_length = run.bytes.len().min(available);
+        let valid_bytes = run.bytes.get(..valid_length).unwrap_or_default();
+        let summary = matcher.summary(valid_bytes);
+        let candidate = (summary.count == 1 && !is_ambiguous && candidates.candidate_count == 0)
+            .then(|| {
+                let start = run.offset + summary.first;
+                let end = start + event.bytes.len();
+                tcp_candidate(stream, start, end, packet_ranges)
+            });
+        record_matches(summary.count, candidate, candidates);
+
+        if available < run.bytes.len() {
+            let invalid_start = available.saturating_sub(event.bytes.len().saturating_sub(1));
+            let invalid_bytes = run.bytes.get(invalid_start..).unwrap_or_default();
+            if matcher.contains(invalid_bytes) {
+                candidates.ambiguous_candidate = true;
             }
         }
     }
@@ -321,30 +381,45 @@ fn covers_interval(ranges: &[(usize, usize)], start: usize, end: usize) -> bool 
 
 fn scan_udp(
     event: &TraceIoEvent,
+    matcher: &ByteMatcher<'_>,
     socket: &SocketTuple,
     reconstruction: &ReconstructionReport,
+    flow_index: Option<&FlowIndex<'_>>,
     packet_ranges: &HashMap<u32, PacketSource>,
     candidates: &mut CandidateAccumulator,
 ) {
+    if let Some(flow_index) = flow_index.filter(|index| index.indexes_udp()) {
+        let Some(messages) = flow_index.udp(socket, event.direction) else {
+            return;
+        };
+        candidates.flow_found = true;
+        for flow in messages {
+            scan_udp_message(event, matcher, flow.message, packet_ranges, candidates);
+        }
+        return;
+    }
     for message in &reconstruction.udp {
         if !udp_direction_matches(message, socket, event.direction) {
             continue;
         }
         candidates.flow_found = true;
-        for (start, _) in message
-            .bytes
-            .windows(event.bytes.len())
-            .enumerate()
-            .filter(|(_, window)| *window == event.bytes.as_slice())
-        {
-            if message.fragment_candidate.is_some() || candidates.candidate_count != 0 {
-                record_match(None, candidates);
-            } else {
-                let candidate = udp_candidate(message, start, event.bytes.len(), packet_ranges);
-                record_match(Some(candidate), candidates);
-            }
-        }
+        scan_udp_message(event, matcher, message, packet_ranges, candidates);
     }
+}
+
+fn scan_udp_message(
+    event: &TraceIoEvent,
+    matcher: &ByteMatcher<'_>,
+    message: &UdpMessage,
+    packet_ranges: &HashMap<u32, PacketSource>,
+    candidates: &mut CandidateAccumulator,
+) {
+    let summary = matcher.summary(&message.bytes);
+    let candidate = (summary.count == 1
+        && candidates.candidate_count == 0
+        && message.fragment_candidate.is_none())
+    .then(|| udp_candidate(message, summary.first, event.bytes.len(), packet_ranges));
+    record_matches(summary.count, candidate, candidates);
 }
 
 fn udp_direction_matches(
@@ -380,11 +455,20 @@ fn udp_candidate(
     }
 }
 
-fn record_match(candidate: Option<Candidate>, candidates: &mut CandidateAccumulator) {
-    candidates.candidate_count = candidates.candidate_count.saturating_add(1);
-    match candidate {
-        Some(candidate) => candidates.unique_candidate = Some(candidate),
-        None => candidates.ambiguous_candidate = true,
+fn record_matches(count: u64, candidate: Option<Candidate>, candidates: &mut CandidateAccumulator) {
+    if count == 0 {
+        return;
+    }
+    let is_first_unique = candidates.candidate_count == 0 && count == 1;
+    candidates.candidate_count = candidates.candidate_count.saturating_add(count);
+    if is_first_unique {
+        match candidate {
+            Some(candidate) => candidates.unique_candidate = Some(candidate),
+            None => candidates.ambiguous_candidate = true,
+        }
+    } else {
+        candidates.unique_candidate = None;
+        candidates.ambiguous_candidate = true;
     }
 }
 
