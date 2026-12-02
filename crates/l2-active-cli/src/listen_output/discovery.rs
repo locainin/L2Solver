@@ -23,6 +23,8 @@ struct Observation {
     destination_mac: String,
     disposition: &'static str,
     advertised_hold_seconds: Option<u16>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    capabilities_raw: Option<u32>,
     device_hex: Option<String>,
     port_hex: Option<String>,
     #[serde(flatten)]
@@ -63,6 +65,7 @@ pub fn write(
                 DiscoveryDisposition::LimitExceeded => "parser_limit",
             },
             advertised_hold_seconds: item.hold_seconds(),
+            capabilities_raw: item.capabilities_raw(),
             device_hex: identity
                 .map(|identity| frame_hex(identity.device()))
                 .transpose()?,

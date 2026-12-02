@@ -44,6 +44,8 @@ pub struct CdpFrame<'a> {
     pub device: CdpField<'a>,
     /// Unique nonempty port-ID value
     pub port: CdpField<'a>,
+    /// Raw capabilities when exactly one four-byte capabilities TLV is present
+    pub capabilities_raw: Option<u32>,
     /// Total number of parsed TLVs, including unknown types
     pub tlv_count: usize,
 }

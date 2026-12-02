@@ -102,6 +102,14 @@ impl DiscoveryObservation {
             Content::Malformed | Content::LimitExceeded => None,
         }
     }
+    /// Return raw CDP capabilities only for exactly one four-byte TLV
+    #[must_use]
+    pub const fn capabilities_raw(&self) -> Option<u32> {
+        match &self.content {
+            Content::Valid(fields) => fields.capabilities_raw,
+            Content::Malformed | Content::LimitExceeded => None,
+        }
+    }
     /// Borrow identity bytes from the retained evidence frame
     ///
     /// Malformed frames return `None`; ranges are checked against retained bytes

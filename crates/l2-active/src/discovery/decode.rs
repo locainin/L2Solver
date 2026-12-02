@@ -19,6 +19,7 @@ pub(super) struct IdentityFields {
     pub device: Range<usize>,
     pub port: Range<usize>,
     pub hold_seconds: u16,
+    pub capabilities_raw: Option<u32>,
 }
 
 #[derive(Debug)]
@@ -95,6 +96,7 @@ fn lldp_identity(frame: &l2_codecs::LldpFrame<'_>) -> Option<IdentityFields> {
         device: field_range(ETHERNET_HEADER_BYTES, device.offset + 2, device.value.len())?,
         port: field_range(ETHERNET_HEADER_BYTES, port.offset + 2, port.value.len())?,
         hold_seconds: u16::from_be_bytes(ttl),
+        capabilities_raw: None,
     })
 }
 
@@ -119,6 +121,7 @@ fn cdp_identity(frame: &l2_codecs::CdpFrame<'_>) -> Option<IdentityFields> {
         device: field_range(base, frame.device.offset, frame.device.value.len())?,
         port: field_range(base, frame.port.offset, frame.port.value.len())?,
         hold_seconds: u16::from(frame.hold_seconds),
+        capabilities_raw: frame.capabilities_raw,
     })
 }
 

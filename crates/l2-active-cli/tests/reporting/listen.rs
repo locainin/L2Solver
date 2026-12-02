@@ -11,6 +11,17 @@ const STP_VERSION_OFFSET: usize = 19;
 const STP_TYPE_OFFSET: usize = 20;
 const STP_FLAGS_OFFSET: usize = 21;
 
+// This is the same independently checked CDP frame used by discovery tests
+const CDP_ETHERNET_LENGTH_OFFSET: usize = 12;
+const CDP: &[u8] = &[
+    1, 0, 0x0c, 0xcc, 0xcc, 0xcc, 2, 0, 0, 0, 0, 1, 0, 0x23, 0xaa, 0xaa, 3, 0, 0, 0x0c, 0x20, 0, 2,
+    0x78, 0xe6, 0xbe, 0, 1, 0, 0x0c, b's', b'w', b'i', b't', b'c', b'h', b'-', b'a', 0, 3, 0, 0x0b,
+    b'G', b'i', b'1', b'/', b'0', b'/', b'1',
+];
+const CDP_ZERO: &[u8] = &[0, 4, 0, 8, 0, 0, 0, 0];
+const CDP_HIGH: &[u8] = &[0, 4, 0, 8, 0x80, 0, 0, 1];
+const CDP_SHORT: &[u8] = &[0, 4, 0, 7, 1, 2, 3];
+
 fn captured(bytes: &[u8]) -> Result<l2_capture::CapturedFrame, Box<dyn Error>> {
     use l2_capture::{CaptureMetadata, Direction, FcsStatus, InterfaceId};
     let metadata = CaptureMetadata::new(
@@ -55,6 +66,145 @@ fn stp_json(bytes: &[u8]) -> Result<serde_json::Value, Box<dyn Error>> {
         ActiveOutcome::Completed
     );
     Ok(serde_json::from_slice(&output)?)
+}
+
+fn discovery_json(bytes: &[u8]) -> Result<serde_json::Value, Box<dyn Error>> {
+    let identity = l2_capture::LinuxInterfaceIdentity::new(1, 2, 3, 4, 5)?;
+    let limits = Limits::new(Duration::from_millis(20), 8, 1024)?;
+    let report = DiscoveryMonitor::new(limits).run(
+        &mut Link {
+            identity,
+            frames: std::collections::VecDeque::from([captured(bytes)?]),
+            loss: Some(0),
+            backlog: Some(false),
+        },
+        &AtomicBool::new(false),
+    )?;
+    let mut output = Vec::new();
+    assert_eq!(
+        listen_output::write_discovery(
+            &InterfaceSelector::new("test0")?,
+            None,
+            limits,
+            &report,
+            None,
+            OutputFormat::Json,
+            &mut output,
+        )?,
+        ActiveOutcome::Completed
+    );
+    Ok(serde_json::from_slice(&output)?)
+}
+
+fn cdp_frame(tlvs: &[&[u8]], checksum: [u8; 2], hold: u8) -> Result<Vec<u8>, Box<dyn Error>> {
+    let mut frame = CDP.to_vec();
+    for tlv in tlvs {
+        frame.extend_from_slice(tlv);
+    }
+    let length = u16::try_from(frame.len() - 14)?;
+    frame
+        .get_mut(CDP_ETHERNET_LENGTH_OFFSET..CDP_ETHERNET_LENGTH_OFFSET + 2)
+        .ok_or("missing Ethernet length")?
+        .copy_from_slice(&length.to_be_bytes());
+    *frame.get_mut(23).ok_or("missing hold time")? = hold;
+    frame
+        .get_mut(24..26)
+        .ok_or("missing CDP checksum")?
+        .copy_from_slice(&checksum);
+    Ok(frame)
+}
+
+fn assert_cdp_identity(value: &serde_json::Value, hold: u64, disposition: &str) {
+    assert_eq!(
+        value
+            .pointer("/observations/0/protocol")
+            .and_then(serde_json::Value::as_str),
+        Some("cdp")
+    );
+    assert_eq!(
+        value
+            .pointer("/observations/0/advertised_hold_seconds")
+            .and_then(serde_json::Value::as_u64),
+        Some(hold)
+    );
+    assert_eq!(
+        value
+            .pointer("/observations/0/device_hex")
+            .and_then(serde_json::Value::as_str),
+        Some("7377697463682d61")
+    );
+    assert_eq!(
+        value
+            .pointer("/observations/0/port_hex")
+            .and_then(serde_json::Value::as_str),
+        Some("4769312f302f31")
+    );
+    assert_eq!(
+        value
+            .pointer("/observations/0/disposition")
+            .and_then(serde_json::Value::as_str),
+        Some(disposition)
+    );
+}
+
+#[test]
+fn cdp_fixture_without_capabilities() -> Result<(), Box<dyn Error>> {
+    let value = discovery_json(CDP)?;
+    assert_cdp_identity(&value, 120, "advertisement");
+    assert!(value.pointer("/observations/0/capabilities_raw").is_none());
+    assert_frame_bytes(&value, CDP)?;
+    Ok(())
+}
+
+#[test]
+fn cdp_capabilities_values() -> Result<(), Box<dyn Error>> {
+    // Checksums were calculated independently for each complete CDP packet
+    for (tlv, checksum, expected) in [
+        (CDP_ZERO, [0xa9, 0xef], 0),
+        (CDP_HIGH, [0xa9, 0x6e], 2_147_483_649),
+    ] {
+        let value = discovery_json(&cdp_frame(&[tlv], checksum, 120)?)?;
+        assert_cdp_identity(&value, 120, "advertisement");
+        assert_eq!(
+            value
+                .pointer("/observations/0/capabilities_raw")
+                .and_then(serde_json::Value::as_u64),
+            Some(expected)
+        );
+    }
+    Ok(())
+}
+
+#[test]
+fn cdp_ambiguous_capabilities() -> Result<(), Box<dyn Error>> {
+    let long: &[u8] = &[0, 4, 0, 9, 1, 2, 3, 4, 5];
+    for (tlvs, checksum) in [
+        (vec![CDP_SHORT], [0xa8, 0xeb]),
+        (vec![long], [0xa2, 0xe6]),
+        (vec![CDP_HIGH, CDP_SHORT], [0x9b, 0x6b]),
+        (vec![CDP_SHORT, CDP_HIGH], [0x28, 0xde]),
+        (vec![CDP_HIGH, CDP_ZERO], [0x9c, 0x6f]),
+        (vec![CDP_HIGH, CDP_SHORT, CDP_ZERO], [0x9b, 0x5f]),
+    ] {
+        let value = discovery_json(&cdp_frame(&tlvs, checksum, 120)?)?;
+        assert_cdp_identity(&value, 120, "advertisement");
+        assert!(value.pointer("/observations/0/capabilities_raw").is_none());
+    }
+    Ok(())
+}
+
+#[test]
+fn cdp_withdrawal_capabilities() -> Result<(), Box<dyn Error>> {
+    let frame = cdp_frame(&[CDP_HIGH], [0xa9, 0xe6], 0)?;
+    let value = discovery_json(&frame)?;
+    assert_cdp_identity(&value, 0, "withdrawal");
+    assert_eq!(
+        value
+            .pointer("/observations/0/capabilities_raw")
+            .and_then(serde_json::Value::as_u64),
+        Some(2_147_483_649)
+    );
+    Ok(())
 }
 
 #[test]
@@ -237,6 +387,7 @@ fn discovery_retains_observed_identity_when_capture_quality_is_unknown()
             .and_then(serde_json::Value::as_u64),
         Some(120)
     );
+    assert!(value.pointer("/observations/0/capabilities_raw").is_none());
     assert_frame_bytes(&value, bytes)?;
     output.clear();
     listen_output::write_discovery(
