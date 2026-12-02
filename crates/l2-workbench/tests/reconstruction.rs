@@ -8,6 +8,8 @@ mod limits;
 mod review;
 #[path = "reconstruction/selected.rs"]
 mod selected;
+#[path = "reconstruction/sessions.rs"]
+mod sessions;
 #[path = "reconstruction/support.rs"]
 mod support;
 #[path = "reconstruction/truncated.rs"]
