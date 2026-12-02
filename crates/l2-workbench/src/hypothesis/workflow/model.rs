@@ -201,6 +201,11 @@ pub struct WorkflowReport {
 #[derive(Debug, Serialize)]
 pub struct ReconstructionReceipt {
     pub frames: u64,
+    /// First record included by consecutive reconstruction
+    pub first_record: u32,
+    /// Total records in the bound source, or absent for a flow-scoped view
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub source_records: Option<u64>,
     pub input_selection: Option<InputSelection>,
     pub complete: bool,
     pub omitted_frames: u64,

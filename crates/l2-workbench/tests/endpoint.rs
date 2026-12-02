@@ -8,7 +8,7 @@ use l2_workbench::endpoint::{
 };
 use l2_workbench::{
     evidence::{Case, SourceRange},
-    reconstruction::{ReconstructionReport, Reconstructor},
+    reconstruction::{HandshakeStatus, ReconstructionReport, Reconstructor},
     sha256,
 };
 #[path = "endpoint/capture.rs"]
@@ -20,6 +20,8 @@ mod event_xml;
 mod isolation;
 #[path = "endpoint/support.rs"]
 mod support;
+#[path = "endpoint/trace_completeness.rs"]
+mod trace_completeness;
 
 use serde_json::json;
 use std::{
@@ -529,15 +531,16 @@ fn index_pcapng_packets(bytes: &[u8]) -> Result<(Case, ReconstructionReport), Bo
     if packet == 0 {
         return Err("loopback capture contains no packet records".into());
     }
-    Ok((case, reconstructor.finish()?))
+    Ok((
+        case,
+        reconstructor.finish_for_source(&source, u64::from(packet))?,
+    ))
 }
 
 #[test]
-fn trace_packet_exact_directional_bytes() -> Result<(), Box<dyn Error>> {
+fn trace_exact_directional_bytes() -> Result<(), Box<dyn Error>> {
     let (case, reconstruction) = synthetic_capture(false)?;
-    let trace = parse_strace(
-        b"412 write(4<TCP:[192.0.2.10:40000->198.51.100.20:443]>, \"\\x48\\x45\\x4c\\x4c\\x4f\", 5) = 5\n",
-    )?;
+    let trace = tcp_hello_trace()?;
     let correlations = correlate_trace_with_capture(
         &trace,
         &reconstruction,
@@ -590,12 +593,106 @@ fn trace_packet_repeated_bytes_ambiguous() -> Result<(), Box<dyn Error>> {
 }
 
 #[test]
-fn trace_packet_not_unique_incomplete() -> Result<(), Box<dyn Error>> {
+fn trace_ambiguous_generation() -> Result<(), Box<dyn Error>> {
+    let (case, mut reconstruction) = synthetic_capture(false)?;
+    reconstruction
+        .sessions
+        .first_mut()
+        .ok_or("TCP session missing")?
+        .generation_ambiguous = true;
+    let correlations = correlate_trace_with_capture(
+        &tcp_hello_trace()?,
+        &reconstruction,
+        &case,
+        Some(capture_source_id(&case)?),
+    );
+    let result = correlations.first().ok_or("correlation missing")?;
+
+    assert_eq!(result.status, TraceMatchStatus::Ambiguous);
+    assert_eq!(result.candidate_count, 1);
+    assert_eq!(result.captured_ranges.len(), 0);
+    Ok(())
+}
+
+#[test]
+fn trace_ambiguous_handshake() -> Result<(), Box<dyn Error>> {
+    let frames = [
+        tcp_frame(
+            [192, 0, 2, 10],
+            [198, 51, 100, 20],
+            40_000,
+            443,
+            100,
+            0x02,
+            b"",
+        )?,
+        tcp_frame(
+            [192, 0, 2, 10],
+            [198, 51, 100, 20],
+            40_000,
+            443,
+            100,
+            0x02,
+            b"HELLO",
+        )?,
+        tcp_frame_with_ack(500, 101)?,
+        tcp_frame_with_ack(500, 106)?,
+    ];
+    let (case, source) = case_for_frames("ambiguous-handshake.pcap", &frames, 1)?;
+    let reconstruction = reconstruct(&frames, &source)?;
+    let session = reconstruction.sessions.first().ok_or("missing session")?;
+    assert_eq!(session.handshake.status, HandshakeStatus::Ambiguous);
+    assert!(!session.generation_ambiguous);
+    assert!(
+        session
+            .directions
+            .iter()
+            .all(|stream| !stream.sequence_ambiguous)
+    );
+
+    let results =
+        correlate_trace_with_capture(&tcp_hello_trace()?, &reconstruction, &case, Some(&source));
+    let result = results.first().ok_or("correlation missing")?;
+    assert_eq!(result.status, TraceMatchStatus::Ambiguous);
+    assert_eq!(result.candidate_count, 1);
+    assert_eq!(result.captured_ranges, Vec::new());
+    Ok(())
+}
+
+#[test]
+fn trace_missing_provenance() -> Result<(), Box<dyn Error>> {
+    let frames = synthetic_tcp_frames(false)?;
+    let source_bytes = frames
+        .iter()
+        .flat_map(|frame| frame.bytes().iter().copied())
+        .collect::<Vec<_>>();
+    let mut case = Case::new();
+    let source = case.add_source(
+        "missing-provenance.pcap",
+        "capture",
+        u64::try_from(source_bytes.len())?,
+        &sha256(&source_bytes),
+        None,
+    )?;
+    let reconstruction = reconstruct(&frames, &source)?;
+    let correlations =
+        correlate_trace_with_capture(&tcp_hello_trace()?, &reconstruction, &case, Some(&source));
+    let result = correlations.first().ok_or("correlation missing")?;
+
+    assert_eq!(
+        result.status,
+        TraceMatchStatus::CaptureProvenanceUnavailable
+    );
+    assert_eq!(result.candidate_count, 1);
+    assert_eq!(result.captured_ranges.len(), 0);
+    Ok(())
+}
+
+#[test]
+fn trace_match_capture_incomplete() -> Result<(), Box<dyn Error>> {
     let (case, mut reconstruction) = synthetic_capture(false)?;
     reconstruction.complete = false;
-    let trace = parse_strace(
-        b"412 write(4<TCP:[192.0.2.10:40000->198.51.100.20:443]>, \"\\x48\\x45\\x4c\\x4c\\x4f\", 5) = 5\n",
-    )?;
+    let trace = tcp_hello_trace()?;
     let correlations = correlate_trace_with_capture(
         &trace,
         &reconstruction,
@@ -613,20 +710,21 @@ fn trace_packet_not_unique_incomplete() -> Result<(), Box<dyn Error>> {
 }
 
 #[test]
-fn trace_correlation_unresolved_without_scope() -> Result<(), Box<dyn Error>> {
-    let (case, reconstruction, _, _) = two_source_udp_case()?;
+fn bound_source_without_scope() -> Result<(), Box<dyn Error>> {
+    let (case, reconstruction, _, _) = two_source_udp_case(b"HELLO")?;
     let trace = trace_sendto("192.0.2.10:40000->198.51.100.20:53", b"HELLO")?;
     let unresolved = correlate_trace_with_capture(&trace, &reconstruction, &case, None);
     assert_eq!(
         unresolved.first().map(|result| result.status),
-        Some(TraceMatchStatus::CaptureProvenanceUnavailable)
+        Some(TraceMatchStatus::ExactUniqueMatch)
     );
     Ok(())
 }
 
 #[test]
-fn trace_correlation_local_packet_numbers() -> Result<(), Box<dyn Error>> {
-    let (case, reconstruction, first_source_scope, other_source_scope) = two_source_udp_case()?;
+fn source_local_packet_numbers() -> Result<(), Box<dyn Error>> {
+    let (case, reconstruction, first_source_scope, other_source_scope) =
+        two_source_udp_case(b"HELLO")?;
     let trace_a = trace_sendto("192.0.2.10:40000->198.51.100.20:53", b"HELLO")?;
     let scoped =
         correlate_trace_with_capture(&trace_a, &reconstruction, &case, Some(&first_source_scope));
@@ -650,20 +748,50 @@ fn trace_correlation_local_packet_numbers() -> Result<(), Box<dyn Error>> {
         correlate_trace_with_capture(&trace_b, &reconstruction, &case, Some(&other_source_scope));
     assert_eq!(
         other_flow.first().map(|result| result.status),
-        Some(TraceMatchStatus::NoMatchingFlow)
+        Some(TraceMatchStatus::CaptureProvenanceUnavailable)
+    );
+    assert_eq!(
+        other_flow.first().map(|result| result.candidate_count),
+        Some(0)
+    );
+
+    let wrong_source =
+        correlate_trace_with_capture(&trace_a, &reconstruction, &case, Some(&other_source_scope));
+    assert_eq!(
+        wrong_source.first().map(|result| result.status),
+        Some(TraceMatchStatus::CaptureProvenanceUnavailable)
+    );
+    assert_eq!(
+        wrong_source.first().map(|result| result.candidate_count),
+        Some(0)
+    );
+
+    let (case, reconstruction, _, other_source_scope) = two_source_udp_case(b"HELLOHELLO")?;
+    let wrong_source =
+        correlate_trace_with_capture(&trace_a, &reconstruction, &case, Some(&other_source_scope));
+    assert_eq!(
+        wrong_source.first().map(|result| result.status),
+        Some(TraceMatchStatus::CaptureProvenanceUnavailable)
+    );
+    assert_eq!(
+        wrong_source.first().map(|result| result.candidate_count),
+        Some(0)
     );
     Ok(())
 }
 
-fn two_source_udp_case() -> Result<(Case, ReconstructionReport, String, String), Box<dyn Error>> {
+fn two_source_udp_case(
+    payload: &[u8],
+) -> Result<(Case, ReconstructionReport, String, String), Box<dyn Error>> {
     let mut case = Case::new();
-    let frame_a = udp_frame([192, 0, 2, 10], [198, 51, 100, 20], 40000, 53, b"HELLO")?;
+    let frame_a = udp_frame([192, 0, 2, 10], [198, 51, 100, 20], 40000, 53, payload)?;
     let frame_b = udp_frame([203, 0, 113, 10], [203, 0, 113, 20], 41000, 53, b"WORLD")?;
     let source_a = add_packet_source(&mut case, "source-a.pcap", 1, &frame_a)?;
     let source_b = add_packet_source(&mut case, "source-b.pcap", 1, &frame_b)?;
     let mut reconstructor = Reconstructor::new();
     reconstructor.observe(1, &frame_a)?;
-    Ok((case, reconstructor.finish()?, source_a, source_b))
+    let reconstruction = reconstructor.finish_for_source(&source_a, 1)?;
+    Ok((case, reconstruction, source_a, source_b))
 }
 
 fn trace_sendto(
@@ -672,6 +800,12 @@ fn trace_sendto(
 ) -> Result<l2_workbench::endpoint::TraceIoReport, Box<dyn Error>> {
     let line = strace_sendto_line(endpoints, payload);
     Ok(parse_strace(&line)?)
+}
+
+fn tcp_hello_trace() -> Result<l2_workbench::endpoint::TraceIoReport, Box<dyn Error>> {
+    Ok(parse_strace(
+        b"412 write(4<TCP:[192.0.2.10:40000->198.51.100.20:443]>, \"\\x48\\x45\\x4c\\x4c\\x4f\", 5) = 5\n",
+    )?)
 }
 
 fn capture_source_id(case: &Case) -> Result<&str, Box<dyn Error>> {
@@ -685,31 +819,58 @@ fn synthetic_capture(
     duplicate_application_bytes: bool,
 ) -> Result<(Case, ReconstructionReport), Box<dyn Error>> {
     let frames = synthetic_tcp_frames(duplicate_application_bytes)?;
+    let (case, source) = case_for_frames("controlled.pcap", &frames, 1)?;
+    Ok((case, reconstruct(&frames, &source)?))
+}
+
+fn reconstruct(
+    frames: &[CapturedFrame],
+    source: &str,
+) -> Result<ReconstructionReport, Box<dyn Error>> {
+    let mut reconstructor = Reconstructor::new();
+    for (index, frame) in frames.iter().enumerate() {
+        reconstructor.observe(u32::try_from(index + 1)?, frame)?;
+    }
+    Ok(reconstructor.finish_for_source(source, u64::try_from(frames.len())?)?)
+}
+
+fn case_for_frames(
+    label: &str,
+    frames: &[CapturedFrame],
+    first_record: u32,
+) -> Result<(Case, String), Box<dyn Error>> {
     let source_bytes = frames
         .iter()
         .flat_map(|frame| frame.bytes().iter().copied())
         .collect::<Vec<_>>();
     let mut case = Case::new();
     let source = case.add_source(
-        "controlled.pcap",
+        label,
         "capture",
         u64::try_from(source_bytes.len())?,
         &sha256(&source_bytes),
         None,
     )?;
-    let mut reconstruction = Reconstructor::new();
-    let mut source_offset = 0_u64;
+    let mut offset = 0_u64;
     for (index, frame) in frames.iter().enumerate() {
-        add_capture_packet(
-            &mut case,
-            &mut reconstruction,
-            &source,
-            &mut source_offset,
-            index,
-            frame,
+        let packet = first_record
+            .checked_add(u32::try_from(index)?)
+            .ok_or("packet number overflow")?;
+        let length = u64::try_from(frame.bytes().len())?;
+        case.add_bytes_node(
+            "packet",
+            frame.bytes(),
+            vec![SourceRange {
+                source: source.clone(),
+                packet: Some(u64::from(packet)),
+                offset,
+                length,
+            }],
+            json!({"record": packet, "captured_length": frame.bytes().len()}),
         )?;
+        offset = offset.checked_add(length).ok_or("source offset overflow")?;
     }
-    Ok((case, reconstruction.finish()?))
+    Ok((case, source))
 }
 
 fn synthetic_tcp_frames(
@@ -759,37 +920,6 @@ fn synthetic_tcp_frames(
     Ok(frames)
 }
 
-fn add_capture_packet(
-    case: &mut Case,
-    reconstruction: &mut Reconstructor,
-    source: &str,
-    source_offset: &mut u64,
-    index: usize,
-    frame: &CapturedFrame,
-) -> Result<(), Box<dyn Error>> {
-    let packet = u32::try_from(index)
-        .ok()
-        .and_then(|number| number.checked_add(1))
-        .ok_or("packet number overflow")?;
-    reconstruction.observe(packet, frame)?;
-    let frame_length = u64::try_from(frame.bytes().len())?;
-    case.add_bytes_node(
-        "packet",
-        frame.bytes(),
-        vec![SourceRange {
-            source: source.to_owned(),
-            packet: Some(u64::from(packet)),
-            offset: *source_offset,
-            length: frame_length,
-        }],
-        json!({"record": packet, "captured_length": frame.bytes().len()}),
-    )?;
-    *source_offset = source_offset
-        .checked_add(frame_length)
-        .ok_or("capture source offset overflow")?;
-    Ok(())
-}
-
 fn tcp_frame(
     source: [u8; 4],
     destination: [u8; 4],
@@ -825,6 +955,27 @@ fn tcp_frame(
             original_length,
         ),
     )?)
+}
+
+fn tcp_frame_with_ack(
+    sequence: u32,
+    acknowledgement: u32,
+) -> Result<CapturedFrame, Box<dyn Error>> {
+    let frame = tcp_frame(
+        [198, 51, 100, 20],
+        [192, 0, 2, 10],
+        443,
+        40_000,
+        sequence,
+        0x12,
+        b"",
+    )?;
+    let mut bytes = frame.bytes().to_vec();
+    bytes
+        .get_mut(42..46)
+        .ok_or("missing TCP acknowledgement")?
+        .copy_from_slice(&acknowledgement.to_be_bytes());
+    Ok(CapturedFrame::new(bytes, frame.metadata().clone())?)
 }
 
 fn udp_frame(

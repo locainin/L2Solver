@@ -22,7 +22,8 @@ struct Episode {
 #[derive(Clone, Copy, Default)]
 struct SynHistory {
     initial_sequence: Option<u32>,
-    payload_or_close: bool,
+    initial_payload_len: Option<usize>,
+    progressed: bool,
 }
 
 pub(super) fn finish(
@@ -85,11 +86,12 @@ fn append(
     };
     let previous = active.get(&key).copied();
     let initial_syn = flags & 0x17 == 0x02;
+    let payload_len = item.declared_payload_len();
     let split = previous.is_none()
         || initial_syn
             && previous
                 .and_then(|index| episodes.get(index))
-                .is_some_and(|episode| episode.split_at_syn(direction, sequence));
+                .is_some_and(|episode| episode.split_at_syn(direction, sequence, payload_len));
     let index = if split {
         let reused = previous.is_some();
         if reused {
@@ -122,8 +124,16 @@ fn append(
         .ok_or(ReconstructionError("TCP SYN history index is absent"))?;
     if initial_syn {
         history.initial_sequence = Some(sequence);
+        if payload_len != 0 {
+            history.initial_payload_len.get_or_insert(payload_len);
+        }
     }
-    history.payload_or_close |= !item.bytes.is_empty() || item.missing_bytes != 0 || flags & 5 != 0;
+    // SYN payload alone does not mean the handshake has progressed
+    history.progressed |= (flags & 5 != 0)
+        || (!initial_syn
+            && (!item.bytes.is_empty()
+                || item.missing_bytes != 0
+                || (flags & 0x12 == 0x10 && history.initial_sequence.is_some())));
     episode
         .packets
         .get_mut(direction)
@@ -133,21 +143,23 @@ fn append(
 }
 
 impl Episode {
-    fn split_at_syn(&self, direction: usize, sequence: u32) -> bool {
+    fn split_at_syn(&self, direction: usize, sequence: u32, payload_len: usize) -> bool {
         let Some(packets) = self.packets.get(direction) else {
             return true;
         };
         if packets.is_empty() {
             return self.packets.iter().any(|items| !items.is_empty());
         }
+        // A bare SYN can share one payload variant in either capture order
         // A reused SYN after either direction progressed cannot identify one generation
-        self.syn_history
-            .iter()
-            .any(|history| history.payload_or_close)
-            || self
-                .syn_history
-                .get(direction)
-                .is_none_or(|history| history.initial_sequence != Some(sequence))
+        self.syn_history.iter().any(|history| history.progressed)
+            || self.syn_history.get(direction).is_none_or(|history| {
+                history.initial_sequence != Some(sequence)
+                    || (payload_len != 0
+                        && history
+                            .initial_payload_len
+                            .is_some_and(|length| length != payload_len))
+            })
     }
 
     fn finish(self, budget: &mut SequenceBudget) -> Result<TcpSession, ReconstructionError> {

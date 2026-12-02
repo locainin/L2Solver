@@ -8,7 +8,7 @@ mod stream;
 
 pub use handshake::{HandshakeAssessment, HandshakeMatch, HandshakeStatus};
 use l2_audit::ForensicScope;
-use l2_capture::CapturedFrame;
+use l2_capture::{CapturedFrame, EvidenceSourceId};
 use l2_core::FrameField;
 use l2_discovery::{
     TransportHeader, fragment_packet_from_payload, ip_packet_from_payload,
@@ -373,8 +373,13 @@ impl Reconstructor {
             self.unsupported_frames += 1;
             return true;
         };
-        let FrameField::EtherType(protocol) = field else {
-            return true;
+        let protocol = match field {
+            FrameField::EtherType(protocol) => protocol,
+            FrameField::Length(_) => {
+                // Unparsed LLC/SNAP may encapsulate an inner IP packet
+                self.unsupported_frames += 1;
+                return true;
+            }
         };
         let scope = ForensicScope::from_network_frame(captured.metadata(), &frame);
         // Offsets always refer to the original captured link header
@@ -400,7 +405,14 @@ impl Reconstructor {
         packet: u32,
         header_length: usize,
     ) {
-        let parsed = ip_packet_from_payload(protocol, payload).map_or_else(
+        let ip_packet = ip_packet_from_payload(protocol, payload);
+        if ip_packet
+            .is_some_and(|ip| ip.transport.is_none() && known_terminal_ip_protocol(ip.protocol))
+        {
+            // A complete non-TCP/UDP packet cannot contain a competing transport match
+            return;
+        }
+        let parsed = ip_packet.map_or_else(
             || {
                 tcp_prefix_from_payload(protocol, payload)
                     .map(|(ip, transport, missing)| (ip.source, ip.destination, transport, missing))
@@ -461,7 +473,7 @@ impl Reconstructor {
                 endpoints,
                 packet,
             });
-        } else if matches!(protocol, 0x0800 | 0x86dd) {
+        } else if matches!(protocol, 0x0800 | 0x86dd) || !known_terminal_ethertype(protocol) {
             self.unsupported_frames += 1;
         }
     }
@@ -472,6 +484,34 @@ impl Reconstructor {
     /// Returns a checked range error if an internal interval exceeds its validated bound
     pub fn finish(self) -> Result<ReconstructionReport, ReconstructionError> {
         self.finish_with_memory(None)
+    }
+
+    /// Resolve a report with the caller-verified source identity and total record count
+    ///
+    /// The caller must derive both values while reading the same source to completion
+    ///
+    /// # Errors
+    /// Returns an error for a noncanonical source identity or invalid retained range
+    pub fn finish_for_source(
+        self,
+        source_id: &str,
+        source_records: u64,
+    ) -> Result<ReconstructionReport, ReconstructionError> {
+        let source_id = source_id
+            .parse::<EvidenceSourceId>()
+            .map_err(|_| ReconstructionError("invalid reconstruction source identity"))?;
+        if self
+            .last_record
+            .is_some_and(|record| u64::from(record) > source_records)
+        {
+            return Err(ReconstructionError(
+                "reconstruction records exceed the bound source",
+            ));
+        }
+        let mut report = self.finish()?;
+        report.source_id = Some(source_id.to_string());
+        report.source_records = Some(source_records);
+        Ok(report)
     }
 
     pub(crate) fn finish_with_memory(
@@ -518,6 +558,9 @@ impl Reconstructor {
             _memory: budget.memory,
             incomplete_header_records: self.incomplete_headers,
             frames: self.frames,
+            first_record: self.first_record,
+            source_id: None,
+            source_records: None,
             limits: self.limits,
             input_selection: self.input_selection,
             omitted_frames: self.omitted_frames,
@@ -543,4 +586,24 @@ impl Reconstructor {
             udp,
         })
     }
+}
+
+const fn known_terminal_ip_protocol(protocol: u8) -> bool {
+    // These control protocols do not wrap a competing inner TCP or UDP packet
+    matches!(protocol, 1 | 2 | 58 | 59)
+}
+
+const fn known_terminal_ethertype(protocol: u16) -> bool {
+    // These decoded control protocols do not wrap an inner Ethernet or IP packet
+    matches!(
+        protocol,
+        0x0806 // ARP
+            | 0x8808 // Ethernet flow control
+            | 0x8809 // Slow protocols
+            | 0x8863 // PPPoE discovery
+            | 0x888e // EAPOL
+            | 0x88cc // LLDP
+            | 0x88f7 // PTP
+            | 0x8902 // Connectivity fault management
+    )
 }

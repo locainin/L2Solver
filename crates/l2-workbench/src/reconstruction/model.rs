@@ -1,3 +1,4 @@
+use super::HandshakeStatus;
 use crate::tcp_range::{RangeReport, Span, SpanStatus};
 use l2_audit::ForensicScope;
 use l2_discovery::{IpFamily, NetworkAddress};
@@ -205,6 +206,14 @@ pub struct ReconstructionReport {
     pub(crate) incomplete_header_records: Vec<super::IncompleteHeader>,
     /// Number of records supplied to the reconstructor
     pub frames: u64,
+    /// First source record expected by consecutive input
+    pub first_record: u32,
+    /// Exact content-derived capture source used for reconstruction
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub source_id: Option<String>,
+    /// Total packet records observed while reading the bound source to completion
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub source_records: Option<u64>,
     /// Exact budgets used to retain these records and ranges
     pub limits: Limits,
     /// How the input record numbers were supplied, when any records were observed
@@ -233,4 +242,44 @@ pub struct ReconstructionReport {
     pub datagrams: Vec<Datagram>,
     pub sessions: Vec<TcpSession>,
     pub udp: Vec<UdpMessage>,
+}
+
+impl ReconstructionReport {
+    pub(crate) fn accepts_source_label(&self, source_id: &str) -> bool {
+        !source_id.is_empty()
+            && self
+                .source_id
+                .as_deref()
+                .is_none_or(|bound| bound == source_id)
+    }
+
+    pub(crate) fn has_unresolved_evidence(&self) -> bool {
+        self.first_record != 1
+            || self.source_id.is_none()
+            || self.source_records != Some(self.frames)
+            || self.input_selection == Some(InputSelection::SelectedRecords)
+            || self.has_unresolved_flow_evidence()
+    }
+
+    pub(crate) fn has_unresolved_flow_evidence(&self) -> bool {
+        // Complete retention can still contain gaps, unknown fragments, and ambiguous streams
+        !self.complete
+            || self.unsupported_frames != 0
+            || self
+                .datagrams
+                .iter()
+                .any(|datagram| !datagram.complete || datagram.identity_ambiguous)
+            || self.sessions.iter().any(|session| {
+                session.generation_ambiguous
+                    || session.handshake.status == HandshakeStatus::Ambiguous
+                    || session.directions.iter().any(|stream| {
+                        stream.sequence_ambiguous
+                            || (!stream.start_known && !stream.packets.is_empty())
+                            || stream
+                                .coverage
+                                .as_ref()
+                                .is_some_and(|coverage| !coverage.unique())
+                    })
+            })
+    }
 }

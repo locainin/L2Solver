@@ -4,17 +4,32 @@ use l2_workbench::{
     hypothesis::{
         CandidateStatus, Family, SearchPlan,
         workflow::{
-            FrameSearchOutcome, HeldoutCheckStatus, RecipeAssessmentStatus, WorkflowLimits,
-            WorkflowPlan, run_reconstructed,
+            FrameSearchOutcome, HeldoutCheckStatus, RecipeAssessmentStatus, WorkflowError,
+            WorkflowLimits, WorkflowPlan, run_reconstructed,
         },
     },
     protocol::{FramingKind, HoldoutBasis},
-    reconstruction::Reconstructor,
+    reconstruction::{HandshakeStatus, Reconstructor},
 };
 use std::error::Error;
 
+fn with_ack(
+    frame: &l2_capture::CapturedFrame,
+    acknowledgement: u32,
+) -> Result<l2_capture::CapturedFrame, Box<dyn Error>> {
+    let mut bytes = frame.bytes().to_vec();
+    bytes
+        .get_mut(42..46)
+        .ok_or("missing acknowledgement field")?
+        .copy_from_slice(&acknowledgement.to_be_bytes());
+    Ok(l2_capture::CapturedFrame::new(
+        bytes,
+        frame.metadata().clone(),
+    )?)
+}
+
 #[test]
-fn workflow_unsupported_unexplained_partial_result() -> Result<(), Box<dyn Error>> {
+fn unsupported_frame_marks_partial() -> Result<(), Box<dyn Error>> {
     let frame = support::tcp(false, 100, 0x02, b"")?;
     let unsupported = l2_capture::CapturedFrame::new(
         frame.bytes().to_vec(),
@@ -55,6 +70,103 @@ fn source_id() -> String {
 }
 
 #[test]
+fn mismatched_bound_source_rejected() -> Result<(), Box<dyn Error>> {
+    let mut reconstructor = Reconstructor::new();
+    reconstructor.observe(1, &support::tcp(false, 100, 0x02, b"")?)?;
+    reconstructor.observe(2, &support::tcp(false, 101, 0x18, b"6869")?)?;
+    let source = source_id();
+    let reconstruction = reconstructor.finish_for_source(&source, 2)?;
+
+    let report = run_reconstructed(&source, &reconstruction, &plan())?;
+    assert!(!report.partial);
+    assert_eq!(report.source_id, source);
+    assert_eq!(report.frames.len(), 1);
+    assert!(
+        report
+            .frames
+            .iter()
+            .all(|frame| frame.context.source == source)
+    );
+
+    let other_source = "sha256:1111111111111111111111111111111111111111111111111111111111111111";
+    let result = run_reconstructed(other_source, &reconstruction, &plan());
+    assert!(matches!(result, Err(WorkflowError::InvalidPlan(_))));
+    Ok(())
+}
+
+#[test]
+fn bound_source_gap_is_partial() -> Result<(), Box<dyn Error>> {
+    let mut reconstructor = Reconstructor::new();
+    reconstructor.observe(1, &support::tcp(false, 100, 0x02, b"")?)?;
+    reconstructor.observe(2, &support::tcp(false, 101, 0x18, b"6869")?)?;
+    let source = source_id();
+    let reconstruction = reconstructor.finish_for_source(&source, 3)?;
+
+    let report = run_reconstructed(&source, &reconstruction, &plan())?;
+    assert!(report.partial);
+    assert_eq!(report.reconstruction.first_record, 1);
+    assert_eq!(report.reconstruction.source_records, Some(3));
+    Ok(())
+}
+
+#[test]
+fn unbound_source_is_partial() -> Result<(), Box<dyn Error>> {
+    let mut reconstructor = Reconstructor::new();
+    reconstructor.observe(1, &support::tcp(false, 100, 0x02, b"")?)?;
+    reconstructor.observe(2, &support::tcp(false, 101, 0x18, b"6869")?)?;
+
+    let report = run_reconstructed(&source_id(), &reconstructor.finish()?, &plan())?;
+    assert!(report.partial);
+    assert_eq!(report.reconstruction.source_records, None);
+    Ok(())
+}
+
+#[test]
+fn selected_ambiguous_handshake_is_partial() -> Result<(), Box<dyn Error>> {
+    let mut reconstructor = Reconstructor::new();
+    reconstructor.observe_selected(
+        1,
+        &support::tcp_ports(false, (40_000, 9_000), 100, 0x02, b"")?,
+    )?;
+    reconstructor.observe_selected(
+        2,
+        &support::tcp_ports(false, (40_000, 9_000), 101, 0x18, b"6869")?,
+    )?;
+    reconstructor.observe_selected(
+        3,
+        &support::tcp_ports(false, (40_001, 9_001), 500, 0x02, b"")?,
+    )?;
+    reconstructor.observe_selected(
+        4,
+        &support::tcp_ports(false, (40_001, 9_001), 500, 0x02, b"6869")?,
+    )?;
+    reconstructor.observe_selected(
+        5,
+        &with_ack(
+            &support::tcp_ports(true, (40_001, 9_001), 900, 0x12, b"")?,
+            501,
+        )?,
+    )?;
+    reconstructor.observe_selected(
+        6,
+        &with_ack(
+            &support::tcp_ports(true, (40_001, 9_001), 900, 0x12, b"")?,
+            505,
+        )?,
+    )?;
+    let reconstruction = reconstructor.finish()?;
+    assert_eq!(reconstruction.sessions.len(), 2);
+    let session = reconstruction.sessions.get(1).ok_or("missing session")?;
+    assert_eq!(session.handshake.status, HandshakeStatus::Ambiguous);
+    assert!(!session.generation_ambiguous);
+
+    let report = run_reconstructed(&source_id(), &reconstruction, &plan())?;
+    assert!(report.partial);
+    assert!(report.holdout_basis.is_none());
+    Ok(())
+}
+
+#[test]
 fn workflow_reconstructs_held_out_session() -> Result<(), Box<dyn Error>> {
     let mut reconstructor = Reconstructor::new();
     reconstructor.observe_selected(
@@ -86,6 +198,12 @@ fn workflow_reconstructs_held_out_session() -> Result<(), Box<dyn Error>> {
     let workflow_plan = plan();
     let report = run_reconstructed(&source_id(), &reconstruction, &workflow_plan)?;
 
+    assert!(!report.partial);
+    assert_eq!(
+        report.reconstruction.input_selection,
+        Some(l2_workbench::reconstruction::InputSelection::SelectedRecords)
+    );
+    assert_eq!(report.reconstruction.source_records, None);
     assert_eq!(report.source_id, source_id());
     assert_eq!(report.framing_candidates, workflow_plan.framing_candidates);
     assert_eq!(
@@ -95,6 +213,12 @@ fn workflow_reconstructs_held_out_session() -> Result<(), Box<dyn Error>> {
     assert_eq!(report.frames.len(), 2);
     assert!(report.frames.iter().all(|frame| frame.role.is_none()));
     assert!(report.frames.iter().all(|frame| frame.origins.len() == 2));
+    assert!(
+        report
+            .frames
+            .iter()
+            .all(|frame| frame.context.source == source_id())
+    );
     assert_eq!(report.holdout_basis, Some(HoldoutBasis::CompleteSessions));
     assert!(report.searches.iter().any(|search| {
         matches!(&search.outcome, FrameSearchOutcome::Completed { report }
@@ -157,7 +281,7 @@ fn observed_constraint_over_omitted_heldout() -> Result<(), Box<dyn Error>> {
 }
 
 #[test]
-fn reused_ambiguous_generations_discovery_observations() -> Result<(), Box<dyn Error>> {
+fn ambiguous_generations_have_no_holdout() -> Result<(), Box<dyn Error>> {
     let mut reconstructor = Reconstructor::new();
     reconstructor.observe_selected(1, &support::tcp(false, 100, 0x02, b"")?)?;
     reconstructor.observe_selected(3, &support::tcp(false, 101, 0x18, b"6869")?)?;
@@ -322,7 +446,7 @@ fn workflow_result_plaintext_test_receipts() -> Result<(), Box<dyn Error>> {
 }
 
 #[test]
-fn heldout_output_unresolved_recipe_contradiction() -> Result<(), Box<dyn Error>> {
+fn heldout_budget_stays_unresolved() -> Result<(), Box<dyn Error>> {
     let mut reconstructor = Reconstructor::new();
     reconstructor.observe_selected(
         1,
