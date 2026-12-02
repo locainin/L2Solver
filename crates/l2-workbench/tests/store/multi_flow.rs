@@ -37,7 +37,7 @@ fn sparse_records() -> Result<Vec<l2_capture::CapturedFrame>, Box<dyn Error>> {
         frames::tcp_ports(false, (41_000, 8_000), 100, 2, b"other")?,
         frames::tcp_ports(false, (40_000, 8_000), 105, 0x10, b"last")?,
     ];
-    for port in 41_001..=41_004 {
+    for port in 41_001..=41_048 {
         packets.push(frames::tcp_ports(false, (port, 8_000), 100, 2, b"other")?);
     }
     Ok(packets)
@@ -265,12 +265,12 @@ fn assert_byte_limits(
         (
             first.range.length,
             1,
-            "20eb67de795351d225dc42fcefcf3f760839cd21823239a5ad4cae32a369d073",
+            "df2f1993b09015732e0a89e992b7ebcf67b9c82a0a1b1f7319eeb318708a234c",
         ),
         (
             selected_bytes,
             3,
-            "282991ca4a5f62afc9f78a2343cc0c84ca120ac02215f0440171bcaf89af34b2",
+            "350f7bad2417db395ee6a9e181fbc3f9d5c45f0968500df2ea175683241dd884",
         ),
     ] {
         let limits = Limits {
@@ -318,6 +318,11 @@ fn assert_byte_limits(
             );
         }
     }
+    let full = store.investigate_flows(flows, Limits::default())?;
+    assert_eq!(
+        l2_workbench::sha256(&full.case.to_json()?),
+        "64d9ea068261c3cca2d8c33143b7491787a23cfae6378721addabccc445b4375"
+    );
     Ok(())
 }
 
