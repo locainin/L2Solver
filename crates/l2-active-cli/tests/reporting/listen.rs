@@ -326,8 +326,7 @@ fn stp_tcn_omits_flags() -> Result<(), Box<dyn Error>> {
 }
 
 #[test]
-fn discovery_retains_observed_identity_when_capture_quality_is_unknown()
--> Result<(), Box<dyn Error>> {
+fn unknown_capture_quality_retains_identity() -> Result<(), Box<dyn Error>> {
     let bytes = include_bytes!("../../../l2-active/tests/fixtures/lldp-advertisement.bin");
     let identity = l2_capture::LinuxInterfaceIdentity::new(1, 2, 3, 4, 5)?;
     let limits = Limits::new(Duration::from_millis(20), 8, 1024)?;
@@ -423,8 +422,7 @@ fn assert_frame_bytes(value: &serde_json::Value, expected: &[u8]) -> Result<(), 
 }
 
 #[test]
-fn valid_discovery_and_parser_limit_preserve_evidence_but_remain_incomplete()
--> Result<(), Box<dyn Error>> {
+fn parser_limit_keeps_evidence_incomplete() -> Result<(), Box<dyn Error>> {
     let valid = include_bytes!("../../../l2-active/tests/fixtures/lldp-advertisement.bin");
     let mut limited = valid.get(..14).ok_or("short Ethernet fixture")?.to_vec();
     for _ in 0..129 {
@@ -549,7 +547,7 @@ fn stp_mixed_dispositions_incomplete() -> Result<(), Box<dyn Error>> {
 }
 
 #[test]
-fn silent_listeners_report_inconclusive_with_zero_transmissions() -> Result<(), Box<dyn Error>> {
+fn silent_listeners_are_inconclusive() -> Result<(), Box<dyn Error>> {
     let identity = l2_capture::LinuxInterfaceIdentity::new(1, 2, 3, 4, 5)?;
     let limits = Limits::new(Duration::from_millis(20), 8, 1024)?;
     let selector = InterfaceSelector::new("test0")?;

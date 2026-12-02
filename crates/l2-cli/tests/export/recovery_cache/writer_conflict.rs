@@ -1,17 +1,15 @@
-//! Keep validated recovery results usable while another SQLite writer is active
+//! Keep validated recovery results usable while another `SQLite` writer is active
 
 use super::*;
 use rusqlite::Connection;
 
 #[test]
-fn strict_recovery_reuses_validated_case_during_sqlite_writer_contention()
--> Result<(), Box<dyn Error>> {
+fn strict_recovery_reuses_case_with_writer() -> Result<(), Box<dyn Error>> {
     assert_writer_does_not_force_recovery(true)
 }
 
 #[test]
-fn optional_recovery_reuses_validated_case_during_sqlite_writer_contention()
--> Result<(), Box<dyn Error>> {
+fn optional_recovery_reuses_case_with_writer() -> Result<(), Box<dyn Error>> {
     assert_writer_does_not_force_recovery(false)
 }
 

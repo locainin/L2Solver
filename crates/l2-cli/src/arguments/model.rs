@@ -300,7 +300,7 @@ pub struct RecoveryOptions {
     /// Set the aggregate byte limit for refinement source and manifest reads
     #[arg(skip = 4_u64 * 1024 * 1024 * 1024)]
     pub source_read_limit: u64,
-    /// Limit stage files; SQLite state has a separate allowance
+    /// Limit stage files; `SQLite` state has a separate allowance
     #[arg(
         long,
         value_name = "SIZE",
