@@ -192,7 +192,6 @@ fn empty_correlation(event: &TraceIoEvent) -> TraceCorrelation {
 
 struct Candidate {
     ranges: Vec<TracePacketRange>,
-    ambiguous: bool,
     provenance_complete: bool,
 }
 
@@ -235,8 +234,12 @@ fn scan_tcp(
                         candidates.ambiguous_candidate = true;
                         continue;
                     };
-                    let candidate = tcp_candidate(stream, start, end, packet_ranges, is_ambiguous);
-                    record_candidate(candidate, candidates);
+                    if is_ambiguous || candidates.candidate_count != 0 {
+                        record_match(None, candidates);
+                    } else {
+                        let candidate = tcp_candidate(stream, start, end, packet_ranges);
+                        record_match(Some(candidate), candidates);
+                    }
                 }
             }
         }
@@ -260,7 +263,6 @@ fn tcp_candidate(
     start: usize,
     end: usize,
     packet_ranges: &HashMap<u32, PacketSource>,
-    ambiguous: bool,
 ) -> Candidate {
     let mut ranges = Vec::new();
     let mut covered = Vec::new();
@@ -270,7 +272,6 @@ fn tcp_candidate(
     let provenance_complete = covers_interval(&covered, start, end);
     Candidate {
         ranges,
-        ambiguous,
         provenance_complete,
     }
 }
@@ -336,8 +337,12 @@ fn scan_udp(
             .enumerate()
             .filter(|(_, window)| *window == event.bytes.as_slice())
         {
-            let candidate = udp_candidate(message, start, event.bytes.len(), packet_ranges);
-            record_candidate(candidate, candidates);
+            if message.fragment_candidate.is_some() || candidates.candidate_count != 0 {
+                record_match(None, candidates);
+            } else {
+                let candidate = udp_candidate(message, start, event.bytes.len(), packet_ranges);
+                record_match(Some(candidate), candidates);
+            }
         }
     }
 }
@@ -372,16 +377,14 @@ fn udp_candidate(
     Candidate {
         provenance_complete: covers_interval(&covered, start, end),
         ranges,
-        ambiguous: message.fragment_candidate.is_some(),
     }
 }
 
-fn record_candidate(candidate: Candidate, candidates: &mut CandidateAccumulator) {
+fn record_match(candidate: Option<Candidate>, candidates: &mut CandidateAccumulator) {
     candidates.candidate_count = candidates.candidate_count.saturating_add(1);
-    if candidate.ambiguous || candidates.unique_candidate.is_some() {
-        candidates.ambiguous_candidate = true;
-    } else {
-        candidates.unique_candidate = Some(candidate);
+    match candidate {
+        Some(candidate) => candidates.unique_candidate = Some(candidate),
+        None => candidates.ambiguous_candidate = true,
     }
 }
 
@@ -390,12 +393,7 @@ fn finalize_correlation(
     candidates: CandidateAccumulator,
     capture_complete: bool,
 ) {
-    if candidates.ambiguous_candidate
-        || candidates
-            .unique_candidate
-            .as_ref()
-            .is_some_and(|value| value.ambiguous)
-    {
+    if candidates.ambiguous_candidate {
         result.status = TraceMatchStatus::Ambiguous;
         set_explanation(
             result,

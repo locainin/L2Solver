@@ -573,11 +573,20 @@ fn trace_exact_directional_bytes() -> Result<(), Box<dyn Error>> {
 }
 
 #[test]
-fn trace_packet_repeated_bytes_ambiguous() -> Result<(), Box<dyn Error>> {
-    let (case, reconstruction) = synthetic_capture(true)?;
-    let trace = parse_strace(
-        b"412 write(4<TCP:[192.0.2.10:40000->198.51.100.20:443]>, \"\\x48\\x45\\x4c\\x4c\\x4f\", 5) = 5\n",
-    )?;
+fn trace_repeated_bytes_ambiguous() -> Result<(), Box<dyn Error>> {
+    let mut frames = synthetic_tcp_frames(true)?;
+    frames.push(tcp_frame(
+        [192, 0, 2, 10],
+        [198, 51, 100, 20],
+        40_000,
+        443,
+        111,
+        0x18,
+        b"HELLO",
+    )?);
+    let (case, source) = case_for_frames("repeated.pcap", &frames, 1)?;
+    let reconstruction = reconstruct(&frames, &source)?;
+    let trace = tcp_hello_trace()?;
     let correlations = correlate_trace_with_capture(
         &trace,
         &reconstruction,
@@ -587,7 +596,7 @@ fn trace_packet_repeated_bytes_ambiguous() -> Result<(), Box<dyn Error>> {
     let result = correlations.first().ok_or("correlation missing")?;
 
     assert_eq!(result.status, TraceMatchStatus::Ambiguous);
-    assert_eq!(result.candidate_count, 2);
+    assert_eq!(result.candidate_count, 3);
     assert_eq!(result.captured_ranges.len(), 0);
     Ok(())
 }
