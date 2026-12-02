@@ -35,9 +35,7 @@ impl<'a> ByteMatcher<'a> {
                 first: memchr(first_byte, haystack).unwrap_or_default(),
             };
         }
-        let Some(finder) = self.finder() else {
-            return MatchSummary::default();
-        };
+        let finder = self.finder();
         // Two finder probes keep absent and unique patterns allocation-free
         let Some(first) = finder.find(haystack) else {
             return MatchSummary::default();
@@ -99,14 +97,12 @@ impl<'a> ByteMatcher<'a> {
         match self.needle {
             [byte] => memchr(*byte, haystack).is_some(),
             [] => false,
-            _ => self
-                .finder()
-                .is_some_and(|finder| finder.find(haystack).is_some()),
+            _ => self.finder().find(haystack).is_some(),
         }
     }
 
-    fn finder(&self) -> Option<&Finder<'a>> {
-        (self.needle.len() > 1).then(|| self.finder.get_or_init(|| Finder::new(self.needle)))
+    fn finder(&self) -> &Finder<'a> {
+        self.finder.get_or_init(|| Finder::new(self.needle))
     }
 }
 
