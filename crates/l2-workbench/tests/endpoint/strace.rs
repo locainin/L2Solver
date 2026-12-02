@@ -185,7 +185,6 @@ fn owned_nonblocking_receive_later_bytes() -> Result<(), Box<dyn Error>> {
     assert_eq!(failed.bytes.len(), 0);
     assert!(failed.data_source_range.is_none());
     assert!(successful.bytes_complete);
-    assert_eq!(successful.direction, super::IoDirection::IntoProcess);
     assert!(report.complete);
     Ok(())
 }

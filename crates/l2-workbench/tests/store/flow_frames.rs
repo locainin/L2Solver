@@ -177,7 +177,7 @@ fn assert_page_packet_ranges(
 }
 
 #[test]
-fn flow_page_rejects_a_record_that_cannot_fit_by_itself() -> Result<(), Box<dyn Error>> {
+fn flow_page_rejects_oversized_record() -> Result<(), Box<dyn Error>> {
     let temporary = tempfile::tempdir()?;
     let frames = [frames::tcp(false, 100, 0x18, b"too large")?];
     let mut store = Store::create(temporary.path(), Options::default())?;

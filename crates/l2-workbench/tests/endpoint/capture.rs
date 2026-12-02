@@ -8,7 +8,7 @@ use l2_pcap::{InterfaceConfig, PcapNgWriter};
 use std::error::Error;
 
 #[test]
-fn pcapng_packet_range_points_to_the_original_frame_bytes() -> Result<(), Box<dyn Error>> {
+fn pcapng_packet_source_range() -> Result<(), Box<dyn Error>> {
     let original = super::tcp_frame(
         [192, 0, 2, 10],
         [198, 51, 100, 20],
