@@ -187,33 +187,7 @@ fn flow_source() -> Result<(), Box<dyn Error>> {
             1
         );
         let result = store.investigate_flows(&flows, limits)?;
-        let selection = flow_selection(&result.case)?;
-        let receipt = verify_index_flow_selection(
-            &result.case,
-            selection.id,
-            ReceiptVerificationLimits::default(),
-        )?;
-        assert!(receipt.verified);
-        assert_eq!(
-            (
-                receipt.selected_records,
-                receipt.retained_input_records,
-                receipt.omitted_records
-            ),
-            (selected, 1, selected - 1)
-        );
-        let packets = result
-            .case
-            .nodes()
-            .iter()
-            .filter(|node| node.kind == "packet")
-            .filter_map(|node| {
-                node.details
-                    .get("record")
-                    .and_then(serde_json::Value::as_u64)
-            })
-            .collect::<Vec<_>>();
-        assert_eq!(packets, [1]);
+        assert_retained_prefix(&result.case, selected)?;
 
         assert_eq!(
             connection.execute(update_offset, params![source.bytes, source.source_id])?,
@@ -245,6 +219,33 @@ fn flow_source() -> Result<(), Box<dyn Error>> {
         source.bytes,
         &[second, flow, second],
     )?;
+    Ok(())
+}
+
+fn assert_retained_prefix(case: &Case, selected: u64) -> Result<(), Box<dyn Error>> {
+    let selection = flow_selection(case)?;
+    let receipt =
+        verify_index_flow_selection(case, selection.id, ReceiptVerificationLimits::default())?;
+    assert!(receipt.verified);
+    assert_eq!(
+        (
+            receipt.selected_records,
+            receipt.retained_input_records,
+            receipt.omitted_records
+        ),
+        (selected, 1, selected - 1)
+    );
+    let packets = case
+        .nodes()
+        .iter()
+        .filter(|node| node.kind == "packet")
+        .filter_map(|node| {
+            node.details
+                .get("record")
+                .and_then(serde_json::Value::as_u64)
+        })
+        .collect::<Vec<_>>();
+    assert_eq!(packets, [1]);
     Ok(())
 }
 
