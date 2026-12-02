@@ -45,6 +45,9 @@ pub(super) const fn channel_from_frequency(frequency_mhz: u16) -> Option<u16> {
     if frequency_mhz == 2_484 {
         return Some(14);
     }
+    if frequency_mhz == 5_935 {
+        return Some(2);
+    }
     let delta = match frequency_mhz {
         2_412..=2_472 => frequency_mhz - 2_407,
         5_005..=5_895 => frequency_mhz - 5_000,

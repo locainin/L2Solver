@@ -1,4 +1,6 @@
-use wifi_codecs::{AkmSuite, CipherSuite, PmfMode, SecurityProfile, SecurityProtocol};
+use wifi_codecs::{
+    AkmSuite, CipherSuite, GroupManagementCipherSuite, PmfMode, SecurityProfile, SecurityProtocol,
+};
 
 use super::SecurityMode;
 
@@ -13,6 +15,7 @@ struct SecurityProfileFingerprint {
     pairwise_ciphers: Vec<CipherSuite>,
     akms: Vec<AkmSuite>,
     pmf: PmfMode,
+    group_management_cipher: Option<GroupManagementCipherSuite>,
 }
 
 impl SecurityProfileFingerprint {
@@ -30,6 +33,7 @@ impl SecurityProfileFingerprint {
             pairwise_ciphers,
             akms,
             pmf: profile.pmf(),
+            group_management_cipher: profile.group_management_cipher(),
         }
     }
 }

@@ -12,9 +12,9 @@ pub use error::{ManagementError, SecurityError};
 pub use management::parse_management;
 pub use model::{
     ActionBody, AkmSuite, AssociationRequestBody, AssociationResponseBody, AuthenticationBody,
-    BeaconBody, CipherSuite, ElementKind, ElementsBody, InformationElement, ManagementBody,
-    ManagementFrame, PmfMode, ReasonBody, ReassociationRequestBody, SecurityProfile,
-    SecurityProtocol,
+    BeaconBody, CipherSuite, ElementKind, ElementsBody, GroupManagementCipherSuite,
+    InformationElement, ManagementBody, ManagementFrame, PmfMode, ReasonBody,
+    ReassociationRequestBody, SecurityProfile, SecurityProtocol,
 };
 pub use security::parse_security;
 

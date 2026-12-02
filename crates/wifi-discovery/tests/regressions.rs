@@ -81,43 +81,103 @@ mod management_address_roles {
     }
 
     #[test]
-    fn ap_deauthentication_tracks_client() -> Result<(), Box<dyn std::error::Error>> {
-        let frame = management_frame(12, STATION, AP, AP, &[3, 0]);
+    fn rejected_response_preserves_bssid() -> Result<(), Box<dyn std::error::Error>> {
+        let accepted = management_frame(1, STATION, AP, AP, &[0x10, 0, 0, 0, 1, 0]);
+        let other_ap = [2, 0, 0, 0, 0, 9];
+        let authentication = management_frame(11, other_ap, STATION, other_ap, &[0, 0, 1, 0, 0, 0]);
+        let request = management_frame(2, other_ap, STATION, other_ap, &[0x10, 0, 1, 0]);
+        let rejected = management_frame(3, STATION, other_ap, other_ap, &[0x10, 0, 1, 0, 0, 0]);
         let mut survey = Survey::new(SurveyLimits::default())?;
 
         assert_status(
             &mut survey,
-            WirelessInput::Ieee80211(&frame),
-            202,
+            WirelessInput::Ieee80211(&accepted),
+            1,
             ObservationStatus::Observed,
         );
-
-        let station = survey.stations().next().ok_or("missing station")?;
-        assert_eq!(station.address().octets(), STATION);
-        assert_eq!(
-            station
-                .associated_bssid()
-                .map(wifi_core::MacAddress::octets),
-            Some(AP)
-        );
-        assert_eq!(survey.stations().len(), 1);
+        for (sequence, frame) in [(2, authentication), (3, request), (4, rejected)] {
+            assert_status(
+                &mut survey,
+                WirelessInput::Ieee80211(&frame),
+                sequence,
+                ObservationStatus::Observed,
+            );
+            let station = survey.stations().next().ok_or("missing station")?;
+            assert_eq!(
+                station
+                    .associated_bssid()
+                    .map(wifi_core::MacAddress::octets),
+                Some(AP)
+            );
+            assert!(!station.association_changed());
+        }
         Ok(())
     }
 
     #[test]
-    fn client_authentication_tracks_ap() -> Result<(), Box<dyn std::error::Error>> {
-        let frame = management_frame(11, AP, STATION, AP, &[0, 0, 1, 0, 0, 0]);
+    fn rejected_response_unassociated() -> Result<(), Box<dyn std::error::Error>> {
+        let request = management_frame(0, AP, STATION, AP, &[0x10, 0, 1, 0]);
+        let rejected = management_frame(1, STATION, AP, AP, &[0x10, 0, 1, 0, 0, 0]);
+        let mut survey = Survey::new(SurveyLimits::default())?;
+        assert_status(
+            &mut survey,
+            WirelessInput::Ieee80211(&request),
+            1,
+            ObservationStatus::Observed,
+        );
+        assert_status(
+            &mut survey,
+            WirelessInput::Ieee80211(&rejected),
+            2,
+            ObservationStatus::Observed,
+        );
+        assert_eq!(
+            survey
+                .stations()
+                .next()
+                .ok_or("missing station")?
+                .associated_bssid(),
+            None
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn truncated_response_untracked() -> Result<(), Box<dyn std::error::Error>> {
+        let response = management_frame(1, STATION, AP, AP, &[0x10, 0]);
+        let mut survey = Survey::new(SurveyLimits::default())?;
+        assert_status(
+            &mut survey,
+            WirelessInput::Ieee80211(&response),
+            1,
+            ObservationStatus::Malformed,
+        );
+        assert_eq!(survey.stations().len(), 0);
+        Ok(())
+    }
+
+    #[test]
+    fn invalid_bssid_preserves_association() -> Result<(), Box<dyn std::error::Error>> {
+        let accepted = management_frame(1, STATION, AP, AP, &[0x10, 0, 0, 0, 1, 0]);
         let mut survey = Survey::new(SurveyLimits::default())?;
 
         assert_status(
             &mut survey,
-            WirelessInput::Ieee80211(&frame),
-            204,
+            WirelessInput::Ieee80211(&accepted),
+            1,
             ObservationStatus::Observed,
         );
+        for (sequence, bssid) in [(2, [0xff; 6]), (3, [2, 0, 0, 0, 0, 9])] {
+            let invalid = management_frame(1, STATION, AP, bssid, &[0x10, 0, 0, 0, 1, 0]);
+            assert_status(
+                &mut survey,
+                WirelessInput::Ieee80211(&invalid),
+                sequence,
+                ObservationStatus::Observed,
+            );
+        }
 
         let station = survey.stations().next().ok_or("missing station")?;
-        assert_eq!(station.address().octets(), STATION);
         assert_eq!(
             station
                 .associated_bssid()
@@ -125,9 +185,144 @@ mod management_address_roles {
             Some(AP)
         );
         assert!(!station.association_changed());
-        assert_eq!(survey.stations().len(), 1);
         Ok(())
     }
+
+    #[test]
+    fn auth_deauth_do_not_associate() -> Result<(), Box<dyn std::error::Error>> {
+        for (sequence, frame) in [
+            (202, management_frame(12, STATION, AP, AP, &[3, 0])),
+            (
+                204,
+                management_frame(11, AP, STATION, AP, &[0, 0, 1, 0, 0, 0]),
+            ),
+        ] {
+            let mut survey = Survey::new(SurveyLimits::default())?;
+            assert_status(
+                &mut survey,
+                WirelessInput::Ieee80211(&frame),
+                sequence,
+                ObservationStatus::Observed,
+            );
+
+            let station = survey.stations().next().ok_or("missing station")?;
+            assert_eq!(station.address().octets(), STATION);
+            assert_eq!(station.associated_bssid(), None);
+            assert!(!station.association_changed());
+            assert_eq!(survey.stations().len(), 1);
+        }
+        Ok(())
+    }
+}
+
+#[test]
+fn group_data_bssid_preserves_association() -> Result<(), Box<dyn std::error::Error>> {
+    let accepted = management_frame(1, STATION, AP, AP, &[0x10, 0, 0, 0, 1, 0]);
+    let mut data = Vec::from(0x0108_u16.to_le_bytes());
+    data.extend_from_slice(&[0, 0]);
+    data.extend_from_slice(&[0xff; 6]);
+    data.extend_from_slice(&STATION);
+    data.extend_from_slice(&[0x10; 6]);
+    data.extend_from_slice(&[0, 0]);
+    let mut survey = Survey::new(SurveyLimits::default())?;
+
+    assert_status(
+        &mut survey,
+        WirelessInput::Ieee80211(&accepted),
+        1,
+        ObservationStatus::Observed,
+    );
+    assert_status(
+        &mut survey,
+        WirelessInput::Ieee80211(&data),
+        2,
+        ObservationStatus::Observed,
+    );
+
+    let station = survey.stations().next().ok_or("missing station")?;
+    assert_eq!(
+        station
+            .associated_bssid()
+            .map(wifi_core::MacAddress::octets),
+        Some(AP)
+    );
+    assert!(!station.association_changed());
+    Ok(())
+}
+
+#[test]
+fn fragmented_advertisement_incomplete() -> Result<(), Box<dyn std::error::Error>> {
+    for (more_fragments, fragment_number) in [(true, 0), (false, 1)] {
+        let mut frame = beacon();
+        *frame.first_mut().ok_or("missing subtype")? = 0x50;
+        frame
+            .get_mut(4..10)
+            .ok_or("missing receiver")?
+            .copy_from_slice(&STATION);
+        if more_fragments {
+            *frame.get_mut(1).ok_or("missing flags")? |= 0x04;
+        }
+        *frame.get_mut(22).ok_or("missing sequence")? = fragment_number;
+        let mut survey = Survey::new(SurveyLimits::default())?;
+
+        assert_status(
+            &mut survey,
+            WirelessInput::Ieee80211(&frame),
+            1,
+            ObservationStatus::Incomplete,
+        );
+        let access_point = survey
+            .access_points()
+            .next()
+            .ok_or("missing access point")?;
+        assert!(!access_point.security_complete());
+    }
+    Ok(())
+}
+
+#[test]
+fn untimed_clock_watermark() -> Result<(), Box<dyn std::error::Error>> {
+    let current = beacon_frame(AP, b"Corp", 0, Some(6), &[]);
+    let stale = beacon_frame(AP, b"Corp", 0, Some(11), &[]);
+    let mut survey = Survey::new(SurveyLimits::default())?;
+
+    assert_eq!(
+        survey.observe(
+            WirelessInput::Ieee80211(&current),
+            wifi_discovery::ObservationContext::new(1, 100)
+        ),
+        ObservationStatus::Observed
+    );
+    assert_eq!(
+        survey.observe(
+            WirelessInput::Ieee80211(&current),
+            wifi_discovery::ObservationContext::without_time(2)
+        ),
+        ObservationStatus::Observed
+    );
+    assert_eq!(
+        survey.observe(
+            WirelessInput::Ieee80211(&stale),
+            wifi_discovery::ObservationContext::new(3, 99)
+        ),
+        ObservationStatus::NonCanonical
+    );
+    assert_eq!(
+        survey
+            .access_points()
+            .next()
+            .ok_or("missing access point")?
+            .channel(),
+        Some(6)
+    );
+    assert_eq!(
+        survey.observe(
+            WirelessInput::Ieee80211(&stale),
+            wifi_discovery::ObservationContext::new(3, 101)
+        ),
+        ObservationStatus::Observed
+    );
+    Ok(())
 }
 
 #[test]

@@ -23,6 +23,7 @@ pub struct Survey {
     inventory_incomplete: bool,
     last_sequence: Option<u64>,
     last_monotonic_ns: Option<u64>,
+    monotonic_watermark_ns: Option<u64>,
 }
 
 impl Survey {
@@ -48,6 +49,7 @@ impl Survey {
             inventory_incomplete: false,
             last_sequence: None,
             last_monotonic_ns: None,
+            monotonic_watermark_ns: None,
         })
     }
 }
