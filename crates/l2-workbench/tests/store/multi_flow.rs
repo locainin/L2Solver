@@ -238,6 +238,86 @@ fn flow_source() -> Result<(), Box<dyn Error>> {
         let result = store.investigate_flows(&flows, Limits::default())?;
         assert!(result.complete);
     }
+    assert_byte_limits(
+        &store,
+        &connection,
+        &source.source_id,
+        source.bytes,
+        &[second, flow, second],
+    )?;
+    Ok(())
+}
+
+fn assert_byte_limits(
+    store: &Store,
+    connection: &Connection,
+    source: &str,
+    source_bytes: u64,
+    flows: &[i64],
+) -> Result<(), Box<dyn Error>> {
+    let first = store.packet(source, 1)?;
+    let third = store.packet(source, 3)?;
+    let selected_bytes = (1..=3).try_fold(0_u64, |total, number| {
+        Ok::<_, Box<dyn Error>>(total + store.packet(source, number)?.range.length)
+    })?;
+    assert!(selected_bytes < source_bytes);
+    for (bytes, retained, hash) in [
+        (
+            first.range.length,
+            1,
+            "20eb67de795351d225dc42fcefcf3f760839cd21823239a5ad4cae32a369d073",
+        ),
+        (
+            selected_bytes,
+            3,
+            "282991ca4a5f62afc9f78a2343cc0c84ca120ac02215f0440171bcaf89af34b2",
+        ),
+    ] {
+        let limits = Limits {
+            bytes: usize::try_from(bytes)?,
+            ..Limits::default()
+        };
+        let result = store.investigate_flows(flows, limits)?;
+        let selection = flow_selection(&result.case)?;
+        let receipt = verify_index_flow_selection(
+            &result.case,
+            selection.id,
+            ReceiptVerificationLimits::default(),
+        )?;
+        assert!(receipt.verified);
+        assert_eq!(
+            (
+                receipt.selected_records,
+                receipt.retained_input_records,
+                receipt.omitted_records
+            ),
+            (3, retained, 3 - retained)
+        );
+        assert_eq!(result.complete, retained == 3);
+        assert_eq!(
+            selection.details.get("retention_limits"),
+            Some(&if retained == 1 {
+                json!(["bytes"])
+            } else {
+                json!([])
+            })
+        );
+        let case = result.case.to_json()?;
+        assert_eq!(l2_workbench::sha256(&case), hash);
+        if retained == 1 {
+            // An unread damaged row must not change the retained prefix
+            let update = "UPDATE packets SET length=?1 WHERE source=(SELECT id FROM sources WHERE sha256=?2) AND number=3";
+            assert_eq!(connection.execute(update, params![i64::MAX, source])?, 1);
+            assert_eq!(
+                store.investigate_flows(flows, limits)?.case.to_json()?,
+                case
+            );
+            assert_eq!(
+                connection.execute(update, params![third.range.length, source])?,
+                1
+            );
+        }
+    }
     Ok(())
 }
 
