@@ -19,7 +19,7 @@ def discovery(monkeypatch):
     return module
 
 
-def test_selects_first_reported_completion_search_path_inside_prefix(discovery, tmp_path):
+def test_first_safe_reported_path(discovery, tmp_path):
     prefix = tmp_path / "prefix"
     reported = [
         "/usr/share/fish/vendor_completions.d",
@@ -29,18 +29,22 @@ def test_selects_first_reported_completion_search_path_inside_prefix(discovery, 
     assert discovery.select_directory(prefix, "fish", reported) == ("share/custom/fish", True)
 
 
-def test_falls_back_when_only_external_or_unsafe_paths_are_reported(discovery, tmp_path):
+def test_unsafe_reported_paths_fall_back(discovery, tmp_path):
     prefix = tmp_path / "prefix"
     reported = [
         "/usr/share/zsh/site-functions",
         str(prefix / "share/l2solver/inside"),
+        str(prefix / "share/.l2solver-transaction/inside"),
+        str(prefix / "share/.l2solver-transaction-new/inside"),
+        str(prefix / "share/.l2solver-stage/inside"),
+        str(prefix / "share/.l2solver-quarantine/inside"),
         str(prefix / "share/../escape"),
         "relative/path",
     ]
     assert discovery.select_directory(prefix, "zsh", reported) == ("share/zsh/site-functions", False)
 
 
-def test_discovery_runs_unprivileged_probes_with_isolated_user_config(discovery, tmp_path, monkeypatch):
+def test_probes_use_isolated_user_config(discovery, tmp_path, monkeypatch):
     prefix = tmp_path / "prefix"
     commands = tmp_path / "commands"
     commands.mkdir()
@@ -93,7 +97,7 @@ def test_probe_stops_program_when_output_exceeds_its_limit(discovery, tmp_path):
 
 
 @pytest.mark.parametrize("shell", ["bash", "zsh", "fish"])
-def test_reported_prefix_path_loads_completion_in_real_shell(discovery, tmp_path, monkeypatch, shell):
+def test_shell_loads_reported_prefix_path(discovery, tmp_path, monkeypatch, shell):
     if not shutil.which(shell):
         pytest.skip(f"{shell} is unavailable for completion loading")
     prefix = tmp_path / "prefix"

@@ -31,6 +31,14 @@ COMPLETION_CANDIDATES = {
     "zsh": ("share/zsh/site-functions", "share/zsh/functions/Completion"),
     "fish": ("share/fish/vendor_completions.d", "share/fish/completions"),
 }
+INSTALLER_STATE_ROOTS = frozenset((
+    ("share", ".l2solver-transaction"),
+    ("share", ".l2solver-transaction-new"),
+))
+LEGACY_COMPLETION_ROOTS = frozenset((
+    ("share", ".l2solver-stage"),
+    ("share", ".l2solver-quarantine"),
+))
 
 
 def digest(path):
@@ -160,17 +168,19 @@ def safe_parents(path):
                 raise ValueError(f"untrusted directory: {parent}")
 
 
-def completion_directory(value):
+def completion_directory(value, *, recorded=False):
     # Accept only normalized paths beneath the protected prefix
     path = Path(value)
     if (path.is_absolute() or str(path) != value or len(path.parts) < 2
             or path.parts[0] not in ("share", "etc") or ".." in path.parts
-            or path.parts[:2] == ("share", "l2solver")):
+            or path.parts[:2] == ("share", "l2solver")
+            or path.parts[:2] in INSTALLER_STATE_ROOTS
+            or (not recorded and path.parts[:2] in LEGACY_COMPLETION_ROOTS)):
         raise ValueError(f"unsafe completion directory: {value}")
     return str(path)
 
 
-def links(prefix, completion_dirs=None):
+def links(prefix, completion_dirs=None, *, recorded=False):
     result = {f"bin/{name}": f"../share/l2solver/current/{name}" for name in (*BINARIES, "l2solver-uninstall")}
     if completion_dirs is None:
         # Preserve the original fallback for calls without discovery information
@@ -181,7 +191,7 @@ def links(prefix, completion_dirs=None):
     if set(completion_dirs) != set(COMPLETION_NAMES):
         raise ValueError("completion directories must name bash, zsh and fish")
     for shell, name in COMPLETION_NAMES.items():
-        directory = completion_directory(completion_dirs[shell])
+        directory = completion_directory(completion_dirs[shell], recorded=recorded)
         destination = f"{directory}/{name}"
         result[destination] = os.path.relpath(prefix / "share/l2solver/current" / shell, (prefix / destination).parent)
     return result
@@ -201,9 +211,9 @@ def validate_links(prefix, recorded):
         shell = next((shell for shell, name in COMPLETION_NAMES.items() if path.name == name), None)
         if shell is None or shell in completion_dirs or str(path) != relative:
             raise ValueError(f"unsafe manifest link: {relative}")
-        completion_dirs[shell] = completion_directory(str(path.parent))
-    # The recorded destinations remain authoritative even when search paths change
-    if recorded != links(prefix, completion_dirs):
+        completion_dirs[shell] = str(path.parent)
+    # Keep recorded destinations, including those accepted by earlier installers
+    if recorded != links(prefix, completion_dirs, recorded=True):
         raise ValueError("unsafe or incomplete manifest links")
 
 
@@ -292,6 +302,13 @@ def sync_directory(path):
         os.fsync(fd)
     finally:
         os.close(fd)
+
+
+def make_directory_private(path):
+    safe_parents(path)
+    if stat.S_IMODE(path.stat().st_mode) != 0o700:
+        path.chmod(0o700)
+        sync_directory(path)
 
 
 def ensure_directory(path):
@@ -699,6 +716,65 @@ def prepare_uninstaller(prefix, data):
     sync_directory(entry.parent)
 
 
+def only_directory_chain(root, leaf):
+    current = root
+    for part in leaf.relative_to(root).parts:
+        entries = list(current.iterdir())
+        child = current / part
+        if (len(entries) != 1 or entries[0] != child
+                or child.is_symlink() or not child.is_dir()):
+            return False
+        safe_parents(child)
+        current = child
+    return not any(current.iterdir())
+
+
+def retains_quarantine_generation(root, directory):
+    if root.name != ".l2solver-quarantine" or not os.path.lexists(root):
+        return False
+    descendants = directory.relative_to(root).parts
+    if not descendants or not re.fullmatch(r"[0-9a-f]{64}", descendants[0]):
+        return False
+    generation = root / descendants[0]
+    if not os.path.lexists(generation):
+        return False
+    make_directory_private(root)
+    safe_parents(generation)
+    if only_directory_chain(generation, directory):
+        return False
+    make_directory_private(generation)
+    return True
+
+
+def remove_empty_directory_chain(root, directory):
+    while directory.is_relative_to(root):
+        safe_parents(directory)
+        try:
+            directory.rmdir()
+        except FileNotFoundError:
+            if directory.parent.exists():
+                safe_parents(directory.parent)
+                sync_directory(directory.parent)
+        except OSError as error:
+            if error.errno in (errno.ENOTEMPTY, errno.EEXIST):
+                break
+            raise
+        else:
+            sync_directory(directory.parent)
+        directory = directory.parent
+
+
+def cleanup_legacy_completion_dirs(prefix, recorded):
+    for relative in recorded:
+        path = Path(relative)
+        if path.parts[:2] not in LEGACY_COMPLETION_ROOTS:
+            continue
+        root = prefix.joinpath(*path.parts[:2])
+        directory = (prefix / relative).parent
+        if not retains_quarantine_generation(root, directory):
+            remove_empty_directory_chain(root, directory)
+
+
 def finish_removal(prefix, data):
     base = prefix / "share/l2solver"
     previous, current = data["previous"], data["current"]
@@ -738,6 +814,8 @@ def finish_removal(prefix, data):
             if os.path.lexists(entry):
                 entry.unlink()
                 sync_directory(entry.parent)
+        # Remove only empty legacy directories named by recorded completion links
+        cleanup_legacy_completion_dirs(prefix, previous["links"])
         pointer = base / "current"
         if os.path.lexists(pointer):
             pointer.unlink()
@@ -768,20 +846,30 @@ def finish_removal(prefix, data):
     discard_transaction(prefix)
 
 
-def quarantine_generations(prefix):
+def quarantine_generations(prefix, recorded=()):
     directory = prefix / "share/.l2solver-quarantine"
     if not os.path.lexists(directory):
         return set()
     safe_parents(directory)
-    if stat.S_IMODE(directory.stat().st_mode) != 0o700:
-        raise ValueError("unsafe quarantine directory")
+    accessible = {
+        path.parts[2]
+        for relative in recorded
+        if (path := Path(relative)).parts[:2] == ("share", ".l2solver-quarantine")
+        and len(path.parts) > 2
+    }
+    entries = list(directory.iterdir())
+    # Legacy completions and foreign administrator content can require traversal
+    if not accessible and all(re.fullmatch(r"[0-9a-f]{64}", entry.name) for entry in entries):
+        make_directory_private(directory)
     generations = set()
-    for entry in directory.iterdir():
+    for entry in entries:
         if not re.fullmatch(r"[0-9a-f]{64}", entry.name):
-            raise ValueError(f"unsafe quarantine entry: {entry}")
-        safe_parents(entry)
-        if stat.S_IMODE(entry.stat().st_mode) != 0o700:
-            raise ValueError(f"unsafe quarantine entry: {entry}")
+            # Older completion paths can leave administrator-owned material here
+            continue
+        if entry.name in accessible:
+            safe_parents(entry)
+        else:
+            make_directory_private(entry)
         generations.add(entry.name)
     return generations
 
@@ -828,13 +916,13 @@ def finish_quarantine(prefix, data):
         if not os.path.lexists(quarantine):
             quarantine.mkdir(mode=0o700)
             sync_directory(quarantine.parent)
-        quarantine_generations(prefix)
+        quarantine_generations(prefix, data["previous"]["links"])
         source.rename(destination)
         # Persist the destination before the source directory records its removal
         sync_directory(quarantine)
         sync_directory(base)
     else:
-        quarantine_generations(prefix)
+        quarantine_generations(prefix, data["previous"]["links"])
         helper = destination / "l2solver-active-helper"
         regular_file(helper)
         disable_capability(helper)
@@ -884,10 +972,12 @@ def recover(prefix, *, resume=()):
 
 def install(payload, prefix, active, completion_dirs=None):
     prefix = Path(os.path.abspath(prefix))
+    # Validate requested destinations before recovery can change the installation
+    requested = links(prefix, completion_dirs) if completion_dirs is not None else None
     safe_parents(prefix)
     recover(prefix)
     previous = read_manifest(prefix)
-    destinations = previous["links"] if previous else links(prefix, completion_dirs)
+    destinations = previous["links"] if previous else requested or links(prefix)
     for relative in destinations:
         entry = prefix / relative
         safe_parents(entry.parent)
@@ -931,7 +1021,9 @@ def install(payload, prefix, active, completion_dirs=None):
         if active and existing and old_current != identity:
             # A retained inode may still be open in an older client
             raise ValueError("active re-selection requires stopping all L2Solver processes; run --retire-inactive and reinstall")
-        retained_count = (len(previous["generations"]) if previous else 0) + len(quarantine_generations(prefix))
+        retained_count = (len(previous["generations"]) if previous else 0) + len(
+            quarantine_generations(prefix, destinations)
+        )
         if not existing and retained_count >= MAX_GENERATIONS:
             raise ValueError("generation limit reached; stop all L2Solver processes and retire inactive generations")
         desired = {"schema": 1, "links": destinations, "generations": dict(previous["generations"]) if previous else {}}
@@ -1093,7 +1185,7 @@ def quarantine_inactive(prefix, generation):
     source = prefix / "share/l2solver" / generation
     safe_parents(source)
     regular_file(source / "l2solver-active-helper")
-    if generation in quarantine_generations(prefix):
+    if generation in quarantine_generations(prefix, previous["links"]):
         raise ValueError("quarantine destination already exists")
     store_transaction(prefix, transaction)
     finish_quarantine(prefix, transaction)

@@ -633,17 +633,362 @@ def test_completion_destinations_use_validated_discovered_paths(installer, paylo
     installer.uninstall(prefix)
 
 
-@pytest.mark.parametrize("directory", ["../outside", "/tmp/outside", "share/l2solver", "share/l2solver/nested"])
-def test_completion_destinations_reject_unsafe_or_owned_tree_paths(installer, payload, tmp_path, directory):
+@pytest.mark.parametrize("directory", [
+    "../outside", "/tmp/outside", "share/l2solver", "share/l2solver/nested",
+    "share/.l2solver-transaction", "share/.l2solver-transaction/nested",
+    "share/.l2solver-transaction-new", "share/.l2solver-transaction-new/nested",
+    "share/.l2solver-stage", "share/.l2solver-stage/nested",
+    "share/.l2solver-quarantine", "share/.l2solver-quarantine/nested",
+])
+def test_unsafe_completion_dirs_rejected(installer, payload, tmp_path, directory):
     prefix = tmp_path / "prefix"
     selected = {
         "bash": directory,
         "zsh": "share/zsh/site-functions",
         "fish": "share/fish/vendor_completions.d",
     }
-    with pytest.raises(ValueError):
+    with pytest.raises(ValueError, match="unsafe completion directory"):
         installer.install(payload, prefix, False, completion_dirs=selected)
+    assert not prefix.exists()
+
+
+@pytest.mark.parametrize("directory", [
+    "share/.l2solver-transaction-backup", "share/.l2solver-transaction-new-backup",
+    "share/.l2solver-stage-backup", "share/.l2solver-quarantine-backup",
+])
+def test_similar_completion_dirs_allowed(installer, directory):
+    assert installer.completion_directory(directory) == directory
+
+
+@pytest.mark.parametrize("directory", [
+    "share/.l2solver-transaction", "share/.l2solver-transaction/nested",
+    "share/.l2solver-transaction-new", "share/.l2solver-transaction-new/nested",
+    "share/.l2solver-stage", "share/.l2solver-stage/nested",
+    "share/.l2solver-quarantine", "share/.l2solver-quarantine/nested",
+])
+def test_reserved_completion_stops_recovery(
+    installer, payload, tmp_path, monkeypatch, directory
+):
+    prefix = tmp_path / "prefix"
+    installer.install(payload, prefix, False)
+    current = (prefix / "bin/l2solver").resolve()
+    manifest = prefix / "share/l2solver/manifest.json"
+    previous = manifest.read_bytes()
+    selected = {
+        "bash": directory,
+        "zsh": "share/zsh/site-functions",
+        "fish": "share/fish/vendor_completions.d",
+    }
+
+    # Invalid requests must not trigger recovery or change an existing installation
+    with monkeypatch.context() as fault:
+        fault.setattr(
+            installer, "recover", lambda *_args, **_kwargs: pytest.fail("recovery started")
+        )
+        with pytest.raises(ValueError, match="unsafe completion directory"):
+            installer.install(payload, prefix, False, completion_dirs=selected)
+    assert manifest.read_bytes() == previous
+    assert (prefix / "bin/l2solver").resolve() == current
+
+    # A valid later upgrade and uninstall must remain possible
+    (payload / "receipt.json").write_text('{"version": "upgraded"}')
+    installer.install(payload, prefix, False)
+    assert (prefix / "bin/l2solver").resolve() != current
+    installer.uninstall(prefix)
     assert not (prefix / "share/l2solver").exists()
+
+
+@pytest.mark.parametrize("directory", [
+    "share/.l2solver-stage", "share/.l2solver-stage/nested",
+])
+def test_legacy_stage_uninstall_reinstall(
+    installer, payload, tmp_path, monkeypatch, directory
+):
+    prefix = tmp_path / "prefix"
+    install_legacy_completion(installer, payload, prefix, monkeypatch, directory)
+
+    installer.uninstall(prefix)
+    assert not (prefix / "share/l2solver").exists()
+    installer.install(payload, prefix, False)
+    installer.uninstall(prefix)
+
+
+def install_legacy_completion(installer, payload, prefix, monkeypatch, directory):
+    selected = {
+        "bash": directory,
+        "zsh": "share/zsh/site-functions",
+        "fish": "share/fish/vendor_completions.d",
+    }
+    validate = installer.completion_directory
+
+    def accept_legacy(value, *args, **kwargs):
+        if value == directory:
+            return value
+        return validate(value, *args, **kwargs)
+
+    # Build the manifest layout produced by older publishers
+    with monkeypatch.context() as legacy:
+        legacy.setattr(installer, "completion_directory", accept_legacy)
+        installer.install(payload, prefix, False, completion_dirs=selected)
+
+
+def test_legacy_stage_keeps_foreign_content(
+    installer, payload, tmp_path, monkeypatch
+):
+    prefix = tmp_path / "prefix"
+    directory = "share/.l2solver-stage/nested"
+    install_legacy_completion(installer, payload, prefix, monkeypatch, directory)
+    foreign = prefix / directory / "foreign"
+    foreign.write_text("preserve")
+
+    installer.uninstall(prefix)
+    assert foreign.read_text() == "preserve"
+    with pytest.raises(ValueError, match="foreign transaction or staging path"):
+        installer.install(payload, prefix, False)
+    assert foreign.read_text() == "preserve"
+
+
+def test_legacy_quarantine_uninstall_reinstall(
+    installer, payload, tmp_path, monkeypatch
+):
+    prefix = tmp_path / "prefix"
+    directory = "share/.l2solver-quarantine/nested"
+    install_legacy_completion(installer, payload, prefix, monkeypatch, directory)
+
+    installer.uninstall(prefix)
+    assert not (prefix / directory).exists()
+    installer.install(payload, prefix, False)
+    installer.uninstall(prefix)
+
+
+def test_legacy_quarantine_keeps_generation_tree(
+    installer, payload, tmp_path, monkeypatch
+):
+    prefix = tmp_path / "prefix"
+    generation = prefix / "share/.l2solver-quarantine" / ("a" * 64)
+    generation.mkdir(parents=True, mode=0o700)
+    generation.parent.chmod(0o700)
+    retained = generation / "retained"
+    retained.write_text("evidence")
+    completion = generation / "incident-data/empty-evidence"
+    directory = str(completion.relative_to(prefix))
+    install_legacy_completion(installer, payload, prefix, monkeypatch, directory)
+
+    installer.uninstall(prefix)
+    assert generation.is_dir()
+    assert completion.is_dir()
+    assert retained.read_text() == "evidence"
+    installer.install(payload, prefix, False)
+    assert generation.is_dir()
+    assert completion.is_dir()
+    assert retained.read_text() == "evidence"
+    installer.uninstall(prefix)
+
+
+def test_legacy_quarantine_keeps_foreign_content(
+    installer, payload, tmp_path, monkeypatch
+):
+    prefix = tmp_path / "prefix"
+    directory = "share/.l2solver-quarantine/nested"
+    root = prefix / "share/.l2solver-quarantine"
+    install_legacy_completion(installer, payload, prefix, monkeypatch, directory)
+    foreign = prefix / directory / "foreign"
+    foreign.write_text("preserve")
+
+    installer.uninstall(prefix)
+    assert foreign.read_text() == "preserve"
+    assert root.stat().st_mode & 0o777 == 0o755
+    installer.install(payload, prefix, False)
+    assert foreign.read_text() == "preserve"
+    assert root.stat().st_mode & 0o777 == 0o755
+    installer.uninstall(prefix)
+
+
+def test_quarantine_conflict_keeps_legacy_access(
+    installer, payload, tmp_path, monkeypatch
+):
+    prefix = tmp_path / "prefix"
+    installer.install(payload, prefix, False)
+    generation = (prefix / "bin/l2solver").resolve().parent.name
+    installer.uninstall(prefix)
+
+    directory = f"share/.l2solver-quarantine/{generation}/nested"
+    install_legacy_completion(installer, payload, prefix, monkeypatch, directory)
+    completion = prefix / directory / installer.COMPLETION_NAMES["bash"]
+    root = prefix / "share/.l2solver-quarantine"
+    generation_root = root / generation
+    (payload / "receipt.json").write_text('{"version": "upgraded"}')
+    installer.install(payload, prefix, False)
+
+    with pytest.raises(ValueError, match="destination already exists"):
+        installer.quarantine_inactive(prefix, generation)
+
+    assert root.stat().st_mode & 0o777 == 0o755
+    assert generation_root.stat().st_mode & 0o777 == 0o755
+    assert completion.resolve().read_text() == "bash"
+    installer.uninstall(prefix)
+
+
+def test_quarantine_recovery_keeps_legacy_access(
+    installer, payload, tmp_path, monkeypatch
+):
+    prefix = tmp_path / "prefix"
+    directory = f"share/.l2solver-quarantine/{'e' * 64}/nested"
+    install_legacy_completion(installer, payload, prefix, monkeypatch, directory)
+    generation = (prefix / "bin/l2solver").resolve().parent.name
+    completion = prefix / directory / installer.COMPLETION_NAMES["bash"]
+    root = prefix / "share/.l2solver-quarantine"
+    legacy_root = root / ("e" * 64)
+    (payload / "receipt.json").write_text('{"version": "upgraded"}')
+    installer.install(payload, prefix, False)
+    sync = installer.sync_directory
+
+    def fail_after_rename(path):
+        if path == root and (root / generation).exists():
+            raise OSError("injected quarantine sync failure")
+        sync(path)
+
+    with monkeypatch.context() as fault:
+        fault.setattr(installer, "sync_directory", fail_after_rename)
+        with pytest.raises(OSError, match="injected quarantine sync failure"):
+            installer.quarantine_inactive(prefix, generation)
+
+    installer.quarantine_inactive(prefix, generation)
+    assert root.stat().st_mode & 0o777 == 0o755
+    assert legacy_root.stat().st_mode & 0o777 == 0o755
+    assert completion.resolve().read_text() == "bash"
+    installer.uninstall(prefix)
+
+
+def test_legacy_quarantine_hash_path_reinstalls(
+    installer, payload, tmp_path, monkeypatch
+):
+    prefix = tmp_path / "prefix"
+    directory = f"share/.l2solver-quarantine/{'b' * 64}/nested"
+    install_legacy_completion(installer, payload, prefix, monkeypatch, directory)
+
+    installer.uninstall(prefix)
+    installer.install(payload, prefix, False)
+    installer.uninstall(prefix)
+
+
+@pytest.mark.parametrize("directory", [
+    "share/.l2solver-quarantine/nested",
+    f"share/.l2solver-quarantine/{'d' * 64}/nested",
+])
+def test_legacy_quarantine_upgrade_keeps_access(
+    installer, payload, tmp_path, monkeypatch, directory
+):
+    prefix = tmp_path / "prefix"
+    install_legacy_completion(installer, payload, prefix, monkeypatch, directory)
+    current = (prefix / "bin/l2solver").resolve()
+    root = prefix / "share/.l2solver-quarantine"
+    first_child = root / Path(directory).relative_to("share/.l2solver-quarantine").parts[0]
+    protected_paths = [root]
+    if first_child.name != "nested":
+        protected_paths.append(first_child)
+    assert all(path.stat().st_mode & 0o777 == 0o755 for path in protected_paths)
+
+    (payload / "receipt.json").write_text('{"version": "upgraded"}')
+    store = installer.store_transaction
+
+    def fail_prepared(path, data):
+        if data["op"] == "install" and data["phase"] == "prepared":
+            raise OSError("injected prepared journal failure")
+        store(path, data)
+
+    with monkeypatch.context() as fault:
+        fault.setattr(installer, "store_transaction", fail_prepared)
+        with pytest.raises(OSError, match="injected prepared journal failure"):
+            installer.install(payload, prefix, False)
+    assert (prefix / "bin/l2solver").resolve() == current
+    assert all(path.stat().st_mode & 0o777 == 0o755 for path in protected_paths)
+
+    installer.install(payload, prefix, False)
+    assert (prefix / "bin/l2solver").resolve() != current
+    assert all(path.stat().st_mode & 0o777 == 0o755 for path in protected_paths)
+    completion = prefix / directory / installer.COMPLETION_NAMES["bash"]
+    assert completion.resolve().read_text() == "bash"
+    installer.uninstall(prefix)
+
+
+@pytest.mark.parametrize("directory", [
+    "share/.l2solver-quarantine/nested",
+    f"share/.l2solver-quarantine/{'c' * 64}/nested",
+])
+def test_old_quarantine_path_reinstalls(
+    installer, payload, tmp_path, monkeypatch, directory
+):
+    prefix = tmp_path / "prefix"
+    install_legacy_completion(installer, payload, prefix, monkeypatch, directory)
+    foreign = prefix / directory / "foreign"
+    foreign.write_text("preserve")
+
+    # Older deployed uninstallers removed the link but left its parent tree
+    with monkeypatch.context() as legacy:
+        legacy.setattr(installer, "cleanup_legacy_completion_dirs", lambda *_args: None)
+        installer.uninstall(prefix)
+    installer.install(payload, prefix, False)
+    assert foreign.read_text() == "preserve"
+    installer.uninstall(prefix)
+
+
+def test_stage_cleanup_resumes_after_sync_error(
+    installer, payload, tmp_path, monkeypatch
+):
+    prefix = tmp_path / "prefix"
+    directory = "share/.l2solver-stage/nested"
+    stage = prefix / "share/.l2solver-stage"
+    install_legacy_completion(installer, payload, prefix, monkeypatch, directory)
+    sync = installer.sync_directory
+
+    def fail_cleanup_sync(path):
+        if path == stage and not (stage / "nested").exists():
+            raise OSError("injected cleanup sync failure")
+        sync(path)
+
+    with monkeypatch.context() as fault:
+        fault.setattr(installer, "sync_directory", fail_cleanup_sync)
+        with pytest.raises(OSError, match="injected cleanup sync failure"):
+            installer.uninstall(prefix)
+    installer.uninstall(prefix)
+    assert not stage.exists()
+    installer.install(payload, prefix, False)
+    installer.uninstall(prefix)
+
+
+def test_stage_cleanup_resyncs_missing_child(
+    installer, payload, tmp_path, monkeypatch
+):
+    prefix = tmp_path / "prefix"
+    directory = "share/.l2solver-stage/nested"
+    stage = prefix / "share/.l2solver-stage"
+    install_legacy_completion(installer, payload, prefix, monkeypatch, directory)
+    foreign = stage / "foreign"
+    foreign.write_text("preserve")
+    sync = installer.sync_directory
+
+    def fail_cleanup_sync(path):
+        if path == stage and not (stage / "nested").exists():
+            raise OSError("injected cleanup sync failure")
+        sync(path)
+
+    with monkeypatch.context() as fault:
+        fault.setattr(installer, "sync_directory", fail_cleanup_sync)
+        with pytest.raises(OSError, match="injected cleanup sync failure"):
+            installer.uninstall(prefix)
+
+    synced = []
+
+    def record_sync(path):
+        synced.append(path)
+        sync(path)
+
+    with monkeypatch.context() as retry:
+        retry.setattr(installer, "sync_directory", record_sync)
+        installer.uninstall(prefix)
+    assert stage in synced
+    assert foreign.read_text() == "preserve"
 
 
 @pytest.mark.parametrize("relative", ["../foreign/l2solver", "share/../foreign/l2solver", "share/l2solver/l2solver"])
@@ -665,8 +1010,12 @@ def test_manifest_rejects_forged_completion_links_without_removing_files(install
     ["bash=share/bash", "zsh=share/zsh"],
     ["bash=share/bash", "zsh=share/zsh", "fish=share/fish", "fish=share/other"],
     ["bash=share/bash", "zsh=share/zsh", "other=share/fish"],
+    ["bash=share/.l2solver-transaction", "zsh=share/zsh", "fish=share/fish"],
+    ["bash=share/bash", "zsh=share/.l2solver-transaction-new/nested", "fish=share/fish"],
+    ["bash=share/.l2solver-stage", "zsh=share/zsh", "fish=share/fish"],
+    ["bash=share/bash", "zsh=share/.l2solver-quarantine/nested", "fish=share/fish"],
 ])
-def test_completion_selection_rejects_missing_duplicate_or_unknown_shell(installer, values):
+def test_invalid_completion_selection(installer, values):
     with pytest.raises(ValueError):
         installer.parse_completion_dirs(values)
 
