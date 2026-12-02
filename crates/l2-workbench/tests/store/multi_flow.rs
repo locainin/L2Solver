@@ -144,7 +144,7 @@ fn assert_single_receipt(
 }
 
 #[test]
-fn single_flow_source() -> Result<(), Box<dyn Error>> {
+fn flow_source() -> Result<(), Box<dyn Error>> {
     let temporary = tempfile::tempdir()?;
     let mut store = Store::create(temporary.path(), Options::default())?;
     let source = store.ingest("first.pcap", Cursor::new(capture(&sparse_records()?)?))?;
@@ -153,73 +153,96 @@ fn single_flow_source() -> Result<(), Box<dyn Error>> {
         .collect::<Result<Vec<_>, _>>()?;
     let other = store.ingest("other.pcap", Cursor::new(capture(&other_frames)?))?;
     let flow = flow_id(&store, &source.source_id, 1)?;
+    let second = flow_id(&store, &source.source_id, 2)?;
+    let third = flow_id(&store, &source.source_id, 4)?;
     let original = flow_id(&store, &other.source_id, 5)?;
     let connection = Connection::open(temporary.path().join("index.sqlite"))?;
     let update = "UPDATE packets SET flow=?1 WHERE source=(SELECT id FROM sources WHERE sha256=?2) AND number=5";
-    assert_eq!(
-        connection.execute(update, params![flow, other.source_id])?,
-        1
-    );
     let limits = Limits {
         frames: 1,
         ..Limits::default()
     };
-    let error = store
-        .investigate_flows(&[flow], limits)
-        .err()
-        .ok_or("foreign membership must fail")?;
-    assert!(
-        error
-            .to_string()
-            .contains("selected flow counts disagree with the source-local cohort packet count")
-    );
-    assert_eq!(
-        connection.execute(update, params![original, other.source_id])?,
-        1
-    );
-    let result = store.investigate_flows(&[flow], limits)?;
-    let packets = result
-        .case
-        .nodes()
-        .iter()
-        .filter(|node| node.kind == "packet")
-        .filter_map(|node| {
-            node.details
-                .get("record")
-                .and_then(serde_json::Value::as_u64)
-        })
-        .collect::<Vec<_>>();
-    assert_eq!(packets, [1]);
-
     let packet = store.packet(&source.source_id, 1)?;
     let update_offset = "UPDATE packets SET offset=?1 WHERE source=(SELECT id FROM sources WHERE sha256=?2) AND number=1";
-    assert_eq!(
-        connection.execute(update_offset, params![source.bytes, source.source_id])?,
-        1
-    );
-    let error = store
-        .investigate_flows(&[flow], Limits::default())
-        .err()
-        .ok_or("damaged range must fail")?;
-    assert!(
-        error
-            .to_string()
-            .contains("indexed frame range exceeds its retained source")
-    );
-    assert_eq!(
-        connection.execute(
-            update_offset,
-            params![packet.range.offset, source.source_id]
-        )?,
-        1
-    );
-    let result = store.investigate_flows(&[flow], Limits::default())?;
-    assert!(result.complete);
+    for (flows, selected) in [
+        (vec![flow], 2),
+        (vec![second, flow, second], 3),
+        (vec![flow, second, third], 4),
+    ] {
+        assert_eq!(
+            connection.execute(update, params![flow, other.source_id])?,
+            1
+        );
+        let error = store
+            .investigate_flows(&flows, limits)
+            .err()
+            .ok_or("foreign membership must fail")?;
+        assert!(
+            error.to_string().contains(
+                "selected flow counts disagree with the source-local cohort packet count"
+            )
+        );
+        assert_eq!(
+            connection.execute(update, params![original, other.source_id])?,
+            1
+        );
+        let result = store.investigate_flows(&flows, limits)?;
+        let selection = flow_selection(&result.case)?;
+        let receipt = verify_index_flow_selection(
+            &result.case,
+            selection.id,
+            ReceiptVerificationLimits::default(),
+        )?;
+        assert!(receipt.verified);
+        assert_eq!(
+            (
+                receipt.selected_records,
+                receipt.retained_input_records,
+                receipt.omitted_records
+            ),
+            (selected, 1, selected - 1)
+        );
+        let packets = result
+            .case
+            .nodes()
+            .iter()
+            .filter(|node| node.kind == "packet")
+            .filter_map(|node| {
+                node.details
+                    .get("record")
+                    .and_then(serde_json::Value::as_u64)
+            })
+            .collect::<Vec<_>>();
+        assert_eq!(packets, [1]);
+
+        assert_eq!(
+            connection.execute(update_offset, params![source.bytes, source.source_id])?,
+            1
+        );
+        let error = store
+            .investigate_flows(&flows, Limits::default())
+            .err()
+            .ok_or("damaged range must fail")?;
+        assert!(
+            error
+                .to_string()
+                .contains("indexed frame range exceeds its retained source")
+        );
+        assert_eq!(
+            connection.execute(
+                update_offset,
+                params![packet.range.offset, source.source_id]
+            )?,
+            1
+        );
+        let result = store.investigate_flows(&flows, Limits::default())?;
+        assert!(result.complete);
+    }
     Ok(())
 }
 
 #[test]
-fn single_flow_no_index() -> Result<(), Box<dyn Error>> {
+fn flow_no_index() -> Result<(), Box<dyn Error>> {
     let temporary = tempfile::tempdir()?;
     let mut store = Store::create(temporary.path(), Options::default())?;
     let source = store.ingest("sparse.pcap", Cursor::new(capture(&sparse_records()?)?))?;
@@ -234,14 +257,28 @@ fn single_flow_no_index() -> Result<(), Box<dyn Error>> {
         )?])?),
     )?;
     let flow = flow_id(&store, &source.source_id, 1)?;
-    let expected = store
-        .investigate_flows(&[flow], Limits::default())?
-        .case
-        .to_json()?;
+    let second = flow_id(&store, &source.source_id, 2)?;
+    let third = flow_id(&store, &source.source_id, 4)?;
+    let selections = [
+        vec![flow],
+        vec![second, flow, second],
+        vec![flow, second, third],
+    ];
+    let expected = selections
+        .iter()
+        .map(|flows| {
+            Ok(store
+                .investigate_flows(flows, Limits::default())?
+                .case
+                .to_json()?)
+        })
+        .collect::<Result<Vec<_>, Box<dyn Error>>>()?;
     let connection = Connection::open(temporary.path().join("index.sqlite"))?;
     connection.execute_batch("DROP INDEX packets_flow; DROP INDEX packets_flow_direction")?;
-    let actual = store.investigate_flows(&[flow], Limits::default())?;
-    assert_eq!(actual.case.to_json()?, expected);
+    for (flows, expected) in selections.iter().zip(expected) {
+        let actual = store.investigate_flows(flows, Limits::default())?;
+        assert_eq!(actual.case.to_json()?, expected);
+    }
     Ok(())
 }
 
