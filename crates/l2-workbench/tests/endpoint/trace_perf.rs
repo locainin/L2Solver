@@ -13,6 +13,8 @@ const SEGMENT_BYTES: usize = 60_000;
 const SEGMENTS: usize = 64;
 const EVENTS: usize = 512;
 const SATURATION_FILL: usize = 4096;
+const LONG_EVENTS: usize = 64;
+const LONG_EVENT_BYTES: usize = 240_000;
 const PATTERNS: [&[u8]; 4] = [
     b"TRACE-PATTERN-01",
     b"TRACE-PATTERN-02",
@@ -29,6 +31,9 @@ fn trace_perf() -> Result<(), Box<dyn Error>> {
         .map(|value| value.parse::<usize>())
         .transpose()?
         .unwrap_or(1);
+    if iterations == 0 {
+        return Err("benchmark requires at least one iteration".into());
+    }
     let fixture = fixture(&benchmark)?;
     let expected = correlate(&fixture);
     validate(&benchmark, &expected)?;
@@ -62,6 +67,7 @@ fn fixture(name: &str) -> Result<Fixture, Box<dyn Error>> {
     match name {
         "small" => small_fixture(),
         "short_distinct" => short_distinct_fixture(),
+        "long_distinct" => long_distinct_fixture(),
         "saturated" => saturated_fixture(),
         _ => large_fixture(name),
     }
@@ -107,6 +113,31 @@ fn short_distinct_fixture() -> Result<Fixture, Box<dyn Error>> {
         .map(|index| {
             let mut event = template.clone();
             event.bytes = distinct_pattern(index);
+            event.source_range.offset = u64::try_from(index)?;
+            Ok(event)
+        })
+        .collect::<Result<_, Box<dyn Error>>>()?;
+    Ok(fixture)
+}
+
+fn long_distinct_fixture() -> Result<Fixture, Box<dyn Error>> {
+    let mut fixture = small_fixture()?;
+    let template = fixture
+        .trace
+        .events
+        .first()
+        .ok_or("benchmark event missing")?
+        .clone();
+    fixture.trace.events = (0..LONG_EVENTS)
+        .map(|index| {
+            let mut event = template.clone();
+            // Keep the old one-byte tag equal while moving the mismatch near the end
+            event.bytes = vec![0xf0; LONG_EVENT_BYTES];
+            *event
+                .bytes
+                .get_mut(LONG_EVENT_BYTES - 2)
+                .ok_or("benchmark mismatch byte missing")? = u8::try_from(index)?;
+            event.return_value = Some(i64::try_from(LONG_EVENT_BYTES)?);
             event.source_range.offset = u64::try_from(index)?;
             Ok(event)
         })
@@ -220,6 +251,7 @@ fn correlate(fixture: &Fixture) -> Vec<TraceCorrelation> {
 fn validate(name: &str, correlations: &[TraceCorrelation]) -> Result<(), Box<dyn Error>> {
     let expected_len = match name {
         "small" => 1,
+        "long_distinct" => LONG_EVENTS,
         "saturated" => SATURATION_FILL + EVENTS,
         _ => EVENTS,
     };
@@ -231,7 +263,9 @@ fn validate(name: &str, correlations: &[TraceCorrelation]) -> Result<(), Box<dyn
         .enumerate()
         .find_map(|(index, correlation)| {
             let expected = match name {
-                "distinct" | "short_distinct" => (TraceMatchStatus::BytesNotObserved, 0, 0),
+                "distinct" | "short_distinct" | "long_distinct" => {
+                    (TraceMatchStatus::BytesNotObserved, 0, 0)
+                }
                 "saturated" if index < SATURATION_FILL => (TraceMatchStatus::NoMatchingFlow, 0, 0),
                 _ => (TraceMatchStatus::ExactUniqueMatch, 1, 1),
             };
