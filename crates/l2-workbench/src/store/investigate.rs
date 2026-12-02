@@ -57,8 +57,9 @@ impl Store {
     /// Rejects empty selections, missing flows, cross-source cohorts, damaged ranges, and invalid evidence
     pub fn investigate_flows(&self, flow_ids: &[i64], limits: Limits) -> Result<BuildResult> {
         let selection = self.select_flow_sources(flow_ids)?;
+        let sparse_flow = self.sparse_single_flow(&selection)?;
         let (records, total, retention_limits) =
-            self.retain_flow_cohort(&selection.source, &selection.flow_ids, limits)?;
+            self.retain_flow_cohort(&selection.source, &selection.flow_ids, sparse_flow, limits)?;
         let retained = u64::try_from(records.len())?;
         let omitted = total - retained;
         let input = BuildInput {
@@ -179,10 +180,30 @@ impl Store {
         })
     }
 
+    fn sparse_single_flow(&self, selection: &SelectedFlowSource) -> Result<Option<i64>> {
+        let [flow] = selection.counts.as_slice() else {
+            return Ok(None);
+        };
+        // Dense selections keep the source-order plan, which already scans their natural prefix
+        if flow.packet_records > selection.source.packets / 2 || !self.has_packet_flow_index()? {
+            return Ok(None);
+        }
+        Ok(Some(flow.flow_id))
+    }
+
+    fn has_packet_flow_index(&self) -> Result<bool> {
+        Ok(self.connection.query_row(
+            "SELECT EXISTS(SELECT 1 FROM sqlite_schema WHERE type='index' AND name='packets_flow' AND tbl_name='packets')",
+            [],
+            |row| row.get(0),
+        )?)
+    }
+
     fn retain_flow_cohort(
         &self,
         source: &super::Source,
         flow_ids: &[i64],
+        sparse_flow: Option<i64>,
         limits: Limits,
     ) -> Result<(Vec<Record>, u64, Vec<RecordRetentionLimit>)> {
         let mut file = packets::source_file(&self.sources.path(), &source.source_id)?;
@@ -191,7 +212,7 @@ impl Store {
         let mut records = Vec::new();
         let mut retention_limits = Vec::new();
         // The union query is capture ordered, so each budget keeps one source-order prefix
-        let total = self.visit_flow_cohort_packets(&source.source_id, flow_ids, |packet| {
+        let mut retain_packet = |packet: super::Packet| {
             let frame_count = u64::try_from(records.len())?;
             let frame_limit_hit = frame_count == limits.frames;
             let byte_limit_hit = packet.range.length > byte_limit - retained_bytes;
@@ -215,8 +236,38 @@ impl Store {
                 frame,
             });
             Ok(true)
-        })?;
+        };
+        let total = if let Some(flow) = sparse_flow {
+            self.visit_sparse_flow_packets(&source.source_id, flow, &mut retain_packet)?
+        } else {
+            self.visit_flow_cohort_packets(&source.source_id, flow_ids, &mut retain_packet)?
+        };
         Ok((records, total, retention_limits))
+    }
+
+    fn visit_sparse_flow_packets(
+        &self,
+        source_id: &str,
+        flow: i64,
+        mut visitor: impl FnMut(super::Packet) -> Result<bool>,
+    ) -> Result<u64> {
+        let parameters = rusqlite::params![flow, source_id];
+        let total: u64 = self
+            .connection
+            .prepare_cached(
+                "SELECT COUNT(*) FROM sources s CROSS JOIN packets p INDEXED BY packets_flow ON p.source=s.id WHERE s.sha256=?2 AND p.flow=?1",
+            )?
+            .query_row(parameters, |row| row.get(0))?;
+        let mut statement = self.connection.prepare_cached(
+            "SELECT s.sha256,p.number,p.offset,p.length,p.flow FROM sources s CROSS JOIN packets p INDEXED BY packets_flow ON p.source=s.id WHERE s.sha256=?2 AND p.flow=?1 ORDER BY p.number",
+        )?;
+        let mut rows = statement.query(rusqlite::params![flow, source_id])?;
+        while let Some(row) = rows.next()? {
+            if !visitor(packets::packet_row(row)?)? {
+                break;
+            }
+        }
+        Ok(total)
     }
 
     pub(super) fn visit_flow_cohort_packets(
