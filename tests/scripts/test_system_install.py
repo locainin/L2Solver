@@ -713,16 +713,18 @@ def test_legacy_stage_uninstall_reinstall(
     installer.uninstall(prefix)
 
 
-def install_legacy_completion(installer, payload, prefix, monkeypatch, directory):
+def install_legacy_completion(
+    installer, payload, prefix, monkeypatch, directory, zsh_directory=None
+):
     selected = {
         "bash": directory,
-        "zsh": "share/zsh/site-functions",
+        "zsh": zsh_directory or "share/zsh/site-functions",
         "fish": "share/fish/vendor_completions.d",
     }
     validate = installer.completion_directory
 
     def accept_legacy(value, *args, **kwargs):
-        if value == directory:
+        if value in (directory, zsh_directory):
             return value
         return validate(value, *args, **kwargs)
 
@@ -759,6 +761,55 @@ def test_legacy_quarantine_uninstall_reinstall(
     assert not (prefix / directory).exists()
     installer.install(payload, prefix, False)
     installer.uninstall(prefix)
+
+
+@pytest.mark.parametrize(
+    ("foreign", "interrupt"),
+    [(False, False), (True, False), (False, True)],
+    ids=("empty", "foreign", "retry"),
+)
+def test_quarantine_completion_siblings(
+    installer, payload, tmp_path, monkeypatch, foreign, interrupt
+):
+    prefix = tmp_path / "prefix"
+    generation = prefix / "share/.l2solver-quarantine" / ("f" * 64)
+    bash = generation / "bash/completions"
+    zsh = generation / "zsh/completions"
+    install_legacy_completion(
+        installer, payload, prefix, monkeypatch,
+        str(bash.relative_to(prefix)), str(zsh.relative_to(prefix)),
+    )
+    assert (bash / installer.COMPLETION_NAMES["bash"]).is_symlink()
+    assert (zsh / installer.COMPLETION_NAMES["zsh"]).is_symlink()
+    foreign_file = generation / "foreign"
+    if foreign:
+        foreign_file.write_text("preserve")
+
+    if interrupt:
+        sync = installer.sync_directory
+
+        def fail_sync(path):
+            if path == bash.parent and not bash.exists():
+                raise OSError("injected completion cleanup failure")
+            sync(path)
+
+        with monkeypatch.context() as fault:
+            fault.setattr(installer, "sync_directory", fail_sync)
+            with pytest.raises(OSError, match="injected completion cleanup failure"):
+                installer.uninstall(prefix)
+        assert not bash.exists()
+        assert zsh.is_dir()
+
+    installer.uninstall(prefix)
+
+    if foreign:
+        assert foreign_file.read_text() == "preserve"
+        assert generation.name in installer.quarantine_generations(prefix)
+    else:
+        assert not bash.exists()
+        assert not zsh.exists()
+        assert not generation.exists()
+        assert generation.name not in installer.quarantine_generations(prefix)
 
 
 def test_legacy_quarantine_keeps_generation_tree(
