@@ -6,6 +6,7 @@ use crate::{PmfStatus, SecurityMode, model::fingerprint::SecurityFingerprint};
 
 pub struct SecuritySummary {
     pub mode: SecurityMode,
+    pub psk_sae_advertised: bool,
     pub tkip: bool,
     pub pmf: PmfStatus,
     pub suites_classified: bool,
@@ -72,6 +73,7 @@ pub fn summarize(
     };
     SecuritySummary {
         mode,
+        psk_sae_advertised: personal_transition_advertised,
         tkip,
         pmf,
         suites_classified,

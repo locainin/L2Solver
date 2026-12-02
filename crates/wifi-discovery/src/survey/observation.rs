@@ -360,6 +360,7 @@ impl Survey {
                 frequency_mhz: radio.frequency_mhz,
                 signal_dbm: radio.signal_dbm,
                 security,
+                psk_sae_sequence: summary.psk_sae_advertised.then_some(context.sequence()),
                 security_fingerprint: advertisement_complete.then_some(summary.fingerprint),
                 sequence: context.sequence(),
             },
@@ -479,6 +480,7 @@ impl Survey {
             frequency_mhz: radio.frequency_mhz,
             signal_dbm: radio.signal_dbm,
             security: SecurityEvidence::unknown(),
+            psk_sae_sequence: None,
             security_fingerprint: None,
             sequence,
         })
