@@ -210,3 +210,131 @@ fn denied_state_keeps_unpinned_entry() -> Result<(), Box<dyn Error>> {
     );
     Ok(())
 }
+
+#[test]
+fn failed_checkpoint_keeps_eviction_targets() -> Result<(), Box<dyn Error>> {
+    let temporary = tempfile::tempdir()?;
+    let cache = cache_at(temporary.path(), 0)?;
+    let pinned_key = stage_key("checkpoint-failure-pinned")?;
+    let victim_key = stage_key("checkpoint-failure-entry")?;
+    let completed_key = stage_key("checkpoint-failure-completed")?;
+    let incoming_key = stage_key("checkpoint-failure-incoming")?;
+    let pinned = cache.lease(&pinned_key)?.commit(
+        StageStatus::Complete,
+        json!({"payload": "p".repeat(1024 * 1024)}),
+    )?;
+    let victim = cache.lease(&victim_key)?.commit(
+        StageStatus::Complete,
+        json!({"payload": "v".repeat(1536 * 1024)}),
+    )?;
+    let victim_path = victim.directory().to_path_buf();
+    drop(victim);
+    cache.write_checkpoint(
+        &completed_key,
+        &Job::new("c".repeat(256 * 1024)).snapshot()?,
+        CheckpointStatus::Complete,
+    )?;
+
+    // Fail the incoming insert after state pressure has selected old records
+    let database = rusqlite::Connection::open(temporary.path().join("state/cache.sqlite3"))?;
+    database.execute_batch(
+        "CREATE TRIGGER fail_checkpoint BEFORE INSERT ON checkpoints \
+         BEGIN SELECT RAISE(ABORT, 'injected checkpoint failure'); END;",
+    )?;
+    drop(database);
+    let incoming = Job::new("i".repeat(2 * 1024 * 1024)).snapshot()?;
+    match cache.write_checkpoint(&incoming_key, &incoming, CheckpointStatus::Active) {
+        Err(error) => assert!(error.to_string().contains("injected checkpoint failure")),
+        Ok(()) => return Err("checkpoint failure was not injected".into()),
+    }
+
+    assert!(pinned.directory().is_dir());
+    assert!(victim_path.is_dir());
+    assert!(
+        cache
+            .lookup(&victim_key, CacheReadPolicy::CompleteOnly)?
+            .is_some()
+    );
+    assert!(cache.read_checkpoint(&completed_key)?.is_some());
+    assert!(cache.read_checkpoint(&incoming_key)?.is_none());
+
+    // A later successful insert can reclaim the same candidates
+    let database = rusqlite::Connection::open(temporary.path().join("state/cache.sqlite3"))?;
+    database.execute_batch("DROP TRIGGER fail_checkpoint")?;
+    drop(database);
+    cache.write_checkpoint(&incoming_key, &incoming, CheckpointStatus::Active)?;
+    assert!(cache.read_checkpoint(&incoming_key)?.is_some());
+    assert!(cache.read_checkpoint(&completed_key)?.is_none());
+    assert!(
+        cache
+            .lookup(&victim_key, CacheReadPolicy::CompleteOnly)?
+            .is_none()
+    );
+    assert!(!victim_path.exists());
+    Ok(())
+}
+
+#[test]
+fn checkpoint_commit_survives_cleanup_failure() -> Result<(), Box<dyn Error>> {
+    let temporary = tempfile::tempdir()?;
+    let cache = cache_at(temporary.path(), 64 * 1024)?;
+    let pinned_key = stage_key("checkpoint-cleanup-pinned")?;
+    let victim_key = stage_key("checkpoint-cleanup-entry")?;
+    let completed_key = stage_key("checkpoint-cleanup-completed")?;
+    let incoming_key = stage_key("checkpoint-cleanup-incoming")?;
+    let pinned = cache.lease(&pinned_key)?.commit(
+        StageStatus::Complete,
+        json!({"payload": "p".repeat(1024 * 1024)}),
+    )?;
+    let victim = cache.lease(&victim_key)?;
+    fs::write(victim.directory().join("result"), b"victim")?;
+    let victim = victim.commit(
+        StageStatus::Complete,
+        json!({"payload": "v".repeat(1536 * 1024)}),
+    )?;
+    let victim_path = victim.directory().to_path_buf();
+    drop(victim);
+    cache.write_checkpoint(
+        &completed_key,
+        &Job::new("c".repeat(256 * 1024)).snapshot()?,
+        CheckpointStatus::Complete,
+    )?;
+
+    // This malformed key sorts first, so cleanup fails before reaching the victim
+    let database = rusqlite::Connection::open(temporary.path().join("state/cache.sqlite3"))?;
+    let invalid_key = "!".repeat(64);
+    database.execute(
+        "INSERT INTO retired_generations(key, relative_path, bytes) VALUES (?1, 'invalid', 0)",
+        [&invalid_key],
+    )?;
+    let incoming = Job::new("i".repeat(2 * 1024 * 1024)).snapshot()?;
+    let outcome = cache.write_checkpoint(&incoming_key, &incoming, CheckpointStatus::Active);
+
+    // The checkpoint and evictions are durable even when cleanup cannot continue
+    let checkpoint = cache
+        .read_checkpoint(&incoming_key)?
+        .ok_or("committed checkpoint is missing")?;
+    assert_eq!(checkpoint.snapshot, incoming);
+    assert_eq!(checkpoint.status, CheckpointStatus::Active);
+    assert!(outcome.is_ok(), "committed checkpoint returned {outcome:?}");
+    assert!(cache.read_checkpoint(&completed_key)?.is_none());
+    assert!(
+        cache
+            .lookup(&victim_key, CacheReadPolicy::CompleteOnly)?
+            .is_none()
+    );
+    assert!(pinned.directory().is_dir());
+    assert!(victim_path.is_dir());
+    assert_eq!(cache.stats()?.entry_bytes, 6);
+    assert!(matches!(cache.prune(), Err(CacheError::CorruptDatabase)));
+
+    // Once the damaged record is repaired, maintenance reclaims the accounted bytes
+    database.execute(
+        "DELETE FROM retired_generations WHERE key = ?1",
+        [&invalid_key],
+    )?;
+    cache.prune()?;
+    assert!(!victim_path.exists());
+    assert_eq!(cache.stats()?.entry_bytes, 0);
+    Ok(())
+}
