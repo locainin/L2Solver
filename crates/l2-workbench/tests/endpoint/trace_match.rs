@@ -72,6 +72,45 @@ fn short_then_match() -> Result<(), Box<dyn Error>> {
 }
 
 #[test]
+fn cache_collision() -> Result<(), Box<dyn Error>> {
+    const MATCH: &[u8] = b"HELLOWORLD";
+    const COLLISION: &[u8] = b"XELLOWORLD";
+    assert_eq!(MATCH.get(2..), COLLISION.get(2..));
+    let frame = udp_frame([192, 0, 2, 10], [198, 51, 100, 20], 40_000, 53, MATCH)?;
+    let frames = [frame];
+    let (case, source) = case_for_frames("cache-collision.pcap", &frames, 1)?;
+    let reconstruction = reconstruct(&frames, &source)?;
+    let mut trace = trace_sendto("192.0.2.10:40000->198.51.100.20:53", MATCH)?;
+    let first = trace.events.first().ok_or("trace event missing")?.clone();
+    let mut collision = first.clone();
+    collision.bytes = COLLISION.to_vec();
+    collision.source_range.offset = 100;
+    let mut repeated = first.clone();
+    repeated.source_range.offset = 200;
+    trace.events = vec![first, collision, repeated];
+
+    let results = correlate_trace_with_capture(&trace, &reconstruction, &case, Some(&source));
+    let statuses = results
+        .iter()
+        .map(|result| result.status)
+        .collect::<Vec<_>>();
+    assert_eq!(
+        statuses,
+        [
+            TraceMatchStatus::ExactUniqueMatch,
+            TraceMatchStatus::BytesNotObserved,
+            TraceMatchStatus::ExactUniqueMatch,
+        ]
+    );
+    assert_eq!(results.get(1).map(|result| result.candidate_count), Some(0));
+    assert_eq!(
+        results.get(2).map(|result| &result.trace_source_range),
+        trace.events.get(2).map(|event| &event.source_range)
+    );
+    Ok(())
+}
+
+#[test]
 fn udp_origin_coverage() -> Result<(), Box<dyn Error>> {
     let frame = udp_frame([192, 0, 2, 10], [198, 51, 100, 20], 40_000, 53, b"HELLO")?;
     let frames = [frame];
