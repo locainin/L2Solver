@@ -1,6 +1,6 @@
 use super::{frames, support::capture, vlan};
 use l2_workbench::{
-    evidence::{Case, ReceiptVerificationLimits, SourceRange, verify_index_flow_selection},
+    evidence::{Case, Node, ReceiptVerificationLimits, SourceRange, verify_index_flow_selection},
     reconstruction::Limits,
     store::{Options, Store},
 };
@@ -22,6 +22,13 @@ fn flow_id(store: &Store, source: &str, packet: u32) -> Result<i64, Box<dyn Erro
         .packet(source, packet)?
         .flow
         .ok_or_else(|| "packet has no indexed flow".into())
+}
+
+fn flow_selection(case: &Case) -> Result<&Node, Box<dyn Error>> {
+    case.nodes()
+        .iter()
+        .find(|node| node.kind == "index_flow_selection")
+        .ok_or_else(|| "flow selection evidence is missing".into())
 }
 
 fn sparse_records() -> Result<Vec<l2_capture::CapturedFrame>, Box<dyn Error>> {
@@ -105,11 +112,7 @@ fn assert_single_receipt(
     retained: u64,
     reasons: &serde_json::Value,
 ) -> Result<(), Box<dyn Error>> {
-    let selection = case
-        .nodes()
-        .iter()
-        .find(|node| node.kind == "index_flow_selection")
-        .ok_or("flow selection receipt missing")?;
+    let selection = flow_selection(case)?;
     let receipt =
         verify_index_flow_selection(case, selection.id, ReceiptVerificationLimits::default())?;
     let blob = case
@@ -256,12 +259,7 @@ fn large_flow_bounded_node_details() -> Result<(), Box<dyn Error>> {
 
     let result = store.investigate_flows(&flow_ids, Limits::default())?;
 
-    let selection = result
-        .case
-        .nodes()
-        .iter()
-        .find(|node| node.kind == "index_flow_selection")
-        .ok_or("flow selection evidence is missing")?;
+    let selection = flow_selection(&result.case)?;
     assert_eq!(selection.details.get("flow_count"), Some(&json!(128)));
     assert_eq!(
         selection.details.get("requested_flow_count"),
@@ -318,12 +316,7 @@ fn selected_flow_capture_provenance() -> Result<(), Box<dyn Error>> {
     let second_flow = flow_id(&store, &source.source_id, 2)?;
 
     let result = store.investigate_flows(&[second_flow, first_flow], Limits::default())?;
-    let selection = result
-        .case
-        .nodes()
-        .iter()
-        .find(|node| node.kind == "index_flow_selection")
-        .ok_or("flow selection evidence node is missing")?;
+    let selection = flow_selection(&result.case)?;
     assert_eq!(selection.details.get("selected_records"), Some(&json!(3)));
     assert_eq!(
         selection.details.get("retained_input_records"),
@@ -368,36 +361,6 @@ fn selected_flow_capture_provenance() -> Result<(), Box<dyn Error>> {
     assert_eq!(packets, [1, 2, 3]);
     assert!(result.complete);
     assert_eq!(result.case.sources().len(), 1);
-    Ok(())
-}
-
-#[test]
-fn repeated_flow_not_duplicate_packet() -> Result<(), Box<dyn Error>> {
-    let temporary = tempfile::tempdir()?;
-    let first_capture = three_flow_records()?;
-    let mut store = Store::create(temporary.path(), Options::default())?;
-    let source = store.ingest("duplicate-selection.pcap", Cursor::new(first_capture))?;
-    let flow = flow_id(&store, &source.source_id, 1)?;
-
-    let result = store.investigate_flows(&[flow, flow], Limits::default())?;
-    let packet_record_count = result
-        .case
-        .nodes()
-        .iter()
-        .filter(|node| node.kind == "packet")
-        .count();
-    assert_eq!(packet_record_count, 2);
-    let selection = result
-        .case
-        .nodes()
-        .iter()
-        .find(|node| node.kind == "index_flow_selection")
-        .ok_or("flow selection evidence node is missing")?;
-    assert_eq!(selection.details.get("selected_records"), Some(&json!(2)));
-    assert_eq!(
-        selection.details.get("duplicate_flow_selections_removed"),
-        Some(&json!(1))
-    );
     Ok(())
 }
 
@@ -553,11 +516,7 @@ fn generated_receipts_verify_after_persistence() -> Result<(), Box<dyn Error>> {
         let result = store.investigate_flows(&requested, limits)?;
         // Reload the generated case so raw detail validation is part of the production path
         let case = Case::from_json(&result.case.to_json()?)?;
-        let selection = case
-            .nodes()
-            .iter()
-            .find(|node| node.kind == "index_flow_selection")
-            .ok_or("flow selection receipt is missing")?;
+        let selection = flow_selection(&case)?;
         let report =
             verify_index_flow_selection(&case, selection.id, ReceiptVerificationLimits::default())?;
 
@@ -565,9 +524,22 @@ fn generated_receipts_verify_after_persistence() -> Result<(), Box<dyn Error>> {
         assert_eq!(report.source_id, source.source_id);
         assert_eq!(report.requested_flow_count, u64::try_from(requested.len())?);
         assert_eq!(report.flow_count, flow_count);
+        assert_eq!(
+            report.duplicate_flow_selections_removed,
+            u64::try_from(requested.len())? - flow_count
+        );
         assert_eq!(report.selected_records, selected);
         assert_eq!(report.retained_input_records, retained);
         assert_eq!(report.omitted_records, selected - retained);
+        assert_eq!(
+            u64::try_from(
+                case.nodes()
+                    .iter()
+                    .filter(|node| node.kind == "packet")
+                    .count()
+            )?,
+            retained
+        );
     }
     Ok(())
 }
@@ -625,12 +597,7 @@ fn retention_limits_union_omissions_prefix() -> Result<(), Box<dyn Error>> {
 
     let result = store.investigate_flows(&[second_flow, first_flow], limits)?;
     assert!(!result.complete);
-    let selection = result
-        .case
-        .nodes()
-        .iter()
-        .find(|node| node.kind == "index_flow_selection")
-        .ok_or("flow selection evidence node is missing")?;
+    let selection = flow_selection(&result.case)?;
     assert_eq!(selection.details.get("selected_records"), Some(&json!(3)));
     assert_eq!(
         selection.details.get("retained_input_records"),
@@ -669,12 +636,7 @@ fn reconstruction_session_reported_packet_retention() -> Result<(), Box<dyn Erro
 
     let result = store.investigate_flows(&[first_flow, second_flow], limits)?;
     assert!(!result.complete);
-    let selection = result
-        .case
-        .nodes()
-        .iter()
-        .find(|node| node.kind == "index_flow_selection")
-        .ok_or("flow selection evidence node is missing")?;
+    let selection = flow_selection(&result.case)?;
     assert_eq!(
         selection.details.get("retained_input_records"),
         Some(&json!(3))
