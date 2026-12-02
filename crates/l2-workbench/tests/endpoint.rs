@@ -817,27 +817,37 @@ fn trace_tcp_overflow() -> Result<(), Box<dyn Error>> {
 
 #[test]
 fn trace_duplicate_ranges() -> Result<(), Box<dyn Error>> {
-    let frame = udp_frame([192, 0, 2, 10], [198, 51, 100, 20], 40_000, 53, b"HELLO")?;
+    let frame = udp_frame(
+        [192, 0, 2, 10],
+        [198, 51, 100, 20],
+        40_000,
+        53,
+        b"HELLOWORLD",
+    )?;
     let mut case = Case::new();
     let source = add_packet_source(&mut case, "duplicates.pcap", 1, &frame)?;
     let mut reconstructor = Reconstructor::new();
     reconstructor.observe(1, &frame)?;
     let reconstruction = reconstructor.finish_for_source(&source, 1)?;
-    let line = strace_sendto_line("192.0.2.10:40000->198.51.100.20:53", b"HELLO");
+    let first_line = strace_sendto_line("192.0.2.10:40000->198.51.100.20:53", b"HELLO");
+    let second_line = strace_sendto_line("192.0.2.10:40000->198.51.100.20:53", b"WORLD");
     let changed = strace_sendto_line("192.0.2.10:40000->198.51.100.20:54", b"HELLO");
-    let mut trace_bytes = line.clone();
-    trace_bytes.extend_from_slice(&line);
+    let mut trace_bytes = first_line.clone();
+    trace_bytes.extend_from_slice(&second_line);
     trace_bytes.extend_from_slice(&changed);
-    trace_bytes.extend_from_slice(&line);
+    trace_bytes.extend_from_slice(&first_line);
+    trace_bytes.extend_from_slice(&second_line);
     let trace = parse_strace(&trace_bytes)?;
     let correlations = correlate_trace_with_capture(&trace, &reconstruction, &case, Some(&source));
     let first = correlations.first().ok_or("first correlation missing")?;
     let second = correlations.get(1).ok_or("second correlation missing")?;
     let changed = correlations.get(2).ok_or("changed correlation missing")?;
     let fourth = correlations.get(3).ok_or("fourth correlation missing")?;
+    let fifth = correlations.get(4).ok_or("fifth correlation missing")?;
     let first_event = trace.events.first().ok_or("first trace event missing")?;
     let second_event = trace.events.get(1).ok_or("second trace event missing")?;
     let fourth_event = trace.events.get(3).ok_or("fourth trace event missing")?;
+    let fifth_event = trace.events.get(4).ok_or("fifth trace event missing")?;
 
     assert_eq!(first.status, TraceMatchStatus::ExactUniqueMatch);
     assert_eq!(first.candidate_count, 1);
@@ -846,17 +856,20 @@ fn trace_duplicate_ranges() -> Result<(), Box<dyn Error>> {
         Some(1)
     );
     assert_eq!(first.trace_source_range, first_event.source_range);
+    assert_eq!(second.status, TraceMatchStatus::ExactUniqueMatch);
+    assert_eq!(second.candidate_count, 1);
     assert_eq!(second.trace_source_range, second_event.source_range);
-    assert_ne!(first.trace_source_range, second.trace_source_range);
-    let mut expected_second = first.clone();
-    expected_second.trace_source_range = second.trace_source_range.clone();
-    assert_eq!(&expected_second, second);
+    assert_ne!(first.captured_ranges, second.captured_ranges);
     assert_eq!(changed.status, TraceMatchStatus::NoMatchingFlow);
     assert_eq!(changed.candidate_count, 0);
     assert_eq!(fourth.trace_source_range, fourth_event.source_range);
     let mut expected_fourth = first.clone();
     expected_fourth.trace_source_range = fourth.trace_source_range.clone();
     assert_eq!(&expected_fourth, fourth);
+    assert_eq!(fifth.trace_source_range, fifth_event.source_range);
+    let mut expected_fifth = second.clone();
+    expected_fifth.trace_source_range = fifth.trace_source_range.clone();
+    assert_eq!(&expected_fifth, fifth);
     Ok(())
 }
 
