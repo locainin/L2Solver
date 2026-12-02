@@ -70,6 +70,15 @@ fn assess_exposures(access_point: &AccessPoint, output: &mut Vec<Exposure>) {
     if let Some((id, severity, title)) = security_exposure(access_point.security()) {
         output.push(exposure(id, severity, title, bssid, &evidence));
     }
+    if let Some(sequence) = access_point.psk_sae_sequence() {
+        output.push(exposure(
+            "WIFI-ENC-TRANSITION",
+            Severity::Medium,
+            "WPA2 PSK and WPA3 SAE are both advertised",
+            bssid,
+            &[sequence],
+        ));
+    }
     if access_point.tkip() {
         output.push(exposure(
             "WIFI-ENC-TKIP",
@@ -124,11 +133,6 @@ const fn security_exposure(mode: SecurityMode) -> Option<(&'static str, Severity
             "WIFI-ENC-MIXED",
             Severity::High,
             "Legacy WPA compatibility remains advertised",
-        )),
-        SecurityMode::Wpa2Wpa3PersonalTransition => Some((
-            "WIFI-ENC-TRANSITION",
-            Severity::Medium,
-            "WPA2 PSK and WPA3 SAE are both advertised",
         )),
         _ => None,
     }
