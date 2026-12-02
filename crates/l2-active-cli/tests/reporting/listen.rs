@@ -6,6 +6,11 @@ use l2_active_linux::InterfaceSelector;
 use super::Link;
 use crate::{ActiveOutcome, OutputFormat, listen_output};
 
+const ETHERNET_LENGTH_OFFSET: usize = 12;
+const STP_VERSION_OFFSET: usize = 19;
+const STP_TYPE_OFFSET: usize = 20;
+const STP_FLAGS_OFFSET: usize = 21;
+
 fn captured(bytes: &[u8]) -> Result<l2_capture::CapturedFrame, Box<dyn Error>> {
     use l2_capture::{CaptureMetadata, Direction, FcsStatus, InterfaceId};
     let metadata = CaptureMetadata::new(
@@ -24,9 +29,7 @@ fn captured(bytes: &[u8]) -> Result<l2_capture::CapturedFrame, Box<dyn Error>> {
     Ok(l2_capture::CapturedFrame::new(bytes.to_vec(), metadata)?)
 }
 
-#[test]
-fn stp_output_retains_exact_root_claim_and_timer_units() -> Result<(), Box<dyn Error>> {
-    let bytes = include_bytes!("../../../l2-active/tests/fixtures/stp-configuration.bin");
+fn stp_json(bytes: &[u8]) -> Result<serde_json::Value, Box<dyn Error>> {
     let identity = l2_capture::LinuxInterfaceIdentity::new(1, 2, 3, 4, 5)?;
     let limits = Limits::new(Duration::from_millis(20), 8, 1024)?;
     let report = StpMonitor::new(limits).run(
@@ -51,7 +54,13 @@ fn stp_output_retains_exact_root_claim_and_timer_units() -> Result<(), Box<dyn E
         )?,
         ActiveOutcome::Completed
     );
-    let value: serde_json::Value = serde_json::from_slice(&output)?;
+    Ok(serde_json::from_slice(&output)?)
+}
+
+#[test]
+fn stp_root_and_timers() -> Result<(), Box<dyn Error>> {
+    let bytes = include_bytes!("../../../l2-active/tests/fixtures/stp-configuration.bin");
+    let value = stp_json(bytes)?;
     crate::fixture_assert::sampled_non_vlan_scope(&value);
     assert_eq!(
         value
@@ -79,6 +88,90 @@ fn stp_output_retains_exact_root_claim_and_timer_units() -> Result<(), Box<dyn E
             .and_then(serde_json::Value::as_u64),
         Some(1)
     );
+    Ok(())
+}
+
+#[test]
+fn stp_flags_preserve_values() -> Result<(), Box<dyn Error>> {
+    let configuration = include_bytes!("../../../l2-active/tests/fixtures/stp-configuration.bin");
+    let value = stp_json(configuration)?;
+    assert_eq!(
+        value
+            .pointer("/observations/0/decoded/flags_raw")
+            .and_then(serde_json::Value::as_u64),
+        Some(129)
+    );
+
+    let mut zero_flags = configuration.to_vec();
+    *zero_flags
+        .get_mut(STP_FLAGS_OFFSET)
+        .ok_or("missing STP flags")? = 0;
+    let value = stp_json(&zero_flags)?;
+    assert_eq!(
+        value
+            .pointer("/observations/0/decoded/flags_raw")
+            .and_then(serde_json::Value::as_u64),
+        Some(0)
+    );
+
+    let mut rstp = configuration.to_vec();
+    rstp.get_mut(ETHERNET_LENGTH_OFFSET..ETHERNET_LENGTH_OFFSET + 2)
+        .ok_or("missing Ethernet length")?
+        .copy_from_slice(&39_u16.to_be_bytes());
+    *rstp
+        .get_mut(STP_VERSION_OFFSET)
+        .ok_or("missing STP version")? = 2;
+    *rstp.get_mut(STP_TYPE_OFFSET).ok_or("missing STP type")? = 2;
+    *rstp.get_mut(STP_FLAGS_OFFSET).ok_or("missing STP flags")? = 0x7e;
+    // RSTP carries a one-byte version extension after the shared tree fields
+    rstp.push(0);
+    let value = stp_json(&rstp)?;
+    assert_eq!(
+        value
+            .pointer("/observations/0/decoded/flags_raw")
+            .and_then(serde_json::Value::as_u64),
+        Some(126)
+    );
+
+    *rstp.get_mut(STP_FLAGS_OFFSET).ok_or("missing STP flags")? = 0;
+    let value = stp_json(&rstp)?;
+    assert_eq!(
+        value
+            .pointer("/observations/0/decoded/flags_raw")
+            .and_then(serde_json::Value::as_u64),
+        Some(0)
+    );
+    Ok(())
+}
+
+#[test]
+fn stp_tcn_omits_flags() -> Result<(), Box<dyn Error>> {
+    let configuration = include_bytes!("../../../l2-active/tests/fixtures/stp-configuration.bin");
+    let mut tcn = configuration
+        .get(..STP_FLAGS_OFFSET)
+        .ok_or("missing STP header")?
+        .to_vec();
+    tcn.get_mut(ETHERNET_LENGTH_OFFSET..ETHERNET_LENGTH_OFFSET + 2)
+        .ok_or("missing Ethernet length")?
+        .copy_from_slice(&9_u16.to_be_bytes());
+    *tcn.get_mut(STP_TYPE_OFFSET).ok_or("missing STP type")? = 0x80;
+    // Padding remains observable without inventing a flags byte for a TCN
+    tcn.extend_from_slice(&[0xaa, 0xbb]);
+
+    let value = stp_json(&tcn)?;
+    assert_eq!(
+        value
+            .pointer("/observations/0/disposition")
+            .and_then(serde_json::Value::as_str),
+        Some("decoded")
+    );
+    assert_eq!(
+        value
+            .pointer("/observations/0/decoded/bpdu_type")
+            .and_then(serde_json::Value::as_u64),
+        Some(128)
+    );
+    assert!(value.pointer("/observations/0/decoded/flags_raw").is_none());
     Ok(())
 }
 
@@ -237,17 +330,24 @@ fn valid_discovery_and_parser_limit_preserve_evidence_but_remain_incomplete()
 }
 
 #[test]
-fn valid_stp_and_unsupported_version_preserve_claims_but_remain_incomplete()
--> Result<(), Box<dyn Error>> {
+fn stp_mixed_dispositions_incomplete() -> Result<(), Box<dyn Error>> {
     let valid = include_bytes!("../../../l2-active/tests/fixtures/stp-configuration.bin");
     let mut unsupported = valid.to_vec();
     *unsupported.get_mut(19).ok_or("missing STP version")? = 3;
+    let malformed = valid
+        .get(..STP_FLAGS_OFFSET)
+        .ok_or("missing STP header")?
+        .to_vec();
     let identity = l2_capture::LinuxInterfaceIdentity::new(1, 2, 3, 4, 5)?;
     let limits = Limits::new(Duration::from_millis(20), 8, 1024)?;
     let report = StpMonitor::new(limits).run(
         &mut Link {
             identity,
-            frames: std::collections::VecDeque::from([captured(valid)?, captured(&unsupported)?]),
+            frames: std::collections::VecDeque::from([
+                captured(valid)?,
+                captured(&unsupported)?,
+                captured(&malformed)?,
+            ]),
             loss: Some(0),
             backlog: Some(false),
         },
@@ -276,6 +376,22 @@ fn valid_stp_and_unsupported_version_preserve_claims_but_remain_incomplete()
             .pointer("/observations/1/disposition")
             .and_then(serde_json::Value::as_str),
         Some("unsupported")
+    );
+    assert!(
+        value
+            .pointer("/observations/1/decoded")
+            .is_some_and(serde_json::Value::is_null)
+    );
+    assert_eq!(
+        value
+            .pointer("/observations/2/disposition")
+            .and_then(serde_json::Value::as_str),
+        Some("malformed")
+    );
+    assert!(
+        value
+            .pointer("/observations/2/decoded")
+            .is_some_and(serde_json::Value::is_null)
     );
     assert_frame_bytes(&value, valid)?;
     Ok(())
