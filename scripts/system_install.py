@@ -716,20 +716,25 @@ def prepare_uninstaller(prefix, data):
     sync_directory(entry.parent)
 
 
-def only_directory_chain(root, leaf):
-    current = root
-    for part in leaf.relative_to(root).parts:
-        entries = list(current.iterdir())
-        child = current / part
-        if (len(entries) != 1 or entries[0] != child
-                or child.is_symlink() or not child.is_dir()):
+def only_directory_chains(root, leaves):
+    directories = {root}
+    for leaf in leaves:
+        while leaf != root:
+            directories.add(leaf)
+            leaf = leaf.parent
+    for directory in directories:
+        # A prior cleanup attempt may already have removed this directory
+        if not os.path.lexists(directory):
+            continue
+        if directory.is_symlink() or not directory.is_dir():
             return False
-        safe_parents(child)
-        current = child
-    return not any(current.iterdir())
+        safe_parents(directory)
+        if any(entry not in directories for entry in directory.iterdir()):
+            return False
+    return True
 
 
-def retains_quarantine_generation(root, directory):
+def retains_quarantine_generation(root, directory, recorded_directories):
     if root.name != ".l2solver-quarantine" or not os.path.lexists(root):
         return False
     descendants = directory.relative_to(root).parts
@@ -740,7 +745,9 @@ def retains_quarantine_generation(root, directory):
         return False
     make_directory_private(root)
     safe_parents(generation)
-    if only_directory_chain(generation, directory):
+    # Recorded sibling paths are not foreign generation contents
+    siblings = (path for path in recorded_directories if path.is_relative_to(generation))
+    if only_directory_chains(generation, siblings):
         return False
     make_directory_private(generation)
     return True
@@ -765,13 +772,17 @@ def remove_empty_directory_chain(root, directory):
 
 
 def cleanup_legacy_completion_dirs(prefix, recorded):
+    directories = []
     for relative in recorded:
         path = Path(relative)
         if path.parts[:2] not in LEGACY_COMPLETION_ROOTS:
             continue
         root = prefix.joinpath(*path.parts[:2])
         directory = (prefix / relative).parent
-        if not retains_quarantine_generation(root, directory):
+        directories.append((root, directory))
+    for root, directory in directories:
+        recorded_directories = (item for _, item in directories)
+        if not retains_quarantine_generation(root, directory, recorded_directories):
             remove_empty_directory_chain(root, directory)
 
 
