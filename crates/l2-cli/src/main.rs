@@ -75,8 +75,8 @@ fn run(command: &Command) -> Result<RunOutcome, Box<dyn Error>> {
     }
 
     // Standard output permits an early consumer to close the pipe successfully
-    let buffer = io::BufWriter::new(io::stdout().lock());
-    let mut stdout = output::BrokenPipeWriter::new(buffer);
+    let sink = output::BrokenPipeWriter::new(io::stdout().lock());
+    let mut stdout = io::BufWriter::new(sink);
     // Closed output becomes a sink while the command finishes its semantic result
     let outcome = execute(command, &mut stdout)?;
     stdout.flush().map_err(|error| -> Box<dyn Error> {

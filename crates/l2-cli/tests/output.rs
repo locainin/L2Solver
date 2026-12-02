@@ -48,6 +48,29 @@ impl Write for BrokenPipeCounter {
     }
 }
 
+struct PartialBrokenPipe {
+    attempts: Rc<Cell<usize>>,
+    accepted: Rc<Cell<usize>>,
+}
+
+impl Write for PartialBrokenPipe {
+    fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+        let attempt = self.attempts.get();
+        self.attempts.set(attempt + 1);
+        if attempt == 0 {
+            let accepted = bytes.len().min(2);
+            self.accepted.set(accepted);
+            return Ok(accepted);
+        }
+        Err(io::Error::new(io::ErrorKind::BrokenPipe, "closed pipe"))
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        self.attempts.set(self.attempts.get() + 1);
+        Err(io::Error::new(io::ErrorKind::BrokenPipe, "closed pipe"))
+    }
+}
+
 struct OtherOutputError;
 
 impl Write for OtherOutputError {
@@ -151,6 +174,28 @@ fn pipe_writer_preserves_other_errors() {
 
     assert!(writer.write_all(b"data").is_err());
     assert!(writer.flush().is_err());
+}
+
+#[test]
+fn buffered_pipe_errors() -> Result<(), Box<dyn Error>> {
+    let attempts = Rc::new(Cell::new(0));
+    let accepted = Rc::new(Cell::new(0));
+    let sink = output::BrokenPipeWriter::new(PartialBrokenPipe {
+        attempts: Rc::clone(&attempts),
+        accepted: Rc::clone(&accepted),
+    });
+    let mut writer = io::BufWriter::with_capacity(4, sink);
+    writer.write_all(b"abcdef")?;
+    writer.write_all(b"later")?;
+    writer.flush()?;
+    assert_eq!(attempts.get(), 2);
+    assert_eq!(accepted.get(), 2);
+
+    let sink = output::BrokenPipeWriter::new(FailedFlush);
+    let mut writer = io::BufWriter::new(sink);
+    writer.write_all(b"data")?;
+    assert!(writer.flush().is_err());
+    Ok(())
 }
 
 #[test]

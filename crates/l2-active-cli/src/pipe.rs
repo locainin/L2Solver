@@ -48,4 +48,19 @@ impl<W: Write> Write for BrokenPipeWriter<W> {
             Err(error) => Err(error),
         }
     }
+
+    fn write_all(&mut self, bytes: &[u8]) -> io::Result<()> {
+        if self.closed {
+            return Ok(());
+        }
+        match self.inner.write_all(bytes) {
+            Ok(()) => Ok(()),
+            Err(error) if error.kind() == io::ErrorKind::BrokenPipe => {
+                // The first closed-pipe error switches every later write to the sink path
+                self.closed = true;
+                Ok(())
+            }
+            Err(error) => Err(error),
+        }
+    }
 }
