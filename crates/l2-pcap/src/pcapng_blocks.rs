@@ -4,7 +4,7 @@ use std::io::Read;
 
 use crate::{
     Error, MAX_BLOCK_LENGTH,
-    header::{ByteOrder, decode_u16, decode_u32},
+    header::{ByteOrder, decode_u16, decode_u32, field},
     pcapng_options::{OptionScope, parse_options},
     reader::{read_chunk, read_exact_counted},
 };
@@ -92,26 +92,15 @@ pub fn parse_section_header(
 }
 
 pub fn read_u16(bytes: &[u8], offset: usize, order: ByteOrder) -> Result<u16, Error> {
-    let source = bytes
-        .get(offset..offset + 2)
-        .ok_or(Error::InvalidHeaderLayout)?;
-    let value: [u8; 2] = source.try_into().map_err(|_| Error::InvalidHeaderLayout)?;
-    Ok(decode_u16(value, order))
+    Ok(decode_u16(field::<2>(bytes, offset)?, order))
 }
 
 pub fn read_u32(bytes: &[u8], offset: usize, order: ByteOrder) -> Result<u32, Error> {
-    let source = bytes
-        .get(offset..offset + 4)
-        .ok_or(Error::InvalidHeaderLayout)?;
-    let value: [u8; 4] = source.try_into().map_err(|_| Error::InvalidHeaderLayout)?;
-    Ok(decode_u32(value, order))
+    Ok(decode_u32(field::<4>(bytes, offset)?, order))
 }
 
 pub fn read_i64(bytes: &[u8], offset: usize, order: ByteOrder) -> Result<i64, Error> {
-    let source = bytes
-        .get(offset..offset + 8)
-        .ok_or(Error::InvalidHeaderLayout)?;
-    let value: [u8; 8] = source.try_into().map_err(|_| Error::InvalidHeaderLayout)?;
+    let value = field::<8>(bytes, offset)?;
     Ok(match order {
         ByteOrder::Little => i64::from_le_bytes(value),
         ByteOrder::Big => i64::from_be_bytes(value),
@@ -119,10 +108,7 @@ pub fn read_i64(bytes: &[u8], offset: usize, order: ByteOrder) -> Result<i64, Er
 }
 
 pub fn read_u64(bytes: &[u8], offset: usize, order: ByteOrder) -> Result<u64, Error> {
-    let source = bytes
-        .get(offset..offset + 8)
-        .ok_or(Error::InvalidHeaderLayout)?;
-    let value: [u8; 8] = source.try_into().map_err(|_| Error::InvalidHeaderLayout)?;
+    let value = field::<8>(bytes, offset)?;
     Ok(match order {
         ByteOrder::Little => u64::from_le_bytes(value),
         ByteOrder::Big => u64::from_be_bytes(value),
@@ -229,7 +215,7 @@ fn read_block_header<R: Read>(
         return Ok(None);
     };
     let is_section_header = header[..4] == SECTION_HEADER_BLOCK.to_be_bytes();
-    let (order, prefix_length, declared_length) = if is_section_header {
+    let (order, prefix_length) = if is_section_header {
         let mut magic = [0; 4];
         read_exact_counted(
             reader,
@@ -247,32 +233,16 @@ fn read_block_header<R: Read>(
                 });
             }
         };
-        let declared_length = decode_u32(
-            header[4..8]
-                .try_into()
-                .map_err(|_| Error::InvalidHeaderLayout)?,
-            order,
-        );
-        (order, SECTION_PREFIX_LENGTH, declared_length)
+        (order, SECTION_PREFIX_LENGTH)
     } else {
         let order = current_order.ok_or(Error::SectionHeaderRequired)?;
-        let declared_length = decode_u32(
-            header[4..8]
-                .try_into()
-                .map_err(|_| Error::InvalidHeaderLayout)?,
-            order,
-        );
-        (order, GENERAL_HEADER_LENGTH, declared_length)
+        (order, GENERAL_HEADER_LENGTH)
     };
+    let declared_length = read_u32(&header, 4, order)?;
     let block_type = if is_section_header {
         SECTION_HEADER_BLOCK
     } else {
-        decode_u32(
-            header[..4]
-                .try_into()
-                .map_err(|_| Error::InvalidHeaderLayout)?,
-            order,
-        )
+        read_u32(&header, 0, order)?
     };
     validate_block_length(block_type, declared_length)?;
     Ok(Some(BlockHeader {
