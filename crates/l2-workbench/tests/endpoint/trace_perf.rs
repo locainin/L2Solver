@@ -1,5 +1,6 @@
 use super::{
-    case_for_frames, reconstruct, strace_tcp_bytes, synthetic_capture, tcp_frame, tcp_hello_trace,
+    case_for_frames, reconstruct, strace_tcp_bytes, synthetic_capture, tcp_frame,
+    tcp_handshake_frames, tcp_hello_trace,
 };
 use l2_workbench::{
     endpoint::{IoDirection, TraceCorrelation, TraceMatchStatus, correlate_trace_with_capture},
@@ -166,35 +167,7 @@ fn small_fixture() -> Result<Fixture, Box<dyn Error>> {
 }
 
 fn large_capture() -> Result<(Case, ReconstructionReport, String), Box<dyn Error>> {
-    let mut frames = vec![
-        tcp_frame(
-            [192, 0, 2, 10],
-            [198, 51, 100, 20],
-            40_000,
-            443,
-            100,
-            0x02,
-            b"",
-        )?,
-        tcp_frame(
-            [198, 51, 100, 20],
-            [192, 0, 2, 10],
-            443,
-            40_000,
-            500,
-            0x12,
-            b"",
-        )?,
-        tcp_frame(
-            [192, 0, 2, 10],
-            [198, 51, 100, 20],
-            40_000,
-            443,
-            101,
-            0x10,
-            b"",
-        )?,
-    ];
+    let mut frames = tcp_handshake_frames()?;
     let mut sequence = 101_u32;
     for segment in 0..SEGMENTS {
         let mut payload = vec![0x55; SEGMENT_BYTES];

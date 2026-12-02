@@ -1496,36 +1496,16 @@ fn case_for_frames(
 fn synthetic_tcp_frames(
     duplicate_application_bytes: bool,
 ) -> Result<Vec<CapturedFrame>, Box<dyn Error>> {
-    let mut frames = vec![
-        tcp_frame([192, 0, 2, 10], [198, 51, 100, 20], 40000, 443, 100, 2, b"")?,
-        tcp_frame(
-            [198, 51, 100, 20],
-            [192, 0, 2, 10],
-            443,
-            40000,
-            500,
-            0x12,
-            b"",
-        )?,
-        tcp_frame(
-            [192, 0, 2, 10],
-            [198, 51, 100, 20],
-            40000,
-            443,
-            101,
-            0x10,
-            b"",
-        )?,
-        tcp_frame(
-            [192, 0, 2, 10],
-            [198, 51, 100, 20],
-            40000,
-            443,
-            101,
-            0x18,
-            b"HELLO",
-        )?,
-    ];
+    let mut frames = tcp_handshake_frames()?;
+    frames.push(tcp_frame(
+        [192, 0, 2, 10],
+        [198, 51, 100, 20],
+        40000,
+        443,
+        101,
+        0x18,
+        b"HELLO",
+    )?);
     if duplicate_application_bytes {
         frames.push(tcp_frame(
             [192, 0, 2, 10],
@@ -1541,6 +1521,31 @@ fn synthetic_tcp_frames(
 }
 
 fn split_range_frames() -> Result<Vec<CapturedFrame>, Box<dyn Error>> {
+    let mut frames = tcp_handshake_frames()?;
+    frames.extend([
+        tcp_frame(
+            [192, 0, 2, 10],
+            [198, 51, 100, 20],
+            40_000,
+            443,
+            101,
+            0x18,
+            b"AB",
+        )?,
+        tcp_frame(
+            [192, 0, 2, 10],
+            [198, 51, 100, 20],
+            40_000,
+            443,
+            103,
+            0x18,
+            b"CD",
+        )?,
+    ]);
+    Ok(frames)
+}
+
+fn tcp_handshake_frames() -> Result<Vec<CapturedFrame>, Box<dyn Error>> {
     Ok(vec![
         tcp_frame(
             [192, 0, 2, 10],
@@ -1568,24 +1573,6 @@ fn split_range_frames() -> Result<Vec<CapturedFrame>, Box<dyn Error>> {
             101,
             0x10,
             b"",
-        )?,
-        tcp_frame(
-            [192, 0, 2, 10],
-            [198, 51, 100, 20],
-            40_000,
-            443,
-            101,
-            0x18,
-            b"AB",
-        )?,
-        tcp_frame(
-            [192, 0, 2, 10],
-            [198, 51, 100, 20],
-            40_000,
-            443,
-            103,
-            0x18,
-            b"CD",
         )?,
     ])
 }
