@@ -94,10 +94,12 @@ fn append(
                 .is_some_and(|episode| episode.split_at_syn(direction, sequence, payload_len));
     let index = if split {
         let reused = previous.is_some();
-        if reused {
-            for episode in episodes.iter_mut().filter(|episode| episode.key == key) {
-                episode.generation_ambiguous = true;
-            }
+        if let Some(index) = previous {
+            // Earlier generations were marked when their immediate successor was created
+            episodes
+                .get_mut(index)
+                .ok_or(ReconstructionError("TCP episode index is absent"))?
+                .generation_ambiguous = true;
         }
         if episodes.len() == maximum {
             return Ok(false);
