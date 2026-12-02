@@ -1,17 +1,18 @@
-#![no_main]
+#![cfg_attr(not(test), no_main)]
 
 use std::net::{IpAddr, Ipv4Addr};
 
 use l2_canary::{AgentKey, CanaryIdentity, MIN_KEY_LEN, RunId, SessionKey, encode};
 use l2_onpath::{
-    AddressFamily, ArmReceipt, AssessmentPlan, AssessmentSession, BudgetTimebase, Canary,
-    CanaryExpectation, CanaryWireEvidence, CleanupReceipt, ClockDomainId, ClockStamp,
-    ControlledEndpoint, ControllerEvent, EvidenceOrigin, EvidenceSourceId, InterfaceBindingRequest,
-    MacAddress, NeighborBinding, NeighborDisposition, NeighborTransitionReceipt,
-    ObservationWindowReceipt, ObservationWindowTiming, OriginalBindingReceipt, PacketReference,
-    PathExpectation, PlannedCanaryFrame, PrecheckReceipt, Stimulus, StimulusReceipt, TxCommitment,
-    TxTiming,
+    AddressFamily, ArmReceipt, AssessmentPhase, AssessmentPlan, AssessmentSession,
+    AssessmentStatus, BudgetTimebase, Canary, CanaryExpectation, CanaryWireEvidence,
+    CleanupReceipt, ClockDomainId, ClockStamp, ControlledEndpoint, ControllerEvent, EvidenceOrigin,
+    EvidenceSourceId, InterfaceBindingRequest, MacAddress, NeighborBinding, NeighborDisposition,
+    NeighborTransitionReceipt, ObservationWindowReceipt, ObservationWindowTiming,
+    OriginalBindingReceipt, PacketReference, PathExpectation, PlannedCanaryFrame, PrecheckReceipt,
+    SessionError, Stimulus, StimulusReceipt, TxCommitment, TxTiming,
 };
+#[cfg(not(test))]
 use libfuzzer_sys::fuzz_target;
 
 const MAX_INPUT_BYTES: usize = 4_096;
@@ -19,77 +20,118 @@ const MAX_OPERATIONS: usize = 32;
 const ID_LEN: usize = l2_onpath::ID_LEN;
 
 // Exercise bounded endpoint validation, receipt scope checks, and lifecycle gates
+#[cfg(not(test))]
 fuzz_target!(|data: &[u8]| {
+    let _ = exercise(data);
+});
+
+pub(crate) fn exercise(data: &[u8]) -> AssessmentPhase {
+    exercise_with_outcome(data).0
+}
+
+pub(crate) fn exercise_with_outcome(data: &[u8]) -> (AssessmentPhase, bool) {
     let length = data.len().min(MAX_INPUT_BYTES);
-    let Some(input) = data.get(..length) else {
-        return;
-    };
-    let Some(fixture) = Fixture::from_input(input) else {
-        return;
-    };
-    let Some(key) = canary_key(fixture.canary) else {
-        return;
-    };
-    let Some(wire) = encode(&fixture.canary, &key).ok() else {
-        return;
-    };
-    let Some(timebase) = budget_timebase() else {
-        return;
-    };
-    let Some(packet) = packet_reference(input) else {
-        return;
-    };
+    let input = data.split_at(length).0;
+    let fixture =
+        Fixture::from_input(input).unwrap_or_else(|| panic!("valid fixture was rejected"));
+    let key = canary_key(fixture.canary).unwrap_or_else(|| panic!("valid canary key was rejected"));
+    let wire = encode(&fixture.canary, &key)
+        .unwrap_or_else(|error| panic!("valid canary was rejected: {error}"));
+    let timebase = budget_timebase().unwrap_or_else(|| panic!("valid timebase was rejected"));
+    let packet = packet_reference(input).unwrap_or_else(|| panic!("valid packet was rejected"));
 
     // Feed a bounded operation stream in arbitrary order to the lifecycle gates
     let mut exploratory = AssessmentSession::new(&fixture.plan, timebase);
     for byte in input.iter().take(MAX_OPERATIONS) {
-        exercise_operation(&mut exploratory, &fixture, &key, *byte, input);
+        let before = exploratory.clone();
+        if let Some(result) = exercise_operation(&mut exploratory, &fixture, &key, *byte, input) {
+            if result.is_ok() {
+                assert!(operation_allowed(before.phase(), *byte % 7));
+                assert!(exploratory.phase() >= before.phase());
+                let latest = match *byte % 7 {
+                    0 => AssessmentPhase::Precheck,
+                    1 => AssessmentPhase::OriginalBindingRecorded,
+                    2 => AssessmentPhase::EndpointsArmed,
+                    3 => AssessmentPhase::StimuliCommitted,
+                    4 => AssessmentPhase::TransitionsRecorded,
+                    5 => AssessmentPhase::CanariesRecorded,
+                    _ => AssessmentPhase::CleanupRecorded,
+                };
+                assert!(exploratory.phase() <= latest);
+            } else {
+                assert_eq!(exploratory.evaluate(), before.evaluate());
+            }
+        }
     }
-    let exploratory_report = exploratory.evaluate();
-    let _ = (
-        exploratory_report.phase(),
-        exploratory_report.overall_status(),
-        exploratory_report.results(),
+    assert_eq!(
+        exploratory.evaluate().overall_status(),
+        AssessmentStatus::Inconclusive
     );
+    let arbitrary_wire_accepted =
+        exercise_valid_lifecycle(input, &fixture, &key, &wire, timebase, packet);
+    (exploratory.phase(), arbitrary_wire_accepted)
+}
 
-    // Establish a valid prefix, then send both arbitrary and canonical canary wires
+// Establish a valid prefix, then send arbitrary and canonical canary wires
+fn exercise_valid_lifecycle(
+    input: &[u8],
+    fixture: &Fixture,
+    key: &SessionKey,
+    wire: &[u8],
+    timebase: BudgetTimebase,
+    packet: PacketReference,
+) -> bool {
     let mut session = AssessmentSession::new(&fixture.plan, timebase);
-    if !advance_to_transitions(&mut session, &fixture, packet) {
-        return;
+    advance_to_transitions(&mut session, fixture, packet)
+        .unwrap_or_else(|error| panic!("valid lifecycle prefix was rejected: {error}"));
+    let transmit =
+        canary_tx(fixture).unwrap_or_else(|| panic!("valid canary transmit was rejected"));
+    let window =
+        canary_window(fixture, 0, true).unwrap_or_else(|| panic!("valid window was rejected"));
+    let observed_interface =
+        receiver_interface().unwrap_or_else(|| panic!("valid receiver was rejected"));
+    let observed_at = canary_observed_at(byte_at(input, 2))
+        .unwrap_or_else(|| panic!("valid observation time was rejected"));
+    let received_at = budget_stamp(6).unwrap_or_else(|| panic!("valid receipt time was rejected"));
+    let before = session.clone();
+    // Mutate a canonical wire so the fuzzer can reach both valid and invalid decoding paths
+    let mut arbitrary_wire = wire.to_vec();
+    for (wire_byte, mutation) in arbitrary_wire.iter_mut().zip(input) {
+        *wire_byte ^= *mutation;
     }
-    let (Some(transmit), Some(window)) = (canary_tx(&fixture), canary_window(&fixture, 0, true))
-    else {
-        return;
-    };
-    let Some(observed_interface) = receiver_interface() else {
-        return;
-    };
-    let Some(observed_at) = canary_observed_at(byte_at(input, 2)) else {
-        return;
-    };
-    let Some(received_at) = budget_stamp(6) else {
-        return;
-    };
-    let _ = session.record_canary_wire(
-        input,
-        &key,
+    let arbitrary = session.record_canary_wire(
+        &arbitrary_wire,
+        key,
         CanaryWireEvidence::new(transmit, window, observed_interface, observed_at, packet),
         received_at,
     );
-    if session.phase() == l2_onpath::AssessmentPhase::TransitionsRecorded {
-        let (Some(transmit), Some(window)) =
-            (canary_tx(&fixture), canary_window(&fixture, 0, true))
-        else {
-            return;
-        };
-        let _ = session.record_canary_wire(
-            &wire,
-            &key,
-            CanaryWireEvidence::new(transmit, window, observed_interface, observed_at, packet),
-            received_at,
-        );
+    assert_eq!(arbitrary.is_ok(), arbitrary_wire.as_slice() == wire);
+    if arbitrary.is_err() {
+        assert_eq!(session.evaluate(), before.evaluate());
+        let observed_at =
+            canary_observed_at(2).unwrap_or_else(|| panic!("valid observation time was rejected"));
+        session
+            .record_canary_wire(
+                wire,
+                key,
+                CanaryWireEvidence::new(transmit, window, observed_interface, observed_at, packet),
+                received_at,
+            )
+            .unwrap_or_else(|error| panic!("valid canary receipt was rejected: {error}"));
     }
+    assert_eq!(session.phase(), AssessmentPhase::CanariesRecorded);
+    let arbitrary_wire_accepted = arbitrary.is_ok();
 
+    finish_cleanup(&mut session, fixture, input, packet);
+    arbitrary_wire_accepted
+}
+
+fn finish_cleanup(
+    session: &mut AssessmentSession,
+    fixture: &Fixture,
+    input: &[u8],
+    packet: PacketReference,
+) {
     // Cleanup stays bounded and lets input select restoration and capture quality
     let restored = byte_at(input, 0) & 1 == 0;
     let capture_loss = u64::from(byte_at(input, 1));
@@ -97,20 +139,18 @@ fuzz_target!(|data: &[u8]| {
         let observed = if restored {
             endpoint.binding()
         } else {
-            let Some(mac) = MacAddress::new([0x02, 0, 0, 0, 0, 0xee]).ok() else {
-                continue;
-            };
-            let Some(binding) =
-                NeighborBinding::new(endpoint.id(), endpoint.binding().address(), mac).ok()
-            else {
-                continue;
-            };
-            binding
+            let mut bytes = endpoint.binding().mac().bytes();
+            if let Some(last) = bytes.last_mut() {
+                *last ^= 1;
+            }
+            let mac = MacAddress::new(bytes)
+                .unwrap_or_else(|error| panic!("valid changed MAC was rejected: {error}"));
+            NeighborBinding::new(endpoint.id(), endpoint.binding().address(), mac)
+                .unwrap_or_else(|error| panic!("valid changed binding was rejected: {error}"))
         };
-        let Some(transmit) = cleanup_tx(&fixture, endpoint) else {
-            continue;
-        };
-        let Some(receipt) = CleanupReceipt::new(
+        let transmit = cleanup_tx(fixture, endpoint)
+            .unwrap_or_else(|| panic!("valid cleanup transmit was rejected"));
+        let receipt = CleanupReceipt::new(
             fixture.run_id,
             endpoint.interface(),
             observed,
@@ -118,17 +158,53 @@ fuzz_target!(|data: &[u8]| {
             transmit,
             packet,
         )
-        .ok() else {
-            continue;
-        };
-        let Some(received_at) = budget_stamp(50) else {
-            continue;
-        };
-        let _ = session.record_cleanup(&receipt.with_capture_loss(capture_loss), received_at);
+        .unwrap_or_else(|error| panic!("valid cleanup receipt was rejected: {error}"));
+        let received_at =
+            budget_stamp(50).unwrap_or_else(|| panic!("valid receipt time was rejected"));
+        session
+            .record_cleanup(&receipt.with_capture_loss(capture_loss), received_at)
+            .unwrap_or_else(|error| panic!("valid cleanup was rejected: {error}"));
     }
     let report = session.evaluate();
-    let _ = (report.phase(), report.overall_status(), report.results());
-});
+    assert_eq!(report.phase(), AssessmentPhase::CleanupRecorded);
+    assert_eq!(report.overall_status(), AssessmentStatus::Inconclusive);
+    let cleanup = report.lifecycle_evidence();
+    assert_eq!(cleanup.cleanup_receipts().len(), 2);
+    assert!(
+        cleanup
+            .cleanup_receipts()
+            .all(|receipt| receipt.restored() == restored
+                && receipt.capture_loss() == capture_loss)
+    );
+}
+
+// Check accepted transitions against the lifecycle contract
+fn operation_allowed(phase: AssessmentPhase, operation: u8) -> bool {
+    match operation {
+        0 => phase == AssessmentPhase::Created,
+        1 => matches!(
+            phase,
+            AssessmentPhase::Precheck | AssessmentPhase::OriginalBindingRecorded
+        ),
+        2 => matches!(
+            phase,
+            AssessmentPhase::OriginalBindingRecorded | AssessmentPhase::EndpointsArmed
+        ),
+        3 => matches!(
+            phase,
+            AssessmentPhase::EndpointsArmed | AssessmentPhase::StimuliCommitted
+        ),
+        4 => matches!(
+            phase,
+            AssessmentPhase::StimuliCommitted | AssessmentPhase::TransitionsRecorded
+        ),
+        5 => matches!(
+            phase,
+            AssessmentPhase::TransitionsRecorded | AssessmentPhase::CanariesRecorded
+        ),
+        _ => phase >= AssessmentPhase::EndpointsArmed,
+    }
+}
 
 fn exercise_operation(
     session: &mut AssessmentSession,
@@ -136,81 +212,115 @@ fn exercise_operation(
     key: &SessionKey,
     byte: u8,
     input: &[u8],
-) {
+) -> Option<Result<(), SessionError>> {
     let timestamp = u64::from(byte).max(1);
-    let Some(received_at) = budget_stamp(timestamp) else {
-        return;
-    };
-    let Some(packet) = packet_reference(input) else {
-        return;
-    };
-    match byte % 7 {
+    let received_at = budget_stamp(timestamp)?;
+    let packet = packet_reference(input)?;
+    Some(match byte % 7 {
         0 => {
-            if let Ok(receipt) = PrecheckReceipt::new(
-                fixture.run_id,
-                u16::from(byte),
-                u64::from(byte),
-                byte & 1 != 0,
-            ) {
-                let _ = session.record_precheck(receipt, received_at);
+            let receipt = precheck_receipt(fixture, byte);
+            let created = session.phase() == AssessmentPhase::Created;
+            let should_reject_dirty = created && byte & 8 != 0;
+            let should_accept_clean = created && byte & 8 == 0;
+            let result = session.record_precheck(receipt, received_at);
+            if should_reject_dirty {
+                assert!(matches!(&result, Err(SessionError::PrecheckIncomplete)));
             }
+            if should_accept_clean {
+                assert!(result.is_ok());
+                assert_eq!(session.phase(), AssessmentPhase::Precheck);
+            }
+            result
         }
         1 => {
-            if let Ok(receipt) = OriginalBindingReceipt::new(
+            let endpoint = selected_endpoint(fixture, byte);
+            let receipt = OriginalBindingReceipt::new(
                 fixture.run_id,
-                fixture.source.binding(),
-                fixture.source.interface(),
+                endpoint.binding(),
+                endpoint.interface(),
                 EvidenceOrigin::Packet(packet),
-            ) {
-                let _ = session.record_original_binding(receipt, received_at);
-            }
+            )
+            .ok()?;
+            session.record_original_binding(receipt, received_at)
         }
         2 => {
-            if let Ok(receipt) = ArmReceipt::new(
+            let endpoint = selected_endpoint(fixture, byte);
+            let receipt = ArmReceipt::new(
                 fixture.run_id,
-                fixture.source.id(),
-                fixture.source.family(),
-                fixture.source.interface(),
-            ) {
-                let _ = session.arm_endpoint(receipt, received_at);
-            }
+                endpoint.id(),
+                endpoint.family(),
+                endpoint.interface(),
+            )
+            .ok()?;
+            session.arm_endpoint(receipt, received_at)
         }
         3 => {
-            if let Some(tx) = stimulus_tx(fixture, byte)
-                && let Ok(receipt) =
-                    StimulusReceipt::new(fixture.run_id, fixture.stimulus.id(), tx, packet)
-            {
-                let _ = session.record_stimulus(receipt, received_at);
-            }
+            let tx = stimulus_tx(fixture, byte)?;
+            let receipt =
+                StimulusReceipt::new(fixture.run_id, fixture.stimulus.id(), tx, packet).ok()?;
+            session.record_stimulus(receipt, received_at)
         }
         4 => {
             let loss = u64::from(byte);
-            if let Some(receipt) = transition(fixture, loss, byte & 1 != 0) {
-                let _ = session.record_transition(receipt, received_at);
-            }
+            let receipt = transition(fixture, loss, byte & 1 != 0)?;
+            session.record_transition(receipt, received_at)
         }
         5 => {
-            if let (Some(transmit), Some(window)) = (
-                canary_tx(fixture),
-                canary_window(fixture, u64::from(byte), byte & 1 != 0),
-            ) && let (Some(observed_interface), Some(observed_at)) =
-                (receiver_interface(), canary_observed_at(byte))
-            {
-                let _ = session.record_canary_wire(
-                    input,
-                    key,
-                    CanaryWireEvidence::new(
-                        transmit,
-                        window,
-                        observed_interface,
-                        observed_at,
-                        packet,
-                    ),
-                    received_at,
-                );
-            }
+            let transmit = canary_tx(fixture)?;
+            let window = canary_window(fixture, u64::from(byte), byte & 1 != 0)?;
+            let observed_interface = receiver_interface()?;
+            let observed_at = canary_observed_at(byte)?;
+            session.record_canary_wire(
+                input,
+                key,
+                CanaryWireEvidence::new(transmit, window, observed_interface, observed_at, packet),
+                received_at,
+            )
         }
-        _ => exercise_cleanup(session, fixture, byte, packet, received_at),
+        _ => exercise_cleanup(session, fixture, byte, packet, received_at)?,
+    })
+}
+
+fn precheck_receipt(fixture: &Fixture, byte: u8) -> PrecheckReceipt {
+    if byte & 8 == 0 {
+        PrecheckReceipt::complete_for_endpoints(fixture.run_id, 2)
+            .expect("valid precheck must be accepted")
+    } else {
+        let (capture_loss, complete) = if byte & 1 == 0 {
+            (0, false)
+        } else {
+            (u64::from(byte), true)
+        };
+        PrecheckReceipt::new(fixture.run_id, 2, capture_loss, complete)
+            .expect("valid dirty precheck must be accepted")
+    }
+}
+
+#[cfg(test)]
+pub(crate) fn precheck_outcome(
+    data: &[u8],
+    byte: u8,
+) -> (PrecheckReceipt, Result<(), SessionError>, AssessmentPhase) {
+    let length = data.len().min(MAX_INPUT_BYTES);
+    let fixture =
+        Fixture::from_input(data.split_at(length).0).expect("valid fixture must be accepted");
+    let receipt = precheck_receipt(&fixture, byte);
+    let mut session = AssessmentSession::new(
+        &fixture.plan,
+        budget_timebase().expect("valid timebase must be accepted"),
+    );
+    let outcome = session.record_precheck(
+        receipt,
+        budget_stamp(u64::from(byte).max(1)).expect("valid timestamp must be accepted"),
+    );
+    (receipt, outcome, session.phase())
+}
+
+const fn selected_endpoint(fixture: &Fixture, byte: u8) -> ControlledEndpoint {
+    if byte & 8 == 0 {
+        fixture.source
+    } else {
+        fixture.destination
     }
 }
 
@@ -221,107 +331,68 @@ fn exercise_cleanup(
     byte: u8,
     packet: PacketReference,
     received_at: ClockStamp,
-) {
+) -> Option<Result<(), SessionError>> {
     let restored = byte & 1 != 0;
+    let endpoint = selected_endpoint(fixture, byte);
     let observed = if restored {
-        Some(fixture.source.binding())
+        Some(endpoint.binding())
     } else {
         MacAddress::new([0x02, 0, 0, 0, 0, 0xee])
             .ok()
             .and_then(|mac| {
-                NeighborBinding::new(fixture.source.id(), fixture.source.binding().address(), mac)
-                    .ok()
+                NeighborBinding::new(endpoint.id(), endpoint.binding().address(), mac).ok()
             })
     };
-    let Some(observed) = observed else {
-        return;
-    };
-    if let Some(transmit) = cleanup_tx(fixture, fixture.source)
-        && let Ok(receipt) = CleanupReceipt::new(
-            fixture.run_id,
-            fixture.source.interface(),
-            observed,
-            restored,
-            transmit,
-            packet,
-        )
-    {
-        let _ = session.record_cleanup(&receipt.with_capture_loss(u64::from(byte)), received_at);
-    }
+    let observed = observed?;
+    let transmit = cleanup_tx(fixture, endpoint)?;
+    let receipt = CleanupReceipt::new(
+        fixture.run_id,
+        endpoint.interface(),
+        observed,
+        restored,
+        transmit,
+        packet,
+    )
+    .ok()?;
+    Some(session.record_cleanup(&receipt.with_capture_loss(u64::from(byte)), received_at))
 }
 
 fn advance_to_transitions(
     session: &mut AssessmentSession,
     fixture: &Fixture,
     packet: PacketReference,
-) -> bool {
-    let Some(precheck) = PrecheckReceipt::complete_for_endpoints(fixture.run_id, 2).ok() else {
-        return false;
-    };
-    let Some(received_at) = budget_stamp(1) else {
-        return false;
-    };
-    if session.record_precheck(precheck, received_at).is_err() {
-        return false;
-    }
+) -> Result<(), Box<dyn std::error::Error>> {
+    let precheck = PrecheckReceipt::complete_for_endpoints(fixture.run_id, 2)?;
+    let received_at = budget_stamp(1).ok_or("invalid precheck time")?;
+    session.record_precheck(precheck, received_at)?;
     for endpoint in [fixture.source, fixture.destination] {
-        let Some(receipt) = OriginalBindingReceipt::new(
+        let receipt = OriginalBindingReceipt::new(
             fixture.run_id,
             endpoint.binding(),
             endpoint.interface(),
             EvidenceOrigin::Packet(packet),
-        )
-        .ok() else {
-            return false;
-        };
-        let Some(received_at) = budget_stamp(2) else {
-            return false;
-        };
-        if session
-            .record_original_binding(receipt, received_at)
-            .is_err()
-        {
-            return false;
-        }
+        )?;
+        let received_at = budget_stamp(2).ok_or("invalid original binding time")?;
+        session.record_original_binding(receipt, received_at)?;
     }
     for endpoint in [fixture.source, fixture.destination] {
-        let Some(receipt) = ArmReceipt::new(
+        let receipt = ArmReceipt::new(
             fixture.run_id,
             endpoint.id(),
             endpoint.family(),
             endpoint.interface(),
-        )
-        .ok() else {
-            return false;
-        };
-        let Some(received_at) = budget_stamp(3) else {
-            return false;
-        };
-        if session.arm_endpoint(receipt, received_at).is_err() {
-            return false;
-        }
+        )?;
+        let received_at = budget_stamp(3).ok_or("invalid arm time")?;
+        session.arm_endpoint(receipt, received_at)?;
     }
-    let Some(tx) = stimulus_tx(fixture, 1) else {
-        return false;
-    };
-    let Some(stimulus) =
-        StimulusReceipt::new(fixture.run_id, fixture.stimulus.id(), tx, packet).ok()
-    else {
-        return false;
-    };
-    let Some(received_at) = budget_stamp(4) else {
-        return false;
-    };
-    if session.record_stimulus(stimulus, received_at).is_err() {
-        return false;
-    }
-    let Some(receipt) = transition(fixture, 0, true) else {
-        return false;
-    };
-    let Some(received_at) = budget_stamp(5) else {
-        return false;
-    };
-    session.record_transition(receipt, received_at).is_ok()
+    let tx = stimulus_tx(fixture, 1).ok_or("invalid stimulus transmit")?;
+    let stimulus = StimulusReceipt::new(fixture.run_id, fixture.stimulus.id(), tx, packet)?;
+    let received_at = budget_stamp(4).ok_or("invalid stimulus time")?;
+    session.record_stimulus(stimulus, received_at)?;
+    let receipt = transition(fixture, 0, true).ok_or("invalid transition")?;
+    let received_at = budget_stamp(5).ok_or("invalid transition time")?;
+    session.record_transition(receipt, received_at)?;
+    Ok(())
 }
 
 // Keep send claims on one stable interface while observation claims use the receiver binding
@@ -336,7 +407,7 @@ fn receiver_interface() -> Option<InterfaceBindingRequest> {
 // Keep the receiver-local arrival stamp inside the canonical observation interval
 fn canary_observed_at(marker: u8) -> Option<ClockStamp> {
     let domain = ClockDomainId::new([22; 16]).ok()?;
-    ClockStamp::new(domain, 25_u64.saturating_add(u64::from(marker % 6))).ok()
+    ClockStamp::new(domain, 25 + u64::from(marker % 6)).ok()
 }
 
 fn canary_key(canary: Canary) -> Option<SessionKey> {
@@ -388,18 +459,14 @@ fn cleanup_tx(fixture: &Fixture, endpoint: ControlledEndpoint) -> Option<l2_onpa
         .plan
         .cleanup_commitment(endpoint.id(), endpoint.family())?;
     let sequence = commitment.sequence();
-    let ordinal = sequence.checked_mul(10)?.checked_add(3)?;
+    let ordinal = sequence * 10 + 3;
     l2_onpath::TxReceipt::new(
         fixture.run_id,
         sequence,
         endpoint.interface(),
         commitment.frame_hash(),
         TxTiming::new(
-            ClockStamp::new(
-                ClockDomainId::new([11; 16]).ok()?,
-                sequence.checked_add(30)?,
-            )
-            .ok()?,
+            ClockStamp::new(ClockDomainId::new([11; 16]).ok()?, sequence + 30).ok()?,
             ControllerEvent::new(fixture.run_id, sequence, ordinal).ok()?,
         ),
     )
@@ -407,7 +474,7 @@ fn cleanup_tx(fixture: &Fixture, endpoint: ControlledEndpoint) -> Option<l2_onpa
 }
 
 fn stimulus_tx(fixture: &Fixture, marker: u8) -> Option<l2_onpath::TxReceipt> {
-    let committed_at = 15_u64.saturating_add(u64::from(marker % 4));
+    let committed_at = 15 + u64::from(marker % 4);
     let commitment = fixture.plan.commitment(fixture.stimulus.sequence())?;
     l2_onpath::TxReceipt::new(
         fixture.run_id,
@@ -419,11 +486,7 @@ fn stimulus_tx(fixture: &Fixture, marker: u8) -> Option<l2_onpath::TxReceipt> {
             ControllerEvent::new(
                 fixture.run_id,
                 fixture.stimulus.sequence(),
-                fixture
-                    .stimulus
-                    .sequence()
-                    .saturating_mul(10)
-                    .saturating_add(3),
+                fixture.stimulus.sequence() * 10 + 3,
             )
             .ok()?,
         ),
@@ -447,31 +510,19 @@ fn transition(
             ControllerEvent::new(
                 fixture.run_id,
                 fixture.stimulus.sequence(),
-                fixture
-                    .stimulus
-                    .sequence()
-                    .saturating_mul(10)
-                    .saturating_add(1),
+                fixture.stimulus.sequence() * 10 + 1,
             )
             .ok()?,
             ControllerEvent::new(
                 fixture.run_id,
                 fixture.stimulus.sequence(),
-                fixture
-                    .stimulus
-                    .sequence()
-                    .saturating_mul(10)
-                    .saturating_add(5),
+                fixture.stimulus.sequence() * 10 + 5,
             )
             .ok()?,
             ControllerEvent::new(
                 fixture.run_id,
                 fixture.stimulus.sequence(),
-                fixture
-                    .stimulus
-                    .sequence()
-                    .saturating_mul(10)
-                    .saturating_add(7),
+                fixture.stimulus.sequence() * 10 + 7,
             )
             .ok()?,
         )
@@ -485,7 +536,7 @@ fn transition(
         fixture.stimulus.id(),
         AddressFamily::Ipv4,
         if capture_loss == 0 {
-            NeighborDisposition::ConflictRejected
+            NeighborDisposition::MitmBlocked
         } else {
             NeighborDisposition::Unknown
         },
@@ -506,11 +557,7 @@ fn canary_tx(fixture: &Fixture) -> Option<l2_onpath::TxReceipt> {
             ControllerEvent::new(
                 fixture.run_id,
                 fixture.canary.sequence(),
-                fixture
-                    .canary
-                    .sequence()
-                    .saturating_mul(10)
-                    .saturating_add(3),
+                fixture.canary.sequence() * 10 + 3,
             )
             .ok()?,
         ),
@@ -534,31 +581,19 @@ fn canary_window(
             ControllerEvent::new(
                 fixture.run_id,
                 fixture.canary.sequence(),
-                fixture
-                    .canary
-                    .sequence()
-                    .saturating_mul(10)
-                    .saturating_add(1),
+                fixture.canary.sequence() * 10 + 1,
             )
             .ok()?,
             ControllerEvent::new(
                 fixture.run_id,
                 fixture.canary.sequence(),
-                fixture
-                    .canary
-                    .sequence()
-                    .saturating_mul(10)
-                    .saturating_add(5),
+                fixture.canary.sequence() * 10 + 5,
             )
             .ok()?,
             ControllerEvent::new(
                 fixture.run_id,
                 fixture.canary.sequence(),
-                fixture
-                    .canary
-                    .sequence()
-                    .saturating_mul(10)
-                    .saturating_add(7),
+                fixture.canary.sequence() * 10 + 7,
             )
             .ok()?,
         )
@@ -631,7 +666,8 @@ impl Fixture {
             .ok()?,
             receiver_interface()?,
         );
-        let sequence = u64_from(input, 72).max(1);
+        // Keep controller event ordinals bounded and distinct for the valid lifecycle
+        let sequence = u64_from(input, 72) % 256 + 1;
         let stimulus =
             Stimulus::new(1, l2_onpath::CheckKind::ArpMitmProof, source.id(), sequence).ok()?;
         let identity = CanaryIdentity::new(
@@ -640,12 +676,13 @@ impl Fixture {
             destination.id(),
         )
         .ok()?;
-        let canary = l2_canary::Canary::new(
-            identity,
-            u64_from(input, 80).max(1),
-            identity_from(input, 88, 0x61),
-        )
-        .ok()?;
+        let mut canary_sequence = u64_from(input, 80) % 256 + 1;
+        if canary_sequence == sequence {
+            canary_sequence += 256;
+        }
+        let canary =
+            l2_canary::Canary::new(identity, canary_sequence, identity_from(input, 88, 0x61))
+                .ok()?;
         let mut plan = AssessmentPlan::for_replay(run_id).ok()?;
         plan.add_endpoint(source).ok()?;
         plan.add_endpoint(destination).ok()?;
@@ -659,7 +696,7 @@ impl Fixture {
         let mut cleanup_sequence = 100_u64;
         for endpoint in [source, destination] {
             while cleanup_sequence == stimulus.sequence() || cleanup_sequence == canary.sequence() {
-                cleanup_sequence = cleanup_sequence.checked_add(1)?;
+                cleanup_sequence += 1;
             }
             plan.add_cleanup_commitment(
                 endpoint.id(),
@@ -667,7 +704,7 @@ impl Fixture {
                 cleanup_commitment(run_id, endpoint, cleanup_sequence)?,
             )
             .ok()?;
-            cleanup_sequence = cleanup_sequence.checked_add(1)?;
+            cleanup_sequence += 1;
         }
         Some(Self {
             run_id,

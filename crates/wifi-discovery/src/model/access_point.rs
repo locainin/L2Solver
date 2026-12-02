@@ -19,6 +19,9 @@ pub struct AccessPoint {
     frequency_mhz: Option<u16>,
     signal_dbm: Option<i8>,
     security: SecurityEvidence,
+    // Keep an exact audit witness without changing the inventory schema
+    #[serde(skip)]
+    psk_sae_sequence: Option<u64>,
     #[serde(skip)]
     security_fingerprint: Option<SecurityFingerprint>,
     first_sequence: u64,
@@ -85,6 +88,12 @@ impl AccessPoint {
     #[must_use]
     pub const fn security(&self) -> SecurityMode {
         self.security.mode()
+    }
+
+    /// Return the first observation containing both PSK and SAE suites
+    #[must_use]
+    pub const fn psk_sae_sequence(&self) -> Option<u64> {
+        self.psk_sae_sequence
     }
 
     #[must_use]
@@ -162,6 +171,7 @@ impl AccessPoint {
         self.frequency_mhz = observed.frequency_mhz.or(self.frequency_mhz);
         self.signal_dbm = observed.signal_dbm.or(self.signal_dbm);
         self.security = self.security.merged(observed.security);
+        self.psk_sae_sequence = self.psk_sae_sequence.or(observed.psk_sae_sequence);
         if security_conflict {
             self.security = self.security.mark_inconsistent();
         }
@@ -192,6 +202,7 @@ impl AccessPoint {
             frequency_mhz: observation.frequency_mhz,
             signal_dbm: observation.signal_dbm,
             security: observation.security,
+            psk_sae_sequence: observation.psk_sae_sequence,
             security_fingerprint: observation.security_fingerprint,
             first_sequence: observation.sequence,
             last_sequence: observation.sequence,
@@ -208,6 +219,7 @@ pub struct AccessPointObservation {
     pub frequency_mhz: Option<u16>,
     pub signal_dbm: Option<i8>,
     pub security: SecurityEvidence,
+    pub(crate) psk_sae_sequence: Option<u64>,
     pub(crate) security_fingerprint: Option<SecurityFingerprint>,
     pub sequence: u64,
 }

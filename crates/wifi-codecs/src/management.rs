@@ -10,13 +10,17 @@ use wifi_core::{FrameKind, MacAddress, ManagementSubtype, WifiFrame};
 /// # Errors
 ///
 /// Returns [`ManagementError`] when the frame is not an unprotected management
-/// frame or its fixed fields or information elements are malformed
+/// frame, has not been reassembled, or has malformed fixed fields or elements
 pub fn parse_management<'a>(frame: &WifiFrame<'a>) -> Result<ManagementFrame<'a>, ManagementError> {
     let FrameKind::Management(subtype) = frame.kind() else {
         return Err(ManagementError::NotManagement);
     };
     if frame.control().protected() {
         return Err(ManagementError::ProtectedBody);
+    }
+    // Fragment bodies cannot be interpreted before reassembly
+    if frame.is_fragmented() {
+        return Err(ManagementError::FragmentedBody);
     }
     let bytes = frame.body();
     let body = match subtype {

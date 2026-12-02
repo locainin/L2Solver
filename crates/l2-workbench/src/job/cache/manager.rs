@@ -195,34 +195,6 @@ impl CacheInner {
         }
         Ok(())
     }
-
-    pub(super) fn record_checkpoint(
-        &self,
-        key: &StageKey,
-        status: CheckpointStatus,
-        snapshot_json: &str,
-    ) -> Result<()> {
-        let mut connection = database::open_writer(&self.state_root)?;
-        let transaction = connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
-        transaction.execute(
-            "INSERT INTO checkpoints (key, status, snapshot_version, snapshot_json, updated_ns)
-             VALUES (?1, ?2, ?3, ?4, ?5)
-             ON CONFLICT(key) DO UPDATE SET
-                 status = excluded.status,
-                 snapshot_version = excluded.snapshot_version,
-                 snapshot_json = excluded.snapshot_json,
-                 updated_ns = excluded.updated_ns",
-            params![
-                key.as_str(),
-                status.to_database(),
-                i64::from(super::model::JOB_SNAPSHOT_VERSION),
-                snapshot_json,
-                now_ns(),
-            ],
-        )?;
-        transaction.commit()?;
-        Ok(())
-    }
 }
 
 impl Cache {
@@ -581,6 +553,7 @@ impl Cache {
     /// Saves the canonical job snapshot with full `SQLite` synchronization
     ///
     /// Active checkpoints protect their associated stage entry from LRU pruning and clearing
+    /// After commit, cleanup is best effort; unremoved generation bytes remain charged
     ///
     /// # Errors
     /// Returns an error when the key is locked by a writer or the durable database write fails
@@ -596,11 +569,40 @@ impl Cache {
         let _pin = self.inner.lock(key, false)?;
         let (snapshot_json, charge) = self.encode_checkpoint(snapshot)?;
         let _quota = self.inner.quota_lock()?;
-        self.reserve_state(key, snapshot_json.len(), StateRecord::Checkpoint)?;
-        let result = self.inner.record_checkpoint(key, status, &snapshot_json);
+        let mut connection = database::open_writer(&self.inner.state_root)?;
+        let transaction = connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        // Keep reclaimed records until the new checkpoint commits with them
+        let retired = self.reserve_state_in_transaction(
+            &transaction,
+            key,
+            u64::try_from(snapshot_json.len()).map_err(|_| CacheError::SizeOverflow)?,
+            StateRecord::Checkpoint,
+        )?;
+        transaction.execute(
+            "INSERT INTO checkpoints (key, status, snapshot_version, snapshot_json, updated_ns)
+             VALUES (?1, ?2, ?3, ?4, ?5)
+             ON CONFLICT(key) DO UPDATE SET
+                 status = excluded.status,
+                 snapshot_version = excluded.snapshot_version,
+                 snapshot_json = excluded.snapshot_json,
+                 updated_ns = excluded.updated_ns",
+            params![
+                key.as_str(),
+                status.to_database(),
+                i64::from(super::model::JOB_SNAPSHOT_VERSION),
+                snapshot_json,
+                now_ns(),
+            ],
+        )?;
+        transaction.commit()?;
+        drop(connection);
         drop(snapshot_json);
         drop(charge);
-        result
+        if retired {
+            // Cleanup failure cannot undo the checkpoint or release retained quota
+            let _ = self.cleanup_retired_generations();
+        }
+        Ok(())
     }
 
     /// Reads a durable snapshot together with its stable key and saved status
@@ -791,19 +793,41 @@ impl Cache {
         // Keep candidate deletions inside one write transaction so denial can roll them all back
         let mut connection = database::open_writer(&self.inner.state_root)?;
         let transaction = connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
-        let (page_size, required) = required_state_bytes(&transaction, key, incoming, record)?;
+        let retired = self.reserve_state_in_transaction(&transaction, key, incoming, record)?;
+        transaction.commit()?;
+        drop(connection);
+        if retired {
+            self.cleanup_retired_generations()?;
+        }
+        Ok(())
+    }
+
+    fn reserve_state_in_transaction(
+        &self,
+        transaction: &Transaction<'_>,
+        key: &StageKey,
+        incoming: u64,
+        record: StateRecord,
+    ) -> Result<bool> {
+        let limit = self
+            .inner
+            .state_root
+            .database_limit()
+            .ok_or(CacheError::CorruptDatabase)?;
+        let (page_size, required) = required_state_bytes(transaction, key, incoming, record)?;
+        if required > limit {
+            return Err(CacheError::QuotaExceeded {
+                limit_bytes: limit,
+                required_bytes: required,
+            });
+        }
         let mut cursor = None;
         let mut retired = false;
         loop {
-            let used = used_state_bytes(&transaction, page_size)?;
+            let used = used_state_bytes(transaction, page_size)?;
             let total = used.checked_add(required).ok_or(CacheError::SizeOverflow)?;
             if total <= limit {
-                transaction.commit()?;
-                drop(connection);
-                if retired {
-                    self.cleanup_retired_generations()?;
-                }
-                return Ok(());
+                return Ok(retired);
             }
             // Keep all candidate deletions reversible until the full request fits
             let removed = transaction.execute(
@@ -813,7 +837,7 @@ impl Cache {
             if removed != 0 {
                 continue;
             }
-            if !self.retire_state_candidate(&transaction, key, &mut cursor)? {
+            if !self.retire_state_candidate(transaction, key, &mut cursor)? {
                 return Err(CacheError::QuotaExceeded {
                     limit_bytes: limit,
                     required_bytes: total,

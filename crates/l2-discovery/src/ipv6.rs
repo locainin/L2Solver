@@ -69,6 +69,12 @@ pub fn fingerprint(packet: &[u8]) -> Option<Fingerprint> {
                 }
                 let (following, length, is_fragmented) =
                     extension_span(packet, next_header, offset, available_end)?;
+                // Later fragments begin inside the payload, not at a protocol header
+                if next_header == NEXT_HEADER_FRAGMENT
+                    && read_u16(packet, offset.checked_add(2)?)? & 0xfff8 != 0
+                {
+                    return None;
+                }
                 next_header = following;
                 fragmented |= is_fragmented;
                 offset = offset.checked_add(length)?;

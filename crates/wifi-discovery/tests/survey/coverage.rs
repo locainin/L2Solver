@@ -133,6 +133,7 @@ fn channel_numbers_follow_frequency() -> Result<(), Box<dyn std::error::Error>> 
         (2_417, Some(2)),
         (2_484, Some(14)),
         (5_180, Some(36)),
+        (5_935, Some(2)),
         (5_960, Some(2)),
         (9_999, None),
     ];

@@ -106,7 +106,7 @@ pub struct CacheStats {
     pub state_bytes: u64,
     /// Derived database and WAL allowance for this cache handle
     ///
-    /// WAL growth is checked at SQLite progress callbacks, so this is not an OS-enforced quota
+    /// WAL growth is checked at `SQLite` progress callbacks, so this is not an OS-enforced quota
     pub state_limit_bytes: u64,
 }
 

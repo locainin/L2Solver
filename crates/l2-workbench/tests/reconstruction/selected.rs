@@ -2,6 +2,8 @@ use super::support::tcp;
 use l2_workbench::reconstruction::{InputSelection, Reconstructor};
 use std::error::Error;
 
+const SOURCE_ID: &str = "sha256:0000000000000000000000000000000000000000000000000000000000000000";
+
 #[test]
 fn sparse_selected_packet_numbers_provenance() -> Result<(), Box<dyn Error>> {
     let mut reconstructor = Reconstructor::new();
@@ -83,5 +85,26 @@ fn consecutive_selected_apis_cannot_mixed() -> Result<(), Box<dyn Error>> {
         report.input_selection,
         Some(InputSelection::SelectedRecords)
     );
+    Ok(())
+}
+
+#[test]
+fn source_binding_checks_id_and_count() -> Result<(), Box<dyn Error>> {
+    assert!(
+        Reconstructor::new()
+            .finish_for_source("not-a-source-id", 0)
+            .is_err()
+    );
+
+    let packet = tcp(false, 100, 0x02, b"")?;
+    let mut beyond_source = Reconstructor::new();
+    beyond_source.observe(1, &packet)?;
+    assert!(beyond_source.finish_for_source(SOURCE_ID, 0).is_err());
+
+    let mut valid = Reconstructor::new();
+    valid.observe(1, &packet)?;
+    let report = valid.finish_for_source(SOURCE_ID, 1)?;
+    assert_eq!(report.source_id.as_deref(), Some(SOURCE_ID));
+    assert_eq!(report.source_records, Some(1));
     Ok(())
 }

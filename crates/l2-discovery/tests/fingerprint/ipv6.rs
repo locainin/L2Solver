@@ -232,25 +232,20 @@ fn preserves_ipv6_envelope_fragment_state() {
     extra_capture.extend_from_slice(&[0xaa, 0xbb]);
     observed(&ethernet(0x86dd, &extra_capture), Protocol::Ipv6Ra);
 
-    // Fragment flags change the result even when the fixed fragment header is complete
+    // Atomic and first fragments retain their existing fingerprint behavior
     let mut unfragmented = vec![58, 0, 0, 0, 0, 0, 0, 0];
     unfragmented.extend_from_slice(&ra);
     observed(
         &ethernet(0x86dd, &ipv6_packet(44, &unfragmented)),
         Protocol::Ipv6Ra,
     );
-    for flags in [1_u16, 0xfff9] {
-        let mut fragmented = vec![58, 0, 0, 0, 0, 0, 0, 0];
-        if let Some(bytes) = fragmented.get_mut(2..4) {
-            bytes.copy_from_slice(&flags.to_be_bytes());
-        }
-        fragmented.extend_from_slice(&ra);
-        status(
-            &ethernet(0x86dd, &ipv6_packet(44, &fragmented)),
-            Protocol::Ipv6Ra,
-            FingerprintStatus::Truncated,
-        );
-    }
+    let mut fragmented = vec![58, 0, 0, 1, 0, 0, 0, 0];
+    fragmented.extend_from_slice(&ra);
+    status(
+        &ethernet(0x86dd, &ipv6_packet(44, &fragmented)),
+        Protocol::Ipv6Ra,
+        FingerprintStatus::Truncated,
+    );
 
     // Fragment state must not hide a malformed UDP envelope behind truncation
     let mut malformed_fragmented_udp = vec![17, 0, 0, 1, 0, 0, 0, 0];
@@ -263,6 +258,47 @@ fn preserves_ipv6_envelope_fragment_state() {
         Protocol::Dhcpv6,
         FingerprintStatus::Malformed,
     );
+}
+
+#[test]
+fn noninitial_fragments_not_fingerprinted() -> Result<(), &'static str> {
+    let cases: &[(u8, &[u8])] = &[
+        (17, &[0x02, 0x22, 0x02, 0x23, 0, 4, 0, 0]),
+        (58, &[134, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]),
+        (
+            60,
+            &[17, 0, 0, 0, 0, 0, 0, 0, 0x02, 0x22, 0x02, 0x23, 0, 4, 0, 0],
+        ),
+    ];
+    for (protocol, payload) in cases {
+        for flags in [0x0008_u16, 0x0009, 0xfff8, 0xfff9] {
+            let mut fragment = vec![*protocol, 0];
+            fragment.extend_from_slice(&flags.to_be_bytes());
+            fragment.extend_from_slice(&[0; 4]);
+            fragment.extend_from_slice(payload);
+            let packet = ipv6_packet(44, &fragment);
+            let frame = ethernet(0x86dd, &packet);
+            assert_eq!(
+                fingerprint(&frame),
+                None,
+                "protocol {protocol}, flags {flags:#06x}"
+            );
+            let evidence = l2_discovery::fragment_packet(&frame).ok_or("missing fragment")?;
+            assert_eq!(evidence.offset, usize::from(flags & 0xfff8));
+            assert_eq!(evidence.payload, *payload);
+        }
+    }
+
+    let ra = [134, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0];
+    let mut after_hop_by_hop = vec![44, 0, 0, 0, 0, 0, 0, 0, 58, 0, 0, 8, 0, 0, 0, 0];
+    after_hop_by_hop.extend_from_slice(&ra);
+    let packet = ipv6_packet(0, &after_hop_by_hop);
+    let frame = ethernet(0x86dd, &packet);
+    assert_eq!(fingerprint(&frame), None);
+    let evidence = l2_discovery::fragment_packet(&frame).ok_or("missing chained fragment")?;
+    assert_eq!(evidence.offset, 8);
+    assert_eq!(evidence.payload, ra);
+    Ok(())
 }
 
 #[test]

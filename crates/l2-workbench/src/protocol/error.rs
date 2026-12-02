@@ -117,7 +117,7 @@ fn format_reconstructed_source_error(
 ) -> fmt::Result {
     match error {
         ProtocolError::InvalidSourceIdentity => {
-            formatter.write_str("reconstructed framing needs a nonempty source identity")
+            formatter.write_str("reconstructed framing needs a nonempty matching source identity")
         }
         ProtocolError::InvalidBoundaryRange {
             start,

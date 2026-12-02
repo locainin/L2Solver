@@ -227,6 +227,17 @@ pub enum CipherSuite {
     Unknown([u8; 4]),
 }
 
+/// Group-management cipher selector with unknown values preserved exactly
+#[derive(Clone, Copy, Debug, Deserialize, Eq, Hash, Ord, PartialEq, PartialOrd, Serialize)]
+pub enum GroupManagementCipherSuite {
+    BipCmac128,
+    NoGroupAddressedTraffic,
+    BipGmac128,
+    BipGmac256,
+    BipCmac256,
+    Unknown([u8; 4]),
+}
+
 /// Authentication and key-management selector
 #[derive(Clone, Copy, Debug, Deserialize, Eq, Hash, Ord, PartialEq, PartialOrd, Serialize)]
 pub enum AkmSuite {
@@ -258,6 +269,7 @@ pub struct SecurityProfile {
     pairwise_ciphers: Vec<CipherSuite>,
     akms: Vec<AkmSuite>,
     pmf: PmfMode,
+    group_management_cipher: Option<GroupManagementCipherSuite>,
 }
 
 impl SecurityProfile {
@@ -267,6 +279,7 @@ impl SecurityProfile {
         pairwise_ciphers: Vec<CipherSuite>,
         akms: Vec<AkmSuite>,
         pmf: PmfMode,
+        group_management_cipher: Option<GroupManagementCipherSuite>,
     ) -> Self {
         Self {
             protocol,
@@ -274,6 +287,7 @@ impl SecurityProfile {
             pairwise_ciphers,
             akms,
             pmf,
+            group_management_cipher,
         }
     }
 
@@ -300,5 +314,11 @@ impl SecurityProfile {
     #[must_use]
     pub const fn pmf(&self) -> PmfMode {
         self.pmf
+    }
+
+    /// Return the RSN group-management cipher, including the protocol default
+    #[must_use]
+    pub const fn group_management_cipher(&self) -> Option<GroupManagementCipherSuite> {
+        self.group_management_cipher
     }
 }
