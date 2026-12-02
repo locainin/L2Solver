@@ -136,13 +136,15 @@ impl Store {
             .source_id
             .clone();
         let mut packet_flow_ids = Vec::new();
-        let indexed_records = self.visit_flow_cohort_packets(&source_id, &flow_ids, |packet| {
-            let flow_id = packet
-                .flow
-                .ok_or_else(|| invalid("selected cohort packet has no indexed flow"))?;
-            packet_flow_ids.push((packet.number, flow_id));
-            Ok(true)
-        })?;
+        // The packet map needs every selected record
+        let indexed_records =
+            self.visit_flow_cohort_packets(&source_id, &flow_ids, None, |packet| {
+                let flow_id = packet
+                    .flow
+                    .ok_or_else(|| invalid("selected cohort packet has no indexed flow"))?;
+                packet_flow_ids.push((packet.number, flow_id));
+                Ok(true)
+            })?;
         if indexed_records != selected {
             return Err(invalid(
                 "cohort packet map differs from selected flow records",

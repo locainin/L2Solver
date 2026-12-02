@@ -8,6 +8,8 @@ use serde::Serialize;
 use std::collections::HashSet;
 
 const FLOW_SELECTION_RECEIPT_SCHEMA_VERSION: u64 = 2;
+// Keep sorted index cohorts below the measured one-eighth crossover
+const COHORT_INDEX_DENSITY_DIVISOR: u64 = 16;
 
 struct SelectedFlowSource {
     flow_ids: Vec<i64>,
@@ -240,7 +242,12 @@ impl Store {
         let total = if let Some(flow) = sparse_flow {
             self.visit_sparse_flow_packets(&source.source_id, flow, &mut retain_packet)?
         } else {
-            self.visit_flow_cohort_packets(&source.source_id, flow_ids, &mut retain_packet)?
+            self.visit_flow_cohort_packets(
+                &source.source_id,
+                flow_ids,
+                Some(limits),
+                &mut retain_packet,
+            )?
         };
         Ok((records, total, retention_limits))
     }
@@ -274,6 +281,8 @@ impl Store {
         &self,
         source_id: &str,
         flow_ids: &[i64],
+        // None is reserved for visitors that consume every selected row
+        limits: Option<Limits>,
         mut visitor: impl FnMut(super::Packet) -> Result<bool>,
     ) -> Result<u64> {
         // A temporary table avoids a variable-count limit while keeping SQLite's sort file-backed
@@ -287,14 +296,49 @@ impl Store {
                     [flow],
                 )?;
             }
-            let total: u64 = self.connection.query_row(
-                "SELECT COUNT(*) FROM packets p JOIN sources s ON s.id=p.source JOIN temp.l2_workbench_cohort_flows f ON f.id=p.flow WHERE s.sha256=?1",
-                [source_id],
-                |row| row.get(0),
-            )?;
-            let mut statement = self.connection.prepare(
-                "SELECT s.sha256,p.number,p.offset,p.length,p.flow FROM packets p JOIN sources s ON s.id=p.source JOIN temp.l2_workbench_cohort_flows f ON f.id=p.flow WHERE s.sha256=?1 ORDER BY p.number",
-            )?;
+            let indexed = self.has_packet_flow_index()?;
+            let (source_packets, source_bytes): (u64, u64) = if indexed {
+                self.connection.query_row(
+                    "SELECT COALESCE(MAX(packets),0),COALESCE(MAX(bytes),0) FROM sources WHERE sha256=?1",
+                    [source_id],
+                    |row| Ok((row.get(0)?, row.get(1)?)),
+                )?
+            } else {
+                (0, 0)
+            };
+            // Many selected flows favor a source scan over individual index lookups
+            let indexable = indexed
+                && u64::try_from(flow_ids.len())? <= source_packets / COHORT_INDEX_DENSITY_DIVISOR;
+            let count_query = if indexable {
+                "SELECT COUNT(*) FROM sources s CROSS JOIN temp.l2_workbench_cohort_flows f CROSS JOIN packets p INDEXED BY packets_flow ON p.source=s.id AND p.flow=f.id WHERE s.sha256=?1"
+            } else {
+                "SELECT COUNT(*) FROM packets p JOIN sources s ON s.id=p.source JOIN temp.l2_workbench_cohort_flows f ON f.id=p.flow WHERE s.sha256=?1"
+            };
+            // Count source-local records before a limited visitor can stop early
+            let total: u64 = self
+                .connection
+                .query_row(count_query, [source_id], |row| row.get(0))?;
+            // Sorting a prefix is wasted work, so use the index only when all records fit
+            let sparse = indexable
+                && total <= source_packets / COHORT_INDEX_DENSITY_DIVISOR
+                && match limits {
+                    None => true,
+                    Some(limits) => {
+                        // The source size or the maximum frame size can prove the byte budget fits
+                        total <= limits.frames
+                            && total <= u64::try_from(limits.units)?
+                            && (source_bytes <= u64::try_from(limits.bytes)?
+                                || total
+                                    <= u64::try_from(limits.bytes / l2_capture::MAX_FRAME_LENGTH)?)
+                    }
+                };
+            // Dense selections keep their natural source order without an extra sort
+            let query = if sparse {
+                "SELECT s.sha256,p.number,p.offset,p.length,p.flow FROM sources s CROSS JOIN temp.l2_workbench_cohort_flows f CROSS JOIN packets p INDEXED BY packets_flow ON p.source=s.id AND p.flow=f.id WHERE s.sha256=?1 ORDER BY p.number"
+            } else {
+                "SELECT s.sha256,p.number,p.offset,p.length,p.flow FROM packets p JOIN sources s ON s.id=p.source JOIN temp.l2_workbench_cohort_flows f ON f.id=p.flow WHERE s.sha256=?1 ORDER BY p.number"
+            };
+            let mut statement = self.connection.prepare(query)?;
             let mut rows = statement.query([source_id])?;
             while let Some(row) = rows.next()? {
                 if !visitor(packets::packet_row(row)?)? {
