@@ -5,6 +5,8 @@ use std::io::{self, Cursor, Read};
 pub mod common;
 use common::pcapng::*;
 
+#[path = "pcapng/perf.rs"]
+mod perf;
 #[path = "pcapng/stream.rs"]
 mod stream;
 
