@@ -3,7 +3,7 @@
 use std::net::Ipv4Addr;
 
 use super::{VtpEvidence, VtpMalformed, VtpMessage, VtpMessageKind, VtpVlan};
-use crate::switching::wire::{self, Candidate};
+use crate::cisco_snap::{self as wire, Candidate};
 
 const COMMON_BYTES: usize = 36;
 const SUMMARY_BYTES: usize = 72;

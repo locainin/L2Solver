@@ -1,7 +1,7 @@
 //! Decode the version 1 DTP TLV profile with finite work
 
 use super::{DtpAdvertisement, DtpEvidence, DtpMalformed, DtpStatus, DtpTrunkType};
-use crate::switching::wire::{self, Candidate};
+use crate::cisco_snap::{self as wire, Candidate};
 
 const MAX_TLVS: usize = 64;
 const MAX_DOMAIN_BYTES: usize = 33;

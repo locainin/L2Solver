@@ -3,6 +3,7 @@
 #![forbid(unsafe_code)]
 
 mod arp;
+mod cisco_snap;
 pub mod dhcp;
 pub mod discovery;
 pub mod dot1x;

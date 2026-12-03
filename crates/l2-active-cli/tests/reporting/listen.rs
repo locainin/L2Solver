@@ -18,6 +18,10 @@ const CDP: &[u8] = &[
     0x78, 0xe6, 0xbe, 0, 1, 0, 0x0c, b's', b'w', b'i', b't', b'c', b'h', b'-', b'a', 0, 3, 0, 0x0b,
     b'G', b'i', b'1', b'/', b'0', b'/', b'1',
 ];
+const CDP_V3: &[u8] = &[
+    1, 0, 0x0c, 0xcc, 0xcc, 0xcc, 2, 0, 0, 0, 0, 1, 0, 0x17, 0xaa, 0xaa, 3, 0, 0, 0x0c, 0x20, 0, 3,
+    0x78, 0x98, 0x92, 0, 1, 0, 6, b'd', b'e', 0, 3, 0, 5, 0x81,
+];
 const CDP_ZERO: &[u8] = &[0, 4, 0, 8, 0, 0, 0, 0];
 const CDP_HIGH: &[u8] = &[0, 4, 0, 8, 0x80, 0, 0, 1];
 const CDP_SHORT: &[u8] = &[0, 4, 0, 7, 1, 2, 3];
@@ -69,6 +73,13 @@ fn stp_json(bytes: &[u8]) -> Result<serde_json::Value, Box<dyn Error>> {
 }
 
 fn discovery_json(bytes: &[u8]) -> Result<serde_json::Value, Box<dyn Error>> {
+    discovery_json_outcome(bytes, ActiveOutcome::Completed)
+}
+
+fn discovery_json_outcome(
+    bytes: &[u8],
+    expected: ActiveOutcome,
+) -> Result<serde_json::Value, Box<dyn Error>> {
     let identity = l2_capture::LinuxInterfaceIdentity::new(1, 2, 3, 4, 5)?;
     let limits = Limits::new(Duration::from_millis(20), 8, 1024)?;
     let report = DiscoveryMonitor::new(limits).run(
@@ -91,7 +102,7 @@ fn discovery_json(bytes: &[u8]) -> Result<serde_json::Value, Box<dyn Error>> {
             OutputFormat::Json,
             &mut output,
         )?,
-        ActiveOutcome::Completed
+        expected
     );
     Ok(serde_json::from_slice(&output)?)
 }
@@ -153,6 +164,37 @@ fn cdp_fixture_without_capabilities() -> Result<(), Box<dyn Error>> {
     assert_cdp_identity(&value, 120, "advertisement");
     assert!(value.pointer("/observations/0/capabilities_raw").is_none());
     assert_frame_bytes(&value, CDP)?;
+    Ok(())
+}
+
+#[test]
+fn cdp_unsupported_version() -> Result<(), Box<dyn Error>> {
+    let value = discovery_json_outcome(CDP_V3, ActiveOutcome::Incomplete)?;
+    assert_eq!(
+        value.get("status").and_then(serde_json::Value::as_str),
+        Some("inconclusive")
+    );
+    assert_eq!(
+        value.get("completion").and_then(serde_json::Value::as_str),
+        Some("incomplete")
+    );
+    assert_eq!(
+        value
+            .pointer("/observations/0/disposition")
+            .and_then(serde_json::Value::as_str),
+        Some("unsupported")
+    );
+    assert_eq!(
+        value
+            .pointer("/observations/0/unsupported_version")
+            .and_then(serde_json::Value::as_u64),
+        Some(3)
+    );
+    assert_eq!(
+        value.pointer("/observations/0/device_hex"),
+        Some(&serde_json::Value::Null)
+    );
+    assert_frame_bytes(&value, CDP_V3)?;
     Ok(())
 }
 
