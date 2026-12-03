@@ -1,6 +1,11 @@
 use super::{MAX_MEASURED_BYTES, MAX_SAMPLE_BYTES, MAX_SAMPLES, MeasurementError};
 use serde::Serialize;
 
+const HISTOGRAM_THRESHOLD: usize = 256;
+const SMALL_PAIR_THRESHOLD: usize = 16;
+const SMALL_PAIR_CAPACITY: usize = SMALL_PAIR_THRESHOLD - 1;
+const MEDIUM_PAIR_CAPACITY: usize = 512;
+
 /// Byte-frequency and local-order measurements over explicit message samples
 #[derive(Clone, Debug, Eq, PartialEq, Serialize)]
 pub struct ByteProfile {
@@ -40,9 +45,29 @@ pub struct ByteProfile {
 pub fn measure_bytes(samples: &[&[u8]]) -> Result<ByteProfile, MeasurementError> {
     validate_sample_count(samples.len())?;
     let mut profile = empty_profile(samples.len());
-    let mut seen_pairs = vec![false; 65_536];
     for sample in samples {
-        measure_sample(sample, &mut profile, &mut seen_pairs)?;
+        record_sample(sample, &mut profile)?;
+    }
+    if profile.total_bytes == 0 {
+        return Ok(profile);
+    }
+
+    if profile.total_bytes >= HISTOGRAM_THRESHOLD {
+        let mut seen_pairs = vec![false; 65_536];
+        for sample in samples {
+            measure_sample::<_, false>(sample, &mut profile, seen_pairs.as_mut_slice());
+        }
+        measure_histogram_totals(&mut profile);
+    } else if profile.total_bytes >= SMALL_PAIR_THRESHOLD {
+        let mut seen_pairs = MediumPairSet::default();
+        for sample in samples {
+            measure_sample::<_, true>(sample, &mut profile, &mut seen_pairs);
+        }
+    } else {
+        let mut seen_pairs = SmallPairSet::default();
+        for sample in samples {
+            measure_sample::<_, true>(sample, &mut profile, &mut seen_pairs);
+        }
     }
     Ok(profile)
 }
@@ -77,23 +102,15 @@ fn empty_profile(sample_count: usize) -> ByteProfile {
     }
 }
 
-fn measure_sample(
-    sample: &[u8],
-    profile: &mut ByteProfile,
-    seen_pairs: &mut [bool],
-) -> Result<(), MeasurementError> {
+fn record_sample(sample: &[u8], profile: &mut ByteProfile) -> Result<(), MeasurementError> {
     if sample.len() > MAX_SAMPLE_BYTES {
         return Err(MeasurementError::SampleTooLarge {
             length: sample.len(),
             maximum: MAX_SAMPLE_BYTES,
         });
     }
-    let total = profile.total_bytes.checked_add(sample.len()).ok_or(
-        MeasurementError::TotalBytesExceeded {
-            length: usize::MAX,
-            maximum: MAX_MEASURED_BYTES,
-        },
-    )?;
+    // Both validated limits fit together on every supported target
+    let total = profile.total_bytes + sample.len();
     if total > MAX_MEASURED_BYTES {
         return Err(MeasurementError::TotalBytesExceeded {
             length: total,
@@ -102,52 +119,160 @@ fn measure_sample(
     }
     profile.sample_lengths.push(sample.len());
     profile.total_bytes = total;
-    let mut previous = None;
-    for byte in sample.iter().copied() {
-        measure_byte(byte, previous, profile, seen_pairs)?;
-        previous = Some(byte);
-    }
     Ok(())
 }
 
-fn measure_byte(
+fn measure_sample<P: PairSet + ?Sized, const TRACK_TOTALS: bool>(
+    sample: &[u8],
+    profile: &mut ByteProfile,
+    seen_pairs: &mut P,
+) {
+    let mut previous = None;
+    for byte in sample.iter().copied() {
+        measure_byte::<_, TRACK_TOTALS>(byte, previous, profile, seen_pairs);
+        previous = Some(byte);
+    }
+}
+
+#[expect(
+    clippy::indexing_slicing,
+    reason = "byte and pair values fit their fixed-size tables"
+)]
+fn measure_byte<P: PairSet + ?Sized, const TRACK_TOTALS: bool>(
     byte: u8,
     previous: Option<u8>,
     profile: &mut ByteProfile,
-    seen_pairs: &mut [bool],
-) -> Result<(), MeasurementError> {
-    let Some(count) = profile.byte_counts.get_mut(usize::from(byte)) else {
-        return Err(MeasurementError::TotalBytesExceeded {
-            length: usize::MAX,
-            maximum: MAX_MEASURED_BYTES,
-        });
-    };
-    *count += 1;
-    for (bit, ones) in profile.bit_ones.iter_mut().enumerate() {
-        if (byte >> bit) & 1 != 0 {
-            *ones += 1;
+    seen_pairs: &mut P,
+) {
+    profile.byte_counts[usize::from(byte)] += 1;
+    if TRACK_TOTALS {
+        for (bit, ones) in profile.bit_ones.iter_mut().enumerate() {
+            if (byte >> bit) & 1 != 0 {
+                *ones += 1;
+            }
         }
+        profile.ascii_uppercase += u64::from(byte.is_ascii_uppercase());
+        profile.ascii_lowercase += u64::from(byte.is_ascii_lowercase());
+        profile.ascii_digits += u64::from(byte.is_ascii_digit());
+        profile.ascii_whitespace += u64::from(byte.is_ascii_whitespace());
+        profile.ascii_printable += u64::from(byte.is_ascii_graphic() || byte == b' ');
     }
-    profile.ascii_uppercase += u64::from(byte.is_ascii_uppercase());
-    profile.ascii_lowercase += u64::from(byte.is_ascii_lowercase());
-    profile.ascii_digits += u64::from(byte.is_ascii_digit());
-    profile.ascii_whitespace += u64::from(byte.is_ascii_whitespace());
-    profile.ascii_printable += u64::from(byte.is_ascii_graphic() || byte == b' ');
     if let Some(previous) = previous {
         if previous == byte {
             profile.adjacent_equal_pairs += 1;
         }
-        let pair = (usize::from(previous) << 8) | usize::from(byte);
-        let Some(seen) = seen_pairs.get_mut(pair) else {
-            return Err(MeasurementError::TotalBytesExceeded {
-                length: usize::MAX,
-                maximum: MAX_MEASURED_BYTES,
-            });
-        };
-        if !*seen {
-            *seen = true;
+        let pair = (u16::from(previous) << 8) | u16::from(byte);
+        if seen_pairs.insert(pair) {
             profile.distinct_adjacent_pairs += 1;
         }
     }
-    Ok(())
+}
+
+trait PairSet {
+    fn insert(&mut self, pair: u16) -> bool;
+}
+
+impl PairSet for [bool] {
+    #[expect(
+        clippy::indexing_slicing,
+        reason = "every u16 pair indexes the complete pair table"
+    )]
+    fn insert(&mut self, pair: u16) -> bool {
+        let seen = &mut self[usize::from(pair)];
+        let inserted = !*seen;
+        *seen = true;
+        inserted
+    }
+}
+
+struct SmallPairSet {
+    values: [u16; SMALL_PAIR_CAPACITY],
+    len: usize,
+}
+
+impl Default for SmallPairSet {
+    fn default() -> Self {
+        Self {
+            values: [0; SMALL_PAIR_CAPACITY],
+            len: 0,
+        }
+    }
+}
+
+impl PairSet for SmallPairSet {
+    #[expect(
+        clippy::indexing_slicing,
+        reason = "small inputs contain fewer pairs than the fixed table"
+    )]
+    fn insert(&mut self, pair: u16) -> bool {
+        if self.values[..self.len].contains(&pair) {
+            return false;
+        }
+        // Small inputs contain fewer adjacent pairs than the fixed stack table
+        self.values[self.len] = pair;
+        self.len += 1;
+        true
+    }
+}
+
+struct MediumPairSet {
+    slots: [u32; MEDIUM_PAIR_CAPACITY],
+}
+
+impl Default for MediumPairSet {
+    fn default() -> Self {
+        Self {
+            slots: [0; MEDIUM_PAIR_CAPACITY],
+        }
+    }
+}
+
+impl PairSet for MediumPairSet {
+    #[expect(
+        clippy::indexing_slicing,
+        reason = "the pair index is masked to the fixed table size"
+    )]
+    fn insert(&mut self, pair: u16) -> bool {
+        let value = u32::from(pair) + 1;
+        let hash = u32::from(pair).wrapping_mul(0x9e37_79b1);
+        let mut index = usize::try_from(hash >> 23).unwrap_or(0);
+        for _ in 0..MEDIUM_PAIR_CAPACITY {
+            let slot = &mut self.slots[index];
+            if *slot == 0 {
+                *slot = value;
+                return true;
+            }
+            if *slot == value {
+                return false;
+            }
+            index = (index + 1) & (MEDIUM_PAIR_CAPACITY - 1);
+        }
+        false
+    }
+}
+
+fn measure_histogram_totals(profile: &mut ByteProfile) {
+    let counts = &profile.byte_counts;
+
+    // Each bit is set in the second half of each matching block
+    for (bit, ones) in profile.bit_ones.iter_mut().enumerate() {
+        let stride = 1_usize << bit;
+        for chunk in counts.chunks_exact(stride * 2) {
+            *ones += chunk.iter().skip(stride).sum::<u64>();
+        }
+    }
+
+    profile.ascii_uppercase = counts.iter().skip(usize::from(b'A')).take(26).sum();
+    profile.ascii_lowercase = counts.iter().skip(usize::from(b'a')).take(26).sum();
+    profile.ascii_digits = counts.iter().skip(usize::from(b'0')).take(10).sum();
+    profile.ascii_printable = counts.iter().skip(usize::from(b' ')).take(95).sum();
+
+    // ASCII whitespace excludes vertical tab
+    profile.ascii_whitespace = counts
+        .iter()
+        .skip(usize::from(b'\t'))
+        .take(2)
+        .chain(counts.iter().skip(usize::from(b'\x0c')).take(2))
+        .chain(counts.iter().skip(usize::from(b' ')).take(1))
+        .sum();
 }
