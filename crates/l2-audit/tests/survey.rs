@@ -1,6 +1,9 @@
 #[path = "../../../tests/fixtures/captures.rs"]
 pub mod captures;
 
+#[path = "../../../tests/fixtures/lldp_limit.rs"]
+mod lldp_limit;
+
 #[path = "survey/cdp.rs"]
 mod cdp;
 #[path = "survey/common.rs"]

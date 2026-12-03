@@ -1,6 +1,89 @@
 use super::common::{LLDP_PCAP, captured, ethernet_frame};
 use l2_audit::{Policy, Survey, Verdict};
 
+#[test]
+fn tlv_limit_preserves_evidence() -> Result<(), Box<dyn std::error::Error>> {
+    let exact = super::lldp_limit::frame(125, &[0, 0]);
+    let mut survey = Survey::new();
+    survey.observe(&captured(exact)?)?;
+    let report = survey.finish(&Policy::default())?;
+    assert!(report.collection_complete());
+    assert_eq!(
+        report
+            .interfaces
+            .first()
+            .ok_or("interface")?
+            .neighbors
+            .len(),
+        1
+    );
+
+    for tail in [&[0x54, 0, 0, 0][..], &[0x54, 1][..]] {
+        let bytes = super::lldp_limit::frame(125, tail);
+        let mut survey = Survey::new();
+        survey.observe(&captured(bytes.clone())?)?;
+        let report = survey.finish(&Policy::default())?;
+        let interface = report.interfaces.first().ok_or("interface")?;
+        assert_eq!(report.quality.malformed, 0);
+        assert_eq!(report.quality.invalid, 0);
+        assert!(report.quality.incomplete);
+        assert!(!report.quality.clean());
+        assert!(!report.collection_complete());
+        assert_eq!(interface.macs, ["02:00:00:00:00:01"]);
+        assert_eq!(interface.vlans.first().ok_or("VLAN")?.tags, [(0x8100, 20)]);
+        assert!(interface.neighbors.is_empty());
+        assert!(
+            !report
+                .exposures
+                .iter()
+                .any(|exposure| exposure.check_id == "LLDP-001")
+        );
+        assert_eq!(report.evidence.first().ok_or("evidence")?.raw_bytes, bytes);
+        assert_eq!(
+            report
+                .evidence_refs
+                .first()
+                .ok_or("evidence reference")?
+                .sequence,
+            1
+        );
+    }
+
+    let malformed = super::lldp_limit::frame(124, &[0x54, 1]);
+    let mut survey = Survey::new();
+    survey.observe(&captured(malformed)?)?;
+    let report = survey.finish(&Policy::default())?;
+    assert_eq!(report.quality.malformed, 1);
+    assert!(!report.quality.incomplete);
+    assert!(
+        report
+            .interfaces
+            .first()
+            .ok_or("interface")?
+            .neighbors
+            .is_empty()
+    );
+    Ok(())
+}
+
+#[test]
+fn tlv_limit_stays_incomplete() -> Result<(), Box<dyn std::error::Error>> {
+    let mut survey = Survey::new();
+    survey.observe(&captured(super::lldp_limit::frame(125, &[0x54, 0, 0, 0]))?)?;
+    survey.observe(&captured(super::lldp_limit::frame(125, &[0, 0]))?)?;
+    survey.record_quality(0, false)?;
+    let report = survey.finish(&Policy::default())?;
+    let neighbor = report
+        .interfaces
+        .first()
+        .and_then(|interface| interface.neighbors.first())
+        .ok_or("neighbor")?;
+    assert_eq!(neighbor.packet, 2);
+    assert!(report.quality.incomplete);
+    assert!(!report.collection_complete());
+    Ok(())
+}
+
 fn lldp_tlv(kind: u8, value: &[u8]) -> Vec<u8> {
     let Ok(length) = u16::try_from(value.len()) else {
         return Vec::new();

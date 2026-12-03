@@ -76,6 +76,11 @@ fn assess_network(network: NetworkEnvelope<'_>) -> Assessment<'_> {
                 };
                 result.lldp = Some(lldp);
             }
+            Err(l2_codecs::DecodeError::TooManyTlvs { max }) => {
+                // The next TLV has not been examined, so its validity is unknown
+                result.status = Status::Unsupported;
+                result.diagnostic = Some(format!("LLDP assessment limit reached after {max} TLVs"));
+            }
             Err(error) => {
                 result.status = Status::Malformed;
                 result.diagnostic = Some(format!("malformed LLDP: {error}"));
