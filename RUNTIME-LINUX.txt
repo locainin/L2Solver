@@ -1,0 +1,13 @@
+L2Solver Linux runtime requirements
+
+The production l2solver executable requires the distribution's libpcap runtime
+library for interface discovery and passive live capture. Install that runtime
+package before using this archive. The exact shared-library name is recorded by
+the platform's dynamic linker and can differ between Linux distributions.
+
+The archive does not grant packet-capture privileges to l2solver. Passive live
+capture must run under an account that the operating system already authorizes.
+Do not grant blanket root or file capabilities to the main executable.
+
+l2solver-active-helper is a separate, narrow active-packet boundary. It requires
+CAP_NET_RAW only when active operations are installed and explicitly authorized.

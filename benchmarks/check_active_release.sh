@@ -17,6 +17,17 @@ tar --extract --gzip --file "$archive" --directory "$qualified" \
 test -x "$qualified/l2solver"
 test -x "$qualified/l2solver-active"
 test -x "$qualified/l2solver-active-helper"
+
+# Start the archived main executable through its read-only live-capture path
+if ! "$qualified/l2solver" interfaces > "$qualified/interfaces.txt"; then
+    printf 'packaged l2solver cannot enumerate live interfaces\n' >&2
+    exit 1
+fi
+IFS= read -r interface_header < "$qualified/interfaces.txt"
+if [[ $interface_header != $'NAME\tTYPE\tMODE\tPHY\tMONITOR\tINJECTION' ]]; then
+    printf 'packaged l2solver returned an invalid interface table\n' >&2
+    exit 1
+fi
 export L2_TEST_MAIN_BINARY="$qualified/l2solver"
 export L2_TEST_ACTIVE_HELPER="$qualified/l2solver-active-helper"
 
