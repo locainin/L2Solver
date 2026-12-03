@@ -265,6 +265,13 @@ impl AssessmentSession {
             }
             .into());
         };
+        // The current transition model observes the sender, not the ARP observer
+        if self.plan.arp_announcement(stimulus.sequence()).is_some() {
+            return Err(ReceiptError::ArpTransitionUnsupported {
+                sequence: stimulus.sequence(),
+            }
+            .into());
+        }
         let Some(endpoint) = self.plan.endpoints().iter().find(|item| {
             item.id() == stimulus.endpoint() && stimulus.check().accepts_family(item.family())
         }) else {

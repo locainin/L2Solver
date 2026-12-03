@@ -250,8 +250,14 @@ impl AssessmentSession {
     fn evaluate_check(&self, check: CheckKind, complete: bool) -> CheckResult {
         let evidence = self.collect_check_evidence(check);
         let mut limitations = self.lifecycle_limitations();
+        let physical_gated = crate::descriptor(check).physical_integration_gated();
+        if physical_gated {
+            limitations.push(String::from(
+                "physical qualification for this descriptor's integration is incomplete",
+            ));
+        }
         let (status, defensible_evidence) =
-            self.status_for_check(&evidence, complete, &mut limitations);
+            self.status_for_check(&evidence, complete, physical_gated, &mut limitations);
         CheckResult {
             check,
             status,
@@ -312,6 +318,7 @@ impl AssessmentSession {
         &self,
         evidence: &CheckEvidence,
         complete: bool,
+        physical_gated: bool,
         limitations: &mut Vec<String>,
     ) -> (AssessmentStatus, bool) {
         if !complete {
@@ -322,11 +329,13 @@ impl AssessmentSession {
             return (AssessmentStatus::Inconclusive, false);
         }
         if evidence.planned.iter().any(|stimulus| {
-            self.plan
-                .commitment(stimulus.sequence())
-                .is_none_or(|commitment| {
-                    commitment.subject() == CommitmentSubject::UnboundFrameClaim
-                })
+            self.plan.arp_announcement(stimulus.sequence()).is_none()
+                && self
+                    .plan
+                    .commitment(stimulus.sequence())
+                    .is_none_or(|commitment| {
+                        commitment.subject() == CommitmentSubject::UnboundFrameClaim
+                    })
         }) {
             limitations.push(String::from(
                 "one or more planned stimuli lack check-specific semantic binding",
@@ -343,6 +352,10 @@ impl AssessmentSession {
             limitations.push(String::from(
                 "one or more planned stimuli lack a neighbor transition receipt",
             ));
+            return (AssessmentStatus::Inconclusive, false);
+        }
+        // Do not select a verdict before the physical integration is qualified
+        if physical_gated {
             return (AssessmentStatus::Inconclusive, false);
         }
         if self.has_vulnerable_evidence(evidence) {
