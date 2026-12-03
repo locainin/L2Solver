@@ -4,3 +4,5 @@ mod fixture;
 mod frame;
 #[path = "neighbor/arp/scope.rs"]
 mod scope;
+#[path = "neighbor/arp/snapshots.rs"]
+mod snapshots;
