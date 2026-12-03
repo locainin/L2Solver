@@ -157,13 +157,15 @@ impl Executor<'_> {
         // Keep the uniform report even when a separate family search is incomplete
         let proposal = propose_groups(self.case, context, &uniform.partition, limits)?;
         let (reports, summary) = self.analyze_family_groups(uniform, proposal, limits)?;
-        if !reports.is_empty()
-            && let Some(lease) = memory
-        {
+        if reports.is_empty() {
+            uniform.family_memory = memory;
+        } else if memory.is_some() {
             self.family_memory
                 .try_reserve(1)
                 .map_err(|source| operational("family memory lease allocation failed", source))?;
-            self.family_memory.push(lease);
+            if let Some(lease) = memory {
+                self.family_memory.push(lease);
+            }
         }
         uniform.family_search = Some(summary);
         Ok(reports)
@@ -278,8 +280,8 @@ impl Executor<'_> {
             .map_err(|source| operational("family report serialization failed", source))?;
         Ok(Some(RecordReportOutput {
             context: group.context,
-            analysis,
             bytes,
+            analysis,
             work_bound_bytes: bound,
         }))
     }

@@ -509,18 +509,17 @@ fn assert_data_family_has_strict_schema(change: HeldoutChange) -> TestResult<()>
 }
 
 #[test]
-fn training_data_family_has_a_strict_schema_that_assembles_every_full_session() -> TestResult<()> {
+fn training_schema_assembles_sessions() -> TestResult<()> {
     assert_data_family_has_strict_schema(HeldoutChange::None)
 }
 
 #[test]
-fn alternate_training_data_has_a_strict_schema_that_assembles_every_full_session() -> TestResult<()>
-{
+fn alternate_schema_assembles_sessions() -> TestResult<()> {
     assert_data_family_has_strict_schema(HeldoutChange::AlternateLayout)
 }
 
 #[test]
-fn mixed_control_and_data_families_recover_each_independent_full_session() -> TestResult<()> {
+fn mixed_families_recover_sessions() -> TestResult<()> {
     let run = execute_mixed_sessions(HeldoutChange::None)?;
     assert_exact_archives(&run)?;
     let (all_frames, data_frames) = materialized_family_frames(&run)?;
@@ -733,7 +732,7 @@ fn assert_selected_family_receipts(
 }
 
 #[test]
-fn unseen_heldout_control_value_is_reported_without_discarding_data() -> TestResult<()> {
+fn unseen_control_preserves_data() -> TestResult<()> {
     let run = execute_mixed_sessions(HeldoutChange::UnknownControl)?;
     assert!(
         run.archives
@@ -758,7 +757,7 @@ fn unseen_heldout_control_value_is_reported_without_discarding_data() -> TestRes
 }
 
 #[test]
-fn data_family_survives_when_training_controls_have_no_shared_selector() -> TestResult<()> {
+fn data_family_survives_unshared_controls() -> TestResult<()> {
     let run = execute_mixed_sessions(HeldoutChange::VariableControls)?;
     assert!(
         run.archives.iter().all(|archive| run
@@ -791,7 +790,7 @@ fn data_family_survives_when_training_controls_have_no_shared_selector() -> Test
 }
 
 #[test]
-fn alternate_field_widths_and_selector_offset_recover_each_session() -> TestResult<()> {
+fn alternate_layouts_recover_sessions() -> TestResult<()> {
     let run = execute_mixed_sessions(HeldoutChange::AlternateLayout)?;
     if !run
         .archives
@@ -834,7 +833,7 @@ fn alternate_field_widths_and_selector_offset_recover_each_session() -> TestResu
 }
 
 #[test]
-fn uniform_schema_survivors_do_not_suppress_mixed_family_search() -> TestResult<()> {
+fn uniform_schema_keeps_family_search() -> TestResult<()> {
     let run = execute_mixed_sessions(HeldoutChange::StructuredControls)?;
     assert!(
         run.archives.iter().all(|archive| run
@@ -869,7 +868,7 @@ fn uniform_schema_survivors_do_not_suppress_mixed_family_search() -> TestResult<
 }
 
 #[test]
-fn two_byte_selector_separates_overlapping_single_byte_values() -> TestResult<()> {
+fn two_byte_selector_separates_values() -> TestResult<()> {
     let run = execute_mixed_sessions(HeldoutChange::TwoByteSelector)?;
     assert!(
         run.archives.iter().all(|archive| run
@@ -914,7 +913,7 @@ fn two_byte_selector_separates_overlapping_single_byte_values() -> TestResult<()
 }
 
 #[test]
-fn family_group_limit_reports_an_additional_distinct_cohort() -> TestResult<()> {
+fn family_group_limit_reports_omission() -> TestResult<()> {
     let run = execute_mixed_sessions(HeldoutChange::ManyFamilies)?;
     let reports = run
         .case
@@ -948,7 +947,7 @@ fn family_search_counts(reports: &[Value]) -> Vec<Value> {
 }
 
 #[test]
-fn malformed_selected_heldout_data_is_rejected_by_the_full_session_parser() -> TestResult<()> {
+fn malformed_heldout_is_rejected() -> TestResult<()> {
     let run = execute_mixed_sessions(HeldoutChange::CorruptData)?;
     let session = run.sessions.get(2).ok_or("held-out session is missing")?;
     let final_data_index = u64::try_from(
@@ -982,7 +981,7 @@ fn malformed_selected_heldout_data_is_rejected_by_the_full_session_parser() -> T
 }
 
 #[test]
-fn mixed_families_without_structured_artifacts_publish_no_validated_artifacts() -> TestResult<()> {
+fn unstructured_families_have_no_artifacts() -> TestResult<()> {
     let run = execute_mixed_sessions(HeldoutChange::InvalidArtifacts)?;
     assert_eq!(
         run.outcome.validated_artifact_count, 0,
@@ -992,7 +991,7 @@ fn mixed_families_without_structured_artifacts_publish_no_validated_artifacts() 
 }
 
 #[test]
-fn family_memory_limit_reports_incomplete_analysis_without_leaking_a_lease() -> TestResult<()> {
+fn family_memory_limit() -> TestResult<()> {
     let MixedFixture {
         mut case,
         sessions: _,
@@ -1022,7 +1021,7 @@ fn family_memory_limit_reports_incomplete_analysis_without_leaking_a_lease() -> 
 }
 
 #[test]
-fn single_session_reports_that_family_learning_needs_another_training_session() -> TestResult<()> {
+fn single_session_needs_training_peer() -> TestResult<()> {
     let archive = aligned_archive(b"one observed session")?;
     let messages = mixed_messages(&archive, 0)?;
     let mut case = Case::new();
@@ -1052,7 +1051,61 @@ fn single_session_reports_that_family_learning_needs_another_training_session() 
 }
 
 #[test]
-fn family_memory_admission_covers_recovery_and_releases_after_completion() -> TestResult<()> {
+fn zero_group_memory_reuse() -> TestResult<()> {
+    let mut case = Case::new();
+    for label in ["first uniform family", "second uniform family"] {
+        let source = capture(&mut case, label)?;
+        let sessions = (0..4).map(|_| vec![vec![0x5a; FRAME_BYTES]; 2]).collect();
+        add_unframed_sessions(&mut case, &source, vec![(label, sessions)])?;
+    }
+    let mut policy = normal_policy(&case)?;
+    let limits = &mut policy.record_schema_proposal_limits;
+    limits.discovery.max_candidates = 1;
+    limits.discovery.max_messages = 8;
+    limits.discovery.max_survivors = 1;
+    limits.discovery.max_falsifications = 1;
+    limits.max_field_checks_per_domain = 1;
+    limits.max_pair_checks = 1;
+    limits.max_length_checks = 1;
+    let plan = RecoveryPlan {
+        framings: vec![FramingKind::FixedSize { bytes: FRAME_BYTES }],
+        discover_records: true,
+        ..RecoveryPlan::default()
+    };
+    let memory = l2_workbench::job::MemoryBudget::new(18 * 1024 * 1024);
+    super::super::execute_internal(&mut case, &plan, &policy, true, None, Some(&memory), None)?;
+
+    let reports = case
+        .nodes()
+        .iter()
+        .filter(|node| node.kind == REPORT_KIND)
+        .map(|node| decode_report(&case, node.id))
+        .collect::<Result<Vec<_>, _>>()?;
+    assert!(
+        reports
+            .iter()
+            .filter(|report| {
+                report.pointer("/family_search/groups_proposed") == Some(&json!(0))
+                    && report
+                        .pointer("/family_search/discovery/training_count")
+                        .and_then(Value::as_u64)
+                        .is_some_and(|count| count >= 2)
+                    && report
+                        .pointer("/family_search/discovery/observation_coverage")
+                        .is_some_and(|coverage| !coverage.is_null())
+            })
+            .count()
+            >= 2
+    );
+    assert!(reports.iter().all(|report| {
+        report.get("strategy_omission") != Some(&json!("message_family_memory_limit"))
+    }));
+    assert_eq!(memory.snapshot()?.used_bytes, 0);
+    Ok(())
+}
+
+#[test]
+fn family_memory_release() -> TestResult<()> {
     let MixedFixture {
         mut case,
         sessions: _,
@@ -1077,7 +1130,7 @@ fn family_memory_admission_covers_recovery_and_releases_after_completion() -> Te
 }
 
 #[test]
-fn funnel_distinguishes_uniform_failure_from_the_family_schema_survivor() -> TestResult<()> {
+fn funnel_tracks_family_survivor() -> TestResult<()> {
     let MixedFixture {
         mut case,
         sessions: _,
@@ -1120,7 +1173,7 @@ fn funnel_distinguishes_uniform_failure_from_the_family_schema_survivor() -> Tes
 }
 
 #[test]
-fn checkpoint_restores_pending_family_assemblies_with_the_same_provenance() -> TestResult<()> {
+fn family_checkpoint_preserves_provenance() -> TestResult<()> {
     use super::super::execution_state::{SchedulerCursor, step};
     use super::super::{CaseIndex, CaseIndexScanLedger, checkpoint, finish_executor, test_support};
     use l2_workbench::evidence::CaseSnapshotLimits;
