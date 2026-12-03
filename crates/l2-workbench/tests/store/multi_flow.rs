@@ -615,25 +615,34 @@ fn visitor_error_cleans_spools() -> Result<(), Box<dyn Error>> {
 }
 
 #[test]
-fn generated_receipts_verify_after_persistence() -> Result<(), Box<dyn Error>> {
+fn generated_receipts() -> Result<(), Box<dyn Error>> {
     let temporary = tempfile::tempdir()?;
     let mut store = Store::create(temporary.path(), Options::default())?;
     let source = store.ingest("receipt.pcap", Cursor::new(three_flow_records()?))?;
     let first_flow = flow_id(&store, &source.source_id, 1)?;
     let second_flow = flow_id(&store, &source.source_id, 2)?;
 
-    for (requested, limits, flow_count, selected, retained) in [
-        (vec![first_flow], Limits::default(), 1, 2, 2),
-        (vec![first_flow, first_flow], Limits::default(), 1, 2, 2),
+    for (requested, limits, flow_count, selected, retained, first_record) in [
+        (vec![first_flow], Limits::default(), 1, 2, 2, None),
+        (
+            vec![first_flow, first_flow],
+            Limits::default(),
+            1,
+            2,
+            2,
+            None,
+        ),
         (
             vec![second_flow, first_flow, second_flow],
             Limits {
                 frames: 1,
+                units: 1,
                 ..Limits::default()
             },
             2,
             3,
             1,
+            Some(1_u64),
         ),
     ] {
         let result = store.investigate_flows(&requested, limits)?;
@@ -663,6 +672,20 @@ fn generated_receipts_verify_after_persistence() -> Result<(), Box<dyn Error>> {
             )?,
             retained
         );
+        if let Some(first_record) = first_record {
+            assert!(!result.complete);
+            assert!(
+                case.limitations()
+                    .iter()
+                    .any(|limitation| limitation.contains('2') && limitation.contains("omitted"))
+            );
+            let packet = case
+                .nodes()
+                .iter()
+                .find(|node| node.kind == "packet")
+                .ok_or("first capture-order packet is missing")?;
+            assert_eq!(packet.details.get("record"), Some(&json!(first_record)));
+        }
     }
     Ok(())
 }
@@ -701,46 +724,6 @@ fn cross_source_flow_rejection() -> Result<(), Box<dyn Error>> {
         .err()
         .ok_or("cross-source cohort must fail")?;
     assert!(error.to_string().contains("different retained sources"));
-    Ok(())
-}
-
-#[test]
-fn retention_limits_union_omissions_prefix() -> Result<(), Box<dyn Error>> {
-    let temporary = tempfile::tempdir()?;
-    let capture = three_flow_records()?;
-    let mut store = Store::create(temporary.path(), Options::default())?;
-    let source = store.ingest("limited.pcap", Cursor::new(capture))?;
-    let first_flow = flow_id(&store, &source.source_id, 1)?;
-    let second_flow = flow_id(&store, &source.source_id, 2)?;
-    let limits = Limits {
-        frames: 1,
-        units: 1,
-        ..Limits::default()
-    };
-
-    let result = store.investigate_flows(&[second_flow, first_flow], limits)?;
-    assert!(!result.complete);
-    let selection = flow_selection(&result.case)?;
-    assert_eq!(selection.details.get("selected_records"), Some(&json!(3)));
-    assert_eq!(
-        selection.details.get("retained_input_records"),
-        Some(&json!(1))
-    );
-    assert_eq!(selection.details.get("omitted_records"), Some(&json!(2)));
-    assert!(
-        result
-            .case
-            .limitations()
-            .iter()
-            .any(|limitation| { limitation.contains('2') && limitation.contains("omitted") })
-    );
-    let packet = result
-        .case
-        .nodes()
-        .iter()
-        .find(|node| node.kind == "packet")
-        .ok_or("first capture-order packet is missing")?;
-    assert_eq!(packet.details.get("record"), Some(&json!(1)));
     Ok(())
 }
 

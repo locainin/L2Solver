@@ -113,6 +113,7 @@ fn short_distinct_fixture() -> Result<Fixture, Box<dyn Error>> {
         .map(|index| {
             let mut event = template.clone();
             event.bytes = distinct_pattern(index);
+            event.return_value = Some(i64::try_from(event.bytes.len())?);
             event.source_range.offset = u64::try_from(index)?;
             Ok(event)
         })
