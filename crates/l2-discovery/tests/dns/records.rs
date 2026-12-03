@@ -39,6 +39,7 @@ fn rdata_ranges_absolute_message_offsets() -> Result<(), &'static str> {
     let fixture = multi_section_record_fixture()?;
     let message = decode(&fixture.bytes).map_err(|_| "multi-section DNS response should decode")?;
 
+    assert_eq!(message.records.len(), fixture.rdata_ranges.len());
     for (index, (record, expected_range)) in
         message.records.iter().zip(fixture.rdata_ranges).enumerate()
     {

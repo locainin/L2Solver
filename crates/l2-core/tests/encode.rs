@@ -43,7 +43,7 @@ fn encodes_golden_tagged_frame_bytes() -> Result<(), Box<dyn std::error::Error>>
     ];
 
     assert_eq!(encoded_len(&frame)?, expected.len());
-    let mut actual = [0xa5; 26];
+    let mut actual = [0xa5; 29];
     assert_eq!(encode(&frame, &mut actual)?, expected.len());
     assert_eq!(actual.get(..expected.len()), Some(expected.as_slice()));
     assert!(
