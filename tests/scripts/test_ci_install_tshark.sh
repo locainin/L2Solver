@@ -84,9 +84,13 @@ case $1 in
     esac
     ;;
   debconf-set-selections) cat > "$TRACE_DIR/debconf" ;;
-  apt-get) [[ $2 == update && $TEST_CASE != update_failure ]] ;;
+  apt-get)
+    [[ $2 == -o && $3 == Acquire::Retries=5 && $4 == update ]]
+    [[ $TEST_CASE != update_failure ]]
+    ;;
   env)
-    [[ $2 == DEBIAN_FRONTEND=noninteractive && $3 == apt-get && $4 == install ]]
+    [[ $2 == DEBIAN_FRONTEND=noninteractive && $3 == apt-get ]]
+    [[ $4 == -o && $5 == Acquire::Retries=5 && $6 == install ]]
     [[ $TEST_CASE != install_failure ]]
     ;;
   *) exit 1 ;;
@@ -150,6 +154,8 @@ grep -Fxq -- '--proto-redir' "$case_dir/curl" || fail 'HTTPS redirect restrictio
 grep -Fxq -- 'https://keyserver.ubuntu.com/pks/lookup?op=get&search=0xA2E402B85A4B70CD78D8A3D9D875551314ECA0F0' "$case_dir/curl" || fail 'verified key URL'
 grep -Fxq -- 'deb [arch=amd64 signed-by=/usr/share/keyrings/wireshark-stable-ppa.gpg] https://ppa.launchpadcontent.net/wireshark-dev/stable/ubuntu noble main' "$case_dir/source" || fail 'scoped PPA source'
 grep -Fxq -- 'wireshark-common wireshark-common/install-setuid boolean false' "$case_dir/debconf" || fail 'unprivileged dumpcap selection'
+grep -Fq -- 'apt-get -o Acquire::Retries=5 update' "$case_dir/sudo" || fail 'update retries'
+grep -Fq -- 'apt-get -o Acquire::Retries=5 install' "$case_dir/sudo" || fail 'install retries'
 for package in tshark wireshark-common libwireshark19 libwiretap16 libwsutil17 libwireshark-data; do
   grep -Fq -- "$package=4.6.9-1~ubuntu24.04.0~ppa1" "$case_dir/sudo" || fail "pinned package: $package"
 done
