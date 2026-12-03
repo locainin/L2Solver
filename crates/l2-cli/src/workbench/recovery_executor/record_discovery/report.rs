@@ -21,7 +21,7 @@ use super::input::{
 use super::work::cohort_work_bound;
 use l2_workbench::{
     evidence::Case,
-    job::RecoveryTransitionStage,
+    job::{MemoryLease, RecoveryTransitionStage},
     protocol::{
         RecordDiscoveryPartition, RecordSchema, RecordSchemaDiscoveryReport,
         RecordSchemaMultiStrategyAnalysisReport, RecordSchemaProposalReport,
@@ -155,12 +155,14 @@ struct RecordAnalysis {
     strategies: Option<RecordSchemaMultiStrategyAnalysisReport>,
     family_selection: Option<family::FamilySelection>,
     family_search: Option<family::FamilySearchSummary>,
+    // Temporary family allocations drop after every report field they cover
+    family_memory: Option<MemoryLease>,
 }
 
 struct RecordReportOutput {
     context: RecordDiscoveryContext,
-    analysis: RecordAnalysis,
     bytes: Vec<u8>,
+    analysis: RecordAnalysis,
     work_bound_bytes: usize,
 }
 
@@ -787,8 +789,8 @@ impl Executor<'_> {
             })?;
             reports.push(RecordReportOutput {
                 context,
-                analysis,
                 bytes,
+                analysis,
                 work_bound_bytes,
             });
             reports.extend(family_reports);
@@ -1074,6 +1076,7 @@ impl Executor<'_> {
                 strategies: None,
                 family_selection: None,
                 family_search: None,
+                family_memory: None,
             });
         }
         let strategies = analyze_strategies(
@@ -1129,6 +1132,7 @@ impl Executor<'_> {
             strategies: Some(strategies),
             family_selection: None,
             family_search: None,
+            family_memory: None,
         })
     }
 
