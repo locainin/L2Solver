@@ -117,7 +117,7 @@ impl<'a> ReconstructedInputs<'a> {
             generation_ambiguous: session.generation_ambiguous,
             stream,
         });
-        for run in stream.runs() {
+        for run in stream.iter_runs() {
             let sample = self.sample;
             self.sample = sample
                 .checked_add(1)

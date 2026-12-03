@@ -122,8 +122,7 @@ impl ExtractionBuilder {
         stream: &Stream,
         plan: &WorkflowPlan,
     ) -> Result<(), WorkflowError> {
-        let runs = stream.runs();
-        self.account_input(&runs)?;
+        self.account_input(stream.iter_runs())?;
         if self.remaining_samples == 0 {
             self.omitted_streams = self.omitted_streams.saturating_add(1);
             return Ok(());
@@ -138,15 +137,15 @@ impl ExtractionBuilder {
                 Direction::SecondToFirst
             },
         };
-        let extracted = self.parse_stream(context, session, stream, &runs, plan)?;
+        let extracted = self.parse_stream(context, session, stream, plan)?;
         self.retain_report(extracted)
     }
 
-    fn account_input(
+    fn account_input<'a>(
         &mut self,
-        runs: &[crate::reconstruction::ByteRun],
+        mut runs: impl Iterator<Item = crate::reconstruction::ByteRun<'a>>,
     ) -> Result<(), WorkflowError> {
-        let stream_bytes = runs.iter().try_fold(0_usize, |total, run| {
+        let stream_bytes = runs.try_fold(0_usize, |total, run| {
             total
                 .checked_add(run.bytes.len())
                 .ok_or(ProtocolError::TotalBytesTooLarge {
@@ -174,7 +173,6 @@ impl ExtractionBuilder {
         context: MessageContext,
         session: &TcpSession,
         stream: &Stream,
-        runs: &[crate::reconstruction::ByteRun],
         plan: &WorkflowPlan,
     ) -> Result<StreamExtractionReport, WorkflowError> {
         let mut parser_limits = self.limits.protocol;
@@ -192,7 +190,7 @@ impl ExtractionBuilder {
             plan.framing_candidates.clone(),
             parser_limits,
         )?;
-        for run in runs {
+        for run in stream.iter_runs() {
             parser.push_chunk(run.offset, run.bytes, &stream.origins)?;
         }
         Ok(parser.into_report()?)

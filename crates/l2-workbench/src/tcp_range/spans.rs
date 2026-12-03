@@ -18,7 +18,7 @@ impl Position {
     }
 }
 
-pub(super) fn finish(
+pub(super) fn finish<const ADMITTED: bool>(
     start_sequence: u32,
     length: usize,
     observations: Vec<Observation>,
@@ -59,9 +59,12 @@ pub(super) fn finish(
             report.missing_bytes += 1;
         }
         if !detail_omitted
-            && !append_span(&mut report.spans, offset, status, *omitted, position.value)
+            && !append_span::<ADMITTED>(&mut report.spans, offset, status, *omitted, position.value)
         {
             detail_omitted = true;
+            if ADMITTED {
+                super::memory::reserve_next(&mut report.spans);
+            }
             report.spans.push(Span {
                 offset,
                 length: 0,
@@ -78,7 +81,7 @@ pub(super) fn finish(
     report
 }
 
-fn append_span(
+fn append_span<const ADMITTED: bool>(
     spans: &mut Vec<Span>,
     offset: usize,
     status: SpanStatus,
@@ -91,12 +94,18 @@ fn append_span(
     {
         previous.length += 1;
         if let (Some(bytes), Some(value)) = (&mut previous.bytes, value) {
+            if ADMITTED {
+                super::memory::reserve_next(bytes);
+            }
             bytes.push(value);
         }
         return true;
     }
     if spans.len() == MAX_DETAILED_SPANS {
         return false;
+    }
+    if ADMITTED {
+        super::memory::reserve_next(spans);
     }
     spans.push(Span {
         offset,
