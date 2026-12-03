@@ -27,6 +27,8 @@ pub struct PcapNgReader<R: Read> {
     records_read: u32,
     limits: CaptureLimits,
     section: u32,
+    // Only bytes after the section header count towards a declared length
+    section_remaining: Option<u64>,
     order: ByteOrder,
     current_interfaces: Vec<InterfaceDescription>,
     interface_statistics: Vec<Statistics>,
@@ -40,7 +42,7 @@ impl<R: Read> PcapNgReader<R> {
     /// # Errors
     ///
     /// Returns an error for malformed block framing, unsupported section versions,
-    /// finite section lengths, malformed options, or input I/O
+    /// invalid section lengths, malformed options, or input I/O
     pub fn new(reader: R) -> Result<Self, Error> {
         Self::with_limits(reader, CaptureLimits::default())
     }
@@ -57,6 +59,7 @@ impl<R: Read> PcapNgReader<R> {
             records_read: 0,
             limits,
             section: 0,
+            section_remaining: None,
             order: ByteOrder::Little,
             current_interfaces: Vec::new(),
             interface_statistics: Vec::new(),
@@ -68,6 +71,7 @@ impl<R: Read> PcapNgReader<R> {
             &mut capture.input_bytes,
             None,
             limits.max_input_bytes(),
+            None,
             None,
         )?
         else {
@@ -88,8 +92,9 @@ impl<R: Read> PcapNgReader<R> {
     /// Read the next packet-bearing block
     ///
     /// Unknown block types are validated and skipped. `None` means a clean end of
-    /// the input at a block boundary. A reader becomes terminal after any malformed
-    /// block or input error because its stream position can no longer be trusted
+    /// the input at a block boundary and after any declared section length. A reader
+    /// becomes terminal after any malformed block or input error because its stream
+    /// position can no longer be trusted
     ///
     /// # Errors
     ///
@@ -127,14 +132,24 @@ impl<R: Read> PcapNgReader<R> {
                 Some(self.order),
                 self.limits.max_input_bytes(),
                 Some((self.records_read, self.limits.max_records())),
+                self.section_remaining,
             )?
             else {
                 return Ok(None);
             };
+            let block_length =
+                u64::try_from(bytes.len()).map_err(|_| Error::InvalidHeaderLayout)?;
             let block_offset = self
                 .input_bytes
-                .checked_sub(u64::try_from(bytes.len()).map_err(|_| Error::InvalidHeaderLayout)?)
+                .checked_sub(block_length)
                 .ok_or(Error::InvalidHeaderLayout)?;
+
+            // A section header starts the next section and does not count in its length
+            if block.block_type != SECTION_HEADER_BLOCK
+                && let Some(remaining) = &mut self.section_remaining
+            {
+                *remaining -= block_length;
+            }
 
             match block.block_type {
                 SECTION_HEADER_BLOCK => {
@@ -208,8 +223,9 @@ impl<R: Read> PcapNgReader<R> {
                         limit: self.limits.max_input_bytes(),
                     })?;
         }
-        self.collection_summary
-            .observe(parse_section_header(bytes, block.order)?);
+        let (remaining, report) = parse_section_header(bytes, block.order)?;
+        self.section_remaining = remaining;
+        self.collection_summary.observe(report);
         self.current_interfaces.clear();
         self.interface_statistics.clear();
         Ok(())
