@@ -1,7 +1,7 @@
 use super::{
     Coverage, Endpoint, Origin, RangeKind, ReconstructionError, SequenceBudget, Stream, Transport,
 };
-use crate::tcp_range::{MAX_RANGE_BYTES, Segment, TcpRange};
+use crate::tcp_range::{MAX_RANGE_BYTES, Segment};
 use l2_discovery::TransportHeader;
 use std::collections::BTreeSet;
 
@@ -163,13 +163,7 @@ fn coverage(
     extent: usize,
     budget: &SequenceBudget,
 ) -> Result<Coverage, ReconstructionError> {
-    let mut range = TcpRange::new_with_limits(
-        start,
-        extent,
-        budget.range_observations,
-        budget.range_retained_bytes,
-    )
-    .map_err(|_| ReconstructionError("invalid TCP episode range"))?;
+    let mut range = budget.range(start, extent, packets.len(), RangeKind::Tcp)?;
     for packet in packets {
         if offset(packet, start)?.is_none() {
             continue;

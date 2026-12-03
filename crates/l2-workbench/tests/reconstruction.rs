@@ -6,6 +6,8 @@ mod handshake;
 mod limits;
 #[path = "reconstruction/review.rs"]
 mod review;
+#[path = "reconstruction/runs.rs"]
+mod runs;
 #[path = "reconstruction/selected.rs"]
 mod selected;
 #[path = "reconstruction/sessions.rs"]
@@ -17,7 +19,7 @@ mod truncated;
 #[path = "reconstruction/workflow.rs"]
 mod workflow;
 
-use l2_workbench::reconstruction::{Coverage, InputSelection, Limits, Reconstructor};
+use l2_workbench::reconstruction::{InputSelection, Limits, Reconstructor};
 use support::{fragment, frame, tcp};
 
 #[test]
@@ -41,13 +43,19 @@ fn reordered_tcp_reconstructs_stream() -> Result<(), Box<dyn std::error::Error>>
         .first()
         .and_then(|session| session.directions.first())
         .ok_or("missing stream")?;
+    let runs = stream.runs();
     assert!(stream.start_known);
     assert!(stream.end_observed);
     assert_eq!(
-        stream.runs().first().map(|run| run.bytes),
+        runs.first().map(|run| run.bytes),
         Some(b"abcdef".as_slice())
     );
-    assert!(stream.coverage.as_ref().is_some_and(Coverage::unique));
+    assert!(
+        stream
+            .coverage
+            .as_ref()
+            .is_some_and(l2_workbench::reconstruction::Coverage::unique)
+    );
     Ok(())
 }
 
@@ -148,23 +156,49 @@ fn tuple_reuse_preserves_generation_ambiguity() -> Result<(), Box<dyn std::error
 }
 
 #[test]
-fn fragment_recovery_preserves_source_ranges() -> Result<(), Box<dyn std::error::Error>> {
+fn fragment_origins() -> Result<(), Box<dyn std::error::Error>> {
     let mut engine = Reconstructor::new();
+    let tail = fragment(1, b"abcdefgh")?;
+    engine.observe(1, &tail)?;
     engine.observe(
-        1,
+        2,
         &fragment(0x2000, &[0x9c, 0x40, 0x23, 0x45, 0, 14, 0, 0])?,
     )?;
-    engine.observe(2, &fragment(1, b"abcdef")?)?;
+    engine.observe(3, &tail)?;
     let report = engine.finish()?;
-    assert!(report.datagrams.first().is_some_and(|item| item.complete));
+    let datagram = report.datagrams.first().ok_or("missing datagram")?;
+    let coverage = datagram.coverage.as_ref().ok_or("missing coverage")?;
+    let span = coverage.spans.first().ok_or("missing coverage span")?;
+    assert!(datagram.complete);
+    assert_eq!(coverage.spans.len(), 1);
+    assert_eq!(span.offset, 0);
+    assert_eq!(
+        span.bytes.as_deref(),
+        Some(
+            &[
+                0x9c, 0x40, 0x23, 0x45, 0, 14, 0, 0, b'a', b'b', b'c', b'd', b'e', b'f', b'g',
+                b'h',
+            ][..]
+        )
+    );
     let message = report.udp.first().ok_or("missing recovered UDP")?;
     assert_eq!(message.bytes, b"abcdef");
     assert_eq!(
         message
             .origins
-            .first()
-            .map(|origin| (origin.packet, origin.frame_offset, origin.length)),
-        Some((2, 34, 6))
+            .iter()
+            .map(|origin| (origin.packet, origin.frame_offset, origin.length))
+            .collect::<Vec<_>>(),
+        [(1, 34, 6), (3, 34, 6)]
+    );
+    assert_eq!(message.trailing_bytes, b"gh");
+    assert_eq!(
+        message
+            .trailing_origins
+            .iter()
+            .map(|origin| (origin.packet, origin.frame_offset, origin.length))
+            .collect::<Vec<_>>(),
+        [(1, 40, 2), (3, 40, 2)]
     );
     Ok(())
 }

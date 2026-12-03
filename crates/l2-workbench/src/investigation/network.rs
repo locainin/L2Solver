@@ -562,8 +562,7 @@ fn request_methods(stream: &Stream, generation_ambiguous: bool) -> Vec<Option<Ht
     if !coverage.unique() {
         return Vec::new();
     }
-    let runs = stream.runs();
-    let Some(run) = runs.first().filter(|run| run.offset == 0) else {
+    let Some(run) = stream.iter_runs().next().filter(|run| run.offset == 0) else {
         return Vec::new();
     };
     let parsed = decode_http(
@@ -614,7 +613,7 @@ fn add_stream<'a>(
     )?;
     let mappings = context.mappings(&stream.origins)?;
     let mut runs = Vec::new();
-    for run in stream.runs() {
+    for run in stream.iter_runs() {
         runs.push(add_run(
             context,
             id,

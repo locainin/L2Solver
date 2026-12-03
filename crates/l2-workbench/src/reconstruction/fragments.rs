@@ -1,7 +1,7 @@
 use super::{
     Coverage, Datagram, Endpoint, Origin, RangeKind, ReconstructionError, SequenceBudget, Transport,
 };
-use crate::tcp_range::{Segment, TcpRange};
+use crate::tcp_range::Segment;
 use l2_audit::ForensicScope;
 use l2_discovery::{FragmentPacket, IpFamily, NetworkAddress, fragment_transport};
 use std::collections::{BTreeMap, BTreeSet};
@@ -159,13 +159,7 @@ fn coverage(
     length: usize,
     budget: &SequenceBudget,
 ) -> Result<Coverage, ReconstructionError> {
-    let mut range = TcpRange::new_with_limits(
-        0,
-        length,
-        budget.range_observations,
-        budget.range_retained_bytes,
-    )
-    .map_err(|_| ReconstructionError("invalid fragment candidate range"))?;
+    let mut range = budget.range(0, length, pieces.len(), RangeKind::Fragment)?;
     for piece in pieces {
         range
             .observe(Segment {
@@ -188,14 +182,10 @@ fn recover(
     coverage: Option<&Coverage>,
 ) -> Option<Transport> {
     // Unique values establish a candidate byte string, never a receiver reassembly policy
-    let bytes: Vec<_> = coverage?
-        .spans
-        .iter()
-        .filter_map(|span| span.bytes.as_ref())
-        .flatten()
-        .copied()
-        .collect();
-    let transport = fragment_transport(key.family, *protocols.first()?, &bytes)?;
+    let [span] = coverage?.spans.as_slice() else {
+        return None;
+    };
+    let transport = fragment_transport(key.family, *protocols.first()?, span.bytes.as_deref()?)?;
     Some(Transport {
         scope: key.scope.clone(),
         source: Endpoint {

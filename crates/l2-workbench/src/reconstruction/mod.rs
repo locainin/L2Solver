@@ -79,6 +79,38 @@ enum RangeKind {
 }
 
 impl SequenceBudget {
+    fn range(
+        &self,
+        start: u32,
+        length: usize,
+        observations: usize,
+        kind: RangeKind,
+    ) -> Result<crate::tcp_range::TcpRange, ReconstructionError> {
+        let (invalid, allocation) = match kind {
+            RangeKind::Tcp => (
+                "invalid TCP episode range",
+                "TCP observation allocation failed",
+            ),
+            RangeKind::Fragment => (
+                "invalid fragment candidate range",
+                "fragment observation allocation failed",
+            ),
+        };
+        let mut range = crate::tcp_range::TcpRange::new_with_limits(
+            start,
+            length,
+            self.range_observations,
+            self.range_retained_bytes,
+        )
+        .map_err(|_| ReconstructionError(invalid))?;
+        if self.memory.is_some() {
+            range
+                .admit_observations(observations)
+                .map_err(|_| ReconstructionError(allocation))?;
+        }
+        Ok(range)
+    }
+
     fn retain_coverage(
         &mut self,
         coverage: Coverage,
@@ -607,3 +639,11 @@ const fn known_terminal_ethertype(protocol: u16) -> bool {
             | 0x8902 // Connectivity fault management
     )
 }
+
+#[cfg(test)]
+#[path = "../../tests/reconstruction/drop_order_internal.rs"]
+mod drop_order_internal;
+
+#[cfg(test)]
+#[path = "../../tests/reconstruction/range_admission_internal.rs"]
+mod range_admission_internal;

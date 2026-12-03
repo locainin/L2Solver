@@ -168,7 +168,14 @@ impl Stream {
     /// Borrow contiguous unique values; gaps, overlaps, and omitted observations split runs
     #[must_use]
     pub fn runs(&self) -> Vec<ByteRun<'_>> {
-        self.iter_runs().collect()
+        let count = self.iter_runs().count();
+        if count == 0 {
+            return Vec::new();
+        }
+        // Count first so sparse coverage does not reserve one output per gap
+        let mut runs = Vec::with_capacity(count);
+        runs.extend(self.iter_runs());
+        runs
     }
 }
 
@@ -201,9 +208,6 @@ pub struct UdpMessage {
 
 #[derive(Debug, Serialize)]
 pub struct ReconstructionReport {
-    /// Retain admitted range allocations while this report is in use
-    #[serde(skip)]
-    pub(crate) _memory: Option<crate::job::MemoryLease>,
     /// Packet witnesses whose TCP ports were captured without a complete header
     #[serde(skip)]
     pub(crate) incomplete_header_records: Vec<super::IncompleteHeader>,
@@ -245,6 +249,9 @@ pub struct ReconstructionReport {
     pub datagrams: Vec<Datagram>,
     pub sessions: Vec<TcpSession>,
     pub udp: Vec<UdpMessage>,
+    /// Drop charged report allocations before releasing their memory lease
+    #[serde(skip)]
+    pub(crate) _memory: Option<crate::job::MemoryLease>,
 }
 
 impl ReconstructionReport {

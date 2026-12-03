@@ -45,6 +45,7 @@ pub struct TcpRange {
     omitted_coverage: Vec<bool>,
     max_observations: usize,
     max_retained_bytes: usize,
+    admitted: bool,
 }
 
 impl TcpRange {
@@ -89,7 +90,26 @@ impl TcpRange {
             omitted_coverage,
             max_observations,
             max_retained_bytes,
+            admitted: false,
         })
+    }
+
+    // The input packet count caps both retained observations and their allocation
+    pub(crate) fn admit_observations(&mut self, count: usize) -> Result<(), RangeError> {
+        if self.admitted
+            || !self.observations.is_empty()
+            || self.omitted_observations != 0
+            || self.unavailable_observations != 0
+        {
+            return Err(RangeError("TCP observation admission must be first"));
+        }
+        let maximum = count.min(self.max_observations);
+        self.observations
+            .try_reserve_exact(maximum)
+            .map_err(|_| RangeError("TCP observation allocation failed"))?;
+        self.max_observations = maximum;
+        self.admitted = true;
+        Ok(())
     }
 
     /// Retain the intersecting payload or literal SYN/FIN/RST control observation
@@ -133,13 +153,19 @@ impl TcpRange {
             return Ok(false);
         }
         // The intersection already bounds skip and length inside the source payload
-        let bytes = segment
-            .payload
-            .iter()
-            .skip(skip)
-            .take(length)
-            .copied()
-            .collect();
+        let bytes = if self.admitted {
+            let mut bytes = Vec::with_capacity(length);
+            bytes.extend(segment.payload.iter().skip(skip).take(length).copied());
+            bytes
+        } else {
+            segment
+                .payload
+                .iter()
+                .skip(skip)
+                .take(length)
+                .copied()
+                .collect()
+        };
         self.observations.push(Observation {
             packet_index: segment.packet_index,
             sequence: segment.sequence,
@@ -182,7 +208,12 @@ impl TcpRange {
     /// Finish a value-consistency report without choosing among conflicting packets
     #[must_use]
     pub fn finish(self) -> RangeReport {
-        spans::finish(
+        let finish = if self.admitted {
+            spans::finish::<true>
+        } else {
+            spans::finish::<false>
+        };
+        finish(
             self.start_sequence,
             self.length,
             self.observations,
