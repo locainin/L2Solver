@@ -151,12 +151,24 @@ fn pcapng_section_errors_preserve_context() {
             "unsupported PCAPNG section version 1.3; supported versions are 1.0 and 1.2",
         ),
         (
-            Error::UnsupportedSectionLength { length: 128 },
-            "finite PCAPNG section length 128 is unsupported by the streaming reader",
-        ),
-        (
             Error::InvalidSectionLength { length: -2 },
             "invalid PCAPNG section length -2",
+        ),
+        (
+            Error::SectionEndedEarly { remaining: 12 },
+            "PCAPNG section ended with 12 bytes remaining",
+        ),
+        (
+            Error::BlockExceedsSection {
+                block_type: 1,
+                length: 20,
+                remaining: 16,
+            },
+            "PCAPNG block 0x00000001 length 20 exceeds remaining section length 16",
+        ),
+        (
+            Error::SectionHeaderExpected,
+            "PCAPNG section header required at section boundary",
         ),
         (
             Error::SectionHeaderRequired,

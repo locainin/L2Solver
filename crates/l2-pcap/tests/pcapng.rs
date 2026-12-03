@@ -9,6 +9,8 @@ mod support;
 
 #[path = "pcapng/perf.rs"]
 mod perf;
+#[path = "pcapng/sections.rs"]
+mod sections;
 #[path = "pcapng/stream.rs"]
 mod stream;
 
@@ -248,9 +250,7 @@ fn rejects_invalid_section_header() -> Result<(), Box<dyn std::error::Error>> {
     ));
 
     for (section_length, expected) in [
-        (32_i64, Error::UnsupportedSectionLength { length: 32 }),
-        (0, Error::UnsupportedSectionLength { length: 0 }),
-        (-2, Error::InvalidSectionLength { length: -2 }),
+        (-2_i64, Error::InvalidSectionLength { length: -2 }),
         (-4, Error::InvalidSectionLength { length: -4 }),
         (3, Error::InvalidSectionLength { length: 3 }),
     ] {
