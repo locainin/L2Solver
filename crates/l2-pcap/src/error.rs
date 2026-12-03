@@ -46,7 +46,7 @@ pub enum Error {
         /// Requested maximum packet record count
         max_records: u32,
     },
-    /// Link-layer metadata bits were supplied alongside the link type
+    /// Reserved link-layer metadata bits were supplied alongside the link type
     UnsupportedLinkMetadata {
         /// Full network field, including the metadata bits
         value: u32,

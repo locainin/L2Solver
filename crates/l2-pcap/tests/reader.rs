@@ -11,6 +11,8 @@ mod common;
 mod endian;
 #[path = "reader/errors.rs"]
 mod errors;
+#[path = "reader/fcs.rs"]
+mod fcs;
 #[path = "reader/format.rs"]
 mod format;
 #[path = "reader/limits.rs"]

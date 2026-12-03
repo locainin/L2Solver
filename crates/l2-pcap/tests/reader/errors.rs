@@ -44,7 +44,7 @@ fn errors_render_context_io_sources() -> Result<(), Box<dyn std::error::Error>> 
         },
         Error::UnsupportedVersion { major: 1, minor: 0 },
         Error::InvalidSnaplen { snaplen: 0 },
-        Error::UnsupportedLinkMetadata { value: 0x0400_0001 },
+        Error::UnsupportedLinkMetadata { value: 0x0800_0001 },
         Error::InvalidCapturedLength {
             captured: 2,
             snaplen: 1,
