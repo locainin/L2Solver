@@ -27,13 +27,14 @@ REQUIRED_PARENTS = (
 )
 
 
-def test_release_build_and_package_include_the_matching_helper():
+def test_release_build_inputs():
     workflow = (ROOT / ".github/workflows/release-linux.yml").read_text()
     assert "/usr/bin/python3 -m benchmarks.package_release" in workflow
     build = " ".join(OBSERVED_BUILD_COMMAND)
     assert "--package l2-active-linux" in build
     assert "--bin l2solver-active-helper" in build
     assert "--bin l2solver-active" in build
+    assert "--features l2-cli/live" in build
 
 
 def test_release_runs_the_extracted_application_before_upload():
@@ -81,16 +82,45 @@ def test_release_gate_rejects_missing_archive_argument():
     assert "usage:" in result.stderr
 
 
-def create_candidate_archive(tmp_path):
+def create_candidate_archive(tmp_path, *, main=None):
     archive = tmp_path / "candidate.tar.gz"
+    main = main if main is not None else (
+        b"#!/bin/sh\n"
+        b"[ \"$1\" = interfaces ] || exit 99\n"
+        b"printf 'NAME\\tTYPE\\tMODE\\tPHY\\tMONITOR\\tINJECTION\\n'\n"
+    )
     with tarfile.open(archive, "w:gz") as package:
         for name in ("l2solver", "l2solver-active", "l2solver-active-helper"):
-            contents = b"#!/bin/sh\nexit 99\n"
+            contents = main if name == "l2solver" else b"#!/bin/sh\nexit 99\n"
             entry = tarfile.TarInfo(name)
             entry.mode = 0o750
             entry.size = len(contents)
             package.addfile(entry, io.BytesIO(contents))
     return archive
+
+
+def test_release_gate_checks_live_cli(tmp_path):
+    archive = create_candidate_archive(
+        tmp_path,
+        main=b"#!/bin/sh\nprintf 'live capture is optional\\n' >&2\nexit 1\n",
+    )
+    commands = create_nextest_stubs(tmp_path)
+    result = subprocess.run(
+        ["bash", str(ROOT / "benchmarks/check_active_release.sh"), str(archive)],
+        cwd=ROOT,
+        env={
+            **os.environ,
+            "PATH": f"{commands}{os.pathsep}{os.environ['PATH']}",
+            "CARGO_CALLS": str(tmp_path / "calls.log"),
+            "PYTHON_CALLS": str(tmp_path / "python.log"),
+        },
+        capture_output=True,
+        text=True,
+        timeout=10,
+        check=False,
+    )
+    assert result.returncode != 0
+    assert "live capture is optional" in result.stderr
 
 
 def create_nextest_stubs(tmp_path):

@@ -31,7 +31,7 @@ def create_inputs(directory):
     return binary, lockfile
 
 
-def test_package_records_provenance_and_one_checksum_per_deliverable(tmp_path):
+def test_package_contents(tmp_path):
     binary, lockfile = create_inputs(tmp_path)
     output = tmp_path / "dist"
 
@@ -52,7 +52,7 @@ def test_package_records_provenance_and_one_checksum_per_deliverable(tmp_path):
     with tarfile.open(archive, "r:gz") as package:
         assert package.getnames() == [
             "l2solver", "l2solver-active", "l2solver-active-helper", "PROVENANCE.json",
-            "NOTICE-JEMALLOC.txt",
+            "NOTICE-JEMALLOC.txt", "RUNTIME-LINUX.txt",
         ]
         binary_info = package.getmember("l2solver")
         assert binary_info.mode == 0o755
@@ -86,10 +86,15 @@ def test_package_records_provenance_and_one_checksum_per_deliverable(tmp_path):
         assert notices.read() == (
             Path(__file__).resolve().parents[2] / "NOTICE-JEMALLOC.txt"
         ).read_bytes()
+        runtime = package.extractfile("RUNTIME-LINUX.txt")
+        assert runtime is not None
+        assert runtime.read() == (
+            Path(__file__).resolve().parents[2] / "RUNTIME-LINUX.txt"
+        ).read_bytes()
 
     build_recipe = (
         "cargo build --locked --release --package l2-cli --package l2-active-cli "
-        "--package l2-active-linux --bin l2solver --bin l2solver-active "
+        "--package l2-active-linux --features l2-cli/live --bin l2solver --bin l2solver-active "
         "--bin l2solver-active-helper --target x86_64-unknown-linux-gnu"
     )
 
@@ -134,12 +139,13 @@ def test_package_records_provenance_and_one_checksum_per_deliverable(tmp_path):
     }
 
 
-def test_package_succeeds_from_a_checkout_without_documentation(tmp_path):
+def test_package_minimal_checkout(tmp_path):
     source = tmp_path / "source"
     (source / "benchmarks").mkdir(parents=True)
-    # Load the actual packager from a tree containing only its required notice
+    # Load the packager from a tree containing only its required metadata
     shutil.copyfile(packager.__file__, source / "benchmarks/package_release.py")
     shutil.copyfile(packager.NOTICE_PATH, source / "NOTICE-JEMALLOC.txt")
+    shutil.copyfile(packager.RUNTIME_PATH, source / "RUNTIME-LINUX.txt")
     isolated_packager = runpy.run_path(str(source / "benchmarks/package_release.py"))
     binary, lockfile = create_inputs(tmp_path)
 
@@ -152,7 +158,7 @@ def test_package_succeeds_from_a_checkout_without_documentation(tmp_path):
     with tarfile.open(archive, "r:gz") as package:
         assert set(package.getnames()) == {
             "l2solver", "l2solver-active", "l2solver-active-helper",
-            "PROVENANCE.json", "NOTICE-JEMALLOC.txt",
+            "PROVENANCE.json", "NOTICE-JEMALLOC.txt", "RUNTIME-LINUX.txt",
         }
 
 
