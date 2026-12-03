@@ -171,6 +171,7 @@ pub struct Quality {
     pub unsupported_stp: u64,
     pub unsupported_fingerprints: u64,
     pub unsupported_link_types: u64,
+    /// Collection or protocol assessment did not complete
     pub incomplete: bool,
 }
 

@@ -527,6 +527,11 @@ fn collect_lldp(
             quality.invalid += 1;
             false
         }
+        Err(l2_codecs::DecodeError::TooManyTlvs { .. }) => {
+            // Reaching the parser budget leaves the remaining TLV unexamined
+            quality.incomplete = true;
+            false
+        }
         Err(_) => {
             quality.malformed += 1;
             false
