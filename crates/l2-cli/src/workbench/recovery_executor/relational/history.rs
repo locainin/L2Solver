@@ -4,7 +4,10 @@ use super::{
     HistorySampleIdentity, RelationalCohortKey, RelationalDiscoveryContext, RelationalLane,
     history_input_matches, history_input_signature,
 };
-use l2_workbench::protocol::RelationalReplayHistory;
+use l2_workbench::{
+    job::{MemoryBudget, MemoryClass, MemoryError, MemoryLease},
+    protocol::RelationalReplayHistory,
+};
 
 #[cfg(test)]
 #[path = "../../../../tests/workbench/recovery_relational/history.rs"]
@@ -13,6 +16,13 @@ mod tests;
 #[derive(Default, serde::Serialize)]
 pub(super) struct RelationalReplayHistories {
     slots: Vec<HistorySlot>,
+    // Restored slots drop before their shared checkpoint capacity charge
+    #[serde(skip)]
+    memory: Option<MemoryLease>,
+}
+
+fn history_capacity_charge(maximum_bytes: usize) -> Option<u64> {
+    u64::try_from(maximum_bytes.checked_mul(2)?).ok()
 }
 
 impl<'de> serde::Deserialize<'de> for RelationalReplayHistories {
@@ -26,6 +36,7 @@ impl<'de> serde::Deserialize<'de> for RelationalReplayHistories {
         // Restoring JSON must not add spare slots that consume the saved search allowance
         Ok(Self {
             slots: saved.slots.into_vec(),
+            memory: None,
         })
     }
 }
@@ -38,6 +49,44 @@ struct HistorySlot {
 }
 
 impl RelationalReplayHistories {
+    pub(super) fn can_record_context(&self, context: &RelationalDiscoveryContext) -> bool {
+        context.lane != RelationalLane::Incremental || self.has_context(context)
+    }
+
+    pub(super) fn has_context(&self, context: &RelationalDiscoveryContext) -> bool {
+        self.matching_index(context).is_some()
+    }
+
+    pub(super) fn retained_within(&self, maximum_bytes: usize) -> bool {
+        self.retained_bytes()
+            .is_some_and(|bytes| bytes <= maximum_bytes)
+    }
+
+    pub(super) fn admit_capacity(
+        &mut self,
+        memory: &MemoryBudget,
+        maximum_bytes: usize,
+    ) -> Result<bool, MemoryError> {
+        if self.memory.is_some() {
+            return Ok(true);
+        }
+        let Some(bytes) = history_capacity_charge(maximum_bytes) else {
+            return Ok(false);
+        };
+        self.memory = Some(memory.try_reserve(MemoryClass::Executor, bytes)?);
+        Ok(true)
+    }
+
+    pub(super) fn retain_memory(
+        &mut self,
+        memory: Option<MemoryLease>,
+        maximum_bytes: usize,
+    ) -> bool {
+        // Bind the charge before validation so every rejection keeps safe drop order
+        self.memory = memory;
+        self.retained_within(maximum_bytes)
+    }
+
     pub(super) fn take_for_context(
         &mut self,
         context: &RelationalDiscoveryContext,
@@ -49,22 +98,22 @@ impl RelationalReplayHistories {
     }
 
     pub(super) fn take_restored_context(
-        &mut self,
+        &self,
         context: &RelationalDiscoveryContext,
         total_bytes: usize,
         history: RelationalReplayHistory,
     ) -> Result<RelationalReplayHistory, l2_workbench::recovery::RecoveryError> {
-        let slot = self
-            .resume_context(context, total_bytes)
+        let index = self
+            .resumable_index(context, total_bytes, Some(&history))
             .ok_or(l2_workbench::recovery::RecoveryError::InvalidCheckpoint)?;
-        if slot.maximum_bytes() != 0 || slot.storage_bytes() != 0 {
+        let slot = self
+            .slots
+            .get(index)
+            .ok_or(l2_workbench::recovery::RecoveryError::InvalidCheckpoint)?;
+        if slot.history.maximum_bytes() != 0 || slot.history.storage_bytes() != 0 {
             return Err(l2_workbench::recovery::RecoveryError::InvalidCheckpoint);
         }
-        *slot = history;
-        let slot = self
-            .resume_context(context, total_bytes)
-            .ok_or(l2_workbench::recovery::RecoveryError::InvalidCheckpoint)?;
-        Ok(std::mem::replace(slot, RelationalReplayHistory::new(0)))
+        Ok(history)
     }
 
     pub(super) fn return_context(
@@ -72,13 +121,12 @@ impl RelationalReplayHistories {
         context: &RelationalDiscoveryContext,
         history: RelationalReplayHistory,
     ) -> Result<(), l2_workbench::recovery::RecoveryError> {
+        let index = self
+            .matching_index(context)
+            .ok_or(l2_workbench::recovery::RecoveryError::InvalidCheckpoint)?;
         let slot = self
             .slots
-            .iter_mut()
-            .find(|slot| {
-                slot.key == context.key
-                    && history_input_matches(&context.key, &context.samples, &slot.signature)
-            })
+            .get_mut(index)
             .ok_or(l2_workbench::recovery::RecoveryError::InvalidCheckpoint)?;
         if slot.history.maximum_bytes() != 0 || slot.history.storage_bytes() != 0 {
             return Err(l2_workbench::recovery::RecoveryError::InvalidCheckpoint);
@@ -93,16 +141,25 @@ impl RelationalReplayHistories {
         maximum_slots: usize,
         total_bytes: usize,
     ) -> Option<&mut RelationalReplayHistory> {
-        let index = self.slots.iter().position(|slot| slot.key == context.key);
         if context.lane == RelationalLane::Incremental {
-            let index = index?;
-            let slot = self.slots.get(index)?;
-            if !history_input_matches(&context.key, &context.samples, &slot.signature) {
-                return None;
-            }
+            let index = self.matching_index(context)?;
             return self.limit_slot(index, total_bytes);
         }
+        let Some(index) = self.insert_context(context, maximum_slots, total_bytes) else {
+            self.release_empty_capacity();
+            return None;
+        };
+        self.limit_slot(index, total_bytes)
+    }
+
+    fn insert_context(
+        &mut self,
+        context: &RelationalDiscoveryContext,
+        maximum_slots: usize,
+        total_bytes: usize,
+    ) -> Option<usize> {
         // A new normal snapshot replaces earlier results for the same cohort
+        let index = self.slots.iter().position(|slot| slot.key == context.key);
         if let Some(index) = index {
             self.slots.swap_remove(index);
         }
@@ -141,7 +198,7 @@ impl RelationalReplayHistories {
             self.slots.pop();
             return None;
         }
-        self.limit_slot(index, total_bytes)
+        Some(index)
     }
 
     pub(super) fn published_history(
@@ -149,46 +206,61 @@ impl RelationalReplayHistories {
         context: &RelationalDiscoveryContext,
         total_bytes: usize,
     ) -> Option<&mut RelationalReplayHistory> {
-        let index = self.slots.iter().position(|slot| slot.key == context.key)?;
-        let slot = self.slots.get(index)?;
-        if !history_input_matches(&context.key, &context.samples, &slot.signature) {
-            return None;
-        }
+        let index = self.matching_index(context)?;
         self.limit_slot(index, total_bytes)
     }
 
+    #[cfg(test)]
     pub(super) fn resume_context(
         &mut self,
         context: &RelationalDiscoveryContext,
         total_bytes: usize,
     ) -> Option<&mut RelationalReplayHistory> {
-        let index = self.slots.iter().position(|slot| slot.key == context.key)?;
+        let index = self.resumable_index(context, total_bytes, None)?;
+        Some(&mut self.slots.get_mut(index)?.history)
+    }
+
+    fn resumable_index(
+        &self,
+        context: &RelationalDiscoveryContext,
+        total_bytes: usize,
+        candidate: Option<&RelationalReplayHistory>,
+    ) -> Option<usize> {
+        let index = self.matching_index(context)?;
         let slot = self.slots.get(index)?;
-        if !history_input_matches(&context.key, &context.samples, &slot.signature) {
-            return None;
-        }
         let current = slot.history.storage_bytes();
         let other = self
             .retained_bytes()?
             .checked_sub(current.checked_add(current / 4)?)?;
-        let maximum = slot.history.maximum_bytes();
+        let maximum = candidate.unwrap_or(&slot.history).maximum_bytes();
         let reserved = maximum.checked_add(maximum / 4)?;
         if other.checked_add(reserved)? > total_bytes {
             return None;
         }
         // Keep the saved ceiling: changing it changes later replay-history omissions
-        Some(&mut self.slots.get_mut(index)?.history)
+        Some(index)
     }
 
     pub(super) fn discard_context(&mut self, context: &RelationalDiscoveryContext) {
-        if let Some(index) = self.slots.iter().position(|slot| {
-            if slot.key != context.key {
-                return false;
-            }
-            history_input_matches(&context.key, &context.samples, &slot.signature)
-        }) {
+        if let Some(index) = self.matching_index(context) {
             self.slots.swap_remove(index);
         }
+        self.release_empty_capacity();
+    }
+
+    pub(super) fn release_empty_capacity(&mut self) {
+        if self.slots.is_empty() {
+            // Free the empty slot buffer before releasing the capacity charge
+            self.slots = Vec::new();
+            self.memory = None;
+        }
+    }
+
+    fn matching_index(&self, context: &RelationalDiscoveryContext) -> Option<usize> {
+        self.slots.iter().position(|slot| {
+            slot.key == context.key
+                && history_input_matches(&context.key, &context.samples, &slot.signature)
+        })
     }
 
     fn limit_slot(

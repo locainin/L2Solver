@@ -687,8 +687,8 @@ fn admit_metadata(
 ) -> Result<AdmittedMetadata, RecoveryExecutionError> {
     // The parsed work copy outlives the cache entry's own metadata charge
     let limit = usize::try_from(MAX_METADATA_BYTES).unwrap_or(usize::MAX);
-    let (encoded, buffer_memory) = checkpoint::encode(value, limit, Some(memory))?;
-    let admission = l2_workbench::job::admit_json(&encoded, memory, MemoryClass::Executor)
+    let encoded = checkpoint::encode(value, limit, Some(memory))?;
+    let admission = l2_workbench::job::admit_json(&encoded.0, memory, MemoryClass::Executor)
         .map_err(|error| match error {
             l2_workbench::job::JsonMemoryError::Memory(error) => operational_error(error),
             l2_workbench::job::JsonMemoryError::InvalidJson { .. }
@@ -696,14 +696,13 @@ fn admit_metadata(
                 cache_error(CacheError::CorruptCheckpoint)
             }
         })?;
-    let value =
-        serde_json::from_slice(&encoded).map_err(|_| cache_error(CacheError::CorruptCheckpoint))?;
+    let value = serde_json::from_slice(&encoded.0)
+        .map_err(|_| cache_error(CacheError::CorruptCheckpoint))?;
     let metadata = AdmittedMetadata {
         value,
         memory: admission.into_retained(),
     };
     drop(encoded);
-    drop(buffer_memory);
     Ok(metadata)
 }
 

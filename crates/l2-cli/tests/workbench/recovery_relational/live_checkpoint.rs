@@ -1,16 +1,26 @@
 use super::super::super::{
     GateAssessment, PreparedRelationalCohort, RelationalCohortKey, RelationalDiscoveryContext,
-    RelationalLane, record_gate::GateStatus,
+    RelationalLane,
+    history::RelationalReplayHistories,
+    record_gate::GateStatus,
+    scheduler_tests::{add_cohort_views, simple_cohort},
 };
-use super::{admit_prepared, decode_history, validate_saved_assessment};
+use super::{admit_prepared, decode_history, prepare, take_history, validate_saved_assessment};
+use crate::{
+    arguments::RecoveryOptions,
+    workbench::recovery_executor::{
+        RecoveryPlan, execution_state::SchedulerCursor, normal_policy, resume::RecoveryResume,
+        test_support,
+    },
+};
 use l2_workbench::{
     job::MemoryBudget,
+    job::cache::{Cache, SourceIdentity, StageKey},
     protocol::{Direction, RelationalReplayHistory},
 };
 
 #[test]
-fn saved_history_rejects_forged_capacity_before_allocating()
--> Result<(), Box<dyn std::error::Error>> {
+fn forged_history_capacity() -> Result<(), Box<dyn std::error::Error>> {
     let memory = MemoryBudget::new(2 * 1024 * 1024);
     let mut saved = serde_json::to_value(RelationalReplayHistory::new(1024))?;
     *saved.get_mut("max_bytes").ok_or("missing history limit")? = serde_json::json!(u64::MAX);
@@ -25,21 +35,19 @@ fn saved_history_rejects_forged_capacity_before_allocating()
 }
 
 #[test]
-fn saved_history_holds_an_admission_until_its_data_is_dropped()
--> Result<(), Box<dyn std::error::Error>> {
+fn history_decode_releases_charge() -> Result<(), Box<dyn std::error::Error>> {
     let memory = MemoryBudget::new(2 * 1024 * 1024);
-    let encoded = serde_json::to_vec(&RelationalReplayHistory::new(1024))?;
-    let (history, leases) = decode_history(&encoded, 1024, &memory)?;
-    assert_eq!(history.maximum_bytes(), 1024);
-    assert!(memory.snapshot()?.used_bytes > 0);
-    drop(history);
-    drop(leases);
+    let maximum = 512 * 1024;
+    let encoded = serde_json::to_vec(&RelationalReplayHistory::new(maximum))?;
+    let history = decode_history(&encoded, maximum, &memory)?;
+    assert_eq!(history.maximum_bytes(), maximum);
     assert_eq!(memory.snapshot()?.used_bytes, 0);
+    drop(history);
     Ok(())
 }
 
 #[test]
-fn restored_positive_assessment_requires_a_replayable_receipt() {
+fn restored_positive_receipt() {
     let assessment = GateAssessment {
         status: GateStatus::ArtifactValidated,
         details: serde_json::json!({}),
@@ -52,7 +60,7 @@ fn restored_positive_assessment_requires_a_replayable_receipt() {
 }
 
 #[test]
-fn restored_structural_assessment_requires_a_schema_witness() {
+fn restored_structural_witness() {
     let assessment = GateAssessment {
         status: GateStatus::StructurallySupported,
         details: serde_json::json!({}),
@@ -65,22 +73,89 @@ fn restored_structural_assessment_requires_a_schema_witness() {
 }
 
 #[test]
-fn each_completed_cohort_keeps_a_separate_charge_until_publication()
--> Result<(), Box<dyn std::error::Error>> {
+fn cohort_charges() -> Result<(), Box<dyn std::error::Error>> {
     let memory = MemoryBudget::new(4 * 1024 * 1024);
     let mut first = prepared_cohort(4096);
     let mut second = prepared_cohort(8192);
-    let first_charge = admit_prepared(&mut first, &memory)?;
+    admit_prepared(&mut first, &memory)?;
     let first_used = memory.snapshot()?.used_bytes;
     assert!(first_used >= 4096);
-    let second_charge = admit_prepared(&mut second, &memory)?;
+    admit_prepared(&mut second, &memory)?;
     let both_used = memory.snapshot()?.used_bytes;
     assert!(both_used > first_used);
     drop(first);
-    drop(first_charge);
     assert!(memory.snapshot()?.used_bytes > 0 && memory.snapshot()?.used_bytes < both_used);
     drop(second);
-    drop(second_charge);
+    assert_eq!(memory.snapshot()?.used_bytes, 0);
+    Ok(())
+}
+
+#[test]
+fn preflight_skips_history() -> Result<(), Box<dyn std::error::Error>> {
+    let temporary = tempfile::tempdir()?;
+    let options = RecoveryOptions {
+        memory_limit: 96 * 1024,
+        cache_max_bytes: 1024 * 1024,
+        ..RecoveryOptions::default()
+    };
+    let cache = Cache::open_at(
+        temporary.path().join("cache"),
+        temporary.path().join("state"),
+        options.cache_max_bytes,
+    )?;
+    let source = SourceIdentity::from_sha256("e".repeat(64))?;
+    let key = StageKey::new(
+        "preflight",
+        1,
+        "preflight",
+        &serde_json::json!({}),
+        &source,
+        &[],
+    )?;
+    let mut lease = cache.lease(&key)?;
+    let memory = MemoryBudget::new(options.memory_limit);
+    let mut resume = RecoveryResume::new(&mut lease, &options, Some(&memory));
+
+    let mut case = l2_workbench::evidence::Case::new();
+    let (cohort_key, samples) = simple_cohort(&mut case, 1)?;
+    let one = samples.get(..1).ok_or("missing single-session sample")?;
+    let plan = RecoveryPlan::default();
+    let mut policy = normal_policy(&case)?;
+    policy.relational_transform_plan.limits.max_total_bytes = 64 * 1024;
+    policy.relational_incremental_plan = Some(policy.relational_transform_plan.clone());
+    let mut executor = test_support::build_executor(&mut case, &plan, &policy)?;
+    add_cohort_views(&mut executor, cohort_key, one, one);
+    assert!(executor.flush_relational_cohorts(RelationalLane::Normal)?);
+    let candidate = executor
+        .coordinator
+        .peek_next_id()
+        .ok_or("candidate was not queued")?;
+    resume.prepare(executor.case)?;
+
+    let (prepared, _) = prepare(
+        &mut executor,
+        candidate,
+        &mut SchedulerCursor::default(),
+        &mut resume,
+    )?;
+    assert_eq!(prepared.len(), 1);
+    assert_eq!(
+        prepared.first().and_then(|cohort| cohort.reason.as_deref()),
+        Some("insufficient_independent_sessions")
+    );
+    Ok(())
+}
+
+#[test]
+fn missing_history_skips_charge() -> Result<(), Box<dyn std::error::Error>> {
+    let memory = MemoryBudget::new(64 * 1024);
+    let mut histories = RelationalReplayHistories::default();
+    let mut context = prepared_cohort(0).context;
+    context.lane = RelationalLane::Incremental;
+    context.sessions_available = 2;
+
+    let history = take_history(&mut histories, 8, 16 * 1024, true, &context, None, &memory)?;
+    assert!(history.is_none());
     assert_eq!(memory.snapshot()?.used_bytes, 0);
     Ok(())
 }
@@ -120,5 +195,6 @@ fn prepared_cohort(report_bytes: usize) -> PreparedRelationalCohort {
         locator_candidate_limit_remaining: 0,
         work_bytes_remaining: 0,
         reason: None,
+        retained_memory: None,
     }
 }

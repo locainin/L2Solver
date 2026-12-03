@@ -21,9 +21,6 @@ pub(super) struct SchedulerCursor {
     // The charge follows restored cursor data without entering its checkpoint
     #[serde(skip)]
     pub(super) checkpoint_memory: Option<Arc<l2_workbench::job::MemoryLease>>,
-    // A decoded history keeps its own charge after moving back into the executor
-    #[serde(skip)]
-    pub(super) restored_memory: Vec<l2_workbench::job::MemoryLease>,
     // The native Case remains authoritative until all inner state has been validated
     #[serde(skip)]
     pub(super) restoration_pending: bool,
@@ -304,7 +301,7 @@ fn frontier_step_cursor(
         return Ok(true);
     }
     let omission_start = executor.omissions.len();
-    let result = if let Some((cohorts, remaining, _cohort_memory)) = prepared {
+    let result = if let Some((cohorts, remaining)) = prepared {
         cursor.begun_relational = None;
         cursor.active_relational = None;
         executor.publish_prepared_relational(candidate_id, &cohorts, remaining)

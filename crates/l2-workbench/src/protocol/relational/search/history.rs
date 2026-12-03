@@ -90,6 +90,15 @@ impl RelationalReplayHistory {
         self.entries.capacity() * mem::size_of::<Entry>() + self.marker_bytes
     }
 
+    /// Compute retained storage from checkpoint dimensions before typed decoding allocates it
+    #[doc(hidden)]
+    #[must_use]
+    pub fn checkpoint_storage_bytes(entry_capacity: usize, marker_bytes: usize) -> Option<usize> {
+        entry_capacity
+            .checked_mul(mem::size_of::<Entry>())
+            .and_then(|bytes| bytes.checked_add(marker_bytes))
+    }
+
     /// Maximum heap storage allowed for this history's exact rule identities
     #[must_use]
     pub const fn maximum_bytes(&self) -> usize {

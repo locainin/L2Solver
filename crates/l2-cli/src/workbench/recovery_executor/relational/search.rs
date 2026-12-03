@@ -34,6 +34,7 @@ pub(super) struct CohortSearchResult {
     candidate_remaining: usize,
     locator_remaining: usize,
     used_work: usize,
+    scanned_input_bytes: usize,
     reason: Option<&'static str>,
     outputs: Vec<super::AppliedOutput>,
     decoded_frames: Vec<DecodedFrameOutput>,
@@ -43,6 +44,13 @@ pub(super) struct CohortSearchResult {
     producer_memory: Option<l2_workbench::job::MemoryLease>,
     published_rules: Vec<RelationalTransformRule>,
     history_used: bool,
+}
+
+pub(super) struct CohortPreparation<'case> {
+    pub(super) samples: Vec<RelationalRecordSample<'case>>,
+    pub(super) plan: l2_workbench::protocol::RelationalTransformPlan,
+    pub(super) work_budget: usize,
+    pub(super) preflight: Option<CohortSearchResult>,
 }
 
 #[derive(Clone, Copy)]
@@ -82,18 +90,13 @@ pub(super) fn prepare_contexts(
         if let Some(job) = job {
             job.check_cancelled()?;
         }
-        let history = if executor.policy.relational_incremental_plan.is_some()
-            && executor
-                .relational_samples
-                .incremental_metadata_stop
-                .is_none()
-        {
-            let limits = executor.policy.relational_transform_plan.limits;
-            histories.for_context(&context, limits.max_cohorts, limits.max_total_bytes)
-        } else {
-            None
-        };
-        let cohort = prepare_cohort(executor, context, base_plan, work_remaining, history)?;
+        let cohort = prepare_cohort(
+            executor,
+            context,
+            base_plan,
+            work_remaining,
+            Some(histories),
+        )?;
         prepared
             .try_reserve(1)
             .map_err(|source| operational("relational report allocation failed", source))?;
@@ -307,38 +310,94 @@ pub(super) fn prepare_cohort(
     context: RelationalDiscoveryContext,
     base_plan: &l2_workbench::protocol::RelationalTransformPlan,
     work_remaining: &mut usize,
-    history: Option<&mut RelationalReplayHistory>,
+    histories: Option<&mut RelationalReplayHistories>,
 ) -> Result<PreparedRelationalCohort, RecoveryExecutionError> {
-    let samples = samples_for_context(executor.case, &context)?;
-    let (search_plan, cohort_work_budget, sample_bytes) =
-        configure_cohort(&context, &samples, base_plan, *work_remaining)?;
+    let mut preparation =
+        prepare_cohort_inputs(executor.case, &context, base_plan, *work_remaining)?;
     let job = executor.job.as_ref().map(|progress| &progress.job);
-    let result = if context.sessions_available < 2 {
-        preflight_result(
-            insufficient_sessions_report(&context, &search_plan),
-            search_plan.limits.max_candidates,
-            search_plan.limits.max_locator_candidates.saturating_mul(2),
-            "insufficient_independent_sessions",
-        )
-    } else if sample_bytes >= *work_remaining {
-        preflight_result(
-            budget_report(&context, &search_plan, "coordinator_work_limit"),
-            search_plan.limits.max_candidates,
-            search_plan.limits.max_locator_candidates.saturating_mul(2),
-            "coordinator_work_limit",
-        )
+    let result = if let Some(result) = preparation.preflight.take() {
+        result
     } else {
+        let history = if let Some(histories) = histories
+            && executor.policy.relational_incremental_plan.is_some()
+            && executor
+                .relational_samples
+                .incremental_metadata_stop
+                .is_none()
+            && histories.can_record_context(&context)
+        {
+            let limits = executor.policy.relational_transform_plan.limits;
+            if let Some(memory) = &executor.memory
+                && !histories
+                    .admit_capacity(memory, limits.max_total_bytes)
+                    .map_err(|source| {
+                        operational("relational history capacity admission failed", source)
+                    })?
+            {
+                return Err(RecoveryError::InvalidCheckpoint.into());
+            }
+            histories.for_context(&context, limits.max_cohorts, limits.max_total_bytes)
+        } else {
+            None
+        };
         evaluate_cohort(
             executor,
             &context,
-            &samples,
-            &search_plan,
-            cohort_work_budget,
+            &preparation.samples,
+            &preparation.plan,
+            preparation.work_budget,
             job,
             history,
         )?
     };
-    finish_cohort(context, result, sample_bytes, work_remaining)
+    finish_cohort(context, result, work_remaining)
+}
+
+pub(super) fn prepare_cohort_inputs<'case>(
+    case: &'case l2_workbench::evidence::Case,
+    context: &RelationalDiscoveryContext,
+    base_plan: &l2_workbench::protocol::RelationalTransformPlan,
+    work_remaining: usize,
+) -> Result<CohortPreparation<'case>, RecoveryExecutionError> {
+    let samples = samples_for_context(case, context)?;
+    let (plan, work_budget, sample_bytes) =
+        configure_cohort(context, &samples, base_plan, work_remaining)?;
+    let preflight =
+        preflight_report(context, &plan, sample_bytes, work_remaining).map(|(report, reason)| {
+            preflight_result(
+                report,
+                plan.limits.max_candidates,
+                plan.limits.max_locator_candidates.saturating_mul(2),
+                reason,
+            )
+        });
+    Ok(CohortPreparation {
+        samples,
+        plan,
+        work_budget,
+        preflight,
+    })
+}
+
+pub(super) fn preflight_report(
+    context: &RelationalDiscoveryContext,
+    plan: &l2_workbench::protocol::RelationalTransformPlan,
+    sample_bytes: usize,
+    work_remaining: usize,
+) -> Option<(Value, &'static str)> {
+    if context.sessions_available < 2 {
+        Some((
+            insufficient_sessions_report(context, plan),
+            "insufficient_independent_sessions",
+        ))
+    } else if sample_bytes >= work_remaining || plan.limits.max_work_bytes == 0 {
+        Some((
+            budget_report(context, plan, "coordinator_work_limit"),
+            "coordinator_work_limit",
+        ))
+    } else {
+        None
+    }
 }
 
 pub(super) fn configure_cohort(
@@ -354,11 +413,7 @@ pub(super) fn configure_cohort(
     ),
     RecoveryExecutionError,
 > {
-    let sample_bytes = samples.iter().try_fold(0_usize, |total, sample| {
-        total.checked_add(sample.bytes.len())
-    });
-    let sample_bytes =
-        sample_bytes.ok_or_else(|| invalid_policy("relational input byte count overflowed"))?;
+    let sample_bytes = sample_bytes(samples)?;
     let mut search_plan = base_plan.clone();
     if context.key.framing_rule_json == super::RAW_RUN_FRAMING_RULE {
         // Raw runs may place a stable payload marker after the seed prefix
@@ -378,18 +433,12 @@ pub(super) fn configure_cohort(
 pub(super) fn finish_cohort(
     context: RelationalDiscoveryContext,
     result: CohortSearchResult,
-    sample_bytes: usize,
     work_remaining: &mut usize,
 ) -> Result<PreparedRelationalCohort, RecoveryExecutionError> {
     let report_bytes = serde_json::to_vec(&result.report_value)
         .map_err(|source| operational("relational report serialization failed", source))?;
-    // A denied cohort only inspects lengths; it never starts its input scan
-    let admitted_input_bytes = if sample_bytes >= *work_remaining {
-        0
-    } else {
-        sample_bytes
-    };
-    let spent = admitted_input_bytes
+    let spent = result
+        .scanned_input_bytes
         .checked_add(result.used_work)
         .ok_or_else(|| invalid_policy("relational work total overflowed"))?;
     if spent > *work_remaining {
@@ -413,6 +462,7 @@ pub(super) fn finish_cohort(
         locator_candidate_limit_remaining: result.locator_remaining,
         work_bytes_remaining: *work_remaining,
         reason: result.reason.map(std::borrow::Cow::Borrowed),
+        retained_memory: None,
     })
 }
 
@@ -429,6 +479,7 @@ const fn preflight_result(
         candidate_remaining,
         locator_remaining,
         used_work: 0,
+        scanned_input_bytes: 0,
         reason: Some(reason),
         outputs: Vec::new(),
         decoded_frames: Vec::new(),
@@ -542,7 +593,7 @@ pub(super) fn finish_evaluation(
         job,
     )?
     .apply(&report, evaluations, gate)?;
-    let (producer_rules, producer_memory) =
+    let producers =
         collect_producer_rules(&report.candidates, &applications, gate.structural_admission)?;
     let published_rules = if history_complete.is_some() {
         fully_published_rules(&report, &applications.outputs)?
@@ -570,6 +621,7 @@ pub(super) fn finish_evaluation(
             history_complete,
         );
     }
+    let scanned_input_bytes = sample_bytes(samples)?;
     Ok(CohortSearchResult {
         report_value,
         report_details_complete: true,
@@ -577,16 +629,26 @@ pub(super) fn finish_evaluation(
         candidate_remaining: report.candidate_limit_remaining,
         locator_remaining: report.locator_candidate_limit_remaining,
         used_work: applications.used_work,
+        scanned_input_bytes,
         reason: applications.reason,
         outputs: applications.outputs,
         decoded_frames: applications.decoded_frames,
         accepted_schemas: applications.accepted_schemas,
         structural_evidence: applications.structural_evidence,
-        producer_rules,
-        producer_memory,
+        producer_rules: producers.0,
+        producer_memory: producers.1,
         published_rules,
         history_used: history_complete.is_some(),
     })
+}
+
+fn sample_bytes(samples: &[RelationalRecordSample<'_>]) -> Result<usize, RecoveryExecutionError> {
+    samples
+        .iter()
+        .try_fold(0_usize, |total, sample| {
+            total.checked_add(sample.bytes.len())
+        })
+        .ok_or_else(|| invalid_policy("relational input byte count overflowed"))
 }
 
 pub(super) fn add_history_search_fields(

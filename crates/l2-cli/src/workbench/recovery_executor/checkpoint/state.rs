@@ -7,7 +7,7 @@ use super::super::{
     TransformDiscoveryState, derived_discovery, discovery, framing_discovery, record_discovery,
     scheduler,
 };
-use l2_workbench::job::MemoryBudget;
+use l2_workbench::job::{MemoryBudget, MemoryLease};
 use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, HashSet, VecDeque};
 
@@ -112,6 +112,15 @@ impl<'a> StateRef<'a> {
 }
 
 impl State {
+    pub(super) fn retain_history_memory(
+        &mut self,
+        memory: Option<MemoryLease>,
+        maximum_bytes: usize,
+    ) -> Result<(), RecoveryError> {
+        self.relational_samples
+            .retain_history_memory(memory, maximum_bytes)
+    }
+
     pub(super) fn restore<'a>(
         self,
         case: &'a mut Case,

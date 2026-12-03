@@ -1,6 +1,8 @@
 //! Check saved report fields that can be derived from the current cohort
 
-use super::super::super::{MAX_RETAINED_RELATIONAL_APPLICATIONS, PreparedRelationalCohort, report};
+use super::super::super::{
+    MAX_RETAINED_RELATIONAL_APPLICATIONS, PreparedRelationalCohort, report, search,
+};
 use crate::workbench::recovery_executor::RecoveryExecutionError;
 use l2_workbench::{
     protocol::{RelationalTransformPlan, RelationalTransformReport},
@@ -15,26 +17,9 @@ pub(super) fn preflight(
     sample_bytes: usize,
     before: usize,
 ) -> Result<bool, RecoveryExecutionError> {
-    let expected = if cohort.context.sessions_available < 2 {
-        Some((
-            report::insufficient_sessions_report(&cohort.context, plan),
-            "insufficient_independent_sessions",
-        ))
-    } else if sample_bytes >= before {
-        Some((
-            report::budget_report(&cohort.context, plan, "coordinator_work_limit"),
-            "coordinator_work_limit",
-        ))
-    } else {
-        None
-    };
+    let expected = search::preflight_report(&cohort.context, plan, sample_bytes, before);
     let Some((expected, reason)) = expected else {
         return Ok(false);
-    };
-    let spent = if sample_bytes >= before {
-        0
-    } else {
-        sample_bytes
     };
     if report_value != &expected
         || cohort.reason.as_deref() != Some(reason)
@@ -43,7 +28,7 @@ pub(super) fn preflight(
         || cohort.candidate_limit_remaining != plan.limits.max_candidates
         || cohort.locator_candidate_limit_remaining
             != plan.limits.max_locator_candidates.saturating_mul(2)
-        || before.checked_sub(spent) != Some(cohort.work_bytes_remaining)
+        || before != cohort.work_bytes_remaining
         || !cohort.outputs.is_empty()
         || !cohort.decoded_frames.is_empty()
         || !cohort.accepted_schemas.is_empty()
