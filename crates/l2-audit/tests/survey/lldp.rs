@@ -1,5 +1,5 @@
 use super::common::{LLDP_PCAP, captured, ethernet_frame};
-use l2_audit::{Policy, Survey, Verdict};
+use l2_audit::{Policy, ResourceLimit, Survey, Verdict};
 
 #[test]
 fn tlv_limit_preserves_evidence() -> Result<(), Box<dyn std::error::Error>> {
@@ -29,6 +29,11 @@ fn tlv_limit_preserves_evidence() -> Result<(), Box<dyn std::error::Error>> {
         assert!(report.quality.incomplete);
         assert!(!report.quality.clean());
         assert!(!report.collection_complete());
+        assert!(
+            report
+                .resource_limits
+                .is_reached(ResourceLimit::LldpTlvs)
+        );
         assert_eq!(interface.macs, ["02:00:00:00:00:01"]);
         assert_eq!(interface.vlans.first().ok_or("VLAN")?.tags, [(0x8100, 20)]);
         assert!(interface.neighbors.is_empty());
@@ -62,6 +67,38 @@ fn tlv_limit_preserves_evidence() -> Result<(), Box<dyn std::error::Error>> {
             .ok_or("interface")?
             .neighbors
             .is_empty()
+    );
+    Ok(())
+}
+
+#[test]
+fn tlv_limit_keeps_first_reference() -> Result<(), Box<dyn std::error::Error>> {
+    let valid = super::lldp_limit::frame(125, &[0, 0]);
+    let limited = super::lldp_limit::frame(125, &[0x54, 0, 0, 0]);
+    let mut survey = Survey::new();
+    survey.observe(&captured(valid)?)?;
+    survey.observe(&captured(limited.clone())?)?;
+    survey.observe(&captured(limited)?)?;
+
+    let report = survey.finish(&Policy::default())?;
+    assert!(
+        report
+            .resource_limits
+            .is_reached(ResourceLimit::LldpTlvs)
+    );
+    assert_eq!(
+        report
+            .evidence_refs
+            .iter()
+            .map(|evidence| evidence.sequence)
+            .collect::<Vec<_>>(),
+        [1, 2]
+    );
+    let json = serde_json::to_value(&report)?;
+    assert_eq!(
+        json.pointer("/resource_limits/reached/0")
+            .and_then(serde_json::Value::as_str),
+        Some("lldp_tlvs")
     );
     Ok(())
 }

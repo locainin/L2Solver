@@ -201,6 +201,7 @@ pub enum ResourceLimit {
     Neighbors,
     ProtocolIdentities,
     StpTransitions,
+    LldpTlvs,
     ForensicRecords,
     DnsMessages,
     Findings,
@@ -241,6 +242,7 @@ impl ResourceLimitStatus {
                     | ResourceLimit::Neighbors
                     | ResourceLimit::ProtocolIdentities
                     | ResourceLimit::StpTransitions
+                    | ResourceLimit::LldpTlvs
                     | ResourceLimit::ForensicRecords
                     | ResourceLimit::DnsMessages
                     | ResourceLimit::Findings
