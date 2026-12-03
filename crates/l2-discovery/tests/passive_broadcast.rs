@@ -285,7 +285,7 @@ mod mdns {
     }
 
     #[test]
-    fn udp_boundaries_ip_version_safely() {
+    fn udp_boundaries_reject_ip_version() {
         let complete = ipv4_udp(5353, 5353, &[], None, None);
         let mut truncated = complete;
         truncated.truncate(truncated.len().saturating_sub(1));
@@ -325,7 +325,12 @@ mod mdns {
             FingerprintStatus::Malformed,
         );
 
-        let mut unsupported_version = ipv4_packet(17, &[], Some(20));
+        let mut unsupported_version = ipv4_udp(5353, 5353, &[], None, None);
+        assert_status(
+            &ethernet(0x0800, &unsupported_version),
+            Protocol::Mdns,
+            FingerprintStatus::Observed,
+        );
         if let Some(first) = unsupported_version.first_mut() {
             *first = 0x65;
         }
