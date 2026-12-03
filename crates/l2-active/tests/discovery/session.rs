@@ -76,29 +76,72 @@ fn records_shutdown_and_all_three_lldp_multicast_scopes() -> Result<(), Box<dyn 
 }
 
 #[test]
-fn retains_malformed_recognized_frames_as_evidence() -> Result<(), Box<dyn Error>> {
+fn retains_malformed_evidence() -> Result<(), Box<dyn Error>> {
     let mut invalid_cdp = CDP.to_vec();
     *invalid_cdp.last_mut().ok_or("missing final byte")? ^= 1;
+    let mut invalid_length = CDP.to_vec();
+    *invalid_length.get_mut(13).ok_or("missing CDP length")? += 1;
+    let mut other_destination = invalid_length.clone();
+    *other_destination.first_mut().ok_or("missing destination")? = 2;
+    let mut other_snap = invalid_length.clone();
+    *other_snap.get_mut(14).ok_or("missing SNAP header")? ^= 1;
     let mut invalid_lldp = lldp(120, 14)?;
     invalid_lldp.pop();
     let mut link = Link::new(
-        vec![event(invalid_cdp.clone())?, event(invalid_lldp.clone())?],
+        vec![
+            event(invalid_cdp.clone())?,
+            event(invalid_length.clone())?,
+            event(other_destination)?,
+            event(other_snap)?,
+            event(invalid_lldp.clone())?,
+            event(CDP.to_vec())?,
+        ],
         Some(0),
     )?;
     let report =
         DiscoveryMonitor::new(limits(10, 4096)?).run(&mut link, &AtomicBool::new(false))?;
     assert_eq!(report.status(), DiscoveryStatus::Malformed);
-    assert_eq!(report.observations().len(), 2);
-    for (item, bytes) in report
-        .observations()
-        .iter()
-        .zip([invalid_cdp, invalid_lldp])
+    assert_eq!(report.observations().len(), 4);
+    assert_eq!(report.unmatched_packets(), 2);
+    for (item, bytes) in
+        report
+            .observations()
+            .iter()
+            .zip([invalid_cdp, invalid_length, invalid_lldp])
     {
         assert_eq!(item.disposition(), DiscoveryDisposition::Malformed);
         assert_eq!(item.identity(), None);
         assert_eq!(item.hold_seconds(), None);
         assert_eq!(item.frame().bytes(), bytes);
     }
+    let valid = report
+        .observations()
+        .last()
+        .ok_or("missing valid CDP observation")?;
+    assert_eq!(valid.disposition(), DiscoveryDisposition::Advertisement);
+    assert_eq!(valid.frame().bytes(), CDP);
+    Ok(())
+}
+
+#[test]
+fn reports_unsupported_cdp_version() -> Result<(), Box<dyn Error>> {
+    // The payload is the independently checked CDPv3 codec fixture
+    let wire = [
+        1, 0, 0x0c, 0xcc, 0xcc, 0xcc, 2, 0, 0, 0, 0, 1, 0, 0x17, 0xaa, 0xaa, 3, 0, 0, 0x0c, 0x20,
+        0, 3, 0x78, 0x98, 0x92, 0, 1, 0, 6, b'd', b'e', 0, 3, 0, 5, 0x81,
+    ];
+    let mut link = Link::new(vec![event(wire.to_vec())?], Some(0))?;
+    let report =
+        DiscoveryMonitor::new(limits(10, 4096)?).run(&mut link, &AtomicBool::new(false))?;
+    assert_eq!(report.status(), DiscoveryStatus::Inconclusive);
+    let observation = report
+        .observations()
+        .first()
+        .ok_or("missing unsupported CDP observation")?;
+    assert_eq!(observation.protocol(), DiscoveryProtocol::Cdp);
+    assert_eq!(observation.disposition(), DiscoveryDisposition::Unsupported);
+    assert_eq!(observation.unsupported_version(), Some(3));
+    assert_eq!(observation.frame().bytes(), wire);
     Ok(())
 }
 

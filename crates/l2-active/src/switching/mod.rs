@@ -3,4 +3,3 @@
 pub mod dtp;
 mod session;
 pub mod vtp;
-mod wire;

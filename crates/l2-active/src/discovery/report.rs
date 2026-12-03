@@ -23,6 +23,8 @@ pub enum DiscoveryDisposition {
     Withdrawal,
     /// A recognizable frame violated the supported semantic or framing rules
     Malformed,
+    /// A recognizable frame uses a protocol version outside this decoder's scope
+    Unsupported,
     /// The frame exceeded a local parser budget, so its validity is unknown
     LimitExceeded,
 }
@@ -89,6 +91,7 @@ impl DiscoveryObservation {
     pub const fn disposition(&self) -> DiscoveryDisposition {
         match &self.content {
             Content::Malformed => DiscoveryDisposition::Malformed,
+            Content::UnsupportedVersion(_) => DiscoveryDisposition::Unsupported,
             Content::LimitExceeded => DiscoveryDisposition::LimitExceeded,
             Content::Valid(fields) if fields.hold_seconds == 0 => DiscoveryDisposition::Withdrawal,
             Content::Valid(_) => DiscoveryDisposition::Advertisement,
@@ -99,7 +102,15 @@ impl DiscoveryObservation {
     pub const fn hold_seconds(&self) -> Option<u16> {
         match &self.content {
             Content::Valid(fields) => Some(fields.hold_seconds),
-            Content::Malformed | Content::LimitExceeded => None,
+            Content::UnsupportedVersion(_) | Content::Malformed | Content::LimitExceeded => None,
+        }
+    }
+    /// Return an unsupported CDP version when the envelope remained recognizable
+    #[must_use]
+    pub const fn unsupported_version(&self) -> Option<u8> {
+        match self.content {
+            Content::UnsupportedVersion(version) => Some(version),
+            Content::Valid(_) | Content::Malformed | Content::LimitExceeded => None,
         }
     }
     /// Return raw CDP capabilities only for exactly one four-byte TLV
@@ -107,7 +118,7 @@ impl DiscoveryObservation {
     pub const fn capabilities_raw(&self) -> Option<u32> {
         match &self.content {
             Content::Valid(fields) => fields.capabilities_raw,
-            Content::Malformed | Content::LimitExceeded => None,
+            Content::UnsupportedVersion(_) | Content::Malformed | Content::LimitExceeded => None,
         }
     }
     /// Borrow identity bytes from the retained evidence frame
@@ -137,7 +148,7 @@ pub enum DiscoveryStatus {
     Observed,
     /// At least one recognizable discovery frame was malformed
     Malformed,
-    /// No recognizable frame was retained
+    /// No valid or malformed conclusion was established
     Inconclusive,
 }
 

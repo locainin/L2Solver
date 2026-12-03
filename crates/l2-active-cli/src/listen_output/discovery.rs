@@ -22,6 +22,8 @@ struct Observation {
     source_mac: String,
     destination_mac: String,
     disposition: &'static str,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    unsupported_version: Option<u8>,
     advertised_hold_seconds: Option<u16>,
     #[serde(skip_serializing_if = "Option::is_none")]
     capabilities_raw: Option<u32>,
@@ -62,8 +64,10 @@ pub fn write(
                 DiscoveryDisposition::Advertisement => "advertisement",
                 DiscoveryDisposition::Withdrawal => "withdrawal",
                 DiscoveryDisposition::Malformed => "malformed",
+                DiscoveryDisposition::Unsupported => "unsupported",
                 DiscoveryDisposition::LimitExceeded => "parser_limit",
             },
+            unsupported_version: item.unsupported_version(),
             advertised_hold_seconds: item.hold_seconds(),
             capabilities_raw: item.capabilities_raw(),
             device_hex: identity
