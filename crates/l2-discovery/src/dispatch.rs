@@ -20,7 +20,7 @@ pub fn fingerprint(frame: &EthernetFrame<'_>) -> Option<Fingerprint> {
         FrameField::EtherType(ETHERTYPE_IPV4) => ipv4::fingerprint(frame.payload),
         FrameField::EtherType(ETHERTYPE_IPV6) => ipv6::fingerprint(frame.payload),
         // Cisco control protocols use 802.2 LLC/SNAP inside a length frame
-        FrameField::Length(_) => snap::fingerprint(frame.payload),
+        FrameField::Length(declared) => snap::fingerprint(frame.payload, declared),
         // LLDP and STP are parsed by l2-codecs and deliberately stay there
         FrameField::EtherType(_) => None,
     }

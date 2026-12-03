@@ -1,6 +1,8 @@
 #[path = "../../../tests/fixtures/captures.rs"]
 pub mod captures;
 
+#[path = "survey/cdp.rs"]
+mod cdp;
 #[path = "survey/common.rs"]
 mod common;
 #[path = "survey/errors.rs"]

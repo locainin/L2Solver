@@ -9,6 +9,7 @@
 
 mod arp;
 mod bytes;
+mod cdp;
 mod dhcp;
 mod dispatch;
 pub mod dns;

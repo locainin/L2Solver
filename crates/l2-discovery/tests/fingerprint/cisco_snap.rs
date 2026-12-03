@@ -11,7 +11,6 @@ pub fn snap(pid: u16, body: &[u8]) -> Vec<u8> {
 #[test]
 fn recognizes_cisco_snap_protocols() {
     for (pid, protocol) in [
-        (0x2000, Protocol::Cdp),
         (0x2004, Protocol::Dtp),
         (0x2003, Protocol::Vtp),
         (0x0104, Protocol::Pagp),
