@@ -40,8 +40,9 @@ sudo install -m 0644 -- "$scratch_dir/source.list" /etc/apt/sources.list.d/wires
 
 # Keep packet capture privileges disabled and install one matching release set
 printf '%s\n' 'wireshark-common wireshark-common/install-setuid boolean false' | sudo debconf-set-selections
-sudo apt-get update
-sudo env DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends \
+sudo apt-get -o Acquire::Retries=5 update
+sudo env DEBIAN_FRONTEND=noninteractive apt-get -o Acquire::Retries=5 install \
+  -y --no-install-recommends \
   "tshark=$version" "wireshark-common=$version" "libwireshark19=$version" \
   "libwiretap16=$version" "libwsutil17=$version" "libwireshark-data=$version"
 
