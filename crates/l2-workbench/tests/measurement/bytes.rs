@@ -10,25 +10,31 @@ use std::error::Error;
 )]
 fn byte_values() -> Result<(), Box<dyn Error>> {
     for byte in u8::MIN..=u8::MAX {
-        let profile = measure_bytes(&[std::slice::from_ref(&byte)])?;
-        let expected = ByteProfile {
-            sample_count: 1,
-            sample_lengths: vec![1],
-            total_bytes: 1,
-            byte_counts: (u8::MIN..=u8::MAX)
-                .map(|value| u64::from(value == byte))
-                .collect(),
-            bit_ones: [1_u8, 2, 4, 8, 16, 32, 64, 128].map(|mask| u64::from(byte & mask != 0)),
-            ascii_uppercase: u64::from((b'A'..=b'Z').contains(&byte)),
-            ascii_lowercase: u64::from((b'a'..=b'z').contains(&byte)),
-            ascii_digits: u64::from((b'0'..=b'9').contains(&byte)),
-            // Vertical tab is excluded by the byte API's ASCII whitespace definition
-            ascii_whitespace: u64::from([b'\t', b'\n', 0x0c, b'\r', b' '].contains(&byte)),
-            ascii_printable: u64::from((b' '..=b'~').contains(&byte)),
-            adjacent_equal_pairs: 0,
-            distinct_adjacent_pairs: 0,
-        };
-        assert_eq!(profile, expected, "byte {byte:#04x}");
+        for length in [1, 256] {
+            let sample = vec![byte; length];
+            let count = u64::try_from(length)?;
+            let profile = measure_bytes(&[&sample])?;
+            let expected = ByteProfile {
+                sample_count: 1,
+                sample_lengths: vec![length],
+                total_bytes: length,
+                byte_counts: (u8::MIN..=u8::MAX)
+                    .map(|value| count * u64::from(value == byte))
+                    .collect(),
+                bit_ones: [1_u8, 2, 4, 8, 16, 32, 64, 128]
+                    .map(|mask| count * u64::from(byte & mask != 0)),
+                ascii_uppercase: count * u64::from((b'A'..=b'Z').contains(&byte)),
+                ascii_lowercase: count * u64::from((b'a'..=b'z').contains(&byte)),
+                ascii_digits: count * u64::from((b'0'..=b'9').contains(&byte)),
+                // Vertical tab is excluded by the byte API's ASCII whitespace definition
+                ascii_whitespace: count
+                    * u64::from([b'\t', b'\n', 0x0c, b'\r', b' '].contains(&byte)),
+                ascii_printable: count * u64::from((b' '..=b'~').contains(&byte)),
+                adjacent_equal_pairs: count - 1,
+                distinct_adjacent_pairs: u64::from(length > 1),
+            };
+            assert_eq!(profile, expected, "byte {byte:#04x}, length {length}");
+        }
     }
     Ok(())
 }
@@ -37,7 +43,8 @@ fn byte_values() -> Result<(), Box<dyn Error>> {
 fn weighted_byte_totals() -> Result<(), Box<dyn Error>> {
     let all_bytes: Vec<u8> = (u8::MIN..=u8::MAX).collect();
     let extras = [0, 1, 1, 128, b'A', b'A', b'z', b'0', b'\t', 0x0b, b' '];
-    let samples: [&[u8]; 3] = [&all_bytes, b"", &extras];
+    let mut samples = vec![&[][..]; 256];
+    samples.extend([all_bytes.as_slice(), b"", extras.as_slice()]);
     let counts = (u8::MIN..=u8::MAX)
         .map(|byte| {
             1 + extras
@@ -50,8 +57,8 @@ fn weighted_byte_totals() -> Result<(), Box<dyn Error>> {
     assert_eq!(
         measure_bytes(&samples)?,
         ByteProfile {
-            sample_count: 3,
-            sample_lengths: vec![256, 0, 11],
+            sample_count: 259,
+            sample_lengths: [vec![0; 256], vec![256, 0, 11]].concat(),
             total_bytes: 267,
             byte_counts: counts,
             bit_ones: [134, 130, 128, 131, 130, 131, 131, 129],
@@ -114,6 +121,29 @@ fn empty_and_boundary_samples() -> Result<(), Box<dyn Error>> {
             distinct_adjacent_pairs: 2,
         }
     );
+    Ok(())
+}
+
+#[test]
+fn pair_thresholds() -> Result<(), Box<dyn Error>> {
+    for length in [15_u8, 16, 63, 64, 255] {
+        let sample: Vec<u8> = (u8::MIN..length).collect();
+        let profile = measure_bytes(&[&sample])?;
+        assert_eq!(profile.total_bytes, usize::from(length));
+        assert_eq!(profile.adjacent_equal_pairs, 0);
+        assert_eq!(profile.distinct_adjacent_pairs, u64::from(length - 1));
+    }
+
+    let sample: Vec<u8> = (u8::MIN..=u8::MAX).collect();
+    let profile = measure_bytes(&[&sample])?;
+    assert_eq!(profile.total_bytes, 256);
+    assert_eq!(profile.adjacent_equal_pairs, 0);
+    assert_eq!(profile.distinct_adjacent_pairs, 255);
+
+    let repeated: Vec<_> = [0_u8, 1].into_iter().cycle().take(255).collect();
+    let profile = measure_bytes(&[&repeated])?;
+    assert_eq!(profile.adjacent_equal_pairs, 0);
+    assert_eq!(profile.distinct_adjacent_pairs, 2);
     Ok(())
 }
 

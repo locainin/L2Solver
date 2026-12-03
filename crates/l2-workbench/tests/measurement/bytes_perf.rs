@@ -21,14 +21,28 @@ fn byte_profile_perf() -> Result<(), Box<dyn Error>> {
 
     let storage = match case.as_str() {
         "small" => vec![b"Aa0 \t".to_vec(), b"A\x0b~".to_vec(), vec![]],
+        "small_limit" => vec![(u8::MIN..15).collect()],
+        "medium_start" => vec![(u8::MIN..16).collect()],
+        "medium" => vec![(u8::MIN..64).collect()],
+        "pre_histogram" => vec![(u8::MIN..u8::MAX).collect()],
         "carrier" => carrier_samples(),
+        "carrier_late" => {
+            let mut samples = vec![Vec::new(); 256];
+            samples.extend(carrier_samples().into_iter().take(MAX_SAMPLES - 256));
+            samples
+        }
         _ => return Err(format!("unknown byte benchmark case: {case}").into()),
     };
     let samples: Vec<&[u8]> = storage.iter().map(Vec::as_slice).collect();
     let expected = reference_profile(&samples)?;
-    if case == "carrier" {
+    if matches!(case.as_str(), "carrier" | "carrier_late") {
         assert_eq!(samples.len(), MAX_SAMPLES);
-        assert_eq!(expected.total_bytes, MAX_SAMPLES * 1_382);
+        let expected_bytes = if case == "carrier" {
+            MAX_SAMPLES * 1_382
+        } else {
+            (MAX_SAMPLES - 256) * 1_382
+        };
+        assert_eq!(expected.total_bytes, expected_bytes);
     }
     assert_eq!(measure_bytes(&samples)?, expected);
 
