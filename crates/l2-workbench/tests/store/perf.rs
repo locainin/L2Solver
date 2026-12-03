@@ -326,18 +326,18 @@ fn cohort_hashes(fixture: &Fixture, maps: &[GroupPackets]) -> Result<Vec<String>
 
 #[test]
 fn cohort_contract() -> Result<(), Box<dyn Error>> {
-    let (fixture, maps) = pair_fixture(3, 18, 1)?;
-    assert_eq!(fixture.store.inventory()?.flows, 24);
+    let (fixture, maps) = pair_fixture(3, 26, 1)?;
+    assert_eq!(fixture.store.inventory()?.flows, 32);
     assert_eq!(
         validate(&fixture, &investigate(&fixture)?)?,
-        "88371a939e20d499f9f7c8a2247d41ad89a4f1d469838ef07b5a0648b2c7d659"
+        "725a941b1ffc3d7a2d87031dbf5098013f8b2db81732a005c1ee970f454c0349"
     );
     assert_eq!(
         cohort_hashes(&fixture, &maps)?,
         [
-            "b0825272e5cca15f437959002e19d64a68fe57878b713607df5801a1ddcaf2a0",
-            "1b0bfd6b688d4ca1beae115c66afd1a62c83f2269c666cf1b067083918c4ddd4",
-            "383bf10b30c7f0e7763646a9c1e14b3aaee166f962bd7c89a0d0d0ffe32ffef6",
+            "5471a4e3d6b37c78ec3ae8dc976be4fa07ff9cd71b4c947e22064ccfe609f17c",
+            "fe84f3fb4ddc4976e55273b9761532b640af9b7f2d0788f6424df540f5a3a4ac",
+            "4c13a8a3e214d18d358eb879f0a7b4a554d3abd0432a6c187fea520aa6db3e43",
         ]
     );
     let (fixture, maps) = pair_fixture(1, 0, 4)?;
