@@ -20,6 +20,7 @@ use l2_workbench::{
         RecordSchemaProposalLimits, RelationalRestoreBudget, RelationalTransformLimits,
         RelationalTransformRule, apply_relational_transform_rule,
     },
+    recovery::BudgetCheck,
     sha256,
 };
 use std::error::Error;
@@ -523,6 +524,14 @@ fn evicted_positive_schema_is_replayed_from_its_report_receipt() -> TestResult {
 fn with_prepared(
     check: impl FnOnce(&mut Executor<'_>, &mut RelationalProgress) -> TestResult,
 ) -> TestResult {
+    with_prepared_setup(2, None, check)
+}
+
+fn with_prepared_setup(
+    first_sessions: usize,
+    remaining_work: Option<usize>,
+    check: impl FnOnce(&mut Executor<'_>, &mut RelationalProgress) -> TestResult,
+) -> TestResult {
     let mut case = l2_workbench::evidence::Case::new();
     let (first_key, first_samples) = simple_cohort(&mut case, 1)?;
     let (second_key, second_samples) = simple_cohort(&mut case, 2)?;
@@ -537,7 +546,10 @@ fn with_prepared(
         .max_locator_candidates = 16;
     policy.relational_transform_plan.limits.max_work_bytes = 8_192;
     let mut executor = test_support::build_executor(&mut case, &plan, &policy)?;
-    add_cohort_views(&mut executor, first_key, &first_samples, &first_samples);
+    let first_samples = first_samples
+        .get(..first_sessions)
+        .ok_or("invalid first-session count")?;
+    add_cohort_views(&mut executor, first_key, first_samples, first_samples);
     add_cohort_views(&mut executor, second_key, &second_samples, &second_samples);
     assert!(executor.flush_relational_cohorts(RelationalLane::Normal)?);
     let candidate_id = executor
@@ -560,6 +572,17 @@ fn with_prepared(
     executor
         .relational_discoveries
         .insert(candidate_id, vec![first.clone(), second]);
+    if let Some(remaining) = remaining_work {
+        let charge = executor
+            .coordinator
+            .remaining_work_bytes()
+            .checked_sub(remaining)
+            .ok_or("requested remaining work exceeds the coordinator budget")?;
+        assert_eq!(
+            executor.coordinator.charge_case_work(charge),
+            BudgetCheck::WithinBudget
+        );
+    }
     let (_, base_plan) = executor.relational_task_plan(candidate_id)?;
     let mut remaining = executor.coordinator.remaining_work_bytes();
     let cohort = search::prepare_cohort(&executor, first, &base_plan, &mut remaining, None)?;
@@ -610,6 +633,40 @@ fn first_prepared_mut(
 fn completed_cohort_with_unchanged_work_and_report_is_accepted() -> TestResult {
     with_prepared(|executor, progress| {
         check_prepared(executor, progress, WORK_LIMIT)?;
+        Ok(())
+    })
+}
+
+#[test]
+fn preflight_checkpoint_validation() -> TestResult {
+    with_prepared_setup(1, None, |executor, progress| {
+        check_prepared(executor, progress, WORK_LIMIT)?;
+        let tampered = progress
+            .work_remaining
+            .checked_sub(1)
+            .ok_or("missing work for tamper check")?;
+        progress.work_remaining = tampered;
+        first_prepared_mut(progress)?.work_bytes_remaining = tampered;
+        assert!(check_prepared(executor, progress, WORK_LIMIT).is_err());
+        Ok(())
+    })
+}
+
+#[test]
+fn zero_work_checkpoint_validation() -> TestResult {
+    with_prepared_setup(2, Some(9), |executor, progress| {
+        assert_eq!(
+            first_prepared_mut(progress)?.reason.as_deref(),
+            Some("coordinator_work_limit")
+        );
+        check_prepared(executor, progress, WORK_LIMIT)?;
+        let tampered = progress
+            .work_remaining
+            .checked_sub(1)
+            .ok_or("missing work for tamper check")?;
+        progress.work_remaining = tampered;
+        first_prepared_mut(progress)?.work_bytes_remaining = tampered;
+        assert!(check_prepared(executor, progress, WORK_LIMIT).is_err());
         Ok(())
     })
 }

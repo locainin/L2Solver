@@ -227,9 +227,10 @@ fn validate_searched_cohort(
     let work = &mut *context.work;
     let job = executor.job.as_ref().map(|progress| &progress.job);
     // The shared partition keeps the same complete-session split as discovery
-    let (discovery, heldout, _partition_memory) =
-        prepare_relational_session_partition(samples, plan.limits, job, memory, work)
-            .map_err(cursor_error)?;
+    let partition = prepare_relational_session_partition(samples, plan.limits, job, memory, work)
+        .map_err(cursor_error)?;
+    let discovery = partition.0.as_slice();
+    let heldout = partition.1.as_slice();
     let partition_count = discovery
         .len()
         .checked_add(heldout.len())
@@ -241,7 +242,7 @@ fn validate_searched_cohort(
             .ok_or(RecoveryError::InvalidCheckpoint)?,
     )?;
     let mut canonical_bytes = 0_usize;
-    for (index, session) in discovery.iter().chain(&heldout).enumerate() {
+    for (index, session) in discovery.iter().chain(heldout).enumerate() {
         if index.is_multiple_of(256)
             && let Some(job) = job
         {
@@ -261,8 +262,8 @@ fn validate_searched_cohort(
         )
         .map_err(|error| operational("saved session report admission failed", error))?;
     let canonical = search::empty_gate_report(&RelationalTransformEvaluationContext {
-        discovery_sessions: &discovery,
-        heldout_sessions: &heldout,
+        discovery_sessions: discovery,
+        heldout_sessions: heldout,
         work_bytes_remaining: plan.limits.max_work_bytes,
     });
     charge(work, membership_work(cohort, &canonical, value)?)?;

@@ -1,13 +1,16 @@
 use super::super::policy_for_profile;
 use super::super::record_discovery_tests::build_session_relative_fixture;
 use super::search::CandidateGate;
-use super::{GateAssessment, MAX_RETAINED_RELATIONAL_APPLICATIONS, StoredSample};
+use super::{
+    GateAssessment, MAX_RETAINED_RELATIONAL_APPLICATIONS, StoredSample,
+    history::RelationalReplayHistories,
+};
 use crate::arguments::RecoveryProfile;
 use l2_workbench::{
     artifact::{ArtifactValidationFormat, ArtifactValidationPolicy},
     derivation::{CounterByteOrder, CounterWidth, SeedCounterOrder},
     evidence::Case,
-    job::{Job, Phase},
+    job::{Job, MemoryBudget, Phase},
     protocol::{
         ByteOrder, Direction, MessageContext, RelationalByteRangeLocator,
         RelationalCandidateEvaluation, RelationalCandidateEvaluationReport,
@@ -49,7 +52,7 @@ struct CandidateSearchResult {
 }
 
 #[test]
-fn bounded_history_report_scopes_completeness_before_new_rule_registration() {
+fn history_completeness_precedes_registration() {
     let mut history = l2_workbench::protocol::RelationalReplayHistory::new(0);
     let mut report = serde_json::Map::new();
     super::search::add_history_search_fields(&mut report, 0, 0, 0, Some(history.is_complete()));
@@ -70,7 +73,7 @@ fn bounded_history_report_scopes_completeness_before_new_rule_registration() {
 }
 
 #[test]
-fn deep_profile_reserves_the_same_normal_admission_before_its_wider_domain() -> TestResult {
+fn deep_profile_starts_with_normal_plan() -> TestResult {
     let fixture = build_session_relative_fixture()?;
     let normal = policy_for_profile(&fixture.case, RecoveryProfile::Normal, 64 * 1024 * 1024)?;
     let deep = policy_for_profile(&fixture.case, RecoveryProfile::Deep, 64 * 1024 * 1024)?;
@@ -101,7 +104,7 @@ fn deep_profile_reserves_the_same_normal_admission_before_its_wider_domain() -> 
 }
 
 #[test]
-fn insufficient_coordinator_work_reports_an_omission_without_charging_unread_input() -> TestResult {
+fn insufficient_work_omission() -> TestResult {
     let mut case = Case::new();
     let first = case.add_bytes_node("frame", b"first", Vec::new(), serde_json::json!({}))?;
     let second = case.add_bytes_node("frame", b"second", Vec::new(), serde_json::json!({}))?;
@@ -139,22 +142,169 @@ fn insufficient_coordinator_work_reports_an_omission_without_charging_unread_inp
         source_eligibility_omissions: 0,
         input_coverage_complete: true,
     };
-    let mut work_remaining = 1;
-    let result = super::search::prepare_cohort(
-        &executor,
-        context,
-        &policy.relational_transform_plan,
-        &mut work_remaining,
-        None,
-    )?;
-    assert_eq!(result.reason.as_deref(), Some("coordinator_work_limit"));
-    assert_eq!(work_remaining, 1);
-    assert!(result.outputs.is_empty());
+    for available in [1, 12, 13, 14] {
+        let mut work_remaining = available;
+        let result = super::search::prepare_cohort(
+            &executor,
+            context.clone(),
+            &policy.relational_transform_plan,
+            &mut work_remaining,
+            None,
+        )?;
+        assert_eq!(result.reason.as_deref(), Some("coordinator_work_limit"));
+        assert_eq!(work_remaining, available);
+        assert!(result.outputs.is_empty());
+    }
     Ok(())
 }
 
 #[test]
-fn screening_work_is_bounded_and_the_equivalent_rule_is_retained() -> TestResult {
+fn preflight_skips_history_charge() -> TestResult {
+    let mut case = Case::new();
+    let node_id = case.add_bytes_node("frame", b"sample", Vec::new(), serde_json::json!({}))?;
+    let plan = super::super::RecoveryPlan::default();
+    let mut policy = policy_for_profile(&case, RecoveryProfile::Normal, 64 * 1024 * 1024)?;
+    let maximum = 16 * 1024;
+    policy.relational_transform_plan.limits.max_total_bytes = maximum;
+    policy.relational_transform_plan.limits.max_candidates = 1;
+    policy
+        .relational_transform_plan
+        .limits
+        .max_locator_candidates = 1;
+    policy.relational_transform_plan.limits.max_work_bytes = 4096;
+    policy.relational_incremental_plan = Some(policy.relational_transform_plan.clone());
+    let memory = MemoryBudget::new(64 * 1024 * 1024);
+    let executor =
+        super::super::new_executor(&mut case, &plan, policy.clone(), true, None, Some(&memory))?;
+    let baseline = memory.snapshot()?.used_bytes;
+    let contexts = [("first", 1_u64), ("second", 2_u64)]
+        .into_iter()
+        .map(|(source, session)| super::RelationalDiscoveryContext {
+            lane: super::RelationalLane::Normal,
+            key: super::RelationalCohortKey {
+                source_id: source.to_owned(),
+                scope_json: "scope".to_owned(),
+                endpoints_json: "{}".to_owned(),
+                direction: Direction::FirstToSecond,
+                framing_rule_json: "framed".to_owned(),
+                schema_json: "{}".to_owned(),
+            },
+            sample_node_ids: vec![node_id],
+            samples: vec![StoredSample {
+                node_id,
+                context: MessageContext {
+                    source: source.to_owned(),
+                    scope: "scope".to_owned(),
+                    session,
+                    direction: Direction::FirstToSecond,
+                },
+                session_order: 0,
+                direction_node_id: node_id,
+                episode_node_id: node_id,
+                stream_offset: 0,
+            }],
+            sessions_available: 1,
+            omitted_sessions: 0,
+            omitted_samples: 0,
+            source_eligibility_omissions: 0,
+            input_coverage_complete: true,
+        })
+        .collect();
+    let mut work_remaining = executor.coordinator.remaining_work_bytes();
+    let mut histories = RelationalReplayHistories::default();
+    let prepared = super::search::prepare_contexts(
+        &executor,
+        contexts,
+        &policy.relational_transform_plan,
+        &mut work_remaining,
+        &mut histories,
+        None,
+    )?;
+
+    assert_eq!(prepared.len(), 2);
+    assert_eq!(memory.snapshot()?.used_bytes, baseline);
+    Ok(())
+}
+
+#[test]
+fn missing_history_skips_charge() -> TestResult {
+    let mut case = Case::new();
+    let first = case.add_bytes_node("frame", b"first", Vec::new(), serde_json::json!({}))?;
+    let second = case.add_bytes_node("frame", b"second", Vec::new(), serde_json::json!({}))?;
+    let plan = super::super::RecoveryPlan::default();
+    let mut policy = policy_for_profile(&case, RecoveryProfile::Normal, 64 * 1024 * 1024)?;
+    let maximum = 16 * 1024;
+    policy.relational_transform_plan.limits.max_total_bytes = maximum;
+    policy.relational_transform_plan.limits.max_candidates = 1;
+    policy
+        .relational_transform_plan
+        .limits
+        .max_locator_candidates = 1;
+    policy.relational_transform_plan.limits.max_work_bytes = 4096;
+    policy.relational_incremental_plan = Some(policy.relational_transform_plan.clone());
+    let memory = MemoryBudget::new(64 * 1024 * 1024);
+    let executor =
+        super::super::new_executor(&mut case, &plan, policy.clone(), true, None, Some(&memory))?;
+    let baseline = memory.snapshot()?.used_bytes;
+    let source = "x".repeat(maximum);
+    let samples = [(first, 1_u64), (second, 2_u64)]
+        .into_iter()
+        .map(|(node_id, session)| StoredSample {
+            node_id,
+            context: MessageContext {
+                source: source.clone(),
+                scope: "scope".to_owned(),
+                session,
+                direction: Direction::FirstToSecond,
+            },
+            session_order: session,
+            direction_node_id: node_id,
+            episode_node_id: node_id,
+            stream_offset: 0,
+        })
+        .collect::<Vec<_>>();
+    let context = super::RelationalDiscoveryContext {
+        lane: super::RelationalLane::Normal,
+        key: super::RelationalCohortKey {
+            source_id: source,
+            scope_json: "scope".to_owned(),
+            endpoints_json: "{}".to_owned(),
+            direction: Direction::FirstToSecond,
+            framing_rule_json: "framed".to_owned(),
+            schema_json: "{}".to_owned(),
+        },
+        sample_node_ids: vec![first, second],
+        samples,
+        sessions_available: 2,
+        omitted_sessions: 0,
+        omitted_samples: 0,
+        source_eligibility_omissions: 0,
+        input_coverage_complete: true,
+    };
+    let mut work_remaining = executor.coordinator.remaining_work_bytes();
+    let mut histories = RelationalReplayHistories::default();
+    let prepared = super::search::prepare_contexts(
+        &executor,
+        vec![context],
+        &policy.relational_transform_plan,
+        &mut work_remaining,
+        &mut histories,
+        None,
+    )?;
+
+    assert_eq!(prepared.len(), 1);
+    assert!(
+        !prepared
+            .first()
+            .ok_or("missing prepared cohort")?
+            .history_used
+    );
+    assert_eq!(memory.snapshot()?.used_bytes, baseline);
+    Ok(())
+}
+
+#[test]
+fn screening_budget_retains_rule() -> TestResult {
     let fixture = build_session_relative_fixture()?;
     let (owned_samples, stored_samples) = fixture_samples(&fixture.case, &fixture.episode_nodes)?;
     let samples = relational_samples(&owned_samples);

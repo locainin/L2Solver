@@ -38,7 +38,7 @@ pub(in crate::workbench::recovery_executor) fn prepare(
     candidate_id: RecoveryCandidateId,
     cursor: &mut SchedulerCursor,
     resume: &mut RecoveryResume<'_>,
-) -> Result<(Vec<PreparedRelationalCohort>, usize, Vec<MemoryLease>), RecoveryExecutionError> {
+) -> Result<(Vec<PreparedRelationalCohort>, usize), RecoveryExecutionError> {
     if cursor.active_relational.is_none() {
         cursor.active_relational = Some(RelationalProgress {
             candidate_id,
@@ -66,7 +66,6 @@ pub(in crate::workbench::recovery_executor) fn prepare(
             resume.executor_limit(),
         )?;
     }
-    let mut cohort_memory = Vec::new();
     loop {
         executor.check_cancelled()?;
         let progress = cursor
@@ -82,7 +81,7 @@ pub(in crate::workbench::recovery_executor) fn prepare(
                 .active_relational
                 .take()
                 .ok_or(RecoveryError::InvariantFailure)?;
-            return Ok((progress.prepared, progress.work_remaining, cohort_memory));
+            return Ok((progress.prepared, progress.work_remaining));
         }
         let context = contexts
             .get(progress.next_context)
@@ -90,15 +89,33 @@ pub(in crate::workbench::recovery_executor) fn prepare(
             .clone();
         let saved = progress.active.take();
         let remaining = progress.work_remaining;
-        let (mut history, history_memory) =
-            take_history(executor, &context, saved.as_ref(), &memory)?;
-        cursor.restored_memory.extend(history_memory);
+        let preparation =
+            search::prepare_cohort_inputs(executor.case, &context, &base_plan, remaining)?;
+        let mut history = if preparation.preflight.is_none() {
+            let limits = executor.policy.relational_transform_plan.limits;
+            let records_history = executor.policy.relational_incremental_plan.is_some()
+                && executor
+                    .relational_samples
+                    .incremental_metadata_stop
+                    .is_none();
+            take_history(
+                &mut executor.relational_samples.histories,
+                limits.max_cohorts,
+                limits.max_total_bytes,
+                records_history,
+                &context,
+                saved.as_ref(),
+                &memory,
+            )?
+        } else {
+            None
+        };
         // The borrowed history always returns to its slot, even on cancellation or failure
         let result = prepare_one(
             executor,
             &context,
-            &base_plan,
             remaining,
+            preparation,
             history.as_mut(),
             saved,
             cursor,
@@ -112,11 +129,7 @@ pub(in crate::workbench::recovery_executor) fn prepare(
                 .histories
                 .return_context(&context, history)?;
         }
-        let (cohort, remaining, admission) = result?;
-        cohort_memory
-            .try_reserve(1)
-            .map_err(|error| operational("relational cohort charge allocation failed", error))?;
-        cohort_memory.push(admission);
+        let (cohort, remaining) = result?;
         let progress = cursor
             .active_relational
             .as_mut()
@@ -132,46 +145,57 @@ pub(in crate::workbench::recovery_executor) fn prepare(
 }
 
 fn take_history(
-    executor: &mut Executor<'_>,
+    histories: &mut super::super::history::RelationalReplayHistories,
+    maximum_slots: usize,
+    maximum_bytes: usize,
+    records_history: bool,
     context: &RelationalDiscoveryContext,
     saved: Option<&ActiveSearch>,
     memory: &MemoryBudget,
-) -> Result<(Option<RelationalReplayHistory>, Vec<MemoryLease>), RecoveryExecutionError> {
-    let limits = executor.policy.relational_transform_plan.limits;
-    if let Some(saved) = saved {
-        if saved.history.is_empty() {
-            return Ok((None, Vec::new()));
+) -> Result<Option<RelationalReplayHistory>, RecoveryExecutionError> {
+    let saved = match saved {
+        Some(saved) if saved.history.is_empty() => return Ok(None),
+        saved => saved,
+    };
+    let uses_history = saved.is_some() || records_history;
+    if !uses_history {
+        return Ok(None);
+    }
+    if !histories.has_context(context) {
+        if saved.is_some() {
+            return Err(RecoveryError::InvalidCheckpoint.into());
         }
-        let (history, leases) = decode_history(&saved.history, limits.max_total_bytes, memory)?;
-        let history = executor
-            .relational_samples
-            .histories
-            .take_restored_context(context, limits.max_total_bytes, history)?;
-        return Ok((Some(history), leases));
+        if !histories.can_record_context(context) {
+            return Ok(None);
+        }
     }
-    if executor.policy.relational_incremental_plan.is_some()
-        && executor
-            .relational_samples
-            .incremental_metadata_stop
-            .is_none()
+    if !histories
+        .admit_capacity(memory, maximum_bytes)
+        .map_err(|error| operational("relational history capacity admission failed", error))?
     {
-        return Ok((
-            executor.relational_samples.histories.take_for_context(
-                context,
-                limits.max_cohorts,
-                limits.max_total_bytes,
-            ),
-            Vec::new(),
-        ));
+        return Err(RecoveryError::InvalidCheckpoint.into());
     }
-    Ok((None, Vec::new()))
+    if let Some(saved) = saved {
+        let history = decode_history(&saved.history, maximum_bytes, memory)?;
+        let history = histories.take_restored_context(context, maximum_bytes, history)?;
+        return Ok(Some(history));
+    }
+    if records_history {
+        let Some(history) = histories.take_for_context(context, maximum_slots, maximum_bytes)
+        else {
+            histories.release_empty_capacity();
+            return Ok(None);
+        };
+        return Ok(Some(history));
+    }
+    Ok(None)
 }
 
 fn decode_history(
     bytes: &[u8],
     maximum: usize,
     memory: &MemoryBudget,
-) -> Result<(RelationalReplayHistory, Vec<MemoryLease>), RecoveryExecutionError> {
+) -> Result<RelationalReplayHistory, RecoveryExecutionError> {
     #[derive(serde::Deserialize)]
     struct Ceiling {
         max_bytes: usize,
@@ -183,21 +207,11 @@ fn decode_history(
     if ceiling.max_bytes > maximum {
         return Err(RecoveryError::InvalidCheckpoint.into());
     }
-    // Capacity fields can allocate independently of the encoded JSON length
-    let mut capacity = memory
-        .try_reserve(
-            MemoryClass::Executor,
-            u64::try_from(ceiling.max_bytes).map_err(|_| RecoveryError::InvalidCheckpoint)?,
-        )
-        .map_err(|error| operational("relational history capacity admission failed", error))?;
     let history: RelationalReplayHistory =
         serde_json::from_slice(bytes).map_err(|_| RecoveryError::InvalidCheckpoint)?;
-    capacity
-        .try_resize(
-            u64::try_from(history.storage_bytes()).map_err(|_| RecoveryError::InvalidCheckpoint)?,
-        )
-        .map_err(|error| operational("relational history capacity admission failed", error))?;
-    Ok((history, vec![admission.into_retained(), capacity]))
+    // The collection lease already covers the decoded history and its future growth
+    drop(admission);
+    Ok(history)
 }
 
 #[expect(
@@ -208,32 +222,26 @@ fn decode_history(
 fn prepare_one(
     executor: &Executor<'_>,
     context: &RelationalDiscoveryContext,
-    base_plan: &l2_workbench::protocol::RelationalTransformPlan,
     mut remaining: usize,
+    mut preparation: search::CohortPreparation<'_>,
     history: Option<&mut RelationalReplayHistory>,
     saved: Option<ActiveSearch>,
     cursor: &mut SchedulerCursor,
     resume: &mut RecoveryResume<'_>,
     memory: &MemoryBudget,
     restore_work: &mut RelationalRestoreBudget,
-) -> Result<(PreparedRelationalCohort, usize, MemoryLease), RecoveryExecutionError> {
-    let samples = search::samples_for_context(executor.case, context)?;
-    let (plan, cohort_budget, sample_bytes) =
-        search::configure_cohort(context, &samples, base_plan, remaining)?;
-    if context.sessions_available < 2 || sample_bytes >= remaining {
+) -> Result<(PreparedRelationalCohort, usize), RecoveryExecutionError> {
+    if let Some(result) = preparation.preflight.take() {
         if saved.is_some() {
             return Err(RecoveryError::InvalidCheckpoint.into());
         }
-        let mut cohort = search::prepare_cohort(
-            executor,
-            context.clone(),
-            base_plan,
-            &mut remaining,
-            history,
-        )?;
-        let admission = admit_prepared(&mut cohort, memory)?;
-        return Ok((cohort, remaining, admission));
+        let mut cohort = search::finish_cohort(context.clone(), result, &mut remaining)?;
+        admit_prepared(&mut cohort, memory)?;
+        return Ok((cohort, remaining));
     }
+    let samples = preparation.samples;
+    let plan = preparation.plan;
+    let cohort_budget = preparation.work_budget;
     let preparation_bytes = RelationalSearchSession::preparation_memory_bytes(&samples, &plan)
         .ok_or(RecoveryError::InvalidCheckpoint)?;
     let _preparation = memory
@@ -268,18 +276,18 @@ fn prepare_one(
     let mut assessment_memory = Vec::new();
     let mut restored_memory = None;
     let mut search_cursor = if let Some(saved) = saved {
-        let (restored, lease) = session
+        let restored = session
             .restore_checkpoint(
                 &saved.cursor,
                 resume.executor_limit(),
                 memory,
                 restore_work,
                 |evaluation_context, candidate, _outputs, value, work| {
-                    let (encoded, _encoded_memory) =
+                    let encoded =
                         executor_checkpoint::encode(&value, resume.executor_limit(), Some(memory))
                             .map_err(RelationalCursorError::Assessment)?;
                     let admission =
-                        admit_json(&encoded, memory, MemoryClass::Executor).map_err(|error| {
+                        admit_json(&encoded.0, memory, MemoryClass::Executor).map_err(|error| {
                             RelationalCursorError::Assessment(operational(
                                 "relational assessment admission failed",
                                 error,
@@ -325,10 +333,10 @@ fn prepare_one(
                 },
             )
             .map_err(|error| cursor_error(error, job))?;
-        if restored.candidates_examined() != saved.candidates_examined {
+        if restored.0.candidates_examined() != saved.candidates_examined {
             return Err(RecoveryError::InvalidCheckpoint.into());
         }
-        let (discovery, heldout) = restored.session_partition();
+        let (discovery, heldout) = restored.0.session_partition();
         let report = search::empty_gate_report(&RelationalTransformEvaluationContext {
             discovery_sessions: discovery,
             heldout_sessions: heldout,
@@ -352,13 +360,13 @@ fn prepare_one(
                 job,
             },
         )?;
-        restored_memory = Some(lease);
         #[cfg(test)]
         resume.check_relational_allocation_test_failure()?;
         cursor.restoration_pending = false;
         #[cfg(test)]
-        resume.relational_restored(restored.candidates_examined(), job)?;
-        Some(restored)
+        resume.relational_restored(restored.0.candidates_examined(), job)?;
+        restored_memory = Some(restored.1);
+        Some(restored.0)
     } else {
         None
     };
@@ -389,12 +397,11 @@ fn prepare_one(
                     },
                     evaluation,
                 )?;
-                let mut cohort =
-                    search::finish_cohort(context.clone(), result, sample_bytes, &mut remaining)?;
-                let admission = admit_prepared(&mut cohort, memory)?;
+                let mut cohort = search::finish_cohort(context.clone(), result, &mut remaining)?;
+                admit_prepared(&mut cohort, memory)?;
                 drop(restored_memory);
                 drop(assessment_memory);
-                return Ok((cohort, remaining, admission));
+                return Ok((cohort, remaining));
             }
             RelationalSearchStep::Paused(next) => {
                 #[cfg(test)]
@@ -426,7 +433,7 @@ fn prepare_one(
 fn admit_prepared(
     cohort: &mut PreparedRelationalCohort,
     memory: &MemoryBudget,
-) -> Result<MemoryLease, RecoveryExecutionError> {
+) -> Result<(), RecoveryExecutionError> {
     let limit = usize::try_from(
         memory
             .snapshot()
@@ -435,15 +442,15 @@ fn admit_prepared(
     )
     .map_err(|_| RecoveryError::InvalidCheckpoint)?;
     // Charge the retained data by its actual bounded representation, not the cohort maximum
-    let (encoded, _encoded_memory) = executor_checkpoint::encode(&*cohort, limit, Some(memory))?;
-    let admission = admit_json(&encoded, memory, MemoryClass::Executor)
+    let encoded = executor_checkpoint::encode(&*cohort, limit, Some(memory))?;
+    let admission = admit_json(&encoded.0, memory, MemoryClass::Executor)
         .map_err(|error| operational("relational cohort admission failed", error))?;
-    let retained = admission.into_retained();
+    cohort.retained_memory = Some(admission.into_retained());
     cohort.producer_memory = None;
     for (_, evidence) in &mut cohort.structural_evidence {
         evidence.release_capture_admission();
     }
-    Ok(retained)
+    Ok(())
 }
 
 fn save_boundary(
@@ -456,8 +463,7 @@ fn save_boundary(
     gate: &CandidateGate<'_>,
 ) -> Result<(), RecoveryExecutionError> {
     let limit = resume.executor_limit();
-    let Some((encoded_cursor, cursor_memory)) =
-        encode_cursor(executor, resume, memory, session, search_cursor)?
+    let Some(cursor_buffer) = encode_cursor(executor, resume, memory, session, search_cursor)?
     else {
         return Ok(());
     };
@@ -481,7 +487,7 @@ fn save_boundary(
     else {
         return Ok(());
     };
-    let Some((encoded_gate, gate_memory)) = checkpoint_or_fallback(
+    let Some(gate_buffer) = checkpoint_or_fallback(
         executor_checkpoint::encode(&description, gate_limit, Some(memory)),
         executor,
         resume,
@@ -489,7 +495,7 @@ fn save_boundary(
     else {
         return Ok(());
     };
-    let (encoded_history, history_memory) = if let Some(history) = session.history() {
+    let history_buffer = if let Some(history) = session.history() {
         let Some(encoded) = checkpoint_or_fallback(
             executor_checkpoint::encode(history, limit, Some(memory)),
             executor,
@@ -502,17 +508,21 @@ fn save_boundary(
     } else {
         (Vec::new(), None)
     };
-    let mut leases = vec![cursor_memory];
-    leases.extend(gate_memory);
-    leases.extend(history_memory);
-    cursor
+    let active = cursor
         .active_relational
         .as_mut()
-        .ok_or(RecoveryError::InvariantFailure)?
-        .active = Some(ActiveSearch {
-        cursor: encoded_cursor,
-        gate: encoded_gate,
-        history: encoded_history,
+        .ok_or(RecoveryError::InvariantFailure)?;
+    let mut leases = Vec::new();
+    leases
+        .try_reserve_exact(3)
+        .map_err(|error| operational("relational checkpoint charge allocation failed", error))?;
+    leases.push(cursor_buffer.1);
+    leases.extend(gate_buffer.1);
+    leases.extend(history_buffer.1);
+    active.active = Some(ActiveSearch {
+        cursor: cursor_buffer.0,
+        gate: gate_buffer.0,
+        history: history_buffer.0,
         candidates_examined: search_cursor.candidates_examined(),
         _memory: leases,
     });

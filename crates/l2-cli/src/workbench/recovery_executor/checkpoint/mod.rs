@@ -2,6 +2,7 @@
 
 mod buffer;
 pub(in crate::workbench::recovery_executor) mod collections;
+mod history_preflight;
 mod memory;
 mod state;
 mod validate;
@@ -199,9 +200,18 @@ pub(super) fn read<'a>(
         return Err(RecoveryError::InvalidCheckpoint.into());
     }
     let metadata_admission = memory::admit(bytes, memory)?;
+    let history_memory = memory::admit_histories(
+        bytes,
+        memory,
+        expected.relational_transform_plan.limits.max_total_bytes,
+    )?;
     // The decoded value is dropped before its earlier admission on every error path
     let mut saved: Saved<'_> =
         serde_json::from_slice(bytes).map_err(|_| RecoveryError::InvalidCheckpoint)?;
+    saved.state.retain_history_memory(
+        history_memory,
+        expected.relational_transform_plan.limits.max_total_bytes,
+    )?;
     if saved.version != VERSION
         || saved.plan != *plan
         || policy_configuration(&saved.policy)? != policy_configuration(expected)?
