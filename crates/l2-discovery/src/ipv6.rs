@@ -148,9 +148,13 @@ fn icmpv6_fingerprint(
     if payload.len() < minimum {
         return Some(Fingerprint::truncated(protocol));
     }
-    // MLDv2 reports carry nested records that need their own bounded validation
-    if message_type == 143 {
-        let status = mld::report_status(payload);
+    // MLD queries and v2 reports carry nested lengths that need bounded validation
+    if matches!(message_type, 130 | 143) {
+        let status = if message_type == 130 {
+            mld::query_status(payload, capture_truncated)
+        } else {
+            mld::report_status(payload)
+        };
         if status != crate::FingerprintStatus::Observed {
             return Some(Fingerprint { protocol, status });
         }
