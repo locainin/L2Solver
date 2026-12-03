@@ -50,7 +50,7 @@ fn recognizes_dhcp_and_hsrp_ports() {
     observed(&ethernet(0x0800, &hsrp_ipv6_port), Protocol::Hsrp);
 }
 
-pub(super) fn dhcp_payload(message_type: u8) -> Vec<u8> {
+pub fn dhcp_payload(message_type: u8) -> Vec<u8> {
     let mut body = vec![0; 240];
     if let Some(bytes) = body.get_mut(236..240) {
         bytes.copy_from_slice(&[0x63, 0x82, 0x53, 0x63]);

@@ -174,7 +174,8 @@ for case_name in update_failure install_failure unsafe_mode unsafe_capabilities 
   run_case "$case_name"
   [[ $case_result != 0 ]] || fail "$case_name: expected failure"
 done
-if grep -Fq -- 'apt-get install ' "$scratch_dir/update_failure/sudo"; then fail 'install attempted after failed update'; fi
+grep -Fq -- 'apt-get -o Acquire::Retries=5 update' "$scratch_dir/update_failure/sudo" || fail 'failed update was not attempted'
+if grep -Fq -- 'apt-get -o Acquire::Retries=5 install' "$scratch_dir/update_failure/sudo"; then fail 'install attempted after failed update'; fi
 grep -Fq -- 'failed to check TShark version' "$scratch_dir/version_failure/stderr" || fail 'failed version command diagnostic'
 
 printf '%s\n' 'tshark installer tests passed'
