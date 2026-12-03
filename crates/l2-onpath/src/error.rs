@@ -175,6 +175,8 @@ pub enum PlanError {
     ConflictingCommitment { sequence: u64 },
     /// A commitment sequence is not owned by a planned stimulus or canary
     UnknownCommitmentSequence { sequence: u64 },
+    /// An ARP announcement scope differs from its registered stimulus or endpoints
+    ArpScopeMismatch { sequence: u64 },
     /// A canary commitment does not contain the exact planned canary
     CommitmentCanaryMismatch { sequence: u64 },
     /// A canary commitment does not use the source endpoint's planned interface
@@ -236,21 +238,21 @@ impl fmt::Display for PlanError {
                 write!(output, "commitment count {count} exceeds maximum {maximum}")
             }
             Self::DuplicateCommitment { sequence } => {
-                write!(
-                    output,
-                    "transmit commitment for sequence {sequence} is repeated"
-                )
+                fmt_plan_commitment(output, *sequence, "is repeated")
             }
             Self::ConflictingCommitment { sequence } => {
-                write!(
-                    output,
-                    "transmit commitment for sequence {sequence} conflicts"
-                )
+                fmt_plan_commitment(output, *sequence, "conflicts")
             }
             Self::UnknownCommitmentSequence { sequence } => {
                 write!(
                     output,
                     "transmit commitment references unknown sequence {sequence}"
+                )
+            }
+            Self::ArpScopeMismatch { sequence } => {
+                write!(
+                    output,
+                    "ARP announcement scope for sequence {sequence} does not match the plan"
                 )
             }
             Self::CommitmentCanaryMismatch { sequence } => write!(
@@ -295,6 +297,7 @@ impl std::error::Error for PlanError {
             | Self::CommitmentLimitExceeded { .. }
             | Self::ConflictingCommitment { .. }
             | Self::UnknownCommitmentSequence { .. }
+            | Self::ArpScopeMismatch { .. }
             | Self::CommitmentCanaryMismatch { .. }
             | Self::CommitmentInterfaceMismatch { .. }
             | Self::UnexpectedCanaryCommitment { .. } => None,
@@ -357,6 +360,8 @@ pub enum ReceiptError {
     InterfaceMismatch { sequence: u64 },
     /// A transition window does not causally cover its committed transmit
     CausalCoverageMissing,
+    /// ARP announcement transitions require role-aware validation
+    ArpTransitionUnsupported { sequence: u64 },
     /// A transition disposition does not belong to its planned check category
     IncompatibleDisposition {
         check: CheckKind,
@@ -424,6 +429,10 @@ impl fmt::Display for ReceiptError {
             Self::CausalCoverageMissing => {
                 output.write_str("transition window does not causally cover its committed transmit")
             }
+            Self::ArpTransitionUnsupported { sequence } => write!(
+                output,
+                "ARP announcement transition for sequence {sequence} requires role-aware validation"
+            ),
             Self::IncompatibleDisposition { check, disposition } => write!(
                 output,
                 "disposition {disposition:?} is not valid for check {check:?}"
@@ -503,6 +512,13 @@ fn fmt_transmit_receipt(
     issue: &str,
 ) -> fmt::Result {
     write!(output, "transmit receipt for sequence {sequence} {issue}")
+}
+
+fn fmt_plan_commitment(output: &mut fmt::Formatter<'_>, sequence: u64, issue: &str) -> fmt::Result {
+    write!(
+        output,
+        "transmit commitment for sequence {sequence} {issue}"
+    )
 }
 
 fn fmt_display_binding_mismatch<T: fmt::Display>(

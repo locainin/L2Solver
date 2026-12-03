@@ -82,6 +82,12 @@ fn structurally_committed_cannot_protected_result() -> Result<(), Box<dyn Error>
             .iter()
             .any(|item| item.contains("check-specific semantic binding"))
     );
+    assert!(
+        check
+            .limitations()
+            .iter()
+            .any(|item| item.contains("physical qualification"))
+    );
     assert_eq!(
         check.evidence_packets(),
         [packet_ref(0xa1, 1)?, packet_ref(0xb1, 1)?]

@@ -9,7 +9,23 @@ use super::{
     AddressFamily, CanaryExpectation, CheckKind, ControlledEndpoint, MAX_CANARIES, MAX_COMMITMENTS,
     MAX_ENDPOINTS, MAX_STIMULI, Stimulus, StimulusId,
 };
-use crate::PlanError;
+use crate::{PlanError, neighbor::arp::ValidatedArpAnnouncement};
+
+// Keep the exact bytes and their checked meaning in one plan entry
+#[derive(Clone, Debug, Eq, PartialEq)]
+enum PlanEntry {
+    Raw(TxCommitment),
+    Arp(Box<ValidatedArpAnnouncement>),
+}
+
+impl PlanEntry {
+    fn commitment(&self) -> TxCommitment {
+        match self {
+            Self::Raw(commitment) => *commitment,
+            Self::Arp(announcement) => announcement.commitment(),
+        }
+    }
+}
 
 /// One immutable plan for a bounded on-path session
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -19,7 +35,7 @@ pub struct AssessmentPlan {
     checks: Vec<CheckKind>,
     stimuli: Vec<Stimulus>,
     canaries: Vec<CanaryExpectation>,
-    commitments: BTreeMap<u64, TxCommitment>,
+    commitments: BTreeMap<u64, PlanEntry>,
     cleanup_commitments: BTreeMap<(AgentId, AddressFamily), TxCommitment>,
 }
 
@@ -97,7 +113,7 @@ impl AssessmentPlan {
     pub fn commitments(&self) -> impl Iterator<Item = TxCommitment> + '_ {
         let mut commitments =
             Vec::with_capacity(self.commitments.len() + self.cleanup_commitments.len());
-        commitments.extend(self.commitments.values().copied());
+        commitments.extend(self.commitments.values().map(PlanEntry::commitment));
         commitments.extend(self.cleanup_commitments.values().copied());
         commitments.sort_unstable_by_key(|commitment| commitment.sequence());
         commitments.into_iter()
@@ -286,10 +302,36 @@ impl AssessmentPlan {
     /// Returns [`PlanError`] when the run or sequence is not part of this
     /// plan, the bounded collection is full, or a sequence is repeated
     pub fn add_commitment(&mut self, commitment: TxCommitment) -> Result<(), PlanError> {
+        self.add_entry(commitment, None)
+    }
+
+    /// Add a checked ARP announcement whose full scope matches this plan
+    ///
+    /// A checked announcement describes planned bytes and identities only; it
+    /// does not establish transmission, observation, or a protection verdict
+    ///
+    /// # Errors
+    /// Returns [`PlanError`] when the run, scope, endpoint, or existing
+    /// commitment is inconsistent with the plan or a fixed bound is full
+    pub fn add_arp_announcement(
+        &mut self,
+        announcement: ValidatedArpAnnouncement,
+    ) -> Result<(), PlanError> {
+        self.add_entry(announcement.commitment(), Some(&announcement))
+    }
+
+    fn add_entry(
+        &mut self,
+        commitment: TxCommitment,
+        announcement: Option<&ValidatedArpAnnouncement>,
+    ) -> Result<(), PlanError> {
         if commitment.run_id() != self.run_id {
             return Err(PlanError::WrongRun);
         }
         let sequence = commitment.sequence();
+        if let Some(announcement) = announcement {
+            self.validate_arp_scope(announcement)?;
+        }
         if self.commitments.len() + self.cleanup_commitments.len() >= MAX_COMMITMENTS {
             return Err(PlanError::CommitmentLimitExceeded {
                 count: self.commitments.len() + self.cleanup_commitments.len() + 1,
@@ -344,8 +386,28 @@ impl AssessmentPlan {
                 return Err(PlanError::CommitmentInterfaceMismatch { sequence });
             }
         }
+        self.validate_unique_entry(commitment, announcement)?;
+        // Allocate the typed value only after all admission checks succeed
+        let entry = announcement.map_or(PlanEntry::Raw(commitment), |announcement| {
+            PlanEntry::Arp(Box::new(*announcement))
+        });
+        self.commitments.insert(sequence, entry);
+        Ok(())
+    }
+
+    fn validate_unique_entry(
+        &self,
+        commitment: TxCommitment,
+        announcement: Option<&ValidatedArpAnnouncement>,
+    ) -> Result<(), PlanError> {
+        let sequence = commitment.sequence();
         if let Some(existing) = self.commitments.get(&sequence) {
-            return if *existing == commitment {
+            let duplicate = match (existing, announcement) {
+                (PlanEntry::Raw(existing), None) => *existing == commitment,
+                (PlanEntry::Arp(existing), Some(announcement)) => **existing == *announcement,
+                _ => false,
+            };
+            return if duplicate {
                 Err(PlanError::DuplicateCommitment { sequence })
             } else {
                 Err(PlanError::ConflictingCommitment { sequence })
@@ -358,7 +420,25 @@ impl AssessmentPlan {
         {
             return Err(PlanError::DuplicateCommitment { sequence });
         }
-        self.commitments.insert(sequence, commitment);
+        Ok(())
+    }
+
+    fn validate_arp_scope(&self, announcement: &ValidatedArpAnnouncement) -> Result<(), PlanError> {
+        let scope = announcement.scope();
+        let sequence = announcement.commitment().sequence();
+        if self.stimulus(scope.stimulus().id()) != Some(scope.stimulus()) {
+            return Err(PlanError::ArpScopeMismatch { sequence });
+        }
+        for endpoint in [scope.sender(), scope.observer(), scope.subject()] {
+            let Some(registered) = self.endpoint(endpoint.id(), endpoint.family()) else {
+                return Err(PlanError::UnknownEndpoint {
+                    endpoint: endpoint.id(),
+                });
+            };
+            if registered != endpoint {
+                return Err(PlanError::ArpScopeMismatch { sequence });
+            }
+        }
         Ok(())
     }
 
@@ -467,12 +547,24 @@ impl AssessmentPlan {
     /// Find an exact frame commitment for one planned sequence
     #[must_use]
     pub fn commitment(&self, sequence: u64) -> Option<TxCommitment> {
-        self.commitments.get(&sequence).copied().or_else(|| {
-            self.cleanup_commitments
-                .values()
-                .find(|commitment| commitment.sequence() == sequence)
-                .copied()
-        })
+        self.commitments
+            .get(&sequence)
+            .map(PlanEntry::commitment)
+            .or_else(|| {
+                self.cleanup_commitments
+                    .values()
+                    .find(|commitment| commitment.sequence() == sequence)
+                    .copied()
+            })
+    }
+
+    /// Return checked ARP semantics for one planned stimulus sequence
+    #[must_use]
+    pub fn arp_announcement(&self, sequence: u64) -> Option<&ValidatedArpAnnouncement> {
+        match self.commitments.get(&sequence) {
+            Some(PlanEntry::Arp(announcement)) => Some(announcement.as_ref()),
+            Some(PlanEntry::Raw(_)) | None => None,
+        }
     }
 
     /// Return one exact cleanup commitment for a planned endpoint
