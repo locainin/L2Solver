@@ -10,6 +10,7 @@ from benchmarks.package_release import OBSERVED_BUILD_COMMAND
 
 
 ROOT = Path(__file__).resolve().parents[2]
+PASSIVE_PARENT = "live_namespace"
 
 REQUIRED_PARENTS = (
     "dhcp::dhcp_cli_observes_owned_veth_offer_and_confirms_helper_cleanup",
@@ -164,10 +165,19 @@ def test_release_gate_runs_every_exact_parent_with_the_archived_pair(tmp_path):
     )
     assert result.returncode == 0, result.stderr
     entries = calls.read_text().splitlines()
-    assert len(entries) == len(REQUIRED_PARENTS) + 1
+    assert len(entries) == len(REQUIRED_PARENTS) + 2
     python_args = (tmp_path / "python.log").read_text().strip().split("|")
     assert python_args[0] == "crates/l2-active-cli/tests/vlan/namespace.py"
-    for parent, entry in zip(REQUIRED_PARENTS, entries[:-1], strict=True):
+    main, active, helper, jobs, args = entries[0].split("|", 4)
+    assert Path(main).name == "l2solver"
+    assert not active
+    assert Path(helper).name == "l2solver-active-helper"
+    assert jobs == "1"
+    assert "--package l2-cli" in args
+    assert "--features live" in args
+    assert "--test live" in args
+    assert f"test(={PASSIVE_PARENT})" in args
+    for parent, entry in zip(REQUIRED_PARENTS, entries[1:-1], strict=True):
         main, active, helper, jobs, args = entry.split("|", 4)
         assert Path(main).name == "l2solver"
         assert not active
@@ -208,4 +218,4 @@ def test_release_gate_stops_when_any_exact_parent_is_missing(tmp_path):
     )
     assert result.returncode != 0
     assert "no tests to run" in result.stderr
-    assert len(calls.read_text().splitlines()) == 4
+    assert len(calls.read_text().splitlines()) == 5

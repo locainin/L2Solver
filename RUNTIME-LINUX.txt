@@ -1,9 +1,13 @@
 L2Solver Linux runtime requirements
 
-The production l2solver executable requires the distribution's libpcap runtime
-library for interface discovery and passive live capture. Install that runtime
-package before using this archive. The exact shared-library name is recorded by
-the platform's dynamic linker and can differ between Linux distributions.
+The official CI archive is built on Ubuntu 24.04 for x86-64 GNU/Linux. A locally
+generated archive inherits its build host's runtime boundary. The l2solver
+executable dynamically links libpcap and the GNU runtime for interface discovery
+and passive capture. Use an archive only on a system that provides the recorded
+shared-library names and symbol versions. A distribution's normal libpcap
+package can use a different ABI name and is not automatically compatible. Run
+`readelf -d ./l2solver` and `readelf -V ./l2solver` to inspect those requirements,
+or use the source installer to build the same production features for the target.
 
 The archive does not grant packet-capture privileges to l2solver. Passive live
 capture must run under an account that the operating system already authorizes.

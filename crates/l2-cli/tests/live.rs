@@ -1,6 +1,18 @@
 #![cfg(feature = "live")]
 
-use std::{error::Error, fs, path::Path, process::Command};
+use std::{
+    error::Error,
+    fs,
+    path::{Path, PathBuf},
+    process::Command,
+};
+
+fn main_binary() -> PathBuf {
+    std::env::var_os("L2_TEST_MAIN_BINARY").map_or_else(
+        || PathBuf::from(env!("CARGO_BIN_EXE_l2solver")),
+        PathBuf::from,
+    )
+}
 
 #[test]
 fn sorts_interfaces_and_rejects_unknown() -> Result<(), Box<dyn Error>> {
@@ -79,7 +91,7 @@ fn interface_list_excludes_unbound_any() -> Result<(), Box<dyn Error>> {
 }
 
 #[test]
-fn observes_stp_from_live_bridge() -> Result<(), Box<dyn Error>> {
+fn live_namespace() -> Result<(), Box<dyn Error>> {
     let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
         .join("../..")
         .canonicalize()?;
@@ -88,7 +100,7 @@ fn observes_stp_from_live_bridge() -> Result<(), Box<dyn Error>> {
     fs::create_dir(&directory)?;
     let output = Command::new("bash")
         .arg(root.join("tests/lab/namespace.sh"))
-        .arg(env!("CARGO_BIN_EXE_l2solver"))
+        .arg(main_binary())
         .arg(&directory)
         .output()?;
     let success = output.status.success();

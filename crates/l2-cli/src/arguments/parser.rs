@@ -98,7 +98,7 @@ enum TopCommand {
     Relationships(CapturePath),
     /// Assess an offline capture or a bounded live interface
     #[command(
-        long_about = "Assess an offline capture or a bounded live interface.\n\nPass CAPTURE to read a capture file, or use --interface to capture from a live interface. These input modes are mutually exclusive. Live capture requires exactly one limit: --duration (1s to 5m) or --packets (1 to 10000).\n\nLive capture is an optional build feature. Enable it with `cargo build -p l2-cli --features live`.\n\nReports go to standard output by default. Use --format to choose text, JSON, or HTML. Use --output FILE to write the report to a file instead."
+        long_about = "Assess an offline capture or a bounded live interface.\n\nPass CAPTURE to read a capture file, or use --interface to capture from a live interface. These input modes are mutually exclusive. Live capture requires exactly one limit: --duration (1s to 5m) or --packets (1 to 10000).\n\nProduction builds include live capture. Custom Cargo builds must enable it with `cargo build -p l2-cli --features live`.\n\nReports go to standard output by default. Use --format to choose text, JSON, or HTML. Use --output FILE to write the report to a file instead."
     )]
     Assess(AssessmentArgs),
     /// Create or compare a typed observation baseline

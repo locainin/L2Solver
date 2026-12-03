@@ -31,6 +31,13 @@ fi
 export L2_TEST_MAIN_BINARY="$qualified/l2solver"
 export L2_TEST_ACTIVE_HELPER="$qualified/l2solver-active-helper"
 
+run_passive() {
+    # The test supplies the archived binary to the owned network-namespace lab
+    CARGO_BUILD_JOBS=1 cargo nextest run --locked --package l2-cli \
+        --features live --test live --no-tests fail --test-threads 1 \
+        -E 'test(=live_namespace)'
+}
+
 run_selected() {
     local target="$1"
     local case_name
@@ -45,6 +52,7 @@ run_selected() {
 
 # Each fixture proves namespace ownership before creating or changing interfaces
 # Missing kernel capabilities fail this qualification with the fixture's reason
+run_passive
 python3 crates/l2-active-cli/tests/vlan/namespace.py \
     "$L2_TEST_MAIN_BINARY" "$L2_TEST_ACTIVE_HELPER"
 run_selected cli \

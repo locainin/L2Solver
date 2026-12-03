@@ -50,7 +50,6 @@ def main():
         ),
     )
     parser.add_argument("--output", type=Path, required=True, help="new directory for payload and proposed manifest")
-    parser.add_argument("--live", action="store_true", help="also build optional libpcap receive support (requires libpcap development files)")
     parser.add_argument("--prefix", type=Path, default=Path("/usr/local"), help="intended prefix for completion suggestions; default /usr/local")
     args = parser.parse_args()
     if sys.platform != "linux" or os.geteuid() == 0:
@@ -75,18 +74,17 @@ def main():
         before = source_state()
     except subprocess.CalledProcessError:
         parser.error("source installation requires a Git checkout with a committed HEAD; clone the repository and run this script from that checkout")
-    if args.live:
-        if not shutil.which("pkg-config"):
-            parser.error("missing dependency: pkg-config; install it and retry")
-        if subprocess.run(["pkg-config", "--exists", "libpcap"], check=False).returncode:
-            parser.error("libpcap was not found; install libpcap development files and retry")
+    if not shutil.which("pkg-config"):
+        parser.error("missing dependency: pkg-config; install it and retry")
+    if subprocess.run(["pkg-config", "--exists", "libpcap"], check=False).returncode:
+        parser.error("libpcap was not found; install libpcap development files and retry")
     # Discover shell paths without running shell configuration as root
     selected = completion_paths.discover(args.prefix)
     completion_args = [part for shell, directory in selected.items()
                        for part in ("--completion-dir", f"{shell}={directory}")]
     with tempfile.TemporaryDirectory(prefix="l2solver-build-") as directory:
         workspace = Path(directory)
-        artifacts = build_payload(args, before, workspace)
+        artifacts = build_payload(before, workspace)
         payload = workspace / "payload"
         proposed = payload_manifest(payload, artifacts)
         (workspace / "manifest.json").write_text(json.dumps(proposed, indent=2, sort_keys=True) + "\n")
@@ -100,10 +98,12 @@ def main():
     print(f"Suggested completion options: {shlex.join(completion_args)}")
 
 
-def build_payload(args, before, workspace):
-    command = ["cargo", "build", "--release", "--locked", "-p", "l2-cli", "-p", "l2-active-cli", "-p", "l2-active-linux", "--bins", "--message-format=json-render-diagnostics"]
-    if args.live:
-        command.extend(["--features", "l2-cli/live"])
+def build_payload(before, workspace):
+    command = [
+        "cargo", "build", "--release", "--locked",
+        "-p", "l2-cli", "-p", "l2-active-cli", "-p", "l2-active-linux",
+        "--features", "l2-cli/live", "--bins", "--message-format=json-render-diagnostics",
+    ]
     target = workspace / "target"
     target.mkdir(mode=0o700)
     artifacts = {}
@@ -161,7 +161,7 @@ def build_payload(args, before, workspace):
         "tracked_changes": output("git", "diff", "HEAD", "--stat"),
         "lock_sha256": hashlib.sha256((ROOT / "Cargo.lock").read_bytes()).hexdigest(),
         "cargo": output("cargo", "--version"), "rustc": output("rustc", "--version"),
-        "profile": "release", "live": args.live,
+        "profile": "release", "live": True,
         "version": output(str(binary), "--version"), "command": command,
     }
     (payload / "receipt.json").write_text(json.dumps(receipt, indent=2) + "\n")

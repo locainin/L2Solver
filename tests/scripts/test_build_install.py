@@ -112,25 +112,26 @@ def test_installer_builds_payload_without_documentation_and_keeps_notice(fake_to
     }}
 
 
-@pytest.mark.parametrize("live", [False, True])
-def test_builder_uses_locked_release_without_privilege(fake_tools, live):
+def test_canonical_build(fake_tools):
     if os.geteuid() == 0:
         pytest.skip("source installer must be invoked as an unprivileged user")
     base, _ = fake_tools
-    result = invoke_installer(fake_tools, *(('--live',) if live else ()))
+    result = invoke_installer(fake_tools)
     assert result.returncode == 0, result.stderr
     recorded = calls(base)
     build = next(command for command in recorded if command[:2] == ["cargo", "build"])
     assert "--release" in build and "--locked" in build and "--bins" in build
     assert all(package in build for package in ("l2-cli", "l2-active-cli", "l2-active-linux"))
-    assert ("l2-cli/live" in build) is live
+    features = build.index("--features")
+    assert build[features:features + 2] == ["--features", "l2-cli/live"]
     assert "--all-features" not in build
     assert not any(command[0] == "sudo" for command in recorded)
     assert "--completion-dir bash=share/bash-completion/completions" in result.stdout
     assert "--completion-dir zsh=share/zsh/site-functions" in result.stdout
     assert "--completion-dir fish=share/fish/vendor_completions.d" in result.stdout
     receipt = json.loads((base / "output/payload/receipt.json").read_text())
-    assert receipt["profile"] == "release" and receipt["live"] is live
+    assert receipt["profile"] == "release" and receipt["live"] is True
+    assert receipt["command"] == build
     assert receipt["source"] == "fixture-source"
     assert receipt["source_tree"] == "fixture-tree"
     assert receipt["source_dirty"] is False
@@ -180,23 +181,23 @@ def test_installer_marks_source_dirty_when_untracked_file_appears_during_build(f
     assert json.loads((base / "output/payload/receipt.json").read_text())["source_dirty"] is True
 
 
-def test_live_install_stops_before_build_when_libpcap_is_missing(fake_tools):
+def test_missing_libpcap(fake_tools):
     if os.geteuid() == 0:
         pytest.skip("source installer must be invoked as an unprivileged user")
     base, _ = fake_tools
-    result = invoke_installer(fake_tools, "--live", no_pcap=True)
+    result = invoke_installer(fake_tools, no_pcap=True)
     assert result.returncode != 0
     assert "install libpcap development files" in result.stderr
     assert not any(command[:2] == ["cargo", "build"] for command in calls(base))
     assert not any(command[0] == "sudo" for command in calls(base))
 
 
-def test_live_install_reports_missing_pkg_config_before_build(fake_tools):
+def test_missing_pkg_config(fake_tools):
     if os.geteuid() == 0:
         pytest.skip("source installer must be invoked as an unprivileged user")
     base, commands = fake_tools
     (commands / "pkg-config").unlink()
-    result = invoke_installer(fake_tools, "--live")
+    result = invoke_installer(fake_tools)
     assert result.returncode != 0
     assert "missing dependency: pkg-config" in result.stderr
     assert not any(command[:2] == ["cargo", "build"] for command in calls(base))
@@ -280,3 +281,4 @@ def test_builder_help_requires_independent_review():
     help_text = " ".join(result.stdout.split())
     assert "independently verify" in help_text
     assert "trusted" in help_text
+    assert "--live" not in help_text

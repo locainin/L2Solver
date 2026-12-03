@@ -116,7 +116,7 @@ fn directory_commands_explain_formats() -> Result<(), Box<dyn std::error::Error>
 }
 
 #[test]
-fn assess_help_is_clear() -> Result<(), Box<dyn std::error::Error>> {
+fn assess_help() -> Result<(), Box<dyn std::error::Error>> {
     let output = Command::new(env!("CARGO_BIN_EXE_l2solver"))
         .args(["assess", "--help"])
         .output()?;
@@ -134,6 +134,8 @@ fn assess_help_is_clear() -> Result<(), Box<dyn std::error::Error>> {
         "--packets",
         "1s to 5m",
         "1 to 10000",
+        "Production builds include live capture",
+        "Custom Cargo builds",
         "--features live",
         "standard output",
         "--format",
