@@ -6,6 +6,36 @@ use crate::{
 const MLD_V2_HEADER_LEN: usize = 8;
 const MLD_V2_RECORD_LEN: usize = 20;
 const MAX_MLD_V2_RECORDS: usize = 256;
+const MLD_V1_QUERY_LEN: usize = 24;
+const MLD_V2_QUERY_LEN: usize = 28;
+const MLD_V2_SOURCE_LEN: usize = 16;
+
+/// Validate an MLD query without interpreting multicast state
+pub fn query_status(payload: &[u8], capture_truncated: bool) -> FingerprintStatus {
+    if capture_truncated {
+        return FingerprintStatus::Truncated;
+    }
+    if payload.len() < MLD_V1_QUERY_LEN {
+        return FingerprintStatus::Truncated;
+    }
+    if payload.len() == MLD_V1_QUERY_LEN {
+        return FingerprintStatus::Observed;
+    }
+    if payload.len() < MLD_V2_QUERY_LEN {
+        return FingerprintStatus::Malformed;
+    }
+    let Some(source_count) = read_u16(payload, 26).map(usize::from) else {
+        return FingerprintStatus::Truncated;
+    };
+    // The count is a u16, so this calculation fits every supported Linux target
+    let expected = MLD_V2_QUERY_LEN + source_count * MLD_V2_SOURCE_LEN;
+    if payload.len() < expected {
+        FingerprintStatus::Truncated
+    } else {
+        // Receivers ignore checksum-covered octets after the declared source list
+        FingerprintStatus::Observed
+    }
+}
 
 /// Validate an `MLDv2` membership report without interpreting multicast state
 pub fn report_status(payload: &[u8]) -> FingerprintStatus {
