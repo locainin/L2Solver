@@ -1,6 +1,7 @@
 use super::{
     captures,
     common::{ByteOrder, CaptureConfig, PacketConfig, one_packet},
+    support::Fragmented,
 };
 use l2_pcap::{CaptureReader, Error};
 use std::io::{self, Cursor, Read};
@@ -81,19 +82,6 @@ fn reader_becomes_terminal_error() -> Result<(), Box<dyn std::error::Error>> {
 
 #[test]
 fn fragmented_reads_reassemble_records() -> Result<(), Box<dyn std::error::Error>> {
-    struct Fragmented<R> {
-        inner: R,
-        limit: usize,
-    }
-    impl<R: Read> Read for Fragmented<R> {
-        fn read(&mut self, buffer: &mut [u8]) -> io::Result<usize> {
-            let length = buffer.len().min(self.limit);
-            let destination = buffer
-                .get_mut(..length)
-                .ok_or_else(|| io::Error::other("invalid test read range"))?;
-            self.inner.read(destination)
-        }
-    }
     let capture = captures::LLDP;
     for limit in 1..16 {
         let source = Fragmented {

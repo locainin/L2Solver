@@ -17,3 +17,4 @@ mod format;
 mod limits;
 #[path = "reader/stream.rs"]
 mod stream;
+mod support;

@@ -1,22 +1,7 @@
 use super::common::pcapng::{ByteOrder, enhanced_packet, interface, section_header};
+use super::support::Fragmented;
 use l2_capture::{CaptureLocator, InterfaceId, TimestampResolution};
 use l2_pcap::{Error, PcapNgReader};
-use std::io::{self, Read};
-
-struct Fragmented<'a> {
-    bytes: &'a [u8],
-    limit: usize,
-}
-
-impl Read for Fragmented<'_> {
-    fn read(&mut self, buffer: &mut [u8]) -> io::Result<usize> {
-        let length = buffer.len().min(self.limit);
-        let destination = buffer
-            .get_mut(..length)
-            .ok_or_else(|| io::Error::other("invalid test read range"))?;
-        self.bytes.read(destination)
-    }
-}
 
 #[test]
 fn fragmented_blocks() -> Result<(), Box<dyn std::error::Error>> {
@@ -35,7 +20,7 @@ fn fragmented_blocks() -> Result<(), Box<dyn std::error::Error>> {
 
         for limit in [1, 3, 7, 15] {
             let mut reader = PcapNgReader::new(Fragmented {
-                bytes: &capture,
+                inner: capture.as_slice(),
                 limit,
             })?;
             let frame = reader.next_packet()?.ok_or("fragmented packet missing")?;
@@ -76,7 +61,7 @@ fn truncated_block_body() -> Result<(), Box<dyn std::error::Error>> {
             let mut capture = prefix.clone();
             capture.extend_from_slice(packet.get(..8 + received).ok_or("packet prefix missing")?);
             let mut reader = PcapNgReader::new(Fragmented {
-                bytes: &capture,
+                inner: capture.as_slice(),
                 limit: 3,
             })?;
             assert!(
