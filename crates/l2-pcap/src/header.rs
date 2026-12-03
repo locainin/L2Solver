@@ -1,9 +1,13 @@
 //! Classic PCAP global and per-record header decoding
 
-use crate::{Error, LinkType};
+use crate::{Error, FcsStatus, LinkType};
 
 pub const GLOBAL_HEADER_LENGTH: usize = 24;
 pub const RECORD_HEADER_LENGTH: usize = 16;
+
+// The P bit separates the R bit from the remaining reserved bits
+const RESERVED_LINK_BITS: u32 = 0x0bff_0000;
+const FCS_LENGTH_PRESENT: u32 = 0x0400_0000;
 
 #[derive(Clone, Copy)]
 pub enum ByteOrder {
@@ -16,6 +20,7 @@ pub struct GlobalHeader {
     pub byte_order: ByteOrder,
     pub nanosecond_timestamps: bool,
     pub link_type: LinkType,
+    pub fcs: FcsStatus,
     pub snaplen: u32,
 }
 
@@ -69,17 +74,28 @@ pub fn parse_global_header(bytes: &[u8; GLOBAL_HEADER_LENGTH]) -> Result<GlobalH
     }
 
     let network = decode_u32(field::<4>(bytes, 20)?, byte_order);
-    if network >> 16 != 0 {
+    if network & RESERVED_LINK_BITS != 0 {
         return Err(Error::UnsupportedLinkMetadata { value: network });
     }
-    let link_type = u16::try_from(network & u32::from(u16::MAX))
-        .map_err(|_| Error::LengthOverflow { length: network })?;
-    let link_type = LinkType::from_raw(link_type);
+    let [fcs_byte, _, link_high, link_low] = network.to_be_bytes();
+    let link_type = LinkType::from_raw(u16::from_be_bytes([link_high, link_low]));
+    let fcs = if network & FCS_LENGTH_PRESENT == 0 {
+        FcsStatus::Unknown
+    } else {
+        // The length nibble counts 16-bit words rather than bytes
+        let length = (fcs_byte >> 4) * 2;
+        if length == 0 {
+            FcsStatus::Absent
+        } else {
+            FcsStatus::present(length)?
+        }
+    };
 
     Ok(GlobalHeader {
         byte_order,
         nanosecond_timestamps,
         link_type,
+        fcs,
         snaplen,
     })
 }

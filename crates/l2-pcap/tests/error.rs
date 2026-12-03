@@ -42,8 +42,8 @@ fn classic_file_errors_preserve_context() {
             "invalid PCAP snapshot length 0; expected a nonzero u32",
         ),
         (
-            Error::UnsupportedLinkMetadata { value: 0x0400_0001 },
-            "unsupported link-layer metadata in network field 0x04000001",
+            Error::UnsupportedLinkMetadata { value: 0x0800_0001 },
+            "unsupported link-layer metadata in network field 0x08000001",
         ),
     ]);
 }

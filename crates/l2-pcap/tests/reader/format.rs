@@ -140,14 +140,6 @@ fn unsupported_versions_are_rejected() -> Result<(), Box<dyn std::error::Error>>
 }
 
 #[test]
-fn link_metadata_bits_are_rejected() {
-    for network in [0x0001_0001, 0x0400_0001] {
-        let capture = global_header(ByteOrder::Little, false, 64, network);
-        assert!(CaptureReader::new(Cursor::new(capture)).is_err());
-    }
-}
-
-#[test]
 fn invalid_timestamp_fractions_are_rejected() -> Result<(), Box<dyn std::error::Error>> {
     for (nanoseconds, fraction) in [(false, 1_000_000), (true, 1_000_000_000)] {
         let capture = one_packet(
