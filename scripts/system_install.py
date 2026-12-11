@@ -423,7 +423,12 @@ def installed_prefix(script):
     # During removal this command is an independent file in the bin directory
     if resolved.parent.name == "bin":
         return resolved.parent.parent
-    return resolved.parents[3]
+    generation = resolved.parent
+    # Normal installs resolve through current into one content-addressed generation
+    if (not re.fullmatch(r"[0-9a-f]{64}", generation.name)
+            or generation.parent.name != "l2solver" or generation.parent.parent.name != "share"):
+        raise ValueError("uninstaller path is outside an installed layout")
+    return generation.parent.parent.parent
 
 
 def parse_completion_dirs(values):
@@ -1216,7 +1221,7 @@ def main():
         ),
     )
     installed = Path(sys.argv[0]).name == "l2solver-uninstall"
-    parser.add_argument("--prefix", type=Path, default=installed_prefix(sys.argv[0]) if installed else Path("/usr/local"))
+    parser.add_argument("--prefix", type=Path)
     action = parser.add_mutually_exclusive_group()
     action.add_argument("--uninstall", action="store_true")
     action.add_argument("--check", action="store_true")
@@ -1230,6 +1235,9 @@ def main():
     args = parser.parse_args()
     if os.geteuid() != 0:
         parser.error("the publication/uninstall step requires root")
+    # Explicit paths must not probe or depend on the launcher's installed layout
+    if args.prefix is None:
+        args.prefix = installed_prefix(sys.argv[0]) if installed else Path("/usr/local")
     if not args.prefix.is_absolute():
         parser.error("prefix must be an absolute local installation directory")
     args.prefix = Path(os.path.abspath(args.prefix))
