@@ -56,6 +56,7 @@ run_passive
 python3 crates/l2-active-cli/tests/vlan/namespace.py \
     "$L2_TEST_MAIN_BINARY" "$L2_TEST_ACTIVE_HELPER"
 run_selected cli \
+    arp_lab::private_lab \
     dhcp::dhcp_cli_observes_owned_veth_offer_and_confirms_helper_cleanup \
     ndp::ndp_cli_observes_owned_veth_advertisement_and_confirms_cleanup \
     ndp::global_ndp_cli_requires_a_direct_route_and_observes_the_reply \

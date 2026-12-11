@@ -21,6 +21,8 @@ pub enum Error {
     Scope(io::Error),
     /// The privileged helper could not be opened or closed
     Helper(io::Error),
+    /// The isolated ARP lab could not be authenticated or completed
+    ArpLab(io::Error),
     /// A requested probe or its resource limits were invalid
     Plan(l2_active::PlanError),
     /// A DHCP discovery request could not be prepared
@@ -51,6 +53,8 @@ pub enum Error {
         /// Stage that reported the original error
         stage: &'static str,
     },
+    /// The selected operation is unavailable on this platform
+    Unsupported(&'static str),
 }
 
 impl Error {
@@ -65,6 +69,7 @@ impl Error {
             Self::Discovery(error)
             | Self::Scope(error)
             | Self::Helper(error)
+            | Self::ArpLab(error)
             | Self::Output(error) => io_error_code(error),
             Self::Plan(_)
             | Self::Address(_)
@@ -74,6 +79,7 @@ impl Error {
             Self::Cleanup { .. } => "cleanup_unconfirmed",
             Self::Signal(_) => "signal_setup_failed",
             Self::Json(_) => "output_failed",
+            Self::Unsupported(_) => "unsupported_platform",
         }
     }
 
@@ -84,7 +90,7 @@ impl Error {
             Self::CodesOnly { stage, .. } => stage,
             Self::Discovery(_) => "discovery",
             Self::Scope(_) | Self::Address(_) => "scope",
-            Self::Helper(_) | Self::Cleanup { .. } => "helper",
+            Self::Helper(_) | Self::ArpLab(_) | Self::Cleanup { .. } => "helper",
             Self::Plan(_)
             | Self::DhcpPlan(_)
             | Self::Entropy(_)
@@ -92,6 +98,7 @@ impl Error {
             | Self::Run(_) => "preparation",
             Self::Signal(_) => "cancellation",
             Self::Allocation | Self::Output(_) | Self::Json(_) => "output",
+            Self::Unsupported(_) => "platform",
         }
     }
 
@@ -114,6 +121,11 @@ impl fmt::Display for Error {
                 "active helper failed: {error}; check execute permissions and CAP_NET_RAW on the trusted helper"
             ),
             Self::Helper(error) => write!(output, "active helper failed: {error}"),
+            Self::ArpLab(error) if error.kind() == io::ErrorKind::PermissionDenied => write!(
+                output,
+                "isolated ARP lab failed: {error}; check unprivileged user and network namespace support"
+            ),
+            Self::ArpLab(error) => write!(output, "isolated ARP lab failed: {error}"),
             Self::Plan(error) => write!(output, "probe plan failed: {error}"),
             Self::DhcpPlan(error) => write!(output, "DHCP plan failed: {error}"),
             Self::Entropy(error) => write!(output, "transaction entropy failed: {error}"),
@@ -130,6 +142,9 @@ impl fmt::Display for Error {
             Self::Output(error) => write!(output, "could not write output: {error}"),
             Self::Json(error) => write!(output, "could not write JSON: {error}"),
             Self::CodesOnly { code, .. } => write!(output, "active operation failed ({code})"),
+            Self::Unsupported(operation) => {
+                write!(output, "{operation} is unsupported on this platform")
+            }
         }
     }
 }
@@ -137,10 +152,11 @@ impl fmt::Display for Error {
 impl std::error::Error for Error {
     fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
         match self {
-            Self::Allocation | Self::CodesOnly { .. } => None,
+            Self::Allocation | Self::CodesOnly { .. } | Self::Unsupported(_) => None,
             Self::Discovery(error)
             | Self::Scope(error)
             | Self::Helper(error)
+            | Self::ArpLab(error)
             | Self::Entropy(error)
             | Self::Encoding(error)
             | Self::Output(error) => Some(error),

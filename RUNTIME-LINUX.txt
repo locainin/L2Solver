@@ -15,3 +15,24 @@ Do not grant blanket root or file capabilities to the main executable.
 
 l2solver-active-helper is a separate, narrow active-packet boundary. It requires
 CAP_NET_RAW only when active operations are installed and explicitly authorized.
+
+`l2solver-active arp lab` is a fixed synthetic self-test. It creates a bridge,
+three veth endpoints, and separate role network namespaces inside fresh
+tool-owned user, mount, network, and PID namespaces. It never accepts a host
+interface, namespace, address, MAC address, or packet from the caller. A
+redirection finding therefore validates the local ARP evidence path; it does not
+claim that a physical or production network is vulnerable.
+
+The ARP lab requires executable /usr/bin/setpriv, /usr/bin/unshare, /usr/bin/ip,
+/usr/bin/nsenter, and /usr/bin/sysctl. The kernel must allow the calling account
+to create unprivileged user, mount, network, and PID namespaces and private veth
+and bridge devices. Distribution policy, containers, seccomp profiles, and
+already nested user namespaces can deny that operation. The helper may retain
+its installed CAP_NET_RAW file capability; the lab grants and bounds only the
+capabilities owned by its new user namespace.
+
+The report keeps authenticated evidence, ARP restoration, and topology cleanup
+as independent states. A positive finding remains visible if later cleanup is
+unconfirmed. A negative result is complete only when restoration and cleanup are
+both confirmed. Killing the launcher or supervisor terminates the private PID
+namespace, but an interrupted report correctly leaves cleanup unconfirmed.
