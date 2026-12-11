@@ -128,7 +128,7 @@ fn owned_vlan_pin_child_checks_scope_and_parent() -> Result<(), Box<dyn Error>> 
     assert!(info.reorders_headers());
     assert_eq!(
         info.parent_identity().ifindex(),
-        std::env::var("L2_TEST_VLAN_PARENT_INDEX")?.parse()?
+        std::env::var("L2_TEST_VLAN_PARENT_INDEX")?.parse::<u32>()?
     );
     assert_eq!(
         info.parent_identity().namespace_device(),
