@@ -29,11 +29,7 @@ fn tlv_limit_preserves_evidence() -> Result<(), Box<dyn std::error::Error>> {
         assert!(report.quality.incomplete);
         assert!(!report.quality.clean());
         assert!(!report.collection_complete());
-        assert!(
-            report
-                .resource_limits
-                .is_reached(ResourceLimit::LldpTlvs)
-        );
+        assert!(report.resource_limits.is_reached(ResourceLimit::LldpTlvs));
         assert_eq!(interface.macs, ["02:00:00:00:00:01"]);
         assert_eq!(interface.vlans.first().ok_or("VLAN")?.tags, [(0x8100, 20)]);
         assert!(interface.neighbors.is_empty());
@@ -81,11 +77,7 @@ fn tlv_limit_keeps_first_reference() -> Result<(), Box<dyn std::error::Error>> {
     survey.observe(&captured(limited)?)?;
 
     let report = survey.finish(&Policy::default())?;
-    assert!(
-        report
-            .resource_limits
-            .is_reached(ResourceLimit::LldpTlvs)
-    );
+    assert!(report.resource_limits.is_reached(ResourceLimit::LldpTlvs));
     assert_eq!(
         report
             .evidence_refs
