@@ -9,7 +9,7 @@ ROOT = Path(__file__).resolve().parents[4]
 
 
 @pytest.fixture(scope="module")
-def benchmark():
+def offline_benchmark():
     result = subprocess.run(
         ["cargo", "test", "-p", "l2-cli", "--bench", "offline", "--all-features", "--locked", "--no-run", "--message-format=json"],
         cwd=ROOT, check=True, capture_output=True, text=True,
@@ -22,8 +22,8 @@ def benchmark():
 
 
 @pytest.mark.parametrize("ignored, expected", [(False, "ethernet_lldp: benchmark\n"), (True, "")])
-def test_discovery_lists_benchmark_without_running_workload(benchmark, ignored, expected):
-    args = [benchmark, "--list", "--format", "terse"]
+def test_benchmark_discovery(offline_benchmark, ignored, expected):
+    args = [offline_benchmark, "--list", "--format", "terse"]
     if ignored:
         args.append("--ignored")
     result = subprocess.run(args, capture_output=True, text=True, timeout=5)
