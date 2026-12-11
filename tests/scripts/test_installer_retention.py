@@ -307,11 +307,12 @@ def test_quarantine_refuses_to_mutate_when_current_generation_is_corrupt(install
     assert old.is_dir() and old.stat().st_mode & 0o777 == original_mode
 
 
-def test_retirement_option_does_not_run_uninstall(installer, tmp_path, monkeypatch):
+def test_retirement_dispatch(installer, tmp_path, monkeypatch):
     prefix = tmp_path / "prefix"
     calls = []
     monkeypatch.setattr(installer.os, "geteuid", lambda: 0)
     monkeypatch.setattr(installer, "safe_parents", lambda _: None)
+    monkeypatch.setattr(installer, "installed_prefix", lambda _: pytest.fail("unexpected prefix inference"))
     monkeypatch.setattr(installer, "retire_inactive", lambda path: calls.append(path))
     monkeypatch.setattr(installer, "uninstall", lambda _: pytest.fail("unexpected uninstall"))
     monkeypatch.setattr(installer.sys, "argv", ["l2solver-uninstall", "--prefix", str(prefix), "--retire-inactive"])

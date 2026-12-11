@@ -560,6 +560,13 @@ def test_uninstaller_infers_prefix_from_installed_symlink(installer, payload, tm
     assert installer.installed_prefix(script) == prefix
 
 
+def test_prefix_rejects_unknown_layout(installer, tmp_path):
+    script = tmp_path / "l2solver-uninstall"
+    script.write_text("untrusted copy")
+    with pytest.raises(ValueError, match="installed layout"):
+        installer.installed_prefix(script)
+
+
 def test_explicit_active_policy_only_targets_helper(installer, payload, tmp_path, monkeypatch):
     enabled = []
     monkeypatch.setattr(installer, "enable_capability", lambda path: enabled.append(path.name))
