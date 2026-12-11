@@ -79,10 +79,6 @@ pub use worker::run_helper;
 pub use arp_lab::run_supervisor as run_arp_lab_supervisor;
 
 #[cfg(target_os = "linux")]
-#[doc(hidden)]
-pub use arp_lab::run_role as run_arp_lab_role;
-
-#[cfg(target_os = "linux")]
 pub use arp_lab::{ArpLabCompletion, ArpLabEvidence, ArpLabReport, ArpLabRun, run_arp_lab};
 
 pub use admission::select_arp_source;

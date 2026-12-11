@@ -11,7 +11,7 @@ fn helper_arguments() -> Result<(), Box<dyn Error>> {
         vec!["--arp-lab-supervisor"],
         vec!["--arp-lab-supervisor", "0"],
         vec!["--arp-lab-supervisor", "1000", "extra"],
-        vec!["--arp-lab-role", "extra"],
+        vec!["--arp-lab-role"],
         vec!["--not-a-helper-mode"],
     ] {
         assert!(!Command::new(helper).args(arguments).status()?.success());

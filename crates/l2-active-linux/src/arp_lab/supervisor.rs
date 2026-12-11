@@ -1,8 +1,7 @@
 //! Private PID-1 supervisor for one authenticated ARP lab trial
 
 use std::{
-    fs,
-    io::{self, Read},
+    fs, io,
     os::fd::AsFd,
     time::{Duration, Instant},
 };
@@ -78,8 +77,7 @@ fn serve(channel: &impl AsFd, deadline: Instant) -> io::Result<()> {
 
     // Namespace pins are opened only after the launcher has inspected inherited FDs
     let private_scope = NamespaceSet::current()?;
-    let executable = std::env::current_exe()?;
-    let mut topology = Topology::start(private_scope, outer_uid, &executable, deadline)?;
+    let mut topology = Topology::start(private_scope, outer_uid, deadline)?;
     let ready = protocol::encode_ready(topology.manifest())?;
     channel::send_record(channel, &ready, deadline)?;
     topology.revalidate(deadline)?;
@@ -109,46 +107,6 @@ fn serve(channel: &impl AsFd, deadline: Instant) -> io::Result<()> {
     };
     let final_report = ArpLabReport::new(trial.evidence(), trial.restoration(), cleanup);
     channel::send_record(channel, &protocol::encode_report(final_report), deadline)
-}
-
-/// Hold one role network namespace after permanently dropping all privilege
-///
-/// # Errors
-/// Returns an error when privilege reduction or the supervisor pipe is invalid
-pub fn run_role() -> io::Result<()> {
-    close_extra_descriptors()?;
-    if std::process::id() <= 1 {
-        return Err(denied(
-            "ARP lab role is outside the supervisor PID namespace",
-        ));
-    }
-    privileges::drop_role_privileges()?;
-    let status = scope::current_status()?;
-    if status.parent != 1
-        || status.namespace_pid != std::process::id()
-        || !status.no_new_privs
-        || status.inheritable != 0
-        || status.permitted != 0
-        || status.effective != 0
-        || status.bounding != 0
-        || status.ambient != 0
-    {
-        return Err(denied("ARP lab role retained privilege"));
-    }
-    let mut byte = [0];
-    loop {
-        match io::stdin().read(&mut byte) {
-            Ok(0) => return Ok(()),
-            Ok(_) => {
-                return Err(io::Error::new(
-                    io::ErrorKind::InvalidData,
-                    "ARP lab role received unexpected input",
-                ));
-            }
-            Err(error) if error.kind() == io::ErrorKind::Interrupted => {}
-            Err(error) => return Err(error),
-        }
-    }
 }
 
 fn close_extra_descriptors() -> io::Result<()> {

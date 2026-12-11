@@ -7,7 +7,6 @@ fn main() {
             .and_then(|value| value.parse::<u64>().ok())
             .ok_or_else(|| std::io::Error::other("invalid ARP lab timeout"))
             .and_then(l2_active_linux::run_arp_lab_supervisor),
-        (Some(mode), None, None) if mode == "--arp-lab-role" => l2_active_linux::run_arp_lab_role(),
         _ => {
             eprintln!("invalid helper arguments");
             std::process::exit(1);
