@@ -202,7 +202,8 @@ fn check_message(message: &nix::sys::socket::RecvMsg<'_, '_, ()>, peer: Peer) ->
     if let Some(error) = close_error {
         return Err(error);
     }
-    if count == 0 {
+    // Linux attaches credentials to an empty seqpacket but not to stream-style EOF
+    if count == 0 && !verified && !extra && !truncated {
         return Err(io::Error::new(
             io::ErrorKind::BrokenPipe,
             "active helper closed its channel",
@@ -214,7 +215,7 @@ fn check_message(message: &nix::sys::socket::RecvMsg<'_, '_, ()>, peer: Peer) ->
             "unexpected helper peer credentials",
         ));
     }
-    if truncated || !verified || extra || count > wire::MAX_RECORD {
+    if count == 0 || truncated || !verified || extra || count > wire::MAX_RECORD {
         return Err(io::Error::new(
             io::ErrorKind::InvalidData,
             "invalid helper record or ancillary data",
