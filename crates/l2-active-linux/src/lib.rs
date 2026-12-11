@@ -5,6 +5,9 @@ mod discovery;
 mod selector;
 mod vlan;
 
+#[cfg(target_os = "linux")]
+mod arp_lab;
+
 #[cfg(all(test, target_os = "linux"))]
 #[path = "../tests/support/child_mode.rs"]
 mod child_mode;
@@ -70,6 +73,17 @@ pub use client::HelperLink;
 #[cfg(target_os = "linux")]
 #[doc(hidden)]
 pub use worker::run_helper;
+
+#[cfg(target_os = "linux")]
+#[doc(hidden)]
+pub use arp_lab::run_supervisor as run_arp_lab_supervisor;
+
+#[cfg(target_os = "linux")]
+#[doc(hidden)]
+pub use arp_lab::run_role as run_arp_lab_role;
+
+#[cfg(target_os = "linux")]
+pub use arp_lab::{ArpLabCompletion, ArpLabEvidence, ArpLabReport, ArpLabRun, run_arp_lab};
 
 pub use admission::select_arp_source;
 pub use discovery::{InterfaceInfo, Ipv4Assignment, discover, discover_until};

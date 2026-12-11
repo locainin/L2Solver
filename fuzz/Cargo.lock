@@ -836,7 +836,9 @@ dependencies = [
 name = "l2-active-linux"
 version = "0.1.0"
 dependencies = [
+ "getrandom 0.3.4",
  "l2-active",
+ "l2-canary",
  "l2-capture",
  "l2-onpath",
  "netlink-packet-core",
@@ -846,6 +848,7 @@ dependencies = [
  "nix",
  "rscap",
  "rustix",
+ "serde_json",
 ]
 
 [[package]]
