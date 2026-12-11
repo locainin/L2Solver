@@ -118,11 +118,11 @@ cat > "$commands_dir/tshark" <<'COMMAND'
 set -euo pipefail
 [[ $1 == --version ]]
 if [[ $TEST_CASE == wrong_version ]]; then
-  printf '%s\n' 'TShark (Wireshark) 4.6.8.'
-elif [[ $TEST_CASE == wrong_version_prefix ]]; then
-  printf '%s\n' 'TShark (Wireshark) 4.6.90.'
-else
   printf '%s\n' 'TShark (Wireshark) 4.6.9.'
+elif [[ $TEST_CASE == wrong_version_prefix ]]; then
+  printf '%s\n' 'TShark (Wireshark) 4.6.100.'
+else
+  printf '%s\n' 'TShark (Wireshark) 4.6.10.'
 fi
 if [[ $TEST_CASE == version_failure ]]; then exit 23; fi
 COMMAND
@@ -157,7 +157,7 @@ grep -Fxq -- 'wireshark-common wireshark-common/install-setuid boolean false' "$
 grep -Fq -- 'apt-get -o Acquire::Retries=5 update' "$case_dir/sudo" || fail 'update retries'
 grep -Fq -- 'apt-get -o Acquire::Retries=5 install' "$case_dir/sudo" || fail 'install retries'
 for package in tshark wireshark-common libwireshark19 libwiretap16 libwsutil17 libwireshark-data; do
-  grep -Fq -- "$package=4.6.9-1~ubuntu24.04.0~ppa1" "$case_dir/sudo" || fail "pinned package: $package"
+  grep -Fq -- "$package=4.6.10-1~ubuntu24.04.0~ppa2" "$case_dir/sudo" || fail "pinned package: $package"
 done
 
 # A rejected key must never reach root-owned repository configuration

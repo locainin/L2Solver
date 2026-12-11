@@ -23,7 +23,7 @@ fn identity(directory: &Path, job: Option<&Job>) -> Value {
 fn unqualified_versions() -> Result<(), Box<dyn Error>> {
     let directory = tempfile::tempdir()?;
     let executable = directory.path().join("tshark");
-    for version in ["4.4.18", "4.6.8", "4.7.4", "4.6.9-rc1"] {
+    for version in ["4.4.18", "4.4.19", "4.6.8", "4.6.9", "4.7.4", "4.6.10-rc1"] {
         script(&executable, &format!("printf 'TShark {version}\\n'"))?;
         let result = identity(directory.path(), None);
         assert_eq!(

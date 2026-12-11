@@ -7,7 +7,8 @@ if [[ $(lsb_release -is) != Ubuntu || $(lsb_release -cs) != noble || $(dpkg --pr
   exit 1
 fi
 
-version='4.6.9-1~ubuntu24.04.0~ppa1'
+# Keep every ABI-coupled package on the same reviewed security release
+version='4.6.10-1~ubuntu24.04.0~ppa2'
 fingerprint='A2E402B85A4B70CD78D8A3D9D875551314ECA0F0'
 scratch_dir=$(mktemp -d)
 trap 'rm -rf -- "$scratch_dir"' EXIT
@@ -61,6 +62,6 @@ if ! banner=$(tshark --version); then
   exit 1
 fi
 case ${banner%%$'\n'*} in
-  'TShark (Wireshark) 4.6.9'|'TShark (Wireshark) 4.6.9.'|'TShark (Wireshark) 4.6.9 '*) ;;
-  *) printf '%s\n' 'unexpected TShark version; expected 4.6.9' >&2; exit 1 ;;
+  'TShark (Wireshark) 4.6.10'|'TShark (Wireshark) 4.6.10.'|'TShark (Wireshark) 4.6.10 '*) ;;
+  *) printf '%s\n' 'unexpected TShark version; expected 4.6.10' >&2; exit 1 ;;
 esac
