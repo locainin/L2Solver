@@ -4,7 +4,6 @@ use std::{
     fs::{self, File},
     io::{self, Read},
     os::unix::fs::MetadataExt,
-    path::Path,
     process::{Child, Command, Stdio},
     thread,
     time::{Duration, Instant},
@@ -19,6 +18,15 @@ use super::{
 };
 
 const ROLE_START_LIMIT: Duration = Duration::from_secs(3);
+const SYSCTL: &str = "/usr/sbin/sysctl";
+const ROLE_HOLDER: &str = concat!(
+    "for descriptor_path in /proc/self/fd/*; do ",
+    "descriptor=${descriptor_path##*/}; ",
+    "[[ $descriptor =~ ^[0-9]+$ ]] || exit 125; ",
+    "if (( descriptor > 2 )); then exec {descriptor}>&-; fi; ",
+    "done; ",
+    "if IFS= read -r -n 1 -d \"\" unexpected || [[ -n $unexpected ]]; then exit 125; fi"
+);
 
 pub(super) struct Topology {
     scope: NamespaceSet,
@@ -31,13 +39,12 @@ impl Topology {
     pub(super) fn start(
         scope: NamespaceSet,
         outer_uid: u32,
-        executable: &Path,
         deadline: Instant,
     ) -> io::Result<Self> {
         let mut roles = [
-            Role::start(&scope, outer_uid, executable, deadline)?,
-            Role::start(&scope, outer_uid, executable, deadline)?,
-            Role::start(&scope, outer_uid, executable, deadline)?,
+            Role::start(&scope, outer_uid, deadline)?,
+            Role::start(&scope, outer_uid, deadline)?,
+            Role::start(&scope, outer_uid, deadline)?,
         ];
         distinct_roles(&roles)?;
         // Role holders have already discarded every capability
@@ -149,17 +156,11 @@ fn configure_role(
     let pid = role.pid_text();
     role_exec(
         &pid,
-        "/usr/bin/sysctl",
+        SYSCTL,
         &["-q", "-w", "net.ipv4.ip_forward=0"],
         deadline,
     )?;
-    if role_exec(
-        &pid,
-        "/usr/bin/sysctl",
-        &["-n", "net.ipv4.ip_forward"],
-        deadline,
-    )? != b"0\n"
-    {
+    if role_exec(&pid, SYSCTL, &["-n", "net.ipv4.ip_forward"], deadline)? != b"0\n" {
         return Err(io::Error::other("ARP lab role forwarding remained enabled"));
     }
 
@@ -276,12 +277,31 @@ fn role_exec(pid: &str, executable: &str, args: &[&str], deadline: Instant) -> i
     command::run(Program::NamespaceEnter, &command, deadline)
 }
 
-pub(super) fn role_command(executable: &Path) -> Command {
+pub(super) fn role_command() -> Command {
     let mut command = Command::new("/usr/bin/unshare");
+    // Inert roles must not re-execute the installed file-capability helper
     command
-        .args(["--net", "--"])
-        .arg(executable)
-        .arg("--arp-lab-role")
+        .args([
+            "--net",
+            "--",
+            "/usr/bin/setpriv",
+            "--no-new-privs",
+            "--securebits",
+            "+noroot,+noroot_locked,+no_setuid_fixup,+no_setuid_fixup_locked",
+            "--inh-caps",
+            "-all",
+            "--ambient-caps",
+            "-all",
+            "--bounding-set",
+            "-all",
+            "--",
+            "/usr/bin/bash",
+            "--noprofile",
+            "--norc",
+            "-c",
+            ROLE_HOLDER,
+        ])
+        // Prevent BASH_ENV and locale hooks from altering the fixed role holder
         .env_clear()
         .stdin(Stdio::piped())
         .stdout(Stdio::null())
@@ -302,14 +322,9 @@ struct Role {
 }
 
 impl Role {
-    fn start(
-        supervisor: &NamespaceSet,
-        outer_uid: u32,
-        executable: &Path,
-        deadline: Instant,
-    ) -> io::Result<Self> {
+    fn start(supervisor: &NamespaceSet, outer_uid: u32, deadline: Instant) -> io::Result<Self> {
         let initial_scope = NamespaceSet::current()?;
-        let child = role_command(executable).spawn()?;
+        let child = role_command().spawn()?;
         let mut role = Self {
             child: Some(child),
             scope: initial_scope,

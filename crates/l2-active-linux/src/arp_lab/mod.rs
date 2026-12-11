@@ -19,4 +19,4 @@ mod trial;
 
 pub use client::{ArpLabRun, run as run_arp_lab};
 pub use report::{ArpLabCompletion, ArpLabEvidence, ArpLabReport};
-pub use supervisor::{run_role, run_supervisor};
+pub use supervisor::run_supervisor;

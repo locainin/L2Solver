@@ -37,20 +37,6 @@ pub(super) fn finish_role_setup() -> io::Result<()> {
     verify(FINAL, EXEC_FINAL, FINAL)
 }
 
-pub(super) fn drop_role_privileges() -> io::Result<()> {
-    if !thread::no_new_privs()? || thread::capabilities_secure_bits()? != SECURE_BITS {
-        return Err(denied("ARP lab role privilege boundary is missing"));
-    }
-    thread::clear_ambient_capability_set()?;
-    restrict_bounding(CapabilitySet::empty())?;
-    set_sets(CapabilitySet::empty(), CapabilitySet::empty())?;
-    verify(
-        CapabilitySet::empty(),
-        CapabilitySet::empty(),
-        CapabilitySet::empty(),
-    )
-}
-
 fn set_sets(permitted: CapabilitySet, inheritable: CapabilitySet) -> io::Result<()> {
     thread::set_capabilities(
         None,

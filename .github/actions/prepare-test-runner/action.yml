@@ -9,7 +9,7 @@ runs:
         sudo apt-get update
         sudo DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends \
           apparmor binutils build-essential curl dbus-user-session ethtool fish gnupg iproute2 iputils-ping \
-          libcap-dev libcap2-bin libpcap-dev lsb-release meson ninja-build pkg-config python3-pytest \
+          libcap-dev libcap2-bin libpcap-dev lsb-release meson ninja-build pkg-config procps python3-pytest \
           python3-pytest-subtests python3-scapy ripgrep strace tcpdump xz-utils zsh
 
     - name: Verify and install Bubblewrap
