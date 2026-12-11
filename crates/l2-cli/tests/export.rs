@@ -2425,7 +2425,7 @@ fn install_tshark_for_protocol(
     let script = r#"#!/bin/sh
 set -eu
 if [ "$1" = -n ] && [ "$2" = -v ]; then
-  printf '%s\n' 'TShark (Wireshark) 4.6.9'
+  printf '%s\n' 'TShark (Wireshark) 4.6.10'
   exit 0
 fi
 if [ "$1" = -G ] && [ "$2" = currentprefs ]; then
