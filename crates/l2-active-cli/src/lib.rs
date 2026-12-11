@@ -28,6 +28,10 @@ mod test_support;
 
 mod arguments;
 #[cfg(target_os = "linux")]
+mod arp_lab;
+#[cfg(target_os = "linux")]
+mod arp_lab_output;
+#[cfg(target_os = "linux")]
 mod arp_output;
 mod capabilities;
 #[cfg(target_os = "linux")]
@@ -76,9 +80,9 @@ mod vlan_arguments;
 mod vlan_assessment;
 
 pub use arguments::{
-    ActiveArgs, ActiveCommand, ArpCommand, ArpProbeArgs, Cli, DhcpCommand, DhcpProbeArgs,
-    Dot1xCommand, Dot1xProbeArgs, InterfaceArgs, ListenArgs, ListenCommand, NdpCommand,
-    NdpProbeArgs, OutputFormat, SessionArgs,
+    ActiveArgs, ActiveCommand, ArpCommand, ArpLabArgs, ArpProbeArgs, Cli, DhcpCommand,
+    DhcpProbeArgs, Dot1xCommand, Dot1xProbeArgs, InterfaceArgs, ListenArgs, ListenCommand,
+    NdpCommand, NdpProbeArgs, OutputFormat, SessionArgs,
 };
 pub use error::{Error, write_error};
 pub use execution::{ActiveOutcome, execute};

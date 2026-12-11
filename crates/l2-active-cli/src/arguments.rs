@@ -147,6 +147,20 @@ pub struct InterfaceArgs {
 pub enum ArpCommand {
     /// Send one ARP request and correlate observed replies
     Probe(ArpProbeArgs),
+    /// Run the fixed ARP redirection self-test in an isolated lab
+    Lab(ArpLabArgs),
+}
+
+/// Trusted helper selection and one finite isolated-lab deadline
+#[derive(Clone, Debug, Eq, Args, PartialEq)]
+pub struct ArpLabArgs {
+    /// Absolute path to the trusted helper when it is not beside this program
+    #[arg(long, value_name = "PATH", value_parser = absolute_helper)]
+    pub helper: Option<PathBuf>,
+
+    /// Maximum complete lab time in milliseconds
+    #[arg(long, default_value_t = 10_000, value_parser = clap::value_parser!(u64).range(1..=l2_active::MAX_TIMEOUT.as_secs() * 1_000))]
+    pub timeout_ms: u64,
 }
 
 /// Supported bounded DHCP operations
@@ -295,6 +309,15 @@ pub struct ArpProbeArgs {
 
 pub fn interface_selector(name: &str) -> Result<InterfaceSelector, String> {
     InterfaceSelector::new(name).map_err(|error| error.to_string())
+}
+
+fn absolute_helper(value: &str) -> Result<PathBuf, String> {
+    let path = PathBuf::from(value);
+    if path.is_absolute() {
+        Ok(path)
+    } else {
+        Err("helper path must be absolute".into())
+    }
 }
 
 pub fn ipv4_address(value: &str) -> Result<Ipv4Addr, String> {

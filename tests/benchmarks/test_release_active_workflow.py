@@ -11,9 +11,11 @@ from benchmarks.package_release import OBSERVED_BUILD_COMMAND
 
 ROOT = Path(__file__).resolve().parents[2]
 PASSIVE_PARENT = "live_namespace"
+STANDALONE_PARENT = "dhcp::dhcp_cli_observes_owned_veth_offer_and_confirms_helper_cleanup"
 
 REQUIRED_PARENTS = (
-    "dhcp::dhcp_cli_observes_owned_veth_offer_and_confirms_helper_cleanup",
+    "arp_lab::private_lab",
+    STANDALONE_PARENT,
     "ndp::ndp_cli_observes_owned_veth_advertisement_and_confirms_cleanup",
     "ndp::global_ndp_cli_requires_a_direct_route_and_observes_the_reply",
     "listen::receive_only_cli_commands_observe_owned_veth_frames_and_release_memberships",
@@ -44,6 +46,20 @@ def test_release_runs_the_extracted_application_before_upload():
     assert command in workflow
     assert workflow.index("Build Linux release candidate") < workflow.index(command)
     assert workflow.index(command) < workflow.index("Upload unqualified review candidate")
+
+
+def test_capability_bearing_arp_lab():
+    workflow = (ROOT / ".github/workflows/release-linux.yml").read_text()
+    step = workflow.split("- name: Check capability-bearing ARP lab", 1)[1]
+    step = step.split("\n      - name:", 1)[0]
+    assert "sudo setcap cap_net_raw=ep" in step
+    assert "l2solver-candidate/l2solver-active-helper" in step
+    assert "L2_TEST_ACTIVE_BINARY" in step
+    assert "L2_TEST_ACTIVE_HELPER" in step
+    assert "test(=arp_lab::private_lab)" in step
+    assert "trap cleanup_capability EXIT" in step
+    assert "sudo setcap -r" in step
+    assert "trap - EXIT" in step
 
 
 def test_release_gate_rejects_an_archive_without_a_helper_and_removes_scratch(tmp_path):
@@ -193,7 +209,7 @@ def test_release_gate_runs_every_exact_parent_with_the_archived_pair(tmp_path):
     assert Path(active).name == "l2solver-active"
     assert Path(helper).name == "l2solver-active-helper"
     assert Path(active).parent == Path(helper).parent
-    assert f"test(={REQUIRED_PARENTS[0]})" in args
+    assert f"test(={STANDALONE_PARENT})" in args
 
 
 def test_release_gate_stops_when_any_exact_parent_is_missing(tmp_path):
