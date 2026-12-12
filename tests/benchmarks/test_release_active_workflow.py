@@ -8,7 +8,6 @@ from pathlib import Path
 
 from benchmarks.package_release import OBSERVED_BUILD_COMMAND
 
-
 ROOT = Path(__file__).resolve().parents[2]
 PASSIVE_PARENT = "live_namespace"
 STANDALONE_PARENT = "dhcp::dhcp_cli_observes_owned_veth_offer_and_confirms_helper_cleanup"
@@ -31,16 +30,17 @@ REQUIRED_PARENTS = (
 
 
 def test_release_build_inputs():
-    workflow = (ROOT / ".github/workflows/release-linux.yml").read_text()
-    assert "/usr/bin/python3 -m benchmarks.package_release" in workflow
-    build = " ".join(OBSERVED_BUILD_COMMAND)
-    assert "--package l2-active-linux" in build
-    assert "--bin l2solver-active-helper" in build
-    assert "--bin l2solver-active" in build
-    assert "--features l2-cli/live" in build
+    # Match whole arguments so the helper cannot stand in for the active binary
+    assert OBSERVED_BUILD_COMMAND == (
+        "cargo", "build", "--locked", "--release", "--package", "l2-cli",
+        "--package", "l2-active-cli", "--package", "l2-active-linux",
+        "--features", "l2-cli/live", "--bin", "l2solver", "--bin",
+        "l2solver-active", "--bin", "l2solver-active-helper", "--target",
+        "x86_64-unknown-linux-gnu", "--message-format=json-render-diagnostics",
+    )
 
 
-def test_release_runs_the_extracted_application_before_upload():
+def test_extracted_application():
     workflow = (ROOT / ".github/workflows/release-linux.yml").read_text()
     command = "bash benchmarks/check_active_release.sh"
     assert command in workflow

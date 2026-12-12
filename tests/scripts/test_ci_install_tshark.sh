@@ -74,6 +74,8 @@ cat > "$commands_dir/sudo" <<'COMMAND'
 #!/usr/bin/env bash
 set -euo pipefail
 printf '%s\n' "$*" >> "$TRACE_DIR/sudo"
+# Any later root command after a failed refresh must also fail the test
+if [[ -e $TRACE_DIR/update ]]; then : > "$TRACE_DIR/after-update"; fi
 case $1 in
   install)
     [[ $# == 6 && $2 == -m && $3 == 0644 && $4 == -- ]]
@@ -85,21 +87,31 @@ case $1 in
     ;;
   debconf-set-selections) cat > "$TRACE_DIR/debconf" ;;
   apt-get)
-    [[ $# == 10 && $2 == -o && $3 == Dir::Etc::sourcelist=sources.list.d/wireshark-stable-ppa.list ]]
+    [[ $# == 12 && $2 == -o && $3 == Dir::Etc::sourcelist=sources.list.d/wireshark-stable-ppa.list ]]
     [[ $4 == -o && $5 == Dir::Etc::sourceparts=/dev/null ]]
     [[ $6 == -o && $7 == APT::Get::List-Cleanup=0 ]]
-    [[ $8 == -o && $9 == Acquire::Retries=5 && ${10} == update ]]
+    [[ $8 == -o && $9 == Acquire::Retries=5 ]]
+    [[ ${10} == -o && ${11} == APT::Update::Error-Mode=any && ${12} == update ]]
     : > "$TRACE_DIR/update"
     [[ $TEST_CASE != update_failure ]]
     ;;
   env)
     [[ $2 == DEBIAN_FRONTEND=noninteractive && $3 == apt-get ]]
     [[ $4 == -o && $5 == Acquire::Retries=5 && $6 == install ]]
+    : > "$TRACE_DIR/apt-install"
     [[ $TEST_CASE != install_failure ]]
     ;;
   *) exit 1 ;;
 esac
 COMMAND
+
+cat > "$commands_dir/apt-get" <<'COMMAND'
+#!/usr/bin/env bash
+set -euo pipefail
+: > "$TRACE_DIR/apt-install"
+exit 99
+COMMAND
+ln -s apt-get "$commands_dir/apt"
 
 cat > "$commands_dir/stat" <<'COMMAND'
 #!/usr/bin/env bash
@@ -159,6 +171,7 @@ grep -Fxq -- 'https://keyserver.ubuntu.com/pks/lookup?op=get&search=0xA2E402B85A
 grep -Fxq -- 'deb [arch=amd64 signed-by=/usr/share/keyrings/wireshark-stable-ppa.gpg] https://ppa.launchpadcontent.net/wireshark-dev/stable/ubuntu noble main' "$case_dir/source" || fail 'scoped PPA source'
 grep -Fxq -- 'wireshark-common wireshark-common/install-setuid boolean false' "$case_dir/debconf" || fail 'unprivileged dumpcap selection'
 [[ -e $case_dir/update ]] || fail 'scoped PPA update'
+[[ -e $case_dir/apt-install ]] || fail 'package installation was not recorded'
 grep -Fq -- 'apt-get -o Acquire::Retries=5 install' "$case_dir/sudo" || fail 'install retries'
 for package in tshark wireshark-common libwireshark19 libwiretap16 libwsutil17 libwireshark-data; do
   grep -Fq -- "$package=4.6.10-1~ubuntu24.04.0~ppa2" "$case_dir/sudo" || fail "pinned package: $package"
@@ -179,7 +192,7 @@ for case_name in update_failure install_failure unsafe_mode unsafe_capabilities 
   [[ $case_result != 0 ]] || fail "$case_name: expected failure"
 done
 [[ -e $scratch_dir/update_failure/update ]] || fail 'failed update was not attempted'
-if grep -Fq -- 'apt-get -o Acquire::Retries=5 install' "$scratch_dir/update_failure/sudo"; then fail 'install attempted after failed update'; fi
+[[ ! -e $scratch_dir/update_failure/apt-install && ! -e $scratch_dir/update_failure/after-update ]] || fail 'install attempted after failed update'
 grep -Fq -- 'failed to check TShark version' "$scratch_dir/version_failure/stderr" || fail 'failed version command diagnostic'
 
 printf '%s\n' 'tshark installer tests passed'
