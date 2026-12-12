@@ -2,7 +2,7 @@ use super::{frames, support::capture, vlan};
 use l2_workbench::{
     evidence::{Case, Node, ReceiptVerificationLimits, SourceRange, verify_index_flow_selection},
     reconstruction::Limits,
-    store::{Options, Store},
+    store::{FlowCohortCoverage, Options, Store},
 };
 use rusqlite::{Connection, params};
 use serde_json::json;
@@ -173,15 +173,16 @@ fn flow_source() -> Result<(), Box<dyn Error>> {
             connection.execute(update, params![flow, other.source_id])?,
             1
         );
-        let error = store
-            .investigate_flows(&flows, limits)
-            .err()
-            .ok_or("foreign membership must fail")?;
-        assert!(
-            error.to_string().contains(
+        // Prefix counts come from SQL while complete cohorts can count the visited rows
+        for budget in [limits, Limits::default()] {
+            let error = store
+                .investigate_flows(&flows, budget)
+                .err()
+                .ok_or("foreign membership must fail")?;
+            assert!(error.to_string().contains(
                 "selected flow counts disagree with the source-local cohort packet count"
-            )
-        );
+            ));
+        }
         assert_eq!(
             connection.execute(update, params![original, other.source_id])?,
             1
@@ -545,8 +546,12 @@ fn pair_chunks_follow_capture_order() -> Result<(), Box<dyn Error>> {
         frames::tcp_ports(false, (40_000, 80), 100, 2, b"")?,
         frames::tcp_ports(false, (41_000, 80), 100, 2, b"")?,
         frames::tcp_ports(false, (42_000, 80), 100, 2, b"")?,
+        frames::tcp_ports(false, (43_000, 80), 100, 2, b"")?,
+        frames::tcp_ports(false, (44_000, 80), 100, 2, b"")?,
     ];
-    store.ingest("split-pair.pcap", Cursor::new(capture(&packets)?))?;
+    let source = store.ingest("split-pair.pcap", Cursor::new(capture(&packets)?))?;
+    let id = |number| flow_id(&store, &source.source_id, number);
+    let [a, b, c, d] = [id(1)?, id(2)?, id(3)?, id(4)?];
 
     let limits = Limits {
         frames: 2,
@@ -562,30 +567,34 @@ fn pair_chunks_follow_capture_order() -> Result<(), Box<dyn Error>> {
                 .iter()
                 .map(|flow| flow.id)
                 .collect::<Vec<_>>(),
+            analysis.packet_flow_ids,
         ));
         Ok(())
     })?;
 
-    assert_eq!(chunks.len(), 1);
-    let first_chunk = chunks.first().ok_or("cohort chunk is missing")?;
-    assert!(first_chunk.0);
-    assert_eq!(first_chunk.1.len(), 2);
-    assert_eq!(coverage.split_groups, 1);
-    assert_eq!(coverage.incomplete_groups, 1);
-    assert_eq!(coverage.singleton_chunks_skipped, 1);
-    let mut repeated = Vec::new();
-    store.visit_ip_pair_cohort_analyses(limits, |analysis| {
-        repeated.push((
-            analysis.split,
-            analysis
-                .member_flows
-                .iter()
-                .map(|flow| flow.id)
-                .collect::<Vec<_>>(),
-        ));
-        Ok(())
-    })?;
-    assert_eq!(repeated, chunks);
+    assert_eq!(
+        chunks,
+        [
+            (true, vec![a, b], vec![(1, a), (2, b)]),
+            (true, vec![c, d], vec![(3, c), (4, d)]),
+        ]
+    );
+    assert_eq!(
+        coverage,
+        FlowCohortCoverage {
+            multi_flow_groups: 1,
+            split_groups: 1,
+            incomplete_groups: 1,
+            analysis_chunks: 2,
+            complete_chunks: 2,
+            reanalyzed_flows: 4,
+            selected_records: 5,
+            retained_records: 4,
+            omitted_records: 1,
+            singleton_chunks_skipped: 1,
+            ..FlowCohortCoverage::default()
+        }
+    );
     Ok(())
 }
 
@@ -611,6 +620,98 @@ fn visitor_error_cleans_spools() -> Result<(), Box<dyn Error>> {
     })?;
     assert_eq!(visited, 1);
     assert_eq!(coverage.multi_flow_groups, 1);
+    Ok(())
+}
+
+#[test]
+fn pair_rejects_damaged_rows() -> Result<(), Box<dyn Error>> {
+    let temporary = tempfile::tempdir()?;
+    let mut store = Store::create(temporary.path(), Options::default())?;
+    let packets = [
+        frames::tcp_ports(false, (40_000, 80), 100, 2, b"")?,
+        frames::tcp_ports(false, (41_000, 80), 100, 2, b"")?,
+    ];
+    let source = store.ingest("damaged-flow.pcap", Cursor::new(capture(&packets)?))?;
+    let other = store.ingest("other.pcap", Cursor::new(capture(&packets[..1])?))?;
+    let flow = flow_id(&store, &source.source_id, 1)?;
+    let foreign = flow_id(&store, &other.source_id, 1)?;
+    let connection = Connection::open(temporary.path().join("index.sqlite"))?;
+    connection.pragma_update(None, "foreign_keys", false)?;
+    let limits = Limits {
+        frames: 1,
+        ..Limits::default()
+    };
+    // Each flow would be skipped as a singleton under this budget
+    let reject = |budget| {
+        store
+            .visit_ip_pair_cohort_analyses(budget, |_| Ok(()))
+            .err()
+            .ok_or("damaged pair must fail")
+    };
+    for number in [-1_i64, 0, 3] {
+        connection.execute(
+            "UPDATE packets SET number=?1 WHERE flow=?2",
+            params![number, flow],
+        )?;
+        for budget in [limits, Limits::default()] {
+            reject(budget)?;
+        }
+    }
+    connection.execute("UPDATE packets SET number=1 WHERE flow=?1", [flow])?;
+
+    let swap = "UPDATE flows SET a=b,b=a,ap=bp,bp=ap WHERE id=?1";
+    connection.execute(swap, [flow])?;
+    assert!(reject(limits)?.to_string().contains("noncanonical"));
+    connection.execute(swap, [flow])?;
+
+    // Keep a local packet on the flow so filtering out the foreign row would hide the damage
+    let reassign =
+        "UPDATE packets SET flow=?1 WHERE source=(SELECT id FROM sources WHERE sha256=?2)";
+    assert_eq!(
+        connection.execute(reassign, params![flow, other.source_id])?,
+        1
+    );
+    for budget in [limits, Limits::default()] {
+        let error = reject(budget)?;
+        assert!(error.to_string().contains("incomplete flow metadata"));
+    }
+    assert_eq!(
+        connection.execute(reassign, params![foreign, other.source_id])?,
+        1
+    );
+
+    connection.execute("UPDATE packets SET flow=0 WHERE flow=?1", [flow])?;
+    connection.execute("UPDATE flows SET id=0 WHERE id=?1", [flow])?;
+
+    let error = reject(limits)?;
+    assert!(
+        error
+            .to_string()
+            .contains("indexed flow IDs must be positive")
+    );
+    Ok(())
+}
+
+#[test]
+fn pair_rejects_empty_flow() -> Result<(), Box<dyn Error>> {
+    let temporary = tempfile::tempdir()?;
+    let mut store = Store::create(temporary.path(), Options::default())?;
+    let packets = [
+        frames::tcp_ports(false, (40_000, 80), 100, 2, b"")?,
+        frames::tcp_ports(false, (41_000, 80), 100, 2, b"")?,
+        frames::tcp_ports(false, (42_000, 80), 100, 2, b"")?,
+    ];
+    let source = store.ingest("empty-flow.pcap", Cursor::new(capture(&packets)?))?;
+    let flow = flow_id(&store, &source.source_id, 3)?;
+    let connection = Connection::open(temporary.path().join("index.sqlite"))?;
+    connection.pragma_update(None, "foreign_keys", false)?;
+    connection.execute("DELETE FROM packets WHERE flow=?1", [flow])?;
+
+    assert!(
+        store
+            .visit_ip_pair_cohort_analyses(Limits::default(), |_| Ok(()))
+            .is_err()
+    );
     Ok(())
 }
 

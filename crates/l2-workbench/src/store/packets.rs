@@ -1,7 +1,7 @@
 use super::{Packet, Result, Source, Store, context::Context, invalid, paths};
 use crate::evidence::SourceRange;
 use l2_capture::{CaptureLocator, CapturedFrame};
-use rusqlite::{Connection, OptionalExtension, Row, params};
+use rusqlite::{Connection, Row, params};
 use sha2::{Digest, Sha256};
 use std::{
     fs::File,
@@ -93,36 +93,46 @@ pub(super) fn read_frame(
     Ok(CapturedFrame::new(bytes, metadata)?)
 }
 
+// Both lookups return the same source columns before any flow-specific fields
+pub(super) fn source_row(row: &Row<'_>) -> Result<Source> {
+    Ok(Source {
+        source_id: row.get(0)?,
+        label: row.get(1)?,
+        bytes: row.get(2)?,
+        packets: row.get(3)?,
+        collection_summary: crate::capture_collection::from_json(&row.get::<_, String>(4)?)?,
+    })
+}
+
 impl Store {
+    pub(super) fn retained_source(&self, source_id: &str) -> Result<Source> {
+        let mut statement = self.connection.prepare(
+            "SELECT sha256,label,bytes,packets,collection_summary FROM sources WHERE sha256=?1",
+        )?;
+        let mut rows = statement.query([source_id])?;
+        source_row(
+            rows.next()?
+                .ok_or_else(|| invalid("indexed source was not found"))?,
+        )
+    }
+
     /// Locate one flow's original source and its packet-row count
     ///
     /// # Errors
     /// Returns an error for a missing tuple or malformed stored source metadata
     pub(super) fn flow_source(&self, flow: i64) -> Result<(Source, u64)> {
-        let retained: Option<(String, String, u64, u64, String)> = self
-            .connection
-            .query_row(
-                "SELECT s.sha256,s.label,s.bytes,s.packets,s.collection_summary FROM flows f JOIN sources s ON s.id=f.source WHERE f.id=?1",
-                [flow],
-                |row| Ok((row.get(0)?,row.get(1)?,row.get(2)?,row.get(3)?,row.get(4)?)),
-            )
-            .optional()?;
-        let (source_id, label, bytes, packets, stored) =
-            retained.ok_or_else(|| invalid(format!("indexed flow {flow} was not found")))?;
-        let source = Source {
-            source_id,
-            label,
-            bytes,
-            packets,
-            collection_summary: crate::capture_collection::from_json(&stored)?,
-        };
-        let records = self.connection.query_row(
-            "SELECT COUNT(*) FROM packets WHERE flow=?1",
-            [flow],
-            |row| row.get(0),
+        let mut statement = self.connection.prepare(
+            "SELECT s.sha256,s.label,s.bytes,s.packets,s.collection_summary,
+                    (SELECT COUNT(*) FROM packets p WHERE p.flow=f.id)
+             FROM flows f JOIN sources s ON s.id=f.source WHERE f.id=?1",
         )?;
-        Ok((source, records))
+        let mut rows = statement.query([flow])?;
+        let row = rows
+            .next()?
+            .ok_or_else(|| invalid(format!("indexed flow {flow} was not found")))?;
+        Ok((source_row(row)?, row.get(5)?))
     }
+
     /// Look up one original source record without scanning unrelated packets
     ///
     /// # Errors

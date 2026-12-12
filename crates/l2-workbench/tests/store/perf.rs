@@ -9,6 +9,7 @@ use l2_workbench::{
 use std::{error::Error, hint::black_box, io::Cursor, time::Instant};
 
 const RECORDS: usize = 10_000;
+const DENSITIES: [usize; 6] = [64, 32, 16, 8, 4, 2];
 
 #[test]
 #[ignore = "manual performance contract"]
@@ -199,6 +200,7 @@ fn validate(fixture: &Fixture, result: &BuildResult) -> Result<String, Box<dyn E
 }
 
 type GroupPackets = Vec<(u32, i64)>;
+type PrefixPackets = Vec<Vec<u32>>;
 
 fn pair_frame(
     group: usize,
@@ -217,6 +219,14 @@ fn pair_frame(
         bytes,
         frame.metadata().clone(),
     )?)
+}
+
+fn direct_pair(packets: &GroupPackets) -> Result<[i64; 2], Box<dyn Error>> {
+    // Reverse capture order to exercise the direct selection contract
+    Ok([
+        packets.last().ok_or("pair packet missing")?.1,
+        packets.first().ok_or("pair packet missing")?.1,
+    ])
 }
 
 fn pair_fixture(
@@ -261,8 +271,6 @@ fn pair_fixture(
         maps.push(packets);
     }
     let first = maps.first().ok_or("pair group missing")?;
-    let first_flow = first.first().ok_or("pair packet missing")?.1;
-    let second_flow = first.last().ok_or("pair packet missing")?.1;
     let fixture = Fixture {
         _directory: directory,
         store,
@@ -271,7 +279,7 @@ fn pair_fixture(
         selected: u64::try_from(first.len())?,
         expected_packets: first.iter().map(|(number, _)| *number).collect(),
         frame_length,
-        flows: vec![second_flow, first_flow],
+        flows: direct_pair(first)?.to_vec(),
         limits: Limits::default(),
     };
     Ok((fixture, maps))
@@ -353,20 +361,50 @@ fn cohort_contract() -> Result<(), Box<dyn Error>> {
 }
 
 #[test]
+fn density_full_contract() -> Result<(), Box<dyn Error>> {
+    let (mut fixture, maps) = prefix_fixture(128)?;
+    assert_eq!(maps.first().ok_or("first density missing")?, &[1, 2]);
+    assert_eq!(
+        maps.get(2).ok_or("cutoff density missing")?,
+        &[5, 6, 15, 16, 17, 18, 19, 20]
+    );
+    assert_eq!(
+        maps.get(3).ok_or("dense selection missing")?,
+        &[7, 8, 21, 22, 23, 24, 25, 26, 27, 28, 29, 30, 31, 32, 33, 34]
+    );
+    for packets in &maps {
+        select_prefix_group(&mut fixture, packets)?;
+        let result = investigate(&fixture)?;
+        assert!(result.complete);
+        validate(&fixture, &result)?;
+    }
+    Ok(())
+}
+
+#[test]
 #[ignore = "manual performance contract"]
 fn cohort_perf() -> Result<(), Box<dyn Error>> {
     let name = std::env::var("L2_PAIR_BENCH_CASE").unwrap_or_else(|_| "sparse_many".to_owned());
     let iterations = iterations("L2_PAIR_BENCH_ITERS")?;
     let (fixture, maps) = match name.as_str() {
         "sparse_many" | "sparse_direct" => pair_fixture(64, RECORDS - 128, 1)?,
-        "dense" => pair_fixture(1, 0, 128)?,
+        "dense" | "dense_direct" => pair_fixture(1, 0, 128)?,
         _ => return Err(format!("unknown pair benchmark case: {name}").into()),
     };
     let direct_hash = validate(&fixture, &investigate(&fixture)?)?;
     let cohort_hash = sha256(&serde_json::to_vec(&cohort_hashes(&fixture, &maps)?)?);
+    let direct_groups = maps
+        .iter()
+        .map(direct_pair)
+        .collect::<Result<Vec<_>, _>>()?;
+    let operation = if name.ends_with("_direct") {
+        "investigate_flows"
+    } else {
+        "visit_ip_pair_cohort_analyses"
+    };
     let started = Instant::now();
     for _ in 0..iterations {
-        if name == "sparse_many" {
+        if operation == "visit_ip_pair_cohort_analyses" {
             black_box(fixture.store.visit_ip_pair_cohort_analyses(
                 Limits::default(),
                 |analysis| {
@@ -375,12 +413,18 @@ fn cohort_perf() -> Result<(), Box<dyn Error>> {
                 },
             )?);
         } else {
-            black_box(investigate(black_box(&fixture))?);
+            for flows in &direct_groups {
+                black_box(
+                    fixture
+                        .store
+                        .investigate_flows(black_box(flows), fixture.limits)?,
+                );
+            }
         }
     }
     let elapsed = started.elapsed();
     println!(
-        "case={name} iterations={iterations} source_records={} source_flows={} groups={} selected_per_group={} direct_case_sha256={direct_hash} cohort_cases_sha256={cohort_hash} elapsed_ns={}",
+        "case={name} operation={operation} iterations={iterations} source_records={} source_flows={} groups={} selected_per_group={} direct_case_sha256={direct_hash} cohort_cases_sha256={cohort_hash} elapsed_ns={}",
         fixture.source_records,
         fixture.store.inventory()?.flows,
         maps.len(),
@@ -390,10 +434,10 @@ fn cohort_perf() -> Result<(), Box<dyn Error>> {
     Ok(())
 }
 
-fn prefix_fixture(count: usize, divisors: [usize; 6]) -> Result<Fixture, Box<dyn Error>> {
+fn prefix_fixture(count: usize) -> Result<(Fixture, PrefixPackets), Box<dyn Error>> {
     let mut pairs = Vec::new();
     // Give each group its own two flows
-    for group in 0..divisors.len() {
+    for group in 0..DENSITIES.len() {
         let port = 40_000 + u16::try_from(group * 2)?;
         pairs.push((
             frames::tcp_ports(false, (port, 80), 0, 0x10, b"x")?,
@@ -402,12 +446,19 @@ fn prefix_fixture(count: usize, divisors: [usize; 6]) -> Result<Fixture, Box<dyn
     }
     // Keep the first two records of every selection near the start of the capture
     let mut frames = Vec::with_capacity(count);
+    let mut packets = Vec::with_capacity(DENSITIES.len());
     for (first, second) in &pairs {
+        let first_number = u32::try_from(frames.len() + 1)?;
         frames.extend([first.clone(), second.clone()]);
+        packets.push(vec![first_number, first_number + 1]);
     }
     // Add records until each pair reaches its share of the capture
-    for (divisor, (first, second)) in divisors.into_iter().zip(&pairs) {
+    for (group, (divisor, (first, second))) in DENSITIES.into_iter().zip(&pairs).enumerate() {
         for record in 0..count / divisor - 2 {
+            packets
+                .get_mut(group)
+                .ok_or("prefix packet group missing")?
+                .push(u32::try_from(frames.len() + 1)?);
             frames.push(if record % 2 == 0 {
                 first.clone()
             } else {
@@ -424,7 +475,7 @@ fn prefix_fixture(count: usize, divisors: [usize; 6]) -> Result<Fixture, Box<dyn
     let source = store
         .ingest("prefix-perf.pcap", Cursor::new(capture(&frames)?))?
         .source_id;
-    Ok(Fixture {
+    let fixture = Fixture {
         _directory: directory,
         store,
         source,
@@ -434,7 +485,27 @@ fn prefix_fixture(count: usize, divisors: [usize; 6]) -> Result<Fixture, Box<dyn
         frame_length,
         flows: Vec::new(),
         limits: Limits::default(),
-    })
+    };
+    Ok((fixture, packets))
+}
+
+fn select_prefix_group(fixture: &mut Fixture, packets: &[u32]) -> Result<(), Box<dyn Error>> {
+    // Every group starts with one packet from each of its two flows
+    fixture.flows = packets
+        .get(..2)
+        .ok_or("prefix flow packets missing")?
+        .iter()
+        .map(|&number| {
+            fixture
+                .store
+                .packet(&fixture.source, number)?
+                .flow
+                .ok_or_else(|| "prefix flow missing".into())
+        })
+        .collect::<Result<Vec<_>, Box<dyn Error>>>()?;
+    fixture.selected = u64::try_from(packets.len())?;
+    fixture.expected_packets = packets.to_vec();
+    Ok(())
 }
 
 #[test]
@@ -449,8 +520,7 @@ fn cohort_prefix_perf() -> Result<(), Box<dyn Error>> {
         return Err("prefix benchmark requires at least 128 records divisible by 64".into());
     }
     let iterations = iterations("L2_PAIR_BENCH_ITERS")?;
-    let divisors = [64, 32, 16, 8, 4, 2];
-    let mut fixture = prefix_fixture(count, divisors)?;
+    let (mut fixture, packets) = prefix_fixture(count)?;
     for (mode, limits) in [
         (
             "frames",
@@ -468,20 +538,9 @@ fn cohort_prefix_perf() -> Result<(), Box<dyn Error>> {
         ),
     ] {
         fixture.limits = limits;
-        for (group, divisor) in divisors.into_iter().enumerate() {
-            let first = u32::try_from(group * 2 + 1)?;
-            fixture.flows = [first, first + 1]
-                .into_iter()
-                .map(|number| {
-                    fixture
-                        .store
-                        .packet(&fixture.source, number)?
-                        .flow
-                        .ok_or_else(|| "prefix flow missing".into())
-                })
-                .collect::<Result<Vec<_>, Box<dyn Error>>>()?;
-            fixture.selected = u64::try_from(count / divisor)?;
-            fixture.expected_packets = vec![first];
+        for (divisor, group) in DENSITIES.into_iter().zip(&packets) {
+            select_prefix_group(&mut fixture, group)?;
+            fixture.expected_packets.truncate(1);
             let hash = validate(&fixture, &investigate(&fixture)?)?;
             let started = Instant::now();
             for _ in 0..iterations {
@@ -493,6 +552,52 @@ fn cohort_prefix_perf() -> Result<(), Box<dyn Error>> {
                 started.elapsed().as_nanos()
             );
         }
+    }
+    Ok(())
+}
+
+#[test]
+#[ignore = "manual performance contract"]
+fn cohort_density_perf() -> Result<(), Box<dyn Error>> {
+    let count = std::env::var("L2_DENSITY_RECORDS")
+        .ok()
+        .map(|value| value.parse::<usize>())
+        .transpose()?
+        .unwrap_or(1_024);
+    if count < 128 || count % 64 != 0 {
+        return Err("density benchmark requires at least 128 records divisible by 64".into());
+    }
+    let iterations = iterations("L2_PAIR_BENCH_ITERS")?;
+    let (mut fixture, packets) = prefix_fixture(count)?;
+    // The source-sized byte budget proves every selection fits the indexed path
+    let source_bytes = fixture
+        .frame_length
+        .checked_add(16)
+        .and_then(|length| length.checked_mul(count))
+        .and_then(|length| length.checked_add(24))
+        .ok_or("density capture length overflow")?;
+    fixture.limits = Limits {
+        frames: u64::try_from(count)?,
+        bytes: source_bytes,
+        units: count,
+        range_observations: count,
+        ..Limits::default()
+    };
+    for (divisor, group) in DENSITIES.into_iter().zip(&packets) {
+        select_prefix_group(&mut fixture, group)?;
+        let expected = investigate(&fixture)?;
+        let hash = validate(&fixture, &expected)?;
+        let started = Instant::now();
+        for _ in 0..iterations {
+            black_box(investigate(black_box(&fixture))?);
+        }
+        println!(
+            "case=density_full_1_{divisor} iterations={iterations} source_records={count} selected={} retained={} complete={} case_sha256={hash} elapsed_ns={}",
+            fixture.selected,
+            fixture.expected_packets.len(),
+            expected.complete,
+            started.elapsed().as_nanos()
+        );
     }
     Ok(())
 }
