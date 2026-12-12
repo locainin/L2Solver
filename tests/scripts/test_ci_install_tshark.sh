@@ -85,7 +85,11 @@ case $1 in
     ;;
   debconf-set-selections) cat > "$TRACE_DIR/debconf" ;;
   apt-get)
-    [[ $2 == -o && $3 == Acquire::Retries=5 && $4 == update ]]
+    [[ $# == 10 && $2 == -o && $3 == Dir::Etc::sourcelist=sources.list.d/wireshark-stable-ppa.list ]]
+    [[ $4 == -o && $5 == Dir::Etc::sourceparts=/dev/null ]]
+    [[ $6 == -o && $7 == APT::Get::List-Cleanup=0 ]]
+    [[ $8 == -o && $9 == Acquire::Retries=5 && ${10} == update ]]
+    : > "$TRACE_DIR/update"
     [[ $TEST_CASE != update_failure ]]
     ;;
   env)
@@ -154,7 +158,7 @@ grep -Fxq -- '--proto-redir' "$case_dir/curl" || fail 'HTTPS redirect restrictio
 grep -Fxq -- 'https://keyserver.ubuntu.com/pks/lookup?op=get&search=0xA2E402B85A4B70CD78D8A3D9D875551314ECA0F0' "$case_dir/curl" || fail 'verified key URL'
 grep -Fxq -- 'deb [arch=amd64 signed-by=/usr/share/keyrings/wireshark-stable-ppa.gpg] https://ppa.launchpadcontent.net/wireshark-dev/stable/ubuntu noble main' "$case_dir/source" || fail 'scoped PPA source'
 grep -Fxq -- 'wireshark-common wireshark-common/install-setuid boolean false' "$case_dir/debconf" || fail 'unprivileged dumpcap selection'
-grep -Fq -- 'apt-get -o Acquire::Retries=5 update' "$case_dir/sudo" || fail 'update retries'
+[[ -e $case_dir/update ]] || fail 'scoped PPA update'
 grep -Fq -- 'apt-get -o Acquire::Retries=5 install' "$case_dir/sudo" || fail 'install retries'
 for package in tshark wireshark-common libwireshark19 libwiretap16 libwsutil17 libwireshark-data; do
   grep -Fq -- "$package=4.6.10-1~ubuntu24.04.0~ppa2" "$case_dir/sudo" || fail "pinned package: $package"
@@ -174,7 +178,7 @@ for case_name in update_failure install_failure unsafe_mode unsafe_capabilities 
   run_case "$case_name"
   [[ $case_result != 0 ]] || fail "$case_name: expected failure"
 done
-grep -Fq -- 'apt-get -o Acquire::Retries=5 update' "$scratch_dir/update_failure/sudo" || fail 'failed update was not attempted'
+[[ -e $scratch_dir/update_failure/update ]] || fail 'failed update was not attempted'
 if grep -Fq -- 'apt-get -o Acquire::Retries=5 install' "$scratch_dir/update_failure/sudo"; then fail 'install attempted after failed update'; fi
 grep -Fq -- 'failed to check TShark version' "$scratch_dir/version_failure/stderr" || fail 'failed version command diagnostic'
 

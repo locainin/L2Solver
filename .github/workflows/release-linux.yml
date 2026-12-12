@@ -43,7 +43,7 @@ jobs:
         run: |
           rustup toolchain install 1.99.1 --profile minimal
           rustup default 1.99.1
-          sudo apt-get update
+          bash scripts/ci/update-ubuntu-apt.sh
           sudo apt-get install -y --no-install-recommends libpcap-dev
 
       - uses: ./.github/actions/cache-rust-build
@@ -170,7 +170,7 @@ jobs:
         run: |
           rustup toolchain install 1.99.1 --profile minimal --component clippy --component rustfmt
           rustup default 1.99.1
-          sudo apt-get update
+          bash scripts/ci/update-ubuntu-apt.sh
           sudo apt-get install -y --no-install-recommends libpcap-dev
 
       - uses: ./.github/actions/cache-rust-build
@@ -213,7 +213,7 @@ jobs:
         run: |
           rustup toolchain install "${{ matrix.toolchain }}" --profile minimal
           rustup default "${{ matrix.toolchain }}"
-          sudo apt-get update
+          bash scripts/ci/update-ubuntu-apt.sh
           sudo apt-get install -y --no-install-recommends libpcap-dev
 
       - uses: ./.github/actions/cache-rust-build
@@ -270,7 +270,7 @@ jobs:
         run: |
           rustup toolchain install nightly-2026-08-01 --profile minimal
           rustup default nightly-2026-08-01
-          sudo apt-get update
+          bash scripts/ci/update-ubuntu-apt.sh
           sudo apt-get install -y --no-install-recommends libpcap-dev
 
       - uses: ./.github/actions/cache-rust-build
