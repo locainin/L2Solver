@@ -10,18 +10,8 @@ use crate::{ActiveOutcome, Error, OutputFormat};
 const LIMITATION: &str = "This fixed synthetic lab validates local ARP redirection evidence and cleanup behavior; it does not assess a physical or production network";
 const SCOPE: &str = "tool_owned_private_namespaces";
 
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, Serialize)]
 struct Model {
-    status: &'static str,
-    completion: &'static str,
-    authenticated: bool,
-    restoration: &'static str,
-    topology_cleanup: &'static str,
-    outcome: ActiveOutcome,
-}
-
-#[derive(Serialize)]
-struct Report {
     operation: &'static str,
     status: &'static str,
     completion: &'static str,
@@ -30,6 +20,8 @@ struct Report {
     restoration: &'static str,
     topology_cleanup: &'static str,
     limitation: &'static str,
+    #[serde(skip)]
+    outcome: ActiveOutcome,
 }
 
 pub fn write(
@@ -57,6 +49,7 @@ fn model(
     topology_cleanup: ArpLabCompletion,
 ) -> Model {
     let complete = authenticated
+        && evidence != ArpLabEvidence::Incomplete
         && restoration == ArpLabCompletion::Confirmed
         && topology_cleanup == ArpLabCompletion::Confirmed;
     let trusted_evidence = if authenticated {
@@ -76,7 +69,8 @@ fn model(
         }
     };
     Model {
-        status: evidence_name(trusted_evidence),
+        operation: "arp_lab",
+        status: trusted_evidence.as_str(),
         completion: if cancelled {
             "cancelled"
         } else if complete {
@@ -85,8 +79,10 @@ fn model(
             "incomplete"
         },
         authenticated,
-        restoration: completion_name(restoration),
-        topology_cleanup: completion_name(topology_cleanup),
+        scope: SCOPE,
+        restoration: restoration.as_str(),
+        topology_cleanup: topology_cleanup.as_str(),
+        limitation: LIMITATION,
         outcome,
     }
 }
@@ -94,17 +90,7 @@ fn model(
 fn write_model(model: Model, format: OutputFormat, output: &mut impl Write) -> Result<(), Error> {
     match format {
         OutputFormat::Json => {
-            let report = Report {
-                operation: "arp_lab",
-                status: model.status,
-                completion: model.completion,
-                authenticated: model.authenticated,
-                scope: SCOPE,
-                restoration: model.restoration,
-                topology_cleanup: model.topology_cleanup,
-                limitation: LIMITATION,
-            };
-            serde_json::to_writer(&mut *output, &report).map_err(Error::Json)?;
+            serde_json::to_writer(&mut *output, &model).map_err(Error::Json)?;
             writeln!(output).map_err(Error::Output)
         }
         OutputFormat::Text => {
@@ -124,22 +110,6 @@ fn write_model(model: Model, format: OutputFormat, output: &mut impl Write) -> R
                 .map_err(Error::Output)?;
             writeln!(output, "Limitation: {LIMITATION}").map_err(Error::Output)
         }
-    }
-}
-
-const fn evidence_name(evidence: ArpLabEvidence) -> &'static str {
-    match evidence {
-        ArpLabEvidence::RedirectionObserved => "redirection_observed",
-        ArpLabEvidence::NoRedirectionObserved => "no_redirection_observed",
-        ArpLabEvidence::Incomplete => "incomplete",
-    }
-}
-
-const fn completion_name(completion: ArpLabCompletion) -> &'static str {
-    match completion {
-        ArpLabCompletion::NotStarted => "not_started",
-        ArpLabCompletion::Confirmed => "confirmed",
-        ArpLabCompletion::Unconfirmed => "unconfirmed",
     }
 }
 
