@@ -161,13 +161,11 @@ fn take_history(
     if !uses_history {
         return Ok(None);
     }
-    if !histories.has_context(context) {
-        if saved.is_some() {
-            return Err(RecoveryError::InvalidCheckpoint.into());
-        }
-        if !histories.can_record_context(context) {
-            return Ok(None);
-        }
+    if saved.is_some() && !histories.has_context(context) {
+        return Err(RecoveryError::InvalidCheckpoint.into());
+    }
+    if saved.is_none() && !histories.can_record_context(context, maximum_slots, maximum_bytes) {
+        return Ok(None);
     }
     if !histories
         .admit_capacity(memory, maximum_bytes)
@@ -180,15 +178,7 @@ fn take_history(
         let history = histories.take_restored_context(context, maximum_bytes, history)?;
         return Ok(Some(history));
     }
-    if records_history {
-        let Some(history) = histories.take_for_context(context, maximum_slots, maximum_bytes)
-        else {
-            histories.release_empty_capacity();
-            return Ok(None);
-        };
-        return Ok(Some(history));
-    }
-    Ok(None)
+    Ok(histories.take_for_context(context, maximum_slots, maximum_bytes))
 }
 
 fn decode_history(
@@ -242,6 +232,7 @@ fn prepare_one(
     let samples = preparation.samples;
     let plan = preparation.plan;
     let cohort_budget = preparation.work_budget;
+    let sample_bytes = preparation.sample_bytes;
     let preparation_bytes = RelationalSearchSession::preparation_memory_bytes(&samples, &plan)
         .ok_or(RecoveryError::InvalidCheckpoint)?;
     let _preparation = memory
@@ -388,6 +379,7 @@ fn prepare_one(
                         samples: &samples,
                         search_plan: &plan,
                         cohort_work_budget: cohort_budget,
+                        sample_bytes,
                         artifact_validation_policy: executor.policy.artifact_validation_policy,
                         job,
                         gate: &gate,

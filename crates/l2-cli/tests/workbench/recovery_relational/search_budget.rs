@@ -10,7 +10,7 @@ use l2_workbench::{
     artifact::{ArtifactValidationFormat, ArtifactValidationPolicy},
     derivation::{CounterByteOrder, CounterWidth, SeedCounterOrder},
     evidence::Case,
-    job::{Job, MemoryBudget, Phase},
+    job::{Job, MemoryBudget, MemoryClass, Phase},
     protocol::{
         ByteOrder, Direction, MessageContext, RelationalByteRangeLocator,
         RelationalCandidateEvaluation, RelationalCandidateEvaluationReport,
@@ -245,7 +245,6 @@ fn missing_history_skips_charge() -> TestResult {
     let memory = MemoryBudget::new(64 * 1024 * 1024);
     let executor =
         super::super::new_executor(&mut case, &plan, policy.clone(), true, None, Some(&memory))?;
-    let baseline = memory.snapshot()?.used_bytes;
     let source = "x".repeat(maximum);
     let samples = [(first, 1_u64), (second, 2_u64)]
         .into_iter()
@@ -283,6 +282,10 @@ fn missing_history_skips_charge() -> TestResult {
     };
     let mut work_remaining = executor.coordinator.remaining_work_bytes();
     let mut histories = RelationalReplayHistories::default();
+    let snapshot = memory.snapshot()?;
+    let held_bytes = snapshot.limit_bytes - snapshot.used_bytes - u64::try_from(maximum * 2 - 1)?;
+    let held = memory.try_reserve(MemoryClass::Executor, held_bytes)?;
+    let before = memory.snapshot()?;
     let prepared = super::search::prepare_contexts(
         &executor,
         vec![context],
@@ -299,7 +302,11 @@ fn missing_history_skips_charge() -> TestResult {
             .ok_or("missing prepared cohort")?
             .history_used
     );
-    assert_eq!(memory.snapshot()?.used_bytes, baseline);
+    let after = memory.snapshot()?;
+    assert_eq!(after.used_bytes, before.used_bytes);
+    assert_eq!(after.peak_bytes, before.peak_bytes);
+    assert_eq!(after.rejected, before.rejected);
+    drop(held);
     Ok(())
 }
 
