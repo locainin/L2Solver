@@ -1,6 +1,7 @@
 """Check the release workflow's parallel gates and evidence handling."""
 
 import re
+import tomllib
 from pathlib import Path
 
 
@@ -8,6 +9,7 @@ ROOT = Path(__file__).resolve().parents[2]
 WORKFLOW = ROOT / ".github/workflows/release-linux.yml"
 RUNNER_SETUP = ROOT / ".github/actions/prepare-test-runner/action.yml"
 CACHE_SETUP = ROOT / ".github/actions/cache-rust-build/action.yml"
+NEXTTEST = ROOT / ".config/nextest.toml"
 
 
 def job(name):
@@ -35,10 +37,11 @@ def test_integration_pull_requests_trigger_checks_on_the_merge_revision():
     assert "permissions:\n  contents: read" in workflow
 
 
-def test_test_shards_reuse_the_same_complete_archived_build():
+def test_shared_archive():
     build = job("prepare_tests")
     tests = job("tests")
     assert "cargo nextest archive --workspace --all-targets --all-features --locked" in build
+    assert "--build-jobs" not in build
     assert "actions/cache/save@" in build
     # Rerunning only failed jobs must still find the successful build's cache
     assert "github.run_attempt" not in build
@@ -58,6 +61,15 @@ def test_test_shards_reuse_the_same_complete_archived_build():
     assert "--final-status-level slow" in tests
     assert "if: always()" in tests
     assert "junit.xml" in tests
+
+
+def test_checkpoint_priority():
+    with NEXTTEST.open("rb") as config:
+        profile = tomllib.load(config)["profile"]["ci"]
+    assert "--profile ci" in job("tests")
+    assert profile["overrides"] == [
+        {"filter": "test(::relational_interrupt::)", "priority": 100}
+    ]
 
 
 def test_scoped_runner_fixture():
