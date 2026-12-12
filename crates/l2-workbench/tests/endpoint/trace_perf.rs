@@ -358,14 +358,27 @@ fn validate(
         } else {
             Vec::new()
         };
+        let explanation = match status {
+            TraceMatchStatus::ExactUniqueMatch => {
+                "One complete byte string matched one direction of one nonambiguous captured flow"
+            }
+            TraceMatchStatus::BytesNotObserved => {
+                "A flow matched the endpoint tuple, but the complete trace bytes were not observed in it"
+            }
+            TraceMatchStatus::NoMatchingFlow => {
+                "No reconstructed flow matched the observed address, port, protocol, and direction"
+            }
+            _ => return Err(format!("unexpected trace benchmark status: {status:?}").into()),
+        };
         if correlation.status != status
             || correlation.candidate_count
                 != u64::from(status == TraceMatchStatus::ExactUniqueMatch)
             || correlation.trace_source_range != event.source_range
             || correlation.captured_ranges != expected_ranges
+            || correlation.explanation != explanation
         {
             return Err(format!(
-                "benchmark output {index} changed: expected status={status:?} syscall={:?} ranges={expected_ranges:?}; actual={correlation:?}",
+                "benchmark output {index} changed: expected status={status:?} syscall={:?} ranges={expected_ranges:?} explanation={explanation:?}; actual={correlation:?}",
                 event.source_range
             )
             .into());

@@ -171,12 +171,16 @@ fn sha256_expectations_64_hexadecimal_bytes() -> Result<(), Box<dyn Error>> {
     };
     let report = run(b"bytes", &recipe)?;
 
-    assert!(report.constraints.iter().all(|item| matches!(
-        &item.status,
-        ConstraintStatus::Invalid {
-            reason: ConstraintFailure::InvalidSha256Expectation
-        }
-    )));
+    assert_eq!(report.constraints.len(), 2);
+    for (result, expected) in report.constraints.iter().zip(&recipe.constraints) {
+        assert_eq!(&result.constraint, expected);
+        assert!(matches!(
+            &result.status,
+            ConstraintStatus::Invalid {
+                reason: ConstraintFailure::InvalidSha256Expectation
+            }
+        ));
+    }
     Ok(())
 }
 
