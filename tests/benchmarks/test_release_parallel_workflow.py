@@ -212,3 +212,13 @@ def test_shared_runner_setup_keeps_namespace_and_user_service_preflight():
     assert "unshare --user --map-root-user --net --mount --pid --mount-proc --fork true" in setup
     assert "sudo systemctl start" in setup
     assert "apparmor_restrict_unprivileged_userns" not in setup
+
+
+def test_ubuntu_apt_updates():
+    workflow = WORKFLOW.read_text()
+    setup = RUNNER_SETUP.read_text()
+    command = "bash scripts/ci/update-ubuntu-apt.sh"
+    assert workflow.count(command) == 4
+    assert command in setup
+    assert "sudo apt-get update" not in workflow
+    assert "sudo apt-get update" not in setup

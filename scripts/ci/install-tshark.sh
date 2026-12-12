@@ -41,7 +41,12 @@ sudo install -m 0644 -- "$scratch_dir/source.list" /etc/apt/sources.list.d/wires
 
 # Keep packet capture privileges disabled and install one matching release set
 printf '%s\n' 'wireshark-common wireshark-common/install-setuid boolean false' | sudo debconf-set-selections
-sudo apt-get -o Acquire::Retries=5 update
+# Refresh only the reviewed PPA without depending on unrelated runner repositories
+sudo apt-get \
+  -o 'Dir::Etc::sourcelist=sources.list.d/wireshark-stable-ppa.list' \
+  -o 'Dir::Etc::sourceparts=/dev/null' \
+  -o 'APT::Get::List-Cleanup=0' \
+  -o 'Acquire::Retries=5' update
 sudo env DEBIAN_FRONTEND=noninteractive apt-get -o Acquire::Retries=5 install \
   -y --no-install-recommends \
   "tshark=$version" "wireshark-common=$version" "libwireshark19=$version" \
