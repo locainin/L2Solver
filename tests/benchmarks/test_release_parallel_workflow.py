@@ -219,6 +219,7 @@ def test_ubuntu_apt_updates():
     setup = RUNNER_SETUP.read_text()
     command = "bash scripts/ci/update-ubuntu-apt.sh"
     assert workflow.count(command) == 4
+    assert workflow.count("bash tests/scripts/test_ci_update_ubuntu_apt.sh") == 1
     assert command in setup
     assert "sudo apt-get update" not in workflow
     assert "sudo apt-get update" not in setup

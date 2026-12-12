@@ -43,6 +43,7 @@ jobs:
         run: |
           rustup toolchain install 1.99.1 --profile minimal
           rustup default 1.99.1
+          bash tests/scripts/test_ci_update_ubuntu_apt.sh
           bash scripts/ci/update-ubuntu-apt.sh
           sudo apt-get install -y --no-install-recommends libpcap-dev
 
