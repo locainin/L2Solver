@@ -3,12 +3,20 @@ import hashlib
 import importlib.util
 import json
 import os
-from pathlib import Path
 import subprocess
+from pathlib import Path
 
 import pytest
 
 ROOT = Path(__file__).resolve().parents[2]
+HASH_LAYOUTS = [
+    ("0123456789abcdef" * 4, True),
+    ("a" * 63, False),
+    ("a" * 65, False),
+    ("a" * 63 + "A", False),
+    ("a" * 63 + "g", False),
+    ("a" * 63 + "\n", False),
+]
 
 
 @pytest.fixture
@@ -29,6 +37,59 @@ def payload(tmp_path):
     for name in ("bash", "zsh", "fish", "NOTICE-JEMALLOC.txt", "receipt.json"):
         (source / name).write_text('{}' if name == "receipt.json" else name)
     return source
+
+
+@pytest.mark.parametrize("value, valid", HASH_LAYOUTS)
+def test_hash_layout(installer, tmp_path, value, valid):
+    prefix = tmp_path / "prefix"
+    approved = {"schema": 1, "files": {
+        name: {"sha256": value, "size": 0} for name in installer.PAYLOAD_FILES
+    }}
+    digest = "a" * 64
+
+    def manifest(generation, file_hash):
+        return {
+            "schema": 1,
+            "links": installer.links(prefix),
+            "generations": {generation: dict.fromkeys(installer.FILES, file_hash)},
+        }
+
+    script = prefix / "share/l2solver" / value / "l2solver-uninstall"
+    transaction = {
+        "schema": 1, "op": "uninstall", "phase": "prepared",
+        "previous": manifest(digest, digest),
+        "current": digest, "uninstaller": value,
+    }
+
+    checks = (
+        lambda: installer.validate_expected_manifest(approved),
+        lambda: installer.validate_manifest(prefix, manifest(value, digest)),
+        lambda: installer.validate_manifest(prefix, manifest(digest, value)),
+        lambda: installer.installed_prefix(script),
+        lambda: installer.validate_transaction(prefix, transaction),
+    )
+    for check in checks:
+        if valid:
+            check()
+        else:
+            with pytest.raises(ValueError):
+                check()
+
+
+@pytest.mark.parametrize("value, valid", HASH_LAYOUTS)
+def test_quarantine_hash(installer, tmp_path, value, valid):
+    prefix = tmp_path / "prefix"
+    root = prefix / "share/.l2solver-quarantine"
+    generation = root / value
+    nested = generation / "nested"
+    nested.mkdir(parents=True)
+    generation.chmod(0o755)
+    (generation / "keep").write_text("retained")
+
+    assert installer.retains_quarantine_generation(root, nested, [nested]) is valid
+    assert installer.quarantine_generations(prefix) == ({value} if valid else set())
+    assert (generation / "keep").read_text() == "retained"
+    assert generation.stat().st_mode & 0o777 == (0o700 if valid else 0o755)
 
 
 def legacy_installation(installer, payload, prefix):
@@ -547,7 +608,10 @@ def test_capability_restore_failure_is_reported_as_incomplete_rollback(installer
 def test_uninstaller_requires_root_before_reading_paths(tmp_path):
     if os.geteuid() == 0:
         pytest.skip("requires an unprivileged caller to check root admission")
-    result = subprocess.run(["python3", ROOT / "scripts/system_install.py", "--uninstall", "--prefix", tmp_path], capture_output=True)
+    result = subprocess.run(
+        ["python3", ROOT / "scripts/system_install.py", "--uninstall", "--prefix", tmp_path],
+        capture_output=True, check=False,
+    )
     assert result.returncode != 0
     assert b"root" in result.stderr
 

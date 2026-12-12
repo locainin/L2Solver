@@ -11,12 +11,13 @@ use std::{
 };
 
 const EXPORTED_OBJECT: &[u8] = b"identity fixture exported object";
+const STABLE_BANNER: &str = "TShark (Wireshark) 4.4.20";
 
 #[test]
 fn collision_bodies_published() -> Result<(), Box<dyn Error>> {
     use std::collections::BTreeSet;
 
-    let fixture = Fixture::with_export("TShark (Wireshark) 4.4.20", &collision_script(1001))?;
+    let fixture = Fixture::with_export(STABLE_BANNER, &collision_script(1001))?;
     let output = run_limits(&fixture, "8", "1001", &["--require-tshark"])?;
     assert_success(&output);
     assert_eq!(
@@ -39,7 +40,7 @@ fn collision_bodies_published() -> Result<(), Box<dyn Error>> {
 
 #[test]
 fn collision_guard_is_partial() -> Result<(), Box<dyn Error>> {
-    let fixture = Fixture::with_export("TShark (Wireshark) 4.4.20", &collision_script(8))?;
+    let fixture = Fixture::with_export(STABLE_BANNER, &collision_script(8))?;
     let output = run_limits(&fixture, "1", "3", &["--require-tshark"])?;
     assert_eq!(
         output.status.code(),
@@ -63,7 +64,7 @@ fn collision_guard_is_partial() -> Result<(), Box<dyn Error>> {
 
 #[test]
 fn ignored_collision_profile_is_partial() -> Result<(), Box<dyn Error>> {
-    let fixture = Fixture::with_export("TShark (Wireshark) 4.4.20", &collision_script(8))?;
+    let fixture = Fixture::with_export(STABLE_BANNER, &collision_script(8))?;
     let executable = fixture.tshark.join("tshark");
     let script = fs::read_to_string(&executable)?;
     let expected = "while IFS= read -r line; do printf '%s\\n' \"$line\"; done < \"$WIRESHARK_CONFIG_DIR/profiles/$5/preferences\"";
@@ -98,7 +99,7 @@ fn export_diagnostics_reach_receipt() -> Result<(), Box<dyn Error>> {
         let script = format!(
             "printf '%s\\n' '{diagnostic}' >&2; printf '%s' 'object body' > \"$destination/object.bin\""
         );
-        let fixture = Fixture::with_export("TShark (Wireshark) 4.4.20", &script)?;
+        let fixture = Fixture::with_export(STABLE_BANNER, &script)?;
         let output = run_limits(&fixture, "1", "3", &["--require-tshark"])?;
         assert_eq!(
             output.status.code(),
@@ -149,8 +150,8 @@ done
 
 #[test]
 fn required_export_failure() -> Result<(), Box<dyn Error>> {
-    let fixture = Fixture::new("TShark (Wireshark) 4.4.20")?;
-    fixture.set_script("TShark (Wireshark) 4.4.20", ExportMode::Fails)?;
+    let fixture = Fixture::new(STABLE_BANNER)?;
+    fixture.set_script(STABLE_BANNER, ExportMode::Fails)?;
 
     let result = run(
         &fixture,
@@ -168,7 +169,7 @@ fn required_export_failure() -> Result<(), Box<dyn Error>> {
 
 #[test]
 fn availability_change_conflicts_until_refresh() -> Result<(), Box<dyn Error>> {
-    let fixture = Fixture::new("TShark (Wireshark) 4.4.20")?;
+    let fixture = Fixture::new(STABLE_BANNER)?;
     let empty_path = fixture.root.join("empty-path");
     fs::create_dir(&empty_path)?;
 
@@ -183,7 +184,7 @@ fn availability_change_conflicts_until_refresh() -> Result<(), Box<dyn Error>> {
         Some("missing")
     );
 
-    fixture.set_script("TShark (Wireshark) 4.4.20", ExportMode::Fails)?;
+    fixture.set_script(STABLE_BANNER, ExportMode::Fails)?;
     let available_without_refresh = run(&fixture, &fixture.destination, &fixture.tshark, &[])?;
     assert_identity_conflict(
         &fixture.destination,
@@ -205,7 +206,7 @@ fn availability_change_conflicts_until_refresh() -> Result<(), Box<dyn Error>> {
         &missing_artifacts,
     )?;
 
-    fixture.set_script("TShark (Wireshark) 4.4.20", ExportMode::Ready)?;
+    fixture.set_script(STABLE_BANNER, ExportMode::Ready)?;
     let refreshed = run(
         &fixture,
         &fixture.destination,
@@ -222,16 +223,13 @@ fn availability_change_conflicts_until_refresh() -> Result<(), Box<dyn Error>> {
             .all(|item| refreshed_artifacts.contains(item))
     );
     assert_exported_object(&fixture.destination)?;
-    assert_eq!(
-        tshark_version(&fixture.destination)?,
-        "TShark (Wireshark) 4.4.20"
-    );
+    assert_eq!(tshark_version(&fixture.destination)?, STABLE_BANNER);
     Ok(())
 }
 
 #[test]
 fn public_version_refresh_reuses_cache() -> Result<(), Box<dyn Error>> {
-    let fixture = Fixture::new("TShark (Wireshark) 4.4.20")?;
+    let fixture = Fixture::new(STABLE_BANNER)?;
     let initial = run(
         &fixture,
         &fixture.destination,
@@ -246,10 +244,7 @@ fn public_version_refresh_reuses_cache() -> Result<(), Box<dyn Error>> {
         .cloned()
         .ok_or("selected executable identity missing")?;
     let initial_artifacts = repeated::artifact_contents(&fixture.destination)?;
-    assert_eq!(
-        tshark_version(&fixture.destination)?,
-        "TShark (Wireshark) 4.4.20"
-    );
+    assert_eq!(tshark_version(&fixture.destination)?, STABLE_BANNER);
 
     fixture.set_script("TShark (Wireshark) 4.4.21", ExportMode::Fails)?;
     let changed_without_refresh = run(

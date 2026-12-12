@@ -1,4 +1,7 @@
-use super::common::{captured, ethernet_frame};
+use super::{
+    cdp_fixture::GOLDEN as CDP,
+    common::{captured, ethernet_frame},
+};
 use l2_audit::{
     Disposition, FingerprintStatus, Policy, PortBinding, Protocol, SegmentExpectations, Survey,
 };
@@ -6,11 +9,6 @@ use std::collections::BTreeMap;
 use std::error::Error;
 
 const SNAP: &[u8] = &[0xaa, 0xaa, 3, 0, 0, 0x0c, 0x20, 0];
-// This packet has an independently checked odd-length checksum
-const CDP: &[u8] = &[
-    2, 0x78, 0xe6, 0xbe, 0, 1, 0, 0x0c, b's', b'w', b'i', b't', b'c', b'h', b'-', b'a', 0, 3, 0,
-    0x0b, b'G', b'i', b'1', b'/', b'0', b'/', b'1',
-];
 const MISSING_PORT: &[u8] = &[
     2, 0x78, 0x8f, 0xc5, 0, 1, 0, 0x0c, b's', b'w', b'i', b't', b'c', b'h', b'-', b'a',
 ];

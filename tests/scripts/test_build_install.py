@@ -74,14 +74,14 @@ elif name == "ldd" and os.environ.get("L2_TEST_SWAP_DURING_COPY") and Path(args[
     return tmp_path, commands
 
 
-def invoke_installer(fake_tools, *options, no_pcap=False, extra_env=None):
+def invoke_installer(fake_tools, *, no_pcap=False, extra_env=None):
     base, commands = fake_tools
     environment = dict(os.environ, PATH=str(commands), L2_TEST_STUB_ROOT=str(base))
     if no_pcap:
         environment["L2_TEST_NO_PCAP"] = "1"
     environment.update(extra_env or {})
     return subprocess.run(
-        [sys.executable, str(ROOT / "scripts/build_install.py"), "--output", str(base / "output"), "--prefix", str(base / "prefix"), *options],
+        [sys.executable, str(ROOT / "scripts/build_install.py"), "--output", str(base / "output"), "--prefix", str(base / "prefix")],
         env=environment, text=True, capture_output=True, timeout=20, check=False,
     )
 
@@ -91,7 +91,7 @@ def calls(base):
     return [json.loads(line) for line in path.read_text().splitlines()] if path.exists() else []
 
 
-def test_installer_builds_payload_without_documentation_and_keeps_notice(fake_tools):
+def test_canonical_payload(fake_tools):
     if os.geteuid() == 0:
         pytest.skip("source installer must be invoked as an unprivileged user")
     base, _ = fake_tools
@@ -110,14 +110,6 @@ def test_installer_builds_payload_without_documentation_and_keeps_notice(fake_to
         path.name: {"sha256": hashlib.sha256(path.read_bytes()).hexdigest(), "size": path.stat().st_size}
         for path in payload.iterdir()
     }}
-
-
-def test_canonical_build(fake_tools):
-    if os.geteuid() == 0:
-        pytest.skip("source installer must be invoked as an unprivileged user")
-    base, _ = fake_tools
-    result = invoke_installer(fake_tools)
-    assert result.returncode == 0, result.stderr
     recorded = calls(base)
     build = next(command for command in recorded if command[:2] == ["cargo", "build"])
     assert "--release" in build and "--locked" in build and "--bins" in build
@@ -135,6 +127,8 @@ def test_canonical_build(fake_tools):
     assert receipt["source"] == "fixture-source"
     assert receipt["source_tree"] == "fixture-tree"
     assert receipt["source_dirty"] is False
+    assert not Path((base / "target-dir.txt").read_text()).exists()
+    assert (base / "build-dir.txt").read_text() == (base / "target-dir.txt").read_text()
 
 
 @pytest.mark.parametrize("name", ["l2solver", "l2solver-active", "l2solver-active-helper"])
@@ -223,14 +217,6 @@ def test_staged_main_drives_receipt_and_completion(fake_tools):
     assert result.returncode == 0, result.stderr
     assert (base / "output/payload/bash").read_text().strip() == "completion"
     assert json.loads((base / "output/payload/receipt.json").read_text())["version"] == "fixture 1"
-
-
-def test_build_uses_private_target(fake_tools):
-    base, _ = fake_tools
-    result = invoke_installer(fake_tools)
-    assert result.returncode == 0, result.stderr
-    assert not Path((base / "target-dir.txt").read_text()).exists()
-    assert (base / "build-dir.txt").read_text() == (base / "target-dir.txt").read_text()
 
 
 def test_builder_does_not_require_sudo(fake_tools):

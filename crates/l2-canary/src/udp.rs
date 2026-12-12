@@ -96,12 +96,6 @@ pub struct VerifiedUdpMarker {
 }
 
 impl VerifiedUdpMarker {
-    /// Borrow the authenticated marker fields
-    #[must_use]
-    pub const fn as_marker(&self) -> &UdpMarker {
-        &self.inner
-    }
-
     /// Copy the authenticated marker fields out of the verification state
     #[must_use]
     pub const fn into_marker(self) -> UdpMarker {
