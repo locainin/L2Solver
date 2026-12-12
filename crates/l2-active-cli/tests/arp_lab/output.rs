@@ -41,7 +41,46 @@ fn incomplete_cleanup() {
         ArpLabCompletion::Unconfirmed,
     );
     assert_eq!(result.outcome, ActiveOutcome::Findings);
+    assert_eq!(result.status, "redirection_observed");
     assert_eq!(result.completion, "incomplete");
+}
+
+#[test]
+fn incomplete_evidence() {
+    let result = complete(ArpLabEvidence::Incomplete);
+    assert_eq!(result.outcome, ActiveOutcome::Incomplete);
+    assert_eq!(result.status, "incomplete");
+    assert_eq!(result.completion, "incomplete");
+}
+
+#[test]
+fn cancelled_finding() -> Result<(), Box<dyn std::error::Error>> {
+    let result = model(
+        true,
+        true,
+        ArpLabEvidence::RedirectionObserved,
+        ArpLabCompletion::Confirmed,
+        ArpLabCompletion::Unconfirmed,
+    );
+    assert_eq!(result.outcome, ActiveOutcome::Cancelled);
+    let mut output = Vec::new();
+    write_model(result, OutputFormat::Json, &mut output)?;
+    let report: serde_json::Value = serde_json::from_slice(&output)?;
+    assert_eq!(
+        report.get("status").and_then(serde_json::Value::as_str),
+        Some("redirection_observed")
+    );
+    assert_eq!(
+        report.get("completion").and_then(serde_json::Value::as_str),
+        Some("cancelled")
+    );
+    assert_eq!(
+        report
+            .get("topology_cleanup")
+            .and_then(serde_json::Value::as_str),
+        Some("unconfirmed")
+    );
+    Ok(())
 }
 
 #[test]

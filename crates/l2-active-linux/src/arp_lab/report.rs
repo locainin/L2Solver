@@ -11,6 +11,18 @@ pub enum ArpLabEvidence {
     Incomplete,
 }
 
+impl ArpLabEvidence {
+    /// Return the stable report spelling
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::RedirectionObserved => "redirection_observed",
+            Self::NoRedirectionObserved => "no_redirection_observed",
+            Self::Incomplete => "incomplete",
+        }
+    }
+}
+
 /// Independent completion state for a safety-critical lab phase
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum ArpLabCompletion {
@@ -18,8 +30,20 @@ pub enum ArpLabCompletion {
     NotStarted,
     /// The expected final state was observed
     Confirmed,
-    /// The phase was attempted but its final state was not proven
+    /// The phase may have been attempted and its final state was not proven
     Unconfirmed,
+}
+
+impl ArpLabCompletion {
+    /// Return the stable report spelling
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::NotStarted => "not_started",
+            Self::Confirmed => "confirmed",
+            Self::Unconfirmed => "unconfirmed",
+        }
+    }
 }
 
 /// Evidence, ARP restoration, and topology cleanup reported independently
@@ -43,20 +67,16 @@ impl ArpLabReport {
         }
     }
 
-    pub(crate) const fn incomplete() -> Self {
-        Self::new(
-            ArpLabEvidence::Incomplete,
-            ArpLabCompletion::NotStarted,
-            ArpLabCompletion::Unconfirmed,
-        )
+    pub(crate) const fn unconfirmed() -> Self {
+        Self::incomplete(ArpLabCompletion::Unconfirmed)
     }
 
     pub(crate) const fn not_started() -> Self {
-        Self::new(
-            ArpLabEvidence::Incomplete,
-            ArpLabCompletion::NotStarted,
-            ArpLabCompletion::NotStarted,
-        )
+        Self::incomplete(ArpLabCompletion::NotStarted)
+    }
+
+    const fn incomplete(completion: ArpLabCompletion) -> Self {
+        Self::new(ArpLabEvidence::Incomplete, completion, completion)
     }
 
     /// Return the authenticated trial conclusion

@@ -231,7 +231,13 @@ fn collect_reports(
     };
     protocol::decode_cleanup_ready(response(&cleanup_ready)?)?;
     helper_scope.revalidate()?;
-    control.send(&protocol::encode_cleanup_authorization(), deadline)?;
+    // Keep validated evidence if cleanup authorization cannot reach the helper
+    if let Err(error) = control.send(&protocol::encode_cleanup_authorization(), deadline) {
+        if interrupted_transport(&error) {
+            return Ok(Reports::Stopped(Some(preliminary)));
+        }
+        return Err(error);
+    }
     let Some(final_report) = receive_final(control, deadline, cancelled)? else {
         return Ok(Reports::Stopped(Some(preliminary)));
     };
@@ -251,9 +257,19 @@ fn receive_final(
     cancelled: &AtomicBool,
 ) -> io::Result<Option<Vec<u8>>> {
     match receive(channel, deadline, cancelled) {
-        Err(error) if error.kind() == io::ErrorKind::BrokenPipe => Ok(None),
+        Err(error) if interrupted_transport(&error) => Ok(None),
         result => result,
     }
+}
+
+fn interrupted_transport(error: &io::Error) -> bool {
+    matches!(
+        error.kind(),
+        io::ErrorKind::BrokenPipe
+            | io::ErrorKind::ConnectionReset
+            | io::ErrorKind::ConnectionAborted
+            | io::ErrorKind::TimedOut
+    )
 }
 
 fn finish(
@@ -266,15 +282,8 @@ fn finish(
     match child.wait(deadline, cancelled)? {
         Some(status) if status.success() => {
             // A successful helper must close its only protocol channel after the final report
-            match control.try_receive(deadline) {
-                Err(error) if error.kind() == io::ErrorKind::BrokenPipe => Ok(ArpLabRun {
-                    report: final_report,
-                    cancelled: false,
-                    authenticated: true,
-                }),
-                Ok(Some(_) | None) => Err(crate::wire::invalid_record()),
-                Err(error) => Err(error),
-            }
+            let closure = control.try_receive(deadline);
+            finish_result(final_report, cancelled.load(Ordering::Acquire), closure)
         }
         Some(_) | None => Ok(stopped(
             cancelled.load(Ordering::Acquire),
@@ -284,11 +293,32 @@ fn finish(
     }
 }
 
+fn finish_result(
+    final_report: ArpLabReport,
+    cancelled: bool,
+    closure: io::Result<Option<Vec<u8>>>,
+) -> io::Result<ArpLabRun> {
+    match closure {
+        Err(error) if error.kind() == io::ErrorKind::BrokenPipe => Ok(ArpLabRun {
+            report: final_report,
+            cancelled,
+            authenticated: true,
+        }),
+        // The finding remains valid when closure cannot be confirmed
+        Err(error) if interrupted_transport(&error) => {
+            Ok(stopped(cancelled, true, Some(final_report)))
+        }
+        Ok(Some(_) | None) => Err(crate::wire::invalid_record()),
+        Err(error) => Err(error),
+    }
+}
+
 fn stopped(cancelled: bool, authenticated: bool, report: Option<ArpLabReport>) -> ArpLabRun {
     let report = report.map_or_else(
         || {
             if authenticated {
-                ArpLabReport::incomplete()
+                // Authorization permits the helper to start even if no report arrived
+                ArpLabReport::unconfirmed()
             } else {
                 ArpLabReport::not_started()
             }
@@ -375,10 +405,19 @@ fn receive(
         if stopped_now(deadline, cancelled) {
             return Ok(None);
         }
-        if let Some(record) = channel.try_receive(deadline)? {
-            return Ok(Some(record));
+        let wait = match channel.try_receive(deadline) {
+            Ok(Some(record)) => return Ok(Some(record)),
+            Ok(None) => channel.wait(nix::poll::PollFlags::POLLIN, deadline),
+            Err(error) => Err(error),
+        };
+        match wait {
+            Ok(()) => {}
+            // The deadline can expire after the check above and before channel I/O
+            Err(error) if error.kind() == io::ErrorKind::TimedOut && Instant::now() >= deadline => {
+                return Ok(None);
+            }
+            Err(error) => return Err(error),
         }
-        channel.wait(nix::poll::PollFlags::POLLIN, deadline)?;
     }
 }
 
