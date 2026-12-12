@@ -1,6 +1,7 @@
 use std::{
     io,
     path::Path,
+    process::Command,
     sync::atomic::AtomicBool,
     time::{Duration, Instant},
 };
@@ -20,11 +21,14 @@ use crate::arp_lab::{
 };
 
 fn current_scope() -> io::Result<HelperScope> {
-    let pid = std::process::id();
+    scope_for(std::process::id())
+}
+
+fn scope_for(pid: u32) -> io::Result<HelperScope> {
     let raw_pid = i32::try_from(pid).map_err(io::Error::other)?;
     let pidfd_pid = Pid::from_raw(raw_pid).ok_or_else(|| io::Error::other("invalid test pid"))?;
     Ok(HelperScope {
-        _pidfd: pidfd_open(pidfd_pid, PidfdFlags::empty())?,
+        pidfd: pidfd_open(pidfd_pid, PidfdFlags::empty())?,
         pid,
         namespaces: NamespaceSet::current()?,
     })
@@ -211,12 +215,55 @@ fn final_closure_validation() -> io::Result<()> {
     Ok(())
 }
 
-#[test]
-fn cleanup_write_closed() -> io::Result<()> {
+fn pending_cleanup() -> io::Result<(Channel, Channel, Instant)> {
     let (control, remote) = Channel::pair(peer())?;
     let deadline = Instant::now() + Duration::from_secs(1);
     channel::send_record(&remote, &protocol::encode_report(preliminary()), deadline)?;
     channel::send_record(&remote, &protocol::encode_cleanup_ready(), deadline)?;
+    Ok((control, Channel::from_owned(remote, peer())?, deadline))
+}
+
+#[test]
+fn cleanup_helper_exited() -> io::Result<()> {
+    let (control, remote, deadline) = pending_cleanup()?;
+    let mut child = Command::new("true").spawn()?;
+    // Pin the child before reaping it so the descriptor proves its exit
+    let scope = scope_for(child.id());
+    assert!(child.wait()?.success());
+    let scope = scope?;
+    assert!(matches!(scope.revalidate(), Err(error) if error.kind() == io::ErrorKind::NotFound));
+
+    let Reports::Stopped(Some(report)) =
+        collect_reports(&control, &scope, deadline, &AtomicBool::new(false))?
+    else {
+        return Err(io::Error::other("expected interrupted cleanup"));
+    };
+    assert!(remote.try_receive(deadline)?.is_none());
+    let run = stopped(false, true, Some(report));
+    assert_eq!(run.report().evidence(), preliminary().evidence());
+    assert_eq!(run.report().restoration(), ArpLabCompletion::Unconfirmed);
+    assert_eq!(
+        run.report().topology_cleanup(),
+        ArpLabCompletion::Unconfirmed
+    );
+    Ok(())
+}
+
+#[test]
+fn cleanup_live_scope_missing() -> io::Result<()> {
+    let mut scope = current_scope()?;
+    // A missing proc entry alone cannot prove that the pinned process exited
+    scope.pid = u32::MAX;
+    let (control, remote, deadline) = pending_cleanup()?;
+    let result = collect_reports(&control, &scope, deadline, &AtomicBool::new(false));
+    assert!(matches!(result, Err(error) if error.kind() == io::ErrorKind::NotFound));
+    assert!(remote.try_receive(deadline)?.is_none());
+    Ok(())
+}
+
+#[test]
+fn cleanup_write_closed() -> io::Result<()> {
+    let (control, remote, deadline) = pending_cleanup()?;
     drop(remote);
 
     let Reports::Stopped(Some(report)) = collect_reports(

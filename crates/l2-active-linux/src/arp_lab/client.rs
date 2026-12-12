@@ -4,7 +4,7 @@ use std::{
     fs,
     io::{self, Read},
     os::{
-        fd::OwnedFd,
+        fd::{AsFd, OwnedFd},
         unix::{fs::MetadataExt, process::CommandExt},
     },
     path::Path,
@@ -15,6 +15,7 @@ use std::{
 };
 
 use nix::{
+    poll::{PollFd, PollFlags, poll},
     sys::signal::{Signal, killpg},
     unistd::{Pid, getpgid},
 };
@@ -230,7 +231,17 @@ fn collect_reports(
         return Ok(Reports::Stopped(Some(preliminary)));
     };
     protocol::decode_cleanup_ready(response(&cleanup_ready)?)?;
-    helper_scope.revalidate()?;
+    if let Err(error) = helper_scope.revalidate() {
+        // A missing namespace only proves interruption when the pinned helper exited
+        if error.kind() == io::ErrorKind::NotFound && helper_scope.exited()? {
+            return Ok(Reports::Stopped(Some(ArpLabReport::new(
+                preliminary.evidence(),
+                ArpLabCompletion::Unconfirmed,
+                ArpLabCompletion::Unconfirmed,
+            ))));
+        }
+        return Err(error);
+    }
     // Keep validated evidence if cleanup authorization cannot reach the helper
     if let Err(error) = control.send(&protocol::encode_cleanup_authorization(), deadline) {
         if interrupted_transport(&error) {
@@ -435,7 +446,7 @@ fn response(record: &[u8]) -> io::Result<&[u8]> {
 }
 
 struct HelperScope {
-    _pidfd: OwnedFd,
+    pidfd: OwnedFd,
     pid: u32,
     namespaces: NamespaceSet,
 }
@@ -491,7 +502,7 @@ impl HelperScope {
         let pidfd = pidfd_open(rustix_pid, PidfdFlags::empty())?;
         namespaces.revalidate_process(pid_u32)?;
         Ok(Self {
-            _pidfd: pidfd,
+            pidfd,
             pid: pid_u32,
             namespaces,
         })
@@ -499,6 +510,16 @@ impl HelperScope {
 
     fn revalidate(&self) -> io::Result<()> {
         self.namespaces.revalidate_process(self.pid)
+    }
+
+    fn exited(&self) -> io::Result<bool> {
+        // A pidfd becomes readable on exit and stays bound to the original process
+        let mut descriptors = [PollFd::new(self.pidfd.as_fd(), PollFlags::POLLIN)];
+        poll(&mut descriptors, 0_u16)?;
+        let [descriptor] = descriptors;
+        Ok(descriptor
+            .revents()
+            .is_some_and(|flags| flags.contains(PollFlags::POLLIN)))
     }
 }
 
