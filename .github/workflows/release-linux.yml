@@ -61,7 +61,7 @@ jobs:
 
       # A run-specific cache shares the build without publishing a candidate
       - name: Save the shared test archive
-        uses: actions/cache/save@0057852bfaa89a56745cba8c7296529d2fc39830
+        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9
         with:
           path: ${{ runner.temp }}/l2solver-tests.tar.zst
           key: nextest-${{ runner.os }}-${{ github.run_id }}
@@ -91,7 +91,7 @@ jobs:
         run: bash scripts/ci/install-cargo-tool.sh nextest
 
       - name: Restore the shared test archive
-        uses: actions/cache/restore@0057852bfaa89a56745cba8c7296529d2fc39830
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9
         with:
           path: ${{ runner.temp }}/l2solver-tests.tar.zst
           key: nextest-${{ runner.os }}-${{ github.run_id }}
@@ -111,7 +111,7 @@ jobs:
 
       - name: Upload test results
         if: always()
-        uses: actions/upload-artifact@bbbca2ddaa5d8feaa63e36b76fdaad77386f024f
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
         with:
           name: rust-tests-${{ matrix.shard }}-results
           path: target/nextest/ci/junit.xml
@@ -146,7 +146,7 @@ jobs:
 
       - name: Upload Python test results
         if: always()
-        uses: actions/upload-artifact@bbbca2ddaa5d8feaa63e36b76fdaad77386f024f
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
         with:
           name: python-regression-results
           path: ${{ runner.temp }}/python-regressions.xml
@@ -398,7 +398,7 @@ jobs:
 
       - name: Upload diagnostic receipts
         if: always()
-        uses: actions/upload-artifact@bbbca2ddaa5d8feaa63e36b76fdaad77386f024f
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
         with:
           name: linux-candidate-diagnostics
           path: |
@@ -416,7 +416,7 @@ jobs:
       # Use a run-specific key until every required job passes
       - name: Save the checked tag candidate for final review
         if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')
-        uses: actions/cache/save@0057852bfaa89a56745cba8c7296529d2fc39830
+        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9
         with:
           path: |
             ${{ runner.temp }}/l2solver-dist/
@@ -431,7 +431,7 @@ jobs:
     timeout-minutes: 20
     steps:
       - name: Restore the checked tag candidate
-        uses: actions/cache/restore@0057852bfaa89a56745cba8c7296529d2fc39830
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9
         with:
           path: |
             ${{ runner.temp }}/l2solver-dist/
@@ -440,8 +440,8 @@ jobs:
           fail-on-cache-miss: true
 
       - name: Upload unqualified review candidate
-        # Pin the upload implementation to the reviewed v7.0.0 commit
-        uses: actions/upload-artifact@bbbca2ddaa5d8feaa63e36b76fdaad77386f024f
+        # Pin the upload implementation to the reviewed v7.0.2 commit
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
         with:
           name: l2solver-linux-x86_64-unqualified-review
           path: |
