@@ -59,9 +59,52 @@ impl Store {
     /// Rejects empty selections, missing flows, cross-source cohorts, damaged ranges, and invalid evidence
     pub fn investigate_flows(&self, flow_ids: &[i64], limits: Limits) -> Result<BuildResult> {
         let selection = self.select_flow_sources(flow_ids)?;
-        let sparse_flow = self.sparse_single_flow(&selection)?;
-        let (records, total, retention_limits) =
-            self.retain_flow_cohort(&selection.source, &selection.flow_ids, sparse_flow, limits)?;
+        let selected_records = selection.counts.iter().try_fold(0_u64, |total, flow| {
+            total
+                .checked_add(flow.packet_records)
+                .ok_or_else(|| invalid("selected flow record count overflow"))
+        })?;
+        self.investigate_selected_flows(flow_ids, &selection, selected_records, limits, None)
+    }
+
+    pub(super) fn investigate_indexed_flows_with_packet_map(
+        &self,
+        flows: &[super::Flow],
+        selected_records: u64,
+        limits: Limits,
+    ) -> Result<(BuildResult, Vec<(u32, i64)>)> {
+        let selection = self.select_indexed_flows(flows)?;
+        let mut packet_flow_ids = Vec::new();
+        packet_flow_ids
+            .try_reserve_exact(usize::try_from(selected_records)?)
+            .map_err(|_| invalid("cohort packet map allocation failed"))?;
+        let result = self.investigate_selected_flows(
+            &selection.flow_ids,
+            &selection,
+            selected_records,
+            limits,
+            Some(&mut packet_flow_ids),
+        )?;
+        Ok((result, packet_flow_ids))
+    }
+
+    fn investigate_selected_flows(
+        &self,
+        requested_flow_ids: &[i64],
+        selection: &SelectedFlowSource,
+        selected_records: u64,
+        limits: Limits,
+        packet_flow_ids: Option<&mut Vec<(u32, i64)>>,
+    ) -> Result<BuildResult> {
+        let sparse_flow = self.sparse_single_flow(selection)?;
+        let (records, total, retention_limits) = self.retain_flow_cohort(
+            &selection.source,
+            &selection.flow_ids,
+            selected_records,
+            sparse_flow,
+            limits,
+            packet_flow_ids,
+        )?;
         let retained = u64::try_from(records.len())?;
         let omitted = total - retained;
         let input = BuildInput {
@@ -77,10 +120,14 @@ impl Store {
         };
         // Preserve required scope and collection receipts before optional packet analysis
         let mut initial = initial_store_case(&selection.source, self.memory_budget())?;
+        // The cohort query checks its own count, while a sparse flow has a separate source count
+        if sparse_flow.is_some() {
+            check_record_count(total, selected_records)?;
+        }
         add_flow_evidence(
             &mut initial,
             &FlowEvidence {
-                requested_flows: flow_ids,
+                requested_flows: requested_flow_ids,
                 selected_flows: &selection.flow_ids,
                 flow_counts: &selection.counts,
                 source_id: &selection.source.source_id,
@@ -182,6 +229,34 @@ impl Store {
         })
     }
 
+    fn select_indexed_flows(&self, flows: &[super::Flow]) -> Result<SelectedFlowSource> {
+        let first = flows
+            .first()
+            .ok_or_else(|| invalid("at least one indexed flow must be selected"))?;
+        let mut flow_ids = Vec::with_capacity(flows.len());
+        let mut counts = Vec::with_capacity(flows.len());
+        for flow in flows {
+            if flow.id <= 0 {
+                return Err(invalid("indexed flow IDs must be positive"));
+            }
+            if flow.source_id != first.source_id {
+                return Err(invalid(
+                    "selected indexed flows belong to different retained sources",
+                ));
+            }
+            flow_ids.push(flow.id);
+            counts.push(FlowContribution {
+                flow_id: flow.id,
+                packet_records: flow.packets,
+            });
+        }
+        Ok(SelectedFlowSource {
+            flow_ids,
+            counts,
+            source: self.retained_source(&first.source_id)?,
+        })
+    }
+
     fn sparse_single_flow(&self, selection: &SelectedFlowSource) -> Result<Option<i64>> {
         let [flow] = selection.counts.as_slice() else {
             return Ok(None);
@@ -205,16 +280,25 @@ impl Store {
         &self,
         source: &super::Source,
         flow_ids: &[i64],
+        selected_records: u64,
         sparse_flow: Option<i64>,
         limits: Limits,
+        mut packet_flow_ids: Option<&mut Vec<(u32, i64)>>,
     ) -> Result<(Vec<Record>, u64, Vec<RecordRetentionLimit>)> {
         let mut file = packets::source_file(&self.sources.path(), &source.source_id)?;
         let byte_limit = u64::try_from(limits.bytes)?;
         let mut retained_bytes = 0_u64;
         let mut records = Vec::new();
         let mut retention_limits = Vec::new();
+        let planning_limits = packet_flow_ids.is_none().then_some(limits);
         // The union query is capture ordered, so each budget keeps one source-order prefix
         let mut retain_packet = |packet: super::Packet| {
+            if let Some(packet_flow_ids) = packet_flow_ids.as_deref_mut() {
+                let flow = packet
+                    .flow
+                    .ok_or_else(|| invalid("selected cohort packet has no indexed flow"))?;
+                packet_flow_ids.push((packet.number, flow));
+            }
             let frame_count = u64::try_from(records.len())?;
             let frame_limit_hit = frame_count == limits.frames;
             let byte_limit_hit = packet.range.length > byte_limit - retained_bytes;
@@ -243,9 +327,10 @@ impl Store {
             self.visit_sparse_flow_packets(&source.source_id, flow, &mut retain_packet)?
         } else {
             self.visit_flow_cohort_packets(
-                &source.source_id,
+                source,
                 flow_ids,
-                Some(limits),
+                selected_records,
+                planning_limits,
                 &mut retain_packet,
             )?
         };
@@ -277,10 +362,11 @@ impl Store {
         Ok(total)
     }
 
-    pub(super) fn visit_flow_cohort_packets(
+    fn visit_flow_cohort_packets(
         &self,
-        source_id: &str,
+        source: &super::Source,
         flow_ids: &[i64],
+        selected_records: u64,
         // None is reserved for visitors that consume every selected row
         limits: Option<Limits>,
         mut visitor: impl FnMut(super::Packet) -> Result<bool>,
@@ -297,41 +383,35 @@ impl Store {
                 )?;
             }
             let indexed = self.has_packet_flow_index()?;
-            let (source_packets, source_bytes): (u64, u64) = if indexed {
-                self.connection.query_row(
-                    "SELECT COALESCE(MAX(packets),0),COALESCE(MAX(bytes),0) FROM sources WHERE sha256=?1",
-                    [source_id],
-                    |row| Ok((row.get(0)?, row.get(1)?)),
-                )?
-            } else {
-                (0, 0)
-            };
             // Many selected flows favor a source scan over individual index lookups
             let indexable = indexed
-                && u64::try_from(flow_ids.len())? <= source_packets / COHORT_INDEX_DENSITY_DIVISOR;
-            let count_query = if indexable {
-                "SELECT COUNT(*) FROM sources s CROSS JOIN temp.l2_workbench_cohort_flows f CROSS JOIN packets p INDEXED BY packets_flow ON p.source=s.id AND p.flow=f.id WHERE s.sha256=?1"
-            } else {
-                "SELECT COUNT(*) FROM packets p JOIN sources s ON s.id=p.source JOIN temp.l2_workbench_cohort_flows f ON f.id=p.flow WHERE s.sha256=?1"
+                && u64::try_from(flow_ids.len())? <= source.packets / COHORT_INDEX_DENSITY_DIVISOR;
+            // A complete scan can validate the retained count without a duplicate SQL count
+            let all_fit = match limits {
+                None => true,
+                Some(limits) => {
+                    selected_records <= limits.frames
+                        && selected_records <= u64::try_from(limits.units)?
+                        && (source.bytes <= u64::try_from(limits.bytes)?
+                            || selected_records
+                                <= u64::try_from(limits.bytes / l2_capture::MAX_FRAME_LENGTH)?)
+                }
             };
-            // Count source-local records before a limited visitor can stop early
-            let total: u64 = self
-                .connection
-                .query_row(count_query, [source_id], |row| row.get(0))?;
+            if !all_fit {
+                let count_query = if indexable {
+                    "SELECT COUNT(*) FROM sources s CROSS JOIN temp.l2_workbench_cohort_flows f CROSS JOIN packets p INDEXED BY packets_flow ON p.source=s.id AND p.flow=f.id WHERE s.sha256=?1"
+                } else {
+                    "SELECT COUNT(*) FROM packets p JOIN sources s ON s.id=p.source JOIN temp.l2_workbench_cohort_flows f ON f.id=p.flow WHERE s.sha256=?1"
+                };
+                let count: u64 =
+                    self.connection
+                        .query_row(count_query, [&source.source_id], |row| row.get(0))?;
+                check_record_count(count, selected_records)?;
+            }
             // Sorting a prefix is wasted work, so use the index only when all records fit
             let sparse = indexable
-                && total <= source_packets / COHORT_INDEX_DENSITY_DIVISOR
-                && match limits {
-                    None => true,
-                    Some(limits) => {
-                        // The source size or the maximum frame size can prove the byte budget fits
-                        total <= limits.frames
-                            && total <= u64::try_from(limits.units)?
-                            && (source_bytes <= u64::try_from(limits.bytes)?
-                                || total
-                                    <= u64::try_from(limits.bytes / l2_capture::MAX_FRAME_LENGTH)?)
-                    }
-                };
+                && selected_records <= source.packets / COHORT_INDEX_DENSITY_DIVISOR
+                && all_fit;
             // Dense selections keep their natural source order without an extra sort
             let query = if sparse {
                 "SELECT s.sha256,p.number,p.offset,p.length,p.flow FROM sources s CROSS JOIN temp.l2_workbench_cohort_flows f CROSS JOIN packets p INDEXED BY packets_flow ON p.source=s.id AND p.flow=f.id WHERE s.sha256=?1 ORDER BY p.number"
@@ -339,13 +419,25 @@ impl Store {
                 "SELECT s.sha256,p.number,p.offset,p.length,p.flow FROM packets p JOIN sources s ON s.id=p.source JOIN temp.l2_workbench_cohort_flows f ON f.id=p.flow WHERE s.sha256=?1 ORDER BY p.number"
             };
             let mut statement = self.connection.prepare(query)?;
-            let mut rows = statement.query([source_id])?;
+            let mut rows = statement.query([&source.source_id])?;
+            let mut visited = 0_u64;
             while let Some(row) = rows.next()? {
+                visited = visited
+                    .checked_add(1)
+                    .ok_or_else(|| invalid("selected flow record count overflow"))?;
                 if !visitor(packets::packet_row(row)?)? {
+                    if all_fit {
+                        return Err(invalid(
+                            "selected cohort exceeded its validated packet limits",
+                        ));
+                    }
                     break;
                 }
             }
-            Ok(total)
+            if all_fit {
+                check_record_count(visited, selected_records)?;
+            }
+            Ok(selected_records)
         })();
 
         // Drop the temporary selection even when a database read or packet check fails
@@ -704,20 +796,16 @@ pub(super) fn capture_summary_retained_records(result: &BuildResult) -> Option<u
         .and_then(serde_json::Value::as_u64)
 }
 
-fn add_flow_evidence(result: &mut BuildResult, evidence: &FlowEvidence<'_>) -> Result<()> {
-    let flow_memberships = evidence
-        .flow_counts
-        .iter()
-        .try_fold(0_u64, |count, contribution| {
-            count
-                .checked_add(contribution.packet_records)
-                .ok_or_else(|| invalid("selected flow packet count exceeds the supported range"))
-        })?;
-    if flow_memberships != evidence.total {
+fn check_record_count(actual: u64, selected: u64) -> Result<()> {
+    if actual != selected {
         return Err(invalid(
             "selected flow counts disagree with the source-local cohort packet count",
         ));
     }
+    Ok(())
+}
+
+fn add_flow_evidence(result: &mut BuildResult, evidence: &FlowEvidence<'_>) -> Result<()> {
     let receipt = serde_json::to_vec(&FlowSelectionReceipt {
         requested_flow_ids: evidence.requested_flows,
         flow_contributions: evidence.flow_counts,
