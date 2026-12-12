@@ -181,6 +181,54 @@ fn bound_overflow() {
     assert!(range_memory_bound(usize::MAX, usize::MAX, usize::MAX).is_none());
 }
 
+#[test]
+fn peak_bound_excludes_runs() -> TestResult {
+    let empty = range_memory_bound(0, 0, 0).ok_or("empty range bound overflowed")?;
+    let one_byte = range_memory_bound(1, 1, 1).ok_or("range bound overflowed")?;
+    // One position adds its maps, value growth allowance, and copied input byte
+    let additional = size_of::<Position>() + size_of::<bool>() + 3 + 8 + 1;
+    assert_eq!(one_byte, empty + u64::try_from(additional)?);
+    Ok(())
+}
+
+#[test]
+fn clipped_observation_copy() -> TestResult {
+    for admitted in [false, true] {
+        let mut range = TcpRange::new_with_limits(100, 3, 2, 3)?;
+        if admitted {
+            range.admit_observations(2)?;
+        }
+        assert!(range.observe(Segment {
+            packet_index: 5,
+            payload_frame_offset: 7,
+            sequence: 98,
+            flags: 0x10,
+            payload: b"xxabczz",
+        })?);
+        assert!(range.observe(segment(103, 0x01, &[]))?);
+        assert!(!range.observe(segment(100, 0x10, b"z"))?);
+
+        let report = range.finish();
+        assert_eq!(report.observations.len(), 2);
+        let clipped = report
+            .observations
+            .first()
+            .ok_or("clipped observation missing")?;
+        assert_eq!(clipped.packet_index, 5);
+        assert_eq!(clipped.payload_frame_offset, 9);
+        assert_eq!(clipped.range_offset, 0);
+        assert_eq!(clipped.bytes, b"abc");
+        let empty = report
+            .observations
+            .get(1)
+            .ok_or("empty observation missing")?;
+        assert_eq!(empty.bytes.as_slice(), b"");
+        assert_eq!(report.omitted_observations, 1);
+        assert_eq!(report.omitted_bytes, 1);
+    }
+    Ok(())
+}
+
 fn compare_admitted(
     start: u32,
     length: usize,
