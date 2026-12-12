@@ -122,14 +122,6 @@ impl SequenceBudget {
                 .capacity()
                 .checked_mul(std::mem::size_of::<crate::tcp_range::Span>())
                 .and_then(|bytes| {
-                    bytes.checked_add(
-                        coverage
-                            .spans
-                            .len()
-                            .checked_mul(std::mem::size_of::<ByteRun<'_>>())?,
-                    )
-                })
-                .and_then(|bytes| {
                     coverage.spans.iter().try_fold(bytes, |total, span| {
                         total.checked_add(span.bytes.as_ref().map_or(0, Vec::capacity))
                     })

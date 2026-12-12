@@ -153,19 +153,8 @@ impl TcpRange {
             return Ok(false);
         }
         // The intersection already bounds skip and length inside the source payload
-        let bytes = if self.admitted {
-            let mut bytes = Vec::with_capacity(length);
-            bytes.extend(segment.payload.iter().skip(skip).take(length).copied());
-            bytes
-        } else {
-            segment
-                .payload
-                .iter()
-                .skip(skip)
-                .take(length)
-                .copied()
-                .collect()
-        };
+        let mut bytes = Vec::with_capacity(length);
+        bytes.extend(segment.payload.iter().skip(skip).take(length).copied());
         self.observations.push(Observation {
             packet_index: segment.packet_index,
             sequence: segment.sequence,

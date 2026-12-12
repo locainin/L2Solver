@@ -42,7 +42,18 @@ fn push(
     Ok(())
 }
 
-fn assert_released(parser: &StreamMessageParser) {
+fn assert_buffered(parser: &StreamMessageParser, expected_candidates: usize) {
+    assert_eq!(parser.candidates.len(), expected_candidates);
+    assert!(
+        parser
+            .candidates
+            .iter()
+            .all(|state| state.active && state.buffer.capacity() >= 64)
+    );
+}
+
+fn assert_released(parser: &StreamMessageParser, expected_candidates: usize) {
+    assert_eq!(parser.candidates.len(), expected_candidates);
     for candidate in &parser.candidates {
         assert!(!candidate.active);
         assert_eq!(candidate.buffer.capacity(), 0);
@@ -53,14 +64,9 @@ fn assert_released(parser: &StreamMessageParser) {
 fn resource_releases_unused_candidate_capacity() -> Result<(), Box<dyn Error>> {
     let mut parser = parser(vec![FramingKind::Delimiter { byte: b'\n' }])?;
     push(&mut parser, 0, &[b'a'; 64])?;
-    assert!(
-        parser
-            .candidates
-            .iter()
-            .all(|state| state.buffer.capacity() >= 64)
-    );
+    assert_buffered(&parser, 1);
     push(&mut parser, 64, &[b'b'; 80])?;
-    assert_released(&parser);
+    assert_released(&parser, 1);
     Ok(())
 }
 
@@ -73,14 +79,9 @@ fn invalid_framing_unused_candidate_capacity() -> Result<(), Box<dyn Error>> {
         meaning: LengthMeaning::WholeMessage,
     }])?;
     push(&mut parser, 0, &[b'a'; 64])?;
-    assert!(
-        parser
-            .candidates
-            .iter()
-            .all(|state| state.buffer.capacity() >= 64)
-    );
+    assert_buffered(&parser, 1);
     push(&mut parser, 64, &[0])?;
-    assert_released(&parser);
+    assert_released(&parser, 1);
     Ok(())
 }
 
@@ -91,13 +92,8 @@ fn sequence_gap_releases_candidate_capacity() -> Result<(), Box<dyn Error>> {
         FramingKind::FixedSize { bytes: 128 },
     ])?;
     push(&mut parser, 0, &[b'a'; 64])?;
-    assert!(
-        parser
-            .candidates
-            .iter()
-            .all(|state| state.buffer.capacity() >= 64)
-    );
+    assert_buffered(&parser, 2);
     push(&mut parser, 67, b"z")?;
-    assert_released(&parser);
+    assert_released(&parser, 2);
     Ok(())
 }
