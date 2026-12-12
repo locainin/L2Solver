@@ -56,7 +56,7 @@ jobs:
       - name: Archive all workspace test targets
         run: >-
           cargo nextest archive --workspace --all-targets --all-features --locked
-          --build-jobs 2 --archive-file "$RUNNER_TEMP/l2solver-tests.tar.zst"
+          --archive-file "$RUNNER_TEMP/l2solver-tests.tar.zst"
 
       # A run-specific cache shares the build without publishing a candidate
       - name: Save the shared test archive
