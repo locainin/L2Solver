@@ -50,6 +50,7 @@ pub(super) struct CohortPreparation<'case> {
     pub(super) samples: Vec<RelationalRecordSample<'case>>,
     pub(super) plan: l2_workbench::protocol::RelationalTransformPlan,
     pub(super) work_budget: usize,
+    pub(super) sample_bytes: usize,
     pub(super) preflight: Option<CohortSearchResult>,
 }
 
@@ -59,6 +60,7 @@ pub(super) struct FinishEvaluationContext<'ctx, 'samples> {
     pub(super) samples: &'ctx [RelationalRecordSample<'samples>],
     pub(super) search_plan: &'ctx l2_workbench::protocol::RelationalTransformPlan,
     pub(super) cohort_work_budget: usize,
+    pub(super) sample_bytes: usize,
     pub(super) artifact_validation_policy: ArtifactValidationPolicy,
     pub(super) job: Option<&'ctx Job>,
     pub(super) gate: &'ctx CandidateGate<'samples>,
@@ -324,31 +326,26 @@ pub(super) fn prepare_cohort(
                 .relational_samples
                 .incremental_metadata_stop
                 .is_none()
-            && histories.can_record_context(&context)
         {
             let limits = executor.policy.relational_transform_plan.limits;
-            if let Some(memory) = &executor.memory
-                && !histories
-                    .admit_capacity(memory, limits.max_total_bytes)
-                    .map_err(|source| {
-                        operational("relational history capacity admission failed", source)
-                    })?
-            {
-                return Err(RecoveryError::InvalidCheckpoint.into());
+            if histories.can_record_context(&context, limits.max_cohorts, limits.max_total_bytes) {
+                if let Some(memory) = &executor.memory
+                    && !histories
+                        .admit_capacity(memory, limits.max_total_bytes)
+                        .map_err(|source| {
+                            operational("relational history capacity admission failed", source)
+                        })?
+                {
+                    return Err(RecoveryError::InvalidCheckpoint.into());
+                }
+                histories.for_context(&context, limits.max_cohorts, limits.max_total_bytes)
+            } else {
+                None
             }
-            histories.for_context(&context, limits.max_cohorts, limits.max_total_bytes)
         } else {
             None
         };
-        evaluate_cohort(
-            executor,
-            &context,
-            &preparation.samples,
-            &preparation.plan,
-            preparation.work_budget,
-            job,
-            history,
-        )?
+        evaluate_cohort(executor, &context, &preparation, job, history)?
     };
     finish_cohort(context, result, work_remaining)
 }
@@ -375,6 +372,7 @@ pub(super) fn prepare_cohort_inputs<'case>(
         samples,
         plan,
         work_budget,
+        sample_bytes,
         preflight,
     })
 }
@@ -495,12 +493,12 @@ const fn preflight_result(
 fn evaluate_cohort(
     executor: &Executor<'_>,
     context: &RelationalDiscoveryContext,
-    samples: &[RelationalRecordSample<'_>],
-    search_plan: &l2_workbench::protocol::RelationalTransformPlan,
-    cohort_work_budget: usize,
+    preparation: &CohortPreparation<'_>,
     job: Option<&Job>,
     mut history: Option<&mut RelationalReplayHistory>,
 ) -> Result<CohortSearchResult, RecoveryExecutionError> {
+    let samples = &preparation.samples;
+    let search_plan = &preparation.plan;
     let mut gate = CandidateGate::new(
         samples,
         &context.samples,
@@ -551,7 +549,8 @@ fn evaluate_cohort(
             context,
             samples,
             search_plan,
-            cohort_work_budget,
+            cohort_work_budget: preparation.work_budget,
+            sample_bytes: preparation.sample_bytes,
             artifact_validation_policy: executor.policy.artifact_validation_policy,
             job,
             gate: &gate,
@@ -570,6 +569,7 @@ pub(super) fn finish_evaluation(
         samples,
         search_plan,
         cohort_work_budget,
+        sample_bytes,
         artifact_validation_policy,
         job,
         gate,
@@ -621,7 +621,6 @@ pub(super) fn finish_evaluation(
             history_complete,
         );
     }
-    let scanned_input_bytes = sample_bytes(samples)?;
     Ok(CohortSearchResult {
         report_value,
         report_details_complete: true,
@@ -629,7 +628,7 @@ pub(super) fn finish_evaluation(
         candidate_remaining: report.candidate_limit_remaining,
         locator_remaining: report.locator_candidate_limit_remaining,
         used_work: applications.used_work,
-        scanned_input_bytes,
+        scanned_input_bytes: sample_bytes,
         reason: applications.reason,
         outputs: applications.outputs,
         decoded_frames: applications.decoded_frames,

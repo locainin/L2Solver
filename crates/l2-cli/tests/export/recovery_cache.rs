@@ -591,12 +591,9 @@ fn cache_key_does_not_reuse_results_without_xor_discovery() -> Result<(), Box<dy
 }
 
 #[test]
-fn changed_recovery_algorithm_rejects_a_stale_partial_result() -> Result<(), Box<dyn Error>> {
+fn stale_recovery_rebuild() -> Result<(), Box<dyn Error>> {
     // Earlier stages lack current search, schema handoff, or deferred assembly semantics
-    for version in [
-        4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23, 24, 25, 26, 27,
-        28, 29, 30,
-    ] {
+    for version in (4..=30).chain([32]) {
         assert_previous_recovery_recomputed(version)?;
     }
     Ok(())
@@ -625,7 +622,11 @@ fn assert_previous_recovery_recomputed(version: u32) -> Result<(), Box<dyn Error
         .push("previous algorithm omitted 720 length checks".into());
     previous.coverage.omissions = u64::try_from(previous.omissions.len())?;
     old_case.add_node("previous_algorithm_marker", None, Vec::new(), json!({}))?;
-    let previous_key = previous_recovery_key(&scope, &options, version)?;
+    let previous_key = if version == 32 {
+        version_32_recovery_key(&scope, &options)?
+    } else {
+        previous_recovery_key(&scope, &options, version)?
+    };
     super::store_result(
         cache.lease(&previous_key)?,
         &old_case,
@@ -675,6 +676,32 @@ fn assert_previous_recovery_recomputed(version: u32) -> Result<(), Box<dyn Error
         job.snapshot()?.cache_fallbacks
     );
     Ok(())
+}
+
+fn version_32_recovery_key(
+    scope: &Value,
+    options: &RecoveryOptions,
+) -> Result<l2_workbench::job::cache::StageKey, Box<dyn Error>> {
+    use l2_workbench::job::cache::{SourceIdentity, StageKey};
+
+    // Version 32 included all three upstream formats in the policy
+    let policy = json!({
+        "native_case_version": 5,
+        "transform_proposal_version": 2,
+        "xor_proposal_version": 1,
+        "kind": "flow",
+        "profile": "normal",
+        "memory_limit_bytes": options.memory_limit,
+        "scope": scope,
+    });
+    Ok(StageKey::new(
+        "default_case_recovery",
+        32,
+        "l2-default-case-recovery",
+        &policy,
+        &SourceIdentity::from_sha256(sha256(b"4142"))?,
+        &[],
+    )?)
 }
 
 fn previous_recovery_key(

@@ -24,8 +24,8 @@ use std::{
     sync::Arc,
 };
 
-// Older snapshots lack the receipts needed to resume an inner search safely
-const VERSION: u32 = 2;
+// Earlier snapshots lack safe search receipts or use outdated work totals
+const VERSION: u32 = 3;
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(super) enum CheckpointUnavailable {

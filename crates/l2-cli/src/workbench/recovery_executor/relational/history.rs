@@ -49,8 +49,24 @@ struct HistorySlot {
 }
 
 impl RelationalReplayHistories {
-    pub(super) fn can_record_context(&self, context: &RelationalDiscoveryContext) -> bool {
-        context.lane != RelationalLane::Incremental || self.has_context(context)
+    pub(super) fn can_record_context(
+        &mut self,
+        context: &RelationalDiscoveryContext,
+        maximum_slots: usize,
+        total_bytes: usize,
+    ) -> bool {
+        if context.lane == RelationalLane::Incremental {
+            return self.has_context(context);
+        }
+        if self.new_context_fits(context, maximum_slots, total_bytes) {
+            return true;
+        }
+        // A new normal snapshot replaces the old cohort even when it cannot fit
+        if let Some(index) = self.slots.iter().position(|slot| slot.key == context.key) {
+            self.slots.swap_remove(index);
+        }
+        self.release_empty_capacity();
+        false
     }
 
     pub(super) fn has_context(&self, context: &RelationalDiscoveryContext) -> bool {
@@ -104,7 +120,7 @@ impl RelationalReplayHistories {
         history: RelationalReplayHistory,
     ) -> Result<RelationalReplayHistory, l2_workbench::recovery::RecoveryError> {
         let index = self
-            .resumable_index(context, total_bytes, Some(&history))
+            .resumable_index(context, total_bytes, &history)
             .ok_or(l2_workbench::recovery::RecoveryError::InvalidCheckpoint)?;
         let slot = self
             .slots
@@ -175,17 +191,8 @@ impl RelationalReplayHistories {
         }
         self.slots.try_reserve_exact(1).ok()?;
         let used = self.retained_bytes()?;
-        let key_bytes = context
-            .key
-            .source_id
-            .len()
-            .checked_add(context.key.scope_json.len())?
-            .checked_add(context.key.endpoints_json.len())?
-            .checked_add(context.key.framing_rule_json.len())?
-            .checked_add(context.key.schema_json.len())?;
-        // Leave space for owned key buffers and allocator bookkeeping
-        let overhead = std::mem::size_of::<HistorySlot>().checked_add(key_bytes.checked_mul(2)?)?;
-        let signature_limit = total_bytes.checked_sub(used)?.checked_sub(overhead)?;
+        let key_bytes = key_bytes(&context.key)?;
+        let signature_limit = signature_limit(used, key_bytes, total_bytes)?;
         let signature = history_input_signature(&context.key, &context.samples, signature_limit)?;
         let slot = HistorySlot {
             key: context.key.clone(),
@@ -210,21 +217,11 @@ impl RelationalReplayHistories {
         self.limit_slot(index, total_bytes)
     }
 
-    #[cfg(test)]
-    pub(super) fn resume_context(
-        &mut self,
-        context: &RelationalDiscoveryContext,
-        total_bytes: usize,
-    ) -> Option<&mut RelationalReplayHistory> {
-        let index = self.resumable_index(context, total_bytes, None)?;
-        Some(&mut self.slots.get_mut(index)?.history)
-    }
-
     fn resumable_index(
         &self,
         context: &RelationalDiscoveryContext,
         total_bytes: usize,
-        candidate: Option<&RelationalReplayHistory>,
+        candidate: &RelationalReplayHistory,
     ) -> Option<usize> {
         let index = self.matching_index(context)?;
         let slot = self.slots.get(index)?;
@@ -232,7 +229,7 @@ impl RelationalReplayHistories {
         let other = self
             .retained_bytes()?
             .checked_sub(current.checked_add(current / 4)?)?;
-        let maximum = candidate.unwrap_or(&slot.history).maximum_bytes();
+        let maximum = candidate.maximum_bytes();
         let reserved = maximum.checked_add(maximum / 4)?;
         if other.checked_add(reserved)? > total_bytes {
             return None;
@@ -282,27 +279,87 @@ impl RelationalReplayHistories {
             .capacity()
             .checked_mul(std::mem::size_of::<HistorySlot>())?
             .checked_mul(2)?;
-        self.slots.iter().try_fold(slots, |total, slot| {
-            let keys = slot
-                .key
-                .source_id
-                .capacity()
-                .checked_add(slot.key.scope_json.capacity())?
-                .checked_add(slot.key.endpoints_json.capacity())?
-                .checked_add(slot.key.framing_rule_json.capacity())?
-                .checked_add(slot.key.schema_json.capacity())?
-                .checked_mul(2)?;
-            let signature = slot
-                .signature
+        self.slots
+            .iter()
+            .try_fold(slots, |total, slot| total.checked_add(slot_bytes(slot)?))
+    }
+
+    fn new_context_fits(
+        &self,
+        context: &RelationalDiscoveryContext,
+        maximum_slots: usize,
+        total_bytes: usize,
+    ) -> bool {
+        let minimum = || {
+            let replaced = self.slots.iter().find(|slot| slot.key == context.key);
+            let remaining_slots = self.slots.len() - usize::from(replaced.is_some());
+            if remaining_slots >= maximum_slots {
+                return None;
+            }
+            let removed = match replaced {
+                Some(slot) => slot_bytes(slot)?,
+                None => 0,
+            };
+            // The retained total already includes the replaced slot
+            let mut retained = self.retained_bytes()? - removed;
+            if remaining_slots == self.slots.capacity() {
+                retained =
+                    retained.checked_add(std::mem::size_of::<HistorySlot>().checked_mul(2)?)?;
+            }
+            let key = key_bytes(&context.key)?;
+            let signature = context
+                .samples
                 .len()
                 .checked_mul(std::mem::size_of::<HistorySampleIdentity>())?;
-            let history = slot.history.storage_bytes();
-            total
-                .checked_add(keys)?
+            if signature > signature_limit(retained, key, total_bytes)? {
+                return None;
+            }
+            let retained = retained
+                .checked_add(key.checked_mul(2)?)?
                 .checked_add(signature)?
-                .checked_add(signature / 4)?
-                .checked_add(history)?
-                .checked_add(history / 4)
-        })
+                .checked_add(signature / 4)?;
+            Some(retained)
+        };
+        minimum().is_some_and(|bytes| bytes <= total_bytes)
+            && context
+                .samples
+                .iter()
+                .all(|sample| super::history_sample_identity(&context.key, sample).is_some())
     }
+}
+
+fn slot_bytes(slot: &HistorySlot) -> Option<usize> {
+    let keys = slot
+        .key
+        .source_id
+        .capacity()
+        .checked_add(slot.key.scope_json.capacity())?
+        .checked_add(slot.key.endpoints_json.capacity())?
+        .checked_add(slot.key.framing_rule_json.capacity())?
+        .checked_add(slot.key.schema_json.capacity())?
+        .checked_mul(2)?;
+    let signature = slot
+        .signature
+        .len()
+        .checked_mul(std::mem::size_of::<HistorySampleIdentity>())?;
+    let history = slot.history.storage_bytes();
+    keys.checked_add(signature)?
+        .checked_add(signature / 4)?
+        .checked_add(history)?
+        .checked_add(history / 4)
+}
+
+fn key_bytes(key: &RelationalCohortKey) -> Option<usize> {
+    key.source_id
+        .len()
+        .checked_add(key.scope_json.len())?
+        .checked_add(key.endpoints_json.len())?
+        .checked_add(key.framing_rule_json.len())?
+        .checked_add(key.schema_json.len())
+}
+
+fn signature_limit(used: usize, key: usize, total: usize) -> Option<usize> {
+    // Leave space for owned key buffers and allocator bookkeeping
+    let overhead = std::mem::size_of::<HistorySlot>().checked_add(key.checked_mul(2)?)?;
+    total.checked_sub(used)?.checked_sub(overhead)
 }

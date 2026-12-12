@@ -113,8 +113,8 @@ fn restored_lane_capacity() -> Result<(), Box<dyn std::error::Error>> {
     let maximum_bytes = 16 * 1024;
     let normal = context("resume", 1);
     let mut histories = RelationalReplayHistories::default();
-    let history = histories
-        .for_context(&normal, 128, maximum_bytes)
+    let mut history = histories
+        .take_for_context(&normal, 128, maximum_bytes)
         .ok_or("missing normal history")?;
     assert!(history.register_published_rule(
         &super::super::search_budget_tests::expected_session_relative_rule()
@@ -128,93 +128,40 @@ fn restored_lane_capacity() -> Result<(), Box<dyn std::error::Error>> {
         .source_id
         .reserve(512);
 
+    let expected = serde_json::to_value(&history)?;
+    let saved_history = serde_json::to_vec(&history)?;
     for lane in [RelationalLane::Normal, RelationalLane::Incremental] {
         let mut context = normal.clone();
         context.lane = lane;
-        let expected = serde_json::to_value(histories.published_history(&context, maximum_bytes))?;
         let bytes = serde_json::to_vec(&histories)?;
-        let mut restored: RelationalReplayHistories = serde_json::from_slice(&bytes)?;
-        let retained = restored.retained_bytes();
-        let saved_limit = restored
-            .slots
-            .first()
-            .map(|slot| slot.history.maximum_bytes());
-        let resumed = restored
-            .resume_context(&context, maximum_bytes)
-            .ok_or_else(|| {
-                format!(
-                    "saved cohort history was not restored: retained={retained:?}, \
-                     saved_limit={saved_limit:?}, shared_limit={maximum_bytes}"
-                )
-            })?;
+        let restored: RelationalReplayHistories = serde_json::from_slice(&bytes)?;
+        let resumed = restored.take_restored_context(
+            &context,
+            maximum_bytes,
+            serde_json::from_slice(&saved_history)?,
+        )?;
         assert_eq!(serde_json::to_value(resumed)?, expected);
-        assert!(restored.resume_context(&context, 1).is_none());
+        assert!(
+            restored
+                .take_restored_context(&context, 1, serde_json::from_slice(&saved_history)?)
+                .is_err()
+        );
 
         context
             .samples
             .first_mut()
             .ok_or("missing cohort sample")?
             .session_order += 1;
-        assert!(restored.resume_context(&context, maximum_bytes).is_none());
+        assert!(
+            restored
+                .take_restored_context(
+                    &context,
+                    maximum_bytes,
+                    serde_json::from_slice(&saved_history)?,
+                )
+                .is_err()
+        );
     }
-    Ok(())
-}
-
-#[test]
-fn legacy_slot_ceiling() -> Result<(), Box<dyn std::error::Error>> {
-    #[expect(
-        dead_code,
-        reason = "model the persisted layout before runtime lease ownership"
-    )]
-    struct LegacySlot {
-        key: RelationalCohortKey,
-        signature: Box<[super::super::HistorySampleIdentity]>,
-        history: RelationalReplayHistory,
-    }
-
-    let maximum_bytes = 16 * 1024;
-    let context = context("legacy", 1);
-    let mut histories = RelationalReplayHistories::default();
-    let history = histories
-        .for_context(&context, 128, maximum_bytes)
-        .ok_or("missing legacy history")?;
-    assert_eq!(history.storage_bytes(), 0);
-    let current = histories.retained_bytes().ok_or("history size overflow")?;
-    let runtime_overhead = std::mem::size_of::<super::HistorySlot>()
-        .checked_sub(std::mem::size_of::<LegacySlot>())
-        .ok_or("legacy slot grew")?;
-    let legacy_retained = current
-        .checked_sub(runtime_overhead * 2)
-        .ok_or("legacy history size underflow")?;
-    let legacy_ceiling = maximum_bytes
-        .checked_sub(legacy_retained)
-        .and_then(|bytes| bytes.checked_div(5))
-        .and_then(|bytes| bytes.checked_mul(4))
-        .ok_or("legacy history ceiling overflow")?;
-    let mut saved = serde_json::to_value(&histories)?;
-    *saved
-        .pointer_mut("/slots/0/history/max_bytes")
-        .ok_or("missing history ceiling")? = serde_json::json!(legacy_ceiling);
-    let mut restored: RelationalReplayHistories = serde_json::from_value(saved)?;
-
-    assert!(restored.resume_context(&context, maximum_bytes).is_some());
-
-    let mut detached = RelationalReplayHistories::default();
-    let active = detached
-        .take_for_context(&context, 128, maximum_bytes)
-        .ok_or("missing detached legacy history")?;
-    let mut saved_active = serde_json::to_value(active)?;
-    *saved_active
-        .get_mut("max_bytes")
-        .ok_or("missing active history ceiling")? = serde_json::json!(legacy_ceiling);
-    let saved_slots = serde_json::to_vec(&detached)?;
-    let restored_active = serde_json::from_value(saved_active)?;
-    let restored_slots: RelationalReplayHistories = serde_json::from_slice(&saved_slots)?;
-    assert!(
-        restored_slots
-            .take_restored_context(&context, maximum_bytes, restored_active)
-            .is_ok()
-    );
     Ok(())
 }
 
@@ -239,10 +186,8 @@ fn detached_history_identity() -> Result<(), Box<dyn std::error::Error>> {
     assert_eq!(active.maximum_bytes(), ceiling);
     assert_eq!(serde_json::to_value(&active)?, expected);
     restored.return_context(&context, active)?;
-    let returned = restored
-        .resume_context(&context, maximum_bytes)
-        .ok_or("history was not returned")?;
-    assert_eq!(serde_json::to_value(returned)?, expected);
+    let returned = restored.slots.first().ok_or("history was not returned")?;
+    assert_eq!(serde_json::to_value(&returned.history)?, expected);
 
     let mut changed = context.clone();
     changed
