@@ -83,6 +83,27 @@ impl Write for OtherOutputError {
     }
 }
 
+#[derive(Default)]
+struct InterruptedOnce {
+    attempts: usize,
+    bytes: Vec<u8>,
+}
+
+impl Write for InterruptedOnce {
+    fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+        self.attempts += 1;
+        if self.attempts == 1 {
+            return Err(io::ErrorKind::Interrupted.into());
+        }
+        self.bytes.extend_from_slice(bytes);
+        Ok(bytes.len())
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        Ok(())
+    }
+}
+
 struct FailAfter {
     remaining: usize,
     accepted: usize,
@@ -174,6 +195,22 @@ fn pipe_writer_preserves_other_errors() {
 
     assert!(writer.write_all(b"data").is_err());
     assert!(writer.flush().is_err());
+}
+
+#[test]
+fn pipe_write_all_interrupt_zero() -> Result<(), Box<dyn Error>> {
+    let mut sink = InterruptedOnce::default();
+    output::BrokenPipeWriter::new(&mut sink).write_all(b"data")?;
+    assert_eq!(sink.attempts, 2);
+    assert_eq!(sink.bytes, b"data");
+
+    let mut limited = output::BrokenPipeWriter::new(io::Cursor::new([0; 2]));
+    let error = limited
+        .write_all(b"data")
+        .err()
+        .ok_or("write zero ignored")?;
+    assert_eq!(error.kind(), io::ErrorKind::WriteZero);
+    Ok(())
 }
 
 #[test]

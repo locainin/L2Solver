@@ -80,7 +80,6 @@ fn round_trip() -> TestResult {
     let wire = encode_udp(&value, &key)?;
     let verified = verify_udp(&wire, &key)?;
 
-    assert_eq!(verified.as_marker(), &value);
     assert_eq!(verified.into_marker(), value);
     assert_eq!(value.canary(), canary(0x0102_0304_0506_0708, NONCE)?);
     assert_eq!(

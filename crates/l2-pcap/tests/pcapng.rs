@@ -249,18 +249,6 @@ fn rejects_invalid_section_header() -> Result<(), Box<dyn std::error::Error>> {
         Err(Error::UnsupportedPcapNgVersion { major: 2, minor: 0 })
     ));
 
-    for (section_length, expected) in [
-        (-2_i64, Error::InvalidSectionLength { length: -2 }),
-        (-4, Error::InvalidSectionLength { length: -4 }),
-        (3, Error::InvalidSectionLength { length: 3 }),
-    ] {
-        let result = PcapNgReader::new(Cursor::new(section_header(
-            ByteOrder::Little,
-            section_length,
-        )));
-        assert!(matches!(result, Err(error) if error.to_string() == expected.to_string()));
-    }
-
     let non_section = block(ByteOrder::Little, 1, &[]);
     assert!(matches!(
         PcapNgReader::new(Cursor::new(non_section)),

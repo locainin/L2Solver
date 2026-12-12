@@ -2,11 +2,11 @@ use l2_core::{EthernetFrame, FrameField, decode};
 use l2_discovery::{FingerprintStatus, IdentityRole, Protocol, discover};
 use std::error::Error;
 
-// This packet has an independently checked odd-length checksum
-const CDP: &[u8] = &[
-    2, 0x78, 0xe6, 0xbe, 0, 1, 0, 0x0c, b's', b'w', b'i', b't', b'c', b'h', b'-', b'a', 0, 3, 0,
-    0x0b, b'G', b'i', b'1', b'/', b'0', b'/', b'1',
-];
+#[path = "../../../tests/fixtures/cdp.rs"]
+mod cdp_fixture;
+
+use cdp_fixture::GOLDEN as CDP;
+
 const SNAP: &[u8] = &[0xaa, 0xaa, 3, 0, 0, 0x0c, 0x20, 0];
 
 fn hex(value: &str) -> Result<Vec<u8>, Box<dyn Error>> {

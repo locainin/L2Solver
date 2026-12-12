@@ -2,11 +2,12 @@ use std::error::Error;
 
 use l2_codecs::{CdpError, CdpLimits, decode_cdp};
 
+#[path = "../../../tests/fixtures/cdp.rs"]
+mod cdp_fixture;
+
+use cdp_fixture::GOLDEN;
+
 const LIMITS: CdpLimits = CdpLimits::new(128, 255);
-const GOLDEN: &[u8] = &[
-    2, 0x78, 0xe6, 0xbe, 0, 1, 0, 0x0c, b's', b'w', b'i', b't', b'c', b'h', b'-', b'a', 0, 3, 0,
-    0x0b, b'G', b'i', b'1', b'/', b'0', b'/', b'1',
-];
 
 fn hex(value: &str) -> Result<Vec<u8>, Box<dyn Error>> {
     value

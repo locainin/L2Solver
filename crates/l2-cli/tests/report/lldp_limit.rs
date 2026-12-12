@@ -1,9 +1,4 @@
-#[path = "../../../tests/fixtures/captures.rs"]
-pub mod captures;
-#[path = "../../../tests/fixtures/lldp_limit.rs"]
-mod lldp_limit;
-#[path = "../src/report.rs"]
-mod report;
+use super::{captures, lldp_limit_fixture as lldp_limit, report};
 
 use std::{error::Error, path::Path, process::Command};
 

@@ -16,6 +16,7 @@ from contextlib import contextmanager, nullcontext
 from pathlib import Path
 
 MAX_GENERATIONS = 16
+SHA256_HEX = re.compile(r"[0-9a-f]{64}")
 
 BINARIES = ("l2solver", "l2solver-active", "l2solver-active-helper")
 FILES = (*BINARIES, "l2solver-uninstall", "bash", "zsh", "fish", "NOTICE-JEMALLOC.txt", "receipt.json")
@@ -92,7 +93,7 @@ def validate_expected_manifest(data):
         raise ValueError("invalid approved manifest")
     for entry in data["files"].values():
         if (not isinstance(entry, dict) or set(entry) != {"sha256", "size"}
-                or not isinstance(entry["sha256"], str) or not re.fullmatch(r"[0-9a-f]{64}", entry["sha256"])
+                or not isinstance(entry["sha256"], str) or not SHA256_HEX.fullmatch(entry["sha256"])
                 or type(entry["size"]) is not int or entry["size"] < 0):
             raise ValueError("invalid approved manifest file entry")
     return data["files"]
@@ -225,10 +226,10 @@ def validate_manifest(prefix, data):
     validate_links(prefix, data["links"])
     for generation, hashes in data["generations"].items():
         # Earlier schema-1 generations included two extra files
-        if (not isinstance(generation, str) or not re.fullmatch(r"[0-9a-f]{64}", generation)
+        if (not isinstance(generation, str) or not SHA256_HEX.fullmatch(generation)
                 or not isinstance(hashes, dict)
                 or frozenset(hashes) not in (frozenset(FILES), LEGACY_FILES)
-                or any(not isinstance(value, str) or not re.fullmatch(r"[0-9a-f]{64}", value)
+                or any(not isinstance(value, str) or not SHA256_HEX.fullmatch(value)
                        for value in hashes.values())):
             raise ValueError("unsafe manifest generation")
 
@@ -425,7 +426,7 @@ def installed_prefix(script):
         return resolved.parent.parent
     generation = resolved.parent
     # Normal installs resolve through current into one content-addressed generation
-    if (not re.fullmatch(r"[0-9a-f]{64}", generation.name)
+    if (not SHA256_HEX.fullmatch(generation.name)
             or generation.parent.name != "l2solver" or generation.parent.parent.name != "share"):
         raise ValueError("uninstaller path is outside an installed layout")
     return generation.parent.parent.parent
@@ -509,7 +510,7 @@ def validate_transaction(prefix, data):
             or data["target"] == data["current"] or data["target"] not in previous["generations"]):
         raise ValueError("unsafe quarantine target")
     elif operation == "uninstall" and (not isinstance(data["uninstaller"], str)
-                                       or not re.fullmatch(r"[0-9a-f]{64}", data["uninstaller"])):
+                                       or not SHA256_HEX.fullmatch(data["uninstaller"])):
         raise ValueError("unsafe uninstaller transaction")
 
 
@@ -743,7 +744,7 @@ def retains_quarantine_generation(root, directory, recorded_directories):
     if root.name != ".l2solver-quarantine" or not os.path.lexists(root):
         return False
     descendants = directory.relative_to(root).parts
-    if not descendants or not re.fullmatch(r"[0-9a-f]{64}", descendants[0]):
+    if not descendants or not SHA256_HEX.fullmatch(descendants[0]):
         return False
     generation = root / descendants[0]
     if not os.path.lexists(generation):
@@ -875,11 +876,11 @@ def quarantine_generations(prefix, recorded=()):
     }
     entries = list(directory.iterdir())
     # Legacy completions and foreign administrator content can require traversal
-    if not accessible and all(re.fullmatch(r"[0-9a-f]{64}", entry.name) for entry in entries):
+    if not accessible and all(SHA256_HEX.fullmatch(entry.name) for entry in entries):
         make_directory_private(directory)
     generations = set()
     for entry in entries:
-        if not re.fullmatch(r"[0-9a-f]{64}", entry.name):
+        if not SHA256_HEX.fullmatch(entry.name):
             # Older completion paths can leave administrator-owned material here
             continue
         if entry.name in accessible:
