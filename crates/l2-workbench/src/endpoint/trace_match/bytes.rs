@@ -1,6 +1,10 @@
 use memchr::{memchr, memchr_iter, memmem::Finder};
 use std::cell::OnceCell;
 
+#[cfg(test)]
+#[path = "../../../tests/endpoint/trace_match/bytes.rs"]
+mod tests;
+
 #[derive(Default)]
 pub(super) struct MatchSummary {
     pub(super) count: u64,
@@ -30,9 +34,16 @@ impl<'a> ByteMatcher<'a> {
             return MatchSummary::default();
         };
         if self.needle.len() == 1 {
+            let mut matches = memchr_iter(first_byte, haystack);
+            let Some(first) = matches.next() else {
+                return MatchSummary::default();
+            };
+            // Continue from the first hit to avoid scanning the same bytes again
             return MatchSummary {
-                count: u64::try_from(memchr_iter(first_byte, haystack).count()).unwrap_or(u64::MAX),
-                first: memchr(first_byte, haystack).unwrap_or_default(),
+                count: u64::try_from(matches.count())
+                    .unwrap_or(u64::MAX)
+                    .saturating_add(1),
+                first,
             };
         }
         let finder = self.finder();
