@@ -46,7 +46,8 @@ sudo apt-get \
   -o 'Dir::Etc::sourcelist=sources.list.d/wireshark-stable-ppa.list' \
   -o 'Dir::Etc::sourceparts=/dev/null' \
   -o 'APT::Get::List-Cleanup=0' \
-  -o 'Acquire::Retries=5' update
+  -o 'Acquire::Retries=5' \
+  -o 'APT::Update::Error-Mode=any' update
 sudo env DEBIAN_FRONTEND=noninteractive apt-get -o Acquire::Retries=5 install \
   -y --no-install-recommends \
   "tshark=$version" "wireshark-common=$version" "libwireshark19=$version" \

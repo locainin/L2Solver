@@ -12,19 +12,25 @@ mkdir -p "$commands_dir"
 cat > "$commands_dir/sudo" <<'COMMAND'
 #!/usr/bin/env bash
 set -euo pipefail
-printf '%s\n' "$*" > "$TRACE_FILE"
-[[ $# == 10 && $1 == apt-get ]]
+[[ $# == 12 && $1 == apt-get ]]
 [[ $2 == -o && $3 == Dir::Etc::sourcelist=sources.list.d/ubuntu.sources ]]
 [[ $4 == -o && $5 == Dir::Etc::sourceparts=/dev/null ]]
 [[ $6 == -o && $7 == APT::Get::List-Cleanup=0 ]]
-[[ $8 == -o && $9 == Acquire::Retries=5 && ${10} == update ]]
+[[ $8 == -o && $9 == Acquire::Retries=5 ]]
+[[ ${10} == -o && ${11} == APT::Update::Error-Mode=any && ${12} == update ]]
+: > "$TRACE_FILE"
+exit "${UPDATE_STATUS:-0}"
 COMMAND
 chmod 755 "$commands_dir/sudo"
 
 trace_file="$scratch_dir/sudo"
 env PATH="$commands_dir:$PATH" TRACE_FILE="$trace_file" bash "$updater"
-grep -Fxq -- \
-  'apt-get -o Dir::Etc::sourcelist=sources.list.d/ubuntu.sources -o Dir::Etc::sourceparts=/dev/null -o APT::Get::List-Cleanup=0 -o Acquire::Retries=5 update' \
-  "$trace_file"
+[[ -e $trace_file ]]
+
+# An unsuccessful refresh must reach the caller with its original status
+status=0
+env PATH="$commands_dir:$PATH" TRACE_FILE="$trace_file" UPDATE_STATUS=42 \
+  bash "$updater" || status=$?
+[[ $status == 42 ]]
 
 printf '%s\n' 'Ubuntu APT updater tests passed'

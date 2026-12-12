@@ -6,4 +6,5 @@ sudo apt-get \
   -o 'Dir::Etc::sourcelist=sources.list.d/ubuntu.sources' \
   -o 'Dir::Etc::sourceparts=/dev/null' \
   -o 'APT::Get::List-Cleanup=0' \
-  -o 'Acquire::Retries=5' update
+  -o 'Acquire::Retries=5' \
+  -o 'APT::Update::Error-Mode=any' update

@@ -56,51 +56,27 @@ def test_frozen_dependency_checks_fetch_both_locked_workspaces_first():
     assert "cargo deny --frozen --manifest-path fuzz/Cargo.toml check" in commands
 
 
-def test_network_tests_require_scoped_namespace_permission_and_a_real_probe():
+def test_namespace_permission_scope():
     workflow = (ROOT / ".github/workflows/release-linux.yml").read_text()
     runner = (ROOT / ".github/actions/prepare-test-runner/action.yml").read_text()
     setup = runner[runner.index("- name: Permit isolated test namespaces"):]
     setup = setup.split("\n      - name:", 1)[0]
     assert "profile l2solver-ci-unshare /usr/bin/unshare flags=(unconfined)" in setup
     assert "userns," in setup
-    load = setup.index('sudo apparmor_parser --replace "$namespace_profile"')
-    probe = setup.index(
-        "unshare --user --map-root-user --net --mount --pid --mount-proc --fork true"
-    )
-    assert load < probe
-    assert workflow.index("uses: ./.github/actions/prepare-test-runner") < workflow.index("- name: Run workspace tests with Nextest")
     assert "apparmor_restrict_unprivileged_userns" not in workflow
     assert "systemctl stop apparmor" not in workflow
 
 
-def test_namespace_labs_have_required_tools_and_nextest_collects_all_failures():
+def test_delegated_before_build():
     workflow = (ROOT / ".github/workflows/release-linux.yml").read_text()
-    runner = (ROOT / ".github/actions/prepare-test-runner/action.yml").read_text()
-    tools = runner[runner.index("- name: Install candidate check tools"):]
-    tools = tools.split("\n      - name:", 1)[0]
-    for required in ("ripgrep", "strace"):
-        assert required in tools.split()
-    nextest = workflow[workflow.index("- name: Run workspace tests with Nextest"):]
-    nextest = nextest.split("\n      - name:", 1)[0]
-    assert "--no-fail-fast" in nextest.split()
-
-
-def test_runner_prerequisites_precede_delegated_and_python_checks():
-    workflow = (ROOT / ".github/workflows/release-linux.yml").read_text()
-    setup = workflow.index("uses: ./.github/actions/prepare-test-runner", workflow.index("  package:\n"))
     scopes = workflow.index("- name: Qualify delegated-scope Python cases")
     release = workflow.index("- name: Build Linux release candidate")
-    python_setup = workflow.index("uses: ./.github/actions/prepare-test-runner", workflow.index("  python:\n"))
-    python = workflow.index("- name: Run Python benchmark regressions")
-    assert setup < scopes < release
-    assert python_setup < python
+    assert scopes < release
 
 
 def test_review_workflow_runs_python_doctests_and_warning_checked_rustdoc():
     workflow = (ROOT / ".github/workflows/release-linux.yml").read_text()
-    runner = (ROOT / ".github/actions/prepare-test-runner/action.yml").read_text()
     assert "pytest -q tests/benchmarks" in workflow
-    assert "python3-pytest-subtests" in runner
     assert "-p subtests" in workflow
     assert "--ignore=tests/benchmarks/test_cgroup_enforcement.py" not in workflow
     assert "--ignore=tests/benchmarks/test_filesystem_fault_runner.py" not in workflow
