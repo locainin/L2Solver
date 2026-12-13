@@ -5,6 +5,7 @@ and cached Cargo dependencies. Use --binary PATH to skip all builds.
 Use --matrix for all shipping combinations or --variant reporting
 --incremental l2-core --incremental l2-cli for private source edits.
 Save stdout for --baseline FILE to cap package counts and executable bytes.
+Heap counts include process startup, decoding and report serialization.
 Max RSS is the largest individual process high-water mark reported by GNU
 time, not the sum of concurrently resident compiler processes.
 """
@@ -19,8 +20,10 @@ import subprocess
 import tempfile
 import time
 from datetime import UTC, datetime
+from functools import partial
 from pathlib import Path
 
+from benchmarks import cli_heap
 from benchmarks.cli_build import (
     VARIANTS,
     build_command,
@@ -145,11 +148,14 @@ def build(directory, variant, jobs, profile, sample, crates=()):
     return directory / variant / profile / "l2solver"
 
 
-def suite(binary, directory, records, sample):
+def suite(binary, directory, records, sample, heap):
     info = json.loads(
         subprocess.check_output([binary, "version", "--features", "--json"])
     )
     sample.update(features=info["features"], version=info["version"])
+    if heap and "workbench" in sample["features"]:
+        sample["heap"] = {"skipped": "jemalloc bypasses heaptrack"}
+        heap = False
     output = directory / "stdout"
     for kind in KINDS:
         path = directory / f"{kind}.pcapng"
@@ -170,8 +176,10 @@ def suite(binary, directory, records, sample):
         }
         if kind == "diverse":
             output.replace(directory / "diverse.json")
+        if heap and kind != "malformed":
+            sample.setdefault("heap", {})[kind] = heap(kind, command, records)
 
-    sample["aggregate"] = aggregate(binary, directory, records)
+    sample["aggregate"] = aggregate(binary, directory, records, heap)
     sample["reports"] = (
         download(binary, directory / "diverse.json")
         if "daemon" in sample["features"]
@@ -179,7 +187,7 @@ def suite(binary, directory, records, sample):
     )
 
 
-def aggregate(binary, directory, records):
+def aggregate(binary, directory, records, heap):
     # Saturate the sensor limit using separate files as required by the CLI
     command = [binary, "aggregate"]
     labels = [f"sensor-{i:02}" for i in range(16)]
@@ -196,6 +204,8 @@ def aggregate(binary, directory, records):
         or report["analysis_complete"] is not True
     ):
         raise ValueError("aggregate lost sensor data")
+    if heap:
+        timing["heap"] = heap("aggregate", command)
     return {
         **timing,
         "sensors": len(labels),
@@ -220,7 +230,12 @@ def replay(binary, directory, args, sample, variant):
     sample["runtime"] = runtime
     sample["records_per_second"] = args.records / runtime["wall_seconds"]
     if args.suite:
-        suite(binary, directory, args.records, sample)
+        heap = (
+            partial(cli_heap.profile, directory, args.heap_dir, variant)
+            if args.heap
+            else None
+        )
+        suite(binary, directory, args.records, sample, heap)
     with binary.open("rb") as stream:
         sample["sha256"] = hashlib.file_digest(stream, "sha256").hexdigest()
     if binary_identity(binary) != identity:
@@ -305,6 +320,16 @@ def parse_args():
         metavar="CRATE",
         help="rebuild after editing this crate in a private copy, repeat per crate",
     )
+    parser.add_argument(
+        "--heap",
+        action="store_true",
+        help="profile suite commands with heaptrack (system allocator only)",
+    )
+    parser.add_argument(
+        "--heap-dir",
+        type=Path,
+        help="enable --heap and save heaptrack traces in a new directory",
+    )
     source.add_argument("--binary", type=Path)
     source.add_argument(
         "--variant",
@@ -333,10 +358,17 @@ def parse_args():
     )
     args = parser.parse_args()
     validate_paths(parser, args)
+    args.heap = args.heap or args.heap_dir is not None
+    args.suite = args.suite or args.heap
     if args.suite and args.records < 3:
         parser.error("--suite requires at least 3 records")
     select_variants(parser, args)
     apply_baseline(parser, args)
+    if args.heap_dir:
+        try:
+            args.heap_dir.mkdir(mode=0o700)
+        except OSError as error:
+            parser.error(str(error))
     return args
 
 
