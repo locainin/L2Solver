@@ -396,3 +396,114 @@ fn bounds_and_duplicate_keys() -> Result<()> {
     report(&input, None)?;
     Ok(())
 }
+
+fn event(kind: &str, time: u64) -> Value {
+    json!({"origin":kind,"at":time,"scope":"west","control":"a","state":"enabled","sha256":"b".repeat(64)})
+}
+
+#[test]
+fn events_only_supply_observations() -> Result<()> {
+    let export = json!({"schema":"control-events-v1","as_of":100,"events":[event("switch",98),event("management",99)]});
+    let result = report(&export, None)?;
+    assert_eq!(
+        result.pointer("/controls/0/verified"),
+        Some(&json!("unknown"))
+    );
+    assert_eq!(
+        result.pointer("/controls/0/observed"),
+        Some(&json!("enabled"))
+    );
+    assert_eq!(
+        result.pointer("/controls/0/claims/0/event/at"),
+        Some(&json!(99))
+    );
+    let mut input = policy();
+    input.as_object_mut().ok_or("input")?.insert(
+        "events".into(),
+        export.pointer("/events").ok_or("/events")?.clone(),
+    );
+    *input
+        .pointer_mut("/events/0/state")
+        .ok_or("/events/0/state")? = json!("disabled");
+    let result = report(&input, None)?;
+    assert_eq!(
+        result.pointer("/controls/0/status"),
+        Some(&json!("conflict"))
+    );
+    assert_eq!(
+        report(&input, Some(&result.to_string()))?
+            .get("history")
+            .ok_or("history")?,
+        &json!([])
+    );
+    for bad in [
+        export.to_string().replace("switch", "review"),
+        export.to_string().replace("98", "101"),
+        export
+            .to_string()
+            .replace("\"at\":98", "\"role\":\"verified\""),
+        json!({"schema":"control-events-v1","as_of":100,"events":vec![event("switch",1);4097]})
+            .to_string(),
+    ] {
+        let output = run(&bad, None, "json")?;
+        assert!(!output.status.success() && output.stdout.is_empty());
+    }
+    Ok(())
+}
+
+#[test]
+fn compares_revalidated_reports() -> Result<()> {
+    for input in [
+        snapshot(&[claim("a", "verified", "enabled", "review")]),
+        policy(),
+    ] {
+        let mut prior = report(&input, None)?;
+        assert_eq!(
+            report(&input, Some(&prior.to_string()))?
+                .get("history")
+                .ok_or("history")?,
+            &json!([])
+        );
+        *prior
+            .pointer_mut("/controls/0/verified")
+            .ok_or("/controls/0/verified")? = json!("disabled");
+        let output = run(&input.to_string(), Some(&prior.to_string()), "json")?;
+        assert!(!output.status.success() && output.stdout.is_empty());
+    }
+    Ok(())
+}
+
+#[test]
+fn renders_event_provenance() -> Result<()> {
+    let export = json!({"schema":"control-events-v1","as_of":100,"events":[event("switch",100)]});
+    for format in ["text", "html"] {
+        let output = run(&export.to_string(), None, format)?;
+        assert!(String::from_utf8(output.stdout)?.contains("origin=switch at=100"));
+    }
+    Ok(())
+}
+
+#[test]
+fn rejects_inconsistent_saved_evidence() -> Result<()> {
+    let input = policy();
+    let saved = report(&input, None)?;
+    for (field, value) in [
+        ("/current/lineage/0/id", json!("local")),
+        ("/current/schema", json!("control-evidence-v1")),
+        ("/controls/0/claims/0/source", json!("private-value")),
+        ("/controls/0/exception/expired", json!(true)),
+        ("/controls/0/required", json!(["verified", "observed"])),
+        ("/controls/0/quality/verified", json!("consistent")),
+        ("/controls/1/scope", json!("<script>")),
+    ] {
+        let mut bad = saved.clone();
+        *bad.pointer_mut(field).ok_or("field")? = value;
+        let output = run(&input.to_string(), Some(&bad.to_string()), "html")?;
+        assert!(
+            !output.status.success() && output.stdout.is_empty(),
+            "{field}"
+        );
+        assert!(!String::from_utf8(output.stderr)?.contains("private-value"));
+    }
+    Ok(())
+}
