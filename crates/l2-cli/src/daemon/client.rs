@@ -7,6 +7,7 @@ use super::{
 };
 use crate::arguments::{ReportsArgs, ReportsCommand as Action};
 use rustix::{
+    event::PollFlags,
     net::{self, AddressFamily, SocketAddrUnix, SocketFlags, SocketType, sockopt::socket_peercred},
     process::geteuid,
 };
@@ -16,15 +17,38 @@ use std::{
     net::Shutdown,
     os::unix::net::UnixStream,
     path::Path,
-    sync::{atomic::AtomicBool, mpsc},
+    sync::mpsc,
     thread,
     time::{Duration, Instant},
 };
 
 pub(super) type Result<T = ()> = std::result::Result<T, Box<dyn Error>>;
 
+// Linux reports POLLOUT|POLLHUP immediately on a nonblocking Unix connect whose listen
+// backlog is full; bound retries with a short sleep instead of busy-spinning on poll
+const CONNECT_RETRY_INTERVAL: Duration = Duration::from_millis(10);
+
+fn connect_with_deadline(
+    fd: &rustix::fd::OwnedFd,
+    address: &SocketAddrUnix,
+    deadline: Instant,
+    retries: &mut u32,
+) -> io::Result<()> {
+    while let Some(remaining) = deadline.checked_duration_since(Instant::now()) {
+        match net::connect(fd, address) {
+            Ok(()) => return Ok(()),
+            Err(rustix::io::Errno::AGAIN | rustix::io::Errno::INPROGRESS) => {
+                *retries = retries.saturating_add(1);
+                thread::sleep(CONNECT_RETRY_INTERVAL.min(remaining));
+            }
+            Err(rustix::io::Errno::INTR) => {}
+            Err(error) => return Err(error.into()),
+        }
+    }
+    Err(io::ErrorKind::TimedOut.into())
+}
+
 fn request(socket: &Path, command: &str, limit: usize) -> Result<Vec<u8>> {
-    let stop = AtomicBool::new(false);
     let deadline = Instant::now() + CLIENT_LIMIT;
     // A full Unix listen backlog must not block connect indefinitely
     let fd = net::socket_with(
@@ -34,20 +58,21 @@ fn request(socket: &Path, command: &str, limit: usize) -> Result<Vec<u8>> {
         None,
     )?;
     let address = SocketAddrUnix::new(socket)?;
-    retry(&stop, deadline, || {
-        net::connect(&fd, &address).map_err(Into::into)
-    })?;
-    let mut stream = UnixStream::from(fd);
+    let mut retries = 0;
+    connect_with_deadline(&fd, &address, deadline, &mut retries)?;
+    let stream = UnixStream::from(fd);
     if socket_peercred(&stream)?.uid != geteuid() {
         return Err("unexpected service owner".into());
     }
     let message = format!("{}{command}\n", registry::PREFIX);
-    send(&mut stream, message.as_bytes(), &stop, deadline)?;
+    send(&stream, message.as_bytes(), None, deadline)?;
     stream.shutdown(Shutdown::Write)?;
     let mut reply = Vec::new();
     let mut buffer = [0; 16384];
     loop {
-        let count = retry(&stop, deadline, || stream.read(&mut buffer))?;
+        let count = retry(&stream, PollFlags::IN, None, deadline, || {
+            (&stream).read(&mut buffer)
+        })?;
         if count == 0 {
             break;
         }
@@ -186,3 +211,7 @@ pub fn reports(options: &ReportsArgs, output: &mut impl Write) -> Result {
         action => manifest(socket()?)?.display(action, output),
     }
 }
+
+#[cfg(test)]
+#[path = "../../tests/daemon/client.rs"]
+mod tests;

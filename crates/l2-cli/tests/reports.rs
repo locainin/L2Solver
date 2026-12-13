@@ -414,3 +414,70 @@ fn absolute_expiry_caps_manifest_and_stalled_connection() -> Result {
     drop(stalled);
     Ok(())
 }
+
+#[test]
+fn full_unix_backlog_recovers_when_drained() -> Result {
+    use rustix::net::{
+        AddressFamily, SocketAddrUnix, SocketFlags, SocketType, bind, connect, listen, socket_with,
+    };
+    use std::os::unix::net::UnixListener;
+
+    let temp = tempfile::tempdir()?;
+    let dir = temp.path();
+    let sock = dir.join("service");
+    let address = SocketAddrUnix::new(&sock)?;
+    let fd = socket_with(
+        AddressFamily::UNIX,
+        SocketType::STREAM,
+        SocketFlags::NONBLOCK | SocketFlags::CLOEXEC,
+        None,
+    )?;
+    bind(&fd, &address)?;
+    listen(&fd, 1)?;
+    let listener = UnixListener::from(fd);
+
+    // Saturate the tiny listen queue using nonblocking sockets so setup cannot stall
+    let mut held = Vec::new();
+    for _ in 0..64 {
+        let probe = socket_with(
+            AddressFamily::UNIX,
+            SocketType::STREAM,
+            SocketFlags::NONBLOCK | SocketFlags::CLOEXEC,
+            None,
+        )?;
+        match connect(&probe, &address) {
+            Ok(()) => held.push(probe),
+            Err(rustix::io::Errno::AGAIN | rustix::io::Errno::INPROGRESS) => break,
+            Err(error) => return Err(error.into()),
+        }
+    }
+
+    // Drain the backlog after 100 ms and serve one valid HEALTH reply
+    let responder = thread::spawn(move || -> std::io::Result<()> {
+        thread::sleep(Duration::from_millis(100));
+        drop(held);
+        let start = Instant::now();
+        while start.elapsed() < Duration::from_secs(2) {
+            match listener.accept() {
+                Ok((mut stream, _)) => {
+                    stream.set_read_timeout(Some(Duration::from_millis(200)))?;
+                    let mut req = String::new();
+                    if stream.read_to_string(&mut req).is_ok() && req == "L2REPORT/1 HEALTH\n" {
+                        stream.write_all(br#"{"version":1,"status":"ok"}"#)?;
+                        return Ok(());
+                    }
+                }
+                Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {
+                    thread::sleep(Duration::from_millis(5));
+                }
+                Err(error) => return Err(error),
+            }
+        }
+        Err(std::io::ErrorKind::TimedOut.into())
+    });
+
+    let output = client(dir).arg("health").output()?;
+    assert!(output.status.success(), "{output:?}");
+    responder.join().map_err(|_| "responder panicked")??;
+    Ok(())
+}
