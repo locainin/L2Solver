@@ -88,6 +88,7 @@ fn interface(index: u32, vlan: u16, root: Option<BridgeIdentity>) -> InterfaceOb
                 frames: 1,
             }]
         }),
+        misconfigurations: Vec::new(),
     }
 }
 

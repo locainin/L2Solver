@@ -1,8 +1,8 @@
 //! Passive surfaces and anomalies remain separate from asserted policy findings
 
 use crate::{
-    Exposure, FingerprintStatus, InterfaceObservation, NetworkModel, Protocol, Severity,
-    planner::MAX_EXPOSURES,
+    Exposure, FingerprintStatus, InterfaceObservation, MisconfigurationKind, NetworkModel,
+    Protocol, Severity, planner::MAX_EXPOSURES,
 };
 use l2_discovery::IdentityRole;
 
@@ -28,6 +28,7 @@ pub fn build_exposures(
         append_lldp(&mut result, interface);
         append_stp(&mut result, interface);
         append_protocols(&mut result, interface);
+        append_misconfigurations(&mut result, interface);
     }
     append_model_exposures(&mut result, network_model);
     result
@@ -259,6 +260,86 @@ const fn vendor_protocol_exposure(protocol: Protocol) -> Option<ProtocolExposure
         title,
         severity,
     })
+}
+
+fn append_misconfigurations(result: &mut Vec<Exposure>, interface: &InterfaceObservation) {
+    let source = format!("{}:{}", interface.section, interface.index);
+    for item in &interface.misconfigurations {
+        if result.len() == MAX_EXPOSURES {
+            return;
+        }
+        let (check_id, severity, title, limitation) = misconfiguration_descriptor(item.kind);
+        result.push(Exposure {
+            check_id: check_id.into(),
+            severity,
+            title: title.into(),
+            observed: item.detail.clone(),
+            evidence_packets: vec![item.packet],
+            source_interfaces: vec![source.clone()],
+            limitations: vec![limitation.into()],
+        });
+    }
+}
+
+const fn misconfiguration_descriptor(
+    kind: MisconfigurationKind,
+) -> (&'static str, Severity, &'static str, &'static str) {
+    match kind {
+        MisconfigurationKind::HsrpWeakAuth => (
+            "HSRP-AUTH-001",
+            Severity::High,
+            "HSRP lacks authentication or uses default 'cisco' credentials",
+            "Configure MD5 authentication and restrict HSRP to trusted router interfaces",
+        ),
+        MisconfigurationKind::HsrpPlaintextAuth => (
+            "HSRP-AUTH-002",
+            Severity::Medium,
+            "HSRP uses plaintext authentication",
+            "Upgrade HSRP groups to MD5 authentication to prevent passive credential capture",
+        ),
+        MisconfigurationKind::VrrpNoAuth => (
+            "VRRP-AUTH-001",
+            Severity::Medium,
+            "VRRP operates without built-in authentication",
+            "Restrict VRRP to isolated router links or protect first-hop traffic with switch ACLs",
+        ),
+        MisconfigurationKind::VrrpPlaintextAuth => (
+            "VRRP-AUTH-002",
+            Severity::Medium,
+            "VRRPv2 uses deprecated plaintext authentication",
+            "Replace VRRPv2 simple-text auth with IPsec/AH or restrict router control plane access",
+        ),
+        MisconfigurationKind::DtpNegotiableTrunk => (
+            "DTP-NEGOTIABLE-001",
+            Severity::High,
+            "DTP advertises a negotiable trunk mode on the link",
+            "Configure explicit switchport mode access and switchport nonegotiate on edge ports",
+        ),
+        MisconfigurationKind::VtpLegacyVersion => (
+            "VTP-LEGACY-001",
+            Severity::Medium,
+            "Legacy VTP v1/v2 control traffic is exposed on the segment",
+            "Disable VTP (transparent/off) or migrate to authenticated VTPv3 restricted to trunks",
+        ),
+        MisconfigurationKind::DoubleTaggedVlan => (
+            "VLAN-DOUBLE-TAG-001",
+            Severity::High,
+            "Double-tagged 802.1Q/802.1ad Ethernet framing was observed",
+            "Verify whether QinQ is intentional; disable native VLAN tagging overlap on access ports",
+        ),
+        MisconfigurationKind::StpRootPriorityZero => (
+            "STP-ROOT-PRIO-001",
+            Severity::High,
+            "STP BPDU advertises root bridge priority 0",
+            "Confirm bridge priority policy and verify BPDU Guard and Root Guard on access ports",
+        ),
+        MisconfigurationKind::CdpMetadataDisclosure => (
+            "CDP-DISCLOSURE-001",
+            Severity::Low,
+            "CDP discloses software version or management address metadata",
+            "Disable CDP on untrusted user-facing access ports",
+        ),
+    }
 }
 
 fn append_model_exposures(result: &mut Vec<Exposure>, model: &NetworkModel) {
