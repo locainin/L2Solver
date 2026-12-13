@@ -86,11 +86,12 @@ def test_quarantine_hash(installer, tmp_path, value, valid):
     assert generation.stat().st_mode & 0o777 == (0o700 if valid else 0o755)
 
 
+@pytest.mark.parametrize("with_docs", [True, False])
 def test_legacy_generation_upgrades_without_docs_and_uninstalls_all_generations(
-    installer, payload, legacy_installation, tmp_path,
+    installer, payload, legacy_installation, tmp_path, with_docs,
 ):
     prefix = tmp_path / "prefix"
-    old = legacy_installation(prefix)
+    old = legacy_installation(prefix, with_docs=with_docs)
 
     installer.install(payload, prefix, False)
 

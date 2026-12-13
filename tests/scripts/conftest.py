@@ -88,11 +88,12 @@ def install_version(installer, payload):
 
 @pytest.fixture
 def legacy_installation(installer, payload):
-    def _build(prefix):
-        # Recreate the previous schema and file modes without relying on Git history
+    def _build(prefix, *, with_docs=True):
+        # Recreate prior schema-1 layouts and file modes without relying on Git history
+        docs = ("README.md", "install.md") if with_docs else ()
         names = (
             "l2solver", "l2solver-active", "l2solver-active-helper", "l2solver-uninstall",
-            "bash", "zsh", "fish", "README.md", "install.md", "NOTICE-JEMALLOC.txt", "receipt.json",
+            "bash", "zsh", "fish", *docs, "NOTICE-JEMALLOC.txt", "receipt.json",
         )
         base = prefix / "share/l2solver"
         directory = base / "legacy-fixture"

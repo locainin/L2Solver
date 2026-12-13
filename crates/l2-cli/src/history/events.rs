@@ -43,7 +43,13 @@ pub(super) fn classify<'a>(
     }
     if protocol == Protocol::Dhcpv6 && status == Status::Observed {
         status = match udp_body(&frame)? {
-            [1..=11, _, _, _, ..] => Status::Observed,
+            [1..=11, _, _, _, options @ ..] => {
+                if dhcpv6_options_bounded(options) {
+                    Status::Observed
+                } else {
+                    Status::Malformed
+                }
+            }
             [1..=11, ..] | [] => Status::Truncated,
             _ => Status::Unsupported,
         };
@@ -97,6 +103,20 @@ fn fingerprint(
 
 fn udp_body<'a>(frame: &EthernetFrame<'a>) -> Option<&'a [u8]> {
     Some(passive::ip_packet(frame)?.transport?.payload)
+}
+
+// Reject truncated option headers or lengths extending past the UDP payload before recording events
+fn dhcpv6_options_bounded(mut data: &[u8]) -> bool {
+    while !data.is_empty() {
+        let Some((&[_, _, hi, lo], tail)) = data.split_first_chunk::<4>() else {
+            return false;
+        };
+        let Some(rest) = tail.get(usize::from(u16::from_be_bytes([hi, lo]))..) else {
+            return false;
+        };
+        data = rest;
+    }
+    true
 }
 
 impl Observation<'_> {

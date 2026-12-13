@@ -32,7 +32,12 @@ REQUIRED_PARENTS = (
 )
 
 
-def create_candidate_archive(tmp_path, *, main=None, names=("l2solver", "l2solver-active", "l2solver-active-helper")):
+def create_candidate_archive(
+    tmp_path,
+    *,
+    main=None,
+    names=("l2solver", "l2solver-active", "l2solver-active-helper", "l2-capture-helper"),
+):
     archive = tmp_path / "candidate.tar.gz"
     main = main if main is not None else (
         b"#!/bin/sh\n"
@@ -133,6 +138,7 @@ def test_release_gate_rejects_an_archive_without_a_helper_and_removes_scratch(tm
     result = run_gate(archive=archive, extra_env={"TMPDIR": str(scratch)})
     assert result.returncode != 0
     assert "l2solver-active-helper" in result.stderr
+    assert "l2-capture-helper" in result.stderr
     assert list(scratch.iterdir()) == []
 
 

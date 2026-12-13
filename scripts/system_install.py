@@ -26,7 +26,11 @@ FILES = (*BINARIES, "l2solver-uninstall", "bash", "zsh", "fish", "NOTICE-JEMALLO
 PAYLOAD_FILES = tuple(name for name in FILES if name != "l2solver-uninstall")
 LIVE_FILES = (*FILES, CAPTURE_HELPER)
 PAYLOAD_SETS = (frozenset(PAYLOAD_FILES), frozenset((*PAYLOAD_FILES, CAPTURE_HELPER)))
-# Keep the original schema-1 file set fixed across later payload changes
+# Keep prior schema-1 file sets fixed across later payload changes
+PREVIOUS_FILES = frozenset((
+    "l2solver", "l2solver-active", "l2solver-active-helper", "l2solver-uninstall",
+    "bash", "zsh", "fish", "NOTICE-JEMALLOC.txt", "receipt.json",
+))
 LEGACY_FILES = frozenset((
     "l2solver", "l2solver-active", "l2solver-active-helper", "l2solver-uninstall",
     "bash", "zsh", "fish", "README.md", "install.md", "NOTICE-JEMALLOC.txt", "receipt.json",
@@ -230,10 +234,10 @@ def validate_manifest(prefix, data):
         raise ValueError("unrecognized installation manifest")
     validate_links(prefix, data["links"])
     for generation, hashes in data["generations"].items():
-        # Earlier schema-1 generations included two extra files
+        # Earlier schema-1 generations used NOTICE-JEMALLOC.txt and optionally included docs
         if (not isinstance(generation, str) or not SHA256_HEX.fullmatch(generation)
                 or not isinstance(hashes, dict)
-                or frozenset(hashes) not in (frozenset(FILES), frozenset(LIVE_FILES), LEGACY_FILES)
+                or frozenset(hashes) not in (frozenset(FILES), frozenset(LIVE_FILES), PREVIOUS_FILES, LEGACY_FILES)
                 or any(not isinstance(value, str) or not SHA256_HEX.fullmatch(value)
                        for value in hashes.values())):
             raise ValueError("unsafe manifest generation")

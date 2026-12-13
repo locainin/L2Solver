@@ -308,8 +308,18 @@ fn projects_fields_and_filters_invalid_lifecycle_messages() -> Result<()> {
         (3, ip(true, 58, &[133, 0, 0, 0, 0, 0, 0, 0])?),
         (4, ip(true, 58, &[143, 0, 0, 0, 0, 0, 0, 0])?),
         (5, udp(true, (546, 547), &[1, 2])?),
+        // Option length extending past the UDP payload must not record events or latency
+        (6, udp(true, (546, 547), &[1, 0, 0, 9, 0, 1, 0, 10, 0])?),
+        (7, udp(true, (547, 546), &[2, 0, 0, 9, 0, 1, 0, 10, 0])?),
     ])?;
     let value = report(&data, &[])?;
+    assert!(value.pointer("/events/dhcpv6_solicit").is_none());
+    assert!(value.pointer("/events/dhcpv6_advertise").is_none());
+    assert!(value.pointer("/timing/solicit_advertise").is_none());
+    assert_eq!(
+        value.pointer("/validation/dhcpv6/malformed"),
+        Some(&json!(2))
+    );
     for field in [
         "/events/mka",
         "/validation/mka/malformed",
