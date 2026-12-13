@@ -1,29 +1,35 @@
 //! Input boundary and deterministic, per-scope reconciliation
 
+pub(super) mod saved;
 use super::policy::{Decision, Exception, Policy, Profile, Version};
-use crate::{bounded_json, input};
+
 use serde::{Deserialize, Serialize};
-use std::{collections::BTreeMap, error::Error, path::Path};
+use std::collections::BTreeMap;
 
 pub(super) type Key = (String, String);
 pub(super) type Snapshot = BTreeMap<Key, Entry>;
 
-#[derive(Serialize)]
+#[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub(super) struct Metadata {
-    pub schema: &'static str,
+    pub schema: String,
     pub as_of: Option<u64>,
     pub lineage: Vec<Version>,
 }
 
 #[derive(Deserialize)]
 #[serde(tag = "schema", deny_unknown_fields)]
-enum Document {
+pub(super) enum Document {
+    #[serde(rename = "control-events-v1")]
+    Events { as_of: u64, events: Vec<Event> },
     #[serde(rename = "control-evidence-v1")]
     V1 { claims: Vec<Record> },
     #[serde(rename = "control-evidence-v2")]
     V2 {
         claims: Vec<Record>,
         as_of: u64,
+        #[serde(default)]
+        events: Vec<Event>,
         profile: String,
         profiles: Vec<Profile>,
         #[serde(default)]
@@ -32,8 +38,38 @@ enum Document {
 }
 
 #[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(super) struct Event {
+    at: u64,
+    origin: Origin,
+    scope: String,
+    control: String,
+    state: String,
+    sha256: String,
+}
+
+#[derive(Deserialize, Serialize, PartialEq, Eq, PartialOrd, Ord)]
+#[serde(rename_all = "lowercase")]
+enum Origin {
+    Management,
+    Switch,
+}
+
+#[derive(Deserialize, Serialize, PartialEq, Eq, PartialOrd, Ord)]
+#[serde(deny_unknown_fields)]
+pub(super) struct Provenance {
+    origin: Origin,
+    at: u64,
+}
+
+#[derive(Deserialize)]
 #[serde(tag = "role", rename_all = "lowercase")]
-enum Record {
+pub(super) enum Record {
+    #[serde(skip)]
+    Event {
+        fields: Fields,
+        event: Provenance,
+    },
     Declared(Fields),
     Observed(Fields),
     Verified(Fields),
@@ -41,7 +77,7 @@ enum Record {
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
-struct Fields {
+pub(super) struct Fields {
     scope: String,
     control: String,
     state: String,
@@ -49,71 +85,97 @@ struct Fields {
     sha256: String,
 }
 
-#[derive(Serialize, PartialEq, Eq, PartialOrd, Ord)]
-pub(super) struct Claim {
-    pub role: &'static str,
-    pub state: &'static str,
+#[derive(Deserialize, Serialize, PartialEq, Eq, PartialOrd, Ord)]
+#[serde(deny_unknown_fields)]
+pub(super) struct Claim<T = &'static str> {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    event: Option<Provenance>,
+    pub role: T,
+    pub state: T,
     pub source: String,
     pub sha256: String,
 }
 
-#[derive(Serialize, PartialEq, Eq)]
-pub(super) struct Entry {
+#[derive(Deserialize, Serialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub(super) struct Entry<T: Ord = &'static str> {
     pub scope: String,
     pub control: String,
-    pub declared: &'static str,
-    pub observed: &'static str,
-    pub verified: &'static str,
-    pub status: &'static str,
-    pub claims: Vec<Claim>,
-    pub quality: BTreeMap<&'static str, &'static str>,
+    pub declared: T,
+    pub observed: T,
+    pub verified: T,
+    pub status: T,
+    pub claims: Vec<Claim<T>>,
+    pub quality: BTreeMap<T, T>,
     pub required: Vec<String>,
     pub missing: Vec<String>,
     pub exception: Option<Decision>,
-    pub disposition: &'static str,
+    pub disposition: T,
 }
 
-pub(super) fn read(path: &Path) -> Result<(Metadata, Snapshot), Box<dyn Error>> {
-    let file = input::regular(path)?;
-    // Parser errors may include rejected input values, so expose only the location
-    let document: Document = bounded_json::read(file, 1_048_576).map_err(|error| {
-        if let Some(json) = error.downcast_ref::<serde_json::Error>() {
-            return Box::<dyn Error>::from(format!(
-                "invalid control evidence at line {}, column {}",
-                json.line(),
-                json.column()
-            ));
+pub(super) type Frame = (Metadata, Snapshot);
+
+impl Document {
+    pub(super) fn resolve(self) -> Result<Frame, &'static str> {
+        let (schema, mut claims, events, as_of, mut policy) = match self {
+            Self::V1 { claims } => (
+                "control-evidence-v1",
+                claims,
+                Vec::new(),
+                None,
+                Policy::default(),
+            ),
+            Self::Events { as_of, events } => (
+                "control-events-v1",
+                Vec::new(),
+                events,
+                Some(as_of),
+                Policy::default(),
+            ),
+            Self::V2 {
+                claims,
+                events,
+                as_of,
+                profile,
+                profiles,
+                exceptions,
+            } => (
+                "control-evidence-v2",
+                claims,
+                events,
+                Some(as_of),
+                Policy::resolve(&profile, &profiles, exceptions, as_of)?,
+            ),
+        };
+        // Normalized log entries cannot choose their role or supply a review
+        for event in events {
+            if Some(event.at) > as_of {
+                return Err("event follows snapshot time");
+            }
+            claims.push(Record::Event {
+                fields: Fields {
+                    scope: event.scope,
+                    control: event.control,
+                    state: event.state,
+                    source: "log".into(),
+                    sha256: event.sha256,
+                },
+                event: Provenance {
+                    origin: event.origin,
+                    at: event.at,
+                },
+            });
         }
-        error
-    })?;
-    let (claims, as_of, mut policy) = match document {
-        // Legacy claims enter the same pipeline without inferred requirements
-        Document::V1 { claims } => (claims, None, Policy::default()),
-        Document::V2 {
-            claims,
-            as_of,
-            profile,
-            profiles,
-            exceptions,
-        } => (
-            claims,
-            Some(as_of),
-            Policy::resolve(&profile, &profiles, exceptions, as_of)?,
-        ),
-    };
-    let controls = reconcile_rows(claims, &mut policy)?;
-    Ok((
-        Metadata {
-            schema: if as_of.is_some() {
-                "control-evidence-v2"
-            } else {
-                "control-evidence-v1"
+        let controls = reconcile_rows(claims, &mut policy)?;
+        Ok((
+            Metadata {
+                schema: schema.into(),
+                as_of,
+                lineage: policy.lineage,
             },
-            as_of,
-            lineage: policy.lineage,
-        },
-        controls,
-    ))
+            controls,
+        ))
+    }
 }
 
 fn reconcile_rows(claims: Vec<Record>, policy: &mut Policy) -> Result<Snapshot, &'static str> {
@@ -162,10 +224,11 @@ pub(super) fn identifier(value: &str) -> bool {
 
 impl Record {
     fn validate(self) -> Result<((String, String), Claim), &'static str> {
-        let (role, fields) = match self {
-            Self::Declared(fields) => ("declared", fields),
-            Self::Observed(fields) => ("observed", fields),
-            Self::Verified(fields) if fields.source == "review" => ("verified", fields),
+        let (role, fields, event) = match self {
+            Self::Event { fields, event } => ("observed", fields, Some(event)),
+            Self::Declared(fields) => ("declared", fields, None),
+            Self::Observed(fields) => ("observed", fields, None),
+            Self::Verified(fields) if fields.source == "review" => ("verified", fields, None),
             Self::Verified(_) => return Err("verified claims require a review"),
         };
         fields.validate_reference()?;
@@ -178,11 +241,25 @@ impl Record {
             (fields.scope, fields.control),
             Claim {
                 role,
+                event,
                 state,
                 source: fields.source,
                 sha256: fields.sha256,
             },
         ))
+    }
+}
+
+impl Claim {
+    pub(super) const fn provenance(&self) -> Option<(&'static str, u64)> {
+        let Some(event) = &self.event else {
+            return None;
+        };
+        let origin = match event.origin {
+            Origin::Management => "management",
+            Origin::Switch => "switch",
+        };
+        Some((origin, event.at))
     }
 }
 

@@ -1,6 +1,8 @@
 //! Integrity covers exact saved bytes. Relationships are operator declarations
 //! and an unsigned manifest cannot authenticate its author
+mod provenance;
 mod signature;
+use provenance::Provenance;
 
 use crate::{
     arguments::{
@@ -20,6 +22,7 @@ use std::{
 };
 
 type Result<T> = std::result::Result<T, Box<dyn Error>>;
+const VERSION: u32 = 2;
 const MAX_ARTIFACTS: usize = 256;
 const MAX_LINKS: usize = 1024;
 const MAX_MANIFEST: u64 = 512 * 1024;
@@ -51,6 +54,9 @@ struct Artifact {
     bytes: u64,
     sha256: String,
     schema_version: Option<u32>,
+    // Omission preserves the exact signed v1 representation
+    #[serde(skip_serializing_if = "Option::is_none")]
+    provenance: Option<Provenance>,
 }
 
 // Project only a numeric schema when present, never report-supplied strings
@@ -79,7 +85,13 @@ fn payload(directory: &Path, id: &str) -> PathBuf {
     directory.join(id.replace(':', "-"))
 }
 
-fn measure(id: String, path: &Path, copy: Option<&Path>, remaining: &mut u64) -> Result<Artifact> {
+fn measure(
+    id: String,
+    path: &Path,
+    copy: Option<&Path>,
+    remaining: &mut u64,
+    version: u32,
+) -> Result<Artifact> {
     let mut source = input::regular_no_follow(path)?;
     let mut destination = copy
         .map(|dir| File::create_new(payload(dir, &id)))
@@ -110,14 +122,25 @@ fn measure(id: String, path: &Path, copy: Option<&Path>, remaining: &mut u64) ->
             }
         }
     }
-    let schema_version = json
-        .and_then(|data| serde_json::from_slice::<Schema>(&data).ok())
-        .map(|s| s.schema_version);
+    let provenance =
+        if version == VERSION && (id.starts_with("report:") || id.starts_with("aggregate:")) {
+            Some(Provenance::project(json.as_deref())?)
+        } else {
+            None
+        };
+    let schema_version = provenance.as_ref().map_or_else(
+        || {
+            json.and_then(|data| serde_json::from_slice::<Schema>(&data).ok())
+                .map(|s| s.schema_version)
+        },
+        |record| record.report_schema_version,
+    );
     Ok(Artifact {
         id,
         bytes: start - *remaining,
         sha256: format!("{:x}", hash.finalize()),
         schema_version,
+        provenance,
     })
 }
 
@@ -141,7 +164,7 @@ fn validate_links(manifest: &Manifest) -> Result<()> {
 }
 
 impl Manifest {
-    // The v1 checksum covers compact JSON with the checksum field empty
+    // The checksum covers compact JSON with the checksum field empty
     fn encode(&mut self) -> Result<Vec<u8>> {
         validate_links(self)?;
         self.checksum.clear();
@@ -158,6 +181,7 @@ fn create(
     directory: &Path,
     inputs: &Inputs,
     metadata_only: bool,
+    immutable: bool,
     links: &[String],
     mut limit: u64,
 ) -> Result<()> {
@@ -172,11 +196,21 @@ fn create(
     }
     let stage = builder.tempdir_in(directory.parent().ok_or("expected a new directory name")?)?;
     let target = stage.path();
-    let artifacts = sources(inputs)
-        .map(|(id, path)| measure(id, path, (!metadata_only).then_some(target), &mut limit))
-        .collect::<Result<_>>()?;
+    let mut artifacts = sources(inputs)
+        .map(|(id, path)| {
+            measure(
+                id,
+                path,
+                (!metadata_only).then_some(target),
+                &mut limit,
+                VERSION,
+            )
+        })
+        .collect::<Result<Vec<_>>>()?;
+    let relationships = links.iter().cloned().collect();
+    provenance::bind(&mut artifacts, &relationships)?;
     let mut manifest = Manifest {
-        schema_version: 1,
+        schema_version: VERSION,
         tool: Tool {
             name: "l2solver".into(),
             version: env!("CARGO_PKG_VERSION").into(),
@@ -187,44 +221,61 @@ fn create(
         },
         metadata_only,
         artifacts,
-        relationships: links.iter().cloned().collect(),
+        relationships,
         checksum: String::new(),
     };
     let bytes = manifest.encode()?;
     File::create_new(target.join("manifest.json"))?.write_all(&bytes)?;
-    publish(stage, directory)
+    publish(stage, directory, immutable)
 }
 
-fn publish(stage: tempfile::TempDir, directory: &Path) -> Result<()> {
+// Publish only complete bundles and never replace even an empty directory
+#[cfg(target_os = "linux")]
+fn publish(stage: tempfile::TempDir, directory: &Path, immutable: bool) -> Result<()> {
+    use rustix::fs::{CWD, RenameFlags, renameat_with};
+    use std::os::unix::fs::PermissionsExt;
     let target = stage.path();
-    // Publish only complete bundles and never replace even an empty directory
-    #[cfg(target_os = "linux")]
-    {
-        use rustix::fs::{CWD, RenameFlags, renameat_with};
-        renameat_with(CWD, target, CWD, directory, RenameFlags::NOREPLACE)?;
-        let _ = stage.keep();
-    }
-    #[cfg(not(target_os = "linux"))]
-    {
-        let mut builder = fs::DirBuilder::new();
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::DirBuilderExt;
-            builder.mode(0o700);
-        }
-        builder.create(directory)?;
-        // Hard links fail on collisions. Publish the completion marker last
+    if immutable {
         for entry in fs::read_dir(target)? {
-            let entry = entry?;
-            if entry.file_name() != "manifest.json" {
-                fs::hard_link(entry.path(), directory.join(entry.file_name()))?;
-            }
+            fs::set_permissions(entry?.path(), fs::Permissions::from_mode(0o400))?;
         }
-        fs::hard_link(
-            target.join("manifest.json"),
-            directory.join("manifest.json"),
-        )?;
+        fs::set_permissions(target, fs::Permissions::from_mode(0o500))?;
     }
+    if let Err(error) = renameat_with(CWD, target, CWD, directory, RenameFlags::NOREPLACE) {
+        // TempDir needs write access to remove its unpublished contents
+        if immutable {
+            fs::set_permissions(target, fs::Permissions::from_mode(0o700))?;
+        }
+        return Err(error.into());
+    }
+    let _ = stage.keep();
+    Ok(())
+}
+
+#[cfg(not(target_os = "linux"))]
+fn publish(stage: tempfile::TempDir, directory: &Path, immutable: bool) -> Result<()> {
+    let target = stage.path();
+    if immutable {
+        return Err("read-only publication requires Linux".into());
+    }
+    let mut builder = fs::DirBuilder::new();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::DirBuilderExt;
+        builder.mode(0o700);
+    }
+    builder.create(directory)?;
+    // Hard links fail on collisions. Publish the completion marker last
+    for entry in fs::read_dir(target)? {
+        let entry = entry?;
+        if entry.file_name() != "manifest.json" {
+            fs::hard_link(entry.path(), directory.join(entry.file_name()))?;
+        }
+    }
+    fs::hard_link(
+        target.join("manifest.json"),
+        directory.join("manifest.json"),
+    )?;
     Ok(())
 }
 
@@ -259,7 +310,7 @@ fn read_manifest(directory: &Path) -> Result<(Manifest, Vec<u8>)> {
         return Err("manifest too large".into());
     }
     let mut manifest: Manifest = serde_json::from_slice(&bytes)?;
-    if manifest.schema_version != 1
+    if !matches!(manifest.schema_version, 1 | VERSION)
         || manifest.tool.name != "l2solver"
         || !(1..=MAX_ARTIFACTS).contains(&manifest.artifacts.len())
     {
@@ -272,7 +323,7 @@ fn read_manifest(directory: &Path) -> Result<(Manifest, Vec<u8>)> {
     Ok((manifest, bytes))
 }
 
-fn verify(directory: &Path, inputs: &Inputs) -> Result<Vec<u8>> {
+fn verify(directory: &Path, inputs: &Inputs) -> Result<(Manifest, Vec<u8>)> {
     let (manifest, bytes) = read_manifest(directory)?;
     let count = manifest.artifacts.len();
     let mut originals = sources(inputs);
@@ -289,14 +340,27 @@ fn verify(directory: &Path, inputs: &Inputs) -> Result<Vec<u8>> {
         return Err("unexpected or missing evidence files".into());
     }
     let mut limit = MAX_BYTES;
-    for item in manifest.artifacts {
+    let mut measured = Vec::with_capacity(count);
+    for item in &manifest.artifacts {
         let path = payload(directory, &item.id);
         let (id, file) = originals.next().unwrap_or_else(|| (item.id.clone(), &path));
-        if measure(id, file, None, &mut limit)? != item {
+        measured.push(measure(
+            id,
+            file,
+            None,
+            &mut limit,
+            manifest.schema_version,
+        )?);
+    }
+    if manifest.schema_version == VERSION {
+        provenance::bind(&mut measured, &manifest.relationships)?;
+    }
+    for (actual, item) in measured.iter().zip(&manifest.artifacts) {
+        if actual != item {
             return Err(format!("evidence mismatch for {}", item.id).into());
         }
     }
-    Ok(bytes)
+    Ok((manifest, bytes))
 }
 
 pub fn run(options: &EvidenceArgs, output: &mut impl Write) -> Result<()> {
@@ -305,10 +369,18 @@ pub fn run(options: &EvidenceArgs, output: &mut impl Write) -> Result<()> {
             directory,
             inputs,
             metadata_only,
+            immutable,
             links,
             max_bytes,
         } => {
-            create(directory, inputs, *metadata_only, links, *max_bytes)?;
+            create(
+                directory,
+                inputs,
+                *metadata_only,
+                *immutable,
+                links,
+                *max_bytes,
+            )?;
             "created"
         }
         EvidenceCommand::Verify {
@@ -316,16 +388,21 @@ pub fn run(options: &EvidenceArgs, output: &mut impl Write) -> Result<()> {
             inputs,
             signature,
             public_key,
+            html,
         } => {
-            let bytes = verify(directory, inputs)?;
-            match (signature, public_key) {
+            let (manifest, bytes) = verify(directory, inputs)?;
+            let status = match (signature, public_key) {
                 (Some(file), Some(key)) => {
                     signature::verify(&bytes, key, file)?;
                     "verified (signature checked)"
                 }
                 (None, None) => "verified (integrity only, no signature checked)",
                 _ => return Err("both signature and public key required".into()),
+            };
+            if let Some(path) = html {
+                provenance::export(directory, path, &manifest, &bytes, status)?;
             }
+            status
         }
         EvidenceCommand::Sign {
             directory,
@@ -333,11 +410,22 @@ pub fn run(options: &EvidenceArgs, output: &mut impl Write) -> Result<()> {
             private_key,
             signature,
         } => {
-            let bytes = verify(directory, inputs)?;
+            let (_, bytes) = verify(directory, inputs)?;
             signature::sign(directory, &bytes, private_key, signature)?;
             "signed"
         }
     };
     writeln!(output, "evidence {status}")?;
     Ok(())
+}
+
+fn external_parent<'a>(directory: &Path, output: &'a Path) -> Result<&'a Path> {
+    let parent = output
+        .parent()
+        .filter(|dir| !dir.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
+    if parent.canonicalize()? == directory.canonicalize()? {
+        return Err("detached output must be outside the bundle".into());
+    }
+    Ok(parent)
 }

@@ -50,7 +50,12 @@ fn name(usage: &str) -> &str {
 }
 
 fn complete(words: &[&str], manifest: &Manifest, output: &mut impl Write) -> Result {
-    let (prefix, context) = words.split_last().unwrap_or((&"", &[]));
+    // A complete command name starts its argument list even without a trailing space
+    let (prefix, context) = match words {
+        ["summary" | "quality" | "download" | "compare" | "history" | "help"] => (&"", words),
+        _ => words.split_last().unwrap_or((&"", &[])),
+    };
+    manifest.check()?;
     let mut commands = HELP.iter().map(|(usage, _)| name(usage));
     let mut ids = manifest.reports.iter().map(|report| report.id.as_str());
     let matches = |candidate: &str| -> io::Result<()> {
@@ -204,14 +209,28 @@ fn idle_limit(input: &io::Stdin) -> Result<Option<Duration>> {
     Ok(Some(Duration::from_secs(seconds)))
 }
 
-fn terminal_line(input: &io::Stdin, limit: Duration, output: &mut impl Write) -> Result<String> {
-    write!(output, "reports> ")?;
+fn terminal_line(
+    input: &io::Stdin,
+    limit: Duration,
+    output: &mut impl Write,
+    machine: bool,
+) -> Result<String> {
+    if !machine {
+        write!(output, "reports> ")?;
+    }
     output.flush()?;
     let mut fds = [PollFd::new(input, PollFlags::IN)];
     if poll(&mut fds, Some(&limit.try_into()?))? == 0 {
         // Discard unfinished input before returning control to the login shell
         tcflush(input, QueueSelector::IFlush)?;
-        writeln!(output, "idle timeout")?;
+        if machine {
+            client::json(
+                &serde_json::json!({"command":null,"ok":false,"error":"idle timeout"}),
+                output,
+            )?;
+        } else {
+            writeln!(output, "idle timeout")?;
+        }
         return Ok(String::new());
     }
     // A canonical read returns one line, including a partial line on Ctrl-D
@@ -228,10 +247,11 @@ fn terminal_line(input: &io::Stdin, limit: Duration, output: &mut impl Write) ->
 fn read_command(
     input: &io::Stdin,
     idle: Option<Duration>,
+    machine: bool,
     output: &mut impl Write,
 ) -> Result<String> {
     if let Some(limit) = idle {
-        return terminal_line(input, limit, output);
+        return terminal_line(input, limit, output, machine);
     }
     output.flush()?;
     let mut line = String::new();
@@ -249,18 +269,58 @@ fn tab_matches(command: &str, manifest: &Manifest, output: &mut impl Write) -> R
     complete(&words, manifest, output)
 }
 
-pub(super) fn browse(socket: &Path, manifest: &Manifest, output: &mut impl Write) -> Result {
+// Only known verbs enter the envelope. Never echo rejected input or destination paths
+fn record(command: &str, result: Result, bytes: &[u8], output: &mut impl Write) -> Result {
+    let verb = command
+        .split_whitespace()
+        .next()
+        .filter(|word| HELP.iter().any(|(usage, _)| name(usage) == *word));
+    let row = if let Err(error) = result {
+        serde_json::json!({"command":verb,"ok":false,"error":error.to_string()})
+    } else {
+        let data: serde_json::Value = match verb {
+            Some("help" | "complete" | "history") => {
+                serde_json::json!(std::str::from_utf8(bytes)?.lines().collect::<Vec<_>>())
+            }
+            Some("download") => serde_json::json!({"id":command.split_whitespace().nth(1)}),
+            Some("quit") => serde_json::Value::Null,
+            _ => serde_json::from_slice(bytes)?,
+        };
+        serde_json::json!({"command":verb,"ok":true,"data":data})
+    };
+    client::json(&row, output)
+}
+
+pub(super) fn browse(
+    socket: &Path,
+    manifest: &Manifest,
+    output: &mut impl Write,
+    machine: bool,
+) -> Result {
     let input = io::stdin();
     let idle = idle_limit(&input)?;
     let mut history = History::default();
     loop {
-        let line = read_command(&input, idle, output)?;
+        let line = read_command(&input, idle, machine, output)?;
         let command = line.trim_end_matches(['\r', '\n']);
         // Keep the terminal in canonical mode, so signals and line editing
         // retain their normal behavior and no settings need restoration
-        let completion = idle.and_then(|_| command.strip_suffix('\t'));
+        let completion = idle
+            .filter(|_| !machine)
+            .and_then(|_| command.strip_suffix('\t'));
         if completion.unwrap_or(command).chars().any(char::is_control) {
             return Err("invalid control character".into());
+        }
+        if machine && !line.is_empty() {
+            if command.trim() == "quit" {
+                return record("quit", Ok(()), &[], output);
+            }
+            if !command.trim().is_empty() {
+                let mut bytes = Vec::new();
+                let result = execute(command, &mut history, socket, manifest, &mut bytes);
+                record(command, result, &bytes, output)?;
+            }
+            continue;
         }
         let result = if let Some(prefix) = completion {
             tab_matches(prefix, manifest, output)

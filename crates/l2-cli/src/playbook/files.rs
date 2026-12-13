@@ -25,11 +25,12 @@ pub(super) fn destination(path: &Path, resume: bool) -> Result<bool> {
     }
 }
 
-pub(super) fn check_size(path: &Path, limit: u64) -> Result<()> {
-    if input::regular_no_follow(path)?.seek(SeekFrom::End(0))? > limit {
+pub(super) fn check_size(path: &Path, limit: u64) -> Result<u64> {
+    let size = input::regular_no_follow(path)?.seek(SeekFrom::End(0))?;
+    if size > limit {
         return Err(format!("{} exceeds {limit} bytes", path.display()).into());
     }
-    Ok(())
+    Ok(size)
 }
 
 fn hash_file(path: &Path, limit: u64) -> Result<String> {
@@ -87,15 +88,28 @@ impl Job<'_> {
         Ok(digest(&serde_json::to_vec(&(&self.step.id, receipt))?))
     }
 
+    pub(super) fn output_limit(&self) -> usize {
+        self.step
+            .limits
+            .max_output_bytes
+            .unwrap_or(self.run.plan.limits.output_bytes)
+    }
+
+    pub(super) fn charge_inputs(&self, remaining: &mut u64) -> Result<()> {
+        // Recount at dispatch to include generated reports and changes since preflight
+        let mut bytes = 0;
+        for name in self.step.action.inputs() {
+            bytes += check_size(&self.resolve(name), self.run.plan.limits.input_bytes)?;
+        }
+        self.step.charge_inputs(bytes, remaining)
+    }
+
     fn inputs(&self) -> Result<BTreeMap<String, String>> {
         let mut inputs = BTreeMap::new();
-        for name in self.step.action.inputs() {
-            let path = self.resolve(name);
-            let limit = self.run.plan.limits.input_bytes;
-            if self.run.plan.resume || self.run.plan.manifest.is_some() {
-                inputs.insert(name.clone(), hash_file(&path, limit)?);
-            } else {
-                check_size(&path, limit)?;
+        if self.run.plan.resume || self.run.plan.manifest.is_some() {
+            for name in self.step.action.inputs() {
+                let limit = self.run.plan.limits.input_bytes;
+                inputs.insert(name.clone(), hash_file(&self.resolve(name), limit)?);
             }
         }
         Ok(inputs)
@@ -119,7 +133,7 @@ impl Job<'_> {
     }
 
     pub(super) fn execute(&self) -> Result<(Receipt, bool)> {
-        let limit = u64::try_from(self.run.plan.limits.output_bytes)?;
+        let limit = u64::try_from(self.output_limit())?;
         let target = self.run.base.join(&self.step.output);
         let inputs = self.inputs()?;
         let reuse = self.run.plan.resume && destination(&target, true)?;
@@ -138,7 +152,6 @@ impl Job<'_> {
         {
             hash_file(&path, limit)?
         } else {
-            check_size(&path, limit)?;
             String::new()
         };
         // A changing source cannot be committed under its old fingerprint
@@ -153,6 +166,29 @@ impl Job<'_> {
             complete: result.complete,
             failed_findings: result.failed_findings,
         };
+        Ok((receipt, false))
+    }
+
+    pub(super) fn finish(
+        &self,
+        receipt: Receipt,
+        reused: bool,
+        remaining: &mut u64,
+    ) -> Result<(Receipt, bool)> {
+        // Charge in schedule order before either a receipt or report can become visible
+        let target = self.run.base.join(&self.step.output);
+        let path = if reused {
+            target.clone()
+        } else {
+            self.run.stage.join(&self.step.output)
+        };
+        let size = check_size(&path, u64::try_from(self.output_limit())?)?;
+        *remaining = remaining
+            .checked_sub(size)
+            .ok_or("playbook exceeds max_total_output_bytes")?;
+        if reused {
+            return Ok((receipt, true));
+        }
         if self.run.plan.resume {
             self.checkpoint(&receipt)?;
         }

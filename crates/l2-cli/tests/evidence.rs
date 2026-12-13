@@ -40,7 +40,7 @@ fn portable_bundle_detects_changes() -> Result {
     let manifest = fs::read(root.join("first/manifest.json"))?;
     assert_eq!(manifest, fs::read(root.join("second/manifest.json"))?);
     let doc: Value = serde_json::from_slice(&manifest)?;
-    assert_eq!(doc.get("schema_version").and_then(Value::as_u64), Some(1));
+    assert_eq!(doc.get("schema_version").and_then(Value::as_u64), Some(2));
     assert_eq!(
         doc.get("relationships")
             .and_then(Value::as_array)
@@ -93,7 +93,7 @@ fn metadata_needs_originals() -> Result {
     assert_eq!(fs::read_dir(root.join("out"))?.count(), 1);
     let manifest = fs::read_to_string(root.join("out/manifest.json"))?;
     assert!(!manifest.contains("private") && !manifest.contains("\"abc\""));
-    assert!(manifest.contains("ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"));
+    assert!(manifest.contains(ABC));
     cli(root, &["verify", "out"], false)?;
     cli(root, &["verify", "out", "--capture", "private"], true)?;
     fs::write(root.join("private"), "abd")?;
@@ -161,7 +161,12 @@ fn detached_signature_binds_manifest() -> Result {
         false,
     )?;
     fs::write(root.join("sig"), [0; 64])?;
-    cli(root, &verify, false)?;
+    cli(
+        root,
+        &[&verify[..], &["--html", "untrusted.html"]].concat(),
+        false,
+    )?;
+    assert!(!root.join("untrusted.html").exists());
     Ok(())
 }
 
@@ -293,4 +298,236 @@ fn rejects_invalid_roles_and_counts() -> Result {
     cli(root, &args, false)?;
     assert!(!root.join("out").exists());
     Ok(())
+}
+
+const ABC: &str = "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad";
+
+#[test]
+fn policy_provenance_and_html() -> Result {
+    let dir = tempfile::tempdir()?;
+    let root = dir.path();
+    fs::write(
+        root.join("private"),
+        format!(
+            r#"{{"schema_version":8,"decoder_schema_version":3,"policy_sha256":"{ABC}","private":"alice"}}"#
+        ),
+    )?;
+    let inputs = ["--report", "private", "--policy", "rules"];
+    let create = [
+        &[
+            "create",
+            "out",
+            "--metadata-only",
+            "--link",
+            "report:1=policy:1",
+        ][..],
+        &inputs,
+    ]
+    .concat();
+    fs::write(root.join("rules"), "wrong")?;
+    cli(root, &create, false)?;
+    assert!(!root.join("out").exists());
+    fs::write(root.join("rules"), "abc")?;
+    cli(root, &create, true)?;
+    let doc: Value = serde_json::from_slice(&fs::read(root.join("out/manifest.json"))?)?;
+    let p = doc
+        .pointer("/artifacts/0/provenance")
+        .ok_or("missing provenance")?;
+    assert_eq!(p.get("report_schema_version"), Some(&Value::from(8)));
+    assert_eq!(p.get("decoder_schema_version"), Some(&Value::from(3)));
+    assert_eq!(p.get("policy_sha256").and_then(Value::as_str), Some(ABC));
+    let export = |path, ok| {
+        cli(
+            root,
+            &[&["verify", "out", "--html", path][..], &inputs].concat(),
+            ok,
+        )
+    };
+    export("out/index.html", false)?;
+    export("page.html", true)?;
+    let page = fs::read_to_string(root.join("page.html"))?;
+    for field in [
+        "report:1=policy:1",
+        "Decoder schema 3",
+        "Report schema 8",
+        ABC,
+        "decoder_schema_version",
+        "report_schema_version",
+        "no signature checked",
+    ] {
+        assert!(page.contains(field), "{field}");
+    }
+    assert!(!page.contains("alice") && !page.contains("private"));
+    fs::write(root.join("page.html"), "keep")?;
+    export("page.html", false)?;
+    assert_eq!(fs::read_to_string(root.join("page.html"))?, "keep");
+    fs::write(root.join("rules"), "bad")?;
+    export("invalid.html", false)?;
+    assert!(!root.join("invalid.html").exists());
+    Ok(())
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn immutable_bundle_is_read_only() -> Result {
+    use std::os::unix::fs::PermissionsExt;
+    let dir = tempfile::tempdir()?;
+    let root = dir.path();
+    fs::write(root.join("a"), "abc")?;
+    let create = [
+        "create",
+        "out",
+        "--immutable",
+        "--aggregate",
+        "a",
+        "--policy",
+        "a",
+        "--link",
+        "aggregate:1=policy:1",
+    ];
+    cli(root, &create, true)?;
+    cli(root, &create, false)?;
+    assert_eq!(fs::read_dir(root)?.count(), 2);
+    cli(root, &["verify", "out"], true)?;
+    for path in [
+        "out",
+        "out/manifest.json",
+        "out/aggregate-1",
+        "out/policy-1",
+    ] {
+        assert_eq!(
+            fs::metadata(root.join(path))?.permissions().mode() & 0o277,
+            0
+        );
+    }
+    fs::set_permissions(root.join("out"), fs::Permissions::from_mode(0o700))?;
+    Ok(())
+}
+
+#[test]
+fn legacy_manifest_keeps_signed_bytes() -> Result {
+    let dir = tempfile::tempdir()?;
+    let root = dir.path();
+    fs::create_dir(root.join("old"))?;
+    fs::write(root.join("old/report-1"), "abc")?;
+    let original = r#"{
+  "schema_version": 1,
+  "tool": {
+    "name": "l2solver",
+    "version": "<legacy>",
+    "features": []
+  },
+  "metadata_only": false,
+  "artifacts": [
+    {
+      "id": "report:1",
+      "bytes": 3,
+      "sha256": "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad",
+      "schema_version": null
+    }
+  ],
+  "relationships": [],
+  "manifest_sha256": "1a4dfc132e0cf689e63adcd64034889caf0c5d72a1f4e964ecbe68a1bbd2464e"
+}"#;
+    fs::write(root.join("old/manifest.json"), original)?;
+    cli(root, &["verify", "old", "--html", "legacy.html"], true)?;
+    assert_eq!(
+        fs::read_to_string(root.join("old/manifest.json"))?,
+        original
+    );
+    let html = fs::read_to_string(root.join("legacy.html"))?;
+    assert!(html.contains("&lt;legacy&gt;") && !html.contains("<legacy>"));
+    Ok(())
+}
+
+#[test]
+fn rejects_unresolved_policy_claims() -> Result {
+    let dir = tempfile::tempdir()?;
+    let root = dir.path();
+    fs::write(root.join("rules"), "abc")?;
+    for claim in ["bad".to_owned(), ABC.to_owned()] {
+        fs::write(
+            root.join("report"),
+            format!(r#"{{"policy_sha256":"{claim}"}}"#),
+        )?;
+        cli(
+            root,
+            &["create", "out", "--report", "report", "--policy", "rules"],
+            false,
+        )?;
+    }
+    fs::write(root.join("report"), "{}")?;
+    cli(
+        root,
+        &[
+            "create",
+            "out",
+            "--report",
+            "report",
+            "--policy",
+            "rules",
+            "--policy",
+            "rules",
+            "--link",
+            "report:1=policy:1",
+            "--link",
+            "report:1=policy:2",
+        ],
+        false,
+    )?;
+    assert!(!root.join("out").exists());
+    Ok(())
+}
+
+#[test]
+fn verifies_policy_even_after_manifest_reencoding() -> Result {
+    use sha2::{Digest, Sha256};
+    let dir = tempfile::tempdir()?;
+    let root = dir.path();
+    fs::write(root.join("report"), r#"{"schema_version":8}"#)?;
+    fs::write(root.join("a"), "abc")?;
+    fs::write(root.join("b"), "def")?;
+    cli(
+        root,
+        &[
+            "create",
+            "out",
+            "--report",
+            "report",
+            "--policy",
+            "a",
+            "--policy",
+            "b",
+            "--link",
+            "report:1=policy:1",
+        ],
+        true,
+    )?;
+    let path = root.join("out/manifest.json");
+    let original = fs::read_to_string(&path)?;
+    let doc: Value = serde_json::from_str(&original)?;
+    assert_eq!(
+        doc.pointer("/artifacts/0/provenance/policy_sha256")
+            .and_then(Value::as_str),
+        Some(ABC)
+    );
+    assert_eq!(
+        doc.pointer("/artifacts/0/provenance/policy_claimed_by_report"),
+        Some(&Value::Bool(false))
+    );
+    let checksum = doc
+        .get("manifest_sha256")
+        .and_then(Value::as_str)
+        .ok_or("missing checksum")?;
+    // Preserve field order when rebuilding compact JSON for this whitespace-free fixture
+    let edited = original.replace("report:1=policy:1", "report:1=policy:2");
+    let compact = edited
+        .replace(checksum, "")
+        .split_whitespace()
+        .collect::<String>();
+    fs::write(
+        path,
+        edited.replace(checksum, &format!("{:x}", Sha256::digest(compact))),
+    )?;
+    cli(root, &["verify", "out"], false)
 }

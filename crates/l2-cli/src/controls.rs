@@ -1,5 +1,6 @@
 //! Reconcile saved administrative claims without opening their referenced sources
 
+mod history;
 mod policy;
 mod snapshot;
 
@@ -20,6 +21,8 @@ struct Report<'a> {
     notice: &'static str,
     current: &'a Metadata,
     previous: Option<&'a Metadata>,
+    trend: Vec<history::Point<'a>>,
+    baseline: Option<history::Baseline<'a>>,
     controls: Vec<&'a Entry>,
     history: Option<Vec<Revision<'a>>>,
 }
@@ -31,6 +34,8 @@ struct Revision<'a> {
     control: &'a str,
     regressions: Vec<&'static str>,
     before: Option<&'a Entry>,
+    #[serde(skip)]
+    after: Option<&'a Entry>,
 }
 
 fn stage_regressions(before: &Entry, after: Option<&Entry>) -> Vec<&'static str> {
@@ -77,7 +82,8 @@ fn changes<'a>(current: &'a Snapshot, previous: &'a Snapshot) -> Vec<Revision<'a
     // The current list already holds the after image, including every source
     let mut history = Vec::new();
     for (key, before) in previous {
-        let change = match current.get(key) {
+        let after = current.get(key);
+        let change = match after {
             None => "removed",
             Some(after) if after == before => continue,
             Some(_) => "changed",
@@ -86,7 +92,8 @@ fn changes<'a>(current: &'a Snapshot, previous: &'a Snapshot) -> Vec<Revision<'a
             change,
             scope: &before.scope,
             control: &before.control,
-            regressions: regressions(before, current.get(key)),
+            regressions: regressions(before, after),
+            after,
             before: Some(before),
         });
     }
@@ -98,6 +105,7 @@ fn changes<'a>(current: &'a Snapshot, previous: &'a Snapshot) -> Vec<Revision<'a
                 control: &after.control,
                 regressions: Vec::new(),
                 before: None,
+                after: Some(after),
             });
         }
     }
@@ -111,19 +119,27 @@ pub fn run(
     format: OutputFormat,
     output: &mut impl Write,
 ) -> Result<(), Box<dyn Error>> {
-    let (metadata, current) = snapshot::read(path)?;
-    let previous = previous.map(snapshot::read).transpose()?;
+    let frame = history::read(path)?;
+    let (metadata, current) = &frame;
+    let series = previous
+        .map(|path| history::History::read(path, &frame))
+        .transpose()?
+        .unwrap_or_default();
+    let previous = series.frames.last();
+    let (trend, history) = series.trend(&frame);
     let report = Report {
         schema: if metadata.as_of.is_some() {
             "control-report-v2"
         } else {
             "control-report-v1"
         },
-        current: &metadata,
-        previous: previous.as_ref().map(|(meta, _)| meta),
+        current: metadata,
+        trend,
+        baseline: series.baseline(&frame),
+        previous: previous.map(|(meta, _)| meta),
         notice: NOTICE,
         controls: current.values().collect(),
-        history: previous.as_ref().map(|(_, old)| changes(&current, old)),
+        history,
     };
     match format {
         OutputFormat::Json => {
@@ -146,11 +162,58 @@ fn render(report: &Report<'_>, output: &mut impl Write) -> io::Result<()> {
     if let Some(previous) = report.previous {
         render_metadata("previous", previous, output)?;
     }
+    render_trend(&report.trend, output)?;
+    if let Some(base) = &report.baseline {
+        render_baseline(base, output)?;
+    }
     for control in &report.controls {
         render_control(control, output)?;
     }
     if let Some(history) = &report.history {
         render_history(history, output)?;
+    }
+    Ok(())
+}
+
+fn render_trend(points: &[history::Point<'_>], output: &mut impl Write) -> io::Result<()> {
+    if points.len() > 1 {
+        writeln!(output, "Historical trend")?;
+        for point in points {
+            render_metadata("snapshot", point.metadata, output)?;
+            writeln!(
+                output,
+                "  complete={} incomplete={} conflicts={}",
+                point.complete, point.incomplete, point.conflicts
+            )?;
+            for rule in &point.policy_changes {
+                writeln!(
+                    output,
+                    "  policy {}/{} required=[{}] -> [{}]",
+                    rule.scope,
+                    rule.control,
+                    rule.before.join(","),
+                    rule.after.join(",")
+                )?;
+            }
+            if let (Some(changed), Some(regressed)) = (point.changed, point.regressed) {
+                writeln!(output, "  changed={changed} regressed={regressed}")?;
+            }
+        }
+    }
+    Ok(())
+}
+
+fn render_baseline(base: &history::Baseline<'_>, output: &mut impl Write) -> io::Result<()> {
+    render_metadata("Approved baseline", base.metadata, output)?;
+    writeln!(output, "  regressions={}", base.regressions.len())?;
+    for loss in &base.regressions {
+        writeln!(
+            output,
+            "  {}/{} {}",
+            loss.scope,
+            loss.control,
+            loss.reasons.join(",")
+        )?;
     }
     Ok(())
 }
@@ -194,6 +257,9 @@ fn render_control(row: &Entry, output: &mut impl Write) -> io::Result<()> {
             "    {} {}  {} sha256={}",
             claim.role, claim.state, claim.source, claim.sha256
         )?;
+        if let Some((origin, at)) = claim.provenance() {
+            writeln!(output, "      origin={origin} at={at}")?;
+        }
     }
     Ok(())
 }
@@ -226,9 +292,32 @@ fn render_html(report: &Report<'_>, output: &mut impl Write) -> Result<(), Box<d
     let mut body = Vec::new();
     render(report, &mut body)?;
     html_report::begin(output, "Control evidence")?;
-    output.write_all(b"<pre>")?;
+    render_requirements(report, output)?;
+    output.write_all(b"<h2>Evidence and change history</h2><pre>")?;
     html_report::escaped(output, std::str::from_utf8(&body)?)?;
     output.write_all(b"</pre>")?;
     html_report::end(output)?;
     Ok(())
+}
+
+fn render_requirements(report: &Report<'_>, output: &mut impl Write) -> io::Result<()> {
+    output.write_all(b"<p>Completeness covers required records only. A complete row may still contain conflicting evidence.</p><table><caption>Evidence requirements</caption><thead><tr><th>Scope</th><th>Control</th><th>Required</th><th>Missing</th><th>Disposition</th><th>Agreement status</th><th>Review</th></tr></thead><tbody>")?;
+    for row in &report.controls {
+        output.write_all(b"<tr>")?;
+        for value in [
+            row.scope.as_str(),
+            row.control.as_str(),
+            &row.required.join(", "),
+            &row.missing.join(", "),
+            row.disposition,
+            row.status,
+            row.verified,
+        ] {
+            output.write_all(b"<td>")?;
+            html_report::escaped(output, value)?;
+            output.write_all(b"</td>")?;
+        }
+        output.write_all(b"</tr>")?;
+    }
+    output.write_all(b"</tbody></table>")
 }
