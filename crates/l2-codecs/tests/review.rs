@@ -186,6 +186,9 @@ fn tagged_invalid_body_preserves_only_tag() {
         result,
         Fields::from([
             ("vlan.outer.tpid", 0x8100),
+            ("vlan.depth", 1),
+            ("vlan.priority_count", 0),
+            ("vlan.outer.priority_tagged", 0),
             ("vlan.outer.pcp", 0),
             ("vlan.outer.dei", 1)
         ])
@@ -205,4 +208,29 @@ fn invalid_snap_and_tree_headers_are_ignored() {
         ])
         .is_empty()
     );
+}
+
+#[test]
+fn full_tag_stack_and_bottom_label() {
+    let result = ethernet(
+        0x88a8,
+        &[
+            0x10, 0, 0x81, 0, 0x40, 1, 0x81, 0, 0x70, 0, 0x81, 0, 0, 4, 0x88, 0x47, 0, 0, 0, 7, 0,
+            0, 6, 3, 0, 0, 11, 8, 0, 0, 1, 1,
+        ],
+    );
+    for (name, value) in [
+        ("vlan.depth", 4),
+        ("vlan.priority_count", 2),
+        ("vlan.outer.priority_tagged", 1),
+        ("vlan.second.pcp", 2),
+        ("vlan.third.dei", 1),
+        ("vlan.inner.priority_tagged", 0),
+        ("mpls.top_bos", 0),
+        ("mpls.bottom_ttl", 8),
+        ("mpls.bottom_tc", 5),
+        ("mpls.min_ttl", 3),
+    ] {
+        assert_eq!(result.get(name), Some(&value), "{name}");
+    }
 }

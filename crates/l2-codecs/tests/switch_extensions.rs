@@ -20,7 +20,7 @@ fn review(parts: &[&[u8]]) -> Fields {
     ]
     .concat();
     let mut result = fields(LinkType::Ethernet, &[header.as_slice(), &body].concat());
-    assert!(result.len() <= 30 && result.values().all(|&n| u32::try_from(n).is_ok()));
+    assert!(result.len() <= 64 && result.values().all(|&n| u32::try_from(n).is_ok()));
     result.retain(|key, _| !key.starts_with("vlan."));
     result
 }

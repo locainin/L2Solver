@@ -307,7 +307,9 @@ fn malformed_tagged_query_keeps_only_tags() {
     frame.extend([0; 10]);
     frame.extend([17, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1, 11, 12, 13, 14]);
     let result = fields(LinkType::Ethernet, &frame);
-    assert_eq!(result.len(), 6);
+    assert_eq!(result.len(), 10);
+    assert_eq!(result.get("vlan.depth"), Some(&2));
+    assert_eq!(result.get("vlan.priority_count"), Some(&0));
     assert!(result.keys().all(|key| key.starts_with("vlan.")));
 }
 
