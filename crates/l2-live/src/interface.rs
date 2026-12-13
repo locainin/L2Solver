@@ -91,6 +91,7 @@ pub struct InterfaceSnapshot {
 pub struct PinnedInterface {
     namespace: rustix::fd::OwnedFd,
     interface: rustix::fd::OwnedFd,
+    interface_path: std::path::PathBuf,
     identity: InterfaceSnapshot,
 }
 
@@ -106,6 +107,23 @@ pub struct PinnedInterface;
 
 #[cfg(target_os = "linux")]
 pub fn pin(interface: &str) -> io::Result<PinnedInterface> {
+    use std::path::Path;
+
+    let interface_path = Path::new("/sys/class/net").join(interface);
+    let (namespace, interface_fd, identity) = open_and_inspect(interface, &interface_path)?;
+    Ok(PinnedInterface {
+        namespace,
+        interface: interface_fd,
+        interface_path,
+        identity,
+    })
+}
+
+#[cfg(target_os = "linux")]
+fn open_and_inspect(
+    interface: &str,
+    interface_path: &std::path::Path,
+) -> io::Result<(rustix::fd::OwnedFd, rustix::fd::OwnedFd, InterfaceSnapshot)> {
     use nix::net::if_::if_nametoindex;
     use rustix::fs::{self, CWD, Mode, OFlags};
     use std::path::Path;
@@ -130,10 +148,9 @@ pub fn pin(interface: &str) -> io::Result<PinnedInterface> {
     if ifindex == 0 {
         return Err(io::Error::other("capture interface has no kernel index"));
     }
-    let interface_path = Path::new("/sys/class/net").join(interface);
     let interface_fd = fs::openat(
         CWD,
-        &interface_path,
+        interface_path,
         OFlags::RDONLY | OFlags::DIRECTORY | OFlags::CLOEXEC,
         Mode::empty(),
     )?;
@@ -144,25 +161,34 @@ pub fn pin(interface: &str) -> io::Result<PinnedInterface> {
         ));
     }
     let interface_metadata = fs::fstat(&interface_fd)?;
-    Ok(PinnedInterface {
+    Ok((
         namespace,
-        interface: interface_fd,
-        identity: InterfaceSnapshot {
+        interface_fd,
+        InterfaceSnapshot {
             namespace_device: namespace_metadata.st_dev,
             namespace_inode: namespace_metadata.st_ino,
             interface_device: interface_metadata.st_dev,
             interface_inode: interface_metadata.st_ino,
             ifindex,
         },
-    })
+    ))
 }
 
 #[cfg(target_os = "linux")]
-pub fn snapshot(interface: &str) -> io::Result<InterfaceSnapshot> {
-    pin(interface).map(|pinned| pinned.identity())
+fn snapshot_with_path(
+    interface: &str,
+    interface_path: &std::path::Path,
+) -> io::Result<InterfaceSnapshot> {
+    open_and_inspect(interface, interface_path).map(|(_, _, identity)| identity)
 }
 
-#[cfg(not(target_os = "linux"))]
+#[cfg(all(test, target_os = "linux"))]
+pub fn snapshot(interface: &str) -> io::Result<InterfaceSnapshot> {
+    let interface_path = std::path::Path::new("/sys/class/net").join(interface);
+    snapshot_with_path(interface, &interface_path)
+}
+
+#[cfg(all(test, not(target_os = "linux")))]
 pub fn snapshot(_interface: &str) -> io::Result<InterfaceSnapshot> {
     Err(io::Error::new(
         io::ErrorKind::Unsupported,
@@ -186,7 +212,7 @@ pub fn validate_capture(
     datalink: u32,
 ) -> io::Result<LiveInterfaceIdentity> {
     let bound_ifindex = capture_socket_ifindex(capture)?;
-    let after = snapshot(interface)?;
+    let after = snapshot_with_path(interface, &pinned.interface_path)?;
     validate_pinned_descriptors(pinned)?;
     validate_bound_identity(pinned.identity(), bound_ifindex, after, datalink)
 }
@@ -199,18 +225,18 @@ pub fn revalidate_capture(
     expected: LiveInterfaceIdentity,
     pinned: &PinnedInterface,
 ) -> io::Result<()> {
-    let before = snapshot(interface)?;
     let bound_ifindex = capture_socket_ifindex(capture)?;
     let datalink = u32::try_from(capture.get_datalink().0)
         .map_err(|_| io::Error::other("capture data-link identity is out of range"))?;
-    let after = snapshot(interface)?;
+    let current = snapshot_with_path(interface, &pinned.interface_path)?;
     validate_pinned_descriptors(pinned)?;
-    if pinned.identity() != before {
-        return Err(io::Error::other(
-            "capture interface identity changed before descriptor validation",
-        ));
-    }
-    validate_current_identity(expected, before, bound_ifindex, after, datalink)
+    validate_current_identity(
+        expected,
+        pinned.identity(),
+        bound_ifindex,
+        current,
+        datalink,
+    )
 }
 
 #[cfg(target_os = "linux")]
