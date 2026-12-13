@@ -31,6 +31,7 @@ pub const fn interface(index: u32) -> InterfaceObservation {
         stp_frames: 0,
         stp_packet: None,
         stp: Vec::new(),
+        misconfigurations: Vec::new(),
     }
 }
 
