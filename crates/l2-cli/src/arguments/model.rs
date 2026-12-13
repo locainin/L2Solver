@@ -377,6 +377,9 @@ pub enum CompletionShell {
 pub struct CaptureFieldsOptions {
     #[arg(value_name = "CAPTURE")]
     pub capture: PathBuf,
+    /// Restrict all selected records to capture metadata, link structure or masked diagnostics
+    #[arg(long, default_value = "diagnostic", value_enum)]
+    pub redaction: FieldRedaction,
     /// One-based record number
     #[arg(long, value_parser = super::value::capture_packet_index)]
     pub packet: u32,
@@ -397,6 +400,14 @@ pub struct CaptureFieldsOptions {
     pub output: Option<PathBuf>,
     #[arg(long, default_value = "text", value_enum)]
     pub format: FieldFormat,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, clap::ValueEnum)]
+pub enum FieldRedaction {
+    Metadata,
+    Link,
+    #[default]
+    Diagnostic,
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, clap::ValueEnum)]
