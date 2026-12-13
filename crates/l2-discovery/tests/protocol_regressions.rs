@@ -158,6 +158,24 @@ mod dhcp_message_type {
     use super::*;
 
     #[test]
+    fn option_limit_differs_from_cut_stream() -> Result<(), &'static str> {
+        let mut body = dhcp(1);
+        body.pop();
+        body.extend([0; 127]);
+        for status in [FingerprintStatus::Truncated, FingerprintStatus::Unsupported] {
+            let packet = ipv4(17, &udp(67, 68, &body));
+            assert_eq!(
+                discovery(FrameField::EtherType(0x0800), &packet)?
+                    .fingerprint
+                    .status,
+                status
+            );
+            body.push(255);
+        }
+        Ok(())
+    }
+
+    #[test]
     fn every_assigned_value_is_observed() -> Result<(), &'static str> {
         for message_type in 1..=18 {
             let packet = ipv4(17, &udp(67, 68, &dhcp(message_type)));

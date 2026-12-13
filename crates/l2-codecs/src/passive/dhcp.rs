@@ -1,98 +1,72 @@
-use super::{Fingerprint, Protocol, bytes::read_u8};
+//! One bounded BOOTP and option walk for classification and scalar review
 
-const BOOTP_FIXED_HEADER_LEN: usize = 236;
-const DHCP_MAGIC_COOKIE_LEN: usize = 4;
-const DHCP_MIN_HEADER_LEN: usize = BOOTP_FIXED_HEADER_LEN + DHCP_MAGIC_COOKIE_LEN;
-const DHCP_MAGIC_COOKIE: [u8; DHCP_MAGIC_COOKIE_LEN] = [0x63, 0x82, 0x53, 0x63];
-const DHCP_MESSAGE_TYPE_OPTION: u8 = 53;
-const DHCP_OPTION_END: u8 = 255;
-const DHCP_OPTION_PAD: u8 = 0;
+use super::{Fingerprint, Protocol};
+
 const MAX_DHCP_OPTIONS: usize = 128;
+const MALFORMED: Fingerprint = Fingerprint::malformed(Protocol::Dhcp);
+const SHORT: Fingerprint = Fingerprint::truncated(Protocol::Dhcp);
+const UNSUPPORTED: Fingerprint = Fingerprint::unsupported(Protocol::Dhcp);
 
-/// Check the bounded BOOTP header and the DHCP message-type option
-pub fn fingerprint(payload: &[u8]) -> Fingerprint {
-    if payload.len() < DHCP_MIN_HEADER_LEN {
-        return Fingerprint::truncated(Protocol::Dhcp);
+pub(super) fn fingerprint(payload: &[u8]) -> Fingerprint {
+    match walk_v4(payload, |_, _| {}) {
+        Ok(_) => Fingerprint::observed(Protocol::Dhcp),
+        Err(reason) => reason,
     }
-    if payload.get(BOOTP_FIXED_HEADER_LEN..DHCP_MIN_HEADER_LEN)
-        != Some(DHCP_MAGIC_COOKIE.as_slice())
-    {
-        return Fingerprint::malformed(Protocol::Dhcp);
-    }
+}
 
-    let mut offset = DHCP_MIN_HEADER_LEN;
-    let mut message_type_supported = None;
-    let mut option_count = 0;
-    while let Some(option) = read_u8(payload, offset) {
-        if option_count == MAX_DHCP_OPTIONS {
-            return Fingerprint::unsupported(Protocol::Dhcp);
-        }
-        option_count += 1;
-        let Some(value_start) = offset.checked_add(1) else {
-            return Fingerprint::malformed(Protocol::Dhcp);
+/// Read the unique `DHCPv4` message type after validating the complete option stream
+#[must_use]
+pub fn dhcp_message_type(payload: &[u8]) -> Option<u8> {
+    Some(walk_v4(payload, |_, _| {}).ok()?.0)
+}
+
+// Callers must discard partial projections if the stream later fails validation
+pub fn walk_v4(payload: &[u8], mut visit: impl FnMut(u8, &[u8])) -> Result<(u8, u32), Fingerprint> {
+    let (header, mut rest) = payload.split_at_checked(240).ok_or(SHORT)?;
+    if !header.ends_with(&[99, 130, 83, 99]) {
+        return Err(MALFORMED);
+    }
+    let mut kind = None;
+    let mut count = 0;
+    // Padding and the terminator consume the same work budget as ordinary options
+    for _ in 0..MAX_DHCP_OPTIONS {
+        let Some((&code, tail)) = rest.split_first() else {
+            break;
         };
-        match option {
-            DHCP_OPTION_PAD => {
-                offset = value_start;
-            }
-            DHCP_OPTION_END => {
-                return match message_type_supported {
-                    Some(true) => Fingerprint::observed(Protocol::Dhcp),
-                    Some(false) => Fingerprint::unsupported(Protocol::Dhcp),
-                    None => Fingerprint::malformed(Protocol::Dhcp),
+        rest = tail;
+        match code {
+            0 => continue,
+            255 => {
+                return match kind {
+                    Some(value @ 1..=18) => Ok((value, count)),
+                    Some(_) => Err(UNSUPPORTED),
+                    None => Err(MALFORMED),
                 };
             }
-            DHCP_MESSAGE_TYPE_OPTION => {
-                if message_type_supported.is_some() {
-                    return Fingerprint::malformed(Protocol::Dhcp);
-                }
-                let Some(length) = read_u8(payload, value_start).map(usize::from) else {
-                    return Fingerprint::truncated(Protocol::Dhcp);
-                };
-                let Some(value_end) = value_start
-                    .checked_add(1)
-                    .and_then(|start| start.checked_add(length))
-                else {
-                    return Fingerprint::malformed(Protocol::Dhcp);
-                };
-                if value_end > payload.len() {
-                    return Fingerprint::truncated(Protocol::Dhcp);
-                }
-                if length != 1 {
-                    return Fingerprint::malformed(Protocol::Dhcp);
-                }
-                let Some(message_offset) = value_start.checked_add(1) else {
-                    return Fingerprint::malformed(Protocol::Dhcp);
-                };
-                let Some(message_type) = read_u8(payload, message_offset) else {
-                    return Fingerprint::truncated(Protocol::Dhcp);
-                };
-                // Values 1 through 18 are assigned in the IANA DHCP registry
-                message_type_supported = Some(matches!(message_type, 1..=18));
-                offset = value_end;
-            }
-            _ => {
-                let Some(length) = read_u8(payload, value_start).map(usize::from) else {
-                    return Fingerprint::truncated(Protocol::Dhcp);
-                };
-                let Some(next) = value_start
-                    .checked_add(1)
-                    .and_then(|start| start.checked_add(length))
-                else {
-                    return Fingerprint::malformed(Protocol::Dhcp);
-                };
-                if next > payload.len() {
-                    return Fingerprint::truncated(Protocol::Dhcp);
-                }
-                offset = next;
-            }
+            _ => {}
+        }
+        if code == 53 && kind.is_some() {
+            return Err(MALFORMED);
+        }
+        let (&length, tail) = rest.split_first().ok_or(SHORT)?;
+        let (value, next) = tail.split_at_checked(usize::from(length)).ok_or(SHORT)?;
+        rest = next;
+        count += 1;
+        if code == 53 {
+            let &[message] = value else {
+                return Err(MALFORMED);
+            };
+            kind = Some(message);
+        } else {
+            visit(code, value);
         }
     }
-    // A message type followed by a cut option stream is distinguishable from a packet
-    // that never contained a DHCP option at all
-    if message_type_supported.is_some() {
-        Fingerprint::truncated(Protocol::Dhcp)
+    // Preserve the distinction between a cut option stream and a missing message type
+    Err(if !rest.is_empty() {
+        UNSUPPORTED
+    } else if kind.is_some() {
+        SHORT
     } else {
-        Fingerprint::malformed(Protocol::Dhcp)
-    }
+        MALFORMED
+    })
 }

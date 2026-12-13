@@ -6,7 +6,7 @@
 mod arp;
 mod bytes;
 mod cdp;
-mod dhcp;
+pub(crate) mod dhcp;
 mod dispatch;
 pub mod dns;
 mod eapol;
@@ -27,6 +27,7 @@ mod transport;
 mod udp;
 
 pub use arp::{ArpPacket, arp_packet};
+pub use dhcp::dhcp_message_type;
 pub use dispatch::fingerprint;
 pub use first_hop::{RedundancyVersion, redundancy_version};
 pub use fragments::{
