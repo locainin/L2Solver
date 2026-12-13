@@ -30,7 +30,8 @@ Exit status:
   1  Runtime, I/O, or internal failure
   2  Usage error
   3  Assessment, collection, export, or workbench result is incomplete
-  4  Active identity findings; findings with --fail-on-findings/--ci; or baseline changes with --fail-on-change";
+  4  Active findings, findings with --fail-on-findings/--ci, or baseline changes with --fail-on-change
+130  Command interrupted";
 
 const DEV_HELP: &str =
     "Developer:\n  l2solver dev --help       Internal diagnostics and fixture tooling";
