@@ -3,6 +3,7 @@
 #![forbid(unsafe_code)]
 
 mod assessment;
+pub mod capture_collection;
 mod checks;
 mod distributed;
 mod error;
