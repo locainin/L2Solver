@@ -42,9 +42,8 @@ fn run_platform(
     if cancelled.load(Ordering::Acquire) {
         return stopped(options, SkipReason::Cancelled, format, output);
     }
-    let budget = session_options::limits(&options.session)?;
     // One absolute deadline includes discovery and all helper sessions
-    let deadline = session_options::deadline(budget)?;
+    let (budget, deadline) = session_options::start(&options.session)?;
     let prepared = match prepare::prepare(options, deadline, cancelled) {
         Ok(prepared) => prepared,
         Err(Error::Discovery(error))

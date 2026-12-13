@@ -72,11 +72,7 @@ fn probe() -> Result<Dot1xProbe, Box<dyn StdError>> {
 }
 
 fn frame(bytes: &[u8]) -> Result<ReceiveEvent, Box<dyn StdError>> {
-    Ok(ReceiveEvent::Frame(support::captured(
-        bytes.to_vec(),
-        Some(support::identity()?),
-        u32::try_from(bytes.len())?,
-    )?))
+    Ok(ReceiveEvent::Frame(crate::mock_link::captured(bytes)?))
 }
 
 #[test]

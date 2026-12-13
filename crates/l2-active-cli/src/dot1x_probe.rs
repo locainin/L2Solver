@@ -2,13 +2,23 @@
 
 use std::{
     io::{self, Write},
-    sync::atomic::{AtomicBool, Ordering},
+    sync::atomic::AtomicBool,
 };
 
-use super::{
+use crate::{
     ActiveOutcome, Dot1xProbeArgs, Error, OutputFormat,
-    preflight::{HelperStage, PreflightStop, write_stopped},
+    runner::{Preflight, ProbeSpec, run_probe},
 };
+
+fn require_consent(options: &Dot1xProbeArgs) -> Result<(), Error> {
+    if !options.allow_eapol_start || !options.dedicated_interface {
+        return Err(Error::Scope(io::Error::new(
+            io::ErrorKind::PermissionDenied,
+            "EAPOL Start requires disruption consent and a dedicated interface acknowledgement",
+        )));
+    }
+    Ok(())
+}
 
 pub fn run(
     options: &Dot1xProbeArgs,
@@ -16,124 +26,115 @@ pub fn run(
     cancelled: &AtomicBool,
     output: &mut impl Write,
 ) -> Result<ActiveOutcome, Error> {
-    if !options.allow_eapol_start || !options.dedicated_interface {
-        return Err(Error::Scope(io::Error::new(
-            io::ErrorKind::PermissionDenied,
-            "EAPOL Start requires disruption consent and a dedicated interface acknowledgement",
-        )));
-    }
-    if cancelled.load(Ordering::Acquire) {
-        return stopped(
-            options,
-            format,
-            output,
-            PreflightStop::Cancelled,
-            HelperStage::NotStarted,
-        );
-    }
-    run_platform(options, format, cancelled, output)
+    require_consent(options)?;
+    run_probe(&Dot1xRunner(options), format, cancelled, output)
 }
 
-#[cfg(target_os = "linux")]
-fn run_platform(
+#[cfg(all(test, target_os = "linux"))]
+pub fn run_until(
     options: &Dot1xProbeArgs,
+    limits: l2_active::Limits,
+    deadline: std::time::Instant,
     format: OutputFormat,
     cancelled: &AtomicBool,
     output: &mut impl Write,
 ) -> Result<ActiveOutcome, Error> {
-    use super::{dot1x_output, session_options};
-    use l2_active_linux::HelperLink;
-
-    let Some(info) = super::preflight::cancelled_discovery(
-        super::preflight::discover(&options.interface, cancelled),
+    require_consent(options)?;
+    crate::runner::run_probe_until(
+        &Dot1xRunner(options),
+        limits,
+        deadline,
+        format,
         cancelled,
-    )?
-    else {
-        return stopped(
-            options,
-            format,
-            output,
-            PreflightStop::Cancelled,
-            HelperStage::NotStarted,
-        );
-    };
-    let source = l2_onpath::MacAddress::new(info.mac()).map_err(Error::Address)?;
-    let limits = session_options::limits(&options.session)?;
-    let plan = l2_active::dot1x::Dot1xProbe::new(source, limits)
-        .map_err(|error| Error::Encoding(io::Error::other(error)))?;
-    if cancelled.load(Ordering::Acquire) {
-        return stopped(
-            options,
-            format,
-            output,
-            PreflightStop::Cancelled,
-            HelperStage::NotStarted,
-        );
+        output,
+    )
+}
+
+struct Dot1xRunner<'a>(&'a Dot1xProbeArgs);
+
+impl ProbeSpec for Dot1xRunner<'_> {
+    fn preflight(&self) -> Preflight<'_> {
+        Preflight::new("dot1x_probe", &self.0.interface)
     }
-    let helper = session_options::helper(options.session.helper.as_deref())?;
-    let requested_deadline = session_options::deadline(limits)?;
-    // The helper independently requires the dedication acknowledgement
-    let mut link = match HelperLink::open_dot1x(
-        &helper,
-        &options.interface,
-        &info,
-        &plan,
-        options.dedicated_interface,
-        requested_deadline,
-        cancelled,
-    ) {
-        Ok(link) => link,
-        Err(error) => {
-            return stopped(
-                options,
-                format,
-                output,
-                super::preflight::open_failure(error, cancelled)?,
-                HelperStage::Opening,
-            );
-        }
-    };
-    let deadline = link.deadline();
-    let result = plan.run_until(&mut link, cancelled, deadline);
-    let (report, close_error) = session_options::finish(result, link.close())?;
-    dot1x_output::write(
-        options,
-        info.vlan(),
-        &plan,
-        &report,
-        close_error.as_ref(),
-        format,
-        output,
-    )
-}
 
-#[cfg(not(target_os = "linux"))]
-fn run_platform(
-    _options: &Dot1xProbeArgs,
-    _format: OutputFormat,
-    _cancelled: &AtomicBool,
-    _output: &mut impl Write,
-) -> Result<ActiveOutcome, Error> {
-    Err(Error::Helper(io::Error::new(
-        io::ErrorKind::Unsupported,
-        "active packet I/O requires Linux",
-    )))
-}
+    #[cfg(target_os = "linux")]
+    type Info = l2_active_linux::InterfaceInfo;
+    #[cfg(target_os = "linux")]
+    type Plan = l2_active::dot1x::Dot1xProbe;
+    #[cfg(target_os = "linux")]
+    type Report = l2_active::dot1x::Dot1xReport;
 
-fn stopped(
-    options: &Dot1xProbeArgs,
-    format: OutputFormat,
-    output: &mut impl Write,
-    reason: PreflightStop,
-    stage: HelperStage,
-) -> Result<ActiveOutcome, Error> {
-    write_stopped(
-        "dot1x_probe",
-        &options.interface,
-        None,
-        format,
-        output,
-        reason,
-        stage,
-    )
+    #[cfg(target_os = "linux")]
+    fn session(&self) -> &crate::SessionArgs {
+        &self.0.session
+    }
+
+    #[cfg(target_os = "linux")]
+    fn discover(
+        &self,
+        lookup: std::time::Instant,
+        cancelled: &AtomicBool,
+    ) -> io::Result<Self::Info> {
+        l2_active_linux::discover_until(&self.0.interface, lookup, cancelled)
+    }
+
+    #[cfg(target_os = "linux")]
+    fn prepare(&self, info: &Self::Info, limits: l2_active::Limits) -> Result<Self::Plan, Error> {
+        let source = l2_onpath::MacAddress::new(info.mac()).map_err(Error::Address)?;
+        l2_active::dot1x::Dot1xProbe::new(source, limits)
+            .map_err(|error| Error::Encoding(io::Error::other(error)))
+    }
+
+    #[cfg(target_os = "linux")]
+    fn open(
+        &self,
+        helper: &std::path::Path,
+        info: &Self::Info,
+        plan: &Self::Plan,
+        deadline: std::time::Instant,
+        cancelled: &AtomicBool,
+    ) -> io::Result<l2_active_linux::HelperLink> {
+        // The helper independently requires the dedication acknowledgement
+        l2_active_linux::HelperLink::open_dot1x(
+            helper,
+            &self.0.interface,
+            info,
+            plan,
+            self.0.dedicated_interface,
+            deadline,
+            cancelled,
+        )
+    }
+
+    #[cfg(target_os = "linux")]
+    fn collect(
+        &self,
+        plan: &Self::Plan,
+        link: &mut l2_active_linux::HelperLink,
+        cancelled: &AtomicBool,
+        deadline: std::time::Instant,
+    ) -> Result<Self::Report, l2_active::RunError> {
+        plan.run_until(link, cancelled, deadline)
+    }
+
+    #[cfg(target_os = "linux")]
+    fn write(
+        &self,
+        info: &Self::Info,
+        plan: &Self::Plan,
+        report: &Self::Report,
+        close_error: Option<&io::Error>,
+        format: OutputFormat,
+        output: &mut impl Write,
+    ) -> Result<ActiveOutcome, Error> {
+        crate::dot1x_output::write(
+            self.0,
+            info.vlan(),
+            plan,
+            report,
+            close_error,
+            format,
+            output,
+        )
+    }
 }

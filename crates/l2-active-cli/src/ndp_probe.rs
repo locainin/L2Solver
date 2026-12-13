@@ -1,13 +1,10 @@
 //! Prepare one IPv6 neighbor probe with a pinned native interface
 
-use std::{
-    io::Write,
-    sync::atomic::{AtomicBool, Ordering},
-};
+use std::{io::Write, sync::atomic::AtomicBool};
 
-use super::{
+use crate::{
     ActiveOutcome, Error, NdpProbeArgs, OutputFormat,
-    preflight::{HelperStage, PreflightStop, write_stopped},
+    runner::{Preflight, ProbeSpec, run_probe},
 };
 
 pub fn run(
@@ -16,135 +13,117 @@ pub fn run(
     cancelled: &AtomicBool,
     output: &mut impl Write,
 ) -> Result<ActiveOutcome, Error> {
-    if cancelled.load(Ordering::Acquire) {
-        return stopped(
-            options,
-            format,
-            output,
-            PreflightStop::Cancelled,
-            HelperStage::NotStarted,
-        );
-    }
-    run_platform(options, format, cancelled, output)
+    run_probe(&NdpRunner(options), format, cancelled, output)
 }
 
-#[cfg(target_os = "linux")]
-fn run_platform(
+#[cfg(all(test, target_os = "linux"))]
+pub fn run_until(
     options: &NdpProbeArgs,
+    limits: l2_active::Limits,
+    deadline: std::time::Instant,
     format: OutputFormat,
     cancelled: &AtomicBool,
     output: &mut impl Write,
 ) -> Result<ActiveOutcome, Error> {
-    use l2_active_linux::HelperLink;
-
-    use super::{ndp_output, session_options};
-
-    let Some((info, plan)) =
-        super::preflight::cancelled_discovery(prepare(options, cancelled), cancelled)?
-    else {
-        return stopped(
-            options,
-            format,
-            output,
-            PreflightStop::Cancelled,
-            HelperStage::NotStarted,
-        );
-    };
-    if cancelled.load(Ordering::Acquire) {
-        return stopped(
-            options,
-            format,
-            output,
-            PreflightStop::Cancelled,
-            HelperStage::NotStarted,
-        );
-    }
-    let helper = session_options::helper(options.session.helper.as_deref())?;
-    let requested_deadline = session_options::deadline(plan.limits())?;
-    // The helper repeats source assignment and scope validation before sending
-    let mut link = match HelperLink::open_ndp(
-        &helper,
-        &options.interface,
-        &info,
-        &plan,
-        requested_deadline,
-        cancelled,
-    ) {
-        Ok(link) => link,
-        Err(error) => {
-            return stopped(
-                options,
-                format,
-                output,
-                super::preflight::open_failure(error, cancelled)?,
-                HelperStage::Opening,
-            );
-        }
-    };
-    let deadline = link.deadline();
-    let result = plan.run_until(&mut link, cancelled, deadline);
-    let (report, close_error) = session_options::finish(result, link.close())?;
-    ndp_output::write(
-        options,
-        info.interface().vlan(),
-        &plan,
-        &report,
-        close_error.as_ref(),
-        format,
-        output,
-    )
-}
-
-#[cfg(target_os = "linux")]
-fn prepare(
-    options: &NdpProbeArgs,
-    cancelled: &AtomicBool,
-) -> Result<(l2_active_linux::ndp::NdpInterfaceInfo, l2_active::NdpProbe), Error> {
-    let info = l2_active_linux::ndp::discover_until(
-        &options.interface,
-        super::preflight::discovery_deadline()?,
-        cancelled,
-    )
-    .map_err(Error::Discovery)?;
-    let limits = super::session_options::limits(&options.session)?;
-    let plan = l2_active_linux::ndp::prepare(
-        &info,
-        options.source_ip,
-        options.target,
-        options.expected_mac,
+    crate::runner::run_probe_until(
+        &NdpRunner(options),
         limits,
-    )
-    .map_err(Error::Scope)?;
-    Ok((info, plan))
-}
-
-#[cfg(not(target_os = "linux"))]
-fn run_platform(
-    _options: &NdpProbeArgs,
-    _format: OutputFormat,
-    _cancelled: &AtomicBool,
-    _output: &mut impl Write,
-) -> Result<ActiveOutcome, Error> {
-    Err(Error::Helper(std::io::Error::new(
-        std::io::ErrorKind::Unsupported,
-        "active packet I/O requires Linux",
-    )))
-}
-
-fn stopped(
-    options: &NdpProbeArgs,
-    format: OutputFormat,
-    output: &mut impl Write,
-    reason: PreflightStop,
-    stage: HelperStage,
-) -> Result<ActiveOutcome, Error> {
-    write_stopped(
-        "ndp_probe",
-        &options.interface,
-        Some(options.target.into()),
+        deadline,
         format,
+        cancelled,
         output,
-        reason,
-        stage,
     )
+}
+
+struct NdpRunner<'a>(&'a NdpProbeArgs);
+
+impl ProbeSpec for NdpRunner<'_> {
+    fn preflight(&self) -> Preflight<'_> {
+        Preflight::new("ndp_probe", &self.0.interface).with_target(self.0.target.into())
+    }
+
+    #[cfg(target_os = "linux")]
+    type Info = l2_active_linux::ndp::NdpInterfaceInfo;
+    #[cfg(target_os = "linux")]
+    type Plan = l2_active::NdpProbe;
+    #[cfg(target_os = "linux")]
+    type Report = l2_active::NdpReport;
+
+    #[cfg(target_os = "linux")]
+    fn session(&self) -> &crate::SessionArgs {
+        &self.0.session
+    }
+
+    #[cfg(target_os = "linux")]
+    fn discover(
+        &self,
+        lookup: std::time::Instant,
+        cancelled: &AtomicBool,
+    ) -> std::io::Result<Self::Info> {
+        l2_active_linux::ndp::discover_until(&self.0.interface, lookup, cancelled)
+    }
+
+    #[cfg(target_os = "linux")]
+    fn prepare(&self, info: &Self::Info, limits: l2_active::Limits) -> Result<Self::Plan, Error> {
+        l2_active_linux::ndp::prepare(
+            info,
+            self.0.source_ip,
+            self.0.target,
+            self.0.expected_mac,
+            limits,
+        )
+        .map_err(Error::Scope)
+    }
+
+    #[cfg(target_os = "linux")]
+    fn open(
+        &self,
+        helper: &std::path::Path,
+        info: &Self::Info,
+        plan: &Self::Plan,
+        deadline: std::time::Instant,
+        cancelled: &AtomicBool,
+    ) -> std::io::Result<l2_active_linux::HelperLink> {
+        // The helper repeats source assignment and scope validation before sending
+        l2_active_linux::HelperLink::open_ndp(
+            helper,
+            &self.0.interface,
+            info,
+            plan,
+            deadline,
+            cancelled,
+        )
+    }
+
+    #[cfg(target_os = "linux")]
+    fn collect(
+        &self,
+        plan: &Self::Plan,
+        link: &mut l2_active_linux::HelperLink,
+        cancelled: &AtomicBool,
+        deadline: std::time::Instant,
+    ) -> Result<Self::Report, l2_active::RunError> {
+        plan.run_until(link, cancelled, deadline)
+    }
+
+    #[cfg(target_os = "linux")]
+    fn write(
+        &self,
+        info: &Self::Info,
+        plan: &Self::Plan,
+        report: &Self::Report,
+        close_error: Option<&std::io::Error>,
+        format: OutputFormat,
+        output: &mut impl Write,
+    ) -> Result<ActiveOutcome, Error> {
+        crate::ndp_output::write(
+            self.0,
+            info.interface().vlan(),
+            plan,
+            report,
+            close_error,
+            format,
+            output,
+        )
+    }
 }

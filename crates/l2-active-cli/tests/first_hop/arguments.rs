@@ -1,27 +1,29 @@
-use std::error::Error;
+use std::{error::Error, sync::atomic::AtomicBool};
 
 use clap::Parser;
 
 use crate::{ActiveCommand, Cli, HsrpCommand, VrrpCommand};
 
-#[test]
-fn cancelled_first_hop_commands_stop_before_interface_discovery() -> Result<(), Box<dyn Error>> {
-    for protocol in ["vrrp", "hsrp"] {
-        let cli = Cli::try_parse_from([
+fn parse(protocol: &str, interface: &str, flags: &[&str]) -> Result<Cli, clap::Error> {
+    Cli::try_parse_from(
+        [
             "l2solver-active",
             protocol,
             "observe",
             "--interface",
-            "l2s-no-test",
-            "--format",
-            "json",
-        ])?;
+            interface,
+        ]
+        .into_iter()
+        .chain(flags.iter().copied()),
+    )
+}
+
+#[test]
+fn cancellation_precedes_discovery() -> Result<(), Box<dyn Error>> {
+    for protocol in ["vrrp", "hsrp"] {
+        let cli = parse(protocol, "l2s-no-test", &["--format", "json"])?;
         let mut output = Vec::new();
-        let outcome = crate::execute(
-            &cli.active,
-            &std::sync::atomic::AtomicBool::new(true),
-            &mut output,
-        )?;
+        let outcome = crate::execute(&cli.active, &AtomicBool::new(true), &mut output)?;
         assert_eq!(outcome, crate::ActiveOutcome::Cancelled);
         let value: serde_json::Value = serde_json::from_slice(&output)?;
         assert_eq!(
@@ -39,24 +41,11 @@ fn cancelled_first_hop_commands_stop_before_interface_discovery() -> Result<(), 
 }
 
 #[test]
-fn discovery_failures_for_first_hop_commands_expose_only_code_and_stage()
--> Result<(), Box<dyn Error>> {
+fn discovery_error_redaction() -> Result<(), Box<dyn Error>> {
     for protocol in ["vrrp", "hsrp"] {
-        let cli = Cli::try_parse_from([
-            "l2solver-active",
-            protocol,
-            "observe",
-            "--interface",
-            "l2s-no-test",
-            "--format",
-            "json",
-        ])?;
+        let cli = parse(protocol, "l2s-no-test", &["--format", "json"])?;
         let mut output = Vec::new();
-        let Err(error) = crate::execute(
-            &cli.active,
-            &std::sync::atomic::AtomicBool::new(false),
-            &mut output,
-        ) else {
+        let Err(error) = crate::execute(&cli.active, &AtomicBool::new(false), &mut output) else {
             return Err("missing interface must fail".into());
         };
         assert_eq!(error.code(), "not_found");
@@ -68,7 +57,7 @@ fn discovery_failures_for_first_hop_commands_expose_only_code_and_stage()
 }
 
 #[test]
-fn vrrp_and_hsrp_require_an_explicit_interface_and_bounded_session() {
+fn interface_and_limits() {
     for operation in ["vrrp", "hsrp"] {
         assert!(Cli::try_parse_from(["l2solver-active", operation, "observe"]).is_err());
         for flag in [
@@ -77,16 +66,7 @@ fn vrrp_and_hsrp_require_an_explicit_interface_and_bounded_session() {
             "--max-received-bytes",
         ] {
             assert!(
-                Cli::try_parse_from([
-                    "l2solver-active",
-                    operation,
-                    "observe",
-                    "--interface",
-                    "test0",
-                    flag,
-                    "0",
-                ])
-                .is_err(),
+                parse(operation, "test0", &[flag, "0"]).is_err(),
                 "{operation} accepted {flag}=0"
             );
         }
@@ -94,17 +74,8 @@ fn vrrp_and_hsrp_require_an_explicit_interface_and_bounded_session() {
 }
 
 #[test]
-fn vrrp_defaults_to_no_raw_data_and_validates_the_selected_router_id() -> Result<(), Box<dyn Error>>
-{
-    let cli = Cli::try_parse_from([
-        "l2solver-active",
-        "vrrp",
-        "observe",
-        "--interface",
-        "test0",
-        "--vrid",
-        "42",
-    ])?;
+fn vrrp_id_and_default_disclosure() -> Result<(), Box<dyn Error>> {
+    let cli = parse("vrrp", "test0", &["--vrid", "42"])?;
     let ActiveCommand::Vrrp {
         command: VrrpCommand::Observe(options),
     } = cli.active.command
@@ -115,16 +86,7 @@ fn vrrp_defaults_to_no_raw_data_and_validates_the_selected_router_id() -> Result
     assert!(!options.observe.include_raw);
     for invalid in ["0", "256"] {
         assert!(
-            Cli::try_parse_from([
-                "l2solver-active",
-                "vrrp",
-                "observe",
-                "--interface",
-                "test0",
-                "--vrid",
-                invalid,
-            ])
-            .is_err(),
+            parse("vrrp", "test0", &["--vrid", invalid]).is_err(),
             "VRRP accepted VRID {invalid}"
         );
     }
@@ -132,19 +94,9 @@ fn vrrp_defaults_to_no_raw_data_and_validates_the_selected_router_id() -> Result
 }
 
 #[test]
-fn hsrp_accepts_both_group_boundaries_and_requires_opt_in_for_raw_data()
--> Result<(), Box<dyn Error>> {
+fn hsrp_group_and_raw_opt_in() -> Result<(), Box<dyn Error>> {
     for group in ["0", "255"] {
-        let cli = Cli::try_parse_from([
-            "l2solver-active",
-            "hsrp",
-            "observe",
-            "--interface",
-            "test0",
-            "--group",
-            group,
-            "--include-raw",
-        ])?;
+        let cli = parse("hsrp", "test0", &["--group", group, "--include-raw"])?;
         let ActiveCommand::Hsrp {
             command: HsrpCommand::Observe(options),
         } = cli.active.command
@@ -154,19 +106,8 @@ fn hsrp_accepts_both_group_boundaries_and_requires_opt_in_for_raw_data()
         assert_eq!(options.group, Some(group.parse()?));
         assert!(options.observe.include_raw);
     }
-    assert!(
-        Cli::try_parse_from([
-            "l2solver-active",
-            "hsrp",
-            "observe",
-            "--interface",
-            "test0",
-            "--group",
-            "256",
-        ])
-        .is_err()
-    );
-    let cli = Cli::try_parse_from(["l2solver-active", "hsrp", "observe", "--interface", "test0"])?;
+    assert!(parse("hsrp", "test0", &["--group", "256"]).is_err());
+    let cli = parse("hsrp", "test0", &[])?;
     let ActiveCommand::Hsrp {
         command: HsrpCommand::Observe(options),
     } = cli.active.command

@@ -8,9 +8,8 @@ use l2_active::mpls::{
 use serde::Serialize;
 
 use crate::{
-    ActiveOutcome, Error, OutputFormat,
+    ActiveOutcome, Error, OutputFormat, format_mac,
     listen_output::collection::{Collection, Context, Diagnostics, FrameView, Operation},
-    mac::format_mac,
     report_common::Evidence,
 };
 

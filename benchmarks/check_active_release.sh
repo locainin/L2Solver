@@ -62,8 +62,8 @@ run_selected cli \
     ndp::global_ndp_cli_requires_a_direct_route_and_observes_the_reply \
     listen::receive_only_cli_commands_observe_owned_veth_frames_and_release_memberships \
     dot1x::dot1x_cli_observes_owned_veth_request_and_confirms_cleanup \
-    first_hop::real_vrrp_cli_observes_claims_without_transmitting_or_leaking_by_default \
-    first_hop::real_hsrp_cli_observes_claims_without_transmitting_or_leaking_by_default \
+    first_hop::vrrp_disclosure \
+    first_hop::hsrp_disclosure \
     switching::real_dtp_cli_observes_claims_without_transmission_or_raw_disclosure \
     switching::real_vtp_cli_observes_claims_without_transmission_or_raw_disclosure \
     switching::real_isl_cli_observes_claims_without_transmission_or_raw_disclosure \

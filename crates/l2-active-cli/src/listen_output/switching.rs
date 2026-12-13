@@ -11,24 +11,12 @@ use l2_active::switching::{
 };
 use serde::Serialize;
 
-use super::collection::{Collection, Context, Diagnostics, FrameView, Operation};
-use crate::{
-    ActiveOutcome, Error, OutputFormat,
-    mac::format_mac,
-    report_common::{Evidence, frame_hex},
-};
+use super::collection::Context;
+use crate::{ActiveOutcome, Error, OutputFormat, format_mac, report_common::frame_hex};
 
 #[cfg(test)]
 #[path = "../../tests/switching/renderer.rs"]
 mod tests;
-
-#[derive(Serialize)]
-struct Observation<T> {
-    #[serde(flatten)]
-    evidence: T,
-    #[serde(flatten)]
-    frame: FrameView,
-}
 
 #[derive(Serialize)]
 #[serde(tag = "disposition", rename_all = "snake_case")]
@@ -119,13 +107,12 @@ pub fn write_dtp(
     observations
         .try_reserve_exact(report.observations().len())
         .map_err(|_| Error::Allocation)?;
-    let mut observed = false;
-    let mut interpreted = true;
+    let mut decoded = 0;
     for item in report.observations() {
         // Keep malformed or unsupported candidates visible without treating them as claims
         let evidence = match item.evidence() {
             DtpEvidence::Advertisement(claim) => {
-                observed = true;
+                decoded += 1;
                 let status = claim.status();
                 let trunk_type = claim.trunk_type();
                 DtpClaim::Advertisement {
@@ -144,36 +131,24 @@ pub fn write_dtp(
                     sender_id: claim.sender_id().map(format_mac),
                 }
             }
-            DtpEvidence::Malformed(reason) => {
-                interpreted = false;
-                DtpClaim::Malformed {
-                    reason: dtp_malformed(*reason),
-                }
-            }
+            DtpEvidence::Malformed(reason) => DtpClaim::Malformed {
+                reason: dtp_malformed(*reason),
+            },
             DtpEvidence::UnsupportedVersion(version) => {
-                interpreted = false;
                 DtpClaim::UnsupportedVersion { version: *version }
             }
-            DtpEvidence::LimitExceeded => {
-                interpreted = false;
-                DtpClaim::ParserLimit
-            }
+            DtpEvidence::LimitExceeded => DtpClaim::ParserLimit,
         };
-        observations.push(Observation {
-            evidence,
-            frame: FrameView::for_disclosure(item.frame(), context.disclosure)?,
-        });
+        observations.push(context.observation(item.frame(), evidence)?);
     }
-    Collection {
-        operation: Operation {
-            name: "dtp_observe", status: if observed { "observed" } else { "inconclusive" },
-            evidence: if observed && interpreted { Evidence::Observed } else { Evidence::Inconclusive },
-            limitation: "DTP fields are unauthenticated claims; they do not prove sender identity, actual trunk state, or access enforcement; silence is inconclusive",
-        },
-        interface: context.interface, vlan: context.vlan, limits: context.limits,
-        summary: report.summary(), observations, details: Details { unmatched_packets: report.unmatched_packets() },
-        close_error: context.close_error, diagnostics: Diagnostics::CodesOnly,
-    }.write(format, output)
+    context.claims(
+        "dtp_observe",
+        "DTP fields are unauthenticated claims; they do not prove sender identity, actual trunk state, or access enforcement; silence is inconclusive",
+        report.summary(),
+        Details { unmatched_packets: report.unmatched_packets() },
+        observations,
+        decoded,
+    ).write(format, output)
 }
 
 pub fn write_vtp(
@@ -186,13 +161,12 @@ pub fn write_vtp(
     observations
         .try_reserve_exact(report.observations().len())
         .map_err(|_| Error::Allocation)?;
-    let mut observed = false;
-    let mut interpreted = true;
+    let mut decoded = 0;
     for item in report.observations() {
         // Summary digest and unknown extensions remain outside structured output
         let evidence = match item.evidence() {
             VtpEvidence::Message(claim) => {
-                observed = true;
+                decoded += 1;
                 VtpClaim::Message {
                     source_mac: format_mac(claim.source_mac()),
                     version: claim.version(),
@@ -200,40 +174,25 @@ pub fn write_vtp(
                     message: vtp_kind(claim.kind())?,
                 }
             }
-            VtpEvidence::Malformed(reason) => {
-                interpreted = false;
-                VtpClaim::Malformed {
-                    reason: vtp_malformed(*reason),
-                }
-            }
+            VtpEvidence::Malformed(reason) => VtpClaim::Malformed {
+                reason: vtp_malformed(*reason),
+            },
             VtpEvidence::UnsupportedVersion(version) => {
-                interpreted = false;
                 VtpClaim::UnsupportedVersion { version: *version }
             }
-            VtpEvidence::UnsupportedMessage(code) => {
-                interpreted = false;
-                VtpClaim::UnsupportedMessage { code: *code }
-            }
-            VtpEvidence::LimitExceeded => {
-                interpreted = false;
-                VtpClaim::ParserLimit
-            }
+            VtpEvidence::UnsupportedMessage(code) => VtpClaim::UnsupportedMessage { code: *code },
+            VtpEvidence::LimitExceeded => VtpClaim::ParserLimit,
         };
-        observations.push(Observation {
-            evidence,
-            frame: FrameView::for_disclosure(item.frame(), context.disclosure)?,
-        });
+        observations.push(context.observation(item.frame(), evidence)?);
     }
-    Collection {
-        operation: Operation {
-            name: "vtp_observe", status: if observed { "observed" } else { "inconclusive" },
-            evidence: if observed && interpreted { Evidence::Observed } else { Evidence::Inconclusive },
-            limitation: "VTP fields are unauthenticated claims; digest and summary extensions are not validated, and one subset does not prove a complete VLAN database or enforcement",
-        },
-        interface: context.interface, vlan: context.vlan, limits: context.limits,
-        summary: report.summary(), observations, details: Details { unmatched_packets: report.unmatched_packets() },
-        close_error: context.close_error, diagnostics: Diagnostics::CodesOnly,
-    }.write(format, output)
+    context.claims(
+        "vtp_observe",
+        "VTP fields are unauthenticated claims; digest and summary extensions are not validated, and one subset does not prove a complete VLAN database or enforcement",
+        report.summary(),
+        Details { unmatched_packets: report.unmatched_packets() },
+        observations,
+        decoded,
+    ).write(format, output)
 }
 
 fn vtp_kind(kind: &VtpMessageKind) -> Result<VtpKind, Error> {

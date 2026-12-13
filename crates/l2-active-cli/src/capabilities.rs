@@ -6,8 +6,8 @@ use l2_active_linux::{InterfaceInfo, ethernet_capabilities::EthernetCapabilities
 use serde::Serialize;
 
 use super::{
-    Error, OutputFormat, ethernet_view::EthernetView, interface_capabilities::WirelessCapabilities,
-    interface_view::InterfaceView, mac::format_mac,
+    Error, OutputFormat, ethernet_view::EthernetView, format_mac,
+    interface_capabilities::WirelessCapabilities, interface_view::InterfaceView,
 };
 
 #[derive(Serialize)]

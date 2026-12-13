@@ -15,10 +15,7 @@ const FRAME: &[u8] = include_bytes!("../../../l2-active/tests/isl/fixtures/valid
 fn isl_structured_output_hides_encapsulated_traffic_and_error_contents()
 -> Result<(), Box<dyn Error>> {
     let limits = Limits::new(Duration::from_millis(25), 8, 4096)?;
-    let mut link = SensitiveLink {
-        identity: fixture::identity()?,
-        frames: [fixture::captured(FRAME)?].into(),
-    };
+    let mut link = SensitiveLink::frames(&[FRAME])?;
     let report = IslMonitor::new(limits).run(&mut link, &AtomicBool::new(false))?;
     let selector = InterfaceSelector::new("test0")?;
     let error = io::Error::other(fixture::SECRET);
