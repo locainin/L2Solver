@@ -1,10 +1,12 @@
 //! Inspect the local installation without starting helpers or opening devices
+mod programs;
+
 use serde_json::json;
 use std::{
     env,
     error::Error,
     fs,
-    io::{self, IsTerminal, Write},
+    io::{self, IsTerminal, Read, Write},
 };
 
 pub fn features() -> Vec<&'static str> {
@@ -20,46 +22,94 @@ pub fn features() -> Vec<&'static str> {
     .collect()
 }
 
-fn helper_status() -> &'static str {
-    if !cfg!(feature = "live") {
-        return "disabled";
+fn kernel_release() -> Option<String> {
+    let mut release = String::new();
+    fs::File::open("/proc/sys/kernel/osrelease")
+        .ok()?
+        .take(128)
+        .read_to_string(&mut release)
+        .ok()?;
+    let version = release.trim().split('-').next()?;
+    version
+        .split('.')
+        .all(|part| !part.is_empty() && part.bytes().all(|b| b.is_ascii_digit()))
+        .then(|| version.to_owned())
+}
+
+fn packet_socket_support() -> &'static str {
+    // A hidden procfs or an unloaded module can obscure support. Never read socket entries
+    if !cfg!(target_os = "linux") {
+        "unsupported_platform"
+    } else if std::path::Path::new("/proc/net/packet").is_file() {
+        "detected"
+    } else {
+        "unknown: check procfs visibility and CONFIG_PACKET"
     }
-    let Ok(exe) = env::current_exe() else {
-        return "unknown";
-    };
-    let helper = exe.with_file_name("l2-capture-helper");
-    // A regular sibling is a packaging check only. Launch-time checks still apply
-    match fs::symlink_metadata(helper) {
-        Ok(meta) if meta.is_file() => "present",
-        Ok(_) => "invalid",
-        Err(error) if error.kind() == io::ErrorKind::NotFound => "missing",
-        Err(_) => "inaccessible",
+}
+
+fn terminal_mode(terminal: bool, no_color: bool) -> &'static str {
+    if !terminal {
+        return "redirected";
+    }
+    match env::var("TERM").as_deref() {
+        Err(_) | Ok("") => "unknown",
+        Ok("dumb") => "dumb",
+        Ok(_) if no_color => "plain",
+        Ok(term) if term.ends_with("-256color") => "256color",
+        Ok(_) => "interactive",
     }
 }
 
 fn runtime() -> serde_json::Value {
-    let helper = helper_status();
-    let kernel = fs::read_to_string("/proc/sys/kernel/osrelease")
-        .ok()
-        .and_then(|s| s.trim().split('-').next().map(str::to_owned))
-        .filter(|s| !s.is_empty() && s.bytes().all(|b| b.is_ascii_digit() || b == b'.'));
-    // Do not try to open a capture socket to determine effective runtime permissions
-    let permission = match helper {
-        "present" => "requires_authorized_helper",
-        "disabled" => "disabled",
-        _ => "unavailable",
+    let helper = programs::helper_status();
+    let proc_fd = std::path::Path::new("/proc/self/fd").is_dir();
+    let terminal = io::stdout().is_terminal();
+    let no_color = env::var_os("NO_COLOR").is_some();
+    let openssl = programs::dependency("openssl");
+    // File checks alone cannot establish effective capture authorization
+    let (permission, hint) = match helper {
+        "disabled" => (
+            "disabled",
+            "Build with the live feature on Linux for passive capture",
+        ),
+        "present" if !proc_fd => (
+            "unavailable",
+            "Check /proc/self/fd visibility for helper launch",
+        ),
+        "present" => (
+            "requires_authorized_helper",
+            "Verify helper authorization for CAP_NET_RAW separately",
+        ),
+        "not_executable" => (
+            "unavailable",
+            "Check helper execute permissions and mount options",
+        ),
+        "untrusted" => (
+            "unavailable",
+            "Check root or effective user ownership, set-ID bits and group/other write access",
+        ),
+        _ => (
+            "unavailable",
+            "Check for a regular, non-symlink l2-capture-helper beside l2solver",
+        ),
     };
-    let openssl = env::var_os("PATH")
-        .is_some_and(|paths| env::split_paths(&paths).any(|p| p.join("openssl").is_file()));
     json!({
         "capture_helper":helper,
         "capture_permission":permission,
-        "kernel":kernel,
-        "openssl":openssl,
-        "terminal":io::stdout().is_terminal(),
-        "color_disabled":env::var_os("NO_COLOR").is_some(),
+        "capture_hint":hint,
+        "kernel":kernel_release(),
+        "packet_socket_support":packet_socket_support(),
+        "openssl":openssl == "available",
+        "dependencies":{
+            "openssl":openssl,
+            "tshark":programs::dependency("tshark"),
+            "r2":programs::dependency("r2"),
+        },
+        "terminal":terminal,
+        "terminal_mode":terminal_mode(terminal, no_color),
+        "color_disabled":no_color,
         "sysfs":std::path::Path::new("/sys/class/net").is_dir(),
-        "proc_fd":std::path::Path::new("/proc/self/fd").is_dir(),
+        "proc_fd":proc_fd,
     })
 }
 
