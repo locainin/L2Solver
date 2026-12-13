@@ -183,6 +183,8 @@ def test_real_offline_suite():
     assert result["aggregate"]["reports_per_second"] > 0
     if "daemon" in result["features"]:
         assert result["reports"]["bytes_per_second"] > 0
+        assert result["reports"]["idle_cpu_percent"] >= 0
+        assert result["reports"]["cancel_seconds"] > 0
     else:
         assert "skipped" in result["reports"]
 
