@@ -31,6 +31,10 @@ fn label_depth_is_independent_of_link_identity_and_padding() {
                         ("mpls.stack_depth", depth),
                         ("mpls.top_tc", 3),
                         ("mpls.top_ttl", 64),
+                        ("mpls.top_bos", u64::from(depth == 1)),
+                        ("mpls.bottom_tc", 3),
+                        ("mpls.bottom_ttl", 64),
+                        ("mpls.min_ttl", 64),
                     ])
                 } else {
                     BTreeMap::new()
@@ -56,6 +60,9 @@ fn tagged_prefixes_never_expose_partial_or_private_fields() {
             match len {
                 18 => expected.extend([
                     ("vlan.outer.tpid", 0x8100),
+                    ("vlan.depth", 1),
+                    ("vlan.priority_count", 0),
+                    ("vlan.outer.priority_tagged", 0),
                     ("vlan.outer.pcp", 5),
                     ("vlan.outer.dei", 1),
                 ]),
@@ -63,6 +70,10 @@ fn tagged_prefixes_never_expose_partial_or_private_fields() {
                     ("mpls.stack_depth", 1),
                     ("mpls.top_tc", 2),
                     ("mpls.top_ttl", 32),
+                    ("mpls.top_bos", 1),
+                    ("mpls.bottom_tc", 2),
+                    ("mpls.bottom_ttl", 32),
+                    ("mpls.min_ttl", 32),
                 ]),
                 _ => {}
             }

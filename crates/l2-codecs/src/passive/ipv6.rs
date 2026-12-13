@@ -185,5 +185,13 @@ fn udp_fingerprint(
     if fragmented && fingerprint.status == super::FingerprintStatus::Observed {
         return Some(Fingerprint::truncated(fingerprint.protocol));
     }
+    if fingerprint.protocol == Protocol::Hsrp
+        && fingerprint.status == super::FingerprintStatus::Observed
+    {
+        return Some(first_hop::hsrp(
+            packet.get(offset + udp::UDP_HEADER_LEN..limit)?,
+            super::IpFamily::V6,
+        ));
+    }
     Some(fingerprint)
 }

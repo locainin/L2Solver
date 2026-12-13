@@ -2,9 +2,7 @@
 
 use super::Bin;
 use l2_capture::{CapturedFrame, FcsStatus, LinkType};
-use wifi_codecs::{
-    ElementKind, InformationElement, ManagementBody, PmfMode, parse_management, parse_security,
-};
+use wifi_codecs::{ElementKind, InformationElement, ManagementBody, parse_management};
 use wifi_core::{FrameKind, ManagementSubtype, WifiFrame};
 use wifi_radiotap::RadiotapFlags;
 
@@ -32,9 +30,7 @@ impl Bin {
         if flags.is_some_and(RadiotapFlags::bad_fcs) {
             return Err("bad_fcs");
         }
-        if let Some(signal) = radio.fields().signal_dbm() {
-            self.signal.add(signal);
-        }
+        self.measure_radio(radio.fields());
         self.mac(
             radio.wifi_bytes(),
             frame.metadata().fcs(),
@@ -80,15 +76,13 @@ impl Bin {
     }
 
     fn advertisement(&mut self, elements: &[InformationElement<'_>]) {
-        // Repeated elements must not multiply one advertisement's contribution
-        for (kind, label) in [
-            (ElementKind::HtCapabilities, "ht"),
-            (ElementKind::VhtCapabilities, "vht"),
-            (ElementKind::HeCapabilities, "he"),
-            (ElementKind::EhtCapabilities, "eht"),
-        ] {
-            if elements.iter().any(|element| element.kind() == kind) {
-                self.count(label);
+        self.advertisements += 1;
+        self.phy(elements);
+        if let Some(ds) = self.unique(elements, ElementKind::DsParameter) {
+            if let [channel @ 1..=233] = ds.bytes() {
+                self.measure("ds_channel", u16::from(*channel));
+            } else {
+                self.count("invalid_elements");
             }
         }
         if let Some(load) = self.unique(elements, ElementKind::BssLoad) {
@@ -99,21 +93,11 @@ impl Bin {
             }
         }
         if let Some(rsn) = self.unique(elements, ElementKind::Rsn) {
-            self.record_pmf(rsn);
+            self.record_rsn(rsn);
         }
     }
 
-    fn record_pmf(&mut self, rsn: &InformationElement<'_>) {
-        self.count("rsn");
-        self.count(match parse_security(rsn).map(|profile| profile.pmf()) {
-            Ok(PmfMode::Required) => "pmf_required",
-            Ok(PmfMode::Capable) => "pmf_capable",
-            Ok(PmfMode::Disabled) => "pmf_disabled",
-            Err(_) => "invalid_elements",
-        });
-    }
-
-    fn unique<'a, 'b>(
+    pub(super) fn unique<'a, 'b>(
         &mut self,
         elements: &'a [InformationElement<'b>],
         kind: ElementKind,

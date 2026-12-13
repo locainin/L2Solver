@@ -39,7 +39,29 @@ pub(super) fn locate(frame: &CapturedFrame, fields: &Fields) -> BTreeMap<&'stati
             insert("ip.declared_length", payload + 2, 2);
             insert("ipv4.checksum_valid", payload + 10, 2);
         }
-        insert("tcp.flags", payload + header.header_len + 13, 1);
+        let body = payload + header.header_len;
+        for key in [
+            "tcp.flags",
+            "tcp.fin",
+            "tcp.syn",
+            "tcp.rst",
+            "tcp.psh",
+            "tcp.ack",
+            "tcp.urg",
+            "tcp.ece",
+            "tcp.cwr",
+        ] {
+            insert(key, body + 13, 1);
+        }
+        let checksum_offset = match header.protocol {
+            6 => Some(16),
+            17 | 112 => Some(6),
+            58 => Some(2),
+            _ => None,
+        };
+        if let Some(offset) = checksum_offset {
+            insert("ip.payload_checksum_valid", body + offset, 2);
+        }
     }
     ranges
 }
@@ -47,13 +69,7 @@ pub(super) fn locate(frame: &CapturedFrame, fields: &Fields) -> BTreeMap<&'stati
 // A checksum mismatch describes the saved bytes. Offload can affect a capture
 pub(super) fn checksum(bytes: &[u8]) -> Option<bool> {
     let header = ip_header_from_payload(0x0800, bytes)?;
-    let words = bytes.get(..header.header_len)?.as_chunks::<2>().0;
-    let mut sum = words
-        .iter()
-        .map(|&word| u32::from(u16::from_be_bytes(word)))
-        .sum::<u32>();
-    while sum > 0xffff {
-        sum = (sum & 0xffff) + (sum >> 16);
-    }
-    Some(sum == 0xffff)
+    Some(l2_codecs::checksum::verify_ipv4_header(
+        bytes.get(..header.header_len)?,
+    ))
 }

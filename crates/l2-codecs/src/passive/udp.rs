@@ -28,7 +28,11 @@ pub const fn protocol_for_ports(
     {
         return Some(Protocol::Dhcp);
     }
-    if matches!(family, IpFamily::V4) && is_hsrp_port(source) && is_hsrp_port(destination) {
+    if (matches!(family, IpFamily::V4) && is_hsrp_port(source) && is_hsrp_port(destination))
+        || (matches!(family, IpFamily::V6)
+            && source == HSRP_PORT_TWO
+            && destination == HSRP_PORT_TWO)
+    {
         return Some(Protocol::Hsrp);
     }
     if matches!(family, IpFamily::V6)

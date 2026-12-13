@@ -6,13 +6,14 @@
 mod arp;
 mod bytes;
 mod cdp;
-mod dhcp;
+pub(crate) mod dhcp;
 mod dispatch;
 pub mod dns;
 mod eapol;
 mod first_hop;
 mod fragments;
 mod igmp;
+mod integrity;
 mod ip;
 mod ipv4;
 mod ipv6;
@@ -27,11 +28,13 @@ mod transport;
 mod udp;
 
 pub use arp::{ArpPacket, arp_packet};
+pub use dhcp::dhcp_message_type;
 pub use dispatch::fingerprint;
 pub use first_hop::{RedundancyVersion, redundancy_version};
 pub use fragments::{
     FragmentPacket, IpFamily, fragment_packet, fragment_packet_from_payload, fragment_transport,
 };
+pub use integrity::payload_checksum;
 pub use ip::{
     IpHeader, IpPacket, ip_header, ip_header_from_payload, ip_packet, ip_packet_from_payload,
     tcp_prefix_from_payload, truncated_tcp_tuple_from_payload,

@@ -138,6 +138,7 @@ impl Job<'_> {
                 fields,
             } => field_compare::run(
                 &CaptureFieldsOptions {
+                    redaction: crate::arguments::FieldRedaction::Diagnostic,
                     capture: self.resolve(capture),
                     packet: *packet,
                     compare: *compare,

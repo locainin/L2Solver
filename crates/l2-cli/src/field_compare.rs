@@ -3,7 +3,7 @@
 mod csv;
 mod ranges;
 use crate::{
-    arguments::{CaptureFieldsOptions, FieldFormat},
+    arguments::{CaptureFieldsOptions, FieldFormat, FieldRedaction},
     input, report,
 };
 use l2_capture::CapturedFrame;
@@ -34,6 +34,8 @@ struct Report<'a> {
     packet: &'a Packet,
     #[serde(skip_serializing_if = "Vec::is_empty")]
     additional: Vec<&'a Packet>,
+    #[serde(skip_serializing_if = "BTreeMap::is_empty")]
+    additional_changes: BTreeMap<u64, BTreeMap<&'static str, &'static str>>,
     #[serde(skip_serializing_if = "Option::is_none")]
     compare: Option<&'a Packet>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -61,9 +63,9 @@ pub fn run(options: &CaptureFieldsOptions, output: &mut impl Write) -> Result<()
     if options.compare_capture.is_none() {
         wanted.extend(options.compare);
     }
-    let first = select(&options.capture, &wanted, &options.fields)?;
+    let first = select(&options.capture, &wanted, options)?;
     let second = match (&options.compare_capture, options.compare) {
-        (Some(path), Some(n)) => Some(select(path, &BTreeSet::from([n]), &options.fields)?),
+        (Some(path), Some(n)) => Some(select(path, &BTreeSet::from([n]), options)?),
         (Some(_), None) => return Err("comparison packet required".into()),
         _ => None,
     };
@@ -102,6 +104,14 @@ pub fn run(options: &CaptureFieldsOptions, output: &mut impl Write) -> Result<()
     let report = Report {
         schema_version: 1,
         packet,
+        additional_changes: compare
+            .map(|other| {
+                additional
+                    .iter()
+                    .map(|p| (p.index, classify(&p.fields, &other.fields)))
+                    .collect()
+            })
+            .unwrap_or_default(),
         additional,
         compare,
         differences,
@@ -160,7 +170,7 @@ fn render(
 fn select(
     path: &std::path::Path,
     wanted: &BTreeSet<u32>,
-    fields: &[String],
+    options: &CaptureFieldsOptions,
 ) -> Result<BTreeMap<u32, Packet>, Box<dyn Error>> {
     let mut source = CaptureSource::new(input::capture(path)?)?;
     let mut index = 0_u32;
@@ -172,9 +182,12 @@ fn select(
             .ok_or("capture packet index overflow")?;
         if wanted.contains(&index) {
             let mut projection = inspect(&frame);
-            if !fields.is_empty() {
-                projection.retain(|name, _| fields.iter().any(|item| matches_field(item, name)));
-            }
+            // A requested category can narrow the profile, never widen it
+            projection.retain(|name, _| {
+                visible(options.redaction, name)
+                    && (options.fields.is_empty()
+                        || options.fields.iter().any(|item| matches_field(item, name)))
+            });
             selected.insert(
                 index,
                 Packet {
@@ -189,6 +202,19 @@ fn select(
         return Err(format!("packet {n} not found in capture ({index} packets)").into());
     }
     Ok(selected)
+}
+
+fn visible(profile: FieldRedaction, name: &str) -> bool {
+    if name.starts_with("capture.") || name == "status" {
+        return true;
+    }
+    match profile {
+        FieldRedaction::Metadata => false,
+        FieldRedaction::Link => ["link.", "vlan.", "ethernet.", "cooked."]
+            .iter()
+            .any(|prefix| name.starts_with(prefix)),
+        FieldRedaction::Diagnostic => true,
+    }
 }
 
 fn inspect(frame: &CapturedFrame) -> Fields {
@@ -222,6 +248,11 @@ fn inspect(frame: &CapturedFrame) -> Fields {
         {
             fields.insert("ipv4.checksum_valid", valid.into());
         }
+        if let Some(valid) =
+            l2_codecs::passive::payload_checksum(network.protocol(), network.payload())
+        {
+            fields.insert("ip.payload_checksum_valid", valid.into());
+        }
         if let Some(version) = redundancy_version(network.protocol(), network.payload()) {
             let (key, number) = match version {
                 RedundancyVersion::HsrpV1 => ("hsrp.version", 1),
@@ -243,17 +274,13 @@ fn inspect(frame: &CapturedFrame) -> Fields {
             fields.insert("cooked.packet_type", cooked.packet_type().raw().into());
         }
     }
+    // Emit only fixed explanations. Raw decoder diagnostics may include captured data
+    if let Some(reason) = explanation(status, frame.is_truncated()) {
+        fields.insert("diagnostic", reason.into());
+    }
     fields.insert("status", serde_json::json!(status));
     if let Some(ip) = assessment.ip {
-        fields.insert("ip.protocol", ip.protocol.into());
-        fields.insert("ip.fragmented", ip.fragmented.into());
-        fields.insert("ip.declared_length", ip.declared_len.into());
-        if let Some(transport) = ip.transport {
-            fields.insert("transport.payload_length", transport.payload.len().into());
-            if let TransportHeader::Tcp { flags, .. } = transport.header {
-                fields.insert("tcp.flags", flags.into());
-            }
-        }
+        ip_fields(&mut fields, &ip);
     }
     if let Some(lldp) = assessment.lldp {
         fields.insert("lldp.tlv_count", lldp.tlvs.len().into());
@@ -273,12 +300,54 @@ fn inspect(frame: &CapturedFrame) -> Fields {
     fields
 }
 
+fn ip_fields(fields: &mut Fields, ip: &l2_discovery::IpPacket<'_>) {
+    fields.insert("ip.protocol", ip.protocol.into());
+    fields.insert("ip.fragmented", ip.fragmented.into());
+    fields.insert("ip.declared_length", ip.declared_len.into());
+    if let Some(transport) = ip.transport {
+        fields.insert("transport.payload_length", transport.payload.len().into());
+        if let TransportHeader::Tcp { flags, .. } = transport.header {
+            fields.insert("tcp.flags", flags.into());
+            for (bit, name) in [
+                "tcp.fin", "tcp.syn", "tcp.rst", "tcp.psh", "tcp.ack", "tcp.urg", "tcp.ece",
+                "tcp.cwr",
+            ]
+            .into_iter()
+            .enumerate()
+            {
+                fields.insert(name, (flags & (1 << bit) != 0).into());
+            }
+        }
+    }
+}
+
+const fn explanation(status: report::Status, truncated: bool) -> Option<&'static str> {
+    if truncated {
+        return Some("The saved record ends before the original frame length");
+    }
+    match status {
+        report::Status::Parsed => None,
+        report::Status::Invalid => Some("Decoded fields violate the protocol constraints"),
+        report::Status::Malformed => {
+            Some("The header or its declared lengths are inconsistent with the saved bytes")
+        }
+        report::Status::Unsupported => {
+            Some("The protocol layout is unsupported or the envelope is incomplete")
+        }
+    }
+}
+
 fn write_text(report: &Report<'_>, output: &mut impl Write) -> io::Result<()> {
     let packet = report.packet;
     for record in std::iter::once(packet).chain(report.additional.iter().copied()) {
         writeln!(output, "packet={}", record.index)?;
         for (name, value) in &record.fields {
             writeln!(output, "{name}={value}")?;
+        }
+    }
+    for (index, changes) in &report.additional_changes {
+        for (name, kind) in changes {
+            writeln!(output, "packet={index} field={name} change={kind}")?;
         }
     }
     if let (Some(other), Some(changes)) = (report.compare, &report.differences) {

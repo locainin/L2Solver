@@ -17,10 +17,12 @@ fn value(fields: &Fields, name: &str) -> String {
 pub(super) fn write(report: &Report<'_>, out: &mut impl Write) -> io::Result<()> {
     writeln!(out, "record,field,value,comparison,change,offset,length")?;
     for packet in std::iter::once(report.packet).chain(report.additional.iter().copied()) {
-        let comparison = report
-            .compare
-            .filter(|_| packet.index == report.packet.index);
-        let changes = report.changes.as_ref().filter(|_| comparison.is_some());
+        let comparison = report.compare;
+        let changes = if packet.index == report.packet.index {
+            report.changes.as_ref()
+        } else {
+            report.additional_changes.get(&packet.index)
+        };
         let names: Vec<_> = changes.map_or_else(
             || packet.fields.keys().copied().collect(),
             |map| map.keys().copied().collect(),

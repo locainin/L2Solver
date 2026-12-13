@@ -1,6 +1,9 @@
 //! Relative, aggregate wireless history from a saved capture
 
+mod declarations;
 mod observation;
+mod phy;
+mod radio;
 
 use crate::{input, replay_time, source_collection};
 use l2_io::{LinkIo, ReplayLink};
@@ -42,6 +45,11 @@ impl Samples {
 struct Bin {
     frames: u64,
     signal: Samples,
+    noise: Samples,
+    rate: Samples,
+    measurements: BTreeMap<(&'static str, u16), u64>,
+    declarations: BTreeMap<&'static str, u64>,
+    advertisements: u64,
     utilization: Samples,
     // Only fixed report labels can be retained here
     counts: BTreeMap<&'static str, u64>,
@@ -52,14 +60,27 @@ impl Bin {
         *self.counts.entry(key).or_default() += 1;
     }
 
-    fn write(&self, out: &mut impl Write) -> io::Result<()> {
+    fn write(&self, previous: Option<&Self>, out: &mut impl Write) -> io::Result<()> {
         write!(out, " frames={}", self.frames)?;
-        self.signal.write("signal_dbm", out)?;
-        self.utilization.write("utilization_255", out)?;
-        for (label, count) in &self.counts {
+        self.write_samples(out)?;
+        write!(out, " advertisements={}", self.advertisements)?;
+        for ((label, value), count) in &self.measurements {
+            write!(out, " {label}_{value}={count}")?;
+        }
+        if let Some(before) = previous {
+            self.compare(before, out)?;
+        }
+        for (label, count) in self.counts.iter().chain(&self.declarations) {
             write!(out, " {label}={count}")?;
         }
         writeln!(out)
+    }
+
+    fn write_samples(&self, out: &mut impl Write) -> io::Result<()> {
+        self.signal.write("signal_dbm", out)?;
+        self.noise.write("noise_dbm", out)?;
+        self.rate.write("rate_500kbps", out)?;
+        self.utilization.write("utilization_255", out)
     }
 }
 
@@ -95,20 +116,22 @@ impl History {
     fn write(&self, window_ms: u64, out: &mut impl Write) -> io::Result<()> {
         writeln!(
             out,
-            "air-history window_ms={window_ms} origin=first_timestamp windows={} missing_timestamps={} timestamp_regressions={} overflow_frames={} counts=nonzero",
+            "air-history window_ms={window_ms} origin=first_timestamp windows={} missing_timestamps={} timestamp_regressions={} overflow_frames={} counts=nonzero comparison=advertisement_share declarations=observed",
             self.windows.len(),
             self.untimed.frames,
             self.regressions,
             self.overflow.frames
         )?;
+        let mut previous = None;
         for (start, bin) in &self.windows {
             write!(out, "start_ms={start}")?;
-            bin.write(out)?;
+            bin.write(previous, out)?;
+            previous = Some(bin);
         }
         for (label, bin) in [("untimed", &self.untimed), ("overflow", &self.overflow)] {
             if bin.frames > 0 {
                 write!(out, "{label}")?;
-                bin.write(out)?;
+                bin.write(None, out)?;
             }
         }
         Ok(())
