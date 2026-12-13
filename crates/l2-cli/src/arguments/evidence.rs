@@ -19,6 +19,9 @@ pub enum EvidenceCommand {
         /// Omit payloads and paths. Digests and byte counts remain visible
         #[arg(long)]
         metadata_only: bool,
+        /// Publish read-only files and directory on Linux. The owner can restore writes
+        #[arg(long)]
+        immutable: bool,
         /// Declare a dependency, e.g. report:1=capture:1 or aggregate:1=report:1
         #[arg(long = "link", value_name = "RESULT=SOURCE")]
         links: Vec<String>,

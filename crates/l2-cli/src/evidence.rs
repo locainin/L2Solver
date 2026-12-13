@@ -158,6 +158,7 @@ fn create(
     directory: &Path,
     inputs: &Inputs,
     metadata_only: bool,
+    immutable: bool,
     links: &[String],
     mut limit: u64,
 ) -> Result<()> {
@@ -192,39 +193,56 @@ fn create(
     };
     let bytes = manifest.encode()?;
     File::create_new(target.join("manifest.json"))?.write_all(&bytes)?;
-    publish(stage, directory)
+    publish(stage, directory, immutable)
 }
 
-fn publish(stage: tempfile::TempDir, directory: &Path) -> Result<()> {
+// Publish only complete bundles and never replace even an empty directory
+#[cfg(target_os = "linux")]
+fn publish(stage: tempfile::TempDir, directory: &Path, immutable: bool) -> Result<()> {
+    use rustix::fs::{CWD, RenameFlags, renameat_with};
+    use std::os::unix::fs::PermissionsExt;
     let target = stage.path();
-    // Publish only complete bundles and never replace even an empty directory
-    #[cfg(target_os = "linux")]
-    {
-        use rustix::fs::{CWD, RenameFlags, renameat_with};
-        renameat_with(CWD, target, CWD, directory, RenameFlags::NOREPLACE)?;
-        let _ = stage.keep();
-    }
-    #[cfg(not(target_os = "linux"))]
-    {
-        let mut builder = fs::DirBuilder::new();
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::DirBuilderExt;
-            builder.mode(0o700);
-        }
-        builder.create(directory)?;
-        // Hard links fail on collisions. Publish the completion marker last
+    if immutable {
         for entry in fs::read_dir(target)? {
-            let entry = entry?;
-            if entry.file_name() != "manifest.json" {
-                fs::hard_link(entry.path(), directory.join(entry.file_name()))?;
-            }
+            fs::set_permissions(entry?.path(), fs::Permissions::from_mode(0o400))?;
         }
-        fs::hard_link(
-            target.join("manifest.json"),
-            directory.join("manifest.json"),
-        )?;
+        fs::set_permissions(target, fs::Permissions::from_mode(0o500))?;
     }
+    if let Err(error) = renameat_with(CWD, target, CWD, directory, RenameFlags::NOREPLACE) {
+        // TempDir needs write access to remove its unpublished contents
+        if immutable {
+            fs::set_permissions(target, fs::Permissions::from_mode(0o700))?;
+        }
+        return Err(error.into());
+    }
+    let _ = stage.keep();
+    Ok(())
+}
+
+#[cfg(not(target_os = "linux"))]
+fn publish(stage: tempfile::TempDir, directory: &Path, immutable: bool) -> Result<()> {
+    let target = stage.path();
+    if immutable {
+        return Err("read-only publication requires Linux".into());
+    }
+    let mut builder = fs::DirBuilder::new();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::DirBuilderExt;
+        builder.mode(0o700);
+    }
+    builder.create(directory)?;
+    // Hard links fail on collisions. Publish the completion marker last
+    for entry in fs::read_dir(target)? {
+        let entry = entry?;
+        if entry.file_name() != "manifest.json" {
+            fs::hard_link(entry.path(), directory.join(entry.file_name()))?;
+        }
+    }
+    fs::hard_link(
+        target.join("manifest.json"),
+        directory.join("manifest.json"),
+    )?;
     Ok(())
 }
 
@@ -305,10 +323,18 @@ pub fn run(options: &EvidenceArgs, output: &mut impl Write) -> Result<()> {
             directory,
             inputs,
             metadata_only,
+            immutable,
             links,
             max_bytes,
         } => {
-            create(directory, inputs, *metadata_only, links, *max_bytes)?;
+            create(
+                directory,
+                inputs,
+                *metadata_only,
+                *immutable,
+                links,
+                *max_bytes,
+            )?;
             "created"
         }
         EvidenceCommand::Verify {
