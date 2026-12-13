@@ -34,25 +34,44 @@ nix::sockopt_impl!(
     bool
 );
 
+pub struct FrameScratch {
+    bytes: Vec<u8>,
+    ancillary: Vec<u8>,
+}
+
+impl FrameScratch {
+    pub fn new() -> io::Result<Self> {
+        Ok(Self {
+            bytes: crate::buffer::zeroed(l2_capture::MAX_FRAME_LENGTH)?,
+            ancillary: crate::buffer::zeroed(nix::sys::socket::cmsg_space::<[u8; 20]>())?,
+        })
+    }
+}
+
 pub fn read_frame(
     socket: &L2Socket,
     identity: LinuxInterfaceIdentity,
     max_bytes: usize,
+    scratch: &mut FrameScratch,
     charge: impl FnOnce(usize) -> io::Result<()>,
 ) -> io::Result<CapturedFrame> {
     let retained_limit = max_bytes.min(l2_capture::MAX_FRAME_LENGTH);
-    let mut bytes = crate::buffer::zeroed(retained_limit)?;
-    let mut iov = [IoSliceMut::new(&mut bytes)];
-    let mut ancillary = crate::buffer::zeroed(nix::sys::socket::cmsg_space::<[u8; 20]>())?;
+    let buffer = scratch
+        .bytes
+        .get_mut(..retained_limit)
+        .ok_or_else(|| io::Error::other("receive scratch buffer is undersized"))?;
+    scratch.ancillary.fill(0);
+    let mut iov = [IoSliceMut::new(buffer)];
     let message = recvmsg::<SockaddrStorage>(
         socket.as_raw_fd(),
         &mut iov,
-        Some(&mut ancillary),
+        Some(&mut scratch.ancillary),
         MsgFlags::MSG_DONTWAIT | MsgFlags::MSG_TRUNC,
     )
     .map_err(errno)?;
     // The socket consumed this record even if later metadata checks fail
-    charge(message.bytes.min(retained_limit))?;
+    let captured_len = message.bytes.min(retained_limit);
+    charge(captured_len)?;
     let original_len = u32::try_from(message.bytes).map_err(invalid_data)?;
     let address = message
         .address
@@ -69,11 +88,11 @@ pub fn read_frame(
     };
     let auxiliary = read_auxiliary(&message);
     let (direction, vlan) = qualify_auxiliary(direction, auxiliary);
-    bytes.truncate(
-        usize::try_from(original_len)
-            .unwrap_or(usize::MAX)
-            .min(max_bytes),
-    );
+    let captured = scratch
+        .bytes
+        .get(..captured_len)
+        .ok_or_else(|| io::Error::other("captured frame length exceeds scratch buffer"))?;
+    let bytes = crate::buffer::copy(captured)?;
     let mut metadata = CaptureMetadata::new(
         InterfaceId {
             section: 0,
