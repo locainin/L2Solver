@@ -10,7 +10,7 @@ use crate::{
     pcapng_blocks::{
         Block, ENHANCED_PACKET_BLOCK, INTERFACE_DESCRIPTION_BLOCK, INTERFACE_STATISTICS_BLOCK,
         PACKET_BLOCK, SECTION_HEADER_BLOCK, SECTION_HEADER_MIN_LENGTH, SIMPLE_PACKET_BLOCK,
-        parse_section_header, read_block,
+        parse_section_header, read_block_into,
     },
     pcapng_interfaces::parse_interface,
     pcapng_model::InterfaceDescription,
@@ -33,6 +33,7 @@ pub struct PcapNgReader<R: Read> {
     current_interfaces: Vec<InterfaceDescription>,
     interface_statistics: Vec<Statistics>,
     collection_summary: crate::CollectionSummary,
+    block_buffer: Vec<u8>,
     terminated: bool,
 }
 
@@ -64,15 +65,17 @@ impl<R: Read> PcapNgReader<R> {
             current_interfaces: Vec::new(),
             interface_statistics: Vec::new(),
             collection_summary: crate::CollectionSummary::default(),
+            block_buffer: Vec::new(),
             terminated: false,
         };
-        let Some((block, bytes)) = read_block(
+        let Some(block) = read_block_into(
             &mut capture.reader,
             &mut capture.input_bytes,
             None,
             limits.max_input_bytes(),
             None,
             None,
+            &mut capture.block_buffer,
         )?
         else {
             return Err(Error::UnexpectedEof {
@@ -85,7 +88,7 @@ impl<R: Read> PcapNgReader<R> {
             return Err(Error::SectionHeaderRequired);
         }
         capture.order = block.order;
-        capture.start_section(block, &bytes, false)?;
+        capture.start_section(block, false)?;
         Ok(capture)
     }
 
@@ -126,19 +129,20 @@ impl<R: Read> PcapNgReader<R> {
 
     fn read_next_packet(&mut self) -> Result<Option<CapturedFrame>, Error> {
         loop {
-            let Some((block, bytes)) = read_block(
+            let Some(block) = read_block_into(
                 &mut self.reader,
                 &mut self.input_bytes,
                 Some(self.order),
                 self.limits.max_input_bytes(),
                 Some((self.records_read, self.limits.max_records())),
                 self.section_remaining,
+                &mut self.block_buffer,
             )?
             else {
                 return Ok(None);
             };
             let block_length =
-                u64::try_from(bytes.len()).map_err(|_| Error::InvalidHeaderLayout)?;
+                u64::try_from(self.block_buffer.len()).map_err(|_| Error::InvalidHeaderLayout)?;
             let block_offset = self
                 .input_bytes
                 .checked_sub(block_length)
@@ -154,12 +158,12 @@ impl<R: Read> PcapNgReader<R> {
             match block.block_type {
                 SECTION_HEADER_BLOCK => {
                     self.order = block.order;
-                    self.start_section(block, &bytes, true)?;
+                    self.start_section(block, true)?;
                 }
-                INTERFACE_DESCRIPTION_BLOCK => self.add_interface(&bytes, block.order)?,
+                INTERFACE_DESCRIPTION_BLOCK => self.add_interface(block.order)?,
                 PACKET_BLOCK => {
                     let decoded = decode_packet_block(
-                        &bytes,
+                        &self.block_buffer,
                         block.order,
                         self.section,
                         &self.current_interfaces,
@@ -172,7 +176,7 @@ impl<R: Read> PcapNgReader<R> {
                 }
                 ENHANCED_PACKET_BLOCK => {
                     let packet = decode_enhanced_packet(
-                        &bytes,
+                        &self.block_buffer,
                         block.order,
                         self.section,
                         &self.current_interfaces,
@@ -190,10 +194,10 @@ impl<R: Read> PcapNgReader<R> {
                     self.records_read += 1;
                     return Ok(Some(packet.frame));
                 }
-                INTERFACE_STATISTICS_BLOCK => self.observe_statistics(&bytes, block.order)?,
+                INTERFACE_STATISTICS_BLOCK => self.observe_statistics(block.order)?,
                 SIMPLE_PACKET_BLOCK => {
                     let packet = decode_simple_packet(
-                        &bytes,
+                        &self.block_buffer,
                         block.order,
                         &self.current_interfaces,
                         block_offset,
@@ -208,12 +212,7 @@ impl<R: Read> PcapNgReader<R> {
         }
     }
 
-    fn start_section(
-        &mut self,
-        block: Block,
-        bytes: &[u8],
-        increment_section: bool,
-    ) -> Result<(), Error> {
+    fn start_section(&mut self, block: Block, increment_section: bool) -> Result<(), Error> {
         if increment_section {
             self.section =
                 self.section
@@ -223,7 +222,7 @@ impl<R: Read> PcapNgReader<R> {
                         limit: self.limits.max_input_bytes(),
                     })?;
         }
-        let (remaining, report) = parse_section_header(bytes, block.order)?;
+        let (remaining, report) = parse_section_header(&self.block_buffer, block.order)?;
         self.section_remaining = remaining;
         self.collection_summary.observe(report);
         self.current_interfaces.clear();
@@ -231,7 +230,7 @@ impl<R: Read> PcapNgReader<R> {
         Ok(())
     }
 
-    fn add_interface(&mut self, bytes: &[u8], order: ByteOrder) -> Result<(), Error> {
+    fn add_interface(&mut self, order: ByteOrder) -> Result<(), Error> {
         let current_index = u32::try_from(self.current_interfaces.len()).map_err(|_| {
             Error::InterfaceLimitExceeded {
                 limit: MAX_INTERFACES,
@@ -243,7 +242,7 @@ impl<R: Read> PcapNgReader<R> {
             });
         }
         let description = parse_interface(
-            bytes,
+            &self.block_buffer,
             order,
             InterfaceId {
                 section: self.section,
@@ -255,8 +254,8 @@ impl<R: Read> PcapNgReader<R> {
         Ok(())
     }
 
-    fn observe_statistics(&mut self, bytes: &[u8], order: ByteOrder) -> Result<(), Error> {
-        let (index, statistics) = pcapng_statistics::decode(bytes, order)?;
+    fn observe_statistics(&mut self, order: ByteOrder) -> Result<(), Error> {
+        let (index, statistics) = pcapng_statistics::decode(&self.block_buffer, order)?;
         let position = usize::try_from(index).map_err(|_| Error::UnknownInterface {
             section: self.section,
             index,
