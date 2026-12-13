@@ -1,330 +1,152 @@
+use crate::{TestResult, byte_mapping, bytes_node, node, range};
 use l2_workbench::evidence::{
-    ByteMapping, Case, CheckedByteMappingCursor, EvidenceError, MAX_BLOB_TOTAL_BYTES, MAX_NODES,
-    SourceRange, clip_byte_mappings,
+    ByteMapping, Case, CheckedByteMappingCursor, EvidenceError::InvalidSourceRange,
+    MAX_BLOB_TOTAL_BYTES, MAX_NODES, SourceRange, clip_byte_mappings as clip,
 };
-use serde_json::json;
-use std::error::Error;
+use serde_json::{Value, json};
+use std::ops::Range;
 
-fn mappings(case: &mut Case) -> Result<Vec<ByteMapping>, Box<dyn Error>> {
+fn mappings(case: &mut Case) -> TestResult<Vec<ByteMapping>> {
     let source = case.add_source("bytes.bin", "file", 4, &"1".repeat(64), None)?;
     Ok(vec![
-        ByteMapping {
-            offset: 0,
-            range: SourceRange {
-                source: source.clone(),
-                packet: None,
-                offset: 0,
-                length: 1,
-            },
-        },
-        ByteMapping {
-            offset: 1,
-            range: SourceRange {
-                source,
-                packet: None,
-                offset: 3,
-                length: 1,
-            },
-        },
+        byte_mapping(0, &source, None, 0, 1),
+        byte_mapping(1, &source, None, 3, 1),
     ])
 }
 
-fn mapping_shapes(mappings: &[ByteMapping]) -> Vec<(usize, SourceRange)> {
-    mappings
-        .iter()
-        .map(|mapping| (mapping.offset, mapping.range.clone()))
-        .collect()
+fn shapes(items: &[ByteMapping]) -> Vec<(usize, SourceRange)> {
+    items.iter().map(|m| (m.offset, m.range.clone())).collect()
+}
+
+fn assert_cursor_matches(
+    items: &[ByteMapping],
+    frames: impl IntoIterator<Item = Range<usize>>,
+) -> TestResult {
+    let mut cursor = CheckedByteMappingCursor::new(items)?.ok_or("expected monotonic cursor")?;
+    for frame in frames {
+        let actual = cursor
+            .clip_range(frame.clone())?
+            .ok_or("expected supported frame")?;
+        assert_eq!(shapes(&actual), shapes(&clip(items, frame)?));
+    }
+    Ok(())
 }
 
 #[test]
-fn clipping_maps_selected_slice() -> Result<(), Box<dyn Error>> {
+fn clipping_and_overflow_checks_behave_as_specified() -> TestResult {
     let mut case = Case::new();
-    let source_mappings = mappings(&mut case)?;
-
-    let clipped = clip_byte_mappings(&source_mappings, 1..2)?;
-
-    let [mapping] = clipped.as_slice() else {
+    let items = mappings(&mut case)?;
+    let clipped = clip(&items, 1..2)?;
+    let [single] = clipped.as_slice() else {
         return Err("expected one clipped mapping".into());
     };
-    assert_eq!(mapping.offset, 0);
-    assert_eq!(mapping.range.offset, 3);
-    assert_eq!(mapping.range.length, 1);
-    assert_eq!(mapping.range.packet, None);
-    Ok(())
-}
+    assert_eq!(
+        (
+            single.offset,
+            single.range.offset,
+            single.range.length,
+            single.range.packet
+        ),
+        (0, 3, 1, None)
+    );
 
-#[test]
-fn clipping_preserves_source_boundaries() -> Result<(), Box<dyn Error>> {
-    let mut case = Case::new();
-    let source_mappings = mappings(&mut case)?;
-
-    let clipped = clip_byte_mappings(&source_mappings, 0..2)?;
-
-    let [first, second] = clipped.as_slice() else {
-        return Err("expected both clipped source mappings".into());
+    let both = clip(&items, 0..2)?;
+    let [first, second] = both.as_slice() else {
+        return Err("expected both clipped mappings".into());
     };
-    assert_eq!(first.offset, 0);
-    assert_eq!(first.range.offset, 0);
-    assert_eq!(first.range.length, 1);
-    assert_eq!(second.offset, 1);
-    assert_eq!(second.range.offset, 3);
-    assert_eq!(second.range.length, 1);
-    Ok(())
-}
-
-#[test]
-fn outside_slice_remains_unmapped() -> Result<(), Box<dyn Error>> {
-    let mut case = Case::new();
-    let source_mappings = mappings(&mut case)?;
-
-    assert!(clip_byte_mappings(&source_mappings, 2..3)?.is_empty());
-    Ok(())
-}
-
-#[test]
-fn clipping_rejects_overflow() -> Result<(), Box<dyn Error>> {
-    let mut case = Case::new();
-    let source_mappings = mappings(&mut case)?;
+    assert_eq!(
+        (first.offset, first.range.offset, first.range.length),
+        (0, 0, 1)
+    );
+    assert_eq!(
+        (second.offset, second.range.offset, second.range.length),
+        (1, 3, 1)
+    );
+    assert!(clip(&items, 2..3)?.is_empty());
 
     assert!(matches!(
-        clip_byte_mappings(
-            &source_mappings,
-            std::ops::Range {
+        clip(
+            &items,
+            Range {
                 start: usize::MAX,
-                end: 1,
+                end: 1
             }
         ),
-        Err(EvidenceError::InvalidSourceRange)
+        Err(InvalidSourceRange)
     ));
-    let [first_mapping, ..] = source_mappings.as_slice() else {
-        return Err("test source mapping is missing".into());
-    };
-    let mut overflowing_output = first_mapping.clone();
-    overflowing_output.offset = usize::MAX;
-    assert!(matches!(
-        clip_byte_mappings(&[overflowing_output], 0..1),
-        Err(EvidenceError::InvalidSourceRange)
-    ));
-    let mut overflowing_source = first_mapping.clone();
-    overflowing_source.range.offset = u64::MAX;
-    overflowing_source.range.length = 1;
-    assert!(matches!(
-        clip_byte_mappings(&[overflowing_source], 0..1),
-        Err(EvidenceError::InvalidSourceRange)
-    ));
+    let source = case.add_source("other.bin", "file", 10, &"4".repeat(64), None)?;
+    for bad in [
+        byte_mapping(usize::MAX, &source, None, 0, 1),
+        byte_mapping(0, &source, None, u64::MAX, 1),
+    ] {
+        let slice = std::slice::from_ref(&bad);
+        assert!(matches!(
+            CheckedByteMappingCursor::new(slice),
+            Err(InvalidSourceRange)
+        ));
+        assert!(matches!(clip(slice, 0..1), Err(InvalidSourceRange)));
+    }
     Ok(())
 }
 
 #[test]
-fn cursor_matches_many_frames() -> Result<(), Box<dyn Error>> {
+fn cursor_matches_clipper_and_falls_back_on_unsorted_or_overlapping_inputs() -> TestResult {
     let mut case = Case::new();
     let source = case.add_source("bytes.bin", "file", 1_000, &"1".repeat(64), None)?;
-    let mut source_mappings = Vec::new();
-    for offset in (0..900).step_by(3) {
-        source_mappings.push(ByteMapping {
-            offset,
-            range: SourceRange {
-                source: source.clone(),
-                packet: Some(u64::try_from(offset / 3 + 1)?),
-                offset: u64::try_from(offset + 100)?,
-                length: 2,
-            },
-        });
-    }
-    let mut cursor = CheckedByteMappingCursor::new(&source_mappings)?
-        .ok_or("monotonic mapping offsets should create a cursor")?;
-    for frame_start in 0..300 {
-        let frame = frame_start * 3..frame_start * 3 + 3;
-        let actual = cursor
-            .clip_range(frame.clone())?
-            .ok_or("monotonic frame range should remain supported")?;
-        assert_eq!(
-            mapping_shapes(&actual),
-            mapping_shapes(&clip_byte_mappings(&source_mappings, frame)?),
-            "frame {frame_start} differs from the canonical clipper"
-        );
-    }
-    Ok(())
-}
+    let dense: Vec<_> = (0..900)
+        .step_by(3)
+        .map(|off| {
+            Ok::<_, std::num::TryFromIntError>(byte_mapping(
+                off,
+                &source,
+                Some(u64::try_from(off / 3 + 1)?),
+                u64::try_from(off + 100)?,
+                2,
+            ))
+        })
+        .collect::<Result<_, _>>()?;
+    assert_cursor_matches(&dense, (0..300).map(|s| s * 3..s * 3 + 3))?;
 
-#[test]
-fn cursor_handles_crossing_gaps() -> Result<(), Box<dyn Error>> {
-    let mut case = Case::new();
-    let source = case.add_source("bytes.bin", "file", 1_000, &"2".repeat(64), None)?;
-    let source_mappings = vec![
-        ByteMapping {
-            offset: 0,
-            range: SourceRange {
-                source: source.clone(),
-                packet: Some(1),
-                offset: 20,
-                length: 9,
-            },
-        },
-        ByteMapping {
-            offset: 12,
-            range: SourceRange {
-                source: source.clone(),
-                packet: Some(2),
-                offset: 80,
-                length: 3,
-            },
-        },
-        ByteMapping {
-            offset: 16,
-            range: SourceRange {
-                source,
-                packet: Some(3),
-                offset: 180,
-                length: 6,
-            },
-        },
+    let gapped = vec![
+        byte_mapping(0, &source, Some(1), 20, 9),
+        byte_mapping(12, &source, Some(2), 80, 3),
+        byte_mapping(16, &source, Some(3), 180, 6),
     ];
-    let mut cursor = CheckedByteMappingCursor::new(&source_mappings)?
-        .ok_or("monotonic mapping offsets should create a cursor")?;
+    assert_cursor_matches(
+        &gapped,
+        [0..4, 4..7, 7..10, 10..13, 13..16, 16..18, 18..20, 20..22],
+    )?;
 
-    for frame in [0..4, 4..7, 7..10, 10..13, 13..16, 16..18, 18..20, 20..22] {
-        let actual = cursor
-            .clip_range(frame.clone())?
-            .ok_or("monotonic frame range should remain supported")?;
-        assert_eq!(
-            mapping_shapes(&actual),
-            mapping_shapes(&clip_byte_mappings(&source_mappings, frame)?)
-        );
-    }
-    Ok(())
-}
-
-#[test]
-fn cursor_falls_back_unsorted() -> Result<(), Box<dyn Error>> {
-    let mut case = Case::new();
-    let source = case.add_source("bytes.bin", "file", 10, &"3".repeat(64), None)?;
-    let source_mappings = vec![
-        ByteMapping {
-            offset: 5,
-            range: SourceRange {
-                source: source.clone(),
-                packet: None,
-                offset: 5,
-                length: 2,
-            },
-        },
-        ByteMapping {
-            offset: 1,
-            range: SourceRange {
-                source,
-                packet: None,
-                offset: 1,
-                length: 2,
-            },
-        },
+    let unsorted = vec![
+        byte_mapping(5, &source, None, 5, 2),
+        byte_mapping(1, &source, None, 1, 2),
     ];
-
-    assert!(CheckedByteMappingCursor::new(&source_mappings)?.is_none());
-    let range = 0..8;
-    let clipped = clip_byte_mappings(&source_mappings, range)?;
+    assert!(CheckedByteMappingCursor::new(&unsorted)?.is_none());
     assert_eq!(
-        clipped
+        clip(&unsorted, 0..8)?
             .iter()
-            .map(|mapping| mapping.offset)
+            .map(|m| m.offset)
             .collect::<Vec<_>>(),
         [5, 1]
     );
-    Ok(())
-}
 
-#[test]
-fn cursor_falls_back_overlapping() -> Result<(), Box<dyn Error>> {
-    let mut case = Case::new();
-    let source = case.add_source("bytes.bin", "file", 10, &"4".repeat(64), None)?;
-    let source_id = source.clone();
-    let source_mappings = vec![
-        ByteMapping {
-            offset: 0,
-            range: SourceRange {
-                source: source.clone(),
-                packet: None,
-                offset: 0,
-                length: 8,
-            },
-        },
-        ByteMapping {
-            offset: 5,
-            range: SourceRange {
-                source,
-                packet: None,
-                offset: 20,
-                length: 3,
-            },
-        },
+    let overlapping = vec![
+        byte_mapping(0, &source, None, 0, 8),
+        byte_mapping(5, &source, None, 20, 3),
     ];
-
-    assert!(CheckedByteMappingCursor::new(&source_mappings)?.is_none());
-    let clipped = clip_byte_mappings(&source_mappings, 4..7)?;
+    assert!(CheckedByteMappingCursor::new(&overlapping)?.is_none());
     assert_eq!(
-        mapping_shapes(&clipped),
+        shapes(&clip(&overlapping, 4..7)?),
         vec![
-            (
-                0,
-                SourceRange {
-                    source: source_id.clone(),
-                    packet: None,
-                    offset: 4,
-                    length: 3,
-                },
-            ),
-            (
-                1,
-                SourceRange {
-                    source: source_id,
-                    packet: None,
-                    offset: 20,
-                    length: 2,
-                },
-            ),
+            (0, range(&source, None, 4, 3)),
+            (1, range(&source, None, 20, 2))
         ]
     );
     Ok(())
 }
 
 #[test]
-fn cursor_rejects_overflow() -> Result<(), Box<dyn Error>> {
-    let mut case = Case::new();
-    let source = case.add_source("bytes.bin", "file", 10, &"4".repeat(64), None)?;
-    let overflowing_output = ByteMapping {
-        offset: usize::MAX,
-        range: SourceRange {
-            source: source.clone(),
-            packet: None,
-            offset: 0,
-            length: 1,
-        },
-    };
-    let overflowing_source = ByteMapping {
-        offset: 0,
-        range: SourceRange {
-            source,
-            packet: None,
-            offset: u64::MAX,
-            length: 1,
-        },
-    };
-
-    for mapping in [overflowing_output, overflowing_source] {
-        assert!(matches!(
-            CheckedByteMappingCursor::new(std::slice::from_ref(&mapping)),
-            Err(EvidenceError::InvalidSourceRange)
-        ));
-        assert!(matches!(
-            clip_byte_mappings(std::slice::from_ref(&mapping), 0..1),
-            Err(EvidenceError::InvalidSourceRange)
-        ));
-    }
-    Ok(())
-}
-
-#[test]
-fn mapped_bytes_add_receipt() -> Result<(), Box<dyn Error>> {
+fn mapped_bytes_receipts_json_validation_and_quota_atomicity() -> TestResult {
     let mut case = Case::new();
     let mapping = mappings(&mut case)?;
     let id = case.add_mapped_bytes_node("recovered", b"AB", &mapping, json!({}))?;
@@ -332,87 +154,60 @@ fn mapped_bytes_add_receipt() -> Result<(), Box<dyn Error>> {
     assert_eq!(
         case.edges()
             .first()
-            .map(|edge| (edge.from, edge.to, edge.relation.as_str())),
+            .map(|e| (e.from, e.to, e.relation.as_str())),
         Some((id, id + 1, "mapped_by"))
     );
     let receipt = case
         .blobs()
         .iter()
-        .find(|blob| Some(&blob.id) == case.nodes().get(1).and_then(|node| node.blob.as_ref()))
+        .find(|b| Some(&b.id) == case.nodes().get(1).and_then(|n| n.blob.as_ref()))
         .ok_or("missing receipt")?;
     assert_eq!(
-        serde_json::from_slice::<serde_json::Value>(&receipt.bytes)?,
+        serde_json::from_slice::<Value>(&receipt.bytes)?,
         serde_json::to_value(&mapping)?
     );
     case.validate()?;
-    Ok(())
-}
 
-#[test]
-fn byte_mapping_deserialization_rejects_unknown_and_malformed_fields() -> Result<(), Box<dyn Error>>
-{
-    let mapping = ByteMapping {
-        offset: 4,
-        range: SourceRange {
-            source: format!("sha256:{}", "a".repeat(64)),
-            packet: Some(3),
-            offset: 100,
-            length: 2,
-        },
-    };
-    let encoded = serde_json::to_vec(&mapping)?;
+    let sample = byte_mapping(4, &format!("sha256:{}", "a".repeat(64)), Some(3), 100, 2);
+    let encoded = serde_json::to_vec(&sample)?;
     let decoded: ByteMapping = serde_json::from_slice(&encoded)?;
-    assert_eq!(decoded.offset, 4);
-    assert_eq!(decoded.range, mapping.range);
+    assert_eq!((decoded.offset, decoded.range), (4, sample.range));
+    for (field, value) in [("unexpected", json!(true)), ("offset", json!("4"))] {
+        let mut doc: Value = serde_json::from_slice(&encoded)?;
+        doc.as_object_mut()
+            .ok_or("expected object")?
+            .insert(field.to_owned(), value);
+        assert!(serde_json::from_value::<ByteMapping>(doc).is_err());
+    }
 
-    let mut unknown_field: serde_json::Value = serde_json::from_slice(&encoded)?;
-    unknown_field
-        .as_object_mut()
-        .ok_or("mapping did not serialize as an object")?
-        .insert("unexpected".to_owned(), json!(true));
-    assert!(serde_json::from_value::<ByteMapping>(unknown_field).is_err());
-
-    let mut malformed_field: serde_json::Value = serde_json::from_slice(&encoded)?;
-    malformed_field
-        .as_object_mut()
-        .ok_or("mapping did not serialize as an object")?
-        .insert("offset".to_owned(), json!("4"));
-    assert!(serde_json::from_value::<ByteMapping>(malformed_field).is_err());
-    Ok(())
-}
-
-#[test]
-fn receipt_failure_is_atomic() -> Result<(), Box<dyn Error>> {
-    let mut case = Case::with_blob_limit(MAX_BLOB_TOTAL_BYTES)?;
-    let mapping = mappings(&mut case)?;
-    case.add_bytes_node(
+    let mut blob_case = Case::with_blob_limit(MAX_BLOB_TOTAL_BYTES)?;
+    let mapping = mappings(&mut blob_case)?;
+    bytes_node(
+        &mut blob_case,
         "retained",
         &vec![0; MAX_BLOB_TOTAL_BYTES - 2],
-        Vec::new(),
         json!({}),
     )?;
-    let before = case.try_clone()?;
+    let before = blob_case.try_clone()?;
     assert!(
-        case.add_mapped_bytes_node("recovered", b"AB", &mapping, json!({}))
+        blob_case
+            .add_mapped_bytes_node("recovered", b"AB", &mapping, json!({}))
             .is_err()
     );
-    assert_eq!(case, before);
-    case.validate()?;
-    Ok(())
-}
+    assert_eq!(blob_case, before);
+    blob_case.validate()?;
 
-#[test]
-fn node_failure_is_atomic() -> Result<(), Box<dyn Error>> {
-    let mut case = Case::new();
-    let mapping = mappings(&mut case)?;
+    let mut node_case = Case::new();
+    let mapping = mappings(&mut node_case)?;
     for _ in 0..MAX_NODES - 1 {
-        case.add_node("retained", None, Vec::new(), json!({}))?;
+        node(&mut node_case, "retained", json!({}))?;
     }
-    let before = case.try_clone()?;
+    let before = node_case.try_clone()?;
     assert!(
-        case.add_mapped_bytes_node("recovered", b"AB", &mapping, json!({}))
+        node_case
+            .add_mapped_bytes_node("recovered", b"AB", &mapping, json!({}))
             .is_err()
     );
-    assert_eq!(case, before);
+    assert_eq!(node_case, before);
     Ok(())
 }

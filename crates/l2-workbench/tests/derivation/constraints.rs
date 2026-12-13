@@ -1,74 +1,89 @@
+use super::support::{
+    TestResult, ZERO_AES_GCM_CT_TAG, constrained, constraint_status, run_constraint, step_status,
+};
 use l2_workbench::{
     derivation::{
         ChecksumByteOrder, Constraint, ConstraintFailure, ConstraintStatus, DerivationStatus,
-        MAX_INPUT_BYTES, Operation, Recipe, StepStatus, run,
+        MAX_INPUT_BYTES, Operation, StepStatus, run,
     },
     hypothesis::{self, CandidateStatus, Family, SearchPlan},
 };
-use std::error::Error;
+
+fn zero_aes_gcm_constraint() -> Constraint {
+    Constraint::AesGcm {
+        key: vec![0; 16].into(),
+        nonce: vec![0; 12].into(),
+        associated_data: Vec::new().into(),
+    }
+}
 
 #[test]
-fn explicit_constraints_only_declared_predicates() -> Result<(), Box<dyn Error>> {
-    let recipe = Recipe {
-        steps: vec![Operation::HexDecode {}],
-        constraints: vec![
+fn explicit_constraints_predicates_and_json() -> TestResult {
+    let rec = constrained(
+        vec![Operation::HexDecode {}],
+        vec![
             Constraint::Length { bytes: 4 },
             Constraint::Prefix {
                 bytes: b"pass".to_vec(),
             },
             Constraint::Sha256 {
-                expected_hex: "0000000000000000000000000000000000000000000000000000000000000000"
-                    .to_owned(),
+                expected_hex: "0".repeat(64),
             },
             Constraint::Utf8 {},
             Constraint::Json {},
         ],
-    };
-    let report = run(b"70617373", &recipe)?;
-
+    );
+    let report = run(b"70617373", &rec)?;
     assert_eq!(report.status, DerivationStatus::Completed);
+    let satisfied: Vec<bool> = report
+        .constraints
+        .iter()
+        .map(|item| matches!(item.status, ConstraintStatus::Satisfied))
+        .collect();
+    assert_eq!(satisfied, [true, true, false, true, false]);
     assert!(matches!(
-        report.constraints.first().map(|item| &item.status),
-        Some(ConstraintStatus::Satisfied)
-    ));
-    assert!(matches!(
-        report.constraints.get(1).map(|item| &item.status),
-        Some(ConstraintStatus::Satisfied)
-    ));
-    assert!(matches!(
-        report.constraints.get(2).map(|item| &item.status),
+        constraint_status(&report, 2),
         Some(ConstraintStatus::Violated { .. })
     ));
     assert!(matches!(
-        report.constraints.get(3).map(|item| &item.status),
-        Some(ConstraintStatus::Satisfied)
-    ));
-    assert!(matches!(
-        report.constraints.get(4).map(|item| &item.status),
+        constraint_status(&report, 4),
         Some(ConstraintStatus::Violated { .. })
     ));
+
+    let json_report = run(
+        b"7b226f6b223a747275657d",
+        &constrained(vec![Operation::HexDecode {}], vec![Constraint::Json {}]),
+    )?;
+    assert!(matches!(
+        constraint_status(&json_report, 0),
+        Some(ConstraintStatus::Satisfied)
+    ));
+
+    let mismatched = run(
+        b"bytes",
+        &constrained(
+            Vec::new(),
+            vec![
+                Constraint::Length { bytes: 3 },
+                Constraint::Prefix {
+                    bytes: b"other".to_vec(),
+                },
+            ],
+        ),
+    )?;
+    assert!(
+        mismatched
+            .constraints
+            .iter()
+            .all(|item| matches!(item.status, ConstraintStatus::Violated { .. }))
+    );
     Ok(())
 }
 
 #[test]
-fn json_constraint_without_assigning_meaning() -> Result<(), Box<dyn Error>> {
-    let recipe = Recipe {
-        steps: vec![Operation::HexDecode {}],
-        constraints: vec![Constraint::Json {}],
-    };
-    let report = run(b"7b226f6b223a747275657d", &recipe)?;
-
-    assert!(matches!(
-        report.constraints.first().map(|item| &item.status),
-        Some(ConstraintStatus::Satisfied)
-    ));
-    Ok(())
-}
-
-#[test]
-fn failed_transform_constraints_not_evaluated() -> Result<(), Box<dyn Error>> {
-    let recipe = Recipe {
-        steps: vec![
+fn failed_transform_constraints_not_evaluated() -> TestResult {
+    let rec = constrained(
+        vec![
             Operation::Slice {
                 start: 0,
                 length: Some(3),
@@ -76,106 +91,64 @@ fn failed_transform_constraints_not_evaluated() -> Result<(), Box<dyn Error>> {
             Operation::HexDecode {},
             Operation::Reverse {},
         ],
-        constraints: vec![Constraint::Length { bytes: 2 }],
-    };
-    let report = run(b"abcde", &recipe)?;
-
+        vec![Constraint::Length { bytes: 2 }],
+    );
+    let report = run(b"abcde", &rec)?;
     assert_eq!(report.status, DerivationStatus::Failed { step_index: 1 });
     assert_eq!(report.output, b"abc");
+    assert!(matches!(step_status(&report, 0), Some(StepStatus::Applied)));
     assert!(matches!(
-        report.steps.first().map(|step| &step.status),
-        Some(StepStatus::Applied)
-    ));
-    assert!(matches!(
-        report.steps.get(2).map(|step| &step.status),
+        step_status(&report, 2),
         Some(StepStatus::Skipped { after_step: 1 })
     ));
-
     assert!(matches!(
-        report.constraints.first().map(|item| &item.status),
+        constraint_status(&report, 0),
         Some(ConstraintStatus::NotEvaluated { after_step: 1 })
     ));
     Ok(())
 }
 
 #[test]
-fn mismatched_explicit_constraints_remain_visible() -> Result<(), Box<dyn Error>> {
-    let recipe = Recipe {
-        steps: Vec::new(),
-        constraints: vec![
-            Constraint::Length { bytes: 3 },
-            Constraint::Prefix {
-                bytes: b"other".to_vec(),
-            },
-        ],
-    };
-    let report = run(b"bytes", &recipe)?;
-
-    assert!(matches!(
-        report.constraints.first().map(|item| &item.status),
-        Some(ConstraintStatus::Violated { .. })
-    ));
-    assert!(matches!(
-        report.constraints.get(1).map(|item| &item.status),
-        Some(ConstraintStatus::Violated { .. })
-    ));
-    Ok(())
-}
-
-#[test]
-fn prefix_limit_includes_exact_boundary() -> Result<(), Box<dyn Error>> {
+fn prefix_limit_and_sha256_expectations() -> TestResult {
     let boundary = vec![b'a'; MAX_INPUT_BYTES];
-    let accepted = run(
+    let accepted = run_constraint(
         &boundary,
-        &Recipe {
-            steps: Vec::new(),
-            constraints: vec![Constraint::Prefix {
-                bytes: boundary.clone(),
-            }],
+        Constraint::Prefix {
+            bytes: boundary.clone(),
         },
     )?;
     assert!(matches!(
-        accepted.constraints.first().map(|item| &item.status),
+        constraint_status(&accepted, 0),
         Some(ConstraintStatus::Satisfied)
     ));
 
-    let oversized = vec![b'a'; MAX_INPUT_BYTES + 1];
-    let rejected = run(
+    let rejected = run_constraint(
         b"a",
-        &Recipe {
-            steps: Vec::new(),
-            constraints: vec![Constraint::Prefix { bytes: oversized }],
+        Constraint::Prefix {
+            bytes: vec![b'a'; MAX_INPUT_BYTES + 1],
         },
     )?;
     assert!(matches!(
-        rejected.constraints.first().map(|item| &item.status),
+        constraint_status(&rejected, 0),
         Some(ConstraintStatus::Invalid {
             reason: ConstraintFailure::PrefixTooLong { .. }
         })
     ));
-    Ok(())
-}
 
-#[test]
-fn sha256_expectations_64_hexadecimal_bytes() -> Result<(), Box<dyn Error>> {
-    let recipe = Recipe {
-        steps: Vec::new(),
-        constraints: vec![
-            Constraint::Sha256 {
-                expected_hex: "0".repeat(63),
-            },
-            Constraint::Sha256 {
-                expected_hex: "g".repeat(64),
-            },
-        ],
-    };
-    let report = run(b"bytes", &recipe)?;
-
-    assert_eq!(report.constraints.len(), 2);
-    for (result, expected) in report.constraints.iter().zip(&recipe.constraints) {
+    let sha_constraints = vec![
+        Constraint::Sha256 {
+            expected_hex: "0".repeat(63),
+        },
+        Constraint::Sha256 {
+            expected_hex: "g".repeat(64),
+        },
+    ];
+    let sha_report = run(b"bytes", &constrained(Vec::new(), sha_constraints.clone()))?;
+    assert_eq!(sha_report.constraints.len(), 2);
+    for (result, expected) in sha_report.constraints.iter().zip(&sha_constraints) {
         assert_eq!(&result.constraint, expected);
         assert!(matches!(
-            &result.status,
+            result.status,
             ConstraintStatus::Invalid {
                 reason: ConstraintFailure::InvalidSha256Expectation
             }
@@ -185,7 +158,7 @@ fn sha256_expectations_64_hexadecimal_bytes() -> Result<(), Box<dyn Error>> {
 }
 
 #[test]
-fn crc32_constraint_disjoint_range_field() -> Result<(), Box<dyn Error>> {
+fn crc32_constraint_disjoint_range_field() -> TestResult {
     let mut bytes = b"123456789\xcb\xf4\x39\x26".to_vec();
     let constraint = Constraint::Crc32 {
         data_offset: 0,
@@ -193,30 +166,18 @@ fn crc32_constraint_disjoint_range_field() -> Result<(), Box<dyn Error>> {
         checksum_offset: 9,
         byte_order: ChecksumByteOrder::BigEndian,
     };
-    let valid = run(
-        &bytes,
-        &Recipe {
-            steps: Vec::new(),
-            constraints: vec![constraint.clone()],
-        },
-    )?;
+    let valid = run_constraint(&bytes, constraint.clone())?;
     assert!(matches!(
-        valid.constraints.first().map(|item| &item.status),
+        constraint_status(&valid, 0),
         Some(ConstraintStatus::Satisfied)
     ));
 
     if let Some(first_byte) = bytes.first_mut() {
         *first_byte = b'X';
     }
-    let mismatch = run(
-        &bytes,
-        &Recipe {
-            steps: Vec::new(),
-            constraints: vec![constraint],
-        },
-    )?;
+    let mismatch = run_constraint(&bytes, constraint)?;
     assert!(matches!(
-        mismatch.constraints.first().map(|item| &item.status),
+        constraint_status(&mismatch, 0),
         Some(ConstraintStatus::Violated {
             reason: ConstraintFailure::ChecksumMismatch {
                 expected: 0xcbf4_3926,
@@ -225,20 +186,17 @@ fn crc32_constraint_disjoint_range_field() -> Result<(), Box<dyn Error>> {
         }) if *actual != 0xcbf4_3926
     ));
 
-    let overlapping = run(
+    let overlapping = run_constraint(
         b"abcd",
-        &Recipe {
-            steps: Vec::new(),
-            constraints: vec![Constraint::Crc32 {
-                data_offset: 0,
-                data_length: 4,
-                checksum_offset: 2,
-                byte_order: ChecksumByteOrder::BigEndian,
-            }],
+        Constraint::Crc32 {
+            data_offset: 0,
+            data_length: 4,
+            checksum_offset: 2,
+            byte_order: ChecksumByteOrder::BigEndian,
         },
     )?;
     assert!(matches!(
-        overlapping.constraints.first().map(|item| &item.status),
+        constraint_status(&overlapping, 0),
         Some(ConstraintStatus::Invalid {
             reason: ConstraintFailure::InvalidChecksumParameters
         })
@@ -246,122 +204,59 @@ fn crc32_constraint_disjoint_range_field() -> Result<(), Box<dyn Error>> {
     Ok(())
 }
 
-fn aes_gcm_fixture() -> ([u8; 32], Constraint) {
-    (
-        [
-            0x03, 0x88, 0xda, 0xce, 0x60, 0xb6, 0xa3, 0x92, 0xf3, 0x28, 0xc2, 0xb9, 0x71, 0xb2,
-            0xfe, 0x78, 0xab, 0x6e, 0x47, 0xd4, 0x2c, 0xec, 0x13, 0xbd, 0xf5, 0x3a, 0x67, 0xb2,
-            0x12, 0x57, 0xbd, 0xdf,
-        ],
-        Constraint::AesGcm {
-            key: vec![0; 16].into(),
-            nonce: vec![0; 12].into(),
-            associated_data: Vec::new().into(),
-        },
-    )
-}
-
 #[test]
-fn aes_gcm_valid_authentication_tag() -> Result<(), Box<dyn Error>> {
-    let (ciphertext_and_tag, constraint) = aes_gcm_fixture();
-    let valid = run(
-        &ciphertext_and_tag,
-        &Recipe {
-            steps: Vec::new(),
-            constraints: vec![constraint.clone()],
-        },
-    )?;
-    assert!(matches!(
-        valid.constraints.first().map(|item| &item.status),
-        Some(ConstraintStatus::Satisfied)
-    ));
-
-    let mut invalid_tag = ciphertext_and_tag;
+fn aes_gcm_constraint_and_search_qualification() -> TestResult {
+    let constraint = zero_aes_gcm_constraint();
+    let mut invalid_tag = ZERO_AES_GCM_CT_TAG;
     if let Some(tag_byte) = invalid_tag.last_mut() {
         *tag_byte ^= 1;
     }
-    let rejected = run(
-        &invalid_tag,
-        &Recipe {
-            steps: Vec::new(),
-            constraints: vec![constraint],
-        },
-    )?;
+
+    let valid = run_constraint(&ZERO_AES_GCM_CT_TAG, constraint.clone())?;
     assert!(matches!(
-        rejected.constraints.first().map(|item| &item.status),
+        constraint_status(&valid, 0),
+        Some(ConstraintStatus::Satisfied)
+    ));
+    let rejected = run_constraint(&invalid_tag, constraint.clone())?;
+    assert!(matches!(
+        constraint_status(&rejected, 0),
         Some(ConstraintStatus::Violated {
             reason: ConstraintFailure::AuthenticatedDecryptionFailed
         })
     ));
-
-    let invalid_parameters = run(
-        &ciphertext_and_tag,
-        &Recipe {
-            steps: Vec::new(),
-            constraints: vec![Constraint::AesGcm {
-                key: vec![0; 24].into(),
-                nonce: vec![0; 12].into(),
-                associated_data: Vec::new().into(),
-            }],
+    let invalid_params = run_constraint(
+        &ZERO_AES_GCM_CT_TAG,
+        Constraint::AesGcm {
+            key: vec![0; 24].into(),
+            nonce: vec![0; 12].into(),
+            associated_data: Vec::new().into(),
         },
     )?;
     assert!(matches!(
-        invalid_parameters
-            .constraints
-            .first()
-            .map(|item| &item.status),
+        constraint_status(&invalid_params, 0),
         Some(ConstraintStatus::Invalid {
             reason: ConstraintFailure::InvalidAesGcmParameters
         })
     ));
-    Ok(())
-}
 
-#[test]
-fn search_qualifies_gcm_constraint_results() -> Result<(), Box<dyn Error>> {
-    let (ciphertext_and_tag, constraint) = aes_gcm_fixture();
-    let valid_search =
-        hypothesis::search(&ciphertext_and_tag, &aead_search_plan(constraint.clone()))?;
-    assert_eq!(
-        valid_search
-            .candidates
-            .first()
-            .map(|candidate| candidate.status),
-        Some(CandidateStatus::ConstraintsSatisfied)
-    );
-    assert!(
-        valid_search
-            .limitations
-            .iter()
-            .any(|limitation| { limitation.contains("supplied key, nonce, and associated data") })
-    );
-
-    let mut invalid_tag = ciphertext_and_tag;
-    if let Some(tag_byte) = invalid_tag.last_mut() {
-        *tag_byte ^= 1;
+    for (input, expected) in [
+        (&ZERO_AES_GCM_CT_TAG, CandidateStatus::ConstraintsSatisfied),
+        (&invalid_tag, CandidateStatus::ConstraintFailed),
+    ] {
+        let plan = SearchPlan {
+            families: vec![Family::Reverse],
+            constraints: vec![constraint.clone()],
+            max_depth: 1,
+            max_candidates: 2,
+        };
+        let search = hypothesis::search(input, &plan)?;
+        assert_eq!(search.candidates.first().map(|c| c.status), Some(expected));
+        assert!(
+            search
+                .limitations
+                .iter()
+                .any(|lim| lim.contains("supplied key, nonce, and associated data"))
+        );
     }
-    let invalid_search = hypothesis::search(&invalid_tag, &aead_search_plan(constraint))?;
-    assert_eq!(
-        invalid_search
-            .candidates
-            .first()
-            .map(|candidate| candidate.status),
-        Some(CandidateStatus::ConstraintFailed)
-    );
-    assert!(
-        invalid_search
-            .limitations
-            .iter()
-            .any(|limitation| { limitation.contains("supplied key, nonce, and associated data") })
-    );
     Ok(())
-}
-
-fn aead_search_plan(constraint: Constraint) -> SearchPlan {
-    SearchPlan {
-        families: vec![Family::Reverse],
-        constraints: vec![constraint],
-        max_depth: 1,
-        max_candidates: 2,
-    }
 }

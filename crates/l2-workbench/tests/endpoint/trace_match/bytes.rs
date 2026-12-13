@@ -1,28 +1,14 @@
 use super::ByteMatcher;
 
 #[test]
-fn single_byte_absent() {
+fn single_byte_summary_counts_and_first_offset() {
     let matcher = ByteMatcher::new(b"X");
-    let summary = matcher.summary(b"abcdef");
-
-    assert_eq!(summary.count, 0);
-    assert_eq!(summary.first, 0);
-}
-
-#[test]
-fn single_byte_unique_offset() {
-    let matcher = ByteMatcher::new(b"X");
-    let summary = matcher.summary(b"aaXaaa");
-
-    assert_eq!(summary.count, 1);
-    assert_eq!(summary.first, 2);
-}
-
-#[test]
-fn single_byte_repeated_offset() {
-    let matcher = ByteMatcher::new(b"X");
-    let summary = matcher.summary(b"aaXaaaXaX");
-
-    assert_eq!(summary.count, 3);
-    assert_eq!(summary.first, 2);
+    for (haystack, count, first) in [
+        (b"abcdef".as_slice(), 0, 0),
+        (b"aaXaaa", 1, 2),
+        (b"aaXaaaXaX", 3, 2),
+    ] {
+        let summary = matcher.summary(haystack);
+        assert_eq!((summary.count, summary.first), (count, first));
+    }
 }

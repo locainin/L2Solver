@@ -1,473 +1,369 @@
 use std::error::Error;
 
 use l2_workbench::artifact::{
-    AnalysisFormat, AnalysisStatus, AnalyzerLimits, ArtifactAnalysisOptions, ArtifactOrigin,
-    ArtifactValidationFormat, ArtifactValidationState, ArtifactValidator, RecoveryMode,
+    AnalysisFormat, AnalysisOmission, AnalysisStatus, AnalyzerError, AnalyzerLimits,
+    ArtifactAnalysis, ArtifactAnalysisOptions, ArtifactOrigin, ArtifactValidationFormat,
+    ArtifactValidationOutcome, ArtifactValidationState, ArtifactValidator, FileRange, RecoveryMode,
     analyze_artifacts, analyze_artifacts_with_source_sha256,
-    zip::{ZipArtifactLimits, inspect_zip_with_limits},
+    zip::{ZipArtifactLimits, ZipArtifactOmissionReason, inspect_zip_with_limits},
+};
+use l2_workbench::derivation::Operation;
+use l2_workbench::recovery::{proposals::TransformAssessmentResult, regions::RegionCueOrigin};
+
+use super::{
+    image_support::structural_png,
+    zip_support::{self, FixtureEntry, build_zip},
 };
 
-use super::{image_support::structural_png, zip_support};
+type TestResult = Result<(), Box<dyn Error>>;
+
+fn analyze(bytes: &[u8]) -> Result<ArtifactAnalysis, Box<dyn Error>> {
+    Ok(analyze_artifacts(
+        bytes,
+        ArtifactAnalysisOptions::default(),
+    )?)
+}
+
+fn find_bytes<'a>(
+    report: &'a ArtifactAnalysis,
+    bytes: &[u8],
+) -> Result<&'a l2_workbench::artifact::AnalyzedArtifact, Box<dyn Error>> {
+    report
+        .artifacts
+        .iter()
+        .find(|artifact| artifact.bytes == bytes)
+        .ok_or_else(|| "expected artifact is missing".into())
+}
 
 #[test]
-fn oversized_zip_directory_produces_a_typed_discovery_omission() -> Result<(), Box<dyn Error>> {
-    let source = zip_support::entry_count_limited_zip();
-    let report = analyze_artifacts(&source, ArtifactAnalysisOptions::default())?;
+fn oversized_zip_directory_produces_a_typed_discovery_omission() -> TestResult {
+    let report = analyze(&zip_support::entry_count_limited_zip())?;
     assert!(
         report
             .artifacts
             .iter()
-            .all(|artifact| artifact.validation.state != ArtifactValidationState::Validated)
+            .all(|a| a.validation.state != ArtifactValidationState::Validated)
     );
-    assert!(report.omissions.iter().any(|omission| matches!(omission,
-        l2_workbench::artifact::AnalysisOmission::EmbeddedDiscovery { zip_entry_count_limited, .. }
-            if *zip_entry_count_limited > 0)));
-    Ok(())
-}
-
-#[test]
-fn standalone_png_keeps_the_same_structural_boundary_as_capture_bytes() -> Result<(), Box<dyn Error>>
-{
-    let png = structural_png(&[])?;
-    let standalone = ArtifactValidator::default().validate(&png);
-    let report = analyze_artifacts(&png, ArtifactAnalysisOptions::default())?;
-    let artifact = report
-        .artifacts
-        .first()
-        .ok_or("source artifact is missing")?;
-
-    assert!(matches!(
-        standalone,
-        l2_workbench::artifact::ArtifactValidationOutcome::Validated {
-            format: ArtifactValidationFormat::Png,
-            range,
-            ..
-        } if range.length == png.len()
-    ));
-    assert_eq!(
-        artifact.validation.state,
-        ArtifactValidationState::Validated
-    );
-    assert_eq!(artifact.validation.format, Some(AnalysisFormat::Png));
-    assert_eq!(
-        artifact.validation.range,
-        Some(l2_workbench::artifact::FileRange {
-            offset: 0,
-            length: png.len(),
-        })
-    );
-    assert_eq!(artifact.validation.structure_count, 2);
-    assert_eq!(artifact.bytes, png);
-    Ok(())
-}
-
-#[test]
-fn standalone_zip_uses_the_existing_zip_parser_and_retains_its_member() -> Result<(), Box<dyn Error>>
-{
-    let content = b"member payload";
-    let archive =
-        zip_support::build_zip(&[zip_support::FixtureEntry::stored(b"member.bin", content)])?;
-    let structural = inspect_zip_with_limits(&archive, ZipArtifactLimits::default())?;
-    let report = analyze_artifacts(&archive, ArtifactAnalysisOptions::default())?;
-    assert_eq!(report.zip_expanded_work_bytes, content.len());
-    let source = report
-        .artifacts
-        .first()
-        .ok_or("source archive artifact is missing")?;
-
-    assert_eq!(source.validation.format, Some(AnalysisFormat::Zip));
-    assert_eq!(source.validation.structure_count, structural.entry_count);
-    assert_eq!(
-        source.validation.range,
-        Some(l2_workbench::artifact::FileRange {
-            offset: 0,
-            length: archive.len(),
-        })
-    );
-    assert!(report.artifacts.iter().any(|artifact| {
-        artifact.bytes == content
-            && artifact.origins.iter().any(|origin| {
-                matches!(origin, ArtifactOrigin::ArchiveMember { entry_index: 0, .. })
-            })
-    }));
-    Ok(())
-}
-
-#[test]
-fn encoded_input_can_yield_a_valid_object_inside_unrelated_bytes() -> Result<(), Box<dyn Error>> {
-    let png = structural_png(&[])?;
-    let decoded = [b"unrelated prefix".as_slice(), &png, b"unrelated suffix"].concat();
-    let encoded = base64::Engine::encode(&base64::engine::general_purpose::STANDARD, &decoded);
-    let report = analyze_artifacts(encoded.as_bytes(), ArtifactAnalysisOptions::default())?;
-
-    let transformed = report
-        .artifacts
-        .iter()
-        .position(|artifact| artifact.bytes == decoded)
-        .ok_or("decoded bytes were not retained")?;
-    let carved = report
-        .artifacts
-        .iter()
-        .find(|artifact| artifact.bytes == png)
-        .ok_or("interior PNG was not carved")?;
-    assert!(
-        report
-            .artifacts
-            .get(transformed)
-            .ok_or("decoded artifact disappeared")?
-            .origins
-            .iter()
-            .any(|origin| matches!(origin, ArtifactOrigin::Transformation { .. }))
-    );
-    assert!(carved.origins.iter().any(|origin| matches!(
-        origin,
-        ArtifactOrigin::EmbeddedObject { range, .. } if range.length == png.len()
+    assert!(report.omissions.iter().any(|o| matches!(
+        o,
+        AnalysisOmission::EmbeddedDiscovery { zip_entry_count_limited, .. } if *zip_entry_count_limited > 0
     )));
     Ok(())
 }
 
 #[test]
-fn embedded_png_and_zip_keep_parent_origins_without_self_ranges() -> Result<(), Box<dyn Error>> {
+fn standalone_png_and_zip_match_parser_boundaries_and_determinism() -> TestResult {
     let png = structural_png(&[])?;
-    let zip = zip_support::build_zip(&[zip_support::FixtureEntry::stored(
-        b"member.bin",
-        b"member payload",
-    )])?;
+    assert!(matches!(
+        ArtifactValidator::default().validate(&png),
+        ArtifactValidationOutcome::Validated { format: ArtifactValidationFormat::Png, range, .. }
+            if range.length == png.len()
+    ));
+    let report = analyze(&png)?;
+    assert_eq!(report, analyze(&png)?);
+    let art = report.artifacts.first().ok_or("source artifact missing")?;
+    assert_eq!(
+        (
+            art.validation.state,
+            art.validation.format,
+            art.validation.range,
+            art.validation.structure_count,
+        ),
+        (
+            ArtifactValidationState::Validated,
+            Some(AnalysisFormat::Png),
+            Some(FileRange {
+                offset: 0,
+                length: png.len()
+            }),
+            2,
+        )
+    );
+    assert_eq!(art.bytes, png);
 
-    for bytes in [png, zip] {
-        let mut input = b"prefix".to_vec();
-        let offset = input.len();
-        input.extend_from_slice(&bytes);
-        input.extend_from_slice(b"suffix");
-        let report = analyze_artifacts(&input, ArtifactAnalysisOptions::default())?;
-        let artifact = report
-            .artifacts
+    let content = b"member payload";
+    let archive = build_zip(&[FixtureEntry::stored(b"member.bin", content)])?;
+    let structural = inspect_zip_with_limits(&archive, ZipArtifactLimits::default())?;
+    let report = analyze(&archive)?;
+    assert_eq!(report.zip_expanded_work_bytes, content.len());
+    let src = report.artifacts.first().ok_or("source archive missing")?;
+    assert_eq!(
+        (
+            src.validation.format,
+            src.validation.structure_count,
+            src.validation.range
+        ),
+        (
+            Some(AnalysisFormat::Zip),
+            structural.entry_count,
+            Some(FileRange {
+                offset: 0,
+                length: archive.len()
+            }),
+        )
+    );
+    assert!(report.artifacts.iter().any(|a| {
+        a.bytes == content
+            && a.origins
+                .iter()
+                .any(|o| matches!(o, ArtifactOrigin::ArchiveMember { entry_index: 0, .. }))
+    }));
+    Ok(())
+}
+
+#[test]
+fn encoded_input_carves_valid_object_and_metadata_round_trips() -> TestResult {
+    let png = structural_png(&[])?;
+    let decoded = [b"unrelated prefix".as_slice(), &png, b"unrelated suffix"].concat();
+    let encoded = base64::Engine::encode(&base64::engine::general_purpose::STANDARD, &decoded);
+    let report = analyze(encoded.as_bytes())?;
+
+    let transformed = find_bytes(&report, &decoded)?;
+    let carved = find_bytes(&report, &png)?;
+    assert!(
+        transformed
+            .origins
             .iter()
-            .find(|artifact| artifact.bytes == bytes)
-            .ok_or("embedded object was not retained")?;
-        let parent_origin = artifact.origins.iter().any(|origin| {
-            matches!(origin, ArtifactOrigin::EmbeddedObject { parent_index: 0, range, .. }
-                if range.offset == offset && range.length == bytes.len())
-        });
-        let self_origin = artifact.origins.iter().any(|origin| {
-            matches!(origin, ArtifactOrigin::EmbeddedObject { parent_index, range, .. }
-                if *parent_index == artifact.index
-                    && range.offset == 0
-                    && range.length == bytes.len())
-        });
+            .any(|o| matches!(o, ArtifactOrigin::Transformation { .. }))
+    );
+    assert!(carved.origins.iter().any(|o| matches!(
+        o,
+        ArtifactOrigin::EmbeddedObject { range, .. } if range.length == png.len()
+    )));
 
-        assert!(
-            parent_origin,
-            "the genuine containing-source origin is retained"
-        );
-        assert!(
-            !self_origin,
-            "an object does not originate from its own full range"
+    let metadata: ArtifactAnalysis = serde_json::from_slice(&serde_json::to_vec(&report)?)?;
+    assert_eq!(
+        (
+            metadata.source_sha256,
+            metadata.artifacts.len(),
+            metadata.status
+        ),
+        (report.source_sha256, report.artifacts.len(), report.status)
+    );
+    assert_eq!(
+        metadata
+            .artifacts
+            .first()
+            .ok_or("first artifact missing")?
+            .bytes
+            .len(),
+        0
+    );
+    for (cached, orig) in metadata.artifacts.iter().zip(&report.artifacts) {
+        assert_eq!(
+            (
+                cached.index,
+                &cached.sha256,
+                &cached.origins,
+                &cached.validation,
+                cached.bytes.len()
+            ),
+            (orig.index, &orig.sha256, &orig.origins, &orig.validation, 0)
         );
     }
     Ok(())
 }
 
 #[test]
-fn duplicate_object_from_a_second_parent_keeps_both_real_origins() -> Result<(), Box<dyn Error>> {
+fn embedded_objects_keep_parent_origins_without_self_ranges() -> TestResult {
     let png = structural_png(&[])?;
-    let zip = zip_support::build_zip(&[zip_support::FixtureEntry::stored(b"image.png", &png)])?;
-    let mut input = b"prefix".to_vec();
-    let png_offset = input.len();
-    input.extend_from_slice(&png);
-    input.extend_from_slice(b"separator");
-    input.extend_from_slice(&zip);
-    input.extend_from_slice(b"suffix");
-    let report = analyze_artifacts(&input, ArtifactAnalysisOptions::default())?;
-    let image = report
-        .artifacts
-        .iter()
-        .find(|artifact| artifact.bytes == png)
-        .ok_or("embedded PNG was not retained")?;
-    let archive = report
-        .artifacts
-        .iter()
-        .find(|artifact| artifact.bytes == zip)
-        .ok_or("embedded ZIP was not retained")?;
+    let zip = build_zip(&[FixtureEntry::stored(b"member.bin", b"member payload")])?;
+    for bytes in [&png, &zip] {
+        let input = [b"prefix".as_slice(), bytes, b"suffix"].concat();
+        let report = analyze(&input)?;
+        let art = find_bytes(&report, bytes)?;
+        assert!(art.origins.iter().any(|o| matches!(
+            o,
+            ArtifactOrigin::EmbeddedObject { parent_index: 0, range, .. }
+                if range.offset == 6 && range.length == bytes.len()
+        )));
+        assert!(!art.origins.iter().any(|o| matches!(
+            o,
+            ArtifactOrigin::EmbeddedObject { parent_index, range, .. }
+                if *parent_index == art.index && range.offset == 0 && range.length == bytes.len()
+        )));
+    }
 
-    assert!(image.origins.iter().any(|origin| {
-        matches!(origin, ArtifactOrigin::EmbeddedObject { parent_index: 0, range, .. }
-            if range.offset == png_offset && range.length == png.len())
-    }));
-    assert!(image.origins.iter().any(|origin| {
-        matches!(origin, ArtifactOrigin::ArchiveMember { parent_index, entry_index: 0, .. }
-            if *parent_index == archive.index)
-    }));
-    assert!(!image.origins.iter().any(|origin| {
-        matches!(origin, ArtifactOrigin::EmbeddedObject { parent_index, range, .. }
-            if *parent_index == image.index
-                && range.offset == 0
-                && range.length == png.len())
-    }));
-    Ok(())
-}
-
-#[test]
-fn encoded_region_between_binary_headers_and_trailers_keeps_exact_transform_range()
--> Result<(), Box<dyn Error>> {
-    let png = structural_png(&[])?;
-    let encoded = base64::Engine::encode(&base64::engine::general_purpose::STANDARD, &png);
-    let mut input = b"\x01\x02|".to_vec();
-    let payload_start = input.len();
-    input.extend_from_slice(encoded.as_bytes());
-    let payload_length = encoded.len();
-    input.extend_from_slice(b"|\xfe\x03");
-    let original = input.clone();
-
-    let report = analyze_artifacts(&input, ArtifactAnalysisOptions::default())?;
-    let transformed = report
-        .artifacts
-        .iter()
-        .find(|artifact| artifact.bytes == png)
-        .ok_or("encoded payload was not derived into the PNG")?;
-    let source_artifact = report
-        .artifacts
-        .first()
-        .ok_or("source artifact is missing")?;
-    let source_regions = report
-        .region_transform_reports
-        .iter()
-        .find(|entry| entry.artifact_index == 0)
-        .ok_or("source region report is missing")?;
-    let payload_region = source_regions
-        .report
-        .regions
-        .iter()
-        .find(|region| {
-            region.range.start == payload_start
-                && region.range.end == payload_start + payload_length
-        })
-        .ok_or("payload region did not retain its exact assessment range")?;
-
-    assert_eq!(source_artifact.bytes, original);
-    assert!(source_regions.report.coverage.complete);
-    assert_eq!(payload_region.proposal_report.assessments.len(), 7);
-    assert!(transformed.origins.iter().any(|origin| matches!(
-        origin,
-        ArtifactOrigin::Transformation {
-            input_range,
-            operation: l2_workbench::derivation::Operation::Base64Decode { .. },
-            cue_origins,
-            ..
-        } if input_range.offset == payload_start
-            && input_range.length == payload_length
-            && cue_origins.iter().any(|origin| matches!(
-                origin,
-                l2_workbench::recovery::regions::RegionCueOrigin::EncodingRun
-            ))
+    let nested_zip = build_zip(&[FixtureEntry::stored(b"image.png", &png)])?;
+    let input = [
+        b"prefix".as_slice(),
+        &png,
+        b"separator",
+        &nested_zip,
+        b"suffix",
+    ]
+    .concat();
+    let report = analyze(&input)?;
+    let image = find_bytes(&report, &png)?;
+    let archive = find_bytes(&report, &nested_zip)?;
+    assert!(image.origins.iter().any(|o| matches!(
+        o,
+        ArtifactOrigin::EmbeddedObject { parent_index: 0, range, .. }
+            if range.offset == 6 && range.length == png.len()
+    )));
+    assert!(image.origins.iter().any(|o| matches!(
+        o,
+        ArtifactOrigin::ArchiveMember { parent_index, entry_index: 0, .. }
+            if *parent_index == archive.index
+    )));
+    assert!(!image.origins.iter().any(|o| matches!(
+        o,
+        ArtifactOrigin::EmbeddedObject { parent_index, range, .. }
+            if *parent_index == image.index && range.offset == 0 && range.length == png.len()
     )));
     Ok(())
 }
 
 #[test]
-fn invalid_region_syntax_remains_a_complete_negative_for_its_exact_range()
--> Result<(), Box<dyn Error>> {
-    let input = b"\x01\x02|SGVsbG8=bad|\xfe";
-    let start = 3;
-    let end = start + b"SGVsbG8=bad".len();
-    let report = analyze_artifacts(input, ArtifactAnalysisOptions::default())?;
-    let source_regions = report
+fn encoded_and_invalid_regions_preserve_exact_assessment_ranges() -> TestResult {
+    let png = structural_png(&[])?;
+    let encoded = base64::Engine::encode(&base64::engine::general_purpose::STANDARD, &png);
+    let input = [b"\x01\x02|".as_slice(), encoded.as_bytes(), b"|\xfe\x03"].concat();
+    let report = analyze(&input)?;
+    let transformed = find_bytes(&report, &png)?;
+    let src_regions = report
         .region_transform_reports
         .iter()
-        .find(|entry| entry.artifact_index == 0)
-        .ok_or("source region report is missing")?;
-    let region = source_regions
+        .find(|e| e.artifact_index == 0)
+        .ok_or("source region report missing")?;
+    let payload_region = src_regions
         .report
         .regions
         .iter()
-        .find(|region| region.range.start == start && region.range.end == end)
-        .ok_or("invalid encoded text range is missing")?;
+        .find(|r| r.range.start == 3 && r.range.end == 3 + encoded.len())
+        .ok_or("payload region missing")?;
+    assert_eq!(
+        report.artifacts.first().ok_or("source missing")?.bytes,
+        input
+    );
+    assert!(src_regions.report.coverage.complete);
+    assert_eq!(payload_region.proposal_report.assessments.len(), 7);
+    assert!(transformed.origins.iter().any(|o| matches!(
+        o,
+        ArtifactOrigin::Transformation {
+            input_range,
+            operation: Operation::Base64Decode { .. },
+            cue_origins,
+            ..
+        } if input_range.offset == 3
+            && input_range.length == encoded.len()
+            && cue_origins.iter().any(|c| matches!(c, RegionCueOrigin::EncodingRun))
+    )));
 
-    assert!(source_regions.report.coverage.complete);
-    assert_eq!(region.proposal_report.proposals.len(), 0);
+    let invalid = b"\x01\x02|SGVsbG8=bad|\xfe";
+    let report = analyze(invalid)?;
+    let src_regions = report
+        .region_transform_reports
+        .iter()
+        .find(|e| e.artifact_index == 0)
+        .ok_or("source region report missing")?;
+    let region = src_regions
+        .report
+        .regions
+        .iter()
+        .find(|r| r.range.start == 3 && r.range.end == 3 + b"SGVsbG8=bad".len())
+        .ok_or("invalid encoded range missing")?;
+    assert!(src_regions.report.coverage.complete);
+    assert_eq!(
+        (
+            region.proposal_report.proposals.len(),
+            report.artifacts.len()
+        ),
+        (0, 1)
+    );
     assert!(
         region
             .proposal_report
             .assessments
             .iter()
-            .filter(|assessment| {
-                matches!(
-                    assessment.operation,
-                    l2_workbench::derivation::Operation::Base64Decode { .. }
-                )
-            })
-            .all(|assessment| matches!(
-                assessment.result,
-                l2_workbench::recovery::proposals::TransformAssessmentResult::Ineligible { .. }
-            ))
+            .filter(|a| matches!(a.operation, Operation::Base64Decode { .. }))
+            .all(|a| matches!(a.result, TransformAssessmentResult::Ineligible { .. }))
     );
-    assert_eq!(report.artifacts.len(), 1);
     Ok(())
 }
 
 #[test]
-fn magic_bytes_alone_do_not_promote_an_invalid_object() -> Result<(), Box<dyn Error>> {
-    let invalid = b"prefix\x89PNG\r\n\x1a\ntruncated";
-    let report = analyze_artifacts(invalid, ArtifactAnalysisOptions::default())?;
-    let source = report
-        .artifacts
-        .first()
-        .ok_or("source artifact is missing")?;
-
+fn invalid_magic_and_nested_archives_keep_accurate_lineage() -> TestResult {
+    let report = analyze(b"prefix\x89PNG\r\n\x1a\ntruncated")?;
+    let src = report.artifacts.first().ok_or("source missing")?;
     assert_eq!(report.artifacts.len(), 1);
-    assert_ne!(source.validation.state, ArtifactValidationState::Validated);
+    assert_ne!(src.validation.state, ArtifactValidationState::Validated);
     assert!(
-        source
-            .origins
+        src.origins
             .iter()
-            .any(|origin| matches!(origin, ArtifactOrigin::Source))
+            .any(|o| matches!(o, ArtifactOrigin::Source))
     );
-    Ok(())
-}
 
-#[test]
-fn nested_archives_are_expanded_with_parent_lineage() -> Result<(), Box<dyn Error>> {
     let deepest = b"nested member bytes";
-    let inner = zip_support::build_zip(&[zip_support::FixtureEntry::stored(b"deep.bin", deepest)])?;
-    let outer =
-        zip_support::build_zip(&[zip_support::FixtureEntry::stored(b"nested.zip", &inner)])?;
-    let report = analyze_artifacts(&outer, ArtifactAnalysisOptions::default())?;
-    let member = report
-        .artifacts
-        .iter()
-        .find(|artifact| artifact.bytes == inner)
-        .ok_or("inner archive was not retained")?;
-    let nested_member = report
-        .artifacts
-        .iter()
-        .find(|artifact| artifact.bytes == deepest)
-        .ok_or("nested archive member was not retained")?;
-
-    assert!(member.origins.iter().any(|origin| matches!(
-        origin,
+    let inner = build_zip(&[FixtureEntry::stored(b"deep.bin", deepest)])?;
+    let outer = build_zip(&[FixtureEntry::stored(b"nested.zip", &inner)])?;
+    let report = analyze(&outer)?;
+    let member = find_bytes(&report, &inner)?;
+    let nested = find_bytes(&report, deepest)?;
+    assert!(member.origins.iter().any(|o| matches!(
+        o,
         ArtifactOrigin::ArchiveMember {
             parent_index: 0,
             ..
         }
     )));
-    assert!(nested_member.origins.iter().any(|origin| matches!(
-        origin,
-        ArtifactOrigin::ArchiveMember { parent_index, .. }
-            if *parent_index == member.index
+    assert!(nested.origins.iter().any(|o| matches!(
+        o,
+        ArtifactOrigin::ArchiveMember { parent_index, .. } if *parent_index == member.index
     )));
     Ok(())
 }
 
 #[test]
-fn identical_runs_have_the_same_logical_result() -> Result<(), Box<dyn Error>> {
-    let png = structural_png(&[])?;
-    let first = analyze_artifacts(&png, ArtifactAnalysisOptions::default())?;
-    let second = analyze_artifacts(&png, ArtifactAnalysisOptions::default())?;
-
-    assert_eq!(first, second);
-    Ok(())
-}
-
-#[test]
-fn analysis_metadata_round_trips_without_embedding_artifact_bytes() -> Result<(), Box<dyn Error>> {
-    let png = structural_png(&[])?;
-    let decoded = [b"unrelated prefix".as_slice(), &png, b"unrelated suffix"].concat();
-    let encoded = base64::Engine::encode(&base64::engine::general_purpose::STANDARD, &decoded);
-    let report = analyze_artifacts(encoded.as_bytes(), ArtifactAnalysisOptions::default())?;
-
-    let encoded = serde_json::to_vec(&report)?;
-    let metadata: l2_workbench::artifact::ArtifactAnalysis = serde_json::from_slice(&encoded)?;
-    let first_metadata_artifact = metadata
-        .artifacts
-        .first()
-        .ok_or("first metadata artifact is missing")?;
-
-    assert_eq!(metadata.source_sha256, report.source_sha256);
-    assert_eq!(metadata.artifacts.len(), report.artifacts.len());
-    assert_eq!(first_metadata_artifact.bytes.len(), 0);
-    for (cached, original) in metadata.artifacts.iter().zip(&report.artifacts) {
-        assert_eq!(cached.index, original.index);
-        assert_eq!(cached.sha256, original.sha256);
-        assert_eq!(cached.origins, original.origins);
-        assert_eq!(cached.validation, original.validation);
-        assert_eq!(cached.bytes.len(), 0);
-    }
-    assert_eq!(metadata.status, report.status);
-    Ok(())
-}
-
-#[test]
-fn analysis_accepts_an_already_verified_source_digest() -> Result<(), Box<dyn Error>> {
+fn source_digest_validation_and_limits_enforced() -> TestResult {
     let png = structural_png(&[])?;
     let digest = l2_workbench::sha256(&png);
     let report =
         analyze_artifacts_with_source_sha256(&png, &digest, ArtifactAnalysisOptions::default())?;
-
     assert_eq!(report.source_sha256, digest);
-    Ok(())
-}
-
-#[test]
-fn analysis_rejects_an_unformatted_source_digest() {
-    let result = analyze_artifacts_with_source_sha256(
-        b"source",
-        "not-a-sha256",
-        ArtifactAnalysisOptions::default(),
-    );
-
     assert!(matches!(
-        result,
-        Err(l2_workbench::artifact::AnalyzerError::InvalidSourceHash)
+        analyze_artifacts_with_source_sha256(
+            b"source",
+            "not-a-sha256",
+            ArtifactAnalysisOptions::default()
+        ),
+        Err(AnalyzerError::InvalidSourceHash)
     ));
-}
 
-#[test]
-fn artifact_and_work_limits_return_a_partial_report() -> Result<(), Box<dyn Error>> {
-    let archive = zip_support::build_zip(&[zip_support::FixtureEntry::stored(
-        b"member.bin",
-        b"member data",
-    )])?;
-    let options = ArtifactAnalysisOptions {
-        limits: AnalyzerLimits {
-            max_artifacts: 1,
-            max_total_work_bytes: 0,
-            ..AnalyzerLimits::default()
+    let archive = build_zip(&[FixtureEntry::stored(b"member.bin", b"member data")])?;
+    let report = analyze_artifacts(
+        &archive,
+        ArtifactAnalysisOptions {
+            limits: AnalyzerLimits {
+                max_artifacts: 1,
+                max_total_work_bytes: 0,
+                ..AnalyzerLimits::default()
+            },
+            recovery: RecoveryMode::Conservative,
         },
-        recovery: RecoveryMode::Conservative,
-    };
-    let report = analyze_artifacts(&archive, options)?;
-
-    assert_eq!(report.artifacts.len(), 1);
-    assert_eq!(report.status, AnalysisStatus::Partial);
-    assert_ne!(report.omissions.len(), 0);
-    Ok(())
-}
-
-#[test]
-fn zero_archive_expansion_budget_does_not_extract_even_one_byte() -> Result<(), Box<dyn Error>> {
-    let archive =
-        zip_support::build_zip(&[zip_support::FixtureEntry::stored(b"member.bin", b"x")])?;
-    let options = ArtifactAnalysisOptions {
-        limits: AnalyzerLimits {
-            max_zip_expanded_bytes: 0,
-            ..AnalyzerLimits::default()
-        },
-        recovery: RecoveryMode::Conservative,
-    };
-
-    let report = analyze_artifacts(&archive, options)?;
-
-    assert!(
-        !report
-            .artifacts
-            .iter()
-            .any(|artifact| artifact.bytes == b"x")
+    )?;
+    assert_eq!(
+        (report.artifacts.len(), report.status),
+        (1, AnalysisStatus::Partial)
     );
-    assert!(report.omissions.iter().any(|omission| matches!(
-        omission,
-        l2_workbench::artifact::AnalysisOmission::ZipMember {
-            reason:
-                l2_workbench::artifact::zip::ZipArtifactOmissionReason::OperationExpandedByteLimit,
+    assert_ne!(report.omissions, []);
+
+    let tiny = build_zip(&[FixtureEntry::stored(b"member.bin", b"x")])?;
+    let report = analyze_artifacts(
+        &tiny,
+        ArtifactAnalysisOptions {
+            limits: AnalyzerLimits {
+                max_zip_expanded_bytes: 0,
+                ..AnalyzerLimits::default()
+            },
+            recovery: RecoveryMode::Conservative,
+        },
+    )?;
+    assert!(!report.artifacts.iter().any(|a| a.bytes == b"x"));
+    assert!(report.omissions.iter().any(|o| matches!(
+        o,
+        AnalysisOmission::ZipMember {
+            reason: ZipArtifactOmissionReason::OperationExpandedByteLimit,
             ..
         }
     )));
@@ -475,61 +371,7 @@ fn zero_archive_expansion_budget_does_not_extract_even_one_byte() -> Result<(), 
 }
 
 #[test]
-fn salvage_mode_reports_unsupported_repair_without_changing_source() -> Result<(), Box<dyn Error>> {
-    let input = b"damaged section with no complete object";
-    let report = analyze_artifacts(
-        input,
-        ArtifactAnalysisOptions {
-            recovery: RecoveryMode::Salvage,
-            ..ArtifactAnalysisOptions::default()
-        },
-    )?;
-
-    assert_eq!(
-        report
-            .artifacts
-            .first()
-            .ok_or("source artifact is missing")?
-            .bytes,
-        input
-    );
-    assert_eq!(report.status, AnalysisStatus::Partial);
-    assert!(
-        report
-            .omissions
-            .iter()
-            .any(l2_workbench::artifact::AnalysisOmission::is_salvage_unsupported)
-    );
-    Ok(())
-}
-
-#[test]
-fn salvage_mode_keeps_a_complete_object_complete_when_no_repair_is_needed()
--> Result<(), Box<dyn Error>> {
-    let png = structural_png(&[])?;
-    let report = analyze_artifacts(
-        &png,
-        ArtifactAnalysisOptions {
-            recovery: RecoveryMode::Salvage,
-            ..ArtifactAnalysisOptions::default()
-        },
-    )?;
-
-    assert_eq!(report.status, AnalysisStatus::Complete);
-    assert_eq!(report.omissions.len(), 0);
-    assert_eq!(
-        report
-            .artifacts
-            .first()
-            .ok_or("PNG artifact is missing")?
-            .bytes,
-        png
-    );
-    Ok(())
-}
-
-#[test]
-fn input_limit_preserves_original_hash_and_length() -> Result<(), Box<dyn Error>> {
+fn input_limit_reports_partial_source_omission() -> TestResult {
     let input = b"plain bytes";
     let report = analyze_artifacts(
         input,
@@ -541,16 +383,55 @@ fn input_limit_preserves_original_hash_and_length() -> Result<(), Box<dyn Error>
             ..ArtifactAnalysisOptions::default()
         },
     )?;
+    assert_eq!(
+        (
+            report.artifacts.len(),
+            report.source_sha256,
+            report.source_length,
+            report.status
+        ),
+        (
+            0,
+            l2_workbench::sha256(input),
+            input.len(),
+            AnalysisStatus::Partial
+        )
+    );
+    assert!(
+        report
+            .omissions
+            .iter()
+            .any(AnalysisOmission::is_input_limit)
+    );
+    Ok(())
+}
 
-    assert_eq!(report.artifacts.len(), 0);
-    assert_eq!(report.source_sha256, l2_workbench::sha256(input));
-    assert_eq!(report.source_length, input.len());
+#[test]
+fn salvage_mode_reports_unsupported_repair_or_keeps_complete_objects() -> TestResult {
+    let salvage = ArtifactAnalysisOptions {
+        recovery: RecoveryMode::Salvage,
+        ..ArtifactAnalysisOptions::default()
+    };
+    let input = b"damaged section with no complete object";
+    let report = analyze_artifacts(input, salvage)?;
+    assert_eq!(
+        report.artifacts.first().ok_or("source missing")?.bytes,
+        input
+    );
     assert_eq!(report.status, AnalysisStatus::Partial);
     assert!(
         report
             .omissions
             .iter()
-            .any(l2_workbench::artifact::AnalysisOmission::is_input_limit)
+            .any(AnalysisOmission::is_salvage_unsupported)
     );
+
+    let png = structural_png(&[])?;
+    let report = analyze_artifacts(&png, salvage)?;
+    assert_eq!(
+        (report.status, report.omissions.len()),
+        (AnalysisStatus::Complete, 0)
+    );
+    assert_eq!(report.artifacts.first().ok_or("PNG missing")?.bytes, png);
     Ok(())
 }

@@ -12,21 +12,21 @@ use crate::{
 };
 use std::{cmp::Reverse, convert::Infallible, error::Error};
 
-const fn records() -> [[u8; 4]; 8] {
-    [
-        [0x31, 1, 2, 3],
-        [0x82, 4, 5, 6],
-        [0x31, 3, 4, 5],
-        [0x82, 6, 7, 8],
-        [0x31, 5, 6, 7],
-        [0x82, 8, 9, 10],
-        [0x31, 7, 8, 9],
-        [0x82, 10, 11, 12],
-    ]
-}
+type TestResult<T> = Result<T, Box<dyn Error>>;
 
-fn samples(records: &[[u8; 4]]) -> Result<Vec<RelationalRecordSample<'_>>, Box<dyn Error>> {
-    let samples: Vec<_> = records
+const RECORDS: [[u8; 4]; 8] = [
+    [0x31, 1, 2, 3],
+    [0x82, 4, 5, 6],
+    [0x31, 3, 4, 5],
+    [0x82, 6, 7, 8],
+    [0x31, 5, 6, 7],
+    [0x82, 8, 9, 10],
+    [0x31, 7, 8, 9],
+    [0x82, 10, 11, 12],
+];
+
+fn samples() -> TestResult<Vec<RelationalRecordSample<'static>>> {
+    RECORDS
         .iter()
         .enumerate()
         .map(|(index, bytes)| {
@@ -47,8 +47,7 @@ fn samples(records: &[[u8; 4]]) -> Result<Vec<RelationalRecordSample<'_>>, Box<d
                 bytes,
             })
         })
-        .collect::<Result<_, std::num::TryFromIntError>>()?;
-    Ok(samples)
+        .collect()
 }
 
 fn plan() -> RelationalTransformPlan {
@@ -79,53 +78,10 @@ const fn evaluate() -> RelationalCandidateEvaluation<()> {
     }
 }
 
-#[test]
-fn absolute_stage_slices_reuse_one_scheduler_preparation() -> Result<(), Box<dyn Error>> {
-    let records = records();
-    let samples = samples(&records)?;
-    let plan = plan();
-    let mut session = RelationalSearchSession::new(
-        &samples,
-        &plan,
-        None,
-        RelationalTransformEvaluationOptions::default(),
-        None,
-    )?;
-    SCHEDULE_CONSTRUCTIONS.with(|count| count.set(0));
-    let mut cursor = None;
-    let mut preparations = None;
-    let mut absolute_pauses = 0;
-    for _ in 0..2_000 {
-        let RelationalSearchStep::Paused(saved) =
-            session.step(cursor, 1, |_, _, _, _| Ok::<_, Infallible>(evaluate()))?
-        else {
-            break;
-        };
-        if matches!(saved.position.stage, super::PairStage::Absolute { .. }) {
-            let current = SCHEDULE_CONSTRUCTIONS.with(std::cell::Cell::get);
-            let first = *preparations.get_or_insert(current);
-            assert_eq!(
-                current, first,
-                "a live slice rebuilt its absolute scheduler"
-            );
-            absolute_pauses += 1;
-            if absolute_pauses == 5 {
-                break;
-            }
-        }
-        cursor = Some(saved);
-    }
-    assert_eq!(
-        absolute_pauses, 5,
-        "fixture did not exercise several absolute slices"
-    );
-    Ok(())
-}
-
 fn absolute_boundary(
     samples: &[RelationalRecordSample<'_>],
     plan: &RelationalTransformPlan,
-) -> Result<RelationalSearchCursor<()>, Box<dyn Error>> {
+) -> TestResult<RelationalSearchCursor<()>> {
     let mut session = RelationalSearchSession::new(
         samples,
         plan,
@@ -160,15 +116,55 @@ fn snapshot(schedule: &LocatorPairSchedule) -> SavedSchedule {
 }
 
 #[test]
-fn scheduler_prefix_rejects_an_advanced_but_in_range_heap_row() -> Result<(), Box<dyn Error>> {
-    let records = records();
-    let samples = samples(&records)?;
+fn absolute_stage_slices_reuse_one_scheduler_preparation() -> TestResult<()> {
+    let samples = samples()?;
     let plan = plan();
-    let cursor = absolute_boundary(&samples, &plan)?;
+    let mut session = RelationalSearchSession::new(
+        &samples,
+        &plan,
+        None,
+        RelationalTransformEvaluationOptions::default(),
+        None,
+    )?;
+    SCHEDULE_CONSTRUCTIONS.with(|count| count.set(0));
+    let (mut cursor, mut preparations, mut absolute_pauses) = (None, None, 0);
+    for _ in 0..2_000 {
+        let RelationalSearchStep::Paused(saved) =
+            session.step(cursor, 1, |_, _, _, _| Ok::<_, Infallible>(evaluate()))?
+        else {
+            break;
+        };
+        if matches!(saved.position.stage, PairStage::Absolute { .. }) {
+            let current = SCHEDULE_CONSTRUCTIONS.with(std::cell::Cell::get);
+            assert_eq!(
+                current,
+                *preparations.get_or_insert(current),
+                "a live slice rebuilt its absolute scheduler"
+            );
+            absolute_pauses += 1;
+            if absolute_pauses == 5 {
+                break;
+            }
+        }
+        cursor = Some(saved);
+    }
+    assert_eq!(
+        absolute_pauses, 5,
+        "fixture did not exercise several absolute slices"
+    );
+    Ok(())
+}
+
+#[test]
+fn scheduler_prefix_rejects_advanced_rows_and_accepts_exhausted_rows() -> TestResult<()> {
+    let samples = samples()?;
+    let cursor = absolute_boundary(&samples, &plan())?;
     let schedule = cursor.schedule.as_ref().ok_or("missing schedule")?;
+
+    // 1. Forged in-range advanced heap row is rejected
     let mut forged = snapshot(schedule);
     let mut advanced = false;
-    for (entries, stream) in [
+    'outer: for (entries, stream) in [
         (&mut forged.header, &schedule.header_aligned),
         (&mut forged.aligned, &schedule.aligned),
         (&mut forged.fallback, &schedule.fallback),
@@ -191,49 +187,32 @@ fn scheduler_prefix_rejects_an_advanced_but_in_range_heap_row() -> Result<(), Bo
             entry.payload_index = payload.candidate_index;
             entry.pair_rank = entry.seed_index + entry.payload_index;
             advanced = true;
-            break;
-        }
-        if advanced {
-            break;
+            break 'outer;
         }
     }
     assert!(advanced, "fixture has no row with a later valid payload");
     let mut work = RelationalRestoreBudget::new(usize::MAX, 100_000);
-    let result = forged.restore::<Infallible>(
-        &cursor.prepared.seed_locators,
-        &cursor.prepared.payload_locators,
-        cursor.position.current.as_ref(),
-        None,
-        &mut work,
-    );
     assert!(matches!(
-        result,
+        forged.restore::<Infallible>(
+            &cursor.prepared.seed_locators,
+            &cursor.prepared.payload_locators,
+            cursor.position.current.as_ref(),
+            None,
+            &mut work,
+        ),
         Err(RelationalCursorError::InvalidCheckpoint)
     ));
-    Ok(())
-}
 
-#[test]
-fn scheduler_prefix_accepts_a_genuinely_exhausted_row() -> Result<(), Box<dyn Error>> {
-    let records = records();
-    let samples = samples(&records)?;
-    let plan = plan();
-    let cursor = absolute_boundary(&samples, &plan)?;
-    let mut schedule = LocatorPairSchedule::new(
+    // 2. Genuinely exhausted row is accepted with exact step accounting
+    let mut live = LocatorPairSchedule::new(
         &cursor.prepared.seed_locators,
         &cursor.prepared.payload_locators,
     )?;
     let mut exhausted_row = false;
-    while schedule.next().is_some() {
-        let streams = [
-            &schedule.header_aligned,
-            &schedule.aligned,
-            &schedule.fallback,
-        ];
-        if streams
-            .iter()
-            .any(|stream| stream.pending.len() < stream.rows.len())
-            && streams.iter().any(|stream| !stream.pending.is_empty())
+    while live.next().is_some() {
+        let streams = [&live.header_aligned, &live.aligned, &live.fallback];
+        if streams.iter().any(|s| s.pending.len() < s.rows.len())
+            && streams.iter().any(|s| !s.pending.is_empty())
         {
             exhausted_row = true;
             break;
@@ -243,7 +222,7 @@ fn scheduler_prefix_accepts_a_genuinely_exhausted_row() -> Result<(), Box<dyn Er
         exhausted_row,
         "fixture did not exhaust a row before the whole schedule"
     );
-    let saved = snapshot(&schedule);
+    let saved = snapshot(&live);
     let steps = saved.pairs_returned;
     let mut work = RelationalRestoreBudget::new(usize::MAX, 100_000);
     let _restored = saved.restore::<Infallible>(

@@ -6,7 +6,8 @@ use serde_json::{Value, json};
 type TestResult = Result<(), Box<dyn Error>>;
 
 #[test]
-fn start_evidence_accepts_exact_and_masked_canonical_matches() -> TestResult {
+fn start_evidence_accepts_canonical_matches_and_rejects_mutations_or_interior_matches() -> TestResult
+{
     let inputs: &[&[u8]] = &[
         b"\x89PNG\r\n\x1a\n",
         b"RIFF\x11\x22\x33\x44WAVEfmt ",
@@ -18,11 +19,11 @@ fn start_evidence_accepts_exact_and_masked_canonical_matches() -> TestResult {
         let matches: Vec<_> = report
             .matches
             .iter()
-            .filter(|candidate| candidate.range.offset == 0)
+            .filter(|c| c.range.offset == 0)
             .collect();
         assert!(!matches.is_empty(), "fixture must have a start match");
-        for candidate in matches {
-            let mut details = serde_json::to_value(candidate)?;
+        for cand in matches {
+            let mut details = serde_json::to_value(cand)?;
             details
                 .as_object_mut()
                 .ok_or("signature evidence is not an object")?
@@ -30,19 +31,15 @@ fn start_evidence_accepts_exact_and_masked_canonical_matches() -> TestResult {
             assert!(signature_evidence_matches_start(bytes, &details));
         }
     }
-    Ok(())
-}
 
-#[test]
-fn start_evidence_rejects_each_missing_or_changed_canonical_field() -> TestResult {
-    let bytes = b"RIFF\x11\x22\x33\x44WAVEfmt ";
-    let report = scan_file_signatures(bytes);
-    let candidate = report
+    let wave_bytes = b"RIFF\x11\x22\x33\x44WAVEfmt ";
+    let report = scan_file_signatures(wave_bytes);
+    let cand = report
         .matches
         .iter()
-        .find(|matched| matched.rule_id == "riff-wave")
+        .find(|m| m.rule_id == "riff-wave")
         .ok_or("masked fixture has no WAVE match")?;
-    let canonical = serde_json::to_value(candidate)?;
+    let canonical = serde_json::to_value(cand)?;
     for field in [
         "ambiguous",
         "description",
@@ -60,29 +57,29 @@ fn start_evidence_rejects_each_missing_or_changed_canonical_field() -> TestResul
         let mut changed = canonical.clone();
         changed
             .as_object_mut()
-            .ok_or("signature evidence is not an object")?
+            .ok_or("not an object")?
             .insert(field.to_owned(), Value::Null);
         assert!(
-            !signature_evidence_matches_start(bytes, &changed),
-            "changed {field} must be rejected"
+            !signature_evidence_matches_start(wave_bytes, &changed),
+            "changed {field}"
         );
         let mut missing = canonical.clone();
         missing
             .as_object_mut()
-            .ok_or("signature evidence is not an object")?
+            .ok_or("not an object")?
             .remove(field);
         assert!(
-            !signature_evidence_matches_start(bytes, &missing),
-            "missing {field} must be rejected"
+            !signature_evidence_matches_start(wave_bytes, &missing),
+            "missing {field}"
         );
     }
-    let mut extra_range_field = canonical.clone();
-    extra_range_field
+    let mut extra_range = canonical.clone();
+    extra_range
         .get_mut("range")
         .and_then(Value::as_object_mut)
-        .ok_or("signature range is not an object")?
+        .ok_or("range is not an object")?
         .insert("extra".to_owned(), json!(1));
-    assert!(!signature_evidence_matches_start(bytes, &extra_range_field));
+    assert!(!signature_evidence_matches_start(wave_bytes, &extra_range));
     assert!(!signature_evidence_matches_start(
         b"RIFX\x11\x22\x33\x44WAVEfmt ",
         &canonical
@@ -91,25 +88,24 @@ fn start_evidence_rejects_each_missing_or_changed_canonical_field() -> TestResul
 }
 
 #[test]
-fn interior_and_forged_zero_offset_evidence_do_not_match_start() -> TestResult {
-    let mut bytes = vec![0; 18 * 2_048];
-    bytes
-        .get_mut(16 * 2_048 + 1..16 * 2_048 + 6)
-        .ok_or("fixture has no ISO descriptor range")?
+fn start_evidence_rejects_interior_iso_descriptor_matches() -> TestResult {
+    let mut iso = vec![0; 18 * 2_048];
+    iso.get_mut(16 * 2_048 + 1..16 * 2_048 + 6)
+        .ok_or("missing ISO range")?
         .copy_from_slice(b"CD001");
-    let report = scan_file_signatures(&bytes);
+    let report = scan_file_signatures(&iso);
     let interior = report
         .matches
         .iter()
-        .find(|matched| matched.rule_id == "iso-9660")
-        .ok_or("fixture has no interior ISO descriptor")?;
+        .find(|m| m.rule_id == "iso-9660")
+        .ok_or("missing interior ISO descriptor")?;
     let mut details = serde_json::to_value(interior)?;
-    assert!(!signature_evidence_matches_start(&bytes, &details));
+    assert!(!signature_evidence_matches_start(&iso, &details));
     details
         .get_mut("range")
         .and_then(Value::as_object_mut)
-        .ok_or("signature range is not an object")?
+        .ok_or("range is not an object")?
         .insert("offset".to_owned(), json!(0));
-    assert!(!signature_evidence_matches_start(&bytes, &details));
+    assert!(!signature_evidence_matches_start(&iso, &details));
     Ok(())
 }

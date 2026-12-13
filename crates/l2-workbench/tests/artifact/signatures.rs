@@ -1,408 +1,296 @@
-use l2_workbench::artifact::{FileSignatureMatchKind, scan_file_signatures};
+use l2_workbench::artifact::{
+    FileSignatureMatch, FileSignatureMatchKind, FileSignatureReport, scan_file_signatures,
+};
 use std::error::Error;
 
-const ISO_9660_LOGICAL_SECTOR_SIZE: usize = 2_048;
+type TestResult = Result<(), Box<dyn Error>>;
+const ISO_SECTOR: usize = 2_048;
 
-fn write_iso_9660_descriptor(
-    bytes: &mut [u8],
-    sector_number: usize,
-    descriptor_type: u8,
-) -> Result<(), Box<dyn Error>> {
-    let start = sector_number * ISO_9660_LOGICAL_SECTOR_SIZE;
-    let descriptor = bytes
-        .get_mut(start..start + ISO_9660_LOGICAL_SECTOR_SIZE)
-        .ok_or("ISO-9660 descriptor is outside the test fixture")?;
-    *descriptor
-        .first_mut()
-        .ok_or("missing ISO-9660 descriptor type field")? = descriptor_type;
-    descriptor
-        .get_mut(1..6)
-        .ok_or("missing ISO-9660 standard identifier field")?
-        .copy_from_slice(b"CD001");
-    *descriptor
-        .get_mut(6)
-        .ok_or("missing ISO-9660 descriptor version field")? = 1;
+fn put_at(bytes: &mut [u8], offset: usize, data: &[u8]) -> TestResult {
+    bytes
+        .get_mut(offset..offset + data.len())
+        .ok_or("signature range is outside test fixture")?
+        .copy_from_slice(data);
+    Ok(())
+}
+
+fn find_rule<'a>(
+    report: &'a FileSignatureReport,
+    rule_id: &str,
+) -> Result<&'a FileSignatureMatch, Box<dyn Error>> {
+    report
+        .matches
+        .iter()
+        .find(|c| c.rule_id == rule_id)
+        .ok_or_else(|| format!("{rule_id} signature was not reported").into())
+}
+
+fn write_iso_descriptor(bytes: &mut [u8], sector: usize, descriptor_type: u8) -> TestResult {
+    let start = sector * ISO_SECTOR;
+    let desc = bytes
+        .get_mut(start..start + ISO_SECTOR)
+        .ok_or("ISO-9660 descriptor outside fixture")?;
+    *desc.first_mut().ok_or("missing descriptor type")? = descriptor_type;
+    put_at(desc, 1, b"CD001")?;
+    *desc.get_mut(6).ok_or("missing descriptor version")? = 1;
     Ok(())
 }
 
 #[test]
-fn common_fixed_exact_byte_evidence() -> Result<(), Box<dyn Error>> {
+fn common_fixed_and_tar_signatures_produce_exact_evidence() -> TestResult {
     let mut bytes = vec![0_u8; 300];
-    bytes
-        .get_mut(..8)
-        .ok_or("missing PNG prefix")?
-        .copy_from_slice(b"\x89PNG\r\n\x1a\n");
-    bytes
-        .get_mut(257..265)
-        .ok_or("missing tar signature range")?
-        .copy_from_slice(b"ustar\x0000");
+    put_at(&mut bytes, 0, b"\x89PNG\r\n\x1a\n")?;
+    put_at(&mut bytes, 257, b"ustar\x0000")?;
 
     let report = scan_file_signatures(&bytes);
-    let png = report
-        .matches
-        .iter()
-        .find(|candidate| candidate.rule_id == "png")
-        .ok_or("PNG signature was not reported")?;
-    assert_eq!((png.range.offset, png.range.length), (0, 8));
-    assert_eq!(png.pattern_hex, "89 50 4e 47 0d 0a 1a 0a");
-    assert_eq!(png.observed_hex, png.pattern_hex);
-    assert_eq!(png.match_kind, FileSignatureMatchKind::Exact);
+    let png = find_rule(&report, "png")?;
+    assert_eq!(
+        (
+            png.range.offset,
+            png.range.length,
+            png.pattern_hex.as_str(),
+            png.observed_hex.as_str(),
+            png.match_kind,
+        ),
+        (
+            0,
+            8,
+            "89 50 4e 47 0d 0a 1a 0a",
+            "89 50 4e 47 0d 0a 1a 0a",
+            FileSignatureMatchKind::Exact
+        )
+    );
     assert_eq!(png.possible_formats, ["png"]);
 
-    let tar = report
-        .matches
-        .iter()
-        .find(|candidate| candidate.rule_id == "tar-ustar")
-        .ok_or("tar signature was not reported")?;
+    let tar = find_rule(&report, "tar-ustar")?;
     assert_eq!((tar.range.offset, tar.range.length), (257, 8));
     assert_eq!(tar.possible_formats, ["tar"]);
-    let serialized = serde_json::to_value(tar)?;
-    assert!(serialized.get("expected_offset").is_none());
-    assert_eq!(report.source_sha256, l2_workbench::sha256(&bytes));
-    assert_eq!(report.source_length, bytes.len());
-    assert_eq!(report.catalogue.version, 2);
-    assert_eq!(report.catalogue.rules_evaluated, 81);
-    Ok(())
-}
+    assert!(serde_json::to_value(tar)?.get("expected_offset").is_none());
+    assert_eq!(
+        (
+            report.source_sha256,
+            report.source_length,
+            report.catalogue.version,
+            report.catalogue.rules_evaluated
+        ),
+        (l2_workbench::sha256(&bytes), bytes.len(), 2, 81)
+    );
 
-#[test]
-fn tar_signatures_complete_published_variant() -> Result<(), Box<dyn Error>> {
-    let variants: &[(&[u8], &str)] = &[
-        (b"ustar\x0000", "tar-ustar"),
+    for &(sig, rule) in &[
+        (b"ustar\x0000".as_slice(), "tar-ustar"),
         (b"ustar  \0", "tar-ustar-gnu"),
-    ];
-    for (signature, expected_rule) in variants {
-        let mut bytes = vec![0_u8; 265];
-        bytes
-            .get_mut(257..265)
-            .ok_or("missing complete tar signature range")?
-            .copy_from_slice(signature);
-        let report = scan_file_signatures(&bytes);
+    ] {
+        let mut buf = vec![0_u8; 265];
+        put_at(&mut buf, 257, sig)?;
         assert!(
-            report
+            scan_file_signatures(&buf)
                 .matches
                 .iter()
-                .any(|candidate| candidate.rule_id == *expected_rule),
-            "complete {expected_rule} signature must be retained"
+                .any(|c| c.rule_id == rule)
         );
     }
-
     let mut incomplete = vec![0_u8; 265];
-    incomplete
-        .get_mut(257..262)
-        .ok_or("missing incomplete tar signature range")?
-        .copy_from_slice(b"ustar");
+    put_at(&mut incomplete, 257, b"ustar")?;
     assert!(
         scan_file_signatures(&incomplete)
             .matches
             .iter()
-            .all(|candidate| !candidate.rule_id.starts_with("tar-ustar")),
-        "an incomplete tar prefix must not become a format candidate"
+            .all(|c| !c.rule_id.starts_with("tar-ustar"))
     );
     Ok(())
 }
 
 #[test]
-fn masked_signature_observed_variable_bytes() -> Result<(), Box<dyn Error>> {
-    let bytes = b"RIFF\x11\x22\x33\x44WAVEfmt ";
-    let report = scan_file_signatures(bytes);
-    let wave = report
-        .matches
-        .iter()
-        .find(|candidate| candidate.rule_id == "riff-wave")
-        .ok_or("RIFF/WAVE signature was not reported")?;
-
-    assert_eq!(wave.match_kind, FileSignatureMatchKind::Masked);
-    assert_eq!(wave.pattern_hex, "52 49 46 46 ?? ?? ?? ?? 57 41 56 45");
-    assert_eq!(wave.observed_hex, "52 49 46 46 11 22 33 44 57 41 56 45");
-    assert_eq!((wave.range.offset, wave.range.length), (0, 12));
+fn masked_riff_and_jpeg_subtypes_require_fixed_bytes() -> TestResult {
+    let report = scan_file_signatures(b"RIFF\x11\x22\x33\x44WAVEfmt ");
+    let wave = find_rule(&report, "riff-wave")?;
+    assert_eq!(
+        (
+            wave.match_kind,
+            wave.pattern_hex.as_str(),
+            wave.observed_hex.as_str(),
+            wave.range.offset,
+            wave.range.length,
+        ),
+        (
+            FileSignatureMatchKind::Masked,
+            "52 49 46 46 ?? ?? ?? ?? 57 41 56 45",
+            "52 49 46 46 11 22 33 44 57 41 56 45",
+            0,
+            12,
+        )
+    );
     assert_eq!(wave.possible_formats, ["wave"]);
-
-    let changed_fixed_byte = scan_file_signatures(b"RIFX\x11\x22\x33\x44WAVEfmt ");
     assert!(
-        changed_fixed_byte
+        scan_file_signatures(b"RIFX\x11\x22\x33\x44WAVEfmt ")
             .matches
             .iter()
-            .all(|candidate| candidate.rule_id != "riff-wave")
+            .all(|c| c.rule_id != "riff-wave")
     );
-    Ok(())
-}
 
-#[test]
-fn jpeg_subtypes_require_application_identifiers() -> Result<(), Box<dyn Error>> {
-    let cases: &[(&[u8], &str, usize)] = &[
-        (b"\xff\xd8\xff\xe0\x00\x10JFIF\x00", "jpeg-jfif", 11),
+    for &(bytes, rule, len) in &[
+        (
+            b"\xff\xd8\xff\xe0\x00\x10JFIF\x00".as_slice(),
+            "jpeg-jfif",
+            11,
+        ),
         (b"\xff\xd8\xff\xe1\x00\x16Exif\x00\x00", "jpeg-exif", 12),
-    ];
-    for (bytes, rule_id, expected_length) in cases {
-        let report = scan_file_signatures(bytes);
-        let candidate = report
-            .matches
-            .iter()
-            .find(|candidate| candidate.rule_id == *rule_id)
-            .ok_or_else(|| format!("{rule_id} signature was not reported"))?;
-        assert_eq!(candidate.match_kind, FileSignatureMatchKind::Masked);
-        assert_eq!(candidate.range.length, *expected_length);
-    }
-
-    for marker_without_identifier in [
-        b"\xff\xd8\xff\xe0\x00\x10OTHER".as_slice(),
-        b"\xff\xd8\xff\xe1\x00\x16OTHER\x00".as_slice(),
     ] {
-        let report = scan_file_signatures(marker_without_identifier);
+        let report = scan_file_signatures(bytes);
+        let cand = find_rule(&report, rule)?;
+        assert_eq!(
+            (cand.match_kind, cand.range.length),
+            (FileSignatureMatchKind::Masked, len)
+        );
+    }
+    for bad in [
+        b"\xff\xd8\xff\xe0\x00\x10OTHER".as_slice(),
+        b"\xff\xd8\xff\xe1\x00\x16OTHER\x00",
+    ] {
         assert!(
-            report
+            scan_file_signatures(bad)
                 .matches
                 .iter()
-                .all(|candidate| !matches!(candidate.rule_id, "jpeg-jfif" | "jpeg-exif"))
+                .all(|c| !matches!(c.rule_id, "jpeg-jfif" | "jpeg-exif"))
         );
     }
     Ok(())
 }
 
 #[test]
-fn current_mach_dex_magics_recognized() -> Result<(), Box<dyn Error>> {
-    let cases: &[(&[u8], &str, &str)] = &[
-        (b"\xca\xfe\xba\xbf", "mach-o-fat-64", "mach_o_fat_64"),
-        (b"dex\n037\0", "dex-037", "dalvik_executable"),
-        (b"dex\n038\0", "dex-038", "dalvik_executable"),
-        (b"dex\n040\0", "dex-040", "dalvik_executable"),
-        (b"dex\n041\0", "dex-041", "dalvik_executable_container"),
-    ];
-
-    for (bytes, rule_id, format) in cases {
+fn mach_dex_shared_and_container_signatures_preserve_interpretations() -> TestResult {
+    const APPLE_REF: &str =
+        "https://github.com/apple-oss-distributions/cctools/blob/main/include/mach-o/fat.h";
+    const DEX_REF: &str = "https://source.android.com/docs/core/runtime/dex-format";
+    for &(bytes, rule, fmt, expected_ref) in &[
+        (
+            b"\xca\xfe\xba\xbf".as_slice(),
+            "mach-o-fat-64",
+            "mach_o_fat_64",
+            APPLE_REF,
+        ),
+        (b"dex\n037\0", "dex-037", "dalvik_executable", DEX_REF),
+        (b"dex\n038\0", "dex-038", "dalvik_executable", DEX_REF),
+        (b"dex\n040\0", "dex-040", "dalvik_executable", DEX_REF),
+        (
+            b"dex\n041\0",
+            "dex-041",
+            "dalvik_executable_container",
+            DEX_REF,
+        ),
+    ] {
         let report = scan_file_signatures(bytes);
-        let candidate = report
+        let cand = find_rule(&report, rule)?;
+        assert!(cand.possible_formats.contains(&fmt));
+        assert_eq!(cand.reference, expected_ref);
+    }
+
+    let shared_report = scan_file_signatures(b"\xca\xfe\xba\xbe\x00\x00\x00\x34");
+    let shared = find_rule(&shared_report, "cafebabe")?;
+    assert!(shared.ambiguous && shared.interpretation.contains("candidate"));
+    assert_eq!(shared.possible_formats, ["java_class", "mach_o_fat"]);
+
+    let zip_report = scan_file_signatures(b"PK\x03\x04ordinary container bytes");
+    let zip = find_rule(&zip_report, "zip-local-file")?;
+    assert_eq!(zip.possible_formats, ["zip_container"]);
+    assert!(!zip.possible_formats.contains(&"docx") && !zip.possible_formats.contains(&"apk"));
+    assert!(zip.interpretation.contains("does not prove"));
+
+    assert!(
+        scan_file_signatures(b"x\x89PNG\r\n\x1a\n")
             .matches
             .iter()
-            .find(|candidate| candidate.rule_id == *rule_id)
-            .ok_or_else(|| format!("{rule_id} signature was not reported"))?;
-        assert!(candidate.possible_formats.contains(format));
-        let expected_source = if *rule_id == "mach-o-fat-64" {
-            "https://github.com/apple-oss-distributions/cctools/blob/main/include/mach-o/fat.h"
-        } else {
-            "https://source.android.com/docs/core/runtime/dex-format"
-        };
-        assert_eq!(candidate.reference, expected_source);
-    }
+            .all(|c| c.rule_id != "png")
+    );
+    assert_eq!(scan_file_signatures(b"\x89PNG\r\n\x1a").matches.len(), 0);
+    let mut bad_tar = vec![0_u8; 300];
+    put_at(&mut bad_tar, 258, b"ustar")?;
+    assert!(
+        scan_file_signatures(&bad_tar)
+            .matches
+            .iter()
+            .all(|c| c.rule_id != "tar-ustar")
+    );
     Ok(())
 }
 
 #[test]
-fn supported_nonzero_offset_declared_range() -> Result<(), Box<dyn Error>> {
-    let mut bytes = vec![0_u8; 40_000];
+fn nonzero_offset_rules_match_full_patterns_and_reject_truncated_ones() -> TestResult {
     let cases: &[(usize, &[u8], &str)] = &[
         (4, b"ftypisom", "mp4-isom"),
         (128, b"DICM", "dicom"),
         (512, b"\x89HDF\r\n\x1a\n", "hdf5"),
         (32_769, b"CD001", "iso-9660"),
     ];
-    for (offset, pattern, _) in cases {
-        bytes
-            .get_mut(*offset..offset + pattern.len())
-            .ok_or("test signature range is outside the fixture")?
-            .copy_from_slice(pattern);
+    let mut bytes = vec![0_u8; 40_000];
+    for &(offset, pattern, _) in cases {
+        put_at(&mut bytes, offset, pattern)?;
     }
-
     let report = scan_file_signatures(&bytes);
-    for (offset, pattern, rule_id) in cases {
-        let candidate = report
-            .matches
-            .iter()
-            .find(|candidate| candidate.rule_id == *rule_id)
-            .ok_or_else(|| format!("{rule_id} signature was not reported"))?;
+    for &(offset, pattern, rule) in cases {
+        let cand = find_rule(&report, rule)?;
         assert_eq!(
-            (candidate.range.offset, candidate.range.length),
-            (*offset, pattern.len())
+            (cand.range.offset, cand.range.length),
+            (offset, pattern.len())
         );
     }
+    for &(offset, pattern, rule) in cases {
+        let mut trunc = vec![0_u8; offset + pattern.len() - 1];
+        let prefix = pattern
+            .get(..pattern.len() - 1)
+            .ok_or("pattern too short")?;
+        put_at(&mut trunc, offset, prefix)?;
+        assert!(
+            scan_file_signatures(&trunc)
+                .matches
+                .iter()
+                .all(|c| c.rule_id != rule)
+        );
+    }
+
+    let hdf_offset = 16_777_216;
+    let hdf_sig = b"\x89HDF\r\n\x1a\n";
+    let mut hdf = vec![0_u8; hdf_offset + hdf_sig.len()];
+    put_at(&mut hdf, hdf_offset, hdf_sig)?;
+    let hdf_report = scan_file_signatures(&hdf);
+    let cand = find_rule(&hdf_report, "hdf5")?;
+    assert_eq!((cand.range.offset, cand.range.length), (hdf_offset, 8));
     Ok(())
 }
 
 #[test]
-fn iso_9660_through_input_boundary() -> Result<(), Box<dyn Error>> {
-    let mut bytes = vec![0_u8; 20 * ISO_9660_LOGICAL_SECTOR_SIZE];
-    for sector_number in 16..=19 {
-        let descriptor_type = if sector_number == 16 { 1 } else { 2 };
-        write_iso_9660_descriptor(&mut bytes, sector_number, descriptor_type)?;
+fn iso_9660_scans_sectors_and_stops_at_descriptor_terminator() -> TestResult {
+    let mut bytes = vec![0_u8; 20 * ISO_SECTOR];
+    for sector in 16..=19 {
+        write_iso_descriptor(&mut bytes, sector, if sector == 16 { 1 } else { 2 })?;
     }
-
     let report = scan_file_signatures(&bytes);
     let matches: Vec<_> = report
         .matches
         .iter()
-        .filter(|candidate| candidate.rule_id == "iso-9660")
+        .filter(|c| c.rule_id == "iso-9660")
         .collect();
-    let offsets: Vec<_> = matches
-        .iter()
-        .map(|candidate| candidate.range.offset)
-        .collect();
-
-    assert_eq!(
-        offsets,
-        [
-            16 * ISO_9660_LOGICAL_SECTOR_SIZE + 1,
-            17 * ISO_9660_LOGICAL_SECTOR_SIZE + 1,
-            18 * ISO_9660_LOGICAL_SECTOR_SIZE + 1,
-            19 * ISO_9660_LOGICAL_SECTOR_SIZE + 1,
-        ]
-    );
-    assert!(matches.iter().all(|candidate| candidate.range.length == 5));
+    let offsets: Vec<_> = matches.iter().map(|c| c.range.offset).collect();
+    assert_eq!(offsets, [16, 17, 18, 19].map(|s| s * ISO_SECTOR + 1));
     assert!(
         matches
             .iter()
-            .all(|candidate| candidate.description.contains("2048-byte"))
+            .all(|c| c.range.length == 5 && c.description.contains("2048-byte"))
     );
     assert_eq!(
-        matches
-            .get(3)
-            .ok_or("missing final ISO-9660 descriptor match")?
-            .reference,
+        matches.get(3).ok_or("missing final ISO match")?.reference,
         "https://ecma-international.org/wp-content/uploads/ECMA-119_6th_edition_december_2025.pdf"
     );
-    Ok(())
-}
 
-#[test]
-fn iso_9660_proper_descriptor_terminator() -> Result<(), Box<dyn Error>> {
-    let mut bytes = vec![0_u8; 22 * ISO_9660_LOGICAL_SECTOR_SIZE];
-    for sector_number in 16..=19 {
-        let descriptor_type = if sector_number == 16 { 1 } else { 2 };
-        write_iso_9660_descriptor(&mut bytes, sector_number, descriptor_type)?;
-    }
-    write_iso_9660_descriptor(&mut bytes, 20, u8::MAX)?;
-    write_iso_9660_descriptor(&mut bytes, 21, 2)?;
-
-    let report = scan_file_signatures(&bytes);
-    let offsets: Vec<_> = report
+    bytes.resize(22 * ISO_SECTOR, 0);
+    write_iso_descriptor(&mut bytes, 20, u8::MAX)?;
+    write_iso_descriptor(&mut bytes, 21, 2)?;
+    let offsets: Vec<_> = scan_file_signatures(&bytes)
         .matches
         .iter()
-        .filter(|candidate| candidate.rule_id == "iso-9660")
-        .map(|candidate| candidate.range.offset)
+        .filter(|c| c.rule_id == "iso-9660")
+        .map(|c| c.range.offset)
         .collect();
-
-    assert_eq!(
-        offsets,
-        [
-            16 * ISO_9660_LOGICAL_SECTOR_SIZE + 1,
-            17 * ISO_9660_LOGICAL_SECTOR_SIZE + 1,
-            18 * ISO_9660_LOGICAL_SECTOR_SIZE + 1,
-            19 * ISO_9660_LOGICAL_SECTOR_SIZE + 1,
-            20 * ISO_9660_LOGICAL_SECTOR_SIZE + 1,
-        ]
-    );
-    Ok(())
-}
-
-#[test]
-fn hdf5_signature_offsets() -> Result<(), Box<dyn Error>> {
-    const OFFSET: usize = 16_777_216;
-    const SIGNATURE: &[u8] = b"\x89HDF\r\n\x1a\n";
-    let mut bytes = vec![0_u8; OFFSET + SIGNATURE.len()];
-    bytes
-        .get_mut(OFFSET..)
-        .ok_or("missing HDF5 signature range")?
-        .copy_from_slice(SIGNATURE);
-
-    let report = scan_file_signatures(&bytes);
-    let candidate = report
-        .matches
-        .iter()
-        .find(|candidate| candidate.rule_id == "hdf5")
-        .ok_or("HDF5 signature at the next power-of-two offset was not reported")?;
-    assert_eq!(
-        (candidate.range.offset, candidate.range.length),
-        (OFFSET, 8)
-    );
-    Ok(())
-}
-
-#[test]
-fn nonzero_offset_rules_truncated_boundaries() -> Result<(), Box<dyn Error>> {
-    let cases: &[(usize, &[u8], &str)] = &[
-        (4, b"ftypisom", "mp4-isom"),
-        (128, b"DICM", "dicom"),
-        (512, b"\x89HDF\r\n\x1a\n", "hdf5"),
-        (32_769, b"CD001", "iso-9660"),
-    ];
-
-    for (offset, pattern, rule_id) in cases {
-        let mut bytes = vec![0_u8; offset + pattern.len() - 1];
-        let available = pattern.len() - 1;
-        let destination = bytes
-            .get_mut(*offset..)
-            .ok_or("fixture offset must be inside its allocation")?;
-        let prefix = pattern
-            .get(..available)
-            .ok_or("available length must be inside the signature")?;
-        destination.copy_from_slice(prefix);
-        let report = scan_file_signatures(&bytes);
-        assert!(
-            report
-                .matches
-                .iter()
-                .all(|candidate| candidate.rule_id != *rule_id),
-            "{rule_id} matched a truncated signature"
-        );
-    }
-    Ok(())
-}
-
-#[test]
-fn shared_signature_every_supported_interpretation() -> Result<(), Box<dyn Error>> {
-    let report = scan_file_signatures(b"\xca\xfe\xba\xbe\x00\x00\x00\x34");
-    let shared = report
-        .matches
-        .iter()
-        .find(|candidate| candidate.rule_id == "cafebabe")
-        .ok_or("shared signature was not reported")?;
-
-    assert!(shared.ambiguous);
-    assert_eq!(shared.possible_formats, ["java_class", "mach_o_fat"]);
-    assert!(shared.interpretation.contains("candidate"));
-    Ok(())
-}
-
-#[test]
-fn signatures_declared_offsets_complete_patterns() -> Result<(), Box<dyn Error>> {
-    let misplaced = scan_file_signatures(b"x\x89PNG\r\n\x1a\n");
-    assert!(
-        misplaced
-            .matches
-            .iter()
-            .all(|candidate| candidate.rule_id != "png")
-    );
-
-    let truncated = scan_file_signatures(b"\x89PNG\r\n\x1a");
-    assert_eq!(truncated.matches.len(), 0);
-
-    let mut misplaced_tar = vec![0_u8; 300];
-    misplaced_tar
-        .get_mut(258..263)
-        .ok_or("test range is outside the allocated fixture")?
-        .copy_from_slice(b"ustar");
-    let report = scan_file_signatures(&misplaced_tar);
-    assert!(
-        report
-            .matches
-            .iter()
-            .all(|candidate| candidate.rule_id != "tar-ustar")
-    );
-    Ok(())
-}
-
-#[test]
-fn container_signatures_not_unparsed_subtype() -> Result<(), Box<dyn Error>> {
-    let zip = scan_file_signatures(b"PK\x03\x04ordinary container bytes");
-    let candidate = zip
-        .matches
-        .iter()
-        .find(|candidate| candidate.rule_id == "zip-local-file")
-        .ok_or("ZIP container signature was not reported")?;
-
-    assert_eq!(candidate.possible_formats, ["zip_container"]);
-    assert!(!candidate.possible_formats.contains(&"docx"));
-    assert!(!candidate.possible_formats.contains(&"apk"));
-    assert!(candidate.interpretation.contains("does not prove"));
+    assert_eq!(offsets, [16, 17, 18, 19, 20].map(|s| s * ISO_SECTOR + 1));
     Ok(())
 }

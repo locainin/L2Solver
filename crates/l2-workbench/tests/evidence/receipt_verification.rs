@@ -1,18 +1,16 @@
+use crate::{TestResult, bytes_node};
 use l2_workbench::{
     evidence::{
-        Case, ReceiptVerificationError, ReceiptVerificationLimits, verify_index_flow_selection,
+        Case, EvidenceError, IndexFlowSelectionVerification, ReceiptVerificationError,
+        ReceiptVerificationLimits, verify_index_flow_selection,
     },
     sha256,
 };
 use serde_json::{Value, json};
-use std::error::Error;
 
 const SOURCE_BYTES: &[u8] = b"indexed source";
 const PREDICATE: &str = "source_interface_vlan_bidirectional_unfragmented_transport_tuple";
-
-fn valid_receipt() -> Vec<u8> {
-    br#"{"requested_flow_ids":[9,3,9],"flow_contributions":[{"flow_id":9,"packet_records":2},{"flow_id":3,"packet_records":1}]}"#.to_vec()
-}
+const VALID_RECEIPT: &[u8] = br#"{"requested_flow_ids":[9,3,9],"flow_contributions":[{"flow_id":9,"packet_records":2},{"flow_id":3,"packet_records":1}]}"#;
 
 fn valid_details() -> Value {
     json!({
@@ -29,7 +27,18 @@ fn valid_details() -> Value {
     })
 }
 
-fn case_with_receipt(receipt: &[u8], details: Value) -> Result<Case, Box<dyn Error>> {
+fn details_with(extra: &[(&str, Value)]) -> TestResult<Value> {
+    let mut details = valid_details();
+    let obj = details
+        .as_object_mut()
+        .ok_or("receipt details are not an object")?;
+    for (k, v) in extra {
+        obj.insert((*k).to_owned(), v.clone());
+    }
+    Ok(details)
+}
+
+fn case_with_receipt(receipt: &[u8], details: Value) -> TestResult<Case> {
     let mut case = Case::new();
     case.add_source(
         "capture.pcap",
@@ -38,320 +47,204 @@ fn case_with_receipt(receipt: &[u8], details: Value) -> Result<Case, Box<dyn Err
         &sha256(SOURCE_BYTES),
         None,
     )?;
-    case.add_bytes_node("index_flow_selection", receipt, Vec::new(), details)?;
-
+    bytes_node(&mut case, "index_flow_selection", receipt, details)?;
     // The semantic verifier must operate on a normal validated case, including after persistence
-    let encoded = case.to_json()?;
-    Ok(Case::from_json(&encoded)?)
+    Ok(Case::from_json(&case.to_json()?)?)
+}
+
+fn verify(case: &Case) -> Result<IndexFlowSelectionVerification, ReceiptVerificationError> {
+    verify_index_flow_selection(case, 1, ReceiptVerificationLimits::default())
 }
 
 #[test]
-fn valid_flow_verified_internal_consistency() -> Result<(), Box<dyn Error>> {
-    let case = case_with_receipt(&valid_receipt(), valid_details())?;
-
-    let report = verify_index_flow_selection(&case, 1, ReceiptVerificationLimits::default())?;
-
+fn valid_flow_and_v2_retention_receipts_verify_consistency() -> TestResult {
+    let report = verify(&case_with_receipt(VALID_RECEIPT, valid_details())?)?;
     assert!(report.verified);
-    assert_eq!(report.node, 1);
-    assert_eq!(report.requested_flow_count, 3);
-    assert_eq!(report.flow_count, 2);
-    assert_eq!(report.duplicate_flow_selections_removed, 1);
-    assert_eq!(report.selected_records, 3);
-    assert_eq!(report.retained_input_records, 3);
-    assert_eq!(report.omitted_records, 0);
     assert_eq!(
-        report.verification_scope,
-        "receipt_internal_consistency_and_source_reference"
+        (
+            report.node,
+            report.requested_flow_count,
+            report.flow_count,
+            report.duplicate_flow_selections_removed,
+            report.selected_records,
+            report.retained_input_records,
+            report.omitted_records,
+            report.verification_scope,
+        ),
+        (
+            1,
+            3,
+            2,
+            1,
+            3,
+            3,
+            0,
+            "receipt_internal_consistency_and_source_reference"
+        )
+    );
+
+    let complete = case_with_receipt(
+        VALID_RECEIPT,
+        details_with(&[
+            ("receipt_schema_version", json!(2)),
+            ("retention_status", json!("complete")),
+            ("retention_limits", json!([])),
+        ])?,
+    )?;
+    let report = verify(&complete)?;
+    assert_eq!(
+        (report.receipt_schema_version, report.omitted_records),
+        (2, 0)
+    );
+
+    let truncated = case_with_receipt(
+        VALID_RECEIPT,
+        details_with(&[
+            ("receipt_schema_version", json!(2)),
+            ("retained_input_records", json!(1)),
+            ("omitted_records", json!(2)),
+            ("retention_status", json!("resource_truncated_prefix")),
+            ("retention_limits", json!(["frames", "units"])),
+        ])?,
+    )?;
+    let report = verify(&truncated)?;
+    assert_eq!(
+        (
+            report.receipt_schema_version,
+            report.selected_records,
+            report.retained_input_records,
+            report.omitted_records,
+        ),
+        (2, 3, 1, 2)
     );
     Ok(())
 }
 
 #[test]
-fn retention_receipt_v2_round_trips_complete_and_truncated_prefixes() -> Result<(), Box<dyn Error>>
-{
-    let mut complete_details = valid_details();
-    complete_details
-        .as_object_mut()
-        .ok_or("receipt details are not an object")?
-        .extend([
-            ("receipt_schema_version".to_owned(), json!(2)),
-            ("retention_status".to_owned(), json!("complete")),
-            ("retention_limits".to_owned(), json!([])),
-        ]);
-    let complete = case_with_receipt(&valid_receipt(), complete_details)?;
-    let complete_report =
-        verify_index_flow_selection(&complete, 1, ReceiptVerificationLimits::default())?;
-    assert_eq!(complete_report.receipt_schema_version, 2);
-    assert_eq!(complete_report.omitted_records, 0);
-
-    let mut truncated_details = valid_details();
-    truncated_details
-        .as_object_mut()
-        .ok_or("receipt details are not an object")?
-        .extend([
-            ("receipt_schema_version".to_owned(), json!(2)),
-            ("retained_input_records".to_owned(), json!(1)),
-            ("omitted_records".to_owned(), json!(2)),
-            (
-                "retention_status".to_owned(),
-                json!("resource_truncated_prefix"),
-            ),
-            ("retention_limits".to_owned(), json!(["frames", "units"])),
-        ]);
-    let truncated = case_with_receipt(&valid_receipt(), truncated_details)?;
-    let truncated_report =
-        verify_index_flow_selection(&truncated, 1, ReceiptVerificationLimits::default())?;
-    assert_eq!(truncated_report.receipt_schema_version, 2);
-    assert_eq!(truncated_report.selected_records, 3);
-    assert_eq!(truncated_report.retained_input_records, 1);
-    assert_eq!(truncated_report.omitted_records, 2);
-    Ok(())
-}
-
-#[test]
-fn retention_receipt_v2_rejects_status_and_limit_contradictions() -> Result<(), Box<dyn Error>> {
-    let mut complete_with_omissions = valid_details();
-    complete_with_omissions
-        .as_object_mut()
-        .ok_or("receipt details are not an object")?
-        .extend([
-            ("receipt_schema_version".to_owned(), json!(2)),
-            ("retained_input_records".to_owned(), json!(1)),
-            ("omitted_records".to_owned(), json!(2)),
-            ("retention_status".to_owned(), json!("complete")),
-            ("retention_limits".to_owned(), json!([])),
-        ]);
-    let contradictory = case_with_receipt(&valid_receipt(), complete_with_omissions)?;
-    assert!(matches!(
-        verify_index_flow_selection(&contradictory, 1, ReceiptVerificationLimits::default()),
-        Err(ReceiptVerificationError::Contradiction {
-            invariant: "details.retention_status"
-        })
-    ));
-
-    let mut missing_limit_reason = valid_details();
-    missing_limit_reason
-        .as_object_mut()
-        .ok_or("receipt details are not an object")?
-        .extend([
-            ("receipt_schema_version".to_owned(), json!(2)),
-            ("retained_input_records".to_owned(), json!(1)),
-            ("omitted_records".to_owned(), json!(2)),
-            (
-                "retention_status".to_owned(),
-                json!("resource_truncated_prefix"),
-            ),
-            ("retention_limits".to_owned(), json!([])),
-        ]);
-    let missing_reason = case_with_receipt(&valid_receipt(), missing_limit_reason)?;
-    assert!(matches!(
-        verify_index_flow_selection(&missing_reason, 1, ReceiptVerificationLimits::default()),
-        Err(ReceiptVerificationError::Contradiction {
-            invariant: "details.retention_limits"
-        })
-    ));
-    Ok(())
-}
-
-#[test]
-fn receipt_parser_malformed_duplicate_fields() -> Result<(), Box<dyn Error>> {
-    let malformed = case_with_receipt(b"{", valid_details())?;
-    assert!(matches!(
-        verify_index_flow_selection(&malformed, 1, ReceiptVerificationLimits::default()),
-        Err(ReceiptVerificationError::ReceiptJson)
-    ));
-
-    let duplicate_root = case_with_receipt(
+fn receipt_parser_and_loader_reject_malformed_duplicate_and_unknown_fields() -> TestResult {
+    for receipt in [
+        b"{".as_slice(),
         br#"{"requested_flow_ids":[9,3,9],"requested_flow_ids":[9,3,9],"flow_contributions":[{"flow_id":9,"packet_records":2},{"flow_id":3,"packet_records":1}]}"#,
-        valid_details(),
-    )?;
-    assert!(matches!(
-        verify_index_flow_selection(&duplicate_root, 1, ReceiptVerificationLimits::default()),
-        Err(ReceiptVerificationError::ReceiptJson)
-    ));
-
-    let duplicate_contribution = case_with_receipt(
         br#"{"requested_flow_ids":[9,3,9],"flow_contributions":[{"flow_id":9,"flow_id":9,"packet_records":2},{"flow_id":3,"packet_records":1}]}"#,
-        valid_details(),
-    )?;
-    assert!(matches!(
-        verify_index_flow_selection(
-            &duplicate_contribution,
-            1,
-            ReceiptVerificationLimits::default()
-        ),
-        Err(ReceiptVerificationError::ReceiptJson)
-    ));
-
-    let unknown_root = case_with_receipt(
         br#"{"requested_flow_ids":[9,3,9],"flow_contributions":[{"flow_id":9,"packet_records":2},{"flow_id":3,"packet_records":1}],"future":true}"#,
-        valid_details(),
-    )?;
-    assert!(matches!(
-        verify_index_flow_selection(&unknown_root, 1, ReceiptVerificationLimits::default()),
-        Err(ReceiptVerificationError::ReceiptJson)
-    ));
-
-    let unknown_contribution = case_with_receipt(
         br#"{"requested_flow_ids":[9,3,9],"flow_contributions":[{"flow_id":9,"packet_records":2,"future":true},{"flow_id":3,"packet_records":1}]}"#,
-        valid_details(),
-    )?;
-    assert!(matches!(
-        verify_index_flow_selection(
-            &unknown_contribution,
-            1,
-            ReceiptVerificationLimits::default()
-        ),
-        Err(ReceiptVerificationError::ReceiptJson)
-    ));
-    Ok(())
-}
+    ] {
+        assert!(matches!(
+            verify(&case_with_receipt(receipt, valid_details())?),
+            Err(ReceiptVerificationError::ReceiptJson)
+        ));
+    }
 
-#[test]
-fn loader_duplicate_builtin_receipt_details() -> Result<(), Box<dyn Error>> {
-    let case = case_with_receipt(&valid_receipt(), valid_details())?;
-    let encoded = String::from_utf8(case.to_json()?)?;
-    let duplicate = encoded.replace(
-        "\"selected_records\":3",
+    let encoded = String::from_utf8(case_with_receipt(VALID_RECEIPT, valid_details())?.to_json()?)?;
+    for replacement in [
         "\"selected_records\":3,\"selected_records\":4",
-    );
-    assert!(matches!(
-        Case::from_json(duplicate.as_bytes()),
-        Err(l2_workbench::evidence::EvidenceError::InvalidJson)
-    ));
-
-    let unknown = encoded.replace(
-        "\"selected_records\":3",
         "\"selected_records\":3,\"future_field\":true",
-    );
-    assert!(matches!(
-        Case::from_json(unknown.as_bytes()),
-        Err(l2_workbench::evidence::EvidenceError::InvalidJson)
-    ));
+    ] {
+        let mutated = encoded.replace("\"selected_records\":3", replacement);
+        assert!(matches!(
+            Case::from_json(mutated.as_bytes()),
+            Err(EvidenceError::InvalidJson)
+        ));
+    }
     Ok(())
 }
 
+type ContradictionCase<'a> = (&'a [u8], Vec<(&'a str, Value)>, &'a str);
+
 #[test]
-fn verifier_contribution_detail_count_contradictions() -> Result<(), Box<dyn Error>> {
-    let reordered = case_with_receipt(
-        br#"{"requested_flow_ids":[9,3,9],"flow_contributions":[{"flow_id":3,"packet_records":1},{"flow_id":9,"packet_records":2}]}"#,
-        valid_details(),
+fn verifier_rejects_contradictions_unsupported_versions_and_entry_limits() -> TestResult {
+    let reordered = br#"{"requested_flow_ids":[9,3,9],"flow_contributions":[{"flow_id":3,"packet_records":1},{"flow_id":9,"packet_records":2}]}"#;
+    let repeated_single =
+        br#"{"requested_flow_ids":[7,7],"flow_contributions":[{"flow_id":7,"packet_records":1}]}"#;
+    let cases: &[ContradictionCase<'_>] = &[
+        (
+            VALID_RECEIPT,
+            vec![
+                ("receipt_schema_version", json!(2)),
+                ("retained_input_records", json!(1)),
+                ("omitted_records", json!(2)),
+                ("retention_status", json!("complete")),
+                ("retention_limits", json!([])),
+            ],
+            "details.retention_status",
+        ),
+        (
+            VALID_RECEIPT,
+            vec![
+                ("receipt_schema_version", json!(2)),
+                ("retained_input_records", json!(1)),
+                ("omitted_records", json!(2)),
+                ("retention_status", json!("resource_truncated_prefix")),
+                ("retention_limits", json!([])),
+            ],
+            "details.retention_limits",
+        ),
+        (reordered, Vec::new(), "flow_contributions.first_seen_order"),
+        (
+            VALID_RECEIPT,
+            vec![("selected_records", json!(4))],
+            "details.selected_records",
+        ),
+        (
+            VALID_RECEIPT,
+            vec![("source_id", json!(format!("sha256:{}", "0".repeat(64))))],
+            "details.source_id",
+        ),
+        (
+            repeated_single,
+            vec![
+                ("flow_count", json!(1)),
+                ("requested_flow_count", json!(2)),
+                ("duplicate_flow_selections_removed", json!(1)),
+                ("selected_records", json!(1)),
+                ("retained_input_records", json!(1)),
+                ("flow_id", json!(7)),
+            ],
+            "details.flow_id",
+        ),
+    ];
+    for (receipt, overrides, expected) in cases {
+        let case = case_with_receipt(receipt, details_with(overrides)?)?;
+        assert!(matches!(
+            verify(&case),
+            Err(ReceiptVerificationError::Contradiction { invariant }) if invariant == *expected
+        ));
+    }
+
+    let unsupported = case_with_receipt(
+        VALID_RECEIPT,
+        details_with(&[("receipt_schema_version", json!(3))])?,
     )?;
     assert!(matches!(
-        verify_index_flow_selection(&reordered, 1, ReceiptVerificationLimits::default()),
-        Err(ReceiptVerificationError::Contradiction {
-            invariant: "flow_contributions.first_seen_order"
-        })
-    ));
-
-    let mut details = valid_details();
-    *details
-        .get_mut("selected_records")
-        .ok_or("selected record count is missing")? = json!(4);
-    let wrong_count = case_with_receipt(&valid_receipt(), details)?;
-    assert!(matches!(
-        verify_index_flow_selection(&wrong_count, 1, ReceiptVerificationLimits::default()),
-        Err(ReceiptVerificationError::Contradiction {
-            invariant: "details.selected_records"
-        })
-    ));
-    Ok(())
-}
-
-#[test]
-fn verifier_unsupported_versions_missing_sources() -> Result<(), Box<dyn Error>> {
-    let mut version_details = valid_details();
-    *version_details
-        .get_mut("receipt_schema_version")
-        .ok_or("receipt schema version is missing")? = json!(3);
-    let unsupported = case_with_receipt(&valid_receipt(), version_details)?;
-    assert!(matches!(
-        verify_index_flow_selection(&unsupported, 1, ReceiptVerificationLimits::default()),
+        verify(&unsupported),
         Err(ReceiptVerificationError::UnsupportedFormat { version: Some(3) })
     ));
-
-    let mut source_details = valid_details();
-    *source_details
-        .get_mut("source_id")
-        .ok_or("source reference is missing")? = json!(format!("sha256:{}", "0".repeat(64)));
-    let missing_source = case_with_receipt(&valid_receipt(), source_details)?;
-    assert!(matches!(
-        verify_index_flow_selection(&missing_source, 1, ReceiptVerificationLimits::default()),
-        Err(ReceiptVerificationError::Contradiction {
-            invariant: "details.source_id"
-        })
-    ));
     Ok(())
 }
 
 #[test]
-fn verifier_exact_aggregate_entry_limits() -> Result<(), Box<dyn Error>> {
-    let receipt = valid_receipt();
-    let case = case_with_receipt(&receipt, valid_details())?;
-
+fn verifier_enforces_receipt_byte_and_entry_limits() -> TestResult {
+    let valid = case_with_receipt(VALID_RECEIPT, valid_details())?;
     verify_index_flow_selection(
-        &case,
+        &valid,
         1,
         ReceiptVerificationLimits {
-            max_receipt_bytes: Some(receipt.len()),
+            max_receipt_bytes: Some(VALID_RECEIPT.len()),
             max_list_entries: Some(5),
         },
     )?;
-
-    assert!(matches!(
-        verify_index_flow_selection(
-            &case,
-            1,
-            ReceiptVerificationLimits {
-                max_receipt_bytes: Some(receipt.len() - 1),
-                max_list_entries: None,
-            }
-        ),
-        Err(ReceiptVerificationError::LimitExceeded {
-            resource: "receipt bytes",
-            ..
-        })
-    ));
-    assert!(matches!(
-        verify_index_flow_selection(
-            &case,
-            1,
-            ReceiptVerificationLimits {
-                max_receipt_bytes: None,
-                max_list_entries: Some(4),
-            }
-        ),
-        Err(ReceiptVerificationError::LimitExceeded {
-            resource: "receipt list entries",
-            ..
-        })
-    ));
-    Ok(())
-}
-
-#[test]
-fn repeated_single_not_request_detail() -> Result<(), Box<dyn Error>> {
-    let receipt =
-        br#"{"requested_flow_ids":[7,7],"flow_contributions":[{"flow_id":7,"packet_records":1}]}"#;
-    let mut details = valid_details();
-    details
-        .as_object_mut()
-        .ok_or("receipt details are not an object")?
-        .extend([
-            ("flow_count".to_owned(), json!(1)),
-            ("requested_flow_count".to_owned(), json!(2)),
-            ("duplicate_flow_selections_removed".to_owned(), json!(1)),
-            ("selected_records".to_owned(), json!(1)),
-            ("retained_input_records".to_owned(), json!(1)),
-            ("flow_id".to_owned(), json!(7)),
-        ]);
-    let case = case_with_receipt(receipt, details)?;
-
-    assert!(matches!(
-        verify_index_flow_selection(&case, 1, ReceiptVerificationLimits::default()),
-        Err(ReceiptVerificationError::Contradiction {
-            invariant: "details.flow_id"
-        })
-    ));
+    for (max_bytes, max_entries, expected) in [
+        (Some(VALID_RECEIPT.len() - 1), None, "receipt bytes"),
+        (None, Some(4), "receipt list entries"),
+    ] {
+        let limits = ReceiptVerificationLimits {
+            max_receipt_bytes: max_bytes,
+            max_list_entries: max_entries,
+        };
+        assert!(matches!(
+            verify_index_flow_selection(&valid, 1, limits),
+            Err(ReceiptVerificationError::LimitExceeded { resource, .. }) if resource == expected
+        ));
+    }
     Ok(())
 }
