@@ -1,5 +1,6 @@
 //! Reconcile saved administrative claims without opening their referenced sources
 
+mod history;
 mod policy;
 mod snapshot;
 
@@ -111,8 +112,8 @@ pub fn run(
     format: OutputFormat,
     output: &mut impl Write,
 ) -> Result<(), Box<dyn Error>> {
-    let (metadata, current) = snapshot::read(path)?;
-    let previous = previous.map(snapshot::read).transpose()?;
+    let (metadata, current) = history::read(path)?;
+    let previous = previous.map(history::previous).transpose()?;
     let report = Report {
         schema: if metadata.as_of.is_some() {
             "control-report-v2"
@@ -194,6 +195,9 @@ fn render_control(row: &Entry, output: &mut impl Write) -> io::Result<()> {
             "    {} {}  {} sha256={}",
             claim.role, claim.state, claim.source, claim.sha256
         )?;
+        if let Some((origin, at)) = claim.provenance() {
+            writeln!(output, "      origin={origin} at={at}")?;
+        }
     }
     Ok(())
 }
@@ -226,9 +230,32 @@ fn render_html(report: &Report<'_>, output: &mut impl Write) -> Result<(), Box<d
     let mut body = Vec::new();
     render(report, &mut body)?;
     html_report::begin(output, "Control evidence")?;
-    output.write_all(b"<pre>")?;
+    render_requirements(report, output)?;
+    output.write_all(b"<h2>Evidence and change history</h2><pre>")?;
     html_report::escaped(output, std::str::from_utf8(&body)?)?;
     output.write_all(b"</pre>")?;
     html_report::end(output)?;
     Ok(())
+}
+
+fn render_requirements(report: &Report<'_>, output: &mut impl Write) -> io::Result<()> {
+    output.write_all(b"<p>Completeness covers required records only. A complete row may still contain conflicting evidence.</p><table><caption>Evidence requirements</caption><thead><tr><th>Scope</th><th>Control</th><th>Required</th><th>Missing</th><th>Disposition</th><th>Agreement status</th><th>Review</th></tr></thead><tbody>")?;
+    for row in &report.controls {
+        output.write_all(b"<tr>")?;
+        for value in [
+            row.scope.as_str(),
+            row.control.as_str(),
+            &row.required.join(", "),
+            &row.missing.join(", "),
+            row.disposition,
+            row.status,
+            row.verified,
+        ] {
+            output.write_all(b"<td>")?;
+            html_report::escaped(output, value)?;
+            output.write_all(b"</td>")?;
+        }
+        output.write_all(b"</tr>")?;
+    }
+    output.write_all(b"</tbody></table>")
 }

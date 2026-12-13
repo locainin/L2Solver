@@ -41,7 +41,8 @@ enum Reason {
     RecordsUnavailable,
 }
 
-#[derive(Serialize, PartialEq, Eq)]
+#[derive(Deserialize, Serialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
 pub(super) struct Decision {
     justification: Reason,
     expires: NonZeroU64,
@@ -61,7 +62,8 @@ impl Decision {
     }
 }
 
-#[derive(Serialize)]
+#[derive(Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
 pub(super) struct Version {
     pub id: String,
     pub version: NonZeroU32,
@@ -106,7 +108,7 @@ fn validate_rules(rules: &[Rule]) -> Result<(), &'static str> {
     Ok(())
 }
 
-fn validate_stages(required: &[String]) -> Result<(), &'static str> {
+pub(super) fn validate_stages(required: &[String]) -> Result<(), &'static str> {
     let mut seen = BTreeSet::new();
     if required.is_empty()
         || required.iter().any(|stage| {
