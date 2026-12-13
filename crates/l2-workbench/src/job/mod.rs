@@ -15,6 +15,7 @@ pub use cache_fallback::{
     CacheFallbackKind, CacheFallbackRecord, CacheFallbackSummary, CacheStage,
 };
 pub use json_memory::{JsonMemoryAdmission, JsonMemoryError, admit_json};
+pub(crate) use memory::LeaseAllocError;
 pub use memory::{
     BufferedCase, BufferedCaseSnapshot, CgroupMemoryEvents, CgroupMemorySnapshot, MemoryBudget,
     MemoryClass, MemoryError, MemoryLease, MemorySnapshot, MemoryWorkingSet, ProcessWorkingSet,

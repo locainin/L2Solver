@@ -1,7 +1,7 @@
 //! Reserve a replacement vector while the old allocation remains live
 
-use crate::job::{MemoryError, MemoryLease};
-use std::{convert::Infallible, mem::size_of};
+use crate::job::{LeaseAllocError, MemoryError, MemoryLease};
+use std::convert::Infallible;
 
 pub trait VectorAdmission {
     type Error;
@@ -45,41 +45,16 @@ pub fn reserve_one_with_memory<T>(
     values: &mut Vec<T>,
     parent: &mut MemoryLease,
 ) -> Result<(), VectorAllocationError> {
-    if values.len() < values.capacity() {
-        return Ok(());
-    }
-    let capacity = values
-        .capacity()
-        .checked_mul(2)
-        .ok_or(VectorAllocationError::Allocation)?
-        .max(4);
-    let requested = capacity
-        .checked_mul(size_of::<T>())
-        .and_then(|bytes| u64::try_from(bytes).ok())
+    let required = values
+        .len()
+        .checked_add(1)
         .ok_or(VectorAllocationError::Allocation)?;
-    let previous_bytes = values
-        .capacity()
-        .checked_mul(size_of::<T>())
-        .and_then(|bytes| u64::try_from(bytes).ok())
-        .ok_or(VectorAllocationError::Allocation)?;
-    // The replacement receives its own charge while the old vector is still live
-    let mut next_memory = parent.try_sibling(requested)?;
-    let mut next = Vec::new();
-    next.try_reserve_exact(capacity)
-        .map_err(|_| VectorAllocationError::Allocation)?;
-    let actual = next
-        .capacity()
-        .checked_mul(size_of::<T>())
-        .and_then(|bytes| u64::try_from(bytes).ok())
-        .ok_or(VectorAllocationError::Allocation)?;
-    next_memory.try_resize(actual)?;
-    next.append(values);
-    let previous = std::mem::replace(values, next);
-    drop(previous);
-    parent.absorb(next_memory);
-    let previous_memory = parent
-        .split_off(previous_bytes)
-        .ok_or(VectorAllocationError::Allocation)?;
-    drop(previous_memory);
-    Ok(())
+    parent
+        .grow_vec(values, required)
+        .map_err(|error| match error {
+            LeaseAllocError::Memory(error) => VectorAllocationError::Memory(error),
+            LeaseAllocError::Overflow | LeaseAllocError::Allocation => {
+                VectorAllocationError::Allocation
+            }
+        })
 }

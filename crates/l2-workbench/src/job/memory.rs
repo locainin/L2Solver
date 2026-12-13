@@ -1,8 +1,11 @@
 //! Shared admission for explicitly charged live memory
 
 mod buffering;
+mod helpers;
 mod system;
 mod working_set;
+
+pub use helpers::LeaseAllocError;
 
 #[cfg(test)]
 #[path = "../../tests/job/memory/split.rs"]
@@ -493,6 +496,33 @@ impl MemoryLease {
             self.budget.shared.released.notify_all();
         }
         self.bytes = bytes;
+        Ok(())
+    }
+
+    /// Grow to at least `minimum`, preferring `preferred` when it fits without counting a rejection
+    pub(crate) fn try_grow_at_least(
+        &mut self,
+        minimum: u64,
+        preferred: u64,
+    ) -> Result<(), MemoryError> {
+        if minimum <= self.bytes {
+            return Ok(());
+        }
+        let target = preferred.max(minimum);
+        let mut state = self
+            .budget
+            .shared
+            .state
+            .lock()
+            .map_err(|_| MemoryError::StatePoisoned)?;
+        let committed = working_set::committed_for(&self.budget, &state)?;
+        let available = self.budget.shared.limit - committed;
+        let extra = (target - self.bytes)
+            .min(available)
+            .max(minimum - self.bytes);
+        charge(&self.budget, &mut state, self.class, extra)?;
+        drop(state);
+        self.bytes += extra;
         Ok(())
     }
 }

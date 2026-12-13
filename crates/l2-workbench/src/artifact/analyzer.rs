@@ -682,6 +682,32 @@ fn inspect_artifact(
     })
 }
 
+fn charge_work_or_omit(
+    budget: &mut AnalysisBudget,
+    artifact_index: usize,
+    stage: AnalysisStage,
+    requested: Option<usize>,
+    report: &mut ArtifactAnalysis,
+    memory: &mut memory::Charge,
+) -> Result<bool, AnalyzerError> {
+    if let Some(amount) = requested
+        && budget.work.charge(amount)
+    {
+        return Ok(true);
+    }
+    push_omission(
+        report,
+        memory,
+        AnalysisOmission::WorkLimit {
+            artifact_index,
+            stage,
+            requested: requested.unwrap_or(usize::MAX),
+            remaining: budget.work.remaining,
+        },
+    )?;
+    Ok(false)
+}
+
 fn scan_signatures(
     context: &ArtifactContext<'_>,
     budget: &mut AnalysisBudget,
@@ -689,11 +715,7 @@ fn scan_signatures(
     memory: &mut memory::Charge,
 ) -> Result<(usize, bool), AnalyzerError> {
     let scan_charge = context.input_bytes.len();
-    if scan_charge <= budget.signature_scan_remaining && budget.work.charge(scan_charge) {
-        let matches = super::signatures::count_file_signature_matches(context.input_bytes);
-        budget.signature_scan_remaining -= scan_charge;
-        Ok((matches, true))
-    } else if scan_charge > budget.signature_scan_remaining {
+    if scan_charge > budget.signature_scan_remaining {
         push_omission(
             report,
             memory,
@@ -703,20 +725,23 @@ fn scan_signatures(
                 remaining: budget.signature_scan_remaining,
             },
         )?;
-        Ok((0, false))
-    } else {
-        push_omission(
-            report,
-            memory,
-            AnalysisOmission::WorkLimit {
-                artifact_index: context.index,
-                stage: AnalysisStage::SignatureScan,
-                requested: scan_charge,
-                remaining: budget.work.remaining,
-            },
-        )?;
-        Ok((0, false))
+        return Ok((0, false));
     }
+    if !charge_work_or_omit(
+        budget,
+        context.index,
+        AnalysisStage::SignatureScan,
+        Some(scan_charge),
+        report,
+        memory,
+    )? {
+        return Ok((0, false));
+    }
+    budget.signature_scan_remaining -= scan_charge;
+    Ok((
+        super::signatures::count_file_signature_matches(context.input_bytes),
+        true,
+    ))
 }
 
 fn validate_and_expand_zip(
@@ -726,18 +751,14 @@ fn validate_and_expand_zip(
     found: &mut PendingArtifacts,
     memory: &mut memory::Charge,
 ) -> Result<ValidationSummary, AnalyzerError> {
-    let validation_charge = context.input_bytes.len();
-    if !budget.work.charge(validation_charge) {
-        push_omission(
-            report,
-            memory,
-            AnalysisOmission::WorkLimit {
-                artifact_index: context.index,
-                stage: AnalysisStage::ArtifactValidation,
-                requested: validation_charge,
-                remaining: budget.work.remaining,
-            },
-        )?;
+    if !charge_work_or_omit(
+        budget,
+        context.index,
+        AnalysisStage::ArtifactValidation,
+        Some(context.input_bytes.len()),
+        report,
+        memory,
+    )? {
         return Ok(unsupported_validation());
     }
 
@@ -857,18 +878,14 @@ fn discover_embedded_objects(
     found: &mut PendingArtifacts,
     memory: &mut memory::Charge,
 ) -> Result<(), AnalyzerError> {
-    let discovery_charge = context.input_bytes.len();
-    if !budget.work.charge(discovery_charge) {
-        push_omission(
-            report,
-            memory,
-            AnalysisOmission::WorkLimit {
-                artifact_index: context.index,
-                stage: AnalysisStage::EmbeddedDiscovery,
-                requested: discovery_charge,
-                remaining: budget.work.remaining,
-            },
-        )?;
+    if !charge_work_or_omit(
+        budget,
+        context.index,
+        AnalysisStage::EmbeddedDiscovery,
+        Some(context.input_bytes.len()),
+        report,
+        memory,
+    )? {
         return Ok(());
     }
 
@@ -1007,31 +1024,14 @@ fn derive_candidates(
         )?;
         return Ok(());
     }
-    let Some(proposal_charge) = transform_proposal_scan_work_bound(context.input_bytes.len())
-    else {
-        push_omission(
-            report,
-            memory,
-            AnalysisOmission::WorkLimit {
-                artifact_index: context.index,
-                stage: AnalysisStage::TransformProposal,
-                requested: usize::MAX,
-                remaining: budget.work.remaining,
-            },
-        )?;
-        return Ok(());
-    };
-    if !budget.work.charge(proposal_charge) {
-        push_omission(
-            report,
-            memory,
-            AnalysisOmission::WorkLimit {
-                artifact_index: context.index,
-                stage: AnalysisStage::TransformProposal,
-                requested: proposal_charge,
-                remaining: budget.work.remaining,
-            },
-        )?;
+    if !charge_work_or_omit(
+        budget,
+        context.index,
+        AnalysisStage::TransformProposal,
+        transform_proposal_scan_work_bound(context.input_bytes.len()),
+        report,
+        memory,
+    )? {
         return Ok(());
     }
 
@@ -1067,32 +1067,15 @@ fn derive_region_candidates(
     found: &mut PendingArtifacts,
     memory: &mut memory::Charge,
 ) -> Result<(), AnalyzerError> {
-    let input_length = context.input_bytes.len();
-    let region_limits = TransformRegionLimits::for_input(input_length);
-    let Some(proposal_charge) = transform_region_scan_work_bound(region_limits) else {
-        push_omission(
-            report,
-            memory,
-            AnalysisOmission::WorkLimit {
-                artifact_index: context.index,
-                stage: AnalysisStage::TransformProposal,
-                requested: usize::MAX,
-                remaining: budget.work.remaining,
-            },
-        )?;
-        return Ok(());
-    };
-    if !budget.work.charge(proposal_charge) {
-        push_omission(
-            report,
-            memory,
-            AnalysisOmission::WorkLimit {
-                artifact_index: context.index,
-                stage: AnalysisStage::TransformProposal,
-                requested: proposal_charge,
-                remaining: budget.work.remaining,
-            },
-        )?;
+    let region_limits = TransformRegionLimits::for_input(context.input_bytes.len());
+    if !charge_work_or_omit(
+        budget,
+        context.index,
+        AnalysisStage::TransformProposal,
+        transform_region_scan_work_bound(region_limits),
+        report,
+        memory,
+    )? {
         return Ok(());
     }
 
@@ -1191,17 +1174,14 @@ fn execute_transform_candidates<'a>(
         )?;
         match result {
             Ok(derivation) => {
-                if !budget.work.charge(derivation.work_bytes) {
-                    push_omission(
-                        report,
-                        memory,
-                        AnalysisOmission::WorkLimit {
-                            artifact_index: context.index,
-                            stage: AnalysisStage::TransformExecution,
-                            requested: derivation.work_bytes,
-                            remaining: budget.work.remaining,
-                        },
-                    )?;
+                if !charge_work_or_omit(
+                    budget,
+                    context.index,
+                    AnalysisStage::TransformExecution,
+                    Some(derivation.work_bytes),
+                    report,
+                    memory,
+                )? {
                     continue;
                 }
                 record_transform_result(
@@ -1388,8 +1368,7 @@ fn analyze_artifacts_inner(
     }
     let mut report = empty_analysis_report(bytes.len(), source_sha256, memory)?;
     if let Some(omission) = source_input_omission(bytes.len(), options.limits) {
-        memory::reserve_one(&mut report.omissions, memory)?;
-        report.omissions.push(omission);
+        push_omission(&mut report, memory, omission)?;
         report.status = AnalysisStatus::Partial;
         return Ok(report);
     }
@@ -1402,8 +1381,7 @@ fn analyze_artifacts_inner(
         .any(|artifact| artifact.validation.state == ArtifactValidationState::Validated);
     if options.recovery == RecoveryMode::Salvage && !has_validated_object {
         // No current partial-repair parser can safely rebuild unsupported bytes
-        memory::reserve_one(&mut report.omissions, memory)?;
-        report.omissions.push(AnalysisOmission::SalvageUnsupported);
+        push_omission(&mut report, memory, AnalysisOmission::SalvageUnsupported)?;
     }
     report.status = analysis_status(&report);
     Ok(report)
@@ -1518,11 +1496,14 @@ fn process_queue_item(
         .get(index)
         .ok_or(AnalyzerError::AllocationFailure)?;
     if depth > options.limits.max_depth {
-        memory::reserve_one(&mut report.omissions, memory)?;
-        report.omissions.push(AnalysisOmission::DepthLimit {
-            artifact_index: index,
-            maximum: options.limits.max_depth,
-        });
+        push_omission(
+            report,
+            memory,
+            AnalysisOmission::DepthLimit {
+                artifact_index: index,
+                maximum: options.limits.max_depth,
+            },
+        )?;
         return Ok(());
     }
 
@@ -1782,21 +1763,13 @@ fn archive_member_name(metadata: &super::zip::ZipArtifactEntryMetadata) -> (Stri
 }
 
 fn bytes_hex_preview(bytes: &[u8], maximum: usize) -> String {
+    use std::fmt::Write as _;
     let preview = bytes.get(..bytes.len().min(maximum)).unwrap_or_default();
     let mut output = String::with_capacity(preview.len().saturating_mul(2));
     for byte in preview {
-        output.push(hex_digit(byte >> 4));
-        output.push(hex_digit(byte & 0x0f));
+        let _ = write!(output, "{byte:02x}");
     }
     output
-}
-
-fn hex_digit(value: u8) -> char {
-    if value < 10 {
-        char::from(b'0' + value)
-    } else {
-        char::from(b'a' + (value - 10))
-    }
 }
 
 const fn complete_range(length: usize) -> FileRange {
@@ -1826,10 +1799,11 @@ fn add_candidate(
         match candidate_output_size(&candidate, report, queue.total_output_bytes, limits) {
             Ok(next_total) => next_total,
             Err(limit) => {
-                memory::reserve_one(&mut report.omissions, memory)?;
-                report
-                    .omissions
-                    .push(candidate_limit_omission(limit, &candidate, limits));
+                push_omission(
+                    report,
+                    memory,
+                    candidate_limit_omission(limit, &candidate, limits),
+                )?;
                 return Ok(());
             }
         };

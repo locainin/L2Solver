@@ -108,6 +108,14 @@ impl CacheInner {
         self.locks.lock_with_retry(QUOTA_LOCK, true)
     }
 
+    fn try_lock_key(&self, key: &str) -> Result<Option<LockGuard>> {
+        match self.locks.lock(&format!("{key}{KEY_LOCK_SUFFIX}"), true) {
+            Ok(lock) => Ok(Some(lock)),
+            Err(CacheError::LockBusy) => Ok(None),
+            Err(error) => Err(error),
+        }
+    }
+
     // The quota lock is held while this reservation is created
     pub(super) fn reserve_stage(&self, key: &StageKey, token: &str, bytes: i64) -> Result<()> {
         let connection = database::open_writer(&self.state_root)?;
@@ -233,16 +241,12 @@ impl Cache {
         &self,
         snapshot: &JobSnapshot,
     ) -> Result<(String, Option<MemoryLease>)> {
-        let budget = self.memory_budget();
-        let charge = if budget.is_some() {
-            memory::reserve(
-                budget,
-                memory::checkpoint_charge(memory::json_size(snapshot)?)?,
-            )?
-        } else {
-            None
-        };
-        Ok((serde_json::to_string(snapshot)?, charge))
+        memory::encode_json(
+            snapshot,
+            self.memory_budget(),
+            None,
+            memory::checkpoint_charge,
+        )
     }
 
     /// Opens a cache in explicit cache and state directories
@@ -853,27 +857,19 @@ impl Cache {
         cursor: &mut Option<LruRow>,
     ) -> Result<bool> {
         while let Some(row) = next_lru_row(transaction, cursor.as_ref())? {
-            if row.key != key.as_str() && !active_checkpoint_in(transaction, &row.key)? {
-                let lock = match self
-                    .inner
-                    .locks
-                    .lock(&format!("{}{KEY_LOCK_SUFFIX}", row.key), true)
-                {
-                    Ok(lock) => Some(lock),
-                    Err(CacheError::LockBusy) => None,
-                    Err(error) => return Err(error),
-                };
-                if let Some(lock) = lock {
-                    let (path, bytes) = current_entry_record(transaction, &row.key)?
-                        .ok_or(CacheError::CorruptDatabase)?;
-                    retired::record(transaction, &self.inner.entries, &row.key, &path, bytes)?;
-                    if transaction.execute("DELETE FROM entries WHERE key=?1", [&row.key])? != 1 {
-                        return Err(CacheError::CorruptDatabase);
-                    }
-                    drop(lock);
-                    *cursor = Some(row);
-                    return Ok(true);
+            if row.key != key.as_str()
+                && !active_checkpoint_in(transaction, &row.key)?
+                && let Some(lock) = self.inner.try_lock_key(&row.key)?
+            {
+                let (path, bytes) = current_entry_record(transaction, &row.key)?
+                    .ok_or(CacheError::CorruptDatabase)?;
+                retired::record(transaction, &self.inner.entries, &row.key, &path, bytes)?;
+                if transaction.execute("DELETE FROM entries WHERE key=?1", [&row.key])? != 1 {
+                    return Err(CacheError::CorruptDatabase);
                 }
+                drop(lock);
+                *cursor = Some(row);
+                return Ok(true);
             }
             *cursor = Some(row);
         }
@@ -952,24 +948,15 @@ impl Cache {
             let connection = database::open_connection(&self.inner.state_root)?;
             let mut cursor = None;
             while let Some(row) = next_lru_row(&connection, cursor.as_ref())? {
-                if row.key != key.as_str() {
-                    let lock = match self
-                        .inner
-                        .locks
-                        .lock(&format!("{}{KEY_LOCK_SUFFIX}", row.key), true)
-                    {
-                        Ok(lock) => Some(lock),
-                        Err(CacheError::LockBusy) => None,
-                        Err(error) => return Err(error),
-                    };
-                    if let Some(lock) = lock {
-                        if !active_checkpoint_in(&connection, &row.key)? {
-                            required_bytes = required_bytes
-                                .checked_sub(row.bytes)
-                                .ok_or(CacheError::CorruptDatabase)?;
-                        }
-                        drop(lock);
+                if row.key != key.as_str()
+                    && let Some(lock) = self.inner.try_lock_key(&row.key)?
+                {
+                    if !active_checkpoint_in(&connection, &row.key)? {
+                        required_bytes = required_bytes
+                            .checked_sub(row.bytes)
+                            .ok_or(CacheError::CorruptDatabase)?;
                     }
+                    drop(lock);
                 }
                 cursor = Some(row);
                 if required_bytes <= self.inner.max_bytes {
@@ -1007,38 +994,27 @@ impl Cache {
                     required_bytes: remaining,
                 });
             };
-            if row.key != key.as_str() {
-                let lock = match self
-                    .inner
-                    .locks
-                    .lock(&format!("{}{KEY_LOCK_SUFFIX}", row.key), true)
-                {
-                    Ok(lock) => Some(lock),
-                    Err(CacheError::LockBusy) => None,
-                    Err(error) => return Err(error),
-                };
-                if let Some(lock) = lock {
-                    if !active_checkpoint_in(&transaction, &row.key)? {
-                        let (path, stored_bytes) = current_entry_record(&transaction, &row.key)?
+            if row.key != key.as_str()
+                && let Some(lock) = self.inner.try_lock_key(&row.key)?
+            {
+                if !active_checkpoint_in(&transaction, &row.key)? {
+                    let (path, stored_bytes) = current_entry_record(&transaction, &row.key)?
+                        .ok_or(CacheError::CorruptDatabase)?;
+                    let bytes = nonnegative(stored_bytes)?;
+                    retired::record(
+                        &transaction,
+                        &self.inner.entries,
+                        &row.key,
+                        &path,
+                        stored_bytes,
+                    )?;
+                    if transaction.execute("DELETE FROM entries WHERE key = ?1", [&row.key])? == 1 {
+                        remaining = remaining
+                            .checked_sub(bytes)
                             .ok_or(CacheError::CorruptDatabase)?;
-                        let bytes = nonnegative(stored_bytes)?;
-                        retired::record(
-                            &transaction,
-                            &self.inner.entries,
-                            &row.key,
-                            &path,
-                            stored_bytes,
-                        )?;
-                        if transaction.execute("DELETE FROM entries WHERE key = ?1", [&row.key])?
-                            == 1
-                        {
-                            remaining = remaining
-                                .checked_sub(bytes)
-                                .ok_or(CacheError::CorruptDatabase)?;
-                        }
                     }
-                    drop(lock);
                 }
+                drop(lock);
             }
             cursor = Some(row);
         }
@@ -1094,17 +1070,9 @@ impl Cache {
         remaining: &mut u64,
         report: &mut PruneReport,
     ) -> Result<()> {
-        let lock = match self
-            .inner
-            .locks
-            .lock(&format!("{key}{KEY_LOCK_SUFFIX}"), true)
-        {
-            Ok(lock) => lock,
-            Err(CacheError::LockBusy) => {
-                report.skipped_locked = report.skipped_locked.saturating_add(1);
-                return Ok(());
-            }
-            Err(error) => return Err(error),
+        let Some(lock) = self.inner.try_lock_key(key)? else {
+            report.skipped_locked = report.skipped_locked.saturating_add(1);
+            return Ok(());
         };
         let mut connection = database::open_writer(&self.inner.state_root)?;
         let transaction = connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
@@ -1161,48 +1129,27 @@ impl Cache {
     }
 
     fn cleanup_retired_generations(&self) -> Result<()> {
-        let connection = database::open_connection(&self.inner.state_root)?;
-        let mut cursor = None;
-        while let Some(key) =
-            next_maintenance_key(&connection, MaintenanceKeys::Retired, cursor.as_deref())?
-        {
-            let lock = match self
-                .inner
-                .locks
-                .lock(&format!("{key}{KEY_LOCK_SUFFIX}"), true)
-            {
-                Ok(lock) => Some(lock),
-                Err(CacheError::LockBusy) => None,
-                Err(error) => return Err(error),
-            };
-            if let Some(lock) = lock {
-                retired::cleanup_key(&self.inner, &key)?;
-                drop(lock);
-            }
-            cursor = Some(key);
-        }
-        Ok(())
+        self.for_each_maintenance_key(MaintenanceKeys::Retired, |key| {
+            retired::cleanup_key(&self.inner, key)
+        })
     }
 
     fn cleanup_stale_reservations(&self) -> Result<()> {
+        self.for_each_maintenance_key(MaintenanceKeys::Reservations, |key| {
+            self.clear_stale_execution(key)
+        })
+    }
+
+    fn for_each_maintenance_key(
+        &self,
+        source: MaintenanceKeys,
+        mut action: impl FnMut(&str) -> Result<()>,
+    ) -> Result<()> {
         let connection = database::open_connection(&self.inner.state_root)?;
         let mut cursor = None;
-        while let Some(key) = next_maintenance_key(
-            &connection,
-            MaintenanceKeys::Reservations,
-            cursor.as_deref(),
-        )? {
-            let lock = match self
-                .inner
-                .locks
-                .lock(&format!("{key}{KEY_LOCK_SUFFIX}"), true)
-            {
-                Ok(lock) => Some(lock),
-                Err(CacheError::LockBusy) => None,
-                Err(error) => return Err(error),
-            };
-            if let Some(lock) = lock {
-                self.clear_stale_execution(&key)?;
+        while let Some(key) = next_maintenance_key(&connection, source, cursor.as_deref())? {
+            if let Some(lock) = self.inner.try_lock_key(&key)? {
+                action(&key)?;
                 drop(lock);
             }
             cursor = Some(key);
@@ -1309,14 +1256,8 @@ impl Cache {
             if !is_sha256_digest(&key) {
                 continue;
             }
-            let lock = match self
-                .inner
-                .locks
-                .lock(&format!("{key}{KEY_LOCK_SUFFIX}"), true)
-            {
-                Ok(lock) => lock,
-                Err(CacheError::LockBusy) => continue,
-                Err(error) => return Err(error),
+            let Some(lock) = self.inner.try_lock_key(&key)? else {
+                continue;
             };
             self.clear_stale_execution(&key)?;
             let staging_key = self.inner.staging.open_child(&key)?;
@@ -1341,14 +1282,8 @@ impl Cache {
             if !is_sha256_digest(&key) {
                 return Err(CacheError::UnsafePath("entry key is invalid"));
             }
-            let lock = match self
-                .inner
-                .locks
-                .lock(&format!("{key}{KEY_LOCK_SUFFIX}"), true)
-            {
-                Ok(lock) => lock,
-                Err(CacheError::LockBusy) => continue,
-                Err(error) => return Err(error),
+            let Some(lock) = self.inner.try_lock_key(&key)? else {
+                continue;
             };
             let connection = database::open_connection(&self.inner.state_root)?;
             validate_references(&connection, &self.inner.entries, &key)?;
