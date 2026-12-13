@@ -7,10 +7,10 @@ import unittest
 from pathlib import Path
 from unittest.mock import patch
 
+from benchmarks.refine_benchmark import case_command, collect, prepare
 from benchmarks.runner.catalogue import hash_file
 from benchmarks.runner.refine_fixtures import FixtureSizes, generate
 from benchmarks.runner.refine_validation import CASE_INPUTS, summarize, validate_case
-from benchmarks.refine_benchmark import case_command, collect, prepare
 
 
 class RefineValidationTests(unittest.TestCase):

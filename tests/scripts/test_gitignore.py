@@ -1,7 +1,8 @@
 """Check local-data exclusions without hiding build inputs or test fixtures."""
-from pathlib import Path
+
 import shutil
 import subprocess
+from pathlib import Path
 
 import pytest
 
@@ -10,23 +11,23 @@ ROOT = Path(__file__).resolve().parents[2]
 
 @pytest.fixture
 def repository(tmp_path):
-    subprocess.run(
-        ["git", "init", "--quiet", "--template=", str(tmp_path)], check=True,
-        capture_output=True,
-    )
+    subprocess.run(["git", "init", "--quiet", "--template=", str(tmp_path)], check=True, capture_output=True)
     shutil.copyfile(ROOT / ".gitignore", tmp_path / ".gitignore")
     return tmp_path
+
+
+def check_ignore(repository, *paths):
+    return subprocess.run(
+        ["git", "-c", "core.excludesFile=", "check-ignore", "--no-index", "--stdin"],
+        input="\n".join(paths) + "\n", cwd=repository, capture_output=True, text=True, check=False,
+    )
 
 
 @pytest.mark.parametrize("directory", [
     "pcap_samples", "tests/pcaps", "review", "docs", "notes", "reports", "investigations",
 ])
 def test_private_directories_ignore_arbitrary_nested_files(repository, directory):
-    result = subprocess.run(
-        ["git", "-c", "core.excludesFile=", "check-ignore", "--no-index",
-         f"{directory}/nested/arbitrary.payload"],
-        cwd=repository, capture_output=True, text=True,
-    )
+    result = check_ignore(repository, f"{directory}/nested/arbitrary.payload")
     assert result.returncode == 0, result.stderr
 
 
@@ -39,10 +40,7 @@ def test_existing_local_outputs_and_private_files_remain_ignored(repository):
         ".env.local", "trace.log", "nested/__pycache__/module.pyc",
         ".pytest_cache/state", ".ruff_cache/state",
     ]
-    result = subprocess.run(
-        ["git", "-c", "core.excludesFile=", "check-ignore", "--no-index", "--stdin"],
-        input="\n".join(paths) + "\n", cwd=repository, capture_output=True, text=True,
-    )
+    result = check_ignore(repository, *paths)
     assert result.returncode == 0, result.stderr
     assert set(result.stdout.splitlines()) == set(paths)
 
@@ -56,10 +54,7 @@ def test_source_and_deliberate_binary_fixtures_remain_trackable(repository):
         "benchmarks/package_release.py", ".github/workflows/release-linux.yml",
         "crates/example/review/input.bin", "crates/example/docs/input.bin",
     ]
-    result = subprocess.run(
-        ["git", "-c", "core.excludesFile=", "check-ignore", "--no-index", "--stdin"],
-        input="\n".join(paths) + "\n", cwd=repository, capture_output=True, text=True,
-    )
+    result = check_ignore(repository, *paths)
     assert result.returncode == 1, result.stderr
     assert result.stdout == ""
 
@@ -70,8 +65,5 @@ def test_source_and_deliberate_binary_fixtures_remain_trackable(repository):
     "nested/deeper/sample.cap",
 ])
 def test_capture_files_are_ignored_at_every_directory_depth(repository, path):
-    result = subprocess.run(
-        ["git", "-c", "core.excludesFile=", "check-ignore", "--no-index", path],
-        cwd=repository, capture_output=True, text=True,
-    )
+    result = check_ignore(repository, path)
     assert result.returncode == 0, result.stderr

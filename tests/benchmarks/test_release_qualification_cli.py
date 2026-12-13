@@ -4,7 +4,12 @@ import hashlib
 
 import pytest
 
-from benchmarks.qualification.cli import check_export, check_progress, check_stdout, check_packaged_startup
+from benchmarks.qualification.cli import (
+    check_export,
+    check_packaged_startup,
+    check_progress,
+    check_stdout,
+)
 from benchmarks.qualification.fixture import BODY, http_capture
 from benchmarks.runner.capture import packet_index
 

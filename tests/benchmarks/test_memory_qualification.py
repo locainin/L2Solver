@@ -4,11 +4,11 @@ import hashlib
 import json
 import subprocess
 import sys
-from pathlib import Path
 
 import pytest
 
 import benchmarks.memory_qualification as qualification
+from benchmarks.runner.catalogue import read_json_bytes
 from tests.benchmarks.recovery_support import oracle_artifact, provenance, write_export
 from tests.benchmarks.runner.test_memory_qualification import make_challenge_trial
 
@@ -17,13 +17,36 @@ def digest(data):
     return hashlib.sha256(data).hexdigest()
 
 
+def mutate_json(path, mutator):
+    document = json.loads(path.read_text())
+    mutator(document)
+    path.write_text(json.dumps(document))
+
+
+def cpu_hierarchy(scope, quota, *, parent_quota=None):
+    limits = [
+        {"path": f"{scope}/workload", "quota_us": None, "period_us": None},
+        {"path": scope, "quota_us": quota, "period_us": 100000},
+    ]
+    if parent_quota is not None:
+        limits.append({"path": "/slice", "quota_us": parent_quota, "period_us": 100000})
+    limits.append({"path": "/", "quota_us": None, "period_us": None})
+    return {
+        "limits_complete": False,
+        "effective_visible_quota": {"quota_us": parent_quota or quota, "period_us": 100000},
+        "limits": limits,
+    }
+
+
 def sample_artifacts():
     archive = b"synthetic archive"
     members = [("first.txt", b"first member"), ("second.bin", b"second member")]
     rows = [{"file": "archive.zip", "bytes": archive, "provenance": [provenance("case-1", 1, "record_candidate")]}]
     rows.extend(
-        {"file": f"artifact-{index}", "bytes": data,
-         "provenance": [provenance("case-1", index, "archive_member", archive_node=1, utf8_name=name)]}
+        {
+            "file": f"artifact-{index}", "bytes": data,
+            "provenance": [provenance("case-1", index, "archive_member", archive_node=1, utf8_name=name)],
+        }
         for index, (name, data) in enumerate(members, start=2)
     )
     return rows, oracle_artifact(archive, members)
@@ -74,8 +97,7 @@ def matrix_inputs(tmp_path, monkeypatch):
     return {
         "directory": tmp_path / "matrix", "source_root": source, "binary": binary,
         "capture": capture, "oracle": oracle, "reference": reference, "package_receipt": package,
-        "cpu_quota_percent": 200,
-        "max_log_bytes": 16 * 1024 * 1024,
+        "cpu_quota_percent": 200, "max_log_bytes": 16 * 1024 * 1024,
     }
 
 
@@ -83,13 +105,12 @@ def test_preparation_produces_six_scoped_commands_without_running_them(matrix_in
     plan = qualification.prepare_matrix(**matrix_inputs, timeout=180)
     scenarios = plan["scenarios"]
     assert set(scenarios) == {
-        f"challenge-{profile}-jobs-{jobs}"
-        for profile in ("normal", "deep") for jobs in (1, 2, 4)
+        f"challenge-{profile}-jobs-{jobs}" for profile in ("normal", "deep") for jobs in (1, 2, 4)
     }
     for name, scenario in scenarios.items():
         assert scenario["command"][0] == str(matrix_inputs["binary"].resolve())
         assert "--no-cache" in scenario["command"]
-        assert scenario["scope_command"][0:2] == ["systemd-run", "--user"]
+        assert scenario["scope_command"][:2] == ["systemd-run", "--user"]
         assert "CPUQuota=200%" in scenario["scope_command"]
         assert scenario["scope_command"][scenario["scope_command"].index("--max-log-bytes") + 1] == str(matrix_inputs["max_log_bytes"])
         assert scenario["scope_command"][-len(scenario["command"]):] == scenario["command"]
@@ -104,18 +125,18 @@ def test_unrun_matrix_is_blocked_and_never_claims_gate_completion(matrix_inputs)
     assert result["memory_gate"] == "incomplete"
 
 
-def test_modified_binary_after_preparation_invalidates_matrix(matrix_inputs):
+@pytest.mark.parametrize("target", ["binary", "capture", "reference", "oracle"])
+def test_modified_input_after_preparation_invalidates_matrix(matrix_inputs, target):
     qualification.prepare_matrix(**matrix_inputs, timeout=180)
-    matrix_inputs["binary"].write_bytes(b"different executable")
-    result = qualification.collect_matrix(matrix_inputs["directory"])
-    assert result["status"] == "failed"
-    assert "identity" in result["failures"]
-
-
-def test_modified_capture_after_preparation_invalidates_matrix(matrix_inputs):
-    qualification.prepare_matrix(**matrix_inputs, timeout=180)
-    capture = matrix_inputs["capture"]
-    capture.write_bytes(b"x" * capture.stat().st_size)
+    if target == "binary":
+        matrix_inputs["binary"].write_bytes(b"different executable")
+    elif target == "capture":
+        capture = matrix_inputs["capture"]
+        capture.write_bytes(b"x" * capture.stat().st_size)
+    elif target == "reference":
+        mutate_json(matrix_inputs["reference"], lambda doc: doc.__setitem__("expected_cases", 2))
+    else:
+        mutate_json(matrix_inputs["oracle"], lambda doc: doc["artifacts"][0]["members"].pop())
     result = qualification.collect_matrix(matrix_inputs["directory"])
     assert result["status"] == "failed"
     assert "identity" in result["failures"]
@@ -130,23 +151,33 @@ def test_recorded_command_cannot_claim_another_workload(matrix_inputs):
     assert "command" in result["scenarios"][scenario.name]["failures"]
 
 
-def test_preparation_rejects_a_package_for_another_binary(matrix_inputs):
-    package = matrix_inputs["package_receipt"]
-    receipt = json.loads(package.read_text())
-    receipt["candidate_checks"]["package"]["binary_sha256"] = "0" * 64
-    package.write_text(json.dumps(receipt))
-    with pytest.raises(ValueError, match="package"):
-        qualification.prepare_matrix(**matrix_inputs, timeout=180)
-    assert not matrix_inputs["directory"].exists()
+EXPECTATION_TAMPER_CASES = [
+    ("package_receipt", lambda d: d["candidate_checks"]["package"].__setitem__("binary_sha256", "0" * 64), "package"),
+    ("package_receipt", lambda d: d["identity"].__setitem__("source_commit", "f" * 40), "package identity"),
+    ("package_receipt", lambda d: d["identity"].__setitem__("lock_sha256", "f" * 64), "package identity"),
+    ("package_receipt", lambda d: d["identity"].__setitem__("fuzz_lock_sha256", "f" * 64), "package identity"),
+    ("reference", lambda d: d["artifacts"][0].__setitem__("byte_length", 1 << 40), "artifact identities"),
+    ("reference", lambda d: d.__setitem__("artifacts", d["artifacts"] * 2000), "artifact identities"),
+    ("reference", lambda d: d["capture"].__setitem__("sha256", "0" * 64), "capture"),
+    ("reference", lambda d: d["capture"].__setitem__("sha256", "not-a-hash"), "capture"),
+    ("reference", lambda d: d["capture"].__setitem__("byte_length", 1), "capture"),
+    ("reference", lambda d: d["capture"].__setitem__("byte_length", True), "capture"),
+    ("reference", lambda d: d["capture"].__setitem__("byte_length", 0), "capture"),
+    ("reference", lambda d: (d.__setitem__("schema_version", 1), d.pop("capture"), d.pop("expected_cases")), "reference"),
+    ("reference", lambda d: d.__setitem__("expected_cases", None), "case"),
+    ("reference", lambda d: d.__setitem__("expected_cases", True), "case"),
+    ("reference", lambda d: d.__setitem__("expected_cases", 0), "case"),
+    ("reference", lambda d: d.__setitem__("expected_cases", -1), "case"),
+    ("reference", lambda d: d.__setitem__("expected_cases", 1.5), "case"),
+    ("reference", lambda d: d["artifacts"].pop(0), "oracle"),
+    ("reference", lambda d: d["artifacts"].pop(1), "oracle"),
+]
 
 
-@pytest.mark.parametrize("field", ["source_commit", "lock_sha256", "fuzz_lock_sha256"])
-def test_preparation_rejects_package_for_different_source_or_locks(matrix_inputs, field):
-    package = matrix_inputs["package_receipt"]
-    receipt = json.loads(package.read_text())
-    receipt["identity"][field] = "f" * len(receipt["identity"][field])
-    package.write_text(json.dumps(receipt))
-    with pytest.raises(ValueError, match="package identity"):
+@pytest.mark.parametrize("input_name,mutator,pattern", EXPECTATION_TAMPER_CASES)
+def test_preparation_rejects_invalid_expectations(matrix_inputs, input_name, mutator, pattern):
+    mutate_json(matrix_inputs[input_name], mutator)
+    with pytest.raises(ValueError, match=pattern):
         qualification.prepare_matrix(**matrix_inputs, timeout=180)
     assert not matrix_inputs["directory"].exists()
 
@@ -158,131 +189,34 @@ def test_preparation_rejects_a_dirty_source_tree(matrix_inputs, monkeypatch):
     assert not matrix_inputs["directory"].exists()
 
 
-def test_preparation_rejects_artifact_references_beyond_the_validator_budget(matrix_inputs):
-    reference = matrix_inputs["reference"]
-    value = json.loads(reference.read_text())
-    value["artifacts"][0]["byte_length"] = 1 << 40
-    reference.write_text(json.dumps(value))
-    with pytest.raises(ValueError, match="artifact identities"):
-        qualification.prepare_matrix(**matrix_inputs, timeout=180)
-
-
-def test_preparation_rejects_artifact_references_above_the_count_limit(matrix_inputs):
-    reference = matrix_inputs["reference"]
-    document = json.loads(reference.read_text())
-    document["artifacts"] *= 2000
-    reference.write_text(json.dumps(document))
-    with pytest.raises(ValueError, match="artifact identities"):
-        qualification.prepare_matrix(**matrix_inputs, timeout=180)
-    assert not matrix_inputs["directory"].exists()
-
-
-@pytest.mark.parametrize("field,value", [
-    ("sha256", "0" * 64), ("sha256", "not-a-hash"),
-    ("byte_length", 1), ("byte_length", True), ("byte_length", 0),
+@pytest.mark.parametrize("input_name,replace_dir,pattern", [
+    ("reference", False, "changed"),
+    ("oracle", False, "changed"),
+    ("package_receipt", False, "changed"),
+    ("reference", True, "regular file"),
 ])
-def test_preparation_rejects_invalid_or_mismatched_capture_identity(matrix_inputs, field, value):
-    reference = matrix_inputs["reference"]
-    document = json.loads(reference.read_text())
-    document["capture"][field] = value
-    reference.write_text(json.dumps(document))
-    with pytest.raises(ValueError, match="capture"):
-        qualification.prepare_matrix(**matrix_inputs, timeout=180)
-    assert not matrix_inputs["directory"].exists()
-
-
-def test_preparation_rejects_a_reference_without_capture_or_case_expectations(matrix_inputs):
-    reference = matrix_inputs["reference"]
-    document = json.loads(reference.read_text())
-    reference.write_text(json.dumps({"schema_version": 1, "artifacts": document["artifacts"]}))
-    with pytest.raises(ValueError, match="reference"):
-        qualification.prepare_matrix(**matrix_inputs, timeout=180)
-    assert not matrix_inputs["directory"].exists()
-
-
-@pytest.mark.parametrize("value", [None, True, 0, -1, 1.5])
-def test_preparation_requires_a_positive_integer_case_count(matrix_inputs, value):
-    reference = matrix_inputs["reference"]
-    document = json.loads(reference.read_text())
-    document["expected_cases"] = value
-    reference.write_text(json.dumps(document))
-    with pytest.raises(ValueError, match="case"):
-        qualification.prepare_matrix(**matrix_inputs, timeout=180)
-    assert not matrix_inputs["directory"].exists()
-
-
-@pytest.mark.parametrize("part", ["artifact", "member"])
-def test_preparation_rejects_oracle_items_missing_from_reference(matrix_inputs, part):
-    reference = matrix_inputs["reference"]
-    document = json.loads(reference.read_text())
-    del document["artifacts"][0 if part == "artifact" else 1]
-    reference.write_text(json.dumps(document))
-    with pytest.raises(ValueError, match="oracle"):
-        qualification.prepare_matrix(**matrix_inputs, timeout=180)
-    assert not matrix_inputs["directory"].exists()
-
-
-def test_changing_reference_after_preparation_invalidates_matrix(matrix_inputs):
-    qualification.prepare_matrix(**matrix_inputs, timeout=180)
-    reference = matrix_inputs["reference"]
-    document = json.loads(reference.read_text())
-    document["expected_cases"] = 2
-    reference.write_text(json.dumps(document))
-    result = qualification.collect_matrix(matrix_inputs["directory"])
-    assert result["status"] == "failed"
-    assert "identity" in result["failures"]
-
-
-def test_changing_oracle_after_preparation_invalidates_matrix(matrix_inputs):
-    qualification.prepare_matrix(**matrix_inputs, timeout=180)
-    oracle = matrix_inputs["oracle"]
-    document = json.loads(oracle.read_text())
-    document["artifacts"][0]["members"].pop()
-    oracle.write_text(json.dumps(document))
-    result = qualification.collect_matrix(matrix_inputs["directory"])
-    assert result["status"] == "failed"
-    assert "identity" in result["failures"]
-
-
-@pytest.mark.parametrize("input_name", ["reference", "oracle", "package_receipt"])
-def test_preparation_rejects_an_expectation_file_changed_while_reading(matrix_inputs, monkeypatch, input_name):
-    from benchmarks.runner.catalogue import read_json_bytes
-
+def test_preparation_rejects_input_changed_while_reading(matrix_inputs, monkeypatch, input_name, replace_dir, pattern):
     target = matrix_inputs[input_name]
 
-    def change_after_read(path, maximum):
+    def tamper_after_read(path, maximum):
         raw = read_json_bytes(path, maximum)
         if path == target:
-            document = json.loads(raw)
-            if input_name == "reference":
-                document["expected_cases"] = 4
-            elif input_name == "oracle":
-                document["artifacts"][0]["members"][0]["member_name"] = "other.txt"
+            if replace_dir:
+                target.unlink()
+                target.mkdir()
             else:
-                document["identity"]["source_commit"] = "b" * 40
-            target.write_text(json.dumps(document))
+                document = json.loads(raw)
+                if input_name == "reference":
+                    document["expected_cases"] = 4
+                elif input_name == "oracle":
+                    document["artifacts"][0]["members"][0]["member_name"] = "other.txt"
+                else:
+                    document["identity"]["source_commit"] = "b" * 40
+                target.write_text(json.dumps(document))
         return raw
 
-    monkeypatch.setattr(qualification, "read_json_bytes", change_after_read, raising=False)
-    with pytest.raises(ValueError, match="changed"):
-        qualification.prepare_matrix(**matrix_inputs, timeout=180)
-    assert not matrix_inputs["directory"].exists()
-
-
-def test_preparation_rejects_an_input_replaced_with_a_directory(matrix_inputs, monkeypatch):
-    from benchmarks.runner.catalogue import read_json_bytes
-
-    target = matrix_inputs["reference"]
-
-    def replace_after_read(path, maximum):
-        raw = read_json_bytes(path, maximum)
-        if path == target:
-            target.unlink()
-            target.mkdir()
-        return raw
-
-    monkeypatch.setattr(qualification, "read_json_bytes", replace_after_read, raising=False)
-    with pytest.raises(ValueError, match="regular file"):
+    monkeypatch.setattr(qualification, "read_json_bytes", tamper_after_read, raising=False)
+    with pytest.raises(ValueError, match=pattern):
         qualification.prepare_matrix(**matrix_inputs, timeout=180)
     assert not matrix_inputs["directory"].exists()
 
@@ -296,40 +230,23 @@ def test_preparation_never_reuses_or_cleans_an_existing_directory(matrix_inputs)
     assert marker.read_text() == "unchanged"
 
 
-def test_cpu_scope_limit_is_observed_separately_from_the_request():
-    hierarchy = {
-        "limits_complete": False,
-        "effective_visible_quota": {"quota_us": 100000, "period_us": 100000},
-        "limits": [
-            {"path": "/slice/run-owned.scope/workload", "quota_us": None, "period_us": None},
-            {"path": "/slice/run-owned.scope", "quota_us": 200000, "period_us": 100000},
-            {"path": "/slice", "quota_us": 100000, "period_us": 100000},
-            {"path": "/", "quota_us": None, "period_us": None},
-        ],
-    }
-    receipt = {"cgroup": {"hierarchy": {"limits": [{"path": hierarchy["limits"][0]["path"]}]},
-                           "cpu_hierarchy": hierarchy, "cpu_hierarchy_after": hierarchy}}
+def test_cpu_scope_limit_observation():
+    hierarchy = cpu_hierarchy("/slice/run-owned.scope", 200000, parent_quota=100000)
+    receipt = {"cgroup": {
+        "hierarchy": {"limits": [{"path": "/slice/run-owned.scope/workload"}]},
+        "cpu_hierarchy": hierarchy, "cpu_hierarchy_after": hierarchy,
+    }}
     assert qualification._cpu_scope_status(receipt, 200) == "observed"
     hierarchy["limits"][1]["quota_us"] = 100000
     assert qualification._cpu_scope_status(receipt, 200) == "failed"
-
-
-def test_missing_cpu_scope_observation_is_blocked():
     assert qualification._cpu_scope_status({"cgroup": {}}, 200) == "blocked"
 
-
-def test_cpu_observation_from_a_different_cgroup_is_rejected():
-    cpu = {
-        "limits_complete": False, "effective_visible_quota": {"quota_us": 200000, "period_us": 100000},
-        "limits": [
-            {"path": "/run-other.scope/workload", "quota_us": None, "period_us": None},
-            {"path": "/run-other.scope", "quota_us": 200000, "period_us": 100000},
-            {"path": "/", "quota_us": None, "period_us": None},
-        ],
-    }
-    receipt = {"cgroup": {"hierarchy": {"limits": [{"path": "/run-current.scope/workload"}]},
-                           "cpu_hierarchy": cpu, "cpu_hierarchy_after": cpu}}
-    assert qualification._cpu_scope_status(receipt, 200) == "failed"
+    other_cpu = cpu_hierarchy("/run-other.scope", 200000)
+    mismatched = {"cgroup": {
+        "hierarchy": {"limits": [{"path": "/run-current.scope/workload"}]},
+        "cpu_hierarchy": other_cpu, "cpu_hierarchy_after": other_cpu,
+    }}
+    assert qualification._cpu_scope_status(mismatched, 200) == "failed"
 
 
 def test_collector_checks_real_trial_files_and_keeps_other_trials_blocked(matrix_inputs):
@@ -339,27 +256,22 @@ def test_collector_checks_real_trial_files_and_keeps_other_trials_blocked(matrix
     rows, _ = sample_artifacts()
     write_export(trial / "output", artifact_rows=rows)
     manifest_path = trial / "output" / "manifest.json"
+    mutate_json(manifest_path, lambda doc: (
+        doc.update({
+            "export_status": "partial", "full_source_coverage": {"omitted_frames": 2},
+            "discovery_coverage": {"recovery": {"record_learning_frames_not_sampled": 1}},
+            "omitted_artifact_references": {"details": [], "unidentified": 0},
+            "incomplete_components": [{"component": "capture", "reason": "missing frames"}],
+        }),
+        doc["evidence"]["coverage"].update({"selected_cases": 3, "retained_cases": 3, "omitted_cases": 0}),
+    ))
     manifest = json.loads(manifest_path.read_text())
-    manifest.update({
-        "export_status": "partial", "full_source_coverage": {"omitted_frames": 2},
-        "discovery_coverage": {"recovery": {"record_learning_frames_not_sampled": 1}},
-        "omitted_artifact_references": {"details": [], "unidentified": 0},
-        "incomplete_components": [{"component": "capture", "reason": "missing frames"}],
-    })
-    manifest["evidence"]["coverage"].update({"selected_cases": 3, "retained_cases": 3, "omitted_cases": 0})
-    manifest_path.write_text(json.dumps(manifest))
+
     observed = make_challenge_trial()
     receipt = observed["cgroup_receipt"]
     receipt["command"] = plan["scenarios"][name]["command"]
     receipt["max_log_bytes"] = matrix_inputs["max_log_bytes"]
-    cpu = {
-        "limits_complete": False, "effective_visible_quota": {"quota_us": 200000, "period_us": 100000},
-        "limits": [
-            {"path": "/run-owned.scope/workload", "quota_us": None, "period_us": None},
-            {"path": "/run-owned.scope", "quota_us": 200000, "period_us": 100000},
-            {"path": "/", "quota_us": None, "period_us": None},
-        ],
-    }
+    cpu = cpu_hierarchy("/run-owned.scope", 200000)
     receipt["cgroup"]["cpu_hierarchy"] = cpu
     receipt["cgroup"]["cpu_hierarchy_after"] = cpu
     memory_hierarchy = receipt["cgroup"]["hierarchy"]
@@ -368,6 +280,7 @@ def test_collector_checks_real_trial_files_and_keeps_other_trials_blocked(matrix
     receipt["cgroup"]["hierarchy_after"] = memory_hierarchy
     (trial / "cgroup.json").write_text(json.dumps(receipt))
     (trial / "stdout.log").write_bytes(b"")
+
     memory = observed["progress"]["memory_admission"]
     event = {
         "created_at_unix_ms": 123,
@@ -381,7 +294,6 @@ def test_collector_checks_real_trial_files_and_keeps_other_trials_blocked(matrix
     (trial / "stderr.log").write_text(json.dumps(event) + "\n")
 
     result = qualification.collect_matrix(matrix_inputs["directory"])
-
     assert result["status"] == "blocked"
     assert result["scenarios"][name]["status"] == "passed"
     assert result["scenarios"][name]["oracle"]["accepted"] is True
