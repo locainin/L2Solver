@@ -48,7 +48,7 @@ impl Budget {
 
     /// Start a budget after the capture handle has been opened
     pub fn new(packets: u32, duration: Duration, started_at: Instant) -> Self {
-        // The receive opener validates both limits before opening libpcap
+        // The receive opener validates both limits before opening the socket
         debug_assert!(Self::validate_packet_count(packets).is_ok());
         debug_assert!(Self::validate_duration(duration).is_ok());
         Self {
@@ -80,6 +80,12 @@ impl Budget {
         };
         self.stop_reason = Some(reason);
         Some(reason)
+    }
+
+    /// Return the remaining wall-clock time before the deadline expires
+    #[must_use]
+    pub fn remaining_duration(&self, now: Instant) -> Duration {
+        self.deadline.saturating_duration_since(now)
     }
 
     /// Return the normal stop reason after the receive loop reaches EOF

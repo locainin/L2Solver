@@ -11,11 +11,11 @@ workspace = true
 [dependencies]
 l2-capture = { version = "=0.1.0", path = "../l2-capture" }
 l2-io = { version = "=0.1.0", path = "../l2-io" }
-pcap = "2.5"
 
 [target.'cfg(target_os = "linux")'.dependencies]
-nix = { version = "=0.31.3", features = ["net", "socket"] }
-rustix = { version = "=1.1.6", features = ["fs"] }
+nix = { version = "=0.31.3", features = ["net", "socket", "uio"] }
+rustix = { version = "=1.1.6", features = ["event", "fs"] }
+rscap = "=0.3.2"
 
 [target.'cfg(target_os = "linux")'.dev-dependencies]
 nix = { version = "=0.31.3", features = ["sched"] }

@@ -4,7 +4,8 @@ use super::budget::{Budget, DEFAULT_CAPTURE_DURATION, StopReason};
 use l2_capture::{CapturedFrame, LinkType};
 use l2_io::LinkIo;
 use std::{
-    io, thread,
+    io,
+    task::Poll,
     time::{Duration, Instant},
 };
 
@@ -12,11 +13,11 @@ use std::{
 #[path = "../tests/statistics/internal.rs"]
 mod statistics_tests;
 
-#[cfg(all(test, target_os = "linux"))]
+#[cfg(test)]
 #[path = "../tests/receive/delivery.rs"]
 mod delivery_tests;
 
-/// Libpcap counters with their evidence-strength limitation made explicit
+/// Kernel counters with their evidence-strength limitation made explicit
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct LiveStatistics {
     received: u32,
@@ -25,27 +26,42 @@ pub struct LiveStatistics {
 }
 
 impl LiveStatistics {
-    const fn from_pcap(statistics: pcap::Stat) -> Self {
+    const EMPTY: Self = Self::from_counters(0, 0, 0);
+
+    /// Reconstruct diagnostic totals reported by a supervised live link
+    #[must_use]
+    pub const fn from_counters(
+        received: u32,
+        capture_dropped: u32,
+        interface_dropped: u32,
+    ) -> Self {
         Self {
-            received: statistics.received,
-            capture_dropped: statistics.dropped,
-            interface_dropped: statistics.if_dropped,
+            received,
+            capture_dropped,
+            interface_dropped,
         }
     }
 
-    /// Return packets reported to the backend by libpcap
+    fn record(&mut self, received: u32, dropped: u32, interface_dropped: u32) {
+        // PACKET_STATISTICS resets on read, while the interface delta spans the session
+        self.received = self.received.saturating_add(received);
+        self.capture_dropped = self.capture_dropped.saturating_add(dropped);
+        self.interface_dropped = self.interface_dropped.max(interface_dropped);
+    }
+
+    /// Return packets reported by the socket
     #[must_use]
     pub const fn received(self) -> u32 {
         self.received
     }
 
-    /// Return capture-buffer drops reported by libpcap
+    /// Return capture-buffer drops reported by Linux
     #[must_use]
     pub const fn capture_dropped(self) -> u32 {
         self.capture_dropped
     }
 
-    /// Return interface drops reported by libpcap
+    /// Return interface drops reported by Linux
     #[must_use]
     pub const fn interface_dropped(self) -> u32 {
         self.interface_dropped
@@ -53,7 +69,7 @@ impl LiveStatistics {
 
     /// Return whether zero values prove the absence of loss
     ///
-    /// Libpcap exposes no availability bit for these fields, so its current
+    /// Interface drops cover all traffic and can miss counter resets, so these
     /// counters are diagnostic rather than authoritative completeness evidence
     #[must_use]
     pub const fn loss_counters_authoritative(self) -> bool {
@@ -62,11 +78,14 @@ impl LiveStatistics {
 }
 
 pub struct LiveLink {
-    capture: pcap::Capture<pcap::Active>,
+    capture: rscap::linux::l2::L2Socket,
+    scratch: crate::linux::Scratch,
+    totals: LiveStatistics,
+    initial_drops: u64,
     budget: Budget,
     interface_name: String,
     pinned_interface: super::interface::PinnedInterface,
-    /// Data-link identity checked after libpcap opens
+    /// Data-link identity checked after binding
     link_type: LinkType,
     interface_identity: super::interface::LiveInterfaceIdentity,
 }
@@ -94,39 +113,19 @@ impl LiveLink {
     ) -> Result<Self, io::Error> {
         Budget::validate_packet_count(packets).map_err(io::Error::other)?;
         Budget::validate_duration(duration).map_err(io::Error::other)?;
-        let device = pcap::Device::list()
-            .map_err(io::Error::other)?
-            .into_iter()
-            .find(|device| device.name == interface)
-            .ok_or_else(|| io::Error::other("unknown capture interface"))?;
         let pinned_interface = super::interface::pin(interface)?;
-        let capture = pcap::Capture::from_device(device)
-            .map_err(io::Error::other)?
-            .promisc(false)
-            .snaplen(65_535)
-            .timeout(100)
-            .immediate_mode(true)
-            .open()
-            .map_err(io::Error::other)?;
-        let link_type = checked_link_type(capture.get_datalink())?;
-        if !link_type.is_supported() {
-            return Err(io::Error::other(format!(
-                "unsupported live capture link type {link_type} ({})",
-                link_type.raw()
-            )));
-        }
-        capture
-            .direction(pcap::Direction::In)
-            .map_err(io::Error::other)?;
-        let interface_identity = super::interface::validate_capture(
-            &capture,
-            interface,
-            &pinned_interface,
-            u32::from(link_type.raw()),
-        )?;
-        let capture = capture.setnonblock().map_err(io::Error::other)?;
+        let initial_drops = pinned_interface.drops()?;
+        let capture = crate::linux::open_socket(interface)?;
+        let interface_identity =
+            super::interface::validate_capture(&capture, interface, &pinned_interface)?;
+        let link_type = LinkType::from_raw(
+            u16::try_from(interface_identity.datalink()).map_err(io::Error::other)?,
+        );
         Ok(Self {
             capture,
+            scratch: crate::linux::Scratch::new(),
+            totals: LiveStatistics::EMPTY,
+            initial_drops,
             budget: Budget::new(packets, duration, Instant::now()),
             interface_name: interface.to_owned(),
             pinned_interface,
@@ -147,13 +146,21 @@ impl LiveLink {
     /// Returns an error when source identity changed or capture statistics are unavailable
     pub fn statistics(&mut self) -> Result<LiveStatistics, io::Error> {
         self.revalidate_interface()?;
-        self.capture
-            .stats()
-            .map(LiveStatistics::from_pcap)
-            .map_err(io::Error::other)
+        let drops = self
+            .pinned_interface
+            .drops()?
+            .saturating_sub(self.initial_drops);
+        let delta = self.capture.packet_stats()?;
+        self.totals.record(
+            delta.received(),
+            delta.dropped(),
+            u32::try_from(drops).unwrap_or(u32::MAX),
+        );
+        self.revalidate_interface()?;
+        Ok(self.totals)
     }
 
-    /// Return the exact data-link layout reported by libpcap
+    /// Return the exact data-link layout reported by Linux
     #[must_use]
     pub const fn link_type(&self) -> LinkType {
         self.link_type
@@ -167,9 +174,7 @@ impl LiveLink {
     /// # Errors
     /// Returns an error when the retained descriptors, name binding, socket
     /// binding, or data-link layout no longer matches the identity opened
-    pub fn interface_identity(
-        &mut self,
-    ) -> Result<super::interface::LiveInterfaceIdentity, io::Error> {
+    pub fn interface_identity(&self) -> Result<super::interface::LiveInterfaceIdentity, io::Error> {
         self.revalidate_interface()?;
         Ok(self.interface_identity)
     }
@@ -182,6 +187,61 @@ impl LiveLink {
             &self.pinned_interface,
         )
     }
+
+    /// Wait for readiness for at most one poll interval within the live deadline
+    ///
+    /// # Errors
+    /// Returns an error if polling the capture descriptor fails
+    pub fn wait_for_packet(&self) -> io::Result<()> {
+        const POLL_INTERVAL: Duration = Duration::from_millis(100);
+        let remaining = self.budget.remaining_duration(Instant::now());
+        if remaining.is_zero() {
+            return Ok(());
+        }
+        // Wait for kernel packet readiness instead of sleeping on a fixed timer
+        let timeout = rustix::event::Timespec::try_from(remaining.min(POLL_INTERVAL))
+            .map_err(io::Error::other)?;
+        let mut fds = [rustix::event::PollFd::new(
+            &self.capture,
+            rustix::event::PollFlags::IN,
+        )];
+        match rustix::event::poll(&mut fds, Some(&timeout)) {
+            Ok(_) | Err(rustix::io::Errno::INTR) => Ok(()),
+            Err(error) => Err(io::Error::from(error)),
+        }
+    }
+
+    /// Attempt one receive without waiting for packet readiness
+    ///
+    /// An idle source returns `Pending`. Only the original capture budget
+    /// can end the stream with `Ready(None)`
+    ///
+    /// # Errors
+    /// Returns an error if capture, frame conversion or identity validation fails
+    pub fn try_recv(&mut self) -> io::Result<Poll<Option<CapturedFrame>>> {
+        // The budget decides whether EOF is a normal packet-limit or deadline stop
+        if self.budget.poll(Instant::now()).is_some() {
+            return Ok(Poll::Ready(None));
+        }
+        // Never expose bytes after the requested kernel object has changed
+        self.revalidate_interface()?;
+        let Some(frame) =
+            self.scratch
+                .receive(&self.capture, self.interface_identity, self.link_type)?
+        else {
+            return Ok(Poll::Pending);
+        };
+        // A change during acquisition invalidates the copied frame
+        self.revalidate_interface()?;
+        #[cfg(test)]
+        delivery_tests::before_delivery();
+        // A frame acquired too late cannot satisfy the packet limit
+        if self.budget.poll(Instant::now()).is_some() {
+            return Ok(Poll::Ready(None));
+        }
+        self.budget.consume_packet();
+        Ok(Poll::Ready(Some(frame)))
+    }
 }
 
 impl LinkIo for LiveLink {
@@ -189,53 +249,10 @@ impl LinkIo for LiveLink {
 
     fn recv(&mut self) -> Result<Option<CapturedFrame>, Self::Error> {
         loop {
-            // The budget decides whether EOF is a normal packet-limit or deadline stop
-            if self.budget.poll(Instant::now()).is_some() {
-                return Ok(None);
-            }
-            // Never expose bytes after the requested kernel object has changed
-            self.revalidate_interface()?;
-            match self.capture.next_packet() {
-                Ok(packet) => {
-                    let frame = super::packet::capture_with_link_type(
-                        self.interface_identity.source(),
-                        self.link_type,
-                        packet.data,
-                        packet.header.caplen,
-                        packet.header.len,
-                        packet.header.ts.tv_sec,
-                        packet.header.ts.tv_usec,
-                    )?;
-                    // A change during acquisition invalidates the copied frame
-                    self.revalidate_interface()?;
-                    #[cfg(all(test, target_os = "linux"))]
-                    delivery_tests::before_delivery();
-                    // A frame acquired too late cannot satisfy the packet limit
-                    if self.budget.poll(Instant::now()).is_some() {
-                        return Ok(None);
-                    }
-                    self.budget.consume_packet();
-                    return Ok(Some(frame));
-                }
-                // Only orchestration waits; the parsers and observation engine never sleep
-                Err(pcap::Error::TimeoutExpired) => {
-                    thread::sleep(Duration::from_millis(10));
-                }
-                Err(error @ pcap::Error::NoMorePackets) => {
-                    return Err(io::Error::new(io::ErrorKind::UnexpectedEof, error));
-                }
-                Err(error) => return Err(io::Error::other(error)),
+            match self.try_recv()? {
+                Poll::Ready(frame) => return Ok(frame),
+                Poll::Pending => self.wait_for_packet()?,
             }
         }
     }
-}
-
-fn checked_link_type(link_type: pcap::Linktype) -> io::Result<LinkType> {
-    let raw = u16::try_from(link_type.0).map_err(|_| {
-        io::Error::other(format!(
-            "unsupported live capture link type {}",
-            link_type.0
-        ))
-    })?;
-    Ok(LinkType::from_raw(raw))
 }

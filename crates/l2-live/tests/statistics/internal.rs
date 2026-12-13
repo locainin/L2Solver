@@ -1,29 +1,16 @@
 use super::LiveStatistics;
 
 #[test]
-fn libpcap_counters_without_loss_coverage() {
-    let statistics = LiveStatistics::from_pcap(pcap::Stat {
-        received: 17,
-        dropped: 0,
-        if_dropped: 0,
-    });
-
-    assert_eq!(statistics.received(), 17);
-    assert_eq!(statistics.capture_dropped(), 0);
-    assert_eq!(statistics.interface_dropped(), 0);
-    assert!(!statistics.loss_counters_authoritative());
-}
-
-#[test]
-fn libpcap_nonzero_loss_counters() {
-    let statistics = LiveStatistics::from_pcap(pcap::Stat {
-        received: 17,
-        dropped: 3,
-        if_dropped: 5,
-    });
-
-    assert_eq!(statistics.received(), 17);
-    assert_eq!(statistics.capture_dropped(), 3);
-    assert_eq!(statistics.interface_dropped(), 5);
-    assert!(!statistics.loss_counters_authoritative());
+fn counters_accumulate_without_claiming_completeness() {
+    let mut stats = LiveStatistics::EMPTY;
+    assert!(!stats.loss_counters_authoritative());
+    stats.record(17, 3, 5);
+    stats.record(4, 1, 6);
+    assert_eq!(stats.received(), 21);
+    assert_eq!(stats.capture_dropped(), 4);
+    assert_eq!(stats.interface_dropped(), 6);
+    stats.record(u32::MAX, u32::MAX, 0);
+    assert_eq!(stats.received(), u32::MAX);
+    assert_eq!(stats.capture_dropped(), u32::MAX);
+    assert_eq!(stats.interface_dropped(), 6);
 }

@@ -75,7 +75,9 @@ fn expired_deadline_stops_after_loopback_traffic() -> Result<(), Box<dyn std::er
     let receiver = UdpSocket::bind(("127.0.0.1", 0))?;
     receiver.set_read_timeout(Some(Duration::from_secs(1)))?;
     let sender = UdpSocket::bind(("127.0.0.1", 0))?;
-    let mut witness = LiveLink::open_with_limits("lo", 1, Duration::from_secs(3))?;
+    // Leave room for a duplicate so the packet limit cannot hide an outgoing copy
+    let mut witness = LiveLink::open_with_limits("lo", 2, Duration::from_secs(3))?;
+    let source = witness.interface_identity()?.source();
     let duration = Duration::from_secs(2);
     // Opening may take time, so bracket its deadline for both assertions
     let before_open = Instant::now();
@@ -103,6 +105,13 @@ fn expired_deadline_stops_after_loopback_traffic() -> Result<(), Box<dyn std::er
             .any(|part| part == payload),
         "witness capture did not contain the generated datagram"
     );
+    assert_eq!(observed.metadata().linux_interface(), Some(source));
+    assert_eq!(observed.metadata().link_type(), witness.link_type());
+    assert!(observed.metadata().timestamp().is_some());
+    assert!(!observed.is_truncated());
+    assert!(witness.try_recv()?.is_pending());
+    assert_eq!(witness.stop_reason(), None);
+
     let after_traffic = link.statistics()?;
     assert!(
         after_traffic.received() > initial.received(),
@@ -117,6 +126,11 @@ fn expired_deadline_stops_after_loopback_traffic() -> Result<(), Box<dyn std::er
         before_open.elapsed() < duration,
         "traffic arrived after the target deadline"
     );
+
+    // Reading a kernel counter may reset it, but the handle reports cumulative totals
+    let repeated = link.statistics()?;
+    assert!(repeated.received() >= after_traffic.received());
+    assert!(!repeated.loss_counters_authoritative());
 
     // Leave the target capture unread until its deadline has passed
     std::thread::sleep(duration.saturating_sub(opened.elapsed()) + Duration::from_millis(10));
@@ -163,5 +177,22 @@ fn interface_rename_revalidation() -> Result<(), Box<dyn std::error::Error>> {
         link.recv().is_err(),
         "receive accepted a stale interface name"
     );
+    Ok(())
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn idle_poll_preserves_the_capture_budget() -> Result<(), Box<dyn std::error::Error>> {
+    if !isolation::run_in_private_namespace()? {
+        return Ok(());
+    }
+    let mut link = LiveLink::open_with_limits("lo", 1, Duration::from_secs(1))?;
+    assert!(link.try_recv()?.is_pending());
+    assert_eq!(link.stop_reason(), None);
+    // An idle poll must not consume a packet or reset the original deadline
+    std::thread::sleep(Duration::from_millis(1050));
+    assert!(matches!(link.try_recv()?, std::task::Poll::Ready(None)));
+    assert_eq!(link.stop_reason(), Some(StopReason::Deadline));
+    assert!(link.recv()?.is_none());
     Ok(())
 }
