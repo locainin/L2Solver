@@ -1,15 +1,15 @@
 //! Shared bounded readers and writers for exact snapshots
 
 use super::super::EvidenceError;
+use crate::serialization::BoundedWriter;
 use std::{
     fmt,
     io::{self, Read, Write},
 };
 
 pub(super) struct LimitedWriter<W> {
-    inner: W,
+    inner: BoundedWriter<W>,
     maximum: u64,
-    pub(super) written: u64,
     error_length_base: u64,
     error_maximum: u64,
 }
@@ -22,40 +22,31 @@ impl<W> LimitedWriter<W> {
         error_maximum: u64,
     ) -> Self {
         Self {
-            inner,
+            inner: BoundedWriter::partial(inner, maximum),
             maximum,
-            written: 0,
             error_length_base,
             error_maximum,
         }
+    }
+
+    pub(super) const fn written(&self) -> u64 {
+        self.inner.written()
     }
 }
 
 impl<W: Write> Write for LimitedWriter<W> {
     fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
-        if bytes.is_empty() {
-            return Ok(0);
-        }
-        let remaining = self.maximum.saturating_sub(self.written);
-        if remaining == 0 {
-            let length = self
-                .error_length_base
-                .saturating_add(self.maximum)
-                .saturating_add(1);
-            return Err(limit_exceeded_io(length, self.error_maximum));
-        }
-        let length = bytes
-            .len()
-            .min(usize::try_from(remaining).unwrap_or(usize::MAX));
-        let written_bytes = bytes
-            .get(..length)
-            .ok_or_else(|| io::Error::other("bounded snapshot slice was out of range"))?;
-        let written = self.inner.write(written_bytes)?;
-        self.written = self
-            .written
-            .checked_add(u64::try_from(written).map_err(io::Error::other)?)
-            .ok_or_else(|| io::Error::other("snapshot storage count overflow"))?;
-        Ok(written)
+        self.inner.write(bytes).map_err(|error| {
+            if self.inner.exceeded() {
+                let length = self
+                    .error_length_base
+                    .saturating_add(self.maximum)
+                    .saturating_add(1);
+                limit_exceeded_io(length, self.error_maximum)
+            } else {
+                error
+            }
+        })
     }
 
     fn flush(&mut self) -> io::Result<()> {
