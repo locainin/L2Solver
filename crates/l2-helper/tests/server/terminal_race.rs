@@ -1,25 +1,26 @@
-use std::error::Error;
 use std::sync::{Arc, Barrier};
 use std::thread;
 use std::time::Duration;
 
-use l2_helper::{FrontendClient, HelperReplyKind, HelperServer, QueueReceiveSocket, SessionStop};
+use l2_helper::{HelperReplyKind, QueueReceiveSocket, SessionStop};
 
-use super::{binding, server_config, session, support};
+use super::{RunningServer, TestResult, binding, server_config, session};
 
 #[test]
-fn concurrent_close_winning_terminal_operation() -> Result<(), Box<dyn Error>> {
-    let session = session(91)?;
-    let Some((frontend, transport)) = support::pair()? else {
+fn concurrent_close_winning_terminal_operation() -> TestResult {
+    let (sid, bind) = (session(91)?, binding(91)?);
+    let Some(srv) = RunningServer::spawn(
+        sid,
+        server_config(sid)?,
+        QueueReceiveSocket::new(bind, vec![])?,
+        Some(Duration::from_secs(1)),
+    )?
+    else {
         return Ok(());
     };
-    let client = FrontendClient::with_reply_timeout(frontend, session, Duration::from_secs(1))?;
-    let receiver = QueueReceiveSocket::new(binding(91)?, vec![])?;
-    let server = HelperServer::new(server_config(session)?, transport, receiver)?;
-    let server = thread::spawn(move || server.run());
-    client.hello()?;
+    srv.client.hello()?;
     let barrier = Arc::new(Barrier::new(2));
-    let workload_client = client.try_clone()?;
+    let (workload_client, cancel_client) = (srv.client.try_clone()?, srv.client.try_clone()?);
     let close_barrier = Arc::clone(&barrier);
     let close = thread::spawn(move || {
         close_barrier.wait();
@@ -27,11 +28,11 @@ fn concurrent_close_winning_terminal_operation() -> Result<(), Box<dyn Error>> {
     });
     let cancel = thread::spawn(move || {
         barrier.wait();
-        client.cancel()
+        cancel_client.cancel()
     });
     let close = close.join().map_err(|_| "close worker panicked")?;
     let cancel = cancel.join().map_err(|_| "cancel worker panicked")?;
-    let report = server.join().map_err(|_| "helper worker panicked")??;
+    let report = srv.join()??;
     // The peer-state lock chooses one terminal transition, never both
     match report.stop() {
         SessionStop::Closed => {

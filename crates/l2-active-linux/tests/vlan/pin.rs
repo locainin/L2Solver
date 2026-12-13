@@ -94,6 +94,79 @@ fn vlan_pin_retains_parent_and_rejects_stale_or_stacked_scope() -> Result<(), Bo
     Ok(())
 }
 
+struct PinCtx<'a> {
+    pinned: &'a super::VlanPin,
+    selector: &'a InterfaceSelector,
+    selected: &'a PinnedInterface,
+    deadline: Instant,
+    cancelled: &'a AtomicBool,
+}
+
+impl PinCtx<'_> {
+    fn revalidate(&self) -> io::Result<()> {
+        self.pinned
+            .revalidate(self.selector, self.selected, self.deadline, self.cancelled)
+    }
+
+    fn check_rename(
+        &self,
+        dev: &str,
+        tmp: &str,
+        also_unscoped: bool,
+        ctx: (&str, &str),
+    ) -> Result<(), Box<dyn Error>> {
+        for (replace, msg) in [(false, ctx.0), (true, ctx.1)] {
+            ip(&["link", "set", "dev", dev, "name", tmp])?;
+            if replace {
+                ip(&["link", "add", "name", dev, "type", "dummy"])?;
+            }
+            let vlan_err = self.revalidate().err();
+            let unscoped_err = also_unscoped.then(|| {
+                super::check_unscoped(self.selector, self.selected, self.deadline, self.cancelled)
+                    .err()
+            });
+            if replace {
+                ip(&["link", "del", "dev", dev])?;
+            }
+            ip(&["link", "set", "dev", tmp, "name", dev])?;
+            assert_scope_changed(vlan_err, msg)?;
+            if let Some(err) = unscoped_err {
+                assert_scope_changed(err, msg)?;
+            }
+        }
+        Ok(())
+    }
+}
+
+fn check_reorder_toggle(ctx: &PinCtx<'_>) -> Result<(), Box<dyn Error>> {
+    ctx.revalidate()?;
+    let name = ctx.selector.name();
+    ip(&[
+        "link",
+        "set",
+        "dev",
+        name,
+        "type",
+        "vlan",
+        "reorder_hdr",
+        "off",
+    ])?;
+    let changed = ctx.revalidate().err();
+    ip(&[
+        "link",
+        "set",
+        "dev",
+        name,
+        "type",
+        "vlan",
+        "reorder_hdr",
+        "on",
+    ])?;
+    assert_scope_changed(changed, "changed VLAN scope was accepted")?;
+    ctx.revalidate()?;
+    Ok(())
+}
+
 fn owned_vlan_pin_child_checks_scope_and_parent() -> Result<(), Box<dyn Error>> {
     child_mode::assert_owned()?;
     let case = std::env::var("L2_TEST_VLAN_PIN_CASE")?;
@@ -104,7 +177,7 @@ fn owned_vlan_pin_child_checks_scope_and_parent() -> Result<(), Box<dyn Error>> 
     let result = super::pin(&selector, &selected, deadline, &cancelled);
     if case == "stacked" {
         assert_eq!(
-            result.err().map(|error| error.kind()),
+            result.err().map(|e| e.kind()),
             Some(io::ErrorKind::Unsupported)
         );
         return Ok(());
@@ -115,117 +188,51 @@ fn owned_vlan_pin_child_checks_scope_and_parent() -> Result<(), Box<dyn Error>> 
         "VLAN interface was accepted as unscoped",
     )?;
     let info = pinned.info();
-    assert_eq!(info.id(), 37);
-    assert_eq!(info.protocol(), super::VlanProtocol::Ieee8021Q);
-    assert!(info.reorders_headers());
+    assert_eq!(
+        (info.id(), info.protocol(), info.reorders_headers()),
+        (37, super::VlanProtocol::Ieee8021Q, true)
+    );
     assert_eq!(
         info.parent_identity().ifindex(),
         std::env::var("L2_TEST_VLAN_PARENT_INDEX")?.parse::<u32>()?
     );
     assert_eq!(
-        info.parent_identity().namespace_device(),
-        selected.identity.namespace_device()
+        (
+            info.parent_identity().namespace_device(),
+            info.parent_identity().namespace_inode()
+        ),
+        (
+            selected.identity.namespace_device(),
+            selected.identity.namespace_inode()
+        )
     );
-    assert_eq!(
-        info.parent_identity().namespace_inode(),
-        selected.identity.namespace_inode()
-    );
-    pinned.revalidate(&selector, &selected, deadline, &cancelled)?;
-    check_reorder_change(&pinned, &selector, &selected, deadline, &cancelled)?;
-    check_parent_change(&pinned, &selector, &selected, deadline, &cancelled)?;
-    check_selected_change(&pinned, &selector, &selected, deadline, &cancelled)
-}
-
-fn check_reorder_change(
-    pinned: &super::VlanPin,
-    selector: &InterfaceSelector,
-    selected: &PinnedInterface,
-    deadline: Instant,
-    cancelled: &AtomicBool,
-) -> Result<(), Box<dyn Error>> {
-    ip(&[
-        "link",
-        "set",
-        "dev",
+    let ctx = PinCtx {
+        pinned: &pinned,
+        selector: &selector,
+        selected: &selected,
+        deadline,
+        cancelled: &cancelled,
+    };
+    check_reorder_toggle(&ctx)?;
+    // A stale or replaced parent or selected interface must invalidate the retained scope
+    ctx.check_rename(
+        "l2src0",
+        "l2renamed0",
+        false,
+        (
+            "a stale parent name remained admitted",
+            "a replacement parent remained admitted",
+        ),
+    )?;
+    ctx.check_rename(
         selector.name(),
-        "type",
-        "vlan",
-        "reorder_hdr",
-        "off",
-    ])?;
-    let changed = pinned
-        .revalidate(selector, selected, deadline, cancelled)
-        .err();
-    ip(&[
-        "link",
-        "set",
-        "dev",
-        selector.name(),
-        "type",
-        "vlan",
-        "reorder_hdr",
-        "on",
-    ])?;
-    assert_scope_changed(changed, "changed VLAN scope was accepted")?;
-    pinned.revalidate(selector, selected, deadline, cancelled)?;
-    Ok(())
-}
-
-fn check_parent_change(
-    pinned: &super::VlanPin,
-    selector: &InterfaceSelector,
-    selected: &PinnedInterface,
-    deadline: Instant,
-    cancelled: &AtomicBool,
-) -> Result<(), Box<dyn Error>> {
-    ip(&["link", "set", "dev", "l2src0", "name", "l2renamed0"])?;
-    let renamed = pinned
-        .revalidate(selector, selected, deadline, cancelled)
-        .err();
-    ip(&["link", "set", "dev", "l2renamed0", "name", "l2src0"])?;
-    assert_scope_changed(renamed, "a stale parent name remained admitted")?;
-
-    // A new link with the old name must not replace the retained parent
-    ip(&["link", "set", "dev", "l2src0", "name", "l2renamed0"])?;
-    ip(&["link", "add", "name", "l2src0", "type", "dummy"])?;
-    let replaced = pinned
-        .revalidate(selector, selected, deadline, cancelled)
-        .err();
-    ip(&["link", "del", "dev", "l2src0"])?;
-    ip(&["link", "set", "dev", "l2renamed0", "name", "l2src0"])?;
-    assert_scope_changed(replaced, "a replacement parent remained admitted")
-}
-
-fn check_selected_change(
-    pinned: &super::VlanPin,
-    selector: &InterfaceSelector,
-    selected: &PinnedInterface,
-    deadline: Instant,
-    cancelled: &AtomicBool,
-) -> Result<(), Box<dyn Error>> {
-    // Losing the selected name also invalidates the retained scope
-    ip(&["link", "set", "dev", selector.name(), "name", "l2vrenamed0"])?;
-    let vlan_renamed = pinned
-        .revalidate(selector, selected, deadline, cancelled)
-        .err();
-    let unscoped_renamed = super::check_unscoped(selector, selected, deadline, cancelled).err();
-    ip(&["link", "set", "dev", "l2vrenamed0", "name", selector.name()])?;
-    for result in [vlan_renamed, unscoped_renamed] {
-        assert_scope_changed(result, "a stale selected interface remained admitted")?;
-    }
-
-    ip(&["link", "set", "dev", selector.name(), "name", "l2vrenamed0"])?;
-    ip(&["link", "add", "name", selector.name(), "type", "dummy"])?;
-    let vlan_replaced = pinned
-        .revalidate(selector, selected, deadline, cancelled)
-        .err();
-    let unscoped_replaced = super::check_unscoped(selector, selected, deadline, cancelled).err();
-    ip(&["link", "del", "dev", selector.name()])?;
-    ip(&["link", "set", "dev", "l2vrenamed0", "name", selector.name()])?;
-    for result in [vlan_replaced, unscoped_replaced] {
-        assert_scope_changed(result, "a replacement interface remained admitted")?;
-    }
-    Ok(())
+        "l2vrenamed0",
+        true,
+        (
+            "a stale selected interface remained admitted",
+            "a replacement interface remained admitted",
+        ),
+    )
 }
 
 fn assert_scope_changed(error: Option<io::Error>, context: &str) -> Result<(), Box<dyn Error>> {

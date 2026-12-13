@@ -2,54 +2,58 @@ use wifi_audit::{
     AuditError, PmfRequirement, Verdict, WirelessNetworkPolicy, WirelessPolicy, assess,
 };
 use wifi_core::MacAddress;
-use wifi_discovery::{ObservationContext, SecurityMode, Survey, SurveyLimits, WirelessInput};
+use wifi_discovery::SecurityMode;
 
-use super::frames::{EXPECTED_AP, beacon, beacon_with, rsn_sae_with, rsn_transition, wpa};
-use super::policies::policy_with_pmf;
-
-#[test]
-fn errors_render() {
-    assert_eq!(
-        AuditError::InvalidPolicy("bad").to_string(),
-        "invalid wireless policy: bad"
-    );
-    assert_eq!(
-        AuditError::PolicyLimit {
-            field: "networks",
-            count: 257,
-            maximum: 256,
-        }
-        .to_string(),
-        "wireless policy networks count 257 exceeds limit 256"
-    );
-    assert_eq!(
-        AuditError::AssessmentLimit {
-            field: "radio coverage",
-            count: 257,
-            maximum: 256,
-        }
-        .to_string(),
-        "wireless assessment radio coverage count 257 exceeds limit 256"
-    );
-}
+use super::support::{
+    EXPECTED_AP, TestResult, beacon, beacon_with, observe_frames, policy_with, rsn, verdict, wpa,
+};
 
 #[test]
-fn modes_are_reported() -> Result<(), Box<dyn std::error::Error>> {
-    let mut survey = Survey::new(SurveyLimits::default())?;
-    let wep = beacon_with([2, 0, 0, 0, 0, 2], b"Wep", 0x0010, &[]);
-    let legacy = beacon_with([2, 0, 0, 0, 0, 3], b"Legacy", 0x0010, &wpa());
-    let mut mixed_elements = wpa();
-    mixed_elements.extend_from_slice(&rsn_sae_with(0));
-    let mixed = beacon_with([2, 0, 0, 0, 0, 4], b"Mixed", 0x0010, &mixed_elements);
-    let transition = beacon_with([2, 0, 0, 0, 0, 5], b"Transition", 0x0010, &rsn_transition());
-    for (sequence, frame) in [(20, wep), (21, legacy), (22, mixed), (23, transition)] {
-        survey.observe(
-            WirelessInput::Ieee80211(&frame),
-            ObservationContext::new(sequence, 1_000),
-        );
+fn errors_and_security_modes_reported() -> TestResult {
+    let errors = [
+        (
+            AuditError::InvalidPolicy("bad"),
+            "invalid wireless policy: bad",
+        ),
+        (
+            AuditError::PolicyLimit {
+                field: "networks",
+                count: 257,
+                maximum: 256,
+            },
+            "wireless policy networks count 257 exceeds limit 256",
+        ),
+        (
+            AuditError::AssessmentLimit {
+                field: "radio coverage",
+                count: 257,
+                maximum: 256,
+            },
+            "wireless assessment radio coverage count 257 exceeds limit 256",
+        ),
+    ];
+    for (err, expected) in errors {
+        assert_eq!(err.to_string(), expected);
     }
 
-    let assessment = assess(&survey, &WirelessPolicy::default(), &[])?;
+    let mixed_ie = [wpa(), rsn(&[8], 0)].concat();
+    let frames = [
+        beacon_with([2, 0, 0, 0, 0, 2], b"Wep", 0x0010, &[]),
+        beacon_with([2, 0, 0, 0, 0, 3], b"Legacy", 0x0010, &wpa()),
+        beacon_with([2, 0, 0, 0, 0, 4], b"Mixed", 0x0010, &mixed_ie),
+        beacon_with(
+            [2, 0, 0, 0, 0, 5],
+            b"Transition",
+            0x0010,
+            &rsn(&[2, 8], 0x00c0),
+        ),
+    ];
+    let refs: Vec<_> = frames
+        .iter()
+        .enumerate()
+        .map(|(i, f)| (20 + u64::try_from(i).unwrap_or(0), 1_000, f.as_slice()))
+        .collect();
+    let assessment = assess(&observe_frames(&refs)?, &WirelessPolicy::default(), &[])?;
     for id in [
         "WIFI-ENC-WEP",
         "WIFI-ENC-WPA",
@@ -63,95 +67,57 @@ fn modes_are_reported() -> Result<(), Box<dyn std::error::Error>> {
 }
 
 #[test]
-fn pmf_policy_is_checked() -> Result<(), Box<dyn std::error::Error>> {
-    let mut survey = Survey::new(SurveyLimits::default())?;
-    let frame = beacon_with(EXPECTED_AP, b"Corp", 0x0010, &rsn_sae_with(0));
-    survey.observe(
-        WirelessInput::Ieee80211(&frame),
-        ObservationContext::new(30, 1_000),
-    );
-
-    let assessment = assess(&survey, &policy_with_pmf(PmfRequirement::Capable)?, &[])?;
-    let finding = assessment
-        .finding("WIFI-PMF-POLICY-001")
-        .ok_or("missing PMF policy finding")?;
-    assert_eq!(finding.verdict(), Verdict::Fail);
-    assert_eq!(finding.observed(), "PMF not advertised");
-    assert!(assessment.exposure("WIFI-PMF-001").is_some());
-
-    let capable = beacon(EXPECTED_AP, true, false);
-    let mut capable_survey = Survey::new(SurveyLimits::default())?;
-    capable_survey.observe(
-        WirelessInput::Ieee80211(&capable),
-        ObservationContext::new(31, 1_000),
-    );
-    let capable_assessment = assess(
-        &capable_survey,
-        &policy_with_pmf(PmfRequirement::Capable)?,
-        &[],
-    )?;
-    assert!(capable_assessment.finding("WIFI-PMF-POLICY-001").is_none());
-    Ok(())
-}
-
-#[test]
-fn mixed_wpa_pmf_mismatch() -> Result<(), Box<dyn std::error::Error>> {
-    let mut elements = wpa();
-    elements.extend_from_slice(&rsn_sae_with(0x00c0));
-    let frame = beacon_with(EXPECTED_AP, b"Corp", 0x0010, &elements);
-    let mut survey = Survey::new(SurveyLimits::default())?;
-    survey.observe(
-        WirelessInput::Ieee80211(&frame),
-        ObservationContext::new(1, 10),
-    );
-
-    let assessment = assess(&survey, &policy_with_pmf(PmfRequirement::Required)?, &[])?;
+fn pmf_channel_and_wps_policies_checked() -> TestResult {
+    let cap_policy = policy_with(true, PmfRequirement::Capable)?;
+    let no_pmf = beacon_with(EXPECTED_AP, b"Corp", 0x0010, &rsn(&[8], 0));
+    let res = assess(&observe_frames(&[(30, 1_000, &no_pmf)])?, &cap_policy, &[])?;
+    let finding = res.finding("WIFI-PMF-POLICY-001").ok_or("missing PMF")?;
     assert_eq!(
-        assessment
-            .finding("WIFI-PMF-POLICY-001")
-            .map(wifi_audit::Finding::verdict),
+        (finding.verdict(), finding.observed()),
+        (Verdict::Fail, "PMF not advertised")
+    );
+    assert!(res.exposure("WIFI-PMF-001").is_some());
+
+    let ok_pmf = beacon(EXPECTED_AP, true, false);
+    let res = assess(&observe_frames(&[(31, 1_000, &ok_pmf)])?, &cap_policy, &[])?;
+    assert!(res.finding("WIFI-PMF-POLICY-001").is_none());
+
+    let req_policy = policy_with(true, PmfRequirement::Required)?;
+    let mixed = beacon_with(
+        EXPECTED_AP,
+        b"Corp",
+        0x0010,
+        &[wpa(), rsn(&[8], 0x00c0)].concat(),
+    );
+    let res = assess(&observe_frames(&[(1, 10, &mixed)])?, &req_policy, &[])?;
+    assert_eq!(
+        verdict(&res, "WIFI-PMF-POLICY-001"),
         Some(Verdict::Potential)
     );
     assert!(
-        assessment
-            .finding("WIFI-PMF-POLICY-001")
-            .ok_or("missing PMF finding")?
+        res.finding("WIFI-PMF-POLICY-001")
+            .ok_or("missing")?
             .observed()
             .contains("legacy WPA")
     );
-    assert_eq!(
-        assessment
-            .finding("WIFI-SEC-POLICY-001")
-            .map(wifi_audit::Finding::verdict),
-        Some(Verdict::Fail)
+    assert_eq!(verdict(&res, "WIFI-SEC-POLICY-001"), Some(Verdict::Fail));
+    assert!(res.exposure("WIFI-ENC-MIXED").is_some());
+
+    let weak = beacon_with(
+        EXPECTED_AP,
+        b"Corp",
+        0x0010,
+        &[rsn(&[8], 0x0080), rsn(&[8], 0x00c0)].concat(),
     );
-    assert!(assessment.exposure("WIFI-ENC-MIXED").is_some());
+    let res = assess(&observe_frames(&[(1, 10, &weak)])?, &req_policy, &[])?;
+    assert_eq!(verdict(&res, "WIFI-PMF-POLICY-001"), Some(Verdict::Fail));
     Ok(())
 }
 
 #[test]
-fn weakest_rsn_pmf_policy() -> Result<(), Box<dyn std::error::Error>> {
-    let elements = [rsn_sae_with(0x0080), rsn_sae_with(0x00c0)].concat();
-    let frame = beacon_with(EXPECTED_AP, b"Corp", 0x0010, &elements);
-    let mut survey = Survey::new(SurveyLimits::default())?;
-    survey.observe(
-        WirelessInput::Ieee80211(&frame),
-        ObservationContext::new(1, 10),
-    );
-
-    let assessment = assess(&survey, &policy_with_pmf(PmfRequirement::Required)?, &[])?;
-    assert_eq!(
-        assessment
-            .finding("WIFI-PMF-POLICY-001")
-            .map(wifi_audit::Finding::verdict),
-        Some(Verdict::Fail)
-    );
-    Ok(())
-}
-
-#[test]
-fn incompatible_pmf_policy_stays_conservative() -> Result<(), Box<dyn std::error::Error>> {
-    let cases = vec![
+fn incompatible_pmf_channel_and_wps_policies() -> TestResult {
+    let ok_pmf = beacon(EXPECTED_AP, true, false);
+    for (seq, (bssid, ssid, elements, mode)) in [
         (
             [2, 0, 0, 0, 0, 2],
             b"Wep".as_slice(),
@@ -164,87 +130,58 @@ fn incompatible_pmf_policy_stays_conservative() -> Result<(), Box<dyn std::error
             wpa(),
             SecurityMode::WpaLegacy,
         ),
-    ];
-
-    for (sequence, (bssid, ssid, elements, mode)) in cases.into_iter().enumerate() {
-        let network = WirelessNetworkPolicy::new(ssid.to_vec())?
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let net = WirelessNetworkPolicy::new(ssid.to_vec())?
             .with_allowed_bssids(vec![MacAddress::new(bssid)])?
             .with_security_modes(vec![mode])?
             .with_pmf(PmfRequirement::Required);
-        let policy = WirelessPolicy::new(vec![network])?;
-        let mut survey = Survey::new(SurveyLimits::default())?;
         let frame = beacon_with(bssid, ssid, 0x0010, &elements);
-        survey.observe(
-            WirelessInput::Ieee80211(&frame),
-            ObservationContext::new(u64::try_from(sequence)?, 1_000),
-        );
-
-        let assessment = assess(&survey, &policy, &[])?;
-        let finding = assessment
-            .finding("WIFI-PMF-POLICY-001")
-            .ok_or("missing incompatible PMF finding")?;
+        let survey = observe_frames(&[(u64::try_from(seq)?, 1_000, &frame)])?;
+        let res = assess(&survey, &WirelessPolicy::new(vec![net])?, &[])?;
+        let finding = res.finding("WIFI-PMF-POLICY-001").ok_or("missing")?;
         assert_eq!(finding.verdict(), Verdict::Potential);
         assert!(finding.observed().contains("not applicable"));
-        assert!(assessment.exposure("WIFI-PMF-001").is_none());
+        assert!(res.exposure("WIFI-PMF-001").is_none());
     }
-    Ok(())
-}
 
-#[test]
-fn channel_policy_is_checked() -> Result<(), Box<dyn std::error::Error>> {
-    let network = WirelessNetworkPolicy::new(b"Corp".to_vec())?
+    let ch_net = WirelessNetworkPolicy::new(b"Corp".to_vec())?
         .with_allowed_bssids(vec![MacAddress::new(EXPECTED_AP)])?
         .with_security_modes(vec![SecurityMode::Wpa3Personal])?
         .with_pmf(PmfRequirement::Required)
         .with_allowed_channels(vec![1])?;
-    let policy = WirelessPolicy::new(vec![network])?;
-    let mut survey = Survey::new(SurveyLimits::default())?;
-    let frame = beacon(EXPECTED_AP, true, false);
-    survey.observe(
-        WirelessInput::Ieee80211(&frame),
-        ObservationContext::new(32, 1_000),
-    );
+    let ch_res = assess(
+        &observe_frames(&[(32, 1_000, &ok_pmf)])?,
+        &WirelessPolicy::new(vec![ch_net])?,
+        &[],
+    )?;
+    assert!(ch_res.finding("WIFI-CHANNEL-POLICY-001").is_some());
 
-    let assessment = assess(&survey, &policy, &[])?;
-    assert!(assessment.finding("WIFI-CHANNEL-POLICY-001").is_some());
+    let wps_net = WirelessNetworkPolicy::new(b"Corp".to_vec())?.with_wps_allowed(true);
+    let wps_frame = beacon(EXPECTED_AP, false, true);
+    let wps_res = assess(
+        &observe_frames(&[(33, 1_000, &wps_frame)])?,
+        &WirelessPolicy::new(vec![wps_net])?,
+        &[],
+    )?;
+    assert!(wps_res.finding("WIFI-WPS-POLICY-001").is_none());
     Ok(())
 }
 
 #[test]
-fn wps_policy_is_checked() -> Result<(), Box<dyn std::error::Error>> {
-    let network = WirelessNetworkPolicy::new(b"Corp".to_vec())?.with_wps_allowed(true);
-    let policy = WirelessPolicy::new(vec![network])?;
-    let mut survey = Survey::new(SurveyLimits::default())?;
-    let frame = beacon(EXPECTED_AP, false, true);
-    survey.observe(
-        WirelessInput::Ieee80211(&frame),
-        ObservationContext::new(33, 1_000),
-    );
-
-    let assessment = assess(&survey, &policy, &[])?;
-    assert!(assessment.finding("WIFI-WPS-POLICY-001").is_none());
-    Ok(())
-}
-
-#[test]
-fn policy_limits_are_bounded() -> Result<(), Box<dyn std::error::Error>> {
+fn policy_limits_are_bounded() -> TestResult {
     let base = WirelessNetworkPolicy::new(b"Corp".to_vec())?;
-
-    let mut bssids = Vec::new();
-    for index in 0..=256_u16 {
-        bssids.push(MacAddress::new([
-            2,
-            0,
-            0,
-            0,
-            u8::try_from(index / 256)?,
-            u8::try_from(index % 256)?,
-        ]));
-    }
-    let within_limit = bssids.get(..256).ok_or("missing BSSID prefix")?;
+    let bssids: Vec<_> = (0..=256_u16)
+        .map(|i| {
+            let [hi, lo] = i.to_be_bytes();
+            MacAddress::new([2, 0, 0, 0, hi, lo])
+        })
+        .collect();
     assert!(
         base.clone()
-            .with_allowed_bssids(within_limit.to_vec())
+            .with_allowed_bssids(bssids.get(..256).ok_or("prefix")?.to_vec())
             .is_ok()
     );
     assert!(matches!(
@@ -271,12 +208,11 @@ fn policy_limits_are_bounded() -> Result<(), Box<dyn std::error::Error>> {
         })
     ));
 
-    let channels: Vec<u16> = (1..=256).collect();
+    let mut channels: Vec<u16> = (1..=256).collect();
     assert!(base.clone().with_allowed_channels(channels.clone()).is_ok());
-    let mut too_many_channels = channels;
-    too_many_channels.push(257);
+    channels.push(257);
     assert!(matches!(
-        base.with_allowed_channels(too_many_channels),
+        base.with_allowed_channels(channels),
         Err(AuditError::PolicyLimit {
             field: "channels",
             count: 257,
@@ -284,15 +220,10 @@ fn policy_limits_are_bounded() -> Result<(), Box<dyn std::error::Error>> {
         })
     ));
 
-    let mut networks = Vec::new();
-    for index in 0..=256_u16 {
-        networks.push(WirelessNetworkPolicy::new(vec![
-            u8::try_from(index / 256)?,
-            u8::try_from(index % 256)?,
-        ])?);
-    }
-    let within_limit = networks.get(..256).ok_or("missing network prefix")?;
-    assert!(WirelessPolicy::new(within_limit.to_vec()).is_ok());
+    let networks: Vec<_> = (0..=256_u16)
+        .map(|i| WirelessNetworkPolicy::new(i.to_be_bytes().to_vec()))
+        .collect::<Result<_, _>>()?;
+    assert!(WirelessPolicy::new(networks.get(..256).ok_or("prefix")?.to_vec()).is_ok());
     assert!(matches!(
         WirelessPolicy::new(networks),
         Err(AuditError::PolicyLimit {

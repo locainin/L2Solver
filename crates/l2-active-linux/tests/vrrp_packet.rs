@@ -1,20 +1,12 @@
 #![cfg(target_os = "linux")]
 
 use std::{
-    error::Error,
-    num::NonZeroU8,
-    os::unix::fs::MetadataExt,
-    path::Path,
-    process::Command,
+    error::Error, num::NonZeroU8, os::unix::fs::MetadataExt, process::Command,
     sync::atomic::AtomicBool,
-    time::{Duration, Instant},
 };
 
-use l2_active::{
-    Limits,
-    first_hop::vrrp::{VrrpEvidence, VrrpMalformed, VrrpMonitor, VrrpStatus},
-};
-use l2_active_linux::{HelperLink, InterfaceSelector, discover};
+use l2_active::first_hop::vrrp::{VrrpEvidence, VrrpMalformed, VrrpMonitor, VrrpStatus};
+use l2_active_linux::HelperLink;
 
 #[path = "support/switching_membership.rs"]
 mod membership;
@@ -25,13 +17,12 @@ const PARENT_TEST: &str = "owned_veth_helper_observes_vrrp_v3_without_sending_or
 
 #[test]
 fn receive_only_child_rejects_the_parent_network_namespace() -> Result<(), Box<dyn Error>> {
-    let namespace = std::fs::metadata("/proc/thread-self/ns/net")?;
-    let parent = PARENT_TEST;
+    let ns = std::fs::metadata("/proc/thread-self/ns/net")?;
     let output = Command::new(std::env::current_exe()?)
-        .args(["--exact", parent, "--nocapture"])
-        .env(support::child_mode::ENV, parent)
-        .env("L2_TEST_PARENT_NET_DEVICE", namespace.dev().to_string())
-        .env("L2_TEST_PARENT_NET_INODE", namespace.ino().to_string())
+        .args(["--exact", PARENT_TEST, "--nocapture"])
+        .env(support::child_mode::ENV, PARENT_TEST)
+        .env("L2_TEST_PARENT_NET_DEVICE", ns.dev().to_string())
+        .env("L2_TEST_PARENT_NET_INODE", ns.ino().to_string())
         .output()?;
     assert!(
         !output.status.success(),
@@ -54,35 +45,26 @@ fn owned_veth_helper_observes_vrrp_v3_without_sending_or_exposing_v2() -> Result
 }
 
 fn owned_namespace_child_observes_vrrp_without_sending() -> Result<(), Box<dyn Error>> {
-    support::assert_owned()?;
-    let selector = InterfaceSelector::new(&std::env::var("L2_TEST_VRRP_INTERFACE")?)?;
-    let info = discover(&selector)?;
-    let original_promisc = support::promiscuous(&selector)?;
-    let baseline_memberships = membership::snapshot(info.identity().ifindex())?;
-    let limits = Limits::new(Duration::from_secs(3), 128, 65_536)?;
-    let monitor = VrrpMonitor::new(NonZeroU8::new(42), limits);
-    let helper = std::env::var_os("L2_TEST_ACTIVE_HELPER").ok_or("missing helper")?;
+    let ctx = support::ChildContext::open("L2_TEST_VRRP_INTERFACE", 3)?;
+    let mcast = membership::Guard::capture(ctx.info.identity().ifindex())?;
+    let monitor = VrrpMonitor::new(NonZeroU8::new(42), ctx.limits);
     let cancelled = AtomicBool::new(false);
-    let requested = Instant::now() + limits.timeout();
     let mut link = HelperLink::open_vrrp(
-        Path::new(&helper),
-        &selector,
-        &info,
+        &ctx.helper,
+        &ctx.selector,
+        &ctx.info,
         &monitor,
-        requested,
+        ctx.deadline(),
         &cancelled,
     )?;
     let deadline = link.deadline();
-    let after = membership::snapshot(info.identity().ifindex())?;
-    membership::assert_added(&baseline_memberships, &after, ["01005e000012".to_owned()])?;
-    assert_eq!(support::promiscuous(&selector)?, original_promisc);
+    mcast.assert_added(["01005e000012".to_owned()])?;
+    ctx.check_modes()?;
     support::assert_send_denied(&mut link, deadline, &cancelled);
     support::ready("VRRP")?;
     let report = monitor.run_until(&mut link, &cancelled, deadline)?;
     assert_eq!(report.status(), VrrpStatus::Observed);
-    assert_eq!(report.summary().sent_packets(), 0);
-    assert_eq!(report.summary().received_packets(), 3);
-    assert_eq!(report.summary().capture_loss(), Some(0));
+    support::assert_passive_summary(report.summary(), Some(3));
     let [checksum, ttl, valid] = report.observations() else {
         return Err("expected two malformed candidates and one advertisement".into());
     };
@@ -104,20 +86,10 @@ fn owned_namespace_child_observes_vrrp_without_sending() -> Result<(), Box<dyn E
         2
     );
     // The discarded v2 authentication marker must not cross the helper channel
-    for observation in report.observations() {
-        assert!(
-            !observation
-                .frame()
-                .bytes()
-                .windows(8)
-                .any(|bytes| bytes == b"VRRPauth")
-        );
+    for obs in report.observations() {
+        assert!(!obs.frame().bytes().windows(8).any(|b| b == b"VRRPauth"));
     }
     link.close()?;
-    assert_eq!(
-        membership::snapshot(info.identity().ifindex())?,
-        baseline_memberships
-    );
-    assert_eq!(support::promiscuous(&selector)?, original_promisc);
-    Ok(())
+    mcast.assert_restored()?;
+    ctx.check_modes()
 }

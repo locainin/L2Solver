@@ -59,18 +59,67 @@ pub fn drop_unknown_slots() -> usize {
     DROP_UNKNOWN_SLOTS.load(Ordering::Acquire)
 }
 
-pub fn take_drop_unknown() -> io::Result<(Child, Lease)> {
-    let retention = DROP_UNKNOWN_RETENTION.get_or_init(Retention::new);
+fn take_retained(retention: &Retention) -> io::Result<Option<super::Task>> {
     let Retention {
         _receiver: receiver,
         ..
     } = retention;
-    let task = receiver
+    let outcome = receiver
         .lock()
         .map_err(|_| io::Error::other("retention lock poisoned"))?
-        .try_recv()
-        .map_err(io::Error::other)?;
+        .try_recv();
+    match outcome {
+        Ok(task) => Ok(Some(task)),
+        Err(mpsc::TryRecvError::Empty | mpsc::TryRecvError::Disconnected) => Ok(None),
+    }
+}
+
+pub fn take_drop_unknown() -> io::Result<(Child, Lease)> {
+    let task = take_retained(DROP_UNKNOWN_RETENTION.get_or_init(Retention::new))?
+        .ok_or_else(|| io::Error::other("no retained task"))?;
     Ok((task.child, task.lease))
+}
+
+fn spawn_reaped_sleep() -> io::Result<(Child, std::path::PathBuf, std::path::PathBuf)> {
+    let mut child = Command::new("sleep")
+        .arg("60")
+        .stdout(Stdio::piped())
+        .spawn()?;
+    let fd = child
+        .stdout
+        .as_ref()
+        .ok_or_else(|| io::Error::other("missing child stdout"))?
+        .as_raw_fd();
+    let fd_path = std::path::Path::new("/proc/self/fd").join(fd.to_string());
+    let identity = std::fs::read_link(&fd_path)?;
+    let pid = Pid::from_raw(i32::try_from(child.id()).map_err(io::Error::other)?);
+    child.kill()?;
+    waitpid(pid, None).map_err(io::Error::other)?;
+    Ok((child, fd_path, identity))
+}
+
+fn assert_retained_and_release(
+    slots: &AtomicUsize,
+    fd_path: &std::path::Path,
+    identity: &std::path::PathBuf,
+    task: super::Task,
+) {
+    assert_eq!(
+        slots.load(Ordering::Acquire),
+        1,
+        "unconfirmed termination released the slot"
+    );
+    assert_eq!(
+        std::fs::read_link(fd_path).ok().as_ref(),
+        Some(identity),
+        "unconfirmed termination dropped the child handle"
+    );
+    drop(task);
+    assert_eq!(
+        slots.load(Ordering::Acquire),
+        0,
+        "retrieved task did not release its slot"
+    );
 }
 
 pub(super) fn record_wait() {
@@ -84,14 +133,13 @@ pub(super) fn record_kill() {
 #[test]
 fn outstanding_workers_cannot_exceed_the_fixed_slot_limit() -> io::Result<()> {
     let retention = TEST_RETENTION.get_or_init(Retention::new);
-    let mut leases = Vec::new();
-    for _ in 0..MAX_ACTIVE_HELPERS {
-        leases.push(Lease::acquire(&TEST_SLOTS, retention)?);
-    }
+    let mut leases = (0..MAX_ACTIVE_HELPERS)
+        .map(|_| Lease::acquire(&TEST_SLOTS, retention))
+        .collect::<io::Result<Vec<_>>>()?;
     assert_eq!(
         Lease::acquire(&TEST_SLOTS, retention)
             .err()
-            .map(|error| error.kind()),
+            .map(|e| e.kind()),
         Some(io::ErrorKind::WouldBlock)
     );
     drop(leases.pop());
@@ -102,8 +150,7 @@ fn outstanding_workers_cannot_exceed_the_fixed_slot_limit() -> io::Result<()> {
 #[test]
 fn reaper_releases_the_slot_only_after_the_child_is_gone() -> io::Result<()> {
     sender()?;
-    let retention = TEST_RETENTION.get_or_init(Retention::new);
-    let lease = Lease::acquire(&CHILD_SLOTS, retention)?;
+    let lease = Lease::acquire(&CHILD_SLOTS, TEST_RETENTION.get_or_init(Retention::new))?;
     let child = Command::new("sleep").arg("60").spawn()?;
     let pid = child.id();
     submit(child, lease);
@@ -137,26 +184,14 @@ fn check_disconnected_handoff(
     let elapsed = start.elapsed();
 
     // A heavily delayed child can remain safely owned after the bounded attempt
-    let Retention {
-        _receiver: receiver,
-        ..
-    } = retention;
-    let retained = receiver
-        .lock()
-        .map_err(|_| io::Error::other("retention lock poisoned"))?
-        .try_recv()
-        .ok();
-    if let Some(mut task) = retained {
+    let deadline = Instant::now() + Duration::from_secs(3);
+    if let Some(mut task) = take_retained(retention)? {
         assert_eq!(
             slots.load(Ordering::Acquire),
             1,
             "retained child lost its slot"
         );
-        let deadline = Instant::now() + Duration::from_secs(3);
-        loop {
-            if task.child.try_wait()?.is_some() {
-                break;
-            }
+        while task.child.try_wait()?.is_none() {
             if Instant::now() >= deadline {
                 retention.sender.try_send(task).map_err(io::Error::other)?;
                 return Err(io::Error::new(
@@ -168,7 +203,6 @@ fn check_disconnected_handoff(
         }
         drop(task);
     } else {
-        let deadline = Instant::now() + Duration::from_secs(3);
         let outcome = loop {
             match waitpid(pid, Some(WaitPidFlag::WNOHANG)) {
                 Ok(WaitStatus::StillAlive) if Instant::now() < deadline => {
@@ -232,54 +266,18 @@ fn disconnected_handoff_retains_child_and_slot_when_wait_status_is_unavailable()
     drop(receiver);
     let retention = UNKNOWN_RETENTION.get_or_init(Retention::new);
     let lease = Lease::acquire(&UNKNOWN_SLOTS, retention)?;
-    let mut child = Command::new("sleep")
-        .arg("60")
-        .stdout(Stdio::piped())
-        .spawn()?;
-    let descriptor = child
-        .stdout
-        .as_ref()
-        .ok_or_else(|| io::Error::other("missing child stdout"))?
-        .as_raw_fd();
-    let descriptor_path = std::path::Path::new("/proc/self/fd").join(descriptor.to_string());
-    let identity = std::fs::read_link(&descriptor_path)?;
-    let pid = Pid::from_raw(i32::try_from(child.id()).map_err(io::Error::other)?);
-    child.kill()?;
-    waitpid(pid, None).map_err(io::Error::other)?;
+    let (child, fd_path, identity) = spawn_reaped_sleep()?;
 
     // An outside waiter consumed the status, so the Child cannot confirm exit
     REAP_OPERATIONS.set((0, 0));
     submit_with_sender(child, lease, Some(&sender));
-    let Retention {
-        _receiver: receiver,
-        ..
-    } = retention;
-    let task = receiver
-        .lock()
-        .map_err(|_| io::Error::other("retention lock poisoned"))?
-        .try_recv()
-        .map_err(io::Error::other)?;
+    let task = take_retained(retention)?.ok_or_else(|| io::Error::other("no retained task"))?;
     assert_eq!(
         REAP_OPERATIONS.get(),
         (1, 0),
         "PID was used again after an unavailable wait status"
     );
-    assert_eq!(
-        UNKNOWN_SLOTS.load(Ordering::Acquire),
-        1,
-        "unconfirmed termination released the slot"
-    );
-    assert_eq!(
-        std::fs::read_link(descriptor_path).ok().as_ref(),
-        Some(&identity),
-        "unconfirmed termination dropped the child handle"
-    );
-    drop(task);
-    assert_eq!(
-        UNKNOWN_SLOTS.load(Ordering::Acquire),
-        0,
-        "retrieved task did not release its slot"
-    );
+    assert_retained_and_release(&UNKNOWN_SLOTS, &fd_path, &identity, task);
     Ok(())
 }
 
@@ -288,60 +286,21 @@ fn background_reaper_retains_child_and_slot_when_wait_status_is_unavailable() ->
     let reaper = start()?;
     let retention = BACKGROUND_UNKNOWN_RETENTION.get_or_init(Retention::new);
     let lease = Lease::acquire(&BACKGROUND_UNKNOWN_SLOTS, retention)?;
-    let mut child = Command::new("sleep")
-        .arg("60")
-        .stdout(Stdio::piped())
-        .spawn()?;
-    let descriptor = child
-        .stdout
-        .as_ref()
-        .ok_or_else(|| io::Error::other("missing child stdout"))?
-        .as_raw_fd();
-    let descriptor_path = std::path::Path::new("/proc/self/fd").join(descriptor.to_string());
-    let identity = std::fs::read_link(&descriptor_path)?;
-    let pid = Pid::from_raw(i32::try_from(child.id()).map_err(io::Error::other)?);
-    child.kill()?;
-    waitpid(pid, None).map_err(io::Error::other)?;
+    let (child, fd_path, identity) = spawn_reaped_sleep()?;
 
     // The real worker must transfer an unavailable status to retained ownership
     submit_with_sender(child, lease, Some(&reaper));
-    let Retention {
-        _receiver: receiver,
-        ..
-    } = retention;
     let deadline = Instant::now() + Duration::from_secs(3);
     let task = loop {
-        let queued = receiver
-            .lock()
-            .map_err(|_| io::Error::other("retention lock poisoned"))?
-            .try_recv();
-        match queued {
-            Ok(task) => break Some(task),
-            Err(mpsc::TryRecvError::Empty)
-                if BACKGROUND_UNKNOWN_SLOTS.load(Ordering::Acquire) != 0
-                    && Instant::now() < deadline =>
-            {
-                std::thread::sleep(Duration::from_millis(1));
-            }
-            Err(mpsc::TryRecvError::Empty | mpsc::TryRecvError::Disconnected) => break None,
+        if let Some(task) = take_retained(retention)? {
+            break Some(task);
         }
-    };
-    assert_eq!(
-        BACKGROUND_UNKNOWN_SLOTS.load(Ordering::Acquire),
-        1,
-        "unconfirmed termination released the slot"
-    );
-    assert_eq!(
-        std::fs::read_link(descriptor_path).ok().as_ref(),
-        Some(&identity),
-        "unconfirmed termination dropped the child handle"
-    );
-    let task = task.ok_or_else(|| io::Error::other("background reaper did not retain the task"))?;
-    drop(task);
-    assert_eq!(
-        BACKGROUND_UNKNOWN_SLOTS.load(Ordering::Acquire),
-        0,
-        "retrieved task did not release its slot"
-    );
+        if BACKGROUND_UNKNOWN_SLOTS.load(Ordering::Acquire) == 0 || Instant::now() >= deadline {
+            break None;
+        }
+        std::thread::sleep(Duration::from_millis(1));
+    }
+    .ok_or_else(|| io::Error::other("background reaper did not retain the task"))?;
+    assert_retained_and_release(&BACKGROUND_UNKNOWN_SLOTS, &fd_path, &identity, task);
     Ok(())
 }

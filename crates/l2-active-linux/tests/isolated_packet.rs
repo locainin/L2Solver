@@ -88,34 +88,78 @@ fn owned_veth_carries_one_real_arp_probe_and_confirms_cleanup() -> Result<(), Bo
     Ok(())
 }
 
+struct ArpEnv {
+    selector: InterfaceSelector,
+    info: InterfaceInfo,
+    helper: std::path::PathBuf,
+    mac: MacAddress,
+}
+
+impl ArpEnv {
+    fn open(
+        &self,
+        target_octet: u8,
+        timeout_ms: u64,
+        max_packets: u32,
+    ) -> Result<(ArpProbe, HelperLink, AtomicBool), Box<dyn Error>> {
+        let limits = Limits::new(Duration::from_millis(timeout_ms), max_packets, 65_536)?;
+        let probe = ArpProbe::new(
+            self.mac,
+            Ipv4Addr::new(192, 0, 2, 1),
+            Ipv4Addr::new(192, 0, 2, target_octet),
+            None,
+            limits,
+        )?;
+        let cancelled = AtomicBool::new(false);
+        let link = HelperLink::open(
+            &self.helper,
+            &self.selector,
+            &self.info,
+            &probe,
+            Instant::now() + limits.timeout(),
+            &cancelled,
+        )?;
+        Ok((probe, link, cancelled))
+    }
+}
+
+fn wait_for_sync_file(
+    name: &str,
+    deadline: Instant,
+    missing_msg: &str,
+) -> Result<(), Box<dyn Error>> {
+    let dir =
+        std::env::var_os("L2_TEST_SYNC_DIR").ok_or("missing fixture synchronization directory")?;
+    let path = Path::new(&dir).join(name);
+    while !path.exists() && Instant::now() < deadline {
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    assert!(path.exists(), "{missing_msg}");
+    Ok(())
+}
+
 fn owned_namespace_child_performs_one_arp_probe() -> Result<(), Box<dyn Error>> {
     child_mode::assert_owned()?;
     let selector = InterfaceSelector::new("l2src0")?;
     let info = discover(&selector)?;
-    let mac = MacAddress::new(info.mac())?;
-    let limits = Limits::new(Duration::from_millis(800), 256, 65_536)?;
-    let probe = ArpProbe::new(
-        mac,
-        Ipv4Addr::new(192, 0, 2, 1),
-        Ipv4Addr::new(192, 0, 2, 2),
-        None,
-        limits,
-    )?;
-    let helper = std::env::var_os("L2_TEST_ACTIVE_HELPER").ok_or("missing helper")?;
-    let cancelled = AtomicBool::new(false);
-    let requested = Instant::now() + probe.limits().timeout();
-    let mut link = HelperLink::open(
-        Path::new(&helper),
-        &selector,
-        &info,
-        &probe,
-        requested,
-        &cancelled,
-    )?;
-    let admitted = link.deadline();
-    let report = probe.run_until(&mut link, &cancelled, admitted)?;
-    assert_eq!(report.summary().sent_packets(), 1);
-    assert_eq!(report.summary().sent_bytes(), 60);
+    let env = ArpEnv {
+        mac: MacAddress::new(info.mac())?,
+        selector,
+        info,
+        helper: std::env::var_os("L2_TEST_ACTIVE_HELPER")
+            .ok_or("missing helper")?
+            .into(),
+    };
+    let (probe, mut link, cancelled) = env.open(2, 800, 256)?;
+    let deadline = link.deadline();
+    let report = probe.run_until(&mut link, &cancelled, deadline)?;
+    assert_eq!(
+        (
+            report.summary().sent_packets(),
+            report.summary().sent_bytes()
+        ),
+        (1, 60)
+    );
     assert_eq!(
         report.status(),
         NeighborStatus::Observed,
@@ -133,118 +177,78 @@ fn owned_namespace_child_performs_one_arp_probe() -> Result<(), Box<dyn Error>> 
             .any(|item| item.mac().bytes() == [2, 0, 0, 0, 0, 2])
     );
     assert_eq!(report.summary().capture_loss(), Some(0));
-    let repeated = link.send(
-        probe.frame(),
-        Instant::now() + Duration::from_millis(200),
-        &AtomicBool::new(false),
-    );
     assert_eq!(
-        repeated.err().map(|error| error.kind()),
+        link.send(
+            probe.frame(),
+            Instant::now() + Duration::from_millis(200),
+            &cancelled
+        )
+        .err()
+        .map(|e| e.kind()),
         Some(std::io::ErrorKind::PermissionDenied)
     );
     link.close()?;
 
-    quiet_probe(&selector, &info, Path::new(&helper), mac)?;
-    capped_probe(&selector, &info, Path::new(&helper), mac)?;
-    backlog_probe(&selector, &info, Path::new(&helper), mac)?;
-    link_down_probe(&selector, &info, Path::new(&helper), mac)?;
-    Ok(())
+    quiet_probe(&env)?;
+    capped_probe(&env)?;
+    backlog_probe(&env)?;
+    link_down_probe(&env)
 }
 
-fn quiet_probe(
-    selector: &InterfaceSelector,
-    info: &InterfaceInfo,
-    helper: &Path,
-    mac: MacAddress,
-) -> Result<(), Box<dyn Error>> {
+fn quiet_probe(env: &ArpEnv) -> Result<(), Box<dyn Error>> {
     // No peer claims this target, so the shorter worker deadline is terminal
-    let quiet_limits = Limits::new(Duration::from_millis(250), 256, 65_536)?;
-    let quiet = ArpProbe::new(
-        mac,
-        Ipv4Addr::new(192, 0, 2, 1),
-        Ipv4Addr::new(192, 0, 2, 3),
-        None,
-        quiet_limits,
-    )?;
-    let cancelled = AtomicBool::new(false);
-    let requested = Instant::now() + quiet.limits().timeout();
-    let mut quiet_link = HelperLink::open(helper, selector, info, &quiet, requested, &cancelled)?;
+    let (quiet, mut link, cancelled) = env.open(3, 250, 256)?;
     // Delay the caller so the already-running worker limit expires first
     std::thread::sleep(Duration::from_millis(100));
-    let later_deadline = Instant::now() + quiet.limits().timeout();
-    let quiet_report = quiet.run_until(&mut quiet_link, &cancelled, later_deadline)?;
-    assert_eq!(quiet_report.summary().sent_packets(), 1);
-    assert_eq!(quiet_report.status(), NeighborStatus::Inconclusive);
+    let report = quiet.run_until(
+        &mut link,
+        &cancelled,
+        Instant::now() + quiet.limits().timeout(),
+    )?;
     assert_eq!(
-        quiet_report.summary().stop_reason(),
-        StopReason::BackendDeadline,
-        "report: {quiet_report:?}"
+        (report.summary().sent_packets(), report.status()),
+        (1, NeighborStatus::Inconclusive)
     );
-    quiet_link.close()?;
+    assert_eq!(
+        report.summary().stop_reason(),
+        StopReason::BackendDeadline,
+        "report: {report:?}"
+    );
+    link.close()?;
     Ok(())
 }
 
-fn capped_probe(
-    selector: &InterfaceSelector,
-    info: &InterfaceInfo,
-    helper: &Path,
-    mac: MacAddress,
-) -> Result<(), Box<dyn Error>> {
+fn capped_probe(env: &ArpEnv) -> Result<(), Box<dyn Error>> {
     // The peer queues one admitted reply before the one-packet budget is used
-    let capped_limits = Limits::new(Duration::from_millis(800), 1, 65_536)?;
-    let capped = ArpProbe::new(
-        mac,
-        Ipv4Addr::new(192, 0, 2, 1),
-        Ipv4Addr::new(192, 0, 2, 2),
-        None,
-        capped_limits,
-    )?;
-    let cancelled = AtomicBool::new(false);
-    let requested = Instant::now() + capped.limits().timeout();
-    let mut capped_link = HelperLink::open(helper, selector, info, &capped, requested, &cancelled)?;
-    let sync_dir =
+    let (capped, mut link, cancelled) = env.open(2, 800, 1)?;
+    let dir =
         std::env::var_os("L2_TEST_SYNC_DIR").ok_or("missing fixture synchronization directory")?;
-    let ready = Path::new(&sync_dir).join("ready");
-    let go = Path::new(&sync_dir).join("go");
-    std::fs::write(ready, b"ready")?;
-    let sync_deadline = Instant::now() + Duration::from_secs(2);
-    while !go.exists() && Instant::now() < sync_deadline {
-        std::thread::sleep(Duration::from_millis(5));
-    }
-    assert!(
-        go.exists(),
-        "independent peer did not inject the queued frame"
-    );
-    let admitted = capped_link.deadline();
-    let capped_report = capped.run_until(&mut capped_link, &cancelled, admitted)?;
-    let usage = capped_report
+    std::fs::write(Path::new(&dir).join("ready"), b"ready")?;
+    wait_for_sync_file(
+        "go",
+        Instant::now() + Duration::from_secs(2),
+        "independent peer did not inject the queued frame",
+    )?;
+    let deadline = link.deadline();
+    let report = capped.run_until(&mut link, &cancelled, deadline)?;
+    let usage = report
         .summary()
         .pre_send_usage()
         .ok_or("missing drain accounting")?;
-    assert_eq!(usage.packets(), 1);
-    assert_eq!(usage.bytes(), 60);
-    assert_eq!(capped_report.summary().sent_packets(), 0);
-    capped_link.close()?;
+    assert_eq!(
+        (
+            usage.packets(),
+            usage.bytes(),
+            report.summary().sent_packets()
+        ),
+        (1, 60, 0)
+    );
+    link.close()?;
     Ok(())
 }
 
-fn link_down_probe(
-    selector: &InterfaceSelector,
-    info: &InterfaceInfo,
-    helper: &Path,
-    mac: MacAddress,
-) -> Result<(), Box<dyn Error>> {
-    let limits = Limits::new(Duration::from_millis(800), 256, 65_536)?;
-    let probe = ArpProbe::new(
-        mac,
-        Ipv4Addr::new(192, 0, 2, 1),
-        Ipv4Addr::new(192, 0, 2, 4),
-        None,
-        limits,
-    )?;
-    let cancelled = AtomicBool::new(false);
-    let requested = Instant::now() + limits.timeout();
-    let mut link = HelperLink::open(helper, selector, info, &probe, requested, &cancelled)?;
+fn link_down_probe(env: &ArpEnv) -> Result<(), Box<dyn Error>> {
+    let (probe, mut link, cancelled) = env.open(4, 800, 256)?;
     let deadline = link.deadline();
     let report = probe.run_until(&mut link, &cancelled, deadline)?;
     assert_eq!(report.summary().sent_packets(), 1);
@@ -257,32 +261,15 @@ fn link_down_probe(
     Ok(())
 }
 
-fn backlog_probe(
-    selector: &InterfaceSelector,
-    info: &InterfaceInfo,
-    helper: &Path,
-    mac: MacAddress,
-) -> Result<(), Box<dyn Error>> {
-    let limits = Limits::new(Duration::from_millis(800), 256, 65_536)?;
-    let probe = ArpProbe::new(
-        mac,
-        Ipv4Addr::new(192, 0, 2, 1),
-        Ipv4Addr::new(192, 0, 2, 5),
-        None,
-        limits,
-    )?;
-    let cancelled = AtomicBool::new(false);
-    let requested = Instant::now() + limits.timeout();
-    let mut link = HelperLink::open(helper, selector, info, &probe, requested, &cancelled)?;
+fn backlog_probe(env: &ArpEnv) -> Result<(), Box<dyn Error>> {
+    let (probe, mut link, cancelled) = env.open(5, 800, 256)?;
     let deadline = link.deadline();
     link.send(probe.frame(), deadline, &cancelled)?;
-    let sync_dir =
-        std::env::var_os("L2_TEST_SYNC_DIR").ok_or("missing fixture synchronization directory")?;
-    let ready = Path::new(&sync_dir).join("backlog");
-    while !ready.exists() && Instant::now() < deadline {
-        std::thread::sleep(Duration::from_millis(5));
-    }
-    assert!(ready.exists(), "independent peer did not queue a frame");
+    wait_for_sync_file(
+        "backlog",
+        deadline,
+        "independent peer did not queue a frame",
+    )?;
     assert_eq!(link.capture_backlog()?, Some(true));
     assert!(matches!(
         link.receive(deadline, &cancelled, 65_535)?,

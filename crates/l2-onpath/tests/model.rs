@@ -7,5 +7,7 @@ mod commitments;
 mod identity;
 #[path = "model/plan.rs"]
 mod plan;
+#[path = "model/support.rs"]
+mod support;
 #[path = "model/types.rs"]
 mod types;

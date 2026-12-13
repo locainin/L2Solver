@@ -2,28 +2,13 @@ include!("../../src/policy.rs");
 
 #[test]
 fn rejects_invalid_policies() -> Result<(), Box<dyn std::error::Error>> {
-    let address = wifi_core::MacAddress::new([2, 0, 0, 0, 0, 1]);
-    let cases = vec![
-        (
-            vec![address, address],
-            vec![wifi_discovery::SecurityMode::Wpa3Personal],
-            vec![36],
-        ),
-        (
-            vec![address],
-            vec![
-                wifi_discovery::SecurityMode::Wpa3Personal,
-                wifi_discovery::SecurityMode::Wpa3Personal,
-            ],
-            vec![36],
-        ),
-        (
-            vec![address],
-            vec![wifi_discovery::SecurityMode::Wpa3Personal],
-            vec![36, 36],
-        ),
+    let addr = wifi_core::MacAddress::new([2, 0, 0, 0, 0, 1]);
+    let wpa3 = wifi_discovery::SecurityMode::Wpa3Personal;
+    let cases = [
+        (vec![addr, addr], vec![wpa3], vec![36]),
+        (vec![addr], vec![wpa3, wpa3], vec![36]),
+        (vec![addr], vec![wpa3], vec![36, 36]),
     ];
-
     for (allowed_bssids, security_modes, allowed_channels) in cases {
         let network = WirelessNetworkPolicy {
             ssid: b"Corp".to_vec(),
@@ -47,8 +32,7 @@ fn rejects_invalid_policies() -> Result<(), Box<dyn std::error::Error>> {
         networks: vec![network.clone(), network],
         unlisted_ssids_forbidden: false,
     };
-    assert!(policy.network(b"Corp").is_some());
-    assert!(!policy.unlisted_ssids_forbidden());
+    assert!(policy.network(b"Corp").is_some() && !policy.unlisted_ssids_forbidden());
     assert!(policy.validate().is_err());
     Ok(())
 }

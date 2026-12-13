@@ -349,3 +349,48 @@ mod mka_recognition {
         Ok(())
     }
 }
+
+#[test]
+fn vrrp_header_errors_precede_capture_loss() -> Result<(), &'static str> {
+    for (version, count, status) in [
+        (3, 1, FingerprintStatus::Truncated),
+        (3, 0, FingerprintStatus::Malformed),
+        (9, 1, FingerprintStatus::Unsupported),
+    ] {
+        // The missing byte follows the complete advertised address list
+        let mut packet = ipv4(112, &vrrp(version, count, &[0; 5]));
+        packet.pop();
+        let result = discovery(FrameField::EtherType(0x0800), &packet)?;
+        assert_eq!(result.fingerprint.status, status);
+        assert_eq!(result.identity, None);
+    }
+    Ok(())
+}
+
+#[test]
+fn hsrp_v2_stays_outside_udp_fingerprinting() -> Result<(), &'static str> {
+    let mut body = [0; 42];
+    body[..8].copy_from_slice(&[1, 40, 2, 0, 6, 4, 0, 1]);
+    let packet = ipv4(17, &udp(1985, 1985, &body));
+    let result = discovery(FrameField::EtherType(0x0800), &packet)?;
+    assert_eq!(result.fingerprint.protocol, Protocol::Hsrp);
+    assert_eq!(result.fingerprint.status, FingerprintStatus::Unsupported);
+    assert_eq!(result.identity, None);
+    Ok(())
+}
+
+#[test]
+fn rejected_eapol_has_no_identity() -> Result<(), &'static str> {
+    for (bytes, status) in [
+        ([0, 0, 0, 0], FingerprintStatus::Malformed),
+        ([3, 0, 0, 1], FingerprintStatus::Truncated),
+        ([4, 0, 0, 0], FingerprintStatus::Unsupported),
+    ] {
+        let frame = ethernet(FrameField::EtherType(0x888e), &bytes);
+        let result = discover(&frame).ok_or("missing EAPOL status")?;
+        assert_eq!(result.fingerprint.protocol, Protocol::Eapol);
+        assert_eq!(result.fingerprint.status, status);
+        assert_eq!(result.identity, None);
+    }
+    Ok(())
+}

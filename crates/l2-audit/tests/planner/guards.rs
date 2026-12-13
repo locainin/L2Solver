@@ -1,3 +1,4 @@
+use super::support::interface;
 use l2_audit::{
     BridgeIdentity, Capability, CheckCategory, FingerprintStatus, InterfaceObservation,
     MAX_AGENT_COUNT, Neighbor, PlannerError, PlannerInput, Policy, Protocol, ProtocolObservation,
@@ -5,93 +6,76 @@ use l2_audit::{
 };
 use l2_capture::InterfaceId;
 
-fn interface_with_protocol_facts() -> InterfaceObservation {
-    InterfaceObservation {
-        section: 1,
-        index: 2,
-        frames: 3,
-        macs: Vec::new(),
-        vlans: Vec::new(),
-        untagged_packet: None,
-        neighbors: vec![Neighbor {
-            chassis_id: vec![1],
-            port_id: vec![2],
-            system_name: vec![3],
-            packet: 10,
-        }],
-        protocols: vec![
-            ProtocolObservation {
-                protocol: Protocol::Arp,
-                status: FingerprintStatus::Observed,
-                frames: 1,
-                packet: 11,
-            },
-            ProtocolObservation {
-                protocol: Protocol::Cdp,
-                status: FingerprintStatus::Unsupported,
-                frames: 1,
-                packet: 12,
-            },
-            ProtocolObservation {
-                protocol: Protocol::Vrrp,
-                status: FingerprintStatus::Malformed,
-                frames: 1,
-                packet: 13,
-            },
-        ],
-        identities: Vec::new(),
-        stp_frames: 1,
-        stp_packet: Some(14),
-        stp: Vec::new(),
-    }
+fn protocol_facts_interface() -> InterfaceObservation {
+    let mut obs = interface(2);
+    obs.section = 1;
+    obs.frames = 3;
+    obs.untagged_packet = None;
+    obs.neighbors.push(Neighbor {
+        chassis_id: vec![1],
+        port_id: vec![2],
+        system_name: vec![3],
+        packet: 10,
+    });
+    obs.protocols = [
+        (Protocol::Arp, FingerprintStatus::Observed, 11),
+        (Protocol::Cdp, FingerprintStatus::Unsupported, 12),
+        (Protocol::Vrrp, FingerprintStatus::Malformed, 13),
+    ]
+    .into_iter()
+    .map(|(protocol, status, packet)| ProtocolObservation {
+        protocol,
+        status,
+        frames: 1,
+        packet,
+    })
+    .collect();
+    obs.stp_frames = 1;
+    obs.stp_packet = Some(14);
+    obs
 }
 
 #[test]
 fn planner_input_usable_protocol_statuses() {
-    let input = PlannerInput::from_interfaces(&[interface_with_protocol_facts()]);
-
-    assert!(input.protocols().contains(&Protocol::Arp));
-    assert!(!input.protocols().contains(&Protocol::Cdp));
-    assert!(input.protocols().contains(&Protocol::Lldp));
-    assert!(input.protocols().contains(&Protocol::Stp));
-    assert!(!input.protocols().contains(&Protocol::Vrrp));
+    let input = PlannerInput::from_interfaces(&[protocol_facts_interface()]);
+    for present in [Protocol::Arp, Protocol::Lldp, Protocol::Stp] {
+        assert!(input.protocols().contains(&present));
+    }
+    for absent in [Protocol::Cdp, Protocol::Vrrp] {
+        assert!(!input.protocols().contains(&absent));
+    }
     assert!(input.capabilities().contains(&Capability::PassiveCapture));
     assert_eq!(input.agent_count(), 0);
-    assert!(input.capture_available());
-    assert!(!input.stp_root_advertisement());
+    assert!(input.capture_available() && !input.stp_root_advertisement());
 
-    let mut no_stp = interface_with_protocol_facts();
+    let mut no_stp = protocol_facts_interface();
     no_stp.neighbors.clear();
     no_stp.stp_frames = 0;
     assert!(
-        !PlannerInput::from_interfaces(&[no_stp])
+        !PlannerInput::from_interfaces(std::slice::from_ref(&no_stp))
             .protocols()
             .contains(&Protocol::Stp)
     );
 
-    let mut stp_history = interface_with_protocol_facts();
-    stp_history.neighbors.clear();
-    stp_history.stp_frames = 0;
-    stp_history.stp.push(StpObservation {
+    no_stp.stp.push(StpObservation {
         root: BridgeIdentity {
             priority: 0,
             system_id_extension: 0,
-            mac: String::from("00:11:22:33:44:55"),
+            mac: "00:11:22:33:44:55".into(),
         },
-        version: String::from("Stp"),
+        version: "Stp".into(),
         packet: 15,
         frames: 1,
     });
-    let history_input = PlannerInput::from_interfaces(&[stp_history]);
-    assert!(history_input.protocols().contains(&Protocol::Stp));
-    assert!(history_input.stp_root_advertisement());
-    assert!(history_input.has_stp_root_advertisement(InterfaceId {
+    let history = PlannerInput::from_interfaces(&[no_stp]);
+    assert!(history.protocols().contains(&Protocol::Stp) && history.stp_root_advertisement());
+    assert!(history.has_stp_root_advertisement(InterfaceId {
         section: 1,
-        index: 2,
+        index: 2
     }));
-    assert!(!history_input.has_stp_root_advertisement(InterfaceId {
+    assert!(!history.has_stp_root_advertisement(InterfaceId {
         section: 1,
-        index: 3,
+        index: 3
     }));
 }
 
@@ -102,25 +86,22 @@ fn planner_input_preserves_state() -> Result<(), PlannerError> {
         .with_capability(Capability::ActiveTransmit)
         .with_capture_available(false)
         .with_agent_count(MAX_AGENT_COUNT)?;
-
     assert!(input.protocols().contains(&Protocol::Arp));
     assert!(input.capabilities().contains(&Capability::ActiveTransmit));
     assert_eq!(input.agent_count(), MAX_AGENT_COUNT);
     assert!(!input.capture_available());
-    let root_input = PlannerInput::new().with_stp_root_advertisement();
-    assert!(root_input.protocols().contains(&Protocol::Stp));
-    assert!(root_input.stp_root_advertisement());
+
+    let root = PlannerInput::new().with_stp_root_advertisement();
+    assert!(root.protocols().contains(&Protocol::Stp) && root.stp_root_advertisement());
+
+    let over = PlannerInput::new().with_agent_count(MAX_AGENT_COUNT + 1);
     assert!(matches!(
-        PlannerInput::new().with_agent_count(MAX_AGENT_COUNT + 1),
+        over,
         Err(PlannerError::AgentCountExceeded { count, maximum })
             if count == MAX_AGENT_COUNT + 1 && maximum == MAX_AGENT_COUNT
     ));
-    let error = PlannerInput::new()
-        .with_agent_count(MAX_AGENT_COUNT + 1)
-        .err()
-        .map(|error| error.to_string());
     assert_eq!(
-        error.as_deref(),
+        over.err().map(|e| e.to_string()).as_deref(),
         Some("agent count 65 exceeds planner maximum 64")
     );
     Ok(())
@@ -128,7 +109,7 @@ fn planner_input_preserves_state() -> Result<(), PlannerError> {
 
 #[test]
 fn check_names_plan_lookup_stable() {
-    let categories = [
+    for (category, name) in [
         (CheckCategory::AccessControl, "Access control"),
         (CheckCategory::Aggregation, "Link aggregation"),
         (CheckCategory::ArpProtection, "ARP protections"),
@@ -144,8 +125,7 @@ fn check_names_plan_lookup_stable() {
         (CheckCategory::SpanningTree, "Spanning tree"),
         (CheckCategory::Trunking, "Trunking"),
         (CheckCategory::Vlan, "VLAN policy"),
-    ];
-    for (category, name) in categories {
+    ] {
         assert_eq!(category.as_str(), name);
         assert_eq!(category.to_string(), name);
     }
