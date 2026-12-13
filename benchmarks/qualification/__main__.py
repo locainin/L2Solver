@@ -8,7 +8,12 @@ import sys
 import tarfile
 from pathlib import Path
 
-from benchmarks.package_release import ARCHIVE_NAME, _command_output, _release_metadata
+from benchmarks.package_release import (
+    ARCHIVE_NAME,
+    EXECUTABLES,
+    _command_output,
+    _release_metadata,
+)
 from benchmarks.qualification.cli import check_packaged_startup, run_packaged_cli
 from benchmarks.qualification.elf import inspect_elf
 from benchmarks.qualification.package import check_checksum, unpack_package
@@ -93,9 +98,7 @@ def execute(package_directory, output_directory):
         checks["package"] = {
             "status": "passed",
             "archive_sha256": package["archive_sha256"],
-            "binary_sha256": package["provenance"]["binary"]["sha256"],
-            "active_binary_sha256": package["provenance"]["active_binary"]["sha256"],
-            "active_helper_sha256": package["provenance"]["active_helper"]["sha256"],
+            **{f"{key}_sha256": package["provenance"][key]["sha256"] for key, _ in EXECUTABLES.values()},
         }
     except FileNotFoundError as error:
         checks["package"] = {"status": "blocked", "reason": str(error)}
@@ -118,7 +121,7 @@ def execute(package_directory, output_directory):
             }
     else:
         inspected = {}
-        for key in ("binary", "active_binary", "active_helper"):
+        for key, _ in EXECUTABLES.values():
             try:
                 executable = package[key]
                 directory = output_directory / f"elf-{executable.name}"
@@ -138,7 +141,7 @@ def execute(package_directory, output_directory):
         try:
             checks["packaged_startup"] = check_packaged_startup(
                 package["binary"], package["active_binary"], package["active_helper"],
-                output_directory / "startup",
+                package["capture_helper"], output_directory / "startup",
             )
         except (OSError, ValueError, subprocess.SubprocessError) as error:
             checks["packaged_startup"] = {"status": "failed", "reason": str(error)}
@@ -161,21 +164,11 @@ def execute(package_directory, output_directory):
             unchanged = (
                 hash_file(archive, expected_bytes=package["archive_bytes"])
                 == package["archive_sha256"]
-                and hash_file(
-                    package["binary"],
-                    expected_bytes=package["provenance"]["binary"]["bytes"],
+                and all(
+                    hash_file(package[key], expected_bytes=package["provenance"][key]["bytes"])
+                    == package["provenance"][key]["sha256"]
+                    for key, _ in EXECUTABLES.values()
                 )
-                == package["provenance"]["binary"]["sha256"]
-                and hash_file(
-                    package["active_binary"],
-                    expected_bytes=package["provenance"]["active_binary"]["bytes"],
-                )
-                == package["provenance"]["active_binary"]["sha256"]
-                and hash_file(
-                    package["active_helper"],
-                    expected_bytes=package["provenance"]["active_helper"]["bytes"],
-                )
-                == package["provenance"]["active_helper"]["sha256"]
                 and _identity() == identity
             )
         except (OSError, ValueError, subprocess.SubprocessError):

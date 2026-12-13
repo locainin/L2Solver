@@ -14,9 +14,9 @@ from benchmarks.qualification.fixture import BODY, http_capture
 from benchmarks.runner.capture import packet_index
 
 
-def test_packaged_startup_runs_both_clis_and_the_helper(tmp_path):
+def test_packaged_startup_runs_both_clis_and_helpers(tmp_path):
     binaries = []
-    for name, code in (("l2solver", 0), ("l2solver-active", 0), ("l2solver-active-helper", 1)):
+    for name, code in (("l2solver", 0), ("l2solver-active", 0), ("l2solver-active-helper", 1), ("l2-capture-helper", 1)):
         binary = tmp_path / name
         binary.write_text(f"#!/bin/sh\nprintf '%s\\n' '{name} started'\nexit {code}\n")
         binary.chmod(0o755)
@@ -26,10 +26,10 @@ def test_packaged_startup_runs_both_clis_and_the_helper(tmp_path):
     assert set(result["executables"]) == {binary.name for binary in binaries}
 
 
-@pytest.mark.parametrize("failed", ["l2solver", "l2solver-active", "l2solver-active-helper"])
+@pytest.mark.parametrize("failed", ["l2solver", "l2solver-active", "l2solver-active-helper", "l2-capture-helper"])
 def test_packaged_startup_rejects_loader_failure_for_each_executable(tmp_path, failed):
     binaries = []
-    for name, code in (("l2solver", 0), ("l2solver-active", 0), ("l2solver-active-helper", 1)):
+    for name, code in (("l2solver", 0), ("l2solver-active", 0), ("l2solver-active-helper", 1), ("l2-capture-helper", 1)):
         binary = tmp_path / name
         binary.write_text(f"#!/bin/sh\nexit {127 if name == failed else code}\n")
         binary.chmod(0o755)
