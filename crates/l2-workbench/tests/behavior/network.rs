@@ -1,371 +1,246 @@
-use super::support::{PacketSpec, case_with_packets, tcp_frame};
+use super::support::{PacketSpec, case_with_packets, tcp_frame, udp_frame};
 use l2_workbench::{
-    behavior::{BehaviorConfig, BehaviorKind, analyze_case},
-    evidence::{Edge, EvidenceStatus},
+    behavior::{BehaviorConfig, BehaviorFinding, BehaviorKind, BehaviorReport, analyze_case},
+    evidence::{Case, Edge, EvidenceStatus},
     query::IpCidr,
 };
 use serde_json::json;
 use std::error::Error;
 
-#[test]
-fn directional_syn_configured_network_boundary() -> Result<(), Box<dyn Error>> {
-    let packets = (0..4)
-        .map(|index| {
-            PacketSpec::new(tcp_frame(
-                [192, 0, 2, 10],
-                [198, 51, 100, 20],
-                40_000,
-                8443,
-                0x02,
-            ))
-            .with_scope(0, vec![37])
-            .with_ticks(100 + index * 10)
-        })
-        .collect();
-    let case = case_with_packets(packets)?;
-    let mut config = BehaviorConfig::default();
-    config
-        .internal_networks
-        .push(IpCidr::parse("192.0.2.0/24")?);
+type TestResult<T = ()> = Result<T, Box<dyn Error>>;
 
-    let report = analyze_case(&case, &config)?;
-    let sequence = report
+const SRC: [u8; 4] = [192, 0, 2, 10];
+const DST: [u8; 4] = [198, 51, 100, 20];
+
+fn syn(src: [u8; 4], dst: [u8; 4], sport: u16, dport: u16) -> PacketSpec {
+    PacketSpec::new(tcp_frame(src, dst, sport, dport, 0x02))
+}
+
+fn default_syn(ticks: u64) -> PacketSpec {
+    syn(SRC, DST, 40_000, 8443).with_ticks(ticks)
+}
+
+fn internal_config() -> TestResult<BehaviorConfig> {
+    let mut cfg = BehaviorConfig::default();
+    cfg.internal_networks.push(IpCidr::parse("192.0.2.0/24")?);
+    Ok(cfg)
+}
+
+fn find_kind(report: &BehaviorReport, kind: BehaviorKind) -> TestResult<&BehaviorFinding> {
+    report
         .findings
         .iter()
-        .find(|finding| finding.kind == BehaviorKind::OutboundPacketSequence)
-        .ok_or("outbound sequence was not retained")?;
-
-    assert_eq!(sequence.packet_numbers, vec![1, 2, 3, 4]);
-    assert_eq!(sequence.status, EvidenceStatus::Observed);
-    assert_eq!(sequence.details.get("direction"), Some(&json!("outbound")));
-    Ok(())
+        .find(|f| f.kind == kind)
+        .ok_or_else(|| format!("missing finding {kind:?}").into())
 }
 
 #[test]
-fn syn_fan_sweeps_observed_targets() -> Result<(), Box<dyn Error>> {
-    let mut packets = Vec::new();
-    for destination in [[198, 51, 100, 20], [198, 51, 100, 21], [198, 51, 100, 22]] {
-        packets.push(PacketSpec::new(tcp_frame(
-            [192, 0, 2, 10],
-            destination,
-            40_000,
-            443,
-            0x02,
-        )));
-    }
-    for port in [80, 443, 8443] {
-        packets.push(PacketSpec::new(tcp_frame(
-            [192, 0, 2, 11],
-            [198, 51, 100, 30],
-            40_001,
-            port,
-            0x02,
-        )));
-    }
-    let case = case_with_packets(packets)?;
-    let mut config = BehaviorConfig::default();
-    config
-        .internal_networks
-        .push(IpCidr::parse("192.0.2.0/24")?);
+fn directional_syn_sequences_and_scope_separation() -> TestResult {
+    let cfg = internal_config()?;
+    let packets = (0..4)
+        .map(|i| default_syn(100 + i * 10).with_scope(0, vec![37]))
+        .collect();
+    let rep = analyze_case(&case_with_packets(packets)?, &cfg)?;
+    let seq = find_kind(&rep, BehaviorKind::OutboundPacketSequence)?;
+    assert_eq!(seq.packet_numbers, vec![1, 2, 3, 4]);
+    assert_eq!(seq.status, EvidenceStatus::Observed);
+    assert_eq!(seq.details.get("direction"), Some(&json!("outbound")));
 
-    let report = analyze_case(&case, &config)?;
-
-    assert!(report.findings.iter().any(|finding| {
-        finding.kind == BehaviorKind::TcpSynFanOut
-            && finding.packet_numbers == [1, 2, 3]
-            && finding.status == EvidenceStatus::Hypothesis
-    }));
-    assert!(report.findings.iter().any(|finding| {
-        finding.kind == BehaviorKind::TcpSynServiceSweep && finding.packet_numbers == [4, 5, 6]
-    }));
+    let split = case_with_packets(vec![
+        syn(SRC, DST, 40_000, 443).with_scope(1, vec![37]),
+        syn(SRC, DST, 40_001, 443).with_scope(2, vec![37]),
+    ])?;
     assert!(
-        report
-            .limitations
+        analyze_case(&split, &cfg)?
+            .findings
             .iter()
-            .any(|text| text.contains("malicious"))
+            .all(|f| f.kind != BehaviorKind::OutboundPacketSequence)
     );
     Ok(())
 }
 
 #[test]
-fn syn_fanout_without_network_configuration() -> Result<(), Box<dyn Error>> {
-    let packets = [[198, 51, 100, 20], [198, 51, 100, 21], [198, 51, 100, 22]]
-        .into_iter()
-        .map(|destination| {
-            PacketSpec::new(tcp_frame([192, 0, 2, 10], destination, 40_000, 443, 0x02))
-        })
-        .collect();
-    let case = case_with_packets(packets)?;
+fn syn_fanout_and_sweeps_cover_external_unconfigured_lateral_and_reject_invalid_flags_or_udp()
+-> TestResult {
+    let cfg = internal_config()?;
 
-    let report = analyze_case(&case, &BehaviorConfig::default())?;
-
-    assert!(report.findings.iter().any(|finding| {
-        finding.kind == BehaviorKind::TcpSynFanOut && finding.packet_numbers == [1, 2, 3]
-    }));
-    Ok(())
-}
-
-#[test]
-fn syn_fanout_internal_lateral_targets() -> Result<(), Box<dyn Error>> {
-    let mut packets = Vec::new();
-    for destination in [[192, 0, 2, 20], [192, 0, 2, 21], [192, 0, 2, 22]] {
-        packets.push(PacketSpec::new(tcp_frame(
-            [192, 0, 2, 10],
-            destination,
-            40_000,
-            443,
-            0x02,
-        )));
-    }
-    for port in [80, 443, 8443] {
-        packets.push(PacketSpec::new(tcp_frame(
-            [192, 0, 2, 11],
+    // 1. External + internal lateral targets both trigger fanout & sweep
+    for (targets, sweep_dst, check_limitation) in [
+        (
+            [[198, 51, 100, 20], [198, 51, 100, 21], [198, 51, 100, 22]],
+            [198, 51, 100, 30],
+            true,
+        ),
+        (
+            [[192, 0, 2, 20], [192, 0, 2, 21], [192, 0, 2, 22]],
             [192, 0, 2, 30],
-            40_001,
-            port,
-            0x02,
-        )));
+            false,
+        ),
+    ] {
+        let mut pkts: Vec<_> = targets
+            .into_iter()
+            .map(|d| syn(SRC, d, 40_000, 443))
+            .collect();
+        pkts.extend(
+            [80, 443, 8443]
+                .into_iter()
+                .map(|p| syn([192, 0, 2, 11], sweep_dst, 40_001, p)),
+        );
+        let rep = analyze_case(&case_with_packets(pkts)?, &cfg)?;
+        let fanout = find_kind(&rep, BehaviorKind::TcpSynFanOut)?;
+        assert_eq!(
+            (fanout.packet_numbers.as_slice(), fanout.status),
+            (&[1, 2, 3][..], EvidenceStatus::Hypothesis)
+        );
+        assert_eq!(
+            find_kind(&rep, BehaviorKind::TcpSynServiceSweep)?.packet_numbers,
+            [4, 5, 6]
+        );
+        if check_limitation {
+            assert!(rep.limitations.iter().any(|t| t.contains("malicious")));
+        }
     }
-    let case = case_with_packets(packets)?;
-    let mut config = BehaviorConfig::default();
-    config
-        .internal_networks
-        .push(IpCidr::parse("192.0.2.0/24")?);
 
-    let report = analyze_case(&case, &config)?;
+    // 2. Unconfigured network still detects fanout
+    let uncfg_pkts = [[198, 51, 100, 20], [198, 51, 100, 21], [198, 51, 100, 22]]
+        .into_iter()
+        .map(|d| syn(SRC, d, 40_000, 443))
+        .collect();
+    assert_eq!(
+        find_kind(
+            &analyze_case(&case_with_packets(uncfg_pkts)?, &BehaviorConfig::default())?,
+            BehaviorKind::TcpSynFanOut
+        )?
+        .packet_numbers,
+        [1, 2, 3]
+    );
 
-    assert!(report.findings.iter().any(|finding| {
-        finding.kind == BehaviorKind::TcpSynFanOut && finding.packet_numbers == [1, 2, 3]
-    }));
-    assert!(report.findings.iter().any(|finding| {
-        finding.kind == BehaviorKind::TcpSynServiceSweep && finding.packet_numbers == [4, 5, 6]
-    }));
-    Ok(())
-}
-
-#[test]
-fn contradictory_syn_not_qualify_attempts() -> Result<(), Box<dyn Error>> {
-    let packets = [
+    // 3. Contradictory TCP flags and UDP packets do not qualify as TCP SYN fanout/sweep
+    let bad_flags = [
         ([198, 51, 100, 20], 0x03),
         ([198, 51, 100, 21], 0x06),
         ([198, 51, 100, 22], 0x12),
     ]
     .into_iter()
-    .map(|(destination, flags)| {
-        PacketSpec::new(tcp_frame([192, 0, 2, 10], destination, 40_000, 443, flags))
-    })
+    .map(|(d, fl)| PacketSpec::new(tcp_frame(SRC, d, 40_000, 443, fl)))
     .collect();
-    let case = case_with_packets(packets)?;
-    let mut config = BehaviorConfig::default();
-    config
-        .internal_networks
-        .push(IpCidr::parse("192.0.2.0/24")?);
-
-    let report = analyze_case(&case, &config)?;
-
-    assert!(report.findings.iter().all(|finding| {
-        !matches!(
-            finding.kind,
+    let udp_pkts = [80, 443, 8443]
+        .into_iter()
+        .map(|p| PacketSpec::new(udp_frame(SRC, [198, 51, 100, 30], 40_000, p)))
+        .collect();
+    for pkts in [bad_flags, udp_pkts] {
+        let rep = analyze_case(&case_with_packets(pkts)?, &cfg)?;
+        assert!(rep.findings.iter().all(|f| !matches!(
+            f.kind,
             BehaviorKind::TcpSynFanOut | BehaviorKind::TcpSynServiceSweep
-        )
-    }));
+        )));
+    }
     Ok(())
 }
 
 #[test]
-fn regular_syn_exact_deltas_counterexamples() -> Result<(), Box<dyn Error>> {
-    let packets = [100, 110, 120, 145]
-        .into_iter()
-        .map(|ticks| {
-            PacketSpec::new(tcp_frame(
-                [192, 0, 2, 10],
-                [198, 51, 100, 20],
-                40_000,
-                8443,
-                0x02,
-            ))
-            .with_ticks(ticks)
-        })
-        .collect();
-    let case = case_with_packets(packets)?;
-    let mut config = BehaviorConfig::default();
-    config
-        .internal_networks
-        .push(IpCidr::parse("192.0.2.0/24")?);
-
-    let report = analyze_case(&case, &config)?;
-    let intervals = report
-        .findings
-        .iter()
-        .find(|finding| finding.kind == BehaviorKind::RegularConnectionIntervals)
-        .ok_or("regular interval report was not retained")?;
-
-    assert_eq!(intervals.status, EvidenceStatus::ConstraintFailed);
+fn regular_intervals_timestamp_locators_and_clock_anomalies() -> TestResult {
+    // 1. Exact deltas and counterexamples
+    let rep1 = analyze_case(
+        &case_with_packets([100, 110, 120, 145].into_iter().map(default_syn).collect())?,
+        &internal_config()?,
+    )?;
+    let int1 = find_kind(&rep1, BehaviorKind::RegularConnectionIntervals)?;
+    assert_eq!(int1.status, EvidenceStatus::ConstraintFailed);
+    assert_eq!(int1.details.get("baseline_delta_ticks"), Some(&json!(10)));
     assert_eq!(
-        intervals.details.get("baseline_delta_ticks"),
-        Some(&json!(10))
-    );
-    assert_eq!(
-        intervals.details.pointer("/counterexamples/0/from_packet"),
+        int1.details.pointer("/counterexamples/0/from_packet"),
         Some(&json!(3))
     );
     assert_eq!(
-        intervals.details.pointer("/counterexamples/0/to_packet"),
+        int1.details.pointer("/counterexamples/0/to_packet"),
         Some(&json!(4))
     );
     assert_eq!(
-        intervals.details.pointer("/counterexamples/0/delta_ticks"),
+        int1.details.pointer("/counterexamples/0/delta_ticks"),
         Some(&json!(25))
     );
     Ok(())
 }
 
 #[test]
-fn tick_locators_packet_byte_mappings() -> Result<(), Box<dyn Error>> {
-    let packets = [100, 110, 120]
+fn timestamp_locators_located_unlocated_and_invalid() -> TestResult {
+    let located: Vec<_> = [100, 110, 120]
         .into_iter()
         .zip([24_u64, 64, 104])
-        .map(|(ticks, timestamp_offset)| {
-            let mut packet = PacketSpec::new(tcp_frame(
-                [192, 0, 2, 10],
-                [198, 51, 100, 20],
-                40_000,
-                8443,
-                0x02,
-            ))
-            .with_ticks(ticks);
-            packet.timestamp_source_offset = Some(timestamp_offset);
-            packet
+        .map(|(t, off)| {
+            let mut p = default_syn(t);
+            p.timestamp_source_offset = Some(off);
+            p
         })
         .collect();
-    let case = case_with_packets(packets)?;
-    let report = analyze_case(&case, &BehaviorConfig::default())?;
-    let intervals = report
-        .findings
-        .iter()
-        .find(|finding| finding.kind == BehaviorKind::RegularConnectionIntervals)
-        .ok_or("regular interval report was not retained")?;
+    let rep_loc = analyze_case(&case_with_packets(located)?, &BehaviorConfig::default())?;
+    let int_loc = find_kind(&rep_loc, BehaviorKind::RegularConnectionIntervals)?;
+    assert_eq!(
+        (
+            int_loc.details.pointer("/timestamp_locator/kind"),
+            int_loc
+                .details
+                .pointer("/timestamp_locator/is_byte_mapping_receipt"),
+            int_loc
+                .details
+                .pointer("/timestamp_locator/unlocated_packet_numbers"),
+            int_loc
+                .details
+                .pointer("/intervals/0/from_timestamp_source_ranges/0/offset"),
+            int_loc
+                .details
+                .pointer("/intervals/0/to_timestamp_source_ranges/0/offset"),
+            int_loc.source_ranges.first().map(|r| r.offset),
+        ),
+        (
+            Some(&json!("parser_reported_capture_record_metadata")),
+            Some(&json!(false)),
+            Some(&json!([])),
+            Some(&json!(24)),
+            Some(&json!(64)),
+            Some(0),
+        )
+    );
 
+    let rep_unloc = analyze_case(
+        &case_with_packets(vec![default_syn(100), default_syn(110)])?,
+        &BehaviorConfig::default(),
+    )?;
+    let unloc = find_kind(&rep_unloc, BehaviorKind::RegularConnectionIntervals)?;
     assert_eq!(
-        intervals.details.pointer("/timestamp_locator/kind"),
-        Some(&json!("parser_reported_capture_record_metadata"))
-    );
-    assert_eq!(
-        intervals
-            .details
-            .pointer("/timestamp_locator/is_byte_mapping_receipt"),
-        Some(&json!(false))
-    );
-    assert_eq!(
-        intervals
-            .details
-            .pointer("/timestamp_locator/unlocated_packet_numbers"),
-        Some(&json!([]))
-    );
-    assert_eq!(
-        intervals
-            .details
-            .pointer("/intervals/0/from_timestamp_source_ranges/0/offset"),
-        Some(&json!(24))
-    );
-    assert_eq!(
-        intervals
-            .details
-            .pointer("/intervals/0/to_timestamp_source_ranges/0/offset"),
-        Some(&json!(64))
-    );
-    assert_eq!(
-        intervals.source_ranges.first().map(|range| range.offset),
-        Some(0)
-    );
-    Ok(())
-}
-
-#[test]
-fn ticks_without_locators_marked_unlocated() -> Result<(), Box<dyn Error>> {
-    let packets = [100, 110]
-        .into_iter()
-        .map(|ticks| {
-            PacketSpec::new(tcp_frame(
-                [192, 0, 2, 10],
-                [198, 51, 100, 20],
-                40_000,
-                8443,
-                0x02,
-            ))
-            .with_ticks(ticks)
-        })
-        .collect();
-    let case = case_with_packets(packets)?;
-
-    let report = analyze_case(&case, &BehaviorConfig::default())?;
-
-    let intervals = report
-        .findings
-        .iter()
-        .find(|finding| finding.kind == BehaviorKind::RegularConnectionIntervals)
-        .ok_or("regular interval report was not retained")?;
-    assert_eq!(
-        intervals
+        unloc
             .details
             .pointer("/timestamp_locator/unlocated_packet_numbers"),
         Some(&json!([1, 2]))
     );
-    Ok(())
-}
 
-#[test]
-fn timestamp_locators_source_rejected_receipts() -> Result<(), Box<dyn Error>> {
-    let mut invalid = PacketSpec::new(tcp_frame(
-        [192, 0, 2, 10],
-        [198, 51, 100, 20],
-        40_000,
-        8443,
-        0x02,
-    ))
-    .with_ticks(100);
-    invalid.timestamp_source_offset = Some(u64::MAX - 2);
-    let case = case_with_packets(vec![invalid, {
-        let mut packet = PacketSpec::new(tcp_frame(
-            [192, 0, 2, 10],
-            [198, 51, 100, 20],
-            40_000,
-            8443,
-            0x02,
-        ))
-        .with_ticks(110);
-        packet.timestamp_source_offset = Some(100);
-        packet
-    }])?;
-
-    let report = analyze_case(&case, &BehaviorConfig::default())?;
-
-    let intervals = report
-        .findings
-        .iter()
-        .find(|finding| finding.kind == BehaviorKind::RegularConnectionIntervals)
-        .ok_or("regular interval report was not retained")?;
+    let mut bad_off = default_syn(100);
+    bad_off.timestamp_source_offset = Some(u64::MAX - 2);
+    let mut ok_off = default_syn(110);
+    ok_off.timestamp_source_offset = Some(100);
+    let rep_inv = analyze_case(
+        &case_with_packets(vec![bad_off, ok_off])?,
+        &BehaviorConfig::default(),
+    )?;
+    let inv = find_kind(&rep_inv, BehaviorKind::RegularConnectionIntervals)?;
     assert_eq!(
-        intervals
-            .details
+        inv.details
             .pointer("/timestamp_locator/invalid_locator_packet_numbers"),
         Some(&json!([1]))
     );
     assert_eq!(
-        intervals
-            .details
+        inv.details
             .pointer("/timestamp_locator/unlocated_packet_numbers"),
         Some(&json!([1]))
     );
     assert_eq!(
-        intervals
-            .details
+        inv.details
             .pointer("/timestamp_locator/source_ranges/0/packet"),
         Some(&json!(2))
     );
     assert!(
-        intervals
-            .details
+        inv.details
             .pointer("/timestamp_locator/source_ranges/1")
             .is_none()
     );
@@ -373,97 +248,85 @@ fn timestamp_locators_source_rejected_receipts() -> Result<(), Box<dyn Error>> {
 }
 
 #[test]
-fn timing_not_ticks_mismatched_clocks() -> Result<(), Box<dyn Error>> {
-    let mut middle = PacketSpec::new(tcp_frame(
-        [192, 0, 2, 10],
-        [198, 51, 100, 20],
-        40_000,
-        8443,
-        0x02,
-    ))
-    .with_ticks(110);
-    middle.timestamp_source = "independent_capture_clock";
-    let case = case_with_packets(vec![
-        PacketSpec::new(tcp_frame(
-            [192, 0, 2, 10],
-            [198, 51, 100, 20],
-            40_000,
-            8443,
-            0x02,
-        ))
-        .with_ticks(100),
-        middle,
-        PacketSpec::new(tcp_frame(
-            [192, 0, 2, 10],
-            [198, 51, 100, 20],
-            40_000,
-            8443,
-            0x02,
-        ))
-        .with_ticks(120),
-    ])?;
-
-    let report = analyze_case(&case, &BehaviorConfig::default())?;
-
-    let mismatch = report
-        .findings
-        .iter()
-        .find(|finding| finding.kind == BehaviorKind::TimestampClockMismatch)
-        .ok_or("clock mismatch was not retained")?;
-    assert_eq!(mismatch.status, EvidenceStatus::Unresolved);
-    assert_eq!(mismatch.details.get("delta_ticks"), Some(&json!(null)));
-    let intervals = report
-        .findings
-        .iter()
-        .find(|finding| finding.kind == BehaviorKind::RegularConnectionIntervals)
-        .ok_or("regular interval report was not retained")?;
-    assert_eq!(intervals.status, EvidenceStatus::Unresolved);
+fn mismatched_clocks_tick_anomalies_and_reused_tcp_episodes() -> TestResult {
+    // 1. Mismatched clocks produce unresolved mismatch & interval status
+    let mut mid = default_syn(110);
+    mid.timestamp_source = "independent_capture_clock";
+    let rep_clk = analyze_case(
+        &case_with_packets(vec![default_syn(100), mid, default_syn(120)])?,
+        &BehaviorConfig::default(),
+    )?;
+    let mm = find_kind(&rep_clk, BehaviorKind::TimestampClockMismatch)?;
     assert_eq!(
-        intervals.details.pointer("/intervals/0/status"),
-        Some(&json!("clock_mismatch"))
+        (mm.status, mm.details.get("delta_ticks")),
+        (EvidenceStatus::Unresolved, Some(&json!(null)))
     );
-    Ok(())
-}
+    let int_clk = find_kind(&rep_clk, BehaviorKind::RegularConnectionIntervals)?;
+    assert_eq!(
+        (
+            int_clk.status,
+            int_clk.details.pointer("/intervals/0/status")
+        ),
+        (EvidenceStatus::Unresolved, Some(&json!("clock_mismatch")))
+    );
 
-#[test]
-fn tick_anomalies_not_endpoint_timestomping() -> Result<(), Box<dyn Error>> {
-    let packets = [100, 100, 90, 250]
-        .into_iter()
-        .map(|ticks| {
-            PacketSpec::new(tcp_frame(
-                [192, 0, 2, 10],
-                [198, 51, 100, 20],
-                40_000,
-                8443,
-                0x02,
-            ))
-            .with_ticks(ticks)
-        })
-        .collect();
-    let case = case_with_packets(packets)?;
-    let config = BehaviorConfig {
+    // 2. Capture clock anomalies preserve endpoint timestamp limitation
+    let anom_cfg = BehaviorConfig {
         large_forward_gap_ticks: Some(50),
         ..BehaviorConfig::default()
     };
-    let report = analyze_case(&case, &config)?;
-
-    let anomaly_count = report
-        .findings
-        .iter()
-        .filter(|finding| finding.kind == BehaviorKind::CaptureClockAnomaly)
-        .count();
-    assert_eq!(anomaly_count, 3);
+    let rep_anom = analyze_case(
+        &case_with_packets([100, 100, 90, 250].into_iter().map(default_syn).collect())?,
+        &anom_cfg,
+    )?;
+    assert_eq!(
+        rep_anom
+            .findings
+            .iter()
+            .filter(|f| f.kind == BehaviorKind::CaptureClockAnomaly)
+            .count(),
+        3
+    );
     assert!(
-        report
+        rep_anom
             .limitations
             .iter()
-            .any(|text| text.contains("endpoint timestamp"))
+            .any(|t| t.contains("endpoint timestamp"))
     );
+
+    // 3. Reused tuple separated by TCP episode nodes
+    let mut ep_case =
+        case_with_packets([100, 110, 500, 510].into_iter().map(default_syn).collect())?;
+    for pkts in [[1, 2], [3, 4]] {
+        let ep = ep_case.add_node(
+            "tcp_episode",
+            None,
+            Vec::new(),
+            json!({"generation_ambiguous": false}),
+        )?;
+        for from in pkts {
+            ep_case.add_edge(Edge {
+                from,
+                to: ep,
+                relation: "supports".to_owned(),
+                status: EvidenceStatus::Hypothesis,
+                reason: "packet belongs to a bounded TCP episode".to_owned(),
+            })?;
+        }
+    }
+    let rep_ep = analyze_case(&ep_case, &BehaviorConfig::default())?;
+    let groups: Vec<_> = rep_ep
+        .findings
+        .iter()
+        .filter(|f| f.kind == BehaviorKind::RegularConnectionIntervals)
+        .map(|f| f.packet_numbers.clone())
+        .collect();
+    assert_eq!(groups, [vec![1, 2], vec![3, 4]]);
     Ok(())
 }
 
 #[test]
-fn arp_dns_reused_canonical_findings() -> Result<(), Box<dyn Error>> {
+fn arp_dns_canonical_findings_and_finding_budget_omissions() -> TestResult {
     let mut case = case_with_packets(Vec::new())?;
     case.add_node(
         "arp_claim_sequence",
@@ -491,163 +354,25 @@ fn arp_dns_reused_canonical_findings() -> Result<(), Box<dyn Error>> {
             "client_matches_requester": true,
         }),
     )?;
+    let rep = analyze_case(&case, &BehaviorConfig::default())?;
+    assert_eq!(
+        find_kind(&rep, BehaviorKind::ArpClaimChange)?.packet_numbers,
+        [2, 4, 5]
+    );
+    assert_eq!(
+        find_kind(&rep, BehaviorKind::DnsAnswerDestinationChain)?.packet_numbers,
+        [8, 9, 12]
+    );
 
-    let report = analyze_case(&case, &BehaviorConfig::default())?;
-
-    assert!(report.findings.iter().any(|finding| {
-        finding.kind == BehaviorKind::ArpClaimChange && finding.packet_numbers == [2, 4, 5]
-    }));
-    assert!(report.findings.iter().any(|finding| {
-        finding.kind == BehaviorKind::DnsAnswerDestinationChain
-            && finding.packet_numbers == [8, 9, 12]
-    }));
-    Ok(())
-}
-
-#[test]
-fn behavior_finding_budget_incomplete() -> Result<(), Box<dyn Error>> {
-    let mut case = l2_workbench::evidence::Case::new();
+    let mut big = Case::new();
     for _ in 0..=4096 {
-        case.add_node("arp_claim_sequence", None, Vec::new(), json!({}))?;
+        big.add_node("arp_claim_sequence", None, Vec::new(), json!({}))?;
     }
-
-    let report = analyze_case(&case, &BehaviorConfig::default())?;
-
-    assert_eq!(report.findings.len(), 4096);
-    assert_eq!(report.omitted_findings, 1);
-    assert!(!report.complete);
-    assert!(
-        report
-            .limitations
-            .iter()
-            .any(|limitation| limitation.contains("omitted"))
+    let b_rep = analyze_case(&big, &BehaviorConfig::default())?;
+    assert_eq!(
+        (b_rep.findings.len(), b_rep.omitted_findings, b_rep.complete),
+        (4096, 1, false)
     );
-    Ok(())
-}
-
-#[test]
-fn scope_changes_separate_directional_sequences() -> Result<(), Box<dyn Error>> {
-    let case = case_with_packets(vec![
-        PacketSpec::new(tcp_frame(
-            [192, 0, 2, 10],
-            [198, 51, 100, 20],
-            40_000,
-            443,
-            0x02,
-        ))
-        .with_scope(1, vec![37]),
-        PacketSpec::new(tcp_frame(
-            [192, 0, 2, 10],
-            [198, 51, 100, 20],
-            40_001,
-            443,
-            0x02,
-        ))
-        .with_scope(2, vec![37]),
-    ])?;
-    let mut config = BehaviorConfig::default();
-    config
-        .internal_networks
-        .push(IpCidr::parse("192.0.2.0/24")?);
-
-    let report = analyze_case(&case, &config)?;
-
-    assert!(
-        report
-            .findings
-            .iter()
-            .all(|finding| { finding.kind != BehaviorKind::OutboundPacketSequence })
-    );
-    Ok(())
-}
-
-#[test]
-fn udp_packets_not_tcp_syn() -> Result<(), Box<dyn Error>> {
-    let packets = [80, 443, 8443]
-        .into_iter()
-        .map(|port| {
-            PacketSpec::new(super::support::udp_frame(
-                [192, 0, 2, 10],
-                [198, 51, 100, 30],
-                40_000,
-                port,
-            ))
-        })
-        .collect();
-    let case = case_with_packets(packets)?;
-    let mut config = BehaviorConfig::default();
-    config
-        .internal_networks
-        .push(IpCidr::parse("192.0.2.0/24")?);
-
-    let report = analyze_case(&case, &config)?;
-
-    assert!(report.findings.iter().all(|finding| {
-        finding.kind != BehaviorKind::TcpSynServiceSweep
-            && finding.kind != BehaviorKind::TcpSynFanOut
-    }));
-    Ok(())
-}
-
-#[test]
-fn reused_tuple_separate_tcp_episode() -> Result<(), Box<dyn Error>> {
-    let packets = [100, 110, 500, 510]
-        .into_iter()
-        .map(|ticks| {
-            PacketSpec::new(tcp_frame(
-                [192, 0, 2, 10],
-                [198, 51, 100, 20],
-                40_000,
-                8443,
-                0x02,
-            ))
-            .with_ticks(ticks)
-        })
-        .collect();
-    let mut case = case_with_packets(packets)?;
-    let first_episode = case.add_node(
-        "tcp_episode",
-        None,
-        Vec::new(),
-        json!({"generation_ambiguous": false}),
-    )?;
-    let second_episode = case.add_node(
-        "tcp_episode",
-        None,
-        Vec::new(),
-        json!({"generation_ambiguous": false}),
-    )?;
-    for packet in [1, 2] {
-        case.add_edge(Edge {
-            from: packet,
-            to: first_episode,
-            relation: "supports".to_owned(),
-            status: EvidenceStatus::Hypothesis,
-            reason: "packet belongs to a bounded TCP episode candidate".to_owned(),
-        })?;
-    }
-    for packet in [3, 4] {
-        case.add_edge(Edge {
-            from: packet,
-            to: second_episode,
-            relation: "supports".to_owned(),
-            status: EvidenceStatus::Hypothesis,
-            reason: "tuple is observed in another TCP episode".to_owned(),
-        })?;
-    }
-
-    let report = analyze_case(&case, &BehaviorConfig::default())?;
-    let interval_groups: Vec<_> = report
-        .findings
-        .iter()
-        .filter(|finding| finding.kind == BehaviorKind::RegularConnectionIntervals)
-        .collect();
-
-    assert_eq!(interval_groups.len(), 2);
-    let grouped_packets: Vec<_> = interval_groups
-        .iter()
-        .map(|finding| finding.packet_numbers.clone())
-        .collect();
-    assert_eq!(grouped_packets, [vec![1, 2], vec![3, 4]]);
+    assert!(b_rep.limitations.iter().any(|l| l.contains("omitted")));
     Ok(())
 }
