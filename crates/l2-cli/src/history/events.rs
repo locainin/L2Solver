@@ -119,8 +119,10 @@ impl Observation<'_> {
     pub(super) fn record(self, summary: &mut Recorder<'_>, time: Option<i128>, eap_decoded: bool) {
         match self.protocol {
             Protocol::Dhcp | Protocol::Dhcpv6 => {
-                if let Some(body) = udp_body(&self.frame) {
-                    self.dhcp(summary, body, time);
+                if let Some(ip) = passive::ip_packet(&self.frame)
+                    && let Some(udp) = ip.transport
+                {
+                    self.dhcp(summary, udp.payload, ip.destination, time);
                 }
             }
             Protocol::Hsrp | Protocol::Vrrp => self.advertisement(summary, time),
@@ -180,10 +182,20 @@ impl Observation<'_> {
         }
     }
 
-    fn dhcp(self, summary: &mut Recorder<'_>, body: &[u8], time: Option<i128>) {
+    fn dhcp(
+        self,
+        summary: &mut Recorder<'_>,
+        body: &[u8],
+        destination: passive::NetworkAddress,
+        time: Option<i128>,
+    ) {
         let Some((kind, key)) = transaction(self.protocol, self.scope, body) else {
             return;
         };
+        summary
+            .totals
+            .dhcp
+            .observe(key.clone(), kind, body, destination, time);
         let stages = if self.protocol == Protocol::Dhcp {
             V4_STAGES
         } else {

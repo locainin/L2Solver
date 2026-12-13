@@ -1,6 +1,7 @@
 //! Aggregate saved frames in file order without retaining packet bodies
 
 mod authentication;
+mod dhcp;
 mod events;
 mod timing;
 
@@ -25,6 +26,7 @@ struct Bin {
 #[derive(Default, Serialize)]
 struct Summary {
     authentication: authentication::Statistics,
+    dhcp: dhcp::Exchanges,
     frames: u64,
     truncated_frames: u64,
     missing_timestamps: u64,
