@@ -1,4 +1,6 @@
-use l2_cli::arguments::{Command, IndexedCommand, LiveLimit, WorkbenchCommand, parse};
+use l2_cli::arguments::{Command, LiveLimit, parse};
+#[cfg(feature = "workbench")]
+use l2_cli::arguments::{IndexedCommand, WorkbenchCommand};
 use std::{ffi::OsString, path::PathBuf, time::Duration};
 
 fn args(values: &[&str]) -> Vec<OsString> {
@@ -52,6 +54,7 @@ fn hidden_live_alias_accepts_duration() -> Result<(), Box<dyn std::error::Error>
     Ok(())
 }
 
+#[cfg(feature = "workbench")]
 #[test]
 fn indexed_flow_ordered_cohort_budgets() -> Result<(), Box<dyn std::error::Error>> {
     let single = parse(&args(&["workbench", "indexed", "index", "flow", "17"]))?;
@@ -93,6 +96,7 @@ fn indexed_flow_ordered_cohort_budgets() -> Result<(), Box<dyn std::error::Error
     Ok(())
 }
 
+#[cfg(feature = "workbench")]
 #[test]
 fn accepts_reconstruction_without_changing_output() -> Result<(), Box<dyn std::error::Error>> {
     let command = parse(&args(&[

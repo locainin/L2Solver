@@ -39,7 +39,7 @@ pub fn text(summary: CollectionSummary, output: &mut impl Write) -> io::Result<b
         optional_count(summary.interface_statistics_os_dropped),
         summary.authority().as_str(),
     )?;
-    Ok(!l2_workbench::capture_collection::reports_incomplete_collection(summary))
+    Ok(!l2_audit::capture_collection::reports_incomplete_collection(summary))
 }
 
 fn optional_count(value: Option<u64>) -> String {
@@ -51,7 +51,7 @@ fn optional_count(value: Option<u64>) -> String {
 /// # Errors
 /// Returns the serialization or output error
 pub fn json(summary: CollectionSummary, output: &mut impl Write) -> io::Result<()> {
-    let value = l2_workbench::capture_collection::to_value(summary)?;
+    let value = l2_audit::capture_collection::to_value(summary)?;
     serde_json::to_writer(
         &mut *output,
         &serde_json::json!({

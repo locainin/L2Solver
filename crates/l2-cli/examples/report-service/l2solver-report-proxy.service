@@ -1,0 +1,9 @@
+[Unit]
+Description=Forward local reads to the running L2Solver registry
+After=l2solver-reports.service
+
+[Service]
+ExecStart=/usr/lib/systemd/systemd-socket-proxyd --connections-max=4 --exit-idle-time=30s %t/l2solver-reports/service
+NoNewPrivileges=yes
+RestrictAddressFamilies=AF_UNIX
+UMask=0077

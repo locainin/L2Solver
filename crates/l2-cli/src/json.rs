@@ -144,5 +144,5 @@ pub fn write<L: LinkIo>(link: &mut L, output: &mut impl Write) -> Result<bool, B
     }
     let quality = link.collection_summary();
     crate::source_collection::json(quality, output)?;
-    Ok(clean && !l2_workbench::capture_collection::reports_incomplete_collection(quality))
+    Ok(clean && !l2_audit::capture_collection::reports_incomplete_collection(quality))
 }

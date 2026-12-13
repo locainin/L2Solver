@@ -1,0 +1,46 @@
+#:schema ./playbook.schema.json
+# Place beside lldp.pcap and run l2solver playbook offline.toml --check first
+version = 1
+name = "Lab inventory"
+description = "Collect evidence and validate the wired report"
+manifest = "manifest.json"
+summary = "summary.html"
+# Keep each output and its .receipt.json together for verified reuse
+resume = true
+on_failure = "stop"
+
+[limits]
+# Per input and per step output, in bytes
+max_input_bytes = 268435456
+max_output_bytes = 8388608
+max_parallel = 2
+
+[[steps]]
+id = "inventory"
+description = "Assess the local trace"
+kind = "wired"
+profile = "standard"
+capture = "lldp.pcap"
+output = "inventory.json"
+
+[[steps]]
+id = "first"
+kind = "fields"
+capture = "lldp.pcap"
+packet = 1
+fields = ["capture.link_type", "capture.captured_length"]
+output = "first.json"
+
+[[steps]]
+id = "validate"
+kind = "report-validate"
+depends_on = ["inventory"]
+report = "inventory.json"
+output = "validation.json"
+
+[[steps]]
+id = "timeline"
+kind = "history"
+capture = "lldp.pcap"
+window_ms = 1000
+output = "timeline.json"

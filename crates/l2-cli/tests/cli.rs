@@ -1,7 +1,9 @@
 #[path = "cli/active.rs"]
 mod active;
+#[cfg(feature = "workbench")]
 #[path = "cli/cache_fallback.rs"]
 mod cache_fallback;
+#[cfg(feature = "workbench")]
 #[path = "cli/cache_lifecycle.rs"]
 mod cache_lifecycle;
 #[path = "cli/canonical.rs"]
@@ -12,6 +14,7 @@ mod compatibility;
 mod help;
 #[path = "cli/limits.rs"]
 mod limits;
+#[cfg(feature = "workbench")]
 #[path = "cli/retained_output.rs"]
 mod retained_output;
 #[path = "cli/robustness.rs"]

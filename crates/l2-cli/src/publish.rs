@@ -4,85 +4,59 @@
 //! The final check and commit are separate syscalls, so this boundary assumes that a trusted
 //! owner or administrator does not change permissions or mount topology between them.
 
-use std::{
-    error::Error,
-    fmt,
-    fs::File,
-    io,
-    path::{Path, PathBuf},
-};
+use std::{fs::File, io, path::Path};
+#[cfg(feature = "workbench")]
 #[path = "publish/directory.rs"]
 mod directory;
 #[cfg(target_os = "linux")]
 #[path = "publish/trust_policy.rs"]
 mod trust_policy;
-pub use directory::create_directory;
+#[cfg(feature = "workbench")]
 pub use directory::{
-    DirectoryEntryKind, PreparedDirectoryReplacement, check_new_directory_destination,
+    DirectoryEntryKind, DirectoryPublishError, PreparedDirectoryReplacement, create_directory,
     create_directory_with_precommit, prepare_directory_replacement,
     replace_directory_with_precommit,
 };
 
-/// A directory publication failure with its commit status
-#[derive(Debug)]
-pub enum DirectoryPublishError {
-    /// The destination was not committed by this call
-    BeforePublication(Box<dyn Error>),
-    /// The rename committed, but syncing the parent directory failed
-    PublishedDurabilityUncertain(io::Error),
-    /// An exchange committed, but another destination change made cleanup unsafe
-    PublishedReplacementUncertain {
-        /// The operation that made the final state uncertain
-        source: io::Error,
-        /// The displaced directory entry retained for recovery
-        retained_path: PathBuf,
-    },
+#[cfg(any(feature = "workbench", feature = "playbook"))]
+/// Validate the safe parent of a new destination and confirm its name is absent
+///
+/// # Errors
+/// Returns an error when a parent component is unsafe or the destination already exists
+pub fn check_new_directory_destination(path: &Path) -> io::Result<()> {
+    #[cfg(target_os = "linux")]
+    {
+        let (parent, name) = parent_and_name(path)?;
+        let parent_fd = open_parent(parent)?;
+        if destination_entry_exists(&parent_fd, name)? {
+            return Err(io::Error::new(
+                io::ErrorKind::AlreadyExists,
+                "result destination appeared while it was being inspected",
+            ));
+        }
+        Ok(())
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        let _ = path;
+        Err(unsupported_platform())
+    }
 }
 
-impl fmt::Display for DirectoryPublishError {
-    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
-        match self {
-            Self::BeforePublication(error) => {
-                write!(
-                    formatter,
-                    "directory was not published by this call: {error}"
-                )
+#[cfg(all(target_os = "linux", any(feature = "workbench", feature = "playbook")))]
+fn destination_entry_exists(parent: &rustix::fd::OwnedFd, name: &OsStr) -> io::Result<bool> {
+    use rustix::fs::AtFlags;
+
+    match rustix::fs::statat(parent, name, AtFlags::SYMLINK_NOFOLLOW) {
+        Ok(_) => Ok(true),
+        Err(error) => {
+            let error: io::Error = error.into();
+            if error.kind() == io::ErrorKind::NotFound {
+                Ok(false)
+            } else {
+                Err(error)
             }
-            Self::PublishedDurabilityUncertain(error) => write!(
-                formatter,
-                "directory was published but its durability is uncertain; it may already be published and blind retry is unsafe: {error}"
-            ),
-            Self::PublishedReplacementUncertain {
-                source,
-                retained_path,
-            } => write!(
-                formatter,
-                "directory replacement is uncertain; displaced content was retained at {} and blind retry is unsafe: {source}",
-                retained_path.display()
-            ),
         }
-    }
-}
-
-impl Error for DirectoryPublishError {
-    fn source(&self) -> Option<&(dyn Error + 'static)> {
-        match self {
-            Self::BeforePublication(error) => Some(error.as_ref()),
-            Self::PublishedDurabilityUncertain(error) => Some(error),
-            Self::PublishedReplacementUncertain { source, .. } => Some(source),
-        }
-    }
-}
-
-impl From<io::Error> for DirectoryPublishError {
-    fn from(error: io::Error) -> Self {
-        Self::BeforePublication(Box::new(error))
-    }
-}
-
-impl From<Box<dyn Error>> for DirectoryPublishError {
-    fn from(error: Box<dyn Error>) -> Self {
-        Self::BeforePublication(error)
     }
 }
 
@@ -130,7 +104,7 @@ use {
     },
 };
 
-#[cfg(all(test, target_os = "linux"))]
+#[cfg(all(test, target_os = "linux", feature = "workbench"))]
 #[path = "../tests/publish/hooks.rs"]
 pub mod test_hooks;
 
@@ -147,13 +121,13 @@ fn create_linux<T>(path: &Path, write: impl FnOnce(&mut File) -> io::Result<T>) 
         .map_err(|error| stage_error("flush temporary output", &error))?;
     sync_temporary(&file, path).map_err(|error| stage_error("sync temporary output", &error))?;
 
-    #[cfg(test)]
+    #[cfg(all(test, feature = "workbench"))]
     test_hooks::pause_before_link()
         .map_err(|error| stage_error("pause before linking temporary output", &error))?;
     recheck_output_parent(&parent_fd)
         .and_then(|_| link_from_fd(&file, &parent_fd, name, path))
         .map_err(|error| stage_error("link temporary output", &error))?;
-    #[cfg(test)]
+    #[cfg(all(test, feature = "workbench"))]
     test_hooks::pause_after_link()
         .map_err(|error| stage_error("pause after linking temporary output", &error))?;
     sync_parent_directory(&parent_fd, path)
@@ -194,7 +168,7 @@ fn parent_and_name(path: &Path) -> io::Result<(&Path, &OsStr)> {
 /// Permission bits that grant writes beyond the owner
 pub const SHARED_WRITE: Mode = Mode::WGRP.union(Mode::WOTH);
 
-#[cfg(target_os = "linux")]
+#[cfg(all(target_os = "linux", feature = "workbench"))]
 fn verify_private_output_permissions(
     trust: &trust_policy::TrustPolicy,
     fd: impl AsFd,
@@ -358,7 +332,7 @@ fn reject_parent_directory_component() -> io::Error {
 
 #[cfg(target_os = "linux")]
 fn open_temporary(parent: &OwnedFd, display_path: &Path) -> io::Result<File> {
-    #[cfg(test)]
+    #[cfg(all(test, feature = "workbench"))]
     if test_hooks::take_fault(test_hooks::TestFault::UnsupportedFilesystem) {
         return Err(unsupported_filesystem(
             display_path,
@@ -394,7 +368,7 @@ fn is_unsupported_tmpfile(error: &io::Error) -> bool {
 
 #[cfg(target_os = "linux")]
 fn sync_temporary(file: &File, display_path: &Path) -> io::Result<()> {
-    #[cfg(test)]
+    #[cfg(all(test, feature = "workbench"))]
     if test_hooks::take_fault(test_hooks::TestFault::FileSync) {
         return Err(io::Error::other("injected temporary-file sync failure"));
     }
@@ -414,11 +388,11 @@ fn link_from_fd(
     name: &OsStr,
     display_path: &Path,
 ) -> io::Result<()> {
-    #[cfg(test)]
+    #[cfg(all(test, feature = "workbench"))]
     if test_hooks::take_fault(test_hooks::TestFault::SecurePublication) {
         return Err(secure_publication_unavailable());
     }
-    #[cfg(test)]
+    #[cfg(all(test, feature = "workbench"))]
     if test_hooks::take_fault(test_hooks::TestFault::Link) {
         return Err(io::Error::other("injected link failure"));
     }
@@ -492,7 +466,7 @@ fn is_unavailable_proc_fd_error(error: &io::Error) -> bool {
 
 #[cfg(target_os = "linux")]
 fn sync_parent_directory(parent: &OwnedFd, display_path: &Path) -> io::Result<()> {
-    #[cfg(test)]
+    #[cfg(all(test, feature = "workbench"))]
     if test_hooks::take_fault(test_hooks::TestFault::DirectorySync) {
         return Err(io::Error::other("injected output-directory sync failure"));
     }

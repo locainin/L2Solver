@@ -1,0 +1,418 @@
+//! Offline totals count observations per sensor, including overlapping captures
+
+mod render;
+mod windows;
+use crate::{
+    arguments::{AggregateFormat, AggregateOptions, valid_source_label},
+    bounded_json, input, output,
+};
+use l2_discovery::Protocol;
+use serde::{Deserialize, Deserializer, Serialize};
+use sha2::{Digest, Sha256};
+use std::collections::BTreeMap;
+use std::{collections::BTreeSet, error::Error, io::Write, path::Path};
+
+#[derive(Serialize)]
+struct Aggregate<'a> {
+    schema_version: u32,
+    analysis_complete: bool,
+    count_semantics: &'static str,
+    totals: Counts,
+    sensors: Vec<Sensor<'a>>,
+    pairs: Vec<windows::Pair<'a>>,
+}
+
+#[derive(Serialize)]
+pub struct Sensor<'a> {
+    label: &'a str,
+    sha256: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    protocol_frames: Option<BTreeMap<Protocol, u64>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    declared_window: Option<windows::Window>,
+    kind: &'static str,
+    analysis_complete: bool,
+    acquisition_quality: Acquisition,
+    #[serde(flatten)]
+    counts: Counts,
+}
+
+#[derive(Default, Serialize)]
+struct Counts {
+    frames: u64,
+    findings: u64,
+    exposures: u64,
+}
+
+impl Counts {
+    fn add(&mut self, other: &Self) -> Result<(), &'static str> {
+        let sum = |a: u64, b| a.checked_add(b).ok_or("aggregate count overflow");
+        self.frames = sum(self.frames, other.frames)?;
+        self.findings = sum(self.findings, other.findings)?;
+        self.exposures = sum(self.exposures, other.exposures)?;
+        Ok(())
+    }
+}
+
+// Only closed enums can carry report-supplied strings into the output
+#[derive(Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+struct Acquisition {
+    status: Status,
+    authority: Authority,
+}
+
+#[derive(Deserialize, Serialize)]
+#[serde(rename_all = "snake_case")]
+enum Status {
+    Unverified,
+}
+
+#[derive(Deserialize, Serialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+enum Authority {
+    Absent,
+    SourceDeclared,
+}
+
+// Project only the fields used for aggregation. Ignored evidence may include private data
+#[derive(Deserialize)]
+struct Report {
+    analysis_complete: bool,
+    acquisition_quality: Acquisition,
+    schema_version: Option<u32>,
+    quality: Option<WiredQuality>,
+    interfaces: Option<Vec<Interface>>,
+    findings: Option<Vec<Finding>>,
+    exposures: Option<Vec<Exposure>>,
+    forensics: Option<Forensics>,
+    resource_limits: Option<Limits>,
+    summary: Option<WifiSummary>,
+    assessment: Option<WifiAssessment>,
+}
+
+#[derive(Deserialize)]
+struct Interface {
+    protocols: Vec<Observation>,
+    stp_frames: u64,
+}
+
+#[derive(Deserialize)]
+struct Observation {
+    protocol: Protocol,
+    frames: u64,
+}
+
+fn distributions(interfaces: Vec<Interface>) -> Result<BTreeMap<Protocol, u64>, &'static str> {
+    let mut result = BTreeMap::new();
+    for interface in interfaces {
+        let mut observations = interface.protocols;
+        // STP has a separate inventory counter in schema 8. Avoid double counting
+        if interface.stp_frames > 0 && !observations.iter().any(|o| o.protocol == Protocol::Stp) {
+            observations.push(Observation {
+                protocol: Protocol::Stp,
+                frames: interface.stp_frames,
+            });
+        }
+        for observation in observations {
+            let count = result.entry(observation.protocol).or_insert(0_u64);
+            *count = count
+                .checked_add(observation.frames)
+                .ok_or("protocol count overflow")?;
+        }
+    }
+    Ok(result)
+}
+
+#[derive(Deserialize)]
+struct WiredQuality {
+    acquisition_authority: Authority,
+    frames: u64,
+    malformed: u64,
+    invalid: u64,
+    truncated: u64,
+    dropped: u64,
+    unsupported_stp: u64,
+    unsupported_fingerprints: u64,
+    unsupported_link_types: u64,
+    incomplete: bool,
+}
+
+#[derive(Deserialize)]
+struct Forensics {
+    ip_frames_seen: u64,
+    ip_frames_parsed: u64,
+    dns_candidates_seen: u64,
+    dns_messages_parsed: u64,
+}
+
+#[derive(Deserialize)]
+struct Limits {
+    reached: BTreeSet<Limit>,
+}
+
+// Collapse all limits that prevent complete analysis into a single bounded set entry
+#[derive(Deserialize, Eq, Ord, PartialEq, PartialOrd)]
+#[serde(rename_all = "snake_case")]
+enum Limit {
+    EmbeddedPackets,
+    EmbeddedBytes,
+    #[serde(other)]
+    Incomplete,
+}
+
+#[derive(Deserialize)]
+struct WifiSummary {
+    frames: u64,
+    malformed: u64,
+    noncanonical: u64,
+    unsupported: u64,
+    unsupported_link: u64,
+    resource_limited: u64,
+    truncated: u64,
+    incomplete: u64,
+    #[serde(deserialize_with = "l2_audit::capture_collection::deserialize")]
+    source_collection: l2_pcap::CollectionSummary,
+    live: Option<Live>,
+}
+
+#[derive(Deserialize)]
+struct WifiAssessment {
+    findings: Vec<Finding>,
+    exposures: Vec<Exposure>,
+}
+
+#[derive(Deserialize)]
+struct Live {
+    stop_reason: String,
+    goal: String,
+    capture_dropped: u32,
+    interface_dropped: u32,
+    loss_counters_authoritative: bool,
+}
+
+impl Live {
+    fn complete(&self) -> bool {
+        matches!(
+            (self.stop_reason.as_str(), self.goal.as_str()),
+            ("packet_limit", "packets") | ("deadline", "duration")
+        ) && self.loss_counters_authoritative
+            && self.capture_dropped == 0
+            && self.interface_dropped == 0
+    }
+}
+
+// Zero-sized entries validate the record shape without retaining arrays of identifiers
+#[derive(Deserialize)]
+struct Finding {
+    #[serde(rename = "verdict", deserialize_with = "nonempty")]
+    _verdict: (),
+    #[serde(rename = "severity", deserialize_with = "nonempty")]
+    _severity: (),
+    #[serde(rename = "check_id", alias = "id", deserialize_with = "nonempty")]
+    _id: (),
+}
+
+#[derive(Deserialize)]
+struct Exposure {
+    #[serde(rename = "severity", deserialize_with = "nonempty")]
+    _severity: (),
+    #[serde(rename = "check_id", alias = "id", deserialize_with = "nonempty")]
+    _id: (),
+}
+
+fn nonempty<'de, D: Deserializer<'de>>(deserializer: D) -> Result<(), D::Error> {
+    if String::deserialize(deserializer)?.is_empty() {
+        return Err(serde::de::Error::custom("empty assessment field"));
+    }
+    Ok(())
+}
+
+impl WiredQuality {
+    fn complete(&self, forensic: &Forensics, limits: &Limits) -> bool {
+        // Embedded payload limits alone do not prevent complete wired analysis
+        self.frames > 0
+            && !self.incomplete
+            && [
+                self.malformed,
+                self.invalid,
+                self.truncated,
+                self.dropped,
+                self.unsupported_stp,
+                self.unsupported_fingerprints,
+                self.unsupported_link_types,
+            ] == [0; 7]
+            && forensic.ip_frames_seen == forensic.ip_frames_parsed
+            && forensic.dns_candidates_seen == forensic.dns_messages_parsed
+            && !limits.reached.contains(&Limit::Incomplete)
+    }
+}
+
+impl WifiSummary {
+    fn complete(&self) -> bool {
+        self.frames > 0
+            && [
+                self.malformed,
+                self.noncanonical,
+                self.unsupported,
+                self.unsupported_link,
+                self.resource_limited,
+                self.truncated,
+                self.incomplete,
+            ] == [0; 7]
+            && self.live.as_ref().is_none_or(Live::complete)
+            && !l2_audit::capture_collection::reports_incomplete_collection(self.source_collection)
+    }
+}
+
+impl Report {
+    fn summarize(self, label: &str, sha256: String) -> Result<Sensor<'_>, Box<dyn Error>> {
+        let (kind, frames, findings, exposures) =
+            match (self.quality, self.summary, self.assessment) {
+                (Some(q), None, None) if self.schema_version == Some(8) => {
+                    let forensic = self.forensics.ok_or("missing forensic counters")?;
+                    let limits = self.resource_limits.ok_or("missing resource limits")?;
+                    if q.acquisition_authority != self.acquisition_quality.authority
+                        || (self.analysis_complete && !q.complete(&forensic, &limits))
+                    {
+                        return Err("inconsistent wired analysis quality".into());
+                    }
+                    (
+                        "wired",
+                        q.frames,
+                        self.findings.ok_or("missing findings")?,
+                        self.exposures.ok_or("missing exposures")?,
+                    )
+                }
+                (None, Some(q), Some(a))
+                    if self.schema_version.is_none()
+                        && self.findings.is_none()
+                        && self.exposures.is_none()
+                        && self.forensics.is_none()
+                        && self.resource_limits.is_none()
+                        && self.interfaces.is_none() =>
+                {
+                    let declared = q.live.is_some()
+                        || q.source_collection.authority()
+                            == l2_capture::CollectionAuthority::SourceDeclared;
+                    if declared != (self.acquisition_quality.authority == Authority::SourceDeclared)
+                        || (self.analysis_complete && !q.complete())
+                    {
+                        return Err("inconsistent Wi-Fi analysis quality".into());
+                    }
+                    ("wifi", q.frames, a.findings, a.exposures)
+                }
+                _ => return Err("expected a wired or Wi-Fi assessment report".into()),
+            };
+        Ok(Sensor {
+            label,
+            sha256,
+            declared_window: None,
+            protocol_frames: self.interfaces.map(distributions).transpose()?,
+            kind,
+            analysis_complete: self.analysis_complete,
+            acquisition_quality: self.acquisition_quality,
+            counts: Counts {
+                frames,
+                findings: u64::try_from(findings.len())?,
+                exposures: u64::try_from(exposures.len())?,
+            },
+        })
+    }
+}
+
+pub fn read(file: input::InputFile, label: &str) -> Result<Sensor<'_>, Box<dyn Error>> {
+    // Hash the same bounded bytes that are parsed, even if the source changes on disk
+    let bytes = bounded_json::read_bytes(file, u64::try_from(output::MAX_SURVEY_JSON_BYTES)?)?;
+    let report: Report = serde_json::from_slice(&bytes).map_err(|_| "invalid assessment report")?;
+    report.summarize(label, format!("{:x}", Sha256::digest(&bytes)))
+}
+
+#[cfg(feature = "playbook")]
+pub fn run(sensors: &[String], output: &mut impl Write) -> Result<bool, Box<dyn Error>> {
+    execute(
+        &AggregateOptions {
+            sensors: sensors.to_vec(),
+            ..Default::default()
+        },
+        output,
+    )
+}
+
+pub fn execute(
+    options: &AggregateOptions,
+    output: &mut impl Write,
+) -> Result<bool, Box<dyn Error>> {
+    let sources = sources(&options.sensors)?;
+    let mut windows = windows::read(options.windows.as_deref())?;
+    if options.windows.is_some()
+        && (windows.len() != sources.len()
+            || sources
+                .iter()
+                .any(|(label, _)| !windows.contains_key(*label)))
+    {
+        return Err("time windows must match sensor labels".into());
+    }
+    let mut files = BTreeSet::new();
+    let mut aggregate = Aggregate {
+        schema_version: 1,
+        analysis_complete: true,
+        count_semantics: "sum_of_sensor_observations",
+        totals: Counts::default(),
+        sensors: Vec::new(),
+        pairs: Vec::new(),
+    };
+    for (label, path) in sources {
+        let file =
+            input::regular(path).map_err(|_| format!("cannot open sensor report for {label}"))?;
+        // Compare the opened file identity on Linux to catch hard links and aliases
+        #[cfg(target_os = "linux")]
+        let identity = {
+            let stat = rustix::fs::fstat(&file)?;
+            (stat.st_dev, stat.st_ino)
+        };
+        #[cfg(not(target_os = "linux"))]
+        let identity = path.canonicalize()?;
+        if !files.insert(identity) {
+            return Err("duplicate sensor report file".into());
+        }
+        // Parser diagnostics may quote untrusted strings from the report
+        let mut sensor = read(file, label)
+            .map_err(|_| format!("invalid or oversized sensor report for {label}"))?;
+        sensor.declared_window = windows.remove(label);
+        aggregate.totals.add(&sensor.counts)?;
+        aggregate.analysis_complete &= sensor.analysis_complete;
+        aggregate.sensors.push(sensor);
+    }
+    aggregate.pairs = windows::pairs(&aggregate.sensors);
+    match options.format {
+        AggregateFormat::Json => {
+            output::write_json(&aggregate, output, output::MAX_SURVEY_JSON_BYTES)?;
+        }
+        AggregateFormat::Html => render::html(&aggregate, output)?,
+        AggregateFormat::Csv => render::csv(&aggregate, output)?,
+    }
+    Ok(aggregate.analysis_complete)
+}
+
+fn sources(sensors: &[String]) -> Result<Vec<(&str, &Path)>, Box<dyn Error>> {
+    if !(2..=16).contains(&sensors.len()) {
+        return Err("aggregate requires 2 to 16 sensors".into());
+    }
+    // Validate every mapping before opening any files
+    let mut labels = BTreeSet::new();
+    let mut sources = Vec::new();
+    for sensor in sensors {
+        let (label, path) = sensor
+            .split_once('=')
+            .ok_or("expected --sensor LABEL=FILE")?;
+        if !valid_source_label(label) || path.is_empty() || path == "-" {
+            return Err("invalid --sensor LABEL=FILE".into());
+        }
+        if !labels.insert(label) {
+            return Err("duplicate sensor label".into());
+        }
+        sources.push((label, Path::new(path)));
+    }
+    Ok(sources)
+}

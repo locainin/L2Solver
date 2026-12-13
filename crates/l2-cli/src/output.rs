@@ -41,7 +41,7 @@ impl<W> BoundedWriter<W> {
 
 impl<W: Write> Write for BoundedWriter<W> {
     fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
-        let remaining = self.limit.saturating_sub(self.written);
+        let remaining = self.limit.saturating_sub(self.written());
         if bytes.len() > remaining {
             return Err(io::Error::other(format!(
                 "{} output exceeds {} bytes",

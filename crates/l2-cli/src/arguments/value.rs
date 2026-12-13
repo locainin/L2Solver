@@ -6,6 +6,7 @@ const MAX_LIVE_PACKETS: u32 = 10_000;
 const MAX_LIVE_DURATION_SECONDS: u64 = 5 * 60;
 const INVALID_XOR_HEX: &str = "XOR key must contain only ASCII hexadecimal digits";
 
+#[cfg(feature = "workbench")]
 const BYTE_UNITS: &[(&str, u64)] = &[
     ("", 1),
     ("tib", 1_099_511_627_776),
@@ -19,6 +20,7 @@ const BYTE_UNITS: &[(&str, u64)] = &[
     ("b", 1),
 ];
 
+#[cfg(feature = "workbench")]
 pub(super) fn nonzero_jobs(value: &str) -> Result<usize, String> {
     value
         .parse::<usize>()
@@ -27,6 +29,7 @@ pub(super) fn nonzero_jobs(value: &str) -> Result<usize, String> {
         .ok_or_else(|| String::from("worker count must be a positive integer"))
 }
 
+#[cfg(feature = "workbench")]
 /// Parse a byte count with optional decimal or binary units
 ///
 /// # Errors

@@ -41,7 +41,11 @@ fn rejects_malformed_pcapng_shows_help() -> Result<(), Box<dyn std::error::Error
     assert!(missing.status.success());
     let help = String::from_utf8(missing.stdout)?;
     assert!(help.contains("Usage:"));
-    assert!(help.contains("Network forensics and artifact recovery"));
+    assert!(help.contains("Network forensics"));
+    assert_eq!(
+        help.contains("and artifact recovery"),
+        cfg!(feature = "workbench")
+    );
     for command in ["survey", "baseline"] {
         let output = Command::new(env!("CARGO_BIN_EXE_l2solver"))
             .args([command, "--help"])
