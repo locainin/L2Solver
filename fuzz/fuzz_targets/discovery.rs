@@ -9,10 +9,10 @@ use libfuzzer_sys::fuzz_target;
 
 // Ethernet validation owns framing bounds before protocol fingerprints inspect payloads
 fuzz_target!(|data: &[u8]| {
-    // Static protocol fields and tag metadata share a 32-scalar review budget
+    // Static protocol fields and tag metadata share a 64-scalar review budget
     for link in [LinkType::Ethernet, LinkType::LinuxSll, LinkType::LinuxSll2] {
         let projection = fields(link, data);
-        assert!(projection.len() <= 32);
+        assert!(projection.len() <= 64);
         assert!(
             projection
                 .values()

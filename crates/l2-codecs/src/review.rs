@@ -70,29 +70,73 @@ fn snap(protocol: Protocol, data: &[u8]) -> Option<Fields> {
 }
 
 fn tags(fields: &mut Fields, tags: &[VlanTag]) {
-    // Report the two boundaries of a tag stack without exporting VLAN IDs
-    if let Some((outer, rest)) = tags.split_first() {
-        fields.insert("vlan.outer.tpid", outer.tpid.into());
-        fields.insert("vlan.outer.pcp", (outer.tci >> 13).into());
-        fields.insert("vlan.outer.dei", ((outer.tci >> 12) & 1).into());
-        if let Some(inner) = rest.last() {
-            fields.insert("vlan.inner.tpid", inner.tpid.into());
-            fields.insert("vlan.inner.pcp", (inner.tci >> 13).into());
-            fields.insert("vlan.inner.dei", ((inner.tci >> 12) & 1).into());
-        }
+    if tags.is_empty() {
+        return;
     }
+    fields.insert("vlan.depth", tags.len() as u64);
+    let mut priority_count = 0;
+    // Preserve the boundary names for every depth, naming only intermediate tags by position
+    for (index, tag) in tags.iter().enumerate() {
+        let names = match index {
+            0 => [
+                "vlan.outer.tpid",
+                "vlan.outer.pcp",
+                "vlan.outer.dei",
+                "vlan.outer.priority_tagged",
+            ],
+            _ if index + 1 == tags.len() => [
+                "vlan.inner.tpid",
+                "vlan.inner.pcp",
+                "vlan.inner.dei",
+                "vlan.inner.priority_tagged",
+            ],
+            1 => [
+                "vlan.second.tpid",
+                "vlan.second.pcp",
+                "vlan.second.dei",
+                "vlan.second.priority_tagged",
+            ],
+            _ => [
+                "vlan.third.tpid",
+                "vlan.third.pcp",
+                "vlan.third.dei",
+                "vlan.third.priority_tagged",
+            ],
+        };
+        // Priority tags carry a zero in the twelve low VID bits
+        let priority = u64::from(tag.tci.trailing_zeros() >= 12);
+        priority_count += priority;
+        let values = [
+            u64::from(tag.tpid),
+            (tag.tci >> 13).into(),
+            ((tag.tci >> 12) & 1).into(),
+            priority,
+        ];
+        fields.extend(names.into_iter().zip(values));
+    }
+    fields.insert("vlan.priority_count", priority_count);
 }
 
 fn mpls(data: &[u8]) -> Option<Fields> {
     // Stop at the bottom bit so payload bytes cannot extend a complete stack
     let (labels, _) = data.as_chunks::<4>();
     let [_, _, top, ttl] = *labels.first()?;
-    let last = labels
-        .iter()
-        .take(32)
-        .position(|[_, _, bits, _]| bits & 1 != 0)?;
+    let mut min_ttl = ttl;
+    let (last, [_, _, bottom, bottom_ttl]) =
+        labels
+            .iter()
+            .take(32)
+            .enumerate()
+            .find(|(_, [_, _, bits, hop])| {
+                min_ttl = min_ttl.min(*hop);
+                bits & 1 != 0
+            })?;
     Some(Fields::from([
         ("mpls.stack_depth", last as u64 + 1),
+        ("mpls.top_bos", (top & 1).into()),
+        ("mpls.bottom_tc", ((bottom >> 1) & 7).into()),
+        ("mpls.bottom_ttl", (*bottom_ttl).into()),
+        ("mpls.min_ttl", min_ttl.into()),
         ("mpls.top_tc", u64::from((top >> 1) & 7)),
         ("mpls.top_ttl", ttl.into()),
     ]))
