@@ -1,6 +1,16 @@
-use super::{CaseIndex, Executor, RecoveryExecutionPolicy, RecoveryPlan};
+use super::{
+    CaseIndex, Executor, JobProgress, RecoveryExecutionError, RecoveryExecutionOutcome,
+    RecoveryExecutionPolicy, RecoveryPlan, checkpoint,
+    execution_state::{SchedulerCursor, step},
+    resume::RecoveryResume,
+};
+use crate::arguments::{RecoveryOptions, RecoveryProfile};
 use l2_workbench::{
     evidence::{Case, Edge, EvidenceStatus, MAX_EDGES, MAX_NODES, Node},
+    job::{
+        Counter, Job, MemoryBudget, MemoryError,
+        cache::{Cache, ExecutionCheckpointLimits, ExecutionGeneration, SourceIdentity, StageKey},
+    },
     protocol::{
         ByteField, ByteOrder, IntegerField, RecordCount, RecordLengthMeaning, RecordSchema,
     },
@@ -9,9 +19,11 @@ use serde_json::{Value, json};
 use std::{
     error::Error,
     io::{Cursor, Write},
+    path::Path,
 };
 
 pub(in crate::workbench::recovery_executor) type TestResult<T = ()> = Result<T, Box<dyn Error>>;
+pub(in crate::workbench::recovery_executor) const MIB: u64 = 1024 * 1024;
 
 pub(super) fn test_schema() -> RecordSchema {
     RecordSchema {
@@ -189,4 +201,178 @@ pub(in crate::workbench::recovery_executor) fn stored_zip_entries(
 
 pub(in crate::workbench::recovery_executor) fn tcp_coverage(length: usize) -> Value {
     json!({"length":length,"observed":length,"missing":0,"conflicting":0,"omitted":0,"omitted_observations":0})
+}
+
+pub(in crate::workbench::recovery_executor) fn open_cache(
+    root: &Path,
+    max_bytes: u64,
+) -> TestResult<Cache> {
+    Ok(Cache::open_at(
+        root.join("cache"),
+        root.join("state"),
+        max_bytes,
+    )?)
+}
+
+pub(in crate::workbench::recovery_executor) fn open_cache_with_budget(
+    root: &Path,
+    max_bytes: u64,
+    memory: &MemoryBudget,
+) -> TestResult<Cache> {
+    Ok(Cache::open_at_with_memory_budget(
+        root.join("cache"),
+        root.join("state"),
+        max_bytes,
+        memory.clone(),
+    )?)
+}
+
+pub(in crate::workbench::recovery_executor) fn stage_key(
+    name: &str,
+    hash_char: &str,
+    params: &Value,
+) -> TestResult<StageKey> {
+    Ok(StageKey::new(
+        name,
+        1,
+        name,
+        params,
+        &SourceIdentity::from_sha256(hash_char.repeat(64))?,
+        &[],
+    )?)
+}
+
+pub(in crate::workbench::recovery_executor) const fn checkpoint_limits(
+    options: &RecoveryOptions,
+) -> ExecutionCheckpointLimits {
+    ExecutionCheckpointLimits {
+        max_encoded_bytes: options.cache_max_bytes,
+        max_executor_bytes: options.memory_limit / 8,
+        max_metadata_bytes: 4 * MIB,
+    }
+}
+
+pub(in crate::workbench::recovery_executor) fn discovery_plan() -> RecoveryPlan {
+    RecoveryPlan {
+        discover_transforms: true,
+        discover_framing: true,
+        discover_records: true,
+        ..RecoveryPlan::default()
+    }
+}
+
+pub(in crate::workbench::recovery_executor) fn assert_same_outcome_summary(
+    actual: &RecoveryExecutionOutcome,
+    expected: &RecoveryExecutionOutcome,
+) {
+    assert_eq!(actual.omissions, expected.omissions);
+    assert_eq!(actual.resources, expected.resources);
+    assert_eq!(actual.candidate_count, expected.candidate_count);
+    assert_eq!(
+        actual.validated_artifact_count,
+        expected.validated_artifact_count
+    );
+}
+
+pub(in crate::workbench::recovery_executor) fn write_checkpoint(
+    executor: &Executor<'_>,
+    cursor: &SchedulerCursor,
+) -> TestResult<Vec<u8>> {
+    let mut bytes = Vec::new();
+    checkpoint::write(executor, cursor, &mut bytes, 1024 * 1024)?;
+    Ok(bytes)
+}
+
+pub(in crate::workbench::recovery_executor) fn read_checkpoint<'a>(
+    case: &'a mut Case,
+    plan: &'a RecoveryPlan,
+    policy: &RecoveryExecutionPolicy,
+    bytes: &[u8],
+    memory: Option<&MemoryBudget>,
+) -> Result<(Executor<'a>, SchedulerCursor), RecoveryExecutionError> {
+    checkpoint::read(case, plan, policy, bytes, 1024 * 1024, memory)
+}
+
+pub(in crate::workbench::recovery_executor) fn assert_memory_limit_error(
+    error: &(dyn Error + 'static),
+    expected_limit: Option<u64>,
+) {
+    assert!(matches!(
+        crate::memory_error::find(error),
+        Some(MemoryError::Limit { limit, .. })
+            if expected_limit.is_none_or(|expected| limit == expected)
+    ));
+}
+
+pub(in crate::workbench::recovery_executor) fn execute_profile(
+    case: &mut Case,
+    plan: &RecoveryPlan,
+    profile: RecoveryProfile,
+    policy_memory: u64,
+    job: Option<&Job>,
+    memory: Option<&MemoryBudget>,
+    resume: Option<&mut RecoveryResume<'_>>,
+) -> Result<RecoveryExecutionOutcome, RecoveryExecutionError> {
+    let policy = super::policy::policy_for_profile(case, profile, policy_memory)?;
+    let progress = job.cloned().map(JobProgress::new);
+    super::execute_internal(
+        case,
+        plan,
+        &policy,
+        false,
+        progress.as_ref(),
+        memory,
+        resume,
+    )
+}
+
+pub(in crate::workbench::recovery_executor) fn active_generation(
+    cache: &Cache,
+    key: &StageKey,
+    options: &RecoveryOptions,
+) -> TestResult<ExecutionGeneration> {
+    let lease = cache.lease(key)?;
+    let active = lease.load_active(checkpoint_limits(options))?;
+    Ok(active
+        .ok_or("missing active generation")?
+        .generation()
+        .clone())
+}
+
+pub(in crate::workbench::recovery_executor) fn save_witness_checkpoint(
+    mut case: Case,
+    plan: &RecoveryPlan,
+    options: &RecoveryOptions,
+    key: &StageKey,
+    cache: &Cache,
+    memory: Option<&MemoryBudget>,
+    witness_ready: impl Fn(&Case) -> bool,
+) -> TestResult<u64> {
+    let policy = super::policy::policy_for_profile(&case, options.profile, options.memory_limit)?;
+    let mut lease = cache.lease(key)?;
+    let mut resume = RecoveryResume::new(&mut lease, options, memory);
+    resume.prepare(&mut case)?;
+    let session = resume.session_memory();
+    let scope = Job::with_memory_budget("interrupted", &session).work_scope(key.as_str())?;
+    let progress = JobProgress::new(scope.clone());
+    let policy = super::policy::resolve_policy(policy)?;
+    let mut exec = super::new_executor(
+        &mut case,
+        plan,
+        policy,
+        false,
+        Some(&progress),
+        Some(&session),
+    )?;
+    let mut cursor = SchedulerCursor::default();
+    for _ in 0..1_000 {
+        assert!(step(&mut exec, &mut cursor)?, "no committed witness");
+        if witness_ready(exec.case) {
+            let committed = scope.work_snapshot()?.counter(Counter::CandidatesExamined);
+            assert!(committed > 0);
+            resume.save(&exec, &cursor)?;
+            return Ok(committed);
+        }
+    }
+    Err("no committed witness was reached".into())
 }

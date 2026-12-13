@@ -1,12 +1,17 @@
+use super::test_support::{
+    MIB, TestResult, assert_memory_limit_error, open_cache_with_budget, read_checkpoint, stage_key,
+    write_checkpoint,
+};
 use super::*;
-use l2_workbench::job::{MemoryBudget, MemoryError};
+use crate::{
+    arguments::RecoveryOptions,
+    workbench::recovery_executor::{JobProgress, resume::RecoveryResume},
+};
+use l2_workbench::job::{Counter, Job, MemoryBudget, MemoryClass};
+use serde_json::json;
 
 #[test]
-fn restored_case_index_admits_derived_entries_and_releases_the_charge() -> Result<(), Box<dyn Error>>
-{
-    use l2_workbench::job::MemoryClass;
-    use serde_json::json;
-
+fn restored_case_index_admits_derived_entries_and_releases_the_charge() -> TestResult {
     let mut case = Case::new();
     for input in 1..=64 {
         case.add_bytes_node(
@@ -16,19 +21,15 @@ fn restored_case_index_admits_derived_entries_and_releases_the_charge() -> Resul
             json!({"shared_transform_receipt": 1, "source_input_node": input}),
         )?;
     }
-    let source = CaseIndex::new(&case)?;
-    let cursor = source.checkpoint_cursor();
+    let cursor = CaseIndex::new(&case)?.checkpoint_cursor();
     let denied = MemoryBudget::new(0);
     let error = CaseIndex::restore_from_checkpoint(&case, cursor, Some(&denied))
         .err()
         .ok_or("the Case index ignored its memory budget")?;
-    assert!(matches!(
-        crate::memory_error::find(&error),
-        Some(MemoryError::Limit { .. })
-    ));
+    assert_memory_limit_error(&error, None);
     assert_eq!(denied.snapshot()?.used_bytes, 0);
 
-    let budget = MemoryBudget::new(1024 * 1024);
+    let budget = MemoryBudget::new(MIB);
     let restored = CaseIndex::restore_from_checkpoint(&case, cursor, Some(&budget))?;
     assert_eq!(restored.contextual_decoding_views.len(), 64);
     assert!(budget.snapshot()?.used(MemoryClass::Executor) > 0);
@@ -38,37 +39,16 @@ fn restored_case_index_admits_derived_entries_and_releases_the_charge() -> Resul
 }
 
 #[test]
-fn loaded_work_metadata_stays_admitted_while_the_resume_session_is_live()
--> Result<(), Box<dyn Error>> {
-    use crate::arguments::RecoveryOptions;
-    use crate::workbench::recovery_executor::{JobProgress, resume::RecoveryResume};
-    use l2_workbench::job::{
-        Counter, Job, MemoryClass,
-        cache::{Cache, SourceIdentity, StageKey},
-    };
-    use serde_json::json;
-
-    let temporary = tempfile::tempdir()?;
+fn loaded_work_metadata_stays_admitted_while_the_resume_session_is_live() -> TestResult {
+    let tmp = tempfile::tempdir()?;
     let options = RecoveryOptions {
-        memory_limit: 64 * 1024 * 1024,
-        cache_max_bytes: 128 * 1024 * 1024,
+        memory_limit: 64 * MIB,
+        cache_max_bytes: 128 * MIB,
         ..RecoveryOptions::default()
     };
     let memory = MemoryBudget::new(options.memory_limit);
-    let cache = Cache::open_at_with_memory_budget(
-        temporary.path().join("cache"),
-        temporary.path().join("state"),
-        options.cache_max_bytes,
-        memory.clone(),
-    )?;
-    let key = StageKey::new(
-        "loaded_work_memory",
-        1,
-        "loaded_work_memory",
-        &json!({}),
-        &SourceIdentity::from_sha256("d".repeat(64))?,
-        &[],
-    )?;
+    let cache = open_cache_with_budget(tmp.path(), options.cache_max_bytes, &memory)?;
+    let key = stage_key("loaded_work_memory", "d", &json!({}))?;
     let job = Job::with_memory_budget("loaded work memory", &memory);
     let scope = job.work_scope(key.as_str())?;
     scope.increment(Counter::CandidatesExamined, 7)?;
@@ -101,117 +81,50 @@ fn loaded_work_metadata_stays_admitted_while_the_resume_session_is_live()
 }
 
 #[test]
-fn restored_checkpoint_metadata_keeps_its_charge_until_the_executor_is_dropped()
--> Result<(), Box<dyn Error>> {
+fn checkpoint_read_and_write_enforce_memory_budget_accounting() -> TestResult {
     let mut case = Case::new();
     let plan = RecoveryPlan::default();
     let policy = normal_policy(&case)?;
     let executor = test_support::build_executor(&mut case, &plan, &policy)?;
-    let mut bytes = Vec::new();
-    checkpoint::write(
-        &executor,
-        &SchedulerCursor::default(),
-        &mut bytes,
-        1024 * 1024,
-    )?;
+    let bytes = write_checkpoint(&executor, &SchedulerCursor::default())?;
     drop(executor);
-    let budget = MemoryBudget::new(4 * 1024 * 1024);
-    let (restored, _) = checkpoint::read(
-        &mut case,
-        &plan,
-        &policy,
-        &bytes,
-        1024 * 1024,
-        Some(&budget),
-    )?;
+
+    // Reader retains metadata charge until dropped and refuses zero budgets cleanly
+    let budget = MemoryBudget::new(4 * MIB);
+    let (restored, _) = read_checkpoint(&mut case, &plan, &policy, &bytes, Some(&budget))?;
     assert!(budget.snapshot()?.used_bytes > 0);
     drop(restored);
     assert_eq!(budget.snapshot()?.used_bytes, 0);
-    Ok(())
-}
 
-#[test]
-fn checkpoint_reader_admits_owned_metadata_before_rebuilding_executor_state()
--> Result<(), Box<dyn Error>> {
-    let mut case = Case::new();
-    let plan = RecoveryPlan::default();
-    let policy = normal_policy(&case)?;
-    let executor = test_support::build_executor(&mut case, &plan, &policy)?;
-    let mut output = Vec::new();
-    checkpoint::write(
-        &executor,
-        &SchedulerCursor::default(),
-        &mut output,
-        1024 * 1024,
-    )?;
-    drop(executor);
     let original = case.to_json()?;
-    let budget = MemoryBudget::new(0);
-    let error = checkpoint::read(
-        &mut case,
-        &plan,
-        &policy,
-        &output,
-        1024 * 1024,
-        Some(&budget),
-    )
-    .err()
-    .ok_or("checkpoint reader ignored the shared memory budget")?;
-    assert!(matches!(
-        crate::memory_error::find(&error),
-        Some(MemoryError::Limit { .. })
-    ));
+    let zero = MemoryBudget::new(0);
+    let err = read_checkpoint(&mut case, &plan, &policy, &bytes, Some(&zero))
+        .err()
+        .ok_or("checkpoint reader ignored zero memory budget")?;
+    assert_memory_limit_error(&err, None);
     assert_eq!(case.to_json()?, original);
-    assert_eq!(budget.snapshot()?.used_bytes, 0);
-    Ok(())
-}
+    assert_eq!(zero.snapshot()?.used_bytes, 0);
 
-#[test]
-fn checkpoint_writer_charges_its_retained_coordinator_buffer_and_releases_it()
--> Result<(), Box<dyn Error>> {
-    let mut case = Case::new();
-    let plan = RecoveryPlan::default();
-    let policy = normal_policy(&case)?;
-    let budget = MemoryBudget::new(1024 * 1024);
+    // Writer charges its retained buffer and releases it, or rejects zero budget untouched
+    let write_budget = MemoryBudget::new(MIB);
     let mut executor = test_support::build_executor(&mut case, &plan, &policy)?;
-    executor.memory = Some(budget.clone());
-    let mut output = Vec::new();
-    checkpoint::write(
+    executor.memory = Some(write_budget.clone());
+    let output = write_checkpoint(&executor, &SchedulerCursor::default())?;
+    let usage = write_budget.snapshot()?;
+    assert!(usage.peak_bytes > 0 && usage.used_bytes == 0 && !output.is_empty());
+
+    executor.memory = Some(zero.clone());
+    let mut untouched = b"original".to_vec();
+    let err = checkpoint::write(
         &executor,
         &SchedulerCursor::default(),
-        &mut output,
-        1024 * 1024,
-    )?;
-    let usage = budget.snapshot()?;
-    assert!(usage.peak_bytes > 0);
-    assert_eq!(usage.used_bytes, 0);
-    assert_ne!(output.len(), 0);
-    Ok(())
-}
-
-#[test]
-fn checkpoint_writer_rejects_a_zero_budget_before_forwarding_any_output()
--> Result<(), Box<dyn Error>> {
-    let mut case = Case::new();
-    let plan = RecoveryPlan::default();
-    let policy = normal_policy(&case)?;
-    let budget = MemoryBudget::new(0);
-    let mut executor = test_support::build_executor(&mut case, &plan, &policy)?;
-    executor.memory = Some(budget.clone());
-    let mut output = b"original".to_vec();
-    let error = checkpoint::write(
-        &executor,
-        &SchedulerCursor::default(),
-        &mut output,
+        &mut untouched,
         1024 * 1024,
     )
     .err()
-    .ok_or("checkpoint ignored the shared memory budget")?;
-    assert!(matches!(
-        crate::memory_error::find(&error),
-        Some(MemoryError::Limit { .. })
-    ));
-    assert_eq!(output, b"original");
-    assert_eq!(budget.snapshot()?.used_bytes, 0);
+    .ok_or("checkpoint writer ignored zero memory budget")?;
+    assert_memory_limit_error(&err, None);
+    assert_eq!(untouched, b"original");
+    assert_eq!(zero.snapshot()?.used_bytes, 0);
     Ok(())
 }

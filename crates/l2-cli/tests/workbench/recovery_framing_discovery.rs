@@ -20,6 +20,7 @@ use l2_workbench::{
     },
 };
 use serde_json::{Value, json};
+use std::collections::BTreeSet;
 
 const IRRELEVANT_EDGE_RELATION: &str = "unrelated_graph_edge";
 const IRRELEVANT_EDGE_REASON: &str = "Synthetic edge outside the TCP ancestry";
@@ -41,19 +42,29 @@ macro_rules! item {
     };
 }
 
+fn byte_mapping(
+    offset: usize,
+    source: &str,
+    packet: u64,
+    src_offset: u64,
+    length: u64,
+) -> ByteMapping {
+    ByteMapping {
+        offset,
+        range: SourceRange {
+            source: source.to_owned(),
+            packet: Some(packet),
+            offset: src_offset,
+            length,
+        },
+    }
+}
+
 fn add_unresolved_tcp_runs(case: &mut Case, source: &str) -> TestResult<(u64, u64)> {
     let orphan = case.add_mapped_bytes_node(
         "tcp_byte_run",
         b"orphan|run|",
-        &[ByteMapping {
-            offset: 0,
-            range: SourceRange {
-                source: source.to_owned(),
-                packet: Some(40),
-                offset: 400_000,
-                length: 11,
-            },
-        }],
+        &[byte_mapping(0, source, 40, 400_000, 11)],
         json!({"offset":0,"length":11,"generation_ambiguous":false}),
     )?;
     let mixed_source = capture(case, "mixed")?;
@@ -61,24 +72,8 @@ fn add_unresolved_tcp_runs(case: &mut Case, source: &str) -> TestResult<(u64, u6
         "tcp_byte_run",
         b"mixed|run|",
         &[
-            ByteMapping {
-                offset: 0,
-                range: SourceRange {
-                    source: source.to_owned(),
-                    packet: Some(50),
-                    offset: 500_000,
-                    length: 5,
-                },
-            },
-            ByteMapping {
-                offset: 5,
-                range: SourceRange {
-                    source: mixed_source,
-                    packet: Some(50),
-                    offset: 500_005,
-                    length: 5,
-                },
-            },
+            byte_mapping(0, source, 50, 500_000, 5),
+            byte_mapping(5, &mixed_source, 50, 500_005, 5),
         ],
         json!({"offset":0,"length":10,"generation_ambiguous":false}),
     )?;
@@ -107,7 +102,7 @@ fn framing_case_with_irrelevant_edges(edge_count: usize) -> TestResult<(Case, u6
     Ok((case, run))
 }
 
-fn disable_root_expansion(policy: &mut RecoveryExecutionPolicy) {
+const fn disable_root_expansion(policy: &mut RecoveryExecutionPolicy) {
     policy.resources.max_depth = 0;
     policy.expansion_limits.depth = 0;
 }
@@ -127,6 +122,38 @@ impl TcpRunState {
             Self::IncompleteBoundaries => ((false, false), false, false),
             Self::SequenceAmbiguous => ((true, true), true, false),
             Self::GenerationAmbiguous => ((true, true), false, true),
+        }
+    }
+}
+
+#[derive(Clone, Copy)]
+struct TcpRunOpts {
+    start_known: bool,
+    end_observed: bool,
+    generation_ambiguous: bool,
+    edge_status: EvidenceStatus,
+}
+
+impl TcpRunOpts {
+    const COMPLETE: Self = Self {
+        start_known: true,
+        end_observed: true,
+        generation_ambiguous: false,
+        edge_status: EvidenceStatus::Observed,
+    };
+
+    const fn with_bounds(start_known: bool, end_observed: bool) -> Self {
+        Self {
+            start_known,
+            end_observed,
+            ..Self::COMPLETE
+        }
+    }
+
+    const fn with_edge(edge_status: EvidenceStatus) -> Self {
+        Self {
+            edge_status,
+            ..Self::COMPLETE
         }
     }
 }
@@ -180,14 +207,6 @@ fn add_tcp_direction(
     Ok(direction)
 }
 
-#[derive(Clone, Copy)]
-struct TcpRunOpts {
-    start_known: bool,
-    end_observed: bool,
-    generation_ambiguous: bool,
-    edge_status: EvidenceStatus,
-}
-
 fn add_tcp_run_to_direction(
     case: &mut Case,
     source: &str,
@@ -197,19 +216,17 @@ fn add_tcp_run_to_direction(
     bytes: &[u8],
     opts: TcpRunOpts,
 ) -> TestResult<u64> {
-    let source_offset = u64::from(first_packet) * 10_000 + u64::try_from(stream_offset)?;
+    let src_offset = u64::from(first_packet) * 10_000 + u64::try_from(stream_offset)?;
     let run = case.add_mapped_bytes_node(
         "tcp_byte_run",
         bytes,
-        &[ByteMapping {
-            offset: 0,
-            range: SourceRange {
-                source: source.to_owned(),
-                packet: Some(u64::from(first_packet)),
-                offset: source_offset,
-                length: u64::try_from(bytes.len())?,
-            },
-        }],
+        &[byte_mapping(
+            0,
+            source,
+            u64::from(first_packet),
+            src_offset,
+            u64::try_from(bytes.len())?,
+        )],
         json!({
             "offset":stream_offset,"length":bytes.len(),
             "start_known":opts.start_known,"end_observed":opts.end_observed,
@@ -231,8 +248,6 @@ fn add_tcp_run_state(
     case: &mut Case,
     source: &str,
     first_packet: u32,
-    direction_index: usize,
-    stream_offset: usize,
     bytes: &[u8],
     state: TcpRunState,
 ) -> TestResult<u64> {
@@ -241,7 +256,7 @@ fn add_tcp_run_state(
         case,
         "scope-a",
         first_packet,
-        direction_index,
+        0,
         &tcp_coverage(bytes.len()),
         state,
         EvidenceStatus::Observed,
@@ -251,7 +266,7 @@ fn add_tcp_run_state(
         source,
         first_packet,
         dir,
-        stream_offset,
+        0,
         bytes,
         TcpRunOpts {
             start_known,
@@ -287,13 +302,16 @@ fn add_tcp_run(
         dir,
         stream_offset,
         bytes,
-        TcpRunOpts {
-            start_known: true,
-            end_observed: true,
-            generation_ambiguous: false,
-            edge_status: EvidenceStatus::Observed,
-        },
+        TcpRunOpts::COMPLETE,
     )
+}
+
+fn candidate_origins(cand: &RecoveryCandidate) -> Vec<u64> {
+    cand.inputs()
+        .iter()
+        .flat_map(RecoveryInput::origin_node_ids)
+        .copied()
+        .collect()
 }
 
 fn discovery_candidate<'a>(
@@ -303,15 +321,7 @@ fn discovery_candidate<'a>(
     outcome
         .candidates
         .iter()
-        .find(|c| {
-            c.task() == &RecoveryTask::FramingDiscovery
-                && c.inputs()
-                    .iter()
-                    .flat_map(RecoveryInput::origin_node_ids)
-                    .copied()
-                    .collect::<Vec<_>>()
-                    == input_ids
-        })
+        .find(|c| c.task() == &RecoveryTask::FramingDiscovery && candidate_origins(c) == input_ids)
         .ok_or_else(|| "Case-wide framing discovery candidate is missing".into())
 }
 
@@ -345,6 +355,11 @@ fn framing_plan() -> RecoveryPlan {
     }
 }
 
+fn run_framing(case: &mut Case) -> TestResult<RecoveryExecutionOutcome> {
+    let pol = framing_policy(case)?;
+    Ok(execute(case, &framing_plan(), &pol)?)
+}
+
 fn observed_parent(case: &Case, child: u64) -> TestResult<u64> {
     case.edges()
         .iter()
@@ -357,30 +372,46 @@ fn episode_for_run(case: &Case, run: u64) -> TestResult<u64> {
     observed_parent(case, observed_parent(case, run)?)
 }
 
-fn bounded_report_fixture() -> TestResult<(Value, l2_workbench::protocol::FramingBootstrapReport)> {
-    let ctx = MessageContext {
-        source: "source-identity".to_owned(),
-        scope: "scope-a".to_owned(),
-        session: 1,
-        direction: Direction::FirstToSecond,
-    };
-    let bootstrap = bootstrap_framing_with_limits(
-        &[ByteRunSample {
-            sample: 1,
-            context: Some(ctx),
-            bytes: b"one|two|",
-        }],
-        ProtocolLimits::default(),
-    )?;
-    let report = json!({
-        "version": 1, "case_scope": "current_case", "source_id": "source-identity",
-        "cohort": {"scope": "scope-a", "endpoint_pair": "endpoint-pair-a", "direction": "first_to_second"},
-        "protocol_limits": ProtocolLimits::default(),
-        "input_runs": [{"node_id":1,"details":"x".repeat(8_192)}],
-        "bootstrap": &bootstrap,
-        "work_bound_bytes": 33,
-    });
-    Ok((report, bootstrap))
+fn assert_bootstrap_split(
+    report: &Value,
+    basis: &str,
+    discovery: &[u64],
+    holdout: &[u64],
+) -> TestResult {
+    let bs = field!(report, "bootstrap");
+    assert_eq!(field!(bs, "validation_basis"), basis);
+    assert_eq!(field!(bs, "discovery_samples"), &json!(discovery));
+    assert_eq!(field!(bs, "holdout_samples"), &json!(holdout));
+    Ok(())
+}
+
+fn assert_input_sessions(report: &Value, expected: &[u64]) -> TestResult {
+    let ir = field!(report, "input_runs");
+    for (idx, &ep) in expected.iter().enumerate() {
+        assert_eq!(field!(field!(item!(ir, idx), "context"), "session"), ep);
+    }
+    Ok(())
+}
+
+fn assert_input_omission(
+    omissions: &[RecoveryOmission],
+    source: Option<&str>,
+    omitted: usize,
+    reasons: &[(&str, usize)],
+) {
+    assert!(omissions.iter().any(|o| matches!(
+        o,
+        RecoveryOmission::FramingDiscoveryInputs { source_id, omitted_runs, reason_counts }
+            if source_id.as_deref() == source
+                && *omitted_runs == omitted
+                && reasons.iter().all(|&(k, v)| reason_counts.get(k) == Some(&v))
+    )));
+}
+
+fn assert_only_report_details_omitted(omissions: &[RecoveryOmission]) {
+    assert!(super::discovery_input_coverage_complete(omissions));
+    assert!(super::search_exhaustive_within_plan(omissions));
+    assert!(!super::report_details_complete(omissions));
 }
 
 fn assert_materialized_framing_receipt(
@@ -419,16 +450,10 @@ fn assert_materialized_framing_receipt(
         field!(&receipt.details, "selection_basis"),
         &json!({"kind":basis,"report_node":report_node})
     );
-    assert!(case.edges().iter().any(|e| e.from == report_node
-        && e.to == *rid
-        && e.relation == "framing_rule_selected_from"));
-    assert!(
-        !cand
-            .inputs()
-            .iter()
-            .flat_map(RecoveryInput::origin_node_ids)
-            .any(|o| *o == report_node)
-    );
+    assert!(case.edges().iter().any(|e| {
+        e.from == report_node && e.to == *rid && e.relation == "framing_rule_selected_from"
+    }));
+    assert!(!candidate_origins(cand).contains(&report_node));
     Ok(())
 }
 
@@ -446,17 +471,14 @@ fn one_run_framing_discovery_schedules_each_surviving_rule_with_combined_basis()
 
     let report_node = discovery_report_node(&outcome, &[run])?;
     let report = decode_json_node(&case, report_node)?;
-    let bootstrap = field!(&report, "bootstrap");
     assert_eq!(field!(&report, "case_scope"), "current_case");
-    assert_eq!(field!(bootstrap, "validation_basis"), "discovery_only");
-    assert_eq!(field!(bootstrap, "discovery_samples"), &json!([run]));
-    assert_eq!(field!(bootstrap, "holdout_samples"), &json!([]));
+    assert_bootstrap_split(&report, "discovery_only", &[run], &[])?;
     assert!(
         report.get("case_collection_complete").is_none()
             && report.get("reconstruction_complete").is_none()
     );
     assert!(
-        field!(bootstrap, "hypotheses")
+        field!(field!(&report, "bootstrap"), "hypotheses")
             .as_array()
             .is_some_and(|h| h.contains(&json!({"kind":"delimiter","byte":124})))
     );
@@ -483,14 +505,14 @@ fn one_run_framing_discovery_schedules_each_surviving_rule_with_combined_basis()
                 && c.inputs().iter().any(|i| i.origin_node_ids() == [run])
         })
         .collect();
-    let actual: std::collections::BTreeSet<_> = mats
+    let actual: BTreeSet<_> = mats
         .iter()
         .filter_map(|c| match c.task() {
             RecoveryTask::MaterializeFraming(r) => Some(serde_json::to_string(r)),
             _ => None,
         })
         .collect::<Result<_, _>>()?;
-    let expected: std::collections::BTreeSet<_> = execution
+    let expected: BTreeSet<_> = execution
         .execution_plan
         .surviving_hypotheses
         .iter()
@@ -513,28 +535,21 @@ fn multi_session_holdout_and_duplicate_packet_labels() -> TestResult {
     let s2_1 = add_tcp_run(&mut case, &src, "scope-a", 20, 1, 0, b"sun|day|")?;
     let s1_0 = add_tcp_run(&mut case, &src, "scope-a", 10, 0, 0, b"one|two|")?;
     let s1_1 = add_tcp_run(&mut case, &src, "scope-a", 10, 1, 0, b"up|down|")?;
-    let (ep1, ep2) = (episode_for_run(&case, s1_0)?, episode_for_run(&case, s2_0)?);
+    let eps_first = [episode_for_run(&case, s1_0)?, episode_for_run(&case, s2_0)?];
     let pol = framing_policy(&case)?;
     assert!(
         pol.resources.max_total_input_bytes_per_candidate >= b"one|two|".len() + b"red|blue|".len()
     );
     let outcome = execute(&mut case, &framing_plan(), &pol)?;
-
-    for (runs, dir_name, eps) in [
-        ([s1_0, s2_0], "first_to_second", Some((ep1, ep2))),
+    for ([r1, r2], dir_name, eps) in [
+        ([s1_0, s2_0], "first_to_second", Some(eps_first)),
         ([s1_1, s2_1], "second_to_first", None),
     ] {
-        let [first_run, second_run] = runs;
-        let rep = discovery_report_for(&outcome, &case, &runs)?;
-        let bs = field!(&rep, "bootstrap");
+        let rep = discovery_report_for(&outcome, &case, &[r1, r2])?;
         assert_eq!(field!(field!(&rep, "cohort"), "direction"), dir_name);
-        assert_eq!(field!(bs, "validation_basis"), "held_out_runs");
-        assert_eq!(field!(bs, "discovery_samples"), &json!([first_run]));
-        assert_eq!(field!(bs, "holdout_samples"), &json!([second_run]));
-        if let Some((e1, e2)) = eps {
-            let ir = field!(&rep, "input_runs");
-            assert_eq!(field!(field!(item!(ir, 0), "context"), "session"), e1);
-            assert_eq!(field!(field!(item!(ir, 1), "context"), "session"), e2);
+        assert_bootstrap_split(&rep, "held_out_runs", &[r1], &[r2])?;
+        if let Some(expected_eps) = eps {
+            assert_input_sessions(&rep, &expected_eps)?;
         }
     }
 
@@ -545,48 +560,19 @@ fn multi_session_holdout_and_duplicate_packet_labels() -> TestResult {
     let s = add_tcp_run(&mut case, &src, "scope-a", 10, 0, 100, b"red|blue|")?;
     let (ef, es) = (episode_for_run(&case, f)?, episode_for_run(&case, s)?);
     assert_ne!(ef, es);
-    let pol = framing_policy(&case)?;
-    let out = execute(&mut case, &framing_plan(), &pol)?;
+    let out = run_framing(&mut case)?;
     let rep = discovery_report_for(&out, &case, &[f, s])?;
-    assert_eq!(
-        field!(field!(&rep, "bootstrap"), "validation_basis"),
-        "held_out_runs"
-    );
-    assert_eq!(
-        field!(field!(&rep, "bootstrap"), "discovery_samples"),
-        &json!([f])
-    );
-    assert_eq!(
-        field!(field!(&rep, "bootstrap"), "holdout_samples"),
-        &json!([s])
-    );
-    assert_eq!(
-        field!(
-            field!(item!(field!(&rep, "input_runs"), 0), "context"),
-            "session"
-        ),
-        ef
-    );
-    assert_eq!(
-        field!(
-            field!(item!(field!(&rep, "input_runs"), 1), "context"),
-            "session"
-        ),
-        es
-    );
-    Ok(())
+    assert_bootstrap_split(&rep, "held_out_runs", &[f], &[s])?;
+    assert_input_sessions(&rep, &[ef, es])
 }
 
 #[test]
 fn separate_sources_and_asymmetric_directions_get_separate_cohorts() -> TestResult {
-    // Separate capture sources & opposite directions get separate cohorts
     let mut case = Case::new();
-    let s1 = capture(&mut case, "first")?;
-    let s2 = capture(&mut case, "second")?;
+    let (s1, s2) = (capture(&mut case, "first")?, capture(&mut case, "second")?);
     let r1 = add_tcp_run(&mut case, &s1, "scope-a", 1, 0, 0, b"one|two|")?;
     let r2 = add_tcp_run(&mut case, &s2, "scope-a", 1, 0, 0, b"red|blue|")?;
-    let pol = framing_policy(&case)?;
-    let out = execute(&mut case, &framing_plan(), &pol)?;
+    let out = run_framing(&mut case)?;
     assert_eq!(
         out.candidates
             .iter()
@@ -608,8 +594,7 @@ fn separate_sources_and_asymmetric_directions_get_separate_cohorts() -> TestResu
     let c_run = add_tcp_run(&mut case, &src, "scope-a", 1, 0, 0, b"a|b|c|d|")?;
     let srv_bytes = vec![b'r'; 41 * 1024];
     let s_run = add_tcp_run(&mut case, &src, "scope-a", 1, 1, 0, &srv_bytes)?;
-    let pol = framing_policy(&case)?;
-    let out = execute(&mut case, &framing_plan(), &pol)?;
+    let out = run_framing(&mut case)?;
     for (run, dir, len) in [
         (c_run, "first_to_second", 8),
         (s_run, "second_to_first", srv_bytes.len()),
@@ -654,12 +639,7 @@ fn framing_discovery_preserves_hypothesis_episode_ancestry_node_ids() -> TestRes
         dir,
         0,
         b"one|two|",
-        TcpRunOpts {
-            start_known: true,
-            end_observed: true,
-            generation_ambiguous: false,
-            edge_status: EvidenceStatus::Observed,
-        },
+        TcpRunOpts::COMPLETE,
     )?;
     let mut pol = framing_policy(&case)?;
     disable_root_expansion(&mut pol);
@@ -685,7 +665,6 @@ fn framing_discovery_preserves_hypothesis_episode_ancestry_node_ids() -> TestRes
 
 #[test]
 fn framing_discovery_report_stability_and_generation_invalidation() -> TestResult {
-    // Unrelated evidence keeps report stable; new same-cohort run invalidates cached policy & updates generation
     let mut case = Case::new();
     let src = capture(&mut case, "gen")?;
     let r1 = add_tcp_run(&mut case, &src, "scope-a", 1, 0, 0, b"one|two|")?;
@@ -701,23 +680,16 @@ fn framing_discovery_report_stability_and_generation_invalidation() -> TestResul
         Vec::new(),
         json!({}),
     )?;
-    let pol2 = framing_policy(&case)?;
-    assert_eq!(
-        rep1,
-        discovery_report_for(&execute(&mut case, &framing_plan(), &pol2)?, &case, &[r1])?
-    );
+    let out2 = run_framing(&mut case)?;
+    assert_eq!(rep1, discovery_report_for(&out2, &case, &[r1])?);
 
     let r2 = add_tcp_run(&mut case, &src, "scope-a", 2, 0, 0, b"red|blue|")?;
     assert!(matches!(
         execute(&mut case, &framing_plan(), &cached_pol),
         Err(RecoveryExecutionError::InvalidPolicy(_))
     ));
-    let fresh_pol = framing_policy(&case)?;
-    let rep2 = discovery_report_for(
-        &execute(&mut case, &framing_plan(), &fresh_pol)?,
-        &case,
-        &[r1, r2],
-    )?;
+    let out3 = run_framing(&mut case)?;
+    let rep2 = discovery_report_for(&out3, &case, &[r1, r2])?;
     assert_ne!(rep1, rep2);
     assert_eq!(
         field!(&rep2, "input_runs").as_array().map(Vec::len),
@@ -731,26 +703,69 @@ fn framing_discovery_report_stability_and_generation_invalidation() -> TestResul
 }
 
 #[test]
-fn partial_boundaries_preserved_in_framing_discovery_report() -> TestResult {
+fn partial_and_gapped_direction_runs_preserve_boundaries_and_provenance() -> TestResult {
     let mut case = Case::new();
     let src = capture(&mut case, "partial-b")?;
     let prun = add_tcp_run_state(
         &mut case,
         &src,
         1,
-        0,
-        0,
         b"one|two|",
         TcpRunState::IncompleteBoundaries,
     )?;
-    let pol = framing_policy(&case)?;
-    let rep = discovery_report_for(&execute(&mut case, &framing_plan(), &pol)?, &case, &[prun])?;
+    let out = run_framing(&mut case)?;
+    let rep = discovery_report_for(&out, &case, &[prun])?;
     let inp = item!(field!(&rep, "input_runs"), 0);
     assert_eq!(
         (field!(inp, "start_known"), field!(inp, "end_observed")),
         (&json!(false), &json!(false))
     );
-    Ok(())
+
+    let mut case = Case::new();
+    let src = capture(&mut case, "gapped")?;
+    let cov = json!({"length":8,"observed":6,"missing":2,"conflicting":0,"omitted":0,"omitted_observations":0});
+    let gdir = add_tcp_direction(
+        &mut case,
+        "scope-a",
+        1,
+        0,
+        &cov,
+        TcpRunState::Complete,
+        EvidenceStatus::Observed,
+    )?;
+    let f1 = add_tcp_run_to_direction(
+        &mut case,
+        &src,
+        1,
+        gdir,
+        0,
+        b"one",
+        TcpRunOpts::with_bounds(true, false),
+    )?;
+    let f2 = add_tcp_run_to_direction(
+        &mut case,
+        &src,
+        1,
+        gdir,
+        5,
+        b"two",
+        TcpRunOpts::with_bounds(false, true),
+    )?;
+    let out = run_framing(&mut case)?;
+    let rep = discovery_report_for(&out, &case, &[f1, f2])?;
+    let ins = field!(&rep, "input_runs");
+    for (idx, off, start, end) in [(0, 0, true, false), (1, 5, false, true)] {
+        let entry = item!(ins, idx);
+        assert_eq!(
+            (
+                field!(entry, "stream_offset"),
+                field!(entry, "start_known"),
+                field!(entry, "end_observed")
+            ),
+            (&json!(off), &json!(start), &json!(end))
+        );
+    }
+    assert_gapped_frames_match_runs(&case, &src, &[f1, f2])
 }
 
 fn assert_gapped_frames_match_runs(case: &Case, src: &str, runs: &[u64]) -> TestResult {
@@ -779,80 +794,14 @@ fn assert_gapped_frames_match_runs(case: &Case, src: &str, runs: &[u64]) -> Test
 }
 
 #[test]
-fn gapped_direction_runs_discovered_independently() -> TestResult {
-    let mut case = Case::new();
-    let src = capture(&mut case, "gapped")?;
-    let cov = json!({"length":8,"observed":6,"missing":2,"conflicting":0,"omitted":0,"omitted_observations":0});
-    let gdir = add_tcp_direction(
-        &mut case,
-        "scope-a",
-        1,
-        0,
-        &cov,
-        TcpRunState::Complete,
-        EvidenceStatus::Observed,
-    )?;
-    let f1 = add_tcp_run_to_direction(
-        &mut case,
-        &src,
-        1,
-        gdir,
-        0,
-        b"one",
-        TcpRunOpts {
-            start_known: true,
-            end_observed: false,
-            generation_ambiguous: false,
-            edge_status: EvidenceStatus::Observed,
-        },
-    )?;
-    let f2 = add_tcp_run_to_direction(
-        &mut case,
-        &src,
-        1,
-        gdir,
-        5,
-        b"two",
-        TcpRunOpts {
-            start_known: false,
-            end_observed: true,
-            generation_ambiguous: false,
-            edge_status: EvidenceStatus::Observed,
-        },
-    )?;
-    let pol = framing_policy(&case)?;
-    let out = execute(&mut case, &framing_plan(), &pol)?;
-    let rep = discovery_report_for(&out, &case, &[f1, f2])?;
-    let ins = field!(&rep, "input_runs");
-    assert_eq!(
-        (
-            field!(item!(ins, 0), "stream_offset"),
-            field!(item!(ins, 0), "start_known"),
-            field!(item!(ins, 0), "end_observed")
-        ),
-        (&json!(0), &json!(true), &json!(false))
-    );
-    assert_eq!(
-        (
-            field!(item!(ins, 1), "stream_offset"),
-            field!(item!(ins, 1), "start_known"),
-            field!(item!(ins, 1), "end_observed")
-        ),
-        (&json!(5), &json!(false), &json!(true))
-    );
-    assert_gapped_frames_match_runs(&case, &src, &[f1, f2])
-}
-
-#[test]
 fn case_scan_work_charging_and_edge_heavy_exhaustion() -> TestResult {
-    // Omitted runs charge scan work and report 2 input omissions
     let mut scan_case = Case::new();
     let s = capture(&mut scan_case, "unresolved-scan")?;
     add_unresolved_tcp_runs(&mut scan_case, &s)?;
     let mut base_case = scan_case.try_clone()?;
-    let (sp, bp) = (framing_policy(&scan_case)?, framing_policy(&base_case)?);
-    let scan = execute(&mut scan_case, &framing_plan(), &sp)?;
-    let base = execute(&mut base_case, &RecoveryPlan::default(), &bp)?;
+    let scan = run_framing(&mut scan_case)?;
+    let base_pol = framing_policy(&base_case)?;
+    let base = execute(&mut base_case, &RecoveryPlan::default(), &base_pol)?;
     assert!(
         !scan.complete && scan.resources.work_charged_bytes > base.resources.work_charged_bytes
     );
@@ -869,7 +818,6 @@ fn case_scan_work_charging_and_edge_heavy_exhaustion() -> TestResult {
         2
     );
 
-    // Detail bytes & irrelevant edges charge scan work
     let work_for_padding = |len: usize| -> TestResult<usize> {
         let mut c = Case::new();
         let src = capture(&mut c, "detail-work")?;
@@ -880,24 +828,18 @@ fn case_scan_work_charging_and_edge_heavy_exhaustion() -> TestResult {
             Vec::new(),
             json!({"padding":"x".repeat(len)}),
         )?;
-        let p = framing_policy(&c)?;
-        Ok(execute(&mut c, &framing_plan(), &p)?
-            .resources
-            .work_charged_bytes)
+        Ok(run_framing(&mut c)?.resources.work_charged_bytes)
     };
     assert!(work_for_padding(2_048)? > work_for_padding(8)?);
 
     let (mut c0, r0) = framing_case_with_irrelevant_edges(0)?;
-    let p0 = framing_policy(&c0)?;
-    let o0 = execute(&mut c0, &framing_plan(), &p0)?;
+    let o0 = run_framing(&mut c0)?;
     let rep0 = discovery_report_for(&o0, &c0, &[r0])?;
     let (mut c128, r128) = framing_case_with_irrelevant_edges(128)?;
-    let p128 = framing_policy(&c128)?;
-    let o128 = execute(&mut c128, &framing_plan(), &p128)?;
+    let o128 = run_framing(&mut c128)?;
     assert_eq!(rep0, discovery_report_for(&o128, &c128, &[r128])?);
     assert!(o128.resources.work_charged_bytes > o0.resources.work_charged_bytes);
 
-    // Edge-heavy case scan exhaustion retains no report
     let work_limit = o0.resources.work_charged_bytes / 2;
     let edge_work = IRRELEVANT_EDGE_RELATION.len() + MAX_REASON_BYTES + 3 * size_of::<u64>();
     let (mut bounded, _) = framing_case_with_irrelevant_edges(work_limit / edge_work + 1)?;
@@ -919,15 +861,17 @@ fn case_scan_work_charging_and_edge_heavy_exhaustion() -> TestResult {
     );
     assert!(bout.omissions.iter().any(|o| matches!(
         o,
-        RecoveryOmission::ResourceExhausted { task: RecoveryTask::FramingDiscovery, resource: RecoveryResource::WorkBytes, limit, used: 0, requested, .. }
-            if *limit == work_limit && *requested > work_limit
+        RecoveryOmission::ResourceExhausted {
+            task: RecoveryTask::FramingDiscovery,
+            resource: RecoveryResource::WorkBytes,
+            limit, used: 0, requested, ..
+        } if *limit == work_limit && *requested > work_limit
     )));
     Ok(())
 }
 
 #[test]
 fn report_quota_exhaustion_rolls_back_and_omits_only_report_details() -> TestResult {
-    // Node quota and edge quota roll back atomically
     for fill_nodes in [true, false] {
         let mut case = Case::new();
         let src = capture(&mut case, "quota")?;
@@ -949,21 +893,21 @@ fn report_quota_exhaustion_rolls_back_and_omits_only_report_details() -> TestRes
         );
         assert!(matches!(
             discovery_candidate(&out, &[run])?.state(),
-            RecoveryCandidateState::Finished { result: RecoveryResult::ResourceExhausted { resource, limit, used, requested: 1 }, .. }
-                if *resource == expected_res && *limit == expected_lim && *used == expected_lim
+            RecoveryCandidateState::Finished {
+                result: RecoveryResult::ResourceExhausted { resource, limit, used, requested: 1 }, ..
+            } if *resource == expected_res && *limit == expected_lim && *used == expected_lim
         ));
         assert!(out.omissions.iter().any(|o| matches!(
             o,
-            RecoveryOmission::ResourceExhausted { task: RecoveryTask::FramingDiscovery, resource, limit, used, requested: 1, .. }
-                if *resource == expected_res && *limit == expected_lim && *used == expected_lim
+            RecoveryOmission::ResourceExhausted {
+                task: RecoveryTask::FramingDiscovery,
+                resource, limit, used, requested: 1, ..
+            } if *resource == expected_res && *limit == expected_lim && *used == expected_lim
         )));
-        assert!(super::discovery_input_coverage_complete(&out.omissions));
-        assert!(super::search_exhaustive_within_plan(&out.omissions));
-        assert!(!super::report_details_complete(&out.omissions));
+        assert_only_report_details_omitted(&out.omissions);
         assert!(case.collection_complete() && !out.complete);
     }
 
-    // Blob byte quota exhaustion rolls back report & blob together
     let run_bytes = b"one|two|";
     let mut case = Case::with_blob_limit(run_bytes.len())?;
     let src = capture(&mut case, "blob-quota")?;
@@ -974,8 +918,11 @@ fn report_quota_exhaustion_rolls_back_and_omits_only_report_details() -> TestRes
     let out = execute(&mut case, &framing_plan(), &pol)?;
     assert!(matches!(
         discovery_candidate(&out, &[run])?.state(),
-        RecoveryCandidateState::Finished { result: RecoveryResult::ResourceExhausted { resource: RecoveryResource::EvidenceBlobBytes, limit, used, requested }, .. }
-            if *limit == run_bytes.len() && *used == run_bytes.len() && *requested > run_bytes.len()
+        RecoveryCandidateState::Finished {
+            result: RecoveryResult::ResourceExhausted {
+                resource: RecoveryResource::EvidenceBlobBytes, limit, used, requested
+            }, ..
+        } if *limit == run_bytes.len() && *used == run_bytes.len() && *requested > run_bytes.len()
     ));
     assert!(
         case.nodes()
@@ -983,25 +930,18 @@ fn report_quota_exhaustion_rolls_back_and_omits_only_report_details() -> TestRes
             .all(|n| n.kind != "recovery_framing_discovery_report")
     );
     assert_eq!(case.blobs().len(), before_blobs);
-    assert!(
-        super::discovery_input_coverage_complete(&out.omissions)
-            && super::search_exhaustive_within_plan(&out.omissions)
-            && !super::report_details_complete(&out.omissions)
-    );
+    assert_only_report_details_omitted(&out.omissions);
     Ok(())
 }
 
 #[test]
 fn framing_discovery_excludes_ambiguous_and_preview_limited_runs() -> TestResult {
-    // Sequence & generation ambiguity excluded
     let mut case = Case::new();
     let src = capture(&mut case, "ambig")?;
     let seq_r = add_tcp_run_state(
         &mut case,
         &src,
         1,
-        0,
-        0,
         b"sequence|",
         TcpRunState::SequenceAmbiguous,
     )?;
@@ -1009,43 +949,42 @@ fn framing_discovery_excludes_ambiguous_and_preview_limited_runs() -> TestResult
         &mut case,
         &src,
         2,
-        0,
-        0,
         b"generation|",
         TcpRunState::GenerationAmbiguous,
     )?;
-    let pol = framing_policy(&case)?;
-    let out = execute(&mut case, &framing_plan(), &pol)?;
+    let out = run_framing(&mut case)?;
     assert!(out.candidates.iter().all(|c| {
         !(c.task() == &RecoveryTask::FramingDiscovery
             || matches!(c.task(), RecoveryTask::MaterializeFraming(_)))
-            || c.inputs()
+            || candidate_origins(c)
                 .iter()
-                .flat_map(RecoveryInput::origin_node_ids)
-                .all(|o| *o != seq_r && *o != gen_r)
+                .all(|&o| o != seq_r && o != gen_r)
     }));
-    assert!(out.omissions.iter().any(|o| matches!(
-        o,
-        RecoveryOmission::FramingDiscoveryInputs { source_id: Some(s), omitted_runs: 2, reason_counts }
-            if s == &src && reason_counts.get("invalid_context") == Some(&1) && reason_counts.get("generation_ambiguous") == Some(&1)
-    )));
+    assert_input_omission(
+        &out.omissions,
+        Some(&src),
+        2,
+        &[("invalid_context", 1), ("generation_ambiguous", 1)],
+    );
 
-    // Boundary preview omission keeps search result
     let mut case = Case::new();
     let src = capture(&mut case, "partial")?;
     let run = add_tcp_run(&mut case, &src, "scope-a", 1, 0, 0, &vec![b'x'; 8_192])?;
-    let pol = framing_policy(&case)?;
-    let out = execute(&mut case, &framing_plan(), &pol)?;
+    let out = run_framing(&mut case)?;
     assert!(!out.complete);
     assert!(out.omissions.iter().any(|o| matches!(
         o,
-        RecoveryOmission::FramingDiscoveryAnalysis { source_id: s, search_exhaustive_within_plan: true, report_details_complete: false, detail_incomplete_runs: 1, .. } if s == &src
+        RecoveryOmission::FramingDiscoveryAnalysis {
+            source_id, search_exhaustive_within_plan: true,
+            report_details_complete: false, detail_incomplete_runs: 1, ..
+        } if source_id == &src
     )));
-    let bs = field!(&discovery_report_for(&out, &case, &[run])?, "bootstrap").clone();
+    let rep = discovery_report_for(&out, &case, &[run])?;
+    let bs = field!(&rep, "bootstrap");
     assert_eq!(
         (
-            field!(&bs, "search_exhaustive_within_plan"),
-            field!(&bs, "report_details_complete")
+            field!(bs, "search_exhaustive_within_plan"),
+            field!(bs, "report_details_complete")
         ),
         (&json!(true), &json!(false))
     );
@@ -1054,14 +993,12 @@ fn framing_discovery_excludes_ambiguous_and_preview_limited_runs() -> TestResult
 
 #[test]
 fn framing_discovery_deterministic_ordering_unresolved_and_conflicting_episodes() -> TestResult {
-    // Deterministic order + unresolved inputs
     let mut case = Case::new();
     let src = capture(&mut case, "ordered")?;
     let later = add_tcp_run(&mut case, &src, "scope-a", 30, 0, 0, b"late|run|")?;
     let earlier = add_tcp_run(&mut case, &src, "scope-a", 10, 0, 0, b"early|run|")?;
     add_unresolved_tcp_runs(&mut case, &src)?;
-    let pol = framing_policy(&case)?;
-    let out = execute(&mut case, &framing_plan(), &pol)?;
+    let out = run_framing(&mut case)?;
     let rep = discovery_report_for(&out, &case, &[earlier, later])?;
     assert_eq!(
         (
@@ -1070,8 +1007,8 @@ fn framing_discovery_deterministic_ordering_unresolved_and_conflicting_episodes(
         ),
         (Some(&json!(earlier)), Some(&json!(later)))
     );
-    assert!(out.omissions.iter().any(|o| matches!(o, RecoveryOmission::FramingDiscoveryInputs { source_id: Some(s), omitted_runs: 1, reason_counts } if s == &src && reason_counts.get("missing_context") == Some(&1))));
-    assert!(out.omissions.iter().any(|o| matches!(o, RecoveryOmission::FramingDiscoveryInputs { source_id: None, omitted_runs: 1, reason_counts } if reason_counts.get("mixed_source") == Some(&1))));
+    assert_input_omission(&out.omissions, Some(&src), 1, &[("missing_context", 1)]);
+    assert_input_omission(&out.omissions, None, 1, &[("mixed_source", 1)]);
     assert_eq!(
         out.omissions
             .iter()
@@ -1080,7 +1017,6 @@ fn framing_discovery_deterministic_ordering_unresolved_and_conflicting_episodes(
         2
     );
 
-    // Multiple episode parents ambiguous
     let mut case = Case::new();
     let src = capture(&mut case, "ambig-ep")?;
     let run = add_tcp_run(&mut case, &src, "scope-a", 10, 0, 0, b"one|two|")?;
@@ -1103,9 +1039,8 @@ fn framing_discovery_deterministic_ordering_unresolved_and_conflicting_episodes(
         EvidenceStatus::Observed,
         "Conflicting episode",
     )?;
-    let pol = framing_policy(&case)?;
-    let out = execute(&mut case, &framing_plan(), &pol)?;
-    assert!(out.omissions.iter().any(|o| matches!(o, RecoveryOmission::FramingDiscoveryInputs { source_id: Some(s), omitted_runs: 1, reason_counts } if s == &src && reason_counts.get("ambiguous_context") == Some(&1))));
+    let out = run_framing(&mut case)?;
+    assert_input_omission(&out.omissions, Some(&src), 1, &[("ambiguous_context", 1)]);
     Ok(())
 }
 
@@ -1136,17 +1071,11 @@ fn framing_discovery_only_accepts_hypothesis_episode_to_observed_direction() -> 
             dir,
             0,
             b"run|",
-            TcpRunOpts {
-                start_known: true,
-                end_observed: true,
-                generation_ambiguous: false,
-                edge_status: dir_st,
-            },
+            TcpRunOpts::with_edge(dir_st),
         )?);
     }
     let accepted = *runs.first().ok_or("runs")?;
-    let pol = framing_policy(&case)?;
-    let out = execute(&mut case, &framing_plan(), &pol)?;
+    let out = run_framing(&mut case)?;
     let origins: Vec<u64> = out
         .candidates
         .iter()
@@ -1154,80 +1083,73 @@ fn framing_discovery_only_accepts_hypothesis_episode_to_observed_direction() -> 
             c.task() == &RecoveryTask::FramingDiscovery
                 || matches!(c.task(), RecoveryTask::MaterializeFraming(_))
         })
-        .flat_map(|c| {
-            c.inputs()
-                .iter()
-                .flat_map(RecoveryInput::origin_node_ids)
-                .copied()
-        })
+        .flat_map(candidate_origins)
         .collect();
-    assert!(origins.contains(&accepted) && origins.iter().all(|o| *o == accepted));
-    assert!(out.omissions.iter().any(|o| matches!(o, RecoveryOmission::FramingDiscoveryInputs { source_id: Some(s), omitted_runs: 3, reason_counts } if s == &src && reason_counts.get("invalid_context") == Some(&3))));
+    assert!(origins.contains(&accepted) && origins.iter().all(|&o| o == accepted));
+    assert_input_omission(&out.omissions, Some(&src), 3, &[("invalid_context", 3)]);
     Ok(())
 }
 
 #[test]
 fn compact_and_minimal_framing_receipts_preserve_cohort_and_omission_counts() -> TestResult {
-    let (full, bs) = bounded_report_fixture()?;
+    let ctx = MessageContext {
+        source: "source-identity".to_owned(),
+        scope: "scope-a".to_owned(),
+        session: 1,
+        direction: Direction::FirstToSecond,
+    };
+    let bs = bootstrap_framing_with_limits(
+        &[ByteRunSample {
+            sample: 1,
+            context: Some(ctx),
+            bytes: b"one|two|",
+        }],
+        ProtocolLimits::default(),
+    )?;
+    let full = json!({
+        "version": 1, "case_scope": "current_case", "source_id": "source-identity",
+        "cohort": {"scope": "scope-a", "endpoint_pair": "endpoint-pair-a", "direction": "first_to_second"},
+        "protocol_limits": ProtocolLimits::default(),
+        "input_runs": [{"node_id":1,"details":"x".repeat(8_192)}],
+        "bootstrap": &bs, "work_bound_bytes": 33,
+    });
     let full_len = serde_json::to_vec(&full)?.len();
     let (compact_bytes, trunc) =
         super::framing_discovery::bounded_report_bytes(&full, Some(&bs), full_len - 1)?;
     let compact: Value = serde_json::from_slice(&compact_bytes)?;
     assert!(trunc && compact.get("cohort") == full.get("cohort"));
-    let summary = field!(&compact, "bootstrap_summary");
     assert_eq!(field!(&compact, "input_run_details_omitted"), 1);
-    assert_eq!(field!(summary, "hypotheses_omitted"), bs.hypotheses.len());
-    assert_eq!(
-        field!(summary, "boundary_details_omitted"),
-        bs.discovery.len() + bs.holdout.len()
-    );
-    assert_eq!(
-        field!(summary, "sample_ids_omitted"),
-        bs.discovery_samples.len() + bs.holdout_samples.len()
-    );
-    assert_eq!(field!(summary, "limitations_omitted"), bs.limitations.len());
-    assert_eq!(
-        field!(summary, "prefix_offset_limit"),
-        bs.prefix_offset_limit
-    );
+    let summary = field!(&compact, "bootstrap_summary");
+    let run_count = bs.discovery.len() + bs.holdout.len();
+    let sample_count = bs.discovery_samples.len() + bs.holdout_samples.len();
+    for (key, expected) in [
+        ("hypotheses_omitted", json!(bs.hypotheses.len())),
+        ("boundary_details_omitted", json!(run_count)),
+        ("sample_ids_omitted", json!(sample_count)),
+        ("limitations_omitted", json!(bs.limitations.len())),
+        ("prefix_offset_limit", json!(bs.prefix_offset_limit)),
+    ] {
+        assert_eq!(summary.get(key), Some(&expected), "compact.{key}");
+    }
 
     let max_min = compact_bytes.len() - 1;
     let (min_bytes, trunc) =
         super::framing_discovery::bounded_report_bytes(&full, Some(&bs), max_min)?;
     let minimal: Value = serde_json::from_slice(&min_bytes)?;
     assert!(trunc && min_bytes.len() <= max_min && minimal.get("cohort") == full.get("cohort"));
-    assert_eq!(
-        (
-            field!(&minimal, "protocol_limits_omitted"),
-            field!(&minimal, "bootstrap_details_omitted"),
-            field!(&minimal, "bootstrap_prefix_offset_limit_omitted"),
-            field!(&minimal, "input_run_details_omitted"),
-            field!(&minimal, "work_bound_bytes")
-        ),
-        (
-            &json!(true),
-            &json!(true),
-            &json!(true),
-            &json!(1),
-            &json!(33)
-        )
-    );
-    assert_eq!(
-        field!(&minimal, "bootstrap_hypotheses_omitted"),
-        bs.hypotheses.len()
-    );
-    assert_eq!(
-        field!(&minimal, "bootstrap_run_details_omitted"),
-        bs.discovery.len() + bs.holdout.len()
-    );
-    assert_eq!(
-        field!(&minimal, "bootstrap_sample_ids_omitted"),
-        bs.discovery_samples.len() + bs.holdout_samples.len()
-    );
-    assert_eq!(
-        field!(&minimal, "bootstrap_limitations_omitted"),
-        bs.limitations.len()
-    );
+    for (key, expected) in [
+        ("protocol_limits_omitted", json!(true)),
+        ("bootstrap_details_omitted", json!(true)),
+        ("bootstrap_prefix_offset_limit_omitted", json!(true)),
+        ("input_run_details_omitted", json!(1)),
+        ("work_bound_bytes", json!(33)),
+        ("bootstrap_hypotheses_omitted", json!(bs.hypotheses.len())),
+        ("bootstrap_run_details_omitted", json!(run_count)),
+        ("bootstrap_sample_ids_omitted", json!(sample_count)),
+        ("bootstrap_limitations_omitted", json!(bs.limitations.len())),
+    ] {
+        assert_eq!(minimal.get(key), Some(&expected), "minimal.{key}");
+    }
     Ok(())
 }
 
@@ -1277,9 +1199,9 @@ fn default_recovery_uses_typed_framing_survivors_when_report_details_are_compact
         .as_u64()
         .ok_or("input_node")?;
     assert!(input_runs.contains(&input_node));
-    assert!(case.edges().iter().any(|e| e.from == report_node.id
-        && e.to == receipt.id
-        && e.relation == "framing_rule_selected_from"));
+    assert!(case.edges().iter().any(|e| {
+        e.from == report_node.id && e.to == receipt.id && e.relation == "framing_rule_selected_from"
+    }));
     assert!(case.nodes().iter().any(|n| {
         n.kind == "custom_protocol_frame"
             && n.details.get("input_node") == Some(&json!(input_node))

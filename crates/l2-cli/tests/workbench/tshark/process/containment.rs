@@ -1,10 +1,9 @@
 use super::super::{
-    CapturePolicy, DiagnosticState, OutputControl, ProcessError, ProcessGate, ResourceLimit,
-    ScopeSession, StreamingMonitor, ThreadSpawner, WorkerSpawner, read_bootstrap_line,
-    resource_limit, run_streaming_inner, run_with_gate_and_spawner, spawn_with_output,
-    wait_for_streaming,
+    DiagnosticState, OutputControl, ProcessError, ProcessGate, ResourceLimit, ScopeSession,
+    StreamingMonitor, ThreadSpawner, WorkerSpawner, read_bootstrap_line, resource_limit,
+    run_streaming_inner, run_with_gate_and_spawner, spawn_with_output, wait_for_streaming,
 };
-use super::{ObjectExportBudget, empty_object_root, policy};
+use super::{ObjectExportBudget, capture_policy, env_path, policy, sh_args, temp_objects};
 use l2_workbench::{
     job::{CgroupMemoryEvents, Job},
     tshark::{ScopeReceipt, ScopeUsage},
@@ -20,37 +19,6 @@ use std::{
     time::{Duration, Instant},
 };
 
-struct RejectGate {
-    verifications: usize,
-    stops: usize,
-}
-
-struct PendingGate;
-
-impl ProcessGate for PendingGate {
-    fn verify(&mut self, _child: u32) -> io::Result<bool> {
-        Ok(false)
-    }
-
-    fn stop(&mut self, _deadline: Instant) -> io::Result<()> {
-        Err(io::Error::other("unverified scope was stopped"))
-    }
-
-    fn verify_member(&self, _process: &fs::File) -> io::Result<()> {
-        Err(io::Error::other("unverified scope was queried"))
-    }
-
-    fn request_freeze(&mut self) -> io::Result<()> {
-        Err(io::Error::other("unverified freeze"))
-    }
-    fn poll_frozen(&mut self) -> io::Result<bool> {
-        Err(io::Error::other("unverified freeze"))
-    }
-    fn verify_only_members(&mut self, _outer_pid: u32) -> io::Result<()> {
-        Err(io::Error::other("unverified freeze"))
-    }
-}
-
 struct FailingSpawner;
 
 impl WorkerSpawner for FailingSpawner {
@@ -60,6 +28,14 @@ impl WorkerSpawner for FailingSpawner {
     {
         Err(io::Error::new(io::ErrorKind::WouldBlock, "worker failed"))
     }
+}
+
+#[derive(Clone, Copy, Default, Eq, PartialEq)]
+enum VerifyMode {
+    #[default]
+    Accept,
+    Reject,
+    Pending,
 }
 
 #[derive(Clone, Copy, Default, Eq, PartialEq)]
@@ -83,7 +59,9 @@ enum FreezeState {
 }
 
 #[derive(Default)]
-struct AcceptGate {
+struct TestGate {
+    verify_mode: VerifyMode,
+    verifications: usize,
     child: Option<u32>,
     stops: usize,
     fault: GateFault,
@@ -94,14 +72,30 @@ struct AcceptGate {
     cancel_on_freeze: Option<Job>,
 }
 
-impl ProcessGate for AcceptGate {
+impl ProcessGate for TestGate {
     fn verify(&mut self, child: u32) -> io::Result<bool> {
-        self.child = Some(child);
-        Ok(true)
+        self.verifications += 1;
+        match self.verify_mode {
+            VerifyMode::Accept => {
+                self.child = Some(child);
+                Ok(true)
+            }
+            VerifyMode::Pending => Ok(false),
+            VerifyMode::Reject => Err(io::Error::new(
+                io::ErrorKind::PermissionDenied,
+                "wrong scope",
+            )),
+        }
     }
 
     fn stop(&mut self, _deadline: Instant) -> io::Result<()> {
+        if self.verify_mode == VerifyMode::Pending {
+            return Err(io::Error::other("unverified scope was stopped"));
+        }
         self.stops += 1;
+        if self.verify_mode == VerifyMode::Reject {
+            return Ok(());
+        }
         if let Some(job) = &self.cancel_on_stop {
             job.request_cancel();
         }
@@ -116,23 +110,29 @@ impl ProcessGate for AcceptGate {
         }
     }
 
-    fn verify_member(&self, _process: &std::fs::File) -> io::Result<()> {
-        if self.fault == GateFault::Member {
-            Err(io::Error::new(
+    fn verify_member(&self, _process: &fs::File) -> io::Result<()> {
+        match self.verify_mode {
+            VerifyMode::Pending => Err(io::Error::other("unverified scope was queried")),
+            VerifyMode::Accept if self.fault == GateFault::Member => Err(io::Error::new(
                 io::ErrorKind::PermissionDenied,
                 "wrong member",
-            ))
-        } else {
-            Ok(())
+            )),
+            VerifyMode::Reject | VerifyMode::Accept => Ok(()),
         }
     }
 
     fn request_freeze(&mut self) -> io::Result<()> {
+        if self.verify_mode != VerifyMode::Accept {
+            return Err(io::Error::other("unverified freeze"));
+        }
         self.freeze = FreezeState::Requested;
         Ok(())
     }
 
     fn poll_frozen(&mut self) -> io::Result<bool> {
+        if self.verify_mode != VerifyMode::Accept {
+            return Err(io::Error::other("unverified freeze"));
+        }
         if let Some(job) = &self.cancel_on_freeze {
             job.request_cancel();
         }
@@ -144,6 +144,9 @@ impl ProcessGate for AcceptGate {
     }
 
     fn verify_only_members(&mut self, outer_pid: u32) -> io::Result<()> {
+        if self.verify_mode != VerifyMode::Accept {
+            return Err(io::Error::other("unverified freeze"));
+        }
         if self.freeze != FreezeState::Frozen
             || self.child != Some(outer_pid)
             || self.fault == GateFault::OtherMember
@@ -155,58 +158,64 @@ impl ProcessGate for AcceptGate {
     }
 }
 
-impl ProcessGate for RejectGate {
-    fn verify(&mut self, _child: u32) -> io::Result<bool> {
-        self.verifications += 1;
-        Err(io::Error::new(
-            io::ErrorKind::PermissionDenied,
-            "wrong scope",
-        ))
-    }
+fn run_gated(
+    script: &str,
+    environment: &[(OsString, OsString)],
+    timeout: Duration,
+    job: Option<&Job>,
+    spawner: &mut impl WorkerSpawner,
+    gate: &mut TestGate,
+) -> Result<super::super::Output, ProcessError> {
+    run_with_gate_and_spawner(
+        Path::new("/bin/sh"),
+        &sh_args(script),
+        environment,
+        capture_policy(timeout, job),
+        spawner,
+        gate,
+    )
+}
 
-    fn stop(&mut self, _deadline: Instant) -> io::Result<()> {
-        self.stops += 1;
-        Ok(())
-    }
+fn run_streaming_gated(
+    script: &str,
+    environment: &[(OsString, OsString)],
+    root: &Path,
+    gate: &mut TestGate,
+    storage: Option<&mut Option<crate::workbench::tshark::output_storage::OutputStorage>>,
+) -> Result<super::super::StreamOutput, ProcessError> {
+    run_streaming_inner(
+        Path::new("/bin/sh"),
+        &sh_args(script),
+        environment,
+        policy(
+            Instant::now() + Duration::from_secs(2),
+            root,
+            0,
+            ObjectExportBudget::default(),
+        ),
+        &mut ThreadSpawner,
+        Some(gate),
+        storage,
+    )
+}
 
-    fn verify_member(&self, _process: &std::fs::File) -> io::Result<()> {
-        Ok(())
-    }
-
-    fn request_freeze(&mut self) -> io::Result<()> {
-        Err(io::Error::other("unverified freeze"))
-    }
-    fn poll_frozen(&mut self) -> io::Result<bool> {
-        Err(io::Error::other("unverified freeze"))
-    }
-    fn verify_only_members(&mut self, _outer_pid: u32) -> io::Result<()> {
-        Err(io::Error::other("unverified freeze"))
-    }
+fn assert_proc_gone(pid: u32) {
+    assert!(!Path::new(&format!("/proc/{pid}")).exists());
 }
 
 #[test]
 fn scope_gate_rejection() -> Result<(), Box<dyn Error>> {
     let directory = tempfile::tempdir()?;
     let marker = directory.path().join("released");
-    let arguments = [
-        OsString::from("-c"),
-        OsString::from("IFS= read -r token || exit 0; : > \"$MARKER\""),
-    ];
-    let environment = [(OsString::from("MARKER"), marker.as_os_str().to_owned())];
-    let mut gate = RejectGate {
-        verifications: 0,
-        stops: 0,
+    let mut gate = TestGate {
+        verify_mode: VerifyMode::Reject,
+        ..TestGate::default()
     };
-    let result = run_with_gate_and_spawner(
-        Path::new("/bin/sh"),
-        &arguments,
-        &environment,
-        CapturePolicy {
-            timeout: Duration::from_secs(2),
-            stdout_maximum: 1024,
-            stderr_maximum: 1024,
-            job: None,
-        },
+    let result = run_gated(
+        "IFS= read -r token || exit 0; : > \"$MARKER\"",
+        &[env_path("MARKER", &marker)],
+        Duration::from_secs(2),
+        None,
         &mut ThreadSpawner,
         &mut gate,
     );
@@ -221,24 +230,18 @@ fn scope_gate_rejection() -> Result<(), Box<dyn Error>> {
 fn scope_verification_deadline() -> Result<(), Box<dyn Error>> {
     let directory = tempfile::tempdir()?;
     let marker = directory.path().join("released");
-    let arguments = [
-        OsString::from("-c"),
-        OsString::from("IFS= read -r token && : > \"$MARKER\""),
-    ];
-    let environment = [(OsString::from("MARKER"), marker.as_os_str().to_owned())];
+    let mut gate = TestGate {
+        verify_mode: VerifyMode::Pending,
+        ..TestGate::default()
+    };
     let started = Instant::now();
-    let result = run_with_gate_and_spawner(
-        Path::new("/bin/sh"),
-        &arguments,
-        &environment,
-        CapturePolicy {
-            timeout: Duration::from_millis(50),
-            stdout_maximum: 1024,
-            stderr_maximum: 1024,
-            job: None,
-        },
+    let result = run_gated(
+        "IFS= read -r token && : > \"$MARKER\"",
+        &[env_path("MARKER", &marker)],
+        Duration::from_millis(50),
+        None,
         &mut ThreadSpawner,
-        &mut PendingGate,
+        &mut gate,
     );
     assert!(matches!(result, Err(ProcessError::TimedOut)));
     assert!(started.elapsed() < Duration::from_secs(2));
@@ -250,22 +253,12 @@ fn scope_verification_deadline() -> Result<(), Box<dyn Error>> {
 fn scope_cleanup_order() -> Result<(), Box<dyn Error>> {
     let directory = tempfile::tempdir()?;
     let marker = directory.path().join("released");
-    let arguments = [
-        OsString::from("-c"),
-        OsString::from("IFS= read -r token && printf %s \"$token\" > \"$MARKER\""),
-    ];
-    let environment = [(OsString::from("MARKER"), marker.as_os_str().to_owned())];
-    let mut gate = AcceptGate::default();
-    let output = run_with_gate_and_spawner(
-        Path::new("/bin/sh"),
-        &arguments,
-        &environment,
-        CapturePolicy {
-            timeout: Duration::from_secs(2),
-            stdout_maximum: 1024,
-            stderr_maximum: 1024,
-            job: None,
-        },
+    let mut gate = TestGate::default();
+    let output = run_gated(
+        "IFS= read -r token && printf %s \"$token\" > \"$MARKER\"",
+        &[env_path("MARKER", &marker)],
+        Duration::from_secs(2),
+        None,
         &mut ThreadSpawner,
         &mut gate,
     )?;
@@ -278,21 +271,15 @@ fn scope_cleanup_order() -> Result<(), Box<dyn Error>> {
 
 #[test]
 fn scope_cleanup_deadline() {
-    let arguments = [OsString::from("-c"), OsString::from("IFS= read -r token")];
-    let mut gate = AcceptGate {
+    let mut gate = TestGate {
         stop_delay: Duration::from_millis(350),
-        ..AcceptGate::default()
+        ..TestGate::default()
     };
-    let result = run_with_gate_and_spawner(
-        Path::new("/bin/sh"),
-        &arguments,
+    let result = run_gated(
+        "IFS= read -r token",
         &[],
-        CapturePolicy {
-            timeout: Duration::from_millis(200),
-            stdout_maximum: 1024,
-            stderr_maximum: 1024,
-            job: None,
-        },
+        Duration::from_millis(200),
+        None,
         &mut ThreadSpawner,
         &mut gate,
     );
@@ -302,22 +289,16 @@ fn scope_cleanup_deadline() {
 
 #[test]
 fn scope_cleanup_cancellation() {
-    let arguments = [OsString::from("-c"), OsString::from("IFS= read -r token")];
     let job = Job::new("scope cleanup cancellation");
-    let mut gate = AcceptGate {
+    let mut gate = TestGate {
         cancel_on_stop: Some(job.clone()),
-        ..AcceptGate::default()
+        ..TestGate::default()
     };
-    let result = run_with_gate_and_spawner(
-        Path::new("/bin/sh"),
-        &arguments,
+    let result = run_gated(
+        "IFS= read -r token",
         &[],
-        CapturePolicy {
-            timeout: Duration::from_secs(2),
-            stdout_maximum: 1024,
-            stderr_maximum: 1024,
-            job: Some(&job),
-        },
+        Duration::from_secs(2),
+        Some(&job),
         &mut ThreadSpawner,
         &mut gate,
     );
@@ -327,9 +308,7 @@ fn scope_cleanup_cancellation() {
 
 #[test]
 fn object_scan_cancellation() -> Result<(), Box<dyn Error>> {
-    let directory = tempfile::tempdir()?;
-    let root = directory.path().join("objects");
-    empty_object_root(&root)?;
+    let (_directory, root) = temp_objects()?;
     fs::write(root.join("first"), b"one")?;
     fs::write(root.join("second"), b"two")?;
     let job = Job::new("object scan cancellation");
@@ -337,108 +316,77 @@ fn object_scan_cancellation() -> Result<(), Box<dyn Error>> {
     super::NEXT_SCANNED_ENTRY.with(|hook| {
         *hook.borrow_mut() = Some(Box::new(move || cancellation.request_cancel()));
     });
-    let mut policy = policy(
+    let mut scan_policy = policy(
         Instant::now() + Duration::from_secs(2),
         &root,
         0,
         ObjectExportBudget::default(),
     );
-    policy.job = Some(&job);
-    let diagnostics = Arc::new(Mutex::new(DiagnosticState::default()));
-    let mut monitor = StreamingMonitor::new(policy, diagnostics);
-    let result = monitor.scan_objects(policy);
-    assert!(matches!(result, Err(ProcessError::Cancelled)));
+    scan_policy.job = Some(&job);
+    let mut monitor = StreamingMonitor::new(
+        scan_policy,
+        Arc::new(Mutex::new(DiagnosticState::default())),
+    );
+    assert!(matches!(
+        monitor.scan_objects(scan_policy),
+        Err(ProcessError::Cancelled)
+    ));
     assert!(!monitor.usage.temporary_scan_complete);
     Ok(())
 }
 
 #[test]
 fn cleanup_error_timeout() -> Result<(), Box<dyn Error>> {
-    let arguments = [
-        OsString::from("-c"),
-        OsString::from("IFS= read -r token && exec sleep 30"),
-    ];
-    let mut gate = AcceptGate {
+    let mut gate = TestGate {
         fault: GateFault::Stop,
-        ..AcceptGate::default()
+        ..TestGate::default()
     };
-    let result = run_with_gate_and_spawner(
-        Path::new("/bin/sh"),
-        &arguments,
+    let result = run_gated(
+        "IFS= read -r token && exec sleep 30",
         &[],
-        CapturePolicy {
-            timeout: Duration::from_millis(150),
-            stdout_maximum: 1024,
-            stderr_maximum: 1024,
-            job: None,
-        },
+        Duration::from_millis(150),
+        None,
         &mut ThreadSpawner,
         &mut gate,
     );
     assert!(matches!(
         result,
-        Err(ProcessError::ScopeCleanup {
-            primary: Some(primary), source
-        }) if matches!(*primary, ProcessError::TimedOut) && source.to_string() == "scope kill failed"
+        Err(ProcessError::ScopeCleanup { primary: Some(primary), source })
+            if matches!(*primary, ProcessError::TimedOut) && source.to_string() == "scope kill failed"
     ));
     assert_eq!(gate.stops, 1);
     assert_eq!(gate.waitable_on_stop, Some(true));
-    assert!(!Path::new(&format!("/proc/{}", gate.child.ok_or("missing child")?)).exists());
+    assert_proc_gone(gate.child.ok_or("missing child")?);
     Ok(())
 }
 
 #[test]
 fn worker_start_cleanup() -> Result<(), Box<dyn Error>> {
-    let arguments = [
-        OsString::from("-c"),
-        OsString::from("IFS= read -r token && exec sleep 30"),
-    ];
-    let mut gate = AcceptGate::default();
-    let result = run_with_gate_and_spawner(
-        Path::new("/bin/sh"),
-        &arguments,
+    let mut gate = TestGate::default();
+    let result = run_gated(
+        "IFS= read -r token && exec sleep 30",
         &[],
-        CapturePolicy {
-            timeout: Duration::from_secs(2),
-            stdout_maximum: 1024,
-            stderr_maximum: 1024,
-            job: None,
-        },
+        Duration::from_secs(2),
+        None,
         &mut FailingSpawner,
         &mut gate,
     );
     assert!(matches!(result, Err(ProcessError::WorkerSpawn { .. })));
     assert_eq!(gate.stops, 1);
     assert_eq!(gate.waitable_on_stop, Some(true));
-    assert!(!Path::new(&format!("/proc/{}", gate.child.ok_or("missing child")?)).exists());
+    assert_proc_gone(gate.child.ok_or("missing child")?);
     Ok(())
 }
 
 #[test]
 fn streaming_cleanup_retry() -> Result<(), Box<dyn Error>> {
-    let temporary = tempfile::tempdir()?;
-    let root = temporary.path().join("objects");
-    empty_object_root(&root)?;
-    let arguments = [OsString::from("-c"), OsString::from("IFS= read -r token")];
+    let (_temporary, root) = temp_objects()?;
     for (fault, retry_fails) in [(GateFault::StopOnce, false), (GateFault::Stop, true)] {
-        let mut gate = AcceptGate {
+        let mut gate = TestGate {
             fault,
-            ..AcceptGate::default()
+            ..TestGate::default()
         };
-        let result = run_streaming_inner(
-            Path::new("/bin/sh"),
-            &arguments,
-            &[],
-            policy(
-                Instant::now() + Duration::from_secs(2),
-                &root,
-                0,
-                ObjectExportBudget::default(),
-            ),
-            &mut ThreadSpawner,
-            Some(&mut gate),
-            None,
-        );
+        let result = run_streaming_gated("IFS= read -r token", &[], &root, &mut gate, None);
         assert_eq!(gate.stops, 2, "streaming cleanup must retry a failed stop");
         let Err(ProcessError::ScopeCleanup { primary, source }) = result else {
             return Err("failed cleanup did not produce a cleanup error".into());
@@ -453,38 +401,22 @@ fn streaming_cleanup_retry() -> Result<(), Box<dyn Error>> {
         } else {
             assert!(primary.is_none(), "successful retry must add no error");
         }
-        assert!(!Path::new(&format!("/proc/{}", gate.child.ok_or("missing child")?)).exists());
+        assert_proc_gone(gate.child.ok_or("missing child")?);
     }
     Ok(())
 }
 
 #[test]
 fn storage_gate_rejection() -> Result<(), Box<dyn Error>> {
-    let directory = tempfile::tempdir()?;
-    let root = directory.path().join("objects");
-    empty_object_root(&root)?;
+    let (directory, root) = temp_objects()?;
     let marker = directory.path().join("released");
-    let arguments = [
-        OsString::from("-c"),
-        OsString::from(
-            "IFS= read -r token || exit; printf '{\"child-pid\":4294967295,\"mnt-namespace\":1}\\nL2_EXPORT_READY\\n'; IFS= read -r token && : > \"$MARKER\"",
-        ),
-    ];
-    let environment = [(OsString::from("MARKER"), marker.as_os_str().to_owned())];
-    let mut gate = AcceptGate::default();
+    let mut gate = TestGate::default();
     let mut storage = None;
-    let result = run_streaming_inner(
-        Path::new("/bin/sh"),
-        &arguments,
-        &environment,
-        policy(
-            Instant::now() + Duration::from_secs(2),
-            &root,
-            0,
-            ObjectExportBudget::default(),
-        ),
-        &mut ThreadSpawner,
-        Some(&mut gate),
+    let result = run_streaming_gated(
+        "IFS= read -r token || exit; printf '{\"child-pid\":4294967295,\"mnt-namespace\":1}\\nL2_EXPORT_READY\\n'; IFS= read -r token && : > \"$MARKER\"",
+        &[env_path("MARKER", &marker)],
+        &root,
+        &mut gate,
         Some(&mut storage),
     );
     assert!(matches!(result, Err(ProcessError::Containment(_))));
@@ -499,18 +431,10 @@ fn storage_gate_rejection() -> Result<(), Box<dyn Error>> {
 fn scope_member_rejection() -> Result<(), Box<dyn Error>> {
     use std::os::unix::fs::MetadataExt;
 
-    let directory = tempfile::tempdir()?;
-    let root = directory.path().join("objects");
-    empty_object_root(&root)?;
+    let (directory, root) = temp_objects()?;
     let marker = directory.path().join("released");
-    let arguments = [
-        OsString::from("-c"),
-        OsString::from(
-            "IFS= read -r token || exit; printf '{\"child-pid\":%s,\"mnt-namespace\":%s}\\nL2_EXPORT_READY\\n' \"$BOOT_PID\" \"$BOOT_NS\"; IFS= read -r token && : > \"$MARKER\"",
-        ),
-    ];
-    let environment = [
-        (OsString::from("MARKER"), marker.as_os_str().to_owned()),
+    let env = [
+        env_path("MARKER", &marker),
         (
             OsString::from("BOOT_PID"),
             std::process::id().to_string().into(),
@@ -520,23 +444,16 @@ fn scope_member_rejection() -> Result<(), Box<dyn Error>> {
             fs::metadata("/proc/self/ns/mnt")?.ino().to_string().into(),
         ),
     ];
-    let mut gate = AcceptGate {
+    let mut gate = TestGate {
         fault: GateFault::Member,
-        ..AcceptGate::default()
+        ..TestGate::default()
     };
     let mut storage = None;
-    let result = run_streaming_inner(
-        Path::new("/bin/sh"),
-        &arguments,
-        &environment,
-        policy(
-            Instant::now() + Duration::from_secs(2),
-            &root,
-            0,
-            ObjectExportBudget::default(),
-        ),
-        &mut ThreadSpawner,
-        Some(&mut gate),
+    let result = run_streaming_gated(
+        "IFS= read -r token || exit; printf '{\"child-pid\":%s,\"mnt-namespace\":%s}\\nL2_EXPORT_READY\\n' \"$BOOT_PID\" \"$BOOT_NS\"; IFS= read -r token && : > \"$MARKER\"",
+        &env,
+        &root,
+        &mut gate,
         Some(&mut storage),
     );
     assert!(
@@ -550,24 +467,17 @@ fn scope_member_rejection() -> Result<(), Box<dyn Error>> {
 
 #[test]
 fn bootstrap_line_bounds() {
+    let deadline = Instant::now() + Duration::from_secs(1);
     let mut oversized = io::Cursor::new(vec![b'x'; 4096]);
-    let result = read_bootstrap_line(
-        &mut oversized,
-        Instant::now() + Duration::from_secs(1),
-        None,
-    );
-    assert!(
-        matches!(result, Err(ProcessError::Containment(error)) if error.kind() == io::ErrorKind::InvalidData)
-    );
+    assert!(matches!(
+        read_bootstrap_line(&mut oversized, deadline, None),
+        Err(ProcessError::Containment(error)) if error.kind() == io::ErrorKind::InvalidData
+    ));
     let mut incomplete = io::Cursor::new(b"ready".to_vec());
-    let result = read_bootstrap_line(
-        &mut incomplete,
-        Instant::now() + Duration::from_secs(1),
-        None,
-    );
-    assert!(
-        matches!(result, Err(ProcessError::Containment(error)) if error.kind() == io::ErrorKind::UnexpectedEof)
-    );
+    assert!(matches!(
+        read_bootstrap_line(&mut incomplete, deadline, None),
+        Err(ProcessError::Containment(error)) if error.kind() == io::ErrorKind::UnexpectedEof
+    ));
 }
 
 #[test]
@@ -596,6 +506,7 @@ fn completion_status_mismatch() {
 #[test]
 fn completion_invalid_frames() {
     let oversized = vec![b'x'; 4097];
+    let deadline = Instant::now() + Duration::from_secs(1);
     for bytes in [
         b"L2_EXPORT_DONE:256\n".as_slice(),
         b"L2_EXPORT_DONE:00\n".as_slice(),
@@ -605,7 +516,7 @@ fn completion_invalid_frames() {
     ] {
         let mut control = OutputControl::new(io::Cursor::new(bytes));
         assert!(matches!(
-            control.poll(Instant::now() + Duration::from_secs(1), None),
+            control.poll(deadline, None),
             Err(ProcessError::Containment(_))
         ));
     }
@@ -614,15 +525,13 @@ fn completion_invalid_frames() {
 #[test]
 fn completion_cleanup_status() -> Result<(), Box<dyn Error>> {
     for (status, reject_only) in [(0_u8, false), (7, false), (255, false), (0, true)] {
-        let temporary = tempfile::tempdir()?;
-        let root = temporary.path().join("objects");
-        empty_object_root(&root)?;
+        let (_temporary, root) = temp_objects()?;
         let script = format!(
             "printf '{{\"exit-code\":{status}}}\\nL2_EXPORT_DONE:{status}\\n'; exec 1>&- 2>&-; IFS= read -r"
         );
         let mut child = spawn_with_output(
             Path::new("/bin/sh"),
-            &[OsString::from("-c"), OsString::from(script)],
+            &sh_args(&script),
             &[],
             Stdio::piped(),
             Stdio::null(),
@@ -631,7 +540,7 @@ fn completion_cleanup_status() -> Result<(), Box<dyn Error>> {
         let stdout = child.stdout.take().ok_or("control pipe missing")?;
         let flags = rustix::fs::fcntl_getfl(&stdout)?;
         rustix::fs::fcntl_setfl(&stdout, flags | rustix::fs::OFlags::NONBLOCK)?;
-        let policy = policy(
+        let scan_policy = policy(
             Instant::now() + Duration::from_secs(2),
             &root,
             0,
@@ -641,16 +550,16 @@ fn completion_cleanup_status() -> Result<(), Box<dyn Error>> {
             complete: true,
             ..DiagnosticState::default()
         }));
-        let mut monitor = StreamingMonitor::new(policy, diagnostics);
+        let mut monitor = StreamingMonitor::new(scan_policy, diagnostics);
         let worker = std::thread::spawn(|| {});
-        let mut gate = AcceptGate {
+        let mut gate = TestGate {
             child: Some(child.id()),
             fault: if reject_only {
                 GateFault::OtherMember
             } else {
                 GateFault::None
             },
-            ..AcceptGate::default()
+            ..TestGate::default()
         };
         let result = {
             let mut scope = ScopeSession::new(Some(&mut gate));
@@ -659,7 +568,7 @@ fn completion_cleanup_status() -> Result<(), Box<dyn Error>> {
                 &mut child,
                 worker,
                 &mut monitor,
-                policy,
+                scan_policy,
                 &mut scope,
                 Some(OutputControl::new(stdout)),
             )
@@ -678,7 +587,7 @@ fn completion_cleanup_status() -> Result<(), Box<dyn Error>> {
             }
         );
         assert_eq!(gate.stops, 1);
-        assert!(!Path::new(&format!("/proc/{}", child.id())).exists());
+        assert_proc_gone(child.id());
     }
     Ok(())
 }
@@ -686,10 +595,10 @@ fn completion_cleanup_status() -> Result<(), Box<dyn Error>> {
 #[test]
 fn scope_freeze_budget() {
     let job = Job::new("freeze cancellation");
-    let mut gate = AcceptGate {
+    let mut gate = TestGate {
         fault: GateFault::PendingFreeze,
         cancel_on_freeze: Some(job.clone()),
-        ..AcceptGate::default()
+        ..TestGate::default()
     };
     let mut scope = ScopeSession::new(Some(&mut gate));
     scope.verified = true;
@@ -698,9 +607,9 @@ fn scope_freeze_budget() {
         Err(ProcessError::Cancelled)
     ));
 
-    let mut gate = AcceptGate {
+    let mut gate = TestGate {
         fault: GateFault::PendingFreeze,
-        ..AcceptGate::default()
+        ..TestGate::default()
     };
     let mut scope = ScopeSession::new(Some(&mut gate));
     scope.verified = true;
@@ -710,7 +619,7 @@ fn scope_freeze_budget() {
     ));
 }
 
-fn scope_receipt(usage: Option<ScopeUsage>) -> ScopeReceipt {
+const fn scope_receipt(usage: Option<ScopeUsage>) -> ScopeReceipt {
     ScopeReceipt {
         memory_max_bytes: 4096,
         memory_high_bytes: 2048,
@@ -724,53 +633,64 @@ fn scope_receipt(usage: Option<ScopeUsage>) -> ScopeReceipt {
     }
 }
 
+const fn scope_usage(
+    memory_events: Option<CgroupMemoryEvents>,
+    tasks_max_events: Option<u64>,
+    observed_after_stop: bool,
+) -> ScopeUsage {
+    ScopeUsage {
+        memory_peak_bytes: None,
+        tasks_peak: None,
+        memory_events,
+        tasks_max_events,
+        observed_after_stop,
+        observed_while_frozen: false,
+    }
+}
+
 #[test]
 fn scope_pressure_events() {
     assert!(resource_limit(&scope_receipt(None)).is_none());
-    let usage = ScopeUsage {
-        memory_peak_bytes: None,
-        tasks_peak: None,
-        memory_events: Some(CgroupMemoryEvents {
+    let usage = scope_usage(
+        Some(CgroupMemoryEvents {
             high: 1,
             max: 1,
             ..CgroupMemoryEvents::default()
         }),
-        tasks_max_events: None,
-        observed_after_stop: false,
-        observed_while_frozen: false,
-    };
+        None,
+        false,
+    );
     assert!(resource_limit(&scope_receipt(Some(usage))).is_none());
 }
 
 #[test]
 fn scope_limit_events() {
-    let mut usage = ScopeUsage {
-        memory_peak_bytes: None,
-        tasks_peak: None,
-        memory_events: Some(CgroupMemoryEvents {
-            oom: 1,
-            ..CgroupMemoryEvents::default()
-        }),
-        tasks_max_events: Some(0),
-        observed_after_stop: true,
-        observed_while_frozen: false,
-    };
-    assert_eq!(
-        resource_limit(&scope_receipt(Some(usage))),
-        Some(ResourceLimit::Memory)
-    );
-    usage.memory_events = Some(CgroupMemoryEvents {
-        oom_kill: 1,
-        ..CgroupMemoryEvents::default()
-    });
-    assert_eq!(
-        resource_limit(&scope_receipt(Some(usage))),
-        Some(ResourceLimit::Memory)
-    );
-    usage.memory_events = None;
-    usage.tasks_max_events = Some(1);
-    assert_eq!(
-        resource_limit(&scope_receipt(Some(usage))),
-        Some(ResourceLimit::Tasks)
-    );
+    let cases = [
+        (
+            scope_usage(
+                Some(CgroupMemoryEvents {
+                    oom: 1,
+                    ..CgroupMemoryEvents::default()
+                }),
+                Some(0),
+                true,
+            ),
+            Some(ResourceLimit::Memory),
+        ),
+        (
+            scope_usage(
+                Some(CgroupMemoryEvents {
+                    oom_kill: 1,
+                    ..CgroupMemoryEvents::default()
+                }),
+                Some(0),
+                true,
+            ),
+            Some(ResourceLimit::Memory),
+        ),
+        (scope_usage(None, Some(1), true), Some(ResourceLimit::Tasks)),
+    ];
+    for (usage, expected) in cases {
+        assert_eq!(resource_limit(&scope_receipt(Some(usage))), expected);
+    }
 }

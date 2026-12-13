@@ -1,5 +1,9 @@
-use super::super::RecoveryExecutionError;
+use super::super::case_input::{
+    self, SourceError, json_usize, map_with_capacity, push_map_vec, set_with_capacity,
+    vec_with_exact,
+};
 use super::super::tcp_ancestry::{TcpAncestry, TcpAncestryError, TcpAncestryIndex};
+use super::super::{RecoveryExecutionError, RecoveryStage};
 use crate::workbench::framing_materialize::{
     FRAME_SCHEMA_VERSION, FramingSelectionBasis, frame_stream_range,
 };
@@ -162,70 +166,16 @@ pub(in crate::workbench::recovery_executor) fn collect_plan(
     apply_input_limits(collect_input_plan(case)?, limits)
 }
 
-#[derive(Clone, Copy, Eq, PartialEq)]
-enum OmissionKind {
-    MissingSource,
-    MixedSource,
-    MissingBlob,
-    InvalidFrame,
-    MissingReceipt,
-    AmbiguousReceipt,
-    InvalidReceipt,
-    IncompleteFraming,
-    MissingSelectionEvidence,
-    AmbiguousSelectionEvidence,
-    InvalidSelectionEvidence,
-    MissingInputLink,
-    AmbiguousInputLink,
-    MissingContext,
-    AmbiguousContext,
-    InvalidContext,
-    DuplicateFrameIndex,
-    LearningPrefixMessageCountLimit,
-    LearningPrefixAggregateByteLimit,
-    LearningPrefixMessageCountAndAggregateByteLimits,
-}
-
-impl OmissionKind {
-    const fn name(self) -> &'static str {
-        match self {
-            Self::MissingSource => "missing_source",
-            Self::MixedSource => "mixed_source",
-            Self::MissingBlob => "missing_blob",
-            Self::InvalidFrame => "invalid_frame",
-            Self::MissingReceipt => "missing_materialization_receipt",
-            Self::AmbiguousReceipt => "ambiguous_materialization_receipt",
-            Self::InvalidReceipt => "invalid_materialization_receipt",
-            Self::IncompleteFraming => "incomplete_framing",
-            Self::MissingSelectionEvidence => "missing_framing_selection_evidence",
-            Self::AmbiguousSelectionEvidence => "ambiguous_framing_selection_evidence",
-            Self::InvalidSelectionEvidence => "invalid_framing_selection_evidence",
-            Self::MissingInputLink => "missing_framing_input_link",
-            Self::AmbiguousInputLink => "ambiguous_framing_input_link",
-            Self::MissingContext => "missing_conversation_context",
-            Self::AmbiguousContext => "ambiguous_conversation_context",
-            Self::InvalidContext => "invalid_conversation_context",
-            Self::DuplicateFrameIndex => "duplicate_receipt_frame_index",
-            Self::LearningPrefixMessageCountLimit => "learning_prefix_message_count_limit",
-            Self::LearningPrefixAggregateByteLimit => "learning_prefix_aggregate_byte_limit",
-            Self::LearningPrefixMessageCountAndAggregateByteLimits => {
-                "learning_prefix_message_and_byte_limits"
-            }
-        }
-    }
-}
-
 fn is_learning_omission(reason: &str) -> bool {
-    [
-        OmissionKind::LearningPrefixMessageCountLimit,
-        OmissionKind::LearningPrefixAggregateByteLimit,
-        OmissionKind::LearningPrefixMessageCountAndAggregateByteLimits,
-    ]
-    .into_iter()
-    .any(|kind| kind.name() == reason)
+    matches!(
+        reason,
+        "learning_prefix_message_count_limit"
+            | "learning_prefix_aggregate_byte_limit"
+            | "learning_prefix_message_and_byte_limits"
+    )
 }
 
-type Omission = (Option<String>, OmissionKind);
+type Omission = (Option<String>, &'static str);
 
 struct ResolvedFrame {
     key: RecordCohortKey,
@@ -279,37 +229,42 @@ pub(in crate::workbench::recovery_executor) fn collect_input_plan_excluding(
     case: &Case,
     mut is_registered_derived_frame: impl FnMut(u64) -> bool,
 ) -> Result<RecordDiscoveryPlan, RecoveryExecutionError> {
-    let mut sources = HashSet::new();
-    sources
-        .try_reserve(case.sources().len())
-        .map_err(|error| operational("record discovery source index allocation failed", error))?;
+    let mut sources = set_with_capacity(
+        case.sources().len(),
+        RecoveryStage::RecordDiscovery,
+        "record discovery source index allocation failed",
+    )?;
     sources.extend(case.sources().iter().map(|source| source.id.as_str()));
     let (edges, edge_scan_work) = index_edges(case)?;
-    let graph_work = graph_scan_work(case)?
-        .checked_add(edge_scan_work)
-        .ok_or_else(|| invalid_work("record discovery edge scan work overflowed"))?;
+    let graph_work = case_input::add_work(
+        graph_scan_work(case)?,
+        edge_scan_work,
+        "record discovery edge scan work overflowed",
+    )?;
     let mut plan = RecordDiscoveryPlan {
         graph_work,
         ..RecordDiscoveryPlan::default()
     };
-    let mut receipt_indexes = HashMap::<(u64, usize), u64>::new();
-    receipt_indexes
-        .try_reserve(case.nodes().len())
-        .map_err(|error| operational("record discovery frame index allocation failed", error))?;
-    let mut duplicate_frames = HashSet::new();
-    duplicate_frames
-        .try_reserve(case.nodes().len())
-        .map_err(|error| {
-            operational("record discovery duplicate index allocation failed", error)
-        })?;
-    let mut digest_cache = HashMap::<&str, String>::new();
-    digest_cache
-        .try_reserve(case.blobs().len())
-        .map_err(|error| operational("record discovery digest cache allocation failed", error))?;
-    let mut receipt_cache = HashMap::<&str, Result<Value, OmissionKind>>::new();
-    receipt_cache
-        .try_reserve(case.blobs().len())
-        .map_err(|error| operational("record discovery receipt cache allocation failed", error))?;
+    let mut receipt_indexes = map_with_capacity::<(u64, usize), u64>(
+        case.nodes().len(),
+        RecoveryStage::RecordDiscovery,
+        "record discovery frame index allocation failed",
+    )?;
+    let mut duplicate_frames = set_with_capacity(
+        case.nodes().len(),
+        RecoveryStage::RecordDiscovery,
+        "record discovery duplicate index allocation failed",
+    )?;
+    let mut digest_cache = map_with_capacity::<&str, String>(
+        case.blobs().len(),
+        RecoveryStage::RecordDiscovery,
+        "record discovery digest cache allocation failed",
+    )?;
+    let mut receipt_cache = map_with_capacity::<&str, Result<Value, &'static str>>(
+        case.blobs().len(),
+        RecoveryStage::RecordDiscovery,
+        "record discovery receipt cache allocation failed",
+    )?;
 
     for frame in case.nodes().iter().filter(|node| {
         node.kind == "custom_protocol_frame" && !is_registered_derived_frame(node.id)
@@ -362,25 +317,25 @@ impl RecordDiscoveryPlan {
         &mut self,
         source_id: Option<&str>,
         node_id: u64,
-        reason: OmissionKind,
+        reason: &'static str,
     ) -> Result<(), RecoveryExecutionError> {
         self.omissions
             .entry(source_id.map(str::to_owned))
             .or_default()
-            .record(node_id, reason.name(), source_id)
+            .record(node_id, reason, source_id)
     }
 
     fn record_omissions(
         &mut self,
         source_id: &str,
-        reason: OmissionKind,
+        reason: &'static str,
         count: usize,
         example_node_ids: &[u64],
     ) -> Result<(), RecoveryExecutionError> {
         self.omissions
             .entry(Some(source_id.to_owned()))
             .or_default()
-            .record_many(reason.name(), count, Some(source_id), example_node_ids)
+            .record_many(reason, count, Some(source_id), example_node_ids)
     }
 }
 
@@ -400,40 +355,24 @@ fn index_edges(case: &Case) -> Result<(EdgeIndex, usize), RecoveryExecutionError
             .and_then(|total| total.checked_add(17))
             .ok_or_else(|| invalid_work("record discovery edge scan work overflowed"))?;
         if edge.relation == "materialized" {
-            if !index.receipt_parents_by_frame.contains_key(&edge.to) {
-                index
-                    .receipt_parents_by_frame
-                    .try_reserve(1)
-                    .map_err(|error| {
-                        operational("record discovery receipt index allocation failed", error)
-                    })?;
-            }
-            let receipt_parents = index.receipt_parents_by_frame.entry(edge.to).or_default();
-            receipt_parents.try_reserve(1).map_err(|error| {
-                operational("record discovery receipt edge allocation failed", error)
-            })?;
-            receipt_parents.push((edge.from, edge.status));
+            push_map_vec(
+                &mut index.receipt_parents_by_frame,
+                edge.to,
+                (edge.from, edge.status),
+                RecoveryStage::RecordDiscovery,
+                "record discovery receipt index allocation failed",
+                "record discovery receipt edge allocation failed",
+            )?;
         }
         if edge.relation == "framing_rule_selected_from" {
-            if !index
-                .selection_report_parents_by_receipt
-                .contains_key(&edge.to)
-            {
-                index
-                    .selection_report_parents_by_receipt
-                    .try_reserve(1)
-                    .map_err(|error| {
-                        operational("record discovery selection index allocation failed", error)
-                    })?;
-            }
-            let selection_parents = index
-                .selection_report_parents_by_receipt
-                .entry(edge.to)
-                .or_default();
-            selection_parents.try_reserve(1).map_err(|error| {
-                operational("record discovery selection edge allocation failed", error)
-            })?;
-            selection_parents.push((edge.from, edge.status));
+            push_map_vec(
+                &mut index.selection_report_parents_by_receipt,
+                edge.to,
+                (edge.from, edge.status),
+                RecoveryStage::RecordDiscovery,
+                "record discovery selection index allocation failed",
+                "record discovery selection edge allocation failed",
+            )?;
         }
         if edge.relation == "framing_tested_by" && edge.status == EvidenceStatus::Observed {
             let key = (edge.from, edge.to);
@@ -507,7 +446,7 @@ fn collect_frame<'a>(
     sources: &HashSet<&'a str>,
     edges: &EdgeIndex,
     digest_cache: &mut HashMap<&'a str, String>,
-    receipt_cache: &mut HashMap<&'a str, Result<Value, OmissionKind>>,
+    receipt_cache: &mut HashMap<&'a str, Result<Value, &'static str>>,
 ) -> Result<ResolvedFrame, Omission> {
     let descriptor = inspect_frame(case, frame, sources, edges, digest_cache)?;
     let materialization =
@@ -518,7 +457,7 @@ fn collect_frame<'a>(
     let input_node = case.node(descriptor.input_node_id).ok_or_else(|| {
         (
             Some(descriptor.logical_source_id.clone()),
-            OmissionKind::MissingContext,
+            "missing_conversation_context",
         )
     })?;
     let relational_hypothesis = relational_hypothesis(input_node, &descriptor.logical_source_id)?;
@@ -527,7 +466,7 @@ fn collect_frame<'a>(
         let invalid_context = || {
             (
                 Some(descriptor.logical_source_id.clone()),
-                OmissionKind::InvalidContext,
+                "invalid_conversation_context",
             )
         };
         let episode = case
@@ -581,16 +520,16 @@ fn resolve_frame_conversation(
         .resolve_run(descriptor.input_node_id)
         .map_err(|error| {
             let reason = match error {
-                TcpAncestryError::Missing => OmissionKind::MissingContext,
-                TcpAncestryError::Ambiguous => OmissionKind::AmbiguousContext,
-                TcpAncestryError::Invalid => OmissionKind::InvalidContext,
+                TcpAncestryError::Missing => "missing_conversation_context",
+                TcpAncestryError::Ambiguous => "ambiguous_conversation_context",
+                TcpAncestryError::Invalid => "invalid_conversation_context",
             };
             (Some(descriptor.source_id.clone()), reason)
         })?;
     resolve_conversation(case, ancestry).ok_or_else(|| {
         (
             Some(descriptor.source_id.clone()),
-            OmissionKind::InvalidContext,
+            "invalid_conversation_context",
         )
     })
 }
@@ -599,7 +538,7 @@ fn serialize_conversation_key(
     conversation: &ResolvedConversation,
     source_id: &str,
 ) -> Result<(String, String), Omission> {
-    let invalid_context = || (Some(source_id.to_owned()), OmissionKind::InvalidContext);
+    let invalid_context = || (Some(source_id.to_owned()), "invalid_conversation_context");
     let scope_json = serde_json::to_string(&conversation.scope).map_err(|_| invalid_context())?;
     let endpoints_json =
         serde_json::to_string(&conversation.endpoints).map_err(|_| invalid_context())?;
@@ -613,17 +552,13 @@ fn relational_hypothesis(
     if input_node.details.get("relational_decoded_frame") != Some(&Value::Bool(true)) {
         return Ok(None);
     }
-    let invalid_context = || (Some(source_id.to_owned()), OmissionKind::InvalidContext);
+    let invalid_context = || (Some(source_id.to_owned()), "invalid_conversation_context");
     let report_node_id = input_node
         .details
         .get("relational_report_node_id")
         .and_then(Value::as_u64)
         .ok_or_else(invalid_context)?;
-    let candidate_index = input_node
-        .details
-        .get("relational_candidate_index")
-        .and_then(Value::as_u64)
-        .and_then(|index| usize::try_from(index).ok())
+    let candidate_index = json_usize(&input_node.details, "relational_candidate_index")
         .ok_or_else(invalid_context)?;
     Ok(Some((report_node_id, candidate_index)))
 }
@@ -638,7 +573,7 @@ fn inspect_frame<'a>(
     let source_id = exact_source(frame).map_err(|reason| (None, reason))?;
     let reject = |reason| (Some(source_id.clone()), reason);
     if !sources.contains(source_id.as_str()) {
-        return Err(reject(OmissionKind::MissingSource));
+        return Err(reject("missing_source"));
     }
     let logical_source_id = frame
         .details
@@ -647,36 +582,31 @@ fn inspect_frame<'a>(
         .unwrap_or(&source_id)
         .to_owned();
     if !sources.contains(logical_source_id.as_str()) {
-        return Err(reject(OmissionKind::MissingSource));
+        return Err(reject("missing_source"));
     }
     let frame_blob_id = frame
         .blob
         .as_deref()
-        .ok_or_else(|| reject(OmissionKind::MissingBlob))?;
+        .ok_or_else(|| reject("missing_blob"))?;
     let frame_blob = case
         .blob(frame_blob_id)
-        .ok_or_else(|| reject(OmissionKind::MissingBlob))?;
+        .ok_or_else(|| reject("missing_blob"))?;
     let frame_digest = digest_cache
         .entry(frame_blob_id)
         .or_insert_with(|| l2_workbench::sha256(&frame_blob.bytes));
     if frame_blob.bytes.is_empty()
         || frame.details.get("sha256").and_then(Value::as_str) != Some(frame_digest.as_str())
     {
-        return Err(reject(OmissionKind::InvalidFrame));
+        return Err(reject("invalid_frame"));
     }
     let input_node_id = frame
         .details
         .get("input_node")
         .and_then(Value::as_u64)
-        .ok_or_else(|| reject(OmissionKind::InvalidFrame))?;
-    let frame_index = frame
-        .details
-        .get("frame_index")
-        .and_then(Value::as_u64)
-        .and_then(|value| usize::try_from(value).ok())
-        .ok_or_else(|| reject(OmissionKind::InvalidFrame))?;
-    let stream_range =
-        frame_stream_range(&frame.details).ok_or_else(|| reject(OmissionKind::InvalidFrame))?;
+        .ok_or_else(|| reject("invalid_frame"))?;
+    let frame_index =
+        json_usize(&frame.details, "frame_index").ok_or_else(|| reject("invalid_frame"))?;
+    let stream_range = frame_stream_range(&frame.details).ok_or_else(|| reject("invalid_frame"))?;
     let (schema_version, framing_rule, normalized_rule, selection_basis) =
         framing_identity(case, frame, &source_id, edges)?;
 
@@ -707,13 +637,13 @@ fn framing_identity(
         Some(value) if value.as_u64() == Some(u64::from(FRAME_SCHEMA_VERSION)) => {
             FRAME_SCHEMA_VERSION
         }
-        Some(_) => return Err(reject(OmissionKind::InvalidFrame)),
+        Some(_) => return Err(reject("invalid_frame")),
     };
     let framing_details = if schema_version == FRAME_SCHEMA_VERSION {
         if frame.details.get("framing_rule").is_some()
             || frame.details.get("selection_basis").is_some()
         {
-            return Err(reject(OmissionKind::InvalidFrame));
+            return Err(reject("invalid_frame"));
         }
         // The single observed materialization edge is the compact receipt reference
         let (_, receipt) = materialization_receipt_node(case, frame.id, source_id, edges)?;
@@ -725,14 +655,14 @@ fn framing_identity(
         framing_details
             .get("framing_rule")
             .cloned()
-            .ok_or_else(|| reject(OmissionKind::InvalidFrame))?,
+            .ok_or_else(|| reject("invalid_frame"))?,
     )
-    .map_err(|_| reject(OmissionKind::InvalidFrame))?;
+    .map_err(|_| reject("invalid_frame"))?;
     if framing_details.get("framing_rule") != Some(&json!(framing_rule)) {
-        return Err(reject(OmissionKind::InvalidFrame));
+        return Err(reject("invalid_frame"));
     }
     let normalized_rule =
-        serde_json::to_string(&framing_rule).map_err(|_| reject(OmissionKind::InvalidFrame))?;
+        serde_json::to_string(&framing_rule).map_err(|_| reject("invalid_frame"))?;
     let selection_basis =
         parse_selection_basis(framing_details.get("selection_basis")).map_err(reject)?;
     Ok((
@@ -749,7 +679,7 @@ fn validate_materialization<'a>(
     descriptor: &FrameDescriptor<'_>,
     edges: &EdgeIndex,
     digest_cache: &mut HashMap<&'a str, String>,
-    receipt_cache: &mut HashMap<&'a str, Result<Value, OmissionKind>>,
+    receipt_cache: &mut HashMap<&'a str, Result<Value, &'static str>>,
 ) -> Result<MaterializationEvidence, Omission> {
     let (receipt_node_id, receipt_node, receipt) =
         materialization_receipt(case, frame.id, descriptor, edges, receipt_cache)?;
@@ -763,9 +693,9 @@ fn validate_materialization<'a>(
         return Err((
             Some(descriptor.source_id.clone()),
             if matching_input_edges == 0 {
-                OmissionKind::MissingInputLink
+                "missing_framing_input_link"
             } else {
-                OmissionKind::AmbiguousInputLink
+                "ambiguous_framing_input_link"
             },
         ));
     }
@@ -780,7 +710,7 @@ fn materialization_receipt<'case, 'cache>(
     frame_id: u64,
     descriptor: &FrameDescriptor<'_>,
     edges: &EdgeIndex,
-    receipt_cache: &'cache mut HashMap<&'case str, Result<Value, OmissionKind>>,
+    receipt_cache: &'cache mut HashMap<&'case str, Result<Value, &'static str>>,
 ) -> Result<(u64, &'case Node, &'cache Value), Omission> {
     let reject = |reason| (Some(descriptor.source_id.clone()), reason);
     let (receipt_node_id, receipt_node) =
@@ -788,18 +718,18 @@ fn materialization_receipt<'case, 'cache>(
     let receipt_blob_id = receipt_node
         .blob
         .as_deref()
-        .ok_or_else(|| reject(OmissionKind::InvalidReceipt))?;
+        .ok_or_else(|| reject("invalid_materialization_receipt"))?;
     let receipt_blob = case
         .blob(receipt_blob_id)
-        .ok_or_else(|| reject(OmissionKind::InvalidReceipt))?;
+        .ok_or_else(|| reject("invalid_materialization_receipt"))?;
     if !receipt_cache.contains_key(receipt_blob_id) {
-        let value =
-            serde_json::from_slice(&receipt_blob.bytes).map_err(|_| OmissionKind::InvalidReceipt);
+        let value = serde_json::from_slice(&receipt_blob.bytes)
+            .map_err(|_| "invalid_materialization_receipt");
         receipt_cache.insert(receipt_blob_id, value);
     }
     let receipt = receipt_cache
         .get(receipt_blob_id)
-        .ok_or_else(|| reject(OmissionKind::InvalidReceipt))?
+        .ok_or_else(|| reject("invalid_materialization_receipt"))?
         .as_ref()
         .map_err(|reason| reject(*reason))?;
     let receipt_basis = parse_selection_basis(receipt.get("selection_basis")).map_err(reject)?;
@@ -808,7 +738,7 @@ fn materialization_receipt<'case, 'cache>(
     if receipt_basis != descriptor.selection_basis
         || receipt_details_basis != descriptor.selection_basis
     {
-        return Err(reject(OmissionKind::InvalidSelectionEvidence));
+        return Err(reject("invalid_framing_selection_evidence"));
     }
     validate_selection_provenance(case, descriptor.selection_basis, receipt_node_id, edges)
         .map_err(reject)?;
@@ -828,19 +758,19 @@ fn materialization_receipt_node<'case>(
         .map_or(&[][..], Vec::as_slice);
     let [receipt_edge] = receipts else {
         return Err(reject(if receipts.is_empty() {
-            OmissionKind::MissingReceipt
+            "missing_materialization_receipt"
         } else {
-            OmissionKind::AmbiguousReceipt
+            "ambiguous_materialization_receipt"
         }));
     };
     if receipt_edge.1 != EvidenceStatus::Observed {
-        return Err(reject(OmissionKind::InvalidReceipt));
+        return Err(reject("invalid_materialization_receipt"));
     }
     let receipt_node_id = receipt_edge.0;
     let receipt_node = case
         .node(receipt_node_id)
         .filter(|node| node.kind == "custom_protocol_framing_receipt")
-        .ok_or_else(|| reject(OmissionKind::InvalidReceipt))?;
+        .ok_or_else(|| reject("invalid_materialization_receipt"))?;
     Ok((receipt_node_id, receipt_node))
 }
 
@@ -849,24 +779,24 @@ fn validate_selection_provenance(
     basis: FramingSelectionBasis,
     receipt_node_id: u64,
     edges: &EdgeIndex,
-) -> Result<(), OmissionKind> {
+) -> Result<(), &'static str> {
     let parents = edges
         .selection_report_parents_by_receipt
         .get(&receipt_node_id)
         .map_or(&[][..], Vec::as_slice);
     match basis {
         FramingSelectionBasis::CallerSupplied {} if parents.is_empty() => Ok(()),
-        FramingSelectionBasis::CallerSupplied {} => Err(OmissionKind::InvalidSelectionEvidence),
+        FramingSelectionBasis::CallerSupplied {} => Err("invalid_framing_selection_evidence"),
         FramingSelectionBasis::Discovered { report_node }
         | FramingSelectionBasis::CallerAndDiscovered { report_node } => match parents {
-            [] => Err(OmissionKind::MissingSelectionEvidence),
+            [] => Err("missing_framing_selection_evidence"),
             [(parent_node, EvidenceStatus::Observed)] if *parent_node == report_node => case
                 .node(report_node)
                 .is_some_and(|node| node.kind == "recovery_framing_discovery_report")
                 .then_some(())
-                .ok_or(OmissionKind::InvalidSelectionEvidence),
-            [_] => Err(OmissionKind::InvalidSelectionEvidence),
-            _ => Err(OmissionKind::AmbiguousSelectionEvidence),
+                .ok_or("invalid_framing_selection_evidence"),
+            [_] => Err("invalid_framing_selection_evidence"),
+            _ => Err("ambiguous_framing_selection_evidence"),
         },
     }
 }
@@ -893,25 +823,23 @@ fn validate_materialized_input<'a>(
     let input = case
         .node(descriptor.input_node_id)
         .filter(|node| node.kind == "tcp_byte_run")
-        .ok_or_else(|| reject(OmissionKind::InvalidReceipt))?;
+        .ok_or_else(|| reject("invalid_materialization_receipt"))?;
     let input_blob_id = input
         .blob
         .as_deref()
-        .ok_or_else(|| reject(OmissionKind::InvalidReceipt))?;
+        .ok_or_else(|| reject("invalid_materialization_receipt"))?;
     let input_blob = case
         .blob(input_blob_id)
-        .ok_or_else(|| reject(OmissionKind::InvalidReceipt))?;
+        .ok_or_else(|| reject("invalid_materialization_receipt"))?;
     let input_digest = digest_cache
         .entry(input_blob_id)
         .or_insert_with(|| l2_workbench::sha256(&input_blob.bytes));
     let input_length = input_blob.bytes.len();
-    let stream_offset = input
-        .details
-        .get("offset")
-        .and_then(Value::as_u64)
-        .and_then(|value| usize::try_from(value).ok())
-        .ok_or_else(|| reject(OmissionKind::InvalidReceipt))?;
+    let stream_offset = json_usize(&input.details, "offset")
+        .ok_or_else(|| reject("invalid_materialization_receipt"))?;
     let receipt_summary = receipt_summary(descriptor, receipt, input_length)?;
+    let schema_version = json!(descriptor.schema_version);
+    let framing_rule = json!(descriptor.framing_rule);
     if input.details.get("length").and_then(Value::as_u64) != Some(receipt_summary.input_length)
         || input.details.get("generation_ambiguous") != Some(&Value::Bool(false))
         || descriptor.stream_range.start >= descriptor.stream_range.end
@@ -924,16 +852,15 @@ fn validate_materialized_input<'a>(
             .bytes
             .get(descriptor.stream_range.start..descriptor.stream_range.end)
             != Some(descriptor.bytes)
-        || receipt_node.details.get("receipt_schema_version")
-            != Some(&json!(descriptor.schema_version))
+        || receipt_node.details.get("receipt_schema_version") != Some(&schema_version)
         || receipt_node.details.get("representation") != Some(&json!("json_blob"))
-        || receipt.get("schema_version") != Some(&json!(descriptor.schema_version))
+        || receipt.get("schema_version") != Some(&schema_version)
         || receipt.get("input_node").and_then(Value::as_u64) != Some(descriptor.input_node_id)
         || receipt.get("input_kind") != Some(&json!("tcp_byte_run"))
         || receipt.get("input_blob") != Some(&json!(input_blob_id))
         || receipt.get("input_length").and_then(Value::as_u64) != Some(receipt_summary.input_length)
         || receipt.get("input_sha256").and_then(Value::as_str) != Some(input_digest.as_str())
-        || receipt.get("framing_rule") != Some(&json!(descriptor.framing_rule))
+        || receipt.get("framing_rule") != Some(&framing_rule)
         || receipt_node.details.get("input_node") != Some(&json!(descriptor.input_node_id))
         || receipt_node.details.get("input_length") != Some(&json!(input_length))
         || receipt_node
@@ -941,7 +868,7 @@ fn validate_materialized_input<'a>(
             .get("input_sha256")
             .and_then(Value::as_str)
             != Some(input_digest.as_str())
-        || receipt_node.details.get("framing_rule") != Some(&json!(descriptor.framing_rule))
+        || receipt_node.details.get("framing_rule") != Some(&framing_rule)
         || receipt_node.details.get("status") != Some(&receipt_summary.status)
         || receipt.get("frame_count").and_then(Value::as_u64)
             != Some(receipt_summary.frame_count_u64)
@@ -952,13 +879,13 @@ fn validate_materialized_input<'a>(
             != Some(receipt_summary.frame_count_u64)
         || descriptor.frame_index >= receipt_summary.frame_count
     {
-        return Err(reject(OmissionKind::InvalidReceipt));
+        return Err(reject("invalid_materialization_receipt"));
     }
     if !source_matches(input, &descriptor.source_id) {
-        return Err(reject(OmissionKind::InvalidReceipt));
+        return Err(reject("invalid_materialization_receipt"));
     }
     if receipt_summary.status != json!("complete") {
-        return Err(reject(OmissionKind::IncompleteFraming));
+        return Err(reject("incomplete_framing"));
     }
     Ok(MaterializedInput { stream_offset })
 }
@@ -973,16 +900,16 @@ fn receipt_summary(
         Some(status @ ("complete" | "incomplete_tail" | "invalid_candidate")) => {
             Value::String(status.to_owned())
         }
-        _ => return Err(reject(OmissionKind::InvalidReceipt)),
+        _ => return Err(reject("invalid_materialization_receipt")),
     };
     let input_length =
-        u64::try_from(input_length).map_err(|_| reject(OmissionKind::InvalidReceipt))?;
+        u64::try_from(input_length).map_err(|_| reject("invalid_materialization_receipt"))?;
     let frame_count_u64 = receipt
         .get("frame_count")
         .and_then(Value::as_u64)
-        .ok_or_else(|| reject(OmissionKind::InvalidReceipt))?;
+        .ok_or_else(|| reject("invalid_materialization_receipt"))?;
     let frame_count =
-        usize::try_from(frame_count_u64).map_err(|_| reject(OmissionKind::InvalidReceipt))?;
+        usize::try_from(frame_count_u64).map_err(|_| reject("invalid_materialization_receipt"))?;
     Ok(ReceiptSummary {
         status,
         input_length,
@@ -992,48 +919,32 @@ fn receipt_summary(
 }
 
 fn source_matches(node: &Node, expected: &str) -> bool {
-    let mut sources = node.ranges.iter().map(|range| range.source.as_str());
-    sources.next() == Some(expected) && sources.all(|source| source == expected)
+    case_input::exact_source(node) == Ok(expected)
 }
 
 fn resolve_conversation(case: &Case, ancestry: TcpAncestry) -> Option<ResolvedConversation> {
     let direction = case.node(ancestry.direction_node_id)?;
     let episode = case.node(ancestry.episode_node_id)?;
-    if episode.details.get("generation_ambiguous") != Some(&Value::Bool(false))
-        || direction.details.get("sequence_ambiguous") != Some(&Value::Bool(false))
+    let resolved = case_input::resolve_tcp_episode(episode, direction)?;
+    let [first, second] = resolved.endpoints else {
+        return None;
+    };
+    if !valid_endpoint(first)
+        || !valid_endpoint(second)
+        || first == second
+        || resolved.scope.is_null()
     {
         return None;
     }
-    let endpoints = episode.details.get("endpoints")?.clone();
-    let [first, second] = endpoints.as_array()?.as_slice() else {
-        return None;
-    };
-    if !valid_endpoint(first) || !valid_endpoint(second) || first == second {
-        return None;
-    }
-    let source = direction.details.get("source")?;
-    let destination = direction.details.get("destination")?;
-    let direction = if source == first && destination == second {
-        Direction::FirstToSecond
-    } else if source == second && destination == first {
-        Direction::SecondToFirst
-    } else {
-        return None;
-    };
-    let scope = episode.details.get("scope")?.clone();
-    if scope.is_null() {
-        return None;
-    }
-    let session_id = episode.details.get("first_packet")?.as_u64()?;
     // Episode node identity keeps repeated first-packet labels in separate conversations
     Some(ResolvedConversation {
         session_node_id: ancestry.episode_node_id,
         direction_node_id: ancestry.direction_node_id,
         episode_node_id: ancestry.episode_node_id,
-        session_id,
-        scope,
-        endpoints,
-        direction,
+        session_id: resolved.first_packet,
+        scope: resolved.scope.clone(),
+        endpoints: Value::Array(resolved.endpoints.to_vec()),
+        direction: resolved.direction,
     })
 }
 
@@ -1051,25 +962,23 @@ fn valid_endpoint(value: &Value) -> bool {
     valid_address && u16::try_from(port).is_ok()
 }
 
-fn exact_source(node: &Node) -> Result<String, OmissionKind> {
-    let mut sources = node.ranges.iter().map(|range| range.source.as_str());
-    let Some(source) = sources.next() else {
-        return Err(OmissionKind::MissingSource);
-    };
-    if sources.any(|candidate| candidate != source) {
-        return Err(OmissionKind::MixedSource);
-    }
-    Ok(source.to_owned())
+fn exact_source(node: &Node) -> Result<String, &'static str> {
+    case_input::exact_source(node)
+        .map(str::to_owned)
+        .map_err(|error| match error {
+            SourceError::Missing => "missing_source",
+            SourceError::Mixed => "mixed_source",
+        })
 }
 
-fn parse_selection_basis(value: Option<&Value>) -> Result<FramingSelectionBasis, OmissionKind> {
-    let value = value.ok_or(OmissionKind::MissingSelectionEvidence)?;
-    let basis: FramingSelectionBasis = serde_json::from_value(value.clone())
-        .map_err(|_| OmissionKind::InvalidSelectionEvidence)?;
+fn parse_selection_basis(value: Option<&Value>) -> Result<FramingSelectionBasis, &'static str> {
+    let value = value.ok_or("missing_framing_selection_evidence")?;
+    let basis: FramingSelectionBasis =
+        serde_json::from_value(value.clone()).map_err(|_| "invalid_framing_selection_evidence")?;
     let canonical =
-        serde_json::to_value(basis).map_err(|_| OmissionKind::InvalidSelectionEvidence)?;
+        serde_json::to_value(basis).map_err(|_| "invalid_framing_selection_evidence")?;
     if canonical != *value || basis.report_node() == Some(0) {
-        return Err(OmissionKind::InvalidSelectionEvidence);
+        return Err("invalid_framing_selection_evidence");
     }
     Ok(basis)
 }
@@ -1081,18 +990,17 @@ fn remove_duplicate_frames(
     if duplicate_ids.is_empty() {
         return Ok(());
     }
-    let mut omitted = Vec::new();
-    omitted.try_reserve(duplicate_ids.len()).map_err(|error| {
-        operational(
-            "record discovery duplicate omission allocation failed",
-            error,
-        )
-    })?;
+    let mut omitted = vec_with_exact(
+        duplicate_ids.len(),
+        RecoveryStage::RecordDiscovery,
+        "record discovery duplicate omission allocation failed",
+    )?;
     for (key, inputs) in &mut plan.cohorts {
-        let mut retained = Vec::new();
-        retained.try_reserve_exact(inputs.len()).map_err(|error| {
-            operational("record discovery retained input allocation failed", error)
-        })?;
+        let mut retained = vec_with_exact(
+            inputs.len(),
+            RecoveryStage::RecordDiscovery,
+            "record discovery retained input allocation failed",
+        )?;
         for input in inputs.drain(..) {
             if duplicate_ids.contains(&input.node_id) {
                 omitted.push((key.source_id.clone(), input.node_id));
@@ -1103,7 +1011,7 @@ fn remove_duplicate_frames(
         *inputs = retained;
     }
     for (source_id, node_id) in omitted {
-        plan.record_omission(Some(&source_id), node_id, OmissionKind::DuplicateFrameIndex)?;
+        plan.record_omission(Some(&source_id), node_id, "duplicate_receipt_frame_index")?;
     }
     Ok(())
 }
@@ -1128,13 +1036,7 @@ fn operational(
     message: &'static str,
     source: impl std::error::Error + 'static,
 ) -> RecoveryExecutionError {
-    RecoveryExecutionError::Operational {
-        stage: l2_workbench::recovery::RecoveryStage::RecordDiscovery,
-        source: Box::new(RecordDiscoveryInputError {
-            message,
-            source: Box::new(source),
-        }),
-    }
+    case_input::operational(RecoveryStage::RecordDiscovery, message, source)
 }
 
 #[cfg(test)]
@@ -1142,25 +1044,7 @@ fn operational(
 mod tests;
 
 fn invalid_work(message: &'static str) -> RecoveryExecutionError {
-    RecoveryExecutionError::InvalidPolicy(message.to_owned())
-}
-
-#[derive(Debug)]
-struct RecordDiscoveryInputError {
-    message: &'static str,
-    source: Box<dyn std::error::Error>,
-}
-
-impl std::fmt::Display for RecordDiscoveryInputError {
-    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        write!(formatter, "{}: {}", self.message, self.source)
-    }
-}
-
-impl std::error::Error for RecordDiscoveryInputError {
-    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
-        Some(self.source.as_ref())
-    }
+    case_input::invalid_policy(message)
 }
 
 #[cfg(test)]

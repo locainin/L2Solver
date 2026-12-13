@@ -1,281 +1,185 @@
-use super::StoredSample;
+use super::super::{
+    RecoveryExecutionError, RecoveryPlan, finish_executor, normal_policy,
+    record_discovery_tests::build_session_relative_fixture, test_support::build_executor,
+};
 use super::application::{
     DecodedFrameContext, decoded_payload_frames, should_retain_rule,
     validate_accepted_record_schema,
 };
-use super::record_gate::{GateStatus, SchemaCandidateOptions, SchemaPlanCache};
+use super::record_gate::{
+    AcceptedRecordSchema, GateResult, GateStatus, SchemaCandidateOptions, SchemaPlanCache,
+};
 use super::search::CandidateGate;
+use super::{DecodedFrameOutput, StoredSample};
 use l2_workbench::{
     artifact::{ArtifactValidationFormat, ArtifactValidationPolicy},
     derivation::{CounterByteOrder, CounterWidth, SeedCounterOrder},
-    evidence::{Case, EvidenceStatus},
+    evidence::{Case, Edge, EvidenceStatus},
+    job::{Job, JobError},
     protocol::{
         ByteRange, Direction, HoldoutBasis, MessageContext, RecordSchemaProposalLimits,
-        RelationalAppliedOutput, RelationalByteRangeLocator, RelationalCandidateEvaluation,
-        RelationalCoordinateBasis, RelationalCounterReset, RelationalFit, RelationalFitStatus,
-        RelationalOperationTemplate, RelationalOutputMapping, RelationalParserScope,
-        RelationalRecordSample, RelationalSessionCheck, RelationalSessionId,
-        RelationalSha256CounterXor, RelationalTransformCandidate,
-        RelationalTransformEvaluationContext, RelationalTransformLimits, RelationalTransformReport,
-        RelationalTransformRule, RelationalTransformStatus, apply_relational_transform_rule,
+        RelationalAppliedOutput, RelationalByteRangeLocator, RelationalCoordinateBasis,
+        RelationalCounterReset, RelationalFit, RelationalFitStatus, RelationalOperationTemplate,
+        RelationalOutputMapping, RelationalParserScope, RelationalRecordSample,
+        RelationalSessionCheck, RelationalSessionId, RelationalSha256CounterXor,
+        RelationalTransformCandidate, RelationalTransformEvaluationContext,
+        RelationalTransformLimits, RelationalTransformReport, RelationalTransformRule,
+        RelationalTransformStatus, apply_relational_transform_rule,
     },
     recovery::RecoveryTask,
     sha256,
 };
-use serde_json::Value;
-use std::error::Error;
+use serde_json::{Value, json};
+use std::{collections::BTreeMap, error::Error};
 
 type TestResult<T = ()> = Result<T, Box<dyn Error>>;
+type MapSpec = (u64, usize, usize, usize, usize);
 
-#[test]
-fn exact_artifact_validation_can_survive_incomplete_search_coverage() {
-    assert!(should_retain_rule(GateStatus::ArtifactValidated, false));
-}
-
-#[test]
-fn structural_support_requires_complete_search_coverage() {
-    assert!(!should_retain_rule(
-        GateStatus::StructurallySupported,
-        false,
-    ));
-    assert!(should_retain_rule(GateStatus::StructurallySupported, true,));
-}
-
-#[test]
-fn unresolved_and_contradicted_rules_are_not_retained() {
-    assert!(!should_retain_rule(GateStatus::Pending, true));
-    assert!(!should_retain_rule(GateStatus::Contradicted, true));
-}
-
-#[test]
-fn decoded_frames_use_the_exact_applied_source_mapping() -> TestResult {
-    let session = session(1);
-    let context = message_context(&session);
-    let mappings = vec![RelationalOutputMapping {
-        sample: 101,
-        source_range: ByteRange { start: 3, end: 10 },
-        output_range: ByteRange { start: 0, end: 7 },
-    }];
-    let frames = decode_mapping_case(&session, &context, mappings)?;
-    let frame = frames
-        .first()
-        .ok_or("decoded mapping did not produce a frame")?;
-    assert_eq!(frame.input_node_id, 101);
-    assert_eq!(frame.bytes, b"hdrPLAINTXtail");
-    assert_eq!(frame.payload_range, ByteRange { start: 3, end: 10 });
-    assert_eq!(frame.preserved_header_end, Some(3));
-    assert_eq!(frame.stream_offset, 500);
-    assert_eq!(frame.transformed_output_sha256, sha256(b"PLAINTX"));
-    Ok(())
-}
-
-#[test]
-fn decoded_frames_reject_invalid_output_mappings() {
-    let session = session(1);
-    let context = message_context(&session);
-    for (label, mappings) in invalid_output_mapping_cases() {
-        assert!(
-            decode_mapping_case(&session, &context, mappings).is_err(),
-            "decoded output should reject {label}"
-        );
+const fn map_spec((sample, s0, s1, o0, o1): MapSpec) -> RelationalOutputMapping {
+    RelationalOutputMapping {
+        sample,
+        source_range: ByteRange { start: s0, end: s1 },
+        output_range: ByteRange { start: o0, end: o1 },
     }
 }
 
-fn invalid_output_mapping_cases() -> [(&'static str, Vec<RelationalOutputMapping>); 6] {
-    [
-        (
-            "output gap",
-            vec![
-                RelationalOutputMapping {
-                    sample: 101,
-                    source_range: ByteRange { start: 3, end: 6 },
-                    output_range: ByteRange { start: 0, end: 3 },
-                },
-                RelationalOutputMapping {
-                    sample: 102,
-                    source_range: ByteRange { start: 3, end: 6 },
-                    output_range: ByteRange { start: 4, end: 7 },
-                },
-            ],
-        ),
-        (
-            "output overlap",
-            vec![
-                RelationalOutputMapping {
-                    sample: 101,
-                    source_range: ByteRange { start: 3, end: 7 },
-                    output_range: ByteRange { start: 0, end: 4 },
-                },
-                RelationalOutputMapping {
-                    sample: 102,
-                    source_range: ByteRange { start: 3, end: 7 },
-                    output_range: ByteRange { start: 3, end: 7 },
-                },
-            ],
-        ),
-        (
-            "reversed source range",
-            vec![RelationalOutputMapping {
-                sample: 101,
-                source_range: ByteRange { start: 10, end: 3 },
-                output_range: ByteRange { start: 0, end: 7 },
-            }],
-        ),
-        (
-            "output range past transformed bytes",
-            vec![RelationalOutputMapping {
-                sample: 101,
-                source_range: ByteRange { start: 3, end: 11 },
-                output_range: ByteRange { start: 0, end: 8 },
-            }],
-        ),
-        (
-            "source range past input bytes",
-            vec![
-                RelationalOutputMapping {
-                    sample: 101,
-                    source_range: ByteRange { start: 3, end: 5 },
-                    output_range: ByteRange { start: 0, end: 2 },
-                },
-                RelationalOutputMapping {
-                    sample: 102,
-                    source_range: ByteRange { start: 12, end: 17 },
-                    output_range: ByteRange { start: 2, end: 7 },
-                },
-            ],
-        ),
-        (
-            "duplicate sample identity",
-            vec![
-                RelationalOutputMapping {
-                    sample: 101,
-                    source_range: ByteRange { start: 3, end: 6 },
-                    output_range: ByteRange { start: 0, end: 3 },
-                },
-                RelationalOutputMapping {
-                    sample: 101,
-                    source_range: ByteRange { start: 6, end: 10 },
-                    output_range: ByteRange { start: 3, end: 7 },
-                },
-            ],
-        ),
-    ]
+const fn xor_op() -> RelationalOperationTemplate {
+    RelationalOperationTemplate::Sha256CounterXor(RelationalSha256CounterXor {
+        initial_counter: 0,
+        counter_width: CounterWidth::OneByte,
+        counter_byte_order: CounterByteOrder::BigEndian,
+        seed_order: SeedCounterOrder::SeedThenCounter,
+    })
+}
+
+fn loc(m_off: usize, m: &[u8], v_off: usize, v_len: Option<usize>) -> RelationalByteRangeLocator {
+    RelationalByteRangeLocator {
+        coordinate_basis: RelationalCoordinateBasis::MessageStartV1,
+        direction: Direction::FirstToSecond,
+        marker_offset: m_off,
+        marker: m.to_vec(),
+        value_offset: v_off,
+        value_length: v_len,
+        declared_length: None,
+    }
+}
+
+fn mk_sample<'a>(
+    id: u64,
+    ctx: &MessageContext,
+    ord: u64,
+    ep: u64,
+    off: usize,
+    bytes: &'a [u8],
+) -> (RelationalRecordSample<'a>, StoredSample) {
+    let sample = RelationalRecordSample {
+        sample: id,
+        context: ctx.clone(),
+        session_order: ord,
+        bytes,
+    };
+    let stored = StoredSample {
+        node_id: id,
+        context: ctx.clone(),
+        session_order: ord,
+        direction_node_id: 20,
+        episode_node_id: ep,
+        stream_offset: off,
+    };
+    (sample, stored)
 }
 
 #[test]
-fn decoded_frames_reject_mappings_from_another_source_scope_or_session() {
-    let session = session(1);
-    let original_context = message_context(&session);
-    let cases = [
+fn rule_retention_follows_gate_status_and_search_coverage() {
+    for (status, complete, keep) in [
+        (GateStatus::ArtifactValidated, false, true),
+        (GateStatus::StructurallySupported, false, false),
+        (GateStatus::StructurallySupported, true, true),
+        (GateStatus::Pending, true, false),
+        (GateStatus::Contradicted, true, false),
+    ] {
+        assert_eq!(should_retain_rule(status, complete), keep);
+    }
+}
+
+#[test]
+fn decoded_frames_exact_mapping_rejections_and_cancellation() -> TestResult {
+    let sess = session(1);
+    let ctx = message_context(&sess);
+    let frames = decode_mapping(&sess, &ctx, &[(101, 3, 10, 0, 7)], None)?;
+    let f = frames.first().ok_or("decoded mapping produced no frame")?;
+    assert_eq!(f.input_node_id, 101);
+    assert_eq!(f.bytes, b"hdrPLAINTXtail");
+    assert_eq!(f.payload_range, ByteRange { start: 3, end: 10 });
+    assert_eq!(f.preserved_header_end, Some(3));
+    assert_eq!(f.stream_offset, 500);
+    assert_eq!(f.transformed_output_sha256, sha256(b"PLAINTX"));
+
+    let invalid: [(&str, &[MapSpec]); 6] = [
+        ("gap", &[(101, 3, 6, 0, 3), (102, 3, 6, 4, 7)]),
+        ("overlap", &[(101, 3, 7, 0, 4), (102, 3, 7, 3, 7)]),
+        ("reversed", &[(101, 10, 3, 0, 7)]),
+        ("out-oob", &[(101, 3, 11, 0, 8)]),
+        ("src-oob", &[(101, 3, 5, 0, 2), (102, 12, 17, 2, 7)]),
+        ("dup-id", &[(101, 3, 6, 0, 3), (101, 6, 10, 3, 7)]),
+    ];
+    for (label, specs) in invalid {
+        assert!(decode_mapping(&sess, &ctx, specs, None).is_err(), "{label}");
+    }
+    for (label, src, scope, sid) in [
         ("source", "other-source", "scope", 1),
         ("scope", "source", "other-scope", 1),
         ("session", "source", "scope", 2),
-    ];
-
-    for (label, source, scope, session_id) in cases {
-        let sample_context = MessageContext {
-            source: source.to_owned(),
-            scope: scope.to_owned(),
-            session: session_id,
-            direction: original_context.direction,
-        };
-        let mapping = RelationalOutputMapping {
-            sample: 101,
-            source_range: ByteRange { start: 3, end: 10 },
-            output_range: ByteRange { start: 0, end: 7 },
-        };
+    ] {
+        let mut other = ctx.clone();
+        (other.source, other.scope, other.session) = (src.to_owned(), scope.to_owned(), sid);
         assert!(
-            decode_mapping_case(&session, &sample_context, vec![mapping]).is_err(),
-            "decoded output should reject a different {label}"
+            decode_mapping(&sess, &other, &[(101, 3, 10, 0, 7)], None).is_err(),
+            "{label}"
         );
     }
-}
 
-fn decode_mapping_case(
-    session: &RelationalSessionId,
-    sample_context: &MessageContext,
-    mappings: Vec<RelationalOutputMapping>,
-) -> TestResult<Vec<super::DecodedFrameOutput>> {
-    decode_mapping_case_with_job(session, sample_context, mappings, None)
-}
-
-#[test]
-fn decoded_frame_materialization_stops_for_a_cancelled_job() {
-    let session = session(1);
-    let context = message_context(&session);
-    let job = l2_workbench::job::Job::new("decoded frame cancellation regression");
+    let job = Job::new("decoded frame cancellation regression");
     job.request_cancel();
-    let mapping = RelationalOutputMapping {
-        sample: 101,
-        source_range: ByteRange { start: 3, end: 10 },
-        output_range: ByteRange { start: 0, end: 7 },
-    };
-    assert!(decode_mapping_case_with_job(&session, &context, vec![mapping], Some(&job)).is_err());
-    let invalid_mapping = RelationalOutputMapping {
-        sample: 101,
-        source_range: ByteRange { start: 3, end: 10 },
-        output_range: ByteRange { start: 0, end: 8 },
-    };
-    let error = decode_mapping_case_with_job(&session, &context, vec![invalid_mapping], Some(&job))
+    assert!(decode_mapping(&sess, &ctx, &[(101, 3, 10, 0, 7)], Some(&job)).is_err());
+    let err = decode_mapping(&sess, &ctx, &[(101, 3, 10, 0, 8)], Some(&job))
         .err()
-        .and_then(|error| {
-            error
-                .downcast::<crate::workbench::recovery_executor::RecoveryExecutionError>()
-                .ok()
-        });
+        .and_then(|e| e.downcast::<RecoveryExecutionError>().ok());
     assert!(matches!(
-        error.as_deref(),
-        Some(
-            crate::workbench::recovery_executor::RecoveryExecutionError::Job(
-                l2_workbench::job::JobError::Cancelled
-            )
-        )
+        err.as_deref(),
+        Some(RecoveryExecutionError::Job(JobError::Cancelled))
     ));
+    Ok(())
 }
 
-fn decode_mapping_case_with_job(
-    session: &RelationalSessionId,
-    sample_context: &MessageContext,
-    mappings: Vec<RelationalOutputMapping>,
-    job: Option<&l2_workbench::job::Job>,
-) -> TestResult<Vec<super::DecodedFrameOutput>> {
-    let mut sample_ids = Vec::new();
-    for mapping in &mappings {
-        if !sample_ids.contains(&mapping.sample) {
-            sample_ids.push(mapping.sample);
+fn decode_mapping(
+    sess: &RelationalSessionId,
+    sample_ctx: &MessageContext,
+    specs: &[MapSpec],
+    job: Option<&Job>,
+) -> TestResult<Vec<DecodedFrameOutput>> {
+    let mappings: Vec<_> = specs.iter().copied().map(map_spec).collect();
+    let mut ids = Vec::new();
+    for m in &mappings {
+        if !ids.contains(&m.sample) {
+            ids.push(m.sample);
         }
     }
-    let samples = sample_ids
-        .iter()
-        .map(|sample| RelationalRecordSample {
-            sample: *sample,
-            context: sample_context.clone(),
-            session_order: 1,
-            bytes: b"hdrSOURCE!tail",
-        })
-        .collect::<Vec<_>>();
-    let stored_samples = sample_ids
-        .iter()
-        .map(|sample| StoredSample {
-            node_id: *sample,
-            context: sample_context.clone(),
-            session_order: 1,
-            direction_node_id: 20,
-            episode_node_id: session.session,
-            stream_offset: 500,
-        })
-        .collect::<Vec<_>>();
-    let expected_session_orders = [1];
-    let context = DecodedFrameContext {
+    let (samples, stored): (Vec<_>, Vec<_>) = ids
+        .into_iter()
+        .map(|id| mk_sample(id, sample_ctx, 1, sess.session, 500, b"hdrSOURCE!tail"))
+        .unzip();
+    let orders = [1];
+    let ctx = DecodedFrameContext {
         samples: &samples,
-        stored_samples: &stored_samples,
+        stored_samples: &stored,
         candidate_index: 0,
-        expected_session_orders: &expected_session_orders,
+        expected_session_orders: &orders,
         raw_directional_run: false,
         job,
     };
     let applied = RelationalAppliedOutput {
-        session: session.clone(),
+        session: sess.clone(),
         session_order: 1,
         seed_sample: 102,
         payload_mappings: mappings,
@@ -286,188 +190,103 @@ fn decode_mapping_case_with_job(
     let mut rule = frozen_session_relative_rule();
     // The applied mapping remains authoritative when the rule uses another coordinate basis
     rule.payload_locator.value_offset = 1;
-    let digest = sha256(&applied.bytes);
-    Ok(decoded_payload_frames(&context, &applied, &rule, &digest)?)
+    Ok(decoded_payload_frames(
+        &ctx,
+        &applied,
+        &rule,
+        &sha256(&applied.bytes),
+    )?)
 }
 
 #[test]
 fn evaluator_cache_does_not_reuse_a_plan_for_changed_transformed_bytes() -> TestResult {
     let sessions = [session(1), session(2), session(3)];
-    let context = RelationalTransformEvaluationContext {
-        discovery_sessions: &sessions[..2],
-        heldout_sessions: &sessions[2..],
+    let eval_ctx = RelationalTransformEvaluationContext {
+        discovery_sessions: sessions.get(..2).ok_or("disc")?,
+        heldout_sessions: sessions.get(2..).ok_or("held")?,
         work_bytes_remaining: 1,
     };
-    let sample_ids = [101, 102, 103];
-    let samples = sample_ids
-        .iter()
+    let (samples, stored): (Vec<_>, Vec<_>) = [101, 102, 103]
+        .into_iter()
         .zip(&sessions)
-        .map(|(sample, session)| RelationalRecordSample {
-            sample: *sample,
-            context: message_context(session),
-            session_order: session.session,
-            bytes: b"HEADxxxxx",
+        .map(|(id, s)| {
+            mk_sample(
+                id,
+                &message_context(s),
+                s.session,
+                s.session,
+                0,
+                b"HEADxxxxx",
+            )
         })
-        .collect::<Vec<_>>();
-    let stored_samples = sample_ids
-        .iter()
-        .zip(&sessions)
-        .map(|(sample, session)| StoredSample {
-            node_id: *sample,
-            context: message_context(session),
-            session_order: session.session,
-            direction_node_id: 20,
-            episode_node_id: session.session,
-            stream_offset: 0,
-        })
-        .collect::<Vec<_>>();
+        .unzip();
     let mut gate = CandidateGate::new(
         &samples,
-        &stored_samples,
+        &stored,
         false,
         RecordSchemaProposalLimits::default(),
         ArtifactValidationPolicy::default(),
         None,
     );
-
-    let (first_candidate, first_outputs) = candidate_with_outputs(b"alpha", &sessions);
-    let first = evaluate_partitioned_candidate(
-        &mut gate,
-        &context,
-        &first_candidate,
-        &first_outputs,
-        "first",
-    )?;
-    assert_eq!(
-        first.assessment.details.get("schema_plan_cache_hit"),
-        Some(&Value::Bool(false))
-    );
-    assert_eq!(first.assessment.status, GateStatus::Pending);
-
-    let (repeated_candidate, repeated_outputs) = candidate_with_outputs(b"alpha", &sessions);
-    let repeated = evaluate_partitioned_candidate(
-        &mut gate,
-        &context,
-        &repeated_candidate,
-        &repeated_outputs,
-        "repeated",
-    )?;
-    assert_eq!(repeated.assessment.status, GateStatus::Pending);
-    assert_eq!(
-        repeated.assessment.details.get("schema_plan_cache_hit"),
-        Some(&Value::Bool(true)),
-        "an identical frozen input should retain its exact cache-hit fact"
-    );
-
-    let (second_candidate, second_outputs) = candidate_with_outputs(b"bravo", &sessions);
-    let second = evaluate_partitioned_candidate(
-        &mut gate,
-        &context,
-        &second_candidate,
-        &second_outputs,
-        "second",
-    )?;
-
-    assert_eq!(
-        second.assessment.details.get("schema_plan_cache_hit"),
-        Some(&Value::Bool(false)),
-        "evaluator outputs share candidate index zero, so cache identity must bind transformed bytes"
-    );
-    assert_eq!(second.assessment.status, GateStatus::Pending);
+    for (label, bytes, hit) in [
+        ("first", &b"alpha"[..], false),
+        ("repeated", &b"alpha"[..], true),
+        ("second", &b"bravo"[..], false),
+    ] {
+        let (cand, outs) = candidate_with_outputs(bytes, &sessions);
+        let disc = outs.get(..2).ok_or("disc")?;
+        let held = outs.get(2..).ok_or("held")?;
+        let eval = gate.evaluate(&eval_ctx, &cand, disc, held)?;
+        let actual_hit = eval.assessment.details.get("schema_plan_cache_hit");
+        assert_eq!(eval.assessment.status, GateStatus::Pending, "{label}");
+        assert_eq!(actual_hit, Some(&Value::Bool(hit)), "{label}");
+    }
     Ok(())
-}
-
-fn evaluate_partitioned_candidate(
-    gate: &mut CandidateGate<'_>,
-    context: &RelationalTransformEvaluationContext<'_>,
-    candidate: &RelationalTransformCandidate,
-    outputs: &[RelationalAppliedOutput],
-    label: &str,
-) -> TestResult<RelationalCandidateEvaluation<super::GateAssessment>> {
-    let discovery = outputs
-        .get(..2)
-        .ok_or_else(|| format!("{label} discovery output partition is missing"))?;
-    let heldout = outputs
-        .get(2..)
-        .ok_or_else(|| format!("{label} held-out output partition is missing"))?;
-    Ok(gate.evaluate(context, candidate, discovery, heldout)?)
 }
 
 #[test]
 fn frozen_session_relative_rule_replays_through_the_existing_record_gate() -> TestResult {
-    let fixture =
-        crate::workbench::recovery_executor::record_discovery_tests::build_session_relative_fixture()?;
-    let samples_owned = session_relative_messages(&fixture.case, &fixture.episode_nodes)?;
-    assert_eq!(samples_owned.len(), 12);
-
-    let samples = samples_owned
+    let fixture = build_session_relative_fixture()?;
+    let owned = session_relative_messages(&fixture.case, &fixture.episode_nodes)?;
+    assert_eq!(owned.len(), 12);
+    let (samples, stored): (Vec<_>, Vec<_>) = owned
         .iter()
-        .map(|sample| RelationalRecordSample {
-            sample: sample.sample,
-            context: sample.context.clone(),
-            session_order: sample.session_order,
-            bytes: &sample.bytes,
+        .map(|s| {
+            let mut pair = mk_sample(
+                s.sample,
+                &s.context,
+                s.session_order,
+                s.episode_node_id,
+                s.stream_offset,
+                &s.bytes,
+            );
+            pair.1.direction_node_id = s.direction_node_id;
+            pair
         })
-        .collect::<Vec<_>>();
-    let stored_samples = samples_owned
-        .iter()
-        .map(|sample| StoredSample {
-            node_id: sample.sample,
-            context: sample.context.clone(),
-            session_order: sample.session_order,
-            direction_node_id: sample.direction_node_id,
-            episode_node_id: sample.episode_node_id,
-            stream_offset: sample.stream_offset,
-        })
-        .collect::<Vec<_>>();
-    let sessions = session_ids(&samples_owned);
+        .unzip();
+    let sessions = session_ids(&owned);
     assert_eq!(sessions.len(), 4);
-    let work_limit = RelationalTransformLimits::default().max_work_bytes;
+    let work = RelationalTransformLimits::default().max_work_bytes;
     let rule = frozen_session_relative_rule();
-    let mut frames = replay_frozen_frames(&samples, &stored_samples, &sessions, &rule, work_limit)?;
+    let mut frames = replay_frozen_frames(&samples, &stored, &sessions, &rule, work)?;
     assert_eq!(frames.len(), 8);
-    assert_replayed_frames_match_fixture(&frames, &samples_owned, &fixture.plaintext)?;
+    assert_replayed_frames_match_fixture(&frames, &owned, &fixture.plaintext)?;
 
-    let report = frozen_session_relative_report(&sessions, work_limit)?;
-    let accepted_schema =
-        assert_gate_accepts_frozen_schema(&mut frames, &report, work_limit, &fixture.plaintext)?;
-    assert_frozen_schema_is_used_for_final_assembly(
-        fixture.case,
-        &frames,
-        &accepted_schema,
-        7,
-        &fixture.plaintext,
-    )?;
-    assert_schema_report_cap_preserves_artifact(&frames, &report, work_limit)?;
+    let report = frozen_session_relative_report(&sessions, work)?;
+    let accepted =
+        assert_gate_accepts_frozen_schema(&mut frames, &report, work, &fixture.plaintext)?;
+    assert_frozen_schema_final_assembly(fixture.case, &frames, &accepted, 7, &fixture.plaintext)?;
+    let mut small = RecordSchemaProposalLimits::default();
+    small.discovery.max_survivors = 4;
+    let _capped = screen_png(&frames, &report, small, work)?;
     Ok(())
 }
 
 pub(super) fn frozen_session_relative_rule() -> RelationalTransformRule {
     RelationalTransformRule {
-        seed_locator: RelationalByteRangeLocator {
-            coordinate_basis: RelationalCoordinateBasis::MessageStartV1,
-            direction: Direction::FirstToSecond,
-            marker_offset: 3,
-            marker: vec![0x1a, 0x73],
-            value_offset: 10,
-            value_length: Some(8),
-            declared_length: None,
-        },
-        payload_locator: RelationalByteRangeLocator {
-            coordinate_basis: RelationalCoordinateBasis::MessageStartV1,
-            direction: Direction::FirstToSecond,
-            marker_offset: 3,
-            marker: vec![0xb2, 0x39],
-            value_offset: 10,
-            value_length: None,
-            declared_length: None,
-        },
-        operation: RelationalOperationTemplate::Sha256CounterXor(RelationalSha256CounterXor {
-            initial_counter: 0,
-            counter_width: CounterWidth::OneByte,
-            counter_byte_order: CounterByteOrder::BigEndian,
-            seed_order: SeedCounterOrder::SeedThenCounter,
-        }),
+        seed_locator: loc(3, &[0x1a, 0x73], 10, Some(8)),
+        payload_locator: loc(3, &[0xb2, 0x39], 10, None),
+        operation: xor_op(),
         counter_reset: RelationalCounterReset::PerRecord,
         parser_scope: RelationalParserScope::AcrossSessions,
         parser_format: ArtifactValidationFormat::Png,
@@ -480,52 +299,46 @@ pub(super) fn replay_frozen_frames(
     sessions: &[RelationalSessionId],
     rule: &RelationalTransformRule,
     work_limit: usize,
-) -> TestResult<Vec<super::DecodedFrameOutput>> {
-    let mut outputs = Vec::new();
-    for session in sessions {
-        let session_samples = samples
+) -> TestResult<Vec<DecodedFrameOutput>> {
+    let limits = RelationalTransformLimits::default();
+    let mut outputs = Vec::with_capacity(sessions.len());
+    for s in sessions {
+        let ss: Vec<_> = samples
             .iter()
-            .filter(|sample| sample.context.session == session.session)
+            .filter(|x| x.context.session == s.session)
             .cloned()
-            .collect::<Vec<_>>();
+            .collect();
         outputs.push(apply_relational_transform_rule(
-            &session_samples,
-            rule,
-            RelationalTransformLimits::default(),
-            work_limit,
+            &ss, rule, limits, work_limit,
         )?);
     }
     assert_eq!(outputs.len(), 4);
-    let session_orders = outputs
-        .iter()
-        .map(|output| output.session_order)
-        .collect::<Vec<_>>();
-    let frame_context = DecodedFrameContext {
+    let orders: Vec<_> = outputs.iter().map(|o| o.session_order).collect();
+    let ctx = DecodedFrameContext {
         samples,
         stored_samples,
         candidate_index: 0,
-        expected_session_orders: &session_orders,
+        expected_session_orders: &orders,
         raw_directional_run: false,
         job: None,
     };
     let mut frames = Vec::new();
-    for output in &outputs {
-        let output_sha = sha256(&output.bytes);
+    for out in &outputs {
         frames.extend(decoded_payload_frames(
-            &frame_context,
-            output,
+            &ctx,
+            out,
             rule,
-            &output_sha,
+            &sha256(&out.bytes),
         )?);
     }
     assert_eq!(frames.len(), 8);
-    for frame in &frames {
-        let input = stored_samples
+    for f in &frames {
+        let inp = stored_samples
             .iter()
-            .find(|sample| sample.node_id == frame.input_node_id)
-            .ok_or("replayed frame input identity is missing")?;
-        assert_eq!(frame.session_order, input.session_order);
-        assert_eq!(frame.stream_offset, input.stream_offset);
+            .find(|s| s.node_id == f.input_node_id)
+            .ok_or("input")?;
+        assert_eq!(f.session_order, inp.session_order);
+        assert_eq!(f.stream_offset, inp.stream_offset);
     }
     Ok(frames)
 }
@@ -534,18 +347,10 @@ pub(super) fn frozen_session_relative_report(
     sessions: &[RelationalSessionId],
     work_limit: usize,
 ) -> TestResult<RelationalTransformReport> {
-    let discovery_sessions = sessions
-        .get(..2)
-        .ok_or("discovery session partition is missing")?
-        .to_vec();
-    let heldout_sessions = sessions
-        .get(2..)
-        .ok_or("held-out session partition is missing")?
-        .to_vec();
     Ok(RelationalTransformReport {
         split_basis: HoldoutBasis::CompleteSessions,
-        discovery_sessions,
-        heldout_sessions,
+        discovery_sessions: sessions.get(..2).ok_or("disc")?.to_vec(),
+        heldout_sessions: sessions.get(2..).ok_or("held")?.to_vec(),
         candidates: Vec::new(),
         equivalent_candidate_aliases: 0,
         candidates_examined: 0,
@@ -568,26 +373,23 @@ pub(super) fn frozen_session_relative_report(
     })
 }
 
-fn assert_gate_accepts_frozen_schema(
-    frames: &mut [super::DecodedFrameOutput],
+fn screen_png(
+    frames: &[DecodedFrameOutput],
     report: &RelationalTransformReport,
+    schema_limits: RecordSchemaProposalLimits,
     work_limit: usize,
-    plaintext: &[u8],
-) -> TestResult<super::record_gate::AcceptedRecordSchema> {
+) -> TestResult<GateResult> {
     let mut cache = SchemaPlanCache::default();
-    let gate = cache.screen_candidate(
-        frames,
-        report,
-        SchemaCandidateOptions {
-            parser_format: ArtifactValidationFormat::Png,
-            schema_limits: RecordSchemaProposalLimits::default(),
-            artifact_policy: ArtifactValidationPolicy::default(),
-            work_limit,
-            job: None,
-            producer_rule: None,
-            structural_admission: None,
-        },
-    )?;
+    let opts = SchemaCandidateOptions {
+        parser_format: ArtifactValidationFormat::Png,
+        schema_limits,
+        artifact_policy: ArtifactValidationPolicy::default(),
+        work_limit,
+        job: None,
+        producer_rule: None,
+        structural_admission: None,
+    };
+    let gate = cache.screen_candidate(frames, report, opts)?;
     assert!(gate.work_bytes <= work_limit);
     assert_eq!(
         gate.status,
@@ -595,449 +397,270 @@ fn assert_gate_accepts_frozen_schema(
         "gate={:?}",
         gate.details
     );
-    assert!(
-        gate.details
-            .get("exact_artifact_matches")
-            .and_then(Value::as_u64)
-            .is_some_and(|matches| matches > 0)
-    );
-    let accepted = gate
-        .accepted_schema
-        .ok_or("exact artifact gate omitted the accepted record schema")?;
+    let matches = gate
+        .details
+        .get("exact_artifact_matches")
+        .and_then(Value::as_u64);
+    assert!(matches.is_some_and(|m| m > 0), "gate={:?}", gate.details);
+    Ok(gate)
+}
+
+fn assert_frame_ids(frames: &[DecodedFrameOutput], accepted: &AcceptedRecordSchema) -> TestResult {
+    assert_eq!(accepted.frame_identities.len(), frames.len());
+    for (idx, f) in frames.iter().enumerate() {
+        let id = accepted
+            .frame_identities
+            .get(idx)
+            .ok_or("missing identity")?;
+        assert_eq!(id.frame_index, idx);
+        assert_eq!(id.input_node_id, f.input_node_id);
+        assert_eq!(id.context, f.context);
+        assert_eq!(id.session_order, f.session_order);
+        assert_eq!(id.stream_offset, f.stream_offset);
+        assert_eq!(id.frame_byte_length, f.bytes.len());
+        assert_eq!(id.frame_bytes_sha256, sha256(&f.bytes));
+    }
+    Ok(())
+}
+
+fn assert_gate_accepts_frozen_schema(
+    frames: &mut [DecodedFrameOutput],
+    report: &RelationalTransformReport,
+    work_limit: usize,
+    plaintext: &[u8],
+) -> TestResult<AcceptedRecordSchema> {
+    let gate = screen_png(
+        frames,
+        report,
+        RecordSchemaProposalLimits::default(),
+        work_limit,
+    )?;
+    let accepted = gate.accepted_schema.ok_or("missing accepted schema")?;
     assert_eq!(
         accepted.frame_indices,
-        (0..frames.len()).collect::<Vec<_>>(),
-        "the accepted schema must preserve the complete ordered application set"
+        (0..frames.len()).collect::<Vec<_>>()
     );
-    assert_eq!(accepted.frame_identities.len(), frames.len());
-    for (frame_index, (identity, frame)) in accepted
-        .frame_identities
-        .iter()
-        .zip(frames.iter())
-        .enumerate()
-    {
-        assert_eq!(identity.frame_index, frame_index);
-        assert_eq!(identity.input_node_id, frame.input_node_id);
-        assert_eq!(identity.context, frame.context);
-        assert_eq!(identity.session_order, frame.session_order);
-        assert_eq!(identity.stream_offset, frame.stream_offset);
-        assert_eq!(identity.frame_byte_length, frame.bytes.len());
-        assert_eq!(identity.frame_bytes_sha256, sha256(&frame.bytes));
-    }
+    assert_frame_ids(frames, &accepted)?;
     assert_eq!(
         accepted.artifact_receipt.output_sha256.as_deref(),
-        Some(l2_workbench::sha256(plaintext).as_str())
+        Some(sha256(plaintext).as_str())
     );
     assert_eq!(
         accepted.artifact_receipt.output_length,
         Some(plaintext.len())
     );
-    assert_accepted_schema_uses_byte_identity(frames, &accepted)?;
+
+    // Gate evaluation uses index zero; final application assigns the retained candidate index
+    for f in frames.iter_mut() {
+        f.candidate_index = 7;
+    }
+    let hash_fn = |_: usize, f: &DecodedFrameOutput| Ok(sha256(&f.bytes).into());
+    assert!(validate_accepted_record_schema(7, frames, &accepted, hash_fn).is_ok());
+    let orig = frames.first().ok_or("no frame")?.bytes.clone();
+    *frames
+        .first_mut()
+        .and_then(|f| f.bytes.first_mut())
+        .ok_or("empty")? ^= 1;
+    assert!(validate_accepted_record_schema(7, frames, &accepted, hash_fn).is_err());
+    frames.first_mut().ok_or("missing frame")?.bytes = orig;
     Ok(accepted)
 }
 
-fn assert_accepted_schema_uses_byte_identity(
-    frames: &mut [super::DecodedFrameOutput],
-    accepted: &super::record_gate::AcceptedRecordSchema,
-) -> TestResult {
-    // Gate evaluation uses index zero; final application assigns the retained candidate index
-    for frame in frames.iter_mut() {
-        frame.candidate_index = 7;
-    }
-    assert!(
-        validate_accepted_record_schema(7, frames, accepted, |_, frame| Ok(l2_workbench::sha256(
-            &frame.bytes
-        )
-        .into()))
-        .is_ok(),
-        "the exact accepted bytes remain valid when the retained candidate index changes"
-    );
-    let original_bytes = frames
-        .first()
-        .ok_or("accepted schema has no frame to mutate")?
-        .bytes
-        .clone();
-    *frames
-        .first_mut()
-        .and_then(|frame| frame.bytes.first_mut())
-        .ok_or("accepted schema frame is empty")? ^= 1;
-    assert!(
-        validate_accepted_record_schema(7, frames, accepted, |_, frame| Ok(l2_workbench::sha256(
-            &frame.bytes
-        )
-        .into()))
-        .is_err(),
-        "changed decoded bytes must invalidate the accepted schema identity"
-    );
-    frames
-        .first_mut()
-        .ok_or("accepted schema frame is missing")?
-        .bytes = original_bytes;
-    Ok(())
-}
-
-fn assert_schema_report_cap_preserves_artifact(
-    frames: &[super::DecodedFrameOutput],
-    report: &RelationalTransformReport,
-    work_limit: usize,
-) -> TestResult {
-    let mut small_report_cap = RecordSchemaProposalLimits::default();
-    small_report_cap.discovery.max_survivors = 4;
-    let mut cache = SchemaPlanCache::default();
-    let gate = cache.screen_candidate(
-        frames,
-        report,
-        SchemaCandidateOptions {
-            parser_format: ArtifactValidationFormat::Png,
-            schema_limits: small_report_cap,
-            artifact_policy: ArtifactValidationPolicy::default(),
-            work_limit,
-            job: None,
-            producer_rule: None,
-            structural_admission: None,
-        },
-    )?;
-    assert_eq!(
-        gate.status,
-        GateStatus::ArtifactValidated,
-        "gate={:?}",
-        gate.details
-    );
-    assert!(gate.work_bytes <= work_limit);
-    assert!(
-        gate.details
-            .get("exact_artifact_matches")
-            .and_then(Value::as_u64)
-            .is_some_and(|matches| matches > 0),
-        "a low schema-detail cap must not hide a valid exact artifact: {:?}",
-        gate.details
-    );
-    Ok(())
-}
-
-fn assert_frozen_schema_is_used_for_final_assembly(
+fn assert_frozen_schema_final_assembly(
     mut case: Case,
-    frames: &[super::DecodedFrameOutput],
-    accepted: &super::record_gate::AcceptedRecordSchema,
+    frames: &[DecodedFrameOutput],
+    accepted: &AcceptedRecordSchema,
     candidate_index: usize,
-    expected_artifact: &[u8],
-) -> TestResult<()> {
-    let report_node_id = add_handoff_report(&mut case)?;
-    let frame_node_ids =
-        add_handoff_frames(&mut case, report_node_id, frames, accepted, candidate_index)?;
-    execute_frozen_schema_assembly(&mut case, report_node_id, &frame_node_ids, accepted)?;
-    assert_final_handoff_receipt(
-        &case,
-        report_node_id,
-        &frame_node_ids,
-        accepted,
-        expected_artifact,
-    )
-}
-
-fn add_handoff_report(case: &mut Case) -> TestResult<u64> {
-    Ok(case.add_bytes_node(
+    expected: &[u8],
+) -> TestResult {
+    let report_id = case.add_bytes_node(
         "recovery_relational_transform_report",
         b"accepted schema fixture",
         Vec::new(),
-        serde_json::json!({"fixture":"accepted schema handoff"}),
-    )?)
-}
-
-fn add_handoff_frames(
-    case: &mut Case,
-    report_node_id: u64,
-    frames: &[super::DecodedFrameOutput],
-    accepted: &super::record_gate::AcceptedRecordSchema,
-    candidate_index: usize,
-) -> TestResult<Vec<u64>> {
-    let mut frame_node_ids = Vec::new();
-    for (frame_index, frame) in frames.iter().enumerate() {
-        let identity = accepted
-            .frame_identities
-            .get(frame_index)
-            .ok_or("accepted frame identity is missing")?;
-        assert_eq!(identity.frame_index, frame_index);
-        assert_eq!(identity.input_node_id, frame.input_node_id);
-        assert_eq!(identity.context, frame.context);
-        assert_eq!(identity.session_order, frame.session_order);
-        assert_eq!(identity.stream_offset, frame.stream_offset);
-        assert_eq!(identity.frame_byte_length, frame.bytes.len());
-        assert_eq!(identity.frame_bytes_sha256, sha256(&frame.bytes));
-        assert_eq!(frame.candidate_index, candidate_index);
-
-        let frame_node_id = case.add_bytes_node(
+        json!({"fixture":"accepted schema handoff"}),
+    )?;
+    assert_frame_ids(frames, accepted)?;
+    let mut frame_ids = Vec::with_capacity(frames.len());
+    for f in frames {
+        assert_eq!(f.candidate_index, candidate_index);
+        let fid = case.add_bytes_node(
             super::DECODED_FRAME_KIND,
-            &frame.bytes,
+            &f.bytes,
             Vec::new(),
-            serde_json::json!({
-                "representation":"raw_bytes",
-                "relational_decoded_frame":true,
-                "logical_source_id":frame.context.source,
-                "relational_report_node_id":report_node_id,
-                "relational_candidate_index":frame.candidate_index,
-                "relational_parser_format":format!("{:?}", frame.parser_format),
-                "expected_session_orders":frame.expected_session_orders,
-                "session_node_id":frame.context.session,
-                "session_order":frame.session_order,
-                "direction_node_id":frame.direction_node_id,
-                "episode_node_id":frame.episode_node_id,
-                "stream_offset":frame.stream_offset,
-                "input_frame_node_id":frame.input_node_id,
-                "seed_sample":frame.seed_sample,
-                "payload_range":frame.payload_range,
-                "length":frame.bytes.len(),
-                "sha256":sha256(&frame.bytes),
+            json!({
+                "representation":"raw_bytes", "relational_decoded_frame":true,
+                "logical_source_id":f.context.source, "relational_report_node_id":report_id,
+                "relational_candidate_index":f.candidate_index, "relational_parser_format":format!("{:?}", f.parser_format),
+                "expected_session_orders":f.expected_session_orders, "session_node_id":f.context.session,
+                "session_order":f.session_order, "direction_node_id":f.direction_node_id,
+                "episode_node_id":f.episode_node_id, "stream_offset":f.stream_offset,
+                "input_frame_node_id":f.input_node_id, "seed_sample":f.seed_sample,
+                "payload_range":f.payload_range, "length":f.bytes.len(), "sha256":sha256(&f.bytes),
             }),
         )?;
-        case.add_edge(l2_workbench::evidence::Edge {
-            from: report_node_id,
-            to: frame_node_id,
+        case.add_edge(Edge {
+            from: report_id,
+            to: fid,
             relation: "supports_relational_frame".to_owned(),
             status: EvidenceStatus::Hypothesis,
             reason: "The accepted frozen schema applies to this exact decoded frame".to_owned(),
         })?;
-        frame_node_ids.push(frame_node_id);
+        frame_ids.push(fid);
     }
-    Ok(frame_node_ids)
-}
-
-fn execute_frozen_schema_assembly(
-    case: &mut Case,
-    report_node_id: u64,
-    frame_node_ids: &[u64],
-    accepted: &super::record_gate::AcceptedRecordSchema,
-) -> TestResult {
-    let plan = super::super::RecoveryPlan {
+    let plan = RecoveryPlan {
         discover_records: true,
-        ..super::super::RecoveryPlan::default()
+        ..RecoveryPlan::default()
     };
-    let policy = super::super::normal_policy(case)?;
-    let mut executor = super::super::test_support::build_executor(case, &plan, &policy)?;
-    executor.defer_record_schema_group(vec![(
-        frame_node_ids.to_vec(),
+    let policy = normal_policy(&case)?;
+    let mut exec = build_executor(&mut case, &plan, &policy)?;
+    exec.defer_record_schema_group(vec![(
+        frame_ids.clone(),
         accepted.schema.clone(),
-        report_node_id,
+        report_id,
     )])?;
-    assert!(executor.flush_pending_record_assemblies()?);
-
-    let candidate_id = executor
-        .coordinator
-        .pop_next()?
-        .ok_or("the frozen schema did not reach the assembly queue")?;
-    let candidate = executor
-        .coordinator
-        .candidate(candidate_id)
-        .ok_or("the frozen schema assembly candidate is missing")?;
+    assert!(exec.flush_pending_record_assemblies()?);
+    let cid = exec.coordinator.pop_next()?.ok_or("missing from queue")?;
+    let cand = exec.coordinator.candidate(cid).ok_or("missing candidate")?;
     assert_eq!(
-        candidate.task(),
-        &RecoveryTask::AssembleRecords(accepted.schema.clone()),
-        "the scheduler must carry the exact accepted schema without re-inference"
+        cand.task(),
+        &RecoveryTask::AssembleRecords(accepted.schema.clone())
     );
-    let candidate_inputs = candidate
+    let origins: Vec<_> = cand
         .inputs()
         .iter()
-        .map(|input| {
-            input.origin_node_ids().first().copied().ok_or_else(|| {
-                Box::<dyn Error>::from("frozen schema candidate input has no frame identity")
-            })
+        .map(|i| {
+            i.origin_node_ids()
+                .first()
+                .copied()
+                .ok_or_else(|| Box::<dyn Error>::from("origin"))
         })
-        .collect::<TestResult<Vec<_>>>()?;
-    assert_eq!(candidate_inputs, frame_node_ids);
-    executor.execute_candidate(candidate_id)?;
-    let _outcome = super::super::finish_executor(executor)?;
-    Ok(())
+        .collect::<TestResult<_>>()?;
+    assert_eq!(origins, frame_ids);
+    exec.execute_candidate(cid)?;
+    let _outcome = finish_executor(exec)?;
+    assert_final_handoff_receipt(&case, report_id, &frame_ids, accepted, expected)
+}
+
+fn node_blob_bytes(case: &Case, id: u64) -> TestResult<&[u8]> {
+    let blob_id = case
+        .node(id)
+        .ok_or("node")?
+        .blob
+        .as_deref()
+        .ok_or("no blob")?;
+    Ok(&case.blob(blob_id).ok_or("blob")?.bytes)
 }
 
 fn assert_final_handoff_receipt(
     case: &Case,
-    report_node_id: u64,
-    frame_node_ids: &[u64],
-    accepted: &super::record_gate::AcceptedRecordSchema,
-    expected_artifact: &[u8],
+    report_id: u64,
+    frame_ids: &[u64],
+    accepted: &AcceptedRecordSchema,
+    expected: &[u8],
 ) -> TestResult {
-    let selected_receipts = case
+    let selected: Vec<_> = case
         .edges()
         .iter()
-        .filter(|edge| {
-            edge.from == report_node_id && edge.relation == "record_schema_selected_from"
-        })
-        .map(|edge| edge.to)
-        .collect::<Vec<_>>();
-    assert_eq!(selected_receipts.len(), 1);
-    let receipt_node_id = selected_receipts
-        .first()
-        .copied()
-        .ok_or("the accepted schema receipt link is missing")?;
-    let receipt_node = case
-        .node(receipt_node_id)
-        .filter(|node| node.kind == "record_parse_receipt")
-        .ok_or("the accepted schema did not produce a parse receipt")?;
-    let receipt_blob_id = receipt_node
-        .blob
-        .as_deref()
-        .ok_or("the final parse receipt has no serialized report")?;
-    let receipt_blob = case
-        .blob(receipt_blob_id)
-        .ok_or("the final parse receipt bytes are missing")?;
-    let receipt: Value = serde_json::from_slice(&receipt_blob.bytes)?;
-    assert_receipt_input_identity(case, &receipt, frame_node_ids, accepted)?;
-    assert_receipt_artifact(case, &receipt, expected_artifact)?;
-    assert_record_assembly_links(case, receipt_node_id, frame_node_ids);
-    Ok(())
-}
+        .filter(|e| e.from == report_id && e.relation == "record_schema_selected_from")
+        .map(|e| e.to)
+        .collect();
+    assert_eq!(selected.len(), 1);
+    let rid = *selected.first().ok_or("receipt link")?;
+    let rnode = case
+        .node(rid)
+        .filter(|n| n.kind == "record_parse_receipt")
+        .ok_or("receipt")?;
+    let receipt: Value = serde_json::from_slice(node_blob_bytes(case, rnode.id)?)?;
 
-fn assert_receipt_input_identity(
-    case: &Case,
-    receipt: &Value,
-    frame_node_ids: &[u64],
-    accepted: &super::record_gate::AcceptedRecordSchema,
-) -> TestResult {
-    let schema_value = serde_json::to_value(&accepted.schema)?;
-    let input_receipts = receipt
+    let schema_val = serde_json::to_value(&accepted.schema)?;
+    let inputs = receipt
         .get("inputs")
         .and_then(Value::as_array)
-        .ok_or("the final parse receipt omitted its ordered inputs")?;
-    assert_eq!(input_receipts.len(), frame_node_ids.len());
-    for (input_index, (input, frame_node_id)) in
-        input_receipts.iter().zip(frame_node_ids.iter()).enumerate()
-    {
+        .ok_or("inputs")?;
+    assert_eq!(inputs.len(), frame_ids.len());
+    for (inp, &fid) in inputs.iter().zip(frame_ids) {
+        let hash = sha256(node_blob_bytes(case, fid)?);
+        assert_eq!(inp.get("input_node").and_then(Value::as_u64), Some(fid));
+        assert_eq!(inp.pointer("/parse/schema"), Some(&schema_val));
         assert_eq!(
-            input.get("input_node").and_then(Value::as_u64),
-            Some(*frame_node_id)
-        );
-        assert_eq!(input.pointer("/parse/schema"), Some(&schema_value));
-        let frame_node = case
-            .node(*frame_node_id)
-            .ok_or("final parse input frame is missing")?;
-        let frame_bytes = frame_node
-            .blob
-            .as_deref()
-            .and_then(|blob_id| case.blob(blob_id))
-            .ok_or("final parse input frame bytes are missing")?;
-        assert_eq!(
-            input.pointer("/parse/input_sha256").and_then(Value::as_str),
-            Some(l2_workbench::sha256(&frame_bytes.bytes).as_str()),
-            "receipt input {input_index} must bind the exact selected frame bytes"
+            inp.pointer("/parse/input_sha256").and_then(Value::as_str),
+            Some(hash.as_str())
         );
     }
-    Ok(())
-}
-
-fn assert_receipt_artifact(case: &Case, receipt: &Value, expected_artifact: &[u8]) -> TestResult {
-    let artifact_sha256 = l2_workbench::sha256(expected_artifact);
+    let sha = sha256(expected);
+    let exp_len = u64::try_from(expected.len()).ok();
     let groups = receipt
         .pointer("/assembly/groups")
         .and_then(Value::as_array)
-        .ok_or("the final assembly receipt omitted its groups")?;
-    assert!(groups.iter().any(|group| {
-        group.get("output_sha256").and_then(Value::as_str) == Some(artifact_sha256.as_str())
-            && group.get("output_length").and_then(Value::as_u64)
-                == u64::try_from(expected_artifact.len()).ok()
+        .ok_or("groups")?;
+    assert!(groups.iter().any(|g| {
+        g.get("output_sha256").and_then(Value::as_str) == Some(sha.as_str())
+            && g.get("output_length").and_then(Value::as_u64) == exp_len
     }));
-    assert!(
-        case.nodes().iter().any(|node| {
-            matches!(node.kind.as_str(), "record_candidate" | "record_object")
-                && node
-                    .blob
-                    .as_deref()
-                    .and_then(|blob_id| case.blob(blob_id))
-                    .is_some_and(|blob| blob.bytes == expected_artifact)
-        }),
-        "the exact parser-validated bytes should be retained as a record candidate when no terminal sequence is supplied"
-    );
+    assert!(case.nodes().iter().any(|n| {
+        matches!(n.kind.as_str(), "record_candidate" | "record_object")
+            && n.blob
+                .as_deref()
+                .and_then(|id| case.blob(id))
+                .is_some_and(|b| b.bytes == expected)
+    }));
+    for &fid in frame_ids {
+        assert!(
+            case.edges()
+                .iter()
+                .any(|e| e.from == rid && e.to == fid && e.relation == "record_assembly")
+        );
+    }
     Ok(())
 }
 
-fn assert_record_assembly_links(case: &Case, receipt_node_id: u64, frame_node_ids: &[u64]) {
-    for frame_node_id in frame_node_ids {
-        assert!(case.edges().iter().any(|edge| {
-            edge.from == receipt_node_id
-                && edge.to == *frame_node_id
-                && edge.relation == "record_assembly"
-        }));
-    }
+fn be_u16_at(bytes: &[u8], start: usize) -> TestResult<u16> {
+    let end = start.checked_add(2).ok_or("u16 offset overflow")?;
+    Ok(u16::from_be_bytes(
+        bytes.get(start..end).ok_or("u16 truncated")?.try_into()?,
+    ))
 }
 
 fn assert_replayed_frames_match_fixture(
-    frames: &[super::DecodedFrameOutput],
+    frames: &[DecodedFrameOutput],
     inputs: &[ReplayMessage],
     plaintext: &[u8],
 ) -> TestResult {
-    let mut input_payload_lengths = std::collections::BTreeMap::new();
-    for input in inputs {
-        if input.bytes.get(3..5) != Some(&[0xb2, 0x39]) {
-            continue;
-        }
-        let sequence = u16::from_be_bytes(
-            input
-                .bytes
-                .get(5..7)
-                .ok_or("fixture payload sequence is missing")?
-                .try_into()?,
-        );
-        input_payload_lengths.insert(
-            sequence,
-            input
+    let mut lens = BTreeMap::new();
+    for inp in inputs {
+        if inp.bytes.get(3..5) == Some(&[0xb2, 0x39]) {
+            let len = inp
                 .bytes
                 .len()
                 .checked_sub(10)
-                .ok_or("fixture payload header exceeds its record")?,
-        );
+                .ok_or("header exceeds record")?;
+            lens.insert(be_u16_at(&inp.bytes, 5)?, len);
+        }
     }
-
-    let boundaries = [
-        0,
-        plaintext.len() / 5,
-        plaintext.len() * 2 / 5,
-        plaintext.len() * 3 / 5,
-        plaintext.len(),
-    ];
-    let mut decoded_fragments = Vec::new();
-    for frame in frames {
-        let sequence = u16::from_be_bytes(
-            frame
-                .bytes
-                .get(5..7)
-                .ok_or("replayed frame sequence is missing")?
-                .try_into()?,
-        );
-        let artifact_part = usize::from(sequence / 2);
-        let part_start = *boundaries
-            .get(artifact_part)
-            .ok_or("replayed frame artifact part is invalid")?;
-        let fragment_start = if sequence.is_multiple_of(2) {
-            part_start
+    let n = plaintext.len();
+    let bounds = [0, n / 5, n * 2 / 5, n * 3 / 5, n];
+    let mut frags = Vec::with_capacity(frames.len());
+    for f in frames {
+        let seq = be_u16_at(&f.bytes, 5)?;
+        let base = *bounds.get(usize::from(seq / 2)).ok_or("invalid part")?;
+        let start = if seq.is_multiple_of(2) {
+            base
         } else {
-            part_start
-                .checked_add(
-                    *input_payload_lengths
-                        .get(&(sequence - 1))
-                        .ok_or("first payload fragment length is missing")?,
-                )
-                .ok_or("replayed fragment start overflowed")?
+            let prev = *lens.get(&(seq - 1)).ok_or("first fragment missing")?;
+            base.checked_add(prev).ok_or("start overflow")?
         };
-        let fragment_length = *input_payload_lengths
-            .get(&sequence)
-            .ok_or("replayed payload length is missing")?;
-        let fragment_end = fragment_start
-            .checked_add(fragment_length)
-            .ok_or("replayed fragment end overflowed")?;
-        let expected = plaintext
-            .get(fragment_start..fragment_end)
-            .ok_or("expected plaintext fragment is outside the artifact")?;
-        let actual = frame
-            .bytes
-            .get(10..)
-            .ok_or("replayed frame payload is missing")?;
-        assert_eq!(actual, expected, "sequence {sequence} decoded incorrectly");
-        decoded_fragments.push((sequence, actual.to_vec()));
+        let len = *lens.get(&seq).ok_or("length missing")?;
+        let end = start.checked_add(len).ok_or("end overflow")?;
+        let actual = f.bytes.get(10..).ok_or("payload missing")?;
+        assert_eq!(
+            actual,
+            plaintext.get(start..end).ok_or("outside artifact")?,
+            "seq {seq}"
+        );
+        frags.push((seq, actual));
     }
-    decoded_fragments.sort_unstable_by_key(|(sequence, _)| *sequence);
-    let mut reassembled = Vec::new();
-    for (_, fragment) in decoded_fragments {
-        reassembled.extend_from_slice(&fragment);
-    }
+    frags.sort_unstable_by_key(|&(seq, _)| seq);
+    let reassembled: Vec<u8> = frags.into_iter().flat_map(|(_, b)| b).copied().collect();
     assert_eq!(reassembled, plaintext);
     Ok(())
 }
@@ -1052,102 +675,73 @@ pub(super) struct ReplayMessage {
     pub(super) bytes: Vec<u8>,
 }
 
+fn contains_child(case: &Case, parent: u64) -> TestResult<u64> {
+    case.edges()
+        .iter()
+        .find(|e| e.from == parent && e.relation == "contains")
+        .map(|e| e.to)
+        .ok_or_else(|| "fixture session child missing".into())
+}
+
 pub(super) fn session_relative_messages(
     case: &Case,
     episodes: &[u64],
 ) -> Result<Vec<ReplayMessage>, Box<dyn Error>> {
-    let mut samples = Vec::new();
-    for (session_order, episode_node_id) in episodes.iter().copied().enumerate() {
-        let direction_node_id = case
-            .edges()
-            .iter()
-            .find(|edge| edge.from == episode_node_id && edge.relation == "contains")
-            .map(|edge| edge.to)
-            .ok_or("fixture session direction is missing")?;
-        let run_node_id = case
-            .edges()
-            .iter()
-            .find(|edge| edge.from == direction_node_id && edge.relation == "contains")
-            .map(|edge| edge.to)
-            .ok_or("fixture session run is missing")?;
-        let run = case
-            .node(run_node_id)
-            .ok_or("fixture session run node is missing")?;
-        let blob_id = run.blob.as_deref().ok_or("fixture run has no bytes")?;
-        let wire = &case
-            .blob(blob_id)
-            .ok_or("fixture run blob is missing")?
-            .bytes;
-        let source = run
-            .ranges
-            .first()
-            .map(|range| range.source.clone())
-            .ok_or("fixture run has no source identity")?;
-        let scope = serde_json::to_string(
-            run_context_scope(case, episode_node_id).ok_or("fixture session scope is missing")?,
-        )?;
-        let context = MessageContext {
+    let mut out = Vec::new();
+    for (idx, &ep) in episodes.iter().enumerate() {
+        let dir = contains_child(case, ep)?;
+        let run_id = contains_child(case, dir)?;
+        let run = case.node(run_id).ok_or("run node")?;
+        let wire = node_blob_bytes(case, run_id)?;
+        let source = run.ranges.first().ok_or("run source")?.source.clone();
+        let scope_v = case
+            .node(ep)
+            .and_then(|n| n.details.get("scope"))
+            .ok_or("scope")?;
+        let ctx = MessageContext {
             source,
-            scope,
-            session: episode_node_id,
+            scope: serde_json::to_string(scope_v)?,
+            session: ep,
             direction: Direction::FirstToSecond,
         };
-        let session_order = u64::try_from(session_order)
-            .ok()
-            .and_then(|order| order.checked_add(1))
-            .ok_or("fixture session order overflowed")?;
-        let mut stream_offset = 0_usize;
-        while stream_offset < wire.len() {
-            let prefix_end = stream_offset
+        let ord = u64::try_from(idx)?.checked_add(1).ok_or("order overflow")?;
+        let mut off = 0_usize;
+        while off < wire.len() {
+            let body = usize::from(be_u16_at(wire, off)?);
+            let end = off
                 .checked_add(2)
-                .ok_or("fixture record prefix overflowed")?;
-            let prefix = wire
-                .get(stream_offset..prefix_end)
-                .ok_or("fixture record prefix is truncated")?;
-            let body_length = usize::from(u16::from_be_bytes(prefix.try_into()?));
-            let record_end = prefix_end
-                .checked_add(body_length)
-                .ok_or("fixture record length overflowed")?;
-            let bytes = wire
-                .get(stream_offset..record_end)
-                .ok_or("fixture record is truncated")?
-                .to_vec();
-            let sample = u64::try_from(samples.len())?
-                .checked_add(1)
-                .ok_or("fixture sample identity overflowed")?;
-            samples.push(ReplayMessage {
+                .and_then(|v| v.checked_add(body))
+                .ok_or("rec")?;
+            let sample = u64::try_from(out.len())?.checked_add(1).ok_or("sample")?;
+            let bytes = wire.get(off..end).ok_or("truncated")?.to_vec();
+            out.push(ReplayMessage {
                 sample,
-                context: context.clone(),
-                session_order,
-                direction_node_id,
-                episode_node_id,
-                stream_offset,
+                context: ctx.clone(),
+                session_order: ord,
+                direction_node_id: dir,
+                episode_node_id: ep,
+                stream_offset: off,
                 bytes,
             });
-            stream_offset = record_end;
+            off = end;
         }
     }
-    Ok(samples)
-}
-
-fn run_context_scope(case: &Case, episode_node_id: u64) -> Option<&Value> {
-    case.node(episode_node_id)?.details.get("scope")
+    Ok(out)
 }
 
 pub(super) fn session_ids(samples: &[ReplayMessage]) -> Vec<RelationalSessionId> {
-    let mut sessions = Vec::new();
-    for sample in samples {
+    let mut sessions: Vec<RelationalSessionId> = Vec::new();
+    for s in samples {
         if sessions
             .last()
-            .is_some_and(|session: &RelationalSessionId| session.session == sample.context.session)
+            .is_none_or(|l| l.session != s.context.session)
         {
-            continue;
+            sessions.push(RelationalSessionId {
+                source: s.context.source.clone(),
+                scope: s.context.scope.clone(),
+                session: s.context.session,
+            });
         }
-        sessions.push(RelationalSessionId {
-            source: sample.context.source.clone(),
-            scope: sample.context.scope.clone(),
-            session: sample.context.session,
-        });
     }
     sessions
 }
@@ -1156,55 +750,46 @@ fn candidate_with_outputs(
     bytes: &[u8],
     sessions: &[RelationalSessionId; 3],
 ) -> (RelationalTransformCandidate, Vec<RelationalAppliedOutput>) {
-    let outputs = sessions
+    let outputs: Vec<_> = sessions
         .iter()
         .enumerate()
-        .map(|(index, session)| {
-            let sample = 101 + u64::try_from(index).unwrap_or_default();
+        .map(|(i, s)| {
+            let id = 101 + u64::try_from(i).unwrap_or_default();
             RelationalAppliedOutput {
-                session: session.clone(),
-                session_order: session.session,
-                seed_sample: sample.saturating_add(100),
-                payload_mappings: vec![RelationalOutputMapping {
-                    sample,
-                    source_range: ByteRange { start: 4, end: 9 },
-                    output_range: ByteRange {
-                        start: 0,
-                        end: bytes.len(),
-                    },
-                }],
+                session: s.clone(),
+                session_order: s.session,
+                seed_sample: id.saturating_add(100),
+                payload_mappings: vec![map_spec((id, 4, 9, 0, bytes.len()))],
                 bytes: bytes.to_vec(),
                 parser_validation_deferred: true,
                 work_bytes: 0,
             }
         })
-        .collect::<Vec<_>>();
-    let checks = outputs
+        .collect();
+    let checks: Vec<_> = outputs
         .iter()
-        .map(|output| RelationalSessionCheck {
-            session: output.session.clone(),
-            seed_sample: Some(output.seed_sample),
-            payload_samples: output
-                .payload_mappings
-                .iter()
-                .map(|mapping| mapping.sample)
-                .collect(),
+        .map(|o| RelationalSessionCheck {
+            session: o.session.clone(),
+            seed_sample: Some(o.seed_sample),
+            payload_samples: o.payload_mappings.iter().map(|m| m.sample).collect(),
             status: RelationalFitStatus::TransformConstraintsSatisfied,
-            output_length: Some(output.bytes.len()),
-            output_sha256: Some(sha256(&output.bytes)),
+            output_length: Some(o.bytes.len()),
+            output_sha256: Some(sha256(&o.bytes)),
             falsification: None,
         })
-        .collect::<Vec<_>>();
+        .collect();
+    let fit = |c: Vec<RelationalSessionCheck>| RelationalFit {
+        status: RelationalFitStatus::TransformConstraintsSatisfied,
+        supported_sessions: c.iter().map(|x| x.session.clone()).collect(),
+        contradicted_sessions: Vec::new(),
+        unresolved_sessions: Vec::new(),
+        checks: c,
+    };
     let candidate = RelationalTransformCandidate {
         rule: RelationalTransformRule {
-            seed_locator: locator(0),
-            payload_locator: locator(4),
-            operation: RelationalOperationTemplate::Sha256CounterXor(RelationalSha256CounterXor {
-                initial_counter: 0,
-                counter_width: CounterWidth::OneByte,
-                counter_byte_order: CounterByteOrder::BigEndian,
-                seed_order: SeedCounterOrder::SeedThenCounter,
-            }),
+            seed_locator: loc(0, &[0x4d], 0, None),
+            payload_locator: loc(0, &[0x4d], 4, None),
+            operation: xor_op(),
             counter_reset: RelationalCounterReset::Continuous,
             parser_scope: RelationalParserScope::AcrossSessions,
             parser_format: ArtifactValidationFormat::Png,
@@ -1216,28 +801,6 @@ fn candidate_with_outputs(
     (candidate, outputs)
 }
 
-fn fit(checks: Vec<RelationalSessionCheck>) -> RelationalFit {
-    RelationalFit {
-        status: RelationalFitStatus::TransformConstraintsSatisfied,
-        supported_sessions: checks.iter().map(|check| check.session.clone()).collect(),
-        contradicted_sessions: Vec::new(),
-        unresolved_sessions: Vec::new(),
-        checks,
-    }
-}
-
-fn locator(value_offset: usize) -> RelationalByteRangeLocator {
-    RelationalByteRangeLocator {
-        coordinate_basis: RelationalCoordinateBasis::MessageStartV1,
-        direction: Direction::FirstToSecond,
-        marker_offset: 0,
-        marker: vec![0x4d],
-        value_offset,
-        value_length: None,
-        declared_length: None,
-    }
-}
-
 fn session(session: u64) -> RelationalSessionId {
     RelationalSessionId {
         source: "source".to_owned(),
@@ -1246,11 +809,11 @@ fn session(session: u64) -> RelationalSessionId {
     }
 }
 
-fn message_context(session: &RelationalSessionId) -> MessageContext {
+fn message_context(s: &RelationalSessionId) -> MessageContext {
     MessageContext {
-        source: session.source.clone(),
-        scope: session.scope.clone(),
-        session: session.session,
+        source: s.source.clone(),
+        scope: s.scope.clone(),
+        session: s.session,
         direction: Direction::FirstToSecond,
     }
 }

@@ -7,6 +7,7 @@ mod case_index_memory;
 #[cfg(test)]
 #[path = "../../../tests/workbench/recovery_case_index.rs"]
 mod case_index_tests;
+mod case_input;
 mod case_scan;
 mod checkpoint;
 #[cfg(test)]

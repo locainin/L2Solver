@@ -1,14 +1,26 @@
-use super::{assert_error_contains, fixture, fixture_with_failed_glossary, produce, run};
+use super::{
+    assert_error_contains, fixture, fixture_with_failed_glossary, produce, produce_fixture, run,
+};
 use l2_workbench::{sha256, tshark::TsharkReport};
 use std::{error::Error, fs};
 
+fn default_report() -> Result<TsharkReport, Box<dyn Error>> {
+    Ok(serde_json::from_value(produce_fixture(b"1\n", 1)?)?)
+}
+
+fn decode_arguments(report: &mut TsharkReport) -> Result<&mut Vec<String>, Box<dyn Error>> {
+    Ok(&mut report
+        .tool
+        .invocations
+        .iter_mut()
+        .find(|invocation| invocation.phase == "decode")
+        .ok_or("decode invocation missing")?
+        .argv)
+}
+
 #[test]
 fn glossary_inspection_accepts_older_parser_and_records_evidence() -> Result<(), Box<dyn Error>> {
-    let directory = tempfile::tempdir()?;
-    let options = fixture(directory.path(), b"1\n", &super::packets(1))?;
-
-    let report: TsharkReport = serde_json::from_value(produce(&options)?)?;
-
+    let report = default_report()?;
     for (phase, glossary) in [("plugins", "plugins"), ("preferences", "currentprefs")] {
         let invocation = report
             .tool
@@ -59,7 +71,6 @@ fn glossary_inspection_reports_inventory_and_preference_failures() -> Result<(),
         let options =
             fixture_with_failed_glossary(directory.path(), b"1\n", &super::packets(1), glossary)?;
         let mut output = Vec::new();
-
         let error = match run(&options, &mut output) {
             Ok(_) => return Err(format!("{phase} failure was accepted").into()),
             Err(error) => error.to_string(),
@@ -74,22 +85,9 @@ fn glossary_inspection_reports_inventory_and_preference_failures() -> Result<(),
     Ok(())
 }
 
-fn decode_arguments(report: &mut TsharkReport) -> Result<&mut Vec<String>, Box<dyn Error>> {
-    Ok(&mut report
-        .tool
-        .invocations
-        .iter_mut()
-        .find(|invocation| invocation.phase == "decode")
-        .ok_or("decode invocation missing")?
-        .argv)
-}
-
 #[test]
 fn consumer_receipts_missing_required_options() -> Result<(), Box<dyn Error>> {
-    let directory = tempfile::tempdir()?;
-    let options = fixture(directory.path(), b"1\n", &super::packets(1))?;
-    let report: TsharkReport = serde_json::from_value(produce(&options)?)?;
-
+    let report = default_report()?;
     for option in ["-n", "-2", "-q", "-C", "-r", "-T", "--no-duplicate-keys"] {
         let mut incomplete = report.clone();
         let arguments = decode_arguments(&mut incomplete)?;
@@ -98,7 +96,6 @@ fn consumer_receipts_missing_required_options() -> Result<(), Box<dyn Error>> {
             .position(|argument| argument == option)
             .ok_or("required decode option missing from the producer")?;
         arguments.remove(position);
-
         assert_error_contains(incomplete.validate(), "decode invocation")?;
     }
     Ok(())
@@ -106,10 +103,7 @@ fn consumer_receipts_missing_required_options() -> Result<(), Box<dyn Error>> {
 
 #[test]
 fn consumer_changed_profile_source_format() -> Result<(), Box<dyn Error>> {
-    let directory = tempfile::tempdir()?;
-    let options = fixture(directory.path(), b"1\n", &super::packets(1))?;
-    let report: TsharkReport = serde_json::from_value(produce(&options)?)?;
-
+    let report = default_report()?;
     for (option, changed_value) in [
         ("-C", "different-profile"),
         ("-r", "different-capture.pcap"),
@@ -124,7 +118,6 @@ fn consumer_changed_profile_source_format() -> Result<(), Box<dyn Error>> {
         *arguments
             .get_mut(position + 1)
             .ok_or("decode option value missing")? = changed_value.to_owned();
-
         assert_error_contains(changed.validate(), "decode invocation")?;
     }
     Ok(())
@@ -132,17 +125,13 @@ fn consumer_changed_profile_source_format() -> Result<(), Box<dyn Error>> {
 
 #[test]
 fn consumer_keylog_without_declared() -> Result<(), Box<dyn Error>> {
-    let directory = tempfile::tempdir()?;
-    let options = fixture(directory.path(), b"1\n", &super::packets(1))?;
-    let report: TsharkReport = serde_json::from_value(produce(&options)?)?;
-
+    let report = default_report()?;
     for keylog in [
         "tls.keylog_file:<keylog-snapshot>",
         "tls.keylog_file:undeclared-keylog",
     ] {
         let mut changed = report.clone();
         decode_arguments(&mut changed)?.extend(["-o".to_owned(), keylog.to_owned()]);
-
         assert_error_contains(changed.validate(), "decode invocation")?;
     }
     Ok(())
@@ -170,7 +159,6 @@ fn consumer_requires_recorded_snapshot_binding() -> Result<(), Box<dyn Error>> {
             .iter_mut()
             .find(|argument| argument.starts_with("tls.keylog_file:"))
             .ok_or("producer keylog option missing")? = keylog.to_owned();
-
         assert_error_contains(changed.validate(), "decode invocation")?;
     }
     Ok(())
@@ -178,9 +166,7 @@ fn consumer_requires_recorded_snapshot_binding() -> Result<(), Box<dyn Error>> {
 
 #[test]
 fn consumer_uses_profile_name_invocations() -> Result<(), Box<dyn Error>> {
-    let directory = tempfile::tempdir()?;
-    let options = fixture(directory.path(), b"1\n", &super::packets(1))?;
-    let mut report: TsharkReport = serde_json::from_value(produce(&options)?)?;
+    let mut report = default_report()?;
     let profile = std::mem::replace(
         &mut report.tool.profile.name,
         "alternate-profile".to_owned(),
@@ -192,17 +178,13 @@ fn consumer_uses_profile_name_invocations() -> Result<(), Box<dyn Error>> {
             }
         }
     }
-
     report.validate()?;
     Ok(())
 }
 
 #[test]
 fn uses_stable_offline_profile() -> Result<(), Box<dyn Error>> {
-    let directory = tempfile::tempdir()?;
-    let options = fixture(directory.path(), b"1\n", &super::packets(1))?;
-    let report: TsharkReport = serde_json::from_value(produce(&options)?)?;
-
+    let report = default_report()?;
     assert_eq!(report.tool.profile.name, "l2solver-offline");
     assert!(report.tool.invocations.iter().all(|invocation| {
         invocation

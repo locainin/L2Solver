@@ -1,30 +1,32 @@
 use super::{
     VerifiedExecutable, Workspace, descriptor_source, open_trusted_directory, validate_directory,
 };
+use rustix::fs::{OFlags, fcntl_getfl};
 use rustix::io::{FdFlags, fcntl_getfd};
 use std::{
     error::Error,
     ffi::OsStr,
     fs::{self, File, Permissions},
-    io::{Read, Write},
+    io::{self, Read, Write},
     os::unix::fs::{MetadataExt, PermissionsExt, symlink},
     path::Path,
     process::Command,
 };
 
-fn set_mode(path: &Path, mode: u32) -> Result<(), Box<dyn Error>> {
-    fs::set_permissions(path, Permissions::from_mode(mode))?;
-    Ok(())
+fn set_mode(path: &Path, mode: u32) -> io::Result<()> {
+    fs::set_permissions(path, Permissions::from_mode(mode))
 }
 
-fn write_executable(path: &Path, contents: &[u8]) -> Result<(), Box<dyn Error>> {
+fn write_executable(path: &Path, contents: &[u8]) -> io::Result<()> {
     fs::write(path, contents)?;
     set_mode(path, 0o755)
 }
 
 #[test]
-fn private_file_access_exclusivity() -> Result<(), Box<dyn Error>> {
+fn private_file_access_leaf_and_symlink() -> Result<(), Box<dyn Error>> {
     let parent = tempfile::tempdir()?;
+    let outside = parent.path().join("outside");
+    fs::write(&outside, b"unchanged")?;
     let workspace = Workspace::new(Some(parent.path()))?;
     assert_eq!(workspace.handle.metadata()?.mode() & 0o077, 0);
     let mut file = workspace.create_file(OsStr::new("capture"))?;
@@ -37,34 +39,20 @@ fn private_file_access_exclusivity() -> Result<(), Box<dyn Error>> {
             .create_file(OsStr::new("capture"))
             .err()
             .map(|error| error.kind()),
-        Some(std::io::ErrorKind::AlreadyExists)
+        Some(io::ErrorKind::AlreadyExists)
     );
-    Ok(())
-}
-
-#[test]
-fn private_file_leaf_validation() -> Result<(), Box<dyn Error>> {
-    let parent = tempfile::tempdir()?;
-    let workspace = Workspace::new(Some(parent.path()))?;
     for name in ["", ".", "..", "/absolute", "nested/file", "name/", "name/."] {
-        let error = workspace.create_file(OsStr::new(name)).err();
         assert_eq!(
-            error.map(|error| error.kind()),
-            Some(std::io::ErrorKind::InvalidInput),
+            workspace
+                .create_file(OsStr::new(name))
+                .err()
+                .map(|error| error.kind()),
+            Some(io::ErrorKind::InvalidInput),
             "name {name:?}"
         );
     }
-    Ok(())
-}
-
-#[test]
-fn private_file_symlink_rejection() -> Result<(), Box<dyn Error>> {
-    let parent = tempfile::tempdir()?;
-    let outside = parent.path().join("outside");
-    fs::write(&outside, b"unchanged")?;
-    let workspace = Workspace::new(Some(parent.path()))?;
-    symlink(&outside, workspace.path().join("capture"))?;
-    assert!(workspace.create_file(OsStr::new("capture")).is_err());
+    symlink(&outside, workspace.path().join("link-capture"))?;
+    assert!(workspace.create_file(OsStr::new("link-capture")).is_err());
     assert_eq!(fs::read(outside)?, b"unchanged");
     Ok(())
 }
@@ -82,7 +70,12 @@ fn private_file_umasks() -> Result<(), Box<dyn Error>> {
     let executable = std::env::current_exe()?;
     for mask in ["022", "077"] {
         let status = Command::new("sh")
-            .args(["-c", "umask \"$1\"; exec \"$2\" --exact workbench::tshark::secure_files::tests::private_file_umasks", "umask-check", mask])
+            .args([
+                "-c",
+                "umask \"$1\"; exec \"$2\" --exact workbench::tshark::secure_files::tests::private_file_umasks",
+                "umask-check",
+                mask,
+            ])
             .arg(&executable)
             .env(CHILD, "1")
             .status()?;
@@ -92,21 +85,16 @@ fn private_file_umasks() -> Result<(), Box<dyn Error>> {
 }
 
 #[test]
-fn workspace_ancestry_rejection() -> Result<(), Box<dyn Error>> {
+fn workspace_ancestry_and_sticky_parents() -> Result<(), Box<dyn Error>> {
     let parent = tempfile::tempdir()?;
-    let unsafe_directory = parent.path().join("unsafe");
-    let child = unsafe_directory.join("child");
+    let unsafe_dir = parent.path().join("unsafe");
+    let child = unsafe_dir.join("child");
     fs::create_dir_all(&child)?;
-    set_mode(&unsafe_directory, 0o777)?;
-    assert!(Workspace::new(Some(&unsafe_directory)).is_err());
+    set_mode(&unsafe_dir, 0o777)?;
+    assert!(Workspace::new(Some(&unsafe_dir)).is_err());
     assert!(Workspace::new(Some(&child)).is_err());
     assert_eq!(fs::read_dir(&child)?.count(), 0);
-    Ok(())
-}
 
-#[test]
-fn trusted_sticky_parent() -> Result<(), Box<dyn Error>> {
-    let parent = tempfile::tempdir()?;
     let sticky = parent.path().join("sticky");
     fs::create_dir(&sticky)?;
     set_mode(&sticky, 0o1777)?;
@@ -117,18 +105,14 @@ fn trusted_sticky_parent() -> Result<(), Box<dyn Error>> {
         path
     };
     assert!(!path.exists(), "workspace was not cleaned up");
-    Ok(())
-}
 
-#[test]
-fn foreign_sticky_owner() -> Result<(), Box<dyn Error>> {
-    let parent = tempfile::tempdir()?;
-    set_mode(parent.path(), 0o1777)?;
-    let directory = File::open(parent.path())?;
-    let mut metadata = rustix::fs::fstat(directory)?;
+    let mut metadata = rustix::fs::fstat(File::open(&sticky)?)?;
     validate_directory(&metadata)?;
-    let current_uid = rustix::process::geteuid().as_raw();
-    metadata.st_uid = if current_uid == 1 { 2 } else { 1 };
+    metadata.st_uid = if rustix::process::geteuid().as_raw() == 1 {
+        2
+    } else {
+        1
+    };
     assert!(validate_directory(&metadata).is_err());
     Ok(())
 }
@@ -165,11 +149,12 @@ fn workspace_close_error() -> Result<(), Box<dyn Error>> {
     let parent = fixture.path().join("parent");
     fs::create_dir(&parent)?;
     let workspace = Workspace::new(Some(&parent))?;
-    let name = workspace
-        .path()
-        .file_name()
-        .ok_or("workspace name missing")?;
-    let directory = parent.join(name);
+    let directory = parent.join(
+        workspace
+            .path()
+            .file_name()
+            .ok_or("workspace name missing")?,
+    );
 
     // Restore permissions before checking the result so cleanup can finish
     set_mode(&parent, 0o500)?;
@@ -180,18 +165,25 @@ fn workspace_close_error() -> Result<(), Box<dyn Error>> {
     }
     assert_eq!(
         result.err().map(|error| error.kind()),
-        Some(std::io::ErrorKind::PermissionDenied)
+        Some(io::ErrorKind::PermissionDenied)
     );
     Ok(())
 }
 
 #[test]
-fn executable_type_permissions() -> Result<(), Box<dyn Error>> {
+fn executable_permissions_ancestry_and_symlinks() -> Result<(), Box<dyn Error>> {
     let parent = tempfile::tempdir()?;
     let executable = parent.path().join("tool");
     write_executable(&executable, b"tool")?;
     let selected = VerifiedExecutable::open(&executable)?;
     assert_eq!(fs::read(descriptor_source(&selected.file)?)?, b"tool");
+
+    let link = parent.path().join("link");
+    symlink(&executable, &link)?;
+    let linked = VerifiedExecutable::open(&link)?;
+    assert_eq!(linked.path, executable.canonicalize()?);
+    assert_eq!(fs::read(descriptor_source(&linked.file)?)?, b"tool");
+
     for mode in [0o644, 0o775, 0o757, 0o4755, 0o2755] {
         set_mode(&executable, mode)?;
         assert!(
@@ -200,58 +192,30 @@ fn executable_type_permissions() -> Result<(), Box<dyn Error>> {
         );
     }
     assert!(VerifiedExecutable::open(parent.path()).is_err());
+
+    let unsafe_dir = parent.path().join("unsafe");
+    fs::create_dir(&unsafe_dir)?;
+    let unsafe_tool = unsafe_dir.join("tool");
+    write_executable(&unsafe_tool, b"tool")?;
+    set_mode(&unsafe_dir, 0o777)?;
+    assert!(VerifiedExecutable::open(&unsafe_tool).is_err());
     Ok(())
 }
 
 #[test]
-fn executable_path_flags() -> Result<(), Box<dyn Error>> {
-    use rustix::fs::{OFlags, fcntl_getfl};
-
+fn path_and_trusted_directory_flags() -> Result<(), Box<dyn Error>> {
     let directory = tempfile::tempdir()?;
     fs::write(directory.path().join("file"), b"executable")?;
     symlink("file", directory.path().join("link"))?;
-    let parent = File::open(directory.path())?;
-    let candidate = super::open_path_inode(&parent, OsStr::new("link"))?;
+    let candidate = super::open_path_inode(&File::open(directory.path())?, OsStr::new("link"))?;
     assert!(candidate.metadata()?.file_type().is_symlink());
     assert!(fcntl_getfd(&candidate)?.contains(FdFlags::CLOEXEC));
     assert!(fcntl_getfl(&candidate)?.contains(OFlags::PATH | OFlags::NOFOLLOW));
-    Ok(())
-}
 
-#[test]
-fn executable_ancestry_rejection() -> Result<(), Box<dyn Error>> {
-    let parent = tempfile::tempdir()?;
-    let unsafe_directory = parent.path().join("unsafe");
-    fs::create_dir(&unsafe_directory)?;
-    let executable = unsafe_directory.join("tool");
-    write_executable(&executable, b"tool")?;
-    set_mode(&unsafe_directory, 0o777)?;
-    assert!(VerifiedExecutable::open(&executable).is_err());
-    Ok(())
-}
-
-#[test]
-fn trusted_executable_symlink() -> Result<(), Box<dyn Error>> {
-    let parent = tempfile::tempdir()?;
-    let executable = parent.path().join("tool");
-    let link = parent.path().join("link");
-    write_executable(&executable, b"tool")?;
-    symlink(&executable, &link)?;
-    let selected = VerifiedExecutable::open(&link)?;
-    assert_eq!(selected.path, executable.canonicalize()?);
-    assert_eq!(fs::read(descriptor_source(&selected.file)?)?, b"tool");
-    Ok(())
-}
-
-#[test]
-fn trusted_directory_flags() -> Result<(), Box<dyn Error>> {
-    use rustix::fs::{OFlags, fcntl_getfl};
-
-    let parent = tempfile::tempdir()?;
-    for path in [Path::new("/"), parent.path()] {
-        let directory = open_trusted_directory(path)?;
-        assert!(fcntl_getfd(&directory)?.contains(FdFlags::CLOEXEC));
-        assert!(fcntl_getfl(&directory)?.contains(OFlags::DIRECTORY | OFlags::NOFOLLOW));
+    for path in [Path::new("/"), directory.path()] {
+        let dir = open_trusted_directory(path)?;
+        assert!(fcntl_getfd(&dir)?.contains(FdFlags::CLOEXEC));
+        assert!(fcntl_getfl(&dir)?.contains(OFlags::DIRECTORY | OFlags::NOFOLLOW));
     }
     Ok(())
 }
@@ -299,7 +263,7 @@ fn executable_fifo_rejection() -> Result<(), Box<dyn Error>> {
 }
 
 #[test]
-fn executable_descriptor_swap() -> Result<(), Box<dyn Error>> {
+fn executable_descriptor_swap_and_unlinked_identity() -> Result<(), Box<dyn Error>> {
     let parent = tempfile::tempdir()?;
     let selected = parent.path().join("tool");
     let original = parent.path().join("original");
@@ -322,17 +286,12 @@ fn executable_descriptor_swap() -> Result<(), Box<dyn Error>> {
         (from_fd.dev(), from_fd.ino()),
         (from_original.dev(), from_original.ino())
     );
-    Ok(())
-}
 
-#[test]
-fn unlinked_descriptor_identity() -> Result<(), Box<dyn Error>> {
-    let parent = tempfile::tempdir()?;
-    let path = parent.path().join("file");
-    fs::write(&path, b"held inode")?;
-    let file = File::open(&path)?;
+    let unlinked = parent.path().join("file");
+    fs::write(&unlinked, b"held inode")?;
+    let file = File::open(&unlinked)?;
     let source = descriptor_source(&file)?;
-    fs::remove_file(path)?;
+    fs::remove_file(unlinked)?;
     let mut contents = String::new();
     File::open(&source)?.read_to_string(&mut contents)?;
     assert_eq!(contents, "held inode");

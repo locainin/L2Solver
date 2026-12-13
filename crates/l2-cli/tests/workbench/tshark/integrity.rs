@@ -12,6 +12,7 @@ use super::super::{
     },
 };
 use crate::arguments::TsharkOptions;
+use l2_workbench::tshark::SourceIdentity;
 use std::{
     error::Error,
     fs::{self, File, Permissions},
@@ -34,6 +35,14 @@ fn hash_control() -> HashControl<'static> {
     }
 }
 
+fn source_identity(bytes: &[u8]) -> Result<SourceIdentity, std::num::TryFromIntError> {
+    Ok(SourceIdentity {
+        label: "capture".into(),
+        length: u64::try_from(bytes.len())?,
+        sha256: l2_workbench::sha256(bytes),
+    })
+}
+
 #[test]
 fn expired_snapshot_deadline() {
     assert!(matches!(
@@ -54,14 +63,13 @@ fn sparse_snapshot() -> Result<(), Box<dyn Error>> {
     let length = 4 * 1024 * 1024;
     file.set_len(length)?;
     let workspace = Workspace::new(Some(parent.path()))?;
-    let deadline = Instant::now() + Duration::from_secs(10);
     let snapshot = snapshot_with_clock(
         &source,
         &workspace,
         "capture.bin",
         length,
         "capture",
-        deadline,
+        Instant::now() + Duration::from_secs(10),
         Instant::now,
     )?;
     let expected = fs::read(&source)?;
@@ -182,7 +190,7 @@ fn snapshot_input_budget() -> Result<(), Box<dyn Error>> {
 }
 
 #[test]
-fn retained_snapshot_uses_held_inode() -> Result<(), Box<dyn Error>> {
+fn retained_snapshot_inode_and_mutation() -> Result<(), Box<dyn Error>> {
     let directory = tempfile::tempdir()?;
     let source = directory.path().join("source");
     let moved = directory.path().join("old-source");
@@ -191,34 +199,15 @@ fn retained_snapshot_uses_held_inode() -> Result<(), Box<dyn Error>> {
     let mut held = File::open(&source)?;
     fs::rename(&source, &moved)?;
     fs::write(&source, b"replaced")?;
-    let identity = l2_workbench::tshark::SourceIdentity {
-        label: "capture".into(),
-        length: 8,
-        sha256: l2_workbench::sha256(original),
-    };
+    let identity = source_identity(original)?;
     let workspace = Workspace::new(Some(directory.path()))?;
     let deadline = Instant::now() + Duration::from_secs(10);
     let snapshot = snapshot_retained(&mut held, &identity, &workspace, deadline, None)?;
     fs::write(&moved, b"modified")?;
     assert_eq!(fs::read(&snapshot.path)?, original);
     assert_eq!(snapshot.identity.sha256, identity.sha256);
-    Ok(())
-}
 
-#[test]
-fn retained_snapshot_rejects_changed_bytes() -> Result<(), Box<dyn Error>> {
-    let directory = tempfile::tempdir()?;
-    let source = directory.path().join("source");
-    fs::write(&source, b"original")?;
-    let mut held = File::open(&source)?;
-    let identity = l2_workbench::tshark::SourceIdentity {
-        label: "capture".into(),
-        length: 8,
-        sha256: l2_workbench::sha256(b"original"),
-    };
-    fs::write(&source, b"modified")?;
-    let workspace = Workspace::new(Some(directory.path()))?;
-    let deadline = Instant::now() + Duration::from_secs(10);
+    // Modifying the held inode itself must be rejected
     let error = snapshot_retained(&mut held, &identity, &workspace, deadline, None)
         .err()
         .ok_or("changed retained bytes were accepted")?;
@@ -298,10 +287,15 @@ fn mib_budget_units() -> Result<(), Box<dyn Error>> {
 
     // Each option is in MiB, even when its stored byte type differs
     let prepared = prepare_capture(&options)?;
-    assert_eq!(prepared.input_maximum, 1_048_576);
-    assert_eq!(prepared.metadata_maximum, 2_097_152);
-    assert_eq!(prepared.output_maximum, 3_145_728);
-    assert_eq!(prepared.diagnostic_maximum, 4_194_304);
+    assert_eq!(
+        (
+            prepared.input_maximum,
+            prepared.metadata_maximum,
+            prepared.output_maximum,
+            prepared.diagnostic_maximum
+        ),
+        (1_048_576, 2_097_152, 3_145_728, 4_194_304)
+    );
     Ok(())
 }
 
@@ -312,11 +306,7 @@ fn export_output_budgets() -> Result<(), Box<dyn Error>> {
         let directory = Path::new(&directory);
         let capture = directory.join("capture");
         let mut source = File::open(&capture)?;
-        let identity = l2_workbench::tshark::SourceIdentity {
-            label: "capture".into(),
-            length: 7,
-            sha256: l2_workbench::sha256(b"capture"),
-        };
+        let identity = source_identity(b"capture")?;
         let memory = l2_workbench::job::MemoryBudget::new(512 * 1024 * 1024);
         let job = l2_workbench::job::Job::with_memory_budget("export", &memory);
         let prepared = prepare_export_capture(
@@ -330,8 +320,7 @@ fn export_output_budgets() -> Result<(), Box<dyn Error>> {
         assert_eq!(memory.snapshot()?.working_sets.active_processes, 1);
         let output = run_phase(&prepared, &[], prepared.metadata_maximum)?;
         assert!(output.status.success());
-        assert_eq!(output.stdout.len(), 4096);
-        assert_eq!(output.stderr.len(), 4096);
+        assert_eq!((output.stdout.len(), output.stderr.len()), (4096, 4096));
         drop(prepared);
         assert_eq!(memory.snapshot()?.working_sets.active_processes, 0);
         return Ok(());

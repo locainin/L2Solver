@@ -117,6 +117,14 @@ impl InputSet {
         self.reserve_extra_reads(bytes)
     }
 
+    fn check_directory_location(&self) -> Result<(), Box<dyn Error>> {
+        #[cfg(target_os = "linux")]
+        if let Some(directory) = &self.directory {
+            directory.check_location()?;
+        }
+        Ok(())
+    }
+
     pub(super) fn write_file_artifact(
         &self,
         artifact: &super::file_artifact::FileArtifact,
@@ -145,42 +153,31 @@ impl InputSet {
             return Err(invalid_input("artifact range exceeds its source"));
         }
         let source = open_identity_source(self, spec)?;
-        if metadata_fingerprint(&source.metadata()?) != plan.metadata {
-            return Err(invalid_input("input artifact changed before publication"));
-        }
+        check_meta(
+            &source,
+            &plan.metadata,
+            "input artifact changed before publication",
+        )?;
         let mut target = File::options()
             .write(true)
             .create_new(true)
             .open(staging.join(&artifact.file_name))?;
-        match &artifact.backing {
-            FileBacking::Source => {
-                let mut source_copy = source.try_clone()?;
-                source_copy.seek(SeekFrom::Start(u64::try_from(artifact.range.offset)?))?;
-                let mut reader = CancellableReader::new(source_copy, job);
-                copy_verified_range(&mut reader, &mut target, artifact, buffer)?;
-            }
-            FileBacking::Spool(spool) => {
-                let mut spool = spool.file.try_clone()?;
-                spool.seek(SeekFrom::Start(u64::try_from(artifact.range.offset)?))?;
-                let mut reader = CancellableReader::private(spool, job);
-                copy_verified_range(&mut reader, &mut target, artifact, buffer)?;
-            }
-        }
-        if metadata_fingerprint(&source.metadata()?) != plan.metadata {
-            return Err(invalid_input(
-                "input artifact changed while it was published",
-            ));
-        }
-        let named = open_identity_source(self, spec)?;
-        if metadata_fingerprint(&named.metadata()?) != plan.metadata {
-            return Err(invalid_input(
-                "input artifact changed while it was published",
-            ));
-        }
-        #[cfg(target_os = "linux")]
-        if let Some(directory) = &self.directory {
-            directory.check_location()?;
-        }
+        let (backing_file, charge_reads) = match &artifact.backing {
+            FileBacking::Source => (&source, true),
+            FileBacking::Spool(spool) => (&spool.file, false),
+        };
+        let mut copy = backing_file.try_clone()?;
+        copy.seek(SeekFrom::Start(u64::try_from(artifact.range.offset)?))?;
+        let mut reader = CancellableReader {
+            inner: copy,
+            job,
+            charge_source_reads: charge_reads,
+        };
+        copy_verified_range(&mut reader, &mut target, artifact, buffer)?;
+        let changed = "input artifact changed while it was published";
+        check_meta(&source, &plan.metadata, changed)?;
+        check_meta(&open_identity_source(self, spec)?, &plan.metadata, changed)?;
+        self.check_directory_location()?;
         target.sync_all()?;
         Ok(())
     }
@@ -280,6 +277,24 @@ pub(super) struct RangeAnalysis {
     pub(super) source_digest_memory: MemoryLease,
 }
 
+impl RangeSource {
+    // Verify the reopened descriptor against the original range before reading
+    fn open_checked<'a>(
+        &self,
+        input: &'a InputSet,
+        index: usize,
+        changed: &'static str,
+    ) -> Result<(&'a InputSpec, File), Box<dyn Error>> {
+        let spec = input
+            .sources
+            .get(index)
+            .ok_or_else(|| invalid_input("range source index is missing"))?;
+        let file = open_identity_source(input, spec)?;
+        check_meta(&file, &self.metadata, changed)?;
+        Ok((spec, file))
+    }
+}
+
 impl LoadedSource {
     pub(super) fn with_range_reader<T>(
         &self,
@@ -291,30 +306,24 @@ impl LoadedSource {
         let SourceData::File(source) = &self.data else {
             return Err(invalid_input("source is not range-backed"));
         };
-        let read_bytes = u64::try_from(source.length)?
-            .checked_add(1)
-            .ok_or_else(|| invalid_input("source transform read length overflows"))?;
+        let read_bytes =
+            read_len_with_eof(source.length, "source transform read length overflows")?;
         if !input_set.reserve_extra_reads(read_bytes)? {
             return Ok(None);
         }
-        let spec = input_set
-            .sources
-            .get(source_index)
-            .ok_or_else(|| invalid_input("range source index is missing"))?;
-        let file = open_identity_source(input_set, spec)?;
-        if metadata_fingerprint(&file.metadata()?) != source.metadata {
-            return Err(invalid_input(
-                "input artifact changed before streaming transformation",
-            ));
-        }
+        let (spec, file) = source.open_checked(
+            input_set,
+            source_index,
+            "input artifact changed before streaming transformation",
+        )?;
         let mut reader = CancellableReader::new(file, job);
         let result = action(&mut reader);
         let file = reader.into_inner();
-        if metadata_fingerprint(&file.metadata()?) != source.metadata {
-            return Err(invalid_input(
-                "input artifact changed during streaming transformation",
-            ));
-        }
+        check_meta(
+            &file,
+            &source.metadata,
+            "input artifact changed during streaming transformation",
+        )?;
         confirm_range_source_name(input_set, spec, source)?;
         Ok(Some(result))
     }
@@ -353,11 +362,11 @@ impl LoadedSource {
         let SourceData::File(source) = &self.data else {
             return Err(invalid_input("source is not range-backed"));
         };
-        let spec = input_set
-            .sources
-            .get(source_index)
-            .ok_or_else(|| invalid_input("range source index is missing"))?;
-        let mut file = open_range_source(input_set, spec, source)?;
+        let (spec, mut file) = source.open_checked(
+            input_set,
+            source_index,
+            "input artifact changed before range analysis",
+        )?;
         let complete_work_limit = options.limits.max_total_work_bytes;
         let tail = probe_source_tail(
             &mut file,
@@ -368,11 +377,8 @@ impl LoadedSource {
             memory,
         )?;
         file.seek(SeekFrom::Start(0))?;
-        input_set.budget.reserve(
-            u64::try_from(source.length)?
-                .checked_add(1)
-                .ok_or_else(|| invalid_input("source read length overflows"))?,
-        )?;
+        let required = read_len_with_eof(source.length, "source read length overflows")?;
+        input_set.budget.reserve(required)?;
         let mut reader = CancellableReader::new(file, job);
         let checkpoint = tail
             .candidate
@@ -417,7 +423,12 @@ impl LoadedSource {
             (&mut report_memory, &mut omission_memory),
         )?;
         png = retain_png_range(png, &mut report, input_set, &mut omission_memory)?;
-        confirm_range_source_after_analysis(&file, input_set, spec, source)?;
+        check_meta(
+            &file,
+            &source.metadata,
+            "input artifact changed during range analysis",
+        )?;
+        confirm_range_source_name(input_set, spec, source)?;
         Ok(RangeAnalysis {
             report,
             archive,
@@ -431,18 +442,61 @@ impl LoadedSource {
     }
 }
 
-fn open_range_source(
-    input: &InputSet,
-    spec: &InputSpec,
-    source: &RangeSource,
-) -> Result<File, Box<dyn Error>> {
-    let file = open_identity_source(input, spec)?;
-    if metadata_fingerprint(&file.metadata()?) != source.metadata {
-        return Err(invalid_input(
-            "input artifact changed before range analysis",
-        ));
+fn check_meta(
+    file: &File,
+    expected: &MetadataFingerprint,
+    message: &'static str,
+) -> Result<(), Box<dyn Error>> {
+    if &metadata_fingerprint(&file.metadata()?) != expected {
+        return Err(invalid_input(message));
     }
-    Ok(file)
+    Ok(())
+}
+
+fn read_len_with_eof(length: usize, message: &'static str) -> Result<u64, Box<dyn Error>> {
+    u64::try_from(length)?
+        .checked_add(1)
+        .ok_or_else(|| invalid_input(message))
+}
+
+fn copy_precharged_str(value: &str, memory: &mut MemoryLease) -> Result<String, Box<dyn Error>> {
+    let mut copy = String::new();
+    copy.try_reserve_exact(value.len())?;
+    super::analysis_memory::charge(memory, copy.capacity() - value.len())?;
+    copy.push_str(value);
+    Ok(copy)
+}
+
+fn push_zip_omission(
+    report: &mut l2_workbench::artifact::ArtifactAnalysis,
+    memory: &mut MemoryLease,
+    reason: String,
+) -> Result<(), Box<dyn Error>> {
+    super::analysis_memory::reserve_omission(&mut report.omissions, memory)?;
+    report.omissions.push(
+        l2_workbench::artifact::AnalysisOmission::SourceRangeValidationLimit {
+            format: l2_workbench::artifact::AnalysisFormat::Zip,
+            reason,
+        },
+    );
+    Ok(())
+}
+
+fn push_output_read_omission(
+    report: &mut l2_workbench::artifact::ArtifactAnalysis,
+    memory: &mut MemoryLease,
+    input: &InputSet,
+    length: u64,
+) -> Result<(), Box<dyn Error>> {
+    super::analysis_memory::reserve_omission(&mut report.omissions, memory)?;
+    report.omissions.push(
+        l2_workbench::artifact::AnalysisOmission::SourceRangeOutputReadLimit {
+            length,
+            remaining: input.extra_read_bytes(),
+            maximum: input.budget.maximum(),
+        },
+    );
+    Ok(())
 }
 
 fn confirm_range_content(
@@ -451,11 +505,11 @@ fn confirm_range_content(
     spec: &InputSpec,
     sha256: &str,
 ) -> Result<(), Box<dyn Error>> {
-    if metadata_fingerprint(&file.metadata()?) != source.metadata {
-        return Err(invalid_input(
-            "input artifact changed during range analysis",
-        ));
-    }
+    check_meta(
+        file,
+        &source.metadata,
+        "input artifact changed during range analysis",
+    )?;
     if spec
         .expected_sha256
         .as_deref()
@@ -464,20 +518,6 @@ fn confirm_range_content(
         return Err(invalid_input("artifact hash does not match its manifest"));
     }
     Ok(())
-}
-
-fn confirm_range_source_after_analysis(
-    file: &File,
-    input: &InputSet,
-    spec: &InputSpec,
-    source: &RangeSource,
-) -> Result<(), Box<dyn Error>> {
-    if metadata_fingerprint(&file.metadata()?) != source.metadata {
-        return Err(invalid_input(
-            "input artifact changed during range analysis",
-        ));
-    }
-    confirm_range_source_name(input, spec, source)
 }
 
 struct SourceTail {
@@ -539,14 +579,8 @@ fn record_tail_work(
         .checked_add(work_bytes)
         .ok_or("ZIP tail work overflows")?;
     if let Some(message) = omission {
-        super::analysis_memory::reserve_omission(&mut report.omissions, memory)?;
         let reason = super::analysis_memory::copy_message(message, memory)?;
-        report.omissions.push(
-            l2_workbench::artifact::AnalysisOmission::SourceRangeValidationLimit {
-                format: l2_workbench::artifact::AnalysisFormat::Zip,
-                reason,
-            },
-        );
+        push_zip_omission(report, memory, reason)?;
     }
     Ok(())
 }
@@ -568,14 +602,7 @@ fn retain_png_range(
     if input.reserve_source_output(length)? {
         return Ok(Some(boundary));
     }
-    super::analysis_memory::reserve_omission(&mut report.omissions, omission_memory)?;
-    report.omissions.push(
-        l2_workbench::artifact::AnalysisOmission::SourceRangeOutputReadLimit {
-            length,
-            remaining: input.extra_read_bytes(),
-            maximum: input.budget.maximum(),
-        },
-    );
+    push_output_read_omission(report, omission_memory, input, length)?;
     Ok(None)
 }
 
@@ -659,15 +686,10 @@ fn analyze_source_stream(
         drop(outputs);
         return Err("scanner PNG digest charge is missing".into());
     };
-    let png = if let Some(boundary) = result.png.take() {
-        Some(AdmittedPngBoundary {
-            boundary,
-            memory: png_memory,
-        })
-    } else {
-        drop(png_memory);
-        None
-    };
+    let png = result.png.take().map(|boundary| AdmittedPngBoundary {
+        boundary,
+        memory: png_memory,
+    });
     let probe = AdmittedArchiveProbe {
         prefix_sha256: result.prefix_sha256.take(),
         stream: result.zip_observation.take(),
@@ -759,16 +781,12 @@ fn confirm_range_source_name(
 ) -> Result<(), Box<dyn Error>> {
     // Confirm the name still resolves to the same opened object
     let named = open_identity_source(input, spec)?;
-    if metadata_fingerprint(&named.metadata()?) != source.metadata {
-        return Err(invalid_input(
-            "input artifact changed during range analysis",
-        ));
-    }
-    #[cfg(target_os = "linux")]
-    if let Some(directory) = &input.directory {
-        directory.check_location()?;
-    }
-    Ok(())
+    check_meta(
+        &named,
+        &source.metadata,
+        "input artifact changed during range analysis",
+    )?;
+    input.check_directory_location()
 }
 
 struct ObservedArchiveEnds {
@@ -805,14 +823,7 @@ fn inspect_source_archive(
         let length = u64::try_from(candidate.end)?;
         let retain = input.reserve_source_output(length)?;
         if !retain {
-            super::analysis_memory::reserve_omission(&mut report.omissions, omission_memory)?;
-            report.omissions.push(
-                l2_workbench::artifact::AnalysisOmission::SourceRangeOutputReadLimit {
-                    length,
-                    remaining: input.extra_read_bytes(),
-                    maximum: input.budget.maximum(),
-                },
-            );
+            push_output_read_omission(report, omission_memory, input, length)?;
         }
         return Ok((Some(archive), retain));
     }
@@ -826,7 +837,6 @@ fn source_zip_candidates(
 ) -> Result<Vec<l2_workbench::artifact::StreamZipEnd>, Box<dyn Error>> {
     let mut candidates = if let Some(observation) = ends.probe.stream.take() {
         if observation.unscanned_bytes > 0 || observation.omitted_candidates > 0 {
-            super::analysis_memory::reserve_omission(&mut report.omissions, omission_memory)?;
             let reason = super::analysis_memory::format_message(
                 format_args!(
                     "ZIP end observation left {} bytes unscanned and omitted {} candidates",
@@ -834,12 +844,7 @@ fn source_zip_candidates(
                 ),
                 omission_memory,
             )?;
-            report.omissions.push(
-                l2_workbench::artifact::AnalysisOmission::SourceRangeValidationLimit {
-                    format: l2_workbench::artifact::AnalysisFormat::Zip,
-                    reason,
-                },
-            );
+            push_zip_omission(report, omission_memory, reason)?;
         }
         observation.candidates
     } else {
@@ -868,17 +873,11 @@ fn source_zip_candidates(
         }
     }
     if multiple || candidates.len() > 1 {
-        super::analysis_memory::reserve_omission(&mut report.omissions, omission_memory)?;
         let reason = super::analysis_memory::copy_message(
             "multiple ZIP end boundaries were found; candidates were checked until one validated",
             omission_memory,
         )?;
-        report.omissions.push(
-            l2_workbench::artifact::AnalysisOmission::SourceRangeValidationLimit {
-                format: l2_workbench::artifact::AnalysisFormat::Zip,
-                reason,
-            },
-        );
+        push_zip_omission(report, omission_memory, reason)?;
     }
     candidates.sort_unstable_by_key(|candidate| std::cmp::Reverse(candidate.end));
     Ok(candidates)
@@ -896,14 +895,6 @@ impl<'a, R> CancellableReader<'a, R> {
             inner,
             job,
             charge_source_reads: true,
-        }
-    }
-
-    const fn private(inner: R, job: &'a Job) -> Self {
-        Self {
-            inner,
-            job,
-            charge_source_reads: false,
         }
     }
 
@@ -1068,9 +1059,6 @@ pub(super) fn prepare_input_set_with_limit(
         extra_read_bytes: Cell::new(0),
         publication_recheck_held: Cell::new(false),
         manifest_read_bytes: 0,
-        #[cfg(target_os = "linux")]
-        directory: None,
-        #[cfg(not(target_os = "linux"))]
         directory: None,
     };
     plan_sources(&mut input)?;
@@ -1103,9 +1091,8 @@ fn prepare_export_directory(
         job,
         &mut metadata_memory,
     )?;
-    let manifest_read_bytes = u64::try_from(manifest_bytes.len())?
-        .checked_add(1)
-        .ok_or_else(|| invalid_input("manifest read length overflows"))?;
+    let manifest_read_bytes =
+        read_len_with_eof(manifest_bytes.len(), "manifest read length overflows")?;
     let manifest: InputManifest = serde_json::from_slice(&manifest_bytes)?;
     if !matches!(manifest.schema_version, 1 | 2) {
         return Err(invalid_input(
@@ -1149,9 +1136,6 @@ fn prepare_export_directory(
         extra_read_bytes: Cell::new(0),
         publication_recheck_held: Cell::new(false),
         manifest_read_bytes,
-        #[cfg(target_os = "linux")]
-        directory: Some(directory),
-        #[cfg(not(target_os = "linux"))]
         directory: Some(directory),
     })
 }
@@ -1205,10 +1189,7 @@ pub(super) fn ensure_manifest_unchanged(
     let Some(expected) = &input_set.manifest_sha256 else {
         return Ok(());
     };
-    #[cfg(target_os = "linux")]
-    if let Some(directory) = &input_set.directory {
-        directory.check_location()?;
-    }
+    input_set.check_directory_location()?;
     let file = read_directory_file(input_set, "manifest.json")?;
     let metadata = file.file_metadata()?;
     let opened = metadata_fingerprint(&metadata);
@@ -1232,11 +1213,7 @@ pub(super) fn ensure_manifest_unchanged(
             "input artifact manifest changed during refinement",
         ));
     }
-    #[cfg(target_os = "linux")]
-    if let Some(directory) = &input_set.directory {
-        directory.check_location()?;
-    }
-    Ok(())
+    input_set.check_directory_location()
 }
 
 pub(super) fn read_sources(
@@ -1272,10 +1249,7 @@ pub(super) fn read_sources(
     let mut total_bytes = 0_usize;
     for (spec, plan) in input_set.sources.iter().zip(&input_set.plans) {
         job.check_cancelled()?;
-        let mut label = String::new();
-        label.try_reserve_exact(spec.label.len())?;
-        super::analysis_memory::charge(&mut metadata_memory, label.capacity() - spec.label.len())?;
-        label.push_str(&spec.label);
+        let label = copy_precharged_str(&spec.label, &mut metadata_memory)?;
         if let Some(omission) = plan.omission {
             sources.push(LoadedSource {
                 label,
@@ -1284,15 +1258,16 @@ pub(super) fn read_sources(
             continue;
         }
         let file = open_identity_source(input_set, spec)?;
-        let metadata = file.metadata()?;
-        if metadata_fingerprint(&metadata) != plan.metadata {
-            return Err(invalid_input("input artifact changed during admission"));
-        }
+        check_meta(
+            &file,
+            &plan.metadata,
+            "input artifact changed during admission",
+        )?;
         let length = plan.length;
         if length > per_file_limit {
             // Keep the identity, then hash content as the analyzer reads it
-            let fingerprint = metadata_fingerprint(&metadata);
-            if fingerprint != metadata_fingerprint(&file.metadata()?) {
+            let fingerprint = metadata_fingerprint(&file.metadata()?);
+            if fingerprint != plan.metadata {
                 return Err(invalid_input("input artifact changed during admission"));
             }
             sources.push(LoadedSource {
@@ -1326,9 +1301,7 @@ fn read_memory_source(
     memory: &MemoryBudget,
 ) -> Result<SourceData, Box<dyn Error>> {
     let mut lease = memory.try_reserve(MemoryClass::Base, 0)?;
-    let read_bytes = u64::try_from(length)?
-        .checked_add(1)
-        .ok_or_else(|| invalid_input("source read length overflows"))?;
+    let read_bytes = read_len_with_eof(length, "source read length overflows")?;
     let (bytes, sha256) = read_snapshot_inner(
         CancellableReader::new(file, job),
         per_file_limit,
@@ -1423,11 +1396,7 @@ pub(super) fn fingerprint_sources(
             fingerprint,
             skipped_metadata: plan.omission.map(|_| metadata),
         });
-        let mut label = String::new();
-        label.try_reserve_exact(spec.label.len())?;
-        super::analysis_memory::charge(&mut retained, label.capacity() - spec.label.len())?;
-        label.push_str(&spec.label);
-        labels.push(label);
+        labels.push(copy_precharged_str(&spec.label, &mut retained)?);
     }
 
     let (identity, sample_set_sha256) = sample_set_identity(&sampled, total)?;
@@ -1543,18 +1512,18 @@ pub(super) fn strong_source_identity(
             ));
         }
         let mut file = open_identity_source(input_set, spec)?;
-        if metadata_fingerprint(&file.metadata()?) != plan.metadata {
-            return Err(invalid_input("input artifact changed during refinement"));
-        }
+        check_meta(
+            &file,
+            &plan.metadata,
+            "input artifact changed during refinement",
+        )?;
         let length = plan.length;
         if length <= per_file_limit {
             total = checked_total(total, length, total_limit)?;
         }
-        input_set.budget.reserve(
-            u64::try_from(length)?
-                .checked_add(1)
-                .ok_or_else(|| invalid_input("source read length overflows"))?,
-        )?;
+        input_set
+            .budget
+            .reserve(read_len_with_eof(length, "source read length overflows")?)?;
         let SourceIdentity::Sha256(digest) =
             SourceIdentity::sha256_open_file_with_expected_length_and_check(
                 &mut file,
@@ -1816,32 +1785,20 @@ impl DirectoryAnchor {
     }
 }
 
-#[cfg(target_os = "linux")]
 fn read_directory_member(
-    directory: &DirectoryAnchor,
+    #[cfg(target_os = "linux")] directory: &DirectoryAnchor,
+    #[cfg(not(target_os = "linux"))] directory: &Path,
     name: &str,
     maximum: usize,
     budget: &SourceReadBudget,
     job: &Job,
     memory: &mut MemoryLease,
 ) -> Result<(Vec<u8>, String), Box<dyn Error>> {
+    #[cfg(target_os = "linux")]
     let file = open_directory_member(directory, name)?;
-    let length = checked_length(&file.metadata()?, None, maximum)?;
-    read_manifest_snapshot(file, length, maximum, budget, job, memory)
-}
-
-#[cfg(not(target_os = "linux"))]
-fn read_directory_member(
-    directory: &PathBuf,
-    name: &str,
-    maximum: usize,
-    budget: &SourceReadBudget,
-    job: &Job,
-    memory: &mut MemoryLease,
-) -> Result<(Vec<u8>, String), Box<dyn Error>> {
-    let path = directory.join(name);
-    let file = crate::input::regular_no_follow(&path)?;
-    let length = checked_length(&file.metadata()?, None, maximum)?;
+    #[cfg(not(target_os = "linux"))]
+    let file = crate::input::regular_no_follow(&directory.join(name))?;
+    let length = checked_length(&file.file_metadata()?, None, maximum)?;
     read_manifest_snapshot(file, length, maximum, budget, job, memory)
 }
 
@@ -1869,18 +1826,13 @@ fn read_manifest_snapshot(
         .and_then(|bytes| bytes.checked_add(1024))
         .ok_or_else(|| invalid_input("manifest memory allowance overflows"))?;
     super::analysis_memory::charge(memory, allowance)?;
-    budget.reserve(
-        u64::try_from(length)?
-            .checked_add(1)
-            .ok_or_else(|| invalid_input("manifest read length overflows"))?,
-    )?;
-    let (bytes, digest) = read_snapshot(
+    budget.reserve(read_len_with_eof(length, "manifest read length overflows")?)?;
+    read_snapshot(
         CancellableReader::new(file, job),
         maximum,
         Some(length),
         None,
-    )?;
-    Ok((bytes, digest))
+    )
 }
 
 #[cfg(target_os = "linux")]

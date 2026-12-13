@@ -7,7 +7,7 @@ use std::{
     error::Error,
     ffi::OsString,
     fs,
-    io::Write,
+    io::{self, Write},
     num::NonZeroU64,
     os::unix::{fs::MetadataExt, process::CommandExt},
     path::{Path, PathBuf},
@@ -32,7 +32,7 @@ fn limits(memory: u64, swap: u64, tasks: u64, page: u64) -> Result<Limits, Box<d
     )?)
 }
 
-fn test_receipt() -> l2_workbench::tshark::ScopeReceipt {
+const fn test_receipt() -> l2_workbench::tshark::ScopeReceipt {
     l2_workbench::tshark::ScopeReceipt {
         memory_max_bytes: 8192,
         memory_high_bytes: 4096,
@@ -46,261 +46,42 @@ fn test_receipt() -> l2_workbench::tshark::ScopeReceipt {
     }
 }
 
-#[test]
-fn memory_and_swap_round_down() -> TestResult {
-    let limits = limits(8193, 4097, 12, 4096)?;
-    assert_eq!(limits.memory_max, 8192);
-    assert_eq!(limits.memory_high, 4096);
-    assert_eq!(limits.swap_max, 4096);
-    assert_eq!(limits.tasks_max, 12);
-    assert!(
-        super::Limits::new(
-            NonZeroU64::new(2048).ok_or("zero memory")?,
-            0,
-            NonZeroU64::new(1).ok_or("zero tasks")?,
-            4096,
-        )
-        .is_err()
-    );
-    assert!(
-        super::Limits::new(
-            NonZeroU64::new(8192).ok_or("zero memory")?,
-            0,
-            NonZeroU64::new(1).ok_or("zero tasks")?,
-            0,
-        )
-        .is_err()
-    );
-    Ok(())
-}
-
-#[test]
-fn control_limits_require_finite_enforced_values() -> TestResult {
-    let limits = limits(8192, 4096, 12, 4096)?;
-    assert!(check_controls(&limits, "8192\n", "4096\n", "4096\n", "12\n", "1\n").is_ok());
-    assert!(check_controls(&limits, "4096\n", "0\n", "0\n", "4\n", "1\n").is_ok());
-    for (memory, high, swap, tasks, oom) in [
-        ("max", "4096", "4096", "12", "1"),
-        ("12288", "4096", "4096", "12", "1"),
-        ("8192", "8192", "4096", "12", "1"),
-        ("8192", "4096", "max", "12", "1"),
-        ("8192", "4096", "8192", "12", "1"),
-        ("8192", "4096", "4096", "max", "1"),
-        ("8192", "4096", "4096", "13", "1"),
-        ("8192", "4096", "4096", "0", "1"),
-        ("8192", "4096", "4096", "12", "0"),
-        ("8192 trailing", "4096", "4096", "12", "1"),
-    ] {
-        assert!(
-            check_controls(&limits, memory, high, swap, tasks, oom).is_err(),
-            "accepted invalid controls: {memory}, {high}, {swap}, {tasks}, {oom}"
-        );
-    }
-    Ok(())
-}
-
-#[test]
-fn populated_requires_one_boolean_field() -> TestResult {
-    assert!(!parse_populated("populated 0\nfrozen 0\n")?);
-    assert!(parse_populated("frozen 0\npopulated 1\n")?);
-    for input in [
-        "frozen 0\n",
-        "populated 2\n",
-        "populated 0\npopulated 1\n",
-        "populated 1 extra\n",
-    ] {
-        assert!(parse_populated(input).is_err(), "accepted {input:?}");
-    }
-    Ok(())
-}
-
-#[test]
-fn frozen_requires_one_boolean_field() -> TestResult {
-    assert!(!parse_frozen("populated 1\nfrozen 0\n")?);
-    assert!(parse_frozen("frozen 1\npopulated 1\n")?);
-    for input in [
-        "populated 1\n",
-        "frozen 2\n",
-        "frozen 0\nfrozen 1\n",
-        "frozen 1 extra\n",
-    ] {
-        assert!(parse_frozen(input).is_err(), "accepted {input:?}");
-    }
-    Ok(())
-}
-
-#[test]
-fn scope_requires_only_outer_process() -> TestResult {
-    sole_member("42\n", 42)?;
-    for input in ["", "42\n43\n", "42\n42\n", "43\n", "invalid\n"] {
-        assert!(sole_member(input, 42).is_err(), "accepted {input:?}");
-    }
-    Ok(())
-}
-
-#[test]
-fn old_usage_defaults_unfrozen() -> TestResult {
-    let usage: l2_workbench::tshark::ScopeUsage = serde_json::from_value(serde_json::json!({
-        "memory_peak_bytes": null,
-        "tasks_peak": null,
-        "memory_events": null,
-        "tasks_max_events": null,
-        "observed_after_stop": true
-    }))?;
-    assert!(usage.observed_after_stop);
-    assert!(!usage.observed_while_frozen);
-    Ok(())
-}
-
-#[test]
-fn unshared_parent_limits_are_rejected() {
-    assert!(ensure_unlimited("max\n").is_ok());
-    for record in ["0", "12\n", "18446744073709551615", "", "invalid"] {
-        assert!(ensure_unlimited(record).is_err(), "accepted {record:?}");
+fn bash_launch(script: &str, name: &str, argument: &Path) -> Launch {
+    Launch {
+        executable: PathBuf::from("/usr/bin/bash"),
+        arguments: vec![
+            OsString::from("-c"),
+            OsString::from(script),
+            OsString::from(name),
+            argument.as_os_str().to_owned(),
+        ],
+        environment: Vec::new(),
+        handles: Vec::new(),
+        scope: None,
+        output_bootstrap: false,
+        output_storage: None,
     }
 }
 
-#[test]
-fn threaded_parent_cgroups_are_rejected() {
-    assert!(ensure_domain("domain\n").is_ok());
-    for record in ["threaded", "domain threaded", "domain invalid", "", "other"] {
-        assert!(ensure_domain(record).is_err(), "accepted {record:?}");
-    }
+fn spawn_launch(launch: &Launch) -> io::Result<Child> {
+    Command::new(&launch.executable)
+        .args(&launch.arguments)
+        .env_clear()
+        .envs(launch.environment.iter().map(|(name, value)| (name, value)))
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
 }
 
-#[test]
-fn harness_name_omits_crate() {
-    assert_eq!(
-        harness_name("l2solver::scope::tests", "probe"),
-        "scope::tests::probe"
-    );
+fn harness_name(module: &str, test: &str) -> String {
+    let path = module.split_once("::").map_or(module, |(_, path)| path);
+    format!("{path}::{test}")
 }
 
-#[test]
-fn runtime_budget_is_finite() -> TestResult {
-    assert!(super::runtime_micros(Duration::ZERO).is_err());
-    assert!(super::runtime_micros(Duration::from_nanos(999)).is_err());
-    assert_eq!(super::runtime_micros(Duration::from_micros(1))?, 1);
-    assert_eq!(super::runtime_micros(Duration::from_millis(25))?, 25_000);
-    assert!(super::runtime_micros(Duration::MAX).is_err());
-    Ok(())
-}
-
-#[test]
-fn parent_scope_is_never_killed() -> TestResult {
-    let groups = fs::read_to_string("/proc/self/cgroup")?;
-    let mounts = fs::read_to_string("/proc/self/mountinfo")?;
-    let hierarchy = crate::recovery_job::system_memory::hierarchy(&groups, &mounts)?;
-    let name = hierarchy
-        .first()
-        .and_then(|path| path.file_name())
-        .and_then(|name| name.to_str())
-        .ok_or("no unified parent scope")?;
-    let mut gate = super::Gate {
-        unit: format!("{name}-different"),
-        limits: limits(8192, 0, 12, 4096)?,
-        verified: None,
-        stopped: false,
-        claimed: false,
-    };
-    gate.claim()?;
-    assert!(gate.claim().is_err());
-    assert!(gate.verify_member(&fs::File::open("/proc/self")?).is_err());
-    assert!(gate.request_freeze().is_err());
-    assert!(gate.poll_frozen().is_err());
-    assert!(gate.verify_only_members(std::process::id()).is_err());
-    assert!(!gate.verify(std::process::id())?);
-    assert!(gate.stop_verified_scope(Instant::now()).is_err());
-    gate.unit = name.to_owned();
-    assert!(gate.verify(std::process::id()).is_err());
-    assert!(gate.stop_verified_scope(Instant::now()).is_err());
-    let parent = super::open_cgroup(hierarchy.first().ok_or("missing parent")?)?;
-    let harmless_kill = tempfile::tempfile()?;
-    let kill_snapshot = harmless_kill.try_clone()?;
-    gate.verified = Some(super::VerifiedScope {
-        child_pid: std::process::id(),
-        directory: parent,
-        freeze: kill_snapshot.try_clone()?,
-        kill: kill_snapshot,
-        freeze_requested: false,
-        frozen: false,
-        receipt: test_receipt(),
-    });
-    assert!(gate.stop_verified_scope(Instant::now()).is_err());
-    assert_eq!(harmless_kill.metadata()?.len(), 0);
-    Ok(())
-}
-
-#[test]
-fn frozen_scope_allows_missing_counters() -> TestResult {
-    let temporary = tempfile::tempdir()?;
-    fs::write(
-        temporary.path().join("cgroup.events"),
-        "populated 1\nfrozen 1\n",
-    )?;
-    fs::write(
-        temporary.path().join("cgroup.procs"),
-        std::process::id().to_string(),
-    )?;
-    let control = tempfile::tempfile()?;
-    let mut gate = super::Gate {
-        unit: String::new(),
-        limits: limits(8192, 0, 12, 4096)?,
-        verified: Some(super::VerifiedScope {
-            child_pid: std::process::id(),
-            directory: fs::File::open(temporary.path())?,
-            freeze: control.try_clone()?,
-            kill: control,
-            freeze_requested: true,
-            frozen: true,
-            receipt: test_receipt(),
-        }),
-        stopped: false,
-        claimed: true,
-    };
-    fs::write(
-        temporary.path().join("cgroup.procs"),
-        format!("{}\n{}\n", std::process::id(), std::process::id() + 1),
-    )?;
-    assert!(gate.verify_only_members(std::process::id()).is_err());
-    fs::write(
-        temporary.path().join("cgroup.procs"),
-        std::process::id().to_string(),
-    )?;
-    let subgroup = temporary.path().join("unexpected-subgroup");
-    fs::create_dir(&subgroup)?;
-    assert!(gate.verify_only_members(std::process::id()).is_err());
-    fs::remove_dir(subgroup)?;
-    gate.verify_only_members(std::process::id())?;
-    assert!(gate.receipt().ok_or("missing receipt")?.usage.is_none());
-    fs::write(
-        temporary.path().join("cgroup.events"),
-        "populated 1\nfrozen 0\n",
-    )?;
-    assert!(gate.verify_only_members(std::process::id()).is_err());
-    Ok(())
-}
-
-#[test]
-fn scope_gate_and_cgroup_cleanup() -> TestResult {
-    if std::env::var_os("L2_SKIP_SYSTEMD_SCOPE_TESTS").is_some() {
-        eprintln!("systemd scope integration explicitly skipped by L2_SKIP_SYSTEMD_SCOPE_TESTS");
-        return Ok(());
-    }
-    if std::env::var_os(PARENT_SCOPE).is_none() {
-        return run_parent_scopes();
-    }
-    announce_parent_case()?;
-    let limited_parent =
-        std::env::var_os(PARENT_SCOPE).as_deref() == Some(std::ffi::OsStr::new("limited"));
-    run_scope_child(limited_parent)
-}
-
-fn run_parent_scopes() -> TestResult {
-    let test_name = harness_name(module_path!(), "scope_gate_and_cgroup_cleanup");
-    for (mode, tasks) in [("unlimited", "infinity"), ("limited", "512")] {
-        run_parent_case(&test_name, mode, tasks)?;
-    }
+fn announce_parent_case() -> TestResult {
+    let marker = std::env::var_os(PARENT_MARKER).ok_or("nested test marker unavailable")?;
+    fs::write(marker, b"started")?;
     Ok(())
 }
 
@@ -348,32 +129,216 @@ fn run_parent_case(test_name: &str, mode: &str, tasks: &str) -> TestResult {
     }
 }
 
-fn harness_name(module: &str, test: &str) -> String {
-    let path = module.split_once("::").map_or(module, |(_, path)| path);
-    format!("{path}::{test}")
-}
-
-fn announce_parent_case() -> TestResult {
-    let marker = std::env::var_os(PARENT_MARKER).ok_or("nested test marker unavailable")?;
-    fs::write(marker, b"started")?;
+#[test]
+fn memory_and_swap_round_down() -> TestResult {
+    let valid = limits(8193, 4097, 12, 4096)?;
+    assert_eq!(
+        (
+            valid.memory_max,
+            valid.memory_high,
+            valid.swap_max,
+            valid.tasks_max
+        ),
+        (8192, 4096, 4096, 12)
+    );
+    assert!(limits(2048, 0, 1, 4096).is_err());
+    assert!(limits(8192, 0, 1, 0).is_err());
     Ok(())
 }
 
-fn test_launch(marker: &Path) -> Launch {
-    Launch {
-        executable: PathBuf::from("/usr/bin/bash"),
-        arguments: vec![
-            OsString::from("-c"),
-            OsString::from("printf started > \"$1\"; sleep 10 & wait"),
-            OsString::from("scope-test"),
-            marker.as_os_str().to_owned(),
-        ],
-        environment: Vec::new(),
-        handles: Vec::new(),
-        scope: None,
-        output_bootstrap: false,
-        output_storage: None,
+#[test]
+fn control_limits_require_finite_enforced_values() -> TestResult {
+    let limits = limits(8192, 4096, 12, 4096)?;
+    assert!(check_controls(&limits, "8192\n", "4096\n", "4096\n", "12\n", "1\n").is_ok());
+    assert!(check_controls(&limits, "4096\n", "0\n", "0\n", "4\n", "1\n").is_ok());
+    for (memory, high, swap, tasks, oom) in [
+        ("max", "4096", "4096", "12", "1"),
+        ("12288", "4096", "4096", "12", "1"),
+        ("8192", "8192", "4096", "12", "1"),
+        ("8192", "4096", "max", "12", "1"),
+        ("8192", "4096", "8192", "12", "1"),
+        ("8192", "4096", "4096", "max", "1"),
+        ("8192", "4096", "4096", "13", "1"),
+        ("8192", "4096", "4096", "0", "1"),
+        ("8192", "4096", "4096", "12", "0"),
+        ("8192 trailing", "4096", "4096", "12", "1"),
+    ] {
+        assert!(
+            check_controls(&limits, memory, high, swap, tasks, oom).is_err(),
+            "accepted invalid controls: {memory}, {high}, {swap}, {tasks}, {oom}"
+        );
     }
+    Ok(())
+}
+
+#[test]
+fn cgroup_event_and_member_parsers() -> TestResult {
+    assert!(!parse_populated("populated 0\nfrozen 0\n")?);
+    assert!(parse_populated("frozen 0\npopulated 1\n")?);
+    for input in [
+        "frozen 0\n",
+        "populated 2\n",
+        "populated 0\npopulated 1\n",
+        "populated 1 extra\n",
+    ] {
+        assert!(parse_populated(input).is_err(), "accepted {input:?}");
+    }
+
+    assert!(!parse_frozen("populated 1\nfrozen 0\n")?);
+    assert!(parse_frozen("frozen 1\npopulated 1\n")?);
+    for input in [
+        "populated 1\n",
+        "frozen 2\n",
+        "frozen 0\nfrozen 1\n",
+        "frozen 1 extra\n",
+    ] {
+        assert!(parse_frozen(input).is_err(), "accepted {input:?}");
+    }
+
+    sole_member("42\n", 42)?;
+    for input in ["", "42\n43\n", "42\n42\n", "43\n", "invalid\n"] {
+        assert!(sole_member(input, 42).is_err(), "accepted {input:?}");
+    }
+    Ok(())
+}
+
+#[test]
+fn cgroup_parent_and_budget_checks() -> TestResult {
+    assert!(ensure_unlimited("max\n").is_ok());
+    for record in ["0", "12\n", "18446744073709551615", "", "invalid"] {
+        assert!(ensure_unlimited(record).is_err(), "accepted {record:?}");
+    }
+    assert!(ensure_domain("domain\n").is_ok());
+    for record in ["threaded", "domain threaded", "domain invalid", "", "other"] {
+        assert!(ensure_domain(record).is_err(), "accepted {record:?}");
+    }
+    let usage: l2_workbench::tshark::ScopeUsage = serde_json::from_value(serde_json::json!({
+        "memory_peak_bytes": null,
+        "tasks_peak": null,
+        "memory_events": null,
+        "tasks_max_events": null,
+        "observed_after_stop": true
+    }))?;
+    assert!(usage.observed_after_stop && !usage.observed_while_frozen);
+    assert_eq!(
+        harness_name("l2solver::scope::tests", "probe"),
+        "scope::tests::probe"
+    );
+
+    assert!(super::runtime_micros(Duration::ZERO).is_err());
+    assert!(super::runtime_micros(Duration::from_nanos(999)).is_err());
+    assert_eq!(super::runtime_micros(Duration::from_micros(1))?, 1);
+    assert_eq!(super::runtime_micros(Duration::from_millis(25))?, 25_000);
+    assert!(super::runtime_micros(Duration::MAX).is_err());
+    Ok(())
+}
+
+#[test]
+fn parent_scope_is_never_killed() -> TestResult {
+    let groups = fs::read_to_string("/proc/self/cgroup")?;
+    let mounts = fs::read_to_string("/proc/self/mountinfo")?;
+    let hierarchy = crate::recovery_job::system_memory::hierarchy(&groups, &mounts)?;
+    let parent_path = hierarchy.first().ok_or("no unified parent scope")?;
+    let name = parent_path
+        .file_name()
+        .and_then(|name| name.to_str())
+        .ok_or("no unified parent scope")?;
+    let mut gate = super::Gate {
+        unit: format!("{name}-different"),
+        limits: limits(8192, 0, 12, 4096)?,
+        verified: None,
+        stopped: false,
+        claimed: false,
+    };
+    gate.claim()?;
+    assert!(gate.claim().is_err());
+    assert!(gate.verify_member(&fs::File::open("/proc/self")?).is_err());
+    assert!(gate.request_freeze().is_err());
+    assert!(gate.poll_frozen().is_err());
+    assert!(gate.verify_only_members(std::process::id()).is_err());
+    assert!(!gate.verify(std::process::id())?);
+    assert!(gate.stop_verified_scope(Instant::now()).is_err());
+    gate.unit = name.to_owned();
+    assert!(gate.verify(std::process::id()).is_err());
+    assert!(gate.stop_verified_scope(Instant::now()).is_err());
+    let harmless_kill = tempfile::tempfile()?;
+    let kill_snapshot = harmless_kill.try_clone()?;
+    gate.verified = Some(super::VerifiedScope {
+        child_pid: std::process::id(),
+        directory: super::open_cgroup(parent_path)?,
+        freeze: kill_snapshot.try_clone()?,
+        kill: kill_snapshot,
+        freeze_requested: false,
+        frozen: false,
+        receipt: test_receipt(),
+    });
+    assert!(gate.stop_verified_scope(Instant::now()).is_err());
+    assert_eq!(harmless_kill.metadata()?.len(), 0);
+    Ok(())
+}
+
+#[test]
+fn frozen_scope_allows_missing_counters() -> TestResult {
+    let temporary = tempfile::tempdir()?;
+    let pid = std::process::id();
+    fs::write(
+        temporary.path().join("cgroup.events"),
+        "populated 1\nfrozen 1\n",
+    )?;
+    fs::write(temporary.path().join("cgroup.procs"), pid.to_string())?;
+    let control = tempfile::tempfile()?;
+    let mut gate = super::Gate {
+        unit: String::new(),
+        limits: limits(8192, 0, 12, 4096)?,
+        verified: Some(super::VerifiedScope {
+            child_pid: pid,
+            directory: fs::File::open(temporary.path())?,
+            freeze: control.try_clone()?,
+            kill: control,
+            freeze_requested: true,
+            frozen: true,
+            receipt: test_receipt(),
+        }),
+        stopped: false,
+        claimed: true,
+    };
+    fs::write(
+        temporary.path().join("cgroup.procs"),
+        format!("{pid}\n{}\n", pid + 1),
+    )?;
+    assert!(gate.verify_only_members(pid).is_err());
+    fs::write(temporary.path().join("cgroup.procs"), pid.to_string())?;
+    let subgroup = temporary.path().join("unexpected-subgroup");
+    fs::create_dir(&subgroup)?;
+    assert!(gate.verify_only_members(pid).is_err());
+    fs::remove_dir(subgroup)?;
+    gate.verify_only_members(pid)?;
+    assert!(gate.receipt().ok_or("missing receipt")?.usage.is_none());
+    fs::write(
+        temporary.path().join("cgroup.events"),
+        "populated 1\nfrozen 0\n",
+    )?;
+    assert!(gate.verify_only_members(pid).is_err());
+    Ok(())
+}
+
+#[test]
+fn scope_gate_and_cgroup_cleanup() -> TestResult {
+    if std::env::var_os("L2_SKIP_SYSTEMD_SCOPE_TESTS").is_some() {
+        eprintln!("systemd scope integration explicitly skipped by L2_SKIP_SYSTEMD_SCOPE_TESTS");
+        return Ok(());
+    }
+    if std::env::var_os(PARENT_SCOPE).is_none() {
+        let test_name = harness_name(module_path!(), "scope_gate_and_cgroup_cleanup");
+        for (mode, tasks) in [("unlimited", "infinity"), ("limited", "512")] {
+            run_parent_case(&test_name, mode, tasks)?;
+        }
+        return Ok(());
+    }
+    announce_parent_case()?;
+    let limited_parent =
+        std::env::var_os(PARENT_SCOPE).as_deref() == Some(std::ffi::OsStr::new("limited"));
+    run_scope_child(limited_parent)
 }
 
 fn run_scope_child(limited_parent: bool) -> TestResult {
@@ -382,19 +347,16 @@ fn run_scope_child(limited_parent: bool) -> TestResult {
     let temporary = tempfile::tempdir()?;
     let marker = temporary.path().join("started");
     let resource = ResourceScope::new(memory, 0, tasks, Duration::from_secs(10))?;
-    let mut launch = resource.wrap(test_launch(&marker))?;
+    let mut launch = resource.wrap(bash_launch(
+        "printf started > \"$1\"; sleep 10 & wait",
+        "scope-test",
+        &marker,
+    ))?;
     assert_scope_launcher(&launch)?;
     let mut gate = launch.scope.take().ok_or("missing scope gate")?;
     gate.claim()?;
     assert!(gate.claim().is_err());
-    let mut child = Command::new(&launch.executable)
-        .args(&launch.arguments)
-        .env_clear()
-        .envs(launch.environment.iter().map(|(name, value)| (name, value)))
-        .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .spawn()?;
+    let mut child = spawn_launch(&launch)?;
     let deadline = Instant::now() + Duration::from_secs(5);
     if !verify_scope_fixture(&mut gate, &mut child, limited_parent, &marker, deadline)? {
         return Ok(());
@@ -404,10 +366,15 @@ fn run_scope_child(limited_parent: bool) -> TestResult {
     gate.verify_member(&fs::File::open(format!("/proc/{}", child.id()))?)?;
     assert!(gate.verify_member(&fs::File::open("/proc/self")?).is_err());
     let receipt = gate.receipt().ok_or("missing verified limits")?;
-    assert_eq!(receipt.memory_max_bytes, memory.get());
-    assert_eq!(receipt.memory_high_bytes, memory.get() * 3 / 4);
-    assert_eq!(receipt.swap_max_bytes, 0);
-    assert_eq!(receipt.tasks_max, tasks.get());
+    assert_eq!(
+        (
+            receipt.memory_max_bytes,
+            receipt.memory_high_bytes,
+            receipt.swap_max_bytes,
+            receipt.tasks_max
+        ),
+        (memory.get(), memory.get() * 3 / 4, 0, tasks.get())
+    );
     assert!(receipt.effective_memory_max_bytes <= receipt.memory_max_bytes);
     assert!(receipt.effective_tasks_max <= receipt.tasks_max);
     assert!(!marker.exists(), "workload ran before cgroup verification");

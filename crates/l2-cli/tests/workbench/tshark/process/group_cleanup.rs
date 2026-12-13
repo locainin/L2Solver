@@ -1,6 +1,6 @@
 use super::super::{
-    ProcessError, process_group_has_live_members, validate_proc_mount, validate_proc_view,
-    wait_for_group_stop,
+    ProcessError, group_stop_result, process_group_has_live_members, validate_proc_mount,
+    validate_proc_view, wait_for_group_stop,
 };
 use l2_workbench::job::Job;
 use std::{
@@ -11,50 +11,6 @@ use std::{
     time::{Duration, Instant},
 };
 
-#[test]
-fn group_stop_errors() {
-    let deadline = std::time::Instant::now();
-    for (cleanup, process_timeout) in [
-        (deadline, false),
-        (deadline + Duration::from_secs(1), true),
-        (deadline + Duration::from_secs(2), true),
-    ] {
-        let result = super::super::group_stop_result(
-            Err(ProcessError::TimedOut),
-            cleanup,
-            deadline + Duration::from_secs(1),
-        );
-        if process_timeout {
-            assert!(matches!(result, Err(ProcessError::TimedOut)));
-        } else {
-            assert!(
-                matches!(result, Err(ProcessError::Read(error)) if error.kind() == io::ErrorKind::TimedOut)
-            );
-        }
-    }
-    assert!(super::super::group_stop_result(Ok(()), deadline, deadline).is_ok());
-    assert!(matches!(
-        super::super::group_stop_result(Err(ProcessError::Cancelled), deadline, deadline),
-        Err(ProcessError::Cancelled)
-    ));
-}
-
-#[test]
-fn process_stat_read_error() -> Result<(), Box<dyn Error>> {
-    let directory = tempfile::tempdir()?;
-    std::fs::create_dir_all(directory.path().join("123/stat"))?;
-    let result = super::super::process_group_has_live_members(
-        directory.path(),
-        123,
-        Instant::now() + Duration::from_secs(5),
-        None,
-    );
-    assert!(
-        matches!(result, Err(ProcessError::Read(error)) if error.kind() == io::ErrorKind::IsADirectory),
-        "a failed stat read was treated as an absent process"
-    );
-    Ok(())
-}
 fn write_stat(
     root: &Path,
     pid: u32,
@@ -69,6 +25,51 @@ fn write_stat(
         directory.join("stat"),
         format!("{pid} ({name}) {state} 1 {group} 0 0 0 0 0 0 0 0 0 0 0 0 0 0 {threads}\n"),
     )
+}
+
+#[test]
+fn group_stop_errors() {
+    let deadline = Instant::now();
+    for (cleanup, process_timeout) in [
+        (deadline, false),
+        (deadline + Duration::from_secs(1), true),
+        (deadline + Duration::from_secs(2), true),
+    ] {
+        let result = group_stop_result(
+            Err(ProcessError::TimedOut),
+            cleanup,
+            deadline + Duration::from_secs(1),
+        );
+        if process_timeout {
+            assert!(matches!(result, Err(ProcessError::TimedOut)));
+        } else {
+            assert!(
+                matches!(result, Err(ProcessError::Read(error)) if error.kind() == io::ErrorKind::TimedOut)
+            );
+        }
+    }
+    assert!(group_stop_result(Ok(()), deadline, deadline).is_ok());
+    assert!(matches!(
+        group_stop_result(Err(ProcessError::Cancelled), deadline, deadline),
+        Err(ProcessError::Cancelled)
+    ));
+}
+
+#[test]
+fn process_stat_read_error() -> Result<(), Box<dyn Error>> {
+    let directory = tempfile::tempdir()?;
+    fs::create_dir_all(directory.path().join("123/stat"))?;
+    let result = process_group_has_live_members(
+        directory.path(),
+        123,
+        Instant::now() + Duration::from_secs(5),
+        None,
+    );
+    assert!(
+        matches!(result, Err(ProcessError::Read(error)) if error.kind() == io::ErrorKind::IsADirectory),
+        "a failed stat read was treated as an absent process"
+    );
+    Ok(())
 }
 
 #[test]
@@ -109,31 +110,35 @@ fn invalid_group_metadata() -> Result<(), Box<dyn Error>> {
 fn group_deadline_and_cancellation() -> Result<(), Box<dyn Error>> {
     let temporary = tempfile::tempdir()?;
     write_stat(temporary.path(), 101, "leader", 'R', 101, 1)?;
-    let timed_out = process_group_has_live_members(temporary.path(), 101, Instant::now(), None);
-    assert!(matches!(timed_out, Err(ProcessError::TimedOut)));
+    assert!(matches!(
+        process_group_has_live_members(temporary.path(), 101, Instant::now(), None),
+        Err(ProcessError::TimedOut)
+    ));
 
     let job = Job::new("cancel group scan");
     job.request_cancel();
-    let cancelled = process_group_has_live_members(
-        temporary.path(),
-        101,
-        Instant::now() + Duration::from_secs(1),
-        Some(&job),
-    );
-    assert!(matches!(cancelled, Err(ProcessError::Cancelled)));
+    assert!(matches!(
+        process_group_has_live_members(
+            temporary.path(),
+            101,
+            Instant::now() + Duration::from_secs(1),
+            Some(&job),
+        ),
+        Err(ProcessError::Cancelled)
+    ));
     Ok(())
 }
 
 #[test]
 fn visible_proc_mount() {
-    let visible = "1 0 0:3 / /proc rw,nosuid - proc proc rw\n";
-    let hidden = "1 0 0:3 / /proc rw - proc proc rw,hidepid=invisible\n";
-    let other_filesystem = "1 0 0:3 / /proc rw - tmpfs tmpfs rw\n";
-
-    assert!(validate_proc_mount(visible).is_ok());
-    assert!(validate_proc_mount(hidden).is_err());
-    assert!(validate_proc_mount(other_filesystem).is_err());
-    assert!(validate_proc_mount("").is_err());
+    assert!(validate_proc_mount("1 0 0:3 / /proc rw,nosuid - proc proc rw\n").is_ok());
+    for invalid in [
+        "1 0 0:3 / /proc rw - proc proc rw,hidepid=invisible\n",
+        "1 0 0:3 / /proc rw - tmpfs tmpfs rw\n",
+        "",
+    ] {
+        assert!(validate_proc_mount(invalid).is_err());
+    }
 }
 
 #[test]
@@ -142,11 +147,10 @@ fn proc_view_pid_namespace_mismatch() -> Result<(), Box<dyn Error>> {
     if std::env::var_os(CHILD).is_some() {
         // The inherited proc mount still shows the parent PID namespace
         let proc_pid = fs::read_link("/proc/self")?;
-        let current_pid = std::process::id().to_string();
-        assert_ne!(proc_pid, Path::new(&current_pid));
-        let result = validate_proc_view();
-        assert!(result.is_err(), "a mismatched proc view was accepted");
-        let error = result.err().ok_or("proc view error missing")?;
+        assert_ne!(proc_pid, Path::new(&std::process::id().to_string()));
+        let error = validate_proc_view()
+            .err()
+            .ok_or("a mismatched proc view was accepted")?;
         assert_eq!(error.to_string(), "procfs uses a different PID namespace");
         return Ok(());
     }
@@ -195,7 +199,6 @@ fn live_group_wait_deadline() -> Result<(), Box<dyn Error>> {
         start + Duration::from_millis(40),
         None,
     );
-
     assert!(matches!(result, Err(ProcessError::TimedOut)));
     assert!(start.elapsed() < Duration::from_secs(1));
     Ok(())
@@ -204,21 +207,20 @@ fn live_group_wait_deadline() -> Result<(), Box<dyn Error>> {
 #[test]
 fn zombie_leader_live_threads() -> Result<(), Box<dyn Error>> {
     let temporary = tempfile::tempdir()?;
-    write_stat(temporary.path(), 101, "leader", 'Z', 101, 2)?;
     let deadline = Instant::now() + Duration::from_secs(1);
-
+    write_stat(temporary.path(), 101, "leader", 'Z', 101, 2)?;
     assert!(process_group_has_live_members(
         temporary.path(),
         101,
         deadline,
-        None,
+        None
     )?);
     write_stat(temporary.path(), 101, "leader", 'Z', 101, 1)?;
     assert!(!process_group_has_live_members(
         temporary.path(),
         101,
         deadline,
-        None,
+        None
     )?);
     Ok(())
 }
