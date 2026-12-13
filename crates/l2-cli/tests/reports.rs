@@ -362,6 +362,43 @@ fn stalled_request_spends_peer_budget() -> Result {
 }
 
 #[test]
+fn shell_json_frames_commands_and_errors() -> Result {
+    let temp = tempfile::tempdir()?;
+    let dir = temp.path();
+    let service = start(dir, "2", "5")?;
+    let mut shell = client(dir)
+        .args(["shell", "--json"])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .spawn()?;
+    writeln!(
+        shell.stdin.take().ok_or("stdin")?,
+        "complete su\nlist\ntouch private\nhealth\nhistory\nquit"
+    )?;
+    let response = shell.wait_with_output()?;
+    assert!(response.status.success());
+    let text = String::from_utf8(response.stdout)?;
+    let rows = text
+        .lines()
+        .map(serde_json::from_str::<serde_json::Value>)
+        .collect::<std::result::Result<Vec<_>, _>>()?;
+    let [complete, list, error, health, _, quit] = rows.as_slice() else {
+        return Err(text.into());
+    };
+    assert_eq!(complete["data"], serde_json::json!(["summary"]));
+    assert!(
+        list.pointer("/data/reports")
+            .is_some_and(serde_json::Value::is_array)
+    );
+    assert_eq!(error["ok"], false);
+    assert_eq!(health.pointer("/data/status"), Some(&"ok".into()));
+    assert_eq!(quit["command"], "quit");
+    assert!(!text.contains("private") && !dir.join("private").exists());
+    assert!(service.wait_with_output()?.status.success());
+    Ok(())
+}
+
+#[test]
 fn absolute_expiry_caps_manifest_and_stalled_connection() -> Result {
     use std::time::{SystemTime, UNIX_EPOCH};
     let temp = tempfile::tempdir()?;

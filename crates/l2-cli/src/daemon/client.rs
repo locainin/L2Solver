@@ -144,6 +144,10 @@ impl Manifest {
                 let second = self.find(right)?;
                 json(
                     &serde_json::json!({"same_digest":left==right,"left":first,"right":second,
+                    "bytes_delta":(i128::try_from(second.bytes)?-i128::try_from(first.bytes)?).to_string(),
+                    "malformed_delta":delta(first.quality.malformed,second.quality.malformed),
+                    "truncated_delta":delta(first.quality.truncated,second.quality.truncated),
+                    "dropped_delta":delta(first.quality.dropped,second.quality.dropped),
                     "frames_delta":delta(first.frames,second.frames),
                     "findings_delta":delta(first.findings,second.findings)}),
                     output,
@@ -161,7 +165,7 @@ pub fn reports(options: &ReportsArgs, output: &mut impl Write) -> Result {
         Action::Verify { id, path } => verify(id, &snapshot(path)?.0),
         Action::Receive { id, path } => receive(id, path),
         Action::Download { id, path } => download(socket()?, id, path),
-        Action::Shell => shell::browse(socket()?, &manifest(socket()?)?, output),
+        Action::Shell { json } => shell::browse(socket()?, &manifest(socket()?)?, output, *json),
         Action::Health | Action::Capabilities => {
             let health = matches!(options.command, Action::Health);
             let command = if health { "HEALTH" } else { "CAPABILITIES" };
