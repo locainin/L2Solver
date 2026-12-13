@@ -4,46 +4,20 @@ use crate::{Tlv, Validity};
 
 /// Validate the mandatory LLDP prefix and its mandatory field shapes
 pub fn validate_semantics(tlvs: &[Tlv<'_>]) -> Validity {
-    let mut expected = 1u8;
-    let mut valid = true;
-
-    // Chassis ID, Port ID and TTL must be the first three non-End TLVs
-    for tlv in tlvs {
-        match tlv.kind {
-            1 => {
-                if expected != 1 || !valid_id(tlv.value, 4, 5) {
-                    valid = false;
-                }
-                if expected == 1 {
-                    expected = 2;
-                }
-            }
-            2 => {
-                if expected != 2 || !valid_id(tlv.value, 3, 4) {
-                    valid = false;
-                }
-                if expected == 2 {
-                    expected = 3;
-                }
-            }
-            3 => {
-                if expected != 3 || tlv.value.len() != 2 {
-                    valid = false;
-                }
-                if expected == 3 {
-                    expected = 4;
-                }
-            }
-            // Optional and unknown TLVs before the mandatory prefix break the sequence
-            _ if expected != 4 => valid = false,
-            _ => {}
-        }
+    // The first three TLVs are mandatory and none may appear again later
+    let [chassis, port, ttl, optional @ ..] = tlvs else {
+        return Validity::Invalid;
+    };
+    if (chassis.kind, port.kind, ttl.kind) == (1, 2, 3)
+        && valid_id(chassis.value, 4, 5)
+        && valid_id(port.value, 3, 4)
+        && ttl.value.len() == 2
+        && !optional.iter().any(|tlv| matches!(tlv.kind, 1..=3))
+    {
+        Validity::Valid
+    } else {
+        Validity::Invalid
     }
-
-    if expected == 4 && valid {
-        return Validity::Valid;
-    }
-    Validity::Invalid
 }
 
 /// Validate an ID's subtype and subtype-specific identifier length
@@ -69,15 +43,12 @@ fn valid_id(value: &[u8], mac_subtype: u8, network_subtype: u8) -> bool {
 
     // Network IDs contain an address-family octet and at least one address octet
     if subtype == network_subtype {
-        let Some((&address_family, address)) = identifier.split_first() else {
-            return false;
-        };
-        return match address_family {
-            // AFN 1 is IPv4 and AFN 2 is IPv6 in the LLDP network-address field
-            1 => address.len() == 4,
-            2 => address.len() == 16,
-            // Preserve future address families while still requiring an address
-            _ => !address.is_empty(),
+        return match identifier {
+            // Address families 1 and 2 carry IPv4 and IPv6 respectively
+            [1, address @ ..] => address.len() == 4,
+            [2, address @ ..] => address.len() == 16,
+            // Preserve unknown families if at least one address byte follows
+            _ => identifier.len() >= 2,
         };
     }
 
