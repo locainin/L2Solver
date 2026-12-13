@@ -20,7 +20,7 @@ fn review(parts: &[&[u8]]) -> Fields {
     ]
     .concat();
     let mut result = fields(LinkType::Ethernet, &[header.as_slice(), &body].concat());
-    assert!(result.len() <= 30 && result.values().all(|&n| u32::try_from(n).is_ok()));
+    assert!(result.len() <= 64 && result.values().all(|&n| u32::try_from(n).is_ok()));
     result.retain(|key, _| !key.starts_with("vlan."));
     result
 }
@@ -142,6 +142,8 @@ fn med_ambiguous_scalars_are_omitted() {
         Fields::from([
             ("lldp_med.duplicate_count", 1),
             ("lldp_med.invalid_count", 1),
+            ("lldp_med.max_priority", 0),
+            ("lldp_med.max_dscp", 0),
             ("lldp_med.policy_count", 2)
         ])
     );
@@ -229,6 +231,128 @@ fn cdp_rejects_partial_power_levels() {
             ("cdp.mtu", 1500),
             ("cdp.power_available_count", 1),
             ("cdp.invalid_count", 3)
+        ])
+    );
+}
+
+#[test]
+fn mst_config_and_master_omit_region_identity() {
+    for opaque in [41, 79] {
+        let result = review(&[
+            LLC,
+            &[0, 0, 3, 2],
+            &[0; 32],
+            &[0, 80, 0],
+            &[opaque; 32],
+            &[1, 2],
+            &[opaque; 16],
+            &[0, 0, 1, 3],
+            &[opaque; 8],
+            &[7, 128],
+            &[0; 15],
+        ]);
+        assert_eq!(result.get("mstp.config_revision"), Some(&258));
+        assert_eq!(result.get("mstp.internal_root_cost"), Some(&259));
+        assert_eq!(result.get("mstp.master_count"), Some(&1));
+        assert!(!result.values().any(|&v| v == u64::from(opaque)));
+    }
+}
+
+#[test]
+fn pvst_origin_checks_reserved_values() {
+    for (origin, valid) in [(0_u16, 0), (1, 1), (4094, 1), (4095, 0), (4097, 0)] {
+        let result = review(&[
+            SNAP,
+            &[1, 11],
+            &[0; 35],
+            &[0, 0, 0, 2],
+            &origin.to_be_bytes(),
+        ]);
+        assert_eq!(result.get("pvst.origin_valid"), Some(&valid));
+    }
+    assert!(review(&[SNAP, &[1, 11], &[0; 35], &[0, 0, 0, 2, 1]]).is_empty());
+}
+
+#[test]
+fn ieee_extensions_keep_only_link_properties() {
+    for opaque in [41, 79] {
+        let result = med(&[
+            &[0, 128, 194, 1, 0, opaque],
+            &[0, 128, 194, 3, 0, opaque, 1, opaque],
+            &[0, 128, 194, 7, 1, 0, 0, 0, opaque],
+            &[0, 18, 15, 1, 3, 0, 0, 0, 16],
+            &[0, 18, 15, 3, 3, 0, 0, 0, opaque],
+            &[0, 18, 15, 4, 5, 220],
+        ]);
+        assert_eq!(
+            result,
+            Fields::from([
+                ("lldp_8021.pvid_present", 1),
+                ("lldp_8021.vlan_name_count", 1),
+                ("lldp_8021.aggregation_capable", 1),
+                ("lldp_8021.aggregation_enabled", 0),
+                ("lldp_8023.autoneg_supported", 1),
+                ("lldp_8023.autoneg_enabled", 1),
+                ("lldp_8023.mau_type", 16),
+                ("lldp_8023.aggregation_capable", 1),
+                ("lldp_8023.aggregation_enabled", 1),
+                ("lldp_8023.max_frame_size", 1500),
+            ])
+        );
+    }
+}
+
+#[test]
+fn ieee_diagnostics_are_scoped_by_oui() {
+    let result = med(&[
+        &[0, 18, 15, 4, 5, 220],
+        &[0, 18, 15, 4, 1],
+        &[0, 128, 194, 3, 0, 1, 2, 3],
+        &[0, 128, 194, 99],
+        &[0, 18, 15, 99],
+    ]);
+    assert_eq!(
+        result,
+        Fields::from([
+            ("lldp_8023.duplicate_count", 1),
+            ("lldp_8023.invalid_count", 1),
+            ("lldp_8021.invalid_count", 1),
+            ("lldp_8021.unknown_count", 1),
+            ("lldp_8023.unknown_count", 1)
+        ])
+    );
+}
+
+#[test]
+fn med_policy_excludes_unknown_qos() {
+    let result = med(&[
+        &[0, 18, 187, 2, 1, 0x40, 1, 0x6e],
+        &[0, 18, 187, 2, 2, 0x80, 255, 255],
+    ]);
+    assert_eq!(
+        result,
+        Fields::from([
+            ("lldp_med.policy_count", 2),
+            ("lldp_med.tagged_policy_count", 1),
+            ("lldp_med.unknown_policy_count", 1),
+            ("lldp_med.max_priority", 5),
+            ("lldp_med.max_dscp", 46)
+        ])
+    );
+}
+
+#[test]
+fn med_policy_requires_whole_known_record_for_qos() {
+    let result = med(&[
+        &[0, 18, 187, 2, 1, 0, 1],
+        &[0, 18, 187, 2, 1, 0xc0, 255, 255],
+    ]);
+    assert_eq!(
+        result,
+        Fields::from([
+            ("lldp_med.invalid_count", 1),
+            ("lldp_med.policy_count", 1),
+            ("lldp_med.unknown_policy_count", 1)
         ])
     );
 }

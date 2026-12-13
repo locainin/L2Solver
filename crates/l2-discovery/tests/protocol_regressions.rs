@@ -158,6 +158,24 @@ mod dhcp_message_type {
     use super::*;
 
     #[test]
+    fn option_limit_differs_from_cut_stream() -> Result<(), &'static str> {
+        let mut body = dhcp(1);
+        body.pop();
+        body.extend([0; 127]);
+        for status in [FingerprintStatus::Truncated, FingerprintStatus::Unsupported] {
+            let packet = ipv4(17, &udp(67, 68, &body));
+            assert_eq!(
+                discovery(FrameField::EtherType(0x0800), &packet)?
+                    .fingerprint
+                    .status,
+                status
+            );
+            body.push(255);
+        }
+        Ok(())
+    }
+
+    #[test]
     fn every_assigned_value_is_observed() -> Result<(), &'static str> {
         for message_type in 1..=18 {
             let packet = ipv4(17, &udp(67, 68, &dhcp(message_type)));
@@ -368,14 +386,33 @@ fn vrrp_header_errors_precede_capture_loss() -> Result<(), &'static str> {
 }
 
 #[test]
-fn hsrp_v2_stays_outside_udp_fingerprinting() -> Result<(), &'static str> {
+fn hsrp_v2_accepts_matching_families_and_suppresses_identity() -> Result<(), &'static str> {
     let mut body = [0; 42];
     body[..8].copy_from_slice(&[1, 40, 2, 0, 6, 4, 0, 1]);
     let packet = ipv4(17, &udp(1985, 1985, &body));
     let result = discovery(FrameField::EtherType(0x0800), &packet)?;
     assert_eq!(result.fingerprint.protocol, Protocol::Hsrp);
-    assert_eq!(result.fingerprint.status, FingerprintStatus::Unsupported);
+    assert_eq!(result.fingerprint.status, FingerprintStatus::Observed);
     assert_eq!(result.identity, None);
+    let v6 = |body: &[u8]| {
+        discovery(
+            FrameField::EtherType(0x86dd),
+            &ipv6(17, &udp(2029, 2029, body)),
+        )
+    };
+    assert_eq!(v6(&body)?.fingerprint.status, FingerprintStatus::Malformed);
+    body[5] = 6;
+    let result = v6(&body)?;
+    assert_eq!(result.fingerprint.status, FingerprintStatus::Observed);
+    assert_eq!(result.identity, None);
+    assert_eq!(
+        v6(&body[..41])?.fingerprint.status,
+        FingerprintStatus::Truncated
+    );
+    assert_eq!(
+        v6(&[0; 20])?.fingerprint.status,
+        FingerprintStatus::Unsupported
+    );
     Ok(())
 }
 

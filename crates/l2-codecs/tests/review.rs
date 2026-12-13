@@ -60,6 +60,8 @@ fn med_skips_inventory_and_padding() {
             ("lldp_med.capabilities", 3),
             ("lldp_med.device_class", 2),
             ("lldp_med.inventory_count", 1),
+            ("lldp_med.max_priority", 0),
+            ("lldp_med.max_dscp", 0),
             ("lldp_med.policy_count", 1)
         ])
     );
@@ -170,10 +172,21 @@ fn cooked_mpls_stops_at_stack_budget() {
 
 #[test]
 fn vtp_summary_and_request_omit_domain() {
-    let summary = llc(&[SNAP, &[32, 3, 1, 1, 2, 4], &[65; 68]]);
+    let summary = llc(&[
+        SNAP,
+        &[32, 3, 1, 1, 2, 4],
+        &[65; 32],
+        &[1, 2, 3, 4],
+        &[79; 32],
+    ]);
     assert_eq!(
         summary,
-        Fields::from([("vtp.version", 1), ("vtp.code", 1), ("vtp.followers", 2)])
+        Fields::from([
+            ("vtp.version", 1),
+            ("vtp.code", 1),
+            ("vtp.followers", 2),
+            ("vtp.revision", 0x0102_0304)
+        ])
     );
     let request = llc(&[SNAP, &[32, 3, 2, 3, 0, 4], &[65; 34]]);
     assert_eq!(request, Fields::from([("vtp.version", 2), ("vtp.code", 3)]));
@@ -186,6 +199,9 @@ fn tagged_invalid_body_preserves_only_tag() {
         result,
         Fields::from([
             ("vlan.outer.tpid", 0x8100),
+            ("vlan.depth", 1),
+            ("vlan.priority_count", 0),
+            ("vlan.outer.priority_tagged", 0),
             ("vlan.outer.pcp", 0),
             ("vlan.outer.dei", 1)
         ])
@@ -205,4 +221,64 @@ fn invalid_snap_and_tree_headers_are_ignored() {
         ])
         .is_empty()
     );
+}
+
+#[test]
+fn full_tag_stack_and_bottom_label() {
+    let result = ethernet(
+        0x88a8,
+        &[
+            0x10, 0, 0x81, 0, 0x40, 1, 0x81, 0, 0x70, 0, 0x81, 0, 0, 4, 0x88, 0x47, 0, 0, 0, 7, 0,
+            0, 6, 3, 0, 0, 11, 8, 0, 0, 1, 1,
+        ],
+    );
+    for (name, value) in [
+        ("vlan.depth", 4),
+        ("vlan.priority_count", 2),
+        ("vlan.outer.priority_tagged", 1),
+        ("vlan.second.pcp", 2),
+        ("vlan.third.dei", 1),
+        ("vlan.inner.priority_tagged", 0),
+        ("mpls.top_bos", 0),
+        ("mpls.bottom_ttl", 8),
+        ("mpls.bottom_tc", 5),
+        ("mpls.min_ttl", 3),
+    ] {
+        assert_eq!(result.get(name), Some(&value), "{name}");
+    }
+}
+
+#[test]
+fn lacp_flags_are_independent() {
+    for (bit, flag) in [
+        "active",
+        "short_timeout",
+        "aggregation",
+        "synchronization",
+        "collecting",
+        "distributing",
+        "defaulted",
+        "expired",
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let state = 1_u8 << bit;
+        let body = [
+            &[1, 1, 1, 20][..],
+            &[0; 14],
+            &[state, 0, 0, 0, 2, 20],
+            &[0; 14],
+            &[!state, 0, 0, 0, 3, 16, 1, 2],
+            &[0; 14],
+        ]
+        .concat();
+        let result = ethernet(0x8809, &body);
+        assert_eq!(result.get(format!("lacp.actor_{flag}").as_str()), Some(&1));
+        assert_eq!(
+            result.get(format!("lacp.partner_{flag}").as_str()),
+            Some(&0)
+        );
+        assert_eq!(result.get("lacp.collector_max_delay_us"), Some(&2580));
+    }
 }

@@ -27,4 +27,4 @@ jobs:
           cargo miri setup
       # Keep the interpreter isolated and select only in-memory codec suites
       - name: Check passive decoders and review projections
-        run: cargo miri test --locked -j2 -p l2-codecs --test first_hop --test review --test review_wire --test switch_extensions --test review_properties
+        run: cargo miri test --locked -j2 -p l2-codecs --test first_hop --test review --test review_wire --test switch_extensions --test review_properties --test passive_integrity

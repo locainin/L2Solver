@@ -1,9 +1,22 @@
 use super::{Fingerprint, Protocol};
 use crate::{FirstHopError, IpFamily, decode_hsrp_v1, decode_vrrp};
 
-pub fn hsrp(payload: &[u8]) -> Fingerprint {
-    // Keep the existing UDP classifier limited to the fixed HSRPv1 layout
-    fingerprint(Protocol::Hsrp, decode_hsrp_v1(payload).err(), false)
+fn hsrp_version(payload: &[u8], family: IpFamily) -> Result<RedundancyVersion, FirstHopError> {
+    // A group state TLV is distinct from the zero version byte in the fixed layout
+    if payload.first() == Some(&1) {
+        if crate::decode_hsrp_v2(payload)?.family != family {
+            return Err(FirstHopError::Malformed);
+        }
+        Ok(RedundancyVersion::HsrpV2)
+    } else if family == IpFamily::V4 {
+        decode_hsrp_v1(payload).map(|_| RedundancyVersion::HsrpV1)
+    } else {
+        Err(FirstHopError::Unsupported)
+    }
+}
+
+pub fn hsrp(payload: &[u8], family: IpFamily) -> Fingerprint {
+    fingerprint(Protocol::Hsrp, hsrp_version(payload, family).err(), false)
 }
 
 pub fn vrrp(payload: &[u8], family: IpFamily, capture_truncated: bool) -> Fingerprint {
@@ -72,15 +85,7 @@ pub fn redundancy_version(protocol: u16, packet: &[u8]) -> Option<RedundancyVers
             {
                 return None;
             }
-            // A Group State TLV distinguishes v2 from the fixed v1 header
-            if udp.payload.first() == Some(&1) {
-                (crate::decode_hsrp_v2(udp.payload).ok()?.family == family)
-                    .then_some(RedundancyVersion::HsrpV2)
-            } else {
-                decode_hsrp_v1(udp.payload)
-                    .ok()
-                    .map(|_| RedundancyVersion::HsrpV1)
-            }
+            hsrp_version(udp.payload, family).ok()
         }
         _ => None,
     }

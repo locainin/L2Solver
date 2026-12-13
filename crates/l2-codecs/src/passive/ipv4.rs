@@ -61,7 +61,7 @@ pub fn fingerprint(packet: &[u8]) -> Option<Fingerprint> {
             Some(if matches!(protocol.protocol, super::Protocol::Dhcp) {
                 dhcp::fingerprint(body)
             } else {
-                first_hop::hsrp(body)
+                first_hop::hsrp(body, super::IpFamily::V4)
             })
         }
         _ => Some(protocol),

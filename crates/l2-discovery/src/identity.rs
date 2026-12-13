@@ -13,6 +13,8 @@ pub fn extract(frame: &EthernetFrame<'_>, fingerprint: Fingerprint) -> Option<Pr
     match fingerprint.protocol {
         Protocol::Arp => arp(frame),
         Protocol::Dhcp => ip(frame, IdentityRole::DhcpClient),
+        // Version two contributes a diagnostic observation only, preserving identity policy
+        Protocol::Hsrp if ip_packet(frame)?.transport?.payload.first() == Some(&1) => None,
         Protocol::Hsrp | Protocol::Vrrp => ip(frame, IdentityRole::FirstHopRouter),
         Protocol::Ipv6Ra => ip(frame, IdentityRole::Ipv6Router),
         Protocol::Ipv6Nd => ip(frame, IdentityRole::Ipv6Neighbor),

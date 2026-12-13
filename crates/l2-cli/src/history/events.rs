@@ -31,16 +31,12 @@ pub(super) fn classify<'a>(
         recorder.sample("ethernet.vlan_count", depth);
     }
     let (protocol, mut status) = fingerprint(&frame, recorder, tree_decoded)?;
-    // Discovery intentionally recognizes only HSRPv1. Saved-file review also validates v2
     let version = match (protocol, frame.field) {
         (Protocol::Hsrp | Protocol::Vrrp, FrameField::EtherType(kind)) => {
             passive::redundancy_version(kind, frame.payload)
         }
         _ => None,
     };
-    if version.is_some() {
-        status = Status::Observed;
-    }
     if protocol == Protocol::Dhcpv6 && status == Status::Observed {
         status = match udp_body(&frame)? {
             [1..=11, _, _, _, options @ ..] => {
@@ -120,11 +116,13 @@ fn dhcpv6_options_bounded(mut data: &[u8]) -> bool {
 }
 
 impl Observation<'_> {
-    pub(super) fn record(self, summary: &mut Recorder<'_>, time: Option<i128>) {
+    pub(super) fn record(self, summary: &mut Recorder<'_>, time: Option<i128>, eap_decoded: bool) {
         match self.protocol {
             Protocol::Dhcp | Protocol::Dhcpv6 => {
-                if let Some(body) = udp_body(&self.frame) {
-                    self.dhcp(summary, body, time);
+                if let Some(ip) = passive::ip_packet(&self.frame)
+                    && let Some(udp) = ip.transport
+                {
+                    self.dhcp(summary, udp.payload, ip.destination, time);
                 }
             }
             Protocol::Hsrp | Protocol::Vrrp => self.advertisement(summary, time),
@@ -134,6 +132,13 @@ impl Observation<'_> {
                 {
                     multicast(summary, self.protocol, *kind);
                 }
+            }
+            Protocol::Eapol if eap_decoded => {
+                link(summary, self.protocol, self.frame.payload);
+                summary
+                    .totals
+                    .authentication
+                    .observe(self.scope, &self.frame, time);
             }
             _ => link(summary, self.protocol, self.frame.payload),
         }
@@ -154,17 +159,43 @@ impl Observation<'_> {
             Version::VrrpV3 => "vrrp_v3",
         };
         summary.count(name);
-        let Some(group) = periodic_group(version, body) else {
+        if let FrameField::EtherType(kind) = self.frame.field
+            && let Some(valid) = passive::payload_checksum(kind, self.frame.payload)
+        {
+            summary.count(match (self.protocol, valid) {
+                (Protocol::Hsrp, true) => "hsrp_checksum_valid",
+                (Protocol::Hsrp, false) => "hsrp_checksum_invalid",
+                (_, true) => "vrrp_checksum_valid",
+                (_, false) => "vrrp_checksum_invalid",
+            });
+        }
+        let Some((group, state)) = periodic_group(version, body) else {
             return;
         };
         let key = Key::Advertisement(self.scope, header.source, group);
-        summary.totals.intervals.advertisement(name, key, time);
+        if summary
+            .totals
+            .intervals
+            .advertisement(name, key, state, time)
+        {
+            summary.count("hsrp_state_change");
+        }
     }
 
-    fn dhcp(self, summary: &mut Recorder<'_>, body: &[u8], time: Option<i128>) {
+    fn dhcp(
+        self,
+        summary: &mut Recorder<'_>,
+        body: &[u8],
+        destination: passive::NetworkAddress,
+        time: Option<i128>,
+    ) {
         let Some((kind, key)) = transaction(self.protocol, self.scope, body) else {
             return;
         };
+        summary
+            .totals
+            .dhcp
+            .observe(key.clone(), kind, body, destination, time);
         let stages = if self.protocol == Protocol::Dhcp {
             V4_STAGES
         } else {
@@ -235,34 +266,23 @@ fn transaction(protocol: Protocol, scope: Scope, body: &[u8]) -> Option<(u8, Key
     let xid = body.get(4..8)?.try_into().ok()?;
     let hardware = body.get(28..44)?.try_into().ok()?;
     Some((
-        message_type(body.get(240..)?)?,
+        passive::dhcp_message_type(body)?,
         Key::V4(scope, xid, hardware),
     ))
 }
 
-fn message_type(mut options: &[u8]) -> Option<u8> {
-    loop {
-        match options {
-            [0, rest @ ..] => options = rest,
-            [53, 1, kind, ..] => return Some(*kind),
-            [_, len, tail @ ..] => options = tail.get(usize::from(*len)..)?,
-            _ => return None,
-        }
-    }
-}
-
 // Only hello packets define periodic HSRP intervals. Skip the bounded UDP header
-fn periodic_group(version: Version, body: &[u8]) -> Option<u16> {
+fn periodic_group(version: Version, body: &[u8]) -> Option<(u16, Option<u8>)> {
     match version {
         Version::HsrpV1 => {
             let hello = l2_codecs::decode_hsrp_v1(body.get(8..)?).ok()?;
-            (hello.opcode == 0).then_some(hello.group)
+            (hello.opcode == 0).then_some((hello.group, Some(hello.state)))
         }
         Version::HsrpV2 => {
             let hello = l2_codecs::decode_hsrp_v2(body.get(8..)?).ok()?;
-            (hello.opcode == 0).then_some(hello.group)
+            (hello.opcode == 0).then_some((hello.group, Some(hello.state)))
         }
-        Version::VrrpV2 | Version::VrrpV3 => Some(u16::from(*body.get(1)?)),
+        Version::VrrpV2 | Version::VrrpV3 => Some((u16::from(*body.get(1)?), None)),
     }
 }
 

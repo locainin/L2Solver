@@ -1,5 +1,8 @@
 //! Aggregate saved frames in file order without retaining packet bodies
 
+mod authentication;
+mod changes;
+mod dhcp;
 mod events;
 mod timing;
 
@@ -23,6 +26,9 @@ struct Bin {
 
 #[derive(Default, Serialize)]
 struct Summary {
+    authentication: authentication::Statistics,
+    changes: changes::Changes,
+    dhcp: dhcp::Exchanges,
     frames: u64,
     truncated_frames: u64,
     missing_timestamps: u64,
@@ -106,8 +112,11 @@ impl Recorder<'_> {
             .or_default() += 1;
     }
 
-    fn project(&mut self, frame: &CapturedFrame) -> bool {
+    fn project(&mut self, frame: &CapturedFrame) -> (bool, bool) {
         let fields = l2_codecs::review::fields(frame.metadata().link_type(), frame.bytes());
+        for event in self.totals.changes.observe(frame, &fields) {
+            self.count(event);
+        }
         for (&key, &value) in &fields {
             *self.totals.projected_field_counts.entry(key).or_default() += 1;
             // Only fixed, low-cardinality diagnostics enter distributions
@@ -144,13 +153,16 @@ impl Recorder<'_> {
         {
             self.count("stp_notification");
         }
-        fields.contains_key("stp.version")
+        (
+            fields.contains_key("stp.version"),
+            fields.contains_key("eap.code"),
+        )
     }
 
     fn observe(&mut self, frame: &CapturedFrame, time: Option<i128>) {
         self.totals.frames += 1;
         self.totals.truncated_frames += u64::from(frame.is_truncated());
-        let tree_decoded = self.project(frame);
+        let (tree_decoded, eap_decoded) = self.project(frame);
         let Some(observation) = events::classify(frame, self, tree_decoded) else {
             return;
         };
@@ -165,7 +177,7 @@ impl Recorder<'_> {
             .entry(observation.status)
             .or_default() += 1;
         if observation.status == FingerprintStatus::Observed {
-            observation.record(self, time);
+            observation.record(self, time, eap_decoded);
         }
     }
 }

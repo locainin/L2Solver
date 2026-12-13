@@ -54,8 +54,8 @@ pub use model::DaemonOptions;
 pub use model::{
     AggregateFormat, AggregateOptions, CaptureCompareOptions, CaptureFieldsOptions, ColorChoice,
     Command, CompletionShell, DevCommand, DevDecodeCommand, DisplaySource, FieldFormat,
-    HistoryOptions, LiveLimit, MAX_SOURCE_LABEL_BYTES, Operations, OutputFormat, ReportOptions,
-    SourceMapping, SurveyInput, SurveyOptions, WifiOptions, valid_source_label,
+    FieldRedaction, HistoryOptions, LiveLimit, MAX_SOURCE_LABEL_BYTES, Operations, OutputFormat,
+    ReportOptions, SourceMapping, SurveyInput, SurveyOptions, WifiOptions, valid_source_label,
 };
 pub use parser::{command, parse, parse_from};
 

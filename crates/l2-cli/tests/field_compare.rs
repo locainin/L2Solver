@@ -276,3 +276,73 @@ fn classifies_field_changes_and_exports_offsets() -> Result {
     assert!(!csv.contains("private"));
     Ok(())
 }
+
+#[test]
+fn redaction_applies_before_selecting_and_comparing() -> Result {
+    let bytes = capture(&[&arp(1), &arp(2)])?;
+    for format in ["text", "csv", "html", "json"] {
+        let text = success(run(
+            &bytes,
+            &[
+                "--packet",
+                "1",
+                "--compare",
+                "2",
+                "--redaction",
+                "metadata",
+                "--format",
+                format,
+            ],
+        )?)?;
+        assert!(
+            text.contains("capture.") && !text.contains("arp.") && !text.contains("ethertype"),
+            "{text}"
+        );
+    }
+    let result = run(
+        &bytes,
+        &[
+            "--packet",
+            "1",
+            "--field",
+            "arp.*",
+            "--redaction",
+            "metadata",
+        ],
+    )?;
+    assert!(!result.status.success() && result.stdout.is_empty());
+    Ok(())
+}
+
+#[test]
+fn compares_additional_packets_and_explains_malformed_input() -> Result {
+    let bytes = capture(&[&arp(1), &arp(2), &arp(1), &[0]])?;
+    let args = [
+        "--packet",
+        "1",
+        "--compare",
+        "2",
+        "--also",
+        "3",
+        "--also",
+        "4",
+        "--format",
+        "json",
+    ];
+    let report: Value = serde_json::from_str(&success(run(&bytes, &args)?)?)?;
+    assert_eq!(
+        report.pointer("/additional_changes/3/arp.operation"),
+        Some(&Value::from("changed"))
+    );
+    assert_eq!(
+        report.pointer("/additional_changes/4/arp.operation"),
+        Some(&Value::from("added"))
+    );
+    assert!(
+        report
+            .pointer("/additional/1/fields/diagnostic")
+            .and_then(Value::as_str)
+            .is_some_and(|s| s.contains("header"))
+    );
+    Ok(())
+}
