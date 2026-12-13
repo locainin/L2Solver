@@ -10,6 +10,19 @@ pub struct LiveInterfaceIdentity {
 }
 
 impl LiveInterfaceIdentity {
+    /// Resolve the interface and its kernel layout without opening a packet socket
+    ///
+    /// # Errors
+    /// Returns an error for unsupported layouts, absent interfaces or invalid identities
+    pub fn resolve(name: &str) -> io::Result<Self> {
+        let pinned = pin(name)?;
+        let hardware = u16::try_from(pinned.attribute("type")?).map_err(io::Error::other)?;
+        let layout = crate::linux::link_type(hardware)?;
+        let snapshot = pinned.identity();
+        let current = snapshot_with_path(name, &pinned.interface_path)?;
+        validate_bound_identity(snapshot, snapshot.ifindex, current, u32::from(layout.raw()))
+    }
+
     fn new(
         namespace_device: u64,
         namespace_inode: u64,
@@ -64,7 +77,7 @@ impl LiveInterfaceIdentity {
         self.source.ifindex()
     }
 
-    /// Return the exact data-link value reported by libpcap
+    /// Return the exact data-link value of the bound socket
     #[must_use]
     pub const fn datalink(self) -> u32 {
         self.datalink
@@ -87,7 +100,6 @@ pub struct InterfaceSnapshot {
 }
 
 /// Descriptors that keep the original namespace and interface object alive
-#[cfg(target_os = "linux")]
 pub struct PinnedInterface {
     namespace: rustix::fd::OwnedFd,
     interface: rustix::fd::OwnedFd,
@@ -95,20 +107,40 @@ pub struct PinnedInterface {
     identity: InterfaceSnapshot,
 }
 
-#[cfg(target_os = "linux")]
 impl PinnedInterface {
+    pub fn drops(&self) -> io::Result<u64> {
+        self.attribute("statistics/rx_dropped")
+    }
+
+    fn attribute(&self, name: &str) -> io::Result<u64> {
+        use rustix::fs::{Mode, OFlags, openat};
+        use std::io::Read;
+        // Read relative to the held object so a replacement name cannot supply counters
+        let fd = openat(
+            &self.interface,
+            name,
+            OFlags::RDONLY | OFlags::CLOEXEC,
+            Mode::empty(),
+        )?;
+        let mut value = String::new();
+        std::fs::File::from(fd)
+            .take(32)
+            .read_to_string(&mut value)?;
+        value.trim().parse().map_err(io::Error::other)
+    }
+
     const fn identity(&self) -> InterfaceSnapshot {
         self.identity
     }
 }
 
-#[cfg(not(target_os = "linux"))]
-pub struct PinnedInterface;
-
-#[cfg(target_os = "linux")]
 pub fn pin(interface: &str) -> io::Result<PinnedInterface> {
     use std::path::Path;
 
+    // Require an exact kernel name before using it as a sysfs path component
+    if !crate::interfaces()?.iter().any(|name| name == interface) {
+        return Err(io::Error::other("unknown capture interface"));
+    }
     let interface_path = Path::new("/sys/class/net").join(interface);
     let (namespace, interface_fd, identity) = open_and_inspect(interface, &interface_path)?;
     Ok(PinnedInterface {
@@ -119,7 +151,6 @@ pub fn pin(interface: &str) -> io::Result<PinnedInterface> {
     })
 }
 
-#[cfg(target_os = "linux")]
 fn open_and_inspect(
     interface: &str,
     interface_path: &std::path::Path,
@@ -174,7 +205,6 @@ fn open_and_inspect(
     ))
 }
 
-#[cfg(target_os = "linux")]
 fn snapshot_with_path(
     interface: &str,
     interface_path: &std::path::Path,
@@ -182,52 +212,31 @@ fn snapshot_with_path(
     open_and_inspect(interface, interface_path).map(|(_, _, identity)| identity)
 }
 
-#[cfg(all(test, target_os = "linux"))]
+#[cfg(test)]
 pub fn snapshot(interface: &str) -> io::Result<InterfaceSnapshot> {
     let interface_path = std::path::Path::new("/sys/class/net").join(interface);
     snapshot_with_path(interface, &interface_path)
 }
 
-#[cfg(all(test, not(target_os = "linux")))]
-pub fn snapshot(_interface: &str) -> io::Result<InterfaceSnapshot> {
-    Err(io::Error::new(
-        io::ErrorKind::Unsupported,
-        "stable live interface binding requires Linux AF_PACKET",
-    ))
-}
-
-#[cfg(not(target_os = "linux"))]
-pub fn pin(_interface: &str) -> io::Result<PinnedInterface> {
-    Err(io::Error::new(
-        io::ErrorKind::Unsupported,
-        "stable live interface binding requires Linux AF_PACKET",
-    ))
-}
-
-#[cfg(target_os = "linux")]
 pub fn validate_capture(
-    capture: &pcap::Capture<pcap::Active>,
+    capture: &rscap::linux::l2::L2Socket,
     interface: &str,
     pinned: &PinnedInterface,
-    datalink: u32,
 ) -> io::Result<LiveInterfaceIdentity> {
-    let bound_ifindex = capture_socket_ifindex(capture)?;
+    let (bound_ifindex, datalink) = socket_binding(capture)?;
     let after = snapshot_with_path(interface, &pinned.interface_path)?;
     validate_pinned_descriptors(pinned)?;
     validate_bound_identity(pinned.identity(), bound_ifindex, after, datalink)
 }
 
 /// Revalidate a live descriptor immediately around frame acquisition
-#[cfg(target_os = "linux")]
 pub fn revalidate_capture(
-    capture: &pcap::Capture<pcap::Active>,
+    capture: &rscap::linux::l2::L2Socket,
     interface: &str,
     expected: LiveInterfaceIdentity,
     pinned: &PinnedInterface,
 ) -> io::Result<()> {
-    let bound_ifindex = capture_socket_ifindex(capture)?;
-    let datalink = u32::try_from(capture.get_datalink().0)
-        .map_err(|_| io::Error::other("capture data-link identity is out of range"))?;
+    let (bound_ifindex, datalink) = socket_binding(capture)?;
     let current = snapshot_with_path(interface, &pinned.interface_path)?;
     validate_pinned_descriptors(pinned)?;
     validate_current_identity(
@@ -239,55 +248,28 @@ pub fn revalidate_capture(
     )
 }
 
-#[cfg(target_os = "linux")]
-fn capture_socket_ifindex(capture: &pcap::Capture<pcap::Active>) -> io::Result<u32> {
+fn socket_binding(capture: &rscap::linux::l2::L2Socket) -> io::Result<(u32, u32)> {
     use nix::sys::socket::{SockaddrStorage, getsockname};
     use std::os::fd::AsRawFd;
 
     // AF_PACKET returns offsetof(sll_addr) plus sll_halen, after the full ifindex field
     // SockaddrStorage accepts that populated prefix where LinkAddr requires the full struct
     let address: SockaddrStorage = getsockname(capture.as_raw_fd()).map_err(io::Error::other)?;
-    packet_socket_ifindex(&address)
+    packet_binding(&address)
 }
 
-#[cfg(target_os = "linux")]
-fn packet_socket_ifindex(address: &nix::sys::socket::SockaddrStorage) -> io::Result<u32> {
+pub fn packet_binding(address: &nix::sys::socket::SockaddrStorage) -> io::Result<(u32, u32)> {
     let Some(link_address) = address.as_link_addr() else {
         return Err(io::Error::other(
             "capture socket address is not an AF_PACKET interface",
         ));
     };
-    u32::try_from(link_address.ifindex())
-        .map_err(|_| io::Error::other("capture socket interface index is out of range"))
+    let index = u32::try_from(link_address.ifindex())
+        .map_err(|_| io::Error::other("capture socket interface index is out of range"))?;
+    let layout = crate::linux::link_type(link_address.hatype())?;
+    Ok((index, u32::from(layout.raw())))
 }
 
-#[cfg(not(target_os = "linux"))]
-pub fn validate_capture(
-    _capture: &pcap::Capture<pcap::Active>,
-    _interface: &str,
-    _pinned: &PinnedInterface,
-    _datalink: u32,
-) -> io::Result<LiveInterfaceIdentity> {
-    Err(io::Error::new(
-        io::ErrorKind::Unsupported,
-        "stable live interface binding requires Linux AF_PACKET",
-    ))
-}
-
-#[cfg(not(target_os = "linux"))]
-pub fn revalidate_capture(
-    _capture: &pcap::Capture<pcap::Active>,
-    _interface: &str,
-    _expected: LiveInterfaceIdentity,
-    _pinned: &PinnedInterface,
-) -> io::Result<()> {
-    Err(io::Error::new(
-        io::ErrorKind::Unsupported,
-        "stable live interface binding requires Linux AF_PACKET",
-    ))
-}
-
-#[cfg(target_os = "linux")]
 fn validate_pinned_descriptors(pinned: &PinnedInterface) -> io::Result<()> {
     use rustix::fs;
 
@@ -314,12 +296,12 @@ fn validate_bound_identity(
 ) -> io::Result<LiveInterfaceIdentity> {
     if before != after {
         return Err(io::Error::other(
-            "capture interface identity changed while libpcap opened",
+            "capture interface identity changed during open",
         ));
     }
     if bound_ifindex == 0 || bound_ifindex != before.ifindex {
         return Err(io::Error::other(
-            "libpcap capture socket is not bound to the requested interface",
+            "capture socket is not bound to the requested interface",
         ));
     }
     LiveInterfaceIdentity::new(

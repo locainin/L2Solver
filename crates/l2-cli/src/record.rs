@@ -32,7 +32,7 @@ pub fn run(
 
     let packets = limit.packet_ceiling();
     let duration = limit.duration_ceiling();
-    let live = l2_live::LiveLink::open_with_limits(interface, packets, duration)?;
+    let live = crate::passive_session::open(interface, packets, duration)?;
     writeln!(
         io::stderr().lock(),
         "Recording {} (receive-only, inbound filter requested, non-promiscuous; at most {packets} frames / {} seconds)",
@@ -63,7 +63,7 @@ pub fn run(
         let packet_count = recorder.packet_count();
         let bytes_written = recorder.bytes_written();
         let statistics = live.statistics().map_err(io::Error::other)?;
-        let quality = crate::completion::LiveCaptureQuality::from_libpcap(
+        let quality = crate::completion::LiveCaptureQuality::from_statistics(
             live.stop_reason(),
             limit.duration_is_goal(),
             statistics,

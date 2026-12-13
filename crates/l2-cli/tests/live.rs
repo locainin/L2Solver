@@ -85,7 +85,7 @@ fn interface_list_excludes_unbound_any() -> Result<(), Box<dyn Error>> {
     let text = String::from_utf8(output.stdout)?;
     assert!(
         !text.lines().any(|line| line.starts_with("any\t")),
-        "unbound libpcap source was listed as a capture interface"
+        "unbound source was listed as a capture interface"
     );
     Ok(())
 }

@@ -13,7 +13,8 @@ fn check_commands_keep_execution_order() {
     assert_eq!(
         subcommands,
         [
-            "fmt", "deny", "deny", "check", "clippy", "clippy", "clippy", "nextest", "test",
+            "fmt", "deny", "deny", "check", "clippy", "clippy", "clippy", "clippy", "build",
+            "nextest", "test",
         ]
         .map(|command| Some(OsStr::new(command)))
     );
@@ -140,4 +141,16 @@ fn covers_locked_fuzz() {
                     "warnings",
                 ]
     }));
+}
+
+#[test]
+fn lean_build_and_capture_sibling_are_checked() {
+    let specs = specifications();
+    for expected in ["live", "l2-capture-helper"] {
+        assert!(
+            specs
+                .iter()
+                .any(|cmd| cmd.arguments().iter().any(|arg| arg == expected))
+        );
+    }
 }

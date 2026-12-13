@@ -117,6 +117,20 @@ impl CheckDescriptor {
     pub const fn physical_integration_gated(self) -> bool {
         true
     }
+
+    /// Return whether this descriptor is backed by a wired execution backend
+    #[must_use]
+    pub const fn has_wired_executor(self) -> bool {
+        matches!(
+            self.kind,
+            CheckKind::ArpSpoofSusceptibility
+                | CheckKind::GratuitousArp
+                | CheckKind::GatewayConflict
+                | CheckKind::HostConflict
+                | CheckKind::NdpSpoofSusceptibility
+                | CheckKind::RaGuard
+        )
+    }
 }
 
 const ARP_BUDGET: Budget = Budget::const_new(256, 65_536, 30_000);

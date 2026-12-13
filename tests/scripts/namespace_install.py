@@ -14,7 +14,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
 from benchmarks.qualification.fixture import http_capture
 
 BINARIES = ("l2solver", "l2solver-active", "l2solver-active-helper")
-DATA_FILES = ("bash", "zsh", "fish", "NOTICE-JEMALLOC.txt", "receipt.json")
+DATA_FILES = ("bash", "zsh", "fish", "NOTICE-JEMALLOC", "receipt.json")
 PAYLOAD_FILES = BINARIES + DATA_FILES
 COMPLETION_TARGETS = (
     ("bash", "/local/share/custom/bash/l2solver"),

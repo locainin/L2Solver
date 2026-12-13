@@ -14,8 +14,8 @@ MAX_LOG_BYTES = 1024 * 1024
 TIMEOUT_SECONDS = 120
 
 
-def check_packaged_startup(binary, active, helper, directory):
-    """Start both CLIs and confirm the helper refuses an unconnected invocation."""
+def check_packaged_startup(binary, active, helper, capture, directory):
+    """Start both CLIs and confirm both helpers refuse an unconnected invocation."""
     directory = Path(directory)
     directory.mkdir(parents=True, exist_ok=False)
     observed = {}
@@ -23,6 +23,7 @@ def check_packaged_startup(binary, active, helper, directory):
         (binary, ["--version"], 0),
         (active, ["--version"], 0),
         (helper, [], 1),
+        (capture, [], 1),
     ):
         name = Path(executable).name
         logs = directory / name

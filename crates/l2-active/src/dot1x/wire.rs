@@ -1,21 +1,26 @@
 //! Fixed Start encoding and bounded EAPOL Request classification
 
+use l2_codecs::dot1x::{
+    EAPOL_ETHERTYPE, EAPOL_HEADER_LEN, EAPOL_PACKET_EAP, EapolError, EapolFrame, decode_eapol,
+    encode_eapol,
+};
 use l2_core::{EthernetFrame, FrameField};
 use l2_onpath::MacAddress;
 
 use super::{Dot1xDestination, MalformedReason};
 
 const PAE_GROUP: [u8; 6] = [0x01, 0x80, 0xc2, 0, 0, 0x03];
-const EAPOL_ETHERTYPE: u16 = 0x888e;
 pub(super) const START_LEN: usize = 60;
 
 pub(super) fn start(source: MacAddress) -> Result<[u8; START_LEN], l2_core::EncodeError> {
+    let mut eapol = [0_u8; EAPOL_HEADER_LEN];
+    let _ = encode_eapol(&EapolFrame::start(2), &mut eapol);
     let frame = EthernetFrame {
         destination: PAE_GROUP,
         source: source.bytes(),
         vlan_tags: Vec::new(),
         field: FrameField::EtherType(EAPOL_ETHERTYPE),
-        payload: &[2, 1, 0, 0],
+        payload: &eapol,
         padding: &[0; 42],
     };
     let mut bytes = [0; START_LEN];
@@ -79,28 +84,13 @@ fn request(payload: &[u8]) -> Result<Option<(u8, u8, u8)>, MalformedReason> {
 }
 
 fn eapol_packet(payload: &[u8]) -> Result<Option<(u8, &[u8])>, MalformedReason> {
-    let (header, remaining) = payload
-        .split_first_chunk::<4>()
-        .ok_or(MalformedReason::EapolHeader)?;
-    let [version, packet_type, high, low] = *header;
-    if version == 0 {
-        return Err(MalformedReason::EapolHeader);
+    match decode_eapol(payload) {
+        Ok(frame) if frame.header.packet_type == EAPOL_PACKET_EAP => {
+            Ok(Some((frame.header.version, frame.body)))
+        }
+        Ok(_) | Err(EapolError::UnsupportedVersion(_)) => Ok(None),
+        Err(_) => Err(MalformedReason::EapolHeader),
     }
-    if version > 3 {
-        return Ok(None);
-    }
-    let body_len = usize::from(u16::from_be_bytes([high, low]));
-    let body = remaining
-        .get(..body_len)
-        .ok_or(MalformedReason::EapolHeader)?;
-    // Start and Logoff are empty even when no authentication packet follows
-    if matches!(packet_type, 1 | 2) && body_len != 0 {
-        return Err(MalformedReason::EapolHeader);
-    }
-    if packet_type != 0 {
-        return Ok(None);
-    }
-    Ok(Some((version, body)))
 }
 
 fn eap_request(body: &[u8]) -> Result<Option<(u8, u8)>, MalformedReason> {

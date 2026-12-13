@@ -405,13 +405,13 @@ impl<S: ReceiveSocket> HelperServer<S> {
         let frame = match self.receiver.receive(&shared.cancel) {
             Ok(frame) => frame,
             Err(error) => {
-                return self.stop_before_error(
-                    shared,
-                    budget,
-                    sequence,
-                    ReplyErrorCode::Backend,
-                    error,
-                );
+                // The live link may reach its own limit before the session does
+                let code = match error {
+                    HelperError::Budget(_) => ReplyErrorCode::Budget,
+                    HelperError::Binding(_) => ReplyErrorCode::BindingMismatch,
+                    _ => ReplyErrorCode::Backend,
+                };
+                return self.stop_before_error(shared, budget, sequence, code, error);
             }
         };
         if let Some(report) = Self::control_stop(shared, budget)? {

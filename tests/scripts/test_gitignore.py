@@ -47,7 +47,7 @@ def test_existing_local_outputs_and_private_files_remain_ignored(repository):
 
 def test_source_and_deliberate_binary_fixtures_remain_trackable(repository):
     paths = [
-        "Cargo.toml", "Cargo.lock", "NOTICE-JEMALLOC.txt", "RUNTIME-LINUX.txt",
+        "Cargo.toml", "Cargo.lock", "NOTICE-JEMALLOC",
         "scripts/install.sh",
         "crates/l2-cli/src/main.rs", "fuzz/fuzz_targets/ethernet.rs",
         "tests/fixtures/captures.rs", "crates/l2-active/tests/dhcp/fixtures/offer.bin",

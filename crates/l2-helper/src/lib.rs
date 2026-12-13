@@ -1,26 +1,17 @@
 //! Receive-only local helper boundary
 //!
-//! This crate owns the small amount of process-boundary code needed to place a
-//! capture descriptor behind a credential-checked local helper. Requests reuse
-//! the fixed, bounded [`l2_helper_protocol`] codec. Ordinary requests and
-//! cancellation use distinct local `SOCK_SEQPACKET` channels, so a full record
-//! queue cannot delay a stop request. Linux peer credentials describe the
-//! socket-pair creation event; a future launcher must prove later helper-child
-//! ownership through descriptor custody and process-lifetime supervision.
-//!
-//! A production packet backend is supplied through [`ReceiveSocket`]. The
-//! backend must already own a capture descriptor and must revalidate its
-//! namespace and ifindex binding before every receive. This crate deliberately
-//! does not resolve an interface name or create a raw packet socket: the
-//! workspace does not yet contain a safe, reviewed Linux packet-socket binding
-//! backend. The explicit backend boundary keeps that missing capability from
-//! being mistaken for a stable physical identity.
+//! When built with the default `live` feature on Linux, `CaptureClient`
+//! supervises a dedicated Linux capture executable whose private sequenced
+//! socket carries live metadata and one response per request. The independent
+//! pre-opened socket adapter uses the original session codec.
 
 #![forbid(unsafe_code)]
 
 mod budget;
 mod client;
 mod error;
+#[cfg(all(target_os = "linux", feature = "live"))]
+mod live;
 mod receiver;
 mod reply;
 mod server;
@@ -33,6 +24,8 @@ pub use budget::{
 pub use client::{ClientReply, FrontendClient, MAX_FRONTEND_REPLY_WAIT};
 pub use error::{BindingError, HelperError, ReplyError, TransportError};
 pub use l2_helper_protocol::{InterfaceBindingRequest, ProtocolError, SessionId};
+#[cfg(all(target_os = "linux", feature = "live"))]
+pub use live::LiveReceiveSocket;
 pub use receiver::{CancellationToken, QueueReceiveSocket, ReceiveSocket};
 pub use reply::{
     HelperReply, HelperReplyKind, HelperReplyOwned, MAX_FRAME_BYTES, MAX_IPC_BYTES, ReplyErrorCode,
@@ -42,3 +35,10 @@ pub use server::{HelperConfig, HelperServer, SessionReport, SessionStop};
 pub use transport::{
     FrontendTransport, HelperTransport, PeerIdentity, SocketType, local_transport_pair,
 };
+
+#[cfg(all(target_os = "linux", feature = "live"))]
+mod capture;
+#[cfg(all(target_os = "linux", feature = "live"))]
+pub use capture::{CaptureCancellation, CaptureClient};
+#[cfg(target_os = "linux")]
+pub mod process_security;

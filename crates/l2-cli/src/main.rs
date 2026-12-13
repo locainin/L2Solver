@@ -2,46 +2,74 @@
 
 #![forbid(unsafe_code)]
 
+#[cfg(any(feature = "workbench", feature = "live"))]
 mod active;
-#[cfg(target_os = "linux")]
+mod aggregate;
+mod air_history;
+#[cfg(all(feature = "workbench", target_os = "linux"))]
 mod allocator;
 mod baseline;
 mod baseline_model;
 mod bounded_json;
+mod build_info;
+#[cfg(feature = "workbench")]
 mod cache_cli;
 mod capture_compare;
 #[cfg(any(test, feature = "dev-fixtures"))]
 #[path = "../../../tests/fixtures/captures.rs"]
 pub mod capture_fixtures;
+#[cfg(feature = "workbench")]
 mod capture_tcp;
+#[cfg(feature = "workbench")]
 mod case_snapshot;
 mod completion;
+mod controls;
+#[cfg(all(target_os = "linux", feature = "daemon"))]
+mod daemon;
 mod dev;
+mod evidence;
+#[cfg(feature = "workbench")]
 mod export;
+mod field_compare;
 mod forensic_report;
+mod history;
 mod html_report;
 mod input;
 mod inspect;
 mod interfaces;
+#[cfg(feature = "workbench")]
 mod io_writers;
 mod json;
+#[cfg(feature = "workbench")]
 mod memory_error;
 mod observe;
+mod operations;
 mod outcome;
 mod output;
+#[cfg(feature = "live")]
+mod passive_session;
+#[cfg(feature = "playbook")]
+mod playbook;
 mod presentation;
+#[cfg(feature = "workbench")]
 mod publication_transition;
 mod publish;
 mod record;
+#[cfg(feature = "workbench")]
 mod recovery_job;
+#[cfg(feature = "workbench")]
 mod refine;
 mod relationships;
 mod relationships_report;
 mod render;
 mod replay_time;
 mod report;
+mod report_validate;
+#[cfg(feature = "workbench")]
 mod result_directory;
+#[cfg(feature = "workbench")]
 mod retained_memory;
+#[cfg(any(feature = "workbench", feature = "playbook"))]
 mod safe_filename;
 mod source_collection;
 mod stp_render;
@@ -51,6 +79,7 @@ mod survey_report;
 mod survey_stats;
 mod wifi;
 mod wifi_report;
+#[cfg(feature = "workbench")]
 mod workbench;
 
 use l2_cli::arguments::{self, Command};
@@ -82,6 +111,7 @@ fn run(command: &Command) -> Result<RunOutcome, Box<dyn Error>> {
     let outcome = execute(command, &mut stdout)?;
     stdout.flush().map_err(|error| -> Box<dyn Error> {
         match command {
+            #[cfg(any(feature = "workbench", feature = "live"))]
             Command::Active(_) => Box::new(l2_active_cli::Error::Output(error)),
             _ => Box::new(error),
         }
@@ -92,17 +122,25 @@ fn run(command: &Command) -> Result<RunOutcome, Box<dyn Error>> {
 fn execute(command: &Command, output: &mut impl Write) -> Result<RunOutcome, Box<dyn Error>> {
     // One dispatcher keeps exit semantics identical across compatibility aliases
     match command {
+        #[cfg(any(feature = "workbench", feature = "live"))]
         Command::Active(options) => active::run(options, output),
-        Command::Export(options) => {
-            recovery_job::run(&options.recovery, "capture extraction", |job| {
-                export::run_with_job(options, output, job)
-            })
+        Command::Operations(options) => {
+            operations::run(options, output).map(|()| RunOutcome::Completed)
         }
-        Command::Refine(options) => {
-            recovery_job::run(&options.recovery, "file refinement", |job| {
-                refine::run_with_job(options, output, job)
-            })
+        Command::Aggregate(options) => aggregate::execute(options, output).map(completion_outcome),
+        #[cfg(all(target_os = "linux", feature = "daemon"))]
+        Command::ReportStdio { report } => {
+            daemon::write_snapshot(report, output).map(|()| RunOutcome::Completed)
         }
+        #[cfg(feature = "playbook")]
+        Command::Playbook { path, check } => playbook::run(path, *check, output),
+        #[cfg(all(target_os = "linux", feature = "daemon"))]
+        Command::Daemon(options) => daemon::run(options).map(|()| RunOutcome::Completed),
+        #[cfg(feature = "workbench")]
+        Command::Export(options) => extract_capture(options, output),
+        #[cfg(feature = "workbench")]
+        Command::Refine(options) => refine_file(options, output),
+        #[cfg(feature = "workbench")]
         Command::Cache(command) => cache_cli::run(command, output).map(|()| RunOutcome::Completed),
         Command::Completions(shell) => {
             arguments::generate_completions(*shell, output)?;
@@ -118,10 +156,9 @@ fn execute(command: &Command, output: &mut impl Write) -> Result<RunOutcome, Box
         Command::Wifi(options) => {
             Ok(wifi::run(options, output)?.process_outcome(options.report.fail_on_findings))
         }
-        Command::Interfaces => Ok(completion_outcome(interfaces::run(
-            output,
-            &mut io::stderr().lock(),
-        )?)),
+        Command::Interfaces => {
+            interfaces::run(output, &mut io::stderr().lock()).map(completion_outcome)
+        }
         Command::Listen { interface, limit } => {
             Ok(completion_outcome(listen(interface, *limit, output)?))
         }
@@ -129,48 +166,72 @@ fn execute(command: &Command, output: &mut impl Write) -> Result<RunOutcome, Box
             interface,
             limit,
             output: path,
-        } => Ok(completion_outcome(record::run(
-            interface, *limit, path, output,
-        )?)),
+        } => record::run(interface, *limit, path, output).map(completion_outcome),
+        Command::CaptureFields(options) => {
+            field_compare::run(options, output).map(|()| RunOutcome::Completed)
+        }
         Command::CaptureCompare(options) => {
-            capture_compare::run(options, output)?;
-            Ok(RunOutcome::Completed)
+            capture_compare::run(options, output).map(|()| RunOutcome::Completed)
         }
+        #[cfg(feature = "workbench")]
         Command::CaptureTcp(options) => Ok(completion_outcome(capture_tcp::run(options, output)?)),
+        #[cfg(feature = "workbench")]
         Command::Workbench(command) => Ok(completion_outcome(workbench::run(command, output)?)),
-        Command::Assess(options) => {
-            // Compute the semantic result before presentation can encounter a closed pipe
-            let assessment = survey::assess(options)?;
-            let outcome = assessment
-                .outcome
-                .process_outcome(options.report.fail_on_findings);
-            survey::render(options, &assessment, output)?;
-            Ok(outcome)
-        }
+        Command::Assess(options) => assess(options, output),
         Command::BaselineCreate {
             capture,
             output: path,
             sources,
-        } => Ok(completion_outcome(baseline::create(
-            capture, path, sources, output,
-        )?)),
+        } => baseline::create(capture, path, sources, output).map(completion_outcome),
         Command::BaselineCompare {
             baseline: path,
             capture,
             fail_on_change,
             sources,
         } => compare_baseline(path, capture, sources, *fail_on_change, output),
-        Command::PolicyValidate { policy } => {
-            let policy: l2_audit::Policy = bounded_json::read(input::regular(policy)?, 65_536)?;
-            policy.validate()?;
-            writeln!(output, "Policy is valid")?;
-            Ok(RunOutcome::Completed)
-        }
-        Command::Dev(command) => {
-            dev::run(command, output)?;
-            Ok(RunOutcome::Completed)
-        }
+        Command::PolicyValidate { policy } => validate_policy(policy, output),
+        Command::Dev(command) => dev::run(command, output).map(|()| RunOutcome::Completed),
     }
+}
+
+#[cfg(feature = "workbench")]
+fn extract_capture(
+    options: &arguments::ExportOptions,
+    output: &mut impl Write,
+) -> Result<RunOutcome, Box<dyn Error>> {
+    recovery_job::run(&options.recovery, "capture extraction", |job| {
+        export::run_with_job(options, output, job)
+    })
+}
+
+#[cfg(feature = "workbench")]
+fn refine_file(
+    options: &arguments::RefineOptions,
+    output: &mut impl Write,
+) -> Result<RunOutcome, Box<dyn Error>> {
+    recovery_job::run(&options.recovery, "file refinement", |job| {
+        refine::run_with_job(options, output, job)
+    })
+}
+
+fn validate_policy(path: &Path, output: &mut impl Write) -> Result<RunOutcome, Box<dyn Error>> {
+    let policy: l2_audit::Policy = bounded_json::read(input::regular(path)?, 65_536)?;
+    policy.validate()?;
+    writeln!(output, "Policy is valid")?;
+    Ok(RunOutcome::Completed)
+}
+
+fn assess(
+    options: &arguments::SurveyOptions,
+    output: &mut impl Write,
+) -> Result<RunOutcome, Box<dyn Error>> {
+    // Compute the semantic result before presentation can encounter a closed pipe
+    let assessment = survey::assess(options)?;
+    let outcome = assessment
+        .outcome
+        .process_outcome(options.report.fail_on_findings);
+    survey::render(options, &assessment, output)?;
+    Ok(outcome)
 }
 
 fn inspect_capture(path: &Path, output: &mut impl Write) -> Result<RunOutcome, Box<dyn Error>> {
@@ -186,7 +247,7 @@ fn inspect_capture(path: &Path, output: &mut impl Write) -> Result<RunOutcome, B
             summary.unsupported,
             summary.truncated,
             [0, 0],
-        ) && !l2_workbench::capture_collection::reports_incomplete_collection(summary.collection);
+        ) && !l2_audit::capture_collection::reports_incomplete_collection(summary.collection);
     writeln!(
         output,
         "Capture inspection: {}",
@@ -247,8 +308,11 @@ fn capture_path_header(output: &mut impl Write, path: &Path) -> io::Result<()> {
 
 fn report_output(command: &Command) -> Option<&Path> {
     match command {
+        Command::CaptureFields(options) => options.output.as_deref(),
+        Command::Aggregate(options) => options.output.as_deref(),
         Command::Assess(options) => options.report.output.as_deref(),
         Command::Wifi(options) => options.report.output.as_deref(),
+        #[cfg(feature = "workbench")]
         Command::Workbench(command) => command.output(),
         _ => None,
     }
@@ -263,7 +327,7 @@ fn listen(
     let packets = limit.packet_ceiling();
     let duration = limit.duration_ceiling();
     // Live inspection remains receive-only and bounded by both ceilings
-    let mut link = l2_live::LiveLink::open_with_limits(interface, packets, duration)?;
+    let mut link = crate::passive_session::open(interface, packets, duration)?;
     writeln!(
         io::stderr().lock(),
         "Listening on {} (inbound filter requested, non-promiscuous, receive-only; at most {packets} frames / {} seconds)",
@@ -274,7 +338,7 @@ fn listen(
     let stats = link.statistics()?;
     let reason = link.stop_reason();
     let quality =
-        completion::LiveCaptureQuality::from_libpcap(reason, limit.duration_is_goal(), stats);
+        completion::LiveCaptureQuality::from_statistics(reason, limit.duration_is_goal(), stats);
     let stop = match reason {
         Some(l2_live::StopReason::PacketLimit) => "packet-limit",
         Some(l2_live::StopReason::Deadline) => "deadline",
@@ -338,11 +402,18 @@ fn main() -> ExitCode {
     match run(&command) {
         Ok(outcome) => {
             // Publication and stdout flushing must finish before claiming an export succeeded
+            #[cfg(feature = "workbench")]
             print_export_notice(&command, outcome);
             print_output_notice(&command, outcome);
             outcome.exit_code()
         }
         Err(error) => {
+            #[cfg(feature = "live")]
+            if passive_session::interrupted() {
+                let _ = writeln!(io::stderr().lock(), "capture interrupted");
+                return RunOutcome::Interrupted.exit_code();
+            }
+            #[cfg(any(feature = "workbench", feature = "live"))]
             // Preserve the active command's structured diagnostic when selected
             if let Command::Active(options) = &command
                 && let Some(active_error) = error.downcast_ref::<l2_active_cli::Error>()
@@ -355,6 +426,7 @@ fn main() -> ExitCode {
                 return ExitCode::FAILURE;
             }
             // Preserve failure even when stderr itself is unavailable
+            #[cfg(feature = "workbench")]
             if structured_progress(&command) {
                 let _ = writeln!(
                     io::stderr().lock(),
@@ -363,18 +435,19 @@ fn main() -> ExitCode {
                         "type": "error", "message": error.to_string()
                     })
                 );
-            } else {
-                let _ = writeln!(
-                    io::stderr().lock(),
-                    "error: {}",
-                    error.to_string().escape_debug()
-                );
+                return ExitCode::FAILURE;
             }
+            let _ = writeln!(
+                io::stderr().lock(),
+                "error: {}",
+                error.to_string().escape_debug()
+            );
             ExitCode::FAILURE
         }
     }
 }
 
+#[cfg(feature = "workbench")]
 fn structured_progress(command: &Command) -> bool {
     match command {
         Command::Export(options) => options.recovery.progress == arguments::ProgressMode::Json,
@@ -385,12 +458,16 @@ fn structured_progress(command: &Command) -> bool {
 
 fn print_output_notice(command: &Command, outcome: RunOutcome) {
     let path = match command {
+        Command::CaptureFields(options) => options.output.as_deref(),
+        Command::Aggregate(options) => options.output.as_deref(),
         Command::Assess(options) => options.report.output.as_deref(),
         Command::Wifi(options) => options.report.output.as_deref(),
+        #[cfg(feature = "workbench")]
         Command::Workbench(
             arguments::WorkbenchCommand::Tshark(_)
             | arguments::WorkbenchCommand::ExtractNode { .. },
         ) => None,
+        #[cfg(feature = "workbench")]
         Command::Workbench(command) => command.output(),
         _ => None,
     };
@@ -409,6 +486,7 @@ fn print_output_notice(command: &Command, outcome: RunOutcome) {
     );
 }
 
+#[cfg(feature = "workbench")]
 fn print_export_notice(command: &Command, outcome: RunOutcome) {
     let Command::Workbench(arguments::WorkbenchCommand::ExtractNode { node, output, .. }) = command
     else {

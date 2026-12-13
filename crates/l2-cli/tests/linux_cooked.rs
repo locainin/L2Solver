@@ -87,6 +87,7 @@ fn assert_cooked_inspection(capture: &[u8], ifindex: Option<u32>) -> TestResult 
     Ok(())
 }
 
+#[cfg(feature = "workbench")]
 #[test]
 fn cooked_tcp_range_keeps_fixed_header_offsets() -> TestResult {
     for (link_type, header_len) in [(113, 16), (276, 20)] {
@@ -164,6 +165,7 @@ fn cooked_tcp_range_keeps_fixed_header_offsets() -> TestResult {
     Ok(())
 }
 
+#[cfg(feature = "workbench")]
 #[test]
 fn cooked_ipv6_tcp_payload_offsets_follow_each_link_header() -> TestResult {
     for (link_type, header_len, protocol_offset) in [(113, 16, 14), (276, 20, 0)] {
@@ -209,6 +211,7 @@ fn cooked_ipv6_tcp_payload_offsets_follow_each_link_header() -> TestResult {
     Ok(())
 }
 
+#[cfg(feature = "workbench")]
 #[test]
 fn pcapng_cooked_scope_excludes_other_ifindices_and_interfaces() -> TestResult {
     let first = cooked(276, 7, &ipv4(6, &tcp(10, b"ab"))?);
@@ -264,6 +267,7 @@ fn pcapng_cooked_scope_excludes_other_ifindices_and_interfaces() -> TestResult {
     Ok(())
 }
 
+#[cfg(feature = "workbench")]
 #[test]
 fn cooked_truncation_and_malformed_header_keep_range_incomplete() -> TestResult {
     let first = cooked(276, 7, &ipv4(6, &tcp(10, b"ab"))?);
@@ -318,6 +322,7 @@ fn cooked_truncation_and_malformed_header_keep_range_incomplete() -> TestResult 
     Ok(())
 }
 
+#[cfg(feature = "workbench")]
 #[test]
 fn cooked_unknown_protocol_in_selected_scope_remains_unresolved() -> TestResult {
     let first = cooked(276, 7, &ipv4(6, &tcp(10, b"ab"))?);
@@ -357,6 +362,7 @@ fn cooked_unknown_protocol_in_selected_scope_remains_unresolved() -> TestResult 
     Ok(())
 }
 
+#[cfg(feature = "workbench")]
 #[test]
 fn cooked_qinq_packet_in_selected_scope_keeps_tcp_range_incomplete() -> TestResult {
     for link_type in [113, 276] {
@@ -528,6 +534,7 @@ fn ipv4(protocol: u8, payload: &[u8]) -> TestResult<Vec<u8>> {
     Ok(bytes)
 }
 
+#[cfg(feature = "workbench")]
 fn ipv6(protocol: u8, payload: &[u8]) -> TestResult<Vec<u8>> {
     let mut bytes = vec![0x60, 0, 0, 0];
     bytes.extend_from_slice(&u16::try_from(payload.len())?.to_be_bytes());

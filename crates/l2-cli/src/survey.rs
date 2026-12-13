@@ -84,7 +84,7 @@ fn collect<L: LinkIo>(link: &mut L) -> Result<Survey, Box<dyn Error>> {
                 .unwrap_or(0);
                 survey.record_quality(
                     drops,
-                    l2_workbench::capture_collection::reports_incomplete_collection(quality),
+                    l2_audit::capture_collection::reports_incomplete_collection(quality),
                 )?;
                 return Ok(survey);
             }
@@ -189,7 +189,7 @@ fn live(
         let packets = limit.packet_ceiling();
         let duration = limit.duration_ceiling();
         // Live capture stays bounded and receive-only in the backend
-        let mut link = l2_live::LiveLink::open_with_limits(interface, packets, duration)?;
+        let mut link = crate::passive_session::open(interface, packets, duration)?;
         writeln!(
             std::io::stderr().lock(),
             "Surveying {} (receive-only, inbound filter requested, non-promiscuous; at most {packets} frames / {} seconds)",
@@ -198,7 +198,7 @@ fn live(
         )?;
         let mut survey = collect(&mut link)?;
         let stats = link.statistics()?;
-        let quality = crate::completion::LiveCaptureQuality::from_libpcap(
+        let quality = crate::completion::LiveCaptureQuality::from_statistics(
             link.stop_reason(),
             limit.duration_is_goal(),
             stats,

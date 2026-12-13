@@ -4,4 +4,5 @@
 
 pub mod arguments;
 pub mod byte_compare;
+#[cfg(feature = "workbench")]
 pub mod job_ui;

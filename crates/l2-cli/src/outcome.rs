@@ -7,6 +7,7 @@ pub enum RunOutcome {
     Completed,
     Incomplete,
     Findings,
+    #[cfg(any(feature = "workbench", feature = "live"))]
     Interrupted,
 }
 
@@ -17,6 +18,7 @@ impl RunOutcome {
             Self::Completed => ExitCode::SUCCESS,
             Self::Incomplete => ExitCode::from(3),
             Self::Findings => ExitCode::from(4),
+            #[cfg(any(feature = "workbench", feature = "live"))]
             Self::Interrupted => ExitCode::from(130),
         }
     }

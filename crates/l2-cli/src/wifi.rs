@@ -9,7 +9,7 @@ use crate::{
 use l2_capture::{CapturedFrame, LinkType};
 use l2_io::{LinkIo, ReplayLink};
 use std::{error::Error, io::Write, path::Path};
-use wifi_discovery::{ObservationContext, Survey, SurveyLimits, WirelessInput};
+use wifi_discovery::{ObservationContext, ObservationStatus, Survey, SurveyLimits, WirelessInput};
 
 const MAX_POLICY_BYTES: u64 = 65_536;
 
@@ -92,19 +92,13 @@ fn collect<L: LinkIo>(link: &mut L) -> Result<(Survey, Summary), Box<dyn Error>>
             .truncated
             .checked_add(u64::from(frame.is_truncated()))
             .ok_or("wireless truncation count overflow")?;
-        let input = match wireless_input(&frame) {
-            SelectedInput::Supported(input) => input,
-            SelectedInput::Unsupported => {
-                summary.unsupported_link = summary
-                    .unsupported_link
-                    .checked_add(1)
-                    .ok_or("unsupported link count overflow")?;
-                continue;
-            }
+        let Some(status) = observe_wireless(&mut inventory, &frame, summary.frames) else {
+            summary.unsupported_link = summary
+                .unsupported_link
+                .checked_add(1)
+                .ok_or("unsupported link count overflow")?;
+            continue;
         };
-        let context = ObservationContext::without_time(summary.frames)
-            .with_capture_truncated(frame.is_truncated());
-        let status = inventory.observe(input, context);
         count_status(&mut summary, status)?;
     }
     summary.source_collection = link.collection_summary();
@@ -183,7 +177,7 @@ fn live(
 ) -> Result<AssessmentOutcome, Box<dyn Error>> {
     let packets = limit.packet_ceiling();
     let duration = limit.duration_ceiling();
-    let mut link = l2_live::LiveLink::open_with_limits(interface, packets, duration)?;
+    let mut link = crate::passive_session::open(interface, packets, duration)?;
     // An Ethernet-like station interface is not raw 802.11 evidence
     if !link.link_type().is_wireless() {
         return Err(format!(
@@ -202,7 +196,7 @@ fn live(
     let (inventory, mut summary) = collect(&mut link)?;
     let reason = link.stop_reason();
     let statistics = link.statistics()?;
-    summary.live = Some(crate::completion::LiveCaptureQuality::from_libpcap(
+    summary.live = Some(crate::completion::LiveCaptureQuality::from_statistics(
         reason,
         limit.duration_is_goal(),
         statistics,
@@ -235,20 +229,21 @@ fn live(
     )
 }
 
-enum SelectedInput<'a> {
-    Supported(WirelessInput<'a>),
-    Unsupported,
-}
-
-fn wireless_input(frame: &CapturedFrame) -> SelectedInput<'_> {
-    // PCAP and PCAPNG link metadata is authoritative for byte interpretation
-    match frame.metadata().link_type() {
-        LinkType::Ieee80211 => SelectedInput::Supported(WirelessInput::Ieee80211(frame.bytes())),
-        LinkType::Ieee80211Radiotap => {
-            SelectedInput::Supported(WirelessInput::Radiotap(frame.bytes()))
-        }
+/// Share link selection and truncation handling across wireless reports
+pub fn observe_wireless(
+    inventory: &mut Survey,
+    frame: &CapturedFrame,
+    sequence: u64,
+) -> Option<ObservationStatus> {
+    // Only the capture metadata can identify a wireless frame
+    let input = match frame.metadata().link_type() {
+        LinkType::Ieee80211 => WirelessInput::Ieee80211(frame.bytes()),
+        LinkType::Ieee80211Radiotap => WirelessInput::Radiotap(frame.bytes()),
         LinkType::Ethernet | LinkType::LinuxSll | LinkType::LinuxSll2 | LinkType::Unknown(_) => {
-            SelectedInput::Unsupported
+            return None;
         }
-    }
+    };
+    let context =
+        ObservationContext::without_time(sequence).with_capture_truncated(frame.is_truncated());
+    Some(inventory.observe(input, context))
 }

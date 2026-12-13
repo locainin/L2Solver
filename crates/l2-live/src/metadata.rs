@@ -1,4 +1,4 @@
-//! Libpcap timestamps have microsecond units unless configured otherwise
+//! Linux `SO_TIMESTAMP` reports microseconds
 
 use l2_capture::{CaptureTimestamp, TimestampResolution, TimestampSource};
 

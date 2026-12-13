@@ -17,11 +17,13 @@ fn directory(name: &str) -> std::path::PathBuf {
 fn open_error_names_path() -> Result<(), Box<dyn Error>> {
     let directory = tempfile::tempdir()?;
     let missing = directory.path().join("missing capture.pcap");
+    #[cfg(feature = "workbench")]
     let workbench_output = directory.path().join("bundle");
 
     for arguments in [
         vec!["inspect".into(), missing.as_os_str().to_owned()],
         vec!["assess".into(), missing.as_os_str().to_owned()],
+        #[cfg(feature = "workbench")]
         vec![
             "workbench".into(),
             "stream".into(),

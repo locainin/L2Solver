@@ -1,13 +1,13 @@
 //! Scope a unicast MPLS frame and bound its basic label-stack prefix
 
+use l2_codecs::mpls::{MPLS_DEFAULT_MAX_DEPTH, MPLS_LABEL_LEN, MplsError, decode_mpls_stack};
 use l2_core::FrameField;
 use l2_onpath::MacAddress;
 
-use super::{MplsEvidence, MplsLabel, MplsMalformed, MplsUnsupported};
+use super::{MplsEvidence, MplsMalformed, MplsUnsupported};
 
 pub(super) const ETHERNET_HEADER: usize = 14;
-pub(super) const LABEL_BYTES: usize = 4;
-const MAX_STACK_DEPTH: usize = 16;
+pub(super) const LABEL_BYTES: usize = MPLS_LABEL_LEN;
 
 pub(super) struct Parsed {
     pub evidence: MplsEvidence,
@@ -30,48 +30,33 @@ pub(super) fn classify(bytes: &[u8], destination: MacAddress) -> Option<Parsed> 
 }
 
 fn stack(payload: &[u8]) -> Parsed {
-    let (entries, _) = payload.as_chunks::<LABEL_BYTES>();
-    for (index, bytes) in entries.iter().take(MAX_STACK_DEPTH).enumerate() {
-        let label = MplsLabel::from_bytes(*bytes);
-        let count = index + 1;
-        // Explicit-null and router-alert placement is defined for basic stacks
-        if matches!(label.value(), 0 | 2) && !label.bottom_of_stack()
-            || label.value() == 1 && label.bottom_of_stack()
-            || label.value() == 3
-        {
-            return parsed(
-                MplsEvidence::Malformed(MplsMalformed::SpecialPurposeLabel),
-                count,
-            );
-        }
-        // Later words after these indicators can have non-label encodings
-        if (4..=15).contains(&label.value()) {
-            return parsed(
-                MplsEvidence::Unsupported(MplsUnsupported::SpecialPurposeLabel(label.value())),
-                count,
-            );
-        }
-        if label.bottom_of_stack() {
+    match decode_mpls_stack(payload, MPLS_DEFAULT_MAX_DEPTH) {
+        Ok((labels, rest)) => {
             // No byte after BOS means that even an opaque payload was not captured
-            let evidence = if payload.len() == count * LABEL_BYTES {
+            let evidence = if rest.is_empty() {
                 MplsEvidence::Malformed(MplsMalformed::MissingPayload)
             } else {
                 MplsEvidence::Stack
             };
-            return parsed(evidence, count);
+            parsed(evidence, labels.len())
         }
-    }
-    // A complete extra word remains beyond the maximum inspected depth
-    if entries.len() > MAX_STACK_DEPTH {
-        return parsed(
+        Err(MplsError::InvalidSpecialPurposeLabel { decoded, .. }) => parsed(
+            MplsEvidence::Malformed(MplsMalformed::SpecialPurposeLabel),
+            decoded,
+        ),
+        Err(MplsError::UnsupportedSpecialPurposeLabel { value, decoded }) => parsed(
+            MplsEvidence::Unsupported(MplsUnsupported::SpecialPurposeLabel(value)),
+            decoded,
+        ),
+        Err(MplsError::StackDepthLimit { max_depth }) => parsed(
             MplsEvidence::Unsupported(MplsUnsupported::StackDepthLimit),
-            MAX_STACK_DEPTH,
-        );
+            max_depth,
+        ),
+        Err(MplsError::TruncatedStack { decoded }) => parsed(
+            MplsEvidence::Malformed(MplsMalformed::TruncatedStack),
+            decoded,
+        ),
     }
-    parsed(
-        MplsEvidence::Malformed(MplsMalformed::TruncatedStack),
-        entries.len(),
-    )
 }
 
 const fn parsed(evidence: MplsEvidence, label_count: usize) -> Parsed {

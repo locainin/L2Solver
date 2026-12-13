@@ -5,7 +5,8 @@ const PARENT_FDS: &str = "L2_TEST_LIVE_PARENT_FDS";
 const PARENT_UID: &str = "L2_TEST_LIVE_PARENT_UID";
 
 pub fn namespace_fixture() -> PathBuf {
-    PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("tests/receive/namespace.py")
+    // Both live capture and its helper adapter use the same namespace proof
+    PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../l2-live/tests/receive/namespace.py")
 }
 
 pub fn run_in_private_namespace() -> Result<bool, Box<dyn Error>> {

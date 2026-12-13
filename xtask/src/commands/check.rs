@@ -21,7 +21,7 @@ pub(super) fn run(root: &Path) -> Result<(), Box<dyn std::error::Error>> {
     Ok(())
 }
 
-fn specifications() -> [CommandSpec; 9] {
+fn specifications() -> [CommandSpec; 11] {
     [
         CommandSpec::new("cargo").args(["fmt", "--all", "--", "--check"]),
         // Frozen audits cover both independently resolved lockfiles without network access
@@ -46,11 +46,32 @@ fn specifications() -> [CommandSpec; 9] {
             "--offline",
             "--locked",
         ]),
+        // Keep the lean live build independent of workbench feature unification
+        clippy(&[
+            "--package",
+            "l2-cli",
+            "--all-targets",
+            "--no-default-features",
+            "--features",
+            "live",
+            "--offline",
+            "--locked",
+        ]),
         // The excluded fuzz package owns a separate manifest and lockfile
         clippy(&[
             "--manifest-path",
             "fuzz/Cargo.toml",
             "--all-targets",
+            "--offline",
+            "--locked",
+        ]),
+        // Namespace fixtures launch the capture sibling from the CLI directory
+        CommandSpec::new("cargo").args([
+            "build",
+            "--package",
+            "l2-helper",
+            "--bin",
+            "l2-capture-helper",
             "--offline",
             "--locked",
         ]),

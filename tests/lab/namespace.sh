@@ -99,6 +99,21 @@ wait_ready() {
     return 1
 }
 
+# Shutdown must interrupt a pending helper request and reap the worker before exit
+ip netns exec l2-a "$binary" listen port-a 4096 \
+    > "$output/cancel.txt" 2> "$output/cancel-status.txt" &
+capture_pid=$!
+wait_ready "$output/cancel-status.txt" '^Listening on ' 'Cancellation fixture'
+kill -TERM "$capture_pid"
+cancel_status=0
+wait "$capture_pid" || cancel_status=$?
+capture_pid=
+if [[ $cancel_status != 130 ]]; then
+    printf 'Cancelled capture returned %s instead of 130\n' "$cancel_status" >&2
+    exit 1
+fi
+rg -q 'capture interrupted' "$output/cancel-status.txt"
+
 # Readiness is observed from the actual capture command before kernel traffic starts
 timeout --kill-after=1s 10s ip netns exec l2-a "$binary" listen port-a 2 \
     > "$output/namespace-capture.txt" 2> "$output/namespace-capture-status.txt" &
@@ -123,6 +138,7 @@ timeout --kill-after=1s 10s ip netns exec l2-a bwrap \
     --cap-add CAP_NET_RAW --cap-add CAP_NET_ADMIN \
     --ro-bind /usr /usr --ro-bind-try /lib /lib --ro-bind-try /lib64 /lib64 \
     --ro-bind /sys /sys --ro-bind /proc /proc --dev /dev \
+    --ro-bind "${binary%/*}/l2-capture-helper" /l2-capture-helper \
     --ro-bind "$binary" /l2solver --bind "$output" /output \
     -- /l2solver record port-a 2 /output/namespace-record.pcapng \
     > "$output/namespace-record.txt" 2> "$output/namespace-record-status.txt" &

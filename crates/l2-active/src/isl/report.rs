@@ -3,10 +3,9 @@
 use std::fmt;
 
 use l2_capture::CapturedFrame;
+use l2_codecs::isl::{ISL_HSA, ISL_LLC, ISL_SUFFIX_LEN};
 
 use crate::RunSummary;
-
-use super::wire::{HSA, LLC, SUFFIX_BYTES};
 
 /// Structurally checked Ethernet ISL header fields from an unauthenticated frame
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -56,12 +55,12 @@ impl IslHeader {
     /// Return the checked LLC bytes present in the ISL header
     #[must_use]
     pub const fn llc(self) -> [u8; 3] {
-        LLC
+        ISL_LLC
     }
     /// Return the checked high source address bytes present in the ISL header
     #[must_use]
     pub const fn hsa(self) -> [u8; 3] {
-        HSA
+        ISL_HSA
     }
     /// Return the advertised 15-bit VLAN value, not a verified VLAN membership
     #[must_use]
@@ -86,7 +85,7 @@ impl IslHeader {
     /// Return declared inner bytes, including four bytes designated as an unverified FCS
     #[must_use]
     pub const fn inner_frame_length(self) -> usize {
-        (self.length - SUFFIX_BYTES) as usize
+        (self.length - ISL_SUFFIX_LEN) as usize
     }
 }
 

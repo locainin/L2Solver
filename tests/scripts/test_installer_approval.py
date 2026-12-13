@@ -178,3 +178,17 @@ def test_verified_payload_rejects_unapproved_size_or_extra_file(installer, paylo
         (payload / "extra").write_text("extra")
     with pytest.raises(ValueError, match=pattern), installer.verified_payload(payload, manifest["files"]):
         pytest.fail("unapproved payload accepted")
+
+
+def test_capture_helper_requires_its_own_approval(installer, payload):
+    manifest = proposed(installer, payload)
+    helper = payload / "l2-capture-helper"
+    helper.write_bytes(b"original")
+    with pytest.raises(ValueError, match="unexpected payload"):
+        with installer.verified_payload(payload, manifest["files"]):
+            pytest.fail("accepted unapproved helper")
+    manifest["files"][helper.name] = {"size": helper.stat().st_size, "sha256": installer.digest(helper)}
+    helper.write_bytes(b"modified")
+    with pytest.raises(ValueError, match="digest mismatch"):
+        with installer.verified_payload(payload, installer.validate_expected_manifest(manifest)):
+            pytest.fail("accepted modified helper")

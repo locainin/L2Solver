@@ -1,10 +1,11 @@
 mod capture;
 
+#[cfg(feature = "workbench")]
+use super::model::{CacheCommand, ExportOptions, RecoveryOptions, RefineOptions};
 use super::{
     model::{
-        CacheCommand, ColorChoice, Command, CompletionShell, DevCommand, DevDecodeCommand,
-        ExportOptions, RecoveryOptions, RefineOptions, ReportOptions, SurveyInput, SurveyOptions,
-        WifiOptions,
+        ColorChoice, Command, CompletionShell, DevCommand, DevDecodeCommand, ReportOptions,
+        SurveyInput, SurveyOptions, WifiOptions,
     },
     value,
 };
@@ -17,25 +18,52 @@ use std::{
     time::Duration,
 };
 
-const ROOT_HELP: &str = r"Examples:
+#[cfg(feature = "workbench")]
+const ABOUT: &str = "Network forensics and artifact recovery";
+#[cfg(not(feature = "workbench"))]
+const ABOUT: &str = "Network forensics";
+
+#[cfg(feature = "workbench")]
+const EXAMPLES: &str = r"Examples:
   l2solver extract traffic.pcapng -o recovered/
   l2solver refine unknown.bin --dry-run
   l2solver cache stats
   l2solver completions bash
   l2solver inspect traffic.pcapng
-  l2solver workbench --help
+  l2solver workbench --help";
+#[cfg(not(feature = "workbench"))]
+const EXAMPLES: &str = r"Examples:
+  l2solver completions bash
+  l2solver inspect traffic.pcapng";
+
+#[cfg(feature = "workbench")]
+const INCOMPLETE: &str = "Assessment, collection, export, or workbench result is incomplete";
+#[cfg(not(feature = "workbench"))]
+const INCOMPLETE: &str = "Assessment or collection result is incomplete";
+
+fn root_help() -> String {
+    let findings = if cfg!(any(feature = "workbench", feature = "live")) {
+        "Active findings, findings"
+    } else {
+        "Findings"
+    };
+    format!(
+        r"{EXAMPLES}
 
 Exit status:
   0  Command completed within its declared scope
   1  Runtime, I/O, or internal failure
   2  Usage error
-  3  Assessment, collection, export, or workbench result is incomplete
-  4  Active findings, findings with --fail-on-findings/--ci, or baseline changes with --fail-on-change
-130  Command interrupted";
+  3  {INCOMPLETE}
+  4  {findings} with --fail-on-findings/--ci, or baseline changes with --fail-on-change
+130  Command interrupted"
+    )
+}
 
 const DEV_HELP: &str =
     "Developer:\n  l2solver dev --help       Internal diagnostics and fixture tooling";
 
+#[cfg(feature = "workbench")]
 const EXTRACT_HELP: &str = r"Reuse verifies SHA-256 digests of the complete source and outputs. --refresh atomically replaces owned output, including results from another input. Unrelated destinations are refused. Standard input requires --output. Use -- before a filename starting with -.
 
 Rebuild at a trusted destination if untrusted users could previously write the result.
@@ -54,10 +82,10 @@ Examples:
 #[command(
     name = "l2solver",
     version,
-    about = "Network forensics and artifact recovery",
+    about = ABOUT,
     long_about = None,
-    after_help = ROOT_HELP,
-    after_long_help = format!("{ROOT_HELP}\n\n{DEV_HELP}"),
+    after_help = root_help(),
+    after_long_help = format!("{}\n\n{DEV_HELP}", root_help()),
     arg_required_else_help = true
 )]
 struct Cli {
@@ -67,8 +95,32 @@ struct Cli {
 
 #[derive(Debug, Subcommand)]
 enum TopCommand {
+    #[command(flatten)]
+    Operations(super::Operations),
     /// Run a bounded active network operation
+    #[cfg(any(feature = "workbench", feature = "live"))]
     Active(l2_active_cli::ActiveArgs),
+    /// Combine two to sixteen labeled wired or Wi-Fi assessment reports
+    Aggregate(super::AggregateOptions),
+    #[cfg(all(target_os = "linux", feature = "daemon"))]
+    /// Write one fixed saved assessment for an SSH forced command
+    ReportStdio {
+        #[arg(long, value_name = "PATH")]
+        report: PathBuf,
+    },
+    #[cfg(feature = "playbook")]
+    /// Run a TOML playbook of offline wired or Wi-Fi assessments
+    Playbook {
+        #[arg(value_name = "FILE")]
+        path: PathBuf,
+        /// Validate the plan and paths without producing reports
+        #[arg(long)]
+        check: bool,
+    },
+    #[cfg(all(target_os = "linux", feature = "daemon"))]
+    /// Serve one saved JSON report over a private local Unix socket
+    Daemon(super::DaemonOptions),
+    #[cfg(feature = "workbench")]
     /// Recover artifacts from a PCAP/PCAPNG capture
     #[command(
         arg_required_else_help = true,
@@ -78,11 +130,13 @@ enum TopCommand {
         after_help = EXTRACT_HELP
     )]
     Extract(ExportArgs),
+    #[cfg(feature = "workbench")]
     /// Refine an ordinary file or export directory without requiring a capture
     #[command(
         long_about = "Analyze an ordinary file or export directory, including .bin files, without requiring a PCAP or PCAPNG input. Use -- before a filename starting with -. Refinement writes artifacts, a manifest, and a summary into a result directory. Small inputs may be retained; larger inputs stay in place while bounded PNG and ZIP ranges may be published with partial coverage. By default the directory is INPUT.refined; use --output to select another directory. Use --dry-run to report planned work without writing a result. --salvage enables recovery of supported partial archive members; it does not repair arbitrary damaged files. Reuse verifies full SHA-256 digests of the source and output files against the recorded result. If untrusted users previously had write access to the result, create a fresh result at a trusted destination. --refresh recomputes and atomically replaces that owned result. Unrelated existing paths are refused. Shared search, progress, cache, worker, and memory controls are available through the recovery options."
     )]
     Refine(RefineArgs),
+    #[cfg(feature = "workbench")]
     /// Inspect or manage persistent recovery results
     Cache {
         #[command(subcommand)]
@@ -107,11 +161,12 @@ enum TopCommand {
         #[command(subcommand)]
         command: BaselineCommand,
     },
-    /// Inspect, observe, export, or record capture data
+    /// Inspect, observe, dump, compare, or record capture data
     Capture {
         #[command(subcommand)]
         command: CaptureCommand,
     },
+    #[cfg(feature = "workbench")]
     /// Reconstruct traffic, recover artifacts, and test explicit byte hypotheses
     Workbench {
         #[command(subcommand)]
@@ -156,6 +211,7 @@ struct CapturePath {
     capture: PathBuf,
 }
 
+#[cfg(feature = "workbench")]
 #[derive(Debug, Args)]
 struct ExportArgs {
     #[arg(value_name = "CAPTURE")]
@@ -170,6 +226,7 @@ struct ExportArgs {
     recovery: RecoveryOptions,
 }
 
+#[cfg(feature = "workbench")]
 #[derive(Debug, Args)]
 struct RefineArgs {
     /// Input file or export directory to refine
@@ -192,8 +249,8 @@ struct RefineArgs {
 }
 
 #[derive(Debug, Args)]
-struct AssessmentArgs {
-    /// Offline capture to assess; use --interface for live capture
+struct CaptureSource {
+    /// Read this capture file or use --interface for live capture
     #[arg(
         value_name = "CAPTURE",
         conflicts_with = "interface",
@@ -214,6 +271,12 @@ struct AssessmentArgs {
     /// Stop live capture after 1 to 10000 packets (requires --interface)
     #[arg(long, value_parser = value::packets, requires = "interface", conflicts_with = "duration")]
     packets: Option<u32>,
+}
+
+#[derive(Debug, Args)]
+struct AssessmentArgs {
+    #[command(flatten)]
+    source: CaptureSource,
     /// Read assessment policy from this JSON file
     #[arg(long, value_name = "POLICY")]
     policy: Option<PathBuf>,
@@ -308,23 +371,8 @@ enum WifiCommand {
 
 #[derive(Debug, Args)]
 struct WifiAssessmentArgs {
-    #[arg(
-        value_name = "CAPTURE",
-        conflicts_with = "interface",
-        allow_hyphen_values = true
-    )]
-    capture: Option<PathBuf>,
-    #[arg(
-        short = 'i',
-        long,
-        value_name = "INTERFACE",
-        conflicts_with = "capture"
-    )]
-    interface: Option<String>,
-    #[arg(long, value_parser = value::duration, requires = "interface", conflicts_with = "packets")]
-    duration: Option<Duration>,
-    #[arg(long, value_parser = value::packets, requires = "interface", conflicts_with = "duration")]
-    packets: Option<u32>,
+    #[command(flatten)]
+    source: CaptureSource,
     #[arg(long, value_name = "POLICY")]
     policy: Option<PathBuf>,
     #[command(flatten)]
@@ -488,13 +536,24 @@ pub fn command() -> clap::Command {
 impl TopCommand {
     fn finish(self) -> Result<Command, clap::Error> {
         match self {
+            #[cfg(any(feature = "workbench", feature = "live"))]
             Self::Active(arguments) => Ok(Command::Active(arguments)),
+            Self::Operations(options) => Ok(Command::Operations(options)),
+            Self::Aggregate(options) => Ok(Command::Aggregate(options)),
+            #[cfg(all(target_os = "linux", feature = "daemon"))]
+            Self::ReportStdio { report } => Ok(Command::ReportStdio { report }),
+            #[cfg(feature = "playbook")]
+            Self::Playbook { path, check } => Ok(Command::Playbook { path, check }),
+            #[cfg(all(target_os = "linux", feature = "daemon"))]
+            Self::Daemon(options) => Ok(Command::Daemon(options)),
+            #[cfg(feature = "workbench")]
             Self::Extract(arguments) => Ok(Command::Export(ExportOptions {
                 capture: arguments.capture,
                 output: arguments.output,
                 require_tshark: arguments.require_tshark,
                 recovery: arguments.recovery,
             })),
+            #[cfg(feature = "workbench")]
             Self::Refine(arguments) => {
                 let mut recovery = arguments.recovery;
                 recovery.source_read_limit = arguments.source_read_limit;
@@ -506,6 +565,7 @@ impl TopCommand {
                     recovery,
                 }))
             }
+            #[cfg(feature = "workbench")]
             Self::Cache { command } => Ok(Command::Cache(command)),
             Self::Completions { shell } => Ok(Command::Completions(shell)),
             Self::Assess(arguments) | Self::Survey(arguments) => {
@@ -513,6 +573,7 @@ impl TopCommand {
             }
             Self::Baseline { command } => Ok(command.finish()),
             Self::Capture { command } => command.finish(),
+            #[cfg(feature = "workbench")]
             Self::Workbench { command } => Ok(Command::Workbench(command)),
             Self::Wifi { command } => command.finish(),
             Self::Interfaces => Ok(Command::Interfaces),
@@ -546,7 +607,7 @@ impl TopCommand {
 
 impl AssessmentArgs {
     fn finish(self) -> Result<SurveyOptions, clap::Error> {
-        let input = input(self.capture, self.interface, self.duration, self.packets)?;
+        let input = self.source.finish()?;
         let format = self.report.format;
         Ok(SurveyOptions {
             input,
@@ -562,7 +623,7 @@ impl AssessmentArgs {
 
 impl WifiAssessmentArgs {
     fn finish(self) -> Result<WifiOptions, clap::Error> {
-        let input = input(self.capture, self.interface, self.duration, self.packets)?;
+        let input = self.source.finish()?;
         let format = self.report.format;
         Ok(WifiOptions {
             input,
@@ -573,25 +634,28 @@ impl WifiAssessmentArgs {
     }
 }
 
-fn input(
-    capture: Option<PathBuf>,
-    interface: Option<String>,
-    duration: Option<Duration>,
-    packets: Option<u32>,
-) -> Result<SurveyInput, clap::Error> {
-    // A file source cannot consume limits intended for a live interface
-    if capture.is_some() && (duration.is_some() || packets.is_some()) {
-        return Err(usage_error("live limits require --interface"));
-    }
-    match (capture, interface) {
-        (Some(capture), None) => Ok(SurveyInput::File(capture)),
-        (None, Some(interface)) => value::limit(duration, packets)
-            .map(|limit| SurveyInput::Live { interface, limit })
-            .map_err(usage_error),
-        (None, None) => Err(usage_error("CAPTURE or --interface is required")),
-        (Some(_), Some(_)) => Err(usage_error(
-            "CAPTURE and --interface are mutually exclusive",
-        )),
+impl CaptureSource {
+    fn finish(self) -> Result<SurveyInput, clap::Error> {
+        let Self {
+            capture,
+            interface,
+            duration,
+            packets,
+        } = self;
+        // A file source cannot consume limits intended for a live interface
+        if capture.is_some() && (duration.is_some() || packets.is_some()) {
+            return Err(usage_error("live limits require --interface"));
+        }
+        match (capture, interface) {
+            (Some(capture), None) => Ok(SurveyInput::File(capture)),
+            (None, Some(interface)) => value::limit(duration, packets)
+                .map(|limit| SurveyInput::Live { interface, limit })
+                .map_err(usage_error),
+            (None, None) => Err(usage_error("CAPTURE or --interface is required")),
+            (Some(_), Some(_)) => Err(usage_error(
+                "CAPTURE and --interface are mutually exclusive",
+            )),
+        }
     }
 }
 

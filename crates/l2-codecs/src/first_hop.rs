@@ -1,0 +1,150 @@
+//! Passive first-hop redundancy headers with no retained authentication data
+
+use core::fmt;
+
+use crate::IpFamily;
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum FirstHopError {
+    Truncated,
+    Malformed,
+    Unsupported,
+}
+
+impl fmt::Display for FirstHopError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Truncated => f.write_str("truncated first-hop payload"),
+            Self::Malformed => f.write_str("malformed first-hop payload"),
+            Self::Unsupported => f.write_str("unsupported first-hop version or layout"),
+        }
+    }
+}
+
+impl std::error::Error for FirstHopError {}
+
+/// State uses the wire numbering of the decoded HSRP version
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct HsrpHeader {
+    pub opcode: u8,
+    pub state: u8,
+    pub group: u16,
+    pub family: IpFamily,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct VrrpHeader {
+    pub version: u8,
+    pub virtual_router_id: u8,
+    pub priority: u8,
+    pub address_count: u8,
+}
+
+/// Decode the fixed `HSRPv1` header, ignoring any trailing extension
+///
+/// # Errors
+/// Reports an incomplete header, unsupported wire version or invalid control fields
+pub const fn decode_hsrp_v1(payload: &[u8]) -> Result<HsrpHeader, FirstHopError> {
+    let Some(&[version, opcode, state, _, _, _, group, reserved, ..]) = payload.first_chunk::<20>()
+    else {
+        return Err(FirstHopError::Truncated);
+    };
+    // HSRPv1 carries zero in its version field
+    if version != 0 {
+        return Err(FirstHopError::Unsupported);
+    }
+    if opcode > 2 || !matches!(state, 0 | 1 | 2 | 4 | 8 | 16) || reserved != 0 {
+        return Err(FirstHopError::Malformed);
+    }
+    Ok(HsrpHeader {
+        opcode,
+        state,
+        group: group as u16,
+        family: IpFamily::V4,
+    })
+}
+
+/// Decode an `HSRPv2` Group State TLV followed by optional extensions
+///
+/// # Errors
+/// Reports missing bytes, unsupported layouts or inconsistent fields and TLV lengths
+pub fn decode_hsrp_v2(payload: &[u8]) -> Result<HsrpHeader, FirstHopError> {
+    let [kind, length, ..] = payload else {
+        return Err(FirstHopError::Truncated);
+    };
+    if *kind != 1 {
+        return Err(FirstHopError::Unsupported);
+    }
+    if *length != 40 {
+        return Err(FirstHopError::Malformed);
+    }
+    // The length excludes the two TLV header bytes
+    let Some((&[_, _, version, opcode, state, ip, high, low, ..], mut tail)) =
+        payload.split_first_chunk::<42>()
+    else {
+        return Err(FirstHopError::Truncated);
+    };
+    let family = match (version, ip) {
+        (2, 4) => IpFamily::V4,
+        (2, 6) => IpFamily::V6,
+        _ => return Err(FirstHopError::Unsupported),
+    };
+    let group = u16::from_be_bytes([high, low]);
+    // Version two uses consecutive state values and a 12-bit group number
+    if opcode > 2 || state > 6 || group > 4095 {
+        return Err(FirstHopError::Malformed);
+    }
+    while !tail.is_empty() {
+        let [kind, length, value_and_rest @ ..] = tail else {
+            return Err(FirstHopError::Truncated);
+        };
+        // Reject a second group and validate known extension sizes without reading their values
+        match (*kind, *length) {
+            (2, 4) | (3, 8) | (4, 28) => {}
+            (1..=4, _) => return Err(FirstHopError::Malformed),
+            _ => return Err(FirstHopError::Unsupported),
+        }
+        tail = value_and_rest
+            .get(usize::from(*length)..)
+            .ok_or(FirstHopError::Truncated)?;
+    }
+    Ok(HsrpHeader {
+        opcode,
+        state,
+        group,
+        family,
+    })
+}
+
+/// Decode a VRRP advertisement header and bound the address list by its enclosing IP family
+/// Checksums and optional trailing data are outside the passive fingerprint
+///
+/// # Errors
+/// Reports incomplete headers or addresses, unsupported version and family combinations,
+/// or an invalid message type or address count
+pub const fn decode_vrrp(payload: &[u8], family: IpFamily) -> Result<VrrpHeader, FirstHopError> {
+    let Some((&[first, virtual_router_id, priority, address_count, ..], rest)) =
+        payload.split_first_chunk::<8>()
+    else {
+        return Err(FirstHopError::Truncated);
+    };
+    let version = first >> 4;
+    let width = match (version, family) {
+        (2 | 3, IpFamily::V4) => 4,
+        (3, IpFamily::V6) => 16,
+        _ => return Err(FirstHopError::Unsupported),
+    };
+    if first & 0x0f != 1 || address_count == 0 {
+        return Err(FirstHopError::Malformed);
+    }
+    // A one-byte count bounds the address list to 255 * 16 bytes
+    if rest.len() < address_count as usize * width {
+        return Err(FirstHopError::Truncated);
+    }
+    Ok(VrrpHeader {
+        version,
+        virtual_router_id,
+        priority,
+        address_count,
+    })
+}

@@ -1,7 +1,11 @@
+#[cfg(feature = "workbench")]
 use super::WorkbenchCommand;
-use clap::{Args, Subcommand, ValueEnum};
+use clap::ValueEnum;
+#[cfg(feature = "workbench")]
+use clap::{Args, Subcommand};
 use l2_audit::{AssessmentProfile, SourceLabelMap, SourceLabelMapError};
 use l2_capture::InterfaceId;
+#[cfg(feature = "workbench")]
 use serde::{Deserialize, Serialize};
 use std::{path::PathBuf, time::Duration};
 
@@ -168,6 +172,7 @@ pub struct CaptureCompareOptions {
     pub format: OutputFormat,
 }
 
+#[cfg(feature = "workbench")]
 /// A directional TCP payload range within an explicit capture-record window
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct CaptureTcpOptions {
@@ -228,6 +233,7 @@ pub enum DevCommand {
     Limits,
 }
 
+#[cfg(feature = "workbench")]
 /// Recover files and other complete byte objects from one capture
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ExportOptions {
@@ -238,6 +244,7 @@ pub struct ExportOptions {
     pub recovery: RecoveryOptions,
 }
 
+#[cfg(feature = "workbench")]
 /// Recovery search effort, ordered from quickest to most thorough
 #[derive(Clone, Copy, Debug, Default, Deserialize, PartialEq, Eq, Serialize, ValueEnum)]
 #[serde(rename_all = "snake_case")]
@@ -248,6 +255,7 @@ pub enum RecoveryProfile {
     Deep,
 }
 
+#[cfg(feature = "workbench")]
 /// How progress is presented while recovery work is running
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, ValueEnum)]
 pub enum ProgressMode {
@@ -258,6 +266,7 @@ pub enum ProgressMode {
     Json,
 }
 
+#[cfg(feature = "workbench")]
 /// Shared search, cache, reporting, and resource controls for recovery commands
 #[derive(Clone, Debug, Args, PartialEq, Eq)]
 #[expect(
@@ -310,6 +319,7 @@ pub struct RecoveryOptions {
     pub cache_max_bytes: u64,
 }
 
+#[cfg(feature = "workbench")]
 impl Default for RecoveryOptions {
     fn default() -> Self {
         Self {
@@ -328,6 +338,7 @@ impl Default for RecoveryOptions {
     }
 }
 
+#[cfg(feature = "workbench")]
 /// File refinement options and its shared recovery policy
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct RefineOptions {
@@ -338,6 +349,7 @@ pub struct RefineOptions {
     pub recovery: RecoveryOptions,
 }
 
+#[cfg(feature = "workbench")]
 /// Requested operation on the on-disk recovery cache
 #[derive(Clone, Debug, PartialEq, Eq, Subcommand)]
 pub enum CacheCommand {
@@ -361,12 +373,90 @@ pub enum CompletionShell {
     Fish,
 }
 
+#[derive(Clone, Debug, PartialEq, Eq, clap::Args, Default)]
+pub struct CaptureFieldsOptions {
+    #[arg(value_name = "CAPTURE")]
+    pub capture: PathBuf,
+    /// One-based record number
+    #[arg(long, value_parser = super::value::capture_packet_index)]
+    pub packet: u32,
+    /// Optional second record number
+    #[arg(long, value_parser = super::value::capture_packet_index)]
+    pub compare: Option<u32>,
+    /// Read the comparison record from a second saved capture
+    #[arg(long, requires = "compare", value_name = "FILE")]
+    pub compare_capture: Option<PathBuf>,
+    /// Include up to 63 additional one-based records from the first file
+    #[arg(long,value_parser=super::value::capture_packet_index)]
+    pub also: Vec<u32>,
+    /// Select a scalar field or category such as arp.*, repeat for more
+    #[arg(long = "field", value_name = "NAME")]
+    pub fields: Vec<String>,
+    /// Publish to a new file after validating both captures
+    #[arg(short, long)]
+    pub output: Option<PathBuf>,
+    #[arg(long, default_value = "text", value_enum)]
+    pub format: FieldFormat,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, clap::ValueEnum)]
+pub enum FieldFormat {
+    #[default]
+    Text,
+    Json,
+    Html,
+    Csv,
+}
+
+impl From<OutputFormat> for FieldFormat {
+    fn from(value: OutputFormat) -> Self {
+        match value {
+            OutputFormat::Text => Self::Text,
+            OutputFormat::Json => Self::Json,
+            OutputFormat::Html => Self::Html,
+        }
+    }
+}
+
+/// Finite read-only access to one saved assessment on a local socket
+#[cfg(all(target_os = "linux", feature = "daemon"))]
+#[derive(Clone, Debug, PartialEq, Eq, clap::Args)]
+pub struct DaemonOptions {
+    #[arg(long, value_name = "PATH")]
+    pub socket: PathBuf,
+    #[arg(long, value_name = "PATH")]
+    pub report: PathBuf,
+    /// Maximum accepted connections, including invalid requests
+    #[arg(long, default_value_t = 1, value_parser = clap::value_parser!(u32).range(1..=128))]
+    pub max_clients: u32,
+    /// Maximum service lifetime in seconds
+    #[arg(long, value_name = "SECONDS", default_value_t = 60, value_parser = clap::value_parser!(u64).range(1..=3600))]
+    pub duration: u64,
+}
+
 // Compatibility forms are normalized into this one command model
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Command {
+    Operations(Operations),
+    #[cfg(any(feature = "workbench", feature = "live"))]
     Active(l2_active_cli::ActiveArgs),
+    Aggregate(AggregateOptions),
+    #[cfg(all(target_os = "linux", feature = "daemon"))]
+    ReportStdio {
+        report: PathBuf,
+    },
+    #[cfg(feature = "playbook")]
+    Playbook {
+        path: PathBuf,
+        check: bool,
+    },
+    #[cfg(all(target_os = "linux", feature = "daemon"))]
+    Daemon(DaemonOptions),
+    #[cfg(feature = "workbench")]
     Export(ExportOptions),
+    #[cfg(feature = "workbench")]
     Refine(RefineOptions),
+    #[cfg(feature = "workbench")]
     Cache(CacheCommand),
     Completions(CompletionShell),
     Inspect(PathBuf),
@@ -385,7 +475,10 @@ pub enum Command {
         output: PathBuf,
     },
     CaptureCompare(CaptureCompareOptions),
+    CaptureFields(CaptureFieldsOptions),
+    #[cfg(feature = "workbench")]
     CaptureTcp(CaptureTcpOptions),
+    #[cfg(feature = "workbench")]
     Workbench(WorkbenchCommand),
     Assess(SurveyOptions),
     BaselineCreate {
@@ -403,4 +496,72 @@ pub enum Command {
         policy: PathBuf,
     },
     Dev(DevCommand),
+}
+
+/// Local maintenance and saved evidence operations
+#[derive(Clone, Debug, PartialEq, Eq, clap::Subcommand)]
+pub enum Operations {
+    /// Summarize wired protocol observations by capture time
+    History(HistoryOptions),
+    /// Summarize Wi-Fi telemetry by capture time
+    AirHistory(HistoryOptions),
+    /// Reconcile declared administrative controls with saved observations
+    Controls {
+        file: PathBuf,
+        #[arg(long)]
+        previous: Option<PathBuf>,
+        #[arg(long,default_value="json",value_parser=super::value::output_format)]
+        format: OutputFormat,
+    },
+    /// Show the installed version and optional build features
+    Version {
+        #[arg(long)]
+        features: bool,
+        #[arg(long)]
+        json: bool,
+    },
+    /// Inspect local runtime prerequisites without opening an interface
+    Doctor {
+        #[arg(long)]
+        json: bool,
+    },
+    /// Validate the quality and counts of a saved wired or Wi-Fi assessment
+    ReportValidate { report: PathBuf },
+    /// Create, sign or verify an offline evidence bundle
+    Evidence(super::EvidenceArgs),
+    #[cfg(all(target_os = "linux", feature = "daemon"))]
+    /// Publish and browse immutable assessment snapshots
+    Reports(super::ReportsArgs),
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, clap::Args)]
+pub struct HistoryOptions {
+    #[arg(value_name = "FILE")]
+    pub capture: PathBuf,
+    /// Width of each time bucket in milliseconds
+    #[arg(long, default_value_t=1000,value_parser=clap::value_parser!(u64).range(1..))]
+    pub window_ms: u64,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, clap::ValueEnum)]
+pub enum AggregateFormat {
+    #[default]
+    Json,
+    Html,
+    Csv,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq, clap::Args)]
+pub struct AggregateOptions {
+    /// Repeat once per sensor
+    #[arg(long = "sensor", value_name = "LABEL=FILE", required = true)]
+    pub sensors: Vec<String>,
+    /// Declared time intervals and clock uncertainty for each sensor
+    #[arg(long, value_name = "FILE")]
+    pub windows: Option<PathBuf>,
+    #[arg(long,value_enum,default_value_t=AggregateFormat::Json)]
+    pub format: AggregateFormat,
+    /// Publish to a new file after validating every input
+    #[arg(short, long, value_name = "FILE")]
+    pub output: Option<PathBuf>,
 }

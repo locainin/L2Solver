@@ -93,3 +93,63 @@ impl fmt::Display for StpError {
 }
 
 impl std::error::Error for StpError {}
+
+/// Errors returned by canonical STP and RSTP BPDU encoding
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum StpEncodeError {
+    /// The supplied LLC header is not the standard STP LLC encapsulation
+    InvalidLlc { dsap: u8, ssap: u8, control: u8 },
+    /// The BPDU protocol identifier is not the IEEE spanning-tree identifier
+    InvalidProtocolIdentifier { value: u16 },
+    /// The version and BPDU type fields do not form a supported layout
+    InvalidLayout { version: u8, bpdu_type: u8 },
+    /// A configuration or RSTP BPDU is missing required tree or timer fields
+    MissingConfigurationFields,
+    /// An RSTP BPDU specifies a nonzero extension length outside this baseline
+    UnsupportedExtension { length: u8 },
+    /// The encoded BPDU exceeds the bounded frame budget
+    FrameTooLong { length: usize, max: usize },
+    /// The caller output slice is smaller than the encoded BPDU
+    BufferTooShort { needed: usize, available: usize },
+}
+
+impl fmt::Display for StpEncodeError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::InvalidLlc {
+                dsap,
+                ssap,
+                control,
+            } => write!(
+                f,
+                "invalid STP LLC header DSAP 0x{dsap:02x}, SSAP 0x{ssap:02x}, control 0x{control:02x}"
+            ),
+            Self::InvalidProtocolIdentifier { value } => {
+                write!(f, "invalid STP protocol identifier 0x{value:04x}")
+            }
+            Self::InvalidLayout { version, bpdu_type } => {
+                write!(
+                    f,
+                    "invalid STP BPDU layout for version {version} and type 0x{bpdu_type:02x}"
+                )
+            }
+            Self::MissingConfigurationFields => {
+                f.write_str("configuration or RSTP BPDU is missing required fields")
+            }
+            Self::UnsupportedExtension { length } => {
+                write!(f, "unsupported RSTP version-one extension length {length}")
+            }
+            Self::FrameTooLong { length, max } => {
+                write!(f, "encoded STP frame is {length} bytes, maximum is {max}")
+            }
+            Self::BufferTooShort { needed, available } => {
+                write!(
+                    f,
+                    "STP output buffer is too short: need {needed} bytes, have {available}"
+                )
+            }
+        }
+    }
+}
+
+impl std::error::Error for StpEncodeError {}

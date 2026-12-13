@@ -36,7 +36,7 @@ pub struct LiveCaptureQuality {
 
 #[cfg(feature = "live")]
 impl LiveCaptureQuality {
-    pub const fn from_libpcap(
+    pub const fn from_statistics(
         reason: Option<l2_live::StopReason>,
         duration_is_goal: bool,
         statistics: l2_live::LiveStatistics,

@@ -1,7 +1,7 @@
 use std::{
     error::Error,
     ffi::OsStr,
-    io,
+    fmt, io,
     path::{Path, PathBuf},
 };
 
@@ -20,35 +20,73 @@ mod tree;
 pub use inspection::{DirectoryEntryKind, PreparedDirectoryReplacement};
 #[cfg(target_os = "linux")]
 use inspection::{
-    DirectoryIdentity, destination_entry_exists, stat_identity_at, trusted_directory_identity,
-    verify_named_directory,
+    DirectoryIdentity, stat_identity_at, trusted_directory_identity, verify_named_directory,
 };
 #[cfg(target_os = "linux")]
 use staging::StagedDirectory;
 #[cfg(target_os = "linux")]
 use tree::sync_tree;
 
-/// Validate the safe parent of a new directory destination and confirm its name is absent
-///
-/// # Errors
-/// Returns an error when a parent component is unsafe or the destination already exists
-pub fn check_new_directory_destination(path: &Path) -> io::Result<()> {
-    #[cfg(target_os = "linux")]
-    {
-        let (parent, name) = super::parent_and_name(path)?;
-        let parent_fd = super::open_parent(parent)?;
-        if destination_entry_exists(&parent_fd, name)? {
-            return Err(io::Error::new(
-                io::ErrorKind::AlreadyExists,
-                "result destination appeared while it was being inspected",
-            ));
+/// A directory publication failure with its commit status
+#[derive(Debug)]
+pub enum DirectoryPublishError {
+    /// The destination was not committed by this call
+    BeforePublication(Box<dyn Error>),
+    /// The rename committed, but syncing the parent directory failed
+    PublishedDurabilityUncertain(io::Error),
+    /// An exchange committed, but another destination change made cleanup unsafe
+    PublishedReplacementUncertain {
+        /// The operation that made the final state uncertain
+        source: io::Error,
+        /// The displaced directory entry retained for recovery
+        retained_path: PathBuf,
+    },
+}
+
+impl fmt::Display for DirectoryPublishError {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::BeforePublication(error) => {
+                write!(
+                    formatter,
+                    "directory was not published by this call: {error}"
+                )
+            }
+            Self::PublishedDurabilityUncertain(error) => write!(
+                formatter,
+                "directory was published but its durability is uncertain; it may already be published and blind retry is unsafe: {error}"
+            ),
+            Self::PublishedReplacementUncertain {
+                source,
+                retained_path,
+            } => write!(
+                formatter,
+                "directory replacement is uncertain; displaced content was retained at {} and blind retry is unsafe: {source}",
+                retained_path.display()
+            ),
         }
-        Ok(())
     }
-    #[cfg(not(target_os = "linux"))]
-    {
-        let _ = path;
-        Err(unsupported_platform())
+}
+
+impl Error for DirectoryPublishError {
+    fn source(&self) -> Option<&(dyn Error + 'static)> {
+        match self {
+            Self::BeforePublication(error) => Some(error.as_ref()),
+            Self::PublishedDurabilityUncertain(error) => Some(error),
+            Self::PublishedReplacementUncertain { source, .. } => Some(source),
+        }
+    }
+}
+
+impl From<io::Error> for DirectoryPublishError {
+    fn from(error: io::Error) -> Self {
+        Self::BeforePublication(Box::new(error))
+    }
+}
+
+impl From<Box<dyn Error>> for DirectoryPublishError {
+    fn from(error: Box<dyn Error>) -> Self {
+        Self::BeforePublication(error)
     }
 }
 
@@ -58,14 +96,14 @@ pub fn check_new_directory_destination(path: &Path) -> io::Result<()> {
 /// descriptor and `RENAME_NOREPLACE` for the final race-safe commit.
 ///
 /// # Errors
-/// Returns [`super::DirectoryPublishError::BeforePublication`] when the callback or a
+/// Returns [`DirectoryPublishError::BeforePublication`] when the callback or a
 /// pre-publication operation fails, and
-/// [`super::DirectoryPublishError::PublishedDurabilityUncertain`] when the rename committed
+/// [`DirectoryPublishError::PublishedDurabilityUncertain`] when the rename committed
 /// but syncing the parent directory failed
 pub fn create_directory<T>(
     path: &Path,
     write: impl FnOnce(&Path) -> Result<T, Box<dyn Error>>,
-) -> Result<T, super::DirectoryPublishError> {
+) -> Result<T, DirectoryPublishError> {
     create_directory_with_precommit(path, write, || Ok(()))
 }
 
@@ -77,21 +115,21 @@ pub fn create_directory_with_precommit<T>(
     path: &Path,
     write: impl FnOnce(&Path) -> Result<T, Box<dyn Error>>,
     before_commit: impl FnOnce() -> Result<(), Box<dyn Error>>,
-) -> Result<T, super::DirectoryPublishError> {
+) -> Result<T, DirectoryPublishError> {
     #[cfg(target_os = "linux")]
     {
         use rustix::fs::{RenameFlags, renameat_with};
 
         let (parent, name) = super::parent_and_name(path)?;
         let parent_fd = super::open_parent(parent)?;
-        if destination_entry_exists(&parent_fd, name)? {
+        if super::destination_entry_exists(&parent_fd, name)? {
             return Err(super::destination_exists(path).into());
         }
 
         let mut staging = StagedDirectory::create(&parent_fd, name)?;
         let result = write(&staging.writer_path())?;
         sync_tree(&staging.fd, path)?;
-        before_commit().map_err(super::DirectoryPublishError::BeforePublication)?;
+        before_commit().map_err(DirectoryPublishError::BeforePublication)?;
         staging.check()?;
 
         renameat_with(
@@ -117,7 +155,7 @@ pub fn create_directory_with_precommit<T>(
 
         staging.retain();
         super::sync_parent_directory(&parent_fd, path)
-            .map_err(super::DirectoryPublishError::PublishedDurabilityUncertain)?;
+            .map_err(DirectoryPublishError::PublishedDurabilityUncertain)?;
         Ok(result)
     }
     #[cfg(not(target_os = "linux"))]
@@ -139,7 +177,7 @@ pub fn create_directory_with_precommit<T>(
 /// descriptors are being prepared
 pub fn prepare_directory_replacement(
     path: &Path,
-) -> Result<PreparedDirectoryReplacement, super::DirectoryPublishError> {
+) -> Result<PreparedDirectoryReplacement, DirectoryPublishError> {
     #[cfg(target_os = "linux")]
     {
         use rustix::fs::Mode;
@@ -193,7 +231,7 @@ pub fn replace_directory_with_precommit<T>(
     prepared: &PreparedDirectoryReplacement,
     write: impl FnOnce(&Path) -> Result<T, Box<dyn Error>>,
     before_commit: impl FnOnce() -> Result<(), Box<dyn Error>>,
-) -> Result<(T, PathBuf), super::DirectoryPublishError> {
+) -> Result<(T, PathBuf), DirectoryPublishError> {
     #[cfg(target_os = "linux")]
     {
         replace_directory_linux(prepared, write, before_commit)
@@ -210,7 +248,7 @@ fn replace_directory_linux<T>(
     prepared: &PreparedDirectoryReplacement,
     write: impl FnOnce(&Path) -> Result<T, Box<dyn Error>>,
     before_commit: impl FnOnce() -> Result<(), Box<dyn Error>>,
-) -> Result<(T, PathBuf), super::DirectoryPublishError> {
+) -> Result<(T, PathBuf), DirectoryPublishError> {
     let path = &prepared.destination_path;
     prepared.check_target_at(&prepared.parent_fd, &prepared.name)?;
     let staging = StagedDirectory::create(&prepared.parent_fd, &prepared.name)?;
@@ -219,7 +257,7 @@ fn replace_directory_linux<T>(
     sync_tree(&staging.fd, path)?;
     // Hold an independent parent description through the final checks and exchange
     let _commit_lock = lock_replacement_parent(&prepared.parent_fd)?;
-    before_commit().map_err(super::DirectoryPublishError::BeforePublication)?;
+    before_commit().map_err(DirectoryPublishError::BeforePublication)?;
     staging.check()?;
     prepared.check_target_at(&prepared.parent_fd, &prepared.name)?;
     finish_directory_replacement(prepared, staging, result)
@@ -251,7 +289,7 @@ fn finish_directory_replacement<T>(
     prepared: &PreparedDirectoryReplacement,
     mut staging: StagedDirectory<'_>,
     result: T,
-) -> Result<(T, PathBuf), super::DirectoryPublishError> {
+) -> Result<(T, PathBuf), DirectoryPublishError> {
     use rustix::fs::{RenameFlags, renameat_with};
 
     let path = &prepared.destination_path;
@@ -291,7 +329,7 @@ fn finish_directory_replacement<T>(
             )
         })
         .map_err(
-            |source| super::DirectoryPublishError::PublishedReplacementUncertain {
+            |source| DirectoryPublishError::PublishedReplacementUncertain {
                 source,
                 retained_path: retained_path.clone(),
             },
@@ -300,7 +338,7 @@ fn finish_directory_replacement<T>(
     // Another process can still write through an open handle to the displaced directory
     super::sync_parent_directory(&prepared.parent_fd, path).map_err(|source| {
         let kind = source.kind();
-        super::DirectoryPublishError::PublishedDurabilityUncertain(io::Error::new(
+        DirectoryPublishError::PublishedDurabilityUncertain(io::Error::new(
             kind,
             RetainedAfterSyncFailure {
                 source,

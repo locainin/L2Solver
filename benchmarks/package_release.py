@@ -20,15 +20,24 @@ TARGET = "x86_64-unknown-linux-gnu"
 ROOT = Path(__file__).resolve().parents[1]
 ARCHIVE_NAME = f"l2solver-{TARGET}.tar.gz"
 PROVENANCE_NAME = "PROVENANCE.json"
-NOTICE_PATH = ROOT / "NOTICE-JEMALLOC.txt"
-RUNTIME_PATH = ROOT / "RUNTIME-LINUX.txt"
+NOTICE_PATH = ROOT / "NOTICE-JEMALLOC"
 HELPER_NAME = "l2solver-active-helper"
 ACTIVE_NAME = "l2solver-active"
+CAPTURE_NAME = "l2-capture-helper"
+PRODUCTION_FEATURES = ("workbench", "live", "playbook", "daemon")
+# Archive order, provenance keys and permissions are shared with qualification
+EXECUTABLES = {
+    "l2solver": ("binary", 0o755),
+    ACTIVE_NAME: ("active_binary", 0o755),
+    HELPER_NAME: ("active_helper", 0o750),
+    CAPTURE_NAME: ("capture_helper", 0o755),
+}
 BUILD_COMMAND = (
     "cargo", "build", "--locked", "--release", "--package", "l2-cli",
     "--package", "l2-active-cli", "--package", "l2-active-linux",
-    "--features", "l2-cli/live",
-    "--bin", "l2solver", "--bin", ACTIVE_NAME, "--bin", HELPER_NAME,
+    "--package", "l2-helper", "--no-default-features",
+    "--features", ",".join(f"l2-cli/{feature}" for feature in PRODUCTION_FEATURES),
+    *(arg for name in EXECUTABLES for arg in ("--bin", name)),
     "--target", TARGET,
 )
 OBSERVED_BUILD_COMMAND = (*BUILD_COMMAND, "--message-format=json-render-diagnostics")
@@ -55,10 +64,7 @@ def _hash_file(path):
     return digest.hexdigest()
 
 
-def _provenance(
-    binary, binary_information, active, active_information, helper, helper_information,
-    lockfile, metadata,
-):
+def _provenance(executables, lockfile, metadata):
     # Keep the target fixed to the release workflow's only supported artifact
     for name in ("source_commit", "source_tree"):
         value = metadata[name]
@@ -76,7 +82,7 @@ def _provenance(
 
     # Record only portable identifiers and digests, never local filesystem paths
     return {
-        "schema_version": 4,
+        "schema_version": 5,
         "source_commit": metadata["source_commit"],
         "source_tree": metadata["source_tree"],
         "toolchain": {
@@ -98,21 +104,14 @@ def _provenance(
             "command": " ".join(OBSERVED_BUILD_COMMAND)
             if metadata["observed"] else " ".join(BUILD_COMMAND),
         },
-        "binary": {
-            "name": "l2solver",
-            "bytes": binary_information.st_size,
-            "sha256": _hash_file(binary),
-        },
-        "active_binary": {
-            "name": ACTIVE_NAME,
-            "bytes": active_information.st_size,
-            "sha256": _hash_file(active),
-        },
-        "active_helper": {
-            "name": HELPER_NAME,
-            "bytes": helper_information.st_size,
-            "sha256": _hash_file(helper),
-            "required_capability": "cap_net_raw",
+        **{
+            key: {
+                "name": name,
+                "bytes": executables[name].stat().st_size,
+                "sha256": _hash_file(executables[name]),
+                **({"required_capability": "cap_net_raw"} if name == HELPER_NAME else {}),
+            }
+            for name, (key, _) in EXECUTABLES.items()
         },
     }
 
@@ -139,13 +138,12 @@ def _metadata_bytes(path, description):
     return contents
 
 
-def _write_archive(binary, active, helper, provenance, archive):
+def _write_archive(executables, provenance, archive):
     provenance_bytes = (json.dumps(provenance, indent=2, sort_keys=True) + "\n").encode(
         "utf-8"
     )
     # Distribute the native allocator and Rust binding notices with the linked executable
     notices = _metadata_bytes(NOTICE_PATH, "allocator notices")
-    runtime = _metadata_bytes(RUNTIME_PATH, "runtime requirements")
 
     # Fixed gzip and tar metadata make the package bytes independent of the clock
     with (
@@ -157,12 +155,9 @@ def _write_archive(binary, active, helper, provenance, archive):
             fileobj=compressed, mode="w", format=tarfile.USTAR_FORMAT
         ) as package,
     ):
-        # Archive permissions grant no capabilities and restrict helper execution
-        for name, path, mode in (
-            ("l2solver", binary, 0o755),
-            (ACTIVE_NAME, active, 0o755),
-            (HELPER_NAME, helper, 0o750),
-        ):
+        # Only the active helper has restricted execution permissions
+        for name, (_, mode) in EXECUTABLES.items():
+            path = executables[name]
             with path.open("rb") as source:
                 package.addfile(_tar_entry(name, path.stat().st_size, mode), source)
         package.addfile(
@@ -173,10 +168,6 @@ def _write_archive(binary, active, helper, provenance, archive):
             _tar_entry(NOTICE_PATH.name, len(notices), 0o644),
             io.BytesIO(notices),
         )
-        package.addfile(
-            _tar_entry(RUNTIME_PATH.name, len(runtime), 0o644),
-            io.BytesIO(runtime),
-        )
 
 
 def package_release(
@@ -186,6 +177,7 @@ def package_release(
     *,
     active_binary=None,
     helper_binary=None,
+    capture_binary=None,
     source_commit,
     source_tree,
     rustc_version,
@@ -194,15 +186,13 @@ def package_release(
     check_source=None,
 ):
     """Package matching Linux executables with provenance and a SHA-256 sidecar."""
-    binary, binary_information = _regular_file(binary, "binary", executable=True)
-    active, active_information = _regular_file(
-        binary.with_name(ACTIVE_NAME) if active_binary is None else active_binary,
-        "active binary", executable=True,
-    )
-    helper, helper_information = _regular_file(
-        binary.with_name(HELPER_NAME) if helper_binary is None else helper_binary,
-        "active helper", executable=True,
-    )
+    binary, _ = _regular_file(binary, "binary", executable=True)
+    executables = {"l2solver": binary}
+    for name, supplied in (
+        (ACTIVE_NAME, active_binary), (HELPER_NAME, helper_binary), (CAPTURE_NAME, capture_binary),
+    ):
+        path = binary.with_name(name) if supplied is None else supplied
+        executables[name], _ = _regular_file(path, name, executable=True)
     lockfile, lockfile_information = _regular_file(lockfile, "dependency lockfile")
     output_directory = Path(output_directory)
     if output_directory.exists() or output_directory.is_symlink():
@@ -211,12 +201,7 @@ def package_release(
 
     # Hash the input once for provenance, then confirm it stayed fixed during packaging
     provenance = _provenance(
-        binary,
-        binary_information,
-        active,
-        active_information,
-        helper,
-        helper_information,
+        executables,
         lockfile,
         {
             "source_commit": source_commit,
@@ -231,9 +216,9 @@ def package_release(
             "source_commit": source_commit, "source_tree": source_tree,
             "rustc_version": rustc_version, "cargo_version": cargo_version,
             "lock_sha256": provenance["dependency_lock"]["sha256"],
-            "artifacts": {name: provenance[key]["sha256"] for name, key in (
-                ("l2solver", "binary"), (ACTIVE_NAME, "active_binary"), (HELPER_NAME, "active_helper"),
-            )},
+            "artifacts": {
+                name: provenance[key]["sha256"] for name, (key, _) in EXECUTABLES.items()
+            },
         }
         if build_record != expected:
             raise ValueError("package inputs differ from the observed build")
@@ -243,15 +228,14 @@ def package_release(
         staging = Path(staging_name)
         archive = staging / ARCHIVE_NAME
         checksum = staging / f"{ARCHIVE_NAME}.sha256"
-        _write_archive(binary, active, helper, provenance, archive)
+        _write_archive(executables, provenance, archive)
 
         if (
-            _hash_file(binary) != provenance["binary"]["sha256"]
-            or binary.stat().st_size != binary_information.st_size
-            or _hash_file(active) != provenance["active_binary"]["sha256"]
-            or active.stat().st_size != active_information.st_size
-            or _hash_file(helper) != provenance["active_helper"]["sha256"]
-            or helper.stat().st_size != helper_information.st_size
+            any(
+                executables[name].stat().st_size != provenance[key]["bytes"]
+                or _hash_file(executables[name]) != provenance[key]["sha256"]
+                for name, (key, _) in EXECUTABLES.items()
+            )
             or _hash_file(lockfile) != provenance["dependency_lock"]["sha256"]
             or lockfile.stat().st_size != lockfile_information.st_size
         ):
@@ -336,15 +320,17 @@ def _build_candidate(target):
             if message.get("reason") != "compiler-artifact" or not message.get("executable"):
                 continue
             name = message["target"]["name"]
-            if name not in ("l2solver", ACTIVE_NAME, HELPER_NAME):
+            if name not in EXECUTABLES:
                 continue
+            if name == "l2solver" and sorted(message.get("features", [])) != sorted(PRODUCTION_FEATURES):
+                raise ValueError("Cargo CLI features differ from the production profile")
             path, _ = _regular_file(message["executable"], name, executable=True)
             if not path.is_relative_to(target.resolve()):
                 raise ValueError("Cargo artifact is outside the private target")
             artifacts[name] = (path, _hash_file(path))
         if process.wait() != 0:
             raise ValueError("locked release build failed")
-    if set(artifacts) != {"l2solver", ACTIVE_NAME, HELPER_NAME}:
+    if artifacts.keys() != EXECUTABLES.keys():
         raise ValueError("Cargo did not produce the complete executable set")
     return artifacts
 
@@ -376,6 +362,7 @@ def main(arguments=None):
             archive, checksum = package_release(
                 artifacts["l2solver"][0], lockfile, options.output_directory,
                 active_binary=artifacts[ACTIVE_NAME][0], helper_binary=artifacts[HELPER_NAME][0],
+                capture_binary=artifacts[CAPTURE_NAME][0],
                 build_record=record, check_source=check_source, **metadata,
             )
     except (OSError, ValueError, subprocess.CalledProcessError) as error:

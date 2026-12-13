@@ -1,5 +1,34 @@
 [workspace]
 members = ["crates/*", "xtask"]
+# Keep default local checks focused on Layer 2/Wireless crates; pass --workspace for forensic workbench tests
+default-members = [
+    "crates/l2-active",
+    "crates/l2-active-cli",
+    "crates/l2-active-linux",
+    "crates/l2-audit",
+    "crates/l2-canary",
+    "crates/l2-capture",
+    "crates/l2-cli",
+    "crates/l2-codecs",
+    "crates/l2-core",
+    "crates/l2-discovery",
+    "crates/l2-engine",
+    "crates/l2-helper",
+    "crates/l2-helper-protocol",
+    "crates/l2-io",
+    "crates/l2-live",
+    "crates/l2-onpath",
+    "crates/l2-pcap",
+    "crates/l2-segmentation",
+    "crates/wifi-audit",
+    "crates/wifi-codecs",
+    "crates/wifi-core",
+    "crates/wifi-discovery",
+    "crates/wifi-lab",
+    "crates/wifi-linux",
+    "crates/wifi-radiotap",
+    "xtask",
+]
 resolver = "3"
 exclude = ["fuzz"]
 

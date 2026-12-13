@@ -13,10 +13,11 @@ trap 'rm -rf -- "$qualified"' EXIT
 
 # Extract only the fixed executable names and preserve their restricted modes
 tar --extract --gzip --file "$archive" --directory "$qualified" \
-    --no-same-owner -- l2solver l2solver-active l2solver-active-helper
+    --no-same-owner -- l2solver l2solver-active l2solver-active-helper l2-capture-helper
 test -x "$qualified/l2solver"
 test -x "$qualified/l2solver-active"
 test -x "$qualified/l2solver-active-helper"
+test -x "$qualified/l2-capture-helper"
 
 # Start the archived main executable through its read-only live-capture path
 if ! "$qualified/l2solver" interfaces > "$qualified/interfaces.txt"; then

@@ -341,26 +341,6 @@ pub(super) fn verify_named_directory(
 }
 
 #[cfg(target_os = "linux")]
-pub(super) fn destination_entry_exists(
-    parent: &rustix::fd::OwnedFd,
-    name: &OsStr,
-) -> io::Result<bool> {
-    use rustix::fs::AtFlags;
-
-    match rustix::fs::statat(parent, name, AtFlags::SYMLINK_NOFOLLOW) {
-        Ok(_) => Ok(true),
-        Err(error) => {
-            let error: io::Error = error.into();
-            if error.kind() == io::ErrorKind::NotFound {
-                Ok(false)
-            } else {
-                Err(error)
-            }
-        }
-    }
-}
-
-#[cfg(target_os = "linux")]
 pub(super) fn stat_identity_at(
     parent: &rustix::fd::OwnedFd,
     name: &OsStr,

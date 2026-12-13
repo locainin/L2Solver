@@ -22,10 +22,16 @@ fn long_help_points_developer_namespace() -> Result<(), Box<dyn std::error::Erro
     assert!(text.contains("l2solver dev --help"));
     assert!(!text.contains("dev  Internal diagnostics"));
     assert!(text.contains("Exit status:"));
-    assert!(text.contains("3  Assessment, collection, export, or workbench result is incomplete"));
-    assert!(text.contains(
+    assert!(text.contains(if cfg!(feature = "workbench") {
+        "3  Assessment, collection, export, or workbench result is incomplete"
+    } else {
+        "3  Assessment or collection result is incomplete"
+    }));
+    assert!(text.contains(if cfg!(any(feature = "workbench", feature = "live")) {
         "4  Active findings, findings with --fail-on-findings/--ci, or baseline changes with --fail-on-change"
-    ));
+    } else {
+        "4  Findings with --fail-on-findings/--ci, or baseline changes with --fail-on-change"
+    }));
     assert!(text.contains("130  Command interrupted"));
     assert!(!text.contains("3  Assessment incomplete"));
     assert!(!text.contains("4  Confirmed findings when --fail-on-findings is selected"));
@@ -61,6 +67,7 @@ fn root_inspect_is_listed() -> Result<(), Box<dyn std::error::Error>> {
     Ok(())
 }
 
+#[cfg(feature = "workbench")]
 #[test]
 fn report_defaults_text() -> Result<(), Box<dyn std::error::Error>> {
     for args in [
@@ -95,6 +102,7 @@ fn report_defaults_text() -> Result<(), Box<dyn std::error::Error>> {
     Ok(())
 }
 
+#[cfg(feature = "workbench")]
 #[test]
 fn directory_commands_explain_formats() -> Result<(), Box<dyn std::error::Error>> {
     for args in [
@@ -164,6 +172,7 @@ fn observe_help_is_specific() -> Result<(), Box<dyn std::error::Error>> {
     Ok(())
 }
 
+#[cfg(feature = "workbench")]
 #[test]
 fn help_explains_incomplete_exit_status() -> Result<(), Box<dyn std::error::Error>> {
     for help in ["-h", "--help"] {
@@ -186,6 +195,7 @@ fn help_explains_incomplete_exit_status() -> Result<(), Box<dyn std::error::Erro
     Ok(())
 }
 
+#[cfg(feature = "workbench")]
 #[test]
 fn extract_all_help_describes_retained_case_artifacts() -> Result<(), Box<dyn std::error::Error>> {
     let output = Command::new(env!("CARGO_BIN_EXE_l2solver"))
@@ -206,6 +216,7 @@ fn extract_all_help_describes_retained_case_artifacts() -> Result<(), Box<dyn st
     Ok(())
 }
 
+#[cfg(feature = "workbench")]
 #[test]
 fn help_reconstruction_defaults_complete_routes() -> Result<(), Box<dyn std::error::Error>> {
     let output = Command::new(env!("CARGO_BIN_EXE_l2solver"))
@@ -233,6 +244,7 @@ fn help_reconstruction_defaults_complete_routes() -> Result<(), Box<dyn std::err
     Ok(())
 }
 
+#[cfg(feature = "workbench")]
 #[test]
 fn expand_help_explains_zip_budget() -> Result<(), Box<dyn std::error::Error>> {
     let output = Command::new(env!("CARGO_BIN_EXE_l2solver"))
@@ -251,6 +263,7 @@ fn expand_help_explains_zip_budget() -> Result<(), Box<dyn std::error::Error>> {
     Ok(())
 }
 
+#[cfg(feature = "workbench")]
 #[test]
 fn tshark_journal_count_budget_precisely() -> Result<(), Box<dyn std::error::Error>> {
     let tshark = Command::new(env!("CARGO_BIN_EXE_l2solver"))
