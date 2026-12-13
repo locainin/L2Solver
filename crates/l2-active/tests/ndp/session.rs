@@ -1,12 +1,12 @@
 use std::{error::Error, sync::atomic::AtomicBool, time::Instant};
 
-use l2_active::{NeighborStatus, PreSendUsage, ReceiveEvent, StopReason};
-use l2_capture::Direction;
+use l2_active::{ActiveLink, Limits, NdpProbe, NdpReport, NeighborStatus, RunSummary, StopReason};
 use l2_onpath::MacAddress;
 
 use crate::{
-    fixture::{OTHER_MAC, REMOTE_MAC, RESPONSE, event, fix_checksum, probe, with_mac},
-    support::{Link, captured, captured_with_direction, identity},
+    fixture::{LOCAL_MAC, OTHER_MAC, REMOTE_MAC, RESPONSE, event, fix_checksum, probe, with_mac},
+    probe_invariants::ProbeHarness,
+    support::Link,
 };
 
 #[test]
@@ -82,23 +82,6 @@ fn malformed_unrelated_or_unsupported_advertisements_are_counted_but_not_accepte
 }
 
 #[test]
-fn truncated_capture_and_wrong_interface_do_not_become_observations() -> Result<(), Box<dyn Error>>
-{
-    let truncated = ReceiveEvent::Frame(captured(
-        RESPONSE.get(..60).ok_or("missing bytes")?.to_vec(),
-        Some(identity()?),
-        86,
-    )?);
-    let unscoped = ReceiveEvent::Frame(captured(RESPONSE.to_vec(), None, 86)?);
-    let mut link = Link::new(vec![truncated, unscoped], Some(0))?;
-    let report = probe(None, 10, 4096)?.run(&mut link, &AtomicBool::new(false))?;
-    assert_eq!(report.status(), NeighborStatus::Inconclusive);
-    assert_eq!(report.summary().truncated_packets(), 1);
-    assert_eq!(report.summary().unscoped_packets(), 1);
-    Ok(())
-}
-
-#[test]
 fn in_band_vlan_tag_is_not_accepted_as_an_untagged_reply() -> Result<(), Box<dyn Error>> {
     let mut tagged = Vec::new();
     tagged.extend_from_slice(RESPONSE.get(..12).ok_or("missing Ethernet addresses")?);
@@ -119,62 +102,6 @@ fn advertisement_to_another_ethernet_destination_is_unmatched() -> Result<(), Bo
     let report = probe(None, 10, 4096)?.run(&mut link, &AtomicBool::new(false))?;
     assert_eq!(report.status(), NeighborStatus::Inconclusive);
     assert_eq!(report.unmatched_packets(), 1);
-    Ok(())
-}
-
-#[test]
-fn outbound_and_unknown_direction_frames_are_not_receiver_observations()
--> Result<(), Box<dyn Error>> {
-    let outgoing = ReceiveEvent::Frame(captured_with_direction(
-        RESPONSE.to_vec(),
-        Some(identity()?),
-        86,
-        Direction::Outbound,
-    )?);
-    let unknown = ReceiveEvent::Frame(captured_with_direction(
-        RESPONSE.to_vec(),
-        Some(identity()?),
-        86,
-        Direction::Unknown,
-    )?);
-    let mut link = Link::new(vec![outgoing, unknown], Some(0))?;
-    let report = probe(None, 10, 4096)?.run(&mut link, &AtomicBool::new(false))?;
-    assert_eq!(report.status(), NeighborStatus::Inconclusive);
-    assert_eq!(report.summary().outbound_packets(), 1);
-    assert_eq!(report.summary().unscoped_packets(), 1);
-    assert_eq!(report.unmatched_packets(), 0);
-    Ok(())
-}
-
-#[test]
-fn cancellation_and_packet_budget_stop_actual_dispatch_or_collection() -> Result<(), Box<dyn Error>>
-{
-    let mut cancelled_link = Link::new(Vec::new(), None)?;
-    let report = probe(None, 1, 4096)?.run(&mut cancelled_link, &AtomicBool::new(true))?;
-    assert_eq!(cancelled_link.sent, [] as [std::vec::Vec<u8>; 0]);
-    assert_eq!(report.summary().stop_reason(), StopReason::Cancelled);
-    assert_eq!(report.status(), NeighborStatus::Inconclusive);
-
-    let mut limited = Link::new(
-        vec![event(vec![0; 60])?, event(RESPONSE.to_vec())?],
-        Some(3),
-    )?;
-    let report = probe(None, 1, 4096)?.run(&mut limited, &AtomicBool::new(false))?;
-    assert_eq!(report.summary().stop_reason(), StopReason::PacketLimit);
-    assert_eq!(report.summary().received_packets(), 1);
-    assert_eq!(report.summary().capture_loss(), Some(3));
-    assert_eq!(report.status(), NeighborStatus::Inconclusive);
-    Ok(())
-}
-
-#[test]
-fn expired_shared_deadline_prevents_ndp_send() -> Result<(), Box<dyn Error>> {
-    let mut link = Link::new(Vec::new(), None)?;
-    let report =
-        probe(None, 10, 4096)?.run_until(&mut link, &AtomicBool::new(false), Instant::now())?;
-    assert_eq!(link.sent, [] as [std::vec::Vec<u8>; 0]);
-    assert_eq!(report.summary().stop_reason(), StopReason::Deadline);
-    assert_eq!(report.status(), NeighborStatus::Inconclusive);
     Ok(())
 }
 
@@ -283,48 +210,6 @@ fn proxy_advertisement_retains_its_actual_ipv6_source() -> Result<(), Box<dyn Er
 }
 
 #[test]
-fn capture_byte_ceiling_stops_before_later_replies() -> Result<(), Box<dyn Error>> {
-    let mut link = Link::new(
-        vec![event(vec![0; 60])?, event(RESPONSE.to_vec())?],
-        Some(0),
-    )?;
-    let report = probe(None, 10, 60)?.run(&mut link, &AtomicBool::new(false))?;
-    assert_eq!(report.summary().stop_reason(), StopReason::ByteLimit);
-    assert_eq!(report.summary().received_bytes(), 60);
-    assert_eq!(report.summary().received_packets(), 1);
-    assert_eq!(report.status(), NeighborStatus::Inconclusive);
-    Ok(())
-}
-
-#[test]
-fn queue_drain_usage_shares_the_receive_packet_budget() -> Result<(), Box<dyn Error>> {
-    let mut link = Link::new(
-        vec![event(vec![0; 60])?, event(RESPONSE.to_vec())?],
-        Some(0),
-    )?;
-    link.pre_send = Some(PreSendUsage::new(1, 60));
-    let report = probe(None, 2, 4096)?.run(&mut link, &AtomicBool::new(false))?;
-    assert_eq!(report.summary().stop_reason(), StopReason::PacketLimit);
-    assert_eq!(report.summary().received_packets(), 1);
-    assert_eq!(
-        report.summary().pre_send_usage(),
-        Some(PreSendUsage::new(1, 60))
-    );
-    assert_eq!(report.status(), NeighborStatus::Inconclusive);
-    Ok(())
-}
-
-#[test]
-fn observed_reply_is_retained_when_capture_loss_is_reported() -> Result<(), Box<dyn Error>> {
-    let mut link = Link::new(vec![event(RESPONSE.to_vec())?], Some(4))?;
-    let report = probe(Some(REMOTE_MAC), 10, 4096)?.run(&mut link, &AtomicBool::new(false))?;
-    assert_eq!(report.status(), NeighborStatus::Observed);
-    assert_eq!(report.observations().len(), 1);
-    assert_eq!(report.summary().capture_loss(), Some(4));
-    Ok(())
-}
-
-#[test]
 fn distinct_claims_stop_at_the_bounded_observation_capacity() -> Result<(), Box<dyn Error>> {
     let mut events = Vec::new();
     for host in 2_u8..=65 {
@@ -337,4 +222,66 @@ fn distinct_claims_stop_at_the_bounded_observation_capacity() -> Result<(), Box<
     assert_eq!(report.observations().len(), 64);
     assert!(report.has_conflicting_identities());
     Ok(())
+}
+
+struct NdpHarness;
+
+impl ProbeHarness for NdpHarness {
+    type Report = NdpReport;
+    fn run(
+        &self,
+        limits: Limits,
+        link: &mut impl ActiveLink,
+        cancelled: &AtomicBool,
+    ) -> Result<Self::Report, Box<dyn Error>> {
+        Ok(NdpProbe::new(
+            MacAddress::new(LOCAL_MAC)?,
+            "fe80::1".parse()?,
+            64,
+            "fe80::2".parse()?,
+            None,
+            limits,
+        )?
+        .run(link, cancelled)?)
+    }
+    fn run_until(
+        &self,
+        limits: Limits,
+        link: &mut impl ActiveLink,
+        cancelled: &AtomicBool,
+        deadline: Instant,
+    ) -> Result<Self::Report, Box<dyn Error>> {
+        Ok(NdpProbe::new(
+            MacAddress::new(LOCAL_MAC)?,
+            "fe80::1".parse()?,
+            64,
+            "fe80::2".parse()?,
+            None,
+            limits,
+        )?
+        .run_until(link, cancelled, deadline)?)
+    }
+    fn summary(report: &Self::Report) -> &RunSummary {
+        report.summary()
+    }
+    fn observations(report: &Self::Report) -> usize {
+        report.observations().len()
+    }
+    fn is_observed(report: &Self::Report) -> bool {
+        report.status() == NeighborStatus::Observed
+    }
+    fn is_inconclusive(report: &Self::Report) -> bool {
+        report.status() == NeighborStatus::Inconclusive
+    }
+    fn valid_frame(&self) -> Vec<u8> {
+        RESPONSE.to_vec()
+    }
+    fn unrelated_frame(&self) -> Vec<u8> {
+        vec![0; 60]
+    }
+}
+
+#[test]
+fn shared_probe_invariants_hold() -> Result<(), Box<dyn Error>> {
+    crate::probe_invariants::verify(&NdpHarness)
 }

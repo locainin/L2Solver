@@ -1,10 +1,14 @@
-use std::{error::Error, net::Ipv4Addr, sync::atomic::AtomicBool};
+use std::{error::Error, net::Ipv4Addr, sync::atomic::AtomicBool, time::Instant};
 
-use l2_active::{NeighborStatus, ReceiveEvent, StopReason};
+use l2_active::{
+    ActiveLink, ArpProbe, ArpReport, Limits, NeighborStatus, ReceiveEvent, RunSummary, StopReason,
+};
+use l2_onpath::MacAddress;
 
 use super::fixture::{
-    LOCAL_IP, Link, OTHER_MAC, REMOTE_MAC, TARGET_IP, captured, identity, probe, reply,
+    LOCAL_IP, LOCAL_MAC, Link, OTHER_MAC, REMOTE_MAC, TARGET_IP, captured, identity, probe, reply,
 };
+use crate::probe_invariants::ProbeHarness;
 
 #[test]
 fn exact_correlated_reply_is_retained_as_an_observation() -> Result<(), Box<dyn Error>> {
@@ -68,73 +72,18 @@ fn mismatched_identity_is_reported_as_a_scoped_observation() -> Result<(), Box<d
 }
 
 #[test]
-fn silence_loss_and_cancellation_never_establish_a_success() -> Result<(), Box<dyn Error>> {
-    for loss in [None, Some(1), Some(0)] {
-        let mut link = Link::new(vec![], loss)?;
-        let report = probe(None, 10, 1024)?.run(&mut link, &AtomicBool::new(false))?;
-        assert_eq!(report.status(), NeighborStatus::Inconclusive);
-        assert_eq!(report.summary().capture_loss(), loss);
-    }
-    let mut link = Link::new(vec![], None)?;
-    let report = probe(None, 10, 1024)?.run(&mut link, &AtomicBool::new(true))?;
-    assert_eq!(report.status(), NeighborStatus::Inconclusive);
-    assert_eq!(report.summary().stop_reason(), StopReason::Cancelled);
-    assert_eq!(report.summary().sent_packets(), 0);
-    assert_eq!(link.sent, [] as [std::vec::Vec<u8>; 0]);
-    Ok(())
-}
-
-#[test]
-fn cancellation_during_send_keeps_the_attempt_and_does_not_claim_transmission()
--> Result<(), Box<dyn Error>> {
-    let mut link = Link::new(vec![], None)?;
-    link.cancel_during_send = true;
-    let report = probe(None, 10, 1024)?.run(&mut link, &AtomicBool::new(false))?;
-    assert_eq!(report.summary().stop_reason(), StopReason::Cancelled);
-    assert!(report.summary().send_attempted());
-    assert_eq!(report.summary().sent_packets(), 0);
-    assert_eq!(link.sent, [] as [std::vec::Vec<u8>; 0]);
-    Ok(())
-}
-
-#[test]
-fn deadline_during_send_does_not_claim_transmission() -> Result<(), Box<dyn Error>> {
-    let mut link = Link::new(vec![], None)?;
-    link.timeout_during_send = true;
-    let report = probe(None, 10, 1024)?.run(&mut link, &AtomicBool::new(false))?;
-    assert_eq!(report.summary().stop_reason(), StopReason::Deadline);
-    assert!(report.summary().send_attempted());
-    assert_eq!(report.summary().sent_packets(), 0);
-    Ok(())
-}
-
-#[test]
-fn unrelated_truncated_or_wrong_interface_frames_are_not_attributed() -> Result<(), Box<dyn Error>>
-{
+fn unrelated_target_ip_reply_is_not_attributed() -> Result<(), Box<dyn Error>> {
     let wrong_target = captured(
         reply(REMOTE_MAC, Ipv4Addr::new(192, 0, 2, 99), LOCAL_IP),
         Some(identity()?),
         60,
     )?;
-    let truncated = captured(
-        reply(REMOTE_MAC, TARGET_IP, LOCAL_IP),
-        Some(identity()?),
-        80,
-    )?;
-    let wrong_source = captured(reply(REMOTE_MAC, TARGET_IP, LOCAL_IP), None, 60)?;
-    let mut link = Link::new(
-        vec![
-            ReceiveEvent::Frame(wrong_target),
-            ReceiveEvent::Frame(truncated),
-            ReceiveEvent::Frame(wrong_source),
-        ],
-        None,
-    )?;
+    let mut link = Link::new(vec![ReceiveEvent::Frame(wrong_target)], None)?;
     let report = probe(None, 10, 1024)?.run(&mut link, &AtomicBool::new(false))?;
     assert_eq!(report.status(), NeighborStatus::Inconclusive);
     assert!(report.observations().is_empty());
-    assert_eq!(report.summary().received_packets(), 3);
-    assert_eq!(report.summary().received_bytes(), 180);
+    assert_eq!(report.summary().received_packets(), 1);
+    assert_eq!(report.summary().received_bytes(), 60);
     Ok(())
 }
 
@@ -203,32 +152,6 @@ fn unexpected_arp_identity_takes_precedence_in_either_observation_order()
         assert_eq!(report.status(), NeighborStatus::UnexpectedIdentity);
         assert!(report.has_conflicting_identities());
     }
-    Ok(())
-}
-
-#[test]
-fn packet_and_byte_limits_charge_unrelated_frames() -> Result<(), Box<dyn Error>> {
-    let unrelated = || {
-        captured(
-            reply(REMOTE_MAC, Ipv4Addr::new(192, 0, 2, 99), LOCAL_IP),
-            Some(identity()?),
-            60,
-        )
-    };
-    let mut link = Link::new(
-        vec![
-            ReceiveEvent::Frame(unrelated()?),
-            ReceiveEvent::Frame(unrelated()?),
-        ],
-        None,
-    )?;
-    let report = probe(None, 1, 1024)?.run(&mut link, &AtomicBool::new(false))?;
-    assert_eq!(report.summary().stop_reason(), StopReason::PacketLimit);
-    assert_eq!(report.summary().received_packets(), 1);
-    let mut link = Link::new(vec![ReceiveEvent::Frame(unrelated()?)], None)?;
-    let report = probe(None, 10, 60)?.run(&mut link, &AtomicBool::new(false))?;
-    assert_eq!(report.summary().stop_reason(), StopReason::ByteLimit);
-    assert_eq!(report.summary().received_bytes(), 60);
     Ok(())
 }
 
@@ -342,75 +265,6 @@ fn transport_and_loss_failures_preserve_actual_attempt_and_capture_accounting()
 }
 
 #[test]
-fn interface_down_stops_collection_without_discarding_prior_evidence() -> Result<(), Box<dyn Error>>
-{
-    let mut link = Link::new(
-        vec![
-            ReceiveEvent::Frame(captured(
-                reply(REMOTE_MAC, TARGET_IP, LOCAL_IP),
-                Some(identity()?),
-                60,
-            )?),
-            ReceiveEvent::InterfaceDown,
-        ],
-        None,
-    )?;
-    let report = probe(None, 10, 1024)?.run(&mut link, &AtomicBool::new(false))?;
-    assert_eq!(report.status(), NeighborStatus::Observed);
-    assert_eq!(report.summary().stop_reason(), StopReason::InterfaceDown);
-    assert_eq!(report.observations().len(), 1);
-    Ok(())
-}
-
-#[test]
-fn known_outbound_frames_are_charged_without_marking_inbound_capture_incomplete()
--> Result<(), Box<dyn Error>> {
-    let probe = probe(None, 10, 1024)?;
-    let outbound = crate::support::captured_with_direction(
-        probe.frame().to_vec(),
-        Some(identity()?),
-        80,
-        l2_capture::Direction::Outbound,
-    )?;
-    let reply = captured(
-        reply(REMOTE_MAC, TARGET_IP, LOCAL_IP),
-        Some(identity()?),
-        60,
-    )?;
-    let mut link = Link::new(
-        vec![ReceiveEvent::Frame(outbound), ReceiveEvent::Frame(reply)],
-        Some(0),
-    )?;
-    let report = probe.run(&mut link, &AtomicBool::new(false))?;
-    assert_eq!(report.summary().received_packets(), 2);
-    assert_eq!(report.summary().received_bytes(), 120);
-    assert_eq!(report.summary().outbound_packets(), 1);
-    assert_eq!(report.summary().unscoped_packets(), 0);
-    assert_eq!(report.summary().truncated_packets(), 0);
-    assert_eq!(report.status(), NeighborStatus::Observed);
-    Ok(())
-}
-
-#[test]
-fn pre_send_drain_counts_against_the_same_packet_and_byte_budget() -> Result<(), Box<dyn Error>> {
-    let frame = captured(
-        reply(REMOTE_MAC, TARGET_IP, LOCAL_IP),
-        Some(identity()?),
-        60,
-    )?;
-    let mut link = Link::new(vec![ReceiveEvent::Frame(frame)], Some(0))?;
-    link.pre_send = Some(l2_active::PreSendUsage::new(1, 60));
-    let report = probe(None, 2, 120)?.run(&mut link, &AtomicBool::new(false))?;
-    assert_eq!(report.status(), NeighborStatus::Observed);
-    assert_eq!(report.summary().stop_reason(), StopReason::PacketLimit);
-    assert_eq!(report.summary().received_packets(), 1);
-    assert_eq!(report.summary().received_bytes(), 60);
-    assert_eq!(report.summary().total_received_packets(), Some(2));
-    assert_eq!(report.summary().total_received_bytes(), Some(120));
-    Ok(())
-}
-
-#[test]
 fn unknown_pre_send_usage_stops_capture_without_inventing_a_total() -> Result<(), Box<dyn Error>> {
     let frame = captured(
         reply(REMOTE_MAC, TARGET_IP, LOCAL_IP),
@@ -508,43 +362,6 @@ fn exhausted_capture_limit_is_not_hidden_by_a_concurrent_deadline() -> Result<()
 }
 
 #[test]
-fn early_backend_deadline_does_not_claim_the_requested_window_completed()
--> Result<(), Box<dyn Error>> {
-    let frame = captured(
-        reply(REMOTE_MAC, TARGET_IP, LOCAL_IP),
-        Some(identity()?),
-        60,
-    )?;
-    let mut link = Link::new(
-        vec![ReceiveEvent::Frame(frame), ReceiveEvent::BackendTimedOut],
-        Some(0),
-    )?;
-    let report = probe(None, 10, 1024)?.run(&mut link, &AtomicBool::new(false))?;
-    assert_eq!(report.status(), NeighborStatus::Observed);
-    assert_eq!(report.summary().stop_reason(), StopReason::BackendDeadline);
-    assert_eq!(report.summary().received_packets(), 1);
-    assert_eq!(report.summary().received_bytes(), 60);
-    assert_eq!(report.summary().total_received_packets(), None);
-    assert_eq!(report.summary().total_received_bytes(), None);
-    Ok(())
-}
-
-#[test]
-fn expired_shared_deadline_prevents_any_send() -> Result<(), Box<dyn Error>> {
-    let mut link = Link::new(vec![], Some(0))?;
-    let report = probe(None, 10, 1024)?.run_until(
-        &mut link,
-        &AtomicBool::new(false),
-        std::time::Instant::now(),
-    )?;
-    assert_eq!(report.summary().stop_reason(), StopReason::Deadline);
-    assert!(!report.summary().send_attempted());
-    assert_eq!(report.summary().sent_packets(), 0);
-    assert_eq!(link.sent, [] as [std::vec::Vec<u8>; 0]);
-    Ok(())
-}
-
-#[test]
 fn caller_cannot_extend_the_admitted_timeout() -> Result<(), Box<dyn Error>> {
     let mut link = Link::new(vec![], Some(0))?;
     let long_deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
@@ -584,4 +401,64 @@ fn final_backlog_and_query_failure_remain_visible_beside_observed_replies()
         std::io::ErrorKind::BrokenPipe
     );
     Ok(())
+}
+
+struct ArpHarness;
+
+impl ProbeHarness for ArpHarness {
+    type Report = ArpReport;
+    fn run(
+        &self,
+        limits: Limits,
+        link: &mut impl ActiveLink,
+        cancelled: &AtomicBool,
+    ) -> Result<Self::Report, Box<dyn Error>> {
+        Ok(ArpProbe::new(
+            MacAddress::new(LOCAL_MAC)?,
+            LOCAL_IP,
+            TARGET_IP,
+            None,
+            limits,
+        )?
+        .run(link, cancelled)?)
+    }
+    fn run_until(
+        &self,
+        limits: Limits,
+        link: &mut impl ActiveLink,
+        cancelled: &AtomicBool,
+        deadline: Instant,
+    ) -> Result<Self::Report, Box<dyn Error>> {
+        Ok(ArpProbe::new(
+            MacAddress::new(LOCAL_MAC)?,
+            LOCAL_IP,
+            TARGET_IP,
+            None,
+            limits,
+        )?
+        .run_until(link, cancelled, deadline)?)
+    }
+    fn summary(report: &Self::Report) -> &RunSummary {
+        report.summary()
+    }
+    fn observations(report: &Self::Report) -> usize {
+        report.observations().len()
+    }
+    fn is_observed(report: &Self::Report) -> bool {
+        report.status() == NeighborStatus::Observed
+    }
+    fn is_inconclusive(report: &Self::Report) -> bool {
+        report.status() == NeighborStatus::Inconclusive
+    }
+    fn valid_frame(&self) -> Vec<u8> {
+        reply(REMOTE_MAC, TARGET_IP, LOCAL_IP)
+    }
+    fn unrelated_frame(&self) -> Vec<u8> {
+        reply(REMOTE_MAC, Ipv4Addr::new(192, 0, 2, 99), LOCAL_IP)
+    }
+}
+
+#[test]
+fn shared_probe_invariants_hold() -> Result<(), Box<dyn Error>> {
+    crate::probe_invariants::verify(&ArpHarness)
 }

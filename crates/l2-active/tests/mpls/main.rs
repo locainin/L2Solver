@@ -1,7 +1,7 @@
 #[path = "fixture.rs"]
 mod fixture;
-#[path = "namespace.rs"]
-mod namespace;
+#[path = "../support/listen_invariants.rs"]
+mod listen_invariants;
 #[path = "../support/sensitive_error.rs"]
 mod sensitive_error;
 #[path = "session.rs"]

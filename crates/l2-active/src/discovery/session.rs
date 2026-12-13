@@ -4,10 +4,13 @@ use std::{sync::atomic::AtomicBool, time::Instant};
 
 use super::decode;
 use super::{DiscoveryObservation, DiscoveryReport};
-use crate::{ActiveLink, Limits, RunError, session::run_listen_until};
+use crate::{
+    ActiveLink, Limits, RunError,
+    session::{collect_bounded, deadline_for},
+};
 
 /// Maximum recognized discovery frames retained by one bounded operation
-pub const MAX_OBSERVATIONS: usize = 64;
+pub const MAX_OBSERVATIONS: usize = crate::session::MAX_OBSERVATIONS;
 
 /// One bounded receive-only discovery collection
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -35,10 +38,7 @@ impl DiscoveryMonitor {
         link: &mut impl ActiveLink,
         cancelled: &AtomicBool,
     ) -> Result<DiscoveryReport, RunError> {
-        let deadline = Instant::now()
-            .checked_add(self.limits.timeout())
-            .ok_or(RunError::DeadlineOverflow)?;
-        self.run_until(link, cancelled, deadline)
+        self.run_until(link, cancelled, deadline_for(self.limits)?)
     }
     /// Collect under a shared absolute deadline that cannot extend the limit
     ///
@@ -50,23 +50,13 @@ impl DiscoveryMonitor {
         cancelled: &AtomicBool,
         deadline: Instant,
     ) -> Result<DiscoveryReport, RunError> {
-        let mut observations = Vec::new();
-        observations
-            .try_reserve_exact(MAX_OBSERVATIONS)
-            .map_err(|_| RunError::Allocation)?;
-        let mut unmatched_packets = 0;
-        let summary = run_listen_until(link, self.limits, cancelled, deadline, |frame| {
-            if let Some(decoded) = decode::decode(frame.bytes()) {
-                observations.push(DiscoveryObservation::new(frame, decoded));
-                return observations.len() == MAX_OBSERVATIONS;
-            }
-            unmatched_packets += 1;
-            false
+        let collected = collect_bounded(link, self.limits, cancelled, deadline, |frame| {
+            decode::decode(frame.bytes()).map(|decoded| DiscoveryObservation::new(frame, decoded))
         })?;
         Ok(DiscoveryReport {
-            summary,
-            observations,
-            unmatched_packets,
+            summary: collected.summary,
+            observations: collected.observations,
+            unmatched_packets: collected.unmatched_packets,
         })
     }
 }

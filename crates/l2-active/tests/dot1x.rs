@@ -4,6 +4,8 @@ mod fixture;
 mod namespace;
 #[path = "dot1x/plan.rs"]
 mod plan;
+#[path = "support/probe_invariants.rs"]
+mod probe_invariants;
 #[path = "dot1x/session.rs"]
 mod session;
 #[path = "support/mod.rs"]

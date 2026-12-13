@@ -1,7 +1,9 @@
 #[path = "first_hop/vrrp/fixture.rs"]
 mod fixture;
-#[path = "first_hop/vrrp/namespace.rs"]
-mod namespace;
+#[path = "support/listen_invariants.rs"]
+mod listen_invariants;
+#[path = "support/receive_only_veth.rs"]
+mod receive_only_veth;
 #[path = "support/sensitive_error.rs"]
 mod sensitive_error;
 #[path = "first_hop/vrrp/session.rs"]

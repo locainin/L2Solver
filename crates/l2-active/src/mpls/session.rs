@@ -4,11 +4,13 @@ use std::{error::Error, fmt, sync::atomic::AtomicBool, time::Instant};
 
 use l2_onpath::MacAddress;
 
-use crate::{ActiveLink, Limits, RunError, session::run_listen_until};
+use crate::{
+    ActiveLink, Limits, RunError,
+    session::{collect_bounded, deadline_for},
+};
 
 use super::{MplsObservation, MplsReport, wire};
 
-const MAX_OBSERVATIONS: usize = 64;
 const MAX_LABEL_VALUE: u32 = 0x0f_ffff;
 
 /// Invalid bounds or endpoint for one MPLS observation window
@@ -93,10 +95,7 @@ impl MplsMonitor {
         link: &mut impl ActiveLink,
         cancelled: &AtomicBool,
     ) -> Result<MplsReport, RunError> {
-        let deadline = Instant::now()
-            .checked_add(self.limits.timeout())
-            .ok_or(RunError::DeadlineOverflow)?;
-        self.run_until(link, cancelled, deadline)
+        self.run_until(link, cancelled, deadline_for(self.limits)?)
     }
 
     /// Collect under an absolute deadline shared with backend setup
@@ -112,34 +111,19 @@ impl MplsMonitor {
         cancelled: &AtomicBool,
         deadline: Instant,
     ) -> Result<MplsReport, RunError> {
-        let mut observations = Vec::new();
-        observations
-            .try_reserve_exact(MAX_OBSERVATIONS)
-            .map_err(|_| RunError::Allocation)?;
-        let mut unrelated_packets = 0_u32;
         // The common listener charges all delivered frames before classification
-        let summary = run_listen_until(link, self.limits, cancelled, deadline, |frame| {
-            wire::classify(frame.bytes(), self.destination).map_or_else(
-                || {
-                    unrelated_packets += 1;
-                    false
-                },
-                |parsed| {
-                    // Repeated and malformed candidates share the same fixed cap
-                    observations.push(MplsObservation {
-                        frame,
-                        evidence: parsed.evidence,
-                        label_count: parsed.label_count,
-                    });
-                    observations.len() == MAX_OBSERVATIONS
-                },
-            )
+        let collected = collect_bounded(link, self.limits, cancelled, deadline, |frame| {
+            wire::classify(frame.bytes(), self.destination).map(|parsed| MplsObservation {
+                frame,
+                evidence: parsed.evidence,
+                label_count: parsed.label_count,
+            })
         })?;
         Ok(MplsReport {
-            observations,
-            unrelated_packets,
+            observations: collected.observations,
+            unrelated_packets: collected.unmatched_packets,
             expected_top_label: self.expected_top_label,
-            summary,
+            summary: collected.summary,
         })
     }
 }

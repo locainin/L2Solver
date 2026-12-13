@@ -1,8 +1,11 @@
 use std::{error::Error, sync::atomic::AtomicBool, time::Instant};
 
 use l2_active::{
-    Limits, ReceiveEvent, StopReason,
-    mpls::{MplsEvidence, MplsLabel, MplsMalformed, MplsMonitor, MplsStatus, MplsUnsupported},
+    ActiveLink, Limits, ReceiveEvent, RunSummary,
+    mpls::{
+        MplsEvidence, MplsLabel, MplsMalformed, MplsMonitor, MplsReport, MplsStatus,
+        MplsUnsupported,
+    },
 };
 
 use crate::{
@@ -10,7 +13,8 @@ use crate::{
         BAD_ALERT, BAD_NULL, DESTINATION, ELI, EXTENSION, IMPLICIT_NULL, MAX_DEPTH, MNA,
         NO_PAYLOAD, NULL_V4, NULL_V6, OVER_DEPTH, SHORT, VALID, ZERO_TTL, capture, monitor,
     },
-    support::{Link, captured, captured_with_direction, identity},
+    listen_invariants::ListenHarness,
+    support::{Link, identity},
 };
 
 #[test]
@@ -238,29 +242,11 @@ fn wrong_destination_vlan_or_ethertype_remains_outside_scope() -> Result<(), Box
 }
 
 #[test]
-fn invalid_source_is_preserved_and_untrusted_capture_provenance_is_not_interpreted()
--> Result<(), Box<dyn Error>> {
+fn invalid_source_mac_is_preserved_as_malformed() -> Result<(), Box<dyn Error>> {
     let mut bad_source = VALID.to_vec();
     bad_source.get_mut(6..12).ok_or("missing source")?.fill(0);
-    let original_len = u32::try_from(VALID.len())?;
-    let outbound = captured_with_direction(
-        VALID.to_vec(),
-        Some(identity()?),
-        original_len,
-        l2_capture::Direction::Outbound,
-    )?;
-    let unknown = captured(VALID.to_vec(), None, original_len)?;
-    let truncated = captured(VALID.to_vec(), Some(identity()?), original_len + 1)?;
-    let mut link = Link::new(
-        vec![
-            ReceiveEvent::Frame(capture(&bad_source)?),
-            ReceiveEvent::Frame(outbound),
-            ReceiveEvent::Frame(unknown),
-            ReceiveEvent::Frame(truncated),
-        ],
-        Some(0),
-    )?;
-    let report = monitor(None, 4, 4_096)?.run(&mut link, &AtomicBool::new(false))?;
+    let mut link = Link::new(vec![ReceiveEvent::Frame(capture(&bad_source)?)], Some(0))?;
+    let report = monitor(None, 1, 4_096)?.run(&mut link, &AtomicBool::new(false))?;
     assert_eq!(
         report
             .observations()
@@ -269,9 +255,6 @@ fn invalid_source_is_preserved_and_untrusted_capture_provenance_is_not_interpret
             .evidence(),
         MplsEvidence::Malformed(MplsMalformed::SourceMac)
     );
-    assert_eq!(report.summary().outbound_packets(), 1);
-    assert_eq!(report.summary().unscoped_packets(), 1);
-    assert_eq!(report.summary().truncated_packets(), 1);
     Ok(())
 }
 
@@ -307,57 +290,51 @@ fn vlan_auxiliary_metadata_is_unscoped_even_when_frame_bytes_are_untagged()
     Ok(())
 }
 
-#[test]
-fn receive_budgets_and_observation_capacity_bound_work_without_sending()
--> Result<(), Box<dyn Error>> {
-    let frames = (0..80)
-        .map(|_| Ok(ReceiveEvent::Frame(capture(VALID)?)))
-        .collect::<Result<Vec<_>, Box<dyn Error>>>()?;
-    let mut link = Link::new(frames, Some(0))?;
-    let report = monitor(None, 80, 8_192)?.run(&mut link, &AtomicBool::new(false))?;
-    assert_eq!(report.observations().len(), 64);
-    assert_eq!(report.summary().stop_reason(), StopReason::ObservationLimit);
-    assert_eq!(link.sent, [] as [std::vec::Vec<u8>; 0]);
-    let mut link = Link::new(
-        vec![
-            ReceiveEvent::Frame(capture(VALID)?),
-            ReceiveEvent::Frame(capture(VALID)?),
-        ],
-        Some(0),
-    )?;
-    let report =
-        monitor(None, 2, u64::try_from(VALID.len())?)?.run(&mut link, &AtomicBool::new(false))?;
-    assert_eq!(report.summary().stop_reason(), StopReason::ByteLimit);
-    assert_eq!(report.summary().received_packets(), 1);
-    Ok(())
+struct MplsHarness;
+
+impl ListenHarness for MplsHarness {
+    type Report = MplsReport;
+    fn run(
+        &self,
+        limits: Limits,
+        link: &mut impl ActiveLink,
+        cancelled: &AtomicBool,
+    ) -> Result<Self::Report, Box<dyn Error>> {
+        Ok(MplsMonitor::new(DESTINATION, None, limits)?.run(link, cancelled)?)
+    }
+    fn run_until(
+        &self,
+        limits: Limits,
+        link: &mut impl ActiveLink,
+        cancelled: &AtomicBool,
+        deadline: Instant,
+    ) -> Result<Self::Report, Box<dyn Error>> {
+        Ok(MplsMonitor::new(DESTINATION, None, limits)?.run_until(link, cancelled, deadline)?)
+    }
+    fn summary(report: &Self::Report) -> &RunSummary {
+        report.summary()
+    }
+    fn observations(report: &Self::Report) -> usize {
+        report.observations().len()
+    }
+    fn is_observed(report: &Self::Report) -> bool {
+        report.status() == MplsStatus::Observed
+    }
+    fn is_inconclusive(report: &Self::Report) -> bool {
+        report.status() == MplsStatus::Inconclusive
+    }
+    fn sample_frame(&self, _index: u8) -> Result<Vec<u8>, Box<dyn Error>> {
+        Ok(VALID.to_vec())
+    }
 }
 
 #[test]
-fn cancellation_expiration_and_capture_loss_are_preserved() -> Result<(), Box<dyn Error>> {
-    let mut link = Link::new(vec![], Some(2))?;
-    let cancelled = monitor(None, 1, 4_096)?.run(&mut link, &AtomicBool::new(true))?;
-    assert_eq!(cancelled.status(), MplsStatus::Inconclusive);
-    assert_eq!(cancelled.summary().stop_reason(), StopReason::Cancelled);
-    let expired =
-        monitor(None, 1, 4_096)?.run_until(&mut link, &AtomicBool::new(false), Instant::now())?;
-    assert_eq!(expired.summary().stop_reason(), StopReason::Deadline);
-    let silent = monitor(None, 1, 4_096)?.run(&mut link, &AtomicBool::new(false))?;
-    assert_eq!(silent.summary().capture_loss(), Some(2));
-    assert_eq!(silent.status(), MplsStatus::Inconclusive);
-    Ok(())
-}
-
-#[test]
-fn report_debug_hides_untrusted_backend_error_text() -> Result<(), Box<dyn Error>> {
-    let mut link = crate::sensitive_error::SensitiveErrorLink::new()?;
-    let report = monitor(None, 1, 4_096)?.run(&mut link, &AtomicBool::new(false))?;
-    assert_eq!(report.summary().stop_reason(), StopReason::TransportError);
-    assert_eq!(
-        report.summary().transport_error().map(ToString::to_string),
-        Some(crate::sensitive_error::MARKER.to_owned())
-    );
-    assert!(!format!("{report:?}").contains(crate::sensitive_error::MARKER));
-    Ok(())
+fn shared_listen_invariants_and_error_redaction_hold() -> Result<(), Box<dyn Error>> {
+    crate::listen_invariants::verify(&MplsHarness)?;
+    crate::sensitive_error::verify_redaction(
+        |link| Ok(monitor(None, 1, 4_096)?.run(link, &AtomicBool::new(false))?),
+        MplsReport::summary,
+    )
 }
 
 #[test]
