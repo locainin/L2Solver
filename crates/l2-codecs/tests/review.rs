@@ -170,10 +170,21 @@ fn cooked_mpls_stops_at_stack_budget() {
 
 #[test]
 fn vtp_summary_and_request_omit_domain() {
-    let summary = llc(&[SNAP, &[32, 3, 1, 1, 2, 4], &[65; 68]]);
+    let summary = llc(&[
+        SNAP,
+        &[32, 3, 1, 1, 2, 4],
+        &[65; 32],
+        &[1, 2, 3, 4],
+        &[79; 32],
+    ]);
     assert_eq!(
         summary,
-        Fields::from([("vtp.version", 1), ("vtp.code", 1), ("vtp.followers", 2)])
+        Fields::from([
+            ("vtp.version", 1),
+            ("vtp.code", 1),
+            ("vtp.followers", 2),
+            ("vtp.revision", 0x0102_0304)
+        ])
     );
     let request = llc(&[SNAP, &[32, 3, 2, 3, 0, 4], &[65; 34]]);
     assert_eq!(request, Fields::from([("vtp.version", 2), ("vtp.code", 3)]));
@@ -232,5 +243,40 @@ fn full_tag_stack_and_bottom_label() {
         ("mpls.min_ttl", 3),
     ] {
         assert_eq!(result.get(name), Some(&value), "{name}");
+    }
+}
+
+#[test]
+fn lacp_flags_are_independent() {
+    for (bit, flag) in [
+        "active",
+        "short_timeout",
+        "aggregation",
+        "synchronization",
+        "collecting",
+        "distributing",
+        "defaulted",
+        "expired",
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let state = 1_u8 << bit;
+        let body = [
+            &[1, 1, 1, 20][..],
+            &[0; 14],
+            &[state, 0, 0, 0, 2, 20],
+            &[0; 14],
+            &[!state, 0, 0, 0, 3, 16, 1, 2],
+            &[0; 14],
+        ]
+        .concat();
+        let result = ethernet(0x8809, &body);
+        assert_eq!(result.get(format!("lacp.actor_{flag}").as_str()), Some(&1));
+        assert_eq!(
+            result.get(format!("lacp.partner_{flag}").as_str()),
+            Some(&0)
+        );
+        assert_eq!(result.get("lacp.collector_max_delay_us"), Some(&2580));
     }
 }
