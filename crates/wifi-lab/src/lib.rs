@@ -7,6 +7,7 @@
 #![forbid(unsafe_code)]
 
 mod accounting;
+mod active;
 mod air;
 mod capture;
 mod coverage;
@@ -17,6 +18,10 @@ mod radio;
 mod schedule;
 
 pub use accounting::{CaptureAccounting, RadioAccounting};
+pub use active::{
+    ActiveCheckError, ActiveCheckRun, ActiveCheckScenario, ActiveProbe, ActiveProbeExpectation,
+    run_active_check,
+};
 pub use air::{CaptureReport, VirtualAir};
 pub use capture::{CaptureLoss, CapturedFrame, LossReason, RawCapture};
 pub use coverage::{ChannelDwell, CoverageInput};

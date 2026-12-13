@@ -1,6 +1,9 @@
+use std::collections::BTreeMap;
+
 use crate::{
-    Assessment, AuditError, Coverage, CoverageStatus, Exposure, Finding, PmfRequirement, Severity,
-    Verdict, WirelessPolicy, catalog::active_catalog, model::FindingInput,
+    ActiveCheckObservation, ActiveCheckOutcome, Assessment, AuditError, Coverage, CoverageStatus,
+    Exposure, Finding, PmfRequirement, Severity, Verdict, WirelessPolicy, catalog::active_catalog,
+    model::FindingInput,
 };
 use wifi_core::MacAddress;
 use wifi_discovery::{AccessPoint, ChannelCoverage, SecurityMode, Survey};
@@ -17,6 +20,21 @@ pub fn assess(
     policy: &WirelessPolicy,
     channel_coverage: &[ChannelCoverage],
 ) -> Result<Assessment, AuditError> {
+    assess_with_active(survey, channel_coverage, policy, &[])
+}
+
+/// Compare passive wireless inventory and validated active check observations with policy
+///
+/// # Errors
+///
+/// Returns [`AuditError`] when policy limits, radio coverage bounds, or active check
+/// budgets, agent counts, or uniqueness constraints are violated
+pub fn assess_with_active(
+    survey: &Survey,
+    channel_coverage: &[ChannelCoverage],
+    policy: &WirelessPolicy,
+    active_observations: &[ActiveCheckObservation],
+) -> Result<Assessment, AuditError> {
     // Deserialized policy receives the same checks as programmatic policy
     policy.validate()?;
     if channel_coverage.len() > MAX_RADIO_COVERAGE {
@@ -26,6 +44,7 @@ pub fn assess(
             maximum: MAX_RADIO_COVERAGE,
         });
     }
+    let active_by_id = index_active_observations(active_observations)?;
     let mut exposures = Vec::new();
     let mut findings = Vec::new();
     for access_point in survey.access_points() {
@@ -33,8 +52,21 @@ pub fn assess(
         assess_exposures(access_point, &mut exposures);
         assess_policy(access_point, policy, &mut findings);
     }
-    let coverage = coverage(survey, channel_coverage);
+    let coverage = coverage(survey, channel_coverage, &active_by_id, &mut findings);
     Ok(Assessment::new(exposures, findings, coverage))
+}
+
+fn index_active_observations(
+    observations: &[ActiveCheckObservation],
+) -> Result<BTreeMap<&'static str, &ActiveCheckObservation>, AuditError> {
+    let mut indexed = BTreeMap::new();
+    for observation in observations {
+        let descriptor = observation.validate()?;
+        if indexed.insert(descriptor.id(), observation).is_some() {
+            return Err(AuditError::DuplicateActiveCheck(descriptor.id()));
+        }
+    }
+    Ok(indexed)
 }
 
 fn assess_exposures(access_point: &AccessPoint, output: &mut Vec<Exposure>) {
@@ -345,32 +377,94 @@ fn assess_channel(access_point: &AccessPoint, allowed: &[u16], output: &mut Vec<
     }
 }
 
-fn coverage(survey: &Survey, channel_coverage: &[ChannelCoverage]) -> Vec<Coverage> {
-    // Passive coverage describes evidence quality rather than protection state
-    let mut output = vec![Coverage::new(
-        "WIFI-PASSIVE-SURVEY",
-        if survey.inventory_incomplete()
-            || !survey.diagnostics().is_empty()
-            || has_incomplete_advertisements(survey)
-        {
-            CoverageStatus::Incomplete
-        } else if survey.access_points().len() == 0 {
-            CoverageStatus::NotTested
-        } else {
-            CoverageStatus::Tested
-        },
-        passive_reason(survey),
-    )];
+fn coverage(
+    survey: &Survey,
+    channel_coverage: &[ChannelCoverage],
+    active_by_id: &BTreeMap<&'static str, &ActiveCheckObservation>,
+    findings: &mut Vec<Finding>,
+) -> Vec<Coverage> {
+    let mut output = vec![passive_coverage(survey)];
     append_channel_coverage(channel_coverage, &mut output);
     for descriptor in active_catalog() {
-        // Static active entries remain visible without granting radio authority
-        output.push(Coverage::new(
-            descriptor.id(),
-            CoverageStatus::NotTested,
-            "active radio control and controlled-agent execution are unavailable".into(),
-        ));
+        if let Some(observation) = active_by_id.get(descriptor.id()).copied() {
+            output.push(record_active_observation(observation, findings));
+        } else {
+            // Unexecuted catalog entries remain visible without claiming coverage
+            output.push(Coverage::new(
+                descriptor.id(),
+                CoverageStatus::NotTested,
+                "active radio control and controlled-agent execution are unavailable".into(),
+            ));
+        }
     }
     output
+}
+
+fn record_active_observation(
+    observation: &ActiveCheckObservation,
+    findings: &mut Vec<Finding>,
+) -> Coverage {
+    let complete = observation.observation_complete();
+    let status = match (observation.outcome(), complete) {
+        (ActiveCheckOutcome::Pass | ActiveCheckOutcome::Fail, true) => CoverageStatus::Tested,
+        _ => CoverageStatus::Incomplete,
+    };
+    let label = match (observation.outcome(), complete) {
+        (ActiveCheckOutcome::Pass, true) => "passed",
+        (ActiveCheckOutcome::Fail, true) => "failed",
+        _ => "incomplete",
+    };
+    let reason = format!(
+        "active check {label} ({} packets, {} ms, {} agents): {}",
+        observation.packets_sent(),
+        observation.duration_ms(),
+        observation.participating_agents(),
+        observation.observed()
+    );
+    match (observation.outcome(), complete) {
+        (ActiveCheckOutcome::Pass, true) => {}
+        (ActiveCheckOutcome::Fail, true) => {
+            findings.push(active_finding(
+                observation,
+                Verdict::Fail,
+                format!(
+                    "active check {} satisfies wireless policy",
+                    observation.id()
+                ),
+            ));
+        }
+        (
+            ActiveCheckOutcome::Fail | ActiveCheckOutcome::Inconclusive | ActiveCheckOutcome::Pass,
+            _,
+        ) => {
+            findings.push(active_finding(
+                observation,
+                Verdict::Potential,
+                format!(
+                    "active check {} completes with clean observation",
+                    observation.id()
+                ),
+            ));
+        }
+    }
+    Coverage::new(observation.id(), status, reason)
+}
+
+fn active_finding(
+    observation: &ActiveCheckObservation,
+    verdict: Verdict,
+    expected: String,
+) -> Finding {
+    Finding::new(FindingInput {
+        id: observation.id(),
+        verdict,
+        severity: observation.severity(),
+        title: observation.summary().to_owned(),
+        expected,
+        observed: observation.observed().to_owned(),
+        bssid: observation.target_bssid(),
+        evidence_sequences: observation.evidence_sequences().to_vec(),
+    })
 }
 
 fn append_channel_coverage(channel_coverage: &[ChannelCoverage], output: &mut Vec<Coverage>) {
@@ -416,25 +510,44 @@ fn append_channel_coverage(channel_coverage: &[ChannelCoverage], output: &mut Ve
     output.push(Coverage::new("WIFI-CHANNEL-COVERAGE", status, reason));
 }
 
-fn passive_reason(survey: &Survey) -> String {
-    if survey.inventory_incomplete() {
-        "wireless inventory reached a configured resource limit".into()
+/// Summarize passive evidence quality without evaluating policies or active checks
+#[must_use]
+pub fn passive_coverage(survey: &Survey) -> Coverage {
+    let (status, reason) = if survey.inventory_incomplete() {
+        (
+            CoverageStatus::Incomplete,
+            "wireless inventory reached a configured resource limit".into(),
+        )
     } else if !survey.diagnostics().is_empty() {
-        format!(
-            "decoded wireless inventory with {} quality diagnostics",
-            survey.diagnostics().len()
+        (
+            CoverageStatus::Incomplete,
+            format!(
+                "decoded wireless inventory with {} quality diagnostics",
+                survey.diagnostics().len()
+            ),
         )
     } else if has_incomplete_advertisements(survey) {
-        "one or more access-point advertisements are incomplete or internally inconsistent".into()
-    } else if survey.access_points().len() == 0 {
-        "no access-point advertisement was decoded".into()
-    } else {
-        format!(
-            "decoded {} access points and {} stations",
-            survey.access_points().len(),
-            survey.stations().len()
+        (
+            CoverageStatus::Incomplete,
+            "one or more access-point advertisements are incomplete or internally inconsistent"
+                .into(),
         )
-    }
+    } else if survey.access_points().len() == 0 {
+        (
+            CoverageStatus::NotTested,
+            "no access-point advertisement was decoded".into(),
+        )
+    } else {
+        (
+            CoverageStatus::Tested,
+            format!(
+                "decoded {} access points and {} stations",
+                survey.access_points().len(),
+                survey.stations().len()
+            ),
+        )
+    };
+    Coverage::new("WIFI-PASSIVE-SURVEY", status, reason)
 }
 
 fn has_incomplete_advertisements(survey: &Survey) -> bool {
