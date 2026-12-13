@@ -4,6 +4,7 @@ import re
 import shlex
 import tomllib
 from collections import Counter
+from itertools import pairwise
 from pathlib import Path
 
 import pytest
@@ -445,3 +446,12 @@ def test_release_candidate_exercises_passive_sibling(workflow_doc, step_named):
     assert "report_shell_terminal.py" in smoke["run"]
     assert "benchmarks.cli_resources" in smoke["run"]
     assert steps.index(step_named(steps, "Build Linux release candidate")) < steps.index(smoke)
+
+
+def test_offline_cli_gate_covers_saved_histories(workflow_doc, step_named):
+    steps = workflow_doc["jobs"]["quality"]["steps"]
+    gate = step_named(steps, "Check CLI without the recovery workbench")
+    args = shlex.split(gate["run"])
+    assert "--no-default-features" in args
+    suites = {name for flag, name in pairwise(args) if flag == "--test"}
+    assert {"cli", "history", "dhcp_history", "change_history", "air_history"} <= suites
