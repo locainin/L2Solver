@@ -359,3 +359,153 @@ fn compares_declared_sensors_and_preserves_gaps() -> Result<()> {
     assert!(!invalid.status.success() && invalid.stdout.is_empty());
     Ok(())
 }
+
+fn versioned(paths: &CapturePaths, metadata: &Value, format: &str) -> Result<Output> {
+    fs::write(paths.path("times"), metadata.to_string())?;
+    Ok(Command::new(env!("CARGO_BIN_EXE_l2solver"))
+        .current_dir(paths.path(""))
+        .args([
+            "aggregate",
+            "--sensor",
+            "later=b",
+            "--sensor",
+            "first=a",
+            "--sensor",
+            "peer=c",
+            "--windows",
+            "times",
+            "--format",
+            format,
+        ])
+        .output()?)
+}
+
+fn history(paths: &CapturePaths) -> Result<Value> {
+    use sha2::{Digest, Sha256};
+    save(paths, "a", "lldp.pcap", false)?;
+    let mut later = save(paths, "b", "linux-stp.pcap", false)?;
+    *later.get_mut("analysis_complete").ok_or("completion")? = json!(false);
+    fs::write(paths.path("b"), later.to_string())?;
+    fs::copy(paths.path("a"), paths.path("c"))?;
+    let digest = format!("{:x}", Sha256::digest(fs::read(paths.path("a"))?));
+    Ok(json!({"schema_version":1,"windows":[
+        {"label":"first","sensor_id":"west","clock":"utc","start_ms":0,"end_ms":100,"uncertainty_ms":0,"expected_sha256":digest},
+        {"label":"later","sensor_id":"west","clock":"utc","start_ms":100,"end_ms":200,"uncertainty_ms":0},
+        {"label":"peer","sensor_id":"east","clock":"utc","start_ms":0,"end_ms":100,"uncertainty_ms":0}
+    ]}))
+}
+
+#[test]
+fn aligns_history_and_counts_copies_on_request() -> Result<()> {
+    let paths = CapturePaths::new()?;
+    let mut metadata = history(&paths)?;
+    let output = versioned(&paths, &metadata, "json")?;
+    assert_eq!(output.status.code(), Some(3), "{output:?}");
+    let report: Value = serde_json::from_slice(&output.stdout)?;
+    assert!(report.get("duplicate_accounting").is_none());
+    assert_eq!(
+        report.pointer("/timeline/0/labels"),
+        Some(&json!(["first", "peer"]))
+    );
+    assert_eq!(report.pointer("/timeline/0/totals/frames"), Some(&json!(2)));
+    assert_eq!(
+        report.pointer("/health/west/complete_reports"),
+        Some(&json!(1))
+    );
+    assert_eq!(
+        report.pointer("/health/west/trend"),
+        Some(&json!("regressed"))
+    );
+    assert_eq!(
+        report.pointer("/sensors/1/digest_verified"),
+        Some(&json!(true))
+    );
+    assert_eq!(
+        report.pointer("/pairs/0/protocol_differences/stp"),
+        Some(&json!(1))
+    );
+    assert_eq!(
+        report.pointer("/pairs/0/analysis_agrees"),
+        Some(&json!(false))
+    );
+    metadata
+        .as_object_mut()
+        .ok_or("metadata")?
+        .insert("account_duplicates".into(), json!(true));
+    let counted: Value = serde_json::from_slice(&versioned(&paths, &metadata, "json")?.stdout)?;
+    assert_eq!(counted.get("totals"), report.get("totals"));
+    assert_eq!(
+        counted.pointer("/duplicate_accounting/duplicate_reports"),
+        Some(&json!(1))
+    );
+    assert_eq!(
+        counted.pointer("/duplicate_accounting/unique_totals/frames"),
+        Some(&json!(2))
+    );
+    Ok(())
+}
+
+#[test]
+fn rejects_conflicting_history_before_output() -> Result<()> {
+    let paths = CapturePaths::new()?;
+    let valid = history(&paths)?;
+    for (pointer, value) in [
+        ("/schema_version", json!(2)),
+        ("/windows/0/expected_sha256", json!("0".repeat(64))),
+        ("/windows/0/expected_sha256", json!(null)),
+        ("/windows/1/start_ms", json!(99)),
+        ("/windows/1/clock", json!("local")),
+        ("/windows/2/label", json!("first")),
+        ("/windows/2/sensor_id", json!("west")),
+    ] {
+        let mut invalid = valid.clone();
+        *invalid.pointer_mut(pointer).ok_or("field")? = value;
+        let output = versioned(&paths, &invalid, "json")?;
+        assert_eq!(output.status.code(), Some(1), "{pointer}");
+        assert_eq!(output.stdout, b"");
+    }
+    let mut invalid = valid;
+    invalid
+        .as_object_mut()
+        .ok_or("object")?
+        .insert("private-data".into(), json!(true));
+    let output = versioned(&paths, &invalid, "html")?;
+    assert_eq!(output.status.code(), Some(1));
+    assert!(
+        output.stdout.is_empty() && !String::from_utf8(output.stderr)?.contains("private-data")
+    );
+    Ok(())
+}
+
+#[test]
+fn trends_follow_declared_time_and_clock() -> Result<()> {
+    let paths = CapturePaths::new()?;
+    let mut metadata = history(&paths)?;
+    *metadata.pointer_mut("/windows/2/clock").ok_or("clock")? = json!("local");
+    *metadata.pointer_mut("/windows/1/start_ms").ok_or("start")? = json!(-100);
+    *metadata.pointer_mut("/windows/1/end_ms").ok_or("end")? = json!(0);
+    let result: Value = serde_json::from_slice(&versioned(&paths, &metadata, "json")?.stdout)?;
+    assert_eq!(
+        result.pointer("/health/west/trend"),
+        Some(&json!("recovered"))
+    );
+    assert_eq!(
+        result.pointer("/health/east/trend"),
+        Some(&json!("insufficient_history"))
+    );
+    assert_eq!(
+        result
+            .get("timeline")
+            .and_then(Value::as_array)
+            .map(Vec::len),
+        Some(3)
+    );
+    save(&paths, "b", "linux-stp.pcap", false)?;
+    let stable: Value = serde_json::from_slice(&versioned(&paths, &metadata, "json")?.stdout)?;
+    assert_eq!(stable.pointer("/health/west/trend"), Some(&json!("stable")));
+    save(&paths, "b", "wifi-drift-radiotap.pcap", true)?;
+    let mixed = versioned(&paths, &metadata, "json")?;
+    assert_eq!(mixed.status.code(), Some(1));
+    assert_eq!(mixed.stdout, b"");
+    Ok(())
+}
