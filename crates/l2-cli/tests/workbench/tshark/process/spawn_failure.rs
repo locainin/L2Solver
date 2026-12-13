@@ -1,8 +1,10 @@
 use super::super::{
-    CapturePolicy, ProcessError, WorkerSpawner, run_streaming_with_spawner,
-    run_with_job_and_spawner,
+    ProcessError, WorkerSpawner, run_streaming_with_spawner, run_with_job_and_spawner,
 };
-use super::{ObjectExportBudget, empty_object_root, policy, process_is_running};
+use super::{
+    ObjectExportBudget, capture_policy, empty_object_root, env_path, policy, process_is_running,
+    sh_args, wait_until,
+};
 use nix::{
     sys::signal::{Signal, kill, killpg},
     unistd::Pid,
@@ -36,9 +38,12 @@ impl WorkerSpawner for FailingSpawner {
         self.calls += 1;
         if self.calls == self.fail_on {
             // Wait for both processes so cleanup is tested after real partial startup
-            wait_until(|| self.ready.exists())?;
+            wait_until(|| self.ready.exists(), Duration::from_secs(2))?;
             if self.fail_on > 1 {
-                wait_until(|| self.worker_started.load(Ordering::Acquire))?;
+                wait_until(
+                    || self.worker_started.load(Ordering::Acquire),
+                    Duration::from_secs(2),
+                )?;
             }
             return Err(io::Error::new(
                 io::ErrorKind::WouldBlock,
@@ -77,9 +82,9 @@ impl ProcessFixture {
 
     fn environment(&self) -> [(OsString, OsString); 3] {
         [
-            ("PARENT_PID".into(), self.parent_pid.as_os_str().to_owned()),
-            ("CHILD_PID".into(), self.child_pid.as_os_str().to_owned()),
-            ("READY".into(), self.ready.as_os_str().to_owned()),
+            env_path("PARENT_PID", &self.parent_pid),
+            env_path("CHILD_PID", &self.child_pid),
+            env_path("READY", &self.ready),
         ]
     }
 
@@ -96,8 +101,9 @@ impl ProcessFixture {
     fn verify_stopped(&mut self) -> Result<(), Box<dyn Error>> {
         let parent = read_pid(&self.parent_pid)?;
         let child = read_pid(&self.child_pid)?;
-        wait_until(|| !process_is_running(parent).unwrap_or(true))?;
-        wait_until(|| !process_is_running(child).unwrap_or(true))?;
+        let timeout = Duration::from_secs(2);
+        wait_until(|| !process_is_running(parent).unwrap_or(true), timeout)?;
+        wait_until(|| !process_is_running(child).unwrap_or(true), timeout)?;
         assert!(
             !Path::new(&format!("/proc/{parent}")).exists(),
             "the direct child must also be reaped"
@@ -111,14 +117,10 @@ impl Drop for ProcessFixture {
     fn drop(&mut self) {
         if !self.clean {
             // Keep a failed regression from leaving its fixture processes alive
-            if let Ok(parent) = read_pid(&self.parent_pid)
-                && let Ok(parent) = i32::try_from(parent)
-            {
+            if let Ok(parent) = read_pid(&self.parent_pid).and_then(|pid| Ok(i32::try_from(pid)?)) {
                 let _ = killpg(Pid::from_raw(parent), Signal::SIGKILL);
             }
-            if let Ok(child) = read_pid(&self.child_pid)
-                && let Ok(child) = i32::try_from(child)
-            {
+            if let Ok(child) = read_pid(&self.child_pid).and_then(|pid| Ok(i32::try_from(pid)?)) {
                 let _ = kill(Pid::from_raw(child), Signal::SIGKILL);
             }
         }
@@ -129,25 +131,10 @@ fn read_pid(path: &Path) -> Result<u32, Box<dyn Error>> {
     Ok(fs::read_to_string(path)?.parse()?)
 }
 
-fn wait_until(mut condition: impl FnMut() -> bool) -> io::Result<()> {
-    let deadline = Instant::now() + Duration::from_secs(2);
-    while !condition() {
-        if Instant::now() >= deadline {
-            return Err(io::Error::new(
-                io::ErrorKind::TimedOut,
-                "fixture did not become ready",
-            ));
-        }
-        thread::sleep(Duration::from_millis(2));
-    }
-    Ok(())
-}
-
-fn arguments() -> [OsString; 2] {
-    [
-        "-c".into(),
-        "printf %s \"$$\" > \"$PARENT_PID\"; sh -c 'printf %s \"$$\" > \"$CHILD_PID\"; : > \"$READY\"; exec sleep 30' & wait".into(),
-    ]
+fn fixture_args() -> [OsString; 2] {
+    sh_args(
+        "printf %s \"$$\" > \"$PARENT_PID\"; sh -c 'printf %s \"$$\" > \"$CHILD_PID\"; : > \"$READY\"; exec sleep 30' & wait",
+    )
 }
 
 fn assert_worker_start_error(
@@ -175,19 +162,15 @@ fn assert_worker_start_error(
 fn buffered_start_failure(fail_on: usize, expected_worker: &str) -> Result<(), Box<dyn Error>> {
     let mut fixture = ProcessFixture::new()?;
     let mut spawner = fixture.spawner(fail_on);
-    let result = run_with_job_and_spawner(
+    let error = run_with_job_and_spawner(
         Path::new("sh"),
-        &arguments(),
+        &fixture_args(),
         &fixture.environment(),
-        CapturePolicy {
-            timeout: Duration::from_secs(5),
-            stdout_maximum: 1024,
-            stderr_maximum: 1024,
-            job: None,
-        },
+        capture_policy(Duration::from_secs(5), None),
         &mut spawner,
-    );
-    let error = result.err().ok_or("reader creation must fail")?;
+    )
+    .err()
+    .ok_or("reader creation must fail")?;
 
     assert_worker_start_error(&error, expected_worker)?;
     assert_eq!(spawner.calls, fail_on);
@@ -197,8 +180,7 @@ fn buffered_start_failure(fail_on: usize, expected_worker: &str) -> Result<(), B
             "the first reader must finish during cleanup"
         );
     }
-    fixture.verify_stopped()?;
-    Ok(())
+    fixture.verify_stopped()
 }
 
 #[test]
@@ -220,9 +202,9 @@ fn streaming_reader_start_failure_reaps_the_child_and_stops_its_descendant()
     let object_root = fixture.directory.path().join("objects");
     empty_object_root(&object_root)?;
     let mut spawner = fixture.spawner(1);
-    let result = run_streaming_with_spawner(
+    let error = run_streaming_with_spawner(
         Path::new("sh"),
-        &arguments(),
+        &fixture_args(),
         &fixture.environment(),
         policy(
             Instant::now() + Duration::from_secs(5),
@@ -231,8 +213,9 @@ fn streaming_reader_start_failure_reaps_the_child_and_stops_its_descendant()
             ObjectExportBudget::default(),
         ),
         &mut spawner,
-    );
-    let error = result.err().ok_or("streaming reader creation must fail")?;
+    )
+    .err()
+    .ok_or("streaming reader creation must fail")?;
 
     assert_worker_start_error(&error, "stderr")?;
     fixture.verify_stopped()?;

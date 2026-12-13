@@ -53,7 +53,6 @@ fn fixture_with_failed_glossary(
     let executable = directory.join("tshark-fixture");
     let octal = |bytes: &[u8]| -> Result<String, std::fmt::Error> {
         use std::fmt::Write as _;
-
         let mut encoded = String::new();
         for byte in bytes {
             write!(encoded, "\\0{byte:03o}")?;
@@ -90,13 +89,34 @@ fn produce(options: &TsharkOptions) -> Result<Value, Box<dyn Error>> {
     Ok(serde_json::from_slice(&output)?)
 }
 
+fn produce_fixture(frames: &[u8], count: u64) -> Result<Value, Box<dyn Error>> {
+    let directory = tempfile::tempdir()?;
+    let options = fixture(directory.path(), frames, &packets(count))?;
+    produce(&options)
+}
+
+fn assert_decode_error(
+    decoded: &Value,
+    max_output_mib: Option<u32>,
+    check: impl FnOnce(&DecodeError) -> bool,
+) -> Result<(), Box<dyn Error>> {
+    let directory = tempfile::tempdir()?;
+    let mut options = fixture(directory.path(), b"1\n", decoded)?;
+    if let Some(mib) = max_output_mib {
+        options.max_output_mib = mib;
+    }
+    let mut output = Vec::new();
+    let Err(error) = run(&options, &mut output) else {
+        return Err("decoded JSON unexpectedly fit its limit".into());
+    };
+    assert!(error.downcast_ref::<DecodeError>().is_some_and(check));
+    assert_eq!(output.len(), 0);
+    Ok(())
+}
+
 #[test]
 fn complete_source_lossless_recorded_receipt() -> Result<(), Box<dyn Error>> {
-    let directory = tempfile::tempdir()?;
-    let decoded = packets(2);
-    let options = fixture(directory.path(), b"1\n2\n", &decoded)?;
-
-    let report = produce(&options)?;
+    let report = produce_fixture(b"1\n2\n", 2)?;
 
     assert_eq!(json_field(&report, "schema_version")?, 2);
     assert_eq!(
@@ -120,7 +140,7 @@ fn complete_source_lossless_recorded_receipt() -> Result<(), Box<dyn Error>> {
         .ok_or("tool invocations must be an array")?;
     let count = invocations
         .iter()
-        .find(|invocation| invocation.get("phase") == Some(&json!("packet_count")))
+        .find(|inv| inv.get("phase") == Some(&json!("packet_count")))
         .ok_or("packet count invocation missing")?;
     assert_eq!(
         json_field(count, "argv")?,
@@ -139,7 +159,7 @@ fn complete_source_lossless_recorded_receipt() -> Result<(), Box<dyn Error>> {
     );
     let decode = invocations
         .iter()
-        .find(|invocation| invocation.get("phase") == Some(&json!("decode")))
+        .find(|inv| inv.get("phase") == Some(&json!("decode")))
         .ok_or("decode invocation missing")?;
     assert!(
         json_field(decode, "argv")?
@@ -152,10 +172,9 @@ fn complete_source_lossless_recorded_receipt() -> Result<(), Box<dyn Error>> {
             .as_array()
             .ok_or("tool diagnostics must be an array")?
             .iter()
-            .any(|diagnostic| {
-                diagnostic.get("phase") == Some(&json!("packet_count"))
-                    && diagnostic.get("sha256")
-                        == Some(&json!(sha256(b"packet count diagnostic\n")))
+            .any(|diag| {
+                diag.get("phase") == Some(&json!("packet_count"))
+                    && diag.get("sha256") == Some(&json!(sha256(b"packet count diagnostic\n")))
             })
     );
     serde_json::from_value::<TsharkReport>(report)?.validate()?;
@@ -164,69 +183,30 @@ fn complete_source_lossless_recorded_receipt() -> Result<(), Box<dyn Error>> {
 
 #[test]
 fn decoded_small_nodes_memory_limit() -> Result<(), Box<dyn Error>> {
-    let directory = tempfile::tempdir()?;
     let nodes = vec![json!({"x": 0}); 4_000];
-    let decoded = json!([{"_source":{"layers":{
-        "frame":{"frame.number":"1"}, "nodes":nodes
-    }}}]);
-    let mut options = fixture(directory.path(), b"1\n", &decoded)?;
-    options.max_output_mib = 1;
-    let mut output = Vec::new();
-
-    let Err(error) = run(&options, &mut output) else {
-        return Err("decoded JSON unexpectedly fit its budget".into());
-    };
-    assert!(matches!(
-        error.downcast_ref::<DecodeError>(),
-        Some(DecodeError::MemoryLimit { .. })
-    ));
-    assert_eq!(output.len(), 0);
-    Ok(())
+    let decoded = json!([{"_source":{"layers":{"frame":{"frame.number":"1"}, "nodes":nodes}}}]);
+    assert_decode_error(&decoded, Some(1), |e| {
+        matches!(e, DecodeError::MemoryLimit { .. })
+    })
 }
 
 #[test]
 fn decoded_large_escaped_string_memory_limit() -> Result<(), Box<dyn Error>> {
-    let directory = tempfile::tempdir()?;
-    let decoded = json!([{"_source":{"layers":{
-        "frame":{"frame.number":"1"}, "text":"\\".repeat(300_000)
-    }}}]);
-    let mut options = fixture(directory.path(), b"1\n", &decoded)?;
-    options.max_output_mib = 1;
-    let mut output = Vec::new();
-
-    let Err(error) = run(&options, &mut output) else {
-        return Err("decoded JSON unexpectedly fit its budget".into());
-    };
-    assert!(matches!(
-        error.downcast_ref::<DecodeError>(),
-        Some(DecodeError::MemoryLimit { .. })
-    ));
-    assert_eq!(output.len(), 0);
-    Ok(())
+    let decoded =
+        json!([{"_source":{"layers":{"frame":{"frame.number":"1"}, "text":"\\".repeat(300_000)}}}]);
+    assert_decode_error(&decoded, Some(1), |e| {
+        matches!(e, DecodeError::MemoryLimit { .. })
+    })
 }
 
 #[test]
 fn decoded_nested_json_depth_limit() -> Result<(), Box<dyn Error>> {
-    let directory = tempfile::tempdir()?;
     let mut nested = json!(null);
     for _ in 0..100 {
         nested = json!([nested]);
     }
-    let decoded = json!([{"_source":{"layers":{
-        "frame":{"frame.number":"1"}, "nested":nested
-    }}}]);
-    let options = fixture(directory.path(), b"1\n", &decoded)?;
-    let mut output = Vec::new();
-
-    let Err(error) = run(&options, &mut output) else {
-        return Err("decoded JSON unexpectedly fit its depth limit".into());
-    };
-    assert!(matches!(
-        error.downcast_ref::<DecodeError>(),
-        Some(DecodeError::NestingLimit)
-    ));
-    assert_eq!(output.len(), 0);
-    Ok(())
+    let decoded = json!([{"_source":{"layers":{"frame":{"frame.number":"1"}, "nested":nested}}}]);
+    assert_decode_error(&decoded, None, |e| matches!(e, DecodeError::NestingLimit))
 }
 
 #[test]
@@ -235,9 +215,7 @@ fn missing_extra_decoded_packets_written() -> Result<(), Box<dyn Error>> {
         let directory = tempfile::tempdir()?;
         let options = fixture(directory.path(), b"1\n2\n", &packets(decoded_count))?;
         let mut output = Vec::new();
-
         assert_error_contains(run(&options, &mut output), "packet count")?;
-
         assert_eq!(output.len(), 0);
     }
     Ok(())
@@ -245,11 +223,7 @@ fn missing_extra_decoded_packets_written() -> Result<(), Box<dyn Error>> {
 
 #[test]
 fn empty_traversal_decoded_packet_array() -> Result<(), Box<dyn Error>> {
-    let directory = tempfile::tempdir()?;
-    let options = fixture(directory.path(), b"", &packets(0))?;
-
-    let report = produce(&options)?;
-
+    let report = produce_fixture(b"", 0)?;
     assert_eq!(
         json_field(json_field(&report, "source_packet_count")?, "count")?,
         0
@@ -278,9 +252,7 @@ fn malformed_truncated_cannot_source_completeness() -> Result<(), Box<dyn Error>
         let directory = tempfile::tempdir()?;
         let options = fixture(directory.path(), frames, &packets(1))?;
         let mut output = Vec::new();
-
         assert!(run(&options, &mut output).is_err(), "accepted {frames:?}");
-
         assert_eq!(output.len(), 0);
     }
     Ok(())
@@ -293,18 +265,14 @@ fn empty_explicit_rejected_tool_inspection() -> Result<(), Box<dyn Error>> {
     let keylog = directory.path().join("empty-keys.log");
     fs::write(&keylog, b"")?;
     options.tls_keylog = Some(keylog);
-
-    assert_error_contains(prepare_capture(&options), "key log must be nonempty")?;
-    Ok(())
+    assert_error_contains(prepare_capture(&options), "key log must be nonempty")
 }
 
 #[test]
 fn prepared_profile_private_empty_directory() -> Result<(), Box<dyn Error>> {
     let directory = tempfile::tempdir()?;
     let options = fixture(directory.path(), b"1\n", &packets(1))?;
-
     let prepared = prepare_capture(&options)?;
-
     let extcap = prepared
         .environment
         .iter()
@@ -327,9 +295,7 @@ fn prepared_profile_private_empty_directory() -> Result<(), Box<dyn Error>> {
 
 #[test]
 fn consumer_decoded_frame_numbers_consecutive() -> Result<(), Box<dyn Error>> {
-    let directory = tempfile::tempdir()?;
-    let options = fixture(directory.path(), b"1\n2\n", &packets(2))?;
-    let report = produce(&options)?;
+    let report = produce_fixture(b"1\n2\n", 2)?;
     for count in [0, 1] {
         let mut incomplete = report.clone();
         json_field(&incomplete, "packets")?;
@@ -338,9 +304,7 @@ fn consumer_decoded_frame_numbers_consecutive() -> Result<(), Box<dyn Error>> {
             .and_then(Value::as_array_mut)
             .ok_or("packet array missing")?
             .truncate(count);
-
         let parsed: TsharkReport = serde_json::from_value(incomplete)?;
-
         assert_error_contains(parsed.validate(), "packet count")?;
     }
     Ok(())
@@ -348,9 +312,7 @@ fn consumer_decoded_frame_numbers_consecutive() -> Result<(), Box<dyn Error>> {
 
 #[test]
 fn consumer_requires_source_bound_invocation() -> Result<(), Box<dyn Error>> {
-    let directory = tempfile::tempdir()?;
-    let options = fixture(directory.path(), b"1\n", &packets(1))?;
-    let report = produce(&options)?;
+    let report = produce_fixture(b"1\n", 1)?;
     for (pointer, replacement) in [
         ("/source_packet_count/output_sha256", json!("invalid")),
         (
@@ -363,9 +325,7 @@ fn consumer_requires_source_bound_invocation() -> Result<(), Box<dyn Error>> {
         *invalid
             .pointer_mut(pointer)
             .ok_or("receipt field missing")? = replacement;
-
         let parsed: TsharkReport = serde_json::from_value(invalid)?;
-
         assert!(parsed.validate().is_err(), "accepted change to {pointer}");
     }
     let mut missing = report;
@@ -379,9 +339,7 @@ fn consumer_requires_source_bound_invocation() -> Result<(), Box<dyn Error>> {
 
 #[test]
 fn legacy_without_precise_regeneration_error() -> Result<(), Box<dyn Error>> {
-    let directory = tempfile::tempdir()?;
-    let options = fixture(directory.path(), b"1\n", &packets(1))?;
-    let mut report = produce(&options)?;
+    let mut report = produce_fixture(b"1\n", 1)?;
     *report
         .get_mut("schema_version")
         .ok_or("schema version missing")? = json!(1);
@@ -389,12 +347,10 @@ fn legacy_without_precise_regeneration_error() -> Result<(), Box<dyn Error>> {
         .as_object_mut()
         .ok_or("report must be an object")?
         .remove("source_packet_count");
-
     assert_error_contains(
         serde_json::from_value::<TsharkReport>(report),
         "schema version 1 lacks source packet-count evidence; regenerate",
-    )?;
-    Ok(())
+    )
 }
 
 #[test]
@@ -408,9 +364,7 @@ fn merged_duplicate_values_reassembly_markers() -> Result<(), Box<dyn Error>> {
         ],
         "udp":{"udp.port":["12345","54321"]}
     }}}]))?;
-
     let packets = decode_packets(&bytes, bytes.len(), 16 * 1024 * 1024)?;
-
     let packet = packets.first().ok_or("decoded packet missing")?;
     assert_eq!(
         packet.fields.pointer("/ip/0/ip.addr/0"),
@@ -444,7 +398,6 @@ fn installed_tshark_layers_udp_ports() -> Result<(), Box<dyn Error>> {
         return assert_error_contains(report, "requires a supported patched upstream release");
     }
     let report = report?;
-
     let fields = report
         .pointer("/packets/0/fields")
         .ok_or("decoded fields missing")?;
@@ -465,25 +418,20 @@ fn installed_tshark_layers_udp_ports() -> Result<(), Box<dyn Error>> {
 }
 
 fn encapsulated_udp_capture() -> Vec<u8> {
-    let mut capture = vec![0xd4, 0xc3, 0xb2, 0xa1, 2, 0, 4, 0];
-    capture.extend_from_slice(&[0; 8]);
+    let mut capture = vec![0xd4, 0xc3, 0xb2, 0xa1, 2, 0, 4, 0, 0, 0, 0, 0, 0, 0, 0, 0];
     capture.extend_from_slice(&65_535_u32.to_le_bytes());
     capture.extend_from_slice(&1_u32.to_le_bytes());
-    // The Ethernet frame carries two IP layers and one eight-byte UDP payload
-    let mut frame = vec![0; 12];
-    frame.extend_from_slice(&[0x08, 0x00]);
-    frame.extend_from_slice(&[
-        0x45, 0, 0, 56, 0, 1, 0, 0, 64, 4, 0, 0, 192, 0, 2, 1, 192, 0, 2, 2,
-    ]);
-    frame.extend_from_slice(&[
-        0x45, 0, 0, 36, 0, 2, 0, 0, 64, 17, 0, 0, 198, 51, 100, 1, 198, 51, 100, 2,
-    ]);
-    frame.extend_from_slice(&[0x30, 0x39, 0xd4, 0x31, 0, 16, 0, 0]);
-    frame.extend_from_slice(b"abcdefgh");
-    // Timestamp and length fields describe exactly one complete captured frame
+    // Timestamp and length fields describe exactly one complete 70-byte captured frame
     capture.extend_from_slice(&[0; 8]);
     capture.extend_from_slice(&70_u32.to_le_bytes());
     capture.extend_from_slice(&70_u32.to_le_bytes());
-    capture.extend_from_slice(&frame);
+    // The Ethernet frame carries two IP layers and one eight-byte UDP payload
+    capture.extend_from_slice(&[0; 12]);
+    capture.extend_from_slice(&[
+        0x08, 0x00, 0x45, 0, 0, 56, 0, 1, 0, 0, 64, 4, 0, 0, 192, 0, 2, 1, 192, 0, 2, 2, 0x45, 0,
+        0, 36, 0, 2, 0, 0, 64, 17, 0, 0, 198, 51, 100, 1, 198, 51, 100, 2, 0x30, 0x39, 0xd4, 0x31,
+        0, 16, 0, 0,
+    ]);
+    capture.extend_from_slice(b"abcdefgh");
     capture
 }

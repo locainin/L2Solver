@@ -1,16 +1,15 @@
+use super::super::{bash_launch, harness_name};
 use super::{ScopeProbe, in_unlimited_parent_at};
 use crate::workbench::tshark::{
     resource_scope::kernel::{
         control_text, ensure_parent_outside, open_cgroup, parent_cgroups, parse_populated,
         scope_removed,
     },
-    sandbox::Launch,
     secure_files::descriptor_source,
 };
 use rustix::fs::{self as rfs, Mode, OFlags};
 use std::{
     error::Error,
-    ffi::OsString,
     fs::{self, File},
     io::Write,
     path::{Path, PathBuf},
@@ -59,8 +58,34 @@ fn supervisor_fixture() -> TestResult {
         PathBuf::from(std::env::var_os(FIXTURE_DIR).ok_or("missing fixture directory")?);
     let marker = directory.join("producer-ready");
     let (launch, limit) = match mode.to_str() {
-        Some("parent-death") => (death_launch(&directory), Duration::from_secs(10)),
-        Some("runtime") => (runtime_launch(&marker), Duration::from_secs(2)),
+        Some("parent-death") => (
+            bash_launch(
+                concat!(
+                    "/usr/bin/bwrap --unshare-user --unshare-pid --die-with-parent --as-pid-1 ",
+                    "--new-session --uid 65534 --gid 65534 --ro-bind /usr /usr --ro-bind /bin /bin ",
+                    "--ro-bind-try /lib /lib --ro-bind-try /lib64 /lib64 ",
+                    "--proc /proc --dev /dev --bind \"$1\" /out -- /usr/bin/bash -c ",
+                    "'printf started > /out/producer-ready; sleep 2; ",
+                    "printf escaped > /out/escaped; exec sleep 8' & wait",
+                ),
+                "scope-supervisor-test",
+                &directory,
+            ),
+            Duration::from_secs(10),
+        ),
+        Some("runtime") => (
+            // Clear the immediate parent-death signal only in this fixture to test systemd's timer
+            bash_launch(
+                concat!(
+                    "exec /usr/bin/setpriv --pdeathsig clear /usr/bin/bash -c ",
+                    "\"trap '' TERM; printf started > \\\"\\$1\\\"; while :; do sleep 1; done\" ",
+                    "runtime-child \"$1\"",
+                ),
+                "scope-supervisor-test",
+                &marker,
+            ),
+            Duration::from_secs(2),
+        ),
         _ => return Err("invalid supervisor fixture mode".into()),
     };
     let mut probe = ScopeProbe::start_launch(launch, limit)?;
@@ -82,47 +107,8 @@ fn supervisor_fixture() -> TestResult {
     Ok(())
 }
 
-fn death_launch(directory: &Path) -> Launch {
-    let script = concat!(
-        "/usr/bin/bwrap --unshare-user --unshare-pid --die-with-parent --as-pid-1 ",
-        "--new-session --uid 65534 --gid 65534 --ro-bind /usr /usr --ro-bind /bin /bin ",
-        "--ro-bind-try /lib /lib --ro-bind-try /lib64 /lib64 ",
-        "--proc /proc --dev /dev --bind \"$1\" /out -- /usr/bin/bash -c ",
-        "'printf started > /out/producer-ready; sleep 2; ",
-        "printf escaped > /out/escaped; exec sleep 8' & wait",
-    );
-    test_launch(script, directory)
-}
-
-fn runtime_launch(marker: &Path) -> Launch {
-    // Clear the immediate parent-death signal only in this fixture to test systemd's timer
-    let script = concat!(
-        "exec /usr/bin/setpriv --pdeathsig clear /usr/bin/bash -c ",
-        "\"trap '' TERM; printf started > \\\"\\$1\\\"; while :; do sleep 1; done\" ",
-        "runtime-child \"$1\"",
-    );
-    test_launch(script, marker)
-}
-
-fn test_launch(script: &str, argument: &Path) -> Launch {
-    Launch {
-        executable: PathBuf::from("/usr/bin/bash"),
-        arguments: vec![
-            OsString::from("-c"),
-            OsString::from(script),
-            OsString::from("scope-supervisor-test"),
-            argument.as_os_str().to_owned(),
-        ],
-        environment: Vec::new(),
-        handles: Vec::new(),
-        scope: None,
-        output_bootstrap: false,
-        output_storage: None,
-    }
-}
-
 fn start_supervisor(mode: &str, directory: &Path) -> Result<SupervisedScope, Box<dyn Error>> {
-    let name = super::super::harness_name(module_path!(), "supervisor_fixture");
+    let name = harness_name(module_path!(), "supervisor_fixture");
     let supervisor = Command::new(std::env::current_exe()?)
         .args(["--exact", &name, "--nocapture"])
         .env(FIXTURE_MODE, mode)
@@ -166,30 +152,30 @@ fn start_supervisor(mode: &str, directory: &Path) -> Result<SupervisedScope, Box
     if fields.next().is_some() {
         return Err("invalid scope descriptor receipt".into());
     }
-    let directory = File::open(source)?;
-    let directory_stat = rfs::fstat(&directory)?;
-    if u64::try_from(rfs::fstatfs(&directory)?.f_type).ok() != Some(CGROUP2_MAGIC) {
+    let scope_dir = File::open(source)?;
+    let dir_stat = rfs::fstat(&scope_dir)?;
+    if u64::try_from(rfs::fstatfs(&scope_dir)?.f_type).ok() != Some(CGROUP2_MAGIC) {
         return Err("scope descriptor is not cgroup v2".into());
     }
     let groups = fs::read_to_string(format!("/proc/{outer}/cgroup"))?;
     let mounts = fs::read_to_string("/proc/self/mountinfo")?;
     let hierarchy = crate::recovery_job::system_memory::hierarchy(&groups, &mounts)?;
-    let child = open_cgroup(hierarchy.first().ok_or("missing child cgroup")?)?;
-    let child_stat = rfs::fstat(child)?;
-    if child_stat.st_dev != directory_stat.st_dev || child_stat.st_ino != directory_stat.st_ino {
+    let child_stat = rfs::fstat(open_cgroup(
+        hierarchy.first().ok_or("missing child cgroup")?,
+    )?)?;
+    if child_stat.st_dev != dir_stat.st_dev || child_stat.st_ino != dir_stat.st_ino {
         return Err("scope descriptor does not match the supervisor child".into());
     }
-    ensure_parent_outside(&parent_cgroups(&mounts)?, &directory_stat)?;
+    ensure_parent_outside(&parent_cgroups(&mounts)?, &dir_stat)?;
     let kill = File::from(rfs::openat(
-        &directory,
+        &scope_dir,
         "cgroup.kill",
         OFlags::WRONLY | OFlags::NOFOLLOW | OFlags::CLOEXEC,
         Mode::empty(),
     )?);
-    let supervisor = pending.0.take().ok_or("missing supervisor")?;
     Ok(SupervisedScope {
-        supervisor,
-        directory,
+        supervisor: pending.0.take().ok_or("missing supervisor")?,
+        directory: scope_dir,
         kill,
     })
 }
@@ -239,6 +225,5 @@ fn runtime_limit() -> TestResult {
         &scope.directory,
         "cgroup.events"
     )?)?);
-    wait_empty(&scope, Instant::now() + Duration::from_secs(4))?;
-    Ok(())
+    wait_empty(&scope, Instant::now() + Duration::from_secs(4))
 }

@@ -378,18 +378,12 @@ impl AnalyzedSources {
         source_count: usize,
         memory: &MemoryBudget,
     ) -> Result<Self, Box<dyn Error>> {
-        let bytes = source_count
-            .checked_mul(std::mem::size_of::<SourceRecord>())
-            .ok_or("source record memory overflows")?;
-        let mut source_records_memory =
-            memory.try_reserve(MemoryClass::Executor, u64::try_from(bytes)?)?;
+        let mut source_records_memory = memory.try_reserve(MemoryClass::Executor, 0)?;
         let mut source_records = Vec::new();
-        source_records
-            .try_reserve_exact(source_count)
-            .map_err(|_| io::Error::other("source report allocation failed"))?;
-        super::analysis_memory::charge(
+        super::analysis_memory::grow_vec_exact(
+            &mut source_records,
             &mut source_records_memory,
-            (source_records.capacity() - source_count) * std::mem::size_of::<SourceRecord>(),
+            source_count,
         )?;
         Ok(Self {
             case: Case::with_blob_limit_and_memory_budget(case_blob_limit, memory)?,
@@ -1003,6 +997,7 @@ pub(super) fn analyze_source_cached(
     };
 
     let key = analysis_cache_key(digest, options, recovery.profile)?;
+    let fallback = |kind, detail, error| check_cache_fallback(recovery, job, kind, detail, error);
     if !recovery.refresh {
         match cache.lookup(&key, CacheReadPolicy::AllowPartial) {
             Ok(Some(entry)) => {
@@ -1012,9 +1007,7 @@ pub(super) fn analyze_source_cached(
                         return Ok((report, report_memory));
                     }
                     Err(error) => {
-                        check_cache_fallback(
-                            recovery,
-                            job,
+                        fallback(
                             CacheFallbackKind::InvalidEntry,
                             "cached file analysis was rejected",
                             error,
@@ -1025,9 +1018,7 @@ pub(super) fn analyze_source_cached(
                 }
             }
             Ok(None) => {}
-            Err(error) => check_cache_fallback(
-                recovery,
-                job,
+            Err(error) => fallback(
                 CacheFallbackKind::LookupFailed,
                 "file analysis cache lookup failed",
                 error.into(),
@@ -1039,9 +1030,7 @@ pub(super) fn analyze_source_cached(
     let lease = match cache.lease(&key) {
         Ok(lease) => Some(lease),
         Err(error) => {
-            check_cache_fallback(
-                recovery,
-                job,
+            fallback(
                 CacheFallbackKind::LeaseUnavailable,
                 "file analysis cache write lease unavailable",
                 error.into(),
@@ -1055,9 +1044,7 @@ pub(super) fn analyze_source_cached(
     if let Some(lease) = lease
         && let Err(error) = store_cached_analysis(lease, &report, memory)
     {
-        check_cache_fallback(
-            recovery,
-            job,
+        fallback(
             CacheFallbackKind::CommitFailed,
             "file analysis cache commit failed",
             error,

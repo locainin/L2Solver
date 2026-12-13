@@ -1,46 +1,12 @@
-use super::super::RecoveryExecutionError;
+use super::super::case_input::{self, SourceError, json_usize};
 use super::super::tcp_ancestry::{TcpAncestry, TcpAncestryError, TcpAncestryIndex};
+use super::super::{RecoveryExecutionError, RecoveryStage};
 use l2_workbench::{
     evidence::{Case, CaseIdentity, Edge, EvidenceStatus, Node},
     protocol::{ByteRange as StreamRange, Direction, MessageContext, ProtocolLimits},
 };
 use serde_json::Value;
 use std::collections::{BTreeMap, HashMap};
-
-#[derive(Clone, Copy, Debug)]
-enum InputOmissionKind {
-    MissingSource,
-    MixedSource,
-    MissingBlob,
-    InvalidRun,
-    EmptyRun,
-    MissingContext,
-    AmbiguousContext,
-    InvalidContext,
-    GenerationAmbiguous,
-    RunTooLarge,
-    TooManySamples,
-    TotalBytes,
-}
-
-impl InputOmissionKind {
-    const fn name(self) -> &'static str {
-        match self {
-            Self::MissingSource => "missing_source",
-            Self::MixedSource => "mixed_source",
-            Self::MissingBlob => "missing_blob",
-            Self::InvalidRun => "invalid_run",
-            Self::EmptyRun => "empty_run",
-            Self::MissingContext => "missing_context",
-            Self::AmbiguousContext => "ambiguous_context",
-            Self::InvalidContext => "invalid_context",
-            Self::GenerationAmbiguous => "generation_ambiguous",
-            Self::RunTooLarge => "run_too_large",
-            Self::TooManySamples => "too_many_samples",
-            Self::TotalBytes => "total_bytes",
-        }
-    }
-}
 
 #[derive(Clone, Default, serde::Serialize, serde::Deserialize)]
 pub(super) struct FramingInputOmissions {
@@ -50,15 +16,11 @@ pub(super) struct FramingInputOmissions {
 }
 
 impl FramingInputOmissions {
-    fn record(
-        &mut self,
-        kind: InputOmissionKind,
-        node_id: u64,
-    ) -> Result<(), RecoveryExecutionError> {
+    fn record(&mut self, reason: &'static str, node_id: u64) -> Result<(), RecoveryExecutionError> {
         if self.example.is_none() {
-            self.example = Some((node_id, kind.name().into()));
+            self.example = Some((node_id, reason.into()));
         }
-        let count = self.counts.entry(kind.name().into()).or_default();
+        let count = self.counts.entry(reason.into()).or_default();
         *count = count.checked_add(1).ok_or_else(graph_work_overflow)?;
         self.total = self.total.checked_add(1).ok_or_else(graph_work_overflow)?;
         Ok(())
@@ -169,12 +131,12 @@ impl FramingDiscoveryPlan {
         &self,
         source_id: &str,
     ) -> usize {
-        for (source, omission) in &self.omissions {
-            if source.as_deref() == Some(source_id) {
-                return omission.total;
-            }
-        }
-        0
+        self.omissions
+            .iter()
+            .find_map(|(source, omission)| {
+                (source.as_deref() == Some(source_id)).then_some(omission.total)
+            })
+            .unwrap_or(0)
     }
 }
 
@@ -196,11 +158,8 @@ fn appended_edge_changes_framing_inputs(
     edge: &Edge,
     node_high_water_mark: usize,
 ) -> bool {
+    let parent = case.node(edge.from);
     let nodes = case.nodes();
-    let parent = nodes
-        .binary_search_by_key(&edge.from, |node| node.id)
-        .ok()
-        .and_then(|index| nodes.get(index));
     let child = nodes
         .binary_search_by_key(&edge.to, |node| node.id)
         .ok()
@@ -244,13 +203,13 @@ impl FramingDiscoveryPlan {
     fn record_omission(
         &mut self,
         source_id: Option<&str>,
-        kind: InputOmissionKind,
+        reason: &'static str,
         node_id: u64,
     ) -> Result<(), RecoveryExecutionError> {
         self.omissions
             .entry(source_id.map(str::to_owned))
             .or_default()
-            .record(kind, node_id)
+            .record(reason, node_id)
     }
 }
 
@@ -268,12 +227,7 @@ pub(in crate::workbench::recovery_executor) fn collect_plan(
         .iter()
         .map(|blob| (blob.id.as_str(), blob))
         .collect::<HashMap<_, _>>();
-    let ancestry = TcpAncestryIndex::index_case(case, &node_by_id).map_err(|source| {
-        RecoveryExecutionError::Operational {
-            stage: l2_workbench::recovery::RecoveryStage::FramingDiscovery,
-            source: Box::new(source),
-        }
-    })?;
+    let ancestry = TcpAncestryIndex::index_case(case, &node_by_id).map_err(framing_op)?;
     let (graph_work, native_http_evidence) = case_graph_work(case, &node_by_id)?;
     let mut plan = FramingDiscoveryPlan {
         graph_work,
@@ -313,10 +267,7 @@ fn index_native_http_message_ranges(
     })?;
     plan.native_http_coverage_by_run
         .try_reserve(run_count)
-        .map_err(|source| RecoveryExecutionError::Operational {
-            stage: l2_workbench::recovery::RecoveryStage::FramingDiscovery,
-            source: Box::new(source),
-        })?;
+        .map_err(framing_op)?;
     for input in plan.cohorts.values().flatten() {
         let blob = blobs
             .get(input.blob_id.as_str())
@@ -430,8 +381,8 @@ fn parse_budget_omission_ranges(value: &Value, input_length: usize) -> Option<Ve
 }
 
 fn parse_application_range(value: &Value, input_length: usize) -> Option<StreamRange> {
-    let start = usize::try_from(value.get("offset")?.as_u64()?).ok()?;
-    let length = usize::try_from(value.get("length")?.as_u64()?).ok()?;
+    let start = json_usize(value, "offset")?;
+    let length = json_usize(value, "length")?;
     let end = start.checked_add(length)?;
     (length > 0 && end <= input_length).then_some(StreamRange { start, end })
 }
@@ -465,7 +416,7 @@ pub(in crate::workbench::recovery_executor) fn range_covered_by_native_messages(
     false
 }
 
-type RunMetadataError = (Option<String>, InputOmissionKind);
+type RunMetadataError = (Option<String>, &'static str);
 
 fn run_metadata(
     node: &Node,
@@ -474,36 +425,21 @@ fn run_metadata(
 ) -> Result<(String, String, usize, usize), RunMetadataError> {
     let source_id = exact_source(node).map_err(|reason| (None, reason))?;
     let reject = |reason| (Some(source_id.clone()), reason);
-    let blob_id = node
-        .blob
-        .as_deref()
-        .ok_or_else(|| reject(InputOmissionKind::MissingBlob))?;
-    let blob = blobs
-        .get(blob_id)
-        .ok_or_else(|| reject(InputOmissionKind::MissingBlob))?;
-    let stream_offset = node
-        .details
-        .get("offset")
-        .and_then(Value::as_u64)
-        .and_then(|offset| usize::try_from(offset).ok())
-        .ok_or_else(|| reject(InputOmissionKind::InvalidRun))?;
-    let byte_length = node
-        .details
-        .get("length")
-        .and_then(Value::as_u64)
-        .and_then(|length| usize::try_from(length).ok())
-        .ok_or_else(|| reject(InputOmissionKind::InvalidRun))?;
+    let blob_id = node.blob.as_deref().ok_or_else(|| reject("missing_blob"))?;
+    let blob = blobs.get(blob_id).ok_or_else(|| reject("missing_blob"))?;
+    let stream_offset = json_usize(&node.details, "offset").ok_or_else(|| reject("invalid_run"))?;
+    let byte_length = json_usize(&node.details, "length").ok_or_else(|| reject("invalid_run"))?;
     if byte_length != blob.bytes.len() {
-        return Err(reject(InputOmissionKind::InvalidRun));
+        return Err(reject("invalid_run"));
     }
     if blob.bytes.is_empty() {
-        return Err(reject(InputOmissionKind::EmptyRun));
+        return Err(reject("empty_run"));
     }
     if blob.bytes.len() > limits.max_run_bytes {
-        return Err(reject(InputOmissionKind::RunTooLarge));
+        return Err(reject("run_too_large"));
     }
     if node.details.get("generation_ambiguous") != Some(&Value::Bool(false)) {
-        return Err(reject(InputOmissionKind::GenerationAmbiguous));
+        return Err(reject("generation_ambiguous"));
     }
     Ok((source_id, blob_id.to_owned(), stream_offset, byte_length))
 }
@@ -561,19 +497,14 @@ fn sort_and_cap_cohorts(
         let mut retained = 0_usize;
         let mut total_bytes = 0_usize;
         let mut kept = Vec::new();
-        kept.try_reserve_exact(inputs.len()).map_err(|error| {
-            RecoveryExecutionError::Operational {
-                stage: l2_workbench::recovery::RecoveryStage::FramingDiscovery,
-                source: Box::new(error),
-            }
-        })?;
+        kept.try_reserve_exact(inputs.len()).map_err(framing_op)?;
         for input in inputs.drain(..) {
             let next_count = retained.checked_add(1);
             let next_total = total_bytes.checked_add(input.byte_length);
             let reason = if retained >= limits.max_samples || next_count.is_none() {
-                Some(InputOmissionKind::TooManySamples)
+                Some("too_many_samples")
             } else if next_total.is_none_or(|total| total > limits.max_total_bytes) {
-                Some(InputOmissionKind::TotalBytes)
+                Some("total_bytes")
             } else {
                 None
             };
@@ -593,19 +524,20 @@ fn sort_and_cap_cohorts(
     Ok(())
 }
 
-fn exact_source(node: &Node) -> Result<String, InputOmissionKind> {
-    let Some(first) = node.ranges.first() else {
-        return Err(InputOmissionKind::MissingSource);
-    };
-    if node
-        .ranges
-        .iter()
-        .skip(1)
-        .any(|range| range.source != first.source)
-    {
-        return Err(InputOmissionKind::MixedSource);
+fn exact_source(node: &Node) -> Result<String, &'static str> {
+    case_input::exact_source(node)
+        .map(str::to_owned)
+        .map_err(|error| match error {
+            SourceError::Missing => "missing_source",
+            SourceError::Mixed => "mixed_source",
+        })
+}
+
+fn framing_op(source: impl std::error::Error + 'static) -> RecoveryExecutionError {
+    RecoveryExecutionError::Operational {
+        stage: RecoveryStage::FramingDiscovery,
+        source: Box::new(source),
     }
-    Ok(first.source.clone())
 }
 
 fn case_graph_work(
@@ -613,12 +545,7 @@ fn case_graph_work(
     nodes: &HashMap<u64, &Node>,
 ) -> Result<(usize, NativeHttpEvidenceIndex), RecoveryExecutionError> {
     let node_work = case.nodes().iter().try_fold(0_usize, |total, node| {
-        let details = serde_json::to_vec(&node.details).map_err(|error| {
-            RecoveryExecutionError::Operational {
-                stage: l2_workbench::recovery::RecoveryStage::FramingDiscovery,
-                source: Box::new(error),
-            }
-        })?;
+        let details = serde_json::to_vec(&node.details).map_err(framing_op)?;
         let range_work = node.ranges.iter().try_fold(0_usize, |subtotal, range| {
             subtotal
                 .checked_add(range.source.len())
@@ -667,12 +594,7 @@ fn case_graph_work(
             continue;
         }
         let targets = target.entry(edge.from).or_default();
-        targets
-            .try_reserve(1)
-            .map_err(|source| RecoveryExecutionError::Operational {
-                stage: l2_workbench::recovery::RecoveryStage::FramingDiscovery,
-                source: Box::new(source),
-            })?;
+        targets.try_reserve(1).map_err(framing_op)?;
         targets.push(edge.to);
     }
     let blob_work = case.blobs().iter().try_fold(0_usize, |total, blob| {
@@ -689,8 +611,8 @@ fn case_graph_work(
 }
 
 fn graph_work_overflow() -> RecoveryExecutionError {
-    RecoveryExecutionError::InvalidPolicy(
-        "framing discovery Case graph work exceeds this platform's address space".to_owned(),
+    case_input::invalid_policy(
+        "framing discovery Case graph work exceeds this platform's address space",
     )
 }
 
@@ -706,67 +628,30 @@ fn resolve_context(
     nodes: &HashMap<u64, &Node>,
     ancestry_index: &TcpAncestryIndex,
     source_id: &str,
-) -> Result<ResolvedFramingContext, InputOmissionKind> {
+) -> Result<ResolvedFramingContext, &'static str> {
     let ancestry = ancestry_index
         .resolve_run(run.id)
         .map_err(|error| match error {
-            TcpAncestryError::Missing => InputOmissionKind::MissingContext,
-            TcpAncestryError::Ambiguous => InputOmissionKind::AmbiguousContext,
-            TcpAncestryError::Invalid => InputOmissionKind::InvalidContext,
+            TcpAncestryError::Missing => "missing_context",
+            TcpAncestryError::Ambiguous => "ambiguous_context",
+            TcpAncestryError::Invalid => "invalid_context",
         })?;
     let direction = nodes
         .get(&ancestry.direction_node_id)
-        .ok_or(InputOmissionKind::InvalidContext)?;
+        .ok_or("invalid_context")?;
     let episode = nodes
         .get(&ancestry.episode_node_id)
-        .ok_or(InputOmissionKind::InvalidContext)?;
-    let endpoints = episode
-        .details
-        .get("endpoints")
-        .and_then(Value::as_array)
-        .ok_or(InputOmissionKind::InvalidContext)?;
-    let [first_endpoint, second_endpoint] = endpoints.as_slice() else {
-        return Err(InputOmissionKind::InvalidContext);
-    };
-    let source = direction
-        .details
-        .get("source")
-        .ok_or(InputOmissionKind::InvalidContext)?;
-    let destination = direction
-        .details
-        .get("destination")
-        .ok_or(InputOmissionKind::InvalidContext)?;
-    let direction = if source == first_endpoint && destination == second_endpoint {
-        Direction::FirstToSecond
-    } else if source == second_endpoint && destination == first_endpoint {
-        Direction::SecondToFirst
-    } else {
-        return Err(InputOmissionKind::InvalidContext);
-    };
+        .ok_or("invalid_context")?;
     // TCP byte runs each contain one observed, contiguous span
     // Gaps elsewhere in the direction do not invalidate that input
-    if episode.details.get("generation_ambiguous") != Some(&Value::Bool(false))
-        || direction_sequence_is_ambiguous(ancestry.direction_node_id, nodes)
-    {
-        return Err(InputOmissionKind::InvalidContext);
+    let resolved = case_input::resolve_tcp_episode(episode, direction).ok_or("invalid_context")?;
+    if resolved.first_packet == 0 {
+        return Err("invalid_context");
     }
-    let first_packet = episode
-        .details
-        .get("first_packet")
-        .and_then(Value::as_u64)
-        .ok_or(InputOmissionKind::InvalidContext)?;
-    if first_packet == 0 {
-        return Err(InputOmissionKind::InvalidContext);
-    }
-    let scope = episode
-        .details
-        .get("scope")
-        .ok_or(InputOmissionKind::InvalidContext)?;
-    let scope = serde_json::to_string(scope).map_err(|_| InputOmissionKind::InvalidContext)?;
-    let endpoint_pair =
-        serde_json::to_string(endpoints).map_err(|_| InputOmissionKind::InvalidContext)?;
+    let scope = serde_json::to_string(resolved.scope).map_err(|_| "invalid_context")?;
+    let endpoint_pair = serde_json::to_string(resolved.endpoints).map_err(|_| "invalid_context")?;
     if scope == "null" || scope.is_empty() || endpoint_pair == "null" {
-        return Err(InputOmissionKind::InvalidContext);
+        return Err("invalid_context");
     }
     Ok(ResolvedFramingContext {
         message: MessageContext {
@@ -774,17 +659,11 @@ fn resolve_context(
             scope,
             // Node identity separates distinct episodes that reuse a packet label
             session: ancestry.episode_node_id,
-            direction,
+            direction: resolved.direction,
         },
         endpoint_pair,
-        first_packet,
+        first_packet: resolved.first_packet,
         ancestry,
-    })
-}
-
-fn direction_sequence_is_ambiguous(direction_id: u64, nodes: &HashMap<u64, &Node>) -> bool {
-    nodes.get(&direction_id).is_none_or(|direction| {
-        direction.details.get("sequence_ambiguous") != Some(&Value::Bool(false))
     })
 }
 

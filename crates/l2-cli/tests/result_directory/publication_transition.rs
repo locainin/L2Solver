@@ -1,12 +1,11 @@
-use super::{Fixture, TestResult};
-use crate::{publish, result_directory::ResultKind};
+use super::{Fixture, TestResult, read_manifest};
+use crate::publish;
 use l2_workbench::job::{
     Counter, Job, MemoryBudget, MemoryClass, MemoryError, RecoveryCandidateSample,
     RecoveryFunnelAdmission, RecoveryFunnelAttribution, RecoveryFunnelEvent,
     RecoveryFunnelIdentity, RecoveryFunnelInput, RecoveryFunnelRegistration,
     RecoveryPublicationSample, RecoveryPublicationSourceBasis, RecoveryTransition,
     RecoveryTransitionOutcome, RecoveryTransitionSample, RecoveryTransitionStage,
-    cache::SourceIdentity,
 };
 use serde_json::Value;
 use std::{fs, io};
@@ -17,9 +16,7 @@ fn sample(job: &Job, outcome: RecoveryTransitionOutcome) -> TestResult<RecoveryP
         .recovery_transitions
         .records()
         .iter()
-        .find(|record| {
-            record.stage() == RecoveryTransitionStage::Publication && record.outcome() == outcome
-        })
+        .find(|r| r.stage() == RecoveryTransitionStage::Publication && r.outcome() == outcome)
         .ok_or("publication transition is missing")?;
     match record.sample() {
         Some(RecoveryTransitionSample::Publication(sample)) => Ok(*sample),
@@ -28,14 +25,11 @@ fn sample(job: &Job, outcome: RecoveryTransitionOutcome) -> TestResult<RecoveryP
 }
 
 fn expected_source(fixture: &Fixture) -> TestResult<[u8; 32]> {
-    match &fixture.identity.source {
-        SourceIdentity::Sha256(digest) => l2_workbench::parse_sha256_digest(digest)
-            .ok_or_else(|| "invalid fixture source digest".into()),
-        _ => Err("fixture requires a full source digest".into()),
-    }
+    l2_workbench::parse_sha256_digest(fixture.sha256_source()?)
+        .ok_or_else(|| "invalid fixture source digest".into())
 }
 
-fn funnel_candidate(input_node_id: u64) -> RecoveryCandidateSample {
+const fn funnel_candidate(input_node_id: u64) -> RecoveryCandidateSample {
     RecoveryCandidateSample {
         candidate_index: 0,
         input_node_id,
@@ -48,15 +42,22 @@ fn funnel_candidate(input_node_id: u64) -> RecoveryCandidateSample {
     }
 }
 
+fn publish_artifact(fixture: &Fixture, job: &Job, bytes: &[u8]) -> TestResult {
+    fixture
+        .inspect()?
+        .publish(&fixture.identity, job, |staging| {
+            fixture.write_output(staging, "complete", bytes)
+        })
+        .map(|((), _)| ())
+}
+
 #[test]
 fn successful_atomic_publication_binds_the_exact_artifact_and_source() -> TestResult {
     let fixture = Fixture::new()?;
-    let destination = super::inspect(&fixture.output, ResultKind::Extract)?;
     let job = Job::new("published result");
     let bytes = b"publication transition artifact";
-    destination.publish(&fixture.identity, &job, |staging| {
-        fixture.write_output(staging, "complete", bytes)
-    })?;
+    publish_artifact(&fixture, &job, bytes)?;
+
     let sample = sample(&job, RecoveryTransitionOutcome::Published)?;
     assert_eq!(sample.source_set_sha256, Some(expected_source(&fixture)?));
     assert_eq!(
@@ -76,49 +77,43 @@ fn successful_atomic_publication_binds_the_exact_artifact_and_source() -> TestRe
 }
 
 #[test]
-fn small_receipt_publishes_with_a_bounded_memory_budget() -> TestResult {
-    let fixture = Fixture::new()?;
-    let destination = super::inspect(&fixture.output, ResultKind::Extract)?;
+fn receipt_publication_obeys_and_reports_memory_budget() -> TestResult {
+    let ok_fixture = Fixture::new()?;
     let memory = MemoryBudget::new(3 * 1024 * 1024);
-    let job = Job::with_memory_budget("small publication receipt", &memory);
     let bytes = b"small receipt artifact";
-    destination.publish(&fixture.identity, &job, |staging| {
-        fixture.write_output(staging, "complete", bytes)
-    })?;
-    assert_eq!(fs::read(fixture.output.join("artifact.bin"))?, bytes);
-    super::inspect(&fixture.output, ResultKind::Extract)?;
+    publish_artifact(
+        &ok_fixture,
+        &Job::with_memory_budget("small receipt", &memory),
+        bytes,
+    )?;
+    assert_eq!(fs::read(ok_fixture.output.join("artifact.bin"))?, bytes);
+    ok_fixture.inspect()?;
     assert_eq!(memory.snapshot()?.used_bytes, 0);
-    Ok(())
-}
 
-#[test]
-fn receipt_validation_reports_a_typed_memory_limit_without_publishing() -> TestResult {
-    let fixture = Fixture::new()?;
-    let destination = super::inspect(&fixture.output, ResultKind::Extract)?;
+    let full_fixture = Fixture::new()?;
     let limit = 3 * 1024 * 1024;
-    let memory = MemoryBudget::new(limit);
-    let occupied = memory.try_reserve(MemoryClass::Base, limit)?;
-    let job = Job::with_memory_budget("receipt under pressure", &memory);
-    let error = destination
-        .publish(&fixture.identity, &job, |staging| {
-            fixture.write_output(staging, "complete", b"unpublished artifact")
-        })
-        .err()
-        .ok_or("publication should report the exhausted budget")?;
+    let tight = MemoryBudget::new(limit);
+    let occupied = tight.try_reserve(MemoryClass::Base, limit)?;
+    let error = publish_artifact(
+        &full_fixture,
+        &Job::with_memory_budget("receipt under pressure", &tight),
+        b"unpublished artifact",
+    )
+    .err()
+    .ok_or("publication should report the exhausted budget")?;
     assert!(matches!(
         crate::memory_error::find(error.as_ref()),
         Some(MemoryError::Limit { .. })
     ));
-    assert!(!fixture.output.exists());
+    assert!(!full_fixture.output.exists());
     drop(occupied);
-    assert_eq!(memory.snapshot()?.used_bytes, 0);
+    assert_eq!(tight.snapshot()?.used_bytes, 0);
     Ok(())
 }
 
 #[test]
 fn publication_retains_funnel_counts_when_candidate_details_exceed_receipt_limits() -> TestResult {
     let fixture = Fixture::new()?;
-    let destination = super::inspect(&fixture.output, ResultKind::Extract)?;
     let job = Job::new("bounded publication receipt");
     let worker = job.work_scope(&format!("{:064x}", 3))?;
     let input = RecoveryFunnelInput {
@@ -151,13 +146,11 @@ fn publication_retains_funnel_counts_when_candidate_details_exceed_receipt_limit
     }
     worker.increment(Counter::CandidatesExamined, 140)?;
     let bytes = b"bounded receipt artifact";
-    destination.publish(&fixture.identity, &job, |staging| {
-        fixture.write_output(staging, "complete", bytes)
-    })?;
+    publish_artifact(&fixture, &job, bytes)?;
 
     assert_eq!(fs::read(fixture.output.join("artifact.bin"))?, bytes);
-    super::inspect(&fixture.output, ResultKind::Extract)?;
-    let manifest: Value = serde_json::from_slice(&fs::read(fixture.output.join("manifest.json"))?)?;
+    fixture.inspect()?;
+    let manifest = read_manifest(&fixture.output)?;
     assert_eq!(
         manifest.pointer("/l2solver_result/job/counters/candidates_examined"),
         Some(&Value::from(140))
@@ -165,10 +158,9 @@ fn publication_retains_funnel_counts_when_candidate_details_exceed_receipt_limit
     let schema = manifest
         .pointer("/l2solver_result/job/recovery_transitions/cohorts/0/stages")
         .and_then(Value::as_array)
-        .and_then(|stages| {
-            stages
-                .iter()
-                .find(|stage| stage.get("stage").and_then(Value::as_str) == Some("schema"))
+        .and_then(|s| {
+            s.iter()
+                .find(|st| st.get("stage").and_then(Value::as_str) == Some("schema"))
         })
         .ok_or("schema stage is missing from the publication receipt")?;
     assert_eq!(schema.get("observed_candidates"), Some(&Value::from(140)));
@@ -189,18 +181,19 @@ fn publication_retains_funnel_counts_when_candidate_details_exceed_receipt_limit
 #[test]
 fn publication_reports_omitted_cohorts_when_the_compact_receipt_is_still_too_large() -> TestResult {
     let fixture = Fixture::new()?;
-    let destination = super::inspect(&fixture.output, ResultKind::Extract)?;
     let job = Job::new("large bounded publication receipt");
     let worker = job.work_scope(&format!("{:064x}", 4))?;
     for index in 0..64_u8 {
-        let inputs = (0..128_u64)
-            .map(|offset| RecoveryFunnelInput {
-                node_id: u64::from(index) * 128 + offset + 1,
-                session_node_id: u64::from(index) * 128 + offset + 1,
+        let inputs: Vec<_> = (0..128_u64)
+            .map(|off| {
+                let id = u64::from(index) * 128 + off + 1;
+                RecoveryFunnelInput {
+                    node_id: id,
+                    session_node_id: id,
+                }
             })
-            .collect::<Vec<_>>();
-        let first = inputs.first().ok_or("cohort input is missing")?;
-        let candidate = funnel_candidate(first.node_id);
+            .collect();
+        let candidate = funnel_candidate(inputs.first().ok_or("cohort input missing")?.node_id);
         worker.register_recovery_cohort(RecoveryFunnelRegistration {
             identity: RecoveryFunnelIdentity {
                 source_sha256: [4; 32],
@@ -218,13 +211,11 @@ fn publication_reports_omitted_cohorts_when_the_compact_receipt_is_still_too_lar
         sample: None,
     })?;
     let bytes = b"large bounded receipt artifact";
-    destination.publish(&fixture.identity, &job, |staging| {
-        fixture.write_output(staging, "complete", bytes)
-    })?;
+    publish_artifact(&fixture, &job, bytes)?;
 
     assert_eq!(fs::read(fixture.output.join("artifact.bin"))?, bytes);
-    super::inspect(&fixture.output, ResultKind::Extract)?;
-    let manifest: Value = serde_json::from_slice(&fs::read(fixture.output.join("manifest.json"))?)?;
+    fixture.inspect()?;
+    let manifest = read_manifest(&fixture.output)?;
     assert_eq!(
         manifest.pointer("/l2solver_result/job/counters/cohorts"),
         Some(&Value::from(64))
@@ -233,95 +224,84 @@ fn publication_reports_omitted_cohorts_when_the_compact_receipt_is_still_too_lar
         manifest
             .pointer("/l2solver_result/job/recovery_transitions/records")
             .and_then(Value::as_array)
-            .is_some_and(|records| records.iter().any(|record| {
-                record.get("stage").and_then(Value::as_str) == Some("schema")
-                    && record.get("outcome").and_then(Value::as_str) == Some("hypothesis")
+            .is_some_and(|records| records.iter().any(|r| {
+                r.get("stage").and_then(Value::as_str) == Some("schema")
+                    && r.get("outcome").and_then(Value::as_str) == Some("hypothesis")
             }))
     );
-    assert_eq!(
-        manifest.pointer(
-            "/l2solver_result/job/recovery_transitions/funnel_omission_reasons/receipt_size"
-        ),
-        Some(&Value::from(64))
-    );
-    assert_eq!(
-        manifest.pointer(
-            "/l2solver_result/job/recovery_transitions/funnel_omission_reasons/checkpoint_size"
-        ),
-        Some(&Value::from(0))
-    );
-    assert_eq!(
-        manifest.pointer(
-            "/l2solver_result/job/recovery_transitions/funnel_omission_reasons/memory_admission"
-        ),
-        Some(&Value::from(0))
-    );
+    for (reason, expected) in [
+        ("receipt_size", 64),
+        ("checkpoint_size", 0),
+        ("memory_admission", 0),
+    ] {
+        assert_eq!(
+            manifest.pointer(&format!(
+                "/l2solver_result/job/recovery_transitions/funnel_omission_reasons/{reason}"
+            )),
+            Some(&Value::from(expected))
+        );
+    }
     Ok(())
 }
 
 #[test]
-fn failed_writer_reports_unpublished_without_claiming_an_artifact() -> TestResult {
+fn failed_and_uncertain_publications_record_typed_transitions() -> TestResult {
     let fixture = Fixture::new()?;
-    let destination = super::inspect(&fixture.output, ResultKind::Extract)?;
     let job = Job::new("failed result");
-    let result = destination.publish(&fixture.identity, &job, |_staging| {
+    let res = fixture.inspect()?.publish(&fixture.identity, &job, |_| {
         Err::<(), _>(io::Error::other("synthetic writer failure").into())
     });
-    assert!(result.is_err());
+    assert!(res.is_err());
     assert!(!fixture.output.exists());
-    let sample = sample(&job, RecoveryTransitionOutcome::PublicationFailed)?;
-    assert_eq!(sample.source_set_sha256, Some(expected_source(&fixture)?));
+    let failed = sample(&job, RecoveryTransitionOutcome::PublicationFailed)?;
+    assert_eq!(failed.source_set_sha256, Some(expected_source(&fixture)?));
     assert_eq!(
-        sample.source_basis,
+        failed.source_basis,
         RecoveryPublicationSourceBasis::RequestedIdentity
     );
-    assert_eq!(sample.artifact, None);
-    assert_eq!(sample.artifact_count, None);
-    Ok(())
-}
+    assert_eq!(failed.artifact, None);
+    assert_eq!(failed.artifact_count, None);
 
-#[cfg(target_os = "linux")]
-#[test]
-fn committed_directory_with_failed_parent_sync_is_reported_as_durability_uncertain() -> TestResult {
-    let fixture = Fixture::new()?;
-    let destination = super::inspect(&fixture.output, ResultKind::Extract)?;
-    let job = Job::new("uncertain durability");
-    publish::test_hooks::TEST_FAULT
-        .with(|slot| slot.set(Some(publish::test_hooks::TestFault::DirectorySync)));
-    let bytes = b"committed before sync failure";
-    let result = destination.publish(&fixture.identity, &job, |staging| {
-        fixture.write_output(staging, "complete", bytes)
-    });
-    assert!(result.is_err());
-    assert_eq!(fs::read(fixture.output.join("artifact.bin"))?, bytes);
-    let sample = sample(
-        &job,
-        RecoveryTransitionOutcome::PublishedDurabilityUncertain,
-    )?;
-    assert_eq!(sample.source_set_sha256, Some(expected_source(&fixture)?));
-    assert_eq!(
-        sample.artifact.map(|artifact| artifact.sha256),
-        l2_workbench::parse_sha256_digest(&l2_workbench::sha256(bytes))
-    );
-    Ok(())
-}
+    #[cfg(target_os = "linux")]
+    {
+        let sync_fixture = Fixture::new()?;
+        let sync_job = Job::new("uncertain durability");
+        publish::test_hooks::TEST_FAULT
+            .with(|slot| slot.set(Some(publish::test_hooks::TestFault::DirectorySync)));
+        let bytes = b"committed before sync failure";
+        assert!(publish_artifact(&sync_fixture, &sync_job, bytes).is_err());
+        assert_eq!(fs::read(sync_fixture.output.join("artifact.bin"))?, bytes);
+        let sync = sample(
+            &sync_job,
+            RecoveryTransitionOutcome::PublishedDurabilityUncertain,
+        )?;
+        assert_eq!(
+            sync.source_set_sha256,
+            Some(expected_source(&sync_fixture)?)
+        );
+        assert_eq!(
+            sync.artifact.map(|a| a.sha256),
+            l2_workbench::parse_sha256_digest(&l2_workbench::sha256(bytes))
+        );
+    }
 
-#[test]
-fn uncertain_replacement_is_typed_without_retaining_its_private_path() -> TestResult {
-    let job = Job::new("uncertain replacement");
+    let replace_job = Job::new("uncertain replacement");
     let result: Result<(), publish::DirectoryPublishError> = Err(
         publish::DirectoryPublishError::PublishedReplacementUncertain {
             source: io::Error::other("synthetic replacement uncertainty"),
             retained_path: std::path::PathBuf::from("private-recovery-name"),
         },
     );
-    let observation = crate::publication_transition::initial_sample(None);
-    crate::publication_transition::record_result(&job, &result, observation);
+    crate::publication_transition::record_result(
+        &replace_job,
+        &result,
+        crate::publication_transition::initial_sample(None),
+    );
     let recorded = sample(
-        &job,
+        &replace_job,
         RecoveryTransitionOutcome::PublishedReplacementUncertain,
     )?;
     assert_eq!(recorded.source_set_sha256, None);
-    assert!(!serde_json::to_string(&job.snapshot()?)?.contains("private-recovery-name"));
+    assert!(!serde_json::to_string(&replace_job.snapshot()?)?.contains("private-recovery-name"));
     Ok(())
 }

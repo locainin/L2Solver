@@ -1,13 +1,16 @@
+use super::test_support::{
+    MIB, TestResult, active_generation, assert_same_outcome_summary, checkpoint_limits,
+    discovery_plan, execute_profile, open_cache_with_budget, stage_key,
+};
 use super::*;
 use crate::arguments::RecoveryOptions;
 use crate::workbench::recovery_executor::{
-    JobProgress, RecoveryExecutionError, RecoveryExecutionOutcome, RecoveryPlan,
-    recover_case_with_job,
+    RecoveryExecutionError, RecoveryExecutionOutcome, recover_case_with_job,
     resume::{RecoveryResume, TestCheckpointPart},
 };
 use l2_workbench::job::{
-    Counter, Job, JobError, MemoryBudget, MemoryWorkingSet,
-    cache::{Cache, SourceIdentity, StageKey},
+    CacheFallbackKind, Counter, Job, JobError, MemoryBudget, MemoryError, MemoryWorkingSet,
+    cache::{Cache, ExecutionGeneration, StageKey},
 };
 use serde_json::{Value, json};
 use std::{
@@ -22,12 +25,11 @@ use std::{
 const CHILD_ROOT: &str = "L2_TEST_RELATIONAL_RESUME_CRASH_ROOT";
 const CHILD_INTERRUPT: &str = "L2_TEST_RELATIONAL_RESUME_INTERRUPT";
 const CHILD_TEST: &str = "workbench::recovery_executor::checkpoint_tests::relational_interrupt::relational_checkpoint_crash_child";
-const AGGREGATE_MEMORY: u64 = 512 * 1024 * 1024;
-const WORKER_MEMORY: u64 = 128 * 1024 * 1024;
-const WORK_POLICY_MEMORY: u64 = 64 * 1024 * 1024;
+const AGGREGATE_MEMORY: u64 = 512 * MIB;
+const WORKER_MEMORY: u64 = 128 * MIB;
+const WORK_POLICY_MEMORY: u64 = 64 * MIB;
 
 struct OwnedChild(Child);
-
 impl Drop for OwnedChild {
     fn drop(&mut self) {
         if self.0.try_wait().ok().flatten().is_none() {
@@ -37,94 +39,234 @@ impl Drop for OwnedChild {
     }
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Interruption {
+    Kill,
+    Interrupt,
+}
+
 fn options() -> RecoveryOptions {
     RecoveryOptions {
         memory_limit: AGGREGATE_MEMORY,
-        cache_max_bytes: 128 * 1024 * 1024,
+        cache_max_bytes: 128 * MIB,
         strict_cache: true,
         ..RecoveryOptions::default()
     }
+}
+
+fn relational_stage_key() -> TestResult<StageKey> {
+    stage_key("relational_cursor_crash", "c", &json!({"profile":"normal"}))
 }
 
 fn recover_bounded(
     case: &mut Case,
     profile: RecoveryProfile,
     job: Option<&Job>,
-    memory: Option<&MemoryBudget>,
+    mem: Option<&MemoryBudget>,
     resume: Option<&mut RecoveryResume<'_>>,
 ) -> Result<RecoveryExecutionOutcome, RecoveryExecutionError> {
-    let policy = super::super::policy::policy_for_profile(case, profile, WORK_POLICY_MEMORY)?;
-    let plan = RecoveryPlan {
-        discover_transforms: true,
-        discover_framing: true,
-        discover_records: true,
-        ..RecoveryPlan::default()
-    };
-    let progress = job.cloned().map(JobProgress::new);
-    super::super::execute_internal(
+    execute_profile(
         case,
-        &plan,
-        &policy,
-        false,
-        progress.as_ref(),
-        memory,
+        &discovery_plan(),
+        profile,
+        WORK_POLICY_MEMORY,
+        job,
+        mem,
         resume,
     )
 }
 
-fn stage_key() -> Result<StageKey, Box<dyn Error>> {
-    Ok(StageKey::new(
-        "relational_cursor_crash",
-        1,
-        "relational_cursor_crash",
-        &json!({"profile":"normal"}),
-        &SourceIdentity::from_sha256("c".repeat(64))?,
-        &[],
-    )?)
-}
-
-fn cache(
-    root: &Path,
-    options: &RecoveryOptions,
-    memory: &MemoryBudget,
-) -> Result<Cache, Box<dyn Error>> {
-    let cache = Cache::open_at(
-        root.join("cache"),
-        root.join("state"),
-        options.cache_max_bytes,
-    )?;
-    cache.attach_memory_budget(memory.clone())?;
-    Ok(cache)
-}
-
-fn admit_case(case: &mut Case, memory: &MemoryBudget) -> Result<MemoryWorkingSet, Box<dyn Error>> {
+fn admit_case(case: &mut Case, memory: &MemoryBudget) -> TestResult<MemoryWorkingSet> {
     let worker = memory.try_working_set(WORKER_MEMORY)?;
     case.use_working_set(&worker)?;
     Ok(worker)
 }
 
+fn build_fixture_case() -> TestResult<(Case, Vec<u8>)> {
+    let mut f = build_session_relative_fixture()?;
+    f.case.add_bytes_node(
+        "previous_recovery_output",
+        b"preserved output",
+        Vec::new(),
+        json!({}),
+    )?;
+    Ok((f.case, f.plaintext))
+}
+
+fn work_json(scope: &Job) -> TestResult<Value> {
+    without_cache_hits(serde_json::to_value(scope.work_snapshot()?)?)
+}
+
+struct Attempt {
+    result: Result<RecoveryExecutionOutcome, RecoveryExecutionError>,
+    job: Job,
+    scope: Job,
+    restored: Option<u64>,
+    forced_gen: Option<ExecutionGeneration>,
+}
+
+fn cancel_after_load(resume: &mut RecoveryResume<'_>) {
+    resume.cancel_after_loading_relational_checkpoint();
+}
+
+fn fail_alloc_during_load(resume: &mut RecoveryResume<'_>) {
+    resume.fail_allocation_during_relational_load();
+}
+
+fn run_resumed(
+    cache: &Cache,
+    key: &StageKey,
+    opts: &RecoveryOptions,
+    mem: &MemoryBudget,
+    case: &mut Case,
+    label: &str,
+    cfg: impl FnOnce(&mut RecoveryResume<'_>),
+) -> TestResult<Attempt> {
+    let worker = admit_case(case, mem)?;
+    let scoped = cache.with_memory_scope(worker.budget())?;
+    let job = Job::with_memory_budget(label, worker.budget());
+    let scope = job.work_scope(key.as_str())?;
+    let mut lease = scoped.lease(key)?;
+    let mut resume = RecoveryResume::new(&mut lease, opts, Some(worker.budget()));
+    cfg(&mut resume);
+    let result = recover_bounded(
+        case,
+        opts.profile,
+        Some(&scope),
+        Some(worker.budget()),
+        Some(&mut resume),
+    );
+    let (restored, forced_gen) = (
+        resume.restored_relational_candidates(),
+        resume.forced_boundary_generation(),
+    );
+    Ok(Attempt {
+        result,
+        job,
+        scope,
+        restored,
+        forced_gen,
+    })
+}
+
+struct ReferenceRun {
+    initial: Case,
+    uninterrupted: Case,
+    expected: RecoveryExecutionOutcome,
+    work: Value,
+    options: RecoveryOptions,
+    key: StageKey,
+}
+
+impl ReferenceRun {
+    fn build(label: &str) -> TestResult<Self> {
+        let (options, key, (initial, plaintext)) =
+            (options(), relational_stage_key()?, build_fixture_case()?);
+        let mut uninterrupted = initial.try_clone()?;
+        let mem = MemoryBudget::new(AGGREGATE_MEMORY);
+        let worker = admit_case(&mut uninterrupted, &mem)?;
+        let scope = Job::with_memory_budget(label, worker.budget()).work_scope(key.as_str())?;
+        let expected = recover_bounded(
+            &mut uninterrupted,
+            options.profile,
+            Some(&scope),
+            Some(worker.budget()),
+            None,
+        )?;
+        assert!(uninterrupted.blobs().iter().any(|b| b.bytes == plaintext));
+        let work = work_json(&scope)?;
+        Ok(Self {
+            initial,
+            uninterrupted,
+            expected,
+            work,
+            options,
+            key,
+        })
+    }
+
+    fn assert_fallback_ok(
+        &self,
+        case: &Case,
+        attempt: &Attempt,
+        kind: CacheFallbackKind,
+    ) -> TestResult {
+        assert_eq!(case.to_json()?, self.uninterrupted.to_json()?);
+        assert_eq!(work_json(&attempt.scope)?, self.work);
+        assert!(
+            attempt
+                .job
+                .snapshot()?
+                .cache_fallbacks
+                .records()
+                .iter()
+                .any(|r| r.kind() == kind)
+        );
+        Ok(())
+    }
+
+    fn exercise_overflow(&self, part: TestCheckpointPart, strict: bool) -> TestResult {
+        let tmp = tempfile::tempdir()?;
+        let mut actual_case = self.initial.try_clone()?;
+        let prefix = actual_case.checkpoint_prefix()?;
+        let mem = MemoryBudget::new(AGGREGATE_MEMORY);
+        let cache = open_cache_with_budget(tmp.path(), self.options.cache_max_bytes, &mem)?;
+        let mut opts = self.options.clone();
+        opts.strict_cache = strict;
+        let attempt = run_resumed(
+            &cache,
+            &self.key,
+            &opts,
+            &mem,
+            &mut actual_case,
+            "overflow",
+            |r| {
+                r.force_inner_checkpoint_limit(part, 1);
+            },
+        )?;
+        let prior = attempt.forced_gen.clone().ok_or("missing prior gen")?;
+        if strict {
+            let err = attempt.result.err().ok_or("strict overflow succeeded")?;
+            if part == TestCheckpointPart::Cursor {
+                assert!(caused_by_cursor_size_limit(&err));
+            } else {
+                assert_eq!(
+                    super::checkpoint::unavailable_reason(&err),
+                    Some(super::checkpoint::CheckpointUnavailable::SizeLimit)
+                );
+            }
+            assert!(prefix.matches(&actual_case)?);
+            actual_case.validate()?;
+        } else {
+            let actual = attempt.result.as_ref().map_err(|e| format!("{e}"))?;
+            assert_same_outcome_summary(actual, &self.expected);
+            self.assert_fallback_ok(&actual_case, &attempt, CacheFallbackKind::CommitFailed)?;
+        }
+        assert_eq!(active_generation(&cache, &self.key, &opts)?, prior);
+        Ok(())
+    }
+}
+
 #[test]
 #[ignore = "run by the interruption tests"]
-fn relational_checkpoint_crash_child() -> Result<(), Box<dyn Error>> {
+fn relational_checkpoint_crash_child() -> TestResult {
     let root = std::env::var_os(CHILD_ROOT).ok_or("missing relational checkpoint child root")?;
-    let root = Path::new(&root);
-    let options = options();
-    let key = stage_key()?;
-    let mut fixture = build_session_relative_fixture()?;
-    add_previous_output(&mut fixture.case)?;
-    let memory = MemoryBudget::new(AGGREGATE_MEMORY);
-    let worker = admit_case(&mut fixture.case, &memory)?;
-    let cache = cache(root, &options, &memory)?.with_memory_scope(worker.budget())?;
+    let (root, opts, key) = (Path::new(&root), options(), relational_stage_key()?);
+    let (mut case, _) = build_fixture_case()?;
+    let mem = MemoryBudget::new(AGGREGATE_MEMORY);
+    let worker = admit_case(&mut case, &mem)?;
+    let cache = open_cache_with_budget(root, opts.cache_max_bytes, &mem)?
+        .with_memory_scope(worker.budget())?;
     let job = Job::with_memory_budget("relational checkpoint child", worker.budget());
     let handler = l2_cli::job_ui::CancellationHandler::install()?;
     let _active = handler.activate(job.clone())?;
     let scope = job.work_scope(key.as_str())?;
     let mut lease = cache.lease(&key)?;
-    let mut resume = RecoveryResume::new(&mut lease, &options, Some(worker.budget()));
+    let mut resume = RecoveryResume::new(&mut lease, &opts, Some(worker.budget()));
     resume.pause_after_populated_relational_checkpoint(root.join("ready"));
     let result = recover_bounded(
-        &mut fixture.case,
-        options.profile,
+        &mut case,
+        opts.profile,
         Some(&scope),
         Some(worker.budget()),
         Some(&mut resume),
@@ -139,401 +281,193 @@ fn relational_checkpoint_crash_child() -> Result<(), Box<dyn Error>> {
 }
 
 #[test]
-fn relational_child_guard() -> Result<(), Box<dyn Error>> {
-    let mut command = Command::new(std::env::current_exe()?);
-    command
-        .args(["--exact", CHILD_TEST])
+fn relational_child_guard() -> TestResult {
+    let mut cmd = Command::new(std::env::current_exe()?);
+    cmd.args(["--exact", CHILD_TEST])
         .env_remove(CHILD_ROOT)
         .env_remove(CHILD_INTERRUPT);
-    // The harness must skip the child during ordinary test runs
-    let normal = command.output()?;
-    assert!(normal.status.success());
-    assert!(String::from_utf8_lossy(&normal.stdout).contains("1 ignored"));
-
-    // An explicit child invocation must fail without the parent's cache root
-    let explicit = command.arg("--ignored").output()?;
-    assert!(!explicit.status.success());
+    let normal = cmd.output()?;
     assert!(
-        String::from_utf8_lossy(&explicit.stdout)
-            .contains("missing relational checkpoint child root")
+        normal.status.success() && String::from_utf8_lossy(&normal.stdout).contains("1 ignored")
+    );
+    let explicit = cmd.arg("--ignored").output()?;
+    assert!(
+        !explicit.status.success()
+            && String::from_utf8_lossy(&explicit.stdout)
+                .contains("missing relational checkpoint child root")
     );
     Ok(())
 }
 
 #[test]
-fn sigkill_during_populated_relational_search_resumes_committed_candidates()
--> Result<(), Box<dyn Error>> {
-    exercise_interrupted_search(Interruption::Kill)
+fn interrupted_populated_relational_search_resumes_committed_candidates() -> TestResult {
+    let reference = ReferenceRun::build("uninterrupted relational recovery")?;
+    for interruption in [Interruption::Kill, Interruption::Interrupt] {
+        let tmp = tempfile::tempdir()?;
+        let committed = run_interrupted_child(tmp.path(), interruption)?;
+        let mem = MemoryBudget::new(AGGREGATE_MEMORY);
+        let cache = open_cache_with_budget(tmp.path(), reference.options.cache_max_bytes, &mem)?;
+        if interruption == Interruption::Kill {
+            corrupt_inner_cursor(&cache, &reference, &mem)?;
+        }
+        let mut cancelled = reference.initial.try_clone()?;
+        let ca = run_resumed(
+            &cache,
+            &reference.key,
+            &reference.options,
+            &mem,
+            &mut cancelled,
+            "cancel",
+            cancel_after_load,
+        )?;
+        assert!(matches!(
+            ca.result,
+            Err(RecoveryExecutionError::Job(JobError::Cancelled))
+        ));
+        assert_eq!(
+            (ca.restored, cancelled.to_json()?),
+            (Some(committed), reference.initial.to_json()?)
+        );
+
+        let mut resumed = reference.initial.try_clone()?;
+        let attempt = run_resumed(
+            &cache,
+            &reference.key,
+            &reference.options,
+            &mem,
+            &mut resumed,
+            "resumed",
+            |_| {},
+        )?;
+        let actual = attempt.result?;
+        assert_eq!(
+            (attempt.restored, resumed.to_json()?),
+            (Some(committed), reference.uninterrupted.to_json()?)
+        );
+        assert_same_outcome_summary(&actual, &reference.expected);
+        assert_eq!(
+            attempt.scope.work_snapshot()?.counter(Counter::CacheHits),
+            1
+        );
+        assert_eq!(work_json(&attempt.scope)?, reference.work);
+        let snap = mem.snapshot()?;
+        assert!(snap.peak_bytes > 0 && snap.peak_bytes <= AGGREGATE_MEMORY);
+    }
+    Ok(())
 }
 
 #[test]
-fn sigint_during_populated_relational_search_resumes_committed_candidates()
--> Result<(), Box<dyn Error>> {
-    exercise_interrupted_search(Interruption::Interrupt)
-}
-
-#[test]
-fn oversized_inner_checkpoint_preserves_prior_generation_and_respects_cache_mode()
--> Result<(), Box<dyn Error>> {
-    let options = options();
-    let key = stage_key()?;
-    let mut fixture = build_session_relative_fixture()?;
-    add_previous_output(&mut fixture.case)?;
-    let mut uninterrupted = fixture.case.try_clone()?;
-    let expected_memory = MemoryBudget::new(AGGREGATE_MEMORY);
-    let expected_worker = admit_case(&mut uninterrupted, &expected_memory)?;
-    let expected_job =
-        Job::with_memory_budget("uninterrupted overflow reference", expected_worker.budget());
-    let expected_scope = expected_job.work_scope(key.as_str())?;
-    let expected = recover_bounded(
-        &mut uninterrupted,
-        options.profile,
-        Some(&expected_scope),
-        Some(expected_worker.budget()),
-        None,
-    )?;
-    assert!(
-        uninterrupted
-            .blobs()
-            .iter()
-            .any(|blob| blob.bytes == fixture.plaintext)
-    );
-    drop(expected_worker);
-    let reference = OverflowReference {
-        initial: &fixture.case,
-        uninterrupted: &uninterrupted,
-        expected: &expected,
-        work: without_cache_hits(serde_json::to_value(expected_scope.work_snapshot()?)?)?,
-        options: &options,
-        key: &key,
-    };
+fn oversized_inner_checkpoint_preserves_prior_generation_and_respects_cache_mode() -> TestResult {
+    let reference = ReferenceRun::build("uninterrupted overflow reference")?;
     for part in [TestCheckpointPart::Gate, TestCheckpointPart::Cursor] {
         for strict in [true, false] {
-            reference.exercise(part, strict)?;
+            reference.exercise_overflow(part, strict)?;
         }
     }
     Ok(())
 }
 
 #[test]
-fn relational_fixture_respects_its_configured_shared_memory_limit() -> Result<(), Box<dyn Error>> {
-    let mut options = options();
-    options.memory_limit = WORK_POLICY_MEMORY;
-    let mut fixture = build_session_relative_fixture()?;
-    add_previous_output(&mut fixture.case)?;
-    let native = fixture.case.checkpoint_prefix()?;
-    // Exercise the same limit for policy sizing and the shared memory ledger
-    let memory = MemoryBudget::new(options.memory_limit);
-    let worker = memory.try_working_set(options.memory_limit / 2)?;
-    fixture.case.use_working_set(&worker)?;
-    let job = Job::with_memory_budget("bounded relational recovery", worker.budget());
-    let result = recover_case_with_job(
-        &mut fixture.case,
-        options.profile,
-        options.memory_limit,
+fn relational_fixture_respects_its_configured_shared_memory_limit() -> TestResult {
+    let mut opts = options();
+    opts.memory_limit = WORK_POLICY_MEMORY;
+    let (mut case, plaintext) = build_fixture_case()?;
+    let native = case.checkpoint_prefix()?;
+    let mem = MemoryBudget::new(opts.memory_limit);
+    let worker = mem.try_working_set(opts.memory_limit / 2)?;
+    case.use_working_set(&worker)?;
+    let job = Job::with_memory_budget("bounded relational", worker.budget());
+    let res = recover_case_with_job(
+        &mut case,
+        opts.profile,
+        opts.memory_limit,
         Some(&job),
         Some(worker.budget()),
         None,
     );
-    let observation = memory.snapshot()?;
-    assert!(observation.peak_bytes <= options.memory_limit);
-    fixture.case.validate()?;
-    assert!(native.matches(&fixture.case)?);
-    // A successful run must recover the artifact; otherwise admission must explain the stop
-    match result {
-        Ok(_) => assert!(
-            fixture
-                .case
-                .blobs()
-                .iter()
-                .any(|blob| blob.bytes == fixture.plaintext)
-        ),
+    let obs = mem.snapshot()?;
+    assert!(obs.peak_bytes <= opts.memory_limit && native.matches(&case)?);
+    case.validate()?;
+    match res {
+        Ok(_) => assert!(case.blobs().iter().any(|b| b.bytes == plaintext)),
         Err(error) => {
             assert!(
-                matches!(
-                    crate::memory_error::find(&error),
-                    Some(l2_workbench::job::MemoryError::Limit {
-                        limit,
-                        used,
-                        requested,
-                    }) if limit == options.memory_limit && requested > limit.saturating_sub(used)
-                ),
-                "expected a shared-memory denial, got {error}"
+                matches!(crate::memory_error::find(&error), Some(MemoryError::Limit { limit, used, requested }) if limit == opts.memory_limit && requested > limit.saturating_sub(used))
             );
-            assert!(observation.rejected > 0);
+            assert!(obs.rejected > 0);
         }
     }
     Ok(())
-}
-
-struct OverflowReference<'a> {
-    initial: &'a Case,
-    uninterrupted: &'a Case,
-    expected: &'a RecoveryExecutionOutcome,
-    work: Value,
-    options: &'a RecoveryOptions,
-    key: &'a StageKey,
-}
-
-impl OverflowReference<'_> {
-    fn exercise(&self, part: TestCheckpointPart, strict: bool) -> Result<(), Box<dyn Error>> {
-        let temporary = tempfile::tempdir()?;
-        let mut actual_case = self.initial.try_clone()?;
-        let prefix = actual_case.checkpoint_prefix()?;
-        let memory = MemoryBudget::new(AGGREGATE_MEMORY);
-        let worker = admit_case(&mut actual_case, &memory)?;
-        let cache =
-            cache(temporary.path(), self.options, &memory)?.with_memory_scope(worker.budget())?;
-        let job = Job::with_memory_budget("inner checkpoint overflow", worker.budget());
-        let scope = job.work_scope(self.key.as_str())?;
-        let mut configured = self.options.clone();
-        configured.strict_cache = strict;
-        let mut lease = cache.lease(self.key)?;
-        let mut resume = RecoveryResume::new(&mut lease, &configured, Some(worker.budget()));
-        resume.force_inner_checkpoint_limit(part, 1);
-        let result = recover_bounded(
-            &mut actual_case,
-            configured.profile,
-            Some(&scope),
-            Some(worker.budget()),
-            Some(&mut resume),
-        );
-        let prior = resume
-            .forced_boundary_generation()
-            .ok_or("missing prior generation")?;
-        if strict {
-            let error = result
-                .err()
-                .ok_or("strict overflow unexpectedly succeeded")?;
-            if part == TestCheckpointPart::Cursor {
-                assert!(caused_by_cursor_size_limit(&error));
-            } else {
-                assert_eq!(
-                    super::checkpoint::unavailable_reason(&error),
-                    Some(super::checkpoint::CheckpointUnavailable::SizeLimit)
-                );
-            }
-            assert!(prefix.matches(&actual_case)?);
-            actual_case.validate()?;
-        } else {
-            let actual = result?;
-            assert_eq!(actual_case.to_json()?, self.uninterrupted.to_json()?);
-            assert_same_summary(&actual, self.expected);
-            assert_eq!(
-                without_cache_hits(serde_json::to_value(scope.work_snapshot()?)?)?,
-                self.work
-            );
-            assert!(
-                job.snapshot()?
-                    .cache_fallbacks
-                    .records()
-                    .iter()
-                    .any(|record| {
-                        record.kind() == l2_workbench::job::CacheFallbackKind::CommitFailed
-                    })
-            );
-        }
-        drop(resume);
-        let limits = l2_workbench::job::cache::ExecutionCheckpointLimits {
-            max_encoded_bytes: configured.cache_max_bytes,
-            max_executor_bytes: configured.memory_limit / 8,
-            max_metadata_bytes: 4 * 1024 * 1024,
-        };
-        let saved = lease
-            .load_active(limits)?
-            .ok_or("prior generation was lost")?;
-        assert_eq!(saved.generation(), &prior);
-        Ok(())
-    }
 }
 
 #[test]
-fn allocation_failure_during_relational_restore_does_not_restart_optional_cache()
--> Result<(), Box<dyn Error>> {
-    let temporary = tempfile::tempdir()?;
-    let mut options = options();
-    let key = stage_key()?;
-    let mut fixture = build_session_relative_fixture()?;
-    add_previous_output(&mut fixture.case)?;
-    let native = fixture.case.to_json()?;
-    run_interrupted_child(temporary.path(), Interruption::Kill)?;
-
-    options.strict_cache = false;
-    let memory = MemoryBudget::new(AGGREGATE_MEMORY);
-    let worker = admit_case(&mut fixture.case, &memory)?;
-    let cache = cache(temporary.path(), &options, &memory)?.with_memory_scope(worker.budget())?;
-    let job = Job::with_memory_budget("restore allocation failure", worker.budget());
-    let scope = job.work_scope(key.as_str())?;
-    let mut lease = cache.lease(&key)?;
-    let limits = l2_workbench::job::cache::ExecutionCheckpointLimits {
-        max_encoded_bytes: options.cache_max_bytes,
-        max_executor_bytes: options.memory_limit / 8,
-        max_metadata_bytes: 4 * 1024 * 1024,
-    };
-    let prior = lease
-        .load_active(limits)?
-        .ok_or("missing prior generation")?
-        .generation()
-        .clone();
-    let mut resume = RecoveryResume::new(&mut lease, &options, Some(worker.budget()));
-    resume.fail_allocation_during_relational_load();
-    let error = recover_bounded(
-        &mut fixture.case,
-        options.profile,
-        Some(&scope),
-        Some(worker.budget()),
-        Some(&mut resume),
-    )
-    .err()
-    .ok_or("allocation failure restarted recovery")?;
+fn allocation_failure_during_relational_restore_does_not_restart_optional_cache() -> TestResult {
+    let tmp = tempfile::tempdir()?;
+    let (mut opts, key, (mut case, _)) =
+        (options(), relational_stage_key()?, build_fixture_case()?);
+    let native = case.to_json()?;
+    run_interrupted_child(tmp.path(), Interruption::Kill)?;
+    opts.strict_cache = false;
+    let mem = MemoryBudget::new(AGGREGATE_MEMORY);
+    let cache = open_cache_with_budget(tmp.path(), opts.cache_max_bytes, &mem)?;
+    let prior = active_generation(&cache, &key, &opts)?;
+    let attempt = run_resumed(
+        &cache,
+        &key,
+        &opts,
+        &mem,
+        &mut case,
+        "restore alloc",
+        fail_alloc_during_load,
+    )?;
+    let err = attempt
+        .result
+        .err()
+        .ok_or("allocation failure restarted recovery")?;
     assert!(matches!(
-        error,
-        super::super::RecoveryExecutionError::Coordinator(
+        err,
+        RecoveryExecutionError::Coordinator(
             l2_workbench::recovery::RecoveryError::AllocationFailed
         )
     ));
-    assert_eq!(fixture.case.to_json()?, native);
-    assert_eq!(job.snapshot()?.cache_fallbacks.records().len(), 0);
-    drop(resume);
-    let saved = lease
-        .load_active(limits)?
-        .ok_or("prior generation was lost")?;
-    assert_eq!(saved.generation(), &prior);
+    assert_eq!(case.to_json()?, native);
+    assert_eq!(attempt.job.snapshot()?.cache_fallbacks.records().len(), 0);
+    assert_eq!(active_generation(&cache, &key, &opts)?, prior);
     Ok(())
 }
 
-fn caused_by_cursor_size_limit(error: &(dyn std::error::Error + 'static)) -> bool {
-    let mut current = Some(error);
-    while let Some(error) = current {
+fn caused_by_cursor_size_limit(error: &(dyn Error + 'static)) -> bool {
+    let mut cur = Some(error);
+    while let Some(err) = cur {
         if matches!(
-            error.downcast_ref::<l2_workbench::protocol::RelationalCursorError<
-                super::super::RecoveryExecutionError,
-            >>(),
+            err.downcast_ref::<l2_workbench::protocol::RelationalCursorError<RecoveryExecutionError>>(),
             Some(l2_workbench::protocol::RelationalCursorError::CheckpointTooLarge)
         ) {
             return true;
         }
-        current = error.source();
+        cur = err.source();
     }
     false
 }
 
-#[derive(Clone, Copy)]
-enum Interruption {
-    Kill,
-    Interrupt,
-}
-
-fn exercise_interrupted_search(interruption: Interruption) -> Result<(), Box<dyn Error>> {
-    let temporary = tempfile::tempdir()?;
-    let options = options();
-    let key = stage_key()?;
-    let mut fixture = build_session_relative_fixture()?;
-    add_previous_output(&mut fixture.case)?;
-    let mut uninterrupted = fixture.case.try_clone()?;
-    let expected_memory = MemoryBudget::new(AGGREGATE_MEMORY);
-    let expected_worker = admit_case(&mut uninterrupted, &expected_memory)?;
-    let expected_job = Job::with_memory_budget(
-        "uninterrupted relational recovery",
-        expected_worker.budget(),
-    );
-    let expected_scope = expected_job.work_scope(key.as_str())?;
-    let expected = recover_bounded(
-        &mut uninterrupted,
-        options.profile,
-        Some(&expected_scope),
-        Some(expected_worker.budget()),
-        None,
-    )?;
-    assert!(
-        uninterrupted
-            .blobs()
-            .iter()
-            .any(|blob| blob.bytes == fixture.plaintext)
-    );
-    let reference_blob_bytes = uninterrupted.resource_usage().blob_bytes;
-    let checkpoint_decoded_limit = options.memory_limit;
-    println!(
-        "uninterrupted Case: {reference_blob_bytes} retained blob bytes; checkpoint decoded limit: {checkpoint_decoded_limit} bytes"
-    );
-    drop(expected_worker);
-
-    let committed = run_interrupted_child(temporary.path(), interruption)?;
-
-    let memory = MemoryBudget::new(AGGREGATE_MEMORY);
-    let cache = cache(temporary.path(), &options, &memory)?;
-    if matches!(interruption, Interruption::Kill) {
-        corrupt_inner_cursor_preserves_native_and_restores_work(
-            &cache,
-            &key,
-            &options,
-            &fixture.case,
-            &uninterrupted,
-            &without_cache_hits(serde_json::to_value(expected_scope.work_snapshot()?)?)?,
-            &memory,
-        )?;
-    }
-    assert_cancel_after_restore(&cache, &key, &options, &fixture.case, &memory, committed)?;
-
-    let mut resumed = fixture.case;
-    let worker = admit_case(&mut resumed, &memory)?;
-    let worker_cache = cache.with_memory_scope(worker.budget())?;
-    let resumed_job = Job::with_memory_budget("resumed relational recovery", worker.budget());
-    let resumed_scope = resumed_job.work_scope(key.as_str())?;
-    let mut lease = worker_cache.lease(&key)?;
-    let mut resume = RecoveryResume::new(&mut lease, &options, Some(worker.budget()));
-    let actual = recover_bounded(
-        &mut resumed,
-        options.profile,
-        Some(&resumed_scope),
-        Some(worker.budget()),
-        Some(&mut resume),
-    )?;
-    assert_eq!(resume.restored_relational_candidates(), Some(committed));
-    assert_eq!(resumed.to_json()?, uninterrupted.to_json()?);
-    assert_same_summary(&actual, &expected);
-    assert_eq!(
-        resumed_scope.work_snapshot()?.counter(Counter::CacheHits),
-        1
-    );
-    assert_eq!(
-        without_cache_hits(serde_json::to_value(resumed_scope.work_snapshot()?)?)?,
-        without_cache_hits(serde_json::to_value(expected_scope.work_snapshot()?)?)?,
-    );
-    let snapshot = memory.snapshot()?;
-    assert!(snapshot.peak_bytes > 0 && snapshot.peak_bytes <= AGGREGATE_MEMORY);
-    Ok(())
-}
-
-fn assert_same_summary(actual: &RecoveryExecutionOutcome, expected: &RecoveryExecutionOutcome) {
-    assert_eq!(actual.omissions, expected.omissions);
-    assert_eq!(actual.resources, expected.resources);
-    assert_eq!(actual.candidate_count, expected.candidate_count);
-    assert_eq!(
-        actual.validated_artifact_count,
-        expected.validated_artifact_count
-    );
-}
-
-fn run_interrupted_child(root: &Path, interruption: Interruption) -> Result<u64, Box<dyn Error>> {
-    let child_log = fs::File::create(root.join("child.log"))?;
-    let mut command = Command::new(std::env::current_exe()?);
-    command
-        .args(["--exact", CHILD_TEST, "--ignored", "--nocapture"])
+fn run_interrupted_child(root: &Path, interruption: Interruption) -> TestResult<u64> {
+    let log = fs::File::create(root.join("child.log"))?;
+    let mut cmd = Command::new(std::env::current_exe()?);
+    cmd.args(["--exact", CHILD_TEST, "--ignored", "--nocapture"])
         .env(CHILD_ROOT, root)
         .env_remove(CHILD_INTERRUPT)
-        .stdout(Stdio::from(child_log.try_clone()?))
-        .stderr(Stdio::from(child_log));
-    if matches!(interruption, Interruption::Interrupt) {
-        command.env(CHILD_INTERRUPT, "1");
+        .stdout(Stdio::from(log.try_clone()?))
+        .stderr(Stdio::from(log));
+    if interruption == Interruption::Interrupt {
+        cmd.env(CHILD_INTERRUPT, "1");
     }
-    let mut child = OwnedChild(command.spawn()?);
+    let mut child = OwnedChild(cmd.spawn()?);
     let ready = root.join("ready");
     let deadline = Instant::now() + Duration::from_mins(3);
     while !ready.exists() && Instant::now() < deadline {
         if child.0.try_wait()?.is_some() {
             return Err(format!(
-                "child exited before committing a populated search: {}",
+                "child exited early: {}",
                 fs::read_to_string(root.join("child.log"))?
             )
             .into());
@@ -542,64 +476,25 @@ fn run_interrupted_child(root: &Path, interruption: Interruption) -> Result<u64,
     }
     assert!(
         ready.exists(),
-        "no populated relational checkpoint was committed"
+        "no populated relational checkpoint committed"
     );
-    let committed = check_checkpoint_marker(&ready)?;
+    let marker: Value = serde_json::from_slice(&fs::read(&ready)?)?;
+    let f = |k: &str| {
+        marker
+            .get(k)
+            .and_then(Value::as_u64)
+            .ok_or_else(|| format!("missing {k}"))
+    };
+    let committed = f("candidates_examined")?;
+    assert!(committed > 0 && f("work_candidates_examined")? >= committed && f("work_bytes")? > 0);
+    let hb = f("history_storage_bytes")?;
+    assert!(hb <= f("history_ceiling_bytes")? && (f("history_entries")? == 0 || hb > 0));
+    assert!(f("cached_plans")? > 0 && (1..=AGGREGATE_MEMORY).contains(&f("aggregate_peak_bytes")?));
     interrupt_child(&mut child, interruption, root)?;
     Ok(committed)
 }
 
-fn check_checkpoint_marker(ready: &Path) -> Result<u64, Box<dyn Error>> {
-    let marker: Value = serde_json::from_slice(&fs::read(ready)?)?;
-    let committed = marker
-        .get("candidates_examined")
-        .and_then(Value::as_u64)
-        .ok_or("missing candidate count")?;
-    assert!(committed > 0);
-    let work_candidates = marker
-        .get("work_candidates_examined")
-        .and_then(Value::as_u64)
-        .ok_or("missing committed candidate work")?;
-    let work_bytes = marker
-        .get("work_bytes")
-        .and_then(Value::as_u64)
-        .ok_or("missing committed byte work")?;
-    let history_bytes = marker
-        .get("history_storage_bytes")
-        .and_then(Value::as_u64)
-        .ok_or("missing committed history storage")?;
-    let history_ceiling = marker
-        .get("history_ceiling_bytes")
-        .and_then(Value::as_u64)
-        .ok_or("missing committed history ceiling")?;
-    let history_entries = marker
-        .get("history_entries")
-        .and_then(Value::as_u64)
-        .ok_or("missing committed history count")?;
-    assert!(work_candidates >= committed && work_bytes > 0);
-    assert!(history_bytes <= history_ceiling);
-    assert!(history_entries == 0 || history_bytes > 0);
-    assert!(
-        marker
-            .get("cached_plans")
-            .and_then(Value::as_u64)
-            .is_some_and(|count| count > 0)
-    );
-    println!("committed relational checkpoint: {marker}");
-    assert!(
-        marker
-            .get("aggregate_peak_bytes")
-            .and_then(Value::as_u64)
-            .is_some_and(|peak| peak > 0 && peak <= AGGREGATE_MEMORY)
-    );
-    Ok(committed)
-}
-
-fn interrupt_child(
-    child: &mut OwnedChild,
-    interruption: Interruption,
-    root: &Path,
-) -> Result<(), Box<dyn Error>> {
+fn interrupt_child(child: &mut OwnedChild, interruption: Interruption, root: &Path) -> TestResult {
     match interruption {
         Interruption::Kill => {
             child.0.kill()?;
@@ -613,8 +508,8 @@ fn interrupt_child(
             )?;
             let deadline = Instant::now() + Duration::from_secs(30);
             let status = loop {
-                if let Some(status) = child.0.try_wait()? {
-                    break status;
+                if let Some(s) = child.0.try_wait()? {
+                    break s;
                 }
                 if Instant::now() >= deadline {
                     return Err("child did not stop after SIGINT".into());
@@ -623,7 +518,7 @@ fn interrupt_child(
             };
             assert!(
                 status.success(),
-                "child did not cancel cooperatively: {}",
+                "child did not cancel: {}",
                 fs::read_to_string(root.join("child.log"))?
             );
         }
@@ -631,132 +526,56 @@ fn interrupt_child(
     Ok(())
 }
 
-fn assert_cancel_after_restore(
-    cache: &Cache,
-    key: &StageKey,
-    options: &RecoveryOptions,
-    initial: &Case,
-    memory: &MemoryBudget,
-    committed: u64,
-) -> Result<(), Box<dyn Error>> {
-    let mut cancelled = initial.try_clone()?;
-    let worker = admit_case(&mut cancelled, memory)?;
-    let worker_cache = cache.with_memory_scope(worker.budget())?;
-    let job = Job::with_memory_budget(
-        "cancel immediately after restoring the cursor",
-        worker.budget(),
+fn corrupt_inner_cursor(cache: &Cache, reference: &ReferenceRun, mem: &MemoryBudget) -> TestResult {
+    let limits = checkpoint_limits(&reference.options);
+    let mut lease = cache.lease(&reference.key)?;
+    let mut active = lease.load_active(limits)?.ok_or("missing cursor")?;
+    let (mut generation, snap, meta) = (
+        active.generation().clone(),
+        active.snapshot().clone(),
+        active.metadata().clone(),
     );
-    let scope = job.work_scope(key.as_str())?;
-    let mut lease = worker_cache.lease(key)?;
-    let mut resume = RecoveryResume::new(&mut lease, options, Some(worker.budget()));
-    resume.cancel_after_loading_relational_checkpoint();
-    let result = recover_bounded(
-        &mut cancelled,
-        options.profile,
-        Some(&scope),
-        Some(worker.budget()),
-        Some(&mut resume),
-    );
-    assert!(result.is_err());
-    assert!(matches!(
-        result,
-        Err(RecoveryExecutionError::Job(JobError::Cancelled))
-    ));
-    assert_eq!(resume.restored_relational_candidates(), Some(committed));
-    assert_eq!(cancelled.to_json()?, initial.to_json()?);
-    Ok(())
-}
-
-fn add_previous_output(case: &mut Case) -> Result<(), Box<dyn Error>> {
-    case.add_bytes_node(
-        "previous_recovery_output",
-        b"preserved output",
-        Vec::new(),
-        json!({}),
-    )?;
-    Ok(())
-}
-
-fn corrupt_inner_cursor_preserves_native_and_restores_work(
-    cache: &Cache,
-    key: &StageKey,
-    options: &RecoveryOptions,
-    initial: &Case,
-    expected: &Case,
-    expected_work: &Value,
-    memory: &MemoryBudget,
-) -> Result<(), Box<dyn Error>> {
-    let limits = l2_workbench::job::cache::ExecutionCheckpointLimits {
-        max_encoded_bytes: options.cache_max_bytes,
-        max_executor_bytes: options.memory_limit / 8,
-        max_metadata_bytes: 4 * 1024 * 1024,
-    };
-    let mut lease = cache.lease(key)?;
-    let mut active = lease
-        .load_active(limits)?
-        .ok_or("missing committed cursor")?;
-    let mut generation = active.generation().clone();
-    let snapshot = active.snapshot().clone();
-    let metadata = active.metadata().clone();
     let mut original = Vec::new();
     active.streams().2.read_to_end(&mut original)?;
     drop(active);
+
     let mut corrupted: Value = serde_json::from_slice(&original)?;
     *corrupted
         .pointer_mut("/cursor/active_relational/active/cursor")
-        .ok_or("missing active inner cursor")? = json!("e30=");
+        .ok_or("missing cursor")? = json!("e30=");
     let bytes = serde_json::to_vec(&corrupted)?;
-    lease.update_active_executor(&mut generation, &snapshot, limits, |output| {
-        output.write_all(&bytes)?;
-        Ok(&metadata)
+    lease.update_active_executor(&mut generation, &snap, limits, |out| {
+        out.write_all(&bytes)?;
+        Ok(&meta)
     })?;
     drop(lease);
 
     for strict in [true, false] {
-        let mut native = initial.try_clone()?;
+        let mut native = reference.initial.try_clone()?;
         let before = native.to_json()?;
-        let worker = admit_case(&mut native, memory)?;
-        let worker_cache = cache.with_memory_scope(worker.budget())?;
-        let job = Job::with_memory_budget("corrupt inner cursor", worker.budget());
-        let scope = job.work_scope(key.as_str())?;
-        let mut lease = worker_cache.lease(key)?;
-        let mut configured = options.clone();
-        configured.strict_cache = strict;
-        let mut resume = RecoveryResume::new(&mut lease, &configured, Some(worker.budget()));
-        let result = recover_bounded(
+        let mut opts = reference.options.clone();
+        opts.strict_cache = strict;
+        let attempt = run_resumed(
+            cache,
+            &reference.key,
+            &opts,
+            mem,
             &mut native,
-            configured.profile,
-            Some(&scope),
-            Some(worker.budget()),
-            Some(&mut resume),
-        );
+            "corrupt",
+            |_| {},
+        )?;
         if strict {
-            assert!(result.is_err());
-            assert_eq!(native.to_json()?, before);
+            assert!(attempt.result.is_err() && native.to_json()? == before);
         } else {
-            result?;
-            assert_eq!(native.to_json()?, expected.to_json()?);
-            assert_eq!(
-                &without_cache_hits(serde_json::to_value(scope.work_snapshot()?)?)?,
-                expected_work
-            );
-            assert!(
-                job.snapshot()?
-                    .cache_fallbacks
-                    .records()
-                    .iter()
-                    .any(|record| {
-                        record.kind() == l2_workbench::job::CacheFallbackKind::InvalidEntry
-                    })
-            );
+            attempt.result.as_ref().map_err(|e| format!("{e}"))?;
+            reference.assert_fallback_ok(&native, &attempt, CacheFallbackKind::InvalidEntry)?;
         }
     }
-
-    // Put the valid generation back so the subsequent cancellation and resume use it
-    let mut lease = cache.lease(key)?;
-    lease.update_active_executor(&mut generation, &snapshot, limits, |output| {
-        output.write_all(&original)?;
-        Ok(&metadata)
-    })?;
+    cache
+        .lease(&reference.key)?
+        .update_active_executor(&mut generation, &snap, limits, |out| {
+            out.write_all(&original)?;
+            Ok(&meta)
+        })?;
     Ok(())
 }

@@ -1,6 +1,6 @@
-use super::{clean_scope, deadline};
+use super::{clean_scope, deadline, http_fixture, read_profile_preferences, resolve_http};
 use crate::workbench::tshark::{
-    ObjectExportBudget, ObjectExportStatus, objects, process,
+    ObjectExportBudget, ObjectExportStatus, process,
     profile::{self, PROFILE},
 };
 use std::{
@@ -14,7 +14,6 @@ use std::{
     time::{Duration, Instant},
 };
 
-#[cfg(all(target_os = "linux", not(target_env = "uclibc")))]
 #[test]
 fn collision_guard() -> Result<(), Box<dyn Error>> {
     for (count, same_name, expected) in [
@@ -22,23 +21,14 @@ fn collision_guard() -> Result<(), Box<dyn Error>> {
         (3, false, ObjectExportStatus::Complete),
         (8, true, ObjectExportStatus::Partial),
     ] {
-        let temporary = tempfile::tempdir()?;
+        let (temporary, root, protocol) = http_fixture()?;
         let profile = profile::create_profile(temporary.path(), Some(3))?;
-        let config = profile::profile_environment(&profile)
-            .into_iter()
-            .find(|(name, _)| name == "WIRESHARK_CONFIG_DIR")
-            .map(|(_, value)| std::path::PathBuf::from(value))
-            .ok_or("profile directory missing")?;
-        let preferences =
-            fs::read_to_string(config.join("profiles").join(PROFILE).join("preferences"))?;
+        let preferences = read_profile_preferences(&profile)?;
         let limit = preferences
             .lines()
             .find_map(|line| line.strip_prefix("gui.max_export_objects: "))
             .unwrap_or("1000")
             .parse::<usize>()?;
-        let root = temporary.path().join("objects");
-        let protocol = root.join("http");
-        fs::create_dir_all(&protocol)?;
         write_named_objects(&protocol, count, same_name, limit)?;
         if count > 3 {
             assert_eq!(fs::read_dir(&protocol)?.count(), 4);
@@ -60,13 +50,12 @@ fn collision_guard() -> Result<(), Box<dyn Error>> {
                 job: None,
             },
         );
-        let result = objects::resolve_object_export(
+        let result = resolve_http(
             output,
             &root,
             &temporary.path().join("snapshot"),
-            &[(String::from("http"), protocol)],
+            protocol,
             deadline(),
-            None,
             Some(&clean_scope()),
         )?;
         assert_eq!(
@@ -113,10 +102,9 @@ fn write_named_objects(
     Ok(())
 }
 
-#[cfg(all(target_os = "linux", not(target_env = "uclibc")))]
 #[test]
 fn upstream_collision_bodies() -> Result<(), Box<dyn Error>> {
-    let temporary = tempfile::tempdir()?;
+    let (temporary, root, protocol) = http_fixture()?;
     let capture = temporary.path().join("synthetic.pcap");
     write_capture(&capture)?;
     let profile = profile::create_profile(temporary.path(), Some(1001))?;
@@ -135,13 +123,10 @@ fn upstream_collision_bodies() -> Result<(), Box<dyn Error>> {
         String::from_utf8_lossy(&preferences.stderr)
     );
     profile::verify_effective_preferences(&preferences.stdout, &profile)?;
-    let root = temporary.path().join("objects");
-    let protocol = root.join("http");
-    fs::create_dir_all(&protocol)?;
     let mut export = OsString::from("http,");
     export.push(&protocol);
-    let arguments = vec![
-        "-n".into(),
+    let arguments = [
+        OsString::from("-n"),
         "-q".into(),
         "-C".into(),
         PROFILE.into(),
@@ -150,14 +135,14 @@ fn upstream_collision_bodies() -> Result<(), Box<dyn Error>> {
         "--export-objects".into(),
         export,
     ];
-    let deadline = Instant::now() + Duration::from_secs(30);
+    let run_deadline = Instant::now() + Duration::from_secs(30);
     let output = process::run_streaming(
         Path::new("tshark"),
         &arguments,
         &environment,
         process::StreamingPolicy {
             stderr_maximum: 1024,
-            deadline,
+            deadline: run_deadline,
             object_root: &root,
             protocol_directory_count: 1,
             object_budget: ObjectExportBudget {
@@ -167,13 +152,12 @@ fn upstream_collision_bodies() -> Result<(), Box<dyn Error>> {
             job: None,
         },
     );
-    let result = objects::resolve_object_export(
+    let result = resolve_http(
         output,
         &root,
         &temporary.path().join("snapshot"),
-        &[(String::from("http"), protocol)],
-        deadline,
-        None,
+        protocol,
+        run_deadline,
         Some(&clean_scope()),
     )?;
     assert_eq!(
@@ -208,19 +192,18 @@ fn write_capture(path: &Path) -> Result<(), Box<dyn Error>> {
             "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nContent-Type: application/octet-stream\r\n\r\n{body}",
             body.len()
         );
-        let acknowledgement = 101 + u32::try_from(request.len())?;
+        let ack = 101 + u32::try_from(request.len())?;
         for packet in [
             frame(port, false, 100, 0, 2, b"")?,
             frame(port, true, 1000, 101, 0x12, b"")?,
             frame(port, false, 101, 1001, 0x18, request)?,
-            frame(port, true, 1001, acknowledgement, 0x18, response.as_bytes())?,
+            frame(port, true, 1001, ack, 0x18, response.as_bytes())?,
         ] {
             number += 1;
             let length = u32::try_from(packet.len())?;
-            file.write_all(&number.to_le_bytes())?;
-            file.write_all(&0_u32.to_le_bytes())?;
-            file.write_all(&length.to_le_bytes())?;
-            file.write_all(&length.to_le_bytes())?;
+            for word in [number, 0, length, length] {
+                file.write_all(&word.to_le_bytes())?;
+            }
             file.write_all(&packet)?;
         }
     }

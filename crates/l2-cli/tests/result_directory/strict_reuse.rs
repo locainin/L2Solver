@@ -1,6 +1,4 @@
-use super::{
-    Fixture, ResultKind, TestResult, json_field, json_field_mut, read_manifest, write_manifest,
-};
+use super::{Fixture, TestResult, json_field, json_field_mut, read_manifest, write_manifest};
 use l2_workbench::job::{Counter, Job, MemoryBudget, cache::SourceIdentity};
 use serde_json::Value;
 use std::{fs, path::Path};
@@ -26,12 +24,37 @@ fn write_result(fixture: &Fixture, staging: &Path, artifact_digest: bool) -> Tes
 }
 
 fn publish_result(fixture: &Fixture, job: &Job, artifact_digest: bool) -> TestResult {
-    super::inspect(&fixture.output, ResultKind::Extract)?.publish(
-        &fixture.identity,
-        job,
-        |staging| write_result(fixture, staging, artifact_digest),
-    )?;
-    Ok(())
+    fixture
+        .inspect()?
+        .publish(&fixture.identity, job, |staging| {
+            write_result(fixture, staging, artifact_digest)
+        })
+        .map(|((), _)| ())
+}
+
+fn set_summary_digest(fixture: &Fixture, replacement: Value) -> TestResult {
+    fixture.mutate_manifest(|manifest| {
+        let summary = json_field_mut(manifest, "/l2solver_result/output_files")?
+            .as_array_mut()
+            .and_then(|outputs| {
+                outputs
+                    .iter_mut()
+                    .find(|o| o.get("file").and_then(Value::as_str) == Some("summary.txt"))
+            })
+            .ok_or("summary stamp is missing")?;
+        *summary
+            .get_mut("sha256")
+            .ok_or("summary digest is missing")? = replacement;
+        Ok(())
+    })
+}
+
+fn sum_file_sizes(dir: &Path, names: &[&str]) -> TestResult<u64> {
+    let mut total = 0_u64;
+    for name in names {
+        total += fs::metadata(dir.join(name))?.len();
+    }
+    Ok(total)
 }
 
 #[test]
@@ -48,8 +71,9 @@ fn strict_reuse_accepts_unchanged_outputs_with_matching_digests() -> TestResult 
             .get("file")
             .and_then(Value::as_str)
             .ok_or("output file name is missing")?;
-        let actual = SourceIdentity::sha256_file(fixture.output.join(name))?;
-        let SourceIdentity::Sha256(actual) = actual else {
+        let SourceIdentity::Sha256(actual) =
+            SourceIdentity::sha256_file(fixture.output.join(name))?
+        else {
             return Err("output digest is unavailable".into());
         };
         assert_eq!(
@@ -57,34 +81,23 @@ fn strict_reuse_accepts_unchanged_outputs_with_matching_digests() -> TestResult 
             Some(actual.as_str())
         );
     }
-    let existing = super::inspect(&fixture.output, ResultKind::Extract)?;
-    assert!(
-        existing
-            .reuse(
-                &fixture.identity,
-                Some(&fixture.input),
-                true,
-                &Job::new("reuse")
-            )?
-            .is_some_and(|result| result.complete)
-    );
+    assert!(fixture.reuse(true)?.is_some_and(|r| r.complete));
     Ok(())
 }
 
 #[cfg(target_os = "linux")]
 #[test]
-fn reuse_rechecks_manifest_permissions() -> TestResult {
+fn reuse_rejects_shared_writable_manifest_output_or_subdirectory() -> TestResult {
     use std::{io, os::unix::fs::PermissionsExt};
 
     for strict in [false, true] {
         let fixture = Fixture::new()?;
         publish_result(&fixture, &Job::new("publish"), true)?;
-        let existing = super::inspect(&fixture.output, ResultKind::Extract)?;
+        let existing = fixture.inspect()?;
         fs::set_permissions(
             fixture.output.join("manifest.json"),
             fs::Permissions::from_mode(0o664),
         )?;
-
         let error = existing
             .reuse(
                 &fixture.identity,
@@ -100,30 +113,16 @@ fn reuse_rechecks_manifest_permissions() -> TestResult {
             "strict={strict}: {error}"
         );
     }
-    Ok(())
-}
 
-#[cfg(target_os = "linux")]
-#[test]
-fn strict_reuse_rejects_shared_writable_output() -> TestResult {
-    use std::{io, os::unix::fs::PermissionsExt};
-
+    // Matching bytes are insufficient when another user can write the file
     let fixture = Fixture::new()?;
     publish_result(&fixture, &Job::new("publish"), true)?;
     fs::set_permissions(
         fixture.output.join("artifact.bin"),
         fs::Permissions::from_mode(0o664),
     )?;
-    let existing = super::inspect(&fixture.output, ResultKind::Extract)?;
-
-    // Matching bytes are insufficient when another user can write the file
-    let error = existing
-        .reuse(
-            &fixture.identity,
-            Some(&fixture.input),
-            true,
-            &Job::new("reuse"),
-        )
+    let error = fixture
+        .reuse(true)
         .err()
         .ok_or("strict reuse accepted a shared-writable file")?;
     assert_eq!(
@@ -131,22 +130,14 @@ fn strict_reuse_rejects_shared_writable_output() -> TestResult {
         Some(io::ErrorKind::PermissionDenied),
         "{error}"
     );
-    Ok(())
-}
 
-#[cfg(target_os = "linux")]
-#[test]
-fn writable_subdirectory_invalidates_result() -> TestResult {
-    use std::os::unix::fs::PermissionsExt;
-
-    let fixture = Fixture::new()?;
-    publish_result(&fixture, &Job::new("publish"), true)?;
-    let artifact = fixture.output.join("artifact.bin");
+    let sub = Fixture::new()?;
+    publish_result(&sub, &Job::new("publish"), true)?;
+    let artifact = sub.output.join("artifact.bin");
     fs::remove_file(&artifact)?;
     fs::create_dir(&artifact)?;
     fs::set_permissions(&artifact, fs::Permissions::from_mode(0o777))?;
-
-    assert!(super::inspect(&fixture.output, ResultKind::Extract).is_err());
+    assert!(sub.inspect().is_err());
     Ok(())
 }
 
@@ -161,17 +152,7 @@ fn strict_reuse_accepts_publication_with_group_umask() -> TestResult {
         fs::set_permissions(fixture.root.path(), fs::Permissions::from_mode(0o700))?;
         for operation in ["publish", "refresh"] {
             publish_result(&fixture, &Job::new(operation), true)?;
-            let existing = super::inspect(&fixture.output, ResultKind::Extract)?;
-            assert!(
-                existing
-                    .reuse(
-                        &fixture.identity,
-                        Some(&fixture.input),
-                        true,
-                        &Job::new("reuse")
-                    )?
-                    .is_some_and(|result| result.complete)
-            );
+            assert!(fixture.reuse(true)?.is_some_and(|r| r.complete));
         }
         return Ok(());
     }
@@ -202,91 +183,45 @@ fn strict_reuse_rejects_same_length_changes_to_each_non_artifact_output() -> Tes
         publish_result(&fixture, &Job::new("publish"), false)?;
         let path = fixture.output.join(name);
         let mut bytes = fs::read(&path)?;
-        let first = bytes.first_mut().ok_or("test output must not be empty")?;
-        *first ^= 1;
+        *bytes.first_mut().ok_or("test output must not be empty")? ^= 1;
         fs::write(path, bytes)?;
-
-        let existing = super::inspect(&fixture.output, ResultKind::Extract)?;
-        assert!(
-            existing
-                .reuse(
-                    &fixture.identity,
-                    Some(&fixture.input),
-                    true,
-                    &Job::new("reuse")
-                )
-                .is_err(),
-            "strict reuse accepted a same-length change to {name}"
-        );
-        assert!(
-            existing
-                .reuse(
-                    &fixture.identity,
-                    Some(&fixture.input),
-                    false,
-                    &Job::new("reuse")
-                )
-                .is_err(),
-            "fast reuse missed a metadata change to {name}"
-        );
+        let existing = fixture.inspect()?;
+        for strict in [true, false] {
+            assert!(
+                existing
+                    .reuse(
+                        &fixture.identity,
+                        Some(&fixture.input),
+                        strict,
+                        &Job::new("reuse")
+                    )
+                    .is_err(),
+                "reuse (strict={strict}) missed a change to {name}"
+            );
+        }
     }
     Ok(())
 }
 
 #[test]
-fn default_reuse_checks_output_digest() -> TestResult {
-    let fixture = Fixture::new()?;
-    publish_result(&fixture, &Job::new("publish"), false)?;
-    let mut manifest = read_manifest(&fixture.output)?;
-    let summary = json_field_mut(&mut manifest, "/l2solver_result/output_files")?
-        .as_array_mut()
-        .and_then(|outputs| {
-            outputs
-                .iter_mut()
-                .find(|output| output.get("file").and_then(Value::as_str) == Some("summary.txt"))
-        })
-        .ok_or("summary stamp is missing")?;
+fn default_and_strict_reuse_validate_output_digests() -> TestResult {
     // Keep the file intact so only the digest contradicts the result receipt
-    *summary
-        .get_mut("sha256")
-        .ok_or("summary digest is missing")? = Value::String("0".repeat(64));
-    write_manifest(&fixture.output, &manifest)?;
-
-    let existing = super::inspect(&fixture.output, ResultKind::Extract)?;
-    let Err(error) = existing.reuse(
-        &fixture.identity,
-        Some(&fixture.input),
-        false,
-        &Job::new("reuse"),
-    ) else {
+    let wrong = Fixture::new()?;
+    publish_result(&wrong, &Job::new("publish"), false)?;
+    set_summary_digest(&wrong, Value::String("0".repeat(64)))?;
+    let Err(error) = wrong.reuse(false) else {
         return Err("default reuse accepted an incorrect output digest".into());
     };
     assert!(error.to_string().contains("summary.txt"), "{error}");
-    Ok(())
-}
 
-#[test]
-fn unhashed_output_requires_refresh() -> TestResult {
-    let fixture = Fixture::new()?;
-    publish_result(&fixture, &Job::new("publish"), false)?;
-    let mut manifest = read_manifest(&fixture.output)?;
-    let outputs = json_field_mut(&mut manifest, "/l2solver_result/output_files")?
-        .as_array_mut()
-        .ok_or("output stamps are missing")?;
-    let summary = outputs
-        .iter_mut()
-        .find(|output| output.get("file").and_then(Value::as_str) == Some("summary.txt"))
-        .ok_or("summary stamp is missing")?;
-    *summary
-        .get_mut("sha256")
-        .ok_or("summary digest is missing")? = Value::Null;
-    write_manifest(&fixture.output, &manifest)?;
-
-    let existing = super::inspect(&fixture.output, ResultKind::Extract)?;
+    let missing = Fixture::new()?;
+    publish_result(&missing, &Job::new("publish"), false)?;
+    set_summary_digest(&missing, Value::Null)?;
+    let existing = missing.inspect()?;
     for strict in [false, true] {
         let Err(error) = existing.reuse(
-            &fixture.identity,
-            Some(&fixture.input),
+            &missing.identity,
+            Some(&missing.input),
             strict,
             &Job::new("reuse"),
         ) else {
@@ -297,90 +232,95 @@ fn unhashed_output_requires_refresh() -> TestResult {
     Ok(())
 }
 
-#[test]
-fn publication_digest_work_is_counted_without_rehashing_manifest_artifacts() -> TestResult {
-    let fixture = Fixture::new()?;
-    let job = Job::new("publish");
-    publish_result(&fixture, &job, true)?;
-    let mut expected = 0_u64;
-    for name in ["summary.txt", "evidence.jsonl.gz", "limitations.txt"] {
-        expected += fs::metadata(fixture.output.join(name))?.len();
-    }
+fn assert_reuse_digest_budgets(
+    existing: &crate::result_directory::ResultDirectory,
+    fixture: &Fixture,
+    expected: u64,
+    strict: bool,
+) -> TestResult {
+    let memory = MemoryBudget::new(1024 * 1024);
+    let ok_job = Job::with_memory_budget("reuse", &memory);
+    assert!(
+        existing
+            .reuse(&fixture.identity, Some(&fixture.input), strict, &ok_job)?
+            .is_some()
+    );
     assert_eq!(
-        job.snapshot()?.counters.get(&Counter::Bytes),
+        ok_job.snapshot()?.counters.get(&Counter::Bytes),
         Some(&expected)
+    );
+
+    let zero_mem = MemoryBudget::new(0);
+    let Err(error) = existing.reuse(
+        &fixture.identity,
+        Some(&fixture.input),
+        strict,
+        &Job::with_memory_budget("reuse without scratch", &zero_mem),
+    ) else {
+        return Err("reuse ignored its digest buffer budget".into());
+    };
+    assert!(
+        crate::memory_error::find(error.as_ref()).is_some(),
+        "{error}"
     );
     Ok(())
 }
 
 #[test]
-fn publication_digest_buffer_obeys_the_job_memory_budget() -> TestResult {
+fn publication_and_reuse_account_for_digest_reads_and_memory_budgets() -> TestResult {
     let fixture = Fixture::new()?;
-    let memory = MemoryBudget::new(0);
-    let job = Job::with_memory_budget("publish", &memory);
-    let Err(error) = publish_result(&fixture, &job, false) else {
+    let job = Job::new("publish");
+    publish_result(&fixture, &job, true)?;
+    let pub_expected = sum_file_sizes(
+        &fixture.output,
+        &["summary.txt", "evidence.jsonl.gz", "limitations.txt"],
+    )?;
+    assert_eq!(
+        job.snapshot()?.counters.get(&Counter::Bytes),
+        Some(&pub_expected)
+    );
+
+    let denied_pub = Fixture::new()?;
+    let denied_mem = MemoryBudget::new(0);
+    let Err(error) = publish_result(
+        &denied_pub,
+        &Job::with_memory_budget("publish", &denied_mem),
+        false,
+    ) else {
         return Err("publication ignored its digest buffer budget".into());
     };
     assert!(
         crate::memory_error::find(error.as_ref()).is_some(),
         "{error}"
     );
-    assert!(!fixture.output.exists());
-    Ok(())
-}
+    assert!(!denied_pub.output.exists());
 
-#[test]
-fn reuse_accounts_for_output_hash_reads() -> TestResult {
-    let fixture = Fixture::new()?;
-    publish_result(&fixture, &Job::new("publish"), false)?;
-    let existing = super::inspect(&fixture.output, ResultKind::Extract)?;
-    let mut expected = 0_u64;
-    for name in [
-        "artifact.bin",
-        "summary.txt",
-        "evidence.jsonl.gz",
-        "limitations.txt",
-    ] {
-        expected += fs::metadata(fixture.output.join(name))?.len();
-    }
+    let reuse_fixture = Fixture::new()?;
+    publish_result(&reuse_fixture, &Job::new("publish"), false)?;
+    let existing = reuse_fixture.inspect()?;
+    let expected = sum_file_sizes(
+        &reuse_fixture.output,
+        &[
+            "artifact.bin",
+            "summary.txt",
+            "evidence.jsonl.gz",
+            "limitations.txt",
+        ],
+    )?;
     for strict in [false, true] {
-        let memory = MemoryBudget::new(1024 * 1024);
-        let job = Job::with_memory_budget("reuse", &memory);
-        assert!(
-            existing
-                .reuse(&fixture.identity, Some(&fixture.input), strict, &job)?
-                .is_some()
-        );
-        assert_eq!(
-            job.snapshot()?.counters.get(&Counter::Bytes),
-            Some(&expected)
-        );
-
-        let denied_memory = MemoryBudget::new(0);
-        let denied_job = Job::with_memory_budget("reuse without scratch", &denied_memory);
-        let Err(error) =
-            existing.reuse(&fixture.identity, Some(&fixture.input), strict, &denied_job)
-        else {
-            return Err("reuse ignored its digest buffer budget".into());
-        };
-        assert!(
-            crate::memory_error::find(error.as_ref()).is_some(),
-            "{error}"
-        );
+        assert_reuse_digest_budgets(&existing, &reuse_fixture, expected, strict)?;
     }
-    Ok(())
-}
 
-#[test]
-fn cancelled_job_stops_strict_result_reuse() -> TestResult {
-    let fixture = Fixture::new()?;
-    publish_result(&fixture, &Job::new("publish"), false)?;
-    let existing = super::inspect(&fixture.output, ResultKind::Extract)?;
-    let job = Job::new("cancelled reuse");
-    job.request_cancel();
+    let cancelled = Job::new("cancelled reuse");
+    cancelled.request_cancel();
     assert!(
         existing
-            .reuse(&fixture.identity, Some(&fixture.input), true, &job)
+            .reuse(
+                &reuse_fixture.identity,
+                Some(&reuse_fixture.input),
+                true,
+                &cancelled
+            )
             .is_err()
     );
     Ok(())
@@ -390,7 +330,7 @@ fn cancelled_job_stops_strict_result_reuse() -> TestResult {
 fn named_output_recheck_rejects_replacement_of_the_held_file() -> TestResult {
     let fixture = Fixture::new()?;
     publish_result(&fixture, &Job::new("publish"), false)?;
-    let existing = super::inspect(&fixture.output, ResultKind::Extract)?;
+    let existing = fixture.inspect()?;
     let super::super::manifest::DirectoryState::Owned { prepared, .. } = &existing.state else {
         return Err("published result should be owned".into());
     };

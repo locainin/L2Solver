@@ -1,5 +1,7 @@
 use super::super::budget::{ObjectFileSnapshot, StableObject};
 use super::retain_stable_objects;
+#[cfg(unix)]
+use l2_workbench::tshark::{ScopeReceipt, ScopeUsage};
 use std::{
     error::Error,
     fs,
@@ -15,22 +17,111 @@ fn deadline() -> Instant {
     Instant::now() + Duration::from_secs(5)
 }
 
-#[test]
-fn object_profile_collision_limit() -> Result<(), Box<dyn Error>> {
+#[cfg(unix)]
+fn http_fixture() -> Result<(tempfile::TempDir, PathBuf, PathBuf), Box<dyn Error>> {
     let temporary = tempfile::tempdir()?;
-    let profile = super::super::profile::create_profile(temporary.path(), Some(16_384))?;
-    let environment = super::super::profile::profile_environment(&profile);
-    let config = environment
-        .iter()
+    let root = temporary.path().join("objects");
+    let protocol = root.join("http");
+    fs::create_dir_all(&protocol)?;
+    Ok((temporary, root, protocol))
+}
+
+fn read_profile_preferences(
+    profile: &super::super::profile::Profile,
+) -> Result<String, Box<dyn Error>> {
+    let config = super::super::profile::profile_environment(profile)
+        .into_iter()
         .find(|(name, _)| name == "WIRESHARK_CONFIG_DIR")
         .map(|(_, value)| PathBuf::from(value))
         .ok_or("profile configuration directory missing")?;
-    let preferences = fs::read_to_string(
+    Ok(fs::read_to_string(
         config
             .join("profiles")
             .join(super::super::profile::PROFILE)
             .join("preferences"),
-    )?;
+    )?)
+}
+
+#[cfg(unix)]
+fn clean_scope() -> ScopeReceipt {
+    ScopeReceipt {
+        memory_max_bytes: 4,
+        memory_high_bytes: 3,
+        swap_max_bytes: 0,
+        tasks_max: 2,
+        effective_memory_max_bytes: 4,
+        effective_memory_high_bytes: 3,
+        effective_swap_max_bytes: 0,
+        effective_tasks_max: 2,
+        usage: Some(ScopeUsage {
+            memory_peak_bytes: None,
+            tasks_peak: None,
+            memory_events: Some(l2_workbench::job::CgroupMemoryEvents::default()),
+            tasks_max_events: Some(0),
+            observed_after_stop: true,
+            observed_while_frozen: false,
+        }),
+    }
+}
+
+#[cfg(unix)]
+fn ok_stream(
+    stderr: &[u8],
+    stderr_truncated: bool,
+    objects: Vec<StableObject>,
+    unsafe_entries: bool,
+    scope: Option<ScopeReceipt>,
+) -> super::process::StreamOutput {
+    use std::os::unix::process::ExitStatusExt;
+
+    super::process::StreamOutput {
+        stderr: stderr.to_vec(),
+        stderr_truncated,
+        status: std::process::ExitStatus::from_raw(0),
+        object_usage: super::ObjectExportUsage::default(),
+        objects,
+        unsafe_entries,
+        scope,
+    }
+}
+
+#[cfg(unix)]
+fn resolve_http(
+    output: Result<super::process::StreamOutput, super::process::ProcessError>,
+    root: &Path,
+    snapshot: &Path,
+    protocol: PathBuf,
+    limit_deadline: Instant,
+    scope: Option<&ScopeReceipt>,
+) -> Result<super::ResolvedObjectExport, Box<dyn Error>> {
+    super::resolve_object_export(
+        output,
+        root,
+        snapshot,
+        &[(String::from("http"), protocol)],
+        limit_deadline,
+        None,
+        scope,
+    )
+}
+
+#[cfg(unix)]
+fn stable_object(root: &Path, path: &Path) -> Result<StableObject, Box<dyn Error>> {
+    let relative_path = path.strip_prefix(root)?.to_owned();
+    let metadata = fs::symlink_metadata(path)?;
+    let snapshot = ObjectFileSnapshot::from_metadata(&metadata)
+        .ok_or("fixture must be a private regular file")?;
+    Ok(StableObject {
+        relative_path,
+        snapshot,
+    })
+}
+
+#[test]
+fn object_profile_collision_limit() -> Result<(), Box<dyn Error>> {
+    let temporary = tempfile::tempdir()?;
+    let profile = super::super::profile::create_profile(temporary.path(), Some(16_384))?;
+    let preferences = read_profile_preferences(&profile)?;
     assert!(
         preferences
             .lines()
@@ -50,9 +141,7 @@ fn object_profile_collision_limit() -> Result<(), Box<dyn Error>> {
 #[cfg(unix)]
 #[test]
 fn export_diagnostics() -> Result<(), Box<dyn Error>> {
-    use std::os::unix::process::ExitStatusExt;
-
-    for (diagnostic, truncated, partial) in [
+    let cases = [
         ("", false, false),
         ("tshark: informational message\n", false, false),
         (
@@ -66,36 +155,25 @@ fn export_diagnostics() -> Result<(), Box<dyn Error>> {
             true,
         ),
         ("informational tail", true, true),
-    ] {
-        let temporary = tempfile::tempdir()?;
-        let root = temporary.path().join("objects");
-        let protocol = root.join("http");
-        fs::create_dir_all(&protocol)?;
-        let output = super::process::StreamOutput {
-            stderr: diagnostic.as_bytes().to_vec(),
-            stderr_truncated: truncated,
-            status: std::process::ExitStatus::from_raw(0),
-            object_usage: super::ObjectExportUsage::default(),
-            objects: Vec::new(),
-            unsafe_entries: false,
-            scope: None,
-        };
-        let result = super::resolve_object_export(
+    ];
+    for (diagnostic, truncated, partial) in cases {
+        let (temporary, root, protocol) = http_fixture()?;
+        let output = ok_stream(diagnostic.as_bytes(), truncated, Vec::new(), false, None);
+        let result = resolve_http(
             Ok(output),
             &root,
             &temporary.path().join("snapshot"),
-            &[(String::from("http"), protocol)],
+            protocol,
             deadline(),
-            None,
             Some(&clean_scope()),
         )?;
+        let expected = if partial {
+            super::ObjectExportStatus::Partial
+        } else {
+            super::ObjectExportStatus::Complete
+        };
         assert_eq!(
-            result.status,
-            if partial {
-                super::ObjectExportStatus::Partial
-            } else {
-                super::ObjectExportStatus::Complete
-            },
+            result.status, expected,
             "{diagnostic:?}, truncated={truncated}"
         );
         if partial && !truncated {
@@ -108,29 +186,6 @@ fn export_diagnostics() -> Result<(), Box<dyn Error>> {
         }
     }
     Ok(())
-}
-
-fn clean_scope() -> l2_workbench::tshark::ScopeReceipt {
-    use l2_workbench::tshark::{ScopeReceipt, ScopeUsage};
-
-    ScopeReceipt {
-        memory_max_bytes: 4,
-        memory_high_bytes: 3,
-        swap_max_bytes: 0,
-        tasks_max: 2,
-        effective_memory_max_bytes: 4,
-        effective_memory_high_bytes: 3,
-        effective_swap_max_bytes: 0,
-        effective_tasks_max: 2,
-        usage: Some(ScopeUsage {
-            memory_peak_bytes: None,
-            tasks_peak: None,
-            memory_events: Some(l2_workbench::job::CgroupMemoryEvents::default()),
-            tasks_max_events: Some(0),
-            observed_after_stop: true,
-            observed_while_frozen: false,
-        }),
-    }
 }
 
 #[test]
@@ -175,7 +230,7 @@ fn inventory_interruption() {
 #[cfg(unix)]
 #[test]
 fn export_completion_invariants() -> Result<(), Box<dyn Error>> {
-    use std::os::unix::{fs::symlink, process::ExitStatusExt};
+    use std::os::unix::fs::symlink;
 
     // Make one condition fail at a time so no other failure can hide it
     for mode in [
@@ -209,22 +264,12 @@ fn export_completion_invariants() -> Result<(), Box<dyn Error>> {
             // A later rewrite must not remain in the completed export
             fs::write(&object, b"changed after the scan")?;
         }
-        let output = super::process::StreamOutput {
-            stderr: Vec::new(),
-            stderr_truncated: false,
-            status: std::process::ExitStatus::from_raw(0),
-            object_usage: super::ObjectExportUsage::default(),
-            objects,
-            unsafe_entries: mode == "unsafe",
-            scope: None,
-        };
-        let result = super::resolve_object_export(
-            Ok(output),
+        let result = resolve_http(
+            Ok(ok_stream(b"", false, objects, mode == "unsafe", None)),
             &object_root,
             &temporary.path().join("verified-objects"),
-            &[(String::from("http"), protocol_root)],
+            protocol_root,
             deadline(),
-            None,
             Some(&clean_scope()),
         )?;
 
@@ -247,9 +292,8 @@ fn export_completion_invariants() -> Result<(), Box<dyn Error>> {
 #[test]
 fn upstream_inventory() -> Result<(), Box<dyn Error>> {
     let output = "tshark: The available export object types for the \"--export-objects\" option are:\n     dicom\n     ftp-data\n     http\n     imf\n     smb\n     tftp\n     x509af\n     zipfile\n";
-    let types = super::parse_types(output)?;
     assert_eq!(
-        types,
+        super::parse_types(output)?,
         [
             "dicom", "ftp-data", "http", "imf", "smb", "tftp", "x509af", "zipfile"
         ]
@@ -321,15 +365,9 @@ fn late_regular_object() -> Result<(), Box<dyn Error>> {
 fn run_fake_export(
     mode: &str,
 ) -> Result<(tempfile::TempDir, PathBuf, super::ResolvedObjectExport), Box<dyn Error>> {
-    use std::{
-        ffi::OsString,
-        time::{Duration, Instant},
-    };
+    use std::ffi::OsString;
 
-    let temporary = tempfile::tempdir()?;
-    let object_root = temporary.path().join("objects");
-    let protocol_root = object_root.join("http");
-    fs::create_dir_all(&protocol_root)?;
+    let (temporary, object_root, protocol_root) = http_fixture()?;
     let outside = temporary.path().join("outside.bin");
     fs::write(&outside, b"host secret")?;
     let script = r#"
@@ -345,26 +383,24 @@ fn run_fake_export(
         esac
         exit 0
     "#;
-    let arguments = [OsString::from("-c"), OsString::from(script)];
-    let environment = [
-        (OsString::from("MODE"), OsString::from(mode)),
-        (
-            OsString::from("OUTPUT_DIR"),
-            protocol_root.as_os_str().to_owned(),
-        ),
-        (
-            OsString::from("OUTPUT_ROOT"),
-            object_root.as_os_str().to_owned(),
-        ),
-        (OsString::from("OUTSIDE"), outside.as_os_str().to_owned()),
-    ];
     let output = super::process::run_streaming(
         Path::new("/bin/sh"),
-        &arguments,
-        &environment,
+        &[OsString::from("-c"), OsString::from(script)],
+        &[
+            (OsString::from("MODE"), OsString::from(mode)),
+            (
+                OsString::from("OUTPUT_DIR"),
+                protocol_root.as_os_str().to_owned(),
+            ),
+            (
+                OsString::from("OUTPUT_ROOT"),
+                object_root.as_os_str().to_owned(),
+            ),
+            (OsString::from("OUTSIDE"), outside.as_os_str().to_owned()),
+        ],
         super::StreamingPolicy {
             stderr_maximum: 1024,
-            deadline: Instant::now() + Duration::from_secs(5),
+            deadline: deadline(),
             object_root: &object_root,
             protocol_directory_count: 1,
             object_budget: super::ObjectExportBudget {
@@ -374,13 +410,12 @@ fn run_fake_export(
             job: None,
         },
     );
-    let result = super::resolve_object_export(
+    let result = resolve_http(
         output,
         &object_root,
         &temporary.path().join("verified-objects"),
-        &[(String::from("http"), protocol_root)],
+        protocol_root,
         deadline(),
-        None,
         Some(&clean_scope()),
     )?;
     Ok((temporary, object_root, result))
@@ -411,13 +446,7 @@ fn cancelled_object_export_preserves_the_job_cancellation_type() -> Result<(), B
 fn partial_snapshot_keeps_only_unchanged_regular_files() -> Result<(), Box<dyn Error>> {
     use std::os::unix::fs::symlink;
 
-    let temporary = tempfile::tempdir()?;
-    let object_root = temporary.path().join("objects");
-    let protocol_root = object_root.join("http");
-    let snapshot_root = temporary.path().join("partial-objects");
-    fs::create_dir(&object_root)?;
-    fs::create_dir(&protocol_root)?;
-
+    let (temporary, object_root, protocol_root) = http_fixture()?;
     let complete_path = protocol_root.join("complete.bin");
     let changed_path = protocol_root.join("changed.bin");
     let replaced_path = protocol_root.join("replaced.bin");
@@ -438,12 +467,11 @@ fn partial_snapshot_keeps_only_unchanged_regular_files() -> Result<(), Box<dyn E
     fs::remove_file(&replaced_path)?;
     symlink(&complete_path, &replaced_path)?;
 
-    let allowed = [(String::from("http"), protocol_root)];
     let snapshot = retain_stable_objects(
         &object_root,
-        &snapshot_root,
+        &temporary.path().join("partial-objects"),
         &stable_objects,
-        &allowed,
+        &[(String::from("http"), protocol_root)],
         deadline(),
         None,
     )?;
@@ -483,11 +511,10 @@ fn snapshot_copies_across_filesystems() -> Result<(), Box<dyn Error>> {
     fs::create_dir(&protocol_root)?;
     let object = protocol_root.join("object.bin");
     fs::write(&object, b"tmpfs object")?;
-    let stable = stable_object(object_root, &object)?;
     let snapshot = retain_stable_objects(
         object_root,
         &temporary_snapshot.path().join("objects"),
-        &[stable],
+        &[stable_object(object_root, &object)?],
         &[(String::from("http"), protocol_root)],
         deadline(),
         None,
@@ -503,10 +530,7 @@ fn snapshot_copies_across_filesystems() -> Result<(), Box<dyn Error>> {
 #[cfg(unix)]
 #[test]
 fn snapshot_deadline_and_cancellation() -> Result<(), Box<dyn Error>> {
-    let temporary = tempfile::tempdir()?;
-    let object_root = temporary.path().join("objects");
-    let protocol_root = object_root.join("http");
-    fs::create_dir_all(&protocol_root)?;
+    let (temporary, object_root, protocol_root) = http_fixture()?;
     let object = protocol_root.join("object.bin");
     fs::write(&object, b"stable object")?;
     let stable = stable_object(&object_root, &object)?;
@@ -562,30 +586,21 @@ fn snapshot_disk_full() -> Result<(), Box<dyn Error>> {
 #[cfg(unix)]
 #[test]
 fn expired_snapshot_is_partial() -> Result<(), Box<dyn Error>> {
-    use std::os::unix::process::ExitStatusExt;
-
-    let temporary = tempfile::tempdir()?;
-    let root = temporary.path().join("objects");
-    let protocol = root.join("http");
-    fs::create_dir_all(&protocol)?;
+    let (temporary, root, protocol) = http_fixture()?;
     let object = protocol.join("object.bin");
     fs::write(&object, b"finished")?;
-    let output = super::process::StreamOutput {
-        stderr: Vec::new(),
-        stderr_truncated: false,
-        status: std::process::ExitStatus::from_raw(0),
-        object_usage: super::ObjectExportUsage::default(),
-        objects: vec![stable_object(&root, &object)?],
-        unsafe_entries: false,
-        scope: None,
-    };
-    let result = super::resolve_object_export(
-        Ok(output),
+    let result = resolve_http(
+        Ok(ok_stream(
+            b"",
+            false,
+            vec![stable_object(&root, &object)?],
+            false,
+            None,
+        )),
         &root,
         &temporary.path().join("snapshot"),
-        &[(String::from("http"), protocol)],
+        protocol,
         Instant::now(),
-        None,
         Some(&clean_scope()),
     )?;
     assert_eq!(result.status, super::ObjectExportStatus::Partial);
@@ -598,10 +613,44 @@ fn expired_snapshot_is_partial() -> Result<(), Box<dyn Error>> {
 }
 
 #[cfg(target_os = "linux")]
+fn scope_with(mutate: impl FnOnce(&mut ScopeUsage)) -> Result<ScopeReceipt, Box<dyn Error>> {
+    let mut receipt = clean_scope();
+    mutate(receipt.usage.as_mut().ok_or("scope usage missing")?);
+    Ok(receipt)
+}
+
+#[cfg(target_os = "linux")]
+fn scope_result(
+    receipt: Option<ScopeReceipt>,
+) -> Result<(super::ObjectExportStatus, Vec<String>), Box<dyn Error>> {
+    let (temporary, root, protocol) = http_fixture()?;
+    let object = protocol.join("object.bin");
+    fs::write(&object, b"finished")?;
+    let result = resolve_http(
+        Ok(ok_stream(
+            b"",
+            false,
+            vec![stable_object(&root, &object)?],
+            false,
+            receipt,
+        )),
+        &root,
+        &temporary.path().join("snapshot"),
+        protocol,
+        deadline(),
+        receipt.as_ref(),
+    )?;
+    let (_, directory) = result.directories.first().ok_or("snapshot missing")?;
+    assert_eq!(fs::read(directory.join("object.bin"))?, b"finished");
+    Ok((result.status, result.issues))
+}
+
+#[cfg(target_os = "linux")]
 #[test]
 fn scope_resource_limits() -> Result<(), Box<dyn Error>> {
     use l2_workbench::job::CgroupMemoryEvents;
-    for (name, events, task_events, partial) in [
+
+    let cases = [
         (
             "memory pressure",
             CgroupMemoryEvents {
@@ -631,11 +680,12 @@ fn scope_resource_limits() -> Result<(), Box<dyn Error>> {
             true,
         ),
         ("task limit", CgroupMemoryEvents::default(), 1, true),
-    ] {
-        let mut receipt = clean_scope();
-        let usage = receipt.usage.as_mut().ok_or("scope usage missing")?;
-        usage.memory_events = Some(events);
-        usage.tasks_max_events = Some(task_events);
+    ];
+    for (name, events, task_events, partial) in cases {
+        let receipt = scope_with(|usage| {
+            usage.memory_events = Some(events);
+            usage.tasks_max_events = Some(task_events);
+        })?;
         let (status, issues) = scope_result(Some(receipt))?;
         let expected = if partial {
             super::ObjectExportStatus::Partial
@@ -651,30 +701,13 @@ fn scope_resource_limits() -> Result<(), Box<dyn Error>> {
 #[cfg(target_os = "linux")]
 #[test]
 fn scope_counter_availability() -> Result<(), Box<dyn Error>> {
-    let mut missing_memory = clean_scope();
-    missing_memory
-        .usage
-        .as_mut()
-        .ok_or("usage missing")?
-        .memory_events = None;
-    let mut missing_tasks = clean_scope();
-    missing_tasks
-        .usage
-        .as_mut()
-        .ok_or("usage missing")?
-        .tasks_max_events = None;
-    let mut before_stop = clean_scope();
-    before_stop
-        .usage
-        .as_mut()
-        .ok_or("usage missing")?
-        .observed_after_stop = false;
-    for receipt in [
+    let receipts = [
         None,
-        Some(missing_memory),
-        Some(missing_tasks),
-        Some(before_stop),
-    ] {
+        Some(scope_with(|usage| usage.memory_events = None)?),
+        Some(scope_with(|usage| usage.tasks_max_events = None)?),
+        Some(scope_with(|usage| usage.observed_after_stop = false)?),
+    ];
+    for receipt in receipts {
         let (status, issues) = scope_result(receipt)?;
         assert_eq!(status, super::ObjectExportStatus::Partial);
         assert!(
@@ -689,49 +722,14 @@ fn scope_counter_availability() -> Result<(), Box<dyn Error>> {
 #[cfg(target_os = "linux")]
 #[test]
 fn frozen_scope_counters() -> Result<(), Box<dyn Error>> {
-    let mut receipt = clean_scope();
-    let usage = receipt.usage.as_mut().ok_or("scope usage missing")?;
-    usage.observed_after_stop = false;
-    usage.observed_while_frozen = true;
+    let receipt = scope_with(|usage| {
+        usage.observed_after_stop = false;
+        usage.observed_while_frozen = true;
+    })?;
     let (status, issues) = scope_result(Some(receipt))?;
     assert_eq!(status, super::ObjectExportStatus::Complete);
     assert_eq!(issues, Vec::<String>::new());
     Ok(())
-}
-
-#[cfg(target_os = "linux")]
-fn scope_result(
-    receipt: Option<l2_workbench::tshark::ScopeReceipt>,
-) -> Result<(super::ObjectExportStatus, Vec<String>), Box<dyn Error>> {
-    use std::os::unix::process::ExitStatusExt;
-
-    let temporary = tempfile::tempdir()?;
-    let root = temporary.path().join("objects");
-    let protocol = root.join("http");
-    fs::create_dir_all(&protocol)?;
-    let object = protocol.join("object.bin");
-    fs::write(&object, b"finished")?;
-    let output = super::process::StreamOutput {
-        stderr: Vec::new(),
-        stderr_truncated: false,
-        status: std::process::ExitStatus::from_raw(0),
-        object_usage: super::ObjectExportUsage::default(),
-        objects: vec![stable_object(&root, &object)?],
-        unsafe_entries: false,
-        scope: receipt,
-    };
-    let result = super::resolve_object_export(
-        Ok(output),
-        &root,
-        &temporary.path().join("snapshot"),
-        &[(String::from("http"), protocol)],
-        deadline(),
-        None,
-        receipt.as_ref(),
-    )?;
-    let (_, directory) = result.directories.first().ok_or("snapshot missing")?;
-    assert_eq!(fs::read(directory.join("object.bin"))?, b"finished");
-    Ok((result.status, result.issues))
 }
 
 #[cfg(unix)]
@@ -758,16 +756,11 @@ impl StopCause {
         match self {
             Self::FailedExit => {
                 let status = std::process::ExitStatus::from_raw(7 << 8);
+                let mut stream = ok_stream(b"export denied", false, vec![stable], false, None);
+                stream.status = status;
+                stream.object_usage = usage;
                 (
-                    Ok(super::process::StreamOutput {
-                        stderr: b"export denied".to_vec(),
-                        stderr_truncated: false,
-                        status,
-                        object_usage: usage,
-                        objects: vec![stable],
-                        unsafe_entries: false,
-                        scope: None,
-                    }),
+                    Ok(stream),
                     format!("TShark object export failed with exit status {status}: export denied"),
                 )
             }
@@ -807,12 +800,7 @@ impl StopCause {
 #[test]
 fn partial_export_receipt() -> Result<(), Box<dyn Error>> {
     for stop in [StopCause::FailedExit, StopCause::Limit, StopCause::Timeout] {
-        let temporary = tempfile::tempdir()?;
-        let object_root = temporary.path().join("objects");
-        let protocol_root = object_root.join("http");
-        let snapshot_root = temporary.path().join("partial-objects");
-        fs::create_dir(&object_root)?;
-        fs::create_dir(&protocol_root)?;
+        let (temporary, object_root, protocol_root) = http_fixture()?;
         let stable_path = protocol_root.join("stable.bin");
         let unfinished_path = protocol_root.join("unfinished.bin");
         fs::write(&stable_path, b"stable object")?;
@@ -827,13 +815,12 @@ fn partial_export_receipt() -> Result<(), Box<dyn Error>> {
         };
         let (output, cause) = stop.output(usage, stable);
 
-        let partial = super::resolve_object_export(
+        let partial = resolve_http(
             output,
             &object_root,
-            &snapshot_root,
-            &[(String::from("http"), protocol_root.clone())],
+            &temporary.path().join("partial-objects"),
+            protocol_root.clone(),
             deadline(),
-            None,
             Some(&clean_scope()),
         )?;
 
@@ -872,16 +859,4 @@ fn partial_export_receipt() -> Result<(), Box<dyn Error>> {
         );
     }
     Ok(())
-}
-
-#[cfg(unix)]
-fn stable_object(root: &Path, path: &Path) -> Result<StableObject, Box<dyn Error>> {
-    let relative_path = path.strip_prefix(root)?.to_owned();
-    let metadata = fs::symlink_metadata(path)?;
-    let snapshot = ObjectFileSnapshot::from_metadata(&metadata)
-        .ok_or("fixture must be a private regular file")?;
-    Ok(StableObject {
-        relative_path,
-        snapshot,
-    })
 }
