@@ -6,7 +6,7 @@ pub mod captures;
 #[path = "reader/boundaries.rs"]
 mod boundaries;
 #[path = "reader/common.rs"]
-mod common;
+pub mod common;
 #[path = "reader/endian.rs"]
 mod endian;
 #[path = "reader/errors.rs"]

@@ -7,55 +7,61 @@ use l2_pcap::{
 };
 use std::io::{self, Cursor, Write};
 
-const SOURCE: InterfaceId = InterfaceId {
+type TestResult<T = ()> = Result<T, Box<dyn std::error::Error>>;
+
+const MAX: u64 = MAX_EVIDENCE_OUTPUT_BYTES;
+const SRC: InterfaceId = InterfaceId {
     section: 7,
     index: 3,
 };
+const US: TimestampResolution = TimestampResolution::MICROSECOND;
+const UNK_D: Direction = Direction::Unknown;
+const UNK_F: FcsStatus = FcsStatus::Unknown;
 
-fn config(fcs: FcsStatus) -> Result<InterfaceConfig, Box<dyn std::error::Error>> {
-    Ok(InterfaceConfig::new(
-        65_535,
-        TimestampResolution::decimal(6)?,
-        -2,
-        fcs,
-    )?)
+fn cfg(fcs: FcsStatus) -> TestResult<InterfaceConfig> {
+    Ok(InterfaceConfig::new(65_535, US, -2, fcs)?)
 }
 
-fn frame(
+fn pkt_at(
+    iface: InterfaceId,
     bytes: &[u8],
-    direction: Direction,
+    res: TimestampResolution,
+    off: i64,
+    dir: Direction,
     fcs: FcsStatus,
     vlan: Option<VlanAuxData>,
-) -> Result<CapturedFrame, Box<dyn std::error::Error>> {
-    let timestamp = CaptureTimestamp::new(
-        0x0102_0304_0506_0708,
-        TimestampResolution::decimal(6)?,
-        -2,
-        TimestampSource::Unknown,
-    );
-    let metadata = CaptureMetadata::new(
-        SOURCE,
-        u32::try_from(bytes.len())?,
-        None,
-        Some(timestamp),
-        direction,
-        vlan,
-        fcs,
-    );
-    Ok(CapturedFrame::new(bytes.to_vec(), metadata)?)
+) -> TestResult<CapturedFrame> {
+    let ts = CaptureTimestamp::new(0x0102_0304_0506_0708, res, off, TimestampSource::Unknown);
+    let len = u32::try_from(bytes.len())?;
+    let meta = CaptureMetadata::new(iface, len, None, Some(ts), dir, vlan, fcs);
+    Ok(CapturedFrame::new(bytes.to_vec(), meta)?)
+}
+
+fn pkt(bytes: &[u8], dir: Direction, fcs: FcsStatus) -> TestResult<CapturedFrame> {
+    pkt_at(SRC, bytes, US, -2, dir, fcs, None)
+}
+
+fn vec_writer(limit: u64) -> Result<PcapNgWriter<Vec<u8>>, WriterError> {
+    PcapNgWriter::new(Vec::new(), limit)
+}
+
+fn decode_only(bytes: Vec<u8>) -> TestResult<CapturedFrame> {
+    let mut r = PcapNgReader::new(Cursor::new(bytes))?;
+    let f = r.next_packet()?.ok_or("missing packet")?;
+    assert_eq!(r.next_packet()?, None);
+    Ok(f)
 }
 
 #[test]
-fn emits_little_endian_section_header() -> Result<(), Box<dyn std::error::Error>> {
-    let mut writer = PcapNgWriter::new(Vec::new(), MAX_EVIDENCE_OUTPUT_BYTES)?;
-    writer.finish()?;
+fn emits_little_endian_section_header() -> TestResult {
+    let mut w = vec_writer(MAX)?;
+    w.finish()?;
     assert!(matches!(
-        writer.add_interface(SOURCE, config(FcsStatus::Unknown)?),
+        w.add_interface(SRC, cfg(UNK_F)?),
         Err(WriterError::Finished)
     ));
-
     assert_eq!(
-        writer.into_inner(),
+        w.into_inner(),
         [
             0x0a, 0x0d, 0x0d, 0x0a, 0x1c, 0x00, 0x00, 0x00, 0x4d, 0x3c, 0x2b, 0x1a, 0x01, 0x00,
             0x00, 0x00, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0x1c, 0x00, 0x00, 0x00,
@@ -65,202 +71,147 @@ fn emits_little_endian_section_header() -> Result<(), Box<dyn std::error::Error>
 }
 
 #[test]
-fn round_trip_preserves_packet_metadata() -> Result<(), Box<dyn std::error::Error>> {
-    let declared_fcs = FcsStatus::present(4)?;
-    let mut writer = PcapNgWriter::new(Vec::new(), MAX_EVIDENCE_OUTPUT_BYTES)?;
-    assert_eq!(writer.add_interface(SOURCE, config(declared_fcs)?)?, 0);
-    assert_eq!(writer.interface_count(), 1);
-    writer.write_frame(&frame(
-        &[1, 2, 3, 4, 5],
-        Direction::Inbound,
-        declared_fcs,
-        None,
-    )?)?;
-    writer.finish()?;
-    writer.finish()?;
+fn round_trip_preserves_packet_metadata() -> TestResult {
+    let fcs = FcsStatus::present(4)?;
+    let mut w = vec_writer(MAX)?;
+    assert_eq!(w.add_interface(SRC, cfg(fcs)?)?, 0);
+    assert_eq!(w.interface_count(), 1);
+    w.write_frame(&pkt(&[1, 2, 3, 4, 5], Direction::Inbound, fcs)?)?;
+    w.finish()?;
+    w.finish()?;
+    assert_eq!(w.packet_count(), 1);
 
-    assert_eq!(writer.packet_count(), 1);
-    let bytes = writer.into_inner();
-    let mut reader = PcapNgReader::new(Cursor::new(bytes))?;
-    let decoded = reader.next_packet()?.ok_or("missing packet")?;
-    let metadata = decoded.metadata();
-
-    assert_eq!(decoded.bytes(), [1, 2, 3, 4, 5]);
-    assert_eq!(metadata.original_len(), 5);
+    let f = decode_only(w.into_inner())?;
+    let m = f.metadata();
+    assert_eq!(f.bytes(), [1, 2, 3, 4, 5]);
+    assert_eq!(m.original_len(), 5);
     assert_eq!(
-        metadata.interface(),
+        m.interface(),
         InterfaceId {
             section: 0,
             index: 0
         }
     );
-    assert_eq!(metadata.direction(), Direction::Inbound);
-    assert_eq!(metadata.fcs(), declared_fcs);
-    let timestamp = metadata.timestamp().ok_or("missing timestamp")?;
-    assert_eq!(timestamp.ticks(), 0x0102_0304_0506_0708);
-    assert_eq!(timestamp.resolution(), TimestampResolution::MICROSECOND);
-    assert_eq!(timestamp.offset_seconds(), -2);
-    assert_eq!(reader.next_packet()?, None);
-    Ok(())
-}
-
-#[test]
-fn preflights_interface_without_output() -> Result<(), Box<dyn std::error::Error>> {
-    let packet = frame(&[1], Direction::Inbound, FcsStatus::Unknown, None)?;
-    let configuration = config(FcsStatus::Unknown)?;
-    let mut writer = PcapNgWriter::new(Vec::new(), MAX_EVIDENCE_OUTPUT_BYTES)?;
-    let before = writer.bytes_written();
-
-    let prospective = writer.preflight_interface_and_frame(SOURCE, configuration, &packet)?;
-    assert!(prospective > before);
-    assert_eq!(writer.bytes_written(), before);
-    assert_eq!(writer.interface_count(), 0);
-    assert_eq!(writer.packet_count(), 0);
-
+    assert_eq!((m.direction(), m.fcs()), (Direction::Inbound, fcs));
+    let ts = m.timestamp().ok_or("missing timestamp")?;
     assert_eq!(
-        writer.add_interface_and_write_frame(SOURCE, configuration, &packet)?,
-        0
+        (ts.ticks(), ts.resolution(), ts.offset_seconds()),
+        (0x0102_0304_0506_0708, US, -2)
     );
-    assert_eq!(writer.bytes_written(), prospective);
-    assert_eq!(writer.interface_count(), 1);
-    assert_eq!(writer.packet_count(), 1);
     Ok(())
 }
 
 #[test]
-fn preflight_rejects_invalid_packet() -> Result<(), Box<dyn std::error::Error>> {
-    let packet = frame(&[1], Direction::Outbound, FcsStatus::Absent, None)?;
-    let configuration = config(FcsStatus::Absent)?;
-    let writer = PcapNgWriter::new(Vec::new(), MAX_EVIDENCE_OUTPUT_BYTES)?;
-    let before = writer.bytes_written();
+fn preflights_interface_and_rejects_invalid_packet() -> TestResult {
+    let p = pkt(&[1], Direction::Inbound, UNK_F)?;
+    let c = cfg(UNK_F)?;
+    let mut w = vec_writer(MAX)?;
+    let before = w.bytes_written();
+    let prospective = w.preflight_interface_and_frame(SRC, c, &p)?;
+    assert!(prospective > before);
+    assert_eq!(
+        (w.bytes_written(), w.interface_count(), w.packet_count()),
+        (before, 0, 0)
+    );
+    assert_eq!(w.add_interface_and_write_frame(SRC, c, &p)?, 0);
+    assert_eq!(
+        (w.bytes_written(), w.interface_count(), w.packet_count()),
+        (prospective, 1, 1)
+    );
 
-    assert!(matches!(
-        writer.preflight_interface_and_frame(SOURCE, configuration, &packet),
-        Err(WriterError::UnrepresentablePacketFlags)
-    ));
-    assert_eq!(writer.bytes_written(), before);
-    assert_eq!(writer.interface_count(), 0);
-    assert_eq!(writer.packet_count(), 0);
+    let bad = pkt(&[1], Direction::Outbound, FcsStatus::Absent)?;
+    let w = vec_writer(MAX)?;
+    let b = w.bytes_written();
+    let res = w.preflight_interface_and_frame(SRC, cfg(FcsStatus::Absent)?, &bad);
+    assert!(matches!(res, Err(WriterError::UnrepresentablePacketFlags)));
+    assert_eq!(
+        (w.bytes_written(), w.interface_count(), w.packet_count()),
+        (b, 0, 0)
+    );
     Ok(())
 }
 
 #[test]
-fn preserves_interface_and_packet_fcs() -> Result<(), Box<dyn std::error::Error>> {
-    let present_four = FcsStatus::present(4)?;
-    let present_two = FcsStatus::present(2)?;
+fn preserves_fcs_and_zero_alignment() -> TestResult {
+    let (p4, p2) = (FcsStatus::present(4)?, FcsStatus::present(2)?);
     let cases = [
         (FcsStatus::Absent, FcsStatus::Absent),
-        (present_four, FcsStatus::Unknown),
-        (FcsStatus::Unknown, present_four),
-        (present_four, present_two),
+        (p4, UNK_F),
+        (UNK_F, p4),
+        (p4, p2),
     ];
-
-    for (interface_fcs, packet_fcs) in cases {
-        let mut writer = PcapNgWriter::new(Vec::new(), MAX_EVIDENCE_OUTPUT_BYTES)?;
-        writer.add_interface(SOURCE, config(interface_fcs)?)?;
-        writer.write_frame(&frame(&[0xaa], Direction::Unknown, packet_fcs, None)?)?;
-        writer.finish()?;
-
-        let mut reader = PcapNgReader::new(Cursor::new(writer.into_inner()))?;
-        let decoded = reader.next_packet()?.ok_or("missing packet")?;
-        assert_eq!(decoded.metadata().fcs(), packet_fcs);
-        assert_eq!(reader.next_packet()?, None);
+    for (if_fcs, pkt_fcs) in cases {
+        let mut w = vec_writer(MAX)?;
+        w.add_interface_and_write_frame(SRC, cfg(if_fcs)?, &pkt(&[0xaa], UNK_D, pkt_fcs)?)?;
+        w.finish()?;
+        assert_eq!(decode_only(w.into_inner())?.metadata().fcs(), pkt_fcs);
     }
-    Ok(())
-}
 
-#[test]
-fn every_writer_alignment_octet_zero() -> Result<(), Box<dyn std::error::Error>> {
-    let mut writer = PcapNgWriter::new(Vec::new(), MAX_EVIDENCE_OUTPUT_BYTES)?;
-    writer.add_interface(SOURCE, config(FcsStatus::Unknown)?)?;
-    writer.write_frame(&frame(
-        &[0xaa, 0xbb, 0xcc],
-        Direction::Inbound,
-        FcsStatus::Unknown,
-        None,
-    )?)?;
-    writer.finish()?;
-    let bytes = writer.into_inner();
-
+    let mut w = vec_writer(MAX)?;
+    w.add_interface_and_write_frame(
+        SRC,
+        cfg(UNK_F)?,
+        &pkt(&[0xaa, 0xbb, 0xcc], Direction::Inbound, UNK_F)?,
+    )?;
+    w.finish()?;
     // SHB is 28 bytes and this IDB is 44 bytes, so EPB packet data starts at byte 100
-    assert_eq!(bytes.get(100..103), Some([0xaa, 0xbb, 0xcc].as_slice()));
-    assert_eq!(bytes.get(103), Some(&0));
+    assert_eq!(
+        w.into_inner().get(100..104),
+        Some([0xaa, 0xbb, 0xcc, 0].as_slice())
+    );
     Ok(())
 }
 
 #[test]
-fn enforces_output_quota_before_write() -> Result<(), Box<dyn std::error::Error>> {
-    let packet = frame(&[1, 2, 3], Direction::Unknown, FcsStatus::Unknown, None)?;
-    let configuration = config(FcsStatus::Unknown)?;
-    let mut sizing = PcapNgWriter::new(Vec::new(), MAX_EVIDENCE_OUTPUT_BYTES)?;
-    sizing.add_interface(SOURCE, configuration)?;
-    sizing.write_frame(&packet)?;
+fn enforces_output_quota_before_write() -> TestResult {
+    let p = pkt(&[1, 2, 3], UNK_D, UNK_F)?;
+    let c = cfg(UNK_F)?;
+    let mut sizing = vec_writer(MAX)?;
+    sizing.add_interface_and_write_frame(SRC, c, &p)?;
     sizing.finish()?;
     let exact = sizing.bytes_written();
 
-    let mut accepted = PcapNgWriter::new(Vec::new(), exact)?;
-    accepted.add_interface(SOURCE, configuration)?;
-    accepted.write_frame(&packet)?;
-    accepted.finish()?;
-    assert_eq!(accepted.bytes_written(), exact);
+    let mut ok = vec_writer(exact)?;
+    ok.add_interface_and_write_frame(SRC, c, &p)?;
+    ok.finish()?;
+    assert_eq!(ok.bytes_written(), exact);
 
-    let mut rejected = PcapNgWriter::new(Vec::new(), exact - 1)?;
-    rejected.add_interface(SOURCE, configuration)?;
-    let before = rejected.bytes_written();
+    let mut short = vec_writer(exact - 1)?;
+    short.add_interface(SRC, c)?;
+    let before = short.bytes_written();
     assert!(matches!(
-        rejected.write_frame(&packet),
+        short.write_frame(&p),
         Err(WriterError::OutputLimitExceeded { .. })
     ));
-    assert_eq!(rejected.bytes_written(), before);
-    assert_eq!(rejected.packet_count(), 0);
+    assert_eq!((short.bytes_written(), short.packet_count()), (before, 0));
     Ok(())
 }
 
 #[test]
-fn rejects_interface_metadata_mismatch() -> Result<(), Box<dyn std::error::Error>> {
-    let mut writer = PcapNgWriter::new(Vec::new(), MAX_EVIDENCE_OUTPUT_BYTES)?;
-    writer.add_interface(SOURCE, config(FcsStatus::Unknown)?)?;
+fn rejects_mismatched_and_lossy_metadata() -> TestResult {
+    let mut w = vec_writer(MAX)?;
+    w.add_interface(SRC, cfg(FcsStatus::Absent)?)?;
     assert!(matches!(
-        writer.add_interface(SOURCE, config(FcsStatus::Unknown)?),
+        w.add_interface(SRC, cfg(UNK_F)?),
         Err(WriterError::DuplicateInterface { .. })
     ));
 
-    let unknown = InterfaceId {
+    let other = InterfaceId {
         section: 8,
         index: 4,
     };
-    let timestamp = CaptureTimestamp::new(
-        1,
-        TimestampResolution::decimal(6)?,
-        -2,
-        TimestampSource::Unknown,
-    );
-    let metadata = CaptureMetadata::new(
-        unknown,
-        1,
-        None,
-        Some(timestamp),
-        Direction::Unknown,
-        None,
-        FcsStatus::Unknown,
-    );
-    let unknown_frame = CapturedFrame::new(vec![0], metadata)?;
+    let unknown = pkt_at(other, &[0], US, -2, UNK_D, UNK_F, None)?;
     assert!(matches!(
-        writer.write_frame(&unknown_frame),
+        w.write_frame(&unknown),
         Err(WriterError::UnknownInterface { .. })
     ));
-    assert_eq!(writer.packet_count(), 0);
-    Ok(())
-}
 
-#[test]
-fn rejects_lossy_metadata_encoding() -> Result<(), Box<dyn std::error::Error>> {
-    let mut writer = PcapNgWriter::new(Vec::new(), MAX_EVIDENCE_OUTPUT_BYTES)?;
-    writer.add_interface(SOURCE, config(FcsStatus::Absent)?)?;
-
-    let vlan = frame(
+    let vlan = pkt_at(
+        SRC,
         &[1],
-        Direction::Unknown,
+        US,
+        -2,
+        UNK_D,
         FcsStatus::Absent,
         Some(VlanAuxData {
             tpid: 0x8100,
@@ -268,119 +219,75 @@ fn rejects_lossy_metadata_encoding() -> Result<(), Box<dyn std::error::Error>> {
         }),
     )?;
     assert!(matches!(
-        writer.write_frame(&vlan),
+        w.write_frame(&vlan),
         Err(WriterError::UnsupportedVlanMetadata)
     ));
 
-    let direction_and_absent_fcs = frame(&[1], Direction::Outbound, FcsStatus::Absent, None)?;
+    let dir_abs = pkt(&[1], Direction::Outbound, FcsStatus::Absent)?;
     assert!(matches!(
-        writer.write_frame(&direction_and_absent_fcs),
-        Err(WriterError::UnrepresentablePacketFlags)
-    ));
-    let too_long_fcs = frame(&[1], Direction::Unknown, FcsStatus::present(16)?, None)?;
-    assert!(matches!(
-        writer.write_frame(&too_long_fcs),
+        w.write_frame(&dir_abs),
         Err(WriterError::UnrepresentablePacketFlags)
     ));
 
-    let timestamp = CaptureTimestamp::new(
-        1,
-        TimestampResolution::MICROSECOND,
-        -2,
-        TimestampSource::Unknown,
-    );
-    let metadata = CaptureMetadata::new(
-        SOURCE,
-        1,
-        None,
-        Some(timestamp),
-        Direction::Unknown,
-        None,
-        FcsStatus::Absent,
-    )
-    .with_linux_interface(LinuxInterfaceIdentity::new(1, 2, 3, 4, 5)?);
-    let linux_source = CapturedFrame::new(vec![1], metadata)?;
+    let long_fcs = pkt(&[1], UNK_D, FcsStatus::present(16)?)?;
     assert!(matches!(
-        writer.write_frame(&linux_source),
+        w.write_frame(&long_fcs),
+        Err(WriterError::UnrepresentablePacketFlags)
+    ));
+
+    let ts = CaptureTimestamp::new(1, US, -2, TimestampSource::Unknown);
+    let meta = CaptureMetadata::new(SRC, 1, None, Some(ts), UNK_D, None, FcsStatus::Absent)
+        .with_linux_interface(LinuxInterfaceIdentity::new(1, 2, 3, 4, 5)?);
+    let linux = CapturedFrame::new(vec![1], meta)?;
+    assert!(matches!(
+        w.write_frame(&linux),
         Err(WriterError::LinuxInterfaceIdentityMismatch)
     ));
-    assert_eq!(writer.packet_count(), 0);
+    assert_eq!(w.packet_count(), 0);
     Ok(())
 }
 
 #[test]
-fn config_values() -> Result<(), Box<dyn std::error::Error>> {
-    let fcs = FcsStatus::present(4)?;
-    let resolution = TimestampResolution::binary(10)?;
-    let config = InterfaceConfig::new(64, resolution, -7, fcs)?;
+fn config_snaplen_and_timestamps() -> TestResult {
+    let (fcs, bin) = (FcsStatus::present(4)?, TimestampResolution::binary(10)?);
+    let c = InterfaceConfig::new(64, bin, -7, fcs)?;
+    assert_eq!(
+        (c.link_type(), c.snaplen(), c.timestamp_offset_seconds()),
+        (l2_capture::LinkType::Ethernet, 64, -7)
+    );
+    assert_eq!((c.timestamp_resolution(), c.fcs()), (bin, fcs));
 
-    assert_eq!(config.link_type(), l2_capture::LinkType::Ethernet);
-    assert_eq!(config.snaplen(), 64);
-    assert_eq!(config.timestamp_resolution(), resolution);
-    assert_eq!(config.timestamp_offset_seconds(), -7);
-    assert_eq!(config.fcs(), fcs);
-    Ok(())
-}
-
-#[test]
-fn writer_snaplen() -> Result<(), Box<dyn std::error::Error>> {
-    let mut writer = PcapNgWriter::new(Vec::new(), MAX_EVIDENCE_OUTPUT_BYTES)?;
-    let config = InterfaceConfig::new(1, TimestampResolution::MICROSECOND, -2, FcsStatus::Unknown)?;
-    writer.add_interface(SOURCE, config)?;
-
-    writer.write_frame(&frame(&[1], Direction::Unknown, FcsStatus::Unknown, None)?)?;
+    let mut w = vec_writer(MAX)?;
+    w.add_interface(SRC, InterfaceConfig::new(1, US, -2, UNK_F)?)?;
+    w.write_frame(&pkt(&[1], UNK_D, UNK_F)?)?;
+    let res = w.write_frame(&pkt(&[1, 2], UNK_D, UNK_F)?);
     assert!(matches!(
-        writer.write_frame(&frame(
-            &[1, 2],
-            Direction::Unknown,
-            FcsStatus::Unknown,
-            None,
-        )?),
+        res,
         Err(WriterError::CapturedLengthExceedsSnaplen {
             captured: 2,
-            snaplen: 1,
+            snaplen: 1
         })
     ));
-    Ok(())
-}
 
-#[test]
-fn writer_timestamp() -> Result<(), Box<dyn std::error::Error>> {
-    let mut writer = PcapNgWriter::new(Vec::new(), MAX_EVIDENCE_OUTPUT_BYTES)?;
-    let config =
-        InterfaceConfig::new(64, TimestampResolution::MICROSECOND, -1, FcsStatus::Unknown)?;
-    writer.add_interface(SOURCE, config)?;
+    let mut w = vec_writer(MAX)?;
+    w.add_interface(SRC, InterfaceConfig::new(64, US, -1, UNK_F)?)?;
     assert!(matches!(
-        writer.write_frame(&frame(&[1], Direction::Unknown, FcsStatus::Unknown, None)?),
+        w.write_frame(&pkt(&[1], UNK_D, UNK_F)?),
         Err(WriterError::TimestampConfigurationMismatch)
     ));
-    Ok(())
-}
 
-#[test]
-fn writer_binary() -> Result<(), Box<dyn std::error::Error>> {
-    let resolution = TimestampResolution::binary(10)?;
-    let timestamp = CaptureTimestamp::new(1, resolution, 0, TimestampSource::Unknown);
-    let metadata = CaptureMetadata::new(
-        SOURCE,
-        1,
-        None,
-        Some(timestamp),
-        Direction::Unknown,
-        None,
-        FcsStatus::Unknown,
+    let mut w = vec_writer(MAX)?;
+    let bin_pkt = pkt_at(SRC, &[1], bin, 0, UNK_D, UNK_F, None)?;
+    w.add_interface_and_write_frame(SRC, InterfaceConfig::new(64, bin, 0, UNK_F)?, &bin_pkt)?;
+    w.finish()?;
+    assert_eq!(
+        decode_only(w.into_inner())?
+            .metadata()
+            .timestamp()
+            .ok_or("missing ts")?
+            .resolution(),
+        bin
     );
-    let packet = CapturedFrame::new(vec![1], metadata)?;
-    let config = InterfaceConfig::new(64, resolution, 0, FcsStatus::Unknown)?;
-    let mut writer = PcapNgWriter::new(Vec::new(), MAX_EVIDENCE_OUTPUT_BYTES)?;
-    writer.add_interface(SOURCE, config)?;
-    writer.write_frame(&packet)?;
-    writer.finish()?;
-
-    let mut reader = PcapNgReader::new(Cursor::new(writer.into_inner()))?;
-    let decoded = reader.next_packet()?.ok_or("missing packet")?;
-    let decoded_timestamp = decoded.metadata().timestamp().ok_or("missing timestamp")?;
-    assert_eq!(decoded_timestamp.resolution(), resolution);
     Ok(())
 }
 
@@ -394,13 +301,14 @@ impl Write for FailingWriter {
         if self.remaining == 0 {
             return Err(io::Error::other("injected write failure"));
         }
-        let count = bytes.len().min(self.remaining);
-        let part = bytes
-            .get(..count)
-            .ok_or_else(|| io::Error::other("invalid test slice"))?;
-        self.bytes.extend_from_slice(part);
-        self.remaining -= count;
-        Ok(count)
+        let n = bytes.len().min(self.remaining);
+        self.bytes.extend_from_slice(
+            bytes
+                .get(..n)
+                .ok_or_else(|| io::Error::other("bad slice"))?,
+        );
+        self.remaining -= n;
+        Ok(n)
     }
 
     fn flush(&mut self) -> io::Result<()> {
@@ -409,115 +317,86 @@ impl Write for FailingWriter {
 }
 
 #[test]
-fn terminal_on_partial_sink_failure() -> Result<(), Box<dyn std::error::Error>> {
-    let sink = FailingWriter {
+fn fails_closed_on_partial_sink_and_every_boundary() -> TestResult {
+    let (p, c) = (pkt(&[1], Direction::Inbound, UNK_F)?, cfg(UNK_F)?);
+    let fail = |remaining| FailingWriter {
         bytes: Vec::new(),
-        remaining: 30,
+        remaining,
     };
-    let mut writer = PcapNgWriter::new(sink, MAX_EVIDENCE_OUTPUT_BYTES)?;
+
+    let mut w = PcapNgWriter::new(fail(30), MAX)?;
+    assert!(matches!(w.add_interface(SRC, c), Err(WriterError::Io(_))));
+    assert_eq!(w.interface_count(), 0);
     assert!(matches!(
-        writer.add_interface(SOURCE, config(FcsStatus::Unknown)?),
-        Err(WriterError::Io(_))
-    ));
-    assert_eq!(writer.interface_count(), 0);
-    assert!(matches!(
-        writer.add_interface(SOURCE, config(FcsStatus::Unknown)?),
+        w.add_interface(SRC, c),
         Err(WriterError::Terminated)
     ));
-    Ok(())
-}
 
-#[test]
-fn partial_first_interface_stays_terminal() -> Result<(), Box<dyn std::error::Error>> {
-    let packet = frame(&[1], Direction::Inbound, FcsStatus::Unknown, None)?;
-    let configuration = config(FcsStatus::Unknown)?;
-    let sink = FailingWriter {
-        bytes: Vec::new(),
-        // The section header consumes 28 bytes, leaving a partial IDB/EPB transaction
-        remaining: 70,
-    };
-    let mut writer = PcapNgWriter::new(sink, MAX_EVIDENCE_OUTPUT_BYTES)?;
-    let header_length = writer.bytes_written();
-
+    let mut w = PcapNgWriter::new(fail(70), MAX)?;
+    let hdr = w.bytes_written();
     assert!(matches!(
-        writer.add_interface_and_write_frame(SOURCE, configuration, &packet),
+        w.add_interface_and_write_frame(SRC, c, &p),
         Err(WriterError::Io(_))
     ));
-    assert_eq!(writer.bytes_written(), header_length);
-    assert_eq!(writer.interface_count(), 0);
-    assert_eq!(writer.packet_count(), 0);
+    assert_eq!(
+        (w.bytes_written(), w.interface_count(), w.packet_count()),
+        (hdr, 0, 0)
+    );
     assert!(matches!(
-        writer.add_interface(SOURCE, configuration),
+        w.add_interface(SRC, c),
         Err(WriterError::Terminated)
     ));
-    Ok(())
-}
 
-#[test]
-fn fails_closed_each_output_boundary() -> Result<(), Box<dyn std::error::Error>> {
-    let packet = frame(&[1], Direction::Inbound, FcsStatus::Unknown, None)?;
-    let configuration = config(FcsStatus::Unknown)?;
-    let mut complete = PcapNgWriter::new(Vec::new(), MAX_EVIDENCE_OUTPUT_BYTES)?;
-    complete.add_interface_and_write_frame(SOURCE, configuration, &packet)?;
-    let complete_length = complete.into_inner().len();
-
-    for boundary in 0..complete_length {
-        let sink = FailingWriter {
-            bytes: Vec::new(),
-            remaining: boundary,
-        };
-        let Ok(mut writer) = PcapNgWriter::new(sink, MAX_EVIDENCE_OUTPUT_BYTES) else {
+    let mut complete = vec_writer(MAX)?;
+    complete.add_interface_and_write_frame(SRC, c, &p)?;
+    for boundary in 0..complete.into_inner().len() {
+        let Ok(mut w) = PcapNgWriter::new(fail(boundary), MAX) else {
             // A failure inside the section header cannot expose a writer state
             assert!(boundary < 28, "constructor failed after byte {boundary}");
             continue;
         };
         assert!(boundary >= 28);
         assert!(matches!(
-            writer.add_interface_and_write_frame(SOURCE, configuration, &packet),
+            w.add_interface_and_write_frame(SRC, c, &p),
             Err(WriterError::Io(_))
         ));
-        assert_eq!(writer.interface_count(), 0, "boundary {boundary}");
-        assert_eq!(writer.packet_count(), 0, "boundary {boundary}");
-        assert_eq!(writer.bytes_written(), 28, "boundary {boundary}");
-        assert!(matches!(writer.finish(), Err(WriterError::Terminated)));
+        assert_eq!(
+            (w.interface_count(), w.packet_count(), w.bytes_written()),
+            (0, 0, 28)
+        );
+        assert!(matches!(w.finish(), Err(WriterError::Terminated)));
     }
     Ok(())
 }
 
 #[test]
-fn rejects_invalid_writer_limits() {
-    assert_eq!(MAX_EVIDENCE_OUTPUT_BYTES, l2_pcap::ABSOLUTE_MAX_INPUT_BYTES);
+fn rejects_invalid_writer_limits_and_streams_past_spool_ceiling() -> TestResult {
+    assert_eq!(MAX, l2_pcap::ABSOLUTE_MAX_INPUT_BYTES);
     assert!(matches!(
-        PcapNgWriter::new(Vec::new(), 27),
+        vec_writer(27),
         Err(WriterError::OutputLimitTooSmall { .. })
     ));
     assert!(matches!(
-        PcapNgWriter::new(Vec::new(), MAX_EVIDENCE_OUTPUT_BYTES + 1),
+        vec_writer(MAX + 1),
         Err(WriterError::OutputLimitTooLarge { .. })
     ));
     assert_eq!(
         WriterError::Finished.to_string(),
         "PCAPNG writer is already finished"
     );
-    let error = WriterError::Io(io::Error::other("sink detail"));
-    assert_eq!(
-        std::error::Error::source(&error).map(std::string::ToString::to_string),
-        Some("sink detail".to_owned())
-    );
+    let io_err = WriterError::Io(io::Error::other("sink detail"));
+    let src = std::error::Error::source(&io_err).map(ToString::to_string);
+    assert_eq!(src.as_deref(), Some("sink detail"));
     assert!(std::error::Error::source(&WriterError::Finished).is_none());
-}
 
-#[test]
-fn streaming_writer_old_spool_ceiling() -> Result<(), Box<dyn std::error::Error>> {
-    let bytes = vec![0xaa; 65_535];
-    let packet = frame(&bytes, Direction::Unknown, FcsStatus::Unknown, None)?;
-    let mut writer = PcapNgWriter::new(io::sink(), 128 * 1024 * 1024)?;
-    writer.add_interface(SOURCE, config(FcsStatus::Unknown)?)?;
+    let p = pkt(&vec![0xaa; 65_535], UNK_D, UNK_F)?;
+    let mut w = PcapNgWriter::new(io::sink(), 128 * 1024 * 1024)?;
+    w.add_interface(SRC, cfg(UNK_F)?)?;
     for _ in 0..1_025 {
-        writer.write_frame(&packet)?;
+        w.write_frame(&p)?;
     }
-    writer.finish()?;
-    assert!(writer.bytes_written() > 64 * 1024 * 1024);
-    assert_eq!(writer.packet_count(), 1_025);
+    w.finish()?;
+    assert!(w.bytes_written() > 64 * 1024 * 1024);
+    assert_eq!(w.packet_count(), 1_025);
     Ok(())
 }

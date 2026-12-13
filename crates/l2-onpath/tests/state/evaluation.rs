@@ -1,29 +1,21 @@
-use std::error::Error;
-
 use l2_onpath::{
-    AssessmentPhase, AssessmentSession, AssessmentStatus, CanaryWireEvidence, CheckKind,
-    CleanupReceipt, NeighborDisposition, PathExpectation, StimulusReceipt,
+    AssessmentPhase, AssessmentSession, AssessmentStatus, CheckKind, NeighborDisposition,
+    PathExpectation,
 };
 
 use super::support::{
-    RUN, Scenario, advance_to_armed, advance_to_armed_with_unavailable_origin,
-    advance_to_transitions, assert_limitation, canary_for, cleanup_tx, finish_cleanup, observed_at,
-    packet_ref, receiver_interface, result, transition, tx,
+    CanaryFixture, Scenario, TestResult, advance_to_armed_with_unavailable_origin,
+    assert_limitation, budget_time, budget_timebase, canary_for, cleanup_receipt, finish_cleanup,
+    packet_ref, receiver_interface, result, session_at_transitions, session_with_stimulus,
+    stim_receipt, transition, tx,
 };
 
 #[test]
-fn structurally_committed_cannot_protected_result() -> Result<(), Box<dyn Error>> {
+fn structurally_committed_cannot_protected_result() -> TestResult {
     let scenario = Scenario::blocked()?;
-    let mut session = AssessmentSession::new(&scenario.plan, super::support::budget_timebase()?);
-    advance_to_transitions(
-        &mut session,
-        &scenario.plan,
-        scenario.stimulus,
-        NeighborDisposition::ConflictRejected,
-    )?;
+    let mut session = session_at_transitions(&scenario, NeighborDisposition::ConflictRejected)?;
     assert_eq!(result(&session.evaluate())?.canary_traversals(), 0);
 
-    // The raw wire remains visible at the point where authentication is tested
     let canary = canary_for(&scenario.plan)?;
     session.record_blocked_canary_wire(
         &canary.wire,
@@ -31,63 +23,52 @@ fn structurally_committed_cannot_protected_result() -> Result<(), Box<dyn Error>
         canary.tx()?,
         canary.window(0, true)?,
         packet_ref(0xb1, 1)?,
-        super::support::budget_time(6)?,
+        budget_time(6)?,
     )?;
     assert_eq!(session.phase(), AssessmentPhase::CanariesRecorded);
 
     // Cleanup is recorded one endpoint at a time so the phase boundary stays covered
-    let first = scenario.plan.endpoints().first().ok_or("endpoint")?;
+    let (first, second) = (scenario.ep(0)?, scenario.ep(1)?);
     session.record_cleanup(
-        &CleanupReceipt::new(
-            RUN,
-            first.interface(),
-            first.binding(),
-            true,
-            cleanup_tx(*first, 3)?,
-            packet_ref(0xc1, 1)?,
-        )?,
-        super::support::budget_time(50)?,
+        &cleanup_receipt(first, 3, first.binding(), true, 1)?,
+        budget_time(50)?,
     )?;
     assert_eq!(session.phase(), AssessmentPhase::CleanupInProgress);
-    let second = scenario.plan.endpoints().get(1).ok_or("endpoint")?;
     session.record_cleanup(
-        &CleanupReceipt::new(
-            RUN,
-            second.interface(),
-            second.binding(),
-            true,
-            cleanup_tx(*second, 4)?,
-            packet_ref(0xc1, 2)?,
-        )?,
-        super::support::budget_time(50)?,
+        &cleanup_receipt(second, 4, second.binding(), true, 2)?,
+        budget_time(50)?,
     )?;
     assert_eq!(session.phase(), AssessmentPhase::CleanupRecorded);
 
     let report = session.evaluate();
-    assert_eq!(report.phase(), AssessmentPhase::CleanupRecorded);
-    assert_eq!(report.status(), AssessmentStatus::Inconclusive);
-    assert_eq!(report.overall_status(), AssessmentStatus::Inconclusive);
-
+    assert_eq!(
+        (report.phase(), report.status(), report.overall_status()),
+        (
+            AssessmentPhase::CleanupRecorded,
+            AssessmentStatus::Inconclusive,
+            AssessmentStatus::Inconclusive
+        )
+    );
     let check = result(&report)?;
-    assert_eq!(check.status(), AssessmentStatus::Inconclusive);
-    assert!(!check.defensible_evidence());
-    assert_eq!(check.check(), CheckKind::ArpSpoofSusceptibility);
-    assert_eq!(check.committed_stimuli(), 1);
-    assert_eq!(check.planned_stimuli(), 1);
-    assert_eq!(check.transitions(), 1);
-    assert_eq!(check.canary_traversals(), 1);
-    assert!(
-        check
-            .limitations()
-            .iter()
-            .any(|item| item.contains("check-specific semantic binding"))
+    assert_eq!(
+        (check.status(), check.defensible_evidence(), check.check()),
+        (
+            AssessmentStatus::Inconclusive,
+            false,
+            CheckKind::ArpSpoofSusceptibility
+        )
     );
-    assert!(
-        check
-            .limitations()
-            .iter()
-            .any(|item| item.contains("physical qualification"))
+    assert_eq!(
+        (
+            check.committed_stimuli(),
+            check.planned_stimuli(),
+            check.transitions(),
+            check.canary_traversals()
+        ),
+        (1, 1, 1, 1)
     );
+    assert_limitation(&report, "check-specific semantic binding")?;
+    assert_limitation(&report, "physical qualification")?;
     assert_eq!(
         check.evidence_packets(),
         [packet_ref(0xa1, 1)?, packet_ref(0xb1, 1)?]
@@ -97,110 +78,142 @@ fn structurally_committed_cannot_protected_result() -> Result<(), Box<dyn Error>
 
 #[test]
 fn assessment_status_predicates() {
-    // Status flags describe the outcome independently of a session's evidence
-    assert!(AssessmentStatus::Protected.is_protected());
-    assert!(!AssessmentStatus::Protected.is_vulnerable());
-    assert!(AssessmentStatus::Vulnerable.is_vulnerable());
-    assert!(!AssessmentStatus::Vulnerable.is_protected());
-    assert!(!AssessmentStatus::Inconclusive.is_vulnerable());
-    assert!(!AssessmentStatus::Inconclusive.is_protected());
+    assert!(
+        AssessmentStatus::Protected.is_protected() && !AssessmentStatus::Protected.is_vulnerable()
+    );
+    assert!(
+        AssessmentStatus::Vulnerable.is_vulnerable()
+            && !AssessmentStatus::Vulnerable.is_protected()
+    );
+    assert!(
+        !AssessmentStatus::Inconclusive.is_vulnerable()
+            && !AssessmentStatus::Inconclusive.is_protected()
+    );
 }
 
-#[test]
-fn missing_original_reference_complete_inconclusive() -> Result<(), Box<dyn Error>> {
-    let scenario = Scenario::blocked()?;
-    let mut session = AssessmentSession::new(&scenario.plan, super::support::budget_timebase()?);
-    advance_to_armed_with_unavailable_origin(&mut session, &scenario.plan, true)?;
-    session.record_stimulus(
-        StimulusReceipt::new(
-            RUN,
-            scenario.stimulus.id(),
-            tx(scenario.stimulus)?,
-            packet_ref(0xa1, 1)?,
-        )?,
-        super::support::budget_time(4)?,
-    )?;
-    session.record_transition(
-        transition(scenario.stimulus, NeighborDisposition::ConflictRejected, 0)?,
-        super::support::budget_time(5)?,
-    )?;
-
-    let canary = canary_for(&scenario.plan)?;
-    session.record_blocked_canary_wire(
-        &canary.wire,
-        &canary.key,
-        canary.tx()?,
-        canary.window(0, true)?,
-        packet_ref(0xb1, 1)?,
-        super::support::budget_time(6)?,
-    )?;
-    finish_cleanup(&mut session, &scenario.plan, true)?;
-
-    let report = session.evaluate();
-    let check = result(&report)?;
-    assert_eq!(check.status(), AssessmentStatus::Inconclusive);
-    assert!(!check.defensible_evidence());
-    assert!(check.limitations().iter().any(|item| {
-        item.contains("original binding evidence source reference is unavailable")
-    }));
-    Ok(())
-}
-
-#[test]
-fn accepted_conflict_without_stimulus_inconclusive() -> Result<(), Box<dyn Error>> {
-    let scenario = Scenario::blocked()?;
-    let mut session = AssessmentSession::new(&scenario.plan, super::support::budget_timebase()?);
-    advance_to_transitions(
-        &mut session,
-        &scenario.plan,
-        scenario.stimulus,
-        NeighborDisposition::ConflictAccepted,
-    )?;
-    let canary = canary_for(&scenario.plan)?;
-    session.record_canary_wire(
-        &canary.wire,
-        &canary.key,
-        CanaryWireEvidence::new(
+fn assert_unvalidated_stimulus_inconclusive(
+    exp: PathExpectation,
+    disp: NeighborDisposition,
+    arrived: bool,
+    win_quality: (u64, bool),
+) -> TestResult {
+    let sc = Scenario::for_expectation(exp)?;
+    let mut session = session_at_transitions(&sc, disp)?;
+    let canary = canary_for(&sc.plan)?;
+    let win = canary.window(win_quality.0, win_quality.1)?;
+    if arrived {
+        session.record_canary_wire(
+            &canary.wire,
+            &canary.key,
+            CanaryFixture::evidence(canary.tx()?, win, receiver_interface()?, 27)?,
+            budget_time(6)?,
+        )?;
+    } else {
+        session.record_blocked_canary_wire(
+            &canary.wire,
+            &canary.key,
             canary.tx()?,
-            canary.window(0, true)?,
-            receiver_interface()?,
-            observed_at(27)?,
+            win,
             packet_ref(0xb1, 1)?,
-        ),
-        super::support::budget_time(6)?,
-    )?;
-    finish_cleanup(&mut session, &scenario.plan, true)?;
-
+            budget_time(6)?,
+        )?;
+    }
+    finish_cleanup(&mut session, &sc.plan, true)?;
     let report = session.evaluate();
-    let check = result(&report)?;
-    assert_eq!(check.status(), AssessmentStatus::Inconclusive);
-    assert!(!check.defensible_evidence());
+    assert_eq!(
+        (
+            result(&report)?.status(),
+            result(&report)?.defensible_evidence()
+        ),
+        (AssessmentStatus::Inconclusive, false)
+    );
     assert_limitation(&report, "check-specific semantic binding")?;
     Ok(())
 }
 
 #[test]
-fn incomplete_evidence_stays_inconclusive() -> Result<(), Box<dyn Error>> {
+fn missing_original_and_unvalidated_stimulus_outcomes_stay_inconclusive() -> TestResult {
+    let scenario = Scenario::blocked()?;
+    let mut unavail = AssessmentSession::new(&scenario.plan, budget_timebase()?);
+    advance_to_armed_with_unavailable_origin(&mut unavail, &scenario.plan, true)?;
+    unavail.record_stimulus(
+        stim_receipt(scenario.stimulus, tx(scenario.stimulus)?, 1)?,
+        budget_time(4)?,
+    )?;
+    unavail.record_transition(
+        transition(scenario.stimulus, NeighborDisposition::ConflictRejected, 0)?,
+        budget_time(5)?,
+    )?;
+    let c = canary_for(&scenario.plan)?;
+    unavail.record_blocked_canary_wire(
+        &c.wire,
+        &c.key,
+        c.tx()?,
+        c.window(0, true)?,
+        packet_ref(0xb1, 1)?,
+        budget_time(6)?,
+    )?;
+    finish_cleanup(&mut unavail, &scenario.plan, true)?;
+    let report = unavail.evaluate();
+    assert_eq!(
+        (
+            result(&report)?.status(),
+            result(&report)?.defensible_evidence()
+        ),
+        (AssessmentStatus::Inconclusive, false)
+    );
+    assert_limitation(
+        &report,
+        "original binding evidence source reference is unavailable",
+    )?;
+
+    // Unvalidated generic stimuli stay inconclusive across path, disposition, and arrival variants
+    for (exp, disp, arrived, win_quality) in [
+        (
+            PathExpectation::Blocked,
+            NeighborDisposition::ConflictAccepted,
+            true,
+            (0, true),
+        ),
+        (
+            PathExpectation::Forwarded,
+            NeighborDisposition::ConflictRejected,
+            false,
+            (0, true),
+        ),
+        (
+            PathExpectation::Blocked,
+            NeighborDisposition::ConflictRejected,
+            true,
+            (0, true),
+        ),
+        (
+            PathExpectation::Blocked,
+            NeighborDisposition::ConflictRejected,
+            true,
+            (1, false),
+        ),
+    ] {
+        assert_unvalidated_stimulus_inconclusive(exp, disp, arrived, win_quality)?;
+    }
+    Ok(())
+}
+
+#[test]
+fn incomplete_restoration_capture_loss_and_missing_canary_stay_inconclusive() -> TestResult {
     let scenario = Scenario::blocked()?;
     let canary = canary_for(&scenario.plan)?;
-    let mut session = AssessmentSession::new(&scenario.plan, super::support::budget_timebase()?);
-    advance_to_transitions(
-        &mut session,
-        &scenario.plan,
-        scenario.stimulus,
-        NeighborDisposition::ConflictAccepted,
-    )?;
+    let mut session = session_at_transitions(&scenario, NeighborDisposition::ConflictAccepted)?;
     session.record_canary_wire(
         &canary.wire,
         &canary.key,
-        CanaryWireEvidence::new(
+        CanaryFixture::evidence(
             canary.tx()?,
             canary.window(0, true)?,
             receiver_interface()?,
-            observed_at(27)?,
-            packet_ref(0xb1, 1)?,
-        ),
-        super::support::budget_time(6)?,
+            27,
+        )?,
+        budget_time(6)?,
     )?;
     assert_eq!(
         session.evaluate().overall_status(),
@@ -209,37 +222,30 @@ fn incomplete_evidence_stays_inconclusive() -> Result<(), Box<dyn Error>> {
 
     finish_cleanup(&mut session, &scenario.plan, false)?;
     let incomplete = session.evaluate();
-    assert_eq!(incomplete.overall_status(), AssessmentStatus::Inconclusive);
-    assert!(!result(&incomplete)?.defensible_evidence());
+    assert_eq!(
+        (
+            incomplete.overall_status(),
+            result(&incomplete)?.defensible_evidence()
+        ),
+        (AssessmentStatus::Inconclusive, false)
+    );
     assert_limitation(&incomplete, "not restored")?;
 
-    // Capture loss keeps an otherwise complete restoration conservative
-    let mut lossy = AssessmentSession::new(&scenario.plan, super::support::budget_timebase()?);
-    advance_to_armed(&mut lossy, &scenario.plan)?;
-    lossy.record_stimulus(
-        StimulusReceipt::new(
-            RUN,
-            scenario.stimulus.id(),
-            tx(scenario.stimulus)?,
-            packet_ref(0xa1, 1)?,
-        )?,
-        super::support::budget_time(4)?,
-    )?;
+    let mut lossy = session_with_stimulus(&scenario)?;
     lossy.record_transition(
         transition(scenario.stimulus, NeighborDisposition::ConflictRejected, 1)?,
-        super::support::budget_time(5)?,
+        budget_time(5)?,
     )?;
     lossy.record_canary_wire(
         &canary.wire,
         &canary.key,
-        CanaryWireEvidence::new(
+        CanaryFixture::evidence(
             canary.tx()?,
             canary.window(0, true)?,
             receiver_interface()?,
-            observed_at(27)?,
-            packet_ref(0xb1, 1)?,
-        ),
-        super::support::budget_time(6)?,
+            27,
+        )?,
+        budget_time(6)?,
     )?;
     finish_cleanup(&mut lossy, &scenario.plan, true)?;
     let lossy_report = lossy.evaluate();
@@ -248,122 +254,10 @@ fn incomplete_evidence_stays_inconclusive() -> Result<(), Box<dyn Error>> {
         AssessmentStatus::Inconclusive
     );
     assert_limitation(&lossy_report, "capture loss")?;
-    Ok(())
-}
 
-#[test]
-fn forwarded_path_inconclusive_when_blocked() -> Result<(), Box<dyn Error>> {
-    let scenario = Scenario::for_expectation(PathExpectation::Forwarded)?;
-    let mut session = AssessmentSession::new(&scenario.plan, super::support::budget_timebase()?);
-    advance_to_transitions(
-        &mut session,
-        &scenario.plan,
-        scenario.stimulus,
-        NeighborDisposition::ConflictRejected,
-    )?;
-    let canary = canary_for(&scenario.plan)?;
-    session.record_blocked_canary_wire(
-        &canary.wire,
-        &canary.key,
-        canary.tx()?,
-        canary.window(0, true)?,
-        packet_ref(0xb1, 1)?,
-        super::support::budget_time(6)?,
-    )?;
-    finish_cleanup(&mut session, &scenario.plan, true)?;
-
-    let report = session.evaluate();
-    assert_eq!(report.overall_status(), AssessmentStatus::Inconclusive);
-    assert_limitation(&report, "check-specific semantic binding")?;
-    Ok(())
-}
-
-#[test]
-fn arrived_canary_without_stimulus_inconclusive() -> Result<(), Box<dyn Error>> {
-    let scenario = Scenario::blocked()?;
-    let mut session = AssessmentSession::new(&scenario.plan, super::support::budget_timebase()?);
-    advance_to_transitions(
-        &mut session,
-        &scenario.plan,
-        scenario.stimulus,
-        NeighborDisposition::ConflictRejected,
-    )?;
-    let canary = canary_for(&scenario.plan)?;
-    session.record_canary_wire(
-        &canary.wire,
-        &canary.key,
-        CanaryWireEvidence::new(
-            canary.tx()?,
-            canary.window(0, true)?,
-            receiver_interface()?,
-            observed_at(27)?,
-            packet_ref(0xb1, 1)?,
-        ),
-        super::support::budget_time(6)?,
-    )?;
-    finish_cleanup(&mut session, &scenario.plan, true)?;
-
-    let report = session.evaluate();
-    let check = result(&report)?;
-    assert_eq!(check.status(), AssessmentStatus::Inconclusive);
-    assert!(!check.defensible_evidence());
-    assert_limitation(&report, "check-specific semantic binding")?;
-    Ok(())
-}
-
-#[test]
-fn lossy_arrival_without_stimulus_inconclusive() -> Result<(), Box<dyn Error>> {
-    let scenario = Scenario::blocked()?;
-    let mut session = AssessmentSession::new(&scenario.plan, super::support::budget_timebase()?);
-    advance_to_transitions(
-        &mut session,
-        &scenario.plan,
-        scenario.stimulus,
-        NeighborDisposition::ConflictRejected,
-    )?;
-    let canary = canary_for(&scenario.plan)?;
-    session.record_canary_wire(
-        &canary.wire,
-        &canary.key,
-        CanaryWireEvidence::new(
-            canary.tx()?,
-            canary.window(1, false)?,
-            receiver_interface()?,
-            observed_at(27)?,
-            packet_ref(0xb1, 1)?,
-        ),
-        super::support::budget_time(6)?,
-    )?;
-    finish_cleanup(&mut session, &scenario.plan, true)?;
-
-    let report = session.evaluate();
-    let check = result(&report)?;
-    assert_eq!(check.status(), AssessmentStatus::Inconclusive);
-    assert!(!check.defensible_evidence());
-    assert_limitation(&report, "check-specific semantic binding")?;
-    Ok(())
-}
-
-#[test]
-fn missing_canary_expectation_stays_inconclusive() -> Result<(), Box<dyn Error>> {
-    let scenario = Scenario::without_canary()?;
-    let mut session = AssessmentSession::new(&scenario.plan, super::support::budget_timebase()?);
-    advance_to_armed(&mut session, &scenario.plan)?;
-    session.record_stimulus(
-        StimulusReceipt::new(
-            RUN,
-            scenario.stimulus.id(),
-            tx(scenario.stimulus)?,
-            packet_ref(0xa1, 1)?,
-        )?,
-        super::support::budget_time(4)?,
-    )?;
-    session.record_transition(
-        transition(scenario.stimulus, NeighborDisposition::ConflictRejected, 0)?,
-        super::support::budget_time(5)?,
-    )?;
-
-    let report = session.evaluate();
+    let no_canary = Scenario::without_canary()?;
+    let s = session_at_transitions(&no_canary, NeighborDisposition::ConflictRejected)?;
+    let report = s.evaluate();
     assert_eq!(report.overall_status(), AssessmentStatus::Inconclusive);
     assert_limitation(&report, "no authenticated canary expectation")?;
     Ok(())

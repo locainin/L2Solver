@@ -8,6 +8,8 @@ mod frames;
 mod inventory;
 #[path = "survey/model.rs"]
 mod model;
+#[path = "survey/regressions.rs"]
+mod regressions;
 #[path = "survey/security.rs"]
 mod security;
 #[path = "survey/wire.rs"]

@@ -1,13 +1,13 @@
-use super::common::{ByteOrder, CaptureConfig, PacketConfig, one_packet};
+use super::common::{BE, CaptureConfig, LE, PacketConfig, TestResult, one_packet};
 use l2_pcap::{CaptureLocator, CaptureReader, TimestampResolution};
 use std::io::Cursor;
 
 #[test]
-fn reads_little_endian_microsecond_capture() -> Result<(), Box<dyn std::error::Error>> {
+fn reads_microsecond_and_nanosecond_captures() -> TestResult {
     let frame = [0x01, 0x80, 0xc2, 0x00, 0x00, 0x00, 0xaa, 0xbb];
-    let capture = one_packet(
+    let le = one_packet(
         CaptureConfig {
-            order: ByteOrder::Little,
+            order: LE,
             nanoseconds: false,
             snaplen: 128,
             network: 1,
@@ -19,34 +19,31 @@ fn reads_little_endian_microsecond_capture() -> Result<(), Box<dyn std::error::E
             original_len: 64,
         },
     );
-    let mut reader = CaptureReader::new(Cursor::new(capture))?;
+    let mut reader = CaptureReader::new(Cursor::new(le))?;
     let packet = reader.next_packet()?.ok_or("missing packet")?;
     assert_eq!(
         packet.metadata().locator(),
         Some(CaptureLocator::ClassicPcap {
             record_offset: 24,
-            data_offset: 40,
+            data_offset: 40
         })
     );
-
-    assert_eq!(packet.bytes(), frame);
-    assert_eq!(packet.metadata().original_len(), 64);
+    assert_eq!(
+        (packet.bytes(), packet.metadata().original_len()),
+        (frame.as_slice(), 64)
+    );
     assert_eq!(
         packet
             .metadata()
             .timestamp()
-            .map(|timestamp| (timestamp.ticks(), timestamp.resolution())),
+            .map(|t| (t.ticks(), t.resolution())),
         Some((42 * 1_000_000 + 12_345, TimestampResolution::MICROSECOND))
     );
     assert!(reader.next_packet()?.is_none());
-    Ok(())
-}
 
-#[test]
-fn reads_big_endian_nanosecond_capture() -> Result<(), Box<dyn std::error::Error>> {
-    let capture = one_packet(
+    let be = one_packet(
         CaptureConfig {
-            order: ByteOrder::Big,
+            order: BE,
             nanoseconds: true,
             snaplen: u32::MAX,
             network: 1,
@@ -58,16 +55,18 @@ fn reads_big_endian_nanosecond_capture() -> Result<(), Box<dyn std::error::Error
             original_len: u32::MAX,
         },
     );
-    let mut reader = CaptureReader::new(Cursor::new(capture))?;
-    let packet = reader.next_packet()?.ok_or("missing packet")?;
-
-    assert_eq!(packet.bytes(), []);
-    assert_eq!(packet.metadata().original_len(), u32::MAX);
+    let packet = CaptureReader::new(Cursor::new(be))?
+        .next_packet()?
+        .ok_or("missing packet")?;
+    assert_eq!(
+        (packet.bytes(), packet.metadata().original_len()),
+        (&[][..], u32::MAX)
+    );
     assert_eq!(
         packet
             .metadata()
             .timestamp()
-            .map(|timestamp| (timestamp.ticks(), timestamp.resolution())),
+            .map(|t| (t.ticks(), t.resolution())),
         Some((
             u64::from(u32::MAX) * 1_000_000_000 + 999_999_999,
             TimestampResolution::NANOSECOND
@@ -77,12 +76,12 @@ fn reads_big_endian_nanosecond_capture() -> Result<(), Box<dyn std::error::Error
 }
 
 #[test]
-fn accepts_endian_variants_timestamp_units() -> Result<(), Box<dyn std::error::Error>> {
+fn accepts_endian_variants_timestamp_units() -> TestResult {
     for (order, nanoseconds, expected) in [
-        (ByteOrder::Little, false, 7_000_u32),
-        (ByteOrder::Big, false, 7_000_u32),
-        (ByteOrder::Little, true, 7_u32),
-        (ByteOrder::Big, true, 7_u32),
+        (LE, false, 7_000_u64),
+        (BE, false, 7_000),
+        (LE, true, 7),
+        (BE, true, 7),
     ] {
         let capture = one_packet(
             CaptureConfig {
@@ -98,17 +97,18 @@ fn accepts_endian_variants_timestamp_units() -> Result<(), Box<dyn std::error::E
                 original_len: 1,
             },
         );
-        let mut reader = CaptureReader::new(Cursor::new(capture))?;
-        let packet = reader.next_packet()?.ok_or("missing packet")?;
-        let timestamp = packet.metadata().timestamp().ok_or("missing timestamp")?;
-        let nanos = if timestamp.resolution() == TimestampResolution::MICROSECOND {
-            (timestamp.ticks() % 1_000_000) * 1_000
-        } else if timestamp.resolution() == TimestampResolution::NANOSECOND {
-            timestamp.ticks() % 1_000_000_000
+        let packet = CaptureReader::new(Cursor::new(capture))?
+            .next_packet()?
+            .ok_or("missing packet")?;
+        let ts = packet.metadata().timestamp().ok_or("missing timestamp")?;
+        let nanos = if ts.resolution() == TimestampResolution::MICROSECOND {
+            (ts.ticks() % 1_000_000) * 1_000
+        } else if ts.resolution() == TimestampResolution::NANOSECOND {
+            ts.ticks() % 1_000_000_000
         } else {
             return Err("unexpected timestamp resolution".into());
         };
-        assert_eq!(nanos, u64::from(expected));
+        assert_eq!(nanos, expected);
     }
     Ok(())
 }

@@ -1,6 +1,5 @@
-use super::support::entry;
+use super::support::{TestResult, entry};
 use l2_audit::{CoverageStatus, PlannerInput, Policy, Protocol, RiskClass, catalog, plan_passive};
-use std::error::Error;
 
 #[test]
 fn catalog_contains_sorted_risk_classes() {
@@ -9,30 +8,28 @@ fn catalog_contains_sorted_risk_classes() {
         .with_protocol(Protocol::Stp);
     let plan = plan_passive(&input, &Policy::default());
 
-    let risks: Vec<_> = plan.entries.iter().map(|entry| entry.risk).collect();
-    assert!(risks.contains(&RiskClass::Passive));
-    assert!(risks.contains(&RiskClass::SafeActive));
-    assert!(risks.contains(&RiskClass::Stateful));
-    assert!(risks.contains(&RiskClass::Disruptive));
+    let risks: Vec<_> = plan.entries.iter().map(|e| e.risk).collect();
+    for risk in [
+        RiskClass::Passive,
+        RiskClass::SafeActive,
+        RiskClass::Stateful,
+        RiskClass::Disruptive,
+    ] {
+        assert!(risks.contains(&risk));
+    }
 
-    let ids: Vec<_> = plan
-        .entries
-        .iter()
-        .map(|entry| entry.check_id.as_str())
-        .collect();
+    let ids: Vec<_> = plan.entries.iter().map(|e| e.check_id.as_str()).collect();
     let mut sorted = ids.clone();
     sorted.sort_unstable();
     assert_eq!(ids, sorted);
-
-    let mut unique = ids.clone();
-    unique.dedup();
-    assert_eq!(ids, unique, "check identifiers must be unique");
+    sorted.dedup();
+    assert_eq!(ids, sorted, "check identifiers must be unique");
     assert_eq!(catalog().len(), ids.len());
 }
 
 #[test]
-fn passive_protocols_have_inventory_checks() -> Result<(), Box<dyn Error>> {
-    let expected = [
+fn passive_protocols_have_inventory_checks() -> TestResult {
+    for (protocol, check_id) in [
         (Protocol::Arp, "ARP-INVENTORY-001"),
         (Protocol::Cdp, "CDP-OBS-001"),
         (Protocol::Dhcp, "DHCP-INVENTORY-001"),
@@ -56,9 +53,7 @@ fn passive_protocols_have_inventory_checks() -> Result<(), Box<dyn Error>> {
         (Protocol::Stp, "STP-001"),
         (Protocol::Vrrp, "VRRP-OBS-001"),
         (Protocol::Vtp, "VTP-OBS-001"),
-    ];
-
-    for (protocol, check_id) in expected {
+    ] {
         let plan = plan_passive(
             &PlannerInput::new().with_protocol(protocol),
             &Policy::default(),
@@ -74,40 +69,42 @@ fn passive_protocols_have_inventory_checks() -> Result<(), Box<dyn Error>> {
 }
 
 #[test]
-fn stateful_checks_not_safe_active() -> Result<(), Box<dyn Error>> {
-    let input = PlannerInput::new()
-        .with_protocol(Protocol::Dtp)
-        .with_protocol(Protocol::Lacp);
-    let plan = plan_passive(&input, &Policy::default());
-
+fn stateful_and_observed_follow_ups() -> TestResult {
+    let stateful_plan = plan_passive(
+        &PlannerInput::new()
+            .with_protocol(Protocol::Dtp)
+            .with_protocol(Protocol::Lacp),
+        &Policy::default(),
+    );
     for check_id in ["DTP-001", "LACP-001"] {
-        let planned = entry(&plan, check_id)?;
+        let planned = entry(&stateful_plan, check_id)?;
         assert_eq!(planned.risk, RiskClass::Stateful, "{check_id}");
         assert_eq!(planned.coverage, CoverageStatus::NotTested, "{check_id}");
     }
-    assert_eq!(entry(&plan, "STORM-001")?.risk, RiskClass::Disruptive);
-    Ok(())
-}
+    assert_eq!(
+        entry(&stateful_plan, "STORM-001")?.risk,
+        RiskClass::Disruptive
+    );
 
-#[test]
-fn observed_protocols_enable_follow_ups() -> Result<(), Box<dyn Error>> {
-    let input = PlannerInput::new()
-        .with_protocol(Protocol::Eapol)
-        .with_protocol(Protocol::Dtp)
-        .with_protocol(Protocol::Dhcp)
-        .with_protocol(Protocol::Ipv6Ra);
-    let plan = plan_passive(&input, &Policy::default());
-
+    let follow_plan = plan_passive(
+        &PlannerInput::new()
+            .with_protocol(Protocol::Eapol)
+            .with_protocol(Protocol::Dtp)
+            .with_protocol(Protocol::Dhcp)
+            .with_protocol(Protocol::Ipv6Ra),
+        &Policy::default(),
+    );
     for check_id in ["DOT1X-001", "DTP-001", "DHCP-001", "IPV6-001"] {
-        let planned = entry(&plan, check_id)?;
+        let planned = entry(&follow_plan, check_id)?;
         assert!(planned.applicable, "{check_id} should be applicable");
         assert!(planned.recommendation, "{check_id} should be recommended");
         assert_eq!(planned.coverage, CoverageStatus::NotTested);
     }
     assert!(
-        plan.recommendations
+        follow_plan
+            .recommendations
             .iter()
-            .any(|recommendation| recommendation.check_id == "DOT1X-001")
+            .any(|rec| rec.check_id == "DOT1X-001")
     );
     Ok(())
 }

@@ -1,9 +1,14 @@
-use super::discover::finish_connection;
+use super::discover::{
+    ConnectionOutcome, collect_with_connection, connection_result, finish_connection,
+};
+use std::future::Future;
 use std::sync::{
     Arc,
     atomic::{AtomicBool, Ordering},
 };
 use std::time::Duration;
+
+type TestResult = Result<(), Box<dyn std::error::Error>>;
 
 #[derive(Debug)]
 struct DropSignal(Arc<AtomicBool>);
@@ -22,153 +27,102 @@ fn spawn_pending_worker(dropped: &Arc<AtomicBool>) -> tokio::task::JoinHandle<()
     })
 }
 
-#[test]
-fn expected_connection_abort_is_successful() -> Result<(), Box<dyn std::error::Error>> {
-    let runtime = tokio::runtime::Builder::new_current_thread().build()?;
-    runtime
-        .block_on(async { finish_connection(tokio::spawn(std::future::pending::<()>())).await })?;
-    Ok(())
+fn block_on_test<F: Future<Output = TestResult>>(timed: bool, fut: F) -> TestResult {
+    let mut builder = tokio::runtime::Builder::new_current_thread();
+    if timed {
+        builder.enable_time();
+    }
+    builder.build()?.block_on(fut)
+}
+
+async fn wait_flag(flag: &AtomicBool, msg: &'static str) -> TestResult {
+    tokio::time::timeout(Duration::from_millis(100), async {
+        while !flag.load(Ordering::Acquire) {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .map_err(|_| msg.into())
 }
 
 #[test]
-fn completed_connection_is_successful() -> Result<(), Box<dyn std::error::Error>> {
-    let runtime = tokio::runtime::Builder::new_current_thread().build()?;
-    runtime.block_on(async {
+fn finish_and_failed_connection_outcomes() -> TestResult {
+    block_on_test(false, async {
+        finish_connection(tokio::spawn(std::future::pending::<()>())).await?;
         let task = tokio::spawn(async {});
         while !task.is_finished() {
             tokio::task::yield_now().await;
         }
-        finish_connection(task).await
+        finish_connection(task).await?;
+        Ok(())
     })?;
+
+    assert_eq!(
+        connection_result(ConnectionOutcome::Failed(
+            "simulated connection failure".into()
+        )),
+        Err(crate::DiscoveryError::Netlink(
+            "connection worker failed: simulated connection failure".into(),
+        ))
+    );
     Ok(())
 }
 
 #[test]
-fn failed_connection_preserves_worker_error() {
-    let result = super::discover::connection_result(super::discover::ConnectionOutcome::Failed(
-        String::from("simulated connection failure"),
-    ));
-
-    assert_eq!(
-        result,
-        Err(crate::DiscoveryError::Netlink(String::from(
-            "connection worker failed: simulated connection failure",
-        ))),
-    );
-}
-
-#[test]
-fn external_deadline_collection_aborts_worker() -> Result<(), Box<dyn std::error::Error>> {
-    let runtime = tokio::runtime::Builder::new_current_thread()
-        .enable_time()
-        .build()?;
-    let result = runtime.block_on(async {
+fn deadline_and_drop_abort_connection_worker() -> TestResult {
+    block_on_test(true, async {
         let dropped = Arc::new(AtomicBool::new(false));
-        let connection = spawn_pending_worker(&dropped);
-        let deadline_result = tokio::time::timeout(
+        let deadline = tokio::time::timeout(
             Duration::from_millis(10),
-            super::discover::collect_with_connection(
-                connection,
+            collect_with_connection(
+                spawn_pending_worker(&dropped),
                 std::future::pending::<Result<(), crate::DiscoveryError>>(),
             ),
         )
         .await;
-        let worker_drop_result = tokio::time::timeout(Duration::from_millis(100), async {
-            while !dropped.load(Ordering::Acquire) {
-                tokio::task::yield_now().await;
-            }
-        })
-        .await;
-        (deadline_result, worker_drop_result)
-    });
+        assert!(deadline.is_err(), "deadline did not cancel the collection");
+        wait_flag(&dropped, "worker detached after deadline").await?;
 
-    assert!(result.0.is_err(), "deadline did not cancel the collection");
-    assert!(
-        result.1.is_ok(),
-        "connection worker remained detached after deadline cancellation"
-    );
-    Ok(())
-}
-
-#[test]
-fn dropping_collection_aborts_connection_worker() -> Result<(), Box<dyn std::error::Error>> {
-    let runtime = tokio::runtime::Builder::new_current_thread()
-        .enable_time()
-        .build()?;
-    runtime.block_on(async {
         let dropped = Arc::new(AtomicBool::new(false));
-        let connection = spawn_pending_worker(&dropped);
         let started = Arc::new(AtomicBool::new(false));
-        let collection_started = Arc::clone(&started);
-        let pending_collection = async move {
-            collection_started.store(true, Ordering::Release);
-            std::future::pending::<Result<(), crate::DiscoveryError>>().await
-        };
-        let collection = tokio::spawn(super::discover::collect_with_connection(
-            connection,
-            pending_collection,
+        let started_clone = Arc::clone(&started);
+        let collection = tokio::spawn(collect_with_connection(
+            spawn_pending_worker(&dropped),
+            async move {
+                started_clone.store(true, Ordering::Release);
+                std::future::pending::<Result<(), crate::DiscoveryError>>().await
+            },
         ));
-        tokio::time::timeout(Duration::from_millis(100), async {
-            while !started.load(Ordering::Acquire) {
-                tokio::task::yield_now().await;
-            }
-        })
-        .await
-        .map_err(|_| "collection did not start before cancellation")?;
+        wait_flag(&started, "collection did not start").await?;
         collection.abort();
         let _ = collection.await;
-
-        tokio::time::timeout(Duration::from_millis(100), async {
-            while !dropped.load(Ordering::Acquire) {
-                tokio::task::yield_now().await;
-            }
-        })
-        .await
-        .map_err(|_| "connection worker remained detached after collection was dropped")
-    })?;
-    Ok(())
+        wait_flag(&dropped, "worker detached after drop").await
+    })
 }
 
 #[test]
-fn successful_collection_value_stopping_worker() -> Result<(), Box<dyn std::error::Error>> {
-    let runtime = tokio::runtime::Builder::new_current_thread().build()?;
-    runtime.block_on(async {
+fn collection_outcomes_stop_connection_worker() -> TestResult {
+    block_on_test(false, async {
         let dropped = Arc::new(AtomicBool::new(false));
-        let connection = spawn_pending_worker(&dropped);
-
-        let result = super::discover::collect_with_connection(connection, async {
+        let ok = collect_with_connection(spawn_pending_worker(&dropped), async {
             Ok::<_, crate::DiscoveryError>(42)
         })
         .await?;
-
-        assert_eq!(result, 42);
+        assert_eq!(ok, 42);
         assert!(dropped.load(Ordering::Acquire));
-        Ok::<_, crate::DiscoveryError>(())
-    })?;
-    Ok(())
-}
 
-#[test]
-fn failed_collection_worker_error() -> Result<(), Box<dyn std::error::Error>> {
-    let runtime = tokio::runtime::Builder::new_current_thread().build()?;
-    runtime.block_on(async {
         let dropped = Arc::new(AtomicBool::new(false));
-        let connection = spawn_pending_worker(&dropped);
-
-        let result = super::discover::collect_with_connection(connection, async {
-            Err::<(), _>(crate::DiscoveryError::Netlink(String::from(
-                "simulated collection failure",
-            )))
+        let err = collect_with_connection(spawn_pending_worker(&dropped), async {
+            Err::<(), _>(crate::DiscoveryError::Netlink(
+                "simulated collection failure".into(),
+            ))
         })
         .await;
-
         assert!(matches!(
-            result,
-            Err(crate::DiscoveryError::Netlink(reason))
-                if reason == "simulated collection failure"
+            err,
+            Err(crate::DiscoveryError::Netlink(reason)) if reason == "simulated collection failure"
         ));
         assert!(dropped.load(Ordering::Acquire));
-        Ok::<_, Box<dyn std::error::Error>>(())
-    })?;
-    Ok(())
+        Ok(())
+    })
 }

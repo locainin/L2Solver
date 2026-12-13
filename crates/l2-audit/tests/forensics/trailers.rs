@@ -1,133 +1,96 @@
 use super::support::*;
-use l2_audit::{ResourceLimit, Survey, SurveyLimits, TrailingProtocol};
+use l2_audit::{ResourceLimit, SurveyLimits, TrailingProtocol};
 use l2_capture::FcsStatus;
 
 const UDP_TRAILER: [u8; 4] = [0, 0x55, 0xaa, 0];
 
-fn ipv4_udp_with_trailer(
-    udp_length: u16,
-    fragmented: bool,
-    outer_padding: &[u8],
-) -> Result<Vec<u8>, &'static str> {
-    let mut bytes = traffic(SECOND_MAC, ADDRESS);
-    bytes
-        .get_mut(16..18)
-        .ok_or("short Ethernet/IPv4 fixture")?
+fn udp_trailer(udp_len: u16, fragmented: bool, pad: &[u8]) -> Result<Vec<u8>, &'static str> {
+    let mut b = traffic(SECOND_MAC, ADDRESS);
+    b.get_mut(16..18)
+        .ok_or("short IPv4")?
         .copy_from_slice(&32_u16.to_be_bytes());
-    bytes
-        .get_mut(38..40)
-        .ok_or("short UDP fixture")?
-        .copy_from_slice(&udp_length.to_be_bytes());
+    b.get_mut(38..40)
+        .ok_or("short UDP")?
+        .copy_from_slice(&udp_len.to_be_bytes());
     if fragmented {
-        bytes
-            .get_mut(20..22)
-            .ok_or("short IPv4 fixture")?
+        b.get_mut(20..22)
+            .ok_or("short IPv4")?
             .copy_from_slice(&0x2000_u16.to_be_bytes());
     }
-    bytes.extend_from_slice(&UDP_TRAILER);
-    bytes.extend_from_slice(outer_padding);
-    Ok(bytes)
+    b.extend_from_slice(&UDP_TRAILER);
+    b.extend_from_slice(pad);
+    Ok(b)
 }
 
 #[test]
-fn nonzero_trailer_exact_captured_range() -> TestResult {
-    let mut bytes = traffic(SECOND_MAC, ADDRESS);
-    bytes.extend_from_slice(&[0, 0x55, 0xaa, 0]);
-    let report = assess([captured_with_fcs(bytes, 0, FcsStatus::Absent)?])?;
-    let trailer = report
+fn ip_and_udp_trailers_respect_fcs_padding_and_quota() -> TestResult {
+    let mut ip_tr = traffic(SECOND_MAC, ADDRESS);
+    ip_tr.extend_from_slice(&UDP_TRAILER);
+    let ip_rep = assess([cap_fcs(ip_tr, FcsStatus::Absent)?])?;
+    let t = ip_rep
         .forensics
         .trailing_data
         .first()
         .ok_or("missing trailer")?;
     assert_eq!(
-        (trailer.offset, trailer.length, trailer.nonzero_bytes),
-        (42, 4, 2)
+        (t.offset, t.length, t.nonzero_bytes, t.packet),
+        (42, 4, 2, 1)
     );
-    assert_eq!(trailer.packet, 1);
-    assert_evidence(&report, &[1]);
-    assert!(report.findings.is_empty());
-    Ok(())
-}
+    assert_evidence(&ip_rep, &[1]);
+    assert!(ip_rep.findings.is_empty());
 
-#[test]
-fn zero_padding_fcs_not_flagged() -> TestResult {
     let mut zero = traffic(SECOND_MAC, ADDRESS);
     zero.resize(60, 0);
     let mut nonzero = traffic(SECOND_MAC, ADDRESS);
     nonzero.extend_from_slice(&[1, 2, 3, 4]);
-    let report = assess([
-        captured_with_fcs(zero, 0, FcsStatus::Absent)?,
-        captured_with_fcs(nonzero.clone(), 0, FcsStatus::Unknown)?,
-        captured_with_fcs(nonzero, 0, FcsStatus::present(4)?)?,
+    let unchecked = assess([
+        cap_fcs(zero, FcsStatus::Absent)?,
+        cap_fcs(nonzero.clone(), FcsStatus::Unknown)?,
+        cap_fcs(nonzero, FcsStatus::present(4)?)?,
     ])?;
-    assert_eq!(
-        report.forensics.trailing_data,
-        [] as [l2_audit::TrailingData; 0]
-    );
-    assert_eq!(report.forensics.trailer_frames_unchecked, 2);
-    Ok(())
-}
+    assert_empty(&unchecked.forensics.trailing_data);
+    assert_eq!(unchecked.forensics.trailer_frames_unchecked, 2);
 
-#[test]
-fn udp_length_separate_outer_padding() -> TestResult {
-    let bytes = ipv4_udp_with_trailer(8, false, &[0xee, 0])?;
-    let report = assess([captured_with_fcs(bytes, 0, FcsStatus::Unknown)?])?;
-    let trailer = report
+    let udp_rep = assess([cap_fcs(
+        udp_trailer(8, false, &[0xee, 0])?,
+        FcsStatus::Unknown,
+    )?])?;
+    let u = udp_rep
         .forensics
         .trailing_data
         .first()
         .ok_or("missing UDP trailer")?;
-    assert_eq!(trailer.protocol, TrailingProtocol::Udp);
+    assert_eq!(u.protocol, TrailingProtocol::Udp);
     assert_eq!(
-        (trailer.offset, trailer.length, trailer.nonzero_bytes),
-        (42, 4, 2)
+        (u.offset, u.length, u.nonzero_bytes, u.packet),
+        (42, 4, 2, 1)
     );
-    assert_eq!(trailer.packet, 1);
-    assert_eq!(report.forensics.trailer_frames_unchecked, 1);
-    assert_evidence(&report, &[1]);
-    assert!(report.findings.is_empty());
-    Ok(())
-}
+    assert_eq!(udp_rep.forensics.trailer_frames_unchecked, 1);
+    assert_evidence(&udp_rep, &[1]);
+    assert!(udp_rep.findings.is_empty());
 
-#[test]
-fn invalid_fragmented_not_trailer_fact() -> TestResult {
-    let report = assess([
-        captured_with_fcs(
-            ipv4_udp_with_trailer(13, false, &[])?,
-            0,
-            FcsStatus::Unknown,
-        )?,
-        captured_with_fcs(ipv4_udp_with_trailer(8, true, &[])?, 0, FcsStatus::Unknown)?,
+    let ignored = assess([
+        cap_fcs(udp_trailer(13, false, &[])?, FcsStatus::Unknown)?,
+        cap_fcs(udp_trailer(8, true, &[])?, FcsStatus::Unknown)?,
     ])?;
-
+    assert_empty(&ignored.forensics.trailing_data);
     assert_eq!(
-        report.forensics.trailing_data,
-        [] as [l2_audit::TrailingData; 0]
+        (
+            ignored.forensics.ip_frames_seen,
+            ignored.forensics.ip_frames_parsed
+        ),
+        (2, 2)
     );
-    assert_eq!(report.forensics.ip_frames_seen, 2);
-    assert_eq!(report.forensics.ip_frames_parsed, 2);
-    assert_eq!(report.forensics.trailer_frames_unchecked, 0);
-    Ok(())
-}
+    assert_eq!(ignored.forensics.trailer_frames_unchecked, 0);
 
-#[test]
-fn udp_trailer_shared_forensic_quota() -> TestResult {
-    let limits = SurveyLimits::default().with_forensic_records(1)?;
-    let mut survey = Survey::with_limits(limits);
-    survey.observe(&captured_with_fcs(
-        ipv4_udp_with_trailer(8, false, &[])?,
-        0,
-        FcsStatus::Unknown,
-    )?)?;
-
-    let report = survey.finish(&l2_audit::Policy::default())?;
-    assert_eq!(report.forensics.communications.len(), 1);
-    assert_eq!(
-        report.forensics.trailing_data,
-        [] as [l2_audit::TrailingData; 0]
-    );
+    let bounded = assess_with(
+        SurveyLimits::default().with_forensic_records(1)?,
+        [cap_fcs(udp_trailer(8, false, &[])?, FcsStatus::Unknown)?],
+    )?;
+    assert_eq!(bounded.forensics.communications.len(), 1);
+    assert_empty(&bounded.forensics.trailing_data);
     assert!(
-        report
+        bounded
             .resource_limits
             .is_reached(ResourceLimit::ForensicRecords)
     );

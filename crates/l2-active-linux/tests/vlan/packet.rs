@@ -1,6 +1,6 @@
-mod synchronize;
 #[path = "../support/child_mode.rs"]
 mod child_mode;
+mod synchronize;
 
 use l2_active::{ArpProbe, ArpReport, Limits, NeighborStatus, StopReason};
 use l2_active_linux::{HelperLink, InterfaceSelector, discover};
@@ -14,34 +14,27 @@ use std::{
     time::{Duration, Instant},
 };
 
-#[test]
-fn vlan_witness_distinguishes_auxiliary_and_unmodified_frames() -> Result<(), Box<dyn Error>> {
-    let test = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/vlan/test_namespace.py");
+fn run_python_test(script: &str, label: &str) -> Result<(), Box<dyn Error>> {
     let result = Command::new("python3")
-        .arg(test)
+        .arg(Path::new(env!("CARGO_MANIFEST_DIR")).join(script))
         .env("PYTHONDONTWRITEBYTECODE", "1")
         .output()?;
     assert!(
         result.status.success(),
-        "VLAN witness checks failed: {}",
+        "{label} failed: {}",
         String::from_utf8_lossy(&result.stderr)
     );
     Ok(())
 }
 
 #[test]
+fn vlan_witness_distinguishes_auxiliary_and_unmodified_frames() -> Result<(), Box<dyn Error>> {
+    run_python_test("tests/vlan/test_namespace.py", "VLAN witness checks")
+}
+
+#[test]
 fn vlan_pin_fixture_requires_its_child_test_to_run() -> Result<(), Box<dyn Error>> {
-    let test = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/vlan/test_kernel.py");
-    let result = Command::new("python3")
-        .arg(test)
-        .env("PYTHONDONTWRITEBYTECODE", "1")
-        .output()?;
-    assert!(
-        result.status.success(),
-        "VLAN pin child checks failed: {}",
-        String::from_utf8_lossy(&result.stderr)
-    );
-    Ok(())
+    run_python_test("tests/vlan/test_kernel.py", "VLAN pin child checks")
 }
 
 fn fixture(protocol: &str, case: &str) -> Result<(), Box<dyn Error>> {
@@ -53,13 +46,12 @@ fn fixture(protocol: &str, case: &str) -> Result<(), Box<dyn Error>> {
         .arg(env!("CARGO_BIN_EXE_l2solver-active-helper"))
         .env("L2_TEST_VLAN_CASE", case)
         .output()?;
+    let output = String::from_utf8_lossy(&result.stdout);
     assert!(
         result.status.success(),
-        "{protocol} VLAN fixture failed: {} {}",
-        String::from_utf8_lossy(&result.stdout),
+        "{protocol} VLAN fixture failed: {output} {}",
         String::from_utf8_lossy(&result.stderr)
     );
-    let output = String::from_utf8_lossy(&result.stdout);
     assert!(output.contains("cleanup_confirmed=true"));
     if matches!(case, "normal" | "after_reply") {
         assert!(
@@ -119,49 +111,65 @@ fn final_scope_sample_detects_change_after_the_last_retained_frame() -> Result<(
     fixture("802.1Q", "after_limit")
 }
 
+fn vlan_probe(
+    mac: MacAddress,
+    peer: MacAddress,
+    limits: Limits,
+) -> Result<ArpProbe, Box<dyn Error>> {
+    Ok(ArpProbe::new(
+        mac,
+        Ipv4Addr::new(192, 0, 2, 1),
+        Ipv4Addr::new(192, 0, 2, 2),
+        Some(peer),
+        limits,
+    )?)
+}
+
 fn owned_vlan_child_rejects_wrong_vid_and_observes_matching_reply() -> Result<(), Box<dyn Error>> {
     child_mode::assert_owned()?;
     let selector = InterfaceSelector::new("l2vlan0")?;
     let info = discover(&selector)?;
-    let mac = MacAddress::new(info.mac())?;
-    let peer = MacAddress::new([2, 0, 0, 0, 0, 2])?;
+    let (mac, peer) = (
+        MacAddress::new(info.mac())?,
+        MacAddress::new([2, 0, 0, 0, 0, 2])?,
+    );
     let helper = std::env::var_os("L2_TEST_ACTIVE_HELPER").ok_or("missing helper")?;
     let cancelled = AtomicBool::new(false);
     for expected in [NeighborStatus::Inconclusive, NeighborStatus::Observed] {
         let limits = Limits::new(Duration::from_millis(800), 128, 65_536)?;
-        let probe = ArpProbe::new(
-            mac,
-            Ipv4Addr::new(192, 0, 2, 1),
-            Ipv4Addr::new(192, 0, 2, 2),
-            Some(peer),
-            limits,
-        )?;
-        let requested = Instant::now() + limits.timeout();
+        let probe = vlan_probe(mac, peer, limits)?;
         let mut link = HelperLink::open(
             Path::new(&helper),
             &selector,
             &info,
             &probe,
-            requested,
+            Instant::now() + limits.timeout(),
             &cancelled,
         )?;
         let deadline = link.deadline();
         let report = probe.run_until(&mut link, &cancelled, deadline)?;
-        assert_eq!(report.summary().sent_packets(), 1, "{report:?}");
-        assert_eq!(report.status(), expected, "{report:?}");
+        assert_eq!(
+            (report.summary().sent_packets(), report.status()),
+            (1, expected),
+            "{report:?}"
+        );
         if expected == NeighborStatus::Inconclusive {
             assert!(report.observations().is_empty(), "{report:?}");
         } else {
-            let observation = report
+            let frame = report
                 .observations()
                 .iter()
-                .find(|item| item.mac() == peer)
-                .ok_or("missing expected peer reply")?;
-            let frame = observation.frame();
-            assert_eq!(frame.metadata().linux_interface(), Some(info.identity()));
-            assert_eq!(frame.metadata().vlan(), None);
-            assert_eq!(frame.bytes().len(), 60);
-            assert_eq!(frame.bytes().get(12..14), Some([0x08, 0x06].as_slice()));
+                .find(|i| i.mac() == peer)
+                .ok_or("missing expected peer reply")?
+                .frame();
+            assert_eq!(
+                (frame.metadata().linux_interface(), frame.metadata().vlan()),
+                (Some(info.identity()), None)
+            );
+            assert_eq!(
+                (frame.bytes().len(), frame.bytes().get(12..14)),
+                (60, Some([0x08, 0x06].as_slice()))
+            );
         }
         link.close()?;
     }
@@ -174,15 +182,12 @@ fn owned_vlan_child_checks_reorder_admission_and_changes() -> Result<(), Box<dyn
     let selector = InterfaceSelector::new("l2vlan0")?;
     let info = discover(&selector)?;
     let peer = MacAddress::new([2, 0, 0, 0, 0, 2])?;
-    let packet_limit = if case == "after_limit" { 1 } else { 128 };
-    let limits = Limits::new(Duration::from_secs(2), packet_limit, 65_536)?;
-    let probe = ArpProbe::new(
-        MacAddress::new(info.mac())?,
-        Ipv4Addr::new(192, 0, 2, 1),
-        Ipv4Addr::new(192, 0, 2, 2),
-        Some(peer),
-        limits,
+    let limits = Limits::new(
+        Duration::from_secs(2),
+        if case == "after_limit" { 1 } else { 128 },
+        65_536,
     )?;
+    let probe = vlan_probe(MacAddress::new(info.mac())?, peer, limits)?;
     let helper = std::env::var_os("L2_TEST_ACTIVE_HELPER").ok_or("missing helper")?;
     let cancelled = AtomicBool::new(false);
     if case == "before_open" {
@@ -198,14 +203,13 @@ fn owned_vlan_child_checks_reorder_admission_and_changes() -> Result<(), Box<dyn
     );
     if case == "deny_off" {
         assert_eq!(
-            opened.err().map(|error| error.kind()),
+            opened.err().map(|e| e.kind()),
             Some(std::io::ErrorKind::Unsupported)
         );
         return Ok(());
     }
     if case == "before_open" {
-        let error = opened.err().ok_or("changed scope was admitted")?;
-        assert_scope_error(Some(&error));
+        assert_scope_error(Some(&opened.err().ok_or("changed scope was admitted")?));
         return Ok(());
     }
     let mut link = synchronize::AfterFrame(opened?, false);
@@ -233,23 +237,20 @@ fn check_changed_report(case: &str, report: &ArpReport, peer: MacAddress) {
         assert_scope_error(summary.transport_error());
     }
     if case == "before_send" {
-        assert_eq!(report.summary().sent_packets(), 0);
+        assert_eq!(summary.sent_packets(), 0);
         assert!(report.observations().is_empty());
     } else {
-        assert_eq!(report.summary().sent_packets(), 1);
-        assert_eq!(report.status(), NeighborStatus::Observed);
-        assert!(
-            report
-                .observations()
-                .iter()
-                .any(|observation| observation.mac() == peer)
+        assert_eq!(
+            (summary.sent_packets(), report.status()),
+            (1, NeighborStatus::Observed)
         );
+        assert!(report.observations().iter().any(|o| o.mac() == peer));
     }
 }
 
 fn assert_scope_error(error: Option<&std::io::Error>) {
     assert!(
-        matches!(error.and_then(std::io::Error::get_ref), Some(source) if source.is::<l2_active_linux::VlanScopeChanged>()),
+        matches!(error.and_then(std::io::Error::get_ref), Some(s) if s.is::<l2_active_linux::VlanScopeChanged>()),
         "{error:?}"
     );
 }

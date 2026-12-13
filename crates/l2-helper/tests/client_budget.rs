@@ -12,8 +12,10 @@ fn generic_wire_not_limit_dimension() -> Result<(), Box<dyn Error>> {
         (1, 10, BudgetError::FrameWouldExceedCount),
         (2, 1, BudgetError::FrameWouldExceedBytes),
     ] {
-        let session = SessionId::new([0x64; 16])?;
-        let binding = InterfaceBindingRequest::new(1, 2, 3, 1)?;
+        let (session, binding) = (
+            SessionId::new([0x64; 16])?,
+            InterfaceBindingRequest::new(1, 2, 3, 1)?,
+        );
         let (frontend, helper) = local_transport_pair()?;
         let client = FrontendClient::new(frontend, session);
         let receiver = QueueReceiveSocket::new(binding, vec![vec![1, 2], vec![3, 4]])?;
@@ -39,10 +41,10 @@ fn generic_wire_not_limit_dimension() -> Result<(), Box<dyn Error>> {
             error.to_string(),
             "helper session budget exhausted (limit not specified by peer)"
         );
-        assert!(
-            matches!(worker.join().map_err(|_| "helper worker panicked")?,
-            Err(HelperError::Budget(actual)) if actual == expected)
-        );
+        assert!(matches!(
+            worker.join().map_err(|_| "helper worker panicked")?,
+            Err(HelperError::Budget(actual)) if actual == expected
+        ));
     }
     Ok(())
 }
