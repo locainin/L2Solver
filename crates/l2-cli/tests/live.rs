@@ -75,7 +75,7 @@ fn sorts_interfaces_and_rejects_unknown() -> Result<(), Box<dyn Error>> {
 #[cfg(target_os = "linux")]
 #[test]
 fn interface_list_excludes_unbound_any() -> Result<(), Box<dyn Error>> {
-    if nix::net::if_::if_nametoindex("any").is_ok() {
+    if std::path::Path::new("/sys/class/net/any").exists() {
         return Ok(());
     }
     let output = Command::new(env!("CARGO_BIN_EXE_l2solver"))
