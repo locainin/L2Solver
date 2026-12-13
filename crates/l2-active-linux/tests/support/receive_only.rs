@@ -1,10 +1,10 @@
 use std::{
-    error::Error, io, os::unix::fs::MetadataExt, path::Path, process::Command,
-    sync::atomic::AtomicBool, time::Instant,
+    error::Error, io, path::Path, process::Command, sync::atomic::AtomicBool, time::Instant,
 };
 
 #[path = "child_mode.rs"]
 pub mod child_mode;
+pub use child_mode::assert_owned;
 
 use l2_active::ActiveLink;
 use l2_active_linux::{HelperLink, InterfaceSelector, discover};
@@ -29,16 +29,6 @@ pub fn run_fixture(fixture: &str, parent: &str, marker: &str) -> Result<(), Box<
         output.status.code()
     );
     assert!(String::from_utf8_lossy(&output.stdout).contains(marker));
-    Ok(())
-}
-
-pub fn assert_owned() -> Result<(), Box<dyn Error>> {
-    let parent = (
-        std::env::var("L2_TEST_PARENT_NET_DEVICE")?.parse::<u64>()?,
-        std::env::var("L2_TEST_PARENT_NET_INODE")?.parse::<u64>()?,
-    );
-    let namespace = std::fs::metadata("/proc/thread-self/ns/net")?;
-    assert_ne!((namespace.dev(), namespace.ino()), parent);
     Ok(())
 }
 

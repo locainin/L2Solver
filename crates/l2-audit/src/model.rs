@@ -171,6 +171,7 @@ pub struct Quality {
     pub unsupported_stp: u64,
     pub unsupported_fingerprints: u64,
     pub unsupported_link_types: u64,
+    /// Collection or protocol assessment did not complete
     pub incomplete: bool,
 }
 
@@ -200,6 +201,7 @@ pub enum ResourceLimit {
     Neighbors,
     ProtocolIdentities,
     StpTransitions,
+    LldpTlvs,
     ForensicRecords,
     DnsMessages,
     Findings,
@@ -240,6 +242,7 @@ impl ResourceLimitStatus {
                     | ResourceLimit::Neighbors
                     | ResourceLimit::ProtocolIdentities
                     | ResourceLimit::StpTransitions
+                    | ResourceLimit::LldpTlvs
                     | ResourceLimit::ForensicRecords
                     | ResourceLimit::DnsMessages
                     | ResourceLimit::Findings

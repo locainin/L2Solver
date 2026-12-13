@@ -250,7 +250,7 @@ fn retain_packet(
     source: i64,
     number: u32,
     frame: &CapturedFrame,
-    cache: &mut HashMap<Vec<u8>, i64>,
+    cache: &mut HashMap<flows::FlowKey, i64>,
     last: &mut Option<(Context, i64)>,
     scope_cache: &mut scopes::Cache,
 ) -> Result<bool> {
@@ -377,8 +377,8 @@ pub(super) fn transport<'a>(
     Ok(Some(Transport {
         scope,
         protocol,
-        source: flows::address_bytes(source),
-        destination: flows::address_bytes(destination),
+        source,
+        destination,
         ports,
         payload,
         payload_offset: offset + u64::try_from(payload_offset)?,

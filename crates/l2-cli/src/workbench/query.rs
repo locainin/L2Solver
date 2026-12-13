@@ -96,8 +96,7 @@ impl Collection {
                 self.omitted_limitation_occurrences += 1;
             }
         }
-        // Look up saved explanations once per page rather than rescanning its graph per match
-        let nodes: HashMap<_, _> = case.nodes().iter().map(|node| (node.id, node)).collect();
+        // Index saved edges once per page and look up nodes directly through Case::node
         let mut edges: HashMap<_, Vec<&Edge>> = HashMap::new();
         for edge in case.edges() {
             edges.entry(edge.from).or_default().push(edge);
@@ -119,8 +118,8 @@ impl Collection {
             if self.matches.len() == maximum {
                 continue;
             }
-            let node = nodes
-                .get(&evidence.node_id)
+            let node = case
+                .node(evidence.node_id)
                 .ok_or("query selected a missing saved node")?;
             let result = ScopedMatch {
                 page: page.path.map(str::to_owned),

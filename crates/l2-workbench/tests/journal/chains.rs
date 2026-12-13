@@ -1,604 +1,326 @@
 use super::support::event;
 use l2_workbench::{
     evidence::Case,
-    journal::{ChainDeadline, ChainPlan, EventSelector, Journal, JournalOptions},
+    journal::{Chain, ChainDeadline, ChainPlan, EventJoin, EventSelector, Journal, JournalOptions},
 };
 use serde_json::json;
 use std::error::Error;
+use std::time::Duration;
 
 #[path = "chains/deadline.rs"]
 mod deadline;
 
-#[test]
-fn event_chains_not_scopes_actors() -> Result<(), Box<dyn Error>> {
+type TestResult<T = ()> = Result<T, Box<dyn Error>>;
+
+fn new_journal() -> TestResult<(tempfile::TempDir, Journal)> {
     let dir = tempfile::tempdir()?;
-    let mut journal = Journal::create(dir.path(), &Case::new(), JournalOptions::default())?;
+    let journal = Journal::create(dir.path(), &Case::new(), JournalOptions::default())?;
+    Ok((dir, journal))
+}
+
+fn kind_sel(kind: &str) -> EventSelector {
+    EventSelector {
+        kind: Some(kind.into()),
+        ..Default::default()
+    }
+}
+
+const fn plan(steps: Vec<EventSelector>, same_actor: bool) -> ChainPlan {
+    ChainPlan {
+        steps,
+        same_actor,
+        max_gap_ticks: None,
+        limit: None,
+        joins: Vec::new(),
+        max_elapsed_ms: ChainDeadline::unlimited(),
+    }
+}
+
+fn collect_chains(journal: &Journal, chain_plan: &ChainPlan) -> TestResult<(u64, Vec<Chain>)> {
+    let mut out = Vec::new();
+    let count = journal.visit_chains(chain_plan, |c| {
+        out.push(c);
+        Ok(())
+    })?;
+    Ok((count, out))
+}
+
+#[test]
+fn chains_isolate_scopes_actors_sources_clocks_and_large_u64_fields() -> TestResult {
+    // 1. Scope, actor, and source isolation
+    let (_d1, mut j1) = new_journal()?;
     for e in [
         event(1, "lookup", "lan", "host-A"),
-        event(10000, "connect", "other-lan", "host-A"),
-        event(20000, "connect", "lan", "host-B"),
-        event(30000, "connect", "lan", "host-A"),
+        event(10_000, "connect", "other-lan", "host-A"),
+        event(20_000, "connect", "lan", "host-B"),
+        event(30_000, "connect", "lan", "host-A"),
     ] {
-        journal.record_event(&e)?;
+        j1.record_event(&e)?;
     }
-    let mut other_source = event(25000, "connect", "lan", "host-A");
-    other_source.source = "source-B".into();
-    journal.record_event(&other_source)?;
-    let plan = ChainPlan {
-        steps: vec![
-            EventSelector {
-                kind: Some("lookup".into()),
-                ..Default::default()
-            },
-            EventSelector {
-                kind: Some("connect".into()),
-                ..Default::default()
-            },
-        ],
-        same_actor: true,
-        max_gap_ticks: None,
-        limit: None,
-        joins: Vec::new(),
-        max_elapsed_ms: ChainDeadline::unlimited(),
-    };
-    let mut chains = Vec::new();
-    journal.visit_chains(&plan, |c| {
-        chains.push(c);
-        Ok(())
-    })?;
+    let mut other_src = event(25_000, "connect", "lan", "host-A");
+    other_src.source = "source-B".into();
+    j1.record_event(&other_src)?;
+    let (_, chains) = collect_chains(
+        &j1,
+        &plan(vec![kind_sel("lookup"), kind_sel("connect")], true),
+    )?;
     assert_eq!(chains.len(), 1);
-    assert_eq!(
-        chains
-            .first()
-            .ok_or("missing chain")?
-            .events
-            .get(1)
-            .ok_or("missing second event")?
-            .packet,
-        30000
-    );
-    assert_eq!(
-        chains.first().ok_or("missing chain")?.relation,
-        "capture_order_cooccurrence"
-    );
-    Ok(())
-}
+    let c = chains.first().ok_or("missing chain")?;
+    assert_eq!(c.events.get(1).ok_or("missing 2nd")?.packet, 30_000);
+    assert_eq!(c.relation, "capture_order_cooccurrence");
 
-#[test]
-fn exact_time_selectors_noncomparable_chains() -> Result<(), Box<dyn Error>> {
-    let dir = tempfile::tempdir()?;
-    let mut journal = Journal::create(dir.path(), &Case::new(), JournalOptions::default())?;
-    journal.record_event(&event(1, "start", "lan", "host"))?;
-    let mut other = event(2, "finish", "lan", "host");
-    other.clock = Some("different-clock".into());
-    journal.record_event(&other)?;
-    let mut selector = EventSelector {
-        kind: Some("finish".into()),
-        ..Default::default()
-    };
-    selector.fields.insert("result".into(), json!("observed"));
-    let plan = ChainPlan {
-        steps: vec![
-            EventSelector {
-                kind: Some("start".into()),
-                ..Default::default()
-            },
-            selector,
-        ],
-        same_actor: true,
-        max_gap_ticks: Some(100),
-        limit: None,
-        joins: Vec::new(),
-        max_elapsed_ms: ChainDeadline::unlimited(),
-    };
-    let mut count = 0;
-    journal.visit_chains(&plan, |_| {
-        count += 1;
-        Ok(())
-    })?;
-    assert_eq!(count, 0);
-    Ok(())
-}
+    // 2. Non-comparable clocks do not match bounded time gaps
+    let (_d2, mut j2) = new_journal()?;
+    j2.record_event(&event(1, "start", "lan", "host"))?;
+    let mut other_clk = event(2, "finish", "lan", "host");
+    other_clk.clock = Some("different-clock".into());
+    j2.record_event(&other_clk)?;
+    let mut fin_sel = kind_sel("finish");
+    fin_sel.fields.insert("result".into(), json!("observed"));
+    let mut gap_plan = plan(vec![kind_sel("start"), fin_sel], true);
+    gap_plan.max_gap_ticks = Some(100);
+    assert_eq!(collect_chains(&j2, &gap_plan)?.0, 0);
 
-#[test]
-fn field_selector_large_unsigned_integers() -> Result<(), Box<dyn Error>> {
-    let dir = tempfile::tempdir()?;
-    let mut journal = Journal::create(dir.path(), &Case::new(), JournalOptions::default())?;
-    let mut observed = event(1, "observation", "lan", "host");
-    observed.fields = json!({"token": u64::MAX});
-    journal.record_event(&observed)?;
+    // 3. Large unsigned integers do not collapse in selectors or joins
+    let (_d3, mut j3) = new_journal()?;
+    let mut obs = event(1, "observation", "lan", "host");
+    obs.fields = json!({"token": u64::MAX});
+    j3.record_event(&obs)?;
+    let mut tok_sel = kind_sel("observation");
+    tok_sel.fields.insert("token".into(), json!(u64::MAX - 1));
+    assert_eq!(collect_chains(&j3, &plan(vec![tok_sel], true))?.0, 0);
 
-    let mut selector = EventSelector {
-        kind: Some("observation".into()),
-        ..Default::default()
-    };
-    selector.fields.insert("token".into(), json!(u64::MAX - 1));
-    let plan = ChainPlan {
-        steps: vec![selector],
-        same_actor: true,
-        max_gap_ticks: None,
-        limit: None,
-        joins: Vec::new(),
-        max_elapsed_ms: ChainDeadline::unlimited(),
-    };
-    let mut emitted = 0;
-    journal.visit_chains(&plan, |_| {
-        emitted += 1;
-        Ok(())
-    })?;
-
-    assert_eq!(
-        emitted, 0,
-        "distinct JSON integers must not collapse through SQLite REAL conversion"
-    );
-    Ok(())
-}
-
-#[test]
-fn field_join_large_unsigned_integers() -> Result<(), Box<dyn Error>> {
-    use l2_workbench::journal::EventJoin;
-
-    let dir = tempfile::tempdir()?;
-    let mut journal = Journal::create(dir.path(), &Case::new(), JournalOptions::default())?;
-    let mut request = event(1, "request", "lan", "host");
-    request.fields = json!({"token": u64::MAX - 1});
-    journal.record_event(&request)?;
-    let mut different = event(2, "response", "lan", "host");
-    different.fields = json!({"token": u64::MAX});
-    journal.record_event(&different)?;
-    let mut matching = event(3, "response", "lan", "host");
-    matching.fields = json!({"token": u64::MAX - 1});
-    journal.record_event(&matching)?;
-
-    let plan = ChainPlan {
-        steps: vec![
-            EventSelector {
-                kind: Some("request".into()),
-                ..Default::default()
-            },
-            EventSelector {
-                kind: Some("response".into()),
-                ..Default::default()
-            },
-        ],
-        same_actor: true,
-        max_gap_ticks: None,
-        limit: None,
-        max_elapsed_ms: ChainDeadline::unlimited(),
-        joins: vec![EventJoin {
-            left_step: 0,
-            left_field: "fields.token".into(),
-            right_step: 1,
-            right_field: "fields.token".into(),
-        }],
-    };
-    let mut response_packets = Vec::new();
-    journal.visit_chains(&plan, |chain| {
-        response_packets.push(chain.events.get(1).ok_or("missing response event")?.packet);
-        Ok(())
-    })?;
-
-    assert_eq!(response_packets, [3]);
-    Ok(())
-}
-
-#[test]
-fn returned_chain_successful_visitor_calls() -> Result<(), Box<dyn Error>> {
-    let dir = tempfile::tempdir()?;
-    let mut journal = Journal::create(dir.path(), &Case::new(), JournalOptions::default())?;
-    journal.record_event(&event(1, "observation", "lan", "host"))?;
-    journal.record_event(&event(2, "observation", "lan", "host"))?;
-    let plan = ChainPlan {
-        steps: vec![EventSelector::default()],
-        same_actor: false,
-        max_gap_ticks: None,
-        limit: None,
-        joins: Vec::new(),
-        max_elapsed_ms: ChainDeadline::unlimited(),
-    };
-    let mut visitor_calls = 0_u64;
-
-    let returned = journal.visit_chains(&plan, |_| {
-        visitor_calls += 1;
-        Ok(())
-    })?;
-
-    assert_eq!(returned, 2);
-    assert_eq!(visitor_calls, returned);
-    Ok(())
-}
-
-#[test]
-fn chain_limit_requested_number_results() -> Result<(), Box<dyn Error>> {
-    let dir = tempfile::tempdir()?;
-    let mut journal = Journal::create(dir.path(), &Case::new(), JournalOptions::default())?;
-    for packet in 1..=3 {
-        journal.record_event(&event(packet, "observation", "lan", "host"))?;
+    let (_d4, mut j4) = new_journal()?;
+    for (pkt, kind, token) in [
+        (1, "request", u64::MAX - 1),
+        (2, "response", u64::MAX),
+        (3, "response", u64::MAX - 1),
+    ] {
+        let mut e = event(pkt, kind, "lan", "host");
+        e.fields = json!({"token": token});
+        j4.record_event(&e)?;
     }
-    let plan = ChainPlan {
-        steps: vec![EventSelector::default()],
-        same_actor: false,
-        max_gap_ticks: None,
-        limit: Some(2),
-        joins: Vec::new(),
-        max_elapsed_ms: ChainDeadline::unlimited(),
-    };
-    let mut packets = Vec::new();
-
-    let returned = journal.visit_chains(&plan, |chain| {
-        packets.push(chain.events.first().ok_or("missing chain event")?.packet);
-        Ok(())
-    })?;
-
-    assert_eq!(returned, 2);
-    assert_eq!(packets, [1, 2]);
+    let mut join_plan = plan(vec![kind_sel("request"), kind_sel("response")], true);
+    join_plan.joins.push(EventJoin {
+        left_step: 0,
+        left_field: "fields.token".into(),
+        right_step: 1,
+        right_field: "fields.token".into(),
+    });
+    let (_, joined) = collect_chains(&j4, &join_plan)?;
+    let pkts: Vec<_> = joined
+        .iter()
+        .filter_map(|ch| ch.events.get(1).map(|e| e.packet))
+        .collect();
+    assert_eq!(pkts, [3]);
     Ok(())
 }
 
 #[test]
-fn chain_field_without_unrelated_events() -> Result<(), Box<dyn Error>> {
-    use l2_workbench::journal::EventJoin;
-    let dir = tempfile::tempdir()?;
-    let mut journal = Journal::create(dir.path(), &Case::new(), JournalOptions::default())?;
-    let mut request = event(1, "request", "lan", "client");
-    request.peer = Some("server".into());
-    journal.record_event(&request)?;
-    let mut response = event(2, "response", "lan", "server");
-    response.peer = Some("client".into());
-    journal.record_event(&response)?;
-    let mut other = event(3, "response", "lan", "other-server");
-    other.peer = Some("client".into());
-    journal.record_event(&other)?;
-    let plan = ChainPlan {
-        steps: vec![
-            EventSelector {
-                kind: Some("request".into()),
-                ..Default::default()
-            },
-            EventSelector {
-                kind: Some("response".into()),
-                ..Default::default()
-            },
-        ],
-        same_actor: false,
-        max_gap_ticks: None,
-        limit: None,
-        max_elapsed_ms: ChainDeadline::unlimited(),
-        joins: vec![EventJoin {
-            left_step: 0,
-            left_field: "peer".into(),
-            right_step: 1,
-            right_field: "actor".into(),
-        }],
-    };
-    let mut found = Vec::new();
-    journal.visit_chains(&plan, |c| {
-        found.push(c);
-        Ok(())
-    })?;
+fn chain_counts_limits_and_peer_actor_joins() -> TestResult {
+    // 1. Returned count matches visitor calls and obeys limit
+    let (_d1, mut j1) = new_journal()?;
+    for pkt in 1..=3 {
+        j1.record_event(&event(pkt, "observation", "lan", "host"))?;
+    }
+    let mut all_plan = plan(vec![EventSelector::default()], false);
+    let (all_count, all_chains) = collect_chains(&j1, &all_plan)?;
+    assert_eq!((all_count, all_chains.len()), (3, 3));
+
+    all_plan.limit = Some(2);
+    let (lim_count, lim_chains) = collect_chains(&j1, &all_plan)?;
+    assert_eq!(lim_count, 2);
+    let pkts: Vec<_> = lim_chains
+        .iter()
+        .filter_map(|c| c.events.first().map(|e| e.packet))
+        .collect();
+    assert_eq!(pkts, [1, 2]);
+
+    // 2. Peer-to-actor join excludes unrelated actors
+    let (_d2, mut j2) = new_journal()?;
+    for (pkt, kind, actor, peer) in [
+        (1, "request", "client", "server"),
+        (2, "response", "server", "client"),
+        (3, "response", "other-server", "client"),
+    ] {
+        let mut e = event(pkt, kind, "lan", actor);
+        e.peer = Some(peer.into());
+        j2.record_event(&e)?;
+    }
+    let mut join_plan = plan(vec![kind_sel("request"), kind_sel("response")], false);
+    join_plan.joins.push(EventJoin {
+        left_step: 0,
+        left_field: "peer".into(),
+        right_step: 1,
+        right_field: "actor".into(),
+    });
+    let (_, found) = collect_chains(&j2, &join_plan)?;
     assert_eq!(found.len(), 1);
     assert_eq!(
         found
             .first()
-            .ok_or("missing chain")?
-            .events
-            .get(1)
-            .ok_or("missing second event")?
-            .actor
-            .as_deref(),
+            .and_then(|c| c.events.get(1))
+            .and_then(|e| e.actor.as_deref()),
         Some("server")
     );
     Ok(())
 }
 
 #[test]
-fn expired_chain_without_emitting_results() -> Result<(), Box<dyn Error>> {
-    let dir = tempfile::tempdir()?;
-    let mut journal = Journal::create(dir.path(), &Case::new(), JournalOptions::default())?;
-    journal.record_event(&event(1, "start", "lan", "host"))?;
-    let plan = ChainPlan {
-        steps: vec![EventSelector::default()],
-        same_actor: true,
-        max_gap_ticks: None,
-        limit: None,
-        joins: Vec::new(),
-        max_elapsed_ms: ChainDeadline::limited(0),
-    };
+fn chain_deadlines_enforce_zero_visitor_sqlite_and_nested_guards() -> TestResult {
+    // 1. Expired deadline emits nothing and clears for subsequent unlimited query
+    let (_d1, mut j1) = new_journal()?;
+    j1.record_event(&event(1, "start", "lan", "host"))?;
+    let mut p = plan(vec![EventSelector::default()], true);
+    p.max_elapsed_ms = ChainDeadline::limited(0);
     let mut emitted = 0;
     assert!(
-        journal
-            .visit_chains(&plan, |_| {
-                emitted += 1;
-                Ok(())
-            })
-            .is_err()
+        j1.visit_chains(&p, |_| {
+            emitted += 1;
+            Ok(())
+        })
+        .is_err()
     );
     assert_eq!(emitted, 0);
-    let mut unlimited = plan;
-    unlimited.max_elapsed_ms = ChainDeadline::unlimited();
-    journal.visit_chains(&unlimited, |_| {
-        emitted += 1;
-        Ok(())
-    })?;
-    assert_eq!(emitted, 1);
-    Ok(())
-}
+    p.max_elapsed_ms = ChainDeadline::unlimited();
+    assert_eq!(collect_chains(&j1, &p)?.0, 1);
 
-#[test]
-fn chain_deadline_blocking_visitor() -> Result<(), Box<dyn Error>> {
-    use std::time::Duration;
-
-    let dir = tempfile::tempdir()?;
-    let mut journal = Journal::create(dir.path(), &Case::new(), JournalOptions::default())?;
-    // Enough rows exercise SQLite's progress callback and its cleanup on every supported build
-    for packet in 1..=256 {
-        journal.record_event(&event(packet, "start", "lan", "host"))?;
+    // 2. Blocking visitor fails on expiry, preserves visitor error, clears handler
+    let (_d2, mut j2) = new_journal()?;
+    for pkt in 1..=256 {
+        j2.record_event(&event(pkt, "start", "lan", "host"))?;
     }
-    let plan = ChainPlan {
-        steps: vec![EventSelector::default()],
-        same_actor: true,
-        max_gap_ticks: None,
-        limit: Some(1),
-        joins: Vec::new(),
-        max_elapsed_ms: ChainDeadline::limited(100),
-    };
-    let mut visitor_called = false;
-
-    let result = journal.visit_chains(&plan, |_| {
-        visitor_called = true;
-        std::thread::sleep(Duration::from_millis(150));
-        Ok(())
-    });
-
-    assert!(visitor_called, "the test must reach the visitor");
+    let mut vp = plan(vec![EventSelector::default()], true);
+    vp.limit = Some(1);
+    vp.max_elapsed_ms = ChainDeadline::limited(100);
+    let mut called = false;
     assert!(
-        result.is_err(),
-        "an expired visitor call must fail on return"
+        j2.visit_chains(&vp, |_| {
+            called = true;
+            std::thread::sleep(Duration::from_millis(150));
+            Ok(())
+        })
+        .is_err()
     );
-
-    let Err(visitor_error) = journal.visit_chains(&plan, |_| {
+    assert!(called);
+    let Err(vis_err) = j2.visit_chains(&vp, |_| {
         std::thread::sleep(Duration::from_millis(150));
         Err(std::io::Error::other("visitor rejected the chain").into())
     }) else {
-        return Err("the visitor error must be returned".into());
+        return Err("visitor error must be returned".into());
     };
-    assert!(
-        visitor_error
-            .to_string()
-            .contains("visitor rejected the chain"),
-        "the deadline must not mask a visitor error: {visitor_error}"
-    );
+    assert!(vis_err.to_string().contains("visitor rejected the chain"));
+    vp.max_elapsed_ms = ChainDeadline::unlimited();
+    vp.limit = None;
+    assert_eq!(collect_chains(&j2, &vp)?.0, 256);
 
-    let mut unlimited = plan;
-    unlimited.max_elapsed_ms = ChainDeadline::unlimited();
-    unlimited.limit = None;
-    let mut emitted = 0;
-    journal.visit_chains(&unlimited, |_| {
-        emitted += 1;
-        Ok(())
-    })?;
-    assert_eq!(emitted, 256, "the expired deadline handler must be cleared");
-    Ok(())
-}
-
-#[test]
-fn sqlite_deadline_chain_budget_error() -> Result<(), Box<dyn Error>> {
-    let dir = tempfile::tempdir()?;
-    let mut journal = Journal::create(dir.path(), &Case::new(), JournalOptions::default())?;
-    for packet in 1..=128 {
-        journal.record_event(&event(packet, "observation", "lan", "host"))?;
-    }
-    let plan = ChainPlan {
-        steps: vec![EventSelector::default(); 4],
-        same_actor: false,
-        max_gap_ticks: None,
-        limit: None,
-        joins: Vec::new(),
-        max_elapsed_ms: ChainDeadline::limited(20),
-    };
-
-    let error = journal
-        .visit_chains(&plan, |_| Ok(()))
-        .err()
-        .ok_or("the combinatorial join must exhaust its deadline")?;
-
-    assert!(
-        error
-            .to_string()
-            .contains("chain query time budget is exhausted"),
-        "SQLite interruption must retain the public deadline diagnostic: {error}"
-    );
-    Ok(())
-}
-
-#[test]
-fn nested_chain_without_outer_query() -> Result<(), Box<dyn Error>> {
-    let dir = tempfile::tempdir()?;
-    let mut journal = Journal::create(dir.path(), &Case::new(), JournalOptions::default())?;
-    journal.record_event(&event(1, "observation", "lan", "host"))?;
-    let inner = ChainPlan {
-        steps: vec![EventSelector::default()],
-        same_actor: false,
-        max_gap_ticks: None,
-        limit: None,
-        joins: Vec::new(),
-        max_elapsed_ms: ChainDeadline::unlimited(),
-    };
+    // 3. Nested query rejected without breaking outer query
+    let inner = plan(vec![EventSelector::default()], false);
     let mut outer = inner.clone();
     outer.limit = Some(1);
     outer.max_elapsed_ms = ChainDeadline::limited(1_000);
-    let mut nested_error = None;
-
-    let emitted = journal.visit_chains(&outer, |_| {
-        let Err(error) = journal.visit_chains(&inner, |_| Ok(())) else {
-            return Err(std::io::Error::other(
-                "nested chain queries must not replace the outer deadline handler",
-            )
-            .into());
+    let mut nested_err = None;
+    let out_count = j1.visit_chains(&outer, |_| {
+        let Err(e) = j1.visit_chains(&inner, |_| Ok(())) else {
+            return Err(std::io::Error::other("nested query must fail").into());
         };
-        nested_error = Some(error.to_string());
+        nested_err = Some(e.to_string());
         Ok(())
     })?;
-
-    assert_eq!(emitted, 1);
+    assert_eq!(out_count, 1);
     assert!(
-        nested_error
+        nested_err
             .as_deref()
-            .is_some_and(|error| error.contains("nested chain queries are not supported")),
-        "the nested query must fail with a stable diagnostic: {nested_error:?}"
+            .is_some_and(|m| m.contains("nested chain queries are not supported"))
     );
     Ok(())
 }
 
 #[test]
-fn journal_verification_disagree_event_evidence() -> Result<(), Box<dyn Error>> {
-    let dir = tempfile::tempdir()?;
-    let mut journal = Journal::create(dir.path(), &Case::new(), JournalOptions::default())?;
-    journal.record_event(&event(1, "start", "lan", "host"))?;
-    journal.verify()?;
-    let db = rusqlite::Connection::open(dir.path().join("journal.sqlite"))?;
-    db.execute("UPDATE events SET actor='different-host'", [])?;
-    assert!(journal.verify().is_err());
+fn sqlite_deadline_chain_budget_error() -> TestResult {
+    let (_dir, mut journal) = new_journal()?;
+    for packet in 1..=128 {
+        journal.record_event(&event(packet, "observation", "lan", "host"))?;
+    }
+    let mut p = plan(vec![EventSelector::default(); 4], false);
+    p.max_elapsed_ms = ChainDeadline::limited(20);
+    let err = journal
+        .visit_chains(&p, |_| Ok(()))
+        .err()
+        .ok_or("join must exhaust deadline")?;
+    assert!(
+        err.to_string()
+            .contains("chain query time budget is exhausted")
+    );
     Ok(())
 }
 
 #[test]
-fn chain_query_filter_hides_event() -> Result<(), Box<dyn Error>> {
-    let dir = tempfile::tempdir()?;
-    let mut journal = Journal::create(dir.path(), &Case::new(), JournalOptions::default())?;
-    journal.record_event(&event(1, "start", "lan", "host"))?;
-    let plan = ChainPlan {
-        steps: vec![EventSelector {
-            kind: Some("start".into()),
-            ..Default::default()
-        }],
-        same_actor: true,
-        max_gap_ticks: None,
-        limit: None,
-        joins: Vec::new(),
-        max_elapsed_ms: ChainDeadline::unlimited(),
-    };
+fn journal_and_chain_integrity_checks_detect_tampered_rows_before_filtering() -> TestResult {
+    // 1. Disagreed actor fails verify()
+    let (d1, mut j1) = new_journal()?;
+    j1.record_event(&event(1, "start", "lan", "host"))?;
+    j1.verify()?;
+    rusqlite::Connection::open(d1.path().join("journal.sqlite"))?
+        .execute("UPDATE events SET actor='different-host'", [])?;
+    assert!(j1.verify().is_err());
 
-    let db = rusqlite::Connection::open(dir.path().join("journal.sqlite"))?;
-    db.execute("UPDATE events SET kind='hidden-by-filter'", [])?;
-    drop(db);
-
-    let mut visitor_called = false;
-    let error = journal
-        .visit_chains(&plan, |_| {
-            visitor_called = true;
+    // 2. Tampered kind hidden by filter still fails before visitor
+    let (d2, mut j2) = new_journal()?;
+    j2.record_event(&event(1, "start", "lan", "host"))?;
+    rusqlite::Connection::open(d2.path().join("journal.sqlite"))?
+        .execute("UPDATE events SET kind='hidden-by-filter'", [])?;
+    let mut called = false;
+    let err2 = j2
+        .visit_chains(&plan(vec![kind_sel("start")], true), |_| {
+            called = true;
             Ok(())
         })
         .err()
-        .ok_or("a chain query must validate events before applying its filters")?;
+        .ok_or("must fail")?;
+    assert!(!called && err2.to_string().contains("index columns disagree"));
 
-    assert!(
-        !visitor_called,
-        "invalid evidence must never reach the visitor"
-    );
-    assert!(
-        error.to_string().contains("index columns disagree"),
-        "unexpected integrity error: {error}"
-    );
-    Ok(())
-}
-
-#[test]
-fn chain_query_no_longer_identity() -> Result<(), Box<dyn Error>> {
-    let dir = tempfile::tempdir()?;
-    let mut journal = Journal::create(dir.path(), &Case::new(), JournalOptions::default())?;
+    // 3. Altered unindexed value fails event identity check
+    let (d3, mut j3) = new_journal()?;
     let mut first = event(1, "start", "lan", "host");
     first.fields = json!({"result": "observed"});
-    journal.record_event(&first)?;
-    let original = event(2, "start", "lan", "host");
-    let mut original = original;
-    original.fields = json!({"result": "observed"});
-    journal.record_event(&original)?;
-    let mut selector = EventSelector {
-        kind: Some("start".into()),
-        ..Default::default()
-    };
-    selector.fields.insert("result".into(), json!("observed"));
-    let plan = ChainPlan {
-        steps: vec![selector],
-        same_actor: true,
-        max_gap_ticks: None,
-        limit: Some(1),
-        joins: Vec::new(),
-        max_elapsed_ms: ChainDeadline::unlimited(),
-    };
-
-    // Alter only an unindexed field so the identity check is the decisive guard
-    let mut changed = original;
-    changed.fields = json!({"result": "hidden-by-filter"});
-    let db = rusqlite::Connection::open(dir.path().join("journal.sqlite"))?;
-    db.execute(
+    let mut second = event(2, "start", "lan", "host");
+    second.fields = json!({"result": "observed"});
+    j3.record_event(&first)?;
+    j3.record_event(&second)?;
+    second.fields = json!({"result": "hidden-by-filter"});
+    rusqlite::Connection::open(d3.path().join("journal.sqlite"))?.execute(
         "UPDATE events SET value=?1 WHERE packet=2",
-        [serde_json::to_string(&changed)?],
+        [serde_json::to_string(&second)?],
     )?;
-    drop(db);
-
-    let mut visitor_called = false;
-    let error = journal
-        .visit_chains(&plan, |_| {
-            visitor_called = true;
+    let mut sel = kind_sel("start");
+    sel.fields.insert("result".into(), json!("observed"));
+    let mut p3 = plan(vec![sel], true);
+    p3.limit = Some(1);
+    let err3 = j3
+        .visit_chains(&p3, |_| {
+            called = true;
             Ok(())
         })
         .err()
-        .ok_or("a chain query must verify each event identity")?;
+        .ok_or("must fail")?;
+    assert!(!called && err3.to_string().contains("event identity mismatch"));
 
-    assert!(
-        !visitor_called,
-        "invalid evidence must never reach the visitor"
-    );
-    assert!(
-        error.to_string().contains("event identity mismatch"),
-        "unexpected integrity error: {error}"
-    );
-    Ok(())
-}
-
-#[test]
-fn chain_query_outside_public_cursor() -> Result<(), Box<dyn Error>> {
-    let dir = tempfile::tempdir()?;
-    let mut journal = Journal::create(dir.path(), &Case::new(), JournalOptions::default())?;
-    journal.record_event(&event(1, "altered", "lan", "host"))?;
-    journal.record_event(&event(2, "selected", "lan", "host"))?;
-    let db = rusqlite::Connection::open(dir.path().join("journal.sqlite"))?;
-    db.execute("UPDATE events SET id=-1 WHERE packet=1", [])?;
-    drop(db);
-
-    let plan = ChainPlan {
-        steps: vec![EventSelector {
-            kind: Some("selected".into()),
-            ..Default::default()
-        }],
-        same_actor: true,
-        max_gap_ticks: None,
-        limit: None,
-        joins: Vec::new(),
-        max_elapsed_ms: ChainDeadline::unlimited(),
-    };
-    let mut visitor_called = false;
-    let error = journal
-        .visit_chains(&plan, |_| {
-            visitor_called = true;
+    // 4. Negative row id outside public cursor fails both visit_chains and verify
+    let (d4, mut j4) = new_journal()?;
+    j4.record_event(&event(1, "altered", "lan", "host"))?;
+    j4.record_event(&event(2, "selected", "lan", "host"))?;
+    rusqlite::Connection::open(d4.path().join("journal.sqlite"))?
+        .execute("UPDATE events SET id=-1 WHERE packet=1", [])?;
+    let err4 = j4
+        .visit_chains(&plan(vec![kind_sel("selected")], true), |_| {
+            called = true;
             Ok(())
         })
         .err()
-        .ok_or("the integrity scan must include rows before the public cursor")?;
-
+        .ok_or("must fail")?;
     assert!(
-        !visitor_called,
-        "a chain must not be emitted from a journal with hidden invalid rows"
-    );
-    assert!(
-        error.to_string().contains("row ID must be positive"),
-        "unexpected integrity error: {error}"
-    );
-    assert!(
-        journal.verify().is_err(),
-        "whole-journal verification must use the same complete event scan"
+        !called && err4.to_string().contains("row ID must be positive") && j4.verify().is_err()
     );
     Ok(())
 }

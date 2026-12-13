@@ -45,12 +45,6 @@ struct RunOutput {
 }
 
 pub(super) fn analyze(case: &Case, report: &mut FindingVisitor<'_>) -> Result<(), Box<dyn Error>> {
-    let blobs: HashMap<_, _> = case
-        .blobs()
-        .iter()
-        .map(|blob| (blob.id.as_str(), blob.bytes.as_slice()))
-        .collect();
-    let nodes: HashMap<_, _> = case.nodes().iter().map(|node| (node.id, node)).collect();
     let receipts = mapping_receipts(case)?;
     for node in case
         .nodes()
@@ -60,10 +54,10 @@ pub(super) fn analyze(case: &Case, report: &mut FindingVisitor<'_>) -> Result<()
         if !run_is_eligible(node) {
             continue;
         }
-        let Some(bytes) = node_blob(&blobs, node) else {
+        let Some(bytes) = node_blob(case, node) else {
             continue;
         };
-        let mappings = run_mappings(node, bytes, &receipts, &nodes, &blobs)?;
+        let mappings = run_mappings(case, node, bytes, &receipts)?;
         let parsed = parse_run(bytes, &mappings)?;
         for candidate in parsed.candidates {
             let finding = candidate_finding(node, &candidate);
@@ -114,22 +108,22 @@ fn mapping_receipts(case: &Case) -> Result<HashMap<u64, Vec<u64>>, Box<dyn Error
     Ok(receipts)
 }
 
-fn node_blob<'a>(blobs: &HashMap<&str, &'a [u8]>, node: &Node) -> Option<&'a [u8]> {
-    blobs.get(node.blob.as_deref()?).copied()
+fn node_blob<'a>(case: &'a Case, node: &Node) -> Option<&'a [u8]> {
+    case.blob(node.blob.as_deref()?)
+        .map(|blob| blob.bytes.as_slice())
 }
 
 fn run_mappings(
+    case: &Case,
     node: &Node,
     bytes: &[u8],
     receipts: &HashMap<u64, Vec<u64>>,
-    nodes: &HashMap<u64, &Node>,
-    blobs: &HashMap<&str, &[u8]>,
 ) -> Result<Vec<Mapping>, Box<dyn Error>> {
     if let Some(receipt_id) = receipts.get(&node.id).and_then(|ids| ids.first()).copied() {
-        let receipt = nodes
-            .get(&receipt_id)
+        let receipt = case
+            .node(receipt_id)
             .ok_or("mapping receipt node is missing")?;
-        let receipt_bytes = node_blob(blobs, receipt).ok_or("mapping receipt bytes are missing")?;
+        let receipt_bytes = node_blob(case, receipt).ok_or("mapping receipt bytes are missing")?;
         if receipt_bytes.len() > crate::evidence::MAX_NODE_DETAILS_BYTES * MAX_MAPPED_RANGES {
             return Err("mapping receipt exceeds the supported decode bound".into());
         }

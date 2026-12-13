@@ -29,11 +29,14 @@ const LOAD_HALF: u16 = 0x28;
 const LOAD_BYTE: u16 = 0x30;
 const LOAD_HALF_INDEXED: u16 = 0x48;
 const LOAD_WORD_INDEXED: u16 = 0x40;
+const LOAD_BYTE_INDEXED: u16 = 0x50;
 const LOAD_HEADER_LENGTH: u16 = 0xb1;
+const SUBTRACT_INDEX: u16 = 0x1c;
 const AND: u16 = 0x54;
 const EQUAL: u16 = 0x15;
 const GREATER: u16 = 0x25;
 const GREATER_EQUAL: u16 = 0x35;
+const GREATER_EQUAL_INDEX: u16 = 0x3d;
 const ANY_BITS: u16 = 0x45;
 const JUMP: u16 = 0x05;
 const RETURN: u16 = 0x06;
@@ -256,8 +259,7 @@ fn arp(program: &mut Program, source: u32, target: u32, local: [u8; 6]) {
     local_or_broadcast(program, local);
 }
 
-fn dhcp(program: &mut Program, transaction: u32, local: [u8; 6]) {
-    let (prefix, suffix) = mac_parts(local);
+fn ipv4_header(program: &mut Program, protocol: u32, fragment_mask: u32) {
     ethernet_type(program, 0x0800);
     program.emit(LOAD_BYTE, 14);
     program.emit(AND, 0xf0);
@@ -266,12 +268,34 @@ fn dhcp(program: &mut Program, transaction: u32, local: [u8; 6]) {
     program.emit(AND, 0x0f);
     program.require(GREATER_EQUAL, 5);
     program.emit(LOAD_BYTE, 23);
-    program.require(EQUAL, 17);
-    // Reject fragmented datagrams before interpreting any UDP fields
+    program.require(EQUAL, protocol);
     program.emit(LOAD_HALF, 20);
-    program.branch(ANY_BITS, 0x3fff, Some(Label::Reject), None);
-    // The IPv4 header length determines where UDP and BOOTP fields begin
+    program.branch(ANY_BITS, fragment_mask, Some(Label::Reject), None);
+    // X holds the IPv4 header length, including any options
     program.emit(LOAD_HEADER_LENGTH, 14);
+}
+
+fn ipv4_multicast_payload(
+    program: &mut Program,
+    mac: [u8; 6],
+    destination_ip: u32,
+    protocol: u32,
+    fragment_mask: u32,
+    min_payload: u32,
+) {
+    local_address(program, mac);
+    ipv4_header(program, protocol, fragment_mask);
+    program.emit(LOAD_WORD, 30);
+    program.require(EQUAL, destination_ip);
+    program.emit(LOAD_HALF, 16);
+    program.require(GREATER_EQUAL_INDEX, 0);
+    program.emit(SUBTRACT_INDEX, 0);
+    program.require(GREATER_EQUAL, min_payload);
+}
+
+fn dhcp(program: &mut Program, transaction: u32, local: [u8; 6]) {
+    let (prefix, suffix) = mac_parts(local);
+    ipv4_header(program, 17, 0x3fff);
     program.emit(LOAD_HALF_INDEXED, 14);
     program.require(EQUAL, 67);
     program.emit(LOAD_HALF_INDEXED, 16);

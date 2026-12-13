@@ -95,6 +95,45 @@ pub(super) struct CandidateApplication<'a> {
     decoded_aliases: HashSet<DecodedAliasKey>,
 }
 
+fn reserve_exact<T>(
+    len: usize,
+    message: &'static str,
+) -> Result<Vec<T>, super::RecoveryExecutionError> {
+    let mut values = Vec::new();
+    values
+        .try_reserve_exact(len)
+        .map_err(|source| operational(message, source))?;
+    Ok(values)
+}
+
+const fn is_supported_status(status: l2_workbench::protocol::RelationalTransformStatus) -> bool {
+    matches!(
+        status,
+        l2_workbench::protocol::RelationalTransformStatus::HeldoutConstraintsSatisfied
+            | l2_workbench::protocol::RelationalTransformStatus::AwaitingAcrossSessionValidation
+    )
+}
+
+fn fallback_skipped_details(primary: &Value, reason: &'static str) -> Value {
+    json!({
+        "primary_assessment":primary,
+        "full_inference_fallback":{
+            "attempted":false,
+            "reason":reason,
+            "work_bytes":0,
+        }
+    })
+}
+
+fn total_frame_bytes(
+    frames: &[DecodedFrameOutput],
+) -> Result<usize, super::RecoveryExecutionError> {
+    frames
+        .iter()
+        .try_fold(0_usize, |total, frame| total.checked_add(frame.bytes.len()))
+        .ok_or_else(|| invalid_policy("retained relational frame size overflowed"))
+}
+
 impl<'a> CandidateApplication<'a> {
     pub(super) fn new(
         context: &'a RelationalDiscoveryContext,
@@ -112,18 +151,12 @@ impl<'a> CandidateApplication<'a> {
         let supported_rules = report
             .candidates
             .iter()
-            .filter(|candidate| {
-                matches!(
-                    candidate.status,
-                    l2_workbench::protocol::RelationalTransformStatus::HeldoutConstraintsSatisfied
-                        | l2_workbench::protocol::RelationalTransformStatus::AwaitingAcrossSessionValidation
-                )
-            })
+            .filter(|candidate| is_supported_status(candidate.status))
             .count();
-        let mut retained_rules = Vec::new();
-        retained_rules
-            .try_reserve_exact(maximum_materialized_rules)
-            .map_err(|source| operational("retained relational rule allocation failed", source))?;
+        let retained_rules = reserve_exact(
+            maximum_materialized_rules,
+            "retained relational rule allocation failed",
+        )?;
         Ok(Self {
             context,
             samples,
@@ -218,11 +251,7 @@ impl<'a> CandidateApplication<'a> {
         evaluation: RelationalRetainedEvaluation<GateAssessment>,
         gate: &CandidateGate<'_>,
     ) -> Result<(), super::RecoveryExecutionError> {
-        if !matches!(
-            candidate.status,
-            l2_workbench::protocol::RelationalTransformStatus::HeldoutConstraintsSatisfied
-                | l2_workbench::protocol::RelationalTransformStatus::AwaitingAcrossSessionValidation
-        ) {
+        if !is_supported_status(candidate.status) {
             return Ok(());
         }
         self.attempted_rule_count += 1;
@@ -429,14 +458,10 @@ impl<'a> CandidateApplication<'a> {
             gate_assessment.status = GateStatus::ArtifactValidated;
             gate_assessment.assessment_scope = Some(SchemaOffsetScope::CompleteInput);
             if fallback_required {
-                gate_assessment.details = json!({
-                    "primary_assessment":gate_assessment.details,
-                    "full_inference_fallback":{
-                        "attempted":false,
-                        "reason":"aggregate_artifact_validated",
-                        "work_bytes":0,
-                    }
-                });
+                gate_assessment.details = fallback_skipped_details(
+                    &gate_assessment.details,
+                    "aggregate_artifact_validated",
+                );
             }
         } else {
             self.apply_deferred_full_inference(
@@ -487,14 +512,8 @@ impl<'a> CandidateApplication<'a> {
         let previous_work_limit = assessment.work_limited_at;
         let primary_details = std::mem::take(&mut assessment.details);
         if self.replay_work_remaining == 0 {
-            assessment.details = json!({
-                "primary_assessment":primary_details,
-                "full_inference_fallback":{
-                    "attempted":false,
-                    "reason":"application_work_limit",
-                    "work_bytes":0,
-                }
-            });
+            assessment.details =
+                fallback_skipped_details(&primary_details, "application_work_limit");
             return Ok(());
         }
         let admitted_work = self.replay_work_remaining;
@@ -620,26 +639,24 @@ impl<'a> CandidateApplication<'a> {
         maximum: Option<usize>,
     ) {
         self.application_unresolved = true;
-        let check = match maximum {
-            Some(maximum) => json!({
-                "candidate_index":candidate_index,
-                "parser_format":format!("{:?}", candidate.rule.parser_format),
-                "parser_scope":"across_sessions",
-                "sessions":candidate_outputs.iter().map(|output| output.session.session).collect::<Vec<_>>(),
-                "length":aggregate_length,
-                "status":status,
-                "maximum":maximum,
-            }),
-            None => json!({
-                "candidate_index":candidate_index,
-                "parser_format":format!("{:?}", candidate.rule.parser_format),
-                "parser_scope":"across_sessions",
-                "sessions":candidate_outputs.iter().map(|output| output.session.session).collect::<Vec<_>>(),
-                "length":aggregate_length,
-                "status":status,
-                "remaining_work_bytes":self.replay_work_remaining,
-            }),
-        };
+        let mut check = json!({
+            "candidate_index":candidate_index,
+            "parser_format":format!("{:?}", candidate.rule.parser_format),
+            "parser_scope":"across_sessions",
+            "sessions":candidate_outputs.iter().map(|output| output.session.session).collect::<Vec<_>>(),
+            "length":aggregate_length,
+            "status":status,
+        });
+        if let Some(object) = check.as_object_mut() {
+            if let Some(maximum) = maximum {
+                object.insert("maximum".to_owned(), json!(maximum));
+            } else {
+                object.insert(
+                    "remaining_work_bytes".to_owned(),
+                    json!(self.replay_work_remaining),
+                );
+            }
+        }
         self.aggregate_parser_checks.push(check);
     }
 
@@ -767,10 +784,6 @@ impl<'a> CandidateApplication<'a> {
         }))
     }
 
-    #[expect(
-        clippy::too_many_lines,
-        reason = "preserve the single candidate retention transaction"
-    )]
     fn retain_across_session_candidate(
         &mut self,
         candidate: AcrossSessionCandidate<'_>,
@@ -824,29 +837,18 @@ impl<'a> CandidateApplication<'a> {
         } else {
             Vec::new()
         };
-        let mut candidate_retained_outputs = Vec::new();
-        if candidate_retained_frames.is_empty() {
-            self.application_evidence_checks.push(json!({
-                "candidate_index":candidate_index,
-                "status":status.as_str(),
-                "artifact_validated":false,
-                "structurally_supported":false,
-                "details":assessment.details,
-                "accepted_record_schema":accepted_schema.as_ref().map(accepted_record_schema_json),
-            }));
-        } else {
+        let retained = !candidate_retained_frames.is_empty();
+        self.application_evidence_checks.push(json!({
+            "candidate_index":candidate_index,
+            "status":status.as_str(),
+            "artifact_validated":retained && status == GateStatus::ArtifactValidated,
+            "structurally_supported":retained && status == GateStatus::StructurallySupported,
+            "details":assessment.details,
+            "accepted_record_schema":accepted_schema.as_ref().map(accepted_record_schema_json),
+        }));
+        if retained {
             self.qualified_rule_count = self.qualified_rule_count.saturating_add(1);
-            if let Some(output) = exact_aggregate_output {
-                candidate_retained_outputs.push(output);
-            }
-            self.application_evidence_checks.push(json!({
-                "candidate_index":candidate_index,
-                "status":status.as_str(),
-                "artifact_validated":status == GateStatus::ArtifactValidated,
-                "structurally_supported":status == GateStatus::StructurallySupported,
-                "details":assessment.details,
-                "accepted_record_schema":accepted_schema.as_ref().map(accepted_record_schema_json),
-            }));
+            let candidate_retained_outputs = exact_aggregate_output.into_iter().collect();
             let retained = RetainedRelationalRule {
                 candidate_index,
                 evidence_priority: priority,
@@ -883,32 +885,30 @@ pub(super) fn concatenate_outputs(
     if let Some(job) = job {
         job.check_cancelled()?;
     }
-    let mut bytes = Vec::new();
-    bytes
-        .try_reserve_exact(aggregate_length)
-        .map_err(|source| operational("relational aggregate output allocation failed", source))?;
+    let mut bytes = reserve_exact(
+        aggregate_length,
+        "relational aggregate output allocation failed",
+    )?;
     let mapping_count = outputs
         .iter()
         .try_fold(0_usize, |total, output| {
             total.checked_add(output.payload_mappings.len())
         })
         .ok_or_else(|| invalid_policy("relational payload mapping count overflowed"))?;
-    let mut payload_mappings = Vec::new();
-    payload_mappings
-        .try_reserve_exact(mapping_count)
-        .map_err(|source| operational("relational payload mapping allocation failed", source))?;
-    let mut seed_samples = Vec::new();
-    let mut session_ids = Vec::new();
-    let mut session_orders = Vec::new();
-    seed_samples
-        .try_reserve_exact(outputs.len())
-        .map_err(|source| operational("relational aggregate seed allocation failed", source))?;
-    session_ids
-        .try_reserve_exact(outputs.len())
-        .map_err(|source| operational("relational aggregate session allocation failed", source))?;
-    session_orders
-        .try_reserve_exact(outputs.len())
-        .map_err(|source| operational("relational aggregate order allocation failed", source))?;
+    let mut payload_mappings = reserve_exact(
+        mapping_count,
+        "relational payload mapping allocation failed",
+    )?;
+    let mut seed_samples =
+        reserve_exact(outputs.len(), "relational aggregate seed allocation failed")?;
+    let mut session_ids = reserve_exact(
+        outputs.len(),
+        "relational aggregate session allocation failed",
+    )?;
+    let mut session_orders = reserve_exact(
+        outputs.len(),
+        "relational aggregate order allocation failed",
+    )?;
     let mut session_work = 0_usize;
     for applied in outputs {
         validate_output_mappings(&applied.payload_mappings, applied.bytes.len(), job)?;
@@ -1137,11 +1137,7 @@ fn retain_relational_rule(
     if maximum_rules == 0 {
         return Ok(false);
     }
-    let candidate_frame_bytes = candidate
-        .decoded_frames
-        .iter()
-        .try_fold(0_usize, |total, frame| total.checked_add(frame.bytes.len()))
-        .ok_or_else(|| invalid_policy("retained relational frame size overflowed"))?;
+    let candidate_frame_bytes = total_frame_bytes(&candidate.decoded_frames)?;
     let weakest_index = retained
         .iter()
         .enumerate()
@@ -1174,11 +1170,7 @@ fn retain_relational_rule(
     if !candidate_is_better {
         return Ok(false);
     }
-    let weakest_frame_bytes = weakest
-        .decoded_frames
-        .iter()
-        .try_fold(0_usize, |total, frame| total.checked_add(frame.bytes.len()))
-        .ok_or_else(|| invalid_policy("retained relational frame size overflowed"))?;
+    let weakest_frame_bytes = total_frame_bytes(&weakest.decoded_frames)?;
     let available_after_replacement = maximum_frame_bytes
         .saturating_sub(*retained_frame_bytes)
         .saturating_add(weakest_frame_bytes);
@@ -1287,22 +1279,11 @@ pub(super) fn accepted_record_schema_json(accepted: &AcceptedRecordSchema) -> Va
         RecordSchemaStrategy::FixedLayout => "fixed_layout",
         RecordSchemaStrategy::RepeatedBoundaries => "repeated_boundaries",
     };
-    let frame_identities = accepted.frame_identities.iter().map(|identity| {
-        json!({
-            "frame_index":identity.frame_index,
-            "input_node_id":identity.input_node_id,
-            "context":identity.context,
-            "session_order":identity.session_order,
-            "stream_offset":identity.stream_offset,
-            "frame_byte_length":identity.frame_byte_length,
-            "frame_bytes_sha256":identity.frame_bytes_sha256,
-        })
-    });
     json!({
         "schema":&accepted.schema,
         "strategy":strategy,
         "frame_indices":accepted.frame_indices,
-        "frame_identities":frame_identities.collect::<Vec<_>>(),
+        "frame_identities":&accepted.frame_identities,
         "artifact_receipt":&accepted.artifact_receipt,
         "artifact_format":format!("{:?}", accepted.artifact_format),
     })

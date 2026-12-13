@@ -237,7 +237,8 @@ const fn strategy_evaluation_mut(
 }
 
 const fn record_exact_survivor_ordinal(evaluation: &mut SchemaAlternativeEvaluation) {
-    if evaluation.exact_artifact_matches > 0 && evaluation.exact_artifact_survivor_ordinal.is_none()
+    if evaluation.counts.exact_artifact_matches > 0
+        && evaluation.exact_artifact_survivor_ordinal.is_none()
     {
         evaluation.exact_artifact_survivor_ordinal = Some(evaluation.strict_survivors_seen);
     }
@@ -491,30 +492,7 @@ fn combine_observed_evaluations(
         .saturating_add(repeated.header_models.len());
 
     SchemaAlternativeEvaluation {
-        exact_artifact_matches: fixed
-            .exact_artifact_matches
-            .saturating_add(repeated.exact_artifact_matches),
-        parser_omissions: fixed
-            .parser_omissions
-            .saturating_add(repeated.parser_omissions),
-        schemas_checked: fixed
-            .schemas_checked
-            .saturating_add(repeated.schemas_checked),
-        underdetermined_schemas: fixed
-            .underdetermined_schemas
-            .saturating_add(repeated.underdetermined_schemas),
-        variable_length_schemas: fixed
-            .variable_length_schemas
-            .saturating_add(repeated.variable_length_schemas),
-        coherent_sequence_schemas: fixed
-            .coherent_sequence_schemas
-            .saturating_add(repeated.coherent_sequence_schemas),
-        sequence_conflict_schemas: fixed
-            .sequence_conflict_schemas
-            .saturating_add(repeated.sequence_conflict_schemas),
-        surviving_schemas: fixed
-            .surviving_schemas
-            .saturating_add(repeated.surviving_schemas),
+        counts: fixed.counts.add(repeated.counts),
         work_bytes: fixed.work_bytes.saturating_add(repeated.work_bytes),
         work_limited: fixed.work_limited || repeated.work_limited,
         strict_survivors_seen: fixed

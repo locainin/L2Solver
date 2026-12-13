@@ -156,7 +156,7 @@ fn advance_replay_clock(
         return Ok(());
     }
     let elapsed = u64::try_from(elapsed).map_err(|_| {
-        "capture time span exceeds the observation clock range; use inspect or json for exact timestamps"
+        "capture time span exceeds the observation clock range. Use `l2solver capture dump` for exact timestamps in their original units"
     })?;
     engine.clock_mut().advance_nanos(elapsed - now)?;
     Ok(())

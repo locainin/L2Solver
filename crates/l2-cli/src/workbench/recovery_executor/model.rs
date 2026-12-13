@@ -265,286 +265,91 @@ pub enum RecoveryOmission {
 }
 
 impl fmt::Display for RecoveryOmission {
-    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
-            Self::XorSearchLimit {
-                input_node_id,
-                omitted_candidates,
-                search_truncated,
-                sample_truncated,
-            } => write!(
-                formatter,
-                "XOR discovery for input node {input_node_id} omitted {omitted_candidates} eligible candidates; search truncated: {search_truncated}; sample truncated: {sample_truncated}"
-            ),
-            Self::XorMessageOmission {
-                input_node_id,
-                omitted,
-                reason,
-            } => write!(
-                formatter,
-                "XOR discovery for input node {input_node_id} omitted {omitted} observations or steps ({reason})"
-            ),
-            Self::RecordDiscoveryLearningSample {
-                source_id,
-                unsampled_frames,
-                reason_counts,
-                examples,
-            } => write!(
-                formatter,
-                "record learning for source {} excluded {unsampled_frames} eligible frame hypotheses from its bounded training sample; all remain available for full schema application; reason counts {reason_counts:?} ({} examples retained)",
-                source_id.as_deref().unwrap_or("unresolved"),
-                examples.len(),
-            ),
-            Self::RelationalIncrementalMetadata { limit, reason } => write!(
-                formatter,
-                "incremental relational metadata for this Case was omitted ({reason}; budget {limit} bytes)"
-            ),
+            Self::XorSearchLimit { .. }
+            | Self::XorMessageOmission { .. }
+            | Self::RecordDiscoveryLearningSample { .. }
+            | Self::RelationalIncrementalMetadata { .. }
+            | Self::TransformDiscoveryAnalysis { .. } => format_general_discovery_omission(f, self),
+            Self::RelationalTransformAnalysis { .. } => {
+                format_relational_transform_omission(f, self)
+            }
             Self::FramingDiscoveryInputs { .. }
             | Self::FramingDiscoveryAnalysis { .. }
-            | Self::FramingDiscoveryReportDetails { .. }
-            | Self::RecordDiscoveryInputs { .. }
+            | Self::FramingDiscoveryReportDetails { .. } => {
+                format_framing_discovery_omission(f, self)
+            }
+            Self::RecordDiscoveryInputs { .. }
             | Self::RecordDiscoveryAnalysis { .. }
-            | Self::RecordDiscoveryReportDetails { .. } => format_framing_omission(formatter, self),
-            Self::RelationalTransformAnalysis { .. } => format_relational_analysis(formatter, self),
-            Self::TransformDiscoveryAnalysis { .. } => {
-                format_transform_discovery_analysis(formatter, self)
+            | Self::RecordDiscoveryReportDetails { .. } => {
+                format_record_discovery_omission(f, self)
             }
             Self::ResourceExhausted { .. }
             | Self::TransformProposalAssociations { .. }
             | Self::StageWorkLimit { .. }
-            | Self::StageOutputLimit { .. } => format_budget_omission(formatter, self),
-            _ => format_content_omission(formatter, self),
+            | Self::StageOutputLimit { .. } => format_budget_omission(f, self),
+            Self::EmbeddedDiscovery { .. }
+            | Self::ArtifactExpansion { .. }
+            | Self::ArtifactValidation { .. }
+            | Self::RecordService { .. }
+            | Self::RecordInputRejected { .. }
+            | Self::SiblingTransformExcluded { .. } => format_content_omission(f, self),
         }
     }
 }
 
-fn format_framing_omission(
-    formatter: &mut fmt::Formatter<'_>,
+fn format_general_discovery_omission(
+    f: &mut fmt::Formatter<'_>,
     omission: &RecoveryOmission,
 ) -> fmt::Result {
     match omission {
-        RecoveryOmission::FramingDiscoveryInputs {
-            source_id,
-            omitted_runs,
-            reason_counts,
-        } => format_framing_inputs(
-            formatter,
-            source_id.as_deref(),
-            *omitted_runs,
-            reason_counts,
-        ),
-        RecoveryOmission::FramingDiscoveryAnalysis { .. } => {
-            format_framing_analysis(formatter, omission)
-        }
-        RecoveryOmission::FramingDiscoveryReportDetails {
-            source_id,
-            omitted_input_runs,
-            omitted_hypotheses,
-        } => format_framing_report_details(
-            formatter,
-            source_id,
-            *omitted_input_runs,
-            *omitted_hypotheses,
-        ),
-        RecoveryOmission::RecordDiscoveryInputs { .. }
-        | RecoveryOmission::RecordDiscoveryAnalysis { .. }
-        | RecoveryOmission::RecordDiscoveryReportDetails { .. } => {
-            format_record_discovery_omission(formatter, omission)
-        }
-        _ => Err(fmt::Error),
-    }
-}
-
-fn format_record_discovery_omission(
-    formatter: &mut fmt::Formatter<'_>,
-    omission: &RecoveryOmission,
-) -> fmt::Result {
-    match omission {
-        RecoveryOmission::RecordDiscoveryInputs {
-            source_id,
-            omitted_frames,
-            reason_counts,
-            examples,
-        } => {
-            let omitted_examples = omitted_frames
-                .checked_sub(examples.len())
-                .ok_or(fmt::Error)?;
-            write!(
-                formatter,
-                "record discovery for source {} omitted {omitted_frames} materialized frames with reason counts {reason_counts:?} ({} examples retained, {omitted_examples} examples not retained)",
-                source_id.as_deref().unwrap_or("unresolved"),
-                examples.len()
-            )
-        }
-        RecoveryOmission::RecordDiscoveryAnalysis {
-            source_id,
-            search_exhaustive_within_plan,
-            report_details_complete,
+        RecoveryOmission::XorSearchLimit {
+            input_node_id,
             omitted_candidates,
-            omitted_survivors,
-            omitted_falsification_examples,
-            omitted_field_checks,
-            omitted_pair_checks,
-            omitted_length_checks,
+            search_truncated,
+            sample_truncated,
         } => write!(
-            formatter,
-            "record discovery for source {source_id} searched {} of its plan and retained {} report details ({} schema candidates, {omitted_survivors} survivors, {omitted_falsification_examples} falsifications, {omitted_field_checks} field, {omitted_pair_checks} pair, and {omitted_length_checks} length checks omitted)",
-            if *search_exhaustive_within_plan {
-                "all"
-            } else {
-                "part"
-            },
-            if *report_details_complete {
-                "all"
-            } else {
-                "some"
-            },
-            omitted_candidates.map_or_else(
-                || "an unknown number of".to_owned(),
-                |count| count.to_string()
-            )
+            f,
+            "XOR discovery for input node {input_node_id} omitted {omitted_candidates} eligible candidates; search truncated: {search_truncated}; sample truncated: {sample_truncated}"
         ),
-        RecoveryOmission::RecordDiscoveryReportDetails {
-            source_id,
-            omitted_input_frames,
-            omitted_schema_proposals,
-            omitted_surviving_schemas,
-            omitted_falsification_details,
-        } => write!(
-            formatter,
-            "record discovery report for source {source_id} retained compact frame references and omitted {omitted_input_frames} full input-frame descriptors, {omitted_schema_proposals} proposal detail sets, {omitted_surviving_schemas} survivor details, and {omitted_falsification_details} falsification details"
-        ),
-        _ => Err(fmt::Error),
-    }
-}
-
-fn format_transform_discovery_analysis(
-    formatter: &mut fmt::Formatter<'_>,
-    omission: &RecoveryOmission,
-) -> fmt::Result {
-    let RecoveryOmission::TransformDiscoveryAnalysis {
-        input_node_id,
-        omitted_candidates,
-        omitted_reports,
-    } = omission
-    else {
-        return Err(fmt::Error);
-    };
-    write!(
-        formatter,
-        "transform discovery for input node {input_node_id} omitted {omitted_candidates} eligible candidates and {omitted_reports} operation assessments"
-    )
-}
-
-fn format_budget_omission(
-    formatter: &mut fmt::Formatter<'_>,
-    omission: &RecoveryOmission,
-) -> fmt::Result {
-    match omission {
-        RecoveryOmission::ResourceExhausted {
-            task,
-            input_node_ids,
-            resource,
-            limit,
-            used,
-            requested,
-        } => format_resource_exhausted(
-            formatter,
-            task,
-            input_node_ids,
-            *resource,
-            *limit,
-            *used,
-            *requested,
-        ),
-        RecoveryOmission::TransformProposalAssociations {
-            report_node_id,
+        RecoveryOmission::XorMessageOmission {
             input_node_id,
-            used,
-            limit,
-            requested,
-            omitted_count,
-        } => write!(
-            formatter,
-            "transform proposal report {report_node_id} on input node {input_node_id} retained {used} of {limit} associations before omitting {omitted_count} proposal pairs (request size {requested})"
-        ),
-        RecoveryOmission::StageWorkLimit {
-            task,
-            input_node_ids,
-            limit,
-            work_bytes,
-        } => format_stage_work_limit(formatter, task, input_node_ids, *limit, *work_bytes),
-        RecoveryOmission::StageOutputLimit {
-            task,
-            input_node_ids,
-            limit,
-            requested,
-        } => format_stage_output_limit(formatter, task, input_node_ids, *limit, *requested),
-        _ => Err(fmt::Error),
-    }
-}
-
-fn format_content_omission(
-    formatter: &mut fmt::Formatter<'_>,
-    omission: &RecoveryOmission,
-) -> fmt::Result {
-    match omission {
-        RecoveryOmission::EmbeddedDiscovery {
-            input_node_id,
-            omissions,
-        } => write!(
-            formatter,
-            "embedded discovery on input node {input_node_id} was partial ({} candidates omitted, {} validations omitted, {} ZIP entry-count limits, unscanned range: {})",
-            omissions.output_candidate_count,
-            omissions.unvalidated_candidate_count,
-            omissions.zip_entry_count_limited,
-            omissions.unscanned_range.is_some()
-        ),
-        RecoveryOmission::ArtifactExpansion {
-            input_node_id,
-            created_node_count,
-        } => write!(
-            formatter,
-            "recursive artifact expansion on input node {input_node_id} was partial after retaining {created_node_count} nodes"
-        ),
-        RecoveryOmission::ArtifactValidation {
-            input_node_id,
+            omitted,
             reason,
         } => write!(
-            formatter,
-            "structural validation on input node {input_node_id} was omitted ({reason:?})"
+            f,
+            "XOR discovery for input node {input_node_id} omitted {omitted} observations or steps ({reason})"
         ),
-        RecoveryOmission::RecordService {
-            input_node_ids,
-            error,
+        RecoveryOmission::RecordDiscoveryLearningSample {
+            source_id,
+            unsampled_frames,
+            reason_counts,
+            examples,
         } => write!(
-            formatter,
-            "record assembly on input nodes {input_node_ids:?} was omitted ({error})"
+            f,
+            "record learning for source {} excluded {unsampled_frames} eligible frame hypotheses from its bounded training sample; all remain available for full schema application; reason counts {reason_counts:?} ({} examples retained)",
+            source_id.as_deref().unwrap_or("unresolved"),
+            examples.len(),
         ),
-        RecoveryOmission::RecordInputRejected {
-            input_index,
+        RecoveryOmission::RelationalIncrementalMetadata { limit, reason } => write!(
+            f,
+            "incremental relational metadata for this Case was omitted ({reason}; budget {limit} bytes)"
+        ),
+        RecoveryOmission::TransformDiscoveryAnalysis {
             input_node_id,
-            error,
+            omitted_candidates,
+            omitted_reports,
         } => write!(
-            formatter,
-            "record input {input_index} (node {input_node_id}) was excluded by the strict schema ({error})"
-        ),
-        RecoveryOmission::SiblingTransformExcluded {
-            input_node_id,
-            task,
-            result,
-        } => write!(
-            formatter,
-            "{} on sibling input node {input_node_id} produced no record-batch output ({})",
-            task_label(task),
-            result_label(result)
+            f,
+            "transform discovery for input node {input_node_id} omitted {omitted_candidates} eligible candidates and {omitted_reports} operation assessments"
         ),
         _ => Err(fmt::Error),
     }
 }
 
-fn format_relational_analysis(
-    formatter: &mut fmt::Formatter<'_>,
+fn format_relational_transform_omission(
+    f: &mut fmt::Formatter<'_>,
     omission: &RecoveryOmission,
 ) -> fmt::Result {
     let RecoveryOmission::RelationalTransformAnalysis {
@@ -565,7 +370,7 @@ fn format_relational_analysis(
         return Err(fmt::Error);
     };
     write!(
-        formatter,
+        f,
         "relational analysis for source {source_id} checked {sessions_available} sessions; remaining budgets: {candidate_limit_remaining} candidates, {locator_candidate_limit_remaining} locators, {work_bytes_remaining} work bytes; omitted {omitted_sessions} sessions, {omitted_samples} samples, and {omitted_rules} supported rules from output application; coverage {}, search {}, report details {}{}",
         if *input_coverage_complete {
             "complete"
@@ -588,108 +393,220 @@ fn format_relational_analysis(
     )
 }
 
-fn format_framing_inputs(
-    formatter: &mut fmt::Formatter<'_>,
-    source_id: Option<&str>,
-    omitted_runs: usize,
-    reason_counts: &BTreeMap<std::borrow::Cow<'static, str>, usize>,
-) -> fmt::Result {
-    write!(
-        formatter,
-        "framing discovery for source {} omitted {omitted_runs} TCP runs by reason {reason_counts:?}",
-        source_id.unwrap_or("unresolved")
-    )
-}
-
-fn format_framing_analysis(
-    formatter: &mut fmt::Formatter<'_>,
+fn format_framing_discovery_omission(
+    f: &mut fmt::Formatter<'_>,
     omission: &RecoveryOmission,
 ) -> fmt::Result {
-    let RecoveryOmission::FramingDiscoveryAnalysis {
-        source_id,
-        search_exhaustive_within_plan,
-        report_details_complete,
-        omitted_candidates,
-        omitted_hypothesis_details,
-        omitted_candidate_details,
-        omitted_alias_candidates,
-        detail_incomplete_runs,
-        omitted_frame_examples,
-    } = omission
-    else {
-        return Err(fmt::Error);
-    };
-    write!(
-        formatter,
-        "framing discovery for source {source_id} searched {} of its plan; report detail retention was {} ({omitted_candidates} candidates not evaluated, {omitted_hypothesis_details} hypothesis details, {omitted_candidate_details} candidate details, {omitted_alias_candidates} alias references, and {omitted_frame_examples} frame previews omitted across {detail_incomplete_runs} runs)",
-        if *search_exhaustive_within_plan {
-            "all"
-        } else {
-            "part"
-        },
-        if *report_details_complete {
-            "complete"
-        } else {
-            "incomplete"
+    match omission {
+        RecoveryOmission::FramingDiscoveryInputs {
+            source_id,
+            omitted_runs,
+            reason_counts,
+        } => write!(
+            f,
+            "framing discovery for source {} omitted {omitted_runs} TCP runs by reason {reason_counts:?}",
+            source_id.as_deref().unwrap_or("unresolved")
+        ),
+        RecoveryOmission::FramingDiscoveryAnalysis {
+            source_id,
+            search_exhaustive_within_plan,
+            report_details_complete,
+            omitted_candidates,
+            omitted_hypothesis_details,
+            omitted_candidate_details,
+            omitted_alias_candidates,
+            detail_incomplete_runs,
+            omitted_frame_examples,
+        } => write!(
+            f,
+            "framing discovery for source {source_id} searched {} of its plan; report detail retention was {} ({omitted_candidates} candidates not evaluated, {omitted_hypothesis_details} hypothesis details, {omitted_candidate_details} candidate details, {omitted_alias_candidates} alias references, and {omitted_frame_examples} frame previews omitted across {detail_incomplete_runs} runs)",
+            if *search_exhaustive_within_plan {
+                "all"
+            } else {
+                "part"
+            },
+            if *report_details_complete {
+                "complete"
+            } else {
+                "incomplete"
+            }
+        ),
+        RecoveryOmission::FramingDiscoveryReportDetails {
+            source_id,
+            omitted_input_runs,
+            omitted_hypotheses,
+        } => write!(
+            f,
+            "framing discovery report for source {source_id} omitted details for {omitted_input_runs} runs and {omitted_hypotheses} hypotheses to fit its byte limit"
+        ),
+        _ => Err(fmt::Error),
+    }
+}
+
+fn format_record_discovery_omission(
+    f: &mut fmt::Formatter<'_>,
+    omission: &RecoveryOmission,
+) -> fmt::Result {
+    match omission {
+        RecoveryOmission::RecordDiscoveryInputs {
+            source_id,
+            omitted_frames,
+            reason_counts,
+            examples,
+        } => {
+            let omitted_examples = omitted_frames
+                .checked_sub(examples.len())
+                .ok_or(fmt::Error)?;
+            write!(
+                f,
+                "record discovery for source {} omitted {omitted_frames} materialized frames with reason counts {reason_counts:?} ({} examples retained, {omitted_examples} examples not retained)",
+                source_id.as_deref().unwrap_or("unresolved"),
+                examples.len()
+            )
         }
-    )
+        RecoveryOmission::RecordDiscoveryAnalysis {
+            source_id,
+            search_exhaustive_within_plan,
+            report_details_complete,
+            omitted_candidates,
+            omitted_survivors,
+            omitted_falsification_examples,
+            omitted_field_checks,
+            omitted_pair_checks,
+            omitted_length_checks,
+        } => write!(
+            f,
+            "record discovery for source {source_id} searched {} of its plan and retained {} report details ({} schema candidates, {omitted_survivors} survivors, {omitted_falsification_examples} falsifications, {omitted_field_checks} field, {omitted_pair_checks} pair, and {omitted_length_checks} length checks omitted)",
+            if *search_exhaustive_within_plan {
+                "all"
+            } else {
+                "part"
+            },
+            if *report_details_complete {
+                "all"
+            } else {
+                "some"
+            },
+            omitted_candidates.map_or_else(|| "an unknown number of".to_owned(), |c| c.to_string())
+        ),
+        RecoveryOmission::RecordDiscoveryReportDetails {
+            source_id,
+            omitted_input_frames,
+            omitted_schema_proposals,
+            omitted_surviving_schemas,
+            omitted_falsification_details,
+        } => write!(
+            f,
+            "record discovery report for source {source_id} retained compact frame references and omitted {omitted_input_frames} full input-frame descriptors, {omitted_schema_proposals} proposal detail sets, {omitted_surviving_schemas} survivor details, and {omitted_falsification_details} falsification details"
+        ),
+        _ => Err(fmt::Error),
+    }
 }
 
-fn format_framing_report_details(
-    formatter: &mut fmt::Formatter<'_>,
-    source_id: &str,
-    omitted_input_runs: usize,
-    omitted_hypotheses: usize,
-) -> fmt::Result {
-    write!(
-        formatter,
-        "framing discovery report for source {source_id} omitted details for {omitted_input_runs} runs and {omitted_hypotheses} hypotheses to fit its byte limit"
-    )
+fn format_budget_omission(f: &mut fmt::Formatter<'_>, omission: &RecoveryOmission) -> fmt::Result {
+    match omission {
+        RecoveryOmission::ResourceExhausted {
+            task,
+            input_node_ids,
+            resource,
+            limit,
+            used,
+            requested,
+        } => write!(
+            f,
+            "{} for input nodes {input_node_ids:?} stopped at the {} limit {limit} (used {used}, requested {requested})",
+            task_label(task),
+            resource_label(*resource)
+        ),
+        RecoveryOmission::TransformProposalAssociations {
+            report_node_id,
+            input_node_id,
+            used,
+            limit,
+            requested,
+            omitted_count,
+        } => write!(
+            f,
+            "transform proposal report {report_node_id} on input node {input_node_id} retained {used} of {limit} associations before omitting {omitted_count} proposal pairs (request size {requested})"
+        ),
+        RecoveryOmission::StageWorkLimit {
+            task,
+            input_node_ids,
+            limit,
+            work_bytes,
+        } => write!(
+            f,
+            "{} for input nodes {input_node_ids:?} used {work_bytes} bytes and reached the stage work limit {limit}",
+            task_label(task)
+        ),
+        RecoveryOmission::StageOutputLimit {
+            task,
+            input_node_ids,
+            limit,
+            requested,
+        } => write!(
+            f,
+            "{} for input nodes {input_node_ids:?} requested {requested} output bytes and reached the stage output limit {limit}",
+            task_label(task)
+        ),
+        _ => Err(fmt::Error),
+    }
 }
 
-fn format_resource_exhausted(
-    formatter: &mut fmt::Formatter<'_>,
-    task: &RecoveryTask,
-    input_node_ids: &[u64],
-    resource: RecoveryResource,
-    limit: usize,
-    used: usize,
-    requested: usize,
-) -> fmt::Result {
-    write!(
-        formatter,
-        "{} for input nodes {input_node_ids:?} stopped at the {} limit {limit} (used {used}, requested {requested})",
-        task_label(task),
-        resource_label(resource)
-    )
-}
-
-fn format_stage_work_limit(
-    formatter: &mut fmt::Formatter<'_>,
-    task: &RecoveryTask,
-    input_node_ids: &[u64],
-    limit: usize,
-    work_bytes: usize,
-) -> fmt::Result {
-    write!(
-        formatter,
-        "{} for input nodes {input_node_ids:?} used {work_bytes} bytes and reached the stage work limit {limit}",
-        task_label(task)
-    )
-}
-
-fn format_stage_output_limit(
-    formatter: &mut fmt::Formatter<'_>,
-    task: &RecoveryTask,
-    input_node_ids: &[u64],
-    limit: usize,
-    requested: usize,
-) -> fmt::Result {
-    write!(
-        formatter,
-        "{} for input nodes {input_node_ids:?} requested {requested} output bytes and reached the stage output limit {limit}",
-        task_label(task)
-    )
+fn format_content_omission(f: &mut fmt::Formatter<'_>, omission: &RecoveryOmission) -> fmt::Result {
+    match omission {
+        RecoveryOmission::EmbeddedDiscovery {
+            input_node_id,
+            omissions,
+        } => write!(
+            f,
+            "embedded discovery on input node {input_node_id} was partial ({} candidates omitted, {} validations omitted, {} ZIP entry-count limits, unscanned range: {})",
+            omissions.output_candidate_count,
+            omissions.unvalidated_candidate_count,
+            omissions.zip_entry_count_limited,
+            omissions.unscanned_range.is_some()
+        ),
+        RecoveryOmission::ArtifactExpansion {
+            input_node_id,
+            created_node_count,
+        } => write!(
+            f,
+            "recursive artifact expansion on input node {input_node_id} was partial after retaining {created_node_count} nodes"
+        ),
+        RecoveryOmission::ArtifactValidation {
+            input_node_id,
+            reason,
+        } => write!(
+            f,
+            "structural validation on input node {input_node_id} was omitted ({reason:?})"
+        ),
+        RecoveryOmission::RecordService {
+            input_node_ids,
+            error,
+        } => write!(
+            f,
+            "record assembly on input nodes {input_node_ids:?} was omitted ({error})"
+        ),
+        RecoveryOmission::RecordInputRejected {
+            input_index,
+            input_node_id,
+            error,
+        } => write!(
+            f,
+            "record input {input_index} (node {input_node_id}) was excluded by the strict schema ({error})"
+        ),
+        RecoveryOmission::SiblingTransformExcluded {
+            input_node_id,
+            task,
+            result,
+        } => write!(
+            f,
+            "{} on sibling input node {input_node_id} produced no record-batch output ({})",
+            task_label(task),
+            result_label(result)
+        ),
+        _ => Err(fmt::Error),
+    }
 }
 
 const fn result_label(result: &RecoveryResult) -> &'static str {

@@ -1488,6 +1488,7 @@ fn byte_field_candidates(
 ) -> Result<(Vec<ByteField>, usize, usize, bool), RecordDiscoveryError> {
     let total_checks = byte_shape_count(maximum_offset, shortest_message, maximum_width)?;
     let mut fields = Vec::new();
+    let mut seen = HashSet::<&[u8]>::new();
     let mut checks = 0_usize;
     let mut work_limit_reached = false;
     let width_limit = maximum_width.min(shortest_message);
@@ -1513,7 +1514,7 @@ fn byte_field_candidates(
                 break 'diagonals;
             }
             let field = ByteField { offset, width };
-            let Some(repeats) = field_repeats(messages, field, work)? else {
+            let Some(repeats) = field_repeats(messages, field, &mut seen, work)? else {
                 work_limit_reached = true;
                 break 'diagonals;
             };
@@ -1650,6 +1651,7 @@ fn sequence_group_candidates(
 
     let mut checks = 0_usize;
     let mut work_limit_reached = false;
+    let mut scratch = SequenceScratch::default();
     let maximum_diagonal = identifiers
         .len()
         .checked_add(sequences.len())
@@ -1669,24 +1671,26 @@ fn sequence_group_candidates(
             if checks == maximum_checks {
                 break 'diagonals;
             }
-            let evidence = match sequence_pair_evidence(messages, *identifier, *sequence, work)? {
-                SequenceEvidenceCheck::Supported(evidence) => {
-                    checks = checks
-                        .checked_add(1)
-                        .ok_or(RecordDiscoveryError::InvalidLimits)?;
-                    evidence
-                }
-                SequenceEvidenceCheck::Unsupported => {
-                    checks = checks
-                        .checked_add(1)
-                        .ok_or(RecordDiscoveryError::InvalidLimits)?;
-                    continue;
-                }
-                SequenceEvidenceCheck::WorkLimit => {
-                    work_limit_reached = true;
-                    break 'diagonals;
-                }
-            };
+            let evidence =
+                match sequence_pair_evidence(messages, *identifier, *sequence, &mut scratch, work)?
+                {
+                    SequenceEvidenceCheck::Supported(evidence) => {
+                        checks = checks
+                            .checked_add(1)
+                            .ok_or(RecordDiscoveryError::InvalidLimits)?;
+                        evidence
+                    }
+                    SequenceEvidenceCheck::Unsupported => {
+                        checks = checks
+                            .checked_add(1)
+                            .ok_or(RecordDiscoveryError::InvalidLimits)?;
+                        continue;
+                    }
+                    SequenceEvidenceCheck::WorkLimit => {
+                        work_limit_reached = true;
+                        break 'diagonals;
+                    }
+                };
             supported.retain(*identifier, *sequence, evidence, layout_group)?;
         }
     }
@@ -1708,14 +1712,25 @@ const fn empty_pair_fields(total_checks: usize) -> PairFields {
     }
 }
 
+// Match the original per-track work charge so budget accounting is unchanged
+const SEQUENCE_TRACK_WORK_BYTES: usize =
+    std::mem::size_of::<(u64, u64, u64, u64, usize, bool, HashSet<u64>)>();
+
 struct SequenceTrack {
+    id: u32,
     first: u64,
     last: u64,
     minimum: u64,
     maximum: u64,
     varies: bool,
     capture_order_violations: usize,
-    distinct_values: HashSet<u64>,
+    distinct_count: usize,
+}
+
+#[derive(Default)]
+struct SequenceScratch<'bytes> {
+    tracks: HashMap<&'bytes [u8], SequenceTrack>,
+    distinct_values: HashSet<(u32, u64)>,
 }
 
 enum SequenceEvidenceCheck {
@@ -1724,10 +1739,11 @@ enum SequenceEvidenceCheck {
     WorkLimit,
 }
 
-fn sequence_pair_evidence(
-    messages: &[&[u8]],
+fn sequence_pair_evidence<'bytes>(
+    messages: &[&'bytes [u8]],
     identifier: ByteField,
     sequence: IntegerField,
+    scratch: &mut SequenceScratch<'bytes>,
     work: &mut Option<&mut RecordWorkBudget>,
 ) -> Result<SequenceEvidenceCheck, RecordDiscoveryError> {
     if !try_charge_work(work, std::mem::size_of::<SupportedPair>()) {
@@ -1742,23 +1758,26 @@ fn sequence_pair_evidence(
     ) {
         return Ok(SequenceEvidenceCheck::Unsupported);
     }
-    sequence_evidence(messages, identifier, sequence, work)
+    sequence_evidence(messages, identifier, sequence, scratch, work)
 }
 
-fn sequence_evidence(
-    messages: &[&[u8]],
+fn sequence_evidence<'bytes>(
+    messages: &[&'bytes [u8]],
     identifier: ByteField,
     sequence: IntegerField,
+    scratch: &mut SequenceScratch<'bytes>,
     work: &mut Option<&mut RecordWorkBudget>,
 ) -> Result<SequenceEvidenceCheck, RecordDiscoveryError> {
-    let mut tracks = HashMap::<&[u8], SequenceTrack>::new();
+    scratch.tracks.clear();
+    scratch.distinct_values.clear();
     if !try_charge_work(
         work,
-        std::mem::size_of::<SequenceTrack>().saturating_mul(messages.len()),
+        SEQUENCE_TRACK_WORK_BYTES.saturating_mul(messages.len()),
     ) {
         return Ok(SequenceEvidenceCheck::WorkLimit);
     }
-    tracks
+    scratch
+        .tracks
         .try_reserve(messages.len())
         .map_err(|_| allocation_error())?;
     for message in messages {
@@ -1775,20 +1794,20 @@ fn sequence_evidence(
         let Some(value) = decode_field(message, sequence) else {
             return Ok(SequenceEvidenceCheck::Unsupported);
         };
-        if !update_sequence_track(&mut tracks, id, value, work)? {
+        if !update_sequence_track(scratch, id, value, work)? {
             return Ok(SequenceEvidenceCheck::WorkLimit);
         }
     }
-    Ok(summarize_sequence_tracks(&tracks))
+    Ok(summarize_sequence_tracks(&scratch.tracks))
 }
 
 fn update_sequence_track<'bytes>(
-    tracks: &mut HashMap<&'bytes [u8], SequenceTrack>,
+    scratch: &mut SequenceScratch<'bytes>,
     identifier: &'bytes [u8],
     value: u64,
     work: &mut Option<&mut RecordWorkBudget>,
 ) -> Result<bool, RecordDiscoveryError> {
-    if let Some(track) = tracks.get_mut(identifier) {
+    if let Some(track) = scratch.tracks.get_mut(identifier) {
         if value < track.last {
             track.capture_order_violations = track.capture_order_violations.saturating_add(1);
         }
@@ -1799,36 +1818,41 @@ fn update_sequence_track<'bytes>(
         if !try_charge_work(work, std::mem::size_of::<u64>()) {
             return Ok(false);
         }
-        track
+        scratch
             .distinct_values
             .try_reserve(1)
             .map_err(|_| allocation_error())?;
-        track.distinct_values.insert(value);
+        if scratch.distinct_values.insert((track.id, value)) {
+            track.distinct_count = track.distinct_count.saturating_add(1);
+        }
         return Ok(true);
     }
     if !try_charge_work(
         work,
-        std::mem::size_of::<SequenceTrack>()
+        SEQUENCE_TRACK_WORK_BYTES
             .saturating_add(identifier.len())
             .saturating_add(std::mem::size_of::<u64>()),
     ) {
         return Ok(false);
     }
-    let mut distinct_values = HashSet::new();
-    distinct_values
+    let track_id =
+        u32::try_from(scratch.tracks.len()).map_err(|_| RecordDiscoveryError::InvalidLimits)?;
+    scratch
+        .distinct_values
         .try_reserve(1)
         .map_err(|_| allocation_error())?;
-    distinct_values.insert(value);
-    tracks.insert(
+    scratch.distinct_values.insert((track_id, value));
+    scratch.tracks.insert(
         identifier,
         SequenceTrack {
+            id: track_id,
             first: value,
             last: value,
             minimum: value,
             maximum: value,
             varies: false,
             capture_order_violations: 0,
-            distinct_values,
+            distinct_count: 1,
         },
     );
     Ok(true)
@@ -1848,7 +1872,7 @@ fn summarize_sequence_tracks(tracks: &HashMap<&[u8], SequenceTrack>) -> Sequence
         let ordinal_span = u128::from(track.maximum)
             .saturating_sub(u128::from(track.minimum))
             .saturating_add(1);
-        let distinct_count = u128::try_from(track.distinct_values.len()).unwrap_or(u128::MAX);
+        let distinct_count = u128::try_from(track.distinct_count).unwrap_or(u128::MAX);
         evidence.ordinal_span_holes = evidence
             .ordinal_span_holes
             .saturating_add(ordinal_span.saturating_sub(distinct_count));
@@ -1953,18 +1977,22 @@ fn matches_length(
     Some(true)
 }
 
-fn field_repeats(
-    messages: &[&[u8]],
+fn field_repeats<'bytes>(
+    messages: &[&'bytes [u8]],
     field: ByteField,
+    seen: &mut HashSet<&'bytes [u8]>,
     work: &mut Option<&mut RecordWorkBudget>,
 ) -> Result<Option<bool>, RecordDiscoveryError> {
-    let mut seen = HashSet::<&[u8]>::new();
     if !try_charge_work(
         work,
         std::mem::size_of::<&[u8]>().saturating_mul(messages.len()),
     ) {
         return Ok(None);
     }
+    if field.width == 1 {
+        return single_byte_field_repeats(messages, field.offset, work);
+    }
+    seen.clear();
     seen.try_reserve(messages.len())
         .map_err(|_| allocation_error())?;
     for message in messages {
@@ -1981,6 +2009,34 @@ fn field_repeats(
         if !seen.insert(value) {
             return Ok(Some(true));
         }
+    }
+    Ok(Some(false))
+}
+
+fn single_byte_field_repeats(
+    messages: &[&[u8]],
+    offset: usize,
+    work: &mut Option<&mut RecordWorkBudget>,
+) -> Result<Option<bool>, RecordDiscoveryError> {
+    let mut seen_bytes = [0_u64; 4];
+    for message in messages {
+        if !try_charge_work(work, 1) {
+            return Ok(None);
+        }
+        let _ = offset
+            .checked_add(1)
+            .ok_or(RecordDiscoveryError::InvalidLimits)?;
+        let Some(&byte) = message.get(offset) else {
+            return Ok(Some(false));
+        };
+        let bit = 1_u64 << (byte & 63);
+        let Some(bucket) = seen_bytes.get_mut(usize::from(byte >> 6)) else {
+            return Ok(Some(false));
+        };
+        if (*bucket & bit) != 0 {
+            return Ok(Some(true));
+        }
+        *bucket |= bit;
     }
     Ok(Some(false))
 }

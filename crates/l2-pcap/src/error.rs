@@ -46,7 +46,7 @@ pub enum Error {
         /// Requested maximum packet record count
         max_records: u32,
     },
-    /// Link-layer metadata bits were supplied alongside the link type
+    /// Reserved link-layer metadata bits were supplied alongside the link type
     UnsupportedLinkMetadata {
         /// Full network field, including the metadata bits
         value: u32,
@@ -149,16 +149,27 @@ pub enum Error {
         /// Section minor version
         minor: u16,
     },
-    /// A finite PCAPNG section length is outside the supported streaming model
-    UnsupportedSectionLength {
-        /// Signed section length from the section header
-        length: i64,
-    },
     /// A negative or unaligned PCAPNG section length is invalid
     InvalidSectionLength {
         /// Signed section length from the section header
         length: i64,
     },
+    /// A finite section ended before all declared bytes were read
+    SectionEndedEarly {
+        /// Bytes still expected in the section
+        remaining: u64,
+    },
+    /// A block extends beyond the declared end of its section
+    BlockExceedsSection {
+        /// Block type read from the input
+        block_type: u32,
+        /// Declared block length
+        length: u32,
+        /// Bytes remaining in the section
+        remaining: u64,
+    },
+    /// A finite section was followed by a block without a new section header
+    SectionHeaderExpected,
     /// The first PCAPNG block was not a section header
     SectionHeaderRequired,
     /// The current PCAPNG section contains too many interface descriptions
@@ -393,12 +404,22 @@ fn format_pcapng_section(error: &Error, f: &mut fmt::Formatter<'_>) -> Option<fm
             f,
             "unsupported PCAPNG section version {major}.{minor}; supported versions are 1.0 and 1.2"
         ),
-        Error::UnsupportedSectionLength { length } => write!(
-            f,
-            "finite PCAPNG section length {length} is unsupported by the streaming reader"
-        ),
         Error::InvalidSectionLength { length } => {
             write!(f, "invalid PCAPNG section length {length}")
+        }
+        Error::SectionEndedEarly { remaining } => {
+            write!(f, "PCAPNG section ended with {remaining} bytes remaining")
+        }
+        Error::BlockExceedsSection {
+            block_type,
+            length,
+            remaining,
+        } => write!(
+            f,
+            "PCAPNG block 0x{block_type:08x} length {length} exceeds remaining section length {remaining}"
+        ),
+        Error::SectionHeaderExpected => {
+            f.write_str("PCAPNG section header required at section boundary")
         }
         Error::SectionHeaderRequired => {
             f.write_str("PCAPNG input must begin with a section header block")

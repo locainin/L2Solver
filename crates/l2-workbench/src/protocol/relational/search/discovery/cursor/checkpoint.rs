@@ -1,5 +1,6 @@
 //! Bounded cursor encoding with explicit caller-owned assessment conversion
 
+use super::super::super::super::model::{RelationalFalsification, RelationalSessionCheck};
 use super::{
     CURSOR_VERSION, CandidateId, LocatorCandidate, LocatorPairSchedule, PairPosition, PairStage,
     Position, RankedPairEntry, RelationalCandidateOutputs, RelationalCursorError, RelationalFit,
@@ -11,163 +12,82 @@ use super::{
 use crate::job::{
     Job, JobError, JsonMemoryError, MemoryBudget, MemoryClass, MemoryError, MemoryLease, admit_json,
 };
-use serde::{
-    Deserialize, Deserializer, Serialize, Serializer,
-    ser::{SerializeSeq, SerializeStruct},
-};
+use serde::{Deserialize, Deserializer, Serialize, Serializer, ser::SerializeStruct};
 use serde_json::{Value, value::RawValue};
 use sha2::{Digest, Sha256};
 use std::{
+    borrow::Cow,
     cmp::Reverse,
     collections::BTreeSet,
     io::{self, Write},
 };
 
-#[derive(Serialize)]
-struct CandidateRef<'a> {
-    rule: &'a RelationalTransformRule,
-    discovery: FitRef<'a>,
-    heldout: FitRef<'a>,
-    status: RelationalTransformStatus,
-}
-
-impl<'a> From<&'a RelationalTransformCandidate> for CandidateRef<'a> {
-    fn from(candidate: &'a RelationalTransformCandidate) -> Self {
-        Self {
-            rule: &candidate.rule,
-            discovery: FitRef(&candidate.discovery),
-            heldout: FitRef(&candidate.heldout),
-            status: candidate.status,
-        }
-    }
-}
-
-struct FitRef<'a>(&'a RelationalFit);
-impl Serialize for FitRef<'_> {
-    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
-        let mut state = serializer.serialize_struct("Fit", 5)?;
-        state.serialize_field("status", &self.0.status)?;
-        state.serialize_field("supported_sessions", &self.0.supported_sessions)?;
-        state.serialize_field("contradicted_sessions", &self.0.contradicted_sessions)?;
-        state.serialize_field("unresolved_sessions", &self.0.unresolved_sessions)?;
-        state.serialize_field("checks", &ChecksRef(&self.0.checks))?;
-        state.end()
-    }
-}
-struct ChecksRef<'a>(&'a [super::super::super::super::model::RelationalSessionCheck]);
-impl Serialize for ChecksRef<'_> {
-    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
-        let mut seq = serializer.serialize_seq(Some(self.0.len()))?;
-        for check in self.0 {
-            let falsification = check
-                .falsification
-                .as_ref()
-                .map(FalsificationRef::try_from)
-                .transpose()
-                .map_err(serde::ser::Error::custom)?;
-            seq.serialize_element(&CheckRef {
-                session: &check.session,
-                seed_sample: check.seed_sample,
-                payload_samples: &check.payload_samples,
-                status: check.status,
-                output_length: check.output_length,
-                output_sha256: &check.output_sha256,
-                falsification,
-            })?;
-        }
-        seq.end()
-    }
-}
-#[derive(Serialize)]
-struct CheckRef<'a> {
-    session: &'a RelationalSessionId,
-    seed_sample: Option<u64>,
-    payload_samples: &'a [u64],
-    status: RelationalFitStatus,
-    output_length: Option<usize>,
-    output_sha256: &'a Option<String>,
-    falsification: Option<FalsificationRef<'a>>,
-}
-
-#[derive(Serialize)]
-enum FalsificationRef<'a> {
-    SeedMessageCount {
-        observed: usize,
-    },
-    NoPayloadMessages,
-    SeedRangeUnavailable,
-    SeedLengthMismatch {
-        expected: usize,
-        observed: Option<u64>,
-    },
-    PayloadLengthMismatch {
-        expected: usize,
-        observed: Option<u64>,
-    },
-    EmptyPayloadRange,
-    TransformFailed {
-        reason: &'a str,
-    },
-}
-impl<'a> TryFrom<&'a super::super::super::super::model::RelationalFalsification>
-    for FalsificationRef<'a>
-{
-    type Error = &'static str;
-    fn try_from(
-        value: &'a super::super::super::super::model::RelationalFalsification,
-    ) -> Result<Self, Self::Error> {
-        use super::super::super::super::model::RelationalFalsification as F;
-        Ok(match value {
-            F::SeedMessageCount { observed } => Self::SeedMessageCount {
-                observed: *observed,
-            },
-            F::NoPayloadMessages => Self::NoPayloadMessages,
-            F::SeedRangeUnavailable => Self::SeedRangeUnavailable,
-            F::SeedLengthMismatch { expected, observed } => Self::SeedLengthMismatch {
-                expected: *expected,
-                observed: *observed,
-            },
-            F::PayloadLengthMismatch { expected, observed } => Self::PayloadLengthMismatch {
-                expected: *expected,
-                observed: *observed,
-            },
-            F::EmptyPayloadRange => Self::EmptyPayloadRange,
-            F::TransformFailed { reason } => Self::TransformFailed { reason },
-            _ => return Err("unsupported parser failure in across-session cursor"),
-        })
-    }
-}
-
-#[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
-struct CandidateOwned {
+#[derive(Serialize, Deserialize)]
+#[serde(remote = "RelationalTransformCandidate", deny_unknown_fields)]
+struct CandidateSerde {
     rule: RelationalTransformRule,
-    discovery: FitOwned,
-    heldout: FitOwned,
+    #[serde(with = "FitSerde")]
+    discovery: RelationalFit,
+    #[serde(with = "FitSerde")]
+    heldout: RelationalFit,
     status: RelationalTransformStatus,
 }
-#[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
-struct FitOwned {
+
+#[derive(Serialize, Deserialize)]
+#[serde(remote = "RelationalFit", deny_unknown_fields)]
+struct FitSerde {
     status: RelationalFitStatus,
     supported_sessions: Vec<RelationalSessionId>,
     contradicted_sessions: Vec<RelationalSessionId>,
     unresolved_sessions: Vec<RelationalSessionId>,
-    checks: Vec<CheckOwned>,
+    #[serde(with = "checks_serde")]
+    checks: Vec<RelationalSessionCheck>,
 }
-#[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
-struct CheckOwned {
+
+#[derive(Serialize, Deserialize)]
+#[serde(remote = "RelationalSessionCheck", deny_unknown_fields)]
+struct CheckSerde {
     session: RelationalSessionId,
     seed_sample: Option<u64>,
     payload_samples: Vec<u64>,
     status: RelationalFitStatus,
     output_length: Option<usize>,
     output_sha256: Option<String>,
-    falsification: Option<FalsificationOwned>,
+    #[serde(with = "opt_falsification")]
+    falsification: Option<RelationalFalsification>,
 }
-#[derive(Deserialize)]
-enum FalsificationOwned {
+
+mod checks_serde {
+    use super::{CheckSerde, RelationalSessionCheck};
+    use serde::{Deserialize, Deserializer, Serialize, Serializer};
+
+    #[derive(Deserialize)]
+    #[serde(transparent)]
+    struct Item(#[serde(with = "CheckSerde")] RelationalSessionCheck);
+
+    #[derive(Serialize)]
+    #[serde(transparent)]
+    struct ItemRef<'a>(
+        #[serde(serialize_with = "CheckSerde::serialize")] &'a RelationalSessionCheck,
+    );
+
+    pub(super) fn serialize<S: Serializer>(
+        checks: &[RelationalSessionCheck],
+        serializer: S,
+    ) -> Result<S::Ok, S::Error> {
+        serializer.collect_seq(checks.iter().map(ItemRef))
+    }
+
+    pub(super) fn deserialize<'de, D: Deserializer<'de>>(
+        deserializer: D,
+    ) -> Result<Vec<RelationalSessionCheck>, D::Error> {
+        Vec::<Item>::deserialize(deserializer)
+            .map(|items| items.into_iter().map(|item| item.0).collect())
+    }
+}
+
+#[derive(Serialize, Deserialize)]
+enum FalsificationWire<'a> {
     SeedMessageCount {
         observed: usize,
     },
@@ -183,64 +103,78 @@ enum FalsificationOwned {
     },
     EmptyPayloadRange,
     TransformFailed {
-        reason: String,
+        reason: Cow<'a, str>,
     },
 }
-impl From<FalsificationOwned> for super::super::super::super::model::RelationalFalsification {
-    fn from(value: FalsificationOwned) -> Self {
-        match value {
-            FalsificationOwned::SeedMessageCount { observed } => {
-                Self::SeedMessageCount { observed }
-            }
-            FalsificationOwned::NoPayloadMessages => Self::NoPayloadMessages,
-            FalsificationOwned::SeedRangeUnavailable => Self::SeedRangeUnavailable,
-            FalsificationOwned::SeedLengthMismatch { expected, observed } => {
-                Self::SeedLengthMismatch { expected, observed }
-            }
-            FalsificationOwned::PayloadLengthMismatch { expected, observed } => {
-                Self::PayloadLengthMismatch { expected, observed }
-            }
-            FalsificationOwned::EmptyPayloadRange => Self::EmptyPayloadRange,
-            FalsificationOwned::TransformFailed { reason } => Self::TransformFailed { reason },
-        }
+
+mod opt_falsification {
+    use super::{FalsificationWire as W, RelationalFalsification as F};
+    use serde::{Deserialize, Deserializer, Serialize, Serializer};
+    use std::borrow::Cow;
+
+    #[expect(
+        clippy::ref_option,
+        reason = "serde(with) supplies the field as &Option<T>"
+    )]
+    pub(super) fn serialize<S: Serializer>(
+        value: &Option<F>,
+        serializer: S,
+    ) -> Result<S::Ok, S::Error> {
+        let wire = value
+            .as_ref()
+            .map(|item| match item {
+                F::SeedMessageCount { observed } => Ok(W::SeedMessageCount {
+                    observed: *observed,
+                }),
+                F::NoPayloadMessages => Ok(W::NoPayloadMessages),
+                F::SeedRangeUnavailable => Ok(W::SeedRangeUnavailable),
+                F::SeedLengthMismatch { expected, observed } => Ok(W::SeedLengthMismatch {
+                    expected: *expected,
+                    observed: *observed,
+                }),
+                F::PayloadLengthMismatch { expected, observed } => Ok(W::PayloadLengthMismatch {
+                    expected: *expected,
+                    observed: *observed,
+                }),
+                F::EmptyPayloadRange => Ok(W::EmptyPayloadRange),
+                F::TransformFailed { reason } => Ok(W::TransformFailed {
+                    reason: Cow::Borrowed(reason),
+                }),
+                _ => Err(serde::ser::Error::custom(
+                    "unsupported parser failure in across-session cursor",
+                )),
+            })
+            .transpose()?;
+        wire.serialize(serializer)
     }
-}
-impl From<FitOwned> for RelationalFit {
-    fn from(value: FitOwned) -> Self {
-        Self {
-            status: value.status,
-            supported_sessions: value.supported_sessions,
-            contradicted_sessions: value.contradicted_sessions,
-            unresolved_sessions: value.unresolved_sessions,
-            checks: value
-                .checks
-                .into_iter()
-                .map(
-                    |check| super::super::super::super::model::RelationalSessionCheck {
-                        session: check.session,
-                        seed_sample: check.seed_sample,
-                        payload_samples: check.payload_samples,
-                        status: check.status,
-                        output_length: check.output_length,
-                        output_sha256: check.output_sha256,
-                        falsification: check.falsification.map(Into::into),
-                    },
-                )
-                .collect(),
-        }
+
+    pub(super) fn deserialize<'de, D: Deserializer<'de>>(
+        deserializer: D,
+    ) -> Result<Option<F>, D::Error> {
+        Option::<W<'static>>::deserialize(deserializer).map(|wire| {
+            wire.map(|item| match item {
+                W::SeedMessageCount { observed } => F::SeedMessageCount { observed },
+                W::NoPayloadMessages => F::NoPayloadMessages,
+                W::SeedRangeUnavailable => F::SeedRangeUnavailable,
+                W::SeedLengthMismatch { expected, observed } => {
+                    F::SeedLengthMismatch { expected, observed }
+                }
+                W::PayloadLengthMismatch { expected, observed } => {
+                    F::PayloadLengthMismatch { expected, observed }
+                }
+                W::EmptyPayloadRange => F::EmptyPayloadRange,
+                W::TransformFailed { reason } => F::TransformFailed {
+                    reason: reason.into_owned(),
+                },
+            })
+        })
     }
 }
 
 pub(in super::super) fn deserialize_candidate<'de, D: Deserializer<'de>>(
     deserializer: D,
 ) -> Result<RelationalTransformCandidate, D::Error> {
-    let value = CandidateOwned::deserialize(deserializer)?;
-    Ok(RelationalTransformCandidate {
-        rule: value.rule,
-        discovery: value.discovery.into(),
-        heldout: value.heldout.into(),
-        status: value.status,
-    })
+    CandidateSerde::deserialize(deserializer)
 }
 
 struct EncodedAssessment {
@@ -262,27 +196,28 @@ struct RetainedSeq<'a, T> {
 }
 impl<T> Serialize for RetainedSeq<'_, T> {
     fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
-        let mut seq = serializer.serialize_seq(Some(self.candidates.len()))?;
-        for (candidate, assessment) in self.candidates.iter().zip(self.assessments) {
-            seq.serialize_element(&RetainedRef {
-                candidate: CandidateRef::from(&candidate.candidate),
-                priority: candidate.priority,
-                assessment,
-                outputs: candidate
-                    .outputs
-                    .as_ref()
-                    .map(super::output_codec::CandidateOutputsRef::from),
-                captured_output_bytes: candidate.captured_output_bytes,
-                output_capture_omitted: candidate.output_capture_omitted,
-                search_order: candidate.search_order,
-            })?;
-        }
-        seq.end()
+        serializer.collect_seq(self.candidates.iter().zip(self.assessments).map(
+            |(candidate, assessment)| {
+                RetainedRef {
+                    candidate: &candidate.candidate,
+                    priority: candidate.priority,
+                    assessment,
+                    outputs: candidate
+                        .outputs
+                        .as_ref()
+                        .map(super::output_codec::CandidateOutputsRef::from),
+                    captured_output_bytes: candidate.captured_output_bytes,
+                    output_capture_omitted: candidate.output_capture_omitted,
+                    search_order: candidate.search_order,
+                }
+            },
+        ))
     }
 }
 #[derive(Serialize)]
 struct RetainedRef<'a> {
-    candidate: CandidateRef<'a>,
+    #[serde(serialize_with = "CandidateSerde::serialize")]
+    candidate: &'a RelationalTransformCandidate,
     priority: u8,
     assessment: &'a EncodedAssessment,
     outputs: Option<super::output_codec::CandidateOutputsRef<'a>>,
@@ -412,15 +347,9 @@ struct CursorOwned {
     pre_evaluated: Vec<CandidateId>,
     position: Position,
 }
-#[derive(Serialize)]
-struct EnvelopeRef<'a> {
-    version: u32,
-    digest: [u8; 32],
-    payload: &'a RawValue,
-}
-#[derive(Deserialize)]
+#[derive(Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
-struct EnvelopeOwned<'a> {
+struct Envelope<'a> {
     version: u32,
     digest: [u8; 32],
     #[serde(borrow)]
@@ -675,7 +604,7 @@ impl RelationalSearchSession<'_, '_> {
         let mut output = LimitedWriter::new(max_bytes, memory, self.job).map_err(memory_failure)?;
         if serde_json::to_writer(
             &mut output,
-            &EnvelopeRef {
+            &Envelope {
                 version: CURSOR_VERSION,
                 digest,
                 payload: raw,
@@ -749,7 +678,7 @@ impl RelationalSearchSession<'_, '_> {
                 }
             })?;
         check_job(self.job)?;
-        let envelope: EnvelopeOwned<'_> =
+        let envelope: Envelope<'_> =
             serde_json::from_slice(bytes).map_err(|_| RelationalCursorError::InvalidCheckpoint)?;
         check_job(self.job)?;
         if envelope.version != CURSOR_VERSION
@@ -820,7 +749,7 @@ impl RelationalSearchSession<'_, '_> {
             &mut prepared.absolute_locators_complete,
             saved.absolute_locators_complete,
         );
-        let validation = (|| {
+        let restored = (|| {
             validate_cursor(
                 self.samples,
                 &saved.search,
@@ -856,10 +785,40 @@ impl RelationalSearchSession<'_, '_> {
                 work,
             )?;
             check_job(self.job)?;
-            Ok(schedule)
+            let mut candidates = Vec::new();
+            candidates
+                .try_reserve_exact(saved.search.candidates.len())
+                .map_err(|_| RelationalCursorError::AllocationFailed)?;
+            // All library-owned source ranges and digests have passed before this bridge runs
+            for retained in std::mem::take(&mut saved.search.candidates) {
+                check_job(self.job)?;
+                let context = RelationalTransformEvaluationContext {
+                    discovery_sessions: &prepared.discovery_sessions,
+                    heldout_sessions: &prepared.heldout_sessions,
+                    work_bytes_remaining: self.plan.limits.max_work_bytes - saved.search.work_bytes,
+                };
+                let decoded = decode(
+                    &context,
+                    &retained.candidate,
+                    retained.outputs.as_ref(),
+                    retained.assessment,
+                    work,
+                );
+                check_job(self.job)?;
+                candidates.push(RetainedCandidate {
+                    candidate: retained.candidate,
+                    priority: retained.priority,
+                    assessment: decoded?,
+                    outputs: retained.outputs,
+                    captured_output_bytes: retained.captured_output_bytes,
+                    output_capture_omitted: retained.output_capture_omitted,
+                    search_order: retained.search_order,
+                });
+            }
+            Ok((schedule, candidates))
         })();
-        let schedule = match validation {
-            Ok(schedule) => schedule,
+        let (schedule, candidates) = match restored {
+            Ok(restored) => restored,
             Err(error) => {
                 prepared.payload_locators = original_payloads;
                 prepared.absolute_locators_complete = original_complete;
@@ -867,61 +826,6 @@ impl RelationalSearchSession<'_, '_> {
                 return Err(error);
             }
         };
-        let mut candidates = Vec::new();
-        if candidates
-            .try_reserve_exact(saved.search.candidates.len())
-            .is_err()
-        {
-            prepared.payload_locators = original_payloads;
-            prepared.absolute_locators_complete = original_complete;
-            self.prepared = Some(prepared);
-            return Err(RelationalCursorError::AllocationFailed);
-        }
-        // All library-owned source ranges and digests have passed before this bridge runs
-        for retained in std::mem::take(&mut saved.search.candidates) {
-            if let Err(error) = check_job(self.job) {
-                prepared.payload_locators = original_payloads;
-                prepared.absolute_locators_complete = original_complete;
-                self.prepared = Some(prepared);
-                return Err(error);
-            }
-            let context = RelationalTransformEvaluationContext {
-                discovery_sessions: &prepared.discovery_sessions,
-                heldout_sessions: &prepared.heldout_sessions,
-                work_bytes_remaining: self.plan.limits.max_work_bytes - saved.search.work_bytes,
-            };
-            let decoded = decode(
-                &context,
-                &retained.candidate,
-                retained.outputs.as_ref(),
-                retained.assessment,
-                work,
-            );
-            if let Err(error) = check_job(self.job) {
-                prepared.payload_locators = original_payloads;
-                prepared.absolute_locators_complete = original_complete;
-                self.prepared = Some(prepared);
-                return Err(error);
-            }
-            let assessment = match decoded {
-                Ok(assessment) => assessment,
-                Err(error) => {
-                    prepared.payload_locators = original_payloads;
-                    prepared.absolute_locators_complete = original_complete;
-                    self.prepared = Some(prepared);
-                    return Err(error);
-                }
-            };
-            candidates.push(RetainedCandidate {
-                candidate: retained.candidate,
-                priority: retained.priority,
-                assessment,
-                outputs: retained.outputs,
-                captured_output_bytes: retained.captured_output_bytes,
-                output_capture_omitted: retained.output_capture_omitted,
-                search_order: retained.search_order,
-            });
-        }
         let cursor = RelationalSearchCursor {
             identity: self.identity,
             session_id: self.session_id,

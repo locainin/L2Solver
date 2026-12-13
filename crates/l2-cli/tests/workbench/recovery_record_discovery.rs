@@ -1,6 +1,10 @@
 use super::super::framing_materialize::FramingSelectionBasis;
 use super::{
     RecoveryOmission, RecoveryPlan, execute, normal_policy, recover_case, recover_case_with_job,
+    test_support::{
+        add_edge, capture, decode_json_node, fill_case_edges_to_quota as fill_edges_quota,
+        fill_case_nodes_to_quota, tcp_coverage,
+    },
 };
 use crate::arguments::RecoveryProfile;
 use l2_workbench::{
@@ -106,19 +110,8 @@ struct PrimaryFixture {
     malformed_basis_frame: u64,
 }
 
-fn capture(case: &mut Case, label: &str) -> TestResult<String> {
-    let contents = format!("synthetic capture for {label}");
-    Ok(case.add_source(
-        &format!("{label}.pcap"),
-        "capture",
-        1_000_000,
-        &l2_workbench::sha256(contents.as_bytes()),
-        None,
-    )?)
-}
-
 fn record(identifier: &[u8], sequence: u16, payload: &[u8]) -> Vec<u8> {
-    let mut bytes = Vec::new();
+    let mut bytes = Vec::with_capacity(identifier.len() + 6 + payload.len());
     bytes.extend_from_slice(identifier);
     bytes.extend_from_slice(&sequence.to_le_bytes());
     bytes.extend_from_slice(
@@ -140,7 +133,6 @@ fn synthetic_protocol_record(
     body.extend_from_slice(&sequence.to_be_bytes());
     body.extend_from_slice(&u16::try_from(payload.len())?.to_le_bytes());
     body.extend_from_slice(payload);
-
     let mut wire = Vec::with_capacity(body.len() + 2);
     wire.extend_from_slice(&u16::try_from(body.len())?.to_be_bytes());
     wire.extend_from_slice(&body);
@@ -149,14 +141,12 @@ fn synthetic_protocol_record(
 
 fn synthetic_png(pixel: [u8; 3]) -> TestResult<Vec<u8>> {
     let mut bytes = Vec::new();
-    {
-        let mut encoder = png::Encoder::new(&mut bytes, 1, 1);
-        encoder.set_color(png::ColorType::Rgb);
-        encoder.set_depth(png::BitDepth::Eight);
-        encoder.set_compression(png::Compression::NoCompression);
-        encoder.set_filter(png::Filter::NoFilter);
-        encoder.write_header()?.write_image_data(&pixel)?;
-    }
+    let mut encoder = png::Encoder::new(&mut bytes, 1, 1);
+    encoder.set_color(png::ColorType::Rgb);
+    encoder.set_depth(png::BitDepth::Eight);
+    encoder.set_compression(png::Compression::NoCompression);
+    encoder.set_filter(png::Filter::NoFilter);
+    encoder.write_header()?.write_image_data(&pixel)?;
     Ok(bytes)
 }
 
@@ -185,57 +175,36 @@ fn synthetic_schema() -> RecordSchema {
     }
 }
 
-fn add_synthetic_episode(case: &mut Case, first_packet: u64) -> TestResult<u64> {
-    Ok(case.add_node(
-        "tcp_episode",
-        None,
-        Vec::new(),
-        episode_details("synthetic-independent-protocol", first_packet),
-    )?)
-}
-
 fn add_synthetic_direction(
     case: &mut Case,
     episode_node: u64,
     direction_index: usize,
     byte_length: usize,
 ) -> TestResult<u64> {
-    let endpoints = conversation_endpoints();
-    let endpoint_items = endpoints.as_array().ok_or("endpoint array is missing")?;
-    let first_endpoint = endpoint_items.first().ok_or("first endpoint is missing")?;
-    let second_endpoint = endpoint_items.get(1).ok_or("second endpoint is missing")?;
-    let (source_endpoint, destination_endpoint) = if direction_index == 0 {
-        (first_endpoint, second_endpoint)
+    let e0 = json!({"address":"endpoint-a","port":1000});
+    let e1 = json!({"address":"endpoint-b","port":2000});
+    let (src, dst) = if direction_index == 0 {
+        (e0, e1)
     } else {
-        (second_endpoint, first_endpoint)
+        (e1, e0)
     };
     let direction = case.add_node(
         "tcp_direction",
         None,
         Vec::new(),
         json!({
-            "source":source_endpoint,
-            "destination":destination_endpoint,
-            "start_known":true,
-            "end_observed":true,
-            "sequence_ambiguous":false,
-            "coverage":{
-                "length":byte_length,
-                "observed":byte_length,
-                "missing":0,
-                "conflicting":0,
-                "omitted":0,
-                "omitted_observations":0
-            }
+            "source":src,"destination":dst,"start_known":true,"end_observed":true,
+            "sequence_ambiguous":false,"coverage":tcp_coverage(byte_length)
         }),
     )?;
-    case.add_edge(Edge {
-        from: episode_node,
-        to: direction,
-        relation: "contains".to_owned(),
-        status: EvidenceStatus::Observed,
-        reason: "Synthetic direction belongs to this episode".to_owned(),
-    })?;
+    add_edge(
+        case,
+        episode_node,
+        direction,
+        "contains",
+        EvidenceStatus::Observed,
+        "Synthetic direction belongs to this episode",
+    )?;
     Ok(direction)
 }
 
@@ -257,7 +226,12 @@ fn add_synthetic_protocol_fixture(
                     .ok_or("packet overflow")?,
             )
             .ok_or("packet overflow")?;
-        let episode_node = add_synthetic_episode(case, first_packet)?;
+        let episode_node = case.add_node(
+            "tcp_episode",
+            None,
+            Vec::new(),
+            episode_details("synthetic-independent-protocol", first_packet),
+        )?;
         for direction_index in 0..2 {
             let mut session_artifacts = Vec::new();
             for (identifier_index, identifier) in IDENTIFIERS.into_iter().enumerate() {
@@ -421,48 +395,13 @@ fn add_session_context(
     direction_index: usize,
     byte_length: usize,
 ) -> TestResult<SessionContext> {
-    let endpoints = conversation_endpoints();
     let episode = case.add_node(
         "tcp_episode",
         None,
         Vec::new(),
         episode_details(scope_name, first_packet),
     )?;
-    let endpoint_items = endpoints.as_array().ok_or("endpoint array is missing")?;
-    let first_endpoint = endpoint_items.first().ok_or("first endpoint is missing")?;
-    let second_endpoint = endpoint_items.get(1).ok_or("second endpoint is missing")?;
-    let (source_endpoint, destination_endpoint) = if direction_index == 0 {
-        (first_endpoint, second_endpoint)
-    } else {
-        (second_endpoint, first_endpoint)
-    };
-    let direction = case.add_node(
-        "tcp_direction",
-        None,
-        Vec::new(),
-        json!({
-            "source":source_endpoint,
-            "destination":destination_endpoint,
-            "start_known":true,
-            "end_observed":true,
-            "sequence_ambiguous":false,
-            "coverage":{
-                "length":byte_length,
-                "observed":byte_length,
-                "missing":0,
-                "conflicting":0,
-                "omitted":0,
-                "omitted_observations":0
-            }
-        }),
-    )?;
-    case.add_edge(Edge {
-        from: episode,
-        to: direction,
-        relation: "contains".to_owned(),
-        status: EvidenceStatus::Observed,
-        reason: "Synthetic direction belongs to this episode".to_owned(),
-    })?;
+    let direction = add_synthetic_direction(case, episode, direction_index, byte_length)?;
     Ok(SessionContext {
         episode_node: episode,
         direction_node: direction,
@@ -476,34 +415,23 @@ fn add_tcp_run_in_context(
     packet: u64,
     bytes: &[u8],
 ) -> TestResult<u64> {
-    let source_offset = packet.checked_mul(10_000).ok_or("source offset overflow")?;
     let run = case.add_mapped_bytes_node(
         "tcp_byte_run",
         bytes,
         &[ByteMapping {
             offset: 0,
-            range: SourceRange {
-                source: source.to_owned(),
-                packet: Some(packet),
-                offset: source_offset,
-                length: u64::try_from(bytes.len())?,
-            },
+            range: SourceRange { source: source.to_owned(), packet: Some(packet), offset: packet * 10_000, length: u64::try_from(bytes.len())? },
         }],
-        json!({
-            "offset":0,
-            "length":bytes.len(),
-            "start_known":true,
-            "end_observed":true,
-            "generation_ambiguous":false
-        }),
+        json!({"offset":0,"length":bytes.len(),"start_known":true,"end_observed":true,"generation_ambiguous":false}),
     )?;
-    case.add_edge(Edge {
-        from: direction_node,
-        to: run,
-        relation: "contains".to_owned(),
-        status: EvidenceStatus::Observed,
-        reason: "Synthetic run belongs to this direction".to_owned(),
-    })?;
+    add_edge(
+        case,
+        direction_node,
+        run,
+        "contains",
+        EvidenceStatus::Observed,
+        "Synthetic run belongs to this direction",
+    )?;
     Ok(run)
 }
 
@@ -717,18 +645,10 @@ fn recovery_plan() -> RecoveryPlan {
 }
 
 fn decode_report(case: &Case, node_id: u64) -> TestResult<Value> {
-    let node = case
-        .nodes()
-        .iter()
-        .find(|node| node.id == node_id && node.kind == REPORT_KIND)
-        .ok_or("record discovery report node is missing")?;
-    let blob_id = node.blob.as_deref().ok_or("report has no retained bytes")?;
-    let blob = case
-        .blobs()
-        .iter()
-        .find(|blob| blob.id == blob_id)
-        .ok_or("report blob is missing")?;
-    Ok(serde_json::from_slice(&blob.bytes)?)
+    if case.node(node_id).is_none_or(|n| n.kind != REPORT_KIND) {
+        return Err("record discovery report node is missing".into());
+    }
+    decode_json_node(case, node_id)
 }
 
 fn report_schemas(report: &Value) -> TestResult<Vec<RecordSchema>> {
@@ -748,11 +668,7 @@ fn report_schemas(report: &Value) -> TestResult<Vec<RecordSchema>> {
         .map_err(Into::into)
 }
 
-fn assert_synthetic_schema_survives_default_search(
-    case: &Case,
-    artifacts: &[SyntheticArtifact],
-    summary: &super::RecoveryRunSummary,
-) -> TestResult<()> {
+fn assert_synthetic_schema_survives_default_search(case: &Case) -> TestResult<()> {
     let expected_schema = synthetic_schema();
     let expected_framing = serde_json::to_value(FramingKind::LengthPrefix {
         offset: 0,
@@ -760,128 +676,25 @@ fn assert_synthetic_schema_survives_default_search(
         byte_order: ByteOrder::BigEndian,
         meaning: LengthMeaning::BytesAfterField,
     })?;
-    let reports = case
+    let reports: Vec<Value> = case
         .nodes()
         .iter()
-        .filter(|node| node.kind == REPORT_KIND)
-        .map(|node| decode_report(case, node.id))
-        .collect::<TestResult<Vec<_>>>()?;
-    let matching_reports = reports
+        .filter(|n| n.kind == REPORT_KIND)
+        .map(|n| decode_report(case, n.id))
+        .collect::<TestResult<_>>()?;
+    let matching: Vec<_> = reports
         .iter()
-        .filter(|report| report.pointer("/cohort/framing_rule") == Some(&expected_framing))
-        .collect::<Vec<_>>();
-    if matching_reports.len() != 2 {
-        save_synthetic_schema_failure_snapshot(
-            case,
-            &reports,
-            matching_reports.len(),
-            artifacts,
-            summary,
-        )?;
-    }
-    assert_eq!(matching_reports.len(), 2);
-    for report in matching_reports {
+        .filter(|r| r.pointer("/cohort/framing_rule") == Some(&expected_framing))
+        .collect();
+    assert_eq!(matching.len(), 2);
+    for report in matching {
         let schemas = report_schemas(report)?;
         assert!(
             schemas.contains(&expected_schema),
-            "default search omitted the synthetic schema; survivors={schemas:#?}"
+            "default search omitted synthetic schema; survivors={schemas:#?}"
         );
     }
     Ok(())
-}
-
-fn save_synthetic_schema_failure_snapshot(
-    case: &Case,
-    reports: &[Value],
-    matching_report_count: usize,
-    artifacts: &[SyntheticArtifact],
-    summary: &super::RecoveryRunSummary,
-) -> TestResult<()> {
-    let details = serde_json::to_string_pretty(&json!({
-        "expected_matching_reports": 2,
-        "actual_matching_reports": matching_report_count,
-        "total_record_reports": reports.len(),
-        "artifact_count": artifacts.len(),
-        "recovered_artifacts": recovered_artifact_summaries(case, artifacts),
-        "reports": record_report_summaries(reports),
-        "recovery": recovery_failure_summary(summary),
-    }))?;
-    let snapshot = save_case_snapshot(case, "l2-unrelated-record-schema-failure-", Some(&details))?;
-    eprintln!(
-        "unexpected matching record-report count; snapshot={}; {details}",
-        snapshot.display()
-    );
-    Ok(())
-}
-
-fn recovered_artifact_summaries(case: &Case, artifacts: &[SyntheticArtifact]) -> Vec<Value> {
-    artifacts
-        .iter()
-        .filter(|artifact| case.blobs().iter().any(|blob| blob.bytes == artifact.bytes))
-        .map(|artifact| {
-            json!({
-                "session_index": artifact.session_index,
-                "direction_index": artifact.direction_index,
-                "identifier": artifact.identifier,
-            })
-        })
-        .collect()
-}
-
-fn record_report_summaries(reports: &[Value]) -> Vec<Value> {
-    reports
-        .iter()
-        .take(16)
-        .map(|report| {
-            json!({
-                "cohort": report.get("cohort"),
-                "result": report.get("result"),
-                "partition": report.get("partition"),
-                "input_frame_ref_count": report
-                    .get("input_frame_refs")
-                    .and_then(Value::as_array)
-                    .map(Vec::len),
-                "surviving_schema_count": report
-                    .pointer("/schema_discovery/surviving")
-                    .and_then(Value::as_array)
-                    .map(Vec::len),
-            })
-        })
-        .collect()
-}
-
-fn recovery_failure_summary(summary: &super::RecoveryRunSummary) -> Value {
-    let omissions = summary
-        .omissions
-        .iter()
-        .take(16)
-        .map(|omission| format!("{omission:?}"))
-        .collect::<Vec<_>>();
-    let evidence_edge_omissions = summary
-        .omissions
-        .iter()
-        .filter(|omission| {
-            matches!(
-                omission,
-                RecoveryOmission::ResourceExhausted {
-                    resource: RecoveryResource::EvidenceEdges,
-                    ..
-                }
-            )
-        })
-        .take(16)
-        .map(|omission| format!("{omission:?}"))
-        .collect::<Vec<_>>();
-    json!({
-        "candidate_count": summary.candidate_count,
-        "validated_artifact_count": summary.validated_artifact_count,
-        "case_evidence_collection_complete": summary.case_evidence_collection_complete,
-        "discovery": format!("{:?}", summary.discovery),
-        "resources": format!("{:?}", summary.resources),
-        "omission_count": summary.omissions.len(),
-        "omissions": omissions,
-        "evidence_edge_omissions": evidence_edge_omissions,
-    })
 }
 
 fn record_candidate<'a>(
@@ -985,25 +798,12 @@ fn candidate_run_ids(
         .collect()
 }
 
-fn fill_case_nodes_to_quota(case: &mut Case) -> TestResult<()> {
-    while case.nodes().len() < l2_workbench::evidence::MAX_NODES {
-        case.add_node("unrelated_evidence", None, Vec::new(), json!({}))?;
-    }
-    Ok(())
-}
-
 fn fill_case_edges_to_quota(case: &mut Case) -> TestResult<()> {
-    let node = case.add_node("unrelated_evidence", None, Vec::new(), json!({}))?;
-    while case.edges().len() < l2_workbench::evidence::MAX_EDGES {
-        case.add_edge(Edge {
-            from: node,
-            to: node,
-            relation: "quota_fixture".to_owned(),
-            status: EvidenceStatus::Observed,
-            reason: "Synthetic edges fill the retained evidence quota".to_owned(),
-        })?;
-    }
-    Ok(())
+    fill_edges_quota(
+        case,
+        "quota_fixture",
+        "Synthetic edges fill the retained evidence quota",
+    )
 }
 
 fn assert_record_report_quota_rollback(
@@ -1487,46 +1287,28 @@ fn single_session_relational_cohort_is_informational_and_does_not_block_recovery
 
 #[test]
 fn default_recovery_learns_and_applies_session_relative_record_transform() -> TestResult<()> {
-    let fixture = build_session_relative_fixture()?;
-    let mut case = fixture.case;
-    let plaintext = fixture.plaintext;
-    let episode_nodes = fixture.episode_nodes;
-    let summary = match recover_case_with_job(
-        &mut case,
+    let mut fixture = build_session_relative_fixture()?;
+    let summary = recover_case_with_job(
+        &mut fixture.case,
         RecoveryProfile::Normal,
         64 * 1024 * 1024,
         None,
         None,
         None,
-    ) {
-        Ok(summary) => summary,
-        Err(error) => {
-            let details = format!("recovery failed before report assertions: {error}");
-            let snapshot =
-                save_case_snapshot(&case, "l2-session-relative-recovery-error-", Some(&details))?;
-            return Err(format!("{details}; snapshot={snapshot:?}").into());
-        }
-    };
-
-    if !summary.discovery.input_coverage_complete {
-        let omissions = summary.omissions.iter().take(8).collect::<Vec<_>>();
-        let record_reports = session_relative_record_diagnostics(&case);
-        let details = format!(
-            "input_coverage_complete=false\nomissions={omissions:#?}\nrecord_reports={:#?}",
-            record_reports.iter().take(8).collect::<Vec<_>>()
-        );
-        let snapshot = save_case_snapshot(&case, "l2-session-relative-coverage-", Some(&details))?;
-        return Err(format!("{details}; snapshot={snapshot:?}").into());
-    }
-    assert_session_relative_recovery(&case, &plaintext, &episode_nodes, &summary)
+    )?;
+    assert!(
+        summary.discovery.input_coverage_complete,
+        "omissions={:?}",
+        summary.omissions
+    );
+    assert_session_relative_recovery(&fixture.case, &fixture.plaintext, &fixture.episode_nodes)
 }
 
 #[test]
 fn deep_recovery_preserves_normal_exact_artifact_and_source_provenance() -> TestResult<()> {
-    let normal_fixture = build_session_relative_fixture()?;
-    let mut normal_case = normal_fixture.case;
-    let normal_summary = recover_case_with_job(
-        &mut normal_case,
+    let mut normal_fixture = build_session_relative_fixture()?;
+    recover_case_with_job(
+        &mut normal_fixture.case,
         RecoveryProfile::Normal,
         64 * 1024 * 1024,
         None,
@@ -1534,19 +1316,17 @@ fn deep_recovery_preserves_normal_exact_artifact_and_source_provenance() -> Test
         None,
     )?;
     assert_session_relative_recovery(
-        &normal_case,
+        &normal_fixture.case,
         &normal_fixture.plaintext,
         &normal_fixture.episode_nodes,
-        &normal_summary,
     )?;
     let (_, _, normal_output) =
-        select_session_relative_report(&normal_case, &normal_fixture.plaintext)
+        select_session_relative_report(&normal_fixture.case, &normal_fixture.plaintext)
             .ok_or("normal recovery omitted the exact artifact")?;
 
-    let deep_fixture = build_session_relative_fixture()?;
-    let mut deep_case = deep_fixture.case;
+    let mut deep_fixture = build_session_relative_fixture()?;
     let deep_summary = recover_case_with_job(
-        &mut deep_case,
+        &mut deep_fixture.case,
         RecoveryProfile::Deep,
         64 * 1024 * 1024,
         None,
@@ -1554,49 +1334,39 @@ fn deep_recovery_preserves_normal_exact_artifact_and_source_provenance() -> Test
         None,
     )?;
     assert_session_relative_recovery(
-        &deep_case,
+        &deep_fixture.case,
         &deep_fixture.plaintext,
         &deep_fixture.episode_nodes,
-        &deep_summary,
     )?;
-    let (_, _, deep_output) = select_session_relative_report(&deep_case, &deep_fixture.plaintext)
-        .ok_or("deep recovery omitted the exact artifact")?;
-    let normal_inputs = relational_output_sources(&normal_case, normal_output)?;
-    assert!(
-        !normal_inputs.is_empty(),
-        "normal output must link its source nodes"
-    );
+    let (_, _, deep_output) =
+        select_session_relative_report(&deep_fixture.case, &deep_fixture.plaintext)
+            .ok_or("deep recovery omitted the exact artifact")?;
+    let normal_inputs = relational_output_sources(&normal_fixture.case, normal_output)?;
+    assert_ne!(normal_inputs.len(), 0);
     assert_eq!(
-        relational_output_sources(&deep_case, deep_output)?,
-        normal_inputs,
-        "the deep result must retain the same exact source nodes"
+        relational_output_sources(&deep_fixture.case, deep_output)?,
+        normal_inputs
     );
-    let first_incremental_report = deep_case
+    let first_inc = deep_fixture
+        .case
         .nodes()
         .iter()
-        .filter(|node| node.kind == "recovery_relational_transform_report")
-        .find_map(|node| {
-            let blob = node.blob.as_deref().and_then(|id| deep_case.blob(id))?;
-            let report = serde_json::from_slice::<Value>(&blob.bytes).ok()?;
+        .filter(|n| n.kind == "recovery_relational_transform_report")
+        .find_map(|n| {
+            let report: Value =
+                serde_json::from_slice(&deep_fixture.case.blob(n.blob.as_deref()?)?.bytes).ok()?;
             (report.get("search_lane").and_then(Value::as_str) == Some("incremental"))
-                .then_some(node.id)
+                .then_some(n.id)
         });
-    if let Some(first_incremental_report) = first_incremental_report {
+    if let Some(inc) = first_inc {
         assert!(
-            first_incremental_report > deep_output,
+            inc > deep_output,
             "normal output must be published before incremental search begins"
         );
     } else {
-        assert!(
-            deep_summary.omissions.iter().any(|omission| matches!(
-                omission,
-                RecoveryOmission::RelationalTransformAnalysis {
-                    reason: Some(reason),
-                    ..
-                } if reason == "incremental_evidence_limit"
-            )),
-            "unsearched deep cohorts must report their evidence limit"
-        );
+        assert!(deep_summary.omissions.iter().any(|o| matches!(
+            o, RecoveryOmission::RelationalTransformAnalysis { reason: Some(r), .. } if r == "incremental_evidence_limit"
+        )));
     }
     Ok(())
 }
@@ -1637,142 +1407,50 @@ fn assert_session_relative_recovery(
     case: &Case,
     plaintext: &[u8],
     episode_nodes: &[u64],
-    summary: &super::RecoveryRunSummary,
 ) -> TestResult<()> {
-    let relational_reports = load_relational_reports(case);
-    let record_diagnostics = session_relative_record_diagnostics(case);
-    let report_failure_snapshot = if relational_reports.is_empty() {
-        let omissions = summary.omissions.iter().take(8).collect::<Vec<_>>();
-        let details = format!(
-            "input_coverage_complete={}\nomissions={omissions:#?}\nrecord_reports={record_diagnostics:#?}\n",
-            summary.discovery.input_coverage_complete
-        );
-        Some(save_case_snapshot(
-            case,
-            "l2-relational-synthetic-failure-",
-            Some(&details),
-        )?)
-    } else {
-        None
-    };
-    assert!(
-        !relational_reports.is_empty(),
-        "relational analysis was not scheduled; omissions={:?}; record_reports={record_diagnostics:#?}; snapshot={report_failure_snapshot:?}",
-        summary.omissions.iter().take(8).collect::<Vec<_>>(),
+    assert_ne!(
+        load_relational_reports(case).len(),
+        0,
+        "relational analysis was not scheduled"
     );
-
-    let Some((relational_report_node_id, relational_report, relational_output_node_id)) =
-        select_session_relative_report(case, plaintext)
-    else {
-        let output_count = case
-            .nodes()
+    let (report_node_id, report, output_node_id) = select_session_relative_report(case, plaintext)
+        .ok_or("no relational report is linked to the exact expected output")?;
+    let selected_receipts = selected_record_receipt_ids(case, report_node_id);
+    assert_ne!(
+        selected_receipts.len(),
+        0,
+        "selected report has no record receipts"
+    );
+    assert!(selected_receipts.iter().all(|id| *id > report_node_id));
+    assert_report_links_exact_output(case, report_node_id, output_node_id, &report, plaintext)?;
+    assert!(
+        case.nodes()
             .iter()
-            .filter(|node| node.kind == "relational_transform_output")
-            .count();
-        let details = format!(
-            "no relational report is linked to the exact expected output; reports={}, output_nodes={output_count}; diagnostics={:#?}",
-            relational_reports.len(),
-            session_relative_transform_diagnostics(case)
-        );
-        let snapshot =
-            save_case_snapshot(case, "l2-session-relative-unlinked-output-", Some(&details))?;
-        return Err(format!("{details}; snapshot={snapshot:?}").into());
-    };
-    assert_selected_report_precedes_its_receipts(
-        case,
-        relational_report_node_id,
-        &relational_report,
-    )?;
-    assert_report_links_exact_output(
-        case,
-        relational_report_node_id,
-        relational_output_node_id,
-        &relational_report,
-        plaintext,
-    )?;
-
-    let report_summary =
-        session_relative_report_summary(relational_report_node_id, &relational_report);
-    assert_session_relative_output(
-        case,
-        plaintext,
-        summary,
-        &report_summary,
-        &record_diagnostics,
-    )?;
-    assert_session_relative_report(&relational_report, episode_nodes, &report_summary)?;
-    assert_relational_schema_handoff(
-        case,
-        relational_report_node_id,
-        &relational_report,
-        plaintext,
-    )?;
-    assert_decoded_frames_feed_record_parser(case, &record_diagnostics);
-    Ok(())
-}
-
-fn assert_session_relative_output(
-    case: &Case,
-    plaintext: &[u8],
-    summary: &super::RecoveryRunSummary,
-    report_summary: &Value,
-    record_diagnostics: &[Value],
-) -> TestResult<()> {
-    let exact_output_recovered = case
-        .nodes()
-        .iter()
-        .filter(|node| node.kind == "relational_transform_output")
-        .filter_map(|node| node.blob.as_deref())
-        .filter_map(|blob_id| case.blob(blob_id))
-        .any(|blob| blob.bytes.as_slice() == plaintext);
-    let failure_snapshot = if exact_output_recovered {
-        None
-    } else {
-        let omissions = summary.omissions.iter().take(8).collect::<Vec<_>>();
-        let candidate_parents = session_relative_candidate_parents(case);
-        let failure_details = format!(
-            "input_coverage_complete={}\nomissions={omissions:#?}\nreport={report_summary:#?}\ntransform_reports={:#?}\nrecord_reports={record_diagnostics:#?}\ncandidate_parents={candidate_parents:#?}\n",
-            summary.discovery.input_coverage_complete,
-            session_relative_transform_diagnostics(case)
-        );
-        Some(save_case_snapshot(
-            case,
-            "l2-relational-synthetic-failure-",
-            Some(&failure_details),
-        )?)
-    };
-    assert!(
-        exact_output_recovered,
-        "the exact PNG should be assembled across the four independently seeded sessions; report={report_summary:#?}; snapshot={failure_snapshot:?}"
+            .filter(|n| n.kind == "relational_transform_output")
+            .filter_map(|n| case.blob(n.blob.as_deref()?))
+            .any(|b| b.bytes.as_slice() == plaintext)
     );
-    Ok(())
-}
 
-fn assert_session_relative_report(
-    report: &Value,
-    episode_nodes: &[u64],
-    report_summary: &Value,
-) -> TestResult<()> {
-    let heldout_sessions = report
+    let heldout = report
         .get("heldout_sessions")
         .and_then(Value::as_array)
-        .ok_or("relational report omitted its frozen held-out sessions")?;
+        .ok_or("heldout_sessions")?;
     assert!(
-        heldout_sessions
+        heldout
             .iter()
-            .any(|session| session.as_u64() == episode_nodes.get(2).copied()),
-        "the artifact prefix belongs to a held-out session"
+            .any(|s| s.as_u64() == episode_nodes.get(2).copied())
     );
     assert!(
         report
             .get("application_evidence_checks")
             .and_then(Value::as_array)
-            .is_some_and(|checks| checks
+            .is_some_and(|cs| cs
                 .iter()
-                .any(|check| { check.get("artifact_validated") == Some(&Value::Bool(true)) })),
-        "the selected cohort report should retain evidence for the exact cross-session artifact; report={report_summary:#?}"
+                .any(|c| c.get("artifact_validated") == Some(&Value::Bool(true))))
     );
-    assert_deferred_fallback_work_is_visible(report)?;
+    assert_deferred_fallback_work_is_visible(&report)?;
+    assert_relational_schema_handoff(case, report_node_id, &report, plaintext)?;
+    assert_decoded_frames_feed_record_parser(case);
     Ok(())
 }
 
@@ -2063,29 +1741,21 @@ fn receipt_has_exact_artifact(receipt: &Value, expected_sha256: &str, length: us
         })
 }
 
-fn assert_decoded_frames_feed_record_parser(case: &Case, record_diagnostics: &[Value]) {
-    let decoded_frames = case
+fn assert_decoded_frames_feed_record_parser(case: &Case) {
+    let decoded_frames: std::collections::BTreeSet<u64> = case
         .nodes()
         .iter()
-        .filter(|node| node.kind == "relational_decoded_frame")
-        .map(|node| node.id)
-        .collect::<std::collections::BTreeSet<_>>();
-    assert!(
-        !decoded_frames.is_empty(),
-        "supported relational rules should preserve decoded payloads inside their original frames; relational={:#?}",
-        session_relative_transform_diagnostics(case)
-    );
-    assert!(
-        case.nodes().iter().any(|node| {
-            matches!(node.kind.as_str(), "record_candidate" | "record_object")
-                && case
-                    .edges()
-                    .iter()
-                    .any(|edge| edge.to == node.id && decoded_frames.contains(&edge.from))
-        }),
-        "decoded frames should feed the strict record parser and assembly path; record_reports={record_diagnostics:#?}; candidate_parents={:#?}",
-        session_relative_candidate_parents(case)
-    );
+        .filter(|n| n.kind == "relational_decoded_frame")
+        .map(|n| n.id)
+        .collect();
+    assert_ne!(decoded_frames.len(), 0);
+    assert!(case.nodes().iter().any(|n| {
+        matches!(n.kind.as_str(), "record_candidate" | "record_object")
+            && case
+                .edges()
+                .iter()
+                .any(|e| e.to == n.id && decoded_frames.contains(&e.from))
+    }));
 }
 
 pub(super) fn build_session_relative_fixture() -> TestResult<SessionRelativeFixture> {
@@ -2225,134 +1895,31 @@ fn session_relative_session_wire(
     Ok(wire)
 }
 
-fn session_relative_record_diagnostics(case: &Case) -> Vec<Value> {
-    case.nodes()
-        .iter()
-        .filter(|node| node.kind == "recovery_record_discovery_report")
-        .filter_map(|node| node.blob.as_deref())
-        .filter_map(|blob_id| case.blob(blob_id))
-        .filter_map(|blob| serde_json::from_slice::<Value>(&blob.bytes).ok())
-        .take(8)
-        .map(|report| {
-            let surviving = report
-                .pointer("/schema_discovery/surviving")
-                .and_then(Value::as_array)
-                .map(|items| {
-                    items
-                        .iter()
-                        .take(1)
-                        .map(|item| {
-                            json!({
-                                "data_offset":item.pointer("/schema/data_offset"),
-                                "identifier":item.pointer("/schema/identifier"),
-                                "sequence":item.pointer("/schema/sequence"),
-                                "length":item.pointer("/schema/length"),
-                            })
-                        })
-                        .collect::<Vec<_>>()
-                });
-            json!({
-                "result":report.get("result"),
-                "no_candidate_reason":report.get("no_candidate_reason"),
-                "partition":report.get("partition"),
-                "application":report.get("application"),
-                "surviving":surviving,
-            })
-        })
-        .collect()
-}
-
-fn session_relative_candidate_parents(case: &Case) -> Vec<Value> {
-    case.nodes()
-        .iter()
-        .filter(|node| matches!(node.kind.as_str(), "record_candidate" | "record_object"))
-        .filter_map(|node| {
-            let parents = case
-                .edges()
-                .iter()
-                .filter(|edge| edge.to == node.id)
-                .filter_map(|edge| {
-                    case.node(edge.from)
-                        .map(|parent| (parent.id, parent.kind.as_str()))
-                })
-                .collect::<Vec<_>>();
-            let decoded_parent_count = parents
-                .iter()
-                .filter(|(_, kind)| *kind == "relational_decoded_frame")
-                .count();
-            (decoded_parent_count > 0).then(|| {
-                json!({
-                    "node":node.id,
-                    "parents":parents.iter().take(4).collect::<Vec<_>>(),
-                    "decoded_parent_count":decoded_parent_count,
-                    "has_relational_hypothesis":node.details.get("relational_hypothesis").is_some(),
-                })
-            })
-        })
-        .take(8)
-        .collect()
-}
-
 fn select_session_relative_report(
     case: &Case,
     expected_output: &[u8],
 ) -> Option<(u64, Value, u64)> {
     case.nodes()
         .iter()
-        .filter(|node| node.kind == "recovery_relational_transform_report")
+        .filter(|n| n.kind == "recovery_relational_transform_report")
         .find_map(|node| {
-            let report = node
-                .blob
-                .as_deref()
-                .and_then(|blob_id| case.blob(blob_id))
-                .and_then(|blob| serde_json::from_slice::<Value>(&blob.bytes).ok())?;
-            let exact_output = case.edges().iter().find_map(|edge| {
+            let report: Value =
+                serde_json::from_slice(&case.blob(node.blob.as_deref()?)?.bytes).ok()?;
+            let out_id = case.edges().iter().find_map(|edge| {
                 if edge.from != node.id || edge.relation != "supports_relational_output" {
                     return None;
                 }
-                let output = case.node(edge.to)?;
-                if output.kind != "relational_transform_output"
-                    || output.details.get("report_node_id").and_then(Value::as_u64) != Some(node.id)
+                let out = case.node(edge.to)?;
+                if out.kind != "relational_transform_output"
+                    || out.details.get("report_node_id").and_then(Value::as_u64) != Some(node.id)
                 {
                     return None;
                 }
-                output
-                    .blob
-                    .as_deref()
-                    .and_then(|blob_id| case.blob(blob_id))
-                    .is_some_and(|blob| blob.bytes.as_slice() == expected_output)
-                    .then_some(output.id)
-            });
-            exact_output.map(|output_id| (node.id, report, output_id))
+                (case.blob(out.blob.as_deref()?)?.bytes.as_slice() == expected_output)
+                    .then_some(out.id)
+            })?;
+            Some((node.id, report, out_id))
         })
-}
-
-fn assert_selected_report_precedes_its_receipts(
-    case: &Case,
-    report_node_id: u64,
-    report: &Value,
-) -> TestResult<()> {
-    let selected_receipts = selected_record_receipt_ids(case, report_node_id);
-    if selected_receipts.is_empty() {
-        let summary = session_relative_report_summary(report_node_id, report);
-        let details = format!(
-            "selected report has no record receipts\nreport={summary:#?}\nrecord_diagnostics={:#?}",
-            session_relative_record_diagnostics(case)
-        );
-        let snapshot = save_case_snapshot(
-            case,
-            "l2-session-relative-missing-selected-receipts-",
-            Some(&details),
-        )?;
-        return Err(format!("{details}; snapshot={snapshot:?}").into());
-    }
-    assert!(
-        selected_receipts
-            .iter()
-            .all(|receipt_id| *receipt_id > report_node_id),
-        "the accepted relational report must precede its own selected assembly receipts: report={report_node_id}; receipts={selected_receipts:?}"
-    );
-    Ok(())
 }
 
 fn assert_report_links_exact_output(
@@ -2433,111 +2000,6 @@ fn assert_report_links_exact_output(
     Ok(())
 }
 
-fn session_relative_transform_diagnostics(case: &Case) -> Vec<Value> {
-    load_relational_reports(case)
-        .into_iter()
-        .take(4)
-        .map(|report| {
-            json!({
-                "sessions_available":report.get("sessions_available"),
-                "candidate_count_examined":report.get("candidate_count_examined"),
-                "candidate_count_omitted":report.get("candidate_count_omitted"),
-                "candidate_limit_remaining":report.get("candidate_limit_remaining"),
-                "locator_candidates_examined":report.get("locator_candidates_examined"),
-                "rules":report.get("retained_rules").and_then(Value::as_array).map(|rules| {
-                    rules.iter().take(8).map(|rule| json!({
-                        "status":rule.get("status"),
-                        "seed_locator":rule.pointer("/rule/seed_locator"),
-                        "payload_locator":rule.pointer("/rule/payload_locator"),
-                        "operation":rule.pointer("/rule/operation/family"),
-                    })).collect::<Vec<_>>()
-                }),
-                "aggregate_parser_checks":report.get("aggregate_parser_checks").and_then(Value::as_array).map(|checks| {
-                    checks.iter().take(5).map(|check| json!({
-                        "candidate_index":check.get("candidate_index"),
-                        "status":check.get("status"),
-                        "parser_format":check.get("parser_format"),
-                    })).collect::<Vec<_>>()
-                }),
-            })
-        })
-        .collect()
-}
-
-fn session_relative_report_summary(node_id: u64, report: &Value) -> Value {
-    let output_application = report.get("output_application").map(|application| {
-        json!({
-            "applied_rules":application.get("applied_rules"),
-            "supported_rules":application.get("supported_rules"),
-            "terminal_sequence":application.get("terminal_sequence"),
-            "uniqueness_established":application.get("uniqueness_established"),
-        })
-    });
-    let candidate_preview = report
-        .get("retained_rules")
-        .and_then(Value::as_array)
-        .map(|rules| {
-            rules
-                .iter()
-                .take(4)
-                .map(|rule| {
-                    json!({
-                        "status":rule.get("status"),
-                        "seed_locator":rule.pointer("/rule/seed_locator"),
-                        "payload_locator":rule.pointer("/rule/payload_locator"),
-                        "operation":rule.pointer("/rule/operation/family"),
-                        "parser_format":rule.pointer("/rule/parser_format"),
-                    })
-                })
-                .collect::<Vec<_>>()
-        });
-    let application_checks = report
-        .get("application_evidence_checks")
-        .and_then(Value::as_array)
-        .map(|checks| {
-            checks
-                .iter()
-                .take(8)
-                .map(|check| {
-                    json!({
-                        "candidate_index":check.get("candidate_index"),
-                        "status":check.get("status"),
-                        "artifact_validated":check.get("artifact_validated"),
-                        "structurally_supported":check.get("structurally_supported"),
-                    })
-                })
-                .collect::<Vec<_>>()
-        });
-    let parser_checks = report
-        .get("aggregate_parser_checks")
-        .and_then(Value::as_array)
-        .map(|checks| {
-            checks
-                .iter()
-                .take(5)
-                .map(|check| {
-                    json!({
-                        "candidate_index":check.get("candidate_index"),
-                        "status":check.get("status"),
-                        "parser_format":check.get("parser_format"),
-                        "length":check.get("length"),
-                    })
-                })
-                .collect::<Vec<_>>()
-        });
-
-    json!({
-        "node":node_id,
-        "input_sample_count":report.get("input_sample_node_ids").and_then(Value::as_array).map_or(0, Vec::len),
-        "candidate_count_examined":report.get("candidate_count_examined"),
-        "candidate_count_omitted":report.get("candidate_count_omitted"),
-        "output_application":output_application,
-        "candidate_preview":candidate_preview,
-        "application_evidence_checks":application_checks,
-        "aggregate_parser_checks":parser_checks,
-    })
-}
-
 #[test]
 fn default_recovery_decodes_raw_directional_runs_before_record_discovery() -> TestResult<()> {
     let RawDirectionalFixture {
@@ -2553,67 +2015,11 @@ fn default_recovery_decodes_raw_directional_runs_before_record_discovery() -> Te
         None,
         None,
     )?;
-    let relational_reports = load_relational_reports(&case);
     assert!(summary.discovery.input_coverage_complete);
-    assert!(
-        reports_omit_observed_markers(&relational_reports),
-        "relational reports should describe locator shapes without storing observed marker bytes"
-    );
-    if let Err(error) = record_handoff::assert_exact_raw_handoff(&case, &plaintext, &run_nodes) {
-        let details = raw_gate_failure_summary(&relational_reports);
-        let snapshot = save_case_snapshot(&case, "l2-raw-handoff-failure-", Some(&details))?;
-        return Err(format!("{error}; {details}; snapshot={snapshot:?}").into());
-    }
-    Ok(())
-}
-
-fn raw_gate_failure_summary(reports: &[Value]) -> String {
-    let reports = reports
-        .iter()
-        .take(4)
-        .map(|report| {
-            let checks = report
-                .get("application_evidence_checks")
-                .and_then(Value::as_array)
-                .into_iter()
-                .flatten()
-                .take(12)
-                .map(|check| {
-                    let alternatives = check
-                        .pointer("/details/schema_alternatives")
-                        .and_then(Value::as_array)
-                        .into_iter()
-                        .flatten()
-                        .take(8)
-                        .map(|alternative| {
-                            json!({
-                                "label":alternative.get("label"),
-                                "status":alternative.get("status"),
-                                "schemas_checked":alternative.get("schemas_checked"),
-                                "schemas_structurally_supported":alternative.get("schemas_structurally_supported"),
-                                "underdetermined_schemas":alternative.get("underdetermined_schemas"),
-                                "variable_length_schemas":alternative.get("variable_length_schemas"),
-                                "coherent_sequence_schemas":alternative.get("coherent_sequence_schemas"),
-                                "sequence_conflict_schemas":alternative.get("sequence_conflict_schemas"),
-                            })
-                        })
-                        .collect::<Vec<_>>();
-                    json!({
-                        "candidate_index":check.get("candidate_index"),
-                        "status":check.get("status"),
-                        "reason":check.get("reason"),
-                        "details_reason":check.pointer("/details/reason"),
-                        "schema_alternatives":alternatives,
-                    })
-                })
-                .collect::<Vec<_>>();
-            json!({
-                "retained_rule_count":report.get("retained_rules").and_then(Value::as_array).map(Vec::len),
-                "application_checks":checks,
-            })
-        })
-        .collect::<Vec<_>>();
-    serde_json::to_string_pretty(&reports).unwrap_or_else(|_| "report summary unavailable".into())
+    assert!(reports_omit_observed_markers(&load_relational_reports(
+        &case
+    )));
+    record_handoff::assert_exact_raw_handoff(&case, &plaintext, &run_nodes)
 }
 
 fn build_raw_directional_fixture() -> TestResult<RawDirectionalFixture> {
@@ -2731,20 +2137,6 @@ fn reports_omit_observed_markers(reports: &[Value]) -> bool {
     })
 }
 
-fn save_case_snapshot(
-    case: &Case,
-    prefix: &str,
-    details: Option<&str>,
-) -> TestResult<std::path::PathBuf> {
-    let snapshot_root = tempfile::Builder::new().prefix(prefix).tempdir()?.keep();
-    let mut snapshot = std::fs::File::create(snapshot_root.join("case.json"))?;
-    case.write_json(&mut snapshot)?;
-    if let Some(details) = details {
-        std::fs::write(snapshot_root.join("summary.txt"), details)?;
-    }
-    Ok(snapshot_root)
-}
-
 #[test]
 fn clear_record_headers_do_not_admit_randomly_decoded_payloads() -> TestResult<()> {
     let mut case = Case::new();
@@ -2759,8 +2151,21 @@ fn clear_record_headers_do_not_admit_randomly_decoded_payloads() -> TestResult<(
         None,
     )?;
     let reports = load_relational_reports(&case);
-    assert_clear_header_report_is_pending(&reports);
-    assert_clear_header_produced_no_outputs(&case, &reports)
+    assert!(reports.iter().any(|r| {
+        r.get("application_evidence_checks")
+            .and_then(Value::as_array)
+            .is_some_and(|cs| {
+                cs.iter().any(|c| {
+                    c.get("status").and_then(Value::as_str) == Some("pending")
+                        && c.pointer("/details/schema_only_constraints") == Some(&Value::Bool(true))
+                })
+            })
+    }));
+    assert!(!case.nodes().iter().any(|n| matches!(
+        n.kind.as_str(),
+        "relational_decoded_frame" | "relational_transform_output"
+    )));
+    Ok(())
 }
 
 fn add_clear_header_random_sessions(case: &mut Case, source: &str) -> TestResult<()> {
@@ -2809,71 +2214,6 @@ fn add_clear_header_random_sessions(case: &mut Case, source: &str) -> TestResult
         )?;
         add_tcp_run_in_context(case, source, context.direction_node, packet, &wire)?;
     }
-    Ok(())
-}
-
-fn assert_clear_header_report_is_pending(reports: &[Value]) {
-    assert!(
-        reports.iter().any(|report| {
-            report
-                .get("application_evidence_checks")
-                .and_then(Value::as_array)
-                .is_some_and(|checks| {
-                    checks.iter().any(|check| {
-                        check.get("status").and_then(Value::as_str) == Some("pending")
-                            && check.pointer("/details/schema_only_constraints")
-                                == Some(&Value::Bool(true))
-                    })
-                })
-        }),
-        "clear record headers should report schema support as unresolved without output"
-    );
-}
-
-fn assert_clear_header_produced_no_outputs(case: &Case, reports: &[Value]) -> TestResult<()> {
-    let unexpected_outputs = case
-        .nodes()
-        .iter()
-        .filter(|node| {
-            matches!(
-                node.kind.as_str(),
-                "relational_decoded_frame" | "relational_transform_output"
-            )
-        })
-        .take(12)
-        .map(|node| (node.id, node.kind.as_str(), &node.details))
-        .collect::<Vec<_>>();
-    if unexpected_outputs.is_empty() {
-        return Ok(());
-    }
-    let unexpected_candidates = unexpected_outputs
-        .iter()
-        .filter_map(|(_, _, details)| {
-            details
-                .get("relational_candidate_index")
-                .and_then(Value::as_u64)
-        })
-        .collect::<Vec<_>>();
-    let matching_gate_checks = reports
-        .iter()
-        .filter_map(|report| report.get("application_evidence_checks"))
-        .filter_map(Value::as_array)
-        .flatten()
-        .filter(|check| {
-            check
-                .get("candidate_index")
-                .and_then(Value::as_u64)
-                .is_some_and(|candidate| unexpected_candidates.contains(&candidate))
-        })
-        .take(12)
-        .cloned()
-        .collect::<Vec<_>>();
-    let details = serde_json::to_string_pretty(&matching_gate_checks)?;
-    let failure_snapshot = save_case_snapshot(case, "l2-clear-header-gate-", Some(&details))?;
-    assert!(
-        unexpected_outputs.is_empty(),
-        "valid unchanged headers must not materialize random transformed payloads: outputs={unexpected_outputs:#?}; gate_checks={matching_gate_checks:#?}; snapshot={failure_snapshot:?}"
-    );
     Ok(())
 }
 
@@ -3002,37 +2342,29 @@ fn assert_compact_report_details_omitted(
 }
 
 #[test]
-fn report_node_quota_exhaustion_rolls_back_and_keeps_discovery_results_typed() -> TestResult<()> {
-    let mut fixture = build_primary_fixture()?;
-    fill_case_nodes_to_quota(&mut fixture.case)?;
-    let before = fixture.case.try_clone()?;
-    let policy = normal_policy(&fixture.case)?;
-    let outcome = run_record_discovery_only(&mut fixture.case, &recovery_plan(), &policy)?;
-
-    assert_record_report_quota_rollback(
-        &fixture.case,
-        &before,
-        &outcome,
-        &fixture.frame_nodes,
-        l2_workbench::recovery::RecoveryResource::EvidenceNodes,
-    )
-}
-
-#[test]
-fn report_edge_quota_exhaustion_rolls_back_node_and_provenance_edges() -> TestResult<()> {
-    let mut fixture = build_primary_fixture()?;
-    fill_case_edges_to_quota(&mut fixture.case)?;
-    let before = fixture.case.try_clone()?;
-    let policy = normal_policy(&fixture.case)?;
-    let outcome = run_record_discovery_only(&mut fixture.case, &recovery_plan(), &policy)?;
-
-    assert_record_report_quota_rollback(
-        &fixture.case,
-        &before,
-        &outcome,
-        &fixture.frame_nodes,
-        l2_workbench::recovery::RecoveryResource::EvidenceEdges,
-    )
+fn report_node_and_edge_quota_exhaustion_roll_back_atomically() -> TestResult<()> {
+    for (fill_nodes, resource) in [
+        (true, RecoveryResource::EvidenceNodes),
+        (false, RecoveryResource::EvidenceEdges),
+    ] {
+        let mut fixture = build_primary_fixture()?;
+        if fill_nodes {
+            fill_case_nodes_to_quota(&mut fixture.case)?;
+        } else {
+            fill_case_edges_to_quota(&mut fixture.case)?;
+        }
+        let before = fixture.case.try_clone()?;
+        let policy = normal_policy(&fixture.case)?;
+        let outcome = run_record_discovery_only(&mut fixture.case, &recovery_plan(), &policy)?;
+        assert_record_report_quota_rollback(
+            &fixture.case,
+            &before,
+            &outcome,
+            &fixture.frame_nodes,
+            resource,
+        )?;
+    }
+    Ok(())
 }
 
 #[test]
@@ -3555,370 +2887,277 @@ fn assert_primary_omissions(
 }
 
 #[test]
-fn record_discovery_omits_frames_from_incomplete_materialization_receipts() -> TestResult<()> {
+fn record_discovery_incomplete_framing_and_competing_contexts() -> TestResult<()> {
+    let f14 = FramingKind::FixedSize { bytes: 14 };
+    let sample_msgs = [
+        record(b"\x19\x82\xd1", 4, b"alpha"),
+        record(b"\x70\x03\xa4", 8, b"bravo"),
+    ];
+
+    // Omits frames from incomplete materialization receipts
     let mut case = Case::new();
-    let source = capture(&mut case, "incomplete-framing")?;
-    let mut stream = record(b"\x19\x82\xd1", 4, b"alpha");
-    stream.extend(record(b"\x70\x03\xa4", 8, b"bravo"));
+    let src = capture(&mut case, "incomplete-framing")?;
+    let mut stream = sample_msgs.concat();
     stream.push(0xff);
-    let framing = FramingKind::FixedSize { bytes: 14 };
-    let incomplete_session = add_materialized_session(
+    let sess = add_materialized_session(&mut case, &src, "scope-inc", 10, 0, &[stream], &f14)?;
+    assert_eq!(sess.frame_nodes.len(), 2);
+    let pol = normal_policy(&case)?;
+    let out = execute(&mut case, &recovery_plan(), &pol)?;
+    assert!(
+        !out.candidates
+            .iter()
+            .any(|c| c.task() == &RecoveryTask::RecordDiscovery)
+    );
+    assert!(!case.nodes().iter().any(|n| n.kind == REPORT_KIND));
+    assert!(out.omissions.iter().any(|o| matches!(
+        o, RecoveryOmission::RecordDiscoveryInputs { source_id: Some(s), omitted_frames: 2, reason_counts, .. }
+            if s == &src && reason_counts.get("incomplete_framing") == Some(&2)
+    )));
+
+    // Independent contexts & framing rules keep competing reports separate
+    let mut case = Case::new();
+    let (s1, s2) = (capture(&mut case, "ctx1")?, capture(&mut case, "ctx2")?);
+    let b = record(b"\x19\x82\xd1", 4, b"alpha");
+    let m1 = add_materialized_session(
         &mut case,
-        &source,
-        "scope-incomplete",
+        &s1,
+        "scope-a",
         10,
         0,
-        &[stream],
-        &framing,
+        std::slice::from_ref(&b),
+        &f14,
     )?;
-    assert_eq!(
-        incomplete_session.frame_nodes.len(),
-        2,
-        "two complete prefixes precede the tail"
-    );
-
-    let policy = normal_policy(&case)?;
-    let outcome = execute(&mut case, &recovery_plan(), &policy)?;
-
+    let m2 = add_materialized_session(
+        &mut case,
+        &s2,
+        "scope-b",
+        10,
+        1,
+        std::slice::from_ref(&b),
+        &FramingKind::FixedSize { bytes: 7 },
+    )?;
+    let pol = normal_policy(&case)?;
+    let out = execute(&mut case, &recovery_plan(), &pol)?;
+    let cands: Vec<_> = out
+        .candidates
+        .iter()
+        .filter(|c| c.task() == &RecoveryTask::RecordDiscovery)
+        .collect();
+    assert_eq!(cands.len(), 2);
     assert!(
-        !outcome
-            .candidates
+        cands
             .iter()
-            .any(|candidate| candidate.task() == &RecoveryTask::RecordDiscovery)
+            .any(|c| candidate_frame_ids(c) == m1.frame_nodes)
     );
-    assert!(!case.nodes().iter().any(|node| node.kind == REPORT_KIND));
-    assert!(outcome.omissions.iter().any(|omission| matches!(
-        omission,
-        super::RecoveryOmission::RecordDiscoveryInputs {
-            source_id: Some(omission_source),
-            omitted_frames: 2,
-            reason_counts,
-            ..
-        } if omission_source == &source
-            && reason_counts.get("incomplete_framing") == Some(&2)
-    )));
+    assert!(
+        cands
+            .iter()
+            .any(|c| candidate_frame_ids(c) == m2.frame_nodes)
+    );
     Ok(())
 }
 
 #[test]
-fn combined_selection_basis_retains_its_exact_report_receipt_path() -> TestResult<()> {
-    let mut case = Case::new();
-    let source = capture(&mut case, "combined-framing-selection")?;
-    let framing = FramingKind::FixedSize { bytes: 14 };
-    let selection_report = add_framing_discovery_report(&mut case, &framing)?;
-    let messages = [
+fn record_discovery_combined_selection_basis_retains_report_receipt_path() -> TestResult<()> {
+    let f14 = FramingKind::FixedSize { bytes: 14 };
+    let sample_msgs = [
         record(b"\x19\x82\xd1", 4, b"alpha"),
         record(b"\x70\x03\xa4", 8, b"bravo"),
     ];
-    let session = add_materialized_session_with_options(
+
+    let mut case = Case::new();
+    let src = capture(&mut case, "combined-basis")?;
+    let sel_rep = add_framing_discovery_report(&mut case, &f14)?;
+    let sess = add_materialized_session_with_options(
         &mut case,
-        &source,
-        "scope-combined",
+        &src,
+        "scope-c",
         10,
         0,
-        &messages,
+        &sample_msgs,
         MaterializationOptions {
-            framing: &framing,
+            framing: &f14,
             selection_basis: FramingSelectionBasis::CallerAndDiscovered {
-                report_node: selection_report,
+                report_node: sel_rep,
             },
         },
     )?;
-    let policy = normal_policy(&case)?;
-    let outcome = execute(&mut case, &recovery_plan(), &policy)?;
-    let candidate = record_candidate(&outcome, &session.frame_nodes)?;
-    let report = decode_report(&case, report_node(candidate)?)?;
-    let report_node_id = report_node(candidate)?;
-    let input_refs = report
-        .pointer("/input_frame_refs")
-        .and_then(Value::as_array)
-        .ok_or("record report input references are missing")?;
-    let expected_basis = json!({
-        "kind":"caller_and_discovered",
-        "report_node":selection_report,
-    });
-    assert_report_frame_references(&case, &report, report_node_id, &session.frame_nodes)?;
-    assert!(input_refs.iter().all(|reference| {
-        let frame_id = reference
-            .as_array()
-            .and_then(|fields| fields.first())
-            .and_then(Value::as_u64);
-        frame_id.is_some_and(|frame_id| {
-            case.edges().iter().any(|edge| {
-                edge.to == frame_id
-                    && edge.relation == "materialized"
-                    && case.node(edge.from).is_some_and(|receipt| {
-                        receipt.details.get("selection_basis") == Some(&expected_basis)
+    let pol = normal_policy(&case)?;
+    let out = execute(&mut case, &recovery_plan(), &pol)?;
+    let rnode = report_node(record_candidate(&out, &sess.frame_nodes)?)?;
+    let rep = decode_report(&case, rnode)?;
+    assert_report_frame_references(&case, &rep, rnode, &sess.frame_nodes)?;
+    let exp_basis = json!({"kind":"caller_and_discovered","report_node":sel_rep});
+    assert!(
+        rep.pointer("/input_frame_refs")
+            .and_then(Value::as_array)
+            .ok_or("refs")?
+            .iter()
+            .all(|r| {
+                r.as_array()
+                    .and_then(|a| a.first())
+                    .and_then(Value::as_u64)
+                    .is_some_and(|fid| {
+                        case.edges().iter().any(|e| {
+                            e.to == fid
+                                && e.relation == "materialized"
+                                && case.node(e.from).is_some_and(|rc| {
+                                    rc.details.get("selection_basis") == Some(&exp_basis)
+                                })
+                        })
                     })
             })
-        })
-    }));
-    for receipt_node in session.receipt_nodes {
-        let mut selection_edges = case.edges().iter().filter(|edge| {
-            edge.to == receipt_node && edge.relation == "framing_rule_selected_from"
-        });
-        let selection_edge = selection_edges
-            .next()
-            .ok_or("combined selection edge is missing")?;
-        assert_eq!(selection_edge.from, selection_report);
-        assert_eq!(selection_edge.status, EvidenceStatus::Observed);
-        assert!(selection_edges.next().is_none());
+    );
+    for r in sess.receipt_nodes {
+        let edges: Vec<_> = case
+            .edges()
+            .iter()
+            .filter(|e| e.to == r && e.relation == "framing_rule_selected_from")
+            .collect();
+        let [edge] = edges.as_slice() else {
+            return Err(format!(
+                "expected 1 framing_rule_selected_from edge, found {}",
+                edges.len()
+            )
+            .into());
+        };
+        assert_eq!(
+            (edge.from, edge.status),
+            (sel_rep, EvidenceStatus::Observed)
+        );
     }
     Ok(())
 }
 
 #[test]
-fn independent_contexts_and_framing_rules_keep_competing_reports_separate() -> TestResult<()> {
-    let mut case = Case::new();
-    let first_source = capture(&mut case, "first-context")?;
-    let second_source = capture(&mut case, "second-context")?;
-    let bytes = record(b"\x19\x82\xd1", 4, b"alpha");
-    let first_rule = FramingKind::FixedSize { bytes: 14 };
-    let second_rule = FramingKind::FixedSize { bytes: 7 };
-    let first_session = add_materialized_session(
-        &mut case,
-        &first_source,
-        "scope-a",
-        10,
-        0,
-        std::slice::from_ref(&bytes),
-        &first_rule,
-    )?;
-    let second_session = add_materialized_session(
-        &mut case,
-        &second_source,
-        "scope-b",
-        10,
-        1,
-        std::slice::from_ref(&bytes),
-        &second_rule,
-    )?;
-
-    let policy = normal_policy(&case)?;
-    let outcome = execute(&mut case, &recovery_plan(), &policy)?;
-    let candidates = outcome
-        .candidates
-        .iter()
-        .filter(|candidate| candidate.task() == &RecoveryTask::RecordDiscovery)
-        .collect::<Vec<_>>();
-    assert_eq!(candidates.len(), 2);
-    assert!(candidates.iter().any(|candidate| {
-        candidate
-            .inputs()
-            .iter()
-            .flat_map(l2_workbench::recovery::RecoveryInput::origin_node_ids)
-            .copied()
-            .collect::<Vec<_>>()
-            == first_session.frame_nodes
-    }));
-    assert!(candidates.iter().any(|candidate| {
-        candidate
-            .inputs()
-            .iter()
-            .flat_map(l2_workbench::recovery::RecoveryInput::origin_node_ids)
-            .copied()
-            .collect::<Vec<_>>()
-            == second_session.frame_nodes
-    }));
-    Ok(())
-}
-
-#[test]
-fn no_candidates_and_budget_partial_have_distinct_report_statuses() -> TestResult<()> {
-    let mut no_candidate_case = Case::new();
-    let source = capture(&mut no_candidate_case, "no-record-schema")?;
-    let no_candidate_framing = FramingKind::FixedSize { bytes: 1 };
-    let noise_messages = [vec![0x80], vec![0x81]];
-    let no_candidate_session = add_materialized_session(
-        &mut no_candidate_case,
-        &source,
-        "scope-a",
-        10,
-        0,
-        &noise_messages,
-        &no_candidate_framing,
-    )?;
-    let policy = normal_policy(&no_candidate_case)?;
-    let no_candidate_outcome = execute(&mut no_candidate_case, &recovery_plan(), &policy)?;
-    let no_candidate = record_candidate(&no_candidate_outcome, &no_candidate_session.frame_nodes)?;
-    let RecoveryCandidateState::Finished {
-        result: RecoveryResult::Hypothesis { node_id },
-        ..
-    } = no_candidate.state()
-    else {
-        return Err("no-candidate discovery did not retain its report".into());
-    };
-    assert_eq!(
-        decode_report(&no_candidate_case, *node_id)?.get("result"),
-        Some(&json!("no_candidates"))
-    );
-    assert_eq!(
-        decode_report(&no_candidate_case, *node_id)?.get("search_exhaustive_within_plan"),
-        Some(&json!(true))
-    );
-    let empty_report = decode_report(&no_candidate_case, *node_id)?;
-    assert_eq!(
-        empty_report.pointer("/application/eligible_frame_count"),
-        Some(&json!(2))
-    );
-    assert_eq!(
-        empty_report.pointer("/application/not_applied_by_this_report_no_schema_frame_count"),
-        Some(&json!(2))
-    );
-
-    let mut partial_case = Case::new();
-    let framing = FramingKind::FixedSize { bytes: 14 };
-    let source = capture(&mut partial_case, "partial-schema-search")?;
-    let first = record(b"\x19\x82\xd1", 4, b"alpha");
-    let second = record(b"\x70\x03\xa4", 8, b"bravo");
-    let partial_session = add_materialized_session(
-        &mut partial_case,
-        &source,
-        "scope-a",
-        10,
-        0,
-        &[first, second],
-        &framing,
-    )?;
-    let mut partial_policy = normal_policy(&partial_case)?;
-    partial_policy.record_schema_proposal_limits.max_pair_checks = 1;
-    let partial_outcome = execute(&mut partial_case, &recovery_plan(), &partial_policy)?;
-    let partial_candidate = record_candidate(&partial_outcome, &partial_session.frame_nodes)?;
-    let RecoveryCandidateState::Finished {
-        result: RecoveryResult::Hypothesis { node_id },
-        ..
-    } = partial_candidate.state()
-    else {
-        return Err("partial discovery did not retain its report".into());
-    };
-    let report = decode_report(&partial_case, *node_id)?;
-    assert_eq!(report.get("result"), Some(&json!("hypotheses_found")));
-    assert_eq!(
-        report.get("search_exhaustive_within_plan"),
-        Some(&json!(false))
-    );
-    assert_eq!(
-        report.pointer("/schema_proposal/search_exhaustive_within_plan"),
-        Some(&json!(false))
-    );
-    assert!(partial_outcome.omissions.iter().any(|omission| matches!(
-        omission,
-        super::RecoveryOmission::RecordDiscoveryAnalysis { .. }
-    )));
-    Ok(())
-}
-
-#[test]
-fn record_discovery_work_and_output_exhaustion_finish_without_reports() -> TestResult<()> {
-    let mut work_case = Case::new();
-    let source = capture(&mut work_case, "record-work-ceiling")?;
-    let framing = FramingKind::FixedSize { bytes: 14 };
-    let messages = [
+fn record_discovery_no_candidates_and_budget_partial_statuses() -> TestResult<()> {
+    let f14 = FramingKind::FixedSize { bytes: 14 };
+    let msgs = [
         record(b"\x19\x82\xd1", 4, b"alpha"),
         record(b"\x70\x03\xa4", 8, b"bravo"),
     ];
-    let work_session = add_materialized_session(
-        &mut work_case,
-        &source,
+
+    // No candidates vs budget-partial report statuses
+    let mut nc_case = Case::new();
+    let src = capture(&mut nc_case, "no-schema")?;
+    let nc_sess = add_materialized_session(
+        &mut nc_case,
+        &src,
         "scope-a",
         10,
         0,
-        &messages,
-        &framing,
+        &[vec![0x80], vec![0x81]],
+        &FramingKind::FixedSize { bytes: 1 },
     )?;
-    let mut work_policy = normal_policy(&work_case)?;
-    let work_plan = super::record_discovery::apply_input_limits(
-        super::record_discovery::collect_input_plan(&work_case)?,
-        work_policy.record_schema_proposal_limits,
+    let nc_pol = normal_policy(&nc_case)?;
+    let nc_out = execute(&mut nc_case, &recovery_plan(), &nc_pol)?;
+    let nc_rep = decode_report(
+        &nc_case,
+        report_node(record_candidate(&nc_out, &nc_sess.frame_nodes)?)?,
     )?;
-    let work_bound = super::record_discovery::case_work_bound(
-        &work_plan,
-        work_policy.record_schema_proposal_limits,
-    )?;
-    work_policy.record_phase_work_limit = work_bound
-        .checked_sub(1)
-        .ok_or("record discovery work bound is empty")?;
-    let work_outcome = execute(&mut work_case, &recovery_plan(), &work_policy)?;
-    let work_candidate = record_candidate(&work_outcome, &work_session.frame_nodes)?;
-    assert!(matches!(
-        work_candidate.state(),
-        RecoveryCandidateState::Finished {
-            result: RecoveryResult::ResourceExhausted {
-                resource: l2_workbench::recovery::RecoveryResource::WorkBytes,
-                ..
-            },
-            ..
-        }
-    ));
-    assert!(
-        !work_case
-            .nodes()
-            .iter()
-            .any(|node| node.kind == REPORT_KIND)
+    assert_eq!(
+        (
+            nc_rep.get("result"),
+            nc_rep.get("search_exhaustive_within_plan")
+        ),
+        (Some(&json!("no_candidates")), Some(&json!(true)))
+    );
+    assert_eq!(
+        (
+            nc_rep.pointer("/application/eligible_frame_count"),
+            nc_rep.pointer("/application/not_applied_by_this_report_no_schema_frame_count")
+        ),
+        (Some(&json!(2)), Some(&json!(2)))
     );
 
-    let mut output_case = Case::new();
-    let source = capture(&mut output_case, "record-output-ceiling")?;
-    let output_session = add_materialized_session(
-        &mut output_case,
-        &source,
-        "scope-a",
-        10,
-        0,
-        &messages,
-        &framing,
+    let mut p_case = Case::new();
+    let src = capture(&mut p_case, "partial-search")?;
+    let p_sess = add_materialized_session(&mut p_case, &src, "scope-a", 10, 0, &msgs, &f14)?;
+    let mut p_pol = normal_policy(&p_case)?;
+    p_pol.record_schema_proposal_limits.max_pair_checks = 1;
+    let p_out = execute(&mut p_case, &recovery_plan(), &p_pol)?;
+    let p_rep = decode_report(
+        &p_case,
+        report_node(record_candidate(&p_out, &p_sess.frame_nodes)?)?,
     )?;
-    let mut output_policy = normal_policy(&output_case)?;
-    output_policy.resources.max_output_bytes = 1;
-    let output_outcome = execute(&mut output_case, &recovery_plan(), &output_policy)?;
-    let output_candidate = record_candidate(&output_outcome, &output_session.frame_nodes)?;
-    assert!(matches!(
-        output_candidate.state(),
-        RecoveryCandidateState::Finished {
-            result: RecoveryResult::ResourceExhausted {
-                resource: l2_workbench::recovery::RecoveryResource::OutputBytes,
-                ..
-            },
-            ..
-        }
-    ));
+    assert_eq!(
+        (
+            p_rep.get("result"),
+            p_rep.get("search_exhaustive_within_plan"),
+            p_rep.pointer("/schema_proposal/search_exhaustive_within_plan")
+        ),
+        (
+            Some(&json!("hypotheses_found")),
+            Some(&json!(false)),
+            Some(&json!(false))
+        )
+    );
     assert!(
-        !output_case
-            .nodes()
+        p_out
+            .omissions
             .iter()
-            .any(|node| node.kind == REPORT_KIND)
+            .any(|o| matches!(o, RecoveryOmission::RecordDiscoveryAnalysis { .. }))
     );
     Ok(())
 }
 
 #[test]
-fn default_recovery_enables_record_discovery_for_existing_materialized_frames() -> TestResult<()> {
+fn record_discovery_exhaustion_ceilings_and_default_recovery() -> TestResult<()> {
+    let f14 = FramingKind::FixedSize { bytes: 14 };
+    let msgs = [
+        record(b"\x19\x82\xd1", 4, b"alpha"),
+        record(b"\x70\x03\xa4", 8, b"bravo"),
+    ];
+
+    // Work and output exhaustion finish without reports
+    for work_limit_case in [true, false] {
+        let mut c = Case::new();
+        let src = capture(&mut c, "ceiling")?;
+        let sess = add_materialized_session(&mut c, &src, "scope-a", 10, 0, &msgs, &f14)?;
+        let mut pol = normal_policy(&c)?;
+        let expected_res = if work_limit_case {
+            let wp = super::record_discovery::apply_input_limits(
+                super::record_discovery::collect_input_plan(&c)?,
+                pol.record_schema_proposal_limits,
+            )?;
+            pol.record_phase_work_limit =
+                super::record_discovery::case_work_bound(&wp, pol.record_schema_proposal_limits)?
+                    .checked_sub(1)
+                    .ok_or("bound")?;
+            RecoveryResource::WorkBytes
+        } else {
+            pol.resources.max_output_bytes = 1;
+            RecoveryResource::OutputBytes
+        };
+        let out = execute(&mut c, &recovery_plan(), &pol)?;
+        assert!(matches!(
+            record_candidate(&out, &sess.frame_nodes)?.state(),
+            RecoveryCandidateState::Finished { result: RecoveryResult::ResourceExhausted { resource, .. }, .. } if *resource == expected_res
+        ));
+        assert!(!c.nodes().iter().any(|n| n.kind == REPORT_KIND));
+    }
+
+    // Default recovery enables record discovery for existing materialized frames
     let mut case = Case::new();
-    let source = capture(&mut case, "default-record-discovery")?;
-    let framing = FramingKind::FixedSize { bytes: 14 };
-    let first = record(b"\x19\x82\xd1", 4, b"alpha");
-    let second = record(b"\x70\x03\xa4", 8, b"bravo");
-    let held_out = record(b"\x19\x82\xd1", 12, b"delta");
+    let src = capture(&mut case, "default-record-discovery")?;
+    add_materialized_session(&mut case, &src, "scope-a", 10, 0, &msgs, &f14)?;
     add_materialized_session(
         &mut case,
-        &source,
+        &src,
         "scope-a",
-        10,
+        20,
         0,
-        &[first, second],
-        &framing,
+        &[record(b"\x19\x82\xd1", 12, b"delta")],
+        &f14,
     )?;
-    add_materialized_session(&mut case, &source, "scope-a", 20, 0, &[held_out], &framing)?;
-
     let summary = recover_case(&mut case)?;
-
-    assert!(summary.candidate_count > 0);
-    assert!(case.nodes().iter().any(|node| node.kind == REPORT_KIND));
     assert!(
-        !case
-            .nodes()
-            .iter()
-            .any(|node| node.kind == "record_assembly_receipt")
+        summary.candidate_count > 0
+            && case.nodes().iter().any(|n| n.kind == REPORT_KIND)
+            && !case
+                .nodes()
+                .iter()
+                .any(|n| n.kind == "record_assembly_receipt")
     );
     Ok(())
 }
@@ -3927,74 +3166,31 @@ fn default_recovery_enables_record_discovery_for_existing_materialized_frames() 
 fn default_recovery_retains_the_unrelated_length_prefixed_record_schema() -> TestResult<()> {
     let mut case = Case::new();
     let (artifacts, runs) = add_synthetic_protocol_fixture(&mut case)?;
-    assert_eq!(artifacts.len(), 8);
-    assert_eq!(runs.len(), 4);
+    assert_eq!((artifacts.len(), runs.len()), (8, 4));
     assert_eq!(
         artifacts
             .iter()
-            .map(|artifact| (artifact.session_index, artifact.direction_index))
+            .map(|a| (a.session_index, a.direction_index))
             .collect::<std::collections::BTreeSet<_>>()
             .len(),
         4
     );
     assert_eq!(
         runs.iter()
-            .map(|run| (run.session_index, run.direction_index, run.node_id))
+            .map(|r| (r.session_index, r.direction_index, r.node_id))
             .collect::<std::collections::BTreeSet<_>>()
             .len(),
         4
     );
 
-    let summary = match recover_case(&mut case) {
-        Ok(summary) => summary,
-        Err(error) => {
-            let mut counts = std::collections::BTreeMap::<String, usize>::new();
-            for node in case.nodes() {
-                *counts.entry(node.kind.clone()).or_default() += 1;
-            }
-            let last_nodes = case
-                .nodes()
-                .iter()
-                .rev()
-                .take(12)
-                .map(|node| (node.id, node.kind.as_str(), node.blob.as_deref()))
-                .collect::<Vec<_>>();
-            let last_edges = case
-                .edges()
-                .iter()
-                .rev()
-                .take(12)
-                .map(|edge| (edge.from, edge.to, edge.relation.as_str()))
-                .collect::<Vec<_>>();
-            eprintln!(
-                "recovery error={error:?}; nodes={} edges={}; node_counts={counts:?}; last_nodes={last_nodes:?}; last_edges={last_edges:?}",
-                case.nodes().len(),
-                case.edges().len()
-            );
-            return Err(error.into());
-        }
-    };
+    let summary = recover_case(&mut case)?;
     assert!(summary.candidate_count > 0);
-    assert_synthetic_schema_survives_default_search(&case, &artifacts, &summary)?;
-    let recovered_artifacts = artifacts
+    assert_synthetic_schema_survives_default_search(&case)?;
+    let recovered = artifacts
         .iter()
-        .filter(|artifact| case.blobs().iter().any(|blob| blob.bytes == artifact.bytes))
-        .map(|artifact| {
-            (
-                artifact.session_index,
-                artifact.direction_index,
-                artifact.identifier,
-            )
-        })
-        .collect::<Vec<_>>();
-    assert_eq!(
-        recovered_artifacts.len(),
-        artifacts.len(),
-        "the default recovery path must retain every independently generated PNG; recovered={recovered_artifacts:?}, edges={}, validated={}, omissions={}",
-        case.edges().len(),
-        summary.validated_artifact_count,
-        summary.omissions.len()
-    );
+        .filter(|a| case.blobs().iter().any(|b| b.bytes == a.bytes))
+        .count();
+    assert_eq!(recovered, artifacts.len());
     assert!(summary.validated_artifact_count >= artifacts.len());
     Ok(())
 }

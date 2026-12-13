@@ -26,27 +26,5 @@ pub use model::{
     NumericByteOrder, Observation, Omission, OmissionReason, Relationship, RelationshipMember,
     Report, Rule, Sample, TimingStatus, Value,
 };
+pub use resolve::verify_sample_bytes;
 pub use source::SourceReader;
-
-/// Verify that exact source mappings reconstruct the retained bytes for every sample
-///
-/// # Errors
-/// Rejects invalid samples or mappings, changed sources, and any retained-byte disagreement
-pub fn verify_sample_bytes(
-    sources: &mut [SourceReader],
-    samples: &[Sample<'_>],
-    expected: &[&[u8]],
-) -> Result<(), CarrierError> {
-    if samples.len() != expected.len() {
-        return Err(CarrierError::SampleContentMismatch);
-    }
-    let resolved = resolve::resolve_samples(sources, samples)?;
-    if resolved
-        .iter()
-        .zip(expected)
-        .any(|(sample, expected)| sample.bytes != *expected)
-    {
-        return Err(CarrierError::SampleContentMismatch);
-    }
-    Ok(())
-}

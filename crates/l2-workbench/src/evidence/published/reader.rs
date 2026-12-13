@@ -9,13 +9,14 @@ use super::super::{
 };
 use super::{
     PublishedEvidenceLimits,
-    canonical::{CountWriter, HASH_DOMAIN, PLACEHOLDER},
+    canonical::{HASH_DOMAIN, PLACEHOLDER},
     format::{
         BlobReference, COMPACT_VERSION, Counts, Details, Header, INDEX_VERSION, LEGACY_VERSION,
         Record, VERSION, expand_compact_details,
     },
     runs::{MIN_EDGE_RUN, advance},
 };
+use crate::serialization::BoundedWriter;
 use serde::Serialize;
 use sha2::{Digest, Sha256};
 use std::{
@@ -54,7 +55,7 @@ pub fn decode_published_evidence<R: BufRead, W: Write>(
 fn decode_legacy<R: BufRead, W: Write>(input: R, output: W, maximum: u64) -> io::Result<()> {
     let mut tee = Tee {
         input,
-        output: CountWriter::new(io::BufWriter::new(output), maximum),
+        output: BoundedWriter::new(io::BufWriter::new(output), maximum),
     };
     let records =
         serde_json::Deserializer::from_reader(&mut tee).into_iter::<serde::de::IgnoredAny>();
@@ -67,7 +68,7 @@ fn decode_legacy<R: BufRead, W: Write>(input: R, output: W, maximum: u64) -> io:
 
 struct Tee<R, W> {
     input: R,
-    output: CountWriter<W>,
+    output: BoundedWriter<W>,
 }
 impl<R: Read, W: Write> Read for Tee<R, W> {
     fn read(&mut self, bytes: &mut [u8]) -> io::Result<usize> {
@@ -92,7 +93,7 @@ fn decode_normalized<R: BufRead, W: Write>(
         bytes: 0,
         limits,
     };
-    let mut output = CountWriter::new(output, limits.maximum_stream_bytes);
+    let mut output = BoundedWriter::new(output, limits.maximum_stream_bytes);
     let mut previous_ordinal = 0;
     while let Some(record) = records.next()? {
         let Record::Header(header) = record else {
@@ -109,7 +110,7 @@ fn decode_normalized<R: BufRead, W: Write>(
 
 fn read_case<R: BufRead, W: Write>(
     reader: &mut RecordReader<R>,
-    output: &mut CountWriter<W>,
+    output: &mut BoundedWriter<W>,
     header: &Header,
     version: u32,
 ) -> io::Result<()> {
@@ -476,11 +477,11 @@ fn invalid(message: &'static str) -> io::Error {
 }
 
 struct CanonicalWriter<'a, W> {
-    output: &'a mut CountWriter<W>,
+    output: &'a mut BoundedWriter<W>,
     digest: Sha256,
 }
 impl<'a, W: Write> CanonicalWriter<'a, W> {
-    fn new(output: &'a mut CountWriter<W>, ordinal: u64) -> Self {
+    fn new(output: &'a mut BoundedWriter<W>, ordinal: u64) -> Self {
         let mut digest = Sha256::new();
         digest.update(HASH_DOMAIN);
         digest.update(ordinal.to_be_bytes());

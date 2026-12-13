@@ -2,7 +2,10 @@
 
 use std::{sync::atomic::AtomicBool, time::Instant};
 
-use crate::{ActiveLink, Limits, RunError, switching::session::collect};
+use crate::{
+    ActiveLink, Limits, RunError,
+    session::{collect_bounded, deadline_for},
+};
 
 use super::{VtpObservation, VtpReport, wire};
 
@@ -32,10 +35,7 @@ impl VtpMonitor {
         link: &mut impl ActiveLink,
         cancelled: &AtomicBool,
     ) -> Result<VtpReport, RunError> {
-        let deadline = Instant::now()
-            .checked_add(self.limits.timeout())
-            .ok_or(RunError::DeadlineOverflow)?;
-        self.run_until(link, cancelled, deadline)
+        self.run_until(link, cancelled, deadline_for(self.limits)?)
     }
     /// Collect under a shared absolute deadline that cannot extend the limit
     ///
@@ -47,14 +47,9 @@ impl VtpMonitor {
         cancelled: &AtomicBool,
         deadline: Instant,
     ) -> Result<VtpReport, RunError> {
-        let collected = collect(
-            link,
-            self.limits,
-            cancelled,
-            deadline,
-            wire::classify,
-            |frame, evidence| VtpObservation { frame, evidence },
-        )?;
+        let collected = collect_bounded(link, self.limits, cancelled, deadline, |frame| {
+            wire::classify(frame.bytes()).map(|evidence| VtpObservation { frame, evidence })
+        })?;
         Ok(VtpReport {
             observations: collected.observations,
             unmatched_packets: collected.unmatched_packets,

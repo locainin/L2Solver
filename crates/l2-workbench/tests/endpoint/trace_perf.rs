@@ -3,7 +3,10 @@ use super::{
     tcp_handshake_frames, tcp_hello_trace,
 };
 use l2_workbench::{
-    endpoint::{IoDirection, TraceCorrelation, TraceMatchStatus, correlate_trace_with_capture},
+    endpoint::{
+        IoDirection, TraceCorrelation, TraceMatchStatus, TracePacketRange,
+        correlate_trace_with_capture,
+    },
     evidence::Case,
     reconstruction::ReconstructionReport,
 };
@@ -23,6 +26,57 @@ const PATTERNS: [&[u8]; 4] = [
 ];
 
 #[test]
+fn trace_oracle_provenance() -> Result<(), Box<dyn Error>> {
+    let fixture = small_fixture()?;
+    let correlations = correlate(&fixture);
+    validate("small", &fixture, &correlations)?;
+
+    for field in ["source", "packet", "offset", "length", "syscall"] {
+        let mut changed = correlations.clone();
+        let correlation = changed.first_mut().ok_or("benchmark correlation missing")?;
+        if field == "syscall" {
+            correlation.trace_source_range.offset += 1;
+        } else {
+            let range = correlation
+                .captured_ranges
+                .first_mut()
+                .ok_or("benchmark range missing")?;
+            match field {
+                "source" => range.source.push('x'),
+                "packet" => range.packet += 1,
+                "offset" => range.offset += 1,
+                "length" => range.length += 1,
+                _ => return Err("unknown provenance field".into()),
+            }
+        }
+        assert!(
+            validate("small", &fixture, &changed).is_err(),
+            "wrong {field} accepted"
+        );
+    }
+    Ok(())
+}
+
+#[test]
+fn trace_oracle_pattern() -> Result<(), Box<dyn Error>> {
+    let fixture = large_fixture("rotating")?;
+    let mut correlations = correlate(&fixture);
+    validate("rotating", &fixture, &correlations)?;
+    let next_offset = correlations
+        .get(1)
+        .and_then(|correlation| correlation.captured_ranges.first())
+        .ok_or("next pattern range missing")?
+        .offset;
+    correlations
+        .first_mut()
+        .and_then(|correlation| correlation.captured_ranges.first_mut())
+        .ok_or("first pattern range missing")?
+        .offset = next_offset;
+    assert!(validate("rotating", &fixture, &correlations).is_err());
+    Ok(())
+}
+
+#[test]
 #[ignore = "manual performance contract"]
 fn trace_perf() -> Result<(), Box<dyn Error>> {
     let benchmark = std::env::var("L2_TRACE_BENCH_CASE").unwrap_or_else(|_| "small".to_owned());
@@ -36,15 +90,17 @@ fn trace_perf() -> Result<(), Box<dyn Error>> {
     }
     let fixture = fixture(&benchmark)?;
     let expected = correlate(&fixture);
-    validate(&benchmark, &expected)?;
+    validate(&benchmark, &fixture, &expected)?;
 
     let started = Instant::now();
     let mut checksum = 0_u64;
     for _ in 0..iterations {
         let correlations = black_box(correlate(black_box(&fixture)));
-        checksum ^= correlations
-            .iter()
-            .fold(0_u64, |sum, item| sum.wrapping_add(item.candidate_count));
+        checksum = checksum.wrapping_add(
+            correlations
+                .iter()
+                .fold(0_u64, |sum, item| sum.wrapping_add(item.candidate_count)),
+        );
         black_box(correlations);
     }
     let elapsed = started.elapsed();
@@ -249,7 +305,11 @@ fn correlate(fixture: &Fixture) -> Vec<TraceCorrelation> {
     )
 }
 
-fn validate(name: &str, correlations: &[TraceCorrelation]) -> Result<(), Box<dyn Error>> {
+fn validate(
+    name: &str,
+    fixture: &Fixture,
+    correlations: &[TraceCorrelation],
+) -> Result<(), Box<dyn Error>> {
     let expected_len = match name {
         "small" => 1,
         "long_distinct" => LONG_EVENTS,
@@ -259,30 +319,70 @@ fn validate(name: &str, correlations: &[TraceCorrelation]) -> Result<(), Box<dyn
     if correlations.len() != expected_len {
         return Err("benchmark correlation count changed".into());
     }
-    if let Some((index, correlation, status, count, ranges)) = correlations
-        .iter()
-        .enumerate()
-        .find_map(|(index, correlation)| {
-            let expected = match name {
-                "distinct" | "short_distinct" | "long_distinct" => {
-                    (TraceMatchStatus::BytesNotObserved, 0, 0)
-                }
-                "saturated" if index < SATURATION_FILL => (TraceMatchStatus::NoMatchingFlow, 0, 0),
-                _ => (TraceMatchStatus::ExactUniqueMatch, 1, 1),
+    if fixture.trace.events.len() != expected_len {
+        return Err("benchmark trace count changed".into());
+    }
+    for (index, (event, correlation)) in fixture.trace.events.iter().zip(correlations).enumerate() {
+        let (status, pattern) = match name {
+            "distinct" | "short_distinct" | "long_distinct" => {
+                (TraceMatchStatus::BytesNotObserved, None)
+            }
+            "saturated" if index < SATURATION_FILL => (TraceMatchStatus::NoMatchingFlow, None),
+            "small" => (TraceMatchStatus::ExactUniqueMatch, None),
+            "adjacent" => (
+                TraceMatchStatus::ExactUniqueMatch,
+                Some(usize::from(index >= EVENTS / 2)),
+            ),
+            "alternating" => (TraceMatchStatus::ExactUniqueMatch, Some(index % 2)),
+            "rotating" => (
+                TraceMatchStatus::ExactUniqueMatch,
+                Some(index % PATTERNS.len()),
+            ),
+            "saturated" => (TraceMatchStatus::ExactUniqueMatch, Some(0)),
+            _ => return Err(format!("unknown trace benchmark case: {name}").into()),
+        };
+        let expected_ranges = if status == TraceMatchStatus::ExactUniqueMatch {
+            // Three 54-byte handshake frames precede a 54-byte data header
+            let (offset, length) = if let Some(pattern) = pattern {
+                let bytes = PATTERNS.get(pattern).ok_or("benchmark pattern missing")?;
+                (216 + 128 + pattern * 128, bytes.len())
+            } else {
+                (216, b"HELLO".len())
             };
-            (correlation.status != expected.0
-                || correlation.candidate_count != expected.1
-                || correlation.captured_ranges.len() != expected.2)
-                .then_some((index, correlation, expected.0, expected.1, expected.2))
-        })
-    {
-        return Err(format!(
-            "benchmark output {index} changed: expected={status:?}/{count}/{ranges} actual={:?}/{}/{}",
-            correlation.status,
-            correlation.candidate_count,
-            correlation.captured_ranges.len()
-        )
-        .into());
+            vec![TracePacketRange {
+                source: fixture.source.clone(),
+                packet: 4,
+                offset: u64::try_from(offset)?,
+                length: u64::try_from(length)?,
+            }]
+        } else {
+            Vec::new()
+        };
+        let explanation = match status {
+            TraceMatchStatus::ExactUniqueMatch => {
+                "One complete byte string matched one direction of one nonambiguous captured flow"
+            }
+            TraceMatchStatus::BytesNotObserved => {
+                "A flow matched the endpoint tuple, but the complete trace bytes were not observed in it"
+            }
+            TraceMatchStatus::NoMatchingFlow => {
+                "No reconstructed flow matched the observed address, port, protocol, and direction"
+            }
+            _ => return Err(format!("unexpected trace benchmark status: {status:?}").into()),
+        };
+        if correlation.status != status
+            || correlation.candidate_count
+                != u64::from(status == TraceMatchStatus::ExactUniqueMatch)
+            || correlation.trace_source_range != event.source_range
+            || correlation.captured_ranges != expected_ranges
+            || correlation.explanation != explanation
+        {
+            return Err(format!(
+                "benchmark output {index} changed: expected status={status:?} syscall={:?} ranges={expected_ranges:?} explanation={explanation:?}; actual={correlation:?}",
+                event.source_range
+            )
+            .into());
+        }
     }
     Ok(())
 }

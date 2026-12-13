@@ -64,8 +64,10 @@ def test_owned_scope_records_resolved_working_directory(tmp_path, monkeypatch, e
             "--memory-max", "268435456",
             "--timeout", "5",
             "--", sys.executable, "-c",
-            "import fixture; from pathlib import Path; "
-            "Path('child.txt').write_text(fixture.VALUE); print(fixture.VALUE)",
+            (
+                "import fixture; from pathlib import Path; "
+                "Path('child.txt').write_text(fixture.VALUE); print(fixture.VALUE)"
+            ),
         ],
     )
 

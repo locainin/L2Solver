@@ -13,20 +13,12 @@ const CHILD_MARKER: &str = "L2_TEST_TRUNCATED_ANCILLARY_CHILD";
 fn truncated_ancillary_data_does_not_leak_descriptors() -> io::Result<()> {
     if std::env::var_os(CHILD_MARKER).is_none() {
         // Lower the limit only in the child so other tests keep their own limits
-        let output = Command::new("sh")
-            .arg("-c")
-            .arg("ulimit -n 64 || exit 1; exec \"$1\" --exact channel::tests::truncated::truncated_ancillary_data_does_not_leak_descriptors --nocapture")
-            .arg("sh")
-            .arg(std::env::current_exe()?)
-            .env(CHILD_MARKER, "1")
-            .output()?;
-        assert!(
-            output.status.success(),
-            "limited child failed: stdout: {}\nstderr: {}",
-            String::from_utf8_lossy(&output.stdout),
-            String::from_utf8_lossy(&output.stderr)
+        return crate::exact_child::run(
+            Command::new("sh")
+                .args(["-c", "ulimit -n 64 || exit 1; exec \"$@\"", "sh"])
+                .env(CHILD_MARKER, "1"),
+            "channel::tests::truncated::truncated_ancillary_data_does_not_leak_descriptors",
         );
-        return Ok(());
     }
 
     let path = std::env::temp_dir().join(format!("l2-truncated-rights-{}", std::process::id()));

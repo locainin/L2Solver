@@ -49,7 +49,7 @@ fn frame_graph() -> TestResult<FrameGraph> {
 }
 
 fn index(case: &Case) -> TestResult<(EdgeIndex, usize)> {
-    Ok(index_edges(case, &index_nodes(case)?)?)
+    Ok(index_edges(case)?)
 }
 
 #[test]

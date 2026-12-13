@@ -567,7 +567,7 @@ impl Cache {
         self.inner.check_locations()?;
         // Shared ownership prevents pruning until the full-synchronous checkpoint commits
         let _pin = self.inner.lock(key, false)?;
-        let (snapshot_json, charge) = self.encode_checkpoint(snapshot)?;
+        let encoded = self.encode_checkpoint(snapshot)?;
         let _quota = self.inner.quota_lock()?;
         let mut connection = database::open_writer(&self.inner.state_root)?;
         let transaction = connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
@@ -575,7 +575,7 @@ impl Cache {
         let retired = self.reserve_state_in_transaction(
             &transaction,
             key,
-            u64::try_from(snapshot_json.len()).map_err(|_| CacheError::SizeOverflow)?,
+            u64::try_from(encoded.0.len()).map_err(|_| CacheError::SizeOverflow)?,
             StateRecord::Checkpoint,
         )?;
         transaction.execute(
@@ -590,14 +590,13 @@ impl Cache {
                 key.as_str(),
                 status.to_database(),
                 i64::from(super::model::JOB_SNAPSHOT_VERSION),
-                snapshot_json,
+                encoded.0.as_str(),
                 now_ns(),
             ],
         )?;
         transaction.commit()?;
         drop(connection);
-        drop(snapshot_json);
-        drop(charge);
+        drop(encoded);
         if retired {
             // Cleanup failure cannot undo the checkpoint or release retained quota
             let _ = self.cleanup_retired_generations();

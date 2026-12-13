@@ -1,3 +1,5 @@
+use std::ops::ControlFlow;
+
 use super::catalogue::{
     CATALOGUE_REVIEWED_ON, CATALOGUE_SOURCE, CATALOGUE_VERSION, Pattern, SignatureOffsets,
     SignatureRule, rule_count, rules,
@@ -54,6 +56,12 @@ fn file_signature_matches(bytes: &[u8]) -> Vec<FileSignatureMatch> {
     matches
 }
 
+/// Report whether the supplied bytes match at least one built-in signature rule
+#[must_use]
+pub fn has_file_signature_match(bytes: &[u8]) -> bool {
+    try_visit_signatures(bytes, false, |_, _, _| ControlFlow::Break(())).is_break()
+}
+
 pub(in crate::artifact) fn count_file_signature_matches(bytes: &[u8]) -> usize {
     let mut count = 0;
     visit_file_signature_matches(bytes, |_, _, _| count += 1);
@@ -61,12 +69,10 @@ pub(in crate::artifact) fn count_file_signature_matches(bytes: &[u8]) -> usize {
 }
 
 pub(in crate::artifact) fn matches_zip_signature(bytes: &[u8]) -> bool {
-    let (prefix, _) = bytes.split_at(bytes.len().min(8));
-    let mut found = false;
-    visit_file_signature_matches(prefix, |rule, _, _| {
-        found |= rule.formats.contains(&"zip_container");
-    });
-    found
+    matches!(
+        bytes.get(..4),
+        Some(b"PK\x03\x04" | b"PK\x05\x06" | b"PK\x07\x08")
+    )
 }
 
 fn visit_file_signature_matches(
@@ -88,66 +94,95 @@ fn visit_signatures(
     start_only: bool,
     mut visit: impl FnMut(&'static SignatureRule, usize, &[u8]),
 ) {
+    let _ = try_visit_signatures(bytes, start_only, |rule, offset, observed| {
+        visit(rule, offset, observed);
+        ControlFlow::Continue(())
+    });
+}
+
+fn try_visit_signatures(
+    bytes: &[u8],
+    start_only: bool,
+    mut visit: impl FnMut(&'static SignatureRule, usize, &[u8]) -> ControlFlow<()>,
+) -> ControlFlow<()> {
     for rule in rules() {
-        let mut inspect_offset = |offset| {
-            matching_bytes(bytes, offset, &rule.pattern).is_some_and(|observed| {
-                visit(rule, offset, observed);
-                true
-            })
-        };
         match rule.offsets {
             SignatureOffsets::Declared(offsets) => {
-                for offset in offsets {
-                    if !start_only || *offset == 0 {
-                        inspect_offset(*offset);
+                for &offset in offsets {
+                    if (!start_only || offset == 0)
+                        && let Some(observed) = matching_bytes(bytes, offset, &rule.pattern)
+                    {
+                        visit(rule, offset, observed)?;
                     }
                 }
             }
             SignatureOffsets::Hdf5Superblocks => {
-                inspect_offset(0);
-                if start_only {
-                    continue;
-                }
-                let Some(last_start) = bytes.len().checked_sub(rule.pattern.length()) else {
-                    continue;
-                };
-                let mut offset = 512_usize;
-                while offset <= last_start {
-                    inspect_offset(offset);
-                    let Some(next) = offset.checked_mul(2) else {
-                        break;
-                    };
-                    offset = next;
-                }
+                visit_hdf5_superblocks(bytes, rule, start_only, &mut visit)?;
             }
-            SignatureOffsets::Iso9660VolumeDescriptors => {
-                if start_only {
-                    continue;
-                }
-                // This strategy uses 2048-byte logical sectors, beginning at sector 16
-                let Some(mut descriptor_start) = 16_usize.checked_mul(ISO_9660_LOGICAL_SECTOR_SIZE)
-                else {
-                    continue;
-                };
-                while let Some(identifier_offset) = descriptor_start.checked_add(1) {
-                    if !inspect_offset(identifier_offset) {
-                        break;
-                    }
-
-                    // Type 255 marks the end of this descriptor set
-                    if bytes.get(descriptor_start) == Some(&u8::MAX) {
-                        break;
-                    }
-                    let Some(next_descriptor_start) =
-                        descriptor_start.checked_add(ISO_9660_LOGICAL_SECTOR_SIZE)
-                    else {
-                        break;
-                    };
-                    descriptor_start = next_descriptor_start;
-                }
+            SignatureOffsets::Iso9660VolumeDescriptors if !start_only => {
+                visit_iso9660_descriptors(bytes, rule, &mut visit)?;
             }
+            SignatureOffsets::Iso9660VolumeDescriptors => {}
         }
     }
+    ControlFlow::Continue(())
+}
+
+fn visit_hdf5_superblocks(
+    bytes: &[u8],
+    rule: &'static SignatureRule,
+    start_only: bool,
+    visit: &mut impl FnMut(&'static SignatureRule, usize, &[u8]) -> ControlFlow<()>,
+) -> ControlFlow<()> {
+    if let Some(observed) = matching_bytes(bytes, 0, &rule.pattern) {
+        visit(rule, 0, observed)?;
+    }
+    if start_only {
+        return ControlFlow::Continue(());
+    }
+    let Some(last_start) = bytes.len().checked_sub(rule.pattern.length()) else {
+        return ControlFlow::Continue(());
+    };
+    let mut offset = 512_usize;
+    while offset <= last_start {
+        if let Some(observed) = matching_bytes(bytes, offset, &rule.pattern) {
+            visit(rule, offset, observed)?;
+        }
+        let Some(next) = offset.checked_mul(2) else {
+            break;
+        };
+        offset = next;
+    }
+    ControlFlow::Continue(())
+}
+
+fn visit_iso9660_descriptors(
+    bytes: &[u8],
+    rule: &'static SignatureRule,
+    visit: &mut impl FnMut(&'static SignatureRule, usize, &[u8]) -> ControlFlow<()>,
+) -> ControlFlow<()> {
+    // This strategy uses 2048-byte logical sectors, beginning at sector 16
+    let Some(mut descriptor_start) = 16_usize.checked_mul(ISO_9660_LOGICAL_SECTOR_SIZE) else {
+        return ControlFlow::Continue(());
+    };
+    while let Some(identifier_offset) = descriptor_start.checked_add(1) {
+        let Some(observed) = matching_bytes(bytes, identifier_offset, &rule.pattern) else {
+            break;
+        };
+        visit(rule, identifier_offset, observed)?;
+
+        // Type 255 marks the end of this descriptor set
+        if bytes.get(descriptor_start) == Some(&u8::MAX) {
+            break;
+        }
+        let Some(next_descriptor_start) =
+            descriptor_start.checked_add(ISO_9660_LOGICAL_SECTOR_SIZE)
+        else {
+            break;
+        };
+        descriptor_start = next_descriptor_start;
+    }
+    ControlFlow::Continue(())
 }
 
 fn matching_bytes<'a>(bytes: &'a [u8], offset: usize, pattern: &Pattern) -> Option<&'a [u8]> {

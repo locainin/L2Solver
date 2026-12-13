@@ -7,7 +7,8 @@ if [[ $(lsb_release -is) != Ubuntu || $(lsb_release -cs) != noble || $(dpkg --pr
   exit 1
 fi
 
-version='4.6.9-1~ubuntu24.04.0~ppa1'
+# Keep every ABI-coupled package on the same reviewed security release
+version='4.6.10-1~ubuntu24.04.0~ppa2'
 fingerprint='A2E402B85A4B70CD78D8A3D9D875551314ECA0F0'
 scratch_dir=$(mktemp -d)
 trap 'rm -rf -- "$scratch_dir"' EXIT
@@ -40,8 +41,15 @@ sudo install -m 0644 -- "$scratch_dir/source.list" /etc/apt/sources.list.d/wires
 
 # Keep packet capture privileges disabled and install one matching release set
 printf '%s\n' 'wireshark-common wireshark-common/install-setuid boolean false' | sudo debconf-set-selections
-sudo apt-get update
-sudo env DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends \
+# Refresh only the reviewed PPA without depending on unrelated runner repositories
+sudo apt-get \
+  -o 'Dir::Etc::sourcelist=sources.list.d/wireshark-stable-ppa.list' \
+  -o 'Dir::Etc::sourceparts=/dev/null' \
+  -o 'APT::Get::List-Cleanup=0' \
+  -o 'Acquire::Retries=5' \
+  -o 'APT::Update::Error-Mode=any' update
+sudo env DEBIAN_FRONTEND=noninteractive apt-get -o Acquire::Retries=5 install \
+  -y --no-install-recommends \
   "tshark=$version" "wireshark-common=$version" "libwireshark19=$version" \
   "libwiretap16=$version" "libwsutil17=$version" "libwireshark-data=$version"
 
@@ -60,6 +68,6 @@ if ! banner=$(tshark --version); then
   exit 1
 fi
 case ${banner%%$'\n'*} in
-  'TShark (Wireshark) 4.6.9'|'TShark (Wireshark) 4.6.9.'|'TShark (Wireshark) 4.6.9 '*) ;;
-  *) printf '%s\n' 'unexpected TShark version; expected 4.6.9' >&2; exit 1 ;;
+  'TShark (Wireshark) 4.6.10'|'TShark (Wireshark) 4.6.10.'|'TShark (Wireshark) 4.6.10 '*) ;;
+  *) printf '%s\n' 'unexpected TShark version; expected 4.6.10' >&2; exit 1 ;;
 esac

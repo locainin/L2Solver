@@ -30,7 +30,7 @@ pub fn decode_lldp(input: &[u8]) -> Result<LldpFrame<'_>, DecodeError> {
 
     let mut offset = 0usize;
     let mut remaining = input;
-    let mut tlvs = Vec::new();
+    let mut tlvs = Vec::with_capacity(8);
 
     // End is consumed as a delimiter and never exposed as a normal TLV
     loop {

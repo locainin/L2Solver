@@ -5,19 +5,21 @@ use std::{
     path::Path,
 };
 
-use crate::arguments::{RecoveryOptions, RefineOptions};
+use super::{
+    file_sha256, manifest_artifacts, no_cache_options, read_manifest, source_omissions,
+    string_field,
+};
+use crate::arguments::RefineOptions;
 use l2_workbench::job::{Counter, Job, cache::SourceIdentity};
+use serde_json::Value;
 
-pub(super) fn write_large_archive(path: &Path, fill: u8, png: &[u8]) -> Result<(), Box<dyn Error>> {
+type TestResult<T = ()> = Result<T, Box<dyn Error>>;
+
+pub(super) fn write_large_archive(path: &Path, fill: u8, png: &[u8]) -> TestResult {
     write_archive_blocks(path, fill, png, 320)
 }
 
-pub(super) fn write_archive_blocks(
-    path: &Path,
-    fill: u8,
-    png: &[u8],
-    blocks: usize,
-) -> Result<(), Box<dyn Error>> {
+pub(super) fn write_archive_blocks(path: &Path, fill: u8, png: &[u8], blocks: usize) -> TestResult {
     let mut writer = zip::ZipWriter::new(fs::File::create(path)?);
     writer.start_file(
         "large.bin",
@@ -36,11 +38,7 @@ pub(super) fn write_archive_blocks(
     Ok(())
 }
 
-pub(super) fn write_large_png(
-    path: &Path,
-    blocks: usize,
-    valid_crc: bool,
-) -> Result<u64, Box<dyn Error>> {
+pub(super) fn write_large_png(path: &Path, blocks: usize, valid_crc: bool) -> TestResult<u64> {
     let basic = super::structural_png()?;
     let mut file = fs::File::create(path)?;
     file.write_all(basic.get(..33).ok_or("PNG header missing")?)?;
@@ -67,239 +65,171 @@ pub(super) fn write_large_png(
     Ok(png_length)
 }
 
+fn budgeted_options(
+    input: &Path,
+    output: &Path,
+    mem_mib: u64,
+    read_mib: Option<u64>,
+) -> RefineOptions {
+    let mut opts = no_cache_options(input.to_owned(), output.to_owned());
+    opts.recovery.memory_limit = mem_mib * 1024 * 1024;
+    if let Some(r) = read_mib {
+        opts.recovery.source_read_limit = r * 1024 * 1024;
+    }
+    opts
+}
+
+fn read_counter(job: &Job) -> TestResult<u64> {
+    job.snapshot()?
+        .counters
+        .get(&Counter::SourceReadBytes)
+        .copied()
+        .ok_or_else(|| "read counter missing".into())
+}
+
 #[cfg(target_os = "linux")]
 #[test]
-#[expect(
-    clippy::too_many_lines,
-    reason = "the exact output and isolated read accounting form one scenario"
-)]
-fn large_png_is_published_to_iend_after_one_source_pass() -> Result<(), Box<dyn Error>> {
-    const CHILD_MARKER: &str = "L2_TEST_LARGE_PNG_READS_CHILD";
-    if std::env::var_os(CHILD_MARKER).is_none() {
-        let output = std::process::Command::new(std::env::current_exe()?)
-            .args(["refine::tests::large_formats::large_png_is_published_to_iend_after_one_source_pass", "--exact"])
-            .env(CHILD_MARKER, "1")
-            .output()?;
-        assert!(
-            output.status.success(),
-            "child failed: {}{}",
-            String::from_utf8_lossy(&output.stdout),
-            String::from_utf8_lossy(&output.stderr)
-        );
+fn large_png_is_published_to_iend_after_one_source_pass() -> TestResult {
+    if super::reexec_if_parent(
+        "L2_TEST_LARGE_PNG_READS_CHILD",
+        "refine::tests::large_formats::large_png_is_published_to_iend_after_one_source_pass",
+    )? {
         return Ok(());
     }
-    let directory = tempfile::tempdir()?;
-    let input = directory.path().join("large.png");
-    let output = directory.path().join("result");
+    let dir = tempfile::tempdir()?;
+    let (input, output) = (dir.path().join("large.png"), dir.path().join("result"));
     let png_length = write_large_png(&input, 70 * 64, true)?;
     let source_length = fs::metadata(&input)?.len();
     assert!(png_length > 64 * 1024 * 1024);
-    let options = RefineOptions {
-        input: input.clone(),
-        output: Some(output.clone()),
-        dry_run: false,
-        salvage: false,
-        recovery: RecoveryOptions {
-            no_cache: true,
-            memory_limit: 128 * 1024 * 1024,
-            source_read_limit: 160 * 1024 * 1024,
-            ..RecoveryOptions::default()
-        },
-    };
+    let options = budgeted_options(&input, &output, 128, Some(160));
     let job = Job::new("large PNG read accounting");
     let before = super::range_analysis::process_read_bytes()?;
     assert!(!super::run_with_job(&options, &mut Vec::new(), &job)?);
     let observed = super::range_analysis::process_read_bytes()? - before;
-    let reads = job
-        .snapshot()?
-        .counters
-        .get(&Counter::SourceReadBytes)
-        .copied()
-        .ok_or("source read counter missing")?;
-    assert!(reads >= source_length + png_length);
+    let reads = read_counter(&job)?;
     assert!(
-        reads <= source_length + png_length + 2 * 1024 * 1024,
-        "unexpected source reread: {reads}"
+        reads >= source_length + png_length
+            && reads <= source_length + png_length + 2 * 1024 * 1024
     );
     assert!(reads <= options.recovery.source_read_limit);
     assert!(
         observed >= reads.saturating_sub(16) && observed <= reads + 128 * 1024,
         "accounted {reads}, observed {observed}"
     );
-    let manifest: serde_json::Value =
-        serde_json::from_slice(&fs::read(output.join("manifest.json"))?)?;
-    let artifacts = manifest
-        .get("artifacts")
-        .and_then(serde_json::Value::as_array)
-        .ok_or("artifacts missing")?;
-    let png = artifacts
+
+    let manifest = read_manifest(&output)?;
+    let png = manifest_artifacts(&manifest)?
         .iter()
-        .find(|item| {
-            item.get("byte_length").and_then(serde_json::Value::as_u64) == Some(png_length)
-        })
+        .find(|i| i.get("byte_length").and_then(Value::as_u64) == Some(png_length))
         .ok_or("large PNG missing")?;
-    let name = png
-        .get("file")
-        .and_then(serde_json::Value::as_str)
-        .ok_or("PNG filename missing")?;
+    let name = string_field(png, "file")?;
     assert_eq!(
         Path::new(name)
             .extension()
             .and_then(std::ffi::OsStr::to_str),
         Some("png")
     );
-    let artifact_hash = serde_json::to_value(SourceIdentity::sha256_file(output.join(name))?)?;
-    assert_eq!(png.get("sha256"), artifact_hash.get("value"));
+    assert_eq!(
+        string_field(png, "sha256")?,
+        file_sha256(&output.join(name))?
+    );
     assert_eq!(
         png.pointer("/origins/0/validation/boundary")
-            .and_then(serde_json::Value::as_str),
+            .and_then(Value::as_str),
         Some("png_iend")
     );
     assert_eq!(
-        png.pointer("/nodes/0/validated_as")
-            .and_then(serde_json::Value::as_str),
+        png.pointer("/nodes/0/validated_as").and_then(Value::as_str),
         Some("png_structure")
     );
     assert_eq!(
-        manifest.pointer("/sources/0/sha256"),
-        serde_json::to_value(SourceIdentity::sha256_file(input)?)?.get("value")
-    );
-    Ok(())
-}
-
-#[test]
-fn large_png_with_bad_crc_is_not_published_as_validated() -> Result<(), Box<dyn Error>> {
-    let directory = tempfile::tempdir()?;
-    let input = directory.path().join("corrupt.png");
-    let output = directory.path().join("result");
-    let png_length = write_large_png(&input, 320, false)?;
-    let options = RefineOptions {
-        input,
-        output: Some(output.clone()),
-        dry_run: false,
-        salvage: false,
-        recovery: RecoveryOptions {
-            no_cache: true,
-            memory_limit: 16 * 1024 * 1024,
-            ..RecoveryOptions::default()
-        },
-    };
-    assert!(!super::run(&options, &mut Vec::new())?);
-    let manifest: serde_json::Value =
-        serde_json::from_slice(&fs::read(output.join("manifest.json"))?)?;
-    let artifacts = manifest
-        .get("artifacts")
-        .and_then(serde_json::Value::as_array)
-        .ok_or("artifacts missing")?;
-    assert!(!artifacts.iter().any(
-        |item| item.get("byte_length").and_then(serde_json::Value::as_u64) == Some(png_length)
-    ));
-    Ok(())
-}
-
-#[test]
-fn large_png_copy_over_read_limit_records_an_explicit_omission() -> Result<(), Box<dyn Error>> {
-    let directory = tempfile::tempdir()?;
-    let input = directory.path().join("large.png");
-    let output = directory.path().join("result");
-    let png_length = write_large_png(&input, 320, true)?;
-    let options = RefineOptions {
-        input,
-        output: Some(output.clone()),
-        dry_run: false,
-        salvage: false,
-        recovery: RecoveryOptions {
-            no_cache: true,
-            memory_limit: 16 * 1024 * 1024,
-            source_read_limit: 7 * 1024 * 1024,
-            ..RecoveryOptions::default()
-        },
-    };
-    assert!(!super::run(&options, &mut Vec::new())?);
-    let manifest: serde_json::Value =
-        serde_json::from_slice(&fs::read(output.join("manifest.json"))?)?;
-    let artifacts = manifest
-        .get("artifacts")
-        .and_then(serde_json::Value::as_array)
-        .ok_or("artifacts missing")?;
-    assert!(!artifacts.iter().any(
-        |item| item.get("byte_length").and_then(serde_json::Value::as_u64) == Some(png_length)
-    ));
-    assert!(
         manifest
-            .pointer("/sources/0/omissions")
-            .and_then(serde_json::Value::as_array)
-            .ok_or("source omissions missing")?
-            .iter()
-            .any(|item| item.get("kind").and_then(serde_json::Value::as_str)
-                == Some("source_range_output_read_limit"))
+            .pointer("/sources/0/sha256")
+            .and_then(Value::as_str),
+        Some(file_sha256(&input)?.as_str())
     );
     Ok(())
 }
 
 #[test]
-fn archive_above_sixty_four_mib_keeps_its_exact_boundary_and_small_member()
--> Result<(), Box<dyn Error>> {
-    let directory = tempfile::tempdir()?;
-    let input = directory.path().join("large.zip");
-    let output = directory.path().join("result");
+fn large_png_bad_crc_and_read_limit_omissions() -> TestResult {
+    let dir = tempfile::tempdir()?;
+
+    // Bad CRC not published
+    let bad_in = dir.path().join("corrupt.png");
+    let bad_out = dir.path().join("bad-result");
+    let bad_len = write_large_png(&bad_in, 320, false)?;
+    assert!(!super::run(
+        &budgeted_options(&bad_in, &bad_out, 16, None),
+        &mut Vec::new()
+    )?);
+    assert!(
+        !manifest_artifacts(&read_manifest(&bad_out)?)?
+            .iter()
+            .any(|i| i.get("byte_length").and_then(Value::as_u64) == Some(bad_len))
+    );
+
+    // Read limit records explicit omission
+    let lim_in = dir.path().join("large.png");
+    let lim_out = dir.path().join("lim-result");
+    let lim_len = write_large_png(&lim_in, 320, true)?;
+    assert!(!super::run(
+        &budgeted_options(&lim_in, &lim_out, 16, Some(7)),
+        &mut Vec::new()
+    )?);
+    let manifest = read_manifest(&lim_out)?;
+    assert!(
+        !manifest_artifacts(&manifest)?
+            .iter()
+            .any(|i| i.get("byte_length").and_then(Value::as_u64) == Some(lim_len))
+    );
+    assert!(
+        source_omissions(&manifest)?.iter().any(
+            |i| i.get("kind").and_then(Value::as_str) == Some("source_range_output_read_limit")
+        )
+    );
+    Ok(())
+}
+
+#[test]
+fn archive_above_sixty_four_mib_keeps_its_exact_boundary_and_small_member() -> TestResult {
+    let dir = tempfile::tempdir()?;
+    let (input, output) = (dir.path().join("large.zip"), dir.path().join("result"));
     let png = super::structural_png()?;
     write_archive_blocks(&input, 7, &png, 70 * 64)?;
     let length = fs::metadata(&input)?.len();
     assert!(length > 64 * 1024 * 1024);
-    let options = RefineOptions {
-        input: input.clone(),
-        output: Some(output.clone()),
-        dry_run: false,
-        salvage: false,
-        recovery: RecoveryOptions {
-            no_cache: true,
-            memory_limit: 8 * 1024 * 1024,
-            source_read_limit: 160 * 1024 * 1024,
-            ..RecoveryOptions::default()
-        },
-    };
-    assert!(!super::run(&options, &mut Vec::new())?);
-    let manifest: serde_json::Value =
-        serde_json::from_slice(&fs::read(output.join("manifest.json"))?)?;
-    let artifacts = manifest
-        .get("artifacts")
-        .and_then(serde_json::Value::as_array)
-        .ok_or("artifacts missing")?;
+    assert!(!super::run(
+        &budgeted_options(&input, &output, 8, Some(160)),
+        &mut Vec::new()
+    )?);
+    let manifest = read_manifest(&output)?;
+    let artifacts = manifest_artifacts(&manifest)?;
     let archive = artifacts
         .iter()
-        .find(|item| item.get("byte_length").and_then(serde_json::Value::as_u64) == Some(length))
+        .find(|i| i.get("byte_length").and_then(Value::as_u64) == Some(length))
         .ok_or("large archive missing")?;
-    let file = archive
-        .get("file")
-        .and_then(serde_json::Value::as_str)
-        .ok_or("archive filename missing")?;
     assert_eq!(
-        SourceIdentity::sha256_file(output.join(file))?,
-        SourceIdentity::sha256_file(input)?
+        SourceIdentity::sha256_file(output.join(string_field(archive, "file")?))?,
+        SourceIdentity::sha256_file(&input)?
     );
     assert!(
-        artifacts.iter().any(
-            |item| item.get("sha256").and_then(serde_json::Value::as_str)
-                == Some(l2_workbench::sha256(&png).as_str())
-        ),
-        "validated small member missing; source omissions: {:?}",
-        manifest.pointer("/sources/0/omissions")
+        artifacts
+            .iter()
+            .any(|i| i.get("sha256").and_then(Value::as_str)
+                == Some(l2_workbench::sha256(&png).as_str()))
     );
     Ok(())
 }
 
 #[test]
-#[expect(
-    clippy::too_many_lines,
-    reason = "the source range and member provenance are one end-to-end scenario"
-)]
-fn prefixed_archive_with_overlay_keeps_exact_zip_range_and_member_origin()
--> Result<(), Box<dyn Error>> {
-    let directory = tempfile::tempdir()?;
-    let archive_path = directory.path().join("archive.zip");
-    let input = directory.path().join("prefixed-with-overlay.bin");
-    let output = directory.path().join("result");
+fn prefixed_archive_with_overlay_keeps_exact_zip_range_and_member_origin() -> TestResult {
+    let dir = tempfile::tempdir()?;
+    let archive_path = dir.path().join("archive.zip");
+    let (input, output) = (
+        dir.path().join("prefixed-with-overlay.bin"),
+        dir.path().join("result"),
+    );
     let png = super::structural_png()?;
     write_archive_blocks(&archive_path, 3, &png, 70 * 64)?;
     let mut source = fs::File::create(&input)?;
@@ -307,311 +237,204 @@ fn prefixed_archive_with_overlay_keeps_exact_zip_range_and_member_origin()
     io::copy(&mut fs::File::open(archive_path)?, &mut source)?;
     source.sync_all()?;
     let archive_length = fs::metadata(&input)?.len();
-    let archive_hash = serde_json::to_value(SourceIdentity::sha256_file(&input)?)?
-        .get("value")
-        .and_then(serde_json::Value::as_str)
-        .ok_or("archive digest missing")?
-        .to_owned();
+    let archive_hash = file_sha256(&input)?;
     source.write_all(b"overlay after ZIP boundary")?;
     source.sync_all()?;
-    let options = RefineOptions {
-        input,
-        output: Some(output.clone()),
-        dry_run: false,
-        salvage: false,
-        recovery: RecoveryOptions {
-            no_cache: true,
-            memory_limit: 8 * 1024 * 1024,
-            source_read_limit: 160 * 1024 * 1024,
-            ..RecoveryOptions::default()
-        },
-    };
-    assert!(!super::run(&options, &mut Vec::new())?);
-    let manifest: serde_json::Value =
-        serde_json::from_slice(&fs::read(output.join("manifest.json"))?)?;
-    let artifacts = manifest
-        .get("artifacts")
-        .and_then(serde_json::Value::as_array)
-        .ok_or("artifacts missing")?;
+
+    assert!(!super::run(
+        &budgeted_options(&input, &output, 8, Some(160)),
+        &mut Vec::new()
+    )?);
+    let manifest = read_manifest(&output)?;
+    let artifacts = manifest_artifacts(&manifest)?;
     let archive = artifacts
         .iter()
-        .find(|item| {
-            item.get("sha256").and_then(serde_json::Value::as_str) == Some(archive_hash.as_str())
-        })
+        .find(|i| i.get("sha256").and_then(Value::as_str) == Some(archive_hash.as_str()))
         .ok_or("exact ZIP range missing")?;
     assert_eq!(
-        archive
-            .get("byte_length")
-            .and_then(serde_json::Value::as_u64),
+        archive.get("byte_length").and_then(Value::as_u64),
         Some(archive_length)
     );
     assert_eq!(
         archive
             .pointer("/origins/0/origin/range/length")
-            .and_then(serde_json::Value::as_u64),
+            .and_then(Value::as_u64),
         Some(archive_length)
     );
-    let name = archive
-        .get("file")
-        .and_then(serde_json::Value::as_str)
-        .ok_or("archive filename missing")?;
     assert_eq!(
-        serde_json::to_value(SourceIdentity::sha256_file(output.join(name))?)?
-            .get("value")
-            .and_then(serde_json::Value::as_str),
-        Some(archive_hash.as_str())
+        file_sha256(&output.join(string_field(archive, "file")?))?,
+        archive_hash
     );
     assert_ne!(
         manifest
             .pointer("/sources/0/sha256")
-            .and_then(serde_json::Value::as_str),
+            .and_then(Value::as_str),
         Some(archive_hash.as_str())
     );
     let member = artifacts
         .iter()
-        .find(|item| {
-            item.get("sha256").and_then(serde_json::Value::as_str)
-                == Some(l2_workbench::sha256(&png).as_str())
+        .find(|i| {
+            i.get("sha256").and_then(Value::as_str) == Some(l2_workbench::sha256(&png).as_str())
         })
-        .ok_or("validated member missing")?;
+        .ok_or("member missing")?;
     assert_eq!(
         member
             .pointer("/origins/0/origin/archive_range/length")
-            .and_then(serde_json::Value::as_u64),
+            .and_then(Value::as_u64),
         Some(archive_length)
     );
     Ok(())
 }
 
 #[test]
-fn multiple_plausible_zip_end_boundaries_are_reported_as_partial() -> Result<(), Box<dyn Error>> {
-    let directory = tempfile::tempdir()?;
-    let input = directory.path().join("ambiguous.zip");
-    let output = directory.path().join("result");
+fn multiple_plausible_zip_end_boundaries_are_reported_as_partial() -> TestResult {
+    let dir = tempfile::tempdir()?;
+    let (input, output) = (dir.path().join("ambiguous.zip"), dir.path().join("result"));
     write_large_archive(&input, 4, &super::structural_png()?)?;
     let mut source = fs::OpenOptions::new().append(true).open(&input)?;
     source.write_all(b"PK\x05\x06")?;
     source.write_all(&[0_u8; 18])?;
     source.sync_all()?;
-    let options = RefineOptions {
-        input,
-        output: Some(output.clone()),
-        dry_run: false,
-        salvage: false,
-        recovery: RecoveryOptions {
-            no_cache: true,
-            memory_limit: 8 * 1024 * 1024,
-            source_read_limit: 16 * 1024 * 1024,
-            ..RecoveryOptions::default()
-        },
-    };
-    assert!(!super::run(&options, &mut Vec::new())?);
-    let manifest: serde_json::Value =
-        serde_json::from_slice(&fs::read(output.join("manifest.json"))?)?;
-    assert!(
-        manifest
-            .pointer("/sources/0/omissions")
-            .and_then(serde_json::Value::as_array)
-            .ok_or("omissions missing")?
-            .iter()
-            .any(|item| {
-                item.get("kind").and_then(serde_json::Value::as_str)
-                    == Some("source_range_validation_limit")
-                    && item
-                        .get("reason")
-                        .and_then(serde_json::Value::as_str)
-                        .is_some_and(|reason| reason.contains("multiple ZIP end boundaries"))
-            })
-    );
+    assert!(!super::run(
+        &budgeted_options(&input, &output, 8, Some(16)),
+        &mut Vec::new()
+    )?);
+    assert!(source_omissions(&read_manifest(&output)?)?.iter().any(|i| {
+        i.get("kind").and_then(Value::as_str) == Some("source_range_validation_limit")
+            && i.get("reason")
+                .and_then(Value::as_str)
+                .is_some_and(|r| r.contains("multiple ZIP end boundaries"))
+    }));
     Ok(())
 }
 
 #[test]
-fn zip_before_a_large_overlay_is_found_during_the_source_pass() -> Result<(), Box<dyn Error>> {
-    let directory = tempfile::tempdir()?;
-    let input = directory.path().join("archive-with-overlay.bin");
-    let output = directory.path().join("result");
+fn zip_before_a_large_overlay_is_found_during_the_source_pass() -> TestResult {
+    let dir = tempfile::tempdir()?;
+    let (input, output) = (
+        dir.path().join("archive-with-overlay.bin"),
+        dir.path().join("result"),
+    );
     write_archive_blocks(&input, 5, &super::structural_png()?, 70 * 64)?;
     let archive_length = fs::metadata(&input)?.len();
-    let archive_digest = serde_json::to_value(SourceIdentity::sha256_file(&input)?)?
-        .get("value")
-        .and_then(serde_json::Value::as_str)
-        .ok_or("archive digest missing")?
-        .to_owned();
+    let archive_digest = file_sha256(&input)?;
     let mut source = fs::OpenOptions::new().append(true).open(&input)?;
     for _ in 0..64 {
         source.write_all(&[0_u8; 16 * 1024])?;
     }
     source.sync_all()?;
     let source_length = fs::metadata(&input)?.len();
-    let options = RefineOptions {
-        input,
-        output: Some(output.clone()),
-        dry_run: false,
-        salvage: false,
-        recovery: RecoveryOptions {
-            no_cache: true,
-            memory_limit: 192 * 1024 * 1024,
-            source_read_limit: 160 * 1024 * 1024,
-            ..RecoveryOptions::default()
-        },
-    };
     let job = Job::new("large ZIP overlay");
-    assert!(!super::run_with_job(&options, &mut Vec::new(), &job)?);
-    let reads = job
-        .snapshot()?
-        .counters
-        .get(&Counter::SourceReadBytes)
-        .copied()
-        .ok_or("read counter missing")?;
+    assert!(!super::run_with_job(
+        &budgeted_options(&input, &output, 192, Some(160)),
+        &mut Vec::new(),
+        &job
+    )?);
+    let reads = read_counter(&job)?;
     assert!(
         reads >= source_length + archive_length
             && reads <= source_length + archive_length + 1024 * 1024
     );
-    let manifest: serde_json::Value =
-        serde_json::from_slice(&fs::read(output.join("manifest.json"))?)?;
-    let artifact = manifest
-        .get("artifacts")
-        .and_then(serde_json::Value::as_array)
-        .ok_or("artifacts missing")?
+    let manifest = read_manifest(&output)?;
+    let artifact = manifest_artifacts(&manifest)?
         .iter()
-        .find(|item| {
-            item.get("sha256").and_then(serde_json::Value::as_str) == Some(archive_digest.as_str())
-        })
-        .ok_or("ZIP before large overlay was missed")?;
+        .find(|i| i.get("sha256").and_then(Value::as_str) == Some(archive_digest.as_str()))
+        .ok_or("ZIP before large overlay missed")?;
     assert_eq!(
-        artifact
-            .get("byte_length")
-            .and_then(serde_json::Value::as_u64),
+        artifact.get("byte_length").and_then(Value::as_u64),
         Some(archive_length)
     );
     Ok(())
 }
 
 #[test]
-#[expect(
-    clippy::too_many_lines,
-    reason = "the end-to-end assertions share one source and result"
-)]
-fn file_backed_zip_publishes_exact_archive_and_validated_small_member() -> Result<(), Box<dyn Error>>
-{
-    let directory = tempfile::tempdir()?;
-    let input = directory.path().join("large.zip");
-    let output = directory.path().join("result");
+fn file_backed_zip_publishes_exact_archive_and_handles_read_limit() -> TestResult {
+    let dir = tempfile::tempdir()?;
+    let input = dir.path().join("large.zip");
     let png = super::structural_png()?;
     write_large_archive(&input, 0, &png)?;
     let length = fs::metadata(&input)?.len();
-    let source_hash = serde_json::to_value(SourceIdentity::sha256_file(&input)?)?
-        .get("value")
-        .and_then(serde_json::Value::as_str)
-        .ok_or("source digest missing")?
-        .to_owned();
-    let options = RefineOptions {
-        input: input.clone(),
-        output: Some(output.clone()),
-        dry_run: false,
-        salvage: false,
-        recovery: RecoveryOptions {
-            no_cache: true,
-            memory_limit: 8 * 1024 * 1024,
-            source_read_limit: 16 * 1024 * 1024,
-            ..RecoveryOptions::default()
-        },
-    };
-    let job = Job::new("large archive refinement");
-    assert!(!super::run_with_job(&options, &mut Vec::new(), &job)?);
-    let manifest: serde_json::Value =
-        serde_json::from_slice(&fs::read(output.join("manifest.json"))?)?;
+    let source_hash = file_sha256(&input)?;
+
+    // Sufficient budget publishes exact archive and small PNG member
+    let out_ok = dir.path().join("ok");
+    let opts_ok = budgeted_options(&input, &out_ok, 8, Some(16));
+    let job_ok = Job::new("large archive refinement");
+    assert!(!super::run_with_job(&opts_ok, &mut Vec::new(), &job_ok)?);
+    let manifest = read_manifest(&out_ok)?;
     assert_eq!(
         manifest
             .pointer("/sources/0/sha256")
-            .and_then(serde_json::Value::as_str),
+            .and_then(Value::as_str),
         Some(source_hash.as_str())
     );
-    let artifacts = manifest
-        .get("artifacts")
-        .and_then(serde_json::Value::as_array)
-        .ok_or("artifacts missing")?;
+    let artifacts = manifest_artifacts(&manifest)?;
     let archive = artifacts
         .iter()
-        .find(|item| {
-            item.get("sha256").and_then(serde_json::Value::as_str) == Some(source_hash.as_str())
-        })
-        .ok_or("original ZIP missing")?;
+        .find(|i| i.get("sha256").and_then(Value::as_str) == Some(source_hash.as_str()))
+        .ok_or("ZIP missing")?;
     assert_eq!(
-        archive
-            .get("byte_length")
-            .and_then(serde_json::Value::as_u64),
+        archive.get("byte_length").and_then(Value::as_u64),
         Some(length)
     );
-    let filename = archive
-        .get("file")
-        .and_then(serde_json::Value::as_str)
-        .ok_or("archive filename missing")?;
-    assert!(
-        Path::new(filename)
-            .extension()
-            .is_some_and(|ext| ext == "zip")
-    );
+    let filename = string_field(archive, "file")?;
+    assert!(Path::new(filename).extension().is_some_and(|e| e == "zip"));
     assert_eq!(
-        SourceIdentity::sha256_file(output.join(filename))?,
+        SourceIdentity::sha256_file(out_ok.join(filename))?,
         SourceIdentity::sha256_file(&input)?
     );
-    assert!(artifacts.iter().any(|item| {
-        item.get("sha256").and_then(serde_json::Value::as_str)
-            == Some(l2_workbench::sha256(&png).as_str())
-            && item
-                .get("file")
-                .and_then(serde_json::Value::as_str)
-                .is_some_and(|name| Path::new(name).extension().is_some_and(|ext| ext == "png"))
+    assert!(artifacts.iter().any(|i| {
+        i.get("sha256").and_then(Value::as_str) == Some(l2_workbench::sha256(&png).as_str())
+            && i.get("file")
+                .and_then(Value::as_str)
+                .is_some_and(|n| Path::new(n).extension().is_some_and(|e| e == "png"))
     }));
     assert!(
-        manifest
-            .pointer("/sources/0/omissions")
-            .and_then(serde_json::Value::as_array)
-            .ok_or("source omissions missing")?
+        source_omissions(&manifest)?
             .iter()
-            .any(|item| item.get("kind").and_then(serde_json::Value::as_str) == Some("zip_member"))
+            .any(|i| i.get("kind").and_then(Value::as_str) == Some("zip_member"))
     );
-    let source_reads = job
-        .snapshot()?
-        .counters
-        .get(&Counter::SourceReadBytes)
-        .copied()
-        .ok_or("read counter missing")?;
-    assert!(source_reads >= length * 2 && source_reads <= options.recovery.source_read_limit);
+    let reads = read_counter(&job_ok)?;
+    assert!(reads >= length * 2 && reads <= opts_ok.recovery.source_read_limit);
+
+    // Tight read limit reports omission but still keeps small member
+    let out_lim = dir.path().join("lim");
+    let opts_lim = budgeted_options(&input, &out_lim, 8, Some(7));
+    let job_lim = Job::new("archive copy limit");
+    assert!(!super::run_with_job(&opts_lim, &mut Vec::new(), &job_lim)?);
+    let m2 = read_manifest(&out_lim)?;
+    let a2 = manifest_artifacts(&m2)?;
+    assert!(
+        !a2.iter()
+            .any(|i| i.get("byte_length").and_then(Value::as_u64) == Some(length))
+    );
+    assert!(
+        a2.iter().any(|i| i.get("sha256").and_then(Value::as_str)
+            == Some(l2_workbench::sha256(&png).as_str()))
+    );
+    assert!(
+        source_omissions(&m2)?.iter().any(
+            |i| i.get("kind").and_then(Value::as_str) == Some("source_range_output_read_limit")
+        )
+    );
+    assert!(read_counter(&job_lim)? <= opts_lim.recovery.source_read_limit);
     Ok(())
 }
 
 #[cfg(target_os = "linux")]
 #[test]
-#[expect(
-    clippy::too_many_lines,
-    reason = "the isolated run and its read accounting form one scenario"
-)]
-fn multiple_file_backed_archives_count_metadata_and_publication_reads() -> Result<(), Box<dyn Error>>
-{
-    const CHILD_MARKER: &str = "L2_TEST_MULTIPLE_ARCHIVE_READS_CHILD";
-    if std::env::var_os(CHILD_MARKER).is_none() {
-        let output = std::process::Command::new(std::env::current_exe()?)
-            .args(["refine::tests::large_formats::multiple_file_backed_archives_count_metadata_and_publication_reads", "--exact"])
-            .env(CHILD_MARKER, "1")
-            .output()?;
-        assert!(
-            output.status.success(),
-            "child failed: {}{}",
-            String::from_utf8_lossy(&output.stdout),
-            String::from_utf8_lossy(&output.stderr)
-        );
+fn multiple_file_backed_archives_count_metadata_and_publication_reads() -> TestResult {
+    if super::reexec_if_parent(
+        "L2_TEST_MULTIPLE_ARCHIVE_READS_CHILD",
+        "refine::tests::large_formats::multiple_file_backed_archives_count_metadata_and_publication_reads",
+    )? {
         return Ok(());
     }
-    let directory = tempfile::tempdir()?;
-    let input = directory.path().join("inputs");
-    let output = directory.path().join("result");
+    let dir = tempfile::tempdir()?;
+    let (input, output) = (dir.path().join("inputs"), dir.path().join("result"));
     fs::create_dir(&input)?;
     let png = super::structural_png()?;
-    let first = input.join("first.zip");
-    let second = input.join("second.zip");
+    let (first, second) = (input.join("first.zip"), input.join("second.zip"));
     write_large_archive(&first, 0, &png)?;
     write_large_archive(&second, 1, &png)?;
     let total_length = fs::metadata(&first)?.len() + fs::metadata(&second)?.len();
@@ -625,124 +448,30 @@ fn multiple_file_backed_archives_count_metadata_and_publication_reads() -> Resul
             ]
         }))?,
     )?;
-    let options = RefineOptions {
-        input,
-        output: Some(output.clone()),
-        dry_run: false,
-        salvage: false,
-        recovery: RecoveryOptions {
-            no_cache: true,
-            memory_limit: 8 * 1024 * 1024,
-            source_read_limit: 30 * 1024 * 1024,
-            ..RecoveryOptions::default()
-        },
-    };
+    let options = budgeted_options(&input, &output, 8, Some(30));
     let job = Job::new("multiple file-backed archive reads");
     let before = super::range_analysis::process_read_bytes()?;
     assert!(!super::run_with_job(&options, &mut Vec::new(), &job)?);
     let observed = super::range_analysis::process_read_bytes()? - before;
-    let reads = job
-        .snapshot()?
-        .counters
-        .get(&Counter::SourceReadBytes)
-        .copied()
-        .ok_or("read counter missing")?;
+    let reads = read_counter(&job)?;
+    assert!(reads > 2 * total_length && reads <= options.recovery.source_read_limit);
     assert!(
-        reads > 2 * total_length,
-        "metadata reads were not counted: {reads}"
-    );
-    assert!(reads <= options.recovery.source_read_limit);
-    assert!(
-        observed >= reads.saturating_sub(16),
+        observed >= reads.saturating_sub(16) && observed <= reads + 128 * 1024,
         "accounted {reads}, observed {observed}"
     );
-    assert!(
-        observed <= reads + 128 * 1024,
-        "accounted {reads}, observed {observed}"
-    );
-    let manifest: serde_json::Value =
-        serde_json::from_slice(&fs::read(output.join("manifest.json"))?)?;
-    let artifacts = manifest
-        .get("artifacts")
-        .and_then(serde_json::Value::as_array)
-        .ok_or("artifacts missing")?;
+
+    let manifest = read_manifest(&output)?;
+    let artifacts = manifest_artifacts(&manifest)?;
     for path in [first, second] {
-        let digest = serde_json::to_value(SourceIdentity::sha256_file(&path)?)?
-            .get("value")
-            .and_then(serde_json::Value::as_str)
-            .ok_or("digest missing")?
-            .to_owned();
+        let digest = file_sha256(&path)?;
         let artifact = artifacts
             .iter()
-            .find(|item| {
-                item.get("sha256").and_then(serde_json::Value::as_str) == Some(digest.as_str())
-            })
+            .find(|i| i.get("sha256").and_then(Value::as_str) == Some(digest.as_str()))
             .ok_or("archive missing")?;
-        let filename = artifact
-            .get("file")
-            .and_then(serde_json::Value::as_str)
-            .ok_or("filename missing")?;
         assert_eq!(
-            SourceIdentity::sha256_file(output.join(filename))?,
-            SourceIdentity::sha256_file(path)?
+            SourceIdentity::sha256_file(output.join(string_field(artifact, "file")?))?,
+            SourceIdentity::sha256_file(&path)?
         );
     }
-    Ok(())
-}
-
-#[test]
-fn archive_copy_over_read_limit_reports_omission_but_keeps_small_member()
--> Result<(), Box<dyn Error>> {
-    let directory = tempfile::tempdir()?;
-    let input = directory.path().join("large.zip");
-    let output = directory.path().join("result");
-    let png = super::structural_png()?;
-    write_large_archive(&input, 0, &png)?;
-    let length = fs::metadata(&input)?.len();
-    let options = RefineOptions {
-        input,
-        output: Some(output.clone()),
-        dry_run: false,
-        salvage: false,
-        recovery: RecoveryOptions {
-            no_cache: true,
-            memory_limit: 8 * 1024 * 1024,
-            source_read_limit: 7 * 1024 * 1024,
-            ..RecoveryOptions::default()
-        },
-    };
-    let job = Job::new("archive copy limit");
-    assert!(!super::run_with_job(&options, &mut Vec::new(), &job)?);
-    let manifest: serde_json::Value =
-        serde_json::from_slice(&fs::read(output.join("manifest.json"))?)?;
-    let artifacts = manifest
-        .get("artifacts")
-        .and_then(serde_json::Value::as_array)
-        .ok_or("artifacts missing")?;
-    assert!(
-        !artifacts.iter().any(
-            |item| item.get("byte_length").and_then(serde_json::Value::as_u64) == Some(length)
-        )
-    );
-    assert!(artifacts.iter().any(
-        |item| item.get("sha256").and_then(serde_json::Value::as_str)
-            == Some(l2_workbench::sha256(&png).as_str())
-    ));
-    assert!(
-        manifest
-            .pointer("/sources/0/omissions")
-            .and_then(serde_json::Value::as_array)
-            .ok_or("omissions missing")?
-            .iter()
-            .any(|item| item.get("kind").and_then(serde_json::Value::as_str)
-                == Some("source_range_output_read_limit"))
-    );
-    let reads = job
-        .snapshot()?
-        .counters
-        .get(&Counter::SourceReadBytes)
-        .copied()
-        .ok_or("read counter missing")?;
-    assert!(reads <= options.recovery.source_read_limit);
     Ok(())
 }

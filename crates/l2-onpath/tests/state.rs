@@ -1,4 +1,6 @@
 // Keep state coverage in one integration crate while grouping each behavior
+#[path = "state/arp_plan.rs"]
+mod arp_plan;
 #[path = "state/budget.rs"]
 mod budget;
 #[path = "state/evaluation.rs"]

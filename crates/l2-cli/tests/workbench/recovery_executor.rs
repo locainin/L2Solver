@@ -50,91 +50,94 @@ fn bounded_xor_search_is_not_counted_as_a_complete_negative() -> Result<(), Box<
     Ok(())
 }
 
+fn transform_status_omission_cases() -> [(RecoveryOmission, Option<bool>, bool, Option<bool>); 6] {
+    [
+        (
+            RecoveryOmission::TransformDiscoveryAnalysis {
+                input_node_id: 7,
+                omitted_candidates: 1,
+                omitted_reports: 0,
+            },
+            Some(true),
+            false,
+            Some(true),
+        ),
+        (
+            RecoveryOmission::TransformProposalAssociations {
+                report_node_id: 12,
+                input_node_id: 7,
+                used: 1,
+                limit: 1,
+                requested: 1,
+                omitted_count: 1,
+            },
+            None,
+            false,
+            Some(true),
+        ),
+        (
+            RecoveryOmission::TransformDiscoveryAnalysis {
+                input_node_id: 8,
+                omitted_candidates: 0,
+                omitted_reports: 2,
+            },
+            None,
+            true,
+            Some(false),
+        ),
+        (
+            RecoveryOmission::ResourceExhausted {
+                task: RecoveryTask::TransformDiscovery,
+                input_node_ids: vec![8],
+                resource: RecoveryResource::OutputBytes,
+                limit: 1,
+                used: 1,
+                requested: 1,
+            },
+            None,
+            true,
+            Some(false),
+        ),
+        (
+            RecoveryOmission::ResourceExhausted {
+                task: RecoveryTask::TransformDiscovery,
+                input_node_ids: vec![9],
+                resource: RecoveryResource::WorkBytes,
+                limit: 1,
+                used: 0,
+                requested: 2,
+            },
+            None,
+            false,
+            Some(true),
+        ),
+        (
+            RecoveryOmission::FramingDiscoveryInputs {
+                source_id: Some("source".to_owned()),
+                omitted_runs: 1,
+                reason_counts: BTreeMap::default(),
+            },
+            Some(false),
+            true,
+            None,
+        ),
+    ]
+}
+
 #[test]
 fn recovery_status_separates_transform_search_and_report_omissions() {
-    let candidate_omission = RecoveryOmission::TransformDiscoveryAnalysis {
-        input_node_id: 7,
-        omitted_candidates: 1,
-        omitted_reports: 0,
-    };
-    assert!(!search_exhaustive_within_plan(std::slice::from_ref(
-        &candidate_omission
-    )));
-    assert!(discovery_input_coverage_complete(std::slice::from_ref(
-        &candidate_omission
-    )));
-    assert!(report_details_complete(std::slice::from_ref(
-        &candidate_omission
-    )));
-
-    let association_omission = RecoveryOmission::TransformProposalAssociations {
-        report_node_id: 12,
-        input_node_id: 7,
-        used: 1,
-        limit: 1,
-        requested: 1,
-        omitted_count: 1,
-    };
-    assert!(!search_exhaustive_within_plan(std::slice::from_ref(
-        &association_omission
-    )));
-    assert!(report_details_complete(std::slice::from_ref(
-        &association_omission
-    )));
-
-    let report_omission = RecoveryOmission::TransformDiscoveryAnalysis {
-        input_node_id: 8,
-        omitted_candidates: 0,
-        omitted_reports: 2,
-    };
-    assert!(search_exhaustive_within_plan(std::slice::from_ref(
-        &report_omission
-    )));
-    assert!(!report_details_complete(std::slice::from_ref(
-        &report_omission
-    )));
-
-    let report_output_exhaustion = RecoveryOmission::ResourceExhausted {
-        task: RecoveryTask::TransformDiscovery,
-        input_node_ids: vec![8],
-        resource: RecoveryResource::OutputBytes,
-        limit: 1,
-        used: 1,
-        requested: 1,
-    };
-    assert!(search_exhaustive_within_plan(std::slice::from_ref(
-        &report_output_exhaustion
-    )));
-    assert!(!report_details_complete(std::slice::from_ref(
-        &report_output_exhaustion
-    )));
-
-    let transform_work_exhaustion = RecoveryOmission::ResourceExhausted {
-        task: RecoveryTask::TransformDiscovery,
-        input_node_ids: vec![9],
-        resource: RecoveryResource::WorkBytes,
-        limit: 1,
-        used: 0,
-        requested: 2,
-    };
-    assert!(!search_exhaustive_within_plan(std::slice::from_ref(
-        &transform_work_exhaustion
-    )));
-    assert!(report_details_complete(std::slice::from_ref(
-        &transform_work_exhaustion
-    )));
-
-    let input_omission = RecoveryOmission::FramingDiscoveryInputs {
-        source_id: Some("source".to_owned()),
-        omitted_runs: 1,
-        reason_counts: BTreeMap::default(),
-    };
-    assert!(!discovery_input_coverage_complete(std::slice::from_ref(
-        &input_omission
-    )));
-    assert!(search_exhaustive_within_plan(std::slice::from_ref(
-        &input_omission
-    )));
+    for (omission, exp_input_cov, exp_exhaustive, exp_report_details) in
+        transform_status_omission_cases()
+    {
+        let slice = std::slice::from_ref(&omission);
+        assert_eq!(search_exhaustive_within_plan(slice), exp_exhaustive);
+        if let Some(exp) = exp_input_cov {
+            assert_eq!(discovery_input_coverage_complete(slice), exp);
+        }
+        if let Some(exp) = exp_report_details {
+            assert_eq!(report_details_complete(slice), exp);
+        }
+    }
 }
 
 #[test]
@@ -211,8 +214,7 @@ fn shared_origin_context() -> Result<(), Box<dyn Error>> {
 }
 
 #[test]
-fn recovery_transaction_deduplicates_edges_and_restores_lookup_on_rollback()
--> Result<(), Box<dyn Error>> {
+fn recovery_transaction_deduplicates_edges_and_rolls_back() -> Result<(), Box<dyn Error>> {
     let mut case = Case::new();
     let from = case.add_node("first", None, Vec::new(), json!({}))?;
     let to = case.add_node("second", None, Vec::new(), json!({}))?;
@@ -223,132 +225,90 @@ fn recovery_transaction_deduplicates_edges_and_restores_lookup_on_rollback()
         status: EvidenceStatus::Observed,
         reason: "first reason".to_owned(),
     };
-    let mut alternate = edge.clone();
-    alternate.reason = "second reason".to_owned();
+    let mut alt = edge.clone();
+    alt.reason = "second reason".to_owned();
     case.add_edge(edge.clone())?;
-    let plan = RecoveryPlan::default();
-    let execution_policy = policy();
-    let mut executor = super::test_support::build_executor(&mut case, &plan, &execution_policy)?;
-
-    let rolled_back = executor.case_transaction(|case| {
-        super::evidence::add_transaction_edge(case, edge.clone())?;
-        super::evidence::add_transaction_edge(case, alternate.clone())?;
-        super::evidence::add_transaction_edge(case, alternate.clone())?;
-        assert_eq!(case.edges().len(), 2);
-        Err::<(), _>(RecoveryExecutionError::Evidence(EvidenceError::InvalidJson))
-    });
-    assert!(rolled_back.is_err());
-    assert_eq!(executor.case.edges().len(), 1);
-    assert!(!executor.case.contains_exact_edge(
-        from,
-        to,
-        &alternate.relation,
-        alternate.status,
-        &alternate.reason,
-    ));
-
-    executor.case_transaction(|case| {
-        super::evidence::add_transaction_edge(case, edge.clone())?;
-        super::evidence::add_transaction_edge(case, alternate.clone())?;
-        super::evidence::add_transaction_edge(case, alternate.clone())
+    let (plan, pol) = (RecoveryPlan::default(), policy());
+    let mut ex = super::test_support::build_executor(&mut case, &plan, &pol)?;
+    assert!(
+        ex.case_transaction(|c| {
+            super::evidence::add_transaction_edge(c, edge.clone())?;
+            super::evidence::add_transaction_edge(c, alt.clone())?;
+            super::evidence::add_transaction_edge(c, alt.clone())?;
+            assert_eq!(c.edges().len(), 2);
+            Err::<(), _>(RecoveryExecutionError::Evidence(EvidenceError::InvalidJson))
+        })
+        .is_err()
+    );
+    assert_eq!(ex.case.edges().len(), 1);
+    assert!(
+        !ex.case
+            .contains_exact_edge(from, to, &alt.relation, alt.status, &alt.reason)
+    );
+    ex.case_transaction(|c| {
+        super::evidence::add_transaction_edge(c, edge.clone())?;
+        super::evidence::add_transaction_edge(c, alt.clone())?;
+        super::evidence::add_transaction_edge(c, alt.clone())
     })?;
-    assert_eq!(executor.case.edges().len(), 2);
+    assert_eq!(ex.case.edges().len(), 2);
     Ok(())
 }
 
 #[test]
-fn repeated_contextual_decoding_view_reuses_the_same_provenance_node() -> Result<(), Box<dyn Error>>
-{
+fn contextual_decoding_view_reuses_repairs_and_rolls_back_on_quota() -> Result<(), Box<dyn Error>> {
+    let (plan, pol) = (RecoveryPlan::default(), policy());
+
+    // Repeated view reuses node; different inputs/receipts allocate distinct views
     let mut case = Case::new();
-    let input_node = case.add_bytes_node("source", b"input", Vec::new(), json!({}))?;
-    let output_node = case.add_bytes_node("decoding_output", b"output", Vec::new(), json!({}))?;
-    let receipt_node = case.add_node("transform_receipt", None, Vec::new(), json!({}))?;
-    let other_input_node = case.add_bytes_node("source", b"other input", Vec::new(), json!({}))?;
-    let other_receipt_node = case.add_node("transform_receipt", None, Vec::new(), json!({}))?;
-    let plan = RecoveryPlan::default();
-    let execution_policy = policy();
-    let mut executor = super::test_support::build_executor(&mut case, &plan, &execution_policy)?;
+    let i1 = case.add_bytes_node("source", b"input", Vec::new(), json!({}))?;
+    let out = case.add_bytes_node("decoding_output", b"output", Vec::new(), json!({}))?;
+    let r1 = case.add_node("transform_receipt", None, Vec::new(), json!({}))?;
+    let i2 = case.add_bytes_node("source", b"other input", Vec::new(), json!({}))?;
+    let r2 = case.add_node("transform_receipt", None, Vec::new(), json!({}))?;
+    let mut ex = super::test_support::build_executor(&mut case, &plan, &pol)?;
+    let v1 = ex.contextual_decoding_view(out, r1, i1)?;
+    let (n1, e1) = (ex.case.nodes().len(), ex.case.edges().len());
+    assert_eq!(ex.contextual_decoding_view(out, r1, i1)?, v1);
+    assert_eq!((ex.case.nodes().len(), ex.case.edges().len()), (n1, e1));
+    let vi = ex.contextual_decoding_view(out, r1, i2)?;
+    let vr = ex.contextual_decoding_view(out, r2, i1)?;
+    assert!(vi != v1 && vr != v1 && vi != vr);
+    assert_eq!(
+        (ex.case.nodes().len(), ex.case.edges().len()),
+        (n1 + 2, e1 + 6)
+    );
 
-    let first_view = executor.contextual_decoding_view(output_node, receipt_node, input_node)?;
-    let node_count_after_first = executor.case.nodes().len();
-    let edge_count_after_first = executor.case.edges().len();
-    let repeated_view = executor.contextual_decoding_view(output_node, receipt_node, input_node)?;
-
-    assert_eq!(repeated_view, first_view);
-    assert_eq!(executor.case.nodes().len(), node_count_after_first);
-    assert_eq!(executor.case.edges().len(), edge_count_after_first);
-
-    let other_input_view =
-        executor.contextual_decoding_view(output_node, receipt_node, other_input_node)?;
-    let other_receipt_view =
-        executor.contextual_decoding_view(output_node, other_receipt_node, input_node)?;
-    assert_ne!(other_input_view, first_view);
-    assert_ne!(other_receipt_view, first_view);
-    assert_ne!(other_input_view, other_receipt_view);
-    assert_eq!(executor.case.nodes().len(), node_count_after_first + 2);
-    assert_eq!(executor.case.edges().len(), edge_count_after_first + 6);
-    Ok(())
-}
-
-#[test]
-fn contextual_decoding_view_reuses_a_preindexed_node_and_repairs_links()
--> Result<(), Box<dyn Error>> {
+    // Preindexed view is reused and links repaired
     let mut case = Case::new();
-    let input_node = case.add_bytes_node("source", b"input", Vec::new(), json!({}))?;
-    let output_node = case.add_bytes_node("decoding_output", b"output", Vec::new(), json!({}))?;
-    let receipt_node = case.add_node("transform_receipt", None, Vec::new(), json!({}))?;
-    let existing_view = case.add_bytes_node(
+    let inp = case.add_bytes_node("source", b"input", Vec::new(), json!({}))?;
+    let out = case.add_bytes_node("decoding_output", b"output", Vec::new(), json!({}))?;
+    let rc = case.add_node("transform_receipt", None, Vec::new(), json!({}))?;
+    let existing = case.add_bytes_node(
         "decoding_output",
         b"output",
         Vec::new(),
         json!({
-            "external_acceptance":"not_tested",
-            "shared_transform_receipt":receipt_node,
-            "source_input_node":input_node
+            "external_acceptance":"not_tested","shared_transform_receipt":rc,"source_input_node":inp
         }),
     )?;
-    let plan = RecoveryPlan::default();
-    let execution_policy = policy();
-    let mut executor = super::test_support::build_executor(&mut case, &plan, &execution_policy)?;
-    let node_count_before = executor.case.nodes().len();
+    let mut ex = super::test_support::build_executor(&mut case, &plan, &pol)?;
+    let nb = ex.case.nodes().len();
+    assert_eq!(ex.contextual_decoding_view(out, rc, inp)?, existing);
+    assert_eq!(ex.contextual_decoding_view(out, rc, inp)?, existing);
+    assert_eq!((ex.case.nodes().len(), ex.case.edges().len()), (nb, 3));
 
-    let view = executor.contextual_decoding_view(output_node, receipt_node, input_node)?;
-    let repeated_view = executor.contextual_decoding_view(output_node, receipt_node, input_node)?;
-
-    assert_eq!(view, existing_view);
-    assert_eq!(repeated_view, existing_view);
-    assert_eq!(executor.case.nodes().len(), node_count_before);
-    assert_eq!(executor.case.edges().len(), 3);
-    Ok(())
-}
-
-#[test]
-fn failed_contextual_decoding_view_commit_does_not_cache_rolled_back_node()
--> Result<(), Box<dyn Error>> {
+    // Failed view commit does not cache rolled-back node
     let mut case = Case::new();
-    let input_node = case.add_bytes_node("source", b"input", Vec::new(), json!({}))?;
-    let output_node = case.add_bytes_node("decoding_output", b"output", Vec::new(), json!({}))?;
-    let receipt_node = case.add_node("transform_receipt", None, Vec::new(), json!({}))?;
-    fill_edges_to_quota(&mut case, input_node, MAX_EDGES - 2)?;
-    let plan = RecoveryPlan::default();
-    let execution_policy = policy();
-    let mut executor = super::test_support::build_executor(&mut case, &plan, &execution_policy)?;
-    let before = executor.case.try_clone()?;
-    let key = super::contextual_view_key(&blob_id(b"output"), receipt_node, input_node)?;
-
-    assert!(
-        executor
-            .contextual_decoding_view(output_node, receipt_node, input_node)
-            .is_err()
-    );
-
-    assert_eq!(*executor.case, before);
-    assert!(
-        !executor
-            .case_index
-            .contextual_decoding_views
-            .contains_key(&key)
-    );
+    let inp = case.add_bytes_node("source", b"input", Vec::new(), json!({}))?;
+    let out = case.add_bytes_node("decoding_output", b"output", Vec::new(), json!({}))?;
+    let rc = case.add_node("transform_receipt", None, Vec::new(), json!({}))?;
+    fill_edges_to_quota(&mut case, inp, MAX_EDGES - 2)?;
+    let mut ex = super::test_support::build_executor(&mut case, &plan, &pol)?;
+    let before = ex.case.try_clone()?;
+    let key = super::contextual_view_key(&blob_id(b"output"), rc, inp)?;
+    assert!(ex.contextual_decoding_view(out, rc, inp).is_err());
+    assert_eq!(*ex.case, before);
+    assert!(!ex.case_index.contextual_decoding_views.contains_key(&key));
     Ok(())
 }
 
@@ -2105,121 +2065,71 @@ fn contextual_frame_view_count(case: &Case) -> usize {
 }
 
 #[test]
-fn record_batch_input_limit_keeps_singletons() -> Result<(), Box<dyn Error>> {
+fn record_batch_input_and_origin_limits_keep_singletons() -> Result<(), Box<dyn Error>> {
     let bytes = framed_record_bytes();
-    let mut case = Case::new();
-    mapped_tcp_run(&mut case, &bytes, b"framed record slots")?;
     let schema = framed_record_schema()?;
     let plan = RecoveryPlan {
         framings: vec![FramingKind::FixedSize { bytes: 8 }],
         record_schemas: vec![schema.clone()],
         ..RecoveryPlan::default()
     };
-    let mut execution_policy = policy();
-    execution_policy.resources.max_inputs_per_candidate = 1;
-
-    let outcome = execute(&mut case, &plan, &execution_policy)?;
-
-    assert!(outcome.omissions.iter().any(|omission| {
-        matches!(
-            omission,
-            RecoveryOmission::ResourceExhausted {
-                task: RecoveryTask::AssembleRecords(selected),
-                resource: RecoveryResource::InputCount,
-                ..
-            } if selected == &schema
-        )
-    }));
-    let singleton_batches = outcome
-        .candidates
-        .iter()
-        .filter(|candidate| {
-            candidate.task() == &RecoveryTask::AssembleRecords(schema.clone())
-                && candidate.inputs().len() == 1
-                && candidate.inputs().first().is_some_and(|input| {
-                    input.origin_node_ids().first().is_some_and(|origin| {
-                        case.nodes()
-                            .iter()
-                            .any(|node| node.id == *origin && node.kind == "custom_protocol_frame")
-                    })
-                })
-                && matches!(
-                    candidate.state(),
-                    RecoveryCandidateState::Finished {
-                        result: RecoveryResult::Derived { .. },
-                        ..
-                    }
-                )
-        })
-        .count();
-    assert_eq!(singleton_batches, 2);
-    Ok(())
-}
-
-#[test]
-fn record_batch_origin_limit_keeps_singletons() -> Result<(), Box<dyn Error>> {
-    let bytes = framed_record_bytes();
-    let mut case = Case::new();
-    mapped_tcp_run(&mut case, &bytes, b"framed record origins")?;
-    let schema = framed_record_schema()?;
-    let plan = RecoveryPlan {
-        framings: vec![FramingKind::FixedSize { bytes: 8 }],
-        record_schemas: vec![schema.clone()],
-        ..RecoveryPlan::default()
-    };
-    let mut execution_policy = policy();
-    execution_policy.resources.max_inputs_per_candidate = 2;
-    execution_policy.resources.max_origins_per_candidate = 1;
-
-    let outcome = execute(&mut case, &plan, &execution_policy)?;
-
-    assert!(outcome.omissions.iter().any(|omission| {
-        matches!(
-            omission,
-            RecoveryOmission::ResourceExhausted {
-                task: RecoveryTask::AssembleRecords(selected),
-                input_node_ids,
-                resource: RecoveryResource::OriginCount,
-                limit: 1,
-                requested: 2,
-                ..
-            } if selected == &schema && input_node_ids.len() == 2
-        )
-    }));
-    let singleton_batches = outcome
-        .candidates
-        .iter()
-        .filter(|candidate| {
-            candidate.task() == &RecoveryTask::AssembleRecords(schema.clone())
-                && candidate.inputs().len() == 1
-                && candidate.inputs().first().is_some_and(|input| {
-                    input.origin_node_ids().first().is_some_and(|origin| {
-                        case.nodes()
-                            .iter()
-                            .any(|node| node.id == *origin && node.kind == "custom_protocol_frame")
-                    })
-                })
-                && matches!(
-                    candidate.state(),
-                    RecoveryCandidateState::Finished {
-                        result: RecoveryResult::Derived { .. },
-                        ..
-                    }
-                )
-        })
-        .count();
-    assert_eq!(singleton_batches, 2);
-    assert!(!outcome.candidates.iter().any(|candidate| {
-        candidate.task() == &RecoveryTask::AssembleRecords(schema.clone())
-            && candidate.inputs().len() == 2
-            && matches!(
-                candidate.state(),
-                RecoveryCandidateState::Finished {
-                    result: RecoveryResult::Derived { .. },
-                    ..
-                }
-            )
-    }));
+    for origin_limit in [false, true] {
+        let mut case = Case::new();
+        mapped_tcp_run(&mut case, &bytes, b"framed record slots")?;
+        let mut pol = policy();
+        if origin_limit {
+            pol.resources.max_inputs_per_candidate = 2;
+            pol.resources.max_origins_per_candidate = 1;
+        } else {
+            pol.resources.max_inputs_per_candidate = 1;
+        }
+        let outcome = execute(&mut case, &plan, &pol)?;
+        if origin_limit {
+            assert!(outcome.omissions.iter().any(|o| matches!(
+                o,
+                RecoveryOmission::ResourceExhausted { task: RecoveryTask::AssembleRecords(s), input_node_ids, resource: RecoveryResource::OriginCount, limit: 1, requested: 2, .. }
+                    if s == &schema && input_node_ids.len() == 2
+            )));
+            assert!(!outcome.candidates.iter().any(|c| {
+                c.task() == &RecoveryTask::AssembleRecords(schema.clone())
+                    && c.inputs().len() == 2
+                    && matches!(
+                        c.state(),
+                        RecoveryCandidateState::Finished {
+                            result: RecoveryResult::Derived { .. },
+                            ..
+                        }
+                    )
+            }));
+        } else {
+            assert!(outcome.omissions.iter().any(|o| matches!(
+                o, RecoveryOmission::ResourceExhausted { task: RecoveryTask::AssembleRecords(s), resource: RecoveryResource::InputCount, .. } if s == &schema
+            )));
+        }
+        let singletons = outcome
+            .candidates
+            .iter()
+            .filter(|c| {
+                c.task() == &RecoveryTask::AssembleRecords(schema.clone())
+                    && c.inputs().len() == 1
+                    && c.inputs()
+                        .first()
+                        .and_then(|i| i.origin_node_ids().first())
+                        .is_some_and(|id| {
+                            case.node(*id)
+                                .is_some_and(|n| n.kind == "custom_protocol_frame")
+                        })
+                    && matches!(
+                        c.state(),
+                        RecoveryCandidateState::Finished {
+                            result: RecoveryResult::Derived { .. },
+                            ..
+                        }
+                    )
+            })
+            .count();
+        assert_eq!(singletons, 2);
+    }
     Ok(())
 }
 
@@ -3664,689 +3574,468 @@ fn candidate_budget_omission() -> Result<(), Box<dyn Error>> {
 }
 
 #[test]
-fn finish_rolls_back_partial_context_links_at_edge_quota() -> Result<(), Box<dyn Error>> {
+fn context_links_validation_and_full_graph_stop_at_edge_quota() -> Result<(), Box<dyn Error>> {
+    // 1. finish() rolls back partial context links at edge quota
     let mut case = Case::new();
-    let first_origin = source(&mut case, "http_body", b"first origin")?;
-    let second_origin = source(&mut case, "udp_payload", b"second origin")?;
+    let (o1, o2) = (
+        source(&mut case, "http_body", b"first origin")?,
+        source(&mut case, "udp_payload", b"second origin")?,
+    );
     let receipt = case.add_bytes_node(
         "recovery_test_receipt",
         b"operation receipt",
         Vec::new(),
         json!({}),
     )?;
-    fill_edges_to_quota(&mut case, first_origin, MAX_EDGES - 1)?;
-
-    let mut execution_policy = policy();
-    execution_policy.resources.max_inputs_per_candidate = 2;
-    let mut coordinator = RecoveryCoordinator::new(execution_policy.resources);
-    let candidate_id = queued(coordinator.enqueue_nodes(
-        &case,
-        &[first_origin, second_origin],
-        RecoveryTask::StructuralValidation,
-    )?)?;
-    assert_eq!(coordinator.pop_next()?, Some(candidate_id));
+    fill_edges_to_quota(&mut case, o1, MAX_EDGES - 1)?;
+    let mut pol = policy();
+    pol.resources.max_inputs_per_candidate = 2;
+    let mut coord = RecoveryCoordinator::new(pol.resources);
+    let cid = queued(coord.enqueue_nodes(&case, &[o1, o2], RecoveryTask::StructuralValidation)?)?;
+    assert_eq!(coord.pop_next()?, Some(cid));
     let plan = RecoveryPlan::default();
-    let mut executor = running_executor(&mut case, &plan, &execution_policy, coordinator)?;
-    let before = executor.case.try_clone()?;
-
-    let result = executor.finish(
-        candidate_id,
-        RecoveryResult::Derived {
-            evidence_node_id: receipt,
-        },
-    );
-
-    assert!(result.is_err(), "the second context link exceeds MAX_EDGES");
+    let mut ex = running_executor(&mut case, &plan, &pol, coord)?;
+    let before = ex.case.try_clone()?;
     assert!(
-        *executor.case == before,
-        "no partial context link is retained (edges: {} vs {})",
-        executor.case.edges().len(),
-        before.edges().len()
+        ex.finish(
+            cid,
+            RecoveryResult::Derived {
+                evidence_node_id: receipt
+            }
+        )
+        .is_err()
     );
+    assert_eq!(*ex.case, before);
     assert_eq!(
-        executor
-            .coordinator
-            .candidate(candidate_id)
-            .map(RecoveryCandidate::state),
+        ex.coordinator.candidate(cid).map(RecoveryCandidate::state),
         Some(&RecoveryCandidateState::Running(
             RecoveryStage::StructuralValidation
-        )),
-        "a failed evidence commit leaves the candidate running"
+        ))
     );
-    Ok(())
-}
 
-#[test]
-fn late_context_link_batch_rolls_back_at_edge_quota() -> Result<(), Box<dyn Error>> {
+    // 2. Late context link batch rolls back at edge quota
     let mut case = Case::new();
-    let first_origin = source(&mut case, "http_body", b"shared context")?;
-    let second_origin = source(&mut case, "udp_payload", b"shared context")?;
-    let third_origin = source(&mut case, "ftp_data_candidate", b"shared context")?;
-    fill_edges_to_quota(&mut case, first_origin, MAX_EDGES - 2)?;
-
-    let execution_policy = policy();
-    let mut coordinator = RecoveryCoordinator::new(execution_policy.resources);
+    let (first, second, third) = (
+        source(&mut case, "http_body", b"shared context")?,
+        source(&mut case, "udp_payload", b"shared context")?,
+        source(&mut case, "ftp_data_candidate", b"shared context")?,
+    );
+    fill_edges_to_quota(&mut case, first, MAX_EDGES - 2)?;
+    let pol = policy();
+    let mut coord = RecoveryCoordinator::new(pol.resources);
     let task = RecoveryTask::Transform(hex_recipe());
-    let candidate_id = queued(coordinator.enqueue(&case, first_origin, task.clone())?)?;
-    assert_eq!(coordinator.pop_next()?, Some(candidate_id));
-    finish_derived(&mut case, &mut coordinator, candidate_id, first_origin)?;
+    let cid = queued(coord.enqueue(&case, first, task.clone())?)?;
+    assert_eq!(coord.pop_next()?, Some(cid));
+    finish_derived(&mut case, &mut coord, cid, first)?;
     assert_eq!(case.edges().len(), MAX_EDGES - 1);
-
-    let second_merge = coordinator.enqueue(&case, second_origin, task.clone())?;
-    let third_merge = coordinator.enqueue(&case, third_origin, task.clone())?;
-    assert!(matches!(
-        &second_merge,
-        l2_workbench::recovery::EnqueueOutcome::MergedNeedsContext(id) if *id == candidate_id
-    ));
-    assert!(matches!(
-        &third_merge,
-        l2_workbench::recovery::EnqueueOutcome::MergedNeedsContext(id) if *id == candidate_id
-    ));
-    let plan = RecoveryPlan::default();
-    let mut executor = running_executor(&mut case, &plan, &execution_policy, coordinator)?;
-    let before = executor.case.try_clone()?;
-
-    let result = executor.record_enqueue(third_merge, &task, &[third_origin]);
-
+    let m2 = coord.enqueue(&case, second, task.clone())?;
+    let m3 = coord.enqueue(&case, third, task.clone())?;
     assert!(
-        result.is_err(),
-        "the second late context link exceeds MAX_EDGES"
+        matches!((&m2, &m3), (l2_workbench::recovery::EnqueueOutcome::MergedNeedsContext(first_id), l2_workbench::recovery::EnqueueOutcome::MergedNeedsContext(second_id)) if *first_id == cid && *second_id == cid)
     );
-    assert!(
-        *executor.case == before,
-        "the first late context link is rolled back with the failing link"
-    );
-    let candidate = executor
-        .coordinator
-        .candidate(candidate_id)
-        .ok_or("the merged context candidate is missing")?;
+    let mut ex = running_executor(&mut case, &plan, &pol, coord)?;
+    let before = ex.case.try_clone()?;
+    assert!(ex.record_enqueue(m3, &task, &[third]).is_err());
+    assert_eq!(*ex.case, before);
+    let cand = ex.coordinator.candidate(cid).ok_or("cand")?;
     assert!(matches!(
-        candidate.state(),
+        cand.state(),
         RecoveryCandidateState::ContextPending { .. }
     ));
     assert_eq!(
-        candidate
-            .pending_origin_node_ids()
+        cand.pending_origin_node_ids()
             .iter()
             .copied()
             .collect::<BTreeSet<_>>(),
-        BTreeSet::from([second_origin, third_origin]),
-        "a failed context link batch does not mark late origins complete"
+        BTreeSet::from([second, third])
     );
     Ok(())
 }
 
 #[test]
-fn validation_receipt_and_links_roll_back_at_edge_quota() -> Result<(), Box<dyn Error>> {
-    let mut case = Case::new();
-    let first_origin = source(&mut case, "http_body", b"first validation input")?;
-    let second_origin = source(&mut case, "udp_payload", b"second validation input")?;
-    fill_edges_to_quota(&mut case, first_origin, MAX_EDGES - 1)?;
-
-    let mut execution_policy = policy();
-    execution_policy.resources.max_inputs_per_candidate = 2;
-    let mut coordinator = RecoveryCoordinator::new(execution_policy.resources);
-    let candidate_id = queued(coordinator.enqueue_nodes(
-        &case,
-        &[first_origin, second_origin],
-        RecoveryTask::StructuralValidation,
-    )?)?;
-    assert_eq!(coordinator.pop_next()?, Some(candidate_id));
+fn validation_receipt_and_full_graph_stop_at_edge_quota() -> Result<(), Box<dyn Error>> {
     let plan = RecoveryPlan::default();
-    let mut executor = running_executor(&mut case, &plan, &execution_policy, coordinator)?;
-    let before = executor.case.try_clone()?;
-
-    let result = executor.run_validation(
-        candidate_id,
-        &[first_origin, second_origin],
-        first_origin,
-        b"first validation input".len(),
-        ValidationDecision::Rejected {
-            format: l2_workbench::artifact::ArtifactValidationFormat::Png,
-            input_range: l2_workbench::artifact::FileRange {
-                offset: 0,
-                length: b"first validation input".len(),
-            },
-            reason: "injected rejection for transactional commit coverage".to_owned(),
-        },
+    // 3. Validation receipt & links roll back at edge quota
+    let mut case = Case::new();
+    let (v1, v2) = (
+        source(&mut case, "http_body", b"first validation input")?,
+        source(&mut case, "udp_payload", b"second validation input")?,
     );
-
+    fill_edges_to_quota(&mut case, v1, MAX_EDGES - 1)?;
+    let mut pol = policy();
+    pol.resources.max_inputs_per_candidate = 2;
+    let mut coord = RecoveryCoordinator::new(pol.resources);
+    let cid = queued(coord.enqueue_nodes(&case, &[v1, v2], RecoveryTask::StructuralValidation)?)?;
+    assert_eq!(coord.pop_next()?, Some(cid));
+    let mut ex = running_executor(&mut case, &plan, &pol, coord)?;
+    let before = ex.case.try_clone()?;
     assert!(
-        result.is_err(),
-        "the second validation link exceeds MAX_EDGES"
+        ex.run_validation(
+            cid,
+            &[v1, v2],
+            v1,
+            b"first validation input".len(),
+            ValidationDecision::Rejected {
+                format: l2_workbench::artifact::ArtifactValidationFormat::Png,
+                input_range: l2_workbench::artifact::FileRange {
+                    offset: 0,
+                    length: b"first validation input".len()
+                },
+                reason: "injected rejection".to_owned(),
+            }
+        )
+        .is_err()
     );
-    assert!(
-        *executor.case == before,
-        "validation receipt and first link are rolled back together"
-    );
+    assert_eq!(*ex.case, before);
     assert_eq!(
-        executor
-            .coordinator
-            .candidate(candidate_id)
-            .map(RecoveryCandidate::state),
+        ex.coordinator.candidate(cid).map(RecoveryCandidate::state),
         Some(&RecoveryCandidateState::Running(
             RecoveryStage::StructuralValidation
-        )),
-        "failed validation evidence cannot finish the candidate"
+        ))
     );
-    Ok(())
-}
 
-#[test]
-fn automatic_recovery_stops_cleanly_when_the_evidence_graph_is_full() -> Result<(), Box<dyn Error>>
-{
+    // 4. Full evidence graph stops cleanly with one capture-wide omission
     let mut case = Case::new();
-    let input_node = source(&mut case, "http_body", b"not a recognized file")?;
-    fill_edges_to_quota(&mut case, input_node, MAX_EDGES)?;
-    let nodes_before = case.nodes().len();
-    let plan = RecoveryPlan::default();
-
-    let outcome = execute(&mut case, &plan, &policy())?;
-
-    assert_eq!(case.edges().len(), MAX_EDGES);
-    assert_eq!(case.nodes().len(), nodes_before);
+    let inp = source(&mut case, "http_body", b"not a recognized file")?;
+    fill_edges_to_quota(&mut case, inp, MAX_EDGES)?;
+    let nb = case.nodes().len();
+    let out = execute(&mut case, &plan, &policy())?;
     assert_eq!(
-        outcome
-            .omissions
+        (case.edges().len(), case.nodes().len(), out.complete),
+        (MAX_EDGES, nb, false)
+    );
+    assert_eq!(
+        out.omissions
             .iter()
-            .filter(|omission| matches!(
-                omission,
+            .filter(|o| matches!(
+                o,
                 RecoveryOmission::ResourceExhausted {
                     resource: RecoveryResource::EvidenceEdges,
                     ..
                 }
             ))
             .count(),
-        1,
-        "one capture-wide omission explains the terminal graph limit"
+        1
     );
-    assert!(outcome.candidates.iter().all(|candidate| matches!(
-        candidate.state(),
+    assert!(out.candidates.iter().all(|c| matches!(
+        c.state(),
         RecoveryCandidateState::Finished {
             result: RecoveryResult::ResourceExhausted {
                 resource: RecoveryResource::EvidenceEdges,
                 limit: MAX_EDGES,
                 used: MAX_EDGES,
-                requested: 1,
+                requested: 1
             },
             ..
         }
     )));
-    assert!(!outcome.complete);
     Ok(())
 }
 
 #[test]
-fn embedded_receipt_children_and_finish_roll_back_at_edge_quota() -> Result<(), Box<dyn Error>> {
-    let object = tiny_png()?;
-    let mut containing_bytes = b"prefix".to_vec();
-    containing_bytes.extend_from_slice(&object);
-    let mut case = Case::new();
-    let first_origin = source(&mut case, "http_body", &containing_bytes)?;
-    let second_origin = source(&mut case, "udp_payload", &containing_bytes)?;
-    fill_edges_to_quota(&mut case, first_origin, MAX_EDGES - 5)?;
-
-    let execution_policy = policy();
-    let mut coordinator = RecoveryCoordinator::new(execution_policy.resources);
-    let candidate_id =
-        queued(coordinator.enqueue(&case, first_origin, RecoveryTask::EmbeddedDiscovery)?)?;
-    assert_eq!(
-        coordinator.enqueue(&case, second_origin, RecoveryTask::EmbeddedDiscovery)?,
-        l2_workbench::recovery::EnqueueOutcome::Merged(candidate_id)
-    );
-    assert_eq!(coordinator.pop_next()?, Some(candidate_id));
+fn embedded_discovery_edge_quota_records_typed_omission_with_rollback() -> Result<(), Box<dyn Error>>
+{
     let plan = RecoveryPlan::default();
-    let mut executor = running_executor(&mut case, &plan, &execution_policy, coordinator)?;
-    let before = executor.case.try_clone()?;
-
-    let result = executor.run_embedded(candidate_id, &[first_origin, second_origin]);
-
-    assert!(
-        result.is_ok(),
-        "an automatic evidence edge quota must finish as a typed omission: {result:?}"
+    let mut containing = b"prefix".to_vec();
+    containing.extend_from_slice(&tiny_png()?);
+    let mut case = Case::new();
+    let (o1, o2) = (
+        source(&mut case, "http_body", &containing)?,
+        source(&mut case, "udp_payload", &containing)?,
     );
-    assert!(
-        *executor.case == before,
-        "the receipt, child node, and earlier links are rolled back together"
-    );
-    assert!(executor.case.nodes().iter().all(|node| {
-        node.kind != "embedded_discovery_receipt" && node.kind != "embedded_artifact"
-    }));
+    fill_edges_to_quota(&mut case, o1, MAX_EDGES - 5)?;
+    let pol = policy();
+    let mut coord = RecoveryCoordinator::new(pol.resources);
+    let cid = queued(coord.enqueue(&case, o1, RecoveryTask::EmbeddedDiscovery)?)?;
     assert_eq!(
-        executor
-            .coordinator
-            .candidate(candidate_id)
-            .map(RecoveryCandidate::state),
+        coord.enqueue(&case, o2, RecoveryTask::EmbeddedDiscovery)?,
+        l2_workbench::recovery::EnqueueOutcome::Merged(cid)
+    );
+    assert_eq!(coord.pop_next()?, Some(cid));
+    let mut ex = running_executor(&mut case, &plan, &pol, coord)?;
+    let before = ex.case.try_clone()?;
+    ex.run_embedded(cid, &[o1, o2])?;
+    assert_eq!(*ex.case, before);
+    assert!(
+        ex.case
+            .nodes()
+            .iter()
+            .all(|n| n.kind != "embedded_discovery_receipt" && n.kind != "embedded_artifact")
+    );
+    assert_eq!(
+        ex.coordinator.candidate(cid).map(RecoveryCandidate::state),
         Some(&RecoveryCandidateState::Finished {
             stage: RecoveryStage::EmbeddedDiscovery,
             result: RecoveryResult::ResourceExhausted {
                 resource: RecoveryResource::EvidenceEdges,
                 limit: MAX_EDGES,
                 used: MAX_EDGES - 5,
-                requested: 1,
-            },
-        }),
-        "the candidate records why its speculative evidence was omitted"
-    );
-    assert!(executor.omissions.iter().any(|omission| matches!(
-        omission,
-        RecoveryOmission::ResourceExhausted {
-            task: RecoveryTask::EmbeddedDiscovery,
-            input_node_ids,
-            resource: RecoveryResource::EvidenceEdges,
-            limit: MAX_EDGES,
-            used,
-            requested: 1,
-        } if input_node_ids == &[first_origin, second_origin] && *used == MAX_EDGES - 5
-    )));
-    Ok(())
-}
-
-#[test]
-fn framing_edge_quota_is_recorded_as_a_typed_omission() -> Result<(), Box<dyn Error>> {
-    let mut case = Case::new();
-    let input_node = mapped_tcp_run(&mut case, b"abcd", b"framing edge quota capture")?;
-    fill_edges_to_quota(&mut case, input_node, MAX_EDGES - 6)?;
-
-    let rule = FramingKind::FixedSize { bytes: 2 };
-    let execution_policy = policy();
-    let mut coordinator = RecoveryCoordinator::new(execution_policy.resources);
-    let candidate_id = queued(coordinator.enqueue(
-        &case,
-        input_node,
-        RecoveryTask::MaterializeFraming(rule.clone()),
-    )?)?;
-    assert_eq!(coordinator.pop_next()?, Some(candidate_id));
-    let plan = RecoveryPlan::default();
-    let mut executor = running_executor(&mut case, &plan, &execution_policy, coordinator)?;
-    let before = executor.case.try_clone()?;
-
-    let result = executor.run_framing(
-        candidate_id,
-        input_node,
-        &[input_node],
-        &rule,
-        FramingSelectionBasis::CallerSupplied {},
-    );
-
-    assert!(
-        result.is_ok(),
-        "edge quota must become a typed omission: {result:?}"
-    );
-    assert!(
-        *executor.case == before,
-        "receipt, frame nodes, limitation, and links roll back together"
-    );
-    assert!(executor.omissions.iter().any(|omission| matches!(
-        omission,
-        RecoveryOmission::ResourceExhausted {
-            task: RecoveryTask::MaterializeFraming(FramingKind::FixedSize { bytes: 2 }),
-            input_node_ids,
-            resource: l2_workbench::recovery::RecoveryResource::EvidenceEdges,
-            limit: MAX_EDGES,
-            used: MAX_EDGES,
-            requested: 1,
-        } if input_node_ids == &[input_node]
-    )));
-    assert_eq!(
-        executor
-            .coordinator
-            .candidate(candidate_id)
-            .map(RecoveryCandidate::state),
-        Some(&RecoveryCandidateState::Finished {
-            stage: RecoveryStage::MaterializeFraming,
-            result: RecoveryResult::ResourceExhausted {
-                resource: l2_workbench::recovery::RecoveryResource::EvidenceEdges,
-                limit: MAX_EDGES,
-                used: MAX_EDGES,
-                requested: 1,
-            },
-        }),
-        "the candidate records its exact Case edge quota failure"
-    );
-    Ok(())
-}
-
-#[test]
-fn framing_node_quota_is_recorded_as_a_typed_omission() -> Result<(), Box<dyn Error>> {
-    let mut case = Case::new();
-    let input_node = mapped_tcp_run(&mut case, b"abcd", b"framing node quota capture")?;
-    while case.nodes().len() < MAX_NODES {
-        case.add_node("quota_filler", None, Vec::new(), json!({}))?;
-    }
-
-    let rule = FramingKind::FixedSize { bytes: 2 };
-    let execution_policy = policy();
-    let mut coordinator = RecoveryCoordinator::new(execution_policy.resources);
-    let candidate_id = queued(coordinator.enqueue(
-        &case,
-        input_node,
-        RecoveryTask::MaterializeFraming(rule.clone()),
-    )?)?;
-    assert_eq!(coordinator.pop_next()?, Some(candidate_id));
-    let plan = RecoveryPlan::default();
-    let mut executor = running_executor(&mut case, &plan, &execution_policy, coordinator)?;
-    let before = executor.case.try_clone()?;
-
-    let result = executor.run_framing(
-        candidate_id,
-        input_node,
-        &[input_node],
-        &rule,
-        FramingSelectionBasis::CallerSupplied {},
-    );
-
-    assert!(
-        result.is_ok(),
-        "node quota must become a typed omission: {result:?}"
-    );
-    assert!(*executor.case == before, "failed frame evidence rolls back");
-    assert!(executor.omissions.iter().any(|omission| matches!(
-        omission,
-        RecoveryOmission::ResourceExhausted {
-            task: RecoveryTask::MaterializeFraming(FramingKind::FixedSize { bytes: 2 }),
-            input_node_ids,
-            resource: RecoveryResource::EvidenceNodes,
-            limit: MAX_NODES,
-            used: MAX_NODES,
-            requested: 1,
-        } if input_node_ids == &[input_node]
-    )));
-    assert_eq!(
-        executor
-            .coordinator
-            .candidate(candidate_id)
-            .map(RecoveryCandidate::state),
-        Some(&RecoveryCandidateState::Finished {
-            stage: RecoveryStage::MaterializeFraming,
-            result: RecoveryResult::ResourceExhausted {
-                resource: RecoveryResource::EvidenceNodes,
-                limit: MAX_NODES,
-                used: MAX_NODES,
-                requested: 1,
+                requested: 1
             },
         })
     );
+    assert!(ex.omissions.iter().any(|o| matches!(o, RecoveryOmission::ResourceExhausted { task: RecoveryTask::EmbeddedDiscovery, input_node_ids, resource: RecoveryResource::EvidenceEdges, limit: MAX_EDGES, used, requested: 1 } if input_node_ids == &[o1, o2] && *used == MAX_EDGES - 5)));
     Ok(())
 }
 
 #[test]
-fn transform_receipt_and_output_roll_back_when_final_link_hits_edge_quota()
--> Result<(), Box<dyn Error>> {
-    let mut case = Case::new();
-    let input_node = source(&mut case, "http_body", b"4142")?;
-    let proposal_report = case.add_bytes_node(
-        "recovery_transform_proposal_report",
-        b"proposal report",
-        Vec::new(),
-        json!({}),
-    )?;
-    fill_edges_to_quota(&mut case, input_node, MAX_EDGES - 4)?;
-
-    let recipe = hex_recipe();
-    let execution_policy = policy();
-    let mut coordinator = RecoveryCoordinator::new(execution_policy.resources);
-    let candidate_id =
-        queued(coordinator.enqueue(&case, input_node, RecoveryTask::Transform(recipe.clone()))?)?;
-    assert_eq!(coordinator.pop_next()?, Some(candidate_id));
-    let plan = RecoveryPlan {
-        recipes: vec![recipe.clone()],
-        ..RecoveryPlan::default()
-    };
-    let mut executor = running_executor(&mut case, &plan, &execution_policy, coordinator)?;
-    let mut proposal_receipts = super::discovery::OrderedProposalReceipts::default();
-    proposal_receipts.try_insert(proposal_report)?;
-    executor
-        .transform_proposal_receipts
-        .insert(candidate_id, proposal_receipts);
-    let before = executor.case.try_clone()?;
-
-    let result = executor.run_transform(candidate_id, input_node, &recipe);
-
-    assert!(
-        result.is_err(),
-        "an exact caller-selected transform remains fatal even when the same recipe was proposed"
-    );
-    assert!(
-        *executor.case == before,
-        "decode receipt, output node, limitation, and earlier links roll back together"
-    );
-    assert_eq!(
-        executor
-            .coordinator
-            .candidate(candidate_id)
-            .map(RecoveryCandidate::state),
-        Some(&RecoveryCandidateState::Running(RecoveryStage::Transform)),
-        "failed transform evidence cannot finish the candidate"
-    );
-    Ok(())
-}
-
-#[test]
-fn transform_case_quota_classifier_leaves_invariant_and_io_failures_unmapped() {
-    let io_failure = RecoveryExecutionError::Operational {
-        stage: RecoveryStage::Transform,
-        source: Box::new(std::io::Error::other("fixture write failure")),
-    };
-    let invariant_failure = RecoveryExecutionError::Coordinator(RecoveryError::InvariantFailure);
-    let unsupported_quota = RecoveryExecutionError::Evidence(EvidenceError::QuotaExceeded {
-        field: "node source ranges",
-        maximum: l2_workbench::evidence::MAX_NODE_RANGES,
-    });
-    let wrapped_node_quota = RecoveryExecutionError::Operational {
-        stage: RecoveryStage::Transform,
-        source: Box::new(EvidenceError::QuotaExceeded {
-            field: "nodes",
-            maximum: MAX_NODES,
-        }),
-    };
-
-    let case = Case::new();
-    assert_eq!(
-        super::transform::transform_case_quota(&case, &io_failure),
-        None
-    );
-    assert_eq!(
-        super::transform::transform_case_quota(&case, &invariant_failure),
-        None
-    );
-    assert_eq!(
-        super::transform::transform_case_quota(&case, &unsupported_quota),
-        None
-    );
-    assert_eq!(
-        super::transform::transform_case_quota(&case, &wrapped_node_quota),
-        Some((RecoveryResource::EvidenceNodes, MAX_NODES, 0))
-    );
-}
-
-#[test]
-fn speculative_transform_edge_quota_is_typed_and_later_candidate_completes()
--> Result<(), Box<dyn Error>> {
-    let mut case = Case::new();
-    let input_node = source(&mut case, "http_body", b"4142")?;
-    let later_input_node = source(&mut case, "http_body", b"41")?;
-    let proposal_report = case.add_bytes_node(
-        "recovery_transform_proposal_report",
-        b"proposal report",
-        Vec::new(),
-        json!({}),
-    )?;
-    fill_edges_to_quota(&mut case, input_node, MAX_EDGES - 4)?;
-
-    let recipe = hex_recipe();
-    let later_recipe = Recipe {
-        steps: vec![Operation::HexDecode {}],
-        constraints: vec![Constraint::Length { bytes: 2 }],
-    };
-    let execution_policy = policy();
-    let mut coordinator = RecoveryCoordinator::new(execution_policy.resources);
-    let candidate_id =
-        queued(coordinator.enqueue(&case, input_node, RecoveryTask::Transform(recipe.clone()))?)?;
-    let later_candidate_id = queued(coordinator.enqueue(
-        &case,
-        later_input_node,
-        RecoveryTask::Transform(later_recipe.clone()),
-    )?)?;
-    assert_eq!(coordinator.pop_next()?, Some(candidate_id));
-
+fn framing_edge_and_node_quotas_record_typed_omissions_with_rollback() -> Result<(), Box<dyn Error>>
+{
     let plan = RecoveryPlan::default();
-    let mut executor = running_executor(&mut case, &plan, &execution_policy, coordinator)?;
-    let mut proposal_receipts = super::discovery::OrderedProposalReceipts::default();
-    proposal_receipts.try_insert(proposal_report)?;
-    executor
-        .transform_proposal_receipts
-        .insert(candidate_id, proposal_receipts);
-    let before = executor.case.try_clone()?;
-
-    let result = executor.run_transform(candidate_id, input_node, &recipe);
-
-    assert!(
-        result.is_ok(),
-        "a speculative transform edge quota must be recorded as an omission: {result:?}"
-    );
-    assert_eq!(
-        *executor.case, before,
-        "the receipt, output, and partial edge fanout roll back together"
-    );
-    assert_speculative_transform_quota(
-        &executor,
-        candidate_id,
-        &recipe,
-        input_node,
-        RecoveryResource::EvidenceEdges,
-        MAX_EDGES,
-        MAX_EDGES - 4,
-    );
-
-    assert_eq!(executor.coordinator.pop_next()?, Some(later_candidate_id));
-    executor.run_transform(later_candidate_id, later_input_node, &later_recipe)?;
-    assert!(matches!(
-        executor
-            .coordinator
-            .candidate(later_candidate_id)
-            .map(RecoveryCandidate::state),
-        Some(RecoveryCandidateState::Finished {
-            stage: RecoveryStage::Transform,
-            result: RecoveryResult::Rejected { .. },
-        })
-    ));
-    assert_eq!(executor.case.edges().len(), MAX_EDGES);
-    Ok(())
-}
-
-#[test]
-fn speculative_transform_node_quota_is_a_typed_omission_with_atomic_rollback()
--> Result<(), Box<dyn Error>> {
-    let mut case = Case::new();
-    let input_node = source(&mut case, "http_body", b"4142")?;
-    while case.nodes().len() < MAX_NODES - 2 {
-        case.add_node("quota_filler", None, Vec::new(), json!({}))?;
+    let pol = policy();
+    for fill_nodes in [false, true] {
+        let mut case = Case::new();
+        let inp = mapped_tcp_run(&mut case, b"abcd", b"framing quota")?;
+        let (res, lim) = if fill_nodes {
+            super::test_support::fill_case_nodes_to_quota(&mut case)?;
+            (RecoveryResource::EvidenceNodes, MAX_NODES)
+        } else {
+            fill_edges_to_quota(&mut case, inp, MAX_EDGES - 6)?;
+            (RecoveryResource::EvidenceEdges, MAX_EDGES)
+        };
+        let rule = FramingKind::FixedSize { bytes: 2 };
+        let mut coord = RecoveryCoordinator::new(pol.resources);
+        let cid =
+            queued(coord.enqueue(&case, inp, RecoveryTask::MaterializeFraming(rule.clone()))?)?;
+        assert_eq!(coord.pop_next()?, Some(cid));
+        let mut ex = running_executor(&mut case, &plan, &pol, coord)?;
+        let before = ex.case.try_clone()?;
+        ex.run_framing(
+            cid,
+            inp,
+            &[inp],
+            &rule,
+            FramingSelectionBasis::CallerSupplied {},
+        )?;
+        assert_eq!(*ex.case, before);
+        assert_eq!(
+            ex.coordinator.candidate(cid).map(RecoveryCandidate::state),
+            Some(&RecoveryCandidateState::Finished {
+                stage: RecoveryStage::MaterializeFraming,
+                result: RecoveryResult::ResourceExhausted {
+                    resource: res,
+                    limit: lim,
+                    used: lim,
+                    requested: 1
+                },
+            })
+        );
+        assert!(ex.omissions.iter().any(|o| matches!(o, RecoveryOmission::ResourceExhausted { task: RecoveryTask::MaterializeFraming(FramingKind::FixedSize { bytes: 2 }), input_node_ids, resource, limit, used, requested: 1 } if input_node_ids == &[inp] && *resource == res && *limit == lim && *used == lim)));
     }
-    let proposal_report = case.add_bytes_node(
-        "recovery_transform_proposal_report",
-        b"proposal report",
-        Vec::new(),
-        json!({}),
-    )?;
-
-    let recipe = hex_recipe();
-    let execution_policy = policy();
-    let mut coordinator = RecoveryCoordinator::new(execution_policy.resources);
-    let candidate_id =
-        queued(coordinator.enqueue(&case, input_node, RecoveryTask::Transform(recipe.clone()))?)?;
-    assert_eq!(coordinator.pop_next()?, Some(candidate_id));
-
-    let plan = RecoveryPlan::default();
-    let mut executor = running_executor(&mut case, &plan, &execution_policy, coordinator)?;
-    let mut proposal_receipts = super::discovery::OrderedProposalReceipts::default();
-    proposal_receipts.try_insert(proposal_report)?;
-    executor
-        .transform_proposal_receipts
-        .insert(candidate_id, proposal_receipts);
-    let before = executor.case.try_clone()?;
-
-    let result = executor.run_transform(candidate_id, input_node, &recipe);
-
-    assert!(
-        result.is_ok(),
-        "a speculative transform node quota must be recorded as an omission: {result:?}"
-    );
-    assert_eq!(
-        *executor.case, before,
-        "the partially created receipt and output nodes roll back together"
-    );
-    assert_speculative_transform_quota(
-        &executor,
-        candidate_id,
-        &recipe,
-        input_node,
-        RecoveryResource::EvidenceNodes,
-        MAX_NODES,
-        MAX_NODES - 1,
-    );
     Ok(())
 }
 
 #[test]
-fn expansion_probe_child_mutations_roll_back_at_node_quota() -> Result<(), Box<dyn Error>> {
+fn expansion_probe_node_quota_records_typed_omission_with_rollback() -> Result<(), Box<dyn Error>> {
+    let plan = RecoveryPlan::default();
+    let pol = policy();
     let mut case = Case::new();
-    let input_node = source(&mut case, "http_body", &png(&[])?)?;
+    let inp = source(&mut case, "http_body", &png(&[])?)?;
     while case.nodes().len() < MAX_NODES - 1 {
         case.add_node("quota_filler", None, Vec::new(), json!({}))?;
     }
-
-    let execution_policy = policy();
-    let mut coordinator = RecoveryCoordinator::new(execution_policy.resources);
-    let candidate_id =
-        queued(coordinator.enqueue(&case, input_node, RecoveryTask::RecursiveExpansion)?)?;
-    assert_eq!(coordinator.pop_next()?, Some(candidate_id));
-    let plan = RecoveryPlan::default();
-    let mut executor = running_executor(&mut case, &plan, &execution_policy, coordinator)?;
-    let before = executor.case.try_clone()?;
-
-    let result = executor.run_expansion(candidate_id, &[input_node], input_node);
-
+    let mut coord = RecoveryCoordinator::new(pol.resources);
+    let cid = queued(coord.enqueue(&case, inp, RecoveryTask::RecursiveExpansion)?)?;
+    assert_eq!(coord.pop_next()?, Some(cid));
+    let mut ex = running_executor(&mut case, &plan, &pol, coord)?;
+    let before = ex.case.try_clone()?;
+    ex.run_expansion(cid, &[inp], inp)?;
+    assert_eq!(*ex.case, before);
     assert!(
-        result.is_ok(),
-        "automatic expansion evidence quota must finish as a typed omission: {result:?}"
-    );
-    assert!(
-        *executor.case == before,
-        "probe incompleteness marks and all staged evidence are rolled back"
-    );
-    assert!(
-        executor.case.nodes().iter().all(|node| {
-            node.kind != "png_structure" && node.kind != "artifact_expansion_receipt"
-        })
+        ex.case
+            .nodes()
+            .iter()
+            .all(|n| n.kind != "png_structure" && n.kind != "artifact_expansion_receipt")
     );
     assert_eq!(
-        executor
-            .coordinator
-            .candidate(candidate_id)
-            .map(RecoveryCandidate::state),
+        ex.coordinator.candidate(cid).map(RecoveryCandidate::state),
         Some(&RecoveryCandidateState::Finished {
             stage: RecoveryStage::RecursiveExpansion,
             result: RecoveryResult::ResourceExhausted {
                 resource: RecoveryResource::EvidenceNodes,
                 limit: MAX_NODES,
                 used: MAX_NODES - 1,
-                requested: 1,
+                requested: 1
             },
-        }),
-        "the candidate records why its speculative evidence was omitted"
+        })
     );
-    assert!(executor.omissions.iter().any(|omission| matches!(
-        omission,
-        RecoveryOmission::ResourceExhausted {
-            task: RecoveryTask::RecursiveExpansion,
-            input_node_ids,
-            resource: RecoveryResource::EvidenceNodes,
-            limit: MAX_NODES,
-            used,
-            requested: 1,
-        } if input_node_ids == &[input_node] && *used == MAX_NODES - 1
-    )));
+    assert!(ex.omissions.iter().any(|o| matches!(o, RecoveryOmission::ResourceExhausted { task: RecoveryTask::RecursiveExpansion, input_node_ids, resource: RecoveryResource::EvidenceNodes, limit: MAX_NODES, used, requested: 1 } if input_node_ids == &[inp] && *used == MAX_NODES - 1)));
+    Ok(())
+}
+
+#[test]
+fn transform_quota_classifier_leaves_invariant_and_io_failures_unmapped() {
+    let case = Case::new();
+    assert_eq!(
+        super::transform::transform_case_quota(
+            &case,
+            &RecoveryExecutionError::Operational {
+                stage: RecoveryStage::Transform,
+                source: Box::new(std::io::Error::other("io"))
+            }
+        ),
+        None
+    );
+    assert_eq!(
+        super::transform::transform_case_quota(
+            &case,
+            &RecoveryExecutionError::Coordinator(RecoveryError::InvariantFailure)
+        ),
+        None
+    );
+    assert_eq!(
+        super::transform::transform_case_quota(
+            &case,
+            &RecoveryExecutionError::Evidence(EvidenceError::QuotaExceeded {
+                field: "node source ranges",
+                maximum: l2_workbench::evidence::MAX_NODE_RANGES
+            })
+        ),
+        None
+    );
+    assert_eq!(
+        super::transform::transform_case_quota(
+            &case,
+            &RecoveryExecutionError::Operational {
+                stage: RecoveryStage::Transform,
+                source: Box::new(EvidenceError::QuotaExceeded {
+                    field: "nodes",
+                    maximum: MAX_NODES
+                })
+            }
+        ),
+        Some((RecoveryResource::EvidenceNodes, MAX_NODES, 0))
+    );
+}
+
+#[test]
+fn caller_selected_transform_stays_fatal_at_edge_quota() -> Result<(), Box<dyn Error>> {
+    let recipe = hex_recipe();
+    let pol = policy();
+    let mut case = Case::new();
+    let inp = source(&mut case, "http_body", b"4142")?;
+    let prop = case.add_bytes_node(
+        "recovery_transform_proposal_report",
+        b"proposal report",
+        Vec::new(),
+        json!({}),
+    )?;
+    fill_edges_to_quota(&mut case, inp, MAX_EDGES - 4)?;
+    let mut coord = RecoveryCoordinator::new(pol.resources);
+    let cid = queued(coord.enqueue(&case, inp, RecoveryTask::Transform(recipe.clone()))?)?;
+    assert_eq!(coord.pop_next()?, Some(cid));
+    let caller_plan = RecoveryPlan {
+        recipes: vec![recipe.clone()],
+        ..RecoveryPlan::default()
+    };
+    let mut ex = running_executor(&mut case, &caller_plan, &pol, coord)?;
+    let mut receipts = super::discovery::OrderedProposalReceipts::default();
+    receipts.try_insert(prop)?;
+    ex.transform_proposal_receipts.insert(cid, receipts);
+    let before = ex.case.try_clone()?;
+    assert!(ex.run_transform(cid, inp, &recipe).is_err());
+    assert_eq!(*ex.case, before);
+    assert_eq!(
+        ex.coordinator.candidate(cid).map(RecoveryCandidate::state),
+        Some(&RecoveryCandidateState::Running(RecoveryStage::Transform))
+    );
+    Ok(())
+}
+
+#[test]
+fn speculative_transform_edge_quota_is_typed_and_later_candidate_completes()
+-> Result<(), Box<dyn Error>> {
+    let recipe = hex_recipe();
+    let pol = policy();
+    let empty_plan = RecoveryPlan::default();
+    let mut case = Case::new();
+    let (inp, later_inp) = (
+        source(&mut case, "http_body", b"4142")?,
+        source(&mut case, "http_body", b"41")?,
+    );
+    let prop = case.add_bytes_node(
+        "recovery_transform_proposal_report",
+        b"proposal report",
+        Vec::new(),
+        json!({}),
+    )?;
+    fill_edges_to_quota(&mut case, inp, MAX_EDGES - 4)?;
+    let later_recipe = Recipe {
+        steps: vec![Operation::HexDecode {}],
+        constraints: vec![Constraint::Length { bytes: 2 }],
+    };
+    let mut coord = RecoveryCoordinator::new(pol.resources);
+    let cid = queued(coord.enqueue(&case, inp, RecoveryTask::Transform(recipe.clone()))?)?;
+    let lcid = queued(coord.enqueue(
+        &case,
+        later_inp,
+        RecoveryTask::Transform(later_recipe.clone()),
+    )?)?;
+    assert_eq!(coord.pop_next()?, Some(cid));
+    let mut ex = running_executor(&mut case, &empty_plan, &pol, coord)?;
+    let mut receipts = super::discovery::OrderedProposalReceipts::default();
+    receipts.try_insert(prop)?;
+    ex.transform_proposal_receipts.insert(cid, receipts);
+    let before = ex.case.try_clone()?;
+    ex.run_transform(cid, inp, &recipe)?;
+    assert_eq!(*ex.case, before);
+    assert_speculative_transform_quota(
+        &ex,
+        cid,
+        &recipe,
+        inp,
+        RecoveryResource::EvidenceEdges,
+        MAX_EDGES,
+        MAX_EDGES - 4,
+    );
+    assert_eq!(ex.coordinator.pop_next()?, Some(lcid));
+    ex.run_transform(lcid, later_inp, &later_recipe)?;
+    assert!(matches!(
+        ex.coordinator.candidate(lcid).map(RecoveryCandidate::state),
+        Some(RecoveryCandidateState::Finished {
+            stage: RecoveryStage::Transform,
+            result: RecoveryResult::Rejected { .. }
+        })
+    ));
+    assert_eq!(ex.case.edges().len(), MAX_EDGES);
+    Ok(())
+}
+
+#[test]
+fn speculative_transform_node_quota_is_typed_with_atomic_rollback() -> Result<(), Box<dyn Error>> {
+    let recipe = hex_recipe();
+    let pol = policy();
+    let empty_plan = RecoveryPlan::default();
+    let mut case = Case::new();
+    let inp = source(&mut case, "http_body", b"4142")?;
+    while case.nodes().len() < MAX_NODES - 2 {
+        case.add_node("quota_filler", None, Vec::new(), json!({}))?;
+    }
+    let prop = case.add_bytes_node(
+        "recovery_transform_proposal_report",
+        b"proposal report",
+        Vec::new(),
+        json!({}),
+    )?;
+    let mut coord = RecoveryCoordinator::new(pol.resources);
+    let cid = queued(coord.enqueue(&case, inp, RecoveryTask::Transform(recipe.clone()))?)?;
+    assert_eq!(coord.pop_next()?, Some(cid));
+    let mut ex = running_executor(&mut case, &empty_plan, &pol, coord)?;
+    let mut receipts = super::discovery::OrderedProposalReceipts::default();
+    receipts.try_insert(prop)?;
+    ex.transform_proposal_receipts.insert(cid, receipts);
+    let before = ex.case.try_clone()?;
+    ex.run_transform(cid, inp, &recipe)?;
+    assert_eq!(*ex.case, before);
+    assert_speculative_transform_quota(
+        &ex,
+        cid,
+        &recipe,
+        inp,
+        RecoveryResource::EvidenceNodes,
+        MAX_NODES,
+        MAX_NODES - 1,
+    );
     Ok(())
 }
 
@@ -4607,69 +4296,7 @@ fn stored_zip(name: &[u8], content: &[u8]) -> Result<Vec<u8>, Box<dyn Error>> {
 }
 
 pub(super) fn stored_zip_entries(entries: &[(&[u8], &[u8])]) -> Result<Vec<u8>, Box<dyn Error>> {
-    let entry_count = u16::try_from(entries.len())?;
-    let mut archive = Vec::new();
-    let mut central_directory = Vec::new();
-    for (name, content) in entries {
-        let name_length = u16::try_from(name.len())?;
-        let content_length = u32::try_from(content.len())?;
-        let checksum = crc32fast::hash(content);
-        let local_offset = u32::try_from(archive.len())?;
-
-        push_u32_le(&mut archive, 0x0403_4b50);
-        push_u16_le(&mut archive, 20);
-        push_u16_le(&mut archive, 0);
-        push_u16_le(&mut archive, 0);
-        push_u16_le(&mut archive, 0);
-        push_u16_le(&mut archive, 0);
-        push_u32_le(&mut archive, checksum);
-        push_u32_le(&mut archive, content_length);
-        push_u32_le(&mut archive, content_length);
-        push_u16_le(&mut archive, name_length);
-        push_u16_le(&mut archive, 0);
-        archive.extend_from_slice(name);
-        archive.extend_from_slice(content);
-
-        push_u32_le(&mut central_directory, 0x0201_4b50);
-        push_u16_le(&mut central_directory, 20);
-        push_u16_le(&mut central_directory, 20);
-        push_u16_le(&mut central_directory, 0);
-        push_u16_le(&mut central_directory, 0);
-        push_u16_le(&mut central_directory, 0);
-        push_u16_le(&mut central_directory, 0);
-        push_u32_le(&mut central_directory, checksum);
-        push_u32_le(&mut central_directory, content_length);
-        push_u32_le(&mut central_directory, content_length);
-        push_u16_le(&mut central_directory, name_length);
-        push_u16_le(&mut central_directory, 0);
-        push_u16_le(&mut central_directory, 0);
-        push_u16_le(&mut central_directory, 0);
-        push_u16_le(&mut central_directory, 0);
-        push_u32_le(&mut central_directory, 0);
-        push_u32_le(&mut central_directory, local_offset);
-        central_directory.extend_from_slice(name);
-    }
-
-    let central_offset = u32::try_from(archive.len())?;
-    let central_size = u32::try_from(central_directory.len())?;
-    archive.extend_from_slice(&central_directory);
-    push_u32_le(&mut archive, 0x0605_4b50);
-    push_u16_le(&mut archive, 0);
-    push_u16_le(&mut archive, 0);
-    push_u16_le(&mut archive, entry_count);
-    push_u16_le(&mut archive, entry_count);
-    push_u32_le(&mut archive, central_size);
-    push_u32_le(&mut archive, central_offset);
-    push_u16_le(&mut archive, 0);
-    Ok(archive)
-}
-
-fn push_u16_le(bytes: &mut Vec<u8>, value: u16) {
-    bytes.extend_from_slice(&value.to_le_bytes());
-}
-
-fn push_u32_le(bytes: &mut Vec<u8>, value: u32) {
-    bytes.extend_from_slice(&value.to_le_bytes());
+    super::test_support::stored_zip_entries(entries)
 }
 
 fn hex_plan() -> RecoveryPlan {
@@ -4995,14 +4622,7 @@ fn png(chunks: &[([u8; 4], &[u8])]) -> Result<Vec<u8>, Box<dyn Error>> {
 }
 
 pub(super) fn tiny_png() -> Result<Vec<u8>, Box<dyn Error>> {
-    let mut bytes = Vec::new();
-    {
-        let mut encoder = png::Encoder::new(&mut bytes, 1, 1);
-        encoder.set_color(png::ColorType::Rgb);
-        encoder.set_depth(png::BitDepth::Eight);
-        encoder.write_header()?.write_image_data(&[1, 2, 3])?;
-    }
-    Ok(bytes)
+    super::test_support::tiny_png()
 }
 
 fn add_png_chunk(bytes: &mut Vec<u8>, kind: [u8; 4], payload: &[u8]) -> Result<(), Box<dyn Error>> {

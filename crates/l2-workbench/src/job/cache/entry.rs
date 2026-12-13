@@ -391,20 +391,20 @@ fn prepare_commit(
 }
 
 fn prepare_manifest(directory: &Path, budget: Option<&MemoryBudget>) -> Result<PreparedManifest> {
-    let (manifest, manifest_memory) = Manifest::scan(directory, budget)?;
+    let scanned = Manifest::scan(directory, budget)?;
     let json_memory = if budget.is_some() {
         memory::reserve(
             budget,
-            memory::serialized_charge(memory::json_size(&manifest)?)?,
+            memory::serialized_charge(memory::json_size(&scanned.0)?)?,
         )?
     } else {
         None
     };
-    let json = serde_json::to_string(&manifest)?;
+    let json = serde_json::to_string(&scanned.0)?;
     Ok(PreparedManifest {
-        manifest,
+        manifest: scanned.0,
         json,
-        _manifest_memory: manifest_memory,
+        _manifest_memory: scanned.1,
         _json_memory: json_memory,
     })
 }

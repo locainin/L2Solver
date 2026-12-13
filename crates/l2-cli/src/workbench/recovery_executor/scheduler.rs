@@ -85,7 +85,12 @@ impl Executor<'_> {
     ) -> Result<(), RecoveryExecutionError> {
         for task in self.tasks_for_node(kind, false) {
             if let RecoveryTask::AssembleRecords(schema) = &task {
-                self.defer_root_record_assembly(node_id, schema)?;
+                self.defer_record_assembly(PendingRecordAssembly {
+                    input_node_ids: vec![node_id],
+                    parent_child_pairs: None,
+                    schema: schema.clone(),
+                    report_node_id: None,
+                })?;
                 continue;
             }
             let result = self.coordinator.enqueue(self.case, node_id, task.clone())?;
@@ -117,22 +122,7 @@ impl Executor<'_> {
         rule: &FramingKind,
         report_node: u64,
     ) -> Result<(), RecoveryExecutionError> {
-        let task = RecoveryTask::MaterializeFraming(rule.clone());
-        let result = self
-            .coordinator
-            .enqueue(self.case, input_node, task.clone())?;
-        let scheduled_candidate = match &result {
-            EnqueueOutcome::Queued(id) => Some((*id, false)),
-            EnqueueOutcome::Merged(id) | EnqueueOutcome::MergedNeedsContext(id) => {
-                Some((*id, true))
-            }
-            EnqueueOutcome::CycleSkipped { .. } | EnqueueOutcome::ResourceExhausted { .. } => None,
-        };
-        self.record_enqueue(result, &task, &[input_node])?;
-        if let Some((candidate_id, merged)) = scheduled_candidate {
-            self.remember_discovered_framing_basis(candidate_id, report_node, merged)?;
-        }
-        Ok(())
+        self.enqueue_discovered_framing_with(None, input_node, rule, report_node)
     }
 
     pub(super) fn enqueue_discovered_framing_derived(
@@ -142,10 +132,28 @@ impl Executor<'_> {
         rule: &FramingKind,
         report_node: u64,
     ) -> Result<(), RecoveryExecutionError> {
+        self.enqueue_discovered_framing_with(Some(parent_id), input_node, rule, report_node)
+    }
+
+    fn enqueue_discovered_framing_with(
+        &mut self,
+        parent_id: Option<RecoveryCandidateId>,
+        input_node: u64,
+        rule: &FramingKind,
+        report_node: u64,
+    ) -> Result<(), RecoveryExecutionError> {
         let task = RecoveryTask::MaterializeFraming(rule.clone());
-        let result =
-            self.coordinator
-                .enqueue_derived(parent_id, self.case, &[input_node], task.clone())?;
+        let result = match parent_id {
+            Some(parent_id) => self.coordinator.enqueue_derived(
+                parent_id,
+                self.case,
+                &[input_node],
+                task.clone(),
+            )?,
+            None => self
+                .coordinator
+                .enqueue(self.case, input_node, task.clone())?,
+        };
         let scheduled_candidate = match &result {
             EnqueueOutcome::Queued(id) => Some((*id, false)),
             EnqueueOutcome::Merged(id) | EnqueueOutcome::MergedNeedsContext(id) => {
@@ -306,7 +314,12 @@ impl Executor<'_> {
         task: &RecoveryTask,
     ) -> Result<Option<RecoveryCandidateId>, RecoveryExecutionError> {
         if let RecoveryTask::AssembleRecords(schema) = task {
-            self.defer_derived_record_assembly(parent_id, child_id, schema)?;
+            self.defer_record_assembly(PendingRecordAssembly {
+                input_node_ids: vec![child_id],
+                parent_child_pairs: Some(vec![(parent_id, child_id)]),
+                schema: schema.clone(),
+                report_node_id: None,
+            })?;
             return Ok(None);
         }
         match self.enqueue_derived_task_detailed(parent_id, child_id, task)? {
@@ -368,18 +381,12 @@ impl Executor<'_> {
         let mut node_ids = Vec::new();
         node_ids
             .try_reserve_exact(parent_child_pairs.len())
-            .map_err(|source| RecoveryExecutionError::Operational {
-                stage: RecoveryStage::AssembleRecords,
-                source: Box::new(source),
-            })?;
+            .map_err(assemble_allocation_error)?;
         node_ids.extend(parent_child_pairs.iter().map(|(_, node_id)| *node_id));
         let mut pairs = Vec::new();
         pairs
             .try_reserve_exact(parent_child_pairs.len())
-            .map_err(|source| RecoveryExecutionError::Operational {
-                stage: RecoveryStage::AssembleRecords,
-                source: Box::new(source),
-            })?;
+            .map_err(assemble_allocation_error)?;
         pairs.extend_from_slice(parent_child_pairs);
         self.defer_record_assembly(PendingRecordAssembly {
             input_node_ids: node_ids,
@@ -420,10 +427,7 @@ impl Executor<'_> {
             let mut scheduled = HashSet::new();
             scheduled
                 .try_reserve(parent_child_pairs.len())
-                .map_err(|source| RecoveryExecutionError::Operational {
-                    stage: RecoveryStage::AssembleRecords,
-                    source: Box::new(source),
-                })?;
+                .map_err(assemble_allocation_error)?;
             for (parent_id, child_id) in parent_child_pairs {
                 if scheduled.insert((*parent_id, *child_id)) {
                     self.enqueue_derived_task_now(*parent_id, *child_id, &task)?;
@@ -445,33 +449,6 @@ impl Executor<'_> {
         let candidate_id = enqueue_candidate_id(&result);
         self.record_enqueue(result, task, &[child_id])?;
         Ok(candidate_id)
-    }
-
-    fn defer_root_record_assembly(
-        &mut self,
-        node_id: u64,
-        schema: &RecordSchema,
-    ) -> Result<(), RecoveryExecutionError> {
-        self.defer_record_assembly(PendingRecordAssembly {
-            input_node_ids: vec![node_id],
-            parent_child_pairs: None,
-            schema: schema.clone(),
-            report_node_id: None,
-        })
-    }
-
-    fn defer_derived_record_assembly(
-        &mut self,
-        parent_id: RecoveryCandidateId,
-        node_id: u64,
-        schema: &RecordSchema,
-    ) -> Result<(), RecoveryExecutionError> {
-        self.defer_record_assembly(PendingRecordAssembly {
-            input_node_ids: vec![node_id],
-            parent_child_pairs: Some(vec![(parent_id, node_id)]),
-            schema: schema.clone(),
-            report_node_id: None,
-        })
     }
 
     fn defer_record_assembly(
@@ -518,10 +495,7 @@ impl Executor<'_> {
         }
         self.pending_record_assemblies
             .try_reserve(1)
-            .map_err(|source| RecoveryExecutionError::Operational {
-                stage: RecoveryStage::AssembleRecords,
-                source: Box::new(source),
-            })?;
+            .map_err(assemble_allocation_error)?;
         self.pending_record_assembly_count = self
             .pending_record_assembly_count
             .checked_add(group.len())
@@ -589,12 +563,9 @@ impl Executor<'_> {
         requests: Vec<(Vec<u64>, RecordSchema, u64)>,
     ) -> Result<(), RecoveryExecutionError> {
         let mut group = VecDeque::new();
-        group.try_reserve(requests.len()).map_err(|source| {
-            RecoveryExecutionError::Operational {
-                stage: RecoveryStage::AssembleRecords,
-                source: Box::new(source),
-            }
-        })?;
+        group
+            .try_reserve(requests.len())
+            .map_err(assemble_allocation_error)?;
         group.extend(
             requests
                 .into_iter()
@@ -648,12 +619,10 @@ impl Executor<'_> {
             .record_schema_report_links
             .entry(candidate_id)
             .or_default();
-        if receipts.try_insert(report_node_id).map_err(|source| {
-            RecoveryExecutionError::Operational {
-                stage: RecoveryStage::AssembleRecords,
-                source: Box::new(source),
-            }
-        })? {
+        if receipts
+            .try_insert(report_node_id)
+            .map_err(assemble_allocation_error)?
+        {
             self.record_schema_associations_charged = self
                 .record_schema_associations_charged
                 .checked_add(1)
@@ -1012,31 +981,17 @@ impl Executor<'_> {
         {
             return Ok(false);
         }
-        let resource = RecoveryResource::RecursionDepth;
-        let limit = self.policy.resources.max_depth;
-        let used = candidate.depth();
-        let requested = 1;
-        self.omissions.push(RecoveryOmission::ResourceExhausted {
-            task: task.clone(),
-            input_node_ids: candidate
-                .inputs()
-                .first()
-                .ok_or(RecoveryError::InvariantFailure)?
-                .origin_node_ids()
-                .to_vec(),
-            resource,
-            limit,
-            used,
-            requested,
-        });
-        self.finish(
+        let origins = candidate
+            .inputs()
+            .first()
+            .ok_or(RecoveryError::InvariantFailure)?
+            .origin_node_ids();
+        self.finish_resource_exhausted(
             candidate_id,
-            RecoveryResult::ResourceExhausted {
-                resource,
-                limit,
-                used,
-                requested,
-            },
+            task.clone(),
+            origins,
+            RecoveryResource::RecursionDepth,
+            (self.policy.resources.max_depth, candidate.depth(), 1),
         )?;
         Ok(true)
     }
@@ -1066,22 +1021,12 @@ impl Executor<'_> {
             return Ok(None);
         }
         if let Some((resource, limit)) = transform_input_limit(&task, input_length, &self.policy) {
-            self.omissions.push(RecoveryOmission::ResourceExhausted {
-                task: task.clone(),
-                input_node_ids: origins,
-                resource,
-                limit,
-                used: 0,
-                requested: input_length,
-            });
-            self.finish(
+            self.finish_resource_exhausted(
                 candidate_id,
-                RecoveryResult::ResourceExhausted {
-                    resource,
-                    limit,
-                    used: 0,
-                    requested: input_length,
-                },
+                task,
+                &origins,
+                resource,
+                (limit, 0, input_length),
             )?;
             return Ok(None);
         }
@@ -1197,6 +1142,13 @@ impl Executor<'_> {
             used,
             requested,
         });
+    }
+}
+
+fn assemble_allocation_error(source: std::collections::TryReserveError) -> RecoveryExecutionError {
+    RecoveryExecutionError::Operational {
+        stage: RecoveryStage::AssembleRecords,
+        source: Box::new(source),
     }
 }
 

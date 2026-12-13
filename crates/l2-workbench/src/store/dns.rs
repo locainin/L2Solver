@@ -85,12 +85,16 @@ fn exchange_key(source: i64, transport: &Transport<'_>, message: &DnsMessage) ->
     key.extend_from_slice(&transport.scope.to_be_bytes());
     let (requester, responder, ports) = if message.is_response() {
         (
-            &transport.destination,
-            &transport.source,
+            flows::address_slice(&transport.destination),
+            flows::address_slice(&transport.source),
             (transport.ports.1, transport.ports.0),
         )
     } else {
-        (&transport.source, &transport.destination, transport.ports)
+        (
+            flows::address_slice(&transport.source),
+            flows::address_slice(&transport.destination),
+            transport.ports,
+        )
     };
     key.push(u8::try_from(requester.len())?);
     key.extend_from_slice(requester);
@@ -151,7 +155,7 @@ fn retain_addresses(
             continue;
         };
         let offset = transport.payload_offset + u64::try_from(record.rdata.offset)?;
-        connection.prepare_cached("INSERT INTO dns_addresses(source,scope,response,request,requester,address,offset,length,status,owner) VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10)")?.execute(params![source,transport.scope,packet,request,transport.destination,flows::address_bytes(address),offset,record.rdata.length,status,record.name.wire()])?;
+        connection.prepare_cached("INSERT INTO dns_addresses(source,scope,response,request,requester,address,offset,length,status,owner) VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10)")?.execute(params![source,transport.scope,packet,request,flows::address_slice(&transport.destination),flows::address_slice(&address),offset,record.rdata.length,status,record.name.wire()])?;
     }
     Ok(())
 }

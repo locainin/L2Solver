@@ -1,23 +1,13 @@
-use std::{
-    error::Error,
-    io,
-    sync::atomic::AtomicBool,
-    time::{Duration, Instant},
-};
+use std::{error::Error, sync::atomic::AtomicBool, time::Instant};
 
 use l2_active::{
-    ActiveLink, Limits, PreSendUsage, ReceiveEvent, StopReason,
+    ActiveLink, Limits, RunSummary,
     first_hop::hsrp::{
-        HsrpEvidence, HsrpMalformed, HsrpMonitor, HsrpOpcode, HsrpState, HsrpStatus,
+        HsrpEvidence, HsrpMalformed, HsrpMonitor, HsrpOpcode, HsrpReport, HsrpState, HsrpStatus,
     },
 };
 
-use l2_capture::LinuxInterfaceIdentity;
-
-use crate::{
-    fixture,
-    support::{Link, captured, captured_with_direction, identity},
-};
+use crate::{fixture, listen_invariants::ListenHarness, support::Link};
 
 #[test]
 fn independently_encoded_hsrp_claim_is_observed_without_sending() -> Result<(), Box<dyn Error>> {
@@ -181,20 +171,6 @@ fn repeated_frames_preserve_each_capture_and_are_charged_individually() -> Resul
         HsrpMonitor::new(None, fixture::limits()?).run(&mut link, &AtomicBool::new(false))?;
     assert_eq!(report.observations().len(), 2);
     assert_eq!(report.summary().received_packets(), 2);
-    Ok(())
-}
-
-#[test]
-fn candidate_count_is_bounded_even_when_all_frames_repeat() -> Result<(), Box<dyn Error>> {
-    let events = (0..80)
-        .map(|_| fixture::event(fixture::ADVERTISEMENT.to_vec()))
-        .collect::<Result<Vec<_>, _>>()?;
-    let mut link = Link::new(events, Some(0))?;
-    let report =
-        HsrpMonitor::new(None, fixture::limits()?).run(&mut link, &AtomicBool::new(false))?;
-    assert_eq!(report.observations().len(), 64);
-    assert_eq!(report.summary().received_packets(), 64);
-    assert_eq!(report.summary().stop_reason(), StopReason::ObservationLimit);
     Ok(())
 }
 
@@ -423,110 +399,19 @@ fn known_states_and_unassigned_virtual_ip_are_preserved_as_claims() -> Result<()
 }
 
 #[test]
-fn capture_provenance_vlan_and_direction_are_not_peer_evidence() -> Result<(), Box<dyn Error>> {
+fn vlan_and_foreign_destination_frames_are_unmatched() -> Result<(), Box<dyn Error>> {
     let mut vlan = fixture::ADVERTISEMENT.to_vec();
     vlan.splice(12..14, [0x81, 0, 0, 1, 0x08, 0]);
     let mut foreign = fixture::ADVERTISEMENT.to_vec();
     *foreign.get_mut(5).ok_or("missing destination MAC")? = 3;
-    let truncated = captured(
-        fixture::ADVERTISEMENT.to_vec(),
-        Some(identity()?),
-        u32::try_from(fixture::ADVERTISEMENT.len() + 1)?,
+    let mut link = Link::new(
+        vec![fixture::event(vlan)?, fixture::event(foreign)?],
+        Some(0),
     )?;
-    let unknown = captured(
-        fixture::ADVERTISEMENT.to_vec(),
-        None,
-        u32::try_from(fixture::ADVERTISEMENT.len())?,
-    )?;
-    let outgoing = captured_with_direction(
-        fixture::ADVERTISEMENT.to_vec(),
-        Some(identity()?),
-        u32::try_from(fixture::ADVERTISEMENT.len())?,
-        l2_capture::Direction::Outbound,
-    )?;
-    let events = vec![
-        fixture::event(vlan)?,
-        fixture::event(foreign)?,
-        ReceiveEvent::Frame(truncated),
-        ReceiveEvent::Frame(unknown),
-        ReceiveEvent::Frame(outgoing),
-    ];
-    let mut link = Link::new(events, Some(0))?;
     let report =
         HsrpMonitor::new(None, fixture::limits()?).run(&mut link, &AtomicBool::new(false))?;
     assert!(report.observations().is_empty());
     assert_eq!(report.unmatched_packets(), 2);
-    assert_eq!(report.summary().truncated_packets(), 1);
-    assert_eq!(report.summary().unscoped_packets(), 1);
-    assert_eq!(report.summary().outbound_packets(), 1);
-    Ok(())
-}
-
-#[test]
-fn expired_deadline_never_sends_or_claims_a_router() -> Result<(), Box<dyn Error>> {
-    let mut link = Link::new(
-        vec![fixture::event(fixture::ADVERTISEMENT.to_vec())?],
-        Some(0),
-    )?;
-    let report = HsrpMonitor::new(None, fixture::limits()?).run_until(
-        &mut link,
-        &AtomicBool::new(false),
-        Instant::now(),
-    )?;
-    assert_eq!(report.summary().stop_reason(), StopReason::Deadline);
-    assert_eq!(report.status(), HsrpStatus::Inconclusive);
-    assert_eq!(link.sent, [] as [std::vec::Vec<u8>; 0]);
-    Ok(())
-}
-
-struct ErrorLink {
-    source: LinuxInterfaceIdentity,
-}
-
-impl ActiveLink for ErrorLink {
-    fn interface(&self) -> LinuxInterfaceIdentity {
-        self.source
-    }
-    fn send(&mut self, _: &[u8], _: Instant, _: &AtomicBool) -> io::Result<()> {
-        Err(io::Error::other("unexpected send"))
-    }
-    fn receive(&mut self, _: Instant, _: &AtomicBool, _: usize) -> io::Result<ReceiveEvent> {
-        Err(io::Error::other(
-            "AuthP@ss PAD-SECRET 4175746850407373 5041442d534543524554",
-        ))
-    }
-    fn pre_send_usage(&mut self) -> io::Result<Option<PreSendUsage>> {
-        Ok(None)
-    }
-    fn capture_loss(&mut self) -> io::Result<Option<u64>> {
-        Err(io::Error::other("AuthP@ss PAD-SECRET"))
-    }
-    fn capture_backlog(&mut self) -> io::Result<Option<bool>> {
-        Err(io::Error::other("AuthP@ss PAD-SECRET"))
-    }
-}
-
-#[test]
-fn report_debug_never_prints_backend_error_strings() -> Result<(), Box<dyn Error>> {
-    let mut link = ErrorLink {
-        source: identity()?,
-    };
-    let report =
-        HsrpMonitor::new(None, fixture::limits()?).run(&mut link, &AtomicBool::new(false))?;
-    assert_eq!(report.summary().stop_reason(), StopReason::TransportError);
-    assert!(report.summary().transport_error().is_some());
-    let output = format!("{report:?}");
-    for secret in [
-        fixture::AUTH_MARKER,
-        fixture::PAD_MARKER,
-        "4175746850407373",
-        "5041442d534543524554",
-    ] {
-        assert!(
-            !output.contains(secret),
-            "backend error leaked into report Debug"
-        );
-    }
     Ok(())
 }
 
@@ -556,65 +441,49 @@ fn every_truncated_prefix_is_unmatched_or_malformed_never_a_claim() -> Result<()
     Ok(())
 }
 
-#[test]
-fn cancellation_and_capture_loss_remain_separate_from_observed_claims() -> Result<(), Box<dyn Error>>
-{
-    let mut cancelled_link = Link::new(vec![], Some(0))?;
-    let cancelled = HsrpMonitor::new(None, fixture::limits()?)
-        .run(&mut cancelled_link, &AtomicBool::new(true))?;
-    assert_eq!(cancelled.status(), HsrpStatus::Inconclusive);
-    assert_eq!(cancelled.summary().stop_reason(), StopReason::Cancelled);
-    let mut lossy = Link::new(
-        vec![fixture::event(fixture::ADVERTISEMENT.to_vec())?],
-        Some(4),
-    )?;
-    let report =
-        HsrpMonitor::new(None, fixture::limits()?).run(&mut lossy, &AtomicBool::new(false))?;
-    assert_eq!(report.status(), HsrpStatus::Observed);
-    assert_eq!(report.summary().capture_loss(), Some(4));
-    assert_eq!(lossy.sent, [] as [std::vec::Vec<u8>; 0]);
-    Ok(())
-}
+struct HsrpHarness;
 
-#[test]
-fn packet_and_byte_limits_account_for_accepted_frames() -> Result<(), Box<dyn Error>> {
-    for (packets, bytes, reason) in [
-        (1, 4096, StopReason::PacketLimit),
-        (
-            4,
-            u64::try_from(fixture::ADVERTISEMENT.len())?,
-            StopReason::ByteLimit,
-        ),
-    ] {
-        let events = vec![
-            fixture::event(fixture::ADVERTISEMENT.to_vec())?,
-            fixture::event(fixture::ADVERTISEMENT.to_vec())?,
-        ];
-        let mut link = Link::new(events, Some(0))?;
-        let limits = Limits::new(Duration::from_millis(20), packets, bytes)?;
-        let report = HsrpMonitor::new(None, limits).run(&mut link, &AtomicBool::new(false))?;
-        assert_eq!(report.status(), HsrpStatus::Observed);
-        assert_eq!(report.observations().len(), 1);
-        assert_eq!(report.summary().received_packets(), 1);
-        assert_eq!(report.summary().stop_reason(), reason);
-        assert!(!report.summary().send_attempted());
+impl ListenHarness for HsrpHarness {
+    type Report = HsrpReport;
+    fn run(
+        &self,
+        limits: Limits,
+        link: &mut impl ActiveLink,
+        cancelled: &AtomicBool,
+    ) -> Result<Self::Report, Box<dyn Error>> {
+        Ok(HsrpMonitor::new(None, limits).run(link, cancelled)?)
     }
-    Ok(())
+    fn run_until(
+        &self,
+        limits: Limits,
+        link: &mut impl ActiveLink,
+        cancelled: &AtomicBool,
+        deadline: Instant,
+    ) -> Result<Self::Report, Box<dyn Error>> {
+        Ok(HsrpMonitor::new(None, limits).run_until(link, cancelled, deadline)?)
+    }
+    fn summary(report: &Self::Report) -> &RunSummary {
+        report.summary()
+    }
+    fn observations(report: &Self::Report) -> usize {
+        report.observations().len()
+    }
+    fn is_observed(report: &Self::Report) -> bool {
+        report.status() == HsrpStatus::Observed
+    }
+    fn is_inconclusive(report: &Self::Report) -> bool {
+        report.status() == HsrpStatus::Inconclusive
+    }
+    fn sample_frame(&self, _index: u8) -> Result<Vec<u8>, Box<dyn Error>> {
+        Ok(fixture::ADVERTISEMENT.to_vec())
+    }
 }
 
 #[test]
-fn backend_deadline_is_reported_separately_from_an_observed_claim() -> Result<(), Box<dyn Error>> {
-    let mut link = Link::new(
-        vec![
-            fixture::event(fixture::ADVERTISEMENT.to_vec())?,
-            ReceiveEvent::BackendTimedOut,
-        ],
-        Some(0),
-    )?;
-    let report =
-        HsrpMonitor::new(None, fixture::limits()?).run(&mut link, &AtomicBool::new(false))?;
-    assert_eq!(report.status(), HsrpStatus::Observed);
-    assert_eq!(report.summary().stop_reason(), StopReason::BackendDeadline);
-    assert_eq!(link.sent, [] as [std::vec::Vec<u8>; 0]);
-    Ok(())
+fn shared_listen_invariants_and_error_redaction_hold() -> Result<(), Box<dyn Error>> {
+    crate::listen_invariants::verify(&HsrpHarness)?;
+    crate::sensitive_error::verify_redaction(
+        |link| Ok(HsrpMonitor::new(None, fixture::limits()?).run(link, &AtomicBool::new(false))?),
+        HsrpReport::summary,
+    )
 }

@@ -3,7 +3,6 @@
 use std::{
     error::Error,
     io,
-    os::unix::fs::MetadataExt,
     path::Path,
     process::Command,
     sync::atomic::AtomicBool,
@@ -53,7 +52,7 @@ fn owned_veth_carries_one_typed_start_and_observes_request() -> Result<(), Box<d
 }
 
 fn owned_namespace_child_performs_one_eapol_start() -> Result<(), Box<dyn Error>> {
-    require_private_namespace()?;
+    child_mode::assert_owned()?;
     let selector = InterfaceSelector::new(&std::env::var("L2_TEST_DOT1X_INTERFACE")?)?;
     let info = discover(&selector)?;
     assert_eq!(info.ipv4_assignments(), []);
@@ -132,16 +131,5 @@ fn owned_namespace_child_performs_one_eapol_start() -> Result<(), Box<dyn Error>
         Some(io::ErrorKind::PermissionDenied)
     );
     link.close()?;
-    Ok(())
-}
-
-fn require_private_namespace() -> Result<(), Box<dyn Error>> {
-    let parent_device: u64 = std::env::var("L2_TEST_PARENT_NET_DEVICE")?.parse()?;
-    let parent_inode: u64 = std::env::var("L2_TEST_PARENT_NET_INODE")?.parse()?;
-    let namespace = std::fs::metadata("/proc/thread-self/ns/net")?;
-    assert_ne!(
-        (namespace.dev(), namespace.ino()),
-        (parent_device, parent_inode)
-    );
     Ok(())
 }

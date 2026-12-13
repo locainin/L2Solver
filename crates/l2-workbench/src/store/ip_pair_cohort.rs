@@ -5,6 +5,89 @@ use super::{
 use crate::reconstruction::{Limits, Reconstructor};
 use rusqlite::params;
 
+const PAIR_SPOOL_SQL: &str = "DROP TABLE IF EXISTS temp.l2_workbench_ip_pair_groups;
+    DROP TABLE IF EXISTS temp.l2_workbench_flow_stats;
+    CREATE TEMP TABLE l2_workbench_ip_pair_groups(
+        id INTEGER PRIMARY KEY,
+        source INTEGER NOT NULL,
+        scope INTEGER NOT NULL,
+        address_a BLOB NOT NULL,
+        address_b BLOB NOT NULL,
+        flows INTEGER NOT NULL,
+        records INTEGER NOT NULL DEFAULT 0,
+        frame_bytes INTEGER NOT NULL DEFAULT 0,
+        UNIQUE(source,scope,address_a,address_b)
+    ) STRICT;
+    INSERT INTO temp.l2_workbench_ip_pair_groups(
+        id,source,scope,address_a,address_b,flows
+    )
+    SELECT
+        ROW_NUMBER() OVER (ORDER BY source,scope,a,b),
+        source,scope,a,b,COUNT(*)
+    FROM flows
+    GROUP BY source,scope,a,b
+    HAVING COUNT(*)>1
+    ORDER BY source,scope,a,b;
+    CREATE TEMP TABLE l2_workbench_flow_stats(
+        flow_id INTEGER PRIMARY KEY,
+        source INTEGER NOT NULL,
+        scope INTEGER NOT NULL,
+        source_id TEXT NOT NULL,
+        protocol INTEGER NOT NULL,
+        a BLOB NOT NULL,
+        ap INTEGER NOT NULL,
+        b BLOB NOT NULL,
+        bp INTEGER NOT NULL,
+        first_packet INTEGER NOT NULL,
+        last_packet INTEGER NOT NULL,
+        packets INTEGER NOT NULL,
+        frame_bytes INTEGER NOT NULL,
+        payload_bytes INTEGER NOT NULL,
+        scope_value BLOB NOT NULL
+    ) STRICT;
+    INSERT INTO temp.l2_workbench_flow_stats
+    SELECT
+        f.id,f.source,f.scope,s.sha256,f.protocol,f.a,f.ap,f.b,f.bp,
+        MIN(p.number),MAX(p.number),COUNT(*),SUM(p.length),
+        SUM(p.payload_length),c.value
+    FROM temp.l2_workbench_ip_pair_groups groups
+    JOIN flows f ON f.source=groups.source
+        AND f.scope=groups.scope
+        AND f.a=groups.address_a
+        AND f.b=groups.address_b
+    JOIN sources s ON s.id=f.source
+    JOIN scopes c ON c.id=f.scope
+    JOIN packets p ON p.flow=f.id
+    GROUP BY f.id
+    -- Omit a damaged flow so the pair count check catches it before chunk limits can hide it
+    HAVING COUNT(*) FILTER (
+        WHERE p.source!=f.source OR p.number NOT BETWEEN 1 AND s.packets
+    )=0;
+    CREATE INDEX temp.l2_workbench_flow_stats_ip_pair ON
+        l2_workbench_flow_stats(source,scope,a,b,first_packet,flow_id);
+    UPDATE temp.l2_workbench_ip_pair_groups AS groups
+    SET (records,frame_bytes)=(
+        SELECT SUM(flows.packets),SUM(flows.frame_bytes)
+        FROM temp.l2_workbench_flow_stats flows
+        WHERE flows.source=groups.source
+            AND flows.scope=groups.scope
+            AND flows.a=groups.address_a
+            AND flows.b=groups.address_b
+    );";
+
+const INCOMPLETE_PAIR_SQL: &str = "SELECT EXISTS(
+    SELECT 1
+    FROM temp.l2_workbench_ip_pair_groups groups
+    WHERE groups.flows != (
+        SELECT COUNT(*)
+        FROM temp.l2_workbench_flow_stats flows
+        WHERE flows.source=groups.source
+            AND flows.scope=groups.scope
+            AND flows.a=groups.address_a
+            AND flows.b=groups.address_b
+    )
+)";
+
 struct PairKey {
     id: i64,
     flows: u64,
@@ -20,6 +103,7 @@ struct FlowCursor {
 
 struct Chunk {
     flows: Vec<Flow>,
+    records: u64,
     after: Option<FlowCursor>,
     oversized_flows: u64,
     exhausted: bool,
@@ -84,39 +168,27 @@ impl Store {
     ) -> Result<(u64, bool)> {
         let mut cursor = None;
         let mut retained = 0_u64;
-        let mut analyzed = false;
+        // A group that fits has at least two flows and needs exactly one chunk
         let mut complete = !split;
-        let mut skipped = false;
         loop {
             let chunk = self.next_pair_chunk(pair, cursor, limits)?;
             cursor = chunk.after;
             coverage.oversized_flows_skipped =
                 add(coverage.oversized_flows_skipped, chunk.oversized_flows)?;
-            skipped |= chunk.oversized_flows != 0;
-            if chunk.flows.is_empty() {
-                if chunk.exhausted {
-                    break;
-                }
-                continue;
-            }
+            let exhausted = chunk.exhausted;
             if chunk.flows.len() == 1 {
                 coverage.singleton_chunks_skipped = add(coverage.singleton_chunks_skipped, 1)?;
-                skipped = true;
-                if chunk.exhausted {
-                    break;
-                }
-                continue;
+            } else if !chunk.flows.is_empty() {
+                let (chunk_retained, chunk_complete) =
+                    self.analyze_chunk(chunk, split, limits, coverage, visitor)?;
+                retained = add(retained, chunk_retained)?;
+                complete &= chunk_complete;
             }
-            let (chunk_retained, chunk_complete) =
-                self.analyze_chunk(chunk, split, limits, coverage, visitor)?;
-            retained = add(retained, chunk_retained)?;
-            analyzed = true;
-            complete &= chunk_complete;
-            if cursor.is_none() {
-                return Err(invalid("cohort chunk did not advance its flow cursor"));
+            if exhausted {
+                break;
             }
         }
-        Ok((retained, analyzed && complete && !skipped))
+        Ok((retained, complete && retained == pair.records))
     }
 
     fn analyze_chunk(
@@ -127,30 +199,10 @@ impl Store {
         coverage: &mut FlowCohortCoverage,
         visitor: &mut impl FnMut(FlowCohortAnalysis) -> Result<()>,
     ) -> Result<(u64, bool)> {
-        let flow_ids = chunk.flows.iter().map(|flow| flow.id).collect::<Vec<_>>();
-        let selected = chunk_record_count(&chunk.flows)?;
-        let source_id = chunk
-            .flows
-            .first()
-            .ok_or_else(|| invalid("cohort chunk has no member flows"))?
-            .source_id
-            .clone();
-        let mut packet_flow_ids = Vec::new();
-        // The packet map needs every selected record
-        let indexed_records =
-            self.visit_flow_cohort_packets(&source_id, &flow_ids, None, |packet| {
-                let flow_id = packet
-                    .flow
-                    .ok_or_else(|| invalid("selected cohort packet has no indexed flow"))?;
-                packet_flow_ids.push((packet.number, flow_id));
-                Ok(true)
-            })?;
-        if indexed_records != selected {
-            return Err(invalid(
-                "cohort packet map differs from selected flow records",
-            ));
-        }
-        let result = self.investigate_flows(&flow_ids, limits)?;
+        let selected = chunk.records;
+        // One ordered traversal builds the complete map while retaining the bounded frame prefix
+        let (result, packet_flow_ids) =
+            self.investigate_indexed_flows_with_packet_map(&chunk.flows, selected, limits)?;
         let retained = capture_summary_retained_records(&result)
             .ok_or_else(|| invalid("cohort analysis is missing its retained record count"))?;
         if retained > selected {
@@ -175,14 +227,31 @@ impl Store {
     }
 
     fn prepare_pair_keys(&self) -> Result<()> {
-        // Build a disk-backed summary once so each pair page uses indexed lookups
+        // Check every flow before grouping can hide a reversed endpoint or skip an invalid ID
+        let (invalid_id, reversed): (bool, bool) = self.connection.query_row(
+            "SELECT EXISTS(SELECT 1 FROM flows WHERE id<=0),
+                    EXISTS(SELECT 1 FROM flows WHERE (a,ap)>(b,bp))",
+            [],
+            |row| Ok((row.get(0)?, row.get(1)?)),
+        )?;
+        if invalid_id {
+            return Err(invalid("indexed flow IDs must be positive"));
+        }
+        if reversed {
+            return Err(invalid("noncanonical indexed flow endpoints"));
+        }
+
+        // Select multi-flow pairs before joining packets so singleton flows never enter the spool
         let prepared = (|| {
-            self.connection.execute_batch(
-                "DROP TABLE IF EXISTS temp.l2_workbench_ip_pair_groups; DROP TABLE IF EXISTS temp.l2_workbench_flow_stats; CREATE TEMP TABLE l2_workbench_flow_stats(flow_id INTEGER PRIMARY KEY,source INTEGER NOT NULL,scope INTEGER NOT NULL,source_id TEXT NOT NULL,protocol INTEGER NOT NULL,a BLOB NOT NULL,ap INTEGER NOT NULL,b BLOB NOT NULL,bp INTEGER NOT NULL,address_a BLOB NOT NULL,address_b BLOB NOT NULL,first_packet INTEGER NOT NULL,last_packet INTEGER NOT NULL,packets INTEGER NOT NULL,frame_bytes INTEGER NOT NULL,payload_bytes INTEGER NOT NULL,scope_value BLOB NOT NULL) STRICT;",
-            )?;
-            self.connection.execute_batch(
-                "INSERT INTO temp.l2_workbench_flow_stats SELECT f.id,f.source,f.scope,s.sha256,f.protocol,f.a,f.ap,f.b,f.bp,CASE WHEN f.a<=f.b THEN f.a ELSE f.b END,CASE WHEN f.a<=f.b THEN f.b ELSE f.a END,MIN(p.number),MAX(p.number),COUNT(*),SUM(p.length),SUM(p.payload_length),c.value FROM flows f JOIN sources s ON s.id=f.source JOIN scopes c ON c.id=f.scope JOIN packets p ON p.flow=f.id GROUP BY f.id; CREATE INDEX temp.l2_workbench_flow_stats_ip_pair ON l2_workbench_flow_stats(source,scope,address_a,address_b,first_packet,flow_id); CREATE TEMP TABLE l2_workbench_ip_pair_groups(id INTEGER PRIMARY KEY,source INTEGER NOT NULL,scope INTEGER NOT NULL,address_a BLOB NOT NULL,address_b BLOB NOT NULL,flows INTEGER NOT NULL,records INTEGER NOT NULL,frame_bytes INTEGER NOT NULL) STRICT; WITH pair_groups AS (SELECT source,scope,address_a,address_b,COUNT(*) AS flows,SUM(packets) AS records,SUM(frame_bytes) AS frame_bytes FROM temp.l2_workbench_flow_stats GROUP BY source,scope,address_a,address_b HAVING COUNT(*)>1) INSERT INTO temp.l2_workbench_ip_pair_groups(id,source,scope,address_a,address_b,flows,records,frame_bytes) SELECT ROW_NUMBER() OVER (ORDER BY source,scope,address_a,address_b),source,scope,address_a,address_b,flows,records,frame_bytes FROM pair_groups ORDER BY source,scope,address_a,address_b;",
-            )?;
+            self.connection.execute_batch(PAIR_SPOOL_SQL)?;
+            let incomplete: bool = self
+                .connection
+                .query_row(INCOMPLETE_PAIR_SQL, [], |row| row.get(0))?;
+            if incomplete {
+                return Err(invalid(
+                    "indexed IP-pair cohort has incomplete flow metadata",
+                ));
+            }
             Ok(())
         })();
         if prepared.is_err() {
@@ -217,12 +286,28 @@ impl Store {
         after: Option<FlowCursor>,
         limits: Limits,
     ) -> Result<Chunk> {
-        let first_packet = after.map(|cursor| i64::from(cursor.first_packet));
-        let flow_id = after.map(|cursor| cursor.flow_id);
-        let mut statement = self.connection.prepare(
-            "SELECT flows.flow_id,flows.source_id,flows.protocol,flows.a,flows.ap,flows.b,flows.bp,flows.first_packet,flows.last_packet,flows.packets,flows.frame_bytes,flows.payload_bytes,flows.scope_value FROM temp.l2_workbench_ip_pair_groups groups JOIN temp.l2_workbench_flow_stats flows ON groups.source=flows.source AND groups.scope=flows.scope AND groups.address_a=flows.address_a AND groups.address_b=flows.address_b WHERE groups.id=?1 AND (?2 IS NULL OR flows.first_packet>?2 OR (flows.first_packet=?2 AND flows.flow_id>?3)) ORDER BY flows.first_packet,flows.flow_id",
-        )?;
-        let mut rows = statement.query(params![pair.id, first_packet, flow_id])?;
+        // Read even invalid negative packet numbers on the first page, then seek by index
+        let seek = if after.is_some() {
+            "AND (flows.first_packet,flows.flow_id)>(?2,?3)"
+        } else {
+            ""
+        };
+        let mut statement = self.connection.prepare_cached(&format!(
+            "SELECT flows.flow_id,flows.source_id,flows.protocol,flows.a,flows.ap,flows.b,
+                    flows.bp,flows.first_packet,flows.last_packet,flows.packets,
+                    flows.frame_bytes,flows.payload_bytes,flows.scope_value
+             FROM temp.l2_workbench_ip_pair_groups groups
+             JOIN temp.l2_workbench_flow_stats flows ON groups.source=flows.source
+                 AND groups.scope=flows.scope AND groups.address_a=flows.a AND groups.address_b=flows.b
+             WHERE groups.id=?1 {seek}
+             ORDER BY flows.first_packet,flows.flow_id"
+        ))?;
+        let mut rows = match after {
+            Some(cursor) => {
+                statement.query(params![pair.id, cursor.first_packet, cursor.flow_id])?
+            }
+            None => statement.query([pair.id])?,
+        };
         let mut chunk = Vec::new();
         let mut after = after;
         let mut bytes = 0_u64;
@@ -250,21 +335,15 @@ impl Store {
                 first_packet: flow.first_packet,
                 flow_id: flow.id,
             };
-            if !fits(flow.packets, flow.frame_bytes, limits)? {
+            let next_records = add(records, flow.packets)?;
+            let next_bytes = add(bytes, flow.frame_bytes)?;
+            if !fits(next_records, next_bytes, limits)? {
+                // Only skip a flow if it cannot fit in an empty chunk
                 if chunk.is_empty() {
                     after = Some(candidate_cursor);
                     oversized_flows = add(oversized_flows, 1)?;
                     continue;
                 }
-                exhausted = false;
-                break;
-            }
-            let next_records = add(records, flow.packets)?;
-            let next_bytes = add(bytes, flow.frame_bytes)?;
-            if next_records > u64::try_from(limits.units)?
-                || next_records > limits.frames
-                || next_bytes > u64::try_from(limits.bytes)?
-            {
                 exhausted = false;
                 break;
             }
@@ -276,6 +355,7 @@ impl Store {
 
         Ok(Chunk {
             flows: chunk,
+            records,
             after,
             oversized_flows,
             exhausted,
@@ -320,12 +400,6 @@ fn fits(records: u64, bytes: u64, limits: Limits) -> Result<bool> {
     Ok(records <= limits.frames
         && records <= u64::try_from(limits.units)?
         && bytes <= u64::try_from(limits.bytes)?)
-}
-
-fn chunk_record_count(flows: &[Flow]) -> Result<u64> {
-    flows
-        .iter()
-        .try_fold(0_u64, |count, flow| add(count, flow.packets))
 }
 
 fn add(current: u64, increment: u64) -> Result<u64> {

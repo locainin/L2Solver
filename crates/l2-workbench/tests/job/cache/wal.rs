@@ -68,21 +68,20 @@ fn full_lru_write_keeps_hit() -> TestResult {
     )?;
     let trace = temporary.path().join("recency-full.trace");
     let wal = wal_path(temporary.path());
-    let mut command = Command::new("strace");
-    command
-        .args(["-f", "-qq", "-yy", "--kill-on-exit", "-P"])
-        .arg(&wal)
-        .args([
+    let mut command = super::strace_exact(
+        &trace,
+        Some(&wal),
+        &[
+            "--kill-on-exit",
             "-e",
             "trace=pwrite64",
             "-e",
             "inject=pwrite64:error=ENOSPC:when=1",
-            "-o",
-        ])
-        .arg(&trace)
-        .arg(std::env::current_exe()?)
-        .args(["--exact", LRU_FULL_TEST, "--nocapture"])
-        .env(CHILD_ROOT, temporary.path());
+        ],
+        LRU_FULL_TEST,
+        CHILD_ROOT,
+        temporary.path(),
+    )?;
     let (status, output) = run_child(&mut command)?;
     let trace = fs::read_to_string(trace)?;
     assert!(status.success(), "lookup child failed: {output}\n{trace}");
@@ -150,10 +149,8 @@ fn committed_wal_survives_a_separate_process_reopen() -> TestResult {
     assert!(fs::metadata(wal_path(temporary.path()))?.len() > 32);
     drop(cache);
 
-    let mut command = Command::new(std::env::current_exe()?);
-    command
-        .args(["--exact", REOPEN_TEST, "--nocapture"])
-        .env(CHILD_ROOT, temporary.path());
+    let mut command = super::isolated_child::exact_command(REOPEN_TEST)?;
+    command.env(CHILD_ROOT, temporary.path());
     let (status, output) = run_child(&mut command)?;
     assert!(
         status.success(),
@@ -170,10 +167,8 @@ fn committed_wal_survives_a_separate_process_reopen() -> TestResult {
 fn wal_reopen_child_rejects_an_unowned_root_without_changes() -> TestResult {
     let temporary = tempfile::tempdir()?;
     fs::write(temporary.path().join("unrelated"), b"unchanged")?;
-    let mut command = Command::new(std::env::current_exe()?);
-    command
-        .args(["--exact", REOPEN_TEST, "--nocapture"])
-        .env(CHILD_ROOT, temporary.path());
+    let mut command = super::isolated_child::exact_command(REOPEN_TEST)?;
+    command.env(CHILD_ROOT, temporary.path());
     let (status, _) = run_child(&mut command)?;
     assert!(!status.success(), "unowned child root was accepted");
     assert_eq!(fs::read(temporary.path().join("unrelated"))?, b"unchanged");
@@ -204,24 +199,19 @@ fn committed_wal_survives_a_killed_process() -> TestResult {
     let temporary = tempfile::tempdir()?;
     fs::write(temporary.path().join(ROOT_MARKER), ROOT_MARKER_CONTENT)?;
     let mut child = super::execution::OwnedCrashChild(
-        Command::new(std::env::current_exe()?)
-            .args(["--exact", CRASH_TEST, "--nocapture"])
+        super::isolated_child::exact_command(CRASH_TEST)?
             .env(CHILD_ROOT, temporary.path())
             .stdout(Stdio::null())
             .stderr(Stdio::null())
             .spawn()?,
     );
-    let deadline = Instant::now() + Duration::from_secs(30);
-    while !temporary.path().join("ready").exists() && Instant::now() < deadline {
-        if child.0.try_wait()?.is_some() {
-            return Err("WAL writer exited before committing".into());
-        }
-        thread::sleep(Duration::from_millis(10));
-    }
-    assert!(
-        temporary.path().join("ready").exists(),
-        "WAL writer timed out"
-    );
+    super::wait_for_ready(
+        &mut child.0,
+        &temporary.path().join("ready"),
+        Duration::from_secs(30),
+        "WAL writer exited before committing",
+        "WAL writer timed out",
+    )?;
     assert!(fs::metadata(wal_path(temporary.path()))?.len() > 32);
     child.0.kill()?;
     let status = child.0.wait()?;
@@ -557,23 +547,22 @@ fn failed_drop_checkpoint_keeps_the_committed_wal_recoverable() -> TestResult {
 
     // Fail every main-database sync while leaving the committed WAL sync intact
     let trace_path = temporary.path().join("checkpoint-fsync.trace");
-    let mut command = Command::new("strace");
-    command
-        .args(["-f", "-qq", "-yy", "--kill-on-exit", "-P"])
-        .arg(&database_path)
-        .args([
+    let mut command = super::strace_exact(
+        &trace_path,
+        Some(&database_path),
+        &[
+            "--kill-on-exit",
             "-e",
             "trace=fsync,fdatasync",
             "-e",
             "inject=fsync:error=EIO:when=1+1",
             "-e",
             "inject=fdatasync:error=EIO:when=1+1",
-            "-o",
-        ])
-        .arg(&trace_path)
-        .arg(std::env::current_exe()?)
-        .args(["--exact", TEST, "--nocapture"])
-        .env(CHILD_ROOT, temporary.path());
+        ],
+        TEST,
+        CHILD_ROOT,
+        temporary.path(),
+    )?;
     let (status, output) = run_child(&mut command)?;
     let trace = fs::read_to_string(trace_path)?;
     assert!(
@@ -623,23 +612,22 @@ fn failed_sync_keeps_live_generation(action: &str, test: &str) -> TestResult {
     // Keep the WAL open so a NORMAL write cannot sync merely by creating its header
     let trace = temporary.path().join("wal-sync.trace");
     let wal = wal_path(temporary.path());
-    let mut command = Command::new("strace");
-    command
-        .args(["-f", "-qq", "-yy", "--kill-on-exit", "-P"])
-        .arg(&wal)
-        .args([
+    let mut command = super::strace_exact(
+        &trace,
+        Some(&wal),
+        &[
+            "--kill-on-exit",
             "-e",
             "trace=fsync,fdatasync",
             "-e",
             "inject=fsync:error=EIO:when=1",
             "-e",
             "inject=fdatasync:error=EIO:when=1",
-            "-o",
-        ])
-        .arg(&trace)
-        .arg(std::env::current_exe()?)
-        .args(["--exact", test, "--nocapture"])
-        .env(CHILD_ROOT, temporary.path());
+        ],
+        test,
+        CHILD_ROOT,
+        temporary.path(),
+    )?;
     let (status, output) = run_child(&mut command)?;
     let trace = fs::read_to_string(trace)?;
     assert!(status.success(), "{action} child failed: {output}\n{trace}");

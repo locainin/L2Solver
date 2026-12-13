@@ -353,3 +353,25 @@ fn alternating_conflicts_bound_spans() -> Result<(), Box<dyn Error>> {
     assert!(omitted.bytes.is_none());
     Ok(())
 }
+
+#[test]
+fn error_order() -> Result<(), Box<dyn Error>> {
+    let mut range = TcpRange::new_with_limits(100, 1, 1, 1)?;
+    assert!(range.observe(segment(100, 0x10, b"a"))?);
+    assert!(range.observe(segment(100, 0x10, &vec![0; 65_536])).is_err());
+    assert!(
+        range
+            .observe(Segment {
+                payload_frame_offset: usize::MAX,
+                ..segment(100, 0x10, b"a")
+            })
+            .is_err()
+    );
+    assert!(!range.observe(segment(200, 0x10, b"a"))?);
+    assert!(!range.observe(segment(100, 0x10, b"b"))?);
+    let report = range.finish();
+    assert_eq!(report.omitted_observations, 1);
+    assert_eq!(report.omitted_bytes, 1);
+    assert_eq!(report.observed_bytes, 1);
+    Ok(())
+}

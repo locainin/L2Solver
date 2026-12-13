@@ -1,53 +1,14 @@
 """Check fixed capture filters only inside a verified disposable veth."""
 
-import importlib.util
-import os
 from pathlib import Path
-import socket
-import struct
-import subprocess
 import sys
-import tempfile
-import time
 
 sys.dont_write_bytecode = True
-HERE = Path(__file__).resolve().parent
-CRATES = HERE.parents[2]
-HARNESS = CRATES / "l2-active/tests/support/owned_veth.py"
-SPEC = importlib.util.spec_from_file_location("l2_owned_veth", HARNESS)
-if SPEC is None or SPEC.loader is None:
-    raise RuntimeError("owned veth harness is unavailable")
-owned = importlib.util.module_from_spec(SPEC)
-SPEC.loader.exec_module(owned)
-ns = owned.ns
+sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "support"))
+import ns_helpers as helpers
 
-
-def mutate(frame, offset, value):
-    result = bytearray(frame)
-    result[offset : offset + len(value)] = value
-    return bytes(result)
-
-
-def witness_frame(witness, frame, deadline):
-    tagged = frame[12:14] == bytes.fromhex("8100")
-    stripped = frame[:12] + frame[16:] if tagged else frame
-    for _ in range(64):
-        if time.monotonic() >= deadline:
-            break
-        try:
-            data, controls, _, _ = witness.recvmsg(65_535, socket.CMSG_SPACE(20))
-        except TimeoutError:
-            continue
-        if data != stripped:
-            continue
-        if not tagged:
-            return
-        for level, kind, control in controls:
-            if level == 263 and kind == 8 and len(control) >= 20:
-                status, _, _, _, _, tci, _ = struct.unpack("=IIIHHHH", control[:20])
-                if status & (1 << 4) and tci == 7:
-                    return
-    raise RuntimeError("expected packet or stripped VLAN metadata was not observed")
+CRATES = helpers.CRATES
+mutate = helpers.mutate
 
 
 def frames():
@@ -57,8 +18,8 @@ def frames():
     from scapy.layers.inet import IPOption_EOL, IPOption_NOP
     from scapy.contrib.cdp import CDPMsgDeviceID, CDPMsgPortID, CDPv2_HDR
 
-    local = owned.CLIENT_MAC
-    peer = owned.PEER_MAC
+    local = helpers.owned.CLIENT_MAC
+    peer = helpers.owned.PEER_MAC
     arp = raw(Ether(src=peer, dst=local) / ARP(op=2, hwsrc=peer, psrc="192.0.2.2", hwdst=local, pdst="192.0.2.1")).ljust(60, bytes(1))
     arp_request = raw(Ether(src=local, dst="ff:ff:ff:ff:ff:ff") / ARP(op=1, hwsrc=local, psrc="192.0.2.1", hwdst="00:00:00:00:00:00", pdst="192.0.2.2")).ljust(60, bytes(1))
     arp_wrong_target = mutate(arp, 28, bytes.fromhex("c0000203"))
@@ -131,89 +92,19 @@ def frames():
     ]
     # Each profile must reject a tag stripped into kernel VLAN metadata
     for accepted, rejected, _ in cases:
-        frame = accepted[0]
-        rejected.append(frame[:12] + bytes.fromhex("81000007") + frame[12:])
+        rejected.append(helpers.tagged(accepted[0]))
     return cases
 
 
 def exercise(net_fd, indices, command, parent_net):
-    if not command:
-        raise RuntimeError("filter fixture requires the test command")
-    owned.require_owned_scope(net_fd, indices)
-    cases = frames()
-    with tempfile.TemporaryDirectory(prefix="l2-filter-fixture-") as directory:
-        directory = Path(directory)
-        for index, (accepted, _, _) in enumerate(cases):
-            (directory / f"count-{index}").write_text(str(len(accepted)), encoding="ascii")
-            for item, packet in enumerate(accepted):
-                (directory / f"expected-{index}-{item}").write_bytes(packet)
-        environment = os.environ.copy()
-        environment.update({
-            "L2_TEST_PARENT_NET_DEVICE": str(parent_net[0]),
-            "L2_TEST_PARENT_NET_INODE": str(parent_net[1]),
-            "L2_TEST_FILTER_INTERFACE": ns.SOURCE,
-            "L2_TEST_FILTER_DIRECTORY": str(directory),
-        })
-        with (
-            socket.socket(socket.AF_PACKET, socket.SOCK_RAW, socket.htons(3)) as peer,
-            socket.socket(socket.AF_PACKET, socket.SOCK_RAW, socket.htons(3)) as local_sender,
-            socket.socket(socket.AF_PACKET, socket.SOCK_RAW, socket.htons(3)) as witness,
-        ):
-            peer.bind((ns.PEER, 0))
-            local_sender.bind((ns.SOURCE, 0))
-            witness.bind((ns.SOURCE, 0))
-            witness.setsockopt(263, 8, 1)
-            peer.settimeout(0.05)
-            witness.settimeout(0.05)
-            process = subprocess.Popen(command, stdout=subprocess.PIPE, stderr=subprocess.PIPE, env=environment)
-            try:
-                deadline = time.monotonic() + 15
-                for index, (accepted, rejected, outgoing) in enumerate(cases):
-                    ready = directory / f"ready-{index}"
-                    while not ready.is_file():
-                        if process.poll() is not None:
-                            stdout, stderr = process.communicate(timeout=2)
-                            raise RuntimeError(f"filter child exited: {stderr.decode(errors='replace')} {stdout.decode(errors='replace')}")
-                        if time.monotonic() >= deadline:
-                            raise RuntimeError(f"filter {index} did not become ready")
-                        time.sleep(0.005)
-                    traffic = [(packet, peer) for packet in rejected]
-                    traffic.append((outgoing, local_sender))
-                    traffic.extend((packet, peer) for packet in accepted)
-                    for packet, sender in traffic:
-                        owned.require_owned_scope(net_fd, indices)
-                        if sender.send(packet) != len(packet):
-                            raise RuntimeError("partial packet send")
-                        # An unfiltered witness proves that rejected frames reached the device
-                        witness_frame(witness, packet, deadline)
-                    done = directory / f"observed-{index}"
-                    while not done.is_file():
-                        if process.poll() is not None:
-                            stdout, stderr = process.communicate(timeout=2)
-                            raise RuntimeError(f"filter child exited: {stderr.decode(errors='replace')} {stdout.decode(errors='replace')}")
-                        if time.monotonic() >= deadline:
-                            raise RuntimeError(f"filter {index} did not finish")
-                        time.sleep(0.005)
-                stdout, stderr = process.communicate(timeout=3)
-                if process.returncode != 0:
-                    raise RuntimeError(f"filter child failed: {stderr.decode(errors='replace')} {stdout.decode(errors='replace')}")
-            finally:
-                if process.poll() is None:
-                    process.kill()
-                    process.communicate(timeout=2)
+    helpers.exercise_filters(net_fd, indices, command, parent_net, frames())
 
 
 if __name__ == "__main__":
-    try:
-        if len(sys.argv) >= 6 and sys.argv[1] == "--child":
-            owned.child(
-                [int(value) for value in sys.argv[2:5]], int(sys.argv[5]), sys.argv[6:],
-                exercise, "filters_checked=true",
-            )
-        elif len(sys.argv) > 2 and sys.argv[1] == "--":
-            owned.parent(__file__, sys.argv[2:])
-        else:
-            raise RuntimeError("usage: namespace.py -- COMMAND ARG ...")
-    except (OSError, RuntimeError, subprocess.SubprocessError, ValueError) as error:
-        print(f"isolated filter fixture error: {error}", file=sys.stderr)
-        sys.exit(1)
+    helpers.run_owned_cli(
+        __file__,
+        exercise,
+        "filters_checked=true",
+        "isolated filter fixture error",
+        "namespace.py -- COMMAND ARG ...",
+    )

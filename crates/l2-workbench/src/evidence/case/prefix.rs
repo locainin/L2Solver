@@ -1,13 +1,10 @@
 //! Bind checkpoint state to the immutable prefix of its original evidence Case
 
 use super::{Blob, Case, CaseResourceLimits, Edge, EvidenceError, Node, Source};
-use crate::job::MemoryLease;
+use crate::{job::MemoryLease, serialization::Sha256Writer};
 use serde::{Serialize, Serializer, ser::SerializeSeq};
 use sha2::{Digest, Sha256};
-use std::{
-    collections::HashSet,
-    io::{self, Write},
-};
+use std::collections::HashSet;
 
 const PREFIX_VERSION: u32 = 1;
 
@@ -251,17 +248,7 @@ fn source_digest(source: &Source) -> Result<[u8; 32], EvidenceError> {
 }
 
 fn hash_json(value: &impl Serialize) -> Result<[u8; 32], EvidenceError> {
-    struct HashWriter(Sha256);
-    impl Write for HashWriter {
-        fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
-            self.0.update(bytes);
-            Ok(bytes.len())
-        }
-        fn flush(&mut self) -> io::Result<()> {
-            Ok(())
-        }
-    }
-    let mut output = HashWriter(Sha256::new());
+    let mut output = Sha256Writer::new();
     serde_json::to_writer(&mut output, value).map_err(|_| EvidenceError::InvalidJson)?;
-    Ok(output.0.finalize().into())
+    Ok(output.finalize())
 }

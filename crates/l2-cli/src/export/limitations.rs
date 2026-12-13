@@ -13,10 +13,8 @@ use serde::Serialize;
 use std::{
     collections::BTreeMap,
     error::Error,
-    fs,
-    fs::File,
-    io,
-    io::{BufRead, BufReader, Write},
+    fs::{self, File},
+    io::{self, BufRead, BufReader, Write},
     path::{Path, PathBuf},
 };
 
@@ -72,14 +70,11 @@ impl LimitationSpool {
                 .static_case_limitations
                 .entry(static_message.to_owned())
                 .or_default();
-            match origin {
-                CaseLimitationOrigin::Flow(_) => {
-                    coverage.flow_cases = coverage_add(coverage.flow_cases, 1)?;
-                }
-                CaseLimitationOrigin::Cohort(_) => {
-                    coverage.cohort_cases = coverage_add(coverage.cohort_cases, 1)?;
-                }
-            }
+            let counter = match origin {
+                CaseLimitationOrigin::Flow(_) => &mut coverage.flow_cases,
+                CaseLimitationOrigin::Cohort(_) => &mut coverage.cohort_cases,
+            };
+            *counter = coverage_add(*counter, 1)?;
             return Ok(());
         }
 
@@ -127,11 +122,7 @@ impl LimitationSpool {
         self.file.sync_all()?;
         let mut rows = BufReader::new(File::open(&self.path)?);
         let mut line = String::new();
-        loop {
-            line.clear();
-            if rows.read_line(&mut line)? == 0 {
-                break;
-            }
+        while rows.read_line(&mut line)? != 0 {
             let limitation: Limitation = serde_json::from_str(line.trim_end())?;
             if let Some(flow_id) = limitation.flow_id {
                 writeln!(
@@ -142,6 +133,7 @@ impl LimitationSpool {
             } else {
                 writeln!(output, "- {}", summary_text(&limitation.message))?;
             }
+            line.clear();
         }
         for (message, coverage) in &self.static_case_limitations {
             writeln!(
@@ -187,10 +179,7 @@ fn static_case_limitation(message: &str) -> Option<&str> {
         && (message.contains(" acquisition quality is unverified (authority: ")
             && message.ends_with("); analysis is scoped to captured bytes")
             || message.ends_with("has unknown collection quality for one or more sections; analysis is scoped to captured bytes"));
-    STATIC_CASE_LIMITATIONS
-        .contains(&message)
-        .then_some(message)
-        .or_else(|| is_source_quality.then_some(message))
+    (STATIC_CASE_LIMITATIONS.contains(&message) || is_source_quality).then_some(message)
 }
 
 pub(super) fn add_source_limitations(
@@ -204,64 +193,46 @@ pub(super) fn add_source_limitations(
         ),
         false,
     )?;
-    if l2_workbench::capture_collection::reports_incomplete_collection(source.collection_summary) {
-        if source.collection_summary.incomplete_sections != 0 {
-            limitations.push(
-                None,
-                format!(
-                    "Source reports {} incomplete collection sections",
-                    source.collection_summary.incomplete_sections
-                ),
-            )?;
-        }
-        if source.collection_summary.packet_block_packets_dropped != 0 {
-            limitations.push(
-                None,
-                format!(
-                    "Obsolete Packet Blocks report {} packets dropped between captured packets",
-                    source.collection_summary.packet_block_packets_dropped
-                ),
-            )?;
-        }
-        if source
-            .collection_summary
-            .packet_blocks_with_unavailable_drop_count
-            != 0
-        {
-            limitations.push(
-                None,
-                format!(
-                    "{} obsolete Packet Blocks have an unavailable drop count",
-                    source
-                        .collection_summary
-                        .packet_blocks_with_unavailable_drop_count
-                ),
-            )?;
-        }
-        if let Some(drops @ 1..) = source.collection_summary.enhanced_packet_packets_dropped {
-            limitations.push(
-                None,
-                format!(
-                    "Enhanced Packet Blocks report {drops} packets dropped between captured packets"
-                ),
-            )?;
-        }
-        if let Some(drops @ 1..) = source
-            .collection_summary
-            .interface_statistics_interface_dropped
-        {
-            limitations.push(
-                None,
-                format!("Interface Statistics Blocks report {drops} cumulative interface drops"),
-            )?;
-        }
-        if let Some(drops @ 1..) = source.collection_summary.interface_statistics_os_dropped {
-            limitations.push(
-                None,
-                format!(
-                    "Interface Statistics Blocks report {drops} cumulative operating-system drops"
-                ),
-            )?;
+    let collection = source.collection_summary;
+    if l2_workbench::capture_collection::reports_incomplete_collection(collection) {
+        let messages = [
+            (
+                collection.incomplete_sections,
+                "Source reports ",
+                " incomplete collection sections",
+            ),
+            (
+                collection.packet_block_packets_dropped,
+                "Obsolete Packet Blocks report ",
+                " packets dropped between captured packets",
+            ),
+            (
+                collection.packet_blocks_with_unavailable_drop_count,
+                "",
+                " obsolete Packet Blocks have an unavailable drop count",
+            ),
+            (
+                collection.enhanced_packet_packets_dropped.unwrap_or(0),
+                "Enhanced Packet Blocks report ",
+                " packets dropped between captured packets",
+            ),
+            (
+                collection
+                    .interface_statistics_interface_dropped
+                    .unwrap_or(0),
+                "Interface Statistics Blocks report ",
+                " cumulative interface drops",
+            ),
+            (
+                collection.interface_statistics_os_dropped.unwrap_or(0),
+                "Interface Statistics Blocks report ",
+                " cumulative operating-system drops",
+            ),
+        ];
+        for (count, prefix, suffix) in messages {
+            if count != 0 {
+                limitations.push(None, format!("{prefix}{count}{suffix}"))?;
+            }
         }
     }
     if source.packets_without_supported_transport != 0 {
@@ -291,33 +262,26 @@ pub(super) fn write_limitations(
     write_cohort_limitations(&mut output, summary)?;
     write_evidence_limitations(&mut output, summary.evidence)?;
     write_artifact_limitations(&mut output, summary)?;
-    write_tshark_limitations(&mut output, summary)?;
+    for issue in summary
+        .tshark_error
+        .into_iter()
+        .chain(summary.tshark.issues.iter().map(String::as_str))
+    {
+        writeln!(output, "TShark: {}", summary_text(issue))?;
+    }
     summary.limitations.write_to(&mut output)?;
     output.sync_all()?;
     Ok(())
 }
 
 const fn limitations_required(summary: &Summary<'_>) -> bool {
+    let analysis = &summary.coverage.analysis;
     summary.limitations.count != 0
-        || summary.coverage.analysis.incomplete_flows != 0
-        || summary.coverage.analysis.omitted_flow_records != 0
-        || summary.coverage.analysis.range_omission_flows != 0
-        || summary.coverage.analysis.omitted_tcp_records != 0
-        || summary.coverage.analysis.omitted_fragments != 0
-        || summary.coverage.analysis.omitted_sequence_ranges != 0
-        || summary.coverage.analysis.omitted_tcp_bytes != 0
-        || summary.coverage.analysis.omitted_tcp_observations != 0
-        || summary.coverage.analysis.omitted_fragment_bytes != 0
-        || summary.coverage.analysis.omitted_fragment_observations != 0
-        || summary.coverage.analysis.unmeasured_omitted_ranges != 0
-        || summary.coverage.analysis.omitted_state_observations != 0
-        || !reconstruction_is_complete(
-            &summary
-                .coverage
-                .analysis
-                .supplementary_pages
-                .reconstruction_omissions,
-        )
+        || analysis.incomplete_flows != 0
+        || analysis.omitted_flow_records != 0
+        || analysis.range_omission_flows != 0
+        || !reconstruction_is_complete(&flow_reconstruction_coverage(summary.coverage))
+        || !reconstruction_is_complete(&analysis.supplementary_pages.reconstruction_omissions)
         || !reconstruction_is_complete(&summary.coverage.cohort_reconstruction)
         || !cohort_analysis_complete(summary.coverage)
         || l2_workbench::capture_collection::reports_incomplete_collection(
@@ -345,18 +309,17 @@ fn write_evidence_limitations(output: &mut File, evidence: EvidenceCoverage) -> 
 }
 
 fn write_flow_limitations(output: &mut File, summary: &Summary<'_>) -> io::Result<()> {
-    if summary.coverage.analysis.incomplete_flows != 0
-        || summary.coverage.analysis.omitted_flow_records != 0
-    {
+    let analysis = &summary.coverage.analysis;
+    if analysis.incomplete_flows != 0 || analysis.omitted_flow_records != 0 {
         writeln!(
             output,
             "Flow analysis selected {} records, retained {}, and omitted {}",
-            summary.coverage.analysis.selected_flow_records,
-            summary.coverage.analysis.retained_flow_records,
-            summary.coverage.analysis.omitted_flow_records
+            analysis.selected_flow_records,
+            analysis.retained_flow_records,
+            analysis.omitted_flow_records
         )?;
     }
-    let pages = summary.coverage.analysis.supplementary_pages;
+    let pages = analysis.supplementary_pages;
     if pages.pages != 0 {
         writeln!(
             output,
@@ -368,14 +331,14 @@ fn write_flow_limitations(output: &mut File, summary: &Summary<'_>) -> io::Resul
             pages.omitted_records
         )?;
     }
-    if summary.coverage.analysis.selection_truncated_flows != 0 {
+    if analysis.selection_truncated_flows != 0 {
         writeln!(
             output,
             "Flow retention limits: {} prefix-truncated flows ({} frame-limited, {} byte-limited, {} unit-limited)",
-            summary.coverage.analysis.selection_truncated_flows,
-            summary.coverage.analysis.frame_limited_flows,
-            summary.coverage.analysis.byte_limited_flows,
-            summary.coverage.analysis.unit_limited_flows
+            analysis.selection_truncated_flows,
+            analysis.frame_limited_flows,
+            analysis.byte_limited_flows,
+            analysis.unit_limited_flows
         )?;
     }
     write_reconstruction_omissions(
@@ -389,8 +352,7 @@ fn write_flow_limitations(output: &mut File, summary: &Summary<'_>) -> io::Resul
         "Supplementary page",
         pages.reconstruction_omissions,
         false,
-    )?;
-    Ok(())
+    )
 }
 
 fn write_cohort_limitations(output: &mut File, summary: &Summary<'_>) -> io::Result<()> {
@@ -425,8 +387,7 @@ fn write_cohort_limitations(output: &mut File, summary: &Summary<'_>) -> io::Res
         "Cohort",
         summary.coverage.cohort_reconstruction,
         false,
-    )?;
-    Ok(())
+    )
 }
 
 pub(super) fn write_artifact_limitations(
@@ -440,31 +401,29 @@ pub(super) fn write_artifact_limitations(
             "Artifact references selected {}, retained {}, and omitted {}",
             coverage.references_selected, coverage.references_retained, coverage.references_omitted
         )?;
-        write_omission_count(
-            output,
-            "artifact count limit",
-            coverage.count_limit_omissions,
-        )?;
-        write_omission_count(
-            output,
-            "artifact byte limit",
-            coverage.artifact_byte_limit_omissions,
-        )?;
-        write_omission_count(
-            output,
-            "provenance count limit",
-            coverage.provenance_count_limit_omissions,
-        )?;
-        write_omission_count(
-            output,
-            "provenance byte limit",
-            coverage.provenance_byte_limit_omissions,
-        )?;
-        write_omission_count(
-            output,
-            "unreadable TShark object",
-            coverage.unreadable_object_omissions,
-        )?;
+        for (label, count) in [
+            ("artifact count limit", coverage.count_limit_omissions),
+            (
+                "artifact byte limit",
+                coverage.artifact_byte_limit_omissions,
+            ),
+            (
+                "provenance count limit",
+                coverage.provenance_count_limit_omissions,
+            ),
+            (
+                "provenance byte limit",
+                coverage.provenance_byte_limit_omissions,
+            ),
+            (
+                "unreadable TShark object",
+                coverage.unreadable_object_omissions,
+            ),
+        ] {
+            if count != 0 {
+                writeln!(output, "- {label}: {count} omitted references")?;
+            }
+        }
         writeln!(
             output,
             "Omission details: {} retained in manifest; {} exceeded the detail bound; {} unidentified TShark omissions",
@@ -472,23 +431,6 @@ pub(super) fn write_artifact_limitations(
             coverage.omission_details_not_retained,
             coverage.unidentified_omissions
         )?;
-    }
-    Ok(())
-}
-
-fn write_tshark_limitations(output: &mut File, summary: &Summary<'_>) -> io::Result<()> {
-    if let Some(error) = summary.tshark_error {
-        writeln!(output, "TShark: {}", summary_text(error))?;
-    }
-    for issue in &summary.tshark.issues {
-        writeln!(output, "TShark: {}", summary_text(issue))?;
-    }
-    Ok(())
-}
-
-fn write_omission_count(output: &mut File, label: &str, count: u64) -> io::Result<()> {
-    if count != 0 {
-        writeln!(output, "- {label}: {count} omitted references")?;
     }
     Ok(())
 }

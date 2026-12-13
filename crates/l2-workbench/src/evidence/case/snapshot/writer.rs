@@ -54,7 +54,7 @@ impl Case {
         for blob in &self.blobs {
             write_limited(&mut pack_writer, &blob.bytes)?;
         }
-        if pack_writer.written != pack_bytes {
+        if pack_writer.written() != pack_bytes {
             return Err(EvidenceError::InconsistentResourceCount {
                 field: "snapshot blob pack",
             });
@@ -64,7 +64,7 @@ impl Case {
         Ok(CaseSnapshotUsage {
             graph_bytes,
             graph_decoded_bytes,
-            blob_pack_bytes: pack_writer.written,
+            blob_pack_bytes: pack_writer.written(),
         })
     }
 
@@ -96,7 +96,7 @@ impl Case {
         encoder.try_finish().map_err(|error| write_error(&error))?;
         let graph_writer = encoder.finish().map_err(|error| write_error(&error))?;
         graph_writer.flush().map_err(|error| write_error(&error))?;
-        Ok((graph_writer.written, graph_decoded_bytes))
+        Ok((graph_writer.written(), graph_decoded_bytes))
     }
 
     fn snapshot_header(&self, pack_bytes: u64) -> Result<SnapshotHeader, EvidenceError> {

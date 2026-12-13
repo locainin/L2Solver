@@ -1,13 +1,10 @@
 //! Prepare a scoped ARP probe and use only the separately privileged helper
 
-use std::{
-    io::Write,
-    sync::atomic::{AtomicBool, Ordering},
-};
+use std::{io::Write, sync::atomic::AtomicBool};
 
-use super::{
+use crate::{
     ActiveOutcome, ArpProbeArgs, Error, OutputFormat,
-    preflight::{HelperStage, PreflightStop, write_stopped},
+    runner::{Preflight, ProbeSpec, run_probe},
 };
 
 pub fn run(
@@ -16,118 +13,114 @@ pub fn run(
     cancelled: &AtomicBool,
     output: &mut impl Write,
 ) -> Result<ActiveOutcome, Error> {
-    if cancelled.load(Ordering::Acquire) {
-        return write_stopped(
-            "arp_probe",
-            &options.interface,
-            Some(options.target.into()),
-            format,
-            output,
-            PreflightStop::Cancelled,
-            HelperStage::NotStarted,
-        );
-    }
-    run_platform(options, format, cancelled, output)
+    run_probe(&ArpRunner(options), format, cancelled, output)
 }
 
-#[cfg(target_os = "linux")]
-fn run_platform(
+#[cfg(all(test, target_os = "linux"))]
+pub fn run_until(
     options: &ArpProbeArgs,
+    limits: l2_active::Limits,
+    deadline: std::time::Instant,
     format: OutputFormat,
     cancelled: &AtomicBool,
     output: &mut impl Write,
 ) -> Result<ActiveOutcome, Error> {
-    use l2_active_linux::HelperLink;
-
-    use super::{arp_output, session_options};
-
-    let Some((info, plan)) =
-        super::preflight::cancelled_discovery(prepare(options, cancelled), cancelled)?
-    else {
-        return write_stopped(
-            "arp_probe",
-            &options.interface,
-            Some(options.target.into()),
-            format,
-            output,
-            PreflightStop::Cancelled,
-            HelperStage::NotStarted,
-        );
-    };
-    if cancelled.load(Ordering::Acquire) {
-        return write_stopped(
-            "arp_probe",
-            &options.interface,
-            Some(options.target.into()),
-            format,
-            output,
-            PreflightStop::Cancelled,
-            HelperStage::NotStarted,
-        );
-    }
-    let helper = session_options::helper(options.session.helper.as_deref())?;
-    // The same absolute deadline covers helper startup and packet collection
-    let requested_deadline = session_options::deadline(plan.limits())?;
-    // The worker rechecks this exact interface identity and plan before opening a socket
-    let mut link = match HelperLink::open(
-        &helper,
-        &options.interface,
-        &info,
-        &plan,
-        requested_deadline,
-        cancelled,
-    ) {
-        Ok(link) => link,
-        Err(error) => {
-            return write_stopped(
-                "arp_probe",
-                &options.interface,
-                Some(options.target.into()),
-                format,
-                output,
-                super::preflight::open_failure(error, cancelled)?,
-                HelperStage::Opening,
-            );
-        }
-    };
-    let admitted_deadline = link.deadline();
-    let result = plan.run_until(&mut link, cancelled, admitted_deadline);
-    let (report, close_error) = session_options::finish(result, link.close())?;
-    arp_output::write(
-        &options.interface,
-        info.vlan(),
-        &plan,
-        &report,
-        close_error.as_ref(),
+    crate::runner::run_probe_until(
+        &ArpRunner(options),
+        limits,
+        deadline,
         format,
+        cancelled,
         output,
     )
 }
 
-#[cfg(target_os = "linux")]
-fn prepare(
-    options: &ArpProbeArgs,
-    cancelled: &AtomicBool,
-) -> Result<(l2_active_linux::InterfaceInfo, l2_active::ArpProbe), Error> {
-    let info = super::preflight::discover(&options.interface, cancelled)?;
-    let source = l2_active_linux::select_arp_source(&info, options.source_ip, options.target)
-        .map_err(Error::Scope)?;
-    let mac = l2_onpath::MacAddress::new(info.mac()).map_err(Error::Address)?;
-    let limits = super::session_options::limits(&options.session)?;
-    let plan = l2_active::ArpProbe::new(mac, source, options.target, options.expected_mac, limits)
-        .map_err(Error::Plan)?;
-    Ok((info, plan))
-}
+struct ArpRunner<'a>(&'a ArpProbeArgs);
 
-#[cfg(not(target_os = "linux"))]
-fn run_platform(
-    _options: &ArpProbeArgs,
-    _format: OutputFormat,
-    _cancelled: &AtomicBool,
-    _output: &mut impl Write,
-) -> Result<ActiveOutcome, Error> {
-    Err(Error::Helper(std::io::Error::new(
-        std::io::ErrorKind::Unsupported,
-        "active packet I/O requires Linux",
-    )))
+impl ProbeSpec for ArpRunner<'_> {
+    fn preflight(&self) -> Preflight<'_> {
+        Preflight::new("arp_probe", &self.0.interface).with_target(self.0.target.into())
+    }
+
+    #[cfg(target_os = "linux")]
+    type Info = l2_active_linux::InterfaceInfo;
+    #[cfg(target_os = "linux")]
+    type Plan = l2_active::ArpProbe;
+    #[cfg(target_os = "linux")]
+    type Report = l2_active::ArpReport;
+
+    #[cfg(target_os = "linux")]
+    fn session(&self) -> &crate::SessionArgs {
+        &self.0.session
+    }
+
+    #[cfg(target_os = "linux")]
+    fn discover(
+        &self,
+        lookup: std::time::Instant,
+        cancelled: &AtomicBool,
+    ) -> std::io::Result<Self::Info> {
+        l2_active_linux::discover_until(&self.0.interface, lookup, cancelled)
+    }
+
+    #[cfg(target_os = "linux")]
+    fn prepare(&self, info: &Self::Info, limits: l2_active::Limits) -> Result<Self::Plan, Error> {
+        let source = l2_active_linux::select_arp_source(info, self.0.source_ip, self.0.target)
+            .map_err(Error::Scope)?;
+        let mac = l2_onpath::MacAddress::new(info.mac()).map_err(Error::Address)?;
+        l2_active::ArpProbe::new(mac, source, self.0.target, self.0.expected_mac, limits)
+            .map_err(Error::Plan)
+    }
+
+    #[cfg(target_os = "linux")]
+    fn open(
+        &self,
+        helper: &std::path::Path,
+        info: &Self::Info,
+        plan: &Self::Plan,
+        deadline: std::time::Instant,
+        cancelled: &AtomicBool,
+    ) -> std::io::Result<l2_active_linux::HelperLink> {
+        // The worker rechecks this exact interface identity and plan before opening a socket
+        l2_active_linux::HelperLink::open(
+            helper,
+            &self.0.interface,
+            info,
+            plan,
+            deadline,
+            cancelled,
+        )
+    }
+
+    #[cfg(target_os = "linux")]
+    fn collect(
+        &self,
+        plan: &Self::Plan,
+        link: &mut l2_active_linux::HelperLink,
+        cancelled: &AtomicBool,
+        deadline: std::time::Instant,
+    ) -> Result<Self::Report, l2_active::RunError> {
+        plan.run_until(link, cancelled, deadline)
+    }
+
+    #[cfg(target_os = "linux")]
+    fn write(
+        &self,
+        info: &Self::Info,
+        plan: &Self::Plan,
+        report: &Self::Report,
+        close_error: Option<&std::io::Error>,
+        format: OutputFormat,
+        output: &mut impl Write,
+    ) -> Result<ActiveOutcome, Error> {
+        crate::arp_output::write(
+            &self.0.interface,
+            info.vlan(),
+            plan,
+            report,
+            close_error,
+            format,
+            output,
+        )
+    }
 }

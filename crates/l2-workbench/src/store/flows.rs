@@ -5,11 +5,22 @@ use std::{collections::HashMap, net::IpAddr};
 
 pub(super) const CACHE_ENTRIES: usize = 8192;
 
+#[derive(Clone, Copy, Eq, Hash, PartialEq)]
+pub(super) struct FlowKey {
+    source: i64,
+    scope: i64,
+    protocol: u8,
+    a: NetworkAddress,
+    ap: u16,
+    b: NetworkAddress,
+    bp: u16,
+}
+
 pub(super) struct Transport<'a> {
     pub scope: i64,
     pub protocol: u8,
-    pub source: Vec<u8>,
-    pub destination: Vec<u8>,
+    pub source: NetworkAddress,
+    pub destination: NetworkAddress,
     pub ports: (u16, u16),
     pub payload: &'a [u8],
     pub payload_offset: u64,
@@ -19,8 +30,8 @@ type Endpoint<'a> = (&'a [u8], u16);
 
 impl Transport<'_> {
     pub(super) fn endpoints(&self) -> [Endpoint<'_>; 2] {
-        let first = (self.source.as_slice(), self.ports.0);
-        let second = (self.destination.as_slice(), self.ports.1);
+        let first = (address_slice(&self.source), self.ports.0);
+        let second = (address_slice(&self.destination), self.ports.1);
         if first <= second {
             [first, second]
         } else {
@@ -30,15 +41,32 @@ impl Transport<'_> {
 
     pub(super) fn direction(&self) -> u8 {
         u8::from(
-            (self.source.as_slice(), self.ports.0) > (self.destination.as_slice(), self.ports.1),
+            (address_slice(&self.source), self.ports.0)
+                > (address_slice(&self.destination), self.ports.1),
         )
+    }
+
+    fn ordered_addresses(&self) -> [(NetworkAddress, u16); 2] {
+        let first = (address_slice(&self.source), self.ports.0);
+        let second = (address_slice(&self.destination), self.ports.1);
+        if first <= second {
+            [
+                (self.source, self.ports.0),
+                (self.destination, self.ports.1),
+            ]
+        } else {
+            [
+                (self.destination, self.ports.1),
+                (self.source, self.ports.0),
+            ]
+        }
     }
 }
 
-pub(super) fn address_bytes(address: NetworkAddress) -> Vec<u8> {
+pub(super) const fn address_slice(address: &NetworkAddress) -> &[u8] {
     match address {
-        NetworkAddress::Ipv4(bytes) => bytes.to_vec(),
-        NetworkAddress::Ipv6(bytes) => bytes.to_vec(),
+        NetworkAddress::Ipv4(bytes) => bytes.as_slice(),
+        NetworkAddress::Ipv6(bytes) => bytes.as_slice(),
     }
 }
 
@@ -52,22 +80,32 @@ pub(super) fn ip(bytes: &[u8]) -> Result<IpAddr> {
 
 pub(super) fn retain(
     connection: &Connection,
-    cache: &mut HashMap<Vec<u8>, i64>,
+    cache: &mut HashMap<FlowKey, i64>,
     source: i64,
     transport: &Transport<'_>,
 ) -> Result<i64> {
-    let [a, b] = transport.endpoints();
-    let key = canonical_key(source, transport)?;
+    let [(a_addr, a_port), (b_addr, b_port)] = transport.ordered_addresses();
+    let key = FlowKey {
+        source,
+        scope: transport.scope,
+        protocol: transport.protocol,
+        a: a_addr,
+        ap: a_port,
+        b: b_addr,
+        bp: b_port,
+    };
     if let Some(id) = cache.get(&key) {
         return Ok(*id);
     }
+    let a_bytes = address_slice(&a_addr);
+    let b_bytes = address_slice(&b_addr);
     let inserted = connection.prepare_cached("INSERT INTO flows(source,scope,protocol,a,ap,b,bp) VALUES(?1,?2,?3,?4,?5,?6,?7) ON CONFLICT(source,scope,protocol,a,ap,b,bp) DO NOTHING RETURNING id")?
-        .query_row(params![source, transport.scope, transport.protocol, a.0, a.1, b.0, b.1], |row| row.get(0)).optional()?;
+        .query_row(params![source, transport.scope, transport.protocol, a_bytes, a_port, b_bytes, b_port], |row| row.get(0)).optional()?;
     let id = match inserted {
         Some(id) => id,
         None => connection
             .prepare_cached("SELECT id FROM flows WHERE source=?1 AND scope=?2 AND protocol=?3 AND a=?4 AND ap=?5 AND b=?6 AND bp=?7")?
-            .query_row(params![source,transport.scope,transport.protocol,a.0,a.1,b.0,b.1], |row| row.get(0))?,
+            .query_row(params![source, transport.scope, transport.protocol, a_bytes, a_port, b_bytes, b_port], |row| row.get(0))?,
     };
     // The database owns lifetime state; this small cache only avoids repeated lookups
     if cache.len() == CACHE_ENTRIES {
@@ -75,19 +113,6 @@ pub(super) fn retain(
     }
     cache.insert(key, id);
     Ok(id)
-}
-
-fn canonical_key(source: i64, transport: &Transport<'_>) -> Result<Vec<u8>> {
-    let [a, b] = transport.endpoints();
-    let mut key = source.to_be_bytes().to_vec();
-    key.extend_from_slice(&transport.scope.to_be_bytes());
-    key.push(transport.protocol);
-    key.push(u8::try_from(a.0.len())?);
-    key.extend_from_slice(a.0);
-    key.extend_from_slice(&a.1.to_be_bytes());
-    key.extend_from_slice(b.0);
-    key.extend_from_slice(&b.1.to_be_bytes());
-    Ok(key)
 }
 
 impl Store {

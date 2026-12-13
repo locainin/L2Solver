@@ -66,21 +66,17 @@ fn read_reference(cache: &Cache, key: &str) -> Result<Option<CursorReference>> {
 }
 
 pub(in crate::job::cache) fn cleanup_cursor_debris(cache: &Cache, key: &str) -> Result<()> {
-    let Some(CursorReference {
-        directory,
-        executor,
-        _memory,
-    }) = read_reference(cache, key)?
-    else {
+    let Some(reference) = read_reference(cache, key)? else {
         return Ok(());
     };
-    if let Some(current) = &executor.directory
-        && directory
+    if let Some(current) = &reference.executor.directory
+        && reference
+            .directory
             .open_child(current)?
             .open_file("executor")?
             .metadata()?
             .len()
-            != executor.bytes
+            != reference.executor.bytes
     {
         return Err(CacheError::CorruptCheckpoint);
     }
@@ -89,39 +85,41 @@ pub(in crate::job::cache) fn cleanup_cursor_debris(cache: &Cache, key: &str) -> 
         if verified.is_none() {
             // Verify the current cursor only when cleanup is about to discard older bytes
             let admission = memory::reserve(cache.configured_memory_budget(), HASH_MEMORY_BYTES)?;
-            let file = match &executor.directory {
-                Some(name) => {
-                    verified_component(&directory.open_child(name)?, "executor", &executor)?
-                }
-                None => verified_component(&directory, "executor", &executor)?,
+            let file = match &reference.executor.directory {
+                Some(name) => verified_component(
+                    &reference.directory.open_child(name)?,
+                    "executor",
+                    &reference.executor,
+                )?,
+                None => verified_component(&reference.directory, "executor", &reference.executor)?,
             };
             verified = Some((file, admission));
         }
         Ok(())
     };
-    if executor.directory.is_some() {
-        match directory.open_file("executor") {
+    if reference.executor.directory.is_some() {
+        match reference.directory.open_file("executor") {
             Ok(_) => {
                 verify_current()?;
-                remove_optional_file(&directory, "executor")?;
-                directory.sync()?;
+                remove_optional_file(&reference.directory, "executor")?;
+                reference.directory.sync()?;
             }
             Err(CacheError::Io(error)) if error.kind() == io::ErrorKind::NotFound => {}
             Err(error) => return Err(error),
         }
     }
-    for item in fs::read_dir(directory.path())? {
+    for item in fs::read_dir(reference.directory.path())? {
         let item = item?;
         let name = item.file_name();
         let name = name
             .to_str()
             .ok_or(CacheError::UnsafePath("cursor name is not UTF-8"))?;
-        if name.starts_with("cursor-") && Some(name) != executor.directory.as_deref() {
+        if name.starts_with("cursor-") && Some(name) != reference.executor.directory.as_deref() {
             if !valid_cursor_directory(name) {
                 return Err(CacheError::UnsafePath("cursor directory name is invalid"));
             }
             verify_current()?;
-            remove_cursor(&directory, name)?;
+            remove_cursor(&reference.directory, name)?;
         }
     }
     Ok(())

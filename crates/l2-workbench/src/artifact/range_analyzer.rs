@@ -5,7 +5,7 @@ use super::{
     ArtifactAnalysis, ArtifactAnalysisOptions, ArtifactOrigin, ArtifactValidationState,
     EmbeddedDiscoveryLimits, EmbeddedFormat, EmbeddedValidationEvidence, FileRange, PngLimits,
     ValidationSummary, ZipEndObservation, ZipEndScanLimits, discover_embedded_objects_with_work,
-    scan_file_signatures, source_hash::SourceHasher, zip::ZipArtifactLimits,
+    signatures::count_file_signature_matches, source_hash::SourceHasher, zip::ZipArtifactLimits,
 };
 use crate::job::MemoryLease;
 use std::io::{self, Read};
@@ -625,7 +625,7 @@ impl<'a> RangeState<'a> {
         let signature_match_count = if signatures_scanned {
             self.work_remaining -= bytes.len();
             self.signature_remaining -= bytes.len();
-            scan_file_signatures(bytes).matches.len()
+            count_file_signature_matches(bytes)
         } else {
             self.signature_scans_omitted += 1;
             0

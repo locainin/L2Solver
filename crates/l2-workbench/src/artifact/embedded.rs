@@ -438,21 +438,25 @@ fn scan_markers(
     };
     let mut last_omitted_boundary_offset = None;
 
-    // Each position is checked once for the supported format prefixes
-    for offset in 0..scan_length {
-        if !(offset == 0 && skip_start_format == Some(EmbeddedFormat::Png))
-            && marker_matches(bytes, offset, &super::PNG_SIGNATURE, scan_length)
-        {
-            retain_marker(
-                &mut markers,
-                &mut omissions,
-                limits.max_candidates,
-                MarkerCandidate {
-                    format: EmbeddedFormat::Png,
-                    offset,
-                },
-                memory.as_deref_mut(),
-            )?;
+    // Jump directly to PNG (0x89) and ZIP ('P') prefix positions using SIMD memchr2
+    let scan_slice = bytes.get(..scan_length).unwrap_or(&[]);
+    for offset in memchr::memchr2_iter(0x89, b'P', scan_slice) {
+        if bytes.get(offset) == Some(&0x89) {
+            if !(offset == 0 && skip_start_format == Some(EmbeddedFormat::Png))
+                && marker_matches(bytes, offset, &super::PNG_SIGNATURE, scan_length)
+            {
+                retain_marker(
+                    &mut markers,
+                    &mut omissions,
+                    limits.max_candidates,
+                    MarkerCandidate {
+                        format: EmbeddedFormat::Png,
+                        offset,
+                    },
+                    memory.as_deref_mut(),
+                )?;
+            }
+            continue;
         }
 
         if !(offset == 0 && skip_start_format == Some(EmbeddedFormat::Zip))
@@ -468,9 +472,7 @@ fn scan_markers(
                 },
                 memory.as_deref_mut(),
             )?;
-        }
-
-        if marker_matches(bytes, offset, ZIP_END_SIGNATURE, scan_length)
+        } else if marker_matches(bytes, offset, ZIP_END_SIGNATURE, scan_length)
             && let Some(end) = zip_end_boundary(bytes, offset, scan_length)
         {
             if !(offset == 0 && skip_start_format == Some(EmbeddedFormat::Zip))

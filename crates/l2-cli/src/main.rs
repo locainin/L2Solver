@@ -23,6 +23,7 @@ mod html_report;
 mod input;
 mod inspect;
 mod interfaces;
+mod io_writers;
 mod json;
 mod memory_error;
 mod observe;

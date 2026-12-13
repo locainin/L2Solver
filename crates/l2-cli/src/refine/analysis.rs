@@ -25,7 +25,6 @@ use serde::{Deserialize, Serialize};
 use serde_json::json;
 use std::{
     error::Error,
-    fmt,
     fs::File,
     io::{self, Write},
     ops::Deref,
@@ -121,18 +120,7 @@ pub(super) fn analyze_sources(
                 .checked_add(source.length())
                 .ok_or("source identity work overflows")?;
         }
-        let expanded_members = report
-            .artifacts
-            .iter()
-            .flat_map(|artifact| &artifact.origins)
-            .filter(|origin| {
-                matches!(
-                    origin,
-                    ArtifactOrigin::ArchiveMember { .. }
-                        | ArtifactOrigin::SourceArchiveMember { .. }
-                )
-            })
-            .count();
+        let expanded_members = expanded_member_count(report);
         analysis.append_source(source_index, source, source_report, memory)?;
         job.advance(Phase::Expansion, u64::try_from(expanded_members)?)?;
         job.advance(Phase::TransformDiscovery, 1)?;
@@ -415,6 +403,12 @@ impl AnalyzedSources {
         })
     }
 
+    fn push_file_artifact(&mut self, file: FileArtifact) -> Result<(), Box<dyn Error>> {
+        super::analysis_memory::grow_vec(&mut self.file_artifacts, &mut self.retained_memory, 1)?;
+        self.file_artifacts.push(file);
+        Ok(())
+    }
+
     fn append_file_archive(
         &mut self,
         source_index: usize,
@@ -429,8 +423,7 @@ impl AnalyzedSources {
         };
         let node_id =
             self.append_file_node(source_index, artifact_index, source, source_sha256, range)?;
-        super::analysis_memory::grow_vec(&mut self.file_artifacts, &mut self.retained_memory, 1)?;
-        self.file_artifacts.push(FileArtifact::zip(
+        let file = FileArtifact::zip(
             node_id,
             source_index,
             artifact_index,
@@ -438,8 +431,8 @@ impl AnalyzedSources {
             &archive.archive_sha256,
             archive.entry_count,
             &self.memory,
-        )?);
-        Ok(())
+        )?;
+        self.push_file_artifact(file)
     }
 
     pub(super) fn append_stream_archive(
@@ -458,16 +451,15 @@ impl AnalyzedSources {
             source_sha256,
             &derived.file.steps,
         )?;
-        super::analysis_memory::grow_vec(&mut self.file_artifacts, &mut self.retained_memory, 1)?;
-        self.file_artifacts.push(FileArtifact::derived_zip(
+        let file = FileArtifact::derived_zip(
             node_id,
             source_index,
             artifact_index,
             archive,
             source.length(),
             derived,
-        )?);
-        Ok(())
+        )?;
+        self.push_file_artifact(file)
     }
 
     pub(super) fn append_stream_png(
@@ -486,16 +478,15 @@ impl AnalyzedSources {
             source_sha256,
             &derived.file.steps,
         )?;
-        super::analysis_memory::grow_vec(&mut self.file_artifacts, &mut self.retained_memory, 1)?;
-        self.file_artifacts.push(FileArtifact::derived_png(
+        let file = FileArtifact::derived_png(
             node_id,
             source_index,
             artifact_index,
             boundary,
             source.length(),
             derived,
-        )?);
-        Ok(())
+        )?;
+        self.push_file_artifact(file)
     }
 
     pub(super) fn append_stream_ranges(
@@ -522,9 +513,37 @@ impl AnalyzedSources {
             artifact,
             derived,
         )?;
-        super::analysis_memory::grow_vec(&mut self.file_artifacts, &mut self.retained_memory, 1)?;
-        self.file_artifacts.push(file);
-        Ok(())
+        self.push_file_artifact(file)
+    }
+
+    fn append_source_artifact_node(
+        &mut self,
+        source_index: usize,
+        source: &LoadedSource,
+        sha256: &str,
+        kind: &str,
+        range: (u64, u64),
+        details: serde_json::Value,
+    ) -> Result<u64, Box<dyn Error>> {
+        let source_length = u64::try_from(source.length())?;
+        let source_id = self.case.add_source(
+            &format!("refine-source-{source_index}"),
+            "file",
+            source_length,
+            sha256,
+            None,
+        )?;
+        Ok(self.case.add_node(
+            kind,
+            None,
+            vec![SourceRange {
+                source: source_id,
+                packet: None,
+                offset: range.0,
+                length: range.1,
+            }],
+            details,
+        )?)
     }
 
     fn append_stream_node(
@@ -536,25 +555,14 @@ impl AnalyzedSources {
         steps: &[l2_workbench::derivation::StreamReceipt],
     ) -> Result<u64, Box<dyn Error>> {
         let length = u64::try_from(source.length())?;
-        let source_id = self.case.add_source(
-            &format!("refine-source-{source_index}"),
-            "file",
-            length,
+        self.append_source_artifact_node(
+            source_index,
+            source,
             source_sha256,
-            None,
-        )?;
-        let node_id = self.case.add_node(
             "stream_transformation_artifact",
-            None,
-            vec![SourceRange {
-                source: source_id,
-                packet: None,
-                offset: 0,
-                length,
-            }],
+            (0, length),
             json!({"source_index":source_index,"artifact_index":artifact_index,"steps": steps}),
-        )?;
-        Ok(node_id)
+        )
     }
 
     fn append_file_png(
@@ -572,14 +580,8 @@ impl AnalyzedSources {
             source_sha256,
             boundary.boundary.range,
         )?;
-        super::analysis_memory::grow_vec(&mut self.file_artifacts, &mut self.retained_memory, 1)?;
-        self.file_artifacts.push(FileArtifact::png(
-            node_id,
-            source_index,
-            artifact_index,
-            boundary,
-        )?);
-        Ok(())
+        let file = FileArtifact::png(node_id, source_index, artifact_index, boundary)?;
+        self.push_file_artifact(file)
     }
 
     fn append_file_node(
@@ -590,26 +592,14 @@ impl AnalyzedSources {
         sha256: &str,
         range: l2_workbench::artifact::FileRange,
     ) -> Result<u64, Box<dyn Error>> {
-        let length = u64::try_from(source.length())?;
-        let source_id = self.case.add_source(
-            &format!("refine-source-{source_index}"),
-            "file",
-            length,
+        self.append_source_artifact_node(
+            source_index,
+            source,
             sha256,
-            None,
-        )?;
-        let node_id = self.case.add_node(
             "file_range_artifact",
-            None,
-            vec![SourceRange {
-                source: source_id,
-                packet: None,
-                offset: u64::try_from(range.offset)?,
-                length: u64::try_from(range.length)?,
-            }],
+            (u64::try_from(range.offset)?, u64::try_from(range.length)?),
             json!({"source_index":source_index,"artifact_index":artifact_index}),
-        )?;
-        Ok(node_id)
+        )
     }
 
     pub(super) fn analyzer_validation_receipts(
@@ -950,6 +940,20 @@ fn region_analysis_reason(report: &l2_workbench::artifact::ArtifactAnalysis) -> 
     }
 }
 
+fn expanded_member_count(report: &l2_workbench::artifact::ArtifactAnalysis) -> usize {
+    report
+        .artifacts
+        .iter()
+        .flat_map(|artifact| &artifact.origins)
+        .filter(|origin| {
+            matches!(
+                origin,
+                ArtifactOrigin::ArchiveMember { .. } | ArtifactOrigin::SourceArchiveMember { .. }
+            )
+        })
+        .count()
+}
+
 fn record_analysis_work(
     job: &Job,
     report: &l2_workbench::artifact::ArtifactAnalysis,
@@ -960,17 +964,7 @@ fn record_analysis_work(
         .flat_map(|artifact| &artifact.origins)
         .filter(|origin| matches!(origin, ArtifactOrigin::Transformation { .. }))
         .count();
-    let expanded_members = report
-        .artifacts
-        .iter()
-        .flat_map(|artifact| &artifact.origins)
-        .filter(|origin| {
-            matches!(
-                origin,
-                ArtifactOrigin::ArchiveMember { .. } | ArtifactOrigin::SourceArchiveMember { .. }
-            )
-        })
-        .count();
+    let expanded_members = expanded_member_count(report);
     let validated = report
         .artifacts
         .iter()
@@ -1009,7 +1003,6 @@ pub(super) fn analyze_source_cached(
     };
 
     let key = analysis_cache_key(digest, options, recovery.profile)?;
-
     if !recovery.refresh {
         match cache.lookup(&key, CacheReadPolicy::AllowPartial) {
             Ok(Some(entry)) => {
@@ -1018,31 +1011,26 @@ pub(super) fn analyze_source_cached(
                         job.increment(Counter::CacheHits, 1)?;
                         return Ok((report, report_memory));
                     }
-                    Err(error)
-                        if recovery.strict_cache
-                            || crate::memory_error::find(error.as_ref()).is_some() =>
-                    {
-                        return Err(error);
-                    }
-                    Err(_) => {
-                        // The rejected receipt and every partially restored blob are gone
-                        report_memory.try_resize(0)?;
-                        note_cache_fallback(
+                    Err(error) => {
+                        check_cache_fallback(
+                            recovery,
                             job,
                             CacheFallbackKind::InvalidEntry,
-                            format_args!("cached file analysis was rejected"),
+                            "cached file analysis was rejected",
+                            error,
                         )?;
+                        // The rejected receipt and every partially restored blob are gone
+                        report_memory.try_resize(0)?;
                     }
                 }
             }
             Ok(None) => {}
-            Err(error) if recovery.strict_cache || crate::memory_error::find(&error).is_some() => {
-                return Err(error.into());
-            }
-            Err(_) => note_cache_fallback(
+            Err(error) => check_cache_fallback(
+                recovery,
                 job,
                 CacheFallbackKind::LookupFailed,
-                format_args!("file analysis cache lookup failed"),
+                "file analysis cache lookup failed",
+                error.into(),
             )?,
         }
     }
@@ -1050,14 +1038,13 @@ pub(super) fn analyze_source_cached(
 
     let lease = match cache.lease(&key) {
         Ok(lease) => Some(lease),
-        Err(error) if recovery.strict_cache || crate::memory_error::find(&error).is_some() => {
-            return Err(error.into());
-        }
-        Err(_) => {
-            note_cache_fallback(
+        Err(error) => {
+            check_cache_fallback(
+                recovery,
                 job,
                 CacheFallbackKind::LeaseUnavailable,
-                format_args!("file analysis cache write lease unavailable"),
+                "file analysis cache write lease unavailable",
+                error.into(),
             )?;
             None
         }
@@ -1068,13 +1055,12 @@ pub(super) fn analyze_source_cached(
     if let Some(lease) = lease
         && let Err(error) = store_cached_analysis(lease, &report, memory)
     {
-        if recovery.strict_cache || crate::memory_error::find(error.as_ref()).is_some() {
-            return Err(error);
-        }
-        note_cache_fallback(
+        check_cache_fallback(
+            recovery,
             job,
             CacheFallbackKind::CommitFailed,
-            format_args!("file analysis cache commit failed"),
+            "file analysis cache commit failed",
+            error,
         )?;
     }
     Ok((report, report_memory))
@@ -1110,13 +1096,26 @@ pub(super) const fn recovery_profile_name(profile: RecoveryProfile) -> &'static 
     }
 }
 
-fn note_cache_fallback(
+fn check_cache_fallback(
+    recovery: &RecoveryOptions,
     job: &Job,
     kind: CacheFallbackKind,
-    detail: fmt::Arguments<'_>,
+    detail: &str,
+    error: Box<dyn Error>,
 ) -> Result<(), Box<dyn Error>> {
-    job.record_cache_fallback(CacheStage::ArtifactAnalysis, kind, detail)?;
+    if recovery.strict_cache || crate::memory_error::find(error.as_ref()).is_some() {
+        return Err(error);
+    }
+    job.record_cache_fallback(CacheStage::ArtifactAnalysis, kind, format_args!("{detail}"))?;
     Ok(())
+}
+
+const fn stage_status(status: AnalysisStatus) -> StageStatus {
+    if matches!(status, AnalysisStatus::Partial) {
+        StageStatus::Partial
+    } else {
+        StageStatus::Complete
+    }
 }
 
 #[derive(Serialize)]
@@ -1172,11 +1171,7 @@ fn store_cached_analysis(
     }
     File::open(directory)?.sync_all()?;
 
-    let status = if report.status == AnalysisStatus::Partial {
-        StageStatus::Partial
-    } else {
-        StageStatus::Complete
-    };
+    let status = stage_status(report.status);
     let metadata = json!({
         "schema_version": CACHE_ANALYSIS_SCHEMA_VERSION,
         "receipt": "analysis.json",
@@ -1268,12 +1263,7 @@ fn read_cache_receipt(
         ));
     }
 
-    let expected_status = if receipt.analysis.status == AnalysisStatus::Partial {
-        StageStatus::Partial
-    } else {
-        StageStatus::Complete
-    };
-    if entry.status() != expected_status {
+    if entry.status() != stage_status(receipt.analysis.status) {
         return Err(invalid_cache_entry(
             "file analysis cache status is inconsistent",
         ));

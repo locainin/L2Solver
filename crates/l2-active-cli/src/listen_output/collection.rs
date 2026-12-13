@@ -23,6 +23,14 @@ pub struct FrameView {
     frame_hex: Option<String>,
 }
 
+#[derive(Serialize)]
+pub struct Observation<T> {
+    #[serde(flatten)]
+    evidence: T,
+    #[serde(flatten)]
+    frame: FrameView,
+}
+
 impl FrameView {
     pub(crate) fn new(frame: &CapturedFrame) -> Result<Self, Error> {
         Self::for_disclosure(frame, Disclosure::IncludeRaw)
@@ -80,6 +88,52 @@ impl<'a> Context<'a> {
             } else {
                 Disclosure::OmitRaw
             },
+        }
+    }
+
+    pub(crate) fn observation<T>(
+        &self,
+        frame: &CapturedFrame,
+        evidence: T,
+    ) -> Result<Observation<T>, Error> {
+        Ok(Observation {
+            evidence,
+            frame: FrameView::for_disclosure(frame, self.disclosure)?,
+        })
+    }
+
+    pub(crate) const fn claims<'report, T, D>(
+        &'report self,
+        name: &'static str,
+        limitation: &'static str,
+        summary: &'report RunSummary,
+        details: D,
+        observations: Vec<Observation<T>>,
+        decoded: usize,
+    ) -> Collection<'report, Observation<T>, D> {
+        // A single claim establishes status, but a mixed window stays incomplete
+        let observed = decoded != 0;
+        let evidence = if observed && decoded == observations.len() {
+            Evidence::Observed
+        } else {
+            Evidence::Inconclusive
+        };
+        Collection {
+            operation: Operation {
+                name,
+                status: if observed { "observed" } else { "inconclusive" },
+                evidence,
+                limitation,
+            },
+            interface: self.interface,
+            vlan: self.vlan,
+            limits: self.limits,
+            summary,
+            observations,
+            details,
+            close_error: self.close_error,
+            // Raw frame opt-in never includes backend messages
+            diagnostics: Diagnostics::CodesOnly,
         }
     }
 }

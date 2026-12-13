@@ -9,10 +9,7 @@ use l2_workbench::{
     evidence::{Case, Edge, EvidenceStatus},
 };
 use serde::Serialize;
-use std::{
-    error::Error,
-    io::{self, Write},
-};
+use std::error::Error;
 
 // Candidate results and earlier collection omissions describe separate facts
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -187,40 +184,6 @@ enum ReceiptStatus<'a> {
 #[serde(tag = "status", rename_all = "snake_case")]
 enum ItemFailureStatus {
     Failed,
-}
-
-struct LimitedVecWriter {
-    bytes: Vec<u8>,
-    remaining: usize,
-}
-
-impl LimitedVecWriter {
-    const fn new(limit: usize) -> Self {
-        Self {
-            bytes: Vec::new(),
-            remaining: limit,
-        }
-    }
-}
-
-impl Write for LimitedVecWriter {
-    fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
-        if bytes.len() > self.remaining {
-            return Err(io::Error::other(
-                "decode receipts exceed the aggregate report byte budget",
-            ));
-        }
-        self.bytes
-            .try_reserve(bytes.len())
-            .map_err(|_| io::Error::other("decode receipt allocation failed"))?;
-        self.bytes.extend_from_slice(bytes);
-        self.remaining -= bytes.len();
-        Ok(bytes.len())
-    }
-
-    fn flush(&mut self) -> io::Result<()> {
-        Ok(())
-    }
 }
 
 /// Apply one explicit recipe to selected retained byte nodes
@@ -701,9 +664,10 @@ fn record_signatures(
 }
 
 fn encode_receipt(receipt: &DecodeReceipt<'_>, limit: usize) -> Result<Vec<u8>, Box<dyn Error>> {
-    let mut writer = LimitedVecWriter::new(limit);
+    let mut storage = crate::io_writers::FallibleVecWriter::new("decode receipt allocation failed");
+    let mut writer = crate::output::BoundedWriter::named(&mut storage, limit, "decode receipt");
     serde_json::to_writer(&mut writer, receipt)?;
-    Ok(writer.bytes)
+    Ok(storage.into_vec())
 }
 
 fn report_operand_nodes(report: &DerivationReport) -> Result<Vec<u64>, Box<dyn Error>> {

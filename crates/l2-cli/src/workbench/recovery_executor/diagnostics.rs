@@ -19,7 +19,6 @@ use l2_workbench::{
     },
 };
 use sha2::{Digest, Sha256};
-use std::io::{self, Write};
 
 pub(super) fn record_candidate(
     job: &Job,
@@ -346,12 +345,12 @@ fn funnel_identity(
         );
         digest.update(field.as_bytes());
     }
-    let mut writer = DigestWriter(digest);
+    let mut writer = crate::io_writers::DigestWriter::from_digest(digest);
     serde_json::to_writer(&mut writer, &key.direction)
         .map_err(|_| RecoveryError::IdentityEncoding)?;
     Ok(RecoveryFunnelIdentity {
         source_sha256,
-        cohort_sha256: writer.0.finalize().into(),
+        cohort_sha256: writer.finalize_bytes(),
     })
 }
 
@@ -485,7 +484,7 @@ pub(super) fn candidate_sample(
             .iter()
             .map(|input| (input.blob_id(), input.origin_node_ids())),
     )?;
-    let mut task = DigestWriter(Sha256::new());
+    let mut task = crate::io_writers::DigestWriter::new();
     serde_json::to_writer(&mut task, candidate.task())
         .map_err(|_| RecoveryError::IdentityEncoding)?;
     Ok(RecoveryCandidateSample {
@@ -494,7 +493,7 @@ pub(super) fn candidate_sample(
         input_node_id,
         input_blob_sha256: parse_digest(first.blob_id())?,
         input_batch_sha256: batch,
-        task_sha256: task.0.finalize().into(),
+        task_sha256: task.finalize_bytes(),
         source_range: source_range(case, input_node_id)?,
         input_count: u64::try_from(candidate.inputs().len())
             .map_err(|_| RecoveryError::InvariantFailure)?,
@@ -552,18 +551,6 @@ fn parse_digest(blob_id: &str) -> Result<[u8; 32], RecoveryError> {
         .strip_prefix("sha256:")
         .and_then(l2_workbench::parse_sha256_digest)
         .ok_or(RecoveryError::InvariantFailure)
-}
-
-struct DigestWriter(Sha256);
-
-impl Write for DigestWriter {
-    fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
-        self.0.update(bytes);
-        Ok(bytes.len())
-    }
-    fn flush(&mut self) -> io::Result<()> {
-        Ok(())
-    }
 }
 
 #[derive(Clone, Copy)]

@@ -21,11 +21,13 @@ ROOT = Path(__file__).resolve().parents[1]
 ARCHIVE_NAME = f"l2solver-{TARGET}.tar.gz"
 PROVENANCE_NAME = "PROVENANCE.json"
 NOTICE_PATH = ROOT / "NOTICE-JEMALLOC.txt"
+RUNTIME_PATH = ROOT / "RUNTIME-LINUX.txt"
 HELPER_NAME = "l2solver-active-helper"
 ACTIVE_NAME = "l2solver-active"
 BUILD_COMMAND = (
     "cargo", "build", "--locked", "--release", "--package", "l2-cli",
     "--package", "l2-active-cli", "--package", "l2-active-linux",
+    "--features", "l2-cli/live",
     "--bin", "l2solver", "--bin", ACTIVE_NAME, "--bin", HELPER_NAME,
     "--target", TARGET,
 )
@@ -128,16 +130,22 @@ def _tar_entry(name, size, mode):
     return entry
 
 
+def _metadata_bytes(path, description):
+    path, _ = _regular_file(path, description)
+    with path.open("rb") as source:
+        contents = source.read(64 * 1024 + 1)
+    if not contents or len(contents) > 64 * 1024:
+        raise ValueError(f"{description} must contain between 1 and 65536 bytes")
+    return contents
+
+
 def _write_archive(binary, active, helper, provenance, archive):
     provenance_bytes = (json.dumps(provenance, indent=2, sort_keys=True) + "\n").encode(
         "utf-8"
     )
     # Distribute the native allocator and Rust binding notices with the linked executable
-    notice_path, _ = _regular_file(NOTICE_PATH, "allocator notices")
-    with notice_path.open("rb") as source:
-        notices = source.read(64 * 1024 + 1)
-    if not notices or len(notices) > 64 * 1024:
-        raise ValueError("allocator notices must contain between 1 and 65536 bytes")
+    notices = _metadata_bytes(NOTICE_PATH, "allocator notices")
+    runtime = _metadata_bytes(RUNTIME_PATH, "runtime requirements")
 
     # Fixed gzip and tar metadata make the package bytes independent of the clock
     with (
@@ -164,6 +172,10 @@ def _write_archive(binary, active, helper, provenance, archive):
         package.addfile(
             _tar_entry(NOTICE_PATH.name, len(notices), 0o644),
             io.BytesIO(notices),
+        )
+        package.addfile(
+            _tar_entry(RUNTIME_PATH.name, len(runtime), 0o644),
+            io.BytesIO(runtime),
         )
 
 

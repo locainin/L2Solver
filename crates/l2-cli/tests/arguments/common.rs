@@ -1,9 +1,19 @@
 use clap::error::ErrorKind;
 use l2_cli::arguments::{Command, WorkbenchCommand, parse};
-use std::ffi::OsString;
+use std::{ffi::OsString, fmt::Display, process};
 
 pub type TestResult = Result<(), Box<dyn std::error::Error>>;
 pub type NumericDefault = (&'static str, String);
+
+pub fn opt(flag: &'static str, value: impl Display) -> NumericDefault {
+    (flag, value.to_string())
+}
+
+pub fn run_cli(args: &[&str]) -> Result<process::Output, Box<dyn std::error::Error>> {
+    Ok(process::Command::new(env!("CARGO_BIN_EXE_l2solver"))
+        .args(args)
+        .output()?)
+}
 
 fn arguments(values: &[&str]) -> Vec<OsString> {
     std::iter::once("workbench")
@@ -19,10 +29,25 @@ pub fn workbench(values: &[&str]) -> Result<WorkbenchCommand, Box<dyn std::error
     Ok(command)
 }
 
+pub fn verify_budget_command(
+    values: &[&str],
+    check: impl FnOnce(
+        WorkbenchCommand,
+    ) -> Result<Vec<(NumericDefault, String)>, Box<dyn std::error::Error>>,
+) -> TestResult {
+    let pairs = check(workbench(values)?)?;
+    let defaults: Vec<NumericDefault> =
+        pairs.iter().map(|(expected, _)| expected.clone()).collect();
+    for ((option, expected), actual) in &pairs {
+        assert_eq!(actual, expected, "default mismatch for {option}");
+    }
+    reject_zero(values, &defaults);
+    help_defaults(values, &defaults)
+}
+
 pub fn reject_zero(values: &[&str], defaults: &[NumericDefault]) {
     for (option, _) in defaults {
         let mut values = values.to_vec();
-        // Keep the valid command intact so only the selected budget changes
         values.extend([*option, "0"]);
         assert!(
             parse(&arguments(&values)).is_err(),
@@ -47,7 +72,6 @@ pub fn help_defaults(values: &[&str], defaults: &[NumericDefault]) -> TestResult
         let Some(first) = lines.next() else {
             return Err(format!("help is missing {option}:\n{help}").into());
         };
-        // Search one option block so another flag cannot supply the expected number
         let block = std::iter::once(first)
             .chain(lines.take_while(|line| !line.trim_start().starts_with('-')))
             .collect::<Vec<_>>()

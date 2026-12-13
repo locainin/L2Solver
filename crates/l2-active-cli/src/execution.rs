@@ -2,7 +2,10 @@
 
 use std::{
     io::Write,
-    sync::atomic::{AtomicBool, Ordering},
+    sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering},
+    },
 };
 
 use super::{
@@ -13,6 +16,9 @@ use super::{
     preflight::{self, HelperStage, PreflightStop},
     probe, switching_probe,
 };
+
+#[cfg(target_os = "linux")]
+use super::arp_lab;
 
 /// Process outcome that the main application can map to its own exit policy
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -25,6 +31,21 @@ pub enum ActiveOutcome {
     Findings,
     /// The operation was cancelled
     Cancelled,
+}
+
+/// Install the process Ctrl-C handler and execute one active command
+///
+/// This is intended for a process that has not installed another Ctrl-C
+/// handler. Embedding applications can instead call [`execute`] with their
+/// existing cancellation token
+///
+/// # Errors
+/// Returns an error if signal installation or command execution fails
+pub fn execute_process(args: &ActiveArgs, output: &mut impl Write) -> Result<ActiveOutcome, Error> {
+    let cancelled = Arc::new(AtomicBool::new(false));
+    let signal = Arc::clone(&cancelled);
+    ctrlc::set_handler(move || signal.store(true, Ordering::Release)).map_err(Error::Signal)?;
+    execute(args, &cancelled, output)
 }
 
 /// Execute an active command using an externally controlled cancellation token
@@ -45,9 +66,7 @@ pub fn execute(
         ActiveCommand::Capabilities(options) => {
             query_capabilities(options, args.format, cancelled, output)
         }
-        ActiveCommand::Arp {
-            command: ArpCommand::Probe(options),
-        } => probe::run(options, args.format, cancelled, output),
+        ActiveCommand::Arp { command } => execute_arp(command, args.format, cancelled, output),
         ActiveCommand::Dhcp {
             command: DhcpCommand::Probe(options),
         } => dhcp_probe::run(options, args.format, cancelled, output),
@@ -113,6 +132,21 @@ pub fn execute(
         ActiveCommand::Mpls {
             command: MplsCommand::Observe(options),
         } => mpls_probe::run(options, args.format, cancelled, output).map_err(Error::codes_only),
+    }
+}
+
+fn execute_arp(
+    command: &ArpCommand,
+    format: super::OutputFormat,
+    cancelled: &AtomicBool,
+    output: &mut impl Write,
+) -> Result<ActiveOutcome, Error> {
+    match command {
+        ArpCommand::Probe(options) => probe::run(options, format, cancelled, output),
+        #[cfg(target_os = "linux")]
+        ArpCommand::Lab(options) => arp_lab::run(options, format, cancelled, output),
+        #[cfg(not(target_os = "linux"))]
+        ArpCommand::Lab(_) => Err(Error::Unsupported("arp_lab")),
     }
 }
 

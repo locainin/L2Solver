@@ -1,18 +1,14 @@
 """Exercise HSRP kernel filters in the common owned-veth filter harness."""
 
-import subprocess
-import sys
 from pathlib import Path
+import sys
 
-import namespace as harness
+sys.dont_write_bytecode = True
+sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "support"))
+import ns_helpers as helpers
 
-HERE = Path(__file__).resolve().parent
-FIXTURES = HERE.parents[2] / "l2-active/tests/first_hop/hsrp/fixtures"
-owned = harness.owned
-
-
-def change(frame, offset, data):
-    return harness.mutate(frame, offset, data)
+FIXTURES = helpers.CRATES / "l2-active/tests/first_hop/hsrp/fixtures"
+change = helpers.mutate
 
 
 def frame_cases():
@@ -46,7 +42,7 @@ def frame_cases():
         version_beyond_udp,
         later_fragment,
         valid[:42],
-        valid[:12] + bytes.fromhex("81000007") + valid[12:],
+        helpers.tagged(valid),
     ]
     # Capture one byte of the group, even if the rest of the packet was lost
     captured_group = valid[:49]
@@ -64,23 +60,15 @@ def frame_cases():
     ]
 
 
-# Reuse the same namespace, witness, VLAN metadata, and teardown checks
-harness.frames = frame_cases
+def exercise(net_fd, indices, command, parent_net):
+    helpers.exercise_filters(net_fd, indices, command, parent_net, frame_cases())
+
 
 if __name__ == "__main__":
-    try:
-        if len(sys.argv) >= 6 and sys.argv[1] == "--child":
-            owned.child(
-                [int(value) for value in sys.argv[2:5]],
-                int(sys.argv[5]),
-                sys.argv[6:],
-                harness.exercise,
-                "filters_checked=true",
-            )
-        elif len(sys.argv) > 2 and sys.argv[1] == "--":
-            owned.parent(__file__, sys.argv[2:])
-        else:
-            raise RuntimeError("usage: hsrp_namespace.py -- COMMAND ARG ...")
-    except (OSError, RuntimeError, subprocess.SubprocessError, ValueError) as error:
-        print(f"isolated filter fixture error: {error}", file=sys.stderr)
-        sys.exit(1)
+    helpers.run_owned_cli(
+        __file__,
+        exercise,
+        "filters_checked=true",
+        "isolated filter fixture error",
+        "hsrp_namespace.py -- COMMAND ARG ...",
+    )

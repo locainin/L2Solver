@@ -16,6 +16,8 @@ use l2_active::{
 };
 use l2_active_linux::{HelperLink, InterfaceSelector, discover};
 
+#[path = "support/switching_membership.rs"]
+mod membership;
 #[path = "support/receive_only.rs"]
 mod support;
 
@@ -56,7 +58,7 @@ fn owned_namespace_child_observes_vrrp_without_sending() -> Result<(), Box<dyn E
     let selector = InterfaceSelector::new(&std::env::var("L2_TEST_VRRP_INTERFACE")?)?;
     let info = discover(&selector)?;
     let original_promisc = support::promiscuous(&selector)?;
-    let baseline_memberships = memberships(info.identity().ifindex())?;
+    let baseline_memberships = membership::snapshot(info.identity().ifindex())?;
     let limits = Limits::new(Duration::from_secs(3), 128, 65_536)?;
     let monitor = VrrpMonitor::new(NonZeroU8::new(42), limits);
     let helper = std::env::var_os("L2_TEST_ACTIVE_HELPER").ok_or("missing helper")?;
@@ -71,7 +73,8 @@ fn owned_namespace_child_observes_vrrp_without_sending() -> Result<(), Box<dyn E
         &cancelled,
     )?;
     let deadline = link.deadline();
-    assert!(memberships(info.identity().ifindex())? > baseline_memberships);
+    let after = membership::snapshot(info.identity().ifindex())?;
+    membership::assert_added(&baseline_memberships, &after, ["01005e000012".to_owned()])?;
     assert_eq!(support::promiscuous(&selector)?, original_promisc);
     support::assert_send_denied(&mut link, deadline, &cancelled);
     support::ready("VRRP")?;
@@ -112,26 +115,9 @@ fn owned_namespace_child_observes_vrrp_without_sending() -> Result<(), Box<dyn E
     }
     link.close()?;
     assert_eq!(
-        memberships(info.identity().ifindex())?,
+        membership::snapshot(info.identity().ifindex())?,
         baseline_memberships
     );
     assert_eq!(support::promiscuous(&selector)?, original_promisc);
     Ok(())
-}
-
-fn memberships(index: u32) -> Result<u32, Box<dyn Error>> {
-    for line in std::fs::read_to_string("/proc/net/dev_mcast")?.lines() {
-        let mut fields = line.split_whitespace();
-        let Some(raw_index) = fields.next() else {
-            continue;
-        };
-        let _name = fields.next();
-        let users = fields.next();
-        let _global = fields.next();
-        let address = fields.next();
-        if raw_index.parse::<u32>()? == index && address == Some("01005e000012") {
-            return Ok(users.ok_or("missing multicast user count")?.parse()?);
-        }
-    }
-    Ok(0)
 }

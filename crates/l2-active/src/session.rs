@@ -20,6 +20,70 @@ mod listen_tests;
 #[path = "../tests/session/post_read.rs"]
 mod post_read_tests;
 
+pub const MAX_OBSERVATIONS: usize = 64;
+
+pub struct BoundedCollection<T> {
+    pub observations: Vec<T>,
+    pub unmatched_packets: u32,
+    pub summary: RunSummary,
+}
+
+pub enum CollectAction<T> {
+    Retain(T),
+    Ignore,
+    Unmatched,
+}
+
+pub fn deadline_for(limits: Limits) -> Result<Instant, RunError> {
+    Instant::now()
+        .checked_add(limits.timeout())
+        .ok_or(RunError::DeadlineOverflow)
+}
+
+pub fn collect_bounded<T>(
+    link: &mut impl ActiveLink,
+    limits: Limits,
+    cancelled: &AtomicBool,
+    deadline: Instant,
+    mut accept: impl FnMut(CapturedFrame) -> Option<T>,
+) -> Result<BoundedCollection<T>, RunError> {
+    collect_bounded_with(link, limits, cancelled, deadline, |frame, _| {
+        accept(frame).map_or(CollectAction::Unmatched, CollectAction::Retain)
+    })
+}
+
+pub fn collect_bounded_with<T>(
+    link: &mut impl ActiveLink,
+    limits: Limits,
+    cancelled: &AtomicBool,
+    deadline: Instant,
+    mut classify: impl FnMut(CapturedFrame, &[T]) -> CollectAction<T>,
+) -> Result<BoundedCollection<T>, RunError> {
+    let mut observations = Vec::new();
+    observations
+        .try_reserve_exact(MAX_OBSERVATIONS)
+        .map_err(|_| RunError::Allocation)?;
+    let mut unmatched_packets = 0_u32;
+    let summary = run_listen_until(link, limits, cancelled, deadline, |frame| {
+        match classify(frame, &observations) {
+            CollectAction::Retain(observation) => {
+                observations.push(observation);
+                observations.len() == MAX_OBSERVATIONS
+            }
+            CollectAction::Ignore => false,
+            CollectAction::Unmatched => {
+                unmatched_packets += 1;
+                false
+            }
+        }
+    })?;
+    Ok(BoundedCollection {
+        observations,
+        unmatched_packets,
+        summary,
+    })
+}
+
 pub fn run_single_until(
     link: &mut impl ActiveLink,
     frame: &[u8],
@@ -49,9 +113,7 @@ fn run_until(
     deadline: Instant,
     mut accept: impl FnMut(CapturedFrame) -> bool,
 ) -> Result<RunSummary, RunError> {
-    let latest = Instant::now()
-        .checked_add(limits.timeout())
-        .ok_or(RunError::DeadlineOverflow)?;
+    let latest = deadline_for(limits)?;
     let deadline = deadline.min(latest);
     let mut summary = RunSummary {
         interface: link.interface(),

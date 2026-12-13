@@ -2,24 +2,11 @@
 
 use std::{io, io::Write, net::Ipv4Addr, num::NonZeroU8};
 
-use l2_active::first_hop::vrrp::{VrrpEvidence, VrrpMalformed, VrrpReport, VrrpStatus};
+use l2_active::first_hop::vrrp::{VrrpEvidence, VrrpMalformed, VrrpReport};
 use serde::Serialize;
 
 use super::Context;
-use crate::{
-    ActiveOutcome, Error, OutputFormat,
-    listen_output::collection::{Collection, Diagnostics, FrameView, Operation},
-    mac::format_mac,
-    report_common::Evidence,
-};
-
-#[derive(Serialize)]
-struct Observation {
-    #[serde(flatten)]
-    evidence: Claim,
-    #[serde(flatten)]
-    frame: FrameView,
-}
+use crate::{ActiveOutcome, Error, OutputFormat, format_mac};
 
 #[derive(Serialize)]
 #[serde(tag = "disposition", rename_all = "snake_case")]
@@ -59,10 +46,12 @@ pub fn write(
     observations
         .try_reserve_exact(report.observations().len())
         .map_err(|_| Error::Allocation)?;
-    let mut interpreted = true;
+    let mut decoded = 0;
     for item in report.observations() {
         let evidence = match item.evidence() {
             VrrpEvidence::Advertisement(claim) => {
+                decoded += 1;
+                // Only the retained address range belongs in the structured output
                 let addresses = item.addresses().ok_or_else(|| {
                     Error::Encoding(io::Error::new(
                         io::ErrorKind::InvalidData,
@@ -85,34 +74,23 @@ pub fn write(
                     trailing_ip_bytes: claim.trailing_ip_bytes(),
                 }
             }
-            VrrpEvidence::Malformed(reason) => {
-                interpreted = false;
-                Claim::Malformed {
-                    reason: malformed(*reason),
-                }
-            }
+            VrrpEvidence::Malformed(reason) => Claim::Malformed {
+                reason: malformed(*reason),
+            },
             VrrpEvidence::UnsupportedVersion(version) => {
-                interpreted = false;
                 Claim::UnsupportedVersion { version: *version }
             }
         };
-        observations.push(Observation {
-            evidence,
-            frame: FrameView::for_disclosure(item.frame(), context.disclosure)?,
-        });
+        observations.push(context.observation(item.frame(), evidence)?);
     }
-    let observed = report.status() == VrrpStatus::Observed;
-    Collection {
-        operation: Operation {
-            name: "vrrp_observe", status: if observed { "observed" } else { "inconclusive" },
-            evidence: if observed && interpreted { Evidence::Observed } else { Evidence::Inconclusive },
-            limitation: "VRRP advertisements are unauthenticated claims; they do not prove sender identity, election, failover, or forwarding, and silence is inconclusive",
-        },
-        interface: context.interface, vlan: context.vlan, limits: context.limits,
-        summary: report.summary(), observations,
-        details: Details { selected_vrid: selected_vrid.map(NonZeroU8::get), unrelated_packets: report.unrelated_packets() },
-        close_error: context.close_error, diagnostics: Diagnostics::CodesOnly,
-    }.write(format, output)
+    context.claims(
+        "vrrp_observe",
+        "VRRP advertisements are unauthenticated claims; they do not prove sender identity, election, failover, or forwarding, and silence is inconclusive",
+        report.summary(),
+        Details { selected_vrid: selected_vrid.map(NonZeroU8::get), unrelated_packets: report.unrelated_packets() },
+        observations,
+        decoded,
+    ).write(format, output)
 }
 
 const fn malformed(reason: VrrpMalformed) -> &'static str {

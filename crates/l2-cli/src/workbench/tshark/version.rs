@@ -13,15 +13,15 @@ pub(super) fn validate(banner: &str) -> io::Result<()> {
         .filter(|tail| !has_development_metadata(tail))
         .and_then(|tail| tail.split_ascii_whitespace().next())
         .and_then(parse);
-    // Older distro versions need independently verified backport evidence
-    if matches!(version, Some((4, 4, patch)) if patch >= 19)
-        || matches!(version, Some((4, 6, patch)) if patch >= 9)
+    // Only reviewed stable patch lines may inspect untrusted captures
+    if matches!(version, Some((4, 4, patch)) if patch >= 20)
+        || matches!(version, Some((4, 6, patch)) if patch >= 10)
     {
         return Ok(());
     }
     Err(io::Error::new(
         io::ErrorKind::Unsupported,
-        "TShark requires a supported patched upstream release: 4.4.19+ or 4.6.9+; development, prerelease and older backported builds are unqualified",
+        "TShark requires a supported patched upstream release: 4.4.20+ or 4.6.10+; development, prerelease and older backported builds are unqualified",
     ))
 }
 

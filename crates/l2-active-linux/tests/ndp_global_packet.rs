@@ -7,7 +7,6 @@ use std::{
     error::Error,
     fs, io,
     net::Ipv6Addr,
-    os::unix::fs::MetadataExt,
     path::Path,
     process::Command,
     sync::atomic::AtomicBool,
@@ -76,13 +75,7 @@ fn global_route_removed_after_open_prevents_the_send() -> Result<(), Box<dyn Err
 }
 
 fn owned_global_ndp_child() -> Result<(), Box<dyn Error>> {
-    let parent_device: u64 = std::env::var("L2_TEST_PARENT_NET_DEVICE")?.parse()?;
-    let parent_inode: u64 = std::env::var("L2_TEST_PARENT_NET_INODE")?.parse()?;
-    let namespace = fs::metadata("/proc/thread-self/ns/net")?;
-    assert_ne!(
-        (namespace.dev(), namespace.ino()),
-        (parent_device, parent_inode)
-    );
+    child_mode::assert_owned()?;
     let case = std::env::var("L2_TEST_NDP_GLOBAL_CASE")?;
     let selector = InterfaceSelector::new(&std::env::var("L2_TEST_NDP_INTERFACE")?)?;
     let info = ndp::discover(&selector)?;

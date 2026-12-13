@@ -35,7 +35,7 @@ pub struct Block {
 pub fn parse_section_header(
     bytes: &[u8],
     order: ByteOrder,
-) -> Result<Option<crate::CollectionReport>, Error> {
+) -> Result<(Option<u64>, Option<crate::CollectionReport>), Error> {
     if bytes.len() < SECTION_HEADER_MIN_LENGTH {
         return Err(Error::InvalidBlockLength {
             block_type: SECTION_HEADER_BLOCK,
@@ -54,18 +54,15 @@ pub fn parse_section_header(
         return Err(Error::UnsupportedPcapNgVersion { major, minor });
     }
     let section_length = read_i64(bytes, 16, order)?;
-    if section_length == -1 {
-        // An unspecified section length is the streamable form handled by this reader
+    let remaining = if section_length == -1 {
+        None
     } else if section_length < 0 || section_length % 4 != 0 {
         return Err(Error::InvalidSectionLength {
             length: section_length,
         });
     } else {
-        // Finite sections require a separate section-boundary accounting mode
-        return Err(Error::UnsupportedSectionLength {
-            length: section_length,
-        });
-    }
+        Some(section_length.unsigned_abs())
+    };
     let body_end = bytes
         .len()
         .checked_sub(BLOCK_TRAILER_LENGTH)
@@ -88,7 +85,7 @@ pub fn parse_section_header(
             return Err(Error::InvalidCollectionReport);
         }
     }
-    Ok(report)
+    Ok((remaining, report))
 }
 
 pub fn read_u16(bytes: &[u8], offset: usize, order: ByteOrder) -> Result<u16, Error> {
@@ -125,16 +122,25 @@ struct BlockHeader {
     block_type: u32,
 }
 
-/// Read one complete block while checking its size before allocation
-pub fn read_block<R: Read>(
+const BLOCK_BUFFER_RETAIN_LIMIT: usize = 256 * 1024;
+
+/// Read one complete block into a reusable buffer while checking its size before allocation
+pub fn read_block_into<R: Read>(
     reader: &mut R,
     input_bytes: &mut u64,
     current_order: Option<ByteOrder>,
     max_input_bytes: u64,
     record_limit: Option<(u32, u32)>,
-) -> Result<Option<(Block, Vec<u8>)>, Error> {
-    let Some(block_header) =
-        read_block_header(reader, input_bytes, current_order, max_input_bytes)?
+    section_remaining: Option<u64>,
+    bytes: &mut Vec<u8>,
+) -> Result<Option<Block>, Error> {
+    let Some(block_header) = read_block_header(
+        reader,
+        input_bytes,
+        current_order,
+        max_input_bytes,
+        section_remaining,
+    )?
     else {
         return Ok(None);
     };
@@ -172,7 +178,13 @@ pub fn read_block<R: Read>(
         });
     }
 
-    let mut bytes = Vec::with_capacity(declared_length_usize);
+    bytes.clear();
+    if bytes.capacity() > BLOCK_BUFFER_RETAIN_LIMIT
+        && declared_length_usize <= BLOCK_BUFFER_RETAIN_LIMIT
+    {
+        bytes.shrink_to(BLOCK_BUFFER_RETAIN_LIMIT);
+    }
+    bytes.reserve(declared_length_usize);
     bytes.extend_from_slice(&header);
     if prefix_length == SECTION_PREFIX_LENGTH {
         // The magic was read separately to identify the section byte order
@@ -182,7 +194,7 @@ pub fn read_block<R: Read>(
         };
         bytes.extend_from_slice(&magic);
     }
-    // Read into the final block allocation so each body is copied only by the reader
+    // Read into the reused block buffer so each body is copied only by the reader
     bytes.resize(declared_length_usize, 0);
     let body = bytes
         .get_mut(prefix_length..)
@@ -194,7 +206,7 @@ pub fn read_block<R: Read>(
         "PCAPNG block body",
         max_input_bytes,
     )?;
-    let trailing = read_u32(&bytes, bytes.len() - BLOCK_TRAILER_LENGTH, order)?;
+    let trailing = read_u32(bytes, bytes.len() - BLOCK_TRAILER_LENGTH, order)?;
     if trailing != declared_length {
         return Err(Error::BlockLengthMismatch {
             block_type,
@@ -202,7 +214,7 @@ pub fn read_block<R: Read>(
             trailing,
         });
     }
-    Ok(Some((Block { block_type, order }, bytes)))
+    Ok(Some(Block { block_type, order }))
 }
 
 fn read_block_header<R: Read>(
@@ -210,11 +222,25 @@ fn read_block_header<R: Read>(
     input_bytes: &mut u64,
     current_order: Option<ByteOrder>,
     max_input_bytes: u64,
+    section_remaining: Option<u64>,
 ) -> Result<Option<BlockHeader>, Error> {
+    // No valid block fits in a nonempty remainder smaller than a block header and trailer
+    if let Some(remaining @ 1..12) = section_remaining {
+        return Err(Error::SectionEndedEarly { remaining });
+    }
     let Some(header) = read_header_bytes(reader, input_bytes, max_input_bytes)? else {
+        if let Some(remaining @ 1..) = section_remaining {
+            return Err(Error::SectionEndedEarly { remaining });
+        }
         return Ok(None);
     };
     let is_section_header = header[..4] == SECTION_HEADER_BLOCK.to_be_bytes();
+    // A finite section ends only at its declared boundary
+    match (section_remaining, is_section_header) {
+        (Some(remaining @ 1..), true) => return Err(Error::SectionEndedEarly { remaining }),
+        (Some(0), false) => return Err(Error::SectionHeaderExpected),
+        _ => {}
+    }
     let (order, prefix_length) = if is_section_header {
         let mut magic = [0; 4];
         read_exact_counted(
@@ -245,6 +271,17 @@ fn read_block_header<R: Read>(
         read_u32(&header, 0, order)?
     };
     validate_block_length(block_type, declared_length)?;
+    // Check the section limit before allocating or reading the block body
+    if let Some(remaining) = section_remaining
+        && !is_section_header
+        && u64::from(declared_length) > remaining
+    {
+        return Err(Error::BlockExceedsSection {
+            block_type,
+            length: declared_length,
+            remaining,
+        });
+    }
     Ok(Some(BlockHeader {
         header,
         order,

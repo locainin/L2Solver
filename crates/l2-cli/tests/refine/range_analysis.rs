@@ -22,21 +22,12 @@ pub(super) fn process_read_bytes() -> Result<u64, Box<dyn Error>> {
 fn range_source_admission_and_analysis_read_content_once() -> Result<(), Box<dyn Error>> {
     use crate::refine::input::{prepare_input_set, read_sources_with_test_budget as read_sources};
     use l2_workbench::{artifact::ArtifactAnalysisOptions, job::Job};
-    use std::process::Command;
 
-    const CHILD_MARKER: &str = "L2_TEST_SINGLE_RANGE_PASS_CHILD";
     const LENGTH: u64 = 70 * 1024 * 1024;
-    if std::env::var_os(CHILD_MARKER).is_none() {
-        let output = Command::new(std::env::current_exe()?)
-            .args(["refine::tests::range_analysis::range_source_admission_and_analysis_read_content_once", "--exact"])
-            .env(CHILD_MARKER, "1")
-            .output()?;
-        assert!(
-            output.status.success(),
-            "child failed: {}{}",
-            String::from_utf8_lossy(&output.stdout),
-            String::from_utf8_lossy(&output.stderr)
-        );
+    if super::reexec_if_parent(
+        "L2_TEST_SINGLE_RANGE_PASS_CHILD",
+        "refine::tests::range_analysis::range_source_admission_and_analysis_read_content_once",
+    )? {
         return Ok(());
     }
     let directory = tempfile::tempdir()?;
@@ -80,23 +71,14 @@ fn range_source_admission_and_analysis_read_content_once() -> Result<(), Box<dyn
 #[test]
 fn changing_a_large_source_during_analysis_prevents_publication() -> Result<(), Box<dyn Error>> {
     use std::{
-        process::Command,
         thread,
         time::{Duration, Instant},
     };
 
-    const CHILD_MARKER: &str = "L2_TEST_CHANGING_RANGE_CHILD";
-    if std::env::var_os(CHILD_MARKER).is_none() {
-        let output = Command::new(std::env::current_exe()?)
-            .args(["refine::tests::range_analysis::changing_a_large_source_during_analysis_prevents_publication", "--exact"])
-            .env(CHILD_MARKER, "1")
-            .output()?;
-        assert!(
-            output.status.success(),
-            "child failed: {}{}",
-            String::from_utf8_lossy(&output.stdout),
-            String::from_utf8_lossy(&output.stderr)
-        );
+    if super::reexec_if_parent(
+        "L2_TEST_CHANGING_RANGE_CHILD",
+        "refine::tests::range_analysis::changing_a_large_source_during_analysis_prevents_publication",
+    )? {
         return Ok(());
     }
     let directory = tempfile::tempdir()?;

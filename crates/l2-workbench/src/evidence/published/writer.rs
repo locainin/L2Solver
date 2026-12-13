@@ -3,18 +3,20 @@
 use super::super::{Case, Source, SourceRange, record::RecordRef};
 use super::{
     PublishedCaseUsage,
-    canonical::{BlobRecords, CanonicalRecord, CountWriter, HASH_DOMAIN, Metadata, PLACEHOLDER},
+    canonical::{BlobRecords, CanonicalRecord, HASH_DOMAIN, Metadata, PLACEHOLDER},
     format::{Counts, HeaderRef, MAX_DICTIONARY_BYTES, MAX_STRINGS, VERSION},
     runs::next_run,
     scratch::Scratch,
 };
-use crate::job::MemoryBudget;
+use crate::{
+    job::MemoryBudget,
+    serialization::{BoundedWriter, Sha256Writer},
+};
 use serde::{
     Serialize,
     ser::{SerializeSeq, SerializeTuple},
 };
 use serde_json::Value;
-use sha2::{Digest, Sha256};
 use std::{
     collections::HashMap,
     io::{self, Write},
@@ -51,13 +53,16 @@ pub fn write_published_case<W: Write>(
         edges: case.edges(),
         limitations: case.limitations(),
     };
-    let mut hash = HashWriter::new(ordinal);
+    let mut hash = Sha256Writer::new();
+    // The ordinal preserves identity when equal Cases are selected more than once
+    hash.update(HASH_DOMAIN);
+    hash.update(ordinal.to_be_bytes());
     serde_json::to_writer(&mut hash, &canonical).map_err(|error| scratch.error(error))?;
     hash.write_all(b"\n")?;
-    let case_id = format!("case-{:x}", hash.digest.finalize());
+    let case_id = format!("case-{}", hash.finalize_hex());
 
     let dictionary = build_dictionary(case, &scratch)?;
-    let mut output = CountWriter::new(writer, u64::MAX);
+    let mut output = BoundedWriter::new(writer, u64::MAX);
     write_graph(
         &mut output,
         case,
@@ -70,7 +75,7 @@ pub fn write_published_case<W: Write>(
     scratch.check()?;
     Ok(PublishedCaseUsage {
         case_id,
-        encoded_bytes: output.written,
+        encoded_bytes: output.written(),
     })
 }
 
@@ -104,7 +109,7 @@ fn build_dictionary<'a>(case: &'a Case, scratch: &Scratch) -> io::Result<Diction
 }
 
 fn write_graph<W: Write>(
-    output: &mut CountWriter<W>,
+    output: &mut BoundedWriter<W>,
     case: &Case,
     canonical: &CanonicalRecord<'_>,
     ordinal: u64,
@@ -323,27 +328,5 @@ impl Serialize for Ranges<'_> {
             sequence.serialize_element(&(index, range.packet, range.offset, range.length))?;
         }
         sequence.end()
-    }
-}
-
-struct HashWriter {
-    digest: Sha256,
-}
-impl HashWriter {
-    fn new(ordinal: u64) -> Self {
-        let mut digest = Sha256::new();
-        // The ordinal preserves identity when equal Cases are selected more than once
-        digest.update(HASH_DOMAIN);
-        digest.update(ordinal.to_be_bytes());
-        Self { digest }
-    }
-}
-impl Write for HashWriter {
-    fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
-        self.digest.update(bytes);
-        Ok(bytes.len())
-    }
-    fn flush(&mut self) -> io::Result<()> {
-        Ok(())
     }
 }

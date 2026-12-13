@@ -40,11 +40,7 @@ fn default_text_reports_neighbor_claim_and_observation_limits() -> Result<(), Bo
         Some(MacAddress::new([2, 0, 0, 0, 0, 2])?),
         Limits::new(Duration::from_millis(40), 8, 4096)?,
     )?;
-    let frame = support::captured(
-        ADVERTISEMENT.to_vec(),
-        Some(support::identity()?),
-        u32::try_from(ADVERTISEMENT.len())?,
-    )?;
+    let frame = crate::mock_link::captured(ADVERTISEMENT)?;
     let mut link = support::Link::new(vec![ReceiveEvent::Frame(frame)], Some(0))?;
     let report = plan.run(&mut link, &AtomicBool::new(false))?;
     let mut bytes = Vec::new();
@@ -106,11 +102,7 @@ fn unexpected_neighbor_claim_is_retained_when_capture_loss_makes_it_incomplete()
         Limits::new(Duration::from_millis(40), 8, 4096)?,
     )?;
     for (loss, expected_outcome) in [(0, ActiveOutcome::Findings), (2, ActiveOutcome::Incomplete)] {
-        let frame = support::captured(
-            ADVERTISEMENT.to_vec(),
-            Some(support::identity()?),
-            u32::try_from(ADVERTISEMENT.len())?,
-        )?;
+        let frame = crate::mock_link::captured(ADVERTISEMENT)?;
         let mut link = support::Link::new(vec![ReceiveEvent::Frame(frame)], Some(loss))?;
         let report = plan.run(&mut link, &AtomicBool::new(false))?;
         let mut bytes = Vec::new();

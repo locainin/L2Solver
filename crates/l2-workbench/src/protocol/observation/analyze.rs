@@ -11,7 +11,7 @@ use super::model::{
 use super::provenance::{
     byte_observation_cost, byte_origins, copy_bytes, origin_check_count, validate_input,
 };
-use super::regions::{build_regions, collect_region_records};
+use super::regions::{CohortInterner, build_regions, collect_region_records};
 use super::validation::{
     account_unadmitted_region_ranges, normalized_region_ranges, sample_ranges,
     validate_unique_sample_ids,
@@ -74,6 +74,7 @@ fn observe_with_scope(
         .transpose()?
         .unwrap_or_default();
     let region_ranges = normalized_region_ranges(plan, &mut report.coverage)?;
+    let mut cohorts = CohortInterner::default();
     let mut region_records = Vec::new();
     region_records
         .try_reserve(region_ranges.len())
@@ -95,6 +96,7 @@ fn observe_with_scope(
             &sample_indexes.facts,
             plan.limits,
             &mut report.coverage,
+            &mut cohorts,
             &mut region_records,
         )?;
         if let Some(hypotheses) = hypotheses.as_deref() {
@@ -111,6 +113,7 @@ fn observe_with_scope(
     account_unadmitted_region_ranges(&accepted, &region_ranges, &mut report.coverage)?;
     build_regions(
         region_records,
+        cohorts,
         &report.byte_observations,
         plan.limits,
         &mut report.coverage,

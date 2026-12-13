@@ -1,10 +1,12 @@
 #[path = "../../../../tests/fixtures/truncated_tcp.rs"]
 mod fixture;
 
-use super::case_support::located_records;
+use super::{case_support::located_records, support::fragment};
 use l2_workbench::{
-    investigation::{BuildInput, build, build_selected_with_limits_and_memory},
-    job::MemoryBudget,
+    investigation::{
+        BuildInput, build, build_selected_with_limits, build_selected_with_limits_and_memory,
+    },
+    job::{MemoryBudget, MemoryClass},
     reconstruction::Limits,
     sha256,
 };
@@ -136,5 +138,37 @@ fn conflict_spans_mark_partial() -> Result<(), Box<dyn Error>> {
     );
     assert!(!result.complete);
     assert!(result.case.nodes().len() < 10_000);
+    Ok(())
+}
+
+#[test]
+fn range_lease() -> Result<(), Box<dyn Error>> {
+    let frames = vec![
+        fixture::tcp(100, 2, b"", 0)?,
+        fixture::tcp(101, 0x18, b"abcdef", 0)?,
+        fixture::tcp(102, 0x18, b"bc", 0)?,
+        fixture::tcp(104, 0x18, b"XY", 0)?,
+        fixture::tcp(110, 0x18, b"z", 2)?,
+        fragment(0x2000, &[0x9c, 0x40, 0x23, 0x45, 0, 14, 0, 0])?,
+        fragment(1, b"abcdef")?,
+    ];
+    let (records, length) = located_records(frames)?;
+    let digest = sha256(b"range source");
+    let input = BuildInput {
+        label: "range.pcap",
+        length,
+        sha256_hex: &digest,
+        records: &records,
+        frames_seen: 7,
+    };
+    let expected = build_selected_with_limits(input, 7, Limits::default())?;
+    let memory = MemoryBudget::new(1024 * 1024);
+    let result = build_selected_with_limits_and_memory(input, 7, Limits::default(), &memory)?;
+    assert_eq!(result.case, expected.case);
+    let snapshot = memory.snapshot()?;
+    assert_eq!(snapshot.used(MemoryClass::Base), 0);
+    assert!(snapshot.used(MemoryClass::Case) > 0);
+    drop(result);
+    assert_eq!(memory.snapshot()?.used_bytes, 0);
     Ok(())
 }

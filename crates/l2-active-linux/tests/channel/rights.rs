@@ -51,7 +51,7 @@ fn records_close_received_descriptors_before_reporting_the_error() -> io::Result
         uid: nix::unistd::getuid().as_raw(),
     };
     for (data, expected, descriptor_count) in [
-        (&[][..], io::ErrorKind::BrokenPipe, 1),
+        (&[][..], io::ErrorKind::InvalidData, 1),
         (&[1][..], io::ErrorKind::InvalidData, 1),
         (&[1][..], io::ErrorKind::InvalidData, 253),
     ] {

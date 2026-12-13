@@ -1,11 +1,15 @@
 //! Checked ARP announcement semantics for controlled neighbor assessments
 
+mod snapshots;
+
 use std::{
     fmt,
     net::{IpAddr, Ipv4Addr},
 };
 
 use crate::{AddressFamily, CheckKind, ControlledEndpoint, RunId, Stimulus, TxCommitment};
+
+pub use snapshots::{ArpSnapshotError, ModeledArpSnapshots, ModeledBindingRelation};
 
 // This profile accepts one Ethernet/IPv4 ARP announcement and minimum-frame padding
 const MAX_FRAME_LEN: usize = 60;

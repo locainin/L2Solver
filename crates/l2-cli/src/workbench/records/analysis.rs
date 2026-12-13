@@ -8,7 +8,7 @@ use l2_workbench::{
     },
 };
 use serde::Serialize;
-use std::{error::Error, io};
+use std::error::Error;
 
 #[derive(Clone, Debug, Serialize)]
 pub(super) struct CountSourceReceipt {
@@ -415,15 +415,15 @@ fn serialize_receipt(
     };
 
     // Count first so oversized JSON is rejected before its output buffer is allocated
-    let mut counter = CountingWriter {
-        maximum: limits.max_report_bytes - report_storage,
-        ..CountingWriter::default()
-    };
+    let mut counter = crate::io_writers::BoundedCounter::new(
+        limits.max_report_bytes - report_storage,
+        "record receipt",
+    );
     if let Err(error) = serde_json::to_writer(&mut counter, &receipt) {
-        if !counter.exceeded {
+        if !counter.exceeded() {
             return Err(error.into());
         }
-        let attempted_report_bytes = report_storage.saturating_add(counter.bytes);
+        let attempted_report_bytes = report_storage.saturating_add(counter.attempted());
         return Err(RecordError::ReportTooLarge {
             bytes: attempted_report_bytes,
             maximum: limits.max_report_bytes,
@@ -433,10 +433,10 @@ fn serialize_receipt(
 
     let mut serialized = Vec::new();
     serialized
-        .try_reserve_exact(counter.bytes)
+        .try_reserve_exact(counter.written())
         .map_err(|_| RecordError::AllocationFailed)?;
     serde_json::to_writer(&mut serialized, &receipt)?;
-    debug_assert_eq!(serialized.len(), counter.bytes);
+    debug_assert_eq!(serialized.len(), counter.written());
     Ok(serialized)
 }
 
@@ -480,34 +480,6 @@ fn build_input_receipts<'a>(
         return Err(RecordError::InvalidReport);
     }
     Ok(receipts)
-}
-
-#[derive(Default)]
-struct CountingWriter {
-    bytes: usize,
-    maximum: usize,
-    exceeded: bool,
-}
-
-impl io::Write for CountingWriter {
-    fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
-        let Some(total) = self.bytes.checked_add(bytes.len()) else {
-            self.bytes = usize::MAX;
-            self.exceeded = true;
-            return Err(io::Error::other("record receipt byte count overflowed"));
-        };
-        if total > self.maximum {
-            self.bytes = total;
-            self.exceeded = true;
-            return Err(io::Error::other("record receipt exceeds its report budget"));
-        }
-        self.bytes = total;
-        Ok(bytes.len())
-    }
-
-    fn flush(&mut self) -> io::Result<()> {
-        Ok(())
-    }
 }
 
 fn validate_count_source_cardinality(

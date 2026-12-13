@@ -1,19 +1,15 @@
-use std::{
-    error::Error,
-    io,
-    sync::atomic::AtomicBool,
-    time::{Duration, Instant},
-};
+use std::{error::Error, io, sync::atomic::AtomicBool, time::Instant};
 
 use l2_active::{
-    ReceiveEvent, StopReason,
-    stp::{MalformedStp, StpEvidence, StpMonitor},
+    ActiveLink, Limits, RunSummary,
+    stp::{MalformedStp, StpEvidence, StpMonitor, StpReport},
 };
 use l2_codecs::{BridgeId, StpVersion};
 
 use crate::{
     fixture::{self, BRIDGE, ROOT, SOURCE},
-    support::{Link, captured, identity},
+    listen_invariants::ListenHarness,
+    support::Link,
 };
 
 #[test]
@@ -132,8 +128,7 @@ fn malformed_and_unsupported_candidates_retain_exact_frames() -> Result<(), Box<
 }
 
 #[test]
-fn malformed_envelopes_and_sources_are_distinct_from_out_of_scope_captures()
--> Result<(), Box<dyn Error>> {
+fn malformed_envelopes_and_sources_are_classified_distinctly() -> Result<(), Box<dyn Error>> {
     let mut short_payload = fixture::frame(SOURCE, ROOT, false);
     short_payload.truncate(30);
     let mut multicast_source = fixture::frame(SOURCE, ROOT, false);
@@ -142,20 +137,11 @@ fn malformed_envelopes_and_sources_are_distinct_from_out_of_scope_captures()
         .ok_or("missing source address")? = 1;
     let mut bad_llc = fixture::frame(SOURCE, ROOT, false);
     *bad_llc.get_mut(15).ok_or("missing LLC source")? = 0xff;
-    let good = fixture::frame(SOURCE, ROOT, false);
-    let truncated_capture = ReceiveEvent::Frame(captured(
-        good.clone(),
-        Some(identity()?),
-        u32::try_from(good.len() + 1)?,
-    )?);
-    let unknown_interface = ReceiveEvent::Frame(captured(good, None, 60)?);
     let mut link = Link::new(
         vec![
             fixture::event(short_payload)?,
             fixture::event(multicast_source)?,
             fixture::event(bad_llc)?,
-            truncated_capture,
-            unknown_interface,
         ],
         Some(0),
     )?;
@@ -181,9 +167,6 @@ fn malformed_envelopes_and_sources_are_distinct_from_out_of_scope_captures()
         observations.get(2).ok_or("missing BPDU error")?.evidence(),
         StpEvidence::Malformed(MalformedStp::Bpdu(_))
     ));
-    assert_eq!(report.summary().truncated_packets(), 1);
-    assert_eq!(report.summary().unscoped_packets(), 1);
-    assert_eq!(report.summary().total_received_packets(), Some(5));
     Ok(())
 }
 
@@ -223,44 +206,41 @@ fn repeated_frames_are_deduplicated_but_all_capture_work_is_charged() -> Result<
     Ok(())
 }
 
-#[test]
-fn cancelled_expired_or_failed_capture_is_inconclusive() -> Result<(), Box<dyn Error>> {
-    let monitor = StpMonitor::new(fixture::limits(10, 4096)?);
-    let mut cancelled = Link::new(Vec::new(), None)?;
-    let report = monitor.run(&mut cancelled, &AtomicBool::new(true))?;
-    assert_eq!(report.summary().stop_reason(), StopReason::Cancelled);
-    assert!(report.observations().is_empty());
+struct StpHarness;
 
-    let mut expired = Link::new(Vec::new(), None)?;
-    let report = monitor.run_until(&mut expired, &AtomicBool::new(false), Instant::now())?;
-    assert_eq!(report.summary().stop_reason(), StopReason::Deadline);
-    assert!(expired.sent_deadline.is_none());
-
-    let mut failed = Link::new(Vec::new(), None)?;
-    failed.receive_error = Some(io::ErrorKind::BrokenPipe);
-    let report = monitor.run_until(
-        &mut failed,
-        &AtomicBool::new(false),
-        Instant::now() + Duration::from_secs(1),
-    )?;
-    assert_eq!(report.summary().stop_reason(), StopReason::TransportError);
-    assert_eq!(report.summary().total_received_packets(), None);
-    Ok(())
+impl ListenHarness for StpHarness {
+    type Report = StpReport;
+    fn run(
+        &self,
+        limits: Limits,
+        link: &mut impl ActiveLink,
+        cancelled: &AtomicBool,
+    ) -> Result<Self::Report, Box<dyn Error>> {
+        Ok(StpMonitor::new(limits).run(link, cancelled)?)
+    }
+    fn run_until(
+        &self,
+        limits: Limits,
+        link: &mut impl ActiveLink,
+        cancelled: &AtomicBool,
+        deadline: Instant,
+    ) -> Result<Self::Report, Box<dyn Error>> {
+        Ok(StpMonitor::new(limits).run_until(link, cancelled, deadline)?)
+    }
+    fn summary(report: &Self::Report) -> &RunSummary {
+        report.summary()
+    }
+    fn observations(report: &Self::Report) -> usize {
+        report.observations().len()
+    }
+    fn sample_frame(&self, index: u8) -> Result<Vec<u8>, Box<dyn Error>> {
+        let mut root = ROOT;
+        root[5] = index;
+        Ok(fixture::frame(SOURCE, root, false))
+    }
 }
 
 #[test]
-fn distinct_candidates_stop_at_the_fixed_observation_capacity() -> Result<(), Box<dyn Error>> {
-    let mut events = Vec::new();
-    for suffix in 0..=64_u8 {
-        let mut root = ROOT;
-        root[5] = suffix;
-        events.push(fixture::event(fixture::frame(SOURCE, root, false))?);
-    }
-    let mut link = Link::new(events, Some(0))?;
-    let report =
-        StpMonitor::new(fixture::limits(100, 8192)?).run(&mut link, &AtomicBool::new(false))?;
-    assert_eq!(report.observations().len(), 64);
-    assert_eq!(report.summary().received_packets(), 64);
-    assert_eq!(report.summary().stop_reason(), StopReason::ObservationLimit);
-    Ok(())
+fn shared_listen_invariants_hold() -> Result<(), Box<dyn Error>> {
+    crate::listen_invariants::verify(&StpHarness)
 }

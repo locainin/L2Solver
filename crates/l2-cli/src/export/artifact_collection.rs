@@ -288,10 +288,12 @@ impl ArtifactCollection {
         if !valid_sha256(digest) {
             return Err(invalid("artifact digest is malformed").into());
         }
-        self.coverage.references_selected = add_counter(self.coverage.references_selected, 1)?;
+        bump(&mut self.coverage.references_selected, 1)?;
         let length = u64::try_from(bytes.len())?;
         let bucket = self.bucket_path(length, digest);
-        if let Some(record) = self.find_bytes_duplicate(&bucket, bytes)? {
+        if let Some(record) =
+            self.find_duplicate(&bucket, |path| file_matches_bytes(path, bytes))?
+        {
             return self.record_duplicate(&bucket, &record, provenance, memory);
         }
         self.store_bytes(bytes, length, suggested_name, provenance, &bucket, memory)
@@ -305,50 +307,40 @@ impl ArtifactCollection {
         provenance: &ArtifactProvenance,
         memory: Option<&MemoryBudget>,
     ) -> Result<AddOutcome, Box<dyn Error>> {
-        self.coverage.references_selected = add_counter(self.coverage.references_selected, 1)?;
+        bump(&mut self.coverage.references_selected, 1)?;
         let metadata = source.metadata()?;
-        if !metadata.file_type().is_file() {
-            self.omit_reference_with_provenance(
-                OmissionReason::UnreadableObject,
-                metadata.len(),
-                provenance,
-                memory,
-            )?;
-            return Ok(AddOutcome::Omitted(OmissionReason::UnreadableObject));
-        }
         #[cfg(unix)]
-        {
-            use std::os::unix::fs::MetadataExt;
-            if metadata.nlink() != 1 {
-                self.omit_reference_with_provenance(
-                    OmissionReason::UnreadableObject,
-                    metadata.len(),
-                    provenance,
-                    memory,
-                )?;
-                return Ok(AddOutcome::Omitted(OmissionReason::UnreadableObject));
-            }
-        }
-        let Ok((byte_length, digest)) = digest_open_file(source) else {
-            self.omit_reference_with_provenance(
+        let single_link = std::os::unix::fs::MetadataExt::nlink(&metadata) == 1;
+        #[cfg(not(unix))]
+        let single_link = true;
+        if !metadata.file_type().is_file() || !single_link {
+            return self.omit_outcome(
                 OmissionReason::UnreadableObject,
                 metadata.len(),
                 provenance,
                 memory,
-            )?;
-            return Ok(AddOutcome::Omitted(OmissionReason::UnreadableObject));
+            );
+        }
+        let Ok((byte_length, digest)) = scan_open_file(source, None) else {
+            return self.omit_outcome(
+                OmissionReason::UnreadableObject,
+                metadata.len(),
+                provenance,
+                memory,
+            );
         };
         if byte_length != metadata.len() {
-            self.omit_reference_with_provenance(
+            return self.omit_outcome(
                 OmissionReason::UnreadableObject,
                 metadata.len(),
                 provenance,
                 memory,
-            )?;
-            return Ok(AddOutcome::Omitted(OmissionReason::UnreadableObject));
+            );
         }
         let bucket = self.bucket_path(byte_length, &digest);
-        if let Some(record) = self.find_open_file_duplicate(&bucket, source)? {
+        if let Some(record) =
+            self.find_duplicate(&bucket, |path| file_matches_open(source, path))?
+        {
             return self.record_duplicate(&bucket, &record, provenance, memory);
         }
         self.store_open_file(
@@ -375,10 +367,9 @@ impl ArtifactCollection {
         count: u64,
         candidate_bytes: u64,
     ) -> Result<(), Box<dyn Error>> {
-        self.coverage.references_selected = add_counter(self.coverage.references_selected, count)?;
+        bump(&mut self.coverage.references_selected, count)?;
         self.omit_references(reason, count, candidate_bytes)?;
-        self.coverage.unidentified_omissions =
-            add_counter(self.coverage.unidentified_omissions, count)?;
+        bump(&mut self.coverage.unidentified_omissions, count)?;
         Ok(())
     }
 
@@ -388,9 +379,8 @@ impl ArtifactCollection {
         count: u64,
         candidate_bytes: u64,
     ) -> Result<(), Box<dyn Error>> {
-        self.coverage.references_omitted = add_counter(self.coverage.references_omitted, count)?;
-        self.coverage.candidate_bytes_omitted =
-            add_counter(self.coverage.candidate_bytes_omitted, candidate_bytes)?;
+        bump(&mut self.coverage.references_omitted, count)?;
+        bump(&mut self.coverage.candidate_bytes_omitted, candidate_bytes)?;
         let counter = match reason {
             OmissionReason::ArtifactCount => &mut self.coverage.count_limit_omissions,
             OmissionReason::ArtifactBytes => &mut self.coverage.artifact_byte_limit_omissions,
@@ -398,7 +388,7 @@ impl ArtifactCollection {
             OmissionReason::ProvenanceBytes => &mut self.coverage.provenance_byte_limit_omissions,
             OmissionReason::UnreadableObject => &mut self.coverage.unreadable_object_omissions,
         };
-        *counter = add_counter(*counter, count)?;
+        bump(counter, count)?;
         Ok(())
     }
 
@@ -577,8 +567,7 @@ impl ArtifactCollection {
         if let Some(reason) = self.unique_omission_reason(byte_length, encoded.bytes.len()) {
             drop(canonical_origin);
             drop(encoded);
-            self.omit_reference_with_provenance(reason, byte_length, provenance, memory)?;
-            return Ok(AddOutcome::Omitted(reason));
+            return self.omit_outcome(reason, byte_length, provenance, memory);
         }
 
         let file_name = self.unique_file_name(suggested_name)?;
@@ -611,46 +600,32 @@ impl ArtifactCollection {
         if let Some(reason) = self.unique_omission_reason(byte_length, encoded.bytes.len()) {
             drop(canonical_origin);
             drop(encoded);
-            self.omit_reference_with_provenance(reason, byte_length, provenance, memory)?;
-            return Ok(AddOutcome::Omitted(reason));
+            return self.omit_outcome(reason, byte_length, provenance, memory);
         }
 
         let file_name = self.unique_file_name(suggested_name)?;
         let path = self.staging.join(&file_name);
         let mut destination = File::options().write(true).create_new(true).open(&path)?;
-        let copied = match copy_open_file(source, &mut destination) {
-            Ok(copied) => copied,
-            Err(OpenFileCopyError::Source) => {
-                drop(destination);
-                fs::remove_file(path)?;
-                drop(canonical_origin);
-                drop(encoded);
-                self.omit_reference_with_provenance(
-                    OmissionReason::UnreadableObject,
-                    byte_length,
-                    provenance,
-                    memory,
-                )?;
-                return Ok(AddOutcome::Omitted(OmissionReason::UnreadableObject));
-            }
+        let unreadable = match scan_open_file(source, Some(&mut destination)) {
+            Ok((copied_len, copied_digest)) => copied_len != byte_length || copied_digest != digest,
+            Err(OpenFileCopyError::Source) => true,
             Err(OpenFileCopyError::Destination(error)) => {
                 drop(destination);
                 let _ = fs::remove_file(path);
                 return Err(error.into());
             }
         };
-        if copied.0 != byte_length || copied.1 != digest {
+        if unreadable {
             drop(destination);
             fs::remove_file(path)?;
             drop(canonical_origin);
             drop(encoded);
-            self.omit_reference_with_provenance(
+            return self.omit_outcome(
                 OmissionReason::UnreadableObject,
                 byte_length,
                 provenance,
                 memory,
-            )?;
-            return Ok(AddOutcome::Omitted(OmissionReason::UnreadableObject));
+            );
         }
         destination.sync_all()?;
         self.record_new_file(
@@ -703,10 +678,8 @@ impl ArtifactCollection {
             .ok_or_else(|| invalid("artifact index is already closed"))?;
         serde_json::to_writer(&mut *ordered, &record)?;
         ordered.write_all(b"\n")?;
-        self.coverage.unique_artifacts_retained =
-            add_counter(self.coverage.unique_artifacts_retained, 1)?;
-        self.coverage.artifact_bytes_retained =
-            add_counter(self.coverage.artifact_bytes_retained, byte_length)?;
+        bump(&mut self.coverage.unique_artifacts_retained, 1)?;
+        bump(&mut self.coverage.artifact_bytes_retained, byte_length)?;
         self.retain_provenance(provenance_record.len(), category)?;
         Ok(())
     }
@@ -718,21 +691,25 @@ impl ArtifactCollection {
         provenance: &ArtifactProvenance,
         memory: Option<&MemoryBudget>,
     ) -> Result<AddOutcome, Box<dyn Error>> {
-        let canonical_origin = encode_canonical_origin(provenance, memory)?;
+        let canonical_origin = encode_bounded(&provenance.canonical_origin, memory)?;
         let path = bucket.join(provenance_file_name(record.entry_id));
         let origin_directory = Self::origin_directory(bucket, record.entry_id);
         let origin_index = Self::origin_index_path(&origin_directory, &canonical_origin.bytes);
         if origin_index_contains(&path, &origin_index, &canonical_origin.bytes)? {
-            self.coverage.same_origin_references_suppressed =
-                add_counter(self.coverage.same_origin_references_suppressed, 1)?;
+            bump(&mut self.coverage.same_origin_references_suppressed, 1)?;
             return Ok(AddOutcome::SameOrigin);
         }
-        let encoded = encode_record(provenance, &canonical_origin.bytes, memory)?;
+        let encoded = encode_bounded(
+            &StoredProvenanceRecordRef {
+                canonical_origin: &canonical_origin.bytes,
+                provenance,
+            },
+            memory,
+        )?;
         if let Some(reason) = self.provenance_omission_reason(encoded.bytes.len()) {
             drop(canonical_origin);
             drop(encoded);
-            self.omit_reference_with_provenance(reason, record.byte_length, provenance, memory)?;
-            return Ok(AddOutcome::Omitted(reason));
+            return self.omit_outcome(reason, record.byte_length, provenance, memory);
         }
         append_provenance_record(
             &path,
@@ -742,8 +719,7 @@ impl ArtifactCollection {
             false,
         )?;
         self.retain_provenance(encoded.bytes.len(), &provenance.category)?;
-        self.coverage.duplicate_byte_references_grouped =
-            add_counter(self.coverage.duplicate_byte_references_grouped, 1)?;
+        bump(&mut self.coverage.duplicate_byte_references_grouped, 1)?;
         Ok(AddOutcome::Duplicate)
     }
 
@@ -755,9 +731,8 @@ impl ArtifactCollection {
         let byte_count = u64::try_from(json_bytes)?
             .checked_add(1)
             .ok_or("artifact provenance byte count overflow")?;
-        self.coverage.references_retained = add_counter(self.coverage.references_retained, 1)?;
-        self.coverage.provenance_bytes_retained =
-            add_counter(self.coverage.provenance_bytes_retained, byte_count)?;
+        bump(&mut self.coverage.references_retained, 1)?;
+        bump(&mut self.coverage.provenance_bytes_retained, byte_count)?;
         let category_counter = match category {
             "native_http_body" => &mut self.coverage.native_http_body_references_retained,
             "native_ftp_candidate" => &mut self.coverage.native_ftp_candidate_references_retained,
@@ -765,7 +740,7 @@ impl ArtifactCollection {
             "tshark_object" => &mut self.coverage.tshark_object_references_retained,
             _ => return Ok(()),
         };
-        *category_counter = add_counter(*category_counter, 1)?;
+        bump(category_counter, 1)?;
         Ok(())
     }
 
@@ -795,15 +770,16 @@ impl ArtifactCollection {
             .then_some(OmissionReason::ProvenanceBytes)
     }
 
-    fn omit_reference_with_provenance(
+    fn omit_outcome(
         &mut self,
         reason: OmissionReason,
         candidate_bytes: u64,
         provenance: &ArtifactProvenance,
         memory: Option<&MemoryBudget>,
-    ) -> Result<(), Box<dyn Error>> {
+    ) -> Result<AddOutcome, Box<dyn Error>> {
         self.omit_references(reason, 1, candidate_bytes)?;
-        self.append_omission_detail(reason, candidate_bytes, provenance, memory)
+        self.append_omission_detail(reason, candidate_bytes, provenance, memory)?;
+        Ok(AddOutcome::Omitted(reason))
     }
 
     fn append_omission_detail(
@@ -814,8 +790,7 @@ impl ArtifactCollection {
         memory: Option<&MemoryBudget>,
     ) -> Result<(), Box<dyn Error>> {
         if self.coverage.omission_details_retained >= self.limits.provenance_entries {
-            self.coverage.omission_details_not_retained =
-                add_counter(self.coverage.omission_details_not_retained, 1)?;
+            bump(&mut self.coverage.omission_details_not_retained, 1)?;
             return Ok(());
         }
         let remaining = self
@@ -849,12 +824,10 @@ impl ArtifactCollection {
             if let Some(error) = encoded.failure.take() {
                 return Err(error);
             }
-            self.coverage.omission_details_not_retained =
-                add_counter(self.coverage.omission_details_not_retained, 1)?;
+            bump(&mut self.coverage.omission_details_not_retained, 1)?;
             return Ok(());
         }
-        let encoded_length = u64::try_from(encoded.bytes.len())?;
-        let line_length = encoded_length
+        let line_length = u64::try_from(encoded.bytes.len())?
             .checked_add(1)
             .ok_or("omission detail byte count overflow")?;
         let records = self
@@ -863,17 +836,18 @@ impl ArtifactCollection {
             .ok_or_else(|| invalid("artifact omission index is already closed"))?;
         records.write_all(&encoded.bytes)?;
         records.write_all(b"\n")?;
-        self.coverage.omission_details_retained =
-            add_counter(self.coverage.omission_details_retained, 1)?;
-        self.coverage.omission_detail_bytes_retained =
-            add_counter(self.coverage.omission_detail_bytes_retained, line_length)?;
+        bump(&mut self.coverage.omission_details_retained, 1)?;
+        bump(
+            &mut self.coverage.omission_detail_bytes_retained,
+            line_length,
+        )?;
         Ok(())
     }
 
-    fn find_bytes_duplicate(
+    fn find_duplicate(
         &self,
         bucket: &Path,
-        bytes: &[u8],
+        mut matches_file: impl FnMut(&Path) -> io::Result<bool>,
     ) -> io::Result<Option<IndexedArtifact>> {
         let entries = match fs::read_dir(bucket) {
             Ok(entries) => entries,
@@ -890,34 +864,7 @@ impl ArtifactCollection {
                 continue;
             }
             let record = serde_json::from_slice::<IndexedArtifact>(&fs::read(entry.path())?)?;
-            if file_matches_bytes(&self.staging.join(&record.file_name), bytes)? {
-                return Ok(Some(record));
-            }
-        }
-        Ok(None)
-    }
-
-    fn find_open_file_duplicate(
-        &self,
-        bucket: &Path,
-        source: &mut File,
-    ) -> io::Result<Option<IndexedArtifact>> {
-        let entries = match fs::read_dir(bucket) {
-            Ok(entries) => entries,
-            Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(None),
-            Err(error) => return Err(error),
-        };
-        for entry in entries {
-            let entry = entry?;
-            if !entry
-                .file_name()
-                .to_string_lossy()
-                .ends_with(".record.json")
-            {
-                continue;
-            }
-            let record = serde_json::from_slice::<IndexedArtifact>(&fs::read(entry.path())?)?;
-            if file_matches_open(source, &self.staging.join(&record.file_name))? {
+            if matches_file(&self.staging.join(&record.file_name))? {
                 return Ok(Some(record));
             }
         }
@@ -1057,31 +1004,24 @@ fn encode_provenance_record(
     provenance: &ArtifactProvenance,
     memory: Option<&MemoryBudget>,
 ) -> Result<(BoundedBuffer, BoundedBuffer), Box<dyn Error>> {
-    let canonical_origin = encode_canonical_origin(provenance, memory)?;
-    let record = encode_record(provenance, &canonical_origin.bytes, memory)?;
+    let canonical_origin = encode_bounded(&provenance.canonical_origin, memory)?;
+    let record = encode_bounded(
+        &StoredProvenanceRecordRef {
+            canonical_origin: &canonical_origin.bytes,
+            provenance,
+        },
+        memory,
+    )?;
     Ok((canonical_origin, record))
 }
 
-fn encode_canonical_origin(
-    provenance: &ArtifactProvenance,
+fn encode_bounded<T: Serialize + ?Sized>(
+    value: &T,
     memory: Option<&MemoryBudget>,
 ) -> Result<BoundedBuffer, Box<dyn Error>> {
-    let mut origin = BoundedBuffer::new(usize::MAX, memory)?;
-    origin.encode(&provenance.canonical_origin)?;
-    Ok(origin)
-}
-
-fn encode_record(
-    provenance: &ArtifactProvenance,
-    canonical_origin: &[u8],
-    memory: Option<&MemoryBudget>,
-) -> Result<BoundedBuffer, Box<dyn Error>> {
-    let mut record = BoundedBuffer::new(usize::MAX, memory)?;
-    record.encode(&StoredProvenanceRecordRef {
-        canonical_origin,
-        provenance,
-    })?;
-    Ok(record)
+    let mut buffer = BoundedBuffer::new(usize::MAX, memory)?;
+    buffer.encode(value)?;
+    Ok(buffer)
 }
 
 fn selection_string<'a>(provenance: &'a ArtifactProvenance, key: &str) -> Option<&'a str> {
@@ -1231,36 +1171,14 @@ fn file_matches_open(source: &mut File, stored_path: &Path) -> io::Result<bool> 
     comparison
 }
 
-fn digest_open_file(source: &mut File) -> io::Result<(u64, String)> {
-    source.seek(SeekFrom::Start(0))?;
-    let mut hasher = Sha256::new();
-    let mut buffer = [0_u8; 16 * 1024];
-    let mut length = 0_u64;
-    loop {
-        let count = source.read(&mut buffer)?;
-        if count == 0 {
-            break;
-        }
-        length = length
-            .checked_add(u64::try_from(count).map_err(io::Error::other)?)
-            .ok_or_else(|| invalid("artifact byte count overflow"))?;
-        let bytes = buffer
-            .get(..count)
-            .ok_or_else(|| invalid("artifact read exceeded its buffer"))?;
-        hasher.update(bytes);
-    }
-    source.seek(SeekFrom::Start(0))?;
-    Ok((length, format!("{:x}", hasher.finalize())))
-}
-
 enum OpenFileCopyError {
     Source,
     Destination(io::Error),
 }
 
-fn copy_open_file(
+fn scan_open_file(
     source: &mut File,
-    destination: &mut File,
+    mut destination: Option<&mut File>,
 ) -> Result<(u64, String), OpenFileCopyError> {
     source
         .seek(SeekFrom::Start(0))
@@ -1280,9 +1198,10 @@ fn copy_open_file(
             .ok_or(OpenFileCopyError::Source)?;
         let bytes = buffer.get(..count).ok_or(OpenFileCopyError::Source)?;
         hasher.update(bytes);
-        destination
-            .write_all(bytes)
-            .map_err(OpenFileCopyError::Destination)?;
+        if let Some(dest) = destination.as_deref_mut() {
+            dest.write_all(bytes)
+                .map_err(OpenFileCopyError::Destination)?;
+        }
     }
     source
         .seek(SeekFrom::Start(0))
@@ -1301,10 +1220,11 @@ fn validate_flat_file_name(file_name: &str) -> io::Result<()> {
     Ok(())
 }
 
-fn add_counter(value: u64, increment: u64) -> io::Result<u64> {
-    value
+fn bump(counter: &mut u64, increment: u64) -> io::Result<()> {
+    *counter = counter
         .checked_add(increment)
-        .ok_or_else(|| invalid("artifact export counter overflow"))
+        .ok_or_else(|| invalid("artifact export counter overflow"))?;
+    Ok(())
 }
 
 fn invalid(message: &'static str) -> io::Error {
