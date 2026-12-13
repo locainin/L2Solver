@@ -1,12 +1,13 @@
 use std::{error::Error, sync::atomic::AtomicBool, time::Instant};
 
 use l2_active::{
-    ReceiveEvent, StopReason,
-    dot1x::{Dot1xDestination, Dot1xStatus, MalformedReason},
+    ActiveLink, Limits, ReceiveEvent, RunSummary, StopReason,
+    dot1x::{Dot1xDestination, Dot1xProbe, Dot1xReport, Dot1xStatus, MalformedReason},
 };
+use l2_onpath::MacAddress;
 
 use super::fixture::{AUTHENTICATOR, CLIENT, GROUP, REQUEST, START, capture, probe};
-use crate::support::{Link, captured, identity};
+use crate::{probe_invariants::ProbeHarness, support::Link};
 
 #[test]
 fn version_three_request_is_observed() -> Result<(), Box<dyn Error>> {
@@ -399,68 +400,6 @@ fn malformed_non_request_eapol_envelopes_are_retained_as_failure_evidence()
 }
 
 #[test]
-fn capture_provenance_and_truncation_are_required() -> Result<(), Box<dyn Error>> {
-    let truncated = captured(
-        REQUEST.to_vec(),
-        Some(identity()?),
-        u32::try_from(REQUEST.len() + 1)?,
-    )?;
-    let unknown = captured(REQUEST.to_vec(), None, u32::try_from(REQUEST.len())?)?;
-    let mut link = Link::new(
-        vec![ReceiveEvent::Frame(truncated), ReceiveEvent::Frame(unknown)],
-        Some(0),
-    )?;
-    let report = probe(2, 4_096)?.run(&mut link, &AtomicBool::new(false))?;
-    assert_eq!(report.status(), Dot1xStatus::Inconclusive);
-    assert_eq!(report.summary().truncated_packets(), 1);
-    assert_eq!(report.summary().unscoped_packets(), 1);
-    assert!(report.malformed().is_empty());
-    Ok(())
-}
-
-#[test]
-fn unrelated_traffic_consumes_the_receive_byte_budget() -> Result<(), Box<dyn Error>> {
-    let mut noise = REQUEST.to_vec();
-    *noise.get_mut(5).ok_or("missing destination")? = 9;
-    let mut link = Link::new(vec![ReceiveEvent::Frame(capture(&noise)?)], Some(0))?;
-    let report = probe(8, u64::try_from(noise.len())?)?.run(&mut link, &AtomicBool::new(false))?;
-    assert_eq!(report.status(), Dot1xStatus::Inconclusive);
-    assert_eq!(report.unrelated_packets(), 1);
-    assert_eq!(
-        report.summary().received_bytes(),
-        u64::try_from(noise.len())?
-    );
-    assert_eq!(report.summary().stop_reason(), StopReason::ByteLimit);
-    Ok(())
-}
-
-#[test]
-fn silent_loss_and_pre_send_cancellation_never_claim_a_request() -> Result<(), Box<dyn Error>> {
-    for loss in [None, Some(0), Some(3)] {
-        let mut link = Link::new(vec![], loss)?;
-        let report = probe(8, 4_096)?.run(&mut link, &AtomicBool::new(false))?;
-        assert_eq!(report.status(), Dot1xStatus::Inconclusive);
-        assert_eq!(report.summary().capture_loss(), loss);
-    }
-    let mut link = Link::new(vec![], Some(0))?;
-    let report = probe(8, 4_096)?.run(&mut link, &AtomicBool::new(true))?;
-    assert_eq!(report.summary().stop_reason(), StopReason::Cancelled);
-    assert_eq!(report.summary().sent_packets(), 0);
-    assert_eq!(link.sent, [] as [std::vec::Vec<u8>; 0]);
-    Ok(())
-}
-
-#[test]
-fn expired_shared_deadline_prevents_the_start() -> Result<(), Box<dyn Error>> {
-    let mut link = Link::new(vec![], Some(0))?;
-    let report = probe(8, 4_096)?.run_until(&mut link, &AtomicBool::new(false), Instant::now())?;
-    assert_eq!(report.status(), Dot1xStatus::Inconclusive);
-    assert_eq!(report.summary().stop_reason(), StopReason::Deadline);
-    assert_eq!(link.sent, [] as [std::vec::Vec<u8>; 0]);
-    Ok(())
-}
-
-#[test]
 fn shared_evidence_cap_bounds_repeated_requests_and_malformed_frames() -> Result<(), Box<dyn Error>>
 {
     let mut invalid = REQUEST.to_vec();
@@ -478,4 +417,55 @@ fn shared_evidence_cap_bounds_repeated_requests_and_malformed_frames() -> Result
     assert_eq!(report.summary().received_packets(), 64);
     assert_eq!(report.summary().stop_reason(), StopReason::ObservationLimit);
     Ok(())
+}
+
+struct Dot1xHarness;
+
+impl ProbeHarness for Dot1xHarness {
+    type Report = Dot1xReport;
+    fn run(
+        &self,
+        limits: Limits,
+        link: &mut impl ActiveLink,
+        cancelled: &AtomicBool,
+    ) -> Result<Self::Report, Box<dyn Error>> {
+        Ok(Dot1xProbe::new(MacAddress::new(CLIENT)?, limits)?.run(link, cancelled)?)
+    }
+    fn run_until(
+        &self,
+        limits: Limits,
+        link: &mut impl ActiveLink,
+        cancelled: &AtomicBool,
+        deadline: Instant,
+    ) -> Result<Self::Report, Box<dyn Error>> {
+        Ok(Dot1xProbe::new(MacAddress::new(CLIENT)?, limits)?
+            .run_until(link, cancelled, deadline)?)
+    }
+    fn summary(report: &Self::Report) -> &RunSummary {
+        report.summary()
+    }
+    fn observations(report: &Self::Report) -> usize {
+        report.observations().len()
+    }
+    fn is_observed(report: &Self::Report) -> bool {
+        report.status() == Dot1xStatus::Observed
+    }
+    fn is_inconclusive(report: &Self::Report) -> bool {
+        report.status() == Dot1xStatus::Inconclusive
+    }
+    fn valid_frame(&self) -> Vec<u8> {
+        REQUEST.to_vec()
+    }
+    fn unrelated_frame(&self) -> Vec<u8> {
+        let mut noise = REQUEST.to_vec();
+        if let Some(byte) = noise.get_mut(5) {
+            *byte = 9;
+        }
+        noise
+    }
+}
+
+#[test]
+fn shared_probe_invariants_hold() -> Result<(), Box<dyn Error>> {
+    crate::probe_invariants::verify(&Dot1xHarness)
 }

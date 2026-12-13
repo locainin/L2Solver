@@ -5,6 +5,8 @@ mod fixture;
 mod namespace;
 #[path = "ndp/plan.rs"]
 mod plan;
+#[path = "support/probe_invariants.rs"]
+mod probe_invariants;
 #[path = "ndp/session.rs"]
 mod session;
 #[path = "support/mod.rs"]

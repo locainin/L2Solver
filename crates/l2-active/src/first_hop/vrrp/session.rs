@@ -2,11 +2,12 @@
 
 use std::{num::NonZeroU8, sync::atomic::AtomicBool, time::Instant};
 
-use crate::{ActiveLink, Limits, RunError, session::run_listen_until};
+use crate::{
+    ActiveLink, Limits, RunError,
+    session::{collect_bounded, deadline_for},
+};
 
 use super::{VrrpObservation, VrrpReport, wire};
-
-const MAX_OBSERVATIONS: usize = 64;
 
 /// One bounded observation window for IPv4 `VRRPv3` advertisements
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -46,10 +47,7 @@ impl VrrpMonitor {
         link: &mut impl ActiveLink,
         cancelled: &AtomicBool,
     ) -> Result<VrrpReport, RunError> {
-        let deadline = Instant::now()
-            .checked_add(self.limits.timeout())
-            .ok_or(RunError::DeadlineOverflow)?;
-        self.run_until(link, cancelled, deadline)
+        self.run_until(link, cancelled, deadline_for(self.limits)?)
     }
 
     /// Collect under an absolute deadline shared with backend setup
@@ -65,29 +63,15 @@ impl VrrpMonitor {
         cancelled: &AtomicBool,
         deadline: Instant,
     ) -> Result<VrrpReport, RunError> {
-        let mut observations = Vec::new();
-        observations
-            .try_reserve_exact(MAX_OBSERVATIONS)
-            .map_err(|_| RunError::Allocation)?;
-        let mut unrelated_packets = 0_u32;
         // All delivered frames consume the common receive budget before parsing
-        let summary = run_listen_until(link, self.limits, cancelled, deadline, |frame| {
-            wire::classify(frame.bytes(), self.vrid).map_or_else(
-                || {
-                    unrelated_packets += 1;
-                    false
-                },
-                |evidence| {
-                    // Malformed and unsupported candidates share the same fixed cap
-                    observations.push(VrrpObservation { frame, evidence });
-                    observations.len() == MAX_OBSERVATIONS
-                },
-            )
+        let collected = collect_bounded(link, self.limits, cancelled, deadline, |frame| {
+            wire::classify(frame.bytes(), self.vrid)
+                .map(|evidence| VrrpObservation { frame, evidence })
         })?;
         Ok(VrrpReport {
-            observations,
-            unrelated_packets,
-            summary,
+            observations: collected.observations,
+            unrelated_packets: collected.unmatched_packets,
+            summary: collected.summary,
         })
     }
 }

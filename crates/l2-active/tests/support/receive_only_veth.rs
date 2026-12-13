@@ -2,11 +2,13 @@
 
 use std::{error::Error, path::Path, process::Command};
 
+fn fixture() -> std::path::PathBuf {
+    Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/first_hop/vrrp/fixtures/veth.py")
+}
+
 #[test]
-fn owned_veth_delivers_vrrp_advertisement_without_a_client_send() -> Result<(), Box<dyn Error>> {
-    let fixture =
-        Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/first_hop/vrrp/fixtures/veth.py");
-    let output = Command::new("python3").arg(fixture).output()?;
+fn receive_only_veth_delivers_frames_without_a_client_send() -> Result<(), Box<dyn Error>> {
+    let output = Command::new("python3").arg(fixture()).output()?;
     assert!(
         output.status.success(),
         "{}",
@@ -20,11 +22,9 @@ fn owned_veth_delivers_vrrp_advertisement_without_a_client_send() -> Result<(), 
 }
 
 #[test]
-fn owned_veth_rejects_a_command_that_never_became_ready() -> Result<(), Box<dyn Error>> {
-    let fixture =
-        Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/first_hop/vrrp/fixtures/veth.py");
+fn receive_only_veth_rejects_a_command_that_never_becomes_ready() -> Result<(), Box<dyn Error>> {
     let output = Command::new("python3")
-        .arg(fixture)
+        .arg(fixture())
         .args(["--", "python3", "-c", "pass"])
         .output()?;
     assert!(!output.status.success());
@@ -33,8 +33,7 @@ fn owned_veth_rejects_a_command_that_never_became_ready() -> Result<(), Box<dyn 
 }
 
 #[test]
-fn owned_veth_exercises_a_ready_receive_only_command() -> Result<(), Box<dyn Error>> {
-    // The harness verifies namespace ownership before starting the test client
+fn receive_only_veth_exercises_a_ready_receive_only_command() -> Result<(), Box<dyn Error>> {
     let client = r"
 import os
 import socket
@@ -52,10 +51,8 @@ with socket.socket(socket.AF_PACKET, socket.SOCK_RAW, socket.htons(3)) as link:
     else:
         raise RuntimeError('valid advertisement was not received')
 ";
-    let fixture =
-        Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/first_hop/vrrp/fixtures/veth.py");
     let output = Command::new("python3")
-        .arg(fixture)
+        .arg(fixture())
         .args(["--", "python3", "-c", client])
         .output()?;
     assert!(
@@ -71,9 +68,8 @@ with socket.socket(socket.AF_PACKET, socket.SOCK_RAW, socket.htons(3)) as link:
 }
 
 #[test]
-fn owned_veth_detects_a_command_transmitting_from_the_selected_interface()
+fn receive_only_veth_detects_a_command_transmitting_from_the_selected_interface()
 -> Result<(), Box<dyn Error>> {
-    // The attempted send is confined to the validated private veth
     let client = r"
 import os
 import socket
@@ -88,10 +84,8 @@ with socket.socket(socket.AF_PACKET, socket.SOCK_RAW, socket.htons(3)) as link:
     link.send(frame)
     time.sleep(0.5)
 ";
-    let fixture =
-        Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/first_hop/vrrp/fixtures/veth.py");
     let output = Command::new("python3")
-        .arg(fixture)
+        .arg(fixture())
         .args(["--", "python3", "-c", client])
         .output()?;
     assert!(!output.status.success());
@@ -100,7 +94,8 @@ with socket.socket(socket.AF_PACKET, socket.SOCK_RAW, socket.htons(3)) as link:
 }
 
 #[test]
-fn owned_veth_does_not_echo_untrusted_client_output_on_failure() -> Result<(), Box<dyn Error>> {
+fn receive_only_veth_does_not_echo_untrusted_client_output_on_failure() -> Result<(), Box<dyn Error>>
+{
     let client = r"
 import os
 import socket
@@ -121,10 +116,8 @@ with socket.socket(socket.AF_PACKET, socket.SOCK_RAW, socket.htons(3)) as link:
 sys.stderr.write('UNTRUSTED-CLIENT-CONTENT')
 sys.exit(1)
 ";
-    let fixture =
-        Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/first_hop/vrrp/fixtures/veth.py");
     let output = Command::new("python3")
-        .arg(fixture)
+        .arg(fixture())
         .args(["--", "python3", "-c", client])
         .output()?;
     assert!(!output.status.success());
