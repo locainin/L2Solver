@@ -45,6 +45,121 @@ impl Peer {
     }
 }
 
+pub struct ReceivedMessage {
+    pub record: Vec<u8>,
+    pub credentials: UnixCredentials,
+}
+
+pub fn seqpacket_pair() -> io::Result<(OwnedFd, OwnedFd)> {
+    let (parent, child) = socketpair(
+        AddressFamily::Unix,
+        SockType::SeqPacket,
+        None,
+        SockFlag::SOCK_CLOEXEC | SockFlag::SOCK_NONBLOCK,
+    )
+    .map_err(errno)?;
+    setsockopt(&parent, PassCred, &true).map_err(errno)?;
+    setsockopt(&child, PassCred, &true).map_err(errno)?;
+    Ok((parent, child))
+}
+
+pub fn wait_fd<Fd: AsFd>(fd: &Fd, event: PollFlags, deadline: Instant) -> io::Result<()> {
+    let now = Instant::now();
+    if now >= deadline {
+        return Err(io::Error::new(
+            io::ErrorKind::TimedOut,
+            "active helper deadline elapsed",
+        ));
+    }
+    let millis = u16::try_from(
+        deadline
+            .saturating_duration_since(now)
+            .min(CONTROL_SLICE)
+            .as_millis()
+            .max(1),
+    )
+    .unwrap_or(20);
+    let mut descriptors = [PollFd::new(fd.as_fd(), event)];
+    match poll(&mut descriptors, millis) {
+        Ok(_) | Err(Errno::EINTR) => Ok(()),
+        Err(error) => Err(errno(error)),
+    }
+}
+
+pub fn send_record<Fd: AsFd>(fd: &Fd, record: &[u8], deadline: Instant) -> io::Result<()> {
+    if record.is_empty() || record.len() > wire::MAX_RECORD {
+        return Err(wire::invalid_record());
+    }
+    loop {
+        match retry_interrupted(deadline, || {
+            send(
+                fd.as_fd().as_raw_fd(),
+                record,
+                MsgFlags::MSG_DONTWAIT | MsgFlags::MSG_NOSIGNAL,
+            )
+        }) {
+            Ok(length) if length == record.len() => return Ok(()),
+            Ok(_) => {
+                return Err(io::Error::new(
+                    io::ErrorKind::WriteZero,
+                    "partial helper record",
+                ));
+            }
+            Err(error) if error.kind() == io::ErrorKind::WouldBlock => {
+                wait_fd(fd, PollFlags::POLLOUT, deadline)?;
+            }
+            Err(error) => return Err(error),
+        }
+    }
+}
+
+pub fn try_receive_checked<Fd: AsFd>(
+    fd: &Fd,
+    deadline: Instant,
+    expected_peer: Option<Peer>,
+) -> io::Result<Option<ReceivedMessage>> {
+    // Avoid allocating receive buffers when the deadline already passed
+    crate::deadline::ensure_before(deadline)?;
+    let mut bytes = crate::buffer::zeroed(wire::MAX_RECORD)?;
+    let mut iov = [IoSliceMut::new(&mut bytes)];
+    // Linux emits credentials first and closes descriptors that do not fit
+    let space = nix::sys::socket::cmsg_space::<nix::libc::ucred>();
+    let mut ancillary = crate::buffer::zeroed(space)?;
+    let retry_deadline = deadline.min(Instant::now() + CONTROL_SLICE);
+    let received = retry_interrupted(retry_deadline, || {
+        recvmsg::<()>(
+            fd.as_fd().as_raw_fd(),
+            &mut iov,
+            Some(&mut ancillary),
+            MsgFlags::MSG_DONTWAIT | MsgFlags::MSG_TRUNC | MsgFlags::MSG_CMSG_CLOEXEC,
+        )
+        .map(|message| check_message(&message, expected_peer))
+    });
+    let (count, credentials) = match received {
+        Ok(result) => result?,
+        Err(error) if error.kind() == io::ErrorKind::WouldBlock => return Ok(None),
+        // A retry slice may end before the operation's actual deadline
+        Err(error) if error.kind() == io::ErrorKind::TimedOut && Instant::now() < deadline => {
+            return Ok(None);
+        }
+        Err(error) => return Err(error),
+    };
+    bytes.truncate(count);
+    Ok(Some(ReceivedMessage {
+        record: bytes,
+        credentials,
+    }))
+}
+
+pub fn receive_message<Fd: AsFd>(fd: &Fd, deadline: Instant) -> io::Result<ReceivedMessage> {
+    loop {
+        if let Some(message) = try_receive_checked(fd, deadline, None)? {
+            return Ok(message);
+        }
+        wait_fd(fd, PollFlags::POLLIN, deadline)?;
+    }
+}
+
 pub struct Channel {
     fd: OwnedFd,
     peer: Peer,
@@ -52,15 +167,7 @@ pub struct Channel {
 
 impl Channel {
     pub fn pair(peer: Peer) -> io::Result<(Self, OwnedFd)> {
-        let (parent, child) = socketpair(
-            AddressFamily::Unix,
-            SockType::SeqPacket,
-            None,
-            SockFlag::SOCK_CLOEXEC | SockFlag::SOCK_NONBLOCK,
-        )
-        .map_err(errno)?;
-        setsockopt(&parent, PassCred, &true).map_err(errno)?;
-        setsockopt(&child, PassCred, &true).map_err(errno)?;
+        let (parent, child) = seqpacket_pair()?;
         Ok((Self { fd: parent, peer }, child))
     }
 
@@ -82,84 +189,15 @@ impl Channel {
     }
 
     pub fn send(&self, record: &[u8], deadline: Instant) -> io::Result<()> {
-        if record.is_empty() || record.len() > wire::MAX_RECORD {
-            return Err(wire::invalid_record());
-        }
-        loop {
-            match retry_interrupted(deadline, || {
-                send(
-                    self.fd.as_raw_fd(),
-                    record,
-                    MsgFlags::MSG_DONTWAIT | MsgFlags::MSG_NOSIGNAL,
-                )
-            }) {
-                Ok(length) if length == record.len() => return Ok(()),
-                Ok(_) => {
-                    return Err(io::Error::new(
-                        io::ErrorKind::WriteZero,
-                        "partial helper record",
-                    ));
-                }
-                Err(error) if error.kind() == io::ErrorKind::WouldBlock => {
-                    self.wait(PollFlags::POLLOUT, deadline)?;
-                }
-                Err(error) => return Err(error),
-            }
-        }
+        send_record(&self.fd, record, deadline)
     }
 
     pub fn try_receive(&self, deadline: Instant) -> io::Result<Option<Vec<u8>>> {
-        // Avoid allocating receive buffers when the deadline already passed
-        crate::deadline::ensure_before(deadline)?;
-        let mut bytes = crate::buffer::zeroed(wire::MAX_RECORD)?;
-        let mut iov = [IoSliceMut::new(&mut bytes)];
-        // Linux emits credentials first and closes descriptors that do not fit
-        let space = nix::sys::socket::cmsg_space::<nix::libc::ucred>();
-        let mut ancillary = crate::buffer::zeroed(space)?;
-        let retry_deadline = deadline.min(Instant::now() + CONTROL_SLICE);
-        let received = retry_interrupted(retry_deadline, || {
-            recvmsg::<()>(
-                self.fd.as_raw_fd(),
-                &mut iov,
-                Some(&mut ancillary),
-                MsgFlags::MSG_DONTWAIT | MsgFlags::MSG_TRUNC | MsgFlags::MSG_CMSG_CLOEXEC,
-            )
-            .map(|message| check_message(&message, self.peer))
-        });
-        let count = match received {
-            Ok(result) => result?,
-            Err(error) if error.kind() == io::ErrorKind::WouldBlock => return Ok(None),
-            // A retry slice may end before the operation's actual deadline
-            Err(error) if error.kind() == io::ErrorKind::TimedOut && Instant::now() < deadline => {
-                return Ok(None);
-            }
-            Err(error) => return Err(error),
-        };
-        bytes.truncate(count);
-        Ok(Some(bytes))
+        Ok(try_receive_checked(&self.fd, deadline, Some(self.peer))?.map(|message| message.record))
     }
 
     pub fn wait(&self, event: PollFlags, deadline: Instant) -> io::Result<()> {
-        let now = Instant::now();
-        if now >= deadline {
-            return Err(io::Error::new(
-                io::ErrorKind::TimedOut,
-                "active helper deadline elapsed",
-            ));
-        }
-        let millis = u16::try_from(
-            deadline
-                .saturating_duration_since(now)
-                .min(CONTROL_SLICE)
-                .as_millis()
-                .max(1),
-        )
-        .unwrap_or(20);
-        let mut descriptors = [PollFd::new(self.fd.as_fd(), event)];
-        match poll(&mut descriptors, millis) {
-            Ok(_) | Err(Errno::EINTR) => Ok(()),
-            Err(error) => Err(errno(error)),
-        }
+        wait_fd(&self.fd, event, deadline)
     }
 
     pub fn receive(&self, deadline: Instant) -> io::Result<Vec<u8>> {
@@ -172,10 +210,13 @@ impl Channel {
     }
 }
 
-fn check_message(message: &nix::sys::socket::RecvMsg<'_, '_, ()>, peer: Peer) -> io::Result<usize> {
+fn check_message(
+    message: &nix::sys::socket::RecvMsg<'_, '_, ()>,
+    expected_peer: Option<Peer>,
+) -> io::Result<(usize, UnixCredentials)> {
     let count = message.bytes;
     let truncated = message.flags.contains(MsgFlags::MSG_CTRUNC);
-    let mut verified = false;
+    let mut credentials = None;
     let mut extra = false;
     let mut wrong_peer = false;
     let mut close_error = None;
@@ -183,8 +224,11 @@ fn check_message(message: &nix::sys::socket::RecvMsg<'_, '_, ()>, peer: Peer) ->
         for control in message.cmsgs().map_err(errno)? {
             match control {
                 ControlMessageOwned::ScmCredentials(credential) => {
-                    wrong_peer |= verified || !peer.matches(&credential);
-                    verified = true;
+                    let matches = expected_peer.is_none_or(|peer| peer.matches(&credential));
+                    wrong_peer |= credentials.is_some() || !matches;
+                    if credentials.replace(credential).is_some() {
+                        extra = true;
+                    }
                 }
                 ControlMessageOwned::ScmRights(fds) => {
                     // A helper record never transfers authority via descriptors
@@ -203,7 +247,7 @@ fn check_message(message: &nix::sys::socket::RecvMsg<'_, '_, ()>, peer: Peer) ->
         return Err(error);
     }
     // Linux attaches credentials to an empty seqpacket but not to stream-style EOF
-    if count == 0 && !verified && !extra && !truncated {
+    if count == 0 && credentials.is_none() && !extra && !truncated {
         return Err(io::Error::new(
             io::ErrorKind::BrokenPipe,
             "active helper closed its channel",
@@ -215,13 +259,19 @@ fn check_message(message: &nix::sys::socket::RecvMsg<'_, '_, ()>, peer: Peer) ->
             "unexpected helper peer credentials",
         ));
     }
-    if count == 0 || truncated || !verified || extra || count > wire::MAX_RECORD {
+    if count == 0 || truncated || extra || count > wire::MAX_RECORD {
         return Err(io::Error::new(
             io::ErrorKind::InvalidData,
             "invalid helper record or ancillary data",
         ));
     }
-    Ok(count)
+    let Some(credentials) = credentials else {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "invalid helper record or ancillary data",
+        ));
+    };
+    Ok((count, credentials))
 }
 
 fn retry_interrupted<T>(

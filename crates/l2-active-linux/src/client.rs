@@ -84,11 +84,11 @@ impl HelperLink {
         requested_deadline: Instant,
         cancelled: &AtomicBool,
     ) -> io::Result<Self> {
-        Self::open_intent(
+        Self::open_operation(
             executable,
             selector,
             expected,
-            Intent::arp(probe)?,
+            Intent::arp(probe),
             requested_deadline,
             cancelled,
         )
@@ -108,11 +108,11 @@ impl HelperLink {
         requested_deadline: Instant,
         cancelled: &AtomicBool,
     ) -> io::Result<Self> {
-        Self::open_intent(
+        Self::open_operation(
             executable,
             selector,
             expected,
-            Intent::dhcp(probe)?,
+            Intent::dhcp(probe),
             requested_deadline,
             cancelled,
         )
@@ -132,11 +132,11 @@ impl HelperLink {
         requested_deadline: Instant,
         cancelled: &AtomicBool,
     ) -> io::Result<Self> {
-        Self::open_intent(
+        Self::open_operation(
             executable,
             selector,
             expected.interface(),
-            Intent::ndp(probe)?,
+            Intent::ndp(probe),
             requested_deadline,
             cancelled,
         )
@@ -159,17 +159,19 @@ impl HelperLink {
         requested_deadline: Instant,
         cancelled: &AtomicBool,
     ) -> io::Result<Self> {
-        if !dedicated_interface_ack {
-            return Err(io::Error::new(
+        let intent = if dedicated_interface_ack {
+            Intent::dot1x(probe)
+        } else {
+            Err(io::Error::new(
                 io::ErrorKind::PermissionDenied,
                 "802.1X requires explicit dedicated-interface acknowledgement",
-            ));
-        }
-        Self::open_intent(
+            ))
+        };
+        Self::open_operation(
             executable,
             selector,
             expected,
-            Intent::dot1x(probe)?,
+            intent,
             requested_deadline,
             cancelled,
         )
@@ -189,14 +191,13 @@ impl HelperLink {
         requested_deadline: Instant,
         cancelled: &AtomicBool,
     ) -> io::Result<Self> {
-        Self::open_listen(
+        Self::open_operation(
             executable,
             selector,
             expected,
-            limits,
+            listen_intent(expected, limits, ListenKind::Discovery),
             requested_deadline,
             cancelled,
-            ListenKind::Discovery,
         )
     }
 
@@ -214,14 +215,13 @@ impl HelperLink {
         requested_deadline: Instant,
         cancelled: &AtomicBool,
     ) -> io::Result<Self> {
-        Self::open_listen(
+        Self::open_operation(
             executable,
             selector,
             expected,
-            limits,
+            listen_intent(expected, limits, ListenKind::Stp),
             requested_deadline,
             cancelled,
-            ListenKind::Stp,
         )
     }
 
@@ -239,16 +239,20 @@ impl HelperLink {
         requested_deadline: Instant,
         cancelled: &AtomicBool,
     ) -> io::Result<Self> {
-        Self::open_listen(
-            executable,
-            selector,
+        let intent = listen_intent(
             expected,
             monitor.limits(),
-            requested_deadline,
-            cancelled,
             ListenKind::Vrrp {
                 vrid: monitor.vrid(),
             },
+        );
+        Self::open_operation(
+            executable,
+            selector,
+            expected,
+            intent,
+            requested_deadline,
+            cancelled,
         )
     }
 
@@ -266,16 +270,20 @@ impl HelperLink {
         requested_deadline: Instant,
         cancelled: &AtomicBool,
     ) -> io::Result<Self> {
-        Self::open_listen(
-            executable,
-            selector,
+        let intent = listen_intent(
             expected,
             monitor.limits(),
-            requested_deadline,
-            cancelled,
             ListenKind::Hsrp {
                 group: monitor.group(),
             },
+        );
+        Self::open_operation(
+            executable,
+            selector,
+            expected,
+            intent,
+            requested_deadline,
+            cancelled,
         )
     }
 
@@ -293,14 +301,13 @@ impl HelperLink {
         requested_deadline: Instant,
         cancelled: &AtomicBool,
     ) -> io::Result<Self> {
-        Self::open_listen(
+        Self::open_operation(
             executable,
             selector,
             expected,
-            monitor.limits(),
+            listen_intent(expected, monitor.limits(), ListenKind::Dtp),
             requested_deadline,
             cancelled,
-            ListenKind::Dtp,
         )
     }
 
@@ -318,14 +325,13 @@ impl HelperLink {
         requested_deadline: Instant,
         cancelled: &AtomicBool,
     ) -> io::Result<Self> {
-        Self::open_listen(
+        Self::open_operation(
             executable,
             selector,
             expected,
-            monitor.limits(),
+            listen_intent(expected, monitor.limits(), ListenKind::Vtp),
             requested_deadline,
             cancelled,
-            ListenKind::Vtp,
         )
     }
 
@@ -343,17 +349,23 @@ impl HelperLink {
         requested_deadline: Instant,
         cancelled: &AtomicBool,
     ) -> io::Result<Self> {
-        if monitor.destination().bytes() != expected.mac() {
-            return Err(io::Error::new(
+        let intent = if monitor.destination().bytes() == expected.mac() {
+            Ok(Intent::listen(
+                monitor.destination(),
+                monitor.limits(),
+                ListenKind::Mpls,
+            ))
+        } else {
+            Err(io::Error::new(
                 io::ErrorKind::InvalidInput,
                 "MPLS destination does not match the selected interface",
-            ));
-        }
-        Self::open_intent(
+            ))
+        };
+        Self::open_operation(
             executable,
             selector,
             expected,
-            Intent::listen(monitor.destination(), monitor.limits(), ListenKind::Mpls),
+            intent,
             requested_deadline,
             cancelled,
         )
@@ -374,46 +386,25 @@ impl HelperLink {
         requested_deadline: Instant,
         cancelled: &AtomicBool,
     ) -> io::Result<Self> {
-        Self::open_listen(
+        Self::open_operation(
             executable,
             selector,
             expected,
-            monitor.limits(),
-            requested_deadline,
-            cancelled,
-            ListenKind::Isl,
-        )
-    }
-
-    fn open_listen(
-        executable: &Path,
-        selector: &InterfaceSelector,
-        expected: &InterfaceInfo,
-        limits: Limits,
-        requested_deadline: Instant,
-        cancelled: &AtomicBool,
-        kind: ListenKind,
-    ) -> io::Result<Self> {
-        let mac = MacAddress::new(expected.mac())
-            .map_err(|error| io::Error::new(io::ErrorKind::InvalidInput, error))?;
-        Self::open_intent(
-            executable,
-            selector,
-            expected,
-            Intent::listen(mac, limits, kind),
+            listen_intent(expected, monitor.limits(), ListenKind::Isl),
             requested_deadline,
             cancelled,
         )
     }
 
-    fn open_intent(
+    fn open_operation(
         executable: &Path,
         selector: &InterfaceSelector,
         expected: &InterfaceInfo,
-        intent: Intent,
+        intent: io::Result<Intent>,
         requested_deadline: Instant,
         cancelled: &AtomicBool,
     ) -> io::Result<Self> {
+        let intent = intent?;
         if cancelled.load(Ordering::Acquire) {
             return Err(io::Error::new(
                 io::ErrorKind::Interrupted,
@@ -580,6 +571,12 @@ impl HelperLink {
             }
         }
     }
+}
+
+fn listen_intent(expected: &InterfaceInfo, limits: Limits, kind: ListenKind) -> io::Result<Intent> {
+    let mac = MacAddress::new(expected.mac())
+        .map_err(|error| io::Error::new(io::ErrorKind::InvalidInput, error))?;
+    Ok(Intent::listen(mac, limits, kind))
 }
 
 fn helper_command(executable: &Path) -> Command {

@@ -12,6 +12,10 @@ mod arp_lab;
 #[path = "../tests/support/child_mode.rs"]
 mod child_mode;
 
+#[cfg(all(test, target_os = "linux"))]
+#[path = "../tests/support/exact_child.rs"]
+mod exact_child;
+
 /// Hardware and driver capabilities for one selected Ethernet interface
 pub mod ethernet_capabilities;
 

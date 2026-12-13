@@ -95,15 +95,7 @@ fn vlan_pin_retains_parent_and_rejects_stale_or_stacked_scope() -> Result<(), Bo
 }
 
 fn owned_vlan_pin_child_checks_scope_and_parent() -> Result<(), Box<dyn Error>> {
-    use std::os::unix::fs::MetadataExt;
-
-    let parent_device: u64 = std::env::var("L2_TEST_PARENT_NET_DEVICE")?.parse()?;
-    let parent_inode: u64 = std::env::var("L2_TEST_PARENT_NET_INODE")?.parse()?;
-    let namespace = std::fs::metadata("/proc/thread-self/ns/net")?;
-    assert_ne!(
-        (namespace.dev(), namespace.ino()),
-        (parent_device, parent_inode)
-    );
+    child_mode::assert_owned()?;
     let case = std::env::var("L2_TEST_VLAN_PIN_CASE")?;
     let selector = InterfaceSelector::new(&std::env::var("L2_TEST_VLAN_INTERFACE")?)?;
     let selected = PinnedInterface::open(&selector)?;
