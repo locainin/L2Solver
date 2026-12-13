@@ -201,8 +201,8 @@ impl Executor<'_> {
             let candidate_id = match &result {
                 EnqueueOutcome::Queued(id)
                 | EnqueueOutcome::Merged(id)
-                | EnqueueOutcome::MergedNeedsContext(id) => Some(*id),
-                EnqueueOutcome::CycleSkipped { candidate_id } => Some(*candidate_id),
+                | EnqueueOutcome::MergedNeedsContext(id)
+                | EnqueueOutcome::CycleSkipped { candidate_id: id } => Some(*id),
                 EnqueueOutcome::ResourceExhausted { .. } => None,
             };
             self.record_enqueue(result, &task, &node_ids)?;
@@ -270,16 +270,10 @@ impl Executor<'_> {
         let mut node_ids = Vec::new();
         parent_child_pairs
             .try_reserve_exact(cohort.inputs.len())
-            .map_err(|source| RecoveryExecutionError::Operational {
-                stage: RecoveryStage::FramingDiscovery,
-                source: Box::new(source),
-            })?;
+            .map_err(framing_operational)?;
         node_ids
             .try_reserve_exact(cohort.inputs.len())
-            .map_err(|source| RecoveryExecutionError::Operational {
-                stage: RecoveryStage::FramingDiscovery,
-                source: Box::new(source),
-            })?;
+            .map_err(framing_operational)?;
         parent_child_pairs.extend(
             cohort
                 .parents
@@ -404,12 +398,7 @@ impl Executor<'_> {
             "input_run_count": context.inputs.len(),
             "report_bytes": report_bytes.len(),
         });
-        let requested_details_bytes = serde_json::to_vec(&details)
-            .map_err(|source| RecoveryExecutionError::Operational {
-                stage: RecoveryStage::FramingDiscovery,
-                source: Box::new(source),
-            })?
-            .len();
+        let requested_details_bytes = serialize_report(&details)?.len();
         let report_node = match self.receipt_node_bytes_and_finish(
             candidate_id,
             REPORT_KIND,
@@ -422,53 +411,24 @@ impl Executor<'_> {
                 let Some((resource, limit, used)) = case_evidence_quota(self.case, &error) else {
                     return Err(RecoveryExecutionError::Evidence(error));
                 };
-                let requested = framing_report_quota_request(
-                    resource,
-                    origins.len(),
-                    report_bytes.len(),
-                    requested_details_bytes,
-                );
-                self.finish_framing_report_quota(
+                let requested = match resource {
+                    RecoveryResource::EvidenceEdges => origins.len(),
+                    RecoveryResource::EvidenceBlobBytes => report_bytes.len(),
+                    RecoveryResource::EvidenceTotalDetailsBytes => requested_details_bytes,
+                    _ => 1,
+                };
+                self.finish_resource_exhausted(
                     candidate_id,
+                    RecoveryTask::FramingDiscovery,
                     origins,
                     resource,
-                    limit,
-                    used,
-                    requested,
+                    (limit, used, requested),
                 )?;
                 return Ok(None);
             }
             Err(error) => return Err(error),
         };
         Ok(Some(report_node))
-    }
-
-    fn finish_framing_report_quota(
-        &mut self,
-        candidate_id: RecoveryCandidateId,
-        origins: &[u64],
-        resource: RecoveryResource,
-        limit: usize,
-        used: usize,
-        requested: usize,
-    ) -> Result<(), RecoveryExecutionError> {
-        self.omissions.push(RecoveryOmission::ResourceExhausted {
-            task: RecoveryTask::FramingDiscovery,
-            input_node_ids: origins.to_vec(),
-            resource,
-            limit,
-            used,
-            requested,
-        });
-        self.finish(
-            candidate_id,
-            RecoveryResult::ResourceExhausted {
-                resource,
-                limit,
-                used,
-                requested,
-            },
-        )
     }
 
     fn record_framing_report_omissions(
@@ -550,17 +510,12 @@ fn register_framing_funnel(
     )
 }
 
-const fn framing_report_quota_request(
-    resource: RecoveryResource,
-    origin_count: usize,
-    report_bytes: usize,
-    details_bytes: usize,
-) -> usize {
-    match resource {
-        RecoveryResource::EvidenceEdges => origin_count,
-        RecoveryResource::EvidenceBlobBytes => report_bytes,
-        RecoveryResource::EvidenceTotalDetailsBytes => details_bytes,
-        _ => 1,
+fn framing_operational(
+    source: impl std::error::Error + Send + Sync + 'static,
+) -> RecoveryExecutionError {
+    RecoveryExecutionError::Operational {
+        stage: RecoveryStage::FramingDiscovery,
+        source: Box::new(source),
     }
 }
 
@@ -632,10 +587,7 @@ fn run_bootstrap(
     match bootstrap_framing_with_execution_plan(&runs, limits) {
         Ok(execution) => Ok(Some(execution)),
         Err(ProtocolError::NoFramingCandidates) => Ok(None),
-        Err(source) => Err(RecoveryExecutionError::Operational {
-            stage: RecoveryStage::FramingDiscovery,
-            source: Box::new(source),
-        }),
+        Err(source) => Err(framing_operational(source)),
     }
 }
 
@@ -682,12 +634,7 @@ fn build_framing_report(
         "protocol_limits": limits,
         "input_runs": input_runs,
         "unknown_wire_relational_scope": {
-            "native_http_coverage_receipts": context.native_http_coverage_receipts.iter().map(|receipt| json!({
-                "input_run_node_id":receipt.input_run_node_id,
-                "application_checks_node_id":receipt.application_checks_node_id,
-                "message_candidate_node_ids":receipt.message_candidate_node_ids,
-                "fully_covers_observed_run":receipt.fully_covers_observed_run,
-            })).collect::<Vec<_>>(),
+            "native_http_coverage_receipts": context.native_http_coverage_receipts,
             "scope_reason": "Complete native HTTP message ranges exclude only the covered source bytes from unknown-wire relational discovery; an entire raw run is excluded only when those ranges cover every observed byte",
             "frame_range_rule": "A source-framed range is excluded only when complete native HTTP message ranges cover the full frame range",
             "end_observed_required": false,
@@ -835,10 +782,7 @@ fn minimal_report(
 }
 
 fn serialize_report(value: &Value) -> Result<Vec<u8>, RecoveryExecutionError> {
-    serde_json::to_vec(value).map_err(|source| RecoveryExecutionError::Operational {
-        stage: RecoveryStage::FramingDiscovery,
-        source: Box::new(source),
-    })
+    serde_json::to_vec(value).map_err(framing_operational)
 }
 
 fn value_field(value: &Value, field: &str) -> Value {

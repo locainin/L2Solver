@@ -162,7 +162,7 @@ impl InputSet {
             FileBacking::Spool(spool) => {
                 let mut spool = spool.file.try_clone()?;
                 spool.seek(SeekFrom::Start(u64::try_from(artifact.range.offset)?))?;
-                let mut reader = PrivateReader { inner: spool, job };
+                let mut reader = CancellableReader::private(spool, job);
                 copy_verified_range(&mut reader, &mut target, artifact, buffer)?;
             }
         }
@@ -208,18 +208,6 @@ fn copy_verified_range(
         return Err(invalid_input("artifact changed while it was published"));
     }
     Ok(())
-}
-
-struct PrivateReader<'a> {
-    inner: File,
-    job: &'a Job,
-}
-
-impl Read for PrivateReader<'_> {
-    fn read(&mut self, buffer: &mut [u8]) -> io::Result<usize> {
-        self.job.check_cancelled().map_err(io::Error::other)?;
-        self.inner.read(buffer)
-    }
 }
 
 #[derive(Clone, Copy)]
@@ -899,11 +887,24 @@ fn source_zip_candidates(
 pub(super) struct CancellableReader<'a, R> {
     inner: R,
     job: &'a Job,
+    charge_source_reads: bool,
 }
 
 impl<'a, R> CancellableReader<'a, R> {
     pub(super) const fn new(inner: R, job: &'a Job) -> Self {
-        Self { inner, job }
+        Self {
+            inner,
+            job,
+            charge_source_reads: true,
+        }
+    }
+
+    const fn private(inner: R, job: &'a Job) -> Self {
+        Self {
+            inner,
+            job,
+            charge_source_reads: false,
+        }
     }
 
     fn into_inner(self) -> R {
@@ -915,6 +916,9 @@ impl<R: Read> Read for CancellableReader<'_, R> {
     fn read(&mut self, buffer: &mut [u8]) -> io::Result<usize> {
         const MAX_READ_BYTES: usize = 64 * 1024;
         self.job.check_cancelled().map_err(io::Error::other)?;
+        if !self.charge_source_reads {
+            return self.inner.read(buffer);
+        }
         let length = buffer.len().min(MAX_READ_BYTES);
         let part = buffer
             .get_mut(..length)

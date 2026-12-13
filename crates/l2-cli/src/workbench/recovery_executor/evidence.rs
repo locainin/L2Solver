@@ -376,9 +376,32 @@ impl Executor<'_> {
         {
             return Ok(false);
         }
-        match self.coordinator.charge_work(candidate_id, requested)? {
+        let check = self.coordinator.charge_work(candidate_id, requested)?;
+        self.apply_budget_check(check, task, origins, record_phase_task.then_some(requested))
+    }
+
+    pub(super) fn charge_record_case_work(
+        &mut self,
+        requested: usize,
+    ) -> Result<bool, RecoveryExecutionError> {
+        let task = RecoveryTask::RecordDiscovery;
+        if !self.check_record_phase_work(None, &task, &[], requested)? {
+            return Ok(false);
+        }
+        let check = self.coordinator.charge_case_work(requested);
+        self.apply_budget_check(check, &task, &[], Some(requested))
+    }
+
+    fn apply_budget_check(
+        &mut self,
+        check: BudgetCheck,
+        task: &RecoveryTask,
+        origins: &[u64],
+        record_phase_charge: Option<usize>,
+    ) -> Result<bool, RecoveryExecutionError> {
+        match check {
             BudgetCheck::WithinBudget => {
-                if record_phase_task {
+                if let Some(requested) = record_phase_charge {
                     self.record_phase_work_charged = self
                         .record_phase_work_charged
                         .checked_add(requested)
@@ -399,45 +422,6 @@ impl Executor<'_> {
                 self.omissions.push(RecoveryOmission::ResourceExhausted {
                     task: task.clone(),
                     input_node_ids: origins.to_vec(),
-                    resource,
-                    limit,
-                    used,
-                    requested,
-                });
-                Ok(false)
-            }
-        }
-    }
-
-    pub(super) fn charge_record_case_work(
-        &mut self,
-        requested: usize,
-    ) -> Result<bool, RecoveryExecutionError> {
-        let task = RecoveryTask::RecordDiscovery;
-        if !self.check_record_phase_work(None, &task, &[], requested)? {
-            return Ok(false);
-        }
-        match self.coordinator.charge_case_work(requested) {
-            BudgetCheck::WithinBudget => {
-                self.record_phase_work_charged = self
-                    .record_phase_work_charged
-                    .checked_add(requested)
-                    .ok_or_else(|| {
-                        RecoveryExecutionError::InvalidPolicy(
-                            "record phase work counter overflowed".to_owned(),
-                        )
-                    })?;
-                Ok(true)
-            }
-            BudgetCheck::Exhausted {
-                resource,
-                limit,
-                used,
-                requested,
-            } => {
-                self.omissions.push(RecoveryOmission::ResourceExhausted {
-                    task,
-                    input_node_ids: Vec::new(),
                     resource,
                     limit,
                     used,
@@ -492,25 +476,8 @@ impl Executor<'_> {
         origins: &[u64],
         requested: usize,
     ) -> Result<bool, RecoveryExecutionError> {
-        match self.coordinator.check_output(candidate_id, requested)? {
-            BudgetCheck::WithinBudget => Ok(true),
-            BudgetCheck::Exhausted {
-                resource,
-                limit,
-                used,
-                requested,
-            } => {
-                self.omissions.push(RecoveryOmission::ResourceExhausted {
-                    task: task.clone(),
-                    input_node_ids: origins.to_vec(),
-                    resource,
-                    limit,
-                    used,
-                    requested,
-                });
-                Ok(false)
-            }
-        }
+        let check = self.coordinator.check_output(candidate_id, requested)?;
+        self.apply_budget_check(check, task, origins, None)
     }
 
     pub(super) fn finish(

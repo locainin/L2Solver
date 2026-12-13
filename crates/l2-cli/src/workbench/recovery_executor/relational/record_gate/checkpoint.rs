@@ -295,20 +295,20 @@ impl<'a> Observed<&'a AcceptedRecordSchema, &'a structural::StructuralWitness> {
             return Err("uncompiled schema state cannot be checkpointed");
         }
         if observed.survives
-            && observed.exact_artifact_matches == 0
+            && observed.counts.exact_artifact_matches == 0
             && observed.structural_witness.is_none()
         {
             return Err("structural schema evidence cannot be checkpointed without its witness");
         }
         Ok(Self {
-            exact_artifact_matches: observed.exact_artifact_matches,
-            parser_omissions: observed.parser_omissions,
-            schemas_checked: observed.schemas_checked,
-            underdetermined_schemas: observed.underdetermined_schemas,
-            variable_length_schemas: observed.variable_length_schemas,
-            coherent_sequence_schemas: observed.coherent_sequence_schemas,
-            sequence_conflict_schemas: observed.sequence_conflict_schemas,
-            surviving_schemas: observed.surviving_schemas,
+            exact_artifact_matches: observed.counts.exact_artifact_matches,
+            parser_omissions: observed.counts.parser_omissions,
+            schemas_checked: observed.counts.schemas_checked,
+            underdetermined_schemas: observed.counts.underdetermined_schemas,
+            variable_length_schemas: observed.counts.variable_length_schemas,
+            coherent_sequence_schemas: observed.counts.coherent_sequence_schemas,
+            sequence_conflict_schemas: observed.counts.sequence_conflict_schemas,
+            surviving_schemas: observed.counts.surviving_schemas,
             work_bytes: observed.work_bytes,
             strict_survivors_seen: observed.strict_survivors_seen,
             exact_artifact_survivor_ordinal: observed.exact_artifact_survivor_ordinal,

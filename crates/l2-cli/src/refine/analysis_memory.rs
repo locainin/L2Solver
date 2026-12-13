@@ -71,41 +71,20 @@ impl BudgetedMessage<'_> {
             .checked_add(text.len())
             .ok_or("formatted message length overflows")?;
         if required > self.value.capacity() {
-            let old = self.value.capacity();
-            let wanted = old
+            let wanted = self
+                .value
+                .capacity()
                 .checked_mul(2)
                 .ok_or("formatted message capacity overflows")?
                 .max(64)
                 .max(required);
-            let before = self.memory.bytes();
-            // Both buffers must fit until the replacement is ready
-            charge(self.memory, wanted)?;
-            let mut next = String::new();
-            if let Err(error) = next.try_reserve_exact(wanted) {
-                drop(next);
-                self.memory.try_resize(before)?;
-                return Err(Box::new(error));
-            }
-            let admitted = u64::try_from(next.capacity())
-                .ok()
-                .and_then(|bytes| before.checked_add(bytes));
-            let Some(admitted) = admitted else {
-                drop(next);
-                self.memory.try_resize(before)?;
-                return Err("formatted message memory overflows".into());
-            };
-            if let Err(error) = self.memory.try_resize(admitted) {
-                drop(next);
-                self.memory.try_resize(before)?;
-                return Err(Box::new(error));
-            }
-            next.push_str(&self.value);
-            let previous = std::mem::replace(&mut self.value, next);
-            drop(previous);
-            let remaining = admitted
-                .checked_sub(u64::try_from(old)?)
-                .ok_or("formatted message charge is inconsistent")?;
-            self.memory.try_resize(remaining)?;
+            crate::retained_memory::grow_string(
+                &mut self.value,
+                self.memory,
+                wanted,
+                "formatted message memory overflows",
+                "formatted message charge is inconsistent",
+            )?;
         }
         self.value.push_str(text);
         Ok(())
@@ -126,8 +105,7 @@ pub(super) fn charge_existing_omissions(
     omissions: &Vec<AnalysisOmission>,
     memory: &mut MemoryLease,
 ) -> Result<(), Box<dyn Error>> {
-    let bytes = omissions_owned_bytes(omissions)?;
-    charge(memory, bytes)
+    charge(memory, omissions_owned_bytes(omissions)?)
 }
 
 pub(super) fn omissions_owned_bytes(

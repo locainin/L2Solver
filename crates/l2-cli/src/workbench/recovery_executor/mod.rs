@@ -149,6 +149,21 @@ pub fn recover_case_with_job(
     })
 }
 
+const fn is_report_retention_resource(resource: l2_workbench::recovery::RecoveryResource) -> bool {
+    use l2_workbench::recovery::RecoveryResource;
+    matches!(
+        resource,
+        RecoveryResource::OutputBytes
+            | RecoveryResource::EvidenceNodes
+            | RecoveryResource::EvidenceEdges
+            | RecoveryResource::EvidenceBlobs
+            | RecoveryResource::EvidenceBlobBytes
+            | RecoveryResource::EvidenceTotalDetailsBytes
+            | RecoveryResource::EvidenceSourceRanges
+            | RecoveryResource::EvidenceLimitations
+    )
+}
+
 fn discovery_input_coverage_complete(omissions: &[RecoveryOmission]) -> bool {
     omissions.iter().all(|omission| match omission {
         RecoveryOmission::RelationalIncrementalMetadata { .. }
@@ -166,17 +181,7 @@ fn discovery_input_coverage_complete(omissions: &[RecoveryOmission]) -> bool {
             task: RecoveryTask::FramingDiscovery | RecoveryTask::RecordDiscovery,
             resource,
             ..
-        } => matches!(
-            resource,
-            l2_workbench::recovery::RecoveryResource::OutputBytes
-                | l2_workbench::recovery::RecoveryResource::EvidenceNodes
-                | l2_workbench::recovery::RecoveryResource::EvidenceEdges
-                | l2_workbench::recovery::RecoveryResource::EvidenceBlobs
-                | l2_workbench::recovery::RecoveryResource::EvidenceBlobBytes
-                | l2_workbench::recovery::RecoveryResource::EvidenceTotalDetailsBytes
-                | l2_workbench::recovery::RecoveryResource::EvidenceSourceRanges
-                | l2_workbench::recovery::RecoveryResource::EvidenceLimitations
-        ),
+        } => is_report_retention_resource(*resource),
         _ => true,
     })
 }
@@ -214,17 +219,7 @@ fn search_exhaustive_within_plan(omissions: &[RecoveryOmission]) -> bool {
                 | RecoveryTask::RecordDiscovery,
             resource,
             ..
-        } => matches!(
-            resource,
-            l2_workbench::recovery::RecoveryResource::OutputBytes
-                | l2_workbench::recovery::RecoveryResource::EvidenceNodes
-                | l2_workbench::recovery::RecoveryResource::EvidenceEdges
-                | l2_workbench::recovery::RecoveryResource::EvidenceBlobs
-                | l2_workbench::recovery::RecoveryResource::EvidenceBlobBytes
-                | l2_workbench::recovery::RecoveryResource::EvidenceTotalDetailsBytes
-                | l2_workbench::recovery::RecoveryResource::EvidenceSourceRanges
-                | l2_workbench::recovery::RecoveryResource::EvidenceLimitations
-        ),
+        } => is_report_retention_resource(*resource),
         _ => true,
     })
 }
@@ -249,23 +244,15 @@ fn report_details_complete(omissions: &[RecoveryOmission]) -> bool {
         RecoveryOmission::RelationalIncrementalMetadata { .. }
         | RecoveryOmission::XorMessageOmission { .. }
         | RecoveryOmission::FramingDiscoveryReportDetails { .. }
-        | RecoveryOmission::RecordDiscoveryReportDetails { .. }
-        | RecoveryOmission::ResourceExhausted {
+        | RecoveryOmission::RecordDiscoveryReportDetails { .. } => false,
+        RecoveryOmission::ResourceExhausted {
             task:
                 RecoveryTask::TransformDiscovery
                 | RecoveryTask::FramingDiscovery
                 | RecoveryTask::RecordDiscovery,
-            resource:
-                l2_workbench::recovery::RecoveryResource::OutputBytes
-                | l2_workbench::recovery::RecoveryResource::EvidenceNodes
-                | l2_workbench::recovery::RecoveryResource::EvidenceEdges
-                | l2_workbench::recovery::RecoveryResource::EvidenceBlobs
-                | l2_workbench::recovery::RecoveryResource::EvidenceBlobBytes
-                | l2_workbench::recovery::RecoveryResource::EvidenceTotalDetailsBytes
-                | l2_workbench::recovery::RecoveryResource::EvidenceSourceRanges
-                | l2_workbench::recovery::RecoveryResource::EvidenceLimitations,
+            resource,
             ..
-        } => false,
+        } => !is_report_retention_resource(*resource),
         _ => true,
     })
 }
@@ -530,83 +517,67 @@ fn finish_executor(
     })
 }
 
+fn remaining_budget(max: usize, used: usize) -> Result<usize, RecoveryExecutionError> {
+    Ok(max
+        .checked_sub(used)
+        .ok_or(RecoveryError::InvariantFailure)?)
+}
+
 fn resource_summary(
     executor: &Executor<'_>,
 ) -> Result<RecoveryResourceSummary, RecoveryExecutionError> {
+    let res = &executor.policy.resources;
+    let coord = &executor.coordinator;
+    let scan = &executor.case_index.scan_ledger;
+    let parent_links_retained = coord.parent_links_retained();
+    let context_aliases_retained = coord.context_aliases_retained();
+    let pending_origin_links_retained = coord.pending_origin_links_retained();
     Ok(RecoveryResourceSummary {
-        max_input_bytes: executor.policy.resources.max_input_bytes_per_item,
-        max_output_bytes: executor.policy.resources.max_output_bytes,
-        max_work_bytes: executor.policy.resources.max_work_bytes,
-        work_charged_bytes: executor.coordinator.work_bytes_charged(),
-        work_remaining_bytes: executor.coordinator.remaining_work_bytes(),
-        max_case_index_work_units: executor.case_index.scan_ledger.maximum(),
-        case_index_work_units_charged: executor.case_index.scan_ledger.charged(),
-        case_index_work_units_remaining: executor.case_index.scan_ledger.remaining()?,
+        max_input_bytes: res.max_input_bytes_per_item,
+        max_output_bytes: res.max_output_bytes,
+        max_work_bytes: res.max_work_bytes,
+        work_charged_bytes: coord.work_bytes_charged(),
+        work_remaining_bytes: coord.remaining_work_bytes(),
+        max_case_index_work_units: scan.maximum(),
+        case_index_work_units_charged: scan.charged(),
+        case_index_work_units_remaining: scan.remaining()?,
         max_record_phase_work: executor.policy.record_phase_work_limit,
         record_phase_work_charged: executor.record_phase_work_charged,
-        record_phase_work_remaining: executor
-            .policy
-            .record_phase_work_limit
-            .checked_sub(executor.record_phase_work_charged)
-            .ok_or(RecoveryError::InvariantFailure)?,
-        max_candidate_task_identity_bytes: executor
-            .policy
-            .resources
-            .max_candidate_task_identity_bytes,
-        candidate_task_identity_bytes_charged: executor
-            .coordinator
-            .candidate_task_identity_bytes_charged(),
-        candidate_task_identity_bytes_remaining: executor
-            .coordinator
-            .remaining_candidate_task_identity_bytes(),
-        max_transform_proposal_identity_bytes: executor
-            .policy
-            .resources
-            .max_transform_proposal_identity_bytes,
-        transform_proposal_identity_bytes_charged: executor
-            .coordinator
+        record_phase_work_remaining: remaining_budget(
+            executor.policy.record_phase_work_limit,
+            executor.record_phase_work_charged,
+        )?,
+        max_candidate_task_identity_bytes: res.max_candidate_task_identity_bytes,
+        candidate_task_identity_bytes_charged: coord.candidate_task_identity_bytes_charged(),
+        candidate_task_identity_bytes_remaining: coord.remaining_candidate_task_identity_bytes(),
+        max_transform_proposal_identity_bytes: res.max_transform_proposal_identity_bytes,
+        transform_proposal_identity_bytes_charged: coord
             .transform_proposal_identity_bytes_charged(),
-        transform_proposal_identity_bytes_remaining: executor
-            .coordinator
+        transform_proposal_identity_bytes_remaining: coord
             .remaining_transform_proposal_identity_bytes(),
-        max_transform_proposal_associations: executor
-            .policy
-            .resources
-            .max_transform_proposal_associations,
-        transform_proposal_associations_charged: executor
-            .coordinator
-            .transform_proposal_associations_charged(),
-        transform_proposal_associations_remaining: executor
-            .coordinator
+        max_transform_proposal_associations: res.max_transform_proposal_associations,
+        transform_proposal_associations_charged: coord.transform_proposal_associations_charged(),
+        transform_proposal_associations_remaining: coord
             .remaining_transform_proposal_associations(),
-        max_parent_links: executor.policy.resources.max_parent_links,
-        parent_links_retained: executor.coordinator.parent_links_retained(),
-        parent_links_remaining: executor
-            .policy
-            .resources
-            .max_parent_links
-            .checked_sub(executor.coordinator.parent_links_retained())
-            .ok_or(RecoveryError::InvariantFailure)?,
-        max_lineage_work: executor.policy.resources.max_lineage_work,
-        lineage_work_charged: executor.coordinator.lineage_work_charged(),
-        lineage_work_remaining: executor.coordinator.remaining_lineage_work(),
-        max_context_aliases: executor.policy.resources.max_context_aliases,
-        context_aliases_retained: executor.coordinator.context_aliases_retained(),
-        context_aliases_remaining: executor
-            .policy
-            .resources
-            .max_context_aliases
-            .checked_sub(executor.coordinator.context_aliases_retained())
-            .ok_or(RecoveryError::InvariantFailure)?,
-        max_pending_origin_links: executor.policy.resources.max_pending_origin_links,
-        pending_origin_links_retained: executor.coordinator.pending_origin_links_retained(),
-        pending_origin_links_remaining: executor
-            .policy
-            .resources
-            .max_pending_origin_links
-            .checked_sub(executor.coordinator.pending_origin_links_retained())
-            .ok_or(RecoveryError::InvariantFailure)?,
-        max_depth: executor.policy.resources.max_depth,
+        max_parent_links: res.max_parent_links,
+        parent_links_retained,
+        parent_links_remaining: remaining_budget(res.max_parent_links, parent_links_retained)?,
+        max_lineage_work: res.max_lineage_work,
+        lineage_work_charged: coord.lineage_work_charged(),
+        lineage_work_remaining: coord.remaining_lineage_work(),
+        max_context_aliases: res.max_context_aliases,
+        context_aliases_retained,
+        context_aliases_remaining: remaining_budget(
+            res.max_context_aliases,
+            context_aliases_retained,
+        )?,
+        max_pending_origin_links: res.max_pending_origin_links,
+        pending_origin_links_retained,
+        pending_origin_links_remaining: remaining_budget(
+            res.max_pending_origin_links,
+            pending_origin_links_retained,
+        )?,
+        max_depth: res.max_depth,
     })
 }
 
@@ -621,10 +592,7 @@ fn snapshot_candidates(
     executor.candidate_ids.sort_unstable_by_key(|id| id.index());
     candidates
         .try_reserve_exact(executor.candidate_ids.len())
-        .map_err(|error| RecoveryExecutionError::Operational {
-            stage: RecoveryStage::StructuralValidation,
-            source: Box::new(error),
-        })?;
+        .map_err(index_allocation_error)?;
     for candidate_id in &executor.candidate_ids {
         let candidate = executor
             .coordinator
@@ -721,6 +689,16 @@ impl JobProgress {
         Ok(())
     }
 
+    fn increment_count(
+        &self,
+        counter: Counter,
+        count: usize,
+    ) -> Result<(), RecoveryExecutionError> {
+        let count = u64::try_from(count).map_err(|_| RecoveryError::InvariantFailure)?;
+        self.job.increment(counter, count)?;
+        Ok(())
+    }
+
     fn validated_artifact_committed(&self) -> Result<(), RecoveryExecutionError> {
         self.job.increment(Counter::ValidatedArtifacts, 1)?;
         Ok(())
@@ -733,31 +711,21 @@ impl JobProgress {
         if member_count == 0 {
             return Ok(());
         }
-        let member_count =
-            u64::try_from(member_count).map_err(|_| RecoveryError::InvariantFailure)?;
-        self.job.increment(Counter::ExpandedMembers, member_count)?;
-        Ok(())
+        self.increment_count(Counter::ExpandedMembers, member_count)
     }
 
     fn record_input_applications_committed(
         &self,
         input_count: usize,
     ) -> Result<(), RecoveryExecutionError> {
-        let input_count =
-            u64::try_from(input_count).map_err(|_| RecoveryError::InvariantFailure)?;
-        self.job
-            .increment(Counter::RecordInputApplications, input_count)?;
-        Ok(())
+        self.increment_count(Counter::RecordInputApplications, input_count)
     }
 
     fn parsed_records_committed(&self, record_count: usize) -> Result<(), RecoveryExecutionError> {
         if record_count == 0 {
             return Ok(());
         }
-        let record_count =
-            u64::try_from(record_count).map_err(|_| RecoveryError::InvariantFailure)?;
-        self.job.increment(Counter::Records, record_count)?;
-        Ok(())
+        self.increment_count(Counter::Records, record_count)
     }
 }
 
@@ -809,6 +777,33 @@ impl Executor<'_> {
 
     fn refresh_case_index(&mut self) -> Result<(), RecoveryExecutionError> {
         self.case_index.refresh(self.case)
+    }
+
+    fn finish_resource_exhausted(
+        &mut self,
+        candidate_id: RecoveryCandidateId,
+        task: RecoveryTask,
+        origins: &[u64],
+        resource: l2_workbench::recovery::RecoveryResource,
+        (limit, used, requested): (usize, usize, usize),
+    ) -> Result<(), RecoveryExecutionError> {
+        self.omissions.push(RecoveryOmission::ResourceExhausted {
+            task,
+            input_node_ids: origins.to_vec(),
+            resource,
+            limit,
+            used,
+            requested,
+        });
+        self.finish(
+            candidate_id,
+            l2_workbench::recovery::RecoveryResult::ResourceExhausted {
+                resource,
+                limit,
+                used,
+                requested,
+            },
+        )
     }
 }
 
@@ -943,10 +938,7 @@ impl CaseIndex {
         if collect_seeds {
             seeds
                 .try_reserve_exact(case.nodes().len())
-                .map_err(|source| RecoveryExecutionError::Operational {
-                    stage: RecoveryStage::StructuralValidation,
-                    source: Box::new(source),
-                })?;
+                .map_err(index_allocation_error)?;
         }
         let mut work = self.index_new_nodes(case, collect_seeds, &mut seeds, case.nodes().len())?;
         work = work
@@ -1012,12 +1004,7 @@ impl CaseIndex {
                 && let (Some(priority), Some(blob_id)) =
                     (source_priority(&node.kind), node.blob.as_ref())
             {
-                seeds
-                    .try_reserve(1)
-                    .map_err(|source| RecoveryExecutionError::Operational {
-                        stage: RecoveryStage::StructuralValidation,
-                        source: Box::new(source),
-                    })?;
+                seeds.try_reserve(1).map_err(index_allocation_error)?;
                 work = work
                     .checked_add(2)
                     .and_then(|total| total.checked_add(std::mem::size_of::<u64>()))
@@ -1117,18 +1104,12 @@ fn sort_root_seeds(
     let mut order = Vec::new();
     order
         .try_reserve_exact(seeds.len())
-        .map_err(|source| RecoveryExecutionError::Operational {
-            stage: RecoveryStage::StructuralValidation,
-            source: Box::new(source),
-        })?;
+        .map_err(index_allocation_error)?;
     order.extend(0..seeds.len());
     let mut scratch = Vec::new();
-    scratch.try_reserve_exact(seeds.len()).map_err(|source| {
-        RecoveryExecutionError::Operational {
-            stage: RecoveryStage::StructuralValidation,
-            source: Box::new(source),
-        }
-    })?;
+    scratch
+        .try_reserve_exact(seeds.len())
+        .map_err(index_allocation_error)?;
     scratch.resize(seeds.len(), 0_usize);
     let mut work = 0_usize;
     for pass in 0..INDEX_RADIX_PASSES {
@@ -1207,10 +1188,7 @@ fn collect_root_seed_order(
     let mut roots = Vec::new();
     roots
         .try_reserve_exact(seeds.len())
-        .map_err(|source| RecoveryExecutionError::Operational {
-            stage: RecoveryStage::StructuralValidation,
-            source: Box::new(source),
-        })?;
+        .map_err(index_allocation_error)?;
     for index in order {
         let seed = seeds.get(index).ok_or(RecoveryError::InvariantFailure)?;
         roots.push((seed.node_id, seed.kind.clone()));

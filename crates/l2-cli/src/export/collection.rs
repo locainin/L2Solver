@@ -330,27 +330,12 @@ fn collect_flow_case(
             false,
         )?;
     }
-    let case_id = record_case_evidence(
-        &mut collection.evidence,
-        &analysis.result.case,
-        scope,
-        CaseLimitationOrigin::Flow(flow_id),
-        &mut collection.limitations,
-    )?;
-    collect_case_artifacts(
-        &mut collection.artifacts,
+    collect_flow_case_artifacts_and_limitations(
         &analysis.result.case,
         &analysis.flow,
-        case_id.as_deref(),
         scope,
-        collection.memory,
-    )?;
-    for message in analysis.result.case.limitations() {
-        collection
-            .limitations
-            .push_case_limitation(CaseLimitationOrigin::Flow(flow_id), message)?;
-    }
-    Ok(())
+        collection,
+    )
 }
 
 fn collect_flow_page_case(
@@ -383,25 +368,35 @@ fn collect_flow_page_case(
         ),
         false,
     )?;
+    collect_flow_case_artifacts_and_limitations(&page.result.case, &page.flow, scope, collection)
+}
+
+fn collect_flow_case_artifacts_and_limitations(
+    case: &Case,
+    flow: &l2_workbench::store::Flow,
+    scope: &serde_json::Value,
+    collection: &mut CaseCollection,
+) -> Result<(), Box<dyn Error>> {
+    let origin = CaseLimitationOrigin::Flow(flow.id);
     let case_id = record_case_evidence(
         &mut collection.evidence,
-        &page.result.case,
+        case,
         scope,
-        CaseLimitationOrigin::Flow(flow_id),
+        origin,
         &mut collection.limitations,
     )?;
     collect_case_artifacts(
         &mut collection.artifacts,
-        &page.result.case,
-        &page.flow,
+        case,
+        flow,
         case_id.as_deref(),
         scope,
         collection.memory,
     )?;
-    for message in page.result.case.limitations() {
+    for message in case.limitations() {
         collection
             .limitations
-            .push_case_limitation(CaseLimitationOrigin::Flow(flow_id), message)?;
+            .push_case_limitation(origin, message)?;
     }
     Ok(())
 }

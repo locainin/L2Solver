@@ -13,12 +13,12 @@ use super::{
     tshark_objects,
 };
 use crate::workbench;
+use serde_json::Value;
 use std::{
     collections::{BTreeSet, HashMap},
     error::Error,
     fs::File,
-    io,
-    io::Write,
+    io::{self, Write},
     path::Path,
 };
 
@@ -34,24 +34,41 @@ pub(super) struct Summary<'a> {
     pub(super) limitations: &'a mut LimitationSpool,
 }
 
+const fn completion_label(complete: bool) -> &'static str {
+    if complete { "complete" } else { "partial" }
+}
+
+fn write_u64_lines(output: &mut File, lines: &[(&str, u64)]) -> io::Result<()> {
+    for (label, value) in lines {
+        writeln!(output, "{label}: {value}")?;
+    }
+    Ok(())
+}
+
 pub(super) fn write_summary(
     directory: &Path,
     summary: &mut Summary<'_>,
 ) -> Result<(), Box<dyn Error>> {
     let mut output = File::create_new(directory.join("summary.txt"))?;
     writeln!(output, "L2Solver capture export")?;
-    write_summary_status(&mut output, summary)?;
+    write_export_completion(&mut output, summary.completion)?;
+    write_source_identity(&mut output, summary)?;
+    write_flow_status(&mut output, summary)?;
+    write_cohort_status(&mut output, summary)?;
+    write_recovery_status(&mut output, &summary.discovery.recovery)?;
+    write_evidence_status(&mut output, summary.evidence)?;
+    write_artifact_status(&mut output, summary)?;
+    write_tshark_status(&mut output, summary)?;
     write_artifact_contents(&mut output, summary.artifacts)?;
     write_tshark_contents(&mut output, summary)?;
+    let analysis = &summary.coverage.analysis;
     if summary.limitations.count != 0
         || summary.discovery.artifacts.references_omitted != 0
         || summary.evidence.omitted_cases != 0
-        || summary.coverage.analysis.incomplete_flows != 0
-        || summary.coverage.analysis.range_omission_flows != 0
-        || summary.coverage.analysis.reconstruction_omission_flows != 0
-        || summary
-            .coverage
-            .analysis
+        || analysis.incomplete_flows != 0
+        || analysis.range_omission_flows != 0
+        || analysis.reconstruction_omission_flows != 0
+        || analysis
             .supplementary_pages
             .reconstruction_omissions
             .cases_with_omissions
@@ -64,15 +81,6 @@ pub(super) fn write_summary(
     }
     output.sync_all()?;
     Ok(())
-}
-
-fn write_summary_status(output: &mut File, summary: &Summary<'_>) -> io::Result<()> {
-    write_export_completion(output, summary.completion)?;
-    write_source_status(output, summary)?;
-    write_recovery_status(output, &summary.discovery.recovery)?;
-    write_evidence_status(output, summary.evidence)?;
-    write_artifact_status(output, summary)?;
-    write_tshark_status(output, summary)
 }
 
 fn write_evidence_status(output: &mut File, evidence: EvidenceCoverage) -> io::Result<()> {
@@ -91,11 +99,8 @@ fn write_evidence_status(output: &mut File, evidence: EvidenceCoverage) -> io::R
 }
 
 fn write_export_completion(output: &mut File, completion: &ExportCompletion) -> io::Result<()> {
-    let (status, exit_status) = if completion.complete {
-        ("complete", 0)
-    } else {
-        ("partial", 3)
-    };
+    let status = completion_label(completion.complete);
+    let exit_status = if completion.complete { 0 } else { 3 };
     writeln!(
         output,
         "Overall export: {status} (exit status {exit_status})"
@@ -114,42 +119,30 @@ fn write_export_completion(output: &mut File, completion: &ExportCompletion) -> 
     Ok(())
 }
 
-fn write_source_status(output: &mut File, summary: &Summary<'_>) -> io::Result<()> {
-    write_source_identity(output, summary)?;
-    write_flow_status(output, summary)?;
-    write_cohort_status(output, summary)
-}
-
 fn write_source_identity(output: &mut File, summary: &Summary<'_>) -> io::Result<()> {
+    let source = &summary.coverage.source;
     writeln!(
         output,
         "Capture: {}",
         summary_text(&summary.capture.to_string_lossy())
     )?;
     writeln!(output, "Full-source ingest: complete to EOF")?;
-    writeln!(
+    write_u64_lines(
         output,
-        "Source bytes read: {}",
-        summary.coverage.source.bytes
+        &[
+            ("Source bytes read", source.bytes),
+            ("Source packet records", source.packet_records),
+            (
+                "Supported transport records",
+                source.supported_transport_records,
+            ),
+            (
+                "Packets without supported transport",
+                source.packets_without_supported_transport,
+            ),
+        ],
     )?;
-    writeln!(
-        output,
-        "Source packet records: {}",
-        summary.coverage.source.packet_records
-    )?;
-    writeln!(
-        output,
-        "Supported transport records: {}",
-        summary.coverage.source.supported_transport_records
-    )?;
-    writeln!(
-        output,
-        "Packets without supported transport: {}",
-        summary.coverage.source.packets_without_supported_transport
-    )?;
-    if summary.coverage.source.packet_records != 0
-        && summary.coverage.source.supported_transport_records == 0
-    {
+    if source.packet_records != 0 && source.supported_transport_records == 0 {
         writeln!(
             output,
             "Native transport analysis: not performed; no source records had a supported transport envelope"
@@ -159,40 +152,23 @@ fn write_source_identity(output: &mut File, summary: &Summary<'_>) -> io::Result
 }
 
 fn write_flow_status(output: &mut File, summary: &Summary<'_>) -> io::Result<()> {
-    let analysis_complete = flow_analysis_complete(summary.coverage);
-    writeln!(
-        output,
-        "Per-flow analysis: {}",
-        if analysis_complete {
-            "complete"
-        } else {
-            "partial"
-        }
-    )?;
-    writeln!(
-        output,
-        "Per-flow native analysis: {}",
-        if analysis_complete {
-            "complete"
-        } else {
-            "partial"
-        }
-    )?;
+    let label = completion_label(flow_analysis_complete(summary.coverage));
+    let analysis = &summary.coverage.analysis;
+    writeln!(output, "Per-flow analysis: {label}")?;
+    writeln!(output, "Per-flow native analysis: {label}")?;
     writeln!(
         output,
         "Flow Cases visited: {} ({} complete, {} incomplete)",
-        summary.coverage.analysis.flows,
-        summary.coverage.analysis.complete_flows,
-        summary.coverage.analysis.incomplete_flows
+        analysis.flows, analysis.complete_flows, analysis.incomplete_flows
     )?;
     writeln!(
         output,
         "Flow records selected: {}; retained: {}; omitted: {}",
-        summary.coverage.analysis.selected_flow_records,
-        summary.coverage.analysis.retained_flow_records,
-        summary.coverage.analysis.omitted_flow_records
+        analysis.selected_flow_records,
+        analysis.retained_flow_records,
+        analysis.omitted_flow_records
     )?;
-    let pages = summary.coverage.analysis.supplementary_pages;
+    let pages = analysis.supplementary_pages;
     writeln!(
         output,
         "Supplementary flow pages: {} across {} flows; selected records: {}; retained records: {}; omitted records: {}",
@@ -213,34 +189,29 @@ fn write_flow_status(output: &mut File, summary: &Summary<'_>) -> io::Result<()>
     writeln!(
         output,
         "Flow retention limits: {} prefix-truncated; {} frame-limited; {} byte-limited; {} unit-limited",
-        summary.coverage.analysis.selection_truncated_flows,
-        summary.coverage.analysis.frame_limited_flows,
-        summary.coverage.analysis.byte_limited_flows,
-        summary.coverage.analysis.unit_limited_flows
+        analysis.selection_truncated_flows,
+        analysis.frame_limited_flows,
+        analysis.byte_limited_flows,
+        analysis.unit_limited_flows
     )?;
     writeln!(
         output,
         "Sequence range omissions affect {} flows",
-        summary.coverage.analysis.range_omission_flows
+        analysis.range_omission_flows
     )?;
     write_reconstruction_omissions(
         output,
         "Flow",
         flow_reconstruction_coverage(summary.coverage),
         true,
-    )?;
-    Ok(())
+    )
 }
 
 fn write_cohort_status(output: &mut File, summary: &Summary<'_>) -> io::Result<()> {
     writeln!(
         output,
         "Unordered source/scope/IP-pair cohorts: {}",
-        if cohort_analysis_complete(summary.coverage) {
-            "complete"
-        } else {
-            "partial"
-        }
+        completion_label(cohort_analysis_complete(summary.coverage))
     )?;
     if let Some(cohorts) = summary.coverage.cohort_analysis {
         writeln!(
@@ -270,8 +241,7 @@ fn write_cohort_status(output: &mut File, summary: &Summary<'_>) -> io::Result<(
         "Cohort",
         summary.coverage.cohort_reconstruction,
         true,
-    )?;
-    Ok(())
+    )
 }
 
 pub(super) fn write_reconstruction_omissions(
@@ -305,87 +275,65 @@ pub(super) fn write_recovery_status(
     output: &mut File,
     recovery: &RecoveryCoverage,
 ) -> io::Result<()> {
-    write_recovery_evidence_status(output, recovery)?;
-    write_recovery_input_status(output, recovery)?;
-    write_recovery_search_status(output, recovery)?;
-    write_recovery_report_status(output, recovery)?;
-    write_recovery_result_counts(output, recovery)?;
-    write_recovery_resource_status(output, &recovery.resources)
-}
-
-fn write_recovery_evidence_status(
-    output: &mut File,
-    recovery: &RecoveryCoverage,
-) -> io::Result<()> {
-    let (flow_status, cohort_status) = recovery_case_status_pair(
-        recovery,
-        recovery.flow_cases_with_incomplete_case_evidence_collection,
-        recovery.cohort_cases_with_incomplete_case_evidence_collection,
-        ("complete", "incomplete"),
-    )?;
-    writeln!(
+    let status_rows = [
+        (
+            "Default recovery Case evidence collection",
+            recovery.flow_cases_with_incomplete_case_evidence_collection,
+            recovery.cohort_cases_with_incomplete_case_evidence_collection,
+            ("complete", "incomplete"),
+            None,
+        ),
+        (
+            "Default recovery discovery input coverage",
+            recovery.flow_cases_with_incomplete_discovery_input_coverage,
+            recovery.cohort_cases_with_incomplete_discovery_input_coverage,
+            ("complete", "incomplete"),
+            Some(format!(
+                "; {} framing input runs and {} record input frames omitted; {} eligible record frame hypotheses excluded from bounded learning samples and retained for schema application",
+                recovery.omitted_framing_input_runs,
+                recovery.omitted_record_input_frames,
+                recovery.record_learning_frames_not_sampled,
+            )),
+        ),
+        (
+            "Default recovery search exhaustiveness within the declared plan",
+            recovery.flow_cases_with_non_exhaustive_search,
+            recovery.cohort_cases_with_non_exhaustive_search,
+            ("exhaustive", "non-exhaustive"),
+            None,
+        ),
+        (
+            "Default recovery report details",
+            recovery.flow_cases_with_incomplete_report_details,
+            recovery.cohort_cases_with_incomplete_report_details,
+            ("complete", "incomplete"),
+            None,
+        ),
+    ];
+    for (title, flow_incomplete, cohort_incomplete, labels, suffix) in status_rows {
+        let flow_status =
+            recovery_case_status(recovery.flow_cases, flow_incomplete, "flow", labels)?;
+        let cohort_status =
+            recovery_case_status(recovery.cohort_cases, cohort_incomplete, "cohort", labels)?;
+        writeln!(
+            output,
+            "{title}: {flow_status}; {cohort_status}{}",
+            suffix.as_deref().unwrap_or("")
+        )?;
+    }
+    write_u64_lines(
         output,
-        "Default recovery Case evidence collection: {flow_status}; {cohort_status}"
-    )
-}
-
-fn write_recovery_input_status(output: &mut File, recovery: &RecoveryCoverage) -> io::Result<()> {
-    let (flow_status, cohort_status) = recovery_case_status_pair(
-        recovery,
-        recovery.flow_cases_with_incomplete_discovery_input_coverage,
-        recovery.cohort_cases_with_incomplete_discovery_input_coverage,
-        ("complete", "incomplete"),
-    )?;
-    writeln!(
-        output,
-        "Default recovery discovery input coverage: {flow_status}; {cohort_status}; {} framing input runs and {} record input frames omitted; {} eligible record frame hypotheses excluded from bounded learning samples and retained for schema application",
-        recovery.omitted_framing_input_runs,
-        recovery.omitted_record_input_frames,
-        recovery.record_learning_frames_not_sampled,
-    )
-}
-
-fn write_recovery_search_status(output: &mut File, recovery: &RecoveryCoverage) -> io::Result<()> {
-    let (flow_status, cohort_status) = recovery_case_status_pair(
-        recovery,
-        recovery.flow_cases_with_non_exhaustive_search,
-        recovery.cohort_cases_with_non_exhaustive_search,
-        ("exhaustive", "non-exhaustive"),
-    )?;
-    writeln!(
-        output,
-        "Default recovery search exhaustiveness within the declared plan: {flow_status}; {cohort_status}"
-    )
-}
-
-fn write_recovery_report_status(output: &mut File, recovery: &RecoveryCoverage) -> io::Result<()> {
-    let (flow_status, cohort_status) = recovery_case_status_pair(
-        recovery,
-        recovery.flow_cases_with_incomplete_report_details,
-        recovery.cohort_cases_with_incomplete_report_details,
-        ("complete", "incomplete"),
-    )?;
-    writeln!(
-        output,
-        "Default recovery report details: {flow_status}; {cohort_status}"
-    )
-}
-
-fn write_recovery_result_counts(output: &mut File, recovery: &RecoveryCoverage) -> io::Result<()> {
-    writeln!(
-        output,
-        "Recovery candidates evaluated: {}",
-        recovery.candidates
-    )?;
-    writeln!(
-        output,
-        "Complete negative transform searches: {}",
-        recovery.complete_negative_transform_searches
-    )?;
-    writeln!(
-        output,
-        "Structurally validated recovery artifacts: {}",
-        recovery.validated_artifacts
+        &[
+            ("Recovery candidates evaluated", recovery.candidates),
+            (
+                "Complete negative transform searches",
+                recovery.complete_negative_transform_searches,
+            ),
+            (
+                "Structurally validated recovery artifacts",
+                recovery.validated_artifacts,
+            ),
+        ],
     )?;
     writeln!(
         output,
@@ -393,56 +341,25 @@ fn write_recovery_result_counts(output: &mut File, recovery: &RecoveryCoverage) 
         recovery.omissions
     )?;
     writeln!(output, "Recovery cycle skips: {}", recovery.cycle_skips)?;
-    Ok(())
-}
-
-fn recovery_case_status_pair(
-    recovery: &RecoveryCoverage,
-    flow_incomplete: u64,
-    cohort_incomplete: u64,
-    labels: (&str, &str),
-) -> io::Result<(String, String)> {
-    Ok((
-        recovery_case_status(
-            recovery.flow_cases,
-            flow_incomplete,
-            "flow",
-            labels.0,
-            labels.1,
-        )?,
-        recovery_case_status(
-            recovery.cohort_cases,
-            cohort_incomplete,
-            "cohort",
-            labels.0,
-            labels.1,
-        )?,
-    ))
+    write_recovery_resource_status(output, &recovery.resources)
 }
 
 fn recovery_case_status(
     total: u64,
     incomplete: u64,
     case_kind: &str,
-    complete_label: &str,
-    incomplete_label: &str,
+    (complete_label, incomplete_label): (&str, &str),
 ) -> io::Result<String> {
-    let complete = complete_status_count(total, incomplete)?;
-    if total == 0 {
-        return Ok(format!("not applicable (no {case_kind} Cases)"));
-    }
-
-    Ok(format!(
-        "{complete} {complete_label}, {incomplete} {incomplete_label} {case_kind} Cases"
-    ))
-}
-
-fn complete_status_count(total: u64, incomplete: u64) -> io::Result<u64> {
-    total.checked_sub(incomplete).ok_or_else(|| {
+    let complete = total.checked_sub(incomplete).ok_or_else(|| {
         io::Error::new(
             io::ErrorKind::InvalidData,
             "recovery status count exceeds the number of Cases",
         )
+    })?;
+    Ok(if total == 0 {
+        format!("not applicable (no {case_kind} Cases)")
+    } else {
+        format!("{complete} {complete_label}, {incomplete} {incomplete_label} {case_kind} Cases")
     })
 }
 
@@ -455,136 +372,141 @@ fn write_recovery_resource_status(
         "Recovery resource Cases: {}",
         resources.recovery_cases
     )?;
-    write_recovery_resource_budgets(output, resources)?;
+    let budgets = [
+        (
+            "input-byte ceiling per input item",
+            resources.input_bytes_per_item_by_case,
+        ),
+        (
+            "output-byte ceiling per candidate result",
+            resources.output_bytes_per_candidate_by_case,
+        ),
+        ("work-byte ceiling per Case", resources.work_bytes_per_case),
+        (
+            "candidate task-identity byte ceiling per Case",
+            resources.candidate_task_identity_bytes_per_case,
+        ),
+        (
+            "transform-proposal identity byte ceiling per Case",
+            resources.transform_proposal_identity_bytes_per_case,
+        ),
+        (
+            "transform-proposal association ceiling per Case",
+            resources.transform_proposal_associations_per_case,
+        ),
+        (
+            "parent-link ceiling per Case",
+            resources.parent_links_per_case,
+        ),
+        (
+            "lineage-work ceiling per Case",
+            resources.lineage_work_per_case,
+        ),
+        (
+            "record-discovery work ceiling per Case",
+            resources.record_phase_work_per_case,
+        ),
+        (
+            "context-alias ceiling per Case",
+            resources.context_aliases_per_case,
+        ),
+        (
+            "pending-origin-link ceiling per Case",
+            resources.pending_origin_links_per_case,
+        ),
+        (
+            "recursion depth cap per Case",
+            resources.depth_limit_per_case,
+        ),
+    ];
+    for (name, range) in budgets {
+        write_budget_range(output, name, range)?;
+    }
     write_recovery_resource_totals(output, resources)
-}
-
-fn write_recovery_resource_budgets(
-    output: &mut File,
-    resources: &RecoveryResourceCoverage,
-) -> io::Result<()> {
-    write_budget_range(
-        output,
-        "input-byte ceiling per input item",
-        resources.input_bytes_per_item_by_case,
-    )?;
-    write_budget_range(
-        output,
-        "output-byte ceiling per candidate result",
-        resources.output_bytes_per_candidate_by_case,
-    )?;
-    write_budget_range(
-        output,
-        "work-byte ceiling per Case",
-        resources.work_bytes_per_case,
-    )?;
-    write_budget_range(
-        output,
-        "candidate task-identity byte ceiling per Case",
-        resources.candidate_task_identity_bytes_per_case,
-    )?;
-    write_budget_range(
-        output,
-        "transform-proposal identity byte ceiling per Case",
-        resources.transform_proposal_identity_bytes_per_case,
-    )?;
-    write_budget_range(
-        output,
-        "transform-proposal association ceiling per Case",
-        resources.transform_proposal_associations_per_case,
-    )?;
-    write_budget_range(
-        output,
-        "parent-link ceiling per Case",
-        resources.parent_links_per_case,
-    )?;
-    write_budget_range(
-        output,
-        "lineage-work ceiling per Case",
-        resources.lineage_work_per_case,
-    )?;
-    write_budget_range(
-        output,
-        "record-discovery work ceiling per Case",
-        resources.record_phase_work_per_case,
-    )?;
-    write_budget_range(
-        output,
-        "context-alias ceiling per Case",
-        resources.context_aliases_per_case,
-    )?;
-    write_budget_range(
-        output,
-        "pending-origin-link ceiling per Case",
-        resources.pending_origin_links_per_case,
-    )?;
-    write_budget_range(
-        output,
-        "recursion depth cap per Case",
-        resources.depth_limit_per_case,
-    )?;
-    Ok(())
 }
 
 fn write_recovery_resource_totals(
     output: &mut File,
     resources: &RecoveryResourceCoverage,
 ) -> io::Result<()> {
-    writeln!(
-        output,
-        "Recovery work across independent Cases: {} bytes charged, {} bytes remaining",
-        resources.work_bytes_charged_total, resources.work_bytes_remaining_total
-    )?;
-    writeln!(
-        output,
-        "Recovery retained-index work across independent Cases: {} units charged, {} units remaining",
-        resources.case_index_work_units_charged_total,
-        resources.case_index_work_units_remaining_total
-    )?;
-    writeln!(
-        output,
-        "Recovery record-discovery work across independent Cases: {} operations charged, {} operations remaining",
-        resources.record_phase_work_charged_total, resources.record_phase_work_remaining_total
-    )?;
-    writeln!(
-        output,
-        "Recovery candidate task-identity bytes across independent Cases: {} charged, {} remaining",
-        resources.candidate_task_identity_bytes_charged_total,
-        resources.candidate_task_identity_bytes_remaining_total
-    )?;
-    writeln!(
-        output,
-        "Recovery transform-proposal identity bytes across independent Cases: {} charged, {} remaining",
-        resources.transform_proposal_identity_bytes_charged_total,
-        resources.transform_proposal_identity_bytes_remaining_total
-    )?;
-    writeln!(
-        output,
-        "Recovery transform-proposal associations across independent Cases: {} charged, {} remaining",
-        resources.transform_proposal_associations_charged_total,
-        resources.transform_proposal_associations_remaining_total
-    )?;
-    writeln!(
-        output,
-        "Recovery parent links across independent Cases: {} retained, {} remaining",
-        resources.parent_links_retained_total, resources.parent_links_remaining_total
-    )?;
-    writeln!(
-        output,
-        "Recovery lineage work across independent Cases: {} operations charged, {} operations remaining",
-        resources.lineage_work_charged_total, resources.lineage_work_remaining_total
-    )?;
-    writeln!(
-        output,
-        "Recovery context aliases across independent Cases: {} retained, {} remaining",
-        resources.context_aliases_retained_total, resources.context_aliases_remaining_total
-    )?;
-    writeln!(
-        output,
-        "Recovery pending origin links across independent Cases: {} retained, {} remaining",
-        resources.pending_origin_links_retained_total,
-        resources.pending_origin_links_remaining_total
-    )?;
+    let totals = [
+        (
+            "work",
+            resources.work_bytes_charged_total,
+            "bytes charged",
+            resources.work_bytes_remaining_total,
+            "bytes remaining",
+        ),
+        (
+            "retained-index work",
+            resources.case_index_work_units_charged_total,
+            "units charged",
+            resources.case_index_work_units_remaining_total,
+            "units remaining",
+        ),
+        (
+            "record-discovery work",
+            resources.record_phase_work_charged_total,
+            "operations charged",
+            resources.record_phase_work_remaining_total,
+            "operations remaining",
+        ),
+        (
+            "candidate task-identity bytes",
+            resources.candidate_task_identity_bytes_charged_total,
+            "charged",
+            resources.candidate_task_identity_bytes_remaining_total,
+            "remaining",
+        ),
+        (
+            "transform-proposal identity bytes",
+            resources.transform_proposal_identity_bytes_charged_total,
+            "charged",
+            resources.transform_proposal_identity_bytes_remaining_total,
+            "remaining",
+        ),
+        (
+            "transform-proposal associations",
+            resources.transform_proposal_associations_charged_total,
+            "charged",
+            resources.transform_proposal_associations_remaining_total,
+            "remaining",
+        ),
+        (
+            "parent links",
+            resources.parent_links_retained_total,
+            "retained",
+            resources.parent_links_remaining_total,
+            "remaining",
+        ),
+        (
+            "lineage work",
+            resources.lineage_work_charged_total,
+            "operations charged",
+            resources.lineage_work_remaining_total,
+            "operations remaining",
+        ),
+        (
+            "context aliases",
+            resources.context_aliases_retained_total,
+            "retained",
+            resources.context_aliases_remaining_total,
+            "remaining",
+        ),
+        (
+            "pending origin links",
+            resources.pending_origin_links_retained_total,
+            "retained",
+            resources.pending_origin_links_remaining_total,
+            "remaining",
+        ),
+    ];
+    for (name, used, used_label, remaining, remaining_label) in totals {
+        writeln!(
+            output,
+            "Recovery {name} across independent Cases: {used} {used_label}, {remaining} {remaining_label}"
+        )?;
+    }
     Ok(())
 }
 
@@ -604,12 +526,6 @@ fn write_budget_range(output: &mut File, name: &str, range: PerCaseBudgetRange) 
 }
 
 fn write_artifact_status(output: &mut File, summary: &Summary<'_>) -> io::Result<()> {
-    write_artifact_counts(output, summary)?;
-    write_artifact_categories(output, summary)?;
-    write_artifact_scope(output, summary)
-}
-
-fn write_artifact_counts(output: &mut File, summary: &Summary<'_>) -> io::Result<()> {
     let artifacts = summary.discovery.artifacts;
     writeln!(
         output,
@@ -624,121 +540,84 @@ fn write_artifact_counts(output: &mut File, summary: &Summary<'_>) -> io::Result
         artifacts.references_omitted,
         artifacts.same_origin_references_suppressed
     )?;
-    writeln!(
+    write_u64_lines(
         output,
-        "Unique artifact files retained: {}",
-        artifacts.unique_artifacts_retained
+        &[
+            (
+                "Unique artifact files retained",
+                artifacts.unique_artifacts_retained,
+            ),
+            (
+                "Unique artifact bytes retained",
+                artifacts.artifact_bytes_retained,
+            ),
+            (
+                "Provenance bytes retained",
+                artifacts.provenance_bytes_retained,
+            ),
+            ("Candidate bytes omitted", artifacts.candidate_bytes_omitted),
+            (
+                "Duplicate exact-byte references grouped",
+                artifacts.duplicate_byte_references_grouped,
+            ),
+            (
+                "Native complete HTTP bodies",
+                artifacts.native_http_body_references_retained,
+            ),
+            (
+                "FTP transfer candidates",
+                artifacts.native_ftp_candidate_references_retained,
+            ),
+            (
+                "Recovered artifact references retained",
+                artifacts.recovered_artifact_references_retained,
+            ),
+            ("Exported artifacts", artifacts.unique_artifacts_retained),
+        ],
     )?;
-    writeln!(
-        output,
-        "Unique artifact bytes retained: {}",
-        artifacts.artifact_bytes_retained
-    )?;
-    writeln!(
-        output,
-        "Provenance bytes retained: {}",
-        artifacts.provenance_bytes_retained
-    )?;
-    writeln!(
-        output,
-        "Candidate bytes omitted: {}",
-        artifacts.candidate_bytes_omitted
-    )?;
-    writeln!(
-        output,
-        "Duplicate exact-byte references grouped: {}",
-        artifacts.duplicate_byte_references_grouped
-    )
-}
-
-fn write_artifact_categories(output: &mut File, summary: &Summary<'_>) -> io::Result<()> {
-    let artifacts = summary.discovery.artifacts;
-    writeln!(
-        output,
-        "Native complete HTTP bodies: {}",
-        artifacts.native_http_body_references_retained
-    )?;
-    writeln!(
-        output,
-        "FTP transfer candidates: {}",
-        artifacts.native_ftp_candidate_references_retained
-    )?;
-    writeln!(
-        output,
-        "Recovered artifact references retained: {}",
-        artifacts.recovered_artifact_references_retained
-    )?;
-    writeln!(
-        output,
-        "Exported artifacts: {}",
-        summary.discovery.artifacts.unique_artifacts_retained
-    )
-}
-
-fn write_artifact_scope(output: &mut File, summary: &Summary<'_>) -> io::Result<()> {
-    writeln!(
-        output,
-        "Coverage: native objects selected within retained supported-transport flow Cases and bounded unordered source/scope/IP-pair cohorts, plus available TShark object types"
-    )?;
-    writeln!(
-        output,
-        "FTP candidates are labeled as candidates because TCP connection boundaries do not prove file boundaries"
-    )?;
-    writeln!(
-        output,
-        "Cohorts group unordered source/scope/IP pairs; other cross-flow relationships are not tested"
-    )?;
-    writeln!(output, "TShark packet provenance is not reported")?;
-    writeln!(
-        output,
-        "Native origins use direct packet ranges and explicit evidence references; graph edges are not traversed"
-    )?;
+    for line in [
+        "Coverage: native objects selected within retained supported-transport flow Cases and bounded unordered source/scope/IP-pair cohorts, plus available TShark object types",
+        "FTP candidates are labeled as candidates because TCP connection boundaries do not prove file boundaries",
+        "Cohorts group unordered source/scope/IP pairs; other cross-flow relationships are not tested",
+        "TShark packet provenance is not reported",
+        "Native origins use direct packet ranges and explicit evidence references; graph edges are not traversed",
+    ] {
+        writeln!(output, "{line}")?;
+    }
+    let limits = summary.discovery.limits;
     writeln!(
         output,
         "Artifact policy: at most {} files, {} artifact bytes, {} provenance entries, and {} provenance bytes",
-        summary.discovery.limits.artifacts,
-        summary.discovery.limits.artifact_bytes,
-        summary.discovery.limits.provenance_entries,
-        summary.discovery.limits.provenance_bytes
-    )?;
-    Ok(())
+        limits.artifacts, limits.artifact_bytes, limits.provenance_entries, limits.provenance_bytes
+    )
 }
 
 fn write_tshark_status(output: &mut File, summary: &Summary<'_>) -> io::Result<()> {
-    let tshark_complete = tshark_is_complete(summary.tshark, summary.tshark_error);
-    writeln!(
-        output,
-        "TShark completion policy: {}",
-        if summary.completion.tshark_required {
-            "required"
-        } else {
-            "optional enrichment"
-        }
-    )?;
+    let policy = if summary.completion.tshark_required {
+        "required"
+    } else {
+        "optional enrichment"
+    };
+    writeln!(output, "TShark completion policy: {policy}")?;
     writeln!(
         output,
         "TShark export: {}",
-        if tshark_complete {
-            "complete"
-        } else {
-            "partial"
-        }
+        completion_label(tshark_is_complete(summary.tshark, summary.tshark_error))
     )?;
-    writeln!(
+    write_u64_lines(
         output,
-        "TShark objects exported: {}",
-        summary.tshark.objects_exported
-    )?;
-    writeln!(
-        output,
-        "TShark duplicate objects skipped: {}",
-        summary.tshark.duplicates
-    )?;
-    writeln!(output, "TShark objects skipped: {}", summary.tshark.skipped)?;
-    writeln!(
-        output,
-        "TShark unsafe entries skipped: {}",
-        summary.tshark.unsafe_entries_skipped
+        &[
+            ("TShark objects exported", summary.tshark.objects_exported),
+            (
+                "TShark duplicate objects skipped",
+                summary.tshark.duplicates,
+            ),
+            ("TShark objects skipped", summary.tshark.skipped),
+            (
+                "TShark unsafe entries skipped",
+                summary.tshark.unsafe_entries_skipped,
+            ),
+        ],
     )?;
     if let Some(budget) = summary.tshark.export_budget {
         writeln!(
@@ -770,10 +649,11 @@ fn write_tshark_status(output: &mut File, summary: &Summary<'_>) -> io::Result<(
     } else {
         writeln!(output, "TShark temporary-object budget: not run")?;
     }
-    if let Some(error) = summary.tshark_error {
-        writeln!(output, "TShark issue: {}", summary_text(error))?;
-    }
-    for issue in &summary.tshark.issues {
+    for issue in summary
+        .tshark_error
+        .into_iter()
+        .chain(summary.tshark.issues.iter().map(String::as_str))
+    {
         writeln!(output, "TShark issue: {}", summary_text(issue))?;
     }
     Ok(())
@@ -817,7 +697,7 @@ fn write_artifact_contents(
                 .selection
                 .as_ref()
                 .and_then(|selection| selection.get("validated_as"))
-                .and_then(serde_json::Value::as_str);
+                .and_then(Value::as_str);
             if let Some(validation) = validation {
                 writeln!(
                     output,
@@ -851,27 +731,21 @@ fn write_archive_context(
     let Some(selection) = provenance.selection.as_ref() else {
         return Ok(());
     };
-    let Some(archive_path) = selection
-        .get("archive_path")
-        .and_then(serde_json::Value::as_str)
-    else {
+    let Some(archive_path) = selection.get("archive_path").and_then(Value::as_str) else {
         return Ok(());
     };
-
     writeln!(
         output,
         "    Archive member path: {}",
         summary_text(archive_path)
     )?;
-    let Some(parent) = selection
-        .get("archive_parent")
-        .and_then(serde_json::Value::as_object)
-    else {
+    let Some(parent) = selection.get("archive_parent").and_then(Value::as_object) else {
         return Ok(());
     };
-    let parent_id = parent.get("node_id").and_then(serde_json::Value::as_u64);
-    let published_parent = if let (Some(parent_id), Some(case_id)) =
-        (parent_id, provenance.case_id.as_ref())
+    let Some(parent_id) = parent.get("node_id").and_then(Value::as_u64) else {
+        return Ok(());
+    };
+    if let Some(case_id) = provenance.case_id.as_ref()
         && let Some(artifact_name) = artifact_files_by_node.get(&(case_id.clone(), parent_id))
     {
         writeln!(
@@ -879,16 +753,7 @@ fn write_archive_context(
             "    Parent archive artifact: {} (node {parent_id})",
             summary_text(artifact_name.as_str())
         )?;
-        true
-    } else {
-        false
-    };
-    if !published_parent
-        && let (Some(parent_id), Some(kind)) = (
-            parent_id,
-            parent.get("kind").and_then(serde_json::Value::as_str),
-        )
-    {
+    } else if let Some(kind) = parent.get("kind").and_then(Value::as_str) {
         writeln!(
             output,
             "    Parent archive: {} node {parent_id}",
@@ -896,12 +761,7 @@ fn write_archive_context(
         )?;
     }
     // A nested archive has both a published filename and its own path in the outer archive
-    if let (Some(parent_id), Some(member_path)) = (
-        parent_id,
-        parent
-            .get("member_path")
-            .and_then(serde_json::Value::as_str),
-    ) {
+    if let Some(member_path) = parent.get("member_path").and_then(Value::as_str) {
         writeln!(
             output,
             "    Parent archive member: {} (node {parent_id})",
@@ -922,44 +782,38 @@ fn write_artifact_flow_tuples(
     if flows.is_empty() {
         return Ok(());
     }
-
     writeln!(
         output,
         "    Capture-level indexed flow tuples; no MAC/device or application-session attribution:"
     )?;
     for flow in flows {
-        let flow_label = flow
-            .get("id")
-            .and_then(serde_json::Value::as_i64)
-            .map_or_else(
-                || "Flow index not recorded".to_owned(),
-                |id| format!("Flow {id}"),
-            );
-        let protocol = match flow.get("protocol").and_then(serde_json::Value::as_u64) {
+        let flow_label = flow.get("id").and_then(Value::as_i64).map_or_else(
+            || "Flow index not recorded".to_owned(),
+            |id| format!("Flow {id}"),
+        );
+        let protocol = match flow.get("protocol").and_then(Value::as_u64) {
             Some(6) => "TCP".to_owned(),
             Some(17) => "UDP".to_owned(),
             Some(protocol) => format!("IP protocol {protocol}"),
             None => "IP protocol not recorded".to_owned(),
         };
-        let endpoint_a = flow
-            .get("endpoint_a")
-            .and_then(serde_json::Value::as_str)
-            .unwrap_or("not recorded");
-        let port_a = flow
-            .get("port_a")
-            .and_then(serde_json::Value::as_u64)
-            .map_or_else(|| "not recorded".to_owned(), |port| port.to_string());
-        let endpoint_b = flow
-            .get("endpoint_b")
-            .and_then(serde_json::Value::as_str)
-            .unwrap_or("not recorded");
-        let port_b = flow
-            .get("port_b")
-            .and_then(serde_json::Value::as_u64)
-            .map_or_else(|| "not recorded".to_owned(), |port| port.to_string());
+        let endpoint = |key| {
+            flow.get(key)
+                .and_then(Value::as_str)
+                .unwrap_or("not recorded")
+        };
+        let port = |key| {
+            flow.get(key)
+                .and_then(Value::as_u64)
+                .map_or_else(|| "not recorded".to_owned(), |value| value.to_string())
+        };
         writeln!(
             output,
-            "      {flow_label}: {protocol} {endpoint_a}:{port_a} ↔ {endpoint_b}:{port_b}"
+            "      {flow_label}: {protocol} {}:{} ↔ {}:{}",
+            endpoint("endpoint_a"),
+            port("port_a"),
+            endpoint("endpoint_b"),
+            port("port_b"),
         )?;
     }
     Ok(())
@@ -994,10 +848,12 @@ pub(super) fn write_tshark_contents(
                     .selection
                     .as_ref()
                     .and_then(|selection| selection.get("protocol"))
-                    .and_then(serde_json::Value::as_str)
+                    .and_then(Value::as_str)
                     .unwrap_or("unknown");
-                writeln!(output, "  {file_name}  {byte_length} bytes")?;
-                writeln!(output, "    Protocol: {protocol}")?;
+                writeln!(
+                    output,
+                    "  {file_name}  {byte_length} bytes\n    Protocol: {protocol}"
+                )?;
                 Ok(())
             })?;
     }
@@ -1028,13 +884,12 @@ pub(super) fn artifact_packet_summary(provenance: &ArtifactProvenance) -> (&'sta
         .selection
         .as_ref()
         .and_then(|selection| selection.get("source_ranges"))
-        .and_then(serde_json::Value::as_array)
+        .and_then(Value::as_array)
     {
         let packets = ranges
             .iter()
-            .filter_map(|range| range.get("packet"))
-            .filter_map(serde_json::Value::as_u64)
-            .collect::<BTreeSet<_>>();
+            .filter_map(|range| range.get("packet").and_then(Value::as_u64))
+            .collect();
         return (
             "Packets for exact selected bytes",
             format_packet_ranges(packets),
@@ -1051,33 +906,26 @@ pub(super) fn artifact_packet_summary(provenance: &ArtifactProvenance) -> (&'sta
 }
 
 fn format_packet_ranges(packets: BTreeSet<u64>) -> String {
-    if packets.is_empty() {
-        return String::from("not recorded");
-    }
-
-    let mut ranges = Vec::new();
     let mut iterator = packets.into_iter();
     let Some(mut start) = iterator.next() else {
         return String::from("not recorded");
     };
     let mut end = start;
-    for packet in iterator {
-        if end.checked_add(1) == Some(packet) {
-            end = packet;
-            continue;
+    let mut ranges = Vec::new();
+    let format_range = |s: u64, e: u64| {
+        if s == e {
+            s.to_string()
+        } else {
+            format!("{s}-{e}")
         }
-        ranges.push(packet_range(start, end));
-        start = packet;
+    };
+    for packet in iterator {
+        if end.checked_add(1) != Some(packet) {
+            ranges.push(format_range(start, end));
+            start = packet;
+        }
         end = packet;
     }
-    ranges.push(packet_range(start, end));
+    ranges.push(format_range(start, end));
     ranges.join(", ")
-}
-
-fn packet_range(start: u64, end: u64) -> String {
-    if start == end {
-        start.to_string()
-    } else {
-        format!("{start}-{end}")
-    }
 }

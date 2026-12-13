@@ -18,16 +18,17 @@ use super::{
 use crate::arguments::RecoveryProfile;
 use l2_workbench::artifact::zip::{
     MAX_ZIP_DEPTH, MAX_ZIP_ENTRIES, MAX_ZIP_ENTRY_EXPANDED_BYTES, MAX_ZIP_TOTAL_EXPANDED_BYTES,
+    ZipArtifactLimits,
 };
 use l2_workbench::{
-    artifact::{ArtifactValidationPolicy, EmbeddedDiscoveryLimits},
+    artifact::{ArtifactValidationPolicy, EmbeddedDiscoveryLimits, PngLimits},
     derivation::DerivationLimits,
     evidence::{Case, MAX_BLOB_TOTAL_BYTES, MAX_EDGES, MAX_NODES},
     measurement::LengthMeaning,
     protocol::{
         ByteField, ByteOrder, FramingKind, IntegerField, ProtocolLimits, RecordCount,
         RecordLengthMeaning, RecordLimits, RecordSchema, RecordSchemaProposalLimits,
-        RelationalParserScope, RelationalTransformPlan,
+        RelationalParserScope, RelationalTransformLimits, RelationalTransformPlan,
     },
     recovery::{
         RecoveryError, RecoveryResourcePolicy, RecoveryTask,
@@ -38,28 +39,77 @@ use l2_workbench::{
         regions::{DEFAULT_MAX_TRANSFORM_REGIONS_PER_INPUT, transform_discovery_scan_work_bound},
     },
 };
-use std::collections::HashMap;
-use std::sync::Arc;
+use std::{collections::HashMap, sync::Arc};
 
 #[cfg(test)]
 pub(super) const DEFAULT_MEMORY_LIMIT_BYTES: usize = 512 * 1024 * 1024;
 const FAST_RECORD_MESSAGES: usize = 512;
 const FAST_RECORD_CANDIDATES: usize = 256;
-const FAST_RELATIONAL_CANDIDATES: usize = 8_192;
-const FAST_RELATIONAL_LOCATORS: usize = 1_024;
-const FAST_RELATIONAL_RETAINED: usize = 32;
-const DEEP_RELATIONAL_CANDIDATES: usize = 262_144;
-const DEEP_RELATIONAL_LOCATORS: usize = 32_768;
-const DEEP_RELATIONAL_RETAINED: usize = 128;
 
-const BYTE_SOURCE_KINDS: &[&str] = &[
-    "tcp_byte_run",
-    "udp_payload",
-    "http_body",
-    "ftp_data_candidate",
-    "imported_source",
-    "udp_trailing_bytes",
-];
+struct RelationalProfile {
+    cohorts: usize,
+    sessions: usize,
+    records_per_session: usize,
+    marker_bytes: usize,
+    marker_offset: usize,
+    seed_bytes: usize,
+    locator_offset: usize,
+    locator_candidates: usize,
+    candidates: usize,
+    retained_candidates: usize,
+    work_bytes: usize,
+}
+
+const FAST_RELATIONAL_PROFILE: RelationalProfile = RelationalProfile {
+    cohorts: 16,
+    sessions: 8,
+    records_per_session: 64,
+    marker_bytes: 1,
+    marker_offset: 4,
+    seed_bytes: 16,
+    locator_offset: 8,
+    locator_candidates: 1_024,
+    candidates: 8_192,
+    retained_candidates: 32,
+    work_bytes: 16 * 1024 * 1024,
+};
+
+const DEEP_RELATIONAL_PROFILE: RelationalProfile = RelationalProfile {
+    cohorts: 512,
+    sessions: 64,
+    records_per_session: 512,
+    marker_bytes: 4,
+    marker_offset: 16,
+    seed_bytes: 64,
+    locator_offset: 32,
+    locator_candidates: 32_768,
+    candidates: 262_144,
+    retained_candidates: 128,
+    work_bytes: 256 * 1024 * 1024,
+};
+
+fn invalid_policy(message: &str) -> RecoveryExecutionError {
+    RecoveryExecutionError::InvalidPolicy(message.to_owned())
+}
+
+fn clamp_all(fields: &mut [&mut usize], limit: usize) {
+    for field in fields {
+        **field = (**field).min(limit);
+    }
+}
+
+fn run_preflight_scan<T>(
+    bound: usize,
+    label: &str,
+    scan: impl FnOnce() -> Result<(T, usize), RecoveryExecutionError>,
+) -> Result<T, RecoveryExecutionError> {
+    match preflight_scan(bound, bound, scan)? {
+        ScanAdmission::Scanned { value, .. } => Ok(value),
+        ScanAdmission::Exhausted { .. } => Err(RecoveryExecutionError::InvalidPolicy(format!(
+            "{label} scan allowance was not available during policy sizing"
+        ))),
+    }
+}
 
 pub(super) fn normal_policy(
     case: &Case,
@@ -74,33 +124,17 @@ pub(super) fn normal_policy(
         .max(MAX_ZIP_TOTAL_EXPANDED_BYTES);
     let scan_bounds = case_scan_work_bounds(case)?;
     let framing_discovery_plan =
-        match preflight_scan(scan_bounds.framing, scan_bounds.framing, || {
+        run_preflight_scan(scan_bounds.framing, "framing discovery", || {
             let plan = collect_plan(case, ProtocolLimits::default())?;
             let work = super::framing_discovery::scan_work(&plan);
             Ok((Arc::new(plan), work))
-        })? {
-            ScanAdmission::Scanned { value, .. } => value,
-            ScanAdmission::Exhausted { .. } => {
-                return Err(RecoveryExecutionError::InvalidPolicy(
-                    "framing discovery scan allowance was not available during policy sizing"
-                        .into(),
-                ));
-            }
-        };
+        })?;
     let record_schema_proposal_limits = RecordSchemaProposalLimits::default();
-    let record_discovery_plan =
-        match preflight_scan(scan_bounds.record, scan_bounds.record, || {
-            let plan = collect_record_plan(case)?;
-            let work = super::record_discovery::scan_work(&plan);
-            Ok((Arc::new(plan), work))
-        })? {
-            ScanAdmission::Scanned { value, .. } => value,
-            ScanAdmission::Exhausted { .. } => {
-                return Err(RecoveryExecutionError::InvalidPolicy(
-                    "record discovery scan allowance was not available during policy sizing".into(),
-                ));
-            }
-        };
+    let record_discovery_plan = run_preflight_scan(scan_bounds.record, "record discovery", || {
+        let plan = collect_record_plan(case)?;
+        let work = super::record_discovery::scan_work(&plan);
+        Ok((Arc::new(plan), work))
+    })?;
     let record_discovery_snapshot =
         Arc::new(RecordDiscoverySnapshot::new(case, record_discovery_plan));
     let sized_record_discovery_plan = apply_input_limits(
@@ -133,9 +167,7 @@ pub(super) fn policy_for_profile(
 ) -> Result<RecoveryExecutionPolicy, RecoveryExecutionError> {
     let memory_limit = usize::try_from(memory_limit_bytes).unwrap_or(usize::MAX);
     if memory_limit == 0 {
-        return Err(RecoveryExecutionError::InvalidPolicy(
-            "recovery memory limit must be positive".to_owned(),
-        ));
+        return Err(invalid_policy("recovery memory limit must be positive"));
     }
 
     let mut policy = normal_policy(case)?;
@@ -156,6 +188,23 @@ pub(super) fn policy_for_profile(
     Ok(policy)
 }
 
+const fn apply_relational_profile(
+    limits: &mut RelationalTransformLimits,
+    profile: &RelationalProfile,
+) {
+    limits.max_cohorts = profile.cohorts;
+    limits.max_sessions = profile.sessions;
+    limits.max_records_per_session = profile.records_per_session;
+    limits.max_marker_bytes = profile.marker_bytes;
+    limits.max_marker_offset = profile.marker_offset;
+    limits.max_seed_bytes = profile.seed_bytes;
+    limits.max_locator_offset = profile.locator_offset;
+    limits.max_locator_candidates = profile.locator_candidates;
+    limits.max_candidates = profile.candidates;
+    limits.max_retained_candidates = profile.retained_candidates;
+    limits.max_work_bytes = profile.work_bytes;
+}
+
 fn relational_plan_for_profile(
     profile: RecoveryProfile,
     record_limits: &mut RecordSchemaProposalLimits,
@@ -166,56 +215,27 @@ fn relational_plan_for_profile(
     };
     match profile {
         RecoveryProfile::Fast => {
-            relational.limits.max_cohorts = 16;
-            relational.limits.max_sessions = 8;
-            relational.limits.max_records_per_session = 64;
-            relational.limits.max_marker_bytes = 1;
-            relational.limits.max_marker_offset = 4;
-            relational.limits.max_seed_bytes = 16;
-            relational.limits.max_locator_offset = 8;
-            relational.limits.max_locator_candidates = FAST_RELATIONAL_LOCATORS;
-            relational.limits.max_candidates = FAST_RELATIONAL_CANDIDATES;
-            relational.limits.max_retained_candidates = FAST_RELATIONAL_RETAINED;
-            relational.limits.max_work_bytes = 16 * 1024 * 1024;
-
+            apply_relational_profile(&mut relational.limits, &FAST_RELATIONAL_PROFILE);
             record_limits.discovery.max_messages = record_limits
                 .discovery
                 .max_messages
                 .min(FAST_RECORD_MESSAGES);
-            record_limits.discovery.max_candidates = record_limits
-                .discovery
-                .max_candidates
-                .min(FAST_RECORD_CANDIDATES);
-            record_limits.discovery.max_survivors = record_limits
-                .discovery
-                .max_survivors
-                .min(FAST_RECORD_CANDIDATES);
-            record_limits.max_field_checks_per_domain = record_limits
-                .max_field_checks_per_domain
-                .min(FAST_RECORD_CANDIDATES);
-            record_limits.max_pair_checks =
-                record_limits.max_pair_checks.min(FAST_RECORD_CANDIDATES);
-            record_limits.max_length_checks =
-                record_limits.max_length_checks.min(FAST_RECORD_CANDIDATES);
+            clamp_all(
+                &mut [
+                    &mut record_limits.discovery.max_candidates,
+                    &mut record_limits.discovery.max_survivors,
+                    &mut record_limits.max_field_checks_per_domain,
+                    &mut record_limits.max_pair_checks,
+                    &mut record_limits.max_length_checks,
+                ],
+                FAST_RECORD_CANDIDATES,
+            );
         }
-        RecoveryProfile::Normal => {
-            relational.limits.max_retained_candidates = 64;
-        }
+        RecoveryProfile::Normal => relational.limits.max_retained_candidates = 64,
         RecoveryProfile::Deep => {
-            relational.limits.max_cohorts = 512;
-            relational.limits.max_sessions = 64;
-            relational.limits.max_records_per_session = 512;
-            relational.limits.max_marker_bytes = 4;
-            relational.limits.max_marker_offset = 16;
-            relational.limits.max_seed_bytes = 64;
-            relational.limits.max_locator_offset = 32;
-            relational.limits.max_locator_candidates = DEEP_RELATIONAL_LOCATORS;
-            relational.limits.max_candidates = DEEP_RELATIONAL_CANDIDATES;
-            relational.limits.max_retained_candidates = DEEP_RELATIONAL_RETAINED;
-            relational.limits.max_work_bytes = 256 * 1024 * 1024;
+            apply_relational_profile(&mut relational.limits, &DEEP_RELATIONAL_PROFILE);
         }
     }
-
     relational
 }
 
@@ -224,107 +244,103 @@ fn apply_memory_limit(policy: &mut RecoveryExecutionPolicy, memory_limit: usize)
     if let Some(plan) = &mut policy.relational_incremental_plan {
         limit_relational_plan(plan, memory_limit);
     }
-    limit_artifact_validation(policy, memory_limit);
-    limit_recovery_work(policy, memory_limit);
+    clamp_all(
+        &mut [
+            &mut policy.resources.max_output_bytes,
+            &mut policy.artifact_validation_policy.max_input_bytes,
+            &mut policy.artifact_validation_policy.png_limits.max_input_bytes,
+            &mut policy
+                .artifact_validation_policy
+                .zip_limits
+                .max_archive_bytes,
+            &mut policy
+                .artifact_validation_policy
+                .zip_limits
+                .max_entry_expanded_bytes,
+            &mut policy
+                .artifact_validation_policy
+                .zip_limits
+                .max_total_expanded_bytes,
+            &mut policy.derivation_limits.max_input_bytes,
+            &mut policy.derivation_limits.max_output_bytes,
+            &mut policy.decode_batch_limits.total_input_bytes,
+            &mut policy.decode_batch_limits.total_output_bytes,
+            &mut policy.record_limits.max_input_bytes,
+            &mut policy.record_limits.max_output_bytes,
+            &mut policy
+                .record_schema_proposal_limits
+                .discovery
+                .record_limits
+                .max_input_bytes,
+            &mut policy
+                .record_schema_proposal_limits
+                .discovery
+                .record_limits
+                .max_output_bytes,
+            &mut policy.embedded_limits.max_scan_bytes,
+            &mut policy.expansion_limits.retained_bytes,
+        ],
+        memory_limit,
+    );
 }
 
 fn limit_relational_plan(plan: &mut RelationalTransformPlan, memory_limit: usize) {
     // The memory allowance bounds retained transform samples and materialized outputs
-    plan.limits.max_cohorts = plan
-        .limits
-        .max_cohorts
-        .min((memory_limit / (128 * 1024)).max(1));
-    plan.limits.max_record_bytes = plan.limits.max_record_bytes.min(memory_limit);
-    plan.limits.max_total_bytes = plan.limits.max_total_bytes.min((memory_limit / 4).max(1));
-    plan.limits.max_locator_candidates = plan
-        .limits
+    let limits = &mut plan.limits;
+    limits.max_cohorts = limits.max_cohorts.min((memory_limit / (128 * 1024)).max(1));
+    limits.max_record_bytes = limits.max_record_bytes.min(memory_limit);
+    limits.max_total_bytes = limits.max_total_bytes.min((memory_limit / 4).max(1));
+    limits.max_locator_candidates = limits
         .max_locator_candidates
         .min((memory_limit / 128).max(1));
-    plan.limits.max_retained_candidates = plan
-        .limits
+    limits.max_retained_candidates = limits
         .max_retained_candidates
         .min((memory_limit / 8_192).max(1));
-    plan.limits.max_work_bytes = plan
-        .limits
+    limits.max_work_bytes = limits
         .max_work_bytes
         .min(memory_limit.saturating_mul(8).max(1));
 }
 
-fn limit_artifact_validation(policy: &mut RecoveryExecutionPolicy, memory_limit: usize) {
-    policy.resources.max_output_bytes = policy.resources.max_output_bytes.min(memory_limit);
-    policy.artifact_validation_policy.max_input_bytes = policy
-        .artifact_validation_policy
-        .max_input_bytes
-        .min(memory_limit);
-    policy.artifact_validation_policy.png_limits.max_input_bytes = policy
-        .artifact_validation_policy
-        .png_limits
-        .max_input_bytes
-        .min(memory_limit);
-    policy
-        .artifact_validation_policy
-        .zip_limits
-        .max_archive_bytes = policy
-        .artifact_validation_policy
-        .zip_limits
-        .max_archive_bytes
-        .min(memory_limit);
-    policy
-        .artifact_validation_policy
-        .zip_limits
-        .max_entry_expanded_bytes = policy
-        .artifact_validation_policy
-        .zip_limits
-        .max_entry_expanded_bytes
-        .min(memory_limit);
-    policy
-        .artifact_validation_policy
-        .zip_limits
-        .max_total_expanded_bytes = policy
-        .artifact_validation_policy
-        .zip_limits
-        .max_total_expanded_bytes
-        .min(memory_limit);
-}
-
-fn limit_recovery_work(policy: &mut RecoveryExecutionPolicy, memory_limit: usize) {
-    policy.derivation_limits.max_input_bytes =
-        policy.derivation_limits.max_input_bytes.min(memory_limit);
-    policy.derivation_limits.max_output_bytes =
-        policy.derivation_limits.max_output_bytes.min(memory_limit);
-    policy.decode_batch_limits.total_input_bytes = policy
-        .decode_batch_limits
-        .total_input_bytes
-        .min(memory_limit);
-    policy.decode_batch_limits.total_output_bytes = policy
-        .decode_batch_limits
-        .total_output_bytes
-        .min(memory_limit);
-    policy.record_limits.max_input_bytes = policy.record_limits.max_input_bytes.min(memory_limit);
-    policy.record_limits.max_output_bytes = policy.record_limits.max_output_bytes.min(memory_limit);
-    policy
-        .record_schema_proposal_limits
-        .discovery
-        .record_limits
-        .max_input_bytes = policy
-        .record_schema_proposal_limits
-        .discovery
-        .record_limits
-        .max_input_bytes
-        .min(memory_limit);
-    policy
-        .record_schema_proposal_limits
-        .discovery
-        .record_limits
-        .max_output_bytes = policy
-        .record_schema_proposal_limits
-        .discovery
-        .record_limits
-        .max_output_bytes
-        .min(memory_limit);
-    policy.embedded_limits.max_scan_bytes = policy.embedded_limits.max_scan_bytes.min(memory_limit);
-    policy.expansion_limits.retained_bytes =
-        policy.expansion_limits.retained_bytes.min(memory_limit);
+fn execution_resource_budgets(
+    max_input_bytes: usize,
+    decode_work_bytes: usize,
+    source_work: SourceWorkProfile,
+) -> Result<(RecoveryResourcePolicy, usize, usize), RecoveryExecutionError> {
+    let max_output_bytes = MAX_ZIP_TOTAL_EXPANDED_BYTES;
+    let default_plan = RecoveryPlan {
+        discover_transforms: true,
+        discover_framing: true,
+        discover_records: true,
+        ..RecoveryPlan::default()
+    };
+    let max_scan_work_bytes_per_input = transform_discovery_scan_work_bound(max_input_bytes)
+        .ok_or_else(|| invalid_policy("transform proposal scan allowance cannot be represented"))?;
+    let embedded_child_tasks = task_templates_for_node(&default_plan, "embedded_artifact", true);
+    let expanded_child_tasks = task_templates_for_node(&default_plan, "archive_member", true);
+    let max_work_bytes = default_work_allowance(
+        source_work,
+        decode_work_bytes,
+        max_output_bytes,
+        task_input_work(max_output_bytes, &embedded_child_tasks)?,
+        task_input_work(max_output_bytes, &expanded_child_tasks)?,
+        &embedded_child_tasks,
+        &expanded_child_tasks,
+    )?;
+    let parent_task_multiplicity = embedded_child_tasks
+        .len()
+        .max(expanded_child_tasks.len())
+        .checked_add(transform_proposal_capacity()?)
+        .ok_or_else(|| {
+            invalid_policy("recovery parent-link allowance exceeds this platform's address space")
+        })?;
+    let resources = default_resource_policy(
+        max_input_bytes,
+        source_work.max_candidate_bytes,
+        max_output_bytes,
+        max_work_bytes,
+        parent_task_multiplicity,
+    )?;
+    Ok((resources, max_work_bytes, max_scan_work_bytes_per_input))
 }
 
 fn build_execution_policy(
@@ -336,69 +352,42 @@ fn build_execution_policy(
     record_schema_proposal_limits: RecordSchemaProposalLimits,
     relational_transform_plan: RelationalTransformPlan,
 ) -> Result<RecoveryExecutionPolicy, RecoveryExecutionError> {
-    let max_output_bytes = MAX_ZIP_TOTAL_EXPANDED_BYTES;
-    let default_plan = RecoveryPlan {
-        discover_transforms: true,
-        discover_framing: true,
-        discover_records: true,
-        ..RecoveryPlan::default()
-    };
-    let max_scan_work_bytes_per_input = transform_discovery_scan_work_bound(max_input_bytes)
-        .ok_or_else(|| {
-            RecoveryExecutionError::InvalidPolicy(
-                "transform proposal scan allowance cannot be represented".to_owned(),
-            )
-        })?;
-    let embedded_child_tasks = task_templates_for_node(&default_plan, "embedded_artifact", true);
-    let expanded_child_tasks = task_templates_for_node(&default_plan, "archive_member", true);
-    let embedded_child_input_work = task_input_work(max_output_bytes, &embedded_child_tasks)?;
-    let expanded_child_input_work = task_input_work(max_output_bytes, &expanded_child_tasks)?;
-    let max_work_bytes = default_work_allowance(
-        source_work,
-        decode_work_bytes,
-        max_output_bytes,
-        embedded_child_input_work,
-        expanded_child_input_work,
-        &embedded_child_tasks,
-        &expanded_child_tasks,
-    )?;
-    let transform_proposal_capacity = transform_proposal_capacity()?;
-    let parent_task_multiplicity = embedded_child_tasks
-        .len()
-        .max(expanded_child_tasks.len())
-        .checked_add(transform_proposal_capacity)
-        .ok_or_else(|| {
-            RecoveryExecutionError::InvalidPolicy(
-                "recovery parent-link allowance exceeds this platform's address space".into(),
-            )
-        })?;
-    let resources = default_resource_policy(
+    let (resources, max_work_bytes, max_scan_work_bytes_per_input) =
+        execution_resource_budgets(max_input_bytes, decode_work_bytes, source_work)?;
+    let (embedded_limits, artifact_validation_policy) =
+        default_artifact_limits(max_input_bytes, MAX_ZIP_TOTAL_EXPANDED_BYTES);
+    let mut record_limits = RecordLimits {
         max_input_bytes,
-        source_work.max_candidate_bytes,
-        max_output_bytes,
-        max_work_bytes,
-        parent_task_multiplicity,
-    )?;
+        ..RecordLimits::default()
+    };
+    record_limits.max_output_bytes = record_limits
+        .max_output_bytes
+        .min(resources.max_output_bytes);
     Ok(RecoveryExecutionPolicy {
         resources,
-        derivation_limits: default_derivation_limits(max_input_bytes),
-        decode_batch_limits: default_decode_batch_limits(
+        derivation_limits: DerivationLimits {
             max_input_bytes,
-            max_work_bytes,
-            resources.max_output_bytes,
-        ),
-        record_limits: default_record_limits(max_input_bytes, resources.max_output_bytes),
-        expansion_limits: default_expansion_limits(
-            resources.max_depth,
-            max_input_bytes,
-            resources.max_output_bytes,
-            MAX_ZIP_TOTAL_EXPANDED_BYTES,
-        ),
-        embedded_limits: default_embedded_limits(max_input_bytes, MAX_ZIP_TOTAL_EXPANDED_BYTES),
-        artifact_validation_policy: default_validation_policy(
-            max_input_bytes,
-            MAX_ZIP_TOTAL_EXPANDED_BYTES,
-        ),
+            ..DerivationLimits::default()
+        },
+        decode_batch_limits: DecodeBatchLimits {
+            items: 1,
+            total_input_bytes: max_input_bytes,
+            total_work_bytes: max_work_bytes,
+            total_output_bytes: resources.max_output_bytes,
+            total_report_bytes: MAX_BLOB_TOTAL_BYTES,
+        },
+        record_limits,
+        expansion_limits: ExpansionLimits {
+            depth: resources.max_depth,
+            objects: MAX_NODES,
+            input_bytes: max_input_bytes,
+            archive_entries: MAX_ZIP_ENTRIES,
+            member_bytes: MAX_ZIP_ENTRY_EXPANDED_BYTES,
+            zip_work_bytes: MAX_ZIP_TOTAL_EXPANDED_BYTES,
+            retained_bytes: resources.max_output_bytes,
+        },
+        embedded_limits,
+        artifact_validation_policy,
         transform_exploration: TransformExplorationBudget {
             proposal_budget: TransformProposalBudget {
                 max_candidates: TRANSFORM_PROPOSAL_OPERATION_COUNT,
@@ -415,15 +404,44 @@ fn build_execution_policy(
     })
 }
 
+fn default_artifact_limits(
+    max_input_bytes: usize,
+    zip_work_bytes: usize,
+) -> (EmbeddedDiscoveryLimits, ArtifactValidationPolicy) {
+    let png_limits = PngLimits {
+        max_input_bytes,
+        ..PngLimits::default()
+    };
+    let zip_limits = ZipArtifactLimits {
+        max_archive_bytes: max_input_bytes,
+        ..ZipArtifactLimits::default()
+    };
+    (
+        EmbeddedDiscoveryLimits {
+            max_scan_bytes: max_input_bytes,
+            max_validation_attempts: MAX_ZIP_ENTRIES,
+            max_candidates: MAX_ZIP_ENTRIES,
+            png_limits,
+            zip_limits,
+            max_zip_operation_expanded_bytes: zip_work_bytes,
+        },
+        ArtifactValidationPolicy {
+            max_input_bytes,
+            png_limits,
+            zip_limits: ZipArtifactLimits {
+                max_total_expanded_bytes: zip_work_bytes,
+                ..zip_limits
+            },
+            ..ArtifactValidationPolicy::default()
+        },
+    )
+}
+
 pub(super) fn transform_proposal_capacity() -> Result<usize, RecoveryExecutionError> {
     DEFAULT_MAX_TRANSFORM_REGIONS_PER_INPUT
         .checked_add(1)
         .and_then(|region_count| region_count.checked_mul(TRANSFORM_PROPOSAL_OPERATION_COUNT))
-        .ok_or_else(|| {
-            RecoveryExecutionError::InvalidPolicy(
-                "transform proposal capacity cannot be represented".to_owned(),
-            )
-        })
+        .ok_or_else(|| invalid_policy("transform proposal capacity cannot be represented"))
 }
 
 fn default_work_allowance(
@@ -435,15 +453,12 @@ fn default_work_allowance(
     embedded_child_tasks: &[RecoveryTask],
     expanded_child_tasks: &[RecoveryTask],
 ) -> Result<usize, RecoveryExecutionError> {
-    let embedded_parser_work = if embedded_child_tasks.contains(&RecoveryTask::EmbeddedDiscovery) {
-        max_output_bytes
-    } else {
-        0
-    };
-    let expanded_parser_work = if expanded_child_tasks.contains(&RecoveryTask::RecursiveExpansion) {
-        max_output_bytes
-    } else {
-        0
+    let parser_work = |tasks: &[RecoveryTask], expected: &RecoveryTask| {
+        if tasks.contains(expected) {
+            max_output_bytes
+        } else {
+            0
+        }
     };
     checked_work_sum(&[
         source.task_work,
@@ -453,8 +468,8 @@ fn default_work_allowance(
         source.unique_bytes,
         embedded_child_input_work,
         expanded_child_input_work,
-        embedded_parser_work,
-        expanded_parser_work,
+        parser_work(embedded_child_tasks, &RecoveryTask::EmbeddedDiscovery),
+        parser_work(expanded_child_tasks, &RecoveryTask::RecursiveExpansion),
         MAX_ZIP_TOTAL_EXPANDED_BYTES,
         MAX_ZIP_TOTAL_EXPANDED_BYTES,
         MAX_ZIP_TOTAL_EXPANDED_BYTES,
@@ -473,30 +488,21 @@ fn default_resource_policy(
     let max_parent_links = MAX_EDGES
         .checked_mul(parent_task_multiplicity)
         .ok_or_else(|| {
-            RecoveryExecutionError::InvalidPolicy(
-                "recovery parent-link allowance exceeds this platform's address space".into(),
-            )
+            invalid_policy("recovery parent-link allowance exceeds this platform's address space")
         })?;
     let max_context_aliases = MAX_NODES
         .checked_mul(parent_task_multiplicity)
         .ok_or_else(|| {
-            RecoveryExecutionError::InvalidPolicy(
-                "recovery context-alias allowance exceeds this platform's address space".into(),
-            )
+            invalid_policy("recovery context-alias allowance exceeds this platform's address space")
         })?;
     let max_transform_proposal_associations = MAX_NODES
         .checked_mul(TRANSFORM_PROPOSAL_OPERATION_COUNT)
         .ok_or_else(|| {
-            RecoveryExecutionError::InvalidPolicy(
-                "transform-proposal association allowance exceeds this platform's address space"
-                    .into(),
+            invalid_policy(
+                "transform-proposal association allowance exceeds this platform's address space",
             )
         })?
         .min(MAX_EDGES);
-    let max_candidate_task_identity_bytes = candidate_task_identity_byte_budget(MAX_NODES)?;
-    let max_transform_proposal_identity_bytes =
-        transform_proposal_identity_byte_budget(max_transform_proposal_associations)?;
-    let max_lineage_work = lineage_work_allowance(MAX_NODES, max_parent_links, max_depth)?;
     Ok(RecoveryResourcePolicy {
         max_candidates: MAX_NODES,
         max_frontier: MAX_NODES,
@@ -507,11 +513,13 @@ fn default_resource_policy(
         max_depth,
         max_output_bytes,
         max_work_bytes,
-        max_candidate_task_identity_bytes,
-        max_transform_proposal_identity_bytes,
+        max_candidate_task_identity_bytes: candidate_task_identity_byte_budget(MAX_NODES)?,
+        max_transform_proposal_identity_bytes: transform_proposal_identity_byte_budget(
+            max_transform_proposal_associations,
+        )?,
         max_transform_proposal_associations,
         max_parent_links,
-        max_lineage_work,
+        max_lineage_work: lineage_work_allowance(MAX_NODES, max_parent_links, max_depth)?,
         max_context_aliases,
         max_pending_origin_links: MAX_EDGES,
     })
@@ -520,14 +528,12 @@ fn default_resource_policy(
 fn candidate_task_identity_byte_budget(
     max_candidates: usize,
 ) -> Result<usize, RecoveryExecutionError> {
-    let tasks = candidate_task_identity_templates();
-    let maximum_identity_bytes = maximum_task_identity_bytes(&tasks)?;
+    let maximum_identity_bytes = maximum_task_identity_bytes(&candidate_task_identity_templates())?;
     max_candidates
         .checked_mul(maximum_identity_bytes)
         .ok_or_else(|| {
-            RecoveryExecutionError::InvalidPolicy(
-                "candidate task-identity byte allowance exceeds this platform's address space"
-                    .into(),
+            invalid_policy(
+                "candidate task-identity byte allowance exceeds this platform's address space",
             )
         })
 }
@@ -543,19 +549,11 @@ fn candidate_task_identity_templates() -> Vec<RecoveryTask> {
     tasks.extend([
         RecoveryTask::FramingDiscovery,
         RecoveryTask::RecordDiscovery,
-    ]);
-    tasks.extend(framing_identity_templates());
-    tasks.extend(record_identity_templates());
-    tasks.extend(transform_proposal_operations().map(RecoveryTask::transform));
-    tasks
-}
-
-fn framing_identity_templates() -> Vec<RecoveryTask> {
-    let mut tasks = vec![
         RecoveryTask::MaterializeFraming(FramingKind::Delimiter { byte: u8::MAX }),
         RecoveryTask::MaterializeFraming(FramingKind::FixedSize { bytes: usize::MAX }),
-    ];
-    for byte_order in [ByteOrder::BigEndian, ByteOrder::LittleEndian] {
+    ]);
+    let byte_orders = [ByteOrder::BigEndian, ByteOrder::LittleEndian];
+    for byte_order in byte_orders {
         for meaning in [LengthMeaning::WholeMessage, LengthMeaning::BytesAfterField] {
             tasks.push(RecoveryTask::MaterializeFraming(
                 FramingKind::LengthPrefix {
@@ -567,11 +565,12 @@ fn framing_identity_templates() -> Vec<RecoveryTask> {
             ));
         }
     }
+    tasks.extend(record_identity_templates(byte_orders));
+    tasks.extend(transform_proposal_operations().map(RecoveryTask::transform));
     tasks
 }
 
-fn record_identity_templates() -> Vec<RecoveryTask> {
-    let byte_orders = [ByteOrder::BigEndian, ByteOrder::LittleEndian];
+fn record_identity_templates(byte_orders: [ByteOrder; 2]) -> Vec<RecoveryTask> {
     let length_meanings = [
         RecordLengthMeaning::PayloadBytes,
         RecordLengthMeaning::WholeRecord,
@@ -579,19 +578,29 @@ fn record_identity_templates() -> Vec<RecoveryTask> {
     ];
     let mut tasks = Vec::new();
     for count_order in byte_orders {
-        let count_field = maximum_integer_field(count_order);
         for count in [
             RecordCount::UntilEnd,
             RecordCount::Exact { records: u64::MAX },
-            RecordCount::Field { field: count_field },
+            RecordCount::Field {
+                field: maximum_integer_field(count_order),
+            },
         ] {
             for field_order in byte_orders {
                 for length_meaning in length_meanings {
-                    tasks.push(RecoveryTask::AssembleRecords(maximum_record_schema(
+                    tasks.push(RecoveryTask::AssembleRecords(RecordSchema {
+                        records_offset: usize::MAX,
                         count,
-                        field_order,
+                        identifier: ByteField {
+                            offset: usize::MAX,
+                            width: usize::MAX,
+                        },
+                        sequence: maximum_integer_field(field_order),
+                        length: maximum_integer_field(field_order),
+                        data_offset: usize::MAX,
                         length_meaning,
-                    )));
+                        sequence_base: u64::MAX,
+                        terminal_sequence: Some(u64::MAX),
+                    }));
                 }
             }
         }
@@ -602,26 +611,15 @@ fn record_identity_templates() -> Vec<RecoveryTask> {
 fn transform_proposal_identity_byte_budget(
     max_associations: usize,
 ) -> Result<usize, RecoveryExecutionError> {
-    let mut maximum_identity_bytes = None;
-    for operation in transform_proposal_operations() {
-        let task = RecoveryTask::transform(operation);
-        let identity_bytes = serialized_task_identity_bytes(&task)?;
-        maximum_identity_bytes = Some(
-            maximum_identity_bytes
-                .map_or(identity_bytes, |maximum: usize| maximum.max(identity_bytes)),
-        );
-    }
-    let maximum_identity_bytes = maximum_identity_bytes.ok_or_else(|| {
-        RecoveryExecutionError::InvalidPolicy(
-            "transform proposal operation templates are empty".into(),
-        )
-    })?;
+    let tasks: Vec<_> = transform_proposal_operations()
+        .map(RecoveryTask::transform)
+        .collect();
+    let maximum_identity_bytes = maximum_task_identity_bytes(&tasks)?;
     max_associations
         .checked_mul(maximum_identity_bytes)
         .ok_or_else(|| {
-            RecoveryExecutionError::InvalidPolicy(
-                "transform-proposal identity-byte allowance exceeds this platform's address space"
-                    .into(),
+            invalid_policy(
+                "transform-proposal identity-byte allowance exceeds this platform's address space",
             )
         })
 }
@@ -633,9 +631,7 @@ fn maximum_task_identity_bytes(tasks: &[RecoveryTask]) -> Result<usize, Recovery
         maximum =
             Some(maximum.map_or(identity_bytes, |current: usize| current.max(identity_bytes)));
     }
-    maximum.ok_or_else(|| {
-        RecoveryExecutionError::InvalidPolicy("recovery task identity templates are empty".into())
-    })
+    maximum.ok_or_else(|| invalid_policy("recovery task identity templates are empty"))
 }
 
 fn serialized_task_identity_bytes(task: &RecoveryTask) -> Result<usize, RecoveryExecutionError> {
@@ -656,27 +652,6 @@ const fn maximum_integer_field(byte_order: ByteOrder) -> IntegerField {
     }
 }
 
-const fn maximum_record_schema(
-    count: RecordCount,
-    byte_order: ByteOrder,
-    length_meaning: RecordLengthMeaning,
-) -> RecordSchema {
-    RecordSchema {
-        records_offset: usize::MAX,
-        count,
-        identifier: ByteField {
-            offset: usize::MAX,
-            width: usize::MAX,
-        },
-        sequence: maximum_integer_field(byte_order),
-        length: maximum_integer_field(byte_order),
-        data_offset: usize::MAX,
-        length_meaning,
-        sequence_base: u64::MAX,
-        terminal_sequence: Some(u64::MAX),
-    }
-}
-
 #[cfg(test)]
 #[path = "../../../tests/workbench/recovery_identity_policy.rs"]
 mod identity_budget_tests;
@@ -689,124 +664,26 @@ fn lineage_work_allowance(
     // Reserve one worst-case complete lineage scan per allowed depth layer
     max_candidates
         .checked_mul(3)
-        .and_then(|candidate_work| {
-            max_parent_links
-                .checked_mul(2)
-                .and_then(|parent_work| candidate_work.checked_add(parent_work))
-        })
-        .and_then(|per_layer| {
-            max_depth
-                .checked_add(1)
-                .and_then(|layers| per_layer.checked_mul(layers))
-        })
+        .and_then(|candidate_work| candidate_work.checked_add(max_parent_links.checked_mul(2)?))
+        .and_then(|per_layer| per_layer.checked_mul(max_depth.checked_add(1)?))
         .ok_or_else(|| {
-            RecoveryExecutionError::InvalidPolicy(
-                "recovery lineage-work allowance exceeds this platform's address space".into(),
-            )
+            invalid_policy("recovery lineage-work allowance exceeds this platform's address space")
         })
-}
-
-fn default_derivation_limits(max_input_bytes: usize) -> DerivationLimits {
-    DerivationLimits {
-        max_input_bytes,
-        ..DerivationLimits::default()
-    }
-}
-
-const fn default_decode_batch_limits(
-    max_input_bytes: usize,
-    max_work_bytes: usize,
-    max_output_bytes: usize,
-) -> DecodeBatchLimits {
-    DecodeBatchLimits {
-        items: 1,
-        total_input_bytes: max_input_bytes,
-        total_work_bytes: max_work_bytes,
-        total_output_bytes: max_output_bytes,
-        total_report_bytes: MAX_BLOB_TOTAL_BYTES,
-    }
-}
-
-fn default_record_limits(max_input_bytes: usize, max_output_bytes: usize) -> RecordLimits {
-    let mut limits = RecordLimits::default();
-    limits.max_input_bytes = max_input_bytes;
-    limits.max_output_bytes = limits.max_output_bytes.min(max_output_bytes);
-    limits
-}
-
-const fn default_expansion_limits(
-    depth: usize,
-    max_input_bytes: usize,
-    max_output_bytes: usize,
-    zip_work_bytes: usize,
-) -> ExpansionLimits {
-    ExpansionLimits {
-        depth,
-        objects: MAX_NODES,
-        input_bytes: max_input_bytes,
-        archive_entries: MAX_ZIP_ENTRIES,
-        member_bytes: MAX_ZIP_ENTRY_EXPANDED_BYTES,
-        zip_work_bytes,
-        retained_bytes: max_output_bytes,
-    }
-}
-
-fn default_embedded_limits(
-    max_input_bytes: usize,
-    zip_work_bytes: usize,
-) -> EmbeddedDiscoveryLimits {
-    EmbeddedDiscoveryLimits {
-        max_scan_bytes: max_input_bytes,
-        max_validation_attempts: MAX_ZIP_ENTRIES,
-        max_candidates: MAX_ZIP_ENTRIES,
-        png_limits: l2_workbench::artifact::PngLimits {
-            max_input_bytes,
-            ..l2_workbench::artifact::PngLimits::default()
-        },
-        zip_limits: l2_workbench::artifact::zip::ZipArtifactLimits {
-            max_archive_bytes: max_input_bytes,
-            ..l2_workbench::artifact::zip::ZipArtifactLimits::default()
-        },
-        max_zip_operation_expanded_bytes: zip_work_bytes,
-    }
-}
-
-fn default_validation_policy(
-    max_input_bytes: usize,
-    zip_work_bytes: usize,
-) -> ArtifactValidationPolicy {
-    ArtifactValidationPolicy {
-        max_input_bytes,
-        png_limits: l2_workbench::artifact::PngLimits {
-            max_input_bytes,
-            ..l2_workbench::artifact::PngLimits::default()
-        },
-        zip_limits: l2_workbench::artifact::zip::ZipArtifactLimits {
-            max_archive_bytes: max_input_bytes,
-            max_total_expanded_bytes: zip_work_bytes,
-            ..l2_workbench::artifact::zip::ZipArtifactLimits::default()
-        },
-        ..ArtifactValidationPolicy::default()
-    }
 }
 
 pub(super) fn seed_nodes(case: &Case) -> Vec<(u64, String)> {
-    let mut nodes = case
+    let mut nodes: Vec<_> = case
         .nodes()
         .iter()
         .filter_map(|node| {
-            if !BYTE_SOURCE_KINDS.contains(&node.kind.as_str()) {
-                return None;
-            }
-            let blob = node.blob.as_ref()?;
             Some((
                 source_priority(&node.kind)?,
                 node.id,
                 node.kind.clone(),
-                blob.clone(),
+                node.blob.as_ref()?.clone(),
             ))
         })
-        .collect::<Vec<_>>();
+        .collect();
     nodes.sort_by(|left, right| {
         left.0
             .cmp(&right.0)
@@ -835,26 +712,19 @@ pub(super) fn resolve_policy(
     mut policy: RecoveryExecutionPolicy,
 ) -> Result<RecoveryExecutionPolicy, RecoveryExecutionError> {
     if policy.expansion_limits.depth != policy.resources.max_depth {
-        return Err(RecoveryExecutionError::InvalidPolicy(
-            "expansion depth must equal the coordinator's absolute maximum depth".to_owned(),
+        return Err(invalid_policy(
+            "expansion depth must equal the coordinator's absolute maximum depth",
         ));
     }
-    policy.derivation_limits.max_output_bytes = policy
-        .derivation_limits
-        .max_output_bytes
-        .min(policy.resources.max_output_bytes);
-    policy.decode_batch_limits.total_output_bytes = policy
-        .decode_batch_limits
-        .total_output_bytes
-        .min(policy.resources.max_output_bytes);
-    policy.record_limits.max_output_bytes = policy
-        .record_limits
-        .max_output_bytes
-        .min(policy.resources.max_output_bytes);
-    policy.expansion_limits.retained_bytes = policy
-        .expansion_limits
-        .retained_bytes
-        .min(policy.resources.max_output_bytes);
+    clamp_all(
+        &mut [
+            &mut policy.derivation_limits.max_output_bytes,
+            &mut policy.decode_batch_limits.total_output_bytes,
+            &mut policy.record_limits.max_output_bytes,
+            &mut policy.expansion_limits.retained_bytes,
+        ],
+        policy.resources.max_output_bytes,
+    );
     Ok(policy)
 }
 
@@ -863,8 +733,12 @@ pub(super) fn task_templates_for_node(
     kind: &str,
     include_expansion: bool,
 ) -> Vec<RecoveryTask> {
-    let mut tasks = Vec::new();
-    tasks.extend(plan.recipes.iter().cloned().map(RecoveryTask::Transform));
+    let mut tasks: Vec<_> = plan
+        .recipes
+        .iter()
+        .cloned()
+        .map(RecoveryTask::Transform)
+        .collect();
     if plan.discover_transforms {
         tasks.push(RecoveryTask::TransformDiscovery);
     }
@@ -904,16 +778,16 @@ fn source_work_profile(
     record_limits: RecordSchemaProposalLimits,
     scan_bounds: CaseScanWorkBounds,
 ) -> Result<SourceWorkProfile, RecoveryExecutionError> {
-    let node_blobs = case
+    let node_blobs: HashMap<_, _> = case
         .nodes()
         .iter()
         .filter_map(|node| node.blob.as_deref().map(|blob_id| (node.id, blob_id)))
-        .collect::<HashMap<_, _>>();
-    let blob_lengths = case
+        .collect();
+    let blob_lengths: HashMap<_, _> = case
         .blobs()
         .iter()
         .map(|blob| (blob.id.as_str(), blob.bytes.len()))
-        .collect::<HashMap<_, _>>();
+        .collect();
     let plan = RecoveryPlan {
         discover_transforms: true,
         discover_framing: true,
@@ -927,7 +801,6 @@ fn source_work_profile(
             .max(case_max_cohort_input_bytes(framing_plan)?)
             .max(record_case_max_input_bytes(record_plan)?),
     };
-
     accumulate_seed_task_work(
         case,
         &plan,
@@ -963,9 +836,7 @@ fn accumulate_seed_task_work(
             .copied()
             .ok_or(RecoveryError::UnknownEvidenceNode { node_id })?;
         let input_length = blob_lengths.get(blob_id).copied().ok_or_else(|| {
-            RecoveryExecutionError::InvalidPolicy(
-                "a retained byte-source node references no stored blob".to_owned(),
-            )
+            invalid_policy("a retained byte-source node references no stored blob")
         })?;
         let scheduled_tasks = scheduled.entry(blob_id).or_default();
         let xor_work = xor_source_work(case, node_id, &kind, input_length, scan_bounds.framing)?;
@@ -974,15 +845,10 @@ fn accumulate_seed_task_work(
             .checked_add(xor_work)
             .ok_or(RecoveryError::InvariantFailure)?;
         if scheduled_tasks.is_empty() {
-            profile.unique_bytes =
-                profile
-                    .unique_bytes
-                    .checked_add(input_length)
-                    .ok_or_else(|| {
-                        RecoveryExecutionError::InvalidPolicy(
-                            "unique source byte work cannot be represented".to_owned(),
-                        )
-                    })?;
+            profile.unique_bytes = profile
+                .unique_bytes
+                .checked_add(input_length)
+                .ok_or_else(|| invalid_policy("unique source byte work cannot be represented"))?;
         }
         for task in task_templates_for_node(plan, &kind, true) {
             let context_sensitive = matches!(task, RecoveryTask::TransformDiscovery);
@@ -992,11 +858,7 @@ fn accumulate_seed_task_work(
             profile.task_work = profile
                 .task_work
                 .checked_add(task_input_bytes(input_length, &task)?)
-                .ok_or_else(|| {
-                    RecoveryExecutionError::InvalidPolicy(
-                        "fundamental source work cannot be represented".to_owned(),
-                    )
-                })?;
+                .ok_or_else(|| invalid_policy("fundamental source work cannot be represented"))?;
             if !context_sensitive {
                 scheduled_tasks.push(task);
             }
@@ -1026,22 +888,21 @@ fn xor_source_work(
         .ranges
         .iter()
         .try_fold(0_usize, |total, range| {
-            usize::try_from(range.length)
-                .ok()
-                .and_then(|length| total.checked_add(length))
+            total.checked_add(usize::try_from(range.length).ok()?)
         })
         .ok_or(RecoveryError::InvariantFailure)?;
     let projection_bytes = mapped_bytes.min(super::xor_messages::MAX_PROJECTED_BYTES);
     let execution = input_length
         .checked_mul(super::xor_messages::XOR_INPUT_WORK_FACTOR)
         .and_then(|bytes| {
-            l2_workbench::derivation::normalization_work_bound(projection_bytes)
-                .and_then(|work| bytes.checked_add(work))
+            bytes.checked_add(l2_workbench::derivation::normalization_work_bound(
+                projection_bytes,
+            )?)
         })
         .and_then(|bytes| {
-            projection_bytes
-                .checked_mul(super::xor_messages::XOR_PUBLICATION_WORK_FACTOR)
-                .and_then(|receipt| bytes.checked_add(receipt))
+            bytes.checked_add(
+                projection_bytes.checked_mul(super::xor_messages::XOR_PUBLICATION_WORK_FACTOR)?,
+            )
         })
         .and_then(|bytes| bytes.checked_mul(l2_workbench::recovery::xor::XOR_MAX_CANDIDATES))
         .ok_or(RecoveryError::InvariantFailure)?;
@@ -1051,12 +912,7 @@ fn xor_source_work(
         .min(super::xor_messages::MAX_PACKET_MAPPINGS);
     let receipt_work = ranges
         .checked_mul(8 * 1024)
-        .and_then(|work| {
-            ranges
-                .checked_mul(ranges)
-                .and_then(|pairs| pairs.checked_mul(256))
-                .and_then(|comparisons| work.checked_add(comparisons))
-        })
+        .and_then(|work| work.checked_add(ranges.checked_mul(ranges)?.checked_mul(256)?))
         .ok_or(RecoveryError::InvariantFailure)?;
     scan.checked_add(graph_work)
         .and_then(|work| work.checked_add(receipt_work))
@@ -1074,11 +930,10 @@ fn reserve_discovery_phase_work(
 ) -> Result<(), RecoveryExecutionError> {
     let framing_work =
         case_work_bound(framing_plan, ProtocolLimits::default())?.max(scan_bounds.framing);
-    profile.task_work = profile.task_work.checked_add(framing_work).ok_or_else(|| {
-        RecoveryExecutionError::InvalidPolicy(
-            "Case-wide framing discovery work cannot be represented".to_owned(),
-        )
-    })?;
+    profile.task_work = profile
+        .task_work
+        .checked_add(framing_work)
+        .ok_or_else(|| invalid_policy("Case-wide framing discovery work cannot be represented"))?;
     let initial_record_work =
         record_case_work_bound(record_plan, record_limits)?.max(scan_bounds.record);
     let post_framing_record_work = super::framing_discovery::post_framing_record_phase_work_bound(
@@ -1090,11 +945,7 @@ fn reserve_discovery_phase_work(
     )?;
     profile.record_phase_work = initial_record_work
         .checked_add(post_framing_record_work)
-        .ok_or_else(|| {
-            RecoveryExecutionError::InvalidPolicy(
-                "record discovery phase work cannot be represented".to_owned(),
-            )
-        })?;
+        .ok_or_else(|| invalid_policy("record discovery phase work cannot be represented"))?;
     Ok(())
 }
 
@@ -1105,11 +956,7 @@ fn task_input_work(
     tasks.iter().try_fold(0_usize, |total, task| {
         total
             .checked_add(task_input_bytes(bytes_per_input, task)?)
-            .ok_or_else(|| {
-                RecoveryExecutionError::InvalidPolicy(
-                    "scheduled child input work cannot be represented".to_owned(),
-                )
-            })
+            .ok_or_else(|| invalid_policy("scheduled child input work cannot be represented"))
     })
 }
 
@@ -1118,27 +965,20 @@ fn task_input_bytes(
     task: &RecoveryTask,
 ) -> Result<usize, RecoveryExecutionError> {
     let assessment_bytes = if matches!(task, RecoveryTask::TransformDiscovery) {
-        transform_discovery_scan_work_bound(input_bytes).ok_or_else(|| {
-            RecoveryExecutionError::InvalidPolicy(
-                "transform proposal scan work cannot be represented".to_owned(),
-            )
-        })?
+        transform_discovery_scan_work_bound(input_bytes)
+            .ok_or_else(|| invalid_policy("transform proposal scan work cannot be represented"))?
     } else {
         0
     };
-    input_bytes.checked_add(assessment_bytes).ok_or_else(|| {
-        RecoveryExecutionError::InvalidPolicy(
-            "scheduled input work cannot be represented".to_owned(),
-        )
-    })
+    input_bytes
+        .checked_add(assessment_bytes)
+        .ok_or_else(|| invalid_policy("scheduled input work cannot be represented"))
 }
 
 fn checked_work_sum(parts: &[usize]) -> Result<usize, RecoveryExecutionError> {
     parts.iter().try_fold(0_usize, |total, part| {
         total.checked_add(*part).ok_or_else(|| {
-            RecoveryExecutionError::InvalidPolicy(
-                "default work ceiling cannot represent all scheduled passes".to_owned(),
-            )
+            invalid_policy("default work ceiling cannot represent all scheduled passes")
         })
     })
 }

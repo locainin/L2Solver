@@ -191,8 +191,12 @@ fn compact_reports_if_needed(
     }
     for report in reports {
         report.analysis.report_details_complete = false;
-        let compact_report =
-            build_compact_report(&report.context, &report.analysis, report.work_bound_bytes)?;
+        let compact_report = build_report_body(
+            &report.context,
+            &report.analysis,
+            report.work_bound_bytes,
+            true,
+        )?;
         report.bytes = serde_json::to_vec(&compact_report).map_err(|source| {
             operational(
                 "compact record discovery report serialization failed",
@@ -208,8 +212,20 @@ impl Executor<'_> {
         &mut self,
     ) -> Result<Option<std::sync::Arc<RecordDiscoveryPlan>>, RecoveryExecutionError> {
         let snapshot = self.policy.record_discovery_snapshot.clone();
+        let finish_plan = |plan: &RecordDiscoveryPlan,
+                           limits: l2_workbench::protocol::RecordSchemaProposalLimits|
+         -> Result<
+            Option<std::sync::Arc<RecordDiscoveryPlan>>,
+            RecoveryExecutionError,
+        > {
+            Ok(Some(std::sync::Arc::new(apply_input_limits(
+                plan.clone(),
+                limits,
+            )?)))
+        };
         if let Some(snapshot) = &snapshot {
-            if !self.charge_record_case_scan(snapshot.scan_work())? {
+            let suffix_ok = self.charge_record_case_work(snapshot.scan_work())?;
+            if !suffix_ok {
                 self.omissions
                     .extend(super::input_omissions(&snapshot.plan));
                 return Ok(None);
@@ -217,26 +233,19 @@ impl Executor<'_> {
             let suffix_bound = snapshot.node_suffix_scan_bound(self.case)?;
             let remaining = self.record_case_scan_remaining()?;
             match preflight_scan(suffix_bound, remaining, || {
-                let (matches_case, work) = snapshot.inspect_case_suffix(self.case)?;
-                Ok((matches_case, work))
+                snapshot.inspect_case_suffix(self.case)
             })? {
-                ScanAdmission::Scanned { value: true, work } => {
-                    if !self.charge_record_case_scan(work)? {
+                ScanAdmission::Scanned { value, work } => {
+                    if !self.charge_record_case_work(work)? {
                         self.omissions
                             .extend(super::input_omissions(&snapshot.plan));
                         return Ok(None);
                     }
-                    let snapshot_plan = apply_input_limits(
-                        (*snapshot.plan).clone(),
-                        self.policy.record_schema_proposal_limits,
-                    )?;
-                    return Ok(Some(std::sync::Arc::new(snapshot_plan)));
-                }
-                ScanAdmission::Scanned { value: false, work } => {
-                    if !self.charge_record_case_scan(work)? {
-                        self.omissions
-                            .extend(super::input_omissions(&snapshot.plan));
-                        return Ok(None);
+                    if value {
+                        return finish_plan(
+                            &snapshot.plan,
+                            self.policy.record_schema_proposal_limits,
+                        );
                     }
                 }
                 ScanAdmission::Exhausted { requested } => {
@@ -247,7 +256,6 @@ impl Executor<'_> {
                 }
             }
         }
-
         let scan_bound = case_scan_work_bounds(self.case)?.record;
         let remaining = self.record_case_scan_remaining()?;
         let derived_discovery = &self.derived_discovery;
@@ -259,20 +267,15 @@ impl Executor<'_> {
             Ok((std::sync::Arc::new(plan), work))
         })?;
         match admission {
-            ScanAdmission::Scanned { value, work } => {
-                if self.charge_record_case_scan(work)? {
-                    let plan = apply_input_limits(
-                        (*value).clone(),
-                        self.policy.record_schema_proposal_limits,
-                    )?;
-                    Ok(Some(std::sync::Arc::new(plan)))
-                } else {
-                    if let Some(snapshot) = &snapshot {
-                        self.omissions
-                            .extend(super::input_omissions(&snapshot.plan));
-                    }
-                    Ok(None)
+            ScanAdmission::Scanned { value, work } if self.charge_record_case_work(work)? => {
+                finish_plan(&value, self.policy.record_schema_proposal_limits)
+            }
+            ScanAdmission::Scanned { .. } => {
+                if let Some(snapshot) = &snapshot {
+                    self.omissions
+                        .extend(super::input_omissions(&snapshot.plan));
                 }
+                Ok(None)
             }
             ScanAdmission::Exhausted { requested } => {
                 self.record_case_scan_exhausted(requested)?;
@@ -427,11 +430,7 @@ impl Executor<'_> {
             if inputs.is_empty() {
                 continue;
             }
-            let mut node_ids = Vec::new();
-            node_ids.try_reserve_exact(inputs.len()).map_err(|source| {
-                operational("record discovery input allocation failed", source)
-            })?;
-            node_ids.extend(inputs.iter().map(|input| input.node_id));
+            let node_ids = frame_node_ids(inputs, "record discovery input allocation failed")?;
             let result = if let Some(parents) = derived_parents {
                 let mut parent_child_pairs = Vec::new();
                 parent_child_pairs
@@ -470,43 +469,50 @@ impl Executor<'_> {
                 .ok_or(RecoveryError::InvariantFailure)?;
             register_record_funnel(self, key, application_inputs, result)?;
             if let Some(candidate_id) = candidate_id {
-                let omitted_frames = plan
-                    .cohort_omitted_frames
-                    .get(key)
-                    .copied()
-                    .unwrap_or_default();
-                let eligibility_omissions = plan
-                    .omissions
-                    .get(&Some(key.source_id.clone()))
-                    .map(RecordDiscoveryInputOmissions::eligibility_only)
-                    .unwrap_or_default();
-                let contexts = self.record_discoveries.entry(candidate_id).or_default();
-                if !contexts
-                    .iter()
-                    .any(|context| context.matches(key, inputs, application_inputs, omitted_frames))
-                {
-                    contexts.try_reserve(1).map_err(|source| {
-                        operational("record discovery context allocation failed", source)
-                    })?;
-                    contexts.push(RecordDiscoveryContext {
-                        key: key.clone(),
-                        inputs: inputs.clone(),
-                        application_inputs: Arc::from(application_inputs.clone()),
-                        sampling: LearningSample::SessionPrefix,
-                        omitted_frames,
-                        eligibility_omissions,
-                    });
-                }
+                let context = RecordDiscoveryContext {
+                    key: key.clone(),
+                    inputs: inputs.clone(),
+                    application_inputs: Arc::from(application_inputs.clone()),
+                    sampling: LearningSample::SessionPrefix,
+                    omitted_frames: plan
+                        .cohort_omitted_frames
+                        .get(key)
+                        .copied()
+                        .unwrap_or_default(),
+                    eligibility_omissions: plan
+                        .omissions
+                        .get(&Some(key.source_id.clone()))
+                        .map(RecordDiscoveryInputOmissions::eligibility_only)
+                        .unwrap_or_default(),
+                };
+                self.push_record_context(candidate_id, context, false)?;
             }
         }
         Ok(())
     }
 
-    fn charge_record_case_scan(
+    fn push_record_context(
         &mut self,
-        requested: usize,
-    ) -> Result<bool, RecoveryExecutionError> {
-        self.charge_record_case_work(requested)
+        candidate_id: RecoveryCandidateId,
+        context: RecordDiscoveryContext,
+        match_sampling: bool,
+    ) -> Result<(), RecoveryExecutionError> {
+        let contexts = self.record_discoveries.entry(candidate_id).or_default();
+        if !contexts.iter().any(|existing| {
+            (!match_sampling || existing.sampling == context.sampling)
+                && existing.matches(
+                    &context.key,
+                    &context.inputs,
+                    &context.application_inputs,
+                    context.omitted_frames,
+                )
+        }) {
+            contexts.try_reserve(1).map_err(|source| {
+                operational("record discovery context allocation failed", source)
+            })?;
+            contexts.push(context);
+        }
+        Ok(())
     }
 
     fn record_case_scan_remaining(&self) -> Result<usize, RecoveryExecutionError> {
@@ -657,11 +663,7 @@ impl Executor<'_> {
         else {
             return Ok(true);
         };
-        let mut node_ids = Vec::new();
-        node_ids
-            .try_reserve_exact(inputs.len())
-            .map_err(|source| operational("record suffix node allocation failed", source))?;
-        node_ids.extend(inputs.iter().map(|input| input.node_id));
+        let node_ids = frame_node_ids(&inputs, "record suffix node allocation failed")?;
         let task = RecoveryTask::RecordDiscovery;
         let outcome = self
             .coordinator
@@ -686,21 +688,7 @@ impl Executor<'_> {
             let mut later = context;
             later.inputs = inputs;
             later.sampling = LearningSample::SessionSuffix;
-            let contexts = self.record_discoveries.entry(candidate_id).or_default();
-            if !contexts.iter().any(|existing| {
-                existing.sampling == later.sampling
-                    && existing.matches(
-                        &later.key,
-                        &later.inputs,
-                        &later.application_inputs,
-                        later.omitted_frames,
-                    )
-            }) {
-                contexts.try_reserve(1).map_err(|source| {
-                    operational("record discovery context allocation failed", source)
-                })?;
-                contexts.push(later);
-            }
+            self.push_record_context(candidate_id, later, true)?;
         }
         Ok(true)
     }
@@ -783,7 +771,7 @@ impl Executor<'_> {
                 } else {
                     Vec::new()
                 };
-            let full_report = build_report(&context, &analysis, work_bound_bytes)?;
+            let full_report = build_report_body(&context, &analysis, work_bound_bytes, false)?;
             let bytes = serde_json::to_vec(&full_report).map_err(|source| {
                 operational("record discovery report serialization failed", source)
             })?;
@@ -833,7 +821,13 @@ impl Executor<'_> {
                 else {
                     return Err(RecoveryExecutionError::Evidence(evidence_error));
                 };
-                self.finish_record_report_quota(candidate_id, origins, resource, limit, used, 1)?;
+                self.finish_resource_exhausted(
+                    candidate_id,
+                    RecoveryTask::RecordDiscovery,
+                    origins,
+                    resource,
+                    (limit, used, 1),
+                )?;
                 Ok(None)
             }
             Err(error) => Err(error),
@@ -983,67 +977,31 @@ impl Executor<'_> {
         Ok(node_ids)
     }
 
-    fn finish_record_report_quota(
-        &mut self,
-        candidate_id: RecoveryCandidateId,
-        origins: &[u64],
-        resource: l2_workbench::recovery::RecoveryResource,
-        limit: usize,
-        used: usize,
-        requested: usize,
-    ) -> Result<(), RecoveryExecutionError> {
-        self.omissions.push(RecoveryOmission::ResourceExhausted {
-            task: RecoveryTask::RecordDiscovery,
-            input_node_ids: origins.to_vec(),
-            resource,
-            limit,
-            used,
-            requested,
-        });
-        self.finish(
-            candidate_id,
-            RecoveryResult::ResourceExhausted {
-                resource,
-                limit,
-                used,
-                requested,
-            },
-        )
-    }
-
     fn append_discovered_record_schema(
         context: &RecordDiscoveryContext,
         report_node: u64,
         schema: &RecordSchema,
         requests: &mut Vec<(Vec<u64>, l2_workbench::protocol::RecordSchema, u64)>,
     ) -> Result<(), RecoveryExecutionError> {
-        if matches!(&context.key.origin, RecordCohortOrigin::Relational { .. }) {
-            let mut node_ids = Vec::new();
-            node_ids
-                .try_reserve_exact(context.application_inputs.len())
-                .map_err(|source| {
-                    operational("relational record session allocation failed", source)
-                })?;
-            node_ids.extend(context.application_inputs.iter().map(|input| input.node_id));
+        let mut push_group = |frames: &[RecordFrameInput], msg: &'static str| {
+            let node_ids = frame_node_ids(frames, msg)?;
             requests
                 .try_reserve(1)
                 .map_err(|source| operational("record schema queue allocation failed", source))?;
             requests.push((node_ids, schema.clone(), report_node));
-            return Ok(());
+            Ok::<(), RecoveryExecutionError>(())
+        };
+        if matches!(&context.key.origin, RecordCohortOrigin::Relational { .. }) {
+            return push_group(
+                &context.application_inputs,
+                "relational record session allocation failed",
+            );
         }
         for session in context
             .application_inputs
             .chunk_by(|left, right| left.session_node_id == right.session_node_id)
         {
-            let mut node_ids = Vec::new();
-            node_ids
-                .try_reserve_exact(session.len())
-                .map_err(|source| operational("record schema session allocation failed", source))?;
-            node_ids.extend(session.iter().map(|input| input.node_id));
-            requests
-                .try_reserve(1)
-                .map_err(|source| operational("record schema queue allocation failed", source))?;
-            requests.push((node_ids, schema.clone(), report_node));
+            push_group(session, "record schema session allocation failed")?;
         }
         Ok(())
     }
@@ -1144,65 +1102,51 @@ impl Executor<'_> {
         if analysis.search_exhaustive_within_plan && analysis.report_details_complete {
             return;
         }
-        let omitted_candidates = analysis.strategies.as_ref().and_then(|strategies| {
-            let mut total = 0_usize;
-            let mut had_count = false;
-            for report in strategy_reports(strategies) {
-                let count = report
-                    .discovery
-                    .as_ref()
-                    .and_then(|item| item.unexamined_combinations)
-                    .or(report.proposal.omitted_schema_combinations);
-                if let Some(count) = count {
-                    total = total.checked_add(count)?;
-                    had_count = true;
-                }
+        let mut omitted_candidates: Option<usize> = Some(0);
+        let mut had_count = false;
+        let (mut fields, mut pairs, mut lengths, mut survivors, mut falsifications) =
+            (0usize, 0usize, 0usize, 0usize, 0usize);
+        for report in analysis.strategies.iter().flat_map(strategy_reports) {
+            let discovery = report.discovery.as_ref();
+            if let Some(count) = discovery
+                .and_then(|item| item.unexamined_combinations)
+                .or(report.proposal.omitted_schema_combinations)
+            {
+                omitted_candidates = omitted_candidates.and_then(|total| total.checked_add(count));
+                had_count = true;
             }
-            had_count.then_some(total)
-        });
-        let (omitted_field_checks, omitted_pair_checks, omitted_length_checks) = analysis
-            .strategies
-            .as_ref()
-            .map_or((0, 0, 0), |strategies| {
-                strategy_reports(strategies).fold((0_usize, 0_usize, 0_usize), |totals, report| {
-                    (
-                        totals
-                            .0
-                            .saturating_add(report.proposal.omitted_field_checks),
-                        totals.1.saturating_add(report.proposal.omitted_pair_checks),
-                        totals
-                            .2
-                            .saturating_add(report.proposal.omitted_length_checks),
-                    )
-                })
-            });
-        let (omitted_survivors, omitted_falsification_examples) =
-            analysis.strategies.as_ref().map_or((0, 0), |strategies| {
-                strategy_reports(strategies).fold((0_usize, 0_usize), |totals, report| {
-                    let discovery = report.discovery.as_ref();
-                    (
-                        totals
-                            .0
-                            .saturating_add(discovery.map_or(0, |item| item.omitted_survivors)),
-                        totals.1.saturating_add(
-                            discovery.map_or(0, |item| item.omitted_falsification_examples),
-                        ),
-                    )
-                })
-            });
+            fields = fields.saturating_add(report.proposal.omitted_field_checks);
+            pairs = pairs.saturating_add(report.proposal.omitted_pair_checks);
+            lengths = lengths.saturating_add(report.proposal.omitted_length_checks);
+            if let Some(item) = discovery {
+                survivors = survivors.saturating_add(item.omitted_survivors);
+                falsifications = falsifications.saturating_add(item.omitted_falsification_examples);
+            }
+        }
         self.omissions
             .push(RecoveryOmission::RecordDiscoveryAnalysis {
                 source_id: context.key.source_id.clone(),
                 search_exhaustive_within_plan: analysis.search_exhaustive_within_plan,
                 report_details_complete: analysis.report_details_complete,
-                omitted_candidates,
-                omitted_survivors,
-                omitted_falsification_examples,
-                omitted_field_checks,
-                omitted_pair_checks,
-                omitted_length_checks,
+                omitted_candidates: had_count.then_some(omitted_candidates).flatten(),
+                omitted_survivors: survivors,
+                omitted_falsification_examples: falsifications,
+                omitted_field_checks: fields,
+                omitted_pair_checks: pairs,
+                omitted_length_checks: lengths,
             });
     }
+}
+
+fn frame_node_ids(
+    frames: &[RecordFrameInput],
+    message: &'static str,
+) -> Result<Vec<u64>, RecoveryExecutionError> {
+    let mut ids = Vec::new();
+    ids.try_reserve_exact(frames.len())
+        .map_err(|source| operational(message, source))?;
+    ids.extend(frames.iter().map(|input| input.node_id));
+    Ok(ids)
 }
 
 fn family_report_origins(
@@ -1211,11 +1155,11 @@ fn family_report_origins(
     if report.analysis.family_selection.is_none() {
         return Ok(None);
     }
-    let mut ids = Vec::new();
-    ids.try_reserve_exact(report.context.inputs.len())
-        .map_err(|source| operational("family report origin allocation failed", source))?;
-    ids.extend(report.context.inputs.iter().map(|input| input.node_id));
-    Ok(Some(ids))
+    frame_node_ids(
+        &report.context.inputs,
+        "family report origin allocation failed",
+    )
+    .map(Some)
 }
 
 fn register_record_funnel(
@@ -1243,31 +1187,33 @@ fn register_record_funnel(
     )
 }
 
-fn build_compact_report(
+fn build_report_body(
     context: &RecordDiscoveryContext,
     analysis: &RecordAnalysis,
     requested_work: usize,
+    compact: bool,
 ) -> Result<Value, RecoveryExecutionError> {
-    let scope = serde_json::from_str::<Value>(&context.key.scope_json)
-        .map_err(|source| operational("record discovery scope could not be decoded", source))?;
-    let endpoints = serde_json::from_str::<Value>(&context.key.endpoints_json)
-        .map_err(|source| operational("record discovery endpoints could not be decoded", source))?;
-    let framing_rule = serde_json::from_str::<Value>(&context.key.framing_rule_json)
-        .map_err(|source| operational("record discovery rule could not be decoded", source))?;
-    let (
-        omitted_input_frame_descriptors,
-        omitted_schema_proposals,
-        omitted_surviving_schemas,
-        omitted_falsification_details,
-    ) = report_detail_counts(analysis, context);
-    let input_frame_refs =
-        report_input_frame_refs(&context.inputs, analysis.partition.training_count);
+    let decode = |raw: &str, label: &'static str| {
+        serde_json::from_str::<Value>(raw).map_err(|source| operational(label, source))
+    };
+    let scope = decode(
+        &context.key.scope_json,
+        "record discovery scope could not be decoded",
+    )?;
+    let endpoints = decode(
+        &context.key.endpoints_json,
+        "record discovery endpoints could not be decoded",
+    )?;
+    let framing_rule = decode(
+        &context.key.framing_rule_json,
+        "record discovery rule could not be decoded",
+    )?;
     let mut report = json!({
         "version":REPORT_VERSION,
         "case_scope":"current_case",
         "result":analysis.result,
         "search_exhaustive_within_plan":analysis.search_exhaustive_within_plan,
-        "report_details_complete":false,
+        "report_details_complete":!compact && analysis.report_details_complete,
         "no_candidate_reason":analysis.no_candidate_reason,
         "strategy_omission":analysis.strategy_omission,
         "strategy_not_run_reason":analysis.strategy_not_run_reason,
@@ -1279,19 +1225,67 @@ fn build_compact_report(
             "framing_rule":framing_rule,
         },
         "partition":report_partition(context, analysis),
-        "input_frame_refs":input_frame_refs,
+        "input_frame_refs":report_input_frame_refs(&context.inputs, analysis.partition.training_count),
         "input_omissions":report_input_omissions(context),
         "application":report_application(context, analysis),
-        "report_detail_omissions":{
-            "input_frame_descriptors":omitted_input_frame_descriptors,
-            "schema_proposal_details":omitted_schema_proposals,
-            "schema_survivor_details":omitted_surviving_schemas,
-            "schema_falsification_details":omitted_falsification_details,
-        },
         "work_bound_bytes":requested_work,
     });
+    let object = report
+        .as_object_mut()
+        .ok_or(RecoveryError::InvariantFailure)?;
+    insert_report_strategy_details(object, context, analysis, compact);
     add_family_details(&mut report, analysis)?;
     Ok(report)
+}
+
+fn insert_report_strategy_details(
+    object: &mut serde_json::Map<String, Value>,
+    context: &RecordDiscoveryContext,
+    analysis: &RecordAnalysis,
+    compact: bool,
+) {
+    if compact {
+        let (frames, proposals, survivors, falsifications) =
+            report_detail_counts(analysis, context);
+        object.insert(
+            "report_detail_omissions".to_owned(),
+            json!({
+                "input_frame_descriptors":frames,
+                "schema_proposal_details":proposals,
+                "schema_survivor_details":survivors,
+                "schema_falsification_details":falsifications,
+            }),
+        );
+        return;
+    }
+    let fixed_layout = analysis.strategies.as_ref().map(|s| &s.fixed_layout);
+    object.insert(
+        "schema_proposal".to_owned(),
+        json!(fixed_layout.map(|report| proposal_json(&report.proposal))),
+    );
+    object.insert(
+        "schema_discovery".to_owned(),
+        json!(
+            fixed_layout
+                .and_then(|report| report.discovery.as_ref())
+                .map(discovery_json)
+        ),
+    );
+    object.insert(
+        "repeated_boundary_analysis".to_owned(),
+        json!(
+            analysis
+                .strategies
+                .as_ref()
+                .and_then(|s| s.repeated_boundaries.as_ref())
+                .map(|report| {
+                    json!({
+                        "proposal":proposal_json(&report.proposal),
+                        "discovery":report.discovery.as_ref().map(discovery_json),
+                    })
+                })
+        ),
+    );
 }
 
 fn report_detail_counts(
@@ -1476,66 +1470,6 @@ fn message_refs<'a>(
     Ok(messages)
 }
 
-fn build_report(
-    context: &RecordDiscoveryContext,
-    analysis: &RecordAnalysis,
-    requested_work: usize,
-) -> Result<Value, RecoveryExecutionError> {
-    let scope: Value = serde_json::from_str(&context.key.scope_json)
-        .map_err(|source| operational("record discovery scope could not be decoded", source))?;
-    let endpoints: Value = serde_json::from_str(&context.key.endpoints_json)
-        .map_err(|source| operational("record discovery endpoints could not be decoded", source))?;
-    let framing_rule: Value = serde_json::from_str(&context.key.framing_rule_json)
-        .map_err(|source| operational("record discovery rule could not be decoded", source))?;
-    let input_frame_refs =
-        report_input_frame_refs(&context.inputs, analysis.partition.training_count);
-    let fixed_layout = analysis
-        .strategies
-        .as_ref()
-        .map(|strategies| &strategies.fixed_layout);
-    let schema_proposal = fixed_layout.map(|report| proposal_json(&report.proposal));
-    let schema_discovery = fixed_layout
-        .and_then(|report| report.discovery.as_ref())
-        .map(discovery_json);
-    let repeated_boundary_analysis = analysis
-        .strategies
-        .as_ref()
-        .and_then(|strategies| strategies.repeated_boundaries.as_ref())
-        .map(|report| {
-            json!({
-                "proposal":proposal_json(&report.proposal),
-                "discovery":report.discovery.as_ref().map(discovery_json),
-            })
-        });
-    let mut report = json!({
-        "version":REPORT_VERSION,
-        "case_scope":"current_case",
-        "result":analysis.result,
-        "search_exhaustive_within_plan":analysis.search_exhaustive_within_plan,
-        "report_details_complete":analysis.report_details_complete,
-        "no_candidate_reason":analysis.no_candidate_reason,
-        "strategy_omission":analysis.strategy_omission,
-        "strategy_not_run_reason":analysis.strategy_not_run_reason,
-        "cohort":{
-            "source_id":context.key.source_id,
-            "scope":scope,
-            "endpoints":endpoints,
-            "direction":context.key.direction,
-            "framing_rule":framing_rule,
-        },
-        "partition":report_partition(context, analysis),
-        "input_frame_refs":input_frame_refs,
-        "input_omissions":report_input_omissions(context),
-        "application":report_application(context, analysis),
-        "schema_proposal":schema_proposal,
-        "schema_discovery":schema_discovery,
-        "repeated_boundary_analysis":repeated_boundary_analysis,
-        "work_bound_bytes":requested_work,
-    });
-    add_family_details(&mut report, analysis)?;
-    Ok(report)
-}
-
 fn add_family_details(
     report: &mut Value,
     analysis: &RecordAnalysis,
@@ -1588,6 +1522,12 @@ fn report_application(context: &RecordDiscoveryContext, analysis: &RecordAnalysi
     })
 }
 
+fn application_session_count(inputs: &[RecordFrameInput]) -> usize {
+    inputs
+        .chunk_by(|left, right| left.session_node_id == right.session_node_id)
+        .count()
+}
+
 fn report_input_frame_refs(inputs: &[RecordFrameInput], training_count: usize) -> Vec<Value> {
     inputs
         .iter()
@@ -1601,12 +1541,6 @@ fn report_input_frame_refs(inputs: &[RecordFrameInput], training_count: usize) -
             json!([input.node_id, partition.as_str()])
         })
         .collect()
-}
-
-fn application_session_count(inputs: &[RecordFrameInput]) -> usize {
-    inputs
-        .chunk_by(|left, right| left.session_node_id == right.session_node_id)
-        .count()
 }
 
 fn proposal_json(report: &RecordSchemaProposalReport) -> Value {
@@ -1691,33 +1625,12 @@ fn operational(
 ) -> RecoveryExecutionError {
     RecoveryExecutionError::Operational {
         stage: RecoveryStage::RecordDiscovery,
-        source: Box::new(RecordDiscoveryReportError {
-            message,
-            source: Box::new(source),
-        }),
+        source: Box::new(std::io::Error::other(format!("{message}: {source}"))),
     }
 }
 
 fn invalid_discovery_policy(message: impl std::fmt::Display) -> RecoveryExecutionError {
     RecoveryExecutionError::InvalidPolicy(format!("record discovery could not run: {message}"))
-}
-
-#[derive(Debug)]
-struct RecordDiscoveryReportError {
-    message: &'static str,
-    source: Box<dyn std::error::Error>,
-}
-
-impl std::fmt::Display for RecordDiscoveryReportError {
-    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        write!(formatter, "{}: {}", self.message, self.source)
-    }
-}
-
-impl std::error::Error for RecordDiscoveryReportError {
-    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
-        Some(self.source.as_ref())
-    }
 }
 
 #[cfg(test)]

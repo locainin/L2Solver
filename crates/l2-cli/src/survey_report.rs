@@ -72,6 +72,11 @@ fn write_overview(
         .filter(|entry| entry.status == CoverageStatus::Tested)
         .count();
     let (high, medium, low, info) = severity_counts(report);
+    let analysis = if report.collection_complete() {
+        "COMPLETE"
+    } else {
+        "INCOMPLETE"
+    };
     writeln!(output, "Source label {}", source_label.escape_debug())?;
     if let Some(interface) = interface {
         writeln!(output, "Interface    {}", interface.escape_debug())?;
@@ -79,12 +84,7 @@ fn write_overview(
     writeln!(output, "Role         {role}")?;
     writeln!(
         output,
-        "Analysis     {} ({} frames)",
-        if report.collection_complete() {
-            "COMPLETE"
-        } else {
-            "INCOMPLETE"
-        },
+        "Analysis     {analysis} ({} frames)",
         report.quality.frames
     )?;
     writeln!(
@@ -129,19 +129,11 @@ fn write_findings_compact(
     for finding in &report.findings {
         writeln!(
             output,
-            "{:5} {}  {}",
+            "{:5} {}  {}\n      Expected  {}\n      Observed  {}",
             format!("{:?}", finding.severity).to_uppercase(),
             finding.check_id.escape_debug(),
-            finding.title.escape_debug()
-        )?;
-        writeln!(
-            output,
-            "      Expected  {}",
-            finding.expected.escape_debug()
-        )?;
-        writeln!(
-            output,
-            "      Observed  {}",
+            finding.title.escape_debug(),
+            finding.expected.escape_debug(),
             finding.observed.escape_debug()
         )?;
         if include_evidence {
@@ -173,19 +165,11 @@ fn write_attack_surface(
         neighbors = neighbors.saturating_add(interface.neighbors.len());
         has_stp |= interface.stp_frames > 0;
         for vlan in &interface.vlans {
-            for vid in vlan.vids() {
-                match vid {
-                    Vid::PriorityTagged => {
-                        vlans.insert(String::from("priority-tagged"));
-                    }
-                    Vid::Vlan(id) => {
-                        vlans.insert(id.get().to_string());
-                    }
-                    Vid::Reserved => {
-                        vlans.insert(String::from("reserved-4095"));
-                    }
-                }
-            }
+            vlans.extend(vlan.vids().map(|vid| match vid {
+                Vid::PriorityTagged => String::from("priority-tagged"),
+                Vid::Vlan(id) => id.get().to_string(),
+                Vid::Reserved => String::from("reserved-4095"),
+            }));
         }
         protocols.extend(
             interface
@@ -197,29 +181,13 @@ fn write_attack_surface(
     if untagged {
         vlans.insert(String::from("untagged"));
     }
-    writeln!(
-        output,
-        "VLANs        {}",
-        if vlans.is_empty() {
-            String::from("none observed")
-        } else {
-            vlans.into_iter().collect::<Vec<_>>().join(", ")
-        }
-    )?;
+    writeln!(output, "VLANs        {}", join_or(vlans, "none observed"))?;
     writeln!(output, "Neighbors    {neighbors} LLDP")?;
-    writeln!(
-        output,
-        "STP          {}",
-        if has_stp { "observed" } else { "not observed" }
-    )?;
+    writeln!(output, "STP          {}", observed_label(has_stp))?;
     writeln!(
         output,
         "Protocols    {}",
-        if protocols.is_empty() {
-            String::from("none fingerprinted")
-        } else {
-            protocols.into_iter().collect::<Vec<_>>().join(", ")
-        }
+        join_or(protocols, "none fingerprinted")
     )?;
     for exposure in &report.exposures {
         writeln!(
@@ -237,6 +205,18 @@ fn write_attack_surface(
         }
     }
     Ok(())
+}
+
+fn join_or(items: BTreeSet<String>, empty: &str) -> String {
+    if items.is_empty() {
+        String::from(empty)
+    } else {
+        items.into_iter().collect::<Vec<_>>().join(", ")
+    }
+}
+
+const fn observed_label(observed: bool) -> &'static str {
+    if observed { "observed" } else { "not observed" }
 }
 
 fn write_not_tested(
@@ -500,16 +480,8 @@ fn write_interface(
     }
     writeln!(
         output,
-        "\n  Untagged: {}",
-        if interface.untagged_packet.is_some() {
-            "observed"
-        } else {
-            "not observed"
-        }
-    )?;
-    writeln!(
-        output,
-        "  Source MACs: {}",
+        "\n  Untagged: {}\n  Source MACs: {}",
+        observed_label(interface.untagged_packet.is_some()),
         interface.macs.join(", ").escape_debug()
     )?;
     write_neighbors(interface, output)?;

@@ -1,7 +1,7 @@
 //! Admit retained vectors and strings before allocating their storage
 
 use l2_workbench::job::MemoryLease;
-use std::error::Error;
+use std::{collections::TryReserveError, error::Error};
 
 pub fn grow_vec_optional<T>(
     values: &mut Vec<T>,
@@ -57,15 +57,9 @@ pub fn grow_vec<T>(
     memory: &mut MemoryLease,
     additional: usize,
 ) -> Result<(), Box<dyn Error>> {
-    let needed = values
-        .len()
-        .checked_add(additional)
-        .ok_or("retained vector size overflows")?;
-    if needed <= values.capacity() {
-        return Ok(());
-    }
-    let wanted = values.capacity().saturating_mul(2).max(4).max(needed);
-    grow_vec_to(values, memory, wanted)
+    grow_vec_with(values, memory, additional, |cap, needed| {
+        cap.saturating_mul(2).max(4).max(needed)
+    })
 }
 
 pub fn grow_vec_exact<T>(
@@ -73,6 +67,15 @@ pub fn grow_vec_exact<T>(
     memory: &mut MemoryLease,
     additional: usize,
 ) -> Result<(), Box<dyn Error>> {
+    grow_vec_with(values, memory, additional, |_, needed| needed)
+}
+
+fn grow_vec_with<T>(
+    values: &mut Vec<T>,
+    memory: &mut MemoryLease,
+    additional: usize,
+    target_capacity: impl FnOnce(usize, usize) -> usize,
+) -> Result<(), Box<dyn Error>> {
     let needed = values
         .len()
         .checked_add(additional)
@@ -80,76 +83,115 @@ pub fn grow_vec_exact<T>(
     if needed <= values.capacity() {
         return Ok(());
     }
-    grow_vec_to(values, memory, needed)
-}
-
-fn grow_vec_to<T>(
-    values: &mut Vec<T>,
-    memory: &mut MemoryLease,
-    wanted: usize,
-) -> Result<(), Box<dyn Error>> {
     let old = values
         .capacity()
         .checked_mul(std::mem::size_of::<T>())
         .ok_or("retained vector capacity overflows")?;
+    let wanted = target_capacity(values.capacity(), needed);
     let requested = wanted
         .checked_mul(std::mem::size_of::<T>())
         .ok_or("retained vector capacity overflows")?;
-    let before = memory.bytes();
-    // The new allocation is admitted while the old vector is still live
-    charge(memory, requested)?;
-    let mut next = Vec::new();
-    if let Err(error) = next.try_reserve_exact(wanted) {
-        drop(next);
-        memory.try_resize(before)?;
-        return Err(Box::new(error));
-    }
-    let admitted = next
-        .capacity()
-        .checked_mul(std::mem::size_of::<T>())
-        .and_then(|bytes| u64::try_from(bytes).ok())
-        .and_then(|bytes| before.checked_add(bytes));
-    let Some(admitted) = admitted else {
-        drop(next);
-        memory.try_resize(before)?;
-        return Err("retained vector memory overflows".into());
-    };
-    if let Err(error) = memory.try_resize(admitted) {
-        drop(next);
-        memory.try_resize(before)?;
-        return Err(Box::new(error));
-    }
+    let (mut next, admitted) = admit_buffer(
+        memory,
+        requested,
+        || {
+            let mut next = Vec::new();
+            next.try_reserve_exact(wanted)?;
+            let bytes = next.capacity().checked_mul(std::mem::size_of::<T>());
+            Ok((next, bytes))
+        },
+        "retained vector memory overflows",
+    )?;
     next.append(values);
     *values = next;
-    let remaining = admitted
-        .checked_sub(u64::try_from(old)?)
-        .ok_or("retained vector charge is inconsistent")?;
-    memory.try_resize(remaining)?;
-    Ok(())
+    release_old(
+        memory,
+        admitted,
+        old,
+        "retained vector charge is inconsistent",
+    )
+}
+
+pub fn grow_string(
+    value: &mut String,
+    memory: &mut MemoryLease,
+    wanted: usize,
+    overflow_message: &'static str,
+    charge_message: &'static str,
+) -> Result<(), Box<dyn Error>> {
+    let old = value.capacity();
+    let (mut next, admitted) = admit_buffer(
+        memory,
+        wanted,
+        || {
+            let mut next = String::new();
+            next.try_reserve_exact(wanted)?;
+            let bytes = Some(next.capacity());
+            Ok((next, bytes))
+        },
+        overflow_message,
+    )?;
+    next.push_str(value);
+    let previous = std::mem::replace(value, next);
+    drop(previous);
+    release_old(memory, admitted, old, charge_message)
 }
 
 pub fn copy_message(value: &str, memory: &mut MemoryLease) -> Result<String, Box<dyn Error>> {
-    let before = memory.bytes();
-    charge(memory, value.len())?;
-    let mut copy = String::new();
-    if let Err(error) = copy.try_reserve_exact(value.len()) {
-        drop(copy);
-        memory.try_resize(before)?;
-        return Err(Box::new(error));
-    }
-    let admitted = u64::try_from(copy.capacity())
-        .ok()
-        .and_then(|bytes| before.checked_add(bytes));
-    let Some(admitted) = admitted else {
-        drop(copy);
-        memory.try_resize(before)?;
-        return Err("retained string memory overflows".into());
-    };
-    if let Err(error) = memory.try_resize(admitted) {
-        drop(copy);
-        memory.try_resize(before)?;
-        return Err(Box::new(error));
-    }
+    let (mut copy, _) = admit_buffer(
+        memory,
+        value.len(),
+        || {
+            let mut copy = String::new();
+            copy.try_reserve_exact(value.len())?;
+            let bytes = Some(copy.capacity());
+            Ok((copy, bytes))
+        },
+        "retained string memory overflows",
+    )?;
     copy.push_str(value);
     Ok(copy)
+}
+
+fn admit_buffer<C>(
+    memory: &mut MemoryLease,
+    requested: usize,
+    reserve: impl FnOnce() -> Result<(C, Option<usize>), TryReserveError>,
+    overflow_message: &'static str,
+) -> Result<(C, u64), Box<dyn Error>> {
+    let before = memory.bytes();
+    // The new allocation is admitted while the old buffer is still live
+    charge(memory, requested)?;
+    let (buffer, actual_bytes) = match reserve() {
+        Ok(result) => result,
+        Err(error) => {
+            memory.try_resize(before)?;
+            return Err(Box::new(error));
+        }
+    };
+    let Some(admitted) = actual_bytes
+        .and_then(|bytes| u64::try_from(bytes).ok())
+        .and_then(|bytes| before.checked_add(bytes))
+    else {
+        drop(buffer);
+        memory.try_resize(before)?;
+        return Err(overflow_message.into());
+    };
+    if let Err(error) = memory.try_resize(admitted) {
+        drop(buffer);
+        memory.try_resize(before)?;
+        return Err(Box::new(error));
+    }
+    Ok((buffer, admitted))
+}
+
+fn release_old(
+    memory: &mut MemoryLease,
+    admitted: u64,
+    old: usize,
+    message: &'static str,
+) -> Result<(), Box<dyn Error>> {
+    let remaining = admitted.checked_sub(u64::try_from(old)?).ok_or(message)?;
+    memory.try_resize(remaining)?;
+    Ok(())
 }
