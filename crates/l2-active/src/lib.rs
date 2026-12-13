@@ -3,8 +3,10 @@
 #![forbid(unsafe_code)]
 
 mod arp;
+pub mod canary;
 mod cisco_snap;
 pub mod dhcp;
+pub mod dhcpv6;
 pub mod discovery;
 pub mod dot1x;
 mod error;
@@ -16,6 +18,7 @@ pub mod mpls;
 mod ndp;
 mod neighbor;
 mod report;
+pub mod router;
 mod session;
 pub mod stp;
 pub mod switching;

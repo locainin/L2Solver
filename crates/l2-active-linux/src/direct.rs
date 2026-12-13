@@ -128,6 +128,8 @@ impl DirectLink {
             crate::listen::join(socket, pinned.identity.ifindex(), kind)?
         } else if matches!(intent.kind(), IntentKind::Dot1x) {
             crate::listen::join_pae(socket, pinned.identity.ifindex())?
+        } else if matches!(intent.kind(), IntentKind::RouterSolicit { .. }) {
+            crate::listen::join_ipv6_all_nodes(socket, pinned.identity.ifindex())?
         } else {
             socket
         };
@@ -476,6 +478,26 @@ fn verify_admission(
                 deadline,
                 cancelled,
             )?;
+        }
+    } else if let IntentKind::RouterSolicit { source } | IntentKind::Dhcpv6 { source, .. } =
+        intent.kind()
+    {
+        let current = crate::ndp::discover_until(selector, deadline, cancelled)?;
+        if current.interface().identity() != info.identity() {
+            return Err(io::Error::other("interface changed during IPv6 admission"));
+        }
+        if current.interface().vlan() != info.vlan() {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                crate::VlanScopeChanged,
+            ));
+        }
+        let (mac, verified_source) = crate::ndp::select_link_local(&current, Some(*source))?;
+        if mac != intent.source_mac() || verified_source != *source {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "IPv6 link-local request does not match the selected interface assignment",
+            ));
         }
     }
     Ok(())
