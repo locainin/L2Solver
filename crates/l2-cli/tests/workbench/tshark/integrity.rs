@@ -208,7 +208,8 @@ fn retained_snapshot_inode_and_mutation() -> Result<(), Box<dyn Error>> {
     assert_eq!(snapshot.identity.sha256, identity.sha256);
 
     // Modifying the held inode itself must be rejected
-    let error = snapshot_retained(&mut held, &identity, &workspace, deadline, None)
+    let retry_workspace = Workspace::new(Some(directory.path()))?;
+    let error = snapshot_retained(&mut held, &identity, &retry_workspace, deadline, None)
         .err()
         .ok_or("changed retained bytes were accepted")?;
     assert!(error.to_string().contains("retained source"));
