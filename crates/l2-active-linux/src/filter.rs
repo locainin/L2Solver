@@ -59,6 +59,9 @@ enum Label {
     EapGroup,
     EapLocal,
     EapType,
+    RaAllNodes,
+    RaLocal,
+    RaBody,
 }
 
 #[derive(Clone, Copy)]
@@ -219,6 +222,22 @@ fn instructions(intent: &Intent) -> io::Result<Vec<BpfInstruction>> {
             mpls::mpls(&mut program, intent.source_mac().bytes());
         }
         IntentKind::Listen(ListenKind::Isl) => isl::isl(&mut program),
+        IntentKind::Listen(ListenKind::Canary) => {
+            canary_rx(&mut program, intent.source_mac().bytes());
+        }
+        IntentKind::RouterSolicit { .. } => {
+            router_solicit(&mut program, intent.source_mac().bytes());
+        }
+        IntentKind::Dhcpv6 {
+            source,
+            transaction,
+        } => dhcpv6(
+            &mut program,
+            source.octets(),
+            *transaction,
+            intent.source_mac().bytes(),
+        ),
+        IntentKind::CanaryTx { .. } => program.jump(Label::Reject),
     }
     program.finish()
 }
@@ -397,6 +416,57 @@ fn dot1x(program: &mut Program, local: [u8; 6]) {
     program.emit(LOAD_BYTE, 18);
     program.require(EQUAL, 1);
     program.accept();
+}
+
+fn router_solicit(program: &mut Program, local: [u8; 6]) {
+    let (prefix, suffix) = mac_parts(local);
+    ethernet_type(program, 0x86dd);
+    // Router Advertisements arrive either unicast to local MAC or to all-nodes multicast
+    program.emit(LOAD_WORD, 0);
+    program.branch(
+        EQUAL,
+        0x3333_0000,
+        Some(Label::RaAllNodes),
+        Some(Label::RaLocal),
+    );
+    program.mark(Label::RaAllNodes);
+    program.emit(LOAD_HALF, 4);
+    program.require(EQUAL, 1);
+    program.jump(Label::RaBody);
+    program.mark(Label::RaLocal);
+    program.require(EQUAL, prefix);
+    program.emit(LOAD_HALF, 4);
+    program.require(EQUAL, suffix);
+    program.mark(Label::RaBody);
+    program.emit(LOAD_BYTE, 20);
+    program.require(EQUAL, 58);
+    program.emit(LOAD_BYTE, 54);
+    program.require(EQUAL, 134);
+    program.accept();
+}
+
+fn dhcpv6(program: &mut Program, source: [u8; 16], transaction: [u8; 3], local: [u8; 6]) {
+    ethernet_type(program, 0x86dd);
+    local_address(program, local);
+    // UDP (17) carrying DHCPv6 Advertise (2) + matching 24-bit XID to our link-local source
+    program.emit(LOAD_BYTE, 20);
+    program.require(EQUAL, 17);
+    ipv6_address(program, 38, source);
+    program.emit(LOAD_HALF, 54);
+    program.require(EQUAL, 547);
+    program.emit(LOAD_HALF, 56);
+    program.require(EQUAL, 546);
+    program.emit(LOAD_WORD, 62);
+    program.require(
+        EQUAL,
+        u32::from_be_bytes([2, transaction[0], transaction[1], transaction[2]]),
+    );
+    program.accept();
+}
+
+fn canary_rx(program: &mut Program, local: [u8; 6]) {
+    ethernet_type(program, u32::from(l2_canary::ETHER_TYPE));
+    local_or_broadcast(program, local);
 }
 
 fn local_or_broadcast(program: &mut Program, local: [u8; 6]) {
