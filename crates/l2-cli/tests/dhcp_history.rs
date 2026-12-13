@@ -159,7 +159,8 @@ fn direct_exchanges_check_status_and_client() -> Result<()> {
         (5, v6(3, 5, &[])),
         (6, v6(3, 7, &[0, 13, 0, 2, 0, 3])),
         (7, v6(4, 6, &[])),
-        (8, v6(4, 7, &[0, 13, 0, 2, 0])),
+        // Well-framed status-code option with an invalid 1-byte payload counts as invalid_options
+        (8, v6(4, 7, &[0, 13, 0, 1, 0])),
     ])?;
     for name in ["v6_solicit", "v6_request"] {
         assert_eq!(
