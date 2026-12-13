@@ -1,7 +1,7 @@
 use l2_workbench::{
     artifact::{
-        self, AnalysisReceipt, CodeLinkLimits, CodeLinkSourceChecks, CodeLinkStatus,
-        RuntimeModuleMap, RuntimeModuleMapping,
+        self, AnalysisReceipt, CodeLinkError, CodeLinkLimits, CodeLinkReport, CodeLinkSourceChecks,
+        CodeLinkStatus, RuntimeModuleMap, RuntimeModuleMapping,
     },
     endpoint::{
         IoDirection, TraceCodeFrame, TraceCorrelation, TraceIoEvent, TraceIoReport,
@@ -15,510 +15,308 @@ mod scaling;
 mod source_verification;
 
 const NO_XREFS: &[u8] = b"[]";
+type TestResult<T = ()> = Result<T, Box<dyn Error>>;
+
+const fn default_mapping() -> RuntimeModuleMapping {
+    RuntimeModuleMapping {
+        runtime_start: 0x7000_0000,
+        runtime_end: 0x7000_0010,
+        file_offset: 0x100,
+    }
+}
+
+fn link_default(
+    binary: &[u8],
+    receipt: &AnalysisReceipt,
+    module_map: &RuntimeModuleMap,
+    trace: &TraceIoReport,
+    correlations: &[TraceCorrelation],
+    mapping_source_bytes: Option<&[u8]>,
+    limits: CodeLinkLimits,
+) -> Result<CodeLinkReport, Box<dyn Error>> {
+    let doc_hash = l2_workbench::sha256(&serde_json::to_vec(module_map)?);
+    let sources = CodeLinkSourceChecks {
+        mapping_document_sha256: &doc_hash,
+        binary_bytes: Some(binary),
+        mapping_source_bytes,
+    };
+    Ok(artifact::link_code_to_trace(
+        receipt,
+        module_map,
+        trace,
+        correlations,
+        &sources,
+        limits,
+    )?)
+}
 
 #[test]
-fn relocated_stack_exact_packet_ranges() -> Result<(), Box<dyn Error>> {
+fn relocated_stack_exact_packet_ranges_and_budget_omissions() -> TestResult {
     let binary = super::support::minimal_elf()?;
     let receipt = receipt_for(&binary)?;
     let mapping_source = b"00400000-00401000 r-xp 00000100 /sample/module\n";
-    let module_map = one_mapping(
-        &receipt,
-        mapping_source,
-        RuntimeModuleMapping {
-            runtime_start: 0x7000_0000,
-            runtime_end: 0x7000_0010,
-            file_offset: 0x100,
-        },
-    );
-    let (trace, correlations) = trace_evidence(Some(0x7000_0002), true);
-    let document_bytes = serde_json::to_vec(&module_map)?;
-    let sources = CodeLinkSourceChecks {
-        mapping_document_sha256: &l2_workbench::sha256(&document_bytes),
-        binary_bytes: Some(&binary),
-        mapping_source_bytes: Some(mapping_source),
-    };
+    let module_map = one_mapping(&receipt, mapping_source, default_mapping());
+    let (mut trace, correlations) = trace_evidence(Some(0x7000_0002), true);
+    let doc_hash = l2_workbench::sha256(&serde_json::to_vec(&module_map)?);
 
-    let report = artifact::link_code_to_trace(
+    let report = link_default(
+        &binary,
         &receipt,
         &module_map,
         &trace,
         &correlations,
-        &sources,
+        Some(mapping_source),
         CodeLinkLimits::default(),
     )?;
-
     let link = report.links.first().ok_or("frame link is missing")?;
     assert_eq!(report.analysis_source_sha256, receipt.source_sha256);
     assert!(report.source_verification.binary_source_verified);
     assert!(report.source_verification.mapping_source_verified);
-    assert_eq!(
-        report.mapping_document_sha256,
-        l2_workbench::sha256(&document_bytes)
-    );
+    assert_eq!(report.mapping_document_sha256, doc_hash);
     assert_eq!(
         link.status,
         CodeLinkStatus::FunctionMatchedWithPacketEvidence
     );
-    assert_eq!(link.instruction_pointer, Some(0x7000_0002));
-    assert_eq!(link.mapped_file_offset, Some(0x102));
-    assert_eq!(link.function_name.as_deref(), Some("sample_handler"));
-    assert_eq!(link.function_address, Some(0x0040_0000));
-    let static_function = receipt
-        .functions
-        .first()
-        .ok_or("static function is missing")?;
+    assert_eq!(
+        (link.instruction_pointer, link.mapped_file_offset),
+        (Some(0x7000_0002), Some(0x102))
+    );
+    assert_eq!(
+        (link.function_name.as_deref(), link.function_address),
+        (Some("sample_handler"), Some(0x0040_0000))
+    );
+    let static_fn = receipt.functions.first().ok_or("static function missing")?;
     assert_eq!(
         link.function_code_sha256.as_deref(),
-        Some(static_function.code_sha256.as_str())
+        Some(static_fn.code_sha256.as_str())
     );
     assert_eq!(link.trace_source_range.source, trace.source_sha256);
-    let correlation = correlations.first().ok_or("trace correlation is missing")?;
-    assert_eq!(link.captured_ranges, correlation.captured_ranges);
+    assert_eq!(
+        link.captured_ranges,
+        correlations.first().ok_or("corr")?.captured_ranges
+    );
     assert_eq!(link.association, "same_syscall_stack_context");
-    assert!(report.limitations.iter().any(|limitation| {
-        limitation.contains("does not establish") && limitation.contains("caused")
-    }));
-    Ok(())
-}
-
-#[test]
-fn mismatched_binary_rejected_frame_linking() -> Result<(), Box<dyn Error>> {
-    let binary = super::support::minimal_elf()?;
-    let receipt = receipt_for(&binary)?;
-    let map = one_mapping(
-        &receipt,
-        b"runtime map source",
-        RuntimeModuleMapping {
-            runtime_start: 0x7000_0000,
-            runtime_end: 0x7000_0010,
-            file_offset: 0x100,
-        },
-    );
-    let (trace, correlations) = trace_evidence(Some(0x7000_0002), true);
-    let document_hash = l2_workbench::sha256(&serde_json::to_vec(&map)?);
-    let sources = CodeLinkSourceChecks {
-        mapping_document_sha256: &document_hash,
-        binary_bytes: Some(&binary),
-        mapping_source_bytes: None,
-    };
-    let mut wrong_map = map;
-    wrong_map.binary_sha256 = l2_workbench::sha256(b"different module bytes");
-
-    let result = artifact::link_code_to_trace(
-        &receipt,
-        &wrong_map,
-        &trace,
-        &correlations,
-        &sources,
-        CodeLinkLimits::default(),
-    );
-
-    assert!(matches!(
-        result,
-        Err(artifact::CodeLinkError::BinaryHashMismatch)
-    ));
-    Ok(())
-}
-
-#[test]
-fn overlapping_runtime_mapping_is_ambiguous() -> Result<(), Box<dyn Error>> {
-    let binary = super::support::minimal_elf()?;
-    let receipt = receipt_for(&binary)?;
-    let mapping_source = b"two overlapping runtime mappings";
-    let mut module_map = one_mapping(
-        &receipt,
-        mapping_source,
-        RuntimeModuleMapping {
-            runtime_start: 0x7000_0000,
-            runtime_end: 0x7000_0010,
-            file_offset: 0x100,
-        },
-    );
-    module_map.mappings.push(RuntimeModuleMapping {
-        runtime_start: 0x7000_0001,
-        runtime_end: 0x7000_0011,
-        file_offset: 0x100,
-    });
-    let (trace, correlations) = trace_evidence(Some(0x7000_0002), true);
-    let document_hash = l2_workbench::sha256(&serde_json::to_vec(&module_map)?);
-    let sources = CodeLinkSourceChecks {
-        mapping_document_sha256: &document_hash,
-        binary_bytes: Some(&binary),
-        mapping_source_bytes: Some(mapping_source),
-    };
-
-    let report = artifact::link_code_to_trace(
-        &receipt,
-        &module_map,
-        &trace,
-        &correlations,
-        &sources,
-        CodeLinkLimits::default(),
-    )?;
-
-    let link = report.links.first().ok_or("frame link is missing")?;
-    assert_eq!(link.status, CodeLinkStatus::AmbiguousRuntimeMapping);
-    assert_eq!(link.function_name, None);
-    assert_eq!(link.captured_ranges.len(), 0);
-    Ok(())
-}
-
-#[test]
-fn process_identity_applying_runtime_addresses() -> Result<(), Box<dyn Error>> {
-    let binary = super::support::minimal_elf()?;
-    let receipt = receipt_for(&binary)?;
-    let mut module_map = one_mapping(
-        &receipt,
-        b"runtime map source",
-        RuntimeModuleMapping {
-            runtime_start: 0x7000_0000,
-            runtime_end: 0x7000_0010,
-            file_offset: 0x100,
-        },
-    );
-    module_map.process_id = None;
-    let (trace, correlations) = trace_evidence(Some(0x7000_0002), true);
-    let document_hash = l2_workbench::sha256(&serde_json::to_vec(&module_map)?);
-    let sources = CodeLinkSourceChecks {
-        mapping_document_sha256: &document_hash,
-        binary_bytes: Some(&binary),
-        mapping_source_bytes: None,
-    };
-
-    let report = artifact::link_code_to_trace(
-        &receipt,
-        &module_map,
-        &trace,
-        &correlations,
-        &sources,
-        CodeLinkLimits::default(),
-    )?;
-
-    let link = report.links.first().ok_or("frame link is missing")?;
-    assert_eq!(link.status, CodeLinkStatus::ProcessIdentityUnavailable);
-    assert_eq!(link.function_name, None);
-    assert_eq!(link.captured_ranges.len(), 0);
-    Ok(())
-}
-
-#[test]
-fn malformed_overflowing_map_ranges_rejected() -> Result<(), Box<dyn Error>> {
-    let binary = super::support::minimal_elf()?;
-    let receipt = receipt_for(&binary)?;
-    let (trace, correlations) = trace_evidence(Some(u64::MAX - 1), true);
-    let mut module_map = one_mapping(
-        &receipt,
-        b"runtime map source",
-        RuntimeModuleMapping {
-            runtime_start: 1,
-            runtime_end: u64::MAX,
-            file_offset: 2,
-        },
-    );
-    let document_hash = l2_workbench::sha256(&serde_json::to_vec(&module_map)?);
-    let sources = CodeLinkSourceChecks {
-        mapping_document_sha256: &document_hash,
-        binary_bytes: Some(&binary),
-        mapping_source_bytes: None,
-    };
-
-    let overflow = artifact::link_code_to_trace(
-        &receipt,
-        &module_map,
-        &trace,
-        &correlations,
-        &sources,
-        CodeLinkLimits::default(),
-    );
-    assert!(matches!(
-        overflow,
-        Err(artifact::CodeLinkError::InvalidMapping { .. })
-    ));
-
-    let mapping = module_map
-        .mappings
-        .first_mut()
-        .ok_or("runtime mapping is missing")?;
-    mapping.runtime_start = 0x7000_0000;
-    mapping.runtime_end = 0x7000_0010;
-    mapping.file_offset = u64::MAX - 2;
-    let document_hash = l2_workbench::sha256(&serde_json::to_vec(&module_map)?);
-    let sources = CodeLinkSourceChecks {
-        mapping_document_sha256: &document_hash,
-        binary_bytes: Some(&binary),
-        mapping_source_bytes: None,
-    };
-    let file_offset_overflow = artifact::link_code_to_trace(
-        &receipt,
-        &module_map,
-        &trace,
-        &correlations,
-        &sources,
-        CodeLinkLimits::default(),
-    );
-    assert!(matches!(
-        file_offset_overflow,
-        Err(artifact::CodeLinkError::InvalidMapping { .. })
-    ));
-    Ok(())
-}
-
-#[test]
-fn frame_outside_missing_ip_unresolved() -> Result<(), Box<dyn Error>> {
-    let binary = super::support::minimal_elf()?;
-    let receipt = receipt_for(&binary)?;
-    let module_map = one_mapping(
-        &receipt,
-        b"runtime map source",
-        RuntimeModuleMapping {
-            runtime_start: 0x7000_0000,
-            runtime_end: 0x7000_0010,
-            file_offset: 0x108,
-        },
-    );
-    let (trace, correlations) = trace_evidence(Some(0x7000_0001), true);
-    let document_hash = l2_workbench::sha256(&serde_json::to_vec(&module_map)?);
-    let sources = CodeLinkSourceChecks {
-        mapping_document_sha256: &document_hash,
-        binary_bytes: Some(&binary),
-        mapping_source_bytes: None,
-    };
-    let report = artifact::link_code_to_trace(
-        &receipt,
-        &module_map,
-        &trace,
-        &correlations,
-        &sources,
-        CodeLinkLimits::default(),
-    )?;
-    assert_eq!(
-        report.links.first().map(|link| link.status),
-        Some(CodeLinkStatus::NoFunctionAtMappedOffset)
-    );
-
-    let (trace, correlations) = trace_evidence(None, false);
-    let report = artifact::link_code_to_trace(
-        &receipt,
-        &module_map,
-        &trace,
-        &correlations,
-        &sources,
-        CodeLinkLimits::default(),
-    )?;
-    assert_eq!(
-        report.links.first().map(|link| link.status),
-        Some(CodeLinkStatus::MissingInstructionPointer)
-    );
     assert!(
         report
-            .links
-            .first()
-            .is_some_and(|link| link.captured_ranges.is_empty())
+            .limitations
+            .iter()
+            .any(|l| l.contains("does not establish") && l.contains("caused"))
     );
-    Ok(())
-}
 
-#[test]
-fn function_mapping_without_packet_match() -> Result<(), Box<dyn Error>> {
-    let binary = super::support::minimal_elf()?;
-    let receipt = receipt_for(&binary)?;
-    let module_map = one_mapping(
-        &receipt,
-        b"runtime map source",
-        RuntimeModuleMapping {
-            runtime_start: 0x7000_0000,
-            runtime_end: 0x7000_0010,
-            file_offset: 0x100,
-        },
-    );
-    let (trace, correlations) = trace_evidence(Some(0x7000_0002), false);
-    let document_hash = l2_workbench::sha256(&serde_json::to_vec(&module_map)?);
-    let sources = CodeLinkSourceChecks {
-        mapping_document_sha256: &document_hash,
-        binary_bytes: Some(&binary),
-        mapping_source_bytes: None,
-    };
-
-    let report = artifact::link_code_to_trace(
-        &receipt,
-        &module_map,
-        &trace,
-        &correlations,
-        &sources,
-        CodeLinkLimits::default(),
-    )?;
-
-    let link = report.links.first().ok_or("frame link is missing")?;
-    assert_eq!(
-        link.status,
-        CodeLinkStatus::FunctionMappedWithoutPacketMatch
-    );
-    assert_eq!(link.captured_ranges.len(), 0);
-    assert_eq!(
-        link.trace_match_status,
-        Some(TraceMatchStatus::BytesNotObserved)
-    );
-    Ok(())
-}
-
-#[test]
-fn incorrect_optional_binary_bytes_rejected() -> Result<(), Box<dyn Error>> {
-    let binary = super::support::minimal_elf()?;
-    let receipt = receipt_for(&binary)?;
-    let mapping_source = b"runtime map source";
-    let module_map = one_mapping(
-        &receipt,
-        mapping_source,
-        RuntimeModuleMapping {
-            runtime_start: 0x7000_0000,
-            runtime_end: 0x7000_0010,
-            file_offset: 0x100,
-        },
-    );
-    let (trace, correlations) = trace_evidence(Some(0x7000_0002), true);
-    let document_hash = l2_workbench::sha256(&serde_json::to_vec(&module_map)?);
-    let bad_map_source = b"a different raw map source";
-    let sources = CodeLinkSourceChecks {
-        mapping_document_sha256: &document_hash,
-        binary_bytes: Some(&binary),
-        mapping_source_bytes: Some(bad_map_source),
-    };
-    let map_result = artifact::link_code_to_trace(
-        &receipt,
-        &module_map,
-        &trace,
-        &correlations,
-        &sources,
-        CodeLinkLimits::default(),
-    );
-    assert!(matches!(
-        map_result,
-        Err(artifact::CodeLinkError::MappingSourceHashMismatch)
-    ));
-
-    let bad_binary = b"not the analyzed module";
-    let sources = CodeLinkSourceChecks {
-        mapping_document_sha256: &document_hash,
-        binary_bytes: Some(bad_binary),
-        mapping_source_bytes: None,
-    };
-    let binary_result = artifact::link_code_to_trace(
-        &receipt,
-        &module_map,
-        &trace,
-        &correlations,
-        &sources,
-        CodeLinkLimits::default(),
-    );
-    assert!(matches!(
-        binary_result,
-        Err(artifact::CodeLinkError::BinarySourceHashMismatch)
-    ));
-    Ok(())
-}
-
-#[test]
-fn overlapping_static_ranges_marked_ambiguous() -> Result<(), Box<dyn Error>> {
-    let binary = super::support::minimal_elf()?;
-    let mut receipt = receipt_for(&binary)?;
-    let mut duplicate = receipt
-        .functions
-        .first()
-        .ok_or("static function is missing")?
-        .clone();
-    duplicate.name = "overlapping_handler".to_owned();
-    receipt.functions.push(duplicate);
-    let module_map = one_mapping(
-        &receipt,
-        b"runtime map source",
-        RuntimeModuleMapping {
-            runtime_start: 0x7000_0000,
-            runtime_end: 0x7000_0010,
-            file_offset: 0x100,
-        },
-    );
-    let (trace, correlations) = trace_evidence(Some(0x7000_0002), true);
-    let document_hash = l2_workbench::sha256(&serde_json::to_vec(&module_map)?);
-    let sources = CodeLinkSourceChecks {
-        mapping_document_sha256: &document_hash,
-        binary_bytes: Some(&binary),
-        mapping_source_bytes: None,
-    };
-
-    let report = artifact::link_code_to_trace(
-        &receipt,
-        &module_map,
-        &trace,
-        &correlations,
-        &sources,
-        CodeLinkLimits::default(),
-    )?;
-
-    assert_eq!(
-        report.links.first().map(|link| link.status),
-        Some(CodeLinkStatus::AmbiguousStaticFunction)
-    );
-    assert!(
-        report
-            .links
-            .first()
-            .is_some_and(|link| link.captured_ranges.is_empty())
-    );
-    Ok(())
-}
-
-#[test]
-fn output_budget_omitted_frames_partial() -> Result<(), Box<dyn Error>> {
-    let binary = super::support::minimal_elf()?;
-    let receipt = receipt_for(&binary)?;
-    let module_map = one_mapping(
-        &receipt,
-        b"runtime map source",
-        RuntimeModuleMapping {
-            runtime_start: 0x7000_0000,
-            runtime_end: 0x7000_0010,
-            file_offset: 0x100,
-        },
-    );
-    let (mut trace, correlations) = trace_evidence(Some(0x7000_0002), true);
+    // Output budget truncates extra frames and marks partial
     let frame = trace
         .events
         .first()
-        .and_then(|event| event.frames.first())
+        .and_then(|e| e.frames.first())
         .cloned()
-        .ok_or("stack frame is missing")?;
-    trace
-        .events
-        .first_mut()
-        .ok_or("trace event is missing")?
-        .frames
-        .push(frame);
-    let document_hash = l2_workbench::sha256(&serde_json::to_vec(&module_map)?);
-    let sources = CodeLinkSourceChecks {
-        mapping_document_sha256: &document_hash,
-        binary_bytes: Some(&binary),
-        mapping_source_bytes: None,
-    };
-
-    let report = artifact::link_code_to_trace(
+        .ok_or("frame")?;
+    trace.events.first_mut().ok_or("event")?.frames.push(frame);
+    let bounded = link_default(
+        &binary,
         &receipt,
         &module_map,
         &trace,
         &correlations,
-        &sources,
+        None,
         CodeLinkLimits {
             max_mappings: 1,
             max_links: 1,
         },
     )?;
-
-    assert_eq!(report.links.len(), 1);
-    assert_eq!(report.omitted_links, 1);
-    assert!(report.partial);
+    assert_eq!(
+        (bounded.links.len(), bounded.omitted_links, bounded.partial),
+        (1, 1, true)
+    );
     Ok(())
 }
 
-fn receipt_for(binary: &[u8]) -> Result<AnalysisReceipt, Box<dyn Error>> {
+#[test]
+fn link_status_classifications_for_mapping_identity_and_offset() -> TestResult {
+    let binary = super::support::minimal_elf()?;
+    let receipt = receipt_for(&binary)?;
+    let (trace_ok, corr_ok) = trace_evidence(Some(0x7000_0002), true);
+    let run =
+        |m: &RuntimeModuleMap, t: &TraceIoReport, c: &[TraceCorrelation], s: Option<&[u8]>| {
+            link_default(&binary, &receipt, m, t, c, s, CodeLinkLimits::default())
+        };
+
+    let src = b"two overlapping runtime mappings";
+    let mut overlap = one_mapping(&receipt, src, default_mapping());
+    overlap.mappings.push(RuntimeModuleMapping {
+        runtime_start: 0x7000_0001,
+        runtime_end: 0x7000_0011,
+        file_offset: 0x100,
+    });
+    let rep = run(&overlap, &trace_ok, &corr_ok, Some(src))?;
+    let l = rep.links.first().ok_or("link")?;
+    assert_eq!(
+        (
+            l.status,
+            l.function_name.as_deref(),
+            l.captured_ranges.len()
+        ),
+        (CodeLinkStatus::AmbiguousRuntimeMapping, None, 0)
+    );
+
+    let mut no_pid = one_mapping(&receipt, b"runtime map source", default_mapping());
+    no_pid.process_id = None;
+    let rep = run(&no_pid, &trace_ok, &corr_ok, None)?;
+    let l = rep.links.first().ok_or("link")?;
+    assert_eq!(
+        (
+            l.status,
+            l.function_name.as_deref(),
+            l.captured_ranges.len()
+        ),
+        (CodeLinkStatus::ProcessIdentityUnavailable, None, 0)
+    );
+
+    let shifted = one_mapping(
+        &receipt,
+        b"runtime map source",
+        RuntimeModuleMapping {
+            file_offset: 0x108,
+            ..default_mapping()
+        },
+    );
+    let (t_off, c_off) = trace_evidence(Some(0x7000_0001), true);
+    let rep = run(&shifted, &t_off, &c_off, None)?;
+    assert_eq!(
+        rep.links.first().map(|x| x.status),
+        Some(CodeLinkStatus::NoFunctionAtMappedOffset)
+    );
+
+    let (t_none, c_none) = trace_evidence(None, false);
+    let rep = run(&shifted, &t_none, &c_none, None)?;
+    let l = rep.links.first().ok_or("link")?;
+    assert_eq!(
+        (l.status, l.captured_ranges.is_empty()),
+        (CodeLinkStatus::MissingInstructionPointer, true)
+    );
+    Ok(())
+}
+
+#[test]
+fn link_status_classifications_for_unmatched_packets_and_overlapping_functions() -> TestResult {
+    let binary = super::support::minimal_elf()?;
+    let receipt = receipt_for(&binary)?;
+    let (trace_ok, corr_ok) = trace_evidence(Some(0x7000_0002), true);
+    let base_map = one_mapping(&receipt, b"runtime map source", default_mapping());
+
+    let (t_unm, c_unm) = trace_evidence(Some(0x7000_0002), false);
+    let rep = link_default(
+        &binary,
+        &receipt,
+        &base_map,
+        &t_unm,
+        &c_unm,
+        None,
+        CodeLinkLimits::default(),
+    )?;
+    let l = rep.links.first().ok_or("link")?;
+    assert_eq!(
+        (l.status, l.captured_ranges.len(), l.trace_match_status),
+        (
+            CodeLinkStatus::FunctionMappedWithoutPacketMatch,
+            0,
+            Some(TraceMatchStatus::BytesNotObserved)
+        )
+    );
+
+    let mut dup_receipt = receipt;
+    let mut dup = dup_receipt.functions.first().ok_or("fn")?.clone();
+    dup.name = "overlapping_handler".to_owned();
+    dup_receipt.functions.push(dup);
+    let rep = link_default(
+        &binary,
+        &dup_receipt,
+        &base_map,
+        &trace_ok,
+        &corr_ok,
+        None,
+        CodeLinkLimits::default(),
+    )?;
+    let l = rep.links.first().ok_or("link")?;
+    assert_eq!(
+        (l.status, l.captured_ranges.is_empty()),
+        (CodeLinkStatus::AmbiguousStaticFunction, true)
+    );
+    Ok(())
+}
+
+#[test]
+fn rejects_hash_mismatches_and_overflowing_map_ranges() -> TestResult {
+    let binary = super::support::minimal_elf()?;
+    let receipt = receipt_for(&binary)?;
+    let map = one_mapping(&receipt, b"runtime map source", default_mapping());
+    let (trace, corr) = trace_evidence(Some(0x7000_0002), true);
+    let doc_hash = l2_workbench::sha256(&serde_json::to_vec(&map)?);
+    let link_err = |m: &RuntimeModuleMap,
+                    t: &TraceIoReport,
+                    c: &[TraceCorrelation],
+                    h: &str,
+                    bin: &[u8],
+                    msrc: Option<&[u8]>| {
+        let s = CodeLinkSourceChecks {
+            mapping_document_sha256: h,
+            binary_bytes: Some(bin),
+            mapping_source_bytes: msrc,
+        };
+        artifact::link_code_to_trace(&receipt, m, t, c, &s, CodeLinkLimits::default())
+    };
+
+    let mut wrong_map = map.clone();
+    wrong_map.binary_sha256 = l2_workbench::sha256(b"different module bytes");
+    assert!(matches!(
+        link_err(&wrong_map, &trace, &corr, &doc_hash, &binary, None),
+        Err(CodeLinkError::BinaryHashMismatch)
+    ));
+    assert!(matches!(
+        link_err(
+            &map,
+            &trace,
+            &corr,
+            &doc_hash,
+            &binary,
+            Some(b"a different raw map source")
+        ),
+        Err(CodeLinkError::MappingSourceHashMismatch)
+    ));
+    assert!(matches!(
+        link_err(
+            &map,
+            &trace,
+            &corr,
+            &doc_hash,
+            b"not the analyzed module",
+            None
+        ),
+        Err(CodeLinkError::BinarySourceHashMismatch)
+    ));
+
+    let (t_max, c_max) = trace_evidence(Some(u64::MAX - 1), true);
+    for bad_mapping in [
+        RuntimeModuleMapping {
+            runtime_start: 1,
+            runtime_end: u64::MAX,
+            file_offset: 2,
+        },
+        RuntimeModuleMapping {
+            file_offset: u64::MAX - 2,
+            ..default_mapping()
+        },
+    ] {
+        let bad = one_mapping(&receipt, b"runtime map source", bad_mapping);
+        let hash = l2_workbench::sha256(&serde_json::to_vec(&bad)?);
+        assert!(matches!(
+            link_err(&bad, &t_max, &c_max, &hash, &binary, None),
+            Err(CodeLinkError::InvalidMapping { .. })
+        ));
+    }
+    Ok(())
+}
+
+fn receipt_for(binary: &[u8]) -> TestResult<AnalysisReceipt> {
     Ok(artifact::import_r2_json(
         binary,
         &l2_workbench::sha256(binary),
@@ -548,12 +346,6 @@ fn trace_evidence(
     exact_packet_match: bool,
 ) -> (TraceIoReport, Vec<TraceCorrelation>) {
     let trace_source = format!("sha256:{}", l2_workbench::sha256(b"observed syscall trace"));
-    let frame_source = SourceRange {
-        source: trace_source.clone(),
-        packet: None,
-        offset: 36,
-        length: 54,
-    };
     let event_source = SourceRange {
         source: trace_source.clone(),
         packet: None,
@@ -574,7 +366,12 @@ fn trace_evidence(
             symbol_offset: Some(2),
             instruction_pointer,
             raw: "> /sample/module(sample_handler+0x2) [0x70000002]".to_owned(),
-            source_range: frame_source,
+            source_range: SourceRange {
+                source: trace_source.clone(),
+                packet: None,
+                offset: 36,
+                length: 54,
+            },
         }],
         return_value: Some(15),
         source_range: event_source.clone(),

@@ -2,7 +2,7 @@ use super::*;
 use std::{
     os::unix::process::ExitStatusExt,
     path::Path,
-    process::{Child, Command, Stdio},
+    process::{Command, Stdio},
     thread,
     time::{Duration, Instant},
 };
@@ -10,17 +10,6 @@ use std::{
 const CHILD_ROOT: &str = "L2_TEST_EXECUTOR_UPDATE_CRASH_ROOT";
 const CHILD_TEST: &str =
     "cache::execution_update::crash::killed_executor_update_preserves_the_last_committed_cursor";
-
-struct OwnedChild(Child);
-
-impl Drop for OwnedChild {
-    fn drop(&mut self) {
-        if self.0.try_wait().ok().flatten().is_none() {
-            let _ = self.0.kill();
-            let _ = self.0.wait();
-        }
-    }
-}
 
 #[test]
 fn executor_fixture_entry_points_are_not_registered_as_tests() -> Result<(), Box<dyn Error>> {
@@ -83,13 +72,12 @@ fn killed_executor_update_preserves_the_last_committed_cursor() -> Result<(), Bo
     let usage = fixture.cache.stats()?.entry_bytes;
     drop(fixture.lease);
     let log = fs::File::create(fixture.temporary.path().join("child.log"))?;
-    let child = Command::new(std::env::current_exe()?)
-        .args(["--exact", CHILD_TEST, "--nocapture"])
+    let child = super::super::isolated_child::exact_command(CHILD_TEST)?
         .env(CHILD_ROOT, fixture.temporary.path())
         .stdout(Stdio::from(log.try_clone()?))
         .stderr(Stdio::from(log))
         .spawn()?;
-    let mut child = OwnedChild(child);
+    let mut child = super::super::execution::OwnedCrashChild(child);
     let deadline = Instant::now() + Duration::from_secs(30);
     let ready = fixture.temporary.path().join("ready");
     while !ready.exists() && Instant::now() < deadline {

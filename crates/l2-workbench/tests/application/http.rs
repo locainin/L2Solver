@@ -3,901 +3,790 @@ use l2_workbench::application::{
     ByteRange, MAX_ENTRIES, MAX_HTTP_HEADER_BYTES, MAX_INPUT_BYTES, MAX_LINE_BYTES, ParseReport,
     ParseStatus, ParserBudget,
     http::{
-        HttpBody, HttpFraming, HttpLineEnding, HttpRequestMethod, HttpStart, decode_http,
-        decode_http_with_methods,
+        HttpBody, HttpFraming, HttpLineEnding, HttpMessage, HttpRequestMethod, HttpStart,
+        decode_http, decode_http_with_methods,
     },
 };
 
+const OTHER: [Option<HttpRequestMethod>; 1] = [Some(HttpRequestMethod::Other)];
+
+fn msg(report: &ParseReport<HttpMessage>, idx: usize) -> Result<&HttpMessage, &'static str> {
+    report.findings.get(idx).ok_or("missing HTTP message")
+}
+
+fn assert_unsupported_all(report: &ParseReport<HttpMessage>, len: usize) {
+    assert_eq!(report.status, ParseStatus::Unsupported);
+    assert_eq!(report.findings.len(), 0);
+    assert_eq!(report.unparsed, [ByteRange::new(0, len)]);
+}
+
 #[test]
-fn invalid_controls_reporting_line_budget() {
+fn line_budget_controls_and_boundaries() {
     for prefix in [b"GET /\0".as_slice(), b"GET / HTTP/1.1\r\nX: \0".as_slice()] {
         let mut input = prefix.to_vec();
         input.extend(std::iter::repeat_n(b'A', MAX_LINE_BYTES));
-        let report = decode_http(&input, COMPLETE);
-        assert_eq!(report.status, ParseStatus::Unsupported);
-        assert_eq!(report.budget_omissions.len(), 0);
-        assert_eq!(report.findings.len(), 0);
-        assert_eq!(report.unparsed, [ByteRange::new(0, input.len())]);
+        let rep = decode_http(&input, COMPLETE);
+        assert_unsupported_all(&rep, input.len());
+        assert_eq!(rep.budget_omissions.len(), 0);
     }
+
+    let mut exact_cr = b"GET / HTTP/1.1\r\nX: ".to_vec();
+    exact_cr.extend(std::iter::repeat_n(b'A', MAX_LINE_BYTES - b"X: ".len()));
+    exact_cr.push(b'\r');
+    let rep = decode_http(&exact_cr, COMPLETE);
+    assert_eq!(
+        (rep.status, rep.budget_omissions.len()),
+        (ParseStatus::Incomplete, 0)
+    );
+
+    let mut interior_cr = b"GET / HTTP/1.1\r\nX: ".to_vec();
+    interior_cr.extend(std::iter::repeat_n(b'A', MAX_LINE_BYTES + 1 - b"X: ".len()));
+    interior_cr.extend_from_slice(b"\rZ");
+    let rep = decode_http(&interior_cr, COMPLETE);
+    assert_eq!(
+        (rep.status, rep.budget_omissions.len()),
+        (ParseStatus::Unsupported, 0)
+    );
+
+    for (suffix, ending) in [
+        (&b"\n\n"[..], HttpLineEnding::Lf),
+        (&b"\r\n\r\n"[..], HttpLineEnding::CrLf),
+    ] {
+        let mut exact = request_start_line(MAX_LINE_BYTES);
+        exact.extend_from_slice(suffix);
+        let rep = decode_http(&exact, COMPLETE);
+        assert_eq!(
+            (rep.status, rep.findings.first().map(|m| m.line_ending)),
+            (ParseStatus::Complete, Some(ending))
+        );
+    }
+
+    let mut overlong_lf = request_start_line(MAX_LINE_BYTES.saturating_add(1));
+    overlong_lf.extend_from_slice(b"\n\n");
+    assert_unsupported_all(&decode_http(&overlong_lf, COMPLETE), overlong_lf.len());
+
+    let unterminated = request_start_line(MAX_LINE_BYTES);
+    let partial = decode_http(&unterminated, OPEN_END);
+    assert_eq!(
+        (partial.status, partial.findings.len()),
+        (ParseStatus::Incomplete, 0)
+    );
+    assert_eq!(partial.unparsed, [ByteRange::new(0, unterminated.len())]);
 }
 
 #[test]
-fn unfinished_delimiter_at_exact_limit() {
-    let mut input = b"GET / HTTP/1.1\r\nX: ".to_vec();
-    input.extend(std::iter::repeat_n(b'A', MAX_LINE_BYTES - b"X: ".len()));
-    input.push(b'\r');
-    let report = decode_http(&input, COMPLETE);
-    assert_eq!(report.status, ParseStatus::Incomplete);
-    assert_eq!(report.budget_omissions.len(), 0);
-}
-
-#[test]
-fn interior_cr_over_line_limit() {
-    let mut input = b"GET / HTTP/1.1\r\nX: ".to_vec();
-    input.extend(std::iter::repeat_n(b'A', MAX_LINE_BYTES + 1 - b"X: ".len()));
-    input.extend_from_slice(b"\rZ");
-    let report = decode_http(&input, COMPLETE);
-    assert_eq!(report.status, ParseStatus::Unsupported);
-    assert_eq!(report.budget_omissions.len(), 0);
-}
-
-#[test]
-fn content_length_request_exact_ranges() -> Result<(), &'static str> {
+fn content_length_pipelining_dedup_partial_and_ambiguity() -> Result<(), &'static str> {
     let bytes = b"POST /upload HTTP/1.1\r\nHost: example.test\r\nContent-Length: 5\r\n\r\nhelloGET /next HTTP/1.1\r\nContent-Length: 0\r\n\r\n";
-    let report = decode_http(bytes, COMPLETE);
-    let first = report
-        .findings
-        .first()
-        .ok_or("missing first HTTP message")?;
-    let second = report
-        .findings
-        .get(1)
-        .ok_or("missing pipelined HTTP message")?;
+    let rep = decode_http(bytes, COMPLETE);
+    let (first, second) = (msg(&rep, 0)?, msg(&rep, 1)?);
     let HttpBody::Contiguous { range, complete } = &first.body else {
-        return Err("expected one contiguous HTTP body range");
+        return Err("expected contiguous body");
     };
-
-    assert_eq!(report.status, ParseStatus::Complete);
-    assert_eq!(report.findings.len(), 2);
-    assert_eq!(first.line_ending, HttpLineEnding::CrLf);
-    assert!(*complete);
-    assert_eq!(*range, locate(bytes, b"hello")?);
-    assert_eq!(slice(bytes, *range)?, b"hello");
-    assert_eq!(first.status, ParseStatus::Complete);
-    assert_eq!(second.status, ParseStatus::Complete);
+    assert_eq!(
+        (
+            rep.status,
+            rep.findings.len(),
+            first.line_ending,
+            *complete,
+            first.status,
+            second.status,
+            first.framing,
+        ),
+        (
+            ParseStatus::Complete,
+            2,
+            HttpLineEnding::CrLf,
+            true,
+            ParseStatus::Complete,
+            ParseStatus::Complete,
+            HttpFraming::ContentLength { expected: 5 },
+        )
+    );
+    assert_eq!(
+        (*range, slice(bytes, *range)?),
+        (locate(bytes, b"hello")?, b"hello".as_slice())
+    );
     assert!(matches!(&second.body, HttpBody::Empty));
-    assert_eq!(first.framing, HttpFraming::ContentLength { expected: 5 });
+
+    // Unique duplicate Content-Length and incomplete Content-Length prefix.
+    for (raw, exp_status, exp_len, exp_complete, exp_body) in [
+        (
+            &b"POST / HTTP/1.1\r\nContent-Length: 3, 03\r\n\r\nabc"[..],
+            ParseStatus::Complete,
+            3,
+            true,
+            &b"abc"[..],
+        ),
+        (
+            &b"POST / HTTP/1.1\r\nContent-Length: 8\r\n\r\ndata"[..],
+            ParseStatus::Incomplete,
+            8,
+            false,
+            &b"data"[..],
+        ),
+    ] {
+        let rep = decode_http(raw, COMPLETE);
+        let m = msg(&rep, 0)?;
+        let HttpBody::Contiguous { range, complete } = &m.body else {
+            return Err("expected contiguous body");
+        };
+        assert_eq!(
+            (rep.status, m.framing, *complete, slice(raw, *range)?),
+            (
+                exp_status,
+                HttpFraming::ContentLength { expected: exp_len },
+                exp_complete,
+                exp_body
+            )
+        );
+    }
+
+    // Conflicting Content-Length and Content-Length + Transfer-Encoding are ambiguous.
+    for raw in [
+        &b"POST / HTTP/1.1\r\nContent-Length: 2\r\nContent-Length: 3\r\n\r\nabc"[..],
+        &b"POST / HTTP/1.1\r\nContent-Length: 3\r\nTransfer-Encoding: chunked\r\n\r\n0\r\n\r\n"[..],
+    ] {
+        let rep = decode_http(raw, COMPLETE);
+        let m = msg(&rep, 0)?;
+        assert_eq!(
+            (rep.status, rep.findings.len(), m.status, m.framing),
+            (
+                ParseStatus::Ambiguous,
+                1,
+                ParseStatus::Ambiguous,
+                HttpFraming::Ambiguous
+            )
+        );
+        assert!(matches!(&m.body, HttpBody::Unresolved { .. }));
+    }
     Ok(())
 }
 
 #[test]
-fn unique_content_length() -> Result<(), &'static str> {
-    let bytes = b"POST / HTTP/1.1\r\nContent-Length: 3, 03\r\n\r\nabc";
-    let report = decode_http(bytes, COMPLETE);
-    let message = report.findings.first().ok_or("missing HTTP message")?;
-    let HttpBody::Contiguous { range, complete } = &message.body else {
-        return Err("expected a contiguous body");
-    };
-
-    assert_eq!(report.status, ParseStatus::Complete);
-    assert_eq!(message.framing, HttpFraming::ContentLength { expected: 3 });
-    assert!(complete);
-    assert_eq!(slice(bytes, *range)?, b"abc");
-    Ok(())
-}
-
-#[test]
-fn conflicting_lengths_transfer_encoding_ambiguous() -> Result<(), &'static str> {
-    let conflicting = b"POST / HTTP/1.1\r\nContent-Length: 2\r\nContent-Length: 3\r\n\r\nabc";
-    let report = decode_http(conflicting, COMPLETE);
-    let message = report.findings.first().ok_or("missing ambiguous message")?;
-    assert_eq!(report.status, ParseStatus::Ambiguous);
-    assert_eq!(message.status, ParseStatus::Ambiguous);
-    assert_eq!(message.framing, HttpFraming::Ambiguous);
-    assert!(matches!(&message.body, HttpBody::Unresolved { .. }));
-
-    let both =
-        b"POST / HTTP/1.1\r\nContent-Length: 3\r\nTransfer-Encoding: chunked\r\n\r\n0\r\n\r\n";
-    let report = decode_http(both, COMPLETE);
-    let message = report.findings.first().ok_or("missing CL/TE message")?;
-    assert_eq!(report.status, ParseStatus::Ambiguous);
-    assert_eq!(message.framing, HttpFraming::Ambiguous);
-    assert!(matches!(&message.body, HttpBody::Unresolved { .. }));
-    assert_eq!(report.findings.len(), 1);
-    Ok(())
-}
-
-#[test]
-fn chunked_body_trailer_source_range() -> Result<(), &'static str> {
+fn chunked_bodies_extensions_trailers_and_partial_tails() -> Result<(), &'static str> {
     let bytes = b"POST /chunk HTTP/1.1\r\nTransfer-Encoding: chunked\r\n\r\n4\r\nWiki\r\n5\r\npedia\r\n0\r\nX-Check: yes\r\n\r\n";
-    let report = decode_http(bytes, COMPLETE);
-    let message = report.findings.first().ok_or("missing chunked message")?;
+    let rep = decode_http(bytes, COMPLETE);
+    let m = msg(&rep, 0)?;
     let HttpBody::Chunked {
         chunks,
         trailers,
         trailer_range,
         raw_remainder,
         complete,
-    } = &message.body
+    } = &m.body
     else {
-        return Err("expected chunked body evidence");
+        return Err("expected chunked");
     };
-
-    assert_eq!(report.status, ParseStatus::Complete);
-    assert_eq!(message.framing, HttpFraming::Chunked);
-    assert_eq!(chunks.len(), 2);
-    assert_eq!(trailers.len(), 1);
     assert_eq!(
-        slice(bytes, *chunks.first().ok_or("missing first chunk")?)?,
-        b"Wiki"
+        (
+            rep.status,
+            m.framing,
+            chunks.len(),
+            trailers.len(),
+            raw_remainder.is_none(),
+            *complete
+        ),
+        (
+            ParseStatus::Complete,
+            HttpFraming::Chunked,
+            2,
+            1,
+            true,
+            true
+        )
     );
+    assert_eq!(slice(bytes, *chunks.first().ok_or("c0")?)?, b"Wiki");
+    assert_eq!(slice(bytes, *chunks.get(1).ok_or("c1")?)?, b"pedia");
     assert_eq!(
-        slice(bytes, *chunks.get(1).ok_or("missing second chunk")?)?,
-        b"pedia"
-    );
-    assert_eq!(
-        slice(bytes, (*trailer_range).ok_or("missing trailer range")?)?,
+        slice(bytes, (*trailer_range).ok_or("tr")?)?,
         b"X-Check: yes\r\n\r\n"
     );
-    let trailer = trailers.first().ok_or("missing parsed trailer")?;
-    assert_eq!(slice(bytes, trailer.name)?, b"X-Check");
-    assert_eq!(slice(bytes, trailer.value)?, b"yes");
-    assert!(raw_remainder.is_none());
-    assert!(complete);
-    Ok(())
-}
+    let tr = trailers.first().ok_or("trailer")?;
+    assert_eq!(
+        (slice(bytes, tr.name)?, slice(bytes, tr.value)?),
+        (&b"X-Check"[..], &b"yes"[..])
+    );
 
-#[test]
-fn chunk_extensions_tokens_quoted_values() -> Result<(), &'static str> {
-    let bytes = b"POST /chunk HTTP/1.1\r\nTransfer-Encoding: chunked\r\n\r\n4;name=value;note=\"a\\\"b\"\r\nWiki\r\n0\r\n\r\n";
-    let report = decode_http(bytes, COMPLETE);
-    let message = report.findings.first().ok_or("missing chunked message")?;
+    // Extensions with quoted values.
+    let ext = b"POST /chunk HTTP/1.1\r\nTransfer-Encoding: chunked\r\n\r\n4;name=value;note=\"a\\\"b\"\r\nWiki\r\n0\r\n\r\n";
+    let rep = decode_http(ext, COMPLETE);
     let HttpBody::Chunked {
         chunks, complete, ..
-    } = &message.body
+    } = &msg(&rep, 0)?.body
     else {
-        return Err("expected chunked body evidence");
+        return Err("expected chunked");
     };
-
-    assert_eq!(report.status, ParseStatus::Complete);
-    assert!(complete);
     assert_eq!(
-        slice(bytes, *chunks.first().ok_or("missing body chunk")?)?,
-        b"Wiki"
+        (
+            rep.status,
+            *complete,
+            slice(ext, *chunks.first().ok_or("c0")?)?
+        ),
+        (ParseStatus::Complete, true, &b"Wiki"[..])
     );
     Ok(())
 }
 
 #[test]
-fn incomplete_chunked_unparsed_chunk_bytes() -> Result<(), &'static str> {
-    let bytes = b"POST /chunk HTTP/1.1\r\nTransfer-Encoding: chunked\r\n\r\n5\r\nabc";
-    let report = decode_http(bytes, COMPLETE);
-    let message = report
-        .findings
-        .first()
-        .ok_or("missing partial chunked message")?;
+fn chunked_incomplete_and_lf_tails() -> Result<(), &'static str> {
+    let partial = b"POST /chunk HTTP/1.1\r\nTransfer-Encoding: chunked\r\n\r\n5\r\nabc";
+    let rep = decode_http(partial, COMPLETE);
+    let m = msg(&rep, 0)?;
     let HttpBody::Chunked {
         raw_remainder,
         complete,
         ..
-    } = &message.body
+    } = &m.body
     else {
-        return Err("expected partial chunked evidence");
+        return Err("expected chunked");
     };
-
-    assert_eq!(report.status, ParseStatus::Incomplete);
-    assert_eq!(message.status, ParseStatus::Incomplete);
-    assert!(!complete);
     assert_eq!(
-        slice(bytes, (*raw_remainder).ok_or("missing raw chunk tail")?)?,
-        b"5\r\nabc"
+        (
+            rep.status,
+            m.status,
+            *complete,
+            slice(partial, (*raw_remainder).ok_or("tail")?)?
+        ),
+        (
+            ParseStatus::Incomplete,
+            ParseStatus::Incomplete,
+            false,
+            &b"5\r\nabc"[..]
+        )
     );
-    Ok(())
-}
 
-#[test]
-fn complete_chunk_input_end_range() -> Result<(), &'static str> {
-    let bytes = b"POST /chunk HTTP/1.1\r\nTransfer-Encoding: chunked\r\n\r\n4\r\nWiki\r\n";
-    let report = decode_http(bytes, COMPLETE);
-    let message = report
-        .findings
-        .first()
-        .ok_or("missing incomplete chunked message")?;
+    let eof_chunk = b"POST /chunk HTTP/1.1\r\nTransfer-Encoding: chunked\r\n\r\n4\r\nWiki\r\n";
+    let rep = decode_http(eof_chunk, COMPLETE);
     let HttpBody::Chunked {
         chunks,
         raw_remainder,
         complete,
         ..
-    } = &message.body
+    } = &msg(&rep, 0)?.body
     else {
-        return Err("expected a chunked body candidate");
+        return Err("expected chunked");
     };
-
-    assert_eq!(report.status, ParseStatus::Incomplete);
-    assert!(!complete);
     assert_eq!(
-        slice(
-            bytes,
-            *chunks.first().ok_or("complete data chunk was lost")?
-        )?,
-        b"Wiki"
+        (
+            rep.status,
+            *complete,
+            slice(eof_chunk, *chunks.first().ok_or("c0")?)?,
+            *raw_remainder
+        ),
+        (
+            ParseStatus::Incomplete,
+            false,
+            &b"Wiki"[..],
+            Some(ByteRange::new(eof_chunk.len(), 0))
+        )
     );
-    assert_eq!(*raw_remainder, Some(ByteRange::new(bytes.len(), 0)));
-    Ok(())
-}
 
-#[test]
-fn incomplete_content_prefix_expected_size() -> Result<(), &'static str> {
-    let bytes = b"POST / HTTP/1.1\r\nContent-Length: 8\r\n\r\ndata";
-    let report = decode_http(bytes, COMPLETE);
-    let message = report.findings.first().ok_or("missing incomplete body")?;
-    let HttpBody::Contiguous { range, complete } = &message.body else {
-        return Err("expected partial contiguous body");
-    };
-
-    assert_eq!(report.status, ParseStatus::Incomplete);
-    assert_eq!(message.framing, HttpFraming::ContentLength { expected: 8 });
-    assert!(!complete);
-    assert_eq!(slice(bytes, *range)?, b"data");
-    Ok(())
-}
-
-#[test]
-fn close_delimited_needs_observed_end() -> Result<(), &'static str> {
-    let bytes = b"HTTP/1.1 200 OK\r\nConnection: close\r\n\r\nbody";
-    let methods = [Some(HttpRequestMethod::Other)];
-    let complete = decode_http_with_methods(bytes, COMPLETE, &methods);
-    let complete_message = complete.findings.first().ok_or("missing response")?;
-    let HttpBody::Contiguous {
-        range: complete_range,
-        complete: body_complete,
-    } = &complete_message.body
+    let lf_chunk = b"POST /chunk HTTP/1.1\r\nTransfer-Encoding: chunked\r\n\r\n4\nWiki\n0\n\n";
+    let rep = decode_http(lf_chunk, COMPLETE);
+    let m = msg(&rep, 0)?;
+    let HttpBody::Chunked {
+        raw_remainder,
+        complete,
+        ..
+    } = &m.body
     else {
+        return Err("expected chunked");
+    };
+    assert_eq!(
+        (
+            rep.status,
+            m.status,
+            *complete,
+            slice(lf_chunk, raw_remainder.ok_or("tail")?)?
+        ),
+        (
+            ParseStatus::Unsupported,
+            ParseStatus::Unsupported,
+            false,
+            &b"4\nWiki\n0\n\n"[..]
+        )
+    );
+    Ok(())
+}
+
+#[test]
+fn response_framing_close_delimited_unpaired_head_and_informational() -> Result<(), &'static str> {
+    let close_raw = b"HTTP/1.1 200 OK\r\nConnection: close\r\n\r\nbody";
+    let comp = decode_http_with_methods(close_raw, COMPLETE, &OTHER);
+    let cm = msg(&comp, 0)?;
+    let HttpBody::Contiguous { range, complete } = &cm.body else {
         return Err("expected close-delimited body");
     };
-    assert_eq!(complete.status, ParseStatus::Complete);
-    assert_eq!(complete_message.framing, HttpFraming::CloseDelimited);
-    assert!(body_complete);
-    assert_eq!(slice(bytes, *complete_range)?, b"body");
-
-    let open = decode_http_with_methods(bytes, OPEN_END, &methods);
-    let open_message = open.findings.first().ok_or("missing open response")?;
-    assert_eq!(open.status, ParseStatus::Incomplete);
-    assert_eq!(open_message.status, ParseStatus::Incomplete);
-    Ok(())
-}
-
-#[test]
-fn unpaired_response_body_is_ambiguous() -> Result<(), &'static str> {
-    let bytes = b"HTTP/1.1 200 OK\r\nContent-Length: 4\r\n\r\ndata";
-    let report = decode_http(bytes, COMPLETE);
-    let message = report
-        .findings
-        .first()
-        .ok_or("missing response candidate")?;
-
-    assert_eq!(report.status, ParseStatus::Ambiguous);
-    assert_eq!(message.status, ParseStatus::Ambiguous);
-    assert_eq!(message.framing, HttpFraming::Ambiguous);
-    let HttpBody::Unresolved { range } = &message.body else {
-        return Err("unpaired response body was treated as known");
-    };
-    assert_eq!(slice(bytes, *range)?, b"data");
-    Ok(())
-}
-
-#[test]
-fn head_response_preserves_next_response() {
-    let bytes = b"HTTP/1.1 200 OK\r\nContent-Length: 4\r\n\r\nHTTP/1.1 204 No Content\r\n\r\n";
-    let methods = [
-        Some(HttpRequestMethod::Head),
-        Some(HttpRequestMethod::Other),
-    ];
-    let report = decode_http_with_methods(bytes, COMPLETE, &methods);
-
-    assert_eq!(report.status, ParseStatus::Complete);
-    assert_eq!(report.findings.len(), 2);
-    assert!(matches!(
-        report.findings.first().map(|item| &item.body),
-        Some(HttpBody::Empty)
-    ));
     assert_eq!(
-        report.findings.first().map(|item| item.framing),
-        Some(HttpFraming::NoBody)
+        (
+            comp.status,
+            cm.framing,
+            *complete,
+            slice(close_raw, *range)?
+        ),
+        (
+            ParseStatus::Complete,
+            HttpFraming::CloseDelimited,
+            true,
+            &b"body"[..]
+        )
+    );
+    let open = decode_http_with_methods(close_raw, OPEN_END, &OTHER);
+    assert_eq!(
+        (open.status, msg(&open, 0)?.status),
+        (ParseStatus::Incomplete, ParseStatus::Incomplete)
+    );
+
+    // Unpaired response body is ambiguous.
+    let unpaired = b"HTTP/1.1 200 OK\r\nContent-Length: 4\r\n\r\ndata";
+    let rep = decode_http(unpaired, COMPLETE);
+    let m = msg(&rep, 0)?;
+    let HttpBody::Unresolved { range } = &m.body else {
+        return Err("expected unresolved body");
+    };
+    assert_eq!(
+        (rep.status, m.status, m.framing, slice(unpaired, *range)?),
+        (
+            ParseStatus::Ambiguous,
+            ParseStatus::Ambiguous,
+            HttpFraming::Ambiguous,
+            &b"data"[..]
+        )
+    );
+
+    // HEAD response preserves next response; 100 Continue does not consume method slot.
+    let head = b"HTTP/1.1 200 OK\r\nContent-Length: 4\r\n\r\nHTTP/1.1 204 No Content\r\n\r\n";
+    let rep = decode_http_with_methods(
+        head,
+        COMPLETE,
+        &[
+            Some(HttpRequestMethod::Head),
+            Some(HttpRequestMethod::Other),
+        ],
+    );
+    assert_eq!(
+        (rep.status, rep.findings.len(), msg(&rep, 0)?.framing),
+        (ParseStatus::Complete, 2, HttpFraming::NoBody)
     );
     assert!(matches!(
-        report.findings.get(1).map(|item| &item.body),
-        Some(HttpBody::Empty)
+        (&msg(&rep, 0)?.body, &msg(&rep, 1)?.body),
+        (HttpBody::Empty, HttpBody::Empty)
     ));
+
+    let cont = b"HTTP/1.1 100 Continue\r\n\r\nHTTP/1.1 200 OK\r\nContent-Length: 4\r\n\r\n";
+    let rep = decode_http_with_methods(cont, COMPLETE, &[Some(HttpRequestMethod::Head)]);
+    assert_eq!((rep.status, rep.findings.len()), (ParseStatus::Complete, 2));
+    assert!(matches!(&msg(&rep, 1)?.body, HttpBody::Empty));
+    Ok(())
 }
 
 #[test]
-fn successful_connect_without_http_parsing() -> Result<(), &'static str> {
-    let bytes = b"HTTP/1.1 200 Connection Established\r\n\r\ntunnel bytes";
-    let methods = [Some(HttpRequestMethod::Connect)];
-    let report = decode_http_with_methods(bytes, COMPLETE, &methods);
-    let message = report.findings.first().ok_or("missing CONNECT response")?;
-
-    assert_eq!(report.status, ParseStatus::Complete);
-    assert_eq!(report.findings.len(), 1);
-    assert_eq!(message.framing, HttpFraming::Tunnel);
-    let HttpBody::Tunnel { range } = &message.body else {
-        return Err("successful CONNECT was not reported as a tunnel transition");
+fn connect_tunnel_bodyless_errors_and_switching_protocols() -> Result<(), &'static str> {
+    let conn = b"HTTP/1.1 200 Connection Established\r\n\r\ntunnel bytes";
+    let rep = decode_http_with_methods(conn, COMPLETE, &[Some(HttpRequestMethod::Connect)]);
+    let m = msg(&rep, 0)?;
+    let HttpBody::Tunnel { range } = &m.body else {
+        return Err("expected tunnel");
     };
-    assert_eq!(slice(bytes, *range)?, b"tunnel bytes");
-    assert_eq!(message.range, ByteRange::new(0, range.offset));
     assert_eq!(
-        slice(bytes, message.range)?,
+        (
+            rep.status,
+            rep.findings.len(),
+            m.framing,
+            rep.unparsed.len(),
+            m.range
+        ),
+        (
+            ParseStatus::Complete,
+            1,
+            HttpFraming::Tunnel,
+            0,
+            ByteRange::new(0, range.offset)
+        )
+    );
+    assert_eq!(slice(conn, *range)?, b"tunnel bytes");
+    assert_eq!(
+        slice(conn, m.range)?,
         b"HTTP/1.1 200 Connection Established\r\n\r\n"
     );
-    assert_eq!(report.unparsed.len(), 0);
-    Ok(())
-}
 
-#[test]
-fn successful_connect_tunnel_bytes_unqualified() -> Result<(), &'static str> {
-    for framing_header in ["Content-Length: 5\r\n", "Transfer-Encoding: chunked\r\n"] {
-        let bytes = format!("HTTP/1.1 200 Connection Established\r\n{framing_header}\r\ntunnel");
-        let report = decode_http_with_methods(
-            bytes.as_bytes(),
+    for hdr in ["Content-Length: 5\r\n", "Transfer-Encoding: chunked\r\n"] {
+        let raw = format!("HTTP/1.1 200 Connection Established\r\n{hdr}\r\ntunnel");
+        let rep = decode_http_with_methods(
+            raw.as_bytes(),
             COMPLETE,
             &[Some(HttpRequestMethod::Connect)],
         );
-        let message = report.findings.first().ok_or("missing CONNECT response")?;
-
-        assert_eq!(report.status, ParseStatus::Unsupported);
-        assert_eq!(message.status, ParseStatus::Unsupported);
-        assert_eq!(message.framing, HttpFraming::Tunnel);
-        let HttpBody::Tunnel { range } = &message.body else {
-            return Err("CONNECT tunnel candidate was discarded");
+        let m = msg(&rep, 0)?;
+        let HttpBody::Tunnel { range } = &m.body else {
+            return Err("expected tunnel");
         };
-        assert_eq!(slice(bytes.as_bytes(), *range)?, b"tunnel");
-    }
-    Ok(())
-}
-
-#[test]
-fn bodyless_status_without_next_response() -> Result<(), &'static str> {
-    for framing_header in ["Content-Length: 0\r\n", "Transfer-Encoding: chunked\r\n"] {
-        let bytes = format!(
-            "HTTP/1.1 204 No Content\r\n{framing_header}\r\nHTTP/1.1 200 OK\r\nContent-Length: 0\r\n\r\n"
+        assert_eq!(
+            (
+                rep.status,
+                m.status,
+                m.framing,
+                slice(raw.as_bytes(), *range)?
+            ),
+            (
+                ParseStatus::Unsupported,
+                ParseStatus::Unsupported,
+                HttpFraming::Tunnel,
+                &b"tunnel"[..]
+            )
         );
-        let methods = [
-            Some(HttpRequestMethod::Other),
-            Some(HttpRequestMethod::Other),
-        ];
-        let report = decode_http_with_methods(bytes.as_bytes(), COMPLETE, &methods);
-        let first = report.findings.first().ok_or("missing bodyless response")?;
-        let second = report.findings.get(1).ok_or("next response was lost")?;
-
-        assert_eq!(report.status, ParseStatus::Unsupported);
-        assert_eq!(report.findings.len(), 2);
-        assert_eq!(first.status, ParseStatus::Unsupported);
-        assert_eq!(first.framing, HttpFraming::NoBody);
-        assert!(matches!(first.body, HttpBody::Empty));
-        assert_eq!(second.status, ParseStatus::Complete);
-        assert_eq!(report.unparsed.len(), 0);
     }
+
+    // 101 Switching Protocols leaves trailing opaque bytes unparsed.
+    let sw = b"HTTP/1.1 101 Switching Protocols\r\nUpgrade: example\r\n\r\nopaque frame";
+    let rep = decode_http_with_methods(sw, COMPLETE, &OTHER);
+    let m = msg(&rep, 0)?;
+    let suffix = locate(sw, b"opaque frame")?;
+    assert_eq!(
+        (rep.status, rep.findings.len(), m.range, m.status),
+        (
+            ParseStatus::Unsupported,
+            1,
+            ByteRange::new(0, suffix.offset),
+            ParseStatus::Complete
+        )
+    );
+    assert!(matches!(&m.body, HttpBody::Empty));
+    assert_eq!(
+        (rep.unparsed.as_slice(), slice(sw, suffix)?),
+        ([suffix].as_slice(), &b"opaque frame"[..])
+    );
     Ok(())
 }
 
 #[test]
-fn head_not_losing_next_response() -> Result<(), &'static str> {
-    let cases = [
+fn bodyless_responses_with_invalid_framing_keep_next() -> Result<(), &'static str> {
+    for (first_raw, method, next_raw) in [
+        (
+            "HTTP/1.1 204 No Content\r\nContent-Length: 0\r\n\r\n",
+            Some(HttpRequestMethod::Other),
+            "HTTP/1.1 200 OK\r\nContent-Length: 0\r\n\r\n",
+        ),
+        (
+            "HTTP/1.1 204 No Content\r\nTransfer-Encoding: chunked\r\n\r\n",
+            Some(HttpRequestMethod::Other),
+            "HTTP/1.1 200 OK\r\nContent-Length: 0\r\n\r\n",
+        ),
         (
             "HTTP/1.1 200 OK\r\nContent-Length: invalid\r\n\r\n",
             Some(HttpRequestMethod::Head),
+            "HTTP/1.1 204 No Content\r\n\r\n",
         ),
         (
             "HTTP/1.1 304 Not Modified\r\nTransfer-Encoding: chunked, chunked\r\n\r\n",
             Some(HttpRequestMethod::Other),
+            "HTTP/1.1 204 No Content\r\n\r\n",
         ),
-    ];
-    for (first, method) in cases {
-        let bytes = format!("{first}HTTP/1.1 204 No Content\r\n\r\n");
-        let report = decode_http_with_methods(
-            bytes.as_bytes(),
+    ] {
+        let raw = format!("{first_raw}{next_raw}");
+        let rep = decode_http_with_methods(
+            raw.as_bytes(),
             COMPLETE,
             &[method, Some(HttpRequestMethod::Other)],
         );
-        let first_message = report.findings.first().ok_or("missing bodyless response")?;
-        let next_message = report.findings.get(1).ok_or("next response was lost")?;
-
-        assert_eq!(report.status, ParseStatus::Unsupported);
-        assert_eq!(report.findings.len(), 2);
-        assert_eq!(first_message.status, ParseStatus::Unsupported);
-        assert_eq!(first_message.framing, HttpFraming::NoBody);
-        assert_eq!(next_message.status, ParseStatus::Complete);
-        assert_eq!(report.unparsed.len(), 0);
+        let (m0, m1) = (msg(&rep, 0)?, msg(&rep, 1)?);
+        assert_eq!(
+            (
+                rep.status,
+                rep.findings.len(),
+                m0.status,
+                m0.framing,
+                m1.status,
+                rep.unparsed.len()
+            ),
+            (
+                ParseStatus::Unsupported,
+                2,
+                ParseStatus::Unsupported,
+                HttpFraming::NoBody,
+                ParseStatus::Complete,
+                0
+            )
+        );
+        assert!(matches!(m0.body, HttpBody::Empty));
     }
     Ok(())
 }
 
 #[test]
-fn switching_protocol_not_http_message() -> Result<(), &'static str> {
-    let bytes = b"HTTP/1.1 101 Switching Protocols\r\nUpgrade: example\r\n\r\nopaque frame";
-    let methods = [Some(HttpRequestMethod::Other)];
-    let report = decode_http_with_methods(bytes, COMPLETE, &methods);
-    let message = report
-        .findings
-        .first()
-        .ok_or("missing protocol-switch response")?;
-    let suffix = locate(bytes, b"opaque frame")?;
-
-    assert_eq!(report.status, ParseStatus::Unsupported);
-    assert_eq!(report.findings.len(), 1);
-    assert_eq!(message.range, ByteRange::new(0, suffix.offset));
-    assert_eq!(message.status, ParseStatus::Complete);
-    assert!(matches!(&message.body, HttpBody::Empty));
-    assert_eq!(report.unparsed, [suffix]);
-    assert_eq!(slice(bytes, suffix)?, b"opaque frame");
-    Ok(())
-}
-
-#[test]
-fn informational_response_not_method_association() {
-    let bytes = b"HTTP/1.1 100 Continue\r\n\r\nHTTP/1.1 200 OK\r\nContent-Length: 4\r\n\r\n";
-    let methods = [Some(HttpRequestMethod::Head)];
-    let report = decode_http_with_methods(bytes, COMPLETE, &methods);
-
-    assert_eq!(report.status, ParseStatus::Complete);
-    assert_eq!(report.findings.len(), 2);
-    assert!(matches!(
-        report.findings.get(1).map(|item| &item.body),
-        Some(HttpBody::Empty)
-    ));
-}
-
-#[test]
-fn unknown_overlong_header_unparsed_bytes() -> Result<(), &'static str> {
-    let bytes = b"GET / HTTP/1.1\r\n\r\n";
-    let unknown = decode_http(bytes, UNKNOWN_START);
-    let unknown_message = unknown
-        .findings
-        .first()
-        .ok_or("candidate message was discarded")?;
-    assert_eq!(unknown.status, ParseStatus::Ambiguous);
-    assert_eq!(unknown_message.status, ParseStatus::Ambiguous);
+fn header_trailer_and_input_size_budgets() -> Result<(), &'static str> {
+    let raw = b"GET / HTTP/1.1\r\n\r\n";
+    let unk = decode_http(raw, UNKNOWN_START);
     assert_eq!(
-        unknown_message.range,
-        ByteRange {
-            offset: 0,
-            length: bytes.len()
+        (unk.status, msg(&unk, 0)?.status, msg(&unk, 0)?.range),
+        (
+            ParseStatus::Ambiguous,
+            ParseStatus::Ambiguous,
+            ByteRange::new(0, raw.len())
+        )
+    );
+
+    let mut oversized_hdr = b"GET / HTTP/1.1\r\nX-Long: ".to_vec();
+    oversized_hdr.resize(MAX_HTTP_HEADER_BYTES + 1, b'a');
+    assert_unsupported_all(&decode_http(&oversized_hdr, COMPLETE), oversized_hdr.len());
+
+    // Relative per-message header budget (exact, over-limit, unterminated exact).
+    let first = b"GET / HTTP/1.1\r\nContent-Length: 0\r\n\r\n";
+    let build_msg = |lens: [usize; 4], terminate: bool| {
+        let mut buf = first.to_vec();
+        buf.extend_from_slice(b"GET /large HTTP/1.1\r\n");
+        append_sized_headers(&mut buf, lens);
+        if terminate {
+            buf.extend_from_slice(b"\r\n");
         }
+        buf
+    };
+    let exact = build_msg([8185, 8184, 8184, 8184], true);
+    let exact_rep = decode_http(&exact, COMPLETE);
+    assert_eq!(
+        (exact_rep.status, exact_rep.findings.len()),
+        (ParseStatus::Complete, 2)
     );
 
-    let mut oversized = b"GET / HTTP/1.1\r\nX-Long: ".to_vec();
-    oversized.resize(MAX_HTTP_HEADER_BYTES + 1, b'a');
-    let report = decode_http(&oversized, COMPLETE);
-    assert_eq!(report.status, ParseStatus::Unsupported);
+    let over = build_msg([8186, 8184, 8184, 8184], true);
+    let over_rep = decode_http(&over, COMPLETE);
     assert_eq!(
-        report.unparsed,
-        [ByteRange {
-            offset: 0,
-            length: oversized.len()
-        }]
+        (over_rep.status, over_rep.findings.len()),
+        (ParseStatus::Unsupported, 1)
     );
-    Ok(())
-}
-
-#[test]
-fn request_header_budget_relative_message() {
-    let first = b"GET / HTTP/1.1\r\nContent-Length: 0\r\n\r\n";
-    let mut exact = first.to_vec();
-    exact.extend_from_slice(b"GET /large HTTP/1.1\r\n");
-    append_sized_headers(&mut exact, [8185, 8184, 8184, 8184]);
-    exact.extend_from_slice(b"\r\n");
-    let exact_report = decode_http(&exact, COMPLETE);
-    assert_eq!(exact_report.status, ParseStatus::Complete);
-    assert_eq!(exact_report.findings.len(), 2);
-
-    let mut over_limit = first.to_vec();
-    over_limit.extend_from_slice(b"GET /large HTTP/1.1\r\n");
-    append_sized_headers(&mut over_limit, [8186, 8184, 8184, 8184]);
-    over_limit.extend_from_slice(b"\r\n");
-    let report = decode_http(&over_limit, COMPLETE);
-
-    assert_eq!(report.status, ParseStatus::Unsupported);
-    assert_eq!(report.findings.len(), 1);
     assert_eq!(
-        report.unparsed,
-        [ByteRange::new(first.len(), over_limit.len() - first.len())]
+        over_rep.unparsed,
+        [ByteRange::new(first.len(), over.len() - first.len())]
     );
-}
 
-#[test]
-fn unterminated_request_exact_budget_incomplete() {
-    let first = b"GET / HTTP/1.1\r\nContent-Length: 0\r\n\r\n";
-    let mut bytes = first.to_vec();
-    bytes.extend_from_slice(b"GET /large HTTP/1.1\r\n");
-    append_sized_headers(&mut bytes, [8187, 8184, 8184, 8184]);
-    assert_eq!(bytes.len() - first.len(), MAX_HTTP_HEADER_BYTES);
-
-    let report = decode_http(&bytes, COMPLETE);
-
-    assert_eq!(report.status, ParseStatus::Incomplete);
-    assert_eq!(report.findings.len(), 1);
+    let unterm = build_msg([8187, 8184, 8184, 8184], false);
+    assert_eq!(unterm.len() - first.len(), MAX_HTTP_HEADER_BYTES);
+    let unterm_rep = decode_http(&unterm, COMPLETE);
     assert_eq!(
-        report.unparsed,
+        (unterm_rep.status, unterm_rep.findings.len()),
+        (ParseStatus::Incomplete, 1)
+    );
+    assert_eq!(
+        unterm_rep.unparsed,
         [ByteRange::new(first.len(), MAX_HTTP_HEADER_BYTES)]
     );
-}
 
-#[test]
-fn chunk_trailer_exact_limit_overflow() -> Result<(), &'static str> {
+    // Chunk trailer exact limit vs overflow.
     let prefix = b"POST / HTTP/1.1\r\nTransfer-Encoding: chunked\r\n\r\n0\r\n";
-    let mut exact = prefix.to_vec();
-    append_sized_headers(&mut exact, [8190, 8189, 8189, 8190]);
-    exact.extend_from_slice(b"\r\n");
-    let exact_report = decode_http(&exact, COMPLETE);
-    assert_eq!(exact_report.status, ParseStatus::Complete);
-    let exact_message = exact_report
-        .findings
-        .first()
-        .ok_or("missing exact-limit chunked message")?;
+    let mut exact_tr = prefix.to_vec();
+    append_sized_headers(&mut exact_tr, [8190, 8189, 8189, 8190]);
+    exact_tr.extend_from_slice(b"\r\n");
+    let rep = decode_http(&exact_tr, COMPLETE);
+    assert_eq!(rep.status, ParseStatus::Complete);
     assert!(matches!(
-        &exact_message.body,
+        &msg(&rep, 0)?.body,
         HttpBody::Chunked { complete: true, .. }
     ));
 
-    let mut over_limit = prefix.to_vec();
-    append_sized_headers(&mut over_limit, [8191, 8189, 8189, 8190]);
-    over_limit.extend_from_slice(b"\r\n");
-    let report = decode_http(&over_limit, COMPLETE);
-    let message = report
-        .findings
-        .first()
-        .ok_or("missing over-limit chunked candidate")?;
-    let HttpBody::Chunked { raw_remainder, .. } = &message.body else {
-        return Err("expected an unresolved chunked candidate");
+    let mut over_tr = prefix.to_vec();
+    append_sized_headers(&mut over_tr, [8191, 8189, 8189, 8190]);
+    over_tr.extend_from_slice(b"\r\n");
+    let rep = decode_http(&over_tr, COMPLETE);
+    let HttpBody::Chunked { raw_remainder, .. } = &msg(&rep, 0)?.body else {
+        return Err("expected chunked");
     };
-
-    assert_eq!(report.status, ParseStatus::Unsupported);
     assert_eq!(
-        slice(
-            &over_limit,
-            (*raw_remainder).ok_or("missing unprocessed trailer tail")?
-        )?,
-        b"\r\n"
+        (
+            rep.status,
+            slice(&over_tr, (*raw_remainder).ok_or("tail")?)?
+        ),
+        (ParseStatus::Unsupported, &b"\r\n"[..])
     );
     Ok(())
 }
 
 #[test]
-fn line_limit_boundary_overlong_input() {
-    let mut exact_lf = request_start_line(MAX_LINE_BYTES);
-    exact_lf.extend_from_slice(b"\n\n");
-    let lf_report = decode_http(&exact_lf, COMPLETE);
-    assert_eq!(lf_report.status, ParseStatus::Complete);
-    assert_eq!(
-        lf_report
-            .findings
-            .first()
-            .map(|message| message.line_ending),
-        Some(HttpLineEnding::Lf)
-    );
-
-    let mut exact_crlf = request_start_line(MAX_LINE_BYTES);
-    exact_crlf.extend_from_slice(b"\r\n\r\n");
-    let crlf_report = decode_http(&exact_crlf, COMPLETE);
-    assert_eq!(crlf_report.status, ParseStatus::Complete);
-    assert_eq!(
-        crlf_report
-            .findings
-            .first()
-            .map(|message| message.line_ending),
-        Some(HttpLineEnding::CrLf)
-    );
-
-    let mut overlong_lf = request_start_line(MAX_LINE_BYTES.saturating_add(1));
-    overlong_lf.extend_from_slice(b"\n\n");
-    let overlong_report = decode_http(&overlong_lf, COMPLETE);
-    assert_eq!(overlong_report.status, ParseStatus::Unsupported);
-    assert_eq!(overlong_report.findings.len(), 0);
-    assert_eq!(
-        overlong_report.unparsed,
-        [ByteRange::new(0, overlong_lf.len())]
-    );
-
-    let unterminated = request_start_line(MAX_LINE_BYTES);
-    let partial_report = decode_http(&unterminated, OPEN_END);
-    assert_eq!(partial_report.status, ParseStatus::Incomplete);
-    assert_eq!(partial_report.findings.len(), 0);
-    assert_eq!(
-        partial_report.unparsed,
-        [ByteRange::new(0, unterminated.len())]
-    );
-}
-
-#[test]
-fn whitespace_header_without_consuming_input() {
-    let bytes = b"GET / HTTP/1.1\r\nBad Name: value\r\n\r\n";
-    let report = decode_http(bytes, COMPLETE);
-
-    assert_eq!(report.status, ParseStatus::Unsupported);
-    assert_eq!(report.findings.len(), 0);
-    assert_eq!(report.unparsed, [ByteRange::new(0, bytes.len())]);
-}
-
-#[test]
-fn malformed_reason_not_complete_http() -> Result<(), &'static str> {
-    let invalid_reason = b"HTTP/1.1 200 bad\x00reason\r\nContent-Length: 0\r\n\r\n";
-    let reason_report =
-        decode_http_with_methods(invalid_reason, COMPLETE, &[Some(HttpRequestMethod::Other)]);
-    assert_eq!(reason_report.status, ParseStatus::Unsupported);
-    assert_eq!(reason_report.findings.len(), 0);
-    assert_eq!(
-        reason_report.unparsed,
-        [ByteRange {
-            offset: 0,
-            length: invalid_reason.len()
-        }]
-    );
-
-    let invalid_extension =
-        b"POST / HTTP/1.1\r\nTransfer-Encoding: chunked\r\n\r\n1;=x\r\na\r\n0\r\n\r\n";
-    let extension_report = decode_http(invalid_extension, COMPLETE);
-    let message = extension_report
-        .findings
-        .first()
-        .ok_or("missing chunked candidate")?;
-    assert_eq!(extension_report.status, ParseStatus::Unsupported);
-    assert_eq!(message.status, ParseStatus::Unsupported);
-    assert!(matches!(
-        &message.body,
-        HttpBody::Chunked {
-            complete: false,
-            ..
-        }
-    ));
-
-    let invalid_trailer =
-        b"POST / HTTP/1.1\r\nTransfer-Encoding: chunked\r\n\r\n0\r\nX-Value: bad\x01value\r\n\r\n";
-    let trailer_report = decode_http(invalid_trailer, COMPLETE);
-    let message = trailer_report
-        .findings
-        .first()
-        .ok_or("missing trailer candidate")?;
-    assert_eq!(trailer_report.status, ParseStatus::Unsupported);
-    assert_eq!(message.status, ParseStatus::Unsupported);
-    assert!(matches!(
-        &message.body,
-        HttpBody::Chunked {
-            complete: false,
-            ..
-        }
-    ));
-    Ok(())
-}
-
-#[test]
-fn response_status_http_range_rejected() {
-    for status_code in ["000", "099", "600", "999"] {
-        let bytes = format!("HTTP/1.1 {status_code} Invalid\r\nContent-Length: 0\r\n\r\n");
-        let report = decode_http_with_methods(
-            bytes.as_bytes(),
-            COMPLETE,
-            &[Some(HttpRequestMethod::Other)],
-        );
-
-        assert_eq!(report.status, ParseStatus::Unsupported);
-        assert_eq!(report.findings.len(), 0);
-        assert_eq!(report.unparsed, [ByteRange::new(0, bytes.len())]);
-    }
-}
-
-#[test]
-fn http_status_code_boundaries() {
-    let methods = [Some(HttpRequestMethod::Other)];
-    for status_line in [
-        "HTTP/1.1 100 Continue\r\n\r\n",
-        "HTTP/1.1 599 Unknown\r\nContent-Length: 0\r\n\r\n",
+fn validation_status_codes_malformed_fields_and_mixed_endings() -> Result<(), &'static str> {
+    // Rejected inputs (whitespace header name, mixed line endings, invalid status lines).
+    for raw in [
+        &b"GET / HTTP/1.1\r\nBad Name: value\r\n\r\n"[..],
+        &b"GET / HTTP/1.1\nHost: example.test\r\n\r\n"[..],
+        &b"GET / HTTP/1.1\r\nHost: example.test\n\n"[..],
+        &b"HTTP/1.1 200\r\n\r\n"[..],
+        &b"HTTP/1.1 200x\r\n\r\n"[..],
     ] {
-        let report = decode_http_with_methods(status_line.as_bytes(), COMPLETE, &methods);
-        assert_eq!(report.status, ParseStatus::Complete);
-        assert_eq!(report.findings.len(), 1);
+        assert_unsupported_all(&decode_http(raw, COMPLETE), raw.len());
+    }
+    let bad_reason = b"HTTP/1.1 200 bad\x00reason\r\nContent-Length: 0\r\n\r\n";
+    assert_unsupported_all(
+        &decode_http_with_methods(bad_reason, COMPLETE, &OTHER),
+        bad_reason.len(),
+    );
+    for code in ["000", "099", "600", "999"] {
+        let raw = format!("HTTP/1.1 {code} Invalid\r\nContent-Length: 0\r\n\r\n");
+        assert_unsupported_all(
+            &decode_http_with_methods(raw.as_bytes(), COMPLETE, &OTHER),
+            raw.len(),
+        );
+    }
+
+    // Valid status boundaries and empty reason phrase after space.
+    for (raw, expected) in [
+        ("HTTP/1.1 100 Continue\r\n\r\n", 100_u16),
+        ("HTTP/1.1 599 Unknown\r\nContent-Length: 0\r\n\r\n", 599),
+        ("HTTP/1.1 200 \r\n\r\n", 200),
+    ] {
+        let rep = decode_http_with_methods(raw.as_bytes(), COMPLETE, &OTHER);
+        assert_eq!((rep.status, rep.findings.len()), (ParseStatus::Complete, 1));
+        assert_eq!(
+            msg(&rep, 0)?.start,
+            HttpStart::Response {
+                status_code: expected
+            }
+        );
+    }
+
+    // Malformed chunk extension and malformed chunk trailer.
+    for raw in [
+        &b"POST / HTTP/1.1\r\nTransfer-Encoding: chunked\r\n\r\n1;=x\r\na\r\n0\r\n\r\n"[..],
+        &b"POST / HTTP/1.1\r\nTransfer-Encoding: chunked\r\n\r\n0\r\nX-Value: bad\x01value\r\n\r\n"
+            [..],
+    ] {
+        let rep = decode_http(raw, COMPLETE);
+        let m = msg(&rep, 0)?;
+        assert_eq!(
+            (rep.status, m.status),
+            (ParseStatus::Unsupported, ParseStatus::Unsupported)
+        );
         assert!(matches!(
-            report.findings.first().map(|message| &message.start),
-            Some(HttpStart::Response {
-                status_code: 100 | 599
-            })
+            &m.body,
+            HttpBody::Chunked {
+                complete: false,
+                ..
+            }
         ));
     }
+    Ok(())
 }
 
 #[test]
-fn response_status_optional_reason_phrase() {
-    for status_line in ["HTTP/1.1 200\r\n\r\n", "HTTP/1.1 200x\r\n\r\n"] {
-        let report = decode_http(status_line.as_bytes(), COMPLETE);
-        assert_eq!(report.status, ParseStatus::Unsupported);
-        assert_eq!(report.findings.len(), 0);
-        assert_eq!(report.unparsed, [ByteRange::new(0, status_line.len())]);
-    }
-
-    let status_line = "HTTP/1.1 200 \r\n\r\n";
-    let report = decode_http_with_methods(
-        status_line.as_bytes(),
-        COMPLETE,
-        &[Some(HttpRequestMethod::Other)],
-    );
-    assert_eq!(report.status, ParseStatus::Complete);
-    assert!(matches!(
-        report.findings.first().map(|message| &message.start),
-        Some(HttpStart::Response { status_code: 200 })
-    ));
-}
-
-#[test]
-fn input_limit_without_losing_tail() -> Result<(), &'static str> {
+fn input_and_nested_entry_budgets() -> Result<(), &'static str> {
     let oversized = vec![b'a'; MAX_INPUT_BYTES + 1];
-    let oversized_report = decode_http(&oversized, COMPLETE);
-    assert_eq!(oversized_report.status, ParseStatus::Unsupported);
     assert_eq!(
-        oversized_report.unparsed,
-        [ByteRange {
-            offset: 0,
-            length: oversized.len()
-        }]
+        (
+            decode_http(&oversized, COMPLETE).status,
+            decode_http(&oversized, COMPLETE).unparsed
+        ),
+        (
+            ParseStatus::Unsupported,
+            vec![ByteRange::new(0, oversized.len())]
+        )
     );
 
     let mut stream = Vec::new();
     for _ in 0..=MAX_ENTRIES {
         stream.extend_from_slice(b"GET / HTTP/1.1\r\n\r\n");
     }
-    let report = decode_http(&stream, COMPLETE);
-    let last_message = report.findings.last().ok_or("missing retained message")?;
-    let retained_end = last_message
+    let rep = decode_http(&stream, COMPLETE);
+    let last = rep.findings.last().ok_or("last")?;
+    let end = last
         .range
         .offset
-        .checked_add(last_message.range.length)
-        .ok_or("message range overflow")?;
-    let retained_length = stream
-        .len()
-        .checked_sub(retained_end)
-        .ok_or("retained range exceeds fixture")?;
-    assert_eq!(report.status, ParseStatus::Unsupported);
-    assert_eq!(report.findings.len(), MAX_ENTRIES);
+        .checked_add(last.range.length)
+        .ok_or("ovf")?;
+    let rem = stream.len().checked_sub(end).ok_or("sub")?;
     assert_eq!(
-        report.unparsed,
-        [ByteRange {
-            offset: retained_end,
-            length: retained_length,
-        }]
+        (rep.status, rep.findings.len()),
+        (ParseStatus::Unsupported, MAX_ENTRIES)
+    );
+    assert_eq!(rep.unparsed, [ByteRange::new(end, rem)]);
+
+    let mut hdr_ovf = b"GET / HTTP/1.1\r\n".to_vec();
+    for _ in 0..MAX_ENTRIES {
+        hdr_ovf.extend_from_slice(b"X: y\r\n");
+    }
+    hdr_ovf.extend_from_slice(b"\r\n");
+    assert_entry_budget_omission(
+        &decode_http(&hdr_ovf, COMPLETE),
+        ByteRange::new(0, hdr_ovf.len()),
+    );
+
+    let chunk_pre = b"POST / HTTP/1.1\r\nTransfer-Encoding: chunked\r\n\r\n";
+    let mut chunk_ovf = chunk_pre.to_vec();
+    for _ in 0..MAX_ENTRIES - 1 {
+        chunk_ovf.extend_from_slice(b"1\r\na\r\n");
+    }
+    let first_unproc = chunk_pre.len() + (MAX_ENTRIES - 2) * 6;
+    assert_entry_budget_omission(
+        &decode_http(&chunk_ovf, COMPLETE),
+        ByteRange::new(first_unproc, chunk_ovf.len() - first_unproc),
+    );
+
+    let tr_pre = b"POST / HTTP/1.1\r\nTransfer-Encoding: chunked\r\n\r\n0\r\n";
+    let mut tr_ovf = tr_pre.to_vec();
+    for _ in 0..MAX_ENTRIES - 2 {
+        tr_ovf.extend_from_slice(b"X: y\r\n");
+    }
+    let first_unproc = tr_pre.len() + (MAX_ENTRIES - 3) * 6;
+    assert_entry_budget_omission(
+        &decode_http(&tr_ovf, COMPLETE),
+        ByteRange::new(first_unproc, tr_ovf.len() - first_unproc),
     );
     Ok(())
-}
-
-#[test]
-fn nested_budget_reports_omissions() {
-    let mut header_overflow = b"GET / HTTP/1.1\r\n".to_vec();
-    for _ in 0..MAX_ENTRIES {
-        header_overflow.extend_from_slice(b"X: y\r\n");
-    }
-    header_overflow.extend_from_slice(b"\r\n");
-    let header_report = decode_http(&header_overflow, COMPLETE);
-    assert_entry_budget_omission(&header_report, ByteRange::new(0, header_overflow.len()));
-
-    let chunk_prefix = b"POST / HTTP/1.1\r\nTransfer-Encoding: chunked\r\n\r\n";
-    let mut chunk_overflow = chunk_prefix.to_vec();
-    for _ in 0..MAX_ENTRIES - 1 {
-        chunk_overflow.extend_from_slice(b"1\r\na\r\n");
-    }
-    let first_unprocessed_chunk = chunk_prefix.len() + (MAX_ENTRIES - 2) * 6;
-    let chunk_report = decode_http(&chunk_overflow, COMPLETE);
-    assert_entry_budget_omission(
-        &chunk_report,
-        ByteRange::new(
-            first_unprocessed_chunk,
-            chunk_overflow.len() - first_unprocessed_chunk,
-        ),
-    );
-
-    let trailer_prefix = b"POST / HTTP/1.1\r\nTransfer-Encoding: chunked\r\n\r\n0\r\n";
-    let mut trailer_overflow = trailer_prefix.to_vec();
-    for _ in 0..MAX_ENTRIES - 2 {
-        trailer_overflow.extend_from_slice(b"X: y\r\n");
-    }
-    let first_unprocessed_trailer = trailer_prefix.len() + (MAX_ENTRIES - 3) * 6;
-    let trailer_report = decode_http(&trailer_overflow, COMPLETE);
-    assert_entry_budget_omission(
-        &trailer_report,
-        ByteRange::new(
-            first_unprocessed_trailer,
-            trailer_overflow.len() - first_unprocessed_trailer,
-        ),
-    );
 }
 
 #[test]
 fn lf_request_lines_headers_bodies() -> Result<(), &'static str> {
-    let request = b"POST /upload HTTP/1.1\nHost: example.test\nContent-Length: 5\n\nhelloGET /next HTTP/1.1\nHost: example.test\n\n";
-    let report = decode_http(request, COMPLETE);
-    let message = report
-        .findings
-        .first()
-        .ok_or("missing LF-only request candidate")?;
-    let next_message = report
-        .findings
-        .get(1)
-        .ok_or("missing pipelined LF-only request")?;
-    let HttpStart::Request { method, target } = message.start else {
-        return Err("expected an HTTP request candidate");
+    let req = b"POST /upload HTTP/1.1\nHost: example.test\nContent-Length: 5\n\nhelloGET /next HTTP/1.1\nHost: example.test\n\n";
+    let rep = decode_http(req, COMPLETE);
+    let (m0, m1) = (msg(&rep, 0)?, msg(&rep, 1)?);
+    let HttpStart::Request { method, target } = m0.start else {
+        return Err("expected request");
     };
-    let HttpBody::Contiguous { range, complete } = &message.body else {
-        return Err("expected a complete request body");
+    let HttpBody::Contiguous { range, complete } = &m0.body else {
+        return Err("expected contiguous body");
     };
-    let host = message
-        .headers
-        .first()
-        .ok_or("missing request host header")?;
-
-    assert_eq!(report.status, ParseStatus::Complete);
-    assert_eq!(message.line_ending, HttpLineEnding::Lf);
-    assert_eq!(slice(request, method)?, b"POST");
-    assert_eq!(slice(request, target)?, b"/upload");
-    assert_eq!(slice(request, host.value)?, b"example.test");
-    assert!(complete);
-    assert_eq!(slice(request, *range)?, b"hello");
-    assert_eq!(next_message.line_ending, HttpLineEnding::Lf);
-
-    let response = b"HTTP/1.1 200 OK\nContent-Length: 4\n\nbody";
-    let report = decode_http_with_methods(response, COMPLETE, &[Some(HttpRequestMethod::Other)]);
-    let message = report
-        .findings
-        .first()
-        .ok_or("missing LF-only response candidate")?;
-    let HttpBody::Contiguous { range, complete } = &message.body else {
-        return Err("expected a complete response body");
-    };
-
-    assert_eq!(report.status, ParseStatus::Complete);
-    assert_eq!(message.line_ending, HttpLineEnding::Lf);
-    assert!(matches!(
-        message.start,
-        HttpStart::Response { status_code: 200 }
-    ));
-    assert!(complete);
-    assert_eq!(slice(response, *range)?, b"body");
-    Ok(())
-}
-
-#[test]
-fn mixed_header_without_consuming_tail() {
-    for bytes in [
-        &b"GET / HTTP/1.1\nHost: example.test\r\n\r\n"[..],
-        &b"GET / HTTP/1.1\r\nHost: example.test\n\n"[..],
-    ] {
-        let report = decode_http(bytes, COMPLETE);
-
-        assert_eq!(report.status, ParseStatus::Unsupported);
-        assert_eq!(report.findings.len(), 0);
-        assert_eq!(report.unparsed, [ByteRange::new(0, bytes.len())]);
-    }
-}
-
-#[test]
-fn lf_chunk_body_tail_retained() -> Result<(), &'static str> {
-    let bytes = b"POST /chunk HTTP/1.1\r\nTransfer-Encoding: chunked\r\n\r\n4\nWiki\n0\n\n";
-    let report = decode_http(bytes, COMPLETE);
-    let message = report
-        .findings
-        .first()
-        .ok_or("missing chunked framing candidate")?;
-    let HttpBody::Chunked {
-        raw_remainder,
-        complete,
-        ..
-    } = &message.body
-    else {
-        return Err("expected an unresolved chunked candidate");
-    };
-
-    assert_eq!(report.status, ParseStatus::Unsupported);
-    assert_eq!(message.status, ParseStatus::Unsupported);
-    assert!(!complete);
+    let host = m0.headers.first().ok_or("host")?;
     assert_eq!(
-        slice(bytes, raw_remainder.ok_or("missing unparsed chunk tail")?)?,
-        b"4\nWiki\n0\n\n"
+        (rep.status, m0.line_ending, *complete, m1.line_ending),
+        (
+            ParseStatus::Complete,
+            HttpLineEnding::Lf,
+            true,
+            HttpLineEnding::Lf
+        )
+    );
+    assert_eq!(
+        (
+            slice(req, method)?,
+            slice(req, target)?,
+            slice(req, host.value)?,
+            slice(req, *range)?
+        ),
+        (
+            &b"POST"[..],
+            &b"/upload"[..],
+            &b"example.test"[..],
+            &b"hello"[..]
+        )
+    );
+
+    let lf_response = b"HTTP/1.1 200 OK\nContent-Length: 4\n\nbody";
+    let rep = decode_http_with_methods(lf_response, COMPLETE, &OTHER);
+    let m = msg(&rep, 0)?;
+    let HttpBody::Contiguous { range, complete } = &m.body else {
+        return Err("expected contiguous body");
+    };
+    assert_eq!(
+        (
+            rep.status,
+            m.line_ending,
+            m.start,
+            *complete,
+            slice(lf_response, *range)?
+        ),
+        (
+            ParseStatus::Complete,
+            HttpLineEnding::Lf,
+            HttpStart::Response { status_code: 200 },
+            true,
+            &b"body"[..]
+        )
     );
     Ok(())
 }
@@ -910,20 +799,26 @@ fn request_start_line(length: usize) -> Vec<u8> {
 }
 
 fn append_sized_headers(bytes: &mut Vec<u8>, line_lengths: [usize; 4]) {
-    let names: [&[u8]; 4] = [b"A: ", b"B: ", b"C: ", b"D: "];
-    for (name, line_length) in names.iter().zip(line_lengths) {
-        bytes.extend_from_slice(name);
-        let padding_length = line_length.saturating_sub(name.len());
-        bytes.resize(bytes.len().saturating_add(padding_length), b'a');
+    for (name, len) in [b"A: ", b"B: ", b"C: ", b"D: "].iter().zip(line_lengths) {
+        bytes.extend_from_slice(*name);
+        bytes.resize(
+            bytes.len().saturating_add(len.saturating_sub(name.len())),
+            b'a',
+        );
         bytes.extend_from_slice(b"\r\n");
     }
 }
 
 fn assert_entry_budget_omission<T>(report: &ParseReport<T>, expected: ByteRange) {
-    assert_eq!(report.status, ParseStatus::Unsupported);
-    assert_eq!(report.budget_omissions.len(), 1);
-    assert!(report.budget_omissions.first().is_some_and(|omission| {
-        omission.budget == ParserBudget::Entries && omission.range == expected
-    }));
+    assert_eq!(
+        (report.status, report.budget_omissions.len()),
+        (ParseStatus::Unsupported, 1)
+    );
+    assert!(
+        report
+            .budget_omissions
+            .first()
+            .is_some_and(|o| { o.budget == ParserBudget::Entries && o.range == expected })
+    );
     assert_eq!(report.unparsed, [expected]);
 }

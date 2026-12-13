@@ -1,9 +1,11 @@
 use l2_workbench::protocol::{
-    ByteField, ByteOrder, IntegerField, RecordCount, RecordDiscoveryError, RecordDiscoveryLimits,
-    RecordDiscoveryValidationBasis, RecordError, RecordLengthMeaning, RecordLimits,
-    RecordSchemaDiscoverySpace, discover_record_schemas,
+    ByteField, ByteOrder, IntegerField, ParsedRecord, RecordCount, RecordDiscoveryError,
+    RecordDiscoveryLimits, RecordDiscoveryValidationBasis, RecordError, RecordLengthMeaning,
+    RecordLimits, RecordSchemaDiscoveryReport, RecordSchemaDiscoverySpace, discover_record_schemas,
 };
 use std::error::Error;
+
+type TestResult<T = ()> = Result<T, Box<dyn Error>>;
 
 fn discovery_space(
     identifiers: Vec<ByteField>,
@@ -23,21 +25,34 @@ fn discovery_space(
     }
 }
 
-fn append_list(bytes: &mut Vec<u8>, sequences: &[u8]) {
-    bytes.extend_from_slice(&[0xa7, 0xe1]);
-    for sequence in sequences {
-        push_record(bytes, b"R1", *sequence, &[*sequence]);
-    }
+fn byte_sequence_space(
+    id_specs: &[(usize, usize)],
+    orders: &[ByteOrder],
+) -> RecordSchemaDiscoverySpace {
+    discovery_space(
+        id_specs
+            .iter()
+            .map(|&(offset, width)| ByteField { offset, width })
+            .collect(),
+        orders
+            .iter()
+            .map(|&byte_order| IntegerField {
+                offset: 2,
+                width: 1,
+                byte_order,
+            })
+            .collect(),
+        vec![IntegerField {
+            offset: 3,
+            width: 1,
+            byte_order: ByteOrder::BigEndian,
+        }],
+        vec![4],
+    )
 }
 
 fn list_space() -> RecordSchemaDiscoverySpace {
-    let mut space = byte_sequence_space(
-        vec![ByteField {
-            offset: 0,
-            width: 2,
-        }],
-        vec![ByteOrder::BigEndian],
-    );
+    let mut space = byte_sequence_space(&[(0, 2)], &[ByteOrder::BigEndian]);
     space.records_offsets = vec![0, 2];
     space.counts = vec![RecordCount::Exact { records: 2 }, RecordCount::UntilEnd];
     space.sequence_base = 10;
@@ -54,214 +69,117 @@ fn discovery_limits(max_candidates: usize) -> RecordDiscoveryLimits {
     }
 }
 
-fn push_record(bytes: &mut Vec<u8>, identifier: &[u8], sequence: u8, payload: &[u8]) {
-    bytes.extend_from_slice(identifier);
-    bytes.push(sequence);
+fn rec(id: &[u8], seq: u8, payload: &[u8]) -> Vec<u8> {
+    let mut bytes = Vec::with_capacity(id.len() + 2 + payload.len());
+    bytes.extend_from_slice(id);
+    bytes.push(seq);
     bytes.push(u8::try_from(payload.len()).unwrap_or(u8::MAX));
     bytes.extend_from_slice(payload);
+    bytes
 }
 
-fn byte_sequence_space(
-    identifiers: Vec<ByteField>,
-    sequence_orders: Vec<ByteOrder>,
-) -> RecordSchemaDiscoverySpace {
-    discovery_space(
-        identifiers,
-        sequence_orders
-            .into_iter()
-            .map(|byte_order| IntegerField {
-                offset: 2,
-                width: 1,
-                byte_order,
-            })
-            .collect(),
-        vec![IntegerField {
-            offset: 3,
-            width: 1,
-            byte_order: ByteOrder::BigEndian,
-        }],
-        vec![4],
-    )
+fn list_msg(sequences: &[u8]) -> Vec<u8> {
+    let mut bytes = vec![0xa7, 0xe1];
+    for &s in sequences {
+        bytes.extend_from_slice(&rec(b"R1", s, &[s]));
+    }
+    bytes
 }
 
 #[test]
-fn parses_individual_messages_with_interleaved_identifiers() -> Result<(), Box<dyn Error>> {
-    let mut first = Vec::new();
-    push_record(&mut first, b"A1", 0, b"a0");
-    let mut second = Vec::new();
-    push_record(&mut second, b"B2", 1, b"b1");
-    let mut third = Vec::new();
-    push_record(&mut third, b"A1", 1, b"a1");
-    let mut fourth = Vec::new();
-    push_record(&mut fourth, b"B2", 2, b"b2");
-    let mut held_out = Vec::new();
-    push_record(&mut held_out, b"A1", 2, b"a2");
-    let space = byte_sequence_space(
-        vec![ByteField {
-            offset: 0,
-            width: 2,
-        }],
-        vec![ByteOrder::BigEndian],
+fn parses_interleaved_repeated_ambiguous_training_only_and_endian_schemas() -> TestResult {
+    // 1. Interleaved identifiers + held-out
+    let (m1, m2, m3, m4, held) = (
+        rec(b"A1", 0, b"a0"),
+        rec(b"B2", 1, b"b1"),
+        rec(b"A1", 1, b"a1"),
+        rec(b"B2", 2, b"b2"),
+        rec(b"A1", 2, b"a2"),
     );
-
-    let report = discover_record_schemas(
-        &[&first, &second, &third, &fourth],
-        &[&held_out],
-        &space,
+    let one_id = byte_sequence_space(&[(0, 2)], &[ByteOrder::BigEndian]);
+    let rep = discover_record_schemas(
+        &[&m1, &m2, &m3, &m4],
+        &[&held],
+        &one_id,
         discovery_limits(8),
     )?;
-
-    let [hypothesis] = report.surviving.as_slice() else {
-        return Err("expected one surviving schema".into());
+    let [h] = rep.surviving.as_slice() else {
+        return Err("expected 1 survivor".into());
     };
-    assert_eq!(hypothesis.training_message_count, 4);
-    assert_eq!(hypothesis.held_out_message_count, 1);
-    assert_eq!(hypothesis.training_record_count, 4);
-    assert_eq!(hypothesis.held_out_record_count, 1);
-    assert_eq!(hypothesis.schema.terminal_sequence, None);
-    assert_eq!(report.falsified_count, 0);
-    assert_eq!(report.unexamined_combinations, Some(0));
-    assert!(report.search_exhaustive_within_plan);
-    assert!(report.report_details_complete);
-    Ok(())
-}
+    assert_eq!(
+        (
+            h.training_message_count,
+            h.held_out_message_count,
+            h.training_record_count,
+            h.held_out_record_count
+        ),
+        (4, 1, 4, 1)
+    );
+    assert_eq!(
+        (
+            h.schema.terminal_sequence,
+            rep.falsified_count,
+            rep.unexamined_combinations
+        ),
+        (None, 0, Some(0))
+    );
+    assert!(rep.search_exhaustive_within_plan && rep.report_details_complete);
 
-#[test]
-fn one_message_with_repeated_records_can_produce_training_only_schema_evidence()
--> Result<(), Box<dyn Error>> {
-    let mut message = Vec::new();
-    push_record(&mut message, b"A1", 0, b"first");
-    push_record(&mut message, b"A1", 1, b"second");
-    let space = RecordSchemaDiscoverySpace {
-        identifier_fields: vec![ByteField {
-            offset: 0,
-            width: 2,
-        }],
-        sequence_fields: vec![IntegerField {
-            offset: 2,
-            width: 1,
-            byte_order: ByteOrder::BigEndian,
-        }],
-        length_fields: vec![IntegerField {
-            offset: 3,
-            width: 1,
-            byte_order: ByteOrder::BigEndian,
-        }],
-        records_offsets: vec![0],
+    // 2. One message with repeated records -> TrainingOnly
+    let multi = [rec(b"A1", 0, b"first"), rec(b"A1", 1, b"second")].concat();
+    let until_end = RecordSchemaDiscoverySpace {
         counts: vec![RecordCount::UntilEnd],
-        data_offsets: vec![4],
-        length_meanings: vec![RecordLengthMeaning::PayloadBytes],
-        sequence_base: 0,
+        ..one_id
     };
-
-    let report = discover_record_schemas(&[message.as_slice()], &[], &space, discovery_limits(8))?;
-
+    let r_multi =
+        discover_record_schemas(&[multi.as_slice()], &[], &until_end, discovery_limits(8))?;
     assert_eq!(
-        report.validation_basis,
-        RecordDiscoveryValidationBasis::TrainingOnly
+        (r_multi.validation_basis, r_multi.surviving.len()),
+        (RecordDiscoveryValidationBasis::TrainingOnly, 1)
     );
-    assert_eq!(report.surviving.len(), 1);
-    let hypothesis = report
-        .surviving
-        .first()
-        .ok_or("expected one schema hypothesis")?;
-    assert_eq!(hypothesis.training_message_count, 1);
-    assert_eq!(hypothesis.training_record_count, 2);
-    assert_eq!(hypothesis.held_out_message_count, 0);
-    Ok(())
-}
-
-#[test]
-fn retains_ambiguous_fields() -> Result<(), Box<dyn Error>> {
-    let mut first = Vec::new();
-    push_record(&mut first, b"A1", 0, b"one");
-    let mut second = Vec::new();
-    push_record(&mut second, b"B2", 1, b"two");
-    let held_out = second.clone();
-    let space = byte_sequence_space(
-        vec![
-            ByteField {
-                offset: 0,
-                width: 1,
-            },
-            ByteField {
-                offset: 0,
-                width: 2,
-            },
-        ],
-        vec![ByteOrder::BigEndian],
+    let hm = r_multi.surviving.first().ok_or("missing hyp")?;
+    assert_eq!(
+        (
+            hm.training_message_count,
+            hm.training_record_count,
+            hm.held_out_message_count
+        ),
+        (1, 2, 0)
     );
 
-    let report = discover_record_schemas(
-        &[&first, &second],
-        &[&held_out],
-        &space,
-        discovery_limits(8),
-    )?;
-
-    assert_eq!(report.surviving.len(), 2);
+    // 3. Ambiguous fields with and without held-out
+    let (a, b) = (rec(b"A1", 0, b"one"), rec(b"B2", 1, b"two"));
+    let amb_space = byte_sequence_space(&[(0, 1), (0, 2)], &[ByteOrder::BigEndian]);
+    let r_amb = discover_record_schemas(&[&a, &b], &[&b], &amb_space, discovery_limits(8))?;
     assert_eq!(
-        report
+        r_amb
             .surviving
             .iter()
-            .map(|hypothesis| hypothesis.schema.identifier.width)
+            .map(|s| s.schema.identifier.width)
             .collect::<Vec<_>>(),
         vec![1, 2]
     );
-    Ok(())
-}
-
-#[test]
-fn reports_training_only_validation() -> Result<(), Box<dyn Error>> {
-    let mut first = Vec::new();
-    push_record(&mut first, b"A1", 0, b"one");
-    let mut second = Vec::new();
-    push_record(&mut second, b"B2", 1, b"two");
-    let space = byte_sequence_space(
-        vec![
-            ByteField {
-                offset: 0,
-                width: 1,
-            },
-            ByteField {
-                offset: 0,
-                width: 2,
-            },
-        ],
-        vec![ByteOrder::BigEndian],
-    );
-
-    let report = discover_record_schemas(&[&first, &second], &[], &space, discovery_limits(8))?;
-
+    let r_to = discover_record_schemas(&[&a, &b], &[], &amb_space, discovery_limits(8))?;
     assert_eq!(
-        report.validation_basis,
-        RecordDiscoveryValidationBasis::TrainingOnly
+        (r_to.validation_basis, r_to.surviving.len()),
+        (RecordDiscoveryValidationBasis::TrainingOnly, 2)
     );
-    assert_eq!(report.surviving.len(), 2);
-    assert!(
-        report
-            .surviving
-            .iter()
-            .all(|hypothesis| hypothesis.held_out_message_count == 0)
-    );
+    assert!(r_to.surviving.iter().all(|s| s.held_out_message_count == 0));
     Ok(())
 }
 
 #[test]
-fn keeps_endian_alternatives() -> Result<(), Box<dyn Error>> {
-    fn push_wide_record(bytes: &mut Vec<u8>, sequence: u16) {
-        bytes.extend_from_slice(b"ID");
-        bytes.extend_from_slice(&sequence.to_be_bytes());
-        bytes.push(1);
-        bytes.push(b'x');
-    }
-
-    let mut first = Vec::new();
-    push_wide_record(&mut first, 1);
-    let mut second = Vec::new();
-    push_wide_record(&mut second, 2);
-    let held_out = second.clone();
-    let space = discovery_space(
+fn keeps_endian_alternatives_and_cross_conversation_parse_counts() -> TestResult {
+    let one_id = byte_sequence_space(&[(0, 2)], &[ByteOrder::BigEndian]);
+    // 4. Endian alternatives retained + repeated conversation ids stay parse counts
+    let wide = |seq: u16| {
+        let mut out = b"ID".to_vec();
+        out.extend_from_slice(&seq.to_be_bytes());
+        out.extend_from_slice(&[1, b'x']);
+        out
+    };
+    let (w1, w2) = (wide(1), wide(2));
+    let w_space = discovery_space(
         vec![ByteField {
             offset: 0,
             width: 2,
@@ -281,154 +199,89 @@ fn keeps_endian_alternatives() -> Result<(), Box<dyn Error>> {
         }],
         vec![5],
     );
-
-    let report = discover_record_schemas(
-        &[&first, &second],
-        &[&held_out],
-        &space,
-        discovery_limits(8),
-    )?;
-
-    assert_eq!(report.surviving.len(), 2);
-    let byte_orders = report
-        .surviving
-        .iter()
-        .map(|hypothesis| hypothesis.schema.sequence.byte_order)
-        .collect::<Vec<_>>();
+    let r_end = discover_record_schemas(&[&w1, &w2], &[&w2], &w_space, discovery_limits(8))?;
     assert_eq!(
-        byte_orders,
-        vec![ByteOrder::BigEndian, ByteOrder::LittleEndian]
-    );
-    assert!(report.surviving.iter().all(|hypothesis| {
-        hypothesis.training_record_count == 2 && hypothesis.held_out_record_count == 1
-    }));
-    assert!(
-        report
+        r_end
             .surviving
             .iter()
-            .all(|hypothesis| hypothesis.schema.terminal_sequence.is_none())
+            .map(|s| s.schema.sequence.byte_order)
+            .collect::<Vec<_>>(),
+        vec![ByteOrder::BigEndian, ByteOrder::LittleEndian]
+    );
+    assert!(r_end.surviving.iter().all(|s| s.training_record_count == 2
+        && s.held_out_record_count == 1
+        && s.schema.terminal_sequence.is_none()));
+
+    let (c1, c2, c3, c4) = (
+        rec(b"A1", 0, b"a0"),
+        rec(b"A1", 1, b"a1"),
+        rec(b"A1", 0, b"b0"),
+        rec(b"A1", 1, b"b1"),
+    );
+    let r_conv = discover_record_schemas(&[&c1, &c2, &c3, &c4], &[], &one_id, discovery_limits(8))?;
+    let [hc] = r_conv.surviving.as_slice() else {
+        return Err("1 conv hyp".into());
+    };
+    assert_eq!(
+        (
+            hc.training_message_count,
+            hc.training_record_count,
+            hc.held_out_record_count
+        ),
+        (4, 4, 0)
     );
     Ok(())
 }
 
 #[test]
-fn rejects_truncated_records() -> Result<(), Box<dyn Error>> {
-    let mut first = Vec::new();
-    push_record(&mut first, b"A1", 0, b"valid");
-    let mut truncated = Vec::new();
-    truncated.extend_from_slice(b"A1");
-    truncated.extend_from_slice(&[1, 3, b'x']);
-    let held_out = first.clone();
-    let space = byte_sequence_space(
-        vec![ByteField {
-            offset: 0,
-            width: 2,
-        }],
-        vec![ByteOrder::BigEndian],
-    );
+fn rejects_truncated_heldout_trailing_and_ignores_false_magic() -> TestResult {
+    let space = byte_sequence_space(&[(0, 2)], &[ByteOrder::BigEndian]);
+    let (valid, valid2) = (rec(b"A1", 0, b"valid"), rec(b"A1", 1, b"valid"));
 
-    let report = discover_record_schemas(
-        &[&first, &truncated],
-        &[&held_out],
+    // 1. Truncated training record
+    let r_tr = discover_record_schemas(
+        &[&valid, b"A1\x01\x03x"],
+        &[&valid],
         &space,
         discovery_limits(8),
     )?;
+    assert_eq!((r_tr.surviving.len(), r_tr.falsifications.len()), (0, 1));
+    let f_tr = r_tr.falsifications.first().ok_or("f_tr")?;
+    assert_eq!(f_tr.message_index, 1);
+    assert!(f_tr.error.to_string().contains("needs an end offset"));
 
-    assert_eq!(report.surviving.len(), 0);
-    assert_eq!(report.falsifications.len(), 1);
-    let falsification = report
-        .falsifications
-        .first()
-        .ok_or("missing truncation falsification")?;
-    assert_eq!(falsification.message_index, 1);
-    assert!(
-        falsification
-            .error
-            .to_string()
-            .contains("needs an end offset")
-    );
-    Ok(())
-}
-
-#[test]
-fn rejects_heldout_contradictions() -> Result<(), Box<dyn Error>> {
-    let mut first = Vec::new();
-    push_record(&mut first, b"A1", 0, b"valid");
-    let mut second = Vec::new();
-    push_record(&mut second, b"A1", 1, b"valid");
-    let mut held_out = Vec::new();
-    held_out.extend_from_slice(b"A1");
-    held_out.extend_from_slice(&[2, 2, b'x']);
-    let space = byte_sequence_space(
-        vec![ByteField {
-            offset: 0,
-            width: 2,
-        }],
-        vec![ByteOrder::BigEndian],
-    );
-
-    let report = discover_record_schemas(
-        &[&first, &second],
-        &[&held_out],
+    // 2. Held-out truncation contradiction
+    let r_ho = discover_record_schemas(
+        &[&valid, &valid2],
+        &[b"A1\x02\x02x"],
         &space,
         discovery_limits(8),
     )?;
-
-    assert_eq!(report.surviving.len(), 0);
-    assert_eq!(report.falsifications.len(), 1);
-    let falsification = report
-        .falsifications
-        .first()
-        .ok_or("missing held-out falsification")?;
-    assert_eq!(falsification.partition.as_str(), "held_out");
-    assert_eq!(falsification.message_index, 0);
-    Ok(())
-}
-
-#[test]
-fn rejects_trailing_record_bytes() -> Result<(), Box<dyn Error>> {
-    let mut first = Vec::new();
-    push_record(&mut first, b"A1", 0, b"one");
-    let mut second = Vec::new();
-    push_record(&mut second, b"A1", 1, b"two");
-    let mut trailing = Vec::new();
-    trailing.extend_from_slice(b"A1");
-    trailing.extend_from_slice(&[2, 1, b'x', b'y']);
-    let space = byte_sequence_space(
-        vec![ByteField {
-            offset: 0,
-            width: 2,
-        }],
-        vec![ByteOrder::BigEndian],
+    assert_eq!((r_ho.surviving.len(), r_ho.falsifications.len()), (0, 1));
+    let f_ho = r_ho.falsifications.first().ok_or("f_ho")?;
+    assert_eq!(
+        (f_ho.partition.as_str(), f_ho.message_index),
+        ("held_out", 0)
     );
 
-    let report = discover_record_schemas(
-        &[&first, &second],
-        &[&trailing],
+    // 3. Held-out trailing bytes
+    let trail_rep = discover_record_schemas(
+        &[&rec(b"A1", 0, b"one"), &rec(b"A1", 1, b"two")],
+        &[b"A1\x02\x01xy"],
         &space,
         discovery_limits(8),
     )?;
-
-    let falsification = report
-        .falsifications
-        .first()
-        .ok_or("missing trailing-byte falsification")?;
-    assert_eq!(falsification.partition.as_str(), "held_out");
+    let trail_fail = trail_rep.falsifications.first().ok_or("trail_fail")?;
+    assert_eq!(trail_fail.partition.as_str(), "held_out");
     assert!(matches!(
-        falsification.error,
+        trail_fail.error,
         RecordError::TrailingBytes { .. }
     ));
-    Ok(())
-}
 
-#[test]
-fn ignores_unlisted_false_magic() -> Result<(), Box<dyn Error>> {
-    let mut first = vec![0xde, 0xad];
-    push_record(&mut first, b"A1", 0, b"one");
-    let mut second = vec![0xbe, 0xef];
-    push_record(&mut second, b"A1", 1, b"two");
-    let held_out = second.clone();
-    let space = discovery_space(
+    // 4. Ignores unlisted false magic prefix
+    let m1 = [b"\xde\xad".as_slice(), &rec(b"A1", 0, b"one")].concat();
+    let m2 = [b"\xbe\xef".as_slice(), &rec(b"A1", 1, b"two")].concat();
+    let shifted = discovery_space(
         vec![ByteField {
             offset: 2,
             width: 2,
@@ -445,435 +298,256 @@ fn ignores_unlisted_false_magic() -> Result<(), Box<dyn Error>> {
         }],
         vec![6],
     );
-
-    let report = discover_record_schemas(
-        &[&first, &second],
-        &[&held_out],
-        &space,
-        discovery_limits(8),
-    )?;
-
-    assert_eq!(report.surviving.len(), 1);
-    assert_eq!(report.candidate_combinations, Some(1));
+    let r_sh = discover_record_schemas(&[&m1, &m2], &[&m2], &shifted, discovery_limits(8))?;
     assert_eq!(
-        report
-            .surviving
-            .first()
-            .ok_or("missing schema hypothesis")?
-            .schema
-            .identifier
-            .offset,
+        (r_sh.surviving.len(), r_sh.candidate_combinations),
+        (1, Some(1))
+    );
+    assert_eq!(
+        r_sh.surviving.first().ok_or("sh")?.schema.identifier.offset,
         2
     );
     Ok(())
 }
 
 #[test]
-fn reports_candidate_budget() -> Result<(), Box<dyn Error>> {
-    let mut first = Vec::new();
-    push_record(&mut first, b"A1", 0, b"one");
-    let mut second = Vec::new();
-    push_record(&mut second, b"B2", 1, b"two");
-    let held_out = second.clone();
-    let space = byte_sequence_space(
-        vec![
-            ByteField {
-                offset: 0,
-                width: 1,
-            },
-            ByteField {
-                offset: 0,
-                width: 2,
-            },
-        ],
-        vec![ByteOrder::BigEndian, ByteOrder::LittleEndian],
+fn reports_candidate_falsification_and_survivor_retention_budgets() -> TestResult {
+    let (a, b) = (rec(b"A1", 0, b"one"), rec(b"B2", 1, b"two"));
+    let four_space = byte_sequence_space(
+        &[(0, 1), (0, 2)],
+        &[ByteOrder::BigEndian, ByteOrder::LittleEndian],
     );
 
-    let report = discover_record_schemas(
-        &[&first, &second],
-        &[&held_out],
-        &space,
-        discovery_limits(2),
-    )?;
-
-    assert_eq!(report.examined_combinations, 2);
-    assert_eq!(report.candidate_combinations, Some(4));
-    assert_eq!(report.unexamined_combinations, Some(2));
-    assert!(!report.search_exhaustive_within_plan);
-    assert!(report.report_details_complete);
-    Ok(())
-}
-
-#[test]
-fn reports_falsification_omissions() -> Result<(), Box<dyn Error>> {
-    let mut first = Vec::new();
-    push_record(&mut first, b"A1", 0, b"one");
-    let mut second = Vec::new();
-    push_record(&mut second, b"B2", 1, b"two");
-    let held_out = second.clone();
-    let space = byte_sequence_space(
-        vec![
-            ByteField {
-                offset: 0,
-                width: 0,
-            },
-            ByteField {
-                offset: 5,
-                width: 1,
-            },
-        ],
-        vec![ByteOrder::BigEndian],
-    );
-    let mut limits = discovery_limits(8);
-    limits.max_falsifications = 1;
-
-    let report = discover_record_schemas(&[&first, &second], &[&held_out], &space, limits)?;
-
-    assert_eq!(report.falsified_count, 2);
-    assert_eq!(report.falsifications.len(), 1);
-    assert_eq!(report.omitted_falsification_examples, 1);
-    assert!(report.search_exhaustive_within_plan);
-    assert!(!report.report_details_complete);
-    Ok(())
-}
-
-#[test]
-fn reports_search_and_retention_incompleteness_independently() -> Result<(), Box<dyn Error>> {
-    let mut first = Vec::new();
-    push_record(&mut first, b"A1", 0, b"one");
-    let mut second = Vec::new();
-    push_record(&mut second, b"B2", 1, b"two");
-    let space = byte_sequence_space(
-        vec![
-            ByteField {
-                offset: 0,
-                width: 1,
-            },
-            ByteField {
-                offset: 0,
-                width: 2,
-            },
-        ],
-        vec![ByteOrder::BigEndian, ByteOrder::LittleEndian],
-    );
-    let mut limits = discovery_limits(3);
-    limits.max_survivors = 1;
-
-    let report = discover_record_schemas(&[&first, &second], &[], &space, limits)?;
-
-    assert_eq!(report.candidate_combinations, Some(4));
-    assert_eq!(report.examined_combinations, 3);
-    assert_eq!(report.unexamined_combinations, Some(1));
-    assert_eq!(report.omitted_survivors, 2);
-    assert!(!report.search_exhaustive_within_plan);
-    assert!(!report.report_details_complete);
-    Ok(())
-}
-
-#[test]
-fn counts_survivors_omitted_by_the_retention_limit() -> Result<(), Box<dyn Error>> {
-    let mut first = Vec::new();
-    push_record(&mut first, b"A1", 0, b"one");
-    let mut second = Vec::new();
-    push_record(&mut second, b"B2", 1, b"two");
-    let space = byte_sequence_space(
-        vec![
-            ByteField {
-                offset: 0,
-                width: 1,
-            },
-            ByteField {
-                offset: 0,
-                width: 2,
-            },
-        ],
-        vec![ByteOrder::BigEndian],
-    );
-    let mut limits = discovery_limits(8);
-    limits.max_survivors = 1;
-
-    let report = discover_record_schemas(&[&first, &second], &[], &space, limits)?;
-
-    assert_eq!(report.surviving.len(), 1);
-    assert_eq!(report.omitted_survivors, 1);
-    assert!(report.search_exhaustive_within_plan);
-    assert!(!report.report_details_complete);
-    Ok(())
-}
-
-#[test]
-fn finds_concatenated_lists() -> Result<(), Box<dyn Error>> {
-    let mut first = Vec::new();
-    append_list(&mut first, &[10, 12]);
-    let mut second = Vec::new();
-    append_list(&mut second, &[12, 14, 15]);
-    let mut held_out = Vec::new();
-    append_list(&mut held_out, &[13]);
-
-    let report = discover_record_schemas(
-        &[&first, &second],
-        &[&held_out],
-        &list_space(),
-        discovery_limits(8),
-    )?;
-
-    let [hypothesis] = report.surviving.as_slice() else {
-        return Err("expected one list schema".into());
-    };
-    assert_eq!(hypothesis.schema.records_offset, 2);
-    assert_eq!(hypothesis.schema.count, RecordCount::UntilEnd);
+    // 1. Candidate budget
+    let c_rep = discover_record_schemas(&[&a, &b], &[&b], &four_space, discovery_limits(2))?;
     assert_eq!(
-        report.validation_basis,
-        RecordDiscoveryValidationBasis::HeldOutMessages
+        (
+            c_rep.examined_combinations,
+            c_rep.candidate_combinations,
+            c_rep.unexamined_combinations
+        ),
+        (2, Some(4), Some(2))
     );
-    assert_eq!(report.candidate_combinations, Some(4));
-    assert_eq!(report.examined_combinations, 4);
-    assert_eq!(report.unexamined_combinations, Some(0));
-    assert!(report.search_exhaustive_within_plan);
-    assert!(report.report_details_complete);
-    assert_eq!(report.falsified_count, 3);
-    assert_eq!(hypothesis.training_record_count, 5);
-    assert_eq!(hypothesis.held_out_record_count, 1);
+    assert!(!c_rep.search_exhaustive_within_plan && c_rep.report_details_complete);
+
+    // 2. Falsification omissions
+    let bad_space = byte_sequence_space(&[(0, 0), (5, 1)], &[ByteOrder::BigEndian]);
+    let mut f_lim = discovery_limits(8);
+    f_lim.max_falsifications = 1;
+    let f_rep = discover_record_schemas(&[&a, &b], &[&b], &bad_space, f_lim)?;
+    assert_eq!(
+        (
+            f_rep.falsified_count,
+            f_rep.falsifications.len(),
+            f_rep.omitted_falsification_examples
+        ),
+        (2, 1, 1)
+    );
+    assert!(f_rep.search_exhaustive_within_plan && !f_rep.report_details_complete);
+
+    // 3. Search and retention incompleteness tracked independently
+    let mut both_lim = discovery_limits(3);
+    both_lim.max_survivors = 1;
+    let b_rep = discover_record_schemas(&[&a, &b], &[], &four_space, both_lim)?;
+    assert_eq!(
+        (
+            b_rep.candidate_combinations,
+            b_rep.examined_combinations,
+            b_rep.unexamined_combinations,
+            b_rep.omitted_survivors
+        ),
+        (Some(4), 3, Some(1), 2)
+    );
+    assert!(!b_rep.search_exhaustive_within_plan && !b_rep.report_details_complete);
+
+    // 4. Exhaustive search with survivor retention omission
+    let two_space = byte_sequence_space(&[(0, 1), (0, 2)], &[ByteOrder::BigEndian]);
+    let mut s_lim = discovery_limits(8);
+    s_lim.max_survivors = 1;
+    let s_rep = discover_record_schemas(&[&a, &b], &[], &two_space, s_lim)?;
+    assert_eq!((s_rep.surviving.len(), s_rep.omitted_survivors), (1, 1));
+    assert!(s_rep.search_exhaustive_within_plan && !s_rep.report_details_complete);
     Ok(())
 }
 
 #[test]
-fn finds_exact_lists() -> Result<(), Box<dyn Error>> {
-    let mut first = Vec::new();
-    append_list(&mut first, &[10, 12]);
-    let mut second = Vec::new();
-    append_list(&mut second, &[14, 15]);
-    let held_out = second.clone();
-    let mut space = list_space();
-    space.records_offsets = vec![2];
-    space.counts = vec![RecordCount::Exact { records: 2 }];
+fn discovers_concatenated_and_exact_lists_rejects_corruption_and_reports_budgets() -> TestResult {
+    let (l1, l2, lh) = (
+        list_msg(&[10, 12]),
+        list_msg(&[12, 14, 15]),
+        list_msg(&[13]),
+    );
+    let rep = discover_record_schemas(&[&l1, &l2], &[&lh], &list_space(), discovery_limits(8))?;
+    let [h] = rep.surviving.as_slice() else {
+        return Err("1 list schema".into());
+    };
+    assert_eq!(
+        (
+            h.schema.records_offset,
+            h.schema.count,
+            rep.validation_basis
+        ),
+        (
+            2,
+            RecordCount::UntilEnd,
+            RecordDiscoveryValidationBasis::HeldOutMessages
+        )
+    );
+    assert_eq!(
+        (
+            rep.candidate_combinations,
+            rep.examined_combinations,
+            rep.unexamined_combinations,
+            rep.falsified_count
+        ),
+        (Some(4), 4, Some(0), 3)
+    );
+    assert!(rep.search_exhaustive_within_plan && rep.report_details_complete);
+    assert_eq!((h.training_record_count, h.held_out_record_count), (5, 1));
 
-    let report = discover_record_schemas(
-        &[&first, &second],
-        &[&held_out],
-        &space,
+    // Exact-count list
+    let l2_exact = list_msg(&[14, 15]);
+    let mut ex_space = list_space();
+    ex_space.records_offsets = vec![2];
+    ex_space.counts = vec![RecordCount::Exact { records: 2 }];
+    let ex_rep = discover_record_schemas(
+        &[&l1, &l2_exact],
+        &[&l2_exact],
+        &ex_space,
         discovery_limits(2),
     )?;
-
-    let [hypothesis] = report.surviving.as_slice() else {
-        return Err("expected one exact-count schema".into());
+    let [hx] = ex_rep.surviving.as_slice() else {
+        return Err("1 exact schema".into());
     };
-    assert_eq!(hypothesis.schema.count, RecordCount::Exact { records: 2 });
-    assert_eq!(hypothesis.training_record_count, 4);
-    assert_eq!(hypothesis.held_out_record_count, 2);
-    Ok(())
-}
-
-#[test]
-fn same_identifier_and_sequence_values_across_conversations_remain_parse_counts()
--> Result<(), Box<dyn Error>> {
-    let conversation_one_first = {
-        let mut bytes = Vec::new();
-        push_record(&mut bytes, b"A1", 0, b"a0");
-        bytes
-    };
-    let conversation_one_second = {
-        let mut bytes = Vec::new();
-        push_record(&mut bytes, b"A1", 1, b"a1");
-        bytes
-    };
-    let conversation_two_first = {
-        let mut bytes = Vec::new();
-        push_record(&mut bytes, b"A1", 0, b"b0");
-        bytes
-    };
-    let conversation_two_second = {
-        let mut bytes = Vec::new();
-        push_record(&mut bytes, b"A1", 1, b"b1");
-        bytes
-    };
-    let space = byte_sequence_space(
-        vec![ByteField {
-            offset: 0,
-            width: 2,
-        }],
-        vec![ByteOrder::BigEndian],
+    assert_eq!(
+        (
+            hx.schema.count,
+            hx.training_record_count,
+            hx.held_out_record_count
+        ),
+        (RecordCount::Exact { records: 2 }, 4, 2)
     );
-
-    let report = discover_record_schemas(
-        &[
-            &conversation_one_first,
-            &conversation_one_second,
-            &conversation_two_first,
-            &conversation_two_second,
-        ],
-        &[],
-        &space,
-        discovery_limits(8),
-    )?;
-
-    let [hypothesis] = report.surviving.as_slice() else {
-        return Err("expected the exact record layout to survive".into());
-    };
-    assert_eq!(hypothesis.training_message_count, 4);
-    assert_eq!(hypothesis.training_record_count, 4);
-    assert_eq!(hypothesis.held_out_record_count, 0);
     Ok(())
 }
 
 #[test]
-fn enforces_aggregate_record_and_metadata_budgets_without_assembly() -> Result<(), Box<dyn Error>> {
-    let mut first = Vec::new();
-    append_list(&mut first, &[10, 11]);
-    let mut second = Vec::new();
-    append_list(&mut second, &[12, 13]);
+fn rejects_corrupted_lists_and_reports_list_budget() -> TestResult {
+    let (l1, l2) = (list_msg(&[10, 12]), list_msg(&[12, 14, 15]));
+    // Corrupted list rejected on held-out
+    let mut bad = list_msg(&[10]);
+    bad.extend_from_slice(b"R1\x0b\x03x");
+    let bad_rep =
+        discover_record_schemas(&[&l1, &l2], &[&bad], &list_space(), discovery_limits(8))?;
+    assert_eq!(bad_rep.surviving.len(), 0);
+    let f = bad_rep
+        .falsifications
+        .iter()
+        .find(|i| i.schema.records_offset == 2 && i.schema.count == RecordCount::UntilEnd)
+        .ok_or("corrupt")?;
+    assert_eq!((f.partition.as_str(), f.message_index), ("held_out", 0));
+    assert!(matches!(
+        f.error,
+        RecordError::TruncatedRecord { record: 1, .. }
+    ));
+
+    // List budget stops after offset 0 candidates
+    let bud = discover_record_schemas(&[&l1, &l2], &[], &list_space(), discovery_limits(2))?;
+    assert_eq!(
+        (
+            bud.candidate_combinations,
+            bud.examined_combinations,
+            bud.unexamined_combinations,
+            bud.falsified_count
+        ),
+        (Some(4), 2, Some(2), 2)
+    );
+    assert!(
+        !bud.search_exhaustive_within_plan
+            && bud
+                .falsifications
+                .iter()
+                .all(|i| i.schema.records_offset == 0)
+    );
+    Ok(())
+}
+
+#[test]
+fn enforces_aggregate_budgets_empty_domains_and_unresolved_resource_limits() -> TestResult {
+    // 1. Aggregate record & metadata budgets
+    let (l1, l2) = (list_msg(&[10, 11]), list_msg(&[12, 13]));
     let mut space = list_space();
     space.records_offsets = vec![2];
     space.counts = vec![RecordCount::UntilEnd];
-
-    let record_limits = RecordLimits {
-        max_records: 3,
-        ..RecordLimits::default()
-    };
-    let mut limits = discovery_limits(8);
-    limits.record_limits = record_limits;
+    let mut lim = discovery_limits(8);
+    lim.record_limits.max_records = 3;
     assert!(matches!(
-        discover_record_schemas(&[&first, &second], &[], &space, limits),
+        discover_record_schemas(&[&l1, &l2], &[], &space, lim),
         Err(RecordDiscoveryError::RecordOperation(
             RecordError::TooManyRecords { maximum: 3, .. }
         ))
     ));
 
-    let record_metadata_bytes = std::mem::size_of::<l2_workbench::protocol::ParsedRecord>()
-        .checked_add(2)
-        .ok_or("record metadata size overflowed")?;
-    let aggregate_report_limit = record_metadata_bytes
-        .checked_mul(3)
-        .and_then(|bytes| bytes.checked_sub(1))
-        .ok_or("aggregate report limit overflowed")?;
-    let mut report_limits = discovery_limits(8);
-    report_limits.record_limits.max_report_bytes = aggregate_report_limit;
-    assert!(matches!(
-        discover_record_schemas(&[&first, &second], &[], &space, report_limits),
-        Err(RecordDiscoveryError::RecordOperation(
-            RecordError::ReportTooLarge { maximum, .. }
-        )) if maximum == aggregate_report_limit
-    ));
-    Ok(())
-}
-
-#[test]
-fn rejects_corrupted_lists() -> Result<(), Box<dyn Error>> {
-    let mut first = Vec::new();
-    append_list(&mut first, &[10, 12]);
-    let mut second = Vec::new();
-    append_list(&mut second, &[12, 14, 15]);
-    let mut corrupted = Vec::new();
-    append_list(&mut corrupted, &[10]);
-    corrupted.extend_from_slice(b"R1");
-    corrupted.extend_from_slice(&[11, 3, b'x']);
-
-    let report = discover_record_schemas(
-        &[&first, &second],
-        &[&corrupted],
-        &list_space(),
-        discovery_limits(8),
-    )?;
-
-    assert_eq!(report.surviving.len(), 0);
-    let falsification = report
-        .falsifications
-        .iter()
-        .find(|item| item.schema.records_offset == 2 && item.schema.count == RecordCount::UntilEnd)
-        .ok_or("missing list corruption finding")?;
-    assert_eq!(falsification.partition.as_str(), "held_out");
-    assert_eq!(falsification.message_index, 0);
-    assert!(matches!(
-        falsification.error,
-        RecordError::TruncatedRecord { record: 1, .. }
-    ));
-    Ok(())
-}
-
-#[test]
-fn reports_list_budget() -> Result<(), Box<dyn Error>> {
-    let mut first = Vec::new();
-    append_list(&mut first, &[10, 12]);
-    let mut second = Vec::new();
-    append_list(&mut second, &[12, 14, 15]);
-
-    let report =
-        discover_record_schemas(&[&first, &second], &[], &list_space(), discovery_limits(2))?;
-
-    assert_eq!(report.candidate_combinations, Some(4));
-    assert_eq!(report.examined_combinations, 2);
-    assert_eq!(report.unexamined_combinations, Some(2));
-    assert_eq!(report.falsified_count, 2);
-    assert!(!report.search_exhaustive_within_plan);
+    let agg_limit = (std::mem::size_of::<ParsedRecord>() + 2) * 3 - 1;
+    let mut r_lim = discovery_limits(8);
+    r_lim.record_limits.max_report_bytes = agg_limit;
     assert!(
-        report
-            .falsifications
-            .iter()
-            .all(|item| item.schema.records_offset == 0)
+        matches!(discover_record_schemas(&[&l1, &l2], &[], &space, r_lim), Err(RecordDiscoveryError::RecordOperation(RecordError::ReportTooLarge { maximum, .. })) if maximum == agg_limit)
     );
-    Ok(())
-}
 
-#[test]
-fn rejects_empty_list_domains() {
-    let space = list_space();
-    let mut empty_offsets = space.clone();
-    empty_offsets.records_offsets.clear();
-    let mut empty_counts = space;
-    empty_counts.counts.clear();
-
+    // 2. Empty domains & invalid survivor limit
+    let mut no_off = list_space();
+    no_off.records_offsets.clear();
+    let mut no_cnt = list_space();
+    no_cnt.counts.clear();
     assert!(matches!(
-        discover_record_schemas(&[], &[], &empty_offsets, discovery_limits(8)),
+        discover_record_schemas(&[], &[], &no_off, discovery_limits(8)),
         Err(RecordDiscoveryError::EmptyDomain {
             field: "records_offsets"
         })
     ));
     assert!(matches!(
-        discover_record_schemas(&[], &[], &empty_counts, discovery_limits(8)),
+        discover_record_schemas(&[], &[], &no_cnt, discovery_limits(8)),
         Err(RecordDiscoveryError::EmptyDomain { field: "counts" })
     ));
-
-    let mut no_survivor_budget = discovery_limits(8);
-    no_survivor_budget.max_survivors = 0;
+    let mut zero_surv = discovery_limits(8);
+    zero_surv.max_survivors = 0;
     assert!(matches!(
-        discover_record_schemas(&[], &[], &list_space(), no_survivor_budget),
+        discover_record_schemas(&[], &[], &list_space(), zero_surv),
         Err(RecordDiscoveryError::InvalidLimits)
     ));
-}
 
-#[test]
-fn parser_resource_limits_leave_candidates_unresolved_instead_of_falsified()
--> Result<(), Box<dyn Error>> {
-    let mut message = Vec::new();
-    push_record(&mut message, b"R1", 0, b"x");
-    let mut space = byte_sequence_space(
-        vec![ByteField {
-            offset: 0,
-            width: 2,
-        }],
-        vec![ByteOrder::BigEndian],
-    );
-    space.counts = vec![RecordCount::Exact { records: 2 }];
-    let mut limits = discovery_limits(1);
-    limits.record_limits.max_records = 1;
-
-    let too_many_records = discover_record_schemas(&[message.as_slice()], &[], &space, limits)?;
-    assert_unresolved_resource_candidate(&too_many_records);
-
-    space.counts = vec![RecordCount::Exact { records: 1 }];
-    limits.record_limits.max_report_bytes = 1;
-    let report_limit = discover_record_schemas(&[message.as_slice()], &[], &space, limits)?;
-    assert_unresolved_resource_candidate(&report_limit);
+    // 3. Parser resource limits leave candidates unresolved instead of falsified
+    let msg = rec(b"R1", 0, b"x");
+    let mut res_space = byte_sequence_space(&[(0, 2)], &[ByteOrder::BigEndian]);
+    res_space.counts = vec![RecordCount::Exact { records: 2 }];
+    let mut res_lim = discovery_limits(1);
+    res_lim.record_limits.max_records = 1;
+    assert_unresolved_resource_candidate(&discover_record_schemas(
+        &[msg.as_slice()],
+        &[],
+        &res_space,
+        res_lim,
+    )?);
+    res_space.counts = vec![RecordCount::Exact { records: 1 }];
+    res_lim.record_limits.max_report_bytes = 1;
+    assert_unresolved_resource_candidate(&discover_record_schemas(
+        &[msg.as_slice()],
+        &[],
+        &res_space,
+        res_lim,
+    )?);
     Ok(())
 }
 
-fn assert_unresolved_resource_candidate(
-    report: &l2_workbench::protocol::RecordSchemaDiscoveryReport,
-) {
-    assert_eq!(report.resource_limited_candidates, 1);
-    assert_eq!(report.examined_combinations, 0);
-    assert_eq!(report.unexamined_combinations, Some(1));
-    assert_eq!(report.falsified_count, 0);
-    assert!(!report.search_exhaustive_within_plan);
-    assert!(!report.report_details_complete);
+fn assert_unresolved_resource_candidate(report: &RecordSchemaDiscoveryReport) {
+    assert_eq!(
+        (
+            report.resource_limited_candidates,
+            report.examined_combinations,
+            report.unexamined_combinations,
+            report.falsified_count
+        ),
+        (1, 0, Some(1), 0)
+    );
+    assert!(!report.search_exhaustive_within_plan && !report.report_details_complete);
 }

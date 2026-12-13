@@ -115,26 +115,24 @@ fn prepare(root: &Path) -> Result<(Cache, PathBuf, JobSnapshot), Box<dyn Error>>
 }
 
 fn run_child(root: &Path, trace: &Path, fault: Option<usize>) -> Result<(), Box<dyn Error>> {
-    let mut command = Command::new("strace");
-    command.args(["-f", "-qq", "-yy", "-e", "trace=fsync"]);
-    if let Some(call) = fault {
-        command
-            .arg("-e")
-            .arg(format!("inject=fsync:error=EIO:when={call}"));
-    } else {
+    let inject = fault.map(|call| format!("inject=fsync:error=EIO:when={call}"));
+    let mut extra = vec!["-e", "trace=fsync"];
+    if let Some(ref expr) = inject {
+        extra.push("-e");
+        extra.push(expr);
+    }
+    let mut command = super::strace_exact(
+        trace,
+        None,
+        &extra,
+        "cache::terminal_fsync::terminal_fsync_failure_child",
+        "L2_TEST_TERMINAL_FSYNC_ROOT",
+        root,
+    )?;
+    if fault.is_none() {
         command.env("L2_TEST_TERMINAL_FSYNC_PROBE", "1");
     }
-    let child = command
-        .arg("-o")
-        .arg(trace)
-        .arg(std::env::current_exe()?)
-        .args([
-            "--exact",
-            "cache::terminal_fsync::terminal_fsync_failure_child",
-            "--nocapture",
-        ])
-        .env("L2_TEST_TERMINAL_FSYNC_ROOT", root)
-        .output()?;
+    let child = command.output()?;
     assert!(
         child.status.success(),
         "terminal child failed: stdout={} stderr={} trace={}",
