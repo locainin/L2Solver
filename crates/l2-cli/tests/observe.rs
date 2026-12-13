@@ -273,9 +273,13 @@ fn preserves_unsupported_timestamp_span() -> Result<(), Box<dyn std::error::Erro
         .arg(&path)
         .output()?;
     assert_eq!(output.status.code(), Some(1));
-    assert!(String::from_utf8(output.stderr)?.contains("exceeds the observation clock range"));
+    let stderr = String::from_utf8(output.stderr)?;
+    assert!(stderr.contains("exceeds the observation clock range"));
+    assert!(stderr.contains("capture dump"), "{stderr}");
+    assert!(!stderr.contains("inspect"), "{stderr}");
+    // Follow the suggested command on the same capture to check the original ticks
     let output = Command::new(env!("CARGO_BIN_EXE_l2solver"))
-        .arg("json")
+        .args(["capture", "dump"])
         .arg(&path)
         .output()?;
     assert!(output.status.success());
@@ -290,6 +294,18 @@ fn preserves_unsupported_timestamp_span() -> Result<(), Box<dyn std::error::Erro
             .get(1)
             .and_then(|value| value.pointer("/timestamp/ticks")),
         Some(&serde_json::json!(u64::MAX))
+    );
+    assert_eq!(
+        records
+            .get(1)
+            .and_then(|value| value.pointer("/timestamp/radix")),
+        Some(&serde_json::json!(10))
+    );
+    assert_eq!(
+        records
+            .get(1)
+            .and_then(|value| value.pointer("/timestamp/exponent")),
+        Some(&serde_json::json!(0))
     );
     assert_eq!(
         records.get(2).and_then(|value| value.get("record_type")),
