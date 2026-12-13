@@ -623,7 +623,7 @@ fn mapping(
     }
 }
 
-fn message_with_first(first: u8, length: usize, input: &[u8], salt: usize) -> Vec<u8> {
+fn message_with_first(first: u8, length: usize, input: &[u8], input_offset: usize) -> Vec<u8> {
     let length = length.min(8);
     let mut bytes = Vec::with_capacity(length);
     if length == 0 {
@@ -631,7 +631,10 @@ fn message_with_first(first: u8, length: usize, input: &[u8], salt: usize) -> Ve
     }
     bytes.push(first);
     for offset in 1..length {
-        let entropy = input.get(offset + salt).copied().unwrap_or_default();
+        let entropy = input
+            .get(offset + input_offset)
+            .copied()
+            .unwrap_or_default();
         let step = u8::try_from(offset).unwrap_or_else(|_| fail());
         bytes.push(first.wrapping_add(entropy).wrapping_add(step));
     }
