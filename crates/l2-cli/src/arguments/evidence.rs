@@ -34,6 +34,9 @@ pub enum EvidenceCommand {
         directory: PathBuf,
         #[command(flatten)]
         inputs: Inputs,
+        /// Export verified provenance to a new HTML file outside the bundle
+        #[arg(long)]
+        html: Option<PathBuf>,
         /// Detached OpenSSL signature outside the bundle
         #[arg(long, requires = "public_key")]
         signature: Option<PathBuf>,
@@ -65,7 +68,7 @@ pub struct Inputs {
     /// Saved capture (repeatable)
     #[arg(long = "capture")]
     pub captures: Vec<PathBuf>,
-    /// Saved policy (repeatable)
+    /// Saved policy (repeatable). Bind with --link report:1=policy:1
     #[arg(long = "policy")]
     pub policies: Vec<PathBuf>,
     /// Saved aggregate (repeatable)
