@@ -192,11 +192,12 @@ def test_real_offline_suite():
 def test_clean_then_warm(tmp_path, monkeypatch):
     calls = []
 
-    def timed(command, directory):
+    def timed(command, directory, *, cwd):
         calls.append(command.copy())
         return {"wall_seconds": len(calls)}
 
     monkeypatch.setattr(profile, "measure", timed)
+    monkeypatch.setattr(profile, "dependencies", lambda root, variant: set())
     sample = {}
     binary = profile.build(tmp_path, "lean", 2, "debug", sample)
     assert calls == [profile.build_command(tmp_path, "lean", 2, "debug")] * 2
@@ -281,3 +282,104 @@ def test_history_cannot_append_to_binary(tmp_path):
     )
     assert result.returncode == 2
     assert b"history" in result.stderr
+
+
+def test_matrix_has_each_shipping_combination_once(monkeypatch):
+    from itertools import combinations
+
+    from scripts.build_install import PROFILES
+
+    monkeypatch.setattr(sys, "argv", ["profile", "--matrix"])
+    variants = profile.parse_args().variant
+    expected = {
+        frozenset(group)
+        for n in range(5)
+        for group in combinations(PROFILES["production"], n)
+    }
+    assert len(variants) == len(expected)
+    assert {frozenset(profile.VARIANTS[v]) for v in variants} == expected
+
+
+def test_incremental_build_leaves_original_untouched(tmp_path, monkeypatch):
+    root = tmp_path / "source"
+    crate = root / "crates/l2-cli"
+    (crate / "src").mkdir(parents=True)
+    (root / "xtask").mkdir()
+    (root / "Cargo.toml").write_text(
+        '[workspace]\nmembers=["crates/*"]\nresolver="3"\n'
+    )
+    (crate / "Cargo.toml").write_text(
+        '[package]\nname="l2-cli"\nversion="0.1.0"\nedition="2024"\n'
+        '[[bin]]\nname="l2solver"\npath="src/main.rs"\n'
+    )
+    main = crate / "src/main.rs"
+    main.write_text("fn main() {}")
+    stamp = main.stat().st_mtime_ns
+    subprocess.run(["cargo", "generate-lockfile", "--offline"], cwd=root, check=True)
+    monkeypatch.setattr(profile, "ROOT", root)
+    sample = {}
+    binary = profile.build(tmp_path, "reporting", 1, "debug", sample, ["l2-cli"])
+    assert binary.is_file()
+    assert sample["dependencies"] == 0
+    assert sample["incremental"]["l2-cli"]["wall_seconds"] > 0
+    assert main.stat().st_mtime_ns == stamp and main.read_text() == "fn main() {}"
+    assert not (root / "target").exists()
+
+
+def test_baseline_caps_build_growth(tmp_path, monkeypatch):
+    baseline = tmp_path / "reference.json"
+    baseline.write_text(
+        json.dumps(
+            {
+                "profile": "release",
+                "reporting": {"dependencies": 115, "binary_bytes": 500},
+            }
+        )
+    )
+    monkeypatch.setattr(
+        sys, "argv", ["profile", "--variant", "reporting", "--baseline", str(baseline)]
+    )
+    with pytest.raises(SystemExit):
+        profile.parse_args()
+    sys.argv.extend(["--profile", "release"])
+    limits = profile.parse_args().max
+    assert dict(limits) == {
+        "reporting.dependencies": 115,
+        "reporting.binary_bytes": 500,
+    }
+    current = {"reporting": {"dependencies": 116, "binary_bytes": 501}}
+    assert len(profile.violations(current, [], limits)) == 2
+
+
+def test_snapshot_rejects_linked_source(tmp_path):
+    root = tmp_path / "workspace"
+    (root / "crates").mkdir(parents=True)
+    (root / "Cargo.toml").touch()
+    (root / "Cargo.lock").touch()
+    (root / "crates" / "linked").symlink_to(tmp_path)
+    with pytest.raises(ValueError, match="linked"):
+        profile.snapshot(root, tmp_path / "copy")
+
+
+@pytest.mark.parametrize(
+    "options",
+    [
+        ["--variant", "reporting", "--variant", "reporting"],
+        ["--incremental", "l2-core", "--binary", "unused"],
+        ["--incremental", "l2-cli", "--incremental", "l2-cli"],
+    ],
+)
+def test_conflicting_build_options(options, monkeypatch):
+    monkeypatch.setattr(sys, "argv", ["profile", *options])
+    with pytest.raises(SystemExit):
+        profile.parse_args()
+
+
+def test_history_preserves_baseline(tmp_path, monkeypatch):
+    path = tmp_path / "reference.json"
+    path.write_text("{}")
+    monkeypatch.setattr(
+        sys, "argv", ["profile", "--history", str(path), "--baseline", str(path)]
+    )
+    with pytest.raises(SystemExit):
+        profile.parse_args()
