@@ -23,7 +23,6 @@ workbench = [
     "dep:rayon",
     "dep:tikv-jemallocator",
 ]
-tui = ["dep:ctrlc", "dep:ratatui", "dep:crossterm"]
 playbook = ["dep:toml"]
 daemon = ["rustix/event","rustix/termios","dep:ctrlc", "ctrlc/termination", "rustix/net"]
 live = ["dep:ctrlc", "ctrlc/termination", "dep:l2-helper", "dep:l2-live", "dep:tokio", "dep:wifi-linux"]
@@ -33,8 +32,6 @@ dev-fixtures = []
 clap = { version = "4.6", features = ["derive", "string"] }
 clap_complete = "4"
 ctrlc = { version = "3", optional = true }
-crossterm = { version = "0.29", optional = true }
-ratatui = { version = "0.30.2", default-features = false, features = ["crossterm_0_29"], optional = true }
 toml = { version = "1.1", default-features = false, features = ["std", "parse", "serde"], optional = true }
 indicatif = { version = "0.18", optional = true }
 rayon = { version = "1.11", optional = true }

@@ -439,8 +439,6 @@ pub struct DaemonOptions {
 pub enum Command {
     Operations(Operations),
     Active(l2_active_cli::ActiveArgs),
-    #[cfg(feature = "tui")]
-    Tui(Vec<SurveyInput>),
     Aggregate(AggregateOptions),
     #[cfg(all(target_os = "linux", feature = "daemon"))]
     ReportStdio {

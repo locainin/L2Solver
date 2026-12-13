@@ -229,7 +229,7 @@ fn live(
     )
 }
 
-/// Share link selection and truncation handling between reports and the dashboard
+/// Share link selection and truncation handling across wireless reports
 pub fn observe_wireless(
     inventory: &mut Survey,
     frame: &CapturedFrame,

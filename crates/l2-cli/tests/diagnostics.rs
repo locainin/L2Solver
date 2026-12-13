@@ -26,7 +26,6 @@ fn feature_inventory_matches_build() -> Result<(), Box<dyn Error>> {
             features.contains(&json!("workbench")),
             cfg!(feature = "workbench")
         );
-        assert_eq!(features.contains(&json!("tui")), cfg!(feature = "tui"));
     }
     Ok(())
 }

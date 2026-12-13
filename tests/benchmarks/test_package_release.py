@@ -66,7 +66,7 @@ def test_package_contents(tmp_path):
     with tarfile.open(archive, "r:gz") as package:
         assert package.getnames() == [
             "l2solver", "l2solver-active", "l2solver-active-helper", "l2-capture-helper", "PROVENANCE.json",
-            "NOTICE-JEMALLOC.txt", "RUNTIME-LINUX.txt",
+            "NOTICE-JEMALLOC",
         ]
         for path, mode in ((binary, 0o755), (active, 0o755), (helper, 0o750), (capture, 0o755)):
             info = package.getmember(path.name)
@@ -75,15 +75,14 @@ def test_package_contents(tmp_path):
                 assert info.pax_headers == {}
             assert package.extractfile(info).read() == path.read_bytes()
         provenance = json.load(package.extractfile("PROVENANCE.json"))
-        for doc_name in ("NOTICE-JEMALLOC.txt", "RUNTIME-LINUX.txt"):
-            info = package.getmember(doc_name)
-            assert info.mode == 0o644 and info.mtime == 0
-            assert package.extractfile(info).read() == (ROOT / doc_name).read_bytes()
+        info = package.getmember("NOTICE-JEMALLOC")
+        assert info.mode == 0o644 and info.mtime == 0
+        assert package.extractfile(info).read() == (ROOT / "NOTICE-JEMALLOC").read_bytes()
 
     build_recipe = (
         "cargo build --locked --release --package l2-cli --package l2-active-cli "
         "--package l2-active-linux --package l2-helper --no-default-features "
-        "--features l2-cli/workbench,l2-cli/live,l2-cli/tui,l2-cli/playbook,l2-cli/daemon "
+        "--features l2-cli/workbench,l2-cli/live,l2-cli/playbook,l2-cli/daemon "
         "--bin l2solver --bin l2solver-active "
         "--bin l2solver-active-helper --bin l2-capture-helper --target x86_64-unknown-linux-gnu"
     )
@@ -117,8 +116,7 @@ def test_package_minimal_checkout(tmp_path):
     (source / "benchmarks").mkdir(parents=True)
     # Load the packager from a tree containing only its required metadata
     shutil.copyfile(packager.__file__, source / "benchmarks/package_release.py")
-    shutil.copyfile(packager.NOTICE_PATH, source / "NOTICE-JEMALLOC.txt")
-    shutil.copyfile(packager.RUNTIME_PATH, source / "RUNTIME-LINUX.txt")
+    shutil.copyfile(packager.NOTICE_PATH, source / "NOTICE-JEMALLOC")
     isolated = runpy.run_path(str(source / "benchmarks/package_release.py"))
     binary, lockfile = create_inputs(tmp_path)
 
@@ -127,7 +125,7 @@ def test_package_minimal_checkout(tmp_path):
     with tarfile.open(archive, "r:gz") as package:
         assert set(package.getnames()) == {
             "l2solver", "l2solver-active", "l2solver-active-helper", "l2-capture-helper",
-            "PROVENANCE.json", "NOTICE-JEMALLOC.txt", "RUNTIME-LINUX.txt",
+            "PROVENANCE.json", "NOTICE-JEMALLOC",
         }
 
 
@@ -265,7 +263,7 @@ def test_private_cargo_build_artifacts(tmp_path, monkeypatch, case):
         (source / "src/bin" / f"{name}.rs").write_text(text)
     if case != "wrong-features":
         with (source / "Cargo.toml").open("a") as manifest:
-            manifest.write("[features]\nworkbench=[]\nlive=[]\ntui=[]\nplaybook=[]\ndaemon=[]\n")
+            manifest.write("[features]\nworkbench=[]\nlive=[]\nplaybook=[]\ndaemon=[]\n")
     target = tmp_path / "target"
     target.mkdir(mode=0o700)
     foreign_build = tmp_path / "shared-build"

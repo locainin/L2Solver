@@ -22,7 +22,7 @@ BINARIES = ("l2solver", "l2solver-active", "l2solver-active-helper")
 # The capture helper is private to the resolved CLI generation, with no public link
 CAPTURE_HELPER = "l2-capture-helper"
 EXECUTABLES = (*BINARIES, "l2solver-uninstall", CAPTURE_HELPER)
-FILES = (*BINARIES, "l2solver-uninstall", "bash", "zsh", "fish", "NOTICE-JEMALLOC.txt", "receipt.json")
+FILES = (*BINARIES, "l2solver-uninstall", "bash", "zsh", "fish", "NOTICE-JEMALLOC", "receipt.json")
 PAYLOAD_FILES = tuple(name for name in FILES if name != "l2solver-uninstall")
 LIVE_FILES = (*FILES, CAPTURE_HELPER)
 PAYLOAD_SETS = (frozenset(PAYLOAD_FILES), frozenset((*PAYLOAD_FILES, CAPTURE_HELPER)))

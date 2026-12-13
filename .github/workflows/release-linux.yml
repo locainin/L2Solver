@@ -198,7 +198,7 @@ jobs:
       - name: Check CLI without the recovery workbench
         run: >-
           cargo test --locked -p l2-cli --no-default-features
-          --features tui,playbook,daemon --bin l2solver
+          --features playbook,daemon --bin l2solver
           --test feature_arguments --test build_surface --test playbook --test daemon
           --test aggregate --test field_compare --test reports --test evidence --test diagnostics
           --test report_shell --test controls --test history --test air_history

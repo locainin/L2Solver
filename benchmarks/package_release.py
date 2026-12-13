@@ -20,12 +20,11 @@ TARGET = "x86_64-unknown-linux-gnu"
 ROOT = Path(__file__).resolve().parents[1]
 ARCHIVE_NAME = f"l2solver-{TARGET}.tar.gz"
 PROVENANCE_NAME = "PROVENANCE.json"
-NOTICE_PATH = ROOT / "NOTICE-JEMALLOC.txt"
-RUNTIME_PATH = ROOT / "RUNTIME-LINUX.txt"
+NOTICE_PATH = ROOT / "NOTICE-JEMALLOC"
 HELPER_NAME = "l2solver-active-helper"
 ACTIVE_NAME = "l2solver-active"
 CAPTURE_NAME = "l2-capture-helper"
-PRODUCTION_FEATURES = ("workbench", "live", "tui", "playbook", "daemon")
+PRODUCTION_FEATURES = ("workbench", "live", "playbook", "daemon")
 # Archive order, provenance keys and permissions are shared with qualification
 EXECUTABLES = {
     "l2solver": ("binary", 0o755),
@@ -145,7 +144,6 @@ def _write_archive(executables, provenance, archive):
     )
     # Distribute the native allocator and Rust binding notices with the linked executable
     notices = _metadata_bytes(NOTICE_PATH, "allocator notices")
-    runtime = _metadata_bytes(RUNTIME_PATH, "runtime requirements")
 
     # Fixed gzip and tar metadata make the package bytes independent of the clock
     with (
@@ -169,10 +167,6 @@ def _write_archive(executables, provenance, archive):
         package.addfile(
             _tar_entry(NOTICE_PATH.name, len(notices), 0o644),
             io.BytesIO(notices),
-        )
-        package.addfile(
-            _tar_entry(RUNTIME_PATH.name, len(runtime), 0o644),
-            io.BytesIO(runtime),
         )
 
 

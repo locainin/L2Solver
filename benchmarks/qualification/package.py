@@ -12,7 +12,6 @@ from benchmarks.package_release import (
     NOTICE_PATH,
     OBSERVED_BUILD_COMMAND,
     PROVENANCE_NAME,
-    RUNTIME_PATH,
     TARGET,
 )
 from benchmarks.runner.catalogue import hash_file
@@ -63,7 +62,7 @@ def unpack_package(
     destination.mkdir(parents=True, exist_ok=False)
     executables = {name: destination / name for name in EXECUTABLES}
     with tarfile.open(archive, "r:gz") as package:
-        expected = {*executables, PROVENANCE_NAME, NOTICE_PATH.name, RUNTIME_PATH.name}
+        expected = {*executables, PROVENANCE_NAME, NOTICE_PATH.name}
         entries = []
         # Stop as soon as the archive has more entries than the package format
         for item in package:

@@ -152,7 +152,7 @@ def test_unpack_requires_exact_regular_archive_members(candidate, tmp_path, chan
     # Re-sign each changed archive so member checks cannot rely on its checksum
     with tarfile.open(archive, "w:gz") as package:
         for info, data in members:
-            if info.name == "NOTICE-JEMALLOC.txt":
+            if info.name == "NOTICE-JEMALLOC":
                 if change == "missing":
                     continue
                 if change == "duplicate":

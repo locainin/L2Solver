@@ -25,7 +25,6 @@ fn recovery_commands_follow_build_features() -> Result<(), Box<dyn std::error::E
 #[test]
 fn optional_commands_match_binary_features() -> Result<(), Box<dyn std::error::Error>> {
     for (command, enabled) in [
-        ("tui", cfg!(feature = "tui")),
         ("playbook", cfg!(feature = "playbook")),
         (
             "report-stdio",
@@ -41,29 +40,6 @@ fn optional_commands_match_binary_features() -> Result<(), Box<dyn std::error::E
             Some(if enabled { 0 } else { 2 }),
             "{command}"
         );
-    }
-    Ok(())
-}
-
-#[cfg(feature = "tui")]
-#[test]
-fn dashboard_requires_bounded_distinct_sources() -> Result<(), clap::Error> {
-    use l2_cli::arguments::parse_from;
-    parse_from(["l2solver", "tui", "offline.pcap"])?;
-    parse_from(["l2solver", "tui", "--interface", "eth0", "--packets", "2"])?;
-    parse_from(["l2solver", "tui", "one.pcap", "two.pcap"])?;
-    parse_from(["l2solver", "tui", "-i", "a", "-i", "b", "--duration", "1s"])?;
-    for args in [
-        &["a", "b", "c", "d", "e", "f", "g", "h", "i"][..],
-        &["a", "a"],
-        &["-i", "a", "-i", "a", "--duration", "1s"],
-        &["-"],
-        &["--interface", "eth0"][..],
-        &["file", "--packets", "2"],
-        &["file", "--interface", "eth0", "--packets", "2"],
-        &["--interface", "eth0", "--duration", "1s", "--packets", "4"],
-    ] {
-        assert!(parse_from(["l2solver", "tui"].into_iter().chain(args.iter().copied())).is_err());
     }
     Ok(())
 }
