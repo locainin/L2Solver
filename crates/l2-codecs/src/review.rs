@@ -34,7 +34,7 @@ pub fn fields(link: LinkType, bytes: &[u8]) -> BTreeMap<&'static str, u64> {
         Some(FrameField::EtherType(kind @ (0x0800 | 0x86dd))) => internet(kind, data),
         Some(FrameField::EtherType(0x888e)) => port_access::eapol(data),
         Some(FrameField::EtherType(0x88e5)) => port_access::macsec(data),
-        Some(FrameField::EtherType(0x88cc)) => discovery::med(data),
+        Some(FrameField::EtherType(0x88cc)) => discovery::lldp(data),
         Some(FrameField::EtherType(0x8809)) => lacp(data),
         Some(FrameField::EtherType(0x8847 | 0x8848)) => mpls(data),
         _ => None,

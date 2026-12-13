@@ -60,6 +60,8 @@ fn med_skips_inventory_and_padding() {
             ("lldp_med.capabilities", 3),
             ("lldp_med.device_class", 2),
             ("lldp_med.inventory_count", 1),
+            ("lldp_med.max_priority", 0),
+            ("lldp_med.max_dscp", 0),
             ("lldp_med.policy_count", 1)
         ])
     );

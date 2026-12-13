@@ -1,5 +1,7 @@
 //! Allowlisted extension fields from validated discovery messages
 
+mod ieee;
+
 use super::{Fields, cisco};
 use crate::{Validity, decode_lldp};
 
@@ -45,7 +47,7 @@ impl Diagnostics {
     }
 }
 
-fn counts(fields: &mut Fields, values: [(&'static str, u64); 5]) {
+fn counts<const N: usize>(fields: &mut Fields, values: [(&'static str, u64); N]) {
     fields.extend(values.into_iter().filter(|&(_, count)| count > 0));
 }
 
@@ -55,6 +57,10 @@ struct Med {
     capabilities: Option<[u8; 3]>,
     power: Option<[u8; 3]>,
     policies: u64,
+    tagged: u64,
+    unknown: u64,
+    max_priority: u8,
+    max_dscp: u8,
     location: bool,
 }
 
@@ -64,13 +70,29 @@ impl Med {
         match kind {
             1 => self.capabilities = diag.unique(1, value.try_into().ok()),
             // Policies can repeat by application and locations by format
-            2 if value.len() == 4 => self.policies += 1,
+            2 => self.policy(value),
             3 if matches!(value, [1..=3, _, ..]) => self.location = true,
             4 => self.power = diag.unique(4, value.try_into().ok()),
             5..=11 => diag.inventory_item(kind.into(), (1..=32).contains(&value.len())),
-            2 | 3 => diag.invalid += 1,
+            3 => diag.invalid += 1,
             _ => diag.unknown += 1,
         }
+    }
+
+    fn policy(&mut self, value: &[u8]) {
+        let [_, flags, hi, lo] = value else {
+            self.diagnostics.invalid += 1;
+            return;
+        };
+        self.policies += 1;
+        // An unknown policy supplies no usable tagging or QoS information
+        if flags & 0x80 != 0 {
+            self.unknown += 1;
+            return;
+        }
+        self.tagged += u64::from((flags >> 6) & 1);
+        self.max_priority = self.max_priority.max(((hi & 1) << 2) | (lo >> 6));
+        self.max_dscp = self.max_dscp.max(lo & 63);
     }
 
     fn fields(self) -> Fields {
@@ -91,12 +113,18 @@ impl Med {
                 ("lldp_med.power_priority", (flags & 15).into()),
             ]);
         }
+        if self.policies > self.unknown {
+            result.insert("lldp_med.max_priority", self.max_priority.into());
+            result.insert("lldp_med.max_dscp", self.max_dscp.into());
+        }
         if self.location {
             result.insert("lldp_med.location_present", 1);
         }
         counts(
             &mut result,
             [
+                ("lldp_med.tagged_policy_count", self.tagged),
+                ("lldp_med.unknown_policy_count", self.unknown),
                 ("lldp_med.policy_count", self.policies),
                 (
                     "lldp_med.inventory_count",
@@ -111,19 +139,27 @@ impl Med {
     }
 }
 
-pub(super) fn med(data: &[u8]) -> Option<Fields> {
+pub(super) fn lldp(data: &[u8]) -> Option<Fields> {
     let frame = decode_lldp(data).ok()?;
     if frame.validity != Validity::Valid {
         return None;
     }
     let mut summary = Med::default();
+    let mut ieee = ieee::Extensions::default();
     for item in frame.tlvs {
-        // Scope unknown subtype accounting to the TIA OUI
-        if let (127, [0, 18, 187, kind, value @ ..]) = (item.kind, item.value) {
-            summary.record(*kind, value);
+        if item.kind != 127 {
+            continue;
+        }
+        match item.value {
+            [0, 18, 187, kind, value @ ..] => summary.record(*kind, value),
+            [0, 128, 194, kind, value @ ..] => ieee.bridge(*kind, value),
+            [0, 18, 15, kind, value @ ..] => ieee.ethernet(*kind, value),
+            _ => (),
         }
     }
-    Some(summary.fields())
+    let mut fields = summary.fields();
+    ieee.project(&mut fields);
+    Some(fields)
 }
 
 #[derive(Default)]
