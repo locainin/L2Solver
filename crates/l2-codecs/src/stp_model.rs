@@ -31,15 +31,6 @@ pub struct StpLlcHeader {
     pub control: u8,
 }
 
-impl StpLlcHeader {
-    /// Standard IEEE 802.2 LLC encapsulation for STP and RSTP BPDUs
-    pub const STANDARD: Self = Self {
-        dsap: 0x42,
-        ssap: 0x42,
-        control: 0x03,
-    };
-}
-
 /// A decoded eight-byte bridge identifier
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct BridgeId {
@@ -83,14 +74,6 @@ impl PortId {
     #[must_use]
     pub const fn from_wire(raw: u16) -> Self {
         Self { raw }
-    }
-
-    /// Build a port identifier from a four-bit priority and twelve-bit port number
-    #[must_use]
-    pub const fn from_parts(priority: u8, number: u16) -> Self {
-        Self {
-            raw: (((priority & 0x0f) as u16) << 12) | (number & 0x0fff),
-        }
     }
 
     /// Return the four-bit port-priority field in its wire position
@@ -162,49 +145,6 @@ impl StpFlags {
     pub const fn topology_change_ack(self) -> bool {
         self.raw & 0x80 != 0
     }
-
-    /// Set or clear the topology-change bit
-    pub const fn set_topology_change(&mut self, value: bool) {
-        self.set_bit(0x01, value);
-    }
-
-    /// Set or clear the proposal bit
-    pub const fn set_proposal(&mut self, value: bool) {
-        self.set_bit(0x02, value);
-    }
-
-    /// Update the two-bit RSTP port role field
-    pub const fn set_port_role(&mut self, role: PortRole) {
-        self.raw = (self.raw & !0x0c) | ((role.to_wire() & 0x03) << 2);
-    }
-
-    /// Set or clear the learning bit
-    pub const fn set_learning(&mut self, value: bool) {
-        self.set_bit(0x10, value);
-    }
-
-    /// Set or clear the forwarding bit
-    pub const fn set_forwarding(&mut self, value: bool) {
-        self.set_bit(0x20, value);
-    }
-
-    /// Set or clear the agreement bit
-    pub const fn set_agreement(&mut self, value: bool) {
-        self.set_bit(0x40, value);
-    }
-
-    /// Set or clear the topology-change acknowledgement bit
-    pub const fn set_topology_change_ack(&mut self, value: bool) {
-        self.set_bit(0x80, value);
-    }
-
-    const fn set_bit(&mut self, mask: u8, value: bool) {
-        if value {
-            self.raw |= mask;
-        } else {
-            self.raw &= !mask;
-        }
-    }
 }
 
 /// RSTP port role values from the two-bit role field
@@ -227,15 +167,6 @@ impl PortRole {
             2 => Self::Root,
             3 => Self::Designated,
             _ => Self::Unknown,
-        }
-    }
-
-    const fn to_wire(self) -> u8 {
-        match self {
-            Self::Unknown => 0,
-            Self::AlternateBackup => 1,
-            Self::Root => 2,
-            Self::Designated => 3,
         }
     }
 }
@@ -288,46 +219,4 @@ pub struct StpFrame<'input> {
     pub version_1_length: Option<u8>,
     /// Bytes after the recognized BPDU layout
     pub padding: &'input [u8],
-}
-
-impl<'input> StpFrame<'input> {
-    /// Set or remove the optional 802.2 LLC header
-    pub const fn set_llc(&mut self, llc: Option<StpLlcHeader>) {
-        self.llc = llc;
-    }
-
-    /// Update the flag octet
-    pub const fn set_flags(&mut self, flags: StpFlags) {
-        self.flags = flags;
-    }
-
-    /// Update the root bridge identifier
-    pub const fn set_root(&mut self, root: BridgeId) {
-        self.root = Some(root);
-    }
-
-    /// Update the root path cost
-    pub const fn set_cost(&mut self, cost: u32) {
-        self.cost = Some(cost);
-    }
-
-    /// Update the sending bridge identifier
-    pub const fn set_bridge(&mut self, bridge: BridgeId) {
-        self.bridge = Some(bridge);
-    }
-
-    /// Update the sending port identifier
-    pub const fn set_port(&mut self, port: PortId) {
-        self.port = Some(port);
-    }
-
-    /// Update the BPDU timer values
-    pub const fn set_timers(&mut self, timers: StpTimers) {
-        self.timers = Some(timers);
-    }
-
-    /// Replace trailing padding bytes carried after the recognized BPDU layout
-    pub const fn set_padding(&mut self, padding: &'input [u8]) {
-        self.padding = padding;
-    }
 }

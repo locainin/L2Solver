@@ -1,4 +1,4 @@
-//! Canonical IEEE 802.1X EAPOL header decoding, mutation, and encoding
+//! Canonical IEEE 802.1X EAPOL header decoding and EAPOL-Start encoding
 
 use core::fmt;
 
@@ -130,23 +130,6 @@ pub struct EapolHeader {
     pub body_length: u16,
 }
 
-impl EapolHeader {
-    /// Update the EAPOL protocol version
-    pub const fn set_version(&mut self, version: u8) {
-        self.version = version;
-    }
-
-    /// Update the EAPOL packet type
-    pub const fn set_packet_type(&mut self, packet_type: u8) {
-        self.packet_type = packet_type;
-    }
-
-    /// Update the declared body length
-    pub const fn set_body_length(&mut self, body_length: u16) {
-        self.body_length = body_length;
-    }
-}
-
 /// Decoded or constructible IEEE 802.1X EAPOL packet
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct EapolFrame<'a> {
@@ -154,7 +137,7 @@ pub struct EapolFrame<'a> {
     pub body: &'a [u8],
 }
 
-impl<'a> EapolFrame<'a> {
+impl EapolFrame<'_> {
     /// Build a canonical EAPOL-Start frame for `version` (`1..=3`)
     #[must_use]
     pub const fn start(version: u8) -> Self {
@@ -166,30 +149,6 @@ impl<'a> EapolFrame<'a> {
             },
             body: &[],
         }
-    }
-
-    /// Update the EAPOL protocol version
-    pub const fn set_version(&mut self, version: u8) {
-        self.header.version = version;
-    }
-
-    /// Update the EAPOL packet type
-    pub const fn set_packet_type(&mut self, packet_type: u8) {
-        self.header.packet_type = packet_type;
-    }
-
-    /// Replace the body slice and update `header.body_length` atomically
-    ///
-    /// # Errors
-    /// Returns [`EapolEncodeError::BodyTooLong`] when `body.len() > u16::MAX`
-    pub fn set_body(&mut self, body: &'a [u8]) -> Result<(), EapolEncodeError> {
-        let body_length = u16::try_from(body.len()).map_err(|_| EapolEncodeError::BodyTooLong {
-            length: body.len(),
-            max: usize::from(u16::MAX),
-        })?;
-        self.header.body_length = body_length;
-        self.body = body;
-        Ok(())
     }
 }
 

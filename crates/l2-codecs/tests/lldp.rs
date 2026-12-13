@@ -117,11 +117,9 @@ fn rejects_broken_mandatory_prefixes() -> Result<(), DecodeError> {
 fn rejects_duplicate_mandatory_tlvs() -> Result<(), DecodeError> {
     for duplicate in [CHASSIS, PORT, TTL] {
         let bytes = lldp(&[CHASSIS, PORT, TTL, duplicate]);
-        assert_eq!(
-            decode_lldp(&bytes)?.validity,
-            Validity::Invalid,
-            "{bytes:?}"
-        );
+        let frame = decode_lldp(&bytes)?;
+        assert_eq!(frame.validity, Validity::Invalid, "{bytes:?}");
+        assert_eq!(frame.ttl_seconds(), None, "{bytes:?}");
     }
     Ok(())
 }

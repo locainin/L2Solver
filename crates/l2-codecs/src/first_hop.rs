@@ -1,8 +1,14 @@
 //! Passive first-hop redundancy headers with no retained authentication data
 
 use core::fmt;
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 
 use crate::IpFamily;
+
+/// Fixed wire size of an `HSRPv1` message
+pub const HSRP_V1_LEN: usize = 20;
+/// Fixed wire size of a VRRP header before the address list
+pub const VRRP_HEADER_LEN: usize = 8;
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum FirstHopError {
@@ -146,5 +152,110 @@ pub const fn decode_vrrp(payload: &[u8], family: IpFamily) -> Result<VrrpHeader,
         virtual_router_id,
         priority,
         address_count,
+    })
+}
+
+/// Decoded `HSRPv1` fixed header without retained authentication octets
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct HsrpV1Frame {
+    pub opcode: u8,
+    pub state: u8,
+    pub hello_time: u8,
+    pub hold_time: u8,
+    pub priority: u8,
+    pub group: u8,
+    pub virtual_ip: Ipv4Addr,
+}
+
+/// Decoded `VRRPv2` or `VRRPv3` advertisement
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct VrrpFrame {
+    pub version: u8,
+    pub virtual_router_id: u8,
+    pub priority: u8,
+    pub max_adver_int: u16,
+    pub addresses: Vec<IpAddr>,
+}
+
+/// Decode a complete `HSRPv1` fixed header without retaining authentication octets
+///
+/// # Errors
+/// Returns [`FirstHopError`] when the fixed header is truncated, unsupported, or malformed
+pub const fn decode_hsrp_v1_frame(payload: &[u8]) -> Result<HsrpV1Frame, FirstHopError> {
+    let header = match decode_hsrp_v1(payload) {
+        Ok(header) => header,
+        Err(error) => return Err(error),
+    };
+    let Some(fixed) = payload.first_chunk::<HSRP_V1_LEN>() else {
+        return Err(FirstHopError::Truncated);
+    };
+    let [
+        _,
+        _,
+        _,
+        hello_time,
+        hold_time,
+        priority,
+        group,
+        ..,
+        a,
+        b,
+        c,
+        d,
+    ] = *fixed;
+    Ok(HsrpV1Frame {
+        opcode: header.opcode,
+        state: header.state,
+        hello_time,
+        hold_time,
+        priority,
+        group,
+        virtual_ip: Ipv4Addr::new(a, b, c, d),
+    })
+}
+
+/// Decode a VRRP advertisement including its interval and virtual IP address list
+///
+/// # Errors
+/// Returns [`FirstHopError`] when the header or address list is truncated, unsupported, or malformed
+pub fn decode_vrrp_frame(payload: &[u8], family: IpFamily) -> Result<VrrpFrame, FirstHopError> {
+    let header = decode_vrrp(payload, family)?;
+    let Some((&[_, _, _, _, byte4, byte5, _, _], rest)) =
+        payload.split_first_chunk::<VRRP_HEADER_LEN>()
+    else {
+        return Err(FirstHopError::Truncated);
+    };
+    let max_adver_int = match header.version {
+        2 => u16::from(byte5),
+        3 => u16::from_be_bytes([byte4, byte5]) & 0x0fff,
+        _ => return Err(FirstHopError::Unsupported),
+    };
+    let count = usize::from(header.address_count);
+    let addresses = match family {
+        IpFamily::V4 => rest
+            .get(..count * 4)
+            .ok_or(FirstHopError::Truncated)?
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .copied()
+            .map(|octets| IpAddr::V4(Ipv4Addr::from(octets)))
+            .collect(),
+        IpFamily::V6 => rest
+            .get(..count * 16)
+            .ok_or(FirstHopError::Truncated)?
+            .as_chunks::<16>()
+            .0
+            .iter()
+            .copied()
+            .map(|octets| IpAddr::V6(Ipv6Addr::from(octets)))
+            .collect(),
+    };
+    Ok(VrrpFrame {
+        version: header.version,
+        virtual_router_id: header.virtual_router_id,
+        priority: header.priority,
+        max_adver_int,
+        addresses,
     })
 }
