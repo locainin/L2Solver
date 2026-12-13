@@ -1,6 +1,7 @@
 //! Version one serves only precomputed responses and pinned report bytes
 
-use super::{CLIENT_LIMIT, Endpoint, Envelope, MAX_SURVEY_JSON_BYTES, retry, send, snapshot};
+use super::{Endpoint, Envelope, MAX_SURVEY_JSON_BYTES, retry, send, snapshot};
+use crate::arguments::reports::{Access, Publication};
 use rustix::{net::sockopt::socket_peercred, process::geteuid};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
@@ -9,9 +10,9 @@ use std::{
     error::Error,
     io::{self, Read, Write},
     os::unix::net::UnixStream,
-    path::{Path, PathBuf},
+    path::Path,
     sync::{
-        Arc,
+        Arc, Mutex,
         atomic::{AtomicBool, AtomicU32, Ordering},
     },
     thread,
@@ -25,12 +26,49 @@ pub(super) const VERSION: u8 = 1;
 pub(super) const PREFIX: &str = "L2REPORT/1 ";
 pub(super) const HEALTH: &[u8] = br#"{"version":1,"status":"ok"}"#;
 
-pub(super) fn capabilities() -> Vec<u8> {
-    serde_json::json!({"version":VERSION,"operations":["health","capabilities","list","download"],
+const fn operations(access: Access) -> &'static [&'static str] {
+    match access {
+        Access::Health => &["health", "capabilities"],
+        Access::Metadata => &["health", "capabilities", "list"],
+        Access::Full => &["health", "capabilities", "list", "download"],
+    }
+}
+
+fn capabilities(access: Access) -> serde_json::Value {
+    serde_json::json!({"version":VERSION,"operations":operations(access),
         "digest":"sha256","max_reports":COUNT,"max_report_bytes":MAX_SURVEY_JSON_BYTES,
-        "max_total_bytes":TOTAL,"workers":WORKERS,"timeout_seconds":CLIENT_LIMIT.as_secs()})
-    .to_string()
-    .into_bytes()
+        "max_total_bytes":TOTAL,"workers":WORKERS,"timeout_seconds":super::CLIENT_LIMIT.as_secs()})
+}
+
+#[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Limits {
+    max_clients: u32,
+    max_requests_per_pid: u32,
+    timeout_ms: u64,
+    expires_unix: u64,
+}
+
+// Accept the original v1 document or a known policy with bounded effective limits
+pub(super) fn valid_capabilities(value: &mut serde_json::Value) -> bool {
+    let Some(object) = value.as_object_mut() else {
+        return false;
+    };
+    let Some(raw) = object.remove("limits") else {
+        return *value == capabilities(Access::Full);
+    };
+    let Ok(limits) = serde_json::from_value::<Limits>(raw) else {
+        return false;
+    };
+    (1..=128).contains(&limits.max_clients)
+        && (1..=limits.max_clients).contains(&limits.max_requests_per_pid)
+        && (1..=2000).contains(&limits.timeout_ms)
+        && SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .is_ok_and(|now| now.as_secs() < limits.expires_unix)
+        && [Access::Health, Access::Metadata, Access::Full]
+            .into_iter()
+            .any(|access| *value == capabilities(access))
 }
 
 #[derive(Serialize, Deserialize)]
@@ -44,9 +82,9 @@ enum Kind {
 #[derive(Serialize, Deserialize, Default)]
 pub(super) struct Quality {
     pub analysis_complete: Option<bool>,
-    malformed: Option<u64>,
-    truncated: Option<u64>,
-    dropped: Option<u64>,
+    pub malformed: Option<u64>,
+    pub truncated: Option<u64>,
+    pub dropped: Option<u64>,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -155,10 +193,15 @@ struct Registry {
     files: BTreeMap<String, Vec<u8>>,
     list: Vec<u8>,
     capabilities: Vec<u8>,
+    deadline: Instant,
+    budget: Mutex<BTreeMap<i32, u32>>,
+    limits: Limits,
+    access: Access,
 }
 
 impl Registry {
-    fn load(paths: &[PathBuf], lifetime: Duration) -> Result<Self, Box<dyn Error>> {
+    fn load(options: &Publication) -> Result<Self, Box<dyn Error>> {
+        let paths = &options.report;
         if !(1..=COUNT).contains(&paths.len()) {
             return Err("expected 1 to 32 reports".into());
         }
@@ -176,44 +219,79 @@ impl Registry {
             }
             reports.push(meta);
         }
-        let expiry = SystemTime::now().duration_since(UNIX_EPOCH)? + lifetime;
+        // Anchor both clocks together after loading, before accepting any requests
+        let start = Instant::now();
+        let now = SystemTime::now().duration_since(UNIX_EPOCH)?;
+        let mut expiry = now + Duration::from_secs(options.duration);
+        if let Some(cutoff) = options.expires_unix {
+            expiry = expiry.min(Duration::from_secs(cutoff));
+        }
+        if expiry <= now {
+            return Err("publication expired".into());
+        }
+        let limits = Limits {
+            max_clients: options.max_clients,
+            max_requests_per_pid: options.max_requests_per_pid.min(options.max_clients),
+            timeout_ms: options.timeout_ms,
+            expires_unix: expiry.as_secs() + u64::from(expiry.subsec_nanos() != 0),
+        };
+        let mut caps = capabilities(options.access);
+        // Original clients compare the entire default capabilities document byte for byte
+        if options.access != Access::Full
+            || options.max_requests_per_pid < options.max_clients
+            || Duration::from_millis(options.timeout_ms) != super::CLIENT_LIMIT
+            || options.expires_unix.is_some()
+        {
+            caps.as_object_mut()
+                .ok_or("invalid capabilities")?
+                .insert("limits".into(), serde_json::to_value(&limits)?);
+        }
         let manifest = Manifest {
             version: VERSION,
-            expires_unix: expiry.as_secs() + 1,
+            expires_unix: limits.expires_unix,
             reports,
         };
         Ok(Self {
             files,
             list: serde_json::to_vec(&manifest)?,
-            capabilities: capabilities(),
+            capabilities: serde_json::to_vec(&caps)?,
+            deadline: start + expiry.saturating_sub(now),
+            budget: Mutex::default(),
+            limits,
+            access: options.access,
         })
     }
 
-    fn response(&self, request: &[u8]) -> Option<(&str, &[u8])> {
-        let command = std::str::from_utf8(request)
-            .ok()?
-            .strip_prefix(PREFIX)?
-            .strip_suffix('\n')?;
-        match command {
-            "LIST" => Some(("list", &self.list)),
-            "HEALTH" => Some(("health", HEALTH)),
-            "CAPABILITIES" => Some(("capabilities", &self.capabilities)),
-            _ => {
-                let id = command.strip_prefix("GET ")?;
-                let (key, bytes) = self.files.get_key_value(id)?;
-                Some((key, bytes))
-            }
-        }
-    }
-
-    fn serve(
-        &self,
+    fn serve<'a>(
+        &'a self,
         mut stream: UnixStream,
         stop: &AtomicBool,
-        deadline: Instant,
-    ) -> io::Result<&str> {
-        if socket_peercred(&stream)?.uid != geteuid() {
+        audit: &mut Audit<'a>,
+    ) -> io::Result<&'static str> {
+        let deadline = self
+            .deadline
+            .min(Instant::now() + Duration::from_millis(self.limits.timeout_ms));
+        let peer = socket_peercred(&stream)?;
+        let pid = peer.pid.as_raw_pid();
+        audit.uid = Some(peer.uid.as_raw());
+        audit.pid = Some(pid);
+        if peer.uid != geteuid() {
             return Ok("rejected");
+        }
+        // The global accept cap also bounds this table. Never hold its lock across I/O
+        let limited = {
+            let mut budget = self
+                .budget
+                .lock()
+                .map_err(|_| io::Error::other("budget unavailable"))?;
+            let count = budget.entry(pid).or_default();
+            *count += 1;
+            let used = *count;
+            drop(budget);
+            used > self.limits.max_requests_per_pid
+        };
+        if limited {
+            return Ok("limited");
         }
         stream.set_nonblocking(true)?;
         // A full buffer cannot be a valid request. Require EOF to reject suffixes
@@ -227,27 +305,85 @@ impl Registry {
             }
             used += count;
         }
-        let Some((label, reply)) = self.response(buffer.split_at(used).0) else {
+        let Some(command) = std::str::from_utf8(buffer.split_at(used).0)
+            .ok()
+            .and_then(|line| line.strip_prefix(PREFIX)?.strip_suffix('\n'))
+        else {
             return Ok("rejected");
         };
+        audit.operation = match command {
+            "LIST" => "list",
+            "HEALTH" => "health",
+            "CAPABILITIES" => "capabilities",
+            _ if command.starts_with("GET ") => "download",
+            _ => return Ok("rejected"),
+        };
+        if !operations(self.access).contains(&audit.operation) {
+            return Ok("denied");
+        }
+        let reply: &[u8] = match command {
+            "LIST" => &self.list,
+            "HEALTH" => HEALTH,
+            "CAPABILITIES" => &self.capabilities,
+            _ => {
+                let Some((key, bytes)) = command
+                    .strip_prefix("GET ")
+                    .and_then(|id| self.files.get_key_value(id))
+                else {
+                    return Ok("rejected");
+                };
+                audit.report_id = Some(key);
+                bytes
+            }
+        };
         send(&mut stream, reply, stop, deadline)?;
-        Ok(label)
+        Ok("ok")
+    }
+
+    fn handle(&self, stream: UnixStream, stop: &AtomicBool) {
+        let mut audit = Audit {
+            version: VERSION,
+            unix_seconds: SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .ok()
+                .map(|t| t.as_secs()),
+            uid: None,
+            pid: None,
+            operation: "unknown",
+            report_id: None,
+            result: "failed",
+        };
+        audit.result = match self.serve(stream, stop, &mut audit) {
+            Ok(status) => status,
+            Err(error) if error.kind() == io::ErrorKind::TimedOut => "timeout",
+            Err(_) => "failed",
+        };
+        // Serialize a complete record before taking the shared stderr lock
+        if let Ok(line) = serde_json::to_string(&audit) {
+            let _ = writeln!(io::stderr().lock(), "{line}");
+        }
     }
 }
 
-pub(super) fn publish(
-    socket: &Path,
-    paths: &[PathBuf],
-    max_clients: u32,
-    seconds: u64,
-) -> Result<(), Box<dyn Error>> {
-    let lifetime = Duration::from_secs(seconds);
-    let registry = Registry::load(paths, lifetime)?;
+#[derive(Serialize)]
+struct Audit<'a> {
+    version: u8,
+    unix_seconds: Option<u64>,
+    uid: Option<u32>,
+    pid: Option<i32>,
+    operation: &'static str,
+    report_id: Option<&'a str>,
+    result: &'static str,
+}
+
+pub(super) fn publish(socket: &Path, options: &Publication) -> Result<(), Box<dyn Error>> {
+    let registry = Registry::load(options)?;
+    let max_clients = options.max_clients;
     let stop = Arc::new(AtomicBool::new(false));
     let interrupted = Arc::clone(&stop);
     ctrlc::set_handler(move || interrupted.store(true, Ordering::Relaxed))?;
     let endpoint = Endpoint::bind(socket)?;
-    let deadline = Instant::now() + lifetime;
+    let deadline = registry.deadline;
     let remaining = AtomicU32::new(max_clients);
     // Reserve a finite slot before accept so stalled peers cannot grow a queue of threads
     thread::scope(|scope| -> io::Result<()> {
@@ -265,18 +401,7 @@ pub(super) fn publish(
                                 Err(e) if e.kind() == io::ErrorKind::TimedOut => break,
                                 Err(e) => return Err(e),
                             };
-                        let result = registry.serve(
-                            stream,
-                            &stop,
-                            deadline.min(Instant::now() + CLIENT_LIMIT),
-                        );
-                        // Audit only server-defined labels and known digests, never request text
-                        let status = result.unwrap_or("failed");
-                        let _ = writeln!(
-                            io::stderr().lock(),
-                            "reports v1 uid={} result={status}",
-                            geteuid().as_raw()
-                        );
+                        registry.handle(stream, &stop);
                     }
                     Ok(())
                 })?,
