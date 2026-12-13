@@ -2,9 +2,7 @@
 
 use super::Bin;
 use l2_capture::{CapturedFrame, FcsStatus, LinkType};
-use wifi_codecs::{
-    ElementKind, InformationElement, ManagementBody, PmfMode, parse_management, parse_security,
-};
+use wifi_codecs::{ElementKind, InformationElement, ManagementBody, parse_management};
 use wifi_core::{FrameKind, ManagementSubtype, WifiFrame};
 use wifi_radiotap::RadiotapFlags;
 
@@ -80,6 +78,7 @@ impl Bin {
     }
 
     fn advertisement(&mut self, elements: &[InformationElement<'_>]) {
+        self.advertisements += 1;
         // Repeated elements must not multiply one advertisement's contribution
         for (kind, label) in [
             (ElementKind::HtCapabilities, "ht"),
@@ -99,21 +98,11 @@ impl Bin {
             }
         }
         if let Some(rsn) = self.unique(elements, ElementKind::Rsn) {
-            self.record_pmf(rsn);
+            self.record_rsn(rsn);
         }
     }
 
-    fn record_pmf(&mut self, rsn: &InformationElement<'_>) {
-        self.count("rsn");
-        self.count(match parse_security(rsn).map(|profile| profile.pmf()) {
-            Ok(PmfMode::Required) => "pmf_required",
-            Ok(PmfMode::Capable) => "pmf_capable",
-            Ok(PmfMode::Disabled) => "pmf_disabled",
-            Err(_) => "invalid_elements",
-        });
-    }
-
-    fn unique<'a, 'b>(
+    pub(super) fn unique<'a, 'b>(
         &mut self,
         elements: &'a [InformationElement<'b>],
         kind: ElementKind,
