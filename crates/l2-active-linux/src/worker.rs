@@ -13,8 +13,7 @@ use l2_capture::{CapturedFrame, Direction};
 use l2_onpath::MacAddress;
 use nix::{
     poll::{PollFd, PollFlags, poll},
-    sys::socket::{getsockopt, sockopt::PeerCredentials},
-    unistd::{dup, getppid},
+    unistd::dup,
 };
 use std::{
     io,
@@ -60,21 +59,12 @@ enum OpenKind {
 pub fn run_helper() -> io::Result<()> {
     let fd = dup(io::stdin().as_fd()).map_err(errno)?;
     let control = dup(io::stdout().as_fd()).map_err(errno)?;
-    let credentials = getsockopt(&fd, PeerCredentials).map_err(errno)?;
-    let parent = u32::try_from(getppid().as_raw()).map_err(io::Error::other)?;
-    if u32::try_from(credentials.pid()).ok() != Some(parent)
-        || credentials.uid() != nix::unistd::getuid().as_raw()
-    {
-        return Err(io::Error::new(
-            io::ErrorKind::PermissionDenied,
-            "helper launcher identity mismatch",
-        ));
-    }
+    let peer = l2_helper::process_security::verify_parent_peer(&fd, false, false)?;
     let channel = Channel::from_owned(
         fd,
         Peer {
-            pid: parent,
-            uid: credentials.uid(),
+            pid: peer.pid,
+            uid: peer.uid,
         },
     )?;
     let startup_deadline = Instant::now() + STARTUP_TIMEOUT;

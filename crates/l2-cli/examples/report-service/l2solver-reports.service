@@ -1,0 +1,13 @@
+[Unit]
+Description=Read-only L2Solver report snapshots
+
+[Service]
+Type=simple
+RuntimeDirectory=l2solver-reports
+RuntimeDirectoryMode=0700
+UMask=0077
+ExecStart=%h/.local/bin/l2solver reports --socket %t/l2solver-reports/service serve --report %h/reports/wired.json --report %h/reports/wifi.json --duration 300 --max-clients 128
+Restart=no
+NoNewPrivileges=yes
+RestrictAddressFamilies=AF_UNIX
+StandardError=journal

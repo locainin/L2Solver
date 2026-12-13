@@ -66,7 +66,7 @@ def payload(tmp_path):
     for name in ("l2solver", "l2solver-active", "l2solver-active-helper"):
         (source / name).write_text("#!/bin/sh\nprintf 'installed fixture\\n'\n")
         (source / name).chmod(0o755)
-    for name in ("bash", "zsh", "fish", "NOTICE-JEMALLOC.txt", "receipt.json"):
+    for name in ("bash", "zsh", "fish", "NOTICE-JEMALLOC", "receipt.json"):
         (source / name).write_text("{}" if name == "receipt.json" else name)
     return source
 
@@ -88,11 +88,12 @@ def install_version(installer, payload):
 
 @pytest.fixture
 def legacy_installation(installer, payload):
-    def _build(prefix):
-        # Recreate the previous schema and file modes without relying on Git history
+    def _build(prefix, *, with_docs=True):
+        # Recreate prior schema-1 layouts and file modes without relying on Git history
+        docs = ("README.md", "install.md") if with_docs else ()
         names = (
             "l2solver", "l2solver-active", "l2solver-active-helper", "l2solver-uninstall",
-            "bash", "zsh", "fish", "README.md", "install.md", "NOTICE-JEMALLOC.txt", "receipt.json",
+            "bash", "zsh", "fish", *docs, "NOTICE-JEMALLOC.txt", "receipt.json",
         )
         base = prefix / "share/l2solver"
         directory = base / "legacy-fixture"
@@ -103,6 +104,8 @@ def legacy_installation(installer, payload):
                 contents = b"#!/bin/sh\nexit 0\n"
             elif name in ("README.md", "install.md"):
                 contents = name.encode()
+            elif name == "NOTICE-JEMALLOC.txt":
+                contents = (payload / "NOTICE-JEMALLOC").read_bytes()
             else:
                 contents = (payload / name).read_bytes()
             entry = directory / name

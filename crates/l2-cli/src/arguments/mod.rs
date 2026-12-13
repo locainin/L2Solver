@@ -1,52 +1,87 @@
 //! Typed command boundary for offline, live, wireless, and developer tools
 
-mod carrier_results;
-mod code_links;
 mod completions;
-mod concatenate;
-mod correlation;
-mod decode;
-mod expand;
-mod framing_materialize;
-mod image_reachability;
-mod indexed;
-mod journal;
-mod messages;
+pub mod evidence;
+pub use evidence::EvidenceArgs;
+#[cfg(all(target_os = "linux", feature = "daemon"))]
+pub mod reports;
+#[cfg(all(target_os = "linux", feature = "daemon"))]
+pub use reports::{ReportsArgs, ReportsCommand};
 mod model;
 mod parser;
-mod patterns;
-mod protocol;
-mod reconstruction;
-mod records;
-mod review;
-mod tshark;
 mod value;
+
+#[cfg(feature = "workbench")]
+mod carrier_results;
+#[cfg(feature = "workbench")]
+mod code_links;
+#[cfg(feature = "workbench")]
+mod concatenate;
+#[cfg(feature = "workbench")]
+mod correlation;
+#[cfg(feature = "workbench")]
+mod decode;
+#[cfg(feature = "workbench")]
+mod expand;
+#[cfg(feature = "workbench")]
+mod framing_materialize;
+#[cfg(feature = "workbench")]
+mod image_reachability;
+#[cfg(feature = "workbench")]
+mod indexed;
+#[cfg(feature = "workbench")]
+mod journal;
+#[cfg(feature = "workbench")]
+mod messages;
+#[cfg(feature = "workbench")]
+mod patterns;
+#[cfg(feature = "workbench")]
+mod protocol;
+#[cfg(feature = "workbench")]
+mod reconstruction;
+#[cfg(feature = "workbench")]
+mod records;
+#[cfg(feature = "workbench")]
+mod review;
+#[cfg(feature = "workbench")]
+mod tshark;
+#[cfg(feature = "workbench")]
 mod workbench;
 
-pub use carrier_results::{CarrierResultsArgs, CarrierResultsCommand};
-pub use code_links::CodeLinksArgs;
 pub use completions::generate_completions;
-pub use concatenate::ConcatenateArgs;
-pub use correlation::{CorrelationArgs, CorrelationResources};
-pub use decode::DecodeArgs;
-pub use expand::ExpandArgs;
-pub use framing_materialize::MaterializeFramesArgs;
-pub use image_reachability::{ImageConnectivity, ImageReachabilityArgs, ImageReachabilityModel};
-pub use indexed::{IndexedCommand, IndexedFlowArgs};
-pub use journal::{JournalArgs, JournalCommand};
-pub use messages::MessagesArgs;
+#[cfg(all(target_os = "linux", feature = "daemon"))]
+pub use model::DaemonOptions;
 pub use model::{
-    CacheCommand, CaptureCompareOptions, CaptureTcpOptions, ColorChoice, Command, CompletionShell,
-    DevCommand, DevDecodeCommand, DisplaySource, ExportOptions, LiveLimit, MAX_SOURCE_LABEL_BYTES,
-    OutputFormat, ProgressMode, RecoveryOptions, RecoveryProfile, RefineOptions, ReportOptions,
+    AggregateFormat, AggregateOptions, CaptureCompareOptions, CaptureFieldsOptions, ColorChoice,
+    Command, CompletionShell, DevCommand, DevDecodeCommand, DisplaySource, FieldFormat,
+    HistoryOptions, LiveLimit, MAX_SOURCE_LABEL_BYTES, Operations, OutputFormat, ReportOptions,
     SourceMapping, SurveyInput, SurveyOptions, WifiOptions, valid_source_label,
 };
 pub use parser::{command, parse, parse_from};
-pub use patterns::PatternReportLimits;
-pub use protocol::ProtocolAnalysisArgs;
-pub use reconstruction::ReconstructionArgs;
-pub use records::{RecordCountSource, RecordsArgs};
-pub use review::ReviewArgs;
-pub use tshark::TsharkOptions;
-pub use value::parse_byte_size;
-pub use workbench::WorkbenchCommand;
+
+#[cfg(feature = "workbench")]
+pub use self::{
+    carrier_results::{CarrierResultsArgs, CarrierResultsCommand},
+    code_links::CodeLinksArgs,
+    concatenate::ConcatenateArgs,
+    correlation::{CorrelationArgs, CorrelationResources},
+    decode::DecodeArgs,
+    expand::ExpandArgs,
+    framing_materialize::MaterializeFramesArgs,
+    image_reachability::{ImageConnectivity, ImageReachabilityArgs, ImageReachabilityModel},
+    indexed::{IndexedCommand, IndexedFlowArgs},
+    journal::{JournalArgs, JournalCommand},
+    messages::MessagesArgs,
+    model::{
+        CacheCommand, CaptureTcpOptions, ExportOptions, ProgressMode, RecoveryOptions,
+        RecoveryProfile, RefineOptions,
+    },
+    patterns::PatternReportLimits,
+    protocol::ProtocolAnalysisArgs,
+    reconstruction::ReconstructionArgs,
+    records::{RecordCountSource, RecordsArgs},
+    review::ReviewArgs,
+    tshark::TsharkOptions,
+    value::parse_byte_size,
+    workbench::WorkbenchCommand,
+};

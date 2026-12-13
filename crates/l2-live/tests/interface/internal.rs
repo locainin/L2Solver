@@ -4,7 +4,7 @@ use super::{
 };
 
 #[cfg(target_os = "linux")]
-use super::packet_socket_ifindex;
+use super::packet_binding;
 
 fn snapshot(ifindex: u32, interface_inode: u64) -> InterfaceSnapshot {
     InterfaceSnapshot {
@@ -17,7 +17,7 @@ fn snapshot(ifindex: u32, interface_inode: u64) -> InterfaceSnapshot {
 }
 
 #[test]
-fn name_rebinding_while_libpcap() {
+fn name_rebinding_during_open() {
     let result = validate_bound_identity(snapshot(7, 44), 7, snapshot(8, 55), 1);
     assert!(result.is_err());
 }
@@ -40,7 +40,7 @@ fn non_packet_socket_address_families() -> Result<(), Box<dyn std::error::Error>
     let socket_address: std::net::SocketAddr = "127.0.0.1:0".parse()?;
     let address = nix::sys::socket::SockaddrStorage::from(socket_address);
 
-    assert!(packet_socket_ifindex(&address).is_err());
+    assert!(packet_binding(&address).is_err());
     Ok(())
 }
 
@@ -152,10 +152,9 @@ fn thread_namespace_identity() -> Result<(), Box<dyn std::error::Error>> {
         }
         let expected = nix::net::if_::if_nametoindex("l2test0").map_err(io::Error::other)?;
         assert_ne!(expected, 1, "the capture must use a non-loopback interface");
-        let capture = pcap::Capture::from_device("l2test0")
-            .and_then(pcap::Capture::open)
-            .map_err(io::Error::other)?;
-        assert_eq!(super::capture_socket_ifindex(&capture)?, expected);
+        let capture = crate::linux::open_socket("l2test0")?;
+        assert!(rustix::io::fcntl_getfd(&capture)?.contains(rustix::io::FdFlags::CLOEXEC));
+        assert_eq!(super::socket_binding(&capture)?.0, expected);
         Ok(())
     });
     worker.join().map_err(|_| "namespace worker panicked")??;

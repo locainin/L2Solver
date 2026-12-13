@@ -2,7 +2,9 @@
 
 import io
 import os
+import runpy
 import subprocess
+import sys
 import tarfile
 from pathlib import Path
 
@@ -30,7 +32,12 @@ REQUIRED_PARENTS = (
 )
 
 
-def create_candidate_archive(tmp_path, *, main=None, names=("l2solver", "l2solver-active", "l2solver-active-helper")):
+def create_candidate_archive(
+    tmp_path,
+    *,
+    main=None,
+    names=("l2solver", "l2solver-active", "l2solver-active-helper", "l2-capture-helper"),
+):
     archive = tmp_path / "candidate.tar.gz"
     main = main if main is not None else (
         b"#!/bin/sh\n"
@@ -83,13 +90,20 @@ def run_gate(tmp_path=None, archive=None, *, stub=False, extra_env=None):
     return subprocess.run(command, cwd=ROOT, env=env, capture_output=True, text=True, timeout=10, check=False)
 
 
-def test_release_build_inputs():
+def test_release_build_inputs(monkeypatch):
+    # Keep the standalone packager aligned with the source installer
+    monkeypatch.setattr(sys, "path", sys.path.copy())
+    installer = runpy.run_path(str(ROOT / "scripts/build_install.py"))
+    features = ",".join(f"l2-cli/{name}" for name in installer["PROFILES"]["production"])
+
     # Match whole arguments so the helper cannot stand in for the active binary
     assert OBSERVED_BUILD_COMMAND == (
         "cargo", "build", "--locked", "--release", "--package", "l2-cli",
         "--package", "l2-active-cli", "--package", "l2-active-linux",
-        "--features", "l2-cli/live", "--bin", "l2solver", "--bin",
-        "l2solver-active", "--bin", "l2solver-active-helper", "--target",
+        "--package", "l2-helper", "--no-default-features",
+        "--features", features,
+        "--bin", "l2solver", "--bin",
+        "l2solver-active", "--bin", "l2solver-active-helper", "--bin", "l2-capture-helper", "--target",
         "x86_64-unknown-linux-gnu", "--message-format=json-render-diagnostics",
     )
 
@@ -124,6 +138,7 @@ def test_release_gate_rejects_an_archive_without_a_helper_and_removes_scratch(tm
     result = run_gate(archive=archive, extra_env={"TMPDIR": str(scratch)})
     assert result.returncode != 0
     assert "l2solver-active-helper" in result.stderr
+    assert "l2-capture-helper" in result.stderr
     assert list(scratch.iterdir()) == []
 
 

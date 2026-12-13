@@ -1,0 +1,120 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "L2Solver offline playbook",
+  "type": "object",
+  "additionalProperties": false,
+  "required": ["version", "steps"],
+  "properties": {
+    "version": { "const": 1 },
+    "name": { "type": "string" },
+    "description": { "type": "string" },
+    "manifest": { "$ref": "#/$defs/file", "pattern": "\\.json$" },
+    "summary": { "$ref": "#/$defs/file", "pattern": "\\.html$" },
+    "resume": { "type": "boolean", "default": false, "description": "Verify plan, inputs and evidence against immutable .receipt.json files before reuse" },
+    "fail_on_findings": { "type": "boolean", "default": false },
+    "on_failure": { "$ref": "#/$defs/failure" },
+    "limits": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "max_parallel": { "type": "integer", "minimum": 1, "maximum": 4, "default": 1 },
+        "max_input_bytes": { "type": "integer", "minimum": 1, "maximum": 1099511627776, "default": 1099511627776 },
+        "max_output_bytes": { "type": "integer", "minimum": 1, "maximum": 33554432, "default": 33554432 }
+      }
+    },
+    "steps": { "type": "array", "minItems": 1, "maxItems": 16, "items": { "$ref": "#/$defs/step" } }
+  },
+  "$defs": {
+    "file": { "type": "string", "minLength": 1, "maxLength": 255, "pattern": "^[^/\\\\:\\u0000-\\u001F\\u007F]+$", "not": { "enum": ["-", ".", ".."] } },
+    "label": { "type": "string", "minLength": 1, "maxLength": 64, "pattern": "^[A-Za-z0-9._:/-]+$" },
+    "failure": { "enum": ["stop", "continue"], "description": "Stop after this batch or continue only independent work" },
+    "packet": { "type": "integer", "minimum": 1, "maximum": 1000000 },
+    "window": { "type": "integer", "minimum": 1, "maximum": 9223372036854775807, "default": 1000 },
+    "step": {
+      "type": "object",
+      "unevaluatedProperties": false,
+      "required": ["kind", "output"],
+      "properties": {
+        "id": { "$ref": "#/$defs/label", "description": "Unique step ID, defaults to step-N in declaration order" },
+        "description": { "type": "string" },
+        "depends_on": { "type": "array", "items": { "$ref": "#/$defs/label" }, "uniqueItems": true },
+        "on_failure": { "$ref": "#/$defs/failure" },
+        "output": { "$ref": "#/$defs/file" }
+      },
+      "oneOf": [
+        {
+          "required": ["capture"],
+          "properties": {
+            "kind": { "const": "wired" }, "capture": { "$ref": "#/$defs/file" }, "policy": { "$ref": "#/$defs/file" },
+            "profile": { "enum": ["opportunistic", "standard", "full"] }, "output": { "pattern": "\\.(json|html)$" }
+          }
+        },
+        {
+          "required": ["capture"],
+          "properties": {
+            "kind": { "const": "wifi" }, "capture": { "$ref": "#/$defs/file" }, "policy": { "$ref": "#/$defs/file" },
+            "output": { "pattern": "\\.(json|html)$" }
+          }
+        },
+        {
+          "required": ["capture"],
+          "properties": { "kind": { "const": "inspect" }, "capture": { "$ref": "#/$defs/file" }, "output": { "pattern": "\\.txt$" } }
+        },
+        {
+          "required": ["capture"],
+          "properties": {
+            "kind": { "const": "history" }, "capture": { "$ref": "#/$defs/file" },
+            "window_ms": { "$ref": "#/$defs/window" }, "output": { "pattern": "\\.json$" }
+          }
+        },
+        {
+          "required": ["capture"],
+          "properties": {
+            "kind": { "const": "air-history" }, "capture": { "$ref": "#/$defs/file" },
+            "window_ms": { "$ref": "#/$defs/window" }, "output": { "pattern": "\\.txt$" }
+          }
+        },
+        {
+          "required": ["file"],
+          "properties": {
+            "kind": { "const": "controls" }, "file": { "$ref": "#/$defs/file" },
+            "previous": { "$ref": "#/$defs/file" }, "output": { "pattern": "\\.(json|txt|html)$" }
+          }
+        },
+        {
+          "dependentRequired": { "compare_capture": ["compare"] },
+          "required": ["capture", "packet"],
+          "properties": {
+            "kind": { "const": "fields" }, "capture": { "$ref": "#/$defs/file" }, "packet": { "$ref": "#/$defs/packet" },
+            "compare": { "$ref": "#/$defs/packet" }, "compare_capture": { "$ref": "#/$defs/file" },
+            "also": { "type": "array", "items": { "$ref": "#/$defs/packet" }, "uniqueItems": true, "maxItems": 63, "description": "Additional records distinct from packet in the first capture" },
+            "fields": { "type": "array", "items": { "type": "string", "minLength": 1 }, "maxItems": 128 },
+            "output": { "pattern": "\\.(json|txt|html)$" }
+          }
+        },
+        {
+          "required": ["capture"],
+          "properties": { "kind": { "const": "baseline-create" }, "capture": { "$ref": "#/$defs/file" }, "output": { "pattern": "\\.json$" } }
+        },
+        {
+          "required": ["capture", "baseline"],
+          "properties": {
+            "kind": { "const": "baseline-compare" }, "capture": { "$ref": "#/$defs/file" },
+            "baseline": { "$ref": "#/$defs/file" }, "output": { "pattern": "\\.txt$" }
+          }
+        },
+        {
+          "required": ["report"],
+          "properties": { "kind": { "const": "report-validate" }, "report": { "$ref": "#/$defs/file" }, "output": { "pattern": "\\.json$" } }
+        },
+        {
+          "required": ["sensors"],
+          "properties": {
+            "kind": { "const": "aggregate" }, "output": { "pattern": "\\.json$" },
+            "sensors": { "type": "object", "minProperties": 2, "maxProperties": 16, "propertyNames": { "$ref": "#/$defs/label" }, "additionalProperties": { "$ref": "#/$defs/file" } }
+          }
+        }
+      ]
+    }
+  }
+}

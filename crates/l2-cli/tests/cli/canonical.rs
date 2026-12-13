@@ -1,7 +1,7 @@
 use l2_audit::AssessmentProfile;
-use l2_cli::arguments::{
-    ColorChoice, Command, LiveLimit, OutputFormat, SurveyInput, WorkbenchCommand, parse,
-};
+#[cfg(feature = "workbench")]
+use l2_cli::arguments::WorkbenchCommand;
+use l2_cli::arguments::{ColorChoice, Command, LiveLimit, OutputFormat, SurveyInput, parse};
 use std::{ffi::OsString, path::PathBuf, time::Duration};
 
 fn args(values: &[&str]) -> Vec<OsString> {
@@ -266,6 +266,7 @@ mod hierarchy {
     }
 }
 
+#[cfg(feature = "workbench")]
 mod expand {
     use super::*;
 

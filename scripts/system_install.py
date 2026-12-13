@@ -19,9 +19,18 @@ MAX_GENERATIONS = 16
 SHA256_HEX = re.compile(r"[0-9a-f]{64}")
 
 BINARIES = ("l2solver", "l2solver-active", "l2solver-active-helper")
-FILES = (*BINARIES, "l2solver-uninstall", "bash", "zsh", "fish", "NOTICE-JEMALLOC.txt", "receipt.json")
+# The capture helper is private to the resolved CLI generation, with no public link
+CAPTURE_HELPER = "l2-capture-helper"
+EXECUTABLES = (*BINARIES, "l2solver-uninstall", CAPTURE_HELPER)
+FILES = (*BINARIES, "l2solver-uninstall", "bash", "zsh", "fish", "NOTICE-JEMALLOC", "receipt.json")
 PAYLOAD_FILES = tuple(name for name in FILES if name != "l2solver-uninstall")
-# Keep the original schema-1 file set fixed across later payload changes
+LIVE_FILES = (*FILES, CAPTURE_HELPER)
+PAYLOAD_SETS = (frozenset(PAYLOAD_FILES), frozenset((*PAYLOAD_FILES, CAPTURE_HELPER)))
+# Keep prior schema-1 file sets fixed across later payload changes
+PREVIOUS_FILES = frozenset((
+    "l2solver", "l2solver-active", "l2solver-active-helper", "l2solver-uninstall",
+    "bash", "zsh", "fish", "NOTICE-JEMALLOC.txt", "receipt.json",
+))
 LEGACY_FILES = frozenset((
     "l2solver", "l2solver-active", "l2solver-active-helper", "l2solver-uninstall",
     "bash", "zsh", "fish", "README.md", "install.md", "NOTICE-JEMALLOC.txt", "receipt.json",
@@ -89,7 +98,7 @@ def check_trusted_publisher():
 def validate_expected_manifest(data):
     if (not isinstance(data, dict) or set(data) != {"schema", "files"}
             or type(data["schema"]) is not int or data["schema"] != 1
-            or not isinstance(data["files"], dict) or set(data["files"]) != set(PAYLOAD_FILES)):
+            or not isinstance(data["files"], dict) or frozenset(data["files"]) not in PAYLOAD_SETS):
         raise ValueError("invalid approved manifest")
     for entry in data["files"].values():
         if (not isinstance(entry, dict) or set(entry) != {"sha256", "size"}
@@ -128,9 +137,9 @@ def verified_payload(payload, expected):
         staged = Path(directory)
         source_fd = open_directory(payload)
         try:
-            if set(os.listdir(source_fd)) != set(PAYLOAD_FILES):
+            if frozenset(expected) not in PAYLOAD_SETS or set(os.listdir(source_fd)) != set(expected):
                 raise ValueError("incomplete or unexpected payload files")
-            for name in PAYLOAD_FILES:
+            for name in expected:
                 approved = expected[name]
                 fd = os.open(name, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=source_fd)
                 with os.fdopen(fd, "rb") as source:
@@ -225,10 +234,10 @@ def validate_manifest(prefix, data):
         raise ValueError("unrecognized installation manifest")
     validate_links(prefix, data["links"])
     for generation, hashes in data["generations"].items():
-        # Earlier schema-1 generations included two extra files
+        # Earlier schema-1 generations used NOTICE-JEMALLOC.txt and optionally included docs
         if (not isinstance(generation, str) or not SHA256_HEX.fullmatch(generation)
                 or not isinstance(hashes, dict)
-                or frozenset(hashes) not in (frozenset(FILES), LEGACY_FILES)
+                or frozenset(hashes) not in (frozenset(FILES), frozenset(LIVE_FILES), PREVIOUS_FILES, LEGACY_FILES)
                 or any(not isinstance(value, str) or not SHA256_HEX.fullmatch(value)
                        for value in hashes.values())):
             raise ValueError("unsafe manifest generation")
@@ -259,7 +268,7 @@ def validate_generation(base, generation, hashes, *, partial=False):
     if not names <= set(hashes) or (not partial and names != set(hashes)):
         raise ValueError(f"modified installation directory: {directory}")
     for name in names:
-        mode = 0o755 if name in (*BINARIES, "l2solver-uninstall") else 0o644
+        mode = 0o755 if name in EXECUTABLES else 0o644
         regular_file(directory / name, hashes[name], mode)
 
 
@@ -531,7 +540,7 @@ def cleanup_stage(stage):
         return
     safe_parents(stage)
     for entry in stage.iterdir():
-        if entry.name not in FILES:
+        if entry.name not in LIVE_FILES:
             raise ValueError(f"unrecognized staged file: {entry}")
         regular_file(entry)
         entry.unlink()
@@ -1026,13 +1035,14 @@ def install(payload, prefix, active, completion_dirs=None):
         publisher_fd = open_directory(Path(__file__).parent)
         staging.mkdir(mode=0o700)
         sync_directory(staging.parent)
-        for name in FILES:
+        files = LIVE_FILES if CAPTURE_HELPER in os.listdir(payload_fd) else FILES
+        for name in files:
             source = Path(__file__) if name == "l2solver-uninstall" else payload / name
             destination = staging / name
             source_fd = publisher_fd if name == "l2solver-uninstall" else payload_fd
-            copy_payload(source, destination, 0o755 if name in (*BINARIES, "l2solver-uninstall") else 0o644, source_fd)
+            copy_payload(source, destination, 0o755 if name in EXECUTABLES else 0o644, source_fd)
         sync_directory(staging)
-        hashes = {name: digest(staging / name) for name in FILES}
+        hashes = {name: digest(staging / name) for name in files}
         identity = hashlib.sha256(json.dumps([hashes, active], sort_keys=True).encode()).hexdigest()
         existing = previous is not None and identity in previous["generations"]
         if active and existing and old_current != identity:

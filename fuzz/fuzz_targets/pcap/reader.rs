@@ -1,9 +1,9 @@
 use l2_capture::LinkType;
-use l2_core::FrameField;
-use l2_discovery::{
+use l2_codecs::passive::{
     IpPacket, fragment_packet_from_payload, ip_header_from_payload, ip_packet_from_payload,
     link::decode_network_frame,
 };
+use l2_core::FrameField;
 
 pub fn exercise<F>(data: &[u8], mut observe: F)
 where

@@ -86,11 +86,12 @@ def test_quarantine_hash(installer, tmp_path, value, valid):
     assert generation.stat().st_mode & 0o777 == (0o700 if valid else 0o755)
 
 
+@pytest.mark.parametrize("with_docs", [True, False])
 def test_legacy_generation_upgrades_without_docs_and_uninstalls_all_generations(
-    installer, payload, legacy_installation, tmp_path,
+    installer, payload, legacy_installation, tmp_path, with_docs,
 ):
     prefix = tmp_path / "prefix"
-    old = legacy_installation(prefix)
+    old = legacy_installation(prefix, with_docs=with_docs)
 
     installer.install(payload, prefix, False)
 
@@ -98,7 +99,7 @@ def test_legacy_generation_upgrades_without_docs_and_uninstalls_all_generations(
     assert current != old
     assert {entry.name for entry in current.iterdir()} == {
         "l2solver", "l2solver-active", "l2solver-active-helper", "l2solver-uninstall",
-        "bash", "zsh", "fish", "NOTICE-JEMALLOC.txt", "receipt.json",
+        "bash", "zsh", "fish", "NOTICE-JEMALLOC", "receipt.json",
     }
     manifest = installer.read_manifest(prefix)
     assert set(manifest["generations"]) == {old.name, current.name}
@@ -180,7 +181,7 @@ def test_unsafe_legacy_generation_blocks_upgrade_and_uninstall(
 def test_failed_new_payload_keeps_legacy_generation(installer, payload, legacy_installation, tmp_path):
     prefix = tmp_path / "prefix"
     old = legacy_installation(prefix)
-    (payload / "NOTICE-JEMALLOC.txt").unlink()
+    (payload / "NOTICE-JEMALLOC").unlink()
     with pytest.raises(ValueError, match="invalid payload file"):
         installer.install(payload, prefix, False)
     assert (prefix / "bin/l2solver").resolve().parent == old
@@ -191,7 +192,7 @@ def test_fresh_install_needs_no_documentation(installer, payload, tmp_path):
     prefix = tmp_path / "prefix"
     installer.install(payload, prefix, False)
     current = (prefix / "bin/l2solver").resolve().parent
-    assert (current / "NOTICE-JEMALLOC.txt").is_file()
+    assert (current / "NOTICE-JEMALLOC").is_file()
     assert (current / "receipt.json").is_file()
     assert not (current / "README.md").exists()
     assert not (current / "install.md").exists()

@@ -39,12 +39,10 @@ jobs:
         with:
           persist-credentials: false
 
-      - name: Install the qualified compiler and build dependencies
+      - name: Install the qualified compiler
         run: |
           rustup toolchain install 1.99.1 --profile minimal
           rustup default 1.99.1
-          bash scripts/ci/update-ubuntu-apt.sh
-          sudo apt-get install -y --no-install-recommends libpcap-dev
 
       - uses: ./.github/actions/cache-rust-build
         with:
@@ -166,12 +164,12 @@ jobs:
         with:
           persist-credentials: false
 
-      - name: Install the qualified compiler and build dependencies
+      - name: Install the qualified compiler
         run: |
           rustup toolchain install 1.99.1 --profile minimal --component clippy --component rustfmt
           rustup default 1.99.1
           bash scripts/ci/update-ubuntu-apt.sh
-          sudo apt-get install -y --no-install-recommends libpcap-dev xz-utils
+          sudo apt-get install -y --no-install-recommends xz-utils
 
       - name: Test CI installers
         run: |
@@ -190,6 +188,20 @@ jobs:
         run: >-
           cargo clippy --workspace --all-targets --all-features --locked --
           -D warnings
+
+      - name: Check reporting and lean build profiles
+        run: |
+          cargo test --locked -p l2-cli --no-default-features --test diagnostics --test evidence
+          cargo build --locked -p l2-helper --bin l2-capture-helper
+          cargo test --locked -p l2-cli --no-default-features --features live --test diagnostics --test feature_arguments
+
+      - name: Check CLI without the recovery workbench
+        run: >-
+          cargo test --locked -p l2-cli --no-default-features
+          --features playbook,daemon --bin l2solver
+          --test feature_arguments --test build_surface --test playbook --test daemon
+          --test aggregate --test field_compare --test reports --test evidence --test diagnostics
+          --test report_shell --test controls --test history --test air_history
 
       - name: Run documentation tests
         env:
@@ -215,12 +227,10 @@ jobs:
         with:
           persist-credentials: false
 
-      - name: Install the selected compiler and build dependencies
+      - name: Install the selected compiler
         run: |
           rustup toolchain install "${{ matrix.toolchain }}" --profile minimal
           rustup default "${{ matrix.toolchain }}"
-          bash scripts/ci/update-ubuntu-apt.sh
-          sudo apt-get install -y --no-install-recommends libpcap-dev
 
       - uses: ./.github/actions/cache-rust-build
         with:
@@ -272,12 +282,10 @@ jobs:
         with:
           persist-credentials: false
 
-      - name: Install the pinned nightly compiler and build dependencies
+      - name: Install the pinned nightly compiler
         run: |
           rustup toolchain install nightly-2026-08-01 --profile minimal
           rustup default nightly-2026-08-01
-          bash scripts/ci/update-ubuntu-apt.sh
-          sudo apt-get install -y --no-install-recommends libpcap-dev
 
       - uses: ./.github/actions/cache-rust-build
         with:
@@ -330,6 +338,17 @@ jobs:
           mkdir -p "$RUNNER_TEMP/l2solver-candidate"
           tar -xzf "$RUNNER_TEMP/l2solver-dist/l2solver-x86_64-unknown-linux-gnu.tar.gz" \
             -C "$RUNNER_TEMP/l2solver-candidate"
+
+      - name: Check packaged passive capture and reports
+        shell: bash
+        run: |
+          candidate="$RUNNER_TEMP/l2solver-candidate"
+          test -x "$candidate/l2-capture-helper"
+          "$candidate/l2solver" doctor --json
+          output=$(mktemp -d)
+          bash tests/lab/namespace.sh "$candidate/l2solver" "$output"
+          python3 crates/l2-cli/tests/report_shell_terminal.py "$candidate/l2solver"
+          python3 -m benchmarks.cli_resources --binary "$candidate/l2solver" --suite --records 10000
 
       - name: Qualify real executable installation privately
         env:

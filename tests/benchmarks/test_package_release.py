@@ -25,7 +25,7 @@ DEFAULT_METADATA = {
 
 
 def create_inputs(directory):
-    for name, mode in (("l2solver", 0o755), ("l2solver-active", 0o755), ("l2solver-active-helper", 0o750)):
+    for name, mode in (("l2solver", 0o755), ("l2solver-active", 0o755), ("l2solver-active-helper", 0o750), ("l2-capture-helper", 0o755)):
         path = directory / name
         path.write_bytes(b"#!/bin/sh\nexit 0\n")
         path.chmod(mode)
@@ -36,7 +36,7 @@ def create_inputs(directory):
 
 def build_artifacts(target):
     binary, _ = create_inputs(target)
-    paths = [binary, binary.with_name("l2solver-active"), binary.with_name("l2solver-active-helper")]
+    paths = [binary, binary.with_name("l2solver-active"), binary.with_name("l2solver-active-helper"), binary.with_name("l2-capture-helper")]
     return {path.name: (path, hashlib.sha256(path.read_bytes()).hexdigest()) for path in paths}
 
 
@@ -62,30 +62,32 @@ def test_package_contents(tmp_path):
 
     active = binary.with_name("l2solver-active")
     helper = binary.with_name("l2solver-active-helper")
+    capture = binary.with_name("l2-capture-helper")
     with tarfile.open(archive, "r:gz") as package:
         assert package.getnames() == [
-            "l2solver", "l2solver-active", "l2solver-active-helper", "PROVENANCE.json",
-            "NOTICE-JEMALLOC.txt", "RUNTIME-LINUX.txt",
+            "l2solver", "l2solver-active", "l2solver-active-helper", "l2-capture-helper", "PROVENANCE.json",
+            "NOTICE-JEMALLOC",
         ]
-        for path, mode in ((binary, 0o755), (active, 0o755), (helper, 0o750)):
+        for path, mode in ((binary, 0o755), (active, 0o755), (helper, 0o750), (capture, 0o755)):
             info = package.getmember(path.name)
             assert info.mode == mode and info.mtime == 0
-            if path == helper:
+            if path in (helper, capture):
                 assert info.pax_headers == {}
             assert package.extractfile(info).read() == path.read_bytes()
         provenance = json.load(package.extractfile("PROVENANCE.json"))
-        for doc_name in ("NOTICE-JEMALLOC.txt", "RUNTIME-LINUX.txt"):
-            info = package.getmember(doc_name)
-            assert info.mode == 0o644 and info.mtime == 0
-            assert package.extractfile(info).read() == (ROOT / doc_name).read_bytes()
+        info = package.getmember("NOTICE-JEMALLOC")
+        assert info.mode == 0o644 and info.mtime == 0
+        assert package.extractfile(info).read() == (ROOT / "NOTICE-JEMALLOC").read_bytes()
 
     build_recipe = (
         "cargo build --locked --release --package l2-cli --package l2-active-cli "
-        "--package l2-active-linux --features l2-cli/live --bin l2solver --bin l2solver-active "
-        "--bin l2solver-active-helper --target x86_64-unknown-linux-gnu"
+        "--package l2-active-linux --package l2-helper --no-default-features "
+        "--features l2-cli/workbench,l2-cli/live,l2-cli/playbook,l2-cli/daemon "
+        "--bin l2solver --bin l2solver-active "
+        "--bin l2solver-active-helper --bin l2-capture-helper --target x86_64-unknown-linux-gnu"
     )
     assert provenance == {
-        "schema_version": 4,
+        "schema_version": 5,
         "source_commit": "a" * 40,
         "source_tree": "b" * 40,
         "toolchain": {"rustc": "rustc 1.99.1 (sample)", "cargo": "cargo 1.99.1 (sample)"},
@@ -95,6 +97,11 @@ def test_package_contents(tmp_path):
         "build": {"command": build_recipe, "command_kind": "rebuild_recipe", "source_binding": "unverified"},
         "binary": {"name": "l2solver", "bytes": binary.stat().st_size, "sha256": hashlib.sha256(binary.read_bytes()).hexdigest()},
         "active_binary": {"name": "l2solver-active", "bytes": active.stat().st_size, "sha256": hashlib.sha256(active.read_bytes()).hexdigest()},
+        "capture_helper": {
+            "name": "l2-capture-helper",
+            "bytes": capture.stat().st_size,
+            "sha256": hashlib.sha256(capture.read_bytes()).hexdigest(),
+        },
         "active_helper": {
             "name": "l2solver-active-helper",
             "bytes": helper.stat().st_size,
@@ -109,8 +116,7 @@ def test_package_minimal_checkout(tmp_path):
     (source / "benchmarks").mkdir(parents=True)
     # Load the packager from a tree containing only its required metadata
     shutil.copyfile(packager.__file__, source / "benchmarks/package_release.py")
-    shutil.copyfile(packager.NOTICE_PATH, source / "NOTICE-JEMALLOC.txt")
-    shutil.copyfile(packager.RUNTIME_PATH, source / "RUNTIME-LINUX.txt")
+    shutil.copyfile(packager.NOTICE_PATH, source / "NOTICE-JEMALLOC")
     isolated = runpy.run_path(str(source / "benchmarks/package_release.py"))
     binary, lockfile = create_inputs(tmp_path)
 
@@ -118,8 +124,8 @@ def test_package_minimal_checkout(tmp_path):
     assert not (source / "docs").exists()
     with tarfile.open(archive, "r:gz") as package:
         assert set(package.getnames()) == {
-            "l2solver", "l2solver-active", "l2solver-active-helper",
-            "PROVENANCE.json", "NOTICE-JEMALLOC.txt", "RUNTIME-LINUX.txt",
+            "l2solver", "l2solver-active", "l2solver-active-helper", "l2-capture-helper",
+            "PROVENANCE.json", "NOTICE-JEMALLOC",
         }
 
 
@@ -135,7 +141,7 @@ def test_package_rejects_wrong_build_record(tmp_path):
     record = {
         **DEFAULT_METADATA,
         "lock_sha256": hashlib.sha256(lockfile.read_bytes()).hexdigest(),
-        "artifacts": dict.fromkeys(("l2solver", "l2solver-active", "l2solver-active-helper"), "0" * 64),
+        "artifacts": dict.fromkeys(("l2solver", "l2solver-active", "l2solver-active-helper", "l2-capture-helper"), "0" * 64),
     }
     with pytest.raises(ValueError, match="build"):
         run_package(binary, lockfile, tmp_path / "dist", build_record=record)
@@ -159,15 +165,15 @@ def test_package_refuses_existing_output_and_symlinked_binary(tmp_path):
         run_package(link, lockfile, tmp_path / "linked-output")
 
 
-@pytest.mark.parametrize("target_name", ["l2solver", "l2solver-active", "l2solver-active-helper"])
+@pytest.mark.parametrize("target_name", ["l2solver", "l2solver-active", "l2solver-active-helper", "l2-capture-helper"])
 def test_package_removes_partial_artifact_when_input_changes_during_write(tmp_path, monkeypatch, target_name):
     binary, lockfile = create_inputs(tmp_path)
     output = tmp_path / "dist"
     write_archive = packager._write_archive
 
-    def write_then_change(source, active, helper, provenance, archive):
-        write_archive(source, active, helper, provenance, archive)
-        chosen = {"l2solver": source, "l2solver-active": active, "l2solver-active-helper": helper}[target_name]
+    def write_then_change(*args):
+        write_archive(*args)
+        chosen = binary.with_name(target_name)
         chosen.write_bytes(b"changed after archiving")
         if target_name == "l2solver":
             chosen.chmod(0o755)
@@ -179,7 +185,7 @@ def test_package_removes_partial_artifact_when_input_changes_during_write(tmp_pa
     assert not output.exists()
 
 
-@pytest.mark.parametrize("binary_name", ["l2solver-active", "l2solver-active-helper"])
+@pytest.mark.parametrize("binary_name", ["l2solver-active", "l2solver-active-helper", "l2-capture-helper"])
 @pytest.mark.parametrize("kind", ["missing", "symlink", "not_executable"])
 def test_package_requires_regular_executable_companion_binaries(tmp_path, binary_name, kind):
     binary, lockfile = create_inputs(tmp_path)
@@ -246,15 +252,18 @@ def test_cli_stops_before_build_on_existing_output_or_root(tmp_path, monkeypatch
     assert packager.main(["--output-directory", str(output)]) != 0
 
 
-@pytest.mark.parametrize("case", ["complete", "missing", "compile-error"])
+@pytest.mark.parametrize("case", ["complete", "missing", "compile-error", "wrong-features"])
 def test_private_cargo_build_artifacts(tmp_path, monkeypatch, case):
     source = tmp_path / "source"
     (source / "src/bin").mkdir(parents=True)
     (source / "Cargo.toml").write_text('[package]\nname = "fixture"\nversion = "0.1.0"\nedition = "2021"\n')
-    names = ("l2solver", "l2solver-active", "l2solver-active-helper")
+    names = ("l2solver", "l2solver-active", "l2solver-active-helper", "l2-capture-helper")
     for name in names[:-1] if case == "missing" else names:
         text = "invalid rust" if case == "compile-error" and name == names[0] else f'fn main() {{ println!("{name}"); }}\n'
         (source / "src/bin" / f"{name}.rs").write_text(text)
+    if case != "wrong-features":
+        with (source / "Cargo.toml").open("a") as manifest:
+            manifest.write("[features]\nworkbench=[]\nlive=[]\nplaybook=[]\ndaemon=[]\n")
     target = tmp_path / "target"
     target.mkdir(mode=0o700)
     foreign_build = tmp_path / "shared-build"
@@ -262,10 +271,11 @@ def test_private_cargo_build_artifacts(tmp_path, monkeypatch, case):
     monkeypatch.setenv("CARGO_BUILD_TARGET_DIR", str(tmp_path / "shared-target"))
     monkeypatch.setattr(packager, "ROOT", source)
     monkeypatch.setattr(packager, "OBSERVED_BUILD_COMMAND", (
-        "cargo", "build", "--offline", "--bins", "--message-format=json-render-diagnostics",
+        "cargo", "build", "--offline", "--bins", "--all-features", "--message-format=json-render-diagnostics",
     ))
     if case != "complete":
-        expected = "complete executable set" if case == "missing" else "locked release build failed"
+        expected = {"missing": "complete executable set", "compile-error": "locked release build failed",
+                    "wrong-features": "CLI features"}[case]
         with pytest.raises(ValueError, match=expected):
             packager._build_candidate(target)
     else:

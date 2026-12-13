@@ -32,10 +32,10 @@ APPROVED_ACTIONS = {
 RUNNER_PACKAGES = {
     "apparmor", "binutils", "build-essential", "curl", "dbus-user-session",
     "ethtool", "fish", "gnupg", "iproute2", "iputils-ping", "libcap-dev",
-    "libcap2-bin", "libpcap-dev", "lsb-release", "meson", "ninja-build",
+    "libcap2-bin", "lsb-release", "meson", "ninja-build",
     "pkg-config", "procps", "python3-pytest", "python3-pytest-subtests",
     "python3-scapy", "python3-yaml", "ripgrep", "strace", "tcpdump",
-    "xz-utils", "zsh",
+    "time", "xz-utils", "zsh",
 }
 
 # Match each redirect with its target so 2>&1>/dev/null stays two redirects
@@ -170,13 +170,15 @@ def test_namespace_preflight(runner_doc, step_named, step_commands):
 def test_build_dependencies(workflow_doc, step_commands):
     for role in ("prepare_tests", "quality", "compatibility", "fuzz"):
         steps = workflow_doc["jobs"][role]["steps"]
-        install = next(step for step in steps if step.get("name", "").endswith("and build dependencies"))
+        install = next(step for step in steps if "compiler" in step.get("name", "") and step["name"].startswith("Install"))
         active = step_commands(install)
-        assert "if" not in install and len(active) == 4
+        assert "if" not in install
         assert active[0][:3] == ["rustup", "toolchain", "install"]
         assert active[1][:2] == ["rustup", "default"]
-        assert active[2] == UPDATE
-        assert active[3][:3] == ["sudo", "apt-get", "install"] and "libpcap-dev" in active[3]
+        # Only the quality job needs additional packages for installer tests
+        assert active[2:] == ([
+            UPDATE, ["sudo", "apt-get", "install", "-y", "--no-install-recommends", "xz-utils"]
+        ] if role == "quality" else [])
 
 
 def test_merge_revision(workflow_doc, all_steps):
@@ -433,3 +435,13 @@ def test_action_pins(workflow_doc, workflow_text, runner_doc, cache_doc, all_ste
     checkout = next(pin for pin in APPROVED_ACTIONS if pin.startswith("actions/checkout@"))
     decoy = workflow_text.replace(f"uses: {checkout}", f"uses: actions/checkout@main # uses: {checkout}", 1)
     assert count_pins(yaml.safe_load(decoy)) != APPROVED_ACTIONS
+
+
+def test_release_candidate_exercises_passive_sibling(workflow_doc, step_named):
+    steps = workflow_doc["jobs"]["package"]["steps"]
+    smoke = step_named(steps, "Check packaged passive capture and reports")
+    assert "tests/lab/namespace.sh" in smoke["run"]
+    assert "l2-capture-helper" in smoke["run"]
+    assert "report_shell_terminal.py" in smoke["run"]
+    assert "benchmarks.cli_resources" in smoke["run"]
+    assert steps.index(step_named(steps, "Build Linux release candidate")) < steps.index(smoke)

@@ -377,6 +377,8 @@ impl ReceiveSocket for BlockingReceiveSocket {
 enum DelayedReceiveOutcome {
     Empty,
     BackendError,
+    Exhausted,
+    IdentityLost,
 }
 
 #[derive(Debug)]
@@ -411,6 +413,12 @@ impl ReceiveSocket for DelayedReceiveSocket {
         thread::sleep(self.delay);
         match self.outcome {
             DelayedReceiveOutcome::Empty => Ok(None),
+            DelayedReceiveOutcome::IdentityLost => {
+                Err(HelperError::Binding(BindingError::IdentityLost))
+            }
+            DelayedReceiveOutcome::Exhausted => {
+                Err(HelperError::Budget(l2_helper::BudgetError::Deadline))
+            }
             DelayedReceiveOutcome::BackendError => Err(HelperError::Backend(io::Error::other(
                 "delayed backend failure",
             ))),
@@ -450,4 +458,55 @@ impl ReceiveSocket for RevalidatingReceiveSocket {
         }
         Ok(Some(vec![1]))
     }
+}
+
+fn backend_terminal_error(
+    outcome: DelayedReceiveOutcome,
+) -> TestResult<Option<(HelperError, HelperError)>> {
+    let (sid, bind) = (session(42)?, binding(1)?);
+    let (started, _events) = sync_channel(1);
+    let receiver = DelayedReceiveSocket {
+        binding: bind,
+        delay: Duration::ZERO,
+        started,
+        outcome,
+        wait_for_cancellation: false,
+    };
+    let Some(srv) = RunningServer::spawn(sid, server_config(sid)?, receiver, None)? else {
+        return Ok(None);
+    };
+    srv.client.hello()?;
+    srv.client.open_receive(bind)?;
+    let remote = srv
+        .client
+        .receive_next()
+        .err()
+        .ok_or("expected remote error")?;
+    let local = srv.join()?.err().ok_or("expected backend error")?;
+    Ok(Some((remote, local)))
+}
+
+#[test]
+fn backend_budget_ends_session() -> TestResult {
+    if let Some((remote, local)) = backend_terminal_error(DelayedReceiveOutcome::Exhausted)? {
+        assert!(matches!(remote, HelperError::RemoteBudgetExhausted));
+        assert!(matches!(
+            local,
+            HelperError::Budget(l2_helper::BudgetError::Deadline)
+        ));
+    }
+    Ok(())
+}
+
+#[test]
+fn backend_identity_loss_ends_session() -> TestResult {
+    if let Some(errors) = backend_terminal_error(DelayedReceiveOutcome::IdentityLost)? {
+        for error in <[_; 2]>::from(errors) {
+            assert!(matches!(
+                error,
+                HelperError::Binding(BindingError::IdentityLost)
+            ));
+        }
+    }
+    Ok(())
 }

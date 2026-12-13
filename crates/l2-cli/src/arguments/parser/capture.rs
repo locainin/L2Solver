@@ -1,5 +1,7 @@
 use super::{CapturePath, usage_error};
-use crate::arguments::{CaptureCompareOptions, CaptureTcpOptions, Command, OutputFormat, value};
+#[cfg(feature = "workbench")]
+use crate::arguments::CaptureTcpOptions;
+use crate::arguments::{CaptureCompareOptions, Command, OutputFormat, value};
 use clap::{Args, Subcommand, error::ErrorKind};
 use std::{path::PathBuf, time::Duration};
 
@@ -23,10 +25,14 @@ pub(super) enum CaptureCommand {
     Record(RecordArgs),
     /// Compare exact byte ranges from two explicitly selected capture records
     Compare(CaptureCompareArgs),
+    /// Inspect selected decoded fields or compare two saved records
+    Fields(crate::arguments::CaptureFieldsOptions),
+    #[cfg(feature = "workbench")]
     /// Reconstruct a bounded TCP payload range while preserving gaps and conflicting bytes
     TcpRange(CaptureTcpArgs),
 }
 
+#[cfg(feature = "workbench")]
 #[derive(Debug, Args)]
 pub(super) struct CaptureTcpArgs {
     /// Capture path or - for standard input
@@ -102,6 +108,7 @@ impl CaptureCommand {
                 limit: value::limit(arguments.duration, arguments.packets).map_err(usage_error)?,
                 output: arguments.output,
             }),
+            Self::Fields(options) => Ok(Command::CaptureFields(options)),
             Self::Compare(arguments) => {
                 let xor_key = arguments
                     .xor_key
@@ -120,6 +127,7 @@ impl CaptureCommand {
                     format: arguments.format,
                 }))
             }
+            #[cfg(feature = "workbench")]
             Self::TcpRange(arguments) => {
                 if arguments
                     .last_packet

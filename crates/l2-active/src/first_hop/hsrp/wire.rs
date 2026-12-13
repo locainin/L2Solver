@@ -1,7 +1,5 @@
 //! Recognize and check the RFC 2281 fixed-header profile
 
-use std::net::Ipv4Addr;
-
 use l2_core::{EthernetFrame, FrameField};
 use l2_onpath::MacAddress;
 use smoltcp::wire::{IpAddress, Ipv4Packet, UdpPacket};
@@ -14,7 +12,6 @@ const DESTINATION_MAC: [u8; 6] = [1, 0, 0x5e, 0, 0, 2];
 const DESTINATION_IP: [u8; 4] = [224, 0, 0, 2];
 const HSRP_PORT: u16 = 1985;
 const UDP_HEADER_LEN: usize = 8;
-const HSRP_HEADER_LEN: usize = 20;
 
 pub(super) fn classify(bytes: &[u8], selected: Option<u8>) -> Option<HsrpEvidence> {
     let frame = l2_core::decode(bytes).ok()?;
@@ -120,39 +117,14 @@ fn message(
     if version != 0 {
         return Ok(HsrpEvidence::UnsupportedVersion(version));
     }
-    let (fixed, _) = body
-        .split_first_chunk::<HSRP_HEADER_LEN>()
-        .ok_or(HsrpMalformed::Protocol)?;
-    // Authentication octets are intentionally not interpreted or retained separately
-    let [
-        _,
-        opcode,
-        state,
-        hello,
-        hold,
-        priority,
-        group,
-        reserved,
-        _,
-        _,
-        _,
-        _,
-        _,
-        _,
-        _,
-        _,
-        a,
-        b,
-        c,
-        d,
-    ] = *fixed;
-    let opcode = match opcode {
+    let decoded = l2_codecs::decode_hsrp_v1_frame(body).map_err(|_| HsrpMalformed::Protocol)?;
+    let opcode = match decoded.opcode {
         0 => HsrpOpcode::Hello,
         1 => HsrpOpcode::Coup,
         2 => HsrpOpcode::Resign,
         _ => return Err(HsrpMalformed::Protocol),
     };
-    let state = match state {
+    let state = match decoded.state {
         0 => HsrpState::Initial,
         1 => HsrpState::Learn,
         2 => HsrpState::Listen,
@@ -161,19 +133,19 @@ fn message(
         16 => HsrpState::Active,
         _ => return Err(HsrpMalformed::Protocol),
     };
-    if reserved != 0 || (opcode == HsrpOpcode::Hello && hold <= hello) {
+    if opcode == HsrpOpcode::Hello && decoded.hold_time <= decoded.hello_time {
         return Err(HsrpMalformed::Protocol);
     }
     Ok(HsrpEvidence::Advertisement(HsrpAdvertisement {
         source_mac,
         source_ip: ip.src_addr(),
-        virtual_ip: Ipv4Addr::new(a, b, c, d),
+        virtual_ip: decoded.virtual_ip,
         opcode,
         state,
-        group,
-        priority,
-        hello_seconds: hello,
-        hold_seconds: hold,
+        group: decoded.group,
+        priority: decoded.priority,
+        hello_seconds: decoded.hello_time,
+        hold_seconds: decoded.hold_time,
         udp_checksum_present: udp.checksum() != 0,
     }))
 }

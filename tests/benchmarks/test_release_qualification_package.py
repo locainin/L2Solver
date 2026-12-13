@@ -28,6 +28,9 @@ def candidate(tmp_path):
     helper = tmp_path / "l2solver-active-helper"
     helper.write_bytes(b"matching active helper")
     helper.chmod(0o750)
+    capture = tmp_path / "l2-capture-helper"
+    capture.write_bytes(b"matching capture helper")
+    capture.chmod(0o755)
     lock = tmp_path / "Cargo.lock"
     lock.write_bytes(b"version = 4\n")
     build_record = {
@@ -35,7 +38,7 @@ def candidate(tmp_path):
         "rustc_version": RUSTC, "cargo_version": CARGO,
         "lock_sha256": hashlib.sha256(lock.read_bytes()).hexdigest(),
         "artifacts": {path.name: hashlib.sha256(path.read_bytes()).hexdigest()
-                      for path in (binary, active, helper)},
+                      for path in (binary, active, helper, capture)},
     }
     archive, checksum = package_release(
         binary,
@@ -66,6 +69,8 @@ def unpack(candidate, tmp_path, **overrides):
 def test_unpack_checks_the_archive_and_the_actual_executable(candidate, tmp_path):
     archive, _, binary, _ = candidate
     result = unpack(candidate, tmp_path)
+    assert result["capture_helper"].read_bytes() == binary.with_name("l2-capture-helper").read_bytes()
+    assert result["capture_helper"].stat().st_mode & 0o777 == 0o700
     assert result["binary"].read_bytes() == binary.read_bytes()
     assert result["active_binary"].read_bytes() == binary.with_name("l2solver-active").read_bytes()
     assert result["binary"].stat().st_mode & 0o111
@@ -147,7 +152,7 @@ def test_unpack_requires_exact_regular_archive_members(candidate, tmp_path, chan
     # Re-sign each changed archive so member checks cannot rely on its checksum
     with tarfile.open(archive, "w:gz") as package:
         for info, data in members:
-            if info.name == "NOTICE-JEMALLOC.txt":
+            if info.name == "NOTICE-JEMALLOC":
                 if change == "missing":
                     continue
                 if change == "duplicate":
@@ -169,7 +174,7 @@ def test_unpack_requires_exact_regular_archive_members(candidate, tmp_path, chan
         unpack(candidate, tmp_path)
 
 
-@pytest.mark.parametrize("name", ["l2solver", "l2solver-active", "l2solver-active-helper"])
+@pytest.mark.parametrize("name", ["l2solver", "l2solver-active", "l2solver-active-helper", "l2-capture-helper"])
 def test_unpack_rejects_an_executable_that_differs_from_provenance(candidate, tmp_path, name):
     archive, checksum, _, _ = candidate
     with tarfile.open(archive, "r:gz") as package:
@@ -188,7 +193,7 @@ def test_unpack_rejects_an_executable_that_differs_from_provenance(candidate, tm
 
 @pytest.mark.parametrize(
     ("field", "value"),
-    [("schema_version", True), ("command_kind", None), ("command_kind", "rebuild_recipe"),
+    [("schema_version", 4), ("schema_version", True), ("command_kind", None), ("command_kind", "rebuild_recipe"),
      ("source_binding", None), ("source_binding", "unverified"), ("command", "different build")],
 )
 def test_unpack_rejects_invalid_schema_or_build_command_kind(candidate, tmp_path, field, value):
