@@ -122,15 +122,18 @@ struct BlockHeader {
     block_type: u32,
 }
 
-/// Read one complete block while checking its size before allocation
-pub fn read_block<R: Read>(
+const BLOCK_BUFFER_RETAIN_LIMIT: usize = 256 * 1024;
+
+/// Read one complete block into a reusable buffer while checking its size before allocation
+pub fn read_block_into<R: Read>(
     reader: &mut R,
     input_bytes: &mut u64,
     current_order: Option<ByteOrder>,
     max_input_bytes: u64,
     record_limit: Option<(u32, u32)>,
     section_remaining: Option<u64>,
-) -> Result<Option<(Block, Vec<u8>)>, Error> {
+    bytes: &mut Vec<u8>,
+) -> Result<Option<Block>, Error> {
     let Some(block_header) = read_block_header(
         reader,
         input_bytes,
@@ -175,7 +178,13 @@ pub fn read_block<R: Read>(
         });
     }
 
-    let mut bytes = Vec::with_capacity(declared_length_usize);
+    bytes.clear();
+    if bytes.capacity() > BLOCK_BUFFER_RETAIN_LIMIT
+        && declared_length_usize <= BLOCK_BUFFER_RETAIN_LIMIT
+    {
+        bytes.shrink_to(BLOCK_BUFFER_RETAIN_LIMIT);
+    }
+    bytes.reserve(declared_length_usize);
     bytes.extend_from_slice(&header);
     if prefix_length == SECTION_PREFIX_LENGTH {
         // The magic was read separately to identify the section byte order
@@ -185,7 +194,7 @@ pub fn read_block<R: Read>(
         };
         bytes.extend_from_slice(&magic);
     }
-    // Read into the final block allocation so each body is copied only by the reader
+    // Read into the reused block buffer so each body is copied only by the reader
     bytes.resize(declared_length_usize, 0);
     let body = bytes
         .get_mut(prefix_length..)
@@ -197,7 +206,7 @@ pub fn read_block<R: Read>(
         "PCAPNG block body",
         max_input_bytes,
     )?;
-    let trailing = read_u32(&bytes, bytes.len() - BLOCK_TRAILER_LENGTH, order)?;
+    let trailing = read_u32(bytes, bytes.len() - BLOCK_TRAILER_LENGTH, order)?;
     if trailing != declared_length {
         return Err(Error::BlockLengthMismatch {
             block_type,
@@ -205,7 +214,7 @@ pub fn read_block<R: Read>(
             trailing,
         });
     }
-    Ok(Some((Block { block_type, order }, bytes)))
+    Ok(Some(Block { block_type, order }))
 }
 
 fn read_block_header<R: Read>(
