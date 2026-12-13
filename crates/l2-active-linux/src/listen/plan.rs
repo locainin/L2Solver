@@ -14,13 +14,17 @@ pub fn join(socket: L2Socket, ifindex: u32, kind: ListenKind) -> io::Result<L2So
         ListenKind::Hsrp { .. } => membership::join_hsrp(socket, ifindex),
         ListenKind::Dtp | ListenKind::Vtp => membership::join_cisco(socket, ifindex),
         ListenKind::Isl => membership::join_isl(socket, ifindex),
-        ListenKind::Mpls => Ok(socket),
+        ListenKind::Mpls | ListenKind::Canary => Ok(socket),
     };
     joined.map_err(membership_error)
 }
 
 pub fn join_pae(socket: L2Socket, ifindex: u32) -> io::Result<L2Socket> {
     membership::join_pae(socket, ifindex).map_err(membership_error)
+}
+
+pub fn join_ipv6_all_nodes(socket: L2Socket, ifindex: u32) -> io::Result<L2Socket> {
+    membership::join_ipv6_all_nodes(socket, ifindex).map_err(membership_error)
 }
 
 fn membership_error(error: membership::MembershipError) -> io::Error {

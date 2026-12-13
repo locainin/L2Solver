@@ -1,0 +1,263 @@
+//! Execute one real two-interface authenticated `l2-canary` isolation test
+
+use std::{
+    io::{self, Write},
+    sync::atomic::{AtomicBool, Ordering},
+    time::Instant,
+};
+
+use l2_active::{
+    RunSummary, StopReason,
+    canary::{BROADCAST_MAC, CanaryMonitor, CanaryReport, CanaryTx},
+};
+use l2_canary::{AgentId, AgentKey, Canary, CanaryIdentity, NONCE_LEN, RunId, SessionKey};
+use l2_onpath::MacAddress;
+
+use crate::{
+    ActiveOutcome, CanaryAssessArgs, CanaryExpectation, Error, OutputFormat, canary_output,
+    session_options,
+};
+
+pub struct CanaryAssessmentResult {
+    pub source_mac: MacAddress,
+    pub receive_mac: MacAddress,
+    pub destination_mac: [u8; 6],
+    pub run_id: RunId,
+    pub tx_summary: RunSummary,
+    pub tx_close_error: Option<io::Error>,
+    pub rx_report: CanaryReport,
+    pub rx_close_error: Option<io::Error>,
+}
+
+pub fn run(
+    options: &CanaryAssessArgs,
+    format: OutputFormat,
+    cancelled: &AtomicBool,
+    output: &mut impl Write,
+) -> Result<ActiveOutcome, Error> {
+    if options.source_interface == options.receive_interface {
+        return Err(Error::Scope(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "source and receive interfaces must be distinct",
+        )));
+    }
+    if cancelled.load(Ordering::Acquire) {
+        return Ok(ActiveOutcome::Cancelled);
+    }
+    let helper = session_options::helper(options.session.helper.as_deref())?;
+    let (limits, deadline) = session_options::start(&options.session)?;
+    let (source_info, receive_info) = discover_endpoints(options, deadline, cancelled)?;
+    let result = execute_exchange(
+        &helper,
+        options,
+        &source_info,
+        &receive_info,
+        limits,
+        deadline,
+        cancelled,
+    )?;
+    let outcome = evaluate_outcome(
+        options.expect,
+        &result.tx_summary,
+        result.tx_close_error.as_ref(),
+        &result.rx_report,
+        result.rx_close_error.as_ref(),
+        cancelled,
+        deadline,
+    );
+    canary_output::write(
+        options,
+        &source_info,
+        &receive_info,
+        &result,
+        outcome,
+        format,
+        output,
+    )
+}
+
+fn discover_endpoints(
+    options: &CanaryAssessArgs,
+    deadline: Instant,
+    cancelled: &AtomicBool,
+) -> Result<
+    (
+        l2_active_linux::InterfaceInfo,
+        l2_active_linux::InterfaceInfo,
+    ),
+    Error,
+> {
+    let source_info =
+        l2_active_linux::discover_until(&options.source_interface, deadline, cancelled)
+            .map_err(Error::Discovery)?;
+    let receive_info =
+        l2_active_linux::discover_until(&options.receive_interface, deadline, cancelled)
+            .map_err(Error::Discovery)?;
+    if source_info.identity() == receive_info.identity() {
+        return Err(Error::Scope(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "source and receive selectors resolved to the same kernel interface",
+        )));
+    }
+    Ok((source_info, receive_info))
+}
+
+fn execute_exchange(
+    helper: &std::path::Path,
+    options: &CanaryAssessArgs,
+    source_info: &l2_active_linux::InterfaceInfo,
+    receive_info: &l2_active_linux::InterfaceInfo,
+    limits: l2_active::Limits,
+    deadline: Instant,
+    cancelled: &AtomicBool,
+) -> Result<CanaryAssessmentResult, Error> {
+    let source_mac = MacAddress::new(source_info.mac()).map_err(Error::Address)?;
+    let receive_mac = MacAddress::new(receive_info.mac()).map_err(Error::Address)?;
+    let destination_mac = if options.unicast {
+        receive_mac.bytes()
+    } else {
+        BROADCAST_MAC
+    };
+    let (canary, key) = fresh_canary()?;
+    let tx_plan = CanaryTx::new(source_mac, destination_mac, &canary, &key, limits)
+        .map_err(|error| Error::Encoding(io::Error::other(error)))?;
+    let monitor = CanaryMonitor::new(receive_mac, &canary, limits);
+
+    // Open the receive socket first so the kernel BPF filter is active before TX
+    let mut rx_link = l2_active_linux::HelperLink::open_canary_listen(
+        helper,
+        &options.receive_interface,
+        receive_info,
+        &monitor,
+        deadline,
+        cancelled,
+    )
+    .map_err(Error::Helper)?;
+    let mut tx_link = match l2_active_linux::HelperLink::open_canary_tx(
+        helper,
+        &options.source_interface,
+        source_info,
+        &tx_plan,
+        deadline,
+        cancelled,
+    ) {
+        Ok(link) => link,
+        Err(error) => {
+            let _ = rx_link.close();
+            return Err(Error::Helper(error));
+        }
+    };
+    let tx_summary = match tx_plan.send_until(&mut tx_link, cancelled, deadline) {
+        Ok(summary) => summary,
+        Err(error) => {
+            let _ = tx_link.close();
+            let _ = rx_link.close();
+            return Err(Error::Run(error));
+        }
+    };
+    let tx_close_error = tx_link.close().err();
+    let rx_report = match monitor.collect_until(&mut rx_link, &key, cancelled, deadline) {
+        Ok(report) => report,
+        Err(preparation) => {
+            return match rx_link.close() {
+                Ok(()) => Err(Error::Run(preparation)),
+                Err(close) => Err(Error::Cleanup { preparation, close }),
+            };
+        }
+    };
+    let rx_close_error = rx_link.close().err();
+    Ok(CanaryAssessmentResult {
+        source_mac,
+        receive_mac,
+        destination_mac,
+        run_id: canary.run_id(),
+        tx_summary,
+        tx_close_error,
+        rx_report,
+        rx_close_error,
+    })
+}
+
+fn evaluate_outcome(
+    expect: CanaryExpectation,
+    tx_summary: &RunSummary,
+    tx_close_error: Option<&io::Error>,
+    rx_report: &CanaryReport,
+    rx_close_error: Option<&io::Error>,
+    cancelled: &AtomicBool,
+    _deadline: Instant,
+) -> ActiveOutcome {
+    if cancelled.load(Ordering::Acquire)
+        || tx_summary.stop_reason() == StopReason::Cancelled
+        || rx_report.summary().stop_reason() == StopReason::Cancelled
+    {
+        return ActiveOutcome::Cancelled;
+    }
+    if tx_summary.sent_bytes() == 0
+        || summary_has_error(tx_summary)
+        || tx_close_error.is_some()
+        || rx_close_error.is_some()
+        || summary_has_error(rx_report.summary())
+    {
+        return ActiveOutcome::Incomplete;
+    }
+    let arrived = rx_report.arrived();
+    match (expect, arrived) {
+        (CanaryExpectation::Isolated, true) | (CanaryExpectation::Reachable, false) => {
+            ActiveOutcome::Findings
+        }
+        (CanaryExpectation::Isolated, false) | (CanaryExpectation::Reachable, true) => {
+            ActiveOutcome::Completed
+        }
+    }
+}
+
+fn fresh_canary() -> Result<(Canary, SessionKey), Error> {
+    let run_id = RunId::from_recorded(nonzero_16()?)
+        .map_err(|error| Error::Entropy(io::Error::other(error)))?;
+    let source_agent =
+        AgentId::new(nonzero_16()?).map_err(|error| Error::Entropy(io::Error::other(error)))?;
+    let mut dest_bytes = nonzero_16()?;
+    if dest_bytes == *source_agent.as_bytes() {
+        dest_bytes[0] ^= 0xff;
+    }
+    let dest_agent =
+        AgentId::new(dest_bytes).map_err(|error| Error::Entropy(io::Error::other(error)))?;
+    let identity = CanaryIdentity::new(run_id, source_agent, dest_agent)
+        .map_err(|error| Error::Entropy(io::Error::other(error)))?;
+    let mut nonce = [0_u8; NONCE_LEN];
+    fill_entropy(&mut nonce)?;
+    let canary =
+        Canary::new(identity, 1, nonce).map_err(|error| Error::Entropy(io::Error::other(error)))?;
+    let mut key_bytes = [0_u8; l2_canary::MIN_KEY_LEN];
+    fill_entropy(&mut key_bytes)?;
+    let agent_key = AgentKey::new(source_agent, &key_bytes)
+        .map_err(|error| Error::Entropy(io::Error::other(error)))?;
+    let key = SessionKey::derive(&agent_key, &identity)
+        .map_err(|error| Error::Entropy(io::Error::other(error)))?;
+    Ok((canary, key))
+}
+
+const fn summary_has_error(summary: &RunSummary) -> bool {
+    summary.transport_error().is_some()
+        || summary.loss_error().is_some()
+        || summary.accounting_error().is_some()
+        || summary.backlog_error().is_some()
+}
+
+fn nonzero_16() -> Result<[u8; l2_canary::ID_LEN], Error> {
+    for _ in 0..8 {
+        let mut bytes = [0_u8; l2_canary::ID_LEN];
+        fill_entropy(&mut bytes)?;
+        if bytes.iter().any(|&byte| byte != 0) {
+            return Ok(bytes);
+        }
+    }
+    Err(Error::Entropy(io::Error::other(
+        "random source returned only zero canary identities",
+    )))
+}
+
+fn fill_entropy(buf: &mut [u8]) -> Result<(), Error> {
+    getrandom::fill(buf).map_err(|error| Error::Entropy(io::Error::other(error.to_string())))
+}

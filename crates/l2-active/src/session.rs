@@ -105,6 +105,63 @@ pub fn run_listen_until(
     run_until(link, None, limits, cancelled, deadline, accept)
 }
 
+/// Transmit one preauthorized frame and finish without waiting for replies
+pub fn send_only_until(
+    link: &mut impl ActiveLink,
+    frame: &[u8],
+    limits: Limits,
+    cancelled: &AtomicBool,
+    deadline: Instant,
+) -> Result<RunSummary, RunError> {
+    let latest = deadline_for(limits)?;
+    let deadline = deadline.min(latest);
+    let mut summary = RunSummary {
+        interface: link.interface(),
+        stop_reason: StopReason::Deadline,
+        send_attempted: false,
+        pre_send_usage: Some(PreSendUsage::new(0, 0)),
+        sent_bytes: 0,
+        received_packets: 0,
+        received_bytes: 0,
+        outbound_packets: 0,
+        truncated_packets: 0,
+        unscoped_packets: 0,
+        capture_loss: None,
+        capture_backlog: None,
+        transport_error: None,
+        loss_error: None,
+        accounting_error: None,
+        backlog_error: None,
+    };
+    if cancelled.load(Ordering::Acquire) {
+        summary.stop_reason = StopReason::Cancelled;
+    } else if Instant::now() >= deadline {
+        summary.stop_reason = StopReason::Deadline;
+    } else {
+        summary.send_attempted = true;
+        match link.send(frame, deadline, cancelled) {
+            Ok(()) => {
+                summary.sent_bytes = u64::try_from(frame.len()).unwrap_or(u64::MAX);
+                let _ = pre_send_accounted(link, limits, true, &mut summary);
+            }
+            Err(error)
+                if error.kind() == std::io::ErrorKind::Interrupted
+                    && cancelled.load(Ordering::Acquire) =>
+            {
+                summary.stop_reason = StopReason::Cancelled;
+            }
+            Err(error) if error.kind() == std::io::ErrorKind::TimedOut => {
+                summary.stop_reason = StopReason::Deadline;
+            }
+            Err(error) => {
+                summary.stop_reason = StopReason::TransportError;
+                summary.transport_error = Some(TransportFailure::Send(error));
+            }
+        }
+    }
+    Ok(summary)
+}
+
 fn run_until(
     link: &mut impl ActiveLink,
     frame: Option<&[u8]>,

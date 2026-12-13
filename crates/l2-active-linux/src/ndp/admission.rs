@@ -1,9 +1,88 @@
 use std::{io, net::Ipv6Addr};
 
-use l2_active::{Limits, NdpPlanError, NdpProbe};
+use l2_active::{Limits, NdpPlanError, NdpProbe, dhcpv6::Dhcpv6Probe, router::RouterProbe};
 use l2_onpath::MacAddress;
 
 use super::{Ipv6Assignment, NdpInterfaceInfo};
+
+/// Select one unambiguous link-local IPv6 source on an eligible Ethernet interface
+///
+/// # Errors
+/// Returns `Unsupported` for an unsuitable link or `InvalidInput` if no usable
+/// unambiguous link-local IPv6 assignment matches
+pub fn select_link_local(
+    info: &NdpInterfaceInfo,
+    requested: Option<Ipv6Addr>,
+) -> io::Result<(MacAddress, Ipv6Addr)> {
+    let interface = info.interface();
+    if !interface.is_ethernet()
+        || !interface.is_up()
+        || interface.flags() & 0x1000 == 0
+        || interface.mtu() < 1280
+    {
+        return Err(io::Error::new(
+            io::ErrorKind::Unsupported,
+            "IPv6 link-local probe requires an up multicast-capable Ethernet link with an IPv6-sized MTU",
+        ));
+    }
+    let mac = MacAddress::new(interface.mac())
+        .map_err(|error| io::Error::new(io::ErrorKind::InvalidInput, error))?;
+    let mut selected = None;
+    for assignment in info.assignments().iter().copied() {
+        let address = assignment.address();
+        if !address.is_unicast_link_local()
+            || requested.is_some_and(|wanted| wanted != address)
+            || !eligible(assignment)
+        {
+            continue;
+        }
+        if selected.is_some() {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "multiple link-local IPv6 assignments match; select one unambiguous source",
+            ));
+        }
+        selected = Some(address);
+    }
+    let source_ip = selected.ok_or_else(|| {
+        io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "no usable link-local IPv6 assignment is configured on the interface",
+        )
+    })?;
+    Ok((mac, source_ip))
+}
+
+/// Prepare one IPv6 Router Solicitation from a verified link-local assignment
+///
+/// # Errors
+/// Returns link eligibility, source-selection, or probe-planning errors
+pub fn prepare_router(
+    info: &NdpInterfaceInfo,
+    requested: Option<Ipv6Addr>,
+    expected: Option<Vec<MacAddress>>,
+    limits: Limits,
+) -> io::Result<RouterProbe> {
+    let (mac, source_ip) = select_link_local(info, requested)?;
+    RouterProbe::new(mac, source_ip, expected, limits)
+        .map_err(|error| io::Error::new(io::ErrorKind::InvalidInput, error))
+}
+
+/// Prepare one `DHCPv6` Solicit from a verified link-local assignment
+///
+/// # Errors
+/// Returns link eligibility, source-selection, or probe-planning errors
+pub fn prepare_dhcpv6(
+    info: &NdpInterfaceInfo,
+    requested: Option<Ipv6Addr>,
+    transaction: [u8; 3],
+    expected: Option<Vec<MacAddress>>,
+    limits: Limits,
+) -> io::Result<Dhcpv6Probe> {
+    let (mac, source_ip) = select_link_local(info, requested)?;
+    Dhcpv6Probe::new(mac, source_ip, transaction, expected, limits)
+        .map_err(|error| io::Error::new(io::ErrorKind::InvalidInput, error))
+}
 
 /// Select a kernel-assigned IPv6 source and prepare a solicitation candidate
 ///

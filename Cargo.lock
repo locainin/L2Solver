@@ -810,6 +810,7 @@ dependencies = [
 name = "l2-active"
 version = "0.1.0"
 dependencies = [
+ "l2-canary",
  "l2-capture",
  "l2-codecs",
  "l2-core",
@@ -827,6 +828,7 @@ dependencies = [
  "getrandom 0.3.4",
  "l2-active",
  "l2-active-linux",
+ "l2-canary",
  "l2-capture",
  "l2-io",
  "l2-onpath",
