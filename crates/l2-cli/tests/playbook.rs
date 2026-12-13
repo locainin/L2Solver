@@ -340,6 +340,9 @@ fn restores_missing_output_only_when_receipt_matches() -> Result<(), Box<dyn Err
 fn example_checks_without_publication() -> Result<(), Box<dyn Error>> {
     let files = CapturePaths::new()?;
     run(&files, include_str!("../playbooks/offline.toml"), true, 0)?;
+    run(&files, include_str!("../playbooks/wireless.toml"), true, 0)?;
+    assert!(!files.path("wireless-plan.json").exists());
+    assert!(!files.path("schedule.json").exists());
     assert!(!files.path("manifest.json").exists());
     assert!(!files.path("inventory.json.receipt.json").exists());
     Ok(())
@@ -537,3 +540,6 @@ output = "controls.html"
     }
     Ok(())
 }
+
+#[path = "playbook/resources.rs"]
+mod resources;

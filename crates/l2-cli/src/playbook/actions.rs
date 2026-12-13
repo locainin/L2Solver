@@ -57,7 +57,7 @@ impl Job<'_> {
         }
         let mut writer = BoundedWriter::named(
             BufWriter::new(File::create_new(path)?),
-            self.run.plan.limits.output_bytes,
+            self.output_limit(),
             "playbook report",
         );
         let result = self.write(&mut writer)?;

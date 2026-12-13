@@ -129,3 +129,30 @@ fn history_evicts_oldest_and_clears() -> Result {
     );
     Ok(())
 }
+
+#[test]
+fn comparison_preserves_unknown_quality_counts() -> Result {
+    let id = "a".repeat(64);
+    let text = session(&format!("compare {id} {id}\nquit\n"), &[])?;
+    let comparison: serde_json::Value = serde_json::from_str(&text)?;
+    assert_eq!(
+        comparison.get("dropped_delta"),
+        Some(&serde_json::Value::Null)
+    );
+    assert_eq!(comparison.get("bytes_delta"), Some(&"0".into()));
+    Ok(())
+}
+
+#[test]
+fn completion_handles_empty_argument_prefixes() -> Result {
+    let id = "a".repeat(64);
+    let text = session(
+        &format!("complete summary\ncomplete compare {id} a\ncomplete history\nquit\n"),
+        &[],
+    )?;
+    assert_eq!(
+        text.lines().collect::<Vec<_>>(),
+        [id.as_str(), id.as_str(), "on", "off", "clear"]
+    );
+    Ok(())
+}

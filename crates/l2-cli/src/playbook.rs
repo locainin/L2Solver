@@ -29,6 +29,7 @@ struct Context<'a> {
     check: bool,
 }
 
+#[derive(Clone, Copy)]
 struct Job<'a> {
     run: &'a Context<'a>,
     step: &'a Step,
@@ -179,9 +180,11 @@ impl<'a> Progress<'a> {
     fn execute(
         &mut self,
         batches: Vec<Vec<&'a Step>>,
-        run: &Context,
+        run: &'a Context<'a>,
         output: &mut impl Write,
     ) -> Result<()> {
+        let mut input_left = run.plan.limits.max_total_input_bytes;
+        let mut output_left = run.plan.limits.max_total_output_bytes;
         for batch in batches {
             // Join in plan order so scheduling never changes diagnostics or the manifest
             thread::scope(|scope| -> Result<()> {
@@ -189,18 +192,26 @@ impl<'a> Progress<'a> {
                 for step in batch {
                     let job = Job { run, step };
                     let worker = if self.ready(step) {
+                        let admission = job
+                            .charge_inputs(&mut input_left)
+                            .map_err(|e| e.to_string());
                         Some(thread::Builder::new().spawn_scoped(scope, move || {
+                            admission?;
                             job.execute().map_err(|e| e.to_string())
                         })?)
                     } else {
                         None
                     };
-                    workers.push((step, worker));
+                    workers.push((job, worker));
                 }
-                for (step, worker) in workers {
-                    let result =
-                        worker.map(|w| w.join().unwrap_or_else(|_| Err("worker panicked".into())));
-                    let entry = self.record(step, run.plan, result, run.check, output)?;
+                for (job, worker) in workers {
+                    let result = worker.map(|w| {
+                        let (receipt, reused) =
+                            w.join().unwrap_or_else(|_| Err("worker panicked".into()))?;
+                        job.finish(receipt, reused, &mut output_left)
+                            .map_err(|e| e.to_string())
+                    });
+                    let entry = self.record(job.step, run.plan, result, run.check, output)?;
                     self.steps.push(entry);
                 }
                 Ok(())
@@ -208,6 +219,14 @@ impl<'a> Progress<'a> {
         }
         Ok(())
     }
+}
+
+#[derive(Serialize)]
+struct Schedule<'a> {
+    #[serde(flatten)]
+    plan: &'a Plan,
+    plan_sha256: &'a str,
+    batches: &'a [Vec<&'a Step>],
 }
 
 /// Validate the whole graph before executing a single bounded batch
@@ -225,6 +244,17 @@ pub fn run(path: &Path, check: bool, output: &mut impl Write) -> Result<RunOutco
                 writeln!(output, "batch {} {} -> {}", index + 1, step.id, step.output)?;
             }
         }
+    } else if let Some(name) = &plan.schedule {
+        let schedule = Schedule {
+            plan: &plan,
+            plan_sha256: &digest,
+            batches: &batches,
+        };
+        files::publish_bytes(
+            &base.join(name),
+            &serde_json::to_vec_pretty(&schedule)?,
+            plan.resume,
+        )?;
     }
     let stage = tempfile::tempdir()?;
 

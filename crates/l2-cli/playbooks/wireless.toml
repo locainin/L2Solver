@@ -1,0 +1,25 @@
+#:schema ./playbook.schema.json
+# Place beside wifi-drift-radiotap.pcap and run l2solver playbook wireless.toml --check
+version = 1
+name = "Wireless reporting"
+plan_output = "wireless-plan.json"
+
+[limits]
+max_parallel = 2
+# Both steps read the same capture, so reserve its size twice
+max_total_input_bytes = 134217728
+max_total_output_bytes = 9437184
+
+[[steps]]
+id = "report"
+kind = "wifi"
+capture = "wifi-drift-radiotap.pcap"
+output = "wireless.html"
+limits = { max_input_bytes = 67108864, max_output_bytes = 8388608 }
+
+[[steps]]
+id = "timeline"
+kind = "air-history"
+capture = "wifi-drift-radiotap.pcap"
+output = "wireless.txt"
+limits = { max_input_bytes = 67108864, max_output_bytes = 1048576 }

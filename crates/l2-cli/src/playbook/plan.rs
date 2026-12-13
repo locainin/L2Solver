@@ -2,7 +2,7 @@
 
 use super::{Result, files};
 use crate::{arguments::valid_source_label, input, output::MAX_SURVEY_JSON_BYTES, safe_filename};
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 use std::{
     collections::{BTreeMap, BTreeSet},
     io::Read,
@@ -10,12 +10,14 @@ use std::{
     path::Path,
 };
 
-#[derive(Deserialize)]
+#[derive(Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(super) struct Plan {
     version: u8,
     pub name: Option<String>,
     pub description: Option<String>,
+    #[serde(rename = "plan_output")]
+    pub schedule: Option<String>,
     pub summary: Option<String>,
     pub manifest: Option<String>,
     #[serde(default)]
@@ -26,10 +28,11 @@ pub(super) struct Plan {
     pub on_failure: Failure,
     #[serde(default)]
     pub limits: Limits,
+    #[serde(skip_serializing)]
     pub steps: Vec<Step>,
 }
 
-#[derive(Deserialize, Default, Clone, Copy, PartialEq, Eq)]
+#[derive(Serialize, Deserialize, Default, Clone, Copy, PartialEq, Eq)]
 #[serde(rename_all = "lowercase")]
 pub(super) enum Failure {
     #[default]
@@ -37,11 +40,13 @@ pub(super) enum Failure {
     Continue,
 }
 
-#[derive(Deserialize)]
+#[derive(Serialize, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub(super) struct Limits {
     #[serde(rename = "max_parallel")]
     pub parallel: usize,
+    pub max_total_input_bytes: u64,
+    pub max_total_output_bytes: u64,
     #[serde(rename = "max_input_bytes")]
     pub input_bytes: u64,
     #[serde(rename = "max_output_bytes")]
@@ -52,10 +57,20 @@ impl Default for Limits {
     fn default() -> Self {
         Self {
             parallel: 1,
+            // At most 16 steps with 16 sensor inputs each
+            max_total_input_bytes: 256 << 40,
+            max_total_output_bytes: 16 * MAX_SURVEY_JSON_BYTES as u64,
             input_bytes: 1 << 40,
             output_bytes: MAX_SURVEY_JSON_BYTES,
         }
     }
+}
+
+#[derive(Default, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(super) struct StepLimits {
+    pub max_input_bytes: Option<u64>,
+    pub max_output_bytes: Option<usize>,
 }
 
 // Only omitted IDs receive an ordinal, explicit IDs must be usable by dependencies
@@ -69,12 +84,14 @@ fn step_id<'de, D: serde::Deserializer<'de>>(
     Ok(id)
 }
 
-#[derive(Deserialize)]
+#[derive(Serialize, Deserialize)]
 pub(super) struct Step {
     #[serde(default, deserialize_with = "step_id")]
     pub id: String,
     pub description: Option<String>,
     pub output: String,
+    #[serde(default)]
+    pub limits: StepLimits,
     pub on_failure: Option<Failure>,
     #[serde(default)]
     pub depends_on: Vec<String>,
@@ -82,7 +99,7 @@ pub(super) struct Step {
     pub action: Action,
 }
 
-#[derive(Deserialize, Default, Clone, Copy)]
+#[derive(Serialize, Deserialize, Default, Clone, Copy)]
 #[serde(rename_all = "lowercase")]
 pub(super) enum Profile {
     #[default]
@@ -95,7 +112,7 @@ fn default_window() -> NonZeroU64 {
     NonZeroU64::new(1000).unwrap_or(NonZeroU64::MIN)
 }
 
-#[derive(Deserialize)]
+#[derive(Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "kebab-case", deny_unknown_fields)]
 pub(super) enum Action {
     Wired {
@@ -259,13 +276,29 @@ impl Plan {
         if plan.version != 1 || !(1..=16).contains(&plan.steps.len()) {
             return Err("expected playbook version 1 with 1 to 16 steps".into());
         }
-        if !(1..=4).contains(&plan.limits.parallel)
-            || !(1..=1 << 40).contains(&plan.limits.input_bytes)
+        let ceiling = Limits::default();
+        if !(1..=ceiling.max_total_input_bytes).contains(&plan.limits.max_total_input_bytes)
+            || !(1..=ceiling.max_total_output_bytes).contains(&plan.limits.max_total_output_bytes)
+            || !(1..=4).contains(&plan.limits.parallel)
+            || !(1..=ceiling.input_bytes).contains(&plan.limits.input_bytes)
             || !(1..=MAX_SURVEY_JSON_BYTES).contains(&plan.limits.output_bytes)
         {
             return Err("playbook resource limit out of range".into());
         }
         for (index, step) in plan.steps.iter_mut().enumerate() {
+            step.on_failure.get_or_insert(plan.on_failure);
+            let output = step
+                .limits
+                .max_output_bytes
+                .get_or_insert(plan.limits.output_bytes);
+            if !(1..=plan.limits.output_bytes).contains(output)
+                || step
+                    .limits
+                    .max_input_bytes
+                    .is_some_and(|n| !(1..=plan.limits.input_bytes).contains(&n))
+            {
+                return Err(format!("step {} resource limit out of range", index + 1).into());
+            }
             if step.id.is_empty() {
                 step.id = format!("step-{}", index + 1);
             }
@@ -282,7 +315,11 @@ impl Plan {
             }
             files::destination(&base.join(name), self.resume)
         };
-        for (name, ext) in [(&self.manifest, "json"), (&self.summary, "html")] {
+        for (name, ext) in [
+            (&self.schedule, "json"),
+            (&self.manifest, "json"),
+            (&self.summary, "html"),
+        ] {
             if let Some(name) = name {
                 extension(name, &[ext])?;
                 reserve(name)?;
@@ -306,7 +343,9 @@ impl Plan {
         names: &BTreeSet<String>,
         producers: &BTreeMap<&String, &String>,
     ) -> Result<()> {
+        let mut remaining = self.limits.max_total_input_bytes;
         for step in &self.steps {
+            let mut bytes = 0;
             for name in step.action.inputs() {
                 validate_name(name)?;
                 // Generated inputs require an explicit edge, even if an old file exists
@@ -317,9 +356,10 @@ impl Plan {
                 } else if names.contains(name) {
                     return Err("reserved playbook input".into());
                 } else {
-                    files::check_size(&base.join(name), self.limits.input_bytes)?;
+                    bytes += files::check_size(&base.join(name), self.limits.input_bytes)?;
                 }
             }
+            step.charge_inputs(bytes, &mut remaining)?;
         }
         Ok(())
     }
@@ -359,6 +399,16 @@ impl Plan {
 }
 
 impl Step {
+    pub fn charge_inputs(&self, bytes: u64, remaining: &mut u64) -> Result<()> {
+        if self.limits.max_input_bytes.is_some_and(|max| bytes > max) {
+            return Err(format!("step {} exceeds max_input_bytes", self.id).into());
+        }
+        *remaining = remaining
+            .checked_sub(bytes)
+            .ok_or("playbook exceeds max_total_input_bytes")?;
+        Ok(())
+    }
+
     pub fn receipt(&self) -> String {
         format!("{}.receipt.json", self.output)
     }

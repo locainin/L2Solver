@@ -19,6 +19,9 @@ pub enum EvidenceCommand {
         /// Omit payloads and paths. Digests and byte counts remain visible
         #[arg(long)]
         metadata_only: bool,
+        /// Publish read-only files and directory on Linux. The owner can restore writes
+        #[arg(long)]
+        immutable: bool,
         /// Declare a dependency, e.g. report:1=capture:1 or aggregate:1=report:1
         #[arg(long = "link", value_name = "RESULT=SOURCE")]
         links: Vec<String>,
@@ -31,6 +34,9 @@ pub enum EvidenceCommand {
         directory: PathBuf,
         #[command(flatten)]
         inputs: Inputs,
+        /// Export verified provenance to a new HTML file outside the bundle
+        #[arg(long)]
+        html: Option<PathBuf>,
         /// Detached OpenSSL signature outside the bundle
         #[arg(long, requires = "public_key")]
         signature: Option<PathBuf>,
@@ -62,7 +68,7 @@ pub struct Inputs {
     /// Saved capture (repeatable)
     #[arg(long = "capture")]
     pub captures: Vec<PathBuf>,
-    /// Saved policy (repeatable)
+    /// Saved policy (repeatable). Bind with --link report:1=policy:1
     #[arg(long = "policy")]
     pub policies: Vec<PathBuf>,
     /// Saved aggregate (repeatable)

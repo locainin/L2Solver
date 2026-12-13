@@ -32,6 +32,15 @@ fn client(dir: &Path) -> Command {
 }
 
 fn start(dir: &Path, clients: &str, duration: &str) -> Result<std::process::Child> {
+    configured(dir, clients, duration, &[])
+}
+
+fn configured(
+    dir: &Path,
+    clients: &str,
+    duration: &str,
+    flags: &[&str],
+) -> Result<std::process::Child> {
     fs::set_permissions(dir, fs::Permissions::from_mode(0o700))?;
     fs::write(dir.join("one"), SAMPLE)?;
     fs::write(dir.join("two"), [SAMPLE, b" "].concat())?;
@@ -47,6 +56,7 @@ fn start(dir: &Path, clients: &str, duration: &str) -> Result<std::process::Chil
             "--duration",
             duration,
         ])
+        .args(flags)
         .stderr(Stdio::piped())
         .spawn()?;
     let start = Instant::now();
@@ -193,6 +203,9 @@ fn publication_rejects_duplicates_and_invalid_limits() -> Result {
         ["--report", "one"],
         ["--duration", "0"],
         ["--max-clients", "129"],
+        ["--max-requests-per-pid", "0"],
+        ["--timeout-ms", "2001"],
+        ["--expires-unix", "1"],
     ] {
         let output = client(dir)
             .args(["serve", "--report", "one"])
@@ -279,5 +292,125 @@ fn client_limits_untrusted_responses() -> Result {
         );
     }
     server.join().map_err(|_| "server failed")??;
+    Ok(())
+}
+
+#[test]
+fn access_controls_discovery_and_direct_download() -> Result {
+    let temp = tempfile::tempdir()?;
+    let dir = temp.path();
+    let id = format!("{:x}", Sha256::digest(SAMPLE));
+    for access in ["health", "metadata"] {
+        let service = configured(dir, "4", "5", &["--access", access])?;
+        assert!(client(dir).arg("health").output()?.status.success());
+        let caps = client(dir).arg("capabilities").output()?;
+        assert!(caps.status.success(), "{caps:?}");
+        let value: serde_json::Value = serde_json::from_slice(&caps.stdout)?;
+        let operations = value
+            .get("operations")
+            .and_then(serde_json::Value::as_array)
+            .ok_or("operations")?;
+        assert_eq!(operations.contains(&"list".into()), access == "metadata");
+        assert!(!operations.contains(&"download".into()));
+        assert_eq!(
+            client(dir).arg("list").output()?.status.success(),
+            access == "metadata"
+        );
+        assert!(
+            !client(dir)
+                .args(["download", &id, "copy"])
+                .output()?
+                .status
+                .success()
+        );
+        assert!(!dir.join("copy").exists());
+        let log = String::from_utf8(service.wait_with_output()?.stderr)?;
+        assert!(!log.contains(&id));
+        let records = log
+            .lines()
+            .map(serde_json::from_str::<serde_json::Value>)
+            .collect::<std::result::Result<Vec<_>, _>>()?;
+        assert_eq!(records.len(), 4);
+        assert!(records.iter().any(|r| r["operation"] == "download"
+            && r["result"] == "denied"
+            && r["pid"].is_number()));
+    }
+    Ok(())
+}
+
+#[test]
+fn stalled_request_spends_peer_budget() -> Result {
+    let temp = tempfile::tempdir()?;
+    let dir = temp.path();
+    let service = configured(
+        dir,
+        "3",
+        "6",
+        &["--max-requests-per-pid", "1", "--timeout-ms", "100"],
+    )?;
+    let start = Instant::now();
+    let mut bytes = Vec::new();
+    UnixStream::connect(dir.join("service"))?.read_to_end(&mut bytes)?;
+    assert!(start.elapsed() < Duration::from_secs(1));
+    // Exhausted peers are closed before they can occupy another read deadline
+    UnixStream::connect(dir.join("service"))?.read_to_end(&mut bytes)?;
+    assert_eq!(bytes, b"");
+    assert!(client(dir).arg("health").output()?.status.success());
+    let log = String::from_utf8(service.wait_with_output()?.stderr)?;
+    assert!(log.contains("timeout") && log.contains("limited"), "{log}");
+    Ok(())
+}
+
+#[test]
+fn shell_json_frames_commands_and_errors() -> Result {
+    let temp = tempfile::tempdir()?;
+    let dir = temp.path();
+    let service = start(dir, "2", "5")?;
+    let mut shell = client(dir)
+        .args(["shell", "--json"])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .spawn()?;
+    writeln!(
+        shell.stdin.take().ok_or("stdin")?,
+        "complete su\nlist\ntouch private\nhealth\nhistory\nquit"
+    )?;
+    let response = shell.wait_with_output()?;
+    assert!(response.status.success());
+    let text = String::from_utf8(response.stdout)?;
+    let rows = text
+        .lines()
+        .map(serde_json::from_str::<serde_json::Value>)
+        .collect::<std::result::Result<Vec<_>, _>>()?;
+    let [complete, list, error, health, _, quit] = rows.as_slice() else {
+        return Err(text.into());
+    };
+    assert_eq!(complete["data"], serde_json::json!(["summary"]));
+    assert!(
+        list.pointer("/data/reports")
+            .is_some_and(serde_json::Value::is_array)
+    );
+    assert_eq!(error["ok"], false);
+    assert_eq!(health.pointer("/data/status"), Some(&"ok".into()));
+    assert_eq!(quit["command"], "quit");
+    assert!(!text.contains("private") && !dir.join("private").exists());
+    assert!(service.wait_with_output()?.status.success());
+    Ok(())
+}
+
+#[test]
+fn absolute_expiry_caps_manifest_and_stalled_connection() -> Result {
+    use std::time::{SystemTime, UNIX_EPOCH};
+    let temp = tempfile::tempdir()?;
+    let dir = temp.path();
+    let expiry = SystemTime::now().duration_since(UNIX_EPOCH)?.as_secs() + 2;
+    let service = configured(dir, "3", "8", &["--expires-unix", &expiry.to_string()])?;
+    let list = client(dir).arg("list").output()?;
+    let manifest: serde_json::Value = serde_json::from_slice(&list.stdout)?;
+    assert_eq!(manifest.get("expires_unix"), Some(&expiry.into()));
+    let stalled = UnixStream::connect(dir.join("service"))?;
+    assert!(service.wait_with_output()?.status.success());
+    assert!(SystemTime::now().duration_since(UNIX_EPOCH)?.as_secs() <= expiry + 1);
+    drop(stalled);
     Ok(())
 }

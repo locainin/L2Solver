@@ -1,5 +1,6 @@
 //! Offline totals count observations per sensor, including overlapping captures
 
+mod history;
 mod render;
 mod windows;
 use crate::{
@@ -18,7 +19,9 @@ struct Aggregate<'a> {
     analysis_complete: bool,
     count_semantics: &'static str,
     totals: Counts,
-    sensors: Vec<Sensor<'a>>,
+    sensors: &'a [Sensor<'a>],
+    #[serde(flatten)]
+    history: Option<history::History<'a>>,
     pairs: Vec<windows::Pair<'a>>,
 }
 
@@ -26,6 +29,8 @@ struct Aggregate<'a> {
 pub struct Sensor<'a> {
     label: &'a str,
     sha256: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    digest_verified: Option<bool>,
     #[serde(skip_serializing_if = "Option::is_none")]
     protocol_frames: Option<BTreeMap<Protocol, u64>>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -308,6 +313,7 @@ impl Report {
             label,
             sha256,
             declared_window: None,
+            digest_verified: None,
             protocol_frames: self.interfaces.map(distributions).transpose()?,
             kind,
             analysis_complete: self.analysis_complete,
@@ -344,7 +350,10 @@ pub fn execute(
     output: &mut impl Write,
 ) -> Result<bool, Box<dyn Error>> {
     let sources = sources(&options.sensors)?;
-    let mut windows = windows::read(options.windows.as_deref())?;
+    let windows::Metadata {
+        mut windows,
+        account_duplicates,
+    } = windows::read(options.windows.as_deref())?;
     if options.windows.is_some()
         && (windows.len() != sources.len()
             || sources
@@ -354,14 +363,8 @@ pub fn execute(
         return Err("time windows must match sensor labels".into());
     }
     let mut files = BTreeSet::new();
-    let mut aggregate = Aggregate {
-        schema_version: 1,
-        analysis_complete: true,
-        count_semantics: "sum_of_sensor_observations",
-        totals: Counts::default(),
-        sensors: Vec::new(),
-        pairs: Vec::new(),
-    };
+    let mut sensors = Vec::new();
+    let mut totals = Counts::default();
     for (label, path) in sources {
         let file =
             input::regular(path).map_err(|_| format!("cannot open sensor report for {label}"))?;
@@ -380,11 +383,23 @@ pub fn execute(
         let mut sensor = read(file, label)
             .map_err(|_| format!("invalid or oversized sensor report for {label}"))?;
         sensor.declared_window = windows.remove(label);
-        aggregate.totals.add(&sensor.counts)?;
-        aggregate.analysis_complete &= sensor.analysis_complete;
-        aggregate.sensors.push(sensor);
+        if let Some(window) = &sensor.declared_window {
+            sensor.digest_verified = window.verify(&sensor.sha256)?;
+        }
+        totals.add(&sensor.counts)?;
+        sensors.push(sensor);
     }
-    aggregate.pairs = windows::pairs(&aggregate.sensors);
+    let aggregate = Aggregate {
+        schema_version: 1,
+        analysis_complete: sensors.iter().all(|sensor| sensor.analysis_complete),
+        count_semantics: "sum_of_sensor_observations",
+        totals,
+        sensors: &sensors,
+        pairs: windows::pairs(&sensors),
+        history: account_duplicates
+            .map(|account| history::summarize(&sensors, account))
+            .transpose()?,
+    };
     match options.format {
         AggregateFormat::Json => {
             output::write_json(&aggregate, output, output::MAX_SURVEY_JSON_BYTES)?;

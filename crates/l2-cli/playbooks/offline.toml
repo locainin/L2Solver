@@ -3,6 +3,8 @@
 version = 1
 name = "Lab inventory"
 description = "Collect evidence and validate the wired report"
+# Normal runs publish the resolved JSON batches before the first step
+plan_output = "schedule.json"
 manifest = "manifest.json"
 summary = "summary.html"
 # Keep each output and its .receipt.json together for verified reuse
@@ -14,6 +16,10 @@ on_failure = "stop"
 max_input_bytes = 268435456
 max_output_bytes = 8388608
 max_parallel = 2
+# Count each input reference including generated reports, even on resume
+max_total_input_bytes = 1073741824
+# Count step reports including reused ones, excluding receipts and run metadata
+max_total_output_bytes = 16777216
 
 [[steps]]
 id = "inventory"
@@ -30,6 +36,10 @@ capture = "lldp.pcap"
 packet = 1
 fields = ["capture.link_type", "capture.captured_length"]
 output = "first.json"
+# Optional tighter caps for all inputs combined and the single report
+[steps.limits]
+max_input_bytes = 134217728
+max_output_bytes = 1048576
 
 [[steps]]
 id = "validate"
