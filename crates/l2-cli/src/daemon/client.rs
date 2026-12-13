@@ -157,23 +157,22 @@ impl Manifest {
 pub fn reports(options: &ReportsArgs, output: &mut impl Write) -> Result {
     let socket = || options.socket.as_deref().ok_or("provide --socket PATH");
     match &options.command {
-        Action::Serve {
-            report,
-            max_clients,
-            duration,
-        } => registry::publish(socket()?, report, *max_clients, *duration),
+        Action::Serve(publication) => registry::publish(socket()?, publication),
         Action::Verify { id, path } => verify(id, &snapshot(path)?.0),
         Action::Receive { id, path } => receive(id, path),
         Action::Download { id, path } => download(socket()?, id, path),
         Action::Shell => shell::browse(socket()?, &manifest(socket()?)?, output),
         Action::Health | Action::Capabilities => {
-            let (command, expected) = if matches!(options.command, Action::Health) {
-                ("HEALTH", registry::HEALTH.to_vec())
-            } else {
-                ("CAPABILITIES", registry::capabilities())
-            };
+            let health = matches!(options.command, Action::Health);
+            let command = if health { "HEALTH" } else { "CAPABILITIES" };
             let reply = request(socket()?, command, 4096)?;
-            if reply != expected {
+            let valid = if health {
+                reply == registry::HEALTH
+            } else {
+                serde_json::from_slice(&reply)
+                    .is_ok_and(|mut value| registry::valid_capabilities(&mut value))
+            };
+            if !valid {
                 return Err("unexpected registry response".into());
             }
             output.write_all(&reply)?;
