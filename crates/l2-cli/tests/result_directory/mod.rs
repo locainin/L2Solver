@@ -1,13 +1,20 @@
-use l2_workbench::job::{Job, Phase, PhaseState, cache::SourceFingerprint, cache::SourceIdentity};
+use crate::result_directory::{ResultDirectory, ResultIdentity, ResultKind, ReusedResult};
+use l2_workbench::job::{
+    Job, JobError, MemoryBudget, MemoryError, Phase, PhaseState,
+    cache::{SourceFingerprint, SourceIdentity},
+};
 use serde_json::{Value, json};
-use std::{error::Error, fs, io, path::PathBuf};
+use std::{
+    error::Error,
+    fs,
+    io::{self, Read, Seek},
+    path::{Path, PathBuf},
+};
 use tempfile::TempDir;
-
-use crate::result_directory::{ResultDirectory, ResultIdentity, ResultKind};
 
 type TestResult<T = ()> = Result<T, Box<dyn Error>>;
 
-fn inspect(path: &std::path::Path, kind: ResultKind) -> TestResult<ResultDirectory> {
+fn inspect(path: &Path, kind: ResultKind) -> TestResult<ResultDirectory> {
     ResultDirectory::inspect(path, kind, &Job::new("inspect"))
 }
 
@@ -29,14 +36,12 @@ impl Fixture {
         let root = tempfile::tempdir()?;
         let input = root.path().join("capture.pcap");
         fs::write(&input, b"capture-input")?;
-        let source = SourceIdentity::sha256_file(&input)?;
         let identity = ResultIdentity {
             kind: ResultKind::Extract,
             algorithm_version: 1,
-            source,
+            source: SourceIdentity::sha256_file(&input)?,
             settings: json!({"flows": true, "limit": 7}),
         };
-
         Ok(Self {
             output: root.path().join("capture.export"),
             input,
@@ -45,141 +50,144 @@ impl Fixture {
         })
     }
 
+    fn published(status: &str, bytes: &[u8]) -> TestResult<Self> {
+        let fixture = Self::new()?;
+        fixture.publish(status, bytes)?;
+        Ok(fixture)
+    }
+
+    fn published_complete() -> TestResult<Self> {
+        Self::published("complete", b"artifact-content")
+    }
+
+    fn inspect(&self) -> TestResult<ResultDirectory> {
+        inspect(&self.output, ResultKind::Extract)
+    }
+
+    fn reuse(&self, strict: bool) -> TestResult<Option<ReusedResult>> {
+        self.inspect()?.reuse(
+            &self.identity,
+            Some(&self.input),
+            strict,
+            &Job::new("reuse"),
+        )
+    }
+
+    fn sha256_source(&self) -> TestResult<&str> {
+        match &self.identity.source {
+            SourceIdentity::Sha256(digest) => Ok(digest.as_str()),
+            SourceIdentity::Fast(_) => Err(io::Error::other("fixture needs SHA-256").into()),
+            _ => Err(io::Error::other("unsupported fixture identity").into()),
+        }
+    }
+
+    fn mutate_manifest(&self, edit: impl FnOnce(&mut Value) -> TestResult) -> TestResult {
+        let mut manifest = read_manifest(&self.output)?;
+        edit(&mut manifest)?;
+        write_manifest(&self.output, &manifest)
+    }
+
+    fn assert_unchanged(&self, manifest_before: &[u8], artifact: &[u8]) -> TestResult {
+        assert_eq!(
+            fs::read(self.output.join("manifest.json"))?,
+            manifest_before
+        );
+        assert_eq!(fs::read(self.output.join("artifact.bin"))?, artifact);
+        Ok(())
+    }
+
     fn publish(&self, export_status: &str, artifact_bytes: &[u8]) -> TestResult {
-        let destination = inspect(&self.output, ResultKind::Extract)?;
+        let destination = self.inspect()?;
         let job = Job::new("extract");
         destination.publish(&self.identity, &job, |staging| {
             self.write_output(staging, export_status, artifact_bytes)
         })?;
-        let snapshot = job.snapshot()?;
         assert_eq!(
-            snapshot.phase(Phase::Publication).map(|phase| phase.state),
+            job.snapshot()?.phase(Phase::Publication).map(|p| p.state),
             Some(PhaseState::Completed)
         );
-        let manifest: serde_json::Value =
-            serde_json::from_slice(&fs::read(self.output.join("manifest.json"))?)?;
+        let manifest = read_manifest(&self.output)?;
         assert_eq!(
             json_field(&manifest, "/l2solver_result/job/current_phase")?.as_str(),
             Some("publication")
         );
-        let publication_started = json_field(&manifest, "/l2solver_result/job/phases")?
-            .as_array()
-            .is_some_and(|phases| {
-                phases.iter().any(|phase| {
-                    phase.get("phase").and_then(Value::as_str) == Some("publication")
-                        && phase.get("state").and_then(Value::as_str) == Some("in_progress")
-                })
-            });
-        assert!(publication_started);
+        assert!(
+            json_field(&manifest, "/l2solver_result/job/phases")?
+                .as_array()
+                .is_some_and(|phases| phases.iter().any(|p| {
+                    p.get("phase").and_then(Value::as_str) == Some("publication")
+                        && p.get("state").and_then(Value::as_str) == Some("in_progress")
+                }))
+        );
         Ok(())
     }
 
     fn write_output(
         &self,
-        staging: &std::path::Path,
+        staging: &Path,
         export_status: &str,
         artifact_bytes: &[u8],
     ) -> TestResult {
         fs::write(staging.join("artifact.bin"), artifact_bytes)?;
         fs::write(staging.join("summary.txt"), b"summary")?;
         fs::write(staging.join("evidence.jsonl"), b"")?;
-        let source_sha256 = match &self.identity.source {
-            SourceIdentity::Sha256(digest) => digest,
-            SourceIdentity::Fast(_) => {
-                return Err(io::Error::other("fixture needs SHA-256").into());
-            }
-            _ => return Err(io::Error::other("unsupported fixture identity").into()),
-        };
         let manifest = json!({
             "schema_version": 1,
             "export_status": export_status,
-            "full_source_coverage": {
-                "source": {"source_id": format!("sha256:{source_sha256}")}
-            },
+            "full_source_coverage": {"source": {"source_id": format!("sha256:{}", self.sha256_source()?)}},
             "artifacts": [{"file": "artifact.bin", "byte_length": artifact_bytes.len(), "provenance": []}]
         });
-        fs::write(
-            staging.join("manifest.json"),
-            serde_json::to_vec(&manifest)?,
-        )?;
-        Ok(())
+        write_manifest(staging, &manifest)
     }
 
     fn publish_with_gzip_evidence(&self) -> TestResult {
-        let destination = inspect(&self.output, ResultKind::Extract)?;
-        destination.publish(&self.identity, &Job::new("extract"), |staging| {
-            self.write_gzip_output(staging, "artifact.bin", b"artifact-content", b"summary")
-        })?;
-        Ok(())
+        self.inspect()?
+            .publish(&self.identity, &Job::new("extract"), |staging| {
+                self.write_gzip_output(staging, "artifact.bin", b"artifact-content", b"summary")
+            })
+            .map(|((), _)| ())
     }
 
     fn write_gzip_output(
         &self,
-        staging: &std::path::Path,
+        staging: &Path,
         artifact_file: &str,
         artifact_bytes: &[u8],
         summary: &[u8],
     ) -> TestResult {
-        let sidecar_file = "evidence.jsonl.gz";
-        if artifact_file != sidecar_file {
+        let sidecar = "evidence.jsonl.gz";
+        if artifact_file != sidecar {
             fs::write(staging.join(artifact_file), artifact_bytes)?;
         }
         fs::write(staging.join("summary.txt"), summary)?;
-        fs::write(staging.join(sidecar_file), b"gzip-sidecar")?;
-        let source_sha256 = match &self.identity.source {
-            SourceIdentity::Sha256(digest) => digest,
-            SourceIdentity::Fast(_) => return Err(io::Error::other("fixture needs SHA-256").into()),
-            _ => return Err(io::Error::other("unsupported fixture identity").into()),
-        };
+        fs::write(staging.join(sidecar), b"gzip-sidecar")?;
         let manifest = json!({
             "schema_version": 1,
             "export_status": "complete",
-            "full_source_coverage": {
-                "source": {"source_id": format!("sha256:{source_sha256}")}
-            },
-            "evidence": {"file": sidecar_file},
-            "artifacts": [{
-                "file": artifact_file,
-                "byte_length": artifact_bytes.len(),
-                "provenance": []
-            }]
+            "full_source_coverage": {"source": {"source_id": format!("sha256:{}", self.sha256_source()?)}},
+            "evidence": {"file": sidecar},
+            "artifacts": [{"file": artifact_file, "byte_length": artifact_bytes.len(), "provenance": []}]
         });
-        fs::write(
-            staging.join("manifest.json"),
-            serde_json::to_vec(&manifest)?,
-        )?;
-        Ok(())
+        write_manifest(staging, &manifest)
     }
 }
 
 #[test]
-fn newly_published_complete_result_is_reused_with_declared_artifacts() -> TestResult {
+fn complete_and_partial_results_reuse_with_expected_status() -> TestResult {
     let fixture = Fixture::new()?;
-    let new_result = inspect(&fixture.output, ResultKind::Extract)?;
-    assert!(
-        new_result
-            .reuse(
-                &fixture.identity,
-                Some(&fixture.input),
-                false,
-                &Job::new("reuse")
-            )?
-            .is_none()
-    );
-
+    assert!(fixture.reuse(false)?.is_none());
     fixture.publish("complete", b"artifact-content")?;
-
-    let existing = inspect(&fixture.output, ResultKind::Extract)?;
-    let reused = existing
-        .reuse(
-            &fixture.identity,
-            Some(&fixture.input),
-            false,
-            &Job::new("reuse"),
-        )?
-        .ok_or("an owned result should be available")?;
+    let reused = fixture
+        .reuse(false)?
+        .ok_or("owned result should be available")?;
     assert!(reused.complete);
     assert_eq!(reused.artifact_count, 1);
+
+    let partial = Fixture::published("partial", b"partial-artifact")?;
+    let partial_reused = partial
+        .reuse(false)?
+        .ok_or("owned partial result should be reported")?;
+    assert!(!partial_reused.complete);
     Ok(())
 }
 
@@ -192,8 +200,7 @@ fn bounded_identity_deserialization_accepts_fast_source_fingerprints() -> TestRe
         source: SourceIdentity::Fast(SourceFingerprint::fast(&fixture.input)?),
         settings: json!({"profile": "balanced"}),
     };
-    let serialized = serde_json::to_vec(&identity)?;
-    let parsed: ResultIdentity = serde_json::from_slice(&serialized)?;
+    let parsed: ResultIdentity = serde_json::from_slice(&serde_json::to_vec(&identity)?)?;
     assert_eq!(parsed, identity);
 
     let mut value = serde_json::to_value(&identity)?;
@@ -203,69 +210,88 @@ fn bounded_identity_deserialization_accepts_fast_source_fingerprints() -> TestRe
 }
 
 #[test]
-fn partial_result_is_reused_as_partial_not_a_complete_negative() -> TestResult {
-    let fixture = Fixture::new()?;
-    fixture.publish("partial", b"partial-artifact")?;
-
-    let existing = inspect(&fixture.output, ResultKind::Extract)?;
-    let reused = existing
-        .reuse(
-            &fixture.identity,
-            Some(&fixture.input),
-            false,
-            &Job::new("reuse"),
-        )?
-        .ok_or("an owned partial result should be reported")?;
-    assert!(!reused.complete);
-    Ok(())
-}
-
-#[test]
-fn changed_policy_returns_actionable_conflict() -> TestResult {
-    let fixture = Fixture::new()?;
-    fixture.publish("complete", b"artifact-content")?;
+fn changed_policy_and_unowned_directory_return_actionable_errors() -> TestResult {
+    let fixture = Fixture::published_complete()?;
     let mut changed = fixture.identity.clone();
     changed.settings = json!({"flows": false, "limit": 7});
-
-    let existing = inspect(&fixture.output, ResultKind::Extract)?;
-    let Err(error) = existing.reuse(&changed, Some(&fixture.input), false, &Job::new("reuse"))
+    let Err(error) =
+        fixture
+            .inspect()?
+            .reuse(&changed, Some(&fixture.input), false, &Job::new("reuse"))
     else {
         return Err("different policy must not reuse an old result".into());
     };
-    let message = error.to_string();
-    assert!(message.contains("--refresh") || message.contains("-o"));
-    Ok(())
-}
+    let msg = error.to_string();
+    assert!(msg.contains("--refresh") || msg.contains("-o"), "{msg}");
 
-#[test]
-fn unrelated_existing_directory_is_rejected_during_inspection() -> TestResult {
-    let fixture = Fixture::new()?;
-    fs::create_dir(&fixture.output)?;
-    fs::write(fixture.output.join("user-data.txt"), b"keep")?;
-
-    let Err(error) = inspect(&fixture.output, ResultKind::Extract) else {
+    let unowned = Fixture::new()?;
+    fs::create_dir(&unowned.output)?;
+    fs::write(unowned.output.join("user-data.txt"), b"keep")?;
+    let Err(error) = unowned.inspect() else {
         return Err("unowned output must be rejected before input processing".into());
     };
-    let message = error.to_string();
-    assert!(message.contains("output directory"), "{message}");
-    assert!(message.contains("choose an unused -o"), "{message}");
-    assert!(!message.contains("--refresh"), "{message}");
-    assert_eq!(fs::read(fixture.output.join("user-data.txt"))?, b"keep");
+    let msg = error.to_string();
+    assert!(msg.contains("output directory"), "{msg}");
+    assert!(msg.contains("choose an unused -o"), "{msg}");
+    assert!(!msg.contains("--refresh"), "{msg}");
+    assert_eq!(fs::read(unowned.output.join("user-data.txt"))?, b"keep");
     Ok(())
 }
 
 #[test]
-fn mutated_artifact_is_not_reused() -> TestResult {
-    let fixture = Fixture::new()?;
-    fixture.publish("complete", b"original-artifact")?;
+fn mutated_artifact_and_strict_same_length_input_changes_are_rejected() -> TestResult {
+    let fixture = Fixture::published("complete", b"original-artifact")?;
     fs::write(fixture.output.join("artifact.bin"), b"modified-artifact")?;
+    assert!(fixture.reuse(false).is_err());
 
-    let existing = inspect(&fixture.output, ResultKind::Extract)?;
+    let strict_fixture = Fixture::published_complete()?;
+    fs::write(&strict_fixture.input, b"changed-input")?;
+    assert!(strict_fixture.reuse(true).is_err());
+    Ok(())
+}
+
+#[test]
+fn tampered_owned_outputs_and_replaced_destinations_are_rejected() -> TestResult {
+    let extra = Fixture::published_complete()?;
+    fs::write(extra.output.join("unexpected.txt"), b"not-owned")?;
+    assert!(extra.inspect().is_err());
+
+    let malformed = Fixture::published_complete()?;
+    fs::write(
+        malformed.output.join("manifest.json"),
+        b"{\"schema_version\":",
+    )?;
+    assert!(malformed.inspect().is_err());
+
+    let linked = Fixture::published_complete()?;
+    fs::hard_link(
+        linked.output.join("artifact.bin"),
+        linked.output.with_extension("linked"),
+    )?;
+    assert!(linked.inspect().is_err());
+
+    #[cfg(unix)]
+    {
+        let sym = Fixture::published_complete()?;
+        let outside = sym.output.with_extension("outside");
+        fs::write(&outside, b"outside")?;
+        fs::remove_file(sym.output.join("artifact.bin"))?;
+        std::os::unix::fs::symlink(&outside, sym.output.join("artifact.bin"))?;
+        assert!(sym.inspect().is_err());
+    }
+
+    let replaced = Fixture::published_complete()?;
+    let existing = replaced.inspect()?;
+    fs::rename(
+        &replaced.output,
+        replaced.output.with_extension("displaced"),
+    )?;
+    fs::create_dir(&replaced.output)?;
     assert!(
         existing
             .reuse(
-                &fixture.identity,
-                Some(&fixture.input),
+                &replaced.identity,
+                Some(&replaced.input),
                 false,
                 &Job::new("reuse")
             )
@@ -275,84 +301,62 @@ fn mutated_artifact_is_not_reused() -> TestResult {
 }
 
 #[test]
-fn extra_entry_invalidates_an_owned_result() -> TestResult {
-    let fixture = Fixture::new()?;
-    fixture.publish("complete", b"artifact-content")?;
-    fs::write(fixture.output.join("unexpected.txt"), b"not-owned")?;
+fn result_manifest_and_receipt_reject_over_limit_fields() -> TestResult {
+    use crate::result_directory::{bounded::MAX_SETTINGS_ITEMS, manifest};
 
-    assert!(inspect(&fixture.output, ResultKind::Extract).is_err());
-    Ok(())
-}
-
-#[test]
-fn strict_reuse_detects_same_length_changed_input() -> TestResult {
-    let fixture = Fixture::new()?;
-    fixture.publish("complete", b"artifact-content")?;
-    fs::write(&fixture.input, b"changed-input")?;
-
-    let existing = inspect(&fixture.output, ResultKind::Extract)?;
-    assert!(
-        existing
-            .reuse(
-                &fixture.identity,
-                Some(&fixture.input),
-                true,
-                &Job::new("reuse")
-            )
-            .is_err()
-    );
-    Ok(())
-}
-
-#[test]
-fn result_manifest_rejects_artifact_arrays_above_the_export_budget() -> TestResult {
-    let fixture = Fixture::new()?;
-    fixture.publish("complete", b"artifact-content")?;
-    let mut manifest = read_manifest(&fixture.output)?;
-    set_json_field(
-        &mut manifest,
-        "/artifacts",
-        json!(
-            (0..=crate::result_directory::manifest::MAX_RESULT_ARTIFACTS)
-                .map(|index| json!({
-                    "file": format!("artifact-{index}.bin"),
-                    "byte_length": 1,
-                    "provenance": []
-                }))
-                .collect::<Vec<_>>()
+    let stamp = json!({
+        "file": "artifact.bin", "byte_length": 16, "sha256": "a".repeat(64),
+        "device_id": null, "file_id": null, "modified_seconds": null,
+        "modified_nanoseconds": null, "changed_seconds": null, "changed_nanoseconds": null
+    });
+    let over_limit_cases: [(&str, Value); 6] = [
+        (
+            "/artifacts",
+            json!(
+                (0..=manifest::MAX_RESULT_ARTIFACTS)
+                    .map(|i| json!({"file": format!("artifact-{i}.bin"), "byte_length": 1, "provenance": []}))
+                    .collect::<Vec<_>>()
+            ),
         ),
-    )?;
-    write_manifest(&fixture.output, &manifest)?;
+        ("/artifacts/0/file", json!("a".repeat(256))),
+        (
+            "/l2solver_result/output_files",
+            json!(vec![stamp; manifest::MAX_RESULT_OUTPUT_STAMPS + 1]),
+        ),
+        (
+            "/l2solver_result/source_sha256s",
+            json!(vec!["a".repeat(64); manifest::MAX_RESULT_SOURCES + 1]),
+        ),
+        (
+            "/l2solver_result/identity/settings",
+            json!(vec![vec![false; MAX_SETTINGS_ITEMS]; 5]),
+        ),
+        (
+            "/l2solver_result/identity/settings",
+            json!(
+                (0..=MAX_SETTINGS_ITEMS)
+                    .map(|i| (format!("setting-{i}"), json!(true)))
+                    .collect::<serde_json::Map<_, _>>()
+            ),
+        ),
+    ];
+    for (pointer, value) in over_limit_cases {
+        let fixture = Fixture::published_complete()?;
+        fixture.mutate_manifest(|m| set_json_field(m, pointer, value))?;
+        assert_manifest_limit_error(&fixture.output, ResultKind::Extract)?;
+    }
 
-    assert_manifest_limit_error(&fixture.output, ResultKind::Extract)
-}
+    let large_str = Fixture::published_complete()?;
+    large_str.mutate_manifest(|m| {
+        insert_json_field(
+            m,
+            "/l2solver_result/identity/settings",
+            "large",
+            json!("s".repeat(64 * 1024 + 1)),
+        )
+    })?;
+    assert_manifest_limit_error(&large_str.output, ResultKind::Extract)?;
 
-#[test]
-fn result_manifest_rejects_oversized_artifact_names_during_deserialization() -> TestResult {
-    let fixture = Fixture::new()?;
-    fixture.publish("complete", b"artifact-content")?;
-    let mut manifest = read_manifest(&fixture.output)?;
-    *json_field_mut(&mut manifest, "/artifacts/0/file")? = json!("a".repeat(256));
-    write_manifest(&fixture.output, &manifest)?;
-
-    assert_manifest_limit_error(&fixture.output, ResultKind::Extract)
-}
-
-#[test]
-fn result_manifest_rejects_malformed_json() -> TestResult {
-    let fixture = Fixture::new()?;
-    fixture.publish("complete", b"artifact-content")?;
-    fs::write(
-        fixture.output.join("manifest.json"),
-        b"{\"schema_version\":",
-    )?;
-
-    assert!(inspect(&fixture.output, ResultKind::Extract).is_err());
-    Ok(())
-}
-
-#[test]
-fn result_manifest_rejects_refine_source_arrays_above_the_input_budget() -> TestResult {
     let root = tempfile::tempdir()?;
     let output = root.path().join("refined");
     publish_refine_result(&output)?;
@@ -360,515 +364,166 @@ fn result_manifest_rejects_refine_source_arrays_above_the_input_budget() -> Test
     set_json_field(
         &mut manifest,
         "/sources",
-        json!(
-            (0..=crate::result_directory::manifest::MAX_RESULT_SOURCES)
-                .map(|_| json!({"byte_length": 1, "sha256": "a".repeat(64)}))
-                .collect::<Vec<_>>()
-        ),
+        json!(vec![
+            json!({"byte_length": 1, "sha256": "a".repeat(64)});
+            manifest::MAX_RESULT_SOURCES + 1
+        ]),
     )?;
     write_manifest(&output, &manifest)?;
+    assert_manifest_limit_error(&output, ResultKind::Refine)?;
 
-    assert_manifest_limit_error(&output, ResultKind::Refine)
+    let phases = Fixture::published_complete()?;
+    phases.mutate_manifest(|m| {
+        let phase = json_field(m, "/l2solver_result/job/phases/0")?.clone();
+        set_json_field(m, "/l2solver_result/job/phases", json!(vec![phase; 65]))
+    })?;
+    assert_invalid_snapshot_error(&phases.output)
 }
 
 #[test]
-fn result_receipt_rejects_output_stamps_above_the_artifact_budget() -> TestResult {
-    let fixture = Fixture::new()?;
-    fixture.publish("complete", b"artifact-content")?;
-    let mut manifest = read_manifest(&fixture.output)?;
-    let stamp = json!({
-        "file": "artifact.bin",
-        "byte_length": 16,
-        "sha256": "a".repeat(64),
-        "device_id": null,
-        "file_id": null,
-        "modified_seconds": null,
-        "modified_nanoseconds": null,
-        "changed_seconds": null,
-        "changed_nanoseconds": null
-    });
-    set_json_field(
-        &mut manifest,
-        "/l2solver_result/output_files",
-        json!(vec![
-            stamp;
-            crate::result_directory::manifest::MAX_RESULT_OUTPUT_STAMPS
-                + 1
-        ]),
-    )?;
-    write_manifest(&fixture.output, &manifest)?;
+fn result_manifest_streaming_limits_and_identity() -> TestResult {
+    let fixture = Fixture::published_complete()?;
+    fixture.mutate_manifest(|m| {
+        insert_json_field(
+            m,
+            "",
+            "large_report_field",
+            json!("r".repeat(2 * 1024 * 1024)),
+        )
+    })?;
+    fixture.inspect()?;
 
-    assert_manifest_limit_error(&fixture.output, ResultKind::Extract)
-}
-
-#[test]
-fn result_receipt_rejects_source_digest_arrays_above_the_input_budget() -> TestResult {
-    let fixture = Fixture::new()?;
-    fixture.publish("complete", b"artifact-content")?;
-    let mut manifest = read_manifest(&fixture.output)?;
-    set_json_field(
-        &mut manifest,
-        "/l2solver_result/source_sha256s",
-        json!(vec![
-            "a".repeat(64);
-            crate::result_directory::manifest::MAX_RESULT_SOURCES
-                + 1
-        ]),
-    )?;
-    write_manifest(&fixture.output, &manifest)?;
-
-    assert_manifest_limit_error(&fixture.output, ResultKind::Extract)
-}
-
-#[test]
-fn result_receipt_rejects_settings_arrays_over_the_node_budget() -> TestResult {
-    let fixture = Fixture::new()?;
-    fixture.publish("complete", b"artifact-content")?;
-    let mut manifest = read_manifest(&fixture.output)?;
-    let values = vec![false; crate::result_directory::bounded::MAX_SETTINGS_ITEMS];
-    set_json_field(
-        &mut manifest,
-        "/l2solver_result/identity/settings",
-        json!(vec![values; 5]),
-    )?;
-    write_manifest(&fixture.output, &manifest)?;
-
-    assert_manifest_limit_error(&fixture.output, ResultKind::Extract)
-}
-
-#[test]
-fn result_receipt_rejects_settings_maps_over_the_entry_budget() -> TestResult {
-    let fixture = Fixture::new()?;
-    fixture.publish("complete", b"artifact-content")?;
-    let mut manifest = read_manifest(&fixture.output)?;
-    set_json_field(
-        &mut manifest,
-        "/l2solver_result/identity/settings",
-        json!(
-            (0..=crate::result_directory::bounded::MAX_SETTINGS_ITEMS)
-                .map(|index| (format!("setting-{index}"), json!(true)))
-                .collect::<serde_json::Map<_, _>>()
-        ),
-    )?;
-    write_manifest(&fixture.output, &manifest)?;
-
-    assert_manifest_limit_error(&fixture.output, ResultKind::Extract)
-}
-
-#[test]
-fn result_receipt_rejects_individually_oversized_settings_strings() -> TestResult {
-    let fixture = Fixture::new()?;
-    fixture.publish("complete", b"artifact-content")?;
-    let mut manifest = read_manifest(&fixture.output)?;
-    insert_json_field(
-        &mut manifest,
-        "/l2solver_result/identity/settings",
-        "large",
-        json!("s".repeat(64 * 1024 + 1)),
-    )?;
-    write_manifest(&fixture.output, &manifest)?;
-
-    assert_manifest_limit_error(&fixture.output, ResultKind::Extract)
-}
-
-#[test]
-fn result_receipt_rejects_sixty_five_duplicate_phases() -> TestResult {
-    let fixture = Fixture::new()?;
-    fixture.publish("complete", b"artifact-content")?;
-    let mut manifest = read_manifest(&fixture.output)?;
-    let phase = json_field(&manifest, "/l2solver_result/job/phases/0")?.clone();
-    set_json_field(
-        &mut manifest,
-        "/l2solver_result/job/phases",
-        json!(vec![phase; 65]),
-    )?;
-    write_manifest(&fixture.output, &manifest)?;
-
-    assert_invalid_snapshot_error(&fixture.output)
-}
-
-#[test]
-fn result_manifest_keeps_large_unrelated_report_fields_streamed() -> TestResult {
-    let fixture = Fixture::new()?;
-    fixture.publish("complete", b"artifact-content")?;
-    let mut manifest = read_manifest(&fixture.output)?;
-    insert_json_field(
-        &mut manifest,
-        "",
-        "large_report_field",
-        json!("r".repeat(2 * 1024 * 1024)),
-    )?;
-    write_manifest(&fixture.output, &manifest)?;
-
-    inspect(&fixture.output, ResultKind::Extract)?;
-    Ok(())
-}
-
-#[test]
-fn result_manifest_reader_enforces_the_limit_after_open() -> TestResult {
     let root = tempfile::tempdir()?;
     let path = root.path().join("manifest.json");
     fs::write(&path, br#"{"a":1}"#)?;
-
-    let mut exact_limit = fs::File::open(&path)?;
-    let parsed: serde_json::Value = crate::result_directory::manifest::deserialize_manifest_value(
-        &mut exact_limit,
+    let parsed: Value = crate::result_directory::manifest::deserialize_manifest_value(
+        &mut fs::File::open(&path)?,
         7,
         &Job::new("read"),
     )?;
     assert_eq!(json_field(&parsed, "/a")?.as_i64(), Some(1));
-
-    let mut lower_limit = fs::File::open(&path)?;
     assert!(
-        crate::result_directory::manifest::deserialize_manifest_value::<serde_json::Value>(
-            &mut lower_limit,
+        crate::result_directory::manifest::deserialize_manifest_value::<Value>(
+            &mut fs::File::open(&path)?,
             6,
             &Job::new("read"),
         )
         .is_err()
     );
-    Ok(())
-}
 
-#[cfg(unix)]
-#[test]
-fn result_manifest_identity_detects_replacement_after_parse() -> TestResult {
-    let root = tempfile::tempdir()?;
-    let manifest = root.path().join("manifest.json");
-    let replacement = root.path().join("replacement.json");
-    fs::write(&manifest, b"original")?;
-    let before = crate::result_directory::manifest::ManifestFileIdentity::from_metadata(
-        &fs::File::open(&manifest)?.metadata()?,
-    )?;
-
-    fs::write(&replacement, b"replaced")?;
-    fs::rename(&replacement, &manifest)?;
-    let after = crate::result_directory::manifest::ManifestFileIdentity::from_metadata(
-        &fs::File::open(&manifest)?.metadata()?,
-    )?;
-
-    assert!(
-        crate::result_directory::manifest::ensure_same_manifest_identity(before, after).is_err()
-    );
-    Ok(())
-}
-
-fn read_manifest(directory: &std::path::Path) -> TestResult<serde_json::Value> {
-    Ok(serde_json::from_slice(&fs::read(
-        directory.join("manifest.json"),
-    )?)?)
-}
-
-fn write_manifest(directory: &std::path::Path, manifest: &serde_json::Value) -> TestResult {
-    fs::write(
-        directory.join("manifest.json"),
-        serde_json::to_vec(manifest)?,
-    )?;
-    Ok(())
-}
-
-fn assert_manifest_limit_error(path: &std::path::Path, kind: ResultKind) -> TestResult {
-    let Err(error) = inspect(path, kind) else {
-        return Err("over-limit result manifest should be rejected during parsing".into());
-    };
-    let message = error.to_string();
-    assert!(message.contains("limit"), "{message}");
-    Ok(())
-}
-
-fn assert_invalid_snapshot_error(path: &std::path::Path) -> TestResult {
-    let Err(error) = inspect(path, ResultKind::Extract) else {
-        return Err("invalid job phase topology should be rejected".into());
-    };
-    let message = error.to_string();
-    assert!(message.contains("phase"), "{message}");
-    Ok(())
-}
-
-fn publish_refine_result(output: &std::path::Path) -> TestResult<ResultIdentity> {
-    let source_bytes = b"one refine source";
-    let source_sha256 = l2_workbench::sha256(source_bytes);
-    let source_identity_sha256 = crate::refine::refine_source_identity_sha256([(
-        u64::try_from(source_bytes.len())?,
-        source_sha256.as_str(),
-    )])?;
-    let identity = ResultIdentity {
-        kind: ResultKind::Refine,
-        algorithm_version: 1,
-        source: SourceIdentity::from_sha256(source_identity_sha256)?,
-        settings: json!({"profile": "balanced"}),
-    };
-    let destination = inspect(output, ResultKind::Refine)?;
-    destination.publish(&identity, &Job::new("refine"), |staging| {
-        fs::write(staging.join("summary.txt"), b"refined summary")?;
-        fs::write(
-            staging.join("manifest.json"),
-            serde_json::to_vec(&json!({
-                "schema_version": 1,
-                "complete": true,
-                "sources": [{"byte_length": source_bytes.len(), "sha256": source_sha256}],
-                "artifacts": []
-            }))?,
+    #[cfg(unix)]
+    {
+        let before = crate::result_directory::manifest::ManifestFileIdentity::from_metadata(
+            &fs::File::open(&path)?.metadata()?,
         )?;
-        Ok(())
-    })?;
-    Ok(identity)
-}
-
-fn json_field<'a>(value: &'a Value, pointer: &str) -> TestResult<&'a Value> {
-    value
-        .pointer(pointer)
-        .ok_or_else(|| io::Error::other(format!("missing JSON field at {pointer}")))
-        .map_err(Into::into)
-}
-
-fn json_field_mut<'a>(value: &'a mut Value, pointer: &str) -> TestResult<&'a mut Value> {
-    value
-        .pointer_mut(pointer)
-        .ok_or_else(|| io::Error::other(format!("missing JSON field at {pointer}")))
-        .map_err(Into::into)
-}
-
-fn set_json_field(value: &mut Value, pointer: &str, replacement: Value) -> TestResult {
-    *json_field_mut(value, pointer)? = replacement;
-    Ok(())
-}
-
-fn insert_json_field(
-    value: &mut Value,
-    object_pointer: &str,
-    key: &str,
-    replacement: Value,
-) -> TestResult {
-    let object = if object_pointer.is_empty() {
-        value.as_object_mut()
-    } else {
-        value
-            .pointer_mut(object_pointer)
-            .and_then(Value::as_object_mut)
+        let replacement = root.path().join("replacement.json");
+        fs::write(&replacement, b"replaced")?;
+        fs::rename(&replacement, &path)?;
+        let after = crate::result_directory::manifest::ManifestFileIdentity::from_metadata(
+            &fs::File::open(&path)?.metadata()?,
+        )?;
+        assert!(
+            crate::result_directory::manifest::ensure_same_manifest_identity(before, after)
+                .is_err()
+        );
     }
-    .ok_or_else(|| io::Error::other(format!("missing JSON object at {object_pointer}")))?;
-    let _previous_value = object.insert(key.to_owned(), replacement);
     Ok(())
 }
 
 #[test]
-fn failed_refresh_keeps_the_previous_result_intact() -> TestResult {
-    let fixture = Fixture::new()?;
-    fixture.publish("complete", b"original-artifact")?;
-    let manifest_before = fs::read(fixture.output.join("manifest.json"))?;
+fn failed_cancelled_and_preexchange_refreshes_keep_previous_result_intact() -> TestResult {
+    let failed = Fixture::published("complete", b"original-artifact")?;
+    let before = fs::read(failed.output.join("manifest.json"))?;
+    let res = failed
+        .inspect()?
+        .publish(&failed.identity, &Job::new("refresh"), |staging| {
+            fs::write(staging.join("partial.txt"), b"unfinished")?;
+            Err::<(), _>(io::Error::other("writer failed").into())
+        });
+    assert!(res.is_err());
+    failed.assert_unchanged(&before, b"original-artifact")?;
 
-    let destination = inspect(&fixture.output, ResultKind::Extract)?;
-    let result = destination.publish(&fixture.identity, &Job::new("refresh"), |staging| {
-        fs::write(staging.join("partial.txt"), b"unfinished")?;
-        Err::<(), _>(io::Error::other("writer failed").into())
-    });
-    assert!(result.is_err());
-    assert_eq!(
-        fs::read(fixture.output.join("manifest.json"))?,
-        manifest_before
-    );
-    assert_eq!(
-        fs::read(fixture.output.join("artifact.bin"))?,
-        b"original-artifact"
-    );
-    Ok(())
-}
-
-#[test]
-fn cancellation_after_staging_keeps_the_previous_result_intact() -> TestResult {
-    let fixture = Fixture::new()?;
-    fixture.publish("complete", b"original-artifact")?;
-    let manifest_before = fs::read(fixture.output.join("manifest.json"))?;
-    let destination = inspect(&fixture.output, ResultKind::Extract)?;
+    let cancelled = Fixture::published("complete", b"original-artifact")?;
+    let before = fs::read(cancelled.output.join("manifest.json"))?;
     let job = Job::new("cancelled refresh");
     let writer_job = job.clone();
-
-    let result = destination.publish(&fixture.identity, &job, |staging| {
-        let artifact = b"replacement-artifact";
-        fs::write(staging.join("artifact.bin"), artifact)?;
-        fs::write(staging.join("summary.txt"), b"new summary")?;
-        fs::write(staging.join("evidence.jsonl"), b"")?;
-        let source_sha256 = match &fixture.identity.source {
-            SourceIdentity::Sha256(digest) => digest,
-            SourceIdentity::Fast(_) => return Err(io::Error::other("fixture needs SHA-256").into()),
-            _ => return Err(io::Error::other("unsupported fixture identity").into()),
-        };
-        let manifest = json!({
-            "schema_version": 1,
-            "export_status": "complete",
-            "full_source_coverage": {
-                "source": {"source_id": format!("sha256:{source_sha256}")}
-            },
-            "artifacts": [{"file": "artifact.bin", "byte_length": artifact.len(), "provenance": []}]
+    let res = cancelled
+        .inspect()?
+        .publish(&cancelled.identity, &job, |staging| {
+            cancelled.write_output(staging, "complete", b"replacement-artifact")?;
+            writer_job.request_cancel();
+            Ok(())
         });
-        fs::write(
-            staging.join("manifest.json"),
-            serde_json::to_vec(&manifest)?,
-        )?;
-        writer_job.request_cancel();
-        Ok(())
-    });
+    assert!(res.is_err());
+    cancelled.assert_unchanged(&before, b"original-artifact")?;
 
-    assert!(result.is_err());
-    assert_eq!(
-        fs::read(fixture.output.join("manifest.json"))?,
-        manifest_before
-    );
-    assert_eq!(
-        fs::read(fixture.output.join("artifact.bin"))?,
-        b"original-artifact"
-    );
-    Ok(())
-}
-
-#[cfg(target_os = "linux")]
-#[test]
-fn preexchange_failure_keeps_the_previous_result_intact() -> TestResult {
-    let fixture = Fixture::new()?;
-    fixture.publish("complete", b"original-artifact")?;
-    let manifest_before = fs::read(fixture.output.join("manifest.json"))?;
-    let destination = inspect(&fixture.output, ResultKind::Extract)?;
-    crate::publish::test_hooks::set_before_directory_exchange(|| {
-        Err(io::Error::other("injected pre-exchange failure"))
-    });
-
-    let result = destination.publish(&fixture.identity, &Job::new("failed refresh"), |staging| {
-        fixture.write_output(staging, "complete", b"replacement-artifact")
-    });
-
-    assert!(result.is_err());
-    assert_eq!(
-        fs::read(fixture.output.join("manifest.json"))?,
-        manifest_before
-    );
-    assert_eq!(
-        fs::read(fixture.output.join("artifact.bin"))?,
-        b"original-artifact"
-    );
+    #[cfg(target_os = "linux")]
+    {
+        let pre = Fixture::published("complete", b"original-artifact")?;
+        let before = fs::read(pre.output.join("manifest.json"))?;
+        let destination = pre.inspect()?;
+        crate::publish::test_hooks::set_before_directory_exchange(|| {
+            Err(io::Error::other("injected pre-exchange failure"))
+        });
+        let res = destination.publish(&pre.identity, &Job::new("failed refresh"), |staging| {
+            pre.write_output(staging, "complete", b"replacement-artifact")
+        });
+        assert!(res.is_err());
+        pre.assert_unchanged(&before, b"original-artifact")?;
+    }
     Ok(())
 }
 
 #[test]
-fn legacy_extract_requires_explicit_refresh() -> TestResult {
-    let fixture = Fixture::new()?;
-    fs::create_dir(&fixture.output)?;
-    fs::write(fixture.output.join("artifact.bin"), b"legacy")?;
-    let digest = match &fixture.identity.source {
-        SourceIdentity::Sha256(digest) => digest,
-        SourceIdentity::Fast(_) => return Err(io::Error::other("fixture needs SHA-256").into()),
-        _ => return Err(io::Error::other("unsupported fixture identity").into()),
-    };
-    fs::write(
-        fixture.output.join("manifest.json"),
-        serde_json::to_vec(&json!({
-            "schema_version": 1,
-            "export_status": "complete",
-            "full_source_coverage": {"source": {"source_id": format!("sha256:{digest}")}},
-            "artifacts": [{"file": "artifact.bin", "byte_length": 6, "provenance": []}]
-        }))?,
-    )?;
-    fs::write(fixture.output.join("summary.txt"), b"legacy summary")?;
-    fs::write(fixture.output.join("evidence.jsonl"), b"")?;
-
-    let existing = inspect(&fixture.output, ResultKind::Extract)?;
-    let Err(error) = existing.reuse(
-        &fixture.identity,
-        Some(&fixture.input),
-        false,
-        &Job::new("reuse"),
-    ) else {
+fn legacy_extract_and_gzip_sidecar_lifecycle() -> TestResult {
+    let legacy = Fixture::new()?;
+    fs::create_dir(&legacy.output)?;
+    legacy.write_output(&legacy.output, "complete", b"legacy")?;
+    let Err(error) = legacy.reuse(false) else {
         return Err("legacy extraction must not be treated as a cache hit".into());
     };
     assert!(error.to_string().contains("--refresh"));
-    Ok(())
-}
 
-#[test]
-fn gzip_evidence_sidecar_is_owned_and_reused_from_its_manifest_name() -> TestResult {
-    let fixture = Fixture::new()?;
-    fixture.publish_with_gzip_evidence()?;
+    legacy
+        .inspect()?
+        .publish(&legacy.identity, &Job::new("refresh"), |staging| {
+            legacy.write_gzip_output(
+                staging,
+                "artifact.bin",
+                b"refreshed-artifact",
+                b"refreshed summary",
+            )
+        })?;
+    let reused = legacy
+        .reuse(true)?
+        .ok_or("refreshed gzip-sidecar result should be reusable")?;
+    assert!(reused.complete);
+    assert!(legacy.output.join("evidence.jsonl.gz").is_file());
+    assert!(!legacy.output.join("evidence.jsonl").exists());
 
-    let existing = inspect(&fixture.output, ResultKind::Extract)?;
-    let reused = existing
-        .reuse(
-            &fixture.identity,
-            Some(&fixture.input),
-            true,
-            &Job::new("reuse"),
-        )?
-        .ok_or("a result with its declared gzip sidecar should be reusable")?;
-
+    let gzip = Fixture::new()?;
+    gzip.publish_with_gzip_evidence()?;
+    let reused = gzip
+        .reuse(true)?
+        .ok_or("declared gzip sidecar should be reusable")?;
     assert!(reused.complete);
     assert_eq!(reused.artifact_count, 1);
-    Ok(())
-}
 
-#[test]
-fn legacy_evidence_sidecar_can_be_refreshed_to_the_declared_gzip_sidecar() -> TestResult {
-    let fixture = Fixture::new()?;
-    fs::create_dir(&fixture.output)?;
-    fixture.write_output(&fixture.output, "complete", b"legacy-artifact")?;
-
-    let legacy = inspect(&fixture.output, ResultKind::Extract)?;
-    assert!(
-        legacy
-            .reuse(
-                &fixture.identity,
-                Some(&fixture.input),
-                false,
-                &Job::new("reuse")
-            )
-            .is_err()
-    );
-
-    legacy.publish(&fixture.identity, &Job::new("refresh"), |staging| {
-        fixture.write_gzip_output(
-            staging,
-            "artifact.bin",
-            b"refreshed-artifact",
-            b"refreshed summary",
-        )
-    })?;
-
-    let refreshed = inspect(&fixture.output, ResultKind::Extract)?;
-    let reused = refreshed
-        .reuse(
-            &fixture.identity,
-            Some(&fixture.input),
-            true,
-            &Job::new("reuse"),
-        )?
-        .ok_or("the refreshed gzip-sidecar result should be reusable")?;
-    assert!(reused.complete);
-    assert!(fixture.output.join("evidence.jsonl.gz").is_file());
-    assert!(!fixture.output.join("evidence.jsonl").exists());
-    Ok(())
-}
-
-#[test]
-fn undeclared_legacy_evidence_sidecar_is_rejected_beside_a_gzip_sidecar() -> TestResult {
-    let fixture = Fixture::new()?;
-    fixture.publish_with_gzip_evidence()?;
     fs::write(
-        fixture.output.join("evidence.jsonl"),
+        gzip.output.join("evidence.jsonl"),
         b"undeclared legacy sidecar",
     )?;
+    assert!(gzip.inspect().is_err());
 
-    assert!(inspect(&fixture.output, ResultKind::Extract).is_err());
-    Ok(())
-}
-
-#[test]
-fn gzip_evidence_sidecar_cannot_be_declared_as_an_artifact() -> TestResult {
-    let fixture = Fixture::new()?;
-    let destination = inspect(&fixture.output, ResultKind::Extract)?;
-    let result = destination.publish(&fixture.identity, &Job::new("invalid sidecar"), |staging| {
-        fixture.write_gzip_output(staging, "evidence.jsonl.gz", b"gzip-sidecar", b"summary")
-    });
-
-    assert!(result.is_err());
-    assert!(!fixture.output.exists());
+    let overlap = Fixture::new()?;
+    let res =
+        overlap
+            .inspect()?
+            .publish(&overlap.identity, &Job::new("invalid sidecar"), |staging| {
+                overlap.write_gzip_output(staging, "evidence.jsonl.gz", b"gzip-sidecar", b"summary")
+            });
+    assert!(res.is_err());
+    assert!(!overlap.output.exists());
     Ok(())
 }
 
@@ -877,9 +532,7 @@ fn refine_result_identity_uses_the_ordered_manifest_source_set() -> TestResult {
     let root = tempfile::tempdir()?;
     let output = root.path().join("refined");
     let identity = publish_refine_result(&output)?;
-
-    let existing = inspect(&output, ResultKind::Refine)?;
-    let reused = existing
+    let reused = inspect(&output, ResultKind::Refine)?
         .reuse(&identity, None, true, &Job::new("reuse"))?
         .ok_or("an owned refine result should be available")?;
     assert!(reused.complete);
@@ -888,61 +541,11 @@ fn refine_result_identity_uses_the_ordered_manifest_source_set() -> TestResult {
 }
 
 #[test]
-fn symlinked_artifact_is_rejected() -> TestResult {
-    let fixture = Fixture::new()?;
-    fixture.publish("complete", b"artifact-content")?;
-    let outside = fixture.output.with_extension("outside");
-    fs::write(&outside, b"outside")?;
-    fs::remove_file(fixture.output.join("artifact.bin"))?;
-    #[cfg(unix)]
-    std::os::unix::fs::symlink(&outside, fixture.output.join("artifact.bin"))?;
-    #[cfg(not(unix))]
-    return Ok(());
-
-    assert!(inspect(&fixture.output, ResultKind::Extract).is_err());
-    Ok(())
-}
-
-#[test]
-fn hard_linked_artifact_is_rejected() -> TestResult {
-    let fixture = Fixture::new()?;
-    fixture.publish("complete", b"artifact-content")?;
-    let outside_link = fixture.output.with_extension("linked");
-    fs::hard_link(fixture.output.join("artifact.bin"), &outside_link)?;
-
-    assert!(inspect(&fixture.output, ResultKind::Extract).is_err());
-    Ok(())
-}
-
-#[test]
-fn destination_replacement_after_inspection_is_detected() -> TestResult {
-    let fixture = Fixture::new()?;
-    fixture.publish("complete", b"artifact-content")?;
-    let existing = inspect(&fixture.output, ResultKind::Extract)?;
-    let displaced = fixture.output.with_extension("displaced");
-    fs::rename(&fixture.output, &displaced)?;
-    fs::create_dir(&fixture.output)?;
-
-    assert!(
-        existing
-            .reuse(
-                &fixture.identity,
-                Some(&fixture.input),
-                false,
-                &Job::new("reuse")
-            )
-            .is_err()
-    );
-    Ok(())
-}
-
-#[test]
 fn changed_manifest_rejected_on_reuse() -> TestResult {
     for strict in [false, true] {
         for replace in [false, true] {
-            let fixture = Fixture::new()?;
-            fixture.publish("complete", b"artifact-content")?;
-            let inspected = inspect(&fixture.output, ResultKind::Extract)?;
+            let fixture = Fixture::published_complete()?;
+            let inspected = fixture.inspect()?;
             let manifest = fixture.output.join("manifest.json");
             if replace {
                 let replacement = fixture.output.join("replacement.json");
@@ -951,14 +554,13 @@ fn changed_manifest_rejected_on_reuse() -> TestResult {
             } else {
                 fs::write(&manifest, b"{}")?;
             }
-
             assert!(
                 inspected
                     .reuse(
                         &fixture.identity,
                         Some(&fixture.input),
                         strict,
-                        &Job::new("reuse"),
+                        &Job::new("reuse")
                     )
                     .is_err(),
                 "changed manifest accepted: strict={strict}, replace={replace}"
@@ -969,9 +571,7 @@ fn changed_manifest_rejected_on_reuse() -> TestResult {
 }
 
 #[test]
-fn manifest_reads_are_buffered() -> TestResult {
-    use std::io::Read;
-
+fn manifest_reads_are_buffered_and_report_cancellation_or_io_error() -> TestResult {
     struct TrackedReader<R> {
         input: R,
         reads: usize,
@@ -982,31 +582,6 @@ fn manifest_reads_are_buffered() -> TestResult {
             self.input.read(bytes)
         }
     }
-
-    let root = tempfile::tempdir()?;
-    let path = root.path().join("manifest.json");
-    fs::write(&path, format!("{{\"padding\":\"{}\"}}", "x".repeat(4096)))?;
-    let mut input = TrackedReader {
-        input: fs::File::open(path)?,
-        reads: 0,
-    };
-    let value: Value = crate::result_directory::manifest::deserialize_manifest_value(
-        &mut input,
-        8192,
-        &Job::new("read"),
-    )?;
-    assert_eq!(
-        value.get("padding").and_then(Value::as_str).map(str::len),
-        Some(4096)
-    );
-    assert!(input.reads < 10, "{} file reads", input.reads);
-    Ok(())
-}
-
-#[test]
-fn manifest_read_cancellation_and_io_error() -> TestResult {
-    use std::io::Read;
-
     struct StopReader<R> {
         input: R,
         job: Job,
@@ -1014,23 +589,46 @@ fn manifest_read_cancellation_and_io_error() -> TestResult {
     }
     impl<R: Read> Read for StopReader<R> {
         fn read(&mut self, bytes: &mut [u8]) -> io::Result<usize> {
-            let result = if self.fail {
+            let res = if self.fail {
                 Err(io::Error::from_raw_os_error(libc::EIO))
             } else {
                 self.input.read(bytes)
             };
             self.job.request_cancel();
-            result
+            res
         }
     }
 
     let root = tempfile::tempdir()?;
-    let path = root.path().join("manifest.json");
-    fs::write(&path, format!("{{\"padding\":\"{}\"}}", "x".repeat(32_768)))?;
+    let buffered_path = root.path().join("buffered.json");
+    fs::write(
+        &buffered_path,
+        format!("{{\"padding\":\"{}\"}}", "x".repeat(4096)),
+    )?;
+    let mut tracked = TrackedReader {
+        input: fs::File::open(&buffered_path)?,
+        reads: 0,
+    };
+    let value: Value = crate::result_directory::manifest::deserialize_manifest_value(
+        &mut tracked,
+        8192,
+        &Job::new("read"),
+    )?;
+    assert_eq!(
+        value.get("padding").and_then(Value::as_str).map(str::len),
+        Some(4096)
+    );
+    assert!(tracked.reads < 10, "{} file reads", tracked.reads);
+
+    let stop_path = root.path().join("manifest.json");
+    fs::write(
+        &stop_path,
+        format!("{{\"padding\":\"{}\"}}", "x".repeat(32_768)),
+    )?;
     for fail in [false, true] {
         let job = Job::new("manifest read");
         let mut input = StopReader {
-            input: fs::File::open(&path)?,
+            input: fs::File::open(&stop_path)?,
             job: job.clone(),
             fail,
         };
@@ -1048,76 +646,57 @@ fn manifest_read_cancellation_and_io_error() -> TestResult {
                 "{error}"
             );
         } else {
-            assert_eq!(
-                error.downcast_ref::<l2_workbench::job::JobError>(),
-                Some(&l2_workbench::job::JobError::Cancelled),
-            );
+            assert_eq!(error.downcast_ref::<JobError>(), Some(&JobError::Cancelled));
         }
     }
     Ok(())
 }
 
 #[test]
-fn cancelled_manifest_inspection_is_typed() -> TestResult {
-    let fixture = Fixture::new()?;
-    fixture.publish("complete", b"artifact-content")?;
-    let job = Job::new("cancelled inspection");
-    job.request_cancel();
-    let error = ResultDirectory::inspect(&fixture.output, ResultKind::Extract, &job)
+fn manifest_inspection_and_read_respect_cancellation_and_memory_budget() -> TestResult {
+    let fixture = Fixture::published_complete()?;
+    let cancelled = Job::new("cancelled inspection");
+    cancelled.request_cancel();
+    let err = ResultDirectory::inspect(&fixture.output, ResultKind::Extract, &cancelled)
         .err()
         .ok_or("cancelled inspection succeeded")?;
-    assert_eq!(
-        error.downcast_ref::<l2_workbench::job::JobError>(),
-        Some(&l2_workbench::job::JobError::Cancelled),
-    );
-    Ok(())
-}
+    assert_eq!(err.downcast_ref::<JobError>(), Some(&JobError::Cancelled));
 
-#[test]
-fn manifest_inspection_preserves_memory_error() -> TestResult {
-    use l2_workbench::job::{MemoryBudget, MemoryError};
-
-    let fixture = Fixture::new()?;
-    fixture.publish("complete", b"artifact-content")?;
     let memory = MemoryBudget::new(0);
-    let job = Job::with_memory_budget("inspect", &memory);
-
-    let error = ResultDirectory::inspect(&fixture.output, ResultKind::Extract, &job)
-        .err()
-        .ok_or("manifest inspection exceeded its budget")?;
+    let err = ResultDirectory::inspect(
+        &fixture.output,
+        ResultKind::Extract,
+        &Job::with_memory_budget("inspect", &memory),
+    )
+    .err()
+    .ok_or("manifest inspection exceeded its budget")?;
     assert!(
         matches!(
-            error.downcast_ref::<MemoryError>(),
+            err.downcast_ref::<MemoryError>(),
             Some(MemoryError::Limit { .. })
         ),
-        "memory error was wrapped: {error}"
+        "{err}"
     );
     assert_eq!(memory.snapshot()?.used_bytes, 0);
-    Ok(())
-}
-
-#[test]
-fn manifest_read_obeys_memory_budget() -> TestResult {
-    use l2_workbench::job::{MemoryBudget, MemoryError};
-    use std::io::Seek;
 
     let root = tempfile::tempdir()?;
     let path = root.path().join("manifest.json");
     fs::write(&path, br#"{"a":1}"#)?;
-    let memory = MemoryBudget::new(0);
-    let job = Job::with_memory_budget("manifest", &memory);
+    let read_mem = MemoryBudget::new(0);
     let mut input = fs::File::open(path)?;
-    let error = crate::result_directory::manifest::deserialize_manifest_value::<Value>(
-        &mut input, 64, &job,
+    let err = crate::result_directory::manifest::deserialize_manifest_value::<Value>(
+        &mut input,
+        64,
+        &Job::with_memory_budget("manifest", &read_mem),
     )
     .err()
     .ok_or("manifest read exceeded its budget")?;
     assert!(matches!(
-        crate::memory_error::find(error.as_ref()),
+        crate::memory_error::find(err.as_ref()),
         Some(MemoryError::Limit { .. })
     ));
     assert_eq!(input.stream_position()?, 0);
-    assert_eq!(memory.snapshot()?.used_bytes, 0);
+    assert_eq!(read_mem.snapshot()?.used_bytes, 0);
     Ok(())
 }
 
@@ -1129,8 +708,99 @@ fn missing_destination_through_symlinked_parent_is_rejected() -> TestResult {
     fs::create_dir(&real_parent)?;
     let linked_parent = root.path().join("linked");
     std::os::unix::fs::symlink(&real_parent, &linked_parent)?;
-
     assert!(inspect(&linked_parent.join("new-output"), ResultKind::Extract).is_err());
     assert_eq!(fs::read_dir(real_parent)?.count(), 0);
+    Ok(())
+}
+
+fn read_manifest(directory: &Path) -> TestResult<Value> {
+    Ok(serde_json::from_slice(&fs::read(
+        directory.join("manifest.json"),
+    )?)?)
+}
+
+fn write_manifest(directory: &Path, manifest: &Value) -> TestResult {
+    fs::write(
+        directory.join("manifest.json"),
+        serde_json::to_vec(manifest)?,
+    )?;
+    Ok(())
+}
+
+fn assert_manifest_limit_error(path: &Path, kind: ResultKind) -> TestResult {
+    let Err(error) = inspect(path, kind) else {
+        return Err("over-limit result manifest should be rejected during parsing".into());
+    };
+    let msg = error.to_string();
+    assert!(msg.contains("limit"), "{msg}");
+    Ok(())
+}
+
+fn assert_invalid_snapshot_error(path: &Path) -> TestResult {
+    let Err(error) = inspect(path, ResultKind::Extract) else {
+        return Err("invalid job phase topology should be rejected".into());
+    };
+    let msg = error.to_string();
+    assert!(msg.contains("phase"), "{msg}");
+    Ok(())
+}
+
+fn publish_refine_result(output: &Path) -> TestResult<ResultIdentity> {
+    let source_bytes = b"one refine source";
+    let source_sha256 = l2_workbench::sha256(source_bytes);
+    let source_id = crate::refine::refine_source_identity_sha256([(
+        u64::try_from(source_bytes.len())?,
+        source_sha256.as_str(),
+    )])?;
+    let identity = ResultIdentity {
+        kind: ResultKind::Refine,
+        algorithm_version: 1,
+        source: SourceIdentity::from_sha256(source_id)?,
+        settings: json!({"profile": "balanced"}),
+    };
+    inspect(output, ResultKind::Refine)?.publish(&identity, &Job::new("refine"), |staging| {
+        fs::write(staging.join("summary.txt"), b"refined summary")?;
+        write_manifest(
+            staging,
+            &json!({
+                "schema_version": 1, "complete": true,
+                "sources": [{"byte_length": source_bytes.len(), "sha256": source_sha256}],
+                "artifacts": []
+            }),
+        )
+    })?;
+    Ok(identity)
+}
+
+fn json_field<'a>(value: &'a Value, pointer: &str) -> TestResult<&'a Value> {
+    value
+        .pointer(pointer)
+        .ok_or_else(|| io::Error::other(format!("missing JSON field at {pointer}")).into())
+}
+
+fn json_field_mut<'a>(value: &'a mut Value, pointer: &str) -> TestResult<&'a mut Value> {
+    value
+        .pointer_mut(pointer)
+        .ok_or_else(|| io::Error::other(format!("missing JSON field at {pointer}")).into())
+}
+
+fn set_json_field(value: &mut Value, pointer: &str, replacement: Value) -> TestResult {
+    *json_field_mut(value, pointer)? = replacement;
+    Ok(())
+}
+
+fn insert_json_field(
+    value: &mut Value,
+    pointer: &str,
+    key: &str,
+    replacement: Value,
+) -> TestResult {
+    let object = if pointer.is_empty() {
+        value.as_object_mut()
+    } else {
+        value.pointer_mut(pointer).and_then(Value::as_object_mut)
+    }
+    .ok_or_else(|| io::Error::other(format!("missing JSON object at {pointer}")))?;
+    let _previous = object.insert(key.to_owned(), replacement);
     Ok(())
 }

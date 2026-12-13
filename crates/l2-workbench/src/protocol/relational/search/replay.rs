@@ -280,6 +280,12 @@ fn replay_seed<'a>(
     })
 }
 
+fn reserve_exact<T>(values: &mut Vec<T>, len: usize) -> Result<(), RelationalTransformError> {
+    values
+        .try_reserve_exact(len)
+        .map_err(|_| RelationalTransformError::AllocationFailed)
+}
+
 fn replay_payloads<'a>(
     samples: &[RelationalRecordSample<'a>],
     group: &SessionGroup,
@@ -294,9 +300,7 @@ fn replay_payloads<'a>(
         ));
     }
     let mut payloads = Vec::new();
-    payloads
-        .try_reserve_exact(payload_matches.len())
-        .map_err(|_| RelationalTransformError::AllocationFailed)?;
+    reserve_exact(&mut payloads, payload_matches.len())?;
     let mut payload_length = 0_usize;
     for sample_index in payload_matches {
         let sample = samples
@@ -458,9 +462,7 @@ fn prepare_prefix_discovery<'a>(
     initial_counter: u64,
 ) -> Result<PrefixPreparation<(Vec<PreparedPrefixSession<'a>>, usize)>, RelationalTransformError> {
     let mut discovery = Vec::new();
-    discovery
-        .try_reserve_exact(discovery_groups.len())
-        .map_err(|_| RelationalTransformError::AllocationFailed)?;
+    reserve_exact(&mut discovery, discovery_groups.len())?;
     let mut common_prefix_length = maximum_prefix_bytes;
     let mut applicable = true;
 
@@ -516,9 +518,7 @@ fn transform_prefix_discovery<'a>(
     common_prefix_length: usize,
 ) -> Result<Vec<PrefixProbeMessage<'a>>, RelationalTransformError> {
     let mut messages = Vec::new();
-    messages
-        .try_reserve_exact(discovery.len())
-        .map_err(|_| RelationalTransformError::AllocationFailed)?;
+    reserve_exact(&mut messages, discovery.len())?;
     for prepared in discovery {
         let input = prepared.payload.bytes.get(..common_prefix_length).ok_or(
             RelationalTransformError::InvalidInput(
@@ -673,9 +673,7 @@ fn payload_locator_matches(
         return Ok(Vec::new());
     }
     let mut retained = Vec::new();
-    retained
-        .try_reserve_exact(1)
-        .map_err(|_| RelationalTransformError::AllocationFailed)?;
+    reserve_exact(&mut retained, 1)?;
     retained.push(seed.sample_index);
     Ok(retained)
 }
@@ -762,47 +760,36 @@ fn applied_output(
     rule: &RelationalTransformRule,
     work_bytes: usize,
 ) -> Result<RelationalAppliedOutput, RelationalTransformError> {
-    let session_order = group.session_order;
     let payload_mappings = payload_output_mappings(payloads)?;
     validate_output_coverage(&payload_mappings, bytes.len())?;
-    if rule.parser_scope == RelationalParserScope::AcrossSessions {
-        return Ok(RelationalAppliedOutput {
-            session: group.id,
-            session_order,
-            seed_sample,
-            payload_mappings,
-            bytes,
-            parser_validation_deferred: true,
-            work_bytes,
-        });
-    }
-    match ArtifactValidator::default().validate_as(rule.parser_format, &bytes) {
-        ArtifactValidationOutcome::Validated { range, .. }
-            if range.offset == 0 && range.length == bytes.len() =>
-        {
-            Ok(RelationalAppliedOutput {
-                session: group.id,
-                session_order,
-                seed_sample,
-                payload_mappings,
-                bytes,
-                parser_validation_deferred: false,
-                work_bytes,
-            })
+    let parser_validation_deferred = rule.parser_scope == RelationalParserScope::AcrossSessions;
+    if !parser_validation_deferred {
+        match ArtifactValidator::default().validate_as(rule.parser_format, &bytes) {
+            ArtifactValidationOutcome::Validated { range, .. }
+                if range.offset == 0 && range.length == bytes.len() => {}
+            outcome => {
+                return Err(RelationalTransformError::RuleContradicted(format!(
+                    "exact parser check failed: {outcome:?}"
+                )));
+            }
         }
-        outcome => Err(RelationalTransformError::RuleContradicted(format!(
-            "exact parser check failed: {outcome:?}"
-        ))),
     }
+    Ok(RelationalAppliedOutput {
+        session: group.id,
+        session_order: group.session_order,
+        seed_sample,
+        payload_mappings,
+        bytes,
+        parser_validation_deferred,
+        work_bytes,
+    })
 }
 
 fn payload_output_mappings(
     payloads: &[LocatedPayload<'_>],
 ) -> Result<Vec<RelationalOutputMapping>, RelationalTransformError> {
     let mut mappings = Vec::new();
-    mappings
-        .try_reserve_exact(payloads.len())
-        .map_err(|_| RelationalTransformError::AllocationFailed)?;
+    reserve_exact(&mut mappings, payloads.len())?;
     let mut start = 0_usize;
     for payload in payloads {
         let end = start.checked_add(payload.bytes.len()).ok_or(
@@ -822,9 +809,7 @@ fn payload_sample_ids(
     payloads: &[LocatedPayload<'_>],
 ) -> Result<Vec<u64>, RelationalTransformError> {
     let mut samples = Vec::new();
-    samples
-        .try_reserve_exact(payloads.len())
-        .map_err(|_| RelationalTransformError::AllocationFailed)?;
+    reserve_exact(&mut samples, payloads.len())?;
     samples.extend(payloads.iter().map(|payload| payload.sample));
     Ok(samples)
 }
@@ -862,14 +847,10 @@ pub(super) fn evaluate_split(
     capture_outputs: bool,
 ) -> Result<EvaluatedSplit, RelationalTransformError> {
     let mut checks = Vec::new();
-    checks
-        .try_reserve_exact(groups.len())
-        .map_err(|_| RelationalTransformError::AllocationFailed)?;
+    reserve_exact(&mut checks, groups.len())?;
     let mut outputs = Vec::new();
     if capture_outputs {
-        outputs
-            .try_reserve_exact(groups.len())
-            .map_err(|_| RelationalTransformError::AllocationFailed)?;
+        reserve_exact(&mut outputs, groups.len())?;
     }
     for (group_index, group) in groups.iter().enumerate() {
         let context = SessionCheckContext {
@@ -1069,11 +1050,11 @@ fn locate_session_seed<'a>(
             )));
         }
     }
-    let Some(seed_end) = rule
+    let seed_end = rule
         .seed_locator
         .value_offset
-        .checked_add(rule.seed_locator.value_length.unwrap_or_default())
-    else {
+        .checked_add(rule.seed_locator.value_length.unwrap_or_default());
+    let Some(seed_end) = seed_end else {
         return Ok(Err(failed_check(
             group,
             Some(seed_sample.sample),
@@ -1132,10 +1113,16 @@ fn locate_session_payloads<'a>(
         )));
     }
     let mut payloads = Vec::new();
-    payloads
-        .try_reserve_exact(payload_matches.len())
-        .map_err(|_| RelationalTransformError::AllocationFailed)?;
+    reserve_exact(&mut payloads, payload_matches.len())?;
     let mut payload_length = 0_usize;
+    let fail = |payloads: &[LocatedPayload<'_>], falsification| -> SessionCheckResult<_> {
+        Ok(Err(failed_check(
+            group,
+            Some(seed.sample),
+            payload_sample_ids(payloads)?,
+            falsification,
+        )))
+    };
     for sample_index in payload_matches {
         let sample = samples
             .get(sample_index)
@@ -1145,53 +1132,32 @@ fn locate_session_payloads<'a>(
         let Some(source_range) =
             payload_source_range(&rule.payload_locator, seed, sample.bytes.len())
         else {
-            return Ok(Err(failed_check(
-                group,
-                Some(seed.sample),
-                payload_sample_ids(&payloads)?,
-                RelationalFalsification::EmptyPayloadRange,
-            )));
+            return fail(&payloads, RelationalFalsification::EmptyPayloadRange);
         };
-        let Some(payload) = sample.bytes.get(source_range.start..source_range.end) else {
-            return Ok(Err(failed_check(
-                group,
-                Some(seed.sample),
-                payload_sample_ids(&payloads)?,
-                RelationalFalsification::EmptyPayloadRange,
-            )));
+        let Some(payload) = sample
+            .bytes
+            .get(source_range.start..source_range.end)
+            .filter(|bytes| !bytes.is_empty())
+        else {
+            return fail(&payloads, RelationalFalsification::EmptyPayloadRange);
         };
-        if payload.is_empty() {
-            return Ok(Err(failed_check(
-                group,
-                Some(seed.sample),
-                payload_sample_ids(&payloads)?,
-                RelationalFalsification::EmptyPayloadRange,
-            )));
-        }
         payload_length = payload_length.checked_add(payload.len()).ok_or(
             RelationalTransformError::InvalidInput("located payload length overflowed"),
         )?;
         if payload_length > limits.max_total_bytes {
-            return Ok(Err(failed_check(
-                group,
-                Some(seed.sample),
-                payload_sample_ids(&payloads)?,
-                RelationalFalsification::EmptyPayloadRange,
-            )));
+            return fail(&payloads, RelationalFalsification::EmptyPayloadRange);
         }
         if rule.payload_locator.declared_length.is_some() {
             let observed =
                 locator_declared_length_value(sample.bytes, &rule.payload_locator, seed.range.end);
             if observed != u64::try_from(payload.len()).ok() {
-                return Ok(Err(failed_check(
-                    group,
-                    Some(seed.sample),
-                    payload_sample_ids(&payloads)?,
+                return fail(
+                    &payloads,
                     RelationalFalsification::PayloadLengthMismatch {
                         expected: payload.len(),
                         observed,
                     },
-                )));
+                );
             }
         }
         payloads.push(LocatedPayload {
@@ -1328,76 +1294,46 @@ fn validate_session_output(
     output: &[u8],
     output_sha256: String,
 ) -> RelationalSessionCheck {
-    let validation = ArtifactValidator::default().validate_as(rule.parser_format, output);
-    match validation {
+    let format = rule.parser_format;
+    let (status, falsification) = match ArtifactValidator::default().validate_as(format, output) {
         ArtifactValidationOutcome::Validated { range, .. }
             if range.offset == 0 && range.length == output.len() =>
         {
-            RelationalSessionCheck {
-                session: group.id.clone(),
-                seed_sample: Some(seed_sample),
-                payload_samples,
-                status: RelationalFitStatus::ConstraintsSatisfied,
-                output_length: Some(output.len()),
-                output_sha256: Some(output_sha256),
-                falsification: None,
-            }
+            (RelationalFitStatus::ConstraintsSatisfied, None)
         }
-        ArtifactValidationOutcome::Validated { range, .. } => failed_check_with_output(
-            group,
-            Some(seed_sample),
-            payload_samples,
-            Some(output.len()),
-            Some(output_sha256),
-            RelationalFalsification::ParserRangeMismatch {
-                format: rule.parser_format,
+        ArtifactValidationOutcome::Validated { range, .. } => (
+            RelationalFitStatus::Contradicted,
+            Some(RelationalFalsification::ParserRangeMismatch {
+                format,
                 offset: range.offset,
                 length: range.length,
-            },
-        ),
-        ArtifactValidationOutcome::BoundaryUnproven { .. } => failed_check_with_output(
-            group,
-            Some(seed_sample),
-            payload_samples,
-            Some(output.len()),
-            Some(output_sha256),
-            RelationalFalsification::BoundaryUnproven {
-                format: rule.parser_format,
-            },
-        ),
-        ArtifactValidationOutcome::Rejected { reason, .. } => failed_check_with_output(
-            group,
-            Some(seed_sample),
-            payload_samples,
-            Some(output.len()),
-            Some(output_sha256),
-            RelationalFalsification::ParserRejected {
-                format: rule.parser_format,
-                reason,
-            },
-        ),
-        ArtifactValidationOutcome::Omitted { reason, .. } => RelationalSessionCheck {
-            session: group.id.clone(),
-            seed_sample: Some(seed_sample),
-            payload_samples,
-            status: RelationalFitStatus::UnresolvedOnBudget,
-            output_length: Some(output.len()),
-            output_sha256: Some(output_sha256),
-            falsification: Some(RelationalFalsification::ParserOmitted {
-                format: rule.parser_format,
-                reason,
             }),
-        },
-        ArtifactValidationOutcome::Unsupported { .. } => failed_check_with_output(
-            group,
-            Some(seed_sample),
-            payload_samples,
-            Some(output.len()),
-            Some(output_sha256),
-            RelationalFalsification::ParserUnsupported {
-                format: rule.parser_format,
-            },
         ),
+        ArtifactValidationOutcome::BoundaryUnproven { .. } => (
+            RelationalFitStatus::Contradicted,
+            Some(RelationalFalsification::BoundaryUnproven { format }),
+        ),
+        ArtifactValidationOutcome::Rejected { reason, .. } => (
+            RelationalFitStatus::Contradicted,
+            Some(RelationalFalsification::ParserRejected { format, reason }),
+        ),
+        ArtifactValidationOutcome::Omitted { reason, .. } => (
+            RelationalFitStatus::UnresolvedOnBudget,
+            Some(RelationalFalsification::ParserOmitted { format, reason }),
+        ),
+        ArtifactValidationOutcome::Unsupported { .. } => (
+            RelationalFitStatus::Contradicted,
+            Some(RelationalFalsification::ParserUnsupported { format }),
+        ),
+    };
+    RelationalSessionCheck {
+        session: group.id.clone(),
+        seed_sample: Some(seed_sample),
+        payload_samples,
+        status,
+        output_length: Some(output.len()),
+        output_sha256: Some(output_sha256),
+        falsification,
     }
 }
 
@@ -1427,21 +1363,19 @@ fn apply_transform(
         ));
     }
     let mut output = Vec::new();
-    output
-        .try_reserve_exact(total_length)
-        .map_err(|_| RelationalTransformError::AllocationFailed)?;
+    reserve_exact(&mut output, total_length)?;
     for payload in payloads {
         output.extend_from_slice(payload.bytes);
     }
     let operation = operation_template.sha256_counter_xor();
-    match reset {
+    let outcome = match reset {
         RelationalCounterReset::Continuous => run_transform_slices(
             std::iter::once(output.as_mut_slice()),
             seed,
             operation,
             max_output_bytes,
             work_limit,
-        ),
+        )?,
         RelationalCounterReset::PerRecord => run_transform_per_record(
             &mut output,
             payloads,
@@ -1449,9 +1383,9 @@ fn apply_transform(
             operation,
             max_output_bytes,
             work_limit,
-        ),
-    }
-    .map(|outcome| finish_transform_output(output, outcome))
+        )?,
+    };
+    Ok(finish_transform_output(output, outcome))
 }
 
 struct TransformSliceOutcome {
@@ -1489,8 +1423,35 @@ impl TransformOutput {
     }
 }
 
+fn run_transform_step(
+    slice: &mut [u8],
+    seed: &[u8],
+    operation: RelationalSha256CounterXor,
+    max_output_bytes: usize,
+    work_limit: usize,
+    work_bytes: &mut usize,
+) -> Result<Option<StepFailure>, RelationalTransformError> {
+    let outcome = derivation::run_sha256_counter_xor_in_place(
+        slice,
+        seed,
+        operation.initial_counter,
+        operation.counter_width,
+        operation.counter_byte_order,
+        operation.seed_order,
+        max_output_bytes,
+        work_limit.saturating_sub(*work_bytes),
+    )?;
+    *work_bytes =
+        work_bytes
+            .checked_add(outcome.work_bytes)
+            .ok_or(RelationalTransformError::InvalidPlan(
+                "relational transform work overflowed",
+            ))?;
+    Ok(outcome.failure)
+}
+
 fn run_transform_per_record(
-    output: &mut [u8],
+    mut output: &mut [u8],
     payloads: &[LocatedPayload<'_>],
     seed: &[u8],
     operation: RelationalSha256CounterXor,
@@ -1498,32 +1459,22 @@ fn run_transform_per_record(
     work_limit: usize,
 ) -> Result<TransformSliceOutcome, RelationalTransformError> {
     let mut work_bytes = 0_usize;
-    let mut remaining_output = output;
     for payload in payloads {
-        let (segment, rest) = remaining_output
-            .split_at_mut_checked(payload.bytes.len())
-            .ok_or(RelationalTransformError::InvalidInput(
-                "payload output buffer length mismatched",
-            ))?;
-        remaining_output = rest;
-        let remaining_work = work_limit.saturating_sub(work_bytes);
-        let outcome = derivation::run_sha256_counter_xor_in_place(
+        let (segment, rest) = output.split_at_mut_checked(payload.bytes.len()).ok_or(
+            RelationalTransformError::InvalidInput("payload output buffer length mismatched"),
+        )?;
+        output = rest;
+        if let Some(failure) = run_transform_step(
             segment,
             seed,
-            operation.initial_counter,
-            operation.counter_width,
-            operation.counter_byte_order,
-            operation.seed_order,
+            operation,
             max_output_bytes,
-            remaining_work,
-        )?;
-        work_bytes = work_bytes.checked_add(outcome.work_bytes).ok_or(
-            RelationalTransformError::InvalidPlan("relational transform work overflowed"),
-        )?;
-        if outcome.failure.is_some() {
+            work_limit,
+            &mut work_bytes,
+        )? {
             return Ok(TransformSliceOutcome {
                 work_bytes,
-                failure: outcome.failure,
+                failure: Some(failure),
             });
         }
     }
@@ -1542,24 +1493,17 @@ fn run_transform_slices<'a>(
 ) -> Result<TransformSliceOutcome, RelationalTransformError> {
     let mut work_bytes = 0_usize;
     for slice in slices {
-        let remaining_work = work_limit.saturating_sub(work_bytes);
-        let outcome = derivation::run_sha256_counter_xor_in_place(
+        if let Some(failure) = run_transform_step(
             slice,
             seed,
-            operation.initial_counter,
-            operation.counter_width,
-            operation.counter_byte_order,
-            operation.seed_order,
+            operation,
             max_output_bytes,
-            remaining_work,
-        )?;
-        work_bytes = work_bytes.checked_add(outcome.work_bytes).ok_or(
-            RelationalTransformError::InvalidPlan("relational transform work overflowed"),
-        )?;
-        if outcome.failure.is_some() {
+            work_limit,
+            &mut work_bytes,
+        )? {
             return Ok(TransformSliceOutcome {
                 work_bytes,
-                failure: outcome.failure,
+                failure: Some(failure),
             });
         }
     }
@@ -1608,9 +1552,7 @@ fn locator_matches(
 ) -> Result<Vec<usize>, RelationalTransformError> {
     if let Some(index) = index {
         let mut marker = Vec::new();
-        marker
-            .try_reserve_exact(locator.marker.len())
-            .map_err(|_| RelationalTransformError::AllocationFailed)?;
+        reserve_exact(&mut marker, locator.marker.len())?;
         marker.extend_from_slice(&locator.marker);
         let selector = Selector {
             direction: locator.direction,
@@ -1621,16 +1563,12 @@ fn locator_matches(
             return Ok(Vec::new());
         };
         let mut retained = Vec::new();
-        retained
-            .try_reserve_exact(matches.len())
-            .map_err(|_| RelationalTransformError::AllocationFailed)?;
+        reserve_exact(&mut retained, matches.len())?;
         retained.extend_from_slice(matches);
         return Ok(retained);
     }
     let mut retained = Vec::new();
-    retained
-        .try_reserve_exact(group.sample_indices.len())
-        .map_err(|_| RelationalTransformError::AllocationFailed)?;
+    reserve_exact(&mut retained, group.sample_indices.len())?;
     for sample_index in &group.sample_indices {
         let matches = samples.get(*sample_index).is_some_and(|sample| {
             sample.context.direction == locator.direction

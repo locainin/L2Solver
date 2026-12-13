@@ -1,28 +1,36 @@
 use super::{Case, Edge, EvidenceError, EvidenceStatus, SourceRange};
 
+fn make_edge(from: u64, to: u64, relation: &str, status: EvidenceStatus, reason: &str) -> Edge {
+    Edge {
+        from,
+        to,
+        relation: relation.to_owned(),
+        status,
+        reason: reason.to_owned(),
+    }
+}
+
 #[test]
 fn edge_index_tracks_large_relation_sets_and_statuses() -> Result<(), EvidenceError> {
     let mut case = Case::new();
     let from = case.add_bytes_node("index_test", b"from", Vec::new(), serde_json::json!({}))?;
     let to = case.add_bytes_node("index_test", b"to", Vec::new(), serde_json::json!({}))?;
-
     for value in 0..65_536 {
-        case.add_edge(Edge {
+        case.add_edge(make_edge(
             from,
             to,
-            relation: format!("relation-{value}"),
-            status: EvidenceStatus::Observed,
-            reason: "large relation index".to_owned(),
-        })?;
+            &format!("relation-{value}"),
+            EvidenceStatus::Observed,
+            "large relation index",
+        ))?;
     }
-    case.add_edge(Edge {
+    case.add_edge(make_edge(
         from,
         to,
-        relation: "relation-65535".to_owned(),
-        status: EvidenceStatus::Hypothesis,
-        reason: "status is part of the relation identity".to_owned(),
-    })?;
-
+        "relation-65535",
+        EvidenceStatus::Hypothesis,
+        "status is part of the relation identity",
+    ))?;
     assert_eq!(case.edge_index.len(), 2 * 65_537);
     assert!(case.has_edge(from, to, "relation-65535", EvidenceStatus::Observed));
     assert!(case.has_edge(from, to, "relation-65535", EvidenceStatus::Hypothesis));
@@ -32,112 +40,108 @@ fn edge_index_tracks_large_relation_sets_and_statuses() -> Result<(), EvidenceEr
         "relation-65535",
         EvidenceStatus::ConstraintSatisfied
     ));
-
     Ok(())
 }
 
 #[test]
-fn exact_edge_lookup_checks_text_after_a_hash_collision() -> Result<(), EvidenceError> {
-    let mut case = Case::new();
-    let from = case.add_node("from", None, Vec::new(), serde_json::json!({}))?;
-    let to = case.add_node("to", None, Vec::new(), serde_json::json!({}))?;
-    let first = Edge {
+fn exact_and_coarse_edge_lookups_resolve_hash_collisions() -> Result<(), EvidenceError> {
+    let mut exact = Case::new();
+    let from = exact.add_node("from", None, Vec::new(), serde_json::json!({}))?;
+    let to = exact.add_node("to", None, Vec::new(), serde_json::json!({}))?;
+    let first = make_edge(
         from,
         to,
-        relation: "supports".to_owned(),
-        status: EvidenceStatus::Observed,
-        reason: "first reason".to_owned(),
-    };
-    let second = Edge {
-        reason: "different reason".to_owned(),
-        ..first.clone()
-    };
-    case.add_edge(first.clone())?;
-    case.add_edge(second)?;
-
+        "supports",
+        EvidenceStatus::Observed,
+        "first reason",
+    );
+    let second = make_edge(
+        from,
+        to,
+        "supports",
+        EvidenceStatus::Observed,
+        "different reason",
+    );
+    exact.add_edge(first.clone())?;
+    exact.add_edge(second)?;
     // Put a different edge at the hash head to exercise collision resolution
-    let key = super::edge_index_key(&case.edge_hash, &first, true);
-    case.edge_index.insert(key, 1);
-    let link = case
+    let key = super::edge_index_key(&exact.edge_hash, &first, true);
+    exact.edge_index.insert(key, 1);
+    exact
         .edge_links
         .get_mut(1)
-        .ok_or(EvidenceError::InvalidJson)?;
-    link.exact = 1;
-    assert!(case.contains_exact_edge(
+        .ok_or(EvidenceError::InvalidJson)?
+        .exact = 1;
+    assert!(exact.contains_exact_edge(
         from,
         to,
         "supports",
         EvidenceStatus::Observed,
         "first reason"
     ));
-    assert!(!case.contains_exact_edge(from, to, "supports", EvidenceStatus::Observed, "missing"));
-    Ok(())
-}
+    assert!(!exact.contains_exact_edge(from, to, "supports", EvidenceStatus::Observed, "missing"));
 
-#[test]
-fn coarse_edge_lookup_checks_relation_after_a_hash_collision() -> Result<(), EvidenceError> {
-    let mut case = Case::new();
-    let from = case.add_node("from", None, Vec::new(), serde_json::json!({}))?;
-    let to = case.add_node("to", None, Vec::new(), serde_json::json!({}))?;
-    let first = Edge {
+    let mut coarse = Case::new();
+    let from = coarse.add_node("from", None, Vec::new(), serde_json::json!({}))?;
+    let to = coarse.add_node("to", None, Vec::new(), serde_json::json!({}))?;
+    let first = make_edge(
         from,
         to,
-        relation: "parsed_as".to_owned(),
-        status: EvidenceStatus::Observed,
-        reason: "first relation".to_owned(),
-    };
-    let second = Edge {
-        relation: "contains_member".to_owned(),
-        ..first.clone()
-    };
-    case.add_edge(first.clone())?;
-    case.add_edge(second)?;
-
+        "parsed_as",
+        EvidenceStatus::Observed,
+        "first relation",
+    );
+    let second = make_edge(
+        from,
+        to,
+        "contains_member",
+        EvidenceStatus::Observed,
+        "first relation",
+    );
+    coarse.add_edge(first.clone())?;
+    coarse.add_edge(second)?;
     // Put a different relation at the collision-chain head
-    let key = super::edge_index_key(&case.edge_hash, &first, false);
-    case.edge_index.insert(key, 1);
-    case.edge_links
+    let key = super::edge_index_key(&coarse.edge_hash, &first, false);
+    coarse.edge_index.insert(key, 1);
+    coarse
+        .edge_links
         .get_mut(1)
         .ok_or(EvidenceError::InvalidJson)?
         .coarse = 0;
-    assert!(!case.has_edge(from, to, "parsed_as", EvidenceStatus::Observed));
-    let link = case
+    assert!(!coarse.has_edge(from, to, "parsed_as", EvidenceStatus::Observed));
+    coarse
         .edge_links
         .get_mut(1)
-        .ok_or(EvidenceError::InvalidJson)?;
-    link.coarse = 1;
-    assert!(case.has_edge(from, to, "parsed_as", EvidenceStatus::Observed));
+        .ok_or(EvidenceError::InvalidJson)?
+        .coarse = 1;
+    assert!(coarse.has_edge(from, to, "parsed_as", EvidenceStatus::Observed));
     Ok(())
 }
 
-#[test]
-fn inconsistent_blob_byte_total_is_fatal_not_a_quota_omission()
--> Result<(), Box<dyn std::error::Error>> {
-    let mut case = Case::new();
-    case.add_bytes_node("sample", b"blob", Vec::new(), serde_json::json!({}))?;
-    case.blob_bytes += 1;
-
+fn assert_fatal_inconsistent(
+    case: &Case,
+    field: &'static str,
+) -> Result<(), Box<dyn std::error::Error>> {
     let error = case
         .validate()
         .err()
         .ok_or_else(|| std::io::Error::other("the cached total was accepted"))?;
-    assert_eq!(
-        error,
-        EvidenceError::InconsistentResourceCount {
-            field: "blob bytes",
-        }
-    );
+    assert_eq!(error, EvidenceError::InconsistentResourceCount { field });
     assert_eq!(crate::recovery::classify_case_evidence_quota(&error), None);
-
     Ok(())
 }
 
 #[test]
-fn inconsistent_source_range_total_is_fatal_not_a_quota_omission()
+fn inconsistent_cached_totals_are_fatal_not_quota_omissions()
 -> Result<(), Box<dyn std::error::Error>> {
-    let mut case = Case::new();
-    let source = case.add_source("sample.bin", "file", 4, &crate::sha256(b"data"), None)?;
-    case.add_node(
+    let mut blobs = Case::new();
+    blobs.add_bytes_node("sample", b"blob", Vec::new(), serde_json::json!({}))?;
+    blobs.blob_bytes += 1;
+    assert_fatal_inconsistent(&blobs, "blob bytes")?;
+
+    let mut ranges = Case::new();
+    let source = ranges.add_source("sample.bin", "file", 4, &crate::sha256(b"data"), None)?;
+    ranges.add_node(
         "sample",
         None,
         vec![SourceRange {
@@ -148,19 +152,6 @@ fn inconsistent_source_range_total_is_fatal_not_a_quota_omission()
         }],
         serde_json::json!({}),
     )?;
-    case.range_count += 1;
-
-    let error = case
-        .validate()
-        .err()
-        .ok_or_else(|| std::io::Error::other("the cached total was accepted"))?;
-    assert_eq!(
-        error,
-        EvidenceError::InconsistentResourceCount {
-            field: "source ranges",
-        }
-    );
-    assert_eq!(crate::recovery::classify_case_evidence_quota(&error), None);
-
-    Ok(())
+    ranges.range_count += 1;
+    assert_fatal_inconsistent(&ranges, "source ranges")
 }

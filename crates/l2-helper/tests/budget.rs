@@ -6,56 +6,45 @@ use l2_helper::{
 };
 
 #[test]
-fn session_limits_checked_capture_starts() {
-    assert!(SessionLimits::new(1, 1, Duration::from_secs(1)).is_ok());
+fn session_limits_validate_bounds_and_ceilings() -> Result<(), BudgetError> {
+    let one_sec = Duration::from_secs(1);
+    assert!(SessionLimits::new(1, 1, one_sec).is_ok());
+    let max = SessionLimits::new(MAX_SESSION_FRAMES, MAX_SESSION_BYTES, MAX_SESSION_DURATION)?;
     assert_eq!(
-        SessionLimits::new(0, 1, Duration::from_secs(1)),
-        Err(BudgetError::ZeroFrameLimit)
+        (max.max_frames(), max.max_bytes(), max.duration()),
+        (MAX_SESSION_FRAMES, MAX_SESSION_BYTES, MAX_SESSION_DURATION)
     );
-    assert_eq!(
-        SessionLimits::new(1, 0, Duration::from_secs(1)),
-        Err(BudgetError::ZeroByteLimit)
-    );
-    assert_eq!(
-        SessionLimits::new(1, 1, Duration::ZERO),
-        Err(BudgetError::DurationTooShort)
-    );
-}
 
-#[test]
-fn session_limits_accept_ceilings_and_reject_each_excess() -> Result<(), BudgetError> {
-    let limits = SessionLimits::new(MAX_SESSION_FRAMES, MAX_SESSION_BYTES, MAX_SESSION_DURATION)?;
-    assert_eq!(limits.max_frames(), MAX_SESSION_FRAMES);
-    assert_eq!(limits.max_bytes(), MAX_SESSION_BYTES);
-    assert_eq!(limits.duration(), MAX_SESSION_DURATION);
-
-    assert_eq!(
-        SessionLimits::new(MAX_SESSION_FRAMES + 1, 1, Duration::from_secs(1)),
-        Err(BudgetError::FrameLimit)
-    );
-    assert_eq!(
-        SessionLimits::new(1, MAX_SESSION_BYTES + 1, Duration::from_secs(1)),
-        Err(BudgetError::ByteLimit)
-    );
-    assert_eq!(
-        SessionLimits::new(1, 1, MAX_SESSION_DURATION + Duration::from_nanos(1)),
-        Err(BudgetError::DurationTooLong)
-    );
-    assert_eq!(
-        SessionLimits::new(1, 1, Duration::from_secs(1) - Duration::from_nanos(1)),
-        Err(BudgetError::DurationTooShort)
-    );
+    for (frames, bytes, duration, expected) in [
+        (0, 1, one_sec, BudgetError::ZeroFrameLimit),
+        (1, 0, one_sec, BudgetError::ZeroByteLimit),
+        (1, 1, Duration::ZERO, BudgetError::DurationTooShort),
+        (
+            1,
+            1,
+            Duration::from_nanos(999_999_999),
+            BudgetError::DurationTooShort,
+        ),
+        (MAX_SESSION_FRAMES + 1, 1, one_sec, BudgetError::FrameLimit),
+        (1, MAX_SESSION_BYTES + 1, one_sec, BudgetError::ByteLimit),
+        (
+            1,
+            1,
+            MAX_SESSION_DURATION + Duration::from_nanos(1),
+            BudgetError::DurationTooLong,
+        ),
+    ] {
+        assert_eq!(SessionLimits::new(frames, bytes, duration), Err(expected));
+    }
     Ok(())
 }
 
 #[test]
 fn session_budget_accounts_without_overflow() -> Result<(), Box<dyn std::error::Error>> {
-    let limits = SessionLimits::new(2, 4, Duration::from_secs(1))?;
-    let mut budget = SessionBudget::start(limits);
+    let mut budget = SessionBudget::start(SessionLimits::new(2, 4, Duration::from_secs(1))?);
     budget.reserve(3)?;
     budget.commit(3)?;
-    assert_eq!(budget.frames(), 1);
-    assert_eq!(budget.bytes(), 3);
+    assert_eq!((budget.frames(), budget.bytes()), (1, 3));
     assert_eq!(budget.reserve(2), Err(BudgetError::FrameWouldExceedBytes));
     assert_eq!(budget.reserve(1), Ok(()));
     budget.commit(1)?;

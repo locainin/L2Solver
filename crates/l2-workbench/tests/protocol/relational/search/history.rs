@@ -7,7 +7,8 @@ use super::{
 };
 use l2_workbench::protocol::{
     RelationalCandidateEvaluationReport, RelationalRecordSample, RelationalReplayHistory,
-    RelationalTransformRule, infer_relational_transform_candidates_with_evaluator_and_history,
+    RelationalSha256CounterXor, RelationalTransformRule,
+    infer_relational_transform_candidates_with_evaluator_and_history,
 };
 use std::convert::Infallible;
 
@@ -41,20 +42,27 @@ fn search(
     Ok((report, evaluated))
 }
 
+fn wide_same_message_plan() -> RelationalTransformPlan {
+    let mut plan = same_message_plan();
+    plan.limits.max_candidates = 2_048;
+    plan
+}
+
+fn set_op(rule: &mut RelationalTransformRule, f: impl FnOnce(&mut RelationalSha256CounterXor)) {
+    let RelationalOperationTemplate::Sha256CounterXor(ref mut op) = rule.operation;
+    f(op);
+}
+
 fn checkpoint_history() -> TestResult<(RelationalReplayHistory, RelationalTransformRule)> {
     let records = same_message_sessions()?;
     let samples = borrow_samples(&records)?;
-    let mut plan = same_message_plan();
-    plan.limits.max_candidates = 2_048;
     let mut history = RelationalReplayHistory::new(1024 * 1024);
-    let (first, _) = search(&samples, &plan, Some(&mut history))?;
+    let (first, _) = search(&samples, &wide_same_message_plan(), Some(&mut history))?;
     let published = first
         .report
         .candidates
         .iter()
-        .find(|candidate| {
-            candidate.status == RelationalTransformStatus::HeldoutConstraintsSatisfied
-        })
+        .find(|c| c.status == RelationalTransformStatus::HeldoutConstraintsSatisfied)
         .ok_or("checkpoint fixture has no fully supported rule")?
         .rule
         .clone();
@@ -62,32 +70,42 @@ fn checkpoint_history() -> TestResult<(RelationalReplayHistory, RelationalTransf
     Ok((history, published))
 }
 
-#[test]
-fn saved_history_rebuilds_lookup_and_preserves_conclusive_replay_results() -> TestResult<()> {
-    let (history, published) = checkpoint_history()?;
-    let storage = history.storage_bytes();
-    let complete = history.is_complete();
-    let encoded = serde_json::to_vec(&history)?;
-    drop(history);
-    let mut restored: RelationalReplayHistory = serde_json::from_slice(&encoded)?;
-    assert_eq!(restored.storage_bytes(), storage);
-    assert_eq!(restored.is_complete(), complete);
-
+fn eight_byte_sample_rule() -> TestResult<RelationalTransformRule> {
     let records = same_message_sessions()?;
-    let samples = borrow_samples(&records)?;
-    let mut plan = same_message_plan();
-    plan.limits.max_candidates = 2_048;
-    let (report, evaluated) = search(&samples, &plan, Some(&mut restored))?;
-    assert!(report.history_reused_rejections > 0);
-    assert!(report.history_reused_published > 0);
-    assert!(!evaluated.contains(&published));
-    Ok(())
+    let (report, _) = search(&borrow_samples(&records)?, &same_message_plan(), None)?;
+    let mut rule = report
+        .report
+        .candidates
+        .first()
+        .ok_or("missing rule")?
+        .rule
+        .clone();
+    set_op(&mut rule, |op| op.counter_width = CounterWidth::EightBytes);
+    Ok(rule)
 }
 
 #[test]
-fn saved_history_rejects_changed_versions_capacities_and_repeated_rules() -> TestResult<()> {
-    let (history, _) = checkpoint_history()?;
+fn saved_history_roundtrips_and_rejects_corrupted_headers_or_duplicates() -> TestResult<()> {
+    let (history, published) = checkpoint_history()?;
+    let (storage, complete) = (history.storage_bytes(), history.is_complete());
+    let encoded = serde_json::to_vec(&history)?;
     let original = serde_json::to_value(&history)?;
+    drop(history);
+
+    let mut restored: RelationalReplayHistory = serde_json::from_slice(&encoded)?;
+    assert_eq!(
+        (restored.storage_bytes(), restored.is_complete()),
+        (storage, complete)
+    );
+    let records = same_message_sessions()?;
+    let (report, evaluated) = search(
+        &borrow_samples(&records)?,
+        &wide_same_message_plan(),
+        Some(&mut restored),
+    )?;
+    assert!(report.history_reused_rejections > 0 && report.history_reused_published > 0);
+    assert!(!evaluated.contains(&published));
+
     for (field, value) in [
         ("version", serde_json::json!(999)),
         ("max_bytes", serde_json::json!(0)),
@@ -100,8 +118,7 @@ fn saved_history_rejects_changed_versions_capacities_and_repeated_rules() -> Tes
     let mut repeated = original;
     let entries = repeated
         .get_mut("entries")
-        .ok_or("missing history entries")?
-        .as_array_mut()
+        .and_then(serde_json::Value::as_array_mut)
         .ok_or("missing history entries")?;
     entries.push(entries.first().ok_or("history has no saved rule")?.clone());
     let count = entries.len();
@@ -133,10 +150,14 @@ fn widened_search_reuses_completed_rejections_without_counting_them_as_attempts(
     let (continued, _) = search(&samples, &deep, Some(&mut history))?;
     let (fresh, _) = search(&samples, &deep, None)?;
 
-    assert!(first.report.candidates_examined > 0);
-    assert!(continued.history_reused_rejections > 0);
-    assert_eq!(continued.history_reused_published, 0);
-    assert_eq!(continued.history_recording_omissions, 0);
+    assert!(first.report.candidates_examined > 0 && continued.history_reused_rejections > 0);
+    assert_eq!(
+        (
+            continued.history_reused_published,
+            continued.history_recording_omissions
+        ),
+        (0, 0)
+    );
     assert!(history.is_complete());
     assert!(continued.report.candidates_examined < fresh.report.candidates_examined);
     assert_eq!(
@@ -159,63 +180,52 @@ fn widened_search_reuses_completed_rejections_without_counting_them_as_attempts(
 fn only_exactly_published_rules_are_skipped_and_unpublished_support_is_retried() -> TestResult<()> {
     let records = same_message_sessions()?;
     let samples = borrow_samples(&records)?;
-    let mut plan = same_message_plan();
-    plan.limits.max_candidates = 2_048;
+    let plan = wide_same_message_plan();
     let mut history = RelationalReplayHistory::new(1024 * 1024);
     let (first, _) = search(&samples, &plan, Some(&mut history))?;
     let valid = first
         .report
         .candidates
         .iter()
-        .find(|candidate| {
-            candidate.status == RelationalTransformStatus::HeldoutConstraintsSatisfied
-        })
+        .find(|c| c.status == RelationalTransformStatus::HeldoutConstraintsSatisfied)
         .ok_or("expected a fully supported frozen rule")?
         .rule
         .clone();
 
     // Distinct locator bytes and each transform parameter must stay distinct
-    let mut variants = Vec::new();
-    let mut variant = valid.clone();
-    variant.seed_locator.marker.push(0xff);
-    variants.push(variant);
-    let mut variant = valid.clone();
-    variant.payload_locator.marker.push(0xff);
-    variants.push(variant);
-    let mut variant = valid.clone();
-    variant.seed_locator.value_offset += 1;
-    variants.push(variant);
-    let mut variant = valid.clone();
-    let RelationalOperationTemplate::Sha256CounterXor(mut operation) = variant.operation;
-    operation.initial_counter += 1;
-    variant.operation = RelationalOperationTemplate::Sha256CounterXor(operation);
-    variants.push(variant);
-    let mut variant = valid.clone();
-    let RelationalOperationTemplate::Sha256CounterXor(mut operation) = variant.operation;
-    operation.counter_width = CounterWidth::TwoBytes;
-    operation.counter_byte_order = CounterByteOrder::LittleEndian;
-    operation.seed_order = SeedCounterOrder::CounterThenSeed;
-    variant.operation = RelationalOperationTemplate::Sha256CounterXor(operation);
-    variants.push(variant);
-    let mut variant = valid.clone();
-    variant.counter_reset = RelationalCounterReset::PerRecord;
-    variant.parser_scope = RelationalParserScope::AcrossSessions;
-    variant.parser_format = ArtifactValidationFormat::Png;
-    variants.push(variant);
-    for variant in &variants {
-        assert!(history.register_published_rule(variant));
+    let mutators: [fn(&mut RelationalTransformRule); 6] = [
+        |r| r.seed_locator.marker.push(0xff),
+        |r| r.payload_locator.marker.push(0xff),
+        |r| r.seed_locator.value_offset += 1,
+        |r| set_op(r, |op| op.initial_counter += 1),
+        |r| {
+            set_op(r, |op| {
+                op.counter_width = CounterWidth::TwoBytes;
+                op.counter_byte_order = CounterByteOrder::LittleEndian;
+                op.seed_order = SeedCounterOrder::CounterThenSeed;
+            });
+        },
+        |r| {
+            r.counter_reset = RelationalCounterReset::PerRecord;
+            r.parser_scope = RelationalParserScope::AcrossSessions;
+            r.parser_format = ArtifactValidationFormat::Png;
+        },
+    ];
+    for mutate in mutators {
+        let mut variant = valid.clone();
+        mutate(&mut variant);
+        assert!(history.register_published_rule(&variant));
     }
 
-    let (unpublished, unpublished_evaluated) = search(&samples, &plan, Some(&mut history))?;
-    assert!(unpublished_evaluated.contains(&valid));
-
+    let (unpublished, unpublished_eval) = search(&samples, &plan, Some(&mut history))?;
+    assert!(unpublished_eval.contains(&valid));
     assert!(history.register_published_rule(&valid));
-    let (published, published_evaluated) = search(&samples, &plan, Some(&mut history))?;
+    let (published, published_eval) = search(&samples, &plan, Some(&mut history))?;
     assert_eq!(
         published.history_reused_published,
         unpublished.history_reused_published + 1
     );
-    assert!(!published_evaluated.contains(&valid));
+    assert!(!published_eval.contains(&valid));
     assert_eq!(
         published.report.candidates_examined + 1,
         unpublished.report.candidates_examined
@@ -224,31 +234,24 @@ fn only_exactly_published_rules_are_skipped_and_unpublished_support_is_retried()
 }
 
 #[test]
-fn heldout_contradictions_are_reused_after_a_completed_replay() -> TestResult<()> {
-    let records = synthetic_sessions(true)?;
-    let samples = borrow_samples(&records)?;
-    let plan = search_plan();
-    let mut history = RelationalReplayHistory::new(16 * 1024 * 1024);
-    let (first, _) = search(&samples, &plan, Some(&mut history))?;
+fn heldout_contradictions_reuse_while_work_limited_and_mixed_unresolved_retry() -> TestResult<()> {
+    // 1. Held-out contradictions are reused after a completed replay
+    let bad_records = synthetic_sessions(true)?;
+    let bad_samples = borrow_samples(&bad_records)?;
+    let mut big_history = RelationalReplayHistory::new(16 * 1024 * 1024);
+    let (first, _) = search(&bad_samples, &search_plan(), Some(&mut big_history))?;
     let rejected = first
         .report
         .candidates
         .iter()
-        .find(|candidate| {
-            candidate.status == RelationalTransformStatus::ContradictedByHeldoutSession
-        })
+        .find(|c| c.status == RelationalTransformStatus::ContradictedByHeldoutSession)
         .ok_or("expected a held-out contradiction")?
         .rule
         .clone();
+    let (second, evaluated) = search(&bad_samples, &search_plan(), Some(&mut big_history))?;
+    assert!(second.history_reused_rejections > 0 && !evaluated.contains(&rejected));
 
-    let (second, evaluated) = search(&samples, &plan, Some(&mut history))?;
-    assert!(second.history_reused_rejections > 0);
-    assert!(!evaluated.contains(&rejected));
-    Ok(())
-}
-
-#[test]
-fn work_limited_candidates_are_retried_after_the_budget_increases() -> TestResult<()> {
+    // 2. Work-limited candidates are retried after the budget increases
     let records = same_message_sessions()?;
     let samples = borrow_samples(&records)?;
     let mut limited = same_message_plan();
@@ -257,22 +260,29 @@ fn work_limited_candidates_are_retried_after_the_budget_increases() -> TestResul
     let (first, _) = search(&samples, &limited, Some(&mut history))?;
     let (retry, _) = search(&samples, &limited, Some(&mut history))?;
     assert!(first.report.candidates_examined > 0);
-    assert_eq!(retry.history_reused_rejections, 0);
     assert_eq!(
-        retry.report.candidates_examined,
-        first.report.candidates_examined
+        (
+            retry.history_reused_rejections,
+            retry.report.candidates_examined
+        ),
+        (0, first.report.candidates_examined)
     );
-
     let (widened, _) = search(&samples, &same_message_plan(), Some(&mut history))?;
-    assert_eq!(widened.history_reused_rejections, 0);
     assert_eq!(
-        widened.report.candidates_examined,
-        retry.report.candidates_examined
+        (
+            widened.history_reused_rejections,
+            widened.report.candidates_examined
+        ),
+        (0, retry.report.candidates_examined)
     );
     assert!(widened.report.work_bytes > retry.report.work_bytes);
-    assert!(widened.report.candidates.iter().any(|candidate| {
-        candidate.status == RelationalTransformStatus::HeldoutConstraintsSatisfied
-    }));
+    assert!(
+        widened
+            .report
+            .candidates
+            .iter()
+            .any(|c| c.status == RelationalTransformStatus::HeldoutConstraintsSatisfied)
+    );
     Ok(())
 }
 
@@ -284,8 +294,12 @@ fn mixed_contradiction_and_unresolved_sessions_are_replayed() -> TestResult<()> 
     let mut extra_two = records.get(1).ok_or("missing second session")?.clone();
     extra_two.0 = 6;
     records.extend([extra_one, extra_two]);
-    let (_, _, second_bytes) = records.get_mut(1).ok_or("missing discovery session")?;
-    *second_bytes.get_mut(4).ok_or("missing ciphertext")? ^= 0xff;
+    *records
+        .get_mut(1)
+        .ok_or("missing discovery session")?
+        .2
+        .get_mut(4)
+        .ok_or("missing ciphertext")? ^= 0xff;
     let samples = borrow_samples(&records)?;
     let mut full_plan = same_message_plan();
     full_plan.limits.max_sessions = 6;
@@ -297,10 +311,10 @@ fn mixed_contradiction_and_unresolved_sessions_are_replayed() -> TestResult<()> 
         limited.limits.max_work_bytes = budget;
         let mut history = RelationalReplayHistory::new(1024 * 1024);
         let (report, _) = search(&samples, &limited, Some(&mut history))?;
-        if let Some(candidate) = report.report.candidates.iter().find(|candidate| {
-            candidate.status == RelationalTransformStatus::DiscoveryContradicted
-                && !candidate.discovery.unresolved_sessions.is_empty()
-                && !candidate.discovery.contradicted_sessions.is_empty()
+        if let Some(candidate) = report.report.candidates.iter().find(|c| {
+            c.status == RelationalTransformStatus::DiscoveryContradicted
+                && !c.discovery.unresolved_sessions.is_empty()
+                && !c.discovery.contradicted_sessions.is_empty()
         }) {
             target = Some((candidate.rule.clone(), history));
             break;
@@ -313,65 +327,58 @@ fn mixed_contradiction_and_unresolved_sessions_are_replayed() -> TestResult<()> 
 }
 
 #[test]
-fn full_history_declines_entries_without_suppressing_future_attempts() -> TestResult<()> {
+fn bounded_and_distinct_cohort_histories_preserve_storage_and_isolation() -> TestResult<()> {
     let records = same_message_sessions()?;
     let samples = borrow_samples(&records)?;
     let plan = same_message_plan();
-    let mut history = RelationalReplayHistory::new(0);
-    let (first, _) = search(&samples, &plan, Some(&mut history))?;
-    let (second, _) = search(&samples, &plan, Some(&mut history))?;
-    assert!(first.history_recording_omissions > 0);
-    assert!(!history.is_complete());
-    assert_eq!(second.history_reused_rejections, 0);
+
+    // 1. Zero-capacity history declines entries without suppressing future attempts
+    let mut zero = RelationalReplayHistory::new(0);
+    let (first, _) = search(&samples, &plan, Some(&mut zero))?;
+    let (second, _) = search(&samples, &plan, Some(&mut zero))?;
+    assert!(first.history_recording_omissions > 0 && !zero.is_complete());
     assert_eq!(
-        second.report.candidates_examined,
-        first.report.candidates_examined
+        (
+            second.history_reused_rejections,
+            second.report.candidates_examined
+        ),
+        (0, first.report.candidates_examined)
     );
-    if let Some(candidate) = first.report.candidates.first() {
-        assert!(!history.register_published_rule(&candidate.rule));
+    if let Some(c) = first.report.candidates.first() {
+        assert!(!zero.register_published_rule(&c.rule));
     }
-    Ok(())
-}
 
-#[test]
-fn partially_full_history_respects_its_byte_bound_and_replays_unrecorded_rules() -> TestResult<()> {
-    let records = same_message_sessions()?;
-    let samples = borrow_samples(&records)?;
-    let plan = same_message_plan();
-    let mut history = RelationalReplayHistory::new(1_024);
-    let (first, _) = search(&samples, &plan, Some(&mut history))?;
-    assert!(first.history_recording_omissions > 0);
-    assert!(!history.is_complete());
-    assert!(history.storage_bytes() <= 1_024);
-
-    let (second, _) = search(&samples, &plan, Some(&mut history))?;
-    assert!(second.history_reused_rejections > 0);
-    assert!(second.history_recording_omissions > 0);
-    assert_eq!(
-        second.report.candidates_examined + second.history_reused_rejections,
-        first.report.candidates_examined
+    // 2. Partially full history stays within its byte bound and replays unrecorded rules
+    let mut partial = RelationalReplayHistory::new(1_024);
+    let (p1, _) = search(&samples, &plan, Some(&mut partial))?;
+    assert!(
+        p1.history_recording_omissions > 0
+            && !partial.is_complete()
+            && partial.storage_bytes() <= 1_024
     );
-    assert!(history.storage_bytes() <= 1_024);
-
-    if let Some(candidate) = first.report.candidates.first() {
-        let mut oversized = candidate.rule.clone();
+    let (p2, _) = search(&samples, &plan, Some(&mut partial))?;
+    assert!(p2.history_reused_rejections > 0 && p2.history_recording_omissions > 0);
+    assert_eq!(
+        p2.report.candidates_examined + p2.history_reused_rejections,
+        p1.report.candidates_examined
+    );
+    assert!(partial.storage_bytes() <= 1_024);
+    if let Some(c) = p1.report.candidates.first() {
+        let mut oversized = c.rule.clone();
         oversized.seed_locator.marker = vec![0; 2_048];
-        assert!(!history.register_published_rule(&oversized));
-        assert!(history.storage_bytes() <= 1_024);
+        assert!(!partial.register_published_rule(&oversized) && partial.storage_bytes() <= 1_024);
     }
-    Ok(())
-}
 
-#[test]
-fn a_distinct_cohort_history_does_not_reuse_another_cohorts_results() -> TestResult<()> {
-    let records = same_message_sessions()?;
-    let samples = borrow_samples(&records)?;
-    let plan = same_message_plan();
+    // 3. Distinct cohort history does not reuse another cohort's results
     let mut first_history = RelationalReplayHistory::new(1024 * 1024);
-    let (first, _) = search(&samples, &plan, Some(&mut first_history))?;
-    assert!(first.report.candidates_examined > 0);
-
-    let mut changed_records = same_message_sessions()?;
+    assert!(
+        search(&samples, &plan, Some(&mut first_history))?
+            .0
+            .report
+            .candidates_examined
+            > 0
+    );
+    let mut changed_records = records;
     if let Some((_, _, bytes)) = changed_records.last_mut()
         && let Some(byte) = bytes.last_mut()
     {
@@ -381,87 +388,54 @@ fn a_distinct_cohort_history_does_not_reuse_another_cohorts_results() -> TestRes
     let mut changed_history = RelationalReplayHistory::new(1024 * 1024);
     let (changed, _) = search(&changed_samples, &plan, Some(&mut changed_history))?;
     let (cold, _) = search(&changed_samples, &plan, None)?;
-    assert_eq!(changed.history_reused_rejections, 0);
-    assert_eq!(changed.history_reused_published, 0);
     assert_eq!(
-        changed.report.candidates_examined,
-        cold.report.candidates_examined
+        (
+            changed.history_reused_rejections,
+            changed.history_reused_published,
+            changed.report.candidates_examined
+        ),
+        (0, 0, cold.report.candidates_examined)
     );
     Ok(())
 }
 
 #[test]
-fn entry_growth_leaves_room_for_marker_bytes_under_the_storage_bound() -> TestResult<()> {
-    let records = same_message_sessions()?;
-    let samples = borrow_samples(&records)?;
-    let (report, _) = search(&samples, &same_message_plan(), None)?;
-    let mut rule = report
-        .report
-        .candidates
-        .first()
-        .ok_or("missing rule")?
-        .rule
-        .clone();
-    let RelationalOperationTemplate::Sha256CounterXor(mut operation) = rule.operation;
-    operation.counter_width = CounterWidth::EightBytes;
+fn history_storage_bounds_support_growth_and_reject_shrinking_below_used() -> TestResult<()> {
+    let mut rule = eight_byte_sample_rule()?;
     let capacity = 128 * 1024;
-    let mut history = RelationalReplayHistory::new(capacity);
-    let mut stored = 0;
+    let mut full = RelationalReplayHistory::new(capacity);
+    let mut stored = 0_u64;
     loop {
-        operation.initial_counter = stored;
-        rule.operation = RelationalOperationTemplate::Sha256CounterXor(operation);
-        if !history.register_published_rule(&rule) {
+        set_op(&mut rule, |op| op.initial_counter = stored);
+        if !full.register_published_rule(&rule) {
             break;
         }
         stored += 1;
     }
-    let approximate_entry_bytes = std::mem::size_of::<RelationalTransformRule>()
+    let approx = std::mem::size_of::<RelationalTransformRule>()
         + 2 * std::mem::size_of::<usize>()
         + rule.seed_locator.marker.len()
         + rule.payload_locator.marker.len();
-    let expected_minimum = capacity / approximate_entry_bytes * 9 / 10;
-    assert!(stored >= u64::try_from(expected_minimum)?);
-    assert!(history.storage_bytes() <= capacity);
-    Ok(())
-}
+    assert!(
+        stored >= u64::try_from(capacity / approx * 9 / 10)? && full.storage_bytes() <= capacity
+    );
 
-#[test]
-fn storage_limit_can_grow_and_cannot_shrink_below_allocated_bytes() -> TestResult<()> {
-    let records = same_message_sessions()?;
-    let samples = borrow_samples(&records)?;
-    let (report, _) = search(&samples, &same_message_plan(), None)?;
-    let mut rule = report
-        .report
-        .candidates
-        .first()
-        .ok_or("missing rule")?
-        .rule
-        .clone();
-    let RelationalOperationTemplate::Sha256CounterXor(mut operation) = rule.operation;
-    operation.counter_width = CounterWidth::EightBytes;
+    let mut rule = eight_byte_sample_rule()?;
     let mut history = RelationalReplayHistory::new(0);
     assert_eq!(history.maximum_bytes(), 0);
-    assert!(history.set_max_bytes(4_096));
-    assert_eq!(history.maximum_bytes(), 4_096);
+    assert!(history.set_max_bytes(4_096) && history.maximum_bytes() == 4_096);
     assert!(history.register_published_rule(&rule));
     let used = history.storage_bytes();
-    assert!(used > 0);
-    assert!(!history.set_max_bytes(used - 1));
-    assert_eq!(history.maximum_bytes(), 4_096);
+    assert!(used > 0 && !history.set_max_bytes(used - 1) && history.maximum_bytes() == 4_096);
 
-    operation.initial_counter += 1;
-    rule.operation = RelationalOperationTemplate::Sha256CounterXor(operation);
+    set_op(&mut rule, |op| op.initial_counter += 1);
     assert!(history.register_published_rule(&rule));
     assert!(history.set_max_bytes(history.storage_bytes()));
     assert_eq!(history.maximum_bytes(), history.storage_bytes());
-    operation.initial_counter += 1;
-    rule.operation = RelationalOperationTemplate::Sha256CounterXor(operation);
-    assert!(!history.register_published_rule(&rule));
-    assert!(!history.is_complete());
-
+    set_op(&mut rule, |op| op.initial_counter += 1);
+    assert!(!history.register_published_rule(&rule) && !history.is_complete());
     assert!(history.set_max_bytes(8_192));
-    assert!(history.register_published_rule(&rule));
-    assert!(!history.is_complete());
+    assert!(history.register_published_rule(&rule) && !history.is_complete());
     assert!(history.storage_bytes() <= 8_192);
     Ok(())
 }

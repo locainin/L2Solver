@@ -1,21 +1,22 @@
+use super::test_support::{
+    MIB, TestResult, assert_same_outcome_summary, execute_profile, open_cache,
+    save_witness_checkpoint, stage_key,
+};
 use super::*;
 use crate::{
     arguments::RecoveryOptions,
-    workbench::recovery_executor::{
-        JobProgress, RecoveryExecutionOutcome, RecoveryExecutionPolicy, resume::RecoveryResume,
-    },
+    workbench::recovery_executor::{RecoveryExecutionOutcome, resume::RecoveryResume},
 };
 use l2_workbench::{
     derivation::{Operation, Recipe},
     job::{
         Counter, Job, MemoryBudget, WorkSnapshot,
-        cache::{Cache, SourceIdentity, StageKey},
+        cache::{Cache, StageKey},
     },
 };
 use serde_json::json;
 
-const LIMIT: u64 = 256 * 1024 * 1024;
-type TestResult<T = ()> = Result<T, Box<dyn Error>>;
+const LIMIT: u64 = 256 * MIB;
 
 struct Fixture {
     native: Case,
@@ -28,28 +29,32 @@ struct Fixture {
 #[test]
 fn normal_and_deep_resume_preserve_committed_work_and_exact_witnesses() -> TestResult {
     for profile in [RecoveryProfile::Normal, RecoveryProfile::Deep] {
-        let temporary = tempfile::tempdir()?;
-        let fixture = Fixture::new(temporary.path(), profile)?;
-        let (expected_case, expected, expected_work) = fixture.reference()?;
-        let committed = fixture.save_after_witness()?;
-        let (actual_case, actual, actual_work) = fixture.resume()?;
-        assert!(expected_case.blobs().iter().any(|blob| blob.bytes == b"AB"));
-        assert!(
-            expected_case
-                .nodes()
-                .iter()
-                .any(|node| node.kind == "decoding_output")
-        );
-        assert_eq!(actual_case.to_json()?, expected_case.to_json()?);
-        assert_eq!(actual.omissions, expected.omissions);
-        assert_eq!(actual.resources, expected.resources);
-        assert_eq!(actual.candidate_count, expected.candidate_count);
+        let tmp = tempfile::tempdir()?;
+        let f = Fixture::new(tmp.path(), profile)?;
+        let (exp_case, exp, exp_work) = f.run("profile reference", false)?;
+        let mem = MemoryBudget::new(LIMIT);
+        let mut interrupted = f.native.try_clone()?;
+        interrupted.admit_memory_budget(&mem)?;
+        let committed = save_witness_checkpoint(
+            interrupted,
+            &f.plan,
+            &f.options,
+            &f.key,
+            &f.cache,
+            Some(&mem),
+            |c| c.blobs().iter().any(|b| b.bytes == b"AB"),
+        )?;
+        let (act_case, act, act_work) = f.run("profile resumed", true)?;
+        assert!(exp_case.blobs().iter().any(|b| b.bytes == b"AB"));
+        assert!(exp_case.nodes().iter().any(|n| n.kind == "decoding_output"));
+        assert_eq!(act_case.to_json()?, exp_case.to_json()?);
+        assert_same_outcome_summary(&act, &exp);
         assert_eq!(
-            without_cache_hits(serde_json::to_value(&actual_work)?)?,
-            without_cache_hits(serde_json::to_value(&expected_work)?)?
+            without_cache_hits(serde_json::to_value(&act_work)?)?,
+            without_cache_hits(serde_json::to_value(&exp_work)?)?
         );
-        assert_eq!(actual_work.counter(Counter::CacheHits), 1);
-        assert!(actual_work.counter(Counter::CandidatesExamined) >= committed);
+        assert_eq!(act_work.counter(Counter::CacheHits), 1);
+        assert!(act_work.counter(Counter::CandidatesExamined) >= committed);
     }
     Ok(())
 }
@@ -68,116 +73,40 @@ impl Fixture {
         let options = RecoveryOptions {
             profile,
             memory_limit: LIMIT,
-            cache_max_bytes: 64 * 1024 * 1024,
+            cache_max_bytes: 64 * MIB,
             strict_cache: true,
             ..RecoveryOptions::default()
         };
-        let key = StageKey::new(
-            "profile_checkpoint",
-            1,
-            "profile_checkpoint",
-            &json!({}),
-            &SourceIdentity::from_sha256("b".repeat(64))?,
-            &[],
-        )?;
-        let cache = Cache::open_at(
-            root.join("cache"),
-            root.join("state"),
-            options.cache_max_bytes,
-        )?;
+        let cache = open_cache(root, options.cache_max_bytes)?;
         Ok(Self {
             native,
             plan,
             options,
-            key,
+            key: stage_key("profile_checkpoint", "b", &json!({}))?,
             cache,
         })
     }
 
-    fn policy(&self, case: &Case) -> TestResult<RecoveryExecutionPolicy> {
-        Ok(super::super::policy::policy_for_profile(
-            case,
+    fn run(
+        &self,
+        label: &str,
+        with_resume: bool,
+    ) -> TestResult<(Case, RecoveryExecutionOutcome, WorkSnapshot)> {
+        let mut case = self.native.try_clone()?;
+        let mem = MemoryBudget::new(LIMIT);
+        case.admit_memory_budget(&mem)?;
+        let scope = Job::with_memory_budget(label, &mem).work_scope(self.key.as_str())?;
+        let mut lease = self.cache.lease(&self.key)?;
+        let mut resume = RecoveryResume::new(&mut lease, &self.options, Some(&mem));
+        let out = execute_profile(
+            &mut case,
+            &self.plan,
             self.options.profile,
             LIMIT,
-        )?)
-    }
-
-    fn reference(&self) -> TestResult<(Case, RecoveryExecutionOutcome, WorkSnapshot)> {
-        let mut case = self.native.try_clone()?;
-        let memory = MemoryBudget::new(LIMIT);
-        case.admit_memory_budget(&memory)?;
-        let job = Job::with_memory_budget("profile reference", &memory);
-        let scope = job.work_scope(self.key.as_str())?;
-        let progress = JobProgress::new(scope.clone());
-        let policy = self.policy(&case)?;
-        let outcome = super::super::execute_internal(
-            &mut case,
-            &self.plan,
-            &policy,
-            false,
-            Some(&progress),
-            Some(&memory),
-            None,
+            Some(&scope),
+            Some(&mem),
+            with_resume.then_some(&mut resume),
         )?;
-        let work = scope.work_snapshot()?;
-        Ok((case, outcome, work))
-    }
-
-    fn save_after_witness(&self) -> TestResult<u64> {
-        let mut case = self.native.try_clone()?;
-        let memory = MemoryBudget::new(LIMIT);
-        case.admit_memory_budget(&memory)?;
-        let job = Job::with_memory_budget("profile interrupted", &memory);
-        let scope = job.work_scope(self.key.as_str())?;
-        let progress = JobProgress::new(scope.clone());
-        let policy = super::super::policy::resolve_policy(self.policy(&case)?)?;
-        let mut lease = self.cache.lease(&self.key)?;
-        let mut resume = RecoveryResume::new(&mut lease, &self.options, Some(&memory));
-        resume.prepare(&mut case)?;
-        let mut executor = super::super::new_executor(
-            &mut case,
-            &self.plan,
-            policy,
-            false,
-            Some(&progress),
-            Some(&memory),
-        )?;
-        let mut cursor = SchedulerCursor::default();
-        for _ in 0..1_000 {
-            assert!(
-                step(&mut executor, &mut cursor)?,
-                "no committed witness was reached"
-            );
-            if executor.case.blobs().iter().any(|blob| blob.bytes == b"AB") {
-                let committed = scope.work_snapshot()?.counter(Counter::CandidatesExamined);
-                assert!(committed > 0);
-                resume.save(&executor, &cursor)?;
-                return Ok(committed);
-            }
-        }
-        Err("no committed witness was reached".into())
-    }
-
-    fn resume(&self) -> TestResult<(Case, RecoveryExecutionOutcome, WorkSnapshot)> {
-        let mut case = self.native.try_clone()?;
-        let memory = MemoryBudget::new(LIMIT);
-        case.admit_memory_budget(&memory)?;
-        let job = Job::with_memory_budget("profile resumed", &memory);
-        let scope = job.work_scope(self.key.as_str())?;
-        let progress = JobProgress::new(scope.clone());
-        let policy = self.policy(&case)?;
-        let mut lease = self.cache.lease(&self.key)?;
-        let mut resume = RecoveryResume::new(&mut lease, &self.options, Some(&memory));
-        let outcome = super::super::execute_internal(
-            &mut case,
-            &self.plan,
-            &policy,
-            false,
-            Some(&progress),
-            Some(&memory),
-            Some(&mut resume),
-        )?;
-        let work = scope.work_snapshot()?;
-        Ok((case, outcome, work))
+        Ok((case, out, scope.work_snapshot()?))
     }
 }

@@ -1,18 +1,17 @@
 use super::{
     captures,
-    common::{ByteOrder, CaptureConfig, PacketConfig, one_packet},
+    common::{LE, TestResult, global_header, le_packet, record_header},
     support::Fragmented,
 };
 use l2_pcap::{CaptureReader, Error};
 use std::io::{self, Cursor, Read};
 
 #[test]
-fn interrupted_reads_are_retried() -> Result<(), Box<dyn std::error::Error>> {
+fn interrupted_and_terminal_reads() -> TestResult {
     struct InterruptOnce<R> {
         inner: R,
         interrupted: bool,
     }
-
     impl<R: Read> Read for InterruptOnce<R> {
         fn read(&mut self, buffer: &mut [u8]) -> io::Result<usize> {
             if !self.interrupted {
@@ -22,23 +21,15 @@ fn interrupted_reads_are_retried() -> Result<(), Box<dyn std::error::Error>> {
             self.inner.read(buffer)
         }
     }
+    struct AlwaysInterrupted;
+    impl Read for AlwaysInterrupted {
+        fn read(&mut self, _: &mut [u8]) -> io::Result<usize> {
+            Err(io::Error::from(io::ErrorKind::Interrupted))
+        }
+    }
 
-    let capture = one_packet(
-        CaptureConfig {
-            order: ByteOrder::Little,
-            nanoseconds: false,
-            snaplen: 64,
-            network: 1,
-        },
-        PacketConfig {
-            seconds: 1,
-            fraction: 0,
-            bytes: &[0xaa],
-            original_len: 1,
-        },
-    );
     let source = InterruptOnce {
-        inner: Cursor::new(capture),
+        inner: Cursor::new(le_packet(64, 1, &[0xaa], 1)),
         interrupted: false,
     };
     let mut reader = CaptureReader::new(source)?;
@@ -46,32 +37,16 @@ fn interrupted_reads_are_retried() -> Result<(), Box<dyn std::error::Error>> {
         reader.next_packet()?.ok_or("missing packet")?.bytes(),
         [0xaa]
     );
-    Ok(())
-}
-
-#[test]
-fn repeated_interrupts_fail_bound() {
-    struct AlwaysInterrupted;
-
-    impl Read for AlwaysInterrupted {
-        fn read(&mut self, _buffer: &mut [u8]) -> io::Result<usize> {
-            Err(io::Error::from(io::ErrorKind::Interrupted))
-        }
-    }
 
     assert!(matches!(
         CaptureReader::new(AlwaysInterrupted),
         Err(Error::InterruptedLimitExceeded { .. })
     ));
-}
 
-#[test]
-fn reader_becomes_terminal_error() -> Result<(), Box<dyn std::error::Error>> {
-    let mut capture = super::common::global_header(ByteOrder::Little, false, 64, 1);
-    capture.extend_from_slice(&super::common::record_header(ByteOrder::Little, 1, 0, 2, 2));
-    capture.push(0xaa);
-
-    let mut reader = CaptureReader::new(Cursor::new(capture))?;
+    let mut truncated = global_header(LE, false, 64, 1);
+    truncated.extend_from_slice(&record_header(LE, 1, 0, 2, 2));
+    truncated.push(0xaa);
+    let mut reader = CaptureReader::new(Cursor::new(truncated))?;
     assert!(matches!(
         reader.next_packet(),
         Err(Error::UnexpectedEof { .. })
@@ -81,14 +56,13 @@ fn reader_becomes_terminal_error() -> Result<(), Box<dyn std::error::Error>> {
 }
 
 #[test]
-fn fragmented_reads_reassemble_records() -> Result<(), Box<dyn std::error::Error>> {
+fn fragmented_reads_reassemble_records() -> TestResult {
     let capture = captures::LLDP;
     for limit in 1..16 {
-        let source = Fragmented {
+        let mut reader = CaptureReader::new(Fragmented {
             inner: capture,
             limit,
-        };
-        let mut reader = CaptureReader::new(source)?;
+        })?;
         let packet = reader.next_packet()?.ok_or("fragmented packet missing")?;
         assert_eq!(
             packet.bytes(),

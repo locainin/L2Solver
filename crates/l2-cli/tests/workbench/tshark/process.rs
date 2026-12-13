@@ -1,6 +1,9 @@
 #[cfg(target_os = "linux")]
 use super::open_tree_directory;
-use super::{ProcessError, StreamingMonitor, StreamingPolicy, run_streaming};
+use super::{
+    ObjectExportResource, ProcessError, StreamOutput, StreamingMonitor, StreamingPolicy,
+    run_streaming,
+};
 use crate::workbench::tshark::ObjectExportBudget;
 use l2_workbench::job::Job;
 #[cfg(target_os = "linux")]
@@ -8,7 +11,7 @@ use std::fs;
 use std::{
     error::Error,
     ffi::OsString,
-    path::Path,
+    path::{Path, PathBuf},
     time::{Duration, Instant},
 };
 
@@ -80,12 +83,36 @@ pub(super) fn waitid_with_fault(
         .map_or_else(|| super::waitid(super::Id::Pid(pid), flags), Err)
 }
 
+fn sh_args(script: &str) -> [OsString; 2] {
+    [OsString::from("-c"), OsString::from(script)]
+}
+
+fn env_path(key: &str, path: &Path) -> (OsString, OsString) {
+    (OsString::from(key), path.as_os_str().to_owned())
+}
+
 fn empty_object_root(directory: &Path) -> Result<(), Box<dyn Error>> {
     std::fs::create_dir(directory)?;
     Ok(())
 }
 
-fn policy(
+fn temp_objects() -> Result<(tempfile::TempDir, PathBuf), Box<dyn Error>> {
+    let temporary = tempfile::tempdir()?;
+    let object_root = temporary.path().join("objects");
+    empty_object_root(&object_root)?;
+    Ok((temporary, object_root))
+}
+
+fn temp_protocol_objects(
+    protocol: &str,
+) -> Result<(tempfile::TempDir, PathBuf, PathBuf), Box<dyn Error>> {
+    let (temporary, object_root) = temp_objects()?;
+    let protocol_root = object_root.join(protocol);
+    empty_object_root(&protocol_root)?;
+    Ok((temporary, object_root, protocol_root))
+}
+
+const fn policy(
     deadline: Instant,
     object_root: &Path,
     protocol_directory_count: u64,
@@ -101,20 +128,80 @@ fn policy(
     }
 }
 
+#[cfg(target_os = "linux")]
+const fn capture_policy(timeout: Duration, job: Option<&Job>) -> super::CapturePolicy<'_> {
+    super::CapturePolicy {
+        timeout,
+        stdout_maximum: 1024,
+        stderr_maximum: 1024,
+        job,
+    }
+}
+
+fn run_sh_streaming(
+    script: &str,
+    environment: &[(OsString, OsString)],
+    streaming_policy: StreamingPolicy<'_>,
+) -> Result<StreamOutput, ProcessError> {
+    run_streaming(
+        Path::new("/bin/sh"),
+        &sh_args(script),
+        environment,
+        streaming_policy,
+    )
+}
+
+#[cfg(target_os = "linux")]
+fn wait_until(mut condition: impl FnMut() -> bool, timeout: Duration) -> std::io::Result<()> {
+    let deadline = Instant::now() + timeout;
+    while !condition() {
+        if Instant::now() >= deadline {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::TimedOut,
+                "fixture did not become ready",
+            ));
+        }
+        std::thread::sleep(Duration::from_millis(2));
+    }
+    Ok(())
+}
+
+#[cfg(target_os = "linux")]
+fn process_is_running(pid: u32) -> std::io::Result<bool> {
+    let status = match fs::read_to_string(format!("/proc/{pid}/status")) {
+        Ok(status) => status,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(false),
+        Err(error) => return Err(error),
+    };
+    let state = status
+        .lines()
+        .find_map(|line| {
+            line.strip_prefix("State:")
+                .and_then(|rest| rest.split_whitespace().next())
+        })
+        .ok_or_else(|| std::io::Error::other("process state is unavailable"))?;
+    Ok(state != "Z" && state != "X")
+}
+
+#[cfg(target_os = "linux")]
+fn assert_pid_stopped(pid_path: &Path) -> Result<(), Box<dyn Error>> {
+    let pid = fs::read_to_string(pid_path)?.parse::<u32>()?;
+    assert!(!process_is_running(pid)?);
+    Ok(())
+}
+
 #[test]
 fn keeps_bounded_diagnostic_tail() -> Result<(), Box<dyn Error>> {
-    let script = "printf '%0100000d' 0; printf '%0100000d' 0 >&2; printf ' final-error' >&2";
-    let arguments = [OsString::from("-c"), OsString::from(script)];
-    let temporary = tempfile::tempdir()?;
-    let object_root = temporary.path().join("objects");
-    empty_object_root(&object_root)?;
-
-    let deadline = Instant::now() + Duration::from_secs(2);
-    let output = run_streaming(
-        Path::new("/bin/sh"),
-        &arguments,
+    let (_temporary, object_root) = temp_objects()?;
+    let output = run_sh_streaming(
+        "printf '%0100000d' 0; printf '%0100000d' 0 >&2; printf ' final-error' >&2",
         &[],
-        policy(deadline, &object_root, 0, ObjectExportBudget::default()),
+        policy(
+            Instant::now() + Duration::from_secs(2),
+            &object_root,
+            0,
+            ObjectExportBudget::default(),
+        ),
     )?;
 
     assert!(output.status.success());
@@ -126,20 +213,16 @@ fn keeps_bounded_diagnostic_tail() -> Result<(), Box<dyn Error>> {
 
 #[test]
 fn streaming_failure_keeps_tshark_diagnostic() -> Result<(), Box<dyn Error>> {
-    let arguments = [
-        OsString::from("-c"),
-        OsString::from("printf 'export denied' >&2; exit 7"),
-    ];
-    let temporary = tempfile::tempdir()?;
-    let object_root = temporary.path().join("objects");
-    empty_object_root(&object_root)?;
-
-    let deadline = Instant::now() + Duration::from_secs(2);
-    let output = run_streaming(
-        Path::new("/bin/sh"),
-        &arguments,
+    let (_temporary, object_root) = temp_objects()?;
+    let output = run_sh_streaming(
+        "printf 'export denied' >&2; exit 7",
         &[],
-        policy(deadline, &object_root, 0, ObjectExportBudget::default()),
+        policy(
+            Instant::now() + Duration::from_secs(2),
+            &object_root,
+            0,
+            ObjectExportBudget::default(),
+        ),
     )?;
 
     assert_eq!(output.status.code(), Some(7));
@@ -150,30 +233,25 @@ fn streaming_failure_keeps_tshark_diagnostic() -> Result<(), Box<dyn Error>> {
 
 #[test]
 fn streaming_deadline_stops_process_group() -> Result<(), Box<dyn Error>> {
-    let temporary = tempfile::tempdir()?;
+    let (temporary, object_root) = temp_objects()?;
     let pid_path = temporary.path().join("descendant.pid");
-    let object_root = temporary.path().join("objects");
-    empty_object_root(&object_root)?;
     let script = "(/bin/sh -c 'printf %s \"$$\" > \"$PID_FILE\"; while :; do :; done') & exit 0";
-    let arguments = [OsString::from("-c"), OsString::from(script)];
-    let environment = [(OsString::from("PID_FILE"), pid_path.as_os_str().to_owned())];
-    let deadline = Instant::now() + Duration::from_millis(250);
-
-    let error = run_streaming(
-        Path::new("/bin/sh"),
-        &arguments,
-        &environment,
-        policy(deadline, &object_root, 0, ObjectExportBudget::default()),
+    let error = run_sh_streaming(
+        script,
+        &[env_path("PID_FILE", &pid_path)],
+        policy(
+            Instant::now() + Duration::from_millis(250),
+            &object_root,
+            0,
+            ObjectExportBudget::default(),
+        ),
     )
     .err()
     .ok_or("a descendant keeping stderr open must time out")?;
 
     assert!(matches!(error, ProcessError::ObjectExportTimeout(_)));
     #[cfg(target_os = "linux")]
-    {
-        let pid = fs::read_to_string(pid_path)?.parse::<u32>()?;
-        assert!(!process_is_running(pid)?);
-    }
+    assert_pid_stopped(&pid_path)?;
     Ok(())
 }
 
@@ -185,10 +263,7 @@ fn streaming_cancellation_stops_process_before_deadline() -> Result<(), Box<dyn 
         std::thread::sleep(Duration::from_millis(75));
         cancellation_job.request_cancel();
     });
-    let temporary = tempfile::tempdir()?;
-    let object_root = temporary.path().join("objects");
-    empty_object_root(&object_root)?;
-    let arguments = [OsString::from("-c"), OsString::from("exec sleep 30")];
+    let (_temporary, object_root) = temp_objects()?;
     let mut streaming_policy = policy(
         Instant::now() + Duration::from_secs(5),
         &object_root,
@@ -198,7 +273,7 @@ fn streaming_cancellation_stops_process_before_deadline() -> Result<(), Box<dyn 
     streaming_policy.job = Some(&job);
     let started = Instant::now();
 
-    let error = run_streaming(Path::new("/bin/sh"), &arguments, &[], streaming_policy)
+    let error = run_sh_streaming("exec sleep 30", &[], streaming_policy)
         .err()
         .ok_or("cancelled TShark work should stop with a cancellation error")?;
     cancellation
@@ -219,20 +294,16 @@ fn streaming_timeout_cleanup_is_bounded_for_detached_stderr_holder() -> Result<(
     };
     use std::sync::mpsc;
 
-    let temporary = tempfile::tempdir()?;
+    let (temporary, object_root) = temp_objects()?;
     let pid_path = temporary.path().join("detached.pid");
-    let object_root = temporary.path().join("objects");
-    empty_object_root(&object_root)?;
     let script = "setsid /bin/sh -c 'printf %s \"$$\" > \"$PID_FILE\"; exec sleep 30' & exit 0";
-    let arguments = [OsString::from("-c"), OsString::from(script)];
-    let environment = [(OsString::from("PID_FILE"), pid_path.as_os_str().to_owned())];
+    let environment = [env_path("PID_FILE", &pid_path)];
     let deadline = Instant::now() + Duration::from_millis(150);
     let started = Instant::now();
     let (sender, receiver) = mpsc::channel();
     let worker = std::thread::spawn(move || {
-        let result = run_streaming(
-            Path::new("/bin/sh"),
-            &arguments,
+        let result = run_sh_streaming(
+            script,
             &environment,
             policy(deadline, &object_root, 0, ObjectExportBudget::default()),
         );
@@ -240,11 +311,13 @@ fn streaming_timeout_cleanup_is_bounded_for_detached_stderr_holder() -> Result<(
     });
     let early_result = receiver.recv_timeout(Duration::from_millis(500));
     let returned_within_bound = early_result.is_ok();
-
-    if !returned_within_bound {
-        let pid_text = fs::read_to_string(&pid_path)?;
-        let pid = pid_text.parse::<i32>()?;
+    let kill_detached = || -> Result<(), Box<dyn Error>> {
+        let pid = fs::read_to_string(&pid_path)?.parse::<i32>()?;
         kill(Pid::from_raw(pid), Signal::SIGKILL)?;
+        Ok(())
+    };
+    if !returned_within_bound {
+        kill_detached()?;
     }
     let result = match early_result {
         Ok(result) => result,
@@ -253,9 +326,7 @@ fn streaming_timeout_cleanup_is_bounded_for_detached_stderr_holder() -> Result<(
             .map_err(|_| "streaming test worker did not stop after detached child cleanup")?,
     };
     if returned_within_bound {
-        let pid_text = fs::read_to_string(&pid_path)?;
-        let pid = pid_text.parse::<i32>()?;
-        kill(Pid::from_raw(pid), Signal::SIGKILL)?;
+        kill_detached()?;
     }
     worker
         .join()
@@ -270,48 +341,15 @@ fn streaming_timeout_cleanup_is_bounded_for_detached_stderr_holder() -> Result<(
     Ok(())
 }
 
-#[cfg(target_os = "linux")]
-fn process_is_running(pid: u32) -> std::io::Result<bool> {
-    let status_path = format!("/proc/{pid}/status");
-    let status = match fs::read_to_string(status_path) {
-        Ok(status) => status,
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(false),
-        Err(error) => return Err(error),
-    };
-    let state = status
-        .lines()
-        .find_map(|line| {
-            line.strip_prefix("State:")
-                .and_then(|rest| rest.split_whitespace().next())
-        })
-        .ok_or_else(|| std::io::Error::other("process state is unavailable"))?;
-    Ok(state != "Z" && state != "X")
-}
-
 #[test]
 fn streaming_completes_before_deadline() -> Result<(), Box<dyn Error>> {
-    let temporary = tempfile::tempdir()?;
-    let object_root = temporary.path().join("objects");
-    empty_object_root(&object_root)?;
-    let protocol_root = object_root.join("http");
-    empty_object_root(&protocol_root)?;
+    let (_temporary, object_root, protocol_root) = temp_protocol_objects("http")?;
     let object_path = protocol_root.join("payload.bin");
-    let environment = [(
-        OsString::from("OBJECT_FILE"),
-        object_path.as_os_str().to_owned(),
-    )];
-    let arguments = [
-        OsString::from("-c"),
-        OsString::from("printf x > \"$OBJECT_FILE\"; printf 'export complete' >&2"),
-    ];
-    let deadline = Instant::now() + Duration::from_secs(2);
-
-    let output = run_streaming(
-        Path::new("/bin/sh"),
-        &arguments,
-        &environment,
+    let output = run_sh_streaming(
+        "printf x > \"$OBJECT_FILE\"; printf 'export complete' >&2",
+        &[env_path("OBJECT_FILE", &object_path)],
         policy(
-            deadline,
+            Instant::now() + Duration::from_secs(2),
             &object_root,
             1,
             ObjectExportBudget {
@@ -334,39 +372,22 @@ fn streaming_completes_before_deadline() -> Result<(), Box<dyn Error>> {
 
 #[test]
 fn nonzero_exit_preserves_diagnostic_and_observed_object_usage() -> Result<(), Box<dyn Error>> {
-    let temporary = tempfile::tempdir()?;
-    let object_root = temporary.path().join("objects");
-    empty_object_root(&object_root)?;
-    let protocol_root = object_root.join("http");
-    empty_object_root(&protocol_root)?;
-    let stable_path = protocol_root.join("stable.bin");
-    let late_path = protocol_root.join("late.bin");
+    let (_temporary, object_root, protocol_root) = temp_protocol_objects("http")?;
     let script = "printf stable > \"$STABLE_FILE\"; printf late > \"$LATE_FILE\"; printf 'nonzero diagnostic' >&2; exit 7";
-    let arguments = [OsString::from("-c"), OsString::from(script)];
-    let environment = [
-        (
-            OsString::from("STABLE_FILE"),
-            stable_path.as_os_str().to_owned(),
-        ),
-        (
-            OsString::from("LATE_FILE"),
-            late_path.as_os_str().to_owned(),
-        ),
-    ];
-    let budget = ObjectExportBudget {
-        temporary_bytes: 64,
-        temporary_files: 2,
-    };
-
-    let output = run_streaming(
-        Path::new("/bin/sh"),
-        &arguments,
-        &environment,
+    let output = run_sh_streaming(
+        script,
+        &[
+            env_path("STABLE_FILE", &protocol_root.join("stable.bin")),
+            env_path("LATE_FILE", &protocol_root.join("late.bin")),
+        ],
         policy(
             Instant::now() + Duration::from_secs(2),
             &object_root,
             1,
-            budget,
+            ObjectExportBudget {
+                temporary_bytes: 64,
+                temporary_files: 2,
+            },
         ),
     )?;
 
@@ -380,10 +401,7 @@ fn nonzero_exit_preserves_diagnostic_and_observed_object_usage() -> Result<(), B
 
 #[test]
 fn new_and_changed_objects_wait_for_a_second_unchanged_scan() -> Result<(), Box<dyn Error>> {
-    let temporary = tempfile::tempdir()?;
-    let object_root = temporary.path().join("objects");
-    let protocol_root = object_root.join("http");
-    std::fs::create_dir_all(&protocol_root)?;
+    let (_temporary, object_root, protocol_root) = temp_protocol_objects("http")?;
     let stable_path = protocol_root.join("stable.bin");
     let late_path = protocol_root.join("late.bin");
     let scan_policy = policy(
@@ -437,8 +455,8 @@ fn new_and_changed_objects_wait_for_a_second_unchanged_scan() -> Result<(), Box<
 fn object_scan_unsafe_entries() -> Result<(), Box<dyn Error>> {
     let temporary = tempfile::tempdir()?;
     let protocol = temporary.path().join("http");
-    std::fs::create_dir(&protocol)?;
-    std::fs::write(protocol.join("object.bin"), b"safe")?;
+    fs::create_dir(&protocol)?;
+    fs::write(protocol.join("object.bin"), b"safe")?;
     let scan_policy = policy(
         Instant::now() + Duration::from_secs(2),
         temporary.path(),
@@ -456,7 +474,7 @@ fn object_scan_unsafe_entries() -> Result<(), Box<dyn Error>> {
     std::os::unix::fs::symlink("missing", &link)?;
     monitor.scan_objects(scan_policy)?;
     assert!(monitor.unsafe_entries);
-    std::fs::remove_file(link)?;
+    fs::remove_file(link)?;
 
     // A directory outside the declared set is unsafe even with only regular files
     let undeclared = policy(
@@ -477,9 +495,9 @@ fn object_directory_types() -> Result<(), Box<dyn Error>> {
     let directory = temporary.path().join("directory");
     let link = temporary.path().join("link");
     let file = temporary.path().join("file");
-    std::fs::create_dir(&directory)?;
+    fs::create_dir(&directory)?;
     std::os::unix::fs::symlink(&directory, &link)?;
-    std::fs::write(&file, b"not a directory")?;
+    fs::write(&file, b"not a directory")?;
 
     assert!(open_tree_directory(&directory).is_ok());
     assert!(open_tree_directory(&link).is_err());
@@ -508,32 +526,18 @@ fn streaming_monitor_expired_deadline() -> Result<(), Box<dyn Error>> {
 
 #[test]
 fn streaming_timeout_keeps_verified_objects_and_observed_usage() -> Result<(), Box<dyn Error>> {
-    let temporary = tempfile::tempdir()?;
-    let object_root = temporary.path().join("objects");
-    empty_object_root(&object_root)?;
-    let protocol_root = object_root.join("http");
-    empty_object_root(&protocol_root)?;
-    let stable_path = protocol_root.join("stable.bin");
-    let script = "printf safe > \"$STABLE_FILE\"; printf 'timeout diagnostic' >&2; sleep 30";
-    let arguments = [OsString::from("-c"), OsString::from(script)];
-    let environment = [(
-        OsString::from("STABLE_FILE"),
-        stable_path.as_os_str().to_owned(),
-    )];
-    let budget = ObjectExportBudget {
-        temporary_bytes: 64,
-        temporary_files: 1,
-    };
-
-    let error = run_streaming(
-        Path::new("/bin/sh"),
-        &arguments,
-        &environment,
+    let (_temporary, object_root, protocol_root) = temp_protocol_objects("http")?;
+    let error = run_sh_streaming(
+        "printf safe > \"$STABLE_FILE\"; printf 'timeout diagnostic' >&2; sleep 30",
+        &[env_path("STABLE_FILE", &protocol_root.join("stable.bin"))],
         policy(
             Instant::now() + Duration::from_millis(300),
             &object_root,
             1,
-            budget,
+            ObjectExportBudget {
+                temporary_bytes: 64,
+                temporary_files: 1,
+            },
         ),
     )
     .err()
@@ -565,81 +569,84 @@ fn streaming_timeout_keeps_verified_objects_and_observed_usage() -> Result<(), B
     Ok(())
 }
 
-#[test]
-fn streaming_output_budget_stops_process_group() -> Result<(), Box<dyn Error>> {
-    let temporary = tempfile::tempdir()?;
-    let pid_path = temporary.path().join("descendant.pid");
-    let object_root = temporary.path().join("objects");
-    empty_object_root(&object_root)?;
-    let object_path = object_root.join("payload.bin");
-    let script = "(/bin/sh -c 'printf %s \"$$\" > \"$PID_FILE\"; chunk=$(printf %4096s \"\"); while :; do printf %s \"$chunk\" >> \"$OBJECT_FILE\"; done') & exit 0";
-    let arguments = [OsString::from("-c"), OsString::from(script)];
-    let environment = [
-        (OsString::from("PID_FILE"), pid_path.as_os_str().to_owned()),
-        (
-            OsString::from("OBJECT_FILE"),
-            object_path.as_os_str().to_owned(),
-        ),
-    ];
-    let budget = ObjectExportBudget {
-        temporary_bytes: 16 * 1024,
-        temporary_files: 1,
-    };
-    let deadline = Instant::now() + Duration::from_secs(2);
+struct BudgetStopCase {
+    script: &'static str,
+    target_env: &'static str,
+    target_subpath: Option<&'static str>,
+    budget: ObjectExportBudget,
+    resource: ObjectExportResource,
+    maximum: u64,
+    exact_observed: Option<u64>,
+}
 
-    let error = run_streaming(
-        Path::new("/bin/sh"),
-        &arguments,
-        &environment,
-        policy(deadline, &object_root, 0, budget),
+fn check_budget_stops_group(case: &BudgetStopCase) -> Result<(), Box<dyn Error>> {
+    let (temporary, object_root) = temp_objects()?;
+    let pid_path = temporary.path().join("descendant.pid");
+    let target = case
+        .target_subpath
+        .map_or_else(|| object_root.clone(), |name| object_root.join(name));
+    let error = run_sh_streaming(
+        case.script,
+        &[
+            env_path("PID_FILE", &pid_path),
+            env_path(case.target_env, &target),
+        ],
+        policy(
+            Instant::now() + Duration::from_secs(2),
+            &object_root,
+            0,
+            case.budget,
+        ),
     )
     .err()
-    .ok_or("a growing TShark output object must exceed its budget")?;
-
+    .ok_or("resource overflow must exceed the budget")?;
     let ProcessError::ObjectExportLimit(limit) = error else {
-        return Err("temporary object overflow must return its typed limit error".into());
+        return Err("resource overflow must return its typed limit error".into());
     };
-    assert_eq!(limit.resource, super::ObjectExportResource::Bytes);
-    assert_eq!(limit.maximum, budget.temporary_bytes);
-    assert!(limit.observed > limit.maximum);
-    #[cfg(target_os = "linux")]
-    {
-        let pid = fs::read_to_string(pid_path)?.parse::<u32>()?;
-        assert!(!process_is_running(pid)?);
+    assert_eq!(limit.resource, case.resource);
+    assert_eq!(limit.maximum, case.maximum);
+    match case.exact_observed {
+        Some(expected) => assert_eq!(limit.observed, expected),
+        None => assert!(limit.observed > limit.maximum),
     }
+    #[cfg(target_os = "linux")]
+    assert_pid_stopped(&pid_path)?;
     Ok(())
 }
 
 #[test]
+fn streaming_output_budget_stops_process_group() -> Result<(), Box<dyn Error>> {
+    check_budget_stops_group(&BudgetStopCase {
+        script: "(/bin/sh -c 'printf %s \"$$\" > \"$PID_FILE\"; chunk=$(printf %4096s \"\"); while :; do printf %s \"$chunk\" >> \"$OBJECT_FILE\"; done') & exit 0",
+        target_env: "OBJECT_FILE",
+        target_subpath: Some("payload.bin"),
+        budget: ObjectExportBudget {
+            temporary_bytes: 16 * 1024,
+            temporary_files: 1,
+        },
+        resource: ObjectExportResource::Bytes,
+        maximum: 16 * 1024,
+        exact_observed: None,
+    })
+}
+
+#[test]
 fn partial_limit_retains_only_files_stable_across_complete_scans() -> Result<(), Box<dyn Error>> {
-    let temporary = tempfile::tempdir()?;
-    let object_root = temporary.path().join("objects");
-    empty_object_root(&object_root)?;
-    let protocol_root = object_root.join("http");
-    empty_object_root(&protocol_root)?;
+    let (_temporary, object_root, protocol_root) = temp_protocol_objects("http")?;
     let complete_path = protocol_root.join("complete.bin");
     let changing_path = protocol_root.join("changing.bin");
     let script = "printf safe > \"$COMPLETE_FILE\"; sleep 0.25; printf 12345678 > \"$CHANGING_FILE\"; while :; do printf 12345678 >> \"$CHANGING_FILE\"; done";
-    let arguments = [OsString::from("-c"), OsString::from(script)];
-    let environment = [
-        (
-            OsString::from("COMPLETE_FILE"),
-            complete_path.as_os_str().to_owned(),
-        ),
-        (
-            OsString::from("CHANGING_FILE"),
-            changing_path.as_os_str().to_owned(),
-        ),
-    ];
     let budget = ObjectExportBudget {
         temporary_bytes: 8,
         temporary_files: 2,
     };
 
-    let error = run_streaming(
-        Path::new("/bin/sh"),
-        &arguments,
-        &environment,
+    let error = run_sh_streaming(
+        script,
+        &[
+            env_path("COMPLETE_FILE", &complete_path),
+            env_path("CHANGING_FILE", &changing_path),
+        ],
         policy(
             Instant::now() + Duration::from_secs(2),
             &object_root,
@@ -653,7 +660,7 @@ fn partial_limit_retains_only_files_stable_across_complete_scans() -> Result<(),
         return Err("temporary byte overflow must return its typed limit error".into());
     };
 
-    assert_eq!(limit.resource, super::ObjectExportResource::Bytes);
+    assert_eq!(limit.resource, ObjectExportResource::Bytes);
     assert_eq!(limit.maximum, budget.temporary_bytes);
     assert!(limit.observed > limit.maximum);
     assert!(!limit.usage.temporary_scan_complete);
@@ -670,96 +677,40 @@ fn partial_limit_retains_only_files_stable_across_complete_scans() -> Result<(),
         !limit
             .stable_objects
             .iter()
-            .any(|object| { object.relative_path == Path::new("http/changing.bin") })
+            .any(|object| object.relative_path == Path::new("http/changing.bin"))
     );
-    assert!(fs::metadata(changing_path)?.len() >= 8);
+    assert!(std::fs::metadata(changing_path)?.len() >= 8);
     Ok(())
 }
 
 #[test]
 fn streaming_file_count_limit_stops_process_group() -> Result<(), Box<dyn Error>> {
-    let temporary = tempfile::tempdir()?;
-    let pid_path = temporary.path().join("descendant.pid");
-    let object_root = temporary.path().join("objects");
-    empty_object_root(&object_root)?;
-    let script = "(/bin/sh -c 'printf %s \"$$\" > \"$PID_FILE\"; count=0; while :; do : > \"$OBJECT_DIR/object-$count\"; count=$((count + 1)); done') & exit 0";
-    let arguments = [OsString::from("-c"), OsString::from(script)];
-    let environment = [
-        (OsString::from("PID_FILE"), pid_path.as_os_str().to_owned()),
-        (
-            OsString::from("OBJECT_DIR"),
-            object_root.as_os_str().to_owned(),
-        ),
-    ];
-    let budget = ObjectExportBudget {
-        temporary_bytes: 1024 * 1024,
-        temporary_files: 1,
-    };
-    let deadline = Instant::now() + Duration::from_secs(2);
-
-    let error = run_streaming(
-        Path::new("/bin/sh"),
-        &arguments,
-        &environment,
-        policy(deadline, &object_root, 0, budget),
-    )
-    .err()
-    .ok_or("more than one temporary output file must exceed the budget")?;
-
-    let ProcessError::ObjectExportLimit(limit) = error else {
-        return Err("temporary file overflow must return its typed limit error".into());
-    };
-    assert_eq!(limit.resource, super::ObjectExportResource::Files);
-    assert_eq!(limit.maximum, budget.temporary_files);
-    assert_eq!(limit.observed, budget.temporary_files + 1);
-    #[cfg(target_os = "linux")]
-    {
-        let pid = fs::read_to_string(pid_path)?.parse::<u32>()?;
-        assert!(!process_is_running(pid)?);
-    }
-    Ok(())
+    check_budget_stops_group(&BudgetStopCase {
+        script: "(/bin/sh -c 'printf %s \"$$\" > \"$PID_FILE\"; count=0; while :; do : > \"$OBJECT_DIR/object-$count\"; count=$((count + 1)); done') & exit 0",
+        target_env: "OBJECT_DIR",
+        target_subpath: None,
+        budget: ObjectExportBudget {
+            temporary_bytes: 1024 * 1024,
+            temporary_files: 1,
+        },
+        resource: ObjectExportResource::Files,
+        maximum: 1,
+        exact_observed: Some(2),
+    })
 }
 
 #[test]
 fn streaming_tree_entry_budget_stops_nested_directory_growth() -> Result<(), Box<dyn Error>> {
-    let temporary = tempfile::tempdir()?;
-    let pid_path = temporary.path().join("descendant.pid");
-    let object_root = temporary.path().join("objects");
-    empty_object_root(&object_root)?;
-    let script = "(/bin/sh -c 'printf %s \"$$\" > \"$PID_FILE\"; mkdir \"$OBJECT_DIR/one\"; mkdir \"$OBJECT_DIR/two\"; while :; do :; done') & exit 0";
-    let arguments = [OsString::from("-c"), OsString::from(script)];
-    let environment = [
-        (OsString::from("PID_FILE"), pid_path.as_os_str().to_owned()),
-        (
-            OsString::from("OBJECT_DIR"),
-            object_root.as_os_str().to_owned(),
-        ),
-    ];
-    let budget = ObjectExportBudget {
-        temporary_bytes: 1024,
-        temporary_files: 1,
-    };
-    let deadline = Instant::now() + Duration::from_secs(2);
-
-    let error = run_streaming(
-        Path::new("/bin/sh"),
-        &arguments,
-        &environment,
-        policy(deadline, &object_root, 0, budget),
-    )
-    .err()
-    .ok_or("excess nested directories must exceed the derived tree-entry budget")?;
-
-    let ProcessError::ObjectExportLimit(limit) = error else {
-        return Err("tree-entry overflow must return its typed limit error".into());
-    };
-    assert_eq!(limit.resource, super::ObjectExportResource::TreeEntries);
-    assert_eq!(limit.maximum, budget.temporary_files);
-    assert_eq!(limit.observed, budget.temporary_files + 1);
-    #[cfg(target_os = "linux")]
-    {
-        let pid = fs::read_to_string(pid_path)?.parse::<u32>()?;
-        assert!(!process_is_running(pid)?);
-    }
-    Ok(())
+    check_budget_stops_group(&BudgetStopCase {
+        script: "(/bin/sh -c 'printf %s \"$$\" > \"$PID_FILE\"; mkdir \"$OBJECT_DIR/one\"; mkdir \"$OBJECT_DIR/two\"; while :; do :; done') & exit 0",
+        target_env: "OBJECT_DIR",
+        target_subpath: None,
+        budget: ObjectExportBudget {
+            temporary_bytes: 1024,
+            temporary_files: 1,
+        },
+        resource: ObjectExportResource::TreeEntries,
+        maximum: 1,
+        exact_observed: Some(2),
+    })
 }

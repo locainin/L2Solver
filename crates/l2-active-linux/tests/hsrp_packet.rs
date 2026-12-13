@@ -1,20 +1,11 @@
 #![cfg(target_os = "linux")]
 
-use std::{
-    error::Error,
-    net::Ipv4Addr,
-    path::Path,
-    sync::atomic::AtomicBool,
-    time::{Duration, Instant},
-};
+use std::{error::Error, net::Ipv4Addr, path::Path, sync::atomic::AtomicBool};
 
-use l2_active::{
-    Limits,
-    first_hop::hsrp::{
-        HsrpEvidence, HsrpMalformed, HsrpMonitor, HsrpOpcode, HsrpState, HsrpStatus,
-    },
+use l2_active::first_hop::hsrp::{
+    HsrpEvidence, HsrpMalformed, HsrpMonitor, HsrpOpcode, HsrpState, HsrpStatus,
 };
-use l2_active_linux::{HelperLink, InterfaceSelector, discover};
+use l2_active_linux::HelperLink;
 
 #[path = "support/receive_only.rs"]
 mod support;
@@ -34,21 +25,15 @@ fn owned_veth_delivers_hsrp_through_the_restricted_helper() -> Result<(), Box<dy
 }
 
 fn owned_namespace_child_observes_hsrp_without_sending() -> Result<(), Box<dyn Error>> {
-    support::assert_owned()?;
-    let selector = InterfaceSelector::new(&std::env::var("L2_TEST_HSRP_INTERFACE")?)?;
-    let was_promiscuous = support::promiscuous(&selector)?;
-    let info = discover(&selector)?;
-    let helper = std::env::var_os("L2_TEST_ACTIVE_HELPER").ok_or("missing helper")?;
-    let limits = Limits::new(Duration::from_secs(2), 128, 65_536)?;
-    let monitor = HsrpMonitor::new(Some(0), limits);
+    let ctx = support::ChildContext::open("L2_TEST_HSRP_INTERFACE", 2)?;
+    let monitor = HsrpMonitor::new(Some(0), ctx.limits);
     let cancelled = AtomicBool::new(false);
-    let requested = Instant::now() + limits.timeout();
     let mut link = HelperLink::open_hsrp(
-        Path::new(&helper),
-        &selector,
-        &info,
+        &ctx.helper,
+        &ctx.selector,
+        &ctx.info,
         &monitor,
-        requested,
+        ctx.deadline(),
         &cancelled,
     )?;
     let deadline = link.deadline();
@@ -56,10 +41,7 @@ fn owned_namespace_child_observes_hsrp_without_sending() -> Result<(), Box<dyn E
     support::ready("HSRP")?;
     let report = monitor.run_until(&mut link, &cancelled, deadline)?;
     assert_eq!(report.status(), HsrpStatus::Observed);
-    assert_eq!(report.summary().sent_packets(), 0);
-    assert!(!report.summary().send_attempted());
-    assert_eq!(report.summary().capture_loss(), Some(0));
-    assert_eq!(report.summary().received_packets(), 2);
+    support::assert_passive_summary(report.summary(), Some(2));
     assert_eq!(report.unmatched_packets(), 0);
     let [bad_ttl, valid] = report.observations() else {
         return Err("unexpected scoped HSRP candidate count".into());
@@ -68,29 +50,25 @@ fn owned_namespace_child_observes_hsrp_without_sending() -> Result<(), Box<dyn E
         bad_ttl.evidence(),
         &HsrpEvidence::Malformed(HsrpMalformed::Ipv4)
     );
-    let HsrpEvidence::Advertisement(claim) = valid.evidence() else {
+    let HsrpEvidence::Advertisement(c) = valid.evidence() else {
         return Err("missing valid HSRP claim".into());
     };
     assert_eq!(
-        (
-            claim.group(),
-            claim.priority(),
-            claim.opcode(),
-            claim.state()
-        ),
+        (c.group(), c.priority(), c.opcode(), c.state()),
         (0, 120, HsrpOpcode::Hello, HsrpState::Active)
     );
-    assert_eq!(claim.source_ip(), Ipv4Addr::new(192, 0, 2, 2));
-    assert_eq!(claim.virtual_ip(), Ipv4Addr::new(192, 0, 2, 1));
+    assert_eq!(
+        (c.source_ip(), c.virtual_ip()),
+        (Ipv4Addr::new(192, 0, 2, 2), Ipv4Addr::new(192, 0, 2, 1))
+    );
     assert_eq!(
         valid.frame().metadata().linux_interface(),
-        Some(info.identity())
+        Some(ctx.info.identity())
     );
     let fixture = std::env::var_os("L2_TEST_HSRP_FIXTURE").ok_or("missing fixture directory")?;
-    let expected = std::fs::read(Path::new(&fixture).join("advertisement.bin"))?;
-    assert!(
-        valid.frame().bytes() == expected,
-        "explicit frame did not preserve the wire capture"
+    assert_eq!(
+        valid.frame().bytes(),
+        std::fs::read(Path::new(&fixture).join("advertisement.bin"))?
     );
     for output in [format!("{report:?}"), format!("{valid:?}")] {
         for marker in [
@@ -106,6 +84,5 @@ fn owned_namespace_child_observes_hsrp_without_sending() -> Result<(), Box<dyn E
         }
     }
     link.close()?;
-    assert_eq!(support::promiscuous(&selector)?, was_promiscuous);
-    Ok(())
+    ctx.check_modes()
 }

@@ -1,7 +1,6 @@
-use super::super::super::RecoveryExecutionError;
+use super::super::super::{RecoveryExecutionError, RecoveryStage, case_input::vec_with_exact};
 use super::{
-    MAX_OMISSION_EXAMPLES, OmissionKind, RecordDiscoveryPlan, RecordFrameInput, invalid_work,
-    operational,
+    MAX_OMISSION_EXAMPLES, RecordDiscoveryPlan, RecordFrameInput, invalid_work, operational,
 };
 use l2_workbench::{protocol::RecordSchemaProposalLimits, recovery::RecoveryError};
 
@@ -12,7 +11,7 @@ struct LearningPrefix {
 }
 
 struct OmissionBatch {
-    reason: OmissionKind,
+    reason: &'static str,
     count: usize,
     examples: Vec<u64>,
 }
@@ -30,10 +29,11 @@ pub(in crate::workbench::recovery_executor::record_discovery) fn learning_sample
 ) -> Result<Vec<&RecordFrameInput>, RecoveryExecutionError> {
     let ranges = cohort_session_ranges(inputs)?;
     let prefix = learning_prefix(inputs, &ranges, maximum_messages, maximum_bytes)?;
-    let mut selected = Vec::new();
-    selected
-        .try_reserve_exact(prefix.messages)
-        .map_err(|error| operational("family learning sample allocation failed", error))?;
+    let mut selected = vec_with_exact(
+        prefix.messages,
+        RecoveryStage::RecordDiscovery,
+        "family learning sample allocation failed",
+    )?;
     for ((start, _), count) in ranges.iter().zip(&prefix.retained_by_session) {
         let end = start
             .checked_add(*count)
@@ -106,10 +106,11 @@ fn cap_cohort(
 fn cohort_session_ranges(
     inputs: &[RecordFrameInput],
 ) -> Result<Vec<(usize, usize)>, RecoveryExecutionError> {
-    let mut ranges = Vec::new();
-    ranges
-        .try_reserve(inputs.len())
-        .map_err(|error| operational("record discovery session allocation failed", error))?;
+    let mut ranges = vec_with_exact(
+        inputs.len(),
+        RecoveryStage::RecordDiscovery,
+        "record discovery session allocation failed",
+    )?;
     let mut session_start = 0_usize;
     for session in inputs.chunk_by(|left, right| left.session_node_id == right.session_node_id) {
         let session_end = session_start
@@ -134,18 +135,17 @@ fn learning_prefix(
         .map_err(|error| operational("record discovery scheduling allocation failed", error))?;
     next_sessions.extend(0..session_ranges.len());
 
+    let mut retained_by_session = vec_with_exact(
+        session_ranges.len(),
+        RecoveryStage::RecordDiscovery,
+        "record discovery session allocation failed",
+    )?;
+    retained_by_session.resize(session_ranges.len(), 0_usize);
     let mut prefix = LearningPrefix {
-        retained_by_session: Vec::new(),
+        retained_by_session,
         messages: 0,
         bytes: 0,
     };
-    prefix
-        .retained_by_session
-        .try_reserve_exact(session_ranges.len())
-        .map_err(|error| operational("record discovery session allocation failed", error))?;
-    prefix
-        .retained_by_session
-        .resize(session_ranges.len(), 0_usize);
 
     while prefix.messages < maximum_messages {
         let Some(session_index) = next_sessions.pop_front() else {
@@ -209,10 +209,11 @@ fn collect_capped_inputs(
     maximum_bytes: usize,
 ) -> Result<CappedCohort, RecoveryExecutionError> {
     let retained_count = prefix.messages.min(inputs.len());
-    let mut retained_inputs = Vec::new();
-    retained_inputs
-        .try_reserve_exact(retained_count)
-        .map_err(|error| operational("record discovery retained input allocation failed", error))?;
+    let mut retained_inputs = vec_with_exact(
+        retained_count,
+        RecoveryStage::RecordDiscovery,
+        "record discovery retained input allocation failed",
+    )?;
     let mut omission_batches = Vec::<OmissionBatch>::new();
     for (session_index, (session_start, session_end)) in session_ranges.iter().copied().enumerate()
     {
@@ -268,11 +269,11 @@ fn collect_capped_inputs(
 fn omission_reason(
     message_blocked: bool,
     byte_blocked: bool,
-) -> Result<OmissionKind, RecoveryExecutionError> {
+) -> Result<&'static str, RecoveryExecutionError> {
     match (message_blocked, byte_blocked) {
-        (true, true) => Ok(OmissionKind::LearningPrefixMessageCountAndAggregateByteLimits),
-        (true, false) => Ok(OmissionKind::LearningPrefixMessageCountLimit),
-        (false, true) => Ok(OmissionKind::LearningPrefixAggregateByteLimit),
+        (true, true) => Ok("learning_prefix_message_and_byte_limits"),
+        (true, false) => Ok("learning_prefix_message_count_limit"),
+        (false, true) => Ok("learning_prefix_aggregate_byte_limit"),
         (false, false) => Err(RecoveryError::InvariantFailure.into()),
     }
 }
@@ -282,7 +283,7 @@ fn record_omission_batch(
     inputs: &[RecordFrameInput],
     first_omitted: usize,
     session_end: usize,
-    reason: OmissionKind,
+    reason: &'static str,
     omitted_count: usize,
 ) -> Result<(), RecoveryExecutionError> {
     if let Some(batch) = batches.iter_mut().find(|batch| batch.reason == reason) {

@@ -30,87 +30,31 @@ pub(super) fn inspect_archive(
     if !prefix.starts_with(b"PK\x03\x04") && !prefix.starts_with(b"PK\x05\x06") {
         return Ok(Some(object));
     }
-    match parse_archive(context, &object)? {
-        Inspection::Unrecognized | Inspection::Omitted => Ok(Some(object)),
-        Inspection::Validated(report) => {
-            retain_archive(context, &object, report)?;
-            Ok(Some(object))
-        }
+    if let Some(report) = parse_archive(context, &object)? {
+        retain_archive(context, &object, report)?;
     }
-}
-
-enum Inspection {
-    Unrecognized,
-    Omitted,
-    Validated(ZipArtifactReport),
+    Ok(Some(object))
 }
 
 fn parse_archive(
     context: &mut StreamContext<'_>,
     object: &StreamObject,
-) -> Result<Inspection, Box<dyn Error>> {
+) -> Result<Option<ZipArtifactReport>, Box<dyn Error>> {
     let receipt = object
         .derived
         .steps
         .last()
         .ok_or("stream receipt is missing")?;
-    let (limits, mut budget) = parser_limits(context, receipt.output_length)?;
-    let initial = budget;
-    let memory_before = context.report_memory.bytes();
     let mut file = object.derived.spool.file.try_clone()?;
     file.seek(SeekFrom::Start(0))?;
-    let mut reader = JobReader {
-        inner: &mut file,
-        job: context.job,
-    };
-    let result = inspect_zip_from_reader_with_source_sha256_and_memory(
-        &mut reader,
+    parse_zip_reader(
+        context,
+        &mut file,
         receipt.output_length,
         &receipt.output_sha256,
-        limits,
         object.derived.steps.len(),
-        &mut budget,
-        context.report_memory,
-    );
-    charge_parser(context, initial, budget)?;
-    match result {
-        Ok(archive)
-            if archive.omissions.iter().any(|omission| {
-                matches!(
-                    omission.reason,
-                    ZipArtifactOmissionReason::EntryCountLimit
-                        | ZipArtifactOmissionReason::DepthLimit
-                )
-            }) =>
-        {
-            drop(archive);
-            context.report_memory.try_resize(memory_before)?;
-            omit(
-                context,
-                None,
-                "ZIP entry or depth limit prevented structural validation",
-            )?;
-            Ok(Inspection::Omitted)
-        }
-        Ok(report) => Ok(Inspection::Validated(report)),
-        Err(ZipReadError::Io(error)) => Err(error.into()),
-        Err(ZipReadError::Memory(error)) => Err(error.into()),
-        Err(ZipReadError::Format(
-            ZipArtifactError::InvalidArchive | ZipArtifactError::AmbiguousEndRecords,
-        )) => {
-            context.report_memory.try_resize(memory_before)?;
-            Ok(Inspection::Unrecognized)
-        }
-        Err(error) => {
-            context.report_memory.try_resize(memory_before)?;
-            omit_formatted(
-                context,
-                None,
-                format_args!("derived ZIP inspection incomplete: {error}"),
-            )?;
-            Ok(Inspection::Unrecognized)
-        }
-    }
+        ArchiveOrigin::Derived,
+    )
 }
 
 pub(super) fn expand_carved_archive(
@@ -120,17 +64,45 @@ pub(super) fn expand_carved_archive(
     depth: usize,
     file_count: usize,
 ) -> Result<(), Box<dyn Error>> {
-    let (limits, mut budget) = parser_limits(context, artifact.bytes.len())?;
+    if let Some(archive) = parse_zip_reader(
+        context,
+        Cursor::new(artifact.bytes.as_slice()),
+        artifact.bytes.len(),
+        &artifact.sha256,
+        depth,
+        ArchiveOrigin::Carved,
+    )? {
+        merge_members(context, archive, index, depth, file_count)?;
+    }
+    Ok(())
+}
+
+// A derived prefix can be a false positive, while a carved member is already identified
+#[derive(Clone, Copy)]
+enum ArchiveOrigin {
+    Derived,
+    Carved,
+}
+
+fn parse_zip_reader(
+    context: &mut StreamContext<'_>,
+    input: impl std::io::Read + std::io::Seek,
+    length: usize,
+    sha256: &str,
+    depth: usize,
+    origin: ArchiveOrigin,
+) -> Result<Option<ZipArtifactReport>, Box<dyn Error>> {
+    let (limits, mut budget) = parser_limits(context, length)?;
     let initial = budget;
     let before = context.report_memory.bytes();
     let mut reader = JobReader {
-        inner: Cursor::new(artifact.bytes.as_slice()),
+        inner: input,
         job: context.job,
     };
     let result = inspect_zip_from_reader_with_source_sha256_and_memory(
         &mut reader,
-        artifact.bytes.len(),
-        &artifact.sha256,
+        length,
+        sha256,
         limits,
         depth,
         &mut budget,
@@ -149,25 +121,34 @@ pub(super) fn expand_carved_archive(
         {
             drop(archive);
             context.report_memory.try_resize(before)?;
-            omit(
-                context,
-                None,
-                "carved ZIP expansion reached its entry or depth limit",
-            )?;
+            let message = match origin {
+                ArchiveOrigin::Derived => {
+                    "ZIP entry or depth limit prevented structural validation"
+                }
+                ArchiveOrigin::Carved => "carved ZIP expansion reached its entry or depth limit",
+            };
+            omit(context, None, message)?;
+            Ok(None)
         }
-        Ok(archive) => merge_members(context, archive, index, depth, file_count)?,
-        Err(ZipReadError::Io(error)) => return Err(error.into()),
-        Err(ZipReadError::Memory(error)) => return Err(error.into()),
+        Ok(archive) => Ok(Some(archive)),
+        Err(ZipReadError::Io(error)) => Err(error.into()),
+        Err(ZipReadError::Memory(error)) => Err(error.into()),
+        Err(ZipReadError::Format(
+            ZipArtifactError::InvalidArchive | ZipArtifactError::AmbiguousEndRecords,
+        )) if matches!(origin, ArchiveOrigin::Derived) => {
+            context.report_memory.try_resize(before)?;
+            Ok(None)
+        }
         Err(error) => {
             context.report_memory.try_resize(before)?;
-            omit_formatted(
-                context,
-                None,
-                format_args!("carved ZIP expansion incomplete: {error}"),
-            )?;
+            let error_prefix = match origin {
+                ArchiveOrigin::Derived => "derived ZIP inspection incomplete",
+                ArchiveOrigin::Carved => "carved ZIP expansion incomplete",
+            };
+            omit_formatted(context, None, format_args!("{error_prefix}: {error}"))?;
+            Ok(None)
         }
     }
-    Ok(())
 }
 
 fn parser_limits(

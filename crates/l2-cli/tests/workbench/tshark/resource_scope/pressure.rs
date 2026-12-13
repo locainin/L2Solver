@@ -1,4 +1,6 @@
-use super::{PARENT_SCOPE, TestResult, announce_parent_case, harness_name, run_parent_case};
+use super::{
+    PARENT_SCOPE, TestResult, announce_parent_case, harness_name, run_parent_case, spawn_launch,
+};
 use crate::workbench::tshark::{
     resource_scope::{Gate, ResourceScope, kernel::control_text},
     sandbox::Launch,
@@ -51,14 +53,7 @@ impl ScopeProbe {
         let mut launch = resource.wrap(launch)?;
         let mut gate = launch.scope.take().ok_or("missing scope gate")?;
         gate.claim()?;
-        let child = Command::new(&launch.executable)
-            .args(&launch.arguments)
-            .env_clear()
-            .envs(launch.environment.iter().map(|(name, value)| (name, value)))
-            .stdin(Stdio::piped())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::piped())
-            .spawn()?;
+        let child = spawn_launch(&launch)?;
         let mut probe = Self {
             _launch: launch,
             gate,
@@ -75,10 +70,15 @@ impl ScopeProbe {
             thread::sleep(Duration::from_millis(2));
         }
         let receipt = probe.gate.receipt().ok_or("missing scope receipt")?;
-        assert_eq!(receipt.memory_max_bytes, MEMORY_LIMIT);
-        assert_eq!(receipt.memory_high_bytes, MEMORY_LIMIT * 2);
-        assert_eq!(receipt.swap_max_bytes, 0);
-        assert_eq!(receipt.tasks_max, TASK_LIMIT);
+        assert_eq!(
+            (
+                receipt.memory_max_bytes,
+                receipt.memory_high_bytes,
+                receipt.swap_max_bytes,
+                receipt.tasks_max
+            ),
+            (MEMORY_LIMIT, MEMORY_LIMIT * 2, 0, TASK_LIMIT)
+        );
         Ok(probe)
     }
 
@@ -145,7 +145,6 @@ impl Drop for ScopeProbe {
 }
 
 fn helper_launch(mode: &str, marker: &Path) -> Result<Launch, Box<dyn std::error::Error>> {
-    let helper = harness_name(module_path!(), "scope_fixture");
     Ok(Launch {
         executable: PathBuf::from("/usr/bin/bash"),
         arguments: vec![
@@ -154,7 +153,7 @@ fn helper_launch(mode: &str, marker: &Path) -> Result<Launch, Box<dyn std::error
             OsString::from("scope-helper"),
             std::env::current_exe()?.into_os_string(),
             OsString::from("--exact"),
-            OsString::from(helper),
+            OsString::from(harness_name(module_path!(), "scope_fixture")),
             OsString::from("--nocapture"),
         ],
         environment: vec![
@@ -211,19 +210,14 @@ fn fixture_guard() -> TestResult {
     let hierarchy = crate::recovery_job::system_memory::hierarchy(&groups, &mounts)?;
     let leaf = hierarchy.first().ok_or("fixture cgroup unavailable")?;
     let directory = super::super::kernel::open_cgroup(leaf)?;
-    let memory = control_text(&directory, "memory.max")?
-        .trim()
-        .parse::<u64>()?;
-    let high = control_text(&directory, "memory.high")?
-        .trim()
-        .parse::<u64>()?;
-    let swap = control_text(&directory, "memory.swap.max")?
-        .trim()
-        .parse::<u64>()?;
-    let tasks = control_text(&directory, "pids.max")?
-        .trim()
-        .parse::<u64>()?;
-    if memory != MEMORY_LIMIT || high != MEMORY_LIMIT * 2 || swap != 0 || tasks > TASK_LIMIT {
+    let read_u64 = |name| -> Result<u64, Box<dyn std::error::Error>> {
+        Ok(control_text(&directory, name)?.trim().parse()?)
+    };
+    if read_u64("memory.max")? != MEMORY_LIMIT
+        || read_u64("memory.high")? != MEMORY_LIMIT * 2
+        || read_u64("memory.swap.max")? != 0
+        || read_u64("pids.max")? > TASK_LIMIT
+    {
         return Err("fixture resource controls are too permissive".into());
     }
     if control_text(&directory, "memory.oom.group")?.trim() != "1" {
@@ -291,7 +285,6 @@ fn fixture_tasks(marker: &Path) -> TestResult {
 }
 
 fn fixture_detached(marker: &Path) -> TestResult {
-    let escaped = marker.with_extension("escaped");
     let _detached = Command::new("/usr/bin/setsid")
         .args([
             "/usr/bin/bash",
@@ -300,7 +293,7 @@ fn fixture_detached(marker: &Path) -> TestResult {
             "scope-detached",
         ])
         .arg(marker)
-        .arg(escaped)
+        .arg(marker.with_extension("escaped"))
         .stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(Stdio::null())
@@ -321,12 +314,20 @@ fn memory_oom() -> TestResult {
     let status = match probe.wait(Instant::now() + Duration::from_secs(6)) {
         Ok(status) => status,
         Err(error) => {
-            let scope = probe.gate.verified.as_ref().ok_or("scope not verified")?;
-            let current = control_text(&scope.directory, "memory.current")?;
-            let high = control_text(&scope.directory, "memory.high")?;
-            let max = control_text(&scope.directory, "memory.max")?;
-            let events = control_text(&scope.directory, "memory.events")?;
-            return Err(format!("{error}: memory.current={current:?}, memory.high={high:?}, memory.max={max:?}, events={events:?}").into());
+            let dir = &probe
+                .gate
+                .verified
+                .as_ref()
+                .ok_or("scope not verified")?
+                .directory;
+            return Err(format!(
+                "{error}: memory.current={:?}, memory.high={:?}, memory.max={:?}, events={:?}",
+                control_text(dir, "memory.current")?,
+                control_text(dir, "memory.high")?,
+                control_text(dir, "memory.max")?,
+                control_text(dir, "memory.events")?,
+            )
+            .into());
         }
     };
     assert_eq!(status.signal(), Some(libc::SIGKILL));
@@ -347,8 +348,7 @@ fn memory_oom() -> TestResult {
     } else {
         eprintln!("scope was removed before final memory events could be read");
     }
-    probe.finish()?;
-    Ok(())
+    probe.finish()
 }
 
 #[test]
@@ -384,8 +384,7 @@ fn task_exhaustion() -> TestResult {
             .wait(Instant::now() + Duration::from_secs(4))?
             .success()
     );
-    probe.finish()?;
-    Ok(())
+    probe.finish()
 }
 
 #[test]
@@ -401,11 +400,11 @@ fn detached_cleanup() -> TestResult {
     let detached = fs::read_to_string(&marker)?.parse::<u32>()?;
     let (group, session) = process_group(detached)?;
     let (helper_group, _) = process_group(probe.child.id())?;
-    assert_eq!(group, detached);
-    assert_eq!(session, detached);
+    assert_eq!((group, session), (detached, detached));
     assert_ne!(group, helper_group);
-    let process = fs::File::open(format!("/proc/{detached}"))?;
-    probe.gate.verify_member(&process)?;
+    probe
+        .gate
+        .verify_member(&fs::File::open(format!("/proc/{detached}"))?)?;
     probe.gate.request_freeze()?;
     wait_frozen(&mut probe.gate)?;
     assert!(probe.gate.verify_only_members(probe.child.id()).is_err());
@@ -424,30 +423,26 @@ fn frozen_counters() -> TestResult {
         return Ok(());
     }
     let temporary = tempfile::tempdir()?;
-    let marker = temporary.path().join("frozen");
-    let mut probe = ScopeProbe::start("tasks", &marker)?;
+    let mut probe = ScopeProbe::start("tasks", &temporary.path().join("frozen"))?;
     assert!(probe.gate.verify_only_members(probe.child.id()).is_err());
     probe.gate.request_freeze()?;
     wait_frozen(&mut probe.gate)?;
     probe.gate.verify_only_members(probe.child.id())?;
-    let usage = probe
+    let frozen = probe
         .gate
         .receipt()
         .and_then(|receipt| receipt.usage)
         .ok_or("missing frozen usage")?;
-    assert!(usage.observed_while_frozen);
-    assert!(!usage.observed_after_stop);
-    assert!(usage.memory_events.is_some());
-    assert!(usage.tasks_max_events.is_some());
+    assert!(frozen.observed_while_frozen && !frozen.observed_after_stop);
+    assert!(frozen.memory_events.is_some() && frozen.tasks_max_events.is_some());
     probe.finish()?;
-    let usage = probe
+    let final_usage = probe
         .gate
         .receipt()
         .and_then(|receipt| receipt.usage)
         .ok_or("lost final usage")?;
-    assert!(usage.observed_while_frozen || usage.observed_after_stop);
-    assert!(usage.memory_events.is_some());
-    assert!(usage.tasks_max_events.is_some());
+    assert!(final_usage.observed_while_frozen || final_usage.observed_after_stop);
+    assert!(final_usage.memory_events.is_some() && final_usage.tasks_max_events.is_some());
     Ok(())
 }
 
@@ -468,7 +463,8 @@ fn process_group(pid: u32) -> Result<(u32, u32), Box<dyn std::error::Error>> {
     let mut fields = fields.split_whitespace();
     fields.next().ok_or("missing process state")?;
     fields.next().ok_or("missing parent pid")?;
-    let group = fields.next().ok_or("missing process group")?.parse()?;
-    let session = fields.next().ok_or("missing session")?.parse()?;
-    Ok((group, session))
+    Ok((
+        fields.next().ok_or("missing process group")?.parse()?,
+        fields.next().ok_or("missing session")?.parse()?,
+    ))
 }

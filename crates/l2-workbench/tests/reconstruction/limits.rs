@@ -1,128 +1,118 @@
 use super::support;
+use crate::{TestResult, first_coverage, run_frames, run_tcp_with, udp_frag_hdr};
 use l2_workbench::reconstruction::{Limits, Reconstructor};
 
 #[test]
 fn limits_exceed_legacy_default_ceilings() {
-    let defaults = Limits::default();
+    let d = Limits::default();
     let expanded = Limits {
-        frames: defaults.frames + 1,
-        bytes: defaults.bytes + 1,
-        units: defaults.units + 1,
-        sessions: defaults.sessions + 1,
-        datagrams: defaults.datagrams + 1,
-        range_bytes: defaults.range_bytes + 1,
-        range_observations: defaults.range_observations + 1,
-        range_retained_bytes: defaults.range_retained_bytes + 1,
+        frames: d.frames + 1,
+        bytes: d.bytes + 1,
+        units: d.units + 1,
+        sessions: d.sessions + 1,
+        datagrams: d.datagrams + 1,
+        range_bytes: d.range_bytes + 1,
+        range_observations: d.range_observations + 1,
+        range_retained_bytes: d.range_retained_bytes + 1,
     };
-
     assert!(Reconstructor::with_limits(expanded).is_ok());
 }
 
 #[test]
 fn reconstruction_limits_still_zero_budgets() {
-    let limits = Limits {
-        bytes: 0,
-        ..Limits::default()
-    };
-
-    assert!(Reconstructor::with_limits(limits).is_err());
+    assert!(
+        Reconstructor::with_limits(Limits {
+            bytes: 0,
+            ..Limits::default()
+        })
+        .is_err()
+    );
 }
 
 #[test]
-fn large_operator_tcp_extent() -> Result<(), Box<dyn std::error::Error>> {
+fn large_operator_tcp_extent() -> TestResult {
     const EXTENT: usize = 1_100_000;
-    let limits = Limits {
+    let lim = Limits {
         range_bytes: EXTENT + 1,
         ..Limits::default()
     };
-    let mut reconstructor = Reconstructor::with_limits(limits)?;
-    reconstructor.observe(1, &support::tcp(false, 100, 0x02, b"")?)?;
-    let sequence = 101_u32 + u32::try_from(EXTENT - 1)?;
-    reconstructor.observe(2, &support::tcp(false, sequence, 0x10, b"x")?)?;
-
-    let report = reconstructor.finish()?;
-    let coverage = report
-        .sessions
-        .first()
-        .and_then(|session| session.directions.first())
-        .and_then(|stream| stream.coverage.as_ref())
-        .ok_or("large TCP range was not retained")?;
-
-    assert_eq!(coverage.length, EXTENT);
-    assert_eq!(coverage.observed_bytes, 1);
-    assert_eq!(coverage.missing_bytes, EXTENT - 1);
-    Ok(())
-}
-
-#[test]
-fn rejected_tcp_range_reports_its_extent_and_unmeasured_observations()
--> Result<(), Box<dyn std::error::Error>> {
-    let limits = Limits {
-        range_bytes: 1,
-        ..Limits::default()
-    };
-    let payload = b"payload";
-    let mut reconstructor = Reconstructor::with_limits(limits)?;
-    reconstructor.observe(1, &support::tcp(false, 100, 0x02, b"")?)?;
-    reconstructor.observe(2, &support::tcp(false, 101, 0x10, payload)?)?;
-
-    let report = reconstructor.finish()?;
-
-    assert_eq!(report.omitted_ranges, 1);
-    assert_eq!(report.omitted_tcp_bytes, u64::try_from(payload.len())?);
-    assert_eq!(report.omitted_tcp_observations, 0);
-    assert_eq!(report.unmeasured_omitted_ranges, 1);
-    Ok(())
-}
-
-#[test]
-fn rejected_fragment_range_reports_its_extent_and_unmeasured_observations()
--> Result<(), Box<dyn std::error::Error>> {
-    let limits = Limits {
-        range_bytes: 1,
-        ..Limits::default()
-    };
-    let mut reconstructor = Reconstructor::with_limits(limits)?;
-    reconstructor.observe(
-        1,
-        &support::fragment(0x2000, &[0x9c, 0x40, 0x23, 0x45, 0, 14, 0, 0])?,
+    let seq = 101_u32 + u32::try_from(EXTENT - 1)?;
+    let report = run_tcp_with(
+        Some(lim),
+        &[(false, 100, 0x02, b""), (false, seq, 0x10, b"x")],
     )?;
-    reconstructor.observe(2, &support::fragment(1, b"abcdef")?)?;
-
-    let report = reconstructor.finish()?;
-
-    assert_eq!(report.omitted_ranges, 1);
-    assert_eq!(report.omitted_fragment_bytes, 14);
-    assert_eq!(report.omitted_fragment_observations, 0);
-    assert_eq!(report.unmeasured_omitted_ranges, 1);
+    let cov = first_coverage(&report)?;
+    assert_eq!(
+        (cov.length, cov.observed_bytes, cov.missing_bytes),
+        (EXTENT, 1, EXTENT - 1)
+    );
     Ok(())
 }
 
 #[test]
-fn operator_range_reaches_tcp_assembler() -> Result<(), Box<dyn std::error::Error>> {
-    let limits = Limits {
-        range_observations: l2_workbench::tcp_range::MAX_OBSERVATIONS + 1,
+fn rejected_tcp_range_reports_its_extent_and_unmeasured_observations() -> TestResult {
+    let lim = Limits {
+        range_bytes: 1,
         ..Limits::default()
     };
-    let mut reconstructor = Reconstructor::with_limits(limits)?;
-    reconstructor.observe(1, &support::tcp(false, 100, 0x02, b"")?)?;
-    for offset in 0..u32::try_from(l2_workbench::tcp_range::MAX_OBSERVATIONS)? {
-        reconstructor.observe(offset + 2, &support::tcp(false, 101 + offset, 0x10, b"X")?)?;
-    }
-
-    let report = reconstructor.finish()?;
-    let coverage = report
-        .sessions
-        .first()
-        .and_then(|session| session.directions.first())
-        .and_then(|stream| stream.coverage.as_ref())
-        .ok_or("TCP range coverage was not retained")?;
-
+    let report = run_tcp_with(
+        Some(lim),
+        &[(false, 100, 0x02, b""), (false, 101, 0x10, b"payload")],
+    )?;
     assert_eq!(
-        coverage.observed_bytes,
-        l2_workbench::tcp_range::MAX_OBSERVATIONS
+        (
+            report.omitted_ranges,
+            report.omitted_tcp_bytes,
+            report.omitted_tcp_observations,
+            report.unmeasured_omitted_ranges
+        ),
+        (1, 7, 0, 1)
     );
-    assert_eq!(coverage.omitted_observations, 0);
-    assert!(report.complete);
+    Ok(())
+}
+
+#[test]
+fn rejected_fragment_range_reports_its_extent_and_unmeasured_observations() -> TestResult {
+    let lim = Limits {
+        range_bytes: 1,
+        ..Limits::default()
+    };
+    let report = run_frames(
+        Some(lim),
+        &[udp_frag_hdr()?, support::fragment(1, b"abcdef")?],
+    )?;
+    assert_eq!(
+        (
+            report.omitted_ranges,
+            report.omitted_fragment_bytes,
+            report.omitted_fragment_observations,
+            report.unmeasured_omitted_ranges
+        ),
+        (1, 14, 0, 1)
+    );
+    Ok(())
+}
+
+#[test]
+fn operator_range_reaches_tcp_assembler() -> TestResult {
+    let max_obs = l2_workbench::tcp_range::MAX_OBSERVATIONS;
+    let mut rec = Reconstructor::with_limits(Limits {
+        range_observations: max_obs + 1,
+        ..Limits::default()
+    })?;
+    rec.observe(1, &support::tcp(false, 100, 0x02, b"")?)?;
+    for offset in 0..u32::try_from(max_obs)? {
+        rec.observe(offset + 2, &support::tcp(false, 101 + offset, 0x10, b"X")?)?;
+    }
+    let report = rec.finish()?;
+    let cov = first_coverage(&report)?;
+    assert_eq!(
+        (
+            cov.observed_bytes,
+            cov.omitted_observations,
+            report.complete
+        ),
+        (max_obs, 0, true)
+    );
     Ok(())
 }

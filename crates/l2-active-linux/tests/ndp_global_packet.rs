@@ -8,47 +8,27 @@ use std::{
     fs, io,
     net::Ipv6Addr,
     path::Path,
-    process::Command,
     sync::atomic::AtomicBool,
     time::{Duration, Instant},
 };
 
-#[path = "support/child_mode.rs"]
-mod child_mode;
-
-fn run_fixture(case: &str) -> Result<(), Box<dyn Error>> {
-    let fixture = Path::new(env!("CARGO_MANIFEST_DIR"))
-        .join("../l2-active/tests/ndp/fixtures/global_veth.py");
-    let output = Command::new("python3")
-        .arg(fixture)
-        .arg("--")
-        .arg(std::env::current_exe()?)
-        .env(child_mode::ENV, PARENT_TEST)
-        .args(["--exact", PARENT_TEST, "--nocapture"])
-        .env("L2_TEST_NDP_GLOBAL_CASE", case)
-        .env(
-            "L2_TEST_ACTIVE_HELPER",
-            env!("CARGO_BIN_EXE_l2solver-active-helper"),
-        )
-        .output()?;
-    assert!(
-        output.status.success(),
-        "{case} fixture failed: {} {}",
-        String::from_utf8_lossy(&output.stdout),
-        String::from_utf8_lossy(&output.stderr)
-    );
-    assert!(
-        String::from_utf8_lossy(&output.stdout)
-            .contains("route_case_confirmed=true cleanup_confirmed=true")
-    );
-    Ok(())
-}
+#[path = "support/probe_fixture.rs"]
+mod support;
 
 const PARENT_TEST: &str = "global_direct_route_sends_one_solicitation_and_observes_a_reply";
 
+fn run_fixture(case: &str) -> Result<(), Box<dyn Error>> {
+    support::run_fixture(
+        "../l2-active/tests/ndp/fixtures/global_veth.py",
+        PARENT_TEST,
+        &[("L2_TEST_NDP_GLOBAL_CASE", Some(case))],
+        &["route_case_confirmed=true cleanup_confirmed=true"],
+    )
+}
+
 #[test]
 fn global_direct_route_sends_one_solicitation_and_observes_a_reply() -> Result<(), Box<dyn Error>> {
-    if child_mode::selected(PARENT_TEST)? {
+    if support::child_mode::selected(PARENT_TEST)? {
         return owned_global_ndp_child();
     }
     run_fixture("direct")
@@ -75,25 +55,23 @@ fn global_route_removed_after_open_prevents_the_send() -> Result<(), Box<dyn Err
 }
 
 fn owned_global_ndp_child() -> Result<(), Box<dyn Error>> {
-    child_mode::assert_owned()?;
+    support::assert_owned()?;
     let case = std::env::var("L2_TEST_NDP_GLOBAL_CASE")?;
     let selector = InterfaceSelector::new(&std::env::var("L2_TEST_NDP_INTERFACE")?)?;
     let info = ndp::discover(&selector)?;
-    let source: Ipv6Addr = "2001:db8:1::1".parse()?;
-    let target: Ipv6Addr = "2001:db8:1::2".parse()?;
+    let (source, target): (Ipv6Addr, Ipv6Addr) =
+        ("2001:db8:1::1".parse()?, "2001:db8:1::2".parse()?);
     let expected = MacAddress::new([2, 0, 0, 0, 0, 2])?;
     let limits = Limits::new(Duration::from_secs(2), 128, 65_536)?;
     // A candidate is not permission to send until the worker proves the route
     let probe = ndp::prepare(&info, Some(source), target, Some(expected), limits)?;
-    let helper = std::env::var_os("L2_TEST_ACTIVE_HELPER").ok_or("missing helper")?;
     let cancelled = AtomicBool::new(false);
-    let requested = Instant::now() + limits.timeout();
     let opened = HelperLink::open_ndp(
-        Path::new(&helper),
+        &support::helper_path()?,
         &selector,
         &info,
         &probe,
-        requested,
+        Instant::now() + limits.timeout(),
         &cancelled,
     );
     if matches!(case.as_str(), "no_route" | "gateway" | "other_interface") {
@@ -124,15 +102,20 @@ fn owned_global_ndp_child() -> Result<(), Box<dyn Error>> {
     }
     let report = probe.run_until(&mut link, &cancelled, deadline)?;
     if case == "route_removed" {
-        assert_eq!(report.summary().sent_packets(), 0, "{report:?}");
         assert_eq!(
-            report.summary().stop_reason(),
-            StopReason::TransportError,
+            (
+                report.summary().sent_packets(),
+                report.summary().stop_reason()
+            ),
+            (0, StopReason::TransportError),
             "{report:?}"
         );
     } else {
-        assert_eq!(report.summary().sent_packets(), 1, "{report:?}");
-        assert_eq!(report.status(), NeighborStatus::Observed, "{report:?}");
+        assert_eq!(
+            (report.summary().sent_packets(), report.status()),
+            (1, NeighborStatus::Observed),
+            "{report:?}"
+        );
         assert!(
             report
                 .observations()

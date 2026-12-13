@@ -1,40 +1,22 @@
-use super::{cooked_fixture, dns, support::capture, udp};
-use l2_capture::{CapturedFrame, InterfaceId};
-use l2_workbench::{
-    evidence::{
-        Case, MAX_NODES, MAX_TOTAL_DETAILS_BYTES, ReceiptVerificationLimits,
-        verify_index_flow_selection,
-    },
-    reconstruction::Limits,
-    store::{Options, Store},
+use super::{
+    TestResult, classic_with_link, cooked_fixture, dns, find_node, flow_id, temp_store, udp,
+    verify_selection,
 };
-use std::{error::Error, io::Cursor};
+use l2_capture::InterfaceId;
+use l2_workbench::{
+    evidence::{Case, MAX_NODES, MAX_TOTAL_DETAILS_BYTES},
+    reconstruction::Limits,
+};
+use std::io::Cursor;
 
-fn cooked_capture(frame: &CapturedFrame, count: usize) -> Result<Vec<u8>, Box<dyn Error>> {
-    let frames = vec![frame.clone(); count];
-    let mut bytes = capture(&frames)?;
-    // The shared classic fixture supplies the records; the global header identifies SLL1
-    bytes
-        .get_mut(20..24)
-        .ok_or("short capture header")?
-        .copy_from_slice(&113_u32.to_le_bytes());
-    Ok(bytes)
-}
-
-fn assert_partial_scope(case: &Case, count: usize) -> Result<(), Box<dyn Error>> {
+fn assert_partial_scope(case: &Case, count: usize) -> TestResult {
     assert!(!case.collection_complete());
     assert!(
         case.nodes()
             .iter()
-            .any(|node| node.kind == "capture_collection_summary")
+            .any(|n| n.kind == "capture_collection_summary")
     );
-    let selection = case
-        .nodes()
-        .iter()
-        .find(|node| node.kind == "index_flow_selection")
-        .ok_or("missing flow selection receipt")?;
-    let verified =
-        verify_index_flow_selection(case, selection.id, ReceiptVerificationLimits::default())?;
+    let (_, verified) = verify_selection(case)?;
     assert!(verified.verified);
     assert_eq!(verified.retained_input_records, u64::try_from(count)?);
     case.validate()?;
@@ -42,7 +24,7 @@ fn assert_partial_scope(case: &Case, count: usize) -> Result<(), Box<dyn Error>>
 }
 
 #[test]
-fn saturated_selection_receipts() -> Result<(), Box<dyn Error>> {
+fn saturated_selection_receipts() -> TestResult {
     let frame = cooked_fixture::cooked(
         udp(false, &dns(false))?.bytes(),
         113,
@@ -52,35 +34,25 @@ fn saturated_selection_receipts() -> Result<(), Box<dyn Error>> {
         },
         0,
     )?;
-    let temporary = tempfile::tempdir()?;
-    let mut store = Store::create(temporary.path(), Options::default())?;
-    let baseline = store.ingest("baseline.pcap", Cursor::new(cooked_capture(&frame, 1)?))?;
-    let baseline_flow = store
-        .packet(&baseline.source_id, 1)?
-        .flow
-        .ok_or("missing baseline flow")?;
-    let baseline_case = store.investigate_flow(baseline_flow)?;
-    let packet = baseline_case
-        .case
-        .nodes()
-        .iter()
-        .find(|node| node.kind == "packet")
-        .ok_or("missing baseline packet")?;
-    let detail_bytes = serde_json::to_vec(&packet.details)?.len();
-    // Later record numbers and offsets only increase the packet details length
+    let (_tmp, mut store) = temp_store()?;
+    let base = store.ingest(
+        "baseline.pcap",
+        Cursor::new(classic_with_link(113, 1, std::slice::from_ref(&frame))?),
+    )?;
+    let base_case = store.investigate_flow(flow_id(&store, &base.source_id, 1)?)?;
+    let detail_bytes = serde_json::to_vec(&find_node(&base_case.case, "packet")?.details)?.len();
     let count = MAX_TOTAL_DETAILS_BYTES
         .checked_div(detail_bytes)
         .ok_or("empty packet details")?
         + 1;
     assert!(
         count + 16 < MAX_NODES,
-        "fixture must reach the details limit before the node limit"
+        "fixture must reach details limit before node limit"
     );
-    let source = store.ingest("bulk.pcap", Cursor::new(cooked_capture(&frame, count)?))?;
-    let flow = store
-        .packet(&source.source_id, 1)?
-        .flow
-        .ok_or("missing bulk flow")?;
+
+    let bulk_bytes = classic_with_link(113, 1, &vec![frame.clone(); count])?;
+    let source = store.ingest("bulk.pcap", Cursor::new(bulk_bytes))?;
+    let flow = flow_id(&store, &source.source_id, 1)?;
     let limits = Limits {
         frames: u64::try_from(count)?,
         units: count,
@@ -90,6 +62,7 @@ fn saturated_selection_receipts() -> Result<(), Box<dyn Error>> {
             .ok_or("capture size overflow")?,
         ..Limits::default()
     };
+
     let result = store.investigate_flows(&[flow], limits)?;
     assert!(!result.complete);
     assert_partial_scope(&result.case, count)?;
@@ -98,7 +71,7 @@ fn saturated_selection_receipts() -> Result<(), Box<dyn Error>> {
             .case
             .limitations()
             .iter()
-            .any(|text| text.contains("evidence resource budget"))
+            .any(|t| t.contains("evidence resource budget"))
     );
     drop(result);
 
@@ -113,11 +86,13 @@ fn saturated_selection_receipts() -> Result<(), Box<dyn Error>> {
                 .case
                 .nodes()
                 .iter()
-                .any(|node| node.kind == "index_flow_page")
+                .any(|n| n.kind == "index_flow_page")
         );
         Ok(())
     })?;
-    assert_eq!(pages, 1);
-    assert_eq!(coverage.retained_records, u64::try_from(count)?);
+    assert_eq!(
+        (pages, coverage.retained_records),
+        (1, u64::try_from(count)?)
+    );
     Ok(())
 }

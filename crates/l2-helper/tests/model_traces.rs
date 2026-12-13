@@ -28,15 +28,14 @@ fn record(
 ) -> TestResult<Record> {
     let mut payload = [0; InterfaceBindingRequest::ENCODED_LENGTH];
     binding.encode(&mut payload)?;
-    let payload = if kind == MessageKind::OpenReceive {
+    let slice = if kind == MessageKind::OpenReceive {
         payload.as_slice()
     } else {
         &[]
     };
-    let message = Message::new(kind, session, sequence, payload)?;
     let mut bytes = vec![0; l2_helper_protocol::MAX_MESSAGE_LENGTH];
-    let length = encode(&message, &mut bytes)?;
-    bytes.truncate(length);
+    let len = encode(&Message::new(kind, session, sequence, slice)?, &mut bytes)?;
+    bytes.truncate(len);
     Ok(Record {
         control: kind == MessageKind::Cancel,
         bytes,
@@ -74,12 +73,12 @@ fn expected_reply(
 fn receive(frontend: &FrontendTransport, control: bool) -> TestResult<Option<Vec<u8>>> {
     let deadline = Instant::now() + Duration::from_secs(2);
     loop {
-        let result = if control {
+        let res = if control {
             frontend.try_recv_cancel()
         } else {
             frontend.try_recv()
         };
-        match result {
+        match res {
             Ok(bytes) => return Ok(Some(bytes)),
             Err(TransportError::PeerClosed) => return Ok(None),
             Err(TransportError::WouldBlock) if Instant::now() < deadline => {
@@ -92,36 +91,37 @@ fn receive(frontend: &FrontendTransport, control: bool) -> TestResult<Option<Vec
 
 fn run_trace(trace: &[Record], session: SessionId, binding: InterfaceBindingRequest) -> TestResult {
     let (frontend, transport) = local_transport_pair()?;
-    let server = HelperServer::new(
-        HelperConfig::new(
-            session,
-            PeerIdentity::current(),
-            SessionLimits::new(10, 1024, Duration::from_secs(2))?,
-        ),
-        transport,
-        QueueReceiveSocket::new(binding, vec![])?,
-    )?;
-    let (sender, receiver) = mpsc::sync_channel(1);
-    let worker = thread::spawn(move || sender.send(server.run()));
-    let mut model = PeerState::new(session);
-    let mut opened = false;
-    let mut terminal = None;
-    let mut rejected = false;
-    for record in trace {
-        let expected = expected_reply(&mut model, &mut opened, record);
-        if record.control {
-            frontend.try_send_cancel(&record.bytes)?;
+    let cfg = HelperConfig::new(
+        session,
+        PeerIdentity::current(),
+        SessionLimits::new(10, 1024, Duration::from_secs(2))?,
+    );
+    let server = HelperServer::new(cfg, transport, QueueReceiveSocket::new(binding, vec![])?)?;
+    let (tx, rx) = mpsc::sync_channel(1);
+    let worker = thread::spawn(move || tx.send(server.run()));
+
+    let (mut model, mut opened, mut terminal, mut rejected) =
+        (PeerState::new(session), false, None, false);
+    for rec in trace {
+        let expected = expected_reply(&mut model, &mut opened, rec);
+        if rec.control {
+            frontend.try_send_cancel(&rec.bytes)?;
         } else {
-            frontend.try_send(&record.bytes)?;
+            frontend.try_send(&rec.bytes)?;
         }
-        let bytes = receive(&frontend, record.control)?;
+        let bytes = receive(&frontend, rec.control)?;
         if let Some(kind) = expected {
-            let bytes = bytes.ok_or("helper closed an accepted model transition")?;
-            let reply = decode_reply(&bytes)?;
-            let request = decode(&record.bytes)?;
-            assert_eq!(reply.kind(), kind, "trace: {trace:?}");
-            assert_eq!(reply.session(), session);
-            assert_eq!(reply.sequence(), request.sequence());
+            let reply = decode_reply(
+                bytes
+                    .as_deref()
+                    .ok_or("helper closed an accepted model transition")?,
+            )?;
+            let request = decode(&rec.bytes)?;
+            assert_eq!(
+                (reply.kind(), reply.session(), reply.sequence()),
+                (kind, session, request.sequence()),
+                "trace: {trace:?}"
+            );
             if matches!(kind, HelperReplyKind::Closed | HelperReplyKind::Cancelled) {
                 terminal = Some(kind);
                 break;
@@ -134,11 +134,11 @@ fn run_trace(trace: &[Record], session: SessionId, binding: InterfaceBindingRequ
             break;
         }
     }
-    // Deleted terminal records end by disconnect, rather than allowing a test to wait forever
+    // Deleted terminal records end by disconnect instead of waiting forever
     if terminal.is_none() && !rejected {
         drop(frontend);
     }
-    let result = receiver.recv_timeout(Duration::from_secs(3))?;
+    let result = rx.recv_timeout(Duration::from_secs(3))?;
     worker.join().map_err(|_| "helper worker panicked")??;
     match terminal {
         Some(HelperReplyKind::Closed) => assert_eq!(result?.stop(), SessionStop::Closed),
@@ -153,8 +153,10 @@ fn run_trace(trace: &[Record], session: SessionId, binding: InterfaceBindingRequ
 
 #[test]
 fn socket_helper_single_trace_mutations() -> TestResult {
-    let session = SessionId::new([0x71; 16])?;
-    let binding = InterfaceBindingRequest::new(1, 2, 3, 1)?;
+    let (session, binding) = (
+        SessionId::new([0x71; 16])?,
+        InterfaceBindingRequest::new(1, 2, 3, 1)?,
+    );
     for start in [1, u64::MAX - 4] {
         for ending in [MessageKind::Close, MessageKind::Cancel] {
             let kinds = [
@@ -164,42 +166,45 @@ fn socket_helper_single_trace_mutations() -> TestResult {
                 MessageKind::ReceiveNext,
                 ending,
             ];
-            let baseline = kinds
+            let baseline: Vec<_> = kinds
                 .into_iter()
                 .enumerate()
-                .map(|(index, kind)| {
-                    let sequence = if kind == MessageKind::Cancel {
-                        1
-                    } else {
-                        start + u64::try_from(index)?
-                    };
-                    record(kind, sequence, session, binding)
+                .map(|(i, k)| {
+                    record(
+                        k,
+                        if k == MessageKind::Cancel {
+                            1
+                        } else {
+                            start + u64::try_from(i)?
+                        },
+                        session,
+                        binding,
+                    )
                 })
-                .collect::<TestResult<Vec<_>>>()?;
+                .collect::<TestResult<_>>()?;
             let mut traces = vec![baseline.clone()];
-            for index in 0..baseline.len() {
+            for i in 0..baseline.len() {
                 let mut deleted = baseline.clone();
-                deleted.remove(index);
+                deleted.remove(i);
                 traces.push(deleted);
-                let mut duplicated = baseline.clone();
-                duplicated.insert(index, baseline.get(index).ok_or("record index")?.clone());
-                traces.push(duplicated);
-                if index + 1 < baseline.len() {
+                let mut dup = baseline.clone();
+                dup.insert(i, baseline.get(i).ok_or("record index")?.clone());
+                traces.push(dup);
+                if i + 1 < baseline.len() {
                     let mut reordered = baseline.clone();
-                    reordered.swap(index, index + 1);
+                    reordered.swap(i, i + 1);
                     traces.push(reordered);
                 }
                 for offset in [0, 5, 7, 35] {
                     let mut corrupted = baseline.clone();
-                    let byte = corrupted
-                        .get_mut(index)
-                        .and_then(|record| record.bytes.get_mut(offset))
-                        .ok_or("corruption offset")?;
-                    *byte = 0;
+                    *corrupted
+                        .get_mut(i)
+                        .and_then(|r| r.bytes.get_mut(offset))
+                        .ok_or("corruption offset")? = 0;
                     traces.push(corrupted);
                 }
                 let mut trailing = baseline.clone();
-                trailing.get_mut(index).ok_or("record index")?.bytes.push(0);
+                trailing.get_mut(i).ok_or("record index")?.bytes.push(0);
                 traces.push(trailing);
             }
             for trace in traces {

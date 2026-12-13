@@ -33,13 +33,16 @@ fn proposal_limits(max_candidates: usize) -> RecordSchemaProposalLimits {
 }
 
 fn offset_limits(max_survivors: usize) -> RecordSchemaProposalLimits {
-    let mut limits = proposal_limits(512);
-    limits.max_field_offset = 10;
-    limits.max_field_checks_per_domain = 512;
-    limits.max_pair_checks = 512;
-    limits.max_length_checks = 512;
-    limits.discovery.max_survivors = max_survivors;
-    limits
+    RecordSchemaProposalLimits {
+        discovery: RecordDiscoveryLimits {
+            max_survivors,
+            ..proposal_limits(512).discovery
+        },
+        max_field_offset: 10,
+        max_field_checks_per_domain: 512,
+        max_pair_checks: 512,
+        max_length_checks: 512,
+    }
 }
 
 const fn payload_schema(
@@ -107,27 +110,29 @@ fn assert_space_contains(space: &RecordSchemaDiscoverySpace, expected: &RecordSc
     assert!(space.length_meanings.contains(&expected.length_meaning));
 }
 
+fn has_survivor(discovery: Option<&RecordSchemaDiscoveryReport>, expected: &RecordSchema) -> bool {
+    discovery.is_some_and(|d| d.surviving.iter().any(|h| h.schema == *expected))
+}
+
 fn slices(owned: &[Vec<u8>]) -> Vec<&[u8]> {
     owned.iter().map(Vec::as_slice).collect()
 }
 
 fn record(identifier: &[u8], sequence: u16, payload: &[u8]) -> Vec<u8> {
-    let mut bytes = Vec::with_capacity(identifier.len() + 6 + payload.len());
-    bytes.extend_from_slice(identifier);
-    bytes.extend_from_slice(&sequence.to_le_bytes());
-    bytes.extend_from_slice(
+    let mut out = Vec::with_capacity(identifier.len() + 6 + payload.len());
+    out.extend_from_slice(identifier);
+    out.extend_from_slice(&sequence.to_le_bytes());
+    out.extend_from_slice(
         &u32::try_from(payload.len())
             .unwrap_or(u32::MAX)
             .to_be_bytes(),
     );
-    bytes.extend_from_slice(payload);
-    bytes
+    out.extend_from_slice(payload);
+    out
 }
 
 fn source_prefixed_record(sequence: u16, payload: &[u8]) -> Vec<u8> {
-    let mut bytes = vec![0x7a];
-    bytes.extend_from_slice(&record(b"OBJ", sequence, payload));
-    bytes
+    [&[0x7a][..], &record(b"OBJ", sequence, payload)].concat()
 }
 
 fn four_byte_header_message(first_seq: u32, marker: u8) -> Vec<u8> {
@@ -149,8 +154,7 @@ fn four_byte_header_message(first_seq: u32, marker: u8) -> Vec<u8> {
 
 fn source_framed_record(sequence: u16, payload: &[u8]) -> TestResult<Vec<u8>> {
     let enc_len = u16::try_from(payload.len().checked_add(1).ok_or("len overflow")?)?;
-    let mut body = vec![0x2d];
-    body.extend_from_slice(b"ID");
+    let mut body = vec![0x2d, b'I', b'D'];
     body.extend_from_slice(&sequence.to_be_bytes());
     body.extend_from_slice(&enc_len.to_le_bytes());
     body.push(0x6e);
@@ -161,17 +165,17 @@ fn source_framed_record(sequence: u16, payload: &[u8]) -> TestResult<Vec<u8>> {
 }
 
 fn gap_record(id: [u8; 2], seq: u16, payload: &[u8]) -> Vec<u8> {
-    let mut bytes = Vec::with_capacity(7 + payload.len());
-    bytes.extend_from_slice(&id);
-    bytes.extend_from_slice(&seq.to_be_bytes());
-    bytes.extend_from_slice(
+    let mut out = Vec::with_capacity(7 + payload.len());
+    out.extend_from_slice(&id);
+    out.extend_from_slice(&seq.to_be_bytes());
+    out.extend_from_slice(
         &u16::try_from(payload.len())
             .unwrap_or(u16::MAX)
             .to_le_bytes(),
     );
-    bytes.push(0x5a);
-    bytes.extend_from_slice(payload);
-    bytes
+    out.push(0x5a);
+    out.extend_from_slice(payload);
+    out
 }
 
 fn interleaved_search_message(id: [u8; 2], seq: u16, payload_len: usize) -> Vec<u8> {
@@ -203,9 +207,9 @@ fn assert_repeated_boundary_cues(cues: &[RecordBoundaryCue], training: &Repeated
         let mut start = 0;
         for rec in recs {
             let end = start + rec.len();
-            assert!(cues.iter().any(|c| c.message_index == msg_idx
-                && c.range.start == start
-                && c.range.end == end));
+            assert!(cues.iter().any(|c| {
+                c.message_index == msg_idx && c.range.start == start && c.range.end == end
+            }));
             start = end;
         }
     }
@@ -227,6 +231,7 @@ fn projected_candidate_count(space: &RecordSchemaDiscoverySpace) -> Option<usize
 
 #[test]
 fn proposes_unseen_and_shuffled_record_layouts_and_validates_heldout() -> TestResult {
+    let expected = expected_schema();
     // 1. Multi-id unseen layout + held-out parsing
     let train1 = [
         record(b"\x19\x82\xd1", 4, b"alpha"),
@@ -236,16 +241,12 @@ fn proposes_unseen_and_shuffled_record_layouts_and_validates_heldout() -> TestRe
     ];
     let held1 = record(b"\x70\x03\xa4", 12, b"delta");
     let t1 = slices(&train1);
-    let expected = expected_schema();
     let prop = propose_record_schema_space(&t1, &[held1.as_slice()], proposal_limits(100_000))?;
     assert_eq!(
         prop.validation_basis,
         RecordSchemaProposalValidationBasis::HeldOutMessagesAvailable
     );
-    let space = prop
-        .candidate_space
-        .as_ref()
-        .ok_or("missing candidate space")?;
+    let space = prop.candidate_space.as_ref().ok_or("missing space")?;
     assert_space_contains(space, &expected);
     let disc = discover_record_schemas(
         &t1,
@@ -257,15 +258,10 @@ fn proposes_unseen_and_shuffled_record_layouts_and_validates_heldout() -> TestRe
         .surviving
         .iter()
         .find(|c| c.schema == expected)
-        .ok_or("schema did not survive")?;
-    assert_eq!(
-        (
-            hyp.held_out_message_count,
-            hyp.training_record_count,
-            hyp.held_out_record_count
-        ),
-        (1, 4, 1)
-    );
+        .ok_or("missing hyp")?;
+    assert_eq!(hyp.held_out_message_count, 1);
+    assert_eq!(hyp.training_record_count, 4);
+    assert_eq!(hyp.held_out_record_count, 1);
 
     // 2. Shuffled sequence order
     let train2 = [
@@ -281,28 +277,15 @@ fn proposes_unseen_and_shuffled_record_layouts_and_validates_heldout() -> TestRe
         proposal_limits(100_000),
     )?;
     assert_space_contains(
-        analysis
-            .proposal
-            .candidate_space
-            .as_ref()
-            .ok_or("missing space")?,
+        analysis.proposal.candidate_space.as_ref().ok_or("space")?,
         &expected,
     );
-    assert!(
-        analysis
-            .discovery
-            .as_ref()
-            .ok_or("missing discovery")?
-            .surviving
-            .iter()
-            .any(|h| h.schema == expected)
-    );
+    assert!(has_survivor(analysis.discovery.as_ref(), &expected));
     Ok(())
 }
 
 #[test]
 fn repeated_records_propose_validate_and_respect_message_and_view_budgets() -> TestResult {
-    // 1. Four multi-record messages + held-out + cue verification
     let training_records = repeated_training_records();
     let train_owned: Vec<_> = training_records.iter().map(|r| r.concat()).collect();
     let held = [record(b"OB", 8, b"wxyz"), record(b"OB", 9, b"012")].concat();
@@ -315,32 +298,20 @@ fn repeated_records_propose_validate_and_respect_message_and_view_budgets() -> T
     let rep = analysis
         .repeated_boundaries
         .as_ref()
-        .ok_or("missing repeated report")?;
-    let rep_lim = analysis
-        .repeated_boundary_limits
-        .ok_or("missing repeated limits")?;
+        .ok_or("repeated report")?;
+    let rep_lim = analysis.repeated_boundary_limits.ok_or("repeated limits")?;
     assert_eq!(
         analysis.fixed_layout_limits.max_length_checks + rep_lim.max_length_checks,
         proposal_limits(100_000).max_length_checks
     );
     assert_space_contains(
-        rep.proposal
-            .candidate_space
-            .as_ref()
-            .ok_or("missing space")?,
+        rep.proposal.candidate_space.as_ref().ok_or("space")?,
         &expected,
     );
-    assert!(
-        rep.discovery
-            .as_ref()
-            .ok_or("missing discovery")?
-            .surviving
-            .iter()
-            .any(|h| h.schema == expected)
-    );
+    assert!(has_survivor(rep.discovery.as_ref(), &expected));
     assert_repeated_boundary_cues(&rep.proposal.repeated_boundary_cues, &training_records);
 
-    // 2. Two multi-record training messages
+    // Two multi-record training messages
     let two_train = [
         [record(b"OB", 4, b"a"), record(b"OB", 5, b"bc")].concat(),
         [record(b"OB", 2, b"def"), record(b"OB", 3, b"ghij")].concat(),
@@ -352,30 +323,26 @@ fn repeated_records_propose_validate_and_respect_message_and_view_budgets() -> T
         proposal_limits(100_000),
     )?
     .repeated_boundaries
-    .ok_or("missing two-msg repeated")?;
+    .ok_or("two-msg repeated")?;
     let sp2 = two_rep
         .proposal
         .candidate_space
         .as_ref()
-        .ok_or("missing two-msg space")?;
+        .ok_or("two-msg space")?;
     assert!(
         sp2.length_fields.contains(&expected.length)
             && sp2.data_offsets.contains(&expected.data_offset)
     );
-    assert!(
-        two_rep
-            .discovery
-            .as_ref()
-            .is_some_and(|d| d.surviving.iter().any(|c| c.schema == expected))
-    );
+    assert!(has_survivor(two_rep.discovery.as_ref(), &expected));
     Ok(())
 }
 
 #[test]
 fn repeated_boundary_single_message_and_view_limit_accounting() -> TestResult {
-    let training_records = repeated_training_records();
-    let train_owned: Vec<_> = training_records.iter().map(|r| r.concat()).collect();
-    // 3. Single multi-record message stays discovery-only; view limit reports omissions
+    let train_owned: Vec<_> = repeated_training_records()
+        .iter()
+        .map(|r| r.concat())
+        .collect();
     let one_msg = [record(b"OB", 0, b"first"), record(b"OB", 1, b"second")].concat();
     let one_rep = analyze_record_schemas_with_repeated_boundaries(
         &[one_msg.as_slice()],
@@ -383,7 +350,7 @@ fn repeated_boundary_single_message_and_view_limit_accounting() -> TestResult {
         proposal_limits(20_000),
     )?
     .repeated_boundaries
-    .ok_or("missing one-msg repeated")?;
+    .ok_or("one-msg repeated")?;
     assert!(
         one_rep
             .proposal
@@ -394,12 +361,10 @@ fn repeated_boundary_single_message_and_view_limit_accounting() -> TestResult {
             .contains(&RecordCount::UntilEnd)
     );
     assert_eq!(
-        (
-            one_rep.proposal.validation_basis,
-            one_rep.proposal.held_out_message_count
-        ),
-        (RecordSchemaProposalValidationBasis::DiscoveryOnly, 0)
+        one_rep.proposal.validation_basis,
+        RecordSchemaProposalValidationBasis::DiscoveryOnly
     );
+    assert_eq!(one_rep.proposal.held_out_message_count, 0);
     assert!(one_rep.discovery.is_some());
 
     let mut view_lim = proposal_limits(10_000);
@@ -409,25 +374,19 @@ fn repeated_boundary_single_message_and_view_limit_accounting() -> TestResult {
     let limited =
         analyze_record_schemas_with_repeated_boundaries(&slices(&train_owned), &[], view_lim)?
             .repeated_boundaries
-            .ok_or("missing limited repeated")?;
-    assert!(
-        limited.proposal.omitted_record_views > 0
-            && limited.proposal.repeated_boundary_cues.len() <= train_owned.len()
-    );
+            .ok_or("limited repeated")?;
+    assert!(limited.proposal.omitted_record_views > 0);
+    assert!(limited.proposal.repeated_boundary_cues.len() <= train_owned.len());
     assert!(!limited.proposal.search_exhaustive_within_plan && limited.discovery.is_none());
     Ok(())
 }
 
 #[test]
-fn repeated_boundaries_reach_four_byte_headers_and_compact_gap_headers_under_budget() -> TestResult
-{
+fn repeated_boundaries_reach_four_byte_and_compact_gap_headers_under_budget() -> TestResult {
     // 1. Four-byte header under split length-check budget
-    let train4 = [
-        four_byte_header_message(0x8080_8080, 1),
-        four_byte_header_message(0x8080_8082, 2),
-        four_byte_header_message(0x8080_8084, 3),
-        four_byte_header_message(0x8080_8086, 4),
-    ];
+    let train4: Vec<_> = (0_u8..4)
+        .map(|i| four_byte_header_message(0x8080_8080 + u32::from(i) * 2, i + 1))
+        .collect();
     let held4 = [
         four_byte_header_message(0x8080_8088, 5),
         four_byte_header_message(0x8080_808a, 6),
@@ -449,20 +408,8 @@ fn repeated_boundaries_reach_four_byte_headers_and_compact_gap_headers_under_bud
     );
     let r4 = a4.repeated_boundaries.as_ref().ok_or("rep4")?;
     assert_eq!(r4.proposal.examined_length_checks, 256);
-    assert!(r4.proposal.omitted_length_checks > 0);
-    assert!(
-        r4.discovery
-            .as_ref()
-            .ok_or("d4")?
-            .surviving
-            .iter()
-            .any(|h| h.schema == exp4)
-    );
-    Ok(())
-}
+    assert!(r4.proposal.omitted_length_checks > 0 && has_survivor(r4.discovery.as_ref(), &exp4));
 
-#[test]
-fn repeated_boundary_search_reaches_compact_gap_headers_under_budget() -> TestResult {
     // 2. Compact header with 1-byte payload gap
     let train_gap = [
         [gap_record(*b"A1", 6, b"a"), gap_record(*b"A1", 2, b"bc")].concat(),
@@ -508,11 +455,8 @@ fn repeated_boundary_search_reaches_compact_gap_headers_under_budget() -> TestRe
         ),
         (256, 1_418)
     );
-    assert!(!rg.proposal.search_exhaustive_within_plan);
     assert!(
-        rg.discovery
-            .as_ref()
-            .is_some_and(|d| d.surviving.iter().any(|c| c.schema == exp_gap))
+        !rg.proposal.search_exhaustive_within_plan && has_survivor(rg.discovery.as_ref(), &exp_gap)
     );
     Ok(())
 }
@@ -526,23 +470,22 @@ struct SourceFramedPartitions {
 fn source_framed_message_partitions() -> TestResult<SourceFramedPartitions> {
     let payloads = [
         b"header".as_slice(),
-        b"valid".as_slice(),
-        b"compressed".as_slice(),
-        b"record".as_slice(),
-        b"bytes".as_slice(),
-        b"across".as_slice(),
-        b"frames".as_slice(),
-        b"end".as_slice(),
+        b"valid",
+        b"compressed",
+        b"record",
+        b"bytes",
+        b"across",
+        b"frames",
+        b"end",
     ];
     let msgs: Vec<_> = payloads
         .iter()
         .enumerate()
         .map(|(i, p)| source_framed_record(u16::try_from(i)?, p))
         .collect::<TestResult<_>>()?;
-    let pick = |indices: &[usize]| -> TestResult<Vec<Vec<u8>>> {
-        indices
-            .iter()
-            .map(|i| msgs.get(*i).cloned().ok_or_else(|| "missing msg".into()))
+    let pick = |idxs: &[usize]| -> TestResult<Vec<Vec<u8>>> {
+        idxs.iter()
+            .map(|&i| msgs.get(i).cloned().ok_or_else(|| "missing msg".into()))
             .collect()
     };
     Ok(SourceFramedPartitions {
@@ -629,12 +572,8 @@ fn explicit_offsets_and_survivor_observer_assemble_source_framed_bytes() -> Test
     );
 
     // 2. Source-framed partitions assemble exact bytes without pinned layout
-    let SourceFramedPartitions {
-        training: train_owned,
-        held_out: held_owned,
-        expected,
-    } = source_framed_message_partitions()?;
-    let (t_msgs, h_msgs) = (slices(&train_owned), slices(&held_owned));
+    let parts = source_framed_message_partitions()?;
+    let (t_msgs, h_msgs) = (slices(&parts.training), slices(&parts.held_out));
     let lim = offset_limits(128);
     let a_src = analyze_record_schemas_with_repeated_boundaries_and_offsets(
         &t_msgs, &h_msgs, lim, &[10; 4],
@@ -644,20 +583,15 @@ fn explicit_offsets_and_survivor_observer_assemble_source_framed_bytes() -> Test
         a_src.fixed_layout.discovery.as_ref().ok_or("disc")?,
         &all,
         lim.discovery.record_limits,
-        &expected
+        &parts.expected
     ));
     Ok(())
 }
 
 #[test]
 fn survivor_observer_can_assemble_omitted_source_framed_schema() -> TestResult {
-    let SourceFramedPartitions {
-        training: train_owned,
-        held_out: held_owned,
-        expected,
-    } = source_framed_message_partitions()?;
-    let (t_msgs, h_msgs) = (slices(&train_owned), slices(&held_owned));
-    // 3. Survivor observer can assemble a schema omitted from bounded report
+    let parts = source_framed_message_partitions()?;
+    let (t_msgs, h_msgs) = (slices(&parts.training), slices(&parts.held_out));
     let obs_lim = offset_limits(2);
     let mut exact_schema = None;
     let mut observer = |strategy,
@@ -674,7 +608,7 @@ fn survivor_observer_can_assemble_omitted_source_framed_schema() -> TestResult {
                 .chain(h_msgs.iter().zip(h_rep))
                 .map(|(b, r)| RecordAssemblyInput::new(b, r))
                 .collect();
-            if assembles_exact(&inputs, obs_lim.discovery.record_limits, &expected) {
+            if assembles_exact(&inputs, obs_lim.discovery.record_limits, &parts.expected) {
                 exact_schema = Some(hyp.schema.clone());
                 return ControlFlow::Break(());
             }
@@ -689,22 +623,16 @@ fn survivor_observer_can_assemble_omitted_source_framed_schema() -> TestResult {
         &mut observer,
     )?;
     let disc = obs.fixed_layout.discovery.as_ref().ok_or("obs disc")?;
-    assert!(
-        exact_schema.is_some()
-            && disc.surviving.len() == 1
-            && disc.omitted_survivors > 0
-            && !disc.search_exhaustive_within_plan
-    );
+    assert!(exact_schema.is_some() && disc.surviving.len() == 1 && disc.omitted_survivors > 0);
+    assert!(!disc.search_exhaustive_within_plan && obs.repeated_boundaries.is_none());
     assert_eq!(
         Some(disc.examined_combinations + disc.unexamined_combinations.ok_or("unex")?),
         disc.candidate_combinations
     );
-    assert!(obs.repeated_boundaries.is_none());
     assert!(
-        !disc
-            .surviving
+        disc.surviving
             .iter()
-            .any(|h| Some(&h.schema) == exact_schema.as_ref())
+            .all(|h| Some(&h.schema) != exact_schema.as_ref())
     );
     Ok(())
 }
@@ -718,12 +646,15 @@ fn discovery_only_holdout_falsification_random_bytes_and_proposal_budgets() -> T
     // 1. Discovery-only without held-out messages
     let disc_only = propose_record_schema_space(&pair, &[], proposal_limits(100_000))?;
     assert_eq!(
+        disc_only.validation_basis,
+        RecordSchemaProposalValidationBasis::DiscoveryOnly
+    );
+    assert_eq!(
         (
-            disc_only.validation_basis,
             disc_only.training_message_count,
             disc_only.held_out_message_count
         ),
-        (RecordSchemaProposalValidationBasis::DiscoveryOnly, 2, 0)
+        (2, 0)
     );
     assert!(disc_only.search_exhaustive_within_plan);
 
@@ -749,13 +680,11 @@ fn discovery_only_holdout_falsification_random_bytes_and_proposal_budgets() -> T
             && s.length.offset == 5
     };
     assert!(rep.surviving.iter().all(|c| matches_layout(&c.schema)));
-    assert!(
-        rep.falsifications
-            .iter()
-            .any(|f| f.partition == RecordDiscoveryPartition::HeldOut && matches_layout(&f.schema))
-    );
+    assert!(rep.falsifications.iter().any(|f| {
+        f.partition == RecordDiscoveryPartition::HeldOut && matches_layout(&f.schema)
+    }));
 
-    // 3. Random bytes produce no schemas; single constant message skips length search
+    // 3. Random bytes produce no schemas; constant message skips length search
     let rand: Vec<Vec<u8>> = [0x80_u8, 0xa0, 0xc0]
         .into_iter()
         .map(|b| (0..24).map(|v| b + v).collect())
@@ -778,10 +707,10 @@ fn discovery_only_holdout_falsification_random_bytes_and_proposal_budgets() -> T
 #[test]
 fn proposal_order_is_deterministic_and_reports_budgets_and_errors() -> TestResult {
     let first = record(b"\x19\x82\xd1", 4, b"alpha");
-    // 4. Deterministic ordering, budget omissions, and error validation
-    let third = record(b"\x19\x82\xd1", 11, b"omega");
     let m2 = record(b"\x70\x03\xa4", 8, b"bravo");
+    let third = record(b"\x19\x82\xd1", 11, b"omega");
     let three = [first.as_slice(), m2.as_slice(), third.as_slice()];
+
     let d1 = propose_record_schema_space(&three, &[], proposal_limits(1))?;
     assert_eq!(
         d1,
@@ -860,9 +789,7 @@ fn field_and_length_search_clipping_ordering_and_boundary_accounting() -> TestRe
     let wide: Vec<_> = [(0x10_u8, 1_u16, b'a'), (0x20, 2, b'b'), (0x30, 3, b'c')]
         .into_iter()
         .map(|(pref, seq, p)| {
-            let mut m = vec![pref];
-            m.extend_from_slice(&record(b"\xa1\xb2\xc3", seq, &vec![p; 1_190]));
-            m
+            [&[pref][..], &record(b"\xa1\xb2\xc3", seq, &vec![p; 1_190])].concat()
         })
         .collect();
     let w_rep =
@@ -892,12 +819,11 @@ fn field_and_length_search_clipping_ordering_and_boundary_accounting() -> TestRe
 
 #[test]
 fn length_search_reaches_later_fields_and_reports_exact_boundary() -> TestResult {
-    // 4. Bounded length search keeps earlier and reaches later length fields
+    // 1. Bounded length search keeps earlier and reaches later length fields
     let len_msgs: Vec<_> = [(1_u16, b'a'), (2, b'b'), (3, b'c')]
         .into_iter()
         .map(|(seq, p)| {
-            let mut m = vec![23];
-            m.extend_from_slice(b"id!");
+            let mut m = vec![23, b'i', b'd', b'!'];
             m.extend_from_slice(&seq.to_le_bytes());
             m.push(0x7e);
             m.extend_from_slice(&15_u16.to_be_bytes());
@@ -921,12 +847,10 @@ fn length_search_reaches_later_fields_and_reports_exact_boundary() -> TestResult
         width: 2,
         byte_order: ByteOrder::BigEndian
     }));
+    assert!(lsp.data_offsets.contains(&1) && lsp.data_offsets.contains(&9));
     assert!(
-        lsp.data_offsets.contains(&1)
-            && lsp.data_offsets.contains(&9)
-            && lsp
-                .length_meanings
-                .contains(&RecordLengthMeaning::PayloadBytes)
+        lsp.length_meanings
+            .contains(&RecordLengthMeaning::PayloadBytes)
     );
     assert_eq!(
         (l_rep.examined_length_checks, l_rep.omitted_length_checks),
@@ -934,29 +858,18 @@ fn length_search_reaches_later_fields_and_reports_exact_boundary() -> TestResult
     );
     assert!(!l_rep.search_exhaustive_within_plan);
 
-    // 5. Length budget boundary (exact 15 vs bounded 14)
+    // 2. Length budget boundary (exact 15 vs bounded 14)
     let mut b_lim = proposal_limits(100_000);
     b_lim.max_field_offset = 2;
-    b_lim.max_length_checks = 15;
-    let ex = propose_record_schema_space(&[&[0, 0, 0], &[0, 0, 1]], &[], b_lim)?;
-    assert_eq!(
-        (
-            ex.examined_length_checks,
-            ex.omitted_length_checks,
-            ex.search_exhaustive_within_plan
-        ),
-        (15, 0, true)
-    );
-    b_lim.max_length_checks = 14;
-    let bd = propose_record_schema_space(&[&[0, 0, 0], &[0, 0, 1]], &[], b_lim)?;
-    assert_eq!(
-        (
-            bd.examined_length_checks,
-            bd.omitted_length_checks,
-            bd.search_exhaustive_within_plan
-        ),
-        (14, 1, false)
-    );
+    for (budget, examined, omitted, exhaustive) in [(15, 15, 0, true), (14, 14, 1, false)] {
+        b_lim.max_length_checks = budget;
+        let rep = propose_record_schema_space(&[&[0, 0, 0], &[0, 0, 1]], &[], b_lim)?;
+        assert_eq!(
+            (rep.examined_length_checks, rep.omitted_length_checks),
+            (examined, omitted)
+        );
+        assert_eq!(rep.search_exhaustive_within_plan, exhaustive);
+    }
     Ok(())
 }
 
@@ -977,36 +890,25 @@ fn bounded_discovery_reaches_later_and_interleaved_schemas_with_exact_accounting
     assert_space_contains(space, &expected);
     let projected = projected_candidate_count(space).ok_or("projected overflow")?;
     assert!(projected > limits.discovery.max_candidates);
+
     let cart = discover_record_schemas(&train, &[], space, limits.discovery)?;
     assert!(cart.surviving.iter().all(|c| c.schema != expected));
+    assert_eq!(cart.candidate_combinations, Some(projected));
+    assert_eq!(cart.examined_combinations, limits.discovery.max_candidates);
     assert_eq!(
-        (
-            cart.candidate_combinations,
-            cart.examined_combinations,
-            cart.unexamined_combinations
-        ),
-        (
-            Some(projected),
-            limits.discovery.max_candidates,
-            Some(projected - cart.examined_combinations)
-        )
+        cart.unexamined_combinations,
+        Some(projected - cart.examined_combinations)
     );
 
     let rep = analysis.discovery.as_ref().ok_or("disc")?;
     assert!(rep.surviving.iter().any(|c| c.schema == expected));
     let total = rep.candidate_combinations.ok_or("total")?;
+    assert_eq!(rep.examined_combinations, limits.discovery.max_candidates);
     assert_eq!(
-        (
-            rep.examined_combinations,
-            rep.unexamined_combinations,
-            rep.search_exhaustive_within_plan
-        ),
-        (
-            limits.discovery.max_candidates,
-            Some(total - rep.examined_combinations),
-            false
-        )
+        rep.unexamined_combinations,
+        Some(total - rep.examined_combinations)
     );
+    assert!(!rep.search_exhaustive_within_plan);
 
     // Interleaved identifiers also reachable within bounded traversal
     let inter = [
@@ -1017,9 +919,7 @@ fn bounded_discovery_reaches_later_and_interleaved_schemas_with_exact_accounting
         interleaved_search_message(*b"\x19\x82", 256, 37),
         interleaved_search_message(*b"\x70\x03", 256, 37),
     ];
-    let inter_rep = analyze_record_schemas(&slices(&inter), &[], limits)?
-        .discovery
-        .ok_or("inter disc")?;
-    assert!(inter_rep.surviving.iter().any(|c| c.schema == expected));
+    let inter_analysis = analyze_record_schemas(&slices(&inter), &[], limits)?;
+    assert!(has_survivor(inter_analysis.discovery.as_ref(), &expected));
     Ok(())
 }

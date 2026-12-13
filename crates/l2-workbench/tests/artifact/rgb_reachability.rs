@@ -1,15 +1,17 @@
 use l2_workbench::artifact::{
     self, FixedPointYcbcrCoefficients, FixedPointYcbcrModel, FixedPointYcbcrModelError,
-    PixelConnectivity, PixelReachabilityLimits, PngPixelLimits, ReachableRgbLimits, RgbColor,
-    RgbReachabilityError,
+    PixelConnectivity, PixelCoordinate, PixelReachabilityLimits, PngPixelLimits,
+    ReachableRgbLimits, RgbColor, RgbReachabilityError,
 };
 use png::{BitDepth, ColorType};
 use std::error::Error;
 
 use super::image_support::encode_png;
 
+type TestResult = Result<(), Box<dyn Error>>;
+
 #[test]
-fn fixed_point_scale_rounding_clamp() -> Result<(), Box<dyn Error>> {
+fn fixed_point_scale_rounding_clamp() -> TestResult {
     let jpeg = FixedPointYcbcrModel::JPEG_BT601_FULL_RANGE;
     assert_eq!(jpeg.convert(128, 128, 128).channels(), [128, 128, 128]);
     assert_eq!(jpeg.convert(0, 0, 0).channels(), [0, 136, 0]);
@@ -18,54 +20,44 @@ fn fixed_point_scale_rounding_clamp() -> Result<(), Box<dyn Error>> {
     let libjpeg = FixedPointYcbcrModel::LIBJPEG_BT601_FULL_RANGE;
     assert_eq!(libjpeg.convert(128, 128, 128).channels(), [128, 128, 128]);
     assert_eq!(
-        libjpeg.coefficients(),
-        FixedPointYcbcrCoefficients {
-            y: 65_536,
-            red_cr: 91_881,
-            green_cb: -22_554,
-            green_cr: -46_802,
-            blue_cb: 116_130,
-        }
-    );
-    assert_eq!(libjpeg.fractional_bits(), 16);
-    assert_eq!(libjpeg.rounding_bias(), 32_768);
-
-    let luma_only = FixedPointYcbcrModel::new(
-        FixedPointYcbcrCoefficients {
-            y: 1,
-            red_cr: 0,
-            green_cb: 0,
-            green_cr: 0,
-            blue_cb: 0,
-        },
-        128,
-        0,
-        0,
-    )?;
-    assert_eq!(luma_only.convert(73, 0, 255).channels(), [73, 73, 73]);
-    assert!(matches!(
-        FixedPointYcbcrModel::new(
-            FixedPointYcbcrCoefficients {
-                y: 1,
-                red_cr: 0,
-                green_cb: 0,
-                green_cr: 0,
-                blue_cb: 0,
-            },
-            128,
-            32,
-            0,
+        (
+            libjpeg.coefficients(),
+            libjpeg.fractional_bits(),
+            libjpeg.rounding_bias(),
         ),
+        (
+            FixedPointYcbcrCoefficients {
+                y: 65_536,
+                red_cr: 91_881,
+                green_cb: -22_554,
+                green_cr: -46_802,
+                blue_cb: 116_130,
+            },
+            16,
+            32_768,
+        )
+    );
+
+    let luma_coeffs = FixedPointYcbcrCoefficients {
+        y: 1,
+        red_cr: 0,
+        green_cb: 0,
+        green_cr: 0,
+        blue_cb: 0,
+    };
+    let luma = FixedPointYcbcrModel::new(luma_coeffs, 128, 0, 0)?;
+    assert_eq!(luma.convert(73, 0, 255).channels(), [73, 73, 73]);
+    assert!(matches!(
+        FixedPointYcbcrModel::new(luma_coeffs, 128, 32, 0),
         Err(FixedPointYcbcrModelError::FractionalBitsTooLarge { .. })
     ));
     Ok(())
 }
 
 #[test]
-fn complete_model_generated_rgb_color() -> Result<(), Box<dyn Error>> {
+fn complete_model_generated_rgb_color() -> TestResult {
     let model = FixedPointYcbcrModel::JPEG_BT601_FULL_RANGE;
     let set = artifact::ReachableRgbSet::enumerate(model, ReachableRgbLimits::default())?;
-
     for y in 0..=u8::MAX {
         for cb in 0..=u8::MAX {
             for cr in 0..=u8::MAX {
@@ -73,92 +65,64 @@ fn complete_model_generated_rgb_color() -> Result<(), Box<dyn Error>> {
             }
         }
     }
-    assert!(set.unique_color_count() > 0);
-    assert!(set.unique_color_count() <= 1 << 24);
+    assert!(set.unique_color_count() > 0 && set.unique_color_count() <= 1 << 24);
     Ok(())
 }
 
 #[test]
-fn reachability_per_connectivity_changes_components() -> Result<(), Box<dyn Error>> {
+fn reachability_per_connectivity_changes_components() -> TestResult {
     let model = FixedPointYcbcrModel::JPEG_BT601_FULL_RANGE;
     let set = artifact::ReachableRgbSet::enumerate(model, ReachableRgbLimits::default())?;
-    let unreachable = RgbColor::new(0, 0, 1);
-    assert!(!set.contains(unreachable));
-    let reachable = model.convert(100, 128, 128);
+    let u = RgbColor::new(0, 0, 1);
+    let r = model.convert(100, 128, 128);
+    assert!(!set.contains(u));
 
-    let first = encode_rgb_image(
-        3,
-        2,
-        &[
-            unreachable,
-            reachable,
-            reachable,
-            reachable,
-            unreachable,
-            reachable,
-        ],
-    )?;
-    let moved = encode_rgb_image(
-        3,
-        2,
-        &[
-            reachable,
-            unreachable,
-            reachable,
-            unreachable,
-            reachable,
-            reachable,
-        ],
-    )?;
-    let first = artifact::decode_png_pixels(&first, PngPixelLimits::default())?;
-    let moved = artifact::decode_png_pixels(&moved, PngPixelLimits::default())?;
+    let first = decode_rgb(3, 2, &[u, r, r, r, u, r])?;
+    let moved = decode_rgb(3, 2, &[r, u, r, u, r, r])?;
+    let limits = PixelReachabilityLimits::default();
 
-    let four = artifact::analyze_rgb_reachability(
-        &first,
-        &set,
-        PixelConnectivity::Four,
-        PixelReachabilityLimits::default(),
-    )?;
-    assert_eq!(four.reachable_pixel_count(), 4);
-    assert_eq!(four.unreachable_pixel_count(), 2);
-    assert_eq!(four.components().len(), 2);
-    assert!(
-        four.unreachable_pixels()
-            .contains(&artifact::PixelCoordinate { x: 0, y: 0 })
+    let four = artifact::analyze_rgb_reachability(&first, &set, PixelConnectivity::Four, limits)?;
+    assert_eq!(
+        (
+            four.reachable_pixel_count(),
+            four.unreachable_pixel_count(),
+            four.components().len(),
+        ),
+        (4, 2, 2)
     );
-    assert!(
-        four.unreachable_pixels()
-            .contains(&artifact::PixelCoordinate { x: 1, y: 1 })
-    );
+    for coord in [
+        PixelCoordinate { x: 0, y: 0 },
+        PixelCoordinate { x: 1, y: 1 },
+    ] {
+        assert!(four.unreachable_pixels().contains(&coord));
+    }
 
-    let moved_eight = artifact::analyze_rgb_reachability(
-        &moved,
-        &set,
-        PixelConnectivity::Eight,
-        PixelReachabilityLimits::default(),
-    )?;
-    assert_eq!(moved_eight.reachable_pixel_count(), 4);
-    assert_eq!(moved_eight.unreachable_pixel_count(), 2);
-    assert_eq!(moved_eight.components().len(), 1);
-    assert_eq!(moved_eight.unreachable_pixels().len(), 2);
-    assert!(
-        moved_eight
-            .unreachable_pixels()
-            .contains(&artifact::PixelCoordinate { x: 1, y: 0 })
+    let eight = artifact::analyze_rgb_reachability(&moved, &set, PixelConnectivity::Eight, limits)?;
+    assert_eq!(
+        (
+            eight.reachable_pixel_count(),
+            eight.unreachable_pixel_count(),
+            eight.components().len(),
+            eight.unreachable_pixels().len(),
+        ),
+        (4, 2, 1, 2)
     );
-    assert!(
-        moved_eight
-            .unreachable_pixels()
-            .contains(&artifact::PixelCoordinate { x: 0, y: 1 })
+    for coord in [
+        PixelCoordinate { x: 1, y: 0 },
+        PixelCoordinate { x: 0, y: 1 },
+    ] {
+        assert!(eight.unreachable_pixels().contains(&coord));
+    }
+    assert!(eight.report_bytes() <= limits.max_report_bytes);
+    assert_eq!(
+        (eight.source_sha256(), eight.model()),
+        (moved.source_sha256(), model)
     );
-    assert!(moved_eight.report_bytes() <= PixelReachabilityLimits::default().max_report_bytes);
-    assert_eq!(moved_eight.source_sha256(), moved.source_sha256());
-    assert_eq!(moved_eight.model(), model);
     Ok(())
 }
 
 #[test]
-fn reachability_incomplete_enumeration_budget_exhaustion() -> Result<(), Box<dyn Error>> {
+fn reachability_incomplete_enumeration_budget_exhaustion() -> TestResult {
     let model = FixedPointYcbcrModel::JPEG_BT601_FULL_RANGE;
     assert!(matches!(
         artifact::ReachableRgbSet::enumerate(
@@ -174,8 +138,7 @@ fn reachability_incomplete_enumeration_budget_exhaustion() -> Result<(), Box<dyn
     let set = artifact::ReachableRgbSet::enumerate(model, ReachableRgbLimits::default())?;
     let unreachable = RgbColor::new(0, 0, 1);
     assert!(!set.contains(unreachable));
-    let png = encode_rgb_image(1, 1, &[unreachable])?;
-    let image = artifact::decode_png_pixels(&png, PngPixelLimits::default())?;
+    let image = decode_rgb(1, 1, &[unreachable])?;
     assert!(matches!(
         artifact::analyze_rgb_reachability(
             &image,
@@ -191,16 +154,13 @@ fn reachability_incomplete_enumeration_budget_exhaustion() -> Result<(), Box<dyn
     Ok(())
 }
 
-fn encode_rgb_image(
+fn decode_rgb(
     width: u32,
     height: u32,
     colors: &[RgbColor],
-) -> Result<Vec<u8>, Box<dyn Error>> {
-    let mut bytes = Vec::with_capacity(colors.len().saturating_mul(3));
-    for color in colors {
-        bytes.extend_from_slice(&color.channels());
-    }
-    encode_png(
+) -> Result<artifact::PngPixelImage, Box<dyn Error>> {
+    let bytes: Vec<u8> = colors.iter().flat_map(|c| c.channels()).collect();
+    let png = encode_png(
         width,
         height,
         ColorType::Rgb,
@@ -208,5 +168,9 @@ fn encode_rgb_image(
         &bytes,
         None,
         None,
-    )
+    )?;
+    Ok(artifact::decode_png_pixels(
+        &png,
+        PngPixelLimits::default(),
+    )?)
 }

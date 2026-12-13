@@ -1,16 +1,15 @@
-use super::support::{gzip, run_steps, zlib};
+use super::support::{TestResult, gzip, run_step, step_status, zlib};
 use l2_workbench::derivation::{DerivationStatus, MAX_OUTPUT_BYTES, Operation, StepStatus};
-use std::error::Error;
 
 const PLAINTEXT: &[u8] = b"bounded compression fixture with repeated values";
 
 #[test]
-fn gzip_zlib_decode_complete_streams() -> Result<(), Box<dyn Error>> {
-    for (encoded, operation) in [
+fn gzip_zlib_decode_complete_streams() -> TestResult {
+    for (encoded, op) in [
         (gzip(PLAINTEXT)?, Operation::GzipDecompress {}),
         (zlib(PLAINTEXT)?, Operation::ZlibDecompress {}),
     ] {
-        let report = run_steps(&encoded, vec![operation])?;
+        let report = run_step(&encoded, op)?;
         assert_eq!(report.status, DerivationStatus::Completed);
         assert_eq!(report.output, PLAINTEXT);
     }
@@ -18,58 +17,48 @@ fn gzip_zlib_decode_complete_streams() -> Result<(), Box<dyn Error>> {
 }
 
 #[test]
-fn decompression_malformed_truncated_trailing_streams() -> Result<(), Box<dyn Error>> {
-    let mut truncated_gzip = gzip(PLAINTEXT)?;
-    let _removed_trailer = truncated_gzip.pop().ok_or("compressed stream is empty")?;
-    let mut truncated_zlib = zlib(PLAINTEXT)?;
-    let _removed_trailer = truncated_zlib.pop().ok_or("compressed stream is empty")?;
-    let mut trailing_zlib = zlib(PLAINTEXT)?;
-    trailing_zlib.extend_from_slice(&[0; 8192]);
-    let mut trailing_gzip = gzip(PLAINTEXT)?;
-    trailing_gzip.extend_from_slice(&[0; 8192]);
+fn decompression_malformed_truncated_trailing_streams() -> TestResult {
+    let mut trunc_gz = gzip(PLAINTEXT)?;
+    trunc_gz.pop().ok_or("compressed stream is empty")?;
+    let mut trunc_zl = zlib(PLAINTEXT)?;
+    trunc_zl.pop().ok_or("compressed stream is empty")?;
+    let mut trail_gz = gzip(PLAINTEXT)?;
+    trail_gz.extend_from_slice(&[0; 8192]);
+    let mut trail_zl = zlib(PLAINTEXT)?;
+    trail_zl.extend_from_slice(&[0; 8192]);
+    let mut multi_gz = gzip(PLAINTEXT)?;
+    multi_gz.extend_from_slice(&gzip(PLAINTEXT)?);
 
-    for (input, operation) in [
-        (&b"not gzip"[..], Operation::GzipDecompress {}),
-        (&truncated_gzip, Operation::GzipDecompress {}),
-        (&truncated_zlib, Operation::ZlibDecompress {}),
-        (&trailing_gzip, Operation::GzipDecompress {}),
-        (&trailing_zlib, Operation::ZlibDecompress {}),
+    for (input, op) in [
+        (b"not gzip".as_slice(), Operation::GzipDecompress {}),
+        (&trunc_gz, Operation::GzipDecompress {}),
+        (&trunc_zl, Operation::ZlibDecompress {}),
+        (&trail_gz, Operation::GzipDecompress {}),
+        (&trail_zl, Operation::ZlibDecompress {}),
+        (&multi_gz, Operation::GzipDecompress {}),
     ] {
-        let report = run_steps(input, vec![operation])?;
+        let report = run_step(input, op)?;
         assert_eq!(report.status, DerivationStatus::Failed { step_index: 0 });
         assert_eq!(report.output, input);
         assert!(matches!(
-            report.steps.first().map(|step| &step.status),
+            step_status(&report, 0),
             Some(StepStatus::Failed { .. })
         ));
     }
-
-    let mut multiple_members = gzip(PLAINTEXT)?;
-    multiple_members.extend_from_slice(&gzip(PLAINTEXT)?);
-    let report = run_steps(&multiple_members, vec![Operation::GzipDecompress {}])?;
-    assert_eq!(report.status, DerivationStatus::Failed { step_index: 0 });
     Ok(())
 }
 
 #[test]
-fn decompression_accepts_exact_output_limit() -> Result<(), Box<dyn Error>> {
-    let expanded = vec![0_u8; MAX_OUTPUT_BYTES];
-    let compressed = gzip(&expanded)?;
-    let report = run_steps(&compressed, vec![Operation::GzipDecompress {}])?;
+fn decompression_output_limit_boundaries() -> TestResult {
+    let exact = vec![0_u8; MAX_OUTPUT_BYTES];
+    let ok = run_step(&gzip(&exact)?, Operation::GzipDecompress {})?;
+    assert_eq!(ok.status, DerivationStatus::Completed);
+    assert_eq!(ok.output, exact);
 
-    assert_eq!(report.status, DerivationStatus::Completed);
-    assert_eq!(report.output, expanded);
-    Ok(())
-}
-
-#[test]
-fn decompression_stops_output_limit() -> Result<(), Box<dyn Error>> {
-    let expanded = vec![0_u8; MAX_OUTPUT_BYTES + 1];
-    let compressed = gzip(&expanded)?;
-    let report = run_steps(&compressed, vec![Operation::GzipDecompress {}])?;
-
-    assert_eq!(report.status, DerivationStatus::Failed { step_index: 0 });
-    assert!(report.output.len() <= MAX_OUTPUT_BYTES);
-    assert_eq!(report.output, compressed);
+    let over = gzip(&vec![0_u8; MAX_OUTPUT_BYTES + 1])?;
+    let fail = run_step(&over, Operation::GzipDecompress {})?;
+    assert_eq!(fail.status, DerivationStatus::Failed { step_index: 0 });
+    assert!(fail.output.len() <= MAX_OUTPUT_BYTES);
+    assert_eq!(fail.output, over);
     Ok(())
 }

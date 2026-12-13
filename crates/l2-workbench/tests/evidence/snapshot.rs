@@ -1,30 +1,26 @@
+use crate::{TestResult, bytes_node, edge, encode_snapshot, range, snapshot_limits};
 use l2_workbench::{
     evidence::{
-        Case, CaseSnapshotLimits, EvidenceError, EvidenceStatus, MAX_CASE_JSON_BYTES, SourceRange,
+        Case, CaseSnapshotLimits, EvidenceError, EvidenceStatus::Observed, MAX_CASE_JSON_BYTES,
     },
     sha256,
 };
 use serde_json::{Value, json};
-use std::{
-    error::Error,
-    io::{self, BufRead, Read, Write},
-};
+use std::io::{self, BufRead, Read, Write};
 
 const LARGE_BLOB_BYTES: usize = 48 * 1024 * 1024;
 
+fn from_snap(graph: &[u8], pack: &[u8]) -> Result<Case, EvidenceError> {
+    Case::from_snapshot(graph, pack, snapshot_limits()).map(|(c, _)| c)
+}
+
 #[test]
-fn snapshot_graph_keeps_the_existing_record_bytes() -> Result<(), Box<dyn Error>> {
-    let mut case = Case::new();
-    let id = case.add_bytes_node("sample", b"x", Vec::new(), json!({}))?;
-    case.add_edge(l2_workbench::evidence::Edge {
-        from: id,
-        to: id,
-        relation: "supports".into(),
-        status: EvidenceStatus::Observed,
-        reason: "observed once".into(),
-    })?;
-    case.add_limitation("scope")?;
-    let (graph, pack) = encode_snapshot(&case, small_limits())?;
+fn snapshot_graph_keeps_existing_bytes_escaped_text_and_zero_length_blobs() -> TestResult {
+    let mut simple = Case::new();
+    let id = bytes_node(&mut simple, "sample", b"x", json!({}))?;
+    simple.add_edge(edge(id, id, "supports", Observed, "observed once"))?;
+    simple.add_limitation("scope")?;
+    let (graph, pack) = encode_snapshot(&simple, snapshot_limits())?;
     assert_eq!(pack, b"x");
     let mut decoded = String::new();
     flate2::read::GzDecoder::new(graph.as_slice()).read_to_string(&mut decoded)?;
@@ -40,285 +36,204 @@ fn snapshot_graph_keeps_the_existing_record_bytes() -> Result<(), Box<dyn Error>
         blob = blob
     );
     assert_eq!(decoded, expected);
-    Ok(())
-}
 
-#[test]
-fn snapshot_roundtrip_preserves_escaped_graph_text() -> Result<(), Box<dyn Error>> {
     let bytes = b"quoted text fixture";
-    let mut case = Case::with_blob_limit(bytes.len() + 1)?;
-    let blob_id = case.add_blob(bytes)?;
-    let content_id = sha256(bytes);
-    let source_length = u64::try_from(bytes.len())?;
-    let source_id = case.add_source(
+    let mut escaped = Case::with_blob_limit(bytes.len() + 1)?;
+    let blob_id = escaped.add_blob(bytes)?;
+    let (content_id, len) = (sha256(bytes), u64::try_from(bytes.len())?);
+    let source_id = escaped.add_source(
         "capture\"quoted.bin",
         r"capture\kind",
-        source_length,
+        len,
         &content_id,
         Some(&blob_id),
     )?;
-    case.add_source(
+    escaped.add_source(
         "capture\"alias.bin",
         r"capture\kind",
-        source_length,
+        len,
         &content_id,
         Some(&blob_id),
     )?;
-    let first = case.add_node(
+    let first = escaped.add_node(
         r#"node"kind\part"#,
         Some(&blob_id),
         Vec::new(),
         json!({"note":"ordinary structured text"}),
     )?;
-    let second = case.add_node("other_node", Some(&blob_id), Vec::new(), json!({}))?;
-    case.add_edge(l2_workbench::evidence::Edge {
-        from: first,
-        to: second,
-        relation: r#"quoted"relation\part"#.to_owned(),
-        status: EvidenceStatus::Observed,
-        reason: r#"reason with "quotes" and \ backslashes"#.to_owned(),
-    })?;
-    case.add_limitation(r#"limitation with "quotes" and \ backslashes"#)?;
-
-    let limits = small_limits();
-    let (graph, blob_pack) = encode_snapshot(&case, limits)?;
-    let (decoded, _usage) = Case::from_snapshot(graph.as_slice(), blob_pack.as_slice(), limits)?;
-
-    assert_eq!(decoded, case);
+    let second = escaped.add_node("other_node", Some(&blob_id), Vec::new(), json!({}))?;
+    escaped.add_edge(edge(
+        first,
+        second,
+        r#"quoted"relation\part"#,
+        Observed,
+        r#"reason with "quotes" and \ backslashes"#,
+    ))?;
+    escaped.add_limitation(r#"limitation with "quotes" and \ backslashes"#)?;
+    let (graph, pack) = encode_snapshot(&escaped, snapshot_limits())?;
+    let decoded = from_snap(&graph, &pack)?;
+    assert_eq!(decoded, escaped);
     assert_eq!(
-        decoded.sources().first().map(|source| source.id.as_str()),
+        decoded.sources().first().map(|s| s.id.as_str()),
         Some(source_id.as_str())
     );
+
+    let zero_case = case_with_shared_blob(&[])?;
+    let (graph, pack) = encode_snapshot(&zero_case, snapshot_limits())?;
+    assert_eq!(pack, b"");
+    assert_eq!(from_snap(&graph, &pack)?, zero_case);
     Ok(())
 }
 
 #[test]
-fn snapshot_roundtrip_preserves_exact_case_when_json_exceeds_default_limit()
--> Result<(), Box<dyn Error>> {
+fn snapshot_roundtrip_preserves_exact_case_when_json_exceeds_default_limit() -> TestResult {
     let bytes = vec![0xA7; LARGE_BLOB_BYTES];
     let case = case_with_shared_blob(&bytes)?;
-    let canonical_size = count_json_bytes(&case)?;
-    assert!(
-        canonical_size > u64::try_from(MAX_CASE_JSON_BYTES)?,
-        "the fixture must exceed the ordinary Case JSON limit"
-    );
+    assert!(count_json_bytes(&case)? > u64::try_from(MAX_CASE_JSON_BYTES)?);
 
-    let limits = CaseSnapshotLimits::new(
-        u64::try_from(LARGE_BLOB_BYTES + 2 * 1024 * 1024)?,
-        u64::try_from(LARGE_BLOB_BYTES + 2 * 1024 * 1024)?,
-    );
-    let mut graph = Vec::new();
-    let mut blob_pack = Vec::new();
+    let limit = u64::try_from(LARGE_BLOB_BYTES + 2 * 1024 * 1024)?;
+    let limits = CaseSnapshotLimits::new(limit, limit);
+    let (mut graph, mut blob_pack) = (Vec::new(), Vec::new());
     let usage = case.write_snapshot(&mut graph, &mut blob_pack, limits)?;
 
     assert_eq!(usage.blob_pack_bytes, u64::try_from(bytes.len())?);
     assert_eq!(blob_pack, bytes);
-    assert!(usage.graph_bytes < u64::try_from(MAX_CASE_JSON_BYTES)?);
-    assert!(usage.graph_decoded_bytes > 0);
+    assert!(
+        usage.graph_bytes < u64::try_from(MAX_CASE_JSON_BYTES)? && usage.graph_decoded_bytes > 0
+    );
 
     let (decoded, read_usage) =
         Case::from_snapshot(graph.as_slice(), blob_pack.as_slice(), limits)?;
-    assert_eq!(read_usage, usage);
-    assert_eq!(decoded, case);
-    assert_eq!(decoded.blob_byte_limit(), Some(LARGE_BLOB_BYTES + 1));
+    assert_eq!(
+        (read_usage, &decoded, decoded.blob_byte_limit()),
+        (usage, &case, Some(LARGE_BLOB_BYTES + 1))
+    );
     let blob_id = format!("sha256:{}", sha256(&bytes));
     assert_eq!(
-        decoded.blob(&blob_id).map(|blob| blob.bytes.as_slice()),
+        decoded.blob(&blob_id).map(|b| b.bytes.as_slice()),
         Some(bytes.as_slice())
     );
     Ok(())
 }
 
 #[test]
-fn snapshot_pack_rejects_same_size_blob_corruption() -> Result<(), Box<dyn Error>> {
+fn snapshot_rejects_corruption_truncation_trailing_streams_bad_headers_and_limits() -> TestResult {
     let case = case_with_shared_blob(b"exact content-addressed blob")?;
-    let limits = small_limits();
-    let (graph, mut blob_pack) = encode_snapshot(&case, limits)?;
-    let first = blob_pack
-        .first_mut()
-        .ok_or("the fixture blob pack is unexpectedly empty")?;
-    *first ^= 0x01;
+    let (graph, pack) = encode_snapshot(&case, snapshot_limits())?;
 
+    let mut flipped = pack.clone();
+    *flipped.first_mut().ok_or("empty blob pack")? ^= 0x01;
     assert!(matches!(
-        Case::from_snapshot(graph.as_slice(), blob_pack.as_slice(), limits),
+        from_snap(&graph, &flipped),
         Err(EvidenceError::HashMismatch)
     ));
-    Ok(())
-}
 
-#[test]
-fn snapshot_rejects_short_and_trailing_blob_packs() -> Result<(), Box<dyn Error>> {
-    let case = case_with_shared_blob(b"a small exact blob")?;
-    let limits = small_limits();
-    let (graph, blob_pack) = encode_snapshot(&case, limits)?;
+    let short_pack = pack.get(..pack.len() - 1).ok_or("empty blob pack")?;
+    let mut long_pack = pack.clone();
+    long_pack.push(0);
+    assert!(from_snap(&graph, short_pack).is_err());
+    assert!(from_snap(&graph, &long_pack).is_err());
 
-    let shortened_pack = blob_pack
-        .get(..blob_pack.len() - 1)
-        .ok_or("the fixture blob pack unexpectedly has no bytes")?;
-    assert!(Case::from_snapshot(graph.as_slice(), shortened_pack, limits).is_err());
-
-    let mut trailing = blob_pack;
-    trailing.push(0);
-    assert!(Case::from_snapshot(graph.as_slice(), trailing.as_slice(), limits).is_err());
-    Ok(())
-}
-
-#[test]
-fn snapshot_rejects_trailing_compressed_bytes_and_additional_gzip_members()
--> Result<(), Box<dyn Error>> {
-    let case = case_with_shared_blob(b"one exact graph")?;
-    let limits = small_limits();
-    let (graph, blob_pack) = encode_snapshot(&case, limits)?;
-
-    let shortened_graph = graph
+    let short_graph = graph
         .get(..graph.len().saturating_sub(1))
-        .ok_or("the fixture graph unexpectedly has no bytes")?;
-    assert!(Case::from_snapshot(shortened_graph, blob_pack.as_slice(), limits).is_err());
+        .ok_or("empty graph")?;
+    assert!(from_snap(short_graph, &pack).is_err());
 
-    let mut trailing_bytes = graph.clone();
-    trailing_bytes.extend_from_slice(b"trailing bytes");
-    assert!(matches!(
-        Case::from_snapshot(trailing_bytes.as_slice(), blob_pack.as_slice(), limits),
-        Err(EvidenceError::InvalidJson)
-    ));
+    for suffix in [
+        b"trailing bytes".to_vec(),
+        gzip_bytes(b"not another graph record")?,
+    ] {
+        let mut malformed = graph.clone();
+        malformed.extend_from_slice(&suffix);
+        assert!(matches!(
+            from_snap(&malformed, &pack),
+            Err(EvidenceError::InvalidJson)
+        ));
+    }
 
-    let second_member = gzip_bytes(b"not another graph record")?;
-    let mut multiple_members = graph;
-    multiple_members.extend_from_slice(&second_member);
-    assert!(matches!(
-        Case::from_snapshot(multiple_members.as_slice(), blob_pack.as_slice(), limits),
-        Err(EvidenceError::InvalidJson)
-    ));
-    Ok(())
-}
-
-#[test]
-fn snapshot_rejects_header_counts_and_offsets_outside_their_declared_ranges()
--> Result<(), Box<dyn Error>> {
-    let case = case_with_shared_blob(b"one blob")?;
-    let limits = small_limits();
-    let (graph, blob_pack) = encode_snapshot(&case, limits)?;
     let records = decode_graph_records(&graph)?;
+    for (index, field, value) in [
+        (0_usize, "node_count", json!(u64::MAX)),
+        (2, "offset", json!(1)),
+    ] {
+        let mut mutated = records.clone();
+        mutated
+            .get_mut(index)
+            .and_then(|r| r.pointer_mut("/value"))
+            .and_then(Value::as_object_mut)
+            .ok_or("missing record value")?
+            .insert(field.to_owned(), value);
+        assert!(from_snap(&encode_graph_records(&mutated)?, &pack).is_err());
+    }
 
-    let mut oversized_count = records.clone();
-    oversized_count
-        .first_mut()
-        .and_then(|record| record.get_mut("value"))
-        .and_then(Value::as_object_mut)
-        .ok_or("snapshot header fixture is missing its value object")?
-        .insert("node_count".to_owned(), json!(u64::MAX));
-    let malformed_graph = encode_graph_records(&oversized_count)?;
-    assert!(Case::from_snapshot(malformed_graph.as_slice(), blob_pack.as_slice(), limits).is_err());
-
-    let mut invalid_offset = records;
-    invalid_offset
-        .get_mut(2)
-        .and_then(|record| record.get_mut("value"))
-        .and_then(Value::as_object_mut)
-        .ok_or("snapshot blob fixture is missing its value object")?
-        .insert("offset".to_owned(), json!(1));
-    let malformed_graph = encode_graph_records(&invalid_offset)?;
-    assert!(Case::from_snapshot(malformed_graph.as_slice(), blob_pack.as_slice(), limits).is_err());
-    Ok(())
-}
-
-#[test]
-fn snapshot_zero_length_blob_roundtrips_without_advancing_the_pack_offset()
--> Result<(), Box<dyn Error>> {
-    let case = case_with_shared_blob(&[])?;
-    let limits = small_limits();
-    let (graph, blob_pack) = encode_snapshot(&case, limits)?;
-
-    assert_eq!(blob_pack.len(), 0);
-    let (decoded, _usage) = Case::from_snapshot(graph.as_slice(), blob_pack.as_slice(), limits)?;
-    assert_eq!(decoded, case);
-    Ok(())
-}
-
-#[test]
-fn snapshot_reader_bounds_gzip_expansion_before_parsing_records() -> Result<(), Box<dyn Error>> {
-    let graph = gzip_bytes(&vec![b'x'; 8 * 1024 * 1024])?;
-    let limits = CaseSnapshotLimits::new(1024 * 1024, 1024);
-
+    let bomb = gzip_bytes(&vec![b'x'; 8 * 1024 * 1024])?;
     assert!(matches!(
-        Case::from_snapshot(graph.as_slice(), &[][..], limits),
-        Err(EvidenceError::CaseTooLarge { .. })
-    ));
-    Ok(())
-}
-
-#[test]
-fn snapshot_write_and_read_obey_both_physical_and_decoded_limits() -> Result<(), Box<dyn Error>> {
-    let case = case_with_shared_blob(b"bounded snapshot bytes")?;
-    let (graph, blob_pack) = encode_snapshot(&case, small_limits())?;
-    let physical_size = u64::try_from(graph.len() + blob_pack.len())?;
-
-    let too_small_physical = CaseSnapshotLimits::new(physical_size - 1, 1024);
-    let mut graph_output = Vec::new();
-    let mut pack_output = Vec::new();
-    assert!(matches!(
-        case.write_snapshot(&mut graph_output, &mut pack_output, too_small_physical),
+        Case::from_snapshot(
+            bomb.as_slice(),
+            &[][..],
+            CaseSnapshotLimits::new(1024 * 1024, 1024)
+        ),
         Err(EvidenceError::CaseTooLarge { .. })
     ));
 
-    let too_small_decoded = CaseSnapshotLimits::new(1024 * 1024, 1);
+    let physical = u64::try_from(graph.len() + pack.len())?;
     assert!(matches!(
-        Case::from_snapshot(graph.as_slice(), blob_pack.as_slice(), too_small_decoded),
+        encode_snapshot(&case, CaseSnapshotLimits::new(physical - 1, 1024)),
+        Err(EvidenceError::CaseTooLarge { .. })
+    ));
+    assert!(matches!(
+        Case::from_snapshot(
+            graph.as_slice(),
+            pack.as_slice(),
+            CaseSnapshotLimits::new(1024 * 1024, 1)
+        ),
         Err(EvidenceError::CaseTooLarge { .. })
     ));
     Ok(())
 }
 
 fn case_with_shared_blob(bytes: &[u8]) -> Result<Case, EvidenceError> {
+    let len = u64::try_from(bytes.len()).map_err(|_| EvidenceError::ArithmeticOverflow {
+        field: "fixture source length",
+    })?;
     let mut case = Case::with_blob_limit(bytes.len() + 1)?;
     let blob_id = case.add_blob(bytes)?;
     let source_id = case.add_source(
         "capture.bin",
         "capture",
-        u64::try_from(bytes.len()).map_err(|_| EvidenceError::ArithmeticOverflow {
-            field: "fixture source length",
-        })?,
+        len,
         &sha256(bytes),
         Some(&blob_id),
     )?;
-    let first_node = case.add_node(
+    let ranges = if bytes.is_empty() {
+        Vec::new()
+    } else {
+        vec![range(&source_id, None, 0, len)]
+    };
+    let first = case.add_node(
         "raw_capture",
         Some(&blob_id),
-        if bytes.is_empty() {
-            Vec::new()
-        } else {
-            vec![SourceRange {
-                source: source_id,
-                packet: None,
-                offset: 0,
-                length: u64::try_from(bytes.len()).map_err(|_| {
-                    EvidenceError::ArithmeticOverflow {
-                        field: "fixture range length",
-                    }
-                })?,
-            }]
-        },
+        ranges,
         json!({"role":"exact fixture payload"}),
     )?;
-    let second_node = case.add_node(
+    let second = case.add_node(
         "same_blob_reference",
         Some(&blob_id),
         Vec::new(),
         json!({"role":"shared content id"}),
     )?;
-    case.add_edge(l2_workbench::evidence::Edge {
-        from: first_node,
-        to: second_node,
-        relation: "same_bytes".to_owned(),
-        status: EvidenceStatus::Observed,
-        reason: "both nodes reference one content-addressed blob".to_owned(),
-    })?;
+    case.add_edge(edge(
+        first,
+        second,
+        "same_bytes",
+        Observed,
+        "both nodes reference one content-addressed blob",
+    ))?;
     Ok(case)
 }
 
 fn count_json_bytes(case: &Case) -> Result<u64, EvidenceError> {
     struct Counter(u64);
-
     impl Write for Counter {
         fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
             self.0 = self
@@ -327,50 +242,32 @@ fn count_json_bytes(case: &Case) -> Result<u64, EvidenceError> {
                 .ok_or_else(|| io::Error::other("fixture JSON count overflow"))?;
             Ok(bytes.len())
         }
-
         fn flush(&mut self) -> io::Result<()> {
             Ok(())
         }
     }
-
     let mut counter = Counter(0);
     case.write_json(&mut counter)?;
     Ok(counter.0)
 }
 
-const fn small_limits() -> CaseSnapshotLimits {
-    CaseSnapshotLimits::new(1024 * 1024, 1024 * 1024)
+fn decode_graph_records(graph: &[u8]) -> TestResult<Vec<Value>> {
+    io::BufReader::new(flate2::read::GzDecoder::new(graph))
+        .lines()
+        .map(|line| Ok(serde_json::from_str(&line?)?))
+        .collect()
 }
 
-fn encode_snapshot(
-    case: &Case,
-    limits: CaseSnapshotLimits,
-) -> Result<(Vec<u8>, Vec<u8>), EvidenceError> {
-    let mut graph = Vec::new();
-    let mut blob_pack = Vec::new();
-    case.write_snapshot(&mut graph, &mut blob_pack, limits)?;
-    Ok((graph, blob_pack))
-}
-
-fn decode_graph_records(graph: &[u8]) -> Result<Vec<Value>, Box<dyn Error>> {
-    let decoder = flate2::read::GzDecoder::new(graph);
-    let mut records = Vec::new();
-    for line in io::BufReader::new(decoder).lines() {
-        records.push(serde_json::from_str(&line?)?);
-    }
-    Ok(records)
-}
-
-fn encode_graph_records(records: &[Value]) -> Result<Vec<u8>, Box<dyn Error>> {
-    let mut encoder = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::fast());
+fn encode_graph_records(records: &[Value]) -> TestResult<Vec<u8>> {
+    let mut raw = Vec::new();
     for record in records {
-        serde_json::to_writer(&mut encoder, record)?;
-        encoder.write_all(b"\n")?;
+        serde_json::to_writer(&mut raw, record)?;
+        raw.push(b'\n');
     }
-    Ok(encoder.finish()?)
+    gzip_bytes(&raw)
 }
 
-fn gzip_bytes(bytes: &[u8]) -> Result<Vec<u8>, Box<dyn Error>> {
+fn gzip_bytes(bytes: &[u8]) -> TestResult<Vec<u8>> {
     let mut encoder = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::fast());
     encoder.write_all(bytes)?;
     Ok(encoder.finish()?)

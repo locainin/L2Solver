@@ -1,600 +1,327 @@
-use std::error::Error;
-
 use l2_onpath::{
-    AssessmentSession, AuthenticatedCanaryReceipt, CanaryArrivalReceipt, CanaryWireEvidence,
-    ClockDomainId, ClockStamp, ControllerEvent, NeighborDisposition, ObservationWindowReceipt,
-    ObservationWindowTiming, ReceiptError, SessionError, StimulusReceipt, TxTiming,
+    AssessmentPhase, AuthenticatedCanaryReceipt, CanaryArrivalReceipt, ControllerEvent, ID_LEN,
+    ModelError, NeighborDisposition, ObservationWindowReceipt, ObservationWindowTiming,
+    ReceiptError, SessionError, TxTiming,
 };
 use l2_segmentation::TxReceipt;
 
 use super::support::{
-    RUN, Scenario, advance_to_transitions, agent, canary_for, observed_at, packet_ref,
-    receiver_interface, transmit_interface, tx_timing, window_timing,
+    CanaryFixture, RUN, Scenario, TestResult, agent, assert_receipt_err, budget_time, canary_for,
+    clock, iface, observed_at, packet_ref, receiver_interface, session_armed,
+    session_at_transitions, stim_receipt, transmit_interface, tx, tx_timing, window_on,
 };
 
 #[test]
-fn invalid_authentication_is_rejected() -> Result<(), Box<dyn Error>> {
+fn invalid_authentication_and_blocked_coverage_rejected() -> TestResult {
     let scenario = Scenario::blocked()?;
-    let mut session = AssessmentSession::new(&scenario.plan, super::support::budget_timebase()?);
-    advance_to_transitions(
-        &mut session,
-        &scenario.plan,
-        scenario.stimulus,
-        NeighborDisposition::ConflictRejected,
-    )?;
     let canary = canary_for(&scenario.plan)?;
+    let mut session = session_at_transitions(&scenario, NeighborDisposition::ConflictRejected)?;
     let mut wire = canary.wire.clone();
-    let Some(last) = wire.last_mut() else {
-        return Err("encoded canary was unexpectedly empty".into());
-    };
-    *last ^= 1;
-
-    // Keep the altered bytes at the public wire boundary under test
+    *wire
+        .last_mut()
+        .ok_or("encoded canary was unexpectedly empty")? ^= 1;
     assert!(
         session
             .record_canary_wire(
                 &wire,
                 &canary.key,
-                CanaryWireEvidence::new(
+                CanaryFixture::evidence(
                     canary.tx()?,
                     canary.window(0, true)?,
                     receiver_interface()?,
-                    observed_at(27)?,
-                    packet_ref(0xb1, 1)?,
-                ),
-                super::support::budget_time(6)?
+                    27
+                )?,
+                budget_time(6)?,
             )
             .is_err()
     );
-    Ok(())
-}
 
-#[test]
-fn blocked_canary_requires_clean_coverage() -> Result<(), Box<dyn Error>> {
-    let scenario = Scenario::blocked()?;
-    let mut session = AssessmentSession::new(&scenario.plan, super::support::budget_timebase()?);
-    advance_to_transitions(
-        &mut session,
-        &scenario.plan,
-        scenario.stimulus,
-        NeighborDisposition::ConflictRejected,
-    )?;
-    let canary = canary_for(&scenario.plan)?;
-
-    // Loss or an unfinished window cannot prove that a blocked canary stayed absent
-    assert!(
-        session
-            .record_blocked_canary_wire(
-                &canary.wire,
-                &canary.key,
-                canary.tx()?,
-                canary.window(1, true)?,
-                packet_ref(0xb1, 1)?,
-                super::support::budget_time(6)?
-            )
-            .is_err()
-    );
-    assert!(
-        session
-            .record_blocked_canary_wire(
-                &canary.wire,
-                &canary.key,
-                canary.tx()?,
-                canary.window(0, false)?,
-                packet_ref(0xb1, 1)?,
-                super::support::budget_time(6)?
-            )
-            .is_err()
-    );
-    Ok(())
-}
-
-#[test]
-fn canary_window_covers_its_transmit() -> Result<(), Box<dyn Error>> {
-    let scenario = Scenario::blocked()?;
-    let canary = canary_for(&scenario.plan)?;
-
-    // Windows ending before or starting after the send cannot carry its evidence
-    for interval in [(28, 30), (25, 26)] {
-        let mut session =
-            AssessmentSession::new(&scenario.plan, super::support::budget_timebase()?);
-        advance_to_transitions(
-            &mut session,
-            &scenario.plan,
-            scenario.stimulus,
-            NeighborDisposition::ConflictRejected,
-        )?;
+    // Loss, unfinished windows, and windows outside transmit cannot prove absence
+    for bad_window in [
+        canary.window(1, true)?,
+        canary.window(0, false)?,
+        canary.window_at_events((28, 30), (4, 5, 7))?,
+        canary.window_at_events((25, 26), (4, 5, 7))?,
+    ] {
+        let mut s = session_at_transitions(&scenario, NeighborDisposition::ConflictRejected)?;
         assert!(
-            session
-                .record_blocked_canary_wire(
-                    &canary.wire,
-                    &canary.key,
-                    canary.tx()?,
-                    canary.window_at_events(interval, (4, 5, 7))?,
-                    packet_ref(0xb1, 1)?,
-                    super::support::budget_time(6)?
-                )
-                .is_err()
+            s.record_blocked_canary_wire(
+                &canary.wire,
+                &canary.key,
+                canary.tx()?,
+                bad_window,
+                packet_ref(0xb1, 1)?,
+                budget_time(6)?,
+            )
+            .is_err()
         );
     }
     Ok(())
 }
 
 #[test]
-fn arrived_canary_not_free_window() -> Result<(), Box<dyn Error>> {
+fn arrived_canary_causality_and_lossy_window() -> TestResult {
     let scenario = Scenario::blocked()?;
-    let mut session = AssessmentSession::new(&scenario.plan, super::support::budget_timebase()?);
-    super::support::advance_to_transitions(
-        &mut session,
-        &scenario.plan,
-        scenario.stimulus,
-        NeighborDisposition::ConflictRejected,
-    )?;
+    let mut session = session_at_transitions(&scenario, NeighborDisposition::ConflictRejected)?;
     let canary = canary_for(&scenario.plan)?;
 
     assert!(matches!(
         session.record_canary_wire(
             &canary.wire,
             &canary.key,
-            CanaryWireEvidence::new(
+            CanaryFixture::evidence(
                 canary.tx()?,
                 canary.window_at_events((28, 30), (4, 5, 7))?,
                 receiver_interface()?,
-                observed_at(29)?,
-                packet_ref(0xb1, 1)?,
-            ),
-            super::support::budget_time(6)?
+                29
+            )?,
+            budget_time(6)?,
         ),
-        Err(SessionError::Model(
-            l2_onpath::ModelError::CausalCoverageMissing
-        ))
+        Err(SessionError::Model(ModelError::CausalCoverageMissing))
     ));
-    assert_eq!(
-        session.phase(),
-        l2_onpath::AssessmentPhase::TransitionsRecorded
-    );
+    assert_eq!(session.phase(), AssessmentPhase::TransitionsRecorded);
 
     // A directly observed packet does not depend on absence-quality evidence
     session.record_canary_wire(
         &canary.wire,
         &canary.key,
-        CanaryWireEvidence::new(
+        CanaryFixture::evidence(
             canary.tx()?,
             canary.window(1, false)?,
             receiver_interface()?,
-            observed_at(27)?,
-            packet_ref(0xb1, 1)?,
-        ),
-        super::support::budget_time(6)?,
+            27,
+        )?,
+        budget_time(6)?,
     )?;
-    assert_eq!(
-        session.phase(),
-        l2_onpath::AssessmentPhase::CanariesRecorded
-    );
+    assert_eq!(session.phase(), AssessmentPhase::CanariesRecorded);
     Ok(())
 }
 
 #[test]
-fn wrong_receiver_rejected_without_mutation() -> Result<(), Box<dyn Error>> {
+fn receiver_interface_and_event_reuse_rejected_without_mutation() -> TestResult {
     let scenario = Scenario::blocked()?;
-    let mut session = AssessmentSession::new(&scenario.plan, super::support::budget_timebase()?);
-    advance_to_transitions(
-        &mut session,
-        &scenario.plan,
-        scenario.stimulus,
-        NeighborDisposition::ConflictRejected,
-    )?;
+    let mut session = session_at_transitions(&scenario, NeighborDisposition::ConflictRejected)?;
     let canary = canary_for(&scenario.plan)?;
-    let source_window = ObservationWindowReceipt::new(
+    let seq = canary.canary.sequence();
+    let unrelated = iface(99)?;
+    let commit = scenario
+        .plan
+        .commitment(seq)
+        .ok_or("missing canary commitment")?;
+    let reused_tx = TxReceipt::new(
         RUN,
-        canary.canary.sequence(),
+        seq,
+        commit.interface(),
+        commit.frame_hash(),
+        tx_timing(seq, 27, 13)?,
+    )?;
+
+    let wrong_rx = window_on(
+        seq,
         agent(1)?,
         receiver_interface()?,
-        window_timing(canary.canary.sequence(), (25, 30), (21, 25, 27))?,
-        0,
-        true,
+        (25, 30),
+        (21, 25, 27),
     )?;
-
-    assert!(matches!(
-        session.record_canary_wire(
-            &canary.wire,
-            &canary.key,
-            CanaryWireEvidence::new(
-                canary.tx()?,
-                source_window,
-                receiver_interface()?,
-                observed_at(27)?,
-                packet_ref(0xb1, 1)?,
-            ),
-            super::support::budget_time(6)?
+    let cases = [
+        (
+            canary.tx()?,
+            wrong_rx,
+            receiver_interface()?,
+            l2_segmentation::ReceiptError::WrongReceiver,
         ),
-        Err(SessionError::Segmentation(
-            l2_segmentation::ReceiptError::WrongReceiver
-        ))
-    ));
+        (
+            canary.tx()?,
+            canary.window(0, true)?,
+            transmit_interface()?,
+            l2_segmentation::ReceiptError::ObservationInterfaceMismatch,
+        ),
+        (
+            reused_tx,
+            canary.window_at_events((25, 30), (12, 25, 27))?,
+            receiver_interface()?,
+            l2_segmentation::ReceiptError::ControllerEventReuse { ordinal: 13 },
+        ),
+    ];
+    for (tx_r, win, obs_if, expected) in cases {
+        let ev = CanaryFixture::evidence(tx_r, win, obs_if, 27)?;
+        assert!(matches!(
+            session.record_canary_wire(&canary.wire, &canary.key, ev, budget_time(6)?),
+            Err(SessionError::Segmentation(err)) if err == expected
+        ));
+        assert_eq!(session.phase(), AssessmentPhase::TransitionsRecorded);
+    }
 
-    assert_eq!(
-        session.phase(),
-        l2_onpath::AssessmentPhase::TransitionsRecorded
+    let unrelated_ev = CanaryFixture::evidence(
+        canary.tx()?,
+        window_on(seq, agent(2)?, unrelated, (25, 30), (21, 25, 27))?,
+        unrelated,
+        27,
+    )?;
+    assert_receipt_err(
+        session.record_canary_wire(&canary.wire, &canary.key, unrelated_ev, budget_time(6)?),
+        ReceiptError::ObservationInterfaceMismatch,
     );
+    assert_eq!(session.phase(), AssessmentPhase::TransitionsRecorded);
+
+    let ok_ev = CanaryFixture::evidence(
+        canary.tx()?,
+        canary.window(0, true)?,
+        receiver_interface()?,
+        27,
+    )?;
+    session.record_canary_wire(&canary.wire, &canary.key, ok_ev, budget_time(6)?)?;
+    assert_eq!(session.phase(), AssessmentPhase::CanariesRecorded);
     Ok(())
 }
 
 #[test]
-fn interface_mismatches_rejected_without_mutation() -> Result<(), Box<dyn Error>> {
-    let scenario = Scenario::blocked()?;
-    let mut session = AssessmentSession::new(&scenario.plan, super::support::budget_timebase()?);
-    advance_to_transitions(
-        &mut session,
-        &scenario.plan,
-        scenario.stimulus,
-        NeighborDisposition::ConflictRejected,
-    )?;
-    let canary = canary_for(&scenario.plan)?;
-    assert!(matches!(
-        session.record_canary_wire(
-            &canary.wire,
-            &canary.key,
-            CanaryWireEvidence::new(
-                canary.tx()?,
-                canary.window(0, true)?,
-                transmit_interface()?,
-                observed_at(27)?,
-                packet_ref(0xb1, 1)?,
-            ),
-            super::support::budget_time(6)?
-        ),
-        Err(SessionError::Segmentation(
-            l2_segmentation::ReceiptError::ObservationInterfaceMismatch
-        ))
-    ));
-    let unrelated_interface = l2_onpath::InterfaceBindingRequest::new(1, 2, 99, 1)?;
-    let unrelated_window = ObservationWindowReceipt::new(
-        RUN,
-        canary.canary.sequence(),
-        agent(2)?,
-        unrelated_interface,
-        window_timing(canary.canary.sequence(), (25, 30), (21, 25, 27))?,
-        0,
-        true,
-    )?;
-    assert!(matches!(
-        session.record_canary_wire(
-            &canary.wire,
-            &canary.key,
-            CanaryWireEvidence::new(
-                canary.tx()?,
-                unrelated_window,
-                unrelated_interface,
-                observed_at(27)?,
-                packet_ref(0xb1, 1)?,
-            ),
-            super::support::budget_time(6)?
-        ),
-        Err(SessionError::Receipt(
-            ReceiptError::ObservationInterfaceMismatch
-        ))
-    ));
-    assert_eq!(
-        session.phase(),
-        l2_onpath::AssessmentPhase::TransitionsRecorded
-    );
-    Ok(())
-}
-
-#[test]
-fn canary_transmit_rejects_scope_mismatches() -> Result<(), Box<dyn Error>> {
+fn canary_transmit_and_arrival_reject_scope_mismatches() -> TestResult {
     let scenario = Scenario::blocked()?;
     let canary = canary_for(&scenario.plan)?;
-    let window = canary.window_at((26, 28))?;
-    let request = l2_onpath::InterfaceBindingRequest::new(1, 2, 3, 1)?;
+    let seq = canary.canary.sequence();
     let verified = l2_canary::verify(l2_canary::UnverifiedCanary::new(&canary.wire), &canary.key)?;
     let arrival = CanaryArrivalReceipt::from_verified(
         verified,
-        window,
+        canary.window_at((26, 28))?,
         receiver_interface()?,
         observed_at(27)?,
         packet_ref(0xb1, 1)?,
     )?;
 
-    // The transmit run and sequence must match the authenticated canary
     let wrong_run = TxReceipt::new(
-        [8; l2_onpath::ID_LEN],
-        canary.canary.sequence(),
-        request,
+        [8; ID_LEN],
+        seq,
+        transmit_interface()?,
         [6; 32],
-        TxTiming::new(
-            ClockStamp::new(ClockDomainId::new([11; 16])?, 27)?,
-            ControllerEvent::new([8; l2_onpath::ID_LEN], canary.canary.sequence(), 23)?,
-        ),
+        TxTiming::new(clock(11, 27)?, ControllerEvent::new([8; ID_LEN], seq, 23)?),
+    )?;
+    let wrong_seq = TxReceipt::new(
+        RUN,
+        3,
+        transmit_interface()?,
+        [6; 32],
+        tx_timing(3, 27, 33)?,
     )?;
     assert!(AuthenticatedCanaryReceipt::from_arrival(arrival, wrong_run).is_err());
-    let wrong_sequence = TxReceipt::new(RUN, 3, request, [6; 32], tx_timing(3, 27, 33)?)?;
-    assert!(AuthenticatedCanaryReceipt::from_arrival(arrival, wrong_sequence).is_err());
-    Ok(())
-}
+    assert!(AuthenticatedCanaryReceipt::from_arrival(arrival, wrong_seq).is_err());
 
-#[test]
-fn canary_arrival_rejects_scope_mismatches() -> Result<(), Box<dyn Error>> {
-    let scenario = Scenario::blocked()?;
-    let canary = canary_for(&scenario.plan)?;
-    let verified = l2_canary::verify(l2_canary::UnverifiedCanary::new(&canary.wire), &canary.key)?;
-
-    // The observation window carries the same run, sequence, and receiver scope
-    let wrong_window_run = ObservationWindowReceipt::new(
-        [8; l2_onpath::ID_LEN],
-        canary.canary.sequence(),
+    let wrong_win_run = ObservationWindowReceipt::new(
+        [8; ID_LEN],
+        seq,
         agent(2)?,
         receiver_interface()?,
         ObservationWindowTiming::new(
-            ClockStamp::new(ClockDomainId::new([22; 16])?, 26)?,
-            ClockStamp::new(ClockDomainId::new([22; 16])?, 28)?,
-            ControllerEvent::new([8; l2_onpath::ID_LEN], canary.canary.sequence(), 21)?,
-            ControllerEvent::new([8; l2_onpath::ID_LEN], canary.canary.sequence(), 25)?,
-            ControllerEvent::new([8; l2_onpath::ID_LEN], canary.canary.sequence(), 27)?,
+            clock(22, 26)?,
+            clock(22, 28)?,
+            ControllerEvent::new([8; ID_LEN], seq, 21)?,
+            ControllerEvent::new([8; ID_LEN], seq, 25)?,
+            ControllerEvent::new([8; ID_LEN], seq, 27)?,
         )?,
         0,
         true,
     )?;
-    assert!(
-        CanaryArrivalReceipt::from_verified(
-            verified,
-            wrong_window_run,
+    for bad_window in [
+        wrong_win_run,
+        window_on(
+            seq + 1,
+            agent(2)?,
             receiver_interface()?,
-            observed_at(27)?,
-            packet_ref(0xb1, 1)?,
-        )
-        .is_err()
-    );
-    let wrong_window_sequence = ObservationWindowReceipt::new(
-        RUN,
-        canary.canary.sequence() + 1,
-        agent(2)?,
-        receiver_interface()?,
-        window_timing(canary.canary.sequence() + 1, (26, 28), (31, 35, 37))?,
-        0,
-        true,
-    )?;
-    assert!(
-        CanaryArrivalReceipt::from_verified(
-            verified,
-            wrong_window_sequence,
+            (26, 28),
+            (31, 35, 37),
+        )?,
+        window_on(
+            seq,
+            agent(1)?,
             receiver_interface()?,
-            observed_at(27)?,
-            packet_ref(0xb1, 1)?,
-        )
-        .is_err()
-    );
-    let wrong_receiver = ObservationWindowReceipt::new(
-        RUN,
-        canary.canary.sequence(),
-        agent(1)?,
-        receiver_interface()?,
-        window_timing(canary.canary.sequence(), (26, 28), (21, 25, 27))?,
-        0,
-        true,
-    )?;
-    assert!(
-        CanaryArrivalReceipt::from_verified(
-            verified,
-            wrong_receiver,
-            receiver_interface()?,
-            observed_at(27)?,
-            packet_ref(0xb1, 1)?,
-        )
-        .is_err()
-    );
+            (26, 28),
+            (21, 25, 27),
+        )?,
+    ] {
+        assert!(
+            CanaryArrivalReceipt::from_verified(
+                verified,
+                bad_window,
+                receiver_interface()?,
+                observed_at(27)?,
+                packet_ref(0xb1, 1)?
+            )
+            .is_err()
+        );
+    }
     Ok(())
 }
 
 #[test]
-fn stimulus_receipt_requires_matching_commitment() -> Result<(), Box<dyn Error>> {
+fn stimulus_and_canary_commitments_checked() -> TestResult {
     let scenario = Scenario::blocked()?;
-    let mut session = AssessmentSession::new(&scenario.plan, super::support::budget_timebase()?);
-    super::support::advance_to_armed(&mut session, &scenario.plan)?;
-    let wrong = TxReceipt::new(
-        RUN,
-        scenario.stimulus.sequence(),
-        l2_onpath::InterfaceBindingRequest::new(1, 2, 3, 1)?,
-        [8; 32],
-        tx_timing(scenario.stimulus.sequence(), 15, 13)?,
-    )?;
-
-    assert!(matches!(
-        session.record_stimulus(
-            StimulusReceipt::new(RUN, scenario.stimulus.id(), wrong, packet_ref(0xa1, 1)?,)?,
-            super::support::budget_time(4)?
+    let seq = scenario.stimulus.sequence();
+    let stim_hash = scenario
+        .plan
+        .commitment(seq)
+        .ok_or("missing stimulus commitment")?
+        .frame_hash();
+    for (binding, hash, expected) in [
+        (
+            transmit_interface()?,
+            [8; 32],
+            ReceiptError::CommitmentMismatch { sequence: 1 },
         ),
-        Err(SessionError::Receipt(ReceiptError::CommitmentMismatch {
-            sequence: 1,
-        }))
-    ));
-    Ok(())
-}
-
-#[test]
-fn stimulus_receipt_matching_interface_commitment() -> Result<(), Box<dyn Error>> {
-    let scenario = Scenario::blocked()?;
-    let mut session = AssessmentSession::new(&scenario.plan, super::support::budget_timebase()?);
-    super::support::advance_to_armed(&mut session, &scenario.plan)?;
-    let wrong = TxReceipt::new(
-        RUN,
-        scenario.stimulus.sequence(),
-        l2_onpath::InterfaceBindingRequest::new(1, 2, 4, 1)?,
-        scenario
-            .plan
-            .commitment(scenario.stimulus.sequence())
-            .ok_or("missing stimulus commitment")?
-            .frame_hash(),
-        tx_timing(scenario.stimulus.sequence(), 15, 13)?,
-    )?;
-
-    assert!(matches!(
-        session.record_stimulus(
-            StimulusReceipt::new(RUN, scenario.stimulus.id(), wrong, packet_ref(0xa1, 1)?,)?,
-            super::support::budget_time(4)?
+        (
+            receiver_interface()?,
+            stim_hash,
+            ReceiptError::InterfaceMismatch { sequence: 1 },
         ),
-        Err(SessionError::Receipt(ReceiptError::InterfaceMismatch {
-            sequence: 1,
-        }))
-    ));
-    assert_eq!(session.phase(), l2_onpath::AssessmentPhase::EndpointsArmed);
-    Ok(())
-}
+    ] {
+        let mut session = session_armed(&scenario.plan)?;
+        let bad_tx = TxReceipt::new(RUN, seq, binding, hash, tx_timing(seq, 15, 13)?)?;
+        assert_receipt_err(
+            session.record_stimulus(stim_receipt(scenario.stimulus, bad_tx, 1)?, budget_time(4)?),
+            expected,
+        );
+        assert_eq!(session.phase(), AssessmentPhase::EndpointsArmed);
+    }
 
-#[test]
-fn canary_receipt_requires_matching_commitment() -> Result<(), Box<dyn Error>> {
-    let scenario = Scenario::blocked()?;
-    let mut session = AssessmentSession::new(&scenario.plan, super::support::budget_timebase()?);
-    super::support::advance_to_transitions(
-        &mut session,
-        &scenario.plan,
-        scenario.stimulus,
-        NeighborDisposition::ConflictRejected,
-    )?;
+    let no_commit = Scenario::without_commitments()?;
+    let mut s = session_armed(&no_commit.plan)?;
+    assert_receipt_err(
+        s.record_stimulus(
+            stim_receipt(no_commit.stimulus, tx(no_commit.stimulus)?, 1)?,
+            budget_time(4)?,
+        ),
+        ReceiptError::MissingCommitment { sequence: 1 },
+    );
+
+    let mut s2 = session_at_transitions(&scenario, NeighborDisposition::ConflictRejected)?;
     let canary = canary_for(&scenario.plan)?;
-    let wrong = TxReceipt::new(
+    let bad_tx = TxReceipt::new(
         RUN,
         canary.canary.sequence(),
-        l2_onpath::InterfaceBindingRequest::new(1, 2, 3, 1)?,
+        transmit_interface()?,
         [9; 32],
         tx_timing(canary.canary.sequence(), 27, 23)?,
     )?;
-
-    assert!(matches!(
-        session.record_canary_wire(
+    assert_receipt_err(
+        s2.record_canary_wire(
             &canary.wire,
             &canary.key,
-            CanaryWireEvidence::new(
-                wrong,
-                canary.window(0, true)?,
-                receiver_interface()?,
-                observed_at(27)?,
-                packet_ref(0xb1, 1)?,
-            ),
-            super::support::budget_time(6)?
+            CanaryFixture::evidence(bad_tx, canary.window(0, true)?, receiver_interface()?, 27)?,
+            budget_time(6)?,
         ),
-        Err(SessionError::Receipt(ReceiptError::CommitmentMismatch {
-            sequence: 2,
-        }))
-    ));
-    Ok(())
-}
-
-#[test]
-fn canary_cannot_stimulus_controller_event() -> Result<(), Box<dyn Error>> {
-    let scenario = Scenario::blocked()?;
-    let mut session = AssessmentSession::new(&scenario.plan, super::support::budget_timebase()?);
-    advance_to_transitions(
-        &mut session,
-        &scenario.plan,
-        scenario.stimulus,
-        NeighborDisposition::ConflictRejected,
-    )?;
-    let canary = canary_for(&scenario.plan)?;
-    let commitment = scenario
-        .plan
-        .commitment(canary.canary.sequence())
-        .ok_or("missing canary commitment")?;
-    let reused = TxReceipt::new(
-        RUN,
-        canary.canary.sequence(),
-        commitment.interface(),
-        commitment.frame_hash(),
-        tx_timing(canary.canary.sequence(), 27, 13)?,
-    )?;
-
-    assert!(matches!(
-        session.record_canary_wire(
-            &canary.wire,
-            &canary.key,
-            CanaryWireEvidence::new(
-                reused,
-                canary.window_at_events((25, 30), (12, 25, 27))?,
-                receiver_interface()?,
-                observed_at(27)?,
-                packet_ref(0xb1, 1)?,
-            ),
-            super::support::budget_time(6)?
-        ),
-        Err(SessionError::Segmentation(
-            l2_segmentation::ReceiptError::ControllerEventReuse { ordinal: 13 }
-        ))
-    ));
-    assert_eq!(
-        session.phase(),
-        l2_onpath::AssessmentPhase::TransitionsRecorded
+        ReceiptError::CommitmentMismatch { sequence: 2 },
     );
-    session.record_canary_wire(
-        &canary.wire,
-        &canary.key,
-        CanaryWireEvidence::new(
-            canary.tx()?,
-            canary.window(0, true)?,
-            receiver_interface()?,
-            observed_at(27)?,
-            packet_ref(0xb1, 1)?,
+
+    let no_canary = Scenario::without_canary_commitment()?;
+    let mut s3 = session_at_transitions(&no_canary, NeighborDisposition::ConflictRejected)?;
+    let c3 = canary_for(&no_canary.plan)?;
+    assert_receipt_err(
+        s3.record_canary_wire(
+            &c3.wire,
+            &c3.key,
+            CanaryFixture::evidence(c3.tx()?, c3.window(0, true)?, receiver_interface()?, 27)?,
+            budget_time(6)?,
         ),
-        super::support::budget_time(6)?,
-    )?;
-    assert_eq!(
-        session.phase(),
-        l2_onpath::AssessmentPhase::CanariesRecorded
+        ReceiptError::MissingCommitment { sequence: 2 },
     );
-    Ok(())
-}
-
-#[test]
-fn missing_commitment_rejects_stimulus_receipt() -> Result<(), Box<dyn Error>> {
-    let scenario = Scenario::without_commitments()?;
-    let mut session = AssessmentSession::new(&scenario.plan, super::support::budget_timebase()?);
-    super::support::advance_to_armed(&mut session, &scenario.plan)?;
-
-    assert!(matches!(
-        session.record_stimulus(
-            StimulusReceipt::new(
-                RUN,
-                scenario.stimulus.id(),
-                super::support::tx(scenario.stimulus)?,
-                packet_ref(0xa1, 1)?,
-            )?,
-            super::support::budget_time(4)?
-        ),
-        Err(SessionError::Receipt(ReceiptError::MissingCommitment {
-            sequence: 1,
-        }))
-    ));
-    Ok(())
-}
-
-#[test]
-fn missing_commitment_rejects_canary_receipt() -> Result<(), Box<dyn Error>> {
-    let scenario = Scenario::without_canary_commitment()?;
-    let mut session = AssessmentSession::new(&scenario.plan, super::support::budget_timebase()?);
-    super::support::advance_to_transitions(
-        &mut session,
-        &scenario.plan,
-        scenario.stimulus,
-        NeighborDisposition::ConflictRejected,
-    )?;
-    let canary = canary_for(&scenario.plan)?;
-
-    assert!(matches!(
-        session.record_canary_wire(
-            &canary.wire,
-            &canary.key,
-            CanaryWireEvidence::new(
-                canary.tx()?,
-                canary.window(0, true)?,
-                receiver_interface()?,
-                observed_at(27)?,
-                packet_ref(0xb1, 1)?,
-            ),
-            super::support::budget_time(6)?
-        ),
-        Err(SessionError::Receipt(ReceiptError::MissingCommitment {
-            sequence: 2,
-        }))
-    ));
     Ok(())
 }

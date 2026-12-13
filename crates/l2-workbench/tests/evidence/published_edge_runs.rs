@@ -1,9 +1,11 @@
-use super::{TestResult, canonical, replace_record_value, write_published_case};
+use super::{canonical, decode_bytes, decode_v, encode_case, parse_records, replace};
+use crate::{TestResult, bytes_node, edge, node};
 use l2_workbench::evidence::{
-    Case, Edge, EvidenceStatus, MAX_EDGES, PublishedEvidenceLimits, decode_published_evidence,
+    Case,
+    EvidenceStatus::{self, Hypothesis, Observed},
+    MAX_EDGES, PublishedEvidenceLimits,
 };
 use serde_json::{Value, json};
-use std::{error::Error, io::Cursor};
 
 const VERSION: u32 = 6;
 
@@ -13,263 +15,228 @@ fn add_edge(
     to: u64,
     status: EvidenceStatus,
     reason: &str,
-) -> Result<(), Box<dyn Error>> {
-    case.add_edge(Edge {
-        from,
-        to,
-        relation: "derived_from".to_owned(),
-        status,
-        reason: reason.to_owned(),
-    })?;
+) -> TestResult {
+    case.add_edge(edge(from, to, "derived_from", status, reason))?;
     Ok(())
 }
 
-fn fixture() -> Result<Case, Box<dyn Error>> {
+fn fixture() -> TestResult<Case> {
     let mut case = Case::new();
     for _ in 0..12 {
-        case.add_node("candidate", None, Vec::new(), json!({}))?;
+        node(&mut case, "candidate", json!({}))?;
     }
     // Runs vary each endpoint independently and keep repeated edges in order
     for target in 2..=5 {
-        add_edge(&mut case, 1, target, EvidenceStatus::Observed, "first")?;
+        add_edge(&mut case, 1, target, Observed, "first")?;
     }
     for source in (6..=8).rev() {
-        add_edge(&mut case, source, 1, EvidenceStatus::Observed, "second")?;
+        add_edge(&mut case, source, 1, Observed, "second")?;
     }
-    for offset in 0..4 {
-        add_edge(
-            &mut case,
-            2 + offset,
-            4 + offset,
-            EvidenceStatus::Hypothesis,
-            "third",
-        )?;
+    for d in 0..4 {
+        add_edge(&mut case, 2 + d, 4 + d, Hypothesis, "third")?;
     }
     for _ in 0..3 {
-        add_edge(&mut case, 10, 10, EvidenceStatus::Observed, "duplicate")?;
+        add_edge(&mut case, 10, 10, Observed, "duplicate")?;
     }
     for target in (7..=9).rev() {
-        add_edge(
-            &mut case,
-            2,
-            target,
-            EvidenceStatus::Observed,
-            "descending target",
-        )?;
+        add_edge(&mut case, 2, target, Observed, "descending target")?;
     }
-    for offset in 0..3 {
-        add_edge(
-            &mut case,
-            4 + offset,
-            10 - offset,
-            EvidenceStatus::Observed,
-            "opposite directions",
-        )?;
+    for d in 0..3 {
+        add_edge(&mut case, 4 + d, 10 - d, Observed, "opposite directions")?;
     }
     // Different statuses and reasons split runs even when endpoints are consecutive
-    add_edge(&mut case, 1, 6, EvidenceStatus::Observed, "split")?;
-    add_edge(&mut case, 1, 7, EvidenceStatus::Hypothesis, "split")?;
-    add_edge(&mut case, 1, 8, EvidenceStatus::Hypothesis, "other")?;
-    add_edge(&mut case, 3, 1, EvidenceStatus::Observed, "short")?;
-    add_edge(&mut case, 3, 2, EvidenceStatus::Observed, "short")?;
+    for (from, to, status, reason) in [
+        (1, 6, Observed, "split"),
+        (1, 7, Hypothesis, "split"),
+        (1, 8, Hypothesis, "other"),
+        (3, 1, Observed, "short"),
+        (3, 2, Observed, "short"),
+    ] {
+        add_edge(&mut case, from, to, status, reason)?;
+    }
     Ok(case)
 }
 
-fn encoded(case: &Case) -> Result<Vec<u8>, Box<dyn Error>> {
-    let mut output = Vec::new();
-    write_published_case(case, &json!({"kind":"test"}), 1, &mut output)?;
-    Ok(output)
-}
-
-fn decode(encoded: &[u8], limits: PublishedEvidenceLimits) -> Result<Vec<u8>, Box<dyn Error>> {
-    let mut output = Vec::new();
-    decode_published_evidence(VERSION, Cursor::new(encoded), &mut output, limits)?;
-    Ok(output)
+fn scope() -> Value {
+    json!({"kind":"test"})
 }
 
 #[test]
 fn edge_runs_preserve_canonical_bytes_order_status_and_reasons() -> TestResult {
     let case = fixture()?;
-    let (_, expected) = canonical(&case, &json!({"kind":"test"}), 1)?;
-    let output = encoded(&case)?;
-    let records = std::str::from_utf8(&output)?
-        .lines()
-        .map(serde_json::from_str::<Value>)
-        .collect::<Result<Vec<_>, _>>()?;
+    let (_, expected) = canonical(&case, &scope(), 1)?;
+    let (_, output) = encode_case(&case, &scope(), 1)?;
+    let records = parse_records(&output)?;
     assert_eq!(
-        records
-            .first()
-            .and_then(|record| record.pointer("/value/version")),
+        records.first().and_then(|r| r.pointer("/value/version")),
         Some(&json!(VERSION))
     );
-    let runs = records
+    let runs: Vec<_> = records
         .iter()
-        .filter(|record| record.get("record") == Some(&json!("edge_run")))
-        .collect::<Vec<_>>();
-    assert_eq!(runs.len(), 6);
-    assert_eq!(
-        runs.first().and_then(|record| record.pointer("/value/2")),
-        Some(&json!(0))
-    );
-    assert_eq!(
-        runs.first().and_then(|record| record.pointer("/value/3")),
-        Some(&json!(1))
-    );
-    assert_eq!(
-        runs.get(1).and_then(|record| record.pointer("/value/2")),
-        Some(&json!(-1))
-    );
-    assert_eq!(
-        runs.get(2).and_then(|record| record.pointer("/value/2")),
-        Some(&json!(1))
-    );
-    assert_eq!(
-        runs.get(2).and_then(|record| record.pointer("/value/3")),
-        Some(&json!(1))
-    );
-    assert_eq!(
-        runs.get(3).and_then(|record| record.pointer("/value/2")),
-        Some(&json!(0))
-    );
-    assert_eq!(
-        runs.get(3).and_then(|record| record.pointer("/value/3")),
-        Some(&json!(0))
-    );
-    assert_eq!(
-        runs.get(4).and_then(|record| record.pointer("/value/3")),
-        Some(&json!(-1))
-    );
-    assert_eq!(
-        runs.get(5).and_then(|record| record.pointer("/value/2")),
-        Some(&json!(1))
-    );
-    assert_eq!(
-        runs.get(5).and_then(|record| record.pointer("/value/3")),
-        Some(&json!(-1))
-    );
+        .filter(|r| r.get("record") == Some(&json!("edge_run")))
+        .collect();
+    let steps = [(0, 1), (-1, 0), (1, 1), (0, 0), (0, -1), (1, -1)];
+    assert_eq!(runs.len(), steps.len());
+    for (run, (from_step, to_step)) in runs.iter().zip(steps) {
+        assert_eq!(
+            (run.pointer("/value/2"), run.pointer("/value/3")),
+            (Some(&json!(from_step)), Some(&json!(to_step)))
+        );
+    }
     assert_eq!(
         records
             .iter()
-            .filter(|record| record.get("record") == Some(&json!("edge")))
+            .filter(|r| r.get("record") == Some(&json!("edge")))
             .count(),
         5
     );
-    assert_eq!(
-        decode(&output, PublishedEvidenceLimits::new(1_000_000, 100_000))?,
-        expected
-    );
+    assert_eq!(decode_v(VERSION, &output)?, expected);
+    Ok(())
+}
+
+fn assert_bad_edge_runs(
+    output: &[u8],
+    cases: &[(&str, &str, serde_json::Value, &str)],
+) -> TestResult {
+    for (kind, ptr, val, expected) in cases {
+        let changed = replace(output, kind, ptr, val.clone())?;
+        let err = decode_v(VERSION, &changed)
+            .err()
+            .ok_or("invalid edge run was accepted")?;
+        assert!(
+            err.to_string().contains(expected),
+            "unexpected error: {err}"
+        );
+    }
     Ok(())
 }
 
 #[test]
 fn edge_runs_reject_bad_steps_lengths_endpoints_and_declared_counts() -> TestResult {
-    let output = encoded(&fixture()?)?;
-    let limits = PublishedEvidenceLimits::new(1_000_000, 100_000);
-    for (pointer, replacement, expected) in [
-        ("/value/2", json!(2), "invalid evidence edge run"),
-        ("/value/3", json!(-2), "invalid evidence edge run"),
-        ("/value/4", json!(0), "invalid evidence edge run"),
-        ("/value/4", json!(2), "invalid evidence edge run"),
-        (
-            "/value/4",
-            json!(MAX_EDGES),
-            "edge run exceeds declared edge count",
-        ),
-        ("/value/0", json!(0), "missing edge endpoint"),
-        ("/value/1", json!(u64::MAX), "missing edge endpoint"),
-        ("/value/3", json!(-1), "invalid evidence edge run endpoint"),
-        ("/value/4", json!(25), "invalid evidence edge run endpoint"),
-        (
-            "/value/5",
-            json!(999_999),
-            "missing evidence dictionary reference",
-        ),
-        (
-            "/value/7",
-            json!(999_999),
-            "missing evidence dictionary reference",
-        ),
-    ] {
-        let changed = replace_record_value(&output, "edge_run", pointer, replacement)?;
-        let Err(error) = decode(&changed, limits) else {
-            return Err("invalid edge run was accepted".into());
-        };
-        assert!(
-            error.to_string().contains(expected),
-            "unexpected error: {error}"
-        );
-    }
-    let short_count = replace_record_value(&output, "header", "/value/counts/edges", json!(1))?;
-    let Err(error) = decode(&short_count, limits) else {
-        return Err("an edge run exceeded its declared count".into());
-    };
-    assert!(
-        error
-            .to_string()
-            .contains("edge run exceeds declared edge count")
-    );
-    let excessive = replace_record_value(
+    let (_, output) = encode_case(&fixture()?, &scope(), 1)?;
+    assert_bad_edge_runs(
+        &output,
+        &[
+            (
+                "edge_run",
+                "/value/2",
+                json!(2),
+                "invalid evidence edge run",
+            ),
+            (
+                "edge_run",
+                "/value/3",
+                json!(-2),
+                "invalid evidence edge run",
+            ),
+            (
+                "edge_run",
+                "/value/4",
+                json!(0),
+                "invalid evidence edge run",
+            ),
+            (
+                "edge_run",
+                "/value/4",
+                json!(2),
+                "invalid evidence edge run",
+            ),
+            (
+                "edge_run",
+                "/value/4",
+                json!(MAX_EDGES),
+                "edge run exceeds declared edge count",
+            ),
+            ("edge_run", "/value/0", json!(0), "missing edge endpoint"),
+            (
+                "edge_run",
+                "/value/1",
+                json!(u64::MAX),
+                "missing edge endpoint",
+            ),
+        ],
+    )
+}
+
+#[test]
+fn edge_runs_reject_bad_endpoints_dictionary_refs_and_declared_counts() -> TestResult {
+    let (_, output) = encode_case(&fixture()?, &scope(), 1)?;
+    assert_bad_edge_runs(
+        &output,
+        &[
+            (
+                "edge_run",
+                "/value/3",
+                json!(-1),
+                "invalid evidence edge run endpoint",
+            ),
+            (
+                "edge_run",
+                "/value/4",
+                json!(25),
+                "invalid evidence edge run endpoint",
+            ),
+            (
+                "edge_run",
+                "/value/5",
+                json!(999_999),
+                "missing evidence dictionary reference",
+            ),
+            (
+                "edge_run",
+                "/value/7",
+                json!(999_999),
+                "missing evidence dictionary reference",
+            ),
+            (
+                "header",
+                "/value/counts/edges",
+                json!(1),
+                "edge run exceeds declared edge count",
+            ),
+        ],
+    )?;
+    let excessive = replace(
         &output,
         "header",
         "/value/counts/edges",
         json!(MAX_EDGES + 1),
     )?;
-    assert!(decode(&excessive, limits).is_err());
+    assert!(decode_v(VERSION, &excessive).is_err());
     Ok(())
 }
 
 #[test]
-fn edge_runs_obey_expanded_output_limit() -> TestResult {
-    let mut case = Case::new();
-    let node = case.add_node("candidate", None, Vec::new(), json!({}))?;
+fn edge_runs_obey_expanded_output_limit_and_version_five_compat() -> TestResult {
+    let mut repeated = Case::new();
+    let id = node(&mut repeated, "candidate", json!({}))?;
     for _ in 0..500 {
-        add_edge(&mut case, node, node, EvidenceStatus::Observed, "repeated")?;
+        add_edge(&mut repeated, id, id, Observed, "repeated")?;
     }
-    let output = encoded(&case)?;
-    let (_, expanded) = canonical(&case, &json!({"kind":"test"}), 1)?;
+    let (_, output) = encode_case(&repeated, &scope(), 1)?;
+    let (_, expanded) = canonical(&repeated, &scope(), 1)?;
     assert!(expanded.len() > output.len());
-    let maximum = u64::try_from(output.len())?;
-    assert!(decode(&output, PublishedEvidenceLimits::new(maximum, 100_000)).is_err());
-    Ok(())
-}
+    let limit = PublishedEvidenceLimits::new(u64::try_from(output.len())?, 100_000);
+    assert!(decode_bytes(VERSION, &output, limit).is_err());
 
-#[test]
-fn version_five_rejects_range_records() -> TestResult {
-    let output = encoded(&fixture()?)?;
-    let old = replace_record_value(&output, "header", "/value/version", json!(5))?;
-    let Err(error) = decode_published_evidence(
-        5,
-        Cursor::new(old),
-        Vec::new(),
-        PublishedEvidenceLimits::new(1_000_000, 100_000),
-    ) else {
-        return Err("version five accepted a version-six edge run".into());
-    };
-    assert!(error.to_string().contains("edge run requires version six"));
-    Ok(())
-}
+    let (_, run_output) = encode_case(&fixture()?, &scope(), 1)?;
+    let old_runs = replace(&run_output, "header", "/value/version", json!(5))?;
+    let err = decode_v(5, &old_runs)
+        .err()
+        .ok_or("v5 accepted a v6 edge run")?;
+    assert!(err.to_string().contains("edge run requires version six"));
 
-#[test]
-fn version_five_indexed_blob_records_remain_readable() -> TestResult {
-    let mut case = Case::new();
+    let mut legacy = Case::new();
     let bytes = b"shared legacy bytes";
-    case.add_bytes_node(
+    bytes_node(
+        &mut legacy,
         "candidate",
         bytes,
-        Vec::new(),
         json!({"sha256":l2_workbench::sha256(bytes)}),
     )?;
-    let scope = json!({"kind":"test"});
-    let (_, expected) = canonical(&case, &scope, 1)?;
-    let output = encoded(&case)?;
-    let old = replace_record_value(&output, "header", "/value/version", json!(5))?;
-    let mut decoded = Vec::new();
-    decode_published_evidence(
-        5,
-        Cursor::new(old),
-        &mut decoded,
-        PublishedEvidenceLimits::new(1_000_000, 100_000),
-    )?;
-    assert_eq!(decoded, expected);
+    let (_, expected) = canonical(&legacy, &scope(), 1)?;
+    let (_, encoded_legacy) = encode_case(&legacy, &scope(), 1)?;
+    let v5 = replace(&encoded_legacy, "header", "/value/version", json!(5))?;
+    assert_eq!(decode_v(5, &v5)?, expected);
     Ok(())
 }

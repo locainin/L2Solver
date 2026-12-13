@@ -39,6 +39,7 @@ mod producer_admission_tests;
 #[path = "../../../tests/workbench/recovery_relational/scheduler.rs"]
 mod scheduler_tests;
 
+use super::case_input::try_clone_string;
 use super::record_discovery::{RecordCohortKey, RecordCohortOrigin, RecordFrameInput};
 use super::{
     Executor, RecoveryCandidateId, RecoveryExecutionError, RecoveryOmission, RecoveryStage,
@@ -893,13 +894,6 @@ fn append_framed_session(
         .map_err(|source| operational("relational cohort sample allocation failed", source))?;
     cohort.samples.extend(new_samples);
     Ok(())
-}
-
-fn try_clone_string(value: &str) -> Result<String, std::collections::TryReserveError> {
-    let mut copy = String::new();
-    copy.try_reserve_exact(value.len())?;
-    copy.push_str(value);
-    Ok(copy)
 }
 
 fn try_clone_stored_sample(

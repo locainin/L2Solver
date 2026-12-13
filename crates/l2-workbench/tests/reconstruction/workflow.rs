@@ -1,54 +1,18 @@
 use super::support;
+use crate::{TestResult, with_ack};
 use l2_workbench::{
     derivation::Constraint,
     hypothesis::{
         CandidateStatus, Family, SearchPlan,
         workflow::{
-            FrameSearchOutcome, HeldoutCheckStatus, RecipeAssessmentStatus, WorkflowError,
-            WorkflowLimits, WorkflowPlan, run_reconstructed,
+            FrameSearchOutcome as Outcome, HeldoutCheckStatus as Check,
+            RecipeAssessmentStatus as Status, WorkflowError, WorkflowLimits, WorkflowPlan,
+            run_reconstructed,
         },
     },
     protocol::{FramingKind, HoldoutBasis},
-    reconstruction::{HandshakeStatus, Reconstructor},
+    reconstruction::{HandshakeStatus, InputSelection, ReconstructionReport, Reconstructor},
 };
-use std::error::Error;
-
-fn with_ack(
-    frame: &l2_capture::CapturedFrame,
-    acknowledgement: u32,
-) -> Result<l2_capture::CapturedFrame, Box<dyn Error>> {
-    let mut bytes = frame.bytes().to_vec();
-    bytes
-        .get_mut(42..46)
-        .ok_or("missing acknowledgement field")?
-        .copy_from_slice(&acknowledgement.to_be_bytes());
-    Ok(l2_capture::CapturedFrame::new(
-        bytes,
-        frame.metadata().clone(),
-    )?)
-}
-
-#[test]
-fn unsupported_frame_marks_partial() -> Result<(), Box<dyn Error>> {
-    let frame = support::tcp(false, 100, 0x02, b"")?;
-    let unsupported = l2_capture::CapturedFrame::new(
-        frame.bytes().to_vec(),
-        frame
-            .metadata()
-            .clone()
-            .with_link_type(l2_capture::LinkType::Unknown(147)),
-    )?;
-    let mut reconstructor = Reconstructor::new();
-    reconstructor.observe_selected(7, &unsupported)?;
-    let report = run_reconstructed(&source_id(), &reconstructor.finish()?, &plan())?;
-    assert!(report.partial);
-    let json = serde_json::to_value(report)?;
-    assert_eq!(
-        json.pointer("/reconstruction/unsupported_frames"),
-        Some(&serde_json::json!(1))
-    );
-    Ok(())
-}
 
 fn plan() -> WorkflowPlan {
     WorkflowPlan {
@@ -69,337 +33,286 @@ fn source_id() -> String {
     format!("sha256:{}", l2_workbench::sha256(b"whole source"))
 }
 
-#[test]
-fn mismatched_bound_source_rejected() -> Result<(), Box<dyn Error>> {
-    let mut reconstructor = Reconstructor::new();
-    reconstructor.observe(1, &support::tcp(false, 100, 0x02, b"")?)?;
-    reconstructor.observe(2, &support::tcp(false, 101, 0x18, b"6869")?)?;
-    let source = source_id();
-    let reconstruction = reconstructor.finish_for_source(&source, 2)?;
+fn two_packet_engine() -> TestResult<Reconstructor> {
+    let mut rec = Reconstructor::new();
+    rec.observe(1, &support::tcp(false, 100, 0x02, b"")?)?;
+    rec.observe(2, &support::tcp(false, 101, 0x18, b"6869")?)?;
+    Ok(rec)
+}
 
-    let report = run_reconstructed(&source, &reconstruction, &plan())?;
-    assert!(!report.partial);
-    assert_eq!(report.source_id, source);
-    assert_eq!(report.frames.len(), 1);
-    assert!(
-        report
-            .frames
-            .iter()
-            .all(|frame| frame.context.source == source)
+fn selected_sessions(
+    count: u32,
+    base_src: u16,
+    base_dst: u16,
+    payload: impl Fn(u32) -> &'static [u8],
+) -> TestResult<ReconstructionReport> {
+    let mut rec = Reconstructor::new();
+    for s in 0..count {
+        let first = s * 4 + 1;
+        let offset = u16::try_from(s)?;
+        let ports = (base_src + offset, base_dst + offset);
+        rec.observe_selected(first, &support::tcp_ports(false, ports, 100, 0x02, b"")?)?;
+        rec.observe_selected(
+            first + 1,
+            &support::tcp_ports(false, ports, 101, 0x18, payload(s))?,
+        )?;
+    }
+    Ok(rec.finish()?)
+}
+
+#[test]
+fn unsupported_frame_marks_partial() -> TestResult {
+    let frame = support::tcp(false, 100, 0x02, b"")?;
+    let unsupported = l2_capture::CapturedFrame::new(
+        frame.bytes().to_vec(),
+        frame
+            .metadata()
+            .clone()
+            .with_link_type(l2_capture::LinkType::Unknown(147)),
+    )?;
+    let mut rec = Reconstructor::new();
+    rec.observe_selected(7, &unsupported)?;
+    let report = run_reconstructed(&source_id(), &rec.finish()?, &plan())?;
+    assert!(report.partial);
+    assert_eq!(
+        serde_json::to_value(report)?.pointer("/reconstruction/unsupported_frames"),
+        Some(&serde_json::json!(1))
     );
-
-    let other_source = "sha256:1111111111111111111111111111111111111111111111111111111111111111";
-    let result = run_reconstructed(other_source, &reconstruction, &plan());
-    assert!(matches!(result, Err(WorkflowError::InvalidPlan(_))));
     Ok(())
 }
 
 #[test]
-fn bound_source_gap_is_partial() -> Result<(), Box<dyn Error>> {
-    let mut reconstructor = Reconstructor::new();
-    reconstructor.observe(1, &support::tcp(false, 100, 0x02, b"")?)?;
-    reconstructor.observe(2, &support::tcp(false, 101, 0x18, b"6869")?)?;
+fn mismatched_bound_source_rejected() -> TestResult {
     let source = source_id();
-    let reconstruction = reconstructor.finish_for_source(&source, 3)?;
-
+    let reconstruction = two_packet_engine()?.finish_for_source(&source, 2)?;
     let report = run_reconstructed(&source, &reconstruction, &plan())?;
-    assert!(report.partial);
-    assert_eq!(report.reconstruction.first_record, 1);
-    assert_eq!(report.reconstruction.source_records, Some(3));
+    assert!(!report.partial && report.source_id == source && report.frames.len() == 1);
+    assert!(report.frames.iter().all(|f| f.context.source == source));
+    let other = "sha256:1111111111111111111111111111111111111111111111111111111111111111";
+    assert!(matches!(
+        run_reconstructed(other, &reconstruction, &plan()),
+        Err(WorkflowError::InvalidPlan(_))
+    ));
     Ok(())
 }
 
 #[test]
-fn unbound_source_is_partial() -> Result<(), Box<dyn Error>> {
-    let mut reconstructor = Reconstructor::new();
-    reconstructor.observe(1, &support::tcp(false, 100, 0x02, b"")?)?;
-    reconstructor.observe(2, &support::tcp(false, 101, 0x18, b"6869")?)?;
-
-    let report = run_reconstructed(&source_id(), &reconstructor.finish()?, &plan())?;
+fn bound_source_gap_is_partial() -> TestResult {
+    let source = source_id();
+    let report = run_reconstructed(
+        &source,
+        &two_packet_engine()?.finish_for_source(&source, 3)?,
+        &plan(),
+    )?;
     assert!(report.partial);
-    assert_eq!(report.reconstruction.source_records, None);
+    assert_eq!(
+        (
+            report.reconstruction.first_record,
+            report.reconstruction.source_records
+        ),
+        (1, Some(3))
+    );
     Ok(())
 }
 
 #[test]
-fn selected_ambiguous_handshake_is_partial() -> Result<(), Box<dyn Error>> {
-    let mut reconstructor = Reconstructor::new();
-    reconstructor.observe_selected(
-        1,
-        &support::tcp_ports(false, (40_000, 9_000), 100, 0x02, b"")?,
-    )?;
-    reconstructor.observe_selected(
-        2,
-        &support::tcp_ports(false, (40_000, 9_000), 101, 0x18, b"6869")?,
-    )?;
-    reconstructor.observe_selected(
-        3,
-        &support::tcp_ports(false, (40_001, 9_001), 500, 0x02, b"")?,
-    )?;
-    reconstructor.observe_selected(
-        4,
-        &support::tcp_ports(false, (40_001, 9_001), 500, 0x02, b"6869")?,
-    )?;
-    reconstructor.observe_selected(
-        5,
-        &with_ack(
-            &support::tcp_ports(true, (40_001, 9_001), 900, 0x12, b"")?,
-            501,
-        )?,
-    )?;
-    reconstructor.observe_selected(
-        6,
-        &with_ack(
-            &support::tcp_ports(true, (40_001, 9_001), 900, 0x12, b"")?,
-            505,
-        )?,
-    )?;
-    let reconstruction = reconstructor.finish()?;
+fn unbound_source_is_partial() -> TestResult {
+    let report = run_reconstructed(&source_id(), &two_packet_engine()?.finish()?, &plan())?;
+    assert!(report.partial && report.reconstruction.source_records.is_none());
+    Ok(())
+}
+
+#[test]
+fn selected_ambiguous_handshake_is_partial() -> TestResult {
+    let mut rec = Reconstructor::new();
+    let p1 = (40_000, 9_000);
+    let p2 = (40_001, 9_001);
+    let frames = [
+        support::tcp_ports(false, p1, 100, 0x02, b"")?,
+        support::tcp_ports(false, p1, 101, 0x18, b"6869")?,
+        support::tcp_ports(false, p2, 500, 0x02, b"")?,
+        support::tcp_ports(false, p2, 500, 0x02, b"6869")?,
+        with_ack(&support::tcp_ports(true, p2, 900, 0x12, b"")?, 501)?,
+        with_ack(&support::tcp_ports(true, p2, 900, 0x12, b"")?, 505)?,
+    ];
+    for (idx, frame) in frames.iter().enumerate() {
+        rec.observe_selected(u32::try_from(idx + 1)?, frame)?;
+    }
+    let reconstruction = rec.finish()?;
     assert_eq!(reconstruction.sessions.len(), 2);
     let session = reconstruction.sessions.get(1).ok_or("missing session")?;
-    assert_eq!(session.handshake.status, HandshakeStatus::Ambiguous);
-    assert!(!session.generation_ambiguous);
-
+    assert_eq!(
+        (session.handshake.status, session.generation_ambiguous),
+        (HandshakeStatus::Ambiguous, false)
+    );
     let report = run_reconstructed(&source_id(), &reconstruction, &plan())?;
-    assert!(report.partial);
-    assert!(report.holdout_basis.is_none());
+    assert!(report.partial && report.holdout_basis.is_none());
     Ok(())
 }
 
 #[test]
-fn workflow_reconstructs_held_out_session() -> Result<(), Box<dyn Error>> {
-    let mut reconstructor = Reconstructor::new();
-    reconstructor.observe_selected(
-        2,
-        &support::tcp_ports(false, (40000, 9000), 100, 0x02, b"")?,
-    )?;
-    reconstructor.observe_selected(
-        4,
-        &support::tcp_ports(false, (40000, 9000), 103, 0x18, b"69")?,
-    )?;
-    reconstructor.observe_selected(
-        8,
-        &support::tcp_ports(false, (40000, 9000), 101, 0x18, b"68")?,
-    )?;
-    reconstructor.observe_selected(
-        10,
-        &support::tcp_ports(false, (40001, 9001), 500, 0x02, b"")?,
-    )?;
-    reconstructor.observe_selected(
-        11,
-        &support::tcp_ports(false, (40001, 9001), 503, 0x18, b"6f")?,
-    )?;
-    reconstructor.observe_selected(
-        15,
-        &support::tcp_ports(false, (40001, 9001), 501, 0x18, b"68")?,
-    )?;
-    let reconstruction = reconstructor.finish()?;
-
+fn workflow_reconstructs_held_out_session() -> TestResult {
+    let mut rec = Reconstructor::new();
+    for (num, ports, seq, flags, body) in [
+        (2, (40000, 9000), 100, 0x02, b"".as_slice()),
+        (4, (40000, 9000), 103, 0x18, b"69"),
+        (8, (40000, 9000), 101, 0x18, b"68"),
+        (10, (40001, 9001), 500, 0x02, b""),
+        (11, (40001, 9001), 503, 0x18, b"6f"),
+        (15, (40001, 9001), 501, 0x18, b"68"),
+    ] {
+        rec.observe_selected(num, &support::tcp_ports(false, ports, seq, flags, body)?)?;
+    }
     let workflow_plan = plan();
-    let report = run_reconstructed(&source_id(), &reconstruction, &workflow_plan)?;
-
+    let report = run_reconstructed(&source_id(), &rec.finish()?, &workflow_plan)?;
     assert!(!report.partial);
     assert_eq!(
-        report.reconstruction.input_selection,
-        Some(l2_workbench::reconstruction::InputSelection::SelectedRecords)
+        (
+            report.reconstruction.input_selection,
+            report.reconstruction.source_records
+        ),
+        (Some(InputSelection::SelectedRecords), None)
     );
-    assert_eq!(report.reconstruction.source_records, None);
-    assert_eq!(report.source_id, source_id());
-    assert_eq!(report.framing_candidates, workflow_plan.framing_candidates);
+    assert_eq!(
+        (report.source_id.as_str(), &report.framing_candidates),
+        (source_id().as_str(), &workflow_plan.framing_candidates)
+    );
     assert_eq!(
         report.effective_plan_sha256,
         l2_workbench::sha256(&serde_json::to_vec(&workflow_plan)?)
     );
-    assert_eq!(report.frames.len(), 2);
-    assert!(report.frames.iter().all(|frame| frame.role.is_none()));
-    assert!(report.frames.iter().all(|frame| frame.origins.len() == 2));
+    assert_eq!(
+        (report.frames.len(), report.holdout_basis),
+        (2, Some(HoldoutBasis::CompleteSessions))
+    );
     assert!(
         report
             .frames
             .iter()
-            .all(|frame| frame.context.source == source_id())
+            .all(|f| f.role.is_none() && f.origins.len() == 2 && f.context.source == source_id())
     );
-    assert_eq!(report.holdout_basis, Some(HoldoutBasis::CompleteSessions));
-    assert!(report.searches.iter().any(|search| {
-        matches!(&search.outcome, FrameSearchOutcome::Completed { report }
-        if report.candidates.iter().any(|candidate| {
-            candidate.status == CandidateStatus::ConstraintsSatisfied
-        }))
-    }));
-    assert!(report.recipes.iter().any(|recipe| {
-        recipe.status == RecipeAssessmentStatus::ConstraintsSatisfiedOnHeldoutObservations
-            && recipe.heldout_checks.len() == 1
-            && recipe
-                .heldout_checks
+    assert!(report.searches.iter().any(|s| matches!(&s.outcome, Outcome::Completed { report } if report.candidates.iter().any(|c| c.status == CandidateStatus::ConstraintsSatisfied))));
+    assert!(report.recipes.iter().any(|r| {
+        r.status == Status::ConstraintsSatisfiedOnHeldoutObservations
+            && r.heldout_checks.len() == 1
+            && r.heldout_checks
                 .first()
-                .is_some_and(|check| check.constraints_satisfied)
+                .is_some_and(|c| c.constraints_satisfied)
     }));
     assert!(
         report
             .assumptions
             .iter()
-            .any(|assumption| { assumption.contains("not independent corroboration") })
+            .any(|a| a.contains("not independent corroboration"))
     );
     Ok(())
 }
 
 #[test]
-fn observed_constraint_over_omitted_heldout() -> Result<(), Box<dyn Error>> {
-    let mut reconstructor = Reconstructor::new();
-    for session in 0..4_u32 {
-        let first_packet = session * 4 + 1;
-        let session_port = u16::try_from(session)?;
-        let ports = (41_000 + session_port, 10_000 + session_port);
-        let application_bytes = if session == 2 { b"746f" } else { b"6869" };
-        reconstructor.observe_selected(
-            first_packet,
-            &support::tcp_ports(false, ports, 100, 0x02, b"")?,
+fn observed_constraint_over_omitted_heldout() -> TestResult {
+    let reconstruction =
+        selected_sessions(
+            4,
+            41_000,
+            10_000,
+            |s| if s == 2 { b"746f" } else { b"6869" },
         )?;
-        reconstructor.observe_selected(
-            first_packet + 1,
-            &support::tcp_ports(false, ports, 101, 0x18, application_bytes)?,
-        )?;
-    }
-    let reconstruction = reconstructor.finish()?;
     let mut workflow_plan = plan();
     workflow_plan.limits.search.max_work_bytes = 18;
-
     let report = run_reconstructed(&source_id(), &reconstruction, &workflow_plan)?;
-
-    assert!(report.recipes.iter().any(|recipe| {
-        recipe.status == RecipeAssessmentStatus::ContradictedByHeldoutObservation
-            && recipe
-                .heldout_checks
+    assert!(report.recipes.iter().any(|r| {
+        r.status == Status::ContradictedByHeldoutObservation
+            && r.heldout_checks
                 .iter()
-                .any(|check| check.status == HeldoutCheckStatus::ConstraintFailed)
-            && recipe
-                .heldout_checks
+                .any(|c| c.status == Check::ConstraintFailed)
+            && r.heldout_checks
                 .iter()
-                .any(|check| check.status == HeldoutCheckStatus::WorkBudgetExceeded)
+                .any(|c| c.status == Check::WorkBudgetExceeded)
     }));
     Ok(())
 }
 
 #[test]
-fn ambiguous_generations_have_no_holdout() -> Result<(), Box<dyn Error>> {
-    let mut reconstructor = Reconstructor::new();
-    reconstructor.observe_selected(1, &support::tcp(false, 100, 0x02, b"")?)?;
-    reconstructor.observe_selected(3, &support::tcp(false, 101, 0x18, b"6869")?)?;
-    reconstructor.observe_selected(8, &support::tcp(false, 900, 0x02, b"")?)?;
-    reconstructor.observe_selected(12, &support::tcp(false, 901, 0x18, b"686f")?)?;
-    let reconstruction = reconstructor.finish()?;
-
-    let report = run_reconstructed(&source_id(), &reconstruction, &plan())?;
-
-    assert_eq!(report.frames.len(), 2);
-    assert!(report.frames.iter().all(|frame| frame.generation_ambiguous));
-    assert_eq!(report.holdout_basis, None);
+fn ambiguous_generations_have_no_holdout() -> TestResult {
+    let mut rec = Reconstructor::new();
+    for (num, seq, flags, body) in [
+        (1, 100, 0x02, b"".as_slice()),
+        (3, 101, 0x18, b"6869"),
+        (8, 900, 0x02, b""),
+        (12, 901, 0x18, b"686f"),
+    ] {
+        rec.observe_selected(num, &support::tcp(false, seq, flags, body)?)?;
+    }
+    let report = run_reconstructed(&source_id(), &rec.finish()?, &plan())?;
+    assert_eq!((report.frames.len(), report.holdout_basis), (2, None));
+    assert!(report.frames.iter().all(|f| f.generation_ambiguous));
     assert!(
         report
             .recipes
             .iter()
-            .all(|recipe| { recipe.status == RecipeAssessmentStatus::NoEligibleHeldoutSessions })
+            .all(|r| r.status == Status::NoEligibleHeldoutSessions)
     );
     Ok(())
 }
 
 #[test]
-fn workflow_shares_work_budget_across() -> Result<(), Box<dyn Error>> {
-    let mut reconstructor = Reconstructor::new();
-    for session in 0..4_u32 {
-        let first_packet = session * 4 + 1;
-        let session_port = u16::try_from(session)?;
-        let ports = (40_000 + session_port, 9_000 + session_port);
-        reconstructor.observe_selected(
-            first_packet,
-            &support::tcp_ports(false, ports, 100, 0x02, b"")?,
-        )?;
-        reconstructor.observe_selected(
-            first_packet + 1,
-            &support::tcp_ports(false, ports, 101, 0x18, b"6869")?,
-        )?;
-    }
-    let reconstruction = reconstructor.finish()?;
+fn workflow_shares_work_budget_across() -> TestResult {
+    let reconstruction = selected_sessions(4, 40_000, 9_000, |_| b"6869")?;
     let mut workflow_plan = plan();
     workflow_plan.limits.search.max_work_bytes = 6;
-
     let report = run_reconstructed(&source_id(), &reconstruction, &workflow_plan)?;
-
-    assert_eq!(report.work_bytes, 6);
-    assert!(report.searches.iter().any(|search| {
-        matches!(
-            search.outcome,
-            FrameSearchOutcome::WorkBudgetExceeded { remaining: 0, .. }
-        )
-    }));
-    assert!(report.recipes.iter().any(|recipe| {
-        recipe.status == RecipeAssessmentStatus::UnresolvedOnBudget
-            && recipe
-                .heldout_checks
+    assert_eq!((report.work_bytes, report.partial), (6, true));
+    assert!(
+        report
+            .searches
+            .iter()
+            .any(|s| matches!(s.outcome, Outcome::WorkBudgetExceeded { remaining: 0, .. }))
+    );
+    assert!(report.recipes.iter().any(|r| {
+        r.status == Status::UnresolvedOnBudget
+            && r.heldout_checks
                 .iter()
-                .any(|check| check.status == HeldoutCheckStatus::WorkBudgetExceeded)
+                .any(|c| c.status == Check::WorkBudgetExceeded)
     }));
-    assert!(report.partial);
     Ok(())
 }
 
 #[test]
-fn workflow_result_candidate_heldout_growth() -> Result<(), Box<dyn Error>> {
-    let mut reconstructor = Reconstructor::new();
-    for session in 0..8_u32 {
-        let first_packet = session * 4 + 1;
-        let session_port = u16::try_from(session)?;
-        let ports = (42_000 + session_port, 11_000 + session_port);
-        reconstructor.observe_selected(
-            first_packet,
-            &support::tcp_ports(false, ports, 100, 0x02, b"")?,
-        )?;
-        reconstructor.observe_selected(
-            first_packet + 1,
-            &support::tcp_ports(false, ports, 101, 0x18, b"6869")?,
-        )?;
-    }
-    let reconstruction = reconstructor.finish()?;
+fn workflow_result_candidate_heldout_growth() -> TestResult {
+    let reconstruction = selected_sessions(8, 42_000, 11_000, |_| b"6869")?;
     let mut workflow_plan = plan();
     workflow_plan.search_plan.families.push(Family::Reverse);
     workflow_plan.limits.max_result_rows = 16;
-
     let report = run_reconstructed(&source_id(), &reconstruction, &workflow_plan)?;
-
-    assert_eq!(report.retained_result_rows, 16);
-    assert_eq!(report.omitted_searches, 0);
-    assert_eq!(report.omitted_recipe_assessments, 0);
-    assert_eq!(report.omitted_heldout_checks, 1);
-    assert!(report.searches.iter().all(|search| {
-        matches!(&search.outcome, FrameSearchOutcome::Completed { report }
-            if report.candidates.len() == 3)
-    }));
+    assert_eq!(
+        (
+            report.retained_result_rows,
+            report.omitted_searches,
+            report.omitted_recipe_assessments,
+            report.omitted_heldout_checks
+        ),
+        (16, 0, 0, 1)
+    );
+    assert!(report.searches.iter().all(
+        |s| matches!(&s.outcome, Outcome::Completed { report } if report.candidates.len() == 3)
+    ));
     let recipe = report.recipes.first().ok_or("missing recipe assessment")?;
-    assert_eq!(report.recipes.len(), 1);
-    assert_eq!(recipe.heldout_checks.len(), 3);
-    assert_eq!(recipe.omitted_heldout_checks, 1);
-    assert_eq!(recipe.status, RecipeAssessmentStatus::UnresolvedOnBudget);
-    assert!(report.partial);
+    assert_eq!(
+        (
+            report.recipes.len(),
+            recipe.heldout_checks.len(),
+            recipe.omitted_heldout_checks,
+            recipe.status,
+            report.partial
+        ),
+        (1, 3, 1, Status::UnresolvedOnBudget, true)
+    );
     Ok(())
 }
 
 #[test]
-fn workflow_result_plaintext_test_receipts() -> Result<(), Box<dyn Error>> {
-    let mut reconstructor = Reconstructor::new();
-    for session in 0..4_u32 {
-        let first_packet = session * 4 + 1;
-        let session_port = u16::try_from(session)?;
-        let ports = (44_000 + session_port, 13_000 + session_port);
-        reconstructor.observe_selected(
-            first_packet,
-            &support::tcp_ports(false, ports, 100, 0x02, b"")?,
-        )?;
-        reconstructor.observe_selected(
-            first_packet + 1,
-            &support::tcp_ports(false, ports, 101, 0x18, b"6869")?,
-        )?;
-    }
-    let reconstruction = reconstructor.finish()?;
+fn workflow_result_plaintext_test_receipts() -> TestResult {
+    let reconstruction = selected_sessions(4, 44_000, 13_000, |_| b"6869")?;
     let mut workflow_plan = plan();
     workflow_plan.search_plan.families = vec![Family::KnownPlaintextXor {
         offset: 0,
@@ -407,89 +320,71 @@ fn workflow_result_plaintext_test_receipts() -> Result<(), Box<dyn Error>> {
         key_lengths: vec![1],
     }];
     workflow_plan.limits.max_result_rows = 3;
-
     let report = run_reconstructed(&source_id(), &reconstruction, &workflow_plan)?;
 
-    let search_rows = report
+    let search_rows: usize = report
         .searches
         .iter()
-        .filter_map(|search| match &search.outcome {
-            FrameSearchOutcome::Completed { report } => {
-                Some(report.candidates.len() + report.key_tests.len())
-            }
-            FrameSearchOutcome::InputTooLarge { .. }
-            | FrameSearchOutcome::WorkBudgetExceeded { .. }
-            | FrameSearchOutcome::ResultBudgetExceeded { .. } => None,
+        .filter_map(|s| match &s.outcome {
+            Outcome::Completed { report } => Some(report.candidates.len() + report.key_tests.len()),
+            Outcome::InputTooLarge { .. }
+            | Outcome::WorkBudgetExceeded { .. }
+            | Outcome::ResultBudgetExceeded { .. } => None,
         })
-        .sum::<usize>();
-    let assessment_rows = report.recipes.len()
+        .sum();
+    let assessment_rows: usize = report.recipes.len()
         + report
             .recipes
             .iter()
-            .map(|recipe| recipe.heldout_checks.len())
+            .map(|r| r.heldout_checks.len())
             .sum::<usize>();
-
-    assert_eq!(report.retained_result_rows, 2);
-    assert_eq!(report.retained_result_rows, search_rows + assessment_rows);
-    assert!(report.searches.iter().any(|search| {
-        matches!(
-            search.outcome,
-            FrameSearchOutcome::ResultBudgetExceeded { .. }
-        )
-    }));
-    assert!(report.searches.iter().any(|search| {
-        matches!(&search.outcome, FrameSearchOutcome::Completed { report }
-            if !report.key_tests.is_empty())
-    }));
-    assert!(report.partial);
+    assert_eq!(
+        (
+            report.retained_result_rows,
+            search_rows + assessment_rows,
+            report.partial
+        ),
+        (2, 2, true)
+    );
+    assert!(
+        report
+            .searches
+            .iter()
+            .any(|s| matches!(s.outcome, Outcome::ResultBudgetExceeded { .. }))
+    );
+    assert!(report.searches.iter().any(
+        |s| matches!(&s.outcome, Outcome::Completed { report } if !report.key_tests.is_empty())
+    ));
     Ok(())
 }
 
 #[test]
-fn heldout_budget_stays_unresolved() -> Result<(), Box<dyn Error>> {
-    let mut reconstructor = Reconstructor::new();
-    reconstructor.observe_selected(
-        1,
-        &support::tcp_ports(false, (43_000, 12_000), 100, 0x02, b"")?,
-    )?;
-    reconstructor.observe_selected(
-        2,
-        &support::tcp_ports(false, (43_000, 12_000), 101, 0x18, b"YWI=")?,
-    )?;
-    reconstructor.observe_selected(
-        5,
-        &support::tcp_ports(false, (43_001, 12_001), 100, 0x02, b"")?,
-    )?;
-    reconstructor.observe_selected(
-        6,
-        &support::tcp_ports(false, (43_001, 12_001), 101, 0x18, b"YWJj")?,
-    )?;
-    let reconstruction = reconstructor.finish()?;
-    let mut workflow_plan = WorkflowPlan {
-        framing_candidates: vec![FramingKind::FixedSize { bytes: 4 }],
-        search_plan: SearchPlan {
-            families: vec![Family::Base64],
-            constraints: vec![Constraint::Prefix {
-                bytes: b"a".to_vec(),
-            }],
-            max_depth: 1,
-            max_candidates: 16,
-        },
-        limits: WorkflowLimits::default(),
-    };
+fn heldout_budget_stays_unresolved() -> TestResult {
+    let reconstruction =
+        selected_sessions(
+            2,
+            43_000,
+            12_000,
+            |s| if s == 0 { b"YWI=" } else { b"YWJj" },
+        )?;
+    let mut workflow_plan = plan();
+    workflow_plan.search_plan.families = vec![Family::Base64];
+    workflow_plan.search_plan.constraints = vec![Constraint::Prefix {
+        bytes: b"a".to_vec(),
+    }];
     workflow_plan.limits.search.max_output_bytes = 2;
-
     let report = run_reconstructed(&source_id(), &reconstruction, &workflow_plan)?;
-
-    assert!(report.recipes.iter().any(|recipe| {
-        recipe.status == RecipeAssessmentStatus::UnresolvedOnBudget
-            && recipe
-                .heldout_checks
+    assert!(report.recipes.iter().any(|r| {
+        r.status == Status::UnresolvedOnBudget
+            && r.heldout_checks
                 .iter()
-                .any(|check| check.status == HeldoutCheckStatus::ResourceBudgetExceeded)
+                .any(|c| c.status == Check::ResourceBudgetExceeded)
     }));
-    assert!(report.recipes.iter().all(|recipe| {
-        recipe.status != RecipeAssessmentStatus::ContradictedByHeldoutObservation
-    }));
+    assert!(
+        report
+            .recipes
+            .iter()
+            .all(|r| r.status != Status::ContradictedByHeldoutObservation)
+    );
     Ok(())
 }

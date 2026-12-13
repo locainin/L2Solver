@@ -274,19 +274,12 @@ impl Lease {
         self.cache.inner.check_locations()?;
         self.directory.check_location()?;
         metadata.validate_scope(self.cache.memory_scope.as_ref())?;
-        let transient_memory = memory::reserve_metadata(
+        let (metadata_json, transient_memory) = memory::encode_metadata(
             self.cache.memory_budget(),
             &metadata.value,
             MAX_METADATA_BYTES,
             &mut metadata.memory,
         )?;
-        let metadata_json = serde_json::to_string(&metadata.value)?;
-        if metadata_json.len() > MAX_METADATA_BYTES {
-            return Err(CacheError::MetadataTooLarge {
-                limit_bytes: MAX_METADATA_BYTES,
-                actual_bytes: metadata_json.len(),
-            });
-        }
         // Manifest and quota scratch belong to the same worker as the metadata it commits
         let budget = metadata.memory.as_ref().map(MemoryLease::budget);
         let (prepared, bytes, _quota_lock) = prepare_commit(
@@ -392,15 +385,8 @@ fn prepare_commit(
 
 fn prepare_manifest(directory: &Path, budget: Option<&MemoryBudget>) -> Result<PreparedManifest> {
     let scanned = Manifest::scan(directory, budget)?;
-    let json_memory = if budget.is_some() {
-        memory::reserve(
-            budget,
-            memory::serialized_charge(memory::json_size(&scanned.0)?)?,
-        )?
-    } else {
-        None
-    };
-    let json = serde_json::to_string(&scanned.0)?;
+    let (json, json_memory) =
+        memory::encode_json(&scanned.0, budget, None, memory::serialized_charge)?;
     Ok(PreparedManifest {
         manifest: scanned.0,
         json,

@@ -22,26 +22,36 @@ const IPV4_JSON: [&[u8]; 3] = [
     br#"[{"ifindex":2,"ifname":"l2r2","addr_info":[{"family":"inet","local":"192.0.2.3","prefixlen":24}]}]"#,
 ];
 
-fn changed(input: &[u8], path: &str, replacement: Value) -> Result<Vec<u8>, Box<dyn Error>> {
+fn mutate_json(
+    input: &[u8],
+    f: impl FnOnce(&mut Value) -> Result<(), Box<dyn Error>>,
+) -> Result<Vec<u8>, Box<dyn Error>> {
     let mut value: Value = serde_json::from_slice(input)?;
-    *value.pointer_mut(path).ok_or("fixture field missing")? = replacement;
+    f(&mut value)?;
     Ok(serde_json::to_vec(&value)?)
 }
 
+fn changed(input: &[u8], path: &str, replacement: Value) -> Result<Vec<u8>, Box<dyn Error>> {
+    mutate_json(input, |v| {
+        *v.pointer_mut(path).ok_or("fixture field missing")? = replacement;
+        Ok(())
+    })
+}
+
 fn removed(input: &[u8], path: &str, field: &str) -> Result<Vec<u8>, Box<dyn Error>> {
-    let mut value: Value = serde_json::from_slice(input)?;
-    value
-        .pointer_mut(path)
-        .and_then(Value::as_object_mut)
-        .ok_or("fixture object missing")?
-        .remove(field)
-        .ok_or("fixture field missing")?;
-    Ok(serde_json::to_vec(&value)?)
+    mutate_json(input, |v| {
+        v.pointer_mut(path)
+            .and_then(Value::as_object_mut)
+            .ok_or("fixture object missing")?
+            .remove(field)
+            .ok_or("fixture field missing")?;
+        Ok(())
+    })
 }
 
 fn reject<T>(result: io::Result<T>) {
     assert_eq!(
-        result.err().map(|error| error.kind()),
+        result.err().map(|e| e.kind()),
         Some(io::ErrorKind::InvalidData)
     );
 }
@@ -55,18 +65,16 @@ fn bridge_inventory() -> Result<(), Box<dyn Error>> {
             ports: [
                 Endpoint { index: 10, peer: 2 },
                 Endpoint { index: 11, peer: 2 },
-                Endpoint { index: 12, peer: 2 },
-            ],
+                Endpoint { index: 12, peer: 2 }
+            ]
         }
     );
-
     // Kernel listing order must not change role-to-port mapping
-    let mut value: Value = serde_json::from_slice(BRIDGE_JSON)?;
-    value
-        .as_array_mut()
-        .ok_or("fixture array missing")?
-        .reverse();
-    assert_eq!(bridge(&serde_json::to_vec(&value)?)?, bridge(BRIDGE_JSON)?);
+    let reversed = mutate_json(BRIDGE_JSON, |v| {
+        v.as_array_mut().ok_or("fixture array missing")?.reverse();
+        Ok(())
+    })?;
+    assert_eq!(bridge(&reversed)?, bridge(BRIDGE_JSON)?);
     Ok(())
 }
 
@@ -106,14 +114,14 @@ fn ipv4_inventories() -> Result<(), Box<dyn Error>> {
 
 #[test]
 fn ipv4_with_ipv6() -> Result<(), Box<dyn Error>> {
-    let record = IPV4_JSON.first().ok_or("fixture missing")?;
-    let mut value: Value = serde_json::from_slice(record)?;
-    value
-        .pointer_mut("/0/addr_info")
-        .and_then(Value::as_array_mut)
-        .ok_or("fixture address list missing")?
-        .push(json!({"family":"inet6","local":"fe80::1","prefixlen":64}));
-    ipv4(&serde_json::to_vec(&value)?, 0)?;
+    let record = mutate_json(IPV4_JSON.first().ok_or("fixture missing")?, |v| {
+        v.pointer_mut("/0/addr_info")
+            .and_then(Value::as_array_mut)
+            .ok_or("fixture address list missing")?
+            .push(json!({"family":"inet6","local":"fe80::1","prefixlen":64}));
+        Ok(())
+    })?;
+    ipv4(&record, 0)?;
     Ok(())
 }
 
@@ -168,14 +176,16 @@ fn bridge_links() -> Result<(), Box<dyn Error>> {
 
 #[test]
 fn bridge_count() -> Result<(), Box<dyn Error>> {
-    let mut value: Value = serde_json::from_slice(BRIDGE_JSON)?;
-    let entries = value.as_array_mut().ok_or("fixture array missing")?;
-    entries.push(json!({"ifindex":13,"ifname":"foreign"}));
-    reject(bridge(&serde_json::to_vec(&value)?));
-
-    let mut value: Value = serde_json::from_slice(BRIDGE_JSON)?;
-    value.as_array_mut().ok_or("fixture array missing")?.pop();
-    reject(bridge(&serde_json::to_vec(&value)?));
+    reject(bridge(&mutate_json(BRIDGE_JSON, |v| {
+        v.as_array_mut()
+            .ok_or("fixture array missing")?
+            .push(json!({"ifindex":13,"ifname":"foreign"}));
+        Ok(())
+    })?));
+    reject(bridge(&mutate_json(BRIDGE_JSON, |v| {
+        v.as_array_mut().ok_or("fixture array missing")?.pop();
+        Ok(())
+    })?));
     Ok(())
 }
 
@@ -214,16 +224,13 @@ fn role_links() -> Result<(), Box<dyn Error>> {
 
 #[test]
 fn role_count() -> Result<(), Box<dyn Error>> {
-    let record = ROLE_JSON.first().ok_or("fixture missing")?;
-    let mut value: Value = serde_json::from_slice(record)?;
-    value
-        .as_array_mut()
-        .ok_or("fixture array missing")?
-        .push(json!({
-            "ifindex":3,
-            "ifname":"foreign"
-        }));
-    reject(role(&serde_json::to_vec(&value)?, 0));
+    let extra = mutate_json(ROLE_JSON.first().ok_or("fixture missing")?, |v| {
+        v.as_array_mut()
+            .ok_or("fixture array missing")?
+            .push(json!({"ifindex":3,"ifname":"foreign"}));
+        Ok(())
+    })?;
+    reject(role(&extra, 0));
     reject(role(b"[]", 0));
     Ok(())
 }
@@ -250,14 +257,14 @@ fn ipv4_addresses() -> Result<(), Box<dyn Error>> {
             reject(ipv4(&removed(record, path, field)?, index));
         }
         reject(ipv4(record, (index + 1) % 3));
-
-        let mut value: Value = serde_json::from_slice(record)?;
-        value
-            .pointer_mut("/0/addr_info")
-            .and_then(Value::as_array_mut)
-            .ok_or("fixture address list missing")?
-            .push(json!({"family":"inet","local":"192.0.2.99","prefixlen":24}));
-        reject(ipv4(&serde_json::to_vec(&value)?, index));
+        let extra = mutate_json(record, |v| {
+            v.pointer_mut("/0/addr_info")
+                .and_then(Value::as_array_mut)
+                .ok_or("fixture address list missing")?
+                .push(json!({"family":"inet","local":"192.0.2.99","prefixlen":24}));
+            Ok(())
+        })?;
+        reject(ipv4(&extra, index));
     }
     Ok(())
 }

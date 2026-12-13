@@ -40,9 +40,13 @@ fn command(program: &str, args: &[&str]) -> TestResult {
 }
 
 fn in_role(pid: &str, args: &[&str]) -> TestResult {
-    let mut enter = vec!["-t", pid, "-n", "--", "ip"];
+    let mut enter = vec!["-t", pid, "-n", "--"];
     enter.extend_from_slice(args);
     command("nsenter", &enter)
+}
+
+fn sysctl(pid: &str, setting: &str) -> TestResult {
+    in_role(pid, &["sysctl", "-w", setting])
 }
 
 fn ns_id(pid: u32, kind: &str) -> Result<(u64, u64), io::Error> {
@@ -61,8 +65,8 @@ fn verify_private() -> TestResult {
     let current = std::process::id();
     for kind in ["user", "net"] {
         let prior = std::env::var(format!("L2_ARP_PARENT_{}", kind.to_ascii_uppercase()))?;
-        let current_id = ns_id(current, kind)?;
-        if format!("{}:{}", current_id.0, current_id.1) == prior {
+        let (dev, ino) = ns_id(current, kind)?;
+        if format!("{dev}:{ino}") == prior {
             return Err(format!("test {kind} namespace is not private").into());
         }
     }
@@ -80,8 +84,7 @@ fn start_role(processes: &mut Roles) -> Result<u32, Box<dyn Error>> {
     let end = Instant::now() + Duration::from_secs(3);
     while ns_id(pid, "net")? == ns_id(std::process::id(), "net")? {
         if child.try_wait()?.is_some() || Instant::now() >= end {
-            let _ = child.kill();
-            let _ = child.wait();
+            let _ = (child.kill(), child.wait());
             return Err("role namespace did not start".into());
         }
         std::thread::yield_now();
@@ -94,46 +97,31 @@ fn setup() -> Result<TestTopology, Box<dyn Error>> {
     verify_private()?;
     command("ip", &["link", "add", "l2br", "type", "bridge"])?;
     command("ip", &["link", "set", "dev", "l2br", "up"])?;
-    let mut processes = Roles(Vec::new());
-    let mut namespaces = Vec::new();
-    let mut identities = Vec::new();
-    for (index, expected_mac) in ROLE_MACS.into_iter().enumerate() {
+    let (mut processes, mut namespaces, mut identities) =
+        (Roles(Vec::new()), Vec::new(), Vec::new());
+    for (index, mac) in ROLE_MACS.into_iter().enumerate() {
         let pid = start_role(&mut processes)?;
         let pid_text = pid.to_string();
-        command(
-            "nsenter",
-            &[
-                "-t",
-                &pid_text,
-                "-n",
-                "--",
-                "sysctl",
-                "-w",
-                "net.ipv4.ip_forward=0",
-            ],
-        )?;
-        let port = format!("l2p{index}");
-        let interface = format!("l2r{index}");
-        let address = format!("192.0.2.{}/24", index + 1);
-        let mac = format!("02:00:00:00:10:{:02x}", index + 1);
-        command(
-            "ip",
-            &[
-                "link", "add", &port, "type", "veth", "peer", "name", &interface,
-            ],
-        )?;
-        command("ip", &["link", "set", "dev", &interface, "address", &mac])?;
-        command("ip", &["link", "set", "dev", &port, "master", "l2br"])?;
-        command("ip", &["link", "set", "dev", &port, "up"])?;
-        command(
-            "ip",
-            &["link", "set", "dev", &interface, "netns", &pid_text],
-        )?;
-        in_role(&pid_text, &["address", "add", &address, "dev", &interface])?;
-        in_role(&pid_text, &["link", "set", "dev", &interface, "up"])?;
+        sysctl(&pid_text, "net.ipv4.ip_forward=0")?;
+        let (port, iface) = (format!("l2p{index}"), format!("l2r{index}"));
+        let (addr, mac_text) = (
+            format!("192.0.2.{}/24", index + 1),
+            format!("02:00:00:00:10:{:02x}", index + 1),
+        );
+        for args in [
+            ["link", "add", &port, "type", "veth", "peer", "name", &iface].as_slice(),
+            &["link", "set", "dev", &iface, "address", &mac_text],
+            &["link", "set", "dev", &port, "master", "l2br"],
+            &["link", "set", "dev", &port, "up"],
+            &["link", "set", "dev", &iface, "netns", &pid_text],
+        ] {
+            command("ip", args)?;
+        }
+        in_role(&pid_text, &["ip", "address", "add", &addr, "dev", &iface])?;
+        in_role(&pid_text, &["ip", "link", "set", "dev", &iface, "up"])?;
         let output = Command::new("nsenter")
             .args([
-                "-t", &pid_text, "-n", "--", "ip", "-j", "link", "show", "dev", &interface,
+                "-t", &pid_text, "-n", "--", "ip", "-j", "link", "show", "dev", &iface,
             ])
             .output()?;
         if !output.status.success() {
@@ -143,42 +131,41 @@ fn setup() -> Result<TestTopology, Box<dyn Error>> {
         let interface_index = u32::try_from(
             links
                 .get(0)
-                .and_then(|link| link.get("ifindex"))
+                .and_then(|l| l.get("ifindex"))
                 .and_then(serde_json::Value::as_u64)
                 .ok_or("missing interface index")?,
         )?;
         let namespace = File::open(format!("/proc/{pid}/ns/net"))?;
-        let metadata = namespace.metadata()?;
+        let meta = namespace.metadata()?;
         identities.push(RoleIdentity {
             pid,
             namespace: NamespaceId {
-                device: metadata.dev(),
-                inode: metadata.ino(),
+                device: meta.dev(),
+                inode: meta.ino(),
             },
             port_index: 1,
             interface_index,
             port_peer: interface_index,
             interface_peer: 1,
-            mac: expected_mac,
+            mac,
         });
         namespaces.push(namespace);
     }
-    let namespaces: [File; 3] = namespaces.try_into().map_err(|_| "wrong namespace count")?;
-    let identities: [RoleIdentity; 3] = identities.try_into().map_err(|_| "wrong role count")?;
     Ok(TestTopology {
         _processes: processes,
-        namespaces,
-        identities,
+        namespaces: namespaces.try_into().map_err(|_| "wrong namespace count")?,
+        identities: identities.try_into().map_err(|_| "wrong role count")?,
     })
 }
 
 fn launch_private() -> TestResult {
-    let executable = std::env::current_exe()?;
-    let user_id = ns_id(std::process::id(), "user")?;
-    let net_id = ns_id(std::process::id(), "net")?;
+    let (user_id, net_id) = (
+        ns_id(std::process::id(), "user")?,
+        ns_id(std::process::id(), "net")?,
+    );
     let output = Command::new("unshare")
         .args(["--user", "--map-root-user", "--net", "--mount", "--"])
-        .arg(executable)
+        .arg(std::env::current_exe()?)
         .args([
             "--exact",
             "arp_lab::trial::tests::namespace::isolated_trial",
@@ -198,6 +185,22 @@ fn launch_private() -> TestResult {
     Ok(())
 }
 
+fn check_trial(
+    namespaces: &[File; 3],
+    identities: [RoleIdentity; 3],
+    expected: ArpLabEvidence,
+) -> TestResult {
+    let result = run(
+        [&namespaces[0], &namespaces[1], &namespaces[2]],
+        identities,
+        Instant::now() + Duration::from_secs(20),
+    )?;
+    assert_eq!(result.evidence(), expected);
+    assert_eq!(result.restoration(), ArpLabCompletion::Confirmed);
+    assert!(result.namespace_intact());
+    Ok(())
+}
+
 #[test]
 fn isolated_trial() -> TestResult {
     if std::env::var_os("L2_ARP_TRIAL_PRIVATE_TEST").is_none() {
@@ -209,69 +212,18 @@ fn isolated_trial() -> TestResult {
         identities,
     } = setup()?;
     let before = ns_id(std::process::id(), "net")?;
-    let result = run(
-        [&namespaces[0], &namespaces[1], &namespaces[2]],
-        identities,
-        Instant::now() + Duration::from_secs(20),
-    )?;
-    assert_eq!(result.evidence(), ArpLabEvidence::RedirectionObserved);
-    assert_eq!(result.restoration(), ArpLabCompletion::Confirmed);
-    assert!(result.namespace_intact());
+    check_trial(&namespaces, identities, ArpLabEvidence::RedirectionObserved)?;
     assert_eq!(ns_id(std::process::id(), "net")?, before);
-    let observer = identities[0].pid.to_string();
-    command(
-        "nsenter",
-        &[
-            "-t",
-            &observer,
-            "-n",
-            "--",
-            "sysctl",
-            "-w",
-            "net.ipv4.conf.l2r0.drop_gratuitous_arp=1",
-        ],
-    )?;
-    let negative = run(
-        [&namespaces[0], &namespaces[1], &namespaces[2]],
+    let (observer, conflict) = (identities[0].pid.to_string(), identities[2].pid.to_string());
+    sysctl(&observer, "net.ipv4.conf.l2r0.drop_gratuitous_arp=1")?;
+    check_trial(
+        &namespaces,
         identities,
-        Instant::now() + Duration::from_secs(20),
+        ArpLabEvidence::NoRedirectionObserved,
     )?;
-    assert_eq!(negative.evidence(), ArpLabEvidence::NoRedirectionObserved);
-    assert_eq!(negative.restoration(), ArpLabCompletion::Confirmed);
-    assert!(negative.namespace_intact());
-    command(
-        "nsenter",
-        &[
-            "-t",
-            &observer,
-            "-n",
-            "--",
-            "sysctl",
-            "-w",
-            "net.ipv4.conf.l2r0.drop_gratuitous_arp=0",
-        ],
-    )?;
-    let conflict = identities[2].pid.to_string();
-    command(
-        "nsenter",
-        &[
-            "-t",
-            &conflict,
-            "-n",
-            "--",
-            "sysctl",
-            "-w",
-            "net.ipv4.ip_forward=1",
-        ],
-    )?;
-    let contradiction = run(
-        [&namespaces[0], &namespaces[1], &namespaces[2]],
-        identities,
-        Instant::now() + Duration::from_secs(20),
-    )?;
-    assert_eq!(contradiction.evidence(), ArpLabEvidence::Incomplete);
-    assert_eq!(contradiction.restoration(), ArpLabCompletion::Confirmed);
-    assert!(contradiction.namespace_intact());
+    sysctl(&observer, "net.ipv4.conf.l2r0.drop_gratuitous_arp=0")?;
+    sysctl(&conflict, "net.ipv4.ip_forward=1")?;
+    check_trial(&namespaces, identities, ArpLabEvidence::Incomplete)?;
     println!("private trial verified");
     Ok(())
 }

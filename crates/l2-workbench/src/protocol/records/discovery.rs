@@ -10,6 +10,7 @@ pub use model::{
 };
 pub use search::discover_record_schemas;
 pub(super) use search::{
-    discover_record_schemas_from_candidates_observed,
-    discover_record_schemas_from_candidates_with_work,
+    collect_exact, discover_record_schemas_from_candidates_observed,
+    discover_record_schemas_from_candidates_with_work, input_refs, own_inputs, validate_inputs,
+    validate_messages,
 };

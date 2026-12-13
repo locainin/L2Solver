@@ -1,13 +1,14 @@
 // Collect session-relative transform samples without erasing transport provenance
 
+use super::super::case_input::{self, add_work, vec_with_exact};
 use super::super::framing_discovery::{
     FramingDiscoveryPlan, NativeHttpCoverage, range_covered_by_native_messages,
 };
 use super::super::peer_cohort::{self, PeerCohort};
 use super::{
     Executor, RAW_RUN_FRAMING_RULE, RawRelationalRunInput, RecordCohortKey, RecordCohortOrigin,
-    RecordFrameInput, RecoveryExecutionError, RelationalCohortKey, RelationalLane, SampleCohort,
-    StoredSample, admit_sample_views, invalid_policy, operational, try_clone_string,
+    RecordFrameInput, RecoveryExecutionError, RecoveryStage, RelationalCohortKey, RelationalLane,
+    SampleCohort, StoredSample, admit_sample_views, operational, try_clone_string,
 };
 use l2_workbench::{
     evidence::Case,
@@ -57,12 +58,6 @@ impl Executor<'_> {
             framing_rule_json: RAW_RUN_FRAMING_RULE.to_owned(),
             schema_json: "{\"input\":\"raw_directional_byte_run\"}".to_owned(),
         };
-        let normal_limits = self.policy.relational_transform_plan.limits;
-        let incremental_limits = self
-            .policy
-            .relational_incremental_plan
-            .as_ref()
-            .map(|plan| plan.limits);
         let CollectedRawSamples {
             incoming,
             incomplete_sessions,
@@ -72,42 +67,55 @@ impl Executor<'_> {
             return Ok(());
         }
         let source_eligibility_omissions = plan.source_eligibility_omissions(source_id);
-        let incremental_key = self.reserve_incremental_metadata(&key, &incoming, runs.len());
-        let normal_index = self.relational_cohort_index(key, runs.len(), RelationalLane::Normal)?;
-        if let Some(index) = normal_index {
-            let cohort = self
-                .relational_samples
-                .cohorts
-                .get_mut(index)
-                .ok_or(RecoveryError::InvariantFailure)?;
+        self.admit_cohort_samples(key, &incoming, runs.len(), |cohort| {
             update_raw_coverage(
                 cohort,
                 source_eligibility_omissions,
                 &incomplete_sessions,
                 omitted_runs,
-            )?;
-            admit_sample_views(self.case, Some(cohort), None, &incoming, normal_limits)?;
+            )
+        })
+    }
+
+    fn admit_cohort_samples(
+        &mut self,
+        key: RelationalCohortKey,
+        incoming: &[StoredSample],
+        visited_count: usize,
+        mut update_coverage: impl FnMut(&mut SampleCohort) -> Result<(), RecoveryExecutionError>,
+    ) -> Result<(), RecoveryExecutionError> {
+        let normal_limits = self.policy.relational_transform_plan.limits;
+        let incremental_limits = self
+            .policy
+            .relational_incremental_plan
+            .as_ref()
+            .map(|plan| plan.limits);
+        let incremental_key = self.reserve_incremental_metadata(&key, incoming, visited_count);
+        if let Some(index) =
+            self.relational_cohort_index(key, visited_count, RelationalLane::Normal)?
+        {
+            let cohort = self
+                .relational_samples
+                .cohorts
+                .get_mut(index)
+                .ok_or(RecoveryError::InvariantFailure)?;
+            update_coverage(cohort)?;
+            admit_sample_views(self.case, Some(cohort), None, incoming, normal_limits)?;
         }
         if let (Some(key), Some(limits)) = (incremental_key, incremental_limits)
-            && let Some(index) = self.incremental_cohort_index(key, runs.len())?
+            && let Some(index) = self.incremental_cohort_index(key, visited_count)?
         {
             let cohort = self
                 .relational_samples
                 .incremental_cohorts
                 .get_mut(index)
                 .ok_or(RecoveryError::InvariantFailure)?;
-            let result = update_raw_coverage(
-                cohort,
-                source_eligibility_omissions,
-                &incomplete_sessions,
-                omitted_runs,
-            )
-            .and_then(|()| {
+            let result = update_coverage(cohort).and_then(|()| {
                 admit_sample_views(
                     self.case,
                     None,
                     Some((cohort, limits)),
-                    &incoming,
+                    incoming,
                     normal_limits,
                 )
             });
@@ -306,54 +314,14 @@ impl Executor<'_> {
             framing_rule_json: frame_key.framing_rule_json.clone(),
             schema_json,
         };
-        let normal_limits = self.policy.relational_transform_plan.limits;
-        let incremental_limits = self
-            .policy
-            .relational_incremental_plan
-            .as_ref()
-            .map(|plan| plan.limits);
         let incoming = stored_frame_samples(self.case, frame_key, peer, &eligible_frames)?;
-
-        let incremental_key =
-            self.reserve_incremental_metadata(&key, &incoming, eligible_frames.len());
-        let normal_index =
-            self.relational_cohort_index(key, eligible_frames.len(), RelationalLane::Normal)?;
-        if let Some(index) = normal_index {
-            let cohort = self
-                .relational_samples
-                .cohorts
-                .get_mut(index)
-                .ok_or(RecoveryError::InvariantFailure)?;
-            update_frame_coverage(
-                cohort,
-                source_coverage_complete,
-                source_eligibility_omissions,
-            );
-            admit_sample_views(self.case, Some(cohort), None, &incoming, normal_limits)?;
-        }
-        if let (Some(key), Some(limits)) = (incremental_key, incremental_limits)
-            && let Some(index) = self.incremental_cohort_index(key, eligible_frames.len())?
-        {
-            let cohort = self
-                .relational_samples
-                .incremental_cohorts
-                .get_mut(index)
-                .ok_or(RecoveryError::InvariantFailure)?;
-            update_frame_coverage(
-                cohort,
-                source_coverage_complete,
-                source_eligibility_omissions,
-            );
-            let result = admit_sample_views(
-                self.case,
-                None,
-                Some((cohort, limits)),
-                &incoming,
-                normal_limits,
-            );
-            self.handle_incremental_allocation(result)?;
-        }
-        Ok(())
+        self.admit_cohort_samples(key, &incoming, eligible_frames.len(), |cohort| {
+            cohort.input_coverage_complete &= source_coverage_complete;
+            cohort.source_eligibility_omissions = cohort
+                .source_eligibility_omissions
+                .max(source_eligibility_omissions);
+            Ok(())
+        })
     }
 }
 
@@ -438,14 +406,16 @@ fn update_raw_coverage(
     cohort.source_eligibility_omissions = cohort
         .source_eligibility_omissions
         .max(source_eligibility_omissions);
-    cohort.omitted_samples = cohort
-        .omitted_samples
-        .checked_add(omitted_runs)
-        .ok_or_else(|| invalid_policy("relational raw-run omission overflowed"))?;
-    cohort.omitted_sessions = cohort
-        .omitted_sessions
-        .checked_add(incomplete_sessions.len())
-        .ok_or_else(|| invalid_policy("relational raw-session omission overflowed"))?;
+    cohort.omitted_samples = add_work(
+        cohort.omitted_samples,
+        omitted_runs,
+        "relational raw-run omission overflowed",
+    )?;
+    cohort.omitted_sessions = add_work(
+        cohort.omitted_sessions,
+        incomplete_sessions.len(),
+        "relational raw-session omission overflowed",
+    )?;
     cohort
         .incomplete_sessions
         .try_reserve(incomplete_sessions.len())
@@ -456,21 +426,17 @@ fn update_raw_coverage(
     Ok(())
 }
 
-fn update_frame_coverage(cohort: &mut SampleCohort, complete: bool, omissions: usize) {
-    cohort.input_coverage_complete &= complete;
-    cohort.source_eligibility_omissions = cohort.source_eligibility_omissions.max(omissions);
-}
-
 fn uncovered_source_frames<'a>(
     case: &Case,
     origin: &RecordCohortOrigin,
     frames: &[&'a RecordFrameInput],
     native_http_plan: Option<&FramingDiscoveryPlan>,
 ) -> Result<Vec<&'a RecordFrameInput>, RecoveryExecutionError> {
-    let mut eligible = Vec::new();
-    eligible
-        .try_reserve_exact(frames.len())
-        .map_err(|source| operational("relational frame admission allocation failed", source))?;
+    let mut eligible = vec_with_exact(
+        frames.len(),
+        RecoveryStage::TransformDiscovery,
+        "relational frame admission allocation failed",
+    )?;
     for frame in frames {
         let covered = matches!(origin, RecordCohortOrigin::TcpMaterialized)
             && native_http_covered_frame(case, frame, native_http_plan).is_some();
@@ -487,21 +453,13 @@ fn stored_frame_samples(
     peer: &PeerCohort,
     frames: &[&RecordFrameInput],
 ) -> Result<Vec<StoredSample>, RecoveryExecutionError> {
-    let mut incoming = Vec::new();
-    incoming
-        .try_reserve_exact(frames.len())
-        .map_err(|source| operational("relational framed input allocation failed", source))?;
+    let mut incoming = vec_with_exact(
+        frames.len(),
+        RecoveryStage::TransformDiscovery,
+        "relational framed input allocation failed",
+    )?;
     for frame in frames {
-        let node = case
-            .node(frame.node_id)
-            .ok_or(RecoveryError::UnknownEvidenceNode {
-                node_id: frame.node_id,
-            })?;
-        let blob_id = node
-            .blob
-            .as_deref()
-            .ok_or(RecoveryError::InvariantFailure)?;
-        case.blob(blob_id).ok_or(RecoveryError::InvariantFailure)?;
+        let _ = verified_node_blob(case, frame.node_id)?;
         incoming.push(StoredSample {
             node_id: frame.node_id,
             context: MessageContext {
@@ -526,6 +484,16 @@ fn stored_frame_samples(
         )
     });
     Ok(incoming)
+}
+
+fn verified_node_blob(
+    case: &Case,
+    node_id: u64,
+) -> Result<&l2_workbench::evidence::Blob, RecoveryExecutionError> {
+    if case.node(node_id).is_none() {
+        return Err(RecoveryError::UnknownEvidenceNode { node_id }.into());
+    }
+    case_input::node_blob(case, node_id).ok_or_else(|| RecoveryError::InvariantFailure.into())
 }
 
 fn group_by_peer<'a, T: 'a>(
@@ -564,10 +532,11 @@ fn collect_raw_samples(
     for run in runs {
         by_session.entry(run.episode_node_id).or_default().push(run);
     }
-    let mut incoming = Vec::new();
-    incoming
-        .try_reserve_exact(runs.len())
-        .map_err(|source| operational("relational raw-run allocation failed", source))?;
+    let mut incoming = vec_with_exact(
+        runs.len(),
+        RecoveryStage::TransformDiscovery,
+        "relational raw-run allocation failed",
+    )?;
     let mut incomplete_sessions = BTreeSet::new();
     let mut omitted_runs = 0_usize;
     for (session, session_runs) in by_session {
@@ -577,21 +546,14 @@ fn collect_raw_samples(
         // A whole-stream transform cannot silently bridge missing bytes or an unknown reset
         if session_runs.len() != 1 || !run.start_known {
             incomplete_sessions.insert(session);
-            omitted_runs = omitted_runs
-                .checked_add(session_runs.len())
-                .ok_or_else(|| invalid_policy("relational raw-run omission overflowed"))?;
+            omitted_runs = add_work(
+                omitted_runs,
+                session_runs.len(),
+                "relational raw-run omission overflowed",
+            )?;
             continue;
         }
-        let node = case
-            .node(run.node_id)
-            .ok_or(RecoveryError::UnknownEvidenceNode {
-                node_id: run.node_id,
-            })?;
-        let blob_id = node
-            .blob
-            .as_deref()
-            .ok_or(RecoveryError::InvariantFailure)?;
-        let blob = case.blob(blob_id).ok_or(RecoveryError::InvariantFailure)?;
+        let blob = verified_node_blob(case, run.node_id)?;
         let full_run = StreamRange {
             start: 0,
             end: blob.bytes.len(),

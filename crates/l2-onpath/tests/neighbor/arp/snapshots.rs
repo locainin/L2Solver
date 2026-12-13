@@ -1,4 +1,4 @@
-use std::{error::Error, net::Ipv4Addr};
+use std::net::Ipv4Addr;
 
 use l2_onpath::neighbor::{
     arp::{ArpScope, ArpSnapshotError, ModeledArpSnapshots, ModeledBindingRelation},
@@ -12,7 +12,7 @@ use l2_onpath::{
     RunId,
 };
 
-use super::fixture;
+use super::fixture::{self, TestResult};
 
 const fn clean() -> StateSourceQuality {
     StateSourceQuality {
@@ -21,7 +21,7 @@ const fn clean() -> StateSourceQuality {
     }
 }
 
-fn claims(scope: ArpScope) -> Result<(StateRecordClaim, StateRecordClaim), Box<dyn Error>> {
+fn claims(scope: ArpScope) -> TestResult<(StateRecordClaim, StateRecordClaim)> {
     let before = StateRecordClaim {
         run_id: fixture::run_id()?,
         observer: scope.observer().id(),
@@ -41,7 +41,7 @@ fn claims(scope: ArpScope) -> Result<(StateRecordClaim, StateRecordClaim), Box<d
 fn resolve(
     record: StateRecordClaim,
     quality: StateSourceQuality,
-) -> Result<VerifiedStateRecord, Box<dyn Error>> {
+) -> TestResult<VerifiedStateRecord> {
     let source = StateSource::from_records(quality, &[record])?;
     Ok(source.resolve(StateRecordReference::new(source.source(), 1)?)?)
 }
@@ -50,7 +50,7 @@ fn compare(
     scope: ArpScope,
     before: StateRecordClaim,
     after: StateRecordClaim,
-) -> Result<ModeledArpSnapshots, Box<dyn Error>> {
+) -> TestResult<ModeledArpSnapshots> {
     Ok(ModeledArpSnapshots::new(
         fixture::run_id()?,
         scope,
@@ -64,13 +64,13 @@ fn assert_error(
     before: StateRecordClaim,
     after: StateRecordClaim,
     expected: ArpSnapshotError,
-) -> Result<(), Box<dyn Error>> {
+) -> TestResult {
     assert_eq!(
         ModeledArpSnapshots::new(
             fixture::run_id()?,
             scope,
             resolve(before, clean())?,
-            resolve(after, clean())?,
+            resolve(after, clean())?
         ),
         Err(expected),
         "before {before:?}, after {after:?}"
@@ -79,154 +79,219 @@ fn assert_error(
 }
 
 #[test]
-fn relations() -> Result<(), Box<dyn Error>> {
+fn relations_and_preexisting_bindings() -> TestResult {
     let scope = fixture::conflict()?;
-    let (before, mut after) = claims(scope)?;
-    assert_eq!(
-        compare(scope, before, after)?.relation(),
-        ModeledBindingRelation::Unchanged
-    );
+    let (before, after) = claims(scope)?;
+    let other_mac = MacAddress::new([2, 0, 0, 0, 0, 99])?;
+    let sender_mac = scope.sender().binding().mac();
 
-    after.binding = Some(scope.sender().binding().mac());
-    assert_eq!(
-        compare(scope, before, after)?.relation(),
-        ModeledBindingRelation::MatchingConflict
-    );
-
-    after.binding = None;
-    assert_eq!(
-        compare(scope, before, after)?.relation(),
-        ModeledBindingRelation::Absent
-    );
-
-    after.binding = Some(MacAddress::new([2, 0, 0, 0, 0, 99])?);
-    assert_eq!(
-        compare(scope, before, after)?.relation(),
-        ModeledBindingRelation::OtherBinding
-    );
+    for (b_mac, a_mac, expected) in [
+        (
+            before.binding,
+            before.binding,
+            ModeledBindingRelation::Unchanged,
+        ),
+        (
+            before.binding,
+            Some(sender_mac),
+            ModeledBindingRelation::MatchingConflict,
+        ),
+        (before.binding, None, ModeledBindingRelation::Absent),
+        (
+            before.binding,
+            Some(other_mac),
+            ModeledBindingRelation::OtherBinding,
+        ),
+        (
+            Some(sender_mac),
+            Some(sender_mac),
+            ModeledBindingRelation::Unchanged,
+        ),
+        (None, None, ModeledBindingRelation::Absent),
+    ] {
+        let b = StateRecordClaim {
+            binding: b_mac,
+            ..before
+        };
+        let a = StateRecordClaim {
+            binding: a_mac,
+            ..after
+        };
+        assert_eq!(compare(scope, b, a)?.relation(), expected);
+    }
 
     // A control sender is the subject and never represents a conflict
     let control = fixture::control()?;
-    let (before, mut after) = claims(control)?;
-    assert_eq!(
-        compare(control, before, after)?.relation(),
-        ModeledBindingRelation::Unchanged
-    );
-    after.binding = Some(MacAddress::new([2, 0, 0, 0, 0, 99])?);
-    assert_eq!(
-        compare(control, before, after)?.relation(),
-        ModeledBindingRelation::OtherBinding
-    );
-    let previous = StateRecordClaim {
-        binding: after.binding,
-        ..before
-    };
-    after.binding = Some(control.subject().binding().mac());
-    assert_eq!(
-        compare(control, previous, after)?.relation(),
-        ModeledBindingRelation::OtherBinding
-    );
+    let (cb, ca) = claims(control)?;
+    let sub_mac = Some(control.subject().binding().mac());
+    for (b_mac, a_mac, expected) in [
+        (sub_mac, sub_mac, ModeledBindingRelation::Unchanged),
+        (
+            sub_mac,
+            Some(other_mac),
+            ModeledBindingRelation::OtherBinding,
+        ),
+        (
+            Some(other_mac),
+            sub_mac,
+            ModeledBindingRelation::OtherBinding,
+        ),
+    ] {
+        assert_eq!(
+            compare(
+                control,
+                StateRecordClaim {
+                    binding: b_mac,
+                    ..cb
+                },
+                StateRecordClaim {
+                    binding: a_mac,
+                    ..ca
+                }
+            )?
+            .relation(),
+            expected
+        );
+    }
     Ok(())
 }
 
-#[test]
-fn preexisting_bindings() -> Result<(), Box<dyn Error>> {
-    let scope = fixture::conflict()?;
-    let (mut before, mut after) = claims(scope)?;
-    before.binding = Some(scope.sender().binding().mac());
-    after.binding = before.binding;
-    assert_eq!(
-        compare(scope, before, after)?.relation(),
-        ModeledBindingRelation::Unchanged
-    );
-    before.binding = None;
-    after.binding = None;
-    assert_eq!(
-        compare(scope, before, after)?.relation(),
-        ModeledBindingRelation::Absent
-    );
-    Ok(())
+fn invalid_scope_cases(
+    scope: ArpScope,
+    before: StateRecordClaim,
+    bad_run: RunId,
+) -> TestResult<[(StateRecordClaim, ArpSnapshotError); 10]> {
+    Ok([
+        (
+            StateRecordClaim {
+                run_id: bad_run,
+                ..before
+            },
+            ArpSnapshotError::RunMismatch,
+        ),
+        (
+            StateRecordClaim {
+                observer: scope.sender().id(),
+                ..before
+            },
+            ArpSnapshotError::ScopeMismatch,
+        ),
+        (
+            StateRecordClaim {
+                observer: scope.subject().id(),
+                ..before
+            },
+            ArpSnapshotError::ScopeMismatch,
+        ),
+        (
+            StateRecordClaim {
+                interface: InterfaceBindingRequest::new(1, 1, 9, 1)?,
+                ..before
+            },
+            ArpSnapshotError::ScopeMismatch,
+        ),
+        (
+            StateRecordClaim {
+                interface: InterfaceBindingRequest::new(2, 1, 1, 1)?,
+                ..before
+            },
+            ArpSnapshotError::ScopeMismatch,
+        ),
+        (
+            StateRecordClaim {
+                interface: InterfaceBindingRequest::new(1, 2, 1, 1)?,
+                ..before
+            },
+            ArpSnapshotError::ScopeMismatch,
+        ),
+        (
+            StateRecordClaim {
+                interface: InterfaceBindingRequest::new(1, 1, 1, 105)?,
+                ..before
+            },
+            ArpSnapshotError::ScopeMismatch,
+        ),
+        (
+            StateRecordClaim {
+                subject: AgentId::new([0x55; 16])?,
+                ..before
+            },
+            ArpSnapshotError::ScopeMismatch,
+        ),
+        (
+            StateRecordClaim {
+                subject: scope.sender().id(),
+                ..before
+            },
+            ArpSnapshotError::ScopeMismatch,
+        ),
+        (
+            StateRecordClaim {
+                address: Ipv4Addr::new(192, 0, 2, 99).into(),
+                ..before
+            },
+            ArpSnapshotError::ScopeMismatch,
+        ),
+    ])
 }
 
 #[test]
-fn scope_validation() -> Result<(), Box<dyn Error>> {
+fn scope_and_clock_validation() -> TestResult {
     let scope = fixture::conflict()?;
     let (before, after) = claims(scope)?;
-    let mut bad = before;
-    bad.run_id = RunId::from_recorded([0x54; 16])?;
-    let mut other = before;
-    other.observer = scope.sender().id();
-    let mut subject_as_observer = before;
-    subject_as_observer.observer = scope.subject().id();
-    let mut wrong_interface = before;
-    wrong_interface.interface = InterfaceBindingRequest::new(1, 1, 9, 1)?;
-    let mut wrong_subject = before;
-    wrong_subject.subject = AgentId::new([0x55; 16])?;
-    let mut sender_as_subject = before;
-    sender_as_subject.subject = scope.sender().id();
-    let mut wrong_address = before;
-    wrong_address.address = Ipv4Addr::new(192, 0, 2, 99).into();
-    for (invalid, expected) in [
-        (bad, ArpSnapshotError::RunMismatch),
-        (other, ArpSnapshotError::ScopeMismatch),
-        (subject_as_observer, ArpSnapshotError::ScopeMismatch),
-        (wrong_interface, ArpSnapshotError::ScopeMismatch),
-        (wrong_subject, ArpSnapshotError::ScopeMismatch),
-        (sender_as_subject, ArpSnapshotError::ScopeMismatch),
-        (wrong_address, ArpSnapshotError::ScopeMismatch),
-    ] {
+    let bad_run = RunId::from_recorded([0x54; 16])?;
+
+    for (invalid, expected) in invalid_scope_cases(scope, before, bad_run)? {
         assert_error(scope, invalid, after, expected)?;
-        let invalid_after = StateRecordClaim {
-            observed_at: after.observed_at,
-            ..invalid
-        };
-        assert_error(scope, before, invalid_after, expected)?;
+        assert_error(
+            scope,
+            before,
+            StateRecordClaim {
+                observed_at: after.observed_at,
+                ..invalid
+            },
+            expected,
+        )?;
     }
-    for interface in [
-        InterfaceBindingRequest::new(2, 1, 1, 1)?,
-        InterfaceBindingRequest::new(1, 2, 1, 1)?,
-        InterfaceBindingRequest::new(1, 1, 1, 105)?,
-    ] {
-        let wrong_before = StateRecordClaim {
-            interface,
-            ..before
-        };
-        let wrong_after = StateRecordClaim { interface, ..after };
-        assert_error(scope, wrong_before, after, ArpSnapshotError::ScopeMismatch)?;
-        assert_error(scope, before, wrong_after, ArpSnapshotError::ScopeMismatch)?;
-    }
-    let wrong_run_before = StateRecordClaim {
-        run_id: bad.run_id,
-        ..before
-    };
-    let wrong_run_after = StateRecordClaim {
-        run_id: bad.run_id,
-        ..after
-    };
     assert_error(
         scope,
-        wrong_run_before,
-        wrong_run_after,
+        StateRecordClaim {
+            run_id: bad_run,
+            ..before
+        },
+        StateRecordClaim {
+            run_id: bad_run,
+            ..after
+        },
         ArpSnapshotError::RunMismatch,
     )?;
+
+    for (stamp, expected) in [
+        (
+            ClockStamp::new(ClockDomainId::new([0x42; 16])?, 20)?,
+            ArpSnapshotError::ClockDomainMismatch,
+        ),
+        (before.observed_at, ArpSnapshotError::InvalidTimeOrder),
+        (
+            ClockStamp::new(before.observed_at.domain(), 9)?,
+            ArpSnapshotError::InvalidTimeOrder,
+        ),
+    ] {
+        assert_error(
+            scope,
+            before,
+            StateRecordClaim {
+                observed_at: stamp,
+                ..after
+            },
+            expected,
+        )?;
+    }
     Ok(())
 }
 
 #[test]
-fn clock_validation() -> Result<(), Box<dyn Error>> {
-    let scope = fixture::conflict()?;
-    let (before, mut after) = claims(scope)?;
-    after.observed_at = ClockStamp::new(ClockDomainId::new([0x42; 16])?, 20)?;
-    assert_error(scope, before, after, ArpSnapshotError::ClockDomainMismatch)?;
-    after.observed_at = before.observed_at;
-    assert_error(scope, before, after, ArpSnapshotError::InvalidTimeOrder)?;
-    after.observed_at = ClockStamp::new(before.observed_at.domain(), 9)?;
-    assert_error(scope, before, after, ArpSnapshotError::InvalidTimeOrder)?;
-    Ok(())
-}
-
-#[test]
-fn source_quality() -> Result<(), Box<dyn Error>> {
+fn source_quality_and_references() -> TestResult {
     let scope = fixture::conflict()?;
     let (before, after) = claims(scope)?;
     for quality in [
@@ -239,60 +304,55 @@ fn source_quality() -> Result<(), Box<dyn Error>> {
             dropped_records: 1,
         },
     ] {
-        assert_eq!(
-            ModeledArpSnapshots::new(
-                fixture::run_id()?,
-                scope,
-                resolve(before, quality)?,
-                resolve(after, clean())?
-            ),
-            Err(ArpSnapshotError::IncompleteSource)
-        );
-        assert_eq!(
-            ModeledArpSnapshots::new(
-                fixture::run_id()?,
-                scope,
-                resolve(before, clean())?,
-                resolve(after, quality)?
-            ),
-            Err(ArpSnapshotError::IncompleteSource)
-        );
+        for (q_before, q_after) in [(quality, clean()), (clean(), quality)] {
+            assert_eq!(
+                ModeledArpSnapshots::new(
+                    fixture::run_id()?,
+                    scope,
+                    resolve(before, q_before)?,
+                    resolve(after, q_after)?
+                ),
+                Err(ArpSnapshotError::IncompleteSource)
+            );
+        }
     }
-    Ok(())
-}
 
-#[test]
-fn source_references() -> Result<(), Box<dyn Error>> {
-    let scope = fixture::conflict()?;
-    let (before, after) = claims(scope)?;
     let source = StateSource::from_records(clean(), &[before, after])?;
-    let before_ref = StateRecordReference::new(source.source(), 1)?;
-    let after_ref = StateRecordReference::new(source.source(), 2)?;
-    let observations = ModeledArpSnapshots::new(
+    let (before_ref, after_ref) = (
+        StateRecordReference::new(source.source(), 1)?,
+        StateRecordReference::new(source.source(), 2)?,
+    );
+    let obs = ModeledArpSnapshots::new(
         fixture::run_id()?,
         scope,
         source.resolve(before_ref)?,
         source.resolve(after_ref)?,
     )?;
-    assert_eq!(observations.before().reference(), before_ref);
-    assert_eq!(observations.after().reference(), after_ref);
-    assert_eq!(observations.before().record(), before);
-    assert_eq!(observations.after().record(), after);
-    assert_eq!(observations.scope(), scope);
+    assert_eq!(
+        (obs.before().reference(), obs.after().reference()),
+        (before_ref, after_ref)
+    );
+    assert_eq!(
+        (obs.before().record(), obs.after().record(), obs.scope()),
+        (before, after, scope)
+    );
 
     let mut changed = source.bytes().to_vec();
     *changed.last_mut().ok_or("missing source bytes")? ^= 1;
-    let changed_source = StateSource::from_bytes(&changed)?;
     assert_eq!(
-        changed_source.resolve(after_ref),
+        StateSource::from_bytes(&changed)?.resolve(after_ref),
         Err(StateSourceError::SourceMismatch)
     );
-    let missing = StateRecordReference::new(source.source(), 3)?;
     assert_eq!(
-        source.resolve(missing),
+        source.resolve(StateRecordReference::new(source.source(), 3)?),
         Err(StateSourceError::RecordOutOfBounds)
     );
-    let wrong = StateRecordReference::new(EvidenceSourceId::from_bytes([9; 32]), 1)?;
-    assert_eq!(source.resolve(wrong), Err(StateSourceError::SourceMismatch));
+    assert_eq!(
+        source.resolve(StateRecordReference::new(
+            EvidenceSourceId::from_bytes([9; 32]),
+            1
+        )?),
+        Err(StateSourceError::SourceMismatch)
+    );
     Ok(())
 }

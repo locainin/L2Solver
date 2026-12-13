@@ -1,50 +1,32 @@
 //! Check exact source ranges when indexing captured packets
 
+use super::support::TestResult;
 use l2_capture::{
     CaptureMetadata, CaptureTimestamp, CapturedFrame, Direction, FcsStatus, TimestampResolution,
     TimestampSource,
 };
 use l2_pcap::{InterfaceConfig, PcapNgWriter};
-use std::error::Error;
 
 #[test]
-fn pcapng_packet_source_range() -> Result<(), Box<dyn Error>> {
-    let original = super::tcp_frame(
-        [192, 0, 2, 10],
-        [198, 51, 100, 20],
-        40000,
-        443,
-        101,
-        0x18,
-        b"HELLO",
-    )?;
-    let interface = original.metadata().interface();
-    let timestamp = CaptureTimestamp::new(
-        1,
-        TimestampResolution::MICROSECOND,
-        0,
-        TimestampSource::CaptureFile,
-    );
-    let frame = CapturedFrame::new(
-        original.bytes().to_vec(),
-        CaptureMetadata::new(
-            interface,
-            u32::try_from(original.bytes().len())?,
-            None,
-            Some(timestamp),
-            Direction::Unknown,
-            None,
-            FcsStatus::Unknown,
-        ),
-    )?;
-    let config = InterfaceConfig::new(
-        65_535,
-        TimestampResolution::MICROSECOND,
-        0,
+fn pcapng_packet_source_range() -> TestResult {
+    let orig = super::client_tcp(101, 0x18, b"HELLO")?;
+    let iface = orig.metadata().interface();
+    let res = TimestampResolution::MICROSECOND;
+    let ts = CaptureTimestamp::new(1, res, 0, TimestampSource::CaptureFile);
+    let len = u32::try_from(orig.bytes().len())?;
+    let meta = CaptureMetadata::new(
+        iface,
+        len,
+        None,
+        Some(ts),
+        Direction::Unknown,
+        None,
         FcsStatus::Unknown,
-    )?;
+    );
+    let frame = CapturedFrame::new(orig.bytes().to_vec(), meta)?;
+    let cfg = InterfaceConfig::new(65_535, res, 0, FcsStatus::Unknown)?;
     let mut writer = PcapNgWriter::new(Vec::new(), 1_048_576)?;
-    writer.add_interface_and_write_frame(interface, config, &frame)?;
+    writer.add_interface_and_write_frame(iface, cfg, &frame)?;
     writer.finish()?;
     let capture = writer.into_inner();
 

@@ -4,44 +4,69 @@ use std::{
 };
 
 use l2_canary::{AgentKey, Canary, CanaryIdentity, MIN_KEY_LEN, RunId, SessionKey, encode};
+use l2_helper_protocol::ProtocolError;
 use l2_onpath::{
-    AddressFamily, ArmReceipt, AssessmentPlan, AssessmentReport, AssessmentSession, BudgetTimebase,
-    CanaryExpectation, CheckKind, CheckResult, CleanupReceipt, ClockDomainId, ClockStamp,
-    ControlledEndpoint, ControllerEvent, EvidenceOrigin, InterfaceBindingRequest, MacAddress,
-    NeighborBinding, NeighborDisposition, NeighborTransitionReceipt, ObservationWindowReceipt,
+    AddressFamily, AgentId, AgentIdError, ArmReceipt, AssessmentPlan, AssessmentReport,
+    AssessmentSession, BudgetTimebase, CanaryExpectation, CanaryWireEvidence, CheckKind,
+    CheckResult, CleanupReceipt, ClockDomainId, ClockStamp, ControlledEndpoint, ControllerEvent,
+    EvidenceOrigin, ID_LEN, InterfaceBindingRequest, MacAddress, NeighborBinding,
+    NeighborDisposition, NeighborTransitionReceipt, ObservationWindowReceipt,
     ObservationWindowTiming, OriginalBindingReceipt, PathExpectation, PlannedCanaryFrame,
     PrecheckReceipt, Stimulus, StimulusReceipt, TxTiming,
 };
 use l2_segmentation::{EvidenceSourceId, PacketReference, TxCommitment, TxReceipt};
 
+pub type TestResult<T = ()> = Result<T, Box<dyn Error>>;
+
+// Only the receipt variant carries a comparable error value
+#[track_caller]
+pub fn assert_receipt_err<T>(
+    result: Result<T, l2_onpath::SessionError>,
+    expected: l2_onpath::ReceiptError,
+) {
+    let error = result.err();
+    assert!(
+        matches!(&error, Some(l2_onpath::SessionError::Receipt(actual)) if *actual == expected),
+        "expected receipt error {expected:?}, got {error:?}"
+    );
+}
+
 // A fixed replay identity keeps every receipt in a fixture on one evidence run
-pub const RUN: [u8; l2_onpath::ID_LEN] = [0x11; l2_onpath::ID_LEN];
+pub const RUN: [u8; ID_LEN] = [0x11; ID_LEN];
 
-pub fn transmit_interface() -> Result<InterfaceBindingRequest, Box<dyn Error>> {
-    Ok(InterfaceBindingRequest::new(1, 2, 3, 1)?)
+pub const fn iface(ifindex: u32) -> Result<InterfaceBindingRequest, ProtocolError> {
+    InterfaceBindingRequest::new(1, 2, ifindex, 1)
 }
 
-pub fn receiver_interface() -> Result<InterfaceBindingRequest, Box<dyn Error>> {
-    Ok(InterfaceBindingRequest::new(1, 2, 4, 1)?)
+pub const fn transmit_interface() -> Result<InterfaceBindingRequest, ProtocolError> {
+    iface(3)
 }
 
-pub fn endpoint_interface(value: u8) -> Result<InterfaceBindingRequest, Box<dyn Error>> {
-    Ok(InterfaceBindingRequest::new(1, 2, u32::from(value) + 2, 1)?)
+pub const fn receiver_interface() -> Result<InterfaceBindingRequest, ProtocolError> {
+    iface(4)
 }
 
-pub fn observed_at(ticks: u64) -> Result<ClockStamp, Box<dyn Error>> {
-    Ok(ClockStamp::new(ClockDomainId::new([22; 16])?, ticks)?)
+pub fn endpoint_interface(value: u8) -> Result<InterfaceBindingRequest, ProtocolError> {
+    iface(u32::from(value) + 2)
 }
 
-pub fn budget_time(ticks: u64) -> Result<ClockStamp, Box<dyn Error>> {
-    Ok(ClockStamp::new(ClockDomainId::new([0x77; 16])?, ticks)?)
+pub fn clock(domain: u8, ticks: u64) -> TestResult<ClockStamp> {
+    Ok(ClockStamp::new(ClockDomainId::new([domain; 16])?, ticks)?)
 }
 
-pub fn budget_timebase() -> Result<BudgetTimebase, Box<dyn Error>> {
+pub fn observed_at(ticks: u64) -> TestResult<ClockStamp> {
+    clock(22, ticks)
+}
+
+pub fn budget_time(ticks: u64) -> TestResult<ClockStamp> {
+    clock(0x77, ticks)
+}
+
+pub fn budget_timebase() -> TestResult<BudgetTimebase> {
     Ok(BudgetTimebase::new(ClockDomainId::new([0x77; 16])?, 1)?)
 }
 
-pub fn packet_ref(source: u8, number: u64) -> Result<PacketReference, Box<dyn Error>> {
+pub fn packet_ref(source: u8, number: u64) -> TestResult<PacketReference> {
     Ok(PacketReference::new(
         EvidenceSourceId::from_bytes([source; 32]),
         number,
@@ -57,7 +82,7 @@ pub fn ethernet_frame(ether_type: u16, payload: &[u8], marker: u8) -> Vec<u8> {
     frame
 }
 
-pub fn stimulus_commitment(sequence: u64) -> Result<TxCommitment, Box<dyn Error>> {
+pub fn stimulus_commitment(sequence: u64) -> TestResult<TxCommitment> {
     let frame = ethernet_frame(0x0800, &sequence.to_be_bytes(), 0x40);
     Ok(TxCommitment::from_frame_claim(
         RUN,
@@ -67,56 +92,42 @@ pub fn stimulus_commitment(sequence: u64) -> Result<TxCommitment, Box<dyn Error>
     )?)
 }
 
-pub fn cleanup_commitment(
-    endpoint: ControlledEndpoint,
-    sequence: u64,
-) -> Result<TxCommitment, Box<dyn Error>> {
+pub fn cleanup_commitment(ep: ControlledEndpoint, sequence: u64) -> TestResult<TxCommitment> {
     let frame = ethernet_frame(0x0806, &sequence.to_be_bytes(), 0x60);
     Ok(TxCommitment::from_frame_claim(
         RUN,
         sequence,
-        endpoint.interface(),
+        ep.interface(),
         &frame,
     )?)
 }
 
-pub fn cleanup_tx(
-    endpoint: ControlledEndpoint,
-    sequence: u64,
-) -> Result<TxReceipt, Box<dyn Error>> {
-    let commitment = cleanup_commitment(endpoint, sequence)?;
-    let event_ordinal = sequence
+pub fn cleanup_tx(ep: ControlledEndpoint, sequence: u64) -> TestResult<TxReceipt> {
+    let commitment = cleanup_commitment(ep, sequence)?;
+    let event = sequence
         .checked_mul(10)
-        .and_then(|value| value.checked_add(1))
-        .ok_or("cleanup event ordinal overflow")?;
+        .and_then(|v| v.checked_add(1))
+        .ok_or("ordinal overflow")?;
+    let ticks = sequence.checked_add(30).ok_or("tick overflow")?;
     Ok(TxReceipt::new(
         RUN,
         sequence,
-        endpoint.interface(),
+        ep.interface(),
         commitment.frame_hash(),
-        TxTiming::new(
-            ClockStamp::new(
-                ClockDomainId::new([11; 16])?,
-                sequence
-                    .checked_add(30)
-                    .ok_or("cleanup clock tick overflow")?,
-            )?,
-            ControllerEvent::new(RUN, sequence, event_ordinal)?,
-        ),
+        tx_timing(sequence, ticks, event)?,
     )?)
 }
 
-fn canary_key(canary: Canary) -> Result<SessionKey, Box<dyn Error>> {
+fn canary_key(canary: Canary) -> TestResult<SessionKey> {
     Ok(SessionKey::derive(
         &AgentKey::new(canary.source_agent_id(), &[9; MIN_KEY_LEN])?,
         &canary.identity(),
     )?)
 }
 
-fn canary_commitment(canary: Canary) -> Result<TxCommitment, Box<dyn Error>> {
+fn canary_commitment(canary: Canary) -> TestResult<TxCommitment> {
     let key = canary_key(canary)?;
-    let payload = encode(&canary, &key)?;
-    let frame = ethernet_frame(l2_canary::ETHER_TYPE, &payload, 0x50);
+    let frame = ethernet_frame(l2_canary::ETHER_TYPE, &encode(&canary, &key)?, 0x50);
     let planned = PlannedCanaryFrame::from_canary(canary, &key, &frame)?;
     Ok(TxCommitment::from_planned_frame(
         &planned,
@@ -124,13 +135,9 @@ fn canary_commitment(canary: Canary) -> Result<TxCommitment, Box<dyn Error>> {
     ))
 }
 
-pub fn tx_timing(
-    sequence: u64,
-    local_ticks: u64,
-    committed_event: u64,
-) -> Result<TxTiming, Box<dyn Error>> {
+pub fn tx_timing(sequence: u64, local_ticks: u64, committed_event: u64) -> TestResult<TxTiming> {
     Ok(TxTiming::new(
-        ClockStamp::new(ClockDomainId::new([11; 16])?, local_ticks)?,
+        clock(11, local_ticks)?,
         ControllerEvent::new(RUN, sequence, committed_event)?,
     ))
 }
@@ -139,23 +146,39 @@ pub fn window_timing(
     sequence: u64,
     interval: (u64, u64),
     events: (u64, u64, u64),
-) -> Result<ObservationWindowTiming, Box<dyn Error>> {
+) -> TestResult<ObservationWindowTiming> {
     Ok(ObservationWindowTiming::new(
-        ClockStamp::new(ClockDomainId::new([22; 16])?, interval.0)?,
-        ClockStamp::new(ClockDomainId::new([22; 16])?, interval.1)?,
+        clock(22, interval.0)?,
+        clock(22, interval.1)?,
         ControllerEvent::new(RUN, sequence, events.0)?,
         ControllerEvent::new(RUN, sequence, events.1)?,
         ControllerEvent::new(RUN, sequence, events.2)?,
     )?)
 }
 
-// Small repeated identities make the scenario relationships easy to inspect
-pub const fn agent(value: u8) -> Result<l2_onpath::AgentId, l2_onpath::AgentIdError> {
-    l2_onpath::AgentId::new([value; l2_onpath::ID_LEN])
+pub fn window_on(
+    sequence: u64,
+    receiver: AgentId,
+    binding: InterfaceBindingRequest,
+    interval: (u64, u64),
+    events: (u64, u64, u64),
+) -> TestResult<ObservationWindowReceipt> {
+    Ok(ObservationWindowReceipt::new(
+        RUN,
+        sequence,
+        receiver,
+        binding,
+        window_timing(sequence, interval, events)?,
+        0,
+        true,
+    )?)
 }
 
-// Build one checked IPv4 endpoint for plan and receipt fixtures
-pub fn endpoint(value: u8, ip: u8) -> Result<ControlledEndpoint, Box<dyn Error>> {
+pub const fn agent(value: u8) -> Result<AgentId, AgentIdError> {
+    AgentId::new([value; ID_LEN])
+}
+
+pub fn endpoint(value: u8, ip: u8) -> TestResult<ControlledEndpoint> {
     Ok(ControlledEndpoint::new(
         NeighborBinding::new(
             agent(value)?,
@@ -166,6 +189,44 @@ pub fn endpoint(value: u8, ip: u8) -> Result<ControlledEndpoint, Box<dyn Error>>
     ))
 }
 
+pub fn binding_mac(base: NeighborBinding, last_byte: u8) -> TestResult<NeighborBinding> {
+    Ok(NeighborBinding::new(
+        base.endpoint(),
+        base.address(),
+        MacAddress::new([0x02, 0, 0, 0, 0, last_byte])?,
+    )?)
+}
+
+pub fn stim_receipt(
+    stimulus: Stimulus,
+    receipt: TxReceipt,
+    pkt: u64,
+) -> TestResult<StimulusReceipt> {
+    Ok(StimulusReceipt::new(
+        RUN,
+        stimulus.id(),
+        receipt,
+        packet_ref(0xa1, pkt)?,
+    )?)
+}
+
+pub fn cleanup_receipt(
+    ep: ControlledEndpoint,
+    sequence: u64,
+    observed: NeighborBinding,
+    restored: bool,
+    pkt: u64,
+) -> TestResult<CleanupReceipt> {
+    Ok(CleanupReceipt::new(
+        RUN,
+        ep.interface(),
+        observed,
+        restored,
+        cleanup_tx(ep, sequence)?,
+        packet_ref(0xc1, pkt)?,
+    )?)
+}
+
 // A scenario owns the plan and its single bounded stimulus together
 pub struct Scenario {
     pub plan: AssessmentPlan,
@@ -173,23 +234,19 @@ pub struct Scenario {
 }
 
 impl Scenario {
-    // The default path expects the authenticated canary to remain blocked
-    pub fn blocked() -> Result<Self, Box<dyn Error>> {
+    pub fn blocked() -> TestResult<Self> {
         Self::for_expectation(PathExpectation::Blocked)
     }
 
-    // Keep expectation changes local to the plan fixture
-    pub fn for_expectation(expectation: PathExpectation) -> Result<Self, Box<dyn Error>> {
+    pub fn for_expectation(expectation: PathExpectation) -> TestResult<Self> {
         Self::build(expectation, true, true)
     }
 
-    // A plan without commitments exercises the session's missing-proof gate
-    pub fn without_commitments() -> Result<Self, Box<dyn Error>> {
+    pub fn without_commitments() -> TestResult<Self> {
         Self::build(PathExpectation::Blocked, false, false)
     }
 
-    // A plan with only the stimulus commitment isolates the canary proof gate
-    pub fn without_canary_commitment() -> Result<Self, Box<dyn Error>> {
+    pub fn without_canary_commitment() -> TestResult<Self> {
         Self::build(PathExpectation::Blocked, true, false)
     }
 
@@ -197,15 +254,14 @@ impl Scenario {
         expectation: PathExpectation,
         add_stimulus_commitment: bool,
         add_canary_commitment: bool,
-    ) -> Result<Self, Box<dyn Error>> {
-        let first = endpoint(1, 10)?;
-        let second = endpoint(2, 20)?;
+    ) -> TestResult<Self> {
+        let (first, second) = (endpoint(1, 10)?, endpoint(2, 20)?);
         let stimulus = Stimulus::new(1, CheckKind::ArpSpoofSusceptibility, first.id(), 1)?;
-        let canary_identity =
-            CanaryIdentity::new(RunId::from_recorded(RUN)?, first.id(), second.id())?;
-        let canary = Canary::new(canary_identity, 2, [3; l2_canary::NONCE_LEN])?;
-
-        // Plan ordering mirrors the lifecycle ordering exercised by the tests
+        let canary = Canary::new(
+            CanaryIdentity::new(RunId::from_recorded(RUN)?, first.id(), second.id())?,
+            2,
+            [3; l2_canary::NONCE_LEN],
+        )?;
         let mut plan = AssessmentPlan::for_replay(RUN)?;
         plan.add_endpoint(first)?;
         plan.add_endpoint(second)?;
@@ -218,20 +274,17 @@ impl Scenario {
         if add_canary_commitment {
             plan.add_commitment(canary_commitment(canary)?)?;
         }
-        let endpoints = plan.endpoints().to_vec();
-        for (index, item) in endpoints.iter().enumerate() {
-            let sequence = u64::try_from(index + 3)?;
+        for (index, item) in plan.endpoints().to_vec().into_iter().enumerate() {
             plan.add_cleanup_commitment(
                 item.id(),
                 item.family(),
-                cleanup_commitment(*item, sequence)?,
+                cleanup_commitment(item, u64::try_from(index + 3)?)?,
             )?;
         }
         Ok(Self { plan, stimulus })
     }
 
-    // A one-endpoint plan covers the no-canary evaluation branch
-    pub fn without_canary() -> Result<Self, Box<dyn Error>> {
+    pub fn without_canary() -> TestResult<Self> {
         let first = endpoint(1, 10)?;
         let stimulus = Stimulus::new(1, CheckKind::ArpSpoofSusceptibility, first.id(), 1)?;
         let mut plan = AssessmentPlan::for_replay(RUN)?;
@@ -242,9 +295,16 @@ impl Scenario {
         plan.add_cleanup_commitment(first.id(), first.family(), cleanup_commitment(first, 2)?)?;
         Ok(Self { plan, stimulus })
     }
+
+    pub fn ep(&self, index: usize) -> TestResult<ControlledEndpoint> {
+        self.plan
+            .endpoints()
+            .get(index)
+            .copied()
+            .ok_or_else(|| "endpoint".into())
+    }
 }
 
-// Keep the raw authenticated bytes visible to wire-focused tests
 pub struct CanaryFixture {
     pub canary: Canary,
     pub key: SessionKey,
@@ -252,8 +312,7 @@ pub struct CanaryFixture {
 }
 
 impl CanaryFixture {
-    // Match the canary transmit to the shared segmentation receipt
-    pub fn tx(&self) -> Result<TxReceipt, Box<dyn Error>> {
+    pub fn tx(&self) -> TestResult<TxReceipt> {
         let commitment = canary_commitment(self.canary)?;
         Ok(TxReceipt::new(
             RUN,
@@ -264,12 +323,7 @@ impl CanaryFixture {
         )?)
     }
 
-    // Build the normal receiver window used by complete and incomplete cases
-    pub fn window(
-        &self,
-        loss: u64,
-        complete: bool,
-    ) -> Result<ObservationWindowReceipt, Box<dyn Error>> {
+    pub fn window(&self, loss: u64, complete: bool) -> TestResult<ObservationWindowReceipt> {
         Ok(ObservationWindowReceipt::new(
             RUN,
             self.canary.sequence(),
@@ -281,11 +335,7 @@ impl CanaryFixture {
         )?)
     }
 
-    // Allow boundary tests to place a window before or after the transmit
-    pub fn window_at(
-        &self,
-        interval: (u64, u64),
-    ) -> Result<ObservationWindowReceipt, Box<dyn Error>> {
+    pub fn window_at(&self, interval: (u64, u64)) -> TestResult<ObservationWindowReceipt> {
         self.window_at_events(interval, (21, 25, 27))
     }
 
@@ -293,21 +343,33 @@ impl CanaryFixture {
         &self,
         interval: (u64, u64),
         events: (u64, u64, u64),
-    ) -> Result<ObservationWindowReceipt, Box<dyn Error>> {
-        Ok(ObservationWindowReceipt::new(
-            RUN,
+    ) -> TestResult<ObservationWindowReceipt> {
+        window_on(
             self.canary.sequence(),
             agent(2)?,
             receiver_interface()?,
-            window_timing(self.canary.sequence(), interval, events)?,
-            0,
-            true,
-        )?)
+            interval,
+            events,
+        )
+    }
+
+    pub fn evidence(
+        tx: TxReceipt,
+        window: ObservationWindowReceipt,
+        interface: InterfaceBindingRequest,
+        ticks: u64,
+    ) -> TestResult<CanaryWireEvidence> {
+        Ok(CanaryWireEvidence::new(
+            tx,
+            window,
+            interface,
+            observed_at(ticks)?,
+            packet_ref(0xb1, 1)?,
+        ))
     }
 }
 
-// Authenticate the plan's expected canary while retaining its raw wire bytes
-pub fn canary_for(plan: &AssessmentPlan) -> Result<CanaryFixture, Box<dyn Error>> {
+pub fn canary_for(plan: &AssessmentPlan) -> TestResult<CanaryFixture> {
     let expected = plan
         .canaries()
         .first()
@@ -322,14 +384,11 @@ pub fn canary_for(plan: &AssessmentPlan) -> Result<CanaryFixture, Box<dyn Error>
     })
 }
 
-// Use the default blocked scenario for receipt-only canary construction
-pub fn canary() -> Result<CanaryFixture, Box<dyn Error>> {
-    let scenario = Scenario::blocked()?;
-    canary_for(&scenario.plan)
+pub fn canary() -> TestResult<CanaryFixture> {
+    canary_for(&Scenario::blocked()?.plan)
 }
 
-// Build the bounded stimulus transmit receipt used by neighbor transitions
-pub fn tx(stimulus: Stimulus) -> Result<TxReceipt, Box<dyn Error>> {
+pub fn tx(stimulus: Stimulus) -> TestResult<TxReceipt> {
     let commitment = stimulus_commitment(stimulus.sequence())?;
     Ok(TxReceipt::new(
         RUN,
@@ -340,12 +399,11 @@ pub fn tx(stimulus: Stimulus) -> Result<TxReceipt, Box<dyn Error>> {
     )?)
 }
 
-// Build one transition with a window covering the stimulus transmit
 pub fn transition(
     stimulus: Stimulus,
     disposition: NeighborDisposition,
     loss: u64,
-) -> Result<NeighborTransitionReceipt, Box<dyn Error>> {
+) -> TestResult<NeighborTransitionReceipt> {
     let window = ObservationWindowReceipt::new(
         RUN,
         stimulus.sequence(),
@@ -374,11 +432,7 @@ pub fn transition(
     }
 }
 
-// Move a session through its mandatory precheck, snapshot, and arm gates
-pub fn advance_to_armed(
-    session: &mut AssessmentSession,
-    plan: &AssessmentPlan,
-) -> Result<(), Box<dyn Error>> {
+pub fn advance_to_armed(session: &mut AssessmentSession, plan: &AssessmentPlan) -> TestResult {
     advance_to_armed_with_unavailable_origin(session, plan, false)
 }
 
@@ -386,19 +440,19 @@ pub fn advance_to_armed_with_unavailable_origin(
     session: &mut AssessmentSession,
     plan: &AssessmentPlan,
     unavailable_origin: bool,
-) -> Result<(), Box<dyn Error>> {
+) -> TestResult {
     session.record_precheck(
         PrecheckReceipt::complete_for_endpoints(RUN, u16::try_from(plan.endpoints().len())?)?,
         budget_time(1)?,
     )?;
     for (index, item) in plan.endpoints().iter().enumerate() {
-        let evidence_origin = if unavailable_origin && index == 0 {
+        let origin = if unavailable_origin && index == 0 {
             EvidenceOrigin::Unavailable
         } else {
             EvidenceOrigin::Packet(packet_ref(0x22, u64::try_from(index + 1)?)?)
         };
         session.record_original_binding(
-            OriginalBindingReceipt::new(RUN, item.binding(), item.interface(), evidence_origin)?,
+            OriginalBindingReceipt::new(RUN, item.binding(), item.interface(), origin)?,
             budget_time(2)?,
         )?;
     }
@@ -411,46 +465,63 @@ pub fn advance_to_armed_with_unavailable_origin(
     Ok(())
 }
 
-// Move a session through a clean stimulus and neighbor transition
-pub fn advance_to_transitions(
-    session: &mut AssessmentSession,
-    plan: &AssessmentPlan,
-    stimulus: Stimulus,
-    disposition: NeighborDisposition,
-) -> Result<(), Box<dyn Error>> {
-    advance_to_armed(session, plan)?;
-    session.record_stimulus(
-        StimulusReceipt::new(RUN, stimulus.id(), tx(stimulus)?, packet_ref(0xa1, 1)?)?,
-        budget_time(4)?,
-    )?;
-    session.record_transition(transition(stimulus, disposition, 0)?, budget_time(5)?)?;
-    Ok(())
+pub fn session_armed(plan: &AssessmentPlan) -> TestResult<AssessmentSession> {
+    let mut session = AssessmentSession::new(plan, budget_timebase()?);
+    advance_to_armed(&mut session, plan)?;
+    Ok(session)
 }
 
-// Record cleanup for every endpoint with one shared restoration outcome
+pub fn session_with_stimulus(scenario: &Scenario) -> TestResult<AssessmentSession> {
+    let mut session = session_armed(&scenario.plan)?;
+    session.record_stimulus(
+        stim_receipt(scenario.stimulus, tx(scenario.stimulus)?, 1)?,
+        budget_time(4)?,
+    )?;
+    Ok(session)
+}
+
+pub fn session_at_transitions(
+    scenario: &Scenario,
+    disposition: NeighborDisposition,
+) -> TestResult<AssessmentSession> {
+    let mut session = session_with_stimulus(scenario)?;
+    session.record_transition(
+        transition(scenario.stimulus, disposition, 0)?,
+        budget_time(5)?,
+    )?;
+    Ok(session)
+}
+
+pub fn session_ready_for_cleanup(scenario: &Scenario) -> TestResult<AssessmentSession> {
+    let mut session = session_at_transitions(scenario, NeighborDisposition::ConflictRejected)?;
+    let c = canary_for(&scenario.plan)?;
+    session.record_canary_wire(
+        &c.wire,
+        &c.key,
+        CanaryFixture::evidence(c.tx()?, c.window(0, true)?, receiver_interface()?, 27)?,
+        budget_time(6)?,
+    )?;
+    Ok(session)
+}
+
 pub fn finish_cleanup(
     session: &mut AssessmentSession,
     plan: &AssessmentPlan,
     restored: bool,
-) -> Result<(), Box<dyn Error>> {
+) -> TestResult {
     for (index, item) in plan.endpoints().iter().enumerate() {
         let observed = if restored {
             item.binding()
         } else {
-            NeighborBinding::new(
-                item.id(),
-                item.binding().address(),
-                MacAddress::new([0x02, 0, 0, 0, 0, 0xee])?,
-            )?
+            binding_mac(item.binding(), 0xee)?
         };
         session.record_cleanup(
-            &CleanupReceipt::new(
-                RUN,
-                item.interface(),
+            &cleanup_receipt(
+                *item,
+                u64::try_from(index + 3)?,
                 observed,
                 restored,
-                cleanup_tx(*item, u64::try_from(index + 3)?)?,
-                packet_ref(0xc1, u64::try_from(index + 1)?)?,
+                u64::try_from(index + 1)?,
             )?,
             budget_time(50)?,
         )?;
@@ -458,23 +529,21 @@ pub fn finish_cleanup(
     Ok(())
 }
 
-// Return the only result expected by the focused single-check scenarios
 #[track_caller]
-pub fn result<'report>(
-    report: &'report AssessmentReport<'_>,
-) -> Result<&'report CheckResult, Box<dyn Error>> {
+pub fn result<'report>(report: &'report AssessmentReport<'_>) -> TestResult<&'report CheckResult> {
     report
         .results()
         .first()
-        .ok_or_else(|| Box::<dyn Error>::from("report has no check result"))
+        .ok_or_else(|| "report has no check result".into())
 }
 
-// Keep repeated limitation assertions concise while preserving test locations
 #[track_caller]
-pub fn assert_limitation(report: &AssessmentReport<'_>, text: &str) -> Result<(), Box<dyn Error>> {
-    let result = result(report)?;
+pub fn assert_limitation(report: &AssessmentReport<'_>, text: &str) -> TestResult {
     assert!(
-        result.limitations().iter().any(|item| item.contains(text)),
+        result(report)?
+            .limitations()
+            .iter()
+            .any(|item| item.contains(text)),
         "missing limitation containing {text:?}"
     );
     Ok(())

@@ -22,17 +22,38 @@ pub fn snapshot(index: u32) -> Result<BTreeMap<String, u32>, Box<dyn Error>> {
     Ok(result)
 }
 
-/// Assert the helper added only the supplied exact multicast memberships
-pub fn assert_added(
-    before: &BTreeMap<String, u32>,
-    after: &BTreeMap<String, u32>,
-    groups: impl IntoIterator<Item = String>,
-) -> Result<(), Box<dyn Error>> {
-    let mut expected = before.clone();
-    for address in groups {
-        let count = expected.entry(address).or_default();
-        *count = count.checked_add(1).ok_or("multicast count overflow")?;
+pub struct Guard {
+    ifindex: u32,
+    before: BTreeMap<String, u32>,
+}
+
+impl Guard {
+    pub fn capture(ifindex: u32) -> Result<Self, Box<dyn Error>> {
+        Ok(Self {
+            ifindex,
+            before: snapshot(ifindex)?,
+        })
     }
-    assert_eq!(*after, expected, "unexpected multicast memberships");
-    Ok(())
+
+    pub fn assert_added(
+        &self,
+        groups: impl IntoIterator<Item = String>,
+    ) -> Result<(), Box<dyn Error>> {
+        let mut expected = self.before.clone();
+        for address in groups {
+            let count = expected.entry(address).or_default();
+            *count = count.checked_add(1).ok_or("multicast count overflow")?;
+        }
+        assert_eq!(
+            snapshot(self.ifindex)?,
+            expected,
+            "unexpected multicast memberships"
+        );
+        Ok(())
+    }
+
+    pub fn assert_restored(&self) -> Result<(), Box<dyn Error>> {
+        assert_eq!(snapshot(self.ifindex)?, self.before);
+        Ok(())
+    }
 }

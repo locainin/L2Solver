@@ -1,11 +1,11 @@
+use super::test_support::{MIB, TestResult, read_checkpoint, write_checkpoint};
 use super::*;
 use crate::workbench::recovery_executor::RecoveryExecutionPolicy;
 use serde_json::{Value, json};
 
 #[test]
-fn checkpoint_validation() -> Result<(), Box<dyn Error>> {
+fn checkpoint_validation() -> TestResult {
     let (case, plan, policy, valid) = checkpoint_fixture()?;
-
     for (change, path, replacement) in [
         (
             "seed_position",
@@ -35,22 +35,19 @@ fn checkpoint_validation() -> Result<(), Box<dyn Error>> {
         ),
     ] {
         let mut invalid = valid.clone();
-        *invalid
-            .pointer_mut(path)
-            .ok_or("checkpoint fixture field is missing")? = replacement;
+        *invalid.pointer_mut(path).ok_or("missing fixture field")? = replacement;
         let mut restored = case.try_clone()?;
         let bytes = serde_json::to_vec(&invalid)?;
         assert!(
-            checkpoint::read(&mut restored, &plan, &policy, &bytes, 1024 * 1024, None).is_err(),
+            read_checkpoint(&mut restored, &plan, &policy, &bytes, None).is_err(),
             "invalid checkpoint accepted: {change}"
         );
     }
-
     Ok(())
 }
 
 #[test]
-fn history_capacity_admission() -> Result<(), Box<dyn Error>> {
+fn history_capacity_admission() -> TestResult {
     let (case, plan, policy, mut forged) = checkpoint_fixture()?;
     forged
         .pointer_mut("/state/relational_samples/histories/slots")
@@ -58,47 +55,25 @@ fn history_capacity_admission() -> Result<(), Box<dyn Error>> {
         .ok_or("history slots are missing")?
         .push(json!({
             "key": {
-                "source_id": "forged",
-                "scope_json": "scope",
-                "endpoints_json": "{}",
-                "direction": "first_to_second",
-                "framing_rule_json": "framed",
-                "schema_json": "{}"
+                "source_id": "forged", "scope_json": "scope", "endpoints_json": "{}",
+                "direction": "first_to_second", "framing_rule_json": "framed", "schema_json": "{}"
             },
             "signature": [],
             "history": {
-                "version": 3,
-                "max_bytes": 8 * 1024 * 1024,
-                "entry_capacity": 32_768,
-                "sorted_len": 0,
-                "marker_bytes": 0,
-                "entries": [],
-                "complete": true,
-                "limits": null
+                "version": 3, "max_bytes": 8 * MIB, "entry_capacity": 32_768,
+                "sorted_len": 0, "marker_bytes": 0, "entries": [], "complete": true, "limits": null
             }
         }));
     let bytes = serde_json::to_vec(&forged)?;
-    let memory = l2_workbench::job::MemoryBudget::new(4 * 1024 * 1024);
+    let memory = l2_workbench::job::MemoryBudget::new(4 * MIB);
     let mut restored = case.try_clone()?;
-    assert!(
-        checkpoint::read(
-            &mut restored,
-            &plan,
-            &policy,
-            &bytes,
-            1024 * 1024,
-            Some(&memory),
-        )
-        .is_err()
-    );
+    assert!(read_checkpoint(&mut restored, &plan, &policy, &bytes, Some(&memory)).is_err());
     let snapshot = memory.snapshot()?;
-    assert!(snapshot.rejected > 0);
-    assert_eq!(snapshot.used_bytes, 0);
+    assert!(snapshot.rejected > 0 && snapshot.used_bytes == 0);
     Ok(())
 }
 
-fn checkpoint_fixture()
--> Result<(Case, RecoveryPlan, RecoveryExecutionPolicy, Value), Box<dyn Error>> {
+fn checkpoint_fixture() -> TestResult<(Case, RecoveryPlan, RecoveryExecutionPolicy, Value)> {
     let mut case = Case::new();
     case.add_bytes_node("http_body", b"4142", Vec::new(), json!({}))?;
     let plan = RecoveryPlan {
@@ -112,8 +87,7 @@ fn checkpoint_fixture()
     assert!(step(&mut executor, &mut cursor)?);
     assert!(step(&mut executor, &mut cursor)?);
     assert!(executor.coordinator.peek_next_id().is_some());
-    let mut bytes = Vec::new();
-    checkpoint::write(&executor, &cursor, &mut bytes, 1024 * 1024)?;
+    let bytes = write_checkpoint(&executor, &cursor)?;
     let valid = serde_json::from_slice(&bytes)?;
     drop(executor);
     Ok((case, plan, policy, valid))

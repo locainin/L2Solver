@@ -10,66 +10,83 @@ use std::error::Error;
 
 use super::{png, support, zip_support};
 
-#[test]
-fn png_ranges_iend() -> Result<(), Box<dyn Error>> {
-    let png = png::minimal_png()?;
-    let mut input = png.clone();
-    input.extend_from_slice(b"trailing bytes");
-    let result = ArtifactValidator::default().validate(&input);
+type TestResult = Result<(), Box<dyn Error>>;
 
+#[test]
+fn png_and_zip_validation_prove_exact_boundaries_and_reject_bare_signatures() -> TestResult {
+    let validator = ArtifactValidator::default();
+    let img = png::minimal_png()?;
+    let mut input = img.clone();
+    input.extend_from_slice(b"trailing bytes");
     let ArtifactValidationOutcome::Validated {
         format,
         range,
         boundary,
         structure: ArtifactStructure::Png(report),
-    } = result
+    } = validator.validate(&input)
     else {
         return Err("expected structurally validated PNG".into());
     };
-
-    assert_eq!(format, ArtifactValidationFormat::Png);
     assert_eq!(
-        range,
-        FileRange {
-            offset: 0,
-            length: png.len()
-        }
+        (format, range, boundary, report.bytes_after_iend),
+        (
+            ArtifactValidationFormat::Png,
+            FileRange {
+                offset: 0,
+                length: img.len()
+            },
+            ArtifactBoundaryEvidence::PngIend,
+            b"trailing bytes".as_slice(),
+        )
     );
-    assert_eq!(boundary, ArtifactBoundaryEvidence::PngIend);
-    assert_eq!(report.bytes_after_iend, b"trailing bytes");
-    Ok(())
-}
 
-#[test]
-fn png_signature_requires_structure() {
-    let input = PNG_SIGNATURE;
     assert!(matches!(
-        ArtifactValidator::default().validate(&input),
+        validator.validate(&PNG_SIGNATURE),
         ArtifactValidationOutcome::Rejected {
             format: ArtifactValidationFormat::Png,
             reason: ArtifactValidationFailure::Png(PngError::MissingIend),
             ..
         }
     ));
-}
-
-#[test]
-fn zip_signature_requires_structure() {
     assert!(matches!(
-        ArtifactValidator::default().validate(b"PK\x03\x04"),
+        validator.validate(b"PK\x03\x04"),
         ArtifactValidationOutcome::Rejected {
             format: ArtifactValidationFormat::Zip,
             reason: ArtifactValidationFailure::Zip(_),
             ..
         }
     ));
+
+    let zip =
+        zip_support::build_zip(&[zip_support::FixtureEntry::stored(b"member.txt", b"content")])?;
+    let ArtifactValidationOutcome::Validated {
+        format,
+        range,
+        boundary,
+        structure: ArtifactStructure::Zip(report),
+    } = validator.validate(&zip)
+    else {
+        return Err("expected structurally validated ZIP".into());
+    };
+    assert_eq!(
+        (format, range, boundary, report.archive_size),
+        (
+            ArtifactValidationFormat::Zip,
+            FileRange {
+                offset: 0,
+                length: zip.len()
+            },
+            ArtifactBoundaryEvidence::ZipEndRecord,
+            zip.len(),
+        )
+    );
+    Ok(())
 }
 
 #[test]
-fn der_requires_explicit_format() {
-    let der = [0x04, 0x01, 0x7f];
+fn der_explicit_validation_rejection_and_memory_accounting() -> TestResult {
     let validator = ArtifactValidator::default();
-
+    let der = [0x04, 0x01, 0x7f];
     assert!(matches!(
         validator.validate(&der),
         ArtifactValidationOutcome::Unsupported { .. }
@@ -86,29 +103,21 @@ fn der_requires_explicit_format() {
             structure: ArtifactStructure::Der(_),
         }
     ));
-}
-
-#[test]
-fn der_rejection_stays_typed() -> Result<(), Box<dyn Error>> {
-    let der = [0x04, 0x02, 0x7f];
     assert!(matches!(
-        ArtifactValidator::default().validate_as(ArtifactValidationFormat::Der, &der),
+        validator.validate_as(ArtifactValidationFormat::Der, &[0x04, 0x02, 0x7f]),
         ArtifactValidationOutcome::Rejected {
             format: ArtifactValidationFormat::Der,
             reason: ArtifactValidationFailure::Der(DerError::InvalidDer),
             ..
         }
     ));
+
     let budget = MemoryBudget::new(64 * 1024);
     let mut lease = budget.try_reserve(MemoryClass::Publication, 11)?;
     let blocker = budget.try_reserve(MemoryClass::Cache, budget.snapshot()?.limit_bytes - 11)?;
     let valid = [0x30, 0x05, 0x06, 0x03, 0x55, 0x04, 0x03];
     assert!(matches!(
-        ArtifactValidator::default().validate_as_with_memory(
-            ArtifactValidationFormat::Der,
-            &valid,
-            &mut lease,
-        ),
+        validator.validate_as_with_memory(ArtifactValidationFormat::Der, &valid, &mut lease),
         Err(MemoryError::Limit { .. })
     ));
     assert_eq!(lease.bytes(), 11);
@@ -116,11 +125,8 @@ fn der_rejection_stays_typed() -> Result<(), Box<dyn Error>> {
 
     // The second child ends before its declared value can be read
     let truncated = [0x30, 0x04, 0x05, 0x00, 0x05, 0x01];
-    let outcome = ArtifactValidator::default().validate_as_with_memory(
-        ArtifactValidationFormat::Der,
-        &truncated,
-        &mut lease,
-    )?;
+    let outcome =
+        validator.validate_as_with_memory(ArtifactValidationFormat::Der, &truncated, &mut lease)?;
     assert!(matches!(
         outcome,
         ArtifactValidationOutcome::Rejected {
@@ -130,142 +136,82 @@ fn der_rejection_stays_typed() -> Result<(), Box<dyn Error>> {
         }
     ));
     assert_eq!(lease.bytes(), 11);
-    drop(outcome);
-    drop(lease);
+    drop((outcome, lease));
     assert_eq!(budget.snapshot()?.used_bytes, 0);
     Ok(())
 }
 
 #[test]
-fn unsupported_bytes_stay_unsupported() {
-    assert!(matches!(
-        ArtifactValidator::default().validate(b"ordinary bytes"),
-        ArtifactValidationOutcome::Unsupported {
-            input_range: FileRange {
-                offset: 0,
-                length: 14
-            }
-        }
-    ));
-}
-
-#[test]
-fn parser_limit_omits_work() -> Result<(), Box<dyn Error>> {
-    let png = png::minimal_png()?;
-    let limits = ArtifactValidationPolicy {
+fn policy_limits_and_zip_expansion_budget_enforced() -> TestResult {
+    let img = png::minimal_png()?;
+    let png_validator = ArtifactValidator::new(ArtifactValidationPolicy {
         png_limits: PngLimits {
-            max_input_bytes: png.len() - 1,
+            max_input_bytes: img.len() - 1,
             ..PngLimits::default()
         },
         ..ArtifactValidationPolicy::default()
-    };
-    let validator = ArtifactValidator::new(limits)?;
-
+    })?;
     assert!(matches!(
-        validator.validate(&png),
+        png_validator.validate(&img),
         ArtifactValidationOutcome::Omitted {
             format: Some(ArtifactValidationFormat::Png),
-            reason: ArtifactResourceOmissionReason::InputTooLarge {
-                length,
-                maximum
-            },
+            reason: ArtifactResourceOmissionReason::InputTooLarge { length, maximum },
             ..
-        } if length == png.len() && maximum == png.len() - 1
+        } if length == img.len() && maximum == img.len() - 1
     ));
-    Ok(())
-}
 
-#[test]
-fn invalid_policy_is_rejected() {
-    let policy = ArtifactValidationPolicy {
-        der_limits: DerLimits {
-            max_object_bytes: 0,
-            ..DerLimits::default()
-        },
-        ..ArtifactValidationPolicy::default()
-    };
     assert!(matches!(
-        ArtifactValidator::new(policy),
+        ArtifactValidator::new(ArtifactValidationPolicy {
+            der_limits: DerLimits {
+                max_object_bytes: 0,
+                ..DerLimits::default()
+            },
+            ..ArtifactValidationPolicy::default()
+        }),
         Err(ArtifactValidationPolicyError::InvalidLimit {
             field: "DER object bytes"
         })
     ));
-}
 
-#[test]
-fn zip_validates_exact_input() -> Result<(), Box<dyn Error>> {
-    let bytes =
-        zip_support::build_zip(&[zip_support::FixtureEntry::stored(b"member.txt", b"content")])?;
-    let result = ArtifactValidator::default().validate(&bytes);
-
-    let ArtifactValidationOutcome::Validated {
-        format,
-        range,
-        boundary,
-        structure: ArtifactStructure::Zip(report),
-    } = result
-    else {
-        return Err("expected structurally validated ZIP".into());
-    };
-
-    assert_eq!(format, ArtifactValidationFormat::Zip);
-    assert_eq!(
-        range,
-        FileRange {
-            offset: 0,
-            length: bytes.len()
-        }
-    );
-    assert_eq!(boundary, ArtifactBoundaryEvidence::ZipEndRecord);
-    assert_eq!(report.archive_size, bytes.len());
-    Ok(())
-}
-
-#[test]
-fn explicit_zip_validation_consumes_expansion_budget_before_failed_member_data()
--> Result<(), Box<dyn Error>> {
     let content = b"payload whose checksum will fail";
-    let bytes =
+    let bad_zip =
         zip_support::build_zip(&[
             zip_support::FixtureEntry::stored(b"member.txt", content).with_crc(0)
         ])?;
     let mut remaining = content.len();
-
-    let result = ArtifactValidator::default().validate_as_with_zip_budget(
-        ArtifactValidationFormat::Zip,
-        &bytes,
-        &mut remaining,
-    );
-
     let ArtifactValidationOutcome::Validated {
         structure: ArtifactStructure::Zip(report),
         ..
-    } = result
+    } = ArtifactValidator::default().validate_as_with_zip_budget(
+        ArtifactValidationFormat::Zip,
+        &bad_zip,
+        &mut remaining,
+    )
     else {
         return Err("expected ZIP structure with one failed member".into());
     };
-    assert_eq!(remaining, 0);
-    assert_eq!(report.expanded_work_byte_count, content.len());
-    assert_eq!(report.omitted_entry_count, 1);
-    Ok(())
-}
+    assert_eq!(
+        (
+            remaining,
+            report.expanded_work_byte_count,
+            report.omitted_entry_count
+        ),
+        (0, content.len(), 1)
+    );
 
-#[test]
-fn zip_entry_limit_omits() -> Result<(), Box<dyn Error>> {
-    let bytes = zip_support::build_zip(&[
+    let two_zip = zip_support::build_zip(&[
         zip_support::FixtureEntry::stored(b"one", b"1"),
         zip_support::FixtureEntry::stored(b"two", b"2"),
     ])?;
-    let policy = ArtifactValidationPolicy {
+    let zip_validator = ArtifactValidator::new(ArtifactValidationPolicy {
         zip_limits: ZipArtifactLimits {
             max_entries: 1,
             ..ZipArtifactLimits::default()
         },
         ..ArtifactValidationPolicy::default()
-    };
-
+    })?;
     assert!(matches!(
-        ArtifactValidator::new(policy)?.validate(&bytes),
+        zip_validator.validate(&two_zip),
         ArtifactValidationOutcome::Omitted {
             format: Some(ArtifactValidationFormat::Zip),
             reason: ArtifactResourceOmissionReason::ZipEntryLimit { maximum: 1, .. },
@@ -276,10 +222,21 @@ fn zip_entry_limit_omits() -> Result<(), Box<dyn Error>> {
 }
 
 #[test]
-fn executable_boundary_stays_explicit() -> Result<(), Box<dyn Error>> {
-    for bytes in [support::minimal_elf()?, support::minimal_pe()?] {
+fn unsupported_bytes_and_executable_boundaries_remain_explicit() -> TestResult {
+    let validator = ArtifactValidator::default();
+    assert!(matches!(
+        validator.validate(b"ordinary bytes"),
+        ArtifactValidationOutcome::Unsupported {
+            input_range: FileRange {
+                offset: 0,
+                length: 14
+            }
+        }
+    ));
+    let elf = support::minimal_elf()?;
+    for bytes in [&elf, &support::minimal_pe()?] {
         assert!(matches!(
-            ArtifactValidator::default().validate(&bytes),
+            validator.validate(bytes),
             ArtifactValidationOutcome::BoundaryUnproven {
                 format: ArtifactValidationFormat::Elf
                     | ArtifactValidationFormat::PortableExecutable,
@@ -287,15 +244,8 @@ fn executable_boundary_stays_explicit() -> Result<(), Box<dyn Error>> {
             }
         ));
     }
-    Ok(())
-}
-
-#[test]
-fn executable_type_mismatch_unsupported() -> Result<(), Box<dyn Error>> {
-    let bytes = support::minimal_elf()?;
     assert!(matches!(
-        ArtifactValidator::default()
-            .validate_as(ArtifactValidationFormat::PortableExecutable, &bytes),
+        validator.validate_as(ArtifactValidationFormat::PortableExecutable, &elf),
         ArtifactValidationOutcome::Unsupported { .. }
     ));
     Ok(())

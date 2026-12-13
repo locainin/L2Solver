@@ -709,8 +709,10 @@ fn encode_envelope<T: Serialize + ?Sized>(
     limit: u64,
 ) -> Result<String> {
     let limit = usize::try_from(limit).unwrap_or(usize::MAX);
+    let mut bytes = Vec::new();
+    let _ = bytes.try_reserve(limit.min(64 * 1024));
     let mut output = BoundedBytes {
-        bytes: Vec::new(),
+        bytes,
         limit,
         exceeded: false,
     };

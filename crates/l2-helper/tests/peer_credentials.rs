@@ -25,7 +25,7 @@ fn different_peer_snapshots_are_rejected() -> Result<(), Box<dyn std::error::Err
     let socket_dir = tempfile::Builder::new()
         .prefix("l2solver-helper-peer-")
         .tempdir()?;
-    // The random basename keeps the address short even under a deeply nested temporary root
+    // Random basename keeps the abstract address short under deeply nested temp roots
     let socket_name = socket_dir
         .path()
         .file_name()
@@ -41,9 +41,8 @@ fn different_peer_snapshots_are_rejected() -> Result<(), Box<dyn std::error::Err
     bind(&listener, &address)?;
     listen(&listener, 1)?;
 
-    // The child connects after process creation so the kernel records its PID
-    let current_test = env::current_exe()?;
-    let mut child = Command::new(current_test)
+    // Child connects after exec so the kernel records its PID
+    let mut child = Command::new(env::current_exe()?)
         .args([
             "--exact",
             "different_peer_snapshots_are_rejected",
@@ -54,22 +53,20 @@ fn different_peer_snapshots_are_rejected() -> Result<(), Box<dyn std::error::Err
         .stdout(Stdio::null())
         .stderr(Stdio::null())
         .spawn()?;
-
     let data = accept_with(&listener, SocketFlags::CLOEXEC)?;
     let status = child.wait()?;
     assert!(status.success(), "credential test child failed: {status}");
 
     // This channel records the parent as its socketpair-time peer
-    let (control, _control_peer) = socketpair(
+    let (control, _peer) = socketpair(
         AddressFamily::UNIX,
         SocketType::SEQPACKET,
         SocketFlags::CLOEXEC,
         None,
     )?;
-    let result = FrontendTransport::from_owned_fds(data, control);
     assert!(matches!(
-        result,
-        Err(TransportError::Io(error)) if error.kind() == io::ErrorKind::PermissionDenied
+        FrontendTransport::from_owned_fds(data, control),
+        Err(TransportError::Io(e)) if e.kind() == io::ErrorKind::PermissionDenied
     ));
     Ok(())
 }

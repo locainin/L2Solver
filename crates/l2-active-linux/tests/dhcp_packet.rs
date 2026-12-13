@@ -11,69 +11,50 @@ use std::{
     io::{self, Read},
     net::Ipv4Addr,
     num::NonZeroU32,
-    path::Path,
-    process::Command,
     sync::atomic::AtomicBool,
     time::{Duration, Instant},
 };
 
-#[path = "support/child_mode.rs"]
-mod child_mode;
+#[path = "support/probe_fixture.rs"]
+mod support;
 
 const PARENT_TEST: &str = "owned_veth_carries_one_typed_discover_and_correlated_offer";
 
 #[test]
 fn owned_veth_carries_one_typed_discover_and_correlated_offer() -> Result<(), Box<dyn Error>> {
-    if child_mode::selected(PARENT_TEST)? {
+    if support::child_mode::selected(PARENT_TEST)? {
         return owned_namespace_child_performs_one_dhcp_discover();
     }
-    let fixture =
-        Path::new(env!("CARGO_MANIFEST_DIR")).join("../l2-active/tests/dhcp/fixtures/veth.py");
-    let output = Command::new("python3")
-        .arg(fixture)
-        .arg("--")
-        .arg(std::env::current_exe()?)
-        .env(child_mode::ENV, PARENT_TEST)
-        .arg("--exact")
-        .arg(PARENT_TEST)
-        .arg("--nocapture")
-        .env(
-            "L2_TEST_ACTIVE_HELPER",
-            env!("CARGO_BIN_EXE_l2solver-active-helper"),
-        )
-        .output()?;
-    assert!(
-        output.status.success(),
-        "fixture failed: {}",
-        String::from_utf8_lossy(&output.stderr)
-    );
-    assert!(
-        String::from_utf8_lossy(&output.stdout)
-            .contains("request_captured=true offer_captured=true cleanup_confirmed=true")
-    );
-    Ok(())
+    support::run_fixture(
+        "../l2-active/tests/dhcp/fixtures/veth.py",
+        PARENT_TEST,
+        &[],
+        &["request_captured=true offer_captured=true cleanup_confirmed=true"],
+    )
 }
 
 fn owned_namespace_child_performs_one_dhcp_discover() -> Result<(), Box<dyn Error>> {
-    child_mode::assert_owned()?;
+    support::assert_owned()?;
     let selector = InterfaceSelector::new(&std::env::var("L2_TEST_DHCP_INTERFACE")?)?;
     let info = discover(&selector)?;
     assert!(
         info.ipv4_assignments().is_empty(),
         "DHCP discovery must work before IPv4 assignment"
     );
-    let mac = MacAddress::new(info.mac())?;
     let limits = Limits::new(Duration::from_millis(900), 256, 65_536)?;
-    let probe = DhcpProbe::new(mac, fresh_transaction()?, None, limits)?;
-    let helper = std::env::var_os("L2_TEST_ACTIVE_HELPER").ok_or("missing helper")?;
+    let probe = DhcpProbe::new(
+        MacAddress::new(info.mac())?,
+        fresh_transaction()?,
+        None,
+        limits,
+    )?;
     let cancelled = AtomicBool::new(false);
-    let requested = Instant::now() + limits.timeout();
     let mut link = HelperLink::open_dhcp(
-        Path::new(&helper),
+        &support::helper_path()?,
         &selector,
         &info,
         &probe,
-        requested,
+        Instant::now() + limits.timeout(),
         &cancelled,
     )?;
     let deadline = link.deadline();
@@ -87,29 +68,34 @@ fn owned_namespace_child_performs_one_dhcp_discover() -> Result<(), Box<dyn Erro
     assert_eq!(
         link.send(&changed, deadline, &cancelled)
             .err()
-            .map(|error| error.kind()),
+            .map(|e| e.kind()),
         Some(io::ErrorKind::PermissionDenied)
     );
     let report = probe.run_until(&mut link, &cancelled, deadline)?;
-    assert_eq!(report.summary().sent_packets(), 1);
-    assert_eq!(report.summary().sent_bytes(), 342);
+    assert_eq!(
+        (
+            report.summary().sent_packets(),
+            report.summary().sent_bytes()
+        ),
+        (1, 342)
+    );
     assert_eq!(
         report.summary().stop_reason(),
         StopReason::Deadline,
         "report: {report:?}"
     );
     assert_eq!(report.status(), DhcpStatus::Observed, "report: {report:?}");
-    assert!(
-        report
-            .observations()
-            .iter()
-            .any(
-                |offer| offer.server_identifier() == Ipv4Addr::new(192, 0, 2, 1)
-                    && offer.offered_address() == Ipv4Addr::new(192, 0, 2, 10)
-            )
+    assert!(report.observations().iter().any(|offer| {
+        offer.server_identifier() == Ipv4Addr::new(192, 0, 2, 1)
+            && offer.offered_address() == Ipv4Addr::new(192, 0, 2, 10)
+    }));
+    assert_eq!(
+        (
+            report.summary().capture_loss(),
+            report.summary().capture_backlog()
+        ),
+        (Some(0), Some(false))
     );
-    assert_eq!(report.summary().capture_loss(), Some(0));
-    assert_eq!(report.summary().capture_backlog(), Some(false));
     assert_eq!(
         link.send(
             probe.frame(),
@@ -117,7 +103,7 @@ fn owned_namespace_child_performs_one_dhcp_discover() -> Result<(), Box<dyn Erro
             &cancelled
         )
         .err()
-        .map(|error| error.kind()),
+        .map(|e| e.kind()),
         Some(io::ErrorKind::PermissionDenied)
     );
     link.close()?;

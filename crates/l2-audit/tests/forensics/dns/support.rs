@@ -1,7 +1,10 @@
-use super::super::support::ethernet;
-pub(super) use super::super::support::{CLIENT_MAC, FIRST_MAC, SECOND_MAC};
-pub(super) use super::super::support::{TestResult, assert_evidence, assess, captured, tagged};
-use l2_capture::{CaptureMetadata, CapturedFrame, Direction, FcsStatus, InterfaceId};
+pub(super) use super::super::support::{
+    CLIENT_MAC, FIRST_MAC, SECOND_MAC, TestResult, assert_empty, assert_evidence, assert_limited,
+    assess, assess_frames, assess_limit_frames, cap, tagged,
+};
+use super::super::support::{cap_meta, ethernet};
+use l2_audit::Report;
+use l2_capture::{CapturedFrame, FcsStatus};
 
 pub(super) const CLIENT: [u8; 4] = [192, 0, 2, 10];
 pub(super) const OTHER_CLIENT: [u8; 4] = [192, 0, 2, 11];
@@ -9,33 +12,10 @@ pub(super) const RESOLVER: [u8; 4] = [192, 0, 2, 53];
 pub(super) const ANSWER: [u8; 4] = [198, 51, 100, 7];
 pub(super) const CLIENT_PORT: u16 = 53000;
 pub(super) const DNS_PORT: u16 = 53;
-type FixtureResult<T> = Result<T, Box<dyn std::error::Error>>;
+pub(super) type FixRes<T> = Result<T, Box<dyn std::error::Error>>;
 
 pub(super) fn at<T>(values: &[T], index: usize) -> Result<&T, &'static str> {
     values.get(index).ok_or("expected test item is missing")
-}
-
-fn u8_length(length: usize) -> FixtureResult<u8> {
-    Ok(u8::try_from(length)?)
-}
-
-fn u16_length(length: usize) -> FixtureResult<u16> {
-    Ok(u16::try_from(length)?)
-}
-
-fn write_field<const LENGTH: usize>(
-    buffer: &mut [u8],
-    start: usize,
-    value: &[u8; LENGTH],
-) -> FixtureResult<()> {
-    let end = start
-        .checked_add(LENGTH)
-        .ok_or("fixture field range overflow")?;
-    let field = buffer
-        .get_mut(start..end)
-        .ok_or("fixture field is outside the buffer")?;
-    field.copy_from_slice(value);
-    Ok(())
 }
 
 #[derive(Clone)]
@@ -53,28 +33,37 @@ pub(super) struct Record {
     data: Vec<u8>,
 }
 
-pub(super) fn encoded_name(name: &str) -> FixtureResult<Vec<u8>> {
+pub(super) fn enc_name(name: &str) -> FixRes<Vec<u8>> {
     // Keep the original label bytes so case-preservation is testable
     let mut wire = Vec::new();
     for label in name.split('.') {
-        let length = u8_length(label.len())?;
-        assert!(!label.is_empty() && length <= 63);
-        wire.push(length);
+        let len = u8::try_from(label.len())?;
+        assert!(!label.is_empty() && len <= 63);
+        wire.push(len);
         wire.extend_from_slice(label.as_bytes());
     }
     wire.push(0);
     Ok(wire)
 }
 
-pub(super) fn question(name: &str, qtype: u16, qclass: u16) -> FixtureResult<Question> {
+pub(super) fn q(name: &str, qtype: u16, qclass: u16) -> FixRes<Question> {
     Ok(Question {
-        name: encoded_name(name)?,
+        name: enc_name(name)?,
         qtype,
         qclass,
     })
 }
 
-pub(super) const fn record(owner: Vec<u8>, rr_type: u16, class: u16, data: Vec<u8>) -> Record {
+pub(super) fn std_q() -> FixRes<Question> {
+    q("Host.Example", 1, 1)
+}
+
+pub(super) fn q_ptr() -> Vec<u8> {
+    // The first question name begins at message offset twelve
+    vec![0xc0, 0x0c]
+}
+
+pub(super) const fn rec(owner: Vec<u8>, rr_type: u16, class: u16, data: Vec<u8>) -> Record {
     Record {
         owner,
         rr_type,
@@ -84,200 +73,168 @@ pub(super) const fn record(owner: Vec<u8>, rr_type: u16, class: u16, data: Vec<u
     }
 }
 
-pub(super) fn address_record(owner: Vec<u8>, address: [u8; 4]) -> Record {
-    record(owner, 1, 1, address.to_vec())
+pub(super) fn a_ptr(addr: [u8; 4]) -> Record {
+    rec(q_ptr(), 1, 1, addr.to_vec())
 }
 
-pub(super) fn aaaa_record(owner: Vec<u8>, address: [u8; 16]) -> Record {
-    record(owner, 28, 1, address.to_vec())
+pub(super) fn a_rec(owner: &str, addr: [u8; 4]) -> FixRes<Record> {
+    Ok(rec(enc_name(owner)?, 1, 1, addr.to_vec()))
 }
 
-pub(super) fn cname_record(owner: Vec<u8>, target: &str) -> FixtureResult<Record> {
-    Ok(record(owner, 5, 1, encoded_name(target)?))
+pub(super) fn aaaa_ptr(addr: [u8; 16]) -> Record {
+    rec(q_ptr(), 28, 1, addr.to_vec())
 }
 
-pub(super) fn pointer_to_question() -> Vec<u8> {
-    // The first question name begins at message offset twelve
-    vec![0xc0, 0x0c]
+pub(super) fn cname_ptr(target: &str) -> FixRes<Record> {
+    Ok(rec(q_ptr(), 5, 1, enc_name(target)?))
 }
 
-pub(super) fn opt_record(extended_response_code: u8) -> Record {
+pub(super) fn cname_rec(owner: &str, target: &str) -> FixRes<Record> {
+    Ok(rec(enc_name(owner)?, 5, 1, enc_name(target)?))
+}
+
+pub(super) fn opt_rec(ext_rcode: u8) -> Record {
     // The high response-code byte is stored in the OPT TTL prefix
     Record {
         owner: vec![0],
         rr_type: 41,
         class: 1232,
-        ttl: u32::from(extended_response_code) << 24,
+        ttl: u32::from(ext_rcode) << 24,
         data: Vec::new(),
     }
 }
 
-pub(super) fn dns_message(
+pub(super) fn dns_full(
     id: u16,
     flags: u16,
-    questions: &[Question],
-    answers: &[Record],
-    authorities: &[Record],
-    additionals: &[Record],
-) -> FixtureResult<Vec<u8>> {
-    let section_counts = [
-        questions.len(),
-        answers.len(),
-        authorities.len(),
-        additionals.len(),
-    ];
-    let mut message = Vec::new();
-    message.extend_from_slice(&id.to_be_bytes());
-    message.extend_from_slice(&flags.to_be_bytes());
-    for count in section_counts {
-        message.extend_from_slice(&u16_length(count)?.to_be_bytes());
+    qs: &[Question],
+    ans: &[Record],
+    auth: &[Record],
+    add: &[Record],
+) -> FixRes<Vec<u8>> {
+    let mut m = Vec::new();
+    m.extend_from_slice(&id.to_be_bytes());
+    m.extend_from_slice(&flags.to_be_bytes());
+    for count in [qs.len(), ans.len(), auth.len(), add.len()] {
+        m.extend_from_slice(&u16::try_from(count)?.to_be_bytes());
     }
-    for question in questions {
-        message.extend_from_slice(&question.name);
-        message.extend_from_slice(&question.qtype.to_be_bytes());
-        message.extend_from_slice(&question.qclass.to_be_bytes());
+    for item in qs {
+        m.extend_from_slice(&item.name);
+        m.extend_from_slice(&item.qtype.to_be_bytes());
+        m.extend_from_slice(&item.qclass.to_be_bytes());
     }
-    // DNS records are serialized in answer, authority, then additional order
-    for record in answers.iter().chain(authorities).chain(additionals) {
-        message.extend_from_slice(&record.owner);
-        message.extend_from_slice(&record.rr_type.to_be_bytes());
-        message.extend_from_slice(&record.class.to_be_bytes());
-        message.extend_from_slice(&record.ttl.to_be_bytes());
-        message.extend_from_slice(&u16_length(record.data.len())?.to_be_bytes());
-        message.extend_from_slice(&record.data);
+    for r in ans.iter().chain(auth).chain(add) {
+        m.extend_from_slice(&r.owner);
+        m.extend_from_slice(&r.rr_type.to_be_bytes());
+        m.extend_from_slice(&r.class.to_be_bytes());
+        m.extend_from_slice(&r.ttl.to_be_bytes());
+        m.extend_from_slice(&u16::try_from(r.data.len())?.to_be_bytes());
+        m.extend_from_slice(&r.data);
     }
-    Ok(message)
+    Ok(m)
 }
 
-pub(super) fn ipv4_udp_frame(
-    source: [u8; 4],
-    destination: [u8; 4],
-    source_port: u16,
-    destination_port: u16,
-    payload: &[u8],
-) -> FixtureResult<Vec<u8>> {
-    ipv4_udp_frame_with_macs(
-        source,
-        destination,
-        source_port,
-        destination_port,
-        payload,
-        CLIENT_MAC,
-        SECOND_MAC,
-    )
+pub(super) fn dns_msg(id: u16, flags: u16, qs: &[Question], ans: &[Record]) -> FixRes<Vec<u8>> {
+    dns_full(id, flags, qs, ans, &[], &[])
 }
 
-pub(super) fn ipv4_udp_frame_with_macs(
-    source: [u8; 4],
-    destination: [u8; 4],
-    source_port: u16,
-    destination_port: u16,
-    payload: &[u8],
-    source_mac: [u8; 6],
-    destination_mac: [u8; 6],
-) -> FixtureResult<Vec<u8>> {
-    let udp_len = 8 + payload.len();
-    let ip_len = 20 + udp_len;
-    let mut udp = Vec::with_capacity(udp_len);
-    udp.extend_from_slice(&source_port.to_be_bytes());
-    udp.extend_from_slice(&destination_port.to_be_bytes());
-    udp.extend_from_slice(&u16_length(udp_len)?.to_be_bytes());
-    udp.extend_from_slice(&[0, 0]);
-    udp.extend_from_slice(payload);
+fn udp_seg(ports: (u16, u16), payload: &[u8]) -> FixRes<Vec<u8>> {
+    let len = 8 + payload.len();
+    let mut u = Vec::with_capacity(len);
+    u.extend_from_slice(&ports.0.to_be_bytes());
+    u.extend_from_slice(&ports.1.to_be_bytes());
+    u.extend_from_slice(&u16::try_from(len)?.to_be_bytes());
+    u.extend_from_slice(&[0, 0]);
+    u.extend_from_slice(payload);
+    Ok(u)
+}
 
-    let mut ip = vec![0x45, 0, 0, 0, 0, 1, 0, 0, 64, 17, 0, 0];
-    write_field(&mut ip, 2, &u16_length(ip_len)?.to_be_bytes())?;
-    ip.extend_from_slice(&source);
-    ip.extend_from_slice(&destination);
+pub(super) fn udp4_macs(
+    ips: ([u8; 4], [u8; 4]),
+    ports: (u16, u16),
+    payload: &[u8],
+    macs: ([u8; 6], [u8; 6]),
+) -> FixRes<Vec<u8>> {
+    let udp = udp_seg(ports, payload)?;
+    let [hi, lo] = u16::try_from(20 + udp.len())?.to_be_bytes();
+    let mut ip = vec![0x45, 0, hi, lo, 0, 1, 0, 0, 64, 17, 0, 0];
+    ip.extend_from_slice(&ips.0);
+    ip.extend_from_slice(&ips.1);
     ip.extend_from_slice(&udp);
-    Ok(ethernet(source_mac, destination_mac, 0x0800, &ip))
+    Ok(ethernet(macs.0, macs.1, 0x0800, &ip))
 }
 
-pub(super) fn ipv4_tcp_frame(payload: &[u8]) -> FixtureResult<Vec<u8>> {
+pub(super) fn udp4(ips: ([u8; 4], [u8; 4]), ports: (u16, u16), payload: &[u8]) -> FixRes<Vec<u8>> {
+    udp4_macs(ips, ports, payload, (CLIENT_MAC, SECOND_MAC))
+}
+
+pub(super) fn tcp4(payload: &[u8]) -> FixRes<Vec<u8>> {
     // A single TCP segment is only a boundary check, not a reassembled DNS message
-    let tcp_len = 20 + payload.len();
-    let ip_len = 20 + tcp_len;
-    let mut tcp = Vec::with_capacity(tcp_len);
-    tcp.extend_from_slice(&0x01bb_u16.to_be_bytes());
-    tcp.extend_from_slice(&DNS_PORT.to_be_bytes());
-    tcp.extend_from_slice(&[0, 0, 0, 1, 0, 0, 0, 0, 0x50, 0x18]);
-    tcp.extend_from_slice(&[0x10, 0, 0, 0, 0, 0]);
-    tcp.extend_from_slice(payload);
-    let mut ip = vec![0x45, 0, 0, 0, 0, 1, 0, 0, 64, 6, 0, 0];
-    write_field(&mut ip, 2, &u16_length(ip_len)?.to_be_bytes())?;
+    let [hi, lo] = u16::try_from(40 + payload.len())?.to_be_bytes();
+    let mut ip = vec![0x45, 0, hi, lo, 0, 1, 0, 0, 64, 6, 0, 0];
     ip.extend_from_slice(&CLIENT);
     ip.extend_from_slice(&RESOLVER);
-    ip.extend_from_slice(&tcp);
+    ip.extend_from_slice(&[
+        0x01, 0xbb, 0, 53, 0, 0, 0, 1, 0, 0, 0, 0, 0x50, 0x18, 0x10, 0, 0, 0, 0, 0,
+    ]);
+    ip.extend_from_slice(payload);
     Ok(ethernet(CLIENT_MAC, SECOND_MAC, 0x0800, &ip))
 }
 
-pub(super) fn ipv6_udp_frame(
-    source: [u8; 16],
-    destination: [u8; 16],
-    source_port: u16,
-    destination_port: u16,
+pub(super) fn udp6(
+    ips: ([u8; 16], [u8; 16]),
+    ports: (u16, u16),
     payload: &[u8],
-) -> FixtureResult<Vec<u8>> {
-    let udp_len = 8 + payload.len();
-    let mut udp = Vec::with_capacity(udp_len);
-    udp.extend_from_slice(&source_port.to_be_bytes());
-    udp.extend_from_slice(&destination_port.to_be_bytes());
-    udp.extend_from_slice(&u16_length(udp_len)?.to_be_bytes());
-    udp.extend_from_slice(&[0, 0]);
-    udp.extend_from_slice(payload);
-
-    let mut ip = vec![0x60, 0, 0, 0, 0, 0, 17, 64];
-    write_field(&mut ip, 4, &u16_length(udp_len)?.to_be_bytes())?;
-    ip.extend_from_slice(&source);
-    ip.extend_from_slice(&destination);
+) -> FixRes<Vec<u8>> {
+    let udp = udp_seg(ports, payload)?;
+    let [hi, lo] = u16::try_from(udp.len())?.to_be_bytes();
+    let mut ip = vec![0x60, 0, 0, 0, hi, lo, 17, 64];
+    ip.extend_from_slice(&ips.0);
+    ip.extend_from_slice(&ips.1);
     ip.extend_from_slice(&udp);
     Ok(ethernet(CLIENT_MAC, SECOND_MAC, 0x86dd, &ip))
 }
 
-pub(super) fn captured_in(
-    bytes: Vec<u8>,
-    section: u32,
-    interface: u32,
-) -> FixtureResult<CapturedFrame> {
-    let length = u32::try_from(bytes.len())?;
-    Ok(CapturedFrame::new(
-        bytes,
-        CaptureMetadata::new(
-            InterfaceId {
-                section,
-                index: interface,
-            },
-            length,
-            None,
-            None,
-            Direction::Unknown,
-            None,
-            FcsStatus::Unknown,
-        ),
-    )?)
+pub(super) fn cap_in(bytes: Vec<u8>, section: u32, index: u32) -> FixRes<CapturedFrame> {
+    cap_meta(bytes, (section, index), None, FcsStatus::Unknown)
 }
 
-pub(super) fn client_use(source: [u8; 4], destination: [u8; 4]) -> FixtureResult<Vec<u8>> {
-    ipv4_udp_frame(source, destination, 40000, 443, &[])
+pub(super) fn use_ip(src: [u8; 4], dst: [u8; 4]) -> FixRes<Vec<u8>> {
+    udp4((src, dst), (40000, 443), &[])
 }
 
-pub(super) fn standard_question() -> FixtureResult<Question> {
-    question("Host.Example", 1, 1)
+pub(super) fn q_frame(id: u16, qs: &[Question]) -> FixRes<Vec<u8>> {
+    udp4(
+        (CLIENT, RESOLVER),
+        (CLIENT_PORT, DNS_PORT),
+        &dns_msg(id, 0x0100, qs, &[])?,
+    )
 }
 
-pub(super) fn query(id: u16, questions: &[Question]) -> FixtureResult<Vec<u8>> {
-    let message = dns_message(id, 0x0100, questions, &[], &[], &[])?;
-    ipv4_udp_frame(CLIENT, RESOLVER, CLIENT_PORT, DNS_PORT, &message)
+pub(super) fn r_frame(id: u16, flags: u16, qs: &[Question], ans: &[Record]) -> FixRes<Vec<u8>> {
+    udp4(
+        (RESOLVER, CLIENT),
+        (DNS_PORT, CLIENT_PORT),
+        &dns_msg(id, flags, qs, ans)?,
+    )
 }
 
-pub(super) fn response(
-    id: u16,
-    questions: &[Question],
-    answers: &[Record],
-    flags: u16,
-    authorities: &[Record],
-    additionals: &[Record],
-) -> FixtureResult<Vec<u8>> {
-    let message = dns_message(id, flags, questions, answers, authorities, additionals)?;
-    ipv4_udp_frame(RESOLVER, CLIENT, DNS_PORT, CLIENT_PORT, &message)
+pub(super) fn std_query(id: u16) -> FixRes<Vec<u8>> {
+    q_frame(id, &[std_q()?])
+}
+
+pub(super) fn std_resp(id: u16, ans: &[Record]) -> FixRes<Vec<u8>> {
+    r_frame(id, 0x8180, &[std_q()?], ans)
+}
+
+pub(super) fn std_ans(id: u16) -> FixRes<Vec<u8>> {
+    std_resp(id, &[a_ptr(ANSWER)])
+}
+
+pub(super) fn run_exchange(id: u16, ans: &[Record], uses: &[([u8; 4], [u8; 4])]) -> FixRes<Report> {
+    let mut frames = vec![std_query(id)?, std_resp(id, ans)?];
+    for &(src, dst) in uses {
+        frames.push(use_ip(src, dst)?);
+    }
+    assess_frames(frames)
 }

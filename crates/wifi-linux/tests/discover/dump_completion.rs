@@ -11,39 +11,23 @@ fn done(flags: u16, code: i32) -> Nl80211Error {
     header.flags = flags;
     let mut done = DoneMessage::default();
     done.code = code;
-    let payload = NetlinkPayload::Done(done);
-    let message: NetlinkMessage<GenlMessage<Nl80211Message>> = NetlinkMessage::new(header, payload);
-    Nl80211Error::UnexpectedMessage(message)
+    let msg: NetlinkMessage<GenlMessage<Nl80211Message>> =
+        NetlinkMessage::new(header, NetlinkPayload::Done(done));
+    Nl80211Error::UnexpectedMessage(msg)
 }
 
 #[test]
-fn ordinary_stream_not_complete_dump() -> Result<(), Box<dyn Error>> {
-    let Err(error) = validate_dump_termination(None) else {
-        return Err("EOF unexpectedly completed the dump".into());
-    };
-    assert!(error.to_string().contains("without NLMSG_DONE"));
-    Ok(())
-}
-
-#[test]
-fn explicit_successful_completes_dump() {
+fn dump_termination_variants() -> Result<(), Box<dyn Error>> {
     assert_eq!(validate_dump_termination(Some(done(0, 0))), Ok(()));
-}
-
-#[test]
-fn interrupted_not_claim_complete_dump() -> Result<(), Box<dyn Error>> {
-    let Err(error) = validate_dump_termination(Some(done(NLM_F_DUMP_INTR, 0))) else {
-        return Err("interrupted dump unexpectedly completed".into());
-    };
-    assert!(error.to_string().contains("interrupted"));
-    Ok(())
-}
-
-#[test]
-fn nonzero_status_not_complete_dump() -> Result<(), Box<dyn Error>> {
-    let Err(error) = validate_dump_termination(Some(done(0, -4))) else {
-        return Err("failed dump unexpectedly completed".into());
-    };
-    assert!(error.to_string().contains("status -4"));
+    for (input, needle) in [
+        (None, "without NLMSG_DONE"),
+        (Some(done(NLM_F_DUMP_INTR, 0)), "interrupted"),
+        (Some(done(0, -4)), "status -4"),
+    ] {
+        let Err(error) = validate_dump_termination(input) else {
+            return Err(format!("unexpectedly completed for {needle}").into());
+        };
+        assert!(error.to_string().contains(needle));
+    }
     Ok(())
 }

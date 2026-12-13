@@ -13,33 +13,30 @@ use std::{
     time::{Duration, Instant},
 };
 
-#[path = "support/child_mode.rs"]
-mod child_mode;
+#[path = "support/probe_fixture.rs"]
+mod support;
 
+const FIXTURE: &str = "../l2-active/tests/ndp/fixtures/veth.py";
+const MARKER: &str = "request_captured=true advertisement_captured=true cleanup_confirmed=true";
 const PARENT_TEST: &str = "owned_veth_carries_one_typed_link_local_solicitation_and_advertisement";
 
 #[test]
 fn ndp_fixture_witnesses_synthetic_exchange_and_cleanup() -> Result<(), Box<dyn Error>> {
-    let fixture =
-        Path::new(env!("CARGO_MANIFEST_DIR")).join("../l2-active/tests/ndp/fixtures/veth.py");
+    let fixture = Path::new(env!("CARGO_MANIFEST_DIR")).join(FIXTURE);
     let output = Command::new("python3").arg(fixture).output()?;
+    let stdout = String::from_utf8_lossy(&output.stdout);
     assert!(
         output.status.success(),
-        "fixture self-check failed: {} {}",
-        String::from_utf8_lossy(&output.stdout),
+        "fixture self-check failed: {stdout} {}",
         String::from_utf8_lossy(&output.stderr)
     );
-    assert!(
-        String::from_utf8_lossy(&output.stdout)
-            .contains("request_captured=true advertisement_captured=true cleanup_confirmed=true")
-    );
+    assert!(stdout.contains(MARKER));
     Ok(())
 }
 
 #[test]
 fn ndp_fixture_rejects_a_command_that_sends_no_solicitation() -> Result<(), Box<dyn Error>> {
-    let fixture =
-        Path::new(env!("CARGO_MANIFEST_DIR")).join("../l2-active/tests/ndp/fixtures/veth.py");
+    let fixture = Path::new(env!("CARGO_MANIFEST_DIR")).join(FIXTURE);
     let output = Command::new("python3")
         .arg(fixture)
         .args(["--", "python3", "-c", "pass"])
@@ -55,7 +52,7 @@ fn ndp_fixture_rejects_a_command_that_sends_no_solicitation() -> Result<(), Box<
 #[test]
 fn owned_veth_carries_one_typed_link_local_solicitation_and_advertisement()
 -> Result<(), Box<dyn Error>> {
-    if child_mode::selected(PARENT_TEST)? {
+    if support::child_mode::selected(PARENT_TEST)? {
         return owned_namespace_child_performs_one_link_local_ndp_probe();
     }
     run_owned_veth(None)
@@ -70,62 +67,34 @@ fn owned_veth_counts_only_frames_admitted_by_the_ndp_filter() -> Result<(), Box<
 }
 
 fn run_owned_veth(filter_noise: Option<&str>) -> Result<(), Box<dyn Error>> {
-    let fixture =
-        Path::new(env!("CARGO_MANIFEST_DIR")).join("../l2-active/tests/ndp/fixtures/veth.py");
-    let mut command = Command::new("python3");
-    command
-        .arg(fixture)
-        .arg("--")
-        .arg(std::env::current_exe()?)
-        .env(child_mode::ENV, PARENT_TEST)
-        .args(["--exact", PARENT_TEST, "--nocapture"])
-        .env(
-            "L2_TEST_ACTIVE_HELPER",
-            env!("CARGO_BIN_EXE_l2solver-active-helper"),
-        );
-    if let Some(candidate) = filter_noise {
-        command.env("L2_TEST_NDP_FILTER_NOISE", candidate);
-    } else {
-        command.env_remove("L2_TEST_NDP_FILTER_NOISE");
+    let witness = filter_noise.map(|c| format!("filter_noise_witnessed={c}"));
+    let mut markers = vec![MARKER];
+    if let Some(ref w) = witness {
+        markers.push(w);
     }
-    let output = command.output()?;
-    assert!(
-        output.status.success(),
-        "fixture {filter_noise:?} failed: {} {}",
-        String::from_utf8_lossy(&output.stdout),
-        String::from_utf8_lossy(&output.stderr)
-    );
-    assert!(
-        String::from_utf8_lossy(&output.stdout)
-            .contains("request_captured=true advertisement_captured=true cleanup_confirmed=true")
-    );
-    if let Some(candidate) = filter_noise {
-        assert!(
-            String::from_utf8_lossy(&output.stdout)
-                .contains(&format!("filter_noise_witnessed={candidate}"))
-        );
-    }
-    Ok(())
+    support::run_fixture(
+        FIXTURE,
+        PARENT_TEST,
+        &[("L2_TEST_NDP_FILTER_NOISE", filter_noise)],
+        &markers,
+    )
 }
 
 fn owned_namespace_child_performs_one_link_local_ndp_probe() -> Result<(), Box<dyn Error>> {
-    child_mode::assert_owned()?;
+    support::assert_owned()?;
     let selector = InterfaceSelector::new(&std::env::var("L2_TEST_NDP_INTERFACE")?)?;
     let info = ndp::discover(&selector)?;
-    let source: Ipv6Addr = "fe80::1".parse()?;
-    let target: Ipv6Addr = "fe80::2".parse()?;
+    let (source, target): (Ipv6Addr, Ipv6Addr) = ("fe80::1".parse()?, "fe80::2".parse()?);
     let peer_mac = MacAddress::new([2, 0, 0, 0, 0, 2])?;
     let limits = Limits::new(Duration::from_millis(900), 128, 65_536)?;
     let probe = ndp::prepare(&info, Some(source), target, Some(peer_mac), limits)?;
-    let helper = std::env::var_os("L2_TEST_ACTIVE_HELPER").ok_or("missing helper")?;
     let cancelled = AtomicBool::new(false);
-    let requested = Instant::now() + limits.timeout();
     let mut link = HelperLink::open_ndp(
-        Path::new(&helper),
+        &support::helper_path()?,
         &selector,
         &info,
         &probe,
-        requested,
+        Instant::now() + limits.timeout(),
         &cancelled,
     )?;
     let deadline = link.deadline();
@@ -136,12 +105,17 @@ fn owned_namespace_child_performs_one_link_local_ndp_probe() -> Result<(), Box<d
     assert_eq!(
         link.send(&changed, deadline, &cancelled)
             .err()
-            .map(|error| error.kind()),
+            .map(|e| e.kind()),
         Some(io::ErrorKind::PermissionDenied)
     );
     let report = probe.run_until(&mut link, &cancelled, deadline)?;
-    assert_eq!(report.summary().sent_packets(), 1);
-    assert_eq!(report.summary().sent_bytes(), 86);
+    assert_eq!(
+        (
+            report.summary().sent_packets(),
+            report.summary().sent_bytes()
+        ),
+        (1, 86)
+    );
     assert_eq!(
         report.summary().stop_reason(),
         StopReason::Deadline,
@@ -161,8 +135,13 @@ fn owned_namespace_child_performs_one_link_local_ndp_probe() -> Result<(), Box<d
             && item.source_ip() == target
             && item.frame().metadata().linux_interface() == Some(info.interface().identity())
     }));
-    assert_eq!(report.summary().capture_loss(), Some(0));
-    assert_eq!(report.summary().capture_backlog(), Some(false));
+    assert_eq!(
+        (
+            report.summary().capture_loss(),
+            report.summary().capture_backlog()
+        ),
+        (Some(0), Some(false))
+    );
     assert_eq!(
         link.send(
             probe.frame(),
@@ -170,7 +149,7 @@ fn owned_namespace_child_performs_one_link_local_ndp_probe() -> Result<(), Box<d
             &cancelled
         )
         .err()
-        .map(|error| error.kind()),
+        .map(|e| e.kind()),
         Some(io::ErrorKind::PermissionDenied)
     );
     link.close()?;

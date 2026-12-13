@@ -2,50 +2,35 @@ use std::thread;
 use std::time::Duration;
 
 use l2_helper::{
-    FrontendClient, HelperError, HelperReply, HelperReplyKind, InterfaceBindingRequest, SessionId,
+    FrontendClient, HelperError, HelperReplyKind, InterfaceBindingRequest, SessionId,
     TransportError,
 };
-use l2_helper_protocol::{MessageKind, decode};
+use l2_helper_protocol::MessageKind;
 
 use super::{delayed, wire};
 
 #[test]
-fn pending_cancel_workload_control_ack() -> wire::TestResult {
+fn pending_cancel_and_close_ack_lifecycle() -> wire::TestResult {
     let Some((frontend, data, control)) = delayed::pair()? else {
         return Ok(());
     };
     let session = SessionId::new([81; 16])?;
     let client = FrontendClient::with_reply_timeout(frontend, session, Duration::from_secs(1))?;
-    let cancel_client = client.try_clone()?;
-    let cancel = thread::spawn(move || cancel_client.cancel());
-    let bytes = wire::receive(&control)?;
-    let request = decode(&bytes)?;
-
-    let workload = client.try_clone()?;
-    let workload = thread::spawn(move || workload.hello());
+    let (c_cancel, c_work) = (client.try_clone()?, client.try_clone()?);
+    let cancel = thread::spawn(move || c_cancel.cancel());
+    let (_, seq) = wire::recv_kind_seq(&control)?;
+    let workload = thread::spawn(move || c_work.hello());
     assert!(matches!(
-        workload.join().map_err(|_| "workload worker panicked")?,
+        workload.join().map_err(|_| "workload panicked")?,
         Err(HelperError::SessionStopping)
     ));
     wire::no_request(&data);
-
-    wire::send_bytes(
-        &control,
-        &wire::encoded(&HelperReply::empty(
-            HelperReplyKind::Cancelled,
-            session,
-            request.sequence(),
-        )?)?,
-    )?;
+    wire::send_empty(&control, HelperReplyKind::Cancelled, session, seq)?;
     assert_eq!(
-        cancel.join().map_err(|_| "cancel worker panicked")??,
+        cancel.join().map_err(|_| "cancel panicked")??,
         HelperReplyKind::Cancelled
     );
-    Ok(())
-}
 
-#[test]
-fn close_ack_clone_api_locally() -> wire::TestResult {
     let Some((frontend, data, control)) = delayed::pair()? else {
         return Ok(());
     };
@@ -53,33 +38,16 @@ fn close_ack_clone_api_locally() -> wire::TestResult {
     let client = FrontendClient::with_reply_timeout(frontend, session, Duration::from_secs(1))?;
     let clone = client.try_clone()?;
     let close_worker = thread::spawn(move || client.close());
-    let bytes = wire::receive(&data)?;
-    let request = decode(&bytes)?;
-    assert_eq!(request.kind(), MessageKind::Close);
-    wire::send_bytes(
-        &data,
-        &wire::encoded(&HelperReply::empty(
-            HelperReplyKind::Closed,
-            session,
-            request.sequence(),
-        )?)?,
-    )?;
+    let (kind, seq) = wire::recv_kind_seq(&data)?;
+    assert_eq!(kind, MessageKind::Close);
+    wire::send_empty(&data, HelperReplyKind::Closed, session, seq)?;
     assert_eq!(
-        close_worker.join().map_err(|_| "close worker panicked")??,
+        close_worker.join().map_err(|_| "close panicked")??,
         HelperReplyKind::Closed
     );
 
     let binding = InterfaceBindingRequest::new(1, 2, 83, 1)?;
-    assert!(matches!(clone.hello(), Err(HelperError::SessionClosed)));
-    assert!(matches!(
-        clone.open_receive(binding),
-        Err(HelperError::SessionClosed)
-    ));
-    assert!(matches!(
-        clone.receive_next(),
-        Err(HelperError::SessionClosed)
-    ));
-    assert!(matches!(clone.close(), Err(HelperError::SessionClosed)));
+    wire::assert_workload_rejected(&clone, binding, |e| matches!(e, HelperError::SessionClosed));
     assert!(matches!(clone.cancel(), Err(HelperError::SessionClosed)));
     wire::no_request(&data);
     wire::no_request(&control);
@@ -87,13 +55,16 @@ fn close_ack_clone_api_locally() -> wire::TestResult {
 }
 
 #[test]
-fn peer_closed_session_later_workload() -> wire::TestResult {
+fn peer_closed_and_would_block_recovery() -> wire::TestResult {
     let Some((frontend, data, _control)) = delayed::pair()? else {
         return Ok(());
     };
     drop(data);
-    let session = SessionId::new([84; 16])?;
-    let client = FrontendClient::with_reply_timeout(frontend, session, Duration::from_millis(20))?;
+    let client = FrontendClient::with_reply_timeout(
+        frontend,
+        SessionId::new([84; 16])?,
+        Duration::from_millis(20),
+    )?;
     assert!(matches!(
         client.hello(),
         Err(HelperError::Transport(TransportError::PeerClosed))
@@ -102,27 +73,11 @@ fn peer_closed_session_later_workload() -> wire::TestResult {
         client.try_clone()?.hello(),
         Err(HelperError::SessionPoisoned)
     ));
-    Ok(())
-}
 
-#[test]
-fn workload_would_block_retryable_healthy() -> wire::TestResult {
     let Some((frontend, data, control)) = delayed::pair()? else {
         return Ok(());
     };
-    let mut saturated = false;
-    for _ in 0..10_000 {
-        match frontend.try_send(&[0x5a]) {
-            Ok(()) => {}
-            Err(TransportError::WouldBlock) => {
-                saturated = true;
-                break;
-            }
-            Err(error) => return Err(error.into()),
-        }
-    }
-    assert!(saturated, "data queue did not reach its bounded capacity");
-
+    wire::saturate(|| frontend.try_send(&[0x5a]), "data")?;
     let session = SessionId::new([85; 16])?;
     let client = FrontendClient::with_reply_timeout(frontend, session, Duration::from_secs(1))?;
     assert!(matches!(
@@ -131,18 +86,10 @@ fn workload_would_block_retryable_healthy() -> wire::TestResult {
     ));
     wire::drain(&data)?;
     let worker = thread::spawn(move || client.hello());
-    let bytes = wire::receive(&data)?;
-    let request = decode(&bytes)?;
-    wire::send_bytes(
-        &data,
-        &wire::encoded(&HelperReply::empty(
-            HelperReplyKind::Ready,
-            session,
-            request.sequence(),
-        )?)?,
-    )?;
+    let (_, seq) = wire::recv_kind_seq(&data)?;
+    wire::send_empty(&data, HelperReplyKind::Ready, session, seq)?;
     assert_eq!(
-        worker.join().map_err(|_| "workload worker panicked")??,
+        worker.join().map_err(|_| "workload panicked")??,
         HelperReplyKind::Ready
     );
     drop(control);

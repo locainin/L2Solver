@@ -33,23 +33,24 @@ fn samples() -> [RelationalRecordSample<'static>; 4] {
     })
 }
 
-fn cancel_after_first_action<'a>(
-    job: &'a Job,
-    checks: &'a Cell<usize>,
-) -> impl FnMut() -> Result<(), RelationalTransformError> + 'a {
-    move || {
+fn check_cancelled<T>(
+    label: &str,
+    run: impl FnOnce(
+        &mut dyn FnMut() -> Result<(), RelationalTransformError>,
+    ) -> Result<T, RelationalTransformError>,
+) {
+    let job = Job::new(label);
+    let checks = Cell::new(0);
+    let mut hook = || {
         checks.set(checks.get() + 1);
         if checks.get() == 2 {
             job.request_cancel();
         }
         job.check_cancelled().map_err(Into::into)
-    }
-}
-
-fn assert_cancelled<T>(result: &Result<T, RelationalTransformError>, checks: &Cell<usize>) {
+    };
     assert!(
         matches!(
-            result,
+            run(&mut hook),
             Err(RelationalTransformError::Job(JobError::Cancelled))
         ),
         "preparation must stop at the first requested cancellation"
@@ -58,96 +59,47 @@ fn assert_cancelled<T>(result: &Result<T, RelationalTransformError>, checks: &Ce
 }
 
 #[test]
-fn session_grouping_stops_between_messages() {
-    let job = Job::new("cancel session grouping");
-    let checks = Cell::new(0);
-    let result = group_sessions(
-        &samples(),
-        RelationalTransformLimits::default(),
-        &mut cancel_after_first_action(&job, &checks),
-    );
-    assert_cancelled(&result, &checks);
-}
-
-#[test]
-fn selector_indexing_stops_inside_one_message() -> TestResult {
+fn preparation_stages_stop_promptly_on_cancellation() -> TestResult {
     let samples = samples();
     let limits = RelationalTransformLimits::default();
-    let groups = group_sessions(&samples, limits, &mut || Ok(()))?;
-    let job = Job::new("cancel selector indexing");
-    let checks = Cell::new(0);
-    let result = build_selector_indexes(
-        &samples,
-        &groups,
-        limits,
-        &mut cancel_after_first_action(&job, &checks),
-    );
-    assert_cancelled(&result, &checks);
-    Ok(())
-}
 
-#[test]
-fn common_selector_intersection_stops_between_selectors() -> TestResult {
-    let samples = samples();
-    let limits = RelationalTransformLimits::default();
+    // 1. Session grouping stops between messages
+    check_cancelled("cancel session grouping", |mut hook| {
+        group_sessions(&samples, limits, &mut hook)
+    });
+
+    // 2. Selector indexing stops inside one message
     let groups = group_sessions(&samples, limits, &mut || Ok(()))?;
+    check_cancelled("cancel selector indexing", |mut hook| {
+        build_selector_indexes(&samples, &groups, limits, &mut hook)
+    });
+
+    // 3. Common selector intersection stops between selectors
     let indexes = build_selector_indexes(&samples, &groups, limits, &mut || Ok(()))?;
-    let job = Job::new("cancel selector intersection");
-    let checks = Cell::new(0);
-    let result = shared_selectors(&indexes, &mut cancel_after_first_action(&job, &checks));
-    assert_cancelled(&result, &checks);
-    Ok(())
-}
+    check_cancelled("cancel selector intersection", |mut hook| {
+        shared_selectors(&indexes, &mut hook)
+    });
 
-#[test]
-fn seed_locator_generation_stops_inside_one_selector() -> TestResult {
-    let samples = samples();
-    let limits = RelationalTransformLimits::default();
-    let groups = group_sessions(&samples, limits, &mut || Ok(()))?;
-    let indexes = build_selector_indexes(&samples, &groups, limits, &mut || Ok(()))?;
+    // 4. Seed and payload locator generation each stop inside one shared selector
     let selectors = shared_selectors(&indexes, &mut || Ok(()))?;
     assert_eq!(
         selectors.len(),
         1,
         "the control must use one shared selector"
     );
-    let job = Job::new("cancel seed locators");
-    let checks = Cell::new(0);
-    let result = seed_locators(
-        &samples,
-        &groups,
-        &indexes,
-        &selectors,
-        limits,
-        &mut cancel_after_first_action(&job, &checks),
-    );
-    assert_cancelled(&result, &checks);
-    Ok(())
-}
-
-#[test]
-fn payload_locator_generation_stops_inside_one_selector() -> TestResult {
-    let samples = samples();
-    let limits = RelationalTransformLimits::default();
-    let groups = group_sessions(&samples, limits, &mut || Ok(()))?;
-    let indexes = build_selector_indexes(&samples, &groups, limits, &mut || Ok(()))?;
-    let selectors = shared_selectors(&indexes, &mut || Ok(()))?;
-    assert_eq!(
-        selectors.len(),
-        1,
-        "the control must use one shared selector"
-    );
-    let job = Job::new("cancel payload locators");
-    let checks = Cell::new(0);
-    let result = payload_locators(
-        &samples,
-        &groups,
-        &indexes,
-        &selectors,
-        limits,
-        limits.max_locator_candidates,
-        &mut cancel_after_first_action(&job, &checks),
-    );
-    assert_cancelled(&result, &checks);
+    check_cancelled("cancel seed locators", |mut hook| {
+        seed_locators(&samples, &groups, &indexes, &selectors, limits, &mut hook)
+    });
+    check_cancelled("cancel payload locators", |mut hook| {
+        payload_locators(
+            &samples,
+            &groups,
+            &indexes,
+            &selectors,
+            limits,
+            limits.max_locator_candidates,
+            &mut hook,
+        )
+    });
     Ok(())
 }

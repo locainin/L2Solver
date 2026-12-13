@@ -5,87 +5,97 @@ pub enum ByteOrder {
     Big,
 }
 
-pub fn put_u16(output: &mut Vec<u8>, value: u16, order: ByteOrder) {
-    let bytes = match order {
-        ByteOrder::Little => value.to_le_bytes(),
-        ByteOrder::Big => value.to_be_bytes(),
-    };
-    output.extend_from_slice(&bytes);
+impl ByteOrder {
+    #[must_use]
+    pub const fn u16(self, v: u16) -> [u8; 2] {
+        match self {
+            Self::Little => v.to_le_bytes(),
+            Self::Big => v.to_be_bytes(),
+        }
+    }
+
+    #[must_use]
+    pub const fn u32(self, v: u32) -> [u8; 4] {
+        match self {
+            Self::Little => v.to_le_bytes(),
+            Self::Big => v.to_be_bytes(),
+        }
+    }
+
+    #[must_use]
+    pub const fn u64(self, v: u64) -> [u8; 8] {
+        match self {
+            Self::Little => v.to_le_bytes(),
+            Self::Big => v.to_be_bytes(),
+        }
+    }
 }
 
-pub fn put_u32(output: &mut Vec<u8>, value: u32, order: ByteOrder) {
-    let bytes = match order {
-        ByteOrder::Little => value.to_le_bytes(),
-        ByteOrder::Big => value.to_be_bytes(),
-    };
-    output.extend_from_slice(&bytes);
-}
-
-pub fn put_u64(output: &mut Vec<u8>, value: u64, order: ByteOrder) {
-    let bytes = match order {
-        ByteOrder::Little => value.to_le_bytes(),
-        ByteOrder::Big => value.to_be_bytes(),
-    };
-    output.extend_from_slice(&bytes);
-}
-
-#[must_use]
-pub fn section_header_without_options(order: ByteOrder, section_length: i64) -> Vec<u8> {
-    let mut body = Vec::new();
-    put_u32(&mut body, 0x1a2b_3c4d, order);
-    put_u16(&mut body, 1, order);
-    put_u16(&mut body, 0, order);
-    put_u64(
-        &mut body,
-        u64::from_ne_bytes(section_length.to_ne_bytes()),
-        order,
-    );
-    block(order, 0x0a0d_0d0a, &body)
+pub fn extend_padded(out: &mut Vec<u8>, bytes: &[u8]) {
+    out.extend_from_slice(bytes);
+    out.resize(out.len() + (4 - bytes.len() % 4) % 4, 0);
 }
 
 #[must_use]
-pub fn interface_without_options(order: ByteOrder, snaplen: u32) -> Vec<u8> {
-    let mut body = Vec::new();
-    put_u16(&mut body, 1, order);
-    put_u16(&mut body, 0, order);
-    put_u32(&mut body, snaplen, order);
-    block(order, 1, &body)
+pub fn shb_body(o: ByteOrder, len: i64) -> Vec<u8> {
+    let mut b = Vec::with_capacity(16);
+    b.extend(o.u32(0x1a2b_3c4d));
+    b.extend(o.u16(1));
+    b.extend(o.u16(0));
+    b.extend(o.u64(u64::from_ne_bytes(len.to_ne_bytes())));
+    b
+}
+
+#[must_use]
+pub fn section_header_without_options(o: ByteOrder, len: i64) -> Vec<u8> {
+    block(o, 0x0a0d_0d0a, &shb_body(o, len))
+}
+
+#[must_use]
+pub fn idb_body(o: ByteOrder, link: u16, snaplen: u32) -> Vec<u8> {
+    let mut b = Vec::with_capacity(8);
+    b.extend(o.u16(link));
+    b.extend(o.u16(0));
+    b.extend(o.u32(snaplen));
+    b
+}
+
+#[must_use]
+pub fn interface_without_options(o: ByteOrder, snaplen: u32) -> Vec<u8> {
+    block(o, 1, &idb_body(o, 1, snaplen))
+}
+
+#[must_use]
+pub fn epb_body(o: ByteOrder, id: u32, ts: u64, bytes: &[u8], orig: u32) -> Vec<u8> {
+    let mut b = Vec::with_capacity(20 + bytes.len() + 3);
+    b.extend(o.u32(id));
+    b.extend(o.u32(u32::try_from(ts >> 32).unwrap_or_default()));
+    b.extend(o.u32(u32::try_from(ts & u64::from(u32::MAX)).unwrap_or_default()));
+    b.extend(o.u32(u32::try_from(bytes.len()).unwrap_or_default()));
+    b.extend(o.u32(orig));
+    // Packet alignment belongs to the block body even when no options follow
+    extend_padded(&mut b, bytes);
+    b
 }
 
 #[must_use]
 pub fn enhanced_packet_without_options(
-    order: ByteOrder,
-    interface_id: u32,
-    timestamp: u64,
+    o: ByteOrder,
+    id: u32,
+    ts: u64,
     bytes: &[u8],
-    original_len: u32,
+    orig: u32,
 ) -> Vec<u8> {
-    let padding = (4 - bytes.len() % 4) % 4;
-    let mut body = Vec::new();
-    put_u32(&mut body, interface_id, order);
-    let timestamp_high = u32::try_from(timestamp >> 32).unwrap_or_default();
-    put_u32(&mut body, timestamp_high, order);
-    let timestamp_low = u32::try_from(timestamp & u64::from(u32::MAX)).unwrap_or_default();
-    put_u32(&mut body, timestamp_low, order);
-    put_u32(
-        &mut body,
-        u32::try_from(bytes.len()).unwrap_or_default(),
-        order,
-    );
-    put_u32(&mut body, original_len, order);
-    body.extend_from_slice(bytes);
-    // Packet alignment belongs to the block body even when no options follow
-    body.resize(body.len() + padding, 0);
-    block(order, 6, &body)
+    block(o, 6, &epb_body(o, id, ts, bytes, orig))
 }
 
 #[must_use]
-pub fn block(order: ByteOrder, block_type: u32, body: &[u8]) -> Vec<u8> {
+pub fn block(o: ByteOrder, block_type: u32, body: &[u8]) -> Vec<u8> {
     let total = u32::try_from(body.len() + 12).unwrap_or_default();
-    let mut output = Vec::with_capacity(usize::try_from(total).unwrap_or_default());
-    put_u32(&mut output, block_type, order);
-    put_u32(&mut output, total, order);
-    output.extend_from_slice(body);
-    put_u32(&mut output, total, order);
-    output
+    let mut out = Vec::with_capacity(usize::try_from(total).unwrap_or_default());
+    out.extend(o.u32(block_type));
+    out.extend(o.u32(total));
+    out.extend_from_slice(body);
+    out.extend(o.u32(total));
+    out
 }

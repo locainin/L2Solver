@@ -14,16 +14,20 @@ use super::{VlanProtocol, decode::decode_link};
 const INDEX: u32 = 7;
 const PARENT: u32 = 4;
 
+fn vlan_info(items: Vec<InfoVlan>) -> LinkAttribute {
+    LinkAttribute::LinkInfo(vec![
+        LinkInfo::Kind(InfoKind::Vlan),
+        LinkInfo::Data(InfoData::Vlan(items)),
+    ])
+}
+
 fn vlan_attributes(id: u16, protocol: WireProtocol) -> Vec<LinkAttribute> {
     vec![
         LinkAttribute::Link(PARENT),
-        LinkAttribute::LinkInfo(vec![
-            LinkInfo::Kind(InfoKind::Vlan),
-            LinkInfo::Data(InfoData::Vlan(vec![
-                InfoVlan::Id(id),
-                InfoVlan::Protocol(protocol),
-                InfoVlan::Flags((VlanFlags::ReorderHdr, VlanFlags::all())),
-            ])),
+        vlan_info(vec![
+            InfoVlan::Id(id),
+            InfoVlan::Protocol(protocol),
+            InfoVlan::Flags((VlanFlags::ReorderHdr, VlanFlags::all())),
         ]),
     ]
 }
@@ -48,10 +52,15 @@ fn extracts_single_vlan_identifier_protocol_and_parent() -> Result<(), Box<dyn E
     ] {
         let info = decode_link(&encode(INDEX, vlan_attributes(id, wire)), INDEX)?
             .ok_or("VLAN metadata missing")?;
-        assert_eq!(info.id, id);
-        assert_eq!(info.protocol, expected);
-        assert_eq!(info.parent_ifindex, PARENT);
-        assert!(info.reorders_headers);
+        assert_eq!(
+            (
+                info.id,
+                info.protocol,
+                info.parent_ifindex,
+                info.reorders_headers
+            ),
+            (id, expected, PARENT, true)
+        );
     }
     Ok(())
 }
@@ -64,83 +73,68 @@ fn reports_mutable_reorder_header_state_and_rejects_duplicates() -> Result<(), B
             InfoVlan::Protocol(WireProtocol::Ieee8021Q),
         ];
         attrs.extend(flags);
-        vec![
-            LinkAttribute::Link(PARENT),
-            LinkAttribute::LinkInfo(vec![
-                LinkInfo::Kind(InfoKind::Vlan),
-                LinkInfo::Data(InfoData::Vlan(attrs)),
-            ]),
-        ]
+        encode(INDEX, vec![LinkAttribute::Link(PARENT), vlan_info(attrs)])
     };
-    let none = decode_link(&encode(INDEX, make(vec![])), INDEX)?.ok_or("missing VLAN")?;
-    assert!(!none.reorders_headers);
+    assert!(
+        !decode_link(&make(vec![]), INDEX)?
+            .ok_or("missing VLAN")?
+            .reorders_headers
+    );
     let other = InfoVlan::Flags((VlanFlags::Gvrp, VlanFlags::all()));
-    let non_reorder =
-        decode_link(&encode(INDEX, make(vec![other.clone()])), INDEX)?.ok_or("missing VLAN")?;
-    assert!(!non_reorder.reorders_headers);
-    assert!(decode_link(&encode(INDEX, make(vec![other.clone(), other])), INDEX).is_err());
+    assert!(
+        !decode_link(&make(vec![other.clone()]), INDEX)?
+            .ok_or("missing VLAN")?
+            .reorders_headers
+    );
+    assert!(decode_link(&make(vec![other.clone(), other]), INDEX).is_err());
     Ok(())
 }
 
 #[test]
 fn ordinary_links_are_not_reported_as_vlan() -> Result<(), Box<dyn Error>> {
-    let plain = encode(INDEX, vec![]);
-    let veth = encode(
-        INDEX,
-        vec![LinkAttribute::LinkInfo(vec![LinkInfo::Kind(
-            InfoKind::Veth,
-        )])],
-    );
-    assert_eq!(decode_link(&plain, INDEX)?, None);
-    assert_eq!(decode_link(&veth, INDEX)?, None);
+    let veth = vec![LinkAttribute::LinkInfo(vec![LinkInfo::Kind(
+        InfoKind::Veth,
+    )])];
+    assert_eq!(decode_link(&encode(INDEX, vec![]), INDEX)?, None);
+    assert_eq!(decode_link(&encode(INDEX, veth), INDEX)?, None);
     Ok(())
 }
 
 #[test]
 fn rejects_incomplete_duplicate_and_invalid_vlan_metadata() {
-    let info = |items| {
-        LinkAttribute::LinkInfo(vec![
-            LinkInfo::Kind(InfoKind::Vlan),
-            LinkInfo::Data(InfoData::Vlan(items)),
-        ])
-    };
     let id = || InfoVlan::Id(37);
-    let protocol = || InfoVlan::Protocol(WireProtocol::Ieee8021Q);
-    let cases = [
-        vec![info(vec![id(), protocol()])],
-        vec![LinkAttribute::Link(0), info(vec![id(), protocol()])],
-        vec![LinkAttribute::Link(INDEX), info(vec![id(), protocol()])],
+    let proto = || InfoVlan::Protocol(WireProtocol::Ieee8021Q);
+    let valid = || vlan_info(vec![id(), proto()]);
+    for attributes in [
+        vec![valid()],
+        vec![LinkAttribute::Link(0), valid()],
+        vec![LinkAttribute::Link(INDEX), valid()],
         vec![
             LinkAttribute::Link(PARENT),
             LinkAttribute::Link(PARENT),
-            info(vec![id(), protocol()]),
+            valid(),
         ],
-        vec![LinkAttribute::Link(PARENT), info(vec![protocol()])],
-        vec![LinkAttribute::Link(PARENT), info(vec![id()])],
+        vec![LinkAttribute::Link(PARENT), vlan_info(vec![proto()])],
+        vec![LinkAttribute::Link(PARENT), vlan_info(vec![id()])],
         vec![
             LinkAttribute::Link(PARENT),
-            info(vec![InfoVlan::Id(4095), protocol()]),
-        ],
-        vec![
-            LinkAttribute::Link(PARENT),
-            info(vec![id(), id(), protocol()]),
+            vlan_info(vec![InfoVlan::Id(4095), proto()]),
         ],
         vec![
             LinkAttribute::Link(PARENT),
-            info(vec![id(), protocol(), protocol()]),
+            vlan_info(vec![id(), id(), proto()]),
+        ],
+        vec![
+            LinkAttribute::Link(PARENT),
+            vlan_info(vec![id(), proto(), proto()]),
         ],
         vec![
             LinkAttribute::Link(PARENT),
             LinkAttribute::LinkNetNsId(0),
-            info(vec![id(), protocol()]),
+            valid(),
         ],
-        vec![
-            LinkAttribute::Link(PARENT),
-            info(vec![id(), protocol()]),
-            info(vec![id(), protocol()]),
-        ],
-    ];
-    for attributes in cases {
+        vec![LinkAttribute::Link(PARENT), valid(), valid()],
+    ] {
         assert!(decode_link(&encode(INDEX, attributes), INDEX).is_err());
     }
 }
