@@ -144,3 +144,30 @@ fn each_fixed_profile_produces_a_bounded_forward_only_program() -> Result<(), Bo
     }
     Ok(())
 }
+
+#[test]
+fn router_dhcpv6_and_canary_profiles_produce_bounded_programs() -> Result<(), Box<dyn Error>> {
+    let limits = Limits::new(Duration::from_secs(3), 256, 65_536)?;
+    let mac = MacAddress::new([2, 0, 0, 0, 0, 1])?;
+    let link_local = "fe80::1".parse::<Ipv6Addr>()?;
+    let router = l2_active::router::RouterProbe::new(mac, link_local, None, limits)?;
+    let dhcpv6 = l2_active::dhcpv6::Dhcpv6Probe::new(mac, link_local, [1, 2, 3], None, limits)?;
+    let canary_tx = l2_active::canary::CanaryTx::from_payload(
+        mac,
+        l2_active::canary::BROADCAST_MAC,
+        [0xab; l2_canary::WIRE_LEN],
+        limits,
+    )?;
+    let extended = [
+        Intent::router_solicit(&router)?,
+        Intent::dhcpv6(&dhcpv6)?,
+        Intent::listen(mac, limits, ListenKind::Canary),
+        Intent::canary_tx(&canary_tx)?,
+    ];
+    for intent in extended {
+        let instructions = super::instructions(&intent)?;
+        assert_ne!(instructions, [] as [rscap::filter::BpfInstruction; 0]);
+        assert!(instructions.len() <= super::MAX_INSTRUCTIONS);
+    }
+    Ok(())
+}

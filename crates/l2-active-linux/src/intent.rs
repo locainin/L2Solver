@@ -11,7 +11,10 @@ mod ndp_tests;
 mod dot1x_tests;
 
 use crate::{InterfaceInfo, select_arp_source};
-use l2_active::{ArpProbe, Limits, NdpProbe, dhcp::DhcpProbe, dot1x::Dot1xProbe};
+use l2_active::{
+    ArpProbe, Limits, NdpProbe, canary::CanaryTx, dhcp::DhcpProbe, dhcpv6::Dhcpv6Probe,
+    dot1x::Dot1xProbe, router::RouterProbe,
+};
 use l2_onpath::MacAddress;
 use std::{
     io,
@@ -30,6 +33,7 @@ pub enum ListenKind {
     Vtp,
     Mpls,
     Isl,
+    Canary,
 }
 
 /// Only these typed operations can be reconstructed by the worker
@@ -49,6 +53,17 @@ pub enum IntentKind {
     },
     Listen(ListenKind),
     Dot1x,
+    RouterSolicit {
+        source: Ipv6Addr,
+    },
+    Dhcpv6 {
+        source: Ipv6Addr,
+        transaction: [u8; 3],
+    },
+    CanaryTx {
+        destination: [u8; 6],
+        payload: [u8; l2_canary::WIRE_LEN],
+    },
 }
 
 /// One typed operation and the exact bytes admitted for its single send
@@ -107,6 +122,41 @@ impl Intent {
         })
     }
 
+    pub fn router_solicit(probe: &RouterProbe) -> io::Result<Self> {
+        Ok(Self {
+            kind: IntentKind::RouterSolicit {
+                source: probe.source_ip(),
+            },
+            source_mac: probe.source_mac(),
+            limits: probe.limits(),
+            frame: crate::buffer::copy(probe.frame())?,
+        })
+    }
+
+    pub fn dhcpv6(probe: &Dhcpv6Probe) -> io::Result<Self> {
+        Ok(Self {
+            kind: IntentKind::Dhcpv6 {
+                source: probe.source_ip(),
+                transaction: probe.transaction(),
+            },
+            source_mac: probe.source_mac(),
+            limits: probe.limits(),
+            frame: crate::buffer::copy(probe.frame())?,
+        })
+    }
+
+    pub fn canary_tx(tx: &CanaryTx) -> io::Result<Self> {
+        Ok(Self {
+            kind: IntentKind::CanaryTx {
+                destination: tx.destination(),
+                payload: *tx.payload(),
+            },
+            source_mac: tx.source_mac(),
+            limits: tx.limits(),
+            frame: crate::buffer::copy(tx.frame())?,
+        })
+    }
+
     pub const fn listen(source_mac: MacAddress, limits: Limits, kind: ListenKind) -> Self {
         Self {
             kind: IntentKind::Listen(kind),
@@ -143,6 +193,10 @@ impl Intent {
             IntentKind::Listen(ListenKind::Vtp) => 10,
             IntentKind::Listen(ListenKind::Mpls) => 11,
             IntentKind::Listen(ListenKind::Isl) => 12,
+            IntentKind::RouterSolicit { .. } => 13,
+            IntentKind::Dhcpv6 { .. } => 14,
+            IntentKind::Listen(ListenKind::Canary) => 15,
+            IntentKind::CanaryTx { .. } => 16,
         }
     }
 
@@ -170,11 +224,14 @@ impl Intent {
         } else {
             validate_ethernet(info, self.source_mac, &self.frame)?;
         }
-        // Listening and EAPOL group replies both require multicast reception
+        // Listening and IPv6/EAPOL group replies require multicast reception
         let needs_multicast = self
             .listen_kind()
-            .is_some_and(|kind| kind != ListenKind::Mpls)
-            || matches!(self.kind, IntentKind::Dot1x);
+            .is_some_and(|kind| !matches!(kind, ListenKind::Mpls | ListenKind::Canary))
+            || matches!(
+                self.kind,
+                IntentKind::Dot1x | IntentKind::RouterSolicit { .. } | IntentKind::Dhcpv6 { .. }
+            );
         if needs_multicast && info.flags() & 0x1000 == 0 {
             return Err(io::Error::new(
                 io::ErrorKind::Unsupported,

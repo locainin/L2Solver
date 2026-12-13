@@ -7,11 +7,14 @@ use crate::{
 };
 use l2_active::{
     ActiveLink, ArpProbe, Limits, NdpProbe, PreSendUsage, ReceiveEvent,
+    canary::{CanaryMonitor, CanaryTx},
     dhcp::DhcpProbe,
+    dhcpv6::Dhcpv6Probe,
     dot1x::Dot1xProbe,
     first_hop::{hsrp::HsrpMonitor, vrrp::VrrpMonitor},
     isl::IslMonitor,
     mpls::MplsMonitor,
+    router::RouterProbe,
     switching::{dtp::DtpMonitor, vtp::VtpMonitor},
 };
 use l2_capture::{
@@ -391,6 +394,106 @@ impl HelperLink {
             selector,
             expected,
             listen_intent(expected, monitor.limits(), ListenKind::Isl),
+            requested_deadline,
+            cancelled,
+        )
+    }
+
+    /// Launch one helper for a fixed IPv6 Router Solicitation on the selected interface
+    ///
+    /// # Errors
+    /// Returns launch, credential, admission, multicast membership, or capability errors
+    pub fn open_router(
+        executable: &Path,
+        selector: &InterfaceSelector,
+        expected: &crate::ndp::NdpInterfaceInfo,
+        probe: &RouterProbe,
+        requested_deadline: Instant,
+        cancelled: &AtomicBool,
+    ) -> io::Result<Self> {
+        Self::open_operation(
+            executable,
+            selector,
+            expected.interface(),
+            Intent::router_solicit(probe),
+            requested_deadline,
+            cancelled,
+        )
+    }
+
+    /// Launch one helper for a fixed `DHCPv6` Solicit on the selected interface
+    ///
+    /// # Errors
+    /// Returns launch, credential, admission, or capability errors
+    pub fn open_dhcpv6(
+        executable: &Path,
+        selector: &InterfaceSelector,
+        expected: &crate::ndp::NdpInterfaceInfo,
+        probe: &Dhcpv6Probe,
+        requested_deadline: Instant,
+        cancelled: &AtomicBool,
+    ) -> io::Result<Self> {
+        Self::open_operation(
+            executable,
+            selector,
+            expected.interface(),
+            Intent::dhcpv6(probe),
+            requested_deadline,
+            cancelled,
+        )
+    }
+
+    /// Launch a receive-only helper for authenticated `l2-canary` frames (`EtherType 0x88b5`)
+    ///
+    /// # Errors
+    /// Returns launch, credential, admission, or capability errors
+    pub fn open_canary_listen(
+        executable: &Path,
+        selector: &InterfaceSelector,
+        expected: &InterfaceInfo,
+        monitor: &CanaryMonitor,
+        requested_deadline: Instant,
+        cancelled: &AtomicBool,
+    ) -> io::Result<Self> {
+        let intent = if monitor.receiver_mac().bytes() == expected.mac() {
+            Ok(Intent::listen(
+                monitor.receiver_mac(),
+                monitor.limits(),
+                ListenKind::Canary,
+            ))
+        } else {
+            Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "canary receiver MAC does not match the selected interface",
+            ))
+        };
+        Self::open_operation(
+            executable,
+            selector,
+            expected,
+            intent,
+            requested_deadline,
+            cancelled,
+        )
+    }
+
+    /// Launch one transmit helper for an authenticated `l2-canary` frame
+    ///
+    /// # Errors
+    /// Returns launch, credential, admission, or capability errors
+    pub fn open_canary_tx(
+        executable: &Path,
+        selector: &InterfaceSelector,
+        expected: &InterfaceInfo,
+        tx: &CanaryTx,
+        requested_deadline: Instant,
+        cancelled: &AtomicBool,
+    ) -> io::Result<Self> {
+        Self::open_operation(
+            executable,
+            selector,
+            expected,
+            Intent::canary_tx(tx),
             requested_deadline,
             cancelled,
         )
@@ -819,6 +922,23 @@ fn open_record(
         }
         IntentKind::Listen(_) => {}
         IntentKind::Dot1x => writer.u8(1),
+        IntentKind::RouterSolicit { source } => {
+            writer.bytes(&source.octets());
+        }
+        IntentKind::Dhcpv6 {
+            source,
+            transaction,
+        } => {
+            writer.bytes(&source.octets());
+            writer.bytes(transaction);
+        }
+        IntentKind::CanaryTx {
+            destination,
+            payload,
+        } => {
+            writer.bytes(destination);
+            writer.bytes(payload);
+        }
     }
     writer.u32(u32::try_from(intent.limits().timeout().as_millis()).map_err(io::Error::other)?);
     writer.u32(intent.limits().max_received_packets());
