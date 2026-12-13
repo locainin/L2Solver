@@ -11,7 +11,7 @@ pub(super) fn html(report: &Aggregate<'_>, out: &mut impl Write) -> io::Result<(
         report.analysis_complete
     )?;
     out.write_all(b"<table><tr><th>Sensor<th>Kind<th>Complete<th>Frames<th>Findings<th>Exposures")?;
-    for s in &report.sensors {
+    for s in report.sensors {
         out.write_all(b"<tr><th>")?;
         html_report::escaped(out, s.label)?;
         writeln!(
@@ -21,7 +21,7 @@ pub(super) fn html(report: &Aggregate<'_>, out: &mut impl Write) -> io::Result<(
         )?;
     }
     out.write_all(b"</table><h2>Report digests</h2><ul>")?;
-    for s in &report.sensors {
+    for s in report.sensors {
         out.write_all(b"<li>")?;
         html_report::escaped(out, s.label)?;
         write!(out, " <code>{}</code></li>", s.sha256)?;
@@ -64,7 +64,7 @@ pub(super) fn csv(report: &Aggregate<'_>, out: &mut impl Write) -> io::Result<()
         out,
         "sensor,kind,complete,frames,findings,exposures,sha256,peer,relation,identical_report,min_overlap_ms,max_overlap_ms"
     )?;
-    for s in &report.sensors {
+    for s in report.sensors {
         writeln!(
             out,
             "{},{},{},{},{},{},{},,,,,",
