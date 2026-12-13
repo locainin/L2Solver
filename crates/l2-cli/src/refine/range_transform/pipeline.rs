@@ -38,9 +38,9 @@ pub(in crate::refine) fn reserve_stream_object(
     memory.try_reserve(MemoryClass::Executor, STREAM_METADATA_BYTES)
 }
 
-pub(super) struct StreamObject {
-    pub(super) observation: Observation,
-    pub(super) derived: DerivedFile,
+pub(in crate::refine) struct StreamObject {
+    pub(in crate::refine) observation: Observation,
+    pub(in crate::refine) derived: DerivedFile,
 }
 
 pub(in crate::refine) struct StreamContext<'a> {
@@ -222,7 +222,7 @@ pub(super) fn transform_source(
     )
 }
 
-fn transform_object(
+pub(in crate::refine) fn transform_object(
     context: &mut StreamContext<'_>,
     object: &StreamObject,
     operation: &Operation,
