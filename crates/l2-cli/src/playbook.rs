@@ -248,6 +248,7 @@ pub fn run(path: &Path, check: bool, output: &mut impl Write) -> Result<RunOutco
                 RunOutcome::Completed => "completed",
                 RunOutcome::Incomplete => "incomplete",
                 RunOutcome::Findings => "findings",
+                #[cfg(any(feature = "workbench", feature = "live"))]
                 RunOutcome::Interrupted => "interrupted",
             }
         } else {

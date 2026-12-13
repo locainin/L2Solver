@@ -42,6 +42,11 @@ const INCOMPLETE: &str = "Assessment, collection, export, or workbench result is
 const INCOMPLETE: &str = "Assessment or collection result is incomplete";
 
 fn root_help() -> String {
+    let findings = if cfg!(any(feature = "workbench", feature = "live")) {
+        "Active findings, findings"
+    } else {
+        "Findings"
+    };
     format!(
         r"{EXAMPLES}
 
@@ -50,7 +55,7 @@ Exit status:
   1  Runtime, I/O, or internal failure
   2  Usage error
   3  {INCOMPLETE}
-  4  Active findings, findings with --fail-on-findings/--ci, or baseline changes with --fail-on-change
+  4  {findings} with --fail-on-findings/--ci, or baseline changes with --fail-on-change
 130  Command interrupted"
     )
 }
@@ -93,6 +98,7 @@ enum TopCommand {
     #[command(flatten)]
     Operations(super::Operations),
     /// Run a bounded active network operation
+    #[cfg(any(feature = "workbench", feature = "live"))]
     Active(l2_active_cli::ActiveArgs),
     /// Combine two to sixteen labeled wired or Wi-Fi assessment reports
     Aggregate(super::AggregateOptions),
@@ -530,6 +536,7 @@ pub fn command() -> clap::Command {
 impl TopCommand {
     fn finish(self) -> Result<Command, clap::Error> {
         match self {
+            #[cfg(any(feature = "workbench", feature = "live"))]
             Self::Active(arguments) => Ok(Command::Active(arguments)),
             Self::Operations(options) => Ok(Command::Operations(options)),
             Self::Aggregate(options) => Ok(Command::Aggregate(options)),

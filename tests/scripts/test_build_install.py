@@ -314,5 +314,7 @@ def test_small_profile_dependency_tree(script_loader, profile):
     packages = {line.split()[0] for line in builder.output(*command).splitlines()}
     assert "l2-cli" in packages
     assert ("l2-live" in packages) == (profile == "lean")
+    if profile == "reporting":
+        assert packages.isdisjoint({"l2-active-cli", "l2-active-linux", "l2-active", "wifi-linux"})
     assert packages.isdisjoint({"l2-workbench", "rusqlite", "libsqlite3-sys", "tikv-jemallocator",
                                 "tikv-jemalloc-sys", "rayon", "indicatif", "ratatui"})

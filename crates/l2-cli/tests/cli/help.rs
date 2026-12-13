@@ -27,9 +27,11 @@ fn long_help_points_developer_namespace() -> Result<(), Box<dyn std::error::Erro
     } else {
         "3  Assessment or collection result is incomplete"
     }));
-    assert!(text.contains(
+    assert!(text.contains(if cfg!(any(feature = "workbench", feature = "live")) {
         "4  Active findings, findings with --fail-on-findings/--ci, or baseline changes with --fail-on-change"
-    ));
+    } else {
+        "4  Findings with --fail-on-findings/--ci, or baseline changes with --fail-on-change"
+    }));
     assert!(text.contains("130  Command interrupted"));
     assert!(!text.contains("3  Assessment incomplete"));
     assert!(!text.contains("4  Confirmed findings when --fail-on-findings is selected"));
