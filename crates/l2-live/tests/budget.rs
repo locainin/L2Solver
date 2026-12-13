@@ -69,6 +69,11 @@ fn selected_duration_controls_exact_deadline() {
     let duration = Duration::from_secs(75);
     let mut budget = Budget::new(2, duration, start);
 
+    assert_eq!(
+        budget.remaining_duration(start + Duration::from_secs(74)),
+        Duration::from_secs(1)
+    );
+    assert_eq!(budget.remaining_duration(start + duration), Duration::ZERO);
     assert_eq!(budget.poll(start + Duration::from_secs(74)), None);
     assert_eq!(budget.poll(start + duration), Some(StopReason::Deadline));
 }

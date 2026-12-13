@@ -1,4 +1,4 @@
-//! Validate borrowed libpcap data before allocating retained capture evidence
+//! Validate borrowed packet data before allocating retained capture evidence
 
 use l2_capture::{
     CaptureMetadata, CapturedFrame, Direction, InterfaceId, LinkType, LinuxInterfaceIdentity,
@@ -6,7 +6,10 @@ use l2_capture::{
 };
 use std::io;
 
-/// Validate borrowed libpcap data with the selected checked data-link identity
+/// Validate borrowed packet data with the selected checked data-link identity
+///
+/// # Errors
+/// Returns an error for inconsistent lengths or an invalid kernel timestamp
 pub fn capture_with_link_type<Seconds, Fraction>(
     source: LinuxInterfaceIdentity,
     link_type: LinkType,
@@ -25,14 +28,10 @@ where
         return Err(io::Error::other("live frame exceeds capture limit"));
     }
     if usize::try_from(captured).map_err(io::Error::other)? != bytes.len() {
-        return Err(io::Error::other(
-            "libpcap captured length disagrees with data",
-        ));
+        return Err(io::Error::other("captured length disagrees with data"));
     }
     if captured > original {
-        return Err(io::Error::other(
-            "libpcap captured length exceeds original length",
-        ));
+        return Err(io::Error::other("captured length exceeds original length"));
     }
     let metadata = CaptureMetadata::new(
         InterfaceId {
