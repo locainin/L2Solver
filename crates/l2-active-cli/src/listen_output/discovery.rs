@@ -11,8 +11,7 @@ use serde::Serialize;
 
 use super::collection::{Collection, Diagnostics, FrameView, Operation};
 use crate::{
-    ActiveOutcome, Error, OutputFormat,
-    mac::format_mac,
+    ActiveOutcome, Error, OutputFormat, format_mac,
     report_common::{Evidence, frame_hex},
 };
 

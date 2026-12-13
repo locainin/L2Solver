@@ -14,18 +14,16 @@ use l2_active_linux::VlanInfo;
 use serde::Serialize;
 
 use super::{
-    ActiveOutcome, DhcpProbeArgs, Error, OutputFormat,
-    interface_view::InterfaceView,
-    mac::format_mac,
-    report_common::{self, Evidence, LimitsView, QualityView, SendMode},
+    ActiveOutcome, DhcpProbeArgs, Error, OutputFormat, format_mac,
+    report_common::{
+        self, CapturedFrameView, Evidence, ProbeHeader, expected_match_label, map_entries,
+    },
 };
 
 const LIMITATION: &str = "DHCP offers and server identifiers are unauthenticated claims; a matching offer does not establish freshness or protection, and silence is inconclusive";
 
 #[derive(Serialize)]
 struct Scope<'a> {
-    #[serde(flatten)]
-    interface: InterfaceView<'a>,
     source_mac: String,
     transaction_id: u32,
     expected_servers: Option<&'a [Ipv4Addr]>,
@@ -41,23 +39,14 @@ struct Offer {
     relay_ip: Ipv4Addr,
     udp_checksum_present: bool,
     matches_expected: Option<bool>,
-    captured_bytes: usize,
-    original_bytes: u32,
-    frame_hex: String,
+    #[serde(flatten)]
+    frame: CapturedFrameView,
 }
 
 #[derive(Serialize)]
-struct Report<'a> {
-    operation: &'static str,
-    status: &'static str,
-    completion: &'static str,
-    scope: Scope<'a>,
-    limits: LimitsView,
-    #[serde(flatten)]
-    quality: QualityView,
+struct Body {
     authenticated: bool,
     offers: Vec<Offer>,
-    limitation: &'static str,
 }
 
 pub fn write(
@@ -69,26 +58,35 @@ pub fn write(
     format: OutputFormat,
     output: &mut impl Write,
 ) -> Result<ActiveOutcome, Error> {
-    let evidence = match report.status() {
-        DhcpStatus::Observed => Evidence::Observed,
-        DhcpStatus::UnexpectedServer => Evidence::Findings,
-        DhcpStatus::Inconclusive => Evidence::Inconclusive,
+    let status = status_name(report.status());
+    let header = ProbeHeader {
+        operation: "dhcp_probe",
+        status,
+        evidence: match report.status() {
+            DhcpStatus::Observed => Evidence::Observed,
+            DhcpStatus::UnexpectedServer => Evidence::Findings,
+            DhcpStatus::Inconclusive => Evidence::Inconclusive,
+        },
+        interface: &options.interface,
+        vlan,
+        limits: probe.limits(),
+        summary: report.summary(),
+        close_error,
+        limitation: LIMITATION,
     };
-    let summary = report.summary();
-    let outcome = report_common::outcome(summary, SendMode::Single, evidence, close_error);
-    match format {
-        OutputFormat::Text => {
-            writeln!(
+    report_common::write_probe(
+        &header,
+        format,
+        output,
+        |scope, outcome, output| {
+            report_common::write_probe_header(
+                "DHCP probe",
+                scope,
+                status,
+                outcome,
+                report.summary(),
                 output,
-                "DHCP probe on {}: {}  completion: {}  stop: {}",
-                options.interface.name().escape_debug(),
-                status_name(report.status()),
-                report_common::completion_name(outcome),
-                report_common::stop_name(summary.stop_reason())
-            )
-            .map_err(Error::Output)?;
-            InterfaceView::new(options.interface.name(), summary.interface(), vlan)
-                .write_text(output)?;
+            )?;
             for offer in report.observations() {
                 writeln!(
                     output,
@@ -96,68 +94,40 @@ pub fn write(
                     offer.server_identifier(),
                     offer.offered_address(),
                     offer.lease_seconds(),
-                    match report.expected_match(offer.server_identifier()) {
-                        Some(true) => "yes",
-                        Some(false) => "no",
-                        None => "not specified",
-                    }
+                    expected_match_label(report.expected_match(offer.server_identifier()))
                 )
                 .map_err(Error::Output)?;
             }
-            report_common::write_text_quality(summary, close_error, output)?;
-            writeln!(output, "{LIMITATION}").map_err(Error::Output)?;
-        }
-        OutputFormat::Json => {
-            let value = Report {
-                operation: "dhcp_probe",
-                status: status_name(report.status()),
-                completion: report_common::completion_name(outcome),
-                scope: Scope {
-                    interface: InterfaceView::new(
-                        options.interface.name(),
-                        summary.interface(),
-                        vlan,
-                    ),
+            report_common::write_text_quality(report.summary(), close_error, output)
+        },
+        || {
+            let offers = map_entries(report.observations(), |observation| {
+                Ok(Offer {
+                    server_identifier: observation.server_identifier(),
+                    offered_address: observation.offered_address(),
+                    lease_seconds: observation.lease_seconds(),
+                    source_mac: format_mac(observation.source_mac().bytes()),
+                    source_ip: observation.source_ip(),
+                    relay_ip: observation.relay_ip(),
+                    udp_checksum_present: observation.udp_checksum_present(),
+                    matches_expected: report.expected_match(observation.server_identifier()),
+                    frame: CapturedFrameView::new(observation.frame())?,
+                })
+            })?;
+            Ok((
+                Scope {
                     source_mac: format_mac(probe.source_mac().bytes()),
                     transaction_id: probe.transaction().get(),
                     expected_servers: (!options.expected_server.is_empty())
                         .then_some(options.expected_server.as_slice()),
                 },
-                limits: LimitsView::new(probe.limits()),
-                quality: QualityView::new(summary, close_error),
-                authenticated: false,
-                offers: offers(report)?,
-                limitation: LIMITATION,
-            };
-            serde_json::to_writer(&mut *output, &value).map_err(Error::Json)?;
-            writeln!(output).map_err(Error::Output)?;
-        }
-    }
-    Ok(outcome)
-}
-
-fn offers(report: &DhcpReport) -> Result<Vec<Offer>, Error> {
-    let mut offers = Vec::new();
-    offers
-        .try_reserve_exact(report.observations().len())
-        .map_err(|_| Error::Allocation)?;
-    for observation in report.observations() {
-        let frame = observation.frame();
-        offers.push(Offer {
-            server_identifier: observation.server_identifier(),
-            offered_address: observation.offered_address(),
-            lease_seconds: observation.lease_seconds(),
-            source_mac: format_mac(observation.source_mac().bytes()),
-            source_ip: observation.source_ip(),
-            relay_ip: observation.relay_ip(),
-            udp_checksum_present: observation.udp_checksum_present(),
-            matches_expected: report.expected_match(observation.server_identifier()),
-            captured_bytes: frame.captured_len(),
-            original_bytes: frame.metadata().original_len(),
-            frame_hex: report_common::frame_hex(frame.bytes())?,
-        });
-    }
-    Ok(offers)
+                Body {
+                    authenticated: false,
+                    offers,
+                },
+            ))
+        },
+    )
 }
 
 const fn status_name(status: DhcpStatus) -> &'static str {

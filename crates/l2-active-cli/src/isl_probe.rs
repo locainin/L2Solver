@@ -1,13 +1,10 @@
 //! Run bounded receive-only ISL observations
 
-use std::{
-    io::Write,
-    sync::atomic::{AtomicBool, Ordering},
-};
+use std::{io::Write, sync::atomic::AtomicBool};
 
 use crate::{
     ActiveOutcome, Error, ObserveArgs, OutputFormat,
-    preflight::{HelperStage, PreflightStop, write_stopped},
+    runner::{ObserverSpec, run_observer},
 };
 
 pub fn run(
@@ -16,104 +13,66 @@ pub fn run(
     cancelled: &AtomicBool,
     output: &mut impl Write,
 ) -> Result<ActiveOutcome, Error> {
-    if cancelled.load(Ordering::Acquire) {
-        return stopped(
-            options,
-            format,
-            output,
-            PreflightStop::Cancelled,
-            HelperStage::NotStarted,
-        );
+    run_observer(&IslRunner(options), format, cancelled, output)
+}
+
+struct IslRunner<'a>(&'a ObserveArgs);
+
+impl ObserverSpec for IslRunner<'_> {
+    fn operation(&self) -> &'static str {
+        "isl_observe"
     }
-    run_platform(options, format, cancelled, output)
-}
 
-#[cfg(target_os = "linux")]
-fn run_platform(
-    options: &ObserveArgs,
-    format: OutputFormat,
-    cancelled: &AtomicBool,
-    output: &mut impl Write,
-) -> Result<ActiveOutcome, Error> {
-    use crate::{
-        listen_output::{collection::Context, isl},
-        observer_session::{self, Prepared},
-        session_options,
-    };
+    fn observe(&self) -> &ObserveArgs {
+        self.0
+    }
 
-    let Prepared {
-        info,
-        limits,
-        deadline,
-        helper,
-    } = match observer_session::prepare(options, cancelled) {
-        Ok(prepared) => prepared,
-        Err(Error::Discovery(error)) => {
-            return stopped(
-                options,
-                format,
-                output,
-                crate::preflight::discovery_failure(error, cancelled)?,
-                HelperStage::NotStarted,
-            );
-        }
-        Err(error) => return Err(error),
-    };
-    let monitor = l2_active::isl::IslMonitor::new(limits);
-    let mut link = match l2_active_linux::HelperLink::open_isl(
-        &helper,
-        &options.interface,
-        &info,
-        &monitor,
-        deadline,
-        cancelled,
-    ) {
-        Ok(link) => link,
-        Err(error) => {
-            return stopped(
-                options,
-                format,
-                output,
-                crate::preflight::open_failure(error, cancelled)?,
-                HelperStage::Opening,
-            );
-        }
-    };
-    // Preserve the helper's deadline and close it even when collection fails
-    let admitted_deadline = link.deadline();
-    let result = monitor.run_until(&mut link, cancelled, admitted_deadline);
-    let (report, close_error) = session_options::finish(result, link.close())?;
-    let context = Context::new(options, info.vlan(), limits, close_error.as_ref());
-    isl::write(&context, &report, format, output)
-}
+    #[cfg(target_os = "linux")]
+    type Plan = l2_active::isl::IslMonitor;
+    #[cfg(target_os = "linux")]
+    type Report = l2_active::isl::IslReport;
 
-#[cfg(not(target_os = "linux"))]
-fn run_platform(
-    _options: &ObserveArgs,
-    _format: OutputFormat,
-    _cancelled: &AtomicBool,
-    _output: &mut impl Write,
-) -> Result<ActiveOutcome, Error> {
-    Err(Error::Helper(std::io::Error::new(
-        std::io::ErrorKind::Unsupported,
-        "active packet I/O requires Linux",
-    )))
-}
+    #[cfg(target_os = "linux")]
+    fn build(&self, prepared: &crate::observer_session::Prepared) -> Result<Self::Plan, Error> {
+        Ok(l2_active::isl::IslMonitor::new(prepared.limits))
+    }
 
-fn stopped(
-    options: &ObserveArgs,
-    format: OutputFormat,
-    output: &mut impl Write,
-    reason: PreflightStop,
-    stage: HelperStage,
-) -> Result<ActiveOutcome, Error> {
-    write_stopped(
-        "isl_observe",
-        &options.interface,
-        None,
-        format,
-        output,
-        reason,
-        stage,
-    )
+    #[cfg(target_os = "linux")]
+    fn open(
+        &self,
+        prepared: &crate::observer_session::Prepared,
+        plan: &Self::Plan,
+        cancelled: &AtomicBool,
+    ) -> std::io::Result<l2_active_linux::HelperLink> {
+        l2_active_linux::HelperLink::open_isl(
+            &prepared.helper,
+            &self.0.interface,
+            &prepared.info,
+            plan,
+            prepared.deadline,
+            cancelled,
+        )
+    }
+
+    #[cfg(target_os = "linux")]
+    fn collect(
+        &self,
+        plan: &Self::Plan,
+        link: &mut l2_active_linux::HelperLink,
+        cancelled: &AtomicBool,
+        deadline: std::time::Instant,
+    ) -> Result<Self::Report, l2_active::RunError> {
+        plan.run_until(link, cancelled, deadline)
+    }
+
+    #[cfg(target_os = "linux")]
+    fn write(
+        &self,
+        context: &crate::listen_output::collection::Context<'_>,
+        report: &Self::Report,
+        format: OutputFormat,
+        output: &mut impl Write,
+    ) -> Result<ActiveOutcome, Error> {
+        crate::listen_output::isl::write(context, report, format, output)
+    }
 }

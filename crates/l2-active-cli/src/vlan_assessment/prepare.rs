@@ -5,7 +5,7 @@ use std::{io, net::Ipv4Addr, sync::atomic::AtomicBool, time::Instant};
 use l2_active_linux::{InterfaceInfo, InterfaceSelector};
 use l2_onpath::MacAddress;
 
-use crate::{Error, vlan_arguments::VlanAssessmentArgs};
+use crate::{Error, preflight, vlan_arguments::VlanAssessmentArgs};
 
 use super::{output::Endpoint, scope};
 
@@ -77,8 +77,10 @@ fn select<'a>(
     deadline: Instant,
     cancelled: &AtomicBool,
 ) -> Result<Selected<'a>, Error> {
+    // Both lookups consume the same overall assessment budget
+    let lookup = preflight::lookup_deadline(deadline)?;
     let info =
-        l2_active_linux::discover_until(selector, deadline, cancelled).map_err(Error::Discovery)?;
+        l2_active_linux::discover_until(selector, lookup, cancelled).map_err(Error::Discovery)?;
     let source = l2_active_linux::select_arp_source(&info, source, target).map_err(Error::Scope)?;
     let mac = MacAddress::new(info.mac()).map_err(Error::Address)?;
     Ok(Selected {

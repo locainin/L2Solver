@@ -20,10 +20,7 @@ const SUBSET: &[u8] = include_bytes!("../../../l2-active/tests/switching/fixture
 fn dtp_structured_output_reports_claims_without_raw_frames_or_error_text()
 -> Result<(), Box<dyn Error>> {
     let limits = Limits::new(Duration::from_millis(25), 8, 4096)?;
-    let mut link = SensitiveLink {
-        identity: fixture::identity()?,
-        frames: [fixture::captured(DTP)?].into(),
-    };
+    let mut link = SensitiveLink::frames(&[DTP])?;
     let report = DtpMonitor::new(limits).run(&mut link, &AtomicBool::new(false))?;
     let selector = InterfaceSelector::new("test0")?;
     let error = io::Error::other(fixture::SECRET);
@@ -82,10 +79,7 @@ fn dtp_structured_output_reports_claims_without_raw_frames_or_error_text()
 #[test]
 fn vtp_structured_fields_omit_digest_and_raw_frames_until_opted_in() -> Result<(), Box<dyn Error>> {
     let limits = Limits::new(Duration::from_millis(25), 8, 4096)?;
-    let mut link = SensitiveLink {
-        identity: fixture::identity()?,
-        frames: [fixture::captured(VTP)?, fixture::captured(SUBSET)?].into(),
-    };
+    let mut link = SensitiveLink::frames(&[VTP, SUBSET])?;
     let report = VtpMonitor::new(limits).run(&mut link, &AtomicBool::new(false))?;
     let selector = InterfaceSelector::new("test0")?;
     let mut context = Context {
@@ -142,10 +136,7 @@ fn vtp_domain_control_and_non_utf8_bytes_are_hex_encoded_in_text_and_json()
     *frame.get_mut(26).ok_or("missing first domain byte")? = 0x1b;
     *frame.get_mut(27).ok_or("missing second domain byte")? = 0xff;
     let limits = Limits::new(Duration::from_millis(25), 8, 4096)?;
-    let mut link = SensitiveLink {
-        identity: fixture::identity()?,
-        frames: [fixture::captured(&frame)?].into(),
-    };
+    let mut link = SensitiveLink::frames(&[&frame])?;
     let report = VtpMonitor::new(limits).run(&mut link, &AtomicBool::new(false))?;
     let selector = InterfaceSelector::new("test0")?;
     let context = Context {

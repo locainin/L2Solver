@@ -1,9 +1,15 @@
 use std::{
     error::Error,
     ffi::OsStr,
+    fmt::Write as _,
+    net::Ipv4Addr,
     path::Path,
     process::{Command, Output},
 };
+
+const CANARY_MAC: &str = "02:00:00:00:00:09";
+const CANARY_MAC_BYTES: [u8; 6] = [0x02, 0x00, 0x00, 0x00, 0x00, 0x09];
+const TARGET_IP: Ipv4Addr = Ipv4Addr::new(192, 0, 2, 3);
 
 #[test]
 fn vlan_canary_registers_only_its_parent_as_an_ordinary_test() -> Result<(), Box<dyn Error>> {
@@ -76,7 +82,7 @@ fn run_cli(case: &str, helper: &OsStr) -> Result<Output, Box<dyn Error>> {
             "--target",
             "192.0.2.3",
             "--expected-mac",
-            "02:00:00:00:00:09",
+            CANARY_MAC,
             "--control-source-ip",
             "192.0.2.1",
             "--source-ip",
@@ -170,6 +176,81 @@ fn check_scope(report: &serde_json::Value) -> Result<(), Box<dyn Error>> {
     Ok(())
 }
 
+fn parse_mac(text: &str) -> Result<[u8; 6], Box<dyn Error>> {
+    let mut bytes = [0_u8; 6];
+    let mut parts = text.split(':');
+    for slot in &mut bytes {
+        let part = parts.next().ok_or("short MAC address")?;
+        *slot = u8::from_str_radix(part, 16)?;
+    }
+    if parts.next().is_some() {
+        return Err("trailing MAC address octet".into());
+    }
+    Ok(bytes)
+}
+
+fn expected_reply_hex(report: &serde_json::Value, phase: &str) -> Result<String, Box<dyn Error>> {
+    let endpoint = if phase == "test" { "test" } else { "control" };
+    let source_mac = report
+        .pointer(&format!("/scope/{endpoint}/source_mac"))
+        .and_then(serde_json::Value::as_str)
+        .ok_or("missing endpoint source MAC")?;
+    let source_ip = report
+        .pointer(&format!("/scope/{endpoint}/source_ip"))
+        .and_then(serde_json::Value::as_str)
+        .ok_or("missing endpoint source IP")?
+        .parse::<Ipv4Addr>()?;
+    let host_mac = parse_mac(source_mac)?;
+    let mut frame = Vec::with_capacity(42);
+    frame.extend_from_slice(&host_mac);
+    frame.extend_from_slice(&CANARY_MAC_BYTES);
+    frame.extend_from_slice(&[0x08, 0x06, 0x00, 0x01, 0x08, 0x00, 0x06, 0x04, 0x00, 0x02]);
+    frame.extend_from_slice(&CANARY_MAC_BYTES);
+    frame.extend_from_slice(&TARGET_IP.octets());
+    frame.extend_from_slice(&host_mac);
+    frame.extend_from_slice(&source_ip.octets());
+    let mut hex = String::with_capacity(frame.len() * 2);
+    for byte in frame {
+        write!(&mut hex, "{byte:02x}")?;
+    }
+    Ok(hex)
+}
+
+fn check_reply(
+    reply: &serde_json::Value,
+    case: &str,
+    phase: &str,
+    expected_hex: &str,
+) -> Result<(), Box<dyn Error>> {
+    assert_eq!(
+        reply.get("mac").and_then(serde_json::Value::as_str),
+        Some(CANARY_MAC),
+        "{case} {phase}"
+    );
+    assert_eq!(
+        reply
+            .get("matches_expected")
+            .and_then(serde_json::Value::as_bool),
+        Some(true),
+        "{case} {phase}"
+    );
+    let raw = reply.get("frame_hex");
+    if case == "forwarded_raw" {
+        let hex = raw
+            .and_then(serde_json::Value::as_str)
+            .ok_or("missing raw frame hex")?;
+        assert!(
+            hex.bytes()
+                .all(|byte| matches!(byte, b'0'..=b'9' | b'a'..=b'f')),
+            "{phase} frame_hex must be lowercase hex"
+        );
+        assert_eq!(hex, expected_hex, "{phase}");
+    } else {
+        assert!(raw.is_none(), "{case} {phase}");
+    }
+    Ok(())
+}
+
 fn check_phases(report: &serde_json::Value, case: &str) -> Result<(), Box<dyn Error>> {
     for phase in ["control_before", "test", "control_after"] {
         let value = report.get(phase).ok_or("missing assessment phase")?;
@@ -185,16 +266,19 @@ fn check_phases(report: &serde_json::Value, case: &str) -> Result<(), Box<dyn Er
             Some(1),
             "{report}"
         );
-        for reply in value
+        let replies = value
             .get("replies")
             .and_then(serde_json::Value::as_array)
-            .ok_or("missing replies")?
-        {
-            assert_eq!(
-                reply.get("frame_hex").is_some(),
-                case == "forwarded_raw",
-                "{report}"
-            );
+            .ok_or("missing replies")?;
+        // Both controls still receive a reply when the test interface is isolated
+        assert_eq!(
+            replies.is_empty(),
+            case == "isolated" && phase == "test",
+            "unexpected reply count for {case} {phase}"
+        );
+        let expected_hex = expected_reply_hex(report, phase)?;
+        for reply in replies {
+            check_reply(reply, case, phase, &expected_hex)?;
         }
         assert_eq!(
             value

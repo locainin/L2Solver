@@ -14,13 +14,18 @@ use l2_active::Limits;
 
 use super::{Error, SessionArgs};
 
-pub fn limits(options: &SessionArgs) -> Result<Limits, Error> {
-    Limits::new(
+pub fn start(options: &SessionArgs) -> Result<(Limits, Instant), Error> {
+    let limits = Limits::new(
         Duration::from_millis(options.timeout_ms),
         options.max_received_packets,
         options.max_received_bytes,
     )
-    .map_err(Error::Plan)
+    .map_err(Error::Plan)?;
+    // Start once before discovery and keep the requested limits intact for reporting
+    let deadline = Instant::now()
+        .checked_add(limits.timeout())
+        .ok_or(Error::Run(l2_active::RunError::DeadlineOverflow))?;
+    Ok((limits, deadline))
 }
 
 pub fn helper(path: Option<&Path>) -> Result<PathBuf, Error> {
@@ -30,12 +35,6 @@ pub fn helper(path: Option<&Path>) -> Result<PathBuf, Error> {
             .map_err(Error::Helper)?
             .with_file_name("l2solver-active-helper")),
     }
-}
-
-pub fn deadline(limits: Limits) -> Result<Instant, Error> {
-    Instant::now()
-        .checked_add(limits.timeout())
-        .ok_or(Error::Run(l2_active::RunError::DeadlineOverflow))
 }
 
 pub fn finish<T>(

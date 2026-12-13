@@ -1,6 +1,7 @@
 use std::io;
 
 use l2_active_linux::{ArpLabCompletion, ArpLabEvidence};
+use serde_json::{Value, json};
 
 use super::{Model, model, write_model};
 use crate::{ActiveOutcome, OutputFormat};
@@ -15,20 +16,24 @@ fn complete(evidence: ArpLabEvidence) -> Model {
     )
 }
 
+fn render_json(result: Model) -> Result<Value, Box<dyn std::error::Error>> {
+    let mut output = Vec::new();
+    write_model(result, OutputFormat::Json, &mut output)?;
+    Ok(serde_json::from_slice(&output)?)
+}
+
 #[test]
 fn decisions() {
-    assert_eq!(
-        complete(ArpLabEvidence::RedirectionObserved).outcome,
-        ActiveOutcome::Findings
-    );
-    assert_eq!(
-        complete(ArpLabEvidence::NoRedirectionObserved).outcome,
-        ActiveOutcome::Completed
-    );
-    assert_eq!(
-        complete(ArpLabEvidence::Incomplete).outcome,
-        ActiveOutcome::Incomplete
-    );
+    for (evidence, expected) in [
+        (ArpLabEvidence::RedirectionObserved, ActiveOutcome::Findings),
+        (
+            ArpLabEvidence::NoRedirectionObserved,
+            ActiveOutcome::Completed,
+        ),
+        (ArpLabEvidence::Incomplete, ActiveOutcome::Incomplete),
+    ] {
+        assert_eq!(complete(evidence).outcome, expected);
+    }
 }
 
 #[test]
@@ -63,23 +68,14 @@ fn cancelled_finding() -> Result<(), Box<dyn std::error::Error>> {
         ArpLabCompletion::Unconfirmed,
     );
     assert_eq!(result.outcome, ActiveOutcome::Cancelled);
-    let mut output = Vec::new();
-    write_model(result, OutputFormat::Json, &mut output)?;
-    let report: serde_json::Value = serde_json::from_slice(&output)?;
-    assert_eq!(
-        report.get("status").and_then(serde_json::Value::as_str),
-        Some("redirection_observed")
-    );
-    assert_eq!(
-        report.get("completion").and_then(serde_json::Value::as_str),
-        Some("cancelled")
-    );
-    assert_eq!(
-        report
-            .get("topology_cleanup")
-            .and_then(serde_json::Value::as_str),
-        Some("unconfirmed")
-    );
+    let report = render_json(result)?;
+    for (field, expected) in [
+        ("status", json!("redirection_observed")),
+        ("completion", json!("cancelled")),
+        ("topology_cleanup", json!("unconfirmed")),
+    ] {
+        assert_eq!(report.get(field), Some(&expected), "{field}");
+    }
     Ok(())
 }
 
@@ -112,50 +108,19 @@ fn unauthenticated() {
 
 #[test]
 fn json_report() -> Result<(), Box<dyn std::error::Error>> {
-    let result = complete(ArpLabEvidence::RedirectionObserved);
-    let mut output = Vec::new();
-    write_model(result, OutputFormat::Json, &mut output)?;
-    let report: serde_json::Value = serde_json::from_slice(&output)?;
-    assert_eq!(
-        report.get("operation").and_then(serde_json::Value::as_str),
-        Some("arp_lab")
-    );
-    assert_eq!(
-        report.get("status").and_then(serde_json::Value::as_str),
-        Some("redirection_observed")
-    );
-    assert_eq!(
-        report.get("completion").and_then(serde_json::Value::as_str),
-        Some("complete")
-    );
-    assert_eq!(
-        report
-            .get("authenticated")
-            .and_then(serde_json::Value::as_bool),
-        Some(true)
-    );
-    assert_eq!(
-        report.get("scope").and_then(serde_json::Value::as_str),
-        Some("tool_owned_private_namespaces")
-    );
-    assert_eq!(
-        report
-            .get("restoration")
-            .and_then(serde_json::Value::as_str),
-        Some("confirmed")
-    );
-    assert_eq!(
-        report
-            .get("topology_cleanup")
-            .and_then(serde_json::Value::as_str),
-        Some("confirmed")
-    );
-    assert!(
-        report
-            .get("limitation")
-            .and_then(serde_json::Value::as_str)
-            .is_some()
-    );
+    let report = render_json(complete(ArpLabEvidence::RedirectionObserved))?;
+    for (field, expected) in [
+        ("operation", json!("arp_lab")),
+        ("status", json!("redirection_observed")),
+        ("completion", json!("complete")),
+        ("authenticated", json!(true)),
+        ("scope", json!("tool_owned_private_namespaces")),
+        ("restoration", json!("confirmed")),
+        ("topology_cleanup", json!("confirmed")),
+    ] {
+        assert_eq!(report.get(field), Some(&expected), "{field}");
+    }
+    assert!(report.get("limitation").and_then(Value::as_str).is_some());
     Ok(())
 }
 
@@ -169,9 +134,13 @@ fn text_report() -> io::Result<()> {
     )
     .map_err(io::Error::other)?;
     let output = String::from_utf8(output).map_err(io::Error::other)?;
-    assert!(output.contains("Status: no redirection observed\n"));
-    assert!(output.contains("ARP restoration: confirmed\n"));
-    assert!(output.contains("Topology cleanup: confirmed\n"));
-    assert!(output.contains("Scope: tool-owned private namespaces\n"));
+    for expected in [
+        "Status: no redirection observed\n",
+        "ARP restoration: confirmed\n",
+        "Topology cleanup: confirmed\n",
+        "Scope: tool-owned private namespaces\n",
+    ] {
+        assert!(output.contains(expected), "missing {expected:?}");
+    }
     Ok(())
 }

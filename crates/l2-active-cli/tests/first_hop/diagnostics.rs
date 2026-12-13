@@ -4,8 +4,7 @@ use super::fixture::SECRET;
 use crate::{Error, OutputFormat, write_error};
 
 #[test]
-fn discovery_timeout_reports_an_incomplete_window_before_opening_a_helper()
--> Result<(), Box<dyn StdError>> {
+fn discovery_timeout_before_open() -> Result<(), Box<dyn StdError>> {
     let cancelled = AtomicBool::new(false);
     let stop = crate::preflight::discovery_failure(io::ErrorKind::TimedOut.into(), &cancelled)?;
     let selector = l2_active_linux::InterfaceSelector::new("test0")?;
@@ -42,8 +41,7 @@ fn discovery_timeout_reports_an_incomplete_window_before_opening_a_helper()
 }
 
 #[test]
-fn observer_errors_keep_code_and_stage_without_untrusted_error_text()
--> Result<(), Box<dyn StdError>> {
+fn redacted_error_code_and_stage() -> Result<(), Box<dyn StdError>> {
     let failure = Error::Helper(io::Error::other(SECRET)).codes_only();
     assert_eq!(failure.code(), "io_error");
     assert_eq!(failure.stage(), "helper");

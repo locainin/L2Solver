@@ -270,7 +270,7 @@ pub struct SessionArgs {
     #[arg(long, value_name = "PATH")]
     pub helper: Option<PathBuf>,
 
-    /// Maximum helper startup and probe time in milliseconds
+    /// Total time in milliseconds for interface discovery, helper startup, and packet I/O
     #[arg(long, default_value_t = 2_000, value_parser = clap::value_parser!(u64).range(1..=l2_active::MAX_TIMEOUT.as_secs() * 1_000))]
     pub timeout_ms: u64,
 

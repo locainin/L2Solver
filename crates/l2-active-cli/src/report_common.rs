@@ -2,10 +2,14 @@
 
 use std::{fmt::Write as _, io};
 
-use l2_active::{Limits, RunSummary, StopReason};
+use l2_active::{Limits, NeighborStatus, RunSummary, StopReason};
+use l2_active_linux::{InterfaceSelector, VlanInfo};
+use l2_capture::CapturedFrame;
 use serde::Serialize;
 
-use super::{ActiveOutcome, Error, diagnostic::io_error_code};
+use super::{
+    ActiveOutcome, Error, OutputFormat, error::io_error_code, interface_view::InterfaceView,
+};
 
 #[cfg(test)]
 #[path = "../tests/reporting/mod.rs"]
@@ -318,4 +322,160 @@ pub fn write_text_quality(
 
 fn optional_count(value: Option<u64>) -> String {
     value.map_or_else(|| "unavailable".to_owned(), |count| count.to_string())
+}
+
+#[derive(Serialize)]
+pub struct CapturedFrameView {
+    captured_bytes: usize,
+    original_bytes: u32,
+    frame_hex: String,
+}
+
+impl CapturedFrameView {
+    pub fn new(frame: &CapturedFrame) -> Result<Self, Error> {
+        Ok(Self {
+            captured_bytes: frame.captured_len(),
+            original_bytes: frame.metadata().original_len(),
+            frame_hex: frame_hex(frame.bytes())?,
+        })
+    }
+}
+
+pub fn map_entries<T, U>(
+    items: &[T],
+    mut f: impl FnMut(&T) -> Result<U, Error>,
+) -> Result<Vec<U>, Error> {
+    let mut values = Vec::new();
+    values
+        .try_reserve_exact(items.len())
+        .map_err(|_| Error::Allocation)?;
+    for item in items {
+        values.push(f(item)?);
+    }
+    Ok(values)
+}
+
+pub const fn expected_match_label(matched: Option<bool>) -> &'static str {
+    match matched {
+        Some(true) => "yes",
+        Some(false) => "no",
+        None => "not specified",
+    }
+}
+
+pub const fn neighbor_evidence(status: NeighborStatus, conflicts: bool) -> Evidence {
+    match status {
+        NeighborStatus::Inconclusive => Evidence::Inconclusive,
+        NeighborStatus::UnexpectedIdentity => Evidence::Findings,
+        NeighborStatus::Observed if conflicts => Evidence::Findings,
+        NeighborStatus::Observed => Evidence::Observed,
+    }
+}
+
+pub const fn neighbor_status_name(status: NeighborStatus) -> &'static str {
+    match status {
+        NeighborStatus::Observed => "observed",
+        NeighborStatus::UnexpectedIdentity => "unexpected_identity",
+        NeighborStatus::Inconclusive => "inconclusive",
+    }
+}
+
+pub struct ProbeHeader<'a> {
+    pub operation: &'static str,
+    pub status: &'static str,
+    pub evidence: Evidence,
+    pub interface: &'a InterfaceSelector,
+    pub vlan: Option<VlanInfo>,
+    pub limits: Limits,
+    pub summary: &'a RunSummary,
+    pub close_error: Option<&'a io::Error>,
+    pub limitation: &'static str,
+}
+
+#[derive(Serialize)]
+struct ProbeScope<'a, S> {
+    #[serde(flatten)]
+    interface: InterfaceView<'a>,
+    #[serde(flatten)]
+    details: S,
+}
+
+#[derive(Serialize)]
+struct ProbeReport<'a, S, B> {
+    operation: &'static str,
+    status: &'static str,
+    completion: &'static str,
+    scope: ProbeScope<'a, S>,
+    limits: LimitsView,
+    #[serde(flatten)]
+    quality: QualityView,
+    #[serde(flatten)]
+    body: B,
+    limitation: &'static str,
+}
+
+pub fn write_probe_header(
+    label: &str,
+    scope: &InterfaceView<'_>,
+    status: &str,
+    outcome: ActiveOutcome,
+    summary: &RunSummary,
+    output: &mut impl io::Write,
+) -> Result<(), Error> {
+    writeln!(
+        output,
+        "{label} on {}: {status}  completion: {}  stop: {}",
+        scope.name().escape_debug(),
+        completion_name(outcome),
+        stop_name(summary.stop_reason())
+    )
+    .map_err(Error::Output)?;
+    scope.write_text(output)
+}
+
+pub fn write_probe<S, B, W>(
+    header: &ProbeHeader<'_>,
+    format: OutputFormat,
+    output: &mut W,
+    write_text_body: impl FnOnce(&InterfaceView<'_>, ActiveOutcome, &mut W) -> Result<(), Error>,
+    build_json: impl FnOnce() -> Result<(S, B), Error>,
+) -> Result<ActiveOutcome, Error>
+where
+    S: Serialize,
+    B: Serialize,
+    W: io::Write,
+{
+    let interface = InterfaceView::new(
+        header.interface.name(),
+        header.summary.interface(),
+        header.vlan,
+    );
+    let outcome = outcome(
+        header.summary,
+        SendMode::Single,
+        header.evidence,
+        header.close_error,
+    );
+    match format {
+        OutputFormat::Text => {
+            write_text_body(&interface, outcome, output)?;
+            writeln!(output, "{}", header.limitation).map_err(Error::Output)?;
+        }
+        OutputFormat::Json => {
+            let (details, body) = build_json()?;
+            let value = ProbeReport {
+                operation: header.operation,
+                status: header.status,
+                completion: completion_name(outcome),
+                scope: ProbeScope { interface, details },
+                limits: LimitsView::new(header.limits),
+                quality: QualityView::new(header.summary, header.close_error),
+                body,
+                limitation: header.limitation,
+            };
+            serde_json::to_writer(&mut *output, &value).map_err(Error::Json)?;
+            writeln!(output).map_err(Error::Output)?;
+        }
+    }
+    Ok(outcome)
 }
