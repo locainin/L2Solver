@@ -221,6 +221,14 @@ impl<'a> Progress<'a> {
     }
 }
 
+#[derive(Serialize)]
+struct Schedule<'a> {
+    #[serde(flatten)]
+    plan: &'a Plan,
+    plan_sha256: &'a str,
+    batches: &'a [Vec<&'a Step>],
+}
+
 /// Validate the whole graph before executing a single bounded batch
 ///
 /// # Errors
@@ -236,6 +244,17 @@ pub fn run(path: &Path, check: bool, output: &mut impl Write) -> Result<RunOutco
                 writeln!(output, "batch {} {} -> {}", index + 1, step.id, step.output)?;
             }
         }
+    } else if let Some(name) = &plan.schedule {
+        let schedule = Schedule {
+            plan: &plan,
+            plan_sha256: &digest,
+            batches: &batches,
+        };
+        files::publish_bytes(
+            &base.join(name),
+            &serde_json::to_vec_pretty(&schedule)?,
+            plan.resume,
+        )?;
     }
     let stage = tempfile::tempdir()?;
 

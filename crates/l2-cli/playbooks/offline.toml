@@ -3,6 +3,8 @@
 version = 1
 name = "Lab inventory"
 description = "Collect evidence and validate the wired report"
+# Normal runs publish the resolved JSON batches before the first step
+plan_output = "schedule.json"
 manifest = "manifest.json"
 summary = "summary.html"
 # Keep each output and its .receipt.json together for verified reuse

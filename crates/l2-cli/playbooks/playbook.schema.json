@@ -8,6 +8,7 @@
     "version": { "const": 1 },
     "name": { "type": "string" },
     "description": { "type": "string" },
+    "plan_output": { "$ref": "#/$defs/file", "pattern": "\\.json$", "description": "Publish the scheduled batches before execution, except during --check" },
     "manifest": { "$ref": "#/$defs/file", "pattern": "\\.json$" },
     "summary": { "$ref": "#/$defs/file", "pattern": "\\.html$" },
     "resume": { "type": "boolean", "default": false, "description": "Verify plan, inputs and evidence against immutable .receipt.json files before reuse" },

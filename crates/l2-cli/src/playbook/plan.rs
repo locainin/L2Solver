@@ -16,6 +16,8 @@ pub(super) struct Plan {
     version: u8,
     pub name: Option<String>,
     pub description: Option<String>,
+    #[serde(rename = "plan_output")]
+    pub schedule: Option<String>,
     pub summary: Option<String>,
     pub manifest: Option<String>,
     #[serde(default)]
@@ -313,7 +315,11 @@ impl Plan {
             }
             files::destination(&base.join(name), self.resume)
         };
-        for (name, ext) in [(&self.manifest, "json"), (&self.summary, "html")] {
+        for (name, ext) in [
+            (&self.schedule, "json"),
+            (&self.manifest, "json"),
+            (&self.summary, "html"),
+        ] {
             if let Some(name) = name {
                 extension(name, &[ext])?;
                 reserve(name)?;
