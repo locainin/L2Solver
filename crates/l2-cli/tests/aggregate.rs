@@ -478,6 +478,41 @@ fn rejects_conflicting_history_before_output() -> Result<()> {
 }
 
 #[test]
+fn exports_history_and_discrepancies() -> Result<()> {
+    let paths = CapturePaths::new()?;
+    let mut metadata = history(&paths)?;
+    metadata
+        .as_object_mut()
+        .ok_or("metadata")?
+        .insert("account_duplicates".into(), json!(true));
+    for format in ["html", "csv"] {
+        let output = versioned(&paths, &metadata, format)?;
+        assert_eq!(output.status.code(), Some(3));
+        let text = String::from_utf8(output.stdout)?
+            .to_lowercase()
+            .replace(' ', "_");
+        for field in [
+            "regressed",
+            "west",
+            "utc",
+            "duplicate_reports",
+            "digest_verified",
+            "frame_difference",
+        ] {
+            assert!(text.contains(field), "{format} missing {field}");
+        }
+        if format == "csv" {
+            let columns = text.lines().next().ok_or("header")?.split(',').count();
+            assert!(
+                text.lines().all(|line| line.split(',').count() == columns),
+                "{text}"
+            );
+        }
+    }
+    Ok(())
+}
+
+#[test]
 fn trends_follow_declared_time_and_clock() -> Result<()> {
     let paths = CapturePaths::new()?;
     let mut metadata = history(&paths)?;
