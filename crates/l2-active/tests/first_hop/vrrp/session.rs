@@ -1,8 +1,8 @@
 use std::{error::Error, net::Ipv4Addr, sync::atomic::AtomicBool, time::Instant};
 
 use l2_active::{
-    ReceiveEvent, StopReason,
-    first_hop::vrrp::{VrrpEvidence, VrrpMalformed, VrrpStatus},
+    ActiveLink, Limits, ReceiveEvent, RunSummary, StopReason,
+    first_hop::vrrp::{VrrpEvidence, VrrpMalformed, VrrpMonitor, VrrpReport, VrrpStatus},
 };
 
 use super::fixture::{
@@ -10,7 +10,7 @@ use super::fixture::{
     PSEUDO, RELINQUISH, RESERVED, SHORT_IP, V2_AUTH, VALID, ZERO_COUNT, ZERO_VRID, capture,
     monitor,
 };
-use crate::support::{Link, captured, captured_with_direction, identity};
+use crate::{listen_invariants::ListenHarness, support::Link};
 
 #[test]
 fn scoped_advertisement_preserves_claims_addresses_and_receive_only_accounting()
@@ -356,32 +356,22 @@ fn generic_link_keeps_v2_unsupported_and_debug_hides_its_authentication_bytes()
 }
 
 #[test]
-fn foreign_vlan_and_capture_provenance_do_not_count_as_claims() -> Result<(), Box<dyn Error>> {
+fn foreign_vlan_and_destination_do_not_count_as_claims() -> Result<(), Box<dyn Error>> {
     let mut vlan = VALID.to_vec();
     vlan.splice(12..14, [0x81, 0, 0, 1, 0x08, 0]);
     let mut foreign = VALID.to_vec();
     *foreign.get_mut(5).ok_or("missing destination")? = 0x13;
-    let truncated = captured(
-        VALID.to_vec(),
-        Some(identity()?),
-        u32::try_from(VALID.len() + 1)?,
-    )?;
-    let unknown = captured(VALID.to_vec(), None, u32::try_from(VALID.len())?)?;
     let mut link = Link::new(
         vec![
             ReceiveEvent::Frame(capture(&vlan)?),
             ReceiveEvent::Frame(capture(&foreign)?),
-            ReceiveEvent::Frame(truncated),
-            ReceiveEvent::Frame(unknown),
         ],
         Some(0),
     )?;
-    let report = monitor(None, 4, 4_096)?.run(&mut link, &AtomicBool::new(false))?;
+    let report = monitor(None, 2, 4_096)?.run(&mut link, &AtomicBool::new(false))?;
     assert_eq!(report.status(), VrrpStatus::Inconclusive);
     assert!(report.observations().is_empty());
     assert_eq!(report.unrelated_packets(), 2);
-    assert_eq!(report.summary().truncated_packets(), 1);
-    assert_eq!(report.summary().unscoped_packets(), 1);
     Ok(())
 }
 
@@ -440,75 +430,49 @@ fn malformed_ipv4_headers_and_every_incomplete_message_prefix_are_not_claims()
     Ok(())
 }
 
-#[test]
-fn outbound_candidates_are_counted_but_never_interpreted_as_peer_evidence()
--> Result<(), Box<dyn Error>> {
-    let outgoing = captured_with_direction(
-        VALID.to_vec(),
-        Some(identity()?),
-        u32::try_from(VALID.len())?,
-        l2_capture::Direction::Outbound,
-    )?;
-    let mut link = Link::new(vec![ReceiveEvent::Frame(outgoing)], Some(0))?;
-    let report = monitor(None, 1, 4_096)?.run(&mut link, &AtomicBool::new(false))?;
-    assert_eq!(report.status(), VrrpStatus::Inconclusive);
-    assert_eq!(report.summary().outbound_packets(), 1);
-    assert!(report.observations().is_empty());
-    Ok(())
-}
+struct VrrpHarness;
 
-#[test]
-fn an_observed_claim_and_capture_loss_are_both_preserved() -> Result<(), Box<dyn Error>> {
-    let mut link = Link::new(vec![ReceiveEvent::Frame(capture(VALID)?)], Some(2))?;
-    let report = monitor(None, 1, 4_096)?.run(&mut link, &AtomicBool::new(false))?;
-    assert_eq!(report.status(), VrrpStatus::Observed);
-    assert_eq!(report.observations().len(), 1);
-    assert_eq!(report.summary().capture_loss(), Some(2));
-    Ok(())
-}
-
-#[test]
-fn silence_cancellation_loss_and_expired_deadlines_never_claim_a_router()
--> Result<(), Box<dyn Error>> {
-    for loss in [None, Some(0), Some(2)] {
-        let mut link = Link::new(vec![], loss)?;
-        let report = monitor(None, 4, 4_096)?.run(&mut link, &AtomicBool::new(false))?;
-        assert_eq!(report.status(), VrrpStatus::Inconclusive);
-        assert_eq!(report.summary().capture_loss(), loss);
-        assert_eq!(report.summary().sent_packets(), 0);
+impl ListenHarness for VrrpHarness {
+    type Report = VrrpReport;
+    fn run(
+        &self,
+        limits: Limits,
+        link: &mut impl ActiveLink,
+        cancelled: &AtomicBool,
+    ) -> Result<Self::Report, Box<dyn Error>> {
+        Ok(VrrpMonitor::new(None, limits).run(link, cancelled)?)
     }
-    let mut link = Link::new(vec![], Some(0))?;
-    let cancelled = monitor(None, 4, 4_096)?.run(&mut link, &AtomicBool::new(true))?;
-    assert_eq!(cancelled.summary().stop_reason(), StopReason::Cancelled);
-    let expired =
-        monitor(None, 4, 4_096)?.run_until(&mut link, &AtomicBool::new(false), Instant::now())?;
-    assert_eq!(expired.summary().stop_reason(), StopReason::Deadline);
-    assert_eq!(link.sent, [] as [std::vec::Vec<u8>; 0]);
-    Ok(())
+    fn run_until(
+        &self,
+        limits: Limits,
+        link: &mut impl ActiveLink,
+        cancelled: &AtomicBool,
+        deadline: Instant,
+    ) -> Result<Self::Report, Box<dyn Error>> {
+        Ok(VrrpMonitor::new(None, limits).run_until(link, cancelled, deadline)?)
+    }
+    fn summary(report: &Self::Report) -> &RunSummary {
+        report.summary()
+    }
+    fn observations(report: &Self::Report) -> usize {
+        report.observations().len()
+    }
+    fn is_observed(report: &Self::Report) -> bool {
+        report.status() == VrrpStatus::Observed
+    }
+    fn is_inconclusive(report: &Self::Report) -> bool {
+        report.status() == VrrpStatus::Inconclusive
+    }
+    fn sample_frame(&self, _index: u8) -> Result<Vec<u8>, Box<dyn Error>> {
+        Ok(VALID.to_vec())
+    }
 }
 
 #[test]
-fn report_debug_hides_untrusted_backend_error_text() -> Result<(), Box<dyn Error>> {
-    let mut link = crate::sensitive_error::SensitiveErrorLink::new()?;
-    let report = monitor(None, 1, 4_096)?.run(&mut link, &AtomicBool::new(false))?;
-    assert_eq!(report.summary().stop_reason(), StopReason::TransportError);
-    assert_eq!(
-        report.summary().transport_error().map(ToString::to_string),
-        Some(crate::sensitive_error::MARKER.to_owned())
-    );
-    assert!(!format!("{report:?}").contains(crate::sensitive_error::MARKER));
-    Ok(())
-}
-
-#[test]
-fn repeated_candidates_stop_at_the_bounded_observation_limit() -> Result<(), Box<dyn Error>> {
-    let frames = (0..80)
-        .map(|_| Ok(ReceiveEvent::Frame(capture(VALID)?)))
-        .collect::<Result<Vec<_>, Box<dyn Error>>>()?;
-    let mut link = Link::new(frames, Some(0))?;
-    let report = monitor(None, 80, 8_192)?.run(&mut link, &AtomicBool::new(false))?;
-    assert_eq!(report.observations().len(), 64);
-    assert_eq!(report.summary().received_packets(), 64);
-    assert_eq!(report.summary().stop_reason(), StopReason::ObservationLimit);
-    Ok(())
+fn shared_listen_invariants_and_error_redaction_hold() -> Result<(), Box<dyn Error>> {
+    crate::listen_invariants::verify(&VrrpHarness)?;
+    crate::sensitive_error::verify_redaction(
+        |link| Ok(monitor(None, 1, 4_096)?.run(link, &AtomicBool::new(false))?),
+        VrrpReport::summary,
+    )
 }

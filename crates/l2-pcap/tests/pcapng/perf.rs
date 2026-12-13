@@ -14,6 +14,31 @@ use std::{
 };
 
 #[test]
+fn finite_section_length() -> Result<(), Box<dyn Error>> {
+    let fixture = Fixture::new("finite")?;
+    let length = fixture
+        .capture
+        .get(16..24)
+        .ok_or("section length missing")?;
+    let declared = i64::from_le_bytes(length.try_into()?);
+    let header_length = u32::from_le_bytes(
+        fixture
+            .capture
+            .get(4..8)
+            .ok_or("section header length missing")?
+            .try_into()?,
+    );
+    // The header includes the four-byte end-of-options marker
+    assert_eq!(header_length, 32);
+    assert_eq!(
+        declared,
+        i64::try_from(fixture.capture.len() - usize::try_from(header_length)?)?
+    );
+    fixture.validate()?;
+    Ok(())
+}
+
+#[test]
 #[ignore = "manual performance contract"]
 fn pcapng_perf() -> Result<(), Box<dyn Error>> {
     let name = std::env::var("L2_PCAPNG_BENCH_CASE").unwrap_or_else(|_| "typical".to_owned());
@@ -31,7 +56,7 @@ fn pcapng_perf() -> Result<(), Box<dyn Error>> {
     let started = Instant::now();
     let mut checksum = 0_u64;
     for _ in 0..iterations {
-        checksum ^= read(black_box(&fixture.capture))?;
+        checksum = checksum.wrapping_add(read(black_box(&fixture.capture))?);
     }
     println!(
         "case={name} iterations={iterations} frames={} capture_bytes={} oracle_hash={oracle_hash:016x} checksum={checksum} parse_ns={}",
@@ -55,7 +80,7 @@ impl Fixture {
         let (frame_length, records, skipped) = match name {
             "tiny" => (64, 1, 0),
             "small" => (64, 32_768, 0),
-            "typical" => (1_500, 4_096, 0),
+            "typical" | "finite" => (1_500, 4_096, 0),
             "large" => (65_535, 128, 0),
             "skipped" => (64, 8, MAX_BLOCK_LENGTH),
             _ => return Err(format!("unknown PCAPNG benchmark case: {name}").into()),
@@ -65,6 +90,7 @@ impl Fixture {
             .collect::<Result<Vec<_>, _>>()?;
         let original_length = u32::try_from(frame_length)?;
         let mut capture = section_header(ByteOrder::Little, -1);
+        let header_length = capture.len();
         capture.extend_from_slice(&interface(ByteOrder::Little, original_length, &[]));
         let skipped_block = if skipped == 0 {
             Vec::new()
@@ -85,6 +111,14 @@ impl Fixture {
             );
             block_stride = u64::try_from(skipped_block.len() + packet.len())?;
             capture.extend_from_slice(&packet);
+        }
+        if name == "finite" {
+            // The declared length excludes the section header itself
+            let length = i64::try_from(capture.len() - header_length)?;
+            capture
+                .get_mut(..header_length)
+                .ok_or("section header missing")?
+                .copy_from_slice(&section_header(ByteOrder::Little, length));
         }
         Ok(Self {
             capture,

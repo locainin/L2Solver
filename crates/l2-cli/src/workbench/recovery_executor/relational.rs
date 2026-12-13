@@ -214,6 +214,17 @@ pub(super) enum RelationalLane {
 }
 
 impl RelationalSampleCollections {
+    pub(super) fn retain_history_memory(
+        &mut self,
+        memory: Option<l2_workbench::job::MemoryLease>,
+        maximum_bytes: usize,
+    ) -> Result<(), RecoveryError> {
+        if !self.histories.retain_memory(memory, maximum_bytes) {
+            return Err(RecoveryError::InvalidCheckpoint);
+        }
+        Ok(())
+    }
+
     fn cohorts(&self, lane: RelationalLane) -> &[SampleCohort] {
         match lane {
             RelationalLane::Normal => &self.cohorts,
@@ -287,6 +298,9 @@ pub(super) struct PreparedRelationalCohort {
     locator_candidate_limit_remaining: usize,
     work_bytes_remaining: usize,
     reason: Option<std::borrow::Cow<'static, str>>,
+    // Drop the complete retained cohort before releasing its replacement charge
+    #[serde(skip)]
+    retained_memory: Option<l2_workbench::job::MemoryLease>,
 }
 
 #[derive(serde::Serialize, serde::Deserialize)]

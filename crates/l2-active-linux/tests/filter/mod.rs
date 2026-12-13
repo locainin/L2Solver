@@ -3,7 +3,6 @@ use std::{
     io,
     net::{Ipv4Addr, Ipv6Addr},
     num::NonZeroU32,
-    os::unix::fs::MetadataExt,
     path::Path,
     process::Command,
     time::{Duration, Instant},
@@ -82,13 +81,7 @@ fn fixed_filters_accept_scoped_candidates_and_reject_unrelated_payloads()
 }
 
 fn owned_namespace_child_checks_each_filter() -> Result<(), Box<dyn Error>> {
-    let parent_device: u64 = std::env::var("L2_TEST_PARENT_NET_DEVICE")?.parse()?;
-    let parent_inode: u64 = std::env::var("L2_TEST_PARENT_NET_INODE")?.parse()?;
-    let namespace = std::fs::metadata("/proc/thread-self/ns/net")?;
-    assert_ne!(
-        (namespace.dev(), namespace.ino()),
-        (parent_device, parent_inode)
-    );
+    child_mode::assert_owned()?;
     let interface = std::env::var("L2_TEST_FILTER_INTERFACE")?;
     let directory =
         std::env::var_os("L2_TEST_FILTER_DIRECTORY").ok_or("missing fixture directory")?;

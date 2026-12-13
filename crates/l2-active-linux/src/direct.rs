@@ -50,6 +50,7 @@ pub struct DirectLink {
     received_packets: u32,
     received_bytes: u64,
     drops: u64,
+    scratch: packet::FrameScratch,
 }
 
 impl DirectLink {
@@ -146,6 +147,7 @@ impl DirectLink {
             received_packets: 0,
             received_bytes: 0,
             drops: 0,
+            scratch: packet::FrameScratch::new()?,
         };
         link.revalidate(deadline, &cancelled)?;
         Ok(link)
@@ -242,14 +244,22 @@ impl DirectLink {
                 .min(DRAIN_BYTE_LIMIT - self.pre_send.bytes())
                 .min(l2_capture::MAX_FRAME_LENGTH as u64);
             let max_bytes = usize::try_from(remaining).map_err(io::Error::other)?;
-            match packet::read_frame(&self.socket, self.pinned.identity, max_bytes, |length| {
-                let bytes = u64::try_from(length).map_err(io::Error::other)?;
-                self.received_packets += 1;
-                self.received_bytes += bytes;
-                self.pre_send =
-                    PreSendUsage::new(self.pre_send.packets() + 1, self.pre_send.bytes() + bytes);
-                Ok(())
-            }) {
+            match packet::read_frame(
+                &self.socket,
+                self.pinned.identity,
+                max_bytes,
+                &mut self.scratch,
+                |length| {
+                    let bytes = u64::try_from(length).map_err(io::Error::other)?;
+                    self.received_packets += 1;
+                    self.received_bytes += bytes;
+                    self.pre_send = PreSendUsage::new(
+                        self.pre_send.packets() + 1,
+                        self.pre_send.bytes() + bytes,
+                    );
+                    Ok(())
+                },
+            ) {
                 Ok(_) => {}
                 Err(error) if error.kind() == io::ErrorKind::WouldBlock => return Ok(()),
                 Err(error) => return Err(error),
@@ -329,11 +339,17 @@ impl ActiveLink for DirectLink {
             if let Some(status) = self.receive_status(deadline, cancelled)? {
                 return Ok(status);
             }
-            match packet::read_frame(&self.socket, self.pinned.identity, max_bytes, |length| {
-                self.received_packets += 1;
-                self.received_bytes += u64::try_from(length).map_err(io::Error::other)?;
-                Ok(())
-            }) {
+            match packet::read_frame(
+                &self.socket,
+                self.pinned.identity,
+                max_bytes,
+                &mut self.scratch,
+                |length| {
+                    self.received_packets += 1;
+                    self.received_bytes += u64::try_from(length).map_err(io::Error::other)?;
+                    Ok(())
+                },
+            ) {
                 Ok(frame) => {
                     // A consumed frame must be checked against the operation deadline,
                     // not the shorter idle polling slice

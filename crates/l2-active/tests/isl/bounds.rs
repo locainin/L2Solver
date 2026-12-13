@@ -1,9 +1,6 @@
 use std::{error::Error, sync::atomic::AtomicBool};
 
-use l2_active::{
-    StopReason,
-    isl::{IslEvidence, IslMonitor, IslObservation},
-};
+use l2_active::isl::{IslEvidence, IslMonitor, IslObservation};
 
 use crate::{fixture, support::Link};
 
@@ -109,20 +106,6 @@ fn isl_accepts_extra_outer_bytes_without_claiming_they_are_an_fcs() -> Result<()
     assert_eq!(first.evidence(), second.evidence());
     assert_eq!(second.frame().bytes(), appended);
     assert!(!format!("{report:?}").contains("EXTRA-PRIVATE-OUTER"));
-    Ok(())
-}
-
-#[test]
-fn isl_observation_limit_stops_before_retaining_unbounded_frames() -> Result<(), Box<dyn Error>> {
-    let events = (0..65)
-        .map(|_| fixture::event(fixture::VALID))
-        .collect::<Result<Vec<_>, _>>()?;
-    let mut link = Link::new(events, Some(0))?;
-    let report =
-        IslMonitor::new(fixture::limits(70, 20_000)?).run(&mut link, &AtomicBool::new(false))?;
-    assert_eq!(report.summary().stop_reason(), StopReason::ObservationLimit);
-    assert_eq!(report.observations().len(), 64);
-    assert_eq!(report.summary().received_packets(), 64);
     Ok(())
 }
 

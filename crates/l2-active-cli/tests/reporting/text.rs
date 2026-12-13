@@ -5,22 +5,13 @@ use l2_active::{
     discovery::{DiscoveryMonitor, DiscoveryReport},
 };
 use l2_active_linux::InterfaceSelector;
-use l2_capture::LinuxInterfaceIdentity;
 
-use super::Link;
-use crate::{ActiveOutcome, OutputFormat, listen_output};
+use crate::{ActiveOutcome, OutputFormat, listen_output, mock_link::MockLink};
 
 fn silent_report() -> Result<(Limits, DiscoveryReport), Box<dyn Error>> {
     let limits = Limits::new(Duration::from_millis(20), 8, 1024)?;
-    let report = DiscoveryMonitor::new(limits).run(
-        &mut Link {
-            identity: LinuxInterfaceIdentity::new(1, 2, 3, 4, 5)?,
-            frames: std::collections::VecDeque::new(),
-            loss: Some(0),
-            backlog: Some(false),
-        },
-        &AtomicBool::new(false),
-    )?;
+    let report =
+        DiscoveryMonitor::new(limits).run(&mut MockLink::listen([])?, &AtomicBool::new(false))?;
     Ok((limits, report))
 }
 

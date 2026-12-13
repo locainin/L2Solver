@@ -2,26 +2,11 @@
 
 use std::{io::Write, net::Ipv4Addr};
 
-use l2_active::first_hop::hsrp::{
-    HsrpEvidence, HsrpMalformed, HsrpOpcode, HsrpReport, HsrpState, HsrpStatus,
-};
+use l2_active::first_hop::hsrp::{HsrpEvidence, HsrpMalformed, HsrpOpcode, HsrpReport, HsrpState};
 use serde::Serialize;
 
 use super::Context;
-use crate::{
-    ActiveOutcome, Error, OutputFormat,
-    listen_output::collection::{Collection, Diagnostics, FrameView, Operation},
-    mac::format_mac,
-    report_common::Evidence,
-};
-
-#[derive(Serialize)]
-struct Observation {
-    #[serde(flatten)]
-    evidence: Claim,
-    #[serde(flatten)]
-    frame: FrameView,
-}
+use crate::{ActiveOutcome, Error, OutputFormat, format_mac};
 
 #[derive(Serialize)]
 #[serde(tag = "disposition", rename_all = "snake_case")]
@@ -63,49 +48,42 @@ pub fn write(
     observations
         .try_reserve_exact(report.observations().len())
         .map_err(|_| Error::Allocation)?;
-    let mut interpreted = true;
+    let mut decoded = 0;
     for item in report.observations() {
         let evidence = match item.evidence() {
-            HsrpEvidence::Advertisement(claim) => Claim::Advertisement {
-                source_mac: format_mac(claim.source_mac().bytes()),
-                source_ip: claim.source_ip(),
-                virtual_ip: claim.virtual_ip(),
-                opcode: opcode(claim.opcode()),
-                state: state(claim.state()),
-                group: claim.group(),
-                priority: claim.priority(),
-                hello_seconds: claim.hello_seconds(),
-                hold_seconds: claim.hold_seconds(),
-                udp_checksum_present: claim.udp_checksum_present(),
-            },
-            HsrpEvidence::Malformed(reason) => {
-                interpreted = false;
-                Claim::Malformed {
-                    reason: malformed(*reason),
+            HsrpEvidence::Advertisement(claim) => {
+                decoded += 1;
+                // Authentication bytes stay out of the structured claim
+                Claim::Advertisement {
+                    source_mac: format_mac(claim.source_mac().bytes()),
+                    source_ip: claim.source_ip(),
+                    virtual_ip: claim.virtual_ip(),
+                    opcode: opcode(claim.opcode()),
+                    state: state(claim.state()),
+                    group: claim.group(),
+                    priority: claim.priority(),
+                    hello_seconds: claim.hello_seconds(),
+                    hold_seconds: claim.hold_seconds(),
+                    udp_checksum_present: claim.udp_checksum_present(),
                 }
             }
+            HsrpEvidence::Malformed(reason) => Claim::Malformed {
+                reason: malformed(*reason),
+            },
             HsrpEvidence::UnsupportedVersion(version) => {
-                interpreted = false;
                 Claim::UnsupportedVersion { version: *version }
             }
         };
-        observations.push(Observation {
-            evidence,
-            frame: FrameView::for_disclosure(item.frame(), context.disclosure)?,
-        });
+        observations.push(context.observation(item.frame(), evidence)?);
     }
-    let observed = report.status() == HsrpStatus::Observed;
-    Collection {
-        operation: Operation {
-            name: "hsrp_observe", status: if observed { "observed" } else { "inconclusive" },
-            evidence: if observed && interpreted { Evidence::Observed } else { Evidence::Inconclusive },
-            limitation: "HSRP messages and role claims are unauthenticated; they do not prove sender identity, election, or forwarding, and silence is inconclusive",
-        },
-        interface: context.interface, vlan: context.vlan, limits: context.limits,
-        summary: report.summary(), observations,
-        details: Details { selected_group, unmatched_packets: report.unmatched_packets() },
-        close_error: context.close_error, diagnostics: Diagnostics::CodesOnly,
-    }.write(format, output)
+    context.claims(
+        "hsrp_observe",
+        "HSRP messages and role claims are unauthenticated; they do not prove sender identity, election, or forwarding, and silence is inconclusive",
+        report.summary(),
+        Details { selected_group, unmatched_packets: report.unmatched_packets() },
+        observations,
+        decoded,
+    ).write(format, output)
 }
 
 const fn malformed(reason: HsrpMalformed) -> &'static str {

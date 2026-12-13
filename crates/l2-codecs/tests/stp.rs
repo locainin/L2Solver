@@ -3,40 +3,26 @@ use l2_codecs::{BridgeId, PortRole, StpBpduType, StpContext, StpError, StpVersio
 const ROOT_MAC: [u8; 6] = [0x00, 0x11, 0x22, 0x33, 0x44, 0x55];
 const BRIDGE_MAC: [u8; 6] = [0x66, 0x77, 0x88, 0x99, 0xaa, 0xbb];
 
-fn bridge_id(priority_and_extension: u16, mac: [u8; 6]) -> [u8; 8] {
-    let mut bytes = [0; 8];
-    if let Some(prefix) = bytes.get_mut(..2) {
-        prefix.copy_from_slice(&priority_and_extension.to_be_bytes());
-    }
-    if let Some(address) = bytes.get_mut(2..) {
-        address.copy_from_slice(&mac);
+fn tree_bpdu(version: u8, kind: u8, flags: u8) -> Vec<u8> {
+    let mut bytes = vec![0, 0, version, kind, flags];
+    bytes.extend(0x8001_u16.to_be_bytes());
+    bytes.extend(ROOT_MAC);
+    bytes.extend(0x0000_0010_u32.to_be_bytes());
+    bytes.extend(0x9002_u16.to_be_bytes());
+    bytes.extend(BRIDGE_MAC);
+    bytes.extend(0x8001_u16.to_be_bytes());
+    for timer in [0x0100_u16, 0x1400, 0x0200, 0x0f00] {
+        bytes.extend(timer.to_be_bytes());
     }
     bytes
 }
 
 fn configuration_bpdu() -> Vec<u8> {
-    let mut bytes = vec![0, 0, 0, 0, 0x81];
-    bytes.extend(bridge_id(0x8001, ROOT_MAC));
-    bytes.extend(0x0000_0010_u32.to_be_bytes());
-    bytes.extend(bridge_id(0x9002, BRIDGE_MAC));
-    bytes.extend(0x8001_u16.to_be_bytes());
-    bytes.extend(0x0100_u16.to_be_bytes());
-    bytes.extend(0x1400_u16.to_be_bytes());
-    bytes.extend(0x0200_u16.to_be_bytes());
-    bytes.extend(0x0f00_u16.to_be_bytes());
-    bytes
+    tree_bpdu(0, 0, 0x81)
 }
 
 fn rstp_bpdu() -> Vec<u8> {
-    let mut bytes = vec![0, 0, 2, 2, 0x7e];
-    bytes.extend(bridge_id(0x8001, ROOT_MAC));
-    bytes.extend(0x0000_0010_u32.to_be_bytes());
-    bytes.extend(bridge_id(0x9002, BRIDGE_MAC));
-    bytes.extend(0x8001_u16.to_be_bytes());
-    bytes.extend(0x0100_u16.to_be_bytes());
-    bytes.extend(0x1400_u16.to_be_bytes());
-    bytes.extend(0x0200_u16.to_be_bytes());
-    bytes.extend(0x0f00_u16.to_be_bytes());
+    let mut bytes = tree_bpdu(2, 2, 0x7e);
     bytes.push(0);
     bytes
 }
@@ -62,7 +48,7 @@ fn decodes_configuration_bpdu_fields() -> Result<(), StpError> {
 }
 
 #[test]
-fn decodes_rstp_llc_encapsulated_rstp() -> Result<(), StpError> {
+fn decodes_raw_and_llc_rstp() -> Result<(), StpError> {
     let bpdu = rstp_bpdu();
     let frame = decode_stp(&bpdu)?;
     assert_eq!(frame.version, StpVersion::Rstp);
@@ -76,7 +62,10 @@ fn decodes_rstp_llc_encapsulated_rstp() -> Result<(), StpError> {
 
     let mut llc = vec![0x42, 0x42, 0x03];
     llc.extend_from_slice(&bpdu);
+    llc.extend([0xaa, 0xbb]);
     let encapsulated = decode_stp(&llc)?;
+    assert_eq!(encapsulated.llc.map(|header| header.control), Some(3));
+    assert_eq!(encapsulated.padding, [0xaa, 0xbb]);
     assert_eq!(encapsulated.raw, &bpdu);
     assert_eq!(encapsulated.wire, &llc);
     Ok(())
@@ -109,88 +98,32 @@ fn minimum_tcn_header_without_padding() -> Result<(), StpError> {
 
 #[test]
 fn rejects_invalid_stp_headers() {
-    let mut bad_protocol = configuration_bpdu();
-    if let Some(byte) = bad_protocol.get_mut(1) {
-        *byte = 1;
-    }
     assert_eq!(
-        decode_stp(&bad_protocol),
+        decode_stp(&[0, 1, 0, 0]),
         Err(StpError::InvalidProtocolIdentifier { value: 1 })
     );
-
-    let mut bad_version = configuration_bpdu();
-    if let Some(byte) = bad_version.get_mut(2) {
-        *byte = 1;
+    for value in [1, 3] {
+        assert_eq!(
+            decode_stp(&[0, 0, value, 0]),
+            Err(StpError::UnsupportedVersion { value })
+        );
     }
-    assert_eq!(
-        decode_stp(&bad_version),
-        Err(StpError::UnsupportedVersion { value: 1 })
-    );
-
-    let mut bad_type = configuration_bpdu();
-    if let Some(byte) = bad_type.get_mut(3) {
-        *byte = 3;
+    for version in [0, 2] {
+        assert_eq!(
+            decode_stp(&[0, 0, version, 3]),
+            Err(StpError::UnsupportedType { version, value: 3 })
+        );
     }
-    assert_eq!(
-        decode_stp(&bad_type),
-        Err(StpError::UnsupportedType {
-            version: 0,
-            value: 3,
-        })
-    );
 
-    let mut unknown_version = configuration_bpdu();
-    if let Some(byte) = unknown_version.get_mut(2) {
-        *byte = 3;
-    }
-    assert_eq!(
-        decode_stp(&unknown_version),
-        Err(StpError::UnsupportedVersion { value: 3 })
-    );
-
-    let mut extension = rstp_bpdu();
-    if let Some(byte) = extension.get_mut(35) {
-        *byte = 1;
-    }
+    let mut extension = tree_bpdu(2, 2, 0x7e);
+    extension.push(1);
     assert_eq!(
         decode_stp(&extension),
         Err(StpError::UnsupportedExtension {
             version: 2,
-            length: 1,
+            length: 1
         })
     );
-
-    let bytes = configuration_bpdu();
-    for end in 0..=bytes.len() {
-        let truncated = bytes.get(..end).unwrap_or_default();
-        let result = std::panic::catch_unwind(|| decode_stp(truncated));
-        assert!(result.is_ok(), "decoder panicked for {end}-byte input");
-        if end < bytes.len() {
-            assert!(result.is_ok_and(|value| value.is_err()));
-        } else {
-            assert!(result.is_ok_and(|value| value.is_ok()));
-        }
-    }
-
-    assert_eq!(
-        decode_stp(&[0]),
-        Err(StpError::Truncated {
-            context: StpContext::CommonHeader,
-            needed: 4,
-            available: 1,
-        })
-    );
-}
-
-#[test]
-fn never_panics_rstp_tcn_prefix() {
-    for bytes in [rstp_bpdu(), vec![0, 0, 0, 0x80]] {
-        for end in 0..bytes.len() {
-            let truncated = bytes.get(..end).unwrap_or_default();
-            let result = std::panic::catch_unwind(|| decode_stp(truncated));
-            assert!(result.is_ok(), "decoder panicked for {end}-byte input");
-        }
-    }
 }
 
 #[test]
@@ -230,71 +163,37 @@ fn keeps_the_frame_budget_bounded() {
 }
 
 #[test]
-fn reports_first_missing_config_field() {
-    let bytes = configuration_bpdu();
-    for end in 0..bytes.len() {
-        let input = bytes.get(..end).unwrap_or_default();
-        let Some(expected) = (match end {
-            0..=3 => Some(StpError::Truncated {
-                context: StpContext::CommonHeader,
-                needed: 4,
-                available: end,
-            }),
-            4 => Some(StpError::Truncated {
-                context: StpContext::ConfigurationBody,
-                needed: 5,
-                available: end,
-            }),
-            5..=12 => Some(StpError::Truncated {
-                context: StpContext::ConfigurationBody,
-                needed: 13,
-                available: end,
-            }),
-            13..=16 => Some(StpError::Truncated {
-                context: StpContext::ConfigurationBody,
-                needed: 17,
-                available: end,
-            }),
-            17..=24 => Some(StpError::Truncated {
-                context: StpContext::ConfigurationBody,
-                needed: 25,
-                available: end,
-            }),
-            25..=26 => Some(StpError::Truncated {
-                context: StpContext::ConfigurationBody,
-                needed: 27,
-                available: end,
-            }),
-            27..=28 => Some(StpError::Truncated {
-                context: StpContext::ConfigurationBody,
-                needed: 29,
-                available: end,
-            }),
-            29..=30 => Some(StpError::Truncated {
-                context: StpContext::ConfigurationBody,
-                needed: 31,
-                available: end,
-            }),
-            31..=32 => Some(StpError::Truncated {
-                context: StpContext::ConfigurationBody,
-                needed: 33,
-                available: end,
-            }),
-            33..=34 => Some(StpError::Truncated {
-                context: StpContext::ConfigurationBody,
-                needed: 35,
-                available: end,
-            }),
-            _ => None,
-        }) else {
-            continue;
-        };
-        assert_eq!(
-            decode_stp(input),
-            Err(expected),
-            "unexpected result at {end}"
-        );
+fn reports_first_missing_field() -> Result<(), Box<dyn std::error::Error>> {
+    for bytes in [configuration_bpdu(), rstp_bpdu(), vec![0, 0, 0, 0x80]] {
+        // The final RSTP length byte is part of the required configuration body
+        let mut start = 0;
+        for needed in [4, 5, 13, 17, 25, 27, 29, 31, 33, 35, 36] {
+            if needed > bytes.len() {
+                break;
+            }
+            let context = if needed == 4 {
+                StpContext::CommonHeader
+            } else {
+                StpContext::ConfigurationBody
+            };
+            for available in start..needed {
+                let input = bytes.get(..available).ok_or("missing BPDU prefix")?;
+                assert_eq!(
+                    decode_stp(input),
+                    Err(StpError::Truncated {
+                        context,
+                        needed,
+                        available
+                    }),
+                    "prefix {available} of {} bytes",
+                    bytes.len()
+                );
+            }
+            start = needed;
+        }
+        assert_eq!(decode_stp(&bytes)?.raw, bytes);
     }
+    Ok(())
 }
 
 #[test]

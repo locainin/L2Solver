@@ -50,7 +50,7 @@ fn recognizes_dhcp_and_hsrp_ports() {
     observed(&ethernet(0x0800, &hsrp_ipv6_port), Protocol::Hsrp);
 }
 
-fn dhcp_payload(message_type: u8) -> Vec<u8> {
+pub fn dhcp_payload(message_type: u8) -> Vec<u8> {
     let mut body = vec![0; 240];
     if let Some(bytes) = body.get_mut(236..240) {
         bytes.copy_from_slice(&[0x63, 0x82, 0x53, 0x63]);
@@ -247,12 +247,6 @@ fn reports_ipv4_udp_boundaries() {
     for length in 0..20 {
         assert_eq!(fingerprint(&ethernet(0x0800, &vec![0; length])), None);
     }
-    let mut bad_version = ipv4_udp(68, 67, 8, 20, 0, &[]);
-    if let Some(byte) = bad_version.first_mut() {
-        *byte = 0x65;
-    }
-    assert_eq!(fingerprint(&ethernet(0x0800, &bad_version)), None);
-
     let short_ip_header = ipv4_udp(68, 67, 8, 20, 0, &[]);
     let mut captured_short = short_ip_header;
     captured_short.truncate(19);

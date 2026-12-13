@@ -2,8 +2,8 @@
 mod dtp;
 #[path = "switching/fixture.rs"]
 mod fixture;
-#[path = "switching/namespace.rs"]
-mod namespace;
+#[path = "support/listen_invariants.rs"]
+mod listen_invariants;
 #[path = "switching/session.rs"]
 mod session;
 #[path = "support/mod.rs"]

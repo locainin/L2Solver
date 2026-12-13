@@ -7,6 +7,22 @@ use std::{
 };
 
 #[test]
+fn histogram_boundaries() -> Result<(), Box<dyn Error>> {
+    for (case, length) in [
+        ("pre_histogram", 255),
+        ("histogram_start", 256),
+        ("post_histogram", 257),
+    ] {
+        let storage = benchmark_samples(case)?;
+        let samples: Vec<_> = storage.iter().map(Vec::as_slice).collect();
+        let expected = reference_profile(&samples)?;
+        assert_eq!(expected.total_bytes, length, "case {case}");
+        assert_eq!(measure_bytes(&samples)?, expected, "case {case}");
+    }
+    Ok(())
+}
+
+#[test]
 #[ignore = "manual performance contract"]
 fn byte_profile_perf() -> Result<(), Box<dyn Error>> {
     let case = std::env::var("L2_BYTE_BENCH_CASE").unwrap_or_else(|_| "small".to_owned());
@@ -19,20 +35,7 @@ fn byte_profile_perf() -> Result<(), Box<dyn Error>> {
         return Err("benchmark requires at least one iteration".into());
     }
 
-    let storage = match case.as_str() {
-        "small" => vec![b"Aa0 \t".to_vec(), b"A\x0b~".to_vec(), vec![]],
-        "small_limit" => vec![(u8::MIN..15).collect()],
-        "medium_start" => vec![(u8::MIN..16).collect()],
-        "medium" => vec![(u8::MIN..64).collect()],
-        "pre_histogram" => vec![(u8::MIN..u8::MAX).collect()],
-        "carrier" => carrier_samples(),
-        "carrier_late" => {
-            let mut samples = vec![Vec::new(); 256];
-            samples.extend(carrier_samples().into_iter().take(MAX_SAMPLES - 256));
-            samples
-        }
-        _ => return Err(format!("unknown byte benchmark case: {case}").into()),
-    };
+    let storage = benchmark_samples(&case)?;
     let samples: Vec<&[u8]> = storage.iter().map(Vec::as_slice).collect();
     let expected = reference_profile(&samples)?;
     if matches!(case.as_str(), "carrier" | "carrier_late") {
@@ -57,6 +60,25 @@ fn byte_profile_perf() -> Result<(), Box<dyn Error>> {
         started.elapsed().as_nanos()
     );
     Ok(())
+}
+
+fn benchmark_samples(case: &str) -> Result<Vec<Vec<u8>>, Box<dyn Error>> {
+    Ok(match case {
+        "small" => vec![b"Aa0 \t".to_vec(), b"A\x0b~".to_vec(), vec![]],
+        "small_limit" => vec![(u8::MIN..15).collect()],
+        "medium_start" => vec![(u8::MIN..16).collect()],
+        "medium" => vec![(u8::MIN..64).collect()],
+        "pre_histogram" => vec![(u8::MIN..u8::MAX).collect()],
+        "histogram_start" => vec![(u8::MIN..=u8::MAX).collect()],
+        "post_histogram" => vec![(u8::MIN..=u8::MAX).chain([u8::MIN]).collect()],
+        "carrier" => carrier_samples(),
+        "carrier_late" => {
+            let mut samples = vec![Vec::new(); 256];
+            samples.extend(carrier_samples().into_iter().take(MAX_SAMPLES - 256));
+            samples
+        }
+        _ => return Err(format!("unknown byte benchmark case: {case}").into()),
+    })
 }
 
 fn carrier_samples() -> Vec<Vec<u8>> {

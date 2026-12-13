@@ -31,22 +31,18 @@ fn port_id_extract_wire_field() {
 }
 
 #[test]
-fn rstp_flag_getter_bit() {
-    let no_flags = StpFlags::from_wire(0);
-    assert!(!no_flags.topology_change());
-    assert!(!no_flags.proposal());
-    assert!(!no_flags.learning());
-    assert!(!no_flags.forwarding());
-    assert!(!no_flags.agreement());
-    assert!(!no_flags.topology_change_ack());
-
-    let all_flags = StpFlags::from_wire(0xff);
-    assert!(all_flags.topology_change());
-    assert!(all_flags.proposal());
-    assert!(all_flags.learning());
-    assert!(all_flags.forwarding());
-    assert!(all_flags.agreement());
-    assert!(all_flags.topology_change_ack());
+fn rstp_flag_masks() {
+    for (bit, getter) in [
+        (0x01, StpFlags::topology_change as fn(StpFlags) -> bool),
+        (0x02, StpFlags::proposal),
+        (0x10, StpFlags::learning),
+        (0x20, StpFlags::forwarding),
+        (0x40, StpFlags::agreement),
+        (0x80, StpFlags::topology_change_ack),
+    ] {
+        assert!(getter(StpFlags::from_wire(bit)), "bit {bit:#04x}");
+        assert!(!getter(StpFlags::from_wire(!bit)), "bit {bit:#04x}");
+    }
 }
 
 #[test]

@@ -40,24 +40,6 @@ pub fn event(
     event_in_episode(bytes, packet, 1, source, destination, scope, context)
 }
 
-pub fn event_from_endpoints(
-    bytes: &[u8],
-    packet: u32,
-    source: &Endpoint,
-    destination: &Endpoint,
-    scope: &ForensicScope,
-    context: ParseContext,
-) -> Result<FtpControlEvent, &'static str> {
-    event(
-        bytes,
-        packet,
-        source.clone(),
-        destination.clone(),
-        scope.clone(),
-        context,
-    )
-}
-
 pub fn event_in_episode(
     bytes: &[u8],
     packet: u32,

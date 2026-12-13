@@ -1,9 +1,25 @@
-use std::{error::Error, io, sync::atomic::AtomicBool, time::Instant};
+use std::{error::Error, fmt::Debug, io, sync::atomic::AtomicBool, time::Instant};
 
-use l2_active::{ActiveLink, PreSendUsage, ReceiveEvent};
+use l2_active::{ActiveLink, PreSendUsage, ReceiveEvent, RunSummary, StopReason};
 use l2_capture::LinuxInterfaceIdentity;
 
 pub const MARKER: &str = "UNTRUSTED-ERROR-PAYLOAD";
+
+pub fn verify_redaction<R: Debug>(
+    run: impl FnOnce(&mut SensitiveErrorLink) -> Result<R, Box<dyn Error>>,
+    summary: impl FnOnce(&R) -> &RunSummary,
+) -> Result<(), Box<dyn Error>> {
+    let mut link = SensitiveErrorLink::new()?;
+    let report = run(&mut link)?;
+    let summary = summary(&report);
+    assert_eq!(summary.stop_reason(), StopReason::TransportError);
+    assert_eq!(
+        summary.transport_error().map(ToString::to_string),
+        Some(MARKER.to_owned())
+    );
+    assert!(!format!("{report:?}").contains(MARKER));
+    Ok(())
+}
 
 pub struct SensitiveErrorLink {
     identity: LinuxInterfaceIdentity,

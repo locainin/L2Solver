@@ -81,6 +81,16 @@ fn help_lists_real_operation_without_advertising_unimplemented_protocols()
 }
 
 #[test]
+fn session_help_includes_discovery() -> Result<(), Box<dyn Error>> {
+    let output = run(&["arp", "probe", "--help"])?;
+    assert!(output.status.success());
+    let help = String::from_utf8(output.stdout)?;
+    assert!(help.contains("interface discovery"), "{help}");
+    assert!(help.contains("helper startup"), "{help}");
+    Ok(())
+}
+
+#[test]
 fn invalid_interface_name_is_rejected_before_interface_discovery() -> Result<(), Box<dyn Error>> {
     let output = run(&["capabilities", "--interface", "bad/name"])?;
     let error = String::from_utf8(output.stderr)?;

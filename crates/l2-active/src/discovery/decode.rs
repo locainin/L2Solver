@@ -5,9 +5,11 @@ use std::ops::Range;
 use l2_core::FrameField;
 
 use super::DiscoveryProtocol;
+use crate::cisco_snap;
 
 const ETHERNET_HEADER_BYTES: usize = 14;
 const SNAP_HEADER_BYTES: usize = 8;
+const CDP_PROTOCOL: u16 = 0x2000;
 const LLDP_NEAREST: [u8; 6] = [1, 0x80, 0xc2, 0, 0, 14];
 const LLDP_NON_TPMR: [u8; 6] = [1, 0x80, 0xc2, 0, 0, 3];
 const LLDP_CUSTOMER: [u8; 6] = [1, 0x80, 0xc2, 0, 0, 0];
@@ -33,12 +35,15 @@ pub(super) struct Decoded {
 #[derive(Debug)]
 pub(super) enum Content {
     Valid(IdentityFields),
+    UnsupportedVersion(u8),
     Malformed,
     LimitExceeded,
 }
 
 pub(super) fn decode(bytes: &[u8]) -> Option<Decoded> {
-    let frame = l2_core::decode(bytes).ok()?;
+    let Ok(frame) = l2_core::decode(bytes) else {
+        return malformed_cdp_envelope(bytes);
+    };
     // Tagged discovery traffic is outside the selected untagged link scope
     if !frame.vlan_tags.is_empty() {
         return None;
@@ -65,6 +70,16 @@ pub(super) fn decode(bytes: &[u8]) -> Option<Decoded> {
         source_mac: frame.source,
         destination_mac: frame.destination,
         content,
+    })
+}
+
+fn malformed_cdp_envelope(bytes: &[u8]) -> Option<Decoded> {
+    let source_mac = cisco_snap::malformed_source(bytes, CDP_PROTOCOL)?;
+    Some(Decoded {
+        protocol: DiscoveryProtocol::Cdp,
+        source_mac,
+        destination_mac: CDP_DESTINATION,
+        content: Content::Malformed,
     })
 }
 
@@ -105,6 +120,9 @@ fn decode_cdp(payload: &[u8]) -> Content {
     let limits = l2_codecs::CdpLimits::new(l2_codecs::MAX_CDP_BYTES / 4, l2_codecs::MAX_CDP_BYTES);
     match l2_codecs::decode_cdp(payload, limits) {
         Ok(frame) => cdp_identity(&frame).map_or(Content::Malformed, Content::Valid),
+        Err(l2_codecs::CdpError::UnsupportedVersion { version }) => {
+            Content::UnsupportedVersion(version)
+        }
         Err(l2_codecs::CdpError::FrameTooLong { .. } | l2_codecs::CdpError::TooManyTlvs { .. }) => {
             Content::LimitExceeded
         }

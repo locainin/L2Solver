@@ -1,11 +1,11 @@
 use std::{error::Error, sync::atomic::AtomicBool, time::Instant};
 
 use l2_active::{
-    ReceiveEvent, StopReason,
-    isl::{IslEvidence, IslMalformed, IslMonitor, IslObservation, IslStatus},
+    ActiveLink, Limits, RunSummary,
+    isl::{IslEvidence, IslMalformed, IslMonitor, IslObservation, IslReport, IslStatus},
 };
 
-use crate::{fixture, support::Link};
+use crate::{fixture, listen_invariants::ListenHarness, support::Link};
 
 #[test]
 fn independent_isl_frame_exposes_bounded_header_claims_without_a_send() -> Result<(), Box<dyn Error>>
@@ -153,35 +153,49 @@ fn isl_never_claims_crc_validation_for_unchecked_fcs_bytes() -> Result<(), Box<d
     Ok(())
 }
 
+struct IslHarness;
+
+impl ListenHarness for IslHarness {
+    type Report = IslReport;
+    fn run(
+        &self,
+        limits: Limits,
+        link: &mut impl ActiveLink,
+        cancelled: &AtomicBool,
+    ) -> Result<Self::Report, Box<dyn Error>> {
+        Ok(IslMonitor::new(limits).run(link, cancelled)?)
+    }
+    fn run_until(
+        &self,
+        limits: Limits,
+        link: &mut impl ActiveLink,
+        cancelled: &AtomicBool,
+        deadline: Instant,
+    ) -> Result<Self::Report, Box<dyn Error>> {
+        Ok(IslMonitor::new(limits).run_until(link, cancelled, deadline)?)
+    }
+    fn summary(report: &Self::Report) -> &RunSummary {
+        report.summary()
+    }
+    fn observations(report: &Self::Report) -> usize {
+        report.observations().len()
+    }
+    fn is_observed(report: &Self::Report) -> bool {
+        report.status() == IslStatus::Observed
+    }
+    fn is_inconclusive(report: &Self::Report) -> bool {
+        report.status() == IslStatus::Inconclusive
+    }
+    fn sample_frame(&self, _index: u8) -> Result<Vec<u8>, Box<dyn Error>> {
+        Ok(fixture::VALID.to_vec())
+    }
+}
+
 #[test]
-fn isl_capture_limits_cancellation_failure_and_loss_are_accounted_without_sending()
--> Result<(), Box<dyn Error>> {
-    let monitor = IslMonitor::new(fixture::limits(4, 4096)?);
-    let mut link = Link::new(
-        vec![fixture::event(fixture::VALID)?, ReceiveEvent::InterfaceDown],
-        Some(3),
-    )?;
-    link.backlog = Some(true);
-    let report = monitor.run(&mut link, &AtomicBool::new(false))?;
-    assert_eq!(report.summary().stop_reason(), StopReason::InterfaceDown);
-    assert_eq!(report.summary().capture_loss(), Some(3));
-    assert_eq!(report.summary().capture_backlog(), Some(true));
-    assert_eq!(report.observations().len(), 1);
-    let mut idle = Link::new(vec![fixture::event(fixture::VALID)?], None)?;
-    assert_eq!(
-        monitor
-            .run(&mut idle, &AtomicBool::new(true))?
-            .summary()
-            .stop_reason(),
-        StopReason::Cancelled
-    );
-    assert_eq!(
-        monitor
-            .run_until(&mut idle, &AtomicBool::new(false), Instant::now())?
-            .summary()
-            .stop_reason(),
-        StopReason::Deadline
-    );
-    assert!(link.sent.is_empty() && idle.sent.is_empty());
-    Ok(())
+fn shared_listen_invariants_and_error_redaction_hold() -> Result<(), Box<dyn Error>> {
+    crate::listen_invariants::verify(&IslHarness)?;
+    crate::sensitive_error::verify_redaction(
+        |link| Ok(IslMonitor::new(fixture::limits(8, 4096)?).run(link, &AtomicBool::new(false))?),
+        IslReport::summary,
+    )
 }

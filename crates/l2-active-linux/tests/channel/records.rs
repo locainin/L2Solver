@@ -136,6 +136,33 @@ fn channel_accepts_the_expected_peer_and_the_maximum_record() -> io::Result<()> 
 }
 
 #[test]
+fn empty_record() -> io::Result<()> {
+    let (channel, remote) = Channel::pair(own_peer())?;
+    send(remote.as_raw_fd(), &[], MsgFlags::empty()).map_err(io::Error::other)?;
+    send(remote.as_raw_fd(), b"extra", MsgFlags::empty()).map_err(io::Error::other)?;
+    drop(remote);
+    assert_eq!(
+        channel
+            .try_receive(future_deadline())
+            .err()
+            .map(|error| error.kind()),
+        Some(io::ErrorKind::InvalidData)
+    );
+    assert_eq!(
+        channel.try_receive(future_deadline())?,
+        Some(b"extra".to_vec())
+    );
+    assert_eq!(
+        channel
+            .try_receive(future_deadline())
+            .err()
+            .map(|error| error.kind()),
+        Some(io::ErrorKind::BrokenPipe)
+    );
+    Ok(())
+}
+
+#[test]
 fn channel_rejects_a_record_that_exceeds_the_limit() -> io::Result<()> {
     let (channel, remote) = Channel::pair(own_peer())?;
     let record = vec![42; MAX_RECORD + 1];

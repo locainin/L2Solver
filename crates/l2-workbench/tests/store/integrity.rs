@@ -307,3 +307,88 @@ fn ingest_source_directory_moved_reading() -> Result<(), Box<dyn Error>> {
     assert_eq!(std::fs::read_dir(&moved_directory)?.count(), 0);
     Ok(())
 }
+
+#[test]
+fn visit_frames_rejects_truncated_source_before_empty_packet() -> Result<(), Box<dyn Error>> {
+    let resolution = TimestampResolution::decimal(6)?;
+    let timestamp = CaptureTimestamp::new(1, resolution, 0, TimestampSource::Unknown);
+    let raw_first = frames::tcp(false, 1, 0x18, b"payload")?;
+    let interface = raw_first.metadata().interface();
+    let first_len = u32::try_from(raw_first.bytes().len())?;
+    let first = CapturedFrame::new(
+        raw_first.bytes().to_vec(),
+        CaptureMetadata::new(
+            interface,
+            first_len,
+            None,
+            Some(timestamp),
+            Direction::Unknown,
+            None,
+            FcsStatus::Absent,
+        ),
+    )?;
+    let empty = CapturedFrame::new(
+        Vec::new(),
+        CaptureMetadata::new(
+            interface,
+            0,
+            None,
+            Some(timestamp),
+            Direction::Unknown,
+            None,
+            FcsStatus::Absent,
+        ),
+    )?;
+    let mut writer = PcapNgWriter::new(Vec::new(), 1_048_576)?;
+    let config = InterfaceConfig::new_with_link_type(
+        LinkType::Ethernet,
+        65_535,
+        resolution,
+        0,
+        FcsStatus::Absent,
+    )?;
+    writer.add_interface_and_write_frame(interface, config, &first)?;
+    writer.write_frame(&empty)?;
+    writer.finish()?;
+
+    let temporary = tempfile::tempdir()?;
+    let mut store = Store::create(temporary.path(), Options::default())?;
+    let receipt = store.ingest("empty-tail.pcapng", Cursor::new(writer.into_inner()))?;
+
+    // Unchanged-source control visits both the nonempty packet and the trailing empty packet
+    let mut visited_lengths = Vec::new();
+    store.visit_frames(|_packet, frame| {
+        visited_lengths.push(frame.bytes().len());
+        Ok(())
+    })?;
+    assert_eq!(visited_lengths, vec![first.bytes().len(), 0]);
+
+    // Truncating the retained capture below the empty packet's data offset must fail
+    let _ = receipt;
+    let retained_path = std::fs::read_dir(temporary.path().join("sources"))?
+        .next()
+        .ok_or("missing retained source file")??
+        .path();
+    let mut seen = 0usize;
+    let error = store
+        .visit_frames(|packet, _frame| {
+            seen += 1;
+            if seen == 1 {
+                let truncate_at = packet.range.offset + packet.range.length;
+                std::fs::OpenOptions::new()
+                    .write(true)
+                    .open(&retained_path)?
+                    .set_len(truncate_at)?;
+            }
+            Ok(())
+        })
+        .err()
+        .ok_or("expected truncated source before empty packet to fail")?;
+    assert!(
+        error
+            .to_string()
+            .contains("indexed frame range exceeds its retained source"),
+        "unexpected error: {error}"
+    );
+    Ok(())
+}

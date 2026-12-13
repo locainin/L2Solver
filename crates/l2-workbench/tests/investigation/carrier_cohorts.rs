@@ -4,7 +4,7 @@ use super::{
 };
 use l2_capture::{CaptureMetadata, CapturedFrame};
 use l2_workbench::{
-    evidence::Case,
+    evidence::{Case, Node},
     investigation::{BuildInput, Record, build},
     sha256,
 };
@@ -65,19 +65,57 @@ fn repeated_endpoints_without_peer_addresses() -> Result<(), Box<dyn Error>> {
             .iter()
             .all(|edge| edge.status == l2_workbench::evidence::EvidenceStatus::Hypothesis)
     );
-    let included_episodes = case
+    assert_episode_witnesses(&case, cohort)?;
+    case.validate()?;
+    Ok(())
+}
+
+fn assert_episode_witnesses(case: &Case, cohort: &Node) -> Result<(), Box<dyn Error>> {
+    let included_episodes: Vec<_> = case
         .edges()
         .iter()
         .filter(|edge| edge.from == cohort.id && edge.relation == "contains_candidate_episode")
-        .count();
+        .collect();
+    assert_eq!(included_episodes.len(), 2);
     assert_eq!(
         cohort
             .details
             .get("tcp_episode_count")
             .and_then(Value::as_u64),
-        Some(u64::try_from(included_episodes)?)
+        Some(2)
     );
-    case.validate()?;
+    // Each selected episode must have its own original packet witnesses
+    let expected_witnesses: [(u64, &[u64]); 2] = [(1, &[1, 5]), (2, &[2])];
+    for (first_packet, witnesses) in expected_witnesses {
+        let episode = case
+            .nodes()
+            .iter()
+            .find(|node| {
+                node.kind == "tcp_episode"
+                    && node.details.get("first_packet").and_then(Value::as_u64)
+                        == Some(first_packet)
+            })
+            .ok_or("expected TCP episode missing")?;
+        assert!(included_episodes.iter().any(|edge| {
+            edge.to == episode.id
+                && edge.status == l2_workbench::evidence::EvidenceStatus::Hypothesis
+        }));
+        // Compare every packet edge so an extra peer or interface fails the check
+        let mut actual = case
+            .edges()
+            .iter()
+            .filter(|edge| edge.to == episode.id && edge.relation == "supports")
+            .filter_map(|edge| case.node(edge.from))
+            .filter(|node| node.kind == "packet")
+            .map(|node| node.details.get("record").and_then(Value::as_u64))
+            .collect::<Option<Vec<_>>>()
+            .ok_or("packet witness missing record number")?;
+        actual.sort_unstable();
+        assert_eq!(
+            actual, witnesses,
+            "episode starting at packet {first_packet}"
+        );
+    }
     Ok(())
 }
 

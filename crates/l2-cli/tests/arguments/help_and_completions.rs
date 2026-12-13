@@ -1,10 +1,10 @@
+use super::common::{TestResult, run_cli};
 use l2_cli::arguments::{self, CompletionShell};
 use std::{fs, io, io::Write, process::Command};
 
 #[test]
-fn empty_invocation_shows_full_help_and_succeeds() -> Result<(), Box<dyn std::error::Error>> {
-    let output = Command::new(env!("CARGO_BIN_EXE_l2solver")).output()?;
-
+fn empty_and_subcommand_help_succeed() -> TestResult {
+    let output = run_cli(&[])?;
     assert_eq!(output.status.code(), Some(0));
     assert_eq!(output.stderr.len(), 0);
     let help = String::from_utf8(output.stdout)?;
@@ -20,100 +20,58 @@ fn empty_invocation_shows_full_help_and_succeeds() -> Result<(), Box<dyn std::er
         assert!(help.contains(detail), "missing {detail} from help:\n{help}");
     }
     assert!(!help.contains("Developer:"));
-    Ok(())
-}
 
-#[test]
-fn empty_extract_and_hidden_export_show_help_and_succeed() -> Result<(), Box<dyn std::error::Error>>
-{
     for spelling in ["extract", "export"] {
-        let output = Command::new(env!("CARGO_BIN_EXE_l2solver"))
-            .arg(spelling)
-            .output()?;
-
+        let output = run_cli(&[spelling])?;
         assert_eq!(output.status.code(), Some(0), "{spelling}");
         assert!(output.stderr.is_empty(), "{spelling}");
         let help = String::from_utf8(output.stdout)?;
-        assert!(help.contains("Usage: l2solver"), "{spelling}: {help}");
-        assert!(help.contains("--profile"), "{spelling}: {help}");
-        assert!(help.contains("Examples:"), "{spelling}: {help}");
+        for detail in ["Usage: l2solver", "--profile", "Examples:"] {
+            assert!(help.contains(detail), "{spelling}: {help}");
+        }
     }
     Ok(())
 }
 
 #[test]
-fn unknown_and_incomplete_commands_fail_with_usage_status() -> Result<(), Box<dyn std::error::Error>>
-{
-    for arguments in [&["not-a-command"][..], &["extract", "--jobs", "2"][..]] {
-        let output = Command::new(env!("CARGO_BIN_EXE_l2solver"))
-            .args(arguments)
-            .output()?;
-
-        assert_eq!(output.status.code(), Some(2), "{arguments:?}");
-        assert!(output.stdout.is_empty(), "{arguments:?}");
-        assert!(!output.stderr.is_empty(), "{arguments:?}");
+fn invalid_invocations_and_unknown_options_return_usage_status() -> TestResult {
+    for args in [
+        &["not-a-command"][..],
+        &["extract", "--jobs", "2"][..],
+        &["extract", "-o"][..],
+        &["export", "-o"][..],
+        &["refine", "-o"][..],
+    ] {
+        let output = run_cli(args)?;
+        assert_eq!(output.status.code(), Some(2), "{args:?}");
+        assert!(output.stdout.is_empty(), "{args:?}");
+        assert!(!output.stderr.is_empty(), "{args:?}");
     }
-    Ok(())
-}
 
-#[test]
-fn unknown_recovery_options_before_input_return_usage_status()
--> Result<(), Box<dyn std::error::Error>> {
-    let mut outputs = Vec::new();
     for command in ["extract", "export", "refine"] {
         for flag in ["--bogus", "-z"] {
             for with_input in [false, true] {
-                let mut process = Command::new(env!("CARGO_BIN_EXE_l2solver"));
-                process.args([command, flag]);
-                if with_input {
-                    process.arg("input.bin");
-                }
-                outputs.push((command, flag, with_input, process.output()?));
+                let args: Vec<&str> = if with_input {
+                    vec![command, flag, "input.bin"]
+                } else {
+                    vec![command, flag]
+                };
+                let output = run_cli(&args)?;
+                assert_eq!(output.status.code(), Some(2), "{args:?}");
+                assert!(output.stdout.is_empty(), "{args:?}");
+                let error = String::from_utf8(output.stderr)?;
+                assert!(
+                    error.contains("Usage:") && error.contains(flag),
+                    "{args:?}: {error}"
+                );
             }
         }
     }
-    let statuses: Vec<_> = outputs
-        .iter()
-        .map(|(command, flag, with_input, output)| {
-            (*command, *flag, *with_input, output.status.code())
-        })
-        .collect();
-    assert!(
-        statuses.iter().all(|(_, _, _, status)| *status == Some(2)),
-        "unexpected status codes: {statuses:?}"
-    );
-    for (command, flag, with_input, output) in outputs {
-        assert!(output.stdout.is_empty(), "{command} {flag} {with_input}");
-        let error = String::from_utf8(output.stderr)?;
-        assert!(
-            error.contains("Usage:"),
-            "{command} {flag} {with_input}: {error}"
-        );
-        assert!(
-            error.contains(flag),
-            "{command} {flag} {with_input}: {error}"
-        );
-    }
     Ok(())
 }
 
 #[test]
-fn recovery_commands_reject_an_output_option_without_a_value()
--> Result<(), Box<dyn std::error::Error>> {
-    for command in ["extract", "export", "refine"] {
-        let output = Command::new(env!("CARGO_BIN_EXE_l2solver"))
-            .args([command, "-o"])
-            .output()?;
-        assert_eq!(output.status.code(), Some(2), "{command}");
-        assert!(output.stdout.is_empty(), "{command}");
-        assert!(!output.stderr.is_empty(), "{command}");
-    }
-    Ok(())
-}
-
-#[test]
-fn separator_allows_real_hyphenated_inputs_for_recovery_commands()
--> Result<(), Box<dyn std::error::Error>> {
+fn separator_allows_real_hyphenated_inputs_for_recovery_commands() -> TestResult {
     let temporary = tempfile::tempdir()?;
     fs::write(temporary.path().join("-input.pcap"), crate::captures::LLDP)?;
     fs::write(temporary.path().join("-input.bin"), b"ordinary file input")?;
@@ -157,12 +115,8 @@ fn separator_allows_real_hyphenated_inputs_for_recovery_commands()
 }
 
 #[test]
-fn refine_help_describes_supported_inputs_and_owned_results()
--> Result<(), Box<dyn std::error::Error>> {
-    let output = Command::new(env!("CARGO_BIN_EXE_l2solver"))
-        .args(["refine", "--help"])
-        .output()?;
-
+fn refine_help_describes_supported_inputs_and_owned_results() -> TestResult {
+    let output = run_cli(&["refine", "--help"])?;
     assert!(output.status.success());
     let help = String::from_utf8(output.stdout)?;
     let normalized = help.split_whitespace().collect::<Vec<_>>().join(" ");
@@ -194,8 +148,17 @@ fn refine_help_describes_supported_inputs_and_owned_results()
 }
 
 #[test]
-fn each_completion_shell_receives_a_script_with_public_commands()
--> Result<(), Box<dyn std::error::Error>> {
+fn completions_generate_scripts_and_propagate_writer_errors() -> TestResult {
+    struct ClosedWriter;
+    impl Write for ClosedWriter {
+        fn write(&mut self, _: &[u8]) -> io::Result<usize> {
+            Err(io::Error::other("closed"))
+        }
+        fn flush(&mut self) -> io::Result<()> {
+            Err(io::Error::other("closed"))
+        }
+    }
+
     for shell in [
         CompletionShell::Bash,
         CompletionShell::Zsh,
@@ -204,28 +167,10 @@ fn each_completion_shell_receives_a_script_with_public_commands()
         let mut output = Vec::new();
         arguments::generate_completions(shell, &mut output)?;
         let script = String::from_utf8(output)?;
-
-        assert!(!script.is_empty(), "{shell:?}");
-        assert!(script.contains("extract"), "{shell:?}");
-        assert!(script.contains("refine"), "{shell:?}");
-        assert!(script.contains("cache"), "{shell:?}");
-    }
-    Ok(())
-}
-
-#[test]
-fn completion_generation_propagates_writer_errors() {
-    struct ClosedWriter;
-
-    impl Write for ClosedWriter {
-        fn write(&mut self, _: &[u8]) -> io::Result<usize> {
-            Err(io::Error::other("closed"))
-        }
-
-        fn flush(&mut self) -> io::Result<()> {
-            Err(io::Error::other("closed"))
+        for word in ["extract", "refine", "cache"] {
+            assert!(script.contains(word), "{shell:?} missing {word}");
         }
     }
-
     assert!(arguments::generate_completions(CompletionShell::Bash, &mut ClosedWriter).is_err());
+    Ok(())
 }

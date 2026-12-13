@@ -161,19 +161,12 @@ fn propose_xor_inner<A: VectorAdmission>(
     // A fixed beam keeps the key search finite, so omissions remain explicit
     report.search_truncated = true;
 
-    // Evaluate a bounded beam at each period while preserving phase at byte zero
+    // Build period-4 and period-3 histograms in one pass, deriving periods 2 and 1 by folding
+    let period_histograms = build_period_histograms(sample);
     let mut eligible = Vec::new();
     for period in 1..=MAX_PERIOD {
-        let mut histograms = [[0_u32; 256]; MAX_PERIOD];
-        for (position, byte) in sample.iter().copied().enumerate() {
-            if let Some(count) = histograms
-                .get_mut(position % period)
-                .and_then(|histogram| histogram.get_mut(usize::from(byte)))
-            {
-                *count += 1;
-            }
-        }
-        for key in key_beam(&histograms, period, admission)? {
+        let histograms = period_histograms.for_period(period);
+        for key in key_beam(histograms, admission)? {
             let Some(key_bytes) = key.bytes.get(..period) else {
                 continue;
             };
@@ -221,31 +214,90 @@ fn propose_xor_inner<A: VectorAdmission>(
     Ok(report)
 }
 
+struct PeriodHistograms {
+    p1: [[u32; 256]; 1],
+    p2: [[u32; 256]; 2],
+    p3: [[u32; 256]; 3],
+    p4: [[u32; 256]; 4],
+}
+
+impl PeriodHistograms {
+    const fn for_period(&self, period: usize) -> &[[u32; 256]] {
+        match period {
+            1 => self.p1.as_slice(),
+            2 => self.p2.as_slice(),
+            3 => self.p3.as_slice(),
+            _ => self.p4.as_slice(),
+        }
+    }
+}
+
+#[expect(
+    clippy::indexing_slicing,
+    reason = "wrapping phase indices and u8 byte values are bounded by array dimensions"
+)]
+fn build_period_histograms(sample: &[u8]) -> PeriodHistograms {
+    let mut p4 = [[0_u32; 256]; 4];
+    let mut p3 = [[0_u32; 256]; 3];
+    let mut phase4 = 0_usize;
+    let mut phase3 = 0_usize;
+    for &byte in sample {
+        let slot = usize::from(byte);
+        p4[phase4][slot] += 1;
+        p3[phase3][slot] += 1;
+        phase4 = (phase4 + 1) & 3;
+        phase3 = if phase3 == 2 { 0 } else { phase3 + 1 };
+    }
+    let mut p2 = [[0_u32; 256]; 2];
+    let mut p1 = [[0_u32; 256]; 1];
+    for slot in 0..256 {
+        let even = p4[0][slot] + p4[2][slot];
+        let odd = p4[1][slot] + p4[3][slot];
+        p2[0][slot] = even;
+        p2[1][slot] = odd;
+        p1[0][slot] = even + odd;
+    }
+    PeriodHistograms { p1, p2, p3, p4 }
+}
+
 #[derive(Clone, Copy)]
 struct KeyScore {
     bytes: [u8; MAX_PERIOD],
     score: i64,
 }
 
+#[expect(
+    clippy::indexing_slicing,
+    reason = "u8 XOR indices and nonzero count stay within their 256-entry stack tables"
+)]
 fn key_beam<A: VectorAdmission>(
-    histograms: &[[u32; 256]; MAX_PERIOD],
-    period: usize,
+    histograms: &[[u32; 256]],
     admission: &mut A,
 ) -> Result<Vec<KeyScore>, A::Error> {
+    let period = histograms.len();
     let mut beam = Vec::new();
     admission.reserve_one(&mut beam)?;
     beam.push(KeyScore {
         bytes: [0; MAX_PERIOD],
         score: 0,
     });
-    for (phase, histogram) in histograms.iter().enumerate().take(period) {
+    for (phase, histogram) in histograms.iter().enumerate() {
+        let mut nonzero = [(0_u8, 0_i64); 256];
+        let mut nonzero_len = 0_usize;
+        for (byte, &count) in (u8::MIN..=u8::MAX).zip(histogram) {
+            if count != 0 {
+                nonzero[nonzero_len] = (byte, i64::from(count));
+                nonzero_len += 1;
+            }
+        }
+        let active_bins = &nonzero[..nonzero_len];
         let mut choices = Vec::new();
         for key in u8::MIN..=u8::MAX {
-            // Score each possible phase byte from counts, without rescanning the sample
-            let score: i64 = (u8::MIN..=u8::MAX)
-                .zip(histogram)
-                .map(|(byte, count)| i64::from(*count) * text_byte_score(byte ^ key))
-                .sum();
+            // Score each possible phase byte over only the observed histogram bins
+            let mut score = 0_i64;
+            for &(byte, count) in active_bins {
+                score += count * i64::from(SCORE_LUT[usize::from(byte ^ key)]);
+            }
             admission.reserve_one(&mut choices)?;
             choices.push((key, score));
         }
@@ -285,7 +337,26 @@ fn key_beam<A: VectorAdmission>(
     Ok(beam)
 }
 
-const fn text_byte_score(byte: u8) -> i64 {
+#[expect(
+    clippy::indexing_slicing,
+    reason = "const initialization loop bounds index strictly below 256"
+)]
+const SCORE_LUT: [i16; 256] = {
+    let mut table = [0_i16; 256];
+    let mut index = 0_usize;
+    while index < 256 {
+        #[expect(
+            clippy::cast_possible_truncation,
+            reason = "loop index is bounded below 256"
+        )]
+        let byte = index as u8;
+        table[index] = text_byte_score(byte);
+        index += 1;
+    }
+    table
+};
+
+const fn text_byte_score(byte: u8) -> i16 {
     // Prefer common text bytes while allowing punctuation and message separators
     match byte {
         b' ' => 7,
@@ -339,10 +410,16 @@ fn valid_text_prefix(bytes: &[u8], sample_truncated: bool) -> Option<&str> {
 
 fn assess(sample: &[u8], key: &[u8], score: i64, sample_truncated: bool) -> Option<XorEvidence> {
     let mut decoded = [0_u8; XOR_SAMPLE_BYTES];
-    for (position, encrypted) in sample.iter().copied().enumerate() {
-        *decoded.get_mut(position)? = encrypted ^ key.get(position % key.len())?;
+    let decoded_slice = decoded.get_mut(..sample.len())?;
+    for (out_chunk, in_chunk) in decoded_slice
+        .chunks_mut(key.len())
+        .zip(sample.chunks(key.len()))
+    {
+        for ((out, &encrypted), &key_byte) in out_chunk.iter_mut().zip(in_chunk).zip(key) {
+            *out = encrypted ^ key_byte;
+        }
     }
-    let decoded = decoded.get(..sample.len())?;
+    let decoded = &*decoded_slice;
     // A bounded prefix may end in the middle of one valid UTF-8 character
     let text = valid_text_prefix(decoded, sample_truncated)?;
     let mut printable = 0;

@@ -97,13 +97,18 @@ impl<R: std::os::fd::AsFd> std::os::fd::AsFd for InputFile<R> {
 /// # Errors
 /// Returns an I/O error when the path cannot be opened or is not a regular file
 pub fn capture(path: &Path) -> io::Result<CaptureReader> {
+    const CAPTURE_BUFFER_BYTES: usize = 64 * 1024;
+
     if path == Path::new("-") {
-        return Ok(BufReader::new(Box::new(InputFile::new(
-            io::stdin(),
-            path.to_owned(),
-        ))));
+        return Ok(BufReader::with_capacity(
+            CAPTURE_BUFFER_BYTES,
+            Box::new(InputFile::new(io::stdin(), path.to_owned())),
+        ));
     }
-    Ok(BufReader::new(Box::new(regular(path)?)))
+    Ok(BufReader::with_capacity(
+        CAPTURE_BUFFER_BYTES,
+        Box::new(regular(path)?),
+    ))
 }
 
 /// Open one regular file while rejecting FIFOs, devices, sockets, and directories

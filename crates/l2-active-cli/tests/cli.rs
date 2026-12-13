@@ -1,5 +1,10 @@
 #[path = "cli/arguments.rs"]
 mod arguments;
+#[cfg(target_os = "linux")]
+#[path = "cli/arp_lab.rs"]
+mod arp_lab;
+#[path = "cli/arp_lab_args.rs"]
+mod arp_lab_args;
 #[path = "cli/cancellation.rs"]
 mod cancellation;
 #[path = "cli/capabilities.rs"]

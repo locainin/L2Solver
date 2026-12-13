@@ -15,116 +15,86 @@ import pytest
 from benchmarks import package_release as packager
 from benchmarks.package_release import ARCHIVE_NAME, package_release
 
+ROOT = Path(__file__).resolve().parents[2]
+DEFAULT_METADATA = {
+    "source_commit": "a" * 40,
+    "source_tree": "b" * 40,
+    "rustc_version": "rustc 1.99.1 (sample)",
+    "cargo_version": "cargo 1.99.1 (sample)",
+}
+
 
 def create_inputs(directory):
-    binary = directory / "l2solver"
-    binary.write_bytes(b"#!/bin/sh\nexit 0\n")
-    binary.chmod(0o755)
-    active = directory / "l2solver-active"
-    active.write_bytes(b"#!/bin/sh\nexit 0\n")
-    active.chmod(0o755)
-    helper = directory / "l2solver-active-helper"
-    helper.write_bytes(b"#!/bin/sh\nexit 0\n")
-    helper.chmod(0o750)
+    for name, mode in (("l2solver", 0o755), ("l2solver-active", 0o755), ("l2solver-active-helper", 0o750)):
+        path = directory / name
+        path.write_bytes(b"#!/bin/sh\nexit 0\n")
+        path.chmod(mode)
     lockfile = directory / "Cargo.lock"
     lockfile.write_bytes(b"version = 4\n")
-    return binary, lockfile
+    return directory / "l2solver", lockfile
 
 
-def test_package_records_provenance_and_one_checksum_per_deliverable(tmp_path):
+def build_artifacts(target):
+    binary, _ = create_inputs(target)
+    paths = [binary, binary.with_name("l2solver-active"), binary.with_name("l2solver-active-helper")]
+    return {path.name: (path, hashlib.sha256(path.read_bytes()).hexdigest()) for path in paths}
+
+
+def run_package(binary, lockfile, output, **overrides):
+    return package_release(binary, lockfile, output, **{**DEFAULT_METADATA, **overrides})
+
+
+def setup_cli_env(tmp_path, monkeypatch, metadata=None, build_fn=build_artifacts):
+    (tmp_path / "Cargo.lock").write_text("version = 4\n")
+    monkeypatch.setattr(packager, "ROOT", tmp_path)
+    meta = DEFAULT_METADATA if metadata is None else metadata
+    monkeypatch.setattr(packager, "_release_metadata", meta if callable(meta) else (lambda: meta))
+    monkeypatch.setattr(packager, "_build_candidate", build_fn, raising=False)
+
+
+def test_package_contents(tmp_path):
     binary, lockfile = create_inputs(tmp_path)
-    output = tmp_path / "dist"
-
-    archive, checksum = package_release(
-        binary,
-        lockfile,
-        output,
-        source_commit="a" * 40,
-        source_tree="b" * 40,
-        rustc_version="rustc 1.99.1 (sample)",
-        cargo_version="cargo 1.99.1 (sample)",
-    )
+    archive, checksum = run_package(binary, lockfile, tmp_path / "dist")
 
     assert archive.name == ARCHIVE_NAME
     archive_digest = hashlib.sha256(archive.read_bytes()).hexdigest()
     assert checksum.read_text(encoding="ascii") == f"{archive_digest}  {archive.name}\n"
 
+    active = binary.with_name("l2solver-active")
+    helper = binary.with_name("l2solver-active-helper")
     with tarfile.open(archive, "r:gz") as package:
         assert package.getnames() == [
             "l2solver", "l2solver-active", "l2solver-active-helper", "PROVENANCE.json",
-            "NOTICE-JEMALLOC.txt",
+            "NOTICE-JEMALLOC.txt", "RUNTIME-LINUX.txt",
         ]
-        binary_info = package.getmember("l2solver")
-        assert binary_info.mode == 0o755
-        assert binary_info.mtime == 0
-        packaged_binary = package.extractfile(binary_info)
-        assert packaged_binary is not None
-        assert packaged_binary.read() == binary.read_bytes()
-
-        active = binary.with_name("l2solver-active")
-        active_info = package.getmember(active.name)
-        assert active_info.mode == 0o755
-        assert package.extractfile(active_info).read() == active.read_bytes()
-
-        helper = binary.with_name("l2solver-active-helper")
-        helper_info = package.getmember(helper.name)
-        assert helper_info.mode == 0o750
-        assert helper_info.mtime == 0
-        assert helper_info.pax_headers == {}
-        packaged_helper = package.extractfile(helper_info)
-        assert packaged_helper is not None
-        assert packaged_helper.read() == helper.read_bytes()
-        provenance_file = package.extractfile("PROVENANCE.json")
-        assert provenance_file is not None
-        provenance = json.load(provenance_file)
-
-        notice_info = package.getmember("NOTICE-JEMALLOC.txt")
-        assert notice_info.mode == 0o644
-        assert notice_info.mtime == 0
-        notices = package.extractfile(notice_info)
-        assert notices is not None
-        assert notices.read() == (
-            Path(__file__).resolve().parents[2] / "NOTICE-JEMALLOC.txt"
-        ).read_bytes()
+        for path, mode in ((binary, 0o755), (active, 0o755), (helper, 0o750)):
+            info = package.getmember(path.name)
+            assert info.mode == mode and info.mtime == 0
+            if path == helper:
+                assert info.pax_headers == {}
+            assert package.extractfile(info).read() == path.read_bytes()
+        provenance = json.load(package.extractfile("PROVENANCE.json"))
+        for doc_name in ("NOTICE-JEMALLOC.txt", "RUNTIME-LINUX.txt"):
+            info = package.getmember(doc_name)
+            assert info.mode == 0o644 and info.mtime == 0
+            assert package.extractfile(info).read() == (ROOT / doc_name).read_bytes()
 
     build_recipe = (
         "cargo build --locked --release --package l2-cli --package l2-active-cli "
-        "--package l2-active-linux --bin l2solver --bin l2solver-active "
+        "--package l2-active-linux --features l2-cli/live --bin l2solver --bin l2solver-active "
         "--bin l2solver-active-helper --target x86_64-unknown-linux-gnu"
     )
-
     assert provenance == {
         "schema_version": 4,
         "source_commit": "a" * 40,
         "source_tree": "b" * 40,
-        "toolchain": {
-            "rustc": "rustc 1.99.1 (sample)",
-            "cargo": "cargo 1.99.1 (sample)",
-        },
-        "packager": {
-            "python": platform.python_version(),
-            "zlib": zlib.ZLIB_VERSION,
-        },
+        "toolchain": {"rustc": "rustc 1.99.1 (sample)", "cargo": "cargo 1.99.1 (sample)"},
+        "packager": {"python": platform.python_version(), "zlib": zlib.ZLIB_VERSION},
         "target": "x86_64-unknown-linux-gnu",
-        "dependency_lock": {
-            "path": "Cargo.lock",
-            "sha256": hashlib.sha256(lockfile.read_bytes()).hexdigest(),
-        },
-        "build": {
-            "command": build_recipe,
-            "command_kind": "rebuild_recipe",
-            "source_binding": "unverified",
-        },
-        "binary": {
-            "name": "l2solver",
-            "bytes": binary.stat().st_size,
-            "sha256": hashlib.sha256(binary.read_bytes()).hexdigest(),
-        },
-        "active_binary": {
-            "name": "l2solver-active",
-            "bytes": active.stat().st_size,
-            "sha256": hashlib.sha256(active.read_bytes()).hexdigest(),
-        },
+        "dependency_lock": {"path": "Cargo.lock", "sha256": hashlib.sha256(lockfile.read_bytes()).hexdigest()},
+        "build": {"command": build_recipe, "command_kind": "rebuild_recipe", "source_binding": "unverified"},
+        "binary": {"name": "l2solver", "bytes": binary.stat().st_size, "sha256": hashlib.sha256(binary.read_bytes()).hexdigest()},
+        "active_binary": {"name": "l2solver-active", "bytes": active.stat().st_size, "sha256": hashlib.sha256(active.read_bytes()).hexdigest()},
         "active_helper": {
             "name": "l2solver-active-helper",
             "bytes": helper.stat().st_size,
@@ -134,51 +104,41 @@ def test_package_records_provenance_and_one_checksum_per_deliverable(tmp_path):
     }
 
 
-def test_package_succeeds_from_a_checkout_without_documentation(tmp_path):
+def test_package_minimal_checkout(tmp_path):
     source = tmp_path / "source"
     (source / "benchmarks").mkdir(parents=True)
-    # Load the actual packager from a tree containing only its required notice
+    # Load the packager from a tree containing only its required metadata
     shutil.copyfile(packager.__file__, source / "benchmarks/package_release.py")
     shutil.copyfile(packager.NOTICE_PATH, source / "NOTICE-JEMALLOC.txt")
-    isolated_packager = runpy.run_path(str(source / "benchmarks/package_release.py"))
+    shutil.copyfile(packager.RUNTIME_PATH, source / "RUNTIME-LINUX.txt")
+    isolated = runpy.run_path(str(source / "benchmarks/package_release.py"))
     binary, lockfile = create_inputs(tmp_path)
 
-    archive, _ = isolated_packager["package_release"](
-        binary, lockfile, tmp_path / "dist", source_commit="a" * 40,
-        source_tree="b" * 40, rustc_version="rustc sample", cargo_version="cargo sample",
-    )
-
+    archive, _ = isolated["package_release"](binary, lockfile, tmp_path / "dist", **DEFAULT_METADATA)
     assert not (source / "docs").exists()
     with tarfile.open(archive, "r:gz") as package:
         assert set(package.getnames()) == {
             "l2solver", "l2solver-active", "l2solver-active-helper",
-            "PROVENANCE.json", "NOTICE-JEMALLOC.txt",
+            "PROVENANCE.json", "NOTICE-JEMALLOC.txt", "RUNTIME-LINUX.txt",
         }
 
 
 def test_package_archive_is_byte_for_byte_repeatable(tmp_path):
     binary, lockfile = create_inputs(tmp_path)
-    metadata = {
-        "source_commit": "b" * 40,
-        "source_tree": "c" * 40,
-        "rustc_version": "rustc 1.99.1 (sample)",
-        "cargo_version": "cargo 1.99.1 (sample)",
-    }
-
-    first, _ = package_release(binary, lockfile, tmp_path / "first", **metadata)
-    second, _ = package_release(binary, lockfile, tmp_path / "second", **metadata)
-
+    first, _ = run_package(binary, lockfile, tmp_path / "first", source_commit="b" * 40, source_tree="c" * 40)
+    second, _ = run_package(binary, lockfile, tmp_path / "second", source_commit="b" * 40, source_tree="c" * 40)
     assert first.read_bytes() == second.read_bytes()
 
 
 def test_package_rejects_wrong_build_record(tmp_path):
     binary, lockfile = create_inputs(tmp_path)
-    metadata = {"source_commit": "b" * 40, "source_tree": "c" * 40,
-                "rustc_version": "rustc", "cargo_version": "cargo"}
-    record = {**metadata, "lock_sha256": hashlib.sha256(lockfile.read_bytes()).hexdigest(),
-              "artifacts": {name: "0" * 64 for name in ("l2solver", "l2solver-active", "l2solver-active-helper")}}
+    record = {
+        **DEFAULT_METADATA,
+        "lock_sha256": hashlib.sha256(lockfile.read_bytes()).hexdigest(),
+        "artifacts": dict.fromkeys(("l2solver", "l2solver-active", "l2solver-active-helper"), "0" * 64),
+    }
     with pytest.raises(ValueError, match="build"):
-        package_release(binary, lockfile, tmp_path / "dist", build_record=record, **metadata)
+        run_package(binary, lockfile, tmp_path / "dist", build_record=record)
     assert not (tmp_path / "dist").exists()
 
 
@@ -190,208 +150,100 @@ def test_package_refuses_existing_output_and_symlinked_binary(tmp_path):
     sentinel.write_text("keep", encoding="utf-8")
 
     with pytest.raises(FileExistsError):
-        package_release(
-            binary,
-            lockfile,
-            output,
-            source_commit="c" * 40,
-            source_tree="b" * 40,
-            rustc_version="rustc sample",
-            cargo_version="cargo sample",
-        )
+        run_package(binary, lockfile, output)
     assert sentinel.read_text(encoding="utf-8") == "keep"
 
     link = tmp_path / "linked-binary"
     link.symlink_to(binary)
     with pytest.raises(ValueError, match="regular executable file"):
-        package_release(
-            link,
-            lockfile,
-            tmp_path / "linked-output",
-            source_commit="c" * 40,
-            source_tree="b" * 40,
-            rustc_version="rustc sample",
-            cargo_version="cargo sample",
-        )
+        run_package(link, lockfile, tmp_path / "linked-output")
 
 
-def test_package_removes_partial_artifact_when_input_changes_during_write(
-    tmp_path, monkeypatch
-):
+@pytest.mark.parametrize("target_name", ["l2solver", "l2solver-active", "l2solver-active-helper"])
+def test_package_removes_partial_artifact_when_input_changes_during_write(tmp_path, monkeypatch, target_name):
     binary, lockfile = create_inputs(tmp_path)
-    output = tmp_path / "changed-input"
+    output = tmp_path / "dist"
     write_archive = packager._write_archive
 
-    def write_then_change_binary(source, active, helper, provenance, archive):
+    def write_then_change(source, active, helper, provenance, archive):
         write_archive(source, active, helper, provenance, archive)
-        source.write_bytes(b"changed after archiving")
-        source.chmod(0o755)
+        chosen = {"l2solver": source, "l2solver-active": active, "l2solver-active-helper": helper}[target_name]
+        chosen.write_bytes(b"changed after archiving")
+        if target_name == "l2solver":
+            chosen.chmod(0o755)
 
-    monkeypatch.setattr(packager, "_write_archive", write_then_change_binary)
+    monkeypatch.setattr(packager, "_write_archive", write_then_change)
     with pytest.raises(ValueError, match="inputs changed"):
-        package_release(
-            binary,
-            lockfile,
-            output,
-            source_commit="d" * 40,
-            source_tree="b" * 40,
-            rustc_version="rustc sample",
-            cargo_version="cargo sample",
-        )
-
+        run_package(binary, lockfile, output)
+    assert binary.with_name(target_name).read_bytes() == b"changed after archiving"
     assert not output.exists()
 
 
+@pytest.mark.parametrize("binary_name", ["l2solver-active", "l2solver-active-helper"])
 @pytest.mark.parametrize("kind", ["missing", "symlink", "not_executable"])
-def test_package_requires_a_regular_executable_active_helper(tmp_path, kind):
+def test_package_requires_regular_executable_companion_binaries(tmp_path, binary_name, kind):
     binary, lockfile = create_inputs(tmp_path)
-    helper = binary.with_name("l2solver-active-helper")
-    helper.unlink()
+    target = binary.with_name(binary_name)
+    target.unlink()
     if kind == "symlink":
-        helper.symlink_to(binary)
+        target.symlink_to(binary)
     elif kind == "not_executable":
-        helper.write_bytes(b"helper")
+        target.write_bytes(b"non-executable")
     output = tmp_path / "dist"
-    expected = FileNotFoundError if kind == "missing" else ValueError
-    with pytest.raises(expected):
-        package_release(binary, lockfile, output, source_commit="a" * 40, source_tree="b" * 40,
-                        rustc_version="rustc sample", cargo_version="cargo sample")
-    assert not output.exists()
-
-
-def test_package_refuses_helper_changes_during_write(tmp_path, monkeypatch):
-    binary, lockfile = create_inputs(tmp_path)
-    helper = binary.with_name("l2solver-active-helper")
-    write_archive = packager._write_archive
-
-    def write_then_change_helper(source, active, active_helper, provenance, archive):
-        write_archive(source, active, active_helper, provenance, archive)
-        active_helper.write_bytes(b"changed helper")
-
-    monkeypatch.setattr(packager, "_write_archive", write_then_change_helper)
-    output = tmp_path / "dist"
-    with pytest.raises(ValueError, match="inputs changed"):
-        package_release(binary, lockfile, output, source_commit="a" * 40, source_tree="b" * 40,
-                        rustc_version="rustc sample", cargo_version="cargo sample")
-    assert helper.read_bytes() == b"changed helper"
-    assert not output.exists()
-
-
-@pytest.mark.parametrize("kind", ["missing", "symlink", "not_executable"])
-def test_package_requires_a_regular_executable_active_binary(tmp_path, kind):
-    binary, lockfile = create_inputs(tmp_path)
-    active = binary.with_name("l2solver-active")
-    active.unlink()
-    if kind == "symlink":
-        active.symlink_to(binary)
-    elif kind == "not_executable":
-        active.write_bytes(b"active")
     with pytest.raises(FileNotFoundError if kind == "missing" else ValueError):
-        package_release(binary, lockfile, tmp_path / "dist", source_commit="a" * 40,
-                        source_tree="b" * 40, rustc_version="rustc sample", cargo_version="cargo sample")
-    assert not (tmp_path / "dist").exists()
-
-
-def test_package_refuses_active_binary_changes_during_write(tmp_path, monkeypatch):
-    binary, lockfile = create_inputs(tmp_path)
-    write_archive = packager._write_archive
-
-    def write_then_change_active(source, active, helper, provenance, archive):
-        write_archive(source, active, helper, provenance, archive)
-        active.write_bytes(b"changed active binary")
-
-    monkeypatch.setattr(packager, "_write_archive", write_then_change_active)
-    with pytest.raises(ValueError, match="inputs changed"):
-        package_release(binary, lockfile, tmp_path / "dist", source_commit="a" * 40,
-                        source_tree="b" * 40, rustc_version="rustc sample", cargo_version="cargo sample")
-    assert not (tmp_path / "dist").exists()
+        run_package(binary, lockfile, output)
+    assert not output.exists()
 
 
 @pytest.mark.parametrize("stage", ["build", "archive"])
 def test_cli_refuses_changed_source(tmp_path, monkeypatch, stage):
-    create_inputs(tmp_path)
-    before = {"source_commit": "a" * 40, "source_tree": "b" * 40, "rustc_version": "rustc", "cargo_version": "cargo"}
-    changed = {**before, "source_tree": "c" * 40}
-    states = iter([before, changed] if stage == "build" else [before, before, changed])
-    monkeypatch.setattr(packager, "ROOT", tmp_path)
-    monkeypatch.setattr(packager, "_release_metadata", lambda: next(states))
-
-    def build(target):
-        binary, _ = create_inputs(target)
-        paths = [binary, binary.with_name("l2solver-active"), binary.with_name("l2solver-active-helper")]
-        return {path.name: (path, hashlib.sha256(path.read_bytes()).hexdigest()) for path in paths}
-
-    monkeypatch.setattr(packager, "_build_candidate", build, raising=False)
+    changed = {**DEFAULT_METADATA, "source_tree": "c" * 40}
+    states = iter([DEFAULT_METADATA, changed] if stage == "build" else [DEFAULT_METADATA, DEFAULT_METADATA, changed])
+    setup_cli_env(tmp_path, monkeypatch, metadata=lambda: next(states))
     output = tmp_path / "dist"
-    result = packager.main(["--output-directory", str(output)])
-    assert result != 0
+    assert packager.main(["--output-directory", str(output)]) != 0
     assert not output.exists()
 
 
 def test_cli_packages_observed_private_build(tmp_path, monkeypatch):
-    metadata = {"source_commit": "a" * 40, "source_tree": "b" * 40,
-                "rustc_version": "rustc", "cargo_version": "cargo"}
-    (tmp_path / "Cargo.lock").write_text("version = 4\n")
-    monkeypatch.setattr(packager, "ROOT", tmp_path)
-    monkeypatch.setattr(packager, "_release_metadata", lambda: metadata)
     observed = []
 
     def build(target):
         observed.append(target.stat().st_mode & 0o777)
-        binary, _ = create_inputs(target)
-        paths = [binary, binary.with_name("l2solver-active"), binary.with_name("l2solver-active-helper")]
-        return {path.name: (path, hashlib.sha256(path.read_bytes()).hexdigest()) for path in paths}
+        return build_artifacts(target)
 
-    monkeypatch.setattr(packager, "_build_candidate", build, raising=False)
+    setup_cli_env(tmp_path, monkeypatch, build_fn=build)
     output = tmp_path / "dist"
     assert packager.main(["--output-directory", str(output)]) == 0
     assert observed == [0o700]
     with tarfile.open(output / ARCHIVE_NAME, "r:gz") as package:
         provenance = json.load(package.extractfile("PROVENANCE.json"))
-    assert provenance["source_commit"] == metadata["source_commit"]
+    assert provenance["source_commit"] == DEFAULT_METADATA["source_commit"]
     assert provenance["build"]["command_kind"] == "observed"
     assert provenance["build"]["source_binding"] == "verified"
 
 
 def test_cli_rejects_changed_build_artifact(tmp_path, monkeypatch):
-    metadata = {"source_commit": "a" * 40, "source_tree": "b" * 40,
-                "rustc_version": "rustc", "cargo_version": "cargo"}
-    (tmp_path / "Cargo.lock").write_text("version = 4\n")
-    monkeypatch.setattr(packager, "ROOT", tmp_path)
-    monkeypatch.setattr(packager, "_release_metadata", lambda: metadata)
-
-    def build(target):
-        binary, _ = create_inputs(target)
-        paths = [binary, binary.with_name("l2solver-active"), binary.with_name("l2solver-active-helper")]
-        artifacts = {path.name: (path, hashlib.sha256(path.read_bytes()).hexdigest()) for path in paths}
-        binary.write_text("changed after Cargo reported the artifact")
+    def build_and_tamper(target):
+        artifacts = build_artifacts(target)
+        artifacts["l2solver"][0].write_text("changed after Cargo reported the artifact")
         return artifacts
 
-    monkeypatch.setattr(packager, "_build_candidate", build, raising=False)
+    setup_cli_env(tmp_path, monkeypatch, build_fn=build_and_tamper)
     output = tmp_path / "dist"
     assert packager.main(["--output-directory", str(output)]) != 0
     assert not output.exists()
 
 
-def test_cli_checks_output_before_build(tmp_path, monkeypatch):
-    metadata = {"source_commit": "a" * 40, "source_tree": "b" * 40,
-                "rustc_version": "rustc", "cargo_version": "cargo"}
-    (tmp_path / "Cargo.lock").write_text("version = 4\n")
+@pytest.mark.parametrize("case", ["existing-output", "root"])
+def test_cli_stops_before_build_on_existing_output_or_root(tmp_path, monkeypatch, case):
     output = tmp_path / "dist"
-    output.mkdir()
-    monkeypatch.setattr(packager, "ROOT", tmp_path)
-    monkeypatch.setattr(packager, "_release_metadata", lambda: metadata)
-    monkeypatch.setattr(packager, "_build_candidate", lambda _: pytest.fail("build started"))
+    if case == "existing-output":
+        output.mkdir()
+    else:
+        monkeypatch.setattr(packager.os, "geteuid", lambda: 0)
+    setup_cli_env(tmp_path, monkeypatch, build_fn=lambda _: pytest.fail("build started"))
     assert packager.main(["--output-directory", str(output)]) != 0
-
-
-def test_cli_refuses_root_build(tmp_path, monkeypatch):
-    monkeypatch.setattr(packager.os, "geteuid", lambda: 0)
-    monkeypatch.setattr(packager, "ROOT", tmp_path)
-    monkeypatch.setattr(packager, "_release_metadata", dict)
-    (tmp_path / "Cargo.lock").write_text("version = 4\n")
-    monkeypatch.setattr(packager, "_build_candidate", lambda _: pytest.fail("root build started"))
-    assert packager.main(["--output-directory", str(tmp_path / "dist")]) != 0
 
 
 @pytest.mark.parametrize("case", ["complete", "missing", "compile-error"])
@@ -423,23 +275,22 @@ def test_private_cargo_build_artifacts(tmp_path, monkeypatch, case):
             assert path.is_relative_to(target)
             assert digest == hashlib.sha256(path.read_bytes()).hexdigest()
             assert subprocess.check_output([str(path)], text=True).strip() == name
-    assert not foreign_build.exists()
-    assert not (tmp_path / "shared-target").exists()
+    assert not foreign_build.exists() and not (tmp_path / "shared-target").exists()
 
 
 def test_release_metadata_records_clean_commit_and_tree_and_rejects_untracked_source(tmp_path, monkeypatch):
     subprocess.run(["git", "init", "-q", str(tmp_path)], check=True)
     (tmp_path / "main.rs").write_text("fn main() {}\n")
     subprocess.run(["git", "add", "main.rs"], cwd=tmp_path, check=True)
-    subprocess.run(["git", "-c", "user.name=Fixture", "-c", "user.email=fixture@example.invalid",
-                    "commit", "-qm", "fixture"], cwd=tmp_path, check=True)
+    subprocess.run(
+        ["git", "-c", "user.name=Fixture", "-c", "user.email=fixture@example.invalid", "commit", "-qm", "fixture"],
+        cwd=tmp_path, check=True,
+    )
     monkeypatch.chdir(tmp_path)
     monkeypatch.setattr(packager, "ROOT", tmp_path)
     metadata = packager._release_metadata()
-    commit = subprocess.check_output(["git", "rev-parse", "HEAD"], text=True).strip()
-    tree = subprocess.check_output(["git", "rev-parse", "HEAD^{tree}"], text=True).strip()
-    assert metadata["source_commit"] == commit
-    assert metadata["source_tree"] == tree
+    assert metadata["source_commit"] == subprocess.check_output(["git", "rev-parse", "HEAD"], text=True).strip()
+    assert metadata["source_tree"] == subprocess.check_output(["git", "rev-parse", "HEAD^{tree}"], text=True).strip()
     (tmp_path / "extra.rs").write_text("fn extra() {}\n")
     with pytest.raises(ValueError, match="clean working tree"):
         packager._release_metadata()
@@ -456,53 +307,26 @@ def test_release_metadata_rejects_a_different_working_directory(tmp_path, monkey
 def test_package_requires_full_lowercase_source_tree_identity(tmp_path, source_tree):
     binary, lockfile = create_inputs(tmp_path)
     with pytest.raises(ValueError, match="source tree"):
-        package_release(binary, lockfile, tmp_path / "dist", source_commit="a" * 40,
-                        source_tree=source_tree, rustc_version="rustc sample", cargo_version="cargo sample")
+        run_package(binary, lockfile, tmp_path / "dist", source_tree=source_tree)
 
 
-@pytest.mark.parametrize("kind", ["missing", "symlink"])
-def test_package_requires_regular_allocator_notices(tmp_path, monkeypatch, kind):
+@pytest.mark.parametrize("kind,expected_exc,pattern", [
+    ("missing", FileNotFoundError, None),
+    ("symlink", ValueError, None),
+    ("empty", ValueError, "notices must contain"),
+    ("oversized", ValueError, "notices must contain"),
+])
+def test_package_rejects_invalid_allocator_notices(tmp_path, monkeypatch, kind, expected_exc, pattern):
     binary, lockfile = create_inputs(tmp_path)
     notices = tmp_path / "allocator-notices"
     if kind == "symlink":
         notices.symlink_to(lockfile)
+    elif kind == "empty":
+        notices.write_bytes(b"")
+    elif kind == "oversized":
+        notices.write_bytes(b"x" * (64 * 1024 + 1))
     monkeypatch.setattr(packager, "NOTICE_PATH", notices)
     output = tmp_path / "dist"
-
-    expected = FileNotFoundError if kind == "missing" else ValueError
-    with pytest.raises(expected):
-        package_release(
-            binary,
-            lockfile,
-            output,
-            source_commit="e" * 40,
-            source_tree="b" * 40,
-            rustc_version="rustc sample",
-            cargo_version="cargo sample",
-        )
-
-    assert not output.exists()
-
-
-@pytest.mark.parametrize("byte_length", [0, 64 * 1024 + 1])
-def test_package_rejects_empty_or_oversized_allocator_notices(
-    tmp_path, monkeypatch, byte_length
-):
-    binary, lockfile = create_inputs(tmp_path)
-    notices = tmp_path / "allocator-notices"
-    notices.write_bytes(b"x" * byte_length)
-    monkeypatch.setattr(packager, "NOTICE_PATH", notices)
-    output = tmp_path / "dist"
-
-    with pytest.raises(ValueError, match="notices must contain"):
-        package_release(
-            binary,
-            lockfile,
-            output,
-            source_commit="f" * 40,
-            source_tree="b" * 40,
-            rustc_version="rustc sample",
-            cargo_version="cargo sample",
-        )
-
+    with pytest.raises(expected_exc, match=pattern):
+        run_package(binary, lockfile, output)
     assert not output.exists()

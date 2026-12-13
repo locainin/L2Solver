@@ -12,6 +12,9 @@ const CHILD_MODE: &str = "L2_TEST_ENDPOINT_NAMESPACE_CHILD";
 const PARENT_FDS: &str = "L2_TEST_ENDPOINT_PARENT_FDS";
 const PARENT_UID: &str = "L2_TEST_ENDPOINT_PARENT_UID";
 
+#[path = "../support/isolated_child.rs"]
+mod isolated_child;
+
 pub fn run_in_private_namespace() -> Result<bool, Box<dyn Error>> {
     let fixture = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/endpoint/namespace.py");
     if let Some(child) = std::env::var_os(CHILD_MODE) {
@@ -88,12 +91,7 @@ fn child_rejects_unproved_namespace() -> Result<(), Box<dyn Error>> {
     let directory = tempfile::tempdir()?;
     let marker = directory.path().join("capture-started");
     install_fake_capture(directory.path())?;
-    let output = Command::new(std::env::current_exe()?)
-        .args([
-            "--exact",
-            "strace_correlate_io_captured_packets",
-            "--nocapture",
-        ])
+    let output = isolated_child::exact_command("strace_correlate_io_captured_packets")?
         .env(CHILD_MODE, "1")
         .env_remove(PARENT_FDS)
         .env_remove(PARENT_UID)

@@ -24,12 +24,7 @@ impl<W> BoundedWriter<W> {
 
     #[must_use]
     pub const fn new(inner: W, limit: usize) -> Self {
-        Self {
-            inner,
-            limit,
-            written: 0,
-            artifact: "survey JSON",
-        }
+        Self::named(inner, limit, "survey JSON")
     }
 
     /// Create a bounded writer with a precise artifact name for diagnostics

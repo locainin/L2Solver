@@ -18,7 +18,7 @@ fn affected_version_metadata_gate() -> Result<(), Box<dyn std::error::Error>> {
     fs::write(
         &executable,
         format!(
-            "#!/bin/sh\nif [ \"$2\" = '-v' ]; then printf 'TShark (Wireshark) 4.6.8\\n'; exit 0; fi\nprintf started > '{}'\nexit 1\n",
+            "#!/bin/sh\nif [ \"$2\" = '-v' ]; then printf 'TShark (Wireshark) 4.6.9\\n'; exit 0; fi\nprintf started > '{}'\nexit 1\n",
             marker.display()
         ),
     )?;
@@ -57,10 +57,10 @@ fn affected_version_metadata_gate() -> Result<(), Box<dyn std::error::Error>> {
 #[test]
 fn patched_releases() -> io::Result<()> {
     for banner in [
-        "TShark (Wireshark) 4.4.19 (Git v4.4.19)",
-        "TShark (Wireshark) 4.6.9 (v4.6.9 packaged release)",
-        "TShark 4.4.20",
-        "TShark 4.6.10",
+        "TShark (Wireshark) 4.4.20 (Git v4.4.20)",
+        "TShark (Wireshark) 4.6.10 (v4.6.10 packaged release)",
+        "TShark 4.4.21",
+        "TShark 4.6.11",
     ] {
         validate(banner)?;
     }
@@ -70,13 +70,13 @@ fn patched_releases() -> io::Result<()> {
 #[test]
 fn stable_release_banners() -> io::Result<()> {
     for banner in [
-        "TShark (Wireshark) 4.4.19.",
-        "TShark (Wireshark) 4.6.9.",
-        "TShark (Wireshark) 4.4.19 (v4.4.19-0-gaeb82d6483db).",
-        "TShark (Wireshark) 4.4.19 (Debian 4.4.19-1~deb12u1).",
-        "TShark (Wireshark) 4.6.9 (Arch Linux build 3).",
-        "TShark (Wireshark) 4.6.9 (v4.6.9 packaged release).",
-        "TShark (Wireshark) 4.6.9 (prebuilt package).",
+        "TShark (Wireshark) 4.4.20.",
+        "TShark (Wireshark) 4.6.10.",
+        "TShark (Wireshark) 4.4.20 (v4.4.20-0-gaeb82d6483db).",
+        "TShark (Wireshark) 4.4.20 (Debian 4.4.20-1~deb12u1).",
+        "TShark (Wireshark) 4.6.10 (Arch Linux build 3).",
+        "TShark (Wireshark) 4.6.10 (v4.6.10 packaged release).",
+        "TShark (Wireshark) 4.6.10 (prebuilt package).",
     ] {
         validate(banner)
             .map_err(|error| io::Error::new(error.kind(), format!("{banner}: {error}")))?;
@@ -87,18 +87,18 @@ fn stable_release_banners() -> io::Result<()> {
 #[test]
 fn development_metadata_rejection() {
     for banner in [
-        "TShark (Wireshark) 4.4.19 (v4.4.19rc0-5-gaeb82d6483db).",
-        "TShark (Wireshark) 4.6.9 (Git v4.6.9RC1-0-gaeb82d6483db).",
-        "TShark (Wireshark) 4.6.9 (Debian 4.6.9~rc1-1).",
-        "TShark (Wireshark) 4.4.19 (v4.4.19-5-gaeb82d6483db).",
-        "TShark (Wireshark) 4.4.19 (v4.4.19-0-gaeb82d6483db-dirty).",
-        "TShark (Wireshark) 4.6.9 (development build).",
-        "TShark (Wireshark) 4.6.9 (dev build).",
-        "TShark (Wireshark) 4.6.9 (v4.6.9beta2).",
-        "TShark (Wireshark) 4.6.9 (release candidate).",
-        "TShark (Wireshark) 4.6.9 (pre-release build).",
-        "TShark (Wireshark) 4.6.9 (nightly snapshot).",
-        "TShark (Wireshark) 4.4.19..",
+        "TShark (Wireshark) 4.4.20 (v4.4.20rc0-5-gaeb82d6483db).",
+        "TShark (Wireshark) 4.6.10 (Git v4.6.10RC1-0-gaeb82d6483db).",
+        "TShark (Wireshark) 4.6.10 (Debian 4.6.10~rc1-1).",
+        "TShark (Wireshark) 4.4.20 (v4.4.20-5-gaeb82d6483db).",
+        "TShark (Wireshark) 4.4.20 (v4.4.20-0-gaeb82d6483db-dirty).",
+        "TShark (Wireshark) 4.6.10 (development build).",
+        "TShark (Wireshark) 4.6.10 (dev build).",
+        "TShark (Wireshark) 4.6.10 (v4.6.10beta2).",
+        "TShark (Wireshark) 4.6.10 (release candidate).",
+        "TShark (Wireshark) 4.6.10 (pre-release build).",
+        "TShark (Wireshark) 4.6.10 (nightly snapshot).",
+        "TShark (Wireshark) 4.4.20..",
     ] {
         assert_eq!(
             validate(banner).err().map(|error| error.kind()),
@@ -112,22 +112,24 @@ fn development_metadata_rejection() {
 fn affected_and_unknown_releases() {
     for banner in [
         "TShark (Wireshark) 4.4.18",
+        "TShark (Wireshark) 4.4.19",
         "TShark (Wireshark) 4.6.4",
         "TShark (Wireshark) 4.6.8",
+        "TShark (Wireshark) 4.6.9",
         "TShark 4.4.18 (vendor backport)",
         "TShark 4.5.99",
         "TShark 4.7.4",
         "TShark 5.0.0",
-        "TShark 4.6.9rc1",
-        "TShark 4.6.9-rc1",
-        "TShark 4.6.09",
+        "TShark 4.6.10rc1",
+        "TShark 4.6.10-rc1",
+        "TShark 4.6.010",
         "TShark 4.6.4294967296",
-        "TShark 4.6.9.1",
+        "TShark 4.6.10.1",
         "TShark 4.6",
         "TShark 4.6.-9",
         "TShark 4.6.+9",
         "TShark fixture",
-        "not TShark 4.6.9",
+        "not TShark 4.6.10",
         "",
     ] {
         assert_eq!(

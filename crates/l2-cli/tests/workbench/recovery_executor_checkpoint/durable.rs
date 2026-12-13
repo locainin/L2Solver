@@ -703,18 +703,17 @@ fn assert_checkpoint_generation_restores(
 }
 
 #[test]
-fn invalid_executor_state_keeps_native_evidence_and_respects_strict_cache()
--> Result<(), Box<dyn Error>> {
-    for legacy_format in [false, true] {
+fn invalid_state_policy() -> Result<(), Box<dyn Error>> {
+    for legacy_version in [None, Some(1), Some(2)] {
         for strict_cache in [false, true] {
-            exercise_invalid_executor_state(legacy_format, strict_cache)?;
+            exercise_invalid_executor_state(legacy_version, strict_cache)?;
         }
     }
     Ok(())
 }
 
 fn exercise_invalid_executor_state(
-    legacy_format: bool,
+    legacy_version: Option<u32>,
     strict_cache: bool,
 ) -> Result<(), Box<dyn Error>> {
     let options = RecoveryOptions {
@@ -755,7 +754,7 @@ fn exercise_invalid_executor_state(
         Vec::new(),
         json!({}),
     )?;
-    let saved_state = saved_executor_state(&native, &mut poisoned, &options, legacy_format)?;
+    let saved_state = saved_executor_state(&native, &mut poisoned, &options, legacy_version)?;
     let job = Job::new("invalid checkpoint fallback");
     let scoped = job.work_scope(key.as_str())?;
     let mut lease = cache.lease(&key)?;
@@ -775,7 +774,10 @@ fn exercise_invalid_executor_state(
         assert_eq!(job.snapshot()?.cache_fallbacks.records().len(), 0);
     } else {
         result?;
-        assert_eq!(native.to_json()?, expected.to_json()?);
+        assert!(
+            native.to_json()? == expected.to_json()?,
+            "invalid checkpoint evidence survived recomputation"
+        );
         let snapshot = job.snapshot()?;
         assert!(snapshot.cache_fallbacks.records().iter().any(|record| {
             record.stage() == l2_workbench::job::CacheStage::Checkpoint
@@ -824,9 +826,9 @@ fn saved_executor_state(
     native: &Case,
     poisoned: &mut Case,
     options: &RecoveryOptions,
-    legacy_format: bool,
+    legacy_version: Option<u32>,
 ) -> Result<Vec<u8>, Box<dyn Error>> {
-    let saved_state = if legacy_format {
+    let saved_state = if let Some(legacy_version) = legacy_version {
         // Start with a valid current snapshot and alter only its executor format
         let plan = RecoveryPlan {
             discover_transforms: true,
@@ -858,8 +860,7 @@ fn saved_executor_state(
         drop(roundtrip);
         let mut saved: serde_json::Value = serde_json::from_slice(&bytes)?;
         let version = saved.get_mut("version").ok_or("missing executor version")?;
-        assert_eq!(*version, json!(2));
-        *version = json!(1);
+        *version = json!(legacy_version);
         serde_json::to_vec(&saved)?
     } else {
         b"{}".to_vec()

@@ -5,8 +5,8 @@ use super::{
     naming::archive_member_name,
     selection::{ExportSpec, node_bytes},
     validation::{
-        SelectionValidation, StructuralValidation, StructuralValidationStatus, complete_range,
-        retain_validation_attempt, validation_format_label,
+        SelectionValidation, StructuralValidation, complete_range,
+        non_validated_structural_outcome, retain_validation_attempt,
     },
 };
 use l2_workbench::{
@@ -357,39 +357,7 @@ fn validated_zip_report<'cache, 'case>(
                 boundary: ArtifactBoundaryEvidence::ZipEndRecord,
                 structure: ArtifactStructure::Zip(report),
             } if *range == complete_range(bytes) => Ok(report),
-            ArtifactValidationOutcome::Validated { .. } => Err(StructuralValidation::outcome(
-                StructuralValidationStatus::Unknown,
-                Some("zip_structure"),
-                None,
-            )),
-            ArtifactValidationOutcome::BoundaryUnproven { format, .. } => {
-                Err(StructuralValidation::outcome(
-                    StructuralValidationStatus::BoundaryUnproven,
-                    Some(validation_format_label(*format, "zip_structure")),
-                    None,
-                ))
-            }
-            ArtifactValidationOutcome::Rejected { format, .. } => {
-                Err(StructuralValidation::outcome(
-                    StructuralValidationStatus::Rejected,
-                    Some(validation_format_label(*format, "zip_structure")),
-                    None,
-                ))
-            }
-            ArtifactValidationOutcome::Unsupported { .. } => Err(StructuralValidation::outcome(
-                StructuralValidationStatus::Unsupported,
-                Some("zip_structure"),
-                None,
-            )),
-            ArtifactValidationOutcome::Omitted { format, .. } => {
-                Err(StructuralValidation::outcome(
-                    StructuralValidationStatus::Omitted,
-                    Some((*format).map_or("zip_structure", |format| {
-                        validation_format_label(format, "zip_structure")
-                    })),
-                    None,
-                ))
-            }
+            other => Err(non_validated_structural_outcome(other, "zip_structure")),
         },
     )
 }

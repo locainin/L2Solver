@@ -9,6 +9,8 @@ mod support;
 
 #[path = "pcapng/perf.rs"]
 mod perf;
+#[path = "pcapng/sections.rs"]
+mod sections;
 #[path = "pcapng/stream.rs"]
 mod stream;
 
@@ -246,20 +248,6 @@ fn rejects_invalid_section_header() -> Result<(), Box<dyn std::error::Error>> {
         PcapNgReader::new(Cursor::new(bad_version)),
         Err(Error::UnsupportedPcapNgVersion { major: 2, minor: 0 })
     ));
-
-    for (section_length, expected) in [
-        (32_i64, Error::UnsupportedSectionLength { length: 32 }),
-        (0, Error::UnsupportedSectionLength { length: 0 }),
-        (-2, Error::InvalidSectionLength { length: -2 }),
-        (-4, Error::InvalidSectionLength { length: -4 }),
-        (3, Error::InvalidSectionLength { length: 3 }),
-    ] {
-        let result = PcapNgReader::new(Cursor::new(section_header(
-            ByteOrder::Little,
-            section_length,
-        )));
-        assert!(matches!(result, Err(error) if error.to_string() == expected.to_string()));
-    }
 
     let non_section = block(ByteOrder::Little, 1, &[]);
     assert!(matches!(

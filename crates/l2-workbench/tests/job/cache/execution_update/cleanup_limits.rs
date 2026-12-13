@@ -1,7 +1,7 @@
 //! Reject oversized cleanup fields before consuming their full input
 
 use super::*;
-use std::{path::Path, process::Command};
+use std::path::Path;
 
 const CHILD_ROOT: &str = "L2_TEST_CLEANUP_LIMIT_ROOT";
 const CHILD_TEST: &str = "cache::execution_update::cleanup_limits::cleanup_rejects_oversized_directory_without_reading_it";
@@ -98,8 +98,7 @@ fn assert_bounded_cleanup(corruption: Corruption) -> Result<(), Box<dyn Error>> 
     drop(fixture.lease);
     // Keep startup maintenance from visiting the damaged row before the child measures it
     fs::remove_dir(staging_key)?;
-    let child = Command::new(std::env::current_exe()?)
-        .args(["--exact", CHILD_TEST, "--nocapture"])
+    let child = super::super::isolated_child::exact_command(CHILD_TEST)?
         .env(CHILD_ROOT, fixture.temporary.path())
         .output()?;
     assert!(

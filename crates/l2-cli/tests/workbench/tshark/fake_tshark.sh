@@ -47,7 +47,7 @@ fi
 for argument in "$@"; do
     case "$argument" in
         -v)
-            printf '%s\n' 'TShark 4.4.19'
+            printf '%s\n' 'TShark 4.4.20'
             exit 0
             ;;
         fields)

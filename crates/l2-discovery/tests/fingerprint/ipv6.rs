@@ -156,6 +156,45 @@ fn validates_mldv2_sources_and_auxiliary() {
 }
 
 #[test]
+fn mld_query_lengths() -> Result<(), &'static str> {
+    let mut query = vec![130, 0, 0, 0];
+    query.extend(std::iter::repeat_n(0, 20));
+    observed(&ethernet(0x86dd, &ipv6_packet(58, &query)), Protocol::Mld);
+
+    for length in 25..28 {
+        query.resize(length, 0);
+        status(
+            &ethernet(0x86dd, &ipv6_packet(58, &query)),
+            Protocol::Mld,
+            FingerprintStatus::Malformed,
+        );
+    }
+
+    query.resize(28, 0);
+    query
+        .get_mut(26..28)
+        .ok_or("query source count")?
+        .copy_from_slice(&1_u16.to_be_bytes());
+    status(
+        &ethernet(0x86dd, &ipv6_packet(58, &query)),
+        Protocol::Mld,
+        FingerprintStatus::Truncated,
+    );
+    query.extend_from_slice(&[0x20, 1, 0x0d, 0xb8, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1]);
+    observed(&ethernet(0x86dd, &ipv6_packet(58, &query)), Protocol::Mld);
+    query.push(0xaa);
+    observed(&ethernet(0x86dd, &ipv6_packet(58, &query)), Protocol::Mld);
+
+    let prefix = query.get(..26).ok_or("query prefix")?;
+    status(
+        &ethernet(0x86dd, &ipv6_packet_with_declared_length(58, prefix, 28)),
+        Protocol::Mld,
+        FingerprintStatus::Truncated,
+    );
+    Ok(())
+}
+
+#[test]
 fn walks_mldv2_records() {
     let mut complete = vec![143, 0, 0, 0, 0, 0, 0, 2];
     complete.extend_from_slice(&[

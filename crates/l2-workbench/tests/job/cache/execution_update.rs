@@ -33,8 +33,7 @@ fn assert_child_rejects_unowned_root(
         if wrong_marker {
             fs::write(&marker, b"unrelated marker")?;
         }
-        let output = std::process::Command::new(std::env::current_exe()?)
-            .args(["--exact", child_test, "--nocapture"])
+        let output = super::isolated_child::exact_command(child_test)?
             .env(root_variable, unrelated.path())
             .output()?;
         assert!(!output.status.success(), "unowned child root was accepted");

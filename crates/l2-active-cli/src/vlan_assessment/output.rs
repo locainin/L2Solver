@@ -15,10 +15,10 @@ use serde_json::ser::{CompactFormatter, PrettyFormatter};
 
 use crate::{
     ActiveOutcome, Error, OutputFormat,
-    diagnostic::io_error_code,
+    error::io_error_code,
+    format_mac,
     interface_view::InterfaceView,
     listen_output::collection::{Disclosure, FrameView},
-    mac::format_mac,
     report_common::{self, LimitsView, QualityView, SendMode},
     safe_json::write_json as write_safe_json,
 };

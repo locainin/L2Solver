@@ -43,7 +43,7 @@ jobs:
         run: |
           rustup toolchain install 1.99.1 --profile minimal
           rustup default 1.99.1
-          sudo apt-get update
+          bash scripts/ci/update-ubuntu-apt.sh
           sudo apt-get install -y --no-install-recommends libpcap-dev
 
       - uses: ./.github/actions/cache-rust-build
@@ -56,11 +56,11 @@ jobs:
       - name: Archive all workspace test targets
         run: >-
           cargo nextest archive --workspace --all-targets --all-features --locked
-          --build-jobs 2 --archive-file "$RUNNER_TEMP/l2solver-tests.tar.zst"
+          --archive-file "$RUNNER_TEMP/l2solver-tests.tar.zst"
 
       # A run-specific cache shares the build without publishing a candidate
       - name: Save the shared test archive
-        uses: actions/cache/save@0057852bfaa89a56745cba8c7296529d2fc39830
+        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9
         with:
           path: ${{ runner.temp }}/l2solver-tests.tar.zst
           key: nextest-${{ runner.os }}-${{ github.run_id }}
@@ -90,7 +90,7 @@ jobs:
         run: bash scripts/ci/install-cargo-tool.sh nextest
 
       - name: Restore the shared test archive
-        uses: actions/cache/restore@0057852bfaa89a56745cba8c7296529d2fc39830
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9
         with:
           path: ${{ runner.temp }}/l2solver-tests.tar.zst
           key: nextest-${{ runner.os }}-${{ github.run_id }}
@@ -110,7 +110,7 @@ jobs:
 
       - name: Upload test results
         if: always()
-        uses: actions/upload-artifact@bbbca2ddaa5d8feaa63e36b76fdaad77386f024f
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
         with:
           name: rust-tests-${{ matrix.shard }}-results
           path: target/nextest/ci/junit.xml
@@ -145,7 +145,7 @@ jobs:
 
       - name: Upload Python test results
         if: always()
-        uses: actions/upload-artifact@bbbca2ddaa5d8feaa63e36b76fdaad77386f024f
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
         with:
           name: python-regression-results
           path: ${{ runner.temp }}/python-regressions.xml
@@ -170,8 +170,14 @@ jobs:
         run: |
           rustup toolchain install 1.99.1 --profile minimal --component clippy --component rustfmt
           rustup default 1.99.1
-          sudo apt-get update
-          sudo apt-get install -y --no-install-recommends libpcap-dev
+          bash scripts/ci/update-ubuntu-apt.sh
+          sudo apt-get install -y --no-install-recommends libpcap-dev xz-utils
+
+      - name: Test CI installers
+        run: |
+          bash tests/scripts/test_ci_update_ubuntu_apt.sh
+          bash tests/scripts/test_ci_install_bubblewrap.sh
+          bash tests/scripts/test_ci_install_tshark.sh
 
       - uses: ./.github/actions/cache-rust-build
         with:
@@ -213,7 +219,7 @@ jobs:
         run: |
           rustup toolchain install "${{ matrix.toolchain }}" --profile minimal
           rustup default "${{ matrix.toolchain }}"
-          sudo apt-get update
+          bash scripts/ci/update-ubuntu-apt.sh
           sudo apt-get install -y --no-install-recommends libpcap-dev
 
       - uses: ./.github/actions/cache-rust-build
@@ -270,7 +276,7 @@ jobs:
         run: |
           rustup toolchain install nightly-2026-08-01 --profile minimal
           rustup default nightly-2026-08-01
-          sudo apt-get update
+          bash scripts/ci/update-ubuntu-apt.sh
           sudo apt-get install -y --no-install-recommends libpcap-dev
 
       - uses: ./.github/actions/cache-rust-build
@@ -359,6 +365,27 @@ jobs:
             printf '%s\n' "$completion" | "$shell" -n
           done
 
+      - name: Check capability-bearing ARP lab
+        shell: bash
+        run: |
+          helper="$RUNNER_TEMP/l2solver-candidate/l2solver-active-helper"
+          cleanup_capability() {
+            sudo setcap -r "$helper" 2>/dev/null || true
+          }
+          trap cleanup_capability EXIT
+          sudo setcap cap_net_raw=ep "$helper"
+          if [[ $(getcap "$helper") != "$helper cap_net_raw=ep" ]]; then
+            printf 'active helper capability verification failed\n' >&2
+            exit 1
+          fi
+          L2_TEST_ACTIVE_BINARY="$RUNNER_TEMP/l2solver-candidate/l2solver-active" \
+          L2_TEST_ACTIVE_HELPER="$helper" \
+            cargo nextest run --locked --package l2-active-cli \
+              --test cli --no-tests fail --test-threads 1 \
+              -E 'test(=arp_lab::private_lab)'
+          cleanup_capability
+          trap - EXIT
+
       - name: Check the extracted active application in isolated networks
         run: >-
           bash benchmarks/check_active_release.sh
@@ -376,7 +403,7 @@ jobs:
 
       - name: Upload diagnostic receipts
         if: always()
-        uses: actions/upload-artifact@bbbca2ddaa5d8feaa63e36b76fdaad77386f024f
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
         with:
           name: linux-candidate-diagnostics
           path: |
@@ -394,7 +421,7 @@ jobs:
       # Use a run-specific key until every required job passes
       - name: Save the checked tag candidate for final review
         if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')
-        uses: actions/cache/save@0057852bfaa89a56745cba8c7296529d2fc39830
+        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9
         with:
           path: |
             ${{ runner.temp }}/l2solver-dist/
@@ -409,7 +436,7 @@ jobs:
     timeout-minutes: 20
     steps:
       - name: Restore the checked tag candidate
-        uses: actions/cache/restore@0057852bfaa89a56745cba8c7296529d2fc39830
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9
         with:
           path: |
             ${{ runner.temp }}/l2solver-dist/
@@ -418,8 +445,8 @@ jobs:
           fail-on-cache-miss: true
 
       - name: Upload unqualified review candidate
-        # Pin the upload implementation to the reviewed v7.0.0 commit
-        uses: actions/upload-artifact@bbbca2ddaa5d8feaa63e36b76fdaad77386f024f
+        # Pin the upload implementation to the reviewed v7.0.2 commit
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
         with:
           name: l2solver-linux-x86_64-unqualified-review
           path: |

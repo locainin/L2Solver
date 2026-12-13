@@ -150,35 +150,10 @@ struct CarrierResult<'a> {
 }
 
 pub(super) fn validate_generated_plan_size(plan: &CarrierPlan) -> Result<(), Box<dyn Error>> {
-    let mut counter = PlanSizeCounter {
-        maximum: MAX_PLAN_BYTES,
-        written: 0,
-    };
+    let mut counter =
+        crate::output::BoundedWriter::named(io::sink(), MAX_PLAN_BYTES, "generated carrier plan");
     serde_json::to_writer(&mut counter, plan)?;
     Ok(())
-}
-
-struct PlanSizeCounter {
-    maximum: usize,
-    written: usize,
-}
-
-impl Write for PlanSizeCounter {
-    fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
-        let next = self
-            .written
-            .checked_add(bytes.len())
-            .filter(|length| *length <= self.maximum)
-            .ok_or_else(|| {
-                io::Error::other("generated carrier plan exceeds its existing byte limit")
-            })?;
-        self.written = next;
-        Ok(bytes.len())
-    }
-
-    fn flush(&mut self) -> io::Result<()> {
-        Ok(())
-    }
 }
 
 /// Extract source-backed carrier values and optionally analyze their composition

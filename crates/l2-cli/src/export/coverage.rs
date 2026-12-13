@@ -12,9 +12,25 @@ use std::{error::Error, io};
 
 macro_rules! merge_coverage_counts {
     ($target:ident, $source:ident; $($field:ident),+ $(,)?) => {
-        $(
-            $target.$field = coverage_add($target.$field, $source.$field)?;
-        )+
+        $($target.$field = coverage_add($target.$field, $source.$field)?;)+
+    };
+}
+
+macro_rules! merge_budget_ranges {
+    ($target:ident, $source:ident; $($field:ident),+ $(,)?) => {
+        $($target.$field.merge(&$source.$field);)+
+    };
+}
+
+macro_rules! record_usize_totals {
+    ($target:expr, $source:expr; $($dst:ident => $src:expr),+ $(,)?) => {
+        $($target.$dst = coverage_add($target.$dst, u64::try_from($src)?)?;)+
+    };
+}
+
+macro_rules! record_budget_ranges {
+    ($target:expr; $($dst:ident => $src:expr),+ $(,)?) => {
+        $($target.$dst.record(u64::try_from($src)?);)+
     };
 }
 
@@ -70,10 +86,8 @@ impl RecoveryCoverage {
     pub(super) fn merge(&mut self, other: &Self) -> Result<(), Box<dyn Error>> {
         let mut merged = *self;
         merge_coverage_counts!(
-            merged,
-            other;
-            flow_cases,
-            cohort_cases,
+            merged, other;
+            flow_cases, cohort_cases,
             flow_cases_with_incomplete_case_evidence_collection,
             cohort_cases_with_incomplete_case_evidence_collection,
             flow_cases_with_incomplete_discovery_input_coverage,
@@ -82,14 +96,10 @@ impl RecoveryCoverage {
             cohort_cases_with_non_exhaustive_search,
             flow_cases_with_incomplete_report_details,
             cohort_cases_with_incomplete_report_details,
-            omitted_framing_input_runs,
-            omitted_record_input_frames,
-            record_learning_frames_not_sampled,
-            candidates,
-            complete_negative_transform_searches,
-            validated_artifacts,
-            omissions,
-            cycle_skips,
+            omitted_framing_input_runs, omitted_record_input_frames,
+            record_learning_frames_not_sampled, candidates,
+            complete_negative_transform_searches, validated_artifacts,
+            omissions, cycle_skips,
         );
         merged.resources.merge(&other.resources)?;
         *self = merged;
@@ -101,25 +111,22 @@ impl RecoveryCoverage {
         outcome: &workbench::RecoveryRunSummary,
         kind: RecoveryCaseKind,
     ) -> Result<(), Box<dyn Error>> {
-        match kind {
-            RecoveryCaseKind::Flow => self.flow_cases = coverage_add(self.flow_cases, 1)?,
-            RecoveryCaseKind::Cohort => self.cohort_cases = coverage_add(self.cohort_cases, 1)?,
-        }
+        let case_count = match kind {
+            RecoveryCaseKind::Flow => &mut self.flow_cases,
+            RecoveryCaseKind::Cohort => &mut self.cohort_cases,
+        };
+        *case_count = coverage_add(*case_count, 1)?;
         self.record_status_counts(outcome, kind)?;
         self.record_discovery_input_omissions(outcome)?;
-        self.candidates = coverage_add(self.candidates, u64::try_from(outcome.candidate_count)?)?;
-        self.complete_negative_transform_searches = coverage_add(
-            self.complete_negative_transform_searches,
-            u64::try_from(outcome.complete_negative_transform_searches)?,
-        )?;
-        self.validated_artifacts = coverage_add(
-            self.validated_artifacts,
-            u64::try_from(outcome.validated_artifact_count)?,
-        )?;
-        self.omissions = coverage_add(self.omissions, u64::try_from(outcome.omissions().len())?)?;
-        self.cycle_skips = coverage_add(self.cycle_skips, u64::try_from(outcome.cycle_skips)?)?;
-        self.resources.record(&outcome.resources)?;
-        Ok(())
+        record_usize_totals!(
+            self, outcome;
+            candidates => outcome.candidate_count,
+            complete_negative_transform_searches => outcome.complete_negative_transform_searches,
+            validated_artifacts => outcome.validated_artifact_count,
+            omissions => outcome.omissions().len(),
+            cycle_skips => outcome.cycle_skips,
+        );
+        self.resources.record(&outcome.resources)
     }
 
     fn record_status_counts(
@@ -161,30 +168,23 @@ impl RecoveryCoverage {
         outcome: &workbench::RecoveryRunSummary,
     ) -> Result<(), Box<dyn Error>> {
         for omission in outcome.omissions() {
-            match omission {
+            let (target, delta) = match omission {
                 workbench::RecoveryOmission::FramingDiscoveryInputs { omitted_runs, .. } => {
-                    self.omitted_framing_input_runs = coverage_add(
-                        self.omitted_framing_input_runs,
-                        u64::try_from(*omitted_runs)?,
-                    )?;
+                    (&mut self.omitted_framing_input_runs, *omitted_runs)
                 }
                 workbench::RecoveryOmission::RecordDiscoveryInputs { omitted_frames, .. } => {
-                    self.omitted_record_input_frames = coverage_add(
-                        self.omitted_record_input_frames,
-                        u64::try_from(*omitted_frames)?,
-                    )?;
+                    (&mut self.omitted_record_input_frames, *omitted_frames)
                 }
                 workbench::RecoveryOmission::RecordDiscoveryLearningSample {
                     unsampled_frames,
                     ..
-                } => {
-                    self.record_learning_frames_not_sampled = coverage_add(
-                        self.record_learning_frames_not_sampled,
-                        u64::try_from(*unsampled_frames)?,
-                    )?;
-                }
-                _ => {}
-            }
+                } => (
+                    &mut self.record_learning_frames_not_sampled,
+                    *unsampled_frames,
+                ),
+                _ => continue,
+            };
+            *target = coverage_add(*target, u64::try_from(delta)?)?;
         }
         Ok(())
     }
@@ -275,68 +275,87 @@ impl RecoveryResourceCoverage {
     fn merge(&mut self, other: &Self) -> Result<(), Box<dyn Error>> {
         let mut merged = *self;
         merge_coverage_counts!(
-            merged,
-            other;
+            merged, other;
             recovery_cases,
-            work_bytes_charged_total,
-            work_bytes_remaining_total,
-            case_index_work_units_charged_total,
-            case_index_work_units_remaining_total,
-            record_phase_work_charged_total,
-            record_phase_work_remaining_total,
+            work_bytes_charged_total, work_bytes_remaining_total,
+            case_index_work_units_charged_total, case_index_work_units_remaining_total,
+            record_phase_work_charged_total, record_phase_work_remaining_total,
             candidate_task_identity_bytes_charged_total,
             candidate_task_identity_bytes_remaining_total,
             transform_proposal_identity_bytes_charged_total,
             transform_proposal_identity_bytes_remaining_total,
             transform_proposal_associations_charged_total,
             transform_proposal_associations_remaining_total,
-            parent_links_retained_total,
-            parent_links_remaining_total,
-            lineage_work_charged_total,
-            lineage_work_remaining_total,
-            context_aliases_retained_total,
-            context_aliases_remaining_total,
-            pending_origin_links_retained_total,
-            pending_origin_links_remaining_total,
+            parent_links_retained_total, parent_links_remaining_total,
+            lineage_work_charged_total, lineage_work_remaining_total,
+            context_aliases_retained_total, context_aliases_remaining_total,
+            pending_origin_links_retained_total, pending_origin_links_remaining_total,
         );
-        merged
-            .input_bytes_per_item_by_case
-            .merge(&other.input_bytes_per_item_by_case);
-        merged
-            .output_bytes_per_candidate_by_case
-            .merge(&other.output_bytes_per_candidate_by_case);
-        merged.work_bytes_per_case.merge(&other.work_bytes_per_case);
-        merged
-            .case_index_work_units_per_case
-            .merge(&other.case_index_work_units_per_case);
-        merged
-            .record_phase_work_per_case
-            .merge(&other.record_phase_work_per_case);
-        merged
-            .candidate_task_identity_bytes_per_case
-            .merge(&other.candidate_task_identity_bytes_per_case);
-        merged
-            .transform_proposal_identity_bytes_per_case
-            .merge(&other.transform_proposal_identity_bytes_per_case);
-        merged
-            .transform_proposal_associations_per_case
-            .merge(&other.transform_proposal_associations_per_case);
-        merged
-            .parent_links_per_case
-            .merge(&other.parent_links_per_case);
-        merged
-            .lineage_work_per_case
-            .merge(&other.lineage_work_per_case);
-        merged
-            .context_aliases_per_case
-            .merge(&other.context_aliases_per_case);
-        merged
-            .pending_origin_links_per_case
-            .merge(&other.pending_origin_links_per_case);
-        merged
-            .depth_limit_per_case
-            .merge(&other.depth_limit_per_case);
+        merge_budget_ranges!(
+            merged, other;
+            input_bytes_per_item_by_case, output_bytes_per_candidate_by_case,
+            work_bytes_per_case, case_index_work_units_per_case, record_phase_work_per_case,
+            candidate_task_identity_bytes_per_case, transform_proposal_identity_bytes_per_case,
+            transform_proposal_associations_per_case, parent_links_per_case,
+            lineage_work_per_case, context_aliases_per_case,
+            pending_origin_links_per_case, depth_limit_per_case,
+        );
         *self = merged;
+        Ok(())
+    }
+
+    fn record(
+        &mut self,
+        resources: &workbench::RecoveryResourceSummary,
+    ) -> Result<(), Box<dyn Error>> {
+        self.recovery_cases = coverage_add(self.recovery_cases, 1)?;
+        record_budget_ranges!(
+            self;
+            input_bytes_per_item_by_case => resources.max_input_bytes,
+            output_bytes_per_candidate_by_case => resources.max_output_bytes,
+            work_bytes_per_case => resources.max_work_bytes,
+            case_index_work_units_per_case => resources.max_case_index_work_units,
+            record_phase_work_per_case => resources.max_record_phase_work,
+            candidate_task_identity_bytes_per_case => resources.max_candidate_task_identity_bytes,
+            transform_proposal_identity_bytes_per_case =>
+                resources.max_transform_proposal_identity_bytes,
+            transform_proposal_associations_per_case =>
+                resources.max_transform_proposal_associations,
+            parent_links_per_case => resources.max_parent_links,
+            lineage_work_per_case => resources.max_lineage_work,
+            context_aliases_per_case => resources.max_context_aliases,
+            pending_origin_links_per_case => resources.max_pending_origin_links,
+            depth_limit_per_case => resources.max_depth,
+        );
+        record_usize_totals!(
+            self, resources;
+            work_bytes_charged_total => resources.work_charged_bytes,
+            work_bytes_remaining_total => resources.work_remaining_bytes,
+            case_index_work_units_charged_total => resources.case_index_work_units_charged,
+            case_index_work_units_remaining_total => resources.case_index_work_units_remaining,
+            record_phase_work_charged_total => resources.record_phase_work_charged,
+            record_phase_work_remaining_total => resources.record_phase_work_remaining,
+            candidate_task_identity_bytes_charged_total =>
+                resources.candidate_task_identity_bytes_charged,
+            candidate_task_identity_bytes_remaining_total =>
+                resources.candidate_task_identity_bytes_remaining,
+            transform_proposal_identity_bytes_charged_total =>
+                resources.transform_proposal_identity_bytes_charged,
+            transform_proposal_identity_bytes_remaining_total =>
+                resources.transform_proposal_identity_bytes_remaining,
+            transform_proposal_associations_charged_total =>
+                resources.transform_proposal_associations_charged,
+            transform_proposal_associations_remaining_total =>
+                resources.transform_proposal_associations_remaining,
+            parent_links_retained_total => resources.parent_links_retained,
+            parent_links_remaining_total => resources.parent_links_remaining,
+            lineage_work_charged_total => resources.lineage_work_charged,
+            lineage_work_remaining_total => resources.lineage_work_remaining,
+            context_aliases_retained_total => resources.context_aliases_retained,
+            context_aliases_remaining_total => resources.context_aliases_remaining,
+            pending_origin_links_retained_total => resources.pending_origin_links_retained,
+            pending_origin_links_remaining_total => resources.pending_origin_links_remaining,
+        );
         Ok(())
     }
 }
@@ -370,158 +389,6 @@ impl PerCaseBudgetRange {
     }
 }
 
-impl RecoveryResourceCoverage {
-    fn record(
-        &mut self,
-        resources: &workbench::RecoveryResourceSummary,
-    ) -> Result<(), Box<dyn Error>> {
-        self.recovery_cases = coverage_add(self.recovery_cases, 1)?;
-        self.record_limits(resources)?;
-        self.record_work_totals(resources)?;
-        self.record_identity_resources(resources)?;
-        self.record_retained_resource_totals(resources)?;
-        Ok(())
-    }
-
-    fn record_limits(
-        &mut self,
-        resources: &workbench::RecoveryResourceSummary,
-    ) -> Result<(), Box<dyn Error>> {
-        self.input_bytes_per_item_by_case
-            .record(u64::try_from(resources.max_input_bytes)?);
-        self.output_bytes_per_candidate_by_case
-            .record(u64::try_from(resources.max_output_bytes)?);
-        self.work_bytes_per_case
-            .record(u64::try_from(resources.max_work_bytes)?);
-        self.candidate_task_identity_bytes_per_case
-            .record(u64::try_from(resources.max_candidate_task_identity_bytes)?);
-        self.transform_proposal_identity_bytes_per_case
-            .record(u64::try_from(
-                resources.max_transform_proposal_identity_bytes,
-            )?);
-        self.transform_proposal_associations_per_case
-            .record(u64::try_from(
-                resources.max_transform_proposal_associations,
-            )?);
-        self.parent_links_per_case
-            .record(u64::try_from(resources.max_parent_links)?);
-        self.lineage_work_per_case
-            .record(u64::try_from(resources.max_lineage_work)?);
-        self.record_phase_work_per_case
-            .record(u64::try_from(resources.max_record_phase_work)?);
-        self.context_aliases_per_case
-            .record(u64::try_from(resources.max_context_aliases)?);
-        self.pending_origin_links_per_case
-            .record(u64::try_from(resources.max_pending_origin_links)?);
-        self.depth_limit_per_case
-            .record(u64::try_from(resources.max_depth)?);
-        Ok(())
-    }
-
-    fn record_work_totals(
-        &mut self,
-        resources: &workbench::RecoveryResourceSummary,
-    ) -> Result<(), Box<dyn Error>> {
-        self.work_bytes_charged_total = coverage_add(
-            self.work_bytes_charged_total,
-            u64::try_from(resources.work_charged_bytes)?,
-        )?;
-        self.work_bytes_remaining_total = coverage_add(
-            self.work_bytes_remaining_total,
-            u64::try_from(resources.work_remaining_bytes)?,
-        )?;
-        self.case_index_work_units_per_case
-            .record(u64::try_from(resources.max_case_index_work_units)?);
-        self.case_index_work_units_charged_total = coverage_add(
-            self.case_index_work_units_charged_total,
-            u64::try_from(resources.case_index_work_units_charged)?,
-        )?;
-        self.case_index_work_units_remaining_total = coverage_add(
-            self.case_index_work_units_remaining_total,
-            u64::try_from(resources.case_index_work_units_remaining)?,
-        )?;
-        self.record_phase_work_charged_total = coverage_add(
-            self.record_phase_work_charged_total,
-            u64::try_from(resources.record_phase_work_charged)?,
-        )?;
-        self.record_phase_work_remaining_total = coverage_add(
-            self.record_phase_work_remaining_total,
-            u64::try_from(resources.record_phase_work_remaining)?,
-        )?;
-        Ok(())
-    }
-
-    fn record_identity_resources(
-        &mut self,
-        resources: &workbench::RecoveryResourceSummary,
-    ) -> Result<(), Box<dyn Error>> {
-        self.candidate_task_identity_bytes_charged_total = coverage_add(
-            self.candidate_task_identity_bytes_charged_total,
-            u64::try_from(resources.candidate_task_identity_bytes_charged)?,
-        )?;
-        self.candidate_task_identity_bytes_remaining_total = coverage_add(
-            self.candidate_task_identity_bytes_remaining_total,
-            u64::try_from(resources.candidate_task_identity_bytes_remaining)?,
-        )?;
-        self.transform_proposal_identity_bytes_charged_total = coverage_add(
-            self.transform_proposal_identity_bytes_charged_total,
-            u64::try_from(resources.transform_proposal_identity_bytes_charged)?,
-        )?;
-        self.transform_proposal_identity_bytes_remaining_total = coverage_add(
-            self.transform_proposal_identity_bytes_remaining_total,
-            u64::try_from(resources.transform_proposal_identity_bytes_remaining)?,
-        )?;
-        Ok(())
-    }
-
-    fn record_retained_resource_totals(
-        &mut self,
-        resources: &workbench::RecoveryResourceSummary,
-    ) -> Result<(), Box<dyn Error>> {
-        self.transform_proposal_associations_charged_total = coverage_add(
-            self.transform_proposal_associations_charged_total,
-            u64::try_from(resources.transform_proposal_associations_charged)?,
-        )?;
-        self.transform_proposal_associations_remaining_total = coverage_add(
-            self.transform_proposal_associations_remaining_total,
-            u64::try_from(resources.transform_proposal_associations_remaining)?,
-        )?;
-        self.parent_links_retained_total = coverage_add(
-            self.parent_links_retained_total,
-            u64::try_from(resources.parent_links_retained)?,
-        )?;
-        self.parent_links_remaining_total = coverage_add(
-            self.parent_links_remaining_total,
-            u64::try_from(resources.parent_links_remaining)?,
-        )?;
-        self.lineage_work_charged_total = coverage_add(
-            self.lineage_work_charged_total,
-            u64::try_from(resources.lineage_work_charged)?,
-        )?;
-        self.lineage_work_remaining_total = coverage_add(
-            self.lineage_work_remaining_total,
-            u64::try_from(resources.lineage_work_remaining)?,
-        )?;
-        self.context_aliases_retained_total = coverage_add(
-            self.context_aliases_retained_total,
-            u64::try_from(resources.context_aliases_retained)?,
-        )?;
-        self.context_aliases_remaining_total = coverage_add(
-            self.context_aliases_remaining_total,
-            u64::try_from(resources.context_aliases_remaining)?,
-        )?;
-        self.pending_origin_links_retained_total = coverage_add(
-            self.pending_origin_links_retained_total,
-            u64::try_from(resources.pending_origin_links_retained)?,
-        )?;
-        self.pending_origin_links_remaining_total = coverage_add(
-            self.pending_origin_links_remaining_total,
-            u64::try_from(resources.pending_origin_links_remaining)?,
-        )?;
-        Ok(())
-    }
-}
-
 #[derive(Clone, Copy)]
 pub(super) struct ExportCompletionInputs<'a> {
     pub(super) coverage: &'a workbench::full_source::FullSourceCoverage,
@@ -534,229 +401,170 @@ pub(super) struct ExportCompletionInputs<'a> {
     pub(super) evidence: EvidenceCoverage,
 }
 
+fn incomplete_if(
+    complete: bool,
+    component: &'static str,
+    reason: impl FnOnce() -> String,
+) -> Option<IncompleteComponent> {
+    (!complete).then(|| IncompleteComponent {
+        component,
+        reason: reason(),
+    })
+}
+
 pub(super) fn export_completion(inputs: &ExportCompletionInputs<'_>) -> ExportCompletion {
+    let flags = [
+        flow_analysis_complete(inputs.coverage),
+        cohort_analysis_complete(inputs.coverage),
+        inputs.recovery.is_complete(),
+        !inputs.tshark_required || tshark_is_complete(inputs.tshark, inputs.tshark_error),
+        inputs.artifacts.references_omitted == 0,
+        inputs.evidence.omitted_cases == 0,
+        inputs.blocking_limitations == 0,
+    ];
+    let mut incomplete_components = source_incomplete_components(inputs.coverage);
+    incomplete_components.extend(component_omissions(inputs, flags));
+    ExportCompletion {
+        complete: flags.into_iter().all(|flag| flag),
+        incomplete_components,
+        tshark_required: inputs.tshark_required,
+    }
+}
+
+fn component_omissions(
+    inputs: &ExportCompletionInputs<'_>,
+    [
+        flows,
+        cohorts,
+        recovery_ok,
+        tshark_ok,
+        artifacts_ok,
+        evidence_ok,
+        limits_ok,
+    ]: [bool; 7],
+) -> impl Iterator<Item = IncompleteComponent> {
     let ExportCompletionInputs {
         coverage,
         artifacts,
         recovery,
-        tshark_required,
         tshark,
         tshark_error,
         blocking_limitations,
         evidence,
+        ..
     } = *inputs;
-    let flows_complete = flow_analysis_complete(coverage);
-    let cohorts_complete = cohort_analysis_complete(coverage);
-    let recovery_complete = recovery.is_complete();
-    let artifacts_complete = artifacts.references_omitted == 0;
-    let evidence_complete = evidence.omitted_cases == 0;
-    let tshark_complete = tshark_is_complete(tshark, tshark_error);
-    let limitations_complete = blocking_limitations == 0;
-    let complete = flows_complete
-        && cohorts_complete
-        && recovery_complete
-        && (!tshark_required || tshark_complete)
-        && artifacts_complete
-        && evidence_complete
-        && limitations_complete;
-    let mut incomplete_components = source_incomplete_components(coverage);
-    incomplete_components.extend(
-        [
-            flow_incomplete_component(coverage, flows_complete),
-            cohort_incomplete_component(coverage, cohorts_complete),
-            recovery_incomplete_component(recovery),
-            if tshark_required {
-                tshark_incomplete_component(tshark, tshark_error, tshark_complete)
-            } else {
-                None
-            },
-            artifact_incomplete_component(artifacts, artifacts_complete),
-            evidence_incomplete_component(evidence, evidence_complete),
-            blocking_limitations_component(blocking_limitations, limitations_complete),
-        ]
-        .into_iter()
-        .flatten(),
-    );
-    ExportCompletion {
-        complete,
-        incomplete_components,
-        tshark_required,
-    }
-}
-
-fn evidence_incomplete_component(
-    evidence: EvidenceCoverage,
-    complete: bool,
-) -> Option<IncompleteComponent> {
-    (!complete).then(|| IncompleteComponent {
-        component: "case_evidence",
-        reason: format!(
-            "{} of {} Case records omitted from evidence.jsonl ({} encoded bytes omitted; {} byte aggregate budget)",
-            evidence.omitted_cases,
-            evidence.selected_cases,
-            evidence.omitted_bytes,
-            evidence.budget_bytes
-        ),
-    })
+    [
+        incomplete_if(flows, "flow_analysis", || {
+            format!(
+                "{} incomplete flows, {} omitted records, and {} range-omission flows",
+                coverage.analysis.incomplete_flows,
+                coverage.analysis.omitted_flow_records,
+                coverage.analysis.range_omission_flows
+            )
+        }),
+        incomplete_if(cohorts, "cohort_analysis", || {
+            coverage.cohort_analysis.map_or_else(
+                || String::from("cohort analysis was not run"),
+                |cohorts| {
+                    format!(
+                        "{} incomplete groups, {} split groups, {} omitted records, {} singleton chunks skipped, and {} oversized flows skipped",
+                        cohorts.incomplete_groups,
+                        cohorts.split_groups,
+                        cohorts.omitted_records,
+                        cohorts.singleton_chunks_skipped,
+                        cohorts.oversized_flows_skipped
+                    )
+                },
+            )
+        }),
+        incomplete_if(recovery_ok, "recovery", || {
+            format!(
+                "{} flow Cases with incomplete Case evidence collection, {} with incomplete discovery input coverage, {} with non-exhaustive search, and {} with incomplete report details; {} cohort Cases with incomplete Case evidence collection, {} with incomplete discovery input coverage, {} with non-exhaustive search, and {} with incomplete report details; {} framing input runs and {} record input frames omitted, {} total recovery omissions",
+                recovery.flow_cases_with_incomplete_case_evidence_collection,
+                recovery.flow_cases_with_incomplete_discovery_input_coverage,
+                recovery.flow_cases_with_non_exhaustive_search,
+                recovery.flow_cases_with_incomplete_report_details,
+                recovery.cohort_cases_with_incomplete_case_evidence_collection,
+                recovery.cohort_cases_with_incomplete_discovery_input_coverage,
+                recovery.cohort_cases_with_non_exhaustive_search,
+                recovery.cohort_cases_with_incomplete_report_details,
+                recovery.omitted_framing_input_runs,
+                recovery.omitted_record_input_frames,
+                recovery.omissions,
+            )
+        }),
+        incomplete_if(tshark_ok, "tshark_export", || {
+            tshark_error.map_or_else(
+                || format!("{} issue(s), {} object(s) skipped", tshark.issues.len(), tshark.skipped),
+                summary_text,
+            )
+        }),
+        incomplete_if(artifacts_ok, "artifact_retention", || {
+            format!("{} artifact references omitted", artifacts.references_omitted)
+        }),
+        incomplete_if(evidence_ok, "case_evidence", || {
+            format!(
+                "{} of {} Case records omitted from evidence.jsonl ({} encoded bytes omitted; {} byte aggregate budget)",
+                evidence.omitted_cases,
+                evidence.selected_cases,
+                evidence.omitted_bytes,
+                evidence.budget_bytes
+            )
+        }),
+        incomplete_if(limits_ok, "blocking_limitations", || {
+            format!("{blocking_limitations} blocking limitations; see limitations.txt")
+        }),
+    ]
+    .into_iter()
+    .flatten()
 }
 
 fn source_incomplete_components(
     coverage: &workbench::full_source::FullSourceCoverage,
 ) -> Vec<IncompleteComponent> {
-    let mut components = Vec::new();
     let collection = coverage.source.collection_summary;
-    if l2_workbench::capture_collection::reports_incomplete_collection(collection) {
-        let mut reasons = Vec::new();
-        if collection.incomplete_sections != 0 {
-            reasons.push(format!(
-                "{} incomplete collection sections",
-                collection.incomplete_sections
-            ));
-        }
-        if collection.packet_block_packets_dropped != 0 {
-            reasons.push(format!(
-                "{} packets reported dropped between obsolete Packet Blocks",
-                collection.packet_block_packets_dropped
-            ));
-        }
-        if collection.packet_blocks_with_unavailable_drop_count != 0 {
-            reasons.push(format!(
-                "{} obsolete Packet Blocks have unavailable drop counts",
-                collection.packet_blocks_with_unavailable_drop_count
-            ));
-        }
-        if let Some(drops @ 1..) = collection.enhanced_packet_packets_dropped {
-            reasons.push(format!(
-                "{drops} packets reported dropped between enhanced packets"
-            ));
-        }
-        if let Some(drops @ 1..) = collection.interface_statistics_interface_dropped {
-            reasons.push(format!(
-                "{drops} interface drops reported in cumulative statistics"
-            ));
-        }
-        if let Some(drops @ 1..) = collection.interface_statistics_os_dropped {
-            reasons.push(format!(
-                "{drops} operating-system drops reported in cumulative statistics"
-            ));
-        }
-        if reasons.is_empty() {
-            reasons.push("source-declared packet loss".into());
-        }
-        components.push(IncompleteComponent {
-            component: "source_collection",
-            reason: reasons.join("; "),
-        });
+    if !l2_workbench::capture_collection::reports_incomplete_collection(collection) {
+        return Vec::new();
     }
-    components
-}
-
-fn flow_incomplete_component(
-    coverage: &workbench::full_source::FullSourceCoverage,
-    complete: bool,
-) -> Option<IncompleteComponent> {
-    (!complete).then(|| IncompleteComponent {
-        component: "flow_analysis",
-        reason: format!(
-            "{} incomplete flows, {} omitted records, and {} range-omission flows",
-            coverage.analysis.incomplete_flows,
-            coverage.analysis.omitted_flow_records,
-            coverage.analysis.range_omission_flows
+    let mut reasons: Vec<String> = [
+        (
+            collection.incomplete_sections,
+            "incomplete collection sections",
         ),
-    })
-}
-
-fn cohort_incomplete_component(
-    coverage: &workbench::full_source::FullSourceCoverage,
-    complete: bool,
-) -> Option<IncompleteComponent> {
-    if complete {
-        return None;
+        (
+            collection.packet_block_packets_dropped,
+            "packets reported dropped between obsolete Packet Blocks",
+        ),
+        (
+            collection.packet_blocks_with_unavailable_drop_count,
+            "obsolete Packet Blocks have unavailable drop counts",
+        ),
+        (
+            collection.enhanced_packet_packets_dropped.unwrap_or(0),
+            "packets reported dropped between enhanced packets",
+        ),
+        (
+            collection
+                .interface_statistics_interface_dropped
+                .unwrap_or(0),
+            "interface drops reported in cumulative statistics",
+        ),
+        (
+            collection.interface_statistics_os_dropped.unwrap_or(0),
+            "operating-system drops reported in cumulative statistics",
+        ),
+    ]
+    .into_iter()
+    .filter(|(count, _)| *count != 0)
+    .map(|(count, label)| format!("{count} {label}"))
+    .collect();
+    if reasons.is_empty() {
+        reasons.push("source-declared packet loss".into());
     }
-    let reason = coverage.cohort_analysis.map_or_else(
-        || String::from("cohort analysis was not run"),
-        |cohorts| {
-            format!(
-                "{} incomplete groups, {} split groups, {} omitted records, {} singleton chunks skipped, and {} oversized flows skipped",
-                cohorts.incomplete_groups,
-                cohorts.split_groups,
-                cohorts.omitted_records,
-                cohorts.singleton_chunks_skipped,
-                cohorts.oversized_flows_skipped
-            )
-        },
-    );
-    Some(IncompleteComponent {
-        component: "cohort_analysis",
-        reason,
-    })
-}
-
-fn recovery_incomplete_component(recovery: &RecoveryCoverage) -> Option<IncompleteComponent> {
-    (!recovery.is_complete()).then(|| IncompleteComponent {
-        component: "recovery",
-        reason: format!(
-            "{} flow Cases with incomplete Case evidence collection, {} with incomplete discovery input coverage, {} with non-exhaustive search, and {} with incomplete report details; {} cohort Cases with incomplete Case evidence collection, {} with incomplete discovery input coverage, {} with non-exhaustive search, and {} with incomplete report details; {} framing input runs and {} record input frames omitted, {} total recovery omissions",
-            recovery.flow_cases_with_incomplete_case_evidence_collection,
-            recovery.flow_cases_with_incomplete_discovery_input_coverage,
-            recovery.flow_cases_with_non_exhaustive_search,
-            recovery.flow_cases_with_incomplete_report_details,
-            recovery.cohort_cases_with_incomplete_case_evidence_collection,
-            recovery.cohort_cases_with_incomplete_discovery_input_coverage,
-            recovery.cohort_cases_with_non_exhaustive_search,
-            recovery.cohort_cases_with_incomplete_report_details,
-            recovery.omitted_framing_input_runs,
-            recovery.omitted_record_input_frames,
-            recovery.omissions,
-        ),
-    })
-}
-
-fn tshark_incomplete_component(
-    tshark: &tshark_objects::Collection,
-    tshark_error: Option<&str>,
-    complete: bool,
-) -> Option<IncompleteComponent> {
-    if complete {
-        return None;
-    }
-    let reason = tshark_error.map_or_else(
-        || {
-            format!(
-                "{} issue(s), {} object(s) skipped",
-                tshark.issues.len(),
-                tshark.skipped
-            )
-        },
-        summary_text,
-    );
-    Some(IncompleteComponent {
-        component: "tshark_export",
-        reason,
-    })
-}
-
-fn artifact_incomplete_component(
-    artifacts: ArtifactCoverage,
-    complete: bool,
-) -> Option<IncompleteComponent> {
-    (!complete).then(|| IncompleteComponent {
-        component: "artifact_retention",
-        reason: format!(
-            "{} artifact references omitted",
-            artifacts.references_omitted
-        ),
-    })
-}
-
-fn blocking_limitations_component(
-    blocking_limitations: u64,
-    complete: bool,
-) -> Option<IncompleteComponent> {
-    (!complete).then(|| IncompleteComponent {
-        component: "blocking_limitations",
-        reason: format!("{blocking_limitations} blocking limitations; see limitations.txt"),
-    })
+    vec![IncompleteComponent {
+        component: "source_collection",
+        reason: reasons.join("; "),
+    }]
 }
 
 pub(super) fn tshark_is_complete(
@@ -800,15 +608,7 @@ pub(super) const fn flow_analysis_complete(
     coverage.analysis.incomplete_flows == 0
         && coverage.analysis.omitted_flow_records == 0
         && coverage.analysis.range_omission_flows == 0
-        && coverage.analysis.omitted_tcp_records == 0
-        && coverage.analysis.omitted_fragments == 0
-        && coverage.analysis.omitted_sequence_ranges == 0
-        && coverage.analysis.omitted_tcp_bytes == 0
-        && coverage.analysis.omitted_tcp_observations == 0
-        && coverage.analysis.omitted_fragment_bytes == 0
-        && coverage.analysis.omitted_fragment_observations == 0
-        && coverage.analysis.unmeasured_omitted_ranges == 0
-        && coverage.analysis.omitted_state_observations == 0
+        && reconstruction_is_complete(&flow_reconstruction_coverage(coverage))
         && reconstruction_is_complete(
             &coverage
                 .analysis
@@ -855,19 +655,18 @@ pub(super) const fn reconstruction_is_complete(
 pub(super) fn retention_limit_names(
     limits: &[l2_workbench::reconstruction::RecordRetentionLimit],
 ) -> String {
-    let names = limits
+    if limits.is_empty() {
+        return String::from("none reported");
+    }
+    limits
         .iter()
         .map(|limit| match limit {
             l2_workbench::reconstruction::RecordRetentionLimit::Frames => "frames",
             l2_workbench::reconstruction::RecordRetentionLimit::Bytes => "bytes",
             l2_workbench::reconstruction::RecordRetentionLimit::Units => "units",
         })
-        .collect::<Vec<_>>();
-    if names.is_empty() {
-        String::from("none reported")
-    } else {
-        names.join(", ")
-    }
+        .collect::<Vec<_>>()
+        .join(", ")
 }
 
 pub(super) const fn cohort_analysis_complete(

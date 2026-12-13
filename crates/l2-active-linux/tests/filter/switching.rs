@@ -53,18 +53,11 @@ fn switching_filter_namespace_child() -> Result<(), Box<dyn Error>> {
     };
     use std::{
         io,
-        os::unix::fs::MetadataExt,
         path::Path,
         time::{Duration, Instant},
     };
 
-    let parent_device: u64 = std::env::var("L2_TEST_PARENT_NET_DEVICE")?.parse()?;
-    let parent_inode: u64 = std::env::var("L2_TEST_PARENT_NET_INODE")?.parse()?;
-    let namespace = std::fs::metadata("/proc/thread-self/ns/net")?;
-    assert_ne!(
-        (namespace.dev(), namespace.ino()),
-        (parent_device, parent_inode)
-    );
+    child_mode::assert_owned()?;
     let interface = std::env::var("L2_TEST_FILTER_INTERFACE")?;
     let directory =
         std::env::var_os("L2_TEST_FILTER_DIRECTORY").ok_or("missing fixture directory")?;

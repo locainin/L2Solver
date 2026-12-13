@@ -30,7 +30,8 @@ Exit status:
   1  Runtime, I/O, or internal failure
   2  Usage error
   3  Assessment, collection, export, or workbench result is incomplete
-  4  Active identity findings; findings with --fail-on-findings/--ci; or baseline changes with --fail-on-change";
+  4  Active findings, findings with --fail-on-findings/--ci, or baseline changes with --fail-on-change
+130  Command interrupted";
 
 const DEV_HELP: &str =
     "Developer:\n  l2solver dev --help       Internal diagnostics and fixture tooling";
@@ -98,7 +99,7 @@ enum TopCommand {
     Relationships(CapturePath),
     /// Assess an offline capture or a bounded live interface
     #[command(
-        long_about = "Assess an offline capture or a bounded live interface.\n\nPass CAPTURE to read a capture file, or use --interface to capture from a live interface. These input modes are mutually exclusive. Live capture requires exactly one limit: --duration (1s to 5m) or --packets (1 to 10000).\n\nLive capture is an optional build feature. Enable it with `cargo build -p l2-cli --features live`.\n\nReports go to standard output by default. Use --format to choose text, JSON, or HTML. Use --output FILE to write the report to a file instead."
+        long_about = "Assess an offline capture or a bounded live interface.\n\nPass CAPTURE to read a capture file, or use --interface to capture from a live interface. These input modes are mutually exclusive. Live capture requires exactly one limit: --duration (1s to 5m) or --packets (1 to 10000).\n\nProduction builds include live capture. Custom Cargo builds must enable it with `cargo build -p l2-cli --features live`.\n\nReports go to standard output by default. Use --format to choose text, JSON, or HTML. Use --output FILE to write the report to a file instead."
     )]
     Assess(AssessmentArgs),
     /// Create or compare a typed observation baseline

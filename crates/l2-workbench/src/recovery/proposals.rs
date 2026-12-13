@@ -235,6 +235,20 @@ pub(crate) fn propose_transforms_with_memory(
     Ok(report)
 }
 
+/// Update Base64 alphabet-symbol observations using SIMD byte search, skipping already-seen sets
+pub fn observe_base64_alphabet_symbols(
+    bytes: &[u8],
+    standard_symbols: &mut bool,
+    url_symbols: &mut bool,
+) {
+    if !*standard_symbols {
+        *standard_symbols = memchr::memchr2(b'+', b'/', bytes).is_some();
+    }
+    if !*url_symbols {
+        *url_symbols = memchr::memchr2(b'-', b'_', bytes).is_some();
+    }
+}
+
 fn propose_inner<A: VectorAdmission>(
     input: &[u8],
     budget: TransformProposalBudget,
@@ -245,11 +259,12 @@ fn propose_inner<A: VectorAdmission>(
     let mut unique_eligible_count = 0_usize;
     let mut base64_representative = None;
     let mut report_count = 0_usize;
+    let syntax_scan = (!input.is_empty()).then(|| SyntaxScan::scan(input));
 
     // This fixed candidate list is the complete supported search space
     for candidate in candidate_kinds() {
         let operation = candidate.operation();
-        let eligibility = assess(input, candidate);
+        let eligibility = assess(input, syntax_scan.as_ref(), candidate);
         let result = match eligibility {
             Ok(evidence) => {
                 let representative = match candidate {
@@ -358,18 +373,202 @@ pub fn transform_proposal_operations() -> impl Iterator<Item = Operation> {
     candidate_kinds().into_iter().map(CandidateKind::operation)
 }
 
-fn assess(
-    input: &[u8],
-    candidate: CandidateKind,
-) -> Result<TransformEvidence, TransformIneligibility> {
-    if input.is_empty() {
-        return Err(TransformIneligibility::EmptyInput);
+const CLASS_HEX: u8 = 1 << 0;
+const CLASS_B64_COMMON: u8 = 1 << 1;
+const CLASS_B64_STD: u8 = 1 << 2;
+const CLASS_B64_URL: u8 = 1 << 3;
+const CLASS_B64_PAD: u8 = 1 << 4;
+
+#[expect(
+    clippy::indexing_slicing,
+    reason = "const initialization loop bounds index strictly below 256"
+)]
+const SYNTAX_LUT: [u8; 256] = {
+    let mut table = [0_u8; 256];
+    let mut index = 0_usize;
+    while index < 256 {
+        #[expect(
+            clippy::cast_possible_truncation,
+            reason = "loop index is bounded below 256"
+        )]
+        let byte = index as u8;
+        let mut flags = 0_u8;
+        if byte.is_ascii_hexdigit() {
+            flags |= CLASS_HEX;
+        }
+        if byte.is_ascii_alphanumeric() {
+            flags |= CLASS_B64_COMMON;
+        } else if byte == b'+' || byte == b'/' {
+            flags |= CLASS_B64_STD;
+        } else if byte == b'-' || byte == b'_' {
+            flags |= CLASS_B64_URL;
+        } else if byte == b'=' {
+            flags |= CLASS_B64_PAD;
+        }
+        table[index] = flags;
+        index += 1;
+    }
+    table
+};
+
+struct SyntaxScan {
+    first_invalid_hex: Option<usize>,
+    symbol_count: usize,
+    padding_count: usize,
+    saw_std_only: bool,
+    saw_url_only: bool,
+    b64_invalid: bool,
+    last_symbol_byte: Option<u8>,
+}
+
+impl SyntaxScan {
+    #[expect(
+        clippy::indexing_slicing,
+        reason = "every u8 indexes the 256-entry syntax lookup table"
+    )]
+    fn scan(input: &[u8]) -> Self {
+        let mut first_invalid_hex = None;
+        let mut hex_done = !input.len().is_multiple_of(2);
+        let mut symbol_count = 0_usize;
+        let mut padding_count = 0_usize;
+        let mut saw_std_only = false;
+        let mut saw_url_only = false;
+        let mut b64_invalid = false;
+        let mut last_symbol_byte = None;
+
+        for (offset, &byte) in input.iter().enumerate() {
+            let flags = SYNTAX_LUT[usize::from(byte)];
+            if !hex_done && (flags & CLASS_HEX) == 0 {
+                first_invalid_hex = Some(offset);
+                hex_done = true;
+            }
+            if !b64_invalid {
+                if (flags & CLASS_B64_PAD) != 0 {
+                    padding_count += 1;
+                    if padding_count > 2 {
+                        b64_invalid = true;
+                    }
+                } else if padding_count > 0 {
+                    b64_invalid = true;
+                } else if (flags & CLASS_B64_COMMON) != 0 {
+                    last_symbol_byte = Some(byte);
+                    symbol_count += 1;
+                } else if (flags & CLASS_B64_STD) != 0 {
+                    saw_std_only = true;
+                    b64_invalid = saw_url_only;
+                    last_symbol_byte = Some(byte);
+                    symbol_count += 1;
+                } else if (flags & CLASS_B64_URL) != 0 {
+                    saw_url_only = true;
+                    b64_invalid = saw_std_only;
+                    last_symbol_byte = Some(byte);
+                    symbol_count += 1;
+                } else {
+                    b64_invalid = true;
+                }
+            }
+            if hex_done && b64_invalid {
+                break;
+            }
+        }
+
+        Self {
+            first_invalid_hex,
+            symbol_count,
+            padding_count,
+            saw_std_only,
+            saw_url_only,
+            b64_invalid,
+            last_symbol_byte,
+        }
     }
 
+    const fn assess_hex(
+        &self,
+        input_len: usize,
+    ) -> Result<TransformEvidence, TransformIneligibility> {
+        if !input_len.is_multiple_of(2) {
+            return Err(TransformIneligibility::OddHexLength);
+        }
+        if let Some(offset) = self.first_invalid_hex {
+            return Err(TransformIneligibility::InvalidHexDigit { offset });
+        }
+        Ok(TransformEvidence::HexSyntax {
+            digit_count: input_len,
+        })
+    }
+
+    fn base64_decoded_length(
+        &self,
+        input_len: usize,
+        alphabet: Base64Alphabet,
+        padding: Base64Padding,
+    ) -> Option<usize> {
+        if self.b64_invalid
+            || (alphabet == Base64Alphabet::Standard && self.saw_url_only)
+            || (alphabet == Base64Alphabet::UrlSafe && self.saw_std_only)
+        {
+            return None;
+        }
+        let symbol_remainder = self.symbol_count % 4;
+        if symbol_remainder == 1 {
+            return None;
+        }
+        match padding {
+            Base64Padding::Required => {
+                if !input_len.is_multiple_of(4) {
+                    return None;
+                }
+                let expected_padding = match symbol_remainder {
+                    0 => 0,
+                    2 => 2,
+                    3 => 1,
+                    _ => return None,
+                };
+                if self.padding_count != expected_padding {
+                    return None;
+                }
+            }
+            Base64Padding::Forbidden => {
+                if self.padding_count != 0 {
+                    return None;
+                }
+            }
+        }
+
+        // Canonical Base64 requires unused bits in the last symbol to be zero
+        let unused_bit_mask = match symbol_remainder {
+            2 => 0x0f,
+            3 => 0x03,
+            _ => 0,
+        };
+        let last_symbol = self
+            .last_symbol_byte
+            .and_then(|byte| base64_symbol(byte, alphabet));
+        if last_symbol.is_some_and(|symbol| symbol & unused_bit_mask != 0) {
+            return None;
+        }
+
+        let full_groups = (self.symbol_count / 4) * 3;
+        let partial_group = (symbol_remainder * 6) / 8;
+        full_groups.checked_add(partial_group)
+    }
+}
+
+fn assess(
+    input: &[u8],
+    syntax_scan: Option<&SyntaxScan>,
+    candidate: CandidateKind,
+) -> Result<TransformEvidence, TransformIneligibility> {
+    let Some(scan) = syntax_scan else {
+        return Err(TransformIneligibility::EmptyInput);
+    };
+
     match candidate {
-        CandidateKind::Hex => assess_hex(input),
+        CandidateKind::Hex => scan.assess_hex(input.len()),
         CandidateKind::Base64 { alphabet, padding } => {
-            let decoded_bytes = base64_decoded_length(input, alphabet, padding)
+            let decoded_bytes = scan
+                .base64_decoded_length(input.len(), alphabet, padding)
                 .ok_or(TransformIneligibility::InvalidBase64Syntax)?;
             Ok(TransformEvidence::Base64Syntax {
                 alphabet,
@@ -381,92 +580,6 @@ fn assess(
         CandidateKind::Gzip => gzip_header(input),
         CandidateKind::Zlib => zlib_header(input),
     }
-}
-
-fn assess_hex(input: &[u8]) -> Result<TransformEvidence, TransformIneligibility> {
-    if !input.len().is_multiple_of(2) {
-        return Err(TransformIneligibility::OddHexLength);
-    }
-
-    // Reuse the same ASCII digit parser as the canonical hexadecimal operation
-    for (offset, byte) in input.iter().copied().enumerate() {
-        if crate::hex::decode_nibble(byte).is_none() {
-            return Err(TransformIneligibility::InvalidHexDigit { offset });
-        }
-    }
-
-    Ok(TransformEvidence::HexSyntax {
-        digit_count: input.len(),
-    })
-}
-
-fn base64_decoded_length(
-    input: &[u8],
-    alphabet: Base64Alphabet,
-    padding: Base64Padding,
-) -> Option<usize> {
-    let mut symbol_count = 0_usize;
-    let mut padding_count = 0_usize;
-    let mut padding_started = false;
-    let mut last_symbol = None;
-
-    // Validate symbols and the terminal padding in one bounded input pass
-    for byte in input.iter().copied() {
-        if byte == b'=' {
-            padding_started = true;
-            padding_count += 1;
-            if padding_count > 2 {
-                return None;
-            }
-            continue;
-        }
-        if padding_started {
-            return None;
-        }
-        last_symbol = Some(base64_symbol(byte, alphabet)?);
-        symbol_count += 1;
-    }
-
-    let symbol_remainder = symbol_count % 4;
-    if symbol_remainder == 1 {
-        return None;
-    }
-
-    match padding {
-        Base64Padding::Required => {
-            if !input.len().is_multiple_of(4) {
-                return None;
-            }
-            let expected_padding = match symbol_remainder {
-                0 => 0,
-                2 => 2,
-                3 => 1,
-                _ => return None,
-            };
-            if padding_count != expected_padding {
-                return None;
-            }
-        }
-        Base64Padding::Forbidden => {
-            if padding_count != 0 {
-                return None;
-            }
-        }
-    }
-
-    // Canonical Base64 requires unused bits in the last symbol to be zero
-    let unused_bit_mask = match symbol_remainder {
-        2 => 0x0f,
-        3 => 0x03,
-        _ => 0,
-    };
-    if last_symbol.is_some_and(|symbol| symbol & unused_bit_mask != 0) {
-        return None;
-    }
-
-    let full_groups = (symbol_count / 4) * 3;
-    let partial_group = (symbol_remainder * 6) / 8;
-    full_groups.checked_add(partial_group)
 }
 
 fn base64_symbol(byte: u8, alphabet: Base64Alphabet) -> Option<u8> {

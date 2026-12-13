@@ -17,6 +17,9 @@ use l2_workbench::job::{
 };
 use serde_json::{Value, json};
 
+#[path = "../support/isolated_child.rs"]
+mod isolated_child;
+
 #[path = "cache/fingerprint.rs"]
 mod fingerprint;
 
@@ -90,6 +93,79 @@ fn write_entry(cache: &Cache, key: &StageKey, body: &[u8]) -> Result<PathBuf, Ca
     fs::write(lease.directory().join("result.bin"), body)?;
     let entry = lease.commit(StageStatus::Complete, json!({"items": 1}))?;
     Ok(entry.directory().to_path_buf())
+}
+
+fn open_db(root: &Path) -> rusqlite::Result<rusqlite::Connection> {
+    rusqlite::Connection::open(root.join("state/cache.sqlite3"))
+}
+
+fn active_rel_path(root: &Path, key: &StageKey) -> rusqlite::Result<String> {
+    open_db(root)?.query_row(
+        "SELECT relative_path FROM executions WHERE key = ?1",
+        [key.as_str()],
+        |row| row.get(0),
+    )
+}
+
+fn read_stream(reader: &mut dyn io::Read) -> io::Result<Vec<u8>> {
+    let mut out = Vec::new();
+    reader.read_to_end(&mut out)?;
+    Ok(out)
+}
+
+#[cfg(target_os = "linux")]
+fn thread_read_bytes() -> Result<u64, Box<dyn Error>> {
+    let contents = fs::read_to_string("/proc/thread-self/io")?;
+    let value = contents
+        .lines()
+        .find_map(|line| line.strip_prefix("rchar: "))
+        .ok_or("rchar is missing")?;
+    Ok(value.trim().parse()?)
+}
+
+#[cfg(target_os = "linux")]
+fn strace_exact(
+    trace: &Path,
+    path_filter: Option<&Path>,
+    extra_args: &[&str],
+    test: &str,
+    env_key: &str,
+    env_val: &Path,
+) -> io::Result<Command> {
+    let mut command = Command::new("strace");
+    command.args(["-f", "-qq", "-yy"]);
+    if let Some(path) = path_filter {
+        command.arg("-P").arg(path);
+    }
+    command
+        .args(extra_args)
+        .arg("-o")
+        .arg(trace)
+        .arg(std::env::current_exe()?)
+        .args(["--exact", test, "--nocapture"])
+        .env(env_key, env_val);
+    Ok(command)
+}
+
+#[cfg(target_os = "linux")]
+fn wait_for_ready(
+    child: &mut std::process::Child,
+    ready: &Path,
+    timeout: Duration,
+    exit_msg: &str,
+    timeout_msg: &str,
+) -> Result<(), Box<dyn Error>> {
+    let deadline = Instant::now() + timeout;
+    while !ready.exists() && Instant::now() < deadline {
+        if child.try_wait()?.is_some() {
+            return Err(exit_msg.into());
+        }
+        thread::sleep(Duration::from_millis(10));
+    }
+    if !ready.exists() {
+        return Err(timeout_msg.into());
+    }
+    Ok(())
 }
 
 #[test]

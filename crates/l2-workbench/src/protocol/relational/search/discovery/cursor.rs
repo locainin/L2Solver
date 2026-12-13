@@ -14,15 +14,13 @@ use super::{
     SearchState, SeedHeaderGroup, SeedRankGroup, SessionGroup, build_report, candidate_parameters,
     candidate_status, locator_pair_overlaps, prepare_search, validate_plan,
 };
-use crate::{derivation::CounterWidth, job::Job};
+use crate::{derivation::CounterWidth, job::Job, serialization::Sha256Writer};
 use serde::{Deserialize, Serialize};
-use sha2::{Digest, Sha256};
 use std::{
     cmp::Reverse,
     collections::{BTreeSet, BinaryHeap},
     error::Error,
     fmt,
-    io::{self, Write},
 };
 
 #[cfg(test)]
@@ -453,35 +451,22 @@ const fn invalid_cursor() -> RelationalTransformError {
     RelationalTransformError::InvalidInput("invalid or incompatible relational search cursor")
 }
 
-struct HashWriter(Sha256);
-impl Write for HashWriter {
-    fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
-        self.0.update(bytes);
-        Ok(bytes.len())
-    }
-    fn flush(&mut self) -> io::Result<()> {
-        Ok(())
-    }
-}
-
 fn identity(
     samples: &[RelationalRecordSample<'_>],
     plan: &RelationalTransformPlan,
     options: RelationalTransformEvaluationOptions,
     job: Option<&Job>,
 ) -> Result<[u8; 32], RelationalTransformError> {
-    let mut writer = HashWriter(Sha256::new());
-    writer.0.update(b"l2-relational-search-cursor-v1");
+    let mut writer = Sha256Writer::new();
+    writer.update(b"l2-relational-search-cursor-v1");
     serde_json::to_writer(&mut writer, plan).map_err(|_| invalid_cursor())?;
-    writer
-        .0
-        .update(options.max_retained_output_bytes.to_le_bytes());
-    writer.0.update(samples.len().to_le_bytes());
+    writer.update(options.max_retained_output_bytes.to_le_bytes());
+    writer.update(samples.len().to_le_bytes());
     for sample in samples {
-        writer.0.update(sample.sample.to_le_bytes());
-        writer.0.update(sample.session_order.to_le_bytes());
-        writer.0.update(sample.context.session.to_le_bytes());
-        writer.0.update([match sample.context.direction {
+        writer.update(sample.sample.to_le_bytes());
+        writer.update(sample.session_order.to_le_bytes());
+        writer.update(sample.context.session.to_le_bytes());
+        writer.update([match sample.context.direction {
             crate::protocol::Direction::FirstToSecond => 0,
             crate::protocol::Direction::SecondToFirst => 1,
         }]);
@@ -490,17 +475,17 @@ fn identity(
             sample.context.scope.as_bytes(),
             sample.bytes,
         ] {
-            writer.0.update(bytes.len().to_le_bytes());
+            writer.update(bytes.len().to_le_bytes());
             // Check between bounded chunks while hashing large immutable cohorts
             for chunk in bytes.chunks(64 * 1024) {
                 if let Some(job) = job {
                     job.check_cancelled()?;
                 }
-                writer.0.update(chunk);
+                writer.update(chunk);
             }
         }
     }
-    Ok(writer.0.finalize().into())
+    Ok(writer.finalize())
 }
 
 macro_rules! move_search {

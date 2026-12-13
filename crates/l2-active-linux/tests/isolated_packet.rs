@@ -89,14 +89,7 @@ fn owned_veth_carries_one_real_arp_probe_and_confirms_cleanup() -> Result<(), Bo
 }
 
 fn owned_namespace_child_performs_one_arp_probe() -> Result<(), Box<dyn Error>> {
-    let parent_device: u64 = std::env::var("L2_TEST_PARENT_NET_DEVICE")?.parse()?;
-    let parent_inode: u64 = std::env::var("L2_TEST_PARENT_NET_INODE")?.parse()?;
-    let namespace = std::fs::metadata("/proc/thread-self/ns/net")?;
-    assert_ne!(
-        (namespace.dev(), namespace.ino()),
-        (parent_device, parent_inode),
-        "packet test must not run in the parent network namespace"
-    );
+    child_mode::assert_owned()?;
     let selector = InterfaceSelector::new("l2src0")?;
     let info = discover(&selector)?;
     let mac = MacAddress::new(info.mac())?;

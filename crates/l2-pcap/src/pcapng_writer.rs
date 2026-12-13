@@ -19,6 +19,7 @@ const OPTION_IF_TSOFFSET: u16 = 14;
 const OPTION_EPB_FLAGS: u16 = 2;
 const EPB_FCS_MAX_BYTES: u8 = 15;
 const EPB_FIXED_BODY_LENGTH: usize = 20;
+const PACKET_BUFFER_RETAIN_LIMIT: usize = 256 * 1024;
 
 /// Largest output addressable by signed file offsets
 pub const MAX_EVIDENCE_OUTPUT_BYTES: u64 = ABSOLUTE_MAX_INPUT_BYTES;
@@ -162,6 +163,7 @@ pub struct PcapNgWriter<W> {
     bytes_written: u64,
     packet_count: u32,
     interfaces: Vec<RegisteredInterface>,
+    packet_buffer: Vec<u8>,
     collection_report_reserved: bool,
     state: WriterState,
 }
@@ -212,6 +214,7 @@ impl<W: Write> PcapNgWriter<W> {
             bytes_written: 0,
             packet_count: 0,
             interfaces: Vec::new(),
+            packet_buffer: Vec::new(),
             collection_report_reserved: report.is_some(),
             state: WriterState::Active,
         };
@@ -306,8 +309,14 @@ impl<W: Write> PcapNgWriter<W> {
             return Err(WriterError::UnknownInterface { source });
         };
         let output_index = u32::try_from(output_index).map_err(|_| WriterError::LengthOverflow)?;
-        let block = Self::prepare_packet_block(frame, output_index, *registered)?;
-        self.commit(&block)?;
+        let registered = *registered;
+        Self::prepare_packet_block_into(frame, output_index, registered, &mut self.packet_buffer)?;
+        let attempted = self.checked_attempted(self.packet_buffer.len())?;
+        if let Err(error) = self.output.write_all(&self.packet_buffer) {
+            self.state = WriterState::Terminated;
+            return Err(WriterError::Io(error));
+        }
+        self.bytes_written = attempted;
         self.packet_count += 1;
         Ok(())
     }
@@ -341,6 +350,17 @@ impl<W: Write> PcapNgWriter<W> {
         output_index: u32,
         registered: RegisteredInterface,
     ) -> Result<Vec<u8>, WriterError> {
+        let mut block = Vec::new();
+        Self::prepare_packet_block_into(frame, output_index, registered, &mut block)?;
+        Ok(block)
+    }
+
+    fn prepare_packet_block_into(
+        frame: &CapturedFrame,
+        output_index: u32,
+        registered: RegisteredInterface,
+        output: &mut Vec<u8>,
+    ) -> Result<(), WriterError> {
         let source = frame.metadata().interface();
         if source != registered.source {
             return Err(WriterError::UnknownInterface { source });
@@ -376,14 +396,14 @@ impl<W: Write> PcapNgWriter<W> {
             frame.metadata().fcs(),
             registered.config.fcs,
         )?;
-        let block = packet_block(
+        packet_block_into(
+            output,
             output_index,
             timestamp.ticks(),
             frame.bytes(),
             frame.metadata().original_len(),
             flags,
-        )?;
-        Ok(block)
+        )
     }
 
     fn next_interface_index(&self, source: InterfaceId) -> Result<u32, WriterError> {
@@ -544,29 +564,30 @@ impl<W: Write> PcapNgWriter<W> {
 }
 
 fn section_header(report: Option<crate::CollectionReport>) -> Result<Vec<u8>, WriterError> {
-    let mut body = Vec::with_capacity(16);
-    put_u32(&mut body, 0x1a2b_3c4d);
-    put_u16(&mut body, 1);
-    put_u16(&mut body, 0);
-    body.extend_from_slice(&(-1_i64).to_le_bytes());
+    let mut output = start_block(SECTION_HEADER_BLOCK, 28);
+    put_u32(&mut output, 0x1a2b_3c4d);
+    put_u16(&mut output, 1);
+    put_u16(&mut output, 0);
+    output.extend_from_slice(&(-1_i64).to_le_bytes());
     if let Some(report) = report {
         let declaration = crate::pcapng_collection::encode(report);
-        put_option(&mut body, 1, declaration.as_bytes())?;
-        put_option(&mut body, OPTION_END, &[])?;
+        put_option(&mut output, 1, declaration.as_bytes())?;
+        put_option(&mut output, OPTION_END, &[])?;
     }
-    block(SECTION_HEADER_BLOCK, &body)
+    finish_block(&mut output)?;
+    Ok(output)
 }
 
 fn interface_block(config: InterfaceConfig) -> Result<Vec<u8>, WriterError> {
-    let mut body = Vec::with_capacity(40);
-    put_u16(&mut body, config.link_type.raw());
-    put_u16(&mut body, 0);
-    put_u32(&mut body, config.snaplen);
+    let mut output = start_block(INTERFACE_DESCRIPTION_BLOCK, 52);
+    put_u16(&mut output, config.link_type.raw());
+    put_u16(&mut output, 0);
+    put_u32(&mut output, config.snaplen);
 
     if let Some(identity) = config.linux_interface {
         // The standard description option keeps this readable by other tools
         let description = crate::pcapng_linux_identity::encode(identity);
-        put_option(&mut body, OPTION_IF_DESCRIPTION, description.as_bytes())?;
+        put_option(&mut output, OPTION_IF_DESCRIPTION, description.as_bytes())?;
     }
 
     let resolution = if config.timestamp_resolution.radix() == 2 {
@@ -574,64 +595,71 @@ fn interface_block(config: InterfaceConfig) -> Result<Vec<u8>, WriterError> {
     } else {
         config.timestamp_resolution.exponent()
     };
-    put_option(&mut body, OPTION_IF_TSRESOL, &[resolution])?;
+    put_option(&mut output, OPTION_IF_TSRESOL, &[resolution])?;
     if config.timestamp_offset_seconds != 0 {
         put_option(
-            &mut body,
+            &mut output,
             OPTION_IF_TSOFFSET,
             &config.timestamp_offset_seconds.to_le_bytes(),
         )?;
     }
     match config.fcs {
         FcsStatus::Unknown => {}
-        FcsStatus::Absent => put_option(&mut body, OPTION_IF_FCSLEN, &[0])?,
+        FcsStatus::Absent => put_option(&mut output, OPTION_IF_FCSLEN, &[0])?,
         FcsStatus::Present { length } => {
             let bits = length
                 .get()
                 .checked_mul(8)
                 .ok_or(WriterError::LengthOverflow)?;
-            put_option(&mut body, OPTION_IF_FCSLEN, &[bits])?;
+            put_option(&mut output, OPTION_IF_FCSLEN, &[bits])?;
         }
     }
-    put_option(&mut body, OPTION_END, &[])?;
-    block(INTERFACE_DESCRIPTION_BLOCK, &body)
+    put_option(&mut output, OPTION_END, &[])?;
+    finish_block(&mut output)?;
+    Ok(output)
 }
 
-fn packet_block(
+fn packet_block_into(
+    output: &mut Vec<u8>,
     interface: u32,
     timestamp: u64,
     bytes: &[u8],
     original_len: u32,
     flags: Option<u32>,
-) -> Result<Vec<u8>, WriterError> {
+) -> Result<(), WriterError> {
     let padded = padded_length(bytes.len())?;
     let option_length = if flags.is_some() { 12 } else { 0 };
-    let capacity = EPB_FIXED_BODY_LENGTH
-        .checked_add(padded)
+    let total_usize = 12_usize
+        .checked_add(EPB_FIXED_BODY_LENGTH)
+        .and_then(|length| length.checked_add(padded))
         .and_then(|length| length.checked_add(option_length))
         .ok_or(WriterError::LengthOverflow)?;
-    let mut body = Vec::with_capacity(capacity);
-    put_u32(&mut body, interface);
-    put_u32(
-        &mut body,
-        u32::try_from(timestamp >> 32).map_err(|_| WriterError::LengthOverflow)?,
-    );
-    put_u32(
-        &mut body,
-        u32::try_from(timestamp & u64::from(u32::MAX)).map_err(|_| WriterError::LengthOverflow)?,
-    );
-    put_u32(
-        &mut body,
-        u32::try_from(bytes.len()).map_err(|_| WriterError::LengthOverflow)?,
-    );
-    put_u32(&mut body, original_len);
-    body.extend_from_slice(bytes);
-    body.resize(EPB_FIXED_BODY_LENGTH + padded, 0);
-    if let Some(flags) = flags {
-        put_option(&mut body, OPTION_EPB_FLAGS, &flags.to_le_bytes())?;
-        put_option(&mut body, OPTION_END, &[])?;
+    let total = u32::try_from(total_usize).map_err(|_| WriterError::LengthOverflow)?;
+    let captured_len = u32::try_from(bytes.len()).map_err(|_| WriterError::LengthOverflow)?;
+    let timestamp_high = u32::try_from(timestamp >> 32).map_err(|_| WriterError::LengthOverflow)?;
+    let timestamp_low =
+        u32::try_from(timestamp & u64::from(u32::MAX)).map_err(|_| WriterError::LengthOverflow)?;
+
+    output.clear();
+    if output.capacity() > PACKET_BUFFER_RETAIN_LIMIT && total_usize <= PACKET_BUFFER_RETAIN_LIMIT {
+        output.shrink_to(PACKET_BUFFER_RETAIN_LIMIT);
     }
-    block(ENHANCED_PACKET_BLOCK, &body)
+    output.reserve(total_usize);
+    put_u32(output, ENHANCED_PACKET_BLOCK);
+    put_u32(output, total);
+    put_u32(output, interface);
+    put_u32(output, timestamp_high);
+    put_u32(output, timestamp_low);
+    put_u32(output, captured_len);
+    put_u32(output, original_len);
+    output.extend_from_slice(bytes);
+    output.resize(8 + EPB_FIXED_BODY_LENGTH + padded, 0);
+    if let Some(flags) = flags {
+        put_option(output, OPTION_EPB_FLAGS, &flags.to_le_bytes())?;
+        put_option(output, OPTION_END, &[])?;
+    }
+    put_u32(output, total);
+    Ok(())
 }
 
 fn transaction(first: &[u8], second: &[u8]) -> Result<Vec<u8>, WriterError> {
@@ -668,19 +696,24 @@ fn packet_flags(
     Ok(Some(direction_bits | (u32::from(fcs_length) << 5)))
 }
 
-fn block(block_type: u32, body: &[u8]) -> Result<Vec<u8>, WriterError> {
-    let total = body
+fn start_block(block_type: u32, capacity: usize) -> Vec<u8> {
+    let mut output = Vec::with_capacity(capacity);
+    put_u32(&mut output, block_type);
+    put_u32(&mut output, 0);
+    output
+}
+
+fn finish_block(output: &mut Vec<u8>) -> Result<(), WriterError> {
+    let total = output
         .len()
-        .checked_add(12)
+        .checked_add(4)
         .ok_or(WriterError::LengthOverflow)?;
     let total = u32::try_from(total).map_err(|_| WriterError::LengthOverflow)?;
-    let mut output =
-        Vec::with_capacity(usize::try_from(total).map_err(|_| WriterError::LengthOverflow)?);
-    put_u32(&mut output, block_type);
-    put_u32(&mut output, total);
-    output.extend_from_slice(body);
-    put_u32(&mut output, total);
-    Ok(output)
+    let total_bytes = total.to_le_bytes();
+    let header_len = output.get_mut(4..8).ok_or(WriterError::LengthOverflow)?;
+    header_len.copy_from_slice(&total_bytes);
+    output.extend_from_slice(&total_bytes);
+    Ok(())
 }
 
 fn put_option(output: &mut Vec<u8>, code: u16, value: &[u8]) -> Result<(), WriterError> {

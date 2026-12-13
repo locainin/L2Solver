@@ -12,7 +12,7 @@ use std::{
     io::{self, BufRead, BufReader, Read, Write},
 };
 
-const BUFFER_BYTES: usize = 16 * 1024;
+const BUFFER_BYTES: usize = 64 * 1024;
 const MAX_INTERRUPTED_READS: usize = 8;
 // One input-length probe and a Base64 decoder's three-byte internal group
 const WORK_PROBE_BYTES: usize = 4;
@@ -208,7 +208,7 @@ const fn is_conclusive_failure(error: &StreamTransformError) -> bool {
 }
 
 fn drain_input(reader: &mut impl Read) -> io::Result<()> {
-    let mut buffer = [0_u8; BUFFER_BYTES];
+    let mut buffer = vec![0_u8; BUFFER_BYTES];
     loop {
         if reader.read(&mut buffer)? == 0 {
             return Ok(());
@@ -230,12 +230,12 @@ fn apply_stream<R: Read, W: Write>(
             copy_decoded(&mut decoder, output, &StepFailure::InvalidBase64)
         }
         Operation::GzipDecompress {} => {
-            let mut decoder = GzDecoder::new(BufReader::new(input));
+            let mut decoder = GzDecoder::new(BufReader::with_capacity(BUFFER_BYTES, input));
             copy_decoded(&mut decoder, output, &StepFailure::InvalidCompressedStream)?;
             reject_trailing(decoder.into_inner())
         }
         Operation::ZlibDecompress {} => {
-            let mut decoder = ZlibDecoder::new(BufReader::new(input));
+            let mut decoder = ZlibDecoder::new(BufReader::with_capacity(BUFFER_BYTES, input));
             copy_decoded(&mut decoder, output, &StepFailure::InvalidCompressedStream)?;
             reject_trailing(decoder.into_inner())
         }
@@ -406,7 +406,7 @@ fn copy_decoded<R: Read, W: Write>(
     output: &mut BoundedOutput<'_, W>,
     invalid: &StepFailure,
 ) -> Result<(), StreamTransformError> {
-    let mut buffer = [0_u8; BUFFER_BYTES];
+    let mut buffer = vec![0_u8; BUFFER_BYTES];
     loop {
         // One extra byte proves an exact boundary without expanding a full block
         let part = buffer
@@ -446,8 +446,8 @@ fn decode_hex<R: Read, W: Write>(
     }
     // The output length is known before reading any hexadecimal input
     output.check_length(length / 2)?;
-    let mut input = [0_u8; BUFFER_BYTES];
-    let mut decoded = [0_u8; BUFFER_BYTES / 2];
+    let mut input = vec![0_u8; BUFFER_BYTES];
+    let mut decoded = vec![0_u8; BUFFER_BYTES / 2];
     let mut high = None;
     let mut offset = 0_usize;
     loop {
@@ -507,7 +507,7 @@ fn slice_stream<R: Read, W: Write>(
             input_length,
         }))?;
     output.check_length(length)?;
-    let mut buffer = [0_u8; BUFFER_BYTES];
+    let mut buffer = vec![0_u8; BUFFER_BYTES];
     let mut position = 0_usize;
     loop {
         let read = reader.read(&mut buffer)?;

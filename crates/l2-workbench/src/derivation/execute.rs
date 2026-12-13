@@ -283,7 +283,7 @@ fn validate_request(
     validate_recipe_identity_with_limits(recipe, limits)
 }
 
-pub(super) fn validate_recipe_identity(recipe: &Recipe) -> Result<(), DerivationError> {
+pub fn validate_recipe_identity(recipe: &Recipe) -> Result<(), DerivationError> {
     validate_recipe_identity_with_limits(recipe, DerivationLimits::default())
 }
 
@@ -471,9 +471,7 @@ pub fn run_with_selected_input(
     limits: DerivationLimits,
 ) -> Result<DerivationReport, DerivationError> {
     let node = case
-        .nodes()
-        .iter()
-        .find(|node| node.id == input_node_id)
+        .node(input_node_id)
         .ok_or(DerivationError::SelectedInputNodeMissing {
             node_id: input_node_id,
         })?;
@@ -483,14 +481,11 @@ pub fn run_with_selected_input(
         .ok_or(DerivationError::SelectedInputBlobMissing {
             node_id: input_node_id,
         })?;
-    let input = case
-        .blobs()
-        .iter()
-        .find(|blob| blob.id == blob_id)
-        .map(|blob| blob.bytes.as_slice())
-        .ok_or(DerivationError::SelectedInputBlobMissing {
+    let input = case.blob(blob_id).map(|blob| blob.bytes.as_slice()).ok_or(
+        DerivationError::SelectedInputBlobMissing {
             node_id: input_node_id,
-        })?;
+        },
+    )?;
     if super::operands::first_external_reference(recipe).is_none() {
         return run_with_limits(input, recipe, limits);
     }

@@ -20,6 +20,12 @@ pub fn discovery_deadline() -> Result<Instant, Error> {
         .ok_or_else(|| Error::Discovery(std::io::Error::other("discovery deadline overflow")))
 }
 
+#[cfg(target_os = "linux")]
+pub fn lookup_deadline(operation_deadline: Instant) -> Result<Instant, Error> {
+    // A slow lookup cannot borrow time beyond the session or its own two-second cap
+    Ok(operation_deadline.min(discovery_deadline()?))
+}
+
 pub fn discover(
     selector: &l2_active_linux::InterfaceSelector,
     cancelled: &AtomicBool,

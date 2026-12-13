@@ -10,9 +10,13 @@ import tempfile
 import time
 
 sys.dont_write_bytecode = True
-sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "fixtures"))
+TESTS = Path(__file__).resolve().parents[1]
+sys.path.insert(0, str(TESTS / "fixtures"))
+sys.path.insert(0, str(TESTS / "support"))
 import namespace as fixture
+import ns_helpers as helpers
 
+DISCOVERY_GROUPS = {"0180c200000e", "0180c2000003", "0180c2000000", "01000ccccccc"}
 LLDP = bytes.fromhex(
     "0180c200000e02000000000288cc021307696e646570656e64656e742d737769746368"
     "0408054769312f302f31060200780000"
@@ -23,33 +27,8 @@ CDP = bytes.fromhex(
 ).ljust(60, bytes(1))
 
 
-def parent(mode, command):
-    names = ("user", "mnt", "net")
-    fds = [fixture.open_namespace(name) for name in names]
-    try:
-        args = [
-            "unshare", "--user", "--map-root-user", "--net", "--mount", "--fork",
-            sys.executable, __file__, "child", mode,
-            *(str(fd) for fd in fds), str(os.getuid()), "--", *command,
-        ]
-        result = subprocess.run(args, pass_fds=fds, capture_output=True, text=True, timeout=20)
-        if result.returncode != 0:
-            raise RuntimeError(f"isolated membership fixture failed: {result.stderr} {result.stdout}")
-        print(result.stdout.strip())
-    finally:
-        for fd in fds:
-            os.close(fd)
-
-
-def memberships(index):
-    lines = Path("/proc/net/dev_mcast").read_text(encoding="ascii").splitlines()
-    groups = {"0180c200000e", "0180c2000003", "0180c2000000", "01000ccccccc"}
-    entries = (line.split() for line in lines)
-    return sorted(fields for fields in entries if fields and int(fields[0]) == index and fields[-1] in groups)
-
-
 def exercise_capture(command, environment, indices):
-    baseline = memberships(indices[fixture.SOURCE])
+    baseline = helpers.memberships(indices[fixture.SOURCE], DISCOVERY_GROUPS)
     with tempfile.TemporaryDirectory(prefix="l2-discovery-fixture-") as directory:
         ready = Path(directory) / "ready"
         observed = Path(directory) / "observed"
@@ -66,14 +45,7 @@ def exercise_capture(command, environment, indices):
             process = subprocess.Popen(command, env=environment, stdout=subprocess.PIPE,
                                        stderr=subprocess.PIPE, start_new_session=True)
             try:
-                deadline = time.monotonic() + 5
-                while not ready.exists():
-                    if process.poll() is not None:
-                        stdout, stderr = process.communicate(timeout=5)
-                        raise RuntimeError(f"receiver exited before readiness: {stderr.decode(errors='replace')} {stdout.decode(errors='replace')}")
-                    if time.monotonic() >= deadline:
-                        raise RuntimeError("receiver readiness deadline elapsed")
-                    time.sleep(0.005)
+                helpers.wait_marker(ready, process, time.monotonic() + 5, "receiver", "readiness")
                 if observed.exists():
                     raise RuntimeError("premature observation acknowledgement")
                 fixture.require_pair(indices)
@@ -102,7 +74,7 @@ def exercise_capture(command, environment, indices):
                         packet[12:14] == bytes.fromhex("88cc") or packet[14:22] == bytes.fromhex("aaaa0300000c2000")
                     ):
                         raise RuntimeError("receive-only endpoint sent a discovery frame")
-                if memberships(indices[fixture.SOURCE]) != baseline:
+                if helpers.memberships(indices[fixture.SOURCE], DISCOVERY_GROUPS) != baseline:
                     raise RuntimeError("discovery multicast memberships were not released")
             finally:
                 if process.poll() is None:
@@ -165,18 +137,19 @@ def child(mode, command, raw_fds, parent_uid):
         os.close(net_fd)
     if not cleanup:
         raise RuntimeError("owned interface cleanup was not confirmed")
-    if mode == "membership":
-        print("memberships=true cleanup=true")
-    else:
-        print("lldp_sent=3 cdp_sent=1 cleanup=true")
+    print("memberships=true cleanup=true" if mode == "membership" else "lldp_sent=3 cdp_sent=1 cleanup=true")
 
 
 if __name__ == "__main__":
     try:
         if len(sys.argv) == 2:
-            parent("membership", [sys.argv[1]])
+            helpers.run_unshare_parent(
+                fixture, __file__, ("child", "membership"), [sys.argv[1]], "isolated membership fixture failed"
+            )
         elif len(sys.argv) >= 3 and sys.argv[1] == "--":
-            parent("capture", sys.argv[2:])
+            helpers.run_unshare_parent(
+                fixture, __file__, ("child", "capture"), sys.argv[2:], "isolated membership fixture failed"
+            )
         elif len(sys.argv) >= 9 and sys.argv[1] == "child" and sys.argv[2] in ("membership", "capture") and sys.argv[7] == "--":
             child(sys.argv[2], sys.argv[8:], [int(value) for value in sys.argv[3:6]], int(sys.argv[6]))
         else:

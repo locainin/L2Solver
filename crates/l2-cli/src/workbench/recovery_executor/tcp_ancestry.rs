@@ -35,6 +35,20 @@ pub(super) struct TcpAncestryIndex {
 }
 
 impl TcpAncestryIndex {
+    pub(super) fn index_edge_in_case(
+        &mut self,
+        edge: &Edge,
+        case: &Case,
+    ) -> Result<(), std::collections::TryReserveError> {
+        if edge.relation != "contains" {
+            return Ok(());
+        }
+        let (Some(parent), Some(child)) = (case.node(edge.from), case.node(edge.to)) else {
+            return Ok(());
+        };
+        self.record_parent_link(parent, child, edge.status)
+    }
+
     pub(super) fn index_edge(
         &mut self,
         edge: &Edge,
@@ -46,6 +60,15 @@ impl TcpAncestryIndex {
         let (Some(parent), Some(child)) = (nodes.get(&edge.from), nodes.get(&edge.to)) else {
             return Ok(());
         };
+        self.record_parent_link(parent, child, edge.status)
+    }
+
+    fn record_parent_link(
+        &mut self,
+        parent: &Node,
+        child: &Node,
+        status: EvidenceStatus,
+    ) -> Result<(), std::collections::TryReserveError> {
         let parents = match (parent.kind.as_str(), child.kind.as_str()) {
             ("tcp_direction", "tcp_byte_run") => &mut self.direction_parents,
             ("tcp_episode", "tcp_direction") => &mut self.episode_parents,
@@ -59,7 +82,7 @@ impl TcpAncestryIndex {
         links.try_reserve(1)?;
         links.push(ParentLink {
             node_id: parent.id,
-            status: edge.status,
+            status,
         });
         Ok(())
     }

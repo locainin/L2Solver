@@ -1,28 +1,45 @@
 """Exercise recovery after a publisher exits without running Python cleanup."""
+
 import errno
 import importlib.machinery
+import importlib.util
 import json
 import os
-from pathlib import Path
 import subprocess
 import sys
+from pathlib import Path
 
 import pytest
-
-from test_system_install import installer
-
 
 ROOT = Path(__file__).resolve().parents[2]
 PUBLISHER = ROOT / "scripts/system_install.py"
 
 
-@pytest.fixture
-def payload(tmp_path):
-    result = tmp_path / "payload"
-    result.mkdir()
-    for name in ("l2solver", "l2solver-active", "l2solver-active-helper", "bash", "zsh", "fish", "NOTICE-JEMALLOC.txt", "receipt.json"):
-        (result / name).write_text(name)
-    return result
+def use_test_capabilities(installer):
+    attribute = "user.l2solver-test-capability"
+
+    def read(helper):
+        try:
+            return os.getxattr(helper, attribute)
+        except OSError as error:
+            if error.errno == errno.ENODATA:
+                return None
+            raise
+
+    def disable(helper):
+        if read(helper) is not None:
+            os.removexattr(helper, attribute)
+
+    def restore(helper, value):
+        if value is None:
+            disable(helper)
+        else:
+            os.setxattr(helper, attribute, value)
+
+    installer.read_capability = read
+    installer.disable_capability = disable
+    installer.restore_capability = restore
+    installer.enable_capability = lambda helper: os.setxattr(helper, attribute, b"enabled")
 
 
 @pytest.fixture
@@ -38,18 +55,34 @@ def damaged_inactive_installation(installer, payload, tmp_path):
 
 
 # Exit immediately after a real filesystem mutation, leaving no exception cleanup
-CRASH_SCRIPT = r'''
+CRASH_SCRIPT = r"""
 import importlib.util
+import json
 import os
-from pathlib import Path
 import sys
+from pathlib import Path
 
-spec = importlib.util.spec_from_file_location("publisher", sys.argv[1])
+cfg = json.loads(sys.argv[1])
+if cfg["test_caps"]:
+    sys.path.insert(0, cfg["test_dir"])
+    from test_installer_recovery import use_test_capabilities
+
+spec = importlib.util.spec_from_file_location("publisher", cfg["publisher"])
 installer = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(installer)
-payload, prefix, action, point = Path(sys.argv[2]), Path(sys.argv[3]), sys.argv[4], sys.argv[5]
-replace, symlink, unlink, copyfile = os.replace, Path.symlink_to, Path.unlink, installer.copy_payload
-open_file, fsync = os.open, os.fsync
+if cfg["test_caps"]:
+    use_test_capabilities(installer)
+
+payload, prefix = Path(cfg["payload"]), Path(cfg["prefix"])
+action, point = cfg["action"], cfg["point"]
+old_helper = (
+    (prefix / "bin/l2solver-active-helper").resolve()
+    if point == "old-revoked"
+    else None
+)
+replace, symlink, unlink, rename = os.replace, Path.symlink_to, Path.unlink, Path.rename
+copyfile, open_file, fsync = installer.copy_payload, os.open, os.fsync
+disable, enable = installer.disable_capability, installer.enable_capability
 
 def fail_after_open(path, flags, *args, **kwargs):
     fd = open_file(path, flags, *args, **kwargs)
@@ -69,13 +102,23 @@ def fail_after_replace(source, destination):
 
 def fail_after_link(path, target, *args, **kwargs):
     symlink(path, target, *args, **kwargs)
-    if point == "first-link" and path == prefix / "bin/l2solver":
+    if (point == "first-link" and path == prefix / "bin/l2solver") or (
+        point == "before-pointer-switch" and path.name == ".current-new"
+    ):
         os._exit(91)
 
-def fail_after_unlink(path, *args, **kwargs):
+def fail_on_unlink(path, *args, **kwargs):
+    if point == "before-journal-cleanup" and path.name == ".l2solver-transaction":
+        os._exit(91)
     unlink(path, *args, **kwargs)
     if action == "uninstall" and (str(path.relative_to(prefix)) == point or path.name == point):
         os._exit(91)
+
+def fail_after_rename(path, destination):
+    result = rename(path, destination)
+    if point == "quarantine-rename" and Path(destination).parent.name == ".l2solver-quarantine":
+        os._exit(91)
+    return result
 
 def fail_after_copy(source, destination, *args, **kwargs):
     result = copyfile(source, destination, *args, **kwargs)
@@ -83,40 +126,70 @@ def fail_after_copy(source, destination, *args, **kwargs):
         os._exit(91)
     return result
 
+def fail_after_disable(helper):
+    disable(helper)
+    if point == "old-revoked" and helper == old_helper:
+        os._exit(91)
+
+def fail_after_enable(helper):
+    enable(helper)
+    if point == "new-enabled":
+        os._exit(91)
+
 installer.os.replace = fail_after_replace
 installer.os.open = fail_after_open
 installer.os.fsync = fail_after_sync
 Path.symlink_to = fail_after_link
-Path.unlink = fail_after_unlink
+Path.unlink = fail_on_unlink
+Path.rename = fail_after_rename
 installer.copy_payload = fail_after_copy
+installer.disable_capability = fail_after_disable
+installer.enable_capability = fail_after_enable
+
 if action == "install":
-    installer.install(payload, prefix, False)
+    installer.install(payload, prefix, cfg["active"])
 elif action == "uninstall":
     installer.uninstall(prefix)
 else:
-    installer.quarantine_inactive(prefix, sys.argv[6])
+    installer.quarantine_inactive(prefix, cfg["generation"])
 raise SystemExit("fault did not occur")
-'''
+"""
 
 
-def crash(payload, prefix, action, point, generation=None):
-    command = [sys.executable, "-c", CRASH_SCRIPT, str(PUBLISHER), str(payload), str(prefix), action, point]
-    if generation is not None:
-        command.append(generation)
+def crash(payload, prefix, action, point, *, generation=None, active=False, test_caps=False):
+    config = {
+        "publisher": str(PUBLISHER),
+        "test_dir": str(Path(__file__).parent),
+        "payload": str(payload),
+        "prefix": str(prefix),
+        "action": action,
+        "point": point,
+        "generation": generation,
+        "active": active,
+        "test_caps": test_caps,
+    }
     result = subprocess.run(
-        command,
+        [sys.executable, "-c", CRASH_SCRIPT, json.dumps(config)],
         text=True, capture_output=True, check=False, timeout=20,
     )
     assert result.returncode == 91, result.stderr
 
 
+def write_unfinished_journal(prefix):
+    temporary = prefix / "share/.l2solver-transaction-new"
+    temporary.write_text("unfinished journal")
+    temporary.chmod(0o600)
+    return temporary
+
+
 @pytest.mark.parametrize("point", ["stage-copy", "first-link", "manifest.json", "current"])
 def test_first_install_recovers_after_process_exit(installer, payload, tmp_path, point):
     prefix = tmp_path / "prefix"
+    expected = (payload / "l2solver").read_text()
     crash(payload, prefix, "install", point)
     installer.recover(prefix)
     if point == "current":
-        assert (prefix / "bin/l2solver").read_text() == "l2solver"
+        assert (prefix / "bin/l2solver").read_text() == expected
     else:
         assert not os.path.lexists(prefix / "bin/l2solver")
     installer.install(payload, prefix, False)
@@ -166,66 +239,6 @@ def test_recovery_refuses_foreign_replacement_of_owned_link(installer, payload, 
     assert (prefix / "bin/l2solver-uninstall").is_file()
 
 
-def use_test_capabilities(installer):
-    attribute = "user.l2solver-test-capability"
-
-    def read(helper):
-        try:
-            return os.getxattr(helper, attribute)
-        except OSError as error:
-            if error.errno == errno.ENODATA:
-                return None
-            raise
-
-    def disable(helper):
-        if read(helper) is not None:
-            os.removexattr(helper, attribute)
-
-    def restore(helper, value):
-        if value is None:
-            disable(helper)
-        else:
-            os.setxattr(helper, attribute, value)
-
-    installer.read_capability = read
-    installer.disable_capability = disable
-    installer.restore_capability = restore
-    installer.enable_capability = lambda helper: os.setxattr(helper, attribute, b"enabled")
-
-
-CAPABILITY_CRASH_SCRIPT = r'''
-import importlib.util
-import os
-from pathlib import Path
-import sys
-
-sys.path.insert(0, sys.argv[1])
-from test_installer_recovery import use_test_capabilities
-spec = importlib.util.spec_from_file_location("publisher", sys.argv[2])
-installer = importlib.util.module_from_spec(spec)
-spec.loader.exec_module(installer)
-use_test_capabilities(installer)
-payload, prefix, point = Path(sys.argv[3]), Path(sys.argv[4]), sys.argv[5]
-old = (prefix / "bin/l2solver-active-helper").resolve()
-disable, enable = installer.disable_capability, installer.enable_capability
-
-def interrupted_disable(helper):
-    disable(helper)
-    if point == "old-revoked" and helper == old:
-        os._exit(92)
-
-def interrupted_enable(helper):
-    enable(helper)
-    if point == "new-enabled":
-        os._exit(92)
-
-installer.disable_capability = interrupted_disable
-installer.enable_capability = interrupted_enable
-installer.install(payload, prefix, True)
-raise SystemExit("fault did not occur")
-'''
-
-
 @pytest.mark.parametrize("point", ["old-revoked", "new-enabled"])
 def test_upgrade_restores_old_capability_after_abrupt_exit(installer, payload, tmp_path, point):
     use_test_capabilities(installer)
@@ -233,11 +246,7 @@ def test_upgrade_restores_old_capability_after_abrupt_exit(installer, payload, t
     installer.install(payload, prefix, True)
     old = (prefix / "bin/l2solver-active-helper").resolve()
     (payload / "l2solver").write_text("new client")
-    result = subprocess.run(
-        [sys.executable, "-c", CAPABILITY_CRASH_SCRIPT, str(Path(__file__).parent), str(PUBLISHER),
-         str(payload), str(prefix), point], text=True, capture_output=True, check=False, timeout=20,
-    )
-    assert result.returncode == 92, result.stderr
+    crash(payload, prefix, "install", point, active=True, test_caps=True)
     installer.recover(prefix)
     assert (prefix / "bin/l2solver-active-helper").resolve() == old
     assert installer.read_capability(old) == b"enabled"
@@ -250,7 +259,7 @@ def test_quarantine_retries_after_exit_during_initial_journal_creation(
     installer, payload, damaged_inactive_installation, point,
 ):
     prefix, old = damaged_inactive_installation
-    crash(payload, prefix, "quarantine", point, old.name)
+    crash(payload, prefix, "quarantine", point, generation=old.name)
 
     temporary = prefix / "share/.l2solver-transaction-new"
     assert temporary.is_file()
@@ -297,9 +306,7 @@ def test_quarantine_refuses_untrusted_initial_journal_temporary(
 def test_initial_journal_cleanup_refuses_an_invalid_manifest(installer, payload, tmp_path):
     prefix = tmp_path / "prefix"
     installer.install(payload, prefix, False)
-    temporary = prefix / "share/.l2solver-transaction-new"
-    temporary.write_text("unfinished journal")
-    temporary.chmod(0o600)
+    temporary = write_unfinished_journal(prefix)
     manifest = prefix / "share/l2solver/manifest.json"
     manifest.write_text("{}")
 
@@ -312,9 +319,7 @@ def test_initial_journal_cleanup_refuses_an_invalid_manifest(installer, payload,
 
 def test_quarantine_after_journal_cleanup_still_rejects_foreign_link(installer, damaged_inactive_installation):
     prefix, old = damaged_inactive_installation
-    temporary = prefix / "share/.l2solver-transaction-new"
-    temporary.write_text("unfinished journal")
-    temporary.chmod(0o600)
+    temporary = write_unfinished_journal(prefix)
     link = prefix / "bin/l2solver"
     link.unlink()
     link.write_text("foreign file")
@@ -334,9 +339,7 @@ def test_quarantine_after_journal_cleanup_retries_failed_capability_revocation(
 ):
     prefix, old = damaged_inactive_installation
     current = (prefix / "bin/l2solver").resolve()
-    temporary = prefix / "share/.l2solver-transaction-new"
-    temporary.write_text("unfinished journal")
-    temporary.chmod(0o600)
+    temporary = write_unfinished_journal(prefix)
 
     def refuse_revocation(_helper):
         raise PermissionError("capability revocation denied")
@@ -355,30 +358,9 @@ def test_quarantine_after_journal_cleanup_retries_failed_capability_revocation(
     assert installer.read_manifest(prefix) is not None
 
 
-def test_quarantine_recovers_after_generation_move(installer, damaged_inactive_installation):
+def test_quarantine_recovers_after_generation_move(installer, payload, damaged_inactive_installation):
     prefix, old = damaged_inactive_installation
-    script = r'''
-import importlib.util
-import os
-from pathlib import Path
-import sys
-spec = importlib.util.spec_from_file_location("publisher", sys.argv[1])
-installer = importlib.util.module_from_spec(spec)
-spec.loader.exec_module(installer)
-rename = Path.rename
-def interrupted_rename(path, destination):
-    result = rename(path, destination)
-    if Path(destination).parent.name == ".l2solver-quarantine":
-        os._exit(93)
-    return result
-Path.rename = interrupted_rename
-installer.quarantine_inactive(Path(sys.argv[2]), sys.argv[3])
-'''
-    result = subprocess.run(
-        [sys.executable, "-c", script, str(PUBLISHER), str(prefix), old.name],
-        text=True, capture_output=True, check=False, timeout=20,
-    )
-    assert result.returncode == 93, result.stderr
+    crash(payload, prefix, "quarantine", "quarantine-rename", generation=old.name)
     installer.quarantine_inactive(prefix, old.name)
     saved = prefix / "share/.l2solver-quarantine" / old.name
     assert (saved / "l2solver").read_text() == "modified old client"
@@ -389,8 +371,7 @@ installer.quarantine_inactive(Path(sys.argv[2]), sys.argv[3])
 def test_manifest_with_restrictive_private_mode_remains_usable(installer, payload, tmp_path):
     prefix = tmp_path / "prefix"
     installer.install(payload, prefix, False)
-    manifest = prefix / "share/l2solver/manifest.json"
-    manifest.chmod(0o400)
+    (prefix / "share/l2solver/manifest.json").chmod(0o400)
     assert installer.read_manifest(prefix) is not None
     installer.uninstall(prefix)
 
@@ -451,30 +432,7 @@ def test_same_generation_commit_survives_exit_before_journal_cleanup(installer, 
     helper = (prefix / "bin/l2solver-active-helper").resolve()
     installer.revoke_active(prefix)
     assert installer.read_capability(helper) is None
-    script = r'''
-import importlib.util
-import os
-from pathlib import Path
-import sys
-sys.path.insert(0, sys.argv[1])
-from test_installer_recovery import use_test_capabilities
-spec = importlib.util.spec_from_file_location("publisher", sys.argv[2])
-installer = importlib.util.module_from_spec(spec)
-spec.loader.exec_module(installer)
-use_test_capabilities(installer)
-unlink = Path.unlink
-def interrupt_before_journal_cleanup(path, *args, **kwargs):
-    if path.name == ".l2solver-transaction":
-        os._exit(94)
-    return unlink(path, *args, **kwargs)
-Path.unlink = interrupt_before_journal_cleanup
-installer.install(Path(sys.argv[3]), Path(sys.argv[4]), True)
-'''
-    result = subprocess.run(
-        [sys.executable, "-c", script, str(Path(__file__).parent), str(PUBLISHER), str(payload), str(prefix)],
-        text=True, capture_output=True, check=False, timeout=20,
-    )
-    assert result.returncode == 94, result.stderr
+    crash(payload, prefix, "install", "before-journal-cleanup", active=True, test_caps=True)
     installer.recover(prefix)
     assert installer.read_capability(helper) == b"enabled"
     installer.uninstall(prefix)
@@ -482,6 +440,7 @@ installer.install(Path(sys.argv[3]), Path(sys.argv[4]), True)
 
 def test_payload_directory_swap_cannot_redirect_privileged_copy(installer, payload, tmp_path, monkeypatch):
     prefix = tmp_path / "prefix"
+    expected = (payload / "l2solver").read_text()
     substitute = tmp_path / "substitute"
     substitute.mkdir()
     for source in payload.iterdir():
@@ -502,7 +461,7 @@ def test_payload_directory_swap_cannot_redirect_privileged_copy(installer, paylo
     monkeypatch.setattr(Path, "is_symlink", swap_parent_after_check)
     installer.install(payload, prefix, False)
     assert swapped
-    assert (prefix / "bin/l2solver").read_text() == "l2solver"
+    assert (prefix / "bin/l2solver").read_text() == expected
     installer.uninstall(prefix)
 
 
@@ -516,11 +475,7 @@ def test_revoke_active_is_not_undone_by_pending_upgrade_rollback(installer, payl
     installer.install(payload, prefix, True)
     helper = (prefix / "bin/l2solver-active-helper").resolve()
     (payload / "l2solver").write_text("new client")
-    result = subprocess.run(
-        [sys.executable, "-c", CAPABILITY_CRASH_SCRIPT, str(Path(__file__).parent), str(PUBLISHER),
-         str(payload), str(prefix), "new-enabled"], text=True, capture_output=True, check=False, timeout=20,
-    )
-    assert result.returncode == 92, result.stderr
+    crash(payload, prefix, "install", "new-enabled", active=True, test_caps=True)
     inactive.write_text("damaged inactive executable")
     installer.revoke_active(prefix)
     inactive.write_bytes(original)
@@ -534,30 +489,7 @@ def test_new_helper_stays_private_until_pointer_switch(installer, payload, tmp_p
     prefix = tmp_path / "prefix"
     installer.install(payload, prefix, True)
     (payload / "l2solver").write_text("new client")
-    script = r'''
-import importlib.util
-import os
-from pathlib import Path
-import sys
-sys.path.insert(0, sys.argv[1])
-from test_installer_recovery import use_test_capabilities
-spec = importlib.util.spec_from_file_location("publisher", sys.argv[2])
-installer = importlib.util.module_from_spec(spec)
-spec.loader.exec_module(installer)
-use_test_capabilities(installer)
-symlink = Path.symlink_to
-def interrupt_before_switch(path, target, *args, **kwargs):
-    symlink(path, target, *args, **kwargs)
-    if path.name == ".current-new":
-        os._exit(95)
-Path.symlink_to = interrupt_before_switch
-installer.install(Path(sys.argv[3]), Path(sys.argv[4]), True)
-'''
-    result = subprocess.run(
-        [sys.executable, "-c", script, str(Path(__file__).parent), str(PUBLISHER), str(payload), str(prefix)],
-        text=True, capture_output=True, check=False, timeout=20,
-    )
-    assert result.returncode == 95, result.stderr
+    crash(payload, prefix, "install", "before-pointer-switch", active=True, test_caps=True)
     pending = json.loads((prefix / "share/.l2solver-transaction").read_text())
     selected = prefix / "share/l2solver" / pending["selected"]
     assert installer.read_capability(selected / "l2solver-active-helper") == b"enabled"

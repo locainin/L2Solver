@@ -1,13 +1,17 @@
 use l2_workbench::job::{
-    Job, JobSnapshot, RecoveryCandidateSample, RecoveryFunnelAdmission, RecoveryTransition,
+    Job, JobSnapshot, MemoryBudget, RecoveryArtifactSample, RecoveryCandidateSample,
+    RecoveryCohortReason, RecoveryCohortSample, RecoveryFunnelAdmission, RecoveryFunnelAttribution,
+    RecoveryFunnelEvent, RecoveryFunnelIdentity, RecoveryFunnelInput, RecoveryFunnelRegistration,
+    RecoveryPublicationSample, RecoveryPublicationSourceBasis, RecoveryTransition,
     RecoveryTransitionOutcome, RecoveryTransitionSample, RecoveryTransitionStage,
 };
+use serde_json::{Value, json};
 use std::error::Error;
 
-type TestResult = Result<(), Box<dyn Error>>;
+type TestResult<T = ()> = Result<T, Box<dyn Error>>;
 
-pub const fn sample(candidate_index: u64) -> RecoveryTransitionSample {
-    RecoveryTransitionSample::Candidate(RecoveryCandidateSample {
+const fn candidate_sample(candidate_index: u64) -> RecoveryCandidateSample {
+    RecoveryCandidateSample {
         candidate_index,
         input_node_id: 7,
         input_blob_sha256: [0x42; 32],
@@ -16,36 +20,67 @@ pub const fn sample(candidate_index: u64) -> RecoveryTransitionSample {
         source_range: None,
         input_count: 2,
         evidence_node_id: Some(11),
-    })
+    }
 }
 
-#[test]
-fn empty_funnel_does_not_enlarge_legacy_checkpoint_summaries() -> TestResult {
-    let job = Job::new("empty funnel");
-    let summary = serde_json::to_value(job.snapshot()?.recovery_transitions)?;
-    assert_eq!(summary, serde_json::json!({"records": []}));
+pub const fn sample(candidate_index: u64) -> RecoveryTransitionSample {
+    RecoveryTransitionSample::Candidate(candidate_sample(candidate_index))
+}
+
+const fn cohort_id(cohort_byte: u8) -> RecoveryFunnelIdentity {
+    RecoveryFunnelIdentity {
+        source_sha256: [1; 32],
+        cohort_sha256: [cohort_byte; 32],
+    }
+}
+
+const DEFAULT_INPUTS: [RecoveryFunnelInput; 1] = [RecoveryFunnelInput {
+    node_id: 20,
+    session_node_id: 30,
+}];
+
+fn transitions_wire(job: &Job) -> TestResult<Value> {
+    Ok(serde_json::to_value(job.snapshot()?.recovery_transitions)?)
+}
+
+fn find_stage<'a>(stages: &'a Value, name: &str) -> TestResult<&'a Value> {
+    stages
+        .as_array()
+        .and_then(|arr| arr.iter().find(|s| s.get("stage") == Some(&json!(name))))
+        .ok_or_else(|| format!("stage {name} is missing").into())
+}
+
+fn register_default(
+    job: &Job,
+    identity: RecoveryFunnelIdentity,
+    total_inputs: usize,
+    admission: RecoveryFunnelAdmission<'_>,
+) -> TestResult {
+    job.register_recovery_cohort(RecoveryFunnelRegistration {
+        identity,
+        inputs: &DEFAULT_INPUTS,
+        total_inputs,
+        admission,
+    })?;
     Ok(())
 }
 
 #[test]
-fn funnel_admission_is_bounded_across_all_active_work_scopes() -> TestResult {
-    use l2_workbench::job::{
-        RecoveryFunnelIdentity, RecoveryFunnelInput, RecoveryFunnelRegistration,
-    };
+fn empty_funnel_and_admission_bounds_and_scope_isolation() -> TestResult {
+    // 1. Empty funnel stays minimal
+    assert_eq!(
+        transitions_wire(&Job::new("empty funnel"))?,
+        json!({"records": []})
+    );
+
+    // 2. Funnel admission is bounded across all active work scopes
     let job = Job::new("aggregate funnel admission");
-    let inputs = [RecoveryFunnelInput {
-        node_id: 20,
-        session_node_id: 30,
-    }];
     let mut workers = Vec::new();
     for index in 0..80_u64 {
         let scope = job.work_scope(&format!("{index:064x}"))?;
         scope.register_recovery_cohort(RecoveryFunnelRegistration {
-            identity: RecoveryFunnelIdentity {
-                source_sha256: [1; 32],
-                cohort_sha256: [2; 32],
-            },
-            inputs: &inputs,
+            identity: cohort_id(2),
+            inputs: &DEFAULT_INPUTS,
             total_inputs: 1,
             admission: RecoveryFunnelAdmission::Unknown,
         })?;
@@ -53,219 +88,145 @@ fn funnel_admission_is_bounded_across_all_active_work_scopes() -> TestResult {
     }
     let mut active_cohorts = 0_usize;
     for worker in &workers {
-        let contribution = serde_json::to_value(worker.work_snapshot()?)?;
-        active_cohorts += contribution
+        let contrib = serde_json::to_value(worker.work_snapshot()?)?;
+        active_cohorts += contrib
             .pointer("/counts/recovery_transitions/cohorts")
-            .and_then(serde_json::Value::as_array)
+            .and_then(Value::as_array)
             .map_or(0, Vec::len);
     }
+    assert_eq!(active_cohorts, 64);
+    let wire = transitions_wire(&job)?;
     assert_eq!(
-        active_cohorts, 64,
-        "live work contributions must obey the job-wide cap before snapshot merging"
-    );
-    let wire = serde_json::to_value(job.snapshot()?.recovery_transitions)?;
-    assert_eq!(
-        wire.get("cohorts")
-            .and_then(serde_json::Value::as_array)
-            .map(Vec::len),
+        wire.get("cohorts").and_then(Value::as_array).map(Vec::len),
         Some(64)
     );
-    assert_eq!(
-        wire.get("funnel_omitted_events"),
-        Some(&serde_json::json!(16))
-    );
+    assert_eq!(wire.get("funnel_omitted_events"), Some(&json!(16)));
     assert_eq!(
         wire.pointer("/funnel_omission_reasons/cohort_limit"),
-        Some(&serde_json::json!(16))
+        Some(&json!(16))
     );
     drop(workers);
+
+    // 3. Same case-local session numbers in different work scopes remain distinct
+    let isolated = Job::new("independent cases");
+    let first = isolated.work_scope(&"1".repeat(64))?;
+    let second = isolated.work_scope(&"2".repeat(64))?;
+    for worker in [&first, &second] {
+        worker.register_recovery_cohort(RecoveryFunnelRegistration {
+            identity: cohort_id(2),
+            inputs: &DEFAULT_INPUTS,
+            total_inputs: 1,
+            admission: RecoveryFunnelAdmission::Unknown,
+        })?;
+    }
+    assert_eq!(
+        transitions_wire(&isolated)?
+            .get("cohorts")
+            .and_then(Value::as_array)
+            .map(Vec::len),
+        Some(2)
+    );
     Ok(())
 }
 
 #[test]
-fn funnel_memory_pressure_omits_diagnostics_without_stopping_work() -> TestResult {
-    use l2_workbench::job::{
-        MemoryBudget, RecoveryFunnelIdentity, RecoveryFunnelInput, RecoveryFunnelRegistration,
-    };
-    let budget = MemoryBudget::new(0);
-    let job = Job::with_memory_budget("funnel memory denial", &budget);
-    let inputs = [RecoveryFunnelInput {
-        node_id: 20,
-        session_node_id: 30,
-    }];
-    job.register_recovery_cohort(RecoveryFunnelRegistration {
-        identity: RecoveryFunnelIdentity {
-            source_sha256: [1; 32],
-            cohort_sha256: [2; 32],
-        },
-        inputs: &inputs,
+fn funnel_memory_pressure_lifetime_and_restore_omissions() -> TestResult {
+    // 1. Memory pressure omits diagnostics without stopping work
+    let zero = MemoryBudget::new(0);
+    let denied = Job::with_memory_budget("funnel memory denial", &zero);
+    register_default(&denied, cohort_id(2), 1, RecoveryFunnelAdmission::Unknown)?;
+    let wire = transitions_wire(&denied)?;
+    assert_eq!(wire.get("funnel_omitted_events"), Some(&json!(1)));
+    assert_eq!(
+        wire.pointer("/funnel_omission_reasons/memory_admission"),
+        Some(&json!(1))
+    );
+    assert!(wire.get("cohorts").is_none());
+    assert_eq!(zero.snapshot()?.used_bytes, 0);
+
+    // 2. Memory charge survives work scope retirement and releases with job
+    let big = MemoryBudget::new(64 * 1024 * 1024);
+    let live_job = Job::with_memory_budget("funnel memory lifetime", &big);
+    let worker = live_job.work_scope(&"1".repeat(64))?;
+    worker.register_recovery_cohort(RecoveryFunnelRegistration {
+        identity: cohort_id(2),
+        inputs: &DEFAULT_INPUTS,
         total_inputs: 1,
         admission: RecoveryFunnelAdmission::Unknown,
     })?;
-    let wire = serde_json::to_value(job.snapshot()?.recovery_transitions)?;
-    assert_eq!(
-        wire.get("funnel_omitted_events"),
-        Some(&serde_json::json!(1))
-    );
-    assert_eq!(
-        wire.pointer("/funnel_omission_reasons/memory_admission"),
-        Some(&serde_json::json!(1))
-    );
-    assert!(wire.get("cohorts").is_none());
-    assert_eq!(budget.snapshot()?.used_bytes, 0);
+    let charged = big.snapshot()?.used_bytes;
+    assert!(charged > 0);
+    drop(worker);
+    assert_eq!(big.snapshot()?.used_bytes, charged);
+    drop(live_job);
+    assert_eq!(big.snapshot()?.used_bytes, 0);
+
+    // 3. Restoring both scoped and root funnels under pressure drops only diagnostics
+    let scope_id = "1".repeat(64);
+    let first_scoped = Job::new("saved funnel");
+    let sw = first_scoped.work_scope(&scope_id)?;
+    sw.register_recovery_cohort(RecoveryFunnelRegistration {
+        identity: cohort_id(2),
+        inputs: &DEFAULT_INPUTS,
+        total_inputs: 1,
+        admission: RecoveryFunnelAdmission::Unknown,
+    })?;
+    let resumed_scoped = Job::with_memory_budget("resumed funnel", &zero);
+    resumed_scoped
+        .work_scope(&scope_id)?
+        .restore_work(sw.work_snapshot()?)?;
+
+    let first_root = Job::new("saved root funnel");
+    register_default(
+        &first_root,
+        cohort_id(2),
+        1,
+        RecoveryFunnelAdmission::Unknown,
+    )?;
+    let resumed_root = Job::with_memory_budget("resumed root funnel", &zero);
+    resumed_root.restore(first_root.snapshot()?)?;
+
+    for resumed in [&resumed_scoped, &resumed_root] {
+        let w = transitions_wire(resumed)?;
+        assert!(w.get("cohorts").is_none());
+        assert_eq!(w.get("funnel_omitted_events"), Some(&json!(1)));
+    }
     Ok(())
 }
 
 #[test]
 fn diagnostic_association_limit_leaves_search_completeness_unknown() -> TestResult {
-    use l2_workbench::job::{
-        RecoveryFunnelIdentity, RecoveryFunnelInput, RecoveryFunnelRegistration,
-    };
     let job = Job::new("diagnostic association limit");
-    let identity = RecoveryFunnelIdentity {
-        source_sha256: [1; 32],
-        cohort_sha256: [2; 32],
-    };
-    let inputs = [RecoveryFunnelInput {
-        node_id: 20,
-        session_node_id: 30,
-    }];
-    let RecoveryTransitionSample::Candidate(candidate) = sample(4) else {
-        return Err("test candidate sample is missing".into());
-    };
-    job.register_recovery_cohort(RecoveryFunnelRegistration {
-        identity,
-        inputs: &inputs,
-        total_inputs: 2,
-        admission: RecoveryFunnelAdmission::Admitted(&candidate),
-    })?;
+    let candidate = candidate_sample(4);
+    register_default(
+        &job,
+        cohort_id(2),
+        2,
+        RecoveryFunnelAdmission::Admitted(&candidate),
+    )?;
     job.record_recovery_funnel_cohort_candidate(
-        identity,
+        cohort_id(2),
         RecoveryTransitionStage::Schema,
         RecoveryTransitionOutcome::SearchCompleteWithinPlan,
         candidate,
     )?;
-    let summary = serde_json::to_value(job.snapshot()?.recovery_transitions)?;
-    let stages = summary
-        .pointer("/cohorts/0/stages")
-        .and_then(serde_json::Value::as_array)
-        .ok_or("schema stage is missing")?;
-    let schema = stages
-        .iter()
-        .find(|stage| stage.get("stage") == Some(&serde_json::json!("schema")))
-        .ok_or("schema stage is missing")?;
-    assert_eq!(
-        schema.get("omitted_candidates"),
-        Some(&serde_json::json!(0))
-    );
+    let summary = transitions_wire(&job)?;
+    let schema = find_stage(
+        summary
+            .pointer("/cohorts/0/stages")
+            .ok_or("stages missing")?,
+        "schema",
+    )?;
+    assert_eq!(schema.get("omitted_candidates"), Some(&json!(0)));
     assert_eq!(
         schema.get("search_complete_within_plan"),
-        Some(&serde_json::Value::Null)
+        Some(&Value::Null)
     );
     Ok(())
 }
 
 #[test]
-fn funnel_memory_charge_survives_work_scope_retirement_and_releases_with_job() -> TestResult {
-    use l2_workbench::job::{
-        MemoryBudget, RecoveryFunnelIdentity, RecoveryFunnelInput, RecoveryFunnelRegistration,
-    };
-    let budget = MemoryBudget::new(64 * 1024 * 1024);
-    let job = Job::with_memory_budget("funnel memory lifetime", &budget);
-    let worker = job.work_scope(&"1".repeat(64))?;
-    let inputs = [RecoveryFunnelInput {
-        node_id: 20,
-        session_node_id: 30,
-    }];
-    worker.register_recovery_cohort(RecoveryFunnelRegistration {
-        identity: RecoveryFunnelIdentity {
-            source_sha256: [1; 32],
-            cohort_sha256: [2; 32],
-        },
-        inputs: &inputs,
-        total_inputs: 1,
-        admission: RecoveryFunnelAdmission::Unknown,
-    })?;
-    let charged = budget.snapshot()?.used_bytes;
-    assert!(charged > 0);
-    drop(worker);
-    assert_eq!(budget.snapshot()?.used_bytes, charged);
-    drop(job);
-    assert_eq!(budget.snapshot()?.used_bytes, 0);
-    Ok(())
-}
-
-#[test]
-fn restoring_scoped_funnel_under_pressure_drops_only_diagnostics_and_reports_omission() -> TestResult
-{
-    use l2_workbench::job::{
-        MemoryBudget, RecoveryFunnelIdentity, RecoveryFunnelInput, RecoveryFunnelRegistration,
-    };
-    let identity = "1".repeat(64);
-    let first = Job::new("saved funnel");
-    let saved_worker = first.work_scope(&identity)?;
-    let inputs = [RecoveryFunnelInput {
-        node_id: 20,
-        session_node_id: 30,
-    }];
-    saved_worker.register_recovery_cohort(RecoveryFunnelRegistration {
-        identity: RecoveryFunnelIdentity {
-            source_sha256: [1; 32],
-            cohort_sha256: [2; 32],
-        },
-        inputs: &inputs,
-        total_inputs: 1,
-        admission: RecoveryFunnelAdmission::Unknown,
-    })?;
-    let saved = saved_worker.work_snapshot()?;
-    let budget = MemoryBudget::new(0);
-    let resumed = Job::with_memory_budget("resumed funnel", &budget);
-    let worker = resumed.work_scope(&identity)?;
-    worker.restore_work(saved)?;
-    let wire = serde_json::to_value(resumed.snapshot()?.recovery_transitions)?;
-    assert!(wire.get("cohorts").is_none());
-    assert_eq!(
-        wire.get("funnel_omitted_events"),
-        Some(&serde_json::json!(1))
-    );
-    Ok(())
-}
-
-#[test]
-fn restoring_root_funnel_under_pressure_drops_only_diagnostics_and_reports_omission() -> TestResult
-{
-    use l2_workbench::job::{
-        MemoryBudget, RecoveryFunnelIdentity, RecoveryFunnelInput, RecoveryFunnelRegistration,
-    };
-    let first = Job::new("saved root funnel");
-    let inputs = [RecoveryFunnelInput {
-        node_id: 20,
-        session_node_id: 30,
-    }];
-    first.register_recovery_cohort(RecoveryFunnelRegistration {
-        identity: RecoveryFunnelIdentity {
-            source_sha256: [1; 32],
-            cohort_sha256: [2; 32],
-        },
-        inputs: &inputs,
-        total_inputs: 1,
-        admission: RecoveryFunnelAdmission::Unknown,
-    })?;
-    let saved = first.snapshot()?;
-    let budget = MemoryBudget::new(0);
-    let resumed = Job::with_memory_budget("resumed root funnel", &budget);
-    resumed.restore(saved)?;
-    let wire = serde_json::to_value(resumed.snapshot()?.recovery_transitions)?;
-    assert!(wire.get("cohorts").is_none());
-    assert_eq!(
-        wire.get("funnel_omitted_events"),
-        Some(&serde_json::json!(1))
-    );
-    Ok(())
-}
-
-#[test]
-fn transition_summary_distinguishes_contradictions_from_unfinished_work() -> TestResult {
+fn transition_summary_checkpoint_round_trip_and_invalid_wire_rejections() -> TestResult {
     let job = Job::new("diagnostic transitions");
     for outcome in [
         RecoveryTransitionOutcome::Contradicted,
@@ -281,180 +242,152 @@ fn transition_summary_distinguishes_contradictions_from_unfinished_work() -> Tes
     let snapshot = job.snapshot()?;
     let records = snapshot.recovery_transitions.records();
     assert_eq!(records.len(), 2);
-    assert!(records.iter().any(|record| {
-        record.stage() == RecoveryTransitionStage::Assembly
-            && record.outcome() == RecoveryTransitionOutcome::Contradicted
-            && record.count() == 2
-            && record.sample() == Some(&sample(4))
+    assert!(records.iter().any(|r| {
+        r.stage() == RecoveryTransitionStage::Assembly
+            && r.outcome() == RecoveryTransitionOutcome::Contradicted
+            && r.count() == 2
+            && r.sample() == Some(&sample(4))
     }));
-    assert!(records.iter().any(|record| {
-        record.outcome() == RecoveryTransitionOutcome::WorkOmitted && record.count() == 1
-    }));
-    Ok(())
-}
+    assert!(
+        records
+            .iter()
+            .any(|r| { r.outcome() == RecoveryTransitionOutcome::WorkOmitted && r.count() == 1 })
+    );
 
-#[test]
-fn checkpoint_round_trip_preserves_bounded_transition_summaries() -> TestResult {
-    let original = Job::new("transition checkpoint");
-    original.record_recovery_transition(RecoveryTransition {
-        stage: RecoveryTransitionStage::Schema,
-        outcome: RecoveryTransitionOutcome::Hypothesis,
-        sample: Some(sample(8)),
-    })?;
-    let encoded = serde_json::to_vec(&original.snapshot()?)?;
-    let decoded: JobSnapshot = serde_json::from_slice(&encoded)?;
+    // Round trip through JSON and restore
+    let decoded: JobSnapshot = serde_json::from_slice(&serde_json::to_vec(&snapshot)?)?;
     let resumed = Job::new("resumed");
     resumed.restore(decoded)?;
     assert_eq!(
         resumed.snapshot()?.recovery_transitions,
-        original.snapshot()?.recovery_transitions
+        snapshot.recovery_transitions
     );
-    Ok(())
-}
 
-#[test]
-fn duplicate_transition_categories_are_rejected_when_loading_a_checkpoint() -> TestResult {
-    let job = Job::new("invalid transition checkpoint");
-    job.record_recovery_transition(RecoveryTransition {
-        stage: RecoveryTransitionStage::Schema,
-        outcome: RecoveryTransitionOutcome::Hypothesis,
-        sample: Some(sample(2)),
-    })?;
-    let mut wire = serde_json::to_value(job.snapshot()?)?;
-    let records = wire
+    // Reject duplicate transition categories and invalid digest
+    let base_wire = serde_json::to_value(&snapshot)?;
+    let mut dup_wire = base_wire.clone();
+    let recs = dup_wire
         .pointer_mut("/recovery_transitions/records")
-        .and_then(serde_json::Value::as_array_mut)
-        .ok_or("missing transition records")?;
-    records.push(records.first().ok_or("missing sample record")?.clone());
-    assert!(serde_json::from_value::<JobSnapshot>(wire).is_err());
-    Ok(())
-}
+        .and_then(Value::as_array_mut)
+        .ok_or("missing records")?;
+    recs.push(recs.first().ok_or("missing first record")?.clone());
+    assert!(serde_json::from_value::<JobSnapshot>(dup_wire).is_err());
 
-#[test]
-fn checkpoint_rejects_invalid_transition_digest() -> TestResult {
-    let job = Job::new("invalid transition digest");
-    job.record_recovery_transition(RecoveryTransition {
-        stage: RecoveryTransitionStage::Schema,
-        outcome: RecoveryTransitionOutcome::Hypothesis,
-        sample: Some(sample(4)),
-    })?;
-    let mut wire = serde_json::to_value(job.snapshot()?)?;
-    *wire
+    let mut bad_digest = base_wire;
+    *bad_digest
         .pointer_mut("/recovery_transitions/records/0/sample/detail/input_blob_sha256")
-        .ok_or("missing input digest")? = serde_json::json!("A".repeat(64));
-    assert!(serde_json::from_value::<JobSnapshot>(wire).is_err());
+        .ok_or("missing input digest")? = json!("A".repeat(64));
+    assert!(serde_json::from_value::<JobSnapshot>(bad_digest).is_err());
     Ok(())
 }
 
-#[test]
-fn cohort_and_publication_samples_keep_typed_source_and_artifact_identities() -> TestResult {
-    use l2_workbench::job::{
-        RecoveryArtifactSample, RecoveryCohortReason, RecoveryCohortSample,
-        RecoveryPublicationSample,
-    };
-    let job = Job::new("source and artifact diagnostics");
-    let cohort = RecoveryTransitionSample::Cohort(RecoveryCohortSample {
-        source_sha256: Some([0x31; 32]),
-        input_node_id: Some(17),
-        input_blob_sha256: Some([0x42; 32]),
-        input_count: 3,
+const fn cohort_sample(
+    source_sha256: Option<[u8; 32]>,
+    node_id: u64,
+    input_blob_sha256: Option<[u8; 32]>,
+    reason: RecoveryCohortReason,
+) -> RecoveryTransitionSample {
+    RecoveryTransitionSample::Cohort(RecoveryCohortSample {
+        source_sha256,
+        input_node_id: Some(node_id),
+        input_blob_sha256,
+        input_count: 1,
         candidate_index: None,
         input_batch_sha256: None,
         task_sha256: None,
-        reason: RecoveryCohortReason::MissingContext,
-    });
-    let publication = RecoveryTransitionSample::Publication(RecoveryPublicationSample {
+        reason,
+    })
+}
+
+fn record_transition(
+    job: &Job,
+    stage: RecoveryTransitionStage,
+    outcome: RecoveryTransitionOutcome,
+    sample: RecoveryTransitionSample,
+) -> TestResult {
+    job.record_recovery_transition(RecoveryTransition {
+        stage,
+        outcome,
+        sample: Some(sample),
+    })?;
+    Ok(())
+}
+
+#[test]
+fn cohort_and_publication_samples_keep_identities_and_order_independence() -> TestResult {
+    let pub_sample = RecoveryTransitionSample::Publication(RecoveryPublicationSample {
         source_set_sha256: Some([0x31; 32]),
-        source_basis: l2_workbench::job::RecoveryPublicationSourceBasis::StagedManifest,
+        source_basis: RecoveryPublicationSourceBasis::StagedManifest,
         artifact: Some(RecoveryArtifactSample {
             sha256: [0x52; 32],
             byte_length: 7,
         }),
         artifact_count: Some(1),
     });
-    for (stage, outcome, sample) in [
-        (
-            RecoveryTransitionStage::Framing,
-            RecoveryTransitionOutcome::CohortOmitted,
-            cohort,
-        ),
-        (
-            RecoveryTransitionStage::Publication,
-            RecoveryTransitionOutcome::Published,
-            publication,
-        ),
-    ] {
-        job.record_recovery_transition(RecoveryTransition {
-            stage,
-            outcome,
-            sample: Some(sample),
-        })?;
-    }
+    let job = Job::new("source and artifact diagnostics");
+    let qualified_init = cohort_sample(
+        Some([0x31; 32]),
+        17,
+        Some([0x42; 32]),
+        RecoveryCohortReason::MissingContext,
+    );
+    record_transition(
+        &job,
+        RecoveryTransitionStage::Framing,
+        RecoveryTransitionOutcome::CohortOmitted,
+        qualified_init,
+    )?;
+    record_transition(
+        &job,
+        RecoveryTransitionStage::Publication,
+        RecoveryTransitionOutcome::Published,
+        pub_sample,
+    )?;
     let snapshot = job.snapshot()?;
     let wire = serde_json::to_value(&snapshot)?;
     let records = wire
         .pointer("/recovery_transitions/records")
-        .and_then(serde_json::Value::as_array)
+        .and_then(Value::as_array)
         .ok_or("transition records are missing")?;
-    assert!(records.iter().any(|record| {
-        record
-            .pointer("/sample/kind")
-            .and_then(serde_json::Value::as_str)
-            == Some("cohort")
-    }));
-    assert!(records.iter().any(|record| {
-        record
-            .pointer("/sample/kind")
-            .and_then(serde_json::Value::as_str)
-            == Some("publication")
-    }));
-    let restored: JobSnapshot = serde_json::from_value(wire)?;
-    assert_eq!(restored.recovery_transitions, snapshot.recovery_transitions);
-    Ok(())
-}
+    for kind in ["cohort", "publication"] {
+        assert!(
+            records
+                .iter()
+                .any(|r| r.pointer("/sample/kind").and_then(Value::as_str) == Some(kind))
+        );
+    }
+    assert_eq!(
+        serde_json::from_value::<JobSnapshot>(wire)?.recovery_transitions,
+        snapshot.recovery_transitions
+    );
 
-#[test]
-fn source_qualified_cohort_example_wins_independently_of_event_order() -> TestResult {
-    use l2_workbench::job::{RecoveryCohortReason, RecoveryCohortSample};
-    let unqualified = RecoveryTransitionSample::Cohort(RecoveryCohortSample {
-        source_sha256: None,
-        input_node_id: Some(1),
-        input_blob_sha256: None,
-        input_count: 1,
-        candidate_index: None,
-        input_batch_sha256: None,
-        task_sha256: None,
-        reason: RecoveryCohortReason::MissingSource,
-    });
-    let qualified = RecoveryTransitionSample::Cohort(RecoveryCohortSample {
-        source_sha256: Some([7; 32]),
-        input_node_id: Some(2),
-        input_blob_sha256: Some([8; 32]),
-        input_count: 1,
-        candidate_index: None,
-        input_batch_sha256: None,
-        task_sha256: None,
-        reason: RecoveryCohortReason::MissingContext,
-    });
-    let first = Job::new("forward cohort updates");
-    let second = Job::new("reverse cohort updates");
-    for (job, samples) in [
+    let unqualified = cohort_sample(None, 1, None, RecoveryCohortReason::MissingSource);
+    let qualified = cohort_sample(
+        Some([7; 32]),
+        2,
+        Some([8; 32]),
+        RecoveryCohortReason::MissingContext,
+    );
+    let (first, second) = (Job::new("forward"), Job::new("reverse"));
+    for (j, pair) in [
         (&first, [unqualified, qualified]),
         (&second, [qualified, unqualified]),
     ] {
-        for sample in samples {
-            job.record_recovery_transition(RecoveryTransition {
-                stage: RecoveryTransitionStage::Framing,
-                outcome: RecoveryTransitionOutcome::CohortOmitted,
-                sample: Some(sample),
-            })?;
+        for s in pair {
+            record_transition(
+                j,
+                RecoveryTransitionStage::Framing,
+                RecoveryTransitionOutcome::CohortOmitted,
+                s,
+            )?;
         }
     }
-    let first = first.snapshot()?.recovery_transitions;
-    let second = second.snapshot()?.recovery_transitions;
-    assert_eq!(first, second);
+    let f = first.snapshot()?.recovery_transitions;
+    assert_eq!(f, second.snapshot()?.recovery_transitions);
     assert_eq!(
-        first.records().first().and_then(|record| record.sample()),
+        f.records()
+            .first()
+            .and_then(l2_workbench::job::RecoveryTransitionRecord::sample),
         Some(&qualified)
     );
     Ok(())
@@ -462,151 +395,90 @@ fn source_qualified_cohort_example_wins_independently_of_event_order() -> TestRe
 
 #[test]
 fn cohort_funnel_follows_parent_candidates_and_separates_limits_from_rejections() -> TestResult {
-    use l2_workbench::job::{
-        RecoveryFunnelEvent, RecoveryFunnelIdentity, RecoveryFunnelInput,
-        RecoveryFunnelRegistration,
-    };
     let job = Job::new("cohort funnel");
-    let identity = RecoveryFunnelIdentity {
-        source_sha256: [1; 32],
-        cohort_sha256: [2; 32],
+    let first = candidate_sample(4);
+    register_default(
+        &job,
+        cohort_id(2),
+        1,
+        RecoveryFunnelAdmission::Admitted(&first),
+    )?;
+    let child = |idx: u8| RecoveryCandidateSample {
+        candidate_index: u64::from(idx),
+        task_sha256: [idx; 32],
+        ..first
     };
-    let inputs = [RecoveryFunnelInput {
-        node_id: 20,
-        session_node_id: 30,
-    }];
-    let RecoveryTransitionSample::Candidate(first) = sample(4) else {
-        return Err("test candidate sample is missing".into());
-    };
-    job.register_recovery_cohort(RecoveryFunnelRegistration {
-        identity,
-        inputs: &inputs,
-        total_inputs: 1,
-        admission: RecoveryFunnelAdmission::Admitted(&first),
-    })?;
-    for (stage, outcome, candidate, origins, parents) in [
+    for (stage, outcome, cand, input_nodes, parent_candidates) in [
         (
             RecoveryTransitionStage::Schema,
             RecoveryTransitionOutcome::Hypothesis,
             first,
-            vec![20],
-            vec![],
+            &[20_u64][..],
+            &[][..],
         ),
         (
             RecoveryTransitionStage::Assembly,
             RecoveryTransitionOutcome::Contradicted,
-            RecoveryCandidateSample {
-                candidate_index: 5,
-                task_sha256: [5; 32],
-                ..first
-            },
-            vec![99],
-            vec![4],
+            child(5),
+            &[99],
+            &[4],
         ),
         (
             RecoveryTransitionStage::Assembly,
             RecoveryTransitionOutcome::WorkOmitted,
-            RecoveryCandidateSample {
-                candidate_index: 6,
-                task_sha256: [6; 32],
-                ..first
-            },
-            vec![99],
-            vec![4],
+            child(6),
+            &[99],
+            &[4],
         ),
         (
             RecoveryTransitionStage::Assembly,
             RecoveryTransitionOutcome::Unsupported,
-            RecoveryCandidateSample {
-                candidate_index: 7,
-                task_sha256: [7; 32],
-                ..first
-            },
-            vec![99],
-            vec![4],
+            child(7),
+            &[99],
+            &[4],
         ),
     ] {
         job.record_recovery_funnel_candidate(RecoveryFunnelEvent {
             stage,
             outcome,
-            candidate: &candidate,
-            input_nodes: &origins,
-            parent_candidates: &parents,
+            candidate: &cand,
+            input_nodes,
+            parent_candidates,
             attribution_complete: true,
-            attribution: l2_workbench::job::RecoveryFunnelAttribution::CandidateAndParents,
+            attribution: RecoveryFunnelAttribution::CandidateAndParents,
             validated_artifact_sha256: None,
         })?;
     }
-    let wire = serde_json::to_value(job.snapshot()?.recovery_transitions)?;
-    assert_funnel_rejections_and_omissions(&wire)
-}
-
-fn assert_funnel_rejections_and_omissions(wire: &serde_json::Value) -> TestResult {
+    let wire = transitions_wire(&job)?;
     let cohort = wire.pointer("/cohorts/0").ok_or("cohort missing")?;
-    assert_eq!(cohort.get("sessions"), Some(&serde_json::json!([30])));
-    assert_eq!(
-        cohort.get("last_viable_stage"),
-        Some(&serde_json::json!("schema"))
-    );
-    let assembly = cohort
-        .get("stages")
-        .and_then(serde_json::Value::as_array)
-        .and_then(|stages| {
-            stages
-                .iter()
-                .find(|stage| stage.get("stage") == Some(&serde_json::json!("assembly")))
-        })
-        .ok_or("assembly stage missing")?;
-    assert_eq!(
-        assembly.get("rejected_candidates"),
-        Some(&serde_json::json!(1))
-    );
-    assert_eq!(
-        assembly.get("omitted_candidates"),
-        Some(&serde_json::json!(1))
-    );
-    assert_eq!(
-        assembly.get("unsupported_candidates"),
-        Some(&serde_json::json!(1))
-    );
+    assert_eq!(cohort.get("sessions"), Some(&json!([30])));
+    assert_eq!(cohort.get("last_viable_stage"), Some(&json!("schema")));
+    let assembly = find_stage(cohort.get("stages").ok_or("stages missing")?, "assembly")?;
+    assert_eq!(assembly.get("rejected_candidates"), Some(&json!(1)));
+    assert_eq!(assembly.get("omitted_candidates"), Some(&json!(1)));
+    assert_eq!(assembly.get("unsupported_candidates"), Some(&json!(1)));
     assert_eq!(
         assembly.get("search_complete_within_plan"),
-        Some(&serde_json::json!(false))
+        Some(&json!(false))
     );
-    let totals = wire
-        .get("funnel_stages")
-        .and_then(serde_json::Value::as_array)
-        .ok_or("cohort totals missing")?;
-    let totals = totals
-        .iter()
-        .find(|stage| stage.get("stage") == Some(&serde_json::json!("assembly")))
-        .ok_or("assembly totals missing")?;
-    assert_eq!(
-        totals.get("cohorts_with_rejections"),
-        Some(&serde_json::json!(1))
-    );
-    assert_eq!(
-        totals.get("cohorts_with_omissions"),
-        Some(&serde_json::json!(1))
-    );
+    let totals = find_stage(
+        wire.get("funnel_stages").ok_or("totals missing")?,
+        "assembly",
+    )?;
+    assert_eq!(totals.get("cohorts_with_rejections"), Some(&json!(1)));
+    assert_eq!(totals.get("cohorts_with_omissions"), Some(&json!(1)));
     Ok(())
 }
 
 #[test]
 fn cohort_funnel_checkpoint_restores_and_rejects_unbounded_session_lists() -> TestResult {
-    use l2_workbench::job::{
-        RecoveryFunnelIdentity, RecoveryFunnelInput, RecoveryFunnelRegistration,
-    };
     let job = Job::new("funnel checkpoint");
     let inputs = [RecoveryFunnelInput {
         node_id: 7,
         session_node_id: 9,
     }];
     job.register_recovery_cohort(RecoveryFunnelRegistration {
-        identity: RecoveryFunnelIdentity {
-            source_sha256: [1; 32],
-            cohort_sha256: [2; 32],
-        },
+        identity: cohort_id(2),
         inputs: &inputs,
         total_inputs: 1,
         admission: RecoveryFunnelAdmission::Unknown,
@@ -617,287 +489,134 @@ fn cohort_funnel_checkpoint_restores_and_rejects_unbounded_session_lists() -> Te
     assert_eq!(restored.recovery_transitions, snapshot.recovery_transitions);
     let sessions = wire
         .pointer_mut("/recovery_transitions/cohorts/0/sessions")
-        .and_then(serde_json::Value::as_array_mut)
+        .and_then(Value::as_array_mut)
         .ok_or("sessions missing")?;
-    sessions.extend((10..140).map(serde_json::Value::from));
-    assert!(
-        serde_json::from_value::<JobSnapshot>(wire).is_err(),
-        "checkpoint inputs must stay bounded"
-    );
+    sessions.extend((10..140).map(Value::from));
+    assert!(serde_json::from_value::<JobSnapshot>(wire).is_err());
     Ok(())
 }
 
 #[test]
-fn shared_discovery_candidate_does_not_copy_one_cohorts_result_to_another() -> TestResult {
-    use l2_workbench::job::{
-        RecoveryFunnelIdentity, RecoveryFunnelInput, RecoveryFunnelRegistration,
+fn cohort_isolation_for_shared_discovery_and_input_contradictions() -> TestResult {
+    let cand = candidate_sample(4);
+    let setup_two = |label| -> TestResult<Job> {
+        let job = Job::new(label);
+        for index in 0..2_u64 {
+            let inputs = [RecoveryFunnelInput {
+                node_id: 20 + index,
+                session_node_id: 30 + index,
+            }];
+            job.register_recovery_cohort(RecoveryFunnelRegistration {
+                identity: cohort_id(u8::try_from(index + 2)?),
+                inputs: &inputs,
+                total_inputs: 1,
+                admission: RecoveryFunnelAdmission::Admitted(&cand),
+            })?;
+        }
+        Ok(job)
     };
-    let job = Job::new("shared discovery candidate");
-    let RecoveryTransitionSample::Candidate(candidate) = sample(4) else {
-        return Err("test candidate sample is missing".into());
-    };
-    let identities = [
-        RecoveryFunnelIdentity {
-            source_sha256: [1; 32],
-            cohort_sha256: [2; 32],
-        },
-        RecoveryFunnelIdentity {
-            source_sha256: [1; 32],
-            cohort_sha256: [3; 32],
-        },
-    ];
-    for (index, identity) in identities.into_iter().enumerate() {
-        let inputs = [RecoveryFunnelInput {
-            node_id: 20 + u64::try_from(index)?,
-            session_node_id: 30 + u64::try_from(index)?,
-        }];
-        job.register_recovery_cohort(RecoveryFunnelRegistration {
-            identity,
-            inputs: &inputs,
-            total_inputs: 1,
-            admission: RecoveryFunnelAdmission::Admitted(&candidate),
-        })?;
-    }
-    job.record_recovery_funnel_cohort_candidate(
-        identities
-            .first()
-            .copied()
-            .ok_or("first cohort is missing")?,
+
+    // 1. Shared discovery candidate does not leak across cohorts
+    let disc = setup_two("shared discovery candidate")?;
+    disc.record_recovery_funnel_cohort_candidate(
+        cohort_id(2),
         RecoveryTransitionStage::Schema,
         RecoveryTransitionOutcome::Hypothesis,
-        candidate,
+        cand,
     )?;
-    let wire = serde_json::to_value(job.snapshot()?.recovery_transitions)?;
-    let cohorts = wire
+    for (idx, cohort) in transitions_wire(&disc)?
         .get("cohorts")
-        .and_then(serde_json::Value::as_array)
-        .ok_or("cohorts missing")?;
-    for (index, cohort) in cohorts.iter().enumerate() {
-        let stages = cohort
-            .get("stages")
-            .and_then(serde_json::Value::as_array)
-            .ok_or("stages missing")?;
-        let schema = stages
-            .iter()
-            .find(|stage| stage.get("stage") == Some(&serde_json::json!("schema")))
-            .ok_or("schema stage missing")?;
+        .and_then(Value::as_array)
+        .ok_or("cohorts")?
+        .iter()
+        .enumerate()
+    {
+        let schema = find_stage(cohort.get("stages").ok_or("stages")?, "schema")?;
         assert_eq!(
             schema.get("candidates_with_survivors"),
-            Some(&serde_json::json!(i32::from(index == 0)))
+            Some(&json!(i32::from(idx == 0)))
         );
     }
-    Ok(())
-}
 
-#[test]
-fn publication_is_attributed_only_when_the_exact_validated_artifact_is_listed() -> TestResult {
-    use l2_workbench::job::{
-        RecoveryArtifactSample, RecoveryFunnelEvent, RecoveryFunnelIdentity, RecoveryFunnelInput,
-        RecoveryFunnelRegistration, RecoveryPublicationSample, RecoveryPublicationSourceBasis,
-    };
-    let job = Job::new("published artifact funnel");
-    let RecoveryTransitionSample::Candidate(candidate) = sample(4) else {
-        return Err("test candidate sample is missing".into());
-    };
-    let inputs = [RecoveryFunnelInput {
-        node_id: 20,
-        session_node_id: 30,
-    }];
-    job.register_recovery_cohort(RecoveryFunnelRegistration {
-        identity: RecoveryFunnelIdentity {
-            source_sha256: [1; 32],
-            cohort_sha256: [2; 32],
-        },
-        inputs: &inputs,
-        total_inputs: 1,
-        admission: RecoveryFunnelAdmission::Admitted(&candidate),
-    })?;
-    job.record_recovery_funnel_candidate(RecoveryFunnelEvent {
-        stage: RecoveryTransitionStage::Validation,
-        outcome: RecoveryTransitionOutcome::Validated,
-        candidate: &candidate,
-        input_nodes: &[20],
-        parent_candidates: &[],
-        attribution_complete: true,
-        attribution: l2_workbench::job::RecoveryFunnelAttribution::CandidateAndParents,
-        validated_artifact_sha256: Some(candidate.input_blob_sha256),
-    })?;
-    let publication = RecoveryPublicationSample {
-        source_set_sha256: None,
-        source_basis: RecoveryPublicationSourceBasis::Unavailable,
-        artifact: Some(RecoveryArtifactSample {
-            sha256: candidate.input_blob_sha256,
-            byte_length: 5,
-        }),
-        artifact_count: Some(2),
-    };
-    job.record_recovery_transition(RecoveryTransition {
-        stage: RecoveryTransitionStage::Publication,
-        outcome: RecoveryTransitionOutcome::Published,
-        sample: Some(RecoveryTransitionSample::Publication(publication)),
-    })?;
-    let wire = serde_json::to_value(job.snapshot()?.recovery_transitions)?;
-    assert_eq!(
-        wire.pointer("/cohorts/0/last_viable_stage"),
-        Some(&serde_json::json!("publication"))
-    );
-    Ok(())
-}
-
-#[test]
-fn publication_does_not_treat_a_partially_validated_input_as_the_validated_artifact() -> TestResult
-{
-    use l2_workbench::job::{
-        RecoveryArtifactSample, RecoveryFunnelAttribution, RecoveryFunnelEvent,
-        RecoveryFunnelIdentity, RecoveryFunnelInput, RecoveryFunnelRegistration,
-        RecoveryPublicationSample, RecoveryPublicationSourceBasis,
-    };
-    let job = Job::new("partial validation publication");
-    let RecoveryTransitionSample::Candidate(candidate) = sample(4) else {
-        return Err("test candidate sample is missing".into());
-    };
-    let inputs = [RecoveryFunnelInput {
-        node_id: 20,
-        session_node_id: 30,
-    }];
-    job.register_recovery_cohort(RecoveryFunnelRegistration {
-        identity: RecoveryFunnelIdentity {
-            source_sha256: [1; 32],
-            cohort_sha256: [2; 32],
-        },
-        inputs: &inputs,
-        total_inputs: 1,
-        admission: RecoveryFunnelAdmission::Admitted(&candidate),
-    })?;
-    job.record_recovery_funnel_candidate(RecoveryFunnelEvent {
-        stage: RecoveryTransitionStage::Validation,
-        outcome: RecoveryTransitionOutcome::Validated,
-        candidate: &candidate,
-        input_nodes: &[20],
-        parent_candidates: &[],
-        attribution_complete: true,
-        attribution: RecoveryFunnelAttribution::CandidateAndParents,
-        validated_artifact_sha256: None,
-    })?;
-    let publication = RecoveryPublicationSample {
-        source_set_sha256: None,
-        source_basis: RecoveryPublicationSourceBasis::Unavailable,
-        artifact: Some(RecoveryArtifactSample {
-            sha256: candidate.input_blob_sha256,
-            byte_length: 5,
-        }),
-        artifact_count: Some(1),
-    };
-    job.record_recovery_transition(RecoveryTransition {
-        stage: RecoveryTransitionStage::Publication,
-        outcome: RecoveryTransitionOutcome::Published,
-        sample: Some(RecoveryTransitionSample::Publication(publication)),
-    })?;
-    let wire = serde_json::to_value(job.snapshot()?.recovery_transitions)?;
-    assert_eq!(
-        wire.pointer("/cohorts/0/last_viable_stage"),
-        Some(&serde_json::json!("validation"))
-    );
-    assert_eq!(
-        wire.pointer("/publication_attribution/validation_identities_unavailable"),
-        Some(&serde_json::json!(true)),
-        "a validation of only a subrange cannot supply exact publication identity"
-    );
-    Ok(())
-}
-
-#[test]
-fn same_case_local_session_numbers_in_different_work_scopes_remain_distinct() -> TestResult {
-    use l2_workbench::job::{
-        RecoveryFunnelIdentity, RecoveryFunnelInput, RecoveryFunnelRegistration,
-    };
-    let job = Job::new("independent cases");
-    let first = job.work_scope(&"1".repeat(64))?;
-    let second = job.work_scope(&"2".repeat(64))?;
-    let identity = RecoveryFunnelIdentity {
-        source_sha256: [1; 32],
-        cohort_sha256: [2; 32],
-    };
-    let inputs = [RecoveryFunnelInput {
-        node_id: 20,
-        session_node_id: 30,
-    }];
-    for worker in [&first, &second] {
-        worker.register_recovery_cohort(RecoveryFunnelRegistration {
-            identity,
-            inputs: &inputs,
-            total_inputs: 1,
-            admission: RecoveryFunnelAdmission::Unknown,
-        })?;
-    }
-    let wire = serde_json::to_value(job.snapshot()?.recovery_transitions)?;
-    assert_eq!(
-        wire.get("cohorts")
-            .and_then(serde_json::Value::as_array)
-            .map(Vec::len),
-        Some(2)
-    );
-    Ok(())
-}
-
-#[test]
-fn input_contradiction_is_attributed_only_to_its_own_cohort() -> TestResult {
-    use l2_workbench::job::{
-        RecoveryFunnelAttribution, RecoveryFunnelEvent, RecoveryFunnelIdentity,
-        RecoveryFunnelInput, RecoveryFunnelRegistration,
-    };
-    let job = Job::new("rejected input provenance");
-    let RecoveryTransitionSample::Candidate(candidate) = sample(4) else {
-        return Err("test candidate sample is missing".into());
-    };
-    for index in 0..2_u64 {
-        let identity = RecoveryFunnelIdentity {
-            source_sha256: [1; 32],
-            cohort_sha256: [u8::try_from(index + 2)?; 32],
-        };
-        let inputs = [RecoveryFunnelInput {
-            node_id: 20 + index,
-            session_node_id: 30 + index,
-        }];
-        job.register_recovery_cohort(RecoveryFunnelRegistration {
-            identity,
-            inputs: &inputs,
-            total_inputs: 1,
-            admission: RecoveryFunnelAdmission::Admitted(&candidate),
-        })?;
-    }
-    job.record_recovery_funnel_candidate(RecoveryFunnelEvent {
+    // 2. Input contradiction is attributed only to its own cohort
+    let contra = setup_two("rejected input provenance")?;
+    contra.record_recovery_funnel_candidate(RecoveryFunnelEvent {
         stage: RecoveryTransitionStage::Assembly,
         outcome: RecoveryTransitionOutcome::InputContradicted,
-        candidate: &candidate,
+        candidate: &cand,
         input_nodes: &[20],
         parent_candidates: &[],
         attribution_complete: true,
         attribution: RecoveryFunnelAttribution::ExactInputs,
         validated_artifact_sha256: None,
     })?;
-    let wire = serde_json::to_value(job.snapshot()?.recovery_transitions)?;
-    let cohorts = wire
+    for (idx, cohort) in transitions_wire(&contra)?
         .get("cohorts")
-        .and_then(serde_json::Value::as_array)
-        .ok_or("cohorts missing")?;
-    for (index, cohort) in cohorts.iter().enumerate() {
-        let stages = cohort
-            .get("stages")
-            .and_then(serde_json::Value::as_array)
-            .ok_or("stages missing")?;
-        let assembly = stages
-            .iter()
-            .find(|stage| stage.get("stage") == Some(&serde_json::json!("assembly")))
-            .ok_or("assembly missing")?;
-        assert_eq!(
-            assembly.get("rejected_candidates"),
-            Some(&serde_json::json!(0))
-        );
+        .and_then(Value::as_array)
+        .ok_or("cohorts")?
+        .iter()
+        .enumerate()
+    {
+        let assembly = find_stage(cohort.get("stages").ok_or("stages")?, "assembly")?;
+        assert_eq!(assembly.get("rejected_candidates"), Some(&json!(0)));
         assert_eq!(
             assembly.get("input_contradictions"),
-            Some(&serde_json::json!(i32::from(index == 0)))
+            Some(&json!(i32::from(idx == 0)))
         );
+    }
+    Ok(())
+}
+
+#[test]
+fn publication_attribution_requires_exact_validated_artifact_identity() -> TestResult {
+    let cand = candidate_sample(4);
+    for (validated_sha, artifact_count, expected_stage, expect_unavailable) in [
+        (Some(cand.input_blob_sha256), 2_u64, "publication", false),
+        (None, 1, "validation", true),
+    ] {
+        let job = Job::new("publication attribution");
+        register_default(
+            &job,
+            cohort_id(2),
+            1,
+            RecoveryFunnelAdmission::Admitted(&cand),
+        )?;
+        job.record_recovery_funnel_candidate(RecoveryFunnelEvent {
+            stage: RecoveryTransitionStage::Validation,
+            outcome: RecoveryTransitionOutcome::Validated,
+            candidate: &cand,
+            input_nodes: &[20],
+            parent_candidates: &[],
+            attribution_complete: true,
+            attribution: RecoveryFunnelAttribution::CandidateAndParents,
+            validated_artifact_sha256: validated_sha,
+        })?;
+        job.record_recovery_transition(RecoveryTransition {
+            stage: RecoveryTransitionStage::Publication,
+            outcome: RecoveryTransitionOutcome::Published,
+            sample: Some(RecoveryTransitionSample::Publication(
+                RecoveryPublicationSample {
+                    source_set_sha256: None,
+                    source_basis: RecoveryPublicationSourceBasis::Unavailable,
+                    artifact: Some(RecoveryArtifactSample {
+                        sha256: cand.input_blob_sha256,
+                        byte_length: 5,
+                    }),
+                    artifact_count: Some(artifact_count),
+                },
+            )),
+        })?;
+        let wire = transitions_wire(&job)?;
+        assert_eq!(
+            wire.pointer("/cohorts/0/last_viable_stage"),
+            Some(&json!(expected_stage))
+        );
+        if expect_unavailable {
+            assert_eq!(
+                wire.pointer("/publication_attribution/validation_identities_unavailable"),
+                Some(&json!(true))
+            );
+        }
     }
     Ok(())
 }

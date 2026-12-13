@@ -146,29 +146,38 @@ fn decode_packet(
             length: packet.captured_length,
         })?;
     let (data_end, body_end) = packet_bounds(packet.block_type, bytes, captured_length)?;
-    let option_scope = if packet.block_type == PACKET_BLOCK {
-        OptionScope::PacketBlock
+    let (direction, fcs, drops_count) = if data_end == body_end {
+        (
+            Direction::Unknown,
+            interface.fcs_status().map_err(Error::from)?,
+            None,
+        )
     } else {
-        OptionScope::EnhancedPacket
-    };
-    let options = parse_options(
-        packet.block_type,
-        bytes
-            .get(data_end..body_end)
-            .ok_or(Error::InvalidHeaderLayout)?,
-        option_scope,
-        order,
-    )?;
-    let (direction, fcs) = packet_flags(&options, interface, order)?;
-    // Option 4 has this meaning only on enhanced packets, not obsolete blocks
-    let drops_count = if packet.block_type == ENHANCED_PACKET_BLOCK {
-        options
-            .iter()
-            .find(|option| option.code == 4)
-            .map(|option| read_u64(&option.value, 0, order))
-            .transpose()?
-    } else {
-        None
+        let option_scope = if packet.block_type == PACKET_BLOCK {
+            OptionScope::PacketBlock
+        } else {
+            OptionScope::EnhancedPacket
+        };
+        let options = parse_options(
+            packet.block_type,
+            bytes
+                .get(data_end..body_end)
+                .ok_or(Error::InvalidHeaderLayout)?,
+            option_scope,
+            order,
+        )?;
+        let (direction, fcs) = packet_flags(&options, interface, order)?;
+        // Option 4 has this meaning only on enhanced packets, not obsolete blocks
+        let drops_count = if packet.block_type == ENHANCED_PACKET_BLOCK {
+            options
+                .iter()
+                .find(|option| option.code == 4)
+                .map(|option| read_u64(&option.value, 0, order))
+                .transpose()?
+        } else {
+            None
+        };
+        (direction, fcs, drops_count)
     };
     let packet_bytes = bytes
         .get(PACKET_DATA_START..PACKET_DATA_START + captured_length)

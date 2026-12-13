@@ -241,7 +241,7 @@ fn message_context(
         .into_iter()
         .flatten()
         .filter(|parent| parent.contains)
-        .filter_map(|parent| lineage.nodes.get(&parent.node).copied())
+        .filter_map(|parent| lineage.case.node(parent.node))
         .filter(|candidate| candidate.kind == "tcp_episode")
         .collect::<Vec<_>>();
     let [session_node] = sessions.as_slice() else {
@@ -294,7 +294,7 @@ fn message_context(
 }
 
 struct ContextLineage<'a> {
-    nodes: HashMap<u64, &'a Node>,
+    case: &'a Case,
     parents: HashMap<u64, Vec<ParentLink>>,
 }
 
@@ -305,7 +305,6 @@ struct ParentLink {
 
 impl<'a> ContextLineage<'a> {
     fn new(case: &'a Case) -> Self {
-        let nodes = case.nodes().iter().map(|node| (node.id, node)).collect();
         let mut parents = HashMap::<u64, Vec<ParentLink>>::new();
         for edge in case
             .edges()
@@ -317,7 +316,7 @@ impl<'a> ContextLineage<'a> {
                 contains: edge.relation == "contains",
             });
         }
-        Self { nodes, parents }
+        Self { case, parents }
     }
 
     fn tcp_direction_ancestor(&self, start: u64) -> Option<&'a Node> {
@@ -332,7 +331,7 @@ impl<'a> ContextLineage<'a> {
                     if !visited.insert(parent_link.node) {
                         continue;
                     }
-                    let Some(parent) = self.nodes.get(&parent_link.node).copied() else {
+                    let Some(parent) = self.case.node(parent_link.node) else {
                         continue;
                     };
                     if parent.kind == "tcp_direction" {

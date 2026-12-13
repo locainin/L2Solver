@@ -14,6 +14,8 @@ use crate::{
 };
 
 /// A streaming reader for bounded classic PCAP 2.4 captures
+///
+/// FCS metadata describes the source declaration; truncated packets may not retain those bytes
 pub struct CaptureReader<R: Read> {
     reader: R,
     header: GlobalHeader,
@@ -168,7 +170,7 @@ impl<R: Read> CaptureReader<R> {
             Some(timestamp),
             l2_capture::Direction::Unknown,
             None,
-            l2_capture::FcsStatus::Unknown,
+            self.header.fcs,
         )
         .with_link_type(self.header.link_type);
         CapturedFrame::new(bytes, metadata)

@@ -104,10 +104,9 @@ fn admit_case(case: &mut Case, memory: &MemoryBudget) -> Result<MemoryWorkingSet
 }
 
 #[test]
+#[ignore = "run by the interruption tests"]
 fn relational_checkpoint_crash_child() -> Result<(), Box<dyn Error>> {
-    let Some(root) = std::env::var_os(CHILD_ROOT) else {
-        return Ok(());
-    };
+    let root = std::env::var_os(CHILD_ROOT).ok_or("missing relational checkpoint child root")?;
     let root = Path::new(&root);
     let options = options();
     let key = stage_key()?;
@@ -137,6 +136,28 @@ fn relational_checkpoint_crash_child() -> Result<(), Box<dyn Error>> {
         };
     }
     Err("recovery finished before the parent killed the committed search".into())
+}
+
+#[test]
+fn relational_child_guard() -> Result<(), Box<dyn Error>> {
+    let mut command = Command::new(std::env::current_exe()?);
+    command
+        .args(["--exact", CHILD_TEST])
+        .env_remove(CHILD_ROOT)
+        .env_remove(CHILD_INTERRUPT);
+    // The harness must skip the child during ordinary test runs
+    let normal = command.output()?;
+    assert!(normal.status.success());
+    assert!(String::from_utf8_lossy(&normal.stdout).contains("1 ignored"));
+
+    // An explicit child invocation must fail without the parent's cache root
+    let explicit = command.arg("--ignored").output()?;
+    assert!(!explicit.status.success());
+    assert!(
+        String::from_utf8_lossy(&explicit.stdout)
+            .contains("missing relational checkpoint child root")
+    );
+    Ok(())
 }
 
 #[test]
@@ -498,7 +519,7 @@ fn run_interrupted_child(root: &Path, interruption: Interruption) -> Result<u64,
     let child_log = fs::File::create(root.join("child.log"))?;
     let mut command = Command::new(std::env::current_exe()?);
     command
-        .args(["--exact", CHILD_TEST, "--nocapture"])
+        .args(["--exact", CHILD_TEST, "--ignored", "--nocapture"])
         .env(CHILD_ROOT, root)
         .env_remove(CHILD_INTERRUPT)
         .stdout(Stdio::from(child_log.try_clone()?))

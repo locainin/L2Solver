@@ -88,15 +88,7 @@ impl Store {
         )?;
         let mut rows = statement.query([])?;
         while let Some(row) = rows.next()? {
-            visitor(Source {
-                source_id: row.get(0)?,
-                label: row.get(1)?,
-                bytes: row.get(2)?,
-                packets: row.get(3)?,
-                collection_summary: crate::capture_collection::from_json(
-                    &row.get::<_, String>(4)?,
-                )?,
-            })?;
+            visitor(super::packets::source_row(row)?)?;
         }
         Ok(())
     }

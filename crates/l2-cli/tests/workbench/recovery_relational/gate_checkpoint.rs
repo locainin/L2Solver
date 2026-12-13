@@ -6,22 +6,26 @@ use super::{
     },
     record_gate::{GateStatus, SchemaCacheRestoreContext, SchemaCandidateOptions, SchemaPlanCache},
 };
+use crate::workbench::recovery_executor::RecoveryExecutionError;
 use l2_workbench::{
     artifact::{ArtifactValidationFormat, ArtifactValidationPolicy},
     job::MemoryBudget,
     protocol::{
-        RecordSchemaProposalLimits, RelationalOperationTemplate, RelationalRecordSample,
-        RelationalRestoreBudget, RelationalSessionId, RelationalTransformLimits,
-        RelationalTransformReport, RelationalTransformRule,
+        RecordSchemaProposalLimits, RelationalCursorError, RelationalOperationTemplate,
+        RelationalRecordSample, RelationalRestoreBudget, RelationalSessionId,
+        RelationalTransformLimits, RelationalTransformReport, RelationalTransformRule,
     },
+    recovery::RecoveryError,
 };
+use serde_json::{Value, json};
 use std::error::Error;
 
-const CHECKPOINT_LIMIT: usize = 4 * 1024 * 1024;
-const PLAN_WORKSPACE_LIMIT: usize = 64 * 1024 * 1024;
+pub(super) const CHECKPOINT_LIMIT: usize = 4 * 1024 * 1024;
+pub(super) const PLAN_WORKSPACE_LIMIT: usize = 64 * 1024 * 1024;
 const LEARNING_WORK: usize = 64 * 1024 * 1024;
 const RESTORE_WORK: usize = 128 * 1024 * 1024;
 const PROBE_WORK: usize = 16 * 1024;
+type TestResult<T = ()> = Result<T, Box<dyn Error>>;
 
 pub(super) struct Fixture {
     pub(super) messages: Vec<ReplayMessage>,
@@ -32,7 +36,7 @@ pub(super) struct Fixture {
 }
 
 impl Fixture {
-    pub(super) fn new() -> Result<Self, Box<dyn Error>> {
+    pub(super) fn new() -> TestResult<Self> {
         let fixture = super::super::record_discovery_tests::build_session_relative_fixture()?;
         let messages = session_relative_messages(&fixture.case, &fixture.episode_nodes)?;
         let sessions = session_ids(&messages);
@@ -53,11 +57,11 @@ impl Fixture {
     pub(super) fn samples(&self) -> Vec<RelationalRecordSample<'_>> {
         self.messages
             .iter()
-            .map(|sample| RelationalRecordSample {
-                sample: sample.sample,
-                context: sample.context.clone(),
-                session_order: sample.session_order,
-                bytes: &sample.bytes,
+            .map(|s| RelationalRecordSample {
+                sample: s.sample,
+                context: s.context.clone(),
+                session_order: s.session_order,
+                bytes: &s.bytes,
             })
             .collect()
     }
@@ -65,15 +69,52 @@ impl Fixture {
     pub(super) fn stored(&self) -> Vec<StoredSample> {
         self.messages
             .iter()
-            .map(|sample| StoredSample {
-                node_id: sample.sample,
-                context: sample.context.clone(),
-                session_order: sample.session_order,
-                direction_node_id: sample.direction_node_id,
-                episode_node_id: sample.episode_node_id,
-                stream_offset: sample.stream_offset,
+            .map(|s| StoredSample {
+                node_id: s.sample,
+                context: s.context.clone(),
+                session_order: s.session_order,
+                direction_node_id: s.direction_node_id,
+                episode_node_id: s.episode_node_id,
+                stream_offset: s.stream_offset,
             })
             .collect()
+    }
+
+    pub(super) fn restore_context<'a>(
+        &'a self,
+        samples: &'a [RelationalRecordSample<'a>],
+        stored_samples: &'a [StoredSample],
+        schema_limits: RecordSchemaProposalLimits,
+        memory: &'a MemoryBudget,
+        work: &'a mut RelationalRestoreBudget,
+    ) -> SchemaCacheRestoreContext<'a, 'a> {
+        SchemaCacheRestoreContext {
+            raw_directional_run: false,
+            samples,
+            stored_samples,
+            report: &self.report,
+            relational_limits: RelationalTransformLimits::default(),
+            schema_limits,
+            artifact_policy: ArtifactValidationPolicy::default(),
+            maximum_checkpoint_bytes: CHECKPOINT_LIMIT,
+            maximum_workspace_bytes: PLAN_WORKSPACE_LIMIT,
+            memory,
+            work,
+            job: None,
+        }
+    }
+
+    fn restore_gate(
+        &self,
+        bytes: &[u8],
+        limits: RecordSchemaProposalLimits,
+        memory: &MemoryBudget,
+        work: &mut RelationalRestoreBudget,
+    ) -> Result<SchemaPlanCache, RecoveryExecutionError> {
+        let samples = self.samples();
+        let stored = self.stored();
+        let ctx = self.restore_context(&samples, &stored, limits, memory, work);
+        SchemaPlanCache::restore_checkpoint(bytes, ctx)
     }
 }
 
@@ -91,80 +132,71 @@ fn options(rule: &RelationalTransformRule, work_limit: usize) -> SchemaCandidate
 
 fn learn_decoy(
     fixture: &Fixture,
-    samples: &[RelationalRecordSample<'_>],
-    stored: &[StoredSample],
     memory: &MemoryBudget,
-) -> Result<(SchemaPlanCache, Vec<DecodedFrameOutput>), Box<dyn Error>> {
+) -> TestResult<(SchemaPlanCache, Vec<DecodedFrameOutput>)> {
+    let samples = fixture.samples();
+    let stored = fixture.stored();
     let frames = replay_frozen_frames(
-        samples,
-        stored,
+        &samples,
+        &stored,
         &fixture.sessions,
         &fixture.decoy,
         LEARNING_WORK,
     )?;
     let mut cache = SchemaPlanCache::default();
-    let mut checkpoint_options = options(&fixture.decoy, LEARNING_WORK);
+    let mut opts = options(&fixture.decoy, LEARNING_WORK);
     let admission = super::record_gate::StructuralAdmission {
         memory,
         maximum: CHECKPOINT_LIMIT,
     };
-    checkpoint_options.structural_admission = Some(&admission);
-    let learned = cache.screen_candidate(&frames, &fixture.report, checkpoint_options)?;
+    opts.structural_admission = Some(&admission);
+    let learned = cache.screen_candidate(&frames, &fixture.report, opts)?;
     assert_ne!(learned.status, GateStatus::ArtifactValidated);
     Ok((cache, frames))
 }
 
-#[test]
-fn gate_checkpoint_rejects_the_prior_format_before_replaying_rules() -> Result<(), Box<dyn Error>> {
-    let fixture = Fixture::new()?;
-    let samples = fixture.samples();
-    let stored = fixture.stored();
-    let memory = MemoryBudget::new(256 * 1024 * 1024);
-    let (cache, _) = learn_decoy(&fixture, &samples, &stored, &memory)?;
+fn encode_checkpoint(cache: &SchemaPlanCache) -> TestResult<Vec<u8>> {
     let limits = RecordSchemaProposalLimits::default()
         .discovery
         .record_limits;
-    let mut description =
-        serde_json::to_value(cache.checkpoint_description(limits, CHECKPOINT_LIMIT)?)?;
-    let version = description
-        .get_mut("version")
-        .ok_or("missing gate version")?;
-    assert_eq!(*version, serde_json::json!(3));
-    *version = serde_json::json!(2);
-    let bytes = serde_json::to_vec(&description)?;
-    let mut work = RelationalRestoreBudget::new(LEARNING_WORK, 100_000);
-    let result = SchemaPlanCache::restore_checkpoint(
-        &bytes,
-        SchemaCacheRestoreContext {
-            raw_directional_run: false,
-            samples: &samples,
-            stored_samples: &stored,
-            report: &fixture.report,
-            relational_limits: RelationalTransformLimits::default(),
-            schema_limits: RecordSchemaProposalLimits::default(),
-            artifact_policy: ArtifactValidationPolicy::default(),
-            maximum_checkpoint_bytes: CHECKPOINT_LIMIT,
-            maximum_workspace_bytes: PLAN_WORKSPACE_LIMIT,
-            memory: &memory,
-            work: &mut work,
-            job: None,
-        },
-    );
-    assert!(result.is_err());
-    assert_eq!(work.verification_work_bytes(), bytes.len() * 2);
-    Ok(())
+    Ok(serde_json::to_vec(
+        &cache.checkpoint_description(limits, CHECKPOINT_LIMIT)?,
+    )?)
+}
+
+fn budget() -> MemoryBudget {
+    MemoryBudget::new(256 * 1024 * 1024)
 }
 
 #[test]
-fn gate_checkpoint_reports_a_typed_size_limit() -> Result<(), Box<dyn Error>> {
+fn gate_checkpoint_version_and_size_limits() -> TestResult {
     let fixture = Fixture::new()?;
-    let samples = fixture.samples();
-    let stored = fixture.stored();
-    let memory = MemoryBudget::new(256 * 1024 * 1024);
-    let (cache, _) = learn_decoy(&fixture, &samples, &stored, &memory)?;
+    let memory = budget();
+    let (cache, _) = learn_decoy(&fixture, &memory)?;
     let limits = RecordSchemaProposalLimits::default()
         .discovery
         .record_limits;
+
+    // Prior format rejected before replaying rules
+    let mut desc = serde_json::to_value(cache.checkpoint_description(limits, CHECKPOINT_LIMIT)?)?;
+    let version = desc.get_mut("version").ok_or("missing gate version")?;
+    assert_eq!(*version, json!(3));
+    *version = json!(2);
+    let bytes = serde_json::to_vec(&desc)?;
+    let mut work = RelationalRestoreBudget::new(LEARNING_WORK, 100_000);
+    assert!(
+        fixture
+            .restore_gate(
+                &bytes,
+                RecordSchemaProposalLimits::default(),
+                &memory,
+                &mut work
+            )
+            .is_err()
+    );
+    assert_eq!(work.verification_work_bytes(), bytes.len() * 2);
+
+    // Typed size limit reported
     let Err(error) = cache.checkpoint_description(limits, 1) else {
         return Err("gate size limit was ignored".into());
     };
@@ -176,16 +208,13 @@ fn gate_checkpoint_reports_a_typed_size_limit() -> Result<(), Box<dyn Error>> {
 }
 
 #[test]
-fn restored_gate_reuses_a_verified_decoy_plan_and_validates_the_artifact()
--> Result<(), Box<dyn Error>> {
+fn restored_gate_reuses_a_verified_decoy_plan_and_validates_the_artifact() -> TestResult {
     let fixture = Fixture::new()?;
-    let samples = fixture.samples();
-    let stored = fixture.stored();
-    let memory = MemoryBudget::new(256 * 1024 * 1024);
-    let (mut original, decoy) = learn_decoy(&fixture, &samples, &stored, &memory)?;
+    let memory = budget();
+    let (mut original, decoy) = learn_decoy(&fixture, &memory)?;
     let correct = replay_frozen_frames(
-        &samples,
-        &stored,
+        &fixture.samples(),
+        &fixture.stored(),
         &fixture.sessions,
         &fixture.correct,
         LEARNING_WORK,
@@ -194,159 +223,140 @@ fn restored_gate_reuses_a_verified_decoy_plan_and_validates_the_artifact()
         .discovery
         .record_limits;
     assert!(original.checkpoint_description(limits, 0).is_err());
-    let encoded = {
-        let description = original.checkpoint_description(limits, CHECKPOINT_LIMIT)?;
-        serde_json::to_vec(&description)?
-    };
+    let encoded = encode_checkpoint(&original)?;
     assert!(encoded.len() <= CHECKPOINT_LIMIT);
     let mut work = RelationalRestoreBudget::new(RESTORE_WORK, 100_000);
-    let mut restored = SchemaPlanCache::restore_checkpoint(
+    let mut restored = fixture.restore_gate(
         &encoded,
-        SchemaCacheRestoreContext {
-            raw_directional_run: false,
-            samples: &samples,
-            stored_samples: &stored,
-            report: &fixture.report,
-            relational_limits: RelationalTransformLimits::default(),
-            schema_limits: RecordSchemaProposalLimits::default(),
-            artifact_policy: ArtifactValidationPolicy::default(),
-            maximum_checkpoint_bytes: CHECKPOINT_LIMIT,
-            maximum_workspace_bytes: PLAN_WORKSPACE_LIMIT,
-            memory: &memory,
-            work: &mut work,
-            job: None,
-        },
+        RecordSchemaProposalLimits::default(),
+        &memory,
+        &mut work,
     )?;
     assert!(work.verification_work_bytes() > 0);
 
-    let expected = original.screen_candidate(
+    let exp_decoy = original.screen_candidate(
         &decoy,
         &fixture.report,
         options(&fixture.decoy, LEARNING_WORK),
     )?;
-    let actual = restored.screen_candidate(
+    let act_decoy = restored.screen_candidate(
         &decoy,
         &fixture.report,
         options(&fixture.decoy, LEARNING_WORK),
     )?;
-    assert_eq!(actual.status, expected.status);
-    assert_eq!(actual.work_bytes, expected.work_bytes);
-    assert_eq!(actual.details, expected.details);
     assert_eq!(
-        actual.details.get("schema_plan_cache_hit"),
-        Some(&serde_json::Value::Bool(true))
+        (act_decoy.status, act_decoy.work_bytes, &act_decoy.details),
+        (exp_decoy.status, exp_decoy.work_bytes, &exp_decoy.details)
+    );
+    assert_eq!(
+        act_decoy.details.get("schema_plan_cache_hit"),
+        Some(&Value::Bool(true))
     );
 
-    let expected = original.screen_candidate(
+    let exp = original.screen_candidate(
         &correct,
         &fixture.report,
         options(&fixture.correct, PROBE_WORK),
     )?;
-    let actual = restored.screen_candidate(
+    let act = restored.screen_candidate(
         &correct,
         &fixture.report,
         options(&fixture.correct, PROBE_WORK),
     )?;
-    assert_eq!(actual.status, expected.status);
-    assert_eq!(actual.work_bytes, expected.work_bytes);
-    assert_eq!(actual.details, expected.details);
-    let expected = expected
-        .accepted_schema
-        .ok_or("original artifact was not accepted")?;
-    let actual = actual
-        .accepted_schema
-        .ok_or("restored artifact was not accepted")?;
-    assert_eq!(actual.schema, expected.schema);
-    assert_eq!(actual.frame_indices, expected.frame_indices);
-    assert_eq!(actual.artifact_receipt, expected.artifact_receipt);
+    assert_eq!(
+        (act.status, act.work_bytes, &act.details),
+        (exp.status, exp.work_bytes, &exp.details)
+    );
+    let exp_s = exp.accepted_schema.ok_or("original accepted missing")?;
+    let act_s = act.accepted_schema.ok_or("restored accepted missing")?;
+    assert_eq!(
+        (act_s.schema, act_s.frame_indices, act_s.artifact_receipt),
+        (exp_s.schema, exp_s.frame_indices, exp_s.artifact_receipt)
+    );
     Ok(())
 }
 
 #[test]
-fn gate_checkpoint_rejects_a_changed_producer_source_and_forged_output_digest()
--> Result<(), Box<dyn Error>> {
+fn gate_checkpoint_rejects_a_changed_producer_source_and_forged_output_digest() -> TestResult {
     let mut fixture = Fixture::new()?;
-    let samples = fixture.samples();
-    let stored = fixture.stored();
-    let memory = MemoryBudget::new(256 * 1024 * 1024);
-    let (cache, _) = learn_decoy(&fixture, &samples, &stored, &memory)?;
-    let limits = RecordSchemaProposalLimits::default()
-        .discovery
-        .record_limits;
-    let encoded = {
-        let description = cache.checkpoint_description(limits, CHECKPOINT_LIMIT)?;
-        serde_json::to_vec(&description)?
-    };
-    drop(samples);
+    let memory = budget();
+    let (cache, _) = learn_decoy(&fixture, &memory)?;
+    let encoded = encode_checkpoint(&cache)?;
 
-    let first = fixture.messages.first_mut().ok_or("missing seed sample")?;
-    *first.bytes.get_mut(10).ok_or("missing seed byte")? ^= 1;
-    let changed = fixture.samples();
-    let mut work = RelationalRestoreBudget::new(LEARNING_WORK, 100_000);
-    assert!(
-        SchemaPlanCache::restore_checkpoint(
-            &encoded,
-            SchemaCacheRestoreContext {
-                raw_directional_run: false,
-                samples: &changed,
-                stored_samples: &stored,
-                report: &fixture.report,
-                relational_limits: RelationalTransformLimits::default(),
-                schema_limits: RecordSchemaProposalLimits::default(),
-                artifact_policy: ArtifactValidationPolicy::default(),
-                maximum_checkpoint_bytes: CHECKPOINT_LIMIT,
-                maximum_workspace_bytes: PLAN_WORKSPACE_LIMIT,
-                memory: &memory,
-                work: &mut work,
-                job: None,
-            },
-        )
-        .is_err()
-    );
-    drop(changed);
     *fixture
         .messages
         .first_mut()
-        .and_then(|sample| sample.bytes.get_mut(10))
-        .ok_or("missing seed byte")? ^= 1;
-    let samples = fixture.samples();
-    let mut forged: serde_json::Value = serde_json::from_slice(&encoded)?;
-    *forged
-        .pointer_mut("/plans/0/key/frames/0/transformed_output_sha256")
-        .ok_or("missing cached producer digest")? = serde_json::Value::String("0".repeat(64));
-    let forged = serde_json::to_vec(&forged)?;
+        .and_then(|m| m.bytes.get_mut(10))
+        .ok_or("seed byte")? ^= 1;
     let mut work = RelationalRestoreBudget::new(LEARNING_WORK, 100_000);
     assert!(
-        SchemaPlanCache::restore_checkpoint(
-            &forged,
-            SchemaCacheRestoreContext {
-                raw_directional_run: false,
-                samples: &samples,
-                stored_samples: &stored,
-                report: &fixture.report,
-                relational_limits: RelationalTransformLimits::default(),
-                schema_limits: RecordSchemaProposalLimits::default(),
-                artifact_policy: ArtifactValidationPolicy::default(),
-                maximum_checkpoint_bytes: CHECKPOINT_LIMIT,
-                maximum_workspace_bytes: PLAN_WORKSPACE_LIMIT,
-                memory: &memory,
-                work: &mut work,
-                job: None,
-            },
-        )
-        .is_err()
+        fixture
+            .restore_gate(
+                &encoded,
+                RecordSchemaProposalLimits::default(),
+                &memory,
+                &mut work
+            )
+            .is_err()
+    );
+
+    *fixture
+        .messages
+        .first_mut()
+        .and_then(|m| m.bytes.get_mut(10))
+        .ok_or("seed byte")? ^= 1;
+    let mut forged: Value = serde_json::from_slice(&encoded)?;
+    *forged
+        .pointer_mut("/plans/0/key/frames/0/transformed_output_sha256")
+        .ok_or("digest")? = Value::String("0".repeat(64));
+    let mut work = RelationalRestoreBudget::new(LEARNING_WORK, 100_000);
+    assert!(
+        fixture
+            .restore_gate(
+                &serde_json::to_vec(&forged)?,
+                RecordSchemaProposalLimits::default(),
+                &memory,
+                &mut work
+            )
+            .is_err()
     );
     Ok(())
 }
 
+fn forge_cached_schema_receipt(encoded: &[u8]) -> TestResult<Vec<u8>> {
+    let mut forged: Value = serde_json::from_slice(encoded)?;
+    let mut changed = false;
+    for plan in forged
+        .get_mut("plans")
+        .and_then(Value::as_array_mut)
+        .ok_or("plans")?
+    {
+        for alt in plan
+            .pointer_mut("/plan/alternatives")
+            .and_then(Value::as_array_mut)
+            .ok_or("alts")?
+        {
+            if let Some(d) =
+                alt.pointer_mut("/observed/accepted_schema/artifact_receipt/output_sha256")
+            {
+                *d = Value::String("0".repeat(64));
+                changed = true;
+            }
+        }
+    }
+    assert!(
+        changed,
+        "checkpoint did not retain positive schema evidence"
+    );
+    Ok(serde_json::to_vec(&forged)?)
+}
+
 #[test]
-fn a_gate_checkpoint_preserves_positive_cached_schema_evidence() -> Result<(), Box<dyn Error>> {
+fn a_gate_checkpoint_preserves_positive_cached_schema_evidence() -> TestResult {
     let fixture = Fixture::new()?;
-    let samples = fixture.samples();
-    let stored = fixture.stored();
     let frames = replay_frozen_frames(
-        &samples,
-        &stored,
+        &fixture.samples(),
+        &fixture.stored(),
         &fixture.sessions,
         &fixture.correct,
         LEARNING_WORK,
@@ -358,143 +368,76 @@ fn a_gate_checkpoint_preserves_positive_cached_schema_evidence() -> Result<(), B
         options(&fixture.correct, LEARNING_WORK),
     )?;
     assert_eq!(accepted.status, GateStatus::ArtifactValidated);
-    let limits = RecordSchemaProposalLimits::default()
-        .discovery
-        .record_limits;
-    let encoded = {
-        let description = cache.checkpoint_description(limits, CHECKPOINT_LIMIT)?;
-        serde_json::to_vec(&description)?
-    };
-    let memory = MemoryBudget::new(256 * 1024 * 1024);
+    let encoded = encode_checkpoint(&cache)?;
+    let memory = budget();
     let mut work = RelationalRestoreBudget::new(LEARNING_WORK, 100_000);
-    let mut restored = SchemaPlanCache::restore_checkpoint(
+    let mut restored = fixture.restore_gate(
         &encoded,
-        SchemaCacheRestoreContext {
-            raw_directional_run: false,
-            samples: &samples,
-            stored_samples: &stored,
-            report: &fixture.report,
-            relational_limits: RelationalTransformLimits::default(),
-            schema_limits: RecordSchemaProposalLimits::default(),
-            artifact_policy: ArtifactValidationPolicy::default(),
-            maximum_checkpoint_bytes: CHECKPOINT_LIMIT,
-            maximum_workspace_bytes: PLAN_WORKSPACE_LIMIT,
-            memory: &memory,
-            work: &mut work,
-            job: None,
-        },
+        RecordSchemaProposalLimits::default(),
+        &memory,
+        &mut work,
     )?;
-    let expected = cache.screen_candidate(
+
+    let exp = cache.screen_candidate(
         &frames,
         &fixture.report,
         options(&fixture.correct, LEARNING_WORK),
     )?;
-    let actual = restored.screen_candidate(
+    let act = restored.screen_candidate(
         &frames,
         &fixture.report,
         options(&fixture.correct, LEARNING_WORK),
     )?;
-    assert_eq!(actual.status, GateStatus::ArtifactValidated);
-    assert_eq!(actual.work_bytes, expected.work_bytes);
-    assert_eq!(actual.details, expected.details);
     assert_eq!(
-        actual
-            .accepted_schema
-            .ok_or("restored positive schema missing")?
+        (act.status, act.work_bytes, &act.details),
+        (GateStatus::ArtifactValidated, exp.work_bytes, &exp.details)
+    );
+    assert_eq!(
+        act.accepted_schema
+            .ok_or("restored schema")?
             .artifact_receipt,
-        expected
-            .accepted_schema
-            .ok_or("expected positive schema missing")?
+        exp.accepted_schema
+            .ok_or("expected schema")?
             .artifact_receipt
     );
     assert!(memory.snapshot()?.used_bytes > 0);
     drop(restored);
     assert_eq!(memory.snapshot()?.used_bytes, 0);
 
-    rejects_forged_cached_schema_receipt(&fixture, &encoded)
-}
-
-fn rejects_forged_cached_schema_receipt(
-    fixture: &Fixture,
-    encoded: &[u8],
-) -> Result<(), Box<dyn Error>> {
-    let samples = fixture.samples();
-    let stored = fixture.stored();
-    let memory = MemoryBudget::new(256 * 1024 * 1024);
-    // A saved success must still match newly assembled bytes after restoration
-    let mut forged: serde_json::Value = serde_json::from_slice(encoded)?;
-    let plans = forged
-        .get_mut("plans")
-        .and_then(serde_json::Value::as_array_mut)
-        .ok_or("missing checkpoint plans")?;
-    let mut changed = false;
-    for plan in plans {
-        let alternatives = plan
-            .pointer_mut("/plan/alternatives")
-            .and_then(serde_json::Value::as_array_mut)
-            .ok_or("missing checkpoint alternatives")?;
-        for alternative in alternatives {
-            if let Some(digest) =
-                alternative.pointer_mut("/observed/accepted_schema/artifact_receipt/output_sha256")
-            {
-                *digest = serde_json::Value::String("0".repeat(64));
-                changed = true;
-            }
-        }
-    }
-    assert!(
-        changed,
-        "checkpoint did not retain positive schema evidence"
-    );
-    let forged = serde_json::to_vec(&forged)?;
+    // Forged cached positive schema receipt rejected
+    let forged = forge_cached_schema_receipt(&encoded)?;
     let mut work = RelationalRestoreBudget::new(LEARNING_WORK, 100_000);
     assert!(
-        SchemaPlanCache::restore_checkpoint(
-            &forged,
-            SchemaCacheRestoreContext {
-                raw_directional_run: false,
-                samples: &samples,
-                stored_samples: &stored,
-                report: &fixture.report,
-                relational_limits: RelationalTransformLimits::default(),
-                schema_limits: RecordSchemaProposalLimits::default(),
-                artifact_policy: ArtifactValidationPolicy::default(),
-                maximum_checkpoint_bytes: CHECKPOINT_LIMIT,
-                maximum_workspace_bytes: PLAN_WORKSPACE_LIMIT,
-                memory: &memory,
-                work: &mut work,
-                job: None,
-            },
-        )
-        .is_err()
+        fixture
+            .restore_gate(
+                &forged,
+                RecordSchemaProposalLimits::default(),
+                &memory,
+                &mut work
+            )
+            .is_err()
     );
     assert_eq!(memory.snapshot()?.used_bytes, 0);
     Ok(())
 }
 
 #[test]
-fn failed_late_session_replay_charges_the_remaining_verification_allowance()
--> Result<(), Box<dyn Error>> {
+fn gate_replay_late_session_failure_charges_remaining_allowance() -> TestResult {
     let mut fixture = Fixture::new()?;
-    let sessions = fixture
+    let sessions: Vec<_> = fixture
         .report
         .discovery_sessions
         .iter()
         .chain(&fixture.report.heldout_sessions)
-        .collect::<Vec<_>>();
-    let first = sessions
-        .first()
-        .ok_or("missing first replay session")?
-        .session;
-    let later = sessions
-        .get(1)
-        .ok_or("missing later replay session")?
-        .session;
-    let first_samples = fixture
+        .cloned()
+        .collect();
+    let first = sessions.first().ok_or("first")?.session;
+    let later = sessions.get(1).ok_or("later")?.session;
+    let first_samples: Vec<_> = fixture
         .samples()
         .into_iter()
-        .filter(|sample| sample.context.session == first)
-        .collect::<Vec<_>>();
+        .filter(|s| s.context.session == first)
+        .collect();
     l2_workbench::protocol::apply_relational_transform_rule(
         &first_samples,
         &fixture.correct,
@@ -502,63 +445,52 @@ fn failed_late_session_replay_charges_the_remaining_verification_allowance()
         LEARNING_WORK,
     )?;
     drop(first_samples);
-    for message in fixture
+    for msg in fixture
         .messages
         .iter_mut()
-        .filter(|message| message.context.session == later)
+        .filter(|m| m.context.session == later)
     {
-        message.bytes.fill(0);
+        msg.bytes.fill(0);
     }
-    let samples = fixture.samples();
-    let stored = fixture.stored();
-    let memory = MemoryBudget::new(256 * 1024 * 1024);
+    let memory = budget();
     let mut work = RelationalRestoreBudget::new(LEARNING_WORK, 100_000);
-    let mut context = SchemaCacheRestoreContext {
-        raw_directional_run: false,
-        samples: &samples,
-        stored_samples: &stored,
-        report: &fixture.report,
-        relational_limits: RelationalTransformLimits::default(),
-        schema_limits: RecordSchemaProposalLimits::default(),
-        artifact_policy: ArtifactValidationPolicy::default(),
-        maximum_checkpoint_bytes: CHECKPOINT_LIMIT,
-        maximum_workspace_bytes: PLAN_WORKSPACE_LIMIT,
-        memory: &memory,
-        work: &mut work,
-        job: None,
-    };
-    assert!(
-        super::record_gate::checkpoint::replay::replay(&fixture.correct, &mut context).is_err()
+    let (samples, stored) = (fixture.samples(), fixture.stored());
+    let mut ctx = fixture.restore_context(
+        &samples,
+        &stored,
+        RecordSchemaProposalLimits::default(),
+        &memory,
+        &mut work,
     );
+    assert!(super::record_gate::checkpoint::replay::replay(&fixture.correct, &mut ctx).is_err());
     assert_eq!(work.remaining_verification_work_bytes(), 0);
     Ok(())
 }
 
 #[test]
-fn gate_replay_charges_frame_lookup_and_order_vector_work() -> Result<(), Box<dyn Error>> {
+fn gate_replay_charges_frame_lookup_and_order_vector_work() -> TestResult {
     let fixture = Fixture::new()?;
-    let samples = fixture.samples();
-    let stored = fixture.stored();
-    let sessions = fixture
+    let memory = budget();
+    let (samples, stored) = (fixture.samples(), fixture.stored());
+    let sessions: Vec<_> = fixture
         .report
         .discovery_sessions
         .iter()
         .chain(&fixture.report.heldout_sessions)
-        .collect::<Vec<_>>();
-    let mut baseline = 0_usize;
-    let mut mappings = 0_usize;
-    for session in &sessions {
-        let selected = samples
+        .collect();
+    let (mut baseline, mut mappings) = (0_usize, 0_usize);
+    for s in &sessions {
+        let sel: Vec<_> = samples
             .iter()
-            .filter(|sample| {
-                sample.context.source == session.source
-                    && sample.context.scope == session.scope
-                    && sample.context.session == session.session
+            .filter(|m| {
+                m.context.source == s.source
+                    && m.context.scope == s.scope
+                    && m.context.session == s.session
             })
             .cloned()
-            .collect::<Vec<_>>();
-        let output = l2_workbench::protocol::apply_relational_transform_rule(
-            &selected,
+            .collect();
+        let out = l2_workbench::protocol::apply_relational_transform_rule(
+            &sel,
             &fixture.correct,
             RelationalTransformLimits::default(),
             LEARNING_WORK,
@@ -567,164 +499,122 @@ fn gate_replay_charges_frame_lookup_and_order_vector_work() -> Result<(), Box<dy
             * (fixture.correct.seed_locator.marker.len()
                 + fixture.correct.payload_locator.marker.len()
                 + 4 * size_of::<usize>());
-        baseline += output.work_bytes + output.bytes.len();
-        mappings += output.payload_mappings.len();
+        baseline += out.work_bytes + out.bytes.len();
+        mappings += out.payload_mappings.len();
     }
-    let required_frame_scans = mappings * (samples.len() + stored.len()) * size_of::<u64>();
-    let required_orders = mappings * sessions.len() * size_of::<u64>();
-    let memory = MemoryBudget::new(256 * 1024 * 1024);
+    let required = baseline
+        + mappings * (samples.len() + stored.len()) * size_of::<u64>()
+        + mappings * sessions.len() * size_of::<u64>();
     let mut work = RelationalRestoreBudget::new(LEARNING_WORK, 100_000);
-    let mut context = SchemaCacheRestoreContext {
-        raw_directional_run: false,
-        samples: &samples,
-        stored_samples: &stored,
-        report: &fixture.report,
-        relational_limits: RelationalTransformLimits::default(),
-        schema_limits: RecordSchemaProposalLimits::default(),
-        artifact_policy: ArtifactValidationPolicy::default(),
-        maximum_checkpoint_bytes: CHECKPOINT_LIMIT,
-        maximum_workspace_bytes: PLAN_WORKSPACE_LIMIT,
-        memory: &memory,
-        work: &mut work,
-        job: None,
-    };
-    super::record_gate::checkpoint::replay::replay(&fixture.correct, &mut context)?;
-    assert!(work.verification_work_bytes() >= baseline + required_frame_scans + required_orders);
+    let mut ctx = fixture.restore_context(
+        &samples,
+        &stored,
+        RecordSchemaProposalLimits::default(),
+        &memory,
+        &mut work,
+    );
+    super::record_gate::checkpoint::replay::replay(&fixture.correct, &mut ctx)?;
+    assert!(work.verification_work_bytes() >= required);
     Ok(())
+}
+
+fn decoy_header_only_desc(
+    fixture: &Fixture,
+    memory: &MemoryBudget,
+    limits: RecordSchemaProposalLimits,
+) -> TestResult<Value> {
+    let (cache, _) = learn_decoy(fixture, memory)?;
+    let mut desc = serde_json::to_value(
+        cache.checkpoint_description(limits.discovery.record_limits, CHECKPOINT_LIMIT)?,
+    )?;
+    assert_eq!(
+        desc.get("headers").and_then(Value::as_array).map(Vec::len),
+        Some(1)
+    );
+    assert_eq!(
+        desc.get("producers")
+            .and_then(Value::as_array)
+            .map(Vec::len),
+        Some(1)
+    );
+    *desc.get_mut("plans").ok_or("plans")? = json!([]);
+    Ok(desc)
 }
 
 #[test]
-fn restoring_header_plan_requires_work_after_producer_replay() -> Result<(), Box<dyn Error>> {
+fn restoring_header_plan_requires_work_and_rejects_duplicates() -> TestResult {
     let fixture = Fixture::new()?;
-    let samples = fixture.samples();
-    let stored = fixture.stored();
-    let memory = MemoryBudget::new(256 * 1024 * 1024);
-    let (cache, _) = learn_decoy(&fixture, &samples, &stored, &memory)?;
-    let limits = RecordSchemaProposalLimits::default()
-        .discovery
-        .record_limits;
-    let mut description =
-        serde_json::to_value(cache.checkpoint_description(limits, CHECKPOINT_LIMIT)?)?;
-    let headers = description
-        .get("headers")
-        .and_then(serde_json::Value::as_array)
-        .ok_or("missing headers")?;
-    assert_eq!(
-        headers.len(),
-        1,
-        "fixture must contain one cached header plan"
-    );
-    assert_eq!(
-        description
-            .get("producers")
-            .and_then(serde_json::Value::as_array)
-            .ok_or("missing producers")?
-            .len(),
-        1
-    );
-    // Isolate header verification from the separately metered full schema plans
-    *description.get_mut("plans").ok_or("missing plans")? = serde_json::json!([]);
-    let bytes = serde_json::to_vec(&description)?;
-    let mut replay_work = RelationalRestoreBudget::new(LEARNING_WORK, 100_000);
-    let mut replay_context = SchemaCacheRestoreContext {
-        raw_directional_run: false,
-        samples: &samples,
-        stored_samples: &stored,
-        report: &fixture.report,
-        relational_limits: RelationalTransformLimits::default(),
-        schema_limits: RecordSchemaProposalLimits::default(),
-        artifact_policy: ArtifactValidationPolicy::default(),
-        maximum_checkpoint_bytes: CHECKPOINT_LIMIT,
-        maximum_workspace_bytes: PLAN_WORKSPACE_LIMIT,
-        memory: &memory,
-        work: &mut replay_work,
-        job: None,
-    };
-    super::record_gate::checkpoint::replay::replay(&fixture.decoy, &mut replay_context)?;
-    let allowance = bytes.len() * 2 + replay_work.verification_work_bytes();
-    let mut work = RelationalRestoreBudget::new(allowance, 100_000);
-    let result = SchemaPlanCache::restore_checkpoint(
-        &bytes,
-        SchemaCacheRestoreContext {
-            raw_directional_run: false,
-            samples: &samples,
-            stored_samples: &stored,
-            report: &fixture.report,
-            relational_limits: RelationalTransformLimits::default(),
-            schema_limits: RecordSchemaProposalLimits::default(),
-            artifact_policy: ArtifactValidationPolicy::default(),
-            maximum_checkpoint_bytes: CHECKPOINT_LIMIT,
-            maximum_workspace_bytes: PLAN_WORKSPACE_LIMIT,
-            memory: &memory,
-            work: &mut work,
-            job: None,
-        },
-    );
-    assert_restore_work_limited(result)?;
-    assert_eq!(work.remaining_verification_work_bytes(), 0);
-    Ok(())
-}
+    let memory = budget();
+    let limits = RecordSchemaProposalLimits::default();
+    let desc = decoy_header_only_desc(&fixture, &memory, limits)?;
 
-fn assert_restore_work_limited(
-    result: Result<SchemaPlanCache, crate::workbench::recovery_executor::RecoveryExecutionError>,
-) -> Result<(), Box<dyn Error>> {
-    let error = result
+    // Requires work after producer replay
+    let bytes = serde_json::to_vec(&desc)?;
+    let (samples, stored) = (fixture.samples(), fixture.stored());
+    let mut replay_work = RelationalRestoreBudget::new(LEARNING_WORK, 100_000);
+    let mut replay_ctx =
+        fixture.restore_context(&samples, &stored, limits, &memory, &mut replay_work);
+    super::record_gate::checkpoint::replay::replay(&fixture.decoy, &mut replay_ctx)?;
+    let mut work = RelationalRestoreBudget::new(
+        bytes.len() * 2 + replay_work.verification_work_bytes(),
+        100_000,
+    );
+    let err = fixture
+        .restore_gate(&bytes, limits, &memory, &mut work)
         .err()
-        .ok_or("header reconstruction ignored exhausted work")?;
-    let mut source: Option<&(dyn Error + 'static)> = Some(&error);
+        .ok_or("ignored exhausted work")?;
+    let mut src: Option<&(dyn Error + 'static)> = Some(&err);
     let mut work_limited = false;
-    while let Some(error) = source {
+    while let Some(e) = src {
         work_limited |= matches!(
-            error.downcast_ref::<l2_workbench::protocol::RelationalCursorError<std::convert::Infallible>>(),
-            Some(l2_workbench::protocol::RelationalCursorError::RestoreWorkLimit)
+            e.downcast_ref::<RelationalCursorError<std::convert::Infallible>>(),
+            Some(RelationalCursorError::RestoreWorkLimit)
         );
-        source = error.source();
+        src = e.source();
     }
     assert!(
         work_limited,
-        "header reconstruction must report the exhausted verification allowance"
+        "header reconstruction must report exhausted verification allowance"
     );
-    Ok(())
+    assert_eq!(work.remaining_verification_work_bytes(), 0);
+
+    // Rejects duplicate header entry
+    let original_header = desc
+        .get("headers")
+        .and_then(Value::as_array)
+        .and_then(|h| h.first())
+        .ok_or("header")?
+        .clone();
+    let mut duplicate = desc;
+    duplicate
+        .get_mut("headers")
+        .and_then(Value::as_array_mut)
+        .ok_or("headers")?
+        .push(original_header);
+    assert_invalid_header(&fixture, &memory, limits, &duplicate)
 }
 
 #[test]
-fn restored_header_rejects_duplicate_or_unadmitted_saved_entries() -> Result<(), Box<dyn Error>> {
+fn restoring_header_plan_rejects_unadmitted_entry_exceeding_report_ceiling() -> TestResult {
     let fixture = Fixture::new()?;
-    let samples = fixture.samples();
-    let stored = fixture.stored();
-    let memory = MemoryBudget::new(256 * 1024 * 1024);
-    let (cache, _) = learn_decoy(&fixture, &samples, &stored, &memory)?;
+    let memory = budget();
     let mut limits = RecordSchemaProposalLimits::default();
-    let mut description = serde_json::to_value(
-        cache.checkpoint_description(limits.discovery.record_limits, CHECKPOINT_LIMIT)?,
-    )?;
-    *description.get_mut("plans").ok_or("missing plans")? = serde_json::json!([]);
-    let original_header = description
+    let mut desc = decoy_header_only_desc(&fixture, &memory, limits)?;
+    let original_header = desc
         .get("headers")
-        .and_then(serde_json::Value::as_array)
-        .and_then(|headers| headers.first())
-        .ok_or("missing header")?
+        .and_then(Value::as_array)
+        .and_then(|h| h.first())
+        .ok_or("header")?
         .clone();
 
-    let mut duplicate = description.clone();
-    duplicate
-        .get_mut("headers")
-        .and_then(serde_json::Value::as_array_mut)
-        .ok_or("missing header list")?
-        .push(original_header.clone());
-    assert_invalid_header_restore(&fixture, &samples, &stored, &memory, limits, &duplicate)?;
-
-    let key_bytes = original_header
-        .pointer("/key/retained_bytes")
-        .and_then(serde_json::Value::as_u64)
-        .and_then(|value| usize::try_from(value).ok())
-        .ok_or("missing header key size")?;
-    let saved: l2_workbench::protocol::RecordAssemblyPlanDescription = serde_json::from_value(
+    let key_bytes = usize::try_from(
         original_header
-            .get("description")
-            .ok_or("missing plan")?
-            .clone(),
+            .pointer("/key/retained_bytes")
+            .and_then(Value::as_u64)
+            .ok_or("key size")?,
     )?;
+    let saved: l2_workbench::protocol::RecordAssemblyPlanDescription =
+        serde_json::from_value(original_header.get("description").ok_or("plan")?.clone())?;
     let plan = saved.restore(
         limits.discovery.record_limits,
         CHECKPOINT_LIMIT,
@@ -733,64 +623,42 @@ fn restored_header_rejects_duplicate_or_unadmitted_saved_entries() -> Result<(),
     )?;
     let ceiling = key_bytes
         .checked_add(plan.retained_bytes())
-        .and_then(|bytes| bytes.checked_sub(1))
-        .ok_or("invalid fixture size")?;
+        .and_then(|b| b.checked_sub(1))
+        .ok_or("ceiling")?;
     limits.discovery.record_limits.max_report_bytes = ceiling;
-    let header = description
+    let header = desc
         .get_mut("headers")
-        .and_then(serde_json::Value::as_array_mut)
-        .and_then(|headers| headers.first_mut())
-        .ok_or("missing header")?;
+        .and_then(Value::as_array_mut)
+        .and_then(|h| h.first_mut())
+        .ok_or("header")?;
     *header
         .pointer_mut("/key/schema_limits/discovery/record_limits/max_report_bytes")
-        .ok_or("missing key report limit")? = serde_json::json!(ceiling);
+        .ok_or("key limit")? = json!(ceiling);
     *header
         .pointer_mut("/description/limits/max_report_bytes")
-        .ok_or("missing plan report limit")? = serde_json::json!(ceiling);
+        .ok_or("plan limit")? = json!(ceiling);
     for model in header
         .pointer_mut("/description/models")
-        .and_then(serde_json::Value::as_array_mut)
-        .ok_or("missing plan models")?
+        .and_then(Value::as_array_mut)
+        .ok_or("models")?
     {
         *model
             .pointer_mut("/limits/max_report_bytes")
-            .ok_or("missing model report limit")? = serde_json::json!(ceiling);
+            .ok_or("model limit")? = json!(ceiling);
     }
-    assert_invalid_header_restore(&fixture, &samples, &stored, &memory, limits, &description)
+    assert_invalid_header(&fixture, &memory, limits, &desc)
 }
 
-fn assert_invalid_header_restore(
+fn assert_invalid_header(
     fixture: &Fixture,
-    samples: &[RelationalRecordSample<'_>],
-    stored: &[StoredSample],
     memory: &MemoryBudget,
     limits: RecordSchemaProposalLimits,
-    description: &serde_json::Value,
-) -> Result<(), Box<dyn Error>> {
-    let bytes = serde_json::to_vec(description)?;
+    desc: &Value,
+) -> TestResult {
     let mut work = RelationalRestoreBudget::new(RESTORE_WORK, 100_000);
-    let result = SchemaPlanCache::restore_checkpoint(
-        &bytes,
-        SchemaCacheRestoreContext {
-            raw_directional_run: false,
-            samples,
-            stored_samples: stored,
-            report: &fixture.report,
-            relational_limits: RelationalTransformLimits::default(),
-            schema_limits: limits,
-            artifact_policy: ArtifactValidationPolicy::default(),
-            maximum_checkpoint_bytes: CHECKPOINT_LIMIT,
-            maximum_workspace_bytes: PLAN_WORKSPACE_LIMIT,
-            memory,
-            work: &mut work,
-            job: None,
-        },
-    );
-    match result {
-        Err(crate::workbench::recovery_executor::RecoveryExecutionError::Coordinator(
-            l2_workbench::recovery::RecoveryError::InvalidCheckpoint,
-        )) => Ok(()),
+    match fixture.restore_gate(&serde_json::to_vec(desc)?, limits, memory, &mut work) {
+        Err(RecoveryExecutionError::Coordinator(RecoveryError::InvalidCheckpoint)) => Ok(()),
         Ok(_) => Err("restored header cache silently discarded a saved entry".into()),
-        Err(error) => Err(format!("unexpected header restore failure: {error:?}").into()),
+        Err(e) => Err(format!("unexpected header restore failure: {e:?}").into()),
     }
 }

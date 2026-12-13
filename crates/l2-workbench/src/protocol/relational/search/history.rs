@@ -90,6 +90,15 @@ impl RelationalReplayHistory {
         self.entries.capacity() * mem::size_of::<Entry>() + self.marker_bytes
     }
 
+    /// Compute retained storage from checkpoint dimensions before typed decoding allocates it
+    #[doc(hidden)]
+    #[must_use]
+    pub fn checkpoint_storage_bytes(entry_capacity: usize, marker_bytes: usize) -> Option<usize> {
+        entry_capacity
+            .checked_mul(mem::size_of::<Entry>())
+            .and_then(|bytes| bytes.checked_add(marker_bytes))
+    }
+
     /// Maximum heap storage allowed for this history's exact rule identities
     #[must_use]
     pub const fn maximum_bytes(&self) -> usize {
@@ -149,18 +158,8 @@ impl RelationalReplayHistory {
         job: Option<&crate::job::Job>,
     ) -> Result<[u8; 32], super::super::model::RelationalTransformError> {
         use super::super::model::RelationalTransformError;
-        use std::io::{self, Write};
+        use crate::serialization::Sha256Writer;
 
-        struct DigestWriter(Sha256);
-        impl Write for DigestWriter {
-            fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
-                self.0.update(bytes);
-                Ok(bytes.len())
-            }
-            fn flush(&mut self) -> io::Result<()> {
-                Ok(())
-            }
-        }
         let mut entries = Vec::new();
         entries
             .try_reserve_exact(self.entries.len())
@@ -171,16 +170,16 @@ impl RelationalReplayHistory {
             {
                 job.check_cancelled()?;
             }
-            let mut writer = DigestWriter(Sha256::new());
+            let mut writer = Sha256Writer::new();
             serde_json::to_writer(&mut writer, &entry.rule).map_err(|_| {
                 RelationalTransformError::InvalidPlan("history identity encoding failed")
             })?;
-            writer.0.update([u8::from(index < self.sorted_len)]);
-            writer.0.update([match entry.disposition {
+            writer.update([u8::from(index < self.sorted_len)]);
+            writer.update([match entry.disposition {
                 ReplayDisposition::Rejected => 0,
                 ReplayDisposition::Published => 1,
             }]);
-            entries.push(<[u8; 32]>::from(writer.0.finalize()));
+            entries.push(writer.finalize());
         }
         entries.sort_unstable();
         let mut digest = Sha256::new();

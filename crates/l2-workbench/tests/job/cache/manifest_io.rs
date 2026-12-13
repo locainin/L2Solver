@@ -4,7 +4,7 @@ use super::{cache_at, stage_key, terminal_fsync::strace_available};
 use l2_workbench::job::cache::{CacheError, CacheReadPolicy, StageStatus};
 use rustix::io::Errno;
 use serde_json::json;
-use std::{error::Error, fs, path::Path, process::Command};
+use std::{error::Error, fs, path::Path};
 
 #[test]
 fn manifest_lookup_with_injected_failure_child() -> Result<(), Box<dyn Error>> {
@@ -53,27 +53,19 @@ fn manifest_read_resource_failures_remain_typed_io_errors() -> Result<(), Box<dy
             .join(format!("manifest-{syscall}-{name}.trace"));
         let trace = format!("trace={syscall}");
         let injection = format!("inject={syscall}:error={name}:when=1");
-        let child = Command::new("strace")
-            .args(["-f", "-qq", "-yy", "-P"])
-            .arg(path)
-            .arg("-e")
-            .arg(trace)
-            .arg("-e")
-            .arg(injection)
-            .arg("-o")
-            .arg(&trace_path)
-            .arg(std::env::current_exe()?)
-            .args([
-                "--exact",
-                "cache::manifest_io::manifest_lookup_with_injected_failure_child",
-                "--nocapture",
-            ])
-            .env("L2_TEST_MANIFEST_IO_ROOT", temporary.path())
-            .env(
-                "L2_TEST_MANIFEST_IO_ERRNO",
-                errno.raw_os_error().to_string(),
-            )
-            .output()?;
+        let child = super::strace_exact(
+            &trace_path,
+            Some(path),
+            &["-e", &trace, "-e", &injection],
+            "cache::manifest_io::manifest_lookup_with_injected_failure_child",
+            "L2_TEST_MANIFEST_IO_ROOT",
+            temporary.path(),
+        )?
+        .env(
+            "L2_TEST_MANIFEST_IO_ERRNO",
+            errno.raw_os_error().to_string(),
+        )
+        .output()?;
         let trace = fs::read_to_string(trace_path)?;
         assert!(
             trace.contains(name) && trace.contains("INJECTED"),

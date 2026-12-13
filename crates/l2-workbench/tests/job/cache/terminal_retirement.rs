@@ -6,7 +6,7 @@ use l2_workbench::job::{
     cache::{CacheReadPolicy, StageStatus},
 };
 use serde_json::json;
-use std::{error::Error, fs, path::Path, process::Command};
+use std::{error::Error, fs, path::Path};
 
 const NEW_RESULT: &[u8] = b"new-result";
 
@@ -50,25 +50,20 @@ fn retirement_unlink_failure_retains_accounting_until_cleanup_succeeds()
     )?;
     let retired = temporary.path().join("cache/entries").join(&relative);
     let trace_path = temporary.path().join("retirement.trace");
-    let child = Command::new("strace")
-        .args(["-f", "-qq", "-yy", "-P"])
-        .arg(&retired)
-        .args([
+    let child = super::strace_exact(
+        &trace_path,
+        Some(&retired),
+        &[
             "-e",
             "trace=unlinkat",
             "-e",
             "inject=unlinkat:error=EIO:when=1",
-            "-o",
-        ])
-        .arg(&trace_path)
-        .arg(std::env::current_exe()?)
-        .args([
-            "--exact",
-            "cache::terminal_retirement::terminal_retirement_failure_child",
-            "--nocapture",
-        ])
-        .env("L2_TEST_TERMINAL_RETIRE_ROOT", temporary.path())
-        .output()?;
+        ],
+        "cache::terminal_retirement::terminal_retirement_failure_child",
+        "L2_TEST_TERMINAL_RETIRE_ROOT",
+        temporary.path(),
+    )?
+    .output()?;
     assert!(
         child.status.success(),
         "terminal child failed: stdout={} stderr={}",

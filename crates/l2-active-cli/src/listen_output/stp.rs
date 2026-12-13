@@ -10,7 +10,7 @@ use l2_active_linux::{InterfaceSelector, VlanInfo};
 use serde::Serialize;
 
 use super::collection::{Collection, Diagnostics, FrameView, Operation};
-use crate::{ActiveOutcome, Error, OutputFormat, mac::format_mac, report_common::Evidence};
+use crate::{ActiveOutcome, Error, OutputFormat, format_mac, report_common::Evidence};
 
 #[derive(Serialize)]
 struct Bridge {

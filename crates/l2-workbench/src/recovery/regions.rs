@@ -239,6 +239,7 @@ fn propose_region_inner<A: RegionAdmission>(
         entries: BTreeMap::<ByteRange, CandidateOrigins<A::Lease>>::new(),
         scratch: admission.lease()?,
         nodes: 0,
+        max_end: 0,
     };
 
     add_explicit_cues(
@@ -359,6 +360,7 @@ struct CandidateSet<L> {
     entries: BTreeMap<ByteRange, CandidateOrigins<L>>,
     scratch: L,
     nodes: usize,
+    max_end: usize,
 }
 
 fn add_candidate<A: RegionAdmission>(
@@ -369,6 +371,11 @@ fn add_candidate<A: RegionAdmission>(
     omissions: &mut TransformRegionOmissions,
     admission: &A,
 ) -> Result<(), A::Error> {
+    // Skip B-tree lookup in O(1) when full and range extends past every retained key
+    if candidates.entries.len() >= maximum && range.end > candidates.max_end {
+        omissions.regions = omissions.regions.saturating_add(1);
+        return Ok(());
+    }
     if let Some(candidate) = candidates.entries.get_mut(&range) {
         if !candidate.origins.contains(&origin) {
             admission.reserve_one(&mut candidate.origins, &mut candidate.memory)?;
@@ -391,6 +398,7 @@ fn add_candidate<A: RegionAdmission>(
         additional.saturating_mul(node_bytes),
     )?;
     candidates.nodes = nodes;
+    candidates.max_end = candidates.max_end.max(range.end);
     let mut memory = admission.lease()?;
     let mut origins = Vec::new();
     admission.reserve_one(&mut origins, &mut memory)?;
@@ -401,6 +409,10 @@ fn add_candidate<A: RegionAdmission>(
     Ok(())
 }
 
+#[expect(
+    clippy::indexing_slicing,
+    reason = "every u8 indexes the 256-entry cue classification table"
+)]
 fn scan_automatic_cues<A: RegionAdmission>(
     input: &[u8],
     scan_length: usize,
@@ -414,9 +426,12 @@ fn scan_automatic_cues<A: RegionAdmission>(
     let mut incomplete_regions = 0_usize;
 
     for (offset, byte) in input.iter().copied().take(scan_length).enumerate() {
-        if is_encoding_byte(byte) {
+        let class = CUE_CLASS_LUT[usize::from(byte)];
+        if class == CUE_ENCODING {
             open_encoding_run.get_or_insert(offset);
-        } else if let Some(start) = open_encoding_run.take() {
+            continue;
+        }
+        if let Some(start) = open_encoding_run.take() {
             let range = ByteRange { start, end: offset };
             if range.start != 0 || range.end != input.len() {
                 add_candidate(
@@ -429,8 +444,8 @@ fn scan_automatic_cues<A: RegionAdmission>(
                 )?;
             }
         }
-
-        if let Some(delimiter_index) = delimiter_index(byte) {
+        if class != 0 {
+            let delimiter_index = usize::from(class - 1);
             let previous = delimiter_offsets.get(delimiter_index).copied().flatten();
             if let Some(previous) = previous {
                 let range = ByteRange {
@@ -508,21 +523,51 @@ fn prefix_slice<A: RegionAdmission>(
     Ok(())
 }
 
-const fn is_encoding_byte(byte: u8) -> bool {
-    byte.is_ascii_alphanumeric() || matches!(byte, b'+' | b'/' | b'=' | b'-' | b'_')
-}
-
 const DELIMITERS: [u8; 7] = *b":|;,\n\r\t";
+const CUE_ENCODING: u8 = 0x80;
 
+#[expect(
+    clippy::indexing_slicing,
+    reason = "const initialization loop bounds index strictly below 256"
+)]
+const CUE_CLASS_LUT: [u8; 256] = {
+    let mut table = [0_u8; 256];
+    let mut index = 0_usize;
+    while index < 256 {
+        #[expect(
+            clippy::cast_possible_truncation,
+            reason = "loop index is bounded below 256"
+        )]
+        let byte = index as u8;
+        table[index] =
+            if byte.is_ascii_alphanumeric() || matches!(byte, b'+' | b'/' | b'=' | b'-' | b'_') {
+                CUE_ENCODING
+            } else {
+                match byte {
+                    b':' => 1,
+                    b'|' => 2,
+                    b';' => 3,
+                    b',' => 4,
+                    b'\n' => 5,
+                    b'\r' => 6,
+                    b'\t' => 7,
+                    _ => 0,
+                }
+            };
+        index += 1;
+    }
+    table
+};
+
+#[expect(
+    clippy::indexing_slicing,
+    reason = "every u8 indexes the 256-entry cue classification table"
+)]
 const fn delimiter_index(byte: u8) -> Option<usize> {
-    match byte {
-        b':' => Some(0),
-        b'|' => Some(1),
-        b';' => Some(2),
-        b',' => Some(3),
-        b'\n' => Some(4),
-        b'\r' => Some(5),
-        b'\t' => Some(6),
-        _ => None,
+    let class = CUE_CLASS_LUT[byte as usize];
+    if class != 0 && class != CUE_ENCODING {
+        Some((class - 1) as usize)
+    } else {
+        None
     }
 }

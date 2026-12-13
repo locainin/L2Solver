@@ -14,19 +14,18 @@ use l2_active_linux::{InterfaceSelector, VlanInfo};
 use serde::Serialize;
 
 use super::{
-    ActiveOutcome, Error, OutputFormat,
+    ActiveOutcome, Error, OutputFormat, format_mac,
     interface_view::InterfaceView,
-    mac::format_mac,
-    neighbor_output::{evidence, status_name},
-    report_common::{self, LimitsView, QualityView, SendMode},
+    report_common::{
+        self, CapturedFrameView, ProbeHeader, expected_match_label, map_entries, neighbor_evidence,
+        neighbor_status_name,
+    },
 };
 
 const LIMITATION: &str = "ARP replies are unauthenticated and do not establish freshness or protection; link state and queue readiness are sampled and cannot exclude brief outages, prior loss, or later arrivals";
 
 #[derive(Serialize)]
-struct Scope<'a> {
-    #[serde(flatten)]
-    interface: InterfaceView<'a>,
+struct Scope {
     source_ip: Ipv4Addr,
     source_mac: String,
     target: Ipv4Addr,
@@ -37,24 +36,15 @@ struct Scope<'a> {
 struct Reply {
     mac: String,
     matches_expected: Option<bool>,
-    captured_bytes: usize,
-    original_bytes: u32,
-    frame_hex: String,
+    #[serde(flatten)]
+    frame: CapturedFrameView,
 }
 
 #[derive(Serialize)]
-struct Report<'a> {
-    operation: &'static str,
-    status: &'static str,
-    completion: &'static str,
-    scope: Scope<'a>,
-    limits: LimitsView,
-    #[serde(flatten)]
-    quality: QualityView,
+struct Body {
     conflicting_identities: bool,
     authenticated: bool,
     replies: Vec<Reply>,
-    limitation: &'static str,
 }
 
 pub fn write(
@@ -66,15 +56,45 @@ pub fn write(
     format: OutputFormat,
     output: &mut impl Write,
 ) -> Result<ActiveOutcome, Error> {
-    let summary = report.summary();
-    let scope = InterfaceView::new(interface.name(), summary.interface(), vlan);
-    let evidence = evidence(report.status(), report.has_conflicting_identities());
-    let outcome = report_common::outcome(summary, SendMode::Single, evidence, close_error);
-    match format {
-        OutputFormat::Text => write_text(&scope, probe, report, close_error, outcome, output)?,
-        OutputFormat::Json => write_json(scope, probe, report, close_error, outcome, output)?,
-    }
-    Ok(outcome)
+    let header = ProbeHeader {
+        operation: "arp_probe",
+        status: neighbor_status_name(report.status()),
+        evidence: neighbor_evidence(report.status(), report.has_conflicting_identities()),
+        interface,
+        vlan,
+        limits: probe.limits(),
+        summary: report.summary(),
+        close_error,
+        limitation: LIMITATION,
+    };
+    report_common::write_probe(
+        &header,
+        format,
+        output,
+        |scope, outcome, output| write_text(scope, probe, report, close_error, outcome, output),
+        || {
+            let replies = map_entries(report.observations(), |observation| {
+                Ok(Reply {
+                    mac: format_mac(observation.mac().bytes()),
+                    matches_expected: report.expected_match(observation.mac()),
+                    frame: CapturedFrameView::new(observation.frame())?,
+                })
+            })?;
+            Ok((
+                Scope {
+                    source_ip: probe.source_ip(),
+                    source_mac: format_mac(probe.source_mac().bytes()),
+                    target: probe.target(),
+                    expected_mac: probe.expected().map(|mac| format_mac(mac.bytes())),
+                },
+                Body {
+                    conflicting_identities: report.has_conflicting_identities(),
+                    authenticated: false,
+                    replies,
+                },
+            ))
+        },
+    )
 }
 
 fn write_text(
@@ -105,7 +125,7 @@ fn write_text(
     writeln!(
         output,
         "Status: {}  completion: {}  stop: {}",
-        status_name(report.status()),
+        neighbor_status_name(report.status()),
         report_common::completion_name(outcome),
         report_common::stop_name(summary.stop_reason())
     )
@@ -116,11 +136,7 @@ fn write_text(
             output,
             "Reply: {}  expected match: {}",
             format_mac(observation.mac().bytes()),
-            match report.expected_match(observation.mac()) {
-                Some(true) => "yes",
-                Some(false) => "no",
-                None => "not specified",
-            }
+            expected_match_label(report.expected_match(observation.mac()))
         )
         .map_err(Error::Output)?;
     }
@@ -133,51 +149,5 @@ fn write_text(
             "no"
         }
     )
-    .map_err(Error::Output)?;
-    writeln!(output, "{LIMITATION}").map_err(Error::Output)
-}
-
-fn write_json(
-    scope: InterfaceView<'_>,
-    probe: &ArpProbe,
-    report: &ArpReport,
-    close_error: Option<&io::Error>,
-    outcome: ActiveOutcome,
-    output: &mut impl Write,
-) -> Result<(), Error> {
-    let summary = report.summary();
-    let mut replies = Vec::new();
-    replies
-        .try_reserve_exact(report.observations().len())
-        .map_err(|_| Error::Allocation)?;
-    for observation in report.observations() {
-        let frame = observation.frame();
-        replies.push(Reply {
-            mac: format_mac(observation.mac().bytes()),
-            matches_expected: report.expected_match(observation.mac()),
-            captured_bytes: frame.captured_len(),
-            original_bytes: frame.metadata().original_len(),
-            frame_hex: report_common::frame_hex(frame.bytes())?,
-        });
-    }
-    let value = Report {
-        operation: "arp_probe",
-        status: status_name(report.status()),
-        completion: report_common::completion_name(outcome),
-        scope: Scope {
-            interface: scope,
-            source_ip: probe.source_ip(),
-            source_mac: format_mac(probe.source_mac().bytes()),
-            target: probe.target(),
-            expected_mac: probe.expected().map(|mac| format_mac(mac.bytes())),
-        },
-        limits: LimitsView::new(probe.limits()),
-        quality: QualityView::new(summary, close_error),
-        conflicting_identities: report.has_conflicting_identities(),
-        authenticated: false,
-        replies,
-        limitation: LIMITATION,
-    };
-    serde_json::to_writer(&mut *output, &value).map_err(Error::Json)?;
-    writeln!(output).map_err(Error::Output)
+    .map_err(Error::Output)
 }

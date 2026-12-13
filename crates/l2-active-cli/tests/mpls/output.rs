@@ -19,10 +19,7 @@ const DESTINATION: [u8; 6] = [2, 0, 0, 0, 0, 1];
 fn mpls_output_shows_label_facts_and_redacts_payload_and_backend_errors()
 -> Result<(), Box<dyn Error>> {
     let limits = Limits::new(Duration::from_millis(30), 8, 4_096)?;
-    let mut link = SensitiveLink {
-        identity: fixture::identity()?,
-        frames: [fixture::captured(VALID)?, fixture::captured(MNA)?].into(),
-    };
+    let mut link = SensitiveLink::frames(&[VALID, MNA])?;
     let report = MplsMonitor::new(DESTINATION, Some(101), limits)?
         .run(&mut link, &AtomicBool::new(false))?;
     let selector = InterfaceSelector::new("test0")?;
@@ -126,10 +123,7 @@ fn assert_mpls_json(text: &str) -> Result<(), Box<dyn Error>> {
 #[test]
 fn mpls_raw_evidence_is_only_emitted_when_explicitly_requested() -> Result<(), Box<dyn Error>> {
     let limits = Limits::new(Duration::from_millis(30), 8, 4_096)?;
-    let mut link = SensitiveLink {
-        identity: fixture::identity()?,
-        frames: [fixture::captured(VALID)?].into(),
-    };
+    let mut link = SensitiveLink::frames(&[VALID])?;
     let report =
         MplsMonitor::new(DESTINATION, None, limits)?.run(&mut link, &AtomicBool::new(false))?;
     let selector = InterfaceSelector::new("test0")?;
