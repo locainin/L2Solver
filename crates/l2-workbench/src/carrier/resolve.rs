@@ -22,6 +22,29 @@ struct MappingSlot {
     output_offset: usize,
 }
 
+/// Verify that exact source mappings reconstruct the retained bytes for every sample
+///
+/// # Errors
+/// Rejects invalid samples or mappings, changed sources, and any retained-byte disagreement
+pub fn verify_sample_bytes(
+    sources: &mut [SourceReader],
+    samples: &[Sample<'_>],
+    expected: &[&[u8]],
+) -> Result<(), CarrierError> {
+    if samples.len() != expected.len() {
+        return Err(CarrierError::SampleContentMismatch);
+    }
+    let resolved = resolve_samples(sources, samples)?;
+    if resolved
+        .iter()
+        .zip(expected)
+        .any(|(sample, expected)| sample.bytes != *expected)
+    {
+        return Err(CarrierError::SampleContentMismatch);
+    }
+    Ok(())
+}
+
 pub(super) fn resolve_samples(
     sources: &mut [SourceReader],
     samples: &[Sample<'_>],

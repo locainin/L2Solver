@@ -246,6 +246,11 @@ pub(super) fn first_external_reference(recipe: &Recipe) -> Option<OperandLocatio
         })
 }
 
+/// Report whether one recipe binds any operand to its selected input node
+pub fn has_selected_input_reference(recipe: &Recipe) -> bool {
+    first_selected_input_reference(recipe).is_some()
+}
+
 pub(super) fn first_selected_input_reference(recipe: &Recipe) -> Option<OperandLocation> {
     recipe
         .steps
