@@ -232,3 +232,41 @@ fn cdp_rejects_partial_power_levels() {
         ])
     );
 }
+
+#[test]
+fn mst_config_and_master_omit_region_identity() {
+    for opaque in [41, 79] {
+        let result = review(&[
+            LLC,
+            &[0, 0, 3, 2],
+            &[0; 32],
+            &[0, 80, 0],
+            &[opaque; 32],
+            &[1, 2],
+            &[opaque; 16],
+            &[0, 0, 1, 3],
+            &[opaque; 8],
+            &[7, 128],
+            &[0; 15],
+        ]);
+        assert_eq!(result.get("mstp.config_revision"), Some(&258));
+        assert_eq!(result.get("mstp.internal_root_cost"), Some(&259));
+        assert_eq!(result.get("mstp.master_count"), Some(&1));
+        assert!(!result.values().any(|&v| v == u64::from(opaque)));
+    }
+}
+
+#[test]
+fn pvst_origin_checks_reserved_values() {
+    for (origin, valid) in [(0_u16, 0), (1, 1), (4094, 1), (4095, 0), (4097, 0)] {
+        let result = review(&[
+            SNAP,
+            &[1, 11],
+            &[0; 35],
+            &[0, 0, 0, 2],
+            &origin.to_be_bytes(),
+        ]);
+        assert_eq!(result.get("pvst.origin_valid"), Some(&valid));
+    }
+    assert!(review(&[SNAP, &[1, 11], &[0; 35], &[0, 0, 0, 2, 1]]).is_empty());
+}
