@@ -2,10 +2,12 @@
 
 use std::num::NonZeroU8;
 
+use l2_codecs::checksum::{VrrpChecksumScope, verify_vrrp_v3_checksum};
+use l2_codecs::{FirstHopError, IpFamily, VRRP_HEADER_LEN, decode_vrrp_frame};
 use l2_core::{EthernetFrame, FrameField};
 use l2_discovery::{FingerprintStatus, Protocol};
 use l2_onpath::MacAddress;
-use smoltcp::wire::{Ipv4Packet, checksum};
+use smoltcp::wire::Ipv4Packet;
 
 use crate::validate_ipv4_target;
 
@@ -14,7 +16,6 @@ use super::{VrrpAdvertisement, VrrpEvidence, VrrpMalformed};
 const DESTINATION_MAC: [u8; 6] = [1, 0, 0x5e, 0, 0, 0x12];
 const DESTINATION_IP: [u8; 4] = [224, 0, 0, 18];
 const ETHERNET_HEADER: usize = 14;
-const VRRP_HEADER: usize = 8;
 
 pub(super) fn classify(bytes: &[u8], selected: Option<NonZeroU8>) -> Option<VrrpEvidence> {
     let frame = l2_core::decode(bytes).ok()?;
@@ -98,37 +99,27 @@ fn advertisement(
         return Ok(VrrpEvidence::UnsupportedVersion(version));
     }
     validate_fingerprint(frame)?;
-    let (fixed, _) = body
-        .split_first_chunk::<VRRP_HEADER>()
-        .ok_or(VrrpMalformed::Truncated)?;
-    let [
-        _,
-        identifier,
-        priority,
-        count,
-        interval_high,
-        interval_low,
-        _,
-        _,
-    ] = *fixed;
-    let vrid = NonZeroU8::new(identifier).ok_or(VrrpMalformed::Header)?;
-    let count = usize::from(count);
-    let interval = u16::from_be_bytes([interval_high, interval_low]) & 0x0fff;
-    let message_len = VRRP_HEADER + count * 4;
+    let decoded = decode_vrrp_frame(body, IpFamily::V4).map_err(|err| match err {
+        FirstHopError::Truncated => VrrpMalformed::Truncated,
+        FirstHopError::Malformed | FirstHopError::Unsupported => VrrpMalformed::Header,
+    })?;
+    let vrid = NonZeroU8::new(decoded.virtual_router_id).ok_or(VrrpMalformed::Header)?;
+    let count = decoded.addresses.len();
+    let message_len = VRRP_HEADER_LEN + count * 4;
     let message = body.get(..message_len).ok_or(VrrpMalformed::Truncated)?;
     // RFC 9568 checks the VRRP message alone, without an IPv4 pseudo-header
-    if checksum::data(message) != u16::MAX {
+    if !verify_vrrp_v3_checksum(message, VrrpChecksumScope::Ipv4) {
         return Err(VrrpMalformed::Checksum);
     }
     // The candidate scope excludes VLAN tags, so the Ethernet header is fixed
-    let addresses_start = ETHERNET_HEADER + header_len + VRRP_HEADER;
+    let addresses_start = ETHERNET_HEADER + header_len + VRRP_HEADER_LEN;
     let addresses_end = addresses_start + count * 4;
     Ok(VrrpEvidence::Advertisement(VrrpAdvertisement {
         source_ip: ip.src_addr(),
         source_mac,
         vrid,
-        priority,
-        interval_centiseconds: interval,
+        priority: decoded.priority,
+        interval_centiseconds: decoded.max_adver_int,
         addresses: addresses_start..addresses_end,
         trailing_ip_bytes: body.len() - message_len,
     }))

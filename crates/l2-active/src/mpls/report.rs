@@ -64,12 +64,13 @@ pub struct MplsLabel {
 }
 
 impl MplsLabel {
-    pub(super) const fn from_bytes([first, second, third, ttl]: [u8; 4]) -> Self {
+    pub(super) const fn from_bytes(bytes: [u8; 4]) -> Self {
+        let decoded = l2_codecs::mpls::MplsLabel::from_bytes(bytes);
         Self {
-            value: (first as u32) << 12 | (second as u32) << 4 | (third as u32) >> 4,
-            traffic_class: (third >> 1) & 7,
-            bottom_of_stack: third & 1 != 0,
-            ttl,
+            value: decoded.value(),
+            traffic_class: decoded.traffic_class(),
+            bottom_of_stack: decoded.bottom_of_stack(),
+            ttl: decoded.ttl(),
         }
     }
 

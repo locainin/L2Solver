@@ -32,7 +32,7 @@ pub fn decode_cdp(input: &[u8], limits: CdpLimits) -> Result<CdpFrame<'_>, CdpEr
     if !matches!(version, 1 | 2) {
         return Err(CdpError::UnsupportedVersion { version });
     }
-    if !checksum_valid(input) {
+    if !crate::checksum::verify_cdp_checksum(input) {
         return Err(CdpError::InvalidChecksum);
     }
     let (device, port, capabilities_raw, tlv_count) = decode_fields(remaining, limits)?;
@@ -137,24 +137,4 @@ const fn record_identity<'a>(
     }
     *slot = Some(field);
     Ok(())
-}
-
-fn checksum_valid(input: &[u8]) -> bool {
-    let (pairs, remainder) = input.as_chunks::<2>();
-    let mut sum = 0_u32;
-    for pair in pairs {
-        sum += u32::from(u16::from_be_bytes(*pair));
-    }
-    if let [last] = remainder {
-        // The CDP odd-byte rule sign-extends the final octet before reduction
-        sum += if *last >= 0x80 {
-            0xff00 | u32::from(*last - 1)
-        } else {
-            u32::from(*last)
-        };
-    }
-    while sum >> 16 != 0 {
-        sum = (sum & 0xffff) + (sum >> 16);
-    }
-    sum == 0xffff
 }
