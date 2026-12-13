@@ -132,6 +132,12 @@ pub enum ActiveCommand {
         #[command(subcommand)]
         command: VlanCommand,
     },
+    /// Verify Layer-2 isolation between two controlled interfaces with signed canaries
+    Canary {
+        /// Select the authenticated canary operation
+        #[command(subcommand)]
+        command: CanaryCommand,
+    },
 }
 
 /// Interface selection for a read-only capability query
@@ -166,15 +172,99 @@ pub struct ArpLabArgs {
 /// Supported bounded DHCP operations
 #[derive(Clone, Debug, Eq, PartialEq, Subcommand)]
 pub enum DhcpCommand {
-    /// Send one DHCP Discover and collect correlated offers
+    /// Send one `DHCPv4` Discover and collect correlated offers
     Probe(DhcpProbeArgs),
+    /// Send one `DHCPv6` Solicit and collect correlated Advertise responses
+    ProbeV6(Dhcpv6ProbeArgs),
 }
 
-/// Supported bounded IPv6 neighbor operations
+/// Supported bounded IPv6 neighbor and router discovery operations
 #[derive(Clone, Debug, Eq, PartialEq, Subcommand)]
 pub enum NdpCommand {
     /// Send one neighbor solicitation and collect advertisements
     Probe(NdpProbeArgs),
+    /// Send one IPv6 Router Solicitation and collect Router Advertisements
+    RouterProbe(RouterProbeArgs),
+}
+
+/// Supported authenticated two-interface canary operations
+#[derive(Clone, Debug, Eq, PartialEq, Subcommand)]
+pub enum CanaryCommand {
+    /// Transmit one signed canary on a source interface and verify receipt on a target interface
+    Assess(CanaryAssessArgs),
+}
+
+/// Expected isolation behavior between source and receive interfaces
+#[derive(Clone, Copy, Debug, Eq, PartialEq, ValueEnum)]
+pub enum CanaryExpectation {
+    /// Expect the canary not to reach the receive interface
+    Isolated,
+    /// Expect the canary to arrive on the receive interface
+    Reachable,
+}
+
+/// Two controlled interfaces and isolation expectations for an authenticated canary test
+#[derive(Clone, Debug, Eq, Args, PartialEq)]
+pub struct CanaryAssessArgs {
+    /// Interface that transmits the HMAC-authenticated canary frame
+    #[arg(long, value_name = "INTERFACE", value_parser = interface_selector)]
+    pub source_interface: InterfaceSelector,
+
+    /// Interface monitored for cryptographic arrival of the canary frame
+    #[arg(long, value_name = "INTERFACE", value_parser = interface_selector)]
+    pub receive_interface: InterfaceSelector,
+
+    /// Expected reachability between the two interfaces
+    #[arg(long, value_enum, default_value = "isolated")]
+    pub expect: CanaryExpectation,
+
+    /// Address the canary directly to the receive interface's MAC instead of broadcast
+    #[arg(long)]
+    pub unicast: bool,
+
+    /// Shared helper selection and finite observation budgets
+    #[command(flatten)]
+    pub session: SessionArgs,
+}
+
+/// Link-local IPv6 router discovery arguments
+#[derive(Clone, Debug, Eq, Args, PartialEq)]
+pub struct RouterProbeArgs {
+    /// Explicit interface carrying the Router Solicitation
+    #[arg(long, value_name = "INTERFACE", value_parser = interface_selector)]
+    pub interface: InterfaceSelector,
+
+    /// Select a specific link-local IPv6 source when multiple exist
+    #[arg(long, value_name = "IPV6")]
+    pub source_ip: Option<Ipv6Addr>,
+
+    /// Compare responding router MAC addresses with this allowlist; repeat for multiple routers
+    #[arg(long, value_name = "MAC", value_parser = mac_address)]
+    pub expected_router: Vec<MacAddress>,
+
+    /// Shared helper selection and finite observation budgets
+    #[command(flatten)]
+    pub session: SessionArgs,
+}
+
+/// Link-local `DHCPv6` discovery arguments
+#[derive(Clone, Debug, Eq, Args, PartialEq)]
+pub struct Dhcpv6ProbeArgs {
+    /// Explicit interface carrying the `DHCPv6` Solicit
+    #[arg(long, value_name = "INTERFACE", value_parser = interface_selector)]
+    pub interface: InterfaceSelector,
+
+    /// Select a specific link-local IPv6 source when multiple exist
+    #[arg(long, value_name = "IPV6")]
+    pub source_ip: Option<Ipv6Addr>,
+
+    /// Compare responding `DHCPv6` server MAC addresses with this allowlist; repeat for multiple
+    #[arg(long, value_name = "MAC", value_parser = mac_address)]
+    pub expected_server: Vec<MacAddress>,
+
+    /// Shared helper selection and finite observation budgets
+    #[command(flatten)]
+    pub session: SessionArgs,
 }
 
 /// Supported receive-only operations
