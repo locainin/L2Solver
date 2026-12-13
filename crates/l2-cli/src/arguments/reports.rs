@@ -30,7 +30,11 @@ pub enum ReportsCommand {
     /// Verify a retrieved report before saving to a new local file
     Download { id: String, path: PathBuf },
     /// Browse published reports with a limited command vocabulary
-    Shell,
+    Shell {
+        /// Emit one JSON record per command without terminal prompts
+        #[arg(long)]
+        json: bool,
+    },
     /// Verify a saved report against an expected SHA-256 ID
     Verify { id: String, path: PathBuf },
     /// Verify a fixed report from SSH standard input before saving to a new file
