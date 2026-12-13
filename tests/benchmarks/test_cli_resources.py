@@ -340,6 +340,21 @@ def test_diverse_cycle(tmp_path):
     assert types == ["0800", "0806", "88cc", "8100", "888e", "86dd"] * 2
 
 
+def test_heaptrack_summary(tmp_path):
+    from benchmarks.cli_heap import summary
+
+    stacks = tmp_path / "stacks"
+    stacks.write_text("main;allocate buffer; 100\nmain;read; 30\n")
+    report = "calls to allocation functions: 42 (42/s)\n"
+    assert summary(report, stacks, 3) == {
+        "allocations": 42,
+        "peak_heap_bytes": 130,
+        "allocations_per_frame": 14,
+    }
+    with pytest.raises(ValueError):
+        summary("", stacks, 3)
+
+
 def test_baseline_caps_build_growth(tmp_path, monkeypatch):
     baseline = tmp_path / "reference.json"
     baseline.write_text(
@@ -385,6 +400,43 @@ def test_snapshot_rejects_linked_source(tmp_path):
     (root / "crates" / "linked").symlink_to(tmp_path)
     with pytest.raises(ValueError, match="linked"):
         profile.snapshot(root, tmp_path / "copy")
+
+
+def test_heap_traces(tmp_path):
+    import os
+    import shutil
+
+    if not shutil.which("heaptrack") or not shutil.which("heaptrack_print"):
+        pytest.skip("heaptrack tools unavailable")
+
+    binary = os.environ.get("L2SOLVER_BENCH_BINARY")
+    if not binary:
+        pytest.skip("set L2SOLVER_BENCH_BINARY for heaptrack smoke")
+    traces = tmp_path / "profiles"
+    command = [
+        sys.executable,
+        "-m",
+        "benchmarks.cli_resources",
+        "--binary",
+        binary,
+        "--records",
+        "13",
+        "--heap-dir",
+        str(traces),
+    ]
+    sample = json.loads(subprocess.check_output(command))["prebuilt"]
+    if "workbench" in sample["features"]:
+        assert "skipped" in sample["heap"]
+    else:
+        assert sample["heap"]["diverse"]["allocations_per_frame"] > 0
+        assert sample["aggregate"]["heap"]["peak_heap_bytes"] > 0
+        assert {p.stem for p in traces.iterdir()} == {
+            "prebuilt-mixed",
+            "prebuilt-multi",
+            "prebuilt-diverse",
+            "prebuilt-aggregate",
+        }
+    assert subprocess.run(command, check=False, capture_output=True).returncode == 2
 
 
 @pytest.mark.parametrize(
