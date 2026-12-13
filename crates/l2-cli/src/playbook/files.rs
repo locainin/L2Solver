@@ -42,7 +42,12 @@ fn hash_file(path: &Path, limit: u64) -> Result<String> {
 }
 
 fn verify_bytes(path: &Path, bytes: &[u8]) -> Result<()> {
-    if hash_file(path, u64::try_from(bytes.len())?)? != digest(bytes) {
+    let limit = u64::try_from(bytes.len())?;
+    let mut existing = Vec::with_capacity(bytes.len());
+    let read = input::regular_no_follow(path)?
+        .take(limit + 1)
+        .read_to_end(&mut existing)?;
+    if read != bytes.len() || existing != bytes {
         return Err(format!("{} differs from expected result", path.display()).into());
     }
     Ok(())
@@ -126,7 +131,16 @@ impl Job<'_> {
         }
         let path = self.run.stage.join(&self.step.output);
         let result = self.render(&path)?;
-        let sha256 = hash_file(&path, limit)?;
+        // Only hash step outputs when resume checkpoints, manifests, or HTML summaries consume digests
+        let sha256 = if self.run.plan.resume
+            || self.run.plan.manifest.is_some()
+            || self.run.plan.summary.is_some()
+        {
+            hash_file(&path, limit)?
+        } else {
+            check_size(&path, limit)?;
+            String::new()
+        };
         // A changing source cannot be committed under its old fingerprint
         if !inputs.is_empty() && self.inputs()? != inputs {
             return Err("playbook input changed during step".into());

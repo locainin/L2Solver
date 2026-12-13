@@ -111,9 +111,9 @@ def test_canonical_payload(fake_tools):
     payload = base / "output/payload"
     assert sorted(path.name for path in payload.iterdir()) == sorted([
         "l2solver", "l2solver-active", "l2solver-active-helper", "l2-capture-helper",
-        "bash", "zsh", "fish", "NOTICE-JEMALLOC.txt", "receipt.json",
+        "bash", "zsh", "fish", "NOTICE-JEMALLOC", "receipt.json",
     ])
-    assert (payload / "NOTICE-JEMALLOC.txt").read_bytes() == (ROOT / "NOTICE-JEMALLOC.txt").read_bytes()
+    assert (payload / "NOTICE-JEMALLOC").read_bytes() == (ROOT / "NOTICE-JEMALLOC").read_bytes()
     assert all(
         (payload / name).stat().st_mode & 0o777 == 0o644
         for name in ("l2solver", "l2solver-active", "l2solver-active-helper")
@@ -129,8 +129,8 @@ def test_canonical_payload(fake_tools):
     assert "--release" in build and "--locked" in build and "--bins" in build
     assert all(package in build for package in ("l2-cli", "l2-active-cli", "l2-active-linux"))
     features = build.index("--features")
-    assert build[features + 1] == "l2-cli/workbench,l2-cli/live,l2-cli/tui,l2-cli/playbook,l2-cli/daemon"
-    assert receipt_profile(payload) == ("production", ["daemon", "live", "playbook", "tui", "workbench"])
+    assert build[features + 1] == "l2-cli/workbench,l2-cli/live,l2-cli/playbook,l2-cli/daemon"
+    assert receipt_profile(payload) == ("production", ["daemon", "live", "playbook", "workbench"])
     assert "--all-features" not in build
     assert not any(command[0] == "sudo" for command in recorded)
     for directive in (
@@ -207,7 +207,7 @@ def test_staged_main_drives_receipt_and_completion(fake_tools):
     base, _ = fake_tools
     result = invoke_installer(fake_tools, extra_env={"L2_TEST_SWAP_DURING_COPY": "1"})
     assert result.returncode == 0, result.stderr
-    assert (base / "output/payload/bash").read_text().strip() == "bash:daemon,live,playbook,tui,workbench"
+    assert (base / "output/payload/bash").read_text().strip() == "bash:daemon,live,playbook,workbench"
     assert json.loads((base / "output/payload/receipt.json").read_text())["version"] == "fixture 1"
 
 
@@ -257,7 +257,7 @@ def test_profile_round_trip(fake_tools, installer, fake_capabilities):
     base, _ = fake_tools
     prefix = base / "prefix"
     generations = {}
-    for profile, features in (("reporting", []), ("lean", ["live"]), ("production", ["daemon", "live", "playbook", "tui", "workbench"])):
+    for profile, features in (("reporting", []), ("lean", ["live"]), ("production", ["daemon", "live", "playbook", "workbench"])):
         result = invoke_installer(fake_tools, "--profile", profile)
         assert result.returncode == 0, result.stderr
         output = (base / "output").rename(base / profile)

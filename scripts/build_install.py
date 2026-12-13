@@ -18,7 +18,7 @@ import system_install
 
 BINARIES = system_install.BINARIES
 PROFILES = {
-    "production": ("workbench", "live", "tui", "playbook", "daemon"),
+    "production": ("workbench", "live", "playbook", "daemon"),
     "lean": ("live",),
     "reporting": (),
 }
@@ -55,7 +55,7 @@ def main():
         ),
     )
     parser.add_argument("--profile", choices=PROFILES, default="production",
-                        help="CLI features: production (default) includes workbench, live, tui, playbook and daemon; "
+                        help="CLI features: production (default) includes workbench, live, playbook and daemon; "
                              "lean enables only live; reporting enables none. Legacy commands remain available.")
     parser.add_argument("--output", type=Path, required=True, help="new directory for payload and proposed manifest")
     parser.add_argument("--prefix", type=Path, default=Path("/usr/local"), help="intended prefix for completion suggestions; default /usr/local")
@@ -173,7 +173,7 @@ def build_payload(before, workspace, profile):
     binary = payload / "l2solver"
     for shell in ("bash", "zsh", "fish"):
         (payload / shell).write_text(output(str(binary), "completions", shell) + "\n")
-    shutil.copyfile(ROOT / "NOTICE-JEMALLOC.txt", payload / "NOTICE-JEMALLOC.txt")
+    shutil.copyfile(ROOT / "NOTICE-JEMALLOC", payload / "NOTICE-JEMALLOC")
     receipt = {
         **after,
         "source_dirty": before["source_dirty"] or after["source_dirty"],

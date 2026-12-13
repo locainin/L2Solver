@@ -94,9 +94,6 @@ enum TopCommand {
     Operations(super::Operations),
     /// Run a bounded active network operation
     Active(l2_active_cli::ActiveArgs),
-    #[cfg(feature = "tui")]
-    /// Review up to eight saved captures or bounded live interfaces in tabs
-    Tui(DashboardSources),
     /// Combine two to sixteen labeled wired or Wi-Fi assessment reports
     Aggregate(super::AggregateOptions),
     #[cfg(all(target_os = "linux", feature = "daemon"))]
@@ -243,61 +240,6 @@ struct RefineArgs {
     source_read_limit: u64,
     #[command(flatten)]
     recovery: RecoveryOptions,
-}
-
-#[cfg(feature = "tui")]
-#[derive(Debug, Args)]
-struct DashboardSources {
-    /// One to eight saved captures, with stdin reserved for keyboard controls
-    #[arg(value_name = "CAPTURE", conflicts_with_all = ["interface", "duration", "packets"])]
-    captures: Vec<PathBuf>,
-    /// Repeat for each interface, all using the same per-interface limit
-    #[arg(short = 'i', long, value_name = "INTERFACE")]
-    interface: Vec<String>,
-    #[arg(long, value_parser = value::duration, requires = "interface", conflicts_with = "packets")]
-    duration: Option<Duration>,
-    #[arg(long, value_parser = value::packets, requires = "interface")]
-    packets: Option<u32>,
-}
-
-#[cfg(feature = "tui")]
-impl DashboardSources {
-    fn finish(self) -> Result<Vec<SurveyInput>, clap::Error> {
-        fn check<T: Eq + std::hash::Hash>(sources: &[T]) -> Result<(), clap::Error> {
-            if !(1..=8).contains(&sources.len())
-                || sources
-                    .iter()
-                    .collect::<std::collections::HashSet<_>>()
-                    .len()
-                    != sources.len()
-            {
-                return Err(usage_error(
-                    "expected one to eight distinct dashboard sources",
-                ));
-            }
-            Ok(())
-        }
-        if self.interface.is_empty() {
-            check(&self.captures)?;
-            if self
-                .captures
-                .iter()
-                .any(|path| path == std::path::Path::new("-"))
-            {
-                return Err(usage_error(
-                    "the dashboard reserves stdin for keyboard controls",
-                ));
-            }
-            return Ok(self.captures.into_iter().map(SurveyInput::File).collect());
-        }
-        check(&self.interface)?;
-        let limit = value::limit(self.duration, self.packets).map_err(usage_error)?;
-        Ok(self
-            .interface
-            .into_iter()
-            .map(|interface| SurveyInput::Live { interface, limit })
-            .collect())
-    }
 }
 
 #[derive(Debug, Args)]
@@ -590,8 +532,6 @@ impl TopCommand {
         match self {
             Self::Active(arguments) => Ok(Command::Active(arguments)),
             Self::Operations(options) => Ok(Command::Operations(options)),
-            #[cfg(feature = "tui")]
-            Self::Tui(sources) => sources.finish().map(Command::Tui),
             Self::Aggregate(options) => Ok(Command::Aggregate(options)),
             #[cfg(all(target_os = "linux", feature = "daemon"))]
             Self::ReportStdio { report } => Ok(Command::ReportStdio { report }),

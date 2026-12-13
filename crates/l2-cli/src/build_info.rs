@@ -13,7 +13,6 @@ pub fn features() -> Vec<&'static str> {
         ("dev-fixtures", cfg!(feature = "dev-fixtures")),
         ("live", cfg!(feature = "live")),
         ("playbook", cfg!(feature = "playbook")),
-        ("tui", cfg!(feature = "tui")),
         ("workbench", cfg!(feature = "workbench")),
     ]
     .into_iter()

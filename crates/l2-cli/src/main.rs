@@ -76,8 +76,6 @@ mod survey;
 mod survey_report;
 #[cfg(feature = "live")]
 mod survey_stats;
-#[cfg(feature = "tui")]
-mod tui;
 mod wifi;
 mod wifi_report;
 #[cfg(feature = "workbench")]
@@ -126,8 +124,6 @@ fn execute(command: &Command, output: &mut impl Write) -> Result<RunOutcome, Box
         Command::Operations(options) => {
             operations::run(options, output).map(|()| RunOutcome::Completed)
         }
-        #[cfg(feature = "tui")]
-        Command::Tui(inputs) => tui::run(inputs),
         Command::Aggregate(options) => aggregate::execute(options, output).map(completion_outcome),
         #[cfg(all(target_os = "linux", feature = "daemon"))]
         Command::ReportStdio { report } => {
