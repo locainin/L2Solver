@@ -1,3 +1,7 @@
+#[expect(
+    dead_code,
+    reason = "shared endpoint fixtures also define unrelated flow constants"
+)]
 #[path = "../../crates/l2-workbench/tests/endpoint/support.rs"]
 mod fixtures;
 
@@ -28,11 +32,11 @@ pub fn write_seed_files(directory: &Path) -> Result<Vec<PathBuf>, Box<dyn Error>
 
 fn build_seed_files() -> Result<Vec<SeedFile>, Box<dyn Error>> {
     let mut usn_v3 = 1_u64.to_le_bytes().to_vec();
-    usn_v3.extend_from_slice(&fixtures::usn_v3_record(9, "seed-v3.bin")?);
+    usn_v3.extend_from_slice(&fixtures::usn_record(true, 9, "seed-v3.bin")?);
     Ok(vec![
         SeedFile {
             name: "usn-v2.bin",
-            bytes: fixtures::usn_v2_record(7, "seed-v2.bin")?,
+            bytes: fixtures::usn_record(false, 7, "seed-v2.bin")?,
         },
         SeedFile {
             name: "usn-v3-device-buffer.bin",
