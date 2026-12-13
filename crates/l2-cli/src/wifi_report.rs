@@ -22,7 +22,7 @@ pub struct Summary {
     pub truncated: u64,
     pub incomplete: u64,
     pub protected: u64,
-    #[serde(serialize_with = "l2_workbench::capture_collection::serialize")]
+    #[serde(serialize_with = "l2_audit::capture_collection::serialize")]
     pub source_collection: l2_pcap::CollectionSummary,
     // Offline reports omit this field because no live backend can populate it
     #[cfg(feature = "live")]
@@ -51,9 +51,7 @@ pub const fn collection_complete(
         && summary.incomplete == 0
         && !inventory.inventory_incomplete()
         && passive_tested
-        && !l2_workbench::capture_collection::reports_incomplete_collection(
-            summary.source_collection,
-        )
+        && !l2_audit::capture_collection::reports_incomplete_collection(summary.source_collection)
 }
 
 pub fn render_json(

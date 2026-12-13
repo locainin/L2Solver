@@ -62,6 +62,7 @@ impl<R> InputFile<R> {
         Self { inner, path }
     }
 
+    #[cfg(feature = "workbench")]
     pub(crate) fn into_inner(self) -> R {
         self.inner
     }
@@ -79,6 +80,7 @@ impl<R: Seek> Seek for InputFile<R> {
     }
 }
 
+#[cfg(feature = "workbench")]
 impl InputFile<File> {
     pub fn metadata(&self) -> io::Result<std::fs::Metadata> {
         with_path(&self.path, "inspect", self.inner.metadata())
@@ -131,6 +133,7 @@ pub fn regular_no_follow(path: &Path) -> io::Result<InputFile> {
     open_regular(path, true)
 }
 
+#[cfg(feature = "workbench")]
 /// Allocate a reusable read buffer while reporting allocation failure as an I/O error
 ///
 /// # Errors
