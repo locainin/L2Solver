@@ -150,11 +150,27 @@ impl Observation<'_> {
             Version::VrrpV3 => "vrrp_v3",
         };
         summary.count(name);
-        let Some(group) = periodic_group(version, body) else {
+        if let FrameField::EtherType(kind) = self.frame.field
+            && let Some(valid) = passive::payload_checksum(kind, self.frame.payload)
+        {
+            summary.count(match (self.protocol, valid) {
+                (Protocol::Hsrp, true) => "hsrp_checksum_valid",
+                (Protocol::Hsrp, false) => "hsrp_checksum_invalid",
+                (_, true) => "vrrp_checksum_valid",
+                (_, false) => "vrrp_checksum_invalid",
+            });
+        }
+        let Some((group, state)) = periodic_group(version, body) else {
             return;
         };
         let key = Key::Advertisement(self.scope, header.source, group);
-        summary.totals.intervals.advertisement(name, key, time);
+        if summary
+            .totals
+            .intervals
+            .advertisement(name, key, state, time)
+        {
+            summary.count("hsrp_state_change");
+        }
     }
 
     fn dhcp(self, summary: &mut Recorder<'_>, body: &[u8], time: Option<i128>) {
@@ -237,17 +253,17 @@ fn transaction(protocol: Protocol, scope: Scope, body: &[u8]) -> Option<(u8, Key
 }
 
 // Only hello packets define periodic HSRP intervals. Skip the bounded UDP header
-fn periodic_group(version: Version, body: &[u8]) -> Option<u16> {
+fn periodic_group(version: Version, body: &[u8]) -> Option<(u16, Option<u8>)> {
     match version {
         Version::HsrpV1 => {
             let hello = l2_codecs::decode_hsrp_v1(body.get(8..)?).ok()?;
-            (hello.opcode == 0).then_some(hello.group)
+            (hello.opcode == 0).then_some((hello.group, Some(hello.state)))
         }
         Version::HsrpV2 => {
             let hello = l2_codecs::decode_hsrp_v2(body.get(8..)?).ok()?;
-            (hello.opcode == 0).then_some(hello.group)
+            (hello.opcode == 0).then_some((hello.group, Some(hello.state)))
         }
-        Version::VrrpV2 | Version::VrrpV3 => Some(u16::from(*body.get(1)?)),
+        Version::VrrpV2 | Version::VrrpV3 => Some((u16::from(*body.get(1)?), None)),
     }
 }
 

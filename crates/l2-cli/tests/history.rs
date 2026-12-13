@@ -434,3 +434,49 @@ fn counts_valid_ttls_and_encapsulation_depth() -> Result<()> {
     );
     Ok(())
 }
+
+#[test]
+fn separates_checksum_evidence_and_transition_timing() -> Result<()> {
+    let mut hello = vec![1, 40, 2, 0, 4, 6, 0, 1];
+    hello.resize(42, 0);
+    let standby = udp(true, (2029, 2029), &hello)?;
+    *hello.get_mut(4).ok_or("state")? = 6;
+    let active = udp(true, (2029, 2029), &hello)?;
+    let data = capture([
+        (0, standby),
+        (1, active.clone()),
+        (4, active),
+        (
+            5,
+            ip(false, 112, &[49, 1, 100, 1, 0, 100, 0, 0, 1, 2, 3, 4])?,
+        ),
+    ])?;
+    let value = report(&data, &[])?;
+    assert_eq!(value.pointer("/events/hsrp_v2"), Some(&json!(3)));
+    assert_eq!(value.pointer("/events/hsrp_state_change"), Some(&json!(1)));
+    assert_eq!(
+        value.pointer("/timing/hsrp_v2/mean_ns"),
+        Some(&json!(2_000_000))
+    );
+    assert_eq!(
+        value.pointer("/timing/hsrp_v2/range_ns"),
+        Some(&json!(2_000_000))
+    );
+    assert_eq!(
+        value.pointer("/timing/hsrp_state_repeated/min_ns"),
+        Some(&json!(3_000_000))
+    );
+    assert_eq!(
+        value.pointer("/timing/hsrp_state_change/max_ns"),
+        Some(&json!(1_000_000))
+    );
+    assert_eq!(
+        value.pointer("/events/vrrp_checksum_invalid"),
+        Some(&json!(1))
+    );
+    assert_eq!(
+        value.pointer("/events/hsrp_checksum_invalid"),
+        Some(&json!(3))
+    );
+    Ok(())
+}
