@@ -2,6 +2,9 @@
 
 Run python -m benchmarks.cli_resources from the workspace root with GNU time
 and cached Cargo dependencies. Use --binary PATH to skip all builds.
+Use --matrix for all shipping combinations or --variant reporting
+--incremental l2-core --incremental l2-cli for private source edits.
+Save stdout for --baseline FILE to cap package counts and executable bytes.
 Max RSS is the largest individual process high-water mark reported by GNU
 time, not the sum of concurrently resident compiler processes.
 """
@@ -18,46 +21,28 @@ import time
 from datetime import UTC, datetime
 from pathlib import Path
 
+from benchmarks.cli_build import (
+    VARIANTS,
+    build_command,
+    dependencies,
+    edit_source,
+    snapshot,
+    verify_rebuild,
+)
 from benchmarks.cli_fixtures import KINDS, write_capture, write_pcapng
 from benchmarks.cli_reports import download
-from scripts.build_install import PROFILES
-
-VARIANTS = {**PROFILES, "workbench": ("workbench",)}
 
 ROOT = Path(__file__).resolve().parents[1]
 
 
-def build_command(directory, variant, jobs, profile):
-    command = [
-        "cargo",
-        "build",
-        "--locked",
-        "--offline",
-        "--jobs",
-        str(jobs),
-        "--target-dir",
-        str(directory / variant),
-        "-p",
-        "l2-cli",
-        "--bin",
-        "l2solver",
-        "--no-default-features",
-    ]
-    if features := VARIANTS[variant]:
-        command.extend(["--features", ",".join(features)])
-    if profile == "release":
-        command.append("--release")
-    return command
-
-
-def measure(command, directory, expected=0):
+def measure(command, directory, expected=0, *, cwd=None):
     # Keep child output separate from the timing data and the final JSON
     metrics = directory / "time.txt"
     with (directory / "stdout").open("wb") as output:
         start = time.perf_counter()
         process = subprocess.run(
             ["time", "-q", "-o", metrics, "-f", "%U %S %M", "--", *command],
-            cwd=ROOT,
+            cwd=cwd or ROOT,
             stdout=output,
             check=False,
             env={**os.environ, "LC_ALL": "C"},
@@ -137,11 +122,23 @@ def violations(report, minima, maxima):
     return failures
 
 
-def build(directory, variant, jobs, profile, sample):
+def build(directory, variant, jobs, profile, sample, crates=()):
+    root = snapshot(ROOT, directory / f"{variant}-source") if crates else ROOT
+    packages = dependencies(root, variant)
+    sample["dependencies"] = len(packages)
+    available = {line.split()[0] for line in packages} | {"l2-cli"}
+    for crate in crates:
+        if crate not in available or not (root / "crates" / crate / "src").is_dir():
+            raise ValueError(f"{crate} is not a workspace dependency of {variant}")
     command = build_command(directory, variant, jobs, profile)
-    sample["build"] = measure(command, directory)
+    sample["build"] = measure(command, directory, cwd=root)
     # Reuse exactly this target with unchanged sources for the no-op rebuild
-    sample["warm_build"] = measure(command, directory)
+    sample["warm_build"] = measure(command, directory, cwd=root)
+    for crate in crates:
+        edit_source(root, crate)
+        timing = measure([*command, "--message-format=json"], directory, cwd=root)
+        verify_rebuild(directory / "stdout", crate)
+        sample.setdefault("incremental", {})[crate] = timing
     return directory / variant / profile / "l2solver"
 
 
@@ -204,7 +201,7 @@ def binary_identity(binary):
     return stat.st_dev, stat.st_ino, stat.st_mtime_ns, stat.st_size
 
 
-def replay(binary, directory, args, sample):
+def replay(binary, directory, args, sample, variant):
     identity = binary_identity(binary)
     sample["binary_bytes"] = identity[-1]
     runtime = measure(
@@ -247,19 +244,40 @@ def run(args, directory):
             environment[tool] = subprocess.check_output(
                 [tool, "--version"], cwd=ROOT, text=True
             ).strip()
-    variants = (
-        ["prebuilt"] if args.binary else args.variant or ["reporting", "workbench"]
-    )
+    variants = ["prebuilt"] if args.binary else args.variant
     for variant in variants:
         sample = {}
         if args.binary:
             binary = args.binary.resolve(strict=True)
+            replay(binary, directory, args, sample, variant)
         else:
-            binary = build(directory, variant, args.jobs, args.profile, sample)
-            sample["features"] = list(VARIANTS[variant])
-        replay(binary, directory, args, sample)
+            # Reclaim each target before starting the next matrix entry
+            with tempfile.TemporaryDirectory(dir=directory) as name:
+                binary = build(
+                    Path(name),
+                    variant,
+                    args.jobs,
+                    args.profile,
+                    sample,
+                    args.incremental,
+                )
+                sample["features"] = list(VARIANTS[variant])
+                replay(binary, directory, args, sample, variant)
         results[variant] = sample
     return results
+
+
+def baseline_limits(path, variants, profile):
+    baseline = json.loads(path.read_text())
+    if not isinstance(baseline, dict) or baseline.get("profile") != profile:
+        raise ValueError("baseline needs the same build profile")
+    for variant in variants:
+        metrics = baseline.get(variant)
+        for key in ("dependencies", "binary_bytes"):
+            limit = metrics.get(key) if isinstance(metrics, dict) else None
+            if type(limit) is not int or limit < 0:
+                raise ValueError(f"invalid baseline for {variant}.{key}")
+            yield f"{variant}.{key}", limit
 
 
 def parse_args():
@@ -268,6 +286,16 @@ def parse_args():
     parser.add_argument("--jobs", type=positive, default=2)
     parser.add_argument("--profile", choices=("debug", "release"), default="debug")
     source = parser.add_mutually_exclusive_group()
+    source.add_argument(
+        "--matrix", action="store_true", help="build all shipping feature combinations"
+    )
+    parser.add_argument(
+        "--incremental",
+        action="append",
+        default=[],
+        metavar="CRATE",
+        help="rebuild after editing this crate in a private copy, repeat per crate",
+    )
     source.add_argument("--binary", type=Path)
     source.add_argument(
         "--variant",
@@ -289,7 +317,21 @@ def parse_args():
     parser.add_argument(
         "--max", type=budget, action="append", default=[], metavar="METRIC=VALUE"
     )
+    parser.add_argument(
+        "--baseline",
+        type=Path,
+        help="cap dependency count and executable size using a prior build JSON",
+    )
     args = parser.parse_args()
+    validate_paths(parser, args)
+    if args.suite and args.records < 3:
+        parser.error("--suite requires at least 3 records")
+    select_variants(parser, args)
+    apply_baseline(parser, args)
+    return args
+
+
+def validate_paths(parser, args):
     if (
         args.binary
         and args.history
@@ -297,12 +339,37 @@ def parse_args():
         and args.history.samefile(args.binary)
     ):
         parser.error("--history must be separate from --binary")
-    if args.suite and args.records < 3:
-        parser.error("--suite requires at least 3 records")
+    if (
+        args.baseline
+        and args.history
+        and args.history.exists()
+        and args.history.samefile(args.baseline)
+    ):
+        parser.error("--history must be separate from --baseline")
+
+
+def select_variants(parser, args):
+    if args.matrix:
+        args.variant = list(VARIANTS)
+    if args.incremental and (
+        args.binary or len(set(args.incremental)) != len(args.incremental)
+    ):
+        parser.error("--incremental requires builds and distinct crate names")
     if args.variant and len(set(args.variant)) != len(args.variant):
         parser.error("duplicate variant")
 
-    return args
+    if not args.binary and not args.variant:
+        args.variant = ["reporting", "workbench"]
+
+
+def apply_baseline(parser, args):
+    if args.baseline:
+        if args.binary:
+            parser.error("--baseline requires builds")
+        try:
+            args.max.extend(baseline_limits(args.baseline, args.variant, args.profile))
+        except (OSError, ValueError) as error:
+            parser.error(str(error))
 
 
 def main():
