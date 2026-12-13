@@ -68,6 +68,9 @@ def validate_report(report, records, kind="http"):
     malformed = (records + 1) // 2 if kind == "malformed" else 0
     arp = records // 3 if kind in ("mixed", "multi") else 0
     expected = records - malformed - arp
+    if kind == "diverse":
+        cycles, tail = divmod(records, 6)
+        expected = cycles * 3 + (tail >= 1) + (tail >= 4)
     if (
         any(type(n) is not int for n in [*frames, parsed])
         or frames != counts
@@ -150,49 +153,55 @@ def suite(binary, directory, records, sample):
     output = directory / "stdout"
     for kind in KINDS:
         path = directory / f"{kind}.pcapng"
+        command = [binary, "assess", path, "--format", "json"]
         timing = measure(
-            [binary, "assess", path, "--format", "json"],
+            command,
             directory,
             expected=3 if kind == "malformed" else 0,
         )
         validate_report(json.loads(output.read_bytes()), records, kind)
         sample[kind] = {
             **timing,
+            "cpu_percent": 100
+            * (timing["user_seconds"] + timing["system_seconds"])
+            / timing["wall_seconds"],
             "capture_bytes": path.stat().st_size,
             "records_per_second": records / timing["wall_seconds"],
         }
-        if kind != "malformed":
-            output.replace(directory / f"{kind}.json")
+        if kind == "diverse":
+            output.replace(directory / "diverse.json")
 
     sample["aggregate"] = aggregate(binary, directory, records)
     sample["reports"] = (
-        download(binary, directory / "mixed.json")
+        download(binary, directory / "diverse.json")
         if "daemon" in sample["features"]
         else {"skipped": "daemon feature absent"}
     )
 
 
 def aggregate(binary, directory, records):
-    mixed, multi = directory / "mixed.json", directory / "multi.json"
-    timing = measure(
-        [
-            binary,
-            "aggregate",
-            "--sensor",
-            f"mixed={mixed}",
-            "--sensor",
-            f"multi={multi}",
-        ],
-        directory,
-    )
+    # Saturate the sensor limit using separate files as required by the CLI
+    command = [binary, "aggregate"]
+    labels = [f"sensor-{i:02}" for i in range(16)]
+    data = (directory / "diverse.json").read_bytes()
+    for label in labels:
+        path = directory / f"{label}.json"
+        path.write_bytes(data)
+        command.extend(["--sensor", f"{label}={path}"])
+    timing = measure(command, directory)
     report = json.loads((directory / "stdout").read_bytes())
     if (
-        report["totals"]["frames"] != 2 * records
-        or [s["label"] for s in report["sensors"]] != ["mixed", "multi"]
+        report["totals"]["frames"] != len(labels) * records
+        or [s["label"] for s in report["sensors"]] != labels
         or report["analysis_complete"] is not True
     ):
         raise ValueError("aggregate lost sensor data")
-    return {**timing, "reports_per_second": 2 / timing["wall_seconds"]}
+    return {
+        **timing,
+        "sensors": len(labels),
+        "input_bytes": len(data) * len(labels),
+        "reports_per_second": len(labels) / timing["wall_seconds"],
+    }
 
 
 def binary_identity(binary):

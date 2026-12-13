@@ -181,6 +181,10 @@ def test_real_offline_suite():
     for kind in ("mixed", "malformed", "multi"):
         assert result[kind]["records_per_second"] > 0
     assert result["aggregate"]["reports_per_second"] > 0
+    assert result["aggregate"]["sensors"] == 16
+    assert (
+        result["diverse"]["cpu_percent"] > 0 or result["diverse"]["user_seconds"] == 0
+    )
     if "daemon" in result["features"]:
         assert result["reports"]["bytes_per_second"] > 0
         assert result["reports"]["idle_cpu_percent"] >= 0
@@ -326,6 +330,16 @@ def test_incremental_build_leaves_original_untouched(tmp_path, monkeypatch):
     assert not (root / "target").exists()
 
 
+def test_diverse_cycle(tmp_path):
+    from benchmarks.runner.capture import iter_packets
+
+    path = tmp_path / "diverse.pcapng"
+    profile.write_pcapng(path, 12, "diverse")
+    data = path.read_bytes()
+    types = [data[p.offset + 12 : p.offset + 14].hex() for p in iter_packets(data)]
+    assert types == ["0800", "0806", "88cc", "8100", "888e", "86dd"] * 2
+
+
 def test_baseline_caps_build_growth(tmp_path, monkeypatch):
     baseline = tmp_path / "reference.json"
     baseline.write_text(
@@ -349,6 +363,18 @@ def test_baseline_caps_build_growth(tmp_path, monkeypatch):
     }
     current = {"reporting": {"dependencies": 116, "binary_bytes": 501}}
     assert len(profile.violations(current, [], limits)) == 2
+
+
+def test_diverse_addresses_are_bounded(tmp_path):
+    from benchmarks.runner.capture import iter_packets
+
+    path = tmp_path / "input.pcapng"
+    profile.write_pcapng(path, 6 * 100, "diverse")
+    data = path.read_bytes()
+    addresses = {
+        data[p.offset + 28 : p.offset + 32] for p in list(iter_packets(data))[1::6]
+    }
+    assert len(addresses) == 64
 
 
 def test_snapshot_rejects_linked_source(tmp_path):
