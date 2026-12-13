@@ -294,3 +294,40 @@ fn rejects_invalid_roles_and_counts() -> Result {
     assert!(!root.join("out").exists());
     Ok(())
 }
+
+#[cfg(target_os = "linux")]
+#[test]
+fn immutable_bundle_is_read_only() -> Result {
+    use std::os::unix::fs::PermissionsExt;
+    let dir = tempfile::tempdir()?;
+    let root = dir.path();
+    fs::write(root.join("a"), "abc")?;
+    let create = [
+        "create",
+        "out",
+        "--immutable",
+        "--aggregate",
+        "a",
+        "--policy",
+        "a",
+        "--link",
+        "aggregate:1=policy:1",
+    ];
+    cli(root, &create, true)?;
+    cli(root, &create, false)?;
+    assert_eq!(fs::read_dir(root)?.count(), 2);
+    cli(root, &["verify", "out"], true)?;
+    for path in [
+        "out",
+        "out/manifest.json",
+        "out/aggregate-1",
+        "out/policy-1",
+    ] {
+        assert_eq!(
+            fs::metadata(root.join(path))?.permissions().mode() & 0o277,
+            0
+        );
+    }
+    fs::set_permissions(root.join("out"), fs::Permissions::from_mode(0o700))?;
+    Ok(())
+}
