@@ -1,11 +1,7 @@
-use super::{canonical, replace_record_value, write_published_case};
-use l2_workbench::evidence::{
-    Case, MAX_NODE_DETAILS_BYTES, PublishedEvidenceLimits, decode_published_evidence,
-};
+use super::{canonical, decode_v, encode_case, replace};
+use crate::{TestResult, node};
+use l2_workbench::evidence::{Case, MAX_NODE_DETAILS_BYTES};
 use serde_json::{Value, json};
-use std::io::Cursor;
-
-type TestResult<T = ()> = Result<T, Box<dyn std::error::Error>>;
 
 fn fixture(version: u32) -> TestResult<Vec<u8>> {
     let bytes: &[u8] = if version == 3 {
@@ -13,228 +9,144 @@ fn fixture(version: u32) -> TestResult<Vec<u8>> {
     } else {
         include_bytes!("fixtures/published-v4.jsonl")
     };
-    replace_record_value(bytes, "header", "/value/version", json!(version))
+    replace(bytes, "header", "/value/version", json!(version))
 }
 
-fn dictionary_attack(version: u32, value: &str, references: usize) -> TestResult<Vec<u8>> {
+fn wrap_value(version: u32, value: &Value) -> Value {
+    if version == 3 {
+        json!({"kind":"value","value":value})
+    } else {
+        json!([1, value])
+    }
+}
+
+fn dictionary_attack(version: u32, value: &str, refs: usize) -> TestResult<Vec<u8>> {
     let bytes = fixture(version)?;
     let header: Value = serde_json::from_slice(
         bytes
-            .split(|byte| *byte == b'\n')
+            .split(|b| *b == b'\n')
             .next()
-            .ok_or("header is missing")?,
+            .ok_or("header missing")?,
     )?;
-    let mut dictionary = header
+    let mut dict = header
         .pointer("/value/strings")
         .and_then(Value::as_array)
         .ok_or("dictionary is missing")?
         .clone();
-    let index = dictionary.len();
-    dictionary.push(json!(value));
-    let bytes = replace_record_value(&bytes, "header", "/value/strings", json!(dictionary))?;
+    let idx = dict.len();
+    dict.push(json!(value));
+    let bytes = replace(&bytes, "header", "/value/strings", json!(dict))?;
     let details = if version == 3 {
-        let mut fields: Vec<Value> = (0..references)
-            .map(|number| json!([format!("key_{number}"), {"kind":"text","value":index}]))
+        let mut f: Vec<Value> = (0..refs)
+            .map(|n| json!([format!("key_{n}"), {"kind":"text","value":idx}]))
             .collect();
-        fields.push(json!(["sentinel", {"kind":"text","value":99999}]));
-        json!({"kind":"object","value":fields})
+        f.push(json!(["sentinel", {"kind":"text","value":99999}]));
+        json!({"kind":"object","value":f})
     } else {
-        let mut fields: Vec<Value> = (0..references)
-            .map(|number| json!([format!("key_{number}"), 0, index]))
+        let mut f: Vec<Value> = (0..refs)
+            .map(|n| json!([format!("key_{n}"), 0, idx]))
             .collect();
-        fields.push(json!(["sentinel", 0, 99999]));
-        json!([0, fields])
+        f.push(json!(["sentinel", 0, 99999]));
+        json!([0, f])
     };
-    replace_record_value(&bytes, "node", "/value/4", details)
+    replace(&bytes, "node", "/value/4", details)
 }
 
-fn expect_early_detail_limit(version: u32, bytes: Vec<u8>) -> TestResult {
-    let error = decode_published_evidence(
-        version,
-        Cursor::new(bytes),
-        Vec::new(),
-        PublishedEvidenceLimits::new(1_000_000, 100_000),
-    )
-    .err()
-    .ok_or("oversized details must be rejected")?;
+fn expect_early_detail_limit(version: u32, bytes: &[u8]) -> TestResult {
+    let err = decode_v(version, bytes)
+        .err()
+        .ok_or("oversized details must be rejected")?;
     assert!(
-        error
-            .to_string()
-            .contains("node details exceed their limit"),
-        "detail expansion must stop before the later invalid reference: {error}"
+        err.to_string().contains("node details exceed their limit"),
+        "detail expansion must stop before the later invalid reference: {err}"
     );
     Ok(())
 }
 
-#[test]
-fn oversized_dictionary_values_stop_before_later_references_in_all_versions() -> TestResult {
+fn assert_raw_details_all_versions(raw: &str) -> TestResult {
+    let mut case = Case::new();
+    node(&mut case, "probe", serde_json::from_str(raw)?)?;
+    let scope = json!({"kind":"detail_preflight"});
+    let (_, expected) = canonical(&case, &scope, 1)?;
+    let (_, base) = encode_case(&case, &scope, 1)?;
+    let marker = "detail_preflight_raw_value_marker";
     for version in 3..=6 {
-        expect_early_detail_limit(
-            version,
-            dictionary_attack(version, &"x".repeat(MAX_NODE_DETAILS_BYTES + 1), 1)?,
+        let bytes = replace(&base, "header", "/value/version", json!(version))?;
+        let bytes = replace(
+            &bytes,
+            "node",
+            "/value/4",
+            wrap_value(version, &json!(marker)),
         )?;
+        let wire = String::from_utf8(bytes)?.replace(&format!("\"{marker}\""), raw);
+        assert_eq!(decode_v(version, wire.as_bytes())?, expected);
     }
     Ok(())
 }
 
 #[test]
-fn repeated_dictionary_values_are_counted_before_they_are_cloned() -> TestResult {
+fn oversized_dictionary_raw_and_digest_details_stop_before_later_references() -> TestResult {
+    let huge = "x".repeat(MAX_NODE_DETAILS_BYTES + 1);
+    let chunk = "x".repeat(1000);
     for version in 3..=6 {
-        expect_early_detail_limit(version, dictionary_attack(version, &"x".repeat(1000), 5)?)?;
-    }
-    Ok(())
-}
-
-#[test]
-fn raw_detail_values_stop_before_later_references_in_all_versions() -> TestResult {
-    for version in 3..=6 {
-        let details = if version == 3 {
+        for (value, refs) in [(huge.as_str(), 1), (chunk.as_str(), 5)] {
+            expect_early_detail_limit(version, &dictionary_attack(version, value, refs)?)?;
+        }
+        let obj = if version == 3 {
             json!({"kind":"object","value":[
-                ["first", {"kind":"value","value":"x".repeat(MAX_NODE_DETAILS_BYTES + 1)}],
+                ["first", {"kind":"value","value":huge}],
                 ["sentinel", {"kind":"text","value":99999}]
             ]})
         } else {
-            json!([
-                0,
-                [
-                    ["first", 1, "x".repeat(MAX_NODE_DETAILS_BYTES + 1)],
-                    ["sentinel", 0, 99999]
-                ]
-            ])
+            json!([0, [["first", 1, huge], ["sentinel", 0, 99999]]])
         };
-        let forged = replace_record_value(&fixture(version)?, "node", "/value/4", details)?;
-        expect_early_detail_limit(version, forged)?;
+        let base = fixture(version)?;
+        for details in [obj, wrap_value(version, &json!([huge]))] {
+            expect_early_detail_limit(version, &replace(&base, "node", "/value/4", details)?)?;
+        }
     }
-    Ok(())
-}
-
-#[test]
-fn non_object_raw_details_are_bounded_before_value_construction() -> TestResult {
-    for version in 3..=6 {
-        let raw = json!(["x".repeat(MAX_NODE_DETAILS_BYTES + 1)]);
-        let details = if version == 3 {
-            json!({"kind":"value","value":raw})
-        } else {
-            json!([1, raw])
-        };
-        let forged = replace_record_value(&fixture(version)?, "node", "/value/4", details)?;
-        expect_early_detail_limit(version, forged)?;
-    }
-    Ok(())
-}
-
-#[test]
-fn digest_references_are_counted_before_later_invalid_references() -> TestResult {
     let mut fields: Vec<Value> = (0..70)
-        .map(|number| json!([format!("key_{number}"), 2, null]))
+        .map(|n| json!([format!("key_{n}"), 2, null]))
         .collect();
     fields.push(json!(["sentinel", 0, 99999]));
     for version in 5..=6 {
-        let forged =
-            replace_record_value(&fixture(version)?, "node", "/value/4", json!([0, fields]))?;
-        expect_early_detail_limit(version, forged)?;
+        let forged = replace(&fixture(version)?, "node", "/value/4", json!([0, fields]))?;
+        expect_early_detail_limit(version, &forged)?;
     }
     Ok(())
 }
 
-fn case_with_raw_details(version: u32, raw: &str) -> TestResult<(Vec<u8>, Vec<u8>)> {
-    let details: Value = serde_json::from_str(raw)?;
-    let mut case = Case::new();
-    case.add_node("probe", None, Vec::new(), details)?;
-    let scope = json!({"kind":"detail_preflight"});
-    let (_, canonical) = canonical(&case, &scope, 1)?;
-    let mut bytes = Vec::new();
-    write_published_case(&case, &scope, 1, &mut bytes)?;
-    let bytes = replace_record_value(&bytes, "header", "/value/version", json!(version))?;
-    let marker = "detail_preflight_raw_value_marker";
-    let wrapper = if version == 3 {
-        json!({"kind":"value","value":marker})
-    } else {
-        json!([1, marker])
-    };
-    let bytes = replace_record_value(&bytes, "node", "/value/4", wrapper)?;
-    let wire = String::from_utf8(bytes)?.replace(&format!("\"{marker}\""), raw);
-    Ok((wire.into_bytes(), canonical))
-}
-
 #[test]
-fn canonical_raw_values_keep_duplicate_keys_whitespace_escapes_and_numbers() -> TestResult {
-    let raw = format!(
+fn raw_and_object_details_preserve_canonical_values_escapes_exact_limits_and_depth() -> TestResult {
+    let canonical_raw = format!(
         r#" {{ "nested":{{"value":"{}", "value":"kept"}}, "escape":"a\u000ab", "emoji":"\ud83d\udca1", "negative_zero":-0.0, "number":1e0, "large":18446744073709551616, "small":1e-6 }} "#,
         "x".repeat(8_000)
     );
-    for version in 3..=6 {
-        let (wire, expected) = case_with_raw_details(version, &raw)?;
-        let mut decoded = Vec::new();
-        decode_published_evidence(
-            version,
-            Cursor::new(wire),
-            &mut decoded,
-            PublishedEvidenceLimits::new(1_000_000, 100_000),
-        )?;
-        assert_eq!(decoded, expected);
-    }
-    Ok(())
-}
-
-#[test]
-fn escaped_wire_values_may_exceed_the_limit_when_their_canonical_form_fits() -> TestResult {
-    let raw = format!("\"{}\"", r"\u0061".repeat(1_000));
-    assert!(raw.len() > MAX_NODE_DETAILS_BYTES);
-    for version in 3..=6 {
-        let (wire, expected) = case_with_raw_details(version, &raw)?;
-        let mut decoded = Vec::new();
-        decode_published_evidence(
-            version,
-            Cursor::new(wire),
-            &mut decoded,
-            PublishedEvidenceLimits::new(1_000_000, 100_000),
-        )?;
-        assert_eq!(decoded, expected);
-    }
-    Ok(())
-}
-
-#[test]
-fn exact_limit_with_escapes_and_utf8_remains_readable_in_all_versions() -> TestResult {
+    let escaped_raw = format!("\"{}\"", r"\u0061".repeat(1_000));
+    assert!(escaped_raw.len() > MAX_NODE_DETAILS_BYTES);
     let prefix = "quote\" slash\\ newline\n light💡";
-    let initial = json!({"text":prefix});
-    let padding = MAX_NODE_DETAILS_BYTES - serde_json::to_vec(&initial)?.len();
-    let details = json!({"text":format!("{prefix}{}", "x".repeat(padding))});
-    let raw = serde_json::to_string(&details)?;
-    assert_eq!(raw.len(), MAX_NODE_DETAILS_BYTES);
-    for version in 3..=6 {
-        let (wire, expected) = case_with_raw_details(version, &raw)?;
-        let mut decoded = Vec::new();
-        decode_published_evidence(
-            version,
-            Cursor::new(wire),
-            &mut decoded,
-            PublishedEvidenceLimits::new(1_000_000, 100_000),
-        )?;
-        assert_eq!(decoded, expected);
+    let pad = MAX_NODE_DETAILS_BYTES - serde_json::to_vec(&json!({"text":prefix}))?.len();
+    let exact_raw = serde_json::to_string(&json!({"text":format!("{prefix}{}", "x".repeat(pad))}))?;
+    assert_eq!(exact_raw.len(), MAX_NODE_DETAILS_BYTES);
+    let nested_raw = format!("{}0{}", "[".repeat(120), "]".repeat(120));
+    for raw in [canonical_raw, escaped_raw, exact_raw, nested_raw] {
+        assert_raw_details_all_versions(&raw)?;
     }
-    Ok(())
-}
 
-#[test]
-fn exact_limit_object_fields_remain_readable_in_all_versions() -> TestResult {
-    let prefix = "quote\" slash\\ newline\n light💡";
-    let initial = json!({"value":prefix,"z":false,"index":7});
-    let padding = MAX_NODE_DETAILS_BYTES - serde_json::to_vec(&initial)?.len();
-    let text = format!("{prefix}{}", "x".repeat(padding));
+    let obj_pad = MAX_NODE_DETAILS_BYTES
+        - serde_json::to_vec(&json!({"value":prefix,"z":false,"index":7}))?.len();
+    let text = format!("{prefix}{}", "x".repeat(obj_pad));
     let details = json!({"value":text,"z":false,"index":7});
     assert_eq!(serde_json::to_vec(&details)?.len(), MAX_NODE_DETAILS_BYTES);
     let mut case = Case::new();
-    case.add_node("probe", None, Vec::new(), details)?;
+    node(&mut case, "probe", details)?;
     let scope = json!({"kind":"detail_preflight"});
     let (_, expected) = canonical(&case, &scope, 1)?;
-    let mut bytes = Vec::new();
-    write_published_case(&case, &scope, 1, &mut bytes)?;
+    let (_, bytes) = encode_case(&case, &scope, 1)?;
     for version in 3..=6 {
-        let mut wire = replace_record_value(&bytes, "header", "/value/version", json!(version))?;
+        let mut wire = replace(&bytes, "header", "/value/version", json!(version))?;
         if version == 3 {
-            wire = replace_record_value(
+            wire = replace(
                 &wire,
                 "node",
                 "/value/4",
@@ -245,31 +157,7 @@ fn exact_limit_object_fields_remain_readable_in_all_versions() -> TestResult {
                 ]}),
             )?;
         }
-        let mut decoded = Vec::new();
-        decode_published_evidence(
-            version,
-            Cursor::new(wire),
-            &mut decoded,
-            PublishedEvidenceLimits::new(1_000_000, 100_000),
-        )?;
-        assert_eq!(decoded, expected);
-    }
-    Ok(())
-}
-
-#[test]
-fn nested_raw_values_near_the_parser_depth_limit_remain_readable() -> TestResult {
-    let raw = format!("{}0{}", "[".repeat(120), "]".repeat(120));
-    for version in 3..=6 {
-        let (wire, expected) = case_with_raw_details(version, &raw)?;
-        let mut decoded = Vec::new();
-        decode_published_evidence(
-            version,
-            Cursor::new(wire),
-            &mut decoded,
-            PublishedEvidenceLimits::new(1_000_000, 100_000),
-        )?;
-        assert_eq!(decoded, expected);
+        assert_eq!(decode_v(version, &wire)?, expected);
     }
     Ok(())
 }

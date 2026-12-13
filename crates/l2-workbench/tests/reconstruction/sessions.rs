@@ -1,59 +1,72 @@
 use super::support::tcp_ports;
+use crate::TestResult;
 use l2_workbench::{
     protocol::{ByteRange, Direction, ProtocolLimits, discover_reconstructed_framing_with_limits},
     reconstruction::{Limits, Origin, ReconstructionReport, Reconstructor},
 };
-use std::{error::Error, time::Instant};
+use std::time::Instant;
 
 const A: (u16, u16) = (40_000, 9_000);
 const B: (u16, u16) = (40_001, 9_001);
 const C: (u16, u16) = (40_002, 9_002);
 
-#[test]
-fn mixed_generations() -> Result<(), Box<dyn Error>> {
-    let packets = [
-        (false, A, 100, 0x02, b"".as_slice()),
-        (false, A, 100, 0x02, b"".as_slice()),
-        (false, B, 500, 0x02, b"".as_slice()),
-        (false, A, 101, 0x18, b"old".as_slice()),
-        (false, C, 1000, 0x02, b"".as_slice()),
-        (false, A, 200, 0x02, b"".as_slice()),
-        (false, A, 201, 0x18, b"new".as_slice()),
-        (false, B, 501, 0x18, b"bee".as_slice()),
-        (false, B, 700, 0x02, b"".as_slice()),
-        // A reused sequence still starts a generation after payload progress
-        (false, A, 200, 0x02, b"".as_slice()),
-        (false, A, 201, 0x18, b"end".as_slice()),
-        (false, C, 1001, 0x18, b"see".as_slice()),
-        (false, B, 701, 0x18, b"two".as_slice()),
-        (true, C, 4000, 0x18, b"back".as_slice()),
-    ];
-    let mut engine = Reconstructor::new();
-    for (index, (reverse, ports, sequence, flags, payload)) in packets.into_iter().enumerate() {
-        let record = u32::try_from(index + 1)?;
+type PortPacket<'a> = (bool, (u16, u16), u32, u8, &'a [u8]);
+
+fn observe_ports(engine: &mut Reconstructor, packets: &[PortPacket<'_>]) -> TestResult {
+    for (idx, &(rev, ports, seq, flags, payload)) in packets.iter().enumerate() {
         assert!(engine.observe(
-            record,
-            &tcp_ports(reverse, ports, sequence, flags, payload)?
+            u32::try_from(idx + 1)?,
+            &tcp_ports(rev, ports, seq, flags, payload)?
         )?);
     }
+    Ok(())
+}
+
+#[test]
+fn mixed_generations() -> TestResult {
+    let mut engine = Reconstructor::new();
+    observe_ports(
+        &mut engine,
+        &[
+            (false, A, 100, 0x02, b""),
+            (false, A, 100, 0x02, b""),
+            (false, B, 500, 0x02, b""),
+            (false, A, 101, 0x18, b"old"),
+            (false, C, 1000, 0x02, b""),
+            (false, A, 200, 0x02, b""),
+            (false, A, 201, 0x18, b"new"),
+            (false, B, 501, 0x18, b"bee"),
+            (false, B, 700, 0x02, b""),
+            // A reused sequence still starts a generation after payload progress
+            (false, A, 200, 0x02, b""),
+            (false, A, 201, 0x18, b"end"),
+            (false, C, 1001, 0x18, b"see"),
+            (false, B, 701, 0x18, b"two"),
+            (true, C, 4000, 0x18, b"back"),
+        ],
+    )?;
     let source = format!("sha256:{}", l2_workbench::sha256(b"mixed generations"));
     let report = engine.finish_for_source(&source, 14)?;
 
-    assert!(report.complete);
-    assert_eq!(report.omitted_tcp_records, 0);
-    assert_eq!(report.sessions.len(), 6);
+    assert_eq!(
+        (
+            report.complete,
+            report.omitted_tcp_records,
+            report.sessions.len()
+        ),
+        (true, 0, 6)
+    );
     let sessions: Vec<_> = report
         .sessions
         .iter()
-        .map(|session| {
-            let [left, right] = &session.endpoints;
-            let [forward, reverse] = &session.directions;
+        .map(|s| {
+            let ([l, r], [fwd, rev]) = (&s.endpoints, &s.directions);
             (
-                session.first_packet,
-                (left.port, right.port),
-                session.generation_ambiguous,
-                forward.packets.as_slice(),
-                reverse.packets.as_slice(),
+                s.first_packet,
+                (l.port, r.port),
+                s.generation_ambiguous,
+                fwd.packets.as_slice(),
+                rev.packets.as_slice(),
             )
         })
         .collect();
@@ -77,17 +90,17 @@ fn mixed_generations() -> Result<(), Box<dyn Error>> {
     Ok(())
 }
 
-fn assert_trace(report: &ReconstructionReport, source: &str) -> Result<(), Box<dyn Error>> {
+fn assert_trace(report: &ReconstructionReport, source: &str) -> TestResult {
     let framing =
         discover_reconstructed_framing_with_limits(source, report, ProtocolLimits::default())?;
     let expected = [
         (1, 4, Direction::FirstToSecond, b"old".as_slice()),
-        (3, 8, Direction::FirstToSecond, b"bee".as_slice()),
-        (5, 12, Direction::FirstToSecond, b"see".as_slice()),
-        (5, 14, Direction::SecondToFirst, b"back".as_slice()),
-        (6, 7, Direction::FirstToSecond, b"new".as_slice()),
-        (9, 13, Direction::FirstToSecond, b"two".as_slice()),
-        (10, 11, Direction::FirstToSecond, b"end".as_slice()),
+        (3, 8, Direction::FirstToSecond, b"bee"),
+        (5, 12, Direction::FirstToSecond, b"see"),
+        (5, 14, Direction::SecondToFirst, b"back"),
+        (6, 7, Direction::FirstToSecond, b"new"),
+        (9, 13, Direction::FirstToSecond, b"two"),
+        (10, 11, Direction::FirstToSecond, b"end"),
     ];
     assert_eq!(framing.runs.len(), expected.len());
     for (run, (session, packet, direction, bytes)) in framing.runs.iter().zip(expected) {
@@ -95,11 +108,15 @@ fn assert_trace(report: &ReconstructionReport, source: &str) -> Result<(), Box<d
             .streams
             .get(run.stream_index)
             .ok_or("missing stream")?;
-        assert_eq!(stream.context.source, source);
-        assert_eq!(stream.context.session, session);
-        assert_eq!(stream.context.direction, direction);
-        assert_eq!(run.bytes, bytes);
-        // Check that each output byte maps to its original capture record
+        assert_eq!(
+            (
+                stream.context.source.as_str(),
+                stream.context.session,
+                stream.context.direction,
+                run.bytes
+            ),
+            (source, session, direction, bytes)
+        );
         let mapping = run.map_range(ByteRange {
             start: 0,
             end: bytes.len(),
@@ -110,7 +127,7 @@ fn assert_trace(report: &ReconstructionReport, source: &str) -> Result<(), Box<d
                 packet,
                 frame_offset: 54,
                 offset: 0,
-                length: bytes.len(),
+                length: bytes.len()
             }]
         );
     }
@@ -118,96 +135,110 @@ fn assert_trace(report: &ReconstructionReport, source: &str) -> Result<(), Box<d
 }
 
 #[test]
-fn reused_tuple_at_limit() -> Result<(), Box<dyn Error>> {
+fn reused_tuple_at_limit() -> TestResult {
     let mut engine = Reconstructor::with_limits(Limits {
         sessions: 1,
         ..Limits::default()
     })?;
-    let packets = [
-        (A, 100, 0x02, b"".as_slice()),
-        (A, 100, 0x02, b"".as_slice()),
-        (A, 101, 0x18, b"old".as_slice()),
-        (A, 200, 0x02, b"".as_slice()),
-        (A, 201, 0x18, b"new".as_slice()),
-        (B, 500, 0x02, b"".as_slice()),
-    ];
-    for (index, (ports, sequence, flags, payload)) in packets.into_iter().enumerate() {
-        assert!(engine.observe(
-            u32::try_from(index + 1)?,
-            &tcp_ports(false, ports, sequence, flags, payload)?,
-        )?);
-    }
+    observe_ports(
+        &mut engine,
+        &[
+            (false, A, 100, 0x02, b""),
+            (false, A, 100, 0x02, b""),
+            (false, A, 101, 0x18, b"old"),
+            (false, A, 200, 0x02, b""),
+            (false, A, 201, 0x18, b"new"),
+            (false, B, 500, 0x02, b""),
+        ],
+    )?;
     let report = engine.finish()?;
-    assert!(!report.complete);
-    assert_eq!(report.omitted_tcp_records, 3);
-    assert_eq!(report.sessions.len(), 1);
-    let session = report.sessions.first().ok_or("missing retained session")?;
-    assert!(session.generation_ambiguous);
-    assert_eq!(session.first_packet, 1);
     assert_eq!(
-        session
-            .directions
-            .first()
-            .map(|stream| stream.packets.as_slice()),
-        Some([1, 2, 3].as_slice())
+        (
+            report.complete,
+            report.omitted_tcp_records,
+            report.sessions.len()
+        ),
+        (false, 3, 1)
+    );
+    let s = report.sessions.first().ok_or("missing retained session")?;
+    assert_eq!(
+        (
+            s.generation_ambiguous,
+            s.first_packet,
+            s.directions.first().map(|d| d.packets.as_slice())
+        ),
+        (true, 1, Some([1, 2, 3].as_slice()))
     );
     Ok(())
 }
 
 #[test]
-fn other_tuple_at_limit() -> Result<(), Box<dyn Error>> {
+fn other_tuple_at_limit() -> TestResult {
     let mut engine = Reconstructor::with_limits(Limits {
         sessions: 1,
         ..Limits::default()
     })?;
-    engine.observe(1, &tcp_ports(false, A, 100, 0x02, b"")?)?;
-    engine.observe(2, &tcp_ports(false, B, 500, 0x02, b"")?)?;
     // Once any generation is omitted, later TCP records cannot be assigned
-    engine.observe(3, &tcp_ports(false, A, 200, 0x02, b"")?)?;
+    observe_ports(
+        &mut engine,
+        &[
+            (false, A, 100, 0x02, b""),
+            (false, B, 500, 0x02, b""),
+            (false, A, 200, 0x02, b""),
+        ],
+    )?;
     let report = engine.finish()?;
-    assert!(!report.complete);
-    assert_eq!(report.omitted_tcp_records, 2);
-    assert_eq!(report.sessions.len(), 1);
-    let session = report.sessions.first().ok_or("missing retained session")?;
-    assert!(!session.generation_ambiguous);
     assert_eq!(
-        session
-            .directions
-            .first()
-            .map(|stream| stream.packets.as_slice()),
-        Some([1].as_slice())
+        (
+            report.complete,
+            report.omitted_tcp_records,
+            report.sessions.len()
+        ),
+        (false, 2, 1)
+    );
+    let s = report.sessions.first().ok_or("missing retained session")?;
+    assert_eq!(
+        (
+            s.generation_ambiguous,
+            s.directions.first().map(|d| d.packets.as_slice())
+        ),
+        (false, Some([1].as_slice()))
     );
     Ok(())
 }
 
 #[test]
 #[ignore = "manual timing contract for repeated TCP tuple generations"]
-fn many_generations() -> Result<(), Box<dyn Error>> {
+fn many_generations() -> TestResult {
     const GENERATIONS: u32 = 25_000;
+    let count = usize::try_from(GENERATIONS)?;
     let mut engine = Reconstructor::with_limits(Limits {
-        units: usize::try_from(GENERATIONS)?,
-        sessions: usize::try_from(GENERATIONS)?,
+        units: count,
+        sessions: count,
         ..Limits::default()
     })?;
     for record in 1..=GENERATIONS {
         assert!(engine.observe(record, &tcp_ports(false, A, record, 0x02, b"")?)?);
     }
-
     let start = Instant::now();
     let report = engine.finish()?;
     eprintln!("{GENERATIONS} generations: {:?}", start.elapsed());
-    assert!(report.complete);
-    assert_eq!(report.omitted_tcp_records, 0);
-    assert_eq!(report.sessions.len(), usize::try_from(GENERATIONS)?);
-    for (record, session) in (1..=GENERATIONS).zip(&report.sessions) {
-        assert_eq!(session.first_packet, record);
-        assert!(session.generation_ambiguous);
+    assert_eq!(
+        (
+            report.complete,
+            report.omitted_tcp_records,
+            report.sessions.len()
+        ),
+        (true, 0, count)
+    );
+    for (record, s) in (1..=GENERATIONS).zip(&report.sessions) {
         assert_eq!(
-            session
-                .directions
-                .first()
-                .map(|stream| stream.packets.as_slice()),
-            Some([record].as_slice())
+            (
+                s.first_packet,
+                s.generation_ambiguous,
+                s.directions.first().map(|d| d.packets.as_slice())
+            ),
+            (record, true, Some([record].as_slice()))
         );
     }
     Ok(())

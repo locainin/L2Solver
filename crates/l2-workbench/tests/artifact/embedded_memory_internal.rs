@@ -1,15 +1,15 @@
 use super::{TestResult, png_with_chunks, zip_support};
 use crate::{
     artifact::{
-        EmbeddedDiscoveryLimits, EmbeddedFormat, EmbeddedValidationEvidence,
-        EmbeddedValidationFailure, PngLimits,
+        EmbeddedCandidate, EmbeddedDiscoveryLimits, EmbeddedDiscoveryReport, EmbeddedFormat,
+        EmbeddedValidationEvidence, EmbeddedValidationFailure, PngError, PngLimits,
         embedded::{
             EmbeddedDiscoveryMemoryError,
             discover_embedded_objects_with_work_and_skip_start_with_memory,
         },
         zip::ZipArtifactLimits,
     },
-    job::{MemoryBudget, MemoryClass, MemoryError},
+    job::{MemoryBudget, MemoryClass, MemoryError, MemoryLease},
 };
 use std::mem::size_of;
 
@@ -24,213 +24,167 @@ fn limits(length: usize) -> EmbeddedDiscoveryLimits {
     }
 }
 
-#[test]
-fn source_without_markers_needs_no_heap_metadata() -> TestResult {
-    let source = b"ordinary source bytes";
-    let budget = MemoryBudget::new(0);
-    let mut lease = budget.try_reserve(MemoryClass::Executor, 0)?;
-    let report = discover_embedded_objects_with_work_and_skip_start_with_memory(
+fn discover(
+    source: &[u8],
+    policy: EmbeddedDiscoveryLimits,
+    skip: Option<EmbeddedFormat>,
+    lease: &mut MemoryLease,
+) -> Result<EmbeddedDiscoveryReport, EmbeddedDiscoveryMemoryError> {
+    discover_embedded_objects_with_work_and_skip_start_with_memory(
         source,
-        limits(source.len()),
-        usize::MAX,
-        None,
-        &mut lease,
-    )?;
-    assert_eq!(report.candidates.len(), 0);
-    assert_eq!(report.validation_attempt_count, 0);
-    assert_eq!(lease.bytes(), 0);
-    assert_eq!(budget.snapshot()?.used_bytes, 0);
-    Ok(())
-}
-
-#[test]
-fn marker_metadata_pressure_is_typed_and_preserves_existing_charge() -> TestResult {
-    let mut source = b"prefix".to_vec();
-    source.extend_from_slice(&png_with_chunks(0)?);
-    let budget = MemoryBudget::new(7);
-    let mut lease = budget.try_reserve(MemoryClass::Executor, 7)?;
-    let result = discover_embedded_objects_with_work_and_skip_start_with_memory(
-        &source,
-        limits(source.len()),
-        usize::MAX,
-        None,
-        &mut lease,
-    );
-    assert!(matches!(
-        result,
-        Err(EmbeddedDiscoveryMemoryError::Memory(
-            MemoryError::Limit { .. }
-        ))
-    ));
-    assert_eq!(lease.bytes(), 7);
-    assert_eq!(budget.snapshot()?.used_bytes, 7);
-    Ok(())
-}
-
-#[test]
-fn png_parser_pressure_releases_marker_and_candidate_buffers() -> TestResult {
-    let mut source = b"prefix".to_vec();
-    source.extend_from_slice(&png_with_chunks(100)?);
-    let budget = MemoryBudget::new(1_024);
-    let mut lease = budget.try_reserve(MemoryClass::Executor, 17)?;
-    let result = discover_embedded_objects_with_work_and_skip_start_with_memory(
-        &source,
-        limits(source.len()),
-        usize::MAX,
-        None,
-        &mut lease,
-    );
-    assert!(matches!(
-        result,
-        Err(EmbeddedDiscoveryMemoryError::Memory(
-            MemoryError::Limit { .. }
-        ))
-    ));
-    assert_eq!(lease.bytes(), 17);
-    assert_eq!(budget.snapshot()?.used_bytes, 17);
-    Ok(())
-}
-
-#[test]
-fn embedded_zip_parser_pressure_is_typed_and_releases_discovery_buffers() -> TestResult {
-    let payload = vec![0x7e; 8_192];
-    let archive = zip_support::build_zip(&[zip_support::FixtureEntry::stored(b"file", &payload)])?;
-    let mut source = b"prefix".to_vec();
-    source.extend_from_slice(&archive);
-    let mut policy = limits(source.len());
-    policy.max_candidates = 1;
-    policy.max_validation_attempts = 1;
-    let budget = MemoryBudget::new(4 * 1024);
-    let mut lease = budget.try_reserve(MemoryClass::Executor, 7)?;
-    let result = discover_embedded_objects_with_work_and_skip_start_with_memory(
-        &source,
         policy,
         usize::MAX,
-        None,
-        &mut lease,
-    );
+        skip,
+        lease,
+    )
+}
+
+fn assert_pressure(
+    source: &[u8],
+    policy: EmbeddedDiscoveryLimits,
+    limit: u64,
+    initial: u64,
+    expect_peak: bool,
+) -> TestResult {
+    let budget = MemoryBudget::new(limit);
+    let mut lease = budget.try_reserve(MemoryClass::Executor, initial)?;
     assert!(matches!(
-        result,
+        discover(source, policy, None, &mut lease),
         Err(EmbeddedDiscoveryMemoryError::Memory(
             MemoryError::Limit { .. }
         ))
     ));
-    assert!(budget.snapshot()?.peak_bytes > 7);
-    assert_eq!(lease.bytes(), 7);
-    assert_eq!(budget.snapshot()?.used_bytes, 7);
+    let snap = budget.snapshot()?;
+    if expect_peak {
+        assert!(snap.peak_bytes > initial);
+    }
+    assert_eq!((lease.bytes(), snap.used_bytes), (initial, initial));
     Ok(())
 }
 
 #[test]
-fn corrupt_embedded_zip_releases_the_failed_parser_report() -> TestResult {
-    let mut archive =
+fn discovery_memory_pressure_and_markerless_fast_path() -> TestResult {
+    let plain = b"ordinary source bytes";
+    let zero = MemoryBudget::new(0);
+    let mut lease = zero.try_reserve(MemoryClass::Executor, 0)?;
+    let report = discover(plain, limits(plain.len()), None, &mut lease)?;
+    assert_eq!(
+        (
+            report.candidates.len(),
+            report.validation_attempt_count,
+            lease.bytes(),
+            zero.snapshot()?.used_bytes
+        ),
+        (0, 0, 0, 0)
+    );
+
+    let small_png = [b"prefix".as_slice(), &png_with_chunks(0)?].concat();
+    assert_pressure(&small_png, limits(small_png.len()), 7, 7, false)?;
+
+    let large_png = [b"prefix".as_slice(), &png_with_chunks(100)?].concat();
+    assert_pressure(&large_png, limits(large_png.len()), 1_024, 17, false)?;
+
+    let payload = vec![0x7e; 8_192];
+    let archive = zip_support::build_zip(&[zip_support::FixtureEntry::stored(b"file", &payload)])?;
+    let zip_src = [b"prefix".as_slice(), &archive].concat();
+    let mut policy = limits(zip_src.len());
+    policy.max_candidates = 1;
+    policy.max_validation_attempts = 1;
+    assert_pressure(&zip_src, policy, 4 * 1024, 7, true)?;
+    Ok(())
+}
+
+#[test]
+fn discovered_objects_corrupt_zip_and_working_set_accounting() -> TestResult {
+    let mut corrupt_zip =
         zip_support::build_zip(&[zip_support::FixtureEntry::stored(b"file", b"payload")])?;
-    let central_offset = archive
+    let central = corrupt_zip
         .windows(4)
-        .position(|part| part == b"PK\x01\x02")
+        .position(|p| p == b"PK\x01\x02")
         .ok_or("missing central directory")?;
-    *archive
-        .get_mut(central_offset)
+    *corrupt_zip
+        .get_mut(central)
         .ok_or("missing central signature")? = 0;
-    let mut source = b"prefix".to_vec();
-    source.extend_from_slice(&archive);
+    let src = [b"prefix".as_slice(), &corrupt_zip].concat();
     let budget = MemoryBudget::new(100_000);
     let mut lease = budget.try_reserve(MemoryClass::Executor, 7)?;
-    let report = discover_embedded_objects_with_work_and_skip_start_with_memory(
-        &source,
-        limits(source.len()),
-        usize::MAX,
-        None,
-        &mut lease,
-    )?;
-    let candidate = report.candidates.first().ok_or("missing ZIP candidate")?;
+    let report = discover(&src, limits(src.len()), None, &mut lease)?;
     assert!(matches!(
-        candidate.validation,
+        report
+            .candidates
+            .first()
+            .ok_or("missing ZIP candidate")?
+            .validation,
         Err(EmbeddedValidationFailure::Zip(_))
     ));
-    let retained = report.candidates.capacity() * size_of::<crate::artifact::EmbeddedCandidate>();
+    let retained = report.candidates.capacity() * size_of::<EmbeddedCandidate>();
     assert_eq!(lease.bytes(), 7 + u64::try_from(retained)?);
-    Ok(())
-}
+    drop((report, lease));
 
-#[test]
-fn discovered_png_and_zip_keep_ranges_work_and_retained_report_charged() -> TestResult {
     let png = png_with_chunks(1)?;
     let archive =
         zip_support::build_zip(&[zip_support::FixtureEntry::stored(b"file", b"payload")])?;
-    let mut source = b"prefix".to_vec();
-    let png_offset = source.len();
-    source.extend_from_slice(&png);
-    source.extend_from_slice(b"gap");
-    let zip_offset = source.len();
-    source.extend_from_slice(&archive);
-    source.extend_from_slice(b"suffix");
-    let budget = MemoryBudget::new(100_000);
+    let src = [b"prefix".as_slice(), &png, b"gap", &archive, b"suffix"].concat();
+    let zip_offset = 6 + png.len() + 3;
     let mut lease = budget.try_reserve(MemoryClass::Executor, 17)?;
-    let report = discover_embedded_objects_with_work_and_skip_start_with_memory(
-        &source,
-        limits(source.len()),
-        usize::MAX,
-        None,
-        &mut lease,
-    )?;
-    let png_candidate = report
+    let report = discover(&src, limits(src.len()), None, &mut lease)?;
+    let png_cand = report
         .candidates
         .iter()
-        .find(|candidate| candidate.offset == png_offset)
-        .ok_or("missing PNG candidate")?;
-    assert_eq!(png_candidate.range.length, png.len());
+        .find(|c| c.offset == 6)
+        .ok_or("missing PNG")?;
+    assert_eq!(png_cand.range.length, png.len());
     assert!(matches!(
-        png_candidate.validation,
+        png_cand.validation,
         Ok(EmbeddedValidationEvidence::Png { chunk_count: 3, .. })
     ));
-    let zip_candidate = report
+    let zip_cand = report
         .candidates
         .iter()
-        .find(|candidate| candidate.offset == zip_offset)
-        .ok_or("missing ZIP candidate")?;
-    assert_eq!(zip_candidate.range.length, archive.len());
+        .find(|c| c.offset == zip_offset)
+        .ok_or("missing ZIP")?;
+    assert_eq!(zip_cand.range.length, archive.len());
     let Ok(EmbeddedValidationEvidence::Zip {
         archive_sha256,
         expanded_byte_count,
         ..
-    }) = &zip_candidate.validation
+    }) = &zip_cand.validation
     else {
         return Err("expected ZIP evidence".into());
     };
-    assert_eq!(*expanded_byte_count, 7);
-    assert_eq!(archive_sha256, &crate::sha256(&archive));
-    assert_eq!(report.zip_work_bytes, 7);
-    let retained = report.candidates.capacity() * size_of::<crate::artifact::EmbeddedCandidate>()
-        + archive_sha256.capacity();
+    assert_eq!(
+        (
+            *expanded_byte_count,
+            report.zip_work_bytes,
+            archive_sha256.as_str()
+        ),
+        (7, 7, crate::sha256(&archive).as_str())
+    );
+    let retained =
+        report.candidates.capacity() * size_of::<EmbeddedCandidate>() + archive_sha256.capacity();
     assert!(lease.bytes() >= 17 + u64::try_from(retained)?);
     assert_eq!(budget.snapshot()?.used_bytes, lease.bytes());
-    drop(report);
-    drop(lease);
+    drop((report, lease));
     assert_eq!(budget.snapshot()?.used_bytes, 0);
     Ok(())
 }
 
 #[test]
-fn sparse_markers_fit_a_full_working_set_without_worst_case_reservations() -> TestResult {
-    let mut source = vec![0; 8 * 1024];
-    source.extend_from_slice(&png_with_chunks(0)?);
-    let mut policy = limits(source.len());
-    policy.max_candidates = source.len();
-    policy.max_validation_attempts = source.len();
-    let budget = MemoryBudget::new(64 * 1024);
-    let working_set = budget.try_working_set(4 * 1024)?;
-    let mut lease = working_set.budget().try_reserve(MemoryClass::Executor, 0)?;
-    let snapshot = budget.snapshot()?;
-    let free = snapshot.limit_bytes - snapshot.used_bytes - snapshot.working_sets.reserved_bytes;
-    let blocker = budget.try_reserve(MemoryClass::Cache, free)?;
-    let report = discover_embedded_objects_with_work_and_skip_start_with_memory(
-        &source,
-        policy,
-        usize::MAX,
-        None,
-        &mut lease,
+fn sparse_markers_skipped_start_and_zero_zip_work_budget() -> TestResult {
+    let mut sparse = vec![0; 8 * 1024];
+    sparse.extend_from_slice(&png_with_chunks(0)?);
+    let mut policy = limits(sparse.len());
+    policy.max_candidates = sparse.len();
+    policy.max_validation_attempts = sparse.len();
+    let root = MemoryBudget::new(64 * 1024);
+    let ws = root.try_working_set(4 * 1024)?;
+    let mut lease = ws.budget().try_reserve(MemoryClass::Executor, 0)?;
+    let snap = root.snapshot()?;
+    let blocker = root.try_reserve(
+        MemoryClass::Cache,
+        snap.limit_bytes - snap.used_bytes - snap.working_sets.reserved_bytes,
     )?;
+    let report = discover(&sparse, policy, None, &mut lease)?;
     assert_eq!(report.candidates.len(), 1);
     assert!(
         report
@@ -240,61 +194,42 @@ fn sparse_markers_fit_a_full_working_set_without_worst_case_reservations() -> Te
             .validation
             .is_ok()
     );
-    drop(report);
-    drop(lease);
-    drop(blocker);
-    drop(working_set);
-    assert_eq!(budget.snapshot()?.used_bytes, 0);
-    Ok(())
-}
+    drop((report, lease, blocker, ws));
+    assert_eq!(root.snapshot()?.used_bytes, 0);
 
-#[test]
-fn corrupt_png_and_skipped_start_preserve_discovery_results() -> TestResult {
-    let mut source = png_with_chunks(0)?;
-    source.extend_from_slice(b"gap");
-    let corrupt_offset = source.len();
-    let mut corrupt = png_with_chunks(0)?;
+    let png = png_with_chunks(0)?;
+    let mut corrupt = png.clone();
     *corrupt.get_mut(29).ok_or("missing PNG CRC")? ^= 1;
-    source.extend_from_slice(&corrupt);
+    let src = [png.as_slice(), b"gap", &corrupt].concat();
     let budget = MemoryBudget::new(16 * 1024);
     let mut lease = budget.try_reserve(MemoryClass::Executor, 0)?;
-    let report = discover_embedded_objects_with_work_and_skip_start_with_memory(
-        &source,
-        limits(source.len()),
-        usize::MAX,
+    let report = discover(
+        &src,
+        limits(src.len()),
         Some(EmbeddedFormat::Png),
         &mut lease,
     )?;
-    assert_eq!(report.candidates.len(), 1);
-    let candidate = report.candidates.first().ok_or("missing candidate")?;
-    assert_eq!(candidate.offset, corrupt_offset);
+    assert_eq!(
+        (report.candidates.len(), report.validation_attempt_count),
+        (1, 1)
+    );
+    let cand = report.candidates.first().ok_or("missing candidate")?;
+    assert_eq!(cand.offset, png.len() + 3);
     assert!(matches!(
-        candidate.validation,
+        cand.validation,
         Err(EmbeddedValidationFailure::Png(
-            crate::artifact::PngError::InvalidChecksum { .. }
+            PngError::InvalidChecksum { .. }
         ))
     ));
-    assert_eq!(report.validation_attempt_count, 1);
-    Ok(())
-}
 
-#[test]
-fn zero_zip_work_limit_omits_member_without_reserving_payload_ceiling() -> TestResult {
     let archive =
         zip_support::build_zip(&[zip_support::FixtureEntry::stored(b"file", b"payload")])?;
-    let mut source = b"prefix".to_vec();
-    source.extend_from_slice(&archive);
-    let mut policy = limits(source.len());
-    policy.max_zip_operation_expanded_bytes = 0;
-    let budget = MemoryBudget::new(8 * 1024);
-    let mut lease = budget.try_reserve(MemoryClass::Executor, 0)?;
-    let report = discover_embedded_objects_with_work_and_skip_start_with_memory(
-        &source,
-        policy,
-        usize::MAX,
-        None,
-        &mut lease,
-    )?;
+    let zip_src = [b"prefix".as_slice(), &archive].concat();
+    let mut zero_zip = limits(zip_src.len());
+    zero_zip.max_zip_operation_expanded_bytes = 0;
+    let small = MemoryBudget::new(8 * 1024);
+    let mut lease = small.try_reserve(MemoryClass::Executor, 0)?;
+    let report = discover(&zip_src, zero_zip, None, &mut lease)?;
     assert_eq!(report.zip_work_bytes, 0);
     assert!(matches!(
         report

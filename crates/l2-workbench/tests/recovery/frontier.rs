@@ -1,79 +1,38 @@
+use crate::{
+    Harness, TestResult, derived_link, edge, exhausted, link, node, policy, policy_with, queued_id,
+    record_schema, rev, sha256_xor, transform, xor_task,
+};
 use l2_workbench::{
     derivation::{
-        Constraint, CounterByteOrder, CounterWidth, DerivationError, DerivationLimits, OperandRef,
-        Operation, Recipe, SeedCounterOrder,
+        Constraint, CounterWidth, DerivationError, DerivationLimits, OperandRef, Operation, Recipe,
     },
-    evidence::{Case, Edge, EvidenceStatus, SourceRange},
-    protocol::{
-        ByteField, ByteOrder, FramingKind, IntegerField, RecordCount, RecordLengthMeaning,
-        RecordSchema,
-    },
+    evidence::{Case, EvidenceStatus as Ev, SourceRange},
+    protocol::FramingKind,
     recovery::{
-        BudgetCheck, ContextRegistration, EnqueueOutcome, RecoveryCandidate, RecoveryCandidateId,
-        RecoveryCandidateState, RecoveryCoordinator, RecoveryError, RecoveryResource,
-        RecoveryResourcePolicy, RecoveryResult, RecoveryStage, RecoveryTask,
+        BudgetCheck, ContextRegistration as Ctx, EnqueueOutcome as Eo, RecoveryCandidateId,
+        RecoveryCandidateState as St, RecoveryCoordinator, RecoveryError as Er,
+        RecoveryResource as Res, RecoveryResourcePolicy, RecoveryResult as RRes,
+        RecoveryStage as S, RecoveryTask as T,
     },
 };
-use std::error::Error;
-
-type TestResult<T = ()> = Result<T, Box<dyn Error>>;
-
-const fn policy() -> RecoveryResourcePolicy {
-    RecoveryResourcePolicy {
-        max_candidates: 16,
-        max_frontier: 16,
-        max_inputs_per_candidate: 8,
-        max_origins_per_candidate: 16,
-        max_input_bytes_per_item: 32,
-        max_total_input_bytes_per_candidate: 128,
-        max_depth: 4,
-        max_output_bytes: 32,
-        max_work_bytes: 128,
-        max_candidate_task_identity_bytes: 16 * 1024 * 1024,
-        max_transform_proposal_identity_bytes: 16 * 1024 * 1024,
-        max_transform_proposal_associations: 64,
-        max_parent_links: 256,
-        max_lineage_work: 4096,
-        max_context_aliases: 4096,
-        max_pending_origin_links: 4096,
-    }
-}
-
-const fn exhausted(
-    resource: RecoveryResource,
-    limit: usize,
-    used: usize,
-    requested: usize,
-) -> EnqueueOutcome {
-    EnqueueOutcome::ResourceExhausted {
-        resource,
-        limit,
-        used,
-        requested,
-    }
-}
-
-fn node(case: &mut Case, bytes: &[u8]) -> TestResult<u64> {
-    Ok(case.add_bytes_node("recovery_input", bytes, Vec::new(), serde_json::json!({}))?)
-}
 
 fn mapped_duplicate_nodes(case: &mut Case) -> TestResult<(u64, u64)> {
     let backing = b"same bytes|same bytes";
-    let source = case.add_source(
+    let src = case.add_source(
         "mapped.bin",
         "file",
         u64::try_from(backing.len())?,
         &l2_workbench::sha256(backing),
         None,
     )?;
-    let add = |case: &mut Case, offset| -> TestResult<u64> {
+    let add = |c: &mut Case, offset| -> TestResult<u64> {
         let range = SourceRange {
-            source: source.clone(),
+            source: src.clone(),
             packet: None,
             offset,
             length: 10,
         };
-        Ok(case.add_bytes_node(
+        Ok(c.add_bytes_node(
             "mapped_input",
             b"same bytes",
             vec![range],
@@ -83,307 +42,7 @@ fn mapped_duplicate_nodes(case: &mut Case) -> TestResult<(u64, u64)> {
     Ok((add(case, 0)?, add(case, 11)?))
 }
 
-const fn sha256_xor(seed: OperandRef) -> Operation {
-    Operation::Sha256CounterXor {
-        seed,
-        initial_counter: 0,
-        counter_width: CounterWidth::FourBytes,
-        counter_byte_order: CounterByteOrder::BigEndian,
-        seed_order: SeedCounterOrder::SeedThenCounter,
-    }
-}
-
-fn queued_id(outcome: EnqueueOutcome) -> TestResult<RecoveryCandidateId> {
-    match outcome {
-        EnqueueOutcome::Queued(id) => Ok(id),
-        other => Err(std::io::Error::other(format!("unexpected enqueue result: {other:?}")).into()),
-    }
-}
-
-fn transform(operation: Operation) -> RecoveryTask {
-    RecoveryTask::Transform(Recipe {
-        steps: vec![operation],
-        constraints: Vec::new(),
-    })
-}
-
-fn rev() -> RecoveryTask {
-    transform(Operation::Reverse {})
-}
-
-fn xor_task(key: Vec<u8>, offset: usize) -> RecoveryTask {
-    transform(Operation::XorRepeat { key, offset })
-}
-
-fn edge(case: &mut Case, from: u64, to: u64, rel: &str, status: EvidenceStatus) -> TestResult {
-    case.add_edge(Edge {
-        from,
-        to,
-        relation: rel.to_owned(),
-        status,
-        reason: "The recovery result is linked to its supporting input node".to_owned(),
-    })?;
-    Ok(())
-}
-
-fn link(case: &mut Case, from: u64, to: u64, status: EvidenceStatus) -> TestResult {
-    edge(case, from, to, "recovery_result", status)
-}
-
-fn derived_link(case: &mut Case, output: u64, parent: u64) -> TestResult {
-    edge(
-        case,
-        output,
-        parent,
-        "derived_from",
-        EvidenceStatus::Observed,
-    )
-}
-
-fn validation_link(case: &mut Case, val: u64, input: u64, validated: u64) -> TestResult {
-    link(case, val, input, EvidenceStatus::ConstraintSatisfied)?;
-    edge(
-        case,
-        validated,
-        val,
-        "validated_range",
-        EvidenceStatus::Observed,
-    )
-}
-
-const fn record_schema(sequence_offset: usize) -> RecordSchema {
-    RecordSchema {
-        records_offset: 0,
-        count: RecordCount::UntilEnd,
-        identifier: ByteField {
-            offset: 0,
-            width: 1,
-        },
-        sequence: IntegerField {
-            offset: sequence_offset,
-            width: 1,
-            byte_order: ByteOrder::BigEndian,
-        },
-        length: IntegerField {
-            offset: 2,
-            width: 1,
-            byte_order: ByteOrder::BigEndian,
-        },
-        data_offset: 3,
-        length_meaning: RecordLengthMeaning::PayloadBytes,
-        sequence_base: 0,
-        terminal_sequence: None,
-    }
-}
-
-struct Harness {
-    case: Case,
-    coord: RecoveryCoordinator,
-}
-
-impl Harness {
-    fn new() -> Self {
-        Self::with_resources(policy())
-    }
-
-    fn with_resources(resources: RecoveryResourcePolicy) -> Self {
-        Self {
-            case: Case::new(),
-            coord: RecoveryCoordinator::new(resources),
-        }
-    }
-
-    fn with_policy(configure: impl FnOnce(&mut RecoveryResourcePolicy)) -> Self {
-        let mut resources = policy();
-        configure(&mut resources);
-        Self::with_resources(resources)
-    }
-
-    fn node(&mut self, bytes: &[u8]) -> TestResult<u64> {
-        node(&mut self.case, bytes)
-    }
-
-    fn link(&mut self, from: u64, to: u64, status: EvidenceStatus) -> TestResult {
-        link(&mut self.case, from, to, status)
-    }
-
-    fn derived_link(&mut self, out: u64, parent: u64) -> TestResult {
-        derived_link(&mut self.case, out, parent)
-    }
-
-    fn val_link(&mut self, val: u64, input: u64, validated: u64) -> TestResult {
-        validation_link(&mut self.case, val, input, validated)
-    }
-
-    fn enqueue(
-        &mut self,
-        node_id: u64,
-        task: RecoveryTask,
-    ) -> Result<EnqueueOutcome, RecoveryError> {
-        self.coord.enqueue(&self.case, node_id, task)
-    }
-
-    fn enqueue_nodes(
-        &mut self,
-        ids: &[u64],
-        task: RecoveryTask,
-    ) -> Result<EnqueueOutcome, RecoveryError> {
-        self.coord.enqueue_nodes(&self.case, ids, task)
-    }
-
-    fn enqueue_derived(
-        &mut self,
-        parent: RecoveryCandidateId,
-        children: &[u64],
-        task: RecoveryTask,
-    ) -> Result<EnqueueOutcome, RecoveryError> {
-        self.coord
-            .enqueue_derived(parent, &self.case, children, task)
-    }
-
-    fn enqueue_many(
-        &mut self,
-        pairs: &[(RecoveryCandidateId, u64)],
-        task: RecoveryTask,
-    ) -> Result<EnqueueOutcome, RecoveryError> {
-        self.coord.enqueue_derived_many(&self.case, pairs, task)
-    }
-
-    fn enqueue_validated(
-        &mut self,
-        parent: RecoveryCandidateId,
-        children: &[u64],
-        task: RecoveryTask,
-    ) -> Result<EnqueueOutcome, RecoveryError> {
-        self.coord
-            .enqueue_validated(parent, &self.case, children, task)
-    }
-
-    fn queue(&mut self, node_id: u64, task: RecoveryTask) -> TestResult<RecoveryCandidateId> {
-        queued_id(self.enqueue(node_id, task)?)
-    }
-
-    fn queue_nodes(&mut self, ids: &[u64], task: RecoveryTask) -> TestResult<RecoveryCandidateId> {
-        queued_id(self.enqueue_nodes(ids, task)?)
-    }
-
-    fn queue_derived(
-        &mut self,
-        parent: RecoveryCandidateId,
-        children: &[u64],
-        task: RecoveryTask,
-    ) -> TestResult<RecoveryCandidateId> {
-        queued_id(self.enqueue_derived(parent, children, task)?)
-    }
-
-    fn queue_many(
-        &mut self,
-        pairs: &[(RecoveryCandidateId, u64)],
-        task: RecoveryTask,
-    ) -> TestResult<RecoveryCandidateId> {
-        queued_id(self.enqueue_many(pairs, task)?)
-    }
-
-    fn queue_validated(
-        &mut self,
-        parent: RecoveryCandidateId,
-        children: &[u64],
-        task: RecoveryTask,
-    ) -> TestResult<RecoveryCandidateId> {
-        queued_id(self.enqueue_validated(parent, children, task)?)
-    }
-
-    fn pop(&mut self) -> Result<Option<RecoveryCandidateId>, RecoveryError> {
-        self.coord.pop_next()
-    }
-
-    fn finish(
-        &mut self,
-        id: RecoveryCandidateId,
-        res: RecoveryResult,
-    ) -> Result<(), RecoveryError> {
-        self.coord.finish(&self.case, id, res)
-    }
-
-    fn refresh(&mut self, id: RecoveryCandidateId) -> Result<ContextRegistration, RecoveryError> {
-        self.coord.refresh_context(&self.case, id)
-    }
-
-    fn pop_and_finish(&mut self, id: RecoveryCandidateId, res: RecoveryResult) -> TestResult {
-        assert_eq!(self.pop(), Ok(Some(id)));
-        self.finish(id, res)?;
-        Ok(())
-    }
-
-    fn finish_derived(&mut self, id: RecoveryCandidateId, evidence_node_id: u64) -> TestResult {
-        self.pop_and_finish(id, RecoveryResult::Derived { evidence_node_id })
-    }
-
-    fn finish_val(&mut self, id: RecoveryCandidateId, node_id: u64) -> TestResult {
-        self.pop_and_finish(id, RecoveryResult::ObservedValidation { node_id })
-    }
-
-    fn finished_parent(
-        &mut self,
-        input: &[u8],
-        receipt: &[u8],
-        child: &[u8],
-    ) -> TestResult<(RecoveryCandidateId, u64)> {
-        self.finished_parent_task(input, receipt, child, RecoveryTask::RecursiveExpansion)
-    }
-
-    fn finished_parent_task(
-        &mut self,
-        input: &[u8],
-        receipt: &[u8],
-        child: &[u8],
-        task: RecoveryTask,
-    ) -> TestResult<(RecoveryCandidateId, u64)> {
-        let in_id = self.node(input)?;
-        let rec_id = self.node(receipt)?;
-        let ch_id = self.node(child)?;
-        self.derived_link(rec_id, in_id)?;
-        self.derived_link(ch_id, rec_id)?;
-        let parent = self.queue(in_id, task)?;
-        self.finish_derived(parent, rec_id)?;
-        Ok((parent, ch_id))
-    }
-
-    fn finished_val_root(&mut self, input: u64, val: u64) -> TestResult<RecoveryCandidateId> {
-        let id = self.queue(input, RecoveryTask::StructuralValidation)?;
-        self.finish_val(id, val)?;
-        Ok(id)
-    }
-
-    fn candidate(&self, id: RecoveryCandidateId) -> TestResult<&RecoveryCandidate> {
-        self.coord
-            .candidate(id)
-            .ok_or_else(|| "candidate should exist".into())
-    }
-
-    fn origins(&self, id: RecoveryCandidateId) -> TestResult<Vec<Vec<u64>>> {
-        Ok(self
-            .candidate(id)?
-            .inputs()
-            .iter()
-            .map(|i| i.origin_node_ids().to_vec())
-            .collect())
-    }
-
-    fn depth(&self, id: RecoveryCandidateId) -> Option<usize> {
-        self.coord.candidate(id).map(RecoveryCandidate::depth)
-    }
-
-    fn state(&self, id: RecoveryCandidateId) -> Option<&RecoveryCandidateState> {
-        self.coord.candidate(id).map(RecoveryCandidate::state)
-    }
-
-    const fn count(&self) -> usize {
-        self.coord.candidate_count()
-    }
-}
-
-fn two_parent_fixture(
+fn two_parents(
     resources: RecoveryResourcePolicy,
     first_child: &[u8],
     second_child: &[u8],
@@ -394,21 +53,16 @@ fn two_parent_fixture(
     Ok((h, [first, second]))
 }
 
-fn assert_batch_budget(
-    resources: RecoveryResourcePolicy,
-    first_child: &[u8],
-    second_child: &[u8],
-    expected: EnqueueOutcome,
-) -> TestResult {
-    let (mut h, [first, second]) = two_parent_fixture(resources, first_child, second_child)?;
-    let count_before = h.count();
-    assert_eq!(
-        h.enqueue_many(&[first, second], RecoveryTask::RecordDiscovery),
-        Ok(expected)
-    );
-    assert_eq!(h.count(), count_before);
-    assert_eq!(h.pop(), Ok(None));
-    Ok(())
+fn finish_derived_step(
+    h: &mut Harness,
+    parent: RecoveryCandidateId,
+    input: u64,
+    receipt: u64,
+    task: T,
+) -> TestResult<RecoveryCandidateId> {
+    let id = h.q_derived(parent, &[input], task)?;
+    h.finish_derived(id, receipt)?;
+    Ok(id)
 }
 
 #[test]
@@ -416,52 +70,31 @@ fn fifo_preserves_task_order_and_stable_ids() -> TestResult {
     let mut h = Harness::new();
     let origin = h.node(b"source")?;
     let tasks = [
-        (rev(), RecoveryStage::Transform),
+        (rev(), S::Transform),
+        (T::TransformDiscovery, S::TransformDiscovery),
+        (T::FramingDiscovery, S::FramingDiscovery),
         (
-            RecoveryTask::TransformDiscovery,
-            RecoveryStage::TransformDiscovery,
+            T::MaterializeFraming(FramingKind::FixedSize { bytes: 2 }),
+            S::MaterializeFraming,
         ),
-        (
-            RecoveryTask::FramingDiscovery,
-            RecoveryStage::FramingDiscovery,
-        ),
-        (
-            RecoveryTask::MaterializeFraming(FramingKind::FixedSize { bytes: 2 }),
-            RecoveryStage::MaterializeFraming,
-        ),
-        (
-            RecoveryTask::RecordDiscovery,
-            RecoveryStage::RecordDiscovery,
-        ),
-        (
-            RecoveryTask::RelationalTransformDiscovery,
-            RecoveryStage::TransformDiscovery,
-        ),
-        (
-            RecoveryTask::AssembleRecords(record_schema(1)),
-            RecoveryStage::AssembleRecords,
-        ),
-        (
-            RecoveryTask::EmbeddedDiscovery,
-            RecoveryStage::EmbeddedDiscovery,
-        ),
-        (
-            RecoveryTask::StructuralValidation,
-            RecoveryStage::StructuralValidation,
-        ),
-        (
-            RecoveryTask::RecursiveExpansion,
-            RecoveryStage::RecursiveExpansion,
-        ),
+        (T::RecordDiscovery, S::RecordDiscovery),
+        (T::RelationalTransformDiscovery, S::TransformDiscovery),
+        (T::AssembleRecords(record_schema(1)), S::AssembleRecords),
+        (T::EmbeddedDiscovery, S::EmbeddedDiscovery),
+        (T::StructuralValidation, S::StructuralValidation),
+        (T::RecursiveExpansion, S::RecursiveExpansion),
     ];
     let mut ids = Vec::with_capacity(tasks.len());
     for (task, _) in &tasks {
-        ids.push(h.queue(origin, task.clone())?);
+        ids.push(h.q(origin, task.clone())?);
     }
-    assert_eq!(ids.first().map(|id| id.index()), Some(0));
+    assert_eq!(
+        ids.first().copied().map(RecoveryCandidateId::index),
+        Some(0)
+    );
     for ((_, stage), id) in tasks.into_iter().zip(ids) {
         assert_eq!(h.pop(), Ok(Some(id)));
-        assert_eq!(h.state(id), Some(&RecoveryCandidateState::Running(stage)));
+        assert_eq!(h.state(id), Some(&St::Running(stage)));
     }
     assert_eq!(h.pop(), Ok(None));
     Ok(())
@@ -471,23 +104,25 @@ fn fifo_preserves_task_order_and_stable_ids() -> TestResult {
 fn relational_discovery_can_finish_with_derived_evidence_without_widening_other_tasks() -> TestResult
 {
     for (task, allowed) in [
-        (RecoveryTask::RelationalTransformDiscovery, true),
-        (RecoveryTask::RelationalTransformDiscoveryIncremental, true),
-        (RecoveryTask::TransformDiscovery, false),
+        (T::RelationalTransformDiscovery, true),
+        (T::RelationalTransformDiscoveryIncremental, true),
+        (T::TransformDiscovery, false),
     ] {
         let mut h = Harness::new();
-        let origin = h.node(b"source")?;
-        let receipt = h.node(b"report")?;
-        h.derived_link(receipt, origin)?;
-        let id = h.queue(origin, task)?;
+        let (origin, receipt) = (h.node(b"source")?, h.node(b"report")?);
+        h.derived(receipt, origin)?;
+        let id = h.q(origin, task)?;
         assert_eq!(h.pop(), Ok(Some(id)));
-        let res = h.finish(
-            id,
-            RecoveryResult::Derived {
-                evidence_node_id: receipt,
-            },
+        assert_eq!(
+            h.finish(
+                id,
+                RRes::Derived {
+                    evidence_node_id: receipt
+                }
+            )
+            .is_ok(),
+            allowed
         );
-        assert_eq!(res.is_ok(), allowed);
     }
     Ok(())
 }
@@ -495,19 +130,16 @@ fn relational_discovery_can_finish_with_derived_evidence_without_widening_other_
 #[test]
 fn duplicate_merges_origins_and_reuses_case_storage() -> TestResult {
     let mut h = Harness::new();
-    let first = h.node(b"same bytes")?;
-    let second = h.node(b"same bytes")?;
-    let id = h.queue(first, rev())?;
-    assert_eq!(h.enqueue(second, rev())?, EnqueueOutcome::Merged(id));
+    let (first, second) = (h.node(b"same bytes")?, h.node(b"same bytes")?);
+    let id = h.q(first, rev())?;
+    assert_eq!(h.enq(second, rev())?, Eo::Merged(id));
     assert_eq!(h.origins(id)?, vec![vec![first, second]]);
-
     let expected = h
         .case
         .blobs()
         .first()
         .ok_or("retained test blob should exist")?;
-    let actual = h.coord.input_blob(&h.case, id)?;
-    assert!(std::ptr::eq(actual, expected));
+    assert!(std::ptr::eq(h.coord.input_blob(&h.case, id)?, expected));
     Ok(())
 }
 
@@ -515,65 +147,60 @@ fn duplicate_merges_origins_and_reuses_case_storage() -> TestResult {
 fn coordinator_rejects_different_cases_on_lookup_merge_and_finish() -> TestResult {
     let mut h = Harness::new();
     let origin = h.node(b"retained input")?;
-    let id = h.queue(origin, rev())?;
-
+    let id = h.q(origin, rev())?;
     let mut shifted = Case::new();
     shifted.add_blob(b"unreferenced first blob")?;
     assert_eq!(node(&mut shifted, b"retained input")?, origin);
-    let _extra = node(&mut shifted, b"additional blob")?;
+    let _ = node(&mut shifted, b"additional blob")?;
+    assert_eq!(h.coord.input_blob(&shifted, id), Err(Er::DifferentCase));
     assert_eq!(
-        h.coord.input_blob(&shifted, id),
-        Err(RecoveryError::DifferentCase)
-    );
-    let clone = h.case.try_clone()?;
-    assert_eq!(
-        h.coord.input_blob(&clone, id),
-        Err(RecoveryError::DifferentCase)
+        h.coord.input_blob(&h.case.try_clone()?, id),
+        Err(Er::DifferentCase)
     );
 
     let mut done = Harness::new();
-    let done_input = done.node(b"same input")?;
-    let done_out = done.node(b"derived output")?;
-    done.derived_link(done_out, done_input)?;
-    let done_id = done.queue(done_input, rev())?;
-    done.finish_derived(done_id, done_out)?;
+    let (done_in, done_out) = (done.node(b"same input")?, done.node(b"derived output")?);
+    done.derived(done_out, done_in)?;
+    let finished_cand = done.q(done_in, rev())?;
+    done.finish_derived(finished_cand, done_out)?;
     let mut other = Case::new();
     let other_in = node(&mut other, b"same input")?;
-    let _unrelated = node(&mut other, b"unrelated node two")?;
-    assert_eq!(other_in, done_input);
+    let _ = node(&mut other, b"unrelated node two")?;
+    assert_eq!(other_in, done_in);
     assert_eq!(
         done.coord.enqueue(&other, other_in, rev()),
-        Err(RecoveryError::DifferentCase)
+        Err(Er::DifferentCase)
     );
     assert_eq!(done.count(), 1);
     assert!(matches!(
-        done.state(done_id),
-        Some(RecoveryCandidateState::Finished { .. })
+        done.state(finished_cand),
+        Some(St::Finished { .. })
     ));
 
     let mut val = Harness::new();
-    let val_in = val.node(b"same retained input")?;
-    let val_res = val.node(b"result")?;
-    val.link(val_res, val_in, EvidenceStatus::ConstraintSatisfied)?;
+    let (val_in, val_res) = (val.node(b"same retained input")?, val.node(b"result")?);
+    val.link(val_res, val_in, Ev::ConstraintSatisfied)?;
     let mut alt = Case::new();
-    let alt_in = node(&mut alt, b"same retained input")?;
-    let alt_res = node(&mut alt, b"result")?;
+    let (alt_in, alt_res) = (
+        node(&mut alt, b"same retained input")?,
+        node(&mut alt, b"result")?,
+    );
     edge(
         &mut alt,
         alt_in,
         alt_res,
         "unrelated",
-        EvidenceStatus::ConstraintSatisfied,
+        Ev::ConstraintSatisfied,
     )?;
-    let val_cand = val.queue(val_in, RecoveryTask::StructuralValidation)?;
+    let val_cand = val.q(val_in, T::StructuralValidation)?;
     assert_eq!(val.pop(), Ok(Some(val_cand)));
     assert_eq!(
         val.coord.finish(
             &alt,
             val_cand,
-            RecoveryResult::ObservedValidation { node_id: alt_res }
+            RRes::ObservedValidation { node_id: alt_res }
         ),
-        Err(RecoveryError::DifferentCase)
+        Err(Er::DifferentCase)
     );
     Ok(())
 }
@@ -581,15 +208,14 @@ fn coordinator_rejects_different_cases_on_lookup_merge_and_finish() -> TestResul
 #[test]
 fn edge_index_keeps_preexisting_link_after_transaction_rollback() -> TestResult {
     let mut h = Harness::new();
-    let origin = h.node(b"input")?;
-    let result = h.node(b"validated result")?;
-    h.link(result, origin, EvidenceStatus::ConstraintSatisfied)?;
-    let rollback: TestResult = h.case.transaction(|case| {
-        link(case, result, origin, EvidenceStatus::ConstraintSatisfied)?;
+    let (origin, result) = (h.node(b"input")?, h.node(b"validated result")?);
+    h.link(result, origin, Ev::ConstraintSatisfied)?;
+    let rollback: TestResult = h.case.transaction(|c| {
+        link(c, result, origin, Ev::ConstraintSatisfied)?;
         Err("rollback duplicate relation".into())
     });
     assert!(rollback.is_err());
-    let id = h.queue(origin, RecoveryTask::StructuralValidation)?;
+    let id = h.q(origin, T::StructuralValidation)?;
     h.finish_val(id, result)
 }
 
@@ -598,21 +224,19 @@ fn candidate_task_identity_bytes_use_exact_budget_and_reject_atomically() -> Tes
     let task = xor_task(vec![0xa5; 256], 0);
     let task_bytes = serde_json::to_vec(&task)?.len();
     let mut h = Harness::with_policy(|r| r.max_candidate_task_identity_bytes = task_bytes);
-    let first = h.node(b"first")?;
-    let second = h.node(b"second")?;
-    assert!(matches!(
-        h.enqueue(first, task.clone())?,
-        EnqueueOutcome::Queued(_)
-    ));
+    let (first, second) = (h.node(b"first")?, h.node(b"second")?);
+    h.q(first, task.clone())?;
     assert_eq!(h.coord.candidate_task_identity_bytes_charged(), task_bytes);
     assert_eq!(h.coord.remaining_candidate_task_identity_bytes(), 0);
-    let expected = exhausted(
-        RecoveryResource::CandidateTaskIdentityBytes,
-        task_bytes,
-        task_bytes,
-        task_bytes,
+    assert_eq!(
+        h.enq(second, task)?,
+        exhausted(
+            Res::CandidateTaskIdentityBytes,
+            task_bytes,
+            task_bytes,
+            task_bytes
+        )
     );
-    assert_eq!(h.enqueue(second, task)?, expected);
     assert_eq!(h.count(), 1);
     assert_eq!(h.coord.candidate_task_identity_bytes_charged(), task_bytes);
     Ok(())
@@ -625,7 +249,7 @@ fn oversized_transform_task_is_rejected_before_case_binding() -> TestResult {
     let lim = DerivationLimits::default();
     let cases = [
         (
-            RecoveryTask::Transform(Recipe {
+            T::Transform(Recipe {
                 steps: vec![Operation::Reverse {}; lim.max_steps + 1],
                 constraints: Vec::new(),
             }),
@@ -635,7 +259,7 @@ fn oversized_transform_task_is_rejected_before_case_binding() -> TestResult {
             },
         ),
         (
-            RecoveryTask::Transform(Recipe {
+            T::Transform(Recipe {
                 steps: vec![Operation::Reverse {}],
                 constraints: vec![Constraint::Length { bytes: 1 }; lim.max_constraints + 1],
             }),
@@ -652,40 +276,34 @@ fn oversized_transform_task_is_rejected_before_case_binding() -> TestResult {
         ),
     ];
     for (task, err) in cases {
-        assert_eq!(
-            h.enqueue(first, task),
-            Err(RecoveryError::InvalidTaskIdentity(err))
-        );
+        assert_eq!(h.enq(first, task), Err(Er::InvalidTaskIdentity(err)));
         assert_eq!(h.count(), 0);
     }
     let mut other = Case::new();
     let second = node(&mut other, b"second")?;
-    assert!(matches!(
-        h.coord.enqueue(&other, second, rev())?,
-        EnqueueOutcome::Queued(_)
-    ));
+    queued_id(h.coord.enqueue(&other, second, rev())?)?;
     Ok(())
 }
 
 #[test]
 fn distinct_task_identities_stay_separate() -> TestResult {
-    let recipe = |steps, constraints| RecoveryTask::Transform(Recipe { steps, constraints });
-    let groups: Vec<Vec<RecoveryTask>> = vec![
+    let rec = |steps, constraints| T::Transform(Recipe { steps, constraints });
+    let groups: Vec<Vec<T>> = vec![
         vec![
             rev(),
             transform(Operation::HexDecode {}),
-            RecoveryTask::RecordDiscovery,
+            T::RecordDiscovery,
         ],
         vec![
-            RecoveryTask::RelationalTransformDiscovery,
-            RecoveryTask::RelationalTransformDiscoveryIncremental,
+            T::RelationalTransformDiscovery,
+            T::RelationalTransformDiscoveryIncremental,
         ],
         vec![
-            recipe(
+            rec(
                 vec![Operation::Reverse {}],
                 vec![Constraint::Length { bytes: 2 }],
             ),
-            recipe(
+            rec(
                 vec![Operation::Reverse {}],
                 vec![Constraint::Length { bytes: 3 }],
             ),
@@ -697,33 +315,33 @@ fn distinct_task_identities_stay_separate() -> TestResult {
             xor_task(vec![1, 2, 3, 4], 2),
         ],
         vec![
-            recipe(
+            rec(
                 vec![Operation::RotateBits { count: 1 }, Operation::Reverse {}],
                 Vec::new(),
             ),
-            recipe(
+            rec(
                 vec![Operation::Reverse {}, Operation::RotateBits { count: 1 }],
                 Vec::new(),
             ),
         ],
         vec![
-            recipe(
+            rec(
                 vec![Operation::Reverse {}],
                 vec![Constraint::Length { bytes: 10 }, Constraint::Utf8 {}],
             ),
-            recipe(
+            rec(
                 vec![Operation::Reverse {}],
                 vec![Constraint::Utf8 {}, Constraint::Length { bytes: 10 }],
             ),
         ],
         vec![xor_task(Vec::new(), 0), xor_task(Vec::new(), 1)],
         vec![
-            RecoveryTask::MaterializeFraming(FramingKind::FixedSize { bytes: 2 }),
-            RecoveryTask::MaterializeFraming(FramingKind::FixedSize { bytes: 3 }),
+            T::MaterializeFraming(FramingKind::FixedSize { bytes: 2 }),
+            T::MaterializeFraming(FramingKind::FixedSize { bytes: 3 }),
         ],
         vec![
-            RecoveryTask::AssembleRecords(record_schema(1)),
-            RecoveryTask::AssembleRecords(record_schema(2)),
+            T::AssembleRecords(record_schema(1)),
+            T::AssembleRecords(record_schema(2)),
         ],
     ];
     for tasks in groups {
@@ -731,7 +349,7 @@ fn distinct_task_identities_stay_separate() -> TestResult {
         let origin = h.node(b"same bytes")?;
         let mut ids = Vec::with_capacity(tasks.len());
         for task in tasks {
-            ids.push(h.queue(origin, task)?);
+            ids.push(h.q(origin, task)?);
         }
         assert_eq!(h.count(), ids.len());
         for expected in ids {
@@ -752,32 +370,27 @@ fn transform_normalization_and_repeating_xor_identity() -> TestResult {
     ] {
         let mut h = Harness::new();
         let origin = h.node(b"same bytes")?;
-        let first = h.queue(origin, first_task.clone())?;
-        assert_eq!(
-            h.enqueue(origin, alias_task)?,
-            EnqueueOutcome::Merged(first)
-        );
+        let first = h.q(origin, first_task.clone())?;
+        assert_eq!(h.enq(origin, alias_task)?, Eo::Merged(first));
         assert_eq!(h.count(), 1);
-        assert_eq!(h.candidate(first)?.task(), &first_task);
+        assert_eq!(h.cand(first)?.task(), &first_task);
     }
 
     let mut h = Harness::new();
     let origin = h.node(b"same bytes")?;
-    let first = h.queue(origin, xor_task(vec![1, 2], 0))?;
+    let first = h.q(origin, xor_task(vec![1, 2], 0))?;
     for equiv in [xor_task(vec![1, 2, 1, 2], 0), xor_task(vec![1, 2, 1, 2], 2)] {
-        assert_eq!(h.enqueue(origin, equiv)?, EnqueueOutcome::Merged(first));
+        assert_eq!(h.enq(origin, equiv)?, Eo::Merged(first));
     }
-    let rotated = h.queue(origin, xor_task(vec![1, 2, 3], 1))?;
+    let rotated = h.q(origin, xor_task(vec![1, 2, 3], 1))?;
     assert_eq!(
-        h.enqueue(origin, xor_task(vec![2, 3, 1], 0))?,
-        EnqueueOutcome::Merged(rotated)
+        h.enq(origin, xor_task(vec![2, 3, 1], 0))?,
+        Eo::Merged(rotated)
     );
-    let shifted = h.queue(origin, xor_task(vec![1, 2], 1))?;
-    let longer = h.queue(origin, xor_task(vec![1, 2, 1], 0))?;
-    assert_ne!(first, shifted);
-    assert_ne!(first, longer);
+    assert_ne!(first, h.q(origin, xor_task(vec![1, 2], 1))?);
+    assert_ne!(first, h.q(origin, xor_task(vec![1, 2, 1], 0))?);
     assert_eq!(h.count(), 4);
-    assert_eq!(h.candidate(first)?.task(), &xor_task(vec![1, 2], 0));
+    assert_eq!(h.cand(first)?.task(), &xor_task(vec![1, 2], 0));
 
     let mut cycle = Harness::new();
     let (root, child) = cycle.finished_parent_task(
@@ -787,8 +400,8 @@ fn transform_normalization_and_repeating_xor_identity() -> TestResult {
         xor_task(vec![1, 2], 0),
     )?;
     assert_eq!(
-        cycle.enqueue_derived(root, &[child], xor_task(vec![1, 2, 1, 2], 0))?,
-        EnqueueOutcome::CycleSkipped { candidate_id: root }
+        cycle.enq_derived(root, &[child], xor_task(vec![1, 2, 1, 2], 0))?,
+        Eo::CycleSkipped { candidate_id: root }
     );
     assert_eq!(cycle.count(), 1);
     Ok(())
@@ -798,47 +411,44 @@ fn transform_normalization_and_repeating_xor_identity() -> TestResult {
 fn mapped_origins_and_operand_context_isolation() -> TestResult {
     let mut case = Case::new();
     let (first, second) = mapped_duplicate_nodes(&mut case)?;
-    let selected = OperandRef::SelectedInputRange {
+    let sel = OperandRef::SelectedInputRange {
         offset: 0,
         length: 4,
     };
-    let separate_tasks = [
-        RecoveryTask::MaterializeFraming(FramingKind::FixedSize { bytes: 2 }),
-        RecoveryTask::AssembleRecords(record_schema(1)),
-        transform(sha256_xor(selected.clone())),
-        RecoveryTask::Transform(Recipe {
+    let separate = [
+        T::MaterializeFraming(FramingKind::FixedSize { bytes: 2 }),
+        T::AssembleRecords(record_schema(1)),
+        transform(sha256_xor(sel.clone(), CounterWidth::FourBytes)),
+        T::Transform(Recipe {
             steps: vec![Operation::Reverse {}],
             constraints: vec![Constraint::AesGcm {
-                key: selected,
+                key: sel,
                 nonce: vec![0; 12].into(),
                 associated_data: Vec::new().into(),
             }],
         }),
     ];
-    for task in separate_tasks {
+    for task in separate {
         let mut coord = RecoveryCoordinator::new(policy());
         queued_id(coord.enqueue(&case, first, task.clone())?)?;
-        assert!(matches!(
-            coord.enqueue(&case, second, task)?,
-            EnqueueOutcome::Queued(_)
-        ));
+        queued_id(coord.enqueue(&case, second, task)?)?;
         assert_eq!(coord.candidate_count(), 2);
     }
 
     let mut coord = RecoveryCoordinator::new(policy());
     for task in [
-        transform(sha256_xor(b"seed".to_vec().into())),
-        transform(sha256_xor(OperandRef::NodeRange {
-            node_id: first,
-            offset: 0,
-            length: 4,
-        })),
+        transform(sha256_xor(b"seed".to_vec().into(), CounterWidth::FourBytes)),
+        transform(sha256_xor(
+            OperandRef::NodeRange {
+                node_id: first,
+                offset: 0,
+                length: 4,
+            },
+            CounterWidth::FourBytes,
+        )),
     ] {
         let id = queued_id(coord.enqueue(&case, first, task.clone())?)?;
-        assert_eq!(
-            coord.enqueue(&case, second, task)?,
-            EnqueueOutcome::Merged(id)
-        );
+        assert_eq!(coord.enqueue(&case, second, task)?, Eo::Merged(id));
     }
     assert_eq!(coord.candidate_count(), 2);
     Ok(())
@@ -847,49 +457,49 @@ fn mapped_origins_and_operand_context_isolation() -> TestResult {
 #[test]
 fn batch_input_order_positions_merging_and_discovery_contexts() -> TestResult {
     let mut order = Harness::new();
-    let first = order.node(b"first")?;
-    let second = order.node(b"second")?;
-    let ordered = order.queue_nodes(&[first, second], RecoveryTask::FramingDiscovery)?;
-    let reversed = order.queue_nodes(&[second, first], RecoveryTask::FramingDiscovery)?;
-    assert_ne!(ordered, reversed);
+    let (first, second) = (order.node(b"first")?, order.node(b"second")?);
+    assert_ne!(
+        order.q_nodes(&[first, second], T::FramingDiscovery)?,
+        order.q_nodes(&[second, first], T::FramingDiscovery)?
+    );
     assert_eq!(order.count(), 2);
 
     let mut batch = Harness::new();
-    let m1 = batch.node(b"first message")?;
-    let m1a = batch.node(b"first message")?;
-    let m2 = batch.node(b"second message")?;
-    let m2a = batch.node(b"second message")?;
-    let rep = batch.queue_nodes(&[m1, m1a], RecoveryTask::RecordDiscovery)?;
-    let [p0, p1] = batch.candidate(rep)?.inputs() else {
+    let (m1, m1a, m2, m2a) = (
+        batch.node(b"first message")?,
+        batch.node(b"first message")?,
+        batch.node(b"second message")?,
+        batch.node(b"second message")?,
+    );
+    let rep = batch.q_nodes(&[m1, m1a], T::RecordDiscovery)?;
+    let [p0, p1] = batch.cand(rep)?.inputs() else {
         return Err("expected two candidate inputs".into());
     };
     assert_eq!(p0.blob_id(), p1.blob_id());
     assert_eq!(batch.origins(rep)?, vec![vec![m1], vec![m1a]]);
     assert_eq!(batch.coord.input_blobs(&batch.case, rep)?.len(), 2);
 
-    let emb = batch.queue_nodes(&[m1, m2], RecoveryTask::EmbeddedDiscovery)?;
+    let emb = batch.q_nodes(&[m1, m2], T::EmbeddedDiscovery)?;
     assert_eq!(
-        batch.enqueue_nodes(&[m1a, m2a], RecoveryTask::EmbeddedDiscovery)?,
-        EnqueueOutcome::Merged(emb)
+        batch.enq_nodes(&[m1a, m2a], T::EmbeddedDiscovery)?,
+        Eo::Merged(emb)
     );
     assert_eq!(batch.origins(emb)?, vec![vec![m1, m1a], vec![m2, m2a]]);
 
     let mut disc = Harness::new();
-    let s1 = disc.node(b"same sample")?;
-    let s2 = disc.node(b"same sample")?;
+    let (s1, s2) = (disc.node(b"same sample")?, disc.node(b"same sample")?);
     for task in [
-        RecoveryTask::FramingDiscovery,
-        RecoveryTask::RecordDiscovery,
-        RecoveryTask::RelationalTransformDiscovery,
+        T::FramingDiscovery,
+        T::RecordDiscovery,
+        T::RelationalTransformDiscovery,
     ] {
-        let id1 = disc.queue(s1, task.clone())?;
-        let id2 = disc.queue(s2, task.clone())?;
+        let (id1, id2) = (disc.q(s1, task.clone())?, disc.q(s2, task.clone())?);
         assert_ne!(id1, id2);
-        assert_eq!(disc.enqueue(s1, task.clone())?, EnqueueOutcome::Merged(id1));
-        assert_eq!(disc.enqueue(s2, task)?, EnqueueOutcome::Merged(id2));
+        assert_eq!(disc.enq(s1, task.clone())?, Eo::Merged(id1));
+        assert_eq!(disc.enq(s2, task)?, Eo::Merged(id2));
     }
-    let rev_id = disc.queue(s1, rev())?;
-    assert_eq!(disc.enqueue(s2, rev())?, EnqueueOutcome::Merged(rev_id));
+    let rev_id = disc.q(s1, rev())?;
+    assert_eq!(disc.enq(s2, rev())?, Eo::Merged(rev_id));
     assert_eq!(disc.count(), 7);
     Ok(())
 }
@@ -897,66 +507,58 @@ fn batch_input_order_positions_merging_and_discovery_contexts() -> TestResult {
 #[test]
 fn input_and_candidate_budgets_and_empty_or_blobless_inputs() -> TestResult {
     for (bytes, limit, task) in [
-        (b"three".as_slice(), 2, RecoveryTask::EmbeddedDiscovery),
-        (b"two".as_slice(), 1, RecoveryTask::RecordDiscovery),
+        (b"three".as_slice(), 2, T::EmbeddedDiscovery),
+        (b"two".as_slice(), 1, T::RecordDiscovery),
     ] {
         let mut h = Harness::with_policy(|r| r.max_input_bytes_per_item = limit);
         let origin = h.node(bytes)?;
         assert_eq!(
-            h.enqueue(origin, task),
-            Ok(exhausted(
-                RecoveryResource::InputBytesPerItem,
-                limit,
-                0,
-                bytes.len()
-            ))
+            h.enq(origin, task),
+            Ok(exhausted(Res::InputBytesPerItem, limit, 0, bytes.len()))
         );
     }
 
     let mut cnt = Harness::with_policy(|r| r.max_inputs_per_candidate = 1);
-    let c1 = cnt.node(b"first")?;
-    let c2 = cnt.node(b"second")?;
+    let cnt_nodes = [cnt.node(b"first")?, cnt.node(b"second")?];
     assert_eq!(
-        cnt.enqueue_nodes(&[c1, c2], RecoveryTask::RecordDiscovery),
-        Ok(exhausted(RecoveryResource::InputCount, 1, 0, 2))
+        cnt.enq_nodes(&cnt_nodes, T::RecordDiscovery),
+        Ok(exhausted(Res::InputCount, 1, 0, 2))
     );
 
     let mut agg = Harness::with_policy(|r| {
         r.max_input_bytes_per_item = 8;
         r.max_total_input_bytes_per_candidate = 5;
     });
-    let a1 = agg.node(b"123")?;
-    let a2 = agg.node(b"456")?;
+    let agg_nodes = [agg.node(b"123")?, agg.node(b"456")?];
     assert_eq!(
-        agg.enqueue_nodes(&[a1, a2], RecoveryTask::RecordDiscovery),
-        Ok(exhausted(RecoveryResource::TotalInputBytes, 5, 3, 3))
+        agg.enq_nodes(&agg_nodes, T::RecordDiscovery),
+        Ok(exhausted(Res::TotalInputBytes, 5, 3, 3))
     );
 
     let mut empty = Harness::new();
     assert_eq!(
-        empty.enqueue_nodes(&[], RecoveryTask::RecursiveExpansion),
-        Err(RecoveryError::EmptyInputBatch)
+        empty.enq_nodes(&[], T::RecursiveExpansion),
+        Err(Er::EmptyInputBatch)
     );
     assert_eq!(
-        empty.enqueue_many(&[], RecoveryTask::RecordDiscovery),
-        Err(RecoveryError::EmptyInputBatch)
+        empty.enq_many(&[], T::RecordDiscovery),
+        Err(Er::EmptyInputBatch)
     );
     assert_eq!(empty.count(), 0);
     let blobless = empty
         .case
         .add_node("metadata_only", None, Vec::new(), serde_json::json!({}))?;
     assert_eq!(
-        empty.enqueue(blobless, RecoveryTask::RecordDiscovery),
-        Err(RecoveryError::InputBlobMissing { node_id: blobless })
+        empty.enq(blobless, T::RecordDiscovery),
+        Err(Er::InputBlobMissing { node_id: blobless })
     );
 
     let mut cap = Harness::with_policy(|r| r.max_candidates = 1);
-    let n1 = cap.node(b"one")?;
-    let n2 = cap.node(b"two")?;
-    cap.queue(n1, rev())?;
+    let (n1, n2) = (cap.node(b"one")?, cap.node(b"two")?);
+    cap.q(n1, rev())?;
     assert_eq!(
-        cap.enqueue(n2, rev()),
-        Ok(exhausted(RecoveryResource::CandidateCount, 1, 1, 1))
+        cap.enq(n2, rev()),
+        Ok(exhausted(Res::CandidateCount, 1, 1, 1))
     );
     Ok(())
 }
@@ -966,42 +568,36 @@ fn roots_and_derived_depth_rules() -> TestResult {
     let mut h = Harness::new();
     let (root, child_node) = h.finished_parent(b"root", b"parent output", b"derived")?;
     assert_eq!(h.depth(root), Some(0));
-    let derived = h.queue_derived(root, &[child_node], RecoveryTask::RecordDiscovery)?;
+    let derived = h.q_derived(root, &[child_node], T::RecordDiscovery)?;
     assert_eq!(h.depth(derived), Some(1));
 
     let mut bounded = Harness::with_policy(|r| r.max_depth = 0);
     let (b_root, b_child) = bounded.finished_parent(b"root", b"parent output", b"derived")?;
     assert_eq!(
-        bounded.enqueue_derived(b_root, &[b_child], RecoveryTask::RecordDiscovery),
-        Ok(exhausted(RecoveryResource::RecursionDepth, 0, 0, 1))
+        bounded.enq_derived(b_root, &[b_child], T::RecordDiscovery),
+        Ok(exhausted(Res::RecursionDepth, 0, 0, 1))
     );
 
-    let mut depth_id = Harness::with_policy(|r| r.max_depth = 1);
-    let (parent, deep_in) =
-        depth_id.finished_parent(b"parent", b"parent output", b"same content")?;
-    let root_in = depth_id.node(b"same content")?;
-    let child = depth_id.queue_derived(parent, &[deep_in], RecoveryTask::RecordDiscovery)?;
-    assert_eq!(depth_id.depth(child), Some(1));
-    depth_id.pop_and_finish(child, RecoveryResult::Unsupported)?;
+    let mut d = Harness::with_policy(|r| r.max_depth = 1);
+    let (parent, deep_in) = d.finished_parent(b"parent", b"parent output", b"same content")?;
+    let root_in = d.node(b"same content")?;
+    let child = d.q_derived(parent, &[deep_in], T::RecordDiscovery)?;
+    assert_eq!(d.depth(child), Some(1));
+    d.pop_finish(child, RRes::Unsupported)?;
 
-    let shallow = depth_id.queue(root_in, RecoveryTask::RecordDiscovery)?;
+    let shallow = d.q(root_in, T::RecordDiscovery)?;
     assert_ne!(child, shallow);
-    assert_eq!(depth_id.count(), 3);
-    assert_eq!(depth_id.depth(shallow), Some(0));
-    assert_eq!(depth_id.pop(), Ok(Some(shallow)));
+    assert_eq!((d.count(), d.depth(shallow)), (3, Some(0)));
+    assert_eq!(d.pop(), Ok(Some(shallow)));
     Ok(())
 }
 
 #[test]
 fn derived_batches_keep_positions_and_parents() -> TestResult {
-    let (mut h, [(p1, c1), (p2, c2)]) =
-        two_parent_fixture(policy(), b"first child", b"second child")?;
-    let batch = h.queue_many(
-        &[(p1, c1), (p2, c2), (p1, c1)],
-        RecoveryTask::RecordDiscovery,
-    )?;
+    let (mut h, [(p1, c1), (p2, c2)]) = two_parents(policy(), b"first child", b"second child")?;
+    let batch = h.q_many(&[(p1, c1), (p2, c2), (p1, c1)], T::RecordDiscovery)?;
     assert_eq!(h.origins(batch)?, vec![vec![c1], vec![c2], vec![c1]]);
-    assert_eq!(h.candidate(batch)?.parent_ids(), &[p1, p2]);
+    assert_eq!(h.cand(batch)?.parent_ids(), &[p1, p2]);
     assert_eq!(h.depth(batch), Some(1));
     Ok(())
 }
@@ -1012,67 +608,60 @@ fn derived_batch_validation_errors_are_atomic() -> TestResult {
     let (p1, c1) = mm.finished_parent(b"first parent", b"first receipt", b"first child")?;
     let (root2, in2) =
         mm.finished_parent(b"second root", b"second root receipt", b"second parent")?;
-    let rec2 = mm.node(b"second receipt")?;
-    let ch2 = mm.node(b"second child")?;
-    mm.derived_link(rec2, in2)?;
-    mm.derived_link(ch2, rec2)?;
-    let p2 = mm.queue_derived(root2, &[in2], RecoveryTask::RecursiveExpansion)?;
-    mm.finish_derived(p2, rec2)?;
+    let (rec2, ch2) = (mm.node(b"second receipt")?, mm.node(b"second child")?);
+    mm.derived_all(&[(rec2, in2), (ch2, rec2)])?;
+    let p2 = finish_derived_step(&mut mm, root2, in2, rec2, T::RecursiveExpansion)?;
     let cnt = mm.count();
     assert_eq!(
-        mm.enqueue_many(&[(p1, c1), (p2, ch2)], RecoveryTask::RecordDiscovery),
-        Err(RecoveryError::ParentDepthMismatch {
+        mm.enq_many(&[(p1, c1), (p2, ch2)], T::RecordDiscovery),
+        Err(Er::ParentDepthMismatch {
             first: 0,
             second: 1
         })
     );
-    assert_eq!(mm.count(), cnt);
-    assert_eq!(mm.pop(), Ok(None));
+    assert_eq!((mm.count(), mm.pop()), (cnt, Ok(None)));
 
     let mut unf = Harness::new();
     let (up1, uc1) = unf.finished_parent(b"p1", b"r1", b"c1")?;
-    let up2_in = unf.node(b"p2")?;
-    let uc2 = unf.node(b"c2")?;
-    let up2 = unf.queue(up2_in, RecoveryTask::RecursiveExpansion)?;
+    let (up2_in, uc2) = (unf.node(b"p2")?, unf.node(b"c2")?);
+    let up2 = unf.q(up2_in, T::RecursiveExpansion)?;
     assert_eq!(
-        unf.enqueue_many(&[(up1, uc1), (up2, uc2)], RecoveryTask::RecordDiscovery),
-        Err(RecoveryError::ParentNotDerived { id: up2 })
+        unf.enq_many(&[(up1, uc1), (up2, uc2)], T::RecordDiscovery),
+        Err(Er::ParentNotDerived { id: up2 })
     );
-    assert_eq!(unf.count(), 2);
-    assert_eq!(unf.pop(), Ok(Some(up2)));
+    assert_eq!((unf.count(), unf.pop()), (2, Ok(Some(up2))));
 
     let mut bf = Harness::with_policy(|r| r.max_inputs_per_candidate = 1);
-    let b1_in = bf.node(b"first")?;
-    let b1_ch = bf.node(b"first child")?;
-    let b2_in = bf.node(b"second")?;
-    let b2_ch = bf.node(b"second child")?;
-    let bp1 = bf.queue(b1_in, RecoveryTask::RecursiveExpansion)?;
-    let bp2 = bf.queue(b2_in, RecoveryTask::RecursiveExpansion)?;
-    assert_eq!(
-        bf.enqueue_many(&[(bp1, b1_ch), (bp2, b2_ch)], RecoveryTask::RecordDiscovery),
-        Ok(exhausted(RecoveryResource::InputCount, 1, 0, 2))
+    let (b1_in, b1_ch, b2_in, b2_ch) = (
+        bf.node(b"first")?,
+        bf.node(b"first child")?,
+        bf.node(b"second")?,
+        bf.node(b"second child")?,
     );
-    assert_eq!(bf.count(), 2);
-    assert_eq!(bf.pop(), Ok(Some(bp1)));
+    let (bp1, bp2) = (
+        bf.q(b1_in, T::RecursiveExpansion)?,
+        bf.q(b2_in, T::RecursiveExpansion)?,
+    );
+    assert_eq!(
+        bf.enq_many(&[(bp1, b1_ch), (bp2, b2_ch)], T::RecordDiscovery),
+        Ok(exhausted(Res::InputCount, 1, 0, 2))
+    );
+    assert_eq!((bf.count(), bf.pop()), (2, Ok(Some(bp1))));
 
-    let (mut ul, [(u1, u1c), (u2, _)]) = two_parent_fixture(policy(), b"child 1", b"child 2")?;
+    let (mut ul, [(u1, u1c), (u2, _)]) = two_parents(policy(), b"child 1", b"child 2")?;
     let stray = ul.node(b"unlinked child")?;
     assert_eq!(
-        ul.enqueue_many(&[(u1, u1c), (u2, stray)], RecoveryTask::RecordDiscovery),
-        Err(RecoveryError::UnlinkedDerivedInput {
+        ul.enq_many(&[(u1, u1c), (u2, stray)], T::RecordDiscovery),
+        Err(Er::UnlinkedDerivedInput {
             parent_candidate_id: u2,
             child_node_id: stray
         })
     );
-    assert_eq!(ul.count(), 2);
-    assert_eq!(ul.pop(), Ok(None));
+    assert_eq!((ul.count(), ul.pop()), (2, Ok(None)));
     assert_eq!(
-        ul.coord.enqueue_derived_many(
-            &Case::new(),
-            &[(u1, u1c), (u2, stray)],
-            RecoveryTask::RecordDiscovery
-        ),
-        Err(RecoveryError::DifferentCase)
+        ul.coord
+            .enqueue_derived_many(&Case::new(), &[(u1, u1c), (u2, stray)], T::RecordDiscovery),
+        Err(Er::DifferentCase)
     );
     assert_eq!(ul.count(), 2);
     Ok(())
@@ -1080,100 +669,98 @@ fn derived_batch_validation_errors_are_atomic() -> TestResult {
 
 #[test]
 fn derived_batch_limits_and_frontier_fail_atomically() -> TestResult {
-    type BatchCase<'a> = (
-        fn(&mut RecoveryResourcePolicy),
-        &'a [u8],
-        &'a [u8],
-        EnqueueOutcome,
-    );
+    type BatchCase<'a> = (fn(&mut RecoveryResourcePolicy), &'a [u8], &'a [u8], Eo);
     let cases: [BatchCase<'_>; 5] = [
         (
             |r| r.max_inputs_per_candidate = 1,
             b"a",
             b"b",
-            exhausted(RecoveryResource::InputCount, 1, 0, 2),
+            exhausted(Res::InputCount, 1, 0, 2),
         ),
         (
             |r| r.max_total_input_bytes_per_candidate = 5,
             b"123",
             b"456",
-            exhausted(RecoveryResource::TotalInputBytes, 5, 3, 3),
+            exhausted(Res::TotalInputBytes, 5, 3, 3),
         ),
         (
             |r| r.max_origins_per_candidate = 1,
             b"a",
             b"b",
-            exhausted(RecoveryResource::OriginCount, 1, 0, 2),
+            exhausted(Res::OriginCount, 1, 0, 2),
         ),
         (
             |r| r.max_depth = 0,
             b"a",
             b"b",
-            exhausted(RecoveryResource::RecursionDepth, 0, 0, 1),
+            exhausted(Res::RecursionDepth, 0, 0, 1),
         ),
         (
             |r| r.max_candidates = 2,
             b"a",
             b"b",
-            exhausted(RecoveryResource::CandidateCount, 2, 2, 1),
+            exhausted(Res::CandidateCount, 2, 2, 1),
         ),
     ];
     for (configure, first, second, expected) in cases {
-        let mut resources = policy();
-        configure(&mut resources);
-        assert_batch_budget(resources, first, second, expected)?;
+        let (mut h, [p1, p2]) = two_parents(policy_with(configure), first, second)?;
+        let before = h.count();
+        assert_eq!(h.enq_many(&[p1, p2], T::RecordDiscovery), Ok(expected));
+        assert_eq!((h.count(), h.pop()), (before, Ok(None)));
     }
 
-    let mut resources = policy();
-    resources.max_frontier = 1;
-    let (mut h, [first, second]) = two_parent_fixture(resources, b"a", b"b")?;
+    let (mut h, [first, second]) = two_parents(policy_with(|r| r.max_frontier = 1), b"a", b"b")?;
     let pending_node = h.node(b"pending first")?;
-    let pending_id = h.queue(pending_node, RecoveryTask::EmbeddedDiscovery)?;
-    let count_before = h.count();
+    let pending_id = h.q(pending_node, T::EmbeddedDiscovery)?;
+    let before = h.count();
     assert_eq!(
-        h.enqueue_many(&[first, second], RecoveryTask::RecordDiscovery),
-        Ok(exhausted(RecoveryResource::FrontierCount, 1, 1, 1))
+        h.enq_many(&[first, second], T::RecordDiscovery),
+        Ok(exhausted(Res::FrontierCount, 1, 1, 1))
     );
-    assert_eq!(h.count(), count_before);
-    assert_eq!(h.pop(), Ok(Some(pending_id)));
+    assert_eq!((h.count(), h.pop()), (before, Ok(Some(pending_id))));
     Ok(())
 }
 
 #[test]
 fn derived_batch_preserves_clean_cycle_path() -> TestResult {
     let mut h = Harness::new();
-    let anc1 = h.node(b"target first")?;
-    let anc2 = h.node(b"target second")?;
-    let anc_rec = h.node(b"ancestor receipt")?;
-    let cyc_in = h.node(b"cyclic parent")?;
-    let cyc_rec = h.node(b"cyclic parent receipt")?;
-    let clean_rec = h.node(b"clean parent receipt")?;
-    let cycle_child = h.node(b"target first")?;
-    let clean_child = h.node(b"target second")?;
-    for (o, s) in [
+    let (anc1, anc2, anc_rec) = (
+        h.node(b"target first")?,
+        h.node(b"target second")?,
+        h.node(b"ancestor receipt")?,
+    );
+    let (cyc_in, cyc_rec, clean_rec) = (
+        h.node(b"cyclic parent")?,
+        h.node(b"cyclic parent receipt")?,
+        h.node(b"clean parent receipt")?,
+    );
+    let (cycle_child, clean_child) = (h.node(b"target first")?, h.node(b"target second")?);
+    h.derived_all(&[
         (anc_rec, anc1),
         (anc_rec, anc2),
         (cyc_in, anc_rec),
         (cyc_rec, cyc_in),
         (cycle_child, cyc_rec),
         (clean_child, clean_rec),
-    ] {
-        h.derived_link(o, s)?;
-    }
+    ])?;
 
-    let ancestor = h.queue_nodes(&[anc1, anc2], rev())?;
+    let ancestor = h.q_nodes(&[anc1, anc2], rev())?;
     h.finish_derived(ancestor, anc_rec)?;
-    let cyclic_parent = h.queue_derived(ancestor, &[cyc_in], RecoveryTask::RecursiveExpansion)?;
-    h.finish_derived(cyclic_parent, cyc_rec)?;
+    let cyclic_parent =
+        finish_derived_step(&mut h, ancestor, cyc_in, cyc_rec, T::RecursiveExpansion)?;
 
     let (clean_root, clean_in) =
         h.finished_parent(b"clean root", b"clean root receipt", b"clean parent")?;
-    h.derived_link(clean_rec, clean_in)?;
-    let clean_parent =
-        h.queue_derived(clean_root, &[clean_in], RecoveryTask::RecursiveExpansion)?;
-    h.finish_derived(clean_parent, clean_rec)?;
+    h.derived(clean_rec, clean_in)?;
+    let clean_parent = finish_derived_step(
+        &mut h,
+        clean_root,
+        clean_in,
+        clean_rec,
+        T::RecursiveExpansion,
+    )?;
 
-    let id = h.queue_many(
+    let id = h.q_many(
         &[(cyclic_parent, cycle_child), (clean_parent, clean_child)],
         rev(),
     )?;
@@ -1184,42 +771,37 @@ fn derived_batch_preserves_clean_cycle_path() -> TestResult {
 #[test]
 fn derived_parent_and_edge_contracts() -> TestResult {
     let mut h = Harness::new();
-    let parent_in = h.node(b"parent")?;
-    let child_in = h.node(b"child")?;
-    h.derived_link(child_in, parent_in)?;
-    let parent = h.queue(parent_in, RecoveryTask::RecursiveExpansion)?;
+    let (parent_in, child_in) = (h.node(b"parent")?, h.node(b"child")?);
+    h.derived(child_in, parent_in)?;
+    let parent = h.q(parent_in, T::RecursiveExpansion)?;
     assert_eq!(
-        h.enqueue_derived(parent, &[child_in], RecoveryTask::RecordDiscovery),
-        Err(RecoveryError::ParentNotDerived { id: parent })
+        h.enq_derived(parent, &[child_in], T::RecordDiscovery),
+        Err(Er::ParentNotDerived { id: parent })
     );
-    h.pop_and_finish(parent, RecoveryResult::Unsupported)?;
+    h.pop_finish(parent, RRes::Unsupported)?;
     assert_eq!(
-        h.enqueue_derived(parent, &[child_in], RecoveryTask::RecordDiscovery),
-        Err(RecoveryError::ParentNotDerived { id: parent })
+        h.enq_derived(parent, &[child_in], T::RecordDiscovery),
+        Err(Er::ParentNotDerived { id: parent })
     );
 
     for wrong_rel in [false, true] {
         let mut c = Harness::new();
-        let p_in = c.node(b"parent")?;
-        let p_out = c.node(b"parent output")?;
-        let c_in = c.node(b"child")?;
-        c.derived_link(p_out, p_in)?;
+        let (p_in, p_out, c_in) = (
+            c.node(b"parent")?,
+            c.node(b"parent output")?,
+            c.node(b"child")?,
+        );
+        c.derived(p_out, p_in)?;
         if wrong_rel {
-            edge(
-                &mut c.case,
-                c_in,
-                p_out,
-                "same_value",
-                EvidenceStatus::Observed,
-            )?;
+            edge(&mut c.case, c_in, p_out, "same_value", Ev::Observed)?;
         } else {
-            c.derived_link(c_in, p_in)?;
+            c.derived(c_in, p_in)?;
         }
-        let pid = c.queue(p_in, RecoveryTask::RecursiveExpansion)?;
+        let pid = c.q(p_in, T::RecursiveExpansion)?;
         c.finish_derived(pid, p_out)?;
         assert_eq!(
-            c.enqueue_derived(pid, &[c_in], RecoveryTask::RecordDiscovery),
-            Err(RecoveryError::UnlinkedDerivedInput {
+            c.enq_derived(pid, &[c_in], T::RecordDiscovery),
+            Err(Er::UnlinkedDerivedInput {
                 parent_candidate_id: pid,
                 child_node_id: c_in
             })
@@ -1231,17 +813,17 @@ fn derived_parent_and_edge_contracts() -> TestResult {
     let output = nb
         .case
         .add_node("metadata_only", None, Vec::new(), serde_json::json!({}))?;
-    nb.derived_link(output, input)?;
-    let id = nb.queue(input, rev())?;
+    nb.derived(output, input)?;
+    let id = nb.q(input, rev())?;
     assert_eq!(nb.pop(), Ok(Some(id)));
     assert_eq!(
         nb.finish(
             id,
-            RecoveryResult::Derived {
+            RRes::Derived {
                 evidence_node_id: output
             }
         ),
-        Err(RecoveryError::InputBlobMissing { node_id: output })
+        Err(Er::InputBlobMissing { node_id: output })
     );
     Ok(())
 }
@@ -1250,23 +832,19 @@ fn validated_merged_parent(
     resources: RecoveryResourcePolicy,
 ) -> TestResult<(Harness, RecoveryCandidateId, u64, u64)> {
     let mut h = Harness::with_resources(resources);
-    let input = h.node(b"artifact")?;
-    let alias = h.node(b"artifact")?;
-    let val = h.node(b"validation receipt")?;
-    let parent = h.queue(input, RecoveryTask::StructuralValidation)?;
-    assert_eq!(
-        h.enqueue_nodes(&[alias], RecoveryTask::StructuralValidation)?,
-        EnqueueOutcome::Merged(parent)
+    let (input, alias, val) = (
+        h.node(b"artifact")?,
+        h.node(b"artifact")?,
+        h.node(b"validation receipt")?,
     );
-    h.link(val, input, EvidenceStatus::ConstraintSatisfied)?;
-    h.link(val, alias, EvidenceStatus::ConstraintSatisfied)?;
-    edge(
-        &mut h.case,
-        input,
-        val,
-        "validated_range",
-        EvidenceStatus::Observed,
-    )?;
+    let parent = h.q(input, T::StructuralValidation)?;
+    assert_eq!(
+        h.enq_nodes(&[alias], T::StructuralValidation)?,
+        Eo::Merged(parent)
+    );
+    h.link(val, input, Ev::ConstraintSatisfied)?;
+    h.link(val, alias, Ev::ConstraintSatisfied)?;
+    edge(&mut h.case, input, val, "validated_range", Ev::Observed)?;
     h.finish_val(parent, val)?;
     Ok((h, parent, input, alias))
 }
@@ -1275,29 +853,32 @@ fn validated_merged_parent(
 fn validated_parent_enqueues_exact_bytes_respects_alias_budget_and_requires_range_link()
 -> TestResult {
     let (mut h, parent, input, alias) = validated_merged_parent(policy())?;
-    let child = h.queue_validated(parent, &[input], RecoveryTask::RecursiveExpansion)?;
-    assert_eq!(h.depth(child), Some(0));
-    assert_eq!(h.candidate(child)?.parent_ids(), &[parent]);
+    let child = h.q_val(parent, &[input], T::RecursiveExpansion)?;
+    assert_eq!(
+        (h.depth(child), h.cand(child)?.parent_ids()),
+        (Some(0), [parent].as_slice())
+    );
     assert_eq!(h.origins(child)?, vec![vec![input, alias]]);
     assert_eq!(h.coord.context_aliases_retained(), 4);
 
-    let mut tight = policy();
-    tight.max_context_aliases = 3;
-    let (mut th, t_parent, t_in, _) = validated_merged_parent(tight)?;
+    let (mut th, t_parent, t_in, _) =
+        validated_merged_parent(policy_with(|r| r.max_context_aliases = 3))?;
     assert_eq!(
-        th.enqueue_validated(t_parent, &[t_in], RecoveryTask::RecursiveExpansion)?,
-        exhausted(RecoveryResource::ContextAliases, 3, 2, 2)
+        th.enq_val(t_parent, &[t_in], T::RecursiveExpansion)?,
+        exhausted(Res::ContextAliases, 3, 2, 2)
     );
 
     let mut ul = Harness::new();
-    let u_in = ul.node(b"input")?;
-    let u_val = ul.node(b"validation receipt")?;
-    let unrelated = ul.node(b"unrelated")?;
-    ul.link(u_val, u_in, EvidenceStatus::ConstraintSatisfied)?;
+    let (u_in, u_val, unrelated) = (
+        ul.node(b"input")?,
+        ul.node(b"validation receipt")?,
+        ul.node(b"unrelated")?,
+    );
+    ul.link(u_val, u_in, Ev::ConstraintSatisfied)?;
     let u_parent = ul.finished_val_root(u_in, u_val)?;
     assert_eq!(
-        ul.enqueue_validated(u_parent, &[unrelated], RecoveryTask::RecursiveExpansion),
-        Err(RecoveryError::UnlinkedValidatedInput {
+        ul.enq_val(u_parent, &[unrelated], T::RecursiveExpansion),
+        Err(Er::UnlinkedValidatedInput {
             parent_candidate_id: u_parent,
             child_node_id: unrelated
         })
@@ -1308,113 +889,113 @@ fn validated_parent_enqueues_exact_bytes_respects_alias_budget_and_requires_rang
 #[test]
 fn observed_validation_stage_and_origin_coverage() -> TestResult {
     let mut h = Harness::new();
-    let input = h.node(b"candidate")?;
-    let val = h.node(b"validated result")?;
-    h.link(val, input, EvidenceStatus::ConstraintSatisfied)?;
-    let id = h.queue(input, RecoveryTask::StructuralValidation)?;
+    let (input, val) = (h.node(b"candidate")?, h.node(b"validated result")?);
+    h.link(val, input, Ev::ConstraintSatisfied)?;
+    let id = h.q(input, T::StructuralValidation)?;
     assert_eq!(h.pop(), Ok(Some(id)));
     assert_eq!(
         h.finish(
             id,
-            RecoveryResult::Derived {
+            RRes::Derived {
                 evidence_node_id: val
             }
         ),
-        Err(RecoveryError::InvalidResultStage)
+        Err(Er::InvalidResultStage)
     );
-    h.finish(id, RecoveryResult::ObservedValidation { node_id: val })?;
+    let obs = RRes::ObservedValidation { node_id: val };
+    h.finish(id, obs.clone())?;
     assert_eq!(
         h.state(id),
-        Some(&RecoveryCandidateState::Finished {
-            stage: RecoveryStage::StructuralValidation,
-            result: RecoveryResult::ObservedValidation { node_id: val },
+        Some(&St::Finished {
+            stage: S::StructuralValidation,
+            result: obs
         })
     );
 
     let mut ul = Harness::new();
-    let ul_in = ul.node(b"candidate")?;
-    let ul_val = ul.node(b"unrelated validation")?;
-    let ul_cand = ul.queue(ul_in, RecoveryTask::StructuralValidation)?;
+    let (ul_in, ul_val) = (ul.node(b"candidate")?, ul.node(b"unrelated validation")?);
+    let ul_cand = ul.q(ul_in, T::StructuralValidation)?;
     assert_eq!(ul.pop(), Ok(Some(ul_cand)));
     assert_eq!(
-        ul.finish(
-            ul_cand,
-            RecoveryResult::ObservedValidation { node_id: ul_val }
-        ),
-        Err(RecoveryError::UnlinkedResultEvidence {
+        ul.finish(ul_cand, RRes::ObservedValidation { node_id: ul_val }),
+        Err(Er::UnlinkedResultEvidence {
             candidate_id: ul_cand,
             evidence_node_id: ul_val,
-            origin_node_id: ul_in,
+            origin_node_id: ul_in
         })
     );
     assert_eq!(
         ul.state(ul_cand),
-        Some(&RecoveryCandidateState::Running(
-            RecoveryStage::StructuralValidation
-        ))
+        Some(&St::Running(S::StructuralValidation))
     );
 
-    let mut multi = Harness::new();
-    let first = multi.node(b"first input")?;
-    let second = multi.node(b"second input")?;
-    let first_alias = multi.node(b"first input")?;
-    let second_alias = multi.node(b"second input")?;
-    let out = multi.node(b"validated output")?;
-    multi.link(out, first, EvidenceStatus::ConstraintSatisfied)?;
-    let mid = multi.queue_nodes(&[first, second], RecoveryTask::StructuralValidation)?;
-    assert_eq!(multi.pop(), Ok(Some(mid)));
-    let obs = RecoveryResult::ObservedValidation { node_id: out };
-    let unlinked_err = |origin_node_id| {
-        Err(RecoveryError::UnlinkedResultEvidence {
+    let mut m = Harness::new();
+    let (f, s, fa, sa, out) = (
+        m.node(b"first input")?,
+        m.node(b"second input")?,
+        m.node(b"first input")?,
+        m.node(b"second input")?,
+        m.node(b"validated output")?,
+    );
+    m.link(out, f, Ev::ConstraintSatisfied)?;
+    let mid = m.q_nodes(&[f, s], T::StructuralValidation)?;
+    assert_eq!(m.pop(), Ok(Some(mid)));
+    let m_obs = RRes::ObservedValidation { node_id: out };
+    let unlinked = |origin_node_id| {
+        Err(Er::UnlinkedResultEvidence {
             candidate_id: mid,
             evidence_node_id: out,
             origin_node_id,
         })
     };
-    assert_eq!(multi.finish(mid, obs.clone()), unlinked_err(second));
-    multi.link(out, second, EvidenceStatus::ConstraintSatisfied)?;
+    assert_eq!(m.finish(mid, m_obs.clone()), unlinked(s));
+    m.link(out, s, Ev::ConstraintSatisfied)?;
     assert_eq!(
-        multi.enqueue_nodes(
-            &[first_alias, second_alias],
-            RecoveryTask::StructuralValidation
-        )?,
-        EnqueueOutcome::Merged(mid)
+        m.enq_nodes(&[fa, sa], T::StructuralValidation)?,
+        Eo::Merged(mid)
     );
-    assert_eq!(multi.finish(mid, obs.clone()), unlinked_err(first_alias));
-    multi.link(out, first_alias, EvidenceStatus::ConstraintSatisfied)?;
-    multi.link(out, second_alias, EvidenceStatus::ConstraintSatisfied)?;
-    multi.finish(mid, obs)?;
+    assert_eq!(m.finish(mid, m_obs.clone()), unlinked(fa));
+    m.link(out, fa, Ev::ConstraintSatisfied)?;
+    m.link(out, sa, Ev::ConstraintSatisfied)?;
+    m.finish(mid, m_obs)?;
     Ok(())
 }
 
 #[test]
 fn hypothesis_and_transform_discovery_contracts() -> TestResult {
     let mut h = Harness::new();
-    let input = h.node(b"record candidate")?;
-    let hyp = h.node(b"record schema hypothesis")?;
-    h.link(hyp, input, EvidenceStatus::Hypothesis)?;
-    let id = h.queue(input, RecoveryTask::RecordDiscovery)?;
-    h.pop_and_finish(id, RecoveryResult::Hypothesis { node_id: hyp })?;
+    let (input, hyp) = (
+        h.node(b"record candidate")?,
+        h.node(b"record schema hypothesis")?,
+    );
+    h.link(hyp, input, Ev::Hypothesis)?;
+    let id = h.q(input, T::RecordDiscovery)?;
+    let res = RRes::Hypothesis { node_id: hyp };
+    h.pop_finish(id, res.clone())?;
     assert_eq!(
         h.state(id),
-        Some(&RecoveryCandidateState::Finished {
-            stage: RecoveryStage::RecordDiscovery,
-            result: RecoveryResult::Hypothesis { node_id: hyp },
+        Some(&St::Finished {
+            stage: S::RecordDiscovery,
+            result: res
         })
     );
 
     let mut td = Harness::new();
-    let o1 = td.node(b"same discovery input")?;
-    let o2 = td.node(b"same discovery input")?;
-    let report = td.node(b"proposal report")?;
-    td.link(report, o1, EvidenceStatus::Hypothesis)?;
-    let first = td.queue(o1, RecoveryTask::TransformDiscovery)?;
-    let second = td.queue(o2, RecoveryTask::TransformDiscovery)?;
+    let (o1, o2, report) = (
+        td.node(b"same discovery input")?,
+        td.node(b"same discovery input")?,
+        td.node(b"proposal report")?,
+    );
+    td.link(report, o1, Ev::Hypothesis)?;
+    let (first, second) = (
+        td.q(o1, T::TransformDiscovery)?,
+        td.q(o2, T::TransformDiscovery)?,
+    );
     assert_ne!(first, second);
-    td.pop_and_finish(first, RecoveryResult::Hypothesis { node_id: report })?;
+    td.pop_finish(first, RRes::Hypothesis { node_id: report })?;
     assert_eq!(
-        td.enqueue_derived(first, &[o1], RecoveryTask::transform(Operation::Reverse {})),
-        Err(RecoveryError::ParentNotDerived { id: first })
+        td.enq_derived(first, &[o1], T::transform(Operation::Reverse {})),
+        Err(Er::ParentNotDerived { id: first })
     );
     Ok(())
 }
@@ -1422,30 +1003,14 @@ fn hypothesis_and_transform_discovery_contracts() -> TestResult {
 #[test]
 fn result_edges_require_contracts() -> TestResult {
     let cases = [
-        (
-            true,
-            EvidenceStatus::ConstraintSatisfied,
-            RecoveryTask::StructuralValidation,
-            0_u8,
-        ),
-        (false, EvidenceStatus::Observed, rev(), 1),
-        (
-            true,
-            EvidenceStatus::Hypothesis,
-            RecoveryTask::RecordDiscovery,
-            2,
-        ),
-        (
-            false,
-            EvidenceStatus::Observed,
-            RecoveryTask::RecordDiscovery,
-            3,
-        ),
+        (true, Ev::ConstraintSatisfied, T::StructuralValidation, 0_u8),
+        (false, Ev::Observed, rev(), 1),
+        (true, Ev::Hypothesis, T::RecordDiscovery, 2),
+        (false, Ev::Observed, T::RecordDiscovery, 3),
     ];
     for (reverse_edge, status, task, kind) in cases {
         let mut h = Harness::new();
-        let input = h.node(b"input")?;
-        let res_node = h.node(b"result")?;
+        let (input, res_node) = (h.node(b"input")?, h.node(b"result")?);
         let (from, to) = if reverse_edge {
             (input, res_node)
         } else {
@@ -1453,21 +1018,21 @@ fn result_edges_require_contracts() -> TestResult {
         };
         edge(&mut h.case, from, to, "recovery_result", status)?;
         let result = match kind {
-            0 => RecoveryResult::ObservedValidation { node_id: res_node },
-            1 => RecoveryResult::Derived {
+            0 => RRes::ObservedValidation { node_id: res_node },
+            1 => RRes::Derived {
                 evidence_node_id: res_node,
             },
-            2 => RecoveryResult::Hypothesis { node_id: res_node },
-            _ => RecoveryResult::Rejected { node_id: res_node },
+            2 => RRes::Hypothesis { node_id: res_node },
+            _ => RRes::Rejected { node_id: res_node },
         };
-        let id = h.queue(input, task)?;
+        let id = h.q(input, task)?;
         assert_eq!(h.pop(), Ok(Some(id)));
         assert_eq!(
             h.finish(id, result),
-            Err(RecoveryError::UnlinkedResultEvidence {
+            Err(Er::UnlinkedResultEvidence {
                 candidate_id: id,
                 evidence_node_id: res_node,
-                origin_node_id: input,
+                origin_node_id: input
             })
         );
     }
@@ -1478,220 +1043,208 @@ fn result_edges_require_contracts() -> TestResult {
 fn reversible_cycles_stop_early_and_distinct_tasks_survive() -> TestResult {
     let mut h = Harness::new();
     let (root, first_in) = h.finished_parent_task(b"abc", b"root receipt", b"cba", rev())?;
-    let child_rec = h.node(b"child receipt")?;
-    let cycle_in = h.node(b"abc")?;
-    h.derived_link(child_rec, first_in)?;
-    h.derived_link(cycle_in, child_rec)?;
-    let rev_child = h.queue_derived(root, &[first_in], rev())?;
-    h.finish_derived(rev_child, child_rec)?;
+    let (child_rec, cycle_in) = (h.node(b"child receipt")?, h.node(b"abc")?);
+    h.derived_all(&[(child_rec, first_in), (cycle_in, child_rec)])?;
+    let rev_child = finish_derived_step(&mut h, root, first_in, child_rec, rev())?;
 
     assert_eq!(
-        h.enqueue_derived(rev_child, &[cycle_in], rev()),
-        Ok(EnqueueOutcome::CycleSkipped { candidate_id: root })
+        h.enq_derived(rev_child, &[cycle_in], rev()),
+        Ok(Eo::CycleSkipped { candidate_id: root })
     );
-    assert_eq!(h.coord.lineage_work_charged(), 8);
+    assert_eq!((h.coord.lineage_work_charged(), h.count()), (8, 2));
     assert!(h.coord.remaining_lineage_work() > 0);
-    assert_eq!(h.count(), 2);
-    assert_eq!(h.candidate(root)?.pending_origin_node_ids(), &[cycle_in]);
-    let Some(RecoveryCandidateState::ContextPending {
-        result: RecoveryResult::Derived { evidence_node_id },
+    assert_eq!(h.cand(root)?.pending_origin_node_ids(), &[cycle_in]);
+    let Some(St::ContextPending {
+        result: RRes::Derived { evidence_node_id },
         ..
     }) = h.state(root).cloned()
     else {
         return Err("expected ContextPending derived state".into());
     };
-    h.derived_link(evidence_node_id, cycle_in)?;
-    assert_eq!(h.refresh(root), Ok(ContextRegistration::Complete));
-    assert_eq!(h.pop(), Ok(None));
+    h.derived(evidence_node_id, cycle_in)?;
+    assert_eq!((h.refresh(root), h.pop()), (Ok(Ctx::Complete), Ok(None)));
 
     let mut distinct = Harness::new();
     let (parent, ch_in) =
         distinct.finished_parent_task(b"same bytes", b"same bytes", b"same bytes", rev())?;
-    let constrained = RecoveryTask::Transform(Recipe {
+    let constrained = T::Transform(Recipe {
         steps: vec![Operation::Reverse {}],
         constraints: vec![Constraint::Length { bytes: 9 }],
     });
-    let child = distinct.queue_derived(parent, &[ch_in], constrained)?;
-    assert_eq!(distinct.depth(child), Some(1));
+    let derived = distinct.q_derived(parent, &[ch_in], constrained)?;
+    assert_eq!(distinct.depth(derived), Some(1));
     Ok(())
 }
 
 #[test]
 fn validated_same_depth_and_merged_parents_keep_cycle_analysis_topological() -> TestResult {
     let mut same = Harness::new();
-    let v_in = same.node(b"same bytes")?;
-    let v_rec = same.node(b"validation receipt")?;
-    let v_ch = same.node(b"same bytes")?;
-    let t_rec = same.node(b"transform receipt")?;
-    let cyc = same.node(b"same bytes")?;
+    let (v_in, v_rec, v_ch, t_rec, cyc) = (
+        same.node(b"same bytes")?,
+        same.node(b"validation receipt")?,
+        same.node(b"same bytes")?,
+        same.node(b"transform receipt")?,
+        same.node(b"same bytes")?,
+    );
     same.val_link(v_rec, v_in, v_ch)?;
-    same.derived_link(t_rec, v_in)?;
-    same.derived_link(t_rec, v_ch)?;
-    same.derived_link(cyc, t_rec)?;
+    same.derived_all(&[(t_rec, v_in), (t_rec, v_ch), (cyc, t_rec)])?;
     let v_root = same.finished_val_root(v_in, v_rec)?;
-    let same_ch = same.queue_validated(v_root, &[v_ch], rev())?;
+    let same_ch = same.q_val(v_root, &[v_ch], rev())?;
     same.finish_derived(same_ch, t_rec)?;
     assert_eq!(
-        same.enqueue_derived(same_ch, &[cyc], RecoveryTask::StructuralValidation),
-        Ok(EnqueueOutcome::CycleSkipped {
+        same.enq_derived(same_ch, &[cyc], T::StructuralValidation),
+        Ok(Eo::CycleSkipped {
             candidate_id: v_root
         })
     );
     assert_eq!(same.count(), 2);
 
     let mut m = Harness::new();
-    let r1_in = m.node(b"root")?;
-    let r1_val = m.node(b"root validation")?;
-    let val_in = m.node(b"validated")?;
-    let ch_rec = m.node(b"child receipt")?;
-    let r2_in = m.node(b"second root")?;
-    let r2_val = m.node(b"second root validation")?;
-    let ch_out = m.node(b"child output")?;
-    let desc_rec = m.node(b"descendant receipt")?;
-    let cyc_in = m.node(b"root")?;
+    let (r1_in, r1_val, val_in, ch_rec) = (
+        m.node(b"root")?,
+        m.node(b"root validation")?,
+        m.node(b"validated")?,
+        m.node(b"child receipt")?,
+    );
+    let (r2_in, r2_val, ch_out, desc_rec, cyc_in) = (
+        m.node(b"second root")?,
+        m.node(b"second root validation")?,
+        m.node(b"child output")?,
+        m.node(b"descendant receipt")?,
+        m.node(b"root")?,
+    );
     m.val_link(r1_val, r1_in, val_in)?;
     m.val_link(r2_val, r2_in, val_in)?;
-    for (o, i) in [
+    m.derived_all(&[
         (ch_rec, val_in),
         (ch_out, ch_rec),
         (desc_rec, ch_out),
         (cyc_in, desc_rec),
-    ] {
-        m.derived_link(o, i)?;
-    }
+    ])?;
     let root = m.finished_val_root(r1_in, r1_val)?;
-    let child = m.queue_validated(root, &[val_in], rev())?;
+    let child = m.q_val(root, &[val_in], rev())?;
     m.finish_derived(child, ch_rec)?;
     let r2 = m.finished_val_root(r2_in, r2_val)?;
-    assert_eq!(
-        m.enqueue_validated(r2, &[val_in], rev()),
-        Ok(EnqueueOutcome::Merged(child))
-    );
-    let desc = m.queue_derived(child, &[ch_out], RecoveryTask::RecursiveExpansion)?;
-    m.finish_derived(desc, desc_rec)?;
-    let cycle_child = m.queue_derived(desc, &[cyc_in], RecoveryTask::StructuralValidation)?;
-    assert_eq!(m.depth(cycle_child), Some(2));
+    assert_eq!(m.enq_val(r2, &[val_in], rev()), Ok(Eo::Merged(child)));
+    let desc = finish_derived_step(&mut m, child, ch_out, desc_rec, T::RecursiveExpansion)?;
+    let next = m.q_derived(desc, &[cyc_in], T::StructuralValidation)?;
+    assert_eq!(m.depth(next), Some(2));
     Ok(())
 }
 
 #[test]
 fn cyclic_merged_lineage_keeps_clean_alternate_parent() -> TestResult {
     let mut h = Harness::new();
-    let root_in = h.node(b"root")?;
-    let root_val = h.node(b"root validation")?;
-    let joined_in = h.node(b"joined")?;
-    let joined_val = h.node(b"joined validation")?;
-    let cycle_in = h.node(b"cycle")?;
-    let cycle_val = h.node(b"cycle validation")?;
-    let alt_in = h.node(b"alternate root")?;
-    let alt_val = h.node(b"alternate validation")?;
-    let derived_rec = h.node(b"derived receipt")?;
-    let desc_in = h.node(b"descendant")?;
-    let desc_rec = h.node(b"descendant receipt")?;
-    let repeated_root = h.node(b"root")?;
+    let (root_in, root_val, joined_in, joined_val) = (
+        h.node(b"root")?,
+        h.node(b"root validation")?,
+        h.node(b"joined")?,
+        h.node(b"joined validation")?,
+    );
+    let (cycle_in, cycle_val, alt_in, alt_val) = (
+        h.node(b"cycle")?,
+        h.node(b"cycle validation")?,
+        h.node(b"alternate root")?,
+        h.node(b"alternate validation")?,
+    );
+    let (derived_rec, desc_in, desc_rec, repeated_root) = (
+        h.node(b"derived receipt")?,
+        h.node(b"descendant")?,
+        h.node(b"descendant receipt")?,
+        h.node(b"root")?,
+    );
 
     h.val_link(root_val, root_in, joined_in)?;
     h.val_link(joined_val, joined_in, cycle_in)?;
     h.val_link(cycle_val, cycle_in, joined_in)?;
     h.val_link(alt_val, alt_in, joined_in)?;
-    for (o, i) in [
+    h.derived_all(&[
         (derived_rec, cycle_in),
         (desc_in, derived_rec),
         (desc_rec, desc_in),
         (repeated_root, desc_rec),
-    ] {
-        h.derived_link(o, i)?;
-    }
+    ])?;
 
     let root = h.finished_val_root(root_in, root_val)?;
-    let joined = h.queue_validated(root, &[joined_in], RecoveryTask::StructuralValidation)?;
+    let joined = h.q_val(root, &[joined_in], T::StructuralValidation)?;
     h.finish_val(joined, joined_val)?;
-    let cycle = h.queue_validated(joined, &[cycle_in], RecoveryTask::StructuralValidation)?;
+    let cycle = h.q_val(joined, &[cycle_in], T::StructuralValidation)?;
     h.finish_val(cycle, cycle_val)?;
     let alt_root = h.finished_val_root(alt_in, alt_val)?;
     for parent in [cycle, alt_root] {
         assert_eq!(
-            h.enqueue_validated(parent, &[joined_in], RecoveryTask::StructuralValidation),
-            Ok(EnqueueOutcome::Merged(joined))
+            h.enq_val(parent, &[joined_in], T::StructuralValidation),
+            Ok(Eo::Merged(joined))
         );
     }
-
-    let t_child = h.queue_validated(joined, &[cycle_in], rev())?;
+    let t_child = h.q_val(joined, &[cycle_in], rev())?;
     h.finish_derived(t_child, derived_rec)?;
-    let desc = h.queue_derived(t_child, &[desc_in], RecoveryTask::RecursiveExpansion)?;
-    h.finish_derived(desc, desc_rec)?;
-    let child = h.queue_derived(desc, &[repeated_root], RecoveryTask::StructuralValidation)?;
-    assert_eq!(h.depth(child), Some(2));
+    let desc = finish_derived_step(&mut h, t_child, desc_in, desc_rec, T::RecursiveExpansion)?;
+    let next = h.q_derived(desc, &[repeated_root], T::StructuralValidation)?;
+    assert_eq!(h.depth(next), Some(2));
     Ok(())
 }
 
-struct ConvergentLineage {
+struct Convergent {
     h: Harness,
-    acyclic_parent: RecoveryCandidateId,
+    acyc_p: RecoveryCandidateId,
     joined: RecoveryCandidateId,
-    cyclic_join_input: u64,
-    acyclic_join_input: u64,
+    cyc_join_in: u64,
+    acyc_join_in: u64,
     cycle_child: u64,
-    alt_parent_in: u64,
-    alt_parent_out: u64,
+    alt_in: u64,
+    alt_out: u64,
     alt_child: u64,
 }
 
-fn convergent_lineage() -> TestResult<ConvergentLineage> {
+fn convergent_lineage() -> TestResult<Convergent> {
     let mut h = Harness::new();
-    let cyc_in = h.node(b"loop")?;
-    let acyc_in = h.node(b"00")?;
-    let cyc_out = h.node(b"p")?;
-    let acyc_out = h.node(b"p")?;
-    let cyclic_join_input = h.node(b"p")?;
-    let acyclic_join_input = h.node(b"p")?;
-    let joined_out = h.node(b"joined")?;
-    let cycle_child = h.node(b"loop")?;
-    let alt_parent_in = h.node(b"p")?;
-    let alt_parent_out = h.node(b"alternate")?;
-    let alt_child = h.node(b"loop")?;
-    for (o, i) in [
+    let (cyc_in, acyc_in, cyc_out, acyc_out) = (
+        h.node(b"loop")?,
+        h.node(b"00")?,
+        h.node(b"p")?,
+        h.node(b"p")?,
+    );
+    let (cyc_join_in, acyc_join_in, joined_out, cycle_child) = (
+        h.node(b"p")?,
+        h.node(b"p")?,
+        h.node(b"joined")?,
+        h.node(b"loop")?,
+    );
+    let (alt_in, alt_out, alt_child) = (h.node(b"p")?, h.node(b"alternate")?, h.node(b"loop")?);
+    h.derived_all(&[
         (cyc_out, cyc_in),
         (acyc_out, acyc_in),
-        (cyclic_join_input, cyc_out),
-        (acyclic_join_input, acyc_out),
-        (alt_parent_in, acyc_out),
-        (joined_out, cyclic_join_input),
-        (joined_out, acyclic_join_input),
-        (alt_parent_out, alt_parent_in),
+        (cyc_join_in, cyc_out),
+        (acyc_join_in, acyc_out),
+        (alt_in, acyc_out),
+        (joined_out, cyc_join_in),
+        (joined_out, acyc_join_in),
+        (alt_out, alt_in),
         (cycle_child, joined_out),
-        (alt_child, alt_parent_out),
-    ] {
-        h.derived_link(o, i)?;
-    }
-
-    let cyc_p = h.queue(cyc_in, rev())?;
-    let acyc_p = h.queue(acyc_in, transform(Operation::HexDecode {}))?;
+        (alt_child, alt_out),
+    ])?;
+    let (cyc_p, acyc_p) = (
+        h.q(cyc_in, rev())?,
+        h.q(acyc_in, transform(Operation::HexDecode {}))?,
+    );
     h.finish_derived(cyc_p, cyc_out)?;
     h.finish_derived(acyc_p, acyc_out)?;
-    let joined = h.queue_derived(
-        cyc_p,
-        &[cyclic_join_input],
-        RecoveryTask::RecursiveExpansion,
-    )?;
+    let joined = h.q_derived(cyc_p, &[cyc_join_in], T::RecursiveExpansion)?;
     assert_eq!(
-        h.enqueue_derived(
-            acyc_p,
-            &[acyclic_join_input],
-            RecoveryTask::RecursiveExpansion
-        )?,
-        EnqueueOutcome::Merged(joined)
+        h.enq_derived(acyc_p, &[acyc_join_in], T::RecursiveExpansion)?,
+        Eo::Merged(joined)
     );
     h.finish_derived(joined, joined_out)?;
-    Ok(ConvergentLineage {
+    Ok(Convergent {
         h,
-        acyclic_parent: acyc_p,
+        acyc_p,
         joined,
-        cyclic_join_input,
-        acyclic_join_input,
+        cyc_join_in,
+        acyc_join_in,
         cycle_child,
-        alt_parent_in,
-        alt_parent_out,
+        alt_in,
+        alt_out,
         alt_child,
     })
 }
@@ -1701,24 +1254,25 @@ fn convergent_lineage_preserves_origins_clean_path_and_same_depth_merges() -> Te
     let mut clean = convergent_lineage()?;
     assert_eq!(
         clean.h.origins(clean.joined)?,
-        vec![vec![clean.cyclic_join_input, clean.acyclic_join_input]]
+        vec![vec![clean.cyc_join_in, clean.acyc_join_in]]
     );
-    let child = clean
+    let next = clean
         .h
-        .queue_derived(clean.joined, &[clean.cycle_child], rev())?;
-    assert_eq!(clean.h.depth(child), Some(2));
+        .q_derived(clean.joined, &[clean.cycle_child], rev())?;
+    assert_eq!(clean.h.depth(next), Some(2));
 
     let mut m = convergent_lineage()?;
-    let alt_p = m.h.queue_derived(
-        m.acyclic_parent,
-        &[m.alt_parent_in],
+    let alt_p = finish_derived_step(
+        &mut m.h,
+        m.acyc_p,
+        m.alt_in,
+        m.alt_out,
         transform(Operation::HexDecode {}),
     )?;
-    m.h.finish_derived(alt_p, m.alt_parent_out)?;
-    let pre = m.h.queue_derived(alt_p, &[m.alt_child], rev())?;
+    let pre = m.h.q_derived(alt_p, &[m.alt_child], rev())?;
     assert_eq!(
-        m.h.enqueue_derived(m.joined, &[m.cycle_child], rev())?,
-        EnqueueOutcome::Merged(pre)
+        m.h.enq_derived(m.joined, &[m.cycle_child], rev())?,
+        Eo::Merged(pre)
     );
     assert_eq!(m.h.origins(pre)?, vec![vec![m.alt_child, m.cycle_child]]);
     Ok(())
@@ -1727,60 +1281,55 @@ fn convergent_lineage_preserves_origins_clean_path_and_same_depth_merges() -> Te
 #[test]
 fn late_context_registration_for_derived_and_rejected_results() -> TestResult {
     let mut d = Harness::with_policy(|r| r.max_candidates = 1);
-    let d1 = d.node(b"same transform input")?;
-    let d2 = d.node(b"same transform input")?;
-    let out = d.node(b"transformed output")?;
-    d.derived_link(out, d1)?;
-    let did = d.queue(d1, rev())?;
+    let (d1, d2, out) = (
+        d.node(b"same transform input")?,
+        d.node(b"same transform input")?,
+        d.node(b"transformed output")?,
+    );
+    d.derived(out, d1)?;
+    let did = d.q(d1, rev())?;
     d.finish_derived(did, out)?;
-    assert_eq!(
-        d.enqueue(d2, rev())?,
-        EnqueueOutcome::MergedNeedsContext(did)
-    );
-    assert_eq!(
-        d.refresh(did),
-        Ok(ContextRegistration::Pending { origins: 1 })
-    );
-    d.derived_link(out, d2)?;
-    assert_eq!(d.refresh(did), Ok(ContextRegistration::Complete));
+    assert_eq!(d.enq(d2, rev())?, Eo::MergedNeedsContext(did));
+    assert_eq!(d.refresh(did), Ok(Ctx::Pending { origins: 1 }));
+    d.derived(out, d2)?;
+    assert_eq!(d.refresh(did), Ok(Ctx::Complete));
     assert_eq!(
         d.state(did),
-        Some(&RecoveryCandidateState::Finished {
-            stage: RecoveryStage::Transform,
-            result: RecoveryResult::Derived {
+        Some(&St::Finished {
+            stage: S::Transform,
+            result: RRes::Derived {
                 evidence_node_id: out
-            },
+            }
         })
     );
 
     let mut r = Harness::new();
-    let r1 = r.node(b"same parser input")?;
-    let r2 = r.node(b"same parser input")?;
-    let ev = r.node(b"parser rejection evidence")?;
-    r.link(ev, r1, EvidenceStatus::Observed)?;
-    let rid = r.queue(r1, rev())?;
+    let (r1, r2, ev) = (
+        r.node(b"same parser input")?,
+        r.node(b"same parser input")?,
+        r.node(b"parser rejection evidence")?,
+    );
+    r.link(ev, r1, Ev::Observed)?;
+    let rid = r.q(r1, rev())?;
     assert_eq!(r.pop(), Ok(Some(rid)));
-    let res = RecoveryResult::Rejected { node_id: ev };
+    let res = RRes::Rejected { node_id: ev };
     assert_eq!(
         r.finish(rid, res.clone()),
-        Err(RecoveryError::UnlinkedResultEvidence {
+        Err(Er::UnlinkedResultEvidence {
             candidate_id: rid,
             evidence_node_id: ev,
             origin_node_id: r1
         })
     );
-    r.link(ev, r1, EvidenceStatus::ConstraintFailed)?;
+    r.link(ev, r1, Ev::ConstraintFailed)?;
     r.finish(rid, res.clone())?;
-    assert_eq!(
-        r.enqueue(r2, rev())?,
-        EnqueueOutcome::MergedNeedsContext(rid)
-    );
-    r.link(ev, r2, EvidenceStatus::ConstraintFailed)?;
-    assert_eq!(r.refresh(rid), Ok(ContextRegistration::Complete));
+    assert_eq!(r.enq(r2, rev())?, Eo::MergedNeedsContext(rid));
+    r.link(ev, r2, Ev::ConstraintFailed)?;
+    assert_eq!(r.refresh(rid), Ok(Ctx::Complete));
     assert_eq!(
         r.state(rid),
-        Some(&RecoveryCandidateState::Finished {
-            stage: RecoveryStage::Transform,
+        Some(&St::Finished {
+            stage: S::Transform,
             result: res
         })
     );
@@ -1790,45 +1339,36 @@ fn late_context_registration_for_derived_and_rejected_results() -> TestResult {
 #[test]
 fn late_context_registration_for_validated_results_requires_contract() -> TestResult {
     let mut h = Harness::new();
-    let v1 = h.node(b"same input")?;
-    let v2 = h.node(b"same input")?;
-    let val = h.node(b"validated output")?;
-    h.link(val, v1, EvidenceStatus::ConstraintSatisfied)?;
+    let (v1, v2, val) = (
+        h.node(b"same input")?,
+        h.node(b"same input")?,
+        h.node(b"validated output")?,
+    );
+    h.link(val, v1, Ev::ConstraintSatisfied)?;
     let id = h.finished_val_root(v1, val)?;
     assert_eq!(
-        h.enqueue(v2, RecoveryTask::StructuralValidation)?,
-        EnqueueOutcome::MergedNeedsContext(id)
+        h.enq(v2, T::StructuralValidation)?,
+        Eo::MergedNeedsContext(id)
     );
+    let obs = RRes::ObservedValidation { node_id: val };
     assert_eq!(
         h.state(id),
-        Some(&RecoveryCandidateState::ContextPending {
-            stage: RecoveryStage::StructuralValidation,
-            result: RecoveryResult::ObservedValidation { node_id: val },
+        Some(&St::ContextPending {
+            stage: S::StructuralValidation,
+            result: obs.clone()
         })
     );
-    assert_eq!(h.candidate(id)?.pending_origin_node_ids(), &[v2]);
-    assert_eq!(
-        h.refresh(id),
-        Ok(ContextRegistration::Pending { origins: 1 })
-    );
-    edge(
-        &mut h.case,
-        val,
-        v2,
-        "same_value",
-        EvidenceStatus::ConstraintSatisfied,
-    )?;
-    assert_eq!(
-        h.refresh(id),
-        Ok(ContextRegistration::Pending { origins: 1 })
-    );
-    h.link(val, v2, EvidenceStatus::ConstraintSatisfied)?;
-    assert_eq!(h.refresh(id), Ok(ContextRegistration::Complete));
+    assert_eq!(h.cand(id)?.pending_origin_node_ids(), &[v2]);
+    assert_eq!(h.refresh(id), Ok(Ctx::Pending { origins: 1 }));
+    edge(&mut h.case, val, v2, "same_value", Ev::ConstraintSatisfied)?;
+    assert_eq!(h.refresh(id), Ok(Ctx::Pending { origins: 1 }));
+    h.link(val, v2, Ev::ConstraintSatisfied)?;
+    assert_eq!(h.refresh(id), Ok(Ctx::Complete));
     assert_eq!(
         h.state(id),
-        Some(&RecoveryCandidateState::Finished {
-            stage: RecoveryStage::StructuralValidation,
-            result: RecoveryResult::ObservedValidation { node_id: val },
+        Some(&St::Finished {
+            stage: S::StructuralValidation,
+            result: obs
         })
     );
     Ok(())
@@ -1836,19 +1376,19 @@ fn late_context_registration_for_validated_results_requires_contract() -> TestRe
 
 #[test]
 fn failed_terminal_merge_after_case_rollback_is_atomic() -> TestResult {
-    let (mut h, [(p1, c1), (p2, c2)]) = two_parent_fixture(policy(), b"same child", b"same child")?;
-    let task = RecoveryTask::RecursiveExpansion;
-    let child = h.queue_derived(p1, &[c1], task.clone())?;
+    let (mut h, [(p1, c1), (p2, c2)]) = two_parents(policy(), b"same child", b"same child")?;
+    let task = T::RecursiveExpansion;
+    let child = h.q_derived(p1, &[c1], task.clone())?;
     assert_eq!(h.pop(), Ok(Some(child)));
 
     let mut rolled_back = None;
-    let rollback = h.case.transaction(|case| -> TestResult {
-        let res = node(case, b"child result")?;
-        derived_link(case, res, c1)?;
+    let rollback = h.case.transaction(|c| -> TestResult {
+        let res = node(c, b"child result")?;
+        derived_link(c, res, c1)?;
         h.coord.finish(
-            case,
+            c,
             child,
-            RecoveryResult::Derived {
+            RRes::Derived {
                 evidence_node_id: res,
             },
         )?;
@@ -1859,112 +1399,117 @@ fn failed_terminal_merge_after_case_rollback_is_atomic() -> TestResult {
     let rolled_back = rolled_back.ok_or("transaction did not finish the candidate")?;
     assert!(h.case.nodes().iter().all(|n| n.id != rolled_back));
 
-    let before = h.candidate(child)?.clone();
-    let count_before = h.count();
-    let parents_before = h.coord.parent_links_retained();
-    let work_before = h.coord.lineage_work_charged();
-
+    let (before, count_before, parents_before, work_before) = (
+        h.cand(child)?.clone(),
+        h.count(),
+        h.coord.parent_links_retained(),
+        h.coord.lineage_work_charged(),
+    );
     assert_eq!(
-        h.enqueue_derived(p2, &[c2], task.clone()),
-        Err(RecoveryError::UnknownEvidenceNode {
+        h.enq_derived(p2, &[c2], task.clone()),
+        Err(Er::UnknownEvidenceNode {
             node_id: rolled_back
         })
     );
-    assert_eq!(h.candidate(child)?, &before);
-    assert_eq!(h.count(), count_before);
-    assert_eq!(h.coord.parent_links_retained(), parents_before);
-    assert_eq!(h.coord.lineage_work_charged(), work_before);
-    assert_eq!(h.pop(), Ok(None));
+    assert_eq!(h.cand(child)?, &before);
+    assert_eq!(
+        (
+            h.count(),
+            h.coord.parent_links_retained(),
+            h.coord.lineage_work_charged(),
+            h.pop()
+        ),
+        (count_before, parents_before, work_before, Ok(None))
+    );
 
     let restored = h.node(b"child result")?;
     assert_eq!(restored, rolled_back);
-    h.derived_link(restored, c1)?;
-    h.derived_link(restored, c2)?;
+    h.derived_all(&[(restored, c1), (restored, c2)])?;
+    assert_eq!(h.enq_derived(p2, &[c2], task)?, Eo::Merged(child));
     assert_eq!(
-        h.enqueue_derived(p2, &[c2], task)?,
-        EnqueueOutcome::Merged(child)
+        (h.cand(child)?.parent_ids(), h.coord.parent_links_retained()),
+        ([p1, p2].as_slice(), parents_before + 1)
     );
-    assert_eq!(h.candidate(child)?.parent_ids(), &[p1, p2]);
-    assert_eq!(h.coord.parent_links_retained(), parents_before + 1);
     Ok(())
 }
 
 #[test]
 fn context_alias_budgets_enforce_boundaries_atomicity_and_sharing() -> TestResult {
     let mut exact = Harness::with_policy(|r| r.max_context_aliases = 3);
-    let f = exact.node(b"same input")?;
-    let a = exact.node(b"same input")?;
-    let id = exact.queue_nodes(&[f, f], RecoveryTask::EmbeddedDiscovery)?;
+    let (f, a) = (exact.node(b"same input")?, exact.node(b"same input")?);
+    let id = exact.q_nodes(&[f, f], T::EmbeddedDiscovery)?;
     assert_eq!(exact.coord.context_aliases_retained(), 2);
     assert_eq!(
-        exact.enqueue_nodes(&[a, f], RecoveryTask::EmbeddedDiscovery)?,
-        EnqueueOutcome::Merged(id)
+        exact.enq_nodes(&[a, f], T::EmbeddedDiscovery)?,
+        Eo::Merged(id)
     );
-    assert_eq!(exact.coord.context_aliases_retained(), 3);
-    assert_eq!(exact.origins(id)?, vec![vec![f, a], vec![f]]);
     assert_eq!(
-        exact.enqueue_nodes(&[a, f], RecoveryTask::EmbeddedDiscovery)?,
-        EnqueueOutcome::Merged(id)
+        (exact.coord.context_aliases_retained(), exact.origins(id)?),
+        (3, vec![vec![f, a], vec![f]])
+    );
+    assert_eq!(
+        exact.enq_nodes(&[a, f], T::EmbeddedDiscovery)?,
+        Eo::Merged(id)
     );
     assert_eq!(exact.coord.context_aliases_retained(), 3);
 
     let mut at = Harness::with_policy(|r| r.max_context_aliases = 3);
-    let a0 = at.node(b"same input")?;
-    let a1 = at.node(b"same input")?;
-    let a2 = at.node(b"same input")?;
-    let aid = at.queue_nodes(&[a0, a0], RecoveryTask::EmbeddedDiscovery)?;
-    assert_eq!(
-        at.enqueue_nodes(&[a1, a2], RecoveryTask::EmbeddedDiscovery)?,
-        exhausted(RecoveryResource::ContextAliases, 3, 2, 2)
+    let (a0, a1, a2) = (
+        at.node(b"same input")?,
+        at.node(b"same input")?,
+        at.node(b"same input")?,
     );
-    assert_eq!(at.coord.context_aliases_retained(), 2);
-    assert_eq!(at.origins(aid)?, vec![vec![a0], vec![a0]]);
-    assert_eq!(at.state(aid), Some(&RecoveryCandidateState::Queued));
+    let aid = at.q_nodes(&[a0, a0], T::EmbeddedDiscovery)?;
+    assert_eq!(
+        at.enq_nodes(&[a1, a2], T::EmbeddedDiscovery)?,
+        exhausted(Res::ContextAliases, 3, 2, 2)
+    );
+    assert_eq!(
+        (
+            at.coord.context_aliases_retained(),
+            at.origins(aid)?,
+            at.state(aid)
+        ),
+        (2, vec![vec![a0], vec![a0]], Some(&St::Queued))
+    );
     assert_eq!(at.pop(), Ok(Some(aid)));
 
     let mut rep = Harness::with_policy(|r| r.max_context_aliases = 1);
     let r_in = rep.node(b"repeated position")?;
     assert_eq!(
-        rep.enqueue_nodes(&[r_in, r_in], RecoveryTask::EmbeddedDiscovery)?,
-        exhausted(RecoveryResource::ContextAliases, 1, 0, 2)
+        rep.enq_nodes(&[r_in, r_in], T::EmbeddedDiscovery)?,
+        exhausted(Res::ContextAliases, 1, 0, 2)
     );
-    assert_eq!(rep.coord.context_aliases_retained(), 0);
-    assert_eq!(rep.count(), 0);
+    assert_eq!((rep.coord.context_aliases_retained(), rep.count()), (0, 0));
 
     let mut sh = Harness::with_policy(|r| r.max_context_aliases = 2);
-    let s1 = sh.node(b"first input")?;
-    let s2 = sh.node(b"second input")?;
-    sh.queue(s1, RecoveryTask::EmbeddedDiscovery)?;
+    let (s1, s2) = (sh.node(b"first input")?, sh.node(b"second input")?);
+    sh.q(s1, T::EmbeddedDiscovery)?;
     assert_eq!(
-        sh.enqueue_nodes(&[s2, s2], RecoveryTask::EmbeddedDiscovery)?,
-        exhausted(RecoveryResource::ContextAliases, 2, 1, 2)
+        sh.enq_nodes(&[s2, s2], T::EmbeddedDiscovery)?,
+        exhausted(Res::ContextAliases, 2, 1, 2)
     );
-    assert_eq!(sh.coord.context_aliases_retained(), 1);
-    assert_eq!(sh.count(), 1);
+    assert_eq!((sh.coord.context_aliases_retained(), sh.count()), (1, 1));
     Ok(())
 }
 
-struct TerminalContextFixture {
+struct TerminalCtx {
     h: Harness,
     id: RecoveryCandidateId,
     first_origin: u64,
     val_node: u64,
 }
 
-fn terminal_context_fixture(
-    max_aliases: usize,
-    max_pending: usize,
-) -> TestResult<TerminalContextFixture> {
+fn terminal_ctx(max_aliases: usize, max_pending: usize) -> TestResult<TerminalCtx> {
     let mut h = Harness::with_policy(|r| {
         r.max_context_aliases = max_aliases;
         r.max_origins_per_candidate = max_pending + 2;
         r.max_pending_origin_links = max_pending;
     });
-    let first_origin = h.node(b"same input")?;
-    let val_node = h.node(b"validation")?;
-    h.link(val_node, first_origin, EvidenceStatus::ConstraintSatisfied)?;
+    let (first_origin, val_node) = (h.node(b"same input")?, h.node(b"validation")?);
+    h.link(val_node, first_origin, Ev::ConstraintSatisfied)?;
     let id = h.finished_val_root(first_origin, val_node)?;
-    Ok(TerminalContextFixture {
+    Ok(TerminalCtx {
         h,
         id,
         first_origin,
@@ -1972,25 +1517,27 @@ fn terminal_context_fixture(
     })
 }
 
-fn assert_terminal_context(f: &TerminalContextFixture, late_origins: &[u64]) -> TestResult {
-    let terminal = f.h.candidate(f.id)?;
-    let [input] = terminal.inputs() else {
+fn assert_terminal_ctx(f: &TerminalCtx, late: &[u64]) -> TestResult {
+    let term = f.h.cand(f.id)?;
+    let [input] = term.inputs() else {
         return Err("expected one candidate input".into());
     };
-    let retained_late = input
-        .origin_node_ids()
-        .get(1..)
-        .ok_or("initial origin is missing")?;
     assert_eq!(input.origin_node_ids().first(), Some(&f.first_origin));
-    assert_eq!(retained_late, late_origins);
-    assert_eq!(terminal.pending_origin_node_ids(), late_origins);
     assert_eq!(
-        terminal.state(),
-        &RecoveryCandidateState::ContextPending {
-            stage: RecoveryStage::StructuralValidation,
-            result: RecoveryResult::ObservedValidation {
+        input
+            .origin_node_ids()
+            .get(1..)
+            .ok_or("initial origin is missing")?,
+        late
+    );
+    assert_eq!(term.pending_origin_node_ids(), late);
+    assert_eq!(
+        term.state(),
+        &St::ContextPending {
+            stage: S::StructuralValidation,
+            result: RRes::ObservedValidation {
                 node_id: f.val_node
-            },
+            }
         }
     );
     Ok(())
@@ -1998,38 +1545,44 @@ fn assert_terminal_context(f: &TerminalContextFixture, late_origins: &[u64]) -> 
 
 #[test]
 fn late_terminal_pending_origin_links_are_metered_and_atomic() -> TestResult {
-    let mut s = terminal_context_fixture(2, 1)?;
+    let mut s = terminal_ctx(2, 1)?;
     let later = s.h.node(b"same input")?;
     assert_eq!(
-        s.h.enqueue(later, RecoveryTask::StructuralValidation)?,
-        EnqueueOutcome::MergedNeedsContext(s.id)
+        s.h.enq(later, T::StructuralValidation)?,
+        Eo::MergedNeedsContext(s.id)
     );
-    assert_eq!(s.h.coord.pending_origin_links_retained(), 1);
     assert_eq!(
-        s.h.refresh(s.id),
-        Ok(ContextRegistration::Pending { origins: 1 })
+        (s.h.coord.pending_origin_links_retained(), s.h.refresh(s.id)),
+        (1, Ok(Ctx::Pending { origins: 1 }))
     );
     assert_eq!(s.h.coord.pending_origin_links_retained(), 1);
-    s.h.link(s.val_node, later, EvidenceStatus::ConstraintSatisfied)?;
-    assert_eq!(s.h.refresh(s.id), Ok(ContextRegistration::Complete));
-    assert_eq!(s.h.coord.pending_origin_links_retained(), 0);
+    s.h.link(s.val_node, later, Ev::ConstraintSatisfied)?;
+    assert_eq!(
+        (s.h.refresh(s.id), s.h.coord.pending_origin_links_retained()),
+        (Ok(Ctx::Complete), 0)
+    );
 
-    let mut z = terminal_context_fixture(8, 0)?;
+    let mut z = terminal_ctx(8, 0)?;
     let z_later = z.h.node(b"same input")?;
     assert_eq!(
-        z.h.enqueue(z_later, RecoveryTask::StructuralValidation)?,
-        exhausted(RecoveryResource::PendingOriginLinks, 0, 0, 1)
+        z.h.enq(z_later, T::StructuralValidation)?,
+        exhausted(Res::PendingOriginLinks, 0, 0, 1)
     );
-    assert_eq!(z.h.coord.context_aliases_retained(), 1);
-    assert_eq!(z.h.coord.pending_origin_links_retained(), 0);
-    assert_eq!(z.h.origins(z.id)?, vec![vec![z.first_origin]]);
+    assert_eq!(
+        (
+            z.h.coord.context_aliases_retained(),
+            z.h.coord.pending_origin_links_retained(),
+            z.h.origins(z.id)?
+        ),
+        (1, 0, vec![vec![z.first_origin]])
+    );
     assert_eq!(
         z.h.state(z.id),
-        Some(&RecoveryCandidateState::Finished {
-            stage: RecoveryStage::StructuralValidation,
-            result: RecoveryResult::ObservedValidation {
+        Some(&St::Finished {
+            stage: S::StructuralValidation,
+            result: RRes::ObservedValidation {
                 node_id: z.val_node
-            },
+            }
         })
     );
     Ok(())
@@ -2037,40 +1590,44 @@ fn late_terminal_pending_origin_links_are_metered_and_atomic() -> TestResult {
 
 #[test]
 fn late_terminal_origins_append_linearly_and_respect_pending_link_boundary() -> TestResult {
-    const LATE_COUNT: usize = 64;
-    let mut f = terminal_context_fixture(LATE_COUNT + 2, LATE_COUNT)?;
-    let mut late = Vec::with_capacity(LATE_COUNT);
-    for expected in 1..=LATE_COUNT {
+    const LATE: usize = 64;
+    let mut f = terminal_ctx(LATE + 2, LATE)?;
+    let mut late = Vec::with_capacity(LATE);
+    for expected in 1..=LATE {
         let origin = f.h.node(b"same input")?;
         assert_eq!(
-            f.h.enqueue(origin, RecoveryTask::StructuralValidation)?,
-            EnqueueOutcome::MergedNeedsContext(f.id)
+            f.h.enq(origin, T::StructuralValidation)?,
+            Eo::MergedNeedsContext(f.id)
         );
         late.push(origin);
-        assert_eq!(f.h.candidate(f.id)?.pending_origin_node_ids(), late);
-        assert_eq!(f.h.coord.pending_origin_links_retained(), expected);
+        assert_eq!(
+            (
+                f.h.cand(f.id)?.pending_origin_node_ids(),
+                f.h.coord.pending_origin_links_retained()
+            ),
+            (late.as_slice(), expected)
+        );
     }
-    assert_terminal_context(&f, &late)?;
+    assert_terminal_ctx(&f, &late)?;
 
-    let extra = f.h.node(b"same input")?;
-    let aliases_before = f.h.coord.context_aliases_retained();
+    let (extra, aliases_before) = (
+        f.h.node(b"same input")?,
+        f.h.coord.context_aliases_retained(),
+    );
     assert_eq!(
-        f.h.enqueue(extra, RecoveryTask::StructuralValidation)?,
-        exhausted(
-            RecoveryResource::PendingOriginLinks,
-            LATE_COUNT,
-            LATE_COUNT,
-            1
-        )
+        f.h.enq(extra, T::StructuralValidation)?,
+        exhausted(Res::PendingOriginLinks, LATE, LATE, 1)
     );
     assert_eq!(f.h.coord.context_aliases_retained(), aliases_before);
-    assert_terminal_context(&f, &late)?;
+    assert_terminal_ctx(&f, &late)?;
 
     for origin in &late {
-        f.h.link(f.val_node, *origin, EvidenceStatus::ConstraintSatisfied)?;
+        f.h.link(f.val_node, *origin, Ev::ConstraintSatisfied)?;
     }
-    assert_eq!(f.h.refresh(f.id), Ok(ContextRegistration::Complete));
-    assert_eq!(f.h.coord.pending_origin_links_retained(), 0);
+    assert_eq!(
+        (f.h.refresh(f.id), f.h.coord.pending_origin_links_retained()),
+        (Ok(Ctx::Complete), 0)
+    );
     Ok(())
 }
 
@@ -2082,70 +1639,92 @@ fn lineage_work_and_parent_links_accept_boundaries_and_reject_atomically() -> Te
     });
     let (root, mid_in) =
         ex.finished_parent_task(b"same input", b"root receipt", b"middle input", rev())?;
-    let mid_rec = ex.node(b"middle receipt")?;
-    let cyc_in = ex.node(b"same input")?;
-    ex.derived_link(mid_rec, mid_in)?;
-    ex.derived_link(cyc_in, mid_rec)?;
-    let middle = ex.queue_derived(root, &[mid_in], RecoveryTask::RecursiveExpansion)?;
-    assert_eq!(ex.coord.lineage_work_charged(), 2);
-    assert_eq!(ex.coord.parent_links_retained(), 1);
+    let (mid_rec, cyc_in) = (ex.node(b"middle receipt")?, ex.node(b"same input")?);
+    ex.derived_all(&[(mid_rec, mid_in), (cyc_in, mid_rec)])?;
+    let middle = ex.q_derived(root, &[mid_in], T::RecursiveExpansion)?;
+    assert_eq!(
+        (
+            ex.coord.lineage_work_charged(),
+            ex.coord.parent_links_retained()
+        ),
+        (2, 1)
+    );
     ex.finish_derived(middle, mid_rec)?;
     assert_eq!(
-        ex.enqueue_derived(middle, &[cyc_in], rev())?,
-        EnqueueOutcome::CycleSkipped { candidate_id: root }
+        ex.enq_derived(middle, &[cyc_in], rev())?,
+        Eo::CycleSkipped { candidate_id: root }
     );
-    assert_eq!(ex.coord.lineage_work_charged(), 8);
-    assert_eq!(ex.coord.remaining_lineage_work(), 0);
-    assert_eq!(ex.coord.parent_links_retained(), 1);
+    assert_eq!(
+        (
+            ex.coord.lineage_work_charged(),
+            ex.coord.remaining_lineage_work(),
+            ex.coord.parent_links_retained()
+        ),
+        (8, 0, 1)
+    );
 
-    let mut p_res = policy();
-    p_res.max_parent_links = 1;
-    let (mut ph, [(p1, c1), (p2, c2)]) = two_parent_fixture(p_res, b"same child", b"same child")?;
-    let child = ph.queue_derived(p1, &[c1], rev())?;
+    let (mut ph, [(p1, c1), (p2, c2)]) = two_parents(
+        policy_with(|r| r.max_parent_links = 1),
+        b"same child",
+        b"same child",
+    )?;
+    let child = ph.q_derived(p1, &[c1], rev())?;
     let work_before = ph.coord.lineage_work_charged();
     assert_eq!(
-        ph.enqueue_derived(p2, &[c2], rev())?,
-        exhausted(RecoveryResource::ParentLinks, 1, 1, 1)
+        ph.enq_derived(p2, &[c2], rev())?,
+        exhausted(Res::ParentLinks, 1, 1, 1)
     );
-    assert_eq!(ph.count(), 3);
-    assert_eq!(ph.coord.parent_links_retained(), 1);
-    assert_eq!(ph.coord.lineage_work_charged(), work_before);
-    assert_eq!(ph.candidate(child)?.parent_ids(), &[p1]);
-    assert_eq!(ph.origins(child)?, vec![vec![c1]]);
-    assert_eq!(ph.state(child), Some(&RecoveryCandidateState::Queued));
+    assert_eq!(
+        (
+            ph.count(),
+            ph.coord.parent_links_retained(),
+            ph.coord.lineage_work_charged()
+        ),
+        (3, 1, work_before)
+    );
+    assert_eq!(
+        (
+            ph.cand(child)?.parent_ids(),
+            ph.origins(child)?,
+            ph.state(child)
+        ),
+        ([p1].as_slice(), vec![vec![c1]], Some(&St::Queued))
+    );
     Ok(())
 }
 
 #[test]
 fn exact_identity_merge_at_candidate_capacity_does_not_scan_lineage() -> TestResult {
-    let mut res = policy();
-    res.max_candidates = 3;
-    res.max_parent_links = 2;
-    res.max_lineage_work = 2;
-    let (mut h, [(p1, c1), (p2, c2)]) = two_parent_fixture(res, b"same child", b"same child")?;
-    let child = h.queue_derived(p1, &[c1], rev())?;
-    assert_eq!(h.coord.lineage_work_charged(), 2);
-    assert_eq!(h.count(), 3);
+    let res = policy_with(|r| {
+        r.max_candidates = 3;
+        r.max_parent_links = 2;
+        r.max_lineage_work = 2;
+    });
+    let (mut h, [(p1, c1), (p2, c2)]) = two_parents(res, b"same child", b"same child")?;
+    let child = h.q_derived(p1, &[c1], rev())?;
+    assert_eq!((h.coord.lineage_work_charged(), h.count()), (2, 3));
+    assert_eq!(h.enq_derived(p2, &[c2], rev())?, Eo::Merged(child));
     assert_eq!(
-        h.enqueue_derived(p2, &[c2], rev())?,
-        EnqueueOutcome::Merged(child)
+        (
+            h.coord.lineage_work_charged(),
+            h.coord.parent_links_retained(),
+            h.cand(child)?.parent_ids()
+        ),
+        (2, 2, [p1, p2].as_slice())
     );
-    assert_eq!(h.coord.lineage_work_charged(), 2);
-    assert_eq!(h.coord.parent_links_retained(), 2);
-    assert_eq!(h.candidate(child)?.parent_ids(), &[p1, p2]);
 
-    let RecoveryCandidateState::Finished {
-        result: RecoveryResult::Derived { evidence_node_id },
+    let St::Finished {
+        result: RRes::Derived { evidence_node_id },
         ..
-    } = *h.candidate(p2)?.state()
+    } = *h.cand(p2)?.state()
     else {
         return Err("expected a finished derivation parent".into());
     };
     let extra = h.node(b"extra child")?;
-    h.derived_link(extra, evidence_node_id)?;
+    h.derived(extra, evidence_node_id)?;
     assert_eq!(
-        h.enqueue_derived(p2, &[extra], transform(Operation::ByteAdd { value: 1 }))?,
-        exhausted(RecoveryResource::CandidateCount, 3, 3, 1)
+        h.enq_derived(p2, &[extra], transform(Operation::ByteAdd { value: 1 }))?,
+        exhausted(Res::CandidateCount, 3, 3, 1)
     );
     assert_eq!(h.coord.lineage_work_charged(), 2);
     Ok(())
@@ -2165,32 +1744,45 @@ fn high_fan_in_lineage_exhaustion_is_stable_on_retry() -> TestResult {
             b"same batch child",
         )?);
     }
-    let fan_in = h.queue_many(&parents, RecoveryTask::EmbeddedDiscovery)?;
-    assert_eq!(h.coord.lineage_work_charged(), 8);
-    assert_eq!(h.coord.parent_links_retained(), 4);
+    let fan_in = h.q_many(&parents, T::EmbeddedDiscovery)?;
+    assert_eq!(
+        (
+            h.coord.lineage_work_charged(),
+            h.coord.parent_links_retained()
+        ),
+        (8, 4)
+    );
     let receipt = h.node(b"fan-in receipt")?;
     for (_, child) in &parents {
-        h.derived_link(receipt, *child)?;
+        h.derived(receipt, *child)?;
     }
     h.finish_derived(fan_in, receipt)?;
     let grandchild = h.node(b"new grandchild")?;
-    h.derived_link(grandchild, receipt)?;
+    h.derived(grandchild, receipt)?;
 
-    let parent_ids = h.candidate(fan_in)?.parent_ids().to_vec();
-    let input_origins = h.origins(fan_in)?;
-    let state = h.candidate(fan_in)?.state().clone();
-    let count = h.count();
-
+    let (parent_ids, input_origins, state, count) = (
+        h.cand(fan_in)?.parent_ids().to_vec(),
+        h.origins(fan_in)?,
+        h.cand(fan_in)?.state().clone(),
+        h.count(),
+    );
     for _ in 0..2 {
         assert_eq!(
-            h.enqueue_derived(fan_in, &[grandchild], RecoveryTask::RecordDiscovery)?,
-            exhausted(RecoveryResource::LineageWork, 16, 16, 1)
+            h.enq_derived(fan_in, &[grandchild], T::RecordDiscovery)?,
+            exhausted(Res::LineageWork, 16, 16, 1)
         );
-        assert_eq!(h.coord.lineage_work_charged(), 16);
-        assert_eq!(h.count(), count);
-        assert_eq!(h.candidate(fan_in)?.parent_ids(), parent_ids);
-        assert_eq!(h.origins(fan_in)?, input_origins);
-        assert_eq!(h.candidate(fan_in)?.state(), &state);
+        assert_eq!(
+            (
+                h.coord.lineage_work_charged(),
+                h.count(),
+                h.cand(fan_in)?.parent_ids()
+            ),
+            (16, count, parent_ids.as_slice())
+        );
+        assert_eq!(
+            (h.origins(fan_in)?, h.cand(fan_in)?.state()),
+            (input_origins.clone(), &state)
+        );
     }
     assert_eq!(h.pop(), Ok(None));
     Ok(())
@@ -2199,32 +1791,32 @@ fn high_fan_in_lineage_exhaustion_is_stable_on_retry() -> TestResult {
 #[test]
 fn origin_limits_enforce_exact_atomic_and_deduplication() -> TestResult {
     let mut ex = Harness::with_policy(|r| r.max_origins_per_candidate = 3);
-    let f = ex.node(b"first")?;
-    let s = ex.node(b"second")?;
-    let fa = ex.node(b"first")?;
-    let id = ex.queue_nodes(&[f, s], RecoveryTask::EmbeddedDiscovery)?;
+    let (f, s, fa) = (ex.node(b"first")?, ex.node(b"second")?, ex.node(b"first")?);
+    let id = ex.q_nodes(&[f, s], T::EmbeddedDiscovery)?;
     assert_eq!(
-        ex.enqueue_nodes(&[fa, s], RecoveryTask::EmbeddedDiscovery)?,
-        EnqueueOutcome::Merged(id)
+        ex.enq_nodes(&[fa, s], T::EmbeddedDiscovery)?,
+        Eo::Merged(id)
     );
     assert_eq!(ex.origins(id)?, vec![vec![f, fa], vec![s]]);
 
     let mut at = Harness::with_policy(|r| r.max_origins_per_candidate = 2);
-    let a1 = at.node(b"first")?;
-    let a2 = at.node(b"second")?;
-    let a1a = at.node(b"first")?;
-    let a2a = at.node(b"second")?;
-    let aid = at.queue_nodes(&[a1, a2], RecoveryTask::EmbeddedDiscovery)?;
+    let (a1, a2, a1a, a2a) = (
+        at.node(b"first")?,
+        at.node(b"second")?,
+        at.node(b"first")?,
+        at.node(b"second")?,
+    );
+    let aid = at.q_nodes(&[a1, a2], T::EmbeddedDiscovery)?;
     assert_eq!(
-        at.enqueue_nodes(&[a1a, a2a], RecoveryTask::EmbeddedDiscovery)?,
-        exhausted(RecoveryResource::OriginCount, 2, 2, 2)
+        at.enq_nodes(&[a1a, a2a], T::EmbeddedDiscovery)?,
+        exhausted(Res::OriginCount, 2, 2, 2)
     );
     assert_eq!(at.origins(aid)?, vec![vec![a1], vec![a2]]);
 
     let mut dedup = Harness::with_policy(|r| r.max_origins_per_candidate = 1);
     let input = dedup.node(b"repeated")?;
-    let did = dedup.queue_nodes(&[input, input], RecoveryTask::EmbeddedDiscovery)?;
-    assert_eq!(dedup.candidate(did)?.inputs().len(), 2);
+    let dup_id = dedup.q_nodes(&[input, input], T::EmbeddedDiscovery)?;
+    assert_eq!(dedup.cand(dup_id)?.inputs().len(), 2);
     Ok(())
 }
 
@@ -2250,33 +1842,45 @@ fn policy_work_and_output_budgets_track_and_finish() -> TestResult {
     };
     let coord = RecoveryCoordinator::new(explicit);
     assert_eq!(coord.resources(), explicit);
-    assert_eq!(coord.parent_links_retained(), 0);
-    assert_eq!(coord.lineage_work_charged(), 0);
-    assert_eq!(coord.remaining_lineage_work(), 509);
-    assert_eq!(coord.context_aliases_retained(), 0);
-    assert_eq!(coord.pending_origin_links_retained(), 0);
+    assert_eq!(
+        (
+            coord.parent_links_retained(),
+            coord.lineage_work_charged(),
+            coord.remaining_lineage_work(),
+            coord.context_aliases_retained(),
+            coord.pending_origin_links_retained()
+        ),
+        (0, 0, 509, 0, 0)
+    );
 
     let mut tr = Harness::new();
-    let origin = tr.node(b"work")?;
-    let tid = tr.queue(origin, rev())?;
-    assert_eq!(tr.coord.remaining_work_bytes(), policy().max_work_bytes);
-    assert_eq!(tr.pop(), Ok(Some(tid)));
+    let work_node = tr.node(b"work")?;
+    let tid = tr.q(work_node, rev())?;
+    assert_eq!(
+        (tr.coord.remaining_work_bytes(), tr.pop()),
+        (policy().max_work_bytes, Ok(Some(tid)))
+    );
     assert_eq!(tr.coord.charge_work(tid, 7), Ok(BudgetCheck::WithinBudget));
-    assert_eq!(tr.coord.remaining_work_bytes(), policy().max_work_bytes - 7);
-    assert_eq!(tr.coord.work_bytes_charged(), 7);
+    assert_eq!(
+        (
+            tr.coord.remaining_work_bytes(),
+            tr.coord.work_bytes_charged()
+        ),
+        (policy().max_work_bytes - 7, 7)
+    );
 
     for check_output in [false, true] {
         let mut h = Harness::with_policy(|r| {
             r.max_work_bytes = 1;
             r.max_output_bytes = 1;
         });
-        let n = h.node(b"two bytes")?;
-        let id = h.queue(n, rev())?;
+        let two_bytes = h.node(b"two bytes")?;
+        let id = h.q(two_bytes, rev())?;
         assert_eq!(h.pop(), Ok(Some(id)));
         let (actual, res) = if check_output {
-            (h.coord.check_output(id, 2), RecoveryResource::OutputBytes)
+            (h.coord.check_output(id, 2), Res::OutputBytes)
         } else {
-            (h.coord.charge_work(id, 2), RecoveryResource::WorkBytes)
+            (h.coord.charge_work(id, 2), Res::WorkBytes)
         };
         assert_eq!(
             actual,
@@ -2287,13 +1891,9 @@ fn policy_work_and_output_budgets_track_and_finish() -> TestResult {
                 requested: 2
             })
         );
-        assert!(matches!(
-            h.state(id),
-            Some(RecoveryCandidateState::Finished {
-                result: RecoveryResult::ResourceExhausted { resource, .. },
-                ..
-            }) if *resource == res
-        ));
+        assert!(
+            matches!(h.state(id), Some(St::Finished { result: RRes::ResourceExhausted { resource, .. }, .. }) if *resource == res)
+        );
     }
     Ok(())
 }

@@ -4,14 +4,40 @@ use std::{
     io::{self, Cursor, Read, Seek, SeekFrom, Write},
 };
 
+use super::zip_support::{FixtureEntry, add_optional_zip64_footer, build_zip};
 use l2_workbench::artifact::zip::{
-    ZipArtifactLimits, ZipArtifactOmissionReason, ZipReadError, ZipReaderBudget, ZipReaderLimits,
-    inspect_zip_at_depth_with_operation_budget, inspect_zip_from_reader_with_source_sha256,
+    ZipArtifactLimits, ZipArtifactOmissionReason, ZipArtifactReport, ZipReadError, ZipReaderBudget,
+    ZipReaderLimits, inspect_zip_at_depth_with_operation_budget,
+    inspect_zip_from_reader_with_source_sha256,
 };
 use sha2::{Digest, Sha256};
 
+type TestResult = Result<(), Box<dyn Error>>;
+
+const fn reader_budget(read_bytes: usize, expanded_bytes: usize) -> ZipReaderBudget {
+    ZipReaderBudget {
+        read_bytes_remaining: read_bytes,
+        expanded_bytes_remaining: expanded_bytes,
+    }
+}
+
+fn inspect_cursor(
+    bytes: &[u8],
+    limits: ZipReaderLimits,
+    budget: &mut ZipReaderBudget,
+) -> Result<ZipArtifactReport, ZipReadError> {
+    inspect_zip_from_reader_with_source_sha256(
+        &mut Cursor::new(bytes),
+        bytes.len(),
+        &l2_workbench::sha256(bytes),
+        limits,
+        0,
+        budget,
+    )
+}
+
 #[test]
-fn file_backed_zip_uses_bounded_reads_and_expands_small_member() -> Result<(), Box<dyn Error>> {
+fn file_backed_zip_uses_bounded_reads_and_expands_small_member() -> TestResult {
     const BLOCK: usize = 16 * 1024;
     const LARGE_BYTES: usize = 70 * 1024 * 1024;
     let mut writer = zip::ZipWriter::new(tempfile::tempfile()?);
@@ -32,41 +58,44 @@ fn file_backed_zip_uses_bounded_reads_and_expands_small_member() -> Result<(), B
     let mut file = writer.finish()?;
     let length = usize::try_from(file.metadata()?.len())?;
     let digest = file_digest(&mut file)?;
+
     let mut reader = CountingFile {
         file,
         bytes: 0,
         largest: 0,
     };
     let mut budget = reader_budget(2 * 1024 * 1024, 1024);
-    let limits = ZipArtifactLimits {
-        max_archive_bytes: length,
-        max_entry_expanded_bytes: 1024,
-        max_total_expanded_bytes: 1024,
-        ..ZipArtifactLimits::default()
+    let limits = ZipReaderLimits {
+        archive: ZipArtifactLimits {
+            max_archive_bytes: length,
+            max_entry_expanded_bytes: 1024,
+            max_total_expanded_bytes: 1024,
+            ..ZipArtifactLimits::default()
+        },
+        ..ZipReaderLimits::default()
     };
     let report = inspect_zip_from_reader_with_source_sha256(
         &mut reader,
         length,
         &digest,
-        ZipReaderLimits {
-            archive: limits,
-            ..ZipReaderLimits::default()
-        },
+        limits,
         0,
         &mut budget,
     )?;
-    assert_eq!(report.archive_sha256, digest);
-    assert_eq!(report.archive_size, length);
-    assert_eq!(report.entry_count, 2);
     assert_eq!(
-        report.entries.first().and_then(|entry| entry.omission),
+        (
+            report.archive_sha256,
+            report.archive_size,
+            report.entry_count
+        ),
+        (digest, length, 2)
+    );
+    assert_eq!(
+        report.entries.first().and_then(|e| e.omission),
         Some(ZipArtifactOmissionReason::EntryExpandedByteLimit)
     );
     assert_eq!(
-        report
-            .entries
-            .get(1)
-            .and_then(|entry| entry.content.as_deref()),
+        report.entries.get(1).and_then(|e| e.content.as_deref()),
         Some(b"small exact member".as_slice())
     );
     assert_eq!(
@@ -76,7 +105,7 @@ fn file_backed_zip_uses_bounded_reads_and_expands_small_member() -> Result<(), B
     assert_eq!(2 * 1024 * 1024 - budget.read_bytes_remaining, reader.bytes);
     assert!(
         reader.bytes < 2 * 1024 * 1024,
-        "read {} bytes while checking metadata",
+        "read {} bytes",
         reader.bytes
     );
     assert!(
@@ -88,67 +117,66 @@ fn file_backed_zip_uses_bounded_reads_and_expands_small_member() -> Result<(), B
 }
 
 #[test]
-fn seekable_zip_reports_reader_and_metadata_limits_before_expansion() -> Result<(), Box<dyn Error>>
-{
-    let bytes = super::zip_support::build_zip(&[super::zip_support::FixtureEntry::stored(
-        b"one", b"payload",
-    )])?;
-    let digest = l2_workbench::sha256(&bytes);
+fn seekable_zip_limits_errors_and_slice_parity() -> TestResult {
+    let bytes = build_zip(&[FixtureEntry::stored(b"one", b"payload")])?;
+    let def = ZipReaderLimits::default();
+
     let mut budget = reader_budget(8, 4096);
-    let limits = ZipReaderLimits::default();
     assert!(matches!(
-        inspect_zip_from_reader_with_source_sha256(
-            &mut Cursor::new(&bytes),
-            bytes.len(),
-            &digest,
-            limits,
-            0,
-            &mut budget
-        ),
+        inspect_cursor(&bytes, def, &mut budget),
         Err(ZipReadError::WorkLimit { .. })
     ));
     assert_eq!(budget.expanded_bytes_remaining, 4096);
+
     budget.read_bytes_remaining = 4096;
-    let limits = ZipReaderLimits {
-        max_directory_bytes: 1,
-        ..ZipReaderLimits::default()
-    };
     assert!(matches!(
-        inspect_zip_from_reader_with_source_sha256(
-            &mut Cursor::new(&bytes),
-            bytes.len(),
-            &digest,
-            limits,
-            0,
+        inspect_cursor(
+            &bytes,
+            ZipReaderLimits {
+                max_directory_bytes: 1,
+                ..def
+            },
             &mut budget
         ),
         Err(ZipReadError::DirectoryLimit { .. })
     ));
     assert_eq!(budget.expanded_bytes_remaining, 4096);
-    Ok(())
-}
 
-#[test]
-fn zip64_end_metadata_counts_toward_the_metadata_limit() -> Result<(), Box<dyn Error>> {
-    let mut bytes = super::zip_support::build_zip(&[])?;
-    super::zip_support::add_optional_zip64_footer(&mut bytes)?;
-    let digest = l2_workbench::sha256(&bytes);
-    let limits = ZipReaderLimits {
-        max_directory_bytes: 32,
-        ..ZipReaderLimits::default()
-    };
-    let mut budget = reader_budget(4096, 4096);
+    let mut zip64 = build_zip(&[])?;
+    add_optional_zip64_footer(&mut zip64)?;
     assert!(matches!(
-        inspect_zip_from_reader_with_source_sha256(
-            &mut Cursor::new(&bytes),
-            bytes.len(),
-            &digest,
-            limits,
-            0,
-            &mut budget
+        inspect_cursor(
+            &zip64,
+            ZipReaderLimits {
+                max_directory_bytes: 32,
+                ..def
+            },
+            &mut reader_budget(4096, 4096),
         ),
         Err(ZipReadError::DirectoryLimit { .. })
     ));
+
+    let mut slice_budget = 4096;
+    let mut stream_budget = reader_budget(4096, 4096);
+    let expected = inspect_zip_at_depth_with_operation_budget(
+        &bytes,
+        ZipArtifactLimits::default(),
+        0,
+        &mut slice_budget,
+    )?;
+    let actual = inspect_cursor(&bytes, def, &mut stream_budget)?;
+    assert_eq!(
+        (actual, stream_budget.expanded_bytes_remaining),
+        (expected, slice_budget)
+    );
+    let remaining = stream_budget.read_bytes_remaining;
+    inspect_cursor(&bytes, def, &mut stream_budget)?;
+    assert!(stream_budget.read_bytes_remaining < remaining);
+
+    for end in [0, 4, bytes.len() - 1] {
+        let truncated = bytes.get(..end).ok_or("invalid truncated fixture")?;
+        assert!(inspect_cursor(truncated, def, &mut reader_budget(4096, 4096)).is_err());
+    }
     Ok(())
 }
 
@@ -169,75 +197,17 @@ fn seekable_zip_reports_underlying_read_failure() {
         }
     }
     let mut budget = reader_budget(1024, 1024);
-    assert!(
-        matches!(inspect_zip_from_reader_with_source_sha256(&mut FailedReader, 64, &l2_workbench::sha256(b"data"), ZipReaderLimits::default(), 0, &mut budget), Err(ZipReadError::Io(error)) if error.kind() == io::ErrorKind::PermissionDenied)
-    );
-}
-
-#[test]
-fn file_backed_and_slice_zip_share_end_directory_and_member_decisions() -> Result<(), Box<dyn Error>>
-{
-    let bytes = super::zip_support::build_zip(&[super::zip_support::FixtureEntry::stored(
-        b"one", b"payload",
-    )])?;
-    let digest = l2_workbench::sha256(&bytes);
-    let mut slice_budget = 4096;
-    let mut stream_budget = reader_budget(4096, 4096);
-    let limits = ZipArtifactLimits::default();
-    let expected =
-        inspect_zip_at_depth_with_operation_budget(&bytes, limits, 0, &mut slice_budget)?;
-    let actual = inspect_zip_from_reader_with_source_sha256(
-        &mut Cursor::new(&bytes),
-        bytes.len(),
-        &digest,
-        ZipReaderLimits {
-            archive: limits,
-            ..ZipReaderLimits::default()
-        },
-        0,
-        &mut stream_budget,
-    )?;
-    assert_eq!(actual, expected);
-    assert_eq!(stream_budget.expanded_bytes_remaining, slice_budget);
-    let remaining_after_first = stream_budget.read_bytes_remaining;
-    inspect_zip_from_reader_with_source_sha256(
-        &mut Cursor::new(&bytes),
-        bytes.len(),
-        &digest,
-        ZipReaderLimits {
-            archive: limits,
-            ..ZipReaderLimits::default()
-        },
-        0,
-        &mut stream_budget,
-    )?;
-    assert!(stream_budget.read_bytes_remaining < remaining_after_first);
-    for end in [0, 4, bytes.len() - 1] {
-        let truncated = bytes.get(..end).ok_or("invalid truncated fixture")?;
-        let mut budget = reader_budget(4096, 4096);
-        assert!(
-            inspect_zip_from_reader_with_source_sha256(
-                &mut Cursor::new(truncated),
-                truncated.len(),
-                &l2_workbench::sha256(truncated),
-                ZipReaderLimits {
-                    archive: limits,
-                    ..ZipReaderLimits::default()
-                },
-                0,
-                &mut budget
-            )
-            .is_err()
-        );
-    }
-    Ok(())
-}
-
-const fn reader_budget(read_bytes: usize, expanded_bytes: usize) -> ZipReaderBudget {
-    ZipReaderBudget {
-        read_bytes_remaining: read_bytes,
-        expanded_bytes_remaining: expanded_bytes,
-    }
+    assert!(matches!(
+        inspect_zip_from_reader_with_source_sha256(
+            &mut FailedReader,
+            64,
+            &l2_workbench::sha256(b"data"),
+            ZipReaderLimits::default(),
+            0,
+            &mut budget,
+        ),
+        Err(ZipReadError::Io(e)) if e.kind() == io::ErrorKind::PermissionDenied
+    ));
 }
 
 struct CountingFile {

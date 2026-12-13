@@ -1,16 +1,18 @@
-use l2_workbench::evidence::{
-    Case, Edge, EvidenceStatus, PublishedCaseUsage, PublishedEvidenceLimits, SourceRange,
-    decode_published_evidence, write_published_case as write_case_with_budget,
+use crate::{TestResult, bytes_node, edge, node, range};
+use l2_workbench::{
+    evidence::{
+        Case, Edge,
+        EvidenceStatus::{Hypothesis, Observed},
+        Node, PUBLISHED_EVIDENCE_ENCODING_VERSION as V, PublishedCaseUsage,
+        PublishedEvidenceLimits, Source, decode_published_evidence,
+        write_published_case as write_case_with_budget,
+    },
+    job::{MemoryBudget, MemoryClass, MemoryError},
 };
 use serde::Serialize;
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
-use std::{
-    error::Error,
-    io::{self, Cursor, Write},
-};
-
-type TestResult = Result<(), Box<dyn Error>>;
+use std::io::{self, Cursor, Write};
 
 #[path = "published_blob_references.rs"]
 mod blob_references;
@@ -19,6 +21,8 @@ mod detail_preflight;
 #[path = "published_edge_runs.rs"]
 mod edge_runs;
 
+const DEFAULT_LIMITS: PublishedEvidenceLimits = PublishedEvidenceLimits::new(1_000_000, 500_000);
+
 fn write_published_case<W: Write>(
     case: &Case,
     scope: &Value,
@@ -26,6 +30,53 @@ fn write_published_case<W: Write>(
     writer: W,
 ) -> io::Result<PublishedCaseUsage> {
     write_case_with_budget(case, scope, ordinal, writer, None)
+}
+
+fn encode_case(case: &Case, scope: &Value, ord: u64) -> TestResult<(PublishedCaseUsage, Vec<u8>)> {
+    let mut encoded = Vec::new();
+    let usage = write_published_case(case, scope, ord, &mut encoded)?;
+    Ok((usage, encoded))
+}
+
+fn decode_bytes(ver: u32, input: &[u8], limits: PublishedEvidenceLimits) -> io::Result<Vec<u8>> {
+    let mut decoded = Vec::new();
+    decode_published_evidence(ver, Cursor::new(input), &mut decoded, limits)?;
+    Ok(decoded)
+}
+
+fn decode_v(ver: u32, input: &[u8]) -> io::Result<Vec<u8>> {
+    decode_bytes(ver, input, DEFAULT_LIMITS)
+}
+
+fn decode_ok(input: &[u8]) -> io::Result<Vec<u8>> {
+    decode_v(V, input)
+}
+
+fn parse_records(encoded: &[u8]) -> TestResult<Vec<Value>> {
+    Ok(std::str::from_utf8(encoded)?
+        .lines()
+        .map(serde_json::from_str)
+        .collect::<Result<Vec<_>, _>>()?)
+}
+
+fn assert_roundtrip(case: &Case, scope: &Value, ord: u64) -> TestResult<Vec<u8>> {
+    let (expected_id, expected) = canonical(case, scope, ord)?;
+    let (usage, encoded) = encode_case(case, scope, ord)?;
+    let limits = PublishedEvidenceLimits::new(64 * 1024 * 1024, 16 * 1024 * 1024);
+    assert_eq!(usage.case_id, expected_id);
+    assert_eq!(decode_bytes(V, &encoded, limits)?, expected);
+    Ok(encoded)
+}
+
+fn receipt_case(kind: &str, payload: &[u8]) -> TestResult<Case> {
+    let mut case = Case::new();
+    bytes_node(
+        &mut case,
+        kind,
+        payload,
+        json!({"representation":"json_blob"}),
+    )?;
+    Ok(case)
 }
 
 #[derive(Serialize)]
@@ -48,27 +99,22 @@ struct CanonicalRecord<'a> {
     case_id: &'a str,
     scope: &'a Value,
     metadata: Metadata,
-    sources: &'a [l2_workbench::evidence::Source],
+    sources: &'a [Source],
     blobs: Vec<BlobRecord<'a>>,
-    nodes: &'a [l2_workbench::evidence::Node],
+    nodes: &'a [Node],
     edges: &'a [Edge],
     limitations: &'a [String],
 }
 
-fn canonical(
-    case: &Case,
-    scope: &Value,
-    ordinal: u64,
-) -> Result<(String, Vec<u8>), Box<dyn Error>> {
+fn canonical(case: &Case, scope: &Value, ordinal: u64) -> TestResult<(String, Vec<u8>)> {
     let placeholder = format!("case-{}", "0".repeat(64));
     let blobs = case
         .blobs()
         .iter()
         .map(|blob| {
-            let inline = case.nodes().iter().any(|node| {
-                node.blob.as_deref() == Some(blob.id.as_str())
-                    && node.details.get("representation").and_then(Value::as_str)
-                        == Some("json_blob")
+            let inline = case.nodes().iter().any(|n| {
+                n.blob.as_deref() == Some(blob.id.as_str())
+                    && n.details.get("representation").and_then(Value::as_str) == Some("json_blob")
             });
             Ok(BlobRecord {
                 id: &blob.id,
@@ -106,154 +152,95 @@ fn canonical(
     Ok((id, encoded))
 }
 
-fn fixture() -> Result<Case, Box<dyn Error>> {
+fn fixture() -> TestResult<Case> {
     let mut case = Case::new();
     let a = case.add_source("one.pcap", "capture", 100, &"a".repeat(64), None)?;
     let b = case.add_source("two.pcap", "capture", 100, &"b".repeat(64), None)?;
     let first = case.add_bytes_node(
         "candidate",
         b"same bytes",
-        vec![
-            SourceRange {
-                source: a,
-                packet: Some(7),
-                offset: 2,
-                length: 3,
-            },
-            SourceRange {
-                source: b,
-                packet: None,
-                offset: 8,
-                length: 5,
-            },
-        ],
+        vec![range(&a, Some(7), 2, 3), range(&b, None, 8, 5)],
         json!({"description":"shared descriptive value"}),
     )?;
-    let second = case.add_bytes_node(
+    let second = bytes_node(
+        &mut case,
         "receipt",
         br#"{"items":[3,2,1],"optional":null}"#,
-        Vec::new(),
         json!({"representation":"json_blob","output_node":first}),
     )?;
-    for status in [EvidenceStatus::Hypothesis, EvidenceStatus::Observed] {
-        case.add_edge(Edge {
-            from: first,
-            to: second,
-            relation: "derived_from".into(),
-            status,
-            reason: "the repeated explanation describes this exact relationship".into(),
-        })?;
+    let reason = "the repeated explanation describes this exact relationship";
+    for status in [Hypothesis, Observed] {
+        case.add_edge(edge(first, second, "derived_from", status, reason))?;
     }
     case.add_limitation("one recorded limitation")?;
     Ok(case)
 }
 
-fn replace_record_value(
-    encoded: &[u8],
-    kind: &str,
-    pointer: &str,
-    value: Value,
-) -> Result<Vec<u8>, Box<dyn Error>> {
-    let mut records = std::str::from_utf8(encoded)?
-        .lines()
-        .map(serde_json::from_str::<Value>)
-        .collect::<Result<Vec<_>, _>>()?;
-    let record = records
+fn replace(encoded: &[u8], kind: &str, pointer: &str, value: Value) -> TestResult<Vec<u8>> {
+    let mut records = parse_records(encoded)?;
+    let rec = records
         .iter_mut()
-        .find(|record| record.get("record").and_then(Value::as_str) == Some(kind))
+        .find(|r| r.get("record").and_then(Value::as_str) == Some(kind))
         .ok_or("record is missing")?;
-    *record
-        .pointer_mut(pointer)
-        .ok_or("record field is missing")? = value;
+    *rec.pointer_mut(pointer).ok_or("record field is missing")? = value;
     let mut output = Vec::new();
-    for record in records {
-        serde_json::to_writer(&mut output, &record)?;
+    for rec in records {
+        serde_json::to_writer(&mut output, &rec)?;
         output.push(b'\n');
     }
     Ok(output)
 }
 
-#[test]
-fn normalized_roundtrip_preserves_canonical_bytes_and_case_identity() -> TestResult {
-    let case = fixture()?;
-    let scope = json!({"kind":"flow","flow_id":7});
-    let (expected_id, expected) = canonical(&case, &scope, 2)?;
-    let mut normalized = Vec::new();
-    let usage = write_published_case(&case, &scope, 2, &mut normalized)?;
-    let mut decoded = Vec::new();
-    decode_published_evidence(
-        l2_workbench::evidence::PUBLISHED_EVIDENCE_ENCODING_VERSION,
-        Cursor::new(&normalized),
-        &mut decoded,
-        PublishedEvidenceLimits::new(64 * 1024 * 1024, 16 * 1024 * 1024),
-    )?;
-    assert_eq!(usage.case_id, expected_id);
-    assert_eq!(
-        decoded, expected,
-        "the canonical v2 graph and ordered edges must be unchanged"
+fn assert_memory_io_error(error: &io::Error) {
+    assert!(
+        error
+            .get_ref()
+            .is_some_and(|cause| cause.downcast_ref::<MemoryError>().is_some())
     );
+}
+
+fn assert_publication_pressure(
+    case: &Case,
+    scope: &Value,
+    tight_bytes: u64,
+    require_empty: bool,
+) -> TestResult {
+    let budget = MemoryBudget::new(tight_bytes);
+    let mut interrupted = Vec::new();
+    let err = write_case_with_budget(case, scope, 1, &mut interrupted, Some(&budget))
+        .err()
+        .ok_or("publication pressure unexpectedly completed a Case")?;
+    assert_memory_io_error(&err);
+    if require_empty {
+        assert_eq!(interrupted, b"");
+    } else {
+        assert!(!interrupted.ends_with(b"{\"record\":\"end\"}\n"));
+    }
+    assert!(budget.snapshot()?.rejected > 0);
+    assert_eq!(budget.snapshot()?.used(MemoryClass::Publication), 0);
+    let (_, unrestricted) = encode_case(case, scope, 1)?;
+    let (mut admitted, sufficient) = (Vec::new(), MemoryBudget::new(1_000_000));
+    write_case_with_budget(case, scope, 1, &mut admitted, Some(&sufficient))?;
+    assert_eq!(admitted, unrestricted);
     Ok(())
 }
 
 #[test]
-fn version_three_fixture_remains_readable_after_compact_node_encoding() -> TestResult {
-    let mut case = Case::new();
-    case.add_node(
-        "candidate",
-        None,
-        Vec::new(),
-        json!({"description":"shared","index":5}),
-    )?;
-    case.add_limitation("kept")?;
-    let (_, expected) = canonical(&case, &json!({"kind":"test"}), 1)?;
-    let mut decoded = Vec::new();
-    decode_published_evidence(
-        3,
-        Cursor::new(include_bytes!("fixtures/published-v3.jsonl")),
-        &mut decoded,
-        PublishedEvidenceLimits::new(100_000, 10_000),
-    )?;
-    assert_eq!(decoded, expected);
-    Ok(())
-}
-
-#[test]
-fn writer_emits_compact_details_and_preserves_the_canonical_graph() -> TestResult {
-    let case = fixture()?;
-    let scope = json!({"kind":"flow","flow_id":9});
-    let (_, expected) = canonical(&case, &scope, 1)?;
-    let mut encoded = Vec::new();
-    write_published_case(&case, &scope, 1, &mut encoded)?;
-    let records = std::str::from_utf8(&encoded)?
-        .lines()
-        .map(serde_json::from_str::<Value>)
-        .collect::<Result<Vec<_>, _>>()?;
-    let header = records.first().ok_or("header is missing")?;
+fn normalized_roundtrip_and_compact_details_preserve_canonical_bytes() -> TestResult {
+    assert_roundtrip(&fixture()?, &json!({"kind":"flow","flow_id":7}), 2)?;
+    let encoded = assert_roundtrip(&fixture()?, &json!({"kind":"flow","flow_id":9}), 1)?;
+    let records = parse_records(&encoded)?;
     assert_eq!(
-        header.pointer("/value/version"),
-        Some(&json!(
-            l2_workbench::evidence::PUBLISHED_EVIDENCE_ENCODING_VERSION
-        ))
+        records.first().and_then(|r| r.pointer("/value/version")),
+        Some(&json!(V))
     );
-    let node = records
+    let rec = records
         .iter()
-        .find(|record| record.get("record") == Some(&json!("node")))
+        .find(|r| r.get("record") == Some(&json!("node")))
         .ok_or("node is missing")?;
-    assert!(node.pointer("/value/4").and_then(Value::as_array).is_some());
-    let mut decoded = Vec::new();
-    decode_published_evidence(
-        l2_workbench::evidence::PUBLISHED_EVIDENCE_ENCODING_VERSION,
-        Cursor::new(encoded),
-        &mut decoded,
-        PublishedEvidenceLimits::new(1_000_000, 100_000),
-    )?;
-    assert_eq!(decoded, expected);
-    Ok(())
-}
+    assert!(rec.pointer("/value/4").and_then(Value::as_array).is_some());
 
-#[test]
-fn compact_details_roundtrip_empty_and_non_object_json_values() -> TestResult {
-    let mut case = Case::new();
+    let mut non_obj = Case::new();
     for details in [
         json!({}),
         json!(null),
@@ -261,345 +248,183 @@ fn compact_details_roundtrip_empty_and_non_object_json_values() -> TestResult {
         json!("shared"),
         json!(false),
     ] {
-        case.add_node("candidate", None, Vec::new(), details)?;
+        node(&mut non_obj, "candidate", details)?;
     }
-    let scope = json!({});
-    let (_, expected) = canonical(&case, &scope, 1)?;
-    let mut encoded = Vec::new();
-    write_published_case(&case, &scope, 1, &mut encoded)?;
-    let mut decoded = Vec::new();
-    decode_published_evidence(
-        l2_workbench::evidence::PUBLISHED_EVIDENCE_ENCODING_VERSION,
-        Cursor::new(encoded),
-        &mut decoded,
-        PublishedEvidenceLimits::new(1_000_000, 100_000),
+    assert_roundtrip(&non_obj, &json!({}), 1)?;
+    Ok(())
+}
+
+#[test]
+fn legacy_version_two_and_three_fixtures_remain_readable() -> TestResult {
+    let (_, legacy) = canonical(&fixture()?, &json!({"kind":"flow","flow_id":7}), 1)?;
+    assert_eq!(decode_v(2, &legacy)?, legacy);
+
+    let mut v3 = Case::new();
+    node(
+        &mut v3,
+        "candidate",
+        json!({"description":"shared","index":5}),
+    )?;
+    v3.add_limitation("kept")?;
+    let (_, expected) = canonical(&v3, &json!({"kind":"test"}), 1)?;
+    let decoded = decode_bytes(
+        3,
+        include_bytes!("fixtures/published-v3.jsonl"),
+        PublishedEvidenceLimits::new(100_000, 10_000),
     )?;
     assert_eq!(decoded, expected);
     Ok(())
 }
 
 #[test]
-fn repeated_receipt_object_shapes_are_shared_and_roundtrip_exactly() -> TestResult {
-    let rows = (0..300)
-        .map(|index| {
+fn repeated_and_capped_receipt_shapes_roundtrip_exactly() -> TestResult {
+    let rows: Vec<_> = (0..300)
+        .map(|i| {
             json!({
-                "source_index": index,
-                "input_range": {"start": index, "end": index + 1},
+                "source_index": i,
+                "input_range": {"start": i, "end": i + 1},
                 "candidate_description": "one repeated field layout",
             })
         })
-        .collect::<Vec<_>>();
+        .collect();
     let payload = serde_json::to_vec(&json!({"assembly":{"groups":rows},"inputs":[{}, {}, null]}))?;
-    let mut case = Case::new();
-    case.add_bytes_node(
-        "record_parse_receipt",
-        &payload,
-        Vec::new(),
-        json!({"representation":"json_blob"}),
+    let encoded = assert_roundtrip(
+        &receipt_case("record_parse_receipt", &payload)?,
+        &json!({}),
+        1,
     )?;
-    let scope = json!({});
-    let (_, expected) = canonical(&case, &scope, 1)?;
-    let mut encoded = Vec::new();
-    write_published_case(&case, &scope, 1, &mut encoded)?;
     assert!(std::str::from_utf8(&encoded)?.contains("\"schema_payload\""));
-    let mut decoded = Vec::new();
-    decode_published_evidence(
-        l2_workbench::evidence::PUBLISHED_EVIDENCE_ENCODING_VERSION,
-        Cursor::new(encoded),
-        &mut decoded,
-        PublishedEvidenceLimits::new(1_000_000, 500_000),
+
+    let wide: Vec<_> = (0..1_100)
+        .map(|i| json!({(format!("field_{i}")): i}))
+        .collect();
+    let payload = serde_json::to_vec(&json!({"rows": wide}))?;
+    let encoded = assert_roundtrip(
+        &receipt_case("record_parse_receipt", &payload)?,
+        &json!({}),
+        1,
     )?;
-    assert_eq!(decoded, expected);
+    assert!(std::str::from_utf8(&encoded)?.contains("[2,"));
     Ok(())
 }
 
 #[test]
-fn schema_receipts_keep_duplicate_keys_empty_objects_and_scalar_roots() -> TestResult {
-    for payload in [
-        r#"{"z":1,"a":[{},{},{"z":1,"a":2,"z":3}],"z":4}"#,
-        r#"{"a":1,"\u0061":2,"quote\"}x":[{"inner":"escaped\\value"}],"sp ace":{"\n":"brace } string"}}"#,
-        "null",
-        r#""escaped\ntext""#,
-        "[[],{},[null,false,2.5]]",
-    ] {
-        let mut case = Case::new();
-        case.add_bytes_node(
+fn schema_receipts_keep_duplicate_keys_scalars_and_depth_boundaries() -> TestResult {
+    let samples = [
+        (
             "record_parse_receipt",
-            payload.as_bytes(),
-            Vec::new(),
-            json!({"representation":"json_blob"}),
-        )?;
-        let (_, expected) = canonical(&case, &json!({}), 1)?;
-        let mut encoded = Vec::new();
-        write_published_case(&case, &json!({}), 1, &mut encoded)?;
-        let mut decoded = Vec::new();
-        decode_published_evidence(
-            l2_workbench::evidence::PUBLISHED_EVIDENCE_ENCODING_VERSION,
-            Cursor::new(encoded),
-            &mut decoded,
-            PublishedEvidenceLimits::new(1_000_000, 100_000),
-        )?;
-        assert_eq!(decoded, expected, "receipt {payload}");
+            r#"{"z":1,"a":[{},{},{"z":1,"a":2,"z":3}],"z":4}"#,
+        ),
+        (
+            "record_parse_receipt",
+            r#"{"a":1,"\u0061":2,"quote\"}x":[{"inner":"escaped\\value"}],"sp ace":{"\n":"brace } string"}}"#,
+        ),
+        ("record_parse_receipt", "null"),
+        ("record_parse_receipt", r#""escaped\ntext""#),
+        ("record_parse_receipt", "[[],{},[null,false,2.5]]"),
+        (
+            "receipt",
+            r#" { "z": 1, "a": [null, "\u0061", 1.0], "z": 2 } "#,
+        ),
+        ("receipt", "null"),
+        ("receipt", "true"),
+        ("receipt", "-0.0"),
+        ("receipt", r#""\u0061\n""#),
+        (
+            "receipt",
+            r#"{"z":{"z":1,"a":2},"a":{"x":null,"x":false},"c":[{"q":1},[1e+02,-0.0,0.00],"\u0061",false,null]}"#,
+        ),
+    ];
+    for (kind, payload) in samples {
+        assert_roundtrip(&receipt_case(kind, payload.as_bytes())?, &json!({}), 1)?;
     }
-    Ok(())
-}
-
-#[test]
-fn deeply_nested_receipt_uses_inline_payload_and_roundtrips() -> TestResult {
-    let payload = format!("{}0{}", "[".repeat(80), "]".repeat(80));
-    let mut case = Case::new();
-    case.add_bytes_node(
-        "record_parse_receipt",
-        payload.as_bytes(),
-        Vec::new(),
-        json!({"representation":"json_blob"}),
-    )?;
-    let (_, expected) = canonical(&case, &json!({}), 1)?;
-    let mut encoded = Vec::new();
-    write_published_case(&case, &json!({}), 1, &mut encoded)?;
-    assert!(!std::str::from_utf8(&encoded)?.contains("\"schema_payload\""));
-    let mut decoded = Vec::new();
-    decode_published_evidence(
-        l2_workbench::evidence::PUBLISHED_EVIDENCE_ENCODING_VERSION,
-        Cursor::new(encoded),
-        &mut decoded,
-        PublishedEvidenceLimits::new(1_000_000, 100_000),
-    )?;
-    assert_eq!(decoded, expected);
-    Ok(())
-}
-
-#[test]
-fn schema_depth_boundary_and_quoted_brackets_are_handled_correctly() -> TestResult {
-    for (depth, uses_schema) in [(56_usize, true), (57, false)] {
-        let payload = format!(
-            "{}\"[{{\\\"quoted\\\"}}]\"{}",
-            "[".repeat(depth),
-            "]".repeat(depth)
-        );
-        let mut case = Case::new();
-        case.add_bytes_node(
-            "record_parse_receipt",
-            payload.as_bytes(),
-            Vec::new(),
-            json!({"representation":"json_blob"}),
+    for (depth, inner, uses_schema) in [
+        (80_usize, "0", false),
+        (56, r#""[{\"quoted\"}]""#, true),
+        (57, r#""[{\"quoted\"}]""#, false),
+    ] {
+        let payload = format!("{}{inner}{}", "[".repeat(depth), "]".repeat(depth));
+        let encoded = assert_roundtrip(
+            &receipt_case("record_parse_receipt", payload.as_bytes())?,
+            &json!({}),
+            1,
         )?;
-        let (_, expected) = canonical(&case, &json!({}), 1)?;
-        let mut encoded = Vec::new();
-        write_published_case(&case, &json!({}), 1, &mut encoded)?;
         assert_eq!(
             std::str::from_utf8(&encoded)?.contains("\"schema_payload\""),
             uses_schema
         );
-        let mut decoded = Vec::new();
-        decode_published_evidence(
-            l2_workbench::evidence::PUBLISHED_EVIDENCE_ENCODING_VERSION,
-            Cursor::new(encoded),
-            &mut decoded,
-            PublishedEvidenceLimits::new(1_000_000, 100_000),
-        )?;
-        assert_eq!(decoded, expected);
     }
     Ok(())
 }
 
 #[test]
-fn receipt_shapes_beyond_the_dictionary_cap_remain_inline_and_roundtrip() -> TestResult {
-    let rows = (0..1_100)
-        .map(|index| json!({(format!("field_{index}")):index}))
-        .collect::<Vec<_>>();
-    let payload = serde_json::to_vec(&json!({"rows":rows}))?;
-    let mut case = Case::new();
-    case.add_bytes_node(
-        "record_parse_receipt",
-        &payload,
-        Vec::new(),
-        json!({"representation":"json_blob"}),
-    )?;
-    let (_, expected) = canonical(&case, &json!({}), 1)?;
-    let mut encoded = Vec::new();
-    write_published_case(&case, &json!({}), 1, &mut encoded)?;
-    assert!(
-        std::str::from_utf8(&encoded)?.contains("[2,"),
-        "extra shapes should use inline keys"
-    );
-    let mut decoded = Vec::new();
-    decode_published_evidence(
-        l2_workbench::evidence::PUBLISHED_EVIDENCE_ENCODING_VERSION,
-        Cursor::new(encoded),
-        &mut decoded,
-        PublishedEvidenceLimits::new(1_000_000, 500_000),
-    )?;
-    assert_eq!(decoded, expected);
-    Ok(())
-}
-
-#[test]
-fn decoder_rejects_missing_receipt_schema_and_field_values() -> TestResult {
-    let mut case = Case::new();
-    case.add_bytes_node(
-        "record_parse_receipt",
-        br#"{"rows":[{"x":1}]}"#,
-        Vec::new(),
-        json!({"representation":"json_blob"}),
-    )?;
-    let mut encoded = Vec::new();
-    write_published_case(&case, &json!({}), 1, &mut encoded)?;
-    for (description, root) in [
-        ("missing schema reference", json!([1, 999_999, []])),
-        ("missing field values", json!([1, 0, []])),
-    ] {
-        let invalid = replace_record_value(&encoded, "blob", "/value/schema_payload/root", root)?;
-        assert!(
-            decode_published_evidence(
-                l2_workbench::evidence::PUBLISHED_EVIDENCE_ENCODING_VERSION,
-                Cursor::new(invalid),
-                Vec::new(),
-                PublishedEvidenceLimits::new(1_000_000, 100_000)
-            )
-            .is_err(),
-            "{description}"
-        );
-    }
-    Ok(())
-}
-
-#[test]
-fn normalized_records_share_repeated_relations_and_reasons() -> TestResult {
+fn normalized_records_share_repeated_relations_reasons_and_descriptions() -> TestResult {
     let mut case = fixture()?;
     let repeated = "the repeated explanation describes this exact relationship";
     for _ in 0..100 {
-        case.add_edge(Edge {
-            from: 1,
-            to: 2,
-            relation: "derived_from".into(),
-            status: EvidenceStatus::Observed,
-            reason: repeated.into(),
-        })?;
+        case.add_edge(edge(1, 2, "derived_from", Observed, repeated))?;
     }
-    let mut normalized = Vec::new();
-    write_published_case(&case, &json!({}), 1, &mut normalized)?;
+    let (_, normalized) = encode_case(&case, &json!({}), 1)?;
     assert_eq!(
         normalized
             .windows(repeated.len())
-            .filter(|item| *item == repeated.as_bytes())
+            .filter(|w| *w == repeated.as_bytes())
             .count(),
         1
     );
-    Ok(())
-}
 
-#[test]
-fn normalized_nodes_share_repeated_description_strings_without_losing_values() -> TestResult {
-    let mut case = Case::new();
-    let description = "the same source-backed candidate description";
-    for index in 0..100 {
-        case.add_node(
+    let mut nodes_case = Case::new();
+    let desc = "the same source-backed candidate description";
+    for i in 0..100 {
+        node(
+            &mut nodes_case,
             "candidate",
-            None,
-            Vec::new(),
-            json!({
-                "description": description,
-                "index": index,
-                "nested": ["retained", index],
-                "optional": null,
-            }),
+            json!({"description": desc, "index": i, "nested": ["retained", i], "optional": null}),
         )?;
     }
-    let scope = json!({"kind":"test"});
-    let (_, expected) = canonical(&case, &scope, 1)?;
-    let mut normalized = Vec::new();
-    write_published_case(&case, &scope, 1, &mut normalized)?;
+    let encoded = assert_roundtrip(&nodes_case, &json!({"kind":"test"}), 1)?;
     assert_eq!(
-        normalized
-            .windows(description.len())
-            .filter(|item| *item == description.as_bytes())
+        encoded
+            .windows(desc.len())
+            .filter(|w| *w == desc.as_bytes())
             .count(),
         1
     );
-    let mut decoded = Vec::new();
-    decode_published_evidence(
-        l2_workbench::evidence::PUBLISHED_EVIDENCE_ENCODING_VERSION,
-        Cursor::new(normalized),
-        &mut decoded,
-        PublishedEvidenceLimits::new(1_000_000, 100_000),
-    )?;
-    assert_eq!(decoded, expected);
     Ok(())
 }
 
 #[test]
-fn noncanonical_receipt_json_keeps_the_canonical_v2_identity_and_payload() -> TestResult {
-    let mut case = Case::new();
-    case.add_bytes_node(
-        "receipt",
-        br#" { "z": 1, "a": [null, "\u0061", 1.0], "z": 2 } "#,
-        Vec::new(),
-        json!({"representation":"json_blob"}),
+fn decoder_rejects_bad_schemas_ordinals_refs_truncation_and_limits() -> TestResult {
+    let (_, receipt_enc) = encode_case(
+        &receipt_case("record_parse_receipt", br#"{"rows":[{"x":1}]}"#)?,
+        &json!({}),
+        1,
     )?;
-    let scope = json!({});
-    let (case_id, expected) = canonical(&case, &scope, 1)?;
-    let mut normalized = Vec::new();
-    let usage = write_published_case(&case, &scope, 1, &mut normalized)?;
-    let mut decoded = Vec::new();
-    decode_published_evidence(
-        l2_workbench::evidence::PUBLISHED_EVIDENCE_ENCODING_VERSION,
-        Cursor::new(normalized),
-        &mut decoded,
-        PublishedEvidenceLimits::new(1_000_000, 100_000),
-    )?;
-    assert_eq!(usage.case_id, case_id);
-    assert_eq!(decoded, expected);
-    Ok(())
-}
-
-#[test]
-fn nested_receipt_scalars_and_duplicate_keys_match_legacy_canonical_json() -> TestResult {
-    for payload in [
-        "null",
-        "true",
-        "-0.0",
-        r#""\u0061\n""#,
-        r#"{"z":{"z":1,"a":2},"a":{"x":null,"x":false},"c":[{"q":1},[1e+02,-0.0,0.00],"\u0061",false,null]}"#,
-    ] {
-        let mut case = Case::new();
-        case.add_bytes_node(
-            "receipt",
-            payload.as_bytes(),
-            Vec::new(),
-            json!({"representation":"json_blob"}),
-        )?;
-        let scope = json!({});
-        let (_, expected) = canonical(&case, &scope, 1)?;
-        let mut normalized = Vec::new();
-        write_published_case(&case, &scope, 1, &mut normalized)?;
-        let mut decoded = Vec::new();
-        decode_published_evidence(
-            l2_workbench::evidence::PUBLISHED_EVIDENCE_ENCODING_VERSION,
-            Cursor::new(normalized),
-            &mut decoded,
-            PublishedEvidenceLimits::new(1_000_000, 100_000),
-        )?;
-        assert_eq!(decoded, expected, "payload {payload}");
+    for root in [json!([1, 999_999, []]), json!([1, 0, []])] {
+        let bad = replace(&receipt_enc, "blob", "/value/schema_payload/root", root)?;
+        assert!(decode_ok(&bad).is_err());
     }
-    Ok(())
-}
 
-#[test]
-fn decoder_rejects_reordered_case_ordinals() -> TestResult {
     let case = fixture()?;
-    let mut encoded = Vec::new();
-    write_published_case(&case, &json!({}), 2, &mut encoded)?;
-    write_published_case(&case, &json!({}), 1, &mut encoded)?;
-    assert!(
-        decode_published_evidence(
-            l2_workbench::evidence::PUBLISHED_EVIDENCE_ENCODING_VERSION,
-            Cursor::new(encoded),
-            Vec::new(),
-            PublishedEvidenceLimits::new(1_000_000, 100_000)
-        )
-        .is_err()
-    );
+    let mut reordered = Vec::new();
+    write_published_case(&case, &json!({}), 2, &mut reordered)?;
+    write_published_case(&case, &json!({}), 1, &mut reordered)?;
+    assert!(decode_ok(&reordered).is_err());
+
+    let (_, encoded) = encode_case(&case, &json!({}), 1)?;
+    for (kind, ptr) in [("edge", "/value/2"), ("node", "/value/3/0/0")] {
+        assert!(decode_ok(&replace(&encoded, kind, ptr, json!(999_999))?).is_err());
+    }
+    let truncated = encoded
+        .get(..encoded.len().saturating_sub(1))
+        .ok_or("missing byte")?;
+    assert!(decode_ok(truncated).is_err());
+    assert!(decode_bytes(V, &encoded, PublishedEvidenceLimits::new(32, 32)).is_err());
+
+    let mut input = Cursor::new(encoded);
+    let tight = PublishedEvidenceLimits::new(32, 16 * 1024 * 1024);
+    assert!(decode_published_evidence(V, &mut input, Vec::new(), tight).is_err());
+    assert!(input.position() <= 33);
     Ok(())
 }
 
@@ -611,282 +436,63 @@ fn decoder_rejects_a_forged_case_with_an_invalid_source_id() -> TestResult {
         .first()
         .ok_or("fixture source is missing")?
         .id;
-    let (_, canonical) = canonical(&case, &json!({}), 1)?;
-    let mut canonical = String::from_utf8(canonical)?
+    let (_, canonical_bytes) = canonical(&case, &json!({}), 1)?;
+    let mut forged_canonical = String::from_utf8(canonical_bytes)?
         .replace(source_id, "bad-source-id")
         .into_bytes();
-    let mut encoded = Vec::new();
-    write_published_case(&case, &json!({}), 1, &mut encoded)?;
-    let mut records = std::str::from_utf8(&encoded)?
-        .lines()
-        .map(serde_json::from_str::<Value>)
-        .collect::<Result<Vec<_>, _>>()?;
-    let source = records
-        .iter_mut()
-        .find(|record| record.get("record") == Some(&json!("source")))
-        .ok_or("source is missing")?;
-    *source
-        .pointer_mut("/value/id")
-        .ok_or("source ID is missing")? = json!("bad-source-id");
-    let limits = PublishedEvidenceLimits::new(1_000_000, 100_000);
-    let id_bytes = canonical.get_mut(12..81).ok_or("canonical ID is missing")?;
-    id_bytes.copy_from_slice(format!("case-{}", "0".repeat(64)).as_bytes());
+    forged_canonical
+        .get_mut(12..81)
+        .ok_or("canonical ID is missing")?
+        .copy_from_slice(format!("case-{}", "0".repeat(64)).as_bytes());
     let mut digest = Sha256::new();
     digest.update(b"l2solver-export-case-v2\0");
     digest.update(1_u64.to_be_bytes());
-    digest.update(canonical);
+    digest.update(forged_canonical);
     let id = format!("case-{:x}", digest.finalize());
-    let header = records.first_mut().ok_or("header is missing")?;
-    *header
-        .pointer_mut("/value/case_id")
-        .ok_or("header ID is missing")? = json!(id);
-    let mut forged = Vec::new();
-    for record in records {
-        serde_json::to_writer(&mut forged, &record)?;
-        forged.push(b'\n');
-    }
-    assert!(
-        decode_published_evidence(
-            l2_workbench::evidence::PUBLISHED_EVIDENCE_ENCODING_VERSION,
-            Cursor::new(forged),
-            Vec::new(),
-            limits
-        )
-        .is_err()
-    );
+
+    let (_, encoded) = encode_case(&case, &json!({}), 1)?;
+    let forged = replace(&encoded, "source", "/value/id", json!("bad-source-id"))?;
+    let forged = replace(&forged, "header", "/value/case_id", json!(id))?;
+    assert!(decode_ok(&forged).is_err());
     Ok(())
 }
 
 #[test]
-fn decoder_rejects_dangling_references_truncation_and_limits() -> TestResult {
-    let mut encoded = Vec::new();
-    write_published_case(&fixture()?, &json!({}), 1, &mut encoded)?;
-    let invalid = replace_record_value(&encoded, "edge", "/value/2", json!(999_999))?;
-    let limits = PublishedEvidenceLimits::new(64 * 1024 * 1024, 16 * 1024 * 1024);
-    assert!(
-        decode_published_evidence(
-            l2_workbench::evidence::PUBLISHED_EVIDENCE_ENCODING_VERSION,
-            Cursor::new(invalid),
-            Vec::new(),
-            limits
-        )
-        .is_err()
-    );
-    assert!(
-        decode_published_evidence(
-            l2_workbench::evidence::PUBLISHED_EVIDENCE_ENCODING_VERSION,
-            Cursor::new(
-                encoded
-                    .get(..encoded.len().saturating_sub(1))
-                    .ok_or("missing final byte")?
-            ),
-            Vec::new(),
-            limits
-        )
-        .is_err()
-    );
-    assert!(
-        decode_published_evidence(
-            l2_workbench::evidence::PUBLISHED_EVIDENCE_ENCODING_VERSION,
-            Cursor::new(&encoded),
-            Vec::new(),
-            PublishedEvidenceLimits::new(32, 32)
-        )
-        .is_err()
-    );
-    Ok(())
-}
-
-#[test]
-fn decoder_rejects_a_source_range_with_a_missing_source_reference() -> TestResult {
-    let mut encoded = Vec::new();
-    write_published_case(&fixture()?, &json!({}), 1, &mut encoded)?;
-    let invalid = replace_record_value(&encoded, "node", "/value/3/0/0", json!(999_999))?;
-    assert!(
-        decode_published_evidence(
-            l2_workbench::evidence::PUBLISHED_EVIDENCE_ENCODING_VERSION,
-            Cursor::new(invalid),
-            Vec::new(),
-            PublishedEvidenceLimits::new(1_000_000, 100_000)
-        )
-        .is_err()
-    );
-    Ok(())
-}
-
-#[test]
-fn decoder_stops_reading_when_the_stream_limit_is_reached() -> TestResult {
-    let mut encoded = Vec::new();
-    write_published_case(&fixture()?, &json!({}), 1, &mut encoded)?;
-    let mut input = Cursor::new(encoded);
-    assert!(
-        decode_published_evidence(
-            l2_workbench::evidence::PUBLISHED_EVIDENCE_ENCODING_VERSION,
-            &mut input,
-            Vec::new(),
-            PublishedEvidenceLimits::new(32, 16 * 1024 * 1024),
-        )
-        .is_err()
-    );
-    assert!(
-        input.position() <= 33,
-        "the reader must reject the stream before buffering a larger record"
-    );
-    Ok(())
-}
-
-#[test]
-fn legacy_version_two_records_remain_stream_readable() -> TestResult {
-    let scope = json!({"kind":"flow","flow_id":7});
-    let (_, legacy) = canonical(&fixture()?, &scope, 1)?;
-    let mut decoded = Vec::new();
-    decode_published_evidence(
-        2,
-        Cursor::new(&legacy),
-        &mut decoded,
-        PublishedEvidenceLimits::new(64 * 1024 * 1024, 16 * 1024 * 1024),
-    )?;
-    assert_eq!(decoded, legacy);
-    Ok(())
-}
-
-#[test]
-fn publication_scratch_uses_shared_lease_and_reports_pressure() -> TestResult {
-    use l2_workbench::job::{MemoryBudget, MemoryClass, MemoryError};
+fn publication_scratch_dictionary_and_schema_pressure_obey_memory_budget() -> TestResult {
     let case = fixture()?;
     let tight = MemoryBudget::new(1);
-    let error = l2_workbench::evidence::write_published_case(
-        &case,
-        &json!({}),
-        1,
-        Vec::new(),
-        Some(&tight),
-    )
-    .err()
-    .ok_or("a too-small shared budget unexpectedly admitted publication")?;
-    assert!(
-        error
-            .get_ref()
-            .is_some_and(|cause| cause.downcast_ref::<MemoryError>().is_some())
-    );
+    let err = write_case_with_budget(&case, &json!({}), 1, Vec::new(), Some(&tight))
+        .err()
+        .ok_or("a too-small shared budget unexpectedly admitted publication")?;
+    assert_memory_io_error(&err);
     assert_eq!(tight.snapshot()?.used(MemoryClass::Publication), 0);
 
     let budget = MemoryBudget::new(8 * 1024 * 1024);
-    let mut encoded = Vec::new();
-    l2_workbench::evidence::write_published_case(
-        &case,
-        &json!({}),
-        1,
-        &mut encoded,
-        Some(&budget),
-    )?;
+    write_case_with_budget(&case, &json!({}), 1, &mut Vec::new(), Some(&budget))?;
     let usage = budget.snapshot()?;
-    assert!(
-        usage.peak_bytes > 0,
-        "publication scratch must be charged while it is live"
-    );
-    assert_eq!(
-        usage.used(MemoryClass::Publication),
-        0,
-        "all scratch leases must be released"
-    );
-    Ok(())
-}
+    assert!(usage.peak_bytes > 0 && usage.used(MemoryClass::Publication) == 0);
 
-#[test]
-fn dictionary_pressure_reports_typed_failure_and_admission_keeps_wire_bytes_stable() -> TestResult {
-    use l2_workbench::job::{MemoryBudget, MemoryClass, MemoryError};
-    let mut case = Case::new();
-    let node = case.add_node("candidate", None, Vec::new(), json!({}))?;
-    for index in 0..80 {
-        case.add_edge(Edge {
-            from: node,
-            to: node,
-            relation: "supports".into(),
-            status: EvidenceStatus::Observed,
-            reason: format!("distinct finding {index}"),
-        })?;
+    let mut dict_case = Case::new();
+    let id = node(&mut dict_case, "candidate", json!({}))?;
+    for i in 0..80 {
+        dict_case.add_edge(edge(
+            id,
+            id,
+            "supports",
+            Observed,
+            &format!("distinct finding {i}"),
+        ))?;
     }
-    let scope = json!({"kind":"test"});
-    let budget = MemoryBudget::new(2_048);
-    let mut interrupted = Vec::new();
-    let error = l2_workbench::evidence::write_published_case(
-        &case,
-        &scope,
-        1,
-        &mut interrupted,
-        Some(&budget),
-    )
-    .err()
-    .ok_or("dictionary pressure unexpectedly completed a Case")?;
-    assert!(
-        error
-            .get_ref()
-            .is_some_and(|cause| cause.downcast_ref::<MemoryError>().is_some())
-    );
-    assert_eq!(interrupted.len(), 0);
-    assert!(budget.snapshot()?.rejected > 0);
-    assert_eq!(budget.snapshot()?.used(MemoryClass::Publication), 0);
-    let mut unrestricted = Vec::new();
-    write_published_case(&case, &scope, 1, &mut unrestricted)?;
-    let mut admitted = Vec::new();
-    let sufficient = MemoryBudget::new(1_000_000);
-    l2_workbench::evidence::write_published_case(
-        &case,
-        &scope,
-        1,
-        &mut admitted,
-        Some(&sufficient),
-    )?;
-    assert_eq!(admitted, unrestricted);
-    Ok(())
-}
+    assert_publication_pressure(&dict_case, &json!({"kind":"test"}), 2_048, true)?;
 
-#[test]
-fn schema_pressure_reports_typed_failure_and_admission_keeps_wire_bytes_stable() -> TestResult {
-    use l2_workbench::job::{MemoryBudget, MemoryClass, MemoryError};
-    let rows = (0..80)
-        .map(|index| json!({(format!("field_{index}")):index}))
-        .collect::<Vec<_>>();
-    let payload = serde_json::to_vec(&json!({"rows":rows}))?;
-    let mut case = Case::new();
-    case.add_bytes_node(
-        "record_parse_receipt",
-        &payload,
-        Vec::new(),
-        json!({"representation":"json_blob"}),
-    )?;
-    let scope = json!({});
-    let budget = MemoryBudget::new(12_000);
-    let mut interrupted = Vec::new();
-    let error = l2_workbench::evidence::write_published_case(
-        &case,
-        &scope,
-        1,
-        &mut interrupted,
-        Some(&budget),
+    let rows: Vec<_> = (0..80)
+        .map(|i| json!({(format!("field_{i}")): i}))
+        .collect();
+    let payload = serde_json::to_vec(&json!({"rows": rows}))?;
+    assert_publication_pressure(
+        &receipt_case("record_parse_receipt", &payload)?,
+        &json!({}),
+        12_000,
+        false,
     )
-    .err()
-    .ok_or("schema pressure unexpectedly completed a Case")?;
-    assert!(
-        error
-            .get_ref()
-            .is_some_and(|cause| cause.downcast_ref::<MemoryError>().is_some())
-    );
-    assert!(!interrupted.ends_with(b"{\"record\":\"end\"}\n"));
-    assert!(budget.snapshot()?.rejected > 0);
-    assert_eq!(budget.snapshot()?.used(MemoryClass::Publication), 0);
-    let mut unrestricted = Vec::new();
-    write_published_case(&case, &scope, 1, &mut unrestricted)?;
-    let mut admitted = Vec::new();
-    let sufficient = MemoryBudget::new(1_000_000);
-    l2_workbench::evidence::write_published_case(
-        &case,
-        &scope,
-        1,
-        &mut admitted,
-        Some(&sufficient),
-    )?;
-    assert_eq!(admitted, unrestricted);
-    Ok(())
 }

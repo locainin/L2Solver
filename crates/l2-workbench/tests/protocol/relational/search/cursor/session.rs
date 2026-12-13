@@ -1,9 +1,10 @@
 use super::{
     CHECKPOINT_LIMIT, Infallible, Job, RelationalCandidateEvaluation, RelationalParserScope,
-    RelationalReplayHistory, RelationalRestoreBudget, RelationalSearchStep,
-    RelationalTransformEvaluationOptions, SCOPE, TestResult, borrow_samples, decode_assessment,
-    evaluate, infer_relational_transform_candidates_with_evaluator_and_history, rehash,
-    search_plan, synthetic_sessions,
+    RelationalReplayHistory, RelationalSearchStep, RelationalTransformEvaluationOptions, SCOPE,
+    TestResult, across_plan, ample_memory, borrow_samples, decode_assessment,
+    encode_json_checkpoint, evaluate,
+    infer_relational_transform_candidates_with_evaluator_and_history, pause_step,
+    paused_checkpoint, rehash, restore_default, search_plan, synthetic_sessions, unlimited_restore,
 };
 use l2_workbench::{
     artifact::ArtifactValidationFormat,
@@ -15,6 +16,53 @@ use l2_workbench::{
         RelationalSessionId, RelationalTransformPlan, RelationalTransformRule,
     },
 };
+
+fn retained_candidates_plan() -> RelationalTransformPlan {
+    across_plan(160, Some(6))
+}
+
+fn assert_synthetic_partition(discovery: &[RelationalSessionId], heldout: &[RelationalSessionId]) {
+    assert_eq!(
+        discovery.iter().map(|s| s.session).collect::<Vec<_>>(),
+        [1, 2]
+    );
+    assert_eq!(
+        heldout.iter().map(|s| s.session).collect::<Vec<_>>(),
+        [3, 4]
+    );
+    assert!(
+        discovery
+            .iter()
+            .chain(heldout)
+            .all(|s| s.source == "synthetic-source" && s.scope == "synthetic-scope")
+    );
+}
+
+fn assert_memory_denied_restore(
+    samples: &[RelationalRecordSample<'_>],
+    plan: &RelationalTransformPlan,
+    options: RelationalTransformEvaluationOptions,
+    bytes: &[u8],
+    limit: u64,
+) -> TestResult<()> {
+    let memory = MemoryBudget::new(limit);
+    let mut session = RelationalSearchSession::new(samples, plan, None, options, None)?;
+    let mut decoded = 0;
+    let result = session.restore_checkpoint(
+        bytes,
+        CHECKPOINT_LIMIT,
+        &memory,
+        &mut unlimited_restore(),
+        |context, candidate, outputs, value, work| {
+            decoded += 1;
+            decode_assessment(context, candidate, outputs, value, work)
+        },
+    );
+    assert!(matches!(result, Err(RelationalCursorError::Memory(_))));
+    assert_eq!(decoded, 0);
+    assert_eq!(memory.snapshot()?.used(MemoryClass::Executor), 0);
+    Ok(())
+}
 
 fn baseline_report(
     samples: &[RelationalRecordSample<'_>],
@@ -39,14 +87,6 @@ fn baseline_report(
         },
     )?;
     Ok((report, calls))
-}
-
-fn retained_candidates_plan() -> RelationalTransformPlan {
-    let mut plan = search_plan();
-    plan.parser_scope = RelationalParserScope::AcrossSessions;
-    plan.limits.max_candidates = 160;
-    plan.limits.max_retained_candidates = 6;
-    plan
 }
 
 #[derive(Debug, Eq, PartialEq)]
@@ -109,13 +149,9 @@ fn paused_cursor_borrows_every_retained_assessment_in_candidate_order() -> TestR
             &Assessment::Other(5),
         ]
     );
-    let first_equivalent = retained
-        .get(2)
-        .ok_or("first equivalent assessment missing")?;
-    let second_equivalent = retained
-        .get(3)
-        .ok_or("second equivalent assessment missing")?;
-    assert!(!std::ptr::eq(*first_equivalent, *second_equivalent));
+    let first_eq = retained.get(2).ok_or("first equivalent missing")?;
+    let second_eq = retained.get(3).ok_or("second equivalent missing")?;
+    assert!(!std::ptr::eq(*first_eq, *second_eq));
     Ok(())
 }
 
@@ -127,40 +163,20 @@ fn cursor_partition_survives_rejected_step_and_restore() -> TestResult<()> {
     let options = RelationalTransformEvaluationOptions::default();
     let mut session = RelationalSearchSession::new(&samples, &plan, None, options, None)?;
     // A rejected slice leaves preparation available for a later attempt
-    assert!(
-        session
-            .step(None, 0, |_, candidate, _, _| {
-                Ok::<_, Infallible>(evaluate(candidate))
-            })
-            .is_err()
-    );
+    assert!(pause_step(&mut session, None, 0).is_err());
+
     let mut calls = 0;
     let mut expected = None;
     let RelationalSearchStep::Paused(cursor) =
         session.step(None, 1, |context, candidate, _, _| {
             calls += 1;
-            assert_eq!(
-                context
-                    .discovery_sessions
-                    .iter()
-                    .map(|id| id.session)
-                    .collect::<Vec<_>>(),
-                [1, 2]
-            );
-            assert_eq!(
-                context
-                    .heldout_sessions
-                    .iter()
-                    .map(|id| id.session)
-                    .collect::<Vec<_>>(),
-                [3, 4]
-            );
+            assert_synthetic_partition(context.discovery_sessions, context.heldout_sessions);
             let partition = (
                 context.discovery_sessions.to_vec(),
                 context.heldout_sessions.to_vec(),
             );
-            if let Some(expected) = &expected {
-                assert_eq!(&partition, expected);
+            if let Some(prev) = &expected {
+                assert_eq!(&partition, prev);
             } else {
                 expected = Some(partition);
             }
@@ -171,78 +187,40 @@ fn cursor_partition_survives_rejected_step_and_restore() -> TestResult<()> {
     };
     assert!(calls > 0, "fixture did not evaluate a candidate");
     let expected = expected.ok_or("fixture did not supply a partition")?;
-    let (discovery, heldout) = cursor.session_partition();
-    assert_eq!(discovery, expected.0.as_slice());
-    assert_eq!(heldout, expected.1.as_slice());
+    assert_eq!(
+        cursor.session_partition(),
+        (expected.0.as_slice(), expected.1.as_slice())
+    );
 
-    let memory = MemoryBudget::new(64 * 1024 * 1024);
+    let memory = ample_memory();
     let (bytes, _encoded_lease) =
-        session.encode_checkpoint(&cursor, CHECKPOINT_LIMIT, &memory, |value, writer| {
-            serde_json::to_writer(writer, value)
-        })?;
-    drop(cursor);
-    drop(session);
+        encode_json_checkpoint(&session, &cursor, CHECKPOINT_LIMIT, &memory)?;
+    drop((cursor, session));
 
-    assert_partition_after_restore(&samples, &plan, options, &bytes, &memory, &expected)?;
-    Ok(())
-}
-
-fn assert_partition_after_restore(
-    samples: &[RelationalRecordSample<'_>],
-    plan: &RelationalTransformPlan,
-    options: RelationalTransformEvaluationOptions,
-    bytes: &[u8],
-    memory: &MemoryBudget,
-    expected: &(Vec<RelationalSessionId>, Vec<RelationalSessionId>),
-) -> TestResult<()> {
-    let mut restored = RelationalSearchSession::new(samples, plan, None, options, None)?;
-    let mut invalid: serde_json::Value = serde_json::from_slice(bytes)?;
+    let mut restored = RelationalSearchSession::new(&samples, &plan, None, options, None)?;
+    let mut invalid: serde_json::Value = serde_json::from_slice(&bytes)?;
     *invalid
         .pointer_mut("/payload/search/work_bytes")
         .ok_or("missing saved work")? = serde_json::json!(plan.limits.max_work_bytes + 1);
-    assert!(
-        restored
-            .restore_checkpoint(
-                &rehash(invalid)?,
-                CHECKPOINT_LIMIT,
-                memory,
-                &mut RelationalRestoreBudget::new(usize::MAX, usize::MAX),
-                decode_assessment
-            )
-            .is_err()
+    assert!(restore_default(&mut restored, &rehash(invalid)?, &memory).is_err());
+    let (cursor, _restored_lease) = restore_default(&mut restored, &bytes, &memory)?;
+    assert_eq!(
+        cursor.session_partition(),
+        (expected.0.as_slice(), expected.1.as_slice())
     );
-    let (cursor, _restored_lease) = restored.restore_checkpoint(
-        bytes,
-        CHECKPOINT_LIMIT,
-        memory,
-        &mut RelationalRestoreBudget::new(usize::MAX, usize::MAX),
-        decode_assessment,
-    )?;
-    let (discovery, heldout) = cursor.session_partition();
-    assert_eq!(discovery, expected.0.as_slice());
-    assert_eq!(heldout, expected.1.as_slice());
     Ok(())
 }
 
 #[test]
 fn restored_assessments_receive_the_validated_session_partition_and_remaining_work()
 -> TestResult<()> {
-    let records = synthetic_sessions(false)?;
+    let (records, plan, options, bytes, _encoded_lease) = paused_checkpoint(
+        retained_candidates_plan(),
+        RelationalTransformEvaluationOptions::default(),
+        32,
+        false,
+    )?;
     let samples = borrow_samples(&records)?;
-    let plan = retained_candidates_plan();
-    let options = RelationalTransformEvaluationOptions::default();
-    let mut original = RelationalSearchSession::new(&samples, &plan, None, options, None)?;
-    let RelationalSearchStep::Paused(cursor) = original.step(None, 32, |_, candidate, _, _| {
-        Ok::<_, Infallible>(evaluate(candidate))
-    })?
-    else {
-        return Err("fixture did not pause".into());
-    };
-    let memory = MemoryBudget::new(64 * 1024 * 1024);
-    let (bytes, _encoded_lease) =
-        original.encode_checkpoint(&cursor, CHECKPOINT_LIMIT, &memory, |value, writer| {
-            serde_json::to_writer(writer, value)
-        })?;
     let document: serde_json::Value = serde_json::from_slice(&bytes)?;
     let saved_work = usize::try_from(
         document
@@ -250,9 +228,8 @@ fn restored_assessments_receive_the_validated_session_partition_and_remaining_wo
             .and_then(serde_json::Value::as_u64)
             .ok_or("missing saved search work")?,
     )?;
-    drop(cursor);
-    drop(original);
 
+    let memory = ample_memory();
     let mut restored = RelationalSearchSession::new(&samples, &plan, None, options, None)?;
     let mut calls = 0;
     let mut decoded = Vec::new();
@@ -260,29 +237,10 @@ fn restored_assessments_receive_the_validated_session_partition_and_remaining_wo
         &bytes,
         CHECKPOINT_LIMIT,
         &memory,
-        &mut RelationalRestoreBudget::new(usize::MAX, usize::MAX),
+        &mut unlimited_restore(),
         |context, candidate, outputs, value, work| {
             calls += 1;
-            let discovery = context
-                .discovery_sessions
-                .iter()
-                .map(|session| session.session)
-                .collect::<Vec<_>>();
-            let heldout = context
-                .heldout_sessions
-                .iter()
-                .map(|session| session.session)
-                .collect::<Vec<_>>();
-            assert_eq!(discovery, [1, 2]);
-            assert_eq!(heldout, [3, 4]);
-            assert!(
-                context
-                    .discovery_sessions
-                    .iter()
-                    .chain(context.heldout_sessions)
-                    .all(|session| session.source == "synthetic-source"
-                        && session.scope == "synthetic-scope")
-            );
+            assert_synthetic_partition(context.discovery_sessions, context.heldout_sessions);
             assert_eq!(
                 context.work_bytes_remaining,
                 plan.limits.max_work_bytes - saved_work
@@ -321,13 +279,10 @@ fn restored_empty_cursor_exposes_the_validated_session_partition() -> TestResult
     else {
         return Err("empty fixture did not pause".into());
     };
-    assert_eq!(evaluated, 0);
-    assert_eq!(cursor.assessments().count(), 0);
-    let memory = MemoryBudget::new(64 * 1024 * 1024);
+    assert_eq!((evaluated, cursor.assessments().count()), (0, 0));
+    let memory = ample_memory();
     let (bytes, _encoded_lease) =
-        original.encode_checkpoint(&cursor, CHECKPOINT_LIMIT, &memory, |value, writer| {
-            serde_json::to_writer(writer, value)
-        })?;
+        encode_json_checkpoint(&original, &cursor, CHECKPOINT_LIMIT, &memory)?;
     let envelope: serde_json::Value = serde_json::from_slice(&bytes)?;
     assert_eq!(
         envelope
@@ -336,8 +291,7 @@ fn restored_empty_cursor_exposes_the_validated_session_partition() -> TestResult
             .map(Vec::len),
         Some(0)
     );
-    drop(cursor);
-    drop(original);
+    drop((cursor, original));
 
     let mut restored = RelationalSearchSession::new(&samples, &plan, None, options, None)?;
     let mut decoded = 0;
@@ -345,36 +299,15 @@ fn restored_empty_cursor_exposes_the_validated_session_partition() -> TestResult
         &bytes,
         CHECKPOINT_LIMIT,
         &memory,
-        &mut RelationalRestoreBudget::new(usize::MAX, usize::MAX),
+        &mut unlimited_restore(),
         |context, candidate, outputs, value, work| {
             decoded += 1;
             decode_assessment(context, candidate, outputs, value, work)
         },
     )?;
-    assert_eq!(decoded, 0);
-    assert_eq!(cursor.assessments().count(), 0);
+    assert_eq!((decoded, cursor.assessments().count()), (0, 0));
     let (discovery, heldout) = cursor.session_partition();
-    assert_eq!(
-        discovery
-            .iter()
-            .map(|session| session.session)
-            .collect::<Vec<_>>(),
-        [1, 2]
-    );
-    assert_eq!(
-        heldout
-            .iter()
-            .map(|session| session.session)
-            .collect::<Vec<_>>(),
-        [3, 4]
-    );
-    assert!(
-        discovery
-            .iter()
-            .chain(heldout)
-            .all(|session| session.source == "synthetic-source"
-                && session.scope == "synthetic-scope")
-    );
+    assert_synthetic_partition(discovery, heldout);
     Ok(())
 }
 
@@ -398,11 +331,8 @@ fn live_slices_reuse_preparation_and_restart_preserves_the_same_search() -> Test
         options,
         Some(&mut history),
     )?;
-    let mut cursor = None;
-    let mut calls = Vec::new();
-    let mut pauses = 0_usize;
-    let mut previous_count = 0_usize;
-    let mut restored_memory = None;
+    let (mut cursor, mut calls, mut pauses, mut previous_count, mut restored_memory) =
+        (None, Vec::new(), 0_usize, 0_usize, None);
     let actual = loop {
         let step = session.step(cursor, 7, |_, candidate, _, _| {
             calls.push(candidate.rule.clone());
@@ -418,18 +348,16 @@ fn live_slices_reuse_preparation_and_restart_preserves_the_same_search() -> Test
                 if pauses == 2 {
                     assert!(saved.candidates_examined() > 0);
                     // A restart restores one committed cursor and its matching history and work
-                    let encode_memory = MemoryBudget::new(64 * 1024 * 1024);
-                    let (bytes, _encoded_lease) = session.encode_checkpoint(
+                    let (bytes, _encoded_lease) = encode_json_checkpoint(
+                        &session,
                         &saved,
                         CHECKPOINT_LIMIT,
-                        &encode_memory,
-                        |value, writer| serde_json::to_writer(writer, value),
+                        &ample_memory(),
                     )?;
                     let history_bytes =
                         serde_json::to_vec(session.history().ok_or("missing history")?)?;
                     let work = resumed_job.work_snapshot()?;
-                    drop(saved);
-                    drop(session);
+                    drop((saved, session));
                     history = serde_json::from_slice(&history_bytes)?;
                     resumed_job.restore_work(work)?;
                     session = RelationalSearchSession::new(
@@ -439,19 +367,10 @@ fn live_slices_reuse_preparation_and_restart_preserves_the_same_search() -> Test
                         options,
                         Some(&mut history),
                     )?;
-                    let memory = MemoryBudget::new(64 * 1024 * 1024);
-                    let (restored, lease) = session.restore_checkpoint(
-                        &bytes,
-                        CHECKPOINT_LIMIT,
-                        &memory,
-                        &mut RelationalRestoreBudget::new(usize::MAX, usize::MAX),
-                        decode_assessment,
-                    )?;
-                    // Keep the restored-state allowance until all returned evidence is consumed
+                    let (restored, lease) = restore_default(&mut session, &bytes, &ample_memory())?;
                     restored_memory = Some(lease);
                     cursor = Some(restored);
                 } else {
-                    // Normal slices retain the already prepared indexes and locators
                     cursor = Some(saved);
                 }
             }
@@ -459,163 +378,79 @@ fn live_slices_reuse_preparation_and_restart_preserves_the_same_search() -> Test
     };
     assert!(pauses > 2 && previous_count > 16);
     assert_ne!(baseline.evaluations.len(), 0);
-    assert_eq!(actual, baseline);
-    assert_eq!(calls, baseline_calls);
+    assert_eq!((actual, calls), (baseline, baseline_calls));
     assert_eq!(resumed_job.work_snapshot()?, baseline_job.work_snapshot()?);
     assert!(restored_memory.is_some());
     Ok(())
 }
 
 #[test]
-fn decoded_metadata_is_admitted_before_assessment_conversion() -> TestResult<()> {
+fn decoded_metadata_and_dimensions_require_admission_before_assessment_conversion() -> TestResult<()>
+{
     let records = synthetic_sessions(false)?;
     let samples = borrow_samples(&records)?;
-    let plan = retained_candidates_plan();
-    let options = RelationalTransformEvaluationOptions::default();
-    let mut session = RelationalSearchSession::new(&samples, &plan, None, options, None)?;
-    let step = session.step(None, 32, |_, candidate, _, _| {
-        Ok::<_, Infallible>(evaluate(candidate))
-    })?;
-    let RelationalSearchStep::Paused(cursor) = step else {
-        return Err("fixture did not reach a checkpoint boundary".into());
-    };
-    let encode_memory = MemoryBudget::new(64 * 1024 * 1024);
-    let (bytes, _encoded_lease) =
-        session.encode_checkpoint(&cursor, CHECKPOINT_LIMIT, &encode_memory, |_, writer| {
+
+    // 1. Scratch space fits, but parsed assessment values exceed the memory allowance
+    let meta_plan = retained_candidates_plan();
+    let meta_opts = RelationalTransformEvaluationOptions::default();
+    let mut session = RelationalSearchSession::new(&samples, &meta_plan, None, meta_opts, None)?;
+    let cursor = pause_step(&mut session, None, 32)?;
+    let (meta_bytes, _encoded_lease) =
+        session.encode_checkpoint(&cursor, CHECKPOINT_LIMIT, &ample_memory(), |_, writer| {
             serde_json::to_writer(writer, [0_u8; 4096].as_slice())
         })?;
-    drop(cursor);
-    drop(session);
-    let mut session = RelationalSearchSession::new(&samples, &plan, None, options, None)?;
-    // Scratch space fits, but the many values do not fit the parsed-data allowance
-    let limit = u64::try_from(bytes.len())?
+    drop((cursor, session));
+    let meta_limit = u64::try_from(meta_bytes.len())?
         .checked_mul(4)
         .ok_or("limit overflow")?;
-    let memory = MemoryBudget::new(limit);
-    let mut decoded = 0;
-    let result = session.restore_checkpoint(
-        &bytes,
-        CHECKPOINT_LIMIT,
-        &memory,
-        &mut RelationalRestoreBudget::new(usize::MAX, usize::MAX),
-        |_, _, _, value, _| {
-            decoded += 1;
-            serde_json::from_value::<usize>(value).map_err(RelationalCursorError::Assessment)
-        },
-    );
-    assert!(matches!(result, Err(RelationalCursorError::Memory(_))));
-    assert_eq!(decoded, 0);
-    assert_eq!(memory.snapshot()?.used(MemoryClass::Executor), 0);
-    Ok(())
-}
+    assert_memory_denied_restore(&samples, &meta_plan, meta_opts, &meta_bytes, meta_limit)?;
 
-#[test]
-fn restored_dimensions_need_separate_admission_before_assessment_conversion() -> TestResult<()> {
-    let records = synthetic_sessions(false)?;
-    let samples = borrow_samples(&records)?;
-    let mut plan = search_plan();
-    plan.parser_scope = RelationalParserScope::AcrossSessions;
-    plan.limits.max_candidates = 160;
-    let options = RelationalTransformEvaluationOptions {
+    // 2. Restored dimensions need separate admission beyond raw JSON allowance
+    let dim_plan = across_plan(160, None);
+    let dim_opts = RelationalTransformEvaluationOptions {
         max_retained_output_bytes: 8 * 1024,
     };
-    let mut source = RelationalSearchSession::new(&samples, &plan, None, options, None)?;
-    let step = source.step(None, 32, |_, candidate, _, _| {
-        Ok::<_, Infallible>(evaluate(candidate))
-    })?;
-    let RelationalSearchStep::Paused(cursor) = step else {
-        return Err("fixture did not pause".into());
-    };
-    let encode_memory = MemoryBudget::new(64 * 1024 * 1024);
-    let (bytes, _encoded_lease) = source.encode_checkpoint(
-        &cursor,
-        CHECKPOINT_LIMIT,
-        &encode_memory,
-        |value, writer| serde_json::to_writer(writer, value),
-    )?;
+    let mut source = RelationalSearchSession::new(&samples, &dim_plan, None, dim_opts, None)?;
+    let cursor = pause_step(&mut source, None, 32)?;
+    let (dim_bytes, _encoded_lease) =
+        encode_json_checkpoint(&source, &cursor, CHECKPOINT_LIMIT, &ample_memory())?;
     let probe = MemoryBudget::new(512 * 1024 * 1024);
-    let admission = admit_json(&bytes, &probe, MemoryClass::Executor)?;
+    let admission = admit_json(&dim_bytes, &probe, MemoryClass::Executor)?;
     let json_allowance = probe.snapshot()?.used(MemoryClass::Executor);
     drop(admission);
-    let memory = MemoryBudget::new(json_allowance);
-    let mut restored_session = RelationalSearchSession::new(&samples, &plan, None, options, None)?;
-    let mut decoded = 0;
-    let result = restored_session.restore_checkpoint(
-        &bytes,
-        CHECKPOINT_LIMIT,
-        &memory,
-        &mut RelationalRestoreBudget::new(usize::MAX, usize::MAX),
-        |context, candidate, outputs, value, work| {
-            decoded += 1;
-            decode_assessment(context, candidate, outputs, value, work)
-        },
-    );
-    assert!(matches!(result, Err(RelationalCursorError::Memory(_))));
-    assert_eq!(decoded, 0);
-    assert_eq!(memory.snapshot()?.used(MemoryClass::Executor), 0);
-    Ok(())
+    assert_memory_denied_restore(&samples, &dim_plan, dim_opts, &dim_bytes, json_allowance)
 }
 
 #[test]
-fn a_live_session_cannot_restore_a_second_cursor() -> TestResult<()> {
+fn session_lifecycle_guards_reject_misuse_and_cancellation() -> TestResult<()> {
     let records = synthetic_sessions(false)?;
     let samples = borrow_samples(&records)?;
-    let mut plan = search_plan();
-    plan.parser_scope = RelationalParserScope::AcrossSessions;
-    plan.limits.max_candidates = 160;
+    let plan = across_plan(160, None);
     let options = RelationalTransformEvaluationOptions::default();
+
+    // 1. Zero step budget leaves a fresh session available
     let mut session = RelationalSearchSession::new(&samples, &plan, None, options, None)?;
-    let step = session.step(None, 7, |_, candidate, _, _| {
-        Ok::<_, Infallible>(evaluate(candidate))
-    })?;
-    let RelationalSearchStep::Paused(cursor) = step else {
-        return Err("fixture did not reach a checkpoint boundary".into());
-    };
-    let encode_memory = MemoryBudget::new(64 * 1024 * 1024);
-    let (bytes, encoded_lease) = session.encode_checkpoint(
-        &cursor,
-        CHECKPOINT_LIMIT,
-        &encode_memory,
-        |value, writer| serde_json::to_writer(writer, value),
-    )?;
-    let memory = MemoryBudget::new(64 * 1024 * 1024);
-    let restored = session.restore_checkpoint(
-        &bytes,
-        CHECKPOINT_LIMIT,
-        &memory,
-        &mut RelationalRestoreBudget::new(usize::MAX, usize::MAX),
-        decode_assessment,
-    );
+    assert!(pause_step(&mut session, None, 0).is_err());
+    let cursor = pause_step(&mut session, None, 7)?;
+
+    // 2. A live session cannot restore a second cursor while preserving existing leases
+    let encode_memory = ample_memory();
+    let (bytes, encoded_lease) =
+        encode_json_checkpoint(&session, &cursor, CHECKPOINT_LIMIT, &encode_memory)?;
+    let restore_memory = ample_memory();
     assert!(matches!(
-        restored,
+        restore_default(&mut session, &bytes, &restore_memory),
         Err(RelationalCursorError::InvalidCheckpoint)
     ));
-    assert_eq!(memory.snapshot()?.used(MemoryClass::Executor), 0);
+    assert_eq!(restore_memory.snapshot()?.used(MemoryClass::Executor), 0);
     assert_eq!(
         encode_memory.snapshot()?.used(MemoryClass::Executor),
         encoded_lease.bytes()
     );
-    drop(bytes);
-    drop(encoded_lease);
+    drop((bytes, encoded_lease));
     assert_eq!(encode_memory.snapshot()?.used(MemoryClass::Executor), 0);
-    Ok(())
-}
 
-#[test]
-fn a_live_cursor_cannot_be_used_by_another_session() -> TestResult<()> {
-    let records = synthetic_sessions(false)?;
-    let samples = borrow_samples(&records)?;
-    let mut plan = search_plan();
-    plan.parser_scope = RelationalParserScope::AcrossSessions;
-    plan.limits.max_candidates = 160;
-    let options = RelationalTransformEvaluationOptions::default();
-    let mut first = RelationalSearchSession::new(&samples, &plan, None, options, None)?;
-    let step = first.step(None, 7, |_, candidate, _, _| {
-        Ok::<_, Infallible>(evaluate(candidate))
-    })?;
-    let RelationalSearchStep::Paused(cursor) = step else {
-        return Err("fixture did not reach a checkpoint boundary".into());
-    };
+    // 3. A live cursor cannot be used by another session
     let mut other = RelationalSearchSession::new(&samples, &plan, None, options, None)?;
     let mut calls = 0;
     assert!(
@@ -627,55 +462,11 @@ fn a_live_cursor_cannot_be_used_by_another_session() -> TestResult<()> {
             .is_err()
     );
     assert_eq!(calls, 0);
-    Ok(())
-}
 
-#[test]
-fn zero_step_budget_leaves_a_fresh_session_available() -> TestResult<()> {
-    let records = synthetic_sessions(false)?;
-    let samples = borrow_samples(&records)?;
-    let mut plan = search_plan();
-    plan.parser_scope = RelationalParserScope::AcrossSessions;
-    plan.limits.max_candidates = 160;
-    let mut session = RelationalSearchSession::new(
-        &samples,
-        &plan,
-        None,
-        RelationalTransformEvaluationOptions::default(),
-        None,
-    )?;
-    assert!(
-        session
-            .step::<usize, Infallible, _>(None, 0, |_, candidate, _, _| Ok(evaluate(candidate)))
-            .is_err()
-    );
-    assert!(matches!(
-        session.step(None, 7, |_, candidate, _, _| Ok::<_, Infallible>(evaluate(
-            candidate
-        )))?,
-        RelationalSearchStep::Paused(_)
-    ));
-    Ok(())
-}
-
-#[test]
-fn session_creation_stops_for_a_cancelled_job() -> TestResult<()> {
-    let records = synthetic_sessions(false)?;
-    let samples = borrow_samples(&records)?;
-    let mut plan = search_plan();
-    plan.parser_scope = RelationalParserScope::AcrossSessions;
+    // 4. Session creation stops for a cancelled job
     let job = Job::new("cancelled search preparation");
     job.request_cancel();
-    assert!(
-        RelationalSearchSession::new(
-            &samples,
-            &plan,
-            Some(&job),
-            RelationalTransformEvaluationOptions::default(),
-            None,
-        )
-        .is_err()
-    );
+    assert!(RelationalSearchSession::new(&samples, &plan, Some(&job), options, None).is_err());
     Ok(())
 }
 
@@ -721,14 +512,13 @@ fn history_reuse_pauses_after_bounded_traversal_even_without_a_new_transform() -
     let mut session =
         RelationalSearchSession::new(&samples, &plan, None, options, Some(&mut history))?;
     let mut calls = 0;
-    let step = session.step(None, 7, |_, candidate, _, _| {
+    let RelationalSearchStep::Paused(cursor) = session.step(None, 7, |_, candidate, _, _| {
         calls += 1;
         Ok::<_, Infallible>(evaluate(candidate))
-    })?;
-    let RelationalSearchStep::Paused(cursor) = step else {
+    })?
+    else {
         return Err("history traversal did not yield".into());
     };
-    assert_eq!(cursor.candidates_examined(), 0);
-    assert_eq!(calls, 0);
+    assert_eq!((cursor.candidates_examined(), calls), (0, 0));
     Ok(())
 }

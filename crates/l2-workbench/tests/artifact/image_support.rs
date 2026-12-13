@@ -20,14 +20,13 @@ fn append_chunk(
     chunk_type: [u8; 4],
     payload: &[u8],
 ) -> Result<(), Box<dyn Error>> {
-    let length = u32::try_from(payload.len())?;
-    let mut checksum = crc32fast::Hasher::new();
-    checksum.update(&chunk_type);
-    checksum.update(payload);
-    output.extend_from_slice(&length.to_be_bytes());
+    let mut crc = crc32fast::Hasher::new();
+    crc.update(&chunk_type);
+    crc.update(payload);
+    output.extend_from_slice(&u32::try_from(payload.len())?.to_be_bytes());
     output.extend_from_slice(&chunk_type);
     output.extend_from_slice(payload);
-    output.extend_from_slice(&checksum.finalize().to_be_bytes());
+    output.extend_from_slice(&crc.finalize().to_be_bytes());
     Ok(())
 }
 
@@ -41,19 +40,17 @@ pub(super) fn encode_png(
     transparency: Option<&[u8]>,
 ) -> Result<Vec<u8>, Box<dyn Error>> {
     let mut bytes = Vec::new();
-    {
-        let mut encoder = Encoder::new(&mut bytes, width, height);
-        encoder.set_color(color_type);
-        encoder.set_depth(bit_depth);
-        if let Some(palette) = palette {
-            encoder.set_palette(palette);
-        }
-        if let Some(transparency) = transparency {
-            encoder.set_trns(transparency);
-        }
-        let mut writer = encoder.write_header()?;
-        writer.write_image_data(data)?;
-        writer.finish()?;
+    let mut encoder = Encoder::new(&mut bytes, width, height);
+    encoder.set_color(color_type);
+    encoder.set_depth(bit_depth);
+    if let Some(palette) = palette {
+        encoder.set_palette(palette);
     }
+    if let Some(transparency) = transparency {
+        encoder.set_trns(transparency);
+    }
+    let mut writer = encoder.write_header()?;
+    writer.write_image_data(data)?;
+    writer.finish()?;
     Ok(bytes)
 }

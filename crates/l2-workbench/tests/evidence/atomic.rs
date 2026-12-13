@@ -1,9 +1,9 @@
-use l2_workbench::evidence::{Case, MAX_NODE_RANGES, SourceRange};
+use crate::{TestResult, range};
+use l2_workbench::evidence::{Case, MAX_LIMITATIONS, MAX_NODE_RANGES};
 use serde_json::json;
-use std::error::Error;
 
 #[test]
-fn byte_node_blob_together() -> Result<(), Box<dyn Error>> {
+fn byte_node_attaches_blob_atomically_and_rejects_invalid_inputs_without_orphans() -> TestResult {
     let mut case = Case::new();
     let node = case.add_bytes_node(
         "observation",
@@ -11,96 +11,59 @@ fn byte_node_blob_together() -> Result<(), Box<dyn Error>> {
         Vec::new(),
         json!({}),
     )?;
-
-    assert_eq!(node, 1);
-    assert_eq!(case.blobs().len(), 1);
-    assert_eq!(case.nodes().len(), 1);
+    assert_eq!((node, case.blobs().len(), case.nodes().len()), (1, 1, 1));
     assert_eq!(
         case.nodes().first().and_then(|item| item.blob.as_deref()),
         case.blobs().first().map(|blob| blob.id.as_str())
     );
     case.validate()?;
+
+    let mut empty = Case::new();
+    let source = empty.add_source("sample.bin", "file", 1, &"0".repeat(64), None)?;
+    assert!(
+        empty
+            .add_bytes_node(
+                "observation",
+                b"retained bytes",
+                Vec::new(),
+                json!({"note": "x".repeat(5_000)})
+            )
+            .is_err()
+    );
+    assert!(
+        empty
+            .add_bytes_node(
+                "observation",
+                b"retained bytes",
+                vec![range(&source, None, 0, 2)],
+                json!({})
+            )
+            .is_err()
+    );
+    assert_eq!((empty.blobs().len(), empty.nodes().len()), (0, 0));
     Ok(())
 }
 
 #[test]
-fn byte_node_not_orphan_blob() {
-    let mut case = Case::new();
-    let oversized_details = json!({ "note": "x".repeat(5_000) });
-
-    assert!(
-        case.add_bytes_node(
-            "observation",
-            b"retained bytes",
-            Vec::new(),
-            oversized_details
-        )
-        .is_err()
-    );
-    assert_eq!(case.blobs().len(), 0);
-    assert_eq!(case.nodes().len(), 0);
-}
-
-#[test]
-fn byte_node_ranges_adding_blob() -> Result<(), Box<dyn Error>> {
-    let mut case = Case::new();
-    let source = case.add_source("sample.bin", "file", 1, &"0".repeat(64), None)?;
-    let invalid_range = SourceRange {
-        source,
-        packet: None,
-        offset: 0,
-        length: 2,
-    };
-
-    assert!(
-        case.add_bytes_node(
-            "observation",
-            b"retained bytes",
-            vec![invalid_range],
-            json!({})
-        )
-        .is_err()
-    );
-    assert_eq!(case.blobs().len(), 0);
-    assert_eq!(case.nodes().len(), 0);
-    Ok(())
-}
-
-#[test]
-fn node_range_without_adding() -> Result<(), Box<dyn Error>> {
+fn range_and_limitation_limits_leave_case_unchanged() -> TestResult {
     let mut case = Case::new();
     let source = case.add_source("sample.bin", "file", 2_048, &"0".repeat(64), None)?;
-    let mut ranges = Vec::with_capacity(MAX_NODE_RANGES + 1);
-    for offset in 0..=MAX_NODE_RANGES {
-        ranges.push(SourceRange {
-            source: source.clone(),
-            packet: None,
-            offset: u64::try_from(offset)?,
-            length: 1,
-        });
-    }
-
+    let ranges = (0..=MAX_NODE_RANGES)
+        .map(|offset| {
+            Ok::<_, std::num::TryFromIntError>(range(&source, None, u64::try_from(offset)?, 1))
+        })
+        .collect::<Result<Vec<_>, _>>()?;
     assert!(
         case.add_node("observation", None, ranges, json!({}))
             .is_err()
     );
-    assert_eq!(case.nodes().len(), 0);
-    Ok(())
-}
+    assert_eq!(case.nodes(), []);
 
-#[test]
-fn incomplete_status_changes_reason_recorded() -> Result<(), Box<dyn Error>> {
-    let mut case = Case::new();
-    for index in 0..l2_workbench::evidence::MAX_LIMITATIONS {
+    for index in 0..MAX_LIMITATIONS {
         case.add_limitation(&format!("limitation {index}"))?;
     }
-
     assert!(case.mark_incomplete("additional limitation").is_err());
-
     assert!(case.collection_complete());
-    assert_eq!(
-        case.limitations().len(),
-        l2_workbench::evidence::MAX_LIMITATIONS
-    );
+    assert_eq!(case.limitations().len(), MAX_LIMITATIONS);
     Ok(())
 }
