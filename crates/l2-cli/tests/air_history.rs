@@ -185,3 +185,58 @@ fn ignores_non_advertisement_payloads() -> Result<()> {
     assert!(!text.contains("pmf_"));
     Ok(())
 }
+
+#[test]
+fn compares_declaration_shares_in_time_order() -> Result<()> {
+    let mut sae = beacon();
+    sae.truncate(sae.len() - 3);
+    sae.extend([8, 192, 0]);
+    let mut mixed = beacon();
+    mixed.truncate(mixed.len() - 8);
+    mixed.extend([2, 0, 0, 15, 172, 2, 0, 15, 172, 8, 128, 0]);
+    *mixed.get_mut(53).ok_or("RSN length")? = 24;
+    let file = capture(
+        105,
+        [
+            (2000, sae),
+            (0, beacon()),
+            (1, beacon()),
+            (1000, beacon()),
+            (3000, mixed),
+        ],
+    )?;
+    let text = report(&file, &[])?;
+    let windows: Vec<_> = text.lines().filter(|s| s.starts_with("start_ms")).collect();
+    let [first, second, third, fourth] = windows.as_slice() else {
+        return Err(text.into());
+    };
+    assert!(first.contains("wpa2_psk=2"), "{text}");
+    assert!(!second.contains("drift_"));
+    assert!(third.contains("wpa3_sae=1"));
+    assert!(third.contains("drift_wpa2_psk=down"));
+    assert!(third.contains("drift_wpa3_sae=up"));
+    assert!(fourth.contains("wpa2_wpa3_transition=1"), "{text}");
+    assert!(fourth.contains("pmf_capable=1"));
+    assert!(fourth.contains("drift_pmf_required=down"));
+    assert!(fourth.contains("bip_cmac128=1"));
+    Ok(())
+}
+
+#[test]
+fn invalid_rsn_breaks_comparison() -> Result<()> {
+    let mut invalid = beacon();
+    invalid.truncate(invalid.len() - 2);
+    invalid.extend([64, 0]);
+    let mut disabled = beacon();
+    disabled.truncate(disabled.len() - 2);
+    disabled.extend([0, 0]);
+    let text = report(
+        &capture(105, [(0, beacon()), (1000, invalid), (2000, disabled)])?,
+        &[],
+    )?;
+    assert!(text.contains("invalid_elements=1"));
+    assert!(text.contains("pmf_disabled=1"));
+    assert!(!text.contains("drift_"));
+    assert_eq!(text.matches("bip_cmac128=1").count(), 1);
+    Ok(())
+}
