@@ -828,6 +828,7 @@ dependencies = [
  "l2-active",
  "l2-active-linux",
  "l2-capture",
+ "l2-io",
  "l2-onpath",
  "serde",
  "serde_json",

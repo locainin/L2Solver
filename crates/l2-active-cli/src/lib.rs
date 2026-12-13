@@ -65,7 +65,6 @@ mod ndp_probe;
 mod observer_arguments;
 #[cfg(target_os = "linux")]
 mod observer_session;
-mod pipe;
 mod preflight;
 mod probe;
 #[cfg(target_os = "linux")]
@@ -86,11 +85,11 @@ pub use arguments::{
 };
 pub use error::{Error, write_error};
 pub use execution::{ActiveOutcome, execute, execute_process};
+pub use l2_io::BrokenPipeWriter;
 pub use observer_arguments::{
     HsrpCommand, HsrpObserveArgs, MplsCommand, MplsObserveArgs, ObserveArgs, ObserveCommand,
     VrrpCommand, VrrpObserveArgs,
 };
-pub use pipe::BrokenPipeWriter;
 pub use vlan_arguments::{VlanAssessmentArgs, VlanCommand};
 
 pub(crate) fn format_mac(bytes: [u8; 6]) -> String {

@@ -4,6 +4,7 @@
 
 mod fake;
 mod pcapng_recorder;
+mod pipe;
 mod recording;
 mod replay;
 
@@ -12,6 +13,7 @@ pub use l2_capture::CapturedFrame;
 pub use l2_capture::CapturedFrame as Packet;
 pub use l2_capture::LinkType;
 pub use pcapng_recorder::PcapNgRecorder;
+pub use pipe::BrokenPipeWriter;
 pub use recording::{FrameRecorder, RecordingError, RecordingLink};
 pub use replay::ReplayLink;
 
