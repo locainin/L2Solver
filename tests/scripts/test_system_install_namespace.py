@@ -1,9 +1,10 @@
 """Run real publisher operations inside an isolated disposable root filesystem."""
+
 import json
 import os
-from pathlib import Path
 import subprocess
 import sys
+from pathlib import Path
 
 import pytest
 

@@ -1,6 +1,6 @@
 """Exercise installer command selection without running Cargo or sudo in a test."""
+
 import hashlib
-import importlib.util
 import json
 import os
 import subprocess
@@ -14,6 +14,8 @@ ROOT = Path(__file__).resolve().parents[2]
 
 @pytest.fixture
 def fake_tools(tmp_path):
+    if os.geteuid() == 0:
+        pytest.skip("source installer must be invoked as an unprivileged user")
     commands = tmp_path / "commands"
     commands.mkdir()
     stub = commands / "tool-stub"
@@ -74,11 +76,9 @@ elif name == "ldd" and os.environ.get("L2_TEST_SWAP_DURING_COPY") and Path(args[
     return tmp_path, commands
 
 
-def invoke_installer(fake_tools, *, no_pcap=False, extra_env=None):
+def invoke_installer(fake_tools, *, extra_env=None):
     base, commands = fake_tools
     environment = dict(os.environ, PATH=str(commands), L2_TEST_STUB_ROOT=str(base))
-    if no_pcap:
-        environment["L2_TEST_NO_PCAP"] = "1"
     environment.update(extra_env or {})
     return subprocess.run(
         [sys.executable, str(ROOT / "scripts/build_install.py"), "--output", str(base / "output"), "--prefix", str(base / "prefix")],
@@ -92,8 +92,6 @@ def calls(base):
 
 
 def test_canonical_payload(fake_tools):
-    if os.geteuid() == 0:
-        pytest.skip("source installer must be invoked as an unprivileged user")
     base, _ = fake_tools
     result = invoke_installer(fake_tools)
     assert result.returncode == 0, result.stderr
@@ -103,8 +101,10 @@ def test_canonical_payload(fake_tools):
         "bash", "zsh", "fish", "NOTICE-JEMALLOC.txt", "receipt.json",
     ])
     assert (payload / "NOTICE-JEMALLOC.txt").read_bytes() == (ROOT / "NOTICE-JEMALLOC.txt").read_bytes()
-    assert all((payload / name).stat().st_mode & 0o777 == 0o644
-               for name in ("l2solver", "l2solver-active", "l2solver-active-helper"))
+    assert all(
+        (payload / name).stat().st_mode & 0o777 == 0o644
+        for name in ("l2solver", "l2solver-active", "l2solver-active-helper")
+    )
     manifest = json.loads((base / "output/manifest.json").read_text())
     assert manifest == {"schema": 1, "files": {
         path.name: {"sha256": hashlib.sha256(path.read_bytes()).hexdigest(), "size": path.stat().st_size}
@@ -118,14 +118,16 @@ def test_canonical_payload(fake_tools):
     assert build[features:features + 2] == ["--features", "l2-cli/live"]
     assert "--all-features" not in build
     assert not any(command[0] == "sudo" for command in recorded)
-    assert "--completion-dir bash=share/bash-completion/completions" in result.stdout
-    assert "--completion-dir zsh=share/zsh/site-functions" in result.stdout
-    assert "--completion-dir fish=share/fish/vendor_completions.d" in result.stdout
+    for directive in (
+        "--completion-dir bash=share/bash-completion/completions",
+        "--completion-dir zsh=share/zsh/site-functions",
+        "--completion-dir fish=share/fish/vendor_completions.d",
+    ):
+        assert directive in result.stdout
     receipt = json.loads((base / "output/payload/receipt.json").read_text())
     assert receipt["profile"] == "release" and receipt["live"] is True
     assert receipt["command"] == build
-    assert receipt["source"] == "fixture-source"
-    assert receipt["source_tree"] == "fixture-tree"
+    assert receipt["source"] == "fixture-source" and receipt["source_tree"] == "fixture-tree"
     assert receipt["source_dirty"] is False
     assert not Path((base / "target-dir.txt").read_text()).exists()
     assert (base / "build-dir.txt").read_text() == (base / "target-dir.txt").read_text()
@@ -134,8 +136,6 @@ def test_canonical_payload(fake_tools):
 @pytest.mark.parametrize("name", ["l2solver", "l2solver-active", "l2solver-active-helper"])
 @pytest.mark.parametrize("stream", ["stdout", "stderr"])
 def test_installer_rejects_missing_library_even_when_ldd_returns_success(fake_tools, name, stream):
-    if os.geteuid() == 0:
-        pytest.skip("source installer must be invoked as an unprivileged user")
     base, _ = fake_tools
     env = {"L2_TEST_MISSING_LIBRARY": name}
     if stream == "stderr":
@@ -147,8 +147,6 @@ def test_installer_rejects_missing_library_even_when_ldd_returns_success(fake_to
 
 
 def test_installer_rejects_system_sqlite_dependency_even_if_installed(fake_tools):
-    if os.geteuid() == 0:
-        pytest.skip("source installer must be invoked as an unprivileged user")
     base, _ = fake_tools
     result = invoke_installer(fake_tools, extra_env={"L2_TEST_DYNAMIC_SQLITE": "l2solver"})
     assert result.returncode != 0
@@ -156,59 +154,42 @@ def test_installer_rejects_system_sqlite_dependency_even_if_installed(fake_tools
     assert not any(command[0] == "sudo" and "--payload" in command for command in calls(base))
 
 
-@pytest.mark.parametrize("status", [" M crates/l2-cli/src/main.rs", "M  crates/l2-cli/src/main.rs", "?? crates/l2-cli/src/new_module.rs"])
-def test_installer_marks_tracked_or_untracked_source_changes_dirty(fake_tools, status):
-    if os.geteuid() == 0:
-        pytest.skip("source installer must be invoked as an unprivileged user")
+@pytest.mark.parametrize("extra_env", [
+    {"L2_TEST_GIT_STATUS": " M crates/l2-cli/src/main.rs"},
+    {"L2_TEST_GIT_STATUS": "M  crates/l2-cli/src/main.rs"},
+    {"L2_TEST_GIT_STATUS": "?? crates/l2-cli/src/new_module.rs"},
+    {"L2_TEST_DIRTY_AFTER_BUILD": "1"},
+], ids=["unstaged", "staged", "untracked", "created-during-build"])
+def test_installer_marks_source_changes_dirty(fake_tools, extra_env):
     base, _ = fake_tools
-    result = invoke_installer(fake_tools, extra_env={"L2_TEST_GIT_STATUS": status})
+    result = invoke_installer(fake_tools, extra_env=extra_env)
     assert result.returncode == 0, result.stderr
     assert json.loads((base / "output/payload/receipt.json").read_text())["source_dirty"] is True
 
 
-def test_installer_marks_source_dirty_when_untracked_file_appears_during_build(fake_tools):
-    if os.geteuid() == 0:
-        pytest.skip("source installer must be invoked as an unprivileged user")
-    base, _ = fake_tools
-    result = invoke_installer(fake_tools, extra_env={"L2_TEST_DIRTY_AFTER_BUILD": "1"})
-    assert result.returncode == 0, result.stderr
-    assert json.loads((base / "output/payload/receipt.json").read_text())["source_dirty"] is True
-
-
-def test_missing_libpcap(fake_tools):
-    if os.geteuid() == 0:
-        pytest.skip("source installer must be invoked as an unprivileged user")
-    base, _ = fake_tools
-    result = invoke_installer(fake_tools, no_pcap=True)
-    assert result.returncode != 0
-    assert "install libpcap development files" in result.stderr
-    assert not any(command[:2] == ["cargo", "build"] for command in calls(base))
-    assert not any(command[0] == "sudo" for command in calls(base))
-
-
-def test_missing_pkg_config(fake_tools):
-    if os.geteuid() == 0:
-        pytest.skip("source installer must be invoked as an unprivileged user")
+@pytest.mark.parametrize("case,extra_env,expected_fragments", [
+    ("no-pcap", {"L2_TEST_NO_PCAP": "1"}, ("install libpcap development files",)),
+    ("no-pkg-config", {}, ("missing dependency: pkg-config",)),
+    ("no-checkout", {"L2_TEST_NO_CHECKOUT": "1"}, ("Git checkout", "clone")),
+    ("existing-output", {}, ()),
+])
+def test_preflight_failures_stop_before_build_or_sudo(fake_tools, case, extra_env, expected_fragments):
     base, commands = fake_tools
-    (commands / "pkg-config").unlink()
-    result = invoke_installer(fake_tools)
+    if case == "no-pkg-config":
+        (commands / "pkg-config").unlink()
+    elif case == "existing-output":
+        output = base / "output"
+        output.mkdir()
+        (output / "keep").write_text("original")
+    result = invoke_installer(fake_tools, extra_env=extra_env)
     assert result.returncode != 0
-    assert "missing dependency: pkg-config" in result.stderr
-    assert not any(command[:2] == ["cargo", "build"] for command in calls(base))
-    assert not any(command[0] == "sudo" for command in calls(base))
-
-
-def test_installer_requires_a_checkout_before_privileged_checks_or_build(fake_tools):
-    if os.geteuid() == 0:
-        pytest.skip("source installer must be invoked as an unprivileged user")
-    base, _ = fake_tools
-    result = invoke_installer(fake_tools, extra_env={"L2_TEST_NO_CHECKOUT": "1"})
-    assert result.returncode != 0
-    assert "Git checkout" in result.stderr
-    assert "clone" in result.stderr
+    for fragment in expected_fragments:
+        assert fragment in result.stderr
+    if case == "existing-output":
+        assert (base / "output/keep").read_text() == "original"
     recorded = calls(base)
-    assert not any(command[0] == "sudo" for command in recorded)
     assert not any(command[:2] == ["cargo", "build"] for command in recorded)
+    assert not any(command[0] == "sudo" for command in recorded)
 
 
 def test_staged_main_drives_receipt_and_completion(fake_tools):
@@ -234,21 +215,8 @@ def test_changed_artifact_stops_publication(fake_tools):
     assert not any(command[0] == "sudo" and "--payload" in command for command in calls(base))
 
 
-def test_existing_output_is_not_overwritten(fake_tools):
-    base, _ = fake_tools
-    output = base / "output"
-    output.mkdir()
-    (output / "keep").write_text("original")
-    result = invoke_installer(fake_tools)
-    assert result.returncode != 0
-    assert (output / "keep").read_text() == "original"
-    assert not any(command[:2] == ["cargo", "build"] for command in calls(base))
-
-
-def test_proposed_manifest_keeps_cargo_artifact_identities(tmp_path):
-    spec = importlib.util.spec_from_file_location("build_install_test", ROOT / "scripts/build_install.py")
-    builder = importlib.util.module_from_spec(spec)
-    spec.loader.exec_module(builder)
+def test_proposed_manifest_keeps_cargo_artifact_identities(script_loader, tmp_path):
+    builder = script_loader("build_install_test", "scripts/build_install.py")
     for name in builder.system_install.PAYLOAD_FILES:
         (tmp_path / name).write_text("fixture")
     artifacts = {name: {"sha256": "a" * 64, "size": 123} for name in builder.BINARIES}
@@ -265,6 +233,5 @@ def test_builder_help_requires_independent_review():
         text=True, capture_output=True, check=True,
     )
     help_text = " ".join(result.stdout.split())
-    assert "independently verify" in help_text
-    assert "trusted" in help_text
+    assert "independently verify" in help_text and "trusted" in help_text
     assert "--live" not in help_text

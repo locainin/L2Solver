@@ -1,6 +1,6 @@
 """Exercise publication and removal without modifying system installation paths."""
+
 import hashlib
-import importlib.util
 import json
 import os
 import subprocess
@@ -17,26 +17,20 @@ HASH_LAYOUTS = [
     ("a" * 63 + "g", False),
     ("a" * 63 + "\n", False),
 ]
+RESERVED_COMPLETION_DIRS = [
+    "share/.l2solver-transaction", "share/.l2solver-transaction/nested",
+    "share/.l2solver-transaction-new", "share/.l2solver-transaction-new/nested",
+    "share/.l2solver-stage", "share/.l2solver-stage/nested",
+    "share/.l2solver-quarantine", "share/.l2solver-quarantine/nested",
+]
 
 
-@pytest.fixture
-def installer():
-    spec = importlib.util.spec_from_file_location("system_install", ROOT / "scripts/system_install.py")
-    module = importlib.util.module_from_spec(spec)
-    spec.loader.exec_module(module)
-    return module
-
-
-@pytest.fixture
-def payload(tmp_path):
-    source = tmp_path / "payload"
-    source.mkdir()
-    for name in ("l2solver", "l2solver-active", "l2solver-active-helper"):
-        (source / name).write_text("#!/bin/sh\nprintf 'installed fixture\\n'\n")
-        (source / name).chmod(0o755)
-    for name in ("bash", "zsh", "fish", "NOTICE-JEMALLOC.txt", "receipt.json"):
-        (source / name).write_text('{}' if name == "receipt.json" else name)
-    return source
+def completion_selection(bash_dir):
+    return {
+        "bash": bash_dir,
+        "zsh": "share/zsh/site-functions",
+        "fish": "share/fish/vendor_completions.d",
+    }
 
 
 @pytest.mark.parametrize("value, valid", HASH_LAYOUTS)
@@ -92,45 +86,11 @@ def test_quarantine_hash(installer, tmp_path, value, valid):
     assert generation.stat().st_mode & 0o777 == (0o700 if valid else 0o755)
 
 
-def legacy_installation(installer, payload, prefix):
-    # Recreate the previous schema and file modes without relying on Git history
-    names = (
-        "l2solver", "l2solver-active", "l2solver-active-helper", "l2solver-uninstall",
-        "bash", "zsh", "fish", "README.md", "install.md", "NOTICE-JEMALLOC.txt", "receipt.json",
-    )
-    base = prefix / "share/l2solver"
-    directory = base / "legacy-fixture"
-    directory.mkdir(parents=True)
-    hashes = {}
-    for name in names:
-        if name == "l2solver-uninstall":
-            contents = b"#!/bin/sh\nexit 0\n"
-        elif name in ("README.md", "install.md"):
-            contents = name.encode()
-        else:
-            contents = (payload / name).read_bytes()
-        entry = directory / name
-        entry.write_bytes(contents)
-        entry.chmod(0o755 if name in (*installer.BINARIES, "l2solver-uninstall") else 0o644)
-        hashes[name] = hashlib.sha256(contents).hexdigest()
-    generation = hashlib.sha256(json.dumps([hashes, False], sort_keys=True).encode()).hexdigest()
-    directory.rename(base / generation)
-    directory = base / generation
-    destinations = installer.links(prefix)
-    for relative, target in destinations.items():
-        link = prefix / relative
-        link.parent.mkdir(parents=True, exist_ok=True)
-        link.symlink_to(target)
-    (base / "current").symlink_to(generation)
-    manifest = base / "manifest.json"
-    manifest.write_text(json.dumps({"schema": 1, "links": destinations, "generations": {generation: hashes}}))
-    manifest.chmod(0o600)
-    return directory
-
-
-def test_legacy_generation_upgrades_without_docs_and_uninstalls_all_generations(installer, payload, tmp_path):
+def test_legacy_generation_upgrades_without_docs_and_uninstalls_all_generations(
+    installer, payload, legacy_installation, tmp_path,
+):
     prefix = tmp_path / "prefix"
-    old = legacy_installation(installer, payload, prefix)
+    old = legacy_installation(prefix)
 
     installer.install(payload, prefix, False)
 
@@ -149,17 +109,19 @@ def test_legacy_generation_upgrades_without_docs_and_uninstalls_all_generations(
     assert not os.path.lexists(prefix / "bin/l2solver")
 
 
-def test_legacy_generation_can_be_uninstalled_without_upgrade(installer, payload, tmp_path):
+def test_legacy_generation_can_be_uninstalled_without_upgrade(installer, legacy_installation, tmp_path):
     prefix = tmp_path / "prefix"
-    legacy_installation(installer, payload, prefix)
+    legacy_installation(prefix)
     installer.uninstall(prefix)
     assert not (prefix / "share/l2solver").exists()
     assert not os.path.lexists(prefix / "bin/l2solver")
 
 
-def test_mixed_generations_keep_current_install_when_legacy_file_changes(installer, payload, tmp_path):
+def test_mixed_generations_keep_current_install_when_legacy_file_changes(
+    installer, payload, legacy_installation, tmp_path,
+):
     prefix = tmp_path / "prefix"
-    old = legacy_installation(installer, payload, prefix)
+    old = legacy_installation(prefix)
     installer.install(payload, prefix, False)
     current = (prefix / "bin/l2solver").resolve()
     (old / "README.md").write_text("modified")
@@ -171,10 +133,15 @@ def test_mixed_generations_keep_current_install_when_legacy_file_changes(install
     assert old.is_dir()
 
 
-@pytest.mark.parametrize("damage", ["missing_readme", "missing_install", "extra_manifest", "extra_file", "changed_file", "mode", "symlink", "invalid_hashes"])
-def test_unsafe_legacy_generation_blocks_upgrade_and_uninstall(installer, payload, tmp_path, damage):
+@pytest.mark.parametrize("damage", [
+    "missing_readme", "missing_install", "extra_manifest", "extra_file",
+    "changed_file", "mode", "symlink", "invalid_hashes",
+])
+def test_unsafe_legacy_generation_blocks_upgrade_and_uninstall(
+    installer, payload, legacy_installation, tmp_path, damage,
+):
     prefix = tmp_path / "prefix"
-    directory = legacy_installation(installer, payload, prefix)
+    directory = legacy_installation(prefix)
     manifest = prefix / "share/l2solver/manifest.json"
     data = json.loads(manifest.read_text())
     hashes = data["generations"][directory.name]
@@ -210,9 +177,9 @@ def test_unsafe_legacy_generation_blocks_upgrade_and_uninstall(installer, payloa
         assert (directory / "foreign").read_bytes() == b"keep"
 
 
-def test_failed_new_payload_keeps_legacy_generation(installer, payload, tmp_path):
+def test_failed_new_payload_keeps_legacy_generation(installer, payload, legacy_installation, tmp_path):
     prefix = tmp_path / "prefix"
-    old = legacy_installation(installer, payload, prefix)
+    old = legacy_installation(prefix)
     (payload / "NOTICE-JEMALLOC.txt").unlink()
     with pytest.raises(ValueError, match="invalid payload file"):
         installer.install(payload, prefix, False)
@@ -299,7 +266,9 @@ def test_failed_switch_keeps_old_pair(installer, payload, tmp_path, monkeypatch)
 
 
 @pytest.mark.parametrize("first_install", [True, False])
-def test_interrupt_after_pointer_switch_keeps_new_generation_and_manifest(installer, payload, tmp_path, monkeypatch, first_install):
+def test_interrupt_after_pointer_switch_keeps_new_generation_and_manifest(
+    installer, payload, tmp_path, monkeypatch, first_install,
+):
     prefix = tmp_path / "prefix"
     old = None
     if not first_install:
@@ -375,7 +344,7 @@ def test_manifest_traversal_never_deletes_foreign_file(installer, payload, tmp_p
     foreign.write_text("keep")
     manifest = prefix / "share/l2solver/manifest.json"
     data = json.loads(manifest.read_text())
-    data["generations"]["../../.."]= {}
+    data["generations"]["../../.."] = {}
     manifest.write_text(json.dumps(data))
     with pytest.raises(ValueError):
         installer.uninstall(prefix)
@@ -386,11 +355,7 @@ def test_capability_failure_does_not_publish(installer, payload, tmp_path, monke
     prefix = tmp_path / "prefix"
     installer.install(payload, prefix, False)
     old = (prefix / "bin/l2solver").resolve()
-
-    def reject(_):
-        raise OSError("file capabilities unavailable")
-
-    monkeypatch.setattr(installer, "enable_capability", reject)
+    monkeypatch.setattr(installer, "enable_capability", lambda _: (_ for _ in ()).throw(OSError("file capabilities unavailable")))
     with pytest.raises(OSError, match="capabilities unavailable"):
         installer.install(payload, prefix, True)
     assert (prefix / "bin/l2solver").resolve() == old
@@ -434,8 +399,7 @@ def test_failed_capability_revocation_keeps_owned_helper_and_manifest(
     descriptors = []
     try:
         helper, diagnostic = force_unrevoked_generation(installer, payload, prefix, monkeypatch, descriptors)
-        manifest_path = prefix / "share/l2solver/manifest.json"
-        manifest = json.loads(manifest_path.read_text())
+        manifest = json.loads((prefix / "share/l2solver/manifest.json").read_text())
         assert str(helper) in diagnostic
         assert helper.is_file() and os.fstat(descriptors[0]).st_nlink == 1
         assert helper.parent.stat().st_mode & 0o777 == 0o700
@@ -454,7 +418,10 @@ def test_failed_capability_revocation_keeps_owned_helper_and_manifest(
             os.close(descriptor)
 
 
-def prepare_quarantined_generation(installer, payload, prefix, monkeypatch):
+def test_retained_quarantined_generation_requires_retirement_before_active_selection(
+    installer, payload, tmp_path, monkeypatch,
+):
+    prefix = tmp_path / "prefix"
     original = (payload / "l2solver").read_bytes()
     installer.install(payload, prefix, False)
     old = (prefix / "bin/l2solver").resolve()
@@ -467,14 +434,7 @@ def prepare_quarantined_generation(installer, payload, prefix, monkeypatch):
     installer.install(payload, prefix, False)
     (payload / "l2solver").write_text("new executable")
     helper.parent.chmod(0o700)
-    return old, helper
 
-
-def test_retained_quarantined_generation_requires_retirement_before_active_selection(
-    installer, payload, tmp_path, monkeypatch,
-):
-    prefix = tmp_path / "prefix"
-    old, helper = prepare_quarantined_generation(installer, payload, prefix, monkeypatch)
     monkeypatch.setattr(installer, "enable_capability", lambda _: pytest.fail("retained helper must not be enabled"))
     with pytest.raises(ValueError, match="--retire-inactive"):
         installer.install(payload, prefix, True)
@@ -492,9 +452,6 @@ def test_failed_revoke_after_failed_switch_removes_temporary_pointer(installer, 
     revoke = installer.disable_capability
     replace = installer.os.replace
 
-    def enable(helper):
-        selected.append(helper)
-
     def fail_revoke(helper):
         if selected and helper == selected[0]:
             raise PermissionError("capability revocation denied")
@@ -506,7 +463,7 @@ def test_failed_revoke_after_failed_switch_removes_temporary_pointer(installer, 
         return replace(source, destination)
 
     with monkeypatch.context() as fault:
-        fault.setattr(installer, "enable_capability", enable)
+        fault.setattr(installer, "enable_capability", selected.append)
         fault.setattr(installer, "disable_capability", fail_revoke)
         fault.setattr(installer.os, "replace", fail_switch)
         with pytest.raises(ValueError, match="switch denied; rollback incomplete.*revocation denied"):
@@ -552,7 +509,7 @@ def test_interrupt_after_old_capability_removal_restores_original_xattr(installe
         if path == old_helper:
             raise KeyboardInterrupt("interrupted immediately after removal")
 
-    monkeypatch.setattr(installer, "read_capability", lambda path: capabilities.get(path))
+    monkeypatch.setattr(installer, "read_capability", capabilities.get)
     monkeypatch.setattr(installer, "disable_capability", interrupt_after_remove)
     monkeypatch.setattr(installer.os, "setxattr", lambda path, _name, value: capabilities.__setitem__(path, value))
     with pytest.raises(KeyboardInterrupt, match="interrupted immediately"):
@@ -570,8 +527,7 @@ def test_sync_failure_after_switch_reports_new_pair_is_active(installer, payload
 
     def fail_new_generation_sync(fd):
         current = prefix / "share/l2solver/current"
-        if (Path(f"/proc/self/fd/{fd}").resolve() == current.parent
-                and current.resolve().name != old.parent.name):
+        if Path(f"/proc/self/fd/{fd}").resolve() == current.parent and current.resolve().name != old.parent.name:
             raise OSError("injected directory sync failure")
         return sync(fd)
 
@@ -594,11 +550,11 @@ def test_capability_restore_failure_is_reported_as_incomplete_rollback(installer
             raise PermissionError("pointer switch denied")
         return replace(source, destination)
 
-    def fail_restore(_path, _value):
-        raise PermissionError("capability restoration denied")
-
     monkeypatch.setattr(installer.os, "replace", fail_switch)
-    monkeypatch.setattr(installer, "restore_capability", fail_restore)
+    monkeypatch.setattr(
+        installer, "restore_capability",
+        lambda _path, _value: (_ for _ in ()).throw(PermissionError("capability restoration denied")),
+    )
     with pytest.raises(ValueError, match="pointer switch denied; rollback incomplete:.*capability restoration denied"):
         installer.install(payload, prefix, False)
     assert (prefix / "bin/l2solver").resolve() == old
@@ -619,9 +575,8 @@ def test_uninstaller_requires_root_before_reading_paths(tmp_path):
 def test_uninstaller_infers_prefix_from_installed_symlink(installer, payload, tmp_path):
     prefix = tmp_path / "prefix"
     installer.install(payload, prefix, False)
-    script = prefix / "bin/l2solver-uninstall"
     # Root admission is tested separately; parser defaults must remain relocatable
-    assert installer.installed_prefix(script) == prefix
+    assert installer.installed_prefix(prefix / "bin/l2solver-uninstall") == prefix
 
 
 def test_prefix_rejects_unknown_layout(installer, tmp_path):
@@ -631,22 +586,18 @@ def test_prefix_rejects_unknown_layout(installer, tmp_path):
         installer.installed_prefix(script)
 
 
-def test_explicit_active_policy_only_targets_helper(installer, payload, tmp_path, monkeypatch):
-    enabled = []
-    monkeypatch.setattr(installer, "enable_capability", lambda path: enabled.append(path.name))
+def test_explicit_active_policy_only_targets_helper(installer, payload, fake_capabilities, tmp_path):
     installer.install(payload, tmp_path / "prefix", True)
-    assert enabled == ["l2solver-active-helper"]
+    assert [path.name for path in fake_capabilities.enabled] == ["l2solver-active-helper"]
 
 
-def test_default_reinstall_revokes_previous_helper_privilege(installer, payload, tmp_path, monkeypatch):
+def test_default_reinstall_revokes_previous_helper_privilege(installer, payload, fake_capabilities, tmp_path):
     prefix = tmp_path / "prefix"
-    monkeypatch.setattr(installer, "enable_capability", lambda _: None)
     installer.install(payload, prefix, True)
-    revoked = []
-    monkeypatch.setattr(installer, "disable_capability", lambda path: revoked.append(path))
+    fake_capabilities.ops.clear()
     installer.install(payload, prefix, False)
-    assert revoked
-    assert all(path.name == "l2solver-active-helper" for path in revoked)
+    assert fake_capabilities.revoked
+    assert all(path.name == "l2solver-active-helper" for path in fake_capabilities.revoked)
 
 
 def test_reinstall_of_earlier_generation_switches_complete_set(installer, payload, tmp_path):
@@ -661,18 +612,12 @@ def test_reinstall_of_earlier_generation_switches_complete_set(installer, payloa
     assert (prefix / "bin/l2solver").resolve() == old
 
 
-def test_uninstall_revokes_helper_authority_before_removal(installer, payload, tmp_path, monkeypatch):
+def test_uninstall_revokes_helper_authority_before_removal(installer, payload, fake_capabilities, tmp_path):
     prefix = tmp_path / "prefix"
     installer.install(payload, prefix, False)
-    revoked = []
-
-    def revoke(path):
-        assert path.is_file()
-        revoked.append(path)
-
-    monkeypatch.setattr(installer, "disable_capability", revoke)
+    fake_capabilities.ops.clear()
     installer.uninstall(prefix)
-    assert len(revoked) == 1
+    assert len(fake_capabilities.revoked) == 1
 
 
 def test_uninstall_preserves_recorded_completion_locations_when_directories_change(installer, payload, tmp_path):
@@ -692,11 +637,7 @@ def test_uninstall_preserves_recorded_completion_locations_when_directories_chan
 
 def test_completion_destinations_use_validated_discovered_paths(installer, payload, tmp_path):
     prefix = tmp_path / "prefix"
-    selected = {
-        "bash": "share/custom/bash",
-        "zsh": "share/custom/zsh",
-        "fish": "share/custom/fish",
-    }
+    selected = {"bash": "share/custom/bash", "zsh": "share/custom/zsh", "fish": "share/custom/fish"}
     installer.install(payload, prefix, False, completion_dirs=selected)
     assert (prefix / "share/custom/bash/l2solver").is_symlink()
     assert (prefix / "share/custom/zsh/_l2solver").is_symlink()
@@ -706,20 +647,12 @@ def test_completion_destinations_use_validated_discovered_paths(installer, paylo
 
 @pytest.mark.parametrize("directory", [
     "../outside", "/tmp/outside", "share/l2solver", "share/l2solver/nested",
-    "share/.l2solver-transaction", "share/.l2solver-transaction/nested",
-    "share/.l2solver-transaction-new", "share/.l2solver-transaction-new/nested",
-    "share/.l2solver-stage", "share/.l2solver-stage/nested",
-    "share/.l2solver-quarantine", "share/.l2solver-quarantine/nested",
+    *RESERVED_COMPLETION_DIRS,
 ])
 def test_unsafe_completion_dirs_rejected(installer, payload, tmp_path, directory):
     prefix = tmp_path / "prefix"
-    selected = {
-        "bash": directory,
-        "zsh": "share/zsh/site-functions",
-        "fish": "share/fish/vendor_completions.d",
-    }
     with pytest.raises(ValueError, match="unsafe completion directory"):
-        installer.install(payload, prefix, False, completion_dirs=selected)
+        installer.install(payload, prefix, False, completion_dirs=completion_selection(directory))
     assert not prefix.exists()
 
 
@@ -731,33 +664,19 @@ def test_similar_completion_dirs_allowed(installer, directory):
     assert installer.completion_directory(directory) == directory
 
 
-@pytest.mark.parametrize("directory", [
-    "share/.l2solver-transaction", "share/.l2solver-transaction/nested",
-    "share/.l2solver-transaction-new", "share/.l2solver-transaction-new/nested",
-    "share/.l2solver-stage", "share/.l2solver-stage/nested",
-    "share/.l2solver-quarantine", "share/.l2solver-quarantine/nested",
-])
-def test_reserved_completion_stops_recovery(
-    installer, payload, tmp_path, monkeypatch, directory
-):
+@pytest.mark.parametrize("directory", RESERVED_COMPLETION_DIRS)
+def test_reserved_completion_stops_recovery(installer, payload, tmp_path, monkeypatch, directory):
     prefix = tmp_path / "prefix"
     installer.install(payload, prefix, False)
     current = (prefix / "bin/l2solver").resolve()
     manifest = prefix / "share/l2solver/manifest.json"
     previous = manifest.read_bytes()
-    selected = {
-        "bash": directory,
-        "zsh": "share/zsh/site-functions",
-        "fish": "share/fish/vendor_completions.d",
-    }
 
     # Invalid requests must not trigger recovery or change an existing installation
     with monkeypatch.context() as fault:
-        fault.setattr(
-            installer, "recover", lambda *_args, **_kwargs: pytest.fail("recovery started")
-        )
+        fault.setattr(installer, "recover", lambda *_args, **_kwargs: pytest.fail("recovery started"))
         with pytest.raises(ValueError, match="unsafe completion directory"):
-            installer.install(payload, prefix, False, completion_dirs=selected)
+            installer.install(payload, prefix, False, completion_dirs=completion_selection(directory))
     assert manifest.read_bytes() == previous
     assert (prefix / "bin/l2solver").resolve() == current
 
@@ -770,68 +689,48 @@ def test_reserved_completion_stops_recovery(
 
 
 @pytest.mark.parametrize("directory", [
-    "share/.l2solver-stage", "share/.l2solver-stage/nested",
+    "share/.l2solver-stage",
+    "share/.l2solver-stage/nested",
+    "share/.l2solver-quarantine/nested",
+    f"share/.l2solver-quarantine/{'b' * 64}/nested",
 ])
-def test_legacy_stage_uninstall_reinstall(
-    installer, payload, tmp_path, monkeypatch, directory
+def test_legacy_reserved_completion_uninstall_reinstall(
+    installer, payload, install_legacy_completion, tmp_path, directory,
 ):
     prefix = tmp_path / "prefix"
-    install_legacy_completion(installer, payload, prefix, monkeypatch, directory)
-
+    install_legacy_completion(prefix, directory)
     installer.uninstall(prefix)
     assert not (prefix / "share/l2solver").exists()
-    installer.install(payload, prefix, False)
-    installer.uninstall(prefix)
-
-
-def install_legacy_completion(
-    installer, payload, prefix, monkeypatch, directory, zsh_directory=None
-):
-    selected = {
-        "bash": directory,
-        "zsh": zsh_directory or "share/zsh/site-functions",
-        "fish": "share/fish/vendor_completions.d",
-    }
-    validate = installer.completion_directory
-
-    def accept_legacy(value, *args, **kwargs):
-        if value in (directory, zsh_directory):
-            return value
-        return validate(value, *args, **kwargs)
-
-    # Build the manifest layout produced by older publishers
-    with monkeypatch.context() as legacy:
-        legacy.setattr(installer, "completion_directory", accept_legacy)
-        installer.install(payload, prefix, False, completion_dirs=selected)
-
-
-def test_legacy_stage_keeps_foreign_content(
-    installer, payload, tmp_path, monkeypatch
-):
-    prefix = tmp_path / "prefix"
-    directory = "share/.l2solver-stage/nested"
-    install_legacy_completion(installer, payload, prefix, monkeypatch, directory)
-    foreign = prefix / directory / "foreign"
-    foreign.write_text("preserve")
-
-    installer.uninstall(prefix)
-    assert foreign.read_text() == "preserve"
-    with pytest.raises(ValueError, match="foreign transaction or staging path"):
-        installer.install(payload, prefix, False)
-    assert foreign.read_text() == "preserve"
-
-
-def test_legacy_quarantine_uninstall_reinstall(
-    installer, payload, tmp_path, monkeypatch
-):
-    prefix = tmp_path / "prefix"
-    directory = "share/.l2solver-quarantine/nested"
-    install_legacy_completion(installer, payload, prefix, monkeypatch, directory)
-
-    installer.uninstall(prefix)
     assert not (prefix / directory).exists()
     installer.install(payload, prefix, False)
     installer.uninstall(prefix)
+
+
+@pytest.mark.parametrize("directory,reinstall_error", [
+    ("share/.l2solver-stage/nested", "foreign transaction or staging path"),
+    ("share/.l2solver-quarantine/nested", None),
+])
+def test_legacy_reserved_completion_keeps_foreign_content(
+    installer, payload, install_legacy_completion, tmp_path, directory, reinstall_error,
+):
+    prefix = tmp_path / "prefix"
+    install_legacy_completion(prefix, directory)
+    foreign = prefix / directory / "foreign"
+    foreign.write_text("preserve")
+    root = prefix / Path(directory).parent
+
+    installer.uninstall(prefix)
+    assert foreign.read_text() == "preserve"
+    if reinstall_error:
+        with pytest.raises(ValueError, match=reinstall_error):
+            installer.install(payload, prefix, False)
+        assert foreign.read_text() == "preserve"
+    else:
+        assert root.stat().st_mode & 0o777 == 0o755
+        installer.install(payload, prefix, False)
+        assert foreign.read_text() == "preserve"
+        assert root.stat().st_mode & 0o777 == 0o755
+        installer.uninstall(prefix)
 
 
 @pytest.mark.parametrize(
@@ -840,16 +739,12 @@ def test_legacy_quarantine_uninstall_reinstall(
     ids=("empty", "foreign", "retry"),
 )
 def test_quarantine_completion_siblings(
-    installer, payload, tmp_path, monkeypatch, foreign, interrupt
+    installer, install_legacy_completion, tmp_path, monkeypatch, foreign, interrupt,
 ):
     prefix = tmp_path / "prefix"
     generation = prefix / "share/.l2solver-quarantine" / ("f" * 64)
-    bash = generation / "bash/completions"
-    zsh = generation / "zsh/completions"
-    install_legacy_completion(
-        installer, payload, prefix, monkeypatch,
-        str(bash.relative_to(prefix)), str(zsh.relative_to(prefix)),
-    )
+    bash, zsh = generation / "bash/completions", generation / "zsh/completions"
+    install_legacy_completion(prefix, str(bash.relative_to(prefix)), str(zsh.relative_to(prefix)))
     assert (bash / installer.COMPLETION_NAMES["bash"]).is_symlink()
     assert (zsh / installer.COMPLETION_NAMES["zsh"]).is_symlink()
     foreign_file = generation / "foreign"
@@ -868,23 +763,19 @@ def test_quarantine_completion_siblings(
             fault.setattr(installer, "sync_directory", fail_sync)
             with pytest.raises(OSError, match="injected completion cleanup failure"):
                 installer.uninstall(prefix)
-        assert not bash.exists()
-        assert zsh.is_dir()
+        assert not bash.exists() and zsh.is_dir()
 
     installer.uninstall(prefix)
-
     if foreign:
         assert foreign_file.read_text() == "preserve"
         assert generation.name in installer.quarantine_generations(prefix)
     else:
-        assert not bash.exists()
-        assert not zsh.exists()
-        assert not generation.exists()
+        assert not bash.exists() and not zsh.exists() and not generation.exists()
         assert generation.name not in installer.quarantine_generations(prefix)
 
 
 def test_legacy_quarantine_keeps_generation_tree(
-    installer, payload, tmp_path, monkeypatch
+    installer, payload, install_legacy_completion, tmp_path,
 ):
     prefix = tmp_path / "prefix"
     generation = prefix / "share/.l2solver-quarantine" / ("a" * 64)
@@ -893,104 +784,57 @@ def test_legacy_quarantine_keeps_generation_tree(
     retained = generation / "retained"
     retained.write_text("evidence")
     completion = generation / "incident-data/empty-evidence"
-    directory = str(completion.relative_to(prefix))
-    install_legacy_completion(installer, payload, prefix, monkeypatch, directory)
+    install_legacy_completion(prefix, str(completion.relative_to(prefix)))
 
-    installer.uninstall(prefix)
-    assert generation.is_dir()
-    assert completion.is_dir()
-    assert retained.read_text() == "evidence"
-    installer.install(payload, prefix, False)
-    assert generation.is_dir()
-    assert completion.is_dir()
-    assert retained.read_text() == "evidence"
+    for action in (lambda: installer.uninstall(prefix), lambda: installer.install(payload, prefix, False)):
+        action()
+        assert generation.is_dir() and completion.is_dir() and retained.read_text() == "evidence"
     installer.uninstall(prefix)
 
 
-def test_legacy_quarantine_keeps_foreign_content(
-    installer, payload, tmp_path, monkeypatch
+@pytest.mark.parametrize("mode", ["conflict", "recovery"])
+def test_quarantine_conflict_or_recovery_keeps_legacy_access(
+    installer, payload, install_legacy_completion, tmp_path, monkeypatch, mode,
 ):
     prefix = tmp_path / "prefix"
-    directory = "share/.l2solver-quarantine/nested"
     root = prefix / "share/.l2solver-quarantine"
-    install_legacy_completion(installer, payload, prefix, monkeypatch, directory)
-    foreign = prefix / directory / "foreign"
-    foreign.write_text("preserve")
+    if mode == "conflict":
+        installer.install(payload, prefix, False)
+        generation = (prefix / "bin/l2solver").resolve().parent.name
+        installer.uninstall(prefix)
+        legacy_name = generation
+    else:
+        legacy_name = "e" * 64
 
-    installer.uninstall(prefix)
-    assert foreign.read_text() == "preserve"
-    assert root.stat().st_mode & 0o777 == 0o755
-    installer.install(payload, prefix, False)
-    assert foreign.read_text() == "preserve"
-    assert root.stat().st_mode & 0o777 == 0o755
-    installer.uninstall(prefix)
-
-
-def test_quarantine_conflict_keeps_legacy_access(
-    installer, payload, tmp_path, monkeypatch
-):
-    prefix = tmp_path / "prefix"
-    installer.install(payload, prefix, False)
-    generation = (prefix / "bin/l2solver").resolve().parent.name
-    installer.uninstall(prefix)
-
-    directory = f"share/.l2solver-quarantine/{generation}/nested"
-    install_legacy_completion(installer, payload, prefix, monkeypatch, directory)
+    directory = f"share/.l2solver-quarantine/{legacy_name}/nested"
+    install_legacy_completion(prefix, directory)
+    if mode == "recovery":
+        generation = (prefix / "bin/l2solver").resolve().parent.name
     completion = prefix / directory / installer.COMPLETION_NAMES["bash"]
-    root = prefix / "share/.l2solver-quarantine"
-    generation_root = root / generation
+    legacy_root = root / legacy_name
     (payload / "receipt.json").write_text('{"version": "upgraded"}')
     installer.install(payload, prefix, False)
 
-    with pytest.raises(ValueError, match="destination already exists"):
+    if mode == "conflict":
+        with pytest.raises(ValueError, match="destination already exists"):
+            installer.quarantine_inactive(prefix, generation)
+    else:
+        sync = installer.sync_directory
+
+        def fail_after_rename(path):
+            if path == root and (root / generation).exists():
+                raise OSError("injected quarantine sync failure")
+            sync(path)
+
+        with monkeypatch.context() as fault:
+            fault.setattr(installer, "sync_directory", fail_after_rename)
+            with pytest.raises(OSError, match="injected quarantine sync failure"):
+                installer.quarantine_inactive(prefix, generation)
         installer.quarantine_inactive(prefix, generation)
 
     assert root.stat().st_mode & 0o777 == 0o755
-    assert generation_root.stat().st_mode & 0o777 == 0o755
-    assert completion.resolve().read_text() == "bash"
-    installer.uninstall(prefix)
-
-
-def test_quarantine_recovery_keeps_legacy_access(
-    installer, payload, tmp_path, monkeypatch
-):
-    prefix = tmp_path / "prefix"
-    directory = f"share/.l2solver-quarantine/{'e' * 64}/nested"
-    install_legacy_completion(installer, payload, prefix, monkeypatch, directory)
-    generation = (prefix / "bin/l2solver").resolve().parent.name
-    completion = prefix / directory / installer.COMPLETION_NAMES["bash"]
-    root = prefix / "share/.l2solver-quarantine"
-    legacy_root = root / ("e" * 64)
-    (payload / "receipt.json").write_text('{"version": "upgraded"}')
-    installer.install(payload, prefix, False)
-    sync = installer.sync_directory
-
-    def fail_after_rename(path):
-        if path == root and (root / generation).exists():
-            raise OSError("injected quarantine sync failure")
-        sync(path)
-
-    with monkeypatch.context() as fault:
-        fault.setattr(installer, "sync_directory", fail_after_rename)
-        with pytest.raises(OSError, match="injected quarantine sync failure"):
-            installer.quarantine_inactive(prefix, generation)
-
-    installer.quarantine_inactive(prefix, generation)
-    assert root.stat().st_mode & 0o777 == 0o755
     assert legacy_root.stat().st_mode & 0o777 == 0o755
     assert completion.resolve().read_text() == "bash"
-    installer.uninstall(prefix)
-
-
-def test_legacy_quarantine_hash_path_reinstalls(
-    installer, payload, tmp_path, monkeypatch
-):
-    prefix = tmp_path / "prefix"
-    directory = f"share/.l2solver-quarantine/{'b' * 64}/nested"
-    install_legacy_completion(installer, payload, prefix, monkeypatch, directory)
-
-    installer.uninstall(prefix)
-    installer.install(payload, prefix, False)
     installer.uninstall(prefix)
 
 
@@ -999,17 +843,15 @@ def test_legacy_quarantine_hash_path_reinstalls(
     f"share/.l2solver-quarantine/{'d' * 64}/nested",
 ])
 def test_legacy_quarantine_upgrade_keeps_access(
-    installer, payload, tmp_path, monkeypatch, directory
+    installer, payload, install_legacy_completion, tmp_path, monkeypatch, directory,
 ):
     prefix = tmp_path / "prefix"
-    install_legacy_completion(installer, payload, prefix, monkeypatch, directory)
+    install_legacy_completion(prefix, directory)
     current = (prefix / "bin/l2solver").resolve()
     root = prefix / "share/.l2solver-quarantine"
     first_child = root / Path(directory).relative_to("share/.l2solver-quarantine").parts[0]
-    protected_paths = [root]
-    if first_child.name != "nested":
-        protected_paths.append(first_child)
-    assert all(path.stat().st_mode & 0o777 == 0o755 for path in protected_paths)
+    protected = [root] + ([first_child] if first_child.name != "nested" else [])
+    assert all(path.stat().st_mode & 0o777 == 0o755 for path in protected)
 
     (payload / "receipt.json").write_text('{"version": "upgraded"}')
     store = installer.store_transaction
@@ -1024,13 +866,12 @@ def test_legacy_quarantine_upgrade_keeps_access(
         with pytest.raises(OSError, match="injected prepared journal failure"):
             installer.install(payload, prefix, False)
     assert (prefix / "bin/l2solver").resolve() == current
-    assert all(path.stat().st_mode & 0o777 == 0o755 for path in protected_paths)
+    assert all(path.stat().st_mode & 0o777 == 0o755 for path in protected)
 
     installer.install(payload, prefix, False)
     assert (prefix / "bin/l2solver").resolve() != current
-    assert all(path.stat().st_mode & 0o777 == 0o755 for path in protected_paths)
-    completion = prefix / directory / installer.COMPLETION_NAMES["bash"]
-    assert completion.resolve().read_text() == "bash"
+    assert all(path.stat().st_mode & 0o777 == 0o755 for path in protected)
+    assert (prefix / directory / installer.COMPLETION_NAMES["bash"]).resolve().read_text() == "bash"
     installer.uninstall(prefix)
 
 
@@ -1039,10 +880,10 @@ def test_legacy_quarantine_upgrade_keeps_access(
     f"share/.l2solver-quarantine/{'c' * 64}/nested",
 ])
 def test_old_quarantine_path_reinstalls(
-    installer, payload, tmp_path, monkeypatch, directory
+    installer, payload, install_legacy_completion, tmp_path, monkeypatch, directory,
 ):
     prefix = tmp_path / "prefix"
-    install_legacy_completion(installer, payload, prefix, monkeypatch, directory)
+    install_legacy_completion(prefix, directory)
     foreign = prefix / directory / "foreign"
     foreign.write_text("preserve")
 
@@ -1055,39 +896,16 @@ def test_old_quarantine_path_reinstalls(
     installer.uninstall(prefix)
 
 
+@pytest.mark.parametrize("with_foreign", [False, True], ids=["empty", "resync-missing-child"])
 def test_stage_cleanup_resumes_after_sync_error(
-    installer, payload, tmp_path, monkeypatch
+    installer, payload, install_legacy_completion, tmp_path, monkeypatch, with_foreign,
 ):
     prefix = tmp_path / "prefix"
-    directory = "share/.l2solver-stage/nested"
     stage = prefix / "share/.l2solver-stage"
-    install_legacy_completion(installer, payload, prefix, monkeypatch, directory)
-    sync = installer.sync_directory
-
-    def fail_cleanup_sync(path):
-        if path == stage and not (stage / "nested").exists():
-            raise OSError("injected cleanup sync failure")
-        sync(path)
-
-    with monkeypatch.context() as fault:
-        fault.setattr(installer, "sync_directory", fail_cleanup_sync)
-        with pytest.raises(OSError, match="injected cleanup sync failure"):
-            installer.uninstall(prefix)
-    installer.uninstall(prefix)
-    assert not stage.exists()
-    installer.install(payload, prefix, False)
-    installer.uninstall(prefix)
-
-
-def test_stage_cleanup_resyncs_missing_child(
-    installer, payload, tmp_path, monkeypatch
-):
-    prefix = tmp_path / "prefix"
-    directory = "share/.l2solver-stage/nested"
-    stage = prefix / "share/.l2solver-stage"
-    install_legacy_completion(installer, payload, prefix, monkeypatch, directory)
+    install_legacy_completion(prefix, "share/.l2solver-stage/nested")
     foreign = stage / "foreign"
-    foreign.write_text("preserve")
+    if with_foreign:
+        foreign.write_text("preserve")
     sync = installer.sync_directory
 
     def fail_cleanup_sync(path):
@@ -1101,16 +919,17 @@ def test_stage_cleanup_resyncs_missing_child(
             installer.uninstall(prefix)
 
     synced = []
-
-    def record_sync(path):
-        synced.append(path)
-        sync(path)
-
     with monkeypatch.context() as retry:
-        retry.setattr(installer, "sync_directory", record_sync)
+        retry.setattr(installer, "sync_directory", lambda path: (synced.append(path), sync(path))[1])
         installer.uninstall(prefix)
-    assert stage in synced
-    assert foreign.read_text() == "preserve"
+
+    if with_foreign:
+        assert stage in synced
+        assert foreign.read_text() == "preserve"
+    else:
+        assert not stage.exists()
+        installer.install(payload, prefix, False)
+        installer.uninstall(prefix)
 
 
 @pytest.mark.parametrize("relative", ["../foreign/l2solver", "share/../foreign/l2solver", "share/l2solver/l2solver"])

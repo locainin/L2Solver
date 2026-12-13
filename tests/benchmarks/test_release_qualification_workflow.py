@@ -1,88 +1,68 @@
 """A successful review artifact must follow the explicit candidate checks."""
 
-import re
-from pathlib import Path
 
-ROOT = Path(__file__).resolve().parents[2]
-
-
-def test_review_upload_follows_candidate_checks_and_is_labeled_unqualified():
-    workflow = (ROOT / ".github/workflows/release-linux.yml").read_text()
-    package = workflow.index("- name: Build Linux release candidate")
-    candidate = workflow.index(
-        "- name: Check packaged executable and record blocked release work"
+def test_review_upload_follows_candidate_checks_and_is_labeled_unqualified(
+    workflow_doc, step_named, step_index,
+):
+    pkg_steps = workflow_doc["jobs"]["package"]["steps"]
+    assert (
+        step_index(pkg_steps, "Qualify delegated-scope Python cases")
+        < step_index(pkg_steps, "Build Linux release candidate")
+        < step_index(pkg_steps, "Check packaged executable and record blocked release work")
     )
-    upload = workflow.index("- name: Upload unqualified review candidate")
-    assert package < candidate < upload
-    assert "benchmarks.package_release" in workflow[package:candidate]
-    candidate_step = workflow[candidate:upload]
-    assert "benchmarks.qualification" in candidate_step
-    assert "--candidate-only" in candidate_step
-    upload_step = workflow[upload:]
-    assert "unqualified-review" in upload_step
-    assert "qualification.json" in upload_step
-    assert "l2solver-qualification/elf-*/*.txt" in upload_step
-    assert "l2solver-qualification/startup/*/stdout.log" in upload_step
-    assert "l2solver-qualification/startup/*/stderr.log" in upload_step
+    assert "benchmarks.package_release" in step_named(pkg_steps, "Build Linux release candidate")["run"]
+    candidate_run = step_named(pkg_steps, "Check packaged executable and record blocked release work")["run"]
+    assert "benchmarks.qualification" in candidate_run and "--candidate-only" in candidate_run
+
+    review = workflow_doc["jobs"]["review"]
+    assert "package" in review["needs"]
+    assert review["if"] == "github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')"
+    upload = step_named(review["steps"], "Upload unqualified review candidate")
+    assert "unqualified-review" in upload["with"]["name"]
+    for path in (
+        "qualification.json",
+        "l2solver-qualification/elf-*/*.txt",
+        "l2solver-qualification/startup/*/stdout.log",
+        "l2solver-qualification/startup/*/stderr.log",
+    ):
+        assert path in upload["with"]["path"]
 
 
-def test_candidate_upload_requires_a_version_tag_and_excludes_manual_source_checks():
-    workflow = (ROOT / ".github/workflows/release-linux.yml").read_text()
-    review_job = workflow[workflow.index("  review:\n"):]
-    condition = re.search(r"(?m)^    if: (.+)$", review_job)
-    assert condition is not None
-    assert condition.group(1) == (
-        "github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')"
-    )
+def test_workflow_validates_development_pushes_and_pull_requests(workflow_doc):
+    events = workflow_doc["on"]
+    assert events["push"] == {"branches": ["dev"], "tags": ["v*"]}
+    assert "dev" in events["pull_request"]["branches"]
+    assert "workflow_dispatch" in events
 
 
-def test_workflow_validates_development_pushes_and_pull_requests():
-    workflow = (ROOT / ".github/workflows/release-linux.yml").read_text()
-    events = workflow.split("\npermissions:", 1)[0]
-    assert re.search(r'(?m)^  push:\n    branches:\n      - "dev"\n    tags:\n      - "v\*"$', events)
-    assert re.search(r'(?m)^  pull_request:\n    branches:\n      - "dev"$', events)
-    assert re.search(r"(?m)^  workflow_dispatch:$", events)
-
-
-def test_frozen_dependency_checks_fetch_both_locked_workspaces_first():
-    workflow = (ROOT / ".github/workflows/release-linux.yml").read_text()
-    policy = workflow[workflow.index("- name: Check dependency policy"):]
-    policy = policy.split("\n      - name:", 1)[0]
-    commands = [line.strip() for line in policy.splitlines()]
+def test_frozen_dependency_checks_fetch_both_locked_workspaces_first(workflow_doc, step_named):
+    policy = step_named(workflow_doc["jobs"]["dependencies"]["steps"], "Check dependency policy")["run"]
+    commands = [line.strip() for line in policy.splitlines() if line.strip()]
     first_check = commands.index("cargo deny --frozen check")
     for command in ("cargo fetch --locked", "cargo fetch --locked --manifest-path fuzz/Cargo.toml"):
-        assert command in commands
-        assert commands.index(command) < first_check
+        assert command in commands and commands.index(command) < first_check
     assert "cargo deny --frozen --manifest-path fuzz/Cargo.toml check" in commands
 
 
-def test_namespace_permission_scope():
-    workflow = (ROOT / ".github/workflows/release-linux.yml").read_text()
-    runner = (ROOT / ".github/actions/prepare-test-runner/action.yml").read_text()
-    setup = runner[runner.index("- name: Permit isolated test namespaces"):]
-    setup = setup.split("\n      - name:", 1)[0]
+def test_namespace_permission_scope(workflow_text, runner_doc, step_named):
+    setup = step_named(runner_doc["runs"]["steps"], "Permit isolated test namespaces")["run"]
     assert "profile l2solver-ci-unshare /usr/bin/unshare flags=(unconfined)" in setup
     assert "userns," in setup
-    assert "apparmor_restrict_unprivileged_userns" not in workflow
-    assert "systemctl stop apparmor" not in workflow
+    assert "apparmor_restrict_unprivileged_userns" not in workflow_text
+    assert "systemctl stop apparmor" not in workflow_text
 
 
-def test_delegated_before_build():
-    workflow = (ROOT / ".github/workflows/release-linux.yml").read_text()
-    scopes = workflow.index("- name: Qualify delegated-scope Python cases")
-    release = workflow.index("- name: Build Linux release candidate")
-    assert scopes < release
-
-
-def test_review_workflow_runs_python_doctests_and_warning_checked_rustdoc():
-    workflow = (ROOT / ".github/workflows/release-linux.yml").read_text()
-    assert "pytest -q tests/benchmarks" in workflow
-    assert "-p subtests" in workflow
-    assert "--ignore=tests/benchmarks/test_cgroup_enforcement.py" not in workflow
-    assert "--ignore=tests/benchmarks/test_filesystem_fault_runner.py" not in workflow
-    assert "Qualify delegated-scope Python cases" in workflow
-    assert "-p Delegate=yes -p CPUQuota=100%" in workflow
-    assert "L2_TEST_DELEGATED_SCOPE=1" in workflow
-    assert "cargo test --workspace --doc --all-features --locked" in workflow
-    assert "cargo doc --workspace --all-features --no-deps --locked" in workflow
-    assert workflow.count("RUSTDOCFLAGS: -D warnings") >= 2
+def test_review_workflow_runs_python_doctests_and_warning_checked_rustdoc(workflow_text):
+    for required in (
+        "pytest -q tests/benchmarks",
+        "-p subtests",
+        "Qualify delegated-scope Python cases",
+        "-p Delegate=yes -p CPUQuota=100%",
+        "L2_TEST_DELEGATED_SCOPE=1",
+        "cargo test --workspace --doc --all-features --locked",
+        "cargo doc --workspace --all-features --no-deps --locked",
+    ):
+        assert required in workflow_text
+    assert "--ignore=tests/benchmarks/test_cgroup_enforcement.py" not in workflow_text
+    assert "--ignore=tests/benchmarks/test_filesystem_fault_runner.py" not in workflow_text
+    assert workflow_text.count("RUSTDOCFLAGS: -D warnings") >= 2
