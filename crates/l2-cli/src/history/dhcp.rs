@@ -224,72 +224,30 @@ struct Options {
     client: Option<[u8; 32]>,
     rapid: bool,
     failed: bool,
-    count: u8,
-}
-
-#[derive(Clone, Copy)]
-enum Container {
-    Message,
-    Addresses,
-    Prefixes,
-    Lease,
 }
 
 impl Options {
     fn parse(body: &[u8]) -> Option<Self> {
+        use l2_codecs::passive::{Dhcpv6Container as Container, walk_v6};
+
         let mut options = Self::default();
-        options.walk(body.get(4..)?, Container::Message)?;
-        Some(options)
-    }
-
-    // A single budget spans message, identity associations and lease options
-    fn walk(&mut self, mut data: &[u8], parent: Container) -> Option<()> {
-        while !data.is_empty() {
-            if self.count == 128 {
-                return None;
-            }
-            self.count += 1;
-            let (&[a, b, hi, lo], tail) = data.split_first_chunk::<4>()?;
-            let (value, rest) = tail.split_at_checked(usize::from(u16::from_be_bytes([hi, lo])))?;
-            self.option(parent, u16::from_be_bytes([a, b]), value)?;
-            data = rest;
-        }
-        Some(())
-    }
-
-    fn option(&mut self, parent: Container, code: u16, value: &[u8]) -> Option<()> {
-        match code {
-            1 if matches!(parent, Container::Message)
-                && self.client.is_none()
-                && value.len() >= 2 =>
-            {
-                self.client = Some(Sha256::digest(value).into());
+        walk_v6(body.get(4..)?, |parent, code, value| match code {
+            1 if parent == Container::Message && options.client.is_none() && value.len() >= 2 => {
+                options.client = Some(Sha256::digest(value).into());
                 Some(())
             }
-            14 if matches!(parent, Container::Message) && value.is_empty() && !self.rapid => {
-                self.rapid = true;
+            14 if parent == Container::Message && value.is_empty() && !options.rapid => {
+                options.rapid = true;
                 Some(())
             }
             13 => {
                 // A failed individual association is not a fully successful exchange
-                self.failed |= value.get(..2)? != [0, 0];
+                options.failed |= value.get(..2)? != [0, 0];
                 Some(())
             }
-            0 | 1 | 14 => None,
-            3..=5 | 25 | 26 => self.nested(parent, code, value),
+            1 | 14 => None,
             _ => Some(()),
-        }
-    }
-
-    fn nested(&mut self, parent: Container, code: u16, value: &[u8]) -> Option<()> {
-        let (child, fixed) = match (parent, code) {
-            (Container::Message, 3) => (Container::Addresses, 12),
-            (Container::Message, 4) => (Container::Addresses, 4),
-            (Container::Message, 25) => (Container::Prefixes, 12),
-            (Container::Addresses, 5) => (Container::Lease, 24),
-            (Container::Prefixes, 26) => (Container::Lease, 25),
-            _ => return None,
-        };
-        self.walk(value.get(fixed..)?, child)
+        })?;
+        Some(options)
     }
 }
