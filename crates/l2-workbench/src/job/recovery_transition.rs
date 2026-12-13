@@ -428,25 +428,26 @@ pub struct RecoveryTransitionSummary {
     checkpoint_omitted_transition_records: u64,
 }
 
+#[derive(Serialize)]
+struct SummaryWire<R, F> {
+    records: R,
+    #[serde(flatten)]
+    funnel: F,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    publication_attribution: Option<publication::Attribution>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    checkpoint_projection_version: Option<u32>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    checkpoint_omitted_transition_records: Option<u64>,
+}
+
 impl Serialize for RecoveryTransitionSummary {
     fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
-        #[derive(Serialize)]
-        struct Wire<'a> {
-            records: &'a [RecoveryTransitionRecord],
-            #[serde(flatten)]
-            funnel: funnel::FunnelView<'a>,
-            #[serde(skip_serializing_if = "Option::is_none")]
-            publication_attribution: Option<publication::Attribution>,
-            #[serde(skip_serializing_if = "Option::is_none")]
-            checkpoint_projection_version: Option<u32>,
-            #[serde(skip_serializing_if = "Option::is_none")]
-            checkpoint_omitted_transition_records: Option<u64>,
-        }
         let publication_attribution = publication::attribution(self, false, false);
         let publication_incomplete = publication_attribution
             .as_ref()
             .is_some_and(|coverage| !coverage.complete);
-        Wire {
+        SummaryWire {
             records: &self.records,
             funnel: self.funnel.view(publication_incomplete),
             publication_attribution,
@@ -472,31 +473,14 @@ struct CheckpointRecords<'a> {
 
 impl Serialize for CheckpointRecords<'_> {
     fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
-        use serde::ser::SerializeSeq;
-        let retained = self.records.iter().filter(|record| {
+        serializer.collect_seq(self.records.iter().filter(|record| {
             self.include_all || record.stage == RecoveryTransitionStage::Publication
-        });
-        let mut sequence = serializer.serialize_seq(Some(retained.clone().count()))?;
-        for record in retained {
-            sequence.serialize_element(record)?;
-        }
-        sequence.end()
+        }))
     }
 }
 
 impl Serialize for CheckpointSummary<'_> {
     fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
-        #[derive(Serialize)]
-        struct Wire<'a> {
-            records: CheckpointRecords<'a>,
-            #[serde(flatten)]
-            funnel: funnel::CheckpointFunnel<'a>,
-            #[serde(skip_serializing_if = "Option::is_none")]
-            publication_attribution: Option<publication::Attribution>,
-            checkpoint_projection_version: u32,
-            #[serde(skip_serializing_if = "Option::is_none")]
-            checkpoint_omitted_transition_records: Option<u64>,
-        }
         let newly_omitted = if self.include_cohorts {
             0
         } else {
@@ -510,7 +494,7 @@ impl Serialize for CheckpointSummary<'_> {
             .summary
             .checkpoint_omitted_transition_records
             .saturating_add(u64::try_from(newly_omitted).unwrap_or(u64::MAX));
-        Wire {
+        SummaryWire {
             records: CheckpointRecords {
                 records: &self.summary.records,
                 include_all: self.include_cohorts,
@@ -521,7 +505,7 @@ impl Serialize for CheckpointSummary<'_> {
                 true,
                 newly_omitted > 0,
             ),
-            checkpoint_projection_version: 1,
+            checkpoint_projection_version: Some(1),
             checkpoint_omitted_transition_records: (omitted > 0).then_some(omitted),
         }
         .serialize(serializer)

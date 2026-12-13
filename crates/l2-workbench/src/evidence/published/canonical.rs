@@ -7,10 +7,7 @@ use serde::{
     ser::{SerializeSeq, SerializeStruct},
 };
 use serde_json::Value;
-use std::{
-    collections::HashMap,
-    io::{self, Write},
-};
+use std::{collections::HashMap, io};
 
 pub(super) const HASH_DOMAIN: &[u8] = b"l2solver-export-case-v2\0";
 pub(super) const PLACEHOLDER: &str = concat!(
@@ -153,40 +150,5 @@ pub(super) struct NormalizedBlob<'a>(&'a BlobRecord<'a>);
 impl Serialize for NormalizedBlob<'_> {
     fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
         self.0.serialize_with(serializer, true)
-    }
-}
-
-pub(super) struct CountWriter<W> {
-    pub(super) inner: W,
-    pub(super) written: u64,
-    maximum: u64,
-}
-
-impl<W> CountWriter<W> {
-    pub(super) const fn new(inner: W, maximum: u64) -> Self {
-        Self {
-            inner,
-            written: 0,
-            maximum,
-        }
-    }
-}
-
-impl<W: Write> Write for CountWriter<W> {
-    fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
-        let len = u64::try_from(bytes.len()).map_err(io::Error::other)?;
-        let next = self
-            .written
-            .checked_add(len)
-            .ok_or_else(|| io::Error::other("evidence byte count overflow"))?;
-        if next > self.maximum {
-            return Err(io::Error::other("evidence stream exceeds its byte limit"));
-        }
-        let written = self.inner.write(bytes)?;
-        self.written += u64::try_from(written).map_err(io::Error::other)?;
-        Ok(written)
-    }
-    fn flush(&mut self) -> io::Result<()> {
-        self.inner.flush()
     }
 }

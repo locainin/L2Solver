@@ -7,11 +7,10 @@ mod writer;
 
 use super::super::{RecoveryCandidateState, RecoveryResourcePolicy};
 use super::{RecoveryCoordinator, RecoveryError};
-use crate::evidence::Case;
+use crate::{evidence::Case, serialization::Sha256Writer};
 use format::{AssociationRef, CandidateRef, CheckpointRef, InputRef};
 use serde_json::value::RawValue;
-use sha2::{Digest, Sha256};
-use std::io::{self, Write};
+use std::io::Write;
 
 impl RecoveryCoordinator {
     /// Check a recipe before storing it in executor-owned checkpoint metadata
@@ -158,18 +157,8 @@ impl RecoveryCoordinator {
 }
 
 fn case_digest(case: &Case) -> Result<String, RecoveryError> {
-    struct HashWriter(Sha256);
-    impl Write for HashWriter {
-        fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
-            self.0.update(bytes);
-            Ok(bytes.len())
-        }
-        fn flush(&mut self) -> io::Result<()> {
-            Ok(())
-        }
-    }
     // Stream the graph into the digest instead of retaining another Case encoding
-    let mut writer = HashWriter(Sha256::new());
+    let mut writer = Sha256Writer::new();
     serde_json::to_writer(&mut writer, case).map_err(|_| RecoveryError::InvalidCheckpoint)?;
-    Ok(format!("{:x}", writer.0.finalize()))
+    Ok(writer.finalize_hex())
 }
