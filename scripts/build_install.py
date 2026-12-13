@@ -56,7 +56,7 @@ def main():
     )
     parser.add_argument("--profile", choices=PROFILES, default="production",
                         help="CLI features: production (default) includes workbench, live, playbook and daemon; "
-                             "lean enables only live; reporting enables none. Legacy commands remain available.")
+                             "lean enables only live; reporting builds an offline CLI. The installer also packages legacy companion binaries.")
     parser.add_argument("--output", type=Path, required=True, help="new directory for payload and proposed manifest")
     parser.add_argument("--prefix", type=Path, default=Path("/usr/local"), help="intended prefix for completion suggestions; default /usr/local")
     args = parser.parse_args()

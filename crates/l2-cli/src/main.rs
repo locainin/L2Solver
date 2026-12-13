@@ -2,6 +2,7 @@
 
 #![forbid(unsafe_code)]
 
+#[cfg(any(feature = "workbench", feature = "live"))]
 mod active;
 mod aggregate;
 mod air_history;
@@ -110,6 +111,7 @@ fn run(command: &Command) -> Result<RunOutcome, Box<dyn Error>> {
     let outcome = execute(command, &mut stdout)?;
     stdout.flush().map_err(|error| -> Box<dyn Error> {
         match command {
+            #[cfg(any(feature = "workbench", feature = "live"))]
             Command::Active(_) => Box::new(l2_active_cli::Error::Output(error)),
             _ => Box::new(error),
         }
@@ -120,6 +122,7 @@ fn run(command: &Command) -> Result<RunOutcome, Box<dyn Error>> {
 fn execute(command: &Command, output: &mut impl Write) -> Result<RunOutcome, Box<dyn Error>> {
     // One dispatcher keeps exit semantics identical across compatibility aliases
     match command {
+        #[cfg(any(feature = "workbench", feature = "live"))]
         Command::Active(options) => active::run(options, output),
         Command::Operations(options) => {
             operations::run(options, output).map(|()| RunOutcome::Completed)
@@ -410,6 +413,7 @@ fn main() -> ExitCode {
                 let _ = writeln!(io::stderr().lock(), "capture interrupted");
                 return RunOutcome::Interrupted.exit_code();
             }
+            #[cfg(any(feature = "workbench", feature = "live"))]
             // Preserve the active command's structured diagnostic when selected
             if let Command::Active(options) = &command
                 && let Some(active_error) = error.downcast_ref::<l2_active_cli::Error>()

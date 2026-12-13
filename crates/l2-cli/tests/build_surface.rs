@@ -94,3 +94,10 @@ fn offline_review_has_bounded_indices_and_explicit_inputs() -> Result<(), clap::
     assert!(parse_from(["l2solver", "aggregate"]).is_err());
     Ok(())
 }
+
+#[cfg(not(any(feature = "workbench", feature = "live")))]
+#[test]
+fn reporting_build_excludes_network_operations() {
+    let root = l2_cli::arguments::command();
+    assert!(root.find_subcommand("active").is_none());
+}

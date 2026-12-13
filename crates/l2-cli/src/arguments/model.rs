@@ -438,6 +438,7 @@ pub struct DaemonOptions {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Command {
     Operations(Operations),
+    #[cfg(any(feature = "workbench", feature = "live"))]
     Active(l2_active_cli::ActiveArgs),
     Aggregate(AggregateOptions),
     #[cfg(all(target_os = "linux", feature = "daemon"))]

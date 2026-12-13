@@ -1,3 +1,4 @@
+#[cfg(any(feature = "workbench", feature = "live"))]
 #[path = "cli/active.rs"]
 mod active;
 #[cfg(feature = "workbench")]

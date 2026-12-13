@@ -16,6 +16,7 @@ workspace = true
 # Preserve the full CLI for existing installations while allowing a smaller network build
 default = ["workbench"]
 workbench = [
+    "dep:l2-active-cli",
     "dep:l2-workbench",
     "dep:ctrlc",
     "dep:flate2",
@@ -25,7 +26,7 @@ workbench = [
 ]
 playbook = ["dep:toml"]
 daemon = ["rustix/event","rustix/termios","dep:ctrlc", "ctrlc/termination", "rustix/net"]
-live = ["dep:ctrlc", "ctrlc/termination", "dep:l2-helper", "dep:l2-live", "dep:tokio", "dep:wifi-linux"]
+live = ["dep:l2-active-cli", "dep:ctrlc", "ctrlc/termination", "dep:l2-helper", "dep:l2-live", "dep:tokio", "dep:wifi-linux"]
 dev-fixtures = []
 
 [dependencies]
@@ -36,7 +37,7 @@ toml = { version = "1.1", default-features = false, features = ["std", "parse", 
 indicatif = { version = "0.18", optional = true }
 rayon = { version = "1.11", optional = true }
 flate2 = { optional = true, version = "1.1", default-features = false, features = ["zlib-rs"] }
-l2-active-cli = { version = "=0.1.0", path = "../l2-active-cli" }
+l2-active-cli = { optional = true, version = "=0.1.0", path = "../l2-active-cli" }
 l2-audit = { version = "=0.2.0", path = "../l2-audit" }
 l2-capture = { version = "=0.1.0", path = "../l2-capture" }
 l2-engine = { version = "=0.1.0", path = "../l2-engine" }
