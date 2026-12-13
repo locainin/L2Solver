@@ -359,3 +359,21 @@ fn mka_bounds_optional_sets_before_integrity_value() {
     }
     assert!(ethernet(0x888e, &[&[3, 5, 0, 68][..], &body].concat()).is_empty());
 }
+
+#[test]
+fn dhcp_option_budget_includes_padding_and_end() {
+    use l2_codecs::passive::dhcp_message_type;
+    let mut msg = vec![0; 236];
+    msg.extend([99, 130, 83, 99, 53, 1, 18]);
+    msg.extend([0; 126]);
+    msg.push(255);
+    assert_eq!(dhcp_message_type(&msg), Some(18));
+    assert_eq!(dhcp(&msg, false).get("dhcp.option_count"), Some(&1));
+    msg.pop();
+    msg.extend([0, 255]);
+    assert_eq!(dhcp_message_type(&msg), None);
+    assert!(dhcp(&msg, false).is_empty());
+    msg.truncate(240);
+    msg.extend([53, 1, 0, 255]);
+    assert_eq!(dhcp_message_type(&msg), None);
+}

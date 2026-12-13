@@ -15,37 +15,20 @@ pub(super) fn parse(kind: u16, body: &[u8]) -> Option<Fields> {
 }
 
 fn v4(data: &[u8]) -> Option<Fields> {
-    let mut rest = data.get(236..)?.strip_prefix(&[99, 130, 83, 99])?;
     let mut fields = Fields::new();
-    let mut count = 0;
-    for _ in 0..128 {
-        let (&code, tail) = rest.split_first()?;
-        rest = tail;
-        match code {
-            0 => continue,
-            255 => {
-                fields.get("dhcp.message_type")?;
-                fields.insert("dhcp.option_count", count);
-                return Some(fields);
-            }
-            _ => (),
-        }
-        let (&len, tail) = rest.split_first()?;
-        let (value, next) = tail.split_at_checked(usize::from(len))?;
-        rest = next;
-        count += 1;
-        project_v4(&mut fields, code, value)?;
-    }
-    None
+    let mut valid = true;
+    let (kind, count) = crate::passive::dhcp::walk_v4(data, |code, value| {
+        valid = valid && project_v4(&mut fields, code, value).is_some();
+    })
+    .ok()?;
+    fields.insert("dhcp.message_type", kind.into());
+    fields.insert("dhcp.option_count", count.into());
+    valid.then_some(fields)
 }
 
 // Only singleton options with a known scalar representation are retained
 fn project_v4(fields: &mut Fields, code: u8, value: &[u8]) -> Option<()> {
     let (key, value) = match code {
-        53 => {
-            let &[kind @ 1..=18] = value else { return None };
-            ("dhcp.message_type", u32::from(kind))
-        }
         51 => ("dhcp.lease_seconds", super::number(value)?),
         58 => ("dhcp.renewal_seconds", super::number(value)?),
         59 => ("dhcp.rebinding_seconds", super::number(value)?),

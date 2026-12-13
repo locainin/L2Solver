@@ -235,20 +235,9 @@ fn transaction(protocol: Protocol, scope: Scope, body: &[u8]) -> Option<(u8, Key
     let xid = body.get(4..8)?.try_into().ok()?;
     let hardware = body.get(28..44)?.try_into().ok()?;
     Some((
-        message_type(body.get(240..)?)?,
+        passive::dhcp_message_type(body)?,
         Key::V4(scope, xid, hardware),
     ))
-}
-
-fn message_type(mut options: &[u8]) -> Option<u8> {
-    loop {
-        match options {
-            [0, rest @ ..] => options = rest,
-            [53, 1, kind, ..] => return Some(*kind),
-            [_, len, tail @ ..] => options = tail.get(usize::from(*len)..)?,
-            _ => return None,
-        }
-    }
 }
 
 // Only hello packets define periodic HSRP intervals. Skip the bounded UDP header
