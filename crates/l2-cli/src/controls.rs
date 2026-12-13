@@ -21,6 +21,8 @@ struct Report<'a> {
     notice: &'static str,
     current: &'a Metadata,
     previous: Option<&'a Metadata>,
+    trend: Vec<history::Point<'a>>,
+    baseline: Option<history::Baseline<'a>>,
     controls: Vec<&'a Entry>,
     history: Option<Vec<Revision<'a>>>,
 }
@@ -32,6 +34,8 @@ struct Revision<'a> {
     control: &'a str,
     regressions: Vec<&'static str>,
     before: Option<&'a Entry>,
+    #[serde(skip)]
+    after: Option<&'a Entry>,
 }
 
 fn stage_regressions(before: &Entry, after: Option<&Entry>) -> Vec<&'static str> {
@@ -78,7 +82,8 @@ fn changes<'a>(current: &'a Snapshot, previous: &'a Snapshot) -> Vec<Revision<'a
     // The current list already holds the after image, including every source
     let mut history = Vec::new();
     for (key, before) in previous {
-        let change = match current.get(key) {
+        let after = current.get(key);
+        let change = match after {
             None => "removed",
             Some(after) if after == before => continue,
             Some(_) => "changed",
@@ -87,7 +92,8 @@ fn changes<'a>(current: &'a Snapshot, previous: &'a Snapshot) -> Vec<Revision<'a
             change,
             scope: &before.scope,
             control: &before.control,
-            regressions: regressions(before, current.get(key)),
+            regressions: regressions(before, after),
+            after,
             before: Some(before),
         });
     }
@@ -99,6 +105,7 @@ fn changes<'a>(current: &'a Snapshot, previous: &'a Snapshot) -> Vec<Revision<'a
                 control: &after.control,
                 regressions: Vec::new(),
                 before: None,
+                after: Some(after),
             });
         }
     }
@@ -112,19 +119,27 @@ pub fn run(
     format: OutputFormat,
     output: &mut impl Write,
 ) -> Result<(), Box<dyn Error>> {
-    let (metadata, current) = history::read(path)?;
-    let previous = previous.map(history::previous).transpose()?;
+    let frame = history::read(path)?;
+    let (metadata, current) = &frame;
+    let series = previous
+        .map(|path| history::History::read(path, &frame))
+        .transpose()?
+        .unwrap_or_default();
+    let previous = series.frames.last();
+    let (trend, history) = series.trend(&frame);
     let report = Report {
         schema: if metadata.as_of.is_some() {
             "control-report-v2"
         } else {
             "control-report-v1"
         },
-        current: &metadata,
-        previous: previous.as_ref().map(|(meta, _)| meta),
+        current: metadata,
+        trend,
+        baseline: series.baseline(&frame),
+        previous: previous.map(|(meta, _)| meta),
         notice: NOTICE,
         controls: current.values().collect(),
-        history: previous.as_ref().map(|(_, old)| changes(&current, old)),
+        history,
     };
     match format {
         OutputFormat::Json => {
@@ -147,11 +162,58 @@ fn render(report: &Report<'_>, output: &mut impl Write) -> io::Result<()> {
     if let Some(previous) = report.previous {
         render_metadata("previous", previous, output)?;
     }
+    render_trend(&report.trend, output)?;
+    if let Some(base) = &report.baseline {
+        render_baseline(base, output)?;
+    }
     for control in &report.controls {
         render_control(control, output)?;
     }
     if let Some(history) = &report.history {
         render_history(history, output)?;
+    }
+    Ok(())
+}
+
+fn render_trend(points: &[history::Point<'_>], output: &mut impl Write) -> io::Result<()> {
+    if points.len() > 1 {
+        writeln!(output, "Historical trend")?;
+        for point in points {
+            render_metadata("snapshot", point.metadata, output)?;
+            writeln!(
+                output,
+                "  complete={} incomplete={} conflicts={}",
+                point.complete, point.incomplete, point.conflicts
+            )?;
+            for rule in &point.policy_changes {
+                writeln!(
+                    output,
+                    "  policy {}/{} required=[{}] -> [{}]",
+                    rule.scope,
+                    rule.control,
+                    rule.before.join(","),
+                    rule.after.join(",")
+                )?;
+            }
+            if let (Some(changed), Some(regressed)) = (point.changed, point.regressed) {
+                writeln!(output, "  changed={changed} regressed={regressed}")?;
+            }
+        }
+    }
+    Ok(())
+}
+
+fn render_baseline(base: &history::Baseline<'_>, output: &mut impl Write) -> io::Result<()> {
+    render_metadata("Approved baseline", base.metadata, output)?;
+    writeln!(output, "  regressions={}", base.regressions.len())?;
+    for loss in &base.regressions {
+        writeln!(
+            output,
+            "  {}/{} {}",
+            loss.scope,
+            loss.control,
+            loss.reasons.join(",")
+        )?;
     }
     Ok(())
 }

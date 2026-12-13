@@ -474,6 +474,99 @@ fn compares_revalidated_reports() -> Result<()> {
 }
 
 #[test]
+fn separates_approved_baseline_from_latest() -> Result<()> {
+    let mut base = policy();
+    *base.pointer_mut("/as_of").ok_or("/as_of")? = json!(80);
+    *base.pointer_mut("/claims").ok_or("/claims")? =
+        json!([claim("a", "verified", "enabled", "review")]);
+    *base
+        .pointer_mut("/profiles/1/version")
+        .ok_or("/profiles/1/version")? = json!(1);
+    let mut latest = policy();
+    *latest.pointer_mut("/as_of").ok_or("/as_of")? = json!(90);
+    let series =
+        json!({"schema":"control-history-v1","approved_as_of":80,"snapshots":[base,latest]})
+            .to_string();
+    let current = policy();
+    let result = report(&current, Some(&series))?;
+    assert_eq!(result.pointer("/history").ok_or("/history")?, &json!([]));
+    assert_eq!(
+        result
+            .pointer("/baseline/regressions/0/reasons")
+            .ok_or("/baseline/regressions/0/reasons")?,
+        &json!(["verified_lost"])
+    );
+    assert_eq!(
+        result
+            .pointer("/trend/0/metadata/lineage/1/version")
+            .ok_or("/trend/0/metadata/lineage/1/version")?,
+        1
+    );
+    assert_eq!(
+        result
+            .pointer("/trend/1/regressed")
+            .ok_or("/trend/1/regressed")?,
+        1
+    );
+    assert_eq!(
+        result
+            .pointer("/trend/2/regressed")
+            .ok_or("/trend/2/regressed")?,
+        0
+    );
+    let html = String::from_utf8(run(&current.to_string(), Some(&series), "html")?.stdout)?;
+    for term in [
+        "<table>",
+        "Evidence requirements",
+        "Approved baseline",
+        "verified_lost",
+        "Historical trend",
+    ] {
+        assert!(html.contains(term), "{term}");
+    }
+    for bad in [
+        series.replace("80", "100"),
+        series.replace("90", "80"),
+        series.replace("\"approved_as_of\":80", "\"approved_as_of\":79"),
+    ] {
+        let output = run(&current.to_string(), Some(&bad), "json")?;
+        assert!(!output.status.success() && output.stdout.is_empty());
+    }
+    Ok(())
+}
+
+#[test]
+fn detects_policy_drift_without_assuming_enabled_is_better() -> Result<()> {
+    let mut base = policy();
+    *base.get_mut("as_of").ok_or("time")? = json!(99);
+    *base.pointer_mut("/claims/0/state").ok_or("state")? = json!("disabled");
+    *base
+        .pointer_mut("/profiles/1/rules/0/required")
+        .ok_or("required")? = json!(["declared", "observed", "verified"]);
+    let series =
+        json!({"schema":"control-history-v1","approved_as_of":99,"snapshots":[base]}).to_string();
+    let current = policy();
+    let result = report(&current, Some(&series))?;
+    assert_eq!(
+        result.pointer("/baseline/regressions/0/reasons"),
+        Some(&json!(["requirement_removed", "observed_changed"]))
+    );
+    assert_eq!(
+        result.pointer("/trend/1/policy_changes/0/before"),
+        Some(&json!(["declared", "observed", "verified"]))
+    );
+    assert_eq!(
+        result.pointer("/trend/1/policy_changes/0/after"),
+        Some(&json!(["observed", "verified"]))
+    );
+    assert_eq!(
+        report(&current, Some(&result.to_string()))?.get("baseline"),
+        Some(&Value::Null)
+    );
+    Ok(())
+}
+
+#[test]
 fn renders_event_provenance() -> Result<()> {
     let export = json!({"schema":"control-events-v1","as_of":100,"events":[event("switch",100)]});
     for format in ["text", "html"] {
@@ -504,6 +597,26 @@ fn rejects_inconsistent_saved_evidence() -> Result<()> {
             "{field}"
         );
         assert!(!String::from_utf8(output.stderr)?.contains("private-value"));
+    }
+    Ok(())
+}
+
+#[test]
+fn history_requires_bounded_dated_snapshots() -> Result<()> {
+    let input = policy();
+    for frames in [
+        json!([]),
+        json!([snapshot(&[])]),
+        json!([input]),
+        json!(
+            (0..65)
+                .map(|at| json!({"schema":"control-events-v1","as_of":at,"events":[]}))
+                .collect::<Vec<_>>()
+        ),
+    ] {
+        let series = json!({"schema":"control-history-v1","snapshots":frames});
+        let output = run(&input.to_string(), Some(&series.to_string()), "json")?;
+        assert!(!output.status.success() && output.stdout.is_empty());
     }
     Ok(())
 }
