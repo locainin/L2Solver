@@ -5,7 +5,12 @@ use sha2::{Digest, Sha256};
 /// Hash exact byte contents without assigning meaning or source authenticity
 #[must_use]
 pub fn sha256(bytes: &[u8]) -> String {
-    format!("{:x}", Sha256::digest(bytes))
+    let digest = Sha256::digest(bytes);
+    let mut hex = [0_u8; 64];
+    for (pair, byte) in hex.as_chunks_mut::<2>().0.iter_mut().zip(digest) {
+        *pair = [hex_digit(byte >> 4), hex_digit(byte & 0x0f)];
+    }
+    String::from_utf8(hex.to_vec()).unwrap_or_default()
 }
 
 pub fn sha256_matches(bytes: &[u8], digest: &str) -> bool {

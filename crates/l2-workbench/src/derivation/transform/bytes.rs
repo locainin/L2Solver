@@ -20,16 +20,31 @@ pub(super) fn xor_repeat<A: Admission>(
     }
     check_output_size(input.len(), budget)?;
     let key_length = key.len();
-    // Reduce the caller offset before adding each input position
-    let phase = offset % key_length;
     let mut output = Buffer::with_capacity(input.len(), admission)?;
-    for (position, byte) in input.iter().copied().enumerate() {
-        let key_index = (phase + position % key_length) % key_length;
-        let key_byte = key
-            .get(key_index)
-            .copied()
-            .ok_or(StepFailure::EmptyXorKey)?;
-        output.bytes.push(byte ^ key_byte);
+    if let [single] = key {
+        output.bytes.extend(input.iter().map(|byte| byte ^ *single));
+        return Ok(output);
+    }
+    // Reduce the caller offset once, then XOR aligned chunks without per-byte division
+    let phase = offset % key_length;
+    let (prefix_in, rest_in) = if phase == 0 {
+        (&[][..], input)
+    } else {
+        let prefix_len = (key_length - phase).min(input.len());
+        input
+            .split_at_checked(prefix_len)
+            .ok_or(StepFailure::EmptyXorKey)?
+    };
+    if !prefix_in.is_empty() {
+        let prefix_key = key.get(phase..).ok_or(StepFailure::EmptyXorKey)?;
+        output
+            .bytes
+            .extend(prefix_in.iter().zip(prefix_key).map(|(b, k)| b ^ k));
+    }
+    for chunk in rest_in.chunks(key_length) {
+        output
+            .bytes
+            .extend(chunk.iter().zip(key).map(|(b, k)| b ^ k));
     }
     Ok(output)
 }

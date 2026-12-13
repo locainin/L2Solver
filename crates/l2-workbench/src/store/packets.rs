@@ -3,11 +3,135 @@ use crate::evidence::SourceRange;
 use l2_capture::{CaptureLocator, CapturedFrame};
 use rusqlite::{Connection, Row, params};
 use sha2::{Digest, Sha256};
-use std::{
-    fs::File,
-    io::{Read, Seek, SeekFrom},
-    path::Path,
-};
+use std::{collections::HashMap, fs::File, io, path::Path};
+
+const CONTEXT_CACHE_ENTRIES: usize = 4096;
+
+pub(super) struct FrameRow {
+    pub(super) packet: Packet,
+    original_length: u32,
+    ticks: Option<Vec<u8>>,
+    framing_offset: u64,
+    format: u32,
+    context_id: i64,
+    digest: Vec<u8>,
+}
+
+#[derive(Default)]
+pub(super) struct ContextCache {
+    last: Option<(i64, Context)>,
+    entries: HashMap<i64, Context>,
+}
+
+impl ContextCache {
+    pub(super) fn get(&mut self, connection: &Connection, id: i64) -> Result<&Context> {
+        if self.last.as_ref().is_none_or(|(last_id, _)| *last_id != id) {
+            if !self.entries.contains_key(&id) {
+                let raw: String = connection
+                    .prepare_cached("SELECT value FROM contexts WHERE id=?1")?
+                    .query_row([id], |row| row.get(0))?;
+                let parsed: Context = serde_json::from_str(&raw)?;
+                if self.entries.len() == CONTEXT_CACHE_ENTRIES {
+                    self.entries.clear();
+                }
+                self.entries.insert(id, parsed);
+            }
+            let context = self
+                .entries
+                .get(&id)
+                .ok_or_else(|| invalid("indexed packet context is missing"))?;
+            self.last = Some((id, context.clone()));
+        }
+        self.last
+            .as_ref()
+            .map(|(_, cached)| cached)
+            .ok_or_else(|| invalid("indexed packet context is missing"))
+    }
+}
+
+pub(super) struct FrameReader {
+    file: File,
+    file_len: u64,
+}
+
+impl FrameReader {
+    pub(super) fn open(directory: &Path, source: &str) -> Result<Self> {
+        let file = source_file(directory, source)?;
+        let file_len = file.metadata().map_or(0, |metadata| metadata.len());
+        Ok(Self { file, file_len })
+    }
+
+    pub(super) fn read_frame(
+        &mut self,
+        connection: &Connection,
+        contexts: &mut ContextCache,
+        row: &FrameRow,
+    ) -> Result<CapturedFrame> {
+        let end = row
+            .packet
+            .range
+            .offset
+            .checked_add(row.packet.range.length)
+            .filter(|_| row.packet.range.length <= u64::from(l2_pcap::MAX_FRAME_LENGTH))
+            .ok_or_else(|| invalid("indexed frame range exceeds its retained source"))?;
+        if end > self.file_len {
+            self.file_len = self.file.metadata().map_or(0, |metadata| metadata.len());
+            if end > self.file_len {
+                return Err(invalid("indexed frame range exceeds its retained source"));
+            }
+        }
+        let locator = match row.format {
+            0 => CaptureLocator::ClassicPcap {
+                record_offset: row.framing_offset,
+                data_offset: row.packet.range.offset,
+            },
+            2 | 3 | 6 => CaptureLocator::PcapNg {
+                block_offset: row.framing_offset,
+                data_offset: row.packet.range.offset,
+                block_type: row.format,
+            },
+            _ => return Err(invalid("unsupported indexed packet framing")),
+        };
+        let context = contexts.get(connection, row.context_id)?;
+        let metadata = context.metadata(row.original_length, row.ticks.as_deref(), locator)?;
+        let bytes = self.read_bytes_at(row.packet.range.offset, row.packet.range.length, end)?;
+        // Each export is bound to the exact packet bytes retained during source acquisition
+        if Sha256::digest(&bytes).as_slice() != row.digest.as_slice() {
+            return Err(invalid(
+                "retained packet bytes changed after source acquisition",
+            ));
+        }
+        Ok(CapturedFrame::new(bytes, metadata)?)
+    }
+
+    fn read_bytes_at(&mut self, offset: u64, length: u64, end: u64) -> Result<Vec<u8>> {
+        let mut bytes = vec![0; usize::try_from(length)?];
+        #[cfg(unix)]
+        let read_result = {
+            use std::os::unix::fs::FileExt;
+            self.file.read_exact_at(&mut bytes, offset)
+        };
+        #[cfg(not(unix))]
+        let read_result = {
+            use std::io::{Read, Seek, SeekFrom};
+            self.file
+                .seek(SeekFrom::Start(offset))
+                .and_then(|_| self.file.read_exact(&mut bytes))
+        };
+        match read_result {
+            Ok(()) => Ok(bytes),
+            Err(error) if error.kind() == io::ErrorKind::UnexpectedEof => {
+                self.file_len = self.file.metadata().map_or(0, |metadata| metadata.len());
+                if end > self.file_len {
+                    Err(invalid("indexed frame range exceeds its retained source"))
+                } else {
+                    Err(error.into())
+                }
+            }
+            Err(error) => Err(error.into()),
+        }
+    }
+}
 
 pub(super) fn packet_row(row: &Row<'_>) -> rusqlite::Result<Packet> {
     let source_id: String = row.get(0)?;
@@ -25,72 +149,24 @@ pub(super) fn packet_row(row: &Row<'_>) -> rusqlite::Result<Packet> {
     })
 }
 
+pub(super) fn frame_row(row: &Row<'_>) -> rusqlite::Result<FrameRow> {
+    Ok(FrameRow {
+        packet: packet_row(row)?,
+        original_length: row.get(5)?,
+        ticks: row.get(6)?,
+        framing_offset: row.get(7)?,
+        format: row.get(8)?,
+        context_id: row.get(9)?,
+        digest: row.get(10)?,
+    })
+}
+
 pub(super) fn source_file(directory: &Path, source: &str) -> Result<File> {
     let digest = source
         .strip_prefix("sha256:")
         .filter(|digest| crate::hashing::is_sha256_digest(digest))
         .ok_or_else(|| invalid("invalid indexed source hash"))?;
     paths::regular(&directory.join(format!("{digest}.pcap")))
-}
-
-pub(super) fn read_frame(
-    connection: &Connection,
-    file: &mut File,
-    packet: &Packet,
-) -> Result<CapturedFrame> {
-    // Stable parameter types let SQLite reuse this fixed STAT4 query plan for every frame
-    let (original, ticks, framing, format, context, digest): (
-        u32,
-        Option<Vec<u8>>,
-        u64,
-        u32,
-        String,
-        Vec<u8>,
-    ) = connection
-        .prepare_cached("SELECT p.original_length,p.ticks,p.framing_offset,p.format,c.value,p.sha256 FROM packets p JOIN sources s ON s.id=p.source JOIN contexts c ON c.id=p.context WHERE s.sha256=CAST(?1 AS TEXT) AND p.number=CAST(?2 AS INTEGER)")?
-        .query_row(params![packet.source_id, packet.number], |row| {
-            Ok((
-                row.get(0)?,
-                row.get(1)?,
-                row.get(2)?,
-                row.get(3)?,
-                row.get(4)?,
-                row.get(5)?,
-            ))
-        })?;
-    if packet.range.length > u64::from(l2_pcap::MAX_FRAME_LENGTH)
-        || packet
-            .range
-            .offset
-            .checked_add(packet.range.length)
-            .is_none_or(|end| end > file.metadata().map_or(0, |metadata| metadata.len()))
-    {
-        return Err(invalid("indexed frame range exceeds its retained source"));
-    }
-    let locator = match format {
-        0 => CaptureLocator::ClassicPcap {
-            record_offset: framing,
-            data_offset: packet.range.offset,
-        },
-        2 | 3 | 6 => CaptureLocator::PcapNg {
-            block_offset: framing,
-            data_offset: packet.range.offset,
-            block_type: format,
-        },
-        _ => return Err(invalid("unsupported indexed packet framing")),
-    };
-    let context: Context = serde_json::from_str(&context)?;
-    let metadata = context.metadata(original, ticks.as_deref(), locator)?;
-    file.seek(SeekFrom::Start(packet.range.offset))?;
-    let mut bytes = vec![0; usize::try_from(packet.range.length)?];
-    file.read_exact(&mut bytes)?;
-    // Each export is bound to the exact packet bytes retained during source acquisition
-    if Sha256::digest(&bytes).as_slice() != digest.as_slice() {
-        return Err(invalid(
-            "retained packet bytes changed after source acquisition",
-        ));
-    }
-    Ok(CapturedFrame::new(bytes, metadata)?)
 }
 
 // Both lookups return the same source columns before any flow-specific fields
@@ -146,12 +222,13 @@ impl Store {
     /// # Errors
     /// Rejects missing packets, invalid ranges, and unavailable source files
     pub fn frame(&self, source: &str, number: u32) -> Result<CapturedFrame> {
-        let packet = self.packet(source, number)?;
-        read_frame(
-            &self.connection,
-            &mut source_file(&self.sources.path(), source)?,
-            &packet,
-        )
+        let row = self
+            .connection
+            .prepare_cached("SELECT s.sha256,p.number,p.offset,p.length,p.flow,p.original_length,p.ticks,p.framing_offset,p.format,p.context,p.sha256 FROM packets p JOIN sources s ON s.id=p.source WHERE s.sha256=CAST(?1 AS TEXT) AND p.number=CAST(?2 AS INTEGER)")?
+            .query_row(params![source, number], frame_row)?;
+        let mut reader = FrameReader::open(&self.sources.path(), source)?;
+        let mut contexts = ContextCache::default();
+        reader.read_frame(&self.connection, &mut contexts, &row)
     }
 
     /// Stream every original packet reference for one bidirectional tuple
@@ -181,14 +258,19 @@ impl Store {
         mut visitor: impl FnMut(Packet, CapturedFrame) -> Result<()>,
     ) -> Result<()> {
         let (source, _) = self.flow_source(flow)?;
-        let mut file = source_file(&self.sources.path(), &source.source_id)?;
-        self.visit_flow_packets(flow, |packet| {
-            if packet.source_id != source.source_id {
+        let mut reader = FrameReader::open(&self.sources.path(), &source.source_id)?;
+        let mut contexts = ContextCache::default();
+        let mut statement = self.connection.prepare("SELECT s.sha256,p.number,p.offset,p.length,p.flow,p.original_length,p.ticks,p.framing_offset,p.format,p.context,p.sha256 FROM packets p JOIN sources s ON s.id=p.source WHERE p.flow=?1 ORDER BY p.number")?;
+        let mut rows = statement.query([flow])?;
+        while let Some(row) = rows.next()? {
+            let row = frame_row(row)?;
+            if row.packet.source_id != source.source_id {
                 return Err(invalid("indexed flow crosses retained capture sources"));
             }
-            let frame = read_frame(&self.connection, &mut file, &packet)?;
-            visitor(packet, frame)
-        })
+            let frame = reader.read_frame(&self.connection, &mut contexts, &row)?;
+            visitor(row.packet, frame)?;
+        }
+        Ok(())
     }
 }
 
@@ -201,26 +283,27 @@ impl Store {
         &self,
         mut visitor: impl FnMut(Packet, CapturedFrame) -> Result<()>,
     ) -> Result<()> {
-        let mut statement=self.connection.prepare("SELECT s.sha256,p.number,p.offset,p.length,p.flow FROM packets p JOIN sources s ON s.id=p.source ORDER BY p.source,p.number")?;
+        let mut statement = self.connection.prepare("SELECT s.sha256,p.number,p.offset,p.length,p.flow,p.original_length,p.ticks,p.framing_offset,p.format,p.context,p.sha256 FROM packets p JOIN sources s ON s.id=p.source ORDER BY p.source,p.number")?;
         let mut rows = statement.query([])?;
-        let mut current: Option<(String, File)> = None;
+        let mut current: Option<(String, FrameReader)> = None;
+        let mut contexts = ContextCache::default();
         while let Some(row) = rows.next()? {
-            let packet = packet_row(row)?;
+            let row = frame_row(row)?;
             if current
                 .as_ref()
-                .is_none_or(|(source, _)| source != &packet.source_id)
+                .is_none_or(|(source, _)| source != &row.packet.source_id)
             {
                 current = Some((
-                    packet.source_id.clone(),
-                    source_file(&self.sources.path(), &packet.source_id)?,
+                    row.packet.source_id.clone(),
+                    FrameReader::open(&self.sources.path(), &row.packet.source_id)?,
                 ));
             }
-            let file = &mut current
+            let reader = &mut current
                 .as_mut()
                 .ok_or_else(|| invalid("retained source is unavailable"))?
                 .1;
-            let frame = read_frame(&self.connection, file, &packet)?;
-            visitor(packet, frame)?;
+            let frame = reader.read_frame(&self.connection, &mut contexts, &row)?;
+            visitor(row.packet, frame)?;
         }
         Ok(())
     }

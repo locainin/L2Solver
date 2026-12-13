@@ -6,14 +6,17 @@ use crate::evidence::SourceRange;
 use l2_audit::ForensicScope;
 use l2_capture::{CapturedFrame, EvidenceSourceId};
 use l2_core::FrameField;
-use l2_discovery::{dns::DnsMessage, ip_packet_from_payload, link::decode_network_frame};
+use l2_discovery::{
+    NetworkAddress, dns::DnsMessage, ip_packet_from_payload, link::decode_network_frame,
+};
 use rusqlite::{Connection, params};
 use serde_json::Value;
 use std::{net::IpAddr, str::FromStr};
 
+#[derive(Clone, Copy)]
 pub(super) struct PacketFacts {
     scope: Option<i64>,
-    addresses: Option<[Vec<u8>; 2]>,
+    addresses: Option<[NetworkAddress; 2]>,
 }
 
 #[derive(Clone, Copy)]
@@ -45,7 +48,12 @@ pub(super) fn observe_packet(
     insert_fact(connection, SharedFactKind::PacketBytes, digest, location)?;
     if let Some(addresses) = facts.addresses {
         for address in addresses {
-            insert_fact(connection, SharedFactKind::IpAddress, &address, location)?;
+            insert_fact(
+                connection,
+                SharedFactKind::IpAddress,
+                flows::address_slice(&address),
+                location,
+            )?;
         }
     }
     Ok(())
@@ -60,7 +68,7 @@ pub(super) fn packet_facts(
     if let Some(transport) = transport {
         return Ok(PacketFacts {
             scope: Some(transport.scope),
-            addresses: Some([transport.source.clone(), transport.destination.clone()]),
+            addresses: Some([transport.source, transport.destination]),
         });
     }
     let Some(decoded) = decode_network_frame(frame.metadata().link_type(), frame.bytes()) else {
@@ -80,12 +88,7 @@ pub(super) fn packet_facts(
         }
         Some(FrameField::Length(_)) | None => None,
     };
-    let addresses = ip.map(|ip| {
-        [
-            flows::address_bytes(ip.source),
-            flows::address_bytes(ip.destination),
-        ]
-    });
+    let addresses = ip.map(|ip| [ip.source, ip.destination]);
     Ok(PacketFacts {
         scope: Some(scope),
         addresses,

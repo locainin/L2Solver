@@ -53,14 +53,7 @@ pub fn discover_case_with_view(
         nodes,
         identity,
         omitted_empty_sample_ids,
-    } = select_nodes(
-        case,
-        node_ids,
-        view,
-        plan.max_input_bytes,
-        &index.nodes,
-        &index.blobs,
-    )?;
+    } = select_nodes(case, node_ids, view, plan.max_input_bytes)?;
     let samples = collect_samples(nodes, view, &index)?;
     match identity {
         Some((direction, local_identity)) => discover_for_cohort(
@@ -94,14 +87,7 @@ pub fn discover_case_to_store(
         nodes,
         identity,
         omitted_empty_sample_ids,
-    } = select_nodes(
-        case,
-        node_ids,
-        view,
-        plan.max_input_bytes,
-        &index.nodes,
-        &index.blobs,
-    )?;
+    } = select_nodes(case, node_ids, view, plan.max_input_bytes)?;
     let samples = collect_samples(nodes, view, &index)?;
     let mut writer = StoreWriter::create(directory, options)?;
     let report = match identity {
@@ -136,14 +122,7 @@ pub fn replay_case_candidate(
     let index = CaseIndex::new(case);
     let CaseSelection {
         nodes, identity, ..
-    } = select_nodes(
-        case,
-        node_ids,
-        view,
-        plan.max_input_bytes,
-        &index.nodes,
-        &index.blobs,
-    )?;
+    } = select_nodes(case, node_ids, view, plan.max_input_bytes)?;
     let samples = collect_samples(nodes, view, &index)?;
     let replay_identity = if let Some((direction, local_identity)) = identity {
         let source_scope = samples
@@ -168,8 +147,7 @@ pub fn replay_case_candidate(
 }
 
 struct CaseIndex<'a> {
-    nodes: HashMap<u64, &'a Node>,
-    blobs: HashMap<&'a str, &'a Blob>,
+    case: &'a Case,
     packet_episodes: HashMap<u64, Vec<u64>>,
     mapped_by: HashMap<u64, Vec<u64>>,
     contains: HashMap<u64, Vec<u64>>,
@@ -191,28 +169,18 @@ impl<'a> CaseIndex<'a> {
     }
 
     fn build(case: &'a Case, scope: IndexScope) -> Self {
-        let nodes: HashMap<_, _> = case.nodes().iter().map(|node| (node.id, node)).collect();
-        let blobs: HashMap<_, _> = case
-            .blobs()
-            .iter()
-            .map(|blob| (blob.id.as_str(), blob))
-            .collect();
-        let episode_ids: HashSet<_> = match scope {
-            IndexScope::Context => case
-                .nodes()
-                .iter()
-                .filter(|node| node.kind == "tcp_episode")
-                .map(|node| node.id)
-                .collect(),
-            IndexScope::Mappings => HashSet::new(),
-        };
         let mut packet_episodes: HashMap<u64, Vec<u64>> = HashMap::new();
         let mut mapped_by: HashMap<u64, Vec<u64>> = HashMap::new();
         let mut contains: HashMap<u64, Vec<u64>> = HashMap::new();
         // Build child-oriented indexes once so selected samples do not rescan all graph edges
         for edge in case.edges() {
             match edge.relation.as_str() {
-                "supports" if episode_ids.contains(&edge.to) => {
+                "supports"
+                    if matches!(scope, IndexScope::Context)
+                        && case
+                            .node(edge.to)
+                            .is_some_and(|node| node.kind == "tcp_episode") =>
+                {
                     let members = packet_episodes.entry(edge.from).or_default();
                     if !members.contains(&edge.to) {
                         members.push(edge.to);
@@ -226,8 +194,7 @@ impl<'a> CaseIndex<'a> {
             }
         }
         Self {
-            nodes,
-            blobs,
+            case,
             packet_episodes,
             mapped_by,
             contains,
@@ -246,21 +213,16 @@ fn select_nodes(
     node_ids: &[u64],
     view: DiscoveryView,
     max_input_bytes: usize,
-    nodes: &HashMap<u64, &Node>,
-    blobs: &HashMap<&str, &Blob>,
 ) -> Result<CaseSelection, DiscoveryError> {
     let selected_cohort = if node_ids.len() == 1 {
         let Some(node_id) = node_ids.first().copied() else {
             return Err(DiscoveryError::InvalidSelection);
         };
-        nodes
-            .get(&node_id)
+        case.node(node_id)
             .filter(|node| node.kind == "carrier_endpoint_cohort")
-            .copied()
     } else {
         if node_ids.iter().any(|id| {
-            nodes
-                .get(id)
+            case.node(*id)
                 .is_some_and(|node| node.kind == "carrier_endpoint_cohort")
         }) {
             return Err(DiscoveryError::InvalidSelection);
@@ -268,7 +230,7 @@ fn select_nodes(
         None
     };
     if let Some(cohort) = selected_cohort {
-        let selection = cohort::members(case, cohort, nodes, blobs, view, max_input_bytes)?;
+        let selection = cohort::members(case, cohort, view, max_input_bytes)?;
         return Ok(CaseSelection {
             nodes: selection.packets,
             identity: Some((selection.direction, selection.local_identity)),
@@ -318,9 +280,8 @@ fn collect_samples<'a>(
             return Err(DiscoveryError::UnsupportedNodeKind { node_id });
         }
         let context = case_context(
+            index.case,
             node,
-            &index.nodes,
-            &index.blobs,
             &index.packet_episodes,
             &index.contains,
             &mapped.mappings,
@@ -408,14 +369,13 @@ fn mapped_node_indexed<'a>(
     coverage: MappingCoverage,
 ) -> Result<MappedNode<'a>, DiscoveryError> {
     let node = index
-        .nodes
-        .get(&node_id)
-        .copied()
+        .case
+        .node(node_id)
         .ok_or(DiscoveryError::MissingNode { node_id })?;
     let blob = node
         .blob
         .as_deref()
-        .and_then(|blob_id| index.blobs.get(blob_id).copied())
+        .and_then(|blob_id| index.case.blob(blob_id))
         .ok_or(DiscoveryError::MissingBlob { node_id })?;
     let mappings = case_mappings(node, blob, index)?;
     match coverage {
@@ -550,9 +510,8 @@ fn case_mappings(
 ) -> Result<Vec<DiscoveryMapping>, DiscoveryError> {
     let mappings = if let Some(receipt_id) = unique_mapping_receipt(node.id, index)? {
         let receipt_node = index
-            .nodes
-            .get(&receipt_id)
-            .copied()
+            .case
+            .node(receipt_id)
             .ok_or(DiscoveryError::InvalidCaseMapping { node_id: node.id })?;
         if receipt_node.kind != "byte_mapping_receipt" {
             return Err(DiscoveryError::InvalidCaseMapping { node_id: node.id });
@@ -562,9 +521,8 @@ fn case_mappings(
             .as_deref()
             .ok_or(DiscoveryError::InvalidCaseMapping { node_id: node.id })?;
         let receipt_blob = index
-            .blobs
-            .get(receipt_blob_id)
-            .copied()
+            .case
+            .blob(receipt_blob_id)
             .ok_or(DiscoveryError::InvalidCaseMapping { node_id: node.id })?;
         serde_json::from_slice::<Vec<DiscoveryMapping>>(&receipt_blob.bytes)
             .map_err(|_| DiscoveryError::InvalidCaseMapping { node_id: node.id })?

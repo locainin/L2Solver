@@ -170,9 +170,7 @@ fn resolve_operand(
         ),
     };
     let node = case
-        .nodes()
-        .iter()
-        .find(|node| node.id == requested_node)
+        .node(requested_node)
         .ok_or(DerivationError::OperandNodeMissing {
             location,
             node_id: requested_node,
@@ -184,12 +182,12 @@ fn resolve_operand(
             location,
             node_id: requested_node,
         })?;
-    let blob = case.blobs().iter().find(|blob| blob.id == blob_id).ok_or(
-        DerivationError::OperandBlobMissing {
+    let blob = case
+        .blob(blob_id)
+        .ok_or(DerivationError::OperandBlobMissing {
             location,
             node_id: requested_node,
-        },
-    )?;
+        })?;
     let end = requested_offset.checked_add(requested_length).ok_or(
         DerivationError::OperandRangeOverflow {
             location,

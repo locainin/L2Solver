@@ -5,12 +5,53 @@ use super::model::{
     RegionCoverage, RegionObservation, RegionValue, SampleRange,
 };
 use super::validation::region_ranges_for_sample;
-use crate::protocol::ByteRange;
+use crate::protocol::{ByteRange, MessageContext};
 use std::cmp::Ordering;
+use std::collections::BTreeMap;
 use std::mem::size_of;
-#[derive(Clone, Debug)]
+
+#[derive(Default)]
+pub(super) struct CohortInterner {
+    cohorts: Vec<ObservationCohort>,
+    by_cohort: BTreeMap<ObservationCohort, usize>,
+    last_id: Option<usize>,
+}
+
+impl CohortInterner {
+    fn intern(&mut self, context: &MessageContext) -> Result<usize, ObservationError> {
+        if let Some(last_id) = self.last_id
+            && let Some(last) = self.cohorts.get(last_id)
+            && last.direction == context.direction
+            && last.source == context.source
+            && last.scope == context.scope
+        {
+            return Ok(last_id);
+        }
+        let cohort = ObservationCohort::from(context);
+        if let Some(&id) = self.by_cohort.get(&cohort) {
+            self.last_id = Some(id);
+            return Ok(id);
+        }
+        let id = self.cohorts.len();
+        self.cohorts
+            .try_reserve(1)
+            .map_err(|_| ObservationError::AllocationFailed {
+                field: "observation cohorts",
+            })?;
+        self.cohorts.push(cohort.clone());
+        self.by_cohort.insert(cohort, id);
+        self.last_id = Some(id);
+        Ok(id)
+    }
+
+    fn into_cohorts(self) -> Vec<ObservationCohort> {
+        self.cohorts
+    }
+}
+
+#[derive(Clone, Copy, Debug)]
 pub(super) struct RegionRequestRecord {
-    cohort: ObservationCohort,
+    cohort_id: usize,
     range: ByteRange,
     sample: u64,
     outcome: RegionRequestOutcome,
@@ -29,12 +70,20 @@ pub(super) fn collect_region_records(
     fact_indices: &[(ByteRange, usize)],
     limits: ObservationLimits,
     coverage: &mut ObservationCoverage,
+    cohorts: &mut CohortInterner,
     records: &mut Vec<RegionRequestRecord>,
 ) -> Result<(), ObservationError> {
+    let mut sample_cohort_id = None;
     for sample_range in region_ranges_for_sample(region_ranges, input.message.sample)? {
-        if let Some(record) =
-            collect_region_record(input, sample_range, fact_indices, limits, coverage)?
-        {
+        if let Some(record) = collect_region_record(
+            input,
+            sample_range,
+            fact_indices,
+            limits,
+            coverage,
+            cohorts,
+            &mut sample_cohort_id,
+        )? {
             push_region_record(records, record)?;
         }
     }
@@ -47,6 +96,8 @@ fn collect_region_record(
     fact_indices: &[(ByteRange, usize)],
     limits: ObservationLimits,
     coverage: &mut ObservationCoverage,
+    cohorts: &mut CohortInterner,
+    sample_cohort_id: &mut Option<usize>,
 ) -> Result<Option<RegionRequestRecord>, ObservationError> {
     if !consume_work(coverage, limits.max_work_units) {
         coverage.omitted_region_occurrences = coverage.omitted_region_occurrences.saturating_add(1);
@@ -65,7 +116,13 @@ fn collect_region_record(
         return Ok(None);
     }
     // Session stays on the byte fact while source, scope, and direction form the comparison key
-    let cohort = ObservationCohort::from(context);
+    let cohort_id = if let Some(id) = *sample_cohort_id {
+        id
+    } else {
+        let id = cohorts.intern(context)?;
+        *sample_cohort_id = Some(id);
+        id
+    };
     let width = sample_range
         .range
         .end
@@ -79,9 +136,9 @@ fn collect_region_record(
         coverage.untestable_region_occurrences =
             coverage.untestable_region_occurrences.saturating_add(1);
         RegionRequestOutcome::Untestable
-    } else if let Some((_, observation_index)) = fact_indices
-        .iter()
-        .find(|(range, _)| *range == sample_range.range)
+    } else if let Ok(index) =
+        fact_indices.binary_search_by_key(&sample_range.range, |(range, _)| *range)
+        && let Some((_, observation_index)) = fact_indices.get(index)
     {
         RegionRequestOutcome::Observed {
             observation_index: *observation_index,
@@ -90,7 +147,7 @@ fn collect_region_record(
         RegionRequestOutcome::Omitted
     };
     Ok(Some(RegionRequestRecord {
-        cohort,
+        cohort_id,
         range: sample_range.range,
         sample: sample_range.sample,
         outcome,
@@ -116,6 +173,7 @@ fn push_region_record(
 }
 pub(super) fn build_regions(
     mut records: Vec<RegionRequestRecord>,
+    cohorts: CohortInterner,
     observations: &[ByteObservation],
     limits: ObservationLimits,
     coverage: &mut ObservationCoverage,
@@ -129,15 +187,18 @@ pub(super) fn build_regions(
         omit_region_records(records, coverage);
         return Ok(());
     }
-    records.sort_by(|left, right| {
-        left.cohort
-            .cmp(&right.cohort)
-            .then_with(|| left.range.cmp(&right.range))
-            .then_with(|| left.sample.cmp(&right.sample))
+    let cohorts = cohorts.into_cohorts();
+    let ranks = cohort_ranks(&cohorts)?;
+    records.sort_by_key(|record| {
+        (
+            ranks.get(record.cohort_id).copied().unwrap_or(usize::MAX),
+            record.range,
+            record.sample,
+        )
     });
     let mut records = records.into_iter().peekable();
     while let Some(first) = records.next() {
-        let cohort = first.cohort.clone();
+        let cohort_id = first.cohort_id;
         let range = first.range;
         let mut records_in_group = Vec::new();
         records_in_group
@@ -148,7 +209,7 @@ pub(super) fn build_regions(
         records_in_group.push(first);
         while records
             .peek()
-            .is_some_and(|next| next.cohort == cohort && next.range == range)
+            .is_some_and(|next| next.cohort_id == cohort_id && next.range == range)
         {
             if let Some(record) = records.next() {
                 records_in_group.try_reserve(1).map_err(|_| {
@@ -159,6 +220,9 @@ pub(super) fn build_regions(
                 records_in_group.push(record);
             }
         }
+        let Some(cohort) = cohorts.get(cohort_id).cloned() else {
+            return Err(ObservationError::InvalidPlan);
+        };
         let Some(region) = build_region(
             cohort,
             range,
@@ -178,6 +242,30 @@ pub(super) fn build_regions(
         output.push(region);
     }
     Ok(())
+}
+
+fn cohort_ranks(cohorts: &[ObservationCohort]) -> Result<Vec<usize>, ObservationError> {
+    let mut order = Vec::new();
+    order
+        .try_reserve_exact(cohorts.len())
+        .map_err(|_| ObservationError::AllocationFailed {
+            field: "observation cohort order",
+        })?;
+    order.extend(0..cohorts.len());
+    order.sort_by(|&left, &right| cohorts.get(left).cmp(&cohorts.get(right)));
+    let mut ranks = Vec::new();
+    ranks
+        .try_reserve_exact(cohorts.len())
+        .map_err(|_| ObservationError::AllocationFailed {
+            field: "observation cohort ranks",
+        })?;
+    ranks.resize(cohorts.len(), 0);
+    for (rank, cohort_id) in order.into_iter().enumerate() {
+        if let Some(slot) = ranks.get_mut(cohort_id) {
+            *slot = rank;
+        }
+    }
+    Ok(ranks)
 }
 
 fn build_region(

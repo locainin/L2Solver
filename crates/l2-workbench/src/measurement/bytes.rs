@@ -53,9 +53,9 @@ pub fn measure_bytes(samples: &[&[u8]]) -> Result<ByteProfile, MeasurementError>
     }
 
     if profile.total_bytes >= HISTOGRAM_THRESHOLD {
-        let mut seen_pairs = vec![false; 65_536];
+        let mut seen_pairs = BitsetPairSet::default();
         for sample in samples {
-            measure_sample::<_, false>(sample, &mut profile, seen_pairs.as_mut_slice());
+            measure_sample::<_, false>(sample, &mut profile, &mut seen_pairs);
         }
         measure_histogram_totals(&mut profile);
     } else if profile.total_bytes >= SMALL_PAIR_THRESHOLD {
@@ -172,15 +172,26 @@ trait PairSet {
     fn insert(&mut self, pair: u16) -> bool;
 }
 
-impl PairSet for [bool] {
+struct BitsetPairSet {
+    bits: [u64; 1_024],
+}
+
+impl Default for BitsetPairSet {
+    fn default() -> Self {
+        Self { bits: [0; 1_024] }
+    }
+}
+
+impl PairSet for BitsetPairSet {
     #[expect(
         clippy::indexing_slicing,
-        reason = "every u16 pair indexes the complete pair table"
+        reason = "every u16 pair maps to one of the 1024 64-bit words"
     )]
     fn insert(&mut self, pair: u16) -> bool {
-        let seen = &mut self[usize::from(pair)];
-        let inserted = !*seen;
-        *seen = true;
+        let word = &mut self.bits[usize::from(pair >> 6)];
+        let mask = 1_u64 << (pair & 63);
+        let inserted = (*word & mask) == 0;
+        *word |= mask;
         inserted
     }
 }

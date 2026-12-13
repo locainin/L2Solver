@@ -2,7 +2,7 @@
 
 use super::super::model::{DiscoveryError, DiscoveryView};
 use super::context::{PacketEndpoints, packet_endpoints, packet_payload_is_empty};
-use crate::evidence::{Blob, Case, Node};
+use crate::evidence::{Case, Node};
 use std::collections::{HashMap, HashSet};
 
 pub(super) struct CohortSelection {
@@ -26,8 +26,6 @@ struct CohortIdentity<'a> {
 pub(super) fn members(
     case: &Case,
     cohort: &Node,
-    nodes: &HashMap<u64, &Node>,
-    blobs: &HashMap<&str, &Blob>,
     view: DiscoveryView,
     max_input_bytes: usize,
 ) -> Result<CohortSelection, DiscoveryError> {
@@ -37,11 +35,10 @@ pub(super) fn members(
         .includes_connection
         .get(&cohort.id)
         .ok_or(DiscoveryError::InvalidSelection)?;
-    let mut collector = PacketCollector::new(identity, view, nodes, blobs, max_input_bytes);
+    let mut collector = PacketCollector::new(identity, view, case, max_input_bytes);
     for series_id in series_ids {
-        let series = nodes
-            .get(series_id)
-            .copied()
+        let series = case
+            .node(*series_id)
             .filter(|node| node.kind == "carrier_series")
             .ok_or(DiscoveryError::InvalidCaseMapping {
                 node_id: *series_id,
@@ -56,8 +53,7 @@ pub(super) fn members(
     collector
         .selected_packets
         .sort_unstable_by_key(|(node_id, _)| {
-            nodes
-                .get(node_id)
+            case.node(*node_id)
                 .and_then(|node| node.details.get("record"))
                 .and_then(serde_json::Value::as_u64)
                 .unwrap_or(*node_id)
@@ -177,30 +173,27 @@ fn validate_series(
     Ok(endpoints)
 }
 
-struct PacketCollector<'case, 'nodes, 'identity> {
+struct PacketCollector<'case, 'identity> {
     identity: CohortIdentity<'identity>,
     view: DiscoveryView,
-    nodes: &'nodes HashMap<u64, &'case Node>,
-    blobs: &'nodes HashMap<&'case str, &'case Blob>,
+    case: &'case Case,
     max_input_bytes: usize,
     seen_packets: HashSet<u64>,
     selected_packets: Vec<(u64, Option<u64>)>,
     omitted_empty_sample_ids: Vec<u64>,
 }
 
-impl<'case, 'nodes, 'identity> PacketCollector<'case, 'nodes, 'identity> {
+impl<'case, 'identity> PacketCollector<'case, 'identity> {
     fn new(
         identity: CohortIdentity<'identity>,
         view: DiscoveryView,
-        nodes: &'nodes HashMap<u64, &'case Node>,
-        blobs: &'nodes HashMap<&'case str, &'case Blob>,
+        case: &'case Case,
         max_input_bytes: usize,
     ) -> Self {
         Self {
             identity,
             view,
-            nodes,
-            blobs,
+            case,
             max_input_bytes,
             seen_packets: HashSet::new(),
             selected_packets: Vec::new(),
@@ -226,20 +219,20 @@ impl<'case, 'nodes, 'identity> PacketCollector<'case, 'nodes, 'identity> {
         endpoints: PacketEndpoints,
         packet_id: u64,
     ) -> Result<(), DiscoveryError> {
-        let Some(packet) = self.nodes.get(&packet_id).copied() else {
+        let Some(packet) = self.case.node(packet_id) else {
             return Ok(());
         };
         if packet.kind != "packet" {
             return Ok(());
         }
         if packet.details.get("scope") != Some(self.identity.scope)
-            || packet_endpoints(packet, self.blobs)? != endpoints
+            || packet_endpoints(self.case, packet)? != endpoints
             || !self.seen_packets.insert(packet.id)
         {
             return Err(DiscoveryError::InvalidCaseMapping { node_id: packet.id });
         }
         // Empty transport payloads still identify a real connection packet but cannot form a byte sample
-        if self.view == DiscoveryView::Payload && packet_payload_is_empty(packet, self.blobs)? {
+        if self.view == DiscoveryView::Payload && packet_payload_is_empty(self.case, packet)? {
             self.omitted_empty_sample_ids
                 .try_reserve(1)
                 .map_err(|_| DiscoveryError::AllocationFailed)?;
