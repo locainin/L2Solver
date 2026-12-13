@@ -29,6 +29,30 @@ impl fmt::Display for FirstHopError {
 
 impl std::error::Error for FirstHopError {}
 
+/// Authentication posture observed in an HSRP header without retaining secrets
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum HsrpAuthPosture {
+    /// No authentication data or all-zero authentication field
+    NoneOrEmpty,
+    /// Default Cisco plaintext credential (`cisco`)
+    DefaultCisco,
+    /// Non-default plaintext authentication string
+    Plaintext,
+    /// MD5 authentication TLV (`HSRPv2`)
+    Md5,
+}
+
+/// Authentication posture observed in a VRRP header without retaining secrets
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum VrrpAuthPosture {
+    /// No authentication (`VRRPv2` auth type 0 or `VRRPv3`)
+    None,
+    /// `VRRPv2` simple plaintext authentication (auth type 1)
+    SimpleText,
+    /// `VRRPv2` IP Authentication Header (auth type 2)
+    IpAuthHeader,
+}
+
 /// State uses the wire numbering of the decoded HSRP version
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct HsrpHeader {
@@ -258,4 +282,78 @@ pub fn decode_vrrp_frame(payload: &[u8], family: IpFamily) -> Result<VrrpFrame, 
         max_adver_int,
         addresses,
     })
+}
+
+/// Classify `HSRPv1` authentication posture without copying or retaining secret bytes
+#[must_use]
+pub const fn classify_hsrp_v1_auth(payload: &[u8]) -> Option<HsrpAuthPosture> {
+    if decode_hsrp_v1(payload).is_err() {
+        return None;
+    }
+    let Some(&[_, _, _, _, _, _, _, _, a0, a1, a2, a3, a4, a5, a6, a7, ..]) =
+        payload.first_chunk::<HSRP_V1_LEN>()
+    else {
+        return None;
+    };
+    let auth = [a0, a1, a2, a3, a4, a5, a6, a7];
+    Some(classify_hsrp_text_auth(auth))
+}
+
+/// Classify `HSRPv2` authentication posture across optional TLVs without retaining secret bytes
+#[must_use]
+pub fn classify_hsrp_v2_auth(payload: &[u8]) -> Option<HsrpAuthPosture> {
+    if decode_hsrp_v2(payload).is_err() {
+        return None;
+    }
+    let mut tail = payload.get(42..)?;
+    let mut posture = HsrpAuthPosture::NoneOrEmpty;
+    while !tail.is_empty() {
+        let [kind, length, rest @ ..] = tail else {
+            return None;
+        };
+        let len = usize::from(*length);
+        let value = rest.get(..len)?;
+        match *kind {
+            3 => {
+                let auth: [u8; 8] = value.try_into().ok()?;
+                posture = classify_hsrp_text_auth(auth);
+            }
+            4 => {
+                posture = HsrpAuthPosture::Md5;
+            }
+            _ => {}
+        }
+        tail = rest.get(len..)?;
+    }
+    Some(posture)
+}
+
+/// Classify `VRRPv2`/`VRRPv3` authentication posture without retaining secret bytes
+#[must_use]
+pub const fn classify_vrrp_auth(payload: &[u8], family: IpFamily) -> Option<VrrpAuthPosture> {
+    let Ok(header) = decode_vrrp(payload, family) else {
+        return None;
+    };
+    if header.version == 3 {
+        return Some(VrrpAuthPosture::None);
+    }
+    let Some(&[_, _, _, _, auth_type, ..]) = payload.first_chunk::<VRRP_HEADER_LEN>() else {
+        return None;
+    };
+    match auth_type {
+        0 => Some(VrrpAuthPosture::None),
+        1 => Some(VrrpAuthPosture::SimpleText),
+        2 => Some(VrrpAuthPosture::IpAuthHeader),
+        _ => None,
+    }
+}
+
+const fn classify_hsrp_text_auth(auth: [u8; 8]) -> HsrpAuthPosture {
+    if matches!(auth, [0, 0, 0, 0, 0, 0, 0, 0]) {
+        HsrpAuthPosture::NoneOrEmpty
+    } else if matches!(auth, [b'c', b'i', b's', b'c', b'o', 0, 0, 0]) {
+        HsrpAuthPosture::DefaultCisco
+    } else {
+        HsrpAuthPosture::Plaintext
+    }
 }

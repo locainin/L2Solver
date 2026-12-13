@@ -468,6 +468,7 @@ const fn empty_interface(section: u32, index: u32) -> InterfaceObservation {
         stp_frames: 0,
         stp_packet: None,
         stp: Vec::new(),
+        misconfigurations: Vec::new(),
     }
 }
 
@@ -482,7 +483,9 @@ fn collect_decoded(
 ) -> bool {
     // Lower-layer facts remain valid when a protocol payload is malformed
     let mut changed = inventory::ethernet(interface, frame, sequence, tracker, limits);
-    if let Some(discovery) = l2_discovery::discover(frame) {
+    let discovery = l2_discovery::discover(frame);
+    let fingerprint = discovery.as_ref().map(|item| item.fingerprint);
+    if let Some(discovery) = discovery {
         changed |= inventory::protocol(interface, discovery.fingerprint, sequence);
         if let Some(identity) = discovery.identity {
             changed |= inventory::protocol_identity(
@@ -504,6 +507,7 @@ fn collect_decoded(
             }
         }
     }
+    changed |= crate::misconfigurations::collect(interface, frame, fingerprint, sequence);
     changed |= collect_lldp(interface, frame, sequence, quality, tracker, limits);
     changed | collect_stp(interface, frame, sequence, quality, tracker, limits)
 }

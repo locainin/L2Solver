@@ -10,6 +10,7 @@ mod error;
 mod exposures;
 mod forensics;
 mod inventory;
+mod misconfigurations;
 mod model;
 mod network_model;
 mod planner;
@@ -44,9 +45,9 @@ pub use forensics::{
 pub use l2_discovery::{FingerprintStatus, NetworkAddress, Protocol};
 pub use model::{
     BridgeIdentity, EvidenceLocator, EvidenceRef, Finding, InterfaceObservation,
-    LinuxInterfaceEvidence, Neighbor, NonZeroVid, PacketEvidence, ProtocolIdentityObservation,
-    ProtocolObservation, Quality, Report, ResourceLimit, ResourceLimitStatus, Severity,
-    StpObservation, Verdict, Vid, VlanObservation,
+    LinuxInterfaceEvidence, MisconfigurationKind, MisconfigurationObservation, Neighbor,
+    NonZeroVid, PacketEvidence, ProtocolIdentityObservation, ProtocolObservation, Quality, Report,
+    ResourceLimit, ResourceLimitStatus, Severity, StpObservation, Verdict, Vid, VlanObservation,
 };
 pub use network_model::{
     AddressConflict, InfrastructureGroup, NetworkModel, NetworkNode, build_network_model,

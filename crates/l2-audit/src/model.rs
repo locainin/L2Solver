@@ -142,6 +142,29 @@ pub struct ProtocolIdentityObservation {
     pub packet: u64,
 }
 
+/// Concrete Layer-2 control-plane or framing misconfiguration observed in captured wire bytes
+#[derive(Clone, Copy, Debug, Eq, Ord, PartialEq, PartialOrd, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum MisconfigurationKind {
+    HsrpWeakAuth,
+    HsrpPlaintextAuth,
+    VrrpNoAuth,
+    VrrpPlaintextAuth,
+    DtpNegotiableTrunk,
+    VtpLegacyVersion,
+    DoubleTaggedVlan,
+    StpRootPriorityZero,
+    CdpMetadataDisclosure,
+}
+
+/// One de-duplicated misconfiguration observation with its first supporting packet
+#[derive(Clone, Debug, Eq, PartialEq, Serialize)]
+pub struct MisconfigurationObservation {
+    pub kind: MisconfigurationKind,
+    pub packet: u64,
+    pub detail: String,
+}
+
 #[derive(Debug, Serialize)]
 pub struct InterfaceObservation {
     pub section: u32,
@@ -156,6 +179,8 @@ pub struct InterfaceObservation {
     pub stp_frames: u64,
     pub stp_packet: Option<u64>,
     pub stp: Vec<StpObservation>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub misconfigurations: Vec<MisconfigurationObservation>,
 }
 
 #[derive(Debug, Default, Serialize)]
