@@ -600,3 +600,84 @@ fn oversized_manifest_entry_list_is_rejected_with_its_lease_released() -> Result
     assert_eq!(budget.snapshot()?.used_bytes, 0);
     Ok(())
 }
+
+#[test]
+fn streaming_transform_admits_io_buffer_before_allocating_writer() -> Result<(), Box<dyn Error>> {
+    use crate::refine::{
+        analysis::AnalyzedSources,
+        file_artifact::STREAM_METADATA_BYTES,
+        policy::RefinePolicy,
+        range_transform::{
+            ObservingReader, STREAM_IO_BUFFER_BYTES, StreamContext, StreamingBudget, append_streams,
+        },
+    };
+    use flate2::{Compression, write::GzEncoder};
+    use l2_workbench::{
+        artifact::{AnalysisStatus, ArtifactAnalysis, ArtifactAnalysisOptions},
+        job::Counter,
+    };
+    use std::io::{self, Write};
+
+    let mut encoder = GzEncoder::new(Vec::new(), Compression::fast());
+    encoder.write_all(b"streaming io buffer admission payload")?;
+    let bytes = encoder.finish()?;
+    let directory = tempfile::tempdir()?;
+    let path = directory.path().join("payload.gz");
+    fs::write(&path, &bytes)?;
+    let input = crate::refine::prepare_input_set(&path)?;
+    let sources = crate::refine::read_sources(&input, 1, 1, &Job::new("setup"))?;
+    let source = sources.first().ok_or("source missing")?;
+    let io_buffer_bytes = u64::try_from(STREAM_IO_BUFFER_BYTES)?;
+    // Admit the stream metadata lease, then fall one byte short of the 64 KiB I/O buffer
+    let memory = MemoryBudget::new(STREAM_METADATA_BYTES + io_buffer_bytes - 1);
+    let mut report_memory = memory.try_reserve(MemoryClass::Executor, 0)?;
+    let mut omission_memory = memory.try_reserve(MemoryClass::Executor, 0)?;
+    let mut analysis = AnalyzedSources::new(4096, 0, &memory)?;
+    let mut report = ArtifactAnalysis {
+        source_sha256: l2_workbench::sha256(&bytes),
+        source_length: bytes.len(),
+        artifacts: Vec::new(),
+        status: AnalysisStatus::Partial,
+        omissions: Vec::new(),
+        region_transform_reports: Vec::new(),
+        work_bytes: 0,
+        zip_expanded_work_bytes: 0,
+    };
+    let mut observed = ObservingReader::new(bytes.as_slice(), true);
+    io::copy(&mut observed, &mut io::sink())?;
+    let policy = RefinePolicy::new(&RecoveryOptions::default(), false)?;
+    let mut budget = StreamingBudget::new(&policy, &sources)?;
+    let job = Job::new("stream io buffer admission");
+    let error = append_streams(StreamContext {
+        analysis: &mut analysis,
+        input: &input,
+        source_index: 0,
+        source,
+        observation: observed.finish().ok_or("observation missing")?,
+        report: &mut report,
+        options: ArtifactAnalysisOptions::default(),
+        job: &job,
+        memory: &memory,
+        report_memory: &mut report_memory,
+        omission_memory: &mut omission_memory,
+        budget: &mut budget,
+        profile: crate::arguments::RecoveryProfile::Normal,
+    })
+    .err()
+    .ok_or("streaming transform bypassed I/O buffer memory admission")?;
+    assert!(matches!(
+        crate::memory_error::find(error.as_ref()),
+        Some(MemoryError::Limit { requested, .. }) if requested == io_buffer_bytes
+    ));
+    assert_eq!(
+        job.snapshot()?
+            .counters
+            .get(&Counter::SourceReadBytes)
+            .copied()
+            .unwrap_or(0),
+        0
+    );
+    drop((analysis, report_memory, omission_memory));
+    assert_eq!(memory.snapshot()?.used_bytes, 0);
+    Ok(())
+}
