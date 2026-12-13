@@ -84,8 +84,7 @@ fn assert_unproved_child_was_rejected(output: &Output, marker: &Path) {
 }
 
 #[test]
-fn child_mode_rejects_an_unproved_namespace_before_starting_capture() -> Result<(), Box<dyn Error>>
-{
+fn child_rejects_unproved_namespace() -> Result<(), Box<dyn Error>> {
     let directory = tempfile::tempdir()?;
     let marker = directory.path().join("capture-started");
     install_fake_capture(directory.path())?;
@@ -106,8 +105,7 @@ fn child_mode_rejects_an_unproved_namespace_before_starting_capture() -> Result<
 }
 
 #[test]
-fn child_mode_rejects_the_callers_namespace_before_starting_capture() -> Result<(), Box<dyn Error>>
-{
+fn child_rejects_current_namespace() -> Result<(), Box<dyn Error>> {
     let directory = tempfile::tempdir()?;
     let marker = directory.path().join("capture-started");
     install_fake_capture(directory.path())?;

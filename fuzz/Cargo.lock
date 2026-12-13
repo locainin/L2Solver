@@ -994,6 +994,7 @@ dependencies = [
  "l2-core",
  "l2-discovery",
  "l2-pcap",
+ "memchr",
  "png",
  "quick-xml",
  "rusqlite",

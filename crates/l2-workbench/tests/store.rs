@@ -37,6 +37,9 @@ mod flow_frames;
 #[path = "store/multi_flow.rs"]
 mod multi_flow;
 
+#[path = "store/perf.rs"]
+mod perf;
+
 #[path = "store/memory.rs"]
 mod memory;
 
