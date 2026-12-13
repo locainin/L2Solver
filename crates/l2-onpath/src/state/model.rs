@@ -16,10 +16,70 @@ use super::{
     support::CanaryKey,
 };
 
+/// Execution environment qualification for an on-path assessment session
+#[derive(Clone, Copy, Debug, Default, Eq, Hash, PartialEq)]
+pub enum ExecutionQualification {
+    /// Offline replay or claim-only mode; never qualifies physical verdicts
+    #[default]
+    ReplayOnly,
+    /// Isolated Linux namespace harness with a wired backend executor
+    IsolatedNamespace {
+        /// Identifier of the qualified isolated backend
+        backend: &'static str,
+    },
+    /// Qualified live physical or lab executor backend
+    LiveQualified {
+        /// Identifier of the qualified live backend
+        backend: &'static str,
+    },
+}
+
+impl ExecutionQualification {
+    /// Return whether this qualification permits physical verdicts for one check
+    #[must_use]
+    pub const fn qualifies(self, check: CheckKind) -> bool {
+        match self {
+            Self::ReplayOnly => false,
+            Self::IsolatedNamespace { .. } => matches!(
+                check,
+                CheckKind::ArpSpoofSusceptibility
+                    | CheckKind::GratuitousArp
+                    | CheckKind::GatewayConflict
+                    | CheckKind::HostConflict
+            ),
+            Self::LiveQualified { .. } => matches!(
+                check,
+                CheckKind::ArpSpoofSusceptibility
+                    | CheckKind::GratuitousArp
+                    | CheckKind::GatewayConflict
+                    | CheckKind::HostConflict
+                    | CheckKind::NdpSpoofSusceptibility
+                    | CheckKind::RaGuard
+            ),
+        }
+    }
+
+    /// Return the backend label when this session has a qualified executor
+    #[must_use]
+    pub const fn backend(self) -> Option<&'static str> {
+        match self {
+            Self::ReplayOnly => None,
+            Self::IsolatedNamespace { backend } | Self::LiveQualified { backend } => Some(backend),
+        }
+    }
+
+    /// Return whether this session is restricted to replay-only evaluation
+    #[must_use]
+    pub const fn is_replay_only(self) -> bool {
+        matches!(self, Self::ReplayOnly)
+    }
+}
+
 /// Stateful bounded session; it owns no socket, key, interface, or transmitter
 #[derive(Clone, Debug)]
 pub struct AssessmentSession {
     pub(super) plan: AssessmentPlan,
+    pub(super) qualification: ExecutionQualification,
     pub(super) phase: AssessmentPhase,
     pub(super) precheck: Option<PrecheckReceipt>,
     pub(super) originals: BTreeMap<(AgentId, AddressFamily), OriginalBindingReceipt>,

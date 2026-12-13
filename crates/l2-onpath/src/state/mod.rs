@@ -10,4 +10,4 @@ pub use self::budget::CheckBudgetUsage;
 use self::budget::validate_cleanup_reserve;
 pub use self::evaluation::{AssessmentReport, AssessmentStatus, CheckResult, LifecycleEvidence};
 pub use self::lifecycle::AssessmentPhase;
-pub use self::model::AssessmentSession;
+pub use self::model::{AssessmentSession, ExecutionQualification};
