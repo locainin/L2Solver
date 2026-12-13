@@ -279,14 +279,12 @@ pub(in crate::workbench::recovery_executor) fn collect_input_plan_excluding(
     case: &Case,
     mut is_registered_derived_frame: impl FnMut(u64) -> bool,
 ) -> Result<RecordDiscoveryPlan, RecoveryExecutionError> {
-    let node_by_id = index_nodes(case)?;
-    let blobs = index_blobs(case)?;
     let mut sources = HashSet::new();
     sources
         .try_reserve(case.sources().len())
         .map_err(|error| operational("record discovery source index allocation failed", error))?;
     sources.extend(case.sources().iter().map(|source| source.id.as_str()));
-    let (edges, edge_scan_work) = index_edges(case, &node_by_id)?;
+    let (edges, edge_scan_work) = index_edges(case)?;
     let graph_work = graph_scan_work(case)?
         .checked_add(edge_scan_work)
         .ok_or_else(|| invalid_work("record discovery edge scan work overflowed"))?;
@@ -317,9 +315,8 @@ pub(in crate::workbench::recovery_executor) fn collect_input_plan_excluding(
         node.kind == "custom_protocol_frame" && !is_registered_derived_frame(node.id)
     }) {
         match collect_frame(
+            case,
             frame,
-            &node_by_id,
-            &blobs,
             &sources,
             &edges,
             &mut digest_cache,
@@ -387,36 +384,13 @@ impl RecordDiscoveryPlan {
     }
 }
 
-fn index_nodes(case: &Case) -> Result<HashMap<u64, &Node>, RecoveryExecutionError> {
-    let mut nodes = HashMap::new();
-    nodes
-        .try_reserve(case.nodes().len())
-        .map_err(|error| operational("record discovery node index allocation failed", error))?;
-    nodes.extend(case.nodes().iter().map(|node| (node.id, node)));
-    Ok(nodes)
-}
-
-fn index_blobs(
-    case: &Case,
-) -> Result<HashMap<&str, &l2_workbench::evidence::Blob>, RecoveryExecutionError> {
-    let mut blobs = HashMap::new();
-    blobs
-        .try_reserve(case.blobs().len())
-        .map_err(|error| operational("record discovery blob index allocation failed", error))?;
-    blobs.extend(case.blobs().iter().map(|blob| (blob.id.as_str(), blob)));
-    Ok(blobs)
-}
-
-fn index_edges(
-    case: &Case,
-    nodes: &HashMap<u64, &Node>,
-) -> Result<(EdgeIndex, usize), RecoveryExecutionError> {
+fn index_edges(case: &Case) -> Result<(EdgeIndex, usize), RecoveryExecutionError> {
     let mut index = EdgeIndex::default();
     let mut scan_work = 0_usize;
     for edge in case.edges() {
         index
             .tcp_ancestry
-            .index_edge(edge, nodes)
+            .index_edge_in_case(edge, case)
             .map_err(|error| {
                 operational("record discovery TCP ancestry allocation failed", error)
             })?;
@@ -528,28 +502,20 @@ fn graph_scan_work(case: &Case) -> Result<usize, RecoveryExecutionError> {
 }
 
 fn collect_frame<'a>(
+    case: &'a Case,
     frame: &'a Node,
-    nodes: &HashMap<u64, &'a Node>,
-    blobs: &HashMap<&'a str, &'a l2_workbench::evidence::Blob>,
     sources: &HashSet<&'a str>,
     edges: &EdgeIndex,
     digest_cache: &mut HashMap<&'a str, String>,
     receipt_cache: &mut HashMap<&'a str, Result<Value, OmissionKind>>,
 ) -> Result<ResolvedFrame, Omission> {
-    let descriptor = inspect_frame(frame, nodes, blobs, sources, edges, digest_cache)?;
-    let materialization = validate_materialization(
-        frame,
-        &descriptor,
-        nodes,
-        blobs,
-        edges,
-        digest_cache,
-        receipt_cache,
-    )?;
-    let conversation = resolve_frame_conversation(&descriptor, nodes, edges)?;
+    let descriptor = inspect_frame(case, frame, sources, edges, digest_cache)?;
+    let materialization =
+        validate_materialization(case, frame, &descriptor, edges, digest_cache, receipt_cache)?;
+    let conversation = resolve_frame_conversation(case, &descriptor, edges)?;
     let (scope_json, mut endpoints_json) =
         serialize_conversation_key(&conversation, &descriptor.source_id)?;
-    let input_node = nodes.get(&descriptor.input_node_id).ok_or_else(|| {
+    let input_node = case.node(descriptor.input_node_id).ok_or_else(|| {
         (
             Some(descriptor.logical_source_id.clone()),
             OmissionKind::MissingContext,
@@ -564,8 +530,8 @@ fn collect_frame<'a>(
                 OmissionKind::InvalidContext,
             )
         };
-        let episode = nodes
-            .get(&conversation.episode_node_id)
+        let episode = case
+            .node(conversation.episode_node_id)
             .ok_or_else(invalid_context)?;
         let peer = super::super::peer_cohort::for_episode(episode, direction)
             .map_err(|_| invalid_context())?;
@@ -606,8 +572,8 @@ fn collect_frame<'a>(
 }
 
 fn resolve_frame_conversation(
+    case: &Case,
     descriptor: &FrameDescriptor<'_>,
-    nodes: &HashMap<u64, &Node>,
     edges: &EdgeIndex,
 ) -> Result<ResolvedConversation, Omission> {
     let ancestry = edges
@@ -621,7 +587,7 @@ fn resolve_frame_conversation(
             };
             (Some(descriptor.source_id.clone()), reason)
         })?;
-    resolve_conversation(nodes, ancestry).ok_or_else(|| {
+    resolve_conversation(case, ancestry).ok_or_else(|| {
         (
             Some(descriptor.source_id.clone()),
             OmissionKind::InvalidContext,
@@ -663,9 +629,8 @@ fn relational_hypothesis(
 }
 
 fn inspect_frame<'a>(
+    case: &'a Case,
     frame: &'a Node,
-    nodes: &HashMap<u64, &'a Node>,
-    blobs: &HashMap<&'a str, &'a l2_workbench::evidence::Blob>,
     sources: &HashSet<&'a str>,
     edges: &EdgeIndex,
     digest_cache: &mut HashMap<&'a str, String>,
@@ -688,8 +653,8 @@ fn inspect_frame<'a>(
         .blob
         .as_deref()
         .ok_or_else(|| reject(OmissionKind::MissingBlob))?;
-    let frame_blob = blobs
-        .get(frame_blob_id)
+    let frame_blob = case
+        .blob(frame_blob_id)
         .ok_or_else(|| reject(OmissionKind::MissingBlob))?;
     let frame_digest = digest_cache
         .entry(frame_blob_id)
@@ -713,7 +678,7 @@ fn inspect_frame<'a>(
     let stream_range =
         frame_stream_range(&frame.details).ok_or_else(|| reject(OmissionKind::InvalidFrame))?;
     let (schema_version, framing_rule, normalized_rule, selection_basis) =
-        framing_identity(frame, &source_id, nodes, edges)?;
+        framing_identity(case, frame, &source_id, edges)?;
 
     Ok(FrameDescriptor {
         source_id,
@@ -731,9 +696,9 @@ fn inspect_frame<'a>(
 }
 
 fn framing_identity(
+    case: &Case,
     frame: &Node,
     source_id: &str,
-    nodes: &HashMap<u64, &Node>,
     edges: &EdgeIndex,
 ) -> Result<(u32, FramingKind, String, FramingSelectionBasis), Omission> {
     let reject = |reason| (Some(source_id.to_owned()), reason);
@@ -751,7 +716,7 @@ fn framing_identity(
             return Err(reject(OmissionKind::InvalidFrame));
         }
         // The single observed materialization edge is the compact receipt reference
-        let (_, receipt) = materialization_receipt_node(frame.id, source_id, nodes, edges)?;
+        let (_, receipt) = materialization_receipt_node(case, frame.id, source_id, edges)?;
         &receipt.details
     } else {
         &frame.details
@@ -779,24 +744,16 @@ fn framing_identity(
 }
 
 fn validate_materialization<'a>(
+    case: &'a Case,
     frame: &Node,
     descriptor: &FrameDescriptor<'_>,
-    nodes: &HashMap<u64, &'a Node>,
-    blobs: &HashMap<&'a str, &'a l2_workbench::evidence::Blob>,
     edges: &EdgeIndex,
     digest_cache: &mut HashMap<&'a str, String>,
     receipt_cache: &mut HashMap<&'a str, Result<Value, OmissionKind>>,
 ) -> Result<MaterializationEvidence, Omission> {
     let (receipt_node_id, receipt_node, receipt) =
-        materialization_receipt(frame.id, descriptor, nodes, blobs, edges, receipt_cache)?;
-    let input = validate_materialized_input(
-        descriptor,
-        receipt_node,
-        receipt,
-        nodes,
-        blobs,
-        digest_cache,
-    )?;
+        materialization_receipt(case, frame.id, descriptor, edges, receipt_cache)?;
+    let input = validate_materialized_input(case, descriptor, receipt_node, receipt, digest_cache)?;
     let matching_input_edges = edges
         .framing_input_link_counts
         .get(&(descriptor.input_node_id, receipt_node_id))
@@ -819,22 +776,21 @@ fn validate_materialization<'a>(
 }
 
 fn materialization_receipt<'case, 'cache>(
+    case: &'case Case,
     frame_id: u64,
     descriptor: &FrameDescriptor<'_>,
-    nodes: &HashMap<u64, &'case Node>,
-    blobs: &HashMap<&'case str, &'case l2_workbench::evidence::Blob>,
     edges: &EdgeIndex,
     receipt_cache: &'cache mut HashMap<&'case str, Result<Value, OmissionKind>>,
 ) -> Result<(u64, &'case Node, &'cache Value), Omission> {
     let reject = |reason| (Some(descriptor.source_id.clone()), reason);
     let (receipt_node_id, receipt_node) =
-        materialization_receipt_node(frame_id, &descriptor.source_id, nodes, edges)?;
+        materialization_receipt_node(case, frame_id, &descriptor.source_id, edges)?;
     let receipt_blob_id = receipt_node
         .blob
         .as_deref()
         .ok_or_else(|| reject(OmissionKind::InvalidReceipt))?;
-    let receipt_blob = blobs
-        .get(receipt_blob_id)
+    let receipt_blob = case
+        .blob(receipt_blob_id)
         .ok_or_else(|| reject(OmissionKind::InvalidReceipt))?;
     if !receipt_cache.contains_key(receipt_blob_id) {
         let value =
@@ -854,15 +810,15 @@ fn materialization_receipt<'case, 'cache>(
     {
         return Err(reject(OmissionKind::InvalidSelectionEvidence));
     }
-    validate_selection_provenance(descriptor.selection_basis, receipt_node_id, nodes, edges)
+    validate_selection_provenance(case, descriptor.selection_basis, receipt_node_id, edges)
         .map_err(reject)?;
     Ok((receipt_node_id, receipt_node, receipt))
 }
 
 fn materialization_receipt_node<'case>(
+    case: &'case Case,
     frame_id: u64,
     source_id: &str,
-    nodes: &HashMap<u64, &'case Node>,
     edges: &EdgeIndex,
 ) -> Result<(u64, &'case Node), Omission> {
     let reject = |reason| (Some(source_id.to_owned()), reason);
@@ -881,17 +837,17 @@ fn materialization_receipt_node<'case>(
         return Err(reject(OmissionKind::InvalidReceipt));
     }
     let receipt_node_id = receipt_edge.0;
-    let receipt_node = *nodes
-        .get(&receipt_node_id)
+    let receipt_node = case
+        .node(receipt_node_id)
         .filter(|node| node.kind == "custom_protocol_framing_receipt")
         .ok_or_else(|| reject(OmissionKind::InvalidReceipt))?;
     Ok((receipt_node_id, receipt_node))
 }
 
 fn validate_selection_provenance(
+    case: &Case,
     basis: FramingSelectionBasis,
     receipt_node_id: u64,
-    nodes: &HashMap<u64, &Node>,
     edges: &EdgeIndex,
 ) -> Result<(), OmissionKind> {
     let parents = edges
@@ -904,8 +860,8 @@ fn validate_selection_provenance(
         FramingSelectionBasis::Discovered { report_node }
         | FramingSelectionBasis::CallerAndDiscovered { report_node } => match parents {
             [] => Err(OmissionKind::MissingSelectionEvidence),
-            [(parent_node, EvidenceStatus::Observed)] if *parent_node == report_node => nodes
-                .get(&report_node)
+            [(parent_node, EvidenceStatus::Observed)] if *parent_node == report_node => case
+                .node(report_node)
                 .is_some_and(|node| node.kind == "recovery_framing_discovery_report")
                 .then_some(())
                 .ok_or(OmissionKind::InvalidSelectionEvidence),
@@ -927,24 +883,23 @@ struct ReceiptSummary {
 }
 
 fn validate_materialized_input<'a>(
+    case: &'a Case,
     descriptor: &FrameDescriptor<'_>,
     receipt_node: &Node,
     receipt: &Value,
-    nodes: &HashMap<u64, &'a Node>,
-    blobs: &HashMap<&'a str, &'a l2_workbench::evidence::Blob>,
     digest_cache: &mut HashMap<&'a str, String>,
 ) -> Result<MaterializedInput, Omission> {
     let reject = |reason| (Some(descriptor.source_id.clone()), reason);
-    let input = nodes
-        .get(&descriptor.input_node_id)
+    let input = case
+        .node(descriptor.input_node_id)
         .filter(|node| node.kind == "tcp_byte_run")
         .ok_or_else(|| reject(OmissionKind::InvalidReceipt))?;
     let input_blob_id = input
         .blob
         .as_deref()
         .ok_or_else(|| reject(OmissionKind::InvalidReceipt))?;
-    let input_blob = blobs
-        .get(input_blob_id)
+    let input_blob = case
+        .blob(input_blob_id)
         .ok_or_else(|| reject(OmissionKind::InvalidReceipt))?;
     let input_digest = digest_cache
         .entry(input_blob_id)
@@ -1041,12 +996,9 @@ fn source_matches(node: &Node, expected: &str) -> bool {
     sources.next() == Some(expected) && sources.all(|source| source == expected)
 }
 
-fn resolve_conversation(
-    nodes: &HashMap<u64, &Node>,
-    ancestry: TcpAncestry,
-) -> Option<ResolvedConversation> {
-    let direction = nodes.get(&ancestry.direction_node_id)?;
-    let episode = nodes.get(&ancestry.episode_node_id)?;
+fn resolve_conversation(case: &Case, ancestry: TcpAncestry) -> Option<ResolvedConversation> {
+    let direction = case.node(ancestry.direction_node_id)?;
+    let episode = case.node(ancestry.episode_node_id)?;
     if episode.details.get("generation_ambiguous") != Some(&Value::Bool(false))
         || direction.details.get("sequence_ambiguous") != Some(&Value::Bool(false))
     {

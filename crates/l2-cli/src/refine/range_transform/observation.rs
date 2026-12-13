@@ -3,12 +3,11 @@
 use l2_workbench::{
     derivation::{Base64Alphabet, Base64Padding, Operation},
     job::Job,
-    recovery::proposals::{TransformProposalBudget, propose_transforms},
+    recovery::proposals::{
+        TransformProposalBudget, observe_base64_alphabet_symbols, propose_transforms,
+    },
 };
-use std::{
-    fs::File,
-    io::{self, Read, Write},
-};
+use std::io::{self, Read, Write};
 
 pub(super) const PROPOSAL_PREFIX_BYTES: usize = 4096;
 
@@ -48,8 +47,7 @@ impl Observation {
             .checked_add(bytes.len())
             .ok_or_else(|| io::Error::other("observed stream length overflows"))?;
         // Later alphabet-specific symbols select the correct canonical Base64 engine
-        self.standard_symbols |= bytes.iter().any(|byte| matches!(byte, b'+' | b'/'));
-        self.url_symbols |= bytes.iter().any(|byte| matches!(byte, b'-' | b'_'));
+        observe_base64_alphabet_symbols(bytes, &mut self.standard_symbols, &mut self.url_symbols);
         Ok(())
     }
 
@@ -138,27 +136,27 @@ impl<R: Read> Read for ObservingReader<R> {
     }
 }
 
-pub(super) struct ObservingWriter<'a> {
-    file: &'a mut File,
+pub(super) struct ObservingWriter<'a, W> {
+    writer: W,
     job: &'a Job,
     observation: Observation,
 }
-impl<'a> ObservingWriter<'a> {
-    pub(super) const fn new(file: &'a mut File, job: &'a Job) -> Self {
+impl<'a, W> ObservingWriter<'a, W> {
+    pub(super) const fn new(writer: W, job: &'a Job) -> Self {
         Self {
-            file,
+            writer,
             job,
             observation: Observation::new(),
         }
     }
-    pub(super) const fn finish(self) -> Observation {
+    pub(super) fn finish(self) -> Observation {
         self.observation
     }
 }
-impl Write for ObservingWriter<'_> {
+impl<W: Write> Write for ObservingWriter<'_, W> {
     fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
         self.job.check_cancelled().map_err(io::Error::other)?;
-        let written = self.file.write(bytes)?;
+        let written = self.writer.write(bytes)?;
         self.observation.accept(
             bytes
                 .get(..written)
@@ -167,6 +165,6 @@ impl Write for ObservingWriter<'_> {
         Ok(written)
     }
     fn flush(&mut self) -> io::Result<()> {
-        self.file.flush()
+        self.writer.flush()
     }
 }
