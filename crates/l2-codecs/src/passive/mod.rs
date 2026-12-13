@@ -28,7 +28,7 @@ mod transport;
 mod udp;
 
 pub use arp::{ArpPacket, arp_packet};
-pub use dhcp::dhcp_message_type;
+pub use dhcp::{Dhcpv6Container, dhcp_message_type, walk_v6};
 pub use dispatch::fingerprint;
 pub use first_hop::{RedundancyVersion, redundancy_version};
 pub use fragments::{

@@ -112,10 +112,31 @@ impl Recorder<'_> {
             .or_default() += 1;
     }
 
-    fn project(&mut self, frame: &CapturedFrame) -> (bool, bool) {
-        let fields = l2_codecs::review::fields(frame.metadata().link_type(), frame.bytes());
-        for event in self.totals.changes.observe(frame, &fields) {
-            self.count(event);
+    fn project(
+        &mut self,
+        frame: &CapturedFrame,
+        is_isl: bool,
+        envelope: Option<&l2_codecs::passive::link::NetworkEnvelope<'_>>,
+    ) -> (bool, bool) {
+        let fields = if is_isl {
+            l2_codecs::review::fields(frame.metadata().link_type(), frame.bytes())
+        } else if let Some(decoded) = envelope {
+            l2_codecs::review::fields_for_network(decoded)
+        } else {
+            BTreeMap::new()
+        };
+        if let Some(ethernet) =
+            envelope.and_then(l2_codecs::passive::link::NetworkEnvelope::ethernet)
+        {
+            for event in self
+                .totals
+                .changes
+                .observe(frame, ethernet, &fields)
+                .into_iter()
+                .flatten()
+            {
+                self.count(event);
+            }
         }
         for (&key, &value) in &fields {
             *self.totals.projected_field_counts.entry(key).or_default() += 1;
@@ -162,8 +183,18 @@ impl Recorder<'_> {
     fn observe(&mut self, frame: &CapturedFrame, time: Option<i128>) {
         self.totals.frames += 1;
         self.totals.truncated_frames += u64::from(frame.is_truncated());
-        let (tree_decoded, eap_decoded) = self.project(frame);
-        let Some(observation) = events::classify(frame, self, tree_decoded) else {
+        let link = frame.metadata().link_type();
+        let is_isl =
+            link == l2_capture::LinkType::Ethernet && l2_codecs::isl::has_isl_prefix(frame.bytes());
+        let envelope = l2_codecs::passive::link::decode_network_frame(link, frame.bytes());
+        let (tree_decoded, eap_decoded) = self.project(frame, is_isl, envelope.as_ref());
+        let Some(ethernet) = envelope
+            .as_ref()
+            .and_then(l2_codecs::passive::link::NetworkEnvelope::ethernet)
+        else {
+            return;
+        };
+        let Some(observation) = events::classify(frame, ethernet, self, tree_decoded) else {
             return;
         };
         if let Some(bin) = &mut self.bin {

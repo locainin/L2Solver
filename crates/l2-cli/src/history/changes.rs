@@ -4,14 +4,31 @@
 use super::timing::MAX_KEYS;
 use l2_capture::{CapturedFrame, InterfaceId};
 use l2_codecs::{CdpLimits, MAX_CDP_BYTES, decode_cdp, decode_lldp, passive};
-use l2_core::{EthernetFrame, FrameField};
+use l2_core::{EthernetFrame, FrameField, MAX_VLAN_TAGS, VlanTag};
 use serde::Serialize;
 use std::collections::{BTreeMap, btree_map::Entry};
 
 type Fields = BTreeMap<&'static str, u64>;
-type Stack = Vec<(u16, u16)>;
 
-#[derive(PartialEq, Eq, PartialOrd, Ord)]
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+struct Stack {
+    tags: [(u16, u16); MAX_VLAN_TAGS],
+    len: u8,
+}
+
+impl Stack {
+    fn from_tags(input: &[VlanTag]) -> Self {
+        let mut tags = [(0, 0); MAX_VLAN_TAGS];
+        let mut len = 0_u8;
+        for (slot, tag) in tags.iter_mut().zip(input) {
+            *slot = (tag.tpid, tag.tci & 0xfff);
+            len += 1;
+        }
+        Self { tags, len }
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 struct Sender {
     interface: InterfaceId,
     source: [u8; 6],
@@ -116,37 +133,31 @@ pub(super) struct Changes {
 }
 
 impl Changes {
-    pub(super) fn observe(&mut self, packet: &CapturedFrame, fields: &Fields) -> Vec<&'static str> {
-        let mut events = Vec::new();
+    pub(super) fn observe(
+        &mut self,
+        packet: &CapturedFrame,
+        frame: &EthernetFrame<'_>,
+        fields: &Fields,
+    ) -> [Option<&'static str>; 2] {
         if packet.is_truncated() {
-            return events;
+            return [None, None];
         }
-        let Some(passive::link::NetworkEnvelope::Ethernet(frame)) =
-            passive::link::decode_network_frame(packet.metadata().link_type(), packet.bytes())
-        else {
-            return events;
-        };
         // Compare ordered TPID/VID pairs, ignoring per-packet priority and drop eligibility
         let sender = Sender {
             interface: packet.metadata().interface(),
             source: frame.source,
-            stack: frame
-                .vlan_tags
-                .iter()
-                .map(|tag| (tag.tpid, tag.tci & 0xfff))
-                .collect(),
+            stack: Stack::from_tags(&frame.vlan_tags),
         };
-        if let Some(kind) = Encapsulation::of(&frame) {
+        let stack_event = Encapsulation::of(frame).and_then(|kind| {
             let flow = (sender.interface, sender.source, frame.destination, kind);
-            events.extend(self.vlan_stack.update(
+            self.vlan_stack.update(
                 &mut self.previous.stacks,
                 flow,
-                sender.stack.clone(),
+                sender.stack,
                 "vlan_stack_change",
-            ));
-        }
-        events.extend(self.control(sender, &frame, fields));
-        events
+            )
+        });
+        [stack_event, self.control(sender, frame, fields)]
     }
 
     fn control(

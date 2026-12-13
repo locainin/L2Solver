@@ -70,3 +70,67 @@ pub fn walk_v4(payload: &[u8], mut visit: impl FnMut(u8, &[u8])) -> Result<(u8, 
         MALFORMED
     })
 }
+
+/// Nesting level within a bounded `DHCPv6` option walk
+#[derive(Clone, Copy, Eq, PartialEq)]
+pub enum Dhcpv6Container {
+    Message,
+    Addresses,
+    Prefixes,
+    Lease,
+}
+
+/// Walk a bounded `DHCPv6` option stream and its known identity-association containers
+///
+/// A single 128-option budget spans top-level and nested options. Returns `(top_count, nested_count)`
+/// when the structure and caller predicate succeed.
+pub fn walk_v6(
+    options: &[u8],
+    mut visit: impl FnMut(Dhcpv6Container, u16, &[u8]) -> Option<()>,
+) -> Option<(u64, u64)> {
+    fn step(
+        parent: Dhcpv6Container,
+        mut data: &[u8],
+        top: &mut u64,
+        nested: &mut u64,
+        visit: &mut impl FnMut(Dhcpv6Container, u16, &[u8]) -> Option<()>,
+    ) -> Option<()> {
+        while !data.is_empty() {
+            if *top + *nested == MAX_DHCP_OPTIONS as u64 {
+                return None;
+            }
+            let (&[a, b, hi, lo], tail) = data.split_first_chunk::<4>()?;
+            let (value, rest) = tail.split_at_checked(usize::from(u16::from_be_bytes([hi, lo])))?;
+            if parent == Dhcpv6Container::Message {
+                *top += 1;
+            } else {
+                *nested += 1;
+            }
+            let code = u16::from_be_bytes([a, b]);
+            visit(parent, code, value)?;
+            if let Some((child, fixed)) = match (parent, code) {
+                (Dhcpv6Container::Message, 3) => Some((Dhcpv6Container::Addresses, 12)),
+                (Dhcpv6Container::Message, 4) => Some((Dhcpv6Container::Addresses, 4)),
+                (Dhcpv6Container::Message, 25) => Some((Dhcpv6Container::Prefixes, 12)),
+                (Dhcpv6Container::Addresses, 5) => Some((Dhcpv6Container::Lease, 24)),
+                (Dhcpv6Container::Prefixes, 26) => Some((Dhcpv6Container::Lease, 25)),
+                (_, 0 | 3..=5 | 25 | 26) => return None,
+                _ => None,
+            } {
+                step(child, value.get(fixed..)?, top, nested, visit)?;
+            }
+            data = rest;
+        }
+        Some(())
+    }
+
+    let (mut top, mut nested) = (0, 0);
+    step(
+        Dhcpv6Container::Message,
+        options,
+        &mut top,
+        &mut nested,
+        &mut visit,
+    )?;
+    Some((top, nested))
+}

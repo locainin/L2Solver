@@ -10,27 +10,24 @@ use l2_codecs::passive::{
 };
 use l2_core::{EthernetFrame, FrameField};
 
-pub(super) struct Observation<'a> {
+pub(super) struct Observation<'a, 'f> {
     pub protocol: Protocol,
     pub status: Status,
     scope: Scope,
-    frame: EthernetFrame<'a>,
+    frame: &'f EthernetFrame<'a>,
     version: Option<Version>,
 }
 
-pub(super) fn classify<'a>(
-    packet: &'a CapturedFrame,
+pub(super) fn classify<'a, 'f>(
+    packet: &CapturedFrame,
+    frame: &'f EthernetFrame<'a>,
     recorder: &mut Recorder<'_>,
     tree_decoded: bool,
-) -> Option<Observation<'a>> {
-    let frame = passive::link::decode_network_frame(packet.metadata().link_type(), packet.bytes())?;
-    let passive::link::NetworkEnvelope::Ethernet(frame) = frame else {
-        return None;
-    };
+) -> Option<Observation<'a, 'f>> {
     if let Ok(depth) = u16::try_from(frame.vlan_tags.len()) {
         recorder.sample("ethernet.vlan_count", depth);
     }
-    let (protocol, mut status) = fingerprint(&frame, recorder, tree_decoded)?;
+    let (protocol, mut status) = fingerprint(frame, recorder, tree_decoded)?;
     let version = match (protocol, frame.field) {
         (Protocol::Hsrp | Protocol::Vrrp, FrameField::EtherType(kind)) => {
             passive::redundancy_version(kind, frame.payload)
@@ -38,7 +35,7 @@ pub(super) fn classify<'a>(
         _ => None,
     };
     if protocol == Protocol::Dhcpv6 && status == Status::Observed {
-        status = match udp_body(&frame)? {
+        status = match udp_body(frame)? {
             [1..=11, _, _, _, options @ ..] => {
                 if dhcpv6_options_bounded(options) {
                     Status::Observed
@@ -50,14 +47,10 @@ pub(super) fn classify<'a>(
             _ => Status::Unsupported,
         };
     }
-    let scope = Scope {
-        interface: packet.metadata().interface(),
-        vlans: frame.vlan_tags.iter().map(|tag| tag.tci & 0xfff).collect(),
-    };
     Some(Observation {
         protocol,
         status,
-        scope,
+        scope: Scope::new(packet.metadata().interface(), &frame.vlan_tags),
         frame,
         version,
     })
@@ -115,11 +108,11 @@ fn dhcpv6_options_bounded(mut data: &[u8]) -> bool {
     true
 }
 
-impl Observation<'_> {
+impl Observation<'_, '_> {
     pub(super) fn record(self, summary: &mut Recorder<'_>, time: Option<i128>, eap_decoded: bool) {
         match self.protocol {
             Protocol::Dhcp | Protocol::Dhcpv6 => {
-                if let Some(ip) = passive::ip_packet(&self.frame)
+                if let Some(ip) = passive::ip_packet(self.frame)
                     && let Some(udp) = ip.transport
                 {
                     self.dhcp(summary, udp.payload, ip.destination, time);
@@ -127,7 +120,7 @@ impl Observation<'_> {
             }
             Protocol::Hsrp | Protocol::Vrrp => self.advertisement(summary, time),
             Protocol::Ipv6Nd | Protocol::Ipv6Ra | Protocol::Mld | Protocol::Igmp => {
-                if let Some(header) = passive::ip_header(&self.frame)
+                if let Some(header) = passive::ip_header(self.frame)
                     && let Some(kind) = self.frame.payload.get(header.header_len)
                 {
                     multicast(summary, self.protocol, *kind);
@@ -138,7 +131,7 @@ impl Observation<'_> {
                 summary
                     .totals
                     .authentication
-                    .observe(self.scope, &self.frame, time);
+                    .observe(self.scope, self.frame, time);
             }
             _ => link(summary, self.protocol, self.frame.payload),
         }
@@ -146,7 +139,7 @@ impl Observation<'_> {
 
     fn advertisement(self, summary: &mut Recorder<'_>, time: Option<i128>) {
         let Some(version) = self.version else { return };
-        let Some(header) = passive::ip_header(&self.frame) else {
+        let Some(header) = passive::ip_header(self.frame) else {
             return;
         };
         let Some(body) = self.frame.payload.get(header.header_len..header.total_len) else {
@@ -195,7 +188,7 @@ impl Observation<'_> {
         summary
             .totals
             .dhcp
-            .observe(key.clone(), kind, body, destination, time);
+            .observe(key, kind, body, destination, time);
         let stages = if self.protocol == Protocol::Dhcp {
             V4_STAGES
         } else {
