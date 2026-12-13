@@ -14,7 +14,7 @@ pub struct BoundedWriter<W> {
     artifact: &'static str,
 }
 
-pub use l2_active_cli::BrokenPipeWriter;
+pub use l2_io::BrokenPipeWriter;
 
 impl<W> BoundedWriter<W> {
     #[must_use]
