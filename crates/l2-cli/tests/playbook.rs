@@ -537,3 +537,6 @@ output = "controls.html"
     }
     Ok(())
 }
+
+#[path = "playbook/resources.rs"]
+mod resources;
