@@ -38,8 +38,10 @@ use std::{
     error::Error,
     fmt,
     fs::File,
-    io::{Seek, SeekFrom},
+    io::{BufReader, BufWriter, Seek, SeekFrom, Write},
 };
+
+const STREAM_IO_BUFFER_BYTES: usize = 64 * 1024;
 
 struct StreamObject {
     observation: Observation,
@@ -166,7 +168,10 @@ fn transform_source(
     // The queued observation and receipts must fit before the decoder can produce them
     let memory = reserve_stream_object(context.memory)?;
     let mut spool = tempfile::tempfile()?;
-    let mut writer = ObservingWriter::new(&mut spool, context.job);
+    let mut writer = ObservingWriter::new(
+        BufWriter::with_capacity(STREAM_IO_BUFFER_BYTES, &mut spool),
+        context.job,
+    );
     let limits = operation_limits(length, reservation);
     let input = StreamInput {
         length,
@@ -187,6 +192,13 @@ fn transform_source(
             )
         },
     )?;
+    let result = match result {
+        Some(Ok(receipt)) => match writer.flush() {
+            Ok(()) => Some(Ok(receipt)),
+            Err(error) => Some(Err(StreamTransformError::Io(error))),
+        },
+        other => other,
+    };
     let observation = writer.finish();
     let Some(result) = result else {
         context.budget.refund(reservation, None)?;
@@ -231,12 +243,18 @@ fn transform_object(
     let memory = reserve_stream_object(context.memory)?;
     let mut file = object.derived.spool.file.try_clone()?;
     file.seek(SeekFrom::Start(0))?;
-    let mut reader = JobReader {
-        inner: &mut file,
-        job: context.job,
-    };
+    let mut reader = BufReader::with_capacity(
+        STREAM_IO_BUFFER_BYTES,
+        JobReader {
+            inner: &mut file,
+            job: context.job,
+        },
+    );
     let mut spool = tempfile::tempfile()?;
-    let mut writer = ObservingWriter::new(&mut spool, context.job);
+    let mut writer = ObservingWriter::new(
+        BufWriter::with_capacity(STREAM_IO_BUFFER_BYTES, &mut spool),
+        context.job,
+    );
     let result = stream_transform(
         &mut reader,
         &mut writer,
@@ -248,6 +266,13 @@ fn transform_object(
         operation_limits(length, reservation),
         context.memory,
     );
+    let result = match result {
+        Ok(receipt) => match writer.flush() {
+            Ok(()) => Ok(receipt),
+            Err(error) => Err(StreamTransformError::Io(error)),
+        },
+        err => err,
+    };
     let observation = writer.finish();
     finish_attempt(
         context,
