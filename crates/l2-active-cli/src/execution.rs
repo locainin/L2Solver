@@ -9,16 +9,16 @@ use std::{
 };
 
 use super::{
-    ActiveArgs, ActiveCommand, ArpCommand, DhcpCommand, Dot1xCommand, Error, HsrpCommand,
-    ListenCommand, MplsCommand, NdpCommand, ObserveCommand, VlanCommand, VrrpCommand, capabilities,
-    dhcp_probe, dot1x_probe, first_hop_probe, interface_capabilities, isl_probe, listen_probe,
-    mpls_probe, ndp_probe,
+    ActiveArgs, ActiveCommand, ArpCommand, CanaryCommand, DhcpCommand, Dot1xCommand, Error,
+    HsrpCommand, ListenCommand, MplsCommand, NdpCommand, ObserveCommand, VlanCommand, VrrpCommand,
+    capabilities, dhcp_probe, dhcpv6_probe, dot1x_probe, first_hop_probe, interface_capabilities,
+    isl_probe, listen_probe, mpls_probe, ndp_probe,
     preflight::{self, HelperStage, PreflightStop},
-    probe, switching_probe,
+    probe, router_probe, switching_probe,
 };
 
 #[cfg(target_os = "linux")]
-use super::arp_lab;
+use super::{arp_lab, canary_assess};
 
 /// Process outcome that the main application can map to its own exit policy
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -70,9 +70,15 @@ pub fn execute(
         ActiveCommand::Dhcp {
             command: DhcpCommand::Probe(options),
         } => dhcp_probe::run(options, args.format, cancelled, output),
+        ActiveCommand::Dhcp {
+            command: DhcpCommand::ProbeV6(options),
+        } => dhcpv6_probe::run(options, args.format, cancelled, output),
         ActiveCommand::Ndp {
             command: NdpCommand::Probe(options),
         } => ndp_probe::run(options, args.format, cancelled, output),
+        ActiveCommand::Ndp {
+            command: NdpCommand::RouterProbe(options),
+        } => router_probe::run(options, args.format, cancelled, output),
         ActiveCommand::Stp {
             command: ListenCommand::Observe(options),
         } => listen_probe::run(
@@ -106,6 +112,9 @@ pub fn execute(
             command: VlanCommand::Assess(options),
         } => super::vlan_assessment::run(options, args.format, cancelled, output)
             .map_err(Error::codes_only),
+        ActiveCommand::Canary {
+            command: CanaryCommand::Assess(options),
+        } => execute_canary(options, args.format, cancelled, output),
         ActiveCommand::Dtp {
             command: ObserveCommand::Observe(options),
         } => switching_probe::run(
@@ -147,6 +156,23 @@ fn execute_arp(
         ArpCommand::Lab(options) => arp_lab::run(options, format, cancelled, output),
         #[cfg(not(target_os = "linux"))]
         ArpCommand::Lab(_) => Err(Error::Unsupported("arp_lab")),
+    }
+}
+
+fn execute_canary(
+    options: &super::CanaryAssessArgs,
+    format: super::OutputFormat,
+    cancelled: &AtomicBool,
+    output: &mut impl Write,
+) -> Result<ActiveOutcome, Error> {
+    #[cfg(target_os = "linux")]
+    {
+        canary_assess::run(options, format, cancelled, output)
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        let _ = (options, format, cancelled, output);
+        Err(Error::Unsupported("canary_assess"))
     }
 }
 
