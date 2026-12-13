@@ -6,7 +6,7 @@ use super::super::{
     SchemaPlanCache,
     key::{SchemaHeaderKey, SchemaLayoutKey},
     operational,
-    screen::SchemaAlternativeEvaluation,
+    screen::{SchemaAlternativeEvaluation, SchemaCounters},
 };
 use super::{Observed, VERSION, replay};
 use crate::workbench::recovery_executor::{
@@ -491,14 +491,16 @@ impl Observed<AcceptedRecordSchema, super::structural::StructuralWitness> {
         Ok(SchemaAlternativeEvaluation {
             accepted_schema: self.accepted_schema,
             structural_witness: self.structural_witness,
-            exact_artifact_matches: self.exact_artifact_matches,
-            parser_omissions: self.parser_omissions,
-            schemas_checked: self.schemas_checked,
-            underdetermined_schemas: self.underdetermined_schemas,
-            variable_length_schemas: self.variable_length_schemas,
-            coherent_sequence_schemas: self.coherent_sequence_schemas,
-            sequence_conflict_schemas: self.sequence_conflict_schemas,
-            surviving_schemas: self.surviving_schemas,
+            counts: SchemaCounters {
+                exact_artifact_matches: self.exact_artifact_matches,
+                parser_omissions: self.parser_omissions,
+                schemas_checked: self.schemas_checked,
+                underdetermined_schemas: self.underdetermined_schemas,
+                variable_length_schemas: self.variable_length_schemas,
+                coherent_sequence_schemas: self.coherent_sequence_schemas,
+                sequence_conflict_schemas: self.sequence_conflict_schemas,
+                surviving_schemas: self.surviving_schemas,
+            },
             work_bytes: self.work_bytes,
             strict_survivors_seen: self.strict_survivors_seen,
             exact_artifact_survivor_ordinal: self.exact_artifact_survivor_ordinal,

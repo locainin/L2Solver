@@ -5,7 +5,7 @@ use super::{
     selection::node_bytes,
     validation::{
         SelectionValidation, StructuralValidation, StructuralValidationStatus,
-        boundary_matches_format, complete_range, validation_format_label,
+        boundary_matches_format, complete_range, non_validated_structural_outcome,
     },
 };
 use l2_workbench::{
@@ -186,47 +186,6 @@ fn validate_signature_extension<'a>(
                 StructuralValidation::validated(format_name, None),
             )
         }
-        ArtifactValidationOutcome::Validated { .. } => (
-            None,
-            StructuralValidation::outcome(
-                StructuralValidationStatus::Unknown,
-                Some(format_name),
-                None,
-            ),
-        ),
-        ArtifactValidationOutcome::BoundaryUnproven { format, .. } => (
-            None,
-            StructuralValidation::outcome(
-                StructuralValidationStatus::BoundaryUnproven,
-                Some(validation_format_label(*format, format_name)),
-                None,
-            ),
-        ),
-        ArtifactValidationOutcome::Rejected { format, .. } => (
-            None,
-            StructuralValidation::outcome(
-                StructuralValidationStatus::Rejected,
-                Some(validation_format_label(*format, format_name)),
-                None,
-            ),
-        ),
-        ArtifactValidationOutcome::Unsupported { .. } => (
-            None,
-            StructuralValidation::outcome(
-                StructuralValidationStatus::Unsupported,
-                Some(format_name),
-                None,
-            ),
-        ),
-        ArtifactValidationOutcome::Omitted { format, .. } => (
-            None,
-            StructuralValidation::outcome(
-                StructuralValidationStatus::Omitted,
-                Some((*format).map_or(format_name, |format| {
-                    validation_format_label(format, format_name)
-                })),
-                None,
-            ),
-        ),
+        other => (None, non_validated_structural_outcome(other, format_name)),
     })
 }

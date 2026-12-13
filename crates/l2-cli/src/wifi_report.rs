@@ -424,24 +424,22 @@ fn write_evidence(
 ) -> Result<(), Box<dyn Error>> {
     presentation.section("Evidence index", output)?;
     let mut rows = 0_usize;
-    for finding in assessment.findings() {
+    let items = assessment
+        .findings()
+        .iter()
+        .map(|f| (f.id(), f.bssid().octets(), f.evidence_sequences()))
+        .chain(
+            assessment
+                .exposures()
+                .iter()
+                .map(|e| (e.id(), e.bssid().octets(), e.evidence_sequences())),
+        );
+    for (id, bssid, packets) in items {
         rows = rows.saturating_add(1);
         writeln!(
             output,
-            "  {} BSSID={} packets={:?}",
-            finding.id(),
-            display_mac(finding.bssid().octets()),
-            finding.evidence_sequences()
-        )?;
-    }
-    for exposure in assessment.exposures() {
-        rows = rows.saturating_add(1);
-        writeln!(
-            output,
-            "  {} BSSID={} packets={:?}",
-            exposure.id(),
-            display_mac(exposure.bssid().octets()),
-            exposure.evidence_sequences()
+            "  {id} BSSID={} packets={packets:?}",
+            display_mac(bssid)
         )?;
     }
     if rows == 0 {

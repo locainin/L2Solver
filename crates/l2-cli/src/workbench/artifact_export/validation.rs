@@ -361,39 +361,7 @@ fn validated_der_report<'cache, 'case>(
                 boundary: ArtifactBoundaryEvidence::DerEncodedLength,
                 structure: ArtifactStructure::Der(report),
             } if *range == complete_range(bytes) => Ok(report),
-            ArtifactValidationOutcome::Validated { .. } => Err(StructuralValidation::outcome(
-                StructuralValidationStatus::Unknown,
-                Some("der_structure"),
-                None,
-            )),
-            ArtifactValidationOutcome::BoundaryUnproven { format, .. } => {
-                Err(StructuralValidation::outcome(
-                    StructuralValidationStatus::BoundaryUnproven,
-                    Some(validation_format_label(*format, "der_structure")),
-                    None,
-                ))
-            }
-            ArtifactValidationOutcome::Rejected { format, .. } => {
-                Err(StructuralValidation::outcome(
-                    StructuralValidationStatus::Rejected,
-                    Some(validation_format_label(*format, "der_structure")),
-                    None,
-                ))
-            }
-            ArtifactValidationOutcome::Unsupported { .. } => Err(StructuralValidation::outcome(
-                StructuralValidationStatus::Unsupported,
-                Some("der_structure"),
-                None,
-            )),
-            ArtifactValidationOutcome::Omitted { format, .. } => {
-                Err(StructuralValidation::outcome(
-                    StructuralValidationStatus::Omitted,
-                    Some((*format).map_or("der_structure", |format| {
-                        validation_format_label(format, "der_structure")
-                    })),
-                    None,
-                ))
-            }
+            other => Err(non_validated_structural_outcome(other, "der_structure")),
         },
     )
 }
@@ -687,41 +655,36 @@ fn validated_png_chunk_count<'a>(
                 boundary: ArtifactBoundaryEvidence::PngIend,
                 structure: ArtifactStructure::Png(report),
             } if *range == complete_range(bytes) => Ok(report.chunks.len()),
-            ArtifactValidationOutcome::Validated { .. } => Err(StructuralValidation::outcome(
-                StructuralValidationStatus::Unknown,
-                Some("png_structure"),
-                None,
-            )),
-            ArtifactValidationOutcome::BoundaryUnproven { format, .. } => {
-                Err(StructuralValidation::outcome(
-                    StructuralValidationStatus::BoundaryUnproven,
-                    Some(validation_format_label(*format, "png_structure")),
-                    None,
-                ))
-            }
-            ArtifactValidationOutcome::Rejected { format, .. } => {
-                Err(StructuralValidation::outcome(
-                    StructuralValidationStatus::Rejected,
-                    Some(validation_format_label(*format, "png_structure")),
-                    None,
-                ))
-            }
-            ArtifactValidationOutcome::Unsupported { .. } => Err(StructuralValidation::outcome(
-                StructuralValidationStatus::Unsupported,
-                Some("png_structure"),
-                None,
-            )),
-            ArtifactValidationOutcome::Omitted { format, .. } => {
-                Err(StructuralValidation::outcome(
-                    StructuralValidationStatus::Omitted,
-                    Some((*format).map_or("png_structure", |format| {
-                        validation_format_label(format, "png_structure")
-                    })),
-                    None,
-                ))
-            }
+            other => Err(non_validated_structural_outcome(other, "png_structure")),
         },
     )
+}
+
+pub(super) fn non_validated_structural_outcome(
+    outcome: &ArtifactValidationOutcome<'_>,
+    fallback: &'static str,
+) -> StructuralValidation {
+    let (status, format) = match outcome {
+        ArtifactValidationOutcome::Validated { .. } => {
+            (StructuralValidationStatus::Unknown, fallback)
+        }
+        ArtifactValidationOutcome::BoundaryUnproven { format, .. } => (
+            StructuralValidationStatus::BoundaryUnproven,
+            validation_format_label(*format, fallback),
+        ),
+        ArtifactValidationOutcome::Rejected { format, .. } => (
+            StructuralValidationStatus::Rejected,
+            validation_format_label(*format, fallback),
+        ),
+        ArtifactValidationOutcome::Unsupported { .. } => {
+            (StructuralValidationStatus::Unsupported, fallback)
+        }
+        ArtifactValidationOutcome::Omitted { format, .. } => (
+            StructuralValidationStatus::Omitted,
+            (*format).map_or(fallback, |format| validation_format_label(format, fallback)),
+        ),
+    };
+    StructuralValidation::outcome(status, Some(format), None)
 }
 
 pub(super) const fn complete_range(bytes: &[u8]) -> FileRange {
@@ -777,7 +740,7 @@ pub(super) const fn boundary_matches_format(
     )
 }
 
-pub(super) const fn validation_format_label(
+const fn validation_format_label(
     format: ArtifactValidationFormat,
     fallback: &'static str,
 ) -> &'static str {

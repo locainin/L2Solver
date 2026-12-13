@@ -8,7 +8,7 @@ use super::{
 use l2_workbench::{
     artifact::{
         ArtifactValidationFormat, ArtifactValidationOutcome, ArtifactValidationPolicy,
-        scan_file_signatures,
+        has_file_signature_match,
     },
     job::{Counter, Job, Phase},
     protocol::{
@@ -28,17 +28,71 @@ use std::{
 #[derive(Clone, Copy)]
 struct WorkLimitHit;
 
+#[derive(Clone, Copy, Default)]
+pub(in crate::workbench::recovery_executor::relational) struct SchemaCounters {
+    pub(super) exact_artifact_matches: usize,
+    pub(super) parser_omissions: usize,
+    pub(super) schemas_checked: usize,
+    pub(super) underdetermined_schemas: usize,
+    pub(super) variable_length_schemas: usize,
+    pub(super) coherent_sequence_schemas: usize,
+    pub(super) sequence_conflict_schemas: usize,
+    pub(super) surviving_schemas: usize,
+}
+
+macro_rules! combine_counters {
+    ($left:expr, $right:expr, $op:ident) => {
+        Self {
+            exact_artifact_matches: $left
+                .exact_artifact_matches
+                .$op($right.exact_artifact_matches),
+            parser_omissions: $left.parser_omissions.$op($right.parser_omissions),
+            schemas_checked: $left.schemas_checked.$op($right.schemas_checked),
+            underdetermined_schemas: $left
+                .underdetermined_schemas
+                .$op($right.underdetermined_schemas),
+            variable_length_schemas: $left
+                .variable_length_schemas
+                .$op($right.variable_length_schemas),
+            coherent_sequence_schemas: $left
+                .coherent_sequence_schemas
+                .$op($right.coherent_sequence_schemas),
+            sequence_conflict_schemas: $left
+                .sequence_conflict_schemas
+                .$op($right.sequence_conflict_schemas),
+            surviving_schemas: $left.surviving_schemas.$op($right.surviving_schemas),
+        }
+    };
+}
+
+impl SchemaCounters {
+    pub(super) const fn add(self, other: Self) -> Self {
+        combine_counters!(self, other, saturating_add)
+    }
+
+    const fn delta(self, before: Self) -> Self {
+        combine_counters!(self, before, saturating_sub)
+    }
+
+    const fn record_hypothesis(&mut self, result: &HypothesisEvaluation) {
+        let e = &result.evidence;
+        *self = self.add(Self {
+            exact_artifact_matches: result.exact_artifact_matches,
+            parser_omissions: result.parser_omissions,
+            schemas_checked: e.was_parsed() as usize,
+            underdetermined_schemas: e.is_underdetermined() as usize,
+            variable_length_schemas: e.has_variable_length_relation() as usize,
+            coherent_sequence_schemas: e.has_coherent_sequence_relation() as usize,
+            sequence_conflict_schemas: e.has_sequence_conflict() as usize,
+            surviving_schemas: e.is_supported() as usize,
+        });
+    }
+}
+
 #[derive(Default)]
 struct SchemaEvaluation {
     used_work: usize,
-    schemas_checked: usize,
-    exact_artifact_matches: usize,
-    parser_omissions: usize,
-    underdetermined_schemas: usize,
-    variable_length_schemas: usize,
-    coherent_sequence_schemas: usize,
-    sequence_conflict_schemas: usize,
-    surviving_schemas: usize,
+    counts: SchemaCounters,
     work_limited: Option<WorkLimitHit>,
     pending: bool,
     uniform_structural_support: bool,
@@ -60,14 +114,7 @@ struct HypothesisEvaluation {
 
 #[derive(Clone, Default)]
 pub(in crate::workbench::recovery_executor::relational) struct SchemaAlternativeEvaluation {
-    pub(super) exact_artifact_matches: usize,
-    pub(super) parser_omissions: usize,
-    pub(super) schemas_checked: usize,
-    pub(super) underdetermined_schemas: usize,
-    pub(super) variable_length_schemas: usize,
-    pub(super) coherent_sequence_schemas: usize,
-    pub(super) sequence_conflict_schemas: usize,
-    pub(super) surviving_schemas: usize,
+    pub(super) counts: SchemaCounters,
     pub(super) work_bytes: usize,
     pub(super) strict_survivors_seen: usize,
     pub(super) exact_artifact_survivor_ordinal: Option<usize>,
@@ -79,6 +126,20 @@ pub(in crate::workbench::recovery_executor::relational) struct SchemaAlternative
     pub(super) header_models: Vec<HeaderSchemaModel>,
     pub(super) header_model_bytes: usize,
     pub(super) header_models_omitted: usize,
+}
+
+impl std::ops::Deref for SchemaAlternativeEvaluation {
+    type Target = SchemaCounters;
+
+    fn deref(&self) -> &Self::Target {
+        &self.counts
+    }
+}
+
+impl std::ops::DerefMut for SchemaAlternativeEvaluation {
+    fn deref_mut(&mut self) -> &mut Self::Target {
+        &mut self.counts
+    }
 }
 
 #[derive(Default)]
@@ -190,6 +251,34 @@ struct CandidateInspection {
     pending: bool,
 }
 
+impl CandidateInspection {
+    const fn omitted(work_limited: bool) -> Self {
+        Self {
+            exact_artifact_match: false,
+            parser_omission: true,
+            work_limited: if work_limited {
+                Some(WorkLimitHit)
+            } else {
+                None
+            },
+            pending: true,
+        }
+    }
+}
+
+fn record_candidate_examined(job: Option<&Job>) -> Result<(), RecoveryExecutionError> {
+    if let Some(job) = job {
+        job.check_cancelled()?;
+        record_job_work(
+            job,
+            Phase::TransformDiscovery,
+            Counter::CandidatesExamined,
+            1,
+        )?;
+    }
+    Ok(())
+}
+
 #[cfg(test)]
 pub(super) fn screen_with_schema_plan(
     frames: &[DecodedFrameOutput],
@@ -230,15 +319,7 @@ pub(super) fn screen_with_schema_plan_with_memory(
         ..
     } = options;
     let unchanged_schema_only = all_frames_have_preserved_headers(frames);
-    if let Some(job) = job {
-        job.check_cancelled()?;
-        record_job_work(
-            job,
-            Phase::TransformDiscovery,
-            Counter::CandidatesExamined,
-            1,
-        )?;
-    }
+    record_candidate_examined(job)?;
     let initial_work = if cache_hit { 0 } else { plan_work_bytes(plan) };
     if initial_work > work_limit {
         return Ok(pending_work_result(
@@ -299,15 +380,7 @@ pub(super) fn screen_with_header_plan(
     job: Option<&Job>,
     plan: &HeaderSchemaPlan,
 ) -> Result<GateResult, RecoveryExecutionError> {
-    if let Some(job) = job {
-        job.check_cancelled()?;
-        record_job_work(
-            job,
-            Phase::TransformDiscovery,
-            Counter::CandidatesExamined,
-            1,
-        )?;
-    }
+    record_candidate_examined(job)?;
     let full_input_bytes = super::total_input_bytes(frames)?;
     let inputs = record_inputs(frames)?;
     let frame_indices = all_frame_indices(frames.len())?;
@@ -357,6 +430,7 @@ pub(super) fn screen_with_header_plan(
             "work_bytes":evaluation.used_work,
             "work_limit":work_limit,
             "pending":evaluation.pending,
+            "full_inference_fallback_work_bytes":0,
         }),
     );
     gate_result.work_limited_at = evaluation.work_limited.then_some(work_limit);
@@ -367,14 +441,6 @@ pub(super) fn screen_with_header_plan(
         details.insert(
             "full_inference_deferred".to_owned(),
             Value::Bool(needs_full_inference),
-        );
-        details.insert(
-            "assessment_scope".to_owned(),
-            Value::String("cached_partial_models".to_owned()),
-        );
-        details.insert(
-            "full_inference_fallback_work_bytes".to_owned(),
-            Value::from(0),
         );
     }
     Ok(gate_result)
@@ -406,6 +472,14 @@ struct BoundHeaderEvaluation<'plan, 'input> {
     bound: BoundRecordAssemblyPlan<'plan, 'input>,
     layout_inspections: Vec<Option<CandidateInspection>>,
     result: HeaderPlanEvaluation,
+}
+
+impl BoundHeaderEvaluation<'_, '_> {
+    const fn defer_for_work(&mut self, total_models: usize, model_index: usize) {
+        self.result.pending = true;
+        self.result.work_limited = true;
+        self.result.models_deferred_for_work = total_models.saturating_sub(model_index);
+    }
 }
 
 fn evaluate_header_models(
@@ -543,10 +617,7 @@ fn evaluate_header_group(
             context.full_input_bytes,
             context.work_limit,
         )? {
-            state.result.pending = true;
-            state.result.work_limited = true;
-            state.result.models_deferred_for_work =
-                plan.assembly_plan.model_count().saturating_sub(model_index);
+            state.defer_for_work(plan.assembly_plan.model_count(), model_index);
             return Ok(Some(CandidateInspection {
                 pending: true,
                 // A match cannot be reused until its complete receipt is retained
@@ -597,10 +668,7 @@ fn inspect_header_layout(
         copy_and_hash_work,
         context.work_limit,
     )? {
-        state.result.pending = true;
-        state.result.work_limited = true;
-        state.result.models_deferred_for_work =
-            plan.assembly_plan.model_count().saturating_sub(model_index);
+        state.defer_for_work(plan.assembly_plan.model_count(), model_index);
         return Ok(None);
     }
     let materialized = state
@@ -614,11 +682,8 @@ fn inspect_header_layout(
         candidate_bytes.len(),
         context.work_limit,
     )? {
-        state.result.pending = true;
-        state.result.work_limited = true;
         state.result.parser_omissions = state.result.parser_omissions.saturating_add(1);
-        state.result.models_deferred_for_work =
-            plan.assembly_plan.model_count().saturating_sub(model_index);
+        state.defer_for_work(plan.assembly_plan.model_count(), model_index);
         return Ok(None);
     }
     let inspection =
@@ -704,9 +769,9 @@ fn evaluate_alternative(
     if let Some(job) = options.job {
         job.check_cancelled()?;
     }
-    let before = EvaluationSnapshot::capture(evaluation);
+    let before = (evaluation.counts, evaluation.used_work);
     let Some(report) = alternative.discovery_report.as_ref() else {
-        return evaluate_unreported_alternative(alternative, before, evaluation);
+        return evaluate_unreported_alternative(alternative, before.0, evaluation);
     };
     if alternative.omitted_learning_messages > 0 && alternative.observed.is_none() {
         record_incomplete_application(alternative, evaluation);
@@ -726,30 +791,13 @@ fn evaluate_alternative(
         structural_admission: options.structural_admission,
         full_input_bytes,
     };
-    let alt_result = if let Some(observed) = alternative.observed.as_ref() {
-        accumulate_observed_evaluation(evaluation, observed);
-        SchemaAlternativeEvaluation {
-            exact_artifact_matches: observed.exact_artifact_matches,
-            parser_omissions: observed.parser_omissions,
-            schemas_checked: observed.schemas_checked,
-            underdetermined_schemas: observed.underdetermined_schemas,
-            variable_length_schemas: observed.variable_length_schemas,
-            coherent_sequence_schemas: observed.coherent_sequence_schemas,
-            sequence_conflict_schemas: observed.sequence_conflict_schemas,
-            surviving_schemas: observed.surviving_schemas,
-            work_bytes: observed.work_bytes,
-            strict_survivors_seen: observed.strict_survivors_seen,
-            exact_artifact_survivor_ordinal: observed.exact_artifact_survivor_ordinal,
-            accepted_schema: observed.accepted_schema.clone(),
-            structural_witness: observed.structural_witness.clone(),
-            work_limited: observed.work_limited,
-            survives: observed.survives,
-            pending: observed.pending,
-            ..SchemaAlternativeEvaluation::default()
-        }
-    } else {
-        evaluate_surviving_schemas(&context, report, evaluation)?
-    };
+    let alt_result: Cow<'_, SchemaAlternativeEvaluation> =
+        if let Some(observed) = alternative.observed.as_ref() {
+            accumulate_observed_evaluation(evaluation, observed);
+            Cow::Borrowed(observed)
+        } else {
+            Cow::Owned(evaluate_surviving_schemas(&context, report, evaluation)?)
+        };
     if evaluation.accepted_schema.is_none() {
         evaluation
             .accepted_schema
@@ -776,12 +824,12 @@ fn evaluate_alternative(
         evaluation,
         alternative_status,
     ));
-    Ok(evaluation.exact_artifact_matches > before.matches)
+    Ok(evaluation.counts.exact_artifact_matches > before.0.exact_artifact_matches)
 }
 
 fn evaluate_unreported_alternative(
     alternative: &SchemaAlternative,
-    before: EvaluationSnapshot,
+    before: SchemaCounters,
     evaluation: &mut SchemaEvaluation,
 ) -> Result<bool, RecoveryExecutionError> {
     let Some(observed) = alternative.observed.as_ref() else {
@@ -797,20 +845,21 @@ fn evaluate_unreported_alternative(
     evaluation.pending = true;
     record_structural_support(alternative, observed, evaluation)?;
     let status = alternative_status(alternative, observed, true);
+    let delta = evaluation.counts.delta(before);
     evaluation.alternatives.push(json!({
         "label":alternative.label,
         "status":status.as_str(),
         "reason":"record_schema_analysis_incomplete",
-        "schemas_checked":evaluation.schemas_checked.saturating_sub(before.checked),
-        "schemas_structurally_supported":evaluation.surviving_schemas.saturating_sub(before.survivors),
-        "exact_artifact_matches":evaluation.exact_artifact_matches.saturating_sub(before.matches),
-        "parser_omissions":evaluation.parser_omissions.saturating_sub(before.omissions),
+        "schemas_checked":delta.schemas_checked,
+        "schemas_structurally_supported":delta.surviving_schemas,
+        "exact_artifact_matches":delta.exact_artifact_matches,
+        "parser_omissions":delta.parser_omissions,
         "strict_survivors_observed":observed.strict_survivors_seen,
         "artifact_validating_survivor_ordinal":observed.exact_artifact_survivor_ordinal,
         "work_bytes":alternative.discovery_work_bytes,
         "analysis":alternative.details,
     }));
-    Ok(evaluation.exact_artifact_matches > before.matches)
+    Ok(delta.exact_artifact_matches > 0)
 }
 
 fn record_missing_report(alternative: &SchemaAlternative, evaluation: &mut SchemaEvaluation) {
@@ -841,35 +890,6 @@ fn record_incomplete_application(
     }));
 }
 
-#[derive(Clone, Copy)]
-struct EvaluationSnapshot {
-    checked: usize,
-    survivors: usize,
-    matches: usize,
-    omissions: usize,
-    underdetermined: usize,
-    variable_lengths: usize,
-    coherent_sequences: usize,
-    sequence_conflicts: usize,
-    work: usize,
-}
-
-impl EvaluationSnapshot {
-    const fn capture(evaluation: &SchemaEvaluation) -> Self {
-        Self {
-            checked: evaluation.schemas_checked,
-            survivors: evaluation.surviving_schemas,
-            matches: evaluation.exact_artifact_matches,
-            omissions: evaluation.parser_omissions,
-            underdetermined: evaluation.underdetermined_schemas,
-            variable_lengths: evaluation.variable_length_schemas,
-            coherent_sequences: evaluation.coherent_sequence_schemas,
-            sequence_conflicts: evaluation.sequence_conflict_schemas,
-            work: evaluation.used_work,
-        }
-    }
-}
-
 fn record_structural_support(
     alternative: &SchemaAlternative,
     result: &SchemaAlternativeEvaluation,
@@ -898,26 +918,27 @@ fn alternative_details(
     alternative: &SchemaAlternative,
     report: &SchemaGateReport,
     result: &SchemaAlternativeEvaluation,
-    before: EvaluationSnapshot,
+    before: (SchemaCounters, usize),
     evaluation: &SchemaEvaluation,
     status: GateStatus,
 ) -> Value {
+    let delta = evaluation.counts.delta(before.0);
     json!({
         "label":alternative.label,
         "status":status.as_str(),
-        "schemas_checked":evaluation.schemas_checked.saturating_sub(before.checked),
-        "schemas_structurally_supported":evaluation.surviving_schemas.saturating_sub(before.survivors),
-        "underdetermined_schemas":evaluation.underdetermined_schemas.saturating_sub(before.underdetermined),
-        "variable_length_schemas":evaluation.variable_length_schemas.saturating_sub(before.variable_lengths),
-        "coherent_sequence_schemas":evaluation.coherent_sequence_schemas.saturating_sub(before.coherent_sequences),
-        "sequence_conflict_schemas":evaluation.sequence_conflict_schemas.saturating_sub(before.sequence_conflicts),
-        "exact_artifact_matches":evaluation.exact_artifact_matches.saturating_sub(before.matches),
-        "parser_omissions":evaluation.parser_omissions.saturating_sub(before.omissions),
+        "schemas_checked":delta.schemas_checked,
+        "schemas_structurally_supported":delta.surviving_schemas,
+        "underdetermined_schemas":delta.underdetermined_schemas,
+        "variable_length_schemas":delta.variable_length_schemas,
+        "coherent_sequence_schemas":delta.coherent_sequence_schemas,
+        "sequence_conflict_schemas":delta.sequence_conflict_schemas,
+        "exact_artifact_matches":delta.exact_artifact_matches,
+        "parser_omissions":delta.parser_omissions,
         "omitted_schema_survivors":report.omitted_survivors,
         "strict_survivors_observed":result.strict_survivors_seen,
         "artifact_validating_survivor_ordinal":result.exact_artifact_survivor_ordinal,
         "work_bytes":alternative.observed.as_ref().map_or_else(
-            || evaluation.used_work.saturating_sub(before.work),
+            || evaluation.used_work.saturating_sub(before.1),
             |observed| observed.work_bytes,
         ),
         "training_message_count":alternative.learning_message_count,
@@ -931,30 +952,7 @@ const fn accumulate_observed_evaluation(
     evaluation: &mut SchemaEvaluation,
     observed: &SchemaAlternativeEvaluation,
 ) {
-    evaluation.exact_artifact_matches = evaluation
-        .exact_artifact_matches
-        .saturating_add(observed.exact_artifact_matches);
-    evaluation.parser_omissions = evaluation
-        .parser_omissions
-        .saturating_add(observed.parser_omissions);
-    evaluation.schemas_checked = evaluation
-        .schemas_checked
-        .saturating_add(observed.schemas_checked);
-    evaluation.underdetermined_schemas = evaluation
-        .underdetermined_schemas
-        .saturating_add(observed.underdetermined_schemas);
-    evaluation.variable_length_schemas = evaluation
-        .variable_length_schemas
-        .saturating_add(observed.variable_length_schemas);
-    evaluation.coherent_sequence_schemas = evaluation
-        .coherent_sequence_schemas
-        .saturating_add(observed.coherent_sequence_schemas);
-    evaluation.sequence_conflict_schemas = evaluation
-        .sequence_conflict_schemas
-        .saturating_add(observed.sequence_conflict_schemas);
-    evaluation.surviving_schemas = evaluation
-        .surviving_schemas
-        .saturating_add(observed.surviving_schemas);
+    evaluation.counts = evaluation.counts.add(observed.counts);
     if observed.work_limited {
         evaluation.work_limited = Some(WorkLimitHit);
     }
@@ -966,7 +964,7 @@ const fn alternative_status(
     evaluation: &SchemaAlternativeEvaluation,
     pending: bool,
 ) -> GateStatus {
-    if evaluation.exact_artifact_matches > 0 {
+    if evaluation.counts.exact_artifact_matches > 0 {
         GateStatus::ArtifactValidated
     } else if evaluation.survives {
         GateStatus::StructurallySupported
@@ -1020,21 +1018,14 @@ fn alternative_frame_indices(
     alternative: &SchemaAlternative,
 ) -> Result<Vec<usize>, RecoveryExecutionError> {
     if let Some(indices) = &alternative.frame_indices {
-        for index in indices.iter() {
-            if frames.get(*index).is_none() {
-                return Err(invalid_policy(
-                    "record gate alternative references a missing frame",
-                ));
-            }
+        if indices.iter().any(|&index| frames.get(index).is_none()) {
+            return Err(invalid_policy(
+                "record gate alternative references a missing frame",
+            ));
         }
         return Ok(indices.to_vec());
     }
-    let mut indices = Vec::new();
-    indices
-        .try_reserve_exact(frames.len())
-        .map_err(|source| operational("record gate frame index allocation failed", source))?;
-    indices.extend(0..frames.len());
-    Ok(indices)
+    all_frame_indices(frames.len())
 }
 
 fn total_indexed_bytes(
@@ -1078,39 +1069,8 @@ fn evaluate_surviving_schemas(
         if result.evidence.is_supported() && alternative.structural_witness.is_none() {
             alternative.structural_witness = capture_structural_witness(context, hypothesis)?;
         }
-        evaluation.exact_artifact_matches = evaluation
-            .exact_artifact_matches
-            .saturating_add(result.exact_artifact_matches);
-        alternative.exact_artifact_matches = alternative
-            .exact_artifact_matches
-            .saturating_add(result.exact_artifact_matches);
-        evaluation.parser_omissions = evaluation
-            .parser_omissions
-            .saturating_add(result.parser_omissions);
-        alternative.parser_omissions = alternative
-            .parser_omissions
-            .saturating_add(result.parser_omissions);
-        evaluation.schemas_checked = evaluation
-            .schemas_checked
-            .saturating_add(usize::from(result.evidence.was_parsed()));
-        evaluation.underdetermined_schemas = evaluation
-            .underdetermined_schemas
-            .saturating_add(usize::from(result.evidence.is_underdetermined()));
-        evaluation.variable_length_schemas = evaluation
-            .variable_length_schemas
-            .saturating_add(usize::from(result.evidence.has_variable_length_relation()));
-        evaluation.coherent_sequence_schemas =
-            evaluation
-                .coherent_sequence_schemas
-                .saturating_add(usize::from(
-                    result.evidence.has_coherent_sequence_relation(),
-                ));
-        evaluation.sequence_conflict_schemas = evaluation
-            .sequence_conflict_schemas
-            .saturating_add(usize::from(result.evidence.has_sequence_conflict()));
-        evaluation.surviving_schemas = evaluation
-            .surviving_schemas
-            .saturating_add(usize::from(result.evidence.is_supported()));
+        evaluation.counts.record_hypothesis(&result);
+        alternative.counts.record_hypothesis(&result);
         alternative.survives |= result.evidence.is_supported();
         if result.work_limited {
             evaluation.work_limited = Some(WorkLimitHit);
@@ -1163,18 +1123,18 @@ pub(super) fn observe_surviving_schema(
     let completed = complete_application_reports(context, hypothesis, inputs, &mut parser_work);
     reserve_schema_work(observer_work, parser_work.consumed(), context.work_limit)?;
     let completed_reports = match completed? {
-        FullApplicationReports::Complete(reports) => reports,
-        FullApplicationReports::Contradicted => {
+        ParseOutcome::Complete(reports) => reports,
+        ParseOutcome::Contradicted => {
             finish_observer_work(evaluation, *observer_work, before_work);
             return Ok(std::ops::ControlFlow::Continue(()));
         }
-        FullApplicationReports::WorkLimit => {
+        ParseOutcome::WorkLimit => {
             evaluation.pending = true;
             evaluation.work_limited = true;
             finish_observer_work(evaluation, *observer_work, before_work);
             return Ok(std::ops::ControlFlow::Break(()));
         }
-        FullApplicationReports::Omitted => {
+        ParseOutcome::Omitted => {
             evaluation.pending = true;
             finish_observer_work(evaluation, *observer_work, before_work);
             return Ok(std::ops::ControlFlow::Continue(()));
@@ -1308,8 +1268,8 @@ fn capture_header_model(
     )?))
 }
 
-enum FullApplicationReports<'a> {
-    Complete(Vec<Cow<'a, RecordParseReport>>),
+enum ParseOutcome<T> {
+    Complete(T),
     Contradicted,
     WorkLimit,
     Omitted,
@@ -1320,7 +1280,7 @@ fn complete_application_reports<'reports>(
     hypothesis: &RecordSchemaHypothesis,
     inputs: &SurvivingSchemaInputs<'reports>,
     work: &mut RecordWorkBudget,
-) -> Result<FullApplicationReports<'reports>, RecoveryExecutionError> {
+) -> Result<ParseOutcome<Vec<Cow<'reports, RecordParseReport>>>, RecoveryExecutionError> {
     let mut totals = RecordReportTotals::default();
     let training = match complete_reports(
         context,
@@ -1331,10 +1291,8 @@ fn complete_application_reports<'reports>(
         &mut totals,
         work,
     )? {
-        CompleteReports::Complete(reports) => reports,
-        CompleteReports::Contradicted => return Ok(FullApplicationReports::Contradicted),
-        CompleteReports::WorkLimit => return Ok(FullApplicationReports::WorkLimit),
-        CompleteReports::Omitted => return Ok(FullApplicationReports::Omitted),
+        ParseOutcome::Complete(reports) => reports,
+        outcome => return Ok(outcome),
     };
     let heldout = match complete_reports(
         context,
@@ -1345,10 +1303,8 @@ fn complete_application_reports<'reports>(
         &mut totals,
         work,
     )? {
-        CompleteReports::Complete(reports) => reports,
-        CompleteReports::Contradicted => return Ok(FullApplicationReports::Contradicted),
-        CompleteReports::WorkLimit => return Ok(FullApplicationReports::WorkLimit),
-        CompleteReports::Omitted => return Ok(FullApplicationReports::Omitted),
+        ParseOutcome::Complete(reports) => reports,
+        outcome => return Ok(outcome),
     };
     let report_count = training
         .len()
@@ -1370,7 +1326,7 @@ fn complete_application_reports<'reports>(
             "record gate full application frame order differs from parse reports",
         ));
     }
-    Ok(FullApplicationReports::Complete(
+    Ok(ParseOutcome::Complete(
         indexed_reports
             .into_iter()
             .map(|(_, report)| report)
@@ -1386,33 +1342,7 @@ fn accumulate_hypothesis_result(
     parse_reports: &[&RecordParseReport],
     evaluation: &mut SchemaAlternativeEvaluation,
 ) -> Result<(), RecoveryExecutionError> {
-    evaluation.exact_artifact_matches = evaluation
-        .exact_artifact_matches
-        .saturating_add(result.exact_artifact_matches);
-    evaluation.parser_omissions = evaluation
-        .parser_omissions
-        .saturating_add(result.parser_omissions);
-    evaluation.schemas_checked = evaluation
-        .schemas_checked
-        .saturating_add(usize::from(result.evidence.was_parsed()));
-    evaluation.underdetermined_schemas = evaluation
-        .underdetermined_schemas
-        .saturating_add(usize::from(result.evidence.is_underdetermined()));
-    evaluation.variable_length_schemas = evaluation
-        .variable_length_schemas
-        .saturating_add(usize::from(result.evidence.has_variable_length_relation()));
-    evaluation.coherent_sequence_schemas =
-        evaluation
-            .coherent_sequence_schemas
-            .saturating_add(usize::from(
-                result.evidence.has_coherent_sequence_relation(),
-            ));
-    evaluation.sequence_conflict_schemas = evaluation
-        .sequence_conflict_schemas
-        .saturating_add(usize::from(result.evidence.has_sequence_conflict()));
-    evaluation.surviving_schemas = evaluation
-        .surviving_schemas
-        .saturating_add(usize::from(result.evidence.is_supported()));
+    evaluation.counts.record_hypothesis(&result);
     evaluation.work_limited |= result.work_limited;
     if result.exact_artifact_matches > 0 {
         let receipt = result
@@ -1534,18 +1464,29 @@ impl RecordReportTotals {
     }
 }
 
-enum CompleteReports<'a> {
-    Complete(Vec<Cow<'a, RecordParseReport>>),
-    Contradicted,
-    WorkLimit,
-    Omitted,
-}
-
-enum HypothesisParseReports {
-    Complete(Vec<RecordParseReport>),
-    Contradicted,
-    WorkLimit,
-    Omitted,
+fn parse_single_input(
+    context: &SchemaScreenContext<'_>,
+    input: &RecordInput<'_>,
+    schema: &RecordSchema,
+    work: &mut RecordWorkBudget,
+    count_rejections: bool,
+) -> Result<ParseOutcome<RecordParseReport>, RecoveryExecutionError> {
+    match input.parse_with_work(schema, context.limits.discovery.record_limits, work) {
+        Ok(report) => Ok(ParseOutcome::Complete(report)),
+        Err(RecordError::WorkLimitExceeded { .. }) => Ok(ParseOutcome::WorkLimit),
+        Err(
+            RecordError::InputTooLarge { .. }
+            | RecordError::TooManyRecords { .. }
+            | RecordError::ReportTooLarge { .. }
+            | RecordError::AllocationFailed,
+        ) => Ok(ParseOutcome::Omitted),
+        Err(_) => {
+            if let Some(job) = context.job.filter(|_| count_rejections) {
+                job.increment(Counter::CandidatesRejected, 1)?;
+            }
+            Ok(ParseOutcome::Contradicted)
+        }
+    }
 }
 
 fn complete_reports<'reports>(
@@ -1556,9 +1497,9 @@ fn complete_reports<'reports>(
     hypothesis: &RecordSchemaHypothesis,
     totals: &mut RecordReportTotals,
     work: &mut RecordWorkBudget,
-) -> Result<CompleteReports<'reports>, RecoveryExecutionError> {
+) -> Result<ParseOutcome<Vec<Cow<'reports, RecordParseReport>>>, RecoveryExecutionError> {
     if context.full_input_bytes > context.limits.discovery.record_limits.max_input_bytes {
-        return Ok(CompleteReports::Omitted);
+        return Ok(ParseOutcome::Omitted);
     }
     if selected_indices.len() != selected_reports.len() {
         return Err(invalid_policy(
@@ -1589,31 +1530,15 @@ fn complete_reports<'reports>(
                 .inputs
                 .get(*index)
                 .ok_or_else(|| invalid_policy("record gate full application input is missing"))?;
-            match input.parse_with_work(
-                &hypothesis.schema,
-                context.limits.discovery.record_limits,
-                work,
-            ) {
-                Ok(report) => Cow::Owned(report),
-                Err(
-                    RecordError::InputTooLarge { .. }
-                    | RecordError::TooManyRecords { .. }
-                    | RecordError::ReportTooLarge { .. }
-                    | RecordError::AllocationFailed,
-                ) => return Ok(CompleteReports::Omitted),
-                Err(RecordError::WorkLimitExceeded { .. }) => {
-                    return Ok(CompleteReports::WorkLimit);
-                }
-                Err(_) => {
-                    if let Some(job) = context.job {
-                        job.increment(Counter::CandidatesRejected, 1)?;
-                    }
-                    return Ok(CompleteReports::Contradicted);
-                }
+            match parse_single_input(context, input, &hypothesis.schema, work, true)? {
+                ParseOutcome::Complete(report) => Cow::Owned(report),
+                ParseOutcome::Omitted => return Ok(ParseOutcome::Omitted),
+                ParseOutcome::WorkLimit => return Ok(ParseOutcome::WorkLimit),
+                ParseOutcome::Contradicted => return Ok(ParseOutcome::Contradicted),
             }
         };
         if !totals.include(&report, context.limits.discovery.record_limits) {
-            return Ok(CompleteReports::Omitted);
+            return Ok(ParseOutcome::Omitted);
         }
         reports.push(report);
     }
@@ -1622,7 +1547,7 @@ fn complete_reports<'reports>(
             "record gate selected parser report is outside full application frames",
         ));
     }
-    Ok(CompleteReports::Complete(reports))
+    Ok(ParseOutcome::Complete(reports))
 }
 
 fn reserve_schema_work(
@@ -1657,9 +1582,9 @@ fn evaluate_hypothesis_with_accounting(
     let parsed = parse_hypothesis_frames(context, hypothesis, &mut parser_work, count_rejections);
     reserve_schema_work(used_work, parser_work.consumed(), context.work_limit)?;
     let parse_reports = match parsed? {
-        HypothesisParseReports::Complete(reports) => reports,
-        HypothesisParseReports::Contradicted => return Ok(HypothesisEvaluation::default()),
-        HypothesisParseReports::WorkLimit => {
+        ParseOutcome::Complete(reports) => reports,
+        ParseOutcome::Contradicted => return Ok(HypothesisEvaluation::default()),
+        ParseOutcome::WorkLimit => {
             return Ok(HypothesisEvaluation {
                 pending: true,
                 parser_omissions: 1,
@@ -1667,7 +1592,7 @@ fn evaluate_hypothesis_with_accounting(
                 ..HypothesisEvaluation::default()
             });
         }
-        HypothesisParseReports::Omitted => {
+        ParseOutcome::Omitted => {
             return Ok(HypothesisEvaluation {
                 pending: true,
                 parser_omissions: 1,
@@ -1733,41 +1658,24 @@ fn parse_hypothesis_frames(
     hypothesis: &RecordSchemaHypothesis,
     work: &mut RecordWorkBudget,
     count_rejections: bool,
-) -> Result<HypothesisParseReports, RecoveryExecutionError> {
+) -> Result<ParseOutcome<Vec<RecordParseReport>>, RecoveryExecutionError> {
     let mut reports = Vec::new();
     reports
         .try_reserve_exact(context.frame_indices.len())
         .map_err(|source| operational("record gate parse report allocation failed", source))?;
-    for frame_index in context.frame_indices {
+    for &frame_index in context.frame_indices {
         let input = context
             .inputs
-            .get(*frame_index)
+            .get(frame_index)
             .ok_or_else(|| invalid_policy("record gate alternative input is missing"))?;
-        let parsed = match input.parse_with_work(
-            &hypothesis.schema,
-            context.limits.discovery.record_limits,
-            work,
-        ) {
-            Ok(parsed) => parsed,
-            Err(RecordError::WorkLimitExceeded { .. }) => {
-                return Ok(HypothesisParseReports::WorkLimit);
-            }
-            Err(
-                RecordError::InputTooLarge { .. }
-                | RecordError::TooManyRecords { .. }
-                | RecordError::ReportTooLarge { .. }
-                | RecordError::AllocationFailed,
-            ) => return Ok(HypothesisParseReports::Omitted),
-            Err(_) => {
-                if let Some(job) = context.job.filter(|_| count_rejections) {
-                    job.increment(Counter::CandidatesRejected, 1)?;
-                }
-                return Ok(HypothesisParseReports::Contradicted);
-            }
-        };
-        reports.push(parsed);
+        match parse_single_input(context, input, &hypothesis.schema, work, count_rejections)? {
+            ParseOutcome::Complete(parsed) => reports.push(parsed),
+            ParseOutcome::WorkLimit => return Ok(ParseOutcome::WorkLimit),
+            ParseOutcome::Omitted => return Ok(ParseOutcome::Omitted),
+            ParseOutcome::Contradicted => return Ok(ParseOutcome::Contradicted),
+        }
     }
-    Ok(HypothesisParseReports::Complete(reports))
+    Ok(ParseOutcome::Complete(reports))
 }
 
 pub(super) fn verify_checkpoint_schema(
@@ -1953,6 +1861,20 @@ fn has_variable_record_lengths(
     Ok(false)
 }
 
+fn frame_for_assembly_input<'a>(
+    context: &'a SchemaScreenContext<'_>,
+    input_index: usize,
+) -> Result<&'a DecodedFrameOutput, RecoveryExecutionError> {
+    let frame_index = context
+        .frame_indices
+        .get(input_index)
+        .ok_or_else(|| invalid_policy("record gate assembly references a missing input"))?;
+    context
+        .frames
+        .get(*frame_index)
+        .ok_or_else(|| invalid_policy("record gate assembly references a missing frame"))
+}
+
 fn has_coherent_sequence_relation(
     context: &SchemaScreenContext<'_>,
     assembly: &RecordAssemblyOutcome,
@@ -1965,26 +1887,15 @@ fn has_coherent_sequence_relation(
         {
             continue;
         }
-
         let mut first_session = None;
-        let mut spans_sessions = false;
         for part in &receipt.parts {
-            let frame_index = context
-                .frame_indices
-                .get(part.input_index)
-                .ok_or_else(|| invalid_policy("record gate assembly references a missing input"))?;
-            let frame = context
-                .frames
-                .get(*frame_index)
-                .ok_or_else(|| invalid_policy("record gate assembly references a missing frame"))?;
-            if let Some(session) = first_session {
-                spans_sessions |= session != frame.context.session;
-            } else {
-                first_session = Some(frame.context.session);
+            let session = frame_for_assembly_input(context, part.input_index)?
+                .context
+                .session;
+            if first_session.is_some_and(|first| first != session) {
+                return Ok(true);
             }
-        }
-        if spans_sessions {
-            return Ok(true);
+            first_session.get_or_insert(session);
         }
     }
     Ok(false)
@@ -2006,20 +1917,12 @@ fn has_sequence_conflicts(
         {
             return Ok(true);
         }
-
         let mut records_by_sequence = HashMap::<u64, &[u8]>::new();
         records_by_sequence
             .try_reserve(receipt.record_count)
             .map_err(|source| operational("record gate sequence map allocation failed", source))?;
         for part in &receipt.parts {
-            let frame_index = context
-                .frame_indices
-                .get(part.input_index)
-                .ok_or_else(|| invalid_policy("record gate assembly references a missing input"))?;
-            let frame = context
-                .frames
-                .get(*frame_index)
-                .ok_or_else(|| invalid_policy("record gate assembly references a missing frame"))?;
+            let frame = frame_for_assembly_input(context, part.input_index)?;
             let parsed = parse_reports
                 .get(part.input_index)
                 .ok_or_else(|| invalid_policy("record gate parse report is missing"))?;
@@ -2035,12 +1938,10 @@ fn has_sequence_conflicts(
                 .bytes
                 .get(record.record.start..record.record.end)
                 .ok_or_else(|| invalid_policy("parsed record range is outside its frame"))?;
-            if let Some(previous) = records_by_sequence.get(&part.sequence) {
-                if *previous != record_bytes {
-                    return Ok(true);
-                }
-            } else {
-                records_by_sequence.insert(part.sequence, record_bytes);
+            if let Some(previous) = records_by_sequence.insert(part.sequence, record_bytes)
+                && previous != record_bytes
+            {
+                return Ok(true);
             }
         }
     }
@@ -2055,25 +1956,14 @@ fn inspect_candidate_bytes(
     if candidate_bytes.is_empty() {
         return Ok(CandidateInspection::default());
     }
-    let signature_scan_work = candidate_bytes.len();
-    if !reserve_schema_work(used_work, signature_scan_work, context.work_limit)? {
-        return Ok(CandidateInspection {
-            parser_omission: true,
-            work_limited: Some(WorkLimitHit),
-            pending: true,
-            ..CandidateInspection::default()
-        });
+    if !reserve_schema_work(used_work, candidate_bytes.len(), context.work_limit)? {
+        return Ok(CandidateInspection::omitted(true));
     }
-    if scan_file_signatures(candidate_bytes).matches.is_empty() {
+    if !has_file_signature_match(candidate_bytes) {
         return Ok(CandidateInspection::default());
     }
     if !reserve_schema_work(used_work, candidate_bytes.len(), context.work_limit)? {
-        return Ok(CandidateInspection {
-            parser_omission: true,
-            work_limited: Some(WorkLimitHit),
-            pending: true,
-            ..CandidateInspection::default()
-        });
+        return Ok(CandidateInspection::omitted(true));
     }
     let remaining_after_input = context.work_limit.saturating_sub(*used_work);
     let Ok(validator) = aggregate_validator(
@@ -2081,32 +1971,21 @@ fn inspect_candidate_bytes(
         candidate_bytes.len(),
         remaining_after_input,
     ) else {
-        return Ok(CandidateInspection {
-            parser_omission: true,
-            work_limited: (remaining_after_input == 0).then_some(WorkLimitHit),
-            pending: true,
-            ..CandidateInspection::default()
-        });
+        return Ok(CandidateInspection::omitted(remaining_after_input == 0));
     };
     let mut expansion_remaining = remaining_after_input;
-    let validation =
-        if context.parser_format == l2_workbench::artifact::ArtifactValidationFormat::Zip {
-            validator.validate_as_with_zip_budget(
-                context.parser_format,
-                candidate_bytes,
-                &mut expansion_remaining,
-            )
-        } else {
-            validator.validate_as(context.parser_format, candidate_bytes)
-        };
+    let validation = if context.parser_format == ArtifactValidationFormat::Zip {
+        validator.validate_as_with_zip_budget(
+            context.parser_format,
+            candidate_bytes,
+            &mut expansion_remaining,
+        )
+    } else {
+        validator.validate_as(context.parser_format, candidate_bytes)
+    };
     let expansion_work = remaining_after_input.saturating_sub(expansion_remaining);
     if !reserve_schema_work(used_work, expansion_work, context.work_limit)? {
-        return Ok(CandidateInspection {
-            parser_omission: true,
-            work_limited: Some(WorkLimitHit),
-            pending: true,
-            ..CandidateInspection::default()
-        });
+        return Ok(CandidateInspection::omitted(true));
     }
     let exact_artifact_match = matches!(
         validation,
@@ -2126,7 +2005,7 @@ const fn classify_status(
     plan: &SchemaPlan,
 ) -> GateStatus {
     // Exact parser evidence wins; unchanged headers alone can never falsify a transform
-    if evaluation.exact_artifact_matches > 0 {
+    if evaluation.counts.exact_artifact_matches > 0 {
         GateStatus::ArtifactValidated
     } else if unchanged_schema_only {
         GateStatus::Pending
@@ -2136,7 +2015,7 @@ const fn classify_status(
             && plan.family_search_complete)
     {
         GateStatus::StructurallySupported
-    } else if evaluation.parser_omissions > 0
+    } else if evaluation.counts.parser_omissions > 0
         || evaluation.pending
         || plan.has_unassigned_family_messages
         || !plan.family_search_complete
@@ -2163,11 +2042,11 @@ fn evaluation_details(
         .and_then(|analysis| analysis.get("unassigned_samples"))
         .cloned()
         .unwrap_or(Value::Null);
-    let reason = if unchanged_schema_only && evaluation.exact_artifact_matches == 0 {
+    let reason = if unchanged_schema_only && evaluation.counts.exact_artifact_matches == 0 {
         "clear_header_schema_only"
     } else if status == GateStatus::Pending
-        && evaluation.underdetermined_schemas > 0
-        && evaluation.exact_artifact_matches == 0
+        && evaluation.counts.underdetermined_schemas > 0
+        && evaluation.counts.exact_artifact_matches == 0
     {
         "record_corroboration_missing"
     } else {
@@ -2178,14 +2057,14 @@ fn evaluation_details(
         "assessment_scope":plan.assessment_scope.as_str(),
         "schema_only_constraints":unchanged_schema_only,
         "schema_alternatives":evaluation.alternatives,
-        "schemas_checked":evaluation.schemas_checked,
-        "underdetermined_schemas":evaluation.underdetermined_schemas,
-        "schema_survivors":evaluation.surviving_schemas,
+        "schemas_checked":evaluation.counts.schemas_checked,
+        "underdetermined_schemas":evaluation.counts.underdetermined_schemas,
+        "schema_survivors":evaluation.counts.surviving_schemas,
         "schema_search_exhaustive":plan.family_search_complete,
         "family_unassigned_messages":plan.has_unassigned_family_messages,
         "schema_plan_cache_hit":cache_hit,
-        "exact_artifact_matches":evaluation.exact_artifact_matches,
-        "parser_omissions":evaluation.parser_omissions,
+        "exact_artifact_matches":evaluation.counts.exact_artifact_matches,
+        "parser_omissions":evaluation.counts.parser_omissions,
         "work_bytes":evaluation.used_work,
         "parser_format":format!("{parser_format:?}"),
         "family_unassigned_sample_details":family_unassigned_sample_details,

@@ -1,0 +1,127 @@
+//! Shared bounded and digesting `io::Write` wrappers
+
+use sha2::{Digest, Sha256};
+use std::io::{self, Write};
+
+pub struct DigestWriter(Sha256);
+
+impl DigestWriter {
+    pub fn new() -> Self {
+        Self(Sha256::new())
+    }
+
+    pub const fn from_digest(digest: Sha256) -> Self {
+        Self(digest)
+    }
+
+    pub fn finalize_bytes(self) -> [u8; 32] {
+        self.0.finalize().into()
+    }
+
+    pub fn finish(self) -> String {
+        format!("{:x}", self.0.finalize())
+    }
+}
+
+impl Write for DigestWriter {
+    fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+        self.0.update(bytes);
+        Ok(bytes.len())
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        Ok(())
+    }
+}
+
+pub struct FallibleVecWriter {
+    bytes: Vec<u8>,
+    allocation_error: &'static str,
+}
+
+impl FallibleVecWriter {
+    pub const fn new(allocation_error: &'static str) -> Self {
+        Self {
+            bytes: Vec::new(),
+            allocation_error,
+        }
+    }
+
+    pub fn into_vec(self) -> Vec<u8> {
+        self.bytes
+    }
+}
+
+impl Write for FallibleVecWriter {
+    fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+        self.bytes
+            .try_reserve(bytes.len())
+            .map_err(|_| io::Error::other(self.allocation_error))?;
+        self.bytes.extend_from_slice(bytes);
+        Ok(bytes.len())
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        Ok(())
+    }
+}
+
+pub struct BoundedCounter {
+    written: usize,
+    attempted: usize,
+    limit: usize,
+    exceeded: bool,
+    artifact: &'static str,
+}
+
+impl BoundedCounter {
+    pub const fn new(limit: usize, artifact: &'static str) -> Self {
+        Self {
+            written: 0,
+            attempted: 0,
+            limit,
+            exceeded: false,
+            artifact,
+        }
+    }
+
+    pub const fn written(&self) -> usize {
+        self.written
+    }
+
+    pub const fn attempted(&self) -> usize {
+        self.attempted
+    }
+
+    pub const fn exceeded(&self) -> bool {
+        self.exceeded
+    }
+}
+
+impl Write for BoundedCounter {
+    fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+        let Some(total) = self.written.checked_add(bytes.len()) else {
+            self.attempted = usize::MAX;
+            self.exceeded = true;
+            return Err(io::Error::other(format!(
+                "{} byte count overflowed",
+                self.artifact
+            )));
+        };
+        if total > self.limit {
+            self.attempted = total;
+            self.exceeded = true;
+            return Err(io::Error::other(format!(
+                "{} exceeds {} bytes",
+                self.artifact, self.limit
+            )));
+        }
+        self.written = total;
+        self.attempted = total;
+        Ok(bytes.len())
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        Ok(())
+    }
+}

@@ -244,6 +244,30 @@ impl Error for ManifestInspectionError {
     }
 }
 
+fn build_owned_manifest(
+    raw: RawManifest,
+    kind: ResultKind,
+) -> Result<(OwnedManifest, Option<ResultReceipt>), Box<dyn Error>> {
+    let SourceFacts {
+        complete,
+        source_sha256s,
+        source_identity_sha256,
+    } = manifest_identity_facts(&raw, kind)?;
+    let evidence_file = evidence_file(&raw, kind)?;
+    let source_labels = raw.sources.as_ref().map_or_else(Vec::new, |sources| {
+        sources.iter().map(|source| source.label.clone()).collect()
+    });
+    let manifest = OwnedManifest {
+        complete,
+        evidence_file,
+        source_labels,
+        artifacts: validate_artifacts(raw.artifacts)?,
+        source_sha256s,
+        source_identity_sha256,
+    };
+    Ok((manifest, raw.l2solver_result))
+}
+
 fn inspect_prepared(
     path: &Path,
     kind: ResultKind,
@@ -252,20 +276,8 @@ fn inspect_prepared(
     manifest_identity: ManifestFileIdentity,
 ) -> Result<super::ResultDirectory, Box<dyn Error>> {
     prepared.check_location()?;
-    let SourceFacts {
-        complete,
-        source_sha256s,
-        source_identity_sha256,
-    } = manifest_identity_facts(&raw, kind)?;
-    let manifest = OwnedManifest {
-        complete,
-        evidence_file: evidence_file(&raw, kind)?,
-        source_labels: source_labels(&raw),
-        artifacts: validate_artifacts(raw.artifacts)?,
-        source_sha256s,
-        source_identity_sha256,
-    };
-    let state = if let Some(receipt) = raw.l2solver_result {
+    let (manifest, receipt) = build_owned_manifest(raw, kind)?;
+    let state = if let Some(receipt) = receipt {
         validate_receipt(&receipt, &manifest, kind)?;
         validate_directory_entries(&prepared, kind, &manifest, Some(&receipt))?;
         DirectoryState::Owned {
@@ -307,19 +319,7 @@ pub(super) fn parse_staged_manifest(
     if raw.l2solver_result.is_some() {
         return Err(invalid_result("writer supplied a reserved l2solver_result field").into());
     }
-    let SourceFacts {
-        complete,
-        source_sha256s,
-        source_identity_sha256,
-    } = manifest_identity_facts(&raw, kind)?;
-    let manifest = OwnedManifest {
-        complete,
-        evidence_file: evidence_file(&raw, kind)?,
-        source_labels: source_labels(&raw),
-        artifacts: validate_artifacts(raw.artifacts)?,
-        source_sha256s,
-        source_identity_sha256,
-    };
+    let (manifest, _) = build_owned_manifest(raw, kind)?;
     Ok(manifest)
 }
 
@@ -329,32 +329,13 @@ pub(super) fn validate_staged_receipt(
     job: &Job,
 ) -> Result<(), Box<dyn Error>> {
     let raw = read_manifest_path::<RawManifest>(path, job)?;
-    let SourceFacts {
-        complete,
-        source_sha256s,
-        source_identity_sha256,
-    } = manifest_identity_facts(&raw, kind)?;
-    let manifest = OwnedManifest {
-        complete,
-        evidence_file: evidence_file(&raw, kind)?,
-        source_labels: source_labels(&raw),
-        artifacts: validate_artifacts(raw.artifacts)?,
-        source_sha256s,
-        source_identity_sha256,
-    };
-    let receipt = raw
-        .l2solver_result
+    let (manifest, receipt) = build_owned_manifest(raw, kind)?;
+    let receipt = receipt
         .as_ref()
         .ok_or_else(|| invalid_result("generated result receipt is missing"))?;
     validate_receipt(receipt, &manifest, kind)?;
     validate_staged_entries(path, kind, &manifest, Some(receipt))?;
     Ok(())
-}
-
-fn source_labels(raw: &RawManifest) -> Vec<Option<String>> {
-    raw.sources.as_ref().map_or_else(Vec::new, |sources| {
-        sources.iter().map(|source| source.label.clone()).collect()
-    })
 }
 
 pub(super) fn staged_output_files(
@@ -783,75 +764,19 @@ fn validate_directory_entries(
 ) -> Result<(), Box<dyn Error>> {
     use publish::DirectoryEntryKind;
 
-    let mut expected = expected_names(kind, manifest);
-    if let Some(receipt) = receipt {
-        expected.extend(receipt.output_files.iter().map(|stamp| stamp.file.as_str()));
-    }
-    let mut observed = BTreeSet::new();
-    let artifacts = manifest
-        .artifacts
-        .iter()
-        .map(|artifact| (artifact.file.as_str(), artifact))
-        .collect::<BTreeMap<_, _>>();
-    let stamps = receipt.map(|receipt| {
-        receipt
-            .output_files
-            .iter()
-            .map(|stamp| (stamp.file.as_str(), stamp))
-            .collect::<BTreeMap<_, _>>()
+    let entries = prepared.entries(MAX_DIRECTORY_ENTRIES)?;
+    let iter = entries.into_iter().map(|entry| {
+        let name = entry
+            .relative_path
+            .to_str()
+            .ok_or_else(|| invalid_result("result directory contains a non-UTF-8 file name"))?
+            .to_owned();
+        let valid = entry.relative_path.components().count() == 1
+            && entry.kind == DirectoryEntryKind::File
+            && entry.link_count == 1;
+        Ok((name, valid, entry.length))
     });
-    for entry in prepared.entries(MAX_DIRECTORY_ENTRIES)? {
-        let Some(name) = entry.relative_path.to_str() else {
-            return Err(invalid_result("result directory contains a non-UTF-8 file name").into());
-        };
-        if entry.relative_path.components().count() != 1
-            || !is_safe_flat_file_name(name)
-            || entry.kind != DirectoryEntryKind::File
-            || entry.link_count != 1
-            || !expected.contains(name)
-            || !observed.insert(name.to_owned())
-        {
-            return Err(actionable_conflict(
-                "result directory contains an unexpected, unsafe, linked, or nested entry",
-            )
-            .into());
-        }
-        if let Some(artifact) = artifacts.get(name)
-            && artifact.byte_length != entry.length
-        {
-            return Err(
-                invalid_result("artifact length does not match its manifest record").into(),
-            );
-        }
-        if let Some(stamp) = stamps.as_ref().and_then(|stamps| stamps.get(name))
-            && stamp.byte_length != entry.length
-        {
-            return Err(invalid_result("output length does not match its stored receipt").into());
-        }
-    }
-    if !required_names(kind, manifest)
-        .iter()
-        .all(|name| observed.contains(*name))
-    {
-        return Err(invalid_result("result directory is missing a declared output file").into());
-    }
-    if let Some(receipt) = receipt {
-        let stamped = receipt
-            .output_files
-            .iter()
-            .map(|stamp| stamp.file.as_str())
-            .collect::<BTreeSet<_>>();
-        let expected_non_manifest = observed
-            .iter()
-            .filter(|name| name.as_str() != MANIFEST_FILE)
-            .map(String::as_str)
-            .collect::<BTreeSet<_>>();
-        if stamped != expected_non_manifest {
-            return Err(
-                invalid_result("result receipt does not cover the exact output file set").into(),
-            );
-        }
-    }
+    validate_entries(iter, kind, manifest, receipt)?;
     prepared.check_location()?;
     Ok(())
 }
@@ -937,12 +862,30 @@ fn validate_staged_entries(
     manifest: &OwnedManifest,
     receipt: Option<&ResultReceipt>,
 ) -> Result<Vec<String>, Box<dyn Error>> {
+    let iter = fs::read_dir(path)?.map(|entry| {
+        let entry = entry?;
+        let name = entry
+            .file_name()
+            .into_string()
+            .map_err(|_| invalid_result("result directory contains a non-UTF-8 file name"))?;
+        let metadata = fs::symlink_metadata(entry.path())?;
+        let valid = metadata.file_type().is_file() && staged_single_link(&metadata);
+        Ok((name, valid, metadata.len()))
+    });
+    validate_entries(iter, kind, manifest, receipt)
+}
+
+fn validate_entries(
+    entries: impl Iterator<Item = Result<(String, bool, u64), Box<dyn Error>>>,
+    kind: ResultKind,
+    manifest: &OwnedManifest,
+    receipt: Option<&ResultReceipt>,
+) -> Result<Vec<String>, Box<dyn Error>> {
     let mut expected = expected_names(kind, manifest);
     if let Some(receipt) = receipt {
         expected.extend(receipt.output_files.iter().map(|stamp| stamp.file.as_str()));
     }
     let mut observed = BTreeSet::new();
-    let mut output_files = Vec::new();
     let artifacts = manifest
         .artifacts
         .iter()
@@ -955,16 +898,10 @@ fn validate_staged_entries(
             .map(|stamp| (stamp.file.as_str(), stamp))
             .collect::<BTreeMap<_, _>>()
     });
-    for entry in fs::read_dir(path)? {
-        let entry = entry?;
-        let name = entry
-            .file_name()
-            .into_string()
-            .map_err(|_| invalid_result("result directory contains a non-UTF-8 file name"))?;
-        let metadata = fs::symlink_metadata(entry.path())?;
-        if !is_safe_flat_file_name(&name)
-            || !metadata.file_type().is_file()
-            || !staged_single_link(&metadata)
+    for entry in entries {
+        let (name, valid_file, length) = entry?;
+        if !valid_file
+            || !is_safe_flat_file_name(&name)
             || !expected.contains(name.as_str())
             || !observed.insert(name.clone())
         {
@@ -974,19 +911,16 @@ fn validate_staged_entries(
             .into());
         }
         if let Some(artifact) = artifacts.get(name.as_str())
-            && artifact.byte_length != metadata.len()
+            && artifact.byte_length != length
         {
             return Err(
                 invalid_result("artifact length does not match its manifest record").into(),
             );
         }
         if let Some(stamp) = stamps.as_ref().and_then(|stamps| stamps.get(name.as_str()))
-            && stamp.byte_length != metadata.len()
+            && stamp.byte_length != length
         {
             return Err(invalid_result("output length does not match its stored receipt").into());
-        }
-        if name != MANIFEST_FILE {
-            output_files.push(name);
         }
     }
     if !required_names(kind, manifest)
@@ -995,6 +929,10 @@ fn validate_staged_entries(
     {
         return Err(invalid_result("result directory is missing a declared output file").into());
     }
+    let output_files = observed
+        .into_iter()
+        .filter(|name| name != MANIFEST_FILE)
+        .collect::<Vec<_>>();
     if let Some(receipt) = receipt {
         let stamped = receipt
             .output_files
@@ -1011,7 +949,6 @@ fn validate_staged_entries(
             );
         }
     }
-    output_files.sort();
     Ok(output_files)
 }
 
