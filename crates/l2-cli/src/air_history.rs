@@ -2,6 +2,8 @@
 
 mod declarations;
 mod observation;
+mod phy;
+mod radio;
 
 use crate::{input, replay_time, source_collection};
 use l2_io::{LinkIo, ReplayLink};
@@ -43,6 +45,9 @@ impl Samples {
 struct Bin {
     frames: u64,
     signal: Samples,
+    noise: Samples,
+    rate: Samples,
+    measurements: BTreeMap<(&'static str, u16), u64>,
     declarations: BTreeMap<&'static str, u64>,
     advertisements: u64,
     utilization: Samples,
@@ -59,6 +64,9 @@ impl Bin {
         write!(out, " frames={}", self.frames)?;
         self.write_samples(out)?;
         write!(out, " advertisements={}", self.advertisements)?;
+        for ((label, value), count) in &self.measurements {
+            write!(out, " {label}_{value}={count}")?;
+        }
         if let Some(before) = previous {
             self.compare(before, out)?;
         }
@@ -70,6 +78,8 @@ impl Bin {
 
     fn write_samples(&self, out: &mut impl Write) -> io::Result<()> {
         self.signal.write("signal_dbm", out)?;
+        self.noise.write("noise_dbm", out)?;
+        self.rate.write("rate_500kbps", out)?;
         self.utilization.write("utilization_255", out)
     }
 }
