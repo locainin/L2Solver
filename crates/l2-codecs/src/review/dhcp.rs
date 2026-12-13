@@ -51,101 +51,49 @@ fn relay_count(mut data: &[u8]) -> Option<u32> {
 }
 
 fn v6(data: &[u8]) -> Option<Fields> {
+    use crate::passive::dhcp::{Dhcpv6Container as Container, walk_v6};
+
     // Relay messages use a different header and are outside this projection
     let (&[kind @ 1..=11, _, _, _], options) = data.split_first_chunk::<4>()? else {
         return None;
     };
-    let mut summary = Options {
-        fields: Fields::from([("dhcpv6.message_type", kind.into())]),
-        top: 0,
-        nested: 0,
-    };
-    summary.walk(Container::Message, options)?;
-    summary.fields.extend([
-        ("dhcpv6.option_count", summary.top),
-        ("dhcpv6.nested_option_count", summary.nested),
-    ]);
-    Some(summary.fields)
-}
-
-#[derive(Clone, Copy)]
-enum Container {
-    Message,
-    Addresses,
-    Prefixes,
-    Lease,
-}
-
-struct Options {
-    fields: Fields,
-    top: u64,
-    nested: u64,
-}
-
-impl Options {
-    // A single budget covers all siblings and levels. Only message → association
-    // → lease transitions recurse, so malformed input cannot deepen the stack
-    fn walk(&mut self, parent: Container, mut data: &[u8]) -> Option<()> {
-        while !data.is_empty() {
-            if self.top + self.nested == 128 {
+    let mut fields = Fields::from([("dhcpv6.message_type", kind.into())]);
+    let (top, nested) = walk_v6(options, |parent, code, value| match (parent, code) {
+        (Container::Message, 32) => fields
+            .insert(
+                "dhcpv6.information_refresh_seconds",
+                super::number(value)?.into(),
+            )
+            .is_none()
+            .then_some(()),
+        (Container::Message, 3 | 25) => {
+            let t1 = super::number(value.get(4..8)?)?;
+            let t2 = super::number(value.get(8..12)?)?;
+            if t2 != 0 && t1 > t2 {
                 return None;
             }
-            let (&[a, b, hi, lo], tail) = data.split_first_chunk::<4>()?;
-            let (value, rest) = tail.split_at_checked(usize::from(u16::from_be_bytes([hi, lo])))?;
-            if matches!(parent, Container::Message) {
-                self.top += 1;
-            } else {
-                self.nested += 1;
-            }
-            self.option(parent, u16::from_be_bytes([a, b]), value)?;
-            data = rest;
+            super::minimum(&mut fields, "dhcpv6.min_t1_seconds", t1);
+            super::minimum(&mut fields, "dhcpv6.min_t2_seconds", t2);
+            Some(())
         }
-        Some(())
-    }
+        (Container::Addresses, 5) => lease(&mut fields, value.get(16..24)?, &[]),
+        (Container::Prefixes, 26) => lease(&mut fields, value.get(..8)?, value.get(8..25)?),
+        _ => Some(()),
+    })?;
+    fields.extend([
+        ("dhcpv6.option_count", top),
+        ("dhcpv6.nested_option_count", nested),
+    ]);
+    Some(fields)
+}
 
-    fn option(&mut self, parent: Container, code: u16, value: &[u8]) -> Option<()> {
-        match (parent, code) {
-            (Container::Message, 32) => {
-                let seconds = super::number(value)?;
-                self.fields
-                    .insert("dhcpv6.information_refresh_seconds", seconds.into())
-                    .is_none()
-                    .then_some(())
-            }
-            (Container::Message, 3) => self.association(Container::Addresses, value),
-            (Container::Message, 25) => self.association(Container::Prefixes, value),
-            (Container::Message, 4) => self.walk(Container::Addresses, value.get(4..)?),
-            (Container::Addresses, 5) => self.lease(value.get(16..)?, 0),
-            (Container::Prefixes, 26) => self.lease(value, 17),
-            (_, 0 | 3..=5 | 25 | 26) => None,
-            _ => Some(()),
-        }
+fn lease(fields: &mut Fields, lifetimes: &[u8], prefix: &[u8]) -> Option<()> {
+    let preferred = super::number(lifetimes.get(..4)?)?;
+    let valid = super::number(lifetimes.get(4..8)?)?;
+    if preferred > valid || matches!(prefix, [129..=255, ..]) {
+        return None;
     }
-
-    fn association(&mut self, kind: Container, data: &[u8]) -> Option<()> {
-        let t1 = super::number(data.get(4..8)?)?;
-        let t2 = super::number(data.get(8..12)?)?;
-        if t2 != 0 && t1 > t2 {
-            return None;
-        }
-        super::minimum(&mut self.fields, "dhcpv6.min_t1_seconds", t1);
-        super::minimum(&mut self.fields, "dhcpv6.min_t2_seconds", t2);
-        self.walk(kind, data.get(12..)?)
-    }
-
-    fn lease(&mut self, data: &[u8], prefix_bytes: usize) -> Option<()> {
-        let preferred = super::number(data.get(..4)?)?;
-        let valid = super::number(data.get(4..8)?)?;
-        let (prefix, options) = data.get(8..)?.split_at_checked(prefix_bytes)?;
-        if preferred > valid || matches!(prefix, [129..=255, ..]) {
-            return None;
-        }
-        super::minimum(
-            &mut self.fields,
-            "dhcpv6.min_preferred_lifetime_seconds",
-            preferred,
-        );
-        super::minimum(&mut self.fields, "dhcpv6.min_valid_lifetime_seconds", valid);
-        self.walk(Container::Lease, options)
-    }
+    super::minimum(fields, "dhcpv6.min_preferred_lifetime_seconds", preferred);
+    super::minimum(fields, "dhcpv6.min_valid_lifetime_seconds", valid);
+    Some(())
 }

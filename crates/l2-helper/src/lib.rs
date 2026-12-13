@@ -2,16 +2,13 @@
 //!
 //! When built with the default `live` feature on Linux, `CaptureClient`
 //! supervises a dedicated Linux capture executable whose private sequenced
-//! socket carries live metadata and one response per request. The independent
-//! pre-opened socket adapter uses the original session codec.
+//! socket carries live metadata and one response per request.
 
 #![forbid(unsafe_code)]
 
 mod budget;
 mod client;
 mod error;
-#[cfg(all(target_os = "linux", feature = "live"))]
-mod live;
 mod receiver;
 mod reply;
 mod server;
@@ -24,8 +21,6 @@ pub use budget::{
 pub use client::{ClientReply, FrontendClient, MAX_FRONTEND_REPLY_WAIT};
 pub use error::{BindingError, HelperError, ReplyError, TransportError};
 pub use l2_helper_protocol::{InterfaceBindingRequest, ProtocolError, SessionId};
-#[cfg(all(target_os = "linux", feature = "live"))]
-pub use live::LiveReceiveSocket;
 pub use receiver::{CancellationToken, QueueReceiveSocket, ReceiveSocket};
 pub use reply::{
     HelperReply, HelperReplyKind, HelperReplyOwned, MAX_FRAME_BYTES, MAX_IPC_BYTES, ReplyErrorCode,

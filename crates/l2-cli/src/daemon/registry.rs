@@ -1,8 +1,8 @@
 //! Version one serves only precomputed responses and pinned report bytes
 
-use super::{Endpoint, Envelope, MAX_SURVEY_JSON_BYTES, retry, send, snapshot};
+use super::{Endpoint, Envelope, MAX_SURVEY_JSON_BYTES, StopSignal, retry, send, snapshot};
 use crate::arguments::reports::{Access, Publication};
-use rustix::{net::sockopt::socket_peercred, process::geteuid};
+use rustix::{event::PollFlags, net::sockopt::socket_peercred, process::geteuid};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::{
@@ -12,8 +12,8 @@ use std::{
     os::unix::net::UnixStream,
     path::Path,
     sync::{
-        Arc, Mutex,
-        atomic::{AtomicBool, AtomicU32, Ordering},
+        Mutex,
+        atomic::{AtomicU32, Ordering},
     },
     thread,
     time::{Duration, Instant, SystemTime, UNIX_EPOCH},
@@ -98,23 +98,6 @@ pub(super) struct Metadata {
     pub quality: Quality,
 }
 
-// Keep optional projections separate from the legacy envelope acceptance rules
-#[derive(Deserialize, Default)]
-struct Counts {
-    frames: Option<u64>,
-    findings: Option<u64>,
-    malformed: Option<u64>,
-    truncated: Option<u64>,
-    dropped: Option<u64>,
-}
-
-#[derive(Deserialize)]
-struct Projection {
-    quality: Option<Counts>,
-    totals: Option<Counts>,
-    summary: Option<Counts>,
-}
-
 pub(super) fn digest(bytes: &[u8]) -> String {
     format!("{:x}", Sha256::digest(bytes))
 }
@@ -127,17 +110,14 @@ pub(super) fn valid_id(id: &str) -> bool {
 }
 
 impl Metadata {
-    fn new(bytes: &[u8], report: &Envelope) -> Result<Self, Box<dyn Error>> {
-        let projection: Projection = serde_json::from_slice(bytes)?;
+    fn new(bytes: &[u8], report: Envelope) -> Self {
         let (kind, counts) = if report.sensors.is_some() {
-            (Kind::Aggregate, projection.totals.unwrap_or_default())
-        } else if let Some(summary) = &report.summary {
-            let mut counts = projection.summary.unwrap_or_default();
-            counts.frames = Some(summary.frames);
+            (Kind::Aggregate, report.totals.unwrap_or_default())
+        } else if let Some(mut counts) = report.summary {
             counts.findings = report.assessment.as_ref().map(|a| a.findings.len() as u64);
             (Kind::Wifi, counts)
         } else {
-            let mut counts = projection.quality.unwrap_or_default();
+            let mut counts = report.quality.unwrap_or_default();
             counts.findings = report.findings.as_ref().map(|a| a.len() as u64);
             (Kind::Wired, counts)
         };
@@ -147,7 +127,7 @@ impl Metadata {
             truncated: counts.truncated,
             dropped: counts.dropped,
         };
-        Ok(Self {
+        Self {
             id: digest(bytes),
             bytes: bytes.len(),
             kind,
@@ -155,7 +135,7 @@ impl Metadata {
             frames: counts.frames,
             findings: counts.findings,
             quality,
-        })
+        }
     }
 }
 
@@ -213,7 +193,7 @@ impl Registry {
             remaining = remaining
                 .checked_sub(bytes.len())
                 .ok_or("registry exceeds 64 MiB")?;
-            let meta = Metadata::new(&bytes, &report)?;
+            let meta = Metadata::new(&bytes, report);
             if files.insert(meta.id.clone(), bytes).is_some() {
                 return Err("duplicate report digest".into());
             }
@@ -264,14 +244,14 @@ impl Registry {
 
     fn serve<'a>(
         &'a self,
-        mut stream: UnixStream,
-        stop: &AtomicBool,
+        stream: &UnixStream,
+        stop: &StopSignal,
         audit: &mut Audit<'a>,
     ) -> io::Result<&'static str> {
         let deadline = self
             .deadline
             .min(Instant::now() + Duration::from_millis(self.limits.timeout_ms));
-        let peer = socket_peercred(&stream)?;
+        let peer = socket_peercred(stream)?;
         let pid = peer.pid.as_raw_pid();
         audit.uid = Some(peer.uid.as_raw());
         audit.pid = Some(pid);
@@ -299,7 +279,9 @@ impl Registry {
         let mut used = 0;
         while used < buffer.len() {
             let tail = buffer.split_at_mut(used).1;
-            let count = retry(stop, deadline, || stream.read(tail))?;
+            let count = retry(stream, PollFlags::IN, Some(stop), deadline, || {
+                (&*stream).read(tail)
+            })?;
             if count == 0 {
                 break;
             }
@@ -336,11 +318,11 @@ impl Registry {
                 bytes
             }
         };
-        send(&mut stream, reply, stop, deadline)?;
+        send(stream, reply, Some(stop), deadline)?;
         Ok("ok")
     }
 
-    fn handle(&self, stream: UnixStream, stop: &AtomicBool) {
+    fn handle(&self, stream: &UnixStream, stop: &StopSignal) {
         let mut audit = Audit {
             version: VERSION,
             unix_seconds: SystemTime::now()
@@ -379,9 +361,7 @@ struct Audit<'a> {
 pub(super) fn publish(socket: &Path, options: &Publication) -> Result<(), Box<dyn Error>> {
     let registry = Registry::load(options)?;
     let max_clients = options.max_clients;
-    let stop = Arc::new(AtomicBool::new(false));
-    let interrupted = Arc::clone(&stop);
-    ctrlc::set_handler(move || interrupted.store(true, Ordering::Relaxed))?;
+    let stop = StopSignal::install()?;
     let endpoint = Endpoint::bind(socket)?;
     let deadline = registry.deadline;
     let remaining = AtomicU32::new(max_clients);
@@ -395,13 +375,18 @@ pub(super) fn publish(socket: &Path, options: &Publication) -> Result<(), Box<dy
                         .try_update(Ordering::Relaxed, Ordering::Relaxed, |n| n.checked_sub(1))
                         .is_ok()
                     {
-                        let (stream, _) =
-                            match retry(&stop, deadline, || endpoint.listener.accept()) {
-                                Ok(pair) => pair,
-                                Err(e) if e.kind() == io::ErrorKind::TimedOut => break,
-                                Err(e) => return Err(e),
-                            };
-                        registry.handle(stream, &stop);
+                        let (stream, _) = match retry(
+                            &endpoint.listener,
+                            PollFlags::IN,
+                            Some(&stop),
+                            deadline,
+                            || endpoint.listener.accept(),
+                        ) {
+                            Ok(pair) => pair,
+                            Err(e) if e.kind() == io::ErrorKind::TimedOut => break,
+                            Err(e) => return Err(e),
+                        };
+                        registry.handle(&stream, &stop);
                     }
                     Ok(())
                 })?,

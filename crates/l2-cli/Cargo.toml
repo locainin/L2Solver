@@ -21,6 +21,7 @@ workbench = [
     "dep:ctrlc",
     "dep:flate2",
     "dep:indicatif",
+    "dep:nix",
     "dep:rayon",
     "dep:tikv-jemallocator",
 ]
@@ -65,7 +66,7 @@ wifi-radiotap = { version = "=0.1.0", path = "../wifi-radiotap" }
 
 [target.'cfg(unix)'.dependencies]
 libc = "0.2"
-nix = { version = "=0.31.3", features = ["signal"] }
+nix = { version = "=0.31.3", features = ["signal"], optional = true }
 
 [target.'cfg(target_os = "linux")'.dependencies]
 rustix = { version = "=1.1.6", features = ["fs", "process", "param"] }

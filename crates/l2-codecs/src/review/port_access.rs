@@ -17,13 +17,10 @@ pub(super) fn macsec(data: &[u8]) -> Option<Fields> {
 }
 
 pub(super) fn eapol(data: &[u8]) -> Option<Fields> {
-    let (&[1..=3, kind, hi, lo], rest) = data.split_first_chunk::<4>()? else {
-        return None;
-    };
-    let body = rest.get(..usize::from(u16::from_be_bytes([hi, lo])))?;
-    match kind {
-        0 => eap(body),
-        5 => mka(body),
+    let frame = crate::dot1x::decode_eapol(data).ok()?;
+    match frame.header.packet_type {
+        crate::dot1x::EAPOL_PACKET_EAP => eap(frame.body),
+        crate::dot1x::EAPOL_PACKET_MKA => mka(frame.body),
         _ => None,
     }
 }

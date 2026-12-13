@@ -43,7 +43,6 @@ mod json;
 #[cfg(feature = "workbench")]
 mod memory_error;
 mod observe;
-mod operations;
 mod outcome;
 mod output;
 #[cfg(feature = "live")]
@@ -64,7 +63,6 @@ mod relationships_report;
 mod render;
 mod replay_time;
 mod report;
-mod report_validate;
 #[cfg(feature = "workbench")]
 mod result_directory;
 #[cfg(feature = "workbench")]
@@ -119,13 +117,35 @@ fn run(command: &Command) -> Result<RunOutcome, Box<dyn Error>> {
     Ok(outcome)
 }
 
+fn execute_operation(
+    options: &arguments::Operations,
+    output: &mut impl Write,
+) -> Result<(), Box<dyn Error>> {
+    use arguments::Operations;
+    match options {
+        Operations::History(args) => history::run(&args.capture, args.window_ms, output),
+        Operations::AirHistory(args) => air_history::run(&args.capture, args.window_ms, output),
+        Operations::Controls {
+            file,
+            previous,
+            format,
+        } => controls::run(file, previous.as_deref(), *format, output),
+        Operations::Version { features, json } => build_info::run(false, *features, *json, output),
+        Operations::Doctor { json } => build_info::run(true, true, *json, output),
+        Operations::ReportValidate { report } => aggregate::validate(report, output),
+        Operations::Evidence(args) => evidence::run(args, output),
+        #[cfg(all(target_os = "linux", feature = "daemon"))]
+        Operations::Reports(args) => daemon::reports(args, output),
+    }
+}
+
 fn execute(command: &Command, output: &mut impl Write) -> Result<RunOutcome, Box<dyn Error>> {
     // One dispatcher keeps exit semantics identical across compatibility aliases
     match command {
         #[cfg(any(feature = "workbench", feature = "live"))]
         Command::Active(options) => active::run(options, output),
         Command::Operations(options) => {
-            operations::run(options, output).map(|()| RunOutcome::Completed)
+            execute_operation(options, output).map(|()| RunOutcome::Completed)
         }
         Command::Aggregate(options) => aggregate::execute(options, output).map(completion_outcome),
         #[cfg(all(target_os = "linux", feature = "daemon"))]

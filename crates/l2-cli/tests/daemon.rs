@@ -160,16 +160,16 @@ fn rejects_invalid_unrelated_and_oversized_reports() -> Result {
 
 #[test]
 fn termination_cleans_up_during_a_request() -> Result {
-    use nix::sys::signal::{Signal, kill};
-    use nix::unistd::Pid;
+    use rustix::process::{Pid, Signal, kill_process};
 
     let fixture = Fixture::new()?;
-    for signal in [Signal::SIGINT, Signal::SIGTERM, Signal::SIGHUP] {
+    for signal in [Signal::INT, Signal::TERM, Signal::HUP] {
         let mut child = fixture.command(2, 5).spawn()?;
         let _stream = fixture.connect(&mut child)?;
         let start = Instant::now();
-        kill(Pid::from_raw(i32::try_from(child.id())?), signal)?;
-        assert!(child.wait()?.success(), "failed on {signal}");
+        let pid = Pid::from_raw(i32::try_from(child.id())?).ok_or("invalid child pid")?;
+        kill_process(pid, signal)?;
+        assert!(child.wait()?.success(), "failed on {signal:?}");
         assert!(start.elapsed() < Duration::from_secs(2));
         assert!(!fixture.socket.exists());
     }

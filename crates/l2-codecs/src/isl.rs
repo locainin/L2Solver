@@ -1,4 +1,4 @@
-//! Canonical Cisco ISL 26-byte header decoding, mutation, and encoding
+//! Canonical Cisco ISL 26-byte header decoder
 
 use core::fmt;
 
@@ -47,34 +47,6 @@ impl fmt::Display for IslError {
 }
 
 impl std::error::Error for IslError {}
-
-/// Errors returned while encoding an ISL header
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub enum IslEncodeError {
-    /// The 40-bit destination prefix is not a recognized ISL multicast prefix
-    InvalidPrefix,
-    /// Only Ethernet media type 0 can be encoded
-    UnsupportedMedia(u8),
-    /// The caller output slice is smaller than [`ISL_HEADER_LEN`]
-    BufferTooShort { needed: usize, available: usize },
-}
-
-impl fmt::Display for IslEncodeError {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        match self {
-            Self::InvalidPrefix => f.write_str("invalid ISL destination prefix"),
-            Self::UnsupportedMedia(media) => write!(f, "unsupported ISL media type {media}"),
-            Self::BufferTooShort { needed, available } => {
-                write!(
-                    f,
-                    "ISL output buffer is too short: need {needed} bytes, have {available}"
-                )
-            }
-        }
-    }
-}
-
-impl std::error::Error for IslEncodeError {}
 
 /// Canonical Cisco ISL 26-byte header
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -125,37 +97,6 @@ impl IslHeader {
     #[must_use]
     pub const fn bpdu(self) -> bool {
         self.vlan_bpdu & 1 != 0
-    }
-
-    /// Update the 15-bit VLAN identifier while preserving the BPDU bit
-    pub const fn set_vlan_id(&mut self, vlan_id: u16) {
-        self.vlan_bpdu = ((vlan_id & 0x7fff) << 1) | (self.vlan_bpdu & 1);
-    }
-
-    /// Set or clear the BPDU/CDP/VTP indicator bit
-    pub const fn set_bpdu(&mut self, bpdu: bool) {
-        self.vlan_bpdu = (self.vlan_bpdu & !1) | if bpdu { 1 } else { 0 };
-    }
-
-    /// Update the 16-bit switch port index
-    pub const fn set_port_index(&mut self, port_index: u16) {
-        self.port_index = port_index;
-    }
-
-    /// Update the declared length field
-    pub const fn set_length(&mut self, length: u16) {
-        self.length = length;
-    }
-
-    /// Update the 4-bit USER field while preserving the media type nibble
-    pub const fn set_user(&mut self, user: u8) {
-        let [.., media_user] = &mut self.destination;
-        *media_user = (*media_user & 0xf0) | (user & 0x0f);
-    }
-
-    /// Update the outer source MAC address
-    pub const fn set_source(&mut self, source: [u8; 6]) {
-        self.source = source;
     }
 }
 
@@ -212,39 +153,6 @@ pub fn decode_isl_header(input: &[u8]) -> Result<IslHeader, IslError> {
     })
 }
 
-/// Encode a 26-byte Cisco Ethernet ISL header into `destination`
-///
-/// # Errors
-/// Returns [`IslEncodeError`] when the prefix or media type is invalid or `destination` is too short
-pub fn encode_isl_header(
-    header: &IslHeader,
-    destination: &mut [u8],
-) -> Result<usize, IslEncodeError> {
-    let prefix = header.destination_prefix();
-    if prefix != ISL_PREFIX_STANDARD && prefix != ISL_PREFIX_ALTERNATE {
-        return Err(IslEncodeError::InvalidPrefix);
-    }
-    let media = header.media_type();
-    if media != 0 {
-        return Err(IslEncodeError::UnsupportedMedia(media));
-    }
-    let Some(output) = destination.get_mut(..ISL_HEADER_LEN) else {
-        return Err(IslEncodeError::BufferTooShort {
-            needed: ISL_HEADER_LEN,
-            available: destination.len(),
-        });
-    };
-    let mut cursor = write_bytes(output, &header.destination);
-    cursor = write_bytes(cursor, &header.source);
-    cursor = write_bytes(cursor, &header.length.to_be_bytes());
-    cursor = write_bytes(cursor, &ISL_LLC);
-    cursor = write_bytes(cursor, &ISL_HSA);
-    cursor = write_bytes(cursor, &header.vlan_bpdu.to_be_bytes());
-    cursor = write_bytes(cursor, &header.port_index.to_be_bytes());
-    cursor.copy_from_slice(&header.reserved.to_be_bytes());
-    Ok(ISL_HEADER_LEN)
-}
-
 fn read_array<const N: usize>(bytes: &[u8], offset: usize) -> Result<[u8; N], IslError> {
     bytes
         .get(offset..offset + N)
@@ -252,10 +160,4 @@ fn read_array<const N: usize>(bytes: &[u8], offset: usize) -> Result<[u8; N], Is
         .ok_or(IslError::Truncated {
             available: bytes.len(),
         })
-}
-
-const fn write_bytes<'output>(output: &'output mut [u8], bytes: &[u8]) -> &'output mut [u8] {
-    let (field, rest) = output.split_at_mut(bytes.len());
-    field.copy_from_slice(bytes);
-    rest
 }

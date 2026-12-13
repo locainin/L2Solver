@@ -1,9 +1,6 @@
-use std::collections::BTreeMap;
-
 use crate::{
-    ActiveCheckObservation, ActiveCheckOutcome, Assessment, AuditError, Coverage, CoverageStatus,
-    Exposure, Finding, PmfRequirement, Severity, Verdict, WirelessPolicy, catalog::active_catalog,
-    model::FindingInput,
+    Assessment, AuditError, Coverage, CoverageStatus, Exposure, Finding, PmfRequirement, Severity,
+    Verdict, WirelessPolicy, catalog::active_catalog, model::FindingInput,
 };
 use wifi_core::MacAddress;
 use wifi_discovery::{AccessPoint, ChannelCoverage, SecurityMode, Survey};
@@ -20,21 +17,6 @@ pub fn assess(
     policy: &WirelessPolicy,
     channel_coverage: &[ChannelCoverage],
 ) -> Result<Assessment, AuditError> {
-    assess_with_active(survey, channel_coverage, policy, &[])
-}
-
-/// Compare passive wireless inventory and validated active check observations with policy
-///
-/// # Errors
-///
-/// Returns [`AuditError`] when policy limits, radio coverage bounds, or active check
-/// budgets, agent counts, or uniqueness constraints are violated
-pub fn assess_with_active(
-    survey: &Survey,
-    channel_coverage: &[ChannelCoverage],
-    policy: &WirelessPolicy,
-    active_observations: &[ActiveCheckObservation],
-) -> Result<Assessment, AuditError> {
     // Deserialized policy receives the same checks as programmatic policy
     policy.validate()?;
     if channel_coverage.len() > MAX_RADIO_COVERAGE {
@@ -44,7 +26,6 @@ pub fn assess_with_active(
             maximum: MAX_RADIO_COVERAGE,
         });
     }
-    let active_by_id = index_active_observations(active_observations)?;
     let mut exposures = Vec::new();
     let mut findings = Vec::new();
     for access_point in survey.access_points() {
@@ -52,21 +33,8 @@ pub fn assess_with_active(
         assess_exposures(access_point, &mut exposures);
         assess_policy(access_point, policy, &mut findings);
     }
-    let coverage = coverage(survey, channel_coverage, &active_by_id, &mut findings);
+    let coverage = coverage(survey, channel_coverage);
     Ok(Assessment::new(exposures, findings, coverage))
-}
-
-fn index_active_observations(
-    observations: &[ActiveCheckObservation],
-) -> Result<BTreeMap<&'static str, &ActiveCheckObservation>, AuditError> {
-    let mut indexed = BTreeMap::new();
-    for observation in observations {
-        let descriptor = observation.validate()?;
-        if indexed.insert(descriptor.id(), observation).is_some() {
-            return Err(AuditError::DuplicateActiveCheck(descriptor.id()));
-        }
-    }
-    Ok(indexed)
 }
 
 fn assess_exposures(access_point: &AccessPoint, output: &mut Vec<Exposure>) {
@@ -377,94 +345,19 @@ fn assess_channel(access_point: &AccessPoint, allowed: &[u16], output: &mut Vec<
     }
 }
 
-fn coverage(
-    survey: &Survey,
-    channel_coverage: &[ChannelCoverage],
-    active_by_id: &BTreeMap<&'static str, &ActiveCheckObservation>,
-    findings: &mut Vec<Finding>,
-) -> Vec<Coverage> {
+fn coverage(survey: &Survey, channel_coverage: &[ChannelCoverage]) -> Vec<Coverage> {
+    // Passive coverage describes evidence quality rather than protection state
     let mut output = vec![passive_coverage(survey)];
     append_channel_coverage(channel_coverage, &mut output);
     for descriptor in active_catalog() {
-        if let Some(observation) = active_by_id.get(descriptor.id()).copied() {
-            output.push(record_active_observation(observation, findings));
-        } else {
-            // Unexecuted catalog entries remain visible without claiming coverage
-            output.push(Coverage::new(
-                descriptor.id(),
-                CoverageStatus::NotTested,
-                "active radio control and controlled-agent execution are unavailable".into(),
-            ));
-        }
+        // Static active entries remain visible without granting radio authority
+        output.push(Coverage::new(
+            descriptor.id(),
+            CoverageStatus::NotTested,
+            "active radio control and controlled-agent execution are unavailable".into(),
+        ));
     }
     output
-}
-
-fn record_active_observation(
-    observation: &ActiveCheckObservation,
-    findings: &mut Vec<Finding>,
-) -> Coverage {
-    let complete = observation.observation_complete();
-    let status = match (observation.outcome(), complete) {
-        (ActiveCheckOutcome::Pass | ActiveCheckOutcome::Fail, true) => CoverageStatus::Tested,
-        _ => CoverageStatus::Incomplete,
-    };
-    let label = match (observation.outcome(), complete) {
-        (ActiveCheckOutcome::Pass, true) => "passed",
-        (ActiveCheckOutcome::Fail, true) => "failed",
-        _ => "incomplete",
-    };
-    let reason = format!(
-        "active check {label} ({} packets, {} ms, {} agents): {}",
-        observation.packets_sent(),
-        observation.duration_ms(),
-        observation.participating_agents(),
-        observation.observed()
-    );
-    match (observation.outcome(), complete) {
-        (ActiveCheckOutcome::Pass, true) => {}
-        (ActiveCheckOutcome::Fail, true) => {
-            findings.push(active_finding(
-                observation,
-                Verdict::Fail,
-                format!(
-                    "active check {} satisfies wireless policy",
-                    observation.id()
-                ),
-            ));
-        }
-        (
-            ActiveCheckOutcome::Fail | ActiveCheckOutcome::Inconclusive | ActiveCheckOutcome::Pass,
-            _,
-        ) => {
-            findings.push(active_finding(
-                observation,
-                Verdict::Potential,
-                format!(
-                    "active check {} completes with clean observation",
-                    observation.id()
-                ),
-            ));
-        }
-    }
-    Coverage::new(observation.id(), status, reason)
-}
-
-fn active_finding(
-    observation: &ActiveCheckObservation,
-    verdict: Verdict,
-    expected: String,
-) -> Finding {
-    Finding::new(FindingInput {
-        id: observation.id(),
-        verdict,
-        severity: observation.severity(),
-        title: observation.summary().to_owned(),
-        expected,
-        observed: observation.observed().to_owned(),
-        bssid: observation.target_bssid(),
-        evidence_sequences: observation.evidence_sequences().to_vec(),
-    })
 }
 
 fn append_channel_coverage(channel_coverage: &[ChannelCoverage], output: &mut Vec<Coverage>) {
@@ -510,9 +403,7 @@ fn append_channel_coverage(channel_coverage: &[ChannelCoverage], output: &mut Ve
     output.push(Coverage::new("WIFI-CHANNEL-COVERAGE", status, reason));
 }
 
-/// Summarize passive evidence quality without evaluating policies or active checks
-#[must_use]
-pub fn passive_coverage(survey: &Survey) -> Coverage {
+fn passive_coverage(survey: &Survey) -> Coverage {
     let (status, reason) = if survey.inventory_incomplete() {
         (
             CoverageStatus::Incomplete,

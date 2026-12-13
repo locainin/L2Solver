@@ -54,6 +54,11 @@ indexing_slicing = "deny"
 cognitive_complexity = "deny"
 
 [profile.release]
+debug = 0
+strip = "symbols"
+lto = "thin"
+
+[profile.profiling]
+inherits = "release"
 debug = 1
 strip = false
-lto = "thin"

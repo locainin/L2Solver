@@ -13,7 +13,7 @@ use crate::{
     baseline, field_compare, inspect_capture,
     outcome::{AssessmentOutcome, RunOutcome},
     output::BoundedWriter,
-    report_validate, survey, wifi,
+    survey, wifi,
 };
 use l2_audit::AssessmentProfile;
 use std::{
@@ -158,7 +158,7 @@ impl Job<'_> {
                 outcome.failed_findings = !result.changes.is_empty();
             }
             Action::ReportValidate { report } => {
-                report_validate::run(&self.resolve(report), writer)?;
+                aggregate::validate(&self.resolve(report), writer)?;
             }
             Action::Aggregate { sensors } => {
                 let sources = self.sensors(sensors)?;
