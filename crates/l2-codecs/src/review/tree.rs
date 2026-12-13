@@ -27,15 +27,7 @@ fn mstp(bpdu: &[u8]) -> Option<Fields> {
     let [0, 0, 3, 2, flags, .., 0] = *header else {
         return None;
     };
-    let [age, max, hello, delay] = header.get(27..35)?.as_chunks::<2>().0 else {
-        return None;
-    };
-    let timers = StpTimers {
-        message_age: u16::from_be_bytes(*age),
-        max_age: u16::from_be_bytes(*max),
-        hello_time: u16::from_be_bytes(*hello),
-        forward_delay: u16::from_be_bytes(*delay),
-    };
+    let timers = mst_timers(header)?;
     let (length, body) = extension.split_first_chunk::<2>()?;
     let declared = u16::from_be_bytes(*length);
     // Version 3 contains a fixed CIST block followed by complete MSTI records
@@ -43,6 +35,9 @@ fn mstp(bpdu: &[u8]) -> Option<Fields> {
         .get(..usize::from(declared))?
         .split_first_chunk::<64>()?;
     let [0, .., hops] = *cist else { return None };
+    // Skip the region name and digest, retaining only revision and CIST path cost
+    let revision = u16::from_be_bytes(cist.get(33..35)?.try_into().ok()?);
+    let path_cost = super::number(cist.get(51..55)?)?;
     let (records, tail) = instances.as_chunks::<16>();
     if !tail.is_empty() {
         return None;
@@ -51,6 +46,8 @@ fn mstp(bpdu: &[u8]) -> Option<Fields> {
         ("stp.version", 3),
         ("stp.bpdu_type", 2),
         ("stp.flags", flags.into()),
+        ("mstp.config_revision", revision.into()),
+        ("mstp.internal_root_cost", path_cost.into()),
         ("mstp.version_3_length", declared.into()),
         ("mstp.instance_count", records.len() as u64),
         ("mstp.remaining_hops", hops.into()),
@@ -60,15 +57,29 @@ fn mstp(bpdu: &[u8]) -> Option<Fields> {
     Some(result)
 }
 
+fn mst_timers(header: &[u8; 36]) -> Option<StpTimers> {
+    let [age, max, hello, delay] = header.get(27..35)?.as_chunks::<2>().0 else {
+        return None;
+    };
+    Some(StpTimers {
+        message_age: u16::from_be_bytes(*age),
+        max_age: u16::from_be_bytes(*max),
+        hello_time: u16::from_be_bytes(*hello),
+        forward_delay: u16::from_be_bytes(*delay),
+    })
+}
+
 fn summarize_instances(fields: &mut Fields, records: &[[u8; 16]]) {
     let Some([.., first]) = records.first() else {
         return;
     };
     let (mut min, mut max) = (*first, *first);
     let (mut forwarding, mut changes, mut learning) = (0, 0, 0);
+    let mut master = 0;
     // Ignore each regional root, cost, and priority block
     for &[raw, .., hops] in records {
         let flags = StpFlags::from_wire(raw);
+        master += u64::from(raw >> 7);
         min = min.min(hops);
         max = max.max(hops);
         forwarding += u64::from(flags.forwarding());
@@ -76,6 +87,7 @@ fn summarize_instances(fields: &mut Fields, records: &[[u8; 16]]) {
         learning += u64::from(flags.learning());
     }
     fields.extend([
+        ("mstp.master_count", master),
         ("mstp.min_remaining_hops", u64::from(min)),
         ("mstp.max_remaining_hops", max.into()),
         ("mstp.forwarding_count", forwarding),
@@ -129,8 +141,10 @@ pub(super) fn pvst(bpdu: &[u8]) -> Option<Fields> {
         // Some captures include a single alignment octet before the origin TLV
         match frame.padding {
             [] | [0] => (),
-            [0, 0, 0, 2, _, _] | [0, 0, 0, 0, 2, _, _] => {
+            [0, 0, 0, 2, hi, lo] | [0, 0, 0, 0, 2, hi, lo] => {
                 result.insert("pvst.origin_tlv", 1);
+                let origin = u16::from_be_bytes([*hi, *lo]);
+                result.insert("pvst.origin_valid", (1..=4094).contains(&origin).into());
             }
             _ => return None,
         }
