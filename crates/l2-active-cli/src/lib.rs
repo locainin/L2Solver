@@ -37,10 +37,17 @@ mod arp_lab;
 mod arp_lab_output;
 #[cfg(target_os = "linux")]
 mod arp_output;
+#[cfg(target_os = "linux")]
+mod canary_assess;
+#[cfg(target_os = "linux")]
+mod canary_output;
 mod capabilities;
 #[cfg(target_os = "linux")]
 mod dhcp_output;
 mod dhcp_probe;
+#[cfg(target_os = "linux")]
+mod dhcpv6_output;
+mod dhcpv6_probe;
 #[cfg(target_os = "linux")]
 mod dot1x_output;
 mod dot1x_probe;
@@ -69,6 +76,9 @@ mod preflight;
 mod probe;
 #[cfg(target_os = "linux")]
 mod report_common;
+#[cfg(target_os = "linux")]
+mod router_output;
+mod router_probe;
 mod runner;
 #[cfg(target_os = "linux")]
 mod safe_json;
@@ -79,9 +89,10 @@ mod vlan_arguments;
 mod vlan_assessment;
 
 pub use arguments::{
-    ActiveArgs, ActiveCommand, ArpCommand, ArpLabArgs, ArpProbeArgs, Cli, DhcpCommand,
-    DhcpProbeArgs, Dot1xCommand, Dot1xProbeArgs, InterfaceArgs, ListenArgs, ListenCommand,
-    NdpCommand, NdpProbeArgs, OutputFormat, SessionArgs,
+    ActiveArgs, ActiveCommand, ArpCommand, ArpLabArgs, ArpProbeArgs, CanaryAssessArgs,
+    CanaryCommand, CanaryExpectation, Cli, DhcpCommand, DhcpProbeArgs, Dhcpv6ProbeArgs,
+    Dot1xCommand, Dot1xProbeArgs, InterfaceArgs, ListenArgs, ListenCommand, NdpCommand,
+    NdpProbeArgs, OutputFormat, RouterProbeArgs, SessionArgs,
 };
 pub use error::{Error, write_error};
 pub use execution::{ActiveOutcome, execute, execute_process};

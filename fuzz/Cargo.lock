@@ -825,6 +825,7 @@ dependencies = [
  "getrandom 0.3.4",
  "l2-active",
  "l2-active-linux",
+ "l2-canary",
  "l2-capture",
  "l2-io",
  "l2-onpath",
