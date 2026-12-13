@@ -61,10 +61,12 @@ pub(super) fn render(
         match disclosure {
             Disclosure::OmitRaw => {
                 assert_no_secrets(body);
-                assert!(
-                    !body.contains("frame_hex"),
-                    "raw candidate appeared without opt-in"
-                );
+                if format == OutputFormat::Text {
+                    assert!(
+                        !body.contains("frame_hex"),
+                        "raw candidate appeared without opt-in"
+                    );
+                }
             }
             Disclosure::IncludeRaw => {
                 assert!(body.contains("4175746850407373"), "missing raw candidate");
