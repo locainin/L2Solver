@@ -3,8 +3,8 @@
 use crate::semantic::validate_semantics;
 use crate::{EncodeError, LldpFrame, MAX_FRAME_LEN, MAX_TLVS, Validity};
 
-const END_TLV_LEN: usize = 2;
 const TLV_HEADER_LEN: usize = 2;
+const END_TLV: [u8; TLV_HEADER_LEN] = [0, 0];
 const MAX_TLV_VALUE_LEN: usize = 0x01ff;
 
 /// Return the number of bytes needed for a canonical LLDP data unit
@@ -17,16 +17,30 @@ const MAX_TLV_VALUE_LEN: usize = 0x01ff;
 /// Returns [`EncodeError`] when semantic validity, TLV bounds, or the overall
 /// LLDP data-unit budget is violated
 pub fn lldp_encoded_len(frame: &LldpFrame<'_>) -> Result<usize, EncodeError> {
-    validate_tlvs(frame)?;
+    if frame.tlvs.len() > MAX_TLVS {
+        return Err(EncodeError::TooManyTlvs { max: MAX_TLVS });
+    }
 
-    let mut length = END_TLV_LEN;
+    let mut length = END_TLV.len();
     for tlv in &frame.tlvs {
-        let tlv_length = TLV_HEADER_LEN
-            .checked_add(tlv.value.len())
-            .ok_or(EncodeError::LengthOverflow)?;
+        if tlv.kind == 0 || tlv.kind > 0x7f {
+            return Err(EncodeError::InvalidTlvKind { kind: tlv.kind });
+        }
+        if tlv.value.len() > MAX_TLV_VALUE_LEN {
+            return Err(EncodeError::TlvValueTooLong {
+                kind: tlv.kind,
+                length: tlv.value.len(),
+                max: MAX_TLV_VALUE_LEN,
+            });
+        }
         length = length
-            .checked_add(tlv_length)
+            .checked_add(TLV_HEADER_LEN + tlv.value.len())
             .ok_or(EncodeError::LengthOverflow)?;
+    }
+
+    // Public TLV fields can change after decoding, so recheck the mandatory prefix
+    if frame.validity != Validity::Valid || validate_semantics(&frame.tlvs) != Validity::Valid {
+        return Err(EncodeError::InvalidSemantic);
     }
     length = length
         .checked_add(frame.padding.len())
@@ -53,82 +67,26 @@ pub fn lldp_encoded_len(frame: &LldpFrame<'_>) -> Result<usize, EncodeError> {
 /// too short
 pub fn encode_lldp(frame: &LldpFrame<'_>, destination: &mut [u8]) -> Result<usize, EncodeError> {
     let length = lldp_encoded_len(frame)?;
-    if destination.len() < length {
-        return Err(EncodeError::BufferTooShort {
-            needed: length,
-            available: destination.len(),
-        });
-    }
-
-    // The capacity check makes this exact sub-slice safe for all following writes
-    let Some(output) = destination.get_mut(..length) else {
+    let Some(mut remaining) = destination.get_mut(..length) else {
         return Err(EncodeError::BufferTooShort {
             needed: length,
             available: destination.len(),
         });
     };
-    let mut offset = 0usize;
-    for tlv in &frame.tlvs {
-        let length = u16::try_from(tlv.value.len()).map_err(|_| EncodeError::TlvValueTooLong {
-            kind: tlv.kind,
-            length: tlv.value.len(),
-            max: MAX_TLV_VALUE_LEN,
-        })?;
-        // The seven-bit type occupies the upper seven bits and the checked
-        // value length occupies the lower nine bits, so addition is exact
-        let header = (u16::from(tlv.kind) * 0x0200 + length).to_be_bytes();
-        write_bytes(output, &mut offset, &header)?;
-        write_bytes(output, &mut offset, tlv.value)?;
-    }
-    write_bytes(output, &mut offset, &[0, 0])?;
-    write_bytes(output, &mut offset, frame.padding)?;
 
-    // Length validation and checked writes establish this invariant
-    debug_assert_eq!(offset, length);
+    // The first byte holds the seven-bit type and the high bit of the length
+    for tlv in &frame.tlvs {
+        let [.., high, low] = tlv.value.len().to_be_bytes();
+        remaining = write_bytes(remaining, &[tlv.kind << 1 | high, low]);
+        remaining = write_bytes(remaining, tlv.value);
+    }
+    write_bytes(remaining, &END_TLV).copy_from_slice(frame.padding);
     Ok(length)
 }
 
-fn validate_tlvs(frame: &LldpFrame<'_>) -> Result<(), EncodeError> {
-    if frame.tlvs.len() > MAX_TLVS {
-        return Err(EncodeError::TooManyTlvs { max: MAX_TLVS });
-    }
-
-    for tlv in &frame.tlvs {
-        if tlv.kind == 0 || tlv.kind > 0x7f {
-            return Err(EncodeError::InvalidTlvKind { kind: tlv.kind });
-        }
-        if tlv.value.len() > MAX_TLV_VALUE_LEN {
-            return Err(EncodeError::TlvValueTooLong {
-                kind: tlv.kind,
-                length: tlv.value.len(),
-                max: MAX_TLV_VALUE_LEN,
-            });
-        }
-    }
-
-    // Recompute validity from public TLV fields so a forged `Validity::Valid`
-    // marker cannot bypass mandatory-field checks
-    if frame.validity != Validity::Valid || validate_semantics(&frame.tlvs) != Validity::Valid {
-        return Err(EncodeError::InvalidSemantic);
-    }
-    Ok(())
-}
-
-fn write_bytes(
-    destination: &mut [u8],
-    offset: &mut usize,
-    source: &[u8],
-) -> Result<(), EncodeError> {
-    let end = offset
-        .checked_add(source.len())
-        .ok_or(EncodeError::LengthOverflow)?;
-    let Some(output) = destination.get_mut(*offset..end) else {
-        return Err(EncodeError::BufferTooShort {
-            needed: end,
-            available: destination.len(),
-        });
-    };
-    output.copy_from_slice(source);
-    *offset = end;
-    Ok(())
+// The preflight length counts each header, value and padding byte exactly once
+const fn write_bytes<'output>(output: &'output mut [u8], bytes: &[u8]) -> &'output mut [u8] {
+    let (field, rest) = output.split_at_mut(bytes.len());
+    field.copy_from_slice(bytes);
+    rest
 }
