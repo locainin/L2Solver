@@ -27,13 +27,7 @@ fn snapshot(bytes: &[u8]) -> Result<NamedTempFile> {
 }
 
 pub(super) fn sign(directory: &Path, bytes: &[u8], key: &Path, signature: &Path) -> Result<()> {
-    let parent = signature
-        .parent()
-        .filter(|dir| !dir.as_os_str().is_empty())
-        .unwrap_or_else(|| Path::new("."));
-    if parent.canonicalize()? == directory.canonicalize()? {
-        return Err("detached signature must be outside the bundle".into());
-    }
+    let parent = super::external_parent(directory, signature)?;
     let manifest = snapshot(bytes)?;
     let result = command(key)?
         .args(["-sign", "-in"])
