@@ -1,0 +1,30 @@
+---
+name: Passive codecs
+
+"on":
+  pull_request:
+  push:
+    branches: [dev, master]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  miri:
+    name: Saved bytes under Miri
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    env:
+      RUSTUP_TOOLCHAIN: nightly-2026-08-01
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+      - name: Prepare the pinned interpreter
+        run: |
+          rustup toolchain install "$RUSTUP_TOOLCHAIN" --profile minimal --component miri,rust-src
+          cargo miri setup
+      # Keep the interpreter isolated and select only in-memory codec suites
+      - name: Check passive decoders and review projections
+        run: cargo miri test --locked -j2 -p l2-codecs --test first_hop --test review --test review_wire --test switch_extensions --test review_properties

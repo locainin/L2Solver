@@ -1,0 +1,52 @@
+"""Deterministic saved Ethernet captures for CLI profiling."""
+
+import struct
+
+from benchmarks.qualification.fixture import http_capture
+from benchmarks.runner.capture import iter_packets
+
+KINDS = ("mixed", "malformed", "multi")
+
+
+def write_capture(path, records):
+    # Repeat the two qualification frames with increasing microsecond timestamps
+    fixture = http_capture()
+    frames = [
+        fixture[p.offset - 8 : p.offset + p.length] for p in iter_packets(fixture)
+    ]
+    with path.open("xb", buffering=1024 * 1024) as output:
+        output.write(fixture[:24])
+        for index in range(records):
+            seconds, micros = divmod(index, 1_000_000)
+            output.write(struct.pack("<II", 1 + seconds, micros))
+            output.write(frames[index % len(frames)])
+
+
+def _block(kind, body):
+    padded = body + bytes(-len(body) % 4)
+    size = len(padded) + 12
+    return struct.pack("<II", kind, size) + padded + struct.pack("<I", size)
+
+
+def write_pcapng(path, records, kind):
+    fixture = http_capture()
+    syn, request = (
+        fixture[p.offset : p.offset + p.length] for p in iter_packets(fixture)
+    )
+    arp = bytes.fromhex(
+        "ffffffffffff 020000000001 0806 0001 0800 0604 0001 "
+        "020000000001 c000020a 000000000000 c0000214"
+    )
+    # Keep the container valid so a short Ethernet frame exercises decoding
+    frames = (syn[:10], request) if kind == "malformed" else (syn, request, arp)
+    interfaces = 2 if kind == "multi" else 1
+    with path.open("xb", buffering=1024 * 1024) as output:
+        output.write(_block(0x0A0D0D0A, struct.pack("<IHHq", 0x1A2B3C4D, 1, 0, -1)))
+        output.write(_block(1, struct.pack("<HHI", 1, 0, 65535)) * interfaces)
+        for index in range(records):
+            frame = frames[index % len(frames)]
+            high, low = divmod(1_000_000 + index, 1 << 32)
+            header = struct.pack(
+                "<IIIII", index % interfaces, high, low, len(frame), len(frame)
+            )
+            output.write(_block(6, header + frame))

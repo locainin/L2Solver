@@ -17,6 +17,11 @@ import completion_paths
 import system_install
 
 BINARIES = system_install.BINARIES
+PROFILES = {
+    "production": ("workbench", "live", "tui", "playbook", "daemon"),
+    "lean": ("live",),
+    "reporting": (),
+}
 
 
 def output(*command):
@@ -37,7 +42,7 @@ def payload_manifest(payload, artifacts):
         name: artifacts[name] if name in artifacts else {
             "sha256": system_install.digest(payload / name), "size": (payload / name).stat().st_size,
         }
-        for name in system_install.PAYLOAD_FILES
+        for name in artifacts.keys() | set(system_install.PAYLOAD_FILES)
     }}
 
 
@@ -49,6 +54,9 @@ def main():
             "Publish with a reviewed, root-protected system_install.py and pass the separately protected approval as --expected-manifest."
         ),
     )
+    parser.add_argument("--profile", choices=PROFILES, default="production",
+                        help="CLI features: production (default) includes workbench, live, tui, playbook and daemon; "
+                             "lean enables only live; reporting enables none. Legacy commands remain available.")
     parser.add_argument("--output", type=Path, required=True, help="new directory for payload and proposed manifest")
     parser.add_argument("--prefix", type=Path, default=Path("/usr/local"), help="intended prefix for completion suggestions; default /usr/local")
     args = parser.parse_args()
@@ -74,17 +82,13 @@ def main():
         before = source_state()
     except subprocess.CalledProcessError:
         parser.error("source installation requires a Git checkout with a committed HEAD; clone the repository and run this script from that checkout")
-    if not shutil.which("pkg-config"):
-        parser.error("missing dependency: pkg-config; install it and retry")
-    if subprocess.run(["pkg-config", "--exists", "libpcap"], check=False).returncode:
-        parser.error("libpcap was not found; install libpcap development files and retry")
     # Discover shell paths without running shell configuration as root
     selected = completion_paths.discover(args.prefix)
     completion_args = [part for shell, directory in selected.items()
                        for part in ("--completion-dir", f"{shell}={directory}")]
     with tempfile.TemporaryDirectory(prefix="l2solver-build-") as directory:
         workspace = Path(directory)
-        artifacts = build_payload(before, workspace)
+        artifacts = build_payload(before, workspace, args.profile)
         payload = workspace / "payload"
         proposed = payload_manifest(payload, artifacts)
         (workspace / "manifest.json").write_text(json.dumps(proposed, indent=2, sort_keys=True) + "\n")
@@ -98,14 +102,7 @@ def main():
     print(f"Suggested completion options: {shlex.join(completion_args)}")
 
 
-def build_payload(before, workspace):
-    command = [
-        "cargo", "build", "--release", "--locked",
-        "-p", "l2-cli", "-p", "l2-active-cli", "-p", "l2-active-linux",
-        "--features", "l2-cli/live", "--bins", "--message-format=json-render-diagnostics",
-    ]
-    target = workspace / "target"
-    target.mkdir(mode=0o700)
+def build_artifacts(command, target, binaries, features=()):
     artifacts = {}
     # A private target keeps other builds from replacing these executables
     with subprocess.Popen(command, cwd=ROOT, stdout=subprocess.PIPE, text=True,
@@ -115,7 +112,9 @@ def build_payload(before, workspace):
             message = json.loads(line)
             if message.get("reason") == "compiler-artifact" and message.get("executable"):
                 name = message["target"]["name"]
-                if name in BINARIES:
+                if name in binaries:
+                    if name == "l2solver" and ("features" not in message or sorted(message["features"]) != sorted(features)):
+                        raise ValueError("Cargo CLI features differ from the requested installation profile")
                     path = Path(message["executable"])
                     if not path.resolve().is_relative_to(target.resolve()):
                         raise ValueError(f"Cargo artifact is outside the private target: {name}")
@@ -123,8 +122,28 @@ def build_payload(before, workspace):
                     artifacts[name] = (path, system_install.digest(path))
         if process.wait() != 0:
             raise ValueError("locked release build failed; nothing installed")
-    if set(artifacts) != set(BINARIES):
+    if set(artifacts) != set(binaries):
         raise ValueError("Cargo did not produce the complete executable set")
+    return artifacts
+
+
+def build_payload(before, workspace, profile):
+    features = PROFILES[profile]
+    flags = ["--release", "--locked", "--message-format=json-render-diagnostics"]
+    command = [
+        "cargo", "build", *flags, "-p", "l2-cli", "-p", "l2-active-cli", "-p", "l2-active-linux",
+        "--no-default-features", "--bins",
+    ]
+    if features:
+        command.extend(["--features", ",".join(f"l2-cli/{name}" for name in features)])
+    target = workspace / "target"
+    target.mkdir(mode=0o700)
+    artifacts = build_artifacts(command, target, BINARIES, features)
+    helper_command = None
+    if "live" in features:
+        helper = system_install.CAPTURE_HELPER
+        helper_command = ["cargo", "build", "-p", "l2-helper", "--bin", helper, *flags]
+        artifacts.update(build_artifacts(helper_command, target, (helper,)))
     after = source_state()
     if (before["source"], before["source_tree"]) != (after["source"], after["source_tree"]):
         raise ValueError("source commit changed during build; nothing installed")
@@ -161,12 +180,13 @@ def build_payload(before, workspace):
         "tracked_changes": output("git", "diff", "HEAD", "--stat"),
         "lock_sha256": hashlib.sha256((ROOT / "Cargo.lock").read_bytes()).hexdigest(),
         "cargo": output("cargo", "--version"), "rustc": output("rustc", "--version"),
-        "profile": "release", "live": True,
+        "profile": "release", "live": "live" in features,
+        "install_profile": profile, "features": sorted(features), "helper_command": helper_command,
         "version": output(str(binary), "--version"), "command": command,
     }
     (payload / "receipt.json").write_text(json.dumps(receipt, indent=2) + "\n")
     # The administrator decides whether to make any copied binary executable
-    for name in BINARIES:
+    for name in artifacts:
         (payload / name).chmod(0o644)
     return identities
 

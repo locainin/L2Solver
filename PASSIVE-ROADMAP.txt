@@ -1,0 +1,653 @@
+L2Solver passive roadmap and release acceptance
+==============================================
+
+This is the implementation ledger for the six phases of the passive review
+plan. It covers 25 work packages and 421 individual requests. Some capabilities
+existed before this pass. Status reflects the combined checkout.
+
+[x]  Implemented within the stated scope (223)
+[~]  Partially covered, limited in scope or awaiting broader validation (164)
+[ ]  Open, intentionally deferred or unverified (34)
+
+The checklist records engineering scope. It does not grant permission to
+operate on any interface. The installed CLI can still expose legacy commands.
+The new work concerns saved evidence, reporting and bounded receive-only I/O.
+
+Implementation sequence and limits
+----------------------------------
+
+1. Separate capture and isolate optional dependencies.
+
+   The Linux CLI uses a supervised sibling through l2_helper::CaptureClient.
+   The helper opens the bounded receive socket and drops capabilities before
+   accepting work. The launch thread must survive for the session lifetime.
+   Keep the pre-opened adapter and compatibility APIs until remaining callers
+   and independent wire formats have been migrated. Profile choices affect
+   dependencies. None of these profiles enforces a user authorization policy.
+
+2. Share saved-file decoders, then derive aggregate histories.
+
+   l2-codecs owns the passive classifier, first-hop summaries and scalar review
+   projections. Some separate protocol readers remain. The history command
+   uses Ethernet for lifecycle classification and limits both occupied windows
+   and correlation keys to 4,096. Changed flags count advertised messages.
+   A flag alone cannot establish a distinct topology change. DHCP timing covers
+   paired stages. Direct DHCPv6 transaction IDs can collide within a scope.
+
+   VTPv3 is left opaque pending validated layout fixtures. HSRPv2 works in
+   saved-byte review and history. Ordinary discovery retains its previous
+   classification. Tag summaries report the boundaries of a stack. Detailed
+   identifiers, inventory text and authentication data are deliberately absent
+   from the scalar projection. MPLS traversal stops at 32 labels. ISL support
+   covers Ethernet. Physical VLAN offload and Wi-Fi hardware remain untested.
+
+3. Build the interactive workspace on the same projections.
+
+   Up to eight independent sessions have aggregate statistics. Each file
+   retains the first 4,096 records for browsing. Hex and field views are masked.
+   Workspace restoration requires completed files in their original order.
+   User-entered notes and labels are plaintext. Keep workspace files private.
+   Saved-file comparison supports more detail than the pinned TUI comparison.
+   Live sessions retain aggregate views only.
+
+4. Publish saved reports and compare declared sensor windows.
+
+   The Linux registry uses a same-user Unix socket and immutable digest IDs.
+   It holds up to 32 reports and 64 MiB. SSH uses a fixed report command.
+   Optional loopback mutual TLS uses an external proxy. The registry sees
+   the immediate peer. It cannot audit individual proxied TLS identities.
+   Multi-sensor overlap and gap estimates depend on supplied clock metadata.
+   The sum counts observations and may count a frame more than once.
+
+5. Make offline workflows reproducible.
+
+   TOML v1 supports eleven step kinds, 16 steps and four parallel workers.
+   Input and output byte limits apply to individual files. Per-output receipts
+   protect resumability. Preserve earlier successful outputs on later failure.
+   YAML is deferred to keep one validated configuration format.
+   Controls reconcile administrator-declared claims and references. Review
+   remains explicit. Silence does not establish enforcement. Evidence links
+   are operator declarations. Unsigned hashes require an independently trusted
+   reference. Optional detached signatures rely on OpenSSL and a trusted key.
+
+6. Qualify the integrated builds and document outstanding release gates.
+
+   The production CLI includes workbench, live, tui, daemon and playbook.
+   Lean selects live. Reporting selects no optional CLI features. The release
+   archive format uses four executables and provenance schema 5. No privileged
+   install, hardware qualification or hosted release was performed.
+
+Release acceptance checklist
+----------------------------
+
+[x] Check the workspace and fuzz lockfiles offline. Check all targets and
+    features on the supported compiler and run strict Clippy and formatting.
+[x] Exercise offline fields, histories, controls, playbooks, bundles, report
+    clients and CLI diagnostics with and without the workbench.
+[x] Run the selected pure codec suites under Miri and compile the changed
+    fuzz targets. Keep unsupported and malformed fixtures distinct.
+[x] Verify receive helper lifecycle and shutdown in private namespaces.
+[x] Run installer, completion, archive and provenance regression checks.
+[x] Check terminal restoration, bounded SSH report access and service expiry.
+[x] Exercise the optimized CLI against the synthetic saved-file workloads.
+[ ] Verify a clean published archive on supported deployment hosts and confirm
+    the administrator-approved helper permissions and rollback procedure.
+[ ] Qualify physical NIC offload and wireless layouts with known reference data.
+[ ] Establish repeatable per-runner performance limits, wider mutation coverage
+    and the remaining compatibility matrix before declaring full qualification.
+
+Operator references
+-------------------
+
+  crates/l2-cli/USAGE.txt
+  RUNTIME-LINUX.txt
+  crates/l2-cli/examples/report-service/README.txt
+  crates/l2-cli/playbooks/offline.toml
+  crates/l2-cli/playbooks/playbook.schema.json
+  CONTROL-EVIDENCE.txt
+  CLI-BENCHMARKS.txt
+
+Individual feature ledger
+-------------------------
+
+Phase 1    Architecture and build separation
+============================================
+
+1. Complete the receive-only privilege-separated architecture
+
+[x] 1.1  Implement a dedicated production receive-only helper executable.
+[x] 1.2  Implement trusted helper startup and process supervision.
+[x] 1.3  Move passive capture privileges out of the main CLI.
+[x] 1.4  Establish explicit descriptor ownership and lifecycle management.
+[x] 1.5  Implement helper startup failure reporting.
+[x] 1.6  Implement parent-death and unexpected-child-exit handling.
+[x] 1.7  Route passive assessment through the helper.
+[x] 1.8  Route passive recording through the helper.
+[x] 1.9  Route passive wireless assessment through the helper.
+[x] 1.10  Route passive TUI sessions through the helper.
+[x] 1.11  Preserve capture timestamps across the IPC boundary.
+[x] 1.12  Preserve original and captured packet lengths across IPC.
+[x] 1.13  Preserve link type, interface identity and collection statistics.
+[x] 1.14  Add cooperative cancellation for every receive-only frontend.
+[x] 1.15  Add tests for interrupted sessions, crashed workers and exhausted budgets.
+[~] 1.16  Remove redundant receive-side infrastructure once equivalent behavior is verified.
+
+2. Finish canonical protocol decoder consolidation
+
+[~] 2.1  Inventory every remaining duplicate receive-side decoder.
+[~] 2.2  Consolidate DHCP observation parsing.
+[~] 2.3  Consolidate HSRP observation parsing.
+[~] 2.4  Consolidate VRRP observation parsing.
+[~] 2.5  Consolidate DTP observation parsing.
+[~] 2.6  Consolidate VTP observation parsing.
+[~] 2.7  Consolidate 802.1X/EAPOL observation parsing.
+[~] 2.8  Consolidate IPv6 neighbor discovery observation parsing.
+[x] 2.9  Move standalone MPLS decoding into the shared codec layer.
+[x] 2.10  Move standalone ISL decoding into the shared codec layer.
+[~] 2.11  Standardize malformed, truncated and unsupported classifications.
+[~] 2.12  Standardize protocol-version representations.
+[~] 2.13  Standardize checksum validation results for captured records.
+[~] 2.14  Eliminate duplicate byte-reading utilities where equivalent.
+[x] 2.15  Introduce shared decoder conformance fixtures.
+[x] 2.16  Add compatibility tests comparing existing and consolidated parser results.
+[~] 2.17  Remove obsolete internal parser implementations after migration.
+
+3. Finish workspace separation and dependency cleanup
+
+[x] 3.1  Audit transitive dependencies in the lean CLI build.
+[~] 3.2  Identify dependencies used exclusively by individual optional commands.
+[~] 3.3  Split shared CLI presentation and reporting utilities into cohesive modules.
+[~] 3.4  Reduce conditional compilation scattered throughout application logic.
+[x] 3.5  Add automated checks preventing accidental workbench dependencies in lean builds.
+[x] 3.6  Add documented Cargo feature combinations.
+[x] 3.7  Add a supported feature compatibility matrix.
+[ ] 3.8  Measure incremental rebuild costs when modifying individual crates.
+[~] 3.9  Establish dependency and executable-size regression budgets.
+[~] 3.10  Remove stale imports, obsolete helpers and unused development dependencies.
+[x] 3.11  Resolve the remaining workbench recovery test warnings.
+[~] 3.12  Support independently packaged network and forensic executables while retaining the shared workspace.
+
+Phase 2    Saved capture decoding and histories
+===============================================
+
+4. STP, RSTP, MSTP and PVST+
+
+[~] 4.1  Complete MSTP structural decoding.
+[~] 4.2  Complete PVST+ structural decoding.
+[x] 4.3  Add Rapid PVST+ decoding.
+[ ] 4.4  Decode MST configuration identifiers.
+[x] 4.5  Decode bounded MST instance records.
+[x] 4.6  Decode complete RSTP flag semantics.
+[x] 4.7  Decode and normalize spanning-tree timer fields.
+[x] 4.8  Validate version-specific message lengths.
+[~] 4.9  Distinguish unsupported extensions from malformed messages.
+[x] 4.10  Add offline spanning-tree event timelines.
+[~] 4.11  Add historical topology-change frequency charts.
+[~] 4.12  Add per-version statistics to reports and the TUI.
+[x] 4.13  Add mixed-version and truncated-record regression fixtures.
+
+5. CDP, LLDP and LLDP-MED
+
+[~] 5.1  Implement a typed LLDP organizationally specific TLV registry.
+[x] 5.2  Implement LLDP-MED capability decoding.
+[~] 5.3  Decode LLDP-MED network policy records in saved captures.
+[~] 5.4  Decode LLDP-MED inventory records with appropriate redaction.
+[~] 5.5  Decode LLDP-MED location records with privacy controls.
+[x] 5.6  Decode power-management TLVs.
+[ ] 5.7  Decode IEEE 802.1 and 802.3 organizational extensions.
+[x] 5.8  Expand CDP TLV coverage.
+[~] 5.9  Preserve unknown vendor extensions as bounded opaque records.
+[x] 5.10  Add duplicate and contradictory TLV diagnostics.
+[x] 5.11  Add detailed LLDP/CDP field inspection.
+[x] 5.12  Add LLDP TTL distribution statistics.
+[ ] 5.13  Add historical advertisement consistency reporting.
+[x] 5.14  Add malformed vendor-extension regression fixtures.
+
+6. DTP, VTP, PAgP and LACP
+
+[x] 6.1  Implement typed DTP structural decoding for saved records.
+[x] 6.2  Implement VTP v1 structural decoding.
+[x] 6.3  Implement VTP v2 structural decoding.
+[ ] 6.4  Implement VTP v3 structural decoding.
+[~] 6.5  Classify VTP message types and version compatibility.
+[ ] 6.6  Add historical configuration revision timelines from saved captures.
+[x] 6.7  Implement typed PAgP structural decoding.
+[~] 6.8  Expand LACP actor and partner record interpretation.
+[~] 6.9  Decode LACP state flags.
+[ ] 6.10  Decode LACP timer and aggregation state information.
+[x] 6.11  Validate mandatory and optional TLV boundaries.
+[~] 6.12  Add protocol state-change timelines.
+[x] 6.13  Add version-specific regression fixtures.
+
+7. HSRP and VRRP
+
+[ ] 7.1  Integrate HSRPv2 into the passive discovery classification model.
+[~] 7.2  Complete HSRPv2 IPv6 observation coverage.
+[~] 7.3  Unify the HSRP version representation across the workspace.
+[~] 7.4  Unify the VRRP version representation across the workspace.
+[x] 7.5  Add version-specific structural validation.
+[ ] 7.6  Add checksum verification where supported.
+[~] 7.7  Decode advertisement interval semantics.
+[~] 7.8  Add offline redundancy-state timelines.
+[~] 7.9  Calculate historical advertisement frequency and timing variation.
+[ ] 7.10  Report observed state transitions and convergence durations from saved evidence.
+[ ] 7.11  Add dedicated HSRP and VRRP dashboard details.
+[x] 7.12  Add mixed-version capture fixtures.
+[x] 7.13  Ensure authentication fields remain excluded from exported observations.
+
+8. DHCPv4 and DHCPv6
+
+[~] 8.1  Implement a typed DHCPv4 option decoder.
+[~] 8.2  Implement a typed DHCPv6 option decoder.
+[~] 8.3  Support nested and vendor-specific option structures.
+[x] 8.4  Decode lease duration, renewal and rebinding timers.
+[~] 8.5  Reconstruct complete DHCP DORA transactions from saved captures.
+[~] 8.6  Reconstruct DHCP renewal and rebinding transactions.
+[~] 8.7  Reconstruct DHCPv6 transaction sequences.
+[~] 8.8  Handle incomplete, duplicated and reordered transaction records.
+[x] 8.9  Calculate historical response latency.
+[ ] 8.10  Calculate transaction completion rates.
+[~] 8.11  Report lease lifecycle statistics.
+[x] 8.12  Add offline DHCP transaction timelines.
+[ ] 8.13  Add dedicated DHCP TUI statistics.
+[x] 8.14  Add privacy-preserving client identifier handling.
+
+9. VLAN, 802.1Q and QinQ
+
+[x] 9.1  Expose individual decoded tag fields in offline packet inspection.
+[~] 9.2  Display complete supported tag stacks.
+[x] 9.3  Decode PCP and DEI values.
+[~] 9.4  Distinguish priority-tagged and untagged traffic consistently.
+[x] 9.5  Distinguish customer and service tags where the evidence supports it.
+[~] 9.6  Improve nested-tag truncation diagnostics.
+[~] 9.7  Preserve tag provenance through capture and replay.
+[~] 9.8  Add offline VLAN traffic distribution reports.
+[x] 9.9  Add tag-depth and encapsulation statistics.
+[ ] 9.10  Add historical VLAN configuration comparisons using saved evidence.
+[~] 9.11  Add dedicated VLAN dashboard details.
+[ ] 9.12  Verify VLAN restoration against physical NIC offload behavior.
+[x] 9.13  Add regression fixtures covering stripped and inline stacked tags.
+
+10. IPv6, NDP, RA, DHCPv6 and multicast
+
+[~] 10.1  Expand IPv6 extension-header structural decoding.
+[~] 10.2  Add detailed fragment and reassembly diagnostics for saved captures.
+[~] 10.3  Decode Router Advertisement options.
+[~] 10.4  Decode Router Solicitation options.
+[~] 10.5  Decode Neighbor Solicitation and Advertisement options.
+[x] 10.6  Decode supported IPv6 prefix lifetime fields.
+[~] 10.7  Decode RDNSS and DNSSL records.
+[x] 10.8  Decode supported MTU advertisements.
+[x] 10.9  Expand MLDv1 and MLDv2 structural coverage.
+[x] 10.10  Expand IGMP version and group-record interpretation.
+[~] 10.11  Add historical multicast membership statistics.
+[~] 10.12  Add offline IPv6 configuration-change timelines.
+[ ] 10.13  Add IPv6-specific dashboard details.
+[x] 10.14  Add malformed extension-header and truncated-option fixtures.
+
+11. 802.1X, EAPOL, MACsec and MKA
+
+[~] 11.1  Expand EAPOL version and message-type decoding.
+[x] 11.2  Add EAP method classification without extracting credentials.
+[~] 11.3  Reconstruct authentication lifecycle events from existing captures.
+[ ] 11.4  Calculate authentication completion and failure statistics.
+[ ] 11.5  Calculate historical authentication timing.
+[~] 11.6  Improve incomplete exchange classification.
+[x] 11.7  Expand MACsec header interpretation.
+[~] 11.8  Expand MKA parameter-set decoding.
+[~] 11.9  Add protocol-specific version compatibility reporting.
+[x] 11.10  Add sensitive-field suppression tests.
+[ ] 11.11  Add dedicated authentication lifecycle dashboard views.
+[x] 11.12  Prevent key material and authentication secrets from appearing in exports.
+
+12. MPLS and ISL
+
+[~] 12.1  Move existing receive-only MPLS decoding into the shared passive codec layer.
+[~] 12.2  Add saved-capture MPLS label-stack inspection.
+[~] 12.3  Decode traffic class, bottom-of-stack and TTL fields.
+[x] 12.4  Add bounded nested-label validation.
+[x] 12.5  Add MPLS encapsulation statistics.
+[x] 12.6  Add MPLS support to ordinary offline field comparison.
+[x] 12.7  Integrate receive-only ISL decoding into ordinary offline inspection.
+[x] 12.8  Decode supported ISL header fields.
+[~] 12.9  Add encapsulation and truncation diagnostics.
+[~] 12.10  Add offline MPLS and ISL dashboard views.
+[x] 12.11  Add synthetic saved-record fixtures for both protocols.
+
+13. Passive Wi-Fi analysis
+
+[~] 13.1  Expand IEEE 802.11 management information-element coverage.
+[~] 13.2  Expand supported radiotap metadata interpretation.
+[ ] 13.3  Improve IEEE 802.11ax and 802.11be saved-capture decoding.
+[~] 13.4  Add detailed PMF advertisement reporting.
+[ ] 13.5  Add WPA2/WPA3 configuration comparison.
+[~] 13.6  Add historical wireless configuration drift reporting.
+[x] 13.7  Add channel utilization statistics where capture evidence permits.
+[~] 13.8  Add signal-strength distribution charts where radiotap metadata is available.
+[ ] 13.9  Add channel and frequency timelines.
+[x] 13.10  Add management-frame subtype statistics.
+[~] 13.11  Add privacy-preserving identifiers in wireless reports.
+[~] 13.12  Add dedicated wireless dashboard panels.
+[x] 13.13  Add mixed radiotap and raw 802.11 fixture coverage.
+[ ] 13.14  Validate the passive backend against supported physical wireless hardware.
+
+Phase 3    Interactive analysis and comparisons
+===============================================
+
+14. Turn the TUI into a full interactive analysis workspace
+
+[ ] 14.1  Add a persistent navigation sidebar.
+[~] 14.2  Add configurable split panes.
+[x] 14.3  Add a global overview screen.
+[x] 14.4  Add a dedicated session manager screen.
+[x] 14.5  Add keyboard-driven command navigation.
+[x] 14.6  Add a searchable help overlay.
+[~] 14.7  Add configurable keyboard shortcuts.
+[x] 14.8  Add light, dark and high-contrast themes.
+[~] 14.9  Add color-blind-friendly severity indicators.
+[x] 14.10  Add monochrome terminal support.
+[~] 14.11  Improve very small terminal layouts.
+[x] 14.12  Persist presentation preferences.
+[x] 14.13  Add an offline packet list.
+[~] 14.14  Add a hierarchical decoded-field tree.
+[~] 14.15  Add a synchronized read-only hexadecimal viewer for saved evidence.
+[~] 14.16  Highlight the byte ranges associated with selected fields.
+[~] 14.17  Add packet-to-packet field comparison directly inside the TUI.
+[x] 14.18  Add side-by-side comparison panes.
+[x] 14.19  Add packet bookmarks.
+[x] 14.20  Add local investigation notes.
+[~] 14.21  Add protocol and capture-time filters.
+[x] 14.22  Add sorting and search.
+[x] 14.23  Add keyboard navigation between malformed records.
+[ ] 14.24  Add saved filter presets.
+[~] 14.25  Add dedicated protocol detail panes for the remaining supported protocols.
+[x] 14.26  Add traffic-rate sparklines.
+[~] 14.27  Add protocol distribution charts.
+[x] 14.28  Add capture-time activity timelines.
+[~] 14.29  Add packet-length distributions.
+[x] 14.30  Add observed frame-size and throughput statistics.
+[~] 14.31  Add capture loss and truncation charts.
+[ ] 14.32  Add historical state-transition visualization.
+[x] 14.33  Add side-by-side session statistics.
+[x] 14.34  Allow adding another saved capture without restarting the TUI.
+[x] 14.35  Allow closing individual sessions.
+[x] 14.36  Allow reopening completed file sessions.
+[x] 14.37  Add user-defined session labels.
+[x] 14.38  Add independent per-session resource accounting.
+[x] 14.39  Add per-session error isolation so a broken input does not terminate unrelated sessions.
+[~] 14.40  Add a unified stop-all operation that retains completed results.
+[x] 14.41  Add saved dashboard workspaces.
+[x] 14.42  Export selected session statistics as JSON or HTML.
+[~] 14.43  Add distinct `OFFLINE`, `RECEIVE-ONLY` and `REPLAY` mode indicators.
+[~] 14.44  Display collection budgets and remaining time.
+[~] 14.45  Display evidence completeness and acquisition confidence separately.
+[~] 14.46  Display clear warnings for unavailable privileges.
+[~] 14.47  Display unsupported protocol and hardware information.
+[~] 14.48  Add explicit privacy indicators for potentially sensitive saved evidence.
+
+15. Improve offline packet field inspection and comparison
+
+[x] 15.1  Support comparing records from two different capture files.
+[x] 15.2  Add field-category filtering.
+[x] 15.3  Add protocol-specific field selection.
+[x] 15.4  Add nested field-path output.
+[~] 15.5  Add field byte offsets and lengths.
+[~] 15.6  Add bit-level flag interpretation.
+[~] 15.7  Add checksum validation annotations.
+[x] 15.8  Add comparison output showing unchanged, changed, added and removed fields.
+[x] 15.9  Add HTML comparison reports.
+[x] 15.10  Add CSV export for selected fields.
+[~] 15.11  Add batch comparison of specified saved records.
+[~] 15.12  Add human-readable explanations of malformed fields.
+[ ] 15.13  Add explicit redaction profiles.
+[x] 15.14  Add comparison across PCAP and PCAPNG inputs.
+[x] 15.15  Add capture metadata comparison.
+
+Phase 4    Read-only report access and correlation
+==================================================
+
+16. Complete the read-only remote service
+
+[x] 16.1  Implement a versioned read-only service protocol.
+[x] 16.2  Implement a dedicated report retrieval CLI client.
+[x] 16.3  Add a service health endpoint.
+[~] 16.4  Add service version and capability negotiation.
+[x] 16.5  Add immutable report identifiers.
+[x] 16.6  Add a bounded registry of published reports.
+[x] 16.7  Add report metadata queries.
+[~] 16.8  Add optional mutual-TLS authentication.
+[~] 16.9  Add certificate expiration diagnostics.
+[ ] 16.10  Add configurable read-only authorization policies.
+[~] 16.11  Add per-client request limits.
+[x] 16.12  Add bounded concurrent client support.
+[~] 16.13  Add structured access logging.
+[~] 16.14  Add report publication and expiration policies.
+[x] 16.15  Add graceful service shutdown.
+[x] 16.16  Add report integrity verification.
+[x] 16.17  Add systemd service and socket activation examples.
+[x] 16.18  Add automated end-to-end OpenSSH integration tests to the repository.
+
+17. Read-only interactive remote shell
+
+[x] 17.1  Add an interactive evidence browsing shell.
+[~] 17.2  Add command completion.
+[x] 17.3  Add contextual help.
+[x] 17.4  Add command history with sensitive-data suppression.
+[x] 17.5  Add published report listing.
+[x] 17.6  Add report summary inspection.
+[~] 17.7  Add report comparison.
+[x] 17.8  Add evidence quality inspection.
+[x] 17.9  Add report download.
+[x] 17.10  Add service health inspection.
+[~] 17.11  Add machine-readable output for automation.
+[x] 17.12  Add idle session timeouts.
+
+18. Multi-sensor evidence correlation
+
+[x] 18.1  Introduce stable sensor identifiers.
+[~] 18.2  Introduce a versioned sensor metadata schema.
+[x] 18.3  Preserve capture start and end timestamps.
+[x] 18.4  Record clock-source information.
+[x] 18.5  Record timestamp precision and uncertainty.
+[x] 18.6  Detect overlapping capture windows.
+[x] 18.7  Detect duplicate report imports by content digest.
+[~] 18.8  Detect contradictory sensor metadata.
+[~] 18.9  Add optional duplicate observation accounting for saved evidence.
+[x] 18.10  Add per-sensor collection quality comparison.
+[~] 18.11  Add per-sensor protocol distribution comparison.
+[ ] 18.12  Add historical sensor-health reporting.
+[x] 18.13  Add capture gap detection.
+[~] 18.14  Add time-aligned evidence timelines.
+[~] 18.15  Add cross-sensor discrepancy reports.
+[x] 18.16  Add aggregate HTML reports.
+[x] 18.17  Add aggregate CSV exports.
+[~] 18.18  Add a multi-sensor dashboard view.
+[~] 18.19  Add report provenance chains.
+[~] 18.20  Add cryptographic verification of published report integrity.
+
+Phase 5    Reproducible assessments and evidence
+================================================
+
+19. Expand declarative playbooks
+
+[x] 19.1  Add named playbooks and step identifiers.
+[x] 19.2  Add playbook descriptions and metadata.
+[x] 19.3  Add reusable assessment profiles.
+[x] 19.4  Add baseline creation steps.
+[x] 19.5  Add baseline comparison steps.
+[x] 19.6  Add capture inspection steps.
+[x] 19.7  Add field comparison steps.
+[x] 19.8  Add sensor aggregation steps.
+[x] 19.9  Add report validation steps.
+[~] 19.10  Add configurable per-step resource limits.
+[~] 19.11  Add total playbook resource limits.
+[x] 19.12  Add bounded parallel execution for independent offline steps.
+[x] 19.13  Add explicit step dependencies.
+[x] 19.14  Add configurable failure and continuation policies.
+[~] 19.15  Add a machine-readable execution plan.
+[x] 19.16  Add resumable offline playbooks.
+[x] 19.17  Add deterministic execution manifests.
+[x] 19.18  Add an overall HTML execution summary.
+[x] 19.19  Add JSON Schema or equivalent editor validation.
+[ ] 19.20  Add optional YAML support if maintaining two configuration formats is justified.
+[x] 19.21  Add example playbooks for common wired and wireless reporting workflows.
+
+20. Improve policy and evidence reporting
+
+[x] 20.1  Import administrator-provided configuration snapshots.
+[~] 20.2  Import supported switch and network-management event logs.
+[x] 20.3  Correlate existing configuration declarations with recorded observations.
+[x] 20.4  Distinguish configured, observed, unavailable and inconclusive control states.
+[x] 20.5  Add explicit evidence-strength classifications.
+[x] 20.6  Add policy versioning.
+[x] 20.7  Add policy migration support.
+[x] 20.8  Add policy inheritance and reusable profiles.
+[x] 20.9  Add policy comparison.
+[~] 20.10  Add policy change history.
+[~] 20.11  Add compliance-oriented report templates.
+[x] 20.12  Add finding suppression with documented justification.
+[x] 20.13  Add suppression expiration dates.
+[x] 20.14  Add references from report findings to supporting saved evidence.
+[x] 20.15  Add explanation of missing evidence.
+[x] 20.16  Add separate collection, decoding and assessment confidence indicators.
+[~] 20.17  Add historical trend reporting.
+[~] 20.18  Add report-to-report comparison.
+[~] 20.19  Add regression detection against an approved baseline.
+
+21. Evidence integrity and provenance
+
+[x] 21.1  Generate SHA-256 digests for passive assessment input files.
+[x] 21.2  Generate digests for assessment and aggregation outputs.
+[x] 21.3  Add a versioned evidence manifest.
+[x] 21.4  Record the application version and enabled feature set.
+[~] 21.5  Record the decoder and report schema versions.
+[~] 21.6  Record the policy digest used for an assessment.
+[x] 21.7  Preserve source-to-report relationships.
+[x] 21.8  Preserve report-to-aggregate relationships.
+[x] 21.9  Add offline manifest verification.
+[x] 21.10  Add optional digital signatures for evidence manifests.
+[x] 21.11  Add signature verification with configured public keys.
+[x] 21.12  Add tamper detection for published evidence.
+[x] 21.13  Add deterministic serialization for signed records.
+[~] 21.14  Add immutable evidence bundle export.
+[x] 21.15  Add privacy-preserving evidence bundle export.
+[~] 21.16  Add explicit provenance information to HTML reports.
+[x] 21.17  Add integrity verification during remote evidence retrieval.
+
+Phase 6    Qualification and distribution
+=========================================
+
+22. Generalize the isolated passive test environment
+
+[x] 22.1  Create a reusable passive integration-test framework.
+[x] 22.2  Support multiple isolated capture sources.
+[x] 22.3  Add Ethernet bridge capture fixtures.
+[x] 22.4  Add tagged Ethernet capture fixtures.
+[~] 22.5  Add nested-tag capture fixtures.
+[x] 22.6  Add controlled packet truncation fixtures.
+[x] 22.7  Add timestamp regression fixtures.
+[x] 22.8  Add capture-loss accounting fixtures.
+[~] 22.9  Add interface disappearance and replacement tests.
+[x] 22.10  Add simultaneous capture-session tests.
+[x] 22.11  Add helper process crash tests.
+[~] 22.12  Add orphaned frontend cleanup tests.
+[~] 22.13  Add socket backpressure tests.
+[x] 22.14  Add file-descriptor exhaustion tests.
+[~] 22.15  Add interrupted report publication tests.
+[x] 22.16  Add malformed PCAPNG metadata tests.
+[~] 22.17  Add cross-endian capture regression cases.
+[~] 22.18  Add automated verification that test resources are removed after interruption.
+[x] 22.19  Integrate the expanded passive fixtures into CI.
+
+23. Complete performance qualification
+
+[x] 23.1  Benchmark optimized release builds.
+[~] 23.2  Benchmark lean and full-feature release binaries.
+[~] 23.3  Benchmark clean and incremental compilation.
+[ ] 23.4  Benchmark every supported feature combination.
+[x] 23.5  Benchmark large PCAPNG files with multiple interfaces.
+[x] 23.6  Benchmark mixed wired and wireless captures.
+[x] 23.7  Benchmark malformed-heavy saved captures.
+[~] 23.8  Benchmark high-protocol-diversity captures.
+[x] 23.9  Benchmark TUI rendering throughput.
+[x] 23.10  Benchmark eight simultaneous offline sessions.
+[~] 23.11  Benchmark large report aggregation.
+[~] 23.12  Benchmark read-only report service throughput.
+[ ] 23.13  Measure peak heap consumption by subsystem.
+[ ] 23.14  Measure allocation counts per decoded frame.
+[~] 23.15  Measure sustained CPU usage.
+[~] 23.16  Measure cancellation latency.
+[x] 23.17  Measure idle CPU usage.
+[ ] 23.18  Profile unnecessary frame copies.
+[x] 23.19  Add benchmark history tracking.
+[~] 23.20  Add CI performance regression thresholds.
+[x] 23.21  Add reproducible benchmark environment metadata.
+
+24. Complete production verification
+
+[~] 24.1  Run the complete applicable workspace regression suite.
+[x] 24.2  Run workspace-wide Clippy with warnings denied.
+[x] 24.3  Resolve remaining Clippy diagnostics.
+[x] 24.4  Resolve outstanding formatting discrepancies.
+[~] 24.5  Run documentation tests across all supported features.
+[x] 24.6  Verify the minimum supported Rust version.
+[x] 24.7  Verify current stable Rust compatibility.
+[x] 24.8  Verify the primary and fuzz workspace lockfiles.
+[x] 24.9  Expand parser robustness testing for the newly consolidated passive codecs.
+[~] 24.10  Run Miri on applicable pure-Rust decoding and data-model components.
+[x] 24.11  Expand property-based testing for parser invariants.
+[x] 24.12  Add deterministic output regression tests.
+[x] 24.13  Add memory-boundary regression tests.
+[~] 24.14  Add compatibility tests for previously generated reports.
+[~] 24.15  Add compatibility tests for previously recorded capture files.
+[~] 24.16  Add end-to-end tests for every newly introduced CLI command.
+[x] 24.17  Establish a documented release acceptance checklist.
+
+25. Production builds, installation and distribution
+
+[x] 25.1  Include the new supported features in production packaging.
+[x] 25.2  Define named installation profiles.
+[x] 25.3  Provide a lean network-only installation profile.
+[x] 25.4  Provide a full forensic installation profile.
+[~] 25.5  Provide a read-only reporting installation profile.
+[x] 25.6  Generate shell completions matching the installed feature set.
+[x] 25.7  Record enabled features in installation receipts.
+[x] 25.8  Add `l2solver version --features` or equivalent capability reporting.
+[x] 25.9  Add `l2solver doctor` for local installation and runtime diagnostics.
+[~] 25.10  Add Linux kernel compatibility diagnostics.
+[~] 25.11  Add capture permission diagnostics.
+[~] 25.12  Add terminal capability diagnostics.
+[~] 25.13  Add missing optional dependency diagnostics.
+[~] 25.14  Add installation smoke tests for every supported profile.
+[~] 25.15  Add reproducible release archive verification.
+[x] 25.16  Add clean upgrade and rollback tests.
+[x] 25.17  Update installation documentation to reflect the new native Linux backend.
+[~] 25.18  Add a comprehensive command reference and feature compatibility guide.
+
+Work and validation log
+=======================
+
+1. Mapped the six phases to the prior checklist, inspected the dirty checkout
+   and divided independent modules among parallel agents. Kept shared command
+   registration, manifests and final integration in one place.
+2. Reproduced missing command and decoder cases with fixtures. Connected the
+   supervised receiver, added cancellation and checked descriptor and worker
+   lifetime in private namespaces. Retained existing active restrictions.
+3. Integrated offline review, histories, dashboard and report browsing. Added
+   regression cases for sparse windows, malformed records and per-window
+   event counts. Reused the MSTP projection to avoid conflicting validation.
+4. Connected the new playbook actions, reports, evidence and installer profiles.
+   Verified generated output, receipt reuse and bundle verification together.
+5. Checked the final CLI with and without workbench. The selected production
+   integration run passed 117 tests. The feature-enabled no-workbench run
+   passed 174 including the isolated namespace case. These suites overlap.
+   Ran 43 pure decoding tests under Miri. Checked all targets and features
+   with Rust 1.96.0 and ran strict workspace Clippy and formatting.
+6. Exercised installer and release scripts, workflow assertions and benchmark
+   regressions. Ran the release CLI over generated one-million-record inputs,
+   then measured eight isolated file replays in a pseudo-terminal. Checked
+   status, replay counts, terminal restoration and the binary digest.
+7. Ran duplication, complexity and targeted mutation checks. Full mutation
+   execution and coverage-weighted scoring remain incomplete. Removed only
+   temporary debug build products from the isolated phase target directories.
+   Kept source edits, the release binaries and local validation records.
