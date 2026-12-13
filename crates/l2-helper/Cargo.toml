@@ -34,7 +34,3 @@ required-features = ["live"]
 [[test]]
 name = "capture"
 required-features = ["live"]
-
-[[test]]
-name = "live_adapter"
-required-features = ["live"]

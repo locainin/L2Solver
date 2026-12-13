@@ -37,50 +37,21 @@ pub struct LldpFrame<'input> {
     pub validity: Validity,
 }
 
-use crate::semantic::validate_semantics;
-
 impl<'input> LldpFrame<'input> {
-    /// Return a TTL only when the mandatory TLV sequence is unambiguous
-    #[must_use]
-    pub fn ttl_seconds(&self) -> Option<u16> {
-        if self.validity != Validity::Valid {
-            return None;
-        }
-        let bytes = self.tlvs.iter().find(|tlv| tlv.kind == 3)?.value;
-        Some(u16::from_be_bytes(bytes.try_into().ok()?))
-    }
-
-    /// Borrow the first TLV with the requested type, if present
+    /// Return the first TLV with the given 7-bit `kind`
     #[must_use]
     pub fn find_tlv(&self, kind: u8) -> Option<&Tlv<'input>> {
         self.tlvs.iter().find(|tlv| tlv.kind == kind)
     }
 
-    /// Update the first TLV matching `kind`, or append a new TLV, and refresh semantic validity
-    pub fn set_tlv(&mut self, kind: u8, value: &'input [u8]) {
-        if let Some(existing) = self.tlvs.iter_mut().find(|tlv| tlv.kind == kind) {
-            existing.value = value;
-            existing.offset = 0;
-        } else {
-            self.tlvs.push(Tlv {
-                kind,
-                value,
-                offset: 0,
-            });
+    /// Return the decoded TTL value in seconds when the mandatory TLV sequence is valid
+    #[must_use]
+    pub fn ttl_seconds(&self) -> Option<u16> {
+        if self.validity != Validity::Valid {
+            return None;
         }
-        self.validity = validate_semantics(&self.tlvs);
-    }
-
-    /// Remove all TLVs matching `kind`, refresh semantic validity, and return the count removed
-    pub fn remove_tlv(&mut self, kind: u8) -> usize {
-        let before = self.tlvs.len();
-        self.tlvs.retain(|tlv| tlv.kind != kind);
-        self.validity = validate_semantics(&self.tlvs);
-        before - self.tlvs.len()
-    }
-
-    /// Replace the retained bytes after the End of LLDPDU TLV
-    pub const fn set_padding(&mut self, padding: &'input [u8]) {
-        self.padding = padding;
+        let value = self.find_tlv(3)?.value;
+        let bytes: [u8; 2] = value.try_into().ok()?;
+        Some(u16::from_be_bytes(bytes))
     }
 }

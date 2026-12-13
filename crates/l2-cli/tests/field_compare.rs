@@ -346,3 +346,21 @@ fn compares_additional_packets_and_explains_malformed_input() -> Result {
     );
     Ok(())
 }
+
+#[test]
+fn omits_ttl_from_semantically_invalid_lldp() -> Result {
+    let mut frame = vec![1, 0x80, 0xc2, 0, 0, 0x0e, 2, 1, 2, 3, 0, 1, 0x88, 0xcc];
+    // Duplicate mandatory TTL TLV makes the LLDP frame semantically invalid
+    frame.extend_from_slice(&[2, 2, 7, 65, 4, 2, 5, 66, 6, 2, 0, 120, 6, 2, 0, 120, 0, 0]);
+    let bytes = capture(&[&frame])?;
+    let report: Value = serde_json::from_str(&success(run(
+        &bytes,
+        &["--packet", "1", "--format", "json"],
+    )?)?)?;
+    assert_eq!(
+        report.pointer("/packet/fields/status"),
+        Some(&Value::from("invalid"))
+    );
+    assert_eq!(report.pointer("/packet/fields/lldp.ttl_seconds"), None);
+    Ok(())
+}

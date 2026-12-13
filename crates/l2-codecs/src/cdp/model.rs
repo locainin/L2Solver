@@ -49,37 +49,3 @@ pub struct CdpFrame<'a> {
     /// Total number of parsed TLVs, including unknown types
     pub tlv_count: usize,
 }
-
-impl<'a> CdpFrame<'a> {
-    /// Update the CDP version byte
-    pub const fn set_version(&mut self, version: u8) {
-        self.version = version;
-    }
-
-    /// Update the advertised hold time in seconds
-    pub const fn set_hold_seconds(&mut self, hold_seconds: u8) {
-        self.hold_seconds = hold_seconds;
-    }
-
-    /// Replace the device-ID value slice
-    pub const fn set_device(&mut self, value: &'a [u8]) {
-        self.device = CdpField { value, offset: 0 };
-    }
-
-    /// Replace the port-ID value slice
-    pub const fn set_port(&mut self, value: &'a [u8]) {
-        self.port = CdpField { value, offset: 0 };
-    }
-
-    /// Set or clear the optional four-byte capabilities TLV
-    pub const fn set_capabilities(&mut self, capabilities_raw: Option<u32>) {
-        let had = self.capabilities_raw.is_some();
-        let has = capabilities_raw.is_some();
-        self.capabilities_raw = capabilities_raw;
-        if !had && has {
-            self.tlv_count = self.tlv_count.saturating_add(1);
-        } else if had && !has {
-            self.tlv_count = self.tlv_count.saturating_sub(1);
-        }
-    }
-}

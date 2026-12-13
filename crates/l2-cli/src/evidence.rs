@@ -65,6 +65,10 @@ struct Schema {
     schema_version: u32,
 }
 
+const fn input_count(inputs: &Inputs) -> usize {
+    inputs.reports.len() + inputs.captures.len() + inputs.policies.len() + inputs.aggregates.len()
+}
+
 fn sources(inputs: &Inputs) -> impl Iterator<Item = (String, &Path)> {
     [
         ("report", &inputs.reports),
@@ -185,7 +189,7 @@ fn create(
     links: &[String],
     mut limit: u64,
 ) -> Result<()> {
-    if !(1..=MAX_ARTIFACTS).contains(&sources(inputs).count()) || links.len() > MAX_LINKS {
+    if !(1..=MAX_ARTIFACTS).contains(&input_count(inputs)) || links.len() > MAX_LINKS {
         return Err("expected 1–256 artifacts and at most 1024 links".into());
     }
     let mut builder = tempfile::Builder::new();
@@ -328,7 +332,7 @@ fn verify(directory: &Path, inputs: &Inputs) -> Result<(Manifest, Vec<u8>)> {
     let count = manifest.artifacts.len();
     let mut originals = sources(inputs);
     let external = if manifest.metadata_only { count } else { 0 };
-    if sources(inputs).count() != external {
+    if input_count(inputs) != external {
         return Err("provide exactly the original inputs for metadata-only bundles and none for full bundles".into());
     }
     // Every expected file is opened below, so a count also detects extras

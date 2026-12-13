@@ -176,6 +176,12 @@ fn deliver_to(links: &mut [&mut CaptureClient]) -> TestResult {
     for link in links {
         let frame = link.recv()?.ok_or("missing loopback datagram")?;
         assert!(frame.bytes().ends_with(payload));
+        assert!(!frame.is_truncated());
+        assert_eq!(
+            usize::try_from(frame.metadata().original_len())?,
+            frame.captured_len()
+        );
+        assert!(frame.metadata().timestamp().is_some());
     }
     Ok(())
 }

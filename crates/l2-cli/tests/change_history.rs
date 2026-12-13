@@ -180,6 +180,59 @@ fn stack_ignores_qos_and_separates_senders() -> Result<()> {
 }
 
 #[test]
+fn invalid_lldp_does_not_compare_or_overwrite_baseline() -> Result<()> {
+    let valid_lldp = ethernet(
+        1,
+        &[],
+        0x88cc,
+        &[2, 2, 7, 65, 4, 2, 5, 66, 6, 2, 0, 120, 0, 0],
+    );
+    // Duplicate mandatory TTL TLV makes the LLDP frame semantically invalid
+    let invalid_lldp = ethernet(
+        1,
+        &[],
+        0x88cc,
+        &[2, 2, 7, 65, 4, 2, 5, 67, 6, 2, 0, 120, 6, 2, 0, 120, 0, 0],
+    );
+    let cdp = snap(
+        0,
+        &[
+            2, 120, 0x63, 0x2e, 0, 1, 0, 5, 65, 0, 3, 0, 5, 66, 0, 11, 0, 5, 1, 0, 10, 0, 6, 0, 42,
+            0, 16, 0, 6, 0, 1,
+        ],
+    )?;
+    // Invalid LLDP alone after CDP must produce zero comparisons; prior valid LLDP stays intact
+    let after_cdp = report([cdp.clone(), invalid_lldp.clone()])?;
+    assert_eq!(
+        after_cdp.pointer("/changes/lldp_cdp_port"),
+        Some(&stats(0, 0))
+    );
+    assert_eq!(after_cdp.pointer("/events/lldp_cdp_port_mismatch"), None);
+
+    let preserved = report([valid_lldp, invalid_lldp, cdp])?;
+    assert_eq!(
+        preserved.pointer("/changes/lldp_cdp_port"),
+        Some(&stats(1, 0))
+    );
+    assert_eq!(preserved.pointer("/events/lldp_cdp_port_mismatch"), None);
+    Ok(())
+}
+
+#[test]
+fn inline_vlan_stacks_distinguish_zero_vid_and_fourth_tag() -> Result<()> {
+    let tagged = |tags: &[u16]| ethernet(1, tags, 0x88b5, &[]);
+    let value = report([
+        tagged(&[]),
+        tagged(&[0]),
+        tagged(&[1, 2, 3, 4]),
+        tagged(&[1, 2, 3, 5]),
+        tagged(&[1, 2, 3, 5]),
+    ])?;
+    assert_eq!(value.pointer("/changes/vlan_stack"), Some(&stats(4, 3)));
+    Ok(())
+}
+
+#[test]
 fn capacity_preserves_existing_baselines() -> Result<()> {
     let frames = (0..=4096)
         .chain([0])

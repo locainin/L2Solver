@@ -83,16 +83,8 @@ const fn check(
     }
 }
 
-/// Active wireless checks catalogued with bounded packet, duration, and agent prerequisites
+/// Active wireless checks remain catalogued as unavailable until radio control exists
 #[must_use]
 pub const fn active_catalog() -> &'static [WirelessCheckDescriptor] {
     ACTIVE_CATALOG
-}
-
-/// Look up one active wireless check descriptor by its stable catalog identifier
-#[must_use]
-pub fn active_descriptor(id: &str) -> Option<&'static WirelessCheckDescriptor> {
-    ACTIVE_CATALOG
-        .iter()
-        .find(|descriptor| descriptor.id() == id)
 }
