@@ -136,7 +136,8 @@ fn profile(root: &Path) -> Result<(), Box<dyn std::error::Error>> {
                 "l2-cli",
                 "--bench",
                 "offline",
-                "--release",
+                "--profile",
+                "profiling",
                 "--deterministic",
                 "--output",
             ])

@@ -2,18 +2,36 @@
 
 use l2_capture::InterfaceId;
 use l2_codecs::passive::NetworkAddress;
+use l2_core::{MAX_VLAN_TAGS, VlanTag};
 use serde::Serialize;
 use std::collections::BTreeMap;
 
 pub(super) const MAX_KEYS: usize = 4096;
 
-#[derive(Clone, PartialEq, Eq, PartialOrd, Ord)]
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 pub(super) struct Scope {
     pub interface: InterfaceId,
-    pub vlans: Vec<u16>,
+    vlans: [u16; MAX_VLAN_TAGS],
+    vlan_len: u8,
 }
 
-#[derive(Clone, PartialEq, Eq, PartialOrd, Ord)]
+impl Scope {
+    pub(super) fn new(interface: InterfaceId, tags: &[VlanTag]) -> Self {
+        let mut vlans = [0; MAX_VLAN_TAGS];
+        let mut vlan_len = 0_u8;
+        for (slot, tag) in vlans.iter_mut().zip(tags) {
+            *slot = tag.tci & 0xfff;
+            vlan_len += 1;
+        }
+        Self {
+            interface,
+            vlans,
+            vlan_len,
+        }
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 pub(super) enum Key {
     V4(Scope, [u8; 4], [u8; 16]),
     V6(Scope, [u8; 3]),
@@ -110,7 +128,7 @@ impl Correlations {
         let mut changed = false;
         let mut repeated = false;
         if let Some(value) = state {
-            let previous = self.states.entry(pair.clone()).or_insert(State {
+            let previous = self.states.entry(pair).or_insert(State {
                 value,
                 awaiting_repeat: false,
             });

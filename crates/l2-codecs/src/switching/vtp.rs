@@ -1,4 +1,4 @@
-//! Canonical Cisco VTP v1/v2 decoding, mutation, and encoding
+//! Canonical Cisco VTP v1/v2 decoder
 
 use core::fmt;
 use std::net::Ipv4Addr;
@@ -15,7 +15,6 @@ const SUMMARY_BYTES: usize = 72;
 const SUBSET_HEADER_BYTES: usize = 40;
 const REQUEST_BYTES: usize = 38;
 const VLAN_HEADER_BYTES: usize = 12;
-const MAX_VLAN_NAME_BYTES: usize = 240;
 const CODE_SUMMARY: u8 = 1;
 const CODE_SUBSET: u8 = 2;
 const CODE_REQUEST: u8 = 3;
@@ -46,49 +45,6 @@ impl fmt::Display for VtpError {
 
 impl std::error::Error for VtpError {}
 
-/// Errors returned while encoding a VTP payload
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub enum VtpEncodeError {
-    /// Only VTP versions 1 and 2 can be encoded
-    UnsupportedVersion(u8),
-    /// The management domain exceeds [`VTP_MAX_DOMAIN_BYTES`]
-    DomainTooLong { length: usize, max: usize },
-    /// A subset message has an invalid zero sequence number
-    InvalidSequence,
-    /// A subset message contains more than [`VTP_MAX_VLANS`] records
-    TooManyVlans { count: usize, max: usize },
-    /// A VLAN record name is too long for the 8-bit aligned record length
-    VlanNameTooLong { length: usize, max: usize },
-    /// The caller output slice is smaller than the encoded VTP payload
-    BufferTooShort { needed: usize, available: usize },
-}
-
-impl fmt::Display for VtpEncodeError {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        match self {
-            Self::UnsupportedVersion(version) => write!(f, "unsupported VTP version {version}"),
-            Self::DomainTooLong { length, max } => {
-                write!(f, "VTP domain length {length} exceeds maximum {max}")
-            }
-            Self::InvalidSequence => f.write_str("VTP subset sequence number cannot be zero"),
-            Self::TooManyVlans { count, max } => {
-                write!(f, "VTP subset VLAN count {count} exceeds maximum {max}")
-            }
-            Self::VlanNameTooLong { length, max } => {
-                write!(f, "VTP VLAN name length {length} exceeds maximum {max}")
-            }
-            Self::BufferTooShort { needed, available } => {
-                write!(
-                    f,
-                    "VTP output buffer is too short: need {needed} bytes, have {available}"
-                )
-            }
-        }
-    }
-}
-
-impl std::error::Error for VtpEncodeError {}
-
 /// One VLAN record carried in a VTP subset advertisement
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct VtpVlanRecord {
@@ -98,23 +54,6 @@ pub struct VtpVlanRecord {
     pub mtu: u16,
     pub said: u32,
     pub name: Vec<u8>,
-}
-
-impl VtpVlanRecord {
-    /// Update the VLAN name bytes
-    pub fn set_name(&mut self, name: Vec<u8>) {
-        self.name = name;
-    }
-
-    /// Update the advertised MTU
-    pub const fn set_mtu(&mut self, mtu: u16) {
-        self.mtu = mtu;
-    }
-
-    /// Update the VLAN status byte
-    pub const fn set_status(&mut self, status: u8) {
-        self.status = status;
-    }
 }
 
 /// Supported VTP v1/v2 message variants
@@ -138,56 +77,12 @@ pub enum VtpKind {
     Request { start_value: u16 },
 }
 
-/// Decoded or constructible VTP v1/v2 message
+/// Decoded VTP v1/v2 message
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct VtpFrame {
     pub version: u8,
     pub domain: Vec<u8>,
     pub kind: VtpKind,
-}
-
-impl VtpFrame {
-    /// Update the VTP version (`1` or `2`)
-    pub const fn set_version(&mut self, version: u8) {
-        self.version = version;
-    }
-
-    /// Replace the management domain name bytes
-    pub fn set_domain(&mut self, domain: Vec<u8>) {
-        self.domain = domain;
-    }
-
-    /// Update the configuration revision on Summary or Subset frames
-    pub const fn set_revision(&mut self, new_revision: u32) -> bool {
-        match &mut self.kind {
-            VtpKind::Summary { revision, .. } | VtpKind::Subset { revision, .. } => {
-                *revision = new_revision;
-                true
-            }
-            VtpKind::Request { .. } => false,
-        }
-    }
-
-    /// Append a VLAN record to a Subset frame
-    pub fn add_vlan(&mut self, vlan: VtpVlanRecord) -> bool {
-        if let VtpKind::Subset { vlans, .. } = &mut self.kind {
-            vlans.push(vlan);
-            true
-        } else {
-            false
-        }
-    }
-
-    /// Remove all VLAN records matching `id` from a Subset frame
-    pub fn remove_vlan(&mut self, id: u16) -> bool {
-        if let VtpKind::Subset { vlans, .. } = &mut self.kind {
-            let before = vlans.len();
-            vlans.retain(|vlan| vlan.id != id);
-            vlans.len() != before
-        } else {
-            false
-        }
-    }
 }
 
 /// Decode one VTP v1 or v2 payload beginning at its version byte
@@ -219,103 +114,6 @@ pub fn decode_vtp(payload: &[u8]) -> Result<VtpFrame, VtpError> {
         domain,
         kind,
     })
-}
-
-/// Return the canonical encoded byte length of a VTP v1/v2 payload
-///
-/// # Errors
-/// Returns [`VtpEncodeError`] when any header or VLAN record field is invalid
-pub fn vtp_encoded_len(frame: &VtpFrame) -> Result<usize, VtpEncodeError> {
-    if !matches!(frame.version, 1 | 2) {
-        return Err(VtpEncodeError::UnsupportedVersion(frame.version));
-    }
-    if frame.domain.len() > VTP_MAX_DOMAIN_BYTES {
-        return Err(VtpEncodeError::DomainTooLong {
-            length: frame.domain.len(),
-            max: VTP_MAX_DOMAIN_BYTES,
-        });
-    }
-    match &frame.kind {
-        VtpKind::Summary { .. } => Ok(SUMMARY_BYTES),
-        VtpKind::Request { .. } => Ok(REQUEST_BYTES),
-        VtpKind::Subset {
-            sequence, vlans, ..
-        } => {
-            if *sequence == 0 {
-                return Err(VtpEncodeError::InvalidSequence);
-            }
-            if vlans.len() > VTP_MAX_VLANS {
-                return Err(VtpEncodeError::TooManyVlans {
-                    count: vlans.len(),
-                    max: VTP_MAX_VLANS,
-                });
-            }
-            let mut total = SUBSET_HEADER_BYTES;
-            for vlan in vlans {
-                if vlan.name.len() > MAX_VLAN_NAME_BYTES {
-                    return Err(VtpEncodeError::VlanNameTooLong {
-                        length: vlan.name.len(),
-                        max: MAX_VLAN_NAME_BYTES,
-                    });
-                }
-                total += VLAN_HEADER_BYTES + align4(vlan.name.len());
-            }
-            Ok(total)
-        }
-    }
-}
-
-/// Encode a canonical VTP v1/v2 payload into `destination`
-///
-/// # Errors
-/// Returns [`VtpEncodeError`] when the frame is invalid or `destination` is too short
-pub fn encode_vtp(frame: &VtpFrame, destination: &mut [u8]) -> Result<usize, VtpEncodeError> {
-    let length = vtp_encoded_len(frame)?;
-    let Some(output) = destination.get_mut(..length) else {
-        return Err(VtpEncodeError::BufferTooShort {
-            needed: length,
-            available: destination.len(),
-        });
-    };
-    let (code, field) = match &frame.kind {
-        VtpKind::Summary { followers, .. } => (CODE_SUMMARY, *followers),
-        VtpKind::Subset { sequence, .. } => (CODE_SUBSET, *sequence),
-        VtpKind::Request { .. } => (CODE_REQUEST, 0),
-    };
-    let [.., domain_len] = frame.domain.len().to_be_bytes();
-    let mut domain_slot = [0_u8; VTP_MAX_DOMAIN_BYTES];
-    if let Some(prefix) = domain_slot.get_mut(..frame.domain.len()) {
-        prefix.copy_from_slice(&frame.domain);
-    }
-    let mut cursor = write_bytes(output, &[frame.version, code, field, domain_len]);
-    cursor = write_bytes(cursor, &domain_slot);
-
-    match &frame.kind {
-        VtpKind::Summary {
-            revision,
-            updater,
-            timestamp,
-            md5_digest,
-            ..
-        } => {
-            cursor = write_bytes(cursor, &revision.to_be_bytes());
-            cursor = write_bytes(cursor, &updater.octets());
-            cursor = write_bytes(cursor, timestamp);
-            cursor.copy_from_slice(md5_digest);
-        }
-        VtpKind::Subset {
-            revision, vlans, ..
-        } => {
-            cursor = write_bytes(cursor, &revision.to_be_bytes());
-            for vlan in vlans {
-                cursor = write_vlan_record(cursor, vlan);
-            }
-        }
-        VtpKind::Request { start_value } => {
-            cursor.copy_from_slice(&start_value.to_be_bytes());
-        }
-    }
-    Ok(length)
 }
 
 fn decode_kind(code: u8, field: u8, payload: &[u8]) -> Result<VtpKind, VtpError> {
@@ -418,39 +216,6 @@ fn decode_vlan_record(record: &[u8], tlv_count: &mut usize) -> Result<VtpVlanRec
     })
 }
 
-fn write_vlan_record<'output>(
-    output: &'output mut [u8],
-    vlan: &VtpVlanRecord,
-) -> &'output mut [u8] {
-    let name_padded = align4(vlan.name.len());
-    let record_len = VLAN_HEADER_BYTES + name_padded;
-    let [.., len_byte] = record_len.to_be_bytes();
-    let [.., name_len_byte] = vlan.name.len().to_be_bytes();
-    let [id_hi, id_lo] = vlan.id.to_be_bytes();
-    let [mtu_hi, mtu_lo] = vlan.mtu.to_be_bytes();
-    let [s0, s1, s2, s3] = vlan.said.to_be_bytes();
-    let header = [
-        len_byte,
-        vlan.status,
-        vlan.vlan_type,
-        name_len_byte,
-        id_hi,
-        id_lo,
-        mtu_hi,
-        mtu_lo,
-        s0,
-        s1,
-        s2,
-        s3,
-    ];
-    let mut cursor = write_bytes(output, &header);
-    cursor = write_bytes(cursor, &vlan.name);
-    let pad = name_padded - vlan.name.len();
-    let (zeros, rest) = cursor.split_at_mut(pad);
-    zeros.fill(0);
-    rest
-}
-
 const fn align4(len: usize) -> usize {
     (len + 3) & !3
 }
@@ -468,10 +233,4 @@ fn be16(input: &[u8], offset: usize) -> Result<u16, VtpError> {
 
 fn be32(input: &[u8], offset: usize) -> Result<u32, VtpError> {
     Ok(u32::from_be_bytes(read_array::<4>(input, offset)?))
-}
-
-const fn write_bytes<'output>(output: &'output mut [u8], bytes: &[u8]) -> &'output mut [u8] {
-    let (field, rest) = output.split_at_mut(bytes.len());
-    field.copy_from_slice(bytes);
-    rest
 }

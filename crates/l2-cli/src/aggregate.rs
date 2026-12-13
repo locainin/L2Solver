@@ -327,6 +327,12 @@ impl Report {
     }
 }
 
+pub fn validate(path: &Path, output: &mut impl Write) -> Result<(), Box<dyn Error>> {
+    let report = read(input::regular_no_follow(path)?, "report")?;
+    output::write_json(&report, output, output::MAX_SURVEY_JSON_BYTES)?;
+    Ok(())
+}
+
 pub fn read(file: input::InputFile, label: &str) -> Result<Sensor<'_>, Box<dyn Error>> {
     // Hash the same bounded bytes that are parsed, even if the source changes on disk
     let bytes = bounded_json::read_bytes(file, u64::try_from(output::MAX_SURVEY_JSON_BYTES)?)?;

@@ -7,13 +7,17 @@ mod shell;
 pub use client::reports;
 
 use crate::output::MAX_SURVEY_JSON_BYTES;
-use rustix::{net::sockopt::socket_peercred, process::geteuid};
+use rustix::{
+    event::{EventfdFlags, PollFd, PollFlags, Timespec, eventfd, poll},
+    net::sockopt::socket_peercred,
+    process::geteuid,
+};
 use std::{
     error::Error,
     fs::{self, File, OpenOptions},
     io::{self, Read, Write},
     os::{
-        fd::AsRawFd,
+        fd::{AsFd, AsRawFd, OwnedFd},
         unix::{
             fs::{FileTypeExt, MetadataExt, OpenOptionsExt},
             net::{SocketAddr, UnixListener, UnixStream},
@@ -24,16 +28,23 @@ use std::{
         Arc,
         atomic::{AtomicBool, Ordering},
     },
-    thread,
     time::{Duration, Instant},
 };
 
 const REQUEST: &[u8] = b"GET\n";
 const CLIENT_LIMIT: Duration = Duration::from_secs(2);
-const POLL_INTERVAL: Duration = Duration::from_millis(10);
 
 // Zero-sized array items avoid building an in-memory tree for large evidence lists
 type Entries = Vec<serde::de::IgnoredAny>;
+
+#[derive(serde::Deserialize, Default)]
+struct Counts {
+    frames: Option<u64>,
+    findings: Option<u64>,
+    malformed: Option<u64>,
+    truncated: Option<u64>,
+    dropped: Option<u64>,
+}
 
 #[derive(serde::Deserialize)]
 struct Envelope {
@@ -44,19 +55,15 @@ struct Envelope {
     coverage: Option<Entries>,
     evidence: Option<Entries>,
     analysis_complete: Option<bool>,
-    summary: Option<Summary>,
+    quality: Option<Counts>,
+    summary: Option<Counts>,
     access_points: Option<Entries>,
     stations: Option<Entries>,
     diagnostics: Option<Entries>,
     assessment: Option<Assessment>,
     count_semantics: Option<String>,
-    totals: Option<Summary>,
+    totals: Option<Counts>,
     sensors: Option<Entries>,
-}
-
-#[derive(serde::Deserialize)]
-struct Summary {
-    frames: u64,
 }
 
 #[derive(serde::Deserialize)]
@@ -76,8 +83,9 @@ impl Envelope {
                     && self.coverage.is_some()
                     && self.evidence.is_some()
             }
-            (None, Some(_), None) => {
-                self.analysis_complete.is_some()
+            (None, Some(summary), None) => {
+                summary.frames.is_some()
+                    && self.analysis_complete.is_some()
                     && self.assessment.is_some()
                     && self.access_points.is_some()
                     && self.stations.is_some()
@@ -85,7 +93,7 @@ impl Envelope {
             }
             (Some(1), None, Some(sensors)) => {
                 self.analysis_complete.is_some()
-                    && self.totals.is_some()
+                    && self.totals.as_ref().is_some_and(|t| t.frames.is_some())
                     && self.count_semantics.as_deref() == Some("sum_of_sensor_observations")
                     && (2..=16).contains(&sensors.len())
             }
@@ -188,18 +196,64 @@ impl Drop for Endpoint {
     }
 }
 
-// Recheck the absolute deadline after every partial transfer and idle interval
+struct StopSignal {
+    stopped: AtomicBool,
+    wake: OwnedFd,
+}
+
+impl StopSignal {
+    fn install() -> Result<Arc<Self>, Box<dyn Error>> {
+        let wake = eventfd(0, EventfdFlags::CLOEXEC | EventfdFlags::NONBLOCK)?;
+        let signal = Arc::new(Self {
+            stopped: AtomicBool::new(false),
+            wake,
+        });
+        let handle = Arc::clone(&signal);
+        ctrlc::set_handler(move || {
+            handle.stopped.store(true, Ordering::Release);
+            let _ = rustix::io::write(&handle.wake, &1_u64.to_ne_bytes());
+        })?;
+        Ok(signal)
+    }
+
+    fn is_stopped(&self) -> bool {
+        self.stopped.load(Ordering::Acquire)
+    }
+}
+
+// Wait via poll on the socket and optional Ctrl-C eventfd with zero idle wakeups
 fn retry<T>(
-    stop: &AtomicBool,
+    fd: impl AsFd,
+    events: PollFlags,
+    stop: Option<&StopSignal>,
     deadline: Instant,
     mut operation: impl FnMut() -> io::Result<T>,
 ) -> io::Result<T> {
-    while !stop.load(Ordering::Relaxed) && Instant::now() < deadline {
+    while !stop.is_some_and(StopSignal::is_stopped) {
+        let Some(remaining) = deadline.checked_duration_since(Instant::now()) else {
+            break;
+        };
         match operation() {
             Err(error) if error.kind() == io::ErrorKind::WouldBlock => {
-                thread::sleep(
-                    POLL_INTERVAL.min(deadline.saturating_duration_since(Instant::now())),
+                let timeout = Timespec::try_from(remaining).map_err(io::Error::other)?;
+                let ready = stop.map_or_else(
+                    || {
+                        let mut fds = [PollFd::new(&fd, events)];
+                        poll(&mut fds, Some(&timeout))
+                    },
+                    |signal| {
+                        let mut fds = [
+                            PollFd::new(&fd, events),
+                            PollFd::new(&signal.wake, PollFlags::IN),
+                        ];
+                        poll(&mut fds, Some(&timeout))
+                    },
                 );
+                match ready {
+                    Ok(0) => break,
+                    Ok(_) | Err(rustix::io::Errno::INTR) => {}
+                    Err(error) => return Err(error.into()),
+                }
             }
             Err(error) if error.kind() == io::ErrorKind::Interrupted => {}
             result => return result,
@@ -209,12 +263,12 @@ fn retry<T>(
 }
 
 fn serve(
-    mut stream: UnixStream,
+    stream: &UnixStream,
     report: &[u8],
-    stop: &AtomicBool,
+    stop: &StopSignal,
     deadline: Instant,
 ) -> io::Result<()> {
-    if socket_peercred(&stream)?.uid != geteuid() {
+    if socket_peercred(stream)?.uid != geteuid() {
         return Ok(());
     }
     stream.set_nonblocking(true)?;
@@ -223,7 +277,9 @@ fn serve(
     let mut used = 0;
     while used < request.len() {
         let tail = request.split_at_mut(used).1;
-        let count = retry(stop, deadline, || stream.read(tail))?;
+        let count = retry(stream, PollFlags::IN, Some(stop), deadline, || {
+            (&*stream).read(tail)
+        })?;
         if count == 0 {
             break;
         }
@@ -232,17 +288,19 @@ fn serve(
     if request.split_at(used).0 != REQUEST {
         return Ok(());
     }
-    send(&mut stream, report, stop, deadline)
+    send(stream, report, Some(stop), deadline)
 }
 
 fn send(
-    stream: &mut UnixStream,
+    stream: &UnixStream,
     mut report: &[u8],
-    stop: &AtomicBool,
+    stop: Option<&StopSignal>,
     deadline: Instant,
 ) -> io::Result<()> {
     while !report.is_empty() {
-        let count = retry(stop, deadline, || stream.write(report))?;
+        let count = retry(stream, PollFlags::OUT, stop, deadline, || {
+            (&*stream).write(report)
+        })?;
         if count == 0 {
             return Err(io::ErrorKind::WriteZero.into());
         }
@@ -253,20 +311,24 @@ fn send(
 
 pub fn run(options: &crate::arguments::DaemonOptions) -> Result<(), Box<dyn Error>> {
     let (bytes, _) = snapshot(&options.report)?;
-    let stop = Arc::new(AtomicBool::new(false));
-    let interrupted = Arc::clone(&stop);
-    ctrlc::set_handler(move || interrupted.store(true, Ordering::Relaxed))?;
+    let stop = StopSignal::install()?;
     let endpoint = Endpoint::bind(&options.socket)?;
     let deadline = Instant::now() + Duration::from_secs(options.duration);
     for _ in 0..options.max_clients {
-        let (stream, _) = match retry(&stop, deadline, || endpoint.listener.accept()) {
+        let (stream, _) = match retry(
+            &endpoint.listener,
+            PollFlags::IN,
+            Some(&stop),
+            deadline,
+            || endpoint.listener.accept(),
+        ) {
             Ok(connection) => connection,
             Err(error) if error.kind() == io::ErrorKind::TimedOut => break,
             Err(error) => return Err(error.into()),
         };
         // Every accept consumes a slot, but a failed client cannot abort later requests
         let _ = serve(
-            stream,
+            &stream,
             &bytes,
             &stop,
             deadline.min(Instant::now() + CLIENT_LIMIT),

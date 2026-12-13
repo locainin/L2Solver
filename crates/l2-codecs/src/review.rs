@@ -22,12 +22,20 @@ type Fields = BTreeMap<&'static str, u64>;
 #[must_use]
 pub fn fields(link: LinkType, bytes: &[u8]) -> BTreeMap<&'static str, u64> {
     // ISL uses a length even when it exceeds the normal IEEE 802.3 limit
-    if link == LinkType::Ethernet && matches!(bytes, [1 | 3, 0, 12, 0, 0, ..]) {
+    if link == LinkType::Ethernet && crate::isl::has_isl_prefix(bytes) {
         return isl(bytes).unwrap_or_default();
     }
     let Some(frame) = decode_network_frame(link, bytes) else {
         return Fields::new();
     };
+    fields_for_network(&frame)
+}
+
+/// Return diagnostic scalars for an already-decoded link envelope
+#[must_use]
+pub fn fields_for_network(
+    frame: &passive::link::NetworkEnvelope<'_>,
+) -> BTreeMap<&'static str, u64> {
     let data = frame.payload();
     let mut result = match frame.field() {
         Some(FrameField::Length(_)) => frame.ethernet().and_then(llc),
@@ -192,28 +200,20 @@ fn lacp_state(data: &[u8], kind: u8) -> Option<(u8, &[u8])> {
 }
 
 fn isl(bytes: &[u8]) -> Option<Fields> {
-    let (header, body) = bytes.split_first_chunk::<26>()?;
-    let media_user = *header.get(5)?;
-    if media_user >> 4 != 0 || header.get(14..20)? != [170, 170, 3, 0, 0, 12] {
-        return None;
-    }
-    let length = isl_inner_length(header, body)?;
-    Some(Fields::from([
-        ("isl.inner_length", length.into()),
-        ("isl.user", media_user.into()),
-        ("isl.bpdu", u64::from(header.get(21)? & 1)),
-    ]))
-}
-
-fn isl_inner_length(header: &[u8; 26], body: &[u8]) -> Option<u16> {
+    let header = crate::isl::decode_isl_header(bytes).ok()?;
+    let body = bytes.get(crate::isl::ISL_HEADER_LEN..)?;
     // The length includes the ISL suffix and the encapsulated Ethernet FCS
-    let length = u16::from_be_bytes(header.get(12..14)?.try_into().ok()?).checked_sub(12)?;
+    let length = header.length.checked_sub(crate::isl::ISL_SUFFIX_LEN)?;
     if !(64..=24575).contains(&length) {
         return None;
     }
     let inner = body.get(..usize::from(length))?;
     l2_core::decode(inner.get(..inner.len() - 4)?).ok()?;
-    Some(length)
+    Some(Fields::from([
+        ("isl.inner_length", length.into()),
+        ("isl.user", header.user().into()),
+        ("isl.bpdu", u64::from(header.bpdu())),
+    ]))
 }
 
 fn internet(kind: u16, data: &[u8]) -> Option<Fields> {
