@@ -250,7 +250,7 @@ impl AssessmentSession {
     fn evaluate_check(&self, check: CheckKind, complete: bool) -> CheckResult {
         let evidence = self.collect_check_evidence(check);
         let mut limitations = self.lifecycle_limitations();
-        let physical_gated = crate::descriptor(check).physical_integration_gated();
+        let physical_gated = !self.qualification.qualifies(check);
         if physical_gated {
             limitations.push(String::from(
                 "physical qualification for this descriptor's integration is incomplete",
@@ -328,15 +328,18 @@ impl AssessmentSession {
             limitations.push(String::from("the selected check has no planned stimulus"));
             return (AssessmentStatus::Inconclusive, false);
         }
-        if evidence.planned.iter().any(|stimulus| {
-            self.plan.arp_announcement(stimulus.sequence()).is_none()
-                && self
-                    .plan
-                    .commitment(stimulus.sequence())
-                    .is_none_or(|commitment| {
-                        commitment.subject() == CommitmentSubject::UnboundFrameClaim
-                    })
-        }) {
+        // Unqualified replay claims cannot assert semantic stimulus binding
+        if physical_gated
+            && evidence.planned.iter().any(|stimulus| {
+                self.plan.arp_announcement(stimulus.sequence()).is_none()
+                    && self
+                        .plan
+                        .commitment(stimulus.sequence())
+                        .is_none_or(|commitment| {
+                            commitment.subject() == CommitmentSubject::UnboundFrameClaim
+                        })
+            })
+        {
             limitations.push(String::from(
                 "one or more planned stimuli lack check-specific semantic binding",
             ));

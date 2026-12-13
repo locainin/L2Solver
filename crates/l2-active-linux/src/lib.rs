@@ -23,6 +23,10 @@ pub mod ethernet_capabilities;
 #[cfg(target_os = "linux")]
 pub mod ndp;
 
+/// Bounded on-path assessment bridge backed by the isolated Linux ARP lab
+#[cfg(target_os = "linux")]
+pub mod onpath;
+
 #[cfg(target_os = "linux")]
 mod pin;
 
@@ -84,6 +88,12 @@ pub use arp_lab::run_supervisor as run_arp_lab_supervisor;
 
 #[cfg(target_os = "linux")]
 pub use arp_lab::{ArpLabCompletion, ArpLabEvidence, ArpLabReport, ArpLabRun, run_arp_lab};
+
+#[cfg(target_os = "linux")]
+pub use onpath::{
+    ArpLabOutcome, ISOLATED_ARP_BACKEND, OnPathExecution, evaluate_arp_lab_outcome,
+    evaluate_arp_lab_run, run_isolated_arp_check, supports_isolated_arp_check,
+};
 
 pub use admission::select_arp_source;
 pub use discovery::{InterfaceInfo, Ipv4Assignment, discover, discover_until};

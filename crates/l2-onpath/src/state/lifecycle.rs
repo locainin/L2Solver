@@ -12,7 +12,7 @@ use crate::{
 };
 
 use super::{
-    AssessmentSession,
+    AssessmentSession, ExecutionQualification,
     support::{CanaryKey, receipt_is_new},
     validate_cleanup_reserve,
 };
@@ -40,11 +40,22 @@ pub enum AssessmentPhase {
     CleanupRecorded,
 }
 impl AssessmentSession {
-    /// Start a session in the precheck gate
+    /// Start a replay-only session in the precheck gate
     #[must_use]
     pub fn new(plan: &AssessmentPlan, timebase: BudgetTimebase) -> Self {
+        Self::with_qualification(plan, timebase, ExecutionQualification::ReplayOnly)
+    }
+
+    /// Start a session in the precheck gate with explicit execution qualification
+    #[must_use]
+    pub fn with_qualification(
+        plan: &AssessmentPlan,
+        timebase: BudgetTimebase,
+        qualification: ExecutionQualification,
+    ) -> Self {
         Self {
             plan: plan.clone(),
+            qualification,
             phase: AssessmentPhase::Created,
             precheck: None,
             originals: BTreeMap::new(),
@@ -65,6 +76,12 @@ impl AssessmentSession {
     #[must_use]
     pub const fn plan(&self) -> &AssessmentPlan {
         &self.plan
+    }
+
+    /// Return the execution qualification bound to this session
+    #[must_use]
+    pub const fn qualification(&self) -> ExecutionQualification {
+        self.qualification
     }
 
     /// Return the current ordered lifecycle phase
