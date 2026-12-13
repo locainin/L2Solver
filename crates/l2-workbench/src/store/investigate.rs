@@ -8,6 +8,8 @@ use serde::Serialize;
 use std::collections::HashSet;
 
 const FLOW_SELECTION_RECEIPT_SCHEMA_VERSION: u64 = 2;
+// Keep sorted index cohorts below the measured one-eighth crossover
+const COHORT_INDEX_DENSITY_DIVISOR: u64 = 16;
 
 struct SelectedFlowSource {
     flow_ids: Vec<i64>,
@@ -57,8 +59,9 @@ impl Store {
     /// Rejects empty selections, missing flows, cross-source cohorts, damaged ranges, and invalid evidence
     pub fn investigate_flows(&self, flow_ids: &[i64], limits: Limits) -> Result<BuildResult> {
         let selection = self.select_flow_sources(flow_ids)?;
+        let sparse_flow = self.sparse_single_flow(&selection)?;
         let (records, total, retention_limits) =
-            self.retain_flow_cohort(&selection.source, &selection.flow_ids, limits)?;
+            self.retain_flow_cohort(&selection.source, &selection.flow_ids, sparse_flow, limits)?;
         let retained = u64::try_from(records.len())?;
         let omitted = total - retained;
         let input = BuildInput {
@@ -179,10 +182,30 @@ impl Store {
         })
     }
 
+    fn sparse_single_flow(&self, selection: &SelectedFlowSource) -> Result<Option<i64>> {
+        let [flow] = selection.counts.as_slice() else {
+            return Ok(None);
+        };
+        // Dense selections keep the source-order plan, which already scans their natural prefix
+        if flow.packet_records > selection.source.packets / 2 || !self.has_packet_flow_index()? {
+            return Ok(None);
+        }
+        Ok(Some(flow.flow_id))
+    }
+
+    fn has_packet_flow_index(&self) -> Result<bool> {
+        Ok(self.connection.query_row(
+            "SELECT EXISTS(SELECT 1 FROM sqlite_schema WHERE type='index' AND name='packets_flow' AND tbl_name='packets')",
+            [],
+            |row| row.get(0),
+        )?)
+    }
+
     fn retain_flow_cohort(
         &self,
         source: &super::Source,
         flow_ids: &[i64],
+        sparse_flow: Option<i64>,
         limits: Limits,
     ) -> Result<(Vec<Record>, u64, Vec<RecordRetentionLimit>)> {
         let mut file = packets::source_file(&self.sources.path(), &source.source_id)?;
@@ -191,7 +214,7 @@ impl Store {
         let mut records = Vec::new();
         let mut retention_limits = Vec::new();
         // The union query is capture ordered, so each budget keeps one source-order prefix
-        let total = self.visit_flow_cohort_packets(&source.source_id, flow_ids, |packet| {
+        let mut retain_packet = |packet: super::Packet| {
             let frame_count = u64::try_from(records.len())?;
             let frame_limit_hit = frame_count == limits.frames;
             let byte_limit_hit = packet.range.length > byte_limit - retained_bytes;
@@ -215,14 +238,51 @@ impl Store {
                 frame,
             });
             Ok(true)
-        })?;
+        };
+        let total = if let Some(flow) = sparse_flow {
+            self.visit_sparse_flow_packets(&source.source_id, flow, &mut retain_packet)?
+        } else {
+            self.visit_flow_cohort_packets(
+                &source.source_id,
+                flow_ids,
+                Some(limits),
+                &mut retain_packet,
+            )?
+        };
         Ok((records, total, retention_limits))
+    }
+
+    fn visit_sparse_flow_packets(
+        &self,
+        source_id: &str,
+        flow: i64,
+        mut visitor: impl FnMut(super::Packet) -> Result<bool>,
+    ) -> Result<u64> {
+        let parameters = rusqlite::params![flow, source_id];
+        let total: u64 = self
+            .connection
+            .prepare_cached(
+                "SELECT COUNT(*) FROM sources s CROSS JOIN packets p INDEXED BY packets_flow ON p.source=s.id WHERE s.sha256=?2 AND p.flow=?1",
+            )?
+            .query_row(parameters, |row| row.get(0))?;
+        let mut statement = self.connection.prepare_cached(
+            "SELECT s.sha256,p.number,p.offset,p.length,p.flow FROM sources s CROSS JOIN packets p INDEXED BY packets_flow ON p.source=s.id WHERE s.sha256=?2 AND p.flow=?1 ORDER BY p.number",
+        )?;
+        let mut rows = statement.query(rusqlite::params![flow, source_id])?;
+        while let Some(row) = rows.next()? {
+            if !visitor(packets::packet_row(row)?)? {
+                break;
+            }
+        }
+        Ok(total)
     }
 
     pub(super) fn visit_flow_cohort_packets(
         &self,
         source_id: &str,
         flow_ids: &[i64],
+        // None is reserved for visitors that consume every selected row
+        limits: Option<Limits>,
         mut visitor: impl FnMut(super::Packet) -> Result<bool>,
     ) -> Result<u64> {
         // A temporary table avoids a variable-count limit while keeping SQLite's sort file-backed
@@ -236,14 +296,49 @@ impl Store {
                     [flow],
                 )?;
             }
-            let total: u64 = self.connection.query_row(
-                "SELECT COUNT(*) FROM packets p JOIN sources s ON s.id=p.source JOIN temp.l2_workbench_cohort_flows f ON f.id=p.flow WHERE s.sha256=?1",
-                [source_id],
-                |row| row.get(0),
-            )?;
-            let mut statement = self.connection.prepare(
-                "SELECT s.sha256,p.number,p.offset,p.length,p.flow FROM packets p JOIN sources s ON s.id=p.source JOIN temp.l2_workbench_cohort_flows f ON f.id=p.flow WHERE s.sha256=?1 ORDER BY p.number",
-            )?;
+            let indexed = self.has_packet_flow_index()?;
+            let (source_packets, source_bytes): (u64, u64) = if indexed {
+                self.connection.query_row(
+                    "SELECT COALESCE(MAX(packets),0),COALESCE(MAX(bytes),0) FROM sources WHERE sha256=?1",
+                    [source_id],
+                    |row| Ok((row.get(0)?, row.get(1)?)),
+                )?
+            } else {
+                (0, 0)
+            };
+            // Many selected flows favor a source scan over individual index lookups
+            let indexable = indexed
+                && u64::try_from(flow_ids.len())? <= source_packets / COHORT_INDEX_DENSITY_DIVISOR;
+            let count_query = if indexable {
+                "SELECT COUNT(*) FROM sources s CROSS JOIN temp.l2_workbench_cohort_flows f CROSS JOIN packets p INDEXED BY packets_flow ON p.source=s.id AND p.flow=f.id WHERE s.sha256=?1"
+            } else {
+                "SELECT COUNT(*) FROM packets p JOIN sources s ON s.id=p.source JOIN temp.l2_workbench_cohort_flows f ON f.id=p.flow WHERE s.sha256=?1"
+            };
+            // Count source-local records before a limited visitor can stop early
+            let total: u64 = self
+                .connection
+                .query_row(count_query, [source_id], |row| row.get(0))?;
+            // Sorting a prefix is wasted work, so use the index only when all records fit
+            let sparse = indexable
+                && total <= source_packets / COHORT_INDEX_DENSITY_DIVISOR
+                && match limits {
+                    None => true,
+                    Some(limits) => {
+                        // The source size or the maximum frame size can prove the byte budget fits
+                        total <= limits.frames
+                            && total <= u64::try_from(limits.units)?
+                            && (source_bytes <= u64::try_from(limits.bytes)?
+                                || total
+                                    <= u64::try_from(limits.bytes / l2_capture::MAX_FRAME_LENGTH)?)
+                    }
+                };
+            // Dense selections keep their natural source order without an extra sort
+            let query = if sparse {
+                "SELECT s.sha256,p.number,p.offset,p.length,p.flow FROM sources s CROSS JOIN temp.l2_workbench_cohort_flows f CROSS JOIN packets p INDEXED BY packets_flow ON p.source=s.id AND p.flow=f.id WHERE s.sha256=?1 ORDER BY p.number"
+            } else {
+                "SELECT s.sha256,p.number,p.offset,p.length,p.flow FROM packets p JOIN sources s ON s.id=p.source JOIN temp.l2_workbench_cohort_flows f ON f.id=p.flow WHERE s.sha256=?1 ORDER BY p.number"
+            };
+            let mut statement = self.connection.prepare(query)?;
             let mut rows = statement.query([source_id])?;
             while let Some(row) = rows.next()? {
                 if !visitor(packets::packet_row(row)?)? {
@@ -379,9 +474,7 @@ fn flow_prefix_end(store: &Store, flow: i64, prefix_records: u64) -> Result<u32>
     if prefix_records == 0 {
         return Ok(0);
     }
-    let offset = prefix_records
-        .checked_sub(1)
-        .ok_or_else(|| invalid("retained flow prefix offset underflowed"))?;
+    let offset = prefix_records - 1;
     Ok(store.connection.query_row(
         "SELECT number FROM packets WHERE flow=?1 ORDER BY number LIMIT 1 OFFSET ?2",
         rusqlite::params![flow, i64::try_from(offset)?],
@@ -481,15 +574,14 @@ fn build_flow_page(
         flow_selected_records: request.total_records,
         prefix_records_skipped: request.prefix_records,
         selected_records,
-        retained_records: selected_records,
-        omitted_records: 0,
     };
     // Keep page and selection receipts before optional analysis can exhaust Case quotas
     let mut initial = initial_store_case(source, budget)?;
     add_flow_page_evidence(&mut initial, source, metadata)?;
     let mut result =
         build_selected_with_case(input, selected_records, request.limits, initial.case)?;
-    let retained_records = capture_summary_retained_records(&result)?;
+    let retained_records = capture_summary_retained_records(&result)
+        .ok_or_else(|| invalid("flow page is missing its retained record count"))?;
     if retained_records != selected_records {
         return Err(invalid(
             "bounded flow page did not retain every selected record",
@@ -557,8 +649,6 @@ struct FlowPageMetadata {
     flow_selected_records: u64,
     prefix_records_skipped: u64,
     selected_records: u64,
-    retained_records: u64,
-    omitted_records: u64,
 }
 
 fn add_flow_page_evidence(
@@ -566,24 +656,23 @@ fn add_flow_page_evidence(
     source: &super::Source,
     metadata: FlowPageMetadata,
 ) -> Result<()> {
-    let retention_limits: [RecordRetentionLimit; 0] = [];
-    let requested_flows = [metadata.flow];
-    let selected_flows = [metadata.flow];
+    let flows = [metadata.flow];
     let flow_counts = [FlowContribution {
         flow_id: metadata.flow,
         packet_records: metadata.selected_records,
     }];
+    // Each page must retain every selected record or the analysis returns an error
     add_flow_evidence(
         result,
         &FlowEvidence {
-            requested_flows: &requested_flows,
-            selected_flows: &selected_flows,
+            requested_flows: &flows,
+            selected_flows: &flows,
             flow_counts: &flow_counts,
             source_id: &source.source_id,
             total: metadata.selected_records,
-            retained: metadata.retained_records,
-            omitted: metadata.omitted_records,
-            retention_limits: &retention_limits,
+            retained: metadata.selected_records,
+            omitted: 0,
+            retention_limits: &[],
         },
     )?;
     result.case.add_node(
@@ -598,14 +687,14 @@ fn add_flow_page_evidence(
             "flow_selected_records": metadata.flow_selected_records,
             "prefix_records_skipped": metadata.prefix_records_skipped,
             "selected_records": metadata.selected_records,
-            "retained_records": metadata.retained_records,
-            "omitted_records": metadata.omitted_records,
+            "retained_records": metadata.selected_records,
+            "omitted_records": 0,
         }),
     )?;
     Ok(())
 }
 
-fn capture_summary_retained_records(result: &BuildResult) -> Result<u64> {
+pub(super) fn capture_summary_retained_records(result: &BuildResult) -> Option<u64> {
     result
         .case
         .nodes()
@@ -613,7 +702,6 @@ fn capture_summary_retained_records(result: &BuildResult) -> Result<u64> {
         .find(|node| node.kind == "capture_summary")
         .and_then(|node| node.details.get("retained_frames"))
         .and_then(serde_json::Value::as_u64)
-        .ok_or_else(|| invalid("flow page is missing its retained record count"))
 }
 
 fn add_flow_evidence(result: &mut BuildResult, evidence: &FlowEvidence<'_>) -> Result<()> {
@@ -646,57 +734,46 @@ fn add_flow_evidence(result: &mut BuildResult, evidence: &FlowEvidence<'_>) -> R
 fn flow_selection_details(
     evidence: &FlowEvidence<'_>,
 ) -> serde_json::Map<String, serde_json::Value> {
-    let mut details = serde_json::Map::new();
-    details.insert("representation".to_owned(), serde_json::json!("json_blob"));
-    details.insert(
-        "receipt_schema_version".to_owned(),
-        serde_json::json!(FLOW_SELECTION_RECEIPT_SCHEMA_VERSION),
-    );
-    details.insert(
-        "flow_count".to_owned(),
-        serde_json::json!(evidence.selected_flows.len()),
-    );
-    details.insert(
-        "requested_flow_count".to_owned(),
-        serde_json::json!(evidence.requested_flows.len()),
-    );
-    details.insert(
-        "duplicate_flow_selections_removed".to_owned(),
-        serde_json::json!(evidence.requested_flows.len() - evidence.selected_flows.len()),
-    );
-    details.insert(
-        "selected_records".to_owned(),
-        serde_json::json!(evidence.total),
-    );
-    details.insert(
-        "retained_input_records".to_owned(),
-        serde_json::json!(evidence.retained),
-    );
-    details.insert(
-        "omitted_records".to_owned(),
-        serde_json::json!(evidence.omitted),
-    );
     let retention_status = if evidence.omitted == 0 {
         RecordRetentionStatus::Complete
     } else {
         RecordRetentionStatus::ResourceTruncatedPrefix
     };
-    details.insert(
-        "retention_status".to_owned(),
-        serde_json::json!(retention_status),
-    );
-    details.insert(
-        "retention_limits".to_owned(),
-        serde_json::json!(evidence.retention_limits),
-    );
-    details.insert(
-        "source_id".to_owned(),
-        serde_json::json!(evidence.source_id),
-    );
-    details.insert(
-        "predicate".to_owned(),
-        serde_json::json!(FLOW_SELECTION_PREDICATE),
-    );
+    let mut details: serde_json::Map<String, serde_json::Value> = [
+        ("representation", serde_json::json!("json_blob")),
+        (
+            "receipt_schema_version",
+            serde_json::json!(FLOW_SELECTION_RECEIPT_SCHEMA_VERSION),
+        ),
+        (
+            "flow_count",
+            serde_json::json!(evidence.selected_flows.len()),
+        ),
+        (
+            "requested_flow_count",
+            serde_json::json!(evidence.requested_flows.len()),
+        ),
+        (
+            "duplicate_flow_selections_removed",
+            serde_json::json!(evidence.requested_flows.len() - evidence.selected_flows.len()),
+        ),
+        ("selected_records", serde_json::json!(evidence.total)),
+        (
+            "retained_input_records",
+            serde_json::json!(evidence.retained),
+        ),
+        ("omitted_records", serde_json::json!(evidence.omitted)),
+        ("retention_status", serde_json::json!(retention_status)),
+        (
+            "retention_limits",
+            serde_json::json!(evidence.retention_limits),
+        ),
+        ("source_id", serde_json::json!(evidence.source_id)),
+        ("predicate", serde_json::json!(FLOW_SELECTION_PREDICATE)),
+    ]
+    .into_iter()
+    .map(|(key, value)| (key.to_owned(), value))
+    .collect();
     if let [flow_id] = evidence.requested_flows {
         details.insert("flow_id".to_owned(), serde_json::json!(flow_id));
     }

@@ -1,9 +1,10 @@
 use super::{frames, support::capture, vlan};
 use l2_workbench::{
-    evidence::{Case, ReceiptVerificationLimits, verify_index_flow_selection},
+    evidence::{Case, Node, ReceiptVerificationLimits, SourceRange, verify_index_flow_selection},
     reconstruction::Limits,
     store::{Options, Store},
 };
+use rusqlite::{Connection, params};
 use serde_json::json;
 use std::{error::Error, io::Cursor};
 
@@ -23,6 +24,350 @@ fn flow_id(store: &Store, source: &str, packet: u32) -> Result<i64, Box<dyn Erro
         .ok_or_else(|| "packet has no indexed flow".into())
 }
 
+fn flow_selection(case: &Case) -> Result<&Node, Box<dyn Error>> {
+    case.nodes()
+        .iter()
+        .find(|node| node.kind == "index_flow_selection")
+        .ok_or_else(|| "flow selection evidence is missing".into())
+}
+
+fn sparse_records() -> Result<Vec<l2_capture::CapturedFrame>, Box<dyn Error>> {
+    let mut packets = vec![
+        frames::tcp_ports(false, (40_000, 8_000), 100, 2, b"first")?,
+        frames::tcp_ports(false, (41_000, 8_000), 100, 2, b"other")?,
+        frames::tcp_ports(false, (40_000, 8_000), 105, 0x10, b"last")?,
+    ];
+    for port in 41_001..=41_048 {
+        packets.push(frames::tcp_ports(false, (port, 8_000), 100, 2, b"other")?);
+    }
+    Ok(packets)
+}
+
+#[test]
+fn single_flow_prefix() -> Result<(), Box<dyn Error>> {
+    let temporary = tempfile::tempdir()?;
+    let frames = sparse_records()?;
+    let mut store = Store::create(temporary.path(), Options::default())?;
+    let source = store.ingest("sparse.pcap", Cursor::new(capture(&frames)?))?;
+    let flow = flow_id(&store, &source.source_id, 1)?;
+    let first = frames.first().ok_or("first frame missing")?;
+    let second = frames.get(1).ok_or("second frame missing")?;
+    let third = frames.get(2).ok_or("third frame missing")?;
+    let expected = [
+        SourceRange {
+            source: source.source_id.clone(),
+            packet: Some(1),
+            offset: 40,
+            length: u64::try_from(first.bytes().len())?,
+        },
+        SourceRange {
+            source: source.source_id,
+            packet: Some(3),
+            offset: 72 + u64::try_from(first.bytes().len() + second.bytes().len())?,
+            length: u64::try_from(third.bytes().len())?,
+        },
+    ];
+    for (limits, retained, reasons) in [
+        (Limits::default(), 2, json!([])),
+        (
+            Limits {
+                frames: 1,
+                units: 1,
+                ..Limits::default()
+            },
+            1,
+            json!(["frames", "units"]),
+        ),
+        (
+            Limits {
+                bytes: first.bytes().len(),
+                ..Limits::default()
+            },
+            1,
+            json!(["bytes"]),
+        ),
+    ] {
+        let result = store.investigate_flows(&[flow, flow], limits)?;
+        let case = Case::from_json(&result.case.to_json()?)?;
+        case.validate()?;
+        assert_single_receipt(&case, flow, retained, &reasons)?;
+        let ranges = case
+            .nodes()
+            .iter()
+            .filter(|node| node.kind == "packet")
+            .flat_map(|node| node.ranges.iter().cloned())
+            .collect::<Vec<_>>();
+        assert_eq!(
+            Some(ranges.as_slice()),
+            expected.get(..usize::try_from(retained)?)
+        );
+        assert_eq!(result.complete, retained == 2);
+    }
+    Ok(())
+}
+
+fn assert_single_receipt(
+    case: &Case,
+    flow: i64,
+    retained: u64,
+    reasons: &serde_json::Value,
+) -> Result<(), Box<dyn Error>> {
+    let selection = flow_selection(case)?;
+    let receipt =
+        verify_index_flow_selection(case, selection.id, ReceiptVerificationLimits::default())?;
+    let blob = case
+        .blobs()
+        .iter()
+        .find(|blob| Some(blob.id.as_str()) == selection.blob.as_deref())
+        .ok_or("selection receipt blob missing")?;
+    let content: serde_json::Value = serde_json::from_slice(&blob.bytes)?;
+    assert!(receipt.verified);
+    assert_eq!((receipt.requested_flow_count, receipt.flow_count), (2, 1));
+    assert_eq!(
+        content.get("requested_flow_ids"),
+        Some(&json!([flow, flow]))
+    );
+    assert_eq!(
+        content.get("flow_contributions"),
+        Some(&json!([{"flow_id": flow, "packet_records": 2}]))
+    );
+    assert_eq!(
+        (
+            receipt.selected_records,
+            receipt.retained_input_records,
+            receipt.omitted_records
+        ),
+        (2, retained, 2 - retained)
+    );
+    assert_eq!(selection.details.get("retention_limits"), Some(reasons));
+    Ok(())
+}
+
+#[test]
+fn flow_source() -> Result<(), Box<dyn Error>> {
+    let temporary = tempfile::tempdir()?;
+    let mut store = Store::create(temporary.path(), Options::default())?;
+    let source = store.ingest("first.pcap", Cursor::new(capture(&sparse_records()?)?))?;
+    let other_frames = (45_000..45_005)
+        .map(|port| frames::tcp_ports(false, (port, 8_000), 100, 2, b"foreign"))
+        .collect::<Result<Vec<_>, _>>()?;
+    let other = store.ingest("other.pcap", Cursor::new(capture(&other_frames)?))?;
+    let flow = flow_id(&store, &source.source_id, 1)?;
+    let second = flow_id(&store, &source.source_id, 2)?;
+    let third = flow_id(&store, &source.source_id, 4)?;
+    let original = flow_id(&store, &other.source_id, 5)?;
+    let connection = Connection::open(temporary.path().join("index.sqlite"))?;
+    let update = "UPDATE packets SET flow=?1 WHERE source=(SELECT id FROM sources WHERE sha256=?2) AND number=5";
+    let limits = Limits {
+        frames: 1,
+        ..Limits::default()
+    };
+    let packet = store.packet(&source.source_id, 1)?;
+    let update_offset = "UPDATE packets SET offset=?1 WHERE source=(SELECT id FROM sources WHERE sha256=?2) AND number=1";
+    for (flows, selected) in [
+        (vec![flow], 2),
+        (vec![second, flow, second], 3),
+        (vec![flow, second, third], 4),
+    ] {
+        assert_eq!(
+            connection.execute(update, params![flow, other.source_id])?,
+            1
+        );
+        let error = store
+            .investigate_flows(&flows, limits)
+            .err()
+            .ok_or("foreign membership must fail")?;
+        assert!(
+            error.to_string().contains(
+                "selected flow counts disagree with the source-local cohort packet count"
+            )
+        );
+        assert_eq!(
+            connection.execute(update, params![original, other.source_id])?,
+            1
+        );
+        let result = store.investigate_flows(&flows, limits)?;
+        assert_retained_prefix(&result.case, selected)?;
+
+        assert_eq!(
+            connection.execute(update_offset, params![source.bytes, source.source_id])?,
+            1
+        );
+        let error = store
+            .investigate_flows(&flows, Limits::default())
+            .err()
+            .ok_or("damaged range must fail")?;
+        assert!(
+            error
+                .to_string()
+                .contains("indexed frame range exceeds its retained source")
+        );
+        assert_eq!(
+            connection.execute(
+                update_offset,
+                params![packet.range.offset, source.source_id]
+            )?,
+            1
+        );
+        let result = store.investigate_flows(&flows, Limits::default())?;
+        assert!(result.complete);
+    }
+    assert_byte_limits(
+        &store,
+        &connection,
+        &source.source_id,
+        source.bytes,
+        &[second, flow, second],
+    )?;
+    Ok(())
+}
+
+fn assert_retained_prefix(case: &Case, selected: u64) -> Result<(), Box<dyn Error>> {
+    let selection = flow_selection(case)?;
+    let receipt =
+        verify_index_flow_selection(case, selection.id, ReceiptVerificationLimits::default())?;
+    assert!(receipt.verified);
+    assert_eq!(
+        (
+            receipt.selected_records,
+            receipt.retained_input_records,
+            receipt.omitted_records
+        ),
+        (selected, 1, selected - 1)
+    );
+    let packets = case
+        .nodes()
+        .iter()
+        .filter(|node| node.kind == "packet")
+        .filter_map(|node| {
+            node.details
+                .get("record")
+                .and_then(serde_json::Value::as_u64)
+        })
+        .collect::<Vec<_>>();
+    assert_eq!(packets, [1]);
+    Ok(())
+}
+
+fn assert_byte_limits(
+    store: &Store,
+    connection: &Connection,
+    source: &str,
+    source_bytes: u64,
+    flows: &[i64],
+) -> Result<(), Box<dyn Error>> {
+    let first = store.packet(source, 1)?;
+    let third = store.packet(source, 3)?;
+    let selected_bytes = (1..=3).try_fold(0_u64, |total, number| {
+        Ok::<_, Box<dyn Error>>(total + store.packet(source, number)?.range.length)
+    })?;
+    assert!(selected_bytes < source_bytes);
+    for (bytes, retained, hash) in [
+        (
+            first.range.length,
+            1,
+            "df2f1993b09015732e0a89e992b7ebcf67b9c82a0a1b1f7319eeb318708a234c",
+        ),
+        (
+            selected_bytes,
+            3,
+            "350f7bad2417db395ee6a9e181fbc3f9d5c45f0968500df2ea175683241dd884",
+        ),
+    ] {
+        let limits = Limits {
+            bytes: usize::try_from(bytes)?,
+            ..Limits::default()
+        };
+        let result = store.investigate_flows(flows, limits)?;
+        let selection = flow_selection(&result.case)?;
+        let receipt = verify_index_flow_selection(
+            &result.case,
+            selection.id,
+            ReceiptVerificationLimits::default(),
+        )?;
+        assert!(receipt.verified);
+        assert_eq!(
+            (
+                receipt.selected_records,
+                receipt.retained_input_records,
+                receipt.omitted_records
+            ),
+            (3, retained, 3 - retained)
+        );
+        assert_eq!(result.complete, retained == 3);
+        assert_eq!(
+            selection.details.get("retention_limits"),
+            Some(&if retained == 1 {
+                json!(["bytes"])
+            } else {
+                json!([])
+            })
+        );
+        let case = result.case.to_json()?;
+        assert_eq!(l2_workbench::sha256(&case), hash);
+        if retained == 1 {
+            // An unread damaged row must not change the retained prefix
+            let update = "UPDATE packets SET length=?1 WHERE source=(SELECT id FROM sources WHERE sha256=?2) AND number=3";
+            assert_eq!(connection.execute(update, params![i64::MAX, source])?, 1);
+            assert_eq!(
+                store.investigate_flows(flows, limits)?.case.to_json()?,
+                case
+            );
+            assert_eq!(
+                connection.execute(update, params![third.range.length, source])?,
+                1
+            );
+        }
+    }
+    let full = store.investigate_flows(flows, Limits::default())?;
+    assert_eq!(
+        l2_workbench::sha256(&full.case.to_json()?),
+        "64d9ea068261c3cca2d8c33143b7491787a23cfae6378721addabccc445b4375"
+    );
+    Ok(())
+}
+
+#[test]
+fn flow_no_index() -> Result<(), Box<dyn Error>> {
+    let temporary = tempfile::tempdir()?;
+    let mut store = Store::create(temporary.path(), Options::default())?;
+    let source = store.ingest("sparse.pcap", Cursor::new(capture(&sparse_records()?)?))?;
+    store.ingest(
+        "other.pcap",
+        Cursor::new(capture(&[frames::tcp_ports(
+            false,
+            (45_000, 8_000),
+            100,
+            2,
+            b"other source",
+        )?])?),
+    )?;
+    let flow = flow_id(&store, &source.source_id, 1)?;
+    let second = flow_id(&store, &source.source_id, 2)?;
+    let third = flow_id(&store, &source.source_id, 4)?;
+    let selections = [
+        vec![flow],
+        vec![second, flow, second],
+        vec![flow, second, third],
+    ];
+    let expected = selections
+        .iter()
+        .map(|flows| {
+            Ok(store
+                .investigate_flows(flows, Limits::default())?
+                .case
+                .to_json()?)
+        })
+        .collect::<Result<Vec<_>, Box<dyn Error>>>()?;
+    let connection = Connection::open(temporary.path().join("index.sqlite"))?;
+    connection.execute_batch("DROP INDEX packets_flow; DROP INDEX packets_flow_direction")?;
+    for (flows, expected) in selections.iter().zip(expected) {
+        let actual = store.investigate_flows(flows, Limits::default())?;
+        assert_eq!(actual.case.to_json()?, expected);
+    }
+    Ok(())
+}
+
 #[test]
 fn large_flow_bounded_node_details() -> Result<(), Box<dyn Error>> {
     let temporary = tempfile::tempdir()?;
@@ -37,12 +382,7 @@ fn large_flow_bounded_node_details() -> Result<(), Box<dyn Error>> {
 
     let result = store.investigate_flows(&flow_ids, Limits::default())?;
 
-    let selection = result
-        .case
-        .nodes()
-        .iter()
-        .find(|node| node.kind == "index_flow_selection")
-        .ok_or("flow selection evidence is missing")?;
+    let selection = flow_selection(&result.case)?;
     assert_eq!(selection.details.get("flow_count"), Some(&json!(128)));
     assert_eq!(
         selection.details.get("requested_flow_count"),
@@ -99,12 +439,7 @@ fn selected_flow_capture_provenance() -> Result<(), Box<dyn Error>> {
     let second_flow = flow_id(&store, &source.source_id, 2)?;
 
     let result = store.investigate_flows(&[second_flow, first_flow], Limits::default())?;
-    let selection = result
-        .case
-        .nodes()
-        .iter()
-        .find(|node| node.kind == "index_flow_selection")
-        .ok_or("flow selection evidence node is missing")?;
+    let selection = flow_selection(&result.case)?;
     assert_eq!(selection.details.get("selected_records"), Some(&json!(3)));
     assert_eq!(
         selection.details.get("retained_input_records"),
@@ -149,36 +484,6 @@ fn selected_flow_capture_provenance() -> Result<(), Box<dyn Error>> {
     assert_eq!(packets, [1, 2, 3]);
     assert!(result.complete);
     assert_eq!(result.case.sources().len(), 1);
-    Ok(())
-}
-
-#[test]
-fn repeated_flow_not_duplicate_packet() -> Result<(), Box<dyn Error>> {
-    let temporary = tempfile::tempdir()?;
-    let first_capture = three_flow_records()?;
-    let mut store = Store::create(temporary.path(), Options::default())?;
-    let source = store.ingest("duplicate-selection.pcap", Cursor::new(first_capture))?;
-    let flow = flow_id(&store, &source.source_id, 1)?;
-
-    let result = store.investigate_flows(&[flow, flow], Limits::default())?;
-    let packet_record_count = result
-        .case
-        .nodes()
-        .iter()
-        .filter(|node| node.kind == "packet")
-        .count();
-    assert_eq!(packet_record_count, 2);
-    let selection = result
-        .case
-        .nodes()
-        .iter()
-        .find(|node| node.kind == "index_flow_selection")
-        .ok_or("flow selection evidence node is missing")?;
-    assert_eq!(selection.details.get("selected_records"), Some(&json!(2)));
-    assert_eq!(
-        selection.details.get("duplicate_flow_selections_removed"),
-        Some(&json!(1))
-    );
     Ok(())
 }
 
@@ -310,35 +615,40 @@ fn visitor_error_cleans_spools() -> Result<(), Box<dyn Error>> {
 }
 
 #[test]
-fn generated_receipts_verify_after_persistence() -> Result<(), Box<dyn Error>> {
+fn generated_receipts() -> Result<(), Box<dyn Error>> {
     let temporary = tempfile::tempdir()?;
     let mut store = Store::create(temporary.path(), Options::default())?;
     let source = store.ingest("receipt.pcap", Cursor::new(three_flow_records()?))?;
     let first_flow = flow_id(&store, &source.source_id, 1)?;
     let second_flow = flow_id(&store, &source.source_id, 2)?;
 
-    for (requested, limits, flow_count, selected, retained) in [
-        (vec![first_flow], Limits::default(), 1, 2, 2),
-        (vec![first_flow, first_flow], Limits::default(), 1, 2, 2),
+    for (requested, limits, flow_count, selected, retained, first_record) in [
+        (vec![first_flow], Limits::default(), 1, 2, 2, None),
+        (
+            vec![first_flow, first_flow],
+            Limits::default(),
+            1,
+            2,
+            2,
+            None,
+        ),
         (
             vec![second_flow, first_flow, second_flow],
             Limits {
                 frames: 1,
+                units: 1,
                 ..Limits::default()
             },
             2,
             3,
             1,
+            Some(1_u64),
         ),
     ] {
         let result = store.investigate_flows(&requested, limits)?;
         // Reload the generated case so raw detail validation is part of the production path
         let case = Case::from_json(&result.case.to_json()?)?;
-        let selection = case
-            .nodes()
-            .iter()
-            .find(|node| node.kind == "index_flow_selection")
-            .ok_or("flow selection receipt is missing")?;
+        let selection = flow_selection(&case)?;
         let report =
             verify_index_flow_selection(&case, selection.id, ReceiptVerificationLimits::default())?;
 
@@ -346,9 +656,36 @@ fn generated_receipts_verify_after_persistence() -> Result<(), Box<dyn Error>> {
         assert_eq!(report.source_id, source.source_id);
         assert_eq!(report.requested_flow_count, u64::try_from(requested.len())?);
         assert_eq!(report.flow_count, flow_count);
+        assert_eq!(
+            report.duplicate_flow_selections_removed,
+            u64::try_from(requested.len())? - flow_count
+        );
         assert_eq!(report.selected_records, selected);
         assert_eq!(report.retained_input_records, retained);
         assert_eq!(report.omitted_records, selected - retained);
+        assert_eq!(
+            u64::try_from(
+                case.nodes()
+                    .iter()
+                    .filter(|node| node.kind == "packet")
+                    .count()
+            )?,
+            retained
+        );
+        if let Some(first_record) = first_record {
+            assert!(!result.complete);
+            assert!(
+                case.limitations()
+                    .iter()
+                    .any(|limitation| limitation.contains('2') && limitation.contains("omitted"))
+            );
+            let packet = case
+                .nodes()
+                .iter()
+                .find(|node| node.kind == "packet")
+                .ok_or("first capture-order packet is missing")?;
+            assert_eq!(packet.details.get("record"), Some(&json!(first_record)));
+        }
     }
     Ok(())
 }
@@ -391,51 +728,6 @@ fn cross_source_flow_rejection() -> Result<(), Box<dyn Error>> {
 }
 
 #[test]
-fn retention_limits_union_omissions_prefix() -> Result<(), Box<dyn Error>> {
-    let temporary = tempfile::tempdir()?;
-    let capture = three_flow_records()?;
-    let mut store = Store::create(temporary.path(), Options::default())?;
-    let source = store.ingest("limited.pcap", Cursor::new(capture))?;
-    let first_flow = flow_id(&store, &source.source_id, 1)?;
-    let second_flow = flow_id(&store, &source.source_id, 2)?;
-    let limits = Limits {
-        frames: 1,
-        units: 1,
-        ..Limits::default()
-    };
-
-    let result = store.investigate_flows(&[second_flow, first_flow], limits)?;
-    assert!(!result.complete);
-    let selection = result
-        .case
-        .nodes()
-        .iter()
-        .find(|node| node.kind == "index_flow_selection")
-        .ok_or("flow selection evidence node is missing")?;
-    assert_eq!(selection.details.get("selected_records"), Some(&json!(3)));
-    assert_eq!(
-        selection.details.get("retained_input_records"),
-        Some(&json!(1))
-    );
-    assert_eq!(selection.details.get("omitted_records"), Some(&json!(2)));
-    assert!(
-        result
-            .case
-            .limitations()
-            .iter()
-            .any(|limitation| { limitation.contains('2') && limitation.contains("omitted") })
-    );
-    let packet = result
-        .case
-        .nodes()
-        .iter()
-        .find(|node| node.kind == "packet")
-        .ok_or("first capture-order packet is missing")?;
-    assert_eq!(packet.details.get("record"), Some(&json!(1)));
-    Ok(())
-}
-
-#[test]
 fn reconstruction_session_reported_packet_retention() -> Result<(), Box<dyn Error>> {
     let temporary = tempfile::tempdir()?;
     let capture = three_flow_records()?;
@@ -450,12 +742,7 @@ fn reconstruction_session_reported_packet_retention() -> Result<(), Box<dyn Erro
 
     let result = store.investigate_flows(&[first_flow, second_flow], limits)?;
     assert!(!result.complete);
-    let selection = result
-        .case
-        .nodes()
-        .iter()
-        .find(|node| node.kind == "index_flow_selection")
-        .ok_or("flow selection evidence node is missing")?;
+    let selection = flow_selection(&result.case)?;
     assert_eq!(
         selection.details.get("retained_input_records"),
         Some(&json!(3))

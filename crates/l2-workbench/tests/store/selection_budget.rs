@@ -42,7 +42,7 @@ fn assert_partial_scope(case: &Case, count: usize) -> Result<(), Box<dyn Error>>
 }
 
 #[test]
-fn saturated_selected_flow_keeps_scope_and_collection_receipts() -> Result<(), Box<dyn Error>> {
+fn saturated_selection_receipts() -> Result<(), Box<dyn Error>> {
     let frame = cooked_fixture::cooked(
         udp(false, &dns(false))?.bytes(),
         113,

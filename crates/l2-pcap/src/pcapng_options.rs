@@ -1,6 +1,6 @@
 //! Bounded, endian-aware PCAPNG option parsing
 
-use crate::header::ByteOrder;
+use crate::header::{ByteOrder, decode_u16, field};
 use crate::{Error, pcapng_model::PcapNgOption};
 
 const MAX_OPTIONS: u32 = 128;
@@ -78,8 +78,8 @@ fn option_span(bytes: &[u8], cursor: usize, order: ByteOrder) -> Result<OptionSp
             received: bytes.len(),
         });
     }
-    let code = read_u16(bytes, cursor, order)?;
-    let length = usize::from(read_u16(bytes, cursor + 2, order)?);
+    let code = decode_u16(field::<2>(bytes, cursor)?, order);
+    let length = usize::from(decode_u16(field::<2>(bytes, cursor + 2)?, order));
     // Advertised and aligned lengths are checked independently
     let value_end = header_end
         .checked_add(length)
@@ -310,23 +310,12 @@ const fn enhanced_packet_rule(code: u16) -> Option<OptionRule> {
     }
 }
 
-fn padded_length(length: usize) -> Result<usize, Error> {
-    // PCAPNG aligns options to four bytes without trusting wraparound
+pub fn padded_length(length: usize) -> Result<usize, Error> {
+    // PCAPNG aligns option and packet data to four bytes without wraparound
     length
         .checked_add(3)
         .map(|value| value & !3)
         .ok_or_else(|| Error::LengthOverflow {
             length: u32::try_from(length).unwrap_or(u32::MAX),
         })
-}
-
-fn read_u16(bytes: &[u8], offset: usize, order: ByteOrder) -> Result<u16, Error> {
-    let source = bytes
-        .get(offset..offset + 2)
-        .ok_or(Error::InvalidHeaderLayout)?;
-    let value: [u8; 2] = source.try_into().map_err(|_| Error::InvalidHeaderLayout)?;
-    Ok(match order {
-        ByteOrder::Little => u16::from_le_bytes(value),
-        ByteOrder::Big => u16::from_be_bytes(value),
-    })
 }

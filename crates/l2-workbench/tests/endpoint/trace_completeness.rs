@@ -1,6 +1,6 @@
 use super::{
-    capture_source_id, case_for_frames, reconstruct, synthetic_capture, synthetic_tcp_frames,
-    tcp_frame, trace_sendto,
+    capture_source_id, case_for_frames, reconstruct, support::strace_sendto_line,
+    synthetic_capture, synthetic_tcp_frames, tcp_frame, tcp_hello_trace, trace_sendto, udp_frame,
 };
 use l2_capture::{CaptureMetadata, CapturedFrame, InterfaceId};
 use l2_workbench::{
@@ -44,9 +44,7 @@ fn full_selection_match_unresolved() -> Result<(), Box<dyn Error>> {
     let (case, baseline) = synthetic_capture(false)?;
     let source = capture_source_id(&case)?;
     let frames = synthetic_tcp_frames(false)?;
-    let trace = parse_strace(
-        b"412 write(4<TCP:[192.0.2.10:40000->198.51.100.20:443]>, \"\\x48\\x45\\x4c\\x4c\\x4f\", 5) = 5\n",
-    )?;
+    let trace = tcp_hello_trace()?;
     let baseline_result = correlate_trace_with_capture(&trace, &baseline, &case, Some(source));
     assert_eq!(
         baseline_result.first().map(|result| result.status),
@@ -108,9 +106,7 @@ fn unprocessed_case_suffix_blocks_absence() -> Result<(), Box<dyn Error>> {
     let reconstruction = reconstructor.finish_for_source(source, u64::try_from(frames.len())?)?;
     assert!(reconstruction.complete);
 
-    let trace = parse_strace(
-        b"412 write(4<TCP:[192.0.2.10:40000->198.51.100.20:443]>, \"\\x48\\x45\\x4c\\x4c\\x4f\", 5) = 5\n",
-    )?;
+    let trace = tcp_hello_trace()?;
     let result = correlate_trace_with_capture(
         &trace,
         &reconstruction,
@@ -134,9 +130,7 @@ fn missing_source_suffix_blocks_absence() -> Result<(), Box<dyn Error>> {
         reconstructor.observe(u32::try_from(index + 1)?, frame)?;
     }
     let reconstruction = reconstructor.finish_for_source(&source, 4)?;
-    let trace = parse_strace(
-        b"412 write(4<TCP:[192.0.2.10:40000->198.51.100.20:443]>, \"\\x48\\x45\\x4c\\x4c\\x4f\", 5) = 5\n",
-    )?;
+    let trace = tcp_hello_trace()?;
     let result = correlate_trace_with_capture(&trace, &reconstruction, &case, Some(&source));
     assert_eq!(
         result.first().map(|item| item.status),
@@ -292,6 +286,62 @@ fn ambiguous_fragment_id_match_unresolved() -> Result<(), Box<dyn Error>> {
 }
 
 #[test]
+fn fragment_match_index() -> Result<(), Box<dyn Error>> {
+    let mut frames = (0_u16..128)
+        .map(|offset| {
+            udp_frame(
+                [192, 0, 2, 10],
+                [198, 51, 100, 20],
+                41_000 + offset,
+                53,
+                b"filler",
+            )
+        })
+        .collect::<Result<Vec<_>, _>>()?;
+    frames.extend(complete_udp_fragments()?);
+    let (case, source) = case_for_frames("fragment-index.pcap", &frames, 1)?;
+    let reconstruction = reconstruct(&frames, &source)?;
+    let mut needles = vec![b"abcdefgh".to_vec()];
+    for start in 0..8 {
+        for end in start + 1..=8 {
+            let needle = b"abcdefgh"
+                .get(start..end)
+                .ok_or("fragment needle missing")?;
+            if needle != b"abcdefgh" {
+                needles.push(needle.to_vec());
+            }
+            if needles.len() == 32 {
+                break;
+            }
+        }
+        if needles.len() == 32 {
+            break;
+        }
+    }
+    let trace_bytes = needles.iter().fold(Vec::new(), |mut bytes, needle| {
+        bytes.extend_from_slice(&strace_sendto_line(
+            "203.0.113.10:40000->203.0.113.20:53",
+            needle,
+        ));
+        bytes
+    });
+    let trace = parse_strace(&trace_bytes)?;
+    let mut unindexed_trace = trace.clone();
+    unindexed_trace.events.truncate(1);
+    let unindexed =
+        correlate_trace_with_capture(&unindexed_trace, &reconstruction, &case, Some(&source));
+    let indexed = correlate_trace_with_capture(&trace, &reconstruction, &case, Some(&source));
+    let first = indexed.first().ok_or("fragment correlation missing")?;
+
+    assert_eq!(trace.events.len(), 32);
+    assert_eq!(unindexed.first(), Some(first));
+    assert_eq!(first.status, TraceMatchStatus::Ambiguous);
+    assert_eq!(first.candidate_count, 1);
+    assert_eq!(first.captured_ranges, Vec::new());
+    Ok(())
+}
+
+#[test]
 fn opaque_link_blocks_absence() -> Result<(), Box<dyn Error>> {
     let inner = tcp_frame(
         [192, 0, 2, 10],
@@ -328,9 +378,7 @@ fn opaque_link_blocks_absence() -> Result<(), Box<dyn Error>> {
     let reconstruction = reconstruct(&frames, &source)?;
     assert_eq!(reconstruction.unsupported_frames, 1);
 
-    let trace = parse_strace(
-        b"412 write(4<TCP:[192.0.2.10:40000->198.51.100.20:443]>, \"\\x48\\x45\\x4c\\x4c\\x4f\", 5) = 5\n",
-    )?;
+    let trace = tcp_hello_trace()?;
     let result = correlate_trace_with_capture(&trace, &reconstruction, &case, Some(&source));
     assert_eq!(
         result.first().map(|item| item.status),
@@ -394,9 +442,7 @@ fn assert_incomplete_results(
     expected_packet: u32,
 ) -> Result<(), Box<dyn Error>> {
     let source = capture_source_id(case)?;
-    let trace = parse_strace(
-        b"412 write(4<TCP:[192.0.2.10:40000->198.51.100.20:443]>, \"\\x48\\x45\\x4c\\x4c\\x4f\", 5) = 5\n",
-    )?;
+    let trace = tcp_hello_trace()?;
     let result = correlate_trace_with_capture(&trace, reconstruction, case, Some(source));
     let result = result.first().ok_or("missing trace correlation")?;
     assert_eq!(result.status, TraceMatchStatus::CaptureIncomplete);

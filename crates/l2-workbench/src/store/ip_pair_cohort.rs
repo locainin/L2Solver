@@ -1,8 +1,8 @@
-use super::{Flow, FlowCohortAnalysis, FlowCohortCoverage, Result, Store, invalid};
-use crate::{
-    investigation::BuildResult,
-    reconstruction::{Limits, Reconstructor},
+use super::{
+    Flow, FlowCohortAnalysis, FlowCohortCoverage, Result, Store, invalid,
+    investigate::capture_summary_retained_records,
 };
+use crate::reconstruction::{Limits, Reconstructor};
 use rusqlite::params;
 
 struct PairKey {
@@ -136,20 +136,23 @@ impl Store {
             .source_id
             .clone();
         let mut packet_flow_ids = Vec::new();
-        let indexed_records = self.visit_flow_cohort_packets(&source_id, &flow_ids, |packet| {
-            let flow_id = packet
-                .flow
-                .ok_or_else(|| invalid("selected cohort packet has no indexed flow"))?;
-            packet_flow_ids.push((packet.number, flow_id));
-            Ok(true)
-        })?;
+        // The packet map needs every selected record
+        let indexed_records =
+            self.visit_flow_cohort_packets(&source_id, &flow_ids, None, |packet| {
+                let flow_id = packet
+                    .flow
+                    .ok_or_else(|| invalid("selected cohort packet has no indexed flow"))?;
+                packet_flow_ids.push((packet.number, flow_id));
+                Ok(true)
+            })?;
         if indexed_records != selected {
             return Err(invalid(
                 "cohort packet map differs from selected flow records",
             ));
         }
         let result = self.investigate_flows(&flow_ids, limits)?;
-        let retained = retained_records(&result)?;
+        let retained = capture_summary_retained_records(&result)
+            .ok_or_else(|| invalid("cohort analysis is missing its retained record count"))?;
         if retained > selected {
             return Err(invalid("cohort retained more records than it selected"));
         }
@@ -323,17 +326,6 @@ fn chunk_record_count(flows: &[Flow]) -> Result<u64> {
     flows
         .iter()
         .try_fold(0_u64, |count, flow| add(count, flow.packets))
-}
-
-fn retained_records(result: &BuildResult) -> Result<u64> {
-    result
-        .case
-        .nodes()
-        .iter()
-        .find(|node| node.kind == "capture_summary")
-        .and_then(|node| node.details.get("retained_frames"))
-        .and_then(serde_json::Value::as_u64)
-        .ok_or_else(|| invalid("cohort analysis is missing its retained record count"))
 }
 
 fn add(current: u64, increment: u64) -> Result<u64> {
