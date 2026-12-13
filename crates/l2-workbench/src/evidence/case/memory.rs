@@ -10,7 +10,9 @@
 mod tests;
 
 use super::{Case, Edge, EvidenceError, SourceRange};
-use crate::job::{MemoryBudget, MemoryClass, MemoryError, MemoryLease, MemoryWorkingSet};
+use crate::job::{
+    LeaseAllocError, MemoryBudget, MemoryClass, MemoryError, MemoryLease, MemoryWorkingSet,
+};
 use serde_json::Value;
 use std::{
     collections::HashMap,
@@ -30,13 +32,14 @@ pub(super) struct CaseMemory {
 
 impl CaseMemory {
     pub(super) fn new(budget: &MemoryBudget) -> Result<Self, EvidenceError> {
-        let blobs = budget
-            .try_reserve(MemoryClass::Case, 0)
-            .map_err(EvidenceError::Memory)?;
-        let graph = budget
-            .try_reserve(MemoryClass::Case, 0)
-            .map_err(EvidenceError::Memory)?;
-        Ok(Self { blobs, graph })
+        Ok(Self {
+            blobs: budget
+                .try_reserve(MemoryClass::Case, 0)
+                .map_err(EvidenceError::Memory)?,
+            graph: budget
+                .try_reserve(MemoryClass::Case, 0)
+                .map_err(EvidenceError::Memory)?,
+        })
     }
 
     pub(super) fn try_duplicate(&self) -> Result<Self, EvidenceError> {
@@ -48,18 +51,17 @@ impl CaseMemory {
 
     fn use_working_set(&mut self, budget: &MemoryBudget) -> Result<(), EvidenceError> {
         // Check both owners before transferring either live charge
-        self.blobs
-            .validate_working_set(budget)
-            .map_err(EvidenceError::Memory)?;
-        self.graph
-            .validate_working_set(budget)
-            .map_err(EvidenceError::Memory)?;
-        self.blobs
-            .rebind_working_set(budget)
-            .map_err(EvidenceError::Memory)?;
-        self.graph
-            .rebind_working_set(budget)
-            .map_err(EvidenceError::Memory)
+        for lease in [&self.blobs, &self.graph] {
+            lease
+                .validate_working_set(budget)
+                .map_err(EvidenceError::Memory)?;
+        }
+        for lease in [&mut self.blobs, &mut self.graph] {
+            lease
+                .rebind_working_set(budget)
+                .map_err(EvidenceError::Memory)?;
+        }
+        Ok(())
     }
 
     pub(super) fn try_scratch(&self, bytes: u64) -> Result<MemoryLease, EvidenceError> {
@@ -71,32 +73,33 @@ impl CaseMemory {
     }
 
     pub(super) fn reserve_graph(&mut self, bytes: usize) -> Result<(), EvidenceError> {
-        let bytes = to_bytes(bytes)?;
-        let requested = self.graph.bytes().checked_add(bytes).ok_or_else(overflow)?;
         self.graph
-            .try_resize(requested)
-            .map_err(EvidenceError::Memory)
+            .reserve_usize(bytes)
+            .map_err(|error| map_lease_error(error, "Case graph vector"))
     }
 
     pub(super) fn set_graph(&mut self, bytes: usize) -> Result<(), EvidenceError> {
         self.graph
-            .try_resize(to_bytes(bytes)?)
-            .map_err(EvidenceError::Memory)
+            .resize_usize(bytes)
+            .map_err(|error| map_lease_error(error, "Case graph vector"))
     }
 
     pub(super) fn release_graph(&mut self, bytes: usize) -> Result<(), EvidenceError> {
-        let remaining = self
-            .graph
-            .bytes()
-            .checked_sub(to_bytes(bytes)?)
-            .ok_or_else(overflow)?;
         self.graph
-            .try_resize(remaining)
-            .map_err(EvidenceError::Memory)
+            .release_usize(bytes)
+            .map_err(|error| map_lease_error(error, "Case graph vector"))
     }
 
     pub(super) fn restore_graph(&mut self, bytes: u64) {
         let _ = self.graph.try_resize(bytes);
+    }
+}
+
+const fn map_lease_error(error: LeaseAllocError, field: &'static str) -> EvidenceError {
+    match error {
+        LeaseAllocError::Memory(error) => EvidenceError::Memory(error),
+        LeaseAllocError::Overflow => overflow(),
+        LeaseAllocError::Allocation => EvidenceError::AllocationFailed { field },
     }
 }
 
@@ -106,16 +109,22 @@ const fn overflow() -> EvidenceError {
     }
 }
 
-fn to_bytes(bytes: usize) -> Result<u64, EvidenceError> {
-    u64::try_from(bytes).map_err(|_| overflow())
-}
-
 fn array_bytes<T>(capacity: usize) -> Result<usize, EvidenceError> {
     capacity.checked_mul(size_of::<T>()).ok_or_else(overflow)
 }
 
 fn add(total: usize, amount: usize) -> Result<usize, EvidenceError> {
     total.checked_add(amount).ok_or_else(overflow)
+}
+
+fn add_strings<'a>(
+    mut bytes: usize,
+    strings: impl IntoIterator<Item = &'a String>,
+) -> Result<usize, EvidenceError> {
+    for text in strings {
+        bytes = add(bytes, text.capacity())?;
+    }
+    Ok(bytes)
 }
 
 /// Grow a Case vector while both old and new backing buffers remain charged
@@ -135,32 +144,9 @@ pub(super) fn grow_vec_lease<T>(
     values: &mut Vec<T>,
     required: usize,
 ) -> Result<(), EvidenceError> {
-    if required <= values.capacity() {
-        return Ok(());
-    }
-    let old_bytes = array_bytes::<T>(values.capacity())?;
-    let wanted = values.capacity().saturating_mul(2).max(4).max(required);
-    let proposed = array_bytes::<T>(wanted)?;
-    let mut pending = lease
-        .try_sibling(to_bytes(proposed)?)
-        .map_err(EvidenceError::Memory)?;
-    let mut grown = Vec::new();
-    grown
-        .try_reserve_exact(wanted)
-        .map_err(|_| EvidenceError::AllocationFailed {
-            field: "Case graph vector",
-        })?;
-    let actual = array_bytes::<T>(grown.capacity())?;
-    pending
-        .try_resize(to_bytes(actual)?)
-        .map_err(EvidenceError::Memory)?;
-    // Move records only after the replacement capacity has a live charge
-    grown.append(values);
-    *values = grown;
-    lease.absorb(pending);
     lease
-        .try_resize(lease.bytes() - to_bytes(old_bytes)?)
-        .map_err(EvidenceError::Memory)
+        .grow_vec(values, required)
+        .map_err(|error| map_lease_error(error, "Case graph vector"))
 }
 
 /// Grow an index without changing it when admission or allocation fails
@@ -188,8 +174,8 @@ pub(super) fn grow_map_for<K: Eq + Hash, V>(
     let proposed = map_bytes::<K, V>(wanted)?;
     let mut pending = memory
         .graph
-        .try_sibling(to_bytes(proposed)?)
-        .map_err(EvidenceError::Memory)?;
+        .sibling_usize(proposed)
+        .map_err(|error| map_lease_error(error, "Case graph index"))?;
     let mut grown = HashMap::new();
     grown
         .try_reserve(wanted)
@@ -198,16 +184,13 @@ pub(super) fn grow_map_for<K: Eq + Hash, V>(
         })?;
     let actual = map_bytes::<K, V>(grown.capacity())?;
     pending
-        .try_resize(to_bytes(actual)?)
-        .map_err(EvidenceError::Memory)?;
+        .resize_usize(actual)
+        .map_err(|error| map_lease_error(error, "Case graph index"))?;
     // The requested capacity can accept all existing entries and the planned additions
     grown.extend(values.drain());
     *values = grown;
     memory.graph.absorb(pending);
-    memory
-        .graph
-        .try_resize(memory.graph.bytes() - to_bytes(old_bytes)?)
-        .map_err(EvidenceError::Memory)
+    memory.release_graph(old_bytes)
 }
 
 pub(super) fn map_bytes<K, V>(capacity: usize) -> Result<usize, EvidenceError> {
@@ -243,15 +226,15 @@ pub(super) fn map_bytes<K, V>(capacity: usize) -> Result<usize, EvidenceError> {
 }
 
 pub(super) fn source_payload(source: &super::Source) -> Result<usize, EvidenceError> {
-    let mut bytes = source.id.capacity();
-    bytes = add(bytes, source.label.capacity())?;
-    bytes = add(bytes, source.kind.capacity())?;
-    bytes = add(bytes, source.blob.as_ref().map_or(0, String::capacity))?;
-    bytes = add(bytes, array_bytes::<String>(source.aliases.capacity())?)?;
-    for alias in &source.aliases {
-        bytes = add(bytes, alias.capacity())?;
-    }
-    Ok(bytes)
+    let bytes = add(
+        add(source.id.capacity(), source.label.capacity())?,
+        add(
+            source.kind.capacity(),
+            source.blob.as_ref().map_or(0, String::capacity),
+        )?,
+    )?;
+    let bytes = add(bytes, array_bytes::<String>(source.aliases.capacity())?)?;
+    add_strings(bytes, &source.aliases)
 }
 
 pub(in crate::evidence) fn node_payload(
@@ -263,9 +246,7 @@ pub(in crate::evidence) fn node_payload(
 ) -> Result<usize, EvidenceError> {
     let mut bytes = add(kind.len(), blob.map_or(0, str::len))?;
     bytes = add(bytes, array_bytes::<SourceRange>(range_capacity)?)?;
-    for range in ranges {
-        bytes = add(bytes, range.source.capacity())?;
-    }
+    bytes = add_strings(bytes, ranges.iter().map(|range| &range.source))?;
     add(bytes, value_bytes(details)?)
 }
 
@@ -277,73 +258,53 @@ pub(super) fn value_bytes(value: &Value) -> Result<usize, EvidenceError> {
     match value {
         Value::Null | Value::Bool(_) | Value::Number(_) => Ok(0),
         Value::String(text) => Ok(text.capacity()),
-        Value::Array(values) => {
-            let mut bytes = array_bytes::<Value>(values.capacity())?;
-            for value in values {
-                bytes = add(bytes, value_bytes(value)?)?;
-            }
-            Ok(bytes)
-        }
-        Value::Object(fields) => {
-            let mut bytes = json_object_nodes(fields.len())?;
-            for (key, value) in fields {
-                bytes = add(add(bytes, key.capacity())?, value_bytes(value)?)?;
-            }
-            Ok(bytes)
-        }
+        Value::Array(values) => values
+            .iter()
+            .try_fold(array_bytes::<Value>(values.capacity())?, |bytes, item| {
+                add(bytes, value_bytes(item)?)
+            }),
+        Value::Object(fields) => fields
+            .iter()
+            .try_fold(json_object_nodes(fields.len())?, |bytes, (key, item)| {
+                add(add(bytes, key.capacity())?, value_bytes(item)?)
+            }),
     }
 }
 
 fn json_object_nodes(entries: usize) -> Result<usize, EvidenceError> {
     // The v1 model follows serde_json's BTreeMap and Rust 1.96 node layout
-    // This model must be reviewed when serde_json map features or the Rust toolchain change
-    // Rust 1.96 uses 11 key/value slots per node without the preserve_order feature
-    // Each non-root node has at least 5 entries after rebalancing
+    // Rust 1.96 uses 11 key/value slots per node without preserve_order, >= 5 after rebalancing
     let nodes = if entries < 11 {
         1
     } else {
         (entries - 1) / 5 + 1
     };
     // Charge every node as an internal node with 12 child pointers and a padded header
-    // An emptied map can retain a root node after its final entry is removed
     nodes
         .checked_mul(crate::allocation::btree_node_bytes::<String, Value>().ok_or_else(overflow)?)
         .ok_or_else(overflow)
 }
 
 pub(super) fn graph_bytes(case: &Case) -> Result<usize, EvidenceError> {
-    let mut bytes = array_bytes::<super::Source>(case.sources.capacity())?;
-    bytes = add(
-        bytes,
+    let containers = [
+        array_bytes::<super::Source>(case.sources.capacity())?,
         map_bytes::<String, usize>(case.source_index.capacity())?,
-    )?;
+        array_bytes::<super::Blob>(case.blobs.capacity())?,
+        map_bytes::<String, usize>(case.blob_index.capacity())?,
+        array_bytes::<super::Node>(case.nodes.capacity())?,
+        array_bytes::<super::Edge>(case.edges.capacity())?,
+        array_bytes::<super::EdgeLinks>(case.edge_links.capacity())?,
+        map_bytes::<super::EdgeIndexKey, usize>(case.edge_index.capacity())?,
+        array_bytes::<String>(case.limitations.capacity())?,
+        array_bytes::<super::transaction::CaseCheckpoint>(case.transaction_checkpoints.capacity())?,
+    ];
+    let mut bytes = containers.into_iter().try_fold(0_usize, add)?;
     for source in &case.sources {
         bytes = add(bytes, source_payload(source)?)?;
     }
-    for key in case.source_index.keys() {
-        bytes = add(bytes, key.capacity())?;
-    }
-    bytes = add(bytes, array_bytes::<super::Blob>(case.blobs.capacity())?)?;
-    bytes = add(
-        bytes,
-        map_bytes::<String, usize>(case.blob_index.capacity())?,
-    )?;
-    for blob in &case.blobs {
-        bytes = add(bytes, blob.id.capacity())?;
-    }
-    for key in case.blob_index.keys() {
-        bytes = add(bytes, key.capacity())?;
-    }
-    bytes = add(bytes, array_bytes::<super::Node>(case.nodes.capacity())?)?;
-    bytes = add(bytes, array_bytes::<super::Edge>(case.edges.capacity())?)?;
-    bytes = add(
-        bytes,
-        array_bytes::<super::EdgeLinks>(case.edge_links.capacity())?,
-    )?;
-    bytes = add(
-        bytes,
-        map_bytes::<super::EdgeIndexKey, usize>(case.edge_index.capacity())?,
-    )?;
+    bytes = add_strings(bytes, case.source_index.keys())?;
+    bytes = add_strings(bytes, case.blobs.iter().map(|blob| &blob.id))?;
+    bytes = add_strings(bytes, case.blob_index.keys())?;
     for node in &case.nodes {
         bytes = add(
             bytes,
@@ -359,14 +320,7 @@ pub(super) fn graph_bytes(case: &Case) -> Result<usize, EvidenceError> {
     for edge in &case.edges {
         bytes = add(bytes, edge_payload(edge)?)?;
     }
-    bytes = add(bytes, array_bytes::<String>(case.limitations.capacity())?)?;
-    for limitation in &case.limitations {
-        bytes = add(bytes, limitation.capacity())?;
-    }
-    bytes = add(
-        bytes,
-        array_bytes::<super::transaction::CaseCheckpoint>(case.transaction_checkpoints.capacity())?,
-    )?;
+    bytes = add_strings(bytes, &case.limitations)?;
     for checkpoint in &case.transaction_checkpoints {
         bytes = add(bytes, checkpoint.memory_bytes()?)?;
     }
@@ -377,16 +331,13 @@ fn admit_existing_case(case: &Case, budget: &MemoryBudget) -> Result<CaseMemory,
     let bytes = case
         .blobs
         .iter()
-        .try_fold(0_usize, |total, blob| {
-            total.checked_add(blob.bytes.capacity())
-        })
-        .ok_or_else(overflow)?;
+        .try_fold(0_usize, |total, blob| add(total, blob.bytes.capacity()))?;
     let graph = graph_bytes(case)?;
     let mut memory = CaseMemory::new(budget)?;
     memory
         .blobs
-        .try_resize(to_bytes(bytes)?)
-        .map_err(EvidenceError::Memory)?;
+        .resize_usize(bytes)
+        .map_err(|error| map_lease_error(error, "blob bytes"))?;
     memory.set_graph(graph)?;
     Ok(memory)
 }
@@ -456,12 +407,7 @@ impl Case {
         let Some(memory) = &mut self.memory else {
             return Ok(None);
         };
-        let bytes = id
-            .len()
-            .checked_mul(2)
-            .ok_or(EvidenceError::ArithmeticOverflow {
-                field: "Case memory bytes",
-            })?;
+        let bytes = id.len().checked_mul(2).ok_or_else(overflow)?;
         let before = memory.graph_bytes();
         memory.reserve_graph(bytes)?;
         Ok(Some(before))
@@ -474,19 +420,12 @@ impl Case {
     }
 
     pub(super) fn reserve_blob_memory(&mut self, bytes: usize) -> Result<(), EvidenceError> {
-        let Some(memory) = &mut self.memory else {
-            return Ok(());
-        };
-        let bytes = u64::try_from(bytes)
-            .ok()
-            .and_then(|bytes| memory.blobs.bytes().checked_add(bytes))
-            .ok_or(EvidenceError::ArithmeticOverflow {
-                field: "Case memory bytes",
-            })?;
-        memory
-            .blobs
-            .try_resize(bytes)
-            .map_err(EvidenceError::Memory)?;
+        if let Some(memory) = &mut self.memory {
+            memory
+                .blobs
+                .reserve_usize(bytes)
+                .map_err(|error| map_lease_error(error, "blob bytes"))?;
+        }
         Ok(())
     }
 
@@ -511,9 +450,9 @@ impl Case {
     }
 
     pub(super) fn release_blob_memory(&mut self, bytes: usize) {
-        if let (Some(memory), Ok(bytes)) = (&mut self.memory, u64::try_from(bytes)) {
+        if let Some(memory) = &mut self.memory {
             // A poisoned shared budget cannot admit more work and is left unusable
-            let _ = memory.blobs.try_resize(memory.blobs.bytes() - bytes);
+            let _ = memory.blobs.release_usize(bytes);
         }
     }
 

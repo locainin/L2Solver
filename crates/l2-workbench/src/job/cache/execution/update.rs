@@ -4,7 +4,7 @@ use super::{
     Budget, Cache, CacheError, Component, ComponentWriter, ENVELOPE_VERSION, EnvelopeRef,
     ExecutionCheckpointLimits, ExecutionGeneration, HeldDirectory, JOB_SNAPSHOT_VERSION,
     JobSnapshot, Lease, Result, STREAM_BUFFER_BYTES, WRITER_MEMORY_BYTES, WrittenFile, cleanup,
-    database, encode_sized_envelope, finish_component, generation_directory, memory,
+    database, finish_component, generation_directory, memory,
     metadata::{Change, commit_metadata, read_previous},
 };
 use serde::Serialize;
@@ -121,7 +121,6 @@ impl Lease {
     ///
     /// The graph and blob files are reused without copying or hashing them again
     /// The caller must keep their interpretation unchanged and hold the same exclusive lease
-    /// The metadata serializer must remain stable across both encoding passes
     ///
     /// # Errors
     /// Rejects stale generations, exhausted limits, unsafe paths, serialization, I/O, and commit failures
@@ -161,9 +160,13 @@ impl Lease {
             metadata: &prepared.metadata,
             components: &components,
         };
-        let size = memory::json_size_bounded(&envelope, limits.max_metadata_bytes)?;
-        let _envelope_memory = memory::reserve(budget_memory, memory::checkpoint_charge(size)?)?;
-        let json = encode_sized_envelope(&envelope, size)?;
+        let (json, _envelope_memory) = memory::encode_json(
+            &envelope,
+            budget_memory,
+            Some(limits.max_metadata_bytes),
+            memory::checkpoint_charge,
+        )?;
+        let size = u64::try_from(json.len()).map_err(|_| CacheError::SizeOverflow)?;
         prepared.budget.borrow_mut().reserve(size)?;
         let snapshot_json = serde_json::to_string(snapshot)?;
         let total = previous
@@ -190,13 +193,7 @@ impl Lease {
             super::super::manager::StateRecord::Execution,
         )?;
         // Metadata serialization can run caller code, so check the synced file again afterward
-        let held = prepared.file.file.metadata()?;
-        let named = pending.directory.open_file("executor")?.metadata()?;
-        if !super::same_content_identity(&prepared.file.synced_metadata, &held)
-            || !super::same_content_identity(&held, &named)
-        {
-            return Err(CacheError::CorruptCheckpoint);
-        }
+        verify_executor_file_identity(&prepared.file, &pending.directory)?;
         pending.commit_attempted = true;
         commit_metadata(
             self,
@@ -217,4 +214,15 @@ impl Lease {
         let _ = self.cache.clear_execution_debris(self.key.as_str());
         Ok(())
     }
+}
+
+fn verify_executor_file_identity(file: &WrittenFile, directory: &HeldDirectory) -> Result<()> {
+    let held = file.file.metadata()?;
+    let named = directory.open_file("executor")?.metadata()?;
+    if !super::same_content_identity(&file.synced_metadata, &held)
+        || !super::same_content_identity(&held, &named)
+    {
+        return Err(CacheError::CorruptCheckpoint);
+    }
+    Ok(())
 }

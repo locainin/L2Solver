@@ -182,7 +182,7 @@ where
     Ok((report, stopped_by_observer))
 }
 
-fn validate_messages(
+pub(in crate::protocol::records) fn validate_messages(
     training_messages: &[&[u8]],
     held_out_messages: &[&[u8]],
     limits: RecordDiscoveryLimits,
@@ -197,7 +197,7 @@ fn validate_messages(
     )
 }
 
-fn validate_inputs(
+pub(in crate::protocol::records) fn validate_inputs(
     training_inputs: &[&RecordInput<'_>],
     held_out_inputs: &[&RecordInput<'_>],
     limits: RecordDiscoveryLimits,
@@ -717,26 +717,27 @@ fn charge_work(work: &mut Option<&mut RecordWorkBudget>, amount: usize) -> bool 
         .is_none_or(|budget| budget.try_charge(amount))
 }
 
-fn own_inputs<'bytes>(
-    messages: &[&'bytes [u8]],
-) -> Result<Vec<RecordInput<'bytes>>, RecordDiscoveryError> {
-    let mut inputs = Vec::new();
-    inputs
-        .try_reserve_exact(messages.len())
+pub(in crate::protocol::records) fn collect_exact<T>(
+    iter: impl ExactSizeIterator<Item = T>,
+) -> Result<Vec<T>, RecordDiscoveryError> {
+    let mut values = Vec::new();
+    values
+        .try_reserve_exact(iter.len())
         .map_err(|_| RecordDiscoveryError::RecordOperation(RecordError::AllocationFailed))?;
-    inputs.extend(messages.iter().map(|message| RecordInput::new(message)));
-    Ok(inputs)
+    values.extend(iter);
+    Ok(values)
 }
 
-fn input_refs<'inputs, 'bytes>(
+pub(in crate::protocol::records) fn own_inputs<'bytes>(
+    messages: &[&'bytes [u8]],
+) -> Result<Vec<RecordInput<'bytes>>, RecordDiscoveryError> {
+    collect_exact(messages.iter().map(|message| RecordInput::new(message)))
+}
+
+pub(in crate::protocol::records) fn input_refs<'inputs, 'bytes>(
     inputs: &'inputs [RecordInput<'bytes>],
 ) -> Result<Vec<&'inputs RecordInput<'bytes>>, RecordDiscoveryError> {
-    let mut references = Vec::new();
-    references
-        .try_reserve_exact(inputs.len())
-        .map_err(|_| RecordDiscoveryError::RecordOperation(RecordError::AllocationFailed))?;
-    references.extend(inputs.iter());
-    Ok(references)
+    collect_exact(inputs.iter())
 }
 
 fn add_parse_totals(

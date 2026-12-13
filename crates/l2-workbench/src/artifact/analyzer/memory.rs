@@ -1,7 +1,7 @@
 //! Shared admission for analyzer-owned buffers and report metadata
 
 use super::{AnalyzerError, RegionCueOrigin};
-use crate::job::MemoryLease;
+use crate::job::{LeaseAllocError, MemoryLease};
 use std::fmt;
 
 #[cfg(test)]
@@ -10,29 +10,30 @@ mod tests;
 
 pub(super) type Charge = Option<MemoryLease>;
 
+const fn map_lease_error(error: LeaseAllocError) -> AnalyzerError {
+    match error {
+        LeaseAllocError::Memory(error) => AnalyzerError::Memory(error),
+        LeaseAllocError::Overflow | LeaseAllocError::Allocation => AnalyzerError::AllocationFailure,
+    }
+}
+
 pub(super) fn sibling(parent: &Charge, bytes: usize) -> Result<Charge, AnalyzerError> {
-    let bytes = u64::try_from(bytes).map_err(|_| AnalyzerError::AllocationFailure)?;
     parent
         .as_ref()
-        .map(|lease| lease.try_sibling(bytes))
+        .map(|lease| lease.sibling_usize(bytes).map_err(map_lease_error))
         .transpose()
-        .map_err(AnalyzerError::Memory)
 }
 
 pub(super) fn grow(lease: &mut Charge, bytes: usize) -> Result<(), AnalyzerError> {
     if let Some(lease) = lease {
-        let total = u64::try_from(bytes)
-            .ok()
-            .and_then(|bytes| lease.bytes().checked_add(bytes))
-            .ok_or(AnalyzerError::AllocationFailure)?;
-        lease.try_resize(total)?;
+        lease.reserve_usize(bytes).map_err(map_lease_error)?;
     }
     Ok(())
 }
 
 pub(super) fn resize(lease: &mut Charge, bytes: usize) -> Result<(), AnalyzerError> {
     if let Some(lease) = lease {
-        lease.try_resize(u64::try_from(bytes).map_err(|_| AnalyzerError::AllocationFailure)?)?;
+        lease.resize_usize(bytes).map_err(map_lease_error)?;
     }
     Ok(())
 }
@@ -60,22 +61,12 @@ pub(super) struct Bytes {
     pub memory: Charge,
 }
 
-pub(super) fn copy_bytes(source: &[u8], template: &Charge) -> Result<Bytes, AnalyzerError> {
-    let mut memory = sibling(template, source.len())?;
-    let mut bytes = Vec::new();
-    bytes
-        .try_reserve_exact(source.len())
-        .map_err(|_| AnalyzerError::AllocationFailure)?;
-    resize(&mut memory, bytes.capacity())?;
-    bytes.extend_from_slice(source);
-    Ok(Bytes { bytes, memory })
-}
-
-pub(super) fn copy_cues(
-    source: &[RegionCueOrigin],
+// Only inline values are charged here, so cloning must not allocate nested buffers
+fn copy_slice<T: Clone>(
+    source: &[T],
     template: &Charge,
-) -> Result<(Vec<RegionCueOrigin>, Charge), AnalyzerError> {
-    let size = std::mem::size_of::<RegionCueOrigin>();
+) -> Result<(Vec<T>, Charge), AnalyzerError> {
+    let size = std::mem::size_of::<T>();
     let requested = source
         .len()
         .checked_mul(size)
@@ -92,6 +83,18 @@ pub(super) fn copy_cues(
     resize(&mut memory, actual)?;
     values.extend_from_slice(source);
     Ok((values, memory))
+}
+
+pub(super) fn copy_bytes(source: &[u8], template: &Charge) -> Result<Bytes, AnalyzerError> {
+    let (bytes, memory) = copy_slice(source, template)?;
+    Ok(Bytes { bytes, memory })
+}
+
+pub(super) fn copy_cues(
+    source: &[RegionCueOrigin],
+    template: &Charge,
+) -> Result<(Vec<RegionCueOrigin>, Charge), AnalyzerError> {
+    copy_slice(source, template)
 }
 
 pub(super) fn copy_string(source: &str, parent: &mut Charge) -> Result<String, AnalyzerError> {
@@ -130,9 +133,8 @@ pub(super) fn format_message(
             .take()
             .unwrap_or(AnalyzerError::AllocationFailure));
     }
-    let BudgetedText { value, memory, .. } = text;
-    absorb(parent, memory);
-    Ok(value)
+    absorb(parent, text.memory);
+    Ok(text.value)
 }
 
 struct BudgetedText {
@@ -191,12 +193,11 @@ pub(super) fn reserve_one<T>(
         return Ok(());
     }
     if let Some(parent) = parent {
-        crate::allocation::reserve_one_with_memory(values, parent).map_err(|error| match error {
-            crate::allocation::VectorAllocationError::Memory(error) => AnalyzerError::Memory(error),
-            crate::allocation::VectorAllocationError::Allocation => {
-                AnalyzerError::AllocationFailure
-            }
-        })
+        let required = values
+            .len()
+            .checked_add(1)
+            .ok_or(AnalyzerError::AllocationFailure)?;
+        parent.grow_vec(values, required).map_err(map_lease_error)
     } else {
         values
             .try_reserve(1)
