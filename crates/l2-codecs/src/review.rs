@@ -148,14 +148,39 @@ fn lacp(data: &[u8]) -> Option<Fields> {
     let (partner, data) = lacp_state(data, 2)?;
     let (collector, data) = data.split_first_chunk::<16>()?;
     // Require the collector and terminator, ignoring trailing reserved padding
-    if !collector.starts_with(&[3, 16]) || !data.starts_with(&[0, 0]) {
+    let [3, 16, hi, lo, ..] = *collector else {
+        return None;
+    };
+    if !data.starts_with(&[0, 0]) {
         return None;
     }
-    Some(Fields::from([
+    let mut fields = Fields::from([
         ("lacp.version", 1),
+        (
+            "lacp.collector_max_delay_us",
+            u64::from(u16::from_be_bytes([hi, lo])) * 10,
+        ),
         ("lacp.actor_state", actor.into()),
         ("lacp.partner_state", partner.into()),
-    ]))
+    ]);
+    // Both state octets use the same bit order. Timeout is a preference, not a measured interval
+    for (bit, (a, p)) in [
+        ("lacp.actor_active", "lacp.partner_active"),
+        ("lacp.actor_short_timeout", "lacp.partner_short_timeout"),
+        ("lacp.actor_aggregation", "lacp.partner_aggregation"),
+        ("lacp.actor_synchronization", "lacp.partner_synchronization"),
+        ("lacp.actor_collecting", "lacp.partner_collecting"),
+        ("lacp.actor_distributing", "lacp.partner_distributing"),
+        ("lacp.actor_defaulted", "lacp.partner_defaulted"),
+        ("lacp.actor_expired", "lacp.partner_expired"),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        fields.insert(a, ((actor >> bit) & 1).into());
+        fields.insert(p, ((partner >> bit) & 1).into());
+    }
+    Some(fields)
 }
 
 fn lacp_state(data: &[u8], kind: u8) -> Option<(u8, &[u8])> {

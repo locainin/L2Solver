@@ -67,6 +67,7 @@ pub(super) fn pagp(data: &[u8]) -> Option<Fields> {
 
 pub(super) fn vtp(data: &[u8]) -> Option<Fields> {
     let (header, body) = data.split_first_chunk::<36>()?;
+    // VTP v3 remains unsupported because its layout cannot be inferred from legacy records
     let [version @ (1 | 2), code, detail, 0..=32, ..] = *header else {
         return None;
     };
@@ -74,15 +75,20 @@ pub(super) fn vtp(data: &[u8]) -> Option<Fields> {
         ("vtp.version", u64::from(version)),
         ("vtp.code", code.into()),
     ]);
+    // Requests carry only a start value. Advertisements share a revision prefix
+    if code == 3 {
+        return (body.len() == 2).then_some(result);
+    }
+    let (revision, payload) = body.split_first_chunk::<4>()?;
+    result.insert("vtp.revision", u32::from_be_bytes(*revision).into());
     match code {
-        // Leave the summary contents opaque, including all authentication bytes
-        1 if body.len() >= 36 => {
+        // Leave the rest of the summary opaque, including all authentication bytes
+        1 if payload.len() >= 32 => {
             result.insert("vtp.followers", detail.into());
         }
         2 => {
-            result.insert("vtp.record_count", records(body.get(4..)?)?);
+            result.insert("vtp.record_count", records(payload)?);
         }
-        3 if body.len() == 2 => (),
         _ => return None,
     }
     Some(result)
