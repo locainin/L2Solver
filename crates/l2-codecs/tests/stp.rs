@@ -235,3 +235,18 @@ fn stp_error_context_diagnostic_text() {
         assert_ne!(error.to_string(), "");
     }
 }
+
+#[test]
+fn llc_version_and_type_must_agree() {
+    for (version, value) in [(0, 2), (2, 0), (2, 0x80)] {
+        assert_eq!(
+            decode_stp(&[0x42, 0x42, 3, 0, 0, version, value]),
+            Err(StpError::UnsupportedType { version, value })
+        );
+    }
+    // An MSTP header shares the rapid type but requires a different body
+    assert_eq!(
+        decode_stp(&[0x42, 0x42, 3, 0, 0, 3, 2]),
+        Err(StpError::UnsupportedVersion { value: 3 })
+    );
+}
