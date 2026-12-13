@@ -1,6 +1,7 @@
 //! Aggregate saved frames in file order without retaining packet bodies
 
 mod authentication;
+mod changes;
 mod dhcp;
 mod events;
 mod timing;
@@ -26,6 +27,7 @@ struct Bin {
 #[derive(Default, Serialize)]
 struct Summary {
     authentication: authentication::Statistics,
+    changes: changes::Changes,
     dhcp: dhcp::Exchanges,
     frames: u64,
     truncated_frames: u64,
@@ -112,6 +114,9 @@ impl Recorder<'_> {
 
     fn project(&mut self, frame: &CapturedFrame) -> (bool, bool) {
         let fields = l2_codecs::review::fields(frame.metadata().link_type(), frame.bytes());
+        for event in self.totals.changes.observe(frame, &fields) {
+            self.count(event);
+        }
         for (&key, &value) in &fields {
             *self.totals.projected_field_counts.entry(key).or_default() += 1;
             // Only fixed, low-cardinality diagnostics enter distributions
