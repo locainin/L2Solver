@@ -7,7 +7,6 @@ use std::{
     error::Error,
     io,
     net::Ipv6Addr,
-    os::unix::fs::MetadataExt,
     path::Path,
     process::Command,
     sync::atomic::AtomicBool,
@@ -110,13 +109,7 @@ fn run_owned_veth(filter_noise: Option<&str>) -> Result<(), Box<dyn Error>> {
 }
 
 fn owned_namespace_child_performs_one_link_local_ndp_probe() -> Result<(), Box<dyn Error>> {
-    let parent_device: u64 = std::env::var("L2_TEST_PARENT_NET_DEVICE")?.parse()?;
-    let parent_inode: u64 = std::env::var("L2_TEST_PARENT_NET_INODE")?.parse()?;
-    let namespace = std::fs::metadata("/proc/thread-self/ns/net")?;
-    assert_ne!(
-        (namespace.dev(), namespace.ino()),
-        (parent_device, parent_inode)
-    );
+    child_mode::assert_owned()?;
     let selector = InterfaceSelector::new(&std::env::var("L2_TEST_NDP_INTERFACE")?)?;
     let info = ndp::discover(&selector)?;
     let source: Ipv6Addr = "fe80::1".parse()?;

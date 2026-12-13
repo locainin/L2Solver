@@ -2,7 +2,6 @@ use std::{
     error::Error,
     fs, io,
     net::Ipv6Addr,
-    os::unix::fs::MetadataExt,
     path::Path,
     process::Command,
     sync::atomic::AtomicBool,
@@ -42,12 +41,7 @@ fn owned_veth_distinguishes_direct_gateway_and_reject_routes() -> Result<(), Box
 }
 
 fn owned_namespace_child_checks_kernel_routes() -> Result<(), Box<dyn Error>> {
-    let parent = (
-        std::env::var("L2_TEST_PARENT_NET_DEVICE")?.parse::<u64>()?,
-        std::env::var("L2_TEST_PARENT_NET_INODE")?.parse::<u64>()?,
-    );
-    let current = fs::metadata("/proc/thread-self/ns/net")?;
-    assert_ne!((current.dev(), current.ino()), parent);
+    child_mode::assert_owned()?;
     assert_eq!(std::env::var("L2_TEST_DISCOVERY_INTERFACE")?, "l2src0");
     let selector = InterfaceSelector::new("l2src0")?;
     let info = discover(&selector)?;

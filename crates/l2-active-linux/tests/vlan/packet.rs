@@ -8,7 +8,6 @@ use l2_onpath::MacAddress;
 use std::{
     error::Error,
     net::Ipv4Addr,
-    os::unix::fs::MetadataExt,
     path::Path,
     process::Command,
     sync::atomic::AtomicBool,
@@ -121,13 +120,7 @@ fn final_scope_sample_detects_change_after_the_last_retained_frame() -> Result<(
 }
 
 fn owned_vlan_child_rejects_wrong_vid_and_observes_matching_reply() -> Result<(), Box<dyn Error>> {
-    let parent_device: u64 = std::env::var("L2_TEST_PARENT_NET_DEVICE")?.parse()?;
-    let parent_inode: u64 = std::env::var("L2_TEST_PARENT_NET_INODE")?.parse()?;
-    let namespace = std::fs::metadata("/proc/thread-self/ns/net")?;
-    assert_ne!(
-        (namespace.dev(), namespace.ino()),
-        (parent_device, parent_inode)
-    );
+    child_mode::assert_owned()?;
     let selector = InterfaceSelector::new("l2vlan0")?;
     let info = discover(&selector)?;
     let mac = MacAddress::new(info.mac())?;
@@ -176,13 +169,7 @@ fn owned_vlan_child_rejects_wrong_vid_and_observes_matching_reply() -> Result<()
 }
 
 fn owned_vlan_child_checks_reorder_admission_and_changes() -> Result<(), Box<dyn Error>> {
-    let parent_device: u64 = std::env::var("L2_TEST_PARENT_NET_DEVICE")?.parse()?;
-    let parent_inode: u64 = std::env::var("L2_TEST_PARENT_NET_INODE")?.parse()?;
-    let namespace = std::fs::metadata("/proc/thread-self/ns/net")?;
-    assert_ne!(
-        (namespace.dev(), namespace.ino()),
-        (parent_device, parent_inode)
-    );
+    child_mode::assert_owned()?;
     let case = std::env::var("L2_TEST_VLAN_CASE")?;
     let selector = InterfaceSelector::new("l2vlan0")?;
     let info = discover(&selector)?;

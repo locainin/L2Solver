@@ -11,7 +11,6 @@ use std::{
     io::{self, Read},
     net::Ipv4Addr,
     num::NonZeroU32,
-    os::unix::fs::MetadataExt,
     path::Path,
     process::Command,
     sync::atomic::AtomicBool,
@@ -56,13 +55,7 @@ fn owned_veth_carries_one_typed_discover_and_correlated_offer() -> Result<(), Bo
 }
 
 fn owned_namespace_child_performs_one_dhcp_discover() -> Result<(), Box<dyn Error>> {
-    let parent_device: u64 = std::env::var("L2_TEST_PARENT_NET_DEVICE")?.parse()?;
-    let parent_inode: u64 = std::env::var("L2_TEST_PARENT_NET_INODE")?.parse()?;
-    let namespace = std::fs::metadata("/proc/thread-self/ns/net")?;
-    assert_ne!(
-        (namespace.dev(), namespace.ino()),
-        (parent_device, parent_inode)
-    );
+    child_mode::assert_owned()?;
     let selector = InterfaceSelector::new(&std::env::var("L2_TEST_DHCP_INTERFACE")?)?;
     let info = discover(&selector)?;
     assert!(

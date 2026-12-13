@@ -3,7 +3,6 @@
 use std::{
     error::Error,
     io,
-    os::unix::fs::MetadataExt,
     path::Path,
     process::Command,
     sync::atomic::AtomicBool,
@@ -52,14 +51,7 @@ fn owned_veth_receives_stp_without_transmitting_and_confirms_cleanup() -> Result
 }
 
 fn owned_namespace_child_observes_stp_without_sending() -> Result<(), Box<dyn Error>> {
-    let parent_device: u64 = std::env::var("L2_TEST_PARENT_NET_DEVICE")?.parse()?;
-    let parent_inode: u64 = std::env::var("L2_TEST_PARENT_NET_INODE")?.parse()?;
-    let namespace = std::fs::metadata("/proc/thread-self/ns/net")?;
-    assert_ne!(
-        (namespace.dev(), namespace.ino()),
-        (parent_device, parent_inode),
-        "STP packet test must run in its own network namespace"
-    );
+    child_mode::assert_owned()?;
     let selector = InterfaceSelector::new(&std::env::var("L2_TEST_STP_INTERFACE")?)?;
     let info = discover(&selector)?;
     let helper = std::env::var_os("L2_TEST_ACTIVE_HELPER").ok_or("missing helper")?;

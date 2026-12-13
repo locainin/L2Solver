@@ -41,24 +41,22 @@ fn ignored_signals() -> io::Result<String> {
 }
 
 fn run_with_disposition(disposition: &str, test: &str) -> io::Result<()> {
-    let output = Command::new("python3")
-        .args([
-            "-c",
-            "import os, signal, sys; signal.signal(signal.SIGCHLD, getattr(signal, sys.argv[1])); os.execv(sys.argv[2], [sys.argv[2], '--exact', sys.argv[3], '--nocapture'])",
-            disposition,
-        ])
-        .arg(std::env::current_exe()?)
-        .arg(test)
-        .env(CHILD_MODE, "1")
-        .output()?;
-    if !output.status.success() {
-        return Err(io::Error::other(format!(
-            "signal disposition child failed: stdout={} stderr={}",
-            String::from_utf8_lossy(&output.stdout),
-            String::from_utf8_lossy(&output.stderr)
-        )));
-    }
-    Ok(())
+    crate::exact_child::run(
+        Command::new("python3")
+            .args([
+                "-c",
+                "import os, signal, sys; signal.signal(signal.SIGCHLD, getattr(signal, sys.argv[1])); os.execv(sys.argv[2], sys.argv[2:])",
+                disposition,
+            ])
+            .env(CHILD_MODE, "1"),
+        test,
+    )
+}
+
+#[test]
+fn missing_child_is_rejected() {
+    let result = run_with_disposition("SIG_DFL", "missing_child_test");
+    assert!(result.is_err_and(|error| error.kind() == io::ErrorKind::InvalidData));
 }
 
 #[test]

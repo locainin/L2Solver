@@ -12,7 +12,6 @@ use l2_onpath::MacAddress;
 use std::{
     error::Error,
     io,
-    os::unix::fs::MetadataExt,
     path::Path,
     process::Command,
     sync::atomic::AtomicBool,
@@ -50,13 +49,7 @@ fn owned_veth_worker_checks_raw_operation_boundaries() -> Result<(), Box<dyn Err
 }
 
 fn owned_namespace_child_checks_raw_operations() -> Result<(), Box<dyn Error>> {
-    let parent_device: u64 = std::env::var("L2_TEST_PARENT_NET_DEVICE")?.parse()?;
-    let parent_inode: u64 = std::env::var("L2_TEST_PARENT_NET_INODE")?.parse()?;
-    let namespace = std::fs::metadata("/proc/thread-self/ns/net")?;
-    assert_ne!(
-        (namespace.dev(), namespace.ino()),
-        (parent_device, parent_inode)
-    );
+    child_mode::assert_owned()?;
     let selector = InterfaceSelector::new(&std::env::var("L2_TEST_DISCOVERY_INTERFACE")?)?;
     let info = discover(&selector)?;
     let limits = Limits::new(Duration::from_secs(3), 128, 65_536)?;
