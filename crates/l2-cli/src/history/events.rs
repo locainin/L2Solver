@@ -116,7 +116,7 @@ fn dhcpv6_options_bounded(mut data: &[u8]) -> bool {
 }
 
 impl Observation<'_> {
-    pub(super) fn record(self, summary: &mut Recorder<'_>, time: Option<i128>) {
+    pub(super) fn record(self, summary: &mut Recorder<'_>, time: Option<i128>, eap_decoded: bool) {
         match self.protocol {
             Protocol::Dhcp | Protocol::Dhcpv6 => {
                 if let Some(body) = udp_body(&self.frame) {
@@ -130,6 +130,13 @@ impl Observation<'_> {
                 {
                     multicast(summary, self.protocol, *kind);
                 }
+            }
+            Protocol::Eapol if eap_decoded => {
+                link(summary, self.protocol, self.frame.payload);
+                summary
+                    .totals
+                    .authentication
+                    .observe(self.scope, &self.frame, time);
             }
             _ => link(summary, self.protocol, self.frame.payload),
         }

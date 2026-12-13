@@ -436,6 +436,48 @@ fn counts_valid_ttls_and_encapsulation_depth() -> Result<()> {
 }
 
 #[test]
+fn correlates_only_complete_saved_eap_exchanges() -> Result<()> {
+    let request = ethernet(0x888e, &[2, 0, 0, 5, 1, 7, 0, 5, 1]);
+    let mut response = ethernet(0x888e, &[2, 0, 0, 5, 2, 7, 0, 5, 1]);
+    response.get_mut(..12).ok_or("source")?.rotate_left(6);
+    let data = capture([
+        (0, request.clone()),
+        (1, request.clone()),
+        (2, response.clone()),
+        (5, ethernet(0x888e, &[2, 0, 0, 4, 3, 7, 0, 4])),
+        (6, request.clone()),
+        (8, response),
+        (9, ethernet(0x888e, &[2, 0, 0, 4, 4, 7, 0, 4])),
+        (10, request),
+        (11, ethernet(0x888e, &[2, 0, 0, 4, 3, 8, 0, 4])),
+        (12, ethernet(0x888e, &[2, 0, 0, 4, 3, 7, 0, 5])),
+    ])?;
+    let value = report(&data, &[])?;
+    for name in [
+        "success",
+        "failure",
+        "pending",
+        "repeated_requests",
+        "unmatched_result",
+    ] {
+        assert_eq!(
+            value.pointer(&format!("/authentication/{name}")),
+            Some(&json!(1)),
+            "{name} {value}"
+        );
+    }
+    assert_eq!(
+        value.pointer("/authentication/duration/min_ns"),
+        Some(&json!(3_000_000))
+    );
+    assert_eq!(
+        value.pointer("/authentication/duration/max_ns"),
+        Some(&json!(5_000_000))
+    );
+    Ok(())
+}
+
+#[test]
 fn separates_checksum_evidence_and_transition_timing() -> Result<()> {
     let mut hello = vec![1, 40, 2, 0, 4, 6, 0, 1];
     hello.resize(42, 0);
