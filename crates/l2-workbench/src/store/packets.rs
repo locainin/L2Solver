@@ -74,7 +74,8 @@ impl FrameReader {
             .checked_add(row.packet.range.length)
             .filter(|_| row.packet.range.length <= u64::from(l2_pcap::MAX_FRAME_LENGTH))
             .ok_or_else(|| invalid("indexed frame range exceeds its retained source"))?;
-        if end > self.file_len {
+        // Zero-length reads do not fail with UnexpectedEof when the file is truncated
+        if row.packet.range.length == 0 || end > self.file_len {
             self.file_len = self.file.metadata().map_or(0, |metadata| metadata.len());
             if end > self.file_len {
                 return Err(invalid("indexed frame range exceeds its retained source"));
