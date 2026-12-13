@@ -31,16 +31,12 @@ pub(super) fn classify<'a>(
         recorder.sample("ethernet.vlan_count", depth);
     }
     let (protocol, mut status) = fingerprint(&frame, recorder, tree_decoded)?;
-    // Discovery intentionally recognizes only HSRPv1. Saved-file review also validates v2
     let version = match (protocol, frame.field) {
         (Protocol::Hsrp | Protocol::Vrrp, FrameField::EtherType(kind)) => {
             passive::redundancy_version(kind, frame.payload)
         }
         _ => None,
     };
-    if version.is_some() {
-        status = Status::Observed;
-    }
     if protocol == Protocol::Dhcpv6 && status == Status::Observed {
         status = match udp_body(&frame)? {
             [1..=11, _, _, _, options @ ..] => {
