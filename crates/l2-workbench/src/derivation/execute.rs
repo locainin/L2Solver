@@ -283,7 +283,7 @@ fn validate_request(
     validate_recipe_identity_with_limits(recipe, limits)
 }
 
-pub(super) fn validate_recipe_identity(recipe: &Recipe) -> Result<(), DerivationError> {
+pub fn validate_recipe_identity(recipe: &Recipe) -> Result<(), DerivationError> {
     validate_recipe_identity_with_limits(recipe, DerivationLimits::default())
 }
 

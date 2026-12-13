@@ -1,6 +1,21 @@
 pub use crate::validation::ChecksumByteOrder;
 use serde::{Deserialize, Serialize};
 
+/// Maximum caller-supplied input size
+pub const MAX_INPUT_BYTES: usize = 1024 * 1024;
+/// Maximum result size after any single operation
+pub const MAX_OUTPUT_BYTES: usize = 1024 * 1024;
+/// Maximum number of configured operations in one recipe
+pub const MAX_STEPS: usize = 32;
+/// Maximum number of explicit result checks in one recipe
+pub const MAX_CONSTRAINTS: usize = 32;
+/// Maximum sum of successful intermediate and final operation outputs
+pub const MAX_INTERMEDIATE_BYTES: usize = 8 * 1024 * 1024;
+/// Maximum encoded size of all caller-supplied variable-length recipe parameters
+pub const MAX_RECIPE_PARAMETER_BYTES: usize = 4 * 1024 * 1024;
+/// Default cumulative bytes charged across configured transformation work
+pub const DEFAULT_MAX_WORK_BYTES: usize = MAX_INPUT_BYTES * MAX_STEPS + MAX_INTERMEDIATE_BYTES;
+
 /// Checked runtime budgets for canonical byte transformations
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -24,14 +39,14 @@ pub struct DerivationLimits {
 impl Default for DerivationLimits {
     fn default() -> Self {
         Self {
-            max_input_bytes: super::MAX_INPUT_BYTES,
-            max_output_bytes: super::MAX_OUTPUT_BYTES,
-            max_intermediate_bytes: super::MAX_INTERMEDIATE_BYTES,
+            max_input_bytes: MAX_INPUT_BYTES,
+            max_output_bytes: MAX_OUTPUT_BYTES,
+            max_intermediate_bytes: MAX_INTERMEDIATE_BYTES,
             // At most one input-sized read per default step plus every retained output
-            max_work_bytes: super::DEFAULT_MAX_WORK_BYTES,
-            max_steps: super::MAX_STEPS,
-            max_constraints: super::MAX_CONSTRAINTS,
-            max_recipe_parameter_bytes: super::MAX_RECIPE_PARAMETER_BYTES,
+            max_work_bytes: DEFAULT_MAX_WORK_BYTES,
+            max_steps: MAX_STEPS,
+            max_constraints: MAX_CONSTRAINTS,
+            max_recipe_parameter_bytes: MAX_RECIPE_PARAMETER_BYTES,
         }
     }
 }

@@ -1,5 +1,40 @@
-use super::{Constraint, ConstraintFailure, ConstraintReport, ConstraintStatus};
+use super::{
+    Constraint, ConstraintFailure, ConstraintReport, ConstraintStatus, DerivationError,
+    MAX_CONSTRAINTS, MAX_OUTPUT_BYTES, OperandLocation, execute, operands,
+};
 use crate::validation::{ValidationFailure, ValidationOutcome, Validator};
+
+/// Evaluate caller-supplied checks over an already bounded output without imposing the
+/// per-operation input ceiling used by ordinary derivation recipes
+pub fn check_constraints(
+    bytes: &[u8],
+    constraints: &[Constraint],
+) -> Result<Vec<ConstraintReport>, DerivationError> {
+    if constraints.len() > MAX_CONSTRAINTS {
+        return Err(DerivationError::TooManyConstraints {
+            count: constraints.len(),
+            limit: MAX_CONSTRAINTS,
+        });
+    }
+    if let Some(constraint_index) = operands::first_selected_input_constraint(constraints) {
+        return Err(DerivationError::SelectedInputRequired {
+            location: OperandLocation::Constraint { constraint_index },
+        });
+    }
+    if let Some(constraint_index) = operands::first_external_constraint(constraints) {
+        return Err(DerivationError::EvidenceCaseRequired {
+            location: OperandLocation::Constraint { constraint_index },
+        });
+    }
+    execute::validate_constraint_parameter_size(constraints)?;
+    Ok(evaluate(
+        constraints,
+        bytes,
+        &crate::sha256(bytes),
+        None,
+        MAX_OUTPUT_BYTES,
+    ))
+}
 
 pub(super) fn evaluate(
     constraints: &[Constraint],
