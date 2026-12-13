@@ -7,7 +7,8 @@ use crate::{
     wire::{self, Reader, Writer},
 };
 use l2_active::{
-    ActiveLink, ArpProbe, Limits, NdpProbe, ReceiveEvent, dhcp::DhcpProbe, dot1x::Dot1xProbe,
+    ActiveLink, ArpProbe, Limits, NdpProbe, ReceiveEvent, canary::CanaryTx, dhcp::DhcpProbe,
+    dhcpv6::Dhcpv6Probe, dot1x::Dot1xProbe, router::RouterProbe,
 };
 use l2_capture::{CapturedFrame, Direction};
 use l2_onpath::MacAddress;
@@ -48,6 +49,9 @@ enum OpenKind {
     Ndp(Ipv6Addr, u8, Ipv6Addr),
     Listen(ListenKind),
     Dot1x,
+    RouterSolicit(Ipv6Addr),
+    Dhcpv6(Ipv6Addr, [u8; 3]),
+    CanaryTx([u8; 6], [u8; l2_canary::WIRE_LEN]),
 }
 
 /// Run the inherited, credential-checked one-operation worker protocol
@@ -159,6 +163,15 @@ fn open_request(bytes: &[u8]) -> io::Result<(DirectLink, Instant)> {
         )?,
         OpenKind::Listen(kind) => Intent::listen(mac, limits, kind),
         OpenKind::Dot1x => Intent::dot1x(&Dot1xProbe::new(mac, limits).map_err(invalid_input)?)?,
+        OpenKind::RouterSolicit(source) => Intent::router_solicit(
+            &RouterProbe::new(mac, source, None, limits).map_err(invalid_input)?,
+        )?,
+        OpenKind::Dhcpv6(source, transaction) => Intent::dhcpv6(
+            &Dhcpv6Probe::new(mac, source, transaction, None, limits).map_err(invalid_input)?,
+        )?,
+        OpenKind::CanaryTx(destination, payload) => Intent::canary_tx(
+            &CanaryTx::from_payload(mac, destination, payload, limits).map_err(invalid_input)?,
+        )?,
     };
     let deadline = requested.min(Instant::now() + limits.timeout());
     let link = DirectLink::open(&selector, identity, vlan, intent, deadline)?;
@@ -216,6 +229,34 @@ fn read_open_kind(reader: &mut Reader<'_>, kind: u8, profile: u16) -> io::Result
         10 => OpenKind::Listen(ListenKind::Vtp),
         11 => OpenKind::Listen(ListenKind::Mpls),
         12 => OpenKind::Listen(ListenKind::Isl),
+        13 => {
+            let source = Ipv6Addr::from(
+                <[u8; 16]>::try_from(reader.take(16)?).map_err(|_| wire::invalid_record())?,
+            );
+            OpenKind::RouterSolicit(source)
+        }
+        14 => {
+            let source = Ipv6Addr::from(
+                <[u8; 16]>::try_from(reader.take(16)?).map_err(|_| wire::invalid_record())?,
+            );
+            let transaction: [u8; 3] = reader
+                .take(3)?
+                .try_into()
+                .map_err(|_| wire::invalid_record())?;
+            OpenKind::Dhcpv6(source, transaction)
+        }
+        15 => OpenKind::Listen(ListenKind::Canary),
+        16 => {
+            let destination: [u8; 6] = reader
+                .take(6)?
+                .try_into()
+                .map_err(|_| wire::invalid_record())?;
+            let payload: [u8; l2_canary::WIRE_LEN] = reader
+                .take(l2_canary::WIRE_LEN)?
+                .try_into()
+                .map_err(|_| wire::invalid_record())?;
+            OpenKind::CanaryTx(destination, payload)
+        }
         _ => return Err(wire::invalid_record()),
     })
 }

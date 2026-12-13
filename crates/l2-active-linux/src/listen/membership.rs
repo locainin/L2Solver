@@ -15,6 +15,7 @@ const PAE_GROUP: [u8; 6] = [1, 0x80, 0xc2, 0, 0, 3];
 const VRRP_GROUP: [u8; 6] = [1, 0, 0x5e, 0, 0, 0x12];
 const HSRP_GROUP: [u8; 6] = [1, 0, 0x5e, 0, 0, 2];
 const CISCO_GROUP: [u8; 6] = [1, 0, 0x0c, 0xcc, 0xcc, 0xcc];
+const IPV6_ALL_NODES_GROUP: [u8; 6] = [0x33, 0x33, 0, 0, 0, 1];
 const DISCOVERY_GROUPS: [[u8; 6]; 4] =
     [[1, 0x80, 0xc2, 0, 0, 14], PAE_GROUP, STP_GROUP, CISCO_GROUP];
 
@@ -101,6 +102,14 @@ pub(super) fn join_cisco(socket: L2Socket, ifindex: u32) -> Result<L2Socket, Mem
 /// Join the fixed Ethernet ISL multicast destinations
 pub(super) fn join_isl(socket: L2Socket, ifindex: u32) -> Result<L2Socket, MembershipError> {
     join_fixed(socket, ifindex, isl_groups())
+}
+
+/// Join the IPv6 all-nodes multicast destination for Router Advertisements
+pub(super) fn join_ipv6_all_nodes(
+    socket: L2Socket,
+    ifindex: u32,
+) -> Result<L2Socket, MembershipError> {
+    join_fixed(socket, ifindex, [IPV6_ALL_NODES_GROUP])
 }
 
 fn join_fixed(
