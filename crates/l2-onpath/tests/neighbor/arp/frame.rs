@@ -1,21 +1,28 @@
-use std::error::Error;
-
 use l2_onpath::{CommitmentSubject, neighbor::arp::ValidatedArpAnnouncement};
 
-use super::fixture;
+use super::fixture::{self, TestResult};
 
 #[test]
-fn valid_announcements_commit_exact_bytes_for_both_role_types() -> Result<(), Box<dyn Error>> {
+fn valid_announcements_commit_exact_bytes_for_both_role_types() -> TestResult {
     for scope in [fixture::control()?, fixture::conflict()?] {
         let bytes = fixture::announcement(scope.sender());
         let proof = ValidatedArpAnnouncement::from_frame(fixture::run_id()?, scope, &bytes)?;
         let tx = proof.commitment();
-        assert_eq!(proof.scope(), scope);
-        assert_eq!(tx.run_id(), fixture::run_id()?.into_bytes());
-        assert_eq!(tx.sequence(), scope.stimulus().sequence());
-        assert_eq!(tx.interface(), scope.sender().interface());
-        assert_eq!(tx.frame_length(), u64::try_from(bytes.len())?);
-        assert_eq!(tx.subject(), CommitmentSubject::UnboundFrameClaim);
+        assert_eq!(
+            (proof.scope(), tx.run_id()),
+            (scope, fixture::run_id()?.into_bytes())
+        );
+        assert_eq!(
+            (tx.sequence(), tx.interface()),
+            (scope.stimulus().sequence(), scope.sender().interface())
+        );
+        assert_eq!(
+            (tx.frame_length(), tx.subject()),
+            (
+                u64::try_from(bytes.len())?,
+                CommitmentSubject::UnboundFrameClaim
+            )
+        );
     }
     let scope = fixture::conflict()?;
     let proof = ValidatedArpAnnouncement::from_frame(
@@ -35,7 +42,7 @@ fn valid_announcements_commit_exact_bytes_for_both_role_types() -> Result<(), Bo
 }
 
 #[test]
-fn every_truncated_prefix_is_rejected() -> Result<(), Box<dyn Error>> {
+fn truncated_and_mismatched_ethernet_or_arp_fields_are_rejected() -> TestResult {
     let scope = fixture::conflict()?;
     let bytes = fixture::announcement(scope.sender());
     assert_eq!(bytes.len(), fixture::FRAME_LENGTH);
@@ -43,18 +50,11 @@ fn every_truncated_prefix_is_rejected() -> Result<(), Box<dyn Error>> {
         let prefix = bytes.get(..end).ok_or("bad fixture prefix")?;
         assert!(
             ValidatedArpAnnouncement::from_frame(fixture::run_id()?, scope, prefix).is_err(),
-            "accepted truncated length {end}"
+            "length {end}"
         );
     }
-    Ok(())
-}
-
-#[test]
-fn mismatched_ethernet_and_arp_fields_are_rejected() -> Result<(), Box<dyn Error>> {
-    let scope = fixture::conflict()?;
-    let bytes = fixture::announcement(scope.sender());
-    let cases: &[(usize, &[u8])] = &[
-        (0, &[2]),
+    for (offset, replacement) in [
+        (0, &[2][..]),
         (6, &[4]),
         (12, &[8, 0]),
         (14, &[0, 2]),
@@ -67,29 +67,28 @@ fn mismatched_ethernet_and_arp_fields_are_rejected() -> Result<(), Box<dyn Error
         (28, &[192, 0, 2, 2]),
         (32, &[2]),
         (38, &[192, 0, 2, 2]),
-    ];
-    for (offset, replacement) in cases {
+    ] {
         let mut changed = bytes.clone();
-        fixture::overwrite(&mut changed, *offset, replacement)?;
+        fixture::overwrite(&mut changed, offset, replacement)?;
         assert!(
             ValidatedArpAnnouncement::from_frame(fixture::run_id()?, scope, &changed).is_err(),
-            "accepted mismatch at offset {offset}"
+            "offset {offset}"
         );
     }
     Ok(())
 }
 
 #[test]
-fn tagged_and_overlong_frames_are_rejected_but_padding_is_committed() -> Result<(), Box<dyn Error>>
-{
+fn tagged_and_overlong_frames_are_rejected_but_padding_is_committed() -> TestResult {
     let scope = fixture::conflict()?;
     let bytes = fixture::announcement(scope.sender());
     let original = ValidatedArpAnnouncement::from_frame(fixture::run_id()?, scope, &bytes)?;
-    let mut tagged = Vec::new();
-    tagged.extend_from_slice(bytes.get(..12).ok_or("missing ethernet addresses")?);
+
+    let mut tagged = Vec::from(bytes.get(..12).ok_or("missing ethernet addresses")?);
     tagged.extend_from_slice(&[0x81, 0, 0, 10, 8, 6]);
     tagged.extend_from_slice(bytes.get(14..).ok_or("missing arp payload")?);
     assert!(ValidatedArpAnnouncement::from_frame(fixture::run_id()?, scope, &tagged).is_err());
+
     for length in 0..=18 {
         let mut padded = bytes.clone();
         padded.extend(std::iter::repeat_n(0xa5, length));
@@ -105,18 +104,19 @@ fn tagged_and_overlong_frames_are_rejected_but_padding_is_committed() -> Result<
             );
         }
     }
-    let mut first_padding = bytes.clone();
-    first_padding.extend_from_slice(&[0; 18]);
-    let mut second_padding = first_padding.clone();
-    fixture::overwrite(&mut second_padding, fixture::FRAME_LENGTH, &[1])?;
-    let first_proof =
-        ValidatedArpAnnouncement::from_frame(fixture::run_id()?, scope, &first_padding)?;
-    let second_proof =
-        ValidatedArpAnnouncement::from_frame(fixture::run_id()?, scope, &second_padding)?;
+    let mut pad_a = bytes.clone();
+    pad_a.extend_from_slice(&[0; 18]);
+    let mut pad_b = pad_a.clone();
+    fixture::overwrite(&mut pad_b, fixture::FRAME_LENGTH, &[1])?;
     assert_ne!(
-        first_proof.commitment().frame_hash(),
-        second_proof.commitment().frame_hash()
+        ValidatedArpAnnouncement::from_frame(fixture::run_id()?, scope, &pad_a)?
+            .commitment()
+            .frame_hash(),
+        ValidatedArpAnnouncement::from_frame(fixture::run_id()?, scope, &pad_b)?
+            .commitment()
+            .frame_hash()
     );
+
     let mut overlong = bytes;
     overlong.extend_from_slice(&[0; 19]);
     assert!(ValidatedArpAnnouncement::from_frame(fixture::run_id()?, scope, &overlong).is_err());

@@ -182,25 +182,20 @@ impl<'a> ScopeSession<'a> {
         let Some(gate) = self.gate.as_deref_mut() else {
             return Ok(());
         };
-        loop {
-            check_budget(deadline, job)?;
+        poll_until(deadline, job, || {
             if observe_exit(child).map_err(ProcessError::Read)?.is_some() {
                 return Err(containment_other(
                     "resource launcher exited before verification",
                 ));
             }
-            if gate.verify(child.id()).map_err(ProcessError::Containment)? {
-                self.verified = true;
-                break;
-            }
-            thread::sleep(POLL_SLEEP);
-        }
+            gate.verify(child.id()).map_err(ProcessError::Containment)
+        })?;
+        self.verified = true;
         check_budget(deadline, job)?;
-        let input = child
+        child
             .stdin
             .as_mut()
-            .ok_or_else(|| containment_other("resource gate input unavailable"))?;
-        input
+            .ok_or_else(|| containment_other("resource gate input unavailable"))?
             .write_all(b"scope\n")
             .map_err(ProcessError::Containment)?;
         if !keep_input {
@@ -259,18 +254,28 @@ impl<'a> ScopeSession<'a> {
             .ok_or_else(|| containment_other("resource scope unavailable"))?;
         check_budget(deadline, job)?;
         gate.request_freeze().map_err(ProcessError::Containment)?;
-        loop {
-            check_budget(deadline, job)?;
-            if gate.poll_frozen().map_err(ProcessError::Containment)? {
-                break;
-            }
-            thread::sleep(POLL_SLEEP);
-        }
+        poll_until(deadline, job, || {
+            gate.poll_frozen().map_err(ProcessError::Containment)
+        })?;
         check_budget(deadline, job)?;
         gate.verify_only_members(outer_pid)
             .map_err(ProcessError::Containment)?;
         check_budget(deadline, job)?;
         self.stop_before_reap()
+    }
+}
+
+fn poll_until(
+    deadline: Instant,
+    job: Option<&Job>,
+    mut ready: impl FnMut() -> Result<bool, ProcessError>,
+) -> Result<(), ProcessError> {
+    loop {
+        check_budget(deadline, job)?;
+        if ready()? {
+            return Ok(());
+        }
+        thread::sleep(POLL_SLEEP);
     }
 }
 
@@ -321,13 +326,23 @@ fn abort_with_workers<const WORKERS: usize>(
     workers: [JoinHandle<()>; WORKERS],
     primary: ProcessError,
 ) -> ProcessError {
+    abort_workers_then(scope, child, workers, primary, |error| error)
+}
+
+fn abort_workers_then<const WORKERS: usize>(
+    scope: &mut ScopeSession<'_>,
+    child: &mut Child,
+    workers: [JoinHandle<()>; WORKERS],
+    primary: ProcessError,
+    map_error: impl FnOnce(ProcessError) -> ProcessError,
+) -> ProcessError {
     let lost = matches!(&primary, ProcessError::Read(source) if lost_child(source));
     let cleanup = scope.stop();
     if !lost {
         stop_and_reap(child);
     }
     join_workers_after_stop(workers);
-    with_cleanup_error(primary, cleanup)
+    with_cleanup_error(map_error(primary), cleanup)
 }
 
 struct ThreadSpawner;
@@ -608,23 +623,19 @@ fn run_capture(
         Stdio::piped(),
         scope.gate.is_some(),
     )?;
-    if let Err(error) = scope.enter(&mut child, deadline, job, false) {
-        return Err(stop_after_error(&mut scope, &mut child, error));
-    }
-    let Some(stdout) = child.stdout.take() else {
-        return Err(stop_after_error(
-            &mut scope,
-            &mut child,
-            read_other("stdout pipe unavailable"),
-        ));
-    };
-    let Some(stderr) = child.stderr.take() else {
-        return Err(stop_after_error(
-            &mut scope,
-            &mut child,
-            read_other("stderr pipe unavailable"),
-        ));
-    };
+    let (stdout, stderr) = (|| -> Result<_, ProcessError> {
+        scope.enter(&mut child, deadline, job, false)?;
+        let stdout = child
+            .stdout
+            .take()
+            .ok_or_else(|| read_other("stdout pipe unavailable"))?;
+        let stderr = child
+            .stderr
+            .take()
+            .ok_or_else(|| read_other("stderr pipe unavailable"))?;
+        Ok((stdout, stderr))
+    })()
+    .map_err(|error| stop_after_error(&mut scope, &mut child, error))?;
     let (sender, receiver) = mpsc::channel();
     let stdout_sender = sender.clone();
     let stdout_worker = match start_worker(spawner, "stdout", move || {
@@ -667,59 +678,46 @@ fn wait_for_capture(
     scope: &mut ScopeSession<'_>,
 ) -> Result<Output, ProcessError> {
     let (mut stdout_result, mut stderr_result, mut status) = (None, None, None);
-    loop {
-        if job.is_some_and(Job::is_cancelled) {
-            return Err(abort_with_workers(
-                scope,
-                child,
-                workers,
-                ProcessError::Cancelled,
-            ));
-        }
-        while let Ok((is_stdout, result)) = receiver.try_recv() {
-            match result {
-                Ok(bytes) if is_stdout => stdout_result = Some(bytes),
-                Ok(bytes) => stderr_result = Some(bytes),
-                Err(error) => return Err(abort_with_workers(scope, child, workers, error)),
+    let ready = (|| -> Result<(), ProcessError> {
+        loop {
+            if job.is_some_and(Job::is_cancelled) {
+                return Err(ProcessError::Cancelled);
             }
-        }
-        if status.is_none() {
-            status = match observe_exit(child) {
-                Ok(status) => status,
-                Err(error) => {
-                    return Err(abort_with_workers(
-                        scope,
-                        child,
-                        workers,
-                        ProcessError::Read(error),
-                    ));
-                }
-            };
-        }
-        if status.is_some() && stdout_result.is_some() && stderr_result.is_some() {
-            for worker in workers {
-                let _ = worker.join();
+            while let Ok((is_stdout, result)) = receiver.try_recv() {
+                let bytes = result?;
+                *(if is_stdout {
+                    &mut stdout_result
+                } else {
+                    &mut stderr_result
+                }) = Some(bytes);
             }
-            return finish_capture(
-                child,
-                status,
-                stdout_result,
-                stderr_result,
-                deadline,
-                job,
-                scope,
-            );
+            if status.is_none() {
+                status = observe_exit(child).map_err(ProcessError::Read)?;
+            }
+            if status.is_some() && stdout_result.is_some() && stderr_result.is_some() {
+                return Ok(());
+            }
+            if Instant::now() >= deadline {
+                return Err(ProcessError::TimedOut);
+            }
+            thread::sleep(POLL_SLEEP);
         }
-        if Instant::now() >= deadline {
-            return Err(abort_with_workers(
-                scope,
-                child,
-                workers,
-                ProcessError::TimedOut,
-            ));
-        }
-        thread::sleep(POLL_SLEEP);
+    })();
+    if let Err(error) = ready {
+        return Err(abort_with_workers(scope, child, workers, error));
     }
+    for worker in workers {
+        let _ = worker.join();
+    }
+    finish_capture(
+        child,
+        status,
+        stdout_result,
+        stderr_result,
+        deadline,
+        job,
+        scope,
+    )
 }
 
 fn finish_capture(
@@ -989,16 +987,11 @@ fn wait_for_streaming(
             }
             Ok(None) => thread::sleep(POLL_SLEEP),
             Err(error) => {
-                let lost = matches!(&error, ProcessError::Read(source) if lost_child(source));
-                let cleanup = scope.stop();
-                if !lost {
-                    stop_and_reap(child);
-                }
-                join_workers_after_stop([worker]);
-                let error = map_timeout(error, || {
-                    ProcessError::ObjectExportTimeout(monitor.timeout_receipt())
-                });
-                return Err(with_cleanup_error(error, cleanup));
+                return Err(abort_workers_then(scope, child, [worker], error, |error| {
+                    map_timeout(error, || {
+                        ProcessError::ObjectExportTimeout(monitor.timeout_receipt())
+                    })
+                }));
             }
         }
     }
@@ -1452,13 +1445,18 @@ fn bump_peak(
     Ok(())
 }
 
-const fn export_limit(
-    resource: ObjectExportResource,
-    maximum: u64,
+const fn check_limit(
     observed: u64,
-    usage: &ObjectExportUsage,
-) -> ProcessError {
-    ProcessError::ObjectExportLimit(ObjectExportLimit::new(resource, maximum, observed, *usage))
+    maximum: u64,
+    resource: ObjectExportResource,
+    usage: ObjectExportUsage,
+) -> Result<(), ProcessError> {
+    if observed > maximum {
+        return Err(ProcessError::ObjectExportLimit(ObjectExportLimit::new(
+            resource, maximum, observed, usage,
+        )));
+    }
+    Ok(())
 }
 
 fn observe_tree_entry(
@@ -1480,16 +1478,16 @@ fn observe_tree_entry(
     let relative_path = relative_directory.join(entry.file_name());
     let metadata = fs::symlink_metadata(&path).map_err(ProcessError::Read)?;
     if metadata.file_type().is_dir() {
-        if scan.entries > maximum_entries {
-            return Err(export_limit(
-                ObjectExportResource::TreeEntries,
-                maximum_entries,
-                scan.entries,
-                usage,
-            ));
-        }
-        let directory = open_tree_directory(&path).map_err(ProcessError::Read)?;
-        directories.push((relative_path, directory));
+        check_limit(
+            scan.entries,
+            maximum_entries,
+            ObjectExportResource::TreeEntries,
+            *usage,
+        )?;
+        directories.push((
+            relative_path,
+            open_tree_directory(&path).map_err(ProcessError::Read)?,
+        ));
         return Ok(());
     }
     bump_peak(
@@ -1498,14 +1496,12 @@ fn observe_tree_entry(
         &mut usage.temporary_files_peak,
         "TShark object file count overflow",
     )?;
-    if scan.files > budget.temporary_files {
-        return Err(export_limit(
-            ObjectExportResource::Files,
-            budget.temporary_files,
-            scan.files,
-            usage,
-        ));
-    }
+    check_limit(
+        scan.files,
+        budget.temporary_files,
+        ObjectExportResource::Files,
+        *usage,
+    )?;
     if metadata.file_type().is_file() {
         bump_peak(
             &mut scan.bytes,
@@ -1513,23 +1509,19 @@ fn observe_tree_entry(
             &mut usage.temporary_bytes_peak,
             "TShark object byte count overflow",
         )?;
-        if scan.bytes > budget.temporary_bytes {
-            return Err(export_limit(
-                ObjectExportResource::Bytes,
-                budget.temporary_bytes,
-                scan.bytes,
-                usage,
-            ));
-        }
+        check_limit(
+            scan.bytes,
+            budget.temporary_bytes,
+            ObjectExportResource::Bytes,
+            *usage,
+        )?;
     }
-    if scan.entries > maximum_entries {
-        return Err(export_limit(
-            ObjectExportResource::TreeEntries,
-            maximum_entries,
-            scan.entries,
-            usage,
-        ));
-    }
+    check_limit(
+        scan.entries,
+        maximum_entries,
+        ObjectExportResource::TreeEntries,
+        *usage,
+    )?;
     if let Some(relative_path) = eligible_object_path(&relative_path)
         && let Some(snapshot) = ObjectFileSnapshot::from_metadata(&metadata)
     {
@@ -1563,11 +1555,16 @@ fn open_tree_directory(path: &Path) -> io::Result<File> {
 }
 
 #[cfg(not(target_os = "linux"))]
-fn open_tree_directory(_path: &Path) -> io::Result<File> {
-    Err(io::Error::new(
+fn unsupported_scan() -> io::Error {
+    io::Error::new(
         io::ErrorKind::Unsupported,
         "safe TShark object scanning requires Linux",
-    ))
+    )
+}
+
+#[cfg(not(target_os = "linux"))]
+fn open_tree_directory(_path: &Path) -> io::Result<File> {
+    Err(unsupported_scan())
 }
 
 #[cfg(target_os = "linux")]
@@ -1577,10 +1574,7 @@ fn tree_directory_source(directory: &File) -> io::Result<std::path::PathBuf> {
 
 #[cfg(not(target_os = "linux"))]
 fn tree_directory_source(_directory: &File) -> io::Result<std::path::PathBuf> {
-    Err(io::Error::new(
-        io::ErrorKind::Unsupported,
-        "safe TShark object scanning requires Linux",
-    ))
+    Err(unsupported_scan())
 }
 
 fn intersect_object_scans(

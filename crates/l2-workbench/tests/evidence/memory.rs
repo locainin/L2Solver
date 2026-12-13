@@ -1,31 +1,53 @@
+use crate::{
+    TestResult, assert_mem_limit, bytes_node, edge, encode_snapshot, node, snapshot_limits,
+};
 use l2_workbench::{
-    evidence::{Case, CaseSnapshotLimits, Edge, EvidenceError, EvidenceStatus},
-    job::{MemoryBudget, MemoryClass, MemoryError},
+    evidence::{Case, EvidenceError, EvidenceStatus::Observed},
+    job::{MemoryBudget, MemoryClass},
     sha256,
 };
 use serde_json::json;
-use std::error::Error;
+use std::{
+    io::{self, Read},
+    sync::{
+        Arc, Barrier,
+        atomic::{AtomicUsize, Ordering},
+    },
+    thread,
+};
 
 #[path = "memory/working_set.rs"]
 mod working_set;
-use std::io::{self, Read};
-use std::sync::Barrier;
-use std::sync::{
-    Arc,
-    atomic::{AtomicUsize, Ordering},
-};
-use std::thread;
 
-type TestResult = Result<(), Box<dyn Error>>;
+fn restore_mem(graph: &[u8], pack: &[u8], budget: &MemoryBudget) -> Result<Case, EvidenceError> {
+    Case::from_snapshot_with_memory(graph, pack, snapshot_limits(), budget).map(|(c, _)| c)
+}
+
+fn assert_denied_under_pressure<T>(
+    case: &mut Case,
+    budget: &MemoryBudget,
+    leave: u64,
+    op: impl FnOnce(&mut Case) -> Result<T, EvidenceError>,
+) -> TestResult {
+    let before = case.to_json()?;
+    let used = budget.snapshot()?.used(MemoryClass::Case);
+    let remaining = budget.snapshot()?.limit_bytes - budget.snapshot()?.used_bytes - leave;
+    let blocker = budget.try_reserve(MemoryClass::Executor, remaining)?;
+    assert_mem_limit(&op(case));
+    assert_eq!(budget.snapshot()?.used(MemoryClass::Case), used);
+    drop(blocker);
+    assert_eq!(case.to_json()?, before);
+    Ok(())
+}
 
 #[test]
-fn case_reports_its_own_retained_charge_without_including_other_cases() -> TestResult {
+fn case_charges_and_blob_policy_interact_cleanly_with_memory_budget() -> TestResult {
     let budget = MemoryBudget::new(1_000_000);
     let mut first = Case::with_memory_budget(&budget)?;
-    first.add_bytes_node("first", b"body", Vec::new(), json!({"label":"first"}))?;
+    bytes_node(&mut first, "first", b"body", json!({"label":"first"}))?;
     let first_bytes = first.charged_memory_bytes().ok_or("missing Case charge")?;
     let mut second = Case::with_memory_budget(&budget)?;
-    second.add_bytes_node("second", b"different", Vec::new(), json!({}))?;
+    bytes_node(&mut second, "second", b"different", json!({}))?;
     assert_eq!(first.charged_memory_bytes(), Some(first_bytes));
     assert_eq!(
         budget.snapshot()?.used_bytes,
@@ -35,12 +57,9 @@ fn case_reports_its_own_retained_charge_without_including_other_cases() -> TestR
                 .ok_or("missing second charge")?
     );
     assert_eq!(Case::new().charged_memory_bytes(), None);
-    Ok(())
-}
+    drop((first, second));
+    assert_eq!(budget.snapshot()?.used_bytes, 0);
 
-#[test]
-fn case_applies_blob_policy_and_shared_memory_pressure_together() -> TestResult {
-    let budget = MemoryBudget::new(100_000);
     assert!(matches!(
         Case::with_blob_limit_and_memory_budget(0, &budget),
         Err(EvidenceError::InvalidResourceLimit {
@@ -61,140 +80,55 @@ fn case_applies_blob_policy_and_shared_memory_pressure_together() -> TestResult 
     drop(case);
     assert_eq!(budget.snapshot()?.used_bytes, 0);
 
-    let exhausted = MemoryBudget::new(0);
-    let mut case = Case::with_blob_limit_and_memory_budget(4, &exhausted)?;
-    assert!(matches!(
-        case.add_blob(b"one"),
-        Err(EvidenceError::Memory(MemoryError::Limit { .. }))
-    ));
-    assert_eq!(case.blobs().len(), 0);
+    let zero = MemoryBudget::new(0);
+    let mut empty = Case::with_blob_limit_and_memory_budget(4, &zero)?;
+    assert_mem_limit(&empty.add_blob(b"one"));
+    assert_eq!(empty.blobs(), []);
     Ok(())
 }
 
 #[test]
-fn case_growth_rejects_pressure_before_retaining_new_blob() -> TestResult {
-    let budget = MemoryBudget::new(1_000_000);
-    let mut case = Case::with_memory_budget(&budget)?;
-    case.add_bytes_node("original", b"old", Vec::new(), json!({}))?;
-    let before = case.to_json()?;
-    let before_used = budget.snapshot()?.used_bytes;
-    let other = budget.try_reserve(MemoryClass::Executor, 1_000_000 - before_used - 1)?;
-
-    let error = case
-        .add_bytes_node("new", b"four", Vec::new(), json!({}))
-        .err();
-    assert!(matches!(
-        error,
-        Some(EvidenceError::Memory(MemoryError::Limit { .. }))
-    ));
-    assert_eq!(case.to_json()?, before);
-    assert_eq!(budget.snapshot()?.used(MemoryClass::Case), before_used);
-
-    drop(other);
-    case.add_bytes_node("new", b"four", Vec::new(), json!({}))?;
-    assert!(budget.snapshot()?.used(MemoryClass::Case) >= before_used + 4);
-    drop(case);
-    assert_eq!(budget.snapshot()?.used_bytes, 0);
-    Ok(())
-}
-
-#[test]
-fn source_metadata_and_limitations_participate_in_shared_pressure() -> TestResult {
-    let budget = MemoryBudget::new(1_000_000);
-    let mut case = Case::with_memory_budget(&budget)?;
-    case.add_source("first.bin", "file", 0, &sha256(b""), None)?;
-    let used = budget.snapshot()?.used(MemoryClass::Case);
-    assert!(
-        used > 0,
-        "source records and their index need a live charge"
-    );
-    let other = budget.try_reserve(MemoryClass::Executor, 1_000_000 - used - 1)?;
-    let before = case.to_json()?;
-    let failure = case.add_limitation("bounded explanation");
-    assert!(matches!(
-        failure,
-        Err(EvidenceError::Memory(MemoryError::Limit { .. }))
-    ));
-    assert_eq!(case.to_json()?, before);
-    drop(other);
-    drop(case);
-    assert_eq!(budget.snapshot()?.used_bytes, 0);
-    Ok(())
-}
-
-#[test]
-fn rebinding_source_label_does_not_mutate_the_case_when_memory_is_unavailable() -> TestResult {
+fn case_mutations_reject_pressure_before_mutating_state() -> TestResult {
     let budget = MemoryBudget::new(1_000_000);
     let mut case = Case::with_memory_budget(&budget)?;
     let source = case.add_source("a", "file", 0, &sha256(b""), None)?;
-    let used = budget.snapshot()?.used(MemoryClass::Case);
-    let other = budget.try_reserve(MemoryClass::Executor, 1_000_000 - used)?;
-    let before = case.to_json()?;
-    let result = case.rebind_source_label(&source, "longer-name.bin");
-    assert!(matches!(
-        result,
-        Err(EvidenceError::Memory(MemoryError::Limit { .. }))
-    ));
-    assert_eq!(case.to_json()?, before);
-    assert_eq!(budget.snapshot()?.used(MemoryClass::Case), used);
-    drop(other);
+    assert!(budget.snapshot()?.used(MemoryClass::Case) > 0);
+    let first = bytes_node(&mut case, "original", b"old", json!({"kind": "value"}))?;
+    let second = node(&mut case, "second", json!({}))?;
+    let before_blob = budget.snapshot()?.used_bytes;
+
+    assert_denied_under_pressure(&mut case, &budget, 1, |c| {
+        bytes_node(c, "new", b"four", json!({}))
+    })?;
+    assert_denied_under_pressure(&mut case, &budget, 1, |c| {
+        c.add_limitation("bounded explanation")
+    })?;
+    assert_denied_under_pressure(&mut case, &budget, 0, |c| {
+        c.rebind_source_label(&source, "longer-name.bin")
+    })?;
+    assert_denied_under_pressure(&mut case, &budget, 1, |c| {
+        c.add_edge(edge(
+            first,
+            second,
+            "related",
+            Observed,
+            "The nodes are related",
+        ))
+    })?;
+    assert_denied_under_pressure(&mut case, &budget, 0, |c| c.validate())?;
+    assert_denied_under_pressure(&mut case, &budget, 0, |c| c.try_clone())?;
+
+    bytes_node(&mut case, "new", b"four", json!({}))?;
+    assert!(budget.snapshot()?.used(MemoryClass::Case) >= before_blob + 4);
     case.rebind_source_label(&source, "longer-name.bin")?;
-    drop(case);
-    assert_eq!(budget.snapshot()?.used_bytes, 0);
-    Ok(())
-}
-
-#[test]
-fn graph_nodes_and_edges_are_admitted_before_they_are_retained() -> TestResult {
-    let budget = MemoryBudget::new(1_000_000);
-    let mut case = Case::with_memory_budget(&budget)?;
-    let first = case.add_node("first", None, Vec::new(), json!({"kind": "value"}))?;
-    let second = case.add_node("second", None, Vec::new(), json!({}))?;
-    let used = budget.snapshot()?.used(MemoryClass::Case);
-    assert!(
-        used > 0,
-        "graph records need a live charge even without blobs"
-    );
-    let other = budget.try_reserve(MemoryClass::Executor, 1_000_000 - used - 1)?;
-    let before = case.to_json()?;
-    let failure = case.add_edge(Edge {
-        from: first,
-        to: second,
-        relation: "related".to_owned(),
-        status: EvidenceStatus::Observed,
-        reason: "The nodes are related".to_owned(),
-    });
-    assert!(matches!(
-        failure,
-        Err(EvidenceError::Memory(MemoryError::Limit { .. }))
-    ));
-    assert_eq!(case.to_json()?, before);
-    assert_eq!(budget.snapshot()?.used(MemoryClass::Case), used);
-    drop(other);
-    drop(case);
-    assert_eq!(budget.snapshot()?.used_bytes, 0);
-    Ok(())
-}
-
-#[test]
-fn failed_transaction_releases_the_rolled_back_blob_charge() -> TestResult {
-    let budget = MemoryBudget::new(1_000_000);
-    let mut case = Case::with_memory_budget(&budget)?;
-    case.add_bytes_node("original", b"old", Vec::new(), json!({}))?;
-    let before = budget.snapshot()?.used(MemoryClass::Case);
-    let result = case.transaction(|case| {
-        case.add_bytes_node("temporary", b"discarded", Vec::new(), json!({}))?;
-        Err::<(), _>(EvidenceError::InvalidSourceRange)
-    });
-    assert_eq!(result, Err(EvidenceError::InvalidSourceRange));
-    assert_eq!(case.resource_usage().blob_bytes, 3);
     let after = budget.snapshot()?.used(MemoryClass::Case);
-    assert!(after >= before);
-    let repeated = case.transaction(|case| {
-        case.add_bytes_node("temporary", b"discarded", Vec::new(), json!({}))?;
-        Err::<(), _>(EvidenceError::InvalidSourceRange)
-    });
-    assert_eq!(repeated, Err(EvidenceError::InvalidSourceRange));
+    case.validate()?;
+    assert_eq!(budget.snapshot()?.used(MemoryClass::Case), after);
+    let cloned = case.try_clone()?;
+    assert_eq!(cloned, case);
+    assert!(!case.identity().identifies(&cloned));
+    assert!(budget.snapshot()?.used(MemoryClass::Case) > after);
+    drop(cloned);
     assert_eq!(budget.snapshot()?.used(MemoryClass::Case), after);
     drop(case);
     assert_eq!(budget.snapshot()?.used_bytes, 0);
@@ -202,55 +136,38 @@ fn failed_transaction_releases_the_rolled_back_blob_charge() -> TestResult {
 }
 
 #[test]
-fn transaction_checkpoint_is_admitted_before_its_storage_is_allocated() -> TestResult {
-    let budget = MemoryBudget::new(0);
+fn failed_transactions_and_exhausted_checkpoints_handle_memory_cleanly() -> TestResult {
+    let budget = MemoryBudget::new(1_000_000);
     let mut case = Case::with_memory_budget(&budget)?;
+    bytes_node(&mut case, "original", b"old", json!({}))?;
+    let before = budget.snapshot()?.used(MemoryClass::Case);
+    let mut after = 0;
+    for iteration in 0..2 {
+        let res = case.transaction(|c| {
+            bytes_node(c, "temporary", b"discarded", json!({}))?;
+            Err::<(), _>(EvidenceError::InvalidSourceRange)
+        });
+        assert_eq!(res, Err(EvidenceError::InvalidSourceRange));
+        assert_eq!(case.resource_usage().blob_bytes, 3);
+        let used = budget.snapshot()?.used(MemoryClass::Case);
+        if iteration == 0 {
+            assert!(used >= before);
+            after = used;
+        } else {
+            assert_eq!(used, after);
+        }
+    }
+    drop(case);
+    assert_eq!(budget.snapshot()?.used_bytes, 0);
+
+    let zero = MemoryBudget::new(0);
+    let mut empty = Case::with_memory_budget(&zero)?;
     let mut ran = false;
-    let result = case.transaction(|_| {
+    assert_mem_limit(&empty.transaction(|_| {
         ran = true;
         Ok::<(), EvidenceError>(())
-    });
-    assert!(matches!(
-        result,
-        Err(EvidenceError::Memory(MemoryError::Limit { .. }))
-    ));
-    assert!(!ran);
-    assert_eq!(budget.snapshot()?.used_bytes, 0);
-    Ok(())
-}
-
-#[test]
-fn snapshot_restore_charges_the_new_case_and_fails_cleanly_under_pressure() -> TestResult {
-    let mut original = Case::new();
-    original.add_bytes_node(
-        "content",
-        b"snapshot contents",
-        Vec::new(),
-        json!({"sample":1}),
-    )?;
-    let mut graph = Vec::new();
-    let mut pack = Vec::new();
-    let limits = CaseSnapshotLimits::new(1_000_000, 1_000_000);
-    original.write_snapshot(&mut graph, &mut pack, limits)?;
-
-    let budget = MemoryBudget::new(1_000_000);
-    let (restored, _) =
-        Case::from_snapshot_with_memory(graph.as_slice(), pack.as_slice(), limits, &budget)?;
-    assert_eq!(restored, original);
-    assert!(
-        budget.snapshot()?.used(MemoryClass::Case) >= u64::try_from(b"snapshot contents".len())?
-    );
-    drop(restored);
-    assert_eq!(budget.snapshot()?.used_bytes, 0);
-
-    let restricted = MemoryBudget::new(1);
-    let result =
-        Case::from_snapshot_with_memory(graph.as_slice(), pack.as_slice(), limits, &restricted);
-    assert!(matches!(
-        result,
-        Err(EvidenceError::Memory(MemoryError::Limit { .. }))
-    ));
-    assert_eq!(restricted.snapshot()?.used_bytes, 0);
+    }));
+    assert!(!ran && zero.snapshot()?.used_bytes == 0);
     Ok(())
 }
 
@@ -267,101 +184,80 @@ impl<R: Read> Read for CountingInput<R> {
 }
 
 #[test]
-fn snapshot_reader_buffers_are_admitted_before_input_is_read() -> TestResult {
-    let budget = MemoryBudget::new(1);
+fn snapshot_restore_buffers_and_failures_obey_memory_budget() -> TestResult {
+    let mut original = Case::new();
+    bytes_node(
+        &mut original,
+        "content",
+        b"snapshot contents",
+        json!({"sample":1}),
+    )?;
+    let limits = snapshot_limits();
+    let (graph, pack) = encode_snapshot(&original, limits)?;
+
+    let budget = MemoryBudget::new(1_000_000);
+    let restored = restore_mem(&graph, &pack, &budget)?;
+    assert_eq!(restored, original);
+    assert!(
+        budget.snapshot()?.used(MemoryClass::Case) >= u64::try_from(b"snapshot contents".len())?
+    );
+    drop(restored);
+    assert_eq!(budget.snapshot()?.used_bytes, 0);
+
+    // Truncated pack releases all reader and partial Case charges
+    let shortened = pack.get(..pack.len() - 1).ok_or("expected nonempty pack")?;
+    assert!(restore_mem(&graph, shortened, &budget).is_err());
+    assert_eq!(budget.snapshot()?.used_bytes, 0);
+
+    // Tight budgets fail before reading input or allocating record buffers
     let reads = Arc::new(AtomicUsize::new(0));
-    let graph = CountingInput {
+    let counting = CountingInput {
         input: &b""[..],
         reads: Arc::clone(&reads),
     };
-    let result = Case::from_snapshot_with_memory(
-        graph,
+    let tiny = MemoryBudget::new(1);
+    assert_mem_limit(&restore_mem(&graph, &pack, &tiny));
+    assert_mem_limit(&Case::from_snapshot_with_memory(
+        counting,
         &b""[..],
-        CaseSnapshotLimits::new(1_000_000, 1_000_000),
-        &budget,
+        limits,
+        &tiny,
+    ));
+    assert_eq!(
+        (reads.load(Ordering::SeqCst), tiny.snapshot()?.used_bytes),
+        (0, 0)
     );
-    assert!(matches!(
-        result,
-        Err(EvidenceError::Memory(MemoryError::Limit { .. }))
-    ));
-    assert_eq!(reads.load(Ordering::SeqCst), 0);
-    assert_eq!(budget.snapshot()?.used_bytes, 0);
+
+    let (empty_graph, empty_pack) = encode_snapshot(&Case::new(), limits)?;
+    let reader_only = MemoryBudget::new(2 * 16 * 1024);
+    assert_mem_limit(&restore_mem(&empty_graph, &empty_pack, &reader_only));
+    assert_eq!(reader_only.snapshot()?.used_bytes, 0);
     Ok(())
 }
 
 #[test]
-fn snapshot_record_buffer_respects_pressure_in_addition_to_reader_buffers() -> TestResult {
-    let mut graph = Vec::new();
-    let mut pack = Vec::new();
-    let limits = CaseSnapshotLimits::new(1_000_000, 1_000_000);
-    Case::new().write_snapshot(&mut graph, &mut pack, limits)?;
-    let budget = MemoryBudget::new(2 * 16 * 1024);
-    let result =
-        Case::from_snapshot_with_memory(graph.as_slice(), pack.as_slice(), limits, &budget);
-    assert!(matches!(
-        result,
-        Err(EvidenceError::Memory(MemoryError::Limit { .. }))
-    ));
-    assert_eq!(budget.snapshot()?.used_bytes, 0);
-    Ok(())
-}
-
-#[test]
-fn malformed_budgeted_snapshot_releases_reader_and_partial_case_charges() -> TestResult {
-    let limits = CaseSnapshotLimits::new(1_000_000, 1_000_000);
-    let mut original = Case::new();
-    original.add_bytes_node("content", b"payload", Vec::new(), json!({}))?;
-    let mut graph = Vec::new();
-    let mut pack = Vec::new();
-    original.write_snapshot(&mut graph, &mut pack, limits)?;
-    let budget = MemoryBudget::new(1_000_000);
-    let shortened = pack
-        .get(..pack.len() - 1)
-        .ok_or("expected a nonempty blob pack")?;
-    let result = Case::from_snapshot_with_memory(graph.as_slice(), shortened, limits, &budget);
-    assert!(result.is_err());
-    assert_eq!(budget.snapshot()?.used_bytes, 0);
-    Ok(())
-}
-
-#[test]
-fn concurrent_cases_share_one_bound_and_keep_successful_growth_charged() -> TestResult {
+fn concurrent_cases_share_one_bound_and_reject_unsorted_duplicate_aliases() -> TestResult {
     let probe_budget = MemoryBudget::new(1_000_000);
     let mut probe = Case::with_memory_budget(&probe_budget)?;
-    probe.add_node("initial", None, Vec::new(), json!({}))?;
+    node(&mut probe, "initial", json!({}))?;
     let baseline = probe_budget.snapshot()?.used(MemoryClass::Case);
-    probe.add_node(
-        "extra",
-        None,
-        Vec::new(),
-        json!({"payload": "x".repeat(64)}),
-    )?;
+    node(&mut probe, "extra", json!({"payload": "x".repeat(64)}))?;
     let growth = probe_budget.snapshot()?.used(MemoryClass::Case) - baseline;
+
     let budget = MemoryBudget::new(2 * baseline + growth);
-    let mut first = Case::with_memory_budget(&budget)?;
-    let mut second = Case::with_memory_budget(&budget)?;
-    first.add_node("initial", None, Vec::new(), json!({}))?;
-    second.add_node("initial", None, Vec::new(), json!({}))?;
     let barrier = Arc::new(Barrier::new(2));
-    let handles = [first, second]
-        .into_iter()
-        .map(|mut case| {
-            let barrier = Arc::clone(&barrier);
-            thread::spawn(move || {
-                barrier.wait();
-                let admitted = case
-                    .add_node(
-                        "extra",
-                        None,
-                        Vec::new(),
-                        json!({"payload": "x".repeat(64)}),
-                    )
-                    .is_ok();
-                barrier.wait();
-                admitted
-            })
-        })
-        .collect::<Vec<_>>();
+    let mut handles = Vec::new();
+    for _ in 0..2 {
+        let mut case = Case::with_memory_budget(&budget)?;
+        node(&mut case, "initial", json!({}))?;
+        let barrier = Arc::clone(&barrier);
+        handles.push(thread::spawn(move || {
+            barrier.wait();
+            let admitted = node(&mut case, "extra", json!({"payload": "x".repeat(64)})).is_ok();
+            barrier.wait();
+            admitted
+        }));
+    }
     let mut admitted = 0;
     for handle in handles {
         admitted += usize::from(handle.join().map_err(|_| "worker panicked")?);
@@ -369,75 +265,22 @@ fn concurrent_cases_share_one_bound_and_keep_successful_growth_charged() -> Test
     assert_eq!(admitted, 1);
     assert!(budget.snapshot()?.peak_bytes <= 2 * baseline + growth);
     assert_eq!(budget.snapshot()?.used_bytes, 0);
-    Ok(())
-}
 
-#[test]
-fn case_validation_admits_reference_tracking_before_allocating_it() -> TestResult {
-    let budget = MemoryBudget::new(1_000_000);
-    let mut case = Case::with_memory_budget(&budget)?;
-    case.add_bytes_node("content", b"payload", Vec::new(), json!({}))?;
-    let used = budget.snapshot()?.used(MemoryClass::Case);
-    let other = budget.try_reserve(MemoryClass::Executor, 1_000_000 - used)?;
-    let result = case.validate();
-    assert!(matches!(
-        result,
-        Err(EvidenceError::Memory(MemoryError::Limit { .. }))
-    ));
-    assert_eq!(budget.snapshot()?.used(MemoryClass::Case), used);
-    drop(other);
-    case.validate()?;
-    assert_eq!(budget.snapshot()?.used(MemoryClass::Case), used);
-    drop(case);
-    assert_eq!(budget.snapshot()?.used_bytes, 0);
-    Ok(())
-}
-
-#[test]
-fn validation_rejects_duplicate_aliases_in_unsorted_imported_sources() -> TestResult {
     let mut case = Case::new();
     case.add_source("source.bin", "file", 0, &sha256(b""), None)?;
-    let mut document = serde_json::to_value(&case)?;
-    let source = document
-        .get_mut("sources")
-        .and_then(serde_json::Value::as_array_mut)
-        .and_then(|sources| sources.first_mut())
-        .ok_or("expected a source")?;
-    let fields = source.as_object_mut().ok_or("expected source fields")?;
-    fields.insert(
-        "aliases".to_owned(),
-        json!(["second.bin", "first.bin", "second.bin"]),
-    );
-    let result = Case::from_json(&serde_json::to_vec(&document)?);
+    let mut doc = serde_json::to_value(&case)?;
+    doc.pointer_mut("/sources/0")
+        .and_then(serde_json::Value::as_object_mut)
+        .ok_or("expected source fields")?
+        .insert(
+            "aliases".to_owned(),
+            json!(["second.bin", "first.bin", "second.bin"]),
+        );
     assert!(matches!(
-        result,
+        Case::from_json(&serde_json::to_vec(&doc)?),
         Err(EvidenceError::InvalidText {
             field: "duplicate source alias"
         })
     ));
-    Ok(())
-}
-
-#[test]
-fn checked_case_copy_reserves_a_second_charge_and_has_a_distinct_identity() -> TestResult {
-    let budget = MemoryBudget::new(1_000_000);
-    let mut case = Case::with_memory_budget(&budget)?;
-    case.add_bytes_node("original", b"old", Vec::new(), json!({}))?;
-    let used = budget.snapshot()?.used(MemoryClass::Case);
-    let cloned = case.try_clone()?;
-    assert_eq!(cloned, case);
-    assert!(!case.identity().identifies(&cloned));
-    assert!(budget.snapshot()?.used(MemoryClass::Case) > used);
-    drop(cloned);
-    assert_eq!(budget.snapshot()?.used(MemoryClass::Case), used);
-
-    let other = budget.try_reserve(MemoryClass::Executor, 1_000_000 - used)?;
-    assert!(matches!(
-        case.try_clone(),
-        Err(EvidenceError::Memory(MemoryError::Limit { .. }))
-    ));
-    drop(other);
-    drop(case);
-    assert_eq!(budget.snapshot()?.used_bytes, 0);
     Ok(())
 }

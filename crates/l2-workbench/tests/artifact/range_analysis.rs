@@ -5,62 +5,120 @@ use std::{
 
 use super::{image_support::structural_png, zip_support};
 use l2_workbench::artifact::{
-    AnalysisOmission, AnalysisStatus, ArtifactAnalysisOptions, ArtifactOrigin,
-    ArtifactValidationState, EmbeddedFormat, FileRange, StreamMemory, ZipEndScanLimits,
-    analyze_artifacts_from_reader, analyze_artifacts_observing_zip_ends,
+    AnalysisFormat, AnalysisOmission, AnalysisStatus, ArtifactAnalysis, ArtifactAnalysisOptions,
+    ArtifactOrigin, ArtifactValidationState, EmbeddedFormat, FileRange, StreamMemory,
+    StreamSourceAnalysis, ZipEndScanLimits, analyze_artifacts_from_reader,
+    analyze_artifacts_observing_zip_ends,
+};
+use l2_workbench::job::{MemoryBudget, MemoryClass, MemoryError};
+
+type TestResult = Result<(), Box<dyn Error>>;
+
+const NO_ZIP_SCAN: ZipEndScanLimits = ZipEndScanLimits {
+    max_scan_bytes: 0,
+    max_candidates: 0,
 };
 
+struct TestReader<'a> {
+    cursor: Cursor<&'a [u8]>,
+    max_chunk: Option<usize>,
+    bytes: usize,
+    largest: usize,
+    calls: usize,
+}
+
+impl<'a> TestReader<'a> {
+    const fn new(source: &'a [u8], max_chunk: Option<usize>) -> Self {
+        Self {
+            cursor: Cursor::new(source),
+            max_chunk,
+            bytes: 0,
+            largest: 0,
+            calls: 0,
+        }
+    }
+}
+
+impl Read for TestReader<'_> {
+    fn read(&mut self, buffer: &mut [u8]) -> io::Result<usize> {
+        self.calls += 1;
+        self.largest = self.largest.max(buffer.len());
+        let slice = match self.max_chunk {
+            Some(cap) => {
+                let count = buffer.len().min(cap);
+                buffer
+                    .get_mut(..count)
+                    .ok_or_else(|| io::Error::other("invalid test buffer"))?
+            }
+            None => buffer,
+        };
+        let count = self.cursor.read(slice)?;
+        self.bytes += count;
+        Ok(count)
+    }
+}
+
+fn options() -> ArtifactAnalysisOptions {
+    let mut opts = ArtifactAnalysisOptions::default();
+    opts.limits.max_input_bytes = 512;
+    opts.limits.max_total_output_bytes = 4096;
+    opts.limits.max_total_work_bytes = 32_768;
+    opts.limits.max_artifacts = 16;
+    opts
+}
+
+fn observe_with_checkpoint(
+    reader: &mut impl Read,
+    len: usize,
+    opts: ArtifactAnalysisOptions,
+    checkpoint: Option<usize>,
+    scan_png: bool,
+) -> io::Result<StreamSourceAnalysis> {
+    analyze_artifacts_observing_zip_ends(reader, len, opts, checkpoint, scan_png, NO_ZIP_SCAN, None)
+}
+
+fn analyze_bytes(bytes: &[u8], opts: ArtifactAnalysisOptions) -> io::Result<ArtifactAnalysis> {
+    analyze_artifacts_from_reader(&mut Cursor::new(bytes), bytes.len(), opts)
+}
+
 #[test]
-fn retained_range_bytes_grow_the_shared_report_lease() -> Result<(), Box<dyn Error>> {
-    use l2_workbench::job::{MemoryBudget, MemoryClass, MemoryError};
+fn retained_range_bytes_grow_the_shared_report_lease() -> TestResult {
     let png = structural_png(&[])?;
     let source = [b"prefix".as_slice(), png.as_slice()].concat();
+
     let budget = MemoryBudget::new(4096);
-    let mut png_memory = budget.try_reserve(MemoryClass::Executor, 0)?;
-    let mut report_memory = budget.try_reserve(MemoryClass::Executor, 0)?;
+    let mut png_mem = budget.try_reserve(MemoryClass::Executor, 0)?;
+    let mut report_mem = budget.try_reserve(MemoryClass::Executor, 0)?;
     let result = analyze_artifacts_observing_zip_ends(
         &mut Cursor::new(&source),
         source.len(),
         options(),
         None,
         false,
-        ZipEndScanLimits {
-            max_scan_bytes: 0,
-            max_candidates: 0,
-        },
+        NO_ZIP_SCAN,
         Some(StreamMemory {
-            png_metadata: &mut png_memory,
-            report: &mut report_memory,
+            png_metadata: &mut png_mem,
+            report: &mut report_mem,
         }),
     )?;
-    assert!(
-        result
-            .analysis
-            .artifacts
-            .iter()
-            .any(|artifact| artifact.bytes == png)
-    );
-    assert!(report_memory.bytes() >= u64::try_from(png.len())?);
-    drop(result);
-    drop(report_memory);
-    drop(png_memory);
+    assert!(result.analysis.artifacts.iter().any(|a| a.bytes == png));
+    assert!(report_mem.bytes() >= u64::try_from(png.len())?);
+    drop((result, report_mem, png_mem));
     assert_eq!(budget.snapshot()?.used_bytes, 0);
-    let budget = MemoryBudget::new(1);
-    let mut png_memory = budget.try_reserve(MemoryClass::Executor, 0)?;
-    let mut report_memory = budget.try_reserve(MemoryClass::Executor, 0)?;
+
+    let tiny = MemoryBudget::new(1);
+    let mut png_mem = tiny.try_reserve(MemoryClass::Executor, 0)?;
+    let mut report_mem = tiny.try_reserve(MemoryClass::Executor, 0)?;
     let error = analyze_artifacts_observing_zip_ends(
         &mut Cursor::new(&source),
         source.len(),
         options(),
         None,
         false,
-        ZipEndScanLimits {
-            max_scan_bytes: 0,
-            max_candidates: 0,
-        },
+        NO_ZIP_SCAN,
         Some(StreamMemory {
-            png_metadata: &mut png_memory,
-            report: &mut report_memory,
+            png_metadata: &mut png_mem,
+            report: &mut report_mem,
         }),
     )
     .err()
@@ -68,80 +126,19 @@ fn retained_range_bytes_grow_the_shared_report_lease() -> Result<(), Box<dyn Err
     assert!(matches!(
         error
             .get_ref()
-            .and_then(|source| source.downcast_ref::<MemoryError>()),
+            .and_then(|s| s.downcast_ref::<MemoryError>()),
         Some(MemoryError::Limit { .. })
     ));
     Ok(())
 }
 
-fn analyze_with_checkpoint(
-    reader: &mut impl Read,
-    length: usize,
-    settings: ArtifactAnalysisOptions,
-    checkpoint: usize,
-    scan_png: bool,
-) -> io::Result<l2_workbench::artifact::StreamSourceAnalysis> {
-    analyze_artifacts_observing_zip_ends(
-        reader,
-        length,
-        settings,
-        Some(checkpoint),
-        scan_png,
-        ZipEndScanLimits {
-            max_scan_bytes: 0,
-            max_candidates: 0,
-        },
-        None,
-    )
-}
-
-fn analyze_png_only(
-    reader: &mut impl Read,
-    length: usize,
-    settings: ArtifactAnalysisOptions,
-) -> io::Result<l2_workbench::artifact::StreamSourceAnalysis> {
-    analyze_artifacts_observing_zip_ends(
-        reader,
-        length,
-        settings,
-        None,
-        true,
-        ZipEndScanLimits {
-            max_scan_bytes: 0,
-            max_candidates: 0,
-        },
-        None,
-    )
-}
-
 #[test]
-fn zip_end_observation_crosses_short_reads_and_captures_the_prefix_hash()
--> Result<(), Box<dyn Error>> {
-    struct ShortReader<'a> {
-        source: Cursor<&'a [u8]>,
-        bytes: usize,
-    }
-    impl Read for ShortReader<'_> {
-        fn read(&mut self, buffer: &mut [u8]) -> io::Result<usize> {
-            let count = buffer.len().min(3);
-            let read = self.source.read(
-                buffer
-                    .get_mut(..count)
-                    .ok_or_else(|| io::Error::other("invalid test buffer"))?,
-            )?;
-            self.bytes += read;
-            Ok(read)
-        }
-    }
-    let mut source = b"prefix".to_vec();
-    source.extend_from_slice(b"PK\x05\x06");
+fn zip_end_observation_crosses_short_reads_and_captures_the_prefix_hash() -> TestResult {
+    let mut source = b"prefixPK\x05\x06".to_vec();
     source.extend_from_slice(&[0_u8; 18]);
     let boundary = source.len();
     source.extend_from_slice(&[9_u8; 300]);
-    let mut reader = ShortReader {
-        source: Cursor::new(&source),
-        bytes: 0,
-    };
+    let mut reader = TestReader::new(&source, Some(3));
     let result = analyze_artifacts_observing_zip_ends(
         &mut reader,
         source.len(),
@@ -154,12 +151,12 @@ fn zip_end_observation_crosses_short_reads_and_captures_the_prefix_hash()
         },
         None,
     )?;
-    let observation = result.zip_observation.ok_or("ZIP observation missing")?;
-    assert_eq!(observation.candidates.len(), 1);
-    let candidate = observation.candidates.first().ok_or("candidate missing")?;
-    assert_eq!(candidate.end, boundary);
+    let obs = result.zip_observation.ok_or("ZIP observation missing")?;
+    assert_eq!(obs.candidates.len(), 1);
+    let cand = obs.candidates.first().ok_or("candidate missing")?;
+    assert_eq!(cand.end, boundary);
     assert_eq!(
-        candidate.sha256,
+        cand.sha256,
         l2_workbench::sha256(source.get(..boundary).ok_or("prefix missing")?)
     );
     assert_eq!(reader.bytes, source.len());
@@ -168,13 +165,13 @@ fn zip_end_observation_crosses_short_reads_and_captures_the_prefix_hash()
 }
 
 #[test]
-fn zip_end_observation_reports_candidate_and_scan_limits() -> Result<(), Box<dyn Error>> {
+fn zip_end_observation_reports_candidate_and_scan_limits() -> TestResult {
     let mut source = Vec::new();
     for _ in 0..3 {
         source.extend_from_slice(b"PK\x05\x06");
         source.extend_from_slice(&[0_u8; 18]);
     }
-    let result = analyze_artifacts_observing_zip_ends(
+    let obs = analyze_artifacts_observing_zip_ends(
         &mut Cursor::new(&source),
         source.len(),
         options(),
@@ -185,11 +182,12 @@ fn zip_end_observation_reports_candidate_and_scan_limits() -> Result<(), Box<dyn
             max_candidates: 1,
         },
         None,
-    )?;
-    let observed = result.zip_observation.ok_or("ZIP observation missing")?;
-    assert_eq!(observed.candidates.len(), 1);
-    assert_eq!(observed.omitted_candidates, 2);
-    let result = analyze_artifacts_observing_zip_ends(
+    )?
+    .zip_observation
+    .ok_or("ZIP observation missing")?;
+    assert_eq!((obs.candidates.len(), obs.omitted_candidates), (1, 2));
+
+    let obs = analyze_artifacts_observing_zip_ends(
         &mut Cursor::new(&source),
         source.len(),
         options(),
@@ -200,16 +198,18 @@ fn zip_end_observation_reports_candidate_and_scan_limits() -> Result<(), Box<dyn
             max_candidates: 4,
         },
         None,
-    )?;
-    let observed = result.zip_observation.ok_or("ZIP observation missing")?;
-    assert_eq!(observed.scanned_bytes, 10);
-    assert_eq!(observed.candidates.len(), 0);
-    assert_eq!(observed.unscanned_bytes, source.len());
+    )?
+    .zip_observation
+    .ok_or("ZIP observation missing")?;
+    assert_eq!(
+        (obs.scanned_bytes, obs.candidates.len(), obs.unscanned_bytes),
+        (10, 0, source.len())
+    );
     Ok(())
 }
 
 #[test]
-fn png_iend_and_zip_end_hashes_remain_exact_with_shared_lookahead() -> Result<(), Box<dyn Error>> {
+fn png_iend_and_zip_end_hashes_remain_exact_with_shared_lookahead() -> TestResult {
     let png = structural_png(&[])?;
     let mut source = png.clone();
     source.extend_from_slice(b"PK\x05\x06");
@@ -235,8 +235,8 @@ fn png_iend_and_zip_end_hashes_remain_exact_with_shared_lookahead() -> Result<()
         result.png.ok_or("PNG missing")?.sha256,
         l2_workbench::sha256(&png)
     );
-    let observation = result.zip_observation.ok_or("ZIP observation missing")?;
-    let end = observation.candidates.first().ok_or("ZIP end missing")?;
+    let obs = result.zip_observation.ok_or("ZIP observation missing")?;
+    let end = obs.candidates.first().ok_or("ZIP end missing")?;
     assert_eq!(end.end, zip_end);
     assert_eq!(
         end.sha256,
@@ -247,119 +247,83 @@ fn png_iend_and_zip_end_hashes_remain_exact_with_shared_lookahead() -> Result<()
 }
 
 #[test]
-fn prefix_checkpoint_and_full_source_hash_share_one_reader_pass() -> Result<(), Box<dyn Error>> {
+fn prefix_checkpoint_and_full_source_hash_share_one_reader_pass() -> TestResult {
     let source = structural_png(&[])?;
     let checkpoint = 17;
+    let prefix_hash = l2_workbench::sha256(source.get(..checkpoint).ok_or("prefix missing")?);
+    let source_hash = l2_workbench::sha256(&source);
     for scan_png in [false, true] {
-        let result = analyze_with_checkpoint(
+        let result = observe_with_checkpoint(
             &mut Cursor::new(&source),
             source.len(),
             options(),
-            checkpoint,
+            Some(checkpoint),
             scan_png,
         )?;
-        assert_eq!(
-            result.prefix_sha256.as_deref(),
-            Some(l2_workbench::sha256(source.get(..checkpoint).ok_or("prefix missing")?).as_str())
-        );
-        assert_eq!(result.analysis.source_sha256, l2_workbench::sha256(&source));
+        assert_eq!(result.prefix_sha256.as_deref(), Some(prefix_hash.as_str()));
+        assert_eq!(result.analysis.source_sha256, source_hash);
         assert_eq!(result.png.is_some(), scan_png);
     }
+    let small = [0_u8; 8];
+    assert!(
+        observe_with_checkpoint(
+            &mut Cursor::new(&small),
+            small.len(),
+            options(),
+            Some(9),
+            false
+        )
+        .is_err()
+    );
     Ok(())
 }
 
 #[test]
-fn prefix_checkpoint_outside_the_source_is_rejected() {
-    let source = [0_u8; 8];
-    assert!(
-        analyze_with_checkpoint(&mut Cursor::new(&source), source.len(), options(), 9, false)
-            .is_err()
-    );
-}
-
-#[test]
-fn streamed_png_and_source_are_hashed_in_one_pass_with_exact_iend_range()
--> Result<(), Box<dyn Error>> {
-    struct Counted<'a> {
-        source: Cursor<&'a [u8]>,
-        bytes: usize,
-    }
-    impl Read for Counted<'_> {
-        fn read(&mut self, buffer: &mut [u8]) -> io::Result<usize> {
-            let count = self.source.read(buffer)?;
-            self.bytes += count;
-            Ok(count)
-        }
-    }
+fn streamed_png_hashing_crc_and_work_limit() -> TestResult {
     let png = structural_png(&[])?;
     let source = [png.as_slice(), b"unchanged trailing bytes"].concat();
-    let mut reader = Counted {
-        source: Cursor::new(&source),
-        bytes: 0,
-    };
+    let mut reader = TestReader::new(&source, None);
     let mut settings = options();
     settings.limits.max_input_bytes = 256;
-    let result = analyze_png_only(&mut reader, source.len(), settings)?;
+    let result = observe_with_checkpoint(&mut reader, source.len(), settings, None, true)?;
     let boundary = result.png.ok_or("valid PNG was not identified")?;
     assert_eq!(
-        boundary.range,
-        FileRange {
-            offset: 0,
-            length: png.len()
-        }
+        (boundary.range, boundary.chunk_count, reader.bytes),
+        (
+            FileRange {
+                offset: 0,
+                length: png.len()
+            },
+            2,
+            source.len()
+        )
     );
     assert_eq!(boundary.sha256, l2_workbench::sha256(&png));
-    assert_eq!(boundary.chunk_count, 2);
     assert_eq!(result.analysis.source_sha256, l2_workbench::sha256(&source));
-    assert_eq!(
-        reader.bytes,
-        source.len(),
-        "source content was read more than once"
-    );
-    Ok(())
-}
 
-#[test]
-fn streamed_png_crc_failure_never_claims_a_validated_boundary() -> Result<(), Box<dyn Error>> {
-    let mut source = structural_png(&[])?;
-    *source.last_mut().ok_or("PNG is empty")? ^= 1;
-    let result = analyze_png_only(&mut Cursor::new(&source), source.len(), options())?;
-    assert!(result.png.is_none());
-    assert_eq!(result.analysis.source_sha256, l2_workbench::sha256(&source));
-    Ok(())
-}
+    let mut bad = png.clone();
+    *bad.last_mut().ok_or("PNG is empty")? ^= 1;
+    let res = observe_with_checkpoint(&mut Cursor::new(&bad), bad.len(), options(), None, true)?;
+    assert!(res.png.is_none());
+    assert_eq!(res.analysis.source_sha256, l2_workbench::sha256(&bad));
 
-#[test]
-fn streamed_png_validation_work_limit_is_explicit_and_source_is_still_hashed()
--> Result<(), Box<dyn Error>> {
-    let source = structural_png(&[])?;
-    let mut settings = options();
-    settings.limits.max_total_work_bytes = 8;
-    let result = analyze_png_only(&mut Cursor::new(&source), source.len(), settings)?;
-    assert!(result.png.is_none());
-    assert!(result.analysis.omissions.iter().any(|omission| matches!(
-        omission,
+    let mut limited = options();
+    limited.limits.max_total_work_bytes = 8;
+    let res = observe_with_checkpoint(&mut Cursor::new(&png), png.len(), limited, None, true)?;
+    assert!(res.png.is_none());
+    assert_eq!(res.analysis.source_sha256, l2_workbench::sha256(&png));
+    assert!(res.analysis.omissions.iter().any(|o| matches!(
+        o,
         AnalysisOmission::SourceRangeValidationLimit {
-            format: l2_workbench::artifact::AnalysisFormat::Png,
+            format: AnalysisFormat::Png,
             ..
         }
     )));
-    assert_eq!(result.analysis.source_sha256, l2_workbench::sha256(&source));
     Ok(())
 }
 
-fn options() -> ArtifactAnalysisOptions {
-    let mut options = ArtifactAnalysisOptions::default();
-    options.limits.max_input_bytes = 512;
-    options.limits.max_total_output_bytes = 4096;
-    options.limits.max_total_work_bytes = 32_768;
-    options.limits.max_artifacts = 16;
-    options
-}
-
 #[test]
-fn rolling_ranges_validate_objects_across_windows_and_keep_duplicate_origins()
--> Result<(), Box<dyn Error>> {
+fn rolling_ranges_validate_objects_across_windows_and_keep_duplicate_origins() -> TestResult {
     let png = structural_png(&[])?;
     let zip = zip_support::build_zip(&[zip_support::FixtureEntry::stored(b"member", b"payload")])?;
     let mut bytes = vec![0_u8; 1536];
@@ -375,49 +339,40 @@ fn rolling_ranges_validate_objects_across_windows_and_keep_duplicate_origins()
         .get_mut(zip_offset..zip_offset + zip.len())
         .ok_or("ZIP fixture exceeds source")?
         .copy_from_slice(&zip);
-    let report = analyze_artifacts_from_reader(&mut Cursor::new(&bytes), bytes.len(), options())?;
-
+    let report = analyze_bytes(&bytes, options())?;
     assert_eq!(report.source_sha256, l2_workbench::sha256(&bytes));
     assert_eq!(report.status, AnalysisStatus::Partial);
-    let png_artifact = report
+
+    let png_art = report
         .artifacts
         .iter()
-        .find(|artifact| artifact.bytes == png)
-        .ok_or("PNG was not retained")?;
-    assert_eq!(
-        png_artifact.validation.state,
-        ArtifactValidationState::Validated
-    );
+        .find(|a| a.bytes == png)
+        .ok_or("PNG missing")?;
+    assert_eq!(png_art.validation.state, ArtifactValidationState::Validated);
     for offset in png_offsets {
-        assert!(
-            png_artifact.origins.contains(&ArtifactOrigin::SourceRange {
-                range: FileRange {
-                    offset,
-                    length: png.len()
-                },
-                format: EmbeddedFormat::Png,
-            }),
-            "missing PNG origin at {offset}"
-        );
+        assert!(png_art.origins.contains(&ArtifactOrigin::SourceRange {
+            range: FileRange {
+                offset,
+                length: png.len()
+            },
+            format: EmbeddedFormat::Png,
+        }));
     }
-    let zip_artifact = report
+    let zip_art = report
         .artifacts
         .iter()
-        .find(|artifact| artifact.bytes == zip)
-        .ok_or("ZIP was not retained")?;
-    assert_eq!(
-        zip_artifact.validation.state,
-        ArtifactValidationState::Validated
-    );
-    assert!(zip_artifact.origins.contains(&ArtifactOrigin::SourceRange {
+        .find(|a| a.bytes == zip)
+        .ok_or("ZIP missing")?;
+    assert_eq!(zip_art.validation.state, ArtifactValidationState::Validated);
+    assert!(zip_art.origins.contains(&ArtifactOrigin::SourceRange {
         range: FileRange {
             offset: zip_offset,
             length: zip.len()
         },
         format: EmbeddedFormat::Zip,
     }));
-    assert!(report.omissions.iter().any(|omission| matches!(
-        omission,
+    assert!(report.omissions.iter().any(|o| matches!(
+        o,
         AnalysisOmission::SourceRangeCoverage {
             max_object_bytes: 256,
             ..
@@ -427,149 +382,28 @@ fn rolling_ranges_validate_objects_across_windows_and_keep_duplicate_origins()
 }
 
 #[test]
-fn rolling_ranges_report_uncovered_bytes_and_keep_the_full_digest() -> Result<(), Box<dyn Error>> {
+fn rolling_ranges_work_limits_errors_and_stream_bounds() -> TestResult {
     let bytes = vec![0_u8; 4096];
-    let mut options = options();
-    options.limits.max_total_work_bytes = 1024;
-    let report = analyze_artifacts_from_reader(&mut Cursor::new(&bytes), bytes.len(), options)?;
-    assert_eq!(report.source_sha256, l2_workbench::sha256(&bytes));
-    assert_eq!(report.status, AnalysisStatus::Partial);
-    assert_eq!(report.artifacts.len(), 0);
-    assert!(report.omissions.iter().any(|omission| matches!(
-        omission,
+    let mut opts = options();
+    opts.limits.max_total_work_bytes = 1024;
+    let report = analyze_bytes(&bytes, opts)?;
+    assert_eq!(
+        (report.source_sha256, report.status, report.artifacts.len()),
+        (l2_workbench::sha256(&bytes), AnalysisStatus::Partial, 0)
+    );
+    assert!(report.omissions.iter().any(|o| matches!(
+        o,
         AnalysisOmission::SourceRangeCoverage {
             uncovered_range: Some(_),
             ..
         }
     )));
-    Ok(())
-}
 
-#[test]
-fn rolling_ranges_propagate_source_read_errors() -> Result<(), Box<dyn Error>> {
-    struct FailedRead;
-    impl Read for FailedRead {
-        fn read(&mut self, _buffer: &mut [u8]) -> io::Result<usize> {
-            Err(io::Error::new(
-                io::ErrorKind::PermissionDenied,
-                "source read failed",
-            ))
-        }
-    }
-    let error = analyze_artifacts_from_reader(&mut FailedRead, 4096, options())
-        .err()
-        .ok_or("read failure was ignored")?;
-    assert_eq!(error.kind(), io::ErrorKind::PermissionDenied);
-    Ok(())
-}
-
-#[test]
-fn rolling_ranges_reject_short_and_long_source_streams() {
-    let bytes = vec![0_u8; 64];
-    for declared in [63, 65] {
-        assert!(
-            analyze_artifacts_from_reader(&mut Cursor::new(&bytes), declared, options()).is_err(),
-            "stream length {declared} must not be accepted"
-        );
-    }
-}
-
-#[test]
-fn rolling_ranges_do_not_claim_malformed_or_encoded_objects_are_validated()
--> Result<(), Box<dyn Error>> {
-    use base64::{Engine, engine::general_purpose::STANDARD};
-
-    let mut corrupt = structural_png(&[])?;
-    let last = corrupt.last_mut().ok_or("empty PNG")?;
-    *last ^= 1;
-    let encoded = STANDARD.encode(structural_png(&[])?);
-    let mut source = corrupt;
-    source.extend_from_slice(encoded.as_bytes());
-    let report = analyze_artifacts_from_reader(&mut Cursor::new(&source), source.len(), options())?;
-    assert_eq!(report.status, AnalysisStatus::Partial);
-    assert!(
-        report.artifacts.is_empty(),
-        "malformed or encoded data was advertised as validated"
-    );
-    Ok(())
-}
-
-#[test]
-fn entry_count_limited_zip_is_not_reported_as_validated() -> Result<(), Box<dyn Error>> {
-    let source = zip_support::entry_count_limited_zip();
-    let report = analyze_artifacts_from_reader(&mut Cursor::new(&source), source.len(), options())?;
-    assert!(
-        report.artifacts.is_empty(),
-        "ZIP directory was not parsed and cannot be validated"
-    );
-    assert!(report.omissions.iter().any(|omission| matches!(omission,
-        AnalysisOmission::SourceRangeCoverage { omitted_candidates, .. } if *omitted_candidates > 0)));
-    Ok(())
-}
-
-#[test]
-fn rolling_ranges_bound_each_reader_buffer_to_the_window() -> Result<(), Box<dyn Error>> {
-    struct MeasuredReader<'a> {
-        cursor: Cursor<&'a [u8]>,
-        largest: usize,
-    }
-    impl Read for MeasuredReader<'_> {
-        fn read(&mut self, buffer: &mut [u8]) -> io::Result<usize> {
-            self.largest = self.largest.max(buffer.len());
-            self.cursor.read(buffer)
-        }
-    }
-    let bytes = vec![0_u8; 4096];
-    let mut reader = MeasuredReader {
-        cursor: Cursor::new(&bytes),
-        largest: 0,
-    };
-    analyze_artifacts_from_reader(&mut reader, bytes.len(), options())?;
-    assert!(
-        reader.largest <= options().limits.max_input_bytes,
-        "read request exceeded the window budget"
-    );
-    Ok(())
-}
-
-#[test]
-fn exhausted_tiny_windows_hash_the_tail_in_bounded_bulk_reads() -> Result<(), Box<dyn Error>> {
-    struct CountingReader<'a> {
-        cursor: Cursor<&'a [u8]>,
-        calls: usize,
-    }
-    impl Read for CountingReader<'_> {
-        fn read(&mut self, buffer: &mut [u8]) -> io::Result<usize> {
-            self.calls += 1;
-            self.cursor.read(buffer)
-        }
-    }
-    let bytes = vec![0_u8; 4096];
-    let mut reader = CountingReader {
-        cursor: Cursor::new(&bytes),
-        calls: 0,
-    };
-    let mut options = options();
-    options.limits.max_input_bytes = 2;
-    options.limits.max_total_work_bytes = 1;
-    let report = analyze_artifacts_from_reader(&mut reader, bytes.len(), options)?;
-    assert_eq!(report.source_sha256, l2_workbench::sha256(&bytes));
-    assert!(
-        reader.calls <= 4,
-        "exhausted tail required {} reads",
-        reader.calls
-    );
-    Ok(())
-}
-
-#[test]
-fn scan_does_not_resume_after_a_work_limited_window() -> Result<(), Box<dyn Error>> {
-    let source = vec![0_u8; 4096];
-    let mut options = options();
-    options.limits.max_total_work_bytes = 768;
-    let report = analyze_artifacts_from_reader(&mut Cursor::new(&source), source.len(), options)?;
-    assert!(report.omissions.iter().any(|omission| matches!(
-        omission,
+    let mut opts = options();
+    opts.limits.max_total_work_bytes = 768;
+    let report = analyze_bytes(&bytes, opts)?;
+    assert!(report.omissions.iter().any(|o| matches!(
+        o,
         AnalysisOmission::SourceRangeCoverage {
             uncovered_range: Some(FileRange {
                 offset: 256,
@@ -578,40 +412,95 @@ fn scan_does_not_resume_after_a_work_limited_window() -> Result<(), Box<dyn Erro
             ..
         }
     )));
+
+    let err = analyze_artifacts_from_reader(&mut FailedRead, 4096, options())
+        .err()
+        .ok_or("read failure ignored")?;
+    assert_eq!(err.kind(), io::ErrorKind::PermissionDenied);
+
+    let short = vec![0_u8; 64];
+    for declared in [63, 65] {
+        assert!(
+            analyze_artifacts_from_reader(&mut Cursor::new(&short), declared, options()).is_err()
+        );
+    }
     Ok(())
 }
 
+struct FailedRead;
+
+impl Read for FailedRead {
+    fn read(&mut self, _: &mut [u8]) -> io::Result<usize> {
+        Err(io::Error::new(
+            io::ErrorKind::PermissionDenied,
+            "source read failed",
+        ))
+    }
+}
+
 #[test]
-fn rolling_ranges_report_signature_scan_limit_without_losing_parser_evidence()
--> Result<(), Box<dyn Error>> {
+fn rolling_ranges_reject_malformed_encoded_and_limited_objects() -> TestResult {
+    use base64::{Engine, engine::general_purpose::STANDARD};
+
     let png = structural_png(&[])?;
-    let mut options = options();
-    options.limits.max_signature_scan_bytes = 1;
-    let report = analyze_artifacts_from_reader(&mut Cursor::new(&png), png.len(), options)?;
-    let artifact = report
-        .artifacts
-        .first()
-        .ok_or("validated PNG was not retained")?;
+    let mut corrupt = png.clone();
+    *corrupt.last_mut().ok_or("empty PNG")? ^= 1;
+    let encoded = STANDARD.encode(&png);
+    let source = [corrupt.as_slice(), encoded.as_bytes()].concat();
+    let report = analyze_bytes(&source, options())?;
+    assert_eq!(report.status, AnalysisStatus::Partial);
+    assert_eq!(report.artifacts, []);
+
+    let limited_zip = zip_support::entry_count_limited_zip();
+    let report = analyze_bytes(&limited_zip, options())?;
+    assert_eq!(report.artifacts, []);
+    assert!(report.omissions.iter().any(|o| matches!(
+        o,
+        AnalysisOmission::SourceRangeCoverage { omitted_candidates, .. } if *omitted_candidates > 0
+    )));
+
+    let mut sig_opts = options();
+    sig_opts.limits.max_signature_scan_bytes = 1;
+    let report = analyze_bytes(&png, sig_opts)?;
+    let art = report.artifacts.first().ok_or("PNG missing")?;
+    assert_eq!(art.validation.state, ArtifactValidationState::Validated);
+    assert!(!art.signatures_scanned);
+    assert!(report.omissions.iter().any(|o| matches!(
+        o,
+        AnalysisOmission::SourceRangeCoverage { signature_scans_omitted, .. } if *signature_scans_omitted > 0
+    )));
+
+    let mut zero_out = options();
+    zero_out.limits.max_total_output_bytes = 0;
+    let report = analyze_bytes(&png, zero_out)?;
     assert_eq!(
-        artifact.validation.state,
-        ArtifactValidationState::Validated
+        (report.source_sha256, report.artifacts.len()),
+        (l2_workbench::sha256(&png), 0)
     );
-    assert!(!artifact.signatures_scanned);
-    assert!(report.omissions.iter().any(|omission| matches!(omission,
-        AnalysisOmission::SourceRangeCoverage { signature_scans_omitted, .. } if *signature_scans_omitted > 0)));
+    assert!(report.omissions.iter().any(|o| matches!(
+        o,
+        AnalysisOmission::SourceRangeCoverage { omitted_candidates, .. } if *omitted_candidates > 0
+    )));
     Ok(())
 }
 
 #[test]
-fn zero_output_budget_keeps_source_digest_and_reports_omitted_candidate()
--> Result<(), Box<dyn Error>> {
-    let png = structural_png(&[])?;
-    let mut options = options();
-    options.limits.max_total_output_bytes = 0;
-    let report = analyze_artifacts_from_reader(&mut Cursor::new(&png), png.len(), options)?;
-    assert_eq!(report.source_sha256, l2_workbench::sha256(&png));
-    assert_eq!(report.artifacts.len(), 0);
-    assert!(report.omissions.iter().any(|omission| matches!(omission,
-        AnalysisOmission::SourceRangeCoverage { omitted_candidates, .. } if *omitted_candidates > 0)));
+fn rolling_ranges_bound_window_and_exhausted_tail_reads() -> TestResult {
+    let bytes = vec![0_u8; 4096];
+    let mut reader = TestReader::new(&bytes, None);
+    analyze_artifacts_from_reader(&mut reader, bytes.len(), options())?;
+    assert!(reader.largest <= options().limits.max_input_bytes);
+
+    let mut reader = TestReader::new(&bytes, None);
+    let mut opts = options();
+    opts.limits.max_input_bytes = 2;
+    opts.limits.max_total_work_bytes = 1;
+    let report = analyze_artifacts_from_reader(&mut reader, bytes.len(), opts)?;
+    assert_eq!(report.source_sha256, l2_workbench::sha256(&bytes));
+    assert!(
+        reader.calls <= 4,
+        "exhausted tail required {} reads",
+        reader.calls
+    );
     Ok(())
 }

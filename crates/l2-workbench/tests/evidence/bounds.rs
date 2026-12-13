@@ -1,132 +1,103 @@
-use l2_workbench::{evidence::Case, sha256};
-use serde_json::json;
-use std::error::Error;
+use crate::{TestResult, bytes_node, edge, node};
+use l2_workbench::{
+    evidence::{
+        Case, EvidenceStatus::Observed, MAX_BLOB_TOTAL_BYTES, MAX_EDGES, MAX_NODE_DETAILS_BYTES,
+        MAX_NODES, MAX_SOURCES, MAX_TOTAL_DETAILS_BYTES,
+    },
+    sha256,
+};
+use serde_json::{Value, json};
 
 #[test]
-fn blob_source_without_partial_mutation() -> Result<(), Box<dyn Error>> {
-    let mut case = Case::with_blob_limit(l2_workbench::evidence::MAX_BLOB_TOTAL_BYTES)?;
-    let blob = vec![0x5a; l2_workbench::evidence::MAX_BLOB_TOTAL_BYTES];
+fn blob_source_and_detail_quotas_reject_without_partial_mutation() -> TestResult {
+    let mut case = Case::with_blob_limit(MAX_BLOB_TOTAL_BYTES)?;
+    let blob = vec![0x5a; MAX_BLOB_TOTAL_BYTES];
     case.add_blob(&blob)?;
     assert_eq!(
         case.blobs().first().map(|item| item.bytes.len()),
         Some(blob.len())
     );
-    assert!(case.add_blob(b"additional unique bytes").is_err());
-    assert_eq!(case.blobs().len(), 1);
+    assert!(case.add_blob(b"additional unique bytes").is_err() && case.blobs().len() == 1);
 
-    for index in 0..l2_workbench::evidence::MAX_SOURCES {
-        let content = u64::try_from(index)?.to_le_bytes();
-        let label = format!("source-{index}.bin");
-        case.add_source(&label, "file", 8, &sha256(&content), None)?;
+    for i in 0..MAX_SOURCES {
+        let content = u64::try_from(i)?.to_le_bytes();
+        case.add_source(
+            &format!("source-{i}.bin"),
+            "file",
+            8,
+            &sha256(&content),
+            None,
+        )?;
     }
-    let source_count = case.sources().len();
-    let content = b"extra";
+    let count = case.sources().len();
     assert!(
-        case.add_source("extra.bin", "file", 5, &sha256(content), None)
+        case.add_source("extra.bin", "file", 5, &sha256(b"extra"), None)
             .is_err()
     );
-    assert_eq!(case.sources().len(), source_count);
-    Ok(())
-}
+    assert_eq!(case.sources().len(), count);
 
-#[test]
-fn aggregate_blob_new_unique() -> Result<(), Box<dyn Error>> {
-    let mut case = Case::with_blob_limit(l2_workbench::evidence::MAX_BLOB_TOTAL_BYTES)?;
-    let bytes = vec![u8::MAX; l2_workbench::evidence::MAX_BLOB_TOTAL_BYTES - 1];
-    case.add_blob(&bytes)?;
-    let retained = case.blobs().len();
-    assert!(case.add_blob(b"two bytes").is_err());
-    assert_eq!(case.blobs().len(), retained);
-    Ok(())
-}
+    let mut near = Case::with_blob_limit(MAX_BLOB_TOTAL_BYTES)?;
+    near.add_blob(&vec![u8::MAX; MAX_BLOB_TOTAL_BYTES - 1])?;
+    assert!(near.add_blob(b"two bytes").is_err() && near.blobs().len() == 1);
 
-#[test]
-fn default_case_no_blob_ceiling() -> Result<(), Box<dyn Error>> {
-    let mut case = Case::new();
-    let bytes = vec![0x5a; l2_workbench::evidence::MAX_BLOB_TOTAL_BYTES];
-
-    case.add_bytes_node("large", &bytes, Vec::new(), json!({}))?;
-    case.add_bytes_node(
+    let mut unlimited = Case::new();
+    bytes_node(&mut unlimited, "large", &blob, json!({}))?;
+    bytes_node(
+        &mut unlimited,
         "additional",
         b"additional unique bytes",
-        Vec::new(),
         json!({}),
     )?;
-
-    assert_eq!(case.blobs().len(), 2);
-    assert_eq!(case.blob_byte_limit(), None);
-    case.validate()?;
-    Ok(())
-}
-
-#[test]
-fn node_details_limit_rejects_addition() {
-    let mut case = Case::new();
-    let details = json!({ "note": "x".repeat(l2_workbench::evidence::MAX_NODE_DETAILS_BYTES) });
-    assert!(case.add_node("literal", None, Vec::new(), details).is_err());
-    assert_eq!(case.nodes().len(), 0);
-}
-
-#[test]
-fn aggregate_details_without_next_node() -> Result<(), Box<dyn Error>> {
-    let mut case = Case::new();
-    let exact_detail =
-        serde_json::Value::String("x".repeat(l2_workbench::evidence::MAX_NODE_DETAILS_BYTES - 2));
-    let full_nodes = l2_workbench::evidence::MAX_TOTAL_DETAILS_BYTES
-        / l2_workbench::evidence::MAX_NODE_DETAILS_BYTES;
-    for _ in 0..full_nodes {
-        case.add_node("sample", None, Vec::new(), exact_detail.clone())?;
-    }
-    let node_count = case.nodes().len();
-    assert!(
-        case.add_node("sample", None, Vec::new(), serde_json::json!("x"))
-            .is_err()
+    assert_eq!(
+        (unlimited.blobs().len(), unlimited.blob_byte_limit()),
+        (2, None)
     );
-    assert_eq!(case.nodes().len(), node_count);
-    Ok(())
-}
+    unlimited.validate()?;
 
-#[test]
-fn node_quota_leaves_case_unchanged() -> Result<(), Box<dyn Error>> {
-    let mut case = Case::new();
-    for expected_id in 1..=l2_workbench::evidence::MAX_NODES {
-        let id = case.add_node("observation", None, Vec::new(), json!({}))?;
-        assert_eq!(usize::try_from(id)?, expected_id);
-    }
-    let node_count = case.nodes().len();
+    let mut single = Case::new();
     assert!(
-        case.add_node("overflow", None, Vec::new(), json!({}))
-            .is_err()
-    );
-    assert_eq!(case.nodes().len(), node_count);
-    Ok(())
-}
-
-#[test]
-fn edge_quota_leaves_case_unchanged() -> Result<(), Box<dyn Error>> {
-    let mut case = Case::new();
-    let first = case.add_node("observation", None, Vec::new(), json!({}))?;
-    let second = case.add_node("observation", None, Vec::new(), json!({}))?;
-    for _ in 0..l2_workbench::evidence::MAX_EDGES {
-        case.add_edge(l2_workbench::evidence::Edge {
-            from: first,
-            to: second,
-            relation: "co_occurs".to_owned(),
-            status: l2_workbench::evidence::EvidenceStatus::Observed,
-            reason: "same input window".to_owned(),
-        })?;
-    }
-    let edge_count = case.edges().len();
-    assert!(
-        case.add_edge(l2_workbench::evidence::Edge {
-            from: first,
-            to: second,
-            relation: "co_occurs".to_owned(),
-            status: l2_workbench::evidence::EvidenceStatus::Observed,
-            reason: "same input window".to_owned(),
-        })
+        node(
+            &mut single,
+            "literal",
+            json!({"note": "x".repeat(MAX_NODE_DETAILS_BYTES)})
+        )
         .is_err()
     );
-    assert_eq!(case.edges().len(), edge_count);
+    assert_eq!(single.nodes(), []);
+
+    let mut aggregate = Case::new();
+    let exact = Value::String("x".repeat(MAX_NODE_DETAILS_BYTES - 2));
+    for _ in 0..(MAX_TOTAL_DETAILS_BYTES / MAX_NODE_DETAILS_BYTES) {
+        node(&mut aggregate, "sample", exact.clone())?;
+    }
+    let node_count = aggregate.nodes().len();
+    assert!(node(&mut aggregate, "sample", json!("x")).is_err());
+    assert_eq!(aggregate.nodes().len(), node_count);
+    Ok(())
+}
+
+#[test]
+fn node_and_edge_quotas_leave_case_unchanged() -> TestResult {
+    let mut nodes_case = Case::new();
+    for expected in 1..=MAX_NODES {
+        assert_eq!(
+            usize::try_from(node(&mut nodes_case, "observation", json!({}))?)?,
+            expected
+        );
+    }
+    let node_count = nodes_case.nodes().len();
+    assert!(node(&mut nodes_case, "overflow", json!({})).is_err());
+    assert_eq!(nodes_case.nodes().len(), node_count);
+
+    let mut edges_case = Case::new();
+    let first = node(&mut edges_case, "observation", json!({}))?;
+    let second = node(&mut edges_case, "observation", json!({}))?;
+    let item = edge(first, second, "co_occurs", Observed, "same input window");
+    for _ in 0..MAX_EDGES {
+        edges_case.add_edge(item.clone())?;
+    }
+    let edge_count = edges_case.edges().len();
+    assert!(edges_case.add_edge(item).is_err());
+    assert_eq!(edges_case.edges().len(), edge_count);
     Ok(())
 }

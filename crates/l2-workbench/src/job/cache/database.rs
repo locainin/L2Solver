@@ -20,7 +20,7 @@ const WAL_CLOSE_CHECKPOINT_BYTES: u64 = 64 * 1024;
 // Two bounded checkpoint copies and the schema need space even with an empty file quota
 const MIN_DATABASE_BYTES: u64 = 4 * 1024 * 1024;
 const SQLITE_SHM_BYTES: u64 = 32 * 1024;
-const WAL_CHECK_INTERVAL: i32 = 256;
+const WAL_CHECK_INTERVAL: i32 = 4096;
 
 pub(super) fn configure_limit(state: &mut HeldDirectory, file_limit: u64) -> Result<()> {
     let existing = state_bytes(state)?;

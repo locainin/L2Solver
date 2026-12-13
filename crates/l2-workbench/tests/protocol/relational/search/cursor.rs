@@ -1,26 +1,29 @@
 use super::{
     OwnedRecord, RelationalCandidateEvaluation, RelationalParserScope,
-    RelationalTransformEvaluationOptions, TestResult, borrow_samples, search_plan,
-    synthetic_sessions,
+    RelationalTransformEvaluationOptions, RelationalTransformPlan, TestResult, borrow_samples,
+    search_plan, synthetic_sessions,
 };
 use l2_workbench::{
-    job::{Job, MemoryBudget, MemoryLease},
+    job::{Job, MemoryBudget, MemoryClass, MemoryLease},
     protocol::{
-        RelationalCandidateOutputs, RelationalCursorError, RelationalReplayHistory,
-        RelationalRestoreBudget, RelationalSearchSession, RelationalSearchStep,
-        RelationalTransformCandidate, RelationalTransformEvaluationContext,
+        RelationalCandidateOutputs, RelationalCursorError, RelationalRecordSample,
+        RelationalReplayHistory, RelationalRestoreBudget, RelationalSearchCursor,
+        RelationalSearchSession, RelationalSearchStep, RelationalTransformCandidate,
+        RelationalTransformEvaluationContext,
         infer_relational_transform_candidates_with_evaluator_and_history,
     },
 };
+use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 use std::convert::Infallible;
 
 const CHECKPOINT_LIMIT: usize = 4 * 1024 * 1024;
+const AMPLE_MEMORY: u64 = 64 * 1024 * 1024;
 const SCOPE: &str = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
 
 type CheckpointFixture = (
     Vec<OwnedRecord>,
-    l2_workbench::protocol::RelationalTransformPlan,
+    RelationalTransformPlan,
     RelationalTransformEvaluationOptions,
     Vec<u8>,
     MemoryLease,
@@ -41,6 +44,24 @@ mod resources;
 #[path = "cursor/session.rs"]
 mod session;
 
+fn ample_memory() -> MemoryBudget {
+    MemoryBudget::new(AMPLE_MEMORY)
+}
+
+const fn unlimited_restore() -> RelationalRestoreBudget {
+    RelationalRestoreBudget::new(usize::MAX, usize::MAX)
+}
+
+fn across_plan(max_candidates: usize, max_retained: Option<usize>) -> RelationalTransformPlan {
+    let mut plan = search_plan();
+    plan.parser_scope = RelationalParserScope::AcrossSessions;
+    plan.limits.max_candidates = max_candidates;
+    if let Some(retained) = max_retained {
+        plan.limits.max_retained_candidates = retained;
+    }
+    plan
+}
+
 fn evaluate(candidate: &RelationalTransformCandidate) -> RelationalCandidateEvaluation<usize> {
     RelationalCandidateEvaluation {
         priority: u8::from(!candidate.discovery.supported_sessions.is_empty()),
@@ -53,63 +74,113 @@ fn decode_assessment(
     _: &RelationalTransformEvaluationContext<'_>,
     _: &RelationalTransformCandidate,
     _: Option<&RelationalCandidateOutputs>,
-    value: serde_json::Value,
+    value: Value,
     _: &mut RelationalRestoreBudget,
 ) -> Result<usize, RelationalCursorError<serde_json::Error>> {
     serde_json::from_value(value).map_err(RelationalCursorError::Assessment)
 }
 
-fn rehash(mut envelope: serde_json::Value) -> TestResult<Vec<u8>> {
+fn encode_json_checkpoint<A: serde::Serialize>(
+    session: &RelationalSearchSession<'_, '_>,
+    cursor: &RelationalSearchCursor<A>,
+    limit: usize,
+    memory: &MemoryBudget,
+) -> Result<(Vec<u8>, MemoryLease), RelationalCursorError<serde_json::Error>> {
+    session.encode_checkpoint(cursor, limit, memory, |value, writer| {
+        serde_json::to_writer(writer, value)
+    })
+}
+
+fn pause_step(
+    session: &mut RelationalSearchSession<'_, '_>,
+    cursor: Option<RelationalSearchCursor<usize>>,
+    budget: usize,
+) -> TestResult<RelationalSearchCursor<usize>> {
+    match session.step(cursor, budget, |_, candidate, _, _| {
+        Ok::<_, Infallible>(evaluate(candidate))
+    })? {
+        RelationalSearchStep::Paused(saved) => Ok(saved),
+        RelationalSearchStep::Complete(_) => {
+            Err("fixture did not reach a checkpoint boundary".into())
+        }
+    }
+}
+
+fn restore_default(
+    session: &mut RelationalSearchSession<'_, '_>,
+    bytes: &[u8],
+    memory: &MemoryBudget,
+) -> Result<(RelationalSearchCursor<usize>, MemoryLease), RelationalCursorError<serde_json::Error>>
+{
+    session.restore_checkpoint(
+        bytes,
+        CHECKPOINT_LIMIT,
+        memory,
+        &mut unlimited_restore(),
+        decode_assessment,
+    )
+}
+
+fn rehash(mut envelope: Value) -> TestResult<Vec<u8>> {
     let payload = serde_json::to_vec(envelope.pointer("/payload").ok_or("missing payload")?)?;
     *envelope.pointer_mut("/digest").ok_or("missing digest")? =
         serde_json::to_value(<[u8; 32]>::from(Sha256::digest(&payload)))?;
     Ok(serde_json::to_vec(&envelope)?)
 }
 
-fn checkpoint_fixture() -> TestResult<CheckpointFixture> {
+fn paused_checkpoint(
+    plan: RelationalTransformPlan,
+    options: RelationalTransformEvaluationOptions,
+    steps: usize,
+    check_small_limit: bool,
+) -> TestResult<CheckpointFixture> {
     let records = synthetic_sessions(false)?;
     let samples = borrow_samples(&records)?;
-    let mut plan = search_plan();
-    plan.parser_scope = RelationalParserScope::AcrossSessions;
-    plan.limits.max_candidates = 120;
-    let options = RelationalTransformEvaluationOptions::default();
     let mut session = RelationalSearchSession::new(&samples, &plan, None, options, None)?;
-    let step = session.step(None, 7, |_, candidate, _, _| {
-        Ok::<_, Infallible>(evaluate(candidate))
-    })?;
-    let RelationalSearchStep::Paused(cursor) = step else {
-        return Err("fixture did not reach a checkpoint boundary".into());
-    };
-    let memory = MemoryBudget::new(64 * 1024 * 1024);
-    assert!(
-        session
-            .encode_checkpoint(&cursor, 8, &memory, |value, writer| serde_json::to_writer(
-                writer, value
-            ))
-            .is_err()
-    );
-    let (bytes, lease) =
-        session.encode_checkpoint(&cursor, CHECKPOINT_LIMIT, &memory, |value, writer| {
-            serde_json::to_writer(writer, value)
-        })?;
+    let cursor = pause_step(&mut session, None, steps)?;
+    let memory = ample_memory();
+    if check_small_limit {
+        assert!(encode_json_checkpoint(&session, &cursor, 8, &memory).is_err());
+    }
+    let (bytes, lease) = encode_json_checkpoint(&session, &cursor, CHECKPOINT_LIMIT, &memory)?;
     Ok((records, plan, options, bytes, lease))
 }
 
+fn checkpoint_fixture() -> TestResult<CheckpointFixture> {
+    paused_checkpoint(
+        across_plan(120, None),
+        RelationalTransformEvaluationOptions::default(),
+        7,
+        true,
+    )
+}
+
+fn output_checkpoint_fixture() -> TestResult<CheckpointFixture> {
+    paused_checkpoint(
+        across_plan(120, None),
+        RelationalTransformEvaluationOptions {
+            max_retained_output_bytes: 8 * 1024,
+        },
+        32,
+        false,
+    )
+}
+
 fn assert_resume_rejected(
-    samples: &[l2_workbench::protocol::RelationalRecordSample<'_>],
-    plan: &l2_workbench::protocol::RelationalTransformPlan,
+    samples: &[RelationalRecordSample<'_>],
+    plan: &RelationalTransformPlan,
     options: RelationalTransformEvaluationOptions,
     history: Option<&mut RelationalReplayHistory>,
     bytes: &[u8],
 ) -> TestResult<()> {
     let mut session = RelationalSearchSession::new(samples, plan, None, options, history)?;
-    let memory = MemoryBudget::new(64 * 1024 * 1024);
+    let memory = ample_memory();
     let mut calls = 0;
     let restored = session.restore_checkpoint(
         bytes,
         CHECKPOINT_LIMIT,
         &memory,
-        &mut RelationalRestoreBudget::new(usize::MAX, usize::MAX),
+        &mut unlimited_restore(),
         |context, candidate, outputs, value, work| {
             calls += 1;
             decode_assessment(context, candidate, outputs, value, work)
@@ -123,11 +194,23 @@ fn assert_resume_rejected(
     Ok(())
 }
 
+fn assert_mutated_rejected(
+    samples: &[RelationalRecordSample<'_>],
+    plan: &RelationalTransformPlan,
+    options: RelationalTransformEvaluationOptions,
+    bytes: &[u8],
+    mutate: impl FnOnce(&mut Value) -> TestResult<()>,
+) -> TestResult<()> {
+    let mut envelope: Value = serde_json::from_slice(bytes)?;
+    mutate(&mut envelope)?;
+    assert_resume_rejected(samples, plan, options, None, &rehash(envelope)?)
+}
+
 #[test]
 fn rejects_corrupt_and_oversized_checkpoints() -> TestResult<()> {
     let (records, plan, options, bytes, _encoded_memory) = checkpoint_fixture()?;
     let samples = borrow_samples(&records)?;
-    let memory = MemoryBudget::new(64 * 1024 * 1024);
+    let memory = ample_memory();
     let mut session = RelationalSearchSession::new(&samples, &plan, None, options, None)?;
     assert!(
         session
@@ -135,7 +218,7 @@ fn rejects_corrupt_and_oversized_checkpoints() -> TestResult<()> {
                 &bytes,
                 8,
                 &memory,
-                &mut RelationalRestoreBudget::new(usize::MAX, usize::MAX),
+                &mut unlimited_restore(),
                 decode_assessment
             )
             .is_err()
@@ -143,31 +226,12 @@ fn rejects_corrupt_and_oversized_checkpoints() -> TestResult<()> {
     let mut damaged = bytes.clone();
     let index = damaged.len() / 2;
     *damaged.get_mut(index).ok_or("empty checkpoint")? ^= 1;
-    assert!(
-        session
-            .restore_checkpoint(
-                &damaged,
-                CHECKPOINT_LIMIT,
-                &memory,
-                &mut RelationalRestoreBudget::new(usize::MAX, usize::MAX),
-                decode_assessment
-            )
-            .is_err()
-    );
+    assert!(restore_default(&mut session, &damaged, &memory).is_err());
     for version in [2, 999] {
-        let mut incompatible: serde_json::Value = serde_json::from_slice(&bytes)?;
-        *incompatible.get_mut("version").ok_or("missing version")? = serde_json::json!(version);
-        let incompatible = serde_json::to_vec(&incompatible)?;
+        let mut incompatible: Value = serde_json::from_slice(&bytes)?;
+        *incompatible.get_mut("version").ok_or("missing version")? = json!(version);
         assert!(
-            session
-                .restore_checkpoint(
-                    &incompatible,
-                    CHECKPOINT_LIMIT,
-                    &memory,
-                    &mut RelationalRestoreBudget::new(usize::MAX, usize::MAX),
-                    decode_assessment
-                )
-                .is_err()
+            restore_default(&mut session, &serde_json::to_vec(&incompatible)?, &memory).is_err()
         );
     }
     Ok(())
@@ -177,10 +241,7 @@ fn rejects_corrupt_and_oversized_checkpoints() -> TestResult<()> {
 fn oversized_assessment_stops_conversion_before_remaining_candidates() -> TestResult<()> {
     let records = synthetic_sessions(false)?;
     let samples = borrow_samples(&records)?;
-    let mut plan = search_plan();
-    plan.parser_scope = RelationalParserScope::AcrossSessions;
-    plan.limits.max_candidates = 200;
-    plan.limits.max_retained_candidates = 16;
+    let plan = across_plan(200, Some(16));
     let mut session = RelationalSearchSession::new(
         &samples,
         &plan,
@@ -188,27 +249,19 @@ fn oversized_assessment_stops_conversion_before_remaining_candidates() -> TestRe
         RelationalTransformEvaluationOptions::default(),
         None,
     )?;
-    let step = session.step(None, 32, |_, candidate, _, _| {
-        Ok::<_, Infallible>(evaluate(candidate))
-    })?;
-    let RelationalSearchStep::Paused(cursor) = step else {
-        return Err("fixture did not reach a checkpoint boundary".into());
-    };
-    let memory = MemoryBudget::new(64 * 1024 * 1024);
+    let cursor = pause_step(&mut session, None, 32)?;
+    let memory = ample_memory();
     let (normal, normal_lease) =
-        session.encode_checkpoint(&cursor, CHECKPOINT_LIMIT, &memory, |value, writer| {
-            serde_json::to_writer(writer, value)
-        })?;
-    let payload: serde_json::Value = serde_json::from_slice(&normal)?;
+        encode_json_checkpoint(&session, &cursor, CHECKPOINT_LIMIT, &memory)?;
+    let payload: Value = serde_json::from_slice(&normal)?;
     let count = payload
         .pointer("/payload/search/candidates")
-        .and_then(serde_json::Value::as_array)
+        .and_then(Value::as_array)
         .ok_or("missing candidates")?
         .len();
     assert!(count > 1);
-    drop(payload);
-    drop(normal);
-    drop(normal_lease);
+    drop((payload, normal, normal_lease));
+
     let mut converted = 0;
     let result = session.encode_checkpoint(&cursor, 1024, &memory, |_, writer| {
         converted += 1;
@@ -216,103 +269,81 @@ fn oversized_assessment_stops_conversion_before_remaining_candidates() -> TestRe
     });
     assert!(matches!(
         result,
-        Err(l2_workbench::protocol::RelationalCursorError::CheckpointTooLarge)
+        Err(RelationalCursorError::CheckpointTooLarge)
     ));
     assert_eq!(converted, 1);
-    assert_eq!(
-        memory
-            .snapshot()?
-            .used(l2_workbench::job::MemoryClass::Executor),
-        0
-    );
+    assert_eq!(memory.snapshot()?.used(MemoryClass::Executor), 0);
     Ok(())
 }
 
+type CheckpointMutation = Box<dyn FnOnce(&mut Value) -> TestResult<()>>;
+
 #[test]
-fn rejects_impossible_saved_work_and_parameter_positions() -> TestResult<()> {
+fn rejects_tampered_rehashed_checkpoint_invariants() -> TestResult<()> {
     let (records, plan, options, bytes, _encoded_memory) = checkpoint_fixture()?;
     let samples = borrow_samples(&records)?;
-    // A valid checksum does not make impossible accounting into a valid cursor
-    let mut changed: serde_json::Value = serde_json::from_slice(&bytes)?;
-    *changed
-        .pointer_mut("/payload/search/candidates_examined")
-        .ok_or("missing count")? = serde_json::json!(plan.limits.max_candidates + 1);
-    assert_resume_rejected(&samples, &plan, options, None, &rehash(changed)?)?;
-    let mut changed: serde_json::Value = serde_json::from_slice(&bytes)?;
-    let field = changed
-        .pointer_mut("/payload/position/current/parameters/candidate_index")
-        .ok_or("missing parameter index")?;
-    let index = field.as_u64().ok_or("invalid parameter index")?;
-    *field = serde_json::json!(index + 1);
-    assert_resume_rejected(&samples, &plan, options, None, &rehash(changed)?)?;
+    let max_candidates = plan.limits.max_candidates;
+    // Valid checksums must not admit impossible counts, positions, rules, or selectors
+    let mutations: [CheckpointMutation; 6] = [
+        Box::new(move |env| {
+            *env.pointer_mut("/payload/search/candidates_examined")
+                .ok_or("missing count")? = json!(max_candidates + 1);
+            Ok(())
+        }),
+        Box::new(|env| {
+            let field = env
+                .pointer_mut("/payload/position/current/parameters/candidate_index")
+                .ok_or("missing parameter index")?;
+            *field = json!(field.as_u64().ok_or("invalid parameter index")? + 1);
+            Ok(())
+        }),
+        Box::new(|env| {
+            *env.pointer_mut("/payload/search/candidates/0/candidate/rule/parser_format")
+                .ok_or("fixture has no retained rule")? = json!("png");
+            Ok(())
+        }),
+        Box::new(|env| {
+            let cand = env
+                .pointer_mut("/payload/search/candidates/0/candidate")
+                .ok_or("fixture has no retained rule")?;
+            *cand.get_mut("discovery").ok_or("missing discovery")? = json!({
+                "status": "not_evaluated", "supported_sessions": [], "contradicted_sessions": [],
+                "unresolved_sessions": [], "checks": []
+            });
+            *cand.get_mut("status").ok_or("missing status")? = json!("discovery_contradicted");
+            Ok(())
+        }),
+        Box::new(|env| {
+            let field = env
+                .pointer_mut("/payload/payload_locators/0/selector/marker/0")
+                .ok_or("fixture has no payload marker")?;
+            *field = json!(field.as_u64().ok_or("invalid payload marker")? ^ 1);
+            Ok(())
+        }),
+        Box::new(|env| {
+            let count = env
+                .pointer("/payload/payload_locators")
+                .and_then(Value::as_array)
+                .ok_or("missing payload locators")?
+                .len();
+            assert!(count > 1);
+            assert_eq!(
+                env.pointer("/payload/position/stage/stage")
+                    .and_then(Value::as_str),
+                Some("initial")
+            );
+            let field = env
+                .pointer_mut("/payload/position/current/payload")
+                .ok_or("missing current pair")?;
+            let index = usize::try_from(field.as_u64().ok_or("invalid current pair")?)?;
+            *field = json!((index + 1) % count);
+            Ok(())
+        }),
+    ];
+    for mutate in mutations {
+        assert_mutated_rejected(&samples, &plan, options, &bytes, mutate)?;
+    }
     Ok(())
-}
-
-#[test]
-fn rejects_a_retained_rule_outside_the_selected_plan() -> TestResult<()> {
-    let (records, plan, options, bytes, _encoded_memory) = checkpoint_fixture()?;
-    let samples = borrow_samples(&records)?;
-    let mut changed: serde_json::Value = serde_json::from_slice(&bytes)?;
-    let field = changed
-        .pointer_mut("/payload/search/candidates/0/candidate/rule/parser_format")
-        .ok_or("fixture has no retained rule")?;
-    *field = serde_json::json!("png");
-    assert_resume_rejected(&samples, &plan, options, None, &rehash(changed)?)
-}
-
-#[test]
-fn rejects_a_retained_candidate_without_discovery_support() -> TestResult<()> {
-    let (records, plan, options, bytes, _encoded_memory) = checkpoint_fixture()?;
-    let samples = borrow_samples(&records)?;
-    let mut changed: serde_json::Value = serde_json::from_slice(&bytes)?;
-    let candidate = changed
-        .pointer_mut("/payload/search/candidates/0/candidate")
-        .ok_or("fixture has no retained rule")?;
-    *candidate.get_mut("discovery").ok_or("missing discovery")? = serde_json::json!({
-        "status": "not_evaluated", "supported_sessions": [], "contradicted_sessions": [],
-        "unresolved_sessions": [], "checks": []
-    });
-    *candidate.get_mut("status").ok_or("missing status")? =
-        serde_json::json!("discovery_contradicted");
-    assert_resume_rejected(&samples, &plan, options, None, &rehash(changed)?)
-}
-
-#[test]
-fn rejects_payload_selector_that_disagrees_with_its_locator() -> TestResult<()> {
-    let (records, plan, options, bytes, _encoded_memory) = checkpoint_fixture()?;
-    let samples = borrow_samples(&records)?;
-    let mut changed: serde_json::Value = serde_json::from_slice(&bytes)?;
-    let field = changed
-        .pointer_mut("/payload/payload_locators/0/selector/marker/0")
-        .ok_or("fixture has no payload marker")?;
-    let marker = field.as_u64().ok_or("invalid payload marker")?;
-    *field = serde_json::json!(marker ^ 1);
-    assert_resume_rejected(&samples, &plan, options, None, &rehash(changed)?)
-}
-
-#[test]
-fn rejects_a_current_pair_inconsistent_with_the_saved_initial_phase() -> TestResult<()> {
-    let (records, plan, options, bytes, _encoded_memory) = checkpoint_fixture()?;
-    let samples = borrow_samples(&records)?;
-    let mut changed: serde_json::Value = serde_json::from_slice(&bytes)?;
-    let count = changed
-        .pointer("/payload/payload_locators")
-        .and_then(serde_json::Value::as_array)
-        .ok_or("missing payload locators")?
-        .len();
-    assert!(count > 1);
-    assert_eq!(
-        changed
-            .pointer("/payload/position/stage/stage")
-            .and_then(serde_json::Value::as_str),
-        Some("initial")
-    );
-    let field = changed
-        .pointer_mut("/payload/position/current/payload")
-        .ok_or("missing current pair")?;
-    let index = usize::try_from(field.as_u64().ok_or("invalid current pair")?)?;
-    *field = serde_json::json!((index + 1) % count);
-    assert_resume_rejected(&samples, &plan, options, None, &rehash(changed)?)
 }
 
 #[test]
@@ -321,126 +352,89 @@ fn rejects_changed_inputs_plan_options_and_history() -> TestResult<()> {
     let samples = borrow_samples(&records)?;
     let mut wrong_history = RelationalReplayHistory::new(256 * 1024);
     assert_resume_rejected(&samples, &plan, options, Some(&mut wrong_history), &bytes)?;
+
     let mut changed_plan = plan.clone();
     changed_plan.limits.max_work_bytes -= 1;
     assert_resume_rejected(&samples, &changed_plan, options, None, &bytes)?;
+
     let mut changed_samples = samples.clone();
     changed_samples.first_mut().ok_or("missing sample")?.sample += 100_000;
     assert_resume_rejected(&changed_samples, &plan, options, None, &bytes)?;
+
     let mut changed_records = records.clone();
     *changed_records
         .first_mut()
         .and_then(|record| record.2.first_mut())
         .ok_or("missing input byte")? ^= 1;
-    let changed_bytes = borrow_samples(&changed_records)?;
-    assert_resume_rejected(&changed_bytes, &plan, options, None, &bytes)?;
+    assert_resume_rejected(
+        &borrow_samples(&changed_records)?,
+        &plan,
+        options,
+        None,
+        &bytes,
+    )?;
+
     let changed_options = RelationalTransformEvaluationOptions {
         max_retained_output_bytes: 1,
     };
     assert_resume_rejected(&samples, &plan, changed_options, None, &bytes)?;
+
     let mut unsupported = plan;
     unsupported.parser_scope = RelationalParserScope::EachSession;
     assert!(RelationalSearchSession::new(&samples, &unsupported, None, options, None).is_err());
     Ok(())
 }
 
-fn shift_saved_range(envelope: &mut serde_json::Value) -> TestResult<()> {
-    let candidates = envelope
+fn shift_saved_range(envelope: &mut Value) -> TestResult<()> {
+    let mapping = envelope
         .pointer_mut("/payload/search/candidates")
-        .and_then(serde_json::Value::as_array_mut)
-        .ok_or("missing candidates")?;
-    let mut changed_range = false;
-    'candidates: for candidate in candidates {
-        let Some(outputs) = candidate
-            .pointer_mut("/outputs/discovery")
-            .and_then(serde_json::Value::as_array_mut)
-        else {
-            continue;
-        };
-        for output in outputs {
-            let Some(mappings) = output
-                .get_mut("payload_mappings")
-                .and_then(serde_json::Value::as_array_mut)
-            else {
-                continue;
-            };
-            for mapping in mappings {
-                let Some(start) = mapping
-                    .pointer("/source_range/start")
-                    .and_then(serde_json::Value::as_u64)
-                else {
-                    continue;
-                };
-                let Some(end) = mapping
-                    .pointer("/source_range/end")
-                    .and_then(serde_json::Value::as_u64)
-                else {
-                    continue;
-                };
-                if start > 0 {
-                    *mapping
-                        .pointer_mut("/source_range/start")
-                        .ok_or("missing range start")? = serde_json::json!(start - 1);
-                    *mapping
-                        .pointer_mut("/source_range/end")
-                        .ok_or("missing range end")? = serde_json::json!(end - 1);
-                    changed_range = true;
-                    break 'candidates;
-                }
-            }
-        }
+        .and_then(Value::as_array_mut)
+        .ok_or("missing candidates")?
+        .iter_mut()
+        .filter_map(|c| {
+            c.pointer_mut("/outputs/discovery")
+                .and_then(Value::as_array_mut)
+        })
+        .flatten()
+        .filter_map(|o| o.get_mut("payload_mappings").and_then(Value::as_array_mut))
+        .flatten()
+        .find(|m| {
+            m.pointer("/source_range/start")
+                .and_then(Value::as_u64)
+                .is_some_and(|start| start > 0)
+                && m.pointer("/source_range/end")
+                    .and_then(Value::as_u64)
+                    .is_some()
+        })
+        .ok_or("fixture has no in-range mapping to alter")?;
+    for ptr in ["/source_range/start", "/source_range/end"] {
+        let field = mapping.pointer_mut(ptr).ok_or("missing range bound")?;
+        *field = json!(field.as_u64().ok_or("invalid range bound")? - 1);
     }
-    assert!(changed_range, "fixture has no in-range mapping to alter");
     Ok(())
 }
 
 #[test]
 fn restored_output_provenance_must_reference_exact_input_ranges() -> TestResult<()> {
-    let records = synthetic_sessions(false)?;
+    let (records, plan, options, bytes, _encoded_memory) = output_checkpoint_fixture()?;
     let samples = borrow_samples(&records)?;
-    let mut plan = search_plan();
-    plan.parser_scope = RelationalParserScope::AcrossSessions;
-    plan.limits.max_candidates = 120;
-    let options = RelationalTransformEvaluationOptions {
-        max_retained_output_bytes: 8 * 1024,
-    };
-    let mut session = RelationalSearchSession::new(&samples, &plan, None, options, None)?;
-    let step = session.step(None, 32, |_, candidate, _, _| {
-        Ok::<_, Infallible>(evaluate(candidate))
+    assert_mutated_rejected(&samples, &plan, options, &bytes, |env| {
+        let output = env
+            .pointer_mut("/payload/search/candidates")
+            .and_then(Value::as_array_mut)
+            .ok_or("missing candidates")?
+            .iter_mut()
+            .find_map(|c| {
+                c.pointer_mut("/outputs/discovery")
+                    .and_then(Value::as_array_mut)
+                    .and_then(|outputs| outputs.first_mut())
+            })
+            .ok_or("fixture has no retained discovery output")?;
+        *output
+            .pointer_mut("/payload_mappings/0/source_range/end")
+            .ok_or("missing source range")? = json!(usize::MAX);
+        Ok(())
     })?;
-    let RelationalSearchStep::Paused(saved) = step else {
-        return Err("fixture did not reach a checkpoint boundary".into());
-    };
-    let memory = MemoryBudget::new(64 * 1024 * 1024);
-    let (bytes, _encoded_memory) =
-        session.encode_checkpoint(&saved, CHECKPOINT_LIMIT, &memory, |value, writer| {
-            serde_json::to_writer(writer, value)
-        })?;
-    drop(saved);
-    drop(session);
-    let mut envelope: serde_json::Value = serde_json::from_slice(&bytes)?;
-    let candidates = envelope
-        .pointer_mut("/payload/search/candidates")
-        .and_then(serde_json::Value::as_array_mut)
-        .ok_or("missing candidates")?;
-    let output = candidates
-        .iter_mut()
-        .find_map(|candidate| {
-            candidate
-                .pointer_mut("/outputs/discovery")
-                .and_then(serde_json::Value::as_array_mut)
-                .and_then(|outputs| outputs.first_mut())
-        })
-        .ok_or("fixture has no retained discovery output")?;
-    *output
-        .pointer_mut("/payload_mappings/0/source_range/end")
-        .ok_or("missing source range")? = serde_json::json!(usize::MAX);
-    let changed = rehash(envelope)?;
-    assert_resume_rejected(&samples, &plan, options, None, &changed)?;
-
     // A range can fit the sample and still disagree with the frozen locator
-    let mut envelope: serde_json::Value = serde_json::from_slice(&bytes)?;
-    shift_saved_range(&mut envelope)?;
-    assert_resume_rejected(&samples, &plan, options, None, &rehash(envelope)?)?;
-    Ok(())
+    assert_mutated_rejected(&samples, &plan, options, &bytes, shift_saved_range)
 }

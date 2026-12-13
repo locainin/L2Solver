@@ -1,488 +1,39 @@
 use l2_workbench::evidence::{ByteMapping, EvidenceStatus, SourceRange};
 use l2_workbench::measurement::{ByteOrder, LengthMeaning};
 use l2_workbench::protocol::observation::{
-    ConstraintOutcome, ObservationInput, ObservationLimits, ObservationOrigin, ObservationPlan,
-    ObservationProvenance, SampleRange, observe,
+    ConstraintOutcome, ObservationError, ObservationInput, ObservationLimits, ObservationOrigin,
+    ObservationPlan, ObservationProvenance, SampleRange, observe,
 };
 use l2_workbench::protocol::{
     ByteRange, Direction, FramingKind, MessageContext, MessageRole, MessageSample,
 };
 use std::error::Error;
 
-#[test]
-fn one_unsequenced_message_supports_a_length_hypothesis() -> Result<(), Box<dyn Error>> {
-    let bytes = [4_u8, 0xaa, 0xbb, 0xcc];
-    let inputs = [literal_input(7, &bytes, None)];
+type TestResult<T = ()> = Result<T, Box<dyn Error>>;
 
-    let report = observe(&inputs, &ObservationPlan::default())?;
-    let constraint = report
-        .partial_constraints
-        .iter()
-        .find(|constraint| {
-            constraint.hypothesis
-                == length_hypothesis(0, 1, ByteOrder::BigEndian, LengthMeaning::WholeMessage)
-        })
-        .ok_or("one-byte whole-message hypothesis is missing")?;
-
-    assert_eq!(constraint.sample, 7);
-    assert_eq!(constraint.expected, Some(4));
-    assert_eq!(constraint.observed, Some(4));
-    assert_eq!(constraint.outcome, ConstraintOutcome::Supported);
-    assert_eq!(constraint.semantic_status, EvidenceStatus::Hypothesis);
-    assert_eq!(report.coverage.omitted_samples, 0);
-    Ok(())
+const fn range(start: usize, end: usize) -> ByteRange {
+    ByteRange { start, end }
 }
 
-#[test]
-fn contradictory_length_values_remain_visible_per_sample() -> Result<(), Box<dyn Error>> {
-    let first = [4_u8, 0xaa, 0xbb, 0xcc];
-    let second = [5_u8, 0x11, 0x22, 0x33];
-    let inputs = [
-        literal_input(1, &first, None),
-        literal_input(2, &second, None),
-    ];
-
-    let report = observe(&inputs, &ObservationPlan::default())?;
-    let outcomes = report
-        .partial_constraints
-        .iter()
-        .filter(|constraint| {
-            constraint.hypothesis
-                == length_hypothesis(0, 1, ByteOrder::BigEndian, LengthMeaning::WholeMessage)
-        })
-        .map(|constraint| (constraint.sample, constraint.outcome))
-        .collect::<Vec<_>>();
-
-    assert_eq!(
-        outcomes,
-        [
-            (1, ConstraintOutcome::Supported),
-            (2, ConstraintOutcome::Contradicted),
-        ]
-    );
-    Ok(())
+const fn sr(sample: u64, start: usize, end: usize) -> SampleRange {
+    SampleRange {
+        sample,
+        range: range(start, end),
+    }
 }
 
-#[test]
-fn truncated_length_fields_are_untestable_not_contradicted() -> Result<(), Box<dyn Error>> {
-    let bytes = [0x10_u8];
-    let inputs = [literal_input(3, &bytes, None)];
-
-    let report = observe(&inputs, &ObservationPlan::default())?;
-    let constraint = report
-        .partial_constraints
-        .iter()
-        .find(|constraint| {
-            constraint.hypothesis
-                == length_hypothesis(1, 2, ByteOrder::BigEndian, LengthMeaning::WholeMessage)
-        })
-        .ok_or("truncated two-byte length hypothesis is missing")?;
-
-    assert_eq!(constraint.outcome, ConstraintOutcome::Untestable);
-    assert_eq!(constraint.expected, None);
-    assert_eq!(constraint.observed, None);
-    assert_eq!(constraint.semantic_status, EvidenceStatus::Hypothesis);
-    Ok(())
-}
-
-#[test]
-fn sample_limit_reports_omissions_instead_of_a_complete_negative() -> Result<(), Box<dyn Error>> {
-    let first = [4_u8, 0xaa, 0xbb, 0xcc];
-    let second = [4_u8, 0x11, 0x22, 0x33];
-    let inputs = [
-        literal_input(1, &first, None),
-        literal_input(2, &second, None),
-    ];
-    let plan = ObservationPlan {
-        limits: ObservationLimits {
-            max_samples: 1,
-            ..ObservationLimits::default()
-        },
-        ..ObservationPlan::default()
-    };
-
-    let report = observe(&inputs, &plan)?;
-
-    assert_eq!(report.coverage.samples_seen, 2);
-    assert_eq!(report.coverage.samples_retained, 1);
-    assert_eq!(report.coverage.omitted_samples, 1);
-    assert!(!report.coverage.complete);
-    let first_constraint = report
-        .partial_constraints
-        .first()
-        .ok_or("first retained partial constraint is missing")?;
-    assert_eq!(first_constraint.sample, 1);
-    Ok(())
-}
-
-#[test]
-fn copied_byte_ranges_consume_work_proportional_to_their_width() -> Result<(), Box<dyn Error>> {
-    let bytes = [4_u8, 0xaa, 0xbb, 0xcc];
-    let inputs = [literal_input(1, &bytes, None)];
-    let plan = ObservationPlan {
-        region_ranges: vec![SampleRange {
-            sample: 1,
-            range: range(0, 4),
-        }],
-        limits: ObservationLimits {
-            max_prefix_offset: 0,
-            max_hypotheses: 1,
-            max_work_units: 2,
-            ..ObservationLimits::default()
-        },
-    };
-
-    let report = observe(&inputs, &plan)?;
-
-    assert_eq!(report.coverage.work_units, 2);
-    assert_eq!(report.byte_observations.len(), 1);
-    assert!(report.coverage.omitted_byte_observations > 0);
-    assert!(!report.coverage.complete);
-    Ok(())
-}
-
-#[test]
-fn copied_origin_identities_consume_work_and_can_be_omitted() -> Result<(), Box<dyn Error>> {
-    let bytes = [4_u8];
-    let mappings = [ByteMapping {
-        offset: 0,
-        range: SourceRange {
-            source: "capture-name".to_owned(),
-            packet: Some(1),
-            offset: 100,
-            length: 1,
-        },
-    }];
-    let input = ObservationInput {
-        message: MessageSample {
-            sample: 1,
-            role: MessageRole::Unclassified,
-            bytes: &bytes,
-            context: None,
-        },
-        provenance: ObservationProvenance::Literal {
-            mappings: &mappings,
-        },
-    };
-    let plan = ObservationPlan {
-        limits: ObservationLimits {
-            max_prefix_offset: 0,
-            max_hypotheses: 1,
-            max_work_units: 2,
-            ..ObservationLimits::default()
-        },
-        ..ObservationPlan::default()
-    };
-
-    let report = observe(&[input], &plan)?;
-    let byte_fact = report
-        .byte_observations
-        .first()
-        .ok_or("the raw byte fact should fit the work budget")?;
-
-    assert_eq!(byte_fact.origins.len(), 0);
-    assert!(!byte_fact.origin_complete);
-    assert!(report.coverage.omitted_origins > 0);
-    Ok(())
-}
-
-#[test]
-fn copied_region_values_consume_work_and_preserve_omission_counts() -> Result<(), Box<dyn Error>> {
-    let bytes = [0x10_u8, 0x20];
-    let inputs = [literal_input(1, &bytes, Some(context("capture-a", 1)))];
-    let plan = ObservationPlan {
-        region_ranges: vec![SampleRange {
-            sample: 1,
-            range: range(0, 1),
-        }],
-        limits: ObservationLimits {
-            max_prefix_offset: 0,
-            max_hypotheses: 0,
-            max_work_units: 2,
-            ..ObservationLimits::default()
-        },
-    };
-
-    let report = observe(&inputs, &plan)?;
-    let region = report
-        .regions
-        .first()
-        .ok_or("the requested comparison region should be retained")?;
-
-    assert_eq!(region.values.len(), 0);
-    assert_eq!(region.coverage.omitted_occurrences, 1);
-    assert_eq!(report.coverage.omitted_region_values, 1);
-    assert!(!report.coverage.complete);
-    Ok(())
-}
-
-#[test]
-fn alternate_values_keep_separate_sample_occurrences() -> Result<(), Box<dyn Error>> {
-    let first = [0x10_u8, 0x20];
-    let second = [0x11_u8, 0x30];
-    let inputs = [
-        literal_input(1, &first, Some(context("capture-a", 1))),
-        literal_input(2, &second, Some(context("capture-a", 2))),
-    ];
-    let plan = ObservationPlan {
-        region_ranges: vec![
-            SampleRange {
-                sample: 1,
-                range: range(0, 1),
-            },
-            SampleRange {
-                sample: 2,
-                range: range(0, 1),
-            },
-        ],
-        limits: ObservationLimits {
-            max_prefix_offset: 0,
-            max_hypotheses: 0,
-            ..ObservationLimits::default()
-        },
-    };
-
-    let report = observe(&inputs, &plan)?;
-    let region = report
-        .regions
-        .first()
-        .ok_or("the requested comparison region should be retained")?;
-
-    assert_eq!(region.values.len(), 2);
-    assert_eq!(region.coverage.observed_occurrences, 2);
-    assert_eq!(
-        region.values.first().map(|value| value.bytes.as_slice()),
-        Some([0x10].as_slice())
-    );
-    assert_eq!(
-        region.values.get(1).map(|value| value.bytes.as_slice()),
-        Some([0x11].as_slice())
-    );
-    Ok(())
-}
-
-#[test]
-fn duplicate_identifiers_in_the_considered_window_are_rejected() {
-    let first = [4_u8, 0xaa, 0xbb, 0xcc];
-    let oversized = [4_u8, 0x11, 0x22, 0x33, 0x44];
-    let inputs = [
-        literal_input(9, &first, None),
-        literal_input(9, &oversized, None),
-    ];
-    let plan = ObservationPlan {
-        limits: ObservationLimits {
-            max_message_bytes: 4,
-            ..ObservationLimits::default()
-        },
-        ..ObservationPlan::default()
-    };
-
-    let result = observe(&inputs, &plan);
-
-    assert!(matches!(
-        result,
-        Err(l2_workbench::protocol::observation::ObservationError::DuplicateSample { sample: 9 })
-    ));
-}
-
-#[test]
-fn cohorts_merge_sessions_but_keep_source_and_full_occurrence_context() -> Result<(), Box<dyn Error>>
-{
-    let bytes = [0x10_u8, 0x20, 0x30];
-    let inputs = [
-        literal_input(1, &bytes, Some(context("capture-a", 10))),
-        literal_input(2, &bytes, Some(context("capture-a", 11))),
-        literal_input(3, &bytes, Some(context("capture-b", 10))),
-    ];
-    let plan = ObservationPlan {
-        region_ranges: vec![
-            SampleRange {
-                sample: 1,
-                range: range(0, 2),
-            },
-            SampleRange {
-                sample: 2,
-                range: range(0, 2),
-            },
-            SampleRange {
-                sample: 3,
-                range: range(0, 2),
-            },
-        ],
-        ..ObservationPlan::default()
-    };
-
-    let report = observe(&inputs, &plan)?;
-    let capture_a = report
-        .regions
-        .iter()
-        .find(|region| region.cohort.source == "capture-a")
-        .ok_or("first source cohort is missing")?;
-    let capture_b = report
-        .regions
-        .iter()
-        .find(|region| region.cohort.source == "capture-b")
-        .ok_or("second source cohort is missing")?;
-    let repeated = capture_a
-        .values
-        .iter()
-        .find(|value| value.bytes == [0x10, 0x20])
-        .ok_or("repeated first-source value is missing")?;
-    let singleton = capture_b
-        .values
-        .iter()
-        .find(|value| value.bytes == [0x10, 0x20])
-        .ok_or("second-source singleton is missing")?;
-
-    assert_eq!(capture_a.cohort.direction, Direction::FirstToSecond);
-    assert_eq!(capture_a.range, range(0, 2));
-    assert_eq!(repeated.observation_indices.len(), 2);
-    assert_eq!(singleton.observation_indices.len(), 1);
-    let first_index = *repeated
-        .observation_indices
-        .first()
-        .ok_or("first repeated observation index is missing")?;
-    let second_index = *repeated
-        .observation_indices
-        .get(1)
-        .ok_or("second repeated observation index is missing")?;
-    let first_observation = report
-        .byte_observations
-        .get(first_index)
-        .ok_or("first repeated byte observation is missing")?;
-    assert_eq!(first_observation.sample, 1);
-    assert_eq!(
-        first_observation.context.as_ref().map(|c| c.session),
-        Some(10)
-    );
-    let second_observation = report
-        .byte_observations
-        .get(second_index)
-        .ok_or("second repeated byte observation is missing")?;
-    assert_eq!(second_observation.sample, 2);
-    assert_eq!(
-        second_observation.context.as_ref().map(|c| c.session),
-        Some(11)
-    );
-    assert_eq!(report.coverage.unscoped_region_occurrences, 0);
-    Ok(())
-}
-
-#[test]
-fn literal_and_derived_origins_keep_their_distinct_coordinate_systems() -> Result<(), Box<dyn Error>>
-{
-    let bytes = [1_u8, 2, 3, 4];
-    let literal_mappings = [ByteMapping {
-        offset: 0,
-        range: SourceRange {
-            source: "capture".to_owned(),
-            packet: Some(3),
-            offset: 100,
-            length: u64::try_from(bytes.len())?,
-        },
-    }];
-    let literal = ObservationInput {
-        message: MessageSample {
-            sample: 1,
-            role: MessageRole::Unclassified,
-            bytes: &bytes,
-            context: None,
-        },
-        provenance: ObservationProvenance::Literal {
-            mappings: &literal_mappings,
-        },
-    };
-    let derived = ObservationInput {
-        message: MessageSample {
-            sample: 2,
-            role: MessageRole::Unclassified,
-            bytes: &bytes,
-            context: None,
-        },
-        provenance: ObservationProvenance::Derived {
-            identity: "decoded-view-v1",
-            range: range(40, 44),
-        },
-    };
-    let plan = ObservationPlan {
-        region_ranges: vec![
-            SampleRange {
-                sample: 1,
-                range: range(2, 4),
-            },
-            SampleRange {
-                sample: 2,
-                range: range(2, 4),
-            },
-        ],
-        ..ObservationPlan::default()
-    };
-
-    let report = observe(&[literal, derived], &plan)?;
-    let literal_fact = report
-        .byte_observations
-        .iter()
-        .find(|fact| fact.sample == 1 && fact.range == range(2, 4))
-        .ok_or("literal range observation is missing")?;
-    let derived_fact = report
-        .byte_observations
-        .iter()
-        .find(|fact| fact.sample == 2 && fact.range == range(2, 4))
-        .ok_or("derived range observation is missing")?;
-
-    assert_eq!(
-        literal_fact.origins,
-        [ObservationOrigin::Literal(SourceRange {
-            source: "capture".to_owned(),
-            packet: Some(3),
-            offset: 102,
-            length: 2,
-        })]
-    );
-    assert_eq!(
-        derived_fact.origins,
-        [ObservationOrigin::Derived {
-            identity: "decoded-view-v1".to_owned(),
-            range: range(42, 44),
-        }]
-    );
-    assert!(literal_fact.origin_complete);
-    assert!(derived_fact.origin_complete);
-    Ok(())
-}
-
-#[test]
-fn length_hypotheses_use_canonical_offset_width_and_meaning_order() -> Result<(), Box<dyn Error>> {
-    let bytes = [0_u8; 8];
-    let inputs = [literal_input(1, &bytes, None)];
-
-    let report = observe(&inputs, &ObservationPlan::default())?;
-    let first = report
-        .partial_constraints
-        .first()
-        .ok_or("first canonical length hypothesis is missing")?;
-    let second = report
-        .partial_constraints
-        .get(1)
-        .ok_or("second canonical length hypothesis is missing")?;
-    let third = report
-        .partial_constraints
-        .get(2)
-        .ok_or("third canonical length hypothesis is missing")?;
-
-    assert_eq!(
-        first.hypothesis,
-        length_hypothesis(0, 1, ByteOrder::BigEndian, LengthMeaning::WholeMessage)
-    );
-    assert_eq!(
-        second.hypothesis,
-        length_hypothesis(0, 1, ByteOrder::BigEndian, LengthMeaning::BytesAfterField)
-    );
-    assert_eq!(
-        third.hypothesis,
-        length_hypothesis(0, 2, ByteOrder::BigEndian, LengthMeaning::WholeMessage)
-    );
-    Ok(())
+const fn len_hyp(
+    offset: usize,
+    width: usize,
+    byte_order: ByteOrder,
+    meaning: LengthMeaning,
+) -> FramingKind {
+    FramingKind::LengthPrefix {
+        offset,
+        width,
+        byte_order,
+        meaning,
+    }
 }
 
 const fn literal_input(
@@ -510,20 +61,383 @@ fn context(source: &str, session: u64) -> MessageContext {
     }
 }
 
-const fn range(start: usize, end: usize) -> ByteRange {
-    ByteRange { start, end }
+#[test]
+fn length_hypotheses_outcomes_and_canonical_order() -> TestResult {
+    let be_whole = len_hyp(0, 1, ByteOrder::BigEndian, LengthMeaning::WholeMessage);
+
+    // 1. Single unsequenced message supports 1-byte whole-message length
+    let bytes = [4_u8, 0xaa, 0xbb, 0xcc];
+    let report = observe(
+        &[literal_input(7, &bytes, None)],
+        &ObservationPlan::default(),
+    )?;
+    let c = report
+        .partial_constraints
+        .iter()
+        .find(|c| c.hypothesis == be_whole)
+        .ok_or("missing whole-message hypothesis")?;
+    assert_eq!(
+        (
+            c.sample,
+            c.expected,
+            c.observed,
+            c.outcome,
+            c.semantic_status
+        ),
+        (
+            7,
+            Some(4),
+            Some(4),
+            ConstraintOutcome::Supported,
+            EvidenceStatus::Hypothesis
+        )
+    );
+    assert_eq!(report.coverage.omitted_samples, 0);
+
+    // 2. Contradictory length values remain visible per sample
+    let second = [5_u8, 0x11, 0x22, 0x33];
+    let rep = observe(
+        &[
+            literal_input(1, &bytes, None),
+            literal_input(2, &second, None),
+        ],
+        &ObservationPlan::default(),
+    )?;
+    let outcomes: Vec<_> = rep
+        .partial_constraints
+        .iter()
+        .filter(|c| c.hypothesis == be_whole)
+        .map(|c| (c.sample, c.outcome))
+        .collect();
+    assert_eq!(
+        outcomes,
+        [
+            (1, ConstraintOutcome::Supported),
+            (2, ConstraintOutcome::Contradicted)
+        ]
+    );
+
+    // 3. Truncated fields are untestable rather than contradicted
+    let trunc = observe(
+        &[literal_input(3, &[0x10], None)],
+        &ObservationPlan::default(),
+    )?;
+    let c = trunc
+        .partial_constraints
+        .iter()
+        .find(|c| c.hypothesis == len_hyp(1, 2, ByteOrder::BigEndian, LengthMeaning::WholeMessage))
+        .ok_or("missing truncated hypothesis")?;
+    assert_eq!(
+        (c.outcome, c.expected, c.observed, c.semantic_status),
+        (
+            ConstraintOutcome::Untestable,
+            None,
+            None,
+            EvidenceStatus::Hypothesis
+        )
+    );
+    Ok(())
 }
 
-const fn length_hypothesis(
-    offset: usize,
-    width: usize,
-    byte_order: ByteOrder,
-    meaning: LengthMeaning,
-) -> FramingKind {
-    FramingKind::LengthPrefix {
-        offset,
-        width,
-        byte_order,
-        meaning,
-    }
+#[test]
+fn length_hypotheses_follow_canonical_order() -> TestResult {
+    let be_whole = len_hyp(0, 1, ByteOrder::BigEndian, LengthMeaning::WholeMessage);
+    // 4. Canonical offset/width/meaning ordering
+    let canon = observe(
+        &[literal_input(1, &[0_u8; 8], None)],
+        &ObservationPlan::default(),
+    )?;
+    let first_three: Vec<_> = canon
+        .partial_constraints
+        .iter()
+        .take(3)
+        .map(|c| c.hypothesis.clone())
+        .collect();
+    assert_eq!(
+        first_three,
+        [
+            be_whole,
+            len_hyp(0, 1, ByteOrder::BigEndian, LengthMeaning::BytesAfterField),
+            len_hyp(0, 2, ByteOrder::BigEndian, LengthMeaning::WholeMessage),
+        ]
+    );
+    Ok(())
+}
+
+#[test]
+fn limits_work_accounting_omissions_and_duplicate_rejection() -> TestResult {
+    let first = [4_u8, 0xaa, 0xbb, 0xcc];
+    let second = [4_u8, 0x11, 0x22, 0x33];
+
+    // 1. Sample limit reports omissions
+    let sample_rep = observe(
+        &[
+            literal_input(1, &first, None),
+            literal_input(2, &second, None),
+        ],
+        &ObservationPlan {
+            limits: ObservationLimits {
+                max_samples: 1,
+                ..ObservationLimits::default()
+            },
+            ..ObservationPlan::default()
+        },
+    )?;
+    assert_eq!(
+        (
+            sample_rep.coverage.samples_seen,
+            sample_rep.coverage.samples_retained,
+            sample_rep.coverage.omitted_samples,
+            sample_rep.coverage.complete
+        ),
+        (2, 1, 1, false)
+    );
+    assert_eq!(
+        sample_rep.partial_constraints.first().map(|c| c.sample),
+        Some(1)
+    );
+
+    // 2. Copied byte ranges consume proportional work
+    let range_rep = observe(
+        &[literal_input(1, &first, None)],
+        &ObservationPlan {
+            region_ranges: vec![sr(1, 0, 4)],
+            limits: ObservationLimits {
+                max_prefix_offset: 0,
+                max_hypotheses: 1,
+                max_work_units: 2,
+                ..ObservationLimits::default()
+            },
+        },
+    )?;
+    assert_eq!(
+        (
+            range_rep.coverage.work_units,
+            range_rep.byte_observations.len()
+        ),
+        (2, 1)
+    );
+    assert!(range_rep.coverage.omitted_byte_observations > 0 && !range_rep.coverage.complete);
+
+    // 3. Copied origin identities consume work and can be omitted
+    let one = [4_u8];
+    let mappings = [ByteMapping {
+        offset: 0,
+        range: SourceRange {
+            source: "capture-name".to_owned(),
+            packet: Some(1),
+            offset: 100,
+            length: 1,
+        },
+    }];
+    let mut origin_input = literal_input(1, &one, None);
+    origin_input.provenance = ObservationProvenance::Literal {
+        mappings: &mappings,
+    };
+    let origin_rep = observe(
+        &[origin_input],
+        &ObservationPlan {
+            limits: ObservationLimits {
+                max_prefix_offset: 0,
+                max_hypotheses: 1,
+                max_work_units: 2,
+                ..ObservationLimits::default()
+            },
+            ..ObservationPlan::default()
+        },
+    )?;
+    let fact = origin_rep.byte_observations.first().ok_or("byte fact")?;
+    assert!(
+        fact.origins.is_empty() && !fact.origin_complete && origin_rep.coverage.omitted_origins > 0
+    );
+    Ok(())
+}
+
+#[test]
+fn region_omissions_and_duplicate_sample_rejection() -> TestResult {
+    let first = [4_u8, 0xaa, 0xbb, 0xcc];
+    // 4. Copied region values preserve omission counts
+    let reg_rep = observe(
+        &[literal_input(
+            1,
+            &[0x10, 0x20],
+            Some(context("capture-a", 1)),
+        )],
+        &ObservationPlan {
+            region_ranges: vec![sr(1, 0, 1)],
+            limits: ObservationLimits {
+                max_prefix_offset: 0,
+                max_hypotheses: 0,
+                max_work_units: 2,
+                ..ObservationLimits::default()
+            },
+        },
+    )?;
+    let region = reg_rep.regions.first().ok_or("region")?;
+    assert_eq!(
+        (
+            region.values.len(),
+            region.coverage.omitted_occurrences,
+            reg_rep.coverage.omitted_region_values,
+            reg_rep.coverage.complete
+        ),
+        (0, 1, 1, false)
+    );
+
+    // 5. Duplicate identifiers rejected before oversized check
+    let oversized = [4_u8, 0x11, 0x22, 0x33, 0x44];
+    let dup_res = observe(
+        &[
+            literal_input(9, &first, None),
+            literal_input(9, &oversized, None),
+        ],
+        &ObservationPlan {
+            limits: ObservationLimits {
+                max_message_bytes: 4,
+                ..ObservationLimits::default()
+            },
+            ..ObservationPlan::default()
+        },
+    );
+    assert!(matches!(
+        dup_res,
+        Err(ObservationError::DuplicateSample { sample: 9 })
+    ));
+    Ok(())
+}
+
+#[test]
+fn alternate_values_cohorts_and_literal_vs_derived_origins() -> TestResult {
+    // 1. Alternate region values keep separate occurrences
+    let alt_rep = observe(
+        &[
+            literal_input(1, &[0x10, 0x20], Some(context("capture-a", 1))),
+            literal_input(2, &[0x11, 0x30], Some(context("capture-a", 2))),
+        ],
+        &ObservationPlan {
+            region_ranges: vec![sr(1, 0, 1), sr(2, 0, 1)],
+            limits: ObservationLimits {
+                max_prefix_offset: 0,
+                max_hypotheses: 0,
+                ..ObservationLimits::default()
+            },
+        },
+    )?;
+    let region = alt_rep.regions.first().ok_or("region")?;
+    let vals: Vec<_> = region.values.iter().map(|v| v.bytes.as_slice()).collect();
+    assert_eq!(vals, [&[0x10][..], &[0x11][..]]);
+    assert_eq!(region.coverage.observed_occurrences, 2);
+
+    // 2. Cohorts merge sessions per source while keeping full occurrence context
+    let bytes = [0x10_u8, 0x20, 0x30];
+    let coh_rep = observe(
+        &[
+            literal_input(1, &bytes, Some(context("capture-a", 10))),
+            literal_input(2, &bytes, Some(context("capture-a", 11))),
+            literal_input(3, &bytes, Some(context("capture-b", 10))),
+        ],
+        &ObservationPlan {
+            region_ranges: vec![sr(1, 0, 2), sr(2, 0, 2), sr(3, 0, 2)],
+            ..ObservationPlan::default()
+        },
+    )?;
+    let cap_a = coh_rep
+        .regions
+        .iter()
+        .find(|r| r.cohort.source == "capture-a")
+        .ok_or("cap_a")?;
+    let cap_b = coh_rep
+        .regions
+        .iter()
+        .find(|r| r.cohort.source == "capture-b")
+        .ok_or("cap_b")?;
+    assert_eq!(
+        (cap_a.cohort.direction, cap_a.range),
+        (Direction::FirstToSecond, range(0, 2))
+    );
+    let rep_val = cap_a
+        .values
+        .iter()
+        .find(|v| v.bytes == [0x10, 0x20])
+        .ok_or("rep")?;
+    let sng_val = cap_b
+        .values
+        .iter()
+        .find(|v| v.bytes == [0x10, 0x20])
+        .ok_or("sng")?;
+    assert_eq!(
+        (
+            rep_val.observation_indices.len(),
+            sng_val.observation_indices.len()
+        ),
+        (2, 1)
+    );
+    let obs_meta: Vec<_> = rep_val
+        .observation_indices
+        .iter()
+        .filter_map(|&idx| coh_rep.byte_observations.get(idx))
+        .map(|o| (o.sample, o.context.as_ref().map(|c| c.session)))
+        .collect();
+    assert_eq!(obs_meta, [(1, Some(10)), (2, Some(11))]);
+    assert_eq!(coh_rep.coverage.unscoped_region_occurrences, 0);
+    Ok(())
+}
+
+#[test]
+fn literal_and_derived_origins_keep_distinct_coordinates() -> TestResult {
+    // 3. Literal and derived origins keep distinct coordinate systems
+    let four = [1_u8, 2, 3, 4];
+    let mappings = [ByteMapping {
+        offset: 0,
+        range: SourceRange {
+            source: "capture".to_owned(),
+            packet: Some(3),
+            offset: 100,
+            length: 4,
+        },
+    }];
+    let mut lit = literal_input(1, &four, None);
+    lit.provenance = ObservationProvenance::Literal {
+        mappings: &mappings,
+    };
+    let mut der = literal_input(2, &four, None);
+    der.provenance = ObservationProvenance::Derived {
+        identity: "decoded-view-v1",
+        range: range(40, 44),
+    };
+    let orig_rep = observe(
+        &[lit, der],
+        &ObservationPlan {
+            region_ranges: vec![sr(1, 2, 4), sr(2, 2, 4)],
+            ..ObservationPlan::default()
+        },
+    )?;
+    let lit_f = orig_rep
+        .byte_observations
+        .iter()
+        .find(|f| f.sample == 1 && f.range == range(2, 4))
+        .ok_or("lit")?;
+    let der_f = orig_rep
+        .byte_observations
+        .iter()
+        .find(|f| f.sample == 2 && f.range == range(2, 4))
+        .ok_or("der")?;
+    assert_eq!(
+        lit_f.origins,
+        [ObservationOrigin::Literal(SourceRange {
+            source: "capture".to_owned(),
+            packet: Some(3),
+            offset: 102,
+            length: 2,
+        })]
+    );
+    assert_eq!(
+        der_f.origins,
+        [ObservationOrigin::Derived {
+            identity: "decoded-view-v1".to_owned(),
+            range: range(42, 44),
+        }]
+    );
+    assert!(lit_f.origin_complete && der_f.origin_complete);
+    Ok(())
 }

@@ -1,166 +1,58 @@
-use super::{capture, frames};
+use super::{
+    TestResult, capture, flow_id, frames, ingest_frames, packet_records, source_pcap_path,
+    temp_store, verify_selection,
+};
 use l2_workbench::{
-    evidence::{ReceiptVerificationLimits, verify_index_flow_selection},
     reconstruction::Limits,
     sha256,
-    store::{FlowPageError, Options, Store},
+    store::{FlowPageAnalysis, FlowPageError, Store},
 };
-use std::{error::Error, fs, io::Cursor};
+use std::{fs, io::Cursor};
 
 #[test]
-fn frame_bytes() -> Result<(), Box<dyn Error>> {
-    let temporary = tempfile::tempdir()?;
-    let frames = [
+fn frame_bytes_and_tampered_retained_rejection() -> TestResult {
+    let (_tmp, mut store) = temp_store()?;
+    let pkts = [
         frames::tcp(false, 100, 2, b"")?,
         frames::tcp(false, 101, 0x10, b"first")?,
         frames::tcp_ports(false, (41_000, 8_000), 700, 0x10, b"other flow")?,
         frames::tcp(false, 106, 0x10, b"second")?,
     ];
-    let mut store = Store::create(temporary.path(), Options::default())?;
-    let source = store.ingest("capture.pcap", Cursor::new(capture(&frames)?))?;
-    let flow = store
-        .packet(&source.source_id, 1)?
-        .flow
-        .ok_or("missing TCP flow")?;
+    let source = ingest_frames(&mut store, "capture.pcap", &pkts)?;
+    let flow = flow_id(&store, &source.source_id, 1)?;
     let mut observed = Vec::new();
-
-    store.visit_flow_frames(flow, |packet, frame| {
-        observed.push((packet.number, frame.bytes().to_vec()));
+    store.visit_flow_frames(flow, |p, f| {
+        observed.push((p.number, f.bytes().to_vec()));
         Ok(())
     })?;
-
     assert_eq!(observed.len(), 3);
-    for (index, expected_packet) in [1_u32, 2, 4].into_iter().enumerate() {
-        let (packet_number, bytes) = observed.get(index).ok_or("flow packet is missing")?;
-        assert_eq!(*packet_number, expected_packet);
-        assert_eq!(
-            bytes,
-            frames
-                .get(usize::try_from(expected_packet - 1)?)
-                .ok_or("fixture packet is missing")?
-                .bytes()
-        );
+    for (idx, expected_num) in [1_u32, 2, 4].into_iter().enumerate() {
+        let (num, bytes) = observed.get(idx).ok_or("flow packet missing")?;
+        let fixture = pkts
+            .get(usize::try_from(expected_num - 1)?)
+            .ok_or("fixture missing")?;
+        assert_eq!((*num, bytes.as_slice()), (expected_num, fixture.bytes()));
     }
-    Ok(())
-}
 
-#[test]
-fn retained_bytes() -> Result<(), Box<dyn Error>> {
-    let temporary = tempfile::tempdir()?;
-    let capture_bytes = capture(&[frames::tcp(false, 100, 2, b"hello")?])?;
-    let mut store = Store::create(temporary.path(), Options::default())?;
-    let source = store.ingest("capture.pcap", Cursor::new(&capture_bytes))?;
-    let flow = store
-        .packet(&source.source_id, 1)?
-        .flow
-        .ok_or("missing TCP flow")?;
-    let digest = sha256(&capture_bytes);
+    // Tampered retained bytes never reach the visitor
+    let (tmp2, mut s2) = temp_store()?;
+    let raw = capture(&[frames::tcp(false, 100, 2, b"hello")?])?;
+    let src2 = s2.ingest("capture.pcap", Cursor::new(&raw))?;
+    let f2 = flow_id(&s2, &src2.source_id, 1)?;
     fs::write(
-        temporary
-            .path()
-            .join("sources")
-            .join(format!("{digest}.pcap")),
-        vec![0; capture_bytes.len()],
+        source_pcap_path(tmp2.path(), &src2.source_id)?,
+        vec![0; raw.len()],
     )?;
-
-    let error = store
-        .visit_flow_frames(flow, |_, _| Ok(()))
+    let err = s2
+        .visit_flow_frames(f2, |_, _| Ok(()))
         .err()
-        .ok_or_else(|| std::io::Error::other("changed packet data must not reach the visitor"))?;
-
-    assert!(error.to_string().contains("retained packet bytes changed"));
+        .ok_or("changed data must fail")?;
+    assert!(err.to_string().contains("retained packet bytes changed"));
     Ok(())
 }
 
-#[test]
-fn page_order() -> Result<(), Box<dyn Error>> {
-    let temporary = tempfile::tempdir()?;
-    let frames = [
-        frames::tcp(false, 100, 0x18, b"same")?,
-        frames::tcp_ports(false, (41_000, 8_000), 700, 0x18, b"peer")?,
-        frames::tcp(false, 104, 0x18, b"same")?,
-        frames::tcp(false, 108, 0x18, b"same")?,
-        frames::tcp_ports(false, (41_000, 8_000), 704, 0x18, b"peer")?,
-        frames::tcp(false, 112, 0x18, b"same")?,
-        frames::tcp(false, 116, 0x18, b"same")?,
-    ];
-    let mut store = Store::create(temporary.path(), Options::default())?;
-    let source = store.ingest("paged-flow.pcap", Cursor::new(capture(&frames)?))?;
-    let flow = store
-        .packet(&source.source_id, 1)?
-        .flow
-        .ok_or("missing TCP flow")?;
-    let page_bytes = frames
-        .first()
-        .ok_or("first fixture frame is missing")?
-        .bytes()
-        .len()
-        .checked_mul(2)
-        .ok_or("page byte limit overflow")?;
-    let limits = Limits {
-        frames: 2,
-        bytes: page_bytes,
-        units: 2,
-        ..Limits::default()
-    };
-    let mut observed_pages = Vec::new();
-
-    let coverage = store.visit_flow_pages_after_prefix(flow, 1, limits, |page| {
-        assert_flow_page(&store, &source.source_id, &page)?;
-        observed_pages.push(page.page_index);
-        Ok(())
-    })?;
-
-    assert_eq!(observed_pages, [1, 2]);
-    assert_eq!(coverage.pages, 2);
-    assert_eq!(coverage.selected_records, 4);
-    assert_eq!(coverage.retained_records, 4);
-    assert_eq!(coverage.omitted_records, 0);
-    let mut pages = Vec::new();
-    let coverage = store.visit_flow_pages_after_prefix(flow, 0, limits, |page| {
-        pages.push((page.first_packet, page.last_packet, page.selected_records));
-        Ok(())
-    })?;
-    assert_eq!(pages, [(1, 3, 2), (4, 6, 2), (7, 7, 1)]);
-    assert_eq!(
-        (coverage.selected_records, coverage.retained_records),
-        (5, 5)
-    );
-
-    let coverage = store.visit_flow_pages_after_prefix(flow, 5, limits, |_| {
-        Err("a complete prefix must not produce a page".into())
-    })?;
-    assert_eq!((coverage.pages, coverage.selected_records), (0, 0));
-    let error = store
-        .visit_flow_pages_after_prefix(flow, 6, limits, |_| Ok(()))
-        .err()
-        .ok_or("a prefix beyond the indexed count must fail")?;
-    assert!(error.to_string().contains("prefix exceeds"));
-    Ok(())
-}
-
-fn assert_flow_page(
-    store: &Store,
-    source_id: &str,
-    page: &l2_workbench::store::FlowPageAnalysis,
-) -> Result<(), Box<dyn Error>> {
-    let packet_records = page
-        .result
-        .case
-        .nodes()
-        .iter()
-        .filter(|node| node.kind == "packet")
-        .collect::<Vec<_>>();
-    let packet_numbers = packet_records
-        .iter()
-        .map(|node| {
-            node.details
-                .get("record")
-                .and_then(serde_json::Value::as_u64)
-                .ok_or_else(|| "packet record number is missing".into())
-        })
-        .collect::<Result<Vec<_>, Box<dyn Error>>>()?;
-    let (expected_numbers, expected_hash) = match page.page_index {
+fn assert_flow_page(store: &Store, source_id: &str, page: &FlowPageAnalysis) -> TestResult {
+    let (expected_nums, expected_hash) = match page.page_index {
         1 => (
             [3_u64, 4],
             "eb088d6cac772c9adf18e4780060301de4fda233fed79f9b3e1c87e94428bc48",
@@ -171,31 +63,29 @@ fn assert_flow_page(
         ),
         _ => return Err("unexpected supplementary page index".into()),
     };
-    assert_eq!(packet_numbers, expected_numbers);
-    assert_eq!(page.first_packet, u32::try_from(expected_numbers[0])?);
-    assert_eq!(page.last_packet, u32::try_from(expected_numbers[1])?);
-    assert_eq!(page.selected_records, 2);
-    assert_eq!(page.retained_records, 2);
-    assert_eq!(page.omitted_records, 0);
-    assert!(!page.result.complete);
-    assert!(!page.result.case.collection_complete());
-    assert!(page.result.case.limitations().iter().any(|message| {
-        message.contains("TCP/session/application state was not joined across page boundaries")
+    let case = &page.result.case;
+    assert_eq!(packet_records(case), expected_nums);
+    assert_eq!(
+        (page.first_packet, page.last_packet),
+        (
+            u32::try_from(expected_nums[0])?,
+            u32::try_from(expected_nums[1])?
+        )
+    );
+    assert_eq!(
+        (
+            page.selected_records,
+            page.retained_records,
+            page.omitted_records
+        ),
+        (2, 2, 0)
+    );
+    assert!(!page.result.complete && !case.collection_complete());
+    assert!(case.limitations().iter().any(|m| {
+        m.contains("TCP/session/application state was not joined across page boundaries")
     }));
-    // Pin the complete Case bytes as well as the independently verified receipt
-    assert_eq!(sha256(&page.result.case.to_json()?), expected_hash);
-    let selection = page
-        .result
-        .case
-        .nodes()
-        .iter()
-        .find(|node| node.kind == "index_flow_selection")
-        .ok_or("flow page selection is missing")?;
-    let receipt = verify_index_flow_selection(
-        &page.result.case,
-        selection.id,
-        ReceiptVerificationLimits::default(),
-    )?;
+    assert_eq!(sha256(&case.to_json()?), expected_hash);
+    let (_, receipt) = verify_selection(case)?;
     assert!(receipt.verified);
     assert_eq!(
         (
@@ -205,54 +95,102 @@ fn assert_flow_page(
         ),
         (2, 2, 0)
     );
-    assert_page_packet_ranges(store, source_id, &packet_records)?;
-    Ok(())
-}
-
-fn assert_page_packet_ranges(
-    store: &Store,
-    source_id: &str,
-    packet_records: &[&l2_workbench::evidence::Node],
-) -> Result<(), Box<dyn Error>> {
-    for node in packet_records {
-        let number = node
+    for node in case.nodes().iter().filter(|n| n.kind == "packet") {
+        let num = node
             .details
             .get("record")
             .and_then(serde_json::Value::as_u64)
-            .ok_or("packet record number is missing")?;
-        let expected_range = store.packet(source_id, u32::try_from(number)?)?;
-        assert_eq!(node.ranges, [expected_range.range]);
+            .ok_or("packet record number missing")?;
+        assert_eq!(
+            node.ranges,
+            [store.packet(source_id, u32::try_from(num)?)?.range]
+        );
     }
     Ok(())
 }
 
 #[test]
-fn oversized_page() -> Result<(), Box<dyn Error>> {
-    let temporary = tempfile::tempdir()?;
-    let frames = [frames::tcp(false, 100, 0x18, b"too large")?];
-    let mut store = Store::create(temporary.path(), Options::default())?;
-    let source = store.ingest("oversized-flow-page.pcap", Cursor::new(capture(&frames)?))?;
-    let flow = store
-        .packet(&source.source_id, 1)?
-        .flow
-        .ok_or("missing TCP flow")?;
+fn page_order_and_oversized_page() -> TestResult {
+    let (_tmp, mut store) = temp_store()?;
+    let pkts = [
+        frames::tcp(false, 100, 0x18, b"same")?,
+        frames::tcp_ports(false, (41_000, 8_000), 700, 0x18, b"peer")?,
+        frames::tcp(false, 104, 0x18, b"same")?,
+        frames::tcp(false, 108, 0x18, b"same")?,
+        frames::tcp_ports(false, (41_000, 8_000), 704, 0x18, b"peer")?,
+        frames::tcp(false, 112, 0x18, b"same")?,
+        frames::tcp(false, 116, 0x18, b"same")?,
+    ];
+    let source = ingest_frames(&mut store, "paged-flow.pcap", &pkts)?;
+    let flow = flow_id(&store, &source.source_id, 1)?;
+    let page_bytes = pkts
+        .first()
+        .ok_or("first fixture frame missing")?
+        .bytes()
+        .len()
+        .checked_mul(2)
+        .ok_or("page byte limit overflow")?;
     let limits = Limits {
-        bytes: frames
-            .first()
-            .ok_or("fixture frame is missing")?
-            .bytes()
-            .len()
-            .checked_sub(1)
-            .ok_or("fixture frame is empty")?,
+        frames: 2,
+        bytes: page_bytes,
+        units: 2,
         ..Limits::default()
     };
 
-    let error = store
-        .visit_flow_pages_after_prefix(flow, 0, limits, |_| Ok(()))
-        .err()
-        .ok_or("an oversized page record must return a typed error")?;
+    let mut observed = Vec::new();
+    let cov = store.visit_flow_pages_after_prefix(flow, 1, limits, |page| {
+        assert_flow_page(&store, &source.source_id, &page)?;
+        observed.push(page.page_index);
+        Ok(())
+    })?;
+    assert_eq!(observed, [1, 2]);
+    assert_eq!(
+        (
+            cov.pages,
+            cov.selected_records,
+            cov.retained_records,
+            cov.omitted_records
+        ),
+        (2, 4, 4, 0)
+    );
 
-    assert!(error.downcast_ref::<FlowPageError>().is_some());
-    assert!(error.to_string().contains("cannot fit one flow page"));
+    let mut pages = Vec::new();
+    let cov0 = store.visit_flow_pages_after_prefix(flow, 0, limits, |p| {
+        pages.push((p.first_packet, p.last_packet, p.selected_records));
+        Ok(())
+    })?;
+    assert_eq!(pages, [(1, 3, 2), (4, 6, 2), (7, 7, 1)]);
+    assert_eq!((cov0.selected_records, cov0.retained_records), (5, 5));
+
+    let cov5 =
+        store.visit_flow_pages_after_prefix(flow, 5, limits, |_| Err("complete prefix".into()))?;
+    assert_eq!((cov5.pages, cov5.selected_records), (0, 0));
+    let err = store
+        .visit_flow_pages_after_prefix(flow, 6, limits, |_| Ok(()))
+        .err()
+        .ok_or("prefix beyond count must fail")?;
+    assert!(err.to_string().contains("prefix exceeds"));
+
+    // Oversized single record returns FlowPageError
+    let (_t2, mut s2) = temp_store()?;
+    let big = [frames::tcp(false, 100, 0x18, b"too large")?];
+    let src2 = ingest_frames(&mut s2, "oversized-flow-page.pcap", &big)?;
+    let f2 = flow_id(&s2, &src2.source_id, 1)?;
+    let tight = Limits {
+        bytes: big
+            .first()
+            .ok_or("missing frame")?
+            .bytes()
+            .len()
+            .checked_sub(1)
+            .ok_or("empty frame")?,
+        ..Limits::default()
+    };
+    let err = s2
+        .visit_flow_pages_after_prefix(f2, 0, tight, |_| Ok(()))
+        .err()
+        .ok_or("oversized must fail")?;
+    assert!(err.downcast_ref::<FlowPageError>().is_some());
+    assert!(err.to_string().contains("cannot fit one flow page"));
     Ok(())
 }

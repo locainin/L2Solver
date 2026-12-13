@@ -1,7 +1,4 @@
-use std::{
-    error::Error,
-    net::{IpAddr, Ipv4Addr, Ipv6Addr},
-};
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 
 use l2_onpath::neighbor::arp::{ArpAnnouncementKind, ArpProofError, ArpScope};
 use l2_onpath::{
@@ -9,105 +6,70 @@ use l2_onpath::{
     Stimulus,
 };
 
-use super::fixture;
+use super::fixture::{self, TestResult};
 
 #[test]
-fn scope_derives_control_and_conflict_from_the_checked_agents() -> Result<(), Box<dyn Error>> {
-    let conflict = fixture::conflict()?;
-    let control = fixture::control()?;
+fn scope_derives_control_conflict_and_namespace_isolation() -> TestResult {
+    let (conflict, control) = (fixture::conflict()?, fixture::control()?);
     let (sender, observer, subject) = fixture::roles()?;
-    assert_eq!(conflict.kind(), ArpAnnouncementKind::Conflict);
-    assert_eq!(control.kind(), ArpAnnouncementKind::Control);
+    assert_eq!(
+        (conflict.kind(), control.kind()),
+        (ArpAnnouncementKind::Conflict, ArpAnnouncementKind::Control)
+    );
     assert_eq!(
         (conflict.sender(), conflict.observer(), conflict.subject()),
         (sender, observer, subject)
     );
-    assert_eq!(conflict.stimulus(), fixture::stimulus(sender)?);
-    assert_eq!(control.sender(), subject);
+    assert_eq!(
+        (conflict.stimulus(), control.sender()),
+        (fixture::stimulus(sender)?, subject)
+    );
+
+    // Same ifindex in another namespace is a distinct interface
+    let isolated_sender = ControlledEndpoint::new(
+        sender.binding(),
+        InterfaceBindingRequest::new(2, 2, subject.interface().ifindex(), 1)?,
+    );
+    let scope = ArpScope::new(
+        fixture::stimulus(isolated_sender)?,
+        isolated_sender,
+        observer,
+        subject,
+    )?;
+    assert_eq!(scope.kind(), ArpAnnouncementKind::Conflict);
     Ok(())
 }
 
 #[test]
-fn scope_rejects_wrong_check_sender_and_aliased_observer() -> Result<(), Box<dyn Error>> {
+fn scope_rejects_invalid_roles_and_duplicate_identity_facts() -> TestResult {
     let (sender, observer, subject) = fixture::roles()?;
     let wrong_check = Stimulus::new(7, CheckKind::Dai, sender.id(), 17)?;
-    assert!(ArpScope::new(wrong_check, sender, observer, subject).is_err());
-    assert!(ArpScope::new(fixture::stimulus(subject)?, sender, observer, subject).is_err());
-    assert!(ArpScope::new(fixture::stimulus(sender)?, sender, sender, subject).is_err());
-    assert!(ArpScope::new(fixture::stimulus(sender)?, sender, subject, subject).is_err());
+    let bad_sub = fixture::endpoint(2, Ipv4Addr::new(192, 0, 2, 2), 2, 4)?;
+    let dup_mac = fixture::endpoint(3, Ipv4Addr::new(192, 0, 2, 66), 2, 3)?;
+    let dup_ip = fixture::endpoint(3, Ipv4Addr::new(192, 0, 2, 1), 3, 3)?;
+    let dup_iface = fixture::endpoint(3, Ipv4Addr::new(192, 0, 2, 66), 3, 2)?;
+    let obs_sub_mac = fixture::endpoint(1, Ipv4Addr::new(192, 0, 2, 10), 2, 1)?;
+    let obs_sub_ip = fixture::endpoint(1, Ipv4Addr::new(192, 0, 2, 1), 1, 1)?;
+
+    for (stim, s, o, sub) in [
+        (wrong_check, sender, observer, subject),
+        (fixture::stimulus(subject)?, sender, observer, subject),
+        (fixture::stimulus(sender)?, sender, sender, subject),
+        (fixture::stimulus(sender)?, sender, subject, subject),
+        (fixture::stimulus(subject)?, subject, observer, bad_sub),
+        (fixture::stimulus(dup_mac)?, dup_mac, observer, subject),
+        (fixture::stimulus(dup_ip)?, dup_ip, observer, subject),
+        (fixture::stimulus(dup_iface)?, dup_iface, observer, subject),
+        (fixture::stimulus(sender)?, sender, obs_sub_mac, subject),
+        (fixture::stimulus(sender)?, sender, obs_sub_ip, subject),
+    ] {
+        assert!(ArpScope::new(stim, s, o, sub).is_err());
+    }
     Ok(())
 }
 
 #[test]
-fn scope_rejects_inconsistent_same_agent_and_duplicate_identity_facts() -> Result<(), Box<dyn Error>>
-{
-    let (_, observer, subject) = fixture::roles()?;
-    let inconsistent_subject = fixture::endpoint(2, Ipv4Addr::new(192, 0, 2, 2), 2, 4)?;
-    assert!(
-        ArpScope::new(
-            fixture::stimulus(subject)?,
-            subject,
-            observer,
-            inconsistent_subject
-        )
-        .is_err()
-    );
-    let duplicate_mac = fixture::endpoint(3, Ipv4Addr::new(192, 0, 2, 66), 2, 3)?;
-    assert!(
-        ArpScope::new(
-            fixture::stimulus(duplicate_mac)?,
-            duplicate_mac,
-            observer,
-            subject
-        )
-        .is_err()
-    );
-    let duplicate_address = fixture::endpoint(3, Ipv4Addr::new(192, 0, 2, 1), 3, 3)?;
-    assert!(
-        ArpScope::new(
-            fixture::stimulus(duplicate_address)?,
-            duplicate_address,
-            observer,
-            subject
-        )
-        .is_err()
-    );
-    let duplicate_interface = fixture::endpoint(3, Ipv4Addr::new(192, 0, 2, 66), 3, 2)?;
-    assert!(
-        ArpScope::new(
-            fixture::stimulus(duplicate_interface)?,
-            duplicate_interface,
-            observer,
-            subject
-        )
-        .is_err()
-    );
-    let observer_with_subject_mac = fixture::endpoint(1, Ipv4Addr::new(192, 0, 2, 10), 2, 1)?;
-    let (sender, _, _) = fixture::roles()?;
-    assert!(
-        ArpScope::new(
-            fixture::stimulus(sender)?,
-            sender,
-            observer_with_subject_mac,
-            subject
-        )
-        .is_err()
-    );
-    let observer_with_subject_address = fixture::endpoint(1, Ipv4Addr::new(192, 0, 2, 1), 1, 1)?;
-    assert!(
-        ArpScope::new(
-            fixture::stimulus(sender)?,
-            sender,
-            observer_with_subject_address,
-            subject
-        )
-        .is_err()
-    );
-    Ok(())
-}
-
-#[test]
-fn scope_rejects_non_ethernet_bindings_and_ipv6_roles() -> Result<(), Box<dyn Error>> {
+fn scope_rejects_non_ethernet_bindings_and_ipv6_roles() -> TestResult {
     let (sender, observer, subject) = fixture::roles()?;
     let wireless = ControlledEndpoint::new(
         sender.binding(),
@@ -125,34 +87,15 @@ fn scope_rejects_non_ethernet_bindings_and_ipv6_roles() -> Result<(), Box<dyn Er
         )?,
         InterfaceBindingRequest::new(1, 1, 4, 1)?,
     );
-    assert_eq!(
-        ArpScope::new(fixture::stimulus(v6)?, v6, observer, subject).err(),
-        Some(ArpProofError::Ipv4Required)
-    );
-    assert_eq!(
-        ArpScope::new(fixture::stimulus(sender)?, sender, v6, subject).err(),
-        Some(ArpProofError::Ipv4Required)
-    );
-    assert_eq!(
-        ArpScope::new(fixture::stimulus(sender)?, sender, observer, v6).err(),
-        Some(ArpProofError::Ipv4Required)
-    );
-    Ok(())
-}
-
-#[test]
-fn same_ifindex_in_another_namespace_is_a_distinct_interface() -> Result<(), Box<dyn Error>> {
-    let (sender, observer, subject) = fixture::roles()?;
-    let isolated_sender = ControlledEndpoint::new(
-        sender.binding(),
-        InterfaceBindingRequest::new(2, 2, subject.interface().ifindex(), 1)?,
-    );
-    let scope = ArpScope::new(
-        fixture::stimulus(isolated_sender)?,
-        isolated_sender,
-        observer,
-        subject,
-    )?;
-    assert_eq!(scope.kind(), ArpAnnouncementKind::Conflict);
+    for (s, o, sub) in [
+        (v6, observer, subject),
+        (sender, v6, subject),
+        (sender, observer, v6),
+    ] {
+        assert_eq!(
+            ArpScope::new(fixture::stimulus(s)?, s, o, sub).err(),
+            Some(ArpProofError::Ipv4Required)
+        );
+    }
     Ok(())
 }

@@ -57,6 +57,30 @@ fn final_report(evidence: ArpLabEvidence) -> ArpLabReport {
     )
 }
 
+fn deadline() -> Instant {
+    Instant::now() + Duration::from_secs(1)
+}
+
+fn assert_report(
+    report: ArpLabReport,
+    ev: ArpLabEvidence,
+    rest: ArpLabCompletion,
+    clean: ArpLabCompletion,
+) {
+    assert_eq!(
+        (
+            report.evidence(),
+            report.restoration(),
+            report.topology_cleanup()
+        ),
+        (ev, rest, clean)
+    );
+}
+
+fn collect(control: &Channel, scope: &HelperScope, limit: Instant) -> io::Result<Reports> {
+    collect_reports(control, scope, limit, &AtomicBool::new(false))
+}
+
 #[test]
 fn fixed_launcher() {
     let command = helper_command(Path::new("trusted-helper"), 10_000);
@@ -86,53 +110,40 @@ fn fixed_launcher() {
 }
 
 #[test]
-fn final_eof() -> std::io::Result<()> {
+fn final_eof() -> io::Result<()> {
     let (channel, remote) = Channel::pair(peer())?;
     drop(remote);
-    assert!(
-        receive_final(
-            &channel,
-            Instant::now() + Duration::from_secs(1),
-            &AtomicBool::new(false),
-        )?
-        .is_none()
-    );
+    assert!(receive_final(&channel, deadline(), &AtomicBool::new(false))?.is_none());
     Ok(())
 }
 
 #[test]
-fn final_cancelled() -> std::io::Result<()> {
+fn final_cancelled() -> io::Result<()> {
     let (channel, _remote) = Channel::pair(peer())?;
-    assert!(
-        receive_final(
-            &channel,
-            Instant::now() + Duration::from_secs(1),
-            &AtomicBool::new(true),
-        )?
-        .is_none()
-    );
+    assert!(receive_final(&channel, deadline(), &AtomicBool::new(true))?.is_none());
     Ok(())
 }
 
 #[test]
 fn preliminary_survives() {
-    let report = stopped(false, true, Some(preliminary())).report();
-    assert_eq!(report.evidence(), ArpLabEvidence::RedirectionObserved);
-    assert_eq!(report.restoration(), ArpLabCompletion::Confirmed);
-    assert_eq!(report.topology_cleanup(), ArpLabCompletion::Unconfirmed);
+    assert_report(
+        stopped(false, true, Some(preliminary())).report(),
+        ArpLabEvidence::RedirectionObserved,
+        ArpLabCompletion::Confirmed,
+        ArpLabCompletion::Unconfirmed,
+    );
 }
 
 #[test]
 fn stopped_after_authorization() {
     for cancelled in [false, true] {
         let run = stopped(cancelled, true, None);
-        assert_eq!(run.cancelled(), cancelled);
-        assert!(run.authenticated());
-        assert_eq!(run.report().evidence(), ArpLabEvidence::Incomplete);
-        assert_eq!(run.report().restoration(), ArpLabCompletion::Unconfirmed);
-        assert_eq!(
-            run.report().topology_cleanup(),
-            ArpLabCompletion::Unconfirmed
+        assert_eq!((run.cancelled(), run.authenticated()), (cancelled, true));
+        assert_report(
+            run.report(),
+            ArpLabEvidence::Incomplete,
+            ArpLabCompletion::Unconfirmed,
+            ArpLabCompletion::Unconfirmed,
         );
     }
 }
@@ -140,51 +151,46 @@ fn stopped_after_authorization() {
 #[test]
 fn stopped_before_launch() {
     let run = stopped(true, false, None);
-    assert!(run.cancelled());
-    assert!(!run.authenticated());
-    assert_eq!(run.report().restoration(), ArpLabCompletion::NotStarted);
+    assert_eq!((run.cancelled(), run.authenticated()), (true, false));
     assert_eq!(
-        run.report().topology_cleanup(),
-        ArpLabCompletion::NotStarted
+        (run.report().restoration(), run.report().topology_cleanup()),
+        (ArpLabCompletion::NotStarted, ArpLabCompletion::NotStarted)
     );
 }
 
 #[test]
 fn late_transport_errors() {
+    use io::ErrorKind as K;
     for kind in [
-        io::ErrorKind::BrokenPipe,
-        io::ErrorKind::ConnectionReset,
-        io::ErrorKind::ConnectionAborted,
-        io::ErrorKind::TimedOut,
+        K::BrokenPipe,
+        K::ConnectionReset,
+        K::ConnectionAborted,
+        K::TimedOut,
     ] {
         assert!(interrupted_transport(&kind.into()), "{kind:?}");
     }
-    for kind in [
-        io::ErrorKind::PermissionDenied,
-        io::ErrorKind::InvalidData,
-        io::ErrorKind::WriteZero,
-    ] {
+    for kind in [K::PermissionDenied, K::InvalidData, K::WriteZero] {
         assert!(!interrupted_transport(&kind.into()), "{kind:?}");
     }
 }
 
 #[test]
 fn final_closure_interrupted() -> io::Result<()> {
-    let final_report = final_report(ArpLabEvidence::RedirectionObserved);
-    for kind in [
-        io::ErrorKind::TimedOut,
-        io::ErrorKind::ConnectionReset,
-        io::ErrorKind::ConnectionAborted,
-    ] {
+    use io::ErrorKind as K;
+    let report = final_report(ArpLabEvidence::RedirectionObserved);
+    for kind in [K::TimedOut, K::ConnectionReset, K::ConnectionAborted] {
         for cancelled in [false, true] {
-            let run = finish_result(final_report, cancelled, Err(kind.into()))?;
-            assert_eq!(run.cancelled(), cancelled, "{kind:?}");
-            assert!(run.authenticated(), "{kind:?}");
-            assert_eq!(run.report().evidence(), ArpLabEvidence::RedirectionObserved);
-            assert_eq!(run.report().restoration(), ArpLabCompletion::Confirmed);
+            let run = finish_result(report, cancelled, Err(kind.into()))?;
             assert_eq!(
-                run.report().topology_cleanup(),
-                ArpLabCompletion::Unconfirmed
+                (run.cancelled(), run.authenticated()),
+                (cancelled, true),
+                "{kind:?}"
+            );
+            assert_report(
+                run.report(),
+                ArpLabEvidence::RedirectionObserved,
+                ArpLabCompletion::Confirmed,
+                ArpLabCompletion::Unconfirmed,
             );
         }
     }
@@ -193,58 +199,62 @@ fn final_closure_interrupted() -> io::Result<()> {
 
 #[test]
 fn final_closure_validation() -> io::Result<()> {
-    let final_report = final_report(ArpLabEvidence::NoRedirectionObserved);
-    let run = finish_result(final_report, false, Err(io::ErrorKind::BrokenPipe.into()))?;
-    assert_eq!(run.report(), final_report);
-    assert!(!run.cancelled());
-    let cancelled = finish_result(final_report, true, Err(io::ErrorKind::BrokenPipe.into()))?;
-    assert_eq!(cancelled.report(), final_report);
-    assert!(cancelled.cancelled());
-    for kind in [io::ErrorKind::PermissionDenied, io::ErrorKind::InvalidData] {
-        assert!(
-            matches!(finish_result(final_report, false, Err(kind.into())), Err(error) if error.kind() == kind),
+    use io::ErrorKind as K;
+    let report = final_report(ArpLabEvidence::NoRedirectionObserved);
+    for cancelled in [false, true] {
+        let run = finish_result(report, cancelled, Err(K::BrokenPipe.into()))?;
+        assert_eq!((run.report(), run.cancelled()), (report, cancelled));
+    }
+    for kind in [K::PermissionDenied, K::InvalidData] {
+        assert_eq!(
+            finish_result(report, false, Err(kind.into()))
+                .err()
+                .map(|e| e.kind()),
+            Some(kind),
             "{kind:?}"
         );
     }
     for record in [None, Some(vec![0xff])] {
-        assert!(matches!(
-            finish_result(final_report, false, Ok(record)),
-            Err(error) if error.kind() == io::ErrorKind::InvalidData
-        ));
+        assert_eq!(
+            finish_result(report, false, Ok(record))
+                .err()
+                .map(|e| e.kind()),
+            Some(K::InvalidData)
+        );
     }
     Ok(())
 }
 
 fn pending_cleanup() -> io::Result<(Channel, Channel, Instant)> {
     let (control, remote) = Channel::pair(peer())?;
-    let deadline = Instant::now() + Duration::from_secs(1);
-    channel::send_record(&remote, &protocol::encode_report(preliminary()), deadline)?;
-    channel::send_record(&remote, &protocol::encode_cleanup_ready(), deadline)?;
-    Ok((control, Channel::from_owned(remote, peer())?, deadline))
+    let limit = deadline();
+    channel::send_record(&remote, &protocol::encode_report(preliminary()), limit)?;
+    channel::send_record(&remote, &protocol::encode_cleanup_ready(), limit)?;
+    Ok((control, Channel::from_owned(remote, peer())?, limit))
 }
 
 #[test]
 fn cleanup_helper_exited() -> io::Result<()> {
-    let (control, remote, deadline) = pending_cleanup()?;
+    let (control, remote, limit) = pending_cleanup()?;
     let mut child = Command::new("true").spawn()?;
     // Pin the child before reaping it so the descriptor proves its exit
     let scope = scope_for(child.id());
     assert!(child.wait()?.success());
     let scope = scope?;
-    assert!(matches!(scope.revalidate(), Err(error) if error.kind() == io::ErrorKind::NotFound));
+    assert_eq!(
+        scope.revalidate().err().map(|e| e.kind()),
+        Some(io::ErrorKind::NotFound)
+    );
 
-    let Reports::Stopped(Some(report)) =
-        collect_reports(&control, &scope, deadline, &AtomicBool::new(false))?
-    else {
+    let Reports::Stopped(Some(report)) = collect(&control, &scope, limit)? else {
         return Err(io::Error::other("expected interrupted cleanup"));
     };
-    assert!(remote.try_receive(deadline)?.is_none());
-    let run = stopped(false, true, Some(report));
-    assert_eq!(run.report().evidence(), preliminary().evidence());
-    assert_eq!(run.report().restoration(), ArpLabCompletion::Unconfirmed);
-    assert_eq!(
-        run.report().topology_cleanup(),
-        ArpLabCompletion::Unconfirmed
+    assert!(remote.try_receive(limit)?.is_none());
+    assert_report(
+        stopped(false, true, Some(report)).report(),
+        preliminary().evidence(),
+        ArpLabCompletion::Unconfirmed,
+        ArpLabCompletion::Unconfirmed,
     );
     Ok(())
 }
@@ -254,33 +264,28 @@ fn cleanup_live_scope_missing() -> io::Result<()> {
     let mut scope = current_scope()?;
     // A missing proc entry alone cannot prove that the pinned process exited
     scope.pid = u32::MAX;
-    let (control, remote, deadline) = pending_cleanup()?;
-    let result = collect_reports(&control, &scope, deadline, &AtomicBool::new(false));
-    assert!(matches!(result, Err(error) if error.kind() == io::ErrorKind::NotFound));
-    assert!(remote.try_receive(deadline)?.is_none());
+    let (control, remote, limit) = pending_cleanup()?;
+    assert_eq!(
+        collect(&control, &scope, limit).err().map(|e| e.kind()),
+        Some(io::ErrorKind::NotFound)
+    );
+    assert!(remote.try_receive(limit)?.is_none());
     Ok(())
 }
 
 #[test]
 fn cleanup_write_closed() -> io::Result<()> {
-    let (control, remote, deadline) = pending_cleanup()?;
+    let (control, remote, limit) = pending_cleanup()?;
     drop(remote);
 
-    let Reports::Stopped(Some(report)) = collect_reports(
-        &control,
-        &current_scope()?,
-        deadline,
-        &AtomicBool::new(false),
-    )?
-    else {
+    let Reports::Stopped(Some(report)) = collect(&control, &current_scope()?, limit)? else {
         return Err(io::Error::other("expected interrupted cleanup"));
     };
-    let run = stopped(false, true, Some(report));
-    assert_eq!(run.report().evidence(), ArpLabEvidence::RedirectionObserved);
-    assert_eq!(run.report().restoration(), ArpLabCompletion::Confirmed);
-    assert_eq!(
-        run.report().topology_cleanup(),
-        ArpLabCompletion::Unconfirmed
+    assert_report(
+        stopped(false, true, Some(report)).report(),
+        ArpLabEvidence::RedirectionObserved,
+        ArpLabCompletion::Confirmed,
+        ArpLabCompletion::Unconfirmed,
     );
     Ok(())
 }
@@ -288,34 +293,30 @@ fn cleanup_write_closed() -> io::Result<()> {
 #[test]
 fn malformed_cleanup_rejected() -> io::Result<()> {
     let (control, remote) = Channel::pair(peer())?;
-    let deadline = Instant::now() + Duration::from_secs(1);
-    channel::send_record(&remote, &protocol::encode_report(preliminary()), deadline)?;
-    channel::send_record(&remote, &[0xff], deadline)?;
+    let limit = deadline();
+    channel::send_record(&remote, &protocol::encode_report(preliminary()), limit)?;
+    channel::send_record(&remote, &[0xff], limit)?;
     drop(remote);
-
-    let result = collect_reports(
-        &control,
-        &current_scope()?,
-        deadline,
-        &AtomicBool::new(false),
+    assert_eq!(
+        collect(&control, &current_scope()?, limit)
+            .err()
+            .map(|e| e.kind()),
+        Some(io::ErrorKind::InvalidData)
     );
-    assert!(matches!(result, Err(error) if error.kind() == io::ErrorKind::InvalidData));
     Ok(())
 }
 
 #[test]
 fn wrong_peer_rejected() -> io::Result<()> {
     let (control, remote) = Channel::pair(Peer { pid: 0, ..peer() })?;
-    let deadline = Instant::now() + Duration::from_secs(1);
-    channel::send_record(&remote, &protocol::encode_report(preliminary()), deadline)?;
-
-    let result = collect_reports(
-        &control,
-        &current_scope()?,
-        deadline,
-        &AtomicBool::new(false),
+    let limit = deadline();
+    channel::send_record(&remote, &protocol::encode_report(preliminary()), limit)?;
+    assert_eq!(
+        collect(&control, &current_scope()?, limit)
+            .err()
+            .map(|e| e.kind()),
+        Some(io::ErrorKind::PermissionDenied)
     );
-    assert!(matches!(result, Err(error) if error.kind() == io::ErrorKind::PermissionDenied));
     Ok(())
 }
 

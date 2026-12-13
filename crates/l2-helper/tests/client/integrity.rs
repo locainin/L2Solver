@@ -5,7 +5,7 @@ use l2_helper::{
     FrontendClient, HelperError, HelperReply, HelperReplyKind, InterfaceBindingRequest,
     ReplyErrorCode, SessionId,
 };
-use l2_helper_protocol::{MessageKind, decode};
+use l2_helper_protocol::MessageKind;
 
 use super::{delayed, wire};
 
@@ -25,6 +25,8 @@ fn corrupt_replies_poison_clone_workload() -> wire::TestResult {
     cases.push(valid.get(..20).ok_or("truncated header")?.to_vec());
     // The transport rejects oversized records before the reply decoder runs
     cases.push(vec![0; l2_helper::MAX_IPC_BYTES + 1]);
+
+    let binding = InterfaceBindingRequest::new(10, 20, 43, 1)?;
     for reply in cases {
         let Some((frontend, data, control)) = delayed::pair()? else {
             return Ok(());
@@ -35,33 +37,16 @@ fn corrupt_replies_poison_clone_workload() -> wire::TestResult {
         wire::receive(&data)?;
         wire::send_bytes(&data, &reply)?;
         // Poisoning must send cancellation, and its response must not recurse
-        let bytes = wire::receive(&control)?;
-        let cancel = decode(&bytes)?;
-        wire::send_bytes(
-            &control,
-            &wire::encoded(&HelperReply::empty(
-                HelperReplyKind::Cancelled,
-                session,
-                cancel.sequence(),
-            )?)?,
-        )?;
+        wire::ack_cancel(&control, session)?;
         assert!(
             worker
                 .join()
                 .map_err(|_| "workload worker panicked")?
                 .is_err()
         );
-        let binding = InterfaceBindingRequest::new(10, 20, 43, 1)?;
-        assert!(matches!(client.hello(), Err(HelperError::SessionPoisoned)));
-        assert!(matches!(
-            client.open_receive(binding),
-            Err(HelperError::SessionPoisoned)
-        ));
-        assert!(matches!(
-            client.receive_next(),
-            Err(HelperError::SessionPoisoned)
-        ));
-        assert!(matches!(client.close(), Err(HelperError::SessionPoisoned)));
+        wire::assert_workload_rejected(&client, binding, |e| {
+            matches!(e, HelperError::SessionPoisoned)
+        });
         wire::no_request(&data);
         wire::no_request(&control);
     }
@@ -69,94 +54,62 @@ fn corrupt_replies_poison_clone_workload() -> wire::TestResult {
 }
 
 #[test]
-fn valid_error_workload_requests_cancel() -> wire::TestResult {
+fn error_corrupt_control_and_queued_workload_poisoning() -> wire::TestResult {
     let Some((frontend, data, control)) = delayed::pair()? else {
         return Ok(());
     };
     let session = SessionId::new([44; 16])?;
     let client = FrontendClient::with_reply_timeout(frontend, session, Duration::from_secs(1))?;
-    let clone = client.try_clone()?;
-    let worker = thread::spawn(move || clone.receive_next());
-    let bytes = wire::receive(&data)?;
-    let request = decode(&bytes)?;
-    wire::send_bytes(
-        &data,
-        &wire::encoded(&HelperReply::error(
-            session,
-            request.sequence(),
-            ReplyErrorCode::ReceiveNotOpen,
-        )?)?,
-    )?;
-    let bytes = wire::receive(&control)?;
-    let cancel = decode(&bytes)?;
-    wire::send_bytes(
-        &control,
-        &wire::encoded(&HelperReply::empty(
-            HelperReplyKind::Cancelled,
-            session,
-            cancel.sequence(),
-        )?)?,
-    )?;
+    let c1 = client.try_clone()?;
+    let worker = thread::spawn(move || c1.receive_next());
+    let (_, seq) = wire::recv_kind_seq(&data)?;
+    wire::send_error(&data, session, seq, ReplyErrorCode::ReceiveNotOpen)?;
+    wire::ack_cancel(&control, session)?;
     assert!(matches!(
-        worker.join().map_err(|_| "workload worker panicked")?,
+        worker.join().map_err(|_| "worker panicked")?,
         Err(HelperError::ReceiveNotOpen)
     ));
     assert!(matches!(client.hello(), Err(HelperError::SessionPoisoned)));
     wire::no_request(&data);
-    Ok(())
-}
 
-#[test]
-fn corrupt_control_poisoning_not_recurse() -> wire::TestResult {
     let Some((frontend, data, control)) = delayed::pair()? else {
         return Ok(());
     };
-    let session = SessionId::new([45; 16])?;
-    let client = FrontendClient::with_reply_timeout(frontend, session, Duration::from_secs(1))?;
-    let clone = client.try_clone()?;
-    let worker = thread::spawn(move || clone.cancel());
+    let client = FrontendClient::with_reply_timeout(
+        frontend,
+        SessionId::new([45; 16])?,
+        Duration::from_secs(1),
+    )?;
+    let c1 = client.try_clone()?;
+    let worker = thread::spawn(move || c1.cancel());
     wire::receive(&control)?;
     wire::send_bytes(&control, b"bad reply")?;
     assert!(matches!(
-        worker.join().map_err(|_| "cancel worker panicked")?,
+        worker.join().map_err(|_| "cancel panicked")?,
         Err(HelperError::Reply(_))
     ));
     assert!(matches!(client.hello(), Err(HelperError::SessionPoisoned)));
     assert!(matches!(client.cancel(), Err(HelperError::Reply(_))));
     wire::no_request(&control);
     wire::no_request(&data);
-    Ok(())
-}
 
-#[test]
-fn queued_workload_observes_poison_sending() -> wire::TestResult {
     let Some((frontend, data, control)) = delayed::pair()? else {
         return Ok(());
     };
     let session = SessionId::new([46; 16])?;
     let client = FrontendClient::with_reply_timeout(frontend, session, Duration::from_secs(1))?;
-    let first = client.try_clone()?;
-    let first = thread::spawn(move || first.hello());
+    let (c1, c2) = (client.try_clone()?, client.try_clone()?);
+    let first = thread::spawn(move || c1.hello());
     wire::receive(&data)?;
-    let queued = client.try_clone()?;
-    let queued = thread::spawn(move || queued.receive_next());
+    let queued = thread::spawn(move || c2.receive_next());
     wire::send_bytes(&data, b"bad reply")?;
-    let bytes = wire::receive(&control)?;
-    let cancel = decode(&bytes)?;
-    wire::send_bytes(
-        &control,
-        &wire::encoded(&HelperReply::empty(
-            HelperReplyKind::Cancelled,
-            session,
-            cancel.sequence(),
-        )?)?,
-    )?;
+    wire::ack_cancel(&control, session)?;
     assert!(matches!(
-        first.join().map_err(|_| "first worker panicked")?,
+        first.join().map_err(|_| "first panicked")?,
         Err(HelperError::Reply(_))
     ));
     assert!(matches!(
-        queued.join().map_err(|_| "queued worker panicked")?,
+        queued.join().map_err(|_| "queued panicked")?,
         Err(HelperError::SessionPoisoned)
     ));
     wire::no_request(&data);
@@ -167,55 +120,35 @@ fn queued_workload_observes_poison_sending() -> wire::TestResult {
 fn unexpected_reply_poison_workload_method() -> wire::TestResult {
     type Workload =
         fn(FrontendClient, InterfaceBindingRequest) -> thread::JoinHandle<Result<(), HelperError>>;
-
     let workloads: [(MessageKind, Workload); 4] = [
-        (MessageKind::Hello, |client, _binding| {
-            thread::spawn(move || client.hello().map(|_| ()))
+        (MessageKind::Hello, |c, _| {
+            thread::spawn(move || c.hello().map(|_| ()))
         }),
-        (MessageKind::OpenReceive, |client, binding| {
-            thread::spawn(move || client.open_receive(binding).map(|_| ()))
+        (MessageKind::OpenReceive, |c, b| {
+            thread::spawn(move || c.open_receive(b).map(|_| ()))
         }),
-        (MessageKind::ReceiveNext, |client, _binding| {
-            thread::spawn(move || client.receive_next().map(|_| ()))
+        (MessageKind::ReceiveNext, |c, _| {
+            thread::spawn(move || c.receive_next().map(|_| ()))
         }),
-        (MessageKind::Close, |client, _binding| {
-            thread::spawn(move || client.close().map(|_| ()))
+        (MessageKind::Close, |c, _| {
+            thread::spawn(move || c.close().map(|_| ()))
         }),
     ];
-
+    let session = SessionId::new([47; 16])?;
+    let binding = InterfaceBindingRequest::new(10, 20, 47, 1)?;
     for (expected_kind, run_workload) in workloads {
         let Some((frontend, data, control)) = delayed::pair()? else {
             return Ok(());
         };
-        let session = SessionId::new([47; 16])?;
-        let binding = InterfaceBindingRequest::new(10, 20, 47, 1)?;
         let client = FrontendClient::with_reply_timeout(frontend, session, Duration::from_secs(1))?;
-        let clone = client.try_clone()?;
-        let worker = run_workload(clone, binding);
-        let bytes = wire::receive(&data)?;
-        let request = decode(&bytes)?;
-        assert_eq!(request.kind(), expected_kind);
+        let worker = run_workload(client.try_clone()?, binding);
+        let (kind, seq) = wire::recv_kind_seq(&data)?;
+        assert_eq!(kind, expected_kind);
         // Cancelled is valid framing but never a workload response
-        wire::send_bytes(
-            &data,
-            &wire::encoded(&HelperReply::empty(
-                HelperReplyKind::Cancelled,
-                session,
-                request.sequence(),
-            )?)?,
-        )?;
-        let bytes = wire::receive(&control)?;
-        let cancel = decode(&bytes)?;
-        wire::send_bytes(
-            &control,
-            &wire::encoded(&HelperReply::empty(
-                HelperReplyKind::Cancelled,
-                session,
-                cancel.sequence(),
-            )?)?,
-        )?;
+        wire::send_empty(&data, HelperReplyKind::Cancelled, session, seq)?;
+        wire::ack_cancel(&control, session)?;
         assert!(matches!(
-            worker.join().map_err(|_| "workload worker panicked")?,
+            worker.join().map_err(|_| "worker panicked")?,
             Err(HelperError::InvalidRequest(_))
         ));
         assert!(matches!(client.hello(), Err(HelperError::SessionPoisoned)));

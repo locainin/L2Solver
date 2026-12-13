@@ -256,15 +256,15 @@ struct CaseWire {
     collection_complete: bool,
     #[serde(default)]
     resource_limits: CaseResourceLimits,
-    #[serde(deserialize_with = "deserialize_sources")]
+    #[serde(deserialize_with = "bounded::deserialize_vec::<_, Source, MAX_SOURCES>")]
     sources: Vec<Source>,
-    #[serde(deserialize_with = "deserialize_blobs")]
+    #[serde(deserialize_with = "bounded::deserialize_vec::<_, Blob, MAX_BLOBS>")]
     blobs: Vec<Blob>,
-    #[serde(deserialize_with = "deserialize_nodes")]
+    #[serde(deserialize_with = "bounded::deserialize_vec::<_, Node, MAX_NODES>")]
     nodes: Vec<Node>,
-    #[serde(deserialize_with = "deserialize_edges")]
+    #[serde(deserialize_with = "bounded::deserialize_vec::<_, Edge, MAX_EDGES>")]
     edges: Vec<Edge>,
-    #[serde(deserialize_with = "deserialize_limitations")]
+    #[serde(deserialize_with = "bounded::deserialize_vec::<_, String, MAX_LIMITATIONS>")]
     limitations: Vec<String>,
 }
 
@@ -635,15 +635,15 @@ impl Case {
             .sources
             .get(index)
             .ok_or(EvidenceError::SourceMetadataConflict)?;
-        if source.label != label || !source.aliases.is_empty() {
+        let changed = source.label != label;
+        if changed || !source.aliases.is_empty() {
             self.snapshot_source_mutation(index)?;
         }
-        if self.memory.is_some() {
-            let source = self
-                .sources
-                .get(index)
-                .ok_or(EvidenceError::SourceMetadataConflict)?;
-            let changed = source.label != label;
+        let source = self
+            .sources
+            .get_mut(index)
+            .ok_or(EvidenceError::SourceMetadataConflict)?;
+        if let Some(memory) = &mut self.memory {
             let old_label = if changed { source.label.capacity() } else { 0 };
             let released = source
                 .aliases
@@ -654,40 +654,26 @@ impl Case {
                 .ok_or(EvidenceError::ArithmeticOverflow {
                     field: "Case memory bytes",
                 })?;
-            let prior = self.memory.as_ref().map(memory::CaseMemory::graph_bytes);
-            if changed {
-                if let Some(memory) = &mut self.memory {
-                    memory.reserve_graph(label.len())?;
-                }
+            let prior = memory.graph_bytes();
+            let replacement = if changed {
+                memory.reserve_graph(label.len())?;
                 let replacement = label.to_owned();
-                let extra = replacement.capacity() - label.len();
-                if let Some(memory) = &mut self.memory
-                    && let Err(error) = memory.reserve_graph(extra)
-                {
-                    self.restore_graph_memory(prior);
+                if let Err(error) = memory.reserve_graph(replacement.capacity() - label.len()) {
+                    memory.restore_graph(prior);
                     return Err(error);
                 }
-                let source = self
-                    .sources
-                    .get_mut(index)
-                    .ok_or(EvidenceError::SourceMetadataConflict)?;
+                Some(replacement)
+            } else {
+                None
+            };
+            if let Some(replacement) = replacement {
                 source.label = replacement;
             }
-            let source = self
-                .sources
-                .get_mut(index)
-                .ok_or(EvidenceError::SourceMetadataConflict)?;
             source.aliases.clear();
-            if let Some(memory) = &mut self.memory {
-                memory.release_graph(released)?;
-            }
+            memory.release_graph(released)?;
             return Ok(());
         }
-        let source = self
-            .sources
-            .get_mut(index)
-            .ok_or(EvidenceError::SourceMetadataConflict)?;
-        if source.label != label {
+        if changed {
             label.clone_into(&mut source.label);
         }
         source.aliases.clear();
@@ -776,11 +762,7 @@ impl Case {
         if let (Some(memory), Some((before, after))) = (&mut self.memory, graph_change)
             && before > after
         {
-            let released =
-                u64::try_from(before - after).map_err(|_| EvidenceError::ArithmeticOverflow {
-                    field: "Case memory bytes",
-                })?;
-            memory.restore_graph(memory.graph_bytes() - released);
+            memory.release_graph(before - after)?;
         }
         Ok(())
     }
@@ -1545,41 +1527,6 @@ fn copy_blob_bytes(bytes: &[u8]) -> Result<Vec<u8>, EvidenceError> {
         })?;
     retained.extend_from_slice(bytes);
     Ok(retained)
-}
-
-fn deserialize_sources<'de, D>(deserializer: D) -> Result<Vec<Source>, D::Error>
-where
-    D: serde::Deserializer<'de>,
-{
-    bounded::deserialize_vec::<D, Source, MAX_SOURCES>(deserializer)
-}
-
-fn deserialize_blobs<'de, D>(deserializer: D) -> Result<Vec<Blob>, D::Error>
-where
-    D: serde::Deserializer<'de>,
-{
-    bounded::deserialize_vec::<D, Blob, MAX_BLOBS>(deserializer)
-}
-
-fn deserialize_nodes<'de, D>(deserializer: D) -> Result<Vec<Node>, D::Error>
-where
-    D: serde::Deserializer<'de>,
-{
-    bounded::deserialize_vec::<D, Node, MAX_NODES>(deserializer)
-}
-
-fn deserialize_edges<'de, D>(deserializer: D) -> Result<Vec<Edge>, D::Error>
-where
-    D: serde::Deserializer<'de>,
-{
-    bounded::deserialize_vec::<D, Edge, MAX_EDGES>(deserializer)
-}
-
-fn deserialize_limitations<'de, D>(deserializer: D) -> Result<Vec<String>, D::Error>
-where
-    D: serde::Deserializer<'de>,
-{
-    bounded::deserialize_vec::<D, String, MAX_LIMITATIONS>(deserializer)
 }
 
 pub(super) fn validate_content_id(id: &str) -> Result<(), EvidenceError> {

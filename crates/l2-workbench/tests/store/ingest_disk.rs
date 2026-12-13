@@ -1,8 +1,7 @@
-use super::Store;
+use super::{Store, TestResult};
 use crate::store::Options;
 use std::{
     cell::Cell,
-    error::Error,
     fs,
     io::{self, Cursor, Read},
     path::{Path, PathBuf},
@@ -10,152 +9,6 @@ use std::{
 };
 
 const WORKSPACE_LIMIT: u64 = 4 * 1024 * 1024;
-
-#[test]
-fn index_growth_rollback() -> Result<(), Box<dyn Error>> {
-    let temporary = tempfile::tempdir()?;
-    let mut store = Store::create(temporary.path(), Options::default())?;
-    let first = capture(1);
-    let original = store.ingest("original.pcap", Cursor::new(&first))?;
-    let bytes = capture(40_000);
-    let peak = Rc::new(Cell::new(0));
-    let read = Rc::new(Cell::new(0));
-    let reader = ObservedReader::new(temporary.path(), &bytes, &peak, &read);
-    let result = ingest_budget(
-        &mut store,
-        reader,
-        u64::try_from(bytes.len())?,
-        WORKSPACE_LIMIT,
-    );
-    let error = result
-        .err()
-        .ok_or("an index larger than the workspace budget succeeded")?;
-    assert!(
-        error.to_string().contains("full"),
-        "unexpected error: {error}"
-    );
-    assert!(read.get() > 4096, "the test did not reach index growth");
-    assert!(
-        peak.get() <= WORKSPACE_LIMIT,
-        "observed {} bytes",
-        peak.get()
-    );
-    assert_eq!(store.inventory()?.sources, 1);
-    assert_eq!(store.inventory()?.packets, 1);
-    assert_eq!(fs::read_dir(temporary.path().join("sources"))?.count(), 1);
-    assert_eq!(store.frame(&original.source_id, 1)?.bytes().len(), 14);
-    store.verify_sources()?;
-    assert!(!temporary.path().join("index.sqlite-journal").exists());
-
-    let short = capture(2);
-    let receipt = ingest_budget(
-        &mut store,
-        Cursor::new(&short),
-        u64::try_from(short.len())?,
-        WORKSPACE_LIMIT,
-    )?;
-    assert_eq!(receipt.packets, 2);
-    assert_eq!(store.inventory()?.sources, 2);
-    store.verify_sources()?;
-    Ok(())
-}
-
-#[test]
-fn source_growth_rollback() -> Result<(), Box<dyn Error>> {
-    let temporary = tempfile::tempdir()?;
-    let mut store = Store::create(temporary.path(), Options::default())?;
-    let bytes = wide_capture();
-    let peak = Rc::new(Cell::new(0));
-    let read = Rc::new(Cell::new(0));
-    let reader = ObservedReader::new(temporary.path(), &bytes, &peak, &read);
-    let error = ingest_budget(
-        &mut store,
-        reader,
-        u64::try_from(bytes.len())?,
-        WORKSPACE_LIMIT,
-    )
-    .err()
-    .ok_or("an oversized source succeeded")?;
-    assert!(
-        error.to_string().contains("workspace"),
-        "unexpected error: {error}"
-    );
-    assert!(read.get() > 4096, "the test did not reach source growth");
-    assert!(
-        peak.get() <= WORKSPACE_LIMIT,
-        "observed {} bytes",
-        peak.get()
-    );
-    assert_eq!(store.inventory()?.sources, 0);
-    assert_eq!(fs::read_dir(temporary.path().join("sources"))?.count(), 0);
-    assert!(!temporary.path().join("index.sqlite-journal").exists());
-    Ok(())
-}
-
-#[cfg(target_os = "linux")]
-#[test]
-fn existing_index_headroom() -> Result<(), Box<dyn Error>> {
-    let temporary = tempfile::tempdir()?;
-    let mut store = Store::create(temporary.path(), Options::default())?;
-    store.ingest("original.pcap", Cursor::new(capture(3_000)))?;
-    let short = capture(1);
-    let receipt = ingest_budget(
-        &mut store,
-        Cursor::new(&short),
-        u64::try_from(short.len())?,
-        WORKSPACE_LIMIT,
-    )?;
-    assert_eq!(receipt.packets, 1);
-    assert_eq!(store.inventory()?.sources, 2);
-    store.verify_sources()?;
-    Ok(())
-}
-
-#[test]
-fn orphan_source_headroom() -> Result<(), Box<dyn Error>> {
-    let temporary = tempfile::tempdir()?;
-    let mut store = Store::create(temporary.path(), Options::default())?;
-    let orphan = temporary.path().join("sources").join("orphan.pcap");
-    fs::write(&orphan, vec![0x5a; 4_100_000])?;
-    let short = capture(1);
-    let error = ingest_budget(
-        &mut store,
-        Cursor::new(&short),
-        u64::try_from(short.len())?,
-        WORKSPACE_LIMIT,
-    )
-    .err()
-    .ok_or("an existing source exceeded the workspace budget")?;
-    assert!(
-        error.to_string().contains("workspace"),
-        "unexpected error: {error}"
-    );
-    assert_eq!(fs::metadata(orphan)?.len(), 4_100_000);
-    assert_eq!(store.inventory()?.sources, 0);
-    Ok(())
-}
-
-#[test]
-fn rejects_wal_ingest() -> Result<(), Box<dyn Error>> {
-    let temporary = tempfile::tempdir()?;
-    let mut store = Store::create(temporary.path(), Options::default())?;
-    let mode: String =
-        store
-            .connection
-            .pragma_update_and_check(None, "journal_mode", "WAL", |row| row.get(0))?;
-    assert_eq!(mode, "wal");
-    let error = store
-        .ingest("wal.pcap", Cursor::new(capture(1)))
-        .err()
-        .ok_or("WAL ingest succeeded")?;
-    assert!(
-        error.to_string().contains("journal"),
-        "unexpected error: {error}"
-    );
-    assert_eq!(store.inventory()?.sources, 0);
-    assert_eq!(fs::read_dir(temporary.path().join("sources"))?.count(), 0);
-    Ok(())
-}
 
 fn ingest_budget(
     store: &mut Store,
@@ -206,40 +59,152 @@ impl Read for ObservedReader<'_> {
         }
         // Named file samples are a lower bound on the live workspace
         self.peak.set(self.peak.get().max(total));
-        let length = buffer.len().min(4096);
-        let amount = self.bytes.read(buffer.split_at_mut(length).0)?;
+        let len = buffer.len().min(4096);
+        let amount = self.bytes.read(buffer.split_at_mut(len).0)?;
         self.read
             .set(self.read.get() + u64::try_from(amount).map_err(io::Error::other)?);
         Ok(amount)
     }
 }
 
-fn wide_capture() -> Vec<u8> {
-    let mut bytes = capture(0);
-    let payload = vec![0xff; 65_535];
-    for number in 0_u32..64 {
+fn capture_with_payload(count: u32, payload: &[u8]) -> Vec<u8> {
+    let mut bytes = vec![0xd4, 0xc3, 0xb2, 0xa1, 2, 0, 4, 0, 0, 0, 0, 0, 0, 0, 0, 0];
+    bytes.extend_from_slice(&65_535_u32.to_le_bytes());
+    bytes.extend_from_slice(&1_u32.to_le_bytes());
+    let len = u32::try_from(payload.len()).unwrap_or(u32::MAX);
+    for number in 0..count {
         bytes.extend_from_slice(&1_u32.to_le_bytes());
         bytes.extend_from_slice(&number.to_le_bytes());
-        bytes.extend_from_slice(&65_535_u32.to_le_bytes());
-        bytes.extend_from_slice(&65_535_u32.to_le_bytes());
-        bytes.extend_from_slice(&payload);
+        bytes.extend_from_slice(&len.to_le_bytes());
+        bytes.extend_from_slice(&len.to_le_bytes());
+        bytes.extend_from_slice(payload);
     }
     bytes
 }
 
 fn capture(count: u32) -> Vec<u8> {
-    let mut bytes = Vec::new();
-    bytes.extend_from_slice(&0xa1b2_c3d4_u32.to_le_bytes());
-    bytes.extend_from_slice(&[2, 0, 4, 0]);
-    bytes.extend_from_slice(&[0; 8]);
-    bytes.extend_from_slice(&65_535_u32.to_le_bytes());
-    bytes.extend_from_slice(&1_u32.to_le_bytes());
-    for number in 0..count {
-        bytes.extend_from_slice(&1_u32.to_le_bytes());
-        bytes.extend_from_slice(&number.to_le_bytes());
-        bytes.extend_from_slice(&14_u32.to_le_bytes());
-        bytes.extend_from_slice(&14_u32.to_le_bytes());
-        bytes.extend_from_slice(&[1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 0xff, 0xff]);
-    }
-    bytes
+    capture_with_payload(count, &[1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 0xff, 0xff])
+}
+
+#[test]
+fn index_and_source_growth_rollback() -> TestResult {
+    // Index growth rolls back and subsequent small ingest still succeeds
+    let tmp = tempfile::tempdir()?;
+    let mut store = Store::create(tmp.path(), Options::default())?;
+    let original = store.ingest("original.pcap", Cursor::new(capture(1)))?;
+    let big_index = capture(40_000);
+    let (peak, read) = (Rc::new(Cell::new(0)), Rc::new(Cell::new(0)));
+    let err = ingest_budget(
+        &mut store,
+        ObservedReader::new(tmp.path(), &big_index, &peak, &read),
+        u64::try_from(big_index.len())?,
+        WORKSPACE_LIMIT,
+    )
+    .err()
+    .ok_or("oversized index succeeded")?;
+    assert!(err.to_string().contains("full"), "unexpected error: {err}");
+    assert!(read.get() > 4096 && peak.get() <= WORKSPACE_LIMIT);
+    assert_eq!(
+        (store.inventory()?.sources, store.inventory()?.packets),
+        (1, 1)
+    );
+    assert_eq!(fs::read_dir(tmp.path().join("sources"))?.count(), 1);
+    assert_eq!(store.frame(&original.source_id, 1)?.bytes().len(), 14);
+    store.verify_sources()?;
+    assert!(!tmp.path().join("index.sqlite-journal").exists());
+
+    let short = capture(2);
+    let receipt = ingest_budget(
+        &mut store,
+        Cursor::new(&short),
+        u64::try_from(short.len())?,
+        WORKSPACE_LIMIT,
+    )?;
+    assert_eq!((receipt.packets, store.inventory()?.sources), (2, 2));
+    store.verify_sources()?;
+
+    // Source growth rolls back cleanly
+    let tmp2 = tempfile::tempdir()?;
+    let mut s2 = Store::create(tmp2.path(), Options::default())?;
+    let wide = capture_with_payload(64, &vec![0xff; 65_535]);
+    let (peak2, read2) = (Rc::new(Cell::new(0)), Rc::new(Cell::new(0)));
+    let err2 = ingest_budget(
+        &mut s2,
+        ObservedReader::new(tmp2.path(), &wide, &peak2, &read2),
+        u64::try_from(wide.len())?,
+        WORKSPACE_LIMIT,
+    )
+    .err()
+    .ok_or("oversized source succeeded")?;
+    assert!(
+        err2.to_string().contains("workspace"),
+        "unexpected error: {err2}"
+    );
+    assert!(read2.get() > 4096 && peak2.get() <= WORKSPACE_LIMIT);
+    assert_eq!(s2.inventory()?.sources, 0);
+    assert_eq!(fs::read_dir(tmp2.path().join("sources"))?.count(), 0);
+    assert!(!tmp2.path().join("index.sqlite-journal").exists());
+    Ok(())
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn existing_index_headroom() -> TestResult {
+    let tmp = tempfile::tempdir()?;
+    let mut store = Store::create(tmp.path(), Options::default())?;
+    store.ingest("original.pcap", Cursor::new(capture(3_000)))?;
+    let short = capture(1);
+    let receipt = ingest_budget(
+        &mut store,
+        Cursor::new(&short),
+        u64::try_from(short.len())?,
+        WORKSPACE_LIMIT,
+    )?;
+    assert_eq!((receipt.packets, store.inventory()?.sources), (1, 2));
+    store.verify_sources()?;
+    Ok(())
+}
+
+#[test]
+fn orphan_headroom_and_wal_rejection() -> TestResult {
+    let tmp = tempfile::tempdir()?;
+    let mut store = Store::create(tmp.path(), Options::default())?;
+    let orphan = tmp.path().join("sources").join("orphan.pcap");
+    fs::write(&orphan, vec![0x5a; 4_100_000])?;
+    let short = capture(1);
+    let err = ingest_budget(
+        &mut store,
+        Cursor::new(&short),
+        u64::try_from(short.len())?,
+        WORKSPACE_LIMIT,
+    )
+    .err()
+    .ok_or("existing orphan exceeded workspace budget")?;
+    assert!(
+        err.to_string().contains("workspace"),
+        "unexpected error: {err}"
+    );
+    assert_eq!(
+        (fs::metadata(orphan)?.len(), store.inventory()?.sources),
+        (4_100_000, 0)
+    );
+
+    // Rejects WAL journal mode
+    let tmp2 = tempfile::tempdir()?;
+    let mut s2 = Store::create(tmp2.path(), Options::default())?;
+    let mode: String = s2
+        .connection
+        .pragma_update_and_check(None, "journal_mode", "WAL", |r| r.get(0))?;
+    assert_eq!(mode, "wal");
+    let err = s2
+        .ingest("wal.pcap", Cursor::new(capture(1)))
+        .err()
+        .ok_or("WAL ingest succeeded")?;
+    assert!(
+        err.to_string().contains("journal"),
+        "unexpected error: {err}"
+    );
+    assert_eq!(s2.inventory()?.sources, 0);
+    assert_eq!(fs::read_dir(tmp2.path().join("sources"))?.count(), 0);
+    Ok(())
 }

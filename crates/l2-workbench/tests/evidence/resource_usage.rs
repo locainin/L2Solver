@@ -1,20 +1,23 @@
+use crate::range;
 use l2_workbench::{
-    evidence::{Case, CaseResourceUsage, EvidenceError, SourceRange},
+    evidence::{Case, CaseResourceUsage, EvidenceError},
     sha256,
 };
 use serde_json::json;
 
+const fn usage(blob_bytes: usize, details_bytes: usize, source_ranges: usize) -> CaseResourceUsage {
+    CaseResourceUsage {
+        blob_bytes,
+        details_bytes,
+        source_ranges,
+    }
+}
+
 #[test]
-fn resource_usage_tracks_unique_blobs_details_and_source_ranges() -> Result<(), EvidenceError> {
+fn resource_usage_tracks_unique_blobs_details_ranges_and_repeated_reads()
+-> Result<(), EvidenceError> {
     let mut case = Case::new();
-    assert_eq!(
-        case.resource_usage(),
-        CaseResourceUsage {
-            blob_bytes: 0,
-            details_bytes: 0,
-            source_ranges: 0,
-        }
-    );
+    assert_eq!(case.resource_usage(), usage(0, 0, 0));
 
     let source_bytes = b"payload";
     let blob = case.add_blob(source_bytes)?;
@@ -30,32 +33,17 @@ fn resource_usage_tracks_unique_blobs_details_and_source_ranges() -> Result<(), 
     case.add_node(
         "sample",
         Some(&blob),
-        vec![
-            SourceRange {
-                source: source.clone(),
-                packet: None,
-                offset: 0,
-                length: 1,
-            },
-            SourceRange {
-                source,
-                packet: None,
-                offset: 1,
-                length: 2,
-            },
-        ],
+        vec![range(&source, None, 0, 1), range(&source, None, 1, 2)],
         json!({"a": 1}),
     )?;
     case.add_node("other", Some(&other_blob), Vec::new(), json!({"b": 2}))?;
 
-    assert_eq!(
-        case.resource_usage(),
-        CaseResourceUsage {
-            blob_bytes: source_bytes.len() + b"other".len(),
-            details_bytes: 14,
-            source_ranges: 2,
-        }
-    );
+    let expected = usage(source_bytes.len() + b"other".len(), 14, 2);
+    let before = case.try_clone()?;
+    for _ in 0..32 {
+        assert_eq!(case.resource_usage(), expected);
+    }
+    assert_eq!(case, before);
     case.validate()
 }
 
@@ -64,22 +52,13 @@ fn resource_usage_tracks_commits_and_restores_failed_nested_transactions()
 -> Result<(), EvidenceError> {
     let mut case = Case::new();
     case.add_bytes_node("base", b"base", Vec::new(), json!({"a": 1}))?;
-    let initial = CaseResourceUsage {
-        blob_bytes: 4,
-        details_bytes: 7,
-        source_ranges: 0,
-    };
-    assert_eq!(case.resource_usage(), initial);
+    assert_eq!(case.resource_usage(), usage(4, 7, 0));
 
     case.transaction(|case| {
         case.add_bytes_node("committed", b"add", Vec::new(), json!({"b": 2}))?;
         Ok::<_, EvidenceError>(())
     })?;
-    let committed = CaseResourceUsage {
-        blob_bytes: 7,
-        details_bytes: 14,
-        source_ranges: 0,
-    };
+    let committed = usage(7, 14, 0);
     assert_eq!(case.resource_usage(), committed);
 
     let rolled_back = case.transaction(|case| {
@@ -102,52 +81,6 @@ fn resource_usage_tracks_commits_and_restores_failed_nested_transactions()
         assert_eq!(inner, Err(EvidenceError::InvalidSourceRange));
         Ok::<_, EvidenceError>(())
     })?;
-    assert_eq!(
-        case.resource_usage(),
-        CaseResourceUsage {
-            blob_bytes: 7 + b"outer".len(),
-            details_bytes: 21,
-            source_ranges: 0,
-        }
-    );
-    case.validate()
-}
-
-#[test]
-fn repeated_resource_usage_reads_are_exact_and_do_not_mutate_the_case() -> Result<(), EvidenceError>
-{
-    let mut case = Case::new();
-    let source_bytes = b"source";
-    let blob = case.add_blob(source_bytes)?;
-    let source = case.add_source(
-        "source.bin",
-        "file",
-        source_bytes.len() as u64,
-        &sha256(source_bytes),
-        Some(&blob),
-    )?;
-    case.add_node(
-        "observation",
-        Some(&blob),
-        vec![SourceRange {
-            source,
-            packet: None,
-            offset: 0,
-            length: 1,
-        }],
-        json!({"a": 1}),
-    )?;
-    let expected = CaseResourceUsage {
-        blob_bytes: source_bytes.len(),
-        details_bytes: 7,
-        source_ranges: 1,
-    };
-    let before = case.try_clone()?;
-
-    for _ in 0..32 {
-        assert_eq!(case.resource_usage(), expected);
-    }
-
-    assert_eq!(case, before);
+    assert_eq!(case.resource_usage(), usage(7 + b"outer".len(), 21, 0));
     case.validate()
 }

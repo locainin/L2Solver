@@ -1,8 +1,9 @@
+use super::support::{TestResult, ZERO_AES_GCM_CT_TAG, constrained, recipe};
 use l2_workbench::{
     derivation::{
         AesGcmTagLayout, Constraint, ConstraintStatus, CounterByteOrder, CounterWidth,
-        DerivationError, DerivationLimits, OperandLocation, OperandRef, Operation, Recipe,
-        SeedCounterOrder, run, run_with_case,
+        DerivationError, DerivationLimits, OperandLocation, OperandRef, Operation,
+        SeedCounterOrder, run, run_with_case, run_with_selected_input,
     },
     evidence::Case,
 };
@@ -27,35 +28,40 @@ const fn sha256_counter_xor(seed: OperandRef) -> Operation {
     }
 }
 
-const fn zero_aes_gcm_ciphertext_and_tag() -> [u8; 32] {
-    [
-        0x03, 0x88, 0xda, 0xce, 0x60, 0xb6, 0xa3, 0x92, 0xf3, 0x28, 0xc2, 0xb9, 0x71, 0xb2, 0xfe,
-        0x78, 0xab, 0x6e, 0x47, 0xd4, 0x2c, 0xec, 0x13, 0xbd, 0xf5, 0x3a, 0x67, 0xb2, 0x12, 0x57,
-        0xbd, 0xdf,
-    ]
+fn node_blob(case: &Case, id: u64) -> Result<&str, Box<dyn Error>> {
+    case.nodes()
+        .iter()
+        .find(|node| node.id == id)
+        .and_then(|node| node.blob.as_deref())
+        .ok_or_else(|| "node has no retained blob".into())
+}
+
+fn aes_gcm_case() -> Result<(Case, u64, u64, u64), Box<dyn Error>> {
+    let mut case = Case::new();
+    let key = case.add_bytes_node("key", &[0; 16], Vec::new(), json!({}))?;
+    let nonce = case.add_bytes_node("nonce", &[0; 12], Vec::new(), json!({}))?;
+    let aad = case.add_bytes_node("aad", b"unused AAD", Vec::new(), json!({}))?;
+    Ok((case, key, nonce, aad))
 }
 
 #[test]
 fn without_case_operands_recipe_locations() {
-    let operation_recipe = Recipe {
-        steps: vec![sha256_counter_xor(node_range(42, 0, 4))],
-        constraints: Vec::new(),
-    };
+    let op_recipe = recipe(vec![sha256_counter_xor(node_range(42, 0, 4))]);
     assert_eq!(
-        run(b"input", &operation_recipe),
+        run(b"input", &op_recipe),
         Err(DerivationError::EvidenceCaseRequired {
             location: OperandLocation::Step { step_index: 0 },
         })
     );
 
-    let constraint_recipe = Recipe {
-        steps: Vec::new(),
-        constraints: vec![Constraint::AesGcm {
+    let constraint_recipe = constrained(
+        Vec::new(),
+        vec![Constraint::AesGcm {
             key: node_range(42, 0, 16),
             nonce: vec![0; 12].into(),
             associated_data: Vec::new().into(),
         }],
-    };
+    );
     assert_eq!(
         run(b"input", &constraint_recipe),
         Err(DerivationError::EvidenceCaseRequired {
@@ -67,95 +73,60 @@ fn without_case_operands_recipe_locations() {
 }
 
 #[test]
-fn selected_input_execution_api() -> Result<(), Box<dyn Error>> {
+fn selected_input_execution_and_bounds() -> TestResult {
     let mut case = Case::new();
     let input = case.add_bytes_node("candidate", b"head:body", Vec::new(), json!({}))?;
-    let recipe = Recipe {
-        steps: vec![sha256_counter_xor(OperandRef::SelectedInputRange {
-            offset: 0,
-            length: 4,
-        })],
-        constraints: Vec::new(),
-    };
-
+    let metadata = case.add_node("metadata_only", None, Vec::new(), json!({}))?;
+    let short = case.add_bytes_node("candidate", b"abc", Vec::new(), json!({}))?;
+    let rec = recipe(vec![sha256_counter_xor(OperandRef::SelectedInputRange {
+        offset: 0,
+        length: 4,
+    })]);
+    let required = Err(DerivationError::SelectedInputRequired {
+        location: OperandLocation::Step { step_index: 0 },
+    });
+    assert_eq!(run(b"head:body", &rec), required);
     assert_eq!(
-        run(b"head:body", &recipe),
-        Err(DerivationError::SelectedInputRequired {
-            location: OperandLocation::Step { step_index: 0 },
-        })
-    );
-    assert_eq!(
-        run_with_case(b"head:body", &recipe, &case, DerivationLimits::default()),
-        Err(DerivationError::SelectedInputRequired {
-            location: OperandLocation::Step { step_index: 0 },
-        })
+        run_with_case(b"head:body", &rec, &case, DerivationLimits::default()),
+        required
     );
 
-    let report = l2_workbench::derivation::run_with_selected_input(
-        input,
-        &recipe,
-        &case,
-        DerivationLimits::default(),
-    )?;
-    let provenance = report
+    let report = run_with_selected_input(input, &rec, &case, DerivationLimits::default())?;
+    let prov = report
         .steps
         .first()
-        .ok_or("selected input step is missing")?
-        .operand_provenance
-        .first()
-        .ok_or("selected input operand provenance is missing")?;
-    let input_blob = case
-        .nodes()
-        .iter()
-        .find(|node| node.id == input)
-        .and_then(|node| node.blob.as_deref())
-        .ok_or("selected input blob reference is missing")?;
-    assert_eq!(provenance.provider_node, input);
-    assert_eq!(provenance.provider_blob, input_blob);
-    assert_eq!(provenance.offset, 0);
-    assert_eq!(provenance.length, 4);
-    assert_eq!(provenance.sha256, l2_workbench::sha256(b"head"));
-    let json = serde_json::to_value(&report)?;
+        .and_then(|step| step.operand_provenance.first())
+        .ok_or("selected input provenance is missing")?;
     assert_eq!(
-        json.pointer("/steps/0/operation/seed/source"),
+        (
+            prov.provider_node,
+            prov.provider_blob.as_str(),
+            prov.offset,
+            prov.length
+        ),
+        (input, node_blob(&case, input)?, 0, 4)
+    );
+    assert_eq!(prov.sha256, l2_workbench::sha256(b"head"));
+    let report_json = serde_json::to_value(&report)?;
+    assert_eq!(
+        report_json.pointer("/steps/0/operation/seed/source"),
         Some(&json!("selected_input_range"))
     );
     assert_eq!(
-        json.pointer("/steps/0/operand_provenance/0/provider_node"),
+        report_json.pointer("/steps/0/operand_provenance/0/provider_node"),
         Some(&json!(input))
     );
-    Ok(())
-}
 
-#[test]
-fn selected_input_out_bounds_ranges() -> Result<(), Box<dyn Error>> {
-    let mut case = Case::new();
-    let metadata = case.add_node("metadata_only", None, Vec::new(), json!({}))?;
-    let retained = case.add_bytes_node("candidate", b"abc", Vec::new(), json!({}))?;
-    let recipe = Recipe {
-        steps: vec![sha256_counter_xor(OperandRef::SelectedInputRange {
-            offset: 2,
-            length: 2,
-        })],
-        constraints: Vec::new(),
-    };
-
+    let oob_rec = recipe(vec![sha256_counter_xor(OperandRef::SelectedInputRange {
+        offset: 2,
+        length: 2,
+    })]);
     assert!(matches!(
-        l2_workbench::derivation::run_with_selected_input(
-            metadata,
-            &recipe,
-            &case,
-            DerivationLimits::default()
-        ),
+        run_with_selected_input(metadata, &oob_rec, &case, DerivationLimits::default()),
         Err(DerivationError::SelectedInputBlobMissing { node_id }) if node_id == metadata
     ));
     assert_eq!(
-        l2_workbench::derivation::run_with_selected_input(
-            retained,
-            &recipe,
-            &case,
-            DerivationLimits::default()
-        ),
+        run_with_selected_input(short, &oob_rec, &case, DerivationLimits::default()),
         Err(DerivationError::OperandRangeOutOfBounds {
             location: OperandLocation::Step { step_index: 0 },
             offset: 2,
@@ -167,47 +138,33 @@ fn selected_input_out_bounds_ranges() -> Result<(), Box<dyn Error>> {
 }
 
 #[test]
-fn case_operation_original_reference_provenance() -> Result<(), Box<dyn Error>> {
+fn case_operation_original_reference_provenance() -> TestResult {
     let mut case = Case::new();
     let provider = case.add_bytes_node("seed_source", b"xxseedyy", Vec::new(), json!({}))?;
-    let provider_blob = case
-        .nodes()
-        .iter()
-        .find(|node| node.id == provider)
-        .and_then(|node| node.blob.as_deref())
-        .ok_or("seed provider has no retained blob")?;
-    let recipe = Recipe {
-        steps: vec![sha256_counter_xor(node_range(provider, 2, 4))],
-        constraints: Vec::new(),
-    };
-
-    let report = run_with_case(
+    let rec = recipe(vec![sha256_counter_xor(node_range(provider, 2, 4))]);
+    let report = run_with_case(b"candidate bytes", &rec, &case, DerivationLimits::default())?;
+    let literal = run(
         b"candidate bytes",
-        &recipe,
-        &case,
-        DerivationLimits::default(),
+        &recipe(vec![sha256_counter_xor(b"seed".to_vec().into())]),
     )?;
-    let literal_report = run(
-        b"candidate bytes",
-        &Recipe {
-            steps: vec![sha256_counter_xor(b"seed".to_vec().into())],
-            constraints: Vec::new(),
-        },
-    )?;
+    assert_eq!(report.output, literal.output);
 
-    assert_eq!(report.output, literal_report.output);
-    let original_operation = recipe.steps.first().ok_or("recipe operation is missing")?;
     let step = report.steps.first().ok_or("operation report is missing")?;
-    assert_eq!(&step.operation, original_operation);
-    let provenance = step
+    assert_eq!(Some(&step.operation), rec.steps.first());
+    let prov = step
         .operand_provenance
         .first()
         .ok_or("operation provenance is missing")?;
-    assert_eq!(provenance.provider_node, provider);
-    assert_eq!(provenance.provider_blob, provider_blob);
-    assert_eq!(provenance.offset, 2);
-    assert_eq!(provenance.length, 4);
-    assert_eq!(provenance.sha256, l2_workbench::sha256(b"seed"));
+    assert_eq!(
+        (
+            prov.provider_node,
+            prov.provider_blob.as_str(),
+            prov.offset,
+            prov.length
+        ),
+        (provider, node_blob(&case, provider)?, 2, 4)
+    );
+    assert_eq!(prov.sha256, l2_workbench::sha256(b"seed"));
 
     let report_json = serde_json::to_value(&report)?;
     assert_eq!(
@@ -222,100 +179,75 @@ fn case_operation_original_reference_provenance() -> Result<(), Box<dyn Error>> 
 }
 
 #[test]
-fn case_aes_gcm_operation_operands() -> Result<(), Box<dyn Error>> {
-    let mut case = Case::new();
-    let key = case.add_bytes_node("key", &[0; 16], Vec::new(), json!({}))?;
-    let nonce = case.add_bytes_node("nonce", &[0; 12], Vec::new(), json!({}))?;
-    let aad = case.add_bytes_node("aad", b"unused AAD", Vec::new(), json!({}))?;
-    let recipe = Recipe {
-        steps: vec![Operation::AesGcmDecrypt {
-            key: node_range(key, 0, 16),
-            nonce: node_range(nonce, 0, 12),
-            associated_data: node_range(aad, 0, 0),
-            tag_layout: AesGcmTagLayout::Appended,
-        }],
-        constraints: Vec::new(),
-    };
-    let ciphertext_and_tag = zero_aes_gcm_ciphertext_and_tag();
-
-    let report = run_with_case(
-        &ciphertext_and_tag,
-        &recipe,
+fn case_aes_gcm_operation_and_constraint_operands() -> TestResult {
+    let (case, key, nonce, aad) = aes_gcm_case()?;
+    let op_rec = recipe(vec![Operation::AesGcmDecrypt {
+        key: node_range(key, 0, 16),
+        nonce: node_range(nonce, 0, 12),
+        associated_data: node_range(aad, 0, 0),
+        tag_layout: AesGcmTagLayout::Appended,
+    }]);
+    let op_report = run_with_case(
+        &ZERO_AES_GCM_CT_TAG,
+        &op_rec,
         &case,
         DerivationLimits::default(),
     )?;
-
-    assert_eq!(report.output, [0; 16]);
-    let original_operation = recipe.steps.first().ok_or("recipe operation is missing")?;
-    let step = report.steps.first().ok_or("operation report is missing")?;
-    assert_eq!(&step.operation, original_operation);
+    assert_eq!(op_report.output, [0; 16]);
+    let step = op_report.steps.first().ok_or("operation report missing")?;
+    assert_eq!(Some(&step.operation), op_rec.steps.first());
     assert_eq!(step.operand_provenance.len(), 3);
-    Ok(())
-}
 
-#[test]
-fn case_aes_constraint_operands_provenance() -> Result<(), Box<dyn Error>> {
-    let mut case = Case::new();
-    let key = case.add_bytes_node("key", &[0; 16], Vec::new(), json!({}))?;
-    let nonce = case.add_bytes_node("nonce", &[0; 12], Vec::new(), json!({}))?;
-    let aad = case.add_bytes_node("aad", b"unused AAD", Vec::new(), json!({}))?;
-    let recipe = Recipe {
-        steps: Vec::new(),
-        constraints: vec![Constraint::AesGcm {
+    let c_rec = constrained(
+        Vec::new(),
+        vec![Constraint::AesGcm {
             key: node_range(key, 0, 16),
             nonce: node_range(nonce, 0, 12),
             associated_data: node_range(aad, 0, 0),
         }],
-    };
-    let ciphertext_and_tag = zero_aes_gcm_ciphertext_and_tag();
-
-    let report = run_with_case(
-        &ciphertext_and_tag,
-        &recipe,
+    );
+    let c_report = run_with_case(
+        &ZERO_AES_GCM_CT_TAG,
+        &c_rec,
         &case,
         DerivationLimits::default(),
     )?;
-
-    let original_constraint = recipe
+    let constraint = c_report
         .constraints
         .first()
-        .ok_or("recipe constraint is missing")?;
-    let constraint = report
-        .constraints
-        .first()
-        .ok_or("constraint report is missing")?;
+        .ok_or("constraint report missing")?;
     assert_eq!(constraint.status, ConstraintStatus::Satisfied);
-    assert_eq!(&constraint.constraint, original_constraint);
+    assert_eq!(Some(&constraint.constraint), c_rec.constraints.first());
     assert_eq!(constraint.operand_provenance.len(), 3);
-    let report_json = serde_json::to_value(&report)?;
+    let c_json = serde_json::to_value(&c_report)?;
     assert_eq!(
-        report_json.pointer("/constraints/0/constraint/key/source"),
+        c_json.pointer("/constraints/0/constraint/key/source"),
         Some(&json!("node_range"))
     );
     assert_eq!(
-        report_json.pointer("/constraints/0/constraint/key/node_id"),
+        c_json.pointer("/constraints/0/constraint/key/node_id"),
         Some(&json!(key))
     );
     assert_eq!(
-        report_json.pointer("/constraints/0/operand_provenance/0/provider_node"),
+        c_json.pointer("/constraints/0/operand_provenance/0/provider_node"),
         Some(&json!(key))
     );
     Ok(())
 }
 
 #[test]
-fn case_missing_out_bounds_ranges() -> Result<(), Box<dyn Error>> {
+fn case_missing_out_bounds_and_declared_budget_ranges() -> TestResult {
     let mut case = Case::new();
     let provider = case.add_bytes_node("provider", b"bytes", Vec::new(), json!({}))?;
-    let missing = u64::MAX;
+    let loc = OperandLocation::Step { step_index: 0 };
     for (node_id, offset, length, expected) in [
         (
-            missing,
+            u64::MAX,
             0,
             1,
             DerivationError::OperandNodeMissing {
-                location: OperandLocation::Step { step_index: 0 },
-                node_id: missing,
+                location: loc,
+                node_id: u64::MAX,
             },
         ),
         (
@@ -323,7 +255,7 @@ fn case_missing_out_bounds_ranges() -> Result<(), Box<dyn Error>> {
             u64::MAX,
             1,
             DerivationError::OperandRangeOverflow {
-                location: OperandLocation::Step { step_index: 0 },
+                location: loc,
                 offset: u64::MAX,
                 length: 1,
             },
@@ -333,37 +265,30 @@ fn case_missing_out_bounds_ranges() -> Result<(), Box<dyn Error>> {
             4,
             2,
             DerivationError::OperandRangeOutOfBounds {
-                location: OperandLocation::Step { step_index: 0 },
+                location: loc,
                 offset: 4,
                 length: 2,
                 blob_length: 5,
             },
         ),
     ] {
-        let recipe = Recipe {
-            steps: vec![sha256_counter_xor(node_range(node_id, offset, length))],
-            constraints: Vec::new(),
-        };
+        let rec = recipe(vec![sha256_counter_xor(node_range(
+            node_id, offset, length,
+        ))]);
         assert_eq!(
-            run_with_case(b"input", &recipe, &case, DerivationLimits::default()),
+            run_with_case(b"input", &rec, &case, DerivationLimits::default()),
             Err(expected)
         );
     }
-    Ok(())
-}
 
-#[test]
-fn case_declared_budget_resolving_ranges() {
-    let recipe = Recipe {
-        steps: vec![sha256_counter_xor(node_range(u64::MAX, 0, 2))],
-        constraints: Vec::new(),
-    };
+    let rec = recipe(vec![sha256_counter_xor(node_range(u64::MAX, 0, 2))]);
     let limits = DerivationLimits {
         max_recipe_parameter_bytes: 1,
         ..DerivationLimits::default()
     };
     assert_eq!(
-        run_with_case(b"input", &recipe, &Case::new(), limits),
+        run_with_case(b"input", &rec, &Case::new(), limits),
         Err(DerivationError::RecipeParametersTooLarge { limit: 1 })
     );
+    Ok(())
 }

@@ -1,303 +1,165 @@
-use wifi_discovery::{ObservationStatus, SecurityMode, Survey, SurveyLimits, WirelessInput};
-
-use super::common::{AP, assert_status, context};
-use super::frames::{
-    beacon_frame, beacon_with_ssid, rsn_group_tkip, rsn_psk, rsn_sae_only, rsn_transition, wpa,
+use wifi_discovery::{
+    AccessPoint, ObservationStatus, SecurityMode, Survey, SurveyLimits, WirelessInput,
 };
 
-fn rsn_profile(
-    capabilities: u16,
-    group_cipher: u8,
-    pairwise_ciphers: &[u8],
-    akms: &[u8],
-    pmkid: Option<u8>,
-) -> Vec<u8> {
-    let body_length = 2
-        + 4
-        + 2
-        + pairwise_ciphers.len() * 4
-        + 2
-        + akms.len() * 4
-        + 2
-        + pmkid.map_or(0, |_| 2 + 16);
-    let mut body = Vec::with_capacity(body_length);
-    body.extend_from_slice(&1_u16.to_le_bytes());
-    body.extend_from_slice(&[0x00, 0x0f, 0xac, group_cipher]);
-    body.extend_from_slice(
-        &u16::try_from(pairwise_ciphers.len())
-            .unwrap_or_default()
-            .to_le_bytes(),
-    );
-    for cipher in pairwise_ciphers {
-        body.extend_from_slice(&[0x00, 0x0f, 0xac, *cipher]);
-    }
-    body.extend_from_slice(&u16::try_from(akms.len()).unwrap_or_default().to_le_bytes());
-    for akm in akms {
-        body.extend_from_slice(&[0x00, 0x0f, 0xac, *akm]);
-    }
-    body.extend_from_slice(&capabilities.to_le_bytes());
-    if let Some(value) = pmkid {
-        body.extend_from_slice(&1_u16.to_le_bytes());
-        body.extend_from_slice(&[value; 16]);
-    }
-    let mut element = vec![48, u8::try_from(body.len()).unwrap_or_default()];
-    element.extend_from_slice(&body);
-    element
-}
+use super::common::{AP, TestResult, context, first_ap, obs_ie, survey_one};
+use super::frames::{
+    beacon_frame, beacon_with_ssid, rsn_profile, rsn_psk, rsn_sae_only, rsn_transition, wpa,
+};
 
-fn with_group_management(mut element: Vec<u8>, selector: u8) -> Vec<u8> {
+fn with_group_mgmt(mut element: Vec<u8>, selector: u8) -> Vec<u8> {
     if let Some(length) = element.get_mut(1) {
         *length = length.saturating_add(6);
     }
-    element.extend_from_slice(&0_u16.to_le_bytes());
-    element.extend_from_slice(&[0x00, 0x0f, 0xac, selector]);
+    element.extend_from_slice(&[0, 0, 0x00, 0x0f, 0xac, selector]);
     element
 }
 
-fn assert_group_management(
-    selector: u8,
-    expected_mode: SecurityMode,
-    complete: bool,
-) -> Result<(), Box<dyn std::error::Error>> {
-    let elements = with_group_management(rsn_profile(0x00c0, 4, &[4], &[8], None), selector);
-    let frame = beacon_frame(AP, b"Group management", 0x0010, Some(6), &elements);
-    let mut survey = Survey::new(SurveyLimits::default())?;
-    survey.observe(WirelessInput::Ieee80211(&frame), context(1));
-    let access_point = survey
-        .access_points()
-        .next()
-        .ok_or("missing access point")?;
-    assert_eq!(access_point.security(), expected_mode);
-    assert_eq!(access_point.security_complete(), complete);
-    Ok(())
+fn sec_beacon(elements: &[u8]) -> Vec<u8> {
+    beacon_frame(AP, b"Corp", 0x0010, Some(6), elements)
+}
+
+fn observe_sec(elements: &[u8]) -> TestResult<Survey> {
+    survey_one(&sec_beacon(elements), 1, ObservationStatus::Observed)
 }
 
 #[test]
-fn ft_psk_security_modes() -> Result<(), Box<dyn std::error::Error>> {
+fn suite_classification_and_completeness_matrix() -> TestResult {
     for (akms, expected) in [
-        (vec![4], SecurityMode::Wpa2Personal),
-        (vec![4, 8], SecurityMode::Wpa2Wpa3PersonalTransition),
+        (&[4][..], SecurityMode::Wpa2Personal),
+        (&[4, 8][..], SecurityMode::Wpa2Wpa3PersonalTransition),
     ] {
-        let element = rsn_profile(0x00c0, 4, &[4], &akms, None);
-        let frame = beacon_frame(AP, b"Corp", 0x0010, Some(6), &element);
-        let mut survey = Survey::new(SurveyLimits::default())?;
-        survey.observe(WirelessInput::Ieee80211(&frame), context(1));
-
-        let access_point = survey
-            .access_points()
-            .next()
-            .ok_or("missing access point")?;
-        assert_eq!(access_point.security(), expected);
-        assert!(access_point.security_complete());
+        let s = observe_sec(&rsn_profile(0x00c0, 4, &[4], akms, None))?;
+        let ap = first_ap(&s)?;
+        assert_eq!((ap.security(), ap.security_complete()), (expected, true));
     }
-    Ok(())
-}
 
-#[test]
-fn unclassified_suites_incomplete() -> Result<(), Box<dyn std::error::Error>> {
-    let cases = [
-        (4, vec![4], vec![1, 2]),
-        (4, vec![4], vec![8, 99]),
-        (1, vec![1], vec![8]),
-        (4, vec![99], vec![8]),
-        (0, vec![4], vec![8]),
-        (4, vec![0], vec![8]),
-        (2, vec![2], vec![8]),
-        (2, vec![4], vec![8]),
-        (4, vec![4], vec![2, 18]),
-        (4, vec![4], vec![1, 12]),
-        (4, vec![6], vec![8]),
+    let unclassified: &[(u8, &[u8], &[u8])] = &[
+        (4, &[4], &[1, 2]),
+        (4, &[4], &[8, 99]),
+        (1, &[1], &[8]),
+        (4, &[99], &[8]),
+        (0, &[4], &[8]),
+        (4, &[0], &[8]),
+        (2, &[2], &[8]),
+        (2, &[4], &[8]),
+        (4, &[4], &[2, 18]),
+        (4, &[4], &[1, 12]),
+        (4, &[6], &[8]),
     ];
-    for (group, pairwise, akms) in cases {
-        let element = rsn_profile(0x00c0, group, &pairwise, &akms, None);
-        let frame = beacon_frame(AP, b"Corp", 0x0010, Some(6), &element);
-        let mut survey = Survey::new(SurveyLimits::default())?;
-        survey.observe(WirelessInput::Ieee80211(&frame), context(1));
-
-        let access_point = survey
-            .access_points()
-            .next()
-            .ok_or("missing access point")?;
-        assert_eq!(access_point.security(), SecurityMode::UnknownProtected);
-        assert!(!access_point.security_complete());
-    }
-    Ok(())
-}
-
-#[test]
-fn transition_evidence_survives_unknowns() -> Result<(), Box<dyn std::error::Error>> {
-    for (pairwise, akms) in [(vec![4, 2, 99], vec![2, 8]), (vec![4], vec![2, 8, 1, 99])] {
-        let element = rsn_profile(0x00c0, 4, &pairwise, &akms, None);
-        let frame = beacon_frame(AP, b"Corp", 0x0010, Some(6), &element);
-        let mut survey = Survey::new(SurveyLimits::default())?;
-        survey.observe(WirelessInput::Ieee80211(&frame), context(1));
-
-        let access_point = survey
-            .access_points()
-            .next()
-            .ok_or("missing access point")?;
+    for &(group, pairwise, akms) in unclassified {
+        let s = observe_sec(&rsn_profile(0x00c0, group, pairwise, akms, None))?;
+        let ap = first_ap(&s)?;
         assert_eq!(
-            access_point.security(),
-            SecurityMode::Wpa2Wpa3PersonalTransition
+            (ap.security(), ap.security_complete()),
+            (SecurityMode::UnknownProtected, false)
         );
-        assert!(!access_point.security_complete());
     }
-    Ok(())
-}
 
-#[test]
-fn invalid_rsn_legacy_wpa_incomplete() -> Result<(), Box<dyn std::error::Error>> {
-    let mut elements = wpa();
-    elements.extend_from_slice(&rsn_profile(0x00c0, 1, &[1], &[8], None));
-    let frame = beacon_frame(AP, b"Corp", 0x0010, Some(6), &elements);
-    let mut survey = Survey::new(SurveyLimits::default())?;
-    survey.observe(WirelessInput::Ieee80211(&frame), context(1));
-
-    let access_point = survey
-        .access_points()
-        .next()
-        .ok_or("missing access point")?;
-    assert_eq!(access_point.security(), SecurityMode::WpaMixedLegacy);
-    assert!(!access_point.security_complete());
-    Ok(())
-}
-
-#[test]
-fn beacon_updates_inventory() -> Result<(), Box<dyn std::error::Error>> {
-    let mut first_elements = vec![221, 4, 0x00, 0x50, 0xf2, 4];
-    first_elements.extend_from_slice(&rsn_transition());
-    let first = beacon_frame(AP, b"Corp", 0x0010, Some(6), &first_elements);
-    let second_elements = rsn_psk(0, false);
-    let second = beacon_frame(AP, b"New", 0x0010, Some(11), &second_elements);
-    let mut survey = Survey::new(SurveyLimits::default())?;
-
-    assert_status(
-        &mut survey,
-        WirelessInput::Ieee80211(&first),
-        4,
-        ObservationStatus::Observed,
-    );
-    assert_status(
-        &mut survey,
-        WirelessInput::Ieee80211(&second),
-        5,
-        ObservationStatus::NonCanonical,
-    );
-
-    let access_point = survey
-        .access_points()
-        .next()
-        .ok_or("missing access point")?;
-    assert_eq!(access_point.ssid(), Some(b"Corp".as_slice()));
-    assert_eq!(access_point.ssid_conflict(), Some(b"New".as_slice()));
-    assert!(access_point.ssid_inconsistent());
-    assert_eq!(access_point.channel(), Some(11));
-    assert!(access_point.channel_changed());
-    assert_eq!(
-        access_point.security(),
-        SecurityMode::Wpa2Wpa3PersonalTransition
-    );
-    assert!(access_point.wps());
-    assert!(!access_point.pmf_capable());
-    assert!(!access_point.security_complete());
-    assert!(access_point.security_inconsistent());
-    assert_eq!(access_point.first_sequence(), 4);
-    assert_eq!(access_point.last_sequence(), 5);
-    assert_eq!(access_point.frames(), 2);
-    Ok(())
-}
-
-#[test]
-fn security_modes_are_classified() -> Result<(), Box<dyn std::error::Error>> {
-    let mut survey = Survey::new(SurveyLimits::default())?;
-    let wps_elements = vec![221, 4, 0x00, 0x50, 0xf2, 4];
-    let open = beacon_frame([2, 0, 0, 0, 0, 3], b"Open", 0, Some(1), &wps_elements);
-    let wep = beacon_frame([2, 0, 0, 0, 0, 4], b"Wep", 0x0010, Some(1), &[]);
-    let legacy_elements = wpa();
-    let legacy = beacon_frame(
-        [2, 0, 0, 0, 0, 5],
-        b"Legacy",
-        0x0010,
-        Some(1),
-        &legacy_elements,
-    );
-    let mut mixed_elements = wpa();
-    mixed_elements.extend_from_slice(&rsn_transition());
-    let mixed = beacon_frame(
-        [2, 0, 0, 0, 0, 6],
-        b"Mixed",
-        0x0010,
-        Some(1),
-        &mixed_elements,
-    );
-    let psk_elements = rsn_psk(0, false);
-    let psk = beacon_frame([2, 0, 0, 0, 0, 7], b"Psk", 0x0010, Some(1), &psk_elements);
-    let capable_elements = rsn_psk(0x0080, false);
-    let capable = beacon_frame(
-        [2, 0, 0, 0, 0, 8],
-        b"Capable",
-        0x0010,
-        Some(1),
-        &capable_elements,
-    );
-    let sae_elements = rsn_sae_only(0x00c0);
-    let sae = beacon_frame([2, 0, 0, 0, 0, 9], b"Sae", 0x0010, Some(1), &sae_elements);
-    for (sequence, frame) in [
-        (1, open),
-        (2, wep),
-        (3, legacy),
-        (4, mixed),
-        (5, psk),
-        (6, capable),
-        (7, sae),
+    for (pairwise, akms) in [
+        (&[4, 2, 99][..], &[2, 8][..]),
+        (&[4][..], &[2, 8, 1, 99][..]),
     ] {
-        assert_status(
+        let s = observe_sec(&rsn_profile(0x00c0, 4, pairwise, akms, None))?;
+        let ap = first_ap(&s)?;
+        assert_eq!(
+            (ap.security(), ap.security_complete()),
+            (SecurityMode::Wpa2Wpa3PersonalTransition, false)
+        );
+    }
+
+    let invalid_mixed = [wpa(), rsn_profile(0x00c0, 1, &[1], &[8], None)].concat();
+    let s = observe_sec(&invalid_mixed)?;
+    assert_eq!(
+        (first_ap(&s)?.security(), first_ap(&s)?.security_complete()),
+        (SecurityMode::WpaMixedLegacy, false)
+    );
+
+    let tkip_s = observe_sec(&rsn_profile(0, 2, &[4], &[2], None))?;
+    assert!(first_ap(&tkip_s)?.tkip());
+    Ok(())
+}
+
+#[test]
+fn modes_and_weakest_pmf_matrix() -> TestResult {
+    let wps = vec![221, 4, 0x00, 0x50, 0xf2, 4];
+    let cases = [
+        (
+            3_u8,
+            b"Open".as_slice(),
+            0_u16,
+            wps,
+            SecurityMode::Open,
+            [true, false, false, false],
+        ),
+        (4, b"Wep", 0x0010, vec![], SecurityMode::Wep, [false; 4]),
+        (
+            5,
+            b"Legacy",
+            0x0010,
+            wpa(),
+            SecurityMode::WpaLegacy,
+            [false; 4],
+        ),
+        (
+            6,
+            b"Mixed",
+            0x0010,
+            [wpa(), rsn_transition()].concat(),
+            SecurityMode::WpaMixedLegacy,
+            [false; 4],
+        ),
+        (
+            7,
+            b"Psk",
+            0x0010,
+            rsn_psk(0, false),
+            SecurityMode::Wpa2Personal,
+            [false; 4],
+        ),
+        (
+            8,
+            b"Capable",
+            0x0010,
+            rsn_psk(0x0080, false),
+            SecurityMode::Wpa2Personal,
+            [false, true, false, false],
+        ),
+        (
+            9,
+            b"Sae",
+            0x0010,
+            rsn_sae_only(0x00c0),
+            SecurityMode::Wpa3Personal,
+            [false, true, true, false],
+        ),
+    ];
+    let mut survey = Survey::new(SurveyLimits::default())?;
+    for (idx, (id, ssid, cap, ie, ..)) in cases.iter().enumerate() {
+        let f = beacon_frame([2, 0, 0, 0, 0, *id], ssid, *cap, Some(1), ie);
+        obs_ie(
             &mut survey,
-            WirelessInput::Ieee80211(&frame),
-            40 + sequence,
+            &f,
+            41 + u64::try_from(idx)?,
             ObservationStatus::Observed,
         );
     }
-
     let points: Vec<_> = survey.access_points().collect();
-    let [open, wep, legacy, mixed, psk, capable, sae] = points
-        .as_slice()
-        .try_into()
-        .map_err(|_| "unexpected access-point count")?;
-    assert_eq!(open.security(), SecurityMode::Open);
-    assert!(open.wps());
-    assert!(!open.pmf_capable());
-    assert!(!open.pmf_required());
-    assert_eq!(wep.security(), SecurityMode::Wep);
-    assert_eq!(legacy.security(), SecurityMode::WpaLegacy);
-    assert_eq!(mixed.security(), SecurityMode::WpaMixedLegacy);
-    assert_eq!(psk.security(), SecurityMode::Wpa2Personal);
-    assert!(!psk.wps());
-    assert!(capable.pmf_capable());
-    assert!(!capable.pmf_required());
-    assert_eq!(sae.security(), SecurityMode::Wpa3Personal);
-    assert!(!legacy.tkip());
-    assert!(!mixed.tkip());
+    assert_eq!(points.len(), cases.len());
+    for (ap, (_, _, _, _, mode, flags)) in points.into_iter().zip(&cases) {
+        assert_eq!(ap.security(), *mode);
+        assert_eq!(
+            [ap.wps(), ap.pmf_capable(), ap.pmf_required(), ap.tkip()],
+            *flags
+        );
+    }
+
     Ok(())
 }
 
 #[test]
-fn tkip_is_retained() -> Result<(), Box<dyn std::error::Error>> {
-    let elements = rsn_group_tkip();
-    let frame = beacon_frame(AP, b"Corp", 0x0010, Some(6), &elements);
-    let mut survey = Survey::new(SurveyLimits::default())?;
-    survey.observe(WirelessInput::Ieee80211(&frame), context(50));
-    let access_point = survey
-        .access_points()
-        .next()
-        .ok_or("missing access point")?;
-    assert!(access_point.tkip());
-    Ok(())
-}
-
-#[test]
-fn pmf_uses_weakest_profile() -> Result<(), Box<dyn std::error::Error>> {
-    let cases = [
+fn weakest_pmf_and_group_management() -> TestResult {
+    for (ie, cap, req) in [
         ([wpa(), rsn_psk(0x00c0, false)].concat(), false, false),
         (
             [rsn_psk(0, false), rsn_sae_only(0x00c0)].concat(),
@@ -314,428 +176,273 @@ fn pmf_uses_weakest_profile() -> Result<(), Box<dyn std::error::Error>> {
             true,
             true,
         ),
-    ];
-    for (elements, capable, required) in cases {
-        let frame = beacon_frame(AP, b"Corp", 0x0010, Some(6), &elements);
-        let mut survey = Survey::new(SurveyLimits::default())?;
-        survey.observe(WirelessInput::Ieee80211(&frame), context(1));
-
-        let access_point = survey
-            .access_points()
-            .next()
-            .ok_or("missing access point")?;
-        assert!(access_point.security_complete());
-        assert_eq!(access_point.pmf_capable(), capable);
-        assert_eq!(access_point.pmf_required(), required);
-    }
-    Ok(())
-}
-
-#[test]
-fn group_management_selector_canonicality() -> Result<(), Box<dyn std::error::Error>> {
-    let absent = beacon_frame(
-        AP,
-        b"Corp",
-        0x0010,
-        Some(6),
-        &rsn_profile(0x00c0, 4, &[4], &[8], None),
-    );
-    let default = beacon_frame(
-        AP,
-        b"Corp",
-        0x0010,
-        Some(6),
-        &with_group_management(rsn_profile(0x00c0, 4, &[4], &[8], None), 6),
-    );
-    let unknown = beacon_frame(
-        AP,
-        b"Corp",
-        0x0010,
-        Some(6),
-        &with_group_management(rsn_profile(0x00c0, 4, &[4], &[8], None), 99),
-    );
-    let mut survey = Survey::new(SurveyLimits::default())?;
-
-    for (sequence, frame) in [(1, absent), (2, default)] {
-        assert_status(
-            &mut survey,
-            WirelessInput::Ieee80211(&frame),
-            sequence,
-            ObservationStatus::Observed,
+    ] {
+        let s = observe_sec(&ie)?;
+        let ap = first_ap(&s)?;
+        assert_eq!(
+            (ap.security_complete(), ap.pmf_capable(), ap.pmf_required()),
+            (true, cap, req)
         );
-        let access_point = survey
-            .access_points()
-            .next()
-            .ok_or("missing access point")?;
-        assert!(access_point.security_complete());
-        assert!(!access_point.security_inconsistent());
     }
 
-    assert_status(
-        &mut survey,
-        WirelessInput::Ieee80211(&unknown),
+    let sae = rsn_sae_only(0x00c0);
+    let mut gm = Survey::new(SurveyLimits::default())?;
+    obs_ie(&mut gm, &sec_beacon(&sae), 1, ObservationStatus::Observed);
+    obs_ie(
+        &mut gm,
+        &sec_beacon(&with_group_mgmt(sae.clone(), 6)),
+        2,
+        ObservationStatus::Observed,
+    );
+    assert_eq!(
+        (
+            first_ap(&gm)?.security_complete(),
+            first_ap(&gm)?.security_inconsistent()
+        ),
+        (true, false)
+    );
+    obs_ie(
+        &mut gm,
+        &sec_beacon(&with_group_mgmt(sae.clone(), 99)),
         3,
         ObservationStatus::NonCanonical,
     );
-    let access_point = survey
-        .access_points()
-        .next()
-        .ok_or("missing access point")?;
-    assert!(!access_point.security_complete());
-    assert!(access_point.security_inconsistent());
+    assert_eq!(
+        (
+            first_ap(&gm)?.security_complete(),
+            first_ap(&gm)?.security_inconsistent()
+        ),
+        (false, true)
+    );
 
-    for selector in [2, 4] {
-        assert_group_management(selector, SecurityMode::UnknownProtected, false)?;
+    for (sel, mode, complete) in [
+        (2, SecurityMode::UnknownProtected, false),
+        (4, SecurityMode::UnknownProtected, false),
+        (7, SecurityMode::Wpa3Personal, true),
+        (11, SecurityMode::Wpa3Personal, true),
+        (12, SecurityMode::Wpa3Personal, true),
+        (13, SecurityMode::Wpa3Personal, true),
+    ] {
+        let s = observe_sec(&with_group_mgmt(sae.clone(), sel))?;
+        let ap = first_ap(&s)?;
+        assert_eq!((ap.security(), ap.security_complete()), (mode, complete));
     }
+    Ok(())
+}
 
-    for selector in [7, 11, 12, 13] {
-        assert_group_management(selector, SecurityMode::Wpa3Personal, true)?;
+#[test]
+fn beacon_drift_and_error_persistence() -> TestResult {
+    let first = beacon_frame(
+        AP,
+        b"Corp",
+        0x0010,
+        Some(6),
+        &[vec![221, 4, 0x00, 0x50, 0xf2, 4], rsn_transition()].concat(),
+    );
+    let second = beacon_frame(AP, b"New", 0x0010, Some(11), &rsn_psk(0, false));
+    let mut upd = Survey::new(SurveyLimits::default())?;
+    obs_ie(&mut upd, &first, 4, ObservationStatus::Observed);
+    obs_ie(&mut upd, &second, 5, ObservationStatus::NonCanonical);
+    let ap = first_ap(&upd)?;
+    assert_eq!(
+        (ap.ssid(), ap.ssid_conflict(), ap.ssid_inconsistent()),
+        (Some(b"Corp".as_slice()), Some(b"New".as_slice()), true)
+    );
+    assert_eq!(
+        (ap.channel(), ap.channel_changed(), ap.security()),
+        (Some(11), true, SecurityMode::Wpa2Wpa3PersonalTransition)
+    );
+    assert_eq!(
+        (
+            ap.wps(),
+            ap.pmf_capable(),
+            ap.security_complete(),
+            ap.security_inconsistent()
+        ),
+        (true, false, false, true)
+    );
+    assert_eq!(
+        (ap.first_sequence(), ap.last_sequence(), ap.frames()),
+        (4, 5, 2)
+    );
+
+    let psk0 = sec_beacon(&rsn_psk(0, false));
+    let psk_cap = sec_beacon(&rsn_psk(0x0080, false));
+    let malformed = sec_beacon(&[48, 2, 1, 0]);
+    let mut drift = Survey::new(SurveyLimits::default())?;
+    obs_ie(&mut drift, &psk0, 60, ObservationStatus::Observed);
+    obs_ie(&mut drift, &psk_cap, 61, ObservationStatus::NonCanonical);
+    let ap = first_ap(&drift)?;
+    assert_eq!(
+        (
+            ap.security(),
+            ap.security_inconsistent(),
+            ap.security_complete(),
+            drift.diagnostics().len()
+        ),
+        (SecurityMode::Wpa2Personal, true, false, 1)
+    );
+
+    for seq in [
+        [
+            (&psk0, ObservationStatus::Observed),
+            (&malformed, ObservationStatus::Malformed),
+            (&psk_cap, ObservationStatus::NonCanonical),
+        ],
+        [
+            (&malformed, ObservationStatus::Malformed),
+            (&psk0, ObservationStatus::Observed),
+            (&psk_cap, ObservationStatus::NonCanonical),
+        ],
+    ] {
+        let mut s = Survey::new(SurveyLimits::default())?;
+        for (i, (frame, status)) in seq.into_iter().enumerate() {
+            obs_ie(&mut s, frame, 64 + u64::try_from(i)?, status);
+        }
+        let ap = first_ap(&s)?;
+        assert_eq!(
+            (
+                ap.security_inconsistent(),
+                ap.security_complete(),
+                s.diagnostics().len()
+            ),
+            (true, false, 2)
+        );
     }
     Ok(())
 }
 
 #[test]
-fn complete_same_security_changes_drift() -> Result<(), Box<dyn std::error::Error>> {
-    let first = beacon_frame(
-        AP,
-        b"Corp",
-        0x0010,
-        Some(6),
-        &rsn_profile(0, 4, &[4], &[2], None),
-    );
-    let second = beacon_frame(
-        AP,
-        b"Corp",
-        0x0010,
-        Some(6),
-        &rsn_profile(0x0080, 4, &[4], &[2], None),
-    );
-    let mut survey = Survey::new(SurveyLimits::default())?;
-
-    assert_status(
-        &mut survey,
-        WirelessInput::Ieee80211(&first),
-        60,
-        ObservationStatus::Observed,
-    );
-    assert_status(
-        &mut survey,
-        WirelessInput::Ieee80211(&second),
-        61,
-        ObservationStatus::NonCanonical,
-    );
-
-    let access_point = survey
-        .access_points()
-        .next()
-        .ok_or("missing access point")?;
-    assert_eq!(access_point.security(), SecurityMode::Wpa2Personal);
-    assert!(access_point.security_inconsistent());
-    assert!(!access_point.security_complete());
-    assert_eq!(survey.diagnostics().len(), 1);
-    Ok(())
-}
-
-#[test]
-fn later_security_errors_mark_incomplete() -> Result<(), Box<dyn std::error::Error>> {
-    let first = beacon_frame(
-        AP,
-        b"Corp",
-        0x0010,
-        Some(6),
-        &rsn_profile(0, 4, &[4], &[2], None),
-    );
-    let malformed = beacon_frame(AP, b"Corp", 0x0010, Some(6), &[48, 2, 1, 0]);
-    let changed = beacon_frame(
-        AP,
-        b"Corp",
-        0x0010,
-        Some(6),
-        &rsn_profile(0x0080, 4, &[4], &[2], None),
-    );
-    let mut survey = Survey::new(SurveyLimits::default())?;
-
-    assert_status(
-        &mut survey,
-        WirelessInput::Ieee80211(&first),
-        64,
-        ObservationStatus::Observed,
-    );
-    assert_status(
-        &mut survey,
-        WirelessInput::Ieee80211(&malformed),
-        65,
-        ObservationStatus::Malformed,
-    );
-    assert_status(
-        &mut survey,
-        WirelessInput::Ieee80211(&changed),
-        66,
-        ObservationStatus::NonCanonical,
-    );
-
-    let access_point = survey
-        .access_points()
-        .next()
-        .ok_or("missing access point")?;
-    assert!(access_point.security_inconsistent());
-    assert!(!access_point.security_complete());
-    assert_eq!(survey.diagnostics().len(), 2);
-    Ok(())
-}
-
-#[test]
-fn earlier_security_errors_remain_incomplete() -> Result<(), Box<dyn std::error::Error>> {
-    let malformed = beacon_frame(AP, b"Corp", 0x0010, Some(6), &[48, 2, 1, 0]);
-    let first = beacon_frame(
-        AP,
-        b"Corp",
-        0x0010,
-        Some(6),
-        &rsn_profile(0, 4, &[4], &[2], None),
-    );
-    let changed = beacon_frame(
-        AP,
-        b"Corp",
-        0x0010,
-        Some(6),
-        &rsn_profile(0x0080, 4, &[4], &[2], None),
-    );
-    let mut survey = Survey::new(SurveyLimits::default())?;
-
-    assert_status(
-        &mut survey,
-        WirelessInput::Ieee80211(&malformed),
-        67,
-        ObservationStatus::Malformed,
-    );
-    assert_status(
-        &mut survey,
-        WirelessInput::Ieee80211(&first),
-        68,
-        ObservationStatus::Observed,
-    );
-    assert_status(
-        &mut survey,
-        WirelessInput::Ieee80211(&changed),
-        69,
-        ObservationStatus::NonCanonical,
-    );
-
-    let access_point = survey
-        .access_points()
-        .next()
-        .ok_or("missing access point")?;
-    assert!(access_point.security_inconsistent());
-    assert!(!access_point.security_complete());
-    assert_eq!(survey.diagnostics().len(), 2);
-    Ok(())
-}
-
-#[test]
-fn reordered_suites_not_security_fingerprint() -> Result<(), Box<dyn std::error::Error>> {
-    let first = beacon_frame(
-        AP,
-        b"Corp",
-        0x00c0,
-        Some(6),
-        &rsn_profile(0x00c0, 4, &[4, 8], &[2, 8], Some(0x11)),
-    );
-    let second = beacon_frame(
-        AP,
-        b"Corp",
-        0x00c0,
-        Some(6),
-        &rsn_profile(0x00c0, 4, &[8, 4], &[8, 2], Some(0xee)),
-    );
-    let mut survey = Survey::new(SurveyLimits::default())?;
-
-    assert_status(
-        &mut survey,
-        WirelessInput::Ieee80211(&first),
+fn suite_reordering_dedup_and_profile_limits() -> TestResult {
+    let mut reord = Survey::new(SurveyLimits::default())?;
+    obs_ie(
+        &mut reord,
+        &beacon_frame(
+            AP,
+            b"Corp",
+            0x00c0,
+            Some(6),
+            &rsn_profile(0x00c0, 4, &[4, 8], &[2, 8], Some(0x11)),
+        ),
         62,
         ObservationStatus::Observed,
     );
-    assert_status(
-        &mut survey,
-        WirelessInput::Ieee80211(&second),
+    obs_ie(
+        &mut reord,
+        &beacon_frame(
+            AP,
+            b"Corp",
+            0x00c0,
+            Some(6),
+            &rsn_profile(0x00c0, 4, &[8, 4], &[8, 2], Some(0xee)),
+        ),
         63,
         ObservationStatus::Observed,
     );
-
-    let access_point = survey
-        .access_points()
-        .next()
-        .ok_or("missing access point")?;
+    let ap = first_ap(&reord)?;
     assert_eq!(
-        access_point.security(),
-        SecurityMode::Wpa2Wpa3PersonalTransition
+        (
+            ap.security(),
+            ap.security_inconsistent(),
+            ap.security_complete(),
+            reord.diagnostics().len()
+        ),
+        (SecurityMode::Wpa2Wpa3PersonalTransition, false, true, 0)
     );
-    assert!(!access_point.security_inconsistent());
-    assert!(access_point.security_complete());
-    assert_eq!(survey.diagnostics().len(), 0);
-    Ok(())
-}
 
-#[test]
-fn security_element_mode_deduplication() -> Result<(), Box<dyn std::error::Error>> {
     let psk = rsn_psk(0, false);
     let sae = rsn_sae_only(0x00c0);
-    let mut psk_then_sae = psk.clone();
-    psk_then_sae.extend_from_slice(&sae);
-    let mut sae_then_psk = sae;
-    sae_then_psk.extend_from_slice(&psk);
-    let first = beacon_frame(
-        [2, 0, 0, 0, 0, 10],
-        b"First",
-        0x0010,
-        Some(6),
-        &psk_then_sae,
-    );
-    let second = beacon_frame(
-        [2, 0, 0, 0, 0, 11],
-        b"Second",
-        0x0010,
-        Some(6),
-        &sae_then_psk,
-    );
-    let mut survey = Survey::new(SurveyLimits::default())?;
-
-    assert_status(
-        &mut survey,
-        WirelessInput::Ieee80211(&first),
+    let mut dedup = Survey::new(SurveyLimits::default())?;
+    obs_ie(
+        &mut dedup,
+        &beacon_frame(
+            [2, 0, 0, 0, 0, 10],
+            b"First",
+            0x0010,
+            Some(6),
+            &[psk.clone(), sae.clone()].concat(),
+        ),
         64,
         ObservationStatus::Observed,
     );
-    assert_status(
-        &mut survey,
-        WirelessInput::Ieee80211(&second),
+    obs_ie(
+        &mut dedup,
+        &beacon_frame(
+            [2, 0, 0, 0, 0, 11],
+            b"Second",
+            0x0010,
+            Some(6),
+            &[sae, psk.clone()].concat(),
+        ),
         65,
         ObservationStatus::Observed,
     );
-    let modes: Vec<_> = survey
-        .access_points()
-        .map(wifi_discovery::AccessPoint::security)
-        .collect();
+    let modes: Vec<_> = dedup.access_points().map(AccessPoint::security).collect();
+    assert_eq!(modes, vec![SecurityMode::Wpa2Wpa3PersonalTransition; 2]);
+
+    let many_rsn: Vec<u8> = std::iter::repeat_n(psk, 17).flatten().collect();
+    let many = survey_one(&sec_beacon(&many_rsn), 70, ObservationStatus::Malformed)?;
     assert_eq!(
-        modes,
-        vec![
-            SecurityMode::Wpa2Wpa3PersonalTransition,
-            SecurityMode::Wpa2Wpa3PersonalTransition,
-        ]
+        (
+            first_ap(&many)?.security(),
+            first_ap(&many)?.security_complete(),
+            many.diagnostics().len()
+        ),
+        (SecurityMode::Wpa2Personal, false, 1)
     );
+
     Ok(())
 }
 
 #[test]
-fn too_many_security_profiles_incomplete() -> Result<(), Box<dyn std::error::Error>> {
-    let profile = rsn_profile(0, 4, &[4], &[2], None);
-    let mut elements = Vec::new();
-    for _ in 0..=16 {
-        elements.extend_from_slice(&profile);
-    }
-    let frame = beacon_frame(AP, b"Corp", 0x0010, Some(6), &elements);
-    let mut survey = Survey::new(SurveyLimits::default())?;
-
-    assert_status(
-        &mut survey,
-        WirelessInput::Ieee80211(&frame),
-        70,
-        ObservationStatus::Malformed,
-    );
-    let access_point = survey
-        .access_points()
-        .next()
-        .ok_or("missing access point")?;
-    assert_eq!(access_point.security(), SecurityMode::Wpa2Personal);
-    assert!(!access_point.security_complete());
-    assert_eq!(survey.diagnostics().len(), 1);
-    Ok(())
-}
-
-#[test]
-fn maximum_ssid_length_is_accepted() -> Result<(), Box<dyn std::error::Error>> {
-    let frame = beacon_with_ssid(&[b'A'; 32]);
-    let mut survey = Survey::new(SurveyLimits::default())?;
-
-    assert_status(
-        &mut survey,
-        WirelessInput::Ieee80211(&frame),
+fn truncation_max_ssid_and_malformed_rsn() -> TestResult {
+    let max_ssid = survey_one(
+        &beacon_with_ssid(&[b'A'; 32]),
         51,
         ObservationStatus::Observed,
+    )?;
+    assert_eq!(first_ap(&max_ssid)?.ssid(), Some([b'A'; 32].as_slice()));
+
+    let mut trunc = Survey::new(SurveyLimits::default())?;
+    assert_eq!(
+        trunc.observe(
+            WirelessInput::Ieee80211(&sec_beacon(&[])),
+            context(80).with_capture_truncated(true)
+        ),
+        ObservationStatus::Incomplete
     );
-    let access_point = survey
-        .access_points()
-        .next()
-        .ok_or("missing access point")?;
-    assert_eq!(access_point.ssid(), Some(&[b'A'; 32][..]));
-    Ok(())
-}
-
-#[test]
-fn truncated_capture_keeps_security_unknown() -> Result<(), Box<dyn std::error::Error>> {
-    let frame = beacon_frame(AP, b"Corp", 0x0010, Some(6), &[]);
-    let mut survey = Survey::new(SurveyLimits::default())?;
-
-    let status = survey.observe(
-        WirelessInput::Ieee80211(&frame),
-        context(80).with_capture_truncated(true),
+    assert_eq!(
+        (
+            first_ap(&trunc)?.security(),
+            first_ap(&trunc)?.security_complete(),
+            trunc.diagnostics().len()
+        ),
+        (SecurityMode::Unknown, false, 1)
     );
 
-    assert_eq!(status, ObservationStatus::Incomplete);
-    let access_point = survey
-        .access_points()
-        .next()
-        .ok_or("missing access point")?;
-    assert_eq!(access_point.security(), SecurityMode::Unknown);
-    assert!(!access_point.security_complete());
-    assert_eq!(survey.diagnostics().len(), 1);
-    Ok(())
-}
-
-#[test]
-fn malformed_rsn_is_unknown() -> Result<(), Box<dyn std::error::Error>> {
-    let frame = beacon_frame(AP, b"Corp", 0x0010, Some(6), &[48, 2, 1, 0]);
-    let mut survey = Survey::new(SurveyLimits::default())?;
-
-    assert_status(
-        &mut survey,
-        WirelessInput::Ieee80211(&frame),
-        81,
-        ObservationStatus::Malformed,
+    let malformed = sec_beacon(&[48, 2, 1, 0]);
+    let bad = survey_one(&malformed, 81, ObservationStatus::Malformed)?;
+    assert_eq!(
+        (
+            first_ap(&bad)?.security(),
+            first_ap(&bad)?.security_complete()
+        ),
+        (SecurityMode::Unknown, false)
     );
-    let access_point = survey
-        .access_points()
-        .next()
-        .ok_or("missing access point")?;
-    assert_eq!(access_point.security(), SecurityMode::Unknown);
-    assert!(!access_point.security_complete());
-    Ok(())
-}
 
-#[test]
-fn malformed_security_keeps_valid_evidence() -> Result<(), Box<dyn std::error::Error>> {
-    let valid_elements = rsn_sae_only(0x00c0);
-    let valid = beacon_frame(AP, b"Corp", 0x0010, Some(6), &valid_elements);
-    let malformed = beacon_frame(AP, b"Corp", 0x0010, Some(6), &[48, 2, 1, 0]);
-
-    for frames in [
-        [valid.as_slice(), malformed.as_slice()],
-        [malformed.as_slice(), valid.as_slice()],
-    ] {
-        let mut survey = Survey::new(SurveyLimits::default())?;
-        for (index, frame) in frames.into_iter().enumerate() {
-            survey.observe(
+    let valid = sec_beacon(&rsn_sae_only(0x00c0));
+    for pair in [[&valid, &malformed], [&malformed, &valid]] {
+        let mut s = Survey::new(SurveyLimits::default())?;
+        for (i, frame) in pair.into_iter().enumerate() {
+            s.observe(
                 WirelessInput::Ieee80211(frame),
-                context(u64::try_from(index)? + 90),
+                context(90 + u64::try_from(i)?),
             );
         }
-        let access_point = survey
-            .access_points()
-            .next()
-            .ok_or("missing access point")?;
-        assert_eq!(access_point.security(), SecurityMode::Wpa3Personal);
-        assert!(!access_point.security_complete());
+        assert_eq!(
+            (first_ap(&s)?.security(), first_ap(&s)?.security_complete()),
+            (SecurityMode::Wpa3Personal, false)
+        );
     }
     Ok(())
 }

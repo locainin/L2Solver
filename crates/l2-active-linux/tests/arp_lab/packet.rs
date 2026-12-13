@@ -30,9 +30,7 @@ fn endpoint(id: u8) -> Result<ControlledEndpoint, Box<dyn Error>> {
 }
 
 fn scope() -> Result<(RunId, ArpScope), Box<dyn Error>> {
-    let sender = endpoint(3)?;
-    let observer = endpoint(1)?;
-    let subject = endpoint(2)?;
+    let (sender, observer, subject) = (endpoint(3)?, endpoint(1)?, endpoint(2)?);
     let stimulus = Stimulus::new(7, CheckKind::ArpSpoofSusceptibility, sender.id(), 17)?;
     Ok((
         RunId::from_recorded([0x31; 16])?,
@@ -41,14 +39,13 @@ fn scope() -> Result<(RunId, ArpScope), Box<dyn Error>> {
 }
 
 fn udp_frame() -> Vec<u8> {
-    let mut frame = Vec::new();
+    let mut frame = Vec::with_capacity(45);
     frame.extend_from_slice(&DESTINATION_MAC);
     frame.extend_from_slice(&SOURCE_MAC);
-    frame.extend_from_slice(&[0x08, 0x00]);
     frame.extend_from_slice(&[
-        0x45, 0, 0, 31, 0x12, 0x34, 0, 0, 64, 17, 0, 0, 198, 129, 222, 254, 203, 130, 241, 253,
+        0x08, 0x00, 0x45, 0, 0, 31, 0x12, 0x34, 0, 0, 64, 17, 0, 0, 198, 129, 222, 254, 203, 130,
+        241, 253, 0xfe, 0xdc, 0x81, 0x23, 0, 11, 0, 0,
     ]);
-    frame.extend_from_slice(&[0xfe, 0xdc, 0x81, 0x23, 0, 11, 0, 0]);
     frame.extend_from_slice(PAYLOAD);
     frame
 }
@@ -124,16 +121,18 @@ fn garp_control() -> Result<(), Box<dyn Error>> {
     let stimulus = Stimulus::new(8, CheckKind::ArpSpoofSusceptibility, sender.id(), 18)?;
     let scope = ArpScope::new(stimulus, sender, conflict.observer(), sender)?;
     let (frame, proof) = garp(run, scope)?;
+    let mac_bytes = sender.binding().mac();
+    let mac = Some(mac_bytes.as_bytes().as_slice());
+    let ip = Some([192, 0, 2, 2].as_slice());
     assert_eq!(
-        frame.get(6..12),
-        Some(sender.binding().mac().as_bytes().as_slice())
+        (
+            frame.get(6..12),
+            frame.get(22..28),
+            frame.get(28..32),
+            frame.get(38..42)
+        ),
+        (mac, mac, ip, ip)
     );
-    assert_eq!(
-        frame.get(22..28),
-        Some(sender.binding().mac().as_bytes().as_slice())
-    );
-    assert_eq!(frame.get(28..32), Some([192, 0, 2, 2].as_slice()));
-    assert_eq!(frame.get(38..42), Some([192, 0, 2, 2].as_slice()));
     assert_eq!(proof.scope(), scope);
     Ok(())
 }
@@ -143,11 +142,16 @@ fn udp_padding() -> Result<(), Box<dyn Error>> {
     let mut frame = udp_frame();
     frame.resize(60, 0xaa);
     let packet = parse_udp(&frame).ok_or("valid UDP frame rejected")?;
-    assert_eq!(packet.source_mac, SOURCE_MAC);
-    assert_eq!(packet.destination_mac, DESTINATION_MAC);
-    assert_eq!(packet.source, SOURCE);
-    assert_eq!(packet.destination, DESTINATION);
-    assert_eq!(packet.payload, PAYLOAD);
+    assert_eq!(
+        (
+            packet.source_mac,
+            packet.destination_mac,
+            packet.source,
+            packet.destination,
+            packet.payload
+        ),
+        (SOURCE_MAC, DESTINATION_MAC, SOURCE, DESTINATION, PAYLOAD)
+    );
     Ok(())
 }
 
@@ -155,9 +159,10 @@ fn udp_padding() -> Result<(), Box<dyn Error>> {
 fn udp_options() -> Result<(), Box<dyn Error>> {
     let frame = udp_options_frame()?;
     let packet = parse_udp(&frame).ok_or("valid options rejected")?;
-    assert_eq!(packet.source, SOURCE);
-    assert_eq!(packet.destination, DESTINATION);
-    assert_eq!(packet.payload, PAYLOAD);
+    assert_eq!(
+        (packet.source, packet.destination, packet.payload),
+        (SOURCE, DESTINATION, PAYLOAD)
+    );
     Ok(())
 }
 
@@ -166,16 +171,11 @@ fn udp_truncation() -> Result<(), Box<dyn Error>> {
     for mut frame in [udp_frame(), udp_options_frame()?] {
         let full_len = frame.len();
         frame.resize(60, 0xaa);
-        for end in 0..full_len {
-            assert!(
-                frame.get(..end).and_then(parse_udp).is_none(),
-                "accepted truncation at {end} of {full_len}"
-            );
-        }
-        for end in full_len..=frame.len() {
-            assert!(
+        for end in 0..=frame.len() {
+            assert_eq!(
                 frame.get(..end).and_then(parse_udp).is_some(),
-                "rejected complete frame at {end} of {full_len}"
+                end >= full_len,
+                "truncation at {end}/{full_len}"
             );
         }
     }
@@ -188,25 +188,30 @@ fn udp_empty() -> Result<(), Box<dyn Error>> {
     frame.truncate(42);
     replace(&mut frame, 16, &[0, 28])?;
     replace(&mut frame, 38, &[0, 8])?;
-    let packet = parse_udp(&frame).ok_or("empty UDP payload rejected")?;
-    assert_eq!(packet.payload, b"");
+    assert_eq!(
+        parse_udp(&frame)
+            .ok_or("empty UDP payload rejected")?
+            .payload,
+        b""
+    );
     Ok(())
 }
 
 #[test]
 fn udp_headers() -> Result<(), Box<dyn Error>> {
+    // Reject tagged/ARP Ethernet, non-IPv4, bad IHL, fragments, and non-UDP protocols
     for (offset, value) in [
-        (12, 0x81), // Tagged Ethernet
-        (13, 0x06), // ARP rather than IPv4
-        (14, 0x65), // IPv6 version
-        (14, 0x44), // IPv4 header shorter than five words
-        (14, 0x46), // Declared IPv4 header leaves no complete UDP header
-        (14, 0x4f), // Header extends beyond the captured IPv4 packet
-        (20, 0x80), // Reserved flag
-        (20, 0x20), // More fragments
-        (20, 0x01), // High fragment-offset bits
-        (21, 0x01), // Low fragment-offset bits
-        (23, 6),    // TCP
+        (12, 0x81),
+        (13, 0x06),
+        (14, 0x65),
+        (14, 0x44),
+        (14, 0x46),
+        (14, 0x4f),
+        (20, 0x80),
+        (20, 0x20),
+        (20, 0x01),
+        (21, 0x01),
+        (23, 6),
     ] {
         let mut frame = udp_frame();
         replace(&mut frame, offset, &[value])?;
@@ -217,16 +222,21 @@ fn udp_headers() -> Result<(), Box<dyn Error>> {
 
 #[test]
 fn udp_lengths() -> Result<(), Box<dyn Error>> {
-    for length in [0_u16, 19, 20, 27, 30, 32, u16::MAX] {
-        let mut frame = udp_frame();
-        frame.resize(60, 0xaa);
-        replace(&mut frame, 16, &length.to_be_bytes())?;
-        assert!(parse_udp(&frame).is_none(), "accepted IPv4 length {length}");
-    }
-    for length in [0_u16, 7, 8, 10, 12, u16::MAX] {
-        let mut frame = udp_frame();
-        replace(&mut frame, 38, &length.to_be_bytes())?;
-        assert!(parse_udp(&frame).is_none(), "accepted UDP length {length}");
+    for (offset, pad, lengths) in [
+        (16, true, [0_u16, 19, 20, 27, 30, 32, u16::MAX].as_slice()),
+        (38, false, &[0_u16, 7, 8, 10, 12, u16::MAX]),
+    ] {
+        for &length in lengths {
+            let mut frame = udp_frame();
+            if pad {
+                frame.resize(60, 0xaa);
+            }
+            replace(&mut frame, offset, &length.to_be_bytes())?;
+            assert!(
+                parse_udp(&frame).is_none(),
+                "accepted length {length} at {offset}"
+            );
+        }
     }
     Ok(())
 }
@@ -249,8 +259,12 @@ fn udp_checksums_unchecked() -> Result<(), Box<dyn Error>> {
     for (ip, udp) in [([0, 0], [0, 0]), ([0xff, 0xff], [0x12, 0x34])] {
         replace(&mut frame, 24, &ip)?;
         replace(&mut frame, 40, &udp)?;
-        let packet = parse_udp(&frame).ok_or("structural decoder rejected checksum bytes")?;
-        assert_eq!(packet.payload, PAYLOAD);
+        assert_eq!(
+            parse_udp(&frame)
+                .ok_or("structural decoder rejected checksum bytes")?
+                .payload,
+            PAYLOAD
+        );
     }
     Ok(())
 }
@@ -261,7 +275,9 @@ fn udp_mac_changes() -> Result<(), Box<dyn Error>> {
     replace(&mut frame, 0, &[0x04])?;
     replace(&mut frame, 6, &[0x06])?;
     let packet = parse_udp(&frame).ok_or("structurally valid frame rejected")?;
-    assert_ne!(packet.source_mac, SOURCE_MAC);
-    assert_ne!(packet.destination_mac, DESTINATION_MAC);
+    assert_ne!(
+        (packet.source_mac, packet.destination_mac),
+        (SOURCE_MAC, DESTINATION_MAC)
+    );
     Ok(())
 }

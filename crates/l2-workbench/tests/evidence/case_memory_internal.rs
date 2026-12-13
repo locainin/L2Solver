@@ -8,33 +8,22 @@ use serde_json::json;
 use std::collections::HashMap;
 
 #[test]
-fn hash_index_admission_rejects_before_allocating_spare_buckets() -> Result<(), EvidenceError> {
+fn hash_index_admission_and_resize_reject_before_overallocating() -> Result<(), EvidenceError> {
     // Rust 1.96 allocates eight 16-byte buckets plus 24 control bytes for this table
-    // A charge based on seven usable entries would miss the spare bucket and control tail
-    let budget = MemoryBudget::new(151);
-    let mut memory = Some(CaseMemory::new(&budget)?);
-    let mut index = HashMap::<u64, u64>::new();
-    let result = grow_map(&mut memory, &mut index);
+    let tight = MemoryBudget::new(151);
+    let mut memory = Some(CaseMemory::new(&tight)?);
+    let mut empty = HashMap::<u64, u64>::new();
     assert!(matches!(
-        result,
+        grow_map(&mut memory, &mut empty),
         Err(EvidenceError::Memory(MemoryError::Limit { .. }))
     ));
+    assert_eq!(empty.capacity(), 0);
     assert_eq!(
-        index.capacity(),
-        0,
-        "rejected growth must not allocate a table"
-    );
-    assert_eq!(
-        budget.snapshot().map_err(EvidenceError::Memory)?.used_bytes,
+        tight.snapshot().map_err(EvidenceError::Memory)?.used_bytes,
         0
     );
-    Ok(())
-}
 
-#[test]
-fn hash_index_resize_keeps_old_entries_when_both_tables_cannot_fit() -> Result<(), EvidenceError> {
-    // The first table needs 152 bytes and its replacement needs 288 bytes
-    // Both remain live until the entries have moved into the replacement
+    // First table needs 152 bytes; replacement needs 288 bytes while both remain live
     let budget = MemoryBudget::new(400);
     let mut memory = Some(CaseMemory::new(&budget)?);
     let mut index = HashMap::<u64, u64>::new();
@@ -43,13 +32,11 @@ fn hash_index_resize_keeps_old_entries_when_both_tables_cannot_fit() -> Result<(
         index.insert(value, value + 1);
     }
     let capacity = index.capacity();
-    let result = grow_map(&mut memory, &mut index);
     assert!(matches!(
-        result,
+        grow_map(&mut memory, &mut index),
         Err(EvidenceError::Memory(MemoryError::Limit { .. }))
     ));
-    assert_eq!(index.capacity(), capacity);
-    assert_eq!(index.len(), 7);
+    assert_eq!((index.capacity(), index.len()), (capacity, 7));
     for value in 0..7 {
         assert_eq!(index.get(&value), Some(&(value + 1)));
     }
@@ -67,29 +54,26 @@ fn hash_index_resize_keeps_old_entries_when_both_tables_cannot_fit() -> Result<(
 
 #[test]
 fn json_object_charge_covers_a_btree_node_for_each_nested_object() -> Result<(), EvidenceError> {
-    let empty = json!({});
-    let nested = json!({"outer":{"inner":1}});
     let node_floor =
         11 * std::mem::size_of::<(String, serde_json::Value)>() + 2 * std::mem::size_of::<usize>();
-
     // An empty map can keep its root after the last field is removed
-    assert!(value_bytes(&empty)? >= node_floor);
-    assert!(value_bytes(&nested)? >= 2 * node_floor + "outer".len() + "inner".len());
+    assert!(value_bytes(&json!({}))? >= node_floor);
+    assert!(
+        value_bytes(&json!({"outer":{"inner":1}}))?
+            >= 2 * node_floor + "outer".len() + "inner".len()
+    );
     Ok(())
 }
 
 fn assert_charges_match_case(case: &Case) -> Result<(), EvidenceError> {
-    let memory: &CaseMemory = case.memory.as_ref().ok_or(EvidenceError::InvalidJson)?;
+    let memory = case.memory.as_ref().ok_or(EvidenceError::InvalidJson)?;
     assert_eq!(
         memory.graph_bytes(),
         u64::try_from(graph_bytes(case)?).map_err(|_| EvidenceError::InvalidJson)?
     );
     let blobs = case.blobs().iter().try_fold(0_u64, |total, blob| {
-        let capacity =
-            u64::try_from(blob.bytes.capacity()).map_err(|_| EvidenceError::InvalidJson)?;
-        total
-            .checked_add(capacity)
-            .ok_or(EvidenceError::InvalidJson)
+        let cap = u64::try_from(blob.bytes.capacity()).map_err(|_| EvidenceError::InvalidJson)?;
+        total.checked_add(cap).ok_or(EvidenceError::InvalidJson)
     })?;
     assert_eq!(memory.blobs.bytes(), blobs);
     Ok(())
@@ -101,7 +85,8 @@ fn retained_case_charges_match_graph_after_mutation_clone_and_rollback() -> Resu
     let budget = MemoryBudget::new(1_000_000);
     let mut case = Case::with_memory_budget(&budget)?;
     assert_charges_match_case(&case)?;
-    let source = case.add_source("source.bin", "file", 7, &sha256(b"payload"), None)?;
+    let hash = sha256(b"payload");
+    let source = case.add_source("source.bin", "file", 7, &hash, None)?;
     assert_charges_match_case(&case)?;
     let first = case.add_bytes_node("first", b"body", Vec::new(), json!({"values":[1, 2]}))?;
     let second = case.add_node(
@@ -127,45 +112,46 @@ fn retained_case_charges_match_graph_after_mutation_clone_and_rollback() -> Resu
     let copied = case.try_clone()?;
     assert_charges_match_case(&copied)?;
     drop(copied);
-    let aborted = case.transaction(|case| {
-        case.add_source("other.bin", "file", 7, &sha256(b"payload"), None)?;
-        case.add_bytes_node("temporary", b"temp", Vec::new(), json!({}))?;
-        assert_charges_match_case(case)?;
+
+    let aborted = case.transaction(|c| {
+        c.add_source("other.bin", "file", 7, &hash, None)?;
+        c.add_bytes_node("temporary", b"temp", Vec::new(), json!({}))?;
+        assert_charges_match_case(c)?;
         Err::<(), _>(EvidenceError::InvalidSourceRange)
     });
     assert_eq!(aborted, Err(EvidenceError::InvalidSourceRange));
     assert_charges_match_case(&case)?;
-    let nested = case.transaction(|case| {
-        case.add_source("outer.bin", "file", 7, &sha256(b"payload"), None)?;
-        case.transaction(|case| {
-            case.add_source("inner.bin", "file", 7, &sha256(b"payload"), None)?;
-            assert_charges_match_case(case)?;
-            Ok::<(), EvidenceError>(())
+
+    let nested = case.transaction(|c| {
+        c.add_source("outer.bin", "file", 7, &hash, None)?;
+        c.transaction(|c| {
+            c.add_source("inner.bin", "file", 7, &hash, None)?;
+            assert_charges_match_case(c)
         })?;
-        assert_charges_match_case(case)?;
+        assert_charges_match_case(c)?;
         Err::<(), _>(EvidenceError::InvalidSourceRange)
     });
     assert_eq!(nested, Err(EvidenceError::InvalidSourceRange));
     assert_charges_match_case(&case)?;
-    let rebind = case.transaction(|case| {
-        case.rebind_source_label(&source, "temporary.bin")?;
+
+    let rebind = case.transaction(|c| {
+        c.rebind_source_label(&source, "temporary.bin")?;
         Err::<(), _>(EvidenceError::InvalidSourceRange)
     });
     assert_eq!(rebind, Err(EvidenceError::InvalidSourceRange));
     assert_eq!(
-        case.sources().first().map(|entry| entry.label.as_str()),
+        case.sources().first().map(|s| s.label.as_str()),
         Some("source.bin")
     );
     assert_charges_match_case(&case)?;
     case.rebind_source_label(&source, "current.bin")?;
     assert_charges_match_case(&case)?;
+
     let limits = CaseSnapshotLimits::new(1_000_000, 1_000_000);
-    let mut graph = Vec::new();
-    let mut pack = Vec::new();
+    let (mut graph, mut pack) = (Vec::new(), Vec::new());
     case.write_snapshot(&mut graph, &mut pack, limits)?;
     let (restored, _) =
         Case::from_snapshot_with_memory(graph.as_slice(), pack.as_slice(), limits, &budget)?;
     assert_eq!(restored, case);
-    assert_charges_match_case(&restored)?;
-    Ok(())
+    assert_charges_match_case(&restored)
 }

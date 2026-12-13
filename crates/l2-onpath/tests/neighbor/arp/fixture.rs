@@ -1,10 +1,15 @@
-use std::{error::Error, net::Ipv4Addr};
-
-use l2_onpath::neighbor::arp::ArpScope;
-use l2_onpath::{
-    AgentId, CheckKind, ControlledEndpoint, InterfaceBindingRequest, MacAddress, NeighborBinding,
-    RunId, Stimulus,
+use std::{
+    error::Error,
+    net::{IpAddr, Ipv4Addr},
 };
+
+use l2_onpath::neighbor::arp::{ArpScope, ValidatedArpAnnouncement};
+use l2_onpath::{
+    AgentId, AssessmentPlan, CheckKind, ControlledEndpoint, InterfaceBindingRequest, MacAddress,
+    NeighborBinding, RunId, Stimulus,
+};
+
+pub type TestResult<T = ()> = Result<T, Box<dyn Error>>;
 
 pub const FRAME_LENGTH: usize = 42;
 
@@ -13,7 +18,7 @@ pub fn endpoint(
     address: Ipv4Addr,
     mac: u8,
     interface: u32,
-) -> Result<ControlledEndpoint, Box<dyn Error>> {
+) -> TestResult<ControlledEndpoint> {
     let binding = NeighborBinding::new(
         AgentId::new([id; 16])?,
         address.into(),
@@ -25,8 +30,7 @@ pub fn endpoint(
     ))
 }
 
-pub fn roles()
--> Result<(ControlledEndpoint, ControlledEndpoint, ControlledEndpoint), Box<dyn Error>> {
+pub fn roles() -> TestResult<(ControlledEndpoint, ControlledEndpoint, ControlledEndpoint)> {
     Ok((
         endpoint(3, Ipv4Addr::new(192, 0, 2, 66), 3, 3)?,
         endpoint(1, Ipv4Addr::new(192, 0, 2, 10), 1, 1)?,
@@ -34,7 +38,7 @@ pub fn roles()
     ))
 }
 
-pub fn stimulus(sender: ControlledEndpoint) -> Result<Stimulus, Box<dyn Error>> {
+pub fn stimulus(sender: ControlledEndpoint) -> TestResult<Stimulus> {
     Ok(Stimulus::new(
         7,
         CheckKind::ArpSpoofSusceptibility,
@@ -43,12 +47,12 @@ pub fn stimulus(sender: ControlledEndpoint) -> Result<Stimulus, Box<dyn Error>> 
     )?)
 }
 
-pub fn conflict() -> Result<ArpScope, Box<dyn Error>> {
+pub fn conflict() -> TestResult<ArpScope> {
     let (sender, observer, subject) = roles()?;
     Ok(ArpScope::new(stimulus(sender)?, sender, observer, subject)?)
 }
 
-pub fn control() -> Result<ArpScope, Box<dyn Error>> {
+pub fn control() -> TestResult<ArpScope> {
     let (_, observer, subject) = roles()?;
     Ok(ArpScope::new(
         stimulus(subject)?,
@@ -58,24 +62,49 @@ pub fn control() -> Result<ArpScope, Box<dyn Error>> {
     )?)
 }
 
-pub fn run_id() -> Result<RunId, Box<dyn Error>> {
+pub fn run_id() -> TestResult<RunId> {
     Ok(RunId::from_recorded([0x31; 16])?)
 }
 
 pub fn announcement(sender: ControlledEndpoint) -> Vec<u8> {
-    let mut frame = Vec::new();
+    let mac = sender.binding().mac().bytes();
+    let mut frame = Vec::with_capacity(FRAME_LENGTH);
     frame.extend_from_slice(&[0xff; 6]);
-    frame.extend_from_slice(&sender.binding().mac().bytes());
-    frame.extend_from_slice(&0x0806_u16.to_be_bytes());
-    frame.extend_from_slice(&[0, 1, 8, 0, 6, 4, 0, 1]);
-    frame.extend_from_slice(&sender.binding().mac().bytes());
+    frame.extend_from_slice(&mac);
+    frame.extend_from_slice(&[8, 6, 0, 1, 8, 0, 6, 4, 0, 1]);
+    frame.extend_from_slice(&mac);
     frame.extend_from_slice(&[192, 0, 2, 1]);
     frame.extend_from_slice(&[0; 6]);
     frame.extend_from_slice(&[192, 0, 2, 1]);
     frame
 }
 
-pub fn overwrite(frame: &mut [u8], start: usize, replacement: &[u8]) -> Result<(), Box<dyn Error>> {
+pub fn proof(scope: ArpScope) -> TestResult<ValidatedArpAnnouncement> {
+    let IpAddr::V4(subject) = scope.subject().binding().address() else {
+        return Err("fixture requires IPv4".into());
+    };
+    let mut frame = announcement(scope.sender());
+    overwrite(&mut frame, 28, &subject.octets())?;
+    overwrite(&mut frame, 38, &subject.octets())?;
+    Ok(ValidatedArpAnnouncement::from_frame(
+        run_id()?,
+        scope,
+        &frame,
+    )?)
+}
+
+pub fn base_plan(scope: ArpScope) -> TestResult<AssessmentPlan> {
+    let mut plan = AssessmentPlan::from_run_id(run_id()?);
+    let endpoints: [ControlledEndpoint; 3] = roles()?.into();
+    for ep in endpoints {
+        plan.add_endpoint(ep)?;
+    }
+    plan.add_check(CheckKind::ArpSpoofSusceptibility)?;
+    plan.add_stimulus(scope.stimulus())?;
+    Ok(plan)
+}
+
+pub fn overwrite(frame: &mut [u8], start: usize, replacement: &[u8]) -> TestResult {
     let end = start
         .checked_add(replacement.len())
         .ok_or("offset overflow")?;

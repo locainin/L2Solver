@@ -1,11 +1,13 @@
-use super::{capture, frames, sha256};
+use super::{
+    TestResult, capture, collect_flows, collect_relationships, dns, frames, ingest_frames, open_db,
+    pcapng_single, sha256, source_pcap_path, temp_store, udp,
+};
 use l2_capture::{
     CaptureMetadata, CaptureTimestamp, CapturedFrame, Direction, FcsStatus, InterfaceId, LinkType,
     LinuxInterfaceIdentity, TimestampResolution, TimestampSource,
 };
 use l2_pcap::{InterfaceConfig, PcapNgWriter};
 use l2_workbench::store::{Options, Store};
-use rusqlite::Connection;
 use std::{
     error::Error,
     io::{self, Cursor, Read},
@@ -31,64 +33,74 @@ impl<R: Read> Read for MoveSourcesReader<R> {
     }
 }
 
-fn pcapng_with_metadata(frame: &CapturedFrame) -> Result<Vec<u8>, Box<dyn Error>> {
-    let metadata = frame.metadata();
-    let timestamp = metadata.timestamp().ok_or("timestamp missing")?;
-    let identity = metadata
-        .linux_interface()
-        .ok_or("Linux interface identity missing")?;
-    let config = InterfaceConfig::new_with_link_type(
-        metadata.link_type(),
-        65_535,
-        timestamp.resolution(),
-        timestamp.offset_seconds(),
-        metadata.fcs(),
-    )?
-    .with_linux_interface(identity);
-    let mut writer = PcapNgWriter::new(Vec::new(), 1_048_576)?;
-    writer.add_interface_and_write_frame(metadata.interface(), config, frame)?;
-    writer.finish()?;
-    Ok(writer.into_inner())
-}
-
 #[test]
-fn flow_aggregation_sums_transport_payloads() -> Result<(), Box<dyn Error>> {
-    let temporary = tempfile::tempdir()?;
-    let mut store = Store::create(temporary.path(), Options::default())?;
-    let source = store.ingest(
+fn flow_aggregation_and_dns_answer_range() -> TestResult {
+    let (_tmp, mut store) = temp_store()?;
+    let source = ingest_frames(
+        &mut store,
         "flow-aggregate.pcap",
-        Cursor::new(capture(&[
+        &[
             frames::tcp(false, 10, 0x18, b"abc")?,
             frames::tcp(true, 20, 0x18, b"defg")?,
             frames::tcp(false, 13, 0x11, b"")?,
-        ])?),
+        ],
     )?;
-
-    let mut flows = Vec::new();
-    store.visit_flows(0, None, |flow| {
-        flows.push(flow);
-        Ok(())
-    })?;
-
+    let flows = collect_flows(&store)?;
     assert_eq!(flows.len(), 1);
     let flow = flows.first().ok_or("flow missing")?;
     assert_eq!(flow.source_id, source.source_id);
-    assert_eq!((flow.first_packet, flow.last_packet), (1, 3));
-    assert_eq!(flow.packets, 3);
-    assert_eq!(flow.payload_bytes, 7);
+    assert_eq!(
+        (
+            flow.first_packet,
+            flow.last_packet,
+            flow.packets,
+            flow.payload_bytes
+        ),
+        (1, 3, 3, 7)
+    );
+
+    // DNS answer RDATA lies inside its indexed response packet bytes
+    let (_t2, mut s2) = temp_store()?;
+    let dns_src = ingest_frames(
+        &mut s2,
+        "dns-range.pcap",
+        &[
+            udp(false, &dns(false))?,
+            udp(true, &dns(true))?,
+            frames::tcp(false, 1, 0x18, b"")?,
+        ],
+    )?;
+    let rels = collect_relationships(&s2, None)?;
+    let rel = rels.first().ok_or("relationship missing")?;
+    let packet = s2.packet(&dns_src.source_id, rel.response_packet)?;
+    let frame = s2.frame(&dns_src.source_id, rel.response_packet)?;
+    let relative = usize::try_from(
+        rel.answer_range
+            .offset
+            .checked_sub(packet.range.offset)
+            .ok_or("answer precedes response frame")?,
+    )?;
+    let end = relative
+        .checked_add(usize::try_from(rel.answer_range.length)?)
+        .ok_or("answer range overflow")?;
+    let expected = match rel.answer_address {
+        IpAddr::V4(addr) => addr.octets().to_vec(),
+        IpAddr::V6(addr) => addr.octets().to_vec(),
+    };
+    assert_eq!(rel.answer_range.packet, Some(u64::from(packet.number)));
+    assert_eq!(frame.bytes().get(relative..end), Some(expected.as_slice()));
     Ok(())
 }
 
 #[test]
-fn indexed_pcapng_ranges_decoded_source() -> Result<(), Box<dyn Error>> {
-    let temporary = tempfile::tempdir()?;
-    let base = frames::tcp(false, 1, 0x18, b"metadata")?;
-    let bytes = base.bytes().to_vec();
+fn indexed_pcapng_ranges_decoded_source() -> TestResult {
+    let (_tmp, mut store) = temp_store()?;
+    let bytes = frames::tcp(false, 1, 0x18, b"metadata")?.bytes().to_vec();
     let interface = InterfaceId {
         section: 0,
         index: 0,
     };
-    let timestamp = CaptureTimestamp::new(
+    let ts = CaptureTimestamp::new(
         123_456,
         TimestampResolution::binary(3)?,
         -2,
@@ -96,16 +108,16 @@ fn indexed_pcapng_ranges_decoded_source() -> Result<(), Box<dyn Error>> {
     );
     let identity = LinuxInterfaceIdentity::new(1, 2, 3, 4, 7)?;
     let fcs = FcsStatus::present(4)?;
-    let original_length = u32::try_from(bytes.len())?
+    let orig_len = u32::try_from(bytes.len())?
         .checked_add(5)
         .ok_or("length overflow")?;
     let frame = CapturedFrame::new(
         bytes,
         CaptureMetadata::new(
             interface,
-            original_length,
+            orig_len,
             None,
-            Some(timestamp),
+            Some(ts),
             Direction::Outbound,
             None,
             fcs,
@@ -113,118 +125,73 @@ fn indexed_pcapng_ranges_decoded_source() -> Result<(), Box<dyn Error>> {
         .with_link_type(LinkType::Ethernet)
         .with_linux_interface(identity),
     )?;
-    let mut store = Store::create(temporary.path(), Options::default())?;
-    let source = store.ingest(
-        "metadata.pcapng",
-        Cursor::new(pcapng_with_metadata(&frame)?),
-    )?;
-
+    let source = store.ingest("metadata.pcapng", Cursor::new(pcapng_single(&frame, None)?))?;
     let packet = store.packet(&source.source_id, 1)?;
     let indexed = store.frame(&source.source_id, 1)?;
-    let metadata = indexed.metadata();
-    let data_offset = match metadata.locator().ok_or("locator missing")? {
+    let meta = indexed.metadata();
+    let data_offset = match meta.locator().ok_or("locator missing")? {
         l2_capture::CaptureLocator::ClassicPcap { data_offset, .. }
         | l2_capture::CaptureLocator::PcapNg { data_offset, .. } => data_offset,
     };
     assert_eq!(indexed.bytes(), frame.bytes());
-    assert_eq!(packet.range.offset, data_offset);
-    assert_eq!(packet.range.length, u64::try_from(indexed.bytes().len())?);
-    assert_eq!(metadata.interface(), interface);
-    assert_eq!(metadata.link_type(), LinkType::Ethernet);
-    assert_eq!(metadata.direction(), Direction::Outbound);
-    assert_eq!(metadata.fcs(), fcs);
-    assert_eq!(metadata.linux_interface(), Some(identity));
-    assert_eq!(metadata.timestamp(), Some(timestamp));
-    assert_eq!(metadata.original_len(), original_length);
+    assert_eq!(
+        (packet.range.offset, packet.range.length),
+        (data_offset, u64::try_from(indexed.bytes().len())?)
+    );
+    assert_eq!(
+        (
+            meta.interface(),
+            meta.link_type(),
+            meta.direction(),
+            meta.fcs(),
+            meta.linux_interface(),
+            meta.timestamp(),
+            meta.original_len()
+        ),
+        (
+            interface,
+            LinkType::Ethernet,
+            Direction::Outbound,
+            fcs,
+            Some(identity),
+            Some(ts),
+            orig_len
+        )
+    );
     store.verify_sources()?;
     Ok(())
 }
 
 #[test]
-fn dns_answer_inside_response_packet() -> Result<(), Box<dyn Error>> {
-    let temporary = tempfile::tempdir()?;
-    let packets = [
-        super::udp(false, &super::dns(false))?,
-        super::udp(true, &super::dns(true))?,
-        frames::tcp(false, 1, 0x18, b"")?,
-    ];
-    let mut store = Store::create(temporary.path(), Options::default())?;
-    let source = store.ingest("dns-range.pcap", Cursor::new(capture(&packets)?))?;
-    let mut relationships = Vec::new();
-    store.visit_relationships(None, |relationship| {
-        relationships.push(relationship);
-        Ok(())
-    })?;
-
-    let relationship = relationships.first().ok_or("relationship missing")?;
-    let packet = store.packet(&source.source_id, relationship.response_packet)?;
-    let frame = store.frame(&source.source_id, relationship.response_packet)?;
-    let relative = usize::try_from(
-        relationship
-            .answer_range
-            .offset
-            .checked_sub(packet.range.offset)
-            .ok_or("answer precedes response frame")?,
-    )?;
-    let end = relative
-        .checked_add(usize::try_from(relationship.answer_range.length)?)
-        .ok_or("answer range overflow")?;
-    let expected = match relationship.answer_address {
-        IpAddr::V4(address) => address.octets().to_vec(),
-        IpAddr::V6(address) => address.octets().to_vec(),
-    };
-    assert_eq!(
-        relationship.answer_range.packet,
-        Some(u64::from(packet.number))
-    );
-    assert_eq!(frame.bytes().get(relative..end), Some(expected.as_slice()));
-    Ok(())
-}
-
-#[test]
-fn deep_verification_changes_inventory_counts() -> Result<(), Box<dyn Error>> {
-    let temporary = tempfile::tempdir()?;
-    let mut store = Store::create(temporary.path(), Options::default())?;
-    store.ingest(
+fn deep_verification_detects_tampered_counts_and_header_bytes() -> TestResult {
+    // Extra flow row changes inventory flow count without matching listed flows
+    let (tmp1, mut s1) = temp_store()?;
+    ingest_frames(
+        &mut s1,
         "one-flow.pcap",
-        Cursor::new(capture(&[frames::tcp(false, 1, 0x18, b"payload")?])?),
+        &[frames::tcp(false, 1, 0x18, b"payload")?],
     )?;
-    let connection = Connection::open(temporary.path().join("index.sqlite"))?;
-    connection.execute(
+    open_db(tmp1.path())?.execute(
         "INSERT INTO flows(source,scope,protocol,a,ap,b,bp) SELECT source,scope,6,X'C0000201',40001,X'C0000202',9001 FROM flows LIMIT 1",
         [],
     )?;
+    assert_eq!(s1.inventory()?.flows, 2);
+    assert_eq!(collect_flows(&s1)?.len(), 1);
+    assert!(s1.verify_sources().is_err());
 
-    assert_eq!(store.inventory()?.flows, 2);
-    let mut listed = 0;
-    store.visit_flows(0, None, |_| {
-        listed += 1;
-        Ok(())
-    })?;
-    assert_eq!(listed, 1);
-    assert!(store.verify_sources().is_err());
-    Ok(())
-}
-
-#[test]
-fn deep_verification_unsupported_packet_counter() -> Result<(), Box<dyn Error>> {
-    let temporary = tempfile::tempdir()?;
-    let mut store = Store::create(temporary.path(), Options::default())?;
-    store.ingest(
+    // Tampered unsupported counter
+    let (tmp2, mut s2) = temp_store()?;
+    ingest_frames(
+        &mut s2,
         "supported-flow.pcap",
-        Cursor::new(capture(&[frames::tcp(false, 1, 0x18, b"payload")?])?),
+        &[frames::tcp(false, 1, 0x18, b"payload")?],
     )?;
-    let connection = Connection::open(temporary.path().join("index.sqlite"))?;
-    connection.execute("UPDATE sources SET unsupported=7", [])?;
+    open_db(tmp2.path())?.execute("UPDATE sources SET unsupported=7", [])?;
+    assert_eq!(s2.inventory()?.unsupported_transport_packets, 7);
+    assert!(s2.verify_sources().is_err());
 
-    assert_eq!(store.inventory()?.unsupported_transport_packets, 7);
-    assert!(store.verify_sources().is_err());
-    Ok(())
-}
-
-#[test]
-fn verification_source_header_bytes_change() -> Result<(), Box<dyn Error>> {
-    let temporary = tempfile::tempdir()?;
+    // Header byte flip preserves decoded frames but fails source hash verification
+    let (tmp3, mut s3) = temp_store()?;
     let original = capture(&[frames::tcp(false, 1, 0x18, b"payload")?])?;
     let mut changed = original.clone();
     *changed
@@ -232,79 +199,47 @@ fn verification_source_header_bytes_change() -> Result<(), Box<dyn Error>> {
         .ok_or("missing classic PCAP header field")? ^= 1;
     assert_eq!(original.len(), changed.len());
     assert_ne!(sha256(&original), sha256(&changed));
-
-    let mut original_reader = l2_pcap::CaptureSource::new(Cursor::new(&original))?;
-    let mut changed_reader = l2_pcap::CaptureSource::new(Cursor::new(&changed))?;
-    let mut original_frames = Vec::new();
-    let mut changed_frames = Vec::new();
-    while let Some(frame) = original_reader.next_packet()? {
-        original_frames.push(frame);
-    }
-    while let Some(frame) = changed_reader.next_packet()? {
-        changed_frames.push(frame);
-    }
-    assert_eq!(original_frames, changed_frames);
-
-    let mut store = Store::create(temporary.path(), Options::default())?;
-    let receipt = store.ingest("reserved-header.pcap", Cursor::new(original))?;
-    let digest = receipt
-        .source_id
-        .strip_prefix("sha256:")
-        .ok_or("source identity lacks SHA-256 prefix")?;
-    std::fs::write(
-        temporary
-            .path()
-            .join("sources")
-            .join(format!("{digest}.pcap")),
-        changed,
-    )?;
-
-    assert!(store.verify_sources().is_err());
-    Ok(())
-}
-
-#[cfg(target_os = "linux")]
-#[test]
-fn ingest_moved_committing_source_row() -> Result<(), Box<dyn Error>> {
-    let temporary = tempfile::tempdir()?;
-    let mut store = Store::create(temporary.path(), Options::default())?;
-    let source_directory = temporary.path().join("sources");
-    let moved_directory = temporary.path().join("detached-sources");
-    std::fs::rename(&source_directory, &moved_directory)?;
-    std::fs::create_dir(&source_directory)?;
-
-    let import = store.ingest(
-        "moved-directory.pcap",
-        Cursor::new(capture(&[frames::tcp(false, 1, 0x18, b"payload")?])?),
-    );
-
-    assert!(import.is_err());
-    assert_eq!(store.inventory()?.sources, 0);
-    assert_eq!(std::fs::read_dir(&source_directory)?.count(), 0);
-    assert_eq!(std::fs::read_dir(&moved_directory)?.count(), 0);
-    Ok(())
-}
-
-#[cfg(target_os = "linux")]
-#[test]
-fn ingest_source_directory_moved_reading() -> Result<(), Box<dyn Error>> {
-    let temporary = tempfile::tempdir()?;
-    let mut store = Store::create(temporary.path(), Options::default())?;
-    let source_directory = temporary.path().join("sources");
-    let moved_directory = temporary.path().join("detached-sources");
-    let reader = MoveSourcesReader {
-        inner: Cursor::new(capture(&[frames::tcp(false, 1, 0x18, b"payload")?])?),
-        source_directory: source_directory.clone(),
-        moved_directory: moved_directory.clone(),
-        moved: false,
+    let decode = |bytes: &[u8]| -> Result<Vec<CapturedFrame>, Box<dyn Error>> {
+        let mut r = l2_pcap::CaptureSource::new(Cursor::new(bytes))?;
+        let mut out = Vec::new();
+        while let Some(f) = r.next_packet()? {
+            out.push(f);
+        }
+        Ok(out)
     };
+    assert_eq!(decode(&original)?, decode(&changed)?);
+    let receipt = s3.ingest("reserved-header.pcap", Cursor::new(original))?;
+    std::fs::write(source_pcap_path(tmp3.path(), &receipt.source_id)?, changed)?;
+    assert!(s3.verify_sources().is_err());
+    Ok(())
+}
 
-    let import = store.ingest("moving-source.pcap", reader);
-
-    assert!(import.is_err());
-    assert_eq!(store.inventory()?.sources, 0);
-    assert_eq!(std::fs::read_dir(&source_directory)?.count(), 0);
-    assert_eq!(std::fs::read_dir(&moved_directory)?.count(), 0);
+#[cfg(target_os = "linux")]
+#[test]
+fn ingest_rejects_moved_source_directory_before_and_during_read() -> TestResult {
+    let payload = capture(&[frames::tcp(false, 1, 0x18, b"payload")?])?;
+    for during_read in [false, true] {
+        let (tmp, mut store) = temp_store()?;
+        let src_dir = tmp.path().join("sources");
+        let moved_dir = tmp.path().join("detached-sources");
+        let import = if during_read {
+            let reader = MoveSourcesReader {
+                inner: Cursor::new(&payload),
+                source_directory: src_dir.clone(),
+                moved_directory: moved_dir.clone(),
+                moved: false,
+            };
+            store.ingest("moving-source.pcap", reader)
+        } else {
+            std::fs::rename(&src_dir, &moved_dir)?;
+            std::fs::create_dir(&src_dir)?;
+            store.ingest("moved-directory.pcap", Cursor::new(&payload))
+        };
+        assert!(import.is_err());
+        assert_eq!(store.inventory()?.sources, 0);
+        assert_eq!(std::fs::read_dir(&src_dir)?.count(), 0);
+        assert_eq!(std::fs::read_dir(&moved_dir)?.count(), 0);
+    }
     Ok(())
 }
 

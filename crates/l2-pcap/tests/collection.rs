@@ -1,9 +1,15 @@
 pub mod common;
 
-use common::pcapng::{self, ByteOrder};
+use common::pcapng::{
+    BE, LE, TestResult, concat, drain_summary, first_frame, section_header_with_options,
+};
+use l2_capture::{
+    CaptureMetadata, CaptureTimestamp, CapturedFrame, Direction, FcsStatus, InterfaceId,
+    TimestampResolution, TimestampSource,
+};
 use l2_pcap::{
-    CollectionGoal, CollectionReport, CollectionStopReason, Error, PcapNgReader, PcapNgWriter,
-    WriterError,
+    CollectionGoal, CollectionReport, CollectionStopReason, Error, InterfaceConfig, PcapNgReader,
+    PcapNgWriter, WriterError,
 };
 use std::{
     fs::{self, File, OpenOptions},
@@ -22,11 +28,11 @@ impl Drop for RemoveFile {
     }
 }
 
-fn append_output() -> Result<(RemoveFile, File), Box<dyn std::error::Error>> {
+fn append_output() -> TestResult<(RemoveFile, File)> {
     loop {
-        let sequence = TEMP_FILE_SEQUENCE.fetch_add(1, Ordering::Relaxed);
+        let seq = TEMP_FILE_SEQUENCE.fetch_add(1, Ordering::Relaxed);
         let path = std::env::temp_dir().join(format!(
-            "l2-pcap-append-report-{}-{sequence}.pcapng",
+            "l2-pcap-append-report-{}-{seq}.pcapng",
             std::process::id()
         ));
         match OpenOptions::new().append(true).create_new(true).open(&path) {
@@ -37,54 +43,59 @@ fn append_output() -> Result<(RemoveFile, File), Box<dyn std::error::Error>> {
     }
 }
 
+const fn report(
+    stop: CollectionStopReason,
+    packets: u32,
+    cap_drop: u32,
+    if_drop: u32,
+    complete: bool,
+) -> CollectionReport {
+    CollectionReport::new(
+        stop,
+        CollectionGoal::Packets,
+        packets,
+        cap_drop,
+        if_drop,
+        complete,
+    )
+}
+
 #[test]
-fn finalizing_collection_existing_sink_prefix() -> Result<(), Box<dyn std::error::Error>> {
-    let pending = CollectionReport::new(
-        CollectionStopReason::Unavailable,
-        CollectionGoal::Packets,
-        0,
-        0,
-        0,
-        false,
-    );
-    let complete = CollectionReport::new(
-        CollectionStopReason::PacketLimit,
-        CollectionGoal::Packets,
-        2,
-        0,
-        0,
-        true,
-    );
+fn finalizing_collection_existing_sink_prefix() -> TestResult {
+    let pending = report(CollectionStopReason::Unavailable, 0, 0, 0, false);
+    let complete = report(CollectionStopReason::PacketLimit, 2, 0, 0, true);
     let mut sink = Cursor::new(vec![0xaa; 37]);
     sink.set_position(37);
     let mut writer = PcapNgWriter::new_with_collection_report(sink, 1_048_576, pending)?;
-    let source = l2_capture::InterfaceId {
+    let source = InterfaceId {
         section: 0,
         index: 0,
     };
-    let config = l2_pcap::InterfaceConfig::new(
-        65_535,
-        l2_capture::TimestampResolution::MICROSECOND,
-        0,
-        l2_capture::FcsStatus::Unknown,
+    writer.add_interface(
+        source,
+        InterfaceConfig::new(
+            65_535,
+            TimestampResolution::MICROSECOND,
+            0,
+            FcsStatus::Unknown,
+        )?,
     )?;
-    writer.add_interface(source, config)?;
-    let time = l2_capture::CaptureTimestamp::new(
+    let ts = CaptureTimestamp::new(
         12,
-        l2_capture::TimestampResolution::MICROSECOND,
+        TimestampResolution::MICROSECOND,
         0,
-        l2_capture::TimestampSource::Unknown,
+        TimestampSource::Unknown,
     );
-    let packet = l2_capture::CapturedFrame::new(
+    let packet = CapturedFrame::new(
         vec![1, 2],
-        l2_capture::CaptureMetadata::new(
+        CaptureMetadata::new(
             source,
             2,
             None,
-            Some(time),
-            l2_capture::Direction::Unknown,
+            Some(ts),
+            Direction::Unknown,
             None,
-            l2_capture::FcsStatus::Unknown,
+            FcsStatus::Unknown,
         ),
     )?;
     writer.write_frame(&packet)?;
@@ -93,37 +104,23 @@ fn finalizing_collection_existing_sink_prefix() -> Result<(), Box<dyn std::error
     assert_eq!(writer.bytes_written(), before);
     writer.write_frame(&packet)?;
     writer.finish()?;
+
     let bytes = writer.into_inner().into_inner();
-    assert_eq!(bytes.get(..37), Some(vec![0xaa; 37].as_slice()));
-    let capture = bytes.get(37..).ok_or("missing section")?;
-    let mut reader = PcapNgReader::new(Cursor::new(capture))?;
-    assert_eq!(pcapng::first_frame(&mut reader)?.bytes(), [1, 2]);
-    assert_eq!(pcapng::first_frame(&mut reader)?.bytes(), [1, 2]);
+    assert_eq!(bytes.get(..37), Some([0xaa; 37].as_slice()));
+    let mut reader = PcapNgReader::new(Cursor::new(bytes.get(37..).ok_or("missing section")?))?;
+    assert_eq!(first_frame(&mut reader)?.bytes(), [1, 2]);
+    assert_eq!(first_frame(&mut reader)?.bytes(), [1, 2]);
     assert!(reader.next_packet()?.is_none());
     assert_eq!(reader.collection_summary().incomplete_sections, 0);
     Ok(())
 }
 
 #[test]
-fn collection_update_sink_terminates_writer() -> Result<(), Box<dyn std::error::Error>> {
-    let pending = CollectionReport::new(
-        CollectionStopReason::Unavailable,
-        CollectionGoal::Packets,
-        0,
-        0,
-        0,
-        false,
-    );
-    let complete = CollectionReport::new(
-        CollectionStopReason::PacketLimit,
-        CollectionGoal::Packets,
-        10,
-        0,
-        0,
-        true,
-    );
-    let sizing = PcapNgWriter::new_with_collection_report(Vec::new(), 1_048_576, pending)?;
-    let output_limit = sizing.bytes_written();
+fn collection_update_sink_terminates_writer() -> TestResult {
+    let pending = report(CollectionStopReason::Unavailable, 0, 0, 0, false);
+    let complete = report(CollectionStopReason::PacketLimit, 10, 0, 0, true);
+    let output_limit =
+        PcapNgWriter::new_with_collection_report(Vec::new(), 1_048_576, pending)?.bytes_written();
     let (cleanup, output) = append_output()?;
     let mut writer = PcapNgWriter::new_with_collection_report(output, output_limit, pending)?;
 
@@ -133,63 +130,48 @@ fn collection_update_sink_terminates_writer() -> Result<(), Box<dyn std::error::
     ));
     assert_eq!(writer.bytes_written(), output_limit);
     assert!(matches!(writer.finish(), Err(WriterError::Terminated)));
+    assert!(writer.into_inner().metadata()?.len() > output_limit);
 
-    let output = writer.into_inner();
-    assert!(output.metadata()?.len() > output_limit);
     let mut reader = PcapNgReader::new(File::open(&cleanup.0)?)?;
     assert!(reader.next_packet()?.is_none());
-    assert_eq!(reader.collection_summary().sections, 2);
-    assert_eq!(reader.collection_summary().incomplete_sections, 1);
+    assert_eq!(
+        (
+            reader.collection_summary().sections,
+            reader.collection_summary().incomplete_sections
+        ),
+        (2, 1)
+    );
     Ok(())
 }
 
 #[test]
-fn collection_round_fixed_header_length() -> Result<(), Box<dyn std::error::Error>> {
+fn collection_round_fixed_header_length() -> TestResult {
     let reports = [
-        CollectionReport::new(
-            CollectionStopReason::Unavailable,
-            CollectionGoal::Packets,
-            0,
-            0,
-            0,
-            false,
-        ),
-        CollectionReport::new(
-            CollectionStopReason::PacketLimit,
-            CollectionGoal::Packets,
-            10,
-            0,
-            0,
-            true,
-        ),
-        CollectionReport::new(
-            CollectionStopReason::Deadline,
-            CollectionGoal::Packets,
-            u32::MAX,
-            4,
-            7,
-            false,
-        ),
+        report(CollectionStopReason::Unavailable, 0, 0, 0, false),
+        report(CollectionStopReason::PacketLimit, 10, 0, 0, true),
+        report(CollectionStopReason::Deadline, u32::MAX, 4, 7, false),
     ];
     let mut lengths = Vec::new();
-    for report in reports {
-        let mut writer = PcapNgWriter::new_with_collection_report(Vec::new(), 1_048_576, report)?;
+    for item in reports {
+        let mut writer = PcapNgWriter::new_with_collection_report(Vec::new(), 1_048_576, item)?;
         writer.finish()?;
         let bytes = writer.into_inner();
         lengths.push(bytes.len());
-        let mut reader = PcapNgReader::new(Cursor::new(bytes))?;
-        assert!(reader.next_packet()?.is_none());
-        let quality = reader.collection_summary();
-        assert_eq!(quality.reported_sections, 1);
-        assert_eq!(quality.authority().as_str(), "source_declared");
+        let quality = drain_summary(bytes)?;
+        assert_eq!(
+            (quality.reported_sections, quality.authority().as_str()),
+            (1, "source_declared")
+        );
         assert_eq!(
             quality.incomplete_sections,
-            u64::from(!report.supports_complete_collection())
+            u64::from(!item.supports_complete_collection())
         );
-        assert_eq!(quality.capture_dropped, u64::from(report.capture_dropped()));
         assert_eq!(
-            quality.interface_dropped,
-            u64::from(report.interface_dropped())
+            (quality.capture_dropped, quality.interface_dropped),
+            (
+                u64::from(item.capture_dropped()),
+                u64::from(item.interface_dropped())
+            )
         );
     }
     assert!(lengths.windows(2).all(|pair| pair.first() == pair.get(1)));
@@ -197,60 +179,57 @@ fn collection_round_fixed_header_length() -> Result<(), Box<dyn std::error::Erro
 }
 
 #[test]
-fn later_complete_not_incomplete_collection() -> Result<(), Box<dyn std::error::Error>> {
-    let mut bytes = pcapng::section_header_with_options(
-        ByteOrder::Big,
-        -1,
-        &[(
-            1,
-            b"l2solver:collection:v1:1:1:0000000010:0000000000:0000000000:0",
-        )],
+fn later_complete_and_authority_counters() -> TestResult {
+    let multi = concat(&[
+        section_header_with_options(
+            BE,
+            -1,
+            &[(
+                1,
+                b"l2solver:collection:v1:1:1:0000000010:0000000000:0000000000:0",
+            )],
+        ),
+        section_header_with_options(
+            LE,
+            -1,
+            &[(
+                1,
+                b"l2solver:collection:v1:2:2:0000000020:0000000000:0000000000:1",
+            )],
+        ),
+    ]);
+    let quality = drain_summary(multi)?;
+    assert_eq!(
+        (quality.reported_sections, quality.incomplete_sections),
+        (2, 1)
     );
-    bytes.extend(pcapng::section_header_with_options(
-        ByteOrder::Little,
-        -1,
-        &[(
-            1,
-            b"l2solver:collection:v1:2:2:0000000020:0000000000:0000000000:1",
-        )],
-    ));
-    let mut reader = PcapNgReader::new(Cursor::new(bytes))?;
-    assert!(reader.next_packet()?.is_none());
-    let quality = reader.collection_summary();
-    assert_eq!(quality.reported_sections, 2);
-    assert_eq!(quality.incomplete_sections, 1);
-    Ok(())
-}
 
-#[test]
-fn collection_authority_and_counters() -> Result<(), Box<dyn std::error::Error>> {
-    let mut absent = PcapNgReader::new(Cursor::new(pcapng::section_header_with_options(
-        ByteOrder::Little,
-        -1,
-        &[],
-    )))?;
-    assert!(absent.next_packet()?.is_none());
-    assert_eq!(absent.collection_summary().authority().as_str(), "absent");
+    let absent = drain_summary(section_header_with_options(LE, -1, &[]))?;
+    assert_eq!(absent.authority().as_str(), "absent");
 
-    let mut declared = PcapNgReader::new(Cursor::new(pcapng::section_header_with_options(
-        ByteOrder::Little,
+    let declared = drain_summary(section_header_with_options(
+        LE,
         -1,
         &[(
             1,
             b"l2solver:collection:v1:2:2:0000000001:0000000003:0000000004:1",
         )],
-    )))?;
-    assert!(declared.next_packet()?.is_none());
-    let summary = declared.collection_summary();
-    assert_eq!(summary.authority().as_str(), "source_declared");
-    assert_eq!((summary.capture_dropped, summary.interface_dropped), (3, 4));
-    assert_eq!(summary.incomplete_sections, 1);
+    ))?;
+    assert_eq!(declared.authority().as_str(), "source_declared");
+    assert_eq!(
+        (
+            declared.capture_dropped,
+            declared.interface_dropped,
+            declared.incomplete_sections
+        ),
+        (3, 4, 1)
+    );
     Ok(())
 }
 
 #[test]
 fn malformed_duplicate_never_complete_evidence() {
-    for (report, repeated) in [
+    for (text, repeated) in [
         (
             "l2solver:collection:v1:1:1:10:0000000000:0000000000:1",
             false,
@@ -264,11 +243,11 @@ fn malformed_duplicate_never_complete_evidence() {
             true,
         ),
     ] {
-        let mut comments = vec![(1, report.as_bytes())];
+        let mut comments = vec![(1, text.as_bytes())];
         if repeated {
-            comments.push((1, report.as_bytes()));
+            comments.push((1, text.as_bytes()));
         }
-        let bytes = pcapng::section_header_with_options(ByteOrder::Little, -1, &comments);
+        let bytes = section_header_with_options(LE, -1, &comments);
         assert!(matches!(
             PcapNgReader::new(Cursor::new(bytes)),
             Err(Error::InvalidCollectionReport)

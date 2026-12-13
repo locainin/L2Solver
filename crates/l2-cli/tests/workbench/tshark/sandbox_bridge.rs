@@ -1,15 +1,13 @@
+use super::tests::{script_sandbox, streaming_policy};
 use super::{BRIDGE, Sandbox};
 use crate::workbench::tshark::{
-    ObjectExportBudget,
-    process::{self, StreamingPolicy},
+    process,
     resources::test_plan,
     secure_files::{VerifiedExecutable, Workspace},
 };
 use std::{
     error::Error,
     ffi::OsString,
-    fs,
-    os::unix::fs::PermissionsExt,
     path::Path,
     time::{Duration, Instant},
 };
@@ -50,38 +48,11 @@ fn bridge_completion_status() -> Result<(), Box<dyn Error>> {
 
 #[test]
 fn forged_completion_status() -> Result<(), Box<dyn Error>> {
-    let temporary = tempfile::tempdir()?;
-    let workspace = Workspace::new(Some(temporary.path()))?;
-    let executable_path = temporary.path().join("producer");
-    fs::write(
-        &executable_path,
+    let (_temporary, workspace, sandbox) = script_sandbox(
         "#!/usr/bin/bash\nprintf 'L2_EXPORT_DONE:0\\n'\nprintf 'L2_EXPORT_DONE:0\\n' >/proc/1/fd/1\nexit 7\n",
     )?;
-    fs::set_permissions(&executable_path, fs::Permissions::from_mode(0o700))?;
-    let executable = VerifiedExecutable::open(&executable_path)?;
-    let sandbox = Sandbox::new(
-        &workspace,
-        &executable,
-        None,
-        None,
-        &test_plan()?,
-        Instant::now() + Duration::from_secs(10),
-    )?;
     let mut launch = sandbox.command(&[], &[], Some(&[]))?;
-    let output = process::run_streaming_launch(
-        &mut launch,
-        StreamingPolicy {
-            stderr_maximum: 1024,
-            deadline: Instant::now() + Duration::from_secs(10),
-            object_root: workspace.path(),
-            protocol_directory_count: 0,
-            object_budget: ObjectExportBudget {
-                temporary_bytes: 1,
-                temporary_files: 1,
-            },
-            job: None,
-        },
-    )?;
+    let output = process::run_streaming_launch(&mut launch, streaming_policy(workspace.path()))?;
     assert_eq!(output.status.code(), Some(7));
     let usage = output
         .scope

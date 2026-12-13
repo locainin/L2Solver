@@ -11,9 +11,10 @@
 //! validation are later recovery steps
 
 use super::super::discovery::{
-    RecordDiscoveryError, RecordSchemaDiscoverySpace, RecordSchemaHypothesis,
+    RecordDiscoveryError, RecordSchemaDiscoverySpace, RecordSchemaHypothesis, collect_exact,
     discover_record_schemas_from_candidates_observed,
-    discover_record_schemas_from_candidates_with_work,
+    discover_record_schemas_from_candidates_with_work, input_refs, own_inputs,
+    validate_inputs as validate_discovery_inputs, validate_messages as validate_discovery_messages,
 };
 use super::super::{
     ByteField, IntegerField, RecordCount, RecordError, RecordInput, RecordParseReport,
@@ -69,7 +70,7 @@ pub fn propose_record_schema_space(
     limits: RecordSchemaProposalLimits,
 ) -> Result<RecordSchemaProposalReport, RecordDiscoveryError> {
     limits.validate()?;
-    validate_messages(training_messages, held_out_messages, limits)?;
+    validate_discovery_messages(training_messages, held_out_messages, limits.discovery)?;
     let inputs = own_inputs(training_messages)?;
     let input_refs = input_refs(&inputs)?;
     let mut work = None;
@@ -96,14 +97,14 @@ pub fn analyze_record_schemas(
     limits: RecordSchemaProposalLimits,
 ) -> Result<RecordSchemaAnalysisReport, RecordDiscoveryError> {
     limits.validate()?;
-    validate_messages(training_messages, held_out_messages, limits)?;
+    validate_discovery_messages(training_messages, held_out_messages, limits.discovery)?;
     let training_inputs = own_inputs(training_messages)?;
     let held_out_inputs = own_inputs(held_out_messages)?;
     let training_refs = input_refs(&training_inputs)?;
     let held_out_refs = input_refs(&held_out_inputs)?;
     let mut work = None;
     let generated = generate_candidates(training_messages, &training_refs, limits, &[], &mut work)?;
-    analyze_generated_candidates(
+    analyze_generated_candidates_with_observer(
         ProposalInputs {
             training_messages,
             held_out_messages,
@@ -112,8 +113,11 @@ pub fn analyze_record_schemas(
         },
         limits,
         generated,
+        RecordSchemaStrategy::FixedLayout,
+        None,
         &mut work,
     )
+    .map(|(analysis, _)| analysis)
 }
 
 /// Analyze fixed-layout and repeated-boundary schemas as separate bounded strategies
@@ -157,27 +161,13 @@ pub fn analyze_record_schemas_with_repeated_boundaries_and_offsets(
     limits: RecordSchemaProposalLimits,
     training_data_offsets: &[usize],
 ) -> Result<RecordSchemaMultiStrategyAnalysisReport, RecordDiscoveryError> {
-    limits.validate()?;
-    validate_messages(training_messages, held_out_messages, limits)?;
-    validate_training_offsets(training_data_offsets, limits)?;
-    let training_inputs = own_inputs(training_messages)?;
-    let held_out_inputs = own_inputs(held_out_messages)?;
-    let training_refs = input_refs(&training_inputs)?;
-    let held_out_refs = input_refs(&held_out_inputs)?;
-    let mut work = None;
-    analyze_record_schemas_with_repeated_boundaries_and_offsets_validated(
-        ProposalInputs {
-            training_messages,
-            held_out_messages,
-            training_inputs: &training_refs,
-            held_out_inputs: &held_out_refs,
-        },
+    analyze_messages_multi_strategy(
+        training_messages,
+        held_out_messages,
         limits,
         training_data_offsets,
         None,
-        &mut work,
     )
-    .map(|(report, _)| report)
 }
 
 /// Analyze schemas while exposing each strict survivor before report retention
@@ -203,8 +193,24 @@ where
         &[RecordParseReport],
     ) -> ControlFlow<()>,
 {
+    analyze_messages_multi_strategy(
+        training_messages,
+        held_out_messages,
+        limits,
+        training_data_offsets,
+        Some(Box::new(observer)),
+    )
+}
+
+fn analyze_messages_multi_strategy(
+    training_messages: &[&[u8]],
+    held_out_messages: &[&[u8]],
+    limits: RecordSchemaProposalLimits,
+    training_data_offsets: &[usize],
+    observer: Option<Box<SurvivorObserver<'_>>>,
+) -> Result<RecordSchemaMultiStrategyAnalysisReport, RecordDiscoveryError> {
     limits.validate()?;
-    validate_messages(training_messages, held_out_messages, limits)?;
+    validate_discovery_messages(training_messages, held_out_messages, limits.discovery)?;
     validate_training_offsets(training_data_offsets, limits)?;
     let training_inputs = own_inputs(training_messages)?;
     let held_out_inputs = own_inputs(held_out_messages)?;
@@ -220,7 +226,7 @@ where
         },
         limits,
         training_data_offsets,
-        Some(Box::new(observer)),
+        observer,
         &mut work,
     )
     .map(|(report, _)| report)
@@ -240,28 +246,14 @@ pub fn analyze_record_inputs_with_repeated_boundaries_and_offsets(
     training_data_offsets: &[usize],
     work: &mut RecordWorkBudget,
 ) -> Result<RecordSchemaMultiStrategyAnalysisReport, RecordDiscoveryError> {
-    limits.validate()?;
-    validate_input_messages(training_inputs, held_out_inputs, limits)?;
-    validate_training_offsets(training_data_offsets, limits)?;
-    let mut work = Some(work);
-    let input_view_work =
-        charge_input_view_storage(training_inputs.len(), held_out_inputs.len(), &mut work)?;
-    let training_messages = input_views(training_inputs)?;
-    let held_out_messages = input_views(held_out_inputs)?;
-    let (mut report, _) = analyze_record_schemas_with_repeated_boundaries_and_offsets_validated(
-        ProposalInputs {
-            training_messages: &training_messages,
-            held_out_messages: &held_out_messages,
-            training_inputs,
-            held_out_inputs,
-        },
+    analyze_inputs_multi_strategy(
+        training_inputs,
+        held_out_inputs,
         limits,
         training_data_offsets,
+        work,
         None,
-        &mut work,
-    )?;
-    include_shared_view_work(&mut report, input_view_work)?;
-    Ok(report)
+    )
 }
 
 /// Analyze existing inputs with one work budget and expose strict survivors to a gate
@@ -287,14 +279,32 @@ where
         &[RecordParseReport],
     ) -> ControlFlow<()>,
 {
+    analyze_inputs_multi_strategy(
+        training_inputs,
+        held_out_inputs,
+        limits,
+        training_data_offsets,
+        work,
+        Some(Box::new(observer)),
+    )
+}
+
+fn analyze_inputs_multi_strategy(
+    training_inputs: &[&RecordInput<'_>],
+    held_out_inputs: &[&RecordInput<'_>],
+    limits: RecordSchemaProposalLimits,
+    training_data_offsets: &[usize],
+    work: &mut RecordWorkBudget,
+    observer: Option<Box<SurvivorObserver<'_>>>,
+) -> Result<RecordSchemaMultiStrategyAnalysisReport, RecordDiscoveryError> {
     limits.validate()?;
-    validate_input_messages(training_inputs, held_out_inputs, limits)?;
+    validate_discovery_inputs(training_inputs, held_out_inputs, limits.discovery)?;
     validate_training_offsets(training_data_offsets, limits)?;
     let mut work = Some(work);
     let input_view_work =
         charge_input_view_storage(training_inputs.len(), held_out_inputs.len(), &mut work)?;
-    let training_messages = input_views(training_inputs)?;
-    let held_out_messages = input_views(held_out_inputs)?;
+    let training_messages = collect_exact(training_inputs.iter().map(|input| input.bytes()))?;
+    let held_out_messages = collect_exact(held_out_inputs.iter().map(|input| input.bytes()))?;
     let (mut report, _) = analyze_record_schemas_with_repeated_boundaries_and_offsets_validated(
         ProposalInputs {
             training_messages: &training_messages,
@@ -304,7 +314,7 @@ where
         },
         limits,
         training_data_offsets,
-        Some(Box::new(observer)),
+        observer,
         &mut work,
     )?;
     include_shared_view_work(&mut report, input_view_work)?;
@@ -327,6 +337,33 @@ fn include_shared_view_work(
     Ok(())
 }
 
+fn run_fixed_strategy(
+    inputs: ProposalInputs<'_, '_, '_, '_>,
+    limits: RecordSchemaProposalLimits,
+    training_data_offsets: &[usize],
+    observer: Option<&mut SurvivorObserver<'_>>,
+    work: &mut Option<&mut RecordWorkBudget>,
+) -> Result<(RecordSchemaAnalysisReport, bool), RecordDiscoveryError> {
+    let work_start = current_work(work);
+    let generated = generate_candidates(
+        inputs.training_messages,
+        inputs.training_inputs,
+        limits,
+        training_data_offsets,
+        work,
+    )?;
+    let (mut analysis, stopped) = analyze_generated_candidates_with_observer(
+        inputs,
+        limits,
+        generated,
+        RecordSchemaStrategy::FixedLayout,
+        observer,
+        work,
+    )?;
+    analysis.work_bytes = work_delta(work_start, work);
+    Ok((analysis, stopped))
+}
+
 fn analyze_record_schemas_with_repeated_boundaries_and_offsets_validated(
     inputs: ProposalInputs<'_, '_, '_, '_>,
     limits: RecordSchemaProposalLimits,
@@ -335,32 +372,31 @@ fn analyze_record_schemas_with_repeated_boundaries_and_offsets_validated(
     work: &mut Option<&mut RecordWorkBudget>,
 ) -> Result<(RecordSchemaMultiStrategyAnalysisReport, bool), RecordDiscoveryError> {
     let Some((fixed_limits, repeated_limits)) = split_strategy_limits(limits) else {
-        return analyze_fixed_layout_only(
+        let (fixed_layout, stopped) = run_fixed_strategy(
             inputs,
             limits,
             training_data_offsets,
-            &mut observer,
+            observer.as_deref_mut(),
             work,
-        );
+        )?;
+        return Ok((
+            RecordSchemaMultiStrategyAnalysisReport {
+                fixed_layout,
+                fixed_layout_limits: limits,
+                repeated_boundaries: None,
+                repeated_boundary_limits: None,
+            },
+            stopped,
+        ));
     };
 
-    let fixed_work_start = current_work(work);
-    let fixed_generated = generate_candidates(
-        inputs.training_messages,
-        inputs.training_inputs,
-        fixed_limits,
-        training_data_offsets,
-        work,
-    )?;
-    let (mut fixed_layout, fixed_stopped) = analyze_generated_candidates_with_observer(
+    let (fixed_layout, fixed_stopped) = run_fixed_strategy(
         inputs,
         fixed_limits,
-        fixed_generated,
-        RecordSchemaStrategy::FixedLayout,
+        training_data_offsets,
         observer.as_deref_mut(),
         work,
     )?;
-    fixed_layout.work_bytes = work_delta(fixed_work_start, work);
     if fixed_stopped {
         return Ok((
             RecordSchemaMultiStrategyAnalysisReport {
@@ -398,58 +434,6 @@ fn analyze_record_schemas_with_repeated_boundaries_and_offsets_validated(
         },
         repeated_stopped,
     ))
-}
-
-fn analyze_fixed_layout_only(
-    inputs: ProposalInputs<'_, '_, '_, '_>,
-    limits: RecordSchemaProposalLimits,
-    training_data_offsets: &[usize],
-    observer: &mut Option<Box<SurvivorObserver<'_>>>,
-    work: &mut Option<&mut RecordWorkBudget>,
-) -> Result<(RecordSchemaMultiStrategyAnalysisReport, bool), RecordDiscoveryError> {
-    let work_start = current_work(work);
-    let generated = generate_candidates(
-        inputs.training_messages,
-        inputs.training_inputs,
-        limits,
-        training_data_offsets,
-        work,
-    )?;
-    let (mut fixed_layout, stopped_by_observer) = analyze_generated_candidates_with_observer(
-        inputs,
-        limits,
-        generated,
-        RecordSchemaStrategy::FixedLayout,
-        observer.as_deref_mut(),
-        work,
-    )?;
-    fixed_layout.work_bytes = work_delta(work_start, work);
-    Ok((
-        RecordSchemaMultiStrategyAnalysisReport {
-            fixed_layout,
-            fixed_layout_limits: limits,
-            repeated_boundaries: None,
-            repeated_boundary_limits: None,
-        },
-        stopped_by_observer,
-    ))
-}
-
-fn analyze_generated_candidates(
-    inputs: ProposalInputs<'_, '_, '_, '_>,
-    limits: RecordSchemaProposalLimits,
-    generated: CandidateGeneration,
-    work: &mut Option<&mut RecordWorkBudget>,
-) -> Result<RecordSchemaAnalysisReport, RecordDiscoveryError> {
-    analyze_generated_candidates_with_observer(
-        inputs,
-        limits,
-        generated,
-        RecordSchemaStrategy::FixedLayout,
-        None,
-        work,
-    )
-    .map(|(analysis, _)| analysis)
 }
 
 fn analyze_generated_candidates_with_observer(
@@ -724,6 +708,7 @@ impl SupportedPairCollection {
     }
 }
 
+#[derive(Default)]
 struct LengthFields {
     fields: Vec<IntegerField>,
     data_offsets: Vec<usize>,
@@ -827,6 +812,32 @@ struct SupportedSchemaIter<'a> {
 }
 
 impl SupportedSchemaIter<'_> {
+    fn push_row(
+        &mut self,
+        length_index: usize,
+        pair_index: usize,
+        data_offset: usize,
+        work: &mut Option<&mut RecordWorkBudget>,
+    ) -> Result<(), RecordDiscoveryError> {
+        charge_proposal_work(
+            work,
+            std::mem::size_of::<Reverse<(usize, usize, usize, usize)>>(),
+        )?;
+        self.rows.push(Reverse((
+            usize::from(
+                self.priority_data_offsets
+                    .binary_search(&data_offset)
+                    .is_err(),
+            ),
+            length_index
+                .checked_add(pair_index)
+                .ok_or(RecordDiscoveryError::InvalidLimits)?,
+            length_index,
+            pair_index,
+        )));
+        Ok(())
+    }
+
     fn try_next(
         &mut self,
         work: &mut Option<&mut RecordWorkBudget>,
@@ -855,22 +866,7 @@ impl SupportedSchemaIter<'_> {
             .ok_or(RecordDiscoveryError::InvalidLimits)?;
         if let Some(next_pair_index) = first_compatible_pair(self.pairs, length, next_start, work)?
         {
-            charge_proposal_work(
-                work,
-                std::mem::size_of::<Reverse<(usize, usize, usize, usize)>>(),
-            )?;
-            self.rows.push(Reverse((
-                usize::from(
-                    self.priority_data_offsets
-                        .binary_search(&length.data_offset)
-                        .is_err(),
-                ),
-                length_index
-                    .checked_add(next_pair_index)
-                    .ok_or(RecordDiscoveryError::InvalidLimits)?,
-                length_index,
-                next_pair_index,
-            )));
+            self.push_row(length_index, next_pair_index, length.data_offset, work)?;
         }
         Ok(Some(RecordSchema {
             records_offset: *self
@@ -917,22 +913,7 @@ impl SupportedSchemaIter<'_> {
                 .lengths
                 .get(length_index)
                 .ok_or(RecordDiscoveryError::InvalidLimits)?;
-            charge_proposal_work(
-                work,
-                std::mem::size_of::<Reverse<(usize, usize, usize, usize)>>(),
-            )?;
-            self.rows.push(Reverse((
-                usize::from(
-                    self.priority_data_offsets
-                        .binary_search(&length.data_offset)
-                        .is_err(),
-                ),
-                length_index
-                    .checked_add(pair_index)
-                    .ok_or(RecordDiscoveryError::InvalidLimits)?,
-                length_index,
-                pair_index,
-            )));
+            self.push_row(length_index, pair_index, length.data_offset, work)?;
         }
         self.initialized = true;
         Ok(())
@@ -1206,21 +1187,8 @@ fn candidate_field_domains(
     })
 }
 
-const fn empty_length_fields() -> LengthFields {
-    LengthFields {
-        fields: Vec::new(),
-        data_offsets: Vec::new(),
-        meanings: Vec::new(),
-        supported: Vec::new(),
-        record_ranges: Vec::new(),
-        view_groups: Vec::new(),
-        group_view_count: 0,
-        has_repeated_boundaries: false,
-        omitted_record_views: 0,
-        examined_checks: 0,
-        omitted_checks: 0,
-        work_limit_reached: false,
-    }
+fn empty_length_fields() -> LengthFields {
+    LengthFields::default()
 }
 
 fn finish_candidate_generation(
@@ -1321,102 +1289,6 @@ fn candidate_space(
     })
 }
 
-fn validate_messages(
-    training_messages: &[&[u8]],
-    held_out_messages: &[&[u8]],
-    limits: RecordSchemaProposalLimits,
-) -> Result<(), RecordDiscoveryError> {
-    validate_message_count(training_messages.len(), held_out_messages.len(), limits)?;
-
-    validate_message_lengths(
-        training_messages
-            .iter()
-            .chain(held_out_messages)
-            .map(|message| message.len()),
-        limits,
-    )
-}
-
-fn validate_input_messages(
-    training_inputs: &[&RecordInput<'_>],
-    held_out_inputs: &[&RecordInput<'_>],
-    limits: RecordSchemaProposalLimits,
-) -> Result<(), RecordDiscoveryError> {
-    validate_message_count(training_inputs.len(), held_out_inputs.len(), limits)?;
-    validate_message_lengths(
-        training_inputs
-            .iter()
-            .chain(held_out_inputs)
-            .map(|input| input.bytes().len()),
-        limits,
-    )
-}
-
-fn validate_message_count(
-    training_count: usize,
-    held_out_count: usize,
-    limits: RecordSchemaProposalLimits,
-) -> Result<(), RecordDiscoveryError> {
-    if training_count == 0 {
-        return Err(RecordDiscoveryError::NoTrainingMessages {
-            held_out: held_out_count,
-        });
-    }
-    let message_count = training_count.checked_add(held_out_count).ok_or(
-        RecordDiscoveryError::TooManyMessages {
-            count: usize::MAX,
-            maximum: limits.discovery.max_messages,
-        },
-    )?;
-    if message_count > limits.discovery.max_messages {
-        return Err(RecordDiscoveryError::TooManyMessages {
-            count: message_count,
-            maximum: limits.discovery.max_messages,
-        });
-    }
-    if message_count > limits.discovery.record_limits.max_records {
-        return Err(RecordDiscoveryError::RecordOperation(
-            RecordError::TooManyRecords {
-                count: u64::try_from(message_count).unwrap_or(u64::MAX),
-                maximum: limits.discovery.record_limits.max_records,
-            },
-        ));
-    }
-    Ok(())
-}
-
-fn validate_message_lengths(
-    message_lengths: impl Iterator<Item = usize>,
-    limits: RecordSchemaProposalLimits,
-) -> Result<(), RecordDiscoveryError> {
-    let mut total_bytes = 0_usize;
-    for message_length in message_lengths {
-        if message_length > limits.discovery.record_limits.max_input_bytes {
-            return Err(RecordDiscoveryError::RecordOperation(
-                RecordError::InputTooLarge {
-                    length: message_length,
-                    maximum: limits.discovery.record_limits.max_input_bytes,
-                },
-            ));
-        }
-        total_bytes = total_bytes.checked_add(message_length).ok_or(
-            RecordDiscoveryError::RecordOperation(RecordError::InputTooLarge {
-                length: usize::MAX,
-                maximum: limits.discovery.record_limits.max_input_bytes,
-            }),
-        )?;
-        if total_bytes > limits.discovery.record_limits.max_input_bytes {
-            return Err(RecordDiscoveryError::RecordOperation(
-                RecordError::InputTooLarge {
-                    length: total_bytes,
-                    maximum: limits.discovery.record_limits.max_input_bytes,
-                },
-            ));
-        }
-    }
-    Ok(())
-}
-
 const fn validate_training_offsets(
     offsets: &[usize],
     limits: RecordSchemaProposalLimits,
@@ -1443,39 +1315,6 @@ fn charge_input_view_storage(
             .map_err(RecordDiscoveryError::RecordOperation)?;
     }
     Ok(view_storage)
-}
-
-fn own_inputs<'bytes>(
-    messages: &[&'bytes [u8]],
-) -> Result<Vec<RecordInput<'bytes>>, RecordDiscoveryError> {
-    let mut inputs = Vec::new();
-    inputs
-        .try_reserve_exact(messages.len())
-        .map_err(|_| allocation_error())?;
-    inputs.extend(messages.iter().map(|message| RecordInput::new(message)));
-    Ok(inputs)
-}
-
-fn input_refs<'inputs, 'bytes>(
-    inputs: &'inputs [RecordInput<'bytes>],
-) -> Result<Vec<&'inputs RecordInput<'bytes>>, RecordDiscoveryError> {
-    let mut references = Vec::new();
-    references
-        .try_reserve_exact(inputs.len())
-        .map_err(|_| allocation_error())?;
-    references.extend(inputs.iter());
-    Ok(references)
-}
-
-fn input_views<'bytes>(
-    inputs: &[&RecordInput<'bytes>],
-) -> Result<Vec<&'bytes [u8]>, RecordDiscoveryError> {
-    let mut views = Vec::new();
-    views
-        .try_reserve_exact(inputs.len())
-        .map_err(|_| allocation_error())?;
-    views.extend(inputs.iter().map(|input| input.bytes()));
-    Ok(views)
 }
 
 fn byte_field_candidates(

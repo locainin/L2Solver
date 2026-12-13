@@ -116,6 +116,73 @@ struct CandidateParameters {
     parser_format: crate::artifact::ArtifactValidationFormat,
 }
 
+trait CandidateEvaluator<T, E> {
+    fn evaluate(
+        &mut self,
+        context: &RelationalTransformEvaluationContext<'_>,
+        candidate: &RelationalTransformCandidate,
+        discovery_outputs: &[RelationalAppliedOutput],
+        heldout_outputs: &[RelationalAppliedOutput],
+    ) -> Result<RelationalCandidateEvaluation<T>, E>;
+}
+
+impl<T, E, F> CandidateEvaluator<T, E> for F
+where
+    F: FnMut(
+        &RelationalTransformEvaluationContext<'_>,
+        &RelationalTransformCandidate,
+        &[RelationalAppliedOutput],
+        &[RelationalAppliedOutput],
+    ) -> Result<RelationalCandidateEvaluation<T>, E>,
+{
+    fn evaluate(
+        &mut self,
+        context: &RelationalTransformEvaluationContext<'_>,
+        candidate: &RelationalTransformCandidate,
+        discovery_outputs: &[RelationalAppliedOutput],
+        heldout_outputs: &[RelationalAppliedOutput],
+    ) -> Result<RelationalCandidateEvaluation<T>, E> {
+        self(context, candidate, discovery_outputs, heldout_outputs)
+    }
+}
+
+fn checked_inc(
+    slot: &mut usize,
+    amount: usize,
+    msg: &'static str,
+) -> Result<(), RelationalTransformError> {
+    *slot = slot
+        .checked_add(amount)
+        .ok_or(RelationalTransformError::InvalidPlan(msg))?;
+    Ok(())
+}
+
+fn reserve_vec<T>(values: &mut Vec<T>, additional: usize) -> Result<(), RelationalTransformError> {
+    values
+        .try_reserve(additional)
+        .map_err(|_| RelationalTransformError::AllocationFailed)
+}
+
+fn reserve_exact_vec<T>(
+    values: &mut Vec<T>,
+    additional: usize,
+) -> Result<(), RelationalTransformError> {
+    values
+        .try_reserve_exact(additional)
+        .map_err(|_| RelationalTransformError::AllocationFailed)
+}
+
+const fn group_pair_count(
+    seed_count: usize,
+    start: usize,
+    end: usize,
+    same_family: usize,
+) -> usize {
+    seed_count
+        .saturating_mul(end - start)
+        .saturating_sub(same_family)
+}
+
 fn candidate_parameters(
     plan: &RelationalTransformPlan,
 ) -> Result<Vec<CandidateParameters>, RelationalTransformError> {
@@ -124,9 +191,7 @@ fn candidate_parameters(
     while parameters.len() < plan.limits.max_candidates {
         match position.next(plan)? {
             Some(cursor::ParameterAction::Candidate(_, parameter)) => {
-                parameters
-                    .try_reserve(1)
-                    .map_err(|_| RelationalTransformError::AllocationFailed)?;
+                reserve_vec(&mut parameters, 1)?;
                 parameters.push(parameter);
             }
             Some(cursor::ParameterAction::Alias) => {}
@@ -356,46 +421,41 @@ impl PairDomain {
     }
 
     fn relative_aligned_pair_count(&self, rank: RelativeStartRank) -> usize {
-        let Some(seed_group) = self
-            .seed_groups
-            .binary_search_by_key(&rank, |group| group.relative_start)
-            .ok()
-            .and_then(|index| self.seed_groups.get(index))
-        else {
-            return 0;
-        };
-        let Some(payload_group) = self
-            .payload_group(rank)
-            .and_then(|index| self.payload_groups.get(index))
-        else {
-            return 0;
-        };
-        seed_group
-            .count
-            .saturating_mul(payload_group.end - payload_group.start)
-            .saturating_sub(seed_group.same_family_count)
+        self.relative_group_pair(rank).map_or(0, |(seed, payload)| {
+            group_pair_count(
+                seed.count,
+                payload.start,
+                payload.end,
+                seed.same_family_count,
+            )
+        })
     }
 
     fn aligned_pair_count(&self, rank: RelativeStartRank) -> usize {
-        let Some(seed_group) = self
+        self.relative_group_pair(rank).map_or(0, |(seed, payload)| {
+            group_pair_count(
+                seed.count,
+                payload.start,
+                payload.end,
+                seed.same_family_count,
+            )
+            .saturating_sub(seed.header_pair_count)
+        })
+    }
+
+    fn relative_group_pair(
+        &self,
+        rank: RelativeStartRank,
+    ) -> Option<(&SeedRankGroup, &PayloadRankGroup)> {
+        let seed = self
             .seed_groups
             .binary_search_by_key(&rank, |group| group.relative_start)
             .ok()
-            .and_then(|index| self.seed_groups.get(index))
-        else {
-            return 0;
-        };
-        let Some(payload_group) = self
+            .and_then(|index| self.seed_groups.get(index))?;
+        let payload = self
             .payload_group(rank)
-            .and_then(|index| self.payload_groups.get(index))
-        else {
-            return 0;
-        };
-        seed_group
-            .count
-            .saturating_mul(payload_group.end - payload_group.start)
-            .saturating_sub(seed_group.same_family_count)
-            .saturating_sub(seed_group.header_pair_count)
+            .and_then(|index| self.payload_groups.get(index))?;
+        Some((seed, payload))
     }
 
     fn header_aligned_pair_count(
@@ -403,7 +463,7 @@ impl PairDomain {
         relative_start: RelativeStartRank,
         header_start: HeaderStartRank,
     ) -> usize {
-        let Some(seed_group) = self
+        let Some(seed) = self
             .seed_header_groups
             .binary_search_by_key(&(relative_start, header_start), |group| {
                 (group.relative_start, group.header_start)
@@ -413,16 +473,18 @@ impl PairDomain {
         else {
             return 0;
         };
-        let Some(payload_group) = self
+        let Some(payload) = self
             .header_group(relative_start, header_start)
             .and_then(|index| self.payload_header_groups.get(index))
         else {
             return 0;
         };
-        seed_group
-            .count
-            .saturating_mul(payload_group.end - payload_group.start)
-            .saturating_sub(seed_group.same_family_count)
+        group_pair_count(
+            seed.count,
+            payload.start,
+            payload.end,
+            seed.same_family_count,
+        )
     }
 
     fn next_payload_order(
@@ -492,9 +554,7 @@ fn ranked_seed_families(
     families: &[PayloadFamilyIndex<'_>],
 ) -> Result<Vec<RankedLocatorFamily>, RelationalTransformError> {
     let mut seeds = Vec::new();
-    seeds
-        .try_reserve_exact(candidates.len())
-        .map_err(|_| RelationalTransformError::AllocationFailed)?;
+    reserve_exact_vec(&mut seeds, candidates.len())?;
     for candidate in candidates {
         let rank = locator_start_rank(candidate);
         let index = families.partition_point(|family| {
@@ -518,14 +578,13 @@ fn ranked_payload_locators(
     candidates: &[LocatorCandidate],
 ) -> Result<Vec<RankedPayloadLocator>, RelationalTransformError> {
     let mut payloads = Vec::new();
-    payloads
-        .try_reserve_exact(
-            candidates
-                .iter()
-                .filter(|candidate| candidate.anchor_seed_index.is_none())
-                .count(),
-        )
-        .map_err(|_| RelationalTransformError::AllocationFailed)?;
+    reserve_exact_vec(
+        &mut payloads,
+        candidates
+            .iter()
+            .filter(|candidate| candidate.anchor_seed_index.is_none())
+            .count(),
+    )?;
     for (candidate_index, candidate) in candidates.iter().enumerate() {
         if candidate.anchor_seed_index.is_some() {
             continue;
@@ -555,68 +614,57 @@ const fn header_start_rank(candidate: &LocatorCandidate) -> HeaderStartRank {
     )
 }
 
-fn payload_rank_groups(
+fn group_payload_runs<K: Copy + Eq, G>(
     payloads: &[RankedPayloadLocator],
-) -> Result<Vec<PayloadRankGroup>, RelationalTransformError> {
+    key: impl Fn(&RankedPayloadLocator) -> K,
+    build: impl Fn(K, usize, usize) -> G,
+) -> Result<Vec<G>, RelationalTransformError> {
     let mut groups = Vec::new();
     let Some(first) = payloads.first() else {
         return Ok(groups);
     };
-    groups
-        .try_reserve(payloads.len())
-        .map_err(|_| RelationalTransformError::AllocationFailed)?;
-    let mut current_rank = first.relative_start;
-    let mut group_start = 0;
-    for (ordered_index, candidate) in payloads.iter().enumerate().skip(1) {
-        if candidate.relative_start != current_rank {
-            groups.push(PayloadRankGroup {
-                relative_start: current_rank,
-                start: group_start,
-                end: ordered_index,
-            });
-            current_rank = candidate.relative_start;
-            group_start = ordered_index;
+    reserve_vec(&mut groups, payloads.len())?;
+    let mut current = key(first);
+    let mut start = 0;
+    for (index, candidate) in payloads.iter().enumerate().skip(1) {
+        let next = key(candidate);
+        if next != current {
+            groups.push(build(current, start, index));
+            current = next;
+            start = index;
         }
     }
-    groups.push(PayloadRankGroup {
-        relative_start: current_rank,
-        start: group_start,
-        end: payloads.len(),
-    });
+    groups.push(build(current, start, payloads.len()));
     Ok(groups)
+}
+
+fn payload_rank_groups(
+    payloads: &[RankedPayloadLocator],
+) -> Result<Vec<PayloadRankGroup>, RelationalTransformError> {
+    group_payload_runs(
+        payloads,
+        |candidate| candidate.relative_start,
+        |relative_start, start, end| PayloadRankGroup {
+            relative_start,
+            start,
+            end,
+        },
+    )
 }
 
 fn payload_header_groups(
     payloads: &[RankedPayloadLocator],
 ) -> Result<Vec<PayloadHeaderGroup>, RelationalTransformError> {
-    let mut groups = Vec::new();
-    let Some(first) = payloads.first() else {
-        return Ok(groups);
-    };
-    groups
-        .try_reserve(payloads.len())
-        .map_err(|_| RelationalTransformError::AllocationFailed)?;
-    let mut current_key = (first.relative_start, first.header_start);
-    let mut group_start = 0;
-    for (ordered_index, candidate) in payloads.iter().enumerate().skip(1) {
-        let candidate_key = (candidate.relative_start, candidate.header_start);
-        if candidate_key != current_key {
-            groups.push(PayloadHeaderGroup {
-                relative_start: current_key.0,
-                header_start: current_key.1,
-                start: group_start,
-                end: ordered_index,
-            });
-            current_key = candidate_key;
-            group_start = ordered_index;
-        }
-    }
-    groups.push(PayloadHeaderGroup {
-        relative_start: current_key.0,
-        header_start: current_key.1,
-        start: group_start,
-        end: payloads.len(),
-    });
+    let mut groups = group_payload_runs(
+        payloads,
+        |candidate| (candidate.relative_start, candidate.header_start),
+        |(relative_start, header_start), start, end| PayloadHeaderGroup {
+            relative_start,
+            header_start,
+            start,
+            end,
+        },
+    )?;
     groups.sort_unstable_by_key(|group| (group.relative_start, group.header_start));
     Ok(groups)
 }
@@ -626,9 +674,7 @@ fn payload_family_index<'a>(
     candidates: &'a [LocatorCandidate],
 ) -> Result<Vec<PayloadFamilyIndex<'a>>, RelationalTransformError> {
     let mut families = Vec::new();
-    families
-        .try_reserve_exact(payloads.len())
-        .map_err(|_| RelationalTransformError::AllocationFailed)?;
+    reserve_exact_vec(&mut families, payloads.len())?;
     for (ordered_index, candidate) in payloads.iter().enumerate() {
         families.push(PayloadFamilyIndex {
             selector: &candidates
@@ -666,51 +712,52 @@ fn seed_rank_groups(
     Ok(groups)
 }
 
+fn group_seed_runs<K: Copy + Ord, G>(
+    seeds: &[RankedLocatorFamily],
+    key: impl Fn(&RankedLocatorFamily) -> K,
+    build: impl Fn(K, usize, usize) -> G,
+) -> Result<Vec<G>, RelationalTransformError> {
+    let mut ordered = Vec::new();
+    reserve_exact_vec(&mut ordered, seeds.len())?;
+    ordered.extend_from_slice(seeds);
+    ordered.sort_unstable_by_key(&key);
+    let mut groups = Vec::new();
+    reserve_vec(&mut groups, ordered.len())?;
+    let mut current = None;
+    let mut count = 0_usize;
+    let mut same_family = 0_usize;
+    for seed in ordered {
+        let next = key(&seed);
+        if let Some(prev) = current
+            && prev != next
+        {
+            groups.push(build(prev, count, same_family));
+            count = 0;
+            same_family = 0;
+        }
+        current = Some(next);
+        count = count.saturating_add(1);
+        same_family = same_family.saturating_add(usize::from(seed.same_family_payload.is_some()));
+    }
+    if let Some(prev) = current {
+        groups.push(build(prev, count, same_family));
+    }
+    Ok(groups)
+}
+
 fn relative_seed_groups(
     seeds: &[RankedLocatorFamily],
 ) -> Result<Vec<SeedRankGroup>, RelationalTransformError> {
-    let mut ordered_seeds = Vec::new();
-    ordered_seeds
-        .try_reserve_exact(seeds.len())
-        .map_err(|_| RelationalTransformError::AllocationFailed)?;
-    ordered_seeds.extend_from_slice(seeds);
-    ordered_seeds.sort_unstable_by_key(|seed| seed.relative_start);
-
-    let mut groups = Vec::new();
-    groups
-        .try_reserve(ordered_seeds.len())
-        .map_err(|_| RelationalTransformError::AllocationFailed)?;
-    let mut current_rank = None;
-    let mut count = 0_usize;
-    let mut same_family_count = 0_usize;
-    for seed in ordered_seeds {
-        if current_rank.is_some_and(|rank| rank != seed.relative_start) {
-            if let Some(relative_start) = current_rank {
-                groups.push(SeedRankGroup {
-                    relative_start,
-                    count,
-                    same_family_count,
-                    header_pair_count: 0,
-                });
-            }
-            count = 0;
-            same_family_count = 0;
-        }
-        current_rank = Some(seed.relative_start);
-        count = count.saturating_add(1);
-        if seed.same_family_payload.is_some() {
-            same_family_count = same_family_count.saturating_add(1);
-        }
-    }
-    if let Some(relative_start) = current_rank {
-        groups.push(SeedRankGroup {
+    group_seed_runs(
+        seeds,
+        |seed| seed.relative_start,
+        |relative_start, count, same_family_count| SeedRankGroup {
             relative_start,
             count,
             same_family_count,
             header_pair_count: 0,
-        });
-    }
-    Ok(groups)
+        },
+    )
 }
 
 fn count_specific_header_pairs(
@@ -720,45 +767,41 @@ fn count_specific_header_pairs(
     payload_header_groups: &[PayloadHeaderGroup],
 ) {
     for seed_group in seed_groups {
-        let Some(payload_group_index) = payload_groups
+        let Some(payload_group) = payload_groups
             .binary_search_by_key(&seed_group.relative_start, |group| group.relative_start)
             .ok()
+            .and_then(|index| payload_groups.get(index))
         else {
             continue;
         };
-        let Some(payload_group) = payload_groups.get(payload_group_index) else {
-            continue;
-        };
-        let relative_pair_count = seed_group
-            .count
-            .saturating_mul(payload_group.end - payload_group.start)
-            .saturating_sub(seed_group.same_family_count);
-        let mut header_group_index = seed_header_groups
+        let relative_pair_count = group_pair_count(
+            seed_group.count,
+            payload_group.start,
+            payload_group.end,
+            seed_group.same_family_count,
+        );
+        let mut header_index = seed_header_groups
             .partition_point(|group| group.relative_start < seed_group.relative_start);
-        while let Some(seed_header_group) = seed_header_groups.get(header_group_index)
-            && seed_header_group.relative_start == seed_group.relative_start
+        while let Some(seed_header) = seed_header_groups.get(header_index)
+            && seed_header.relative_start == seed_group.relative_start
         {
-            header_group_index = header_group_index.saturating_add(1);
-            let Some(payload_header_group_index) = payload_header_groups
+            header_index = header_index.saturating_add(1);
+            let Some(payload_header) = payload_header_groups
                 .binary_search_by_key(
-                    &(
-                        seed_header_group.relative_start,
-                        seed_header_group.header_start,
-                    ),
+                    &(seed_header.relative_start, seed_header.header_start),
                     |group| (group.relative_start, group.header_start),
                 )
                 .ok()
+                .and_then(|index| payload_header_groups.get(index))
             else {
                 continue;
             };
-            let Some(payload_header_group) = payload_header_groups.get(payload_header_group_index)
-            else {
-                continue;
-            };
-            let header_pair_count = seed_header_group
-                .count
-                .saturating_mul(payload_header_group.end - payload_header_group.start)
-                .saturating_sub(seed_header_group.same_family_count);
+            let header_pair_count = group_pair_count(
+                seed_header.count,
+                payload_header.start,
+                payload_header.end,
+                seed_header.same_family_count,
+            );
             if header_pair_count > 0 && header_pair_count < relative_pair_count {
                 seed_group.header_pair_count = seed_group
                     .header_pair_count
@@ -771,56 +814,22 @@ fn count_specific_header_pairs(
 fn seed_header_groups(
     seeds: &[RankedLocatorFamily],
 ) -> Result<Vec<SeedHeaderGroup>, RelationalTransformError> {
-    let mut ordered_seeds = Vec::new();
-    ordered_seeds
-        .try_reserve_exact(seeds.len())
-        .map_err(|_| RelationalTransformError::AllocationFailed)?;
-    ordered_seeds.extend_from_slice(seeds);
-    ordered_seeds.sort_unstable_by_key(|seed| (seed.relative_start, seed.header_start));
-
-    let mut groups = Vec::new();
-    groups
-        .try_reserve(ordered_seeds.len())
-        .map_err(|_| RelationalTransformError::AllocationFailed)?;
-    let mut current_key = None;
-    let mut count = 0_usize;
-    let mut same_family_count = 0_usize;
-    for seed in ordered_seeds {
-        let key = (seed.relative_start, seed.header_start);
-        if current_key.is_some_and(|current| current != key) {
-            if let Some((relative_start, header_start)) = current_key {
-                groups.push(SeedHeaderGroup {
-                    relative_start,
-                    header_start,
-                    count,
-                    same_family_count,
-                });
-            }
-            count = 0;
-            same_family_count = 0;
-        }
-        current_key = Some(key);
-        count = count.saturating_add(1);
-        if seed.same_family_payload.is_some() {
-            same_family_count = same_family_count.saturating_add(1);
-        }
-    }
-    if let Some((relative_start, header_start)) = current_key {
-        groups.push(SeedHeaderGroup {
+    group_seed_runs(
+        seeds,
+        |seed| (seed.relative_start, seed.header_start),
+        |(relative_start, header_start), count, same_family_count| SeedHeaderGroup {
             relative_start,
             header_start,
             count,
             same_family_count,
-        });
-    }
-    Ok(groups)
+        },
+    )
 }
 
 impl RankedPairStream {
     fn new(domain: &PairDomain, kind: PairStreamKind) -> Result<Self, RelationalTransformError> {
         let mut rows = Vec::new();
-        rows.try_reserve_exact(domain.seeds.len())
-            .map_err(|_| RelationalTransformError::AllocationFailed)?;
+        reserve_exact_vec(&mut rows, domain.seeds.len())?;
         let mut pending = BinaryHeap::new();
         pending
             .try_reserve(domain.seeds.len())
@@ -1018,21 +1027,21 @@ impl<'history, T> SearchState<'history, T> {
         if let Some(history) = self.history.as_deref_mut()
             && !history.record_rejection(rule)
         {
-            self.history_recording_omissions = self
-                .history_recording_omissions
-                .checked_add(1)
-                .ok_or(RelationalTransformError::InvalidPlan(
-                    "relational history omission count overflowed",
-                ))?;
+            checked_inc(
+                &mut self.history_recording_omissions,
+                1,
+                "relational history omission count overflowed",
+            )?;
         }
         Ok(())
     }
 
     fn record_prefix_reuse(&mut self) -> Result<(), RelationalTransformError> {
-        self.prefix_probe_cache_reuses = self.prefix_probe_cache_reuses.checked_add(1).ok_or(
-            RelationalTransformError::InvalidPlan("prefix probe reuse count overflowed"),
-        )?;
-        Ok(())
+        checked_inc(
+            &mut self.prefix_probe_cache_reuses,
+            1,
+            "prefix probe reuse count overflowed",
+        )
     }
 
     const fn record_probe_completion(&mut self, outcome: PrefixProbeOutcome) {
@@ -1195,22 +1204,14 @@ where
     )
 }
 
-fn infer_with_evaluator<T, E, F>(
+fn infer_with_evaluator<T, E, F: CandidateEvaluator<T, E>>(
     samples: &[RelationalRecordSample<'_>],
     plan: &RelationalTransformPlan,
     job: Option<&Job>,
     settings: SearchSettings,
     mut history: Option<&mut RelationalReplayHistory>,
     evaluator: &mut F,
-) -> Result<RelationalCandidateEvaluationReport<T>, RelationalEvaluationError<E>>
-where
-    F: FnMut(
-        &RelationalTransformEvaluationContext<'_>,
-        &RelationalTransformCandidate,
-        &[RelationalAppliedOutput],
-        &[RelationalAppliedOutput],
-    ) -> Result<RelationalCandidateEvaluation<T>, E>,
-{
+) -> Result<RelationalCandidateEvaluationReport<T>, RelationalEvaluationError<E>> {
     if let Some(job) = job {
         job.check_cancelled()
             .map_err(RelationalTransformError::from)?;
@@ -1306,7 +1307,7 @@ fn prepare_search(
     })
 }
 
-fn search_candidates<'history, T, E, F>(
+fn search_candidates<'history, T, E, F: CandidateEvaluator<T, E>>(
     samples: &[RelationalRecordSample<'_>],
     plan: &RelationalTransformPlan,
     job: Option<&Job>,
@@ -1314,15 +1315,7 @@ fn search_candidates<'history, T, E, F>(
     settings: SearchSettings,
     history: Option<&'history mut RelationalReplayHistory>,
     evaluator: &mut F,
-) -> Result<SearchState<'history, T>, RelationalEvaluationError<E>>
-where
-    F: FnMut(
-        &RelationalTransformEvaluationContext<'_>,
-        &RelationalTransformCandidate,
-        &[RelationalAppliedOutput],
-        &[RelationalAppliedOutput],
-    ) -> Result<RelationalCandidateEvaluation<T>, E>,
-{
+) -> Result<SearchState<'history, T>, RelationalEvaluationError<E>> {
     let mut search = SearchState::new(history);
     search.prefix_probe_complete = false;
     search.locator_candidates_examined =
@@ -1413,10 +1406,10 @@ impl SearchContext<'_, '_> {
         search: &mut SearchState<'_, T>,
         anchored: &AnchoredPayloadSearch,
     ) -> Result<(), RelationalTransformError> {
-        search.work_bytes = search.work_bytes.checked_add(anchored.work_bytes).ok_or(
-            RelationalTransformError::InvalidPlan(
-                "relational work accounting overflowed during anchor observation",
-            ),
+        checked_inc(
+            &mut search.work_bytes,
+            anchored.work_bytes,
+            "relational work accounting overflowed during anchor observation",
         )?;
         if search.work_bytes > self.anchor_work_limit {
             return Err(RelationalTransformError::InvalidPlan(
@@ -1458,9 +1451,8 @@ impl SearchContext<'_, '_> {
             &mut check_cancelled,
         )?;
         let mut absolute_payloads = std::mem::take(&mut self.prepared.payload_locators);
-        absolute_payloads
-            .try_reserve(absolute_limit.saturating_sub(absolute_payloads.len()))
-            .map_err(|_| RelationalTransformError::AllocationFailed)?;
+        let additional = absolute_limit.saturating_sub(absolute_payloads.len());
+        reserve_vec(&mut absolute_payloads, additional)?;
         for candidate in expanded_absolute_payloads {
             if absolute_payloads.len() == absolute_limit {
                 break;
@@ -1471,9 +1463,7 @@ impl SearchContext<'_, '_> {
                 absolute_payloads.push(candidate);
             }
         }
-        absolute_payloads
-            .try_reserve(anchored.candidates.len())
-            .map_err(|_| RelationalTransformError::AllocationFailed)?;
+        reserve_vec(&mut absolute_payloads, anchored.candidates.len())?;
         absolute_payloads.extend(anchored.candidates);
         self.prepared.payload_locators = absolute_payloads;
         self.prepared.absolute_locators_complete =
@@ -1493,19 +1483,11 @@ impl SearchContext<'_, '_> {
         Ok(())
     }
 
-    fn search_all<T, E, F>(
+    fn search_all<T, E, F: CandidateEvaluator<T, E>>(
         &mut self,
         search: &mut SearchState<'_, T>,
         evaluator: &mut F,
-    ) -> Result<(), RelationalEvaluationError<E>>
-    where
-        F: FnMut(
-            &RelationalTransformEvaluationContext<'_>,
-            &RelationalTransformCandidate,
-            &[RelationalAppliedOutput],
-            &[RelationalAppliedOutput],
-        ) -> Result<RelationalCandidateEvaluation<T>, E>,
-    {
+    ) -> Result<(), RelationalEvaluationError<E>> {
         if search.work_bytes >= self.plan.limits.max_work_bytes {
             stop_for_work_limit(search, false).map_err(RelationalEvaluationError::Search)?;
             return Ok(());
@@ -1531,19 +1513,11 @@ impl SearchContext<'_, '_> {
         self.search_anchored_pairs(search, &initial.pre_evaluated, evaluator)
     }
 
-    fn search_initial_pair_window<T, E, F>(
+    fn search_initial_pair_window<T, E, F: CandidateEvaluator<T, E>>(
         &self,
         search: &mut SearchState<'_, T>,
         evaluator: &mut F,
-    ) -> Result<Option<InitialPairSearch>, RelationalEvaluationError<E>>
-    where
-        F: FnMut(
-            &RelationalTransformEvaluationContext<'_>,
-            &RelationalTransformCandidate,
-            &[RelationalAppliedOutput],
-            &[RelationalAppliedOutput],
-        ) -> Result<RelationalCandidateEvaluation<T>, E>,
-    {
+    ) -> Result<Option<InitialPairSearch>, RelationalEvaluationError<E>> {
         let mut pair_schedule = LocatorPairSchedule::new(
             &self.prepared.seed_locators,
             &self.prepared.payload_locators,
@@ -1599,20 +1573,12 @@ impl SearchContext<'_, '_> {
         Ok(Some(initial))
     }
 
-    fn search_ranked_anchor_candidates<T, E, F>(
+    fn search_ranked_anchor_candidates<T, E, F: CandidateEvaluator<T, E>>(
         &self,
         search: &mut SearchState<'_, T>,
         pre_evaluated: &mut BTreeSet<CandidateId>,
         evaluator: &mut F,
-    ) -> Result<bool, RelationalEvaluationError<E>>
-    where
-        F: FnMut(
-            &RelationalTransformEvaluationContext<'_>,
-            &RelationalTransformCandidate,
-            &[RelationalAppliedOutput],
-            &[RelationalAppliedOutput],
-        ) -> Result<RelationalCandidateEvaluation<T>, E>,
-    {
+    ) -> Result<bool, RelationalEvaluationError<E>> {
         let mut ranked = self.rank_anchored_candidates(search)?;
         ranked
             .sort_unstable_by_key(|candidate| (Reverse(candidate.novelty), candidate.search_order));
@@ -1652,20 +1618,12 @@ impl SearchContext<'_, '_> {
         Ok(true)
     }
 
-    fn resume_initial_pairs<T, E, F>(
+    fn resume_initial_pairs<T, E, F: CandidateEvaluator<T, E>>(
         &self,
         search: &mut SearchState<'_, T>,
         initial: &InitialPairSearch,
         evaluator: &mut F,
-    ) -> Result<bool, RelationalEvaluationError<E>>
-    where
-        F: FnMut(
-            &RelationalTransformEvaluationContext<'_>,
-            &RelationalTransformCandidate,
-            &[RelationalAppliedOutput],
-            &[RelationalAppliedOutput],
-        ) -> Result<RelationalCandidateEvaluation<T>, E>,
-    {
+    ) -> Result<bool, RelationalEvaluationError<E>> {
         for &(seed_index, payload_index) in &initial.pairs {
             let Some(pair) = self.locator_pair(seed_index, payload_index) else {
                 continue;
@@ -1677,20 +1635,12 @@ impl SearchContext<'_, '_> {
         Ok(true)
     }
 
-    fn search_remaining_absolute_pairs<T, E, F>(
+    fn search_remaining_absolute_pairs<T, E, F: CandidateEvaluator<T, E>>(
         &self,
         search: &mut SearchState<'_, T>,
         initial: &InitialPairSearch,
         evaluator: &mut F,
-    ) -> Result<bool, RelationalEvaluationError<E>>
-    where
-        F: FnMut(
-            &RelationalTransformEvaluationContext<'_>,
-            &RelationalTransformCandidate,
-            &[RelationalAppliedOutput],
-            &[RelationalAppliedOutput],
-        ) -> Result<RelationalCandidateEvaluation<T>, E>,
-    {
+    ) -> Result<bool, RelationalEvaluationError<E>> {
         let mut pair_schedule = LocatorPairSchedule::new(
             &self.prepared.seed_locators,
             &self.prepared.payload_locators,
@@ -1714,20 +1664,12 @@ impl SearchContext<'_, '_> {
         Ok(true)
     }
 
-    fn search_anchored_pairs<T, E, F>(
+    fn search_anchored_pairs<T, E, F: CandidateEvaluator<T, E>>(
         &self,
         search: &mut SearchState<'_, T>,
         pre_evaluated: &BTreeSet<CandidateId>,
         evaluator: &mut F,
-    ) -> Result<(), RelationalEvaluationError<E>>
-    where
-        F: FnMut(
-            &RelationalTransformEvaluationContext<'_>,
-            &RelationalTransformCandidate,
-            &[RelationalAppliedOutput],
-            &[RelationalAppliedOutput],
-        ) -> Result<RelationalCandidateEvaluation<T>, E>,
-    {
+    ) -> Result<(), RelationalEvaluationError<E>> {
         for (payload_index, payload_locator) in self.prepared.payload_locators.iter().enumerate() {
             let Some(seed_index) = payload_locator.anchor_seed_index else {
                 continue;
@@ -1827,10 +1769,7 @@ impl SearchContext<'_, '_> {
                     continue;
                 };
                 if score.novelty > 0 {
-                    state
-                        .ranked
-                        .try_reserve(1)
-                        .map_err(|_| RelationalTransformError::AllocationFailed)?;
+                    reserve_vec(&mut state.ranked, 1)?;
                     state.ranked.push(RankedAnchoredCandidate {
                         id: CandidateId {
                             seed: seed_index,
@@ -1879,12 +1818,11 @@ impl SearchContext<'_, '_> {
         payload_locator: &LocatorCandidate,
         parameters: &CandidateParameters,
     ) -> Result<PrefixProbeOutcome, RelationalTransformError> {
-        search.prefix_probe_hypotheses_examined = search
-            .prefix_probe_hypotheses_examined
-            .checked_add(1)
-            .ok_or(RelationalTransformError::InvalidPlan(
-                "prefix probe hypothesis count overflowed",
-            ))?;
+        checked_inc(
+            &mut search.prefix_probe_hypotheses_examined,
+            1,
+            "prefix probe hypothesis count overflowed",
+        )?;
         self.update_anchor_probe_progress(state, search.prefix_probe_hypotheses_examined)?;
         let remaining_work = self.anchor_work_limit.saturating_sub(search.work_bytes);
         let probe_allowance = remaining_work.saturating_sub(state.replay_reserve);
@@ -1923,10 +1861,11 @@ impl SearchContext<'_, '_> {
                         return Ok(PrefixProbeOutcome::WorkLimited { work_bytes: 0 });
                     }
                 };
-                search.prefix_probes_examined =
-                    search.prefix_probes_examined.checked_add(1).ok_or(
-                        RelationalTransformError::InvalidPlan("prefix probe count overflowed"),
-                    )?;
+                checked_inc(
+                    &mut search.prefix_probes_examined,
+                    1,
+                    "prefix probe count overflowed",
+                )?;
                 super::probe::score_prepared_candidate_prefix(
                     self.samples,
                     prepared_prefix,
@@ -1947,33 +1886,24 @@ impl SearchContext<'_, '_> {
             };
             charge_prefix_probe_work(search, self.job, work_bytes, probe_allowance)?;
             if matches!(outcome, PrefixProbeOutcome::Scored(score) if score.novelty > 0) {
-                search.prefix_probe_candidates_with_novelty = search
-                    .prefix_probe_candidates_with_novelty
-                    .checked_add(1)
-                    .ok_or(RelationalTransformError::InvalidPlan(
-                        "prefix probe novelty count overflowed",
-                    ))?;
+                checked_inc(
+                    &mut search.prefix_probe_candidates_with_novelty,
+                    1,
+                    "prefix probe novelty count overflowed",
+                )?;
             }
         }
         search.record_probe_completion(outcome);
         Ok(outcome)
     }
 
-    fn search_locator_pair<T, E, F>(
+    fn search_locator_pair<T, E, F: CandidateEvaluator<T, E>>(
         &self,
         search: &mut SearchState<'_, T>,
         pair: LocatorPair<'_>,
         pre_evaluated: &BTreeSet<CandidateId>,
         evaluator: &mut F,
-    ) -> Result<bool, RelationalEvaluationError<E>>
-    where
-        F: FnMut(
-            &RelationalTransformEvaluationContext<'_>,
-            &RelationalTransformCandidate,
-            &[RelationalAppliedOutput],
-            &[RelationalAppliedOutput],
-        ) -> Result<RelationalCandidateEvaluation<T>, E>,
-    {
+    ) -> Result<bool, RelationalEvaluationError<E>> {
         let mut position = cursor::ParameterPosition::default();
         while let Some(action) = position.next(self.plan)? {
             let (index, parameters) = match action {
@@ -2003,22 +1933,14 @@ impl SearchContext<'_, '_> {
         Ok(true)
     }
 
-    fn try_candidate<T, E, F>(
+    fn try_candidate<T, E, F: CandidateEvaluator<T, E>>(
         &self,
         search: &mut SearchState<'_, T>,
         seed_locator: &LocatorCandidate,
         payload_locator: &LocatorCandidate,
         parameters: CandidateParameters,
         evaluator: &mut F,
-    ) -> Result<bool, RelationalEvaluationError<E>>
-    where
-        F: FnMut(
-            &RelationalTransformEvaluationContext<'_>,
-            &RelationalTransformCandidate,
-            &[RelationalAppliedOutput],
-            &[RelationalAppliedOutput],
-        ) -> Result<RelationalCandidateEvaluation<T>, E>,
-    {
+    ) -> Result<bool, RelationalEvaluationError<E>> {
         if let Some(job) = self.job {
             job.check_cancelled()
                 .map_err(RelationalTransformError::from)?;
@@ -2033,11 +1955,7 @@ impl SearchContext<'_, '_> {
                 ReplayDisposition::Rejected => &mut search.history_reused_rejections,
                 ReplayDisposition::Published => &mut search.history_reused_published,
             };
-            *count = count
-                .checked_add(1)
-                .ok_or(RelationalTransformError::InvalidPlan(
-                    "relational history reuse count overflowed",
-                ))?;
+            checked_inc(count, 1, "relational history reuse count overflowed")?;
             return Ok(true);
         }
         if search.candidates_examined >= self.active_candidate_limit {
@@ -2045,10 +1963,10 @@ impl SearchContext<'_, '_> {
                 return Ok(false);
             }
             search.stop(RelationalSearchLimit::CandidateCount);
-            search.omitted_candidates = search.omitted_candidates.checked_add(1).ok_or(
-                RelationalTransformError::InvalidPlan(
-                    "omitted relational candidate count overflowed",
-                ),
+            checked_inc(
+                &mut search.omitted_candidates,
+                1,
+                "omitted relational candidate count overflowed",
             )?;
             search.omitted_candidates_exact = false;
             return Ok(false);
@@ -2104,19 +2022,16 @@ fn charge_prefix_probe_work<T>(
             "prefix probe exceeded its shared work allowance",
         ));
     }
-    search.prefix_probe_work_bytes = search
-        .prefix_probe_work_bytes
-        .checked_add(work_bytes)
-        .ok_or(RelationalTransformError::InvalidPlan(
-            "prefix probe work accounting overflowed",
-        ))?;
-    search.work_bytes =
-        search
-            .work_bytes
-            .checked_add(work_bytes)
-            .ok_or(RelationalTransformError::InvalidPlan(
-                "relational work accounting overflowed",
-            ))?;
+    checked_inc(
+        &mut search.prefix_probe_work_bytes,
+        work_bytes,
+        "prefix probe work accounting overflowed",
+    )?;
+    checked_inc(
+        &mut search.work_bytes,
+        work_bytes,
+        "relational work accounting overflowed",
+    )?;
     if let Some(job) = job {
         job.record_work(
             Phase::TransformDiscovery,
@@ -2131,20 +2046,12 @@ fn charge_prefix_probe_work<T>(
 }
 
 impl SearchContext<'_, '_> {
-    fn evaluate_candidate<T, E, F>(
+    fn evaluate_candidate<T, E, F: CandidateEvaluator<T, E>>(
         &self,
         search: &mut SearchState<'_, T>,
         rule: RelationalTransformRule,
         evaluator: &mut F,
-    ) -> Result<bool, RelationalEvaluationError<E>>
-    where
-        F: FnMut(
-            &RelationalTransformEvaluationContext<'_>,
-            &RelationalTransformCandidate,
-            &[RelationalAppliedOutput],
-            &[RelationalAppliedOutput],
-        ) -> Result<RelationalCandidateEvaluation<T>, E>,
-    {
+    ) -> Result<bool, RelationalEvaluationError<E>> {
         let discovery_evaluation = evaluate_split(
             self.samples,
             &self.prepared.discovery_groups,
@@ -2193,21 +2100,13 @@ impl SearchContext<'_, '_> {
         self.evaluate_supported_candidate(search, rule, discovery_evaluation, evaluator)
     }
 
-    fn evaluate_supported_candidate<T, E, F>(
+    fn evaluate_supported_candidate<T, E, F: CandidateEvaluator<T, E>>(
         &self,
         search: &mut SearchState<'_, T>,
         rule: RelationalTransformRule,
         discovery_evaluation: EvaluatedSplit,
         evaluator: &mut F,
-    ) -> Result<bool, RelationalEvaluationError<E>>
-    where
-        F: FnMut(
-            &RelationalTransformEvaluationContext<'_>,
-            &RelationalTransformCandidate,
-            &[RelationalAppliedOutput],
-            &[RelationalAppliedOutput],
-        ) -> Result<RelationalCandidateEvaluation<T>, E>,
-    {
+    ) -> Result<bool, RelationalEvaluationError<E>> {
         let EvaluatedSplit {
             fit: discovery,
             outputs: discovery_outputs,
@@ -2242,13 +2141,14 @@ impl SearchContext<'_, '_> {
             work_bytes_remaining: self.active_work_limit.saturating_sub(search.work_bytes),
         };
         // The callback inspects outputs already produced by this frozen replay
-        let evaluation = evaluator(
-            &evaluation_context,
-            &candidate,
-            &discovery_outputs,
-            &heldout_evaluation.outputs,
-        )
-        .map_err(RelationalEvaluationError::Evaluator)?;
+        let evaluation = evaluator
+            .evaluate(
+                &evaluation_context,
+                &candidate,
+                &discovery_outputs,
+                &heldout_evaluation.outputs,
+            )
+            .map_err(RelationalEvaluationError::Evaluator)?;
         if evaluation.work_bytes > evaluation_context.work_bytes_remaining {
             return Err(RelationalEvaluationError::EvaluatorWorkLimit {
                 requested: evaluation.work_bytes,
@@ -2256,21 +2156,12 @@ impl SearchContext<'_, '_> {
             });
         }
         // Charge caller-reported screening work before the retention decision
-        search.work_bytes = search.work_bytes.checked_add(evaluation.work_bytes).ok_or(
-            RelationalTransformError::InvalidPlan(
-                "relational evaluator work accounting overflowed",
-            ),
+        checked_inc(
+            &mut search.work_bytes,
+            evaluation.work_bytes,
+            "relational evaluator work accounting overflowed",
         )?;
-        if matches!(
-            status,
-            RelationalTransformStatus::DiscoveryContradicted
-                | RelationalTransformStatus::ContradictedByHeldoutSession
-        ) && candidate.discovery.unresolved_sessions.is_empty()
-            && candidate.heldout.unresolved_sessions.is_empty()
-            && search.work_bytes < self.active_work_limit
-        {
-            search.record_rejection(&candidate.rule)?;
-        }
+        self.record_contradiction_if_unbounded(search, &candidate)?;
         retain_candidate(
             search,
             CandidateRetention {
@@ -2292,6 +2183,24 @@ impl SearchContext<'_, '_> {
         Ok(true)
     }
 
+    fn record_contradiction_if_unbounded<T>(
+        &self,
+        search: &mut SearchState<'_, T>,
+        candidate: &RelationalTransformCandidate,
+    ) -> Result<(), RelationalTransformError> {
+        if matches!(
+            candidate.status,
+            RelationalTransformStatus::DiscoveryContradicted
+                | RelationalTransformStatus::ContradictedByHeldoutSession
+        ) && candidate.discovery.unresolved_sessions.is_empty()
+            && candidate.heldout.unresolved_sessions.is_empty()
+            && search.work_bytes < self.active_work_limit
+        {
+            search.record_rejection(&candidate.rule)?;
+        }
+        Ok(())
+    }
+
     const fn active_limits(&self) -> RelationalTransformLimits {
         let mut limits = self.plan.limits;
         limits.max_work_bytes = self.active_work_limit;
@@ -2302,19 +2211,20 @@ impl SearchContext<'_, '_> {
         &self,
         search: &mut SearchState<'_, T>,
     ) -> Result<(), RelationalTransformError> {
-        for _ in &self.plan.seed_orders {
-            for _ in &self.plan.counter_resets {
-                for _ in &self.plan.parser_formats {
-                    search.equivalent_candidate_aliases = search
-                        .equivalent_candidate_aliases
-                        .checked_add(1)
-                        .ok_or(RelationalTransformError::InvalidPlan(
-                            "equivalent relational candidate alias count overflowed",
-                        ))?;
-                }
-            }
-        }
-        Ok(())
+        let count = self
+            .plan
+            .seed_orders
+            .len()
+            .checked_mul(self.plan.counter_resets.len())
+            .and_then(|count| count.checked_mul(self.plan.parser_formats.len()))
+            .ok_or(RelationalTransformError::InvalidPlan(
+                "equivalent relational candidate alias count overflowed",
+            ))?;
+        checked_inc(
+            &mut search.equivalent_candidate_aliases,
+            count,
+            "equivalent relational candidate alias count overflowed",
+        )
     }
 }
 
@@ -2327,17 +2237,13 @@ fn evaluate_heldout<T>(
     discovery: &RelationalFit,
     capture_outputs: bool,
 ) -> Result<EvaluatedSplit, RelationalTransformError> {
-    if prepared.heldout_groups.is_empty() {
-        return Ok(EvaluatedSplit {
-            fit: empty_fit(RelationalFitStatus::NotEvaluated),
-            outputs: Vec::new(),
-        });
-    }
-    if !matches!(
-        discovery.status,
-        RelationalFitStatus::ConstraintsSatisfied
-            | RelationalFitStatus::TransformConstraintsSatisfied
-    ) {
+    if prepared.heldout_groups.is_empty()
+        || !matches!(
+            discovery.status,
+            RelationalFitStatus::ConstraintsSatisfied
+                | RelationalFitStatus::TransformConstraintsSatisfied
+        )
+    {
         return Ok(EvaluatedSplit {
             fit: empty_fit(RelationalFitStatus::NotEvaluated),
             outputs: Vec::new(),
@@ -2387,10 +2293,7 @@ fn retain_candidate<T>(
             omit_retained_candidate(search)?;
             return Ok(());
         }
-        RetentionDecision::Append => search
-            .candidates
-            .try_reserve(1)
-            .map_err(|_| RelationalTransformError::AllocationFailed)?,
+        RetentionDecision::Append => reserve_vec(&mut search.candidates, 1)?,
         RetentionDecision::Replace(index) => {
             evict_retained_candidate(search, index)?;
             omit_retained_candidate(search)?;
@@ -2412,8 +2315,10 @@ fn retain_candidate<T>(
         search_order: retained.search_order,
     });
     if output_capture.omitted {
-        search.output_capture_omissions = search.output_capture_omissions.checked_add(1).ok_or(
-            RelationalTransformError::InvalidPlan("retained evaluator omission count overflowed"),
+        checked_inc(
+            &mut search.output_capture_omissions,
+            1,
+            "retained evaluator omission count overflowed",
         )?;
     }
     Ok(())
@@ -2544,12 +2449,11 @@ fn capture_candidate_outputs<T>(
         });
     }
     // Only selected candidates own captured bytes after this point
-    search.output_bytes_retained = search
-        .output_bytes_retained
-        .checked_add(output_bytes)
-        .ok_or(RelationalTransformError::InvalidPlan(
-            "retained evaluator output accounting overflowed",
-        ))?;
+    checked_inc(
+        &mut search.output_bytes_retained,
+        output_bytes,
+        "retained evaluator output accounting overflowed",
+    )?;
     Ok(OutputCapture {
         outputs: Some(RelationalCandidateOutputs {
             discovery: discovery_outputs,
@@ -2563,13 +2467,11 @@ fn capture_candidate_outputs<T>(
 fn omit_retained_candidate<T>(
     search: &mut SearchState<'_, T>,
 ) -> Result<(), RelationalTransformError> {
-    search.omitted_candidates =
-        search
-            .omitted_candidates
-            .checked_add(1)
-            .ok_or(RelationalTransformError::InvalidPlan(
-                "omitted relational candidate count overflowed",
-            ))?;
+    checked_inc(
+        &mut search.omitted_candidates,
+        1,
+        "omitted relational candidate count overflowed",
+    )?;
     search.record_limit(RelationalSearchLimit::RetainedCandidates);
     Ok(())
 }
@@ -2580,8 +2482,10 @@ fn stop_for_work_limit<T>(
 ) -> Result<(), RelationalTransformError> {
     search.stop(RelationalSearchLimit::WorkBytes);
     if one_candidate_omitted {
-        search.omitted_candidates = search.omitted_candidates.checked_add(1).ok_or(
-            RelationalTransformError::InvalidPlan("omitted relational candidate count overflowed"),
+        checked_inc(
+            &mut search.omitted_candidates,
+            1,
+            "omitted relational candidate count overflowed",
         )?;
     }
     search.omitted_candidates_exact = false;
@@ -2598,13 +2502,9 @@ fn build_report<T>(
         .candidates
         .sort_unstable_by_key(|retained| retained.search_order);
     let mut candidates = Vec::new();
-    candidates
-        .try_reserve_exact(search.candidates.len())
-        .map_err(|_| RelationalTransformError::AllocationFailed)?;
+    reserve_exact_vec(&mut candidates, search.candidates.len())?;
     let mut evaluations = Vec::new();
-    evaluations
-        .try_reserve_exact(search.candidates.len())
-        .map_err(|_| RelationalTransformError::AllocationFailed)?;
+    reserve_exact_vec(&mut evaluations, search.candidates.len())?;
     for retained in search.candidates {
         candidates.push(retained.candidate);
         evaluations.push(RelationalRetainedEvaluation {

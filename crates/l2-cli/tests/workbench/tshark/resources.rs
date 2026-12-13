@@ -22,10 +22,14 @@ fn memory_headroom() -> Result<(), Box<dyn std::error::Error>> {
         available_memory("MemTotal: 900 kB\nMemAvailable: 24 kB\n")?,
         24 * 1024
     );
-    assert!(available_memory("MemTotal: 900 kB\n").is_err());
-    assert!(available_memory("MemAvailable: 24 MB\n").is_err());
-    assert!(available_memory("MemAvailable: 18446744073709551615 kB\n").is_err());
-    assert!(available_memory("MemAvailable: 1 kB\nMemAvailable: 2 kB\n").is_err());
+    for invalid in [
+        "MemTotal: 900 kB\n",
+        "MemAvailable: 24 MB\n",
+        "MemAvailable: 18446744073709551615 kB\n",
+        "MemAvailable: 1 kB\nMemAvailable: 2 kB\n",
+    ] {
+        assert!(available_memory(invalid).is_err(), "accepted {invalid:?}");
+    }
     Ok(())
 }
 
@@ -80,8 +84,10 @@ fn operator_settings() -> Result<(), Box<dyn std::error::Error>> {
     assert_eq!(config.tmp_bytes, Some(8 * 1024 * 1024));
     assert_eq!(config.shm_bytes, Some(4 * 1024 * 1024));
     let objects = config.objects.ok_or("object request missing")?;
-    assert_eq!(objects.budget, ObjectExportBudget::DEFAULT);
-    assert_eq!(objects.mode, ObjectLimitMode::Explicit);
+    assert_eq!(
+        (objects.budget, objects.mode),
+        (ObjectExportBudget::DEFAULT, ObjectLimitMode::Explicit)
+    );
     let standalone = operator_configuration(None, |name| {
         assert!(
             !name.contains("OBJECT_"),
@@ -110,18 +116,26 @@ fn inherited_swap_and_task_headroom() -> Result<(), Box<dyn std::error::Error>> 
     let parent = root.path().join("parent");
     std::fs::create_dir(&leaf)?;
     std::fs::create_dir(&parent)?;
-    std::fs::write(leaf.join("memory.swap.max"), b"100")?;
-    std::fs::write(leaf.join("memory.swap.current"), b"30")?;
-    std::fs::write(parent.join("memory.swap.max"), b"60")?;
-    std::fs::write(parent.join("memory.swap.current"), b"20")?;
+    for (dir, file, value) in [
+        (&leaf, "memory.swap.max", b"100".as_slice()),
+        (&leaf, "memory.swap.current", b"30"),
+        (&parent, "memory.swap.max", b"60"),
+        (&parent, "memory.swap.current", b"20"),
+    ] {
+        std::fs::write(dir.join(file), value)?;
+    }
     let hierarchy = [leaf.clone(), parent.clone(), root.path().to_owned()];
     assert_eq!(cgroup_headroom(&hierarchy, "memory.swap")?, Some(40));
     std::fs::write(parent.join("memory.swap.max"), b"max")?;
     assert_eq!(cgroup_headroom(&hierarchy, "memory.swap")?, Some(70));
-    std::fs::write(leaf.join("pids.max"), b"50")?;
-    std::fs::write(leaf.join("pids.current"), b"48")?;
-    std::fs::write(parent.join("pids.max"), b"80")?;
-    std::fs::write(parent.join("pids.current"), b"79")?;
+    for (dir, file, value) in [
+        (&leaf, "pids.max", b"50".as_slice()),
+        (&leaf, "pids.current", b"48"),
+        (&parent, "pids.max", b"80"),
+        (&parent, "pids.current", b"79"),
+    ] {
+        std::fs::write(dir.join(file), value)?;
+    }
     assert_eq!(cgroup_headroom(&hierarchy, "pids")?, Some(1));
     std::fs::write(parent.join("pids.current"), b"81")?;
     assert_eq!(cgroup_headroom(&hierarchy, "pids")?, Some(0));
@@ -141,33 +155,52 @@ fn inherited_swap_and_task_headroom() -> Result<(), Box<dyn std::error::Error>> 
 #[test]
 fn object_limits() -> Result<(), Box<dyn std::error::Error>> {
     let default = ObjectExportBudget::DEFAULT;
-    let automatic = object_request(default, None, None)?;
-    assert_eq!(automatic.budget, default);
-    assert_eq!(automatic.mode, ObjectLimitMode::Automatic);
-
-    let larger = object_request(default, Some("2048".into()), Some("20000".into()))?;
-    assert_eq!(larger.budget.temporary_bytes, 2048 * 1024 * 1024);
-    assert_eq!(larger.budget.temporary_files, 20_000);
-    assert_eq!(larger.mode, ObjectLimitMode::Explicit);
-
-    let bytes = object_request(default, Some("512".into()), None)?;
-    assert_eq!(bytes.budget, default);
-    assert_eq!(bytes.mode, ObjectLimitMode::Explicit);
-    let files = object_request(default, None, Some("20000".into()))?;
-    assert_eq!(files.budget.temporary_bytes, default.temporary_bytes);
-    assert_eq!(files.budget.temporary_files, 20_000);
-    assert_eq!(files.mode, ObjectLimitMode::Explicit);
-    let default_files = object_request(default, None, Some("16384".into()))?;
-    assert_eq!(default_files.budget, default);
-    assert_eq!(default_files.mode, ObjectLimitMode::Explicit);
-
     let custom = ObjectExportBudget {
         temporary_bytes: 42,
         temporary_files: 5,
     };
-    let request = object_request(custom, None, None)?;
-    assert_eq!(request.budget, custom);
-    assert_eq!(request.mode, ObjectLimitMode::Explicit);
+    let cases = [
+        (default, None, None, default, ObjectLimitMode::Automatic),
+        (
+            default,
+            Some("2048"),
+            Some("20000"),
+            ObjectExportBudget {
+                temporary_bytes: 2048 * 1024 * 1024,
+                temporary_files: 20_000,
+            },
+            ObjectLimitMode::Explicit,
+        ),
+        (
+            default,
+            Some("512"),
+            None,
+            default,
+            ObjectLimitMode::Explicit,
+        ),
+        (
+            default,
+            None,
+            Some("20000"),
+            ObjectExportBudget {
+                temporary_files: 20_000,
+                ..default
+            },
+            ObjectLimitMode::Explicit,
+        ),
+        (
+            default,
+            None,
+            Some("16384"),
+            default,
+            ObjectLimitMode::Explicit,
+        ),
+        (custom, None, None, custom, ObjectLimitMode::Explicit),
+    ];
+    for (budget, bytes, files, expected_budget, expected_mode) in cases {
+        let req = object_request(budget, bytes.map(Into::into), files.map(Into::into))?;
+        assert_eq!((req.budget, req.mode), (expected_budget, expected_mode));
+    }
     Ok(())
 }
 
@@ -234,8 +267,13 @@ fn large_object_admission() -> Result<(), Box<dyn std::error::Error>> {
     };
     let (selected, mode) = limits(capacity, None, config, Duration::from_secs(10), None)?;
     let plan = ResourcePlan::new(capacity, input, selected, None, mode)?;
-    assert_eq!(plan.limits().object_bytes.get(), 2 * GIB);
-    assert_eq!(plan.limits().object_files.get(), 20_000);
+    assert_eq!(
+        (
+            plan.limits().object_bytes.get(),
+            plan.limits().object_files.get()
+        ),
+        (2 * GIB, 20_000)
+    );
 
     let constrained = HostCapacity {
         memory_bytes: GIB,

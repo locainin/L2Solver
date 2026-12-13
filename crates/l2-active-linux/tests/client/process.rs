@@ -46,12 +46,48 @@ fn test_bound() -> io::Result<u64> {
     )
 }
 
-fn link_for_deadline(deadline: Instant) -> Result<HelperLink, Box<dyn std::error::Error>> {
-    let uid = nix::unistd::getuid().as_raw();
-    let (channel, _peer) = Channel::pair(Peer {
+fn err_kind<T>(result: io::Result<T>) -> Option<io::ErrorKind> {
+    result.err().map(|error| error.kind())
+}
+
+fn open_record(kind: u8, profile: u16, frame: &[u8], bound: Option<u64>) -> Vec<u8> {
+    let mut writer = wire::Writer::new(wire::OK);
+    writer.u8(kind);
+    writer.u16(profile);
+    writer.u16(u16::try_from(frame.len()).unwrap_or(u16::MAX));
+    writer.bytes(frame);
+    if let Some(bound) = bound {
+        writer.u64(bound);
+    }
+    writer.finish()
+}
+
+fn earlier(now: Instant, ms: u64) -> Result<Instant, &'static str> {
+    now.checked_sub(Duration::from_millis(ms))
+        .ok_or("clock cannot represent the earlier deadline")
+}
+
+fn peer_pair() -> io::Result<(Channel, std::os::fd::OwnedFd)> {
+    Channel::pair(Peer {
         pid: std::process::id(),
-        uid,
-    })?;
+        uid: nix::unistd::getuid().as_raw(),
+    })
+}
+
+fn spawn_cancel_after(ms: u64) -> (Arc<AtomicBool>, std::thread::JoinHandle<()>) {
+    let cancelled = Arc::new(AtomicBool::new(false));
+    let signal = Arc::clone(&cancelled);
+    let worker = std::thread::spawn(move || {
+        std::thread::sleep(Duration::from_millis(ms));
+        signal.store(true, Ordering::Release);
+    });
+    (cancelled, worker)
+}
+
+fn link_for_deadline(
+    deadline: Instant,
+) -> Result<(HelperLink, std::os::fd::OwnedFd), Box<dyn std::error::Error>> {
+    let (channel, peer) = peer_pair()?;
     let limits = Limits::new(Duration::from_secs(1), 1, 60)?;
     let probe = ArpProbe::new(
         MacAddress::new([2, 0, 0, 0, 0, 1])?,
@@ -60,18 +96,21 @@ fn link_for_deadline(deadline: Instant) -> Result<HelperLink, Box<dyn std::error
         None,
         limits,
     )?;
-    Ok(HelperLink {
-        channel,
-        control: None,
-        child: None,
-        lease: None,
-        intent: crate::intent::Intent::arp(&probe)?,
-        identity: LinuxInterfaceIdentity::new(1, 2, 3, 4, 5)?,
-        deadline,
-        send_confirmed: false,
-        poisoned: false,
-        signalled: false,
-    })
+    Ok((
+        HelperLink {
+            channel,
+            control: None,
+            child: None,
+            lease: None,
+            intent: crate::intent::Intent::arp(&probe)?,
+            identity: LinuxInterfaceIdentity::new(1, 2, 3, 4, 5)?,
+            deadline,
+            send_confirmed: false,
+            poisoned: false,
+            signalled: false,
+        },
+        peer,
+    ))
 }
 
 #[test]
@@ -80,8 +119,7 @@ fn helper_runs_in_a_different_process_group_from_the_terminal_frontend() -> io::
     let child_pid = i32::try_from(child.id()).map_err(io::Error::other)?;
     let group = getpgid(Some(Pid::from_raw(child_pid))).map_err(io::Error::other)?;
     let parent_group = getpgrp();
-    let kill = child.kill();
-    let wait = child.wait();
+    let (kill, wait) = (child.kill(), child.wait());
     assert_eq!(group.as_raw(), child_pid);
     assert_ne!(group, parent_group);
     kill?;
@@ -96,18 +134,17 @@ fn dropping_an_externally_reaped_child_retains_ownership_without_reusing_its_pid
         .arg("60")
         .stdout(std::process::Stdio::piped())
         .spawn()?;
-    let descriptor = child
+    let fd = child
         .stdout
         .as_ref()
         .ok_or("missing child stdout")?
         .as_raw_fd();
-    let descriptor_path = std::path::Path::new("/proc/self/fd").join(descriptor.to_string());
-    let identity = std::fs::read_link(&descriptor_path)?;
+    let fd_path = Path::new("/proc/self/fd").join(fd.to_string());
+    let identity = std::fs::read_link(&fd_path)?;
     let pid = Pid::from_raw(i32::try_from(child.id())?);
     child.kill()?;
     nix::sys::wait::waitpid(pid, None)?;
-    let deadline = Instant::now() + Duration::from_secs(1);
-    let mut link = link_for_deadline(deadline)?;
+    let (mut link, _peer) = link_for_deadline(Instant::now() + Duration::from_secs(1))?;
     // Keep the real background reaper ready while this fixture uses isolated storage
     drop(crate::reaper::reserve()?);
     link.child = Some(child);
@@ -118,20 +155,21 @@ fn dropping_an_externally_reaped_child_retains_ownership_without_reusing_its_pid
     let start = Instant::now();
     drop(link);
     let elapsed = start.elapsed();
-    let attempted_kills = OBSERVED_DROP_KILLS.replace(None);
-    let handoffs = crate::reaper::tests::finish_handoff_observation();
     assert_eq!(
-        attempted_kills,
+        OBSERVED_DROP_KILLS.replace(None),
         Some(0),
         "drop tried to signal an externally reaped PID"
     );
-    assert_eq!(handoffs, Some(0), "drop handed the stale PID to the reaper");
+    assert_eq!(
+        crate::reaper::tests::finish_handoff_observation(),
+        Some(0),
+        "drop handed the stale PID to the reaper"
+    );
     assert_eq!(crate::reaper::tests::drop_unknown_slots(), 1);
-    assert_eq!(std::fs::read_link(&descriptor_path)?, identity);
+    assert_eq!(std::fs::read_link(&fd_path)?, identity);
     let (retained_child, retained_lease) = crate::reaper::tests::take_drop_unknown()?;
-    assert_eq!(std::fs::read_link(&descriptor_path)?, identity);
-    drop(retained_child);
-    drop(retained_lease);
+    assert_eq!(std::fs::read_link(&fd_path)?, identity);
+    drop((retained_child, retained_lease));
     assert_eq!(crate::reaper::tests::drop_unknown_slots(), 0);
     assert!(
         elapsed < Duration::from_millis(500),
@@ -147,8 +185,8 @@ fn dropping_a_live_child_still_attempts_to_kill_it() -> Result<(), Box<dyn std::
         .args(["-c", "read -r line"])
         .stdin(std::process::Stdio::piped())
         .spawn()?;
-    let pid = child.id();
-    let mut link = link_for_deadline(Instant::now() + Duration::from_secs(1))?;
+    let path = Path::new("/proc").join(child.id().to_string());
+    let (mut link, _peer) = link_for_deadline(Instant::now() + Duration::from_secs(1))?;
     link.child = Some(child);
     link.lease = Some(crate::reaper::reserve()?);
 
@@ -156,7 +194,6 @@ fn dropping_a_live_child_still_attempts_to_kill_it() -> Result<(), Box<dyn std::
     drop(link);
     let attempted_kills = OBSERVED_DROP_KILLS.replace(None);
     let deadline = Instant::now() + Duration::from_secs(3);
-    let path = std::path::Path::new("/proc").join(pid.to_string());
     while path.exists() && Instant::now() < deadline {
         std::thread::sleep(Duration::from_millis(10));
     }
@@ -180,32 +217,11 @@ fn deadline_expiring_while_preparing_receive_is_a_timeout_event() -> io::Result<
 
 #[test]
 fn helper_open_requires_exact_reconstructed_frame_bytes() -> io::Result<()> {
-    let mut writer = wire::Writer::new(wire::OK);
-    writer.u8(1);
-    writer.u16(0);
-    writer.u16(3);
-    writer.bytes(&[1, 2, 3]);
-    writer.u64(test_bound()?);
-    let record = writer.finish();
-    expect_open(
-        &record,
-        1,
-        0,
-        &[1, 2, 3],
-        u64::MAX,
-        Instant::now() + Duration::from_secs(1),
-    )?;
+    let record = open_record(1, 0, &[1, 2, 3], Some(test_bound()?));
+    let deadline = Instant::now() + Duration::from_secs(1);
+    expect_open(&record, 1, 0, &[1, 2, 3], u64::MAX, deadline)?;
     assert_eq!(
-        expect_open(
-            &record,
-            1,
-            0,
-            &[1, 2, 4],
-            u64::MAX,
-            Instant::now() + Duration::from_secs(1)
-        )
-        .err()
-        .map(|error| error.kind()),
+        err_kind(expect_open(&record, 1, 0, &[1, 2, 4], u64::MAX, deadline)),
         Some(io::ErrorKind::InvalidData)
     );
     Ok(())
@@ -213,31 +229,11 @@ fn helper_open_requires_exact_reconstructed_frame_bytes() -> io::Result<()> {
 
 #[test]
 fn helper_open_rejects_a_different_empty_frame_listen_profile() -> io::Result<()> {
-    let mut writer = wire::Writer::new(wire::OK);
-    writer.u8(4);
-    writer.u16(0);
-    writer.u16(0);
-    writer.u64(test_bound()?);
-    let record = writer.finish();
-    expect_open(
-        &record,
-        4,
-        0,
-        &[],
-        u64::MAX,
-        Instant::now() + Duration::from_secs(1),
-    )?;
+    let record = open_record(4, 0, &[], Some(test_bound()?));
+    let deadline = Instant::now() + Duration::from_secs(1);
+    expect_open(&record, 4, 0, &[], u64::MAX, deadline)?;
     assert_eq!(
-        expect_open(
-            &record,
-            5,
-            0,
-            &[],
-            u64::MAX,
-            Instant::now() + Duration::from_secs(1)
-        )
-        .err()
-        .map(|error| error.kind()),
+        err_kind(expect_open(&record, 5, 0, &[], u64::MAX, deadline)),
         Some(io::ErrorKind::InvalidData)
     );
     Ok(())
@@ -248,12 +244,14 @@ fn helper_open_accepts_a_worker_deadline_in_the_acknowledgement() -> io::Result<
     let client = Instant::now() + Duration::from_secs(2);
     let worker = Instant::now() + Duration::from_secs(1);
     let bound = crate::deadline::encode_deadline(worker, l2_active::MAX_TIMEOUT)?;
-    let mut writer = wire::Writer::new(wire::OK);
-    writer.u8(4);
-    writer.u16(0);
-    writer.u16(0);
-    writer.u64(bound);
-    let admitted = expect_open(&writer.finish(), 4, 0, &[], bound, client)?;
+    let admitted = expect_open(
+        &open_record(4, 0, &[], Some(bound)),
+        4,
+        0,
+        &[],
+        bound,
+        client,
+    )?;
     assert!(admitted <= worker, "worker deadline must not be extended");
     assert!(admitted <= client, "client deadline must not be extended");
     Ok(())
@@ -262,54 +260,27 @@ fn helper_open_accepts_a_worker_deadline_in_the_acknowledgement() -> io::Result<
 #[test]
 fn helper_open_rejects_missing_expired_zero_and_extended_worker_deadlines() -> io::Result<()> {
     let requested = test_bound()?;
+    let deadline = Instant::now() + Duration::from_secs(1);
     for (bound, kind) in [
         (None, io::ErrorKind::InvalidData),
         (Some(0), io::ErrorKind::InvalidData),
         (Some(1), io::ErrorKind::TimedOut),
         (requested.checked_add(1), io::ErrorKind::InvalidData),
     ] {
-        let mut writer = wire::Writer::new(wire::OK);
-        writer.u8(4);
-        writer.u16(0);
-        writer.u16(0);
-        if let Some(bound) = bound {
-            writer.u64(bound);
-        }
+        let record = open_record(4, 0, &[], bound);
         assert_eq!(
-            expect_open(
-                &writer.finish(),
-                4,
-                0,
-                &[],
-                requested,
-                Instant::now() + Duration::from_secs(1),
-            )
-            .err()
-            .map(|error| error.kind()),
+            err_kind(expect_open(&record, 4, 0, &[], requested, deadline)),
             Some(kind),
             "worker bound {bound:?}"
         );
     }
-    for payload in [vec![0; 7], vec![0; 9]] {
-        let mut writer = wire::Writer::new(wire::OK);
-        writer.u8(4);
-        writer.u16(0);
-        writer.u16(0);
-        writer.bytes(&payload);
+    for len in [7, 9] {
+        let mut record = open_record(4, 0, &[], None);
+        record.extend(std::iter::repeat_n(0, len));
         assert_eq!(
-            expect_open(
-                &writer.finish(),
-                4,
-                0,
-                &[],
-                requested,
-                Instant::now() + Duration::from_secs(1),
-            )
-            .err()
-            .map(|error| error.kind()),
+            err_kind(expect_open(&record, 4, 0, &[], requested, deadline)),
             Some(io::ErrorKind::InvalidData),
-            "malformed deadline length {}",
-            payload.len()
+            "malformed deadline length {len}"
         );
     }
     Ok(())
@@ -318,15 +289,19 @@ fn helper_open_rejects_missing_expired_zero_and_extended_worker_deadlines() -> i
 #[test]
 fn helper_open_retains_an_earlier_client_deadline() -> io::Result<()> {
     let client = Instant::now() + Duration::from_secs(1);
-    let worker = Instant::now() + Duration::from_secs(2);
-    let bound = crate::deadline::encode_deadline(worker, l2_active::MAX_TIMEOUT)?;
-    let mut writer = wire::Writer::new(wire::OK);
-    writer.u8(4);
-    writer.u16(0);
-    writer.u16(0);
-    writer.u64(bound);
+    let bound = crate::deadline::encode_deadline(
+        Instant::now() + Duration::from_secs(2),
+        l2_active::MAX_TIMEOUT,
+    )?;
     assert_eq!(
-        expect_open(&writer.finish(), 4, 0, &[], bound, client)?,
+        expect_open(
+            &open_record(4, 0, &[], Some(bound)),
+            4,
+            0,
+            &[],
+            bound,
+            client
+        )?,
         client
     );
     Ok(())
@@ -335,15 +310,9 @@ fn helper_open_retains_an_earlier_client_deadline() -> io::Result<()> {
 #[test]
 fn helper_open_rejects_an_expired_client_deadline() -> io::Result<()> {
     let bound = test_bound()?;
-    let mut writer = wire::Writer::new(wire::OK);
-    writer.u8(4);
-    writer.u16(0);
-    writer.u16(0);
-    writer.u64(bound);
+    let record = open_record(4, 0, &[], Some(bound));
     assert_eq!(
-        expect_open(&writer.finish(), 4, 0, &[], bound, Instant::now())
-            .err()
-            .map(|error| error.kind()),
+        err_kind(expect_open(&record, 4, 0, &[], bound, Instant::now())),
         Some(io::ErrorKind::TimedOut)
     );
     Ok(())
@@ -353,16 +322,8 @@ fn helper_open_rejects_an_expired_client_deadline() -> io::Result<()> {
 fn receive_reports_an_earlier_worker_deadline_even_when_both_deadlines_expired()
 -> Result<(), Box<dyn std::error::Error>> {
     let now = Instant::now();
-    let mut link = link_for_deadline(
-        now.checked_sub(Duration::from_millis(20))
-            .ok_or("clock cannot represent the earlier deadline")?,
-    )?;
-    let result = link.receive(
-        now.checked_sub(Duration::from_millis(10))
-            .ok_or("clock cannot represent the earlier deadline")?,
-        &AtomicBool::new(false),
-        60,
-    )?;
+    let (mut link, _peer) = link_for_deadline(earlier(now, 20)?)?;
+    let result = link.receive(earlier(now, 10)?, &AtomicBool::new(false), 60)?;
     assert!(matches!(result, ReceiveEvent::BackendTimedOut));
     Ok(())
 }
@@ -371,16 +332,8 @@ fn receive_reports_an_earlier_worker_deadline_even_when_both_deadlines_expired()
 fn receive_reports_an_earlier_caller_deadline_when_both_deadlines_expired()
 -> Result<(), Box<dyn std::error::Error>> {
     let now = Instant::now();
-    let mut link = link_for_deadline(
-        now.checked_sub(Duration::from_millis(10))
-            .ok_or("clock cannot represent the earlier deadline")?,
-    )?;
-    let result = link.receive(
-        now.checked_sub(Duration::from_millis(20))
-            .ok_or("clock cannot represent the earlier deadline")?,
-        &AtomicBool::new(false),
-        60,
-    )?;
+    let (mut link, _peer) = link_for_deadline(earlier(now, 10)?)?;
+    let result = link.receive(earlier(now, 20)?, &AtomicBool::new(false), 60)?;
     assert!(matches!(result, ReceiveEvent::TimedOut));
     Ok(())
 }
@@ -389,20 +342,16 @@ fn receive_reports_an_earlier_caller_deadline_when_both_deadlines_expired()
 fn send_rejects_an_expired_admitted_deadline_even_if_caller_allows_more_time()
 -> Result<(), Box<dyn std::error::Error>> {
     let now = Instant::now();
-    let mut link = link_for_deadline(
-        now.checked_sub(Duration::from_millis(1))
-            .ok_or("clock cannot represent the earlier deadline")?,
-    )?;
+    let (mut link, _peer) = link_for_deadline(earlier(now, 1)?)?;
     let frame = link.intent.frame().to_vec();
-    let error = link
-        .send(
+    assert_eq!(
+        err_kind(link.send(
             &frame,
             now + Duration::from_secs(1),
-            &AtomicBool::new(false),
-        )
-        .err()
-        .ok_or("send outlived the admitted deadline")?;
-    assert_eq!(error.kind(), io::ErrorKind::TimedOut);
+            &AtomicBool::new(false)
+        )),
+        Some(io::ErrorKind::TimedOut)
+    );
     Ok(())
 }
 
@@ -410,65 +359,47 @@ fn send_rejects_an_expired_admitted_deadline_even_if_caller_allows_more_time()
 fn confirmed_send_is_rejected_before_the_expired_deadline_check()
 -> Result<(), Box<dyn std::error::Error>> {
     let now = Instant::now();
-    let mut link = link_for_deadline(
-        now.checked_sub(Duration::from_millis(1))
-            .ok_or("clock cannot represent the earlier deadline")?,
-    )?;
+    let (mut link, _peer) = link_for_deadline(earlier(now, 1)?)?;
     link.send_confirmed = true;
     let frame = link.intent.frame().to_vec();
-    let error = link
-        .send(
+    assert_eq!(
+        err_kind(link.send(
             &frame,
             now + Duration::from_secs(1),
-            &AtomicBool::new(false),
-        )
-        .err()
-        .ok_or("confirmed send was accepted again")?;
-    assert_eq!(error.kind(), io::ErrorKind::PermissionDenied);
+            &AtomicBool::new(false)
+        )),
+        Some(io::ErrorKind::PermissionDenied)
+    );
     Ok(())
 }
 
 #[test]
 fn helper_open_rejects_a_different_listener_selection() -> io::Result<()> {
+    let deadline = Instant::now() + Duration::from_secs(1);
     for (kind, profile, different) in [(7, 42, 43), (8, 0, 1), (8, 1, 0), (8, 256, 0)] {
-        let mut writer = wire::Writer::new(wire::OK);
-        writer.u8(kind);
-        writer.u16(profile);
-        writer.u16(0);
-        writer.u64(test_bound()?);
-        let record = writer.finish();
-        expect_open(
-            &record,
-            kind,
-            profile,
-            &[],
-            u64::MAX,
-            Instant::now() + Duration::from_secs(1),
-        )?;
+        let record = open_record(kind, profile, &[], Some(test_bound()?));
+        expect_open(&record, kind, profile, &[], u64::MAX, deadline)?;
         assert_eq!(
-            expect_open(
+            err_kind(expect_open(
                 &record,
                 kind,
                 different,
                 &[],
                 u64::MAX,
-                Instant::now() + Duration::from_secs(1)
-            )
-            .err()
-            .map(|error| error.kind()),
+                deadline
+            )),
             Some(io::ErrorKind::InvalidData)
         );
+        let other = if kind == 7 { 8 } else { 7 };
         assert_eq!(
-            expect_open(
+            err_kind(expect_open(
                 &record,
-                if kind == 7 { 8 } else { 7 },
+                other,
                 profile,
                 &[],
                 u64::MAX,
-                Instant::now() + Duration::from_secs(1)
-            )
-            .err()
-            .map(|error| error.kind()),
+                deadline
+            )),
             Some(io::ErrorKind::InvalidData)
         );
     }
@@ -490,39 +421,10 @@ fn hsrp_open_distinguishes_all_groups_from_group_zero_and_group_255()
 
 #[test]
 fn cancellation_interrupts_a_silent_helper_during_open() -> Result<(), Box<dyn std::error::Error>> {
-    let uid = nix::unistd::getuid().as_raw();
-    let (channel, _other) = Channel::pair(Peer {
-        pid: std::process::id(),
-        uid,
-    })?;
     let (_control_read, control_write) = pipe2(OFlag::O_CLOEXEC | OFlag::O_NONBLOCK)?;
-    let limits = Limits::new(Duration::from_secs(1), 1, 60)?;
-    let probe = ArpProbe::new(
-        MacAddress::new([2, 0, 0, 0, 0, 1])?,
-        Ipv4Addr::new(192, 0, 2, 1),
-        Ipv4Addr::new(192, 0, 2, 2),
-        None,
-        limits,
-    )?;
-    let identity = LinuxInterfaceIdentity::new(1, 2, 3, 4, 5)?;
-    let mut link = HelperLink {
-        channel,
-        control: Some(control_write),
-        child: None,
-        lease: None,
-        intent: crate::intent::Intent::arp(&probe)?,
-        identity,
-        deadline: Instant::now() + Duration::from_secs(1),
-        send_confirmed: false,
-        poisoned: false,
-        signalled: false,
-    };
-    let cancelled = Arc::new(AtomicBool::new(false));
-    let signal = Arc::clone(&cancelled);
-    let worker = std::thread::spawn(move || {
-        std::thread::sleep(Duration::from_millis(20));
-        signal.store(true, Ordering::Release);
-    });
+    let (mut link, _other) = link_for_deadline(Instant::now() + Duration::from_secs(1))?;
+    link.control = Some(control_write);
+    let (cancelled, worker) = spawn_cancel_after(20);
     let start = Instant::now();
     let result = link.exchange(
         &[wire::OPEN],
@@ -532,10 +434,7 @@ fn cancellation_interrupts_a_silent_helper_during_open() -> Result<(), Box<dyn s
     worker
         .join()
         .map_err(|_| io::Error::other("cancellation thread failed"))?;
-    assert_eq!(
-        result.err().map(|error| error.kind()),
-        Some(io::ErrorKind::Interrupted)
-    );
+    assert_eq!(err_kind(result), Some(io::ErrorKind::Interrupted));
     assert!(
         start.elapsed() < Duration::from_millis(500),
         "cancellation waited for startup deadline"
@@ -546,16 +445,9 @@ fn cancellation_interrupts_a_silent_helper_during_open() -> Result<(), Box<dyn s
 #[test]
 fn interrupted_receive_keeps_the_client_usable() -> Result<(), Box<dyn std::error::Error>> {
     use nix::sys::socket::{MsgFlags, send};
-    use std::os::fd::AsRawFd;
 
     let deadline = Instant::now() + Duration::from_secs(3);
-    let mut link = link_for_deadline(deadline)?;
-    let peer = Peer {
-        pid: std::process::id(),
-        uid: nix::unistd::getuid().as_raw(),
-    };
-    let (channel, remote) = Channel::pair(peer)?;
-    link.channel = channel;
+    let (mut link, remote) = link_for_deadline(deadline)?;
     send(remote.as_raw_fd(), b"first", MsgFlags::empty())?;
     send(remote.as_raw_fd(), b"second", MsgFlags::empty())?;
 
@@ -572,19 +464,8 @@ fn interrupted_receive_keeps_the_client_usable() -> Result<(), Box<dyn std::erro
 fn repeated_receive_interruptions_leave_startup_cancellable()
 -> Result<(), Box<dyn std::error::Error>> {
     let deadline = Instant::now() + Duration::from_secs(3);
-    let mut link = link_for_deadline(deadline)?;
-    let peer = Peer {
-        pid: std::process::id(),
-        uid: nix::unistd::getuid().as_raw(),
-    };
-    let (channel, _remote) = Channel::pair(peer)?;
-    link.channel = channel;
-    let cancelled = Arc::new(AtomicBool::new(false));
-    let signal = Arc::clone(&cancelled);
-    let worker = std::thread::spawn(move || {
-        std::thread::sleep(Duration::from_millis(20));
-        signal.store(true, Ordering::Release);
-    });
+    let (mut link, _remote) = link_for_deadline(deadline)?;
+    let (cancelled, worker) = spawn_cancel_after(20);
     let _interrupted =
         crate::channel::fault::InterruptedReceive::repeated(Duration::from_millis(1));
     let start = Instant::now();
@@ -592,10 +473,7 @@ fn repeated_receive_interruptions_leave_startup_cancellable()
     worker
         .join()
         .map_err(|_| io::Error::other("cancellation thread failed"))?;
-    assert_eq!(
-        result.err().map(|error| error.kind()),
-        Some(io::ErrorKind::Interrupted)
-    );
+    assert_eq!(err_kind(result), Some(io::ErrorKind::Interrupted));
     assert!(
         link.signalled,
         "the cancellation was not observed by the client"

@@ -1,13 +1,13 @@
 use super::common::{
-    ByteOrder, CaptureConfig, PacketConfig, global_header, one_packet, record_header,
+    BE, CaptureConfig, LE, PacketConfig, TestResult, global_header, one_packet, record_header,
 };
 use l2_pcap::{CaptureReader, Error, FcsStatus, LinkType};
 use std::io::Cursor;
 
 #[test]
-fn declared_fcs_lengths() -> Result<(), Box<dyn std::error::Error>> {
+fn declared_fcs_lengths() -> TestResult {
     let bytes = [0x5a; 32];
-    for order in [ByteOrder::Little, ByteOrder::Big] {
+    for order in [LE, BE] {
         for nanoseconds in [false, true] {
             for words in 0_u8..=15 {
                 for link in [1_u16, 0xbeef] {
@@ -36,9 +36,14 @@ fn declared_fcs_lengths() -> Result<(), Box<dyn std::error::Error>> {
                         FcsStatus::present(words * 2)?
                     };
                     assert_eq!(packet.metadata().fcs(), expected, "network {network:#010x}");
-                    assert_eq!(packet.metadata().link_type(), LinkType::from_raw(link));
-                    assert_eq!(packet.bytes(), bytes);
-                    assert!(!packet.is_truncated());
+                    assert_eq!(
+                        (
+                            packet.metadata().link_type(),
+                            packet.bytes(),
+                            packet.is_truncated()
+                        ),
+                        (LinkType::from_raw(link), bytes.as_slice(), false)
+                    );
                     assert!(reader.next_packet()?.is_none());
                 }
             }
@@ -48,8 +53,9 @@ fn declared_fcs_lengths() -> Result<(), Box<dyn std::error::Error>> {
 }
 
 #[test]
-fn missing_fcs_length_is_unknown() -> Result<(), Box<dyn std::error::Error>> {
-    for order in [ByteOrder::Little, ByteOrder::Big] {
+fn missing_fcs_length_and_truncated_declaration() -> TestResult {
+    let bytes: Vec<u8> = (0..32).collect();
+    for order in [LE, BE] {
         for words in 0_u32..=15 {
             // The length nibble has no meaning when the P bit is clear
             let capture = one_packet(
@@ -66,25 +72,16 @@ fn missing_fcs_length_is_unknown() -> Result<(), Box<dyn std::error::Error>> {
                     original_len: 4,
                 },
             );
-            let mut reader = CaptureReader::new(Cursor::new(capture))?;
+            let packet = CaptureReader::new(Cursor::new(capture))?
+                .next_packet()?
+                .ok_or("missing packet")?;
             assert_eq!(
-                reader
-                    .next_packet()?
-                    .ok_or("missing packet")?
-                    .metadata()
-                    .fcs(),
+                packet.metadata().fcs(),
                 FcsStatus::Unknown,
                 "length nibble {words}"
             );
         }
-    }
-    Ok(())
-}
 
-#[test]
-fn truncated_packet_keeps_declaration() -> Result<(), Box<dyn std::error::Error>> {
-    let bytes: Vec<u8> = (0..32).collect();
-    for order in [ByteOrder::Little, ByteOrder::Big] {
         let mut capture = global_header(order, false, 64, 0x2400_0001);
         for captured in [0_u32, 4, 30, 32] {
             capture.extend_from_slice(&record_header(order, 0, 0, captured, 32));
@@ -94,7 +91,6 @@ fn truncated_packet_keeps_declaration() -> Result<(), Box<dyn std::error::Error>
                     .ok_or("fixture length")?,
             );
         }
-
         let mut reader = CaptureReader::new(Cursor::new(capture))?;
         for captured in [0_usize, 4, 30, 32] {
             let packet = reader.next_packet()?.ok_or("missing packet")?;
@@ -112,15 +108,14 @@ fn truncated_packet_keeps_declaration() -> Result<(), Box<dyn std::error::Error>
 
 #[test]
 fn invalid_fcs_bits() {
-    for order in [ByteOrder::Little, ByteOrder::Big] {
+    for order in [LE, BE] {
         // Reserved bits are invalid with or without a declared FCS length
         for bit in (16..=25).chain([27]) {
             for fcs in [0, 0x2400_0000, 0xf000_0000] {
                 let network = 1 | (1_u32 << bit) | fcs;
-                let capture = global_header(order, false, 64, network);
                 assert!(
                     matches!(
-                        CaptureReader::new(Cursor::new(capture)),
+                        CaptureReader::new(Cursor::new(global_header(order, false, 64, network))),
                         Err(Error::UnsupportedLinkMetadata { value }) if value == network
                     ),
                     "network {network:#010x}"
