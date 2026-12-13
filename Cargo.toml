@@ -27,3 +27,4 @@ cognitive_complexity = "deny"
 [profile.release]
 debug = 1
 strip = false
+lto = "thin"
