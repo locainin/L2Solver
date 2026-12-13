@@ -65,19 +65,10 @@ fn zip_tail_hint_requires_shared_work_before_reading() -> Result<(), Box<dyn Err
 fn aggregate_source_read_limit_skips_large_source_and_retains_later_small_input()
 -> Result<(), Box<dyn Error>> {
     #[cfg(target_os = "linux")]
-    const CHILD_MARKER: &str = "L2_TEST_SOURCE_QUOTA_CHILD";
-    #[cfg(target_os = "linux")]
-    if std::env::var_os(CHILD_MARKER).is_none() {
-        let output = std::process::Command::new(std::env::current_exe()?)
-            .args(["refine::tests::read_budget::aggregate_source_read_limit_skips_large_source_and_retains_later_small_input", "--exact"])
-            .env(CHILD_MARKER, "1")
-            .output()?;
-        assert!(
-            output.status.success(),
-            "child failed: {}{}",
-            String::from_utf8_lossy(&output.stdout),
-            String::from_utf8_lossy(&output.stderr)
-        );
+    if super::reexec_if_parent(
+        "L2_TEST_SOURCE_QUOTA_CHILD",
+        "refine::tests::read_budget::aggregate_source_read_limit_skips_large_source_and_retains_later_small_input",
+    )? {
         return Ok(());
     }
     let directory = tempfile::tempdir()?;

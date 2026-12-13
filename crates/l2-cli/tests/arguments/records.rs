@@ -1,69 +1,54 @@
-use super::common::{NumericDefault, TestResult, help_defaults, reject_zero, workbench};
+use super::common::{TestResult, opt, verify_budget_command};
 use l2_cli::arguments::WorkbenchCommand;
 use l2_workbench::protocol::RecordLimits;
 
-const COMMAND: &[&str] = &[
-    "records",
-    "case.json",
-    "--node",
-    "1",
-    "--schema",
-    "schema.json",
-];
-
-fn expected_defaults() -> [NumericDefault; 8] {
-    let limits = RecordLimits::default();
-    [
-        ("--max-schema-bytes", "1048576".to_owned()),
-        ("--max-input-bytes", limits.max_input_bytes.to_string()),
-        ("--max-records", limits.max_records.to_string()),
-        (
-            "--max-identifier-bytes",
-            limits.max_identifier_bytes.to_string(),
-        ),
-        ("--max-report-bytes", limits.max_report_bytes.to_string()),
-        ("--max-groups", limits.max_groups.to_string()),
-        ("--max-output-bytes", limits.max_output_bytes.to_string()),
-        (
-            "--max-issue-examples",
-            limits.max_issue_examples.to_string(),
-        ),
-    ]
-}
-
 #[test]
-fn preserves_numeric_defaults() -> TestResult {
-    let WorkbenchCommand::Records(options) = workbench(COMMAND)? else {
-        return Err("records command was not selected".into());
-    };
-    assert_eq!(
-        [
-            ("--max-schema-bytes", options.max_schema_bytes.to_string()),
-            ("--max-input-bytes", options.max_input_bytes.to_string()),
-            ("--max-records", options.max_records.to_string()),
-            (
-                "--max-identifier-bytes",
-                options.max_identifier_bytes.to_string()
-            ),
-            ("--max-report-bytes", options.max_report_bytes.to_string()),
-            ("--max-groups", options.max_groups.to_string()),
-            ("--max-output-bytes", options.max_output_bytes.to_string()),
-            (
-                "--max-issue-examples",
-                options.max_issue_examples.to_string()
-            ),
+fn numeric_defaults_zero_rejection_and_help() -> TestResult {
+    let l = RecordLimits::default();
+    verify_budget_command(
+        &[
+            "records",
+            "case.json",
+            "--node",
+            "1",
+            "--schema",
+            "schema.json",
         ],
-        expected_defaults()
-    );
-    Ok(())
-}
-
-#[test]
-fn rejects_zero_budgets() {
-    reject_zero(COMMAND, &expected_defaults());
-}
-
-#[test]
-fn help_shows_numeric_defaults() -> TestResult {
-    help_defaults(COMMAND, &expected_defaults())
+        |cmd| {
+            let WorkbenchCommand::Records(o) = cmd else {
+                return Err("records command was not selected".into());
+            };
+            Ok(vec![
+                (
+                    opt("--max-schema-bytes", 1_048_576),
+                    o.max_schema_bytes.to_string(),
+                ),
+                (
+                    opt("--max-input-bytes", l.max_input_bytes),
+                    o.max_input_bytes.to_string(),
+                ),
+                (
+                    opt("--max-records", l.max_records),
+                    o.max_records.to_string(),
+                ),
+                (
+                    opt("--max-identifier-bytes", l.max_identifier_bytes),
+                    o.max_identifier_bytes.to_string(),
+                ),
+                (
+                    opt("--max-report-bytes", l.max_report_bytes),
+                    o.max_report_bytes.to_string(),
+                ),
+                (opt("--max-groups", l.max_groups), o.max_groups.to_string()),
+                (
+                    opt("--max-output-bytes", l.max_output_bytes),
+                    o.max_output_bytes.to_string(),
+                ),
+                (
+                    opt("--max-issue-examples", l.max_issue_examples),
+                    o.max_issue_examples.to_string(),
+                ),
+            ])
+        },
+    )
 }

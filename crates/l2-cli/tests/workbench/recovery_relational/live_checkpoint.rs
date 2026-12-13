@@ -14,29 +14,28 @@ use crate::{
     },
 };
 use l2_workbench::{
-    job::cache::{Cache, SourceIdentity, StageKey},
-    job::{MemoryBudget, MemoryClass},
+    job::{
+        MemoryBudget, MemoryClass,
+        cache::{Cache, SourceIdentity, StageKey},
+    },
     protocol::{Direction, MessageContext, RelationalReplayHistory},
 };
+use std::error::Error;
+
+type TestResult = Result<(), Box<dyn Error>>;
 
 #[test]
-fn forged_history_capacity() -> Result<(), Box<dyn std::error::Error>> {
+fn history_decode_capacity_and_charge_release() -> TestResult {
     let memory = MemoryBudget::new(2 * 1024 * 1024);
     let mut saved = serde_json::to_value(RelationalReplayHistory::new(1024))?;
-    *saved.get_mut("max_bytes").ok_or("missing history limit")? = serde_json::json!(u64::MAX);
-    *saved
-        .get_mut("entry_capacity")
-        .ok_or("missing history capacity")? = serde_json::json!(u64::MAX / 128);
-    let encoded = serde_json::to_vec(&saved)?;
-    assert!(decode_history(&encoded, 1024, &memory).is_err());
-    assert_eq!(memory.snapshot()?.used_bytes, 0);
-    assert_eq!(memory.snapshot()?.rejected, 0);
-    Ok(())
-}
+    *saved.get_mut("max_bytes").ok_or("limit")? = serde_json::json!(u64::MAX);
+    *saved.get_mut("entry_capacity").ok_or("capacity")? = serde_json::json!(u64::MAX / 128);
+    assert!(decode_history(&serde_json::to_vec(&saved)?, 1024, &memory).is_err());
+    assert_eq!(
+        (memory.snapshot()?.used_bytes, memory.snapshot()?.rejected),
+        (0, 0)
+    );
 
-#[test]
-fn history_decode_releases_charge() -> Result<(), Box<dyn std::error::Error>> {
-    let memory = MemoryBudget::new(2 * 1024 * 1024);
     let maximum = 512 * 1024;
     let encoded = serde_json::to_vec(&RelationalReplayHistory::new(maximum))?;
     let history = decode_history(&encoded, maximum, &memory)?;
@@ -47,36 +46,27 @@ fn history_decode_releases_charge() -> Result<(), Box<dyn std::error::Error>> {
 }
 
 #[test]
-fn restored_positive_receipt() {
-    let assessment = GateAssessment {
-        status: GateStatus::ArtifactValidated,
-        details: serde_json::json!({}),
-        accepted_schema: None,
-        structural_evidence: None,
-        assessment_scope: None,
-        work_limited_at: None,
-    };
-    assert!(validate_saved_assessment(None, &assessment).is_err());
+fn restored_positive_and_structural_assessments_require_evidence() {
+    for status in [
+        GateStatus::ArtifactValidated,
+        GateStatus::StructurallySupported,
+    ] {
+        let assessment = GateAssessment {
+            status,
+            details: serde_json::json!({}),
+            accepted_schema: None,
+            structural_evidence: None,
+            assessment_scope: None,
+            work_limited_at: None,
+        };
+        assert!(validate_saved_assessment(None, &assessment).is_err());
+    }
 }
 
 #[test]
-fn restored_structural_witness() {
-    let assessment = GateAssessment {
-        status: GateStatus::StructurallySupported,
-        details: serde_json::json!({}),
-        accepted_schema: None,
-        structural_evidence: None,
-        assessment_scope: None,
-        work_limited_at: None,
-    };
-    assert!(validate_saved_assessment(None, &assessment).is_err());
-}
-
-#[test]
-fn cohort_charges() -> Result<(), Box<dyn std::error::Error>> {
+fn cohort_charges() -> TestResult {
     let memory = MemoryBudget::new(4 * 1024 * 1024);
-    let mut first = prepared_cohort(4096);
-    let mut second = prepared_cohort(8192);
+    let (mut first, mut second) = (prepared_cohort(4096), prepared_cohort(8192));
     admit_prepared(&mut first, &memory)?;
     let first_used = memory.snapshot()?.used_bytes;
     assert!(first_used >= 4096);
@@ -91,16 +81,16 @@ fn cohort_charges() -> Result<(), Box<dyn std::error::Error>> {
 }
 
 #[test]
-fn preflight_skips_history() -> Result<(), Box<dyn std::error::Error>> {
-    let temporary = tempfile::tempdir()?;
+fn preflight_skips_history() -> TestResult {
+    let tmp = tempfile::tempdir()?;
     let options = RecoveryOptions {
         memory_limit: 96 * 1024,
         cache_max_bytes: 1024 * 1024,
         ..RecoveryOptions::default()
     };
     let cache = Cache::open_at(
-        temporary.path().join("cache"),
-        temporary.path().join("state"),
+        tmp.path().join("cache"),
+        tmp.path().join("state"),
         options.cache_max_bytes,
     )?;
     let source = SourceIdentity::from_sha256("e".repeat(64))?;
@@ -118,7 +108,7 @@ fn preflight_skips_history() -> Result<(), Box<dyn std::error::Error>> {
 
     let mut case = l2_workbench::evidence::Case::new();
     let (cohort_key, samples) = simple_cohort(&mut case, 1)?;
-    let one = samples.get(..1).ok_or("missing single-session sample")?;
+    let one = samples.get(..1).ok_or("single sample")?;
     let plan = RecoveryPlan::default();
     let mut policy = normal_policy(&case)?;
     policy.relational_transform_plan.limits.max_total_bytes = 64 * 1024;
@@ -126,10 +116,7 @@ fn preflight_skips_history() -> Result<(), Box<dyn std::error::Error>> {
     let mut executor = test_support::build_executor(&mut case, &plan, &policy)?;
     add_cohort_views(&mut executor, cohort_key, one, one);
     assert!(executor.flush_relational_cohorts(RelationalLane::Normal)?);
-    let candidate = executor
-        .coordinator
-        .peek_next_id()
-        .ok_or("candidate was not queued")?;
+    let candidate = executor.coordinator.peek_next_id().ok_or("candidate")?;
     resume.prepare(executor.case)?;
 
     let (prepared, _) = prepare(
@@ -140,114 +127,94 @@ fn preflight_skips_history() -> Result<(), Box<dyn std::error::Error>> {
     )?;
     assert_eq!(prepared.len(), 1);
     assert_eq!(
-        prepared.first().and_then(|cohort| cohort.reason.as_deref()),
+        prepared.first().and_then(|c| c.reason.as_deref()),
         Some("insufficient_independent_sessions")
     );
     Ok(())
 }
 
 #[test]
-fn missing_history_skips_charge() -> Result<(), Box<dyn std::error::Error>> {
+fn history_take_skip_oversize_capacity_and_eviction() -> TestResult {
+    let maximum = 16 * 1024;
+
+    // Missing history skips charge
     let memory = MemoryBudget::new(64 * 1024);
     let mut histories = RelationalReplayHistories::default();
-    let mut context = prepared_cohort(0).context;
-    context.lane = RelationalLane::Incremental;
-    context.sessions_available = 2;
-
-    let history = take_history(&mut histories, 8, 16 * 1024, true, &context, None, &memory)?;
-    assert!(history.is_none());
+    let mut ctx = prepared_cohort(0).context;
+    ctx.lane = RelationalLane::Incremental;
+    ctx.sessions_available = 2;
+    assert!(take_history(&mut histories, 8, maximum, true, &ctx, None, &memory)?.is_none());
     assert_eq!(memory.snapshot()?.used_bytes, 0);
-    Ok(())
-}
 
-#[test]
-fn history_oversize_rejected() -> Result<(), Box<dyn std::error::Error>> {
-    let maximum = 16 * 1024;
-    for oversized_signature in [false, true] {
-        let memory = MemoryBudget::new(u64::try_from(maximum * 2)?);
-        let held = memory.try_reserve(MemoryClass::Executor, 1)?;
-        let before = memory.snapshot()?;
-        let mut histories = RelationalReplayHistories::default();
-        let mut context = prepared_cohort(0).context;
-        context.sessions_available = 2;
-        if oversized_signature {
-            context.samples = vec![history_sample(&context); maximum];
+    // Oversized signature or source_id rejected without charging
+    for oversized_sig in [false, true] {
+        let mem = MemoryBudget::new(u64::try_from(maximum * 2)?);
+        let held = mem.try_reserve(MemoryClass::Executor, 1)?;
+        let before = mem.snapshot()?;
+        let mut h = RelationalReplayHistories::default();
+        let mut c = prepared_cohort(0).context;
+        c.sessions_available = 2;
+        if oversized_sig {
+            c.samples = vec![history_sample(&c); maximum];
         } else {
-            context.key.source_id = "x".repeat(maximum);
+            c.key.source_id = "x".repeat(maximum);
         }
-
-        let history = take_history(&mut histories, 8, maximum, true, &context, None, &memory)?;
-        assert!(history.is_none());
-        let after = memory.snapshot()?;
-        assert_eq!(after.used_bytes, before.used_bytes);
-        assert_eq!(after.peak_bytes, before.peak_bytes);
-        assert_eq!(after.rejected, before.rejected);
+        assert!(take_history(&mut h, 8, maximum, true, &c, None, &mem)?.is_none());
+        let after = mem.snapshot()?;
+        assert_eq!(
+            (after.used_bytes, after.peak_bytes, after.rejected),
+            (before.used_bytes, before.peak_bytes, before.rejected)
+        );
         drop(held);
     }
-    Ok(())
-}
 
-#[test]
-fn history_capacity_enforced() -> Result<(), Box<dyn std::error::Error>> {
-    let maximum = 16 * 1024;
-    let memory = MemoryBudget::new(u64::try_from(maximum * 2 - 1)?);
-    let mut histories = RelationalReplayHistories::default();
-    let context = prepared_cohort(0).context;
+    // Capacity enforced
+    let mem = MemoryBudget::new(u64::try_from(maximum * 2 - 1)?);
+    let mut h = RelationalReplayHistories::default();
+    assert!(
+        take_history(
+            &mut h,
+            8,
+            maximum,
+            true,
+            &prepared_cohort(0).context,
+            None,
+            &mem
+        )
+        .is_err()
+    );
+    assert_eq!(mem.snapshot()?.rejected, 1);
 
-    assert!(take_history(&mut histories, 8, maximum, true, &context, None, &memory).is_err());
-    assert_eq!(memory.snapshot()?.rejected, 1);
-    Ok(())
-}
-
-#[test]
-fn unavailable_history_is_free() -> Result<(), Box<dyn std::error::Error>> {
-    let maximum = 16 * 1024;
+    // Unavailable history (0 slots or mismatched scope) is free
     for wrong_identity in [false, true] {
-        let memory = MemoryBudget::new(1);
-        let mut histories = RelationalReplayHistories::default();
-        let mut context = prepared_cohort(0).context;
-        let maximum_slots = if wrong_identity { 8 } else { 0 };
+        let mem = MemoryBudget::new(1);
+        let mut h = RelationalReplayHistories::default();
+        let mut c = prepared_cohort(0).context;
+        let slots = if wrong_identity { 8 } else { 0 };
         if wrong_identity {
-            let mut sample = history_sample(&context);
-            sample.context.scope = "other".to_owned();
-            context.samples.push(sample);
+            let mut s = history_sample(&c);
+            s.context.scope = "other".to_owned();
+            c.samples.push(s);
         }
-
-        assert!(
-            take_history(
-                &mut histories,
-                maximum_slots,
-                maximum,
-                true,
-                &context,
-                None,
-                &memory,
-            )?
-            .is_none()
+        assert!(take_history(&mut h, slots, maximum, true, &c, None, &mem)?.is_none());
+        assert_eq!(
+            (mem.snapshot()?.peak_bytes, mem.snapshot()?.rejected),
+            (0, 0)
         );
-        let snapshot = memory.snapshot()?;
-        assert_eq!(snapshot.peak_bytes, 0);
-        assert_eq!(snapshot.rejected, 0);
     }
-    Ok(())
-}
 
-#[test]
-fn history_replacement_evicts() -> Result<(), Box<dyn std::error::Error>> {
-    let maximum = 16 * 1024;
-    let memory = MemoryBudget::new(u64::try_from(maximum * 2)?);
-    let mut histories = RelationalReplayHistories::default();
-    let mut context = prepared_cohort(0).context;
-    let history = take_history(&mut histories, 8, maximum, true, &context, None, &memory)?
-        .ok_or("missing initial history")?;
-    histories.return_context(&context, history)?;
-    context.samples = vec![history_sample(&context); maximum];
-
-    assert!(take_history(&mut histories, 8, maximum, true, &context, None, &memory)?.is_none());
-    assert_eq!(memory.snapshot()?.used_bytes, 0);
-    context.samples.clear();
-    context.lane = RelationalLane::Incremental;
-    assert!(take_history(&mut histories, 8, maximum, true, &context, None, &memory)?.is_none());
+    // Replacement evicts previous entry
+    let mem = MemoryBudget::new(u64::try_from(maximum * 2)?);
+    let mut h = RelationalReplayHistories::default();
+    let mut c = prepared_cohort(0).context;
+    let initial = take_history(&mut h, 8, maximum, true, &c, None, &mem)?.ok_or("initial")?;
+    h.return_context(&c, initial)?;
+    c.samples = vec![history_sample(&c); maximum];
+    assert!(take_history(&mut h, 8, maximum, true, &c, None, &mem)?.is_none());
+    assert_eq!(mem.snapshot()?.used_bytes, 0);
+    c.samples.clear();
+    c.lane = RelationalLane::Incremental;
+    assert!(take_history(&mut h, 8, maximum, true, &c, None, &mem)?.is_none());
     Ok(())
 }
 
