@@ -844,10 +844,7 @@ fn find_eocd(bytes: &View<impl Read + Seek>) -> EocdSelection {
 
     // ZIP comments can contain a second end-aligned record, so retain every plausible interpretation
     let mut selected = None;
-    for (relative_offset, signature) in scan.windows(EOCD_SIGNATURE.len()).enumerate() {
-        if signature != EOCD_SIGNATURE {
-            continue;
-        }
+    for relative_offset in memchr::memmem::find_iter(&scan, EOCD_SIGNATURE) {
         let Some(offset) = scan_start.checked_add(relative_offset) else {
             continue;
         };
@@ -979,11 +976,9 @@ fn find_zip64_record_offset(
     while end > 0 {
         let start = end.saturating_sub(ZIP64_SCAN_BLOCK_BYTES);
         let scan = bytes.get(start..end)?;
-        for (relative, signature) in scan.windows(ZIP64_EOCD_SIGNATURE.len()).enumerate().rev() {
+        for relative in memchr::memmem::rfind_iter(&scan, ZIP64_EOCD_SIGNATURE) {
             let offset = start.checked_add(relative)?;
-            if signature == ZIP64_EOCD_SIGNATURE
-                && zip64_record_entry_count(bytes, offset, locator_offset).is_some()
-            {
+            if zip64_record_entry_count(bytes, offset, locator_offset).is_some() {
                 return Some(offset);
             }
         }

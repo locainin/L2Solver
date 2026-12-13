@@ -8,15 +8,15 @@ const CACHE_ENTRIES: usize = 8192;
 /// The database owns all scopes; this bounded cache only avoids repeated SQL lookups
 #[derive(Default)]
 pub(super) struct Cache {
-    values: HashMap<Vec<u8>, i64>,
+    values: HashMap<ForensicScope, i64>,
 }
 
 impl Cache {
     pub(super) fn retain(&mut self, connection: &Connection, scope: &ForensicScope) -> Result<i64> {
-        let value = serde_json::to_vec(scope)?;
-        if let Some(id) = self.values.get(&value) {
+        if let Some(id) = self.values.get(scope) {
             return Ok(*id);
         }
+        let value = serde_json::to_vec(scope)?;
         let inserted = connection
             .prepare_cached(
                 "INSERT INTO scopes(value) VALUES(?1) ON CONFLICT(value) DO NOTHING RETURNING id",
@@ -33,7 +33,7 @@ impl Cache {
         if self.values.len() == CACHE_ENTRIES {
             self.values.clear();
         }
-        self.values.insert(value, id);
+        self.values.insert(scope.clone(), id);
         Ok(id)
     }
 }

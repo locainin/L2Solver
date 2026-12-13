@@ -12,9 +12,7 @@ use super::{
 };
 use crate::{
     artifact::{ArtifactValidationOutcome, ArtifactValidator},
-    derivation::{
-        self, CounterWidth, DerivationLimits, DerivationStatus, OperandRef, Operation, Recipe,
-    },
+    derivation::{self, CounterWidth, StepFailure, StepStatus},
     integer::decode_unsigned,
     protocol::ByteOrder,
     sha256,
@@ -1428,33 +1426,55 @@ fn apply_transform(
             "payload exceeds the configured output bound",
         ));
     }
-    let recipe = transform_recipe(seed, operation_template);
+    let mut output = Vec::new();
+    output
+        .try_reserve_exact(total_length)
+        .map_err(|_| RelationalTransformError::AllocationFailed)?;
+    for payload in payloads {
+        output.extend_from_slice(payload.bytes);
+    }
+    let operation = operation_template.sha256_counter_xor();
     match reset {
-        RelationalCounterReset::Continuous => {
-            let mut combined = Vec::new();
-            combined
-                .try_reserve_exact(total_length)
-                .map_err(|_| RelationalTransformError::AllocationFailed)?;
-            for payload in payloads {
-                combined.extend_from_slice(payload.bytes);
-            }
-            run_transform_ranges(
-                std::iter::once(combined.as_slice()),
-                &recipe,
-                total_length,
-                seed.len(),
-                max_output_bytes,
-                work_limit,
-            )
-        }
-        RelationalCounterReset::PerRecord => run_transform_ranges(
-            payloads.iter().map(|payload| payload.bytes),
-            &recipe,
-            total_length,
-            seed.len(),
+        RelationalCounterReset::Continuous => run_transform_slices(
+            std::iter::once(output.as_mut_slice()),
+            seed,
+            operation,
             max_output_bytes,
             work_limit,
         ),
+        RelationalCounterReset::PerRecord => run_transform_per_record(
+            &mut output,
+            payloads,
+            seed,
+            operation,
+            max_output_bytes,
+            work_limit,
+        ),
+    }
+    .map(|outcome| finish_transform_output(output, outcome))
+}
+
+struct TransformSliceOutcome {
+    work_bytes: usize,
+    failure: Option<StepFailure>,
+}
+
+fn finish_transform_output(output: Vec<u8>, outcome: TransformSliceOutcome) -> TransformOutput {
+    if let Some(failure) = outcome.failure {
+        let unresolved_on_budget = matches!(failure, StepFailure::WorkBudgetExceeded { .. });
+        let reason = format!("{:?}", StepStatus::Failed { error: failure });
+        return TransformOutput {
+            output: None,
+            work_bytes: outcome.work_bytes,
+            unresolved_on_budget,
+            failure: Some(reason),
+        };
+    }
+    TransformOutput {
+        output: Some(output),
+        work_bytes: outcome.work_bytes,
+        unresolved_on_budget: false,
+        failure: None,
     }
 }
 
@@ -1469,67 +1489,82 @@ impl TransformOutput {
     }
 }
 
-fn transform_recipe(seed: &[u8], operation_template: RelationalOperationTemplate) -> Recipe {
-    let operation = operation_template.sha256_counter_xor();
-    Recipe {
-        steps: vec![Operation::Sha256CounterXor {
-            seed: OperandRef::from(seed.to_vec()),
-            initial_counter: operation.initial_counter,
-            counter_width: operation.counter_width,
-            counter_byte_order: operation.counter_byte_order,
-            seed_order: operation.seed_order,
-        }],
-        constraints: Vec::new(),
-    }
-}
-
-fn run_transform_ranges<'a>(
-    ranges: impl IntoIterator<Item = &'a [u8]>,
-    recipe: &Recipe,
-    total_length: usize,
-    seed_length: usize,
+fn run_transform_per_record(
+    output: &mut [u8],
+    payloads: &[LocatedPayload<'_>],
+    seed: &[u8],
+    operation: RelationalSha256CounterXor,
     max_output_bytes: usize,
     work_limit: usize,
-) -> Result<TransformOutput, RelationalTransformError> {
-    let mut output = Vec::new();
-    output
-        .try_reserve_exact(total_length)
-        .map_err(|_| RelationalTransformError::AllocationFailed)?;
+) -> Result<TransformSliceOutcome, RelationalTransformError> {
     let mut work_bytes = 0_usize;
-    for input in ranges {
-        let remaining = work_limit.saturating_sub(work_bytes);
-        let limits = DerivationLimits {
-            max_input_bytes: max_output_bytes,
+    let mut remaining_output = output;
+    for payload in payloads {
+        let (segment, rest) = remaining_output
+            .split_at_mut_checked(payload.bytes.len())
+            .ok_or(RelationalTransformError::InvalidInput(
+                "payload output buffer length mismatched",
+            ))?;
+        remaining_output = rest;
+        let remaining_work = work_limit.saturating_sub(work_bytes);
+        let outcome = derivation::run_sha256_counter_xor_in_place(
+            segment,
+            seed,
+            operation.initial_counter,
+            operation.counter_width,
+            operation.counter_byte_order,
+            operation.seed_order,
             max_output_bytes,
-            max_intermediate_bytes: max_output_bytes,
-            max_work_bytes: remaining,
-            max_steps: 1,
-            max_constraints: 1,
-            max_recipe_parameter_bytes: seed_length,
-        };
-        let report = derivation::run_with_limits(input, recipe, limits)?;
-        work_bytes = work_bytes.checked_add(report.work_bytes).ok_or(
+            remaining_work,
+        )?;
+        work_bytes = work_bytes.checked_add(outcome.work_bytes).ok_or(
             RelationalTransformError::InvalidPlan("relational transform work overflowed"),
         )?;
-        if report.status != DerivationStatus::Completed {
-            let reason = report.steps.first().map_or_else(
-                || "canonical derivation did not complete".to_owned(),
-                |step| format!("{:?}", step.status),
-            );
-            let unresolved_on_budget = reason.contains("WorkBudgetExceeded");
-            return Ok(TransformOutput {
-                output: None,
+        if outcome.failure.is_some() {
+            return Ok(TransformSliceOutcome {
                 work_bytes,
-                unresolved_on_budget,
-                failure: Some(reason),
+                failure: outcome.failure,
             });
         }
-        output.extend_from_slice(&report.output);
     }
-    Ok(TransformOutput {
-        output: Some(output),
+    Ok(TransformSliceOutcome {
         work_bytes,
-        unresolved_on_budget: false,
+        failure: None,
+    })
+}
+
+fn run_transform_slices<'a>(
+    slices: impl IntoIterator<Item = &'a mut [u8]>,
+    seed: &[u8],
+    operation: RelationalSha256CounterXor,
+    max_output_bytes: usize,
+    work_limit: usize,
+) -> Result<TransformSliceOutcome, RelationalTransformError> {
+    let mut work_bytes = 0_usize;
+    for slice in slices {
+        let remaining_work = work_limit.saturating_sub(work_bytes);
+        let outcome = derivation::run_sha256_counter_xor_in_place(
+            slice,
+            seed,
+            operation.initial_counter,
+            operation.counter_width,
+            operation.counter_byte_order,
+            operation.seed_order,
+            max_output_bytes,
+            remaining_work,
+        )?;
+        work_bytes = work_bytes.checked_add(outcome.work_bytes).ok_or(
+            RelationalTransformError::InvalidPlan("relational transform work overflowed"),
+        )?;
+        if outcome.failure.is_some() {
+            return Ok(TransformSliceOutcome {
+                work_bytes,
+                failure: outcome.failure,
+            });
+        }
+    }
+    Ok(TransformSliceOutcome {
+        work_bytes,
         failure: None,
     })
 }
@@ -1571,17 +1606,17 @@ fn locator_matches(
     index: Option<&SelectorIndex>,
     locator: &RelationalByteRangeLocator,
 ) -> Result<Vec<usize>, RelationalTransformError> {
-    let mut marker = Vec::new();
-    marker
-        .try_reserve_exact(locator.marker.len())
-        .map_err(|_| RelationalTransformError::AllocationFailed)?;
-    marker.extend_from_slice(&locator.marker);
-    let selector = Selector {
-        direction: locator.direction,
-        marker_offset: locator.marker_offset,
-        marker,
-    };
     if let Some(index) = index {
+        let mut marker = Vec::new();
+        marker
+            .try_reserve_exact(locator.marker.len())
+            .map_err(|_| RelationalTransformError::AllocationFailed)?;
+        marker.extend_from_slice(&locator.marker);
+        let selector = Selector {
+            direction: locator.direction,
+            marker_offset: locator.marker_offset,
+            marker,
+        };
         let Some(matches) = index.get(&selector) else {
             return Ok(Vec::new());
         };

@@ -5,7 +5,7 @@ use l2_discovery::link::{CookedFrame, NetworkEnvelope};
 use serde::Serialize;
 
 /// Capture-local scope, retaining auxiliary VLAN data separately from in-band tags
-#[derive(Clone, Debug, Eq, Ord, PartialEq, PartialOrd, Serialize)]
+#[derive(Clone, Debug, Eq, Hash, Ord, PartialEq, PartialOrd, Serialize)]
 pub struct ForensicScope {
     pub section: u32,
     pub interface: u32,

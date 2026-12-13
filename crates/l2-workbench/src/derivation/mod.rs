@@ -51,8 +51,8 @@ pub const DEFAULT_MAX_WORK_BYTES: usize = MAX_INPUT_BYTES * MAX_STEPS + MAX_INTE
 
 pub(crate) use identity::OperationIdentity;
 pub(crate) use transform::{
-    preview_sha256_counter_xor, select_bit_plane_chunks, sha256_counter_xor_work,
-    validate_sha256_counter_xor_capacity,
+    preview_sha256_counter_xor, run_sha256_counter_xor_in_place, select_bit_plane_chunks,
+    sha256_counter_xor_work, validate_sha256_counter_xor_capacity,
 };
 
 /// Report whether one recipe binds any operand to its selected input node

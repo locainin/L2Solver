@@ -37,6 +37,103 @@ pub fn validate_sha256_counter_xor_capacity(
     crypto::validate_sha256_counter_xor_capacity(input_length, initial_counter, counter_width)
 }
 
+/// Result of running a single bounded SHA-256 counter-XOR step in place
+pub struct Sha256CounterXorRunOutcome {
+    pub work_bytes: usize,
+    pub failure: Option<StepFailure>,
+}
+
+/// Apply bounded SHA-256 counter-XOR in place with the exact work and limit checks of `run_with_limits`
+#[expect(
+    clippy::too_many_arguments,
+    reason = "mirrors the exact counter-XOR parameters and bounds checked by the derivation engine"
+)]
+pub fn run_sha256_counter_xor_in_place(
+    buffer: &mut [u8],
+    seed: &[u8],
+    initial_counter: u64,
+    counter_width: CounterWidth,
+    counter_byte_order: CounterByteOrder,
+    seed_order: SeedCounterOrder,
+    max_output_bytes: usize,
+    max_work_bytes: usize,
+) -> Result<Sha256CounterXorRunOutcome, super::DerivationError> {
+    if max_output_bytes == 0 || max_work_bytes == 0 || seed.is_empty() {
+        return Err(super::DerivationError::InvalidLimits);
+    }
+    let input_length = buffer.len();
+    if input_length > max_output_bytes {
+        return Err(super::DerivationError::InputTooLong {
+            length: input_length,
+            limit: max_output_bytes,
+        });
+    }
+    if input_length > max_work_bytes {
+        return Ok(Sha256CounterXorRunOutcome {
+            work_bytes: 0,
+            failure: Some(StepFailure::WorkBudgetExceeded {
+                limit: max_work_bytes,
+            }),
+        });
+    }
+    let Some(reserved_work) =
+        crypto::sha256_counter_xor_work_overhead(input_length, seed.len(), counter_width)
+            .and_then(|overhead| input_length.checked_add(overhead))
+    else {
+        return Ok(Sha256CounterXorRunOutcome {
+            work_bytes: input_length,
+            failure: Some(StepFailure::WorkBudgetExceeded {
+                limit: max_work_bytes,
+            }),
+        });
+    };
+    if reserved_work > max_work_bytes {
+        return Ok(Sha256CounterXorRunOutcome {
+            work_bytes: input_length,
+            failure: Some(StepFailure::WorkBudgetExceeded {
+                limit: max_work_bytes,
+            }),
+        });
+    }
+    let work_output_limit = max_work_bytes - reserved_work;
+    let work_limited_output = work_output_limit < max_output_bytes;
+    let output_limit = max_output_bytes.min(work_output_limit);
+    if input_length > output_limit {
+        return Ok(if work_limited_output {
+            Sha256CounterXorRunOutcome {
+                work_bytes: input_length,
+                failure: Some(StepFailure::WorkBudgetExceeded {
+                    limit: max_work_bytes,
+                }),
+            }
+        } else {
+            Sha256CounterXorRunOutcome {
+                work_bytes: reserved_work,
+                failure: Some(StepFailure::OutputLimitExceeded {
+                    limit: output_limit,
+                }),
+            }
+        });
+    }
+    match crypto::sha256_counter_xor_in_place(
+        buffer,
+        seed,
+        initial_counter,
+        counter_width,
+        counter_byte_order,
+        seed_order,
+    ) {
+        Ok(()) => Ok(Sha256CounterXorRunOutcome {
+            work_bytes: reserved_work + input_length,
+            failure: None,
+        }),
+        Err(failure) => Ok(Sha256CounterXorRunOutcome {
+            work_bytes: reserved_work,
+            failure: Some(failure),
+        }),
+    }
+}
+
 /// Apply the canonical SHA-256 counter-XOR primitive to one bounded byte prefix
 pub fn preview_sha256_counter_xor(
     input: &[u8],

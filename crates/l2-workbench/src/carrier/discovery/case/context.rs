@@ -1,7 +1,7 @@
 //! Resolve packet and stream identity without dropping each sample's original tuple
 
 use super::super::model::{DiscoveryError, DiscoveryMapping};
-use crate::evidence::{Blob, Node};
+use crate::evidence::{Case, Node};
 use std::collections::{BTreeSet, HashMap};
 
 pub(super) struct CaseContext {
@@ -32,30 +32,29 @@ struct RawContext<'a> {
 }
 
 pub(super) fn case_context(
+    case: &Case,
     node: &Node,
-    nodes: &HashMap<u64, &Node>,
-    blobs: &HashMap<&str, &Blob>,
     packet_episodes: &HashMap<u64, Vec<u64>>,
     contains: &HashMap<u64, Vec<u64>>,
     mappings: &[DiscoveryMapping],
     session_fallback: Option<u64>,
 ) -> Result<CaseContext, DiscoveryError> {
     let raw = match node.kind.as_str() {
-        "packet" => packet_context(node, blobs, packet_episodes, session_fallback)?,
+        "packet" => packet_context(case, node, packet_episodes, session_fallback)?,
         "udp_payload" => udp_context(node),
-        "tcp_byte_run" => tcp_context(node, nodes, contains)?,
+        "tcp_byte_run" => tcp_context(case, node, contains)?,
         _ => return Err(DiscoveryError::UnsupportedNodeKind { node_id: node.id }),
     };
     finish_context(node, mappings, raw)
 }
 
 fn packet_context<'a>(
+    case: &Case,
     node: &'a Node,
-    blobs: &HashMap<&str, &Blob>,
     packet_episodes: &HashMap<u64, Vec<u64>>,
     session_fallback: Option<u64>,
 ) -> Result<RawContext<'a>, DiscoveryError> {
-    let endpoints = packet_endpoints(node, blobs)?;
+    let endpoints = packet_endpoints(case, node)?;
     let protocol = protocol_label(endpoints.protocol);
     let source = socket_identity(endpoints.source, endpoints.ports.map(|(source, _)| source));
     let destination = socket_identity(
@@ -119,13 +118,13 @@ fn udp_context(node: &Node) -> RawContext<'_> {
 }
 
 fn tcp_context<'a>(
+    case: &'a Case,
     node: &Node,
-    nodes: &HashMap<u64, &'a Node>,
     contains: &HashMap<u64, Vec<u64>>,
 ) -> Result<RawContext<'a>, DiscoveryError> {
-    let direction = containing_node(node.id, nodes, contains, "tcp_direction")
+    let direction = containing_node(case, node.id, contains, "tcp_direction")
         .ok_or(DiscoveryError::UnresolvedCaseContext { node_id: node.id })?;
-    let episode = containing_node(direction.id, nodes, contains, "tcp_episode")
+    let episode = containing_node(case, direction.id, contains, "tcp_episode")
         .ok_or(DiscoveryError::UnresolvedCaseContext { node_id: node.id })?;
     Ok(RawContext {
         scope: episode.details.get("scope"),
@@ -159,16 +158,15 @@ fn tcp_context<'a>(
 }
 
 fn containing_node<'a>(
+    case: &'a Case,
     child_id: u64,
-    nodes: &HashMap<u64, &'a Node>,
     contains: &HashMap<u64, Vec<u64>>,
     kind: &str,
 ) -> Option<&'a Node> {
     let mut parent = None;
     for parent_id in contains.get(&child_id)? {
-        let Some(candidate) = nodes
-            .get(parent_id)
-            .copied()
+        let Some(candidate) = case
+            .node(*parent_id)
             .filter(|candidate| candidate.kind == kind)
         else {
             continue;
@@ -222,15 +220,15 @@ pub(super) fn endpoint_identity(value: &serde_json::Value) -> Option<String> {
 }
 
 pub(super) fn packet_endpoints(
+    case: &Case,
     node: &Node,
-    blobs: &HashMap<&str, &Blob>,
 ) -> Result<PacketEndpoints, DiscoveryError> {
     let blob_id = node
         .blob
         .as_deref()
         .ok_or(DiscoveryError::MissingBlob { node_id: node.id })?;
-    let bytes = blobs
-        .get(blob_id)
+    let bytes = case
+        .blob(blob_id)
         .map(|blob| blob.bytes.as_slice())
         .ok_or(DiscoveryError::MissingBlob { node_id: node.id })?;
     let frame = l2_core::decode(bytes)
@@ -246,16 +244,13 @@ pub(super) fn packet_endpoints(
     })
 }
 
-pub(super) fn packet_payload_is_empty(
-    node: &Node,
-    blobs: &HashMap<&str, &Blob>,
-) -> Result<bool, DiscoveryError> {
+pub(super) fn packet_payload_is_empty(case: &Case, node: &Node) -> Result<bool, DiscoveryError> {
     let blob_id = node
         .blob
         .as_deref()
         .ok_or(DiscoveryError::MissingBlob { node_id: node.id })?;
-    let bytes = blobs
-        .get(blob_id)
+    let bytes = case
+        .blob(blob_id)
         .map(|blob| blob.bytes.as_slice())
         .ok_or(DiscoveryError::MissingBlob { node_id: node.id })?;
     let frame = l2_core::decode(bytes)

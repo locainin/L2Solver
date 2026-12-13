@@ -285,14 +285,16 @@ impl Store {
         limits: Limits,
         mut packet_flow_ids: Option<&mut Vec<(u32, i64)>>,
     ) -> Result<(Vec<Record>, u64, Vec<RecordRetentionLimit>)> {
-        let mut file = packets::source_file(&self.sources.path(), &source.source_id)?;
+        let mut reader = packets::FrameReader::open(&self.sources.path(), &source.source_id)?;
+        let mut contexts = packets::ContextCache::default();
         let byte_limit = u64::try_from(limits.bytes)?;
         let mut retained_bytes = 0_u64;
         let mut records = Vec::new();
         let mut retention_limits = Vec::new();
         let planning_limits = packet_flow_ids.is_none().then_some(limits);
         // The union query is capture ordered, so each budget keeps one source-order prefix
-        let mut retain_packet = |packet: super::Packet| {
+        let mut retain_packet = |row: packets::FrameRow| {
+            let packet = &row.packet;
             if let Some(packet_flow_ids) = packet_flow_ids.as_deref_mut() {
                 let flow = packet
                     .flow
@@ -315,7 +317,7 @@ impl Store {
                 }
                 return Ok(false);
             }
-            let frame = packets::read_frame(&self.connection, &mut file, &packet)?;
+            let frame = reader.read_frame(&self.connection, &mut contexts, &row)?;
             retained_bytes += packet.range.length;
             records.push(Record {
                 number: packet.number,
@@ -341,7 +343,7 @@ impl Store {
         &self,
         source_id: &str,
         flow: i64,
-        mut visitor: impl FnMut(super::Packet) -> Result<bool>,
+        mut visitor: impl FnMut(packets::FrameRow) -> Result<bool>,
     ) -> Result<u64> {
         let parameters = rusqlite::params![flow, source_id];
         let total: u64 = self
@@ -351,15 +353,42 @@ impl Store {
             )?
             .query_row(parameters, |row| row.get(0))?;
         let mut statement = self.connection.prepare_cached(
-            "SELECT s.sha256,p.number,p.offset,p.length,p.flow FROM sources s CROSS JOIN packets p INDEXED BY packets_flow ON p.source=s.id WHERE s.sha256=?2 AND p.flow=?1 ORDER BY p.number",
+            "SELECT s.sha256,p.number,p.offset,p.length,p.flow,p.original_length,p.ticks,p.framing_offset,p.format,p.context,p.sha256 FROM sources s CROSS JOIN packets p INDEXED BY packets_flow ON p.source=s.id WHERE s.sha256=?2 AND p.flow=?1 ORDER BY p.number",
         )?;
         let mut rows = statement.query(rusqlite::params![flow, source_id])?;
         while let Some(row) = rows.next()? {
-            if !visitor(packets::packet_row(row)?)? {
+            if !visitor(packets::frame_row(row)?)? {
                 break;
             }
         }
         Ok(total)
+    }
+
+    fn insert_cohort_flows(&self, flow_ids: &[i64]) -> Result<()> {
+        self.connection
+            .execute_batch("SAVEPOINT l2_workbench_cohort_insert")?;
+        let inserted = (|| -> Result<()> {
+            let mut statement = self
+                .connection
+                .prepare_cached("INSERT INTO temp.l2_workbench_cohort_flows(id) VALUES(?1)")?;
+            for flow in flow_ids {
+                statement.execute([flow])?;
+            }
+            Ok(())
+        })();
+        match inserted {
+            Ok(()) => {
+                self.connection
+                    .execute_batch("RELEASE SAVEPOINT l2_workbench_cohort_insert")?;
+                Ok(())
+            }
+            Err(error) => {
+                let _ = self.connection.execute_batch(
+                    "ROLLBACK TO SAVEPOINT l2_workbench_cohort_insert; RELEASE SAVEPOINT l2_workbench_cohort_insert",
+                );
+                Err(error)
+            }
+        }
     }
 
     fn visit_flow_cohort_packets(
@@ -369,19 +398,14 @@ impl Store {
         selected_records: u64,
         // None is reserved for visitors that consume every selected row
         limits: Option<Limits>,
-        mut visitor: impl FnMut(super::Packet) -> Result<bool>,
+        mut visitor: impl FnMut(packets::FrameRow) -> Result<bool>,
     ) -> Result<u64> {
         // A temporary table avoids a variable-count limit while keeping SQLite's sort file-backed
         self.connection.execute_batch(
             "DROP TABLE IF EXISTS temp.l2_workbench_cohort_flows; CREATE TEMP TABLE l2_workbench_cohort_flows (id INTEGER PRIMARY KEY)",
         )?;
         let selected = (|| {
-            for flow in flow_ids {
-                self.connection.execute(
-                    "INSERT INTO temp.l2_workbench_cohort_flows(id) VALUES(?1)",
-                    [flow],
-                )?;
-            }
+            self.insert_cohort_flows(flow_ids)?;
             let indexed = self.has_packet_flow_index()?;
             // Many selected flows favor a source scan over individual index lookups
             let indexable = indexed
@@ -414,9 +438,9 @@ impl Store {
                 && all_fit;
             // Dense selections keep their natural source order without an extra sort
             let query = if sparse {
-                "SELECT s.sha256,p.number,p.offset,p.length,p.flow FROM sources s CROSS JOIN temp.l2_workbench_cohort_flows f CROSS JOIN packets p INDEXED BY packets_flow ON p.source=s.id AND p.flow=f.id WHERE s.sha256=?1 ORDER BY p.number"
+                "SELECT s.sha256,p.number,p.offset,p.length,p.flow,p.original_length,p.ticks,p.framing_offset,p.format,p.context,p.sha256 FROM sources s CROSS JOIN temp.l2_workbench_cohort_flows f CROSS JOIN packets p INDEXED BY packets_flow ON p.source=s.id AND p.flow=f.id WHERE s.sha256=?1 ORDER BY p.number"
             } else {
-                "SELECT s.sha256,p.number,p.offset,p.length,p.flow FROM packets p JOIN sources s ON s.id=p.source JOIN temp.l2_workbench_cohort_flows f ON f.id=p.flow WHERE s.sha256=?1 ORDER BY p.number"
+                "SELECT s.sha256,p.number,p.offset,p.length,p.flow,p.original_length,p.ticks,p.framing_offset,p.format,p.context,p.sha256 FROM packets p JOIN sources s ON s.id=p.source JOIN temp.l2_workbench_cohort_flows f ON f.id=p.flow WHERE s.sha256=?1 ORDER BY p.number"
             };
             let mut statement = self.connection.prepare(query)?;
             let mut rows = statement.query([&source.source_id])?;
@@ -425,7 +449,7 @@ impl Store {
                 visited = visited
                     .checked_add(1)
                     .ok_or_else(|| invalid("selected flow record count overflow"))?;
-                if !visitor(packets::packet_row(row)?)? {
+                if !visitor(packets::frame_row(row)?)? {
                     if all_fit {
                         return Err(invalid(
                             "selected cohort exceeded its validated packet limits",
@@ -475,7 +499,8 @@ fn visit_flow_page_tail(
     let mut after_packet = request.after_packet;
     let mut pending = None;
     let mut visited_records = 0_u64;
-    let mut file = packets::source_file(&store.sources.path(), &request.source.source_id)?;
+    let mut reader = packets::FrameReader::open(&store.sources.path(), &request.source.source_id)?;
+    let mut contexts = packets::ContextCache::default();
     loop {
         let (page_packets, exhausted) = collect_flow_page_packets(
             &store.connection,
@@ -493,7 +518,8 @@ fn visit_flow_page_tail(
 
         let records = read_flow_page_records(
             store,
-            &mut file,
+            &mut reader,
+            &mut contexts,
             request.flow,
             &request.source.source_id,
             page_packets,
@@ -521,22 +547,22 @@ fn visit_flow_page_tail(
 
 fn read_flow_page_records(
     store: &Store,
-    file: &mut std::fs::File,
+    reader: &mut packets::FrameReader,
+    contexts: &mut packets::ContextCache,
     flow: i64,
     source_id: &str,
-    packets: Vec<super::Packet>,
+    rows: Vec<packets::FrameRow>,
 ) -> Result<Vec<Record>> {
-    packets
-        .into_iter()
-        .map(|packet| {
-            if packet.flow != Some(flow) || packet.source_id != source_id {
+    rows.into_iter()
+        .map(|row| {
+            if row.packet.flow != Some(flow) || row.packet.source_id != source_id {
                 return Err(invalid(
                     "flow page record does not match its indexed source",
                 ));
             }
-            let frame = packets::read_frame(&store.connection, file, &packet)?;
+            let frame = reader.read_frame(&store.connection, contexts, &row)?;
             Ok(Record {
-                number: packet.number,
+                number: row.packet.number,
                 frame,
             })
         })
@@ -578,29 +604,29 @@ fn collect_flow_page_packets(
     connection: &rusqlite::Connection,
     flow: i64,
     after_packet: &mut u32,
-    pending: &mut Option<super::Packet>,
+    pending: &mut Option<packets::FrameRow>,
     limits: Limits,
-) -> Result<(Vec<super::Packet>, bool)> {
+) -> Result<(Vec<packets::FrameRow>, bool)> {
     let mut page = Vec::new();
     let mut page_bytes = 0_usize;
-    if let Some(packet) = pending.take() {
-        page_bytes = usize::try_from(packet.range.length)?;
-        page.push(packet);
+    if let Some(row) = pending.take() {
+        page_bytes = usize::try_from(row.packet.range.length)?;
+        page.push(row);
     }
 
     let mut statement = connection.prepare(
-        "SELECT s.sha256,p.number,p.offset,p.length,p.flow FROM packets p JOIN sources s ON s.id=p.source WHERE p.flow=?1 AND p.number>?2 ORDER BY p.number",
+        "SELECT s.sha256,p.number,p.offset,p.length,p.flow,p.original_length,p.ticks,p.framing_offset,p.format,p.context,p.sha256 FROM packets p JOIN sources s ON s.id=p.source WHERE p.flow=?1 AND p.number>?2 ORDER BY p.number",
     )?;
     let mut rows = statement.query(rusqlite::params![flow, *after_packet])?;
     let mut exhausted = true;
     while let Some(row) = rows.next()? {
-        let packet = packets::packet_row(row)?;
-        *after_packet = packet.number;
-        let frame_bytes = usize::try_from(packet.range.length)?;
+        let frame_row = packets::frame_row(row)?;
+        *after_packet = frame_row.packet.number;
+        let frame_bytes = usize::try_from(frame_row.packet.range.length)?;
         if frame_bytes > limits.bytes {
             return Err(super::FlowPageError::RecordExceedsByteLimit {
-                packet: packet.number,
-                frame_bytes: packet.range.length,
+                packet: frame_row.packet.number,
+                frame_bytes: frame_row.packet.range.length,
                 byte_limit: limits.bytes,
             }
             .into());
@@ -610,14 +636,14 @@ fn collect_flow_page_packets(
                 return Err(super::FlowPageError::NoProgress.into());
             }
             // The cursor passed this row, so pending supplies it once on the next page
-            *pending = Some(packet);
+            *pending = Some(frame_row);
             exhausted = false;
             break;
         }
         page_bytes = page_bytes
             .checked_add(frame_bytes)
             .ok_or_else(|| invalid("flow page byte count overflowed"))?;
-        page.push(packet);
+        page.push(frame_row);
     }
     Ok((page, exhausted))
 }

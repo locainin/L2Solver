@@ -1,16 +1,39 @@
 use super::{MAX_DETAILED_SPANS, Observation, RangeReport, Span, SpanStatus};
 
 #[derive(Clone, Copy, Default)]
-pub(super) struct Position {
-    value: Option<u8>,
-    conflict: bool,
-}
+pub(super) struct Position(u16);
 
 impl Position {
+    const OBSERVED_BIT: u16 = 0x0100;
+    const CONFLICT_BIT: u16 = 0x0200;
+
+    fn observe(&mut self, byte: u8) {
+        if self.0 & Self::OBSERVED_BIT != 0 {
+            if (self.0 & 0x00ff) != u16::from(byte) {
+                self.0 |= Self::CONFLICT_BIT;
+            }
+        } else {
+            self.0 = Self::OBSERVED_BIT | u16::from(byte);
+        }
+    }
+
+    const fn is_conflict(self) -> bool {
+        self.0 & Self::CONFLICT_BIT != 0
+    }
+
+    const fn is_observed(self) -> bool {
+        self.0 & Self::OBSERVED_BIT != 0
+    }
+
+    const fn byte(self) -> u8 {
+        let [low, _] = self.0.to_le_bytes();
+        low
+    }
+
     const fn status(self) -> SpanStatus {
-        if self.conflict {
+        if self.is_conflict() {
             SpanStatus::Conflict
-        } else if self.value.is_some() {
+        } else if self.is_observed() {
             SpanStatus::Observed
         } else {
             SpanStatus::Gap
@@ -27,14 +50,13 @@ pub(super) fn finish<const ADMITTED: bool>(
 ) -> RangeReport {
     let mut positions = vec![Position::default(); length];
     for observation in &observations {
-        for (position, byte) in positions
+        for (position, &byte) in positions
             .iter_mut()
             .skip(observation.range_offset)
             .zip(&observation.bytes)
         {
             // A conflict stays a conflict even when later packets repeat the first value
-            position.conflict |= position.value.is_some_and(|previous| previous != *byte);
-            position.value.get_or_insert(*byte);
+            position.observe(byte);
         }
     }
     let mut report = RangeReport {
@@ -48,75 +70,109 @@ pub(super) fn finish<const ADMITTED: bool>(
         observations,
         spans: Vec::new(),
     };
-    let mut detail_omitted = false;
-    for (offset, (position, omitted)) in positions.into_iter().zip(omitted_coverage).enumerate() {
-        let status = position.status();
-        if position.conflict {
-            report.conflicting_bytes += 1;
-        } else if position.value.is_some() {
-            report.observed_bytes += 1;
-        } else {
-            report.missing_bytes += 1;
+    let count = positions.len().min(omitted_coverage.len());
+    let mut offset = 0_usize;
+    while offset < count {
+        let (Some(&first_position), Some(&omitted)) =
+            (positions.get(offset), omitted_coverage.get(offset))
+        else {
+            break;
+        };
+        if report.spans.len() == MAX_DETAILED_SPANS {
+            finish_omitted_tail::<ADMITTED>(&positions, offset, count, &mut report);
+            break;
         }
-        if !detail_omitted
-            && !append_span::<ADMITTED>(&mut report.spans, offset, status, *omitted, position.value)
+        let status = first_position.status();
+        let mut end = offset + 1;
+        while end < count
+            && let (Some(&next_position), Some(&next_omitted)) =
+                (positions.get(end), omitted_coverage.get(end))
+            && next_position.status() == status
+            && next_omitted == omitted
         {
-            detail_omitted = true;
-            if ADMITTED {
-                super::memory::reserve_next(&mut report.spans);
-            }
-            report.spans.push(Span {
-                offset,
-                length: 0,
-                status: SpanStatus::Omitted,
-                omitted_observation: true,
-                bytes: None,
-            });
+            end += 1;
         }
-        if detail_omitted && let Some(span) = report.spans.last_mut() {
-            span.length += 1;
-        }
-        report.omitted_bytes += usize::from(*omitted || detail_omitted);
+        let run_len = end - offset;
+        account_status_run(status, omitted, run_len, &mut report);
+        push_detailed_span::<ADMITTED>(&positions, offset, end, status, omitted, &mut report.spans);
+        offset = end;
     }
     report
 }
 
-fn append_span<const ADMITTED: bool>(
-    spans: &mut Vec<Span>,
-    offset: usize,
+const fn account_status_run(
     status: SpanStatus,
     omitted: bool,
-    value: Option<u8>,
-) -> bool {
-    if let Some(previous) = spans.last_mut()
-        && previous.status == status
-        && previous.omitted_observation == omitted
-    {
-        previous.length += 1;
-        if let (Some(bytes), Some(value)) = (&mut previous.bytes, value) {
-            if ADMITTED {
-                super::memory::reserve_next(bytes);
-            }
-            bytes.push(value);
-        }
-        return true;
+    run_len: usize,
+    report: &mut RangeReport,
+) {
+    match status {
+        SpanStatus::Conflict => report.conflicting_bytes += run_len,
+        SpanStatus::Observed => report.observed_bytes += run_len,
+        SpanStatus::Gap | SpanStatus::Omitted => report.missing_bytes += run_len,
     }
-    if spans.len() == MAX_DETAILED_SPANS {
-        return false;
+    if omitted {
+        report.omitted_bytes += run_len;
     }
+}
+
+fn push_detailed_span<const ADMITTED: bool>(
+    positions: &[Position],
+    start: usize,
+    end: usize,
+    status: SpanStatus,
+    omitted: bool,
+    spans: &mut Vec<Span>,
+) {
     if ADMITTED {
         super::memory::reserve_next(spans);
     }
+    let run_len = end - start;
+    let bytes = if status == SpanStatus::Observed {
+        let mut values = Vec::with_capacity(run_len);
+        if let Some(slice) = positions.get(start..end) {
+            values.extend(slice.iter().map(|position| position.byte()));
+        }
+        Some(values)
+    } else {
+        None
+    };
     spans.push(Span {
-        offset,
-        length: 1,
+        offset: start,
+        length: run_len,
         status,
         omitted_observation: omitted,
-        bytes: if status == SpanStatus::Observed {
-            value.map(|byte| vec![byte])
-        } else {
-            None
-        },
+        bytes,
     });
-    true
+}
+
+fn finish_omitted_tail<const ADMITTED: bool>(
+    positions: &[Position],
+    start: usize,
+    end: usize,
+    report: &mut RangeReport,
+) {
+    if let Some(tail) = positions.get(start..end) {
+        for &position in tail {
+            if position.is_conflict() {
+                report.conflicting_bytes += 1;
+            } else if position.is_observed() {
+                report.observed_bytes += 1;
+            } else {
+                report.missing_bytes += 1;
+            }
+        }
+    }
+    let tail_len = end - start;
+    report.omitted_bytes += tail_len;
+    if ADMITTED {
+        super::memory::reserve_next(&mut report.spans);
+    }
+    report.spans.push(Span {
+        offset: start,
+        length: tail_len,
+        status: SpanStatus::Omitted,
+        omitted_observation: true,
+        bytes: None,
+    });
 }
