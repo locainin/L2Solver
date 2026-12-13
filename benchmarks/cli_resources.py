@@ -2,6 +2,10 @@
 
 Run python -m benchmarks.cli_resources from the workspace root with GNU time
 and cached Cargo dependencies. Use --binary PATH to skip all builds.
+Use --matrix for all shipping combinations or --variant reporting
+--incremental l2-core --incremental l2-cli for private source edits.
+Save stdout for --baseline FILE to cap package counts and executable bytes.
+Heap counts include process startup, decoding and report serialization.
 Max RSS is the largest individual process high-water mark reported by GNU
 time, not the sum of concurrently resident compiler processes.
 """
@@ -16,48 +20,32 @@ import subprocess
 import tempfile
 import time
 from datetime import UTC, datetime
+from functools import partial
 from pathlib import Path
 
+from benchmarks import cli_heap
+from benchmarks.cli_build import (
+    VARIANTS,
+    build_command,
+    dependencies,
+    edit_source,
+    snapshot,
+    verify_rebuild,
+)
 from benchmarks.cli_fixtures import KINDS, write_capture, write_pcapng
 from benchmarks.cli_reports import download
-from scripts.build_install import PROFILES
-
-VARIANTS = {**PROFILES, "workbench": ("workbench",)}
 
 ROOT = Path(__file__).resolve().parents[1]
 
 
-def build_command(directory, variant, jobs, profile):
-    command = [
-        "cargo",
-        "build",
-        "--locked",
-        "--offline",
-        "--jobs",
-        str(jobs),
-        "--target-dir",
-        str(directory / variant),
-        "-p",
-        "l2-cli",
-        "--bin",
-        "l2solver",
-        "--no-default-features",
-    ]
-    if features := VARIANTS[variant]:
-        command.extend(["--features", ",".join(features)])
-    if profile == "release":
-        command.append("--release")
-    return command
-
-
-def measure(command, directory, expected=0):
+def measure(command, directory, expected=0, *, cwd=None):
     # Keep child output separate from the timing data and the final JSON
     metrics = directory / "time.txt"
     with (directory / "stdout").open("wb") as output:
         start = time.perf_counter()
         process = subprocess.run(
             ["time", "-q", "-o", metrics, "-f", "%U %S %M", "--", *command],
-            cwd=ROOT,
+            cwd=cwd or ROOT,
             stdout=output,
             check=False,
             env={**os.environ, "LC_ALL": "C"},
@@ -83,6 +71,9 @@ def validate_report(report, records, kind="http"):
     malformed = (records + 1) // 2 if kind == "malformed" else 0
     arp = records // 3 if kind in ("mixed", "multi") else 0
     expected = records - malformed - arp
+    if kind == "diverse":
+        cycles, tail = divmod(records, 6)
+        expected = cycles * 3 + (tail >= 1) + (tail >= 4)
     if (
         any(type(n) is not int for n in [*frames, parsed])
         or frames != counts
@@ -137,65 +128,90 @@ def violations(report, minima, maxima):
     return failures
 
 
-def build(directory, variant, jobs, profile, sample):
+def build(directory, variant, jobs, profile, sample, crates=()):
+    root = snapshot(ROOT, directory / f"{variant}-source") if crates else ROOT
+    packages = dependencies(root, variant)
+    sample["dependencies"] = len(packages)
+    available = {line.split()[0] for line in packages} | {"l2-cli"}
+    for crate in crates:
+        if crate not in available or not (root / "crates" / crate / "src").is_dir():
+            raise ValueError(f"{crate} is not a workspace dependency of {variant}")
     command = build_command(directory, variant, jobs, profile)
-    sample["build"] = measure(command, directory)
+    sample["build"] = measure(command, directory, cwd=root)
     # Reuse exactly this target with unchanged sources for the no-op rebuild
-    sample["warm_build"] = measure(command, directory)
+    sample["warm_build"] = measure(command, directory, cwd=root)
+    for crate in crates:
+        edit_source(root, crate)
+        timing = measure([*command, "--message-format=json"], directory, cwd=root)
+        verify_rebuild(directory / "stdout", crate)
+        sample.setdefault("incremental", {})[crate] = timing
     return directory / variant / profile / "l2solver"
 
 
-def suite(binary, directory, records, sample):
+def suite(binary, directory, records, sample, heap):
     info = json.loads(
         subprocess.check_output([binary, "version", "--features", "--json"])
     )
     sample.update(features=info["features"], version=info["version"])
+    if heap and "workbench" in sample["features"]:
+        sample["heap"] = {"skipped": "jemalloc bypasses heaptrack"}
+        heap = False
     output = directory / "stdout"
     for kind in KINDS:
         path = directory / f"{kind}.pcapng"
+        command = [binary, "assess", path, "--format", "json"]
         timing = measure(
-            [binary, "assess", path, "--format", "json"],
+            command,
             directory,
             expected=3 if kind == "malformed" else 0,
         )
         validate_report(json.loads(output.read_bytes()), records, kind)
         sample[kind] = {
             **timing,
+            "cpu_percent": 100
+            * (timing["user_seconds"] + timing["system_seconds"])
+            / timing["wall_seconds"],
             "capture_bytes": path.stat().st_size,
             "records_per_second": records / timing["wall_seconds"],
         }
-        if kind != "malformed":
-            output.replace(directory / f"{kind}.json")
+        if kind == "diverse":
+            output.replace(directory / "diverse.json")
+        if heap and kind != "malformed":
+            sample.setdefault("heap", {})[kind] = heap(kind, command, records)
 
-    sample["aggregate"] = aggregate(binary, directory, records)
+    sample["aggregate"] = aggregate(binary, directory, records, heap)
     sample["reports"] = (
-        download(binary, directory / "mixed.json")
+        download(binary, directory / "diverse.json")
         if "daemon" in sample["features"]
         else {"skipped": "daemon feature absent"}
     )
 
 
-def aggregate(binary, directory, records):
-    mixed, multi = directory / "mixed.json", directory / "multi.json"
-    timing = measure(
-        [
-            binary,
-            "aggregate",
-            "--sensor",
-            f"mixed={mixed}",
-            "--sensor",
-            f"multi={multi}",
-        ],
-        directory,
-    )
+def aggregate(binary, directory, records, heap):
+    # Saturate the sensor limit using separate files as required by the CLI
+    command = [binary, "aggregate"]
+    labels = [f"sensor-{i:02}" for i in range(16)]
+    data = (directory / "diverse.json").read_bytes()
+    for label in labels:
+        path = directory / f"{label}.json"
+        path.write_bytes(data)
+        command.extend(["--sensor", f"{label}={path}"])
+    timing = measure(command, directory)
     report = json.loads((directory / "stdout").read_bytes())
     if (
-        report["totals"]["frames"] != 2 * records
-        or [s["label"] for s in report["sensors"]] != ["mixed", "multi"]
+        report["totals"]["frames"] != len(labels) * records
+        or [s["label"] for s in report["sensors"]] != labels
         or report["analysis_complete"] is not True
     ):
         raise ValueError("aggregate lost sensor data")
-    return {**timing, "reports_per_second": 2 / timing["wall_seconds"]}
+    if heap:
+        timing["heap"] = heap("aggregate", command)
+    return {
+        **timing,
+        "sensors": len(labels),
+        "input_bytes": len(data) * len(labels),
+        "reports_per_second": len(labels) / timing["wall_seconds"],
+    }
 
 
 def binary_identity(binary):
@@ -204,7 +220,7 @@ def binary_identity(binary):
     return stat.st_dev, stat.st_ino, stat.st_mtime_ns, stat.st_size
 
 
-def replay(binary, directory, args, sample):
+def replay(binary, directory, args, sample, variant):
     identity = binary_identity(binary)
     sample["binary_bytes"] = identity[-1]
     runtime = measure(
@@ -214,7 +230,12 @@ def replay(binary, directory, args, sample):
     sample["runtime"] = runtime
     sample["records_per_second"] = args.records / runtime["wall_seconds"]
     if args.suite:
-        suite(binary, directory, args.records, sample)
+        heap = (
+            partial(cli_heap.profile, directory, args.heap_dir, variant)
+            if args.heap
+            else None
+        )
+        suite(binary, directory, args.records, sample, heap)
     with binary.open("rb") as stream:
         sample["sha256"] = hashlib.file_digest(stream, "sha256").hexdigest()
     if binary_identity(binary) != identity:
@@ -247,19 +268,40 @@ def run(args, directory):
             environment[tool] = subprocess.check_output(
                 [tool, "--version"], cwd=ROOT, text=True
             ).strip()
-    variants = (
-        ["prebuilt"] if args.binary else args.variant or ["reporting", "workbench"]
-    )
+    variants = ["prebuilt"] if args.binary else args.variant
     for variant in variants:
         sample = {}
         if args.binary:
             binary = args.binary.resolve(strict=True)
+            replay(binary, directory, args, sample, variant)
         else:
-            binary = build(directory, variant, args.jobs, args.profile, sample)
-            sample["features"] = list(VARIANTS[variant])
-        replay(binary, directory, args, sample)
+            # Reclaim each target before starting the next matrix entry
+            with tempfile.TemporaryDirectory(dir=directory) as name:
+                binary = build(
+                    Path(name),
+                    variant,
+                    args.jobs,
+                    args.profile,
+                    sample,
+                    args.incremental,
+                )
+                sample["features"] = list(VARIANTS[variant])
+                replay(binary, directory, args, sample, variant)
         results[variant] = sample
     return results
+
+
+def baseline_limits(path, variants, profile):
+    baseline = json.loads(path.read_text())
+    if not isinstance(baseline, dict) or baseline.get("profile") != profile:
+        raise ValueError("baseline needs the same build profile")
+    for variant in variants:
+        metrics = baseline.get(variant)
+        for key in ("dependencies", "binary_bytes"):
+            limit = metrics.get(key) if isinstance(metrics, dict) else None
+            if type(limit) is not int or limit < 0:
+                raise ValueError(f"invalid baseline for {variant}.{key}")
+            yield f"{variant}.{key}", limit
 
 
 def parse_args():
@@ -268,6 +310,26 @@ def parse_args():
     parser.add_argument("--jobs", type=positive, default=2)
     parser.add_argument("--profile", choices=("debug", "release"), default="debug")
     source = parser.add_mutually_exclusive_group()
+    source.add_argument(
+        "--matrix", action="store_true", help="build all shipping feature combinations"
+    )
+    parser.add_argument(
+        "--incremental",
+        action="append",
+        default=[],
+        metavar="CRATE",
+        help="rebuild after editing this crate in a private copy, repeat per crate",
+    )
+    parser.add_argument(
+        "--heap",
+        action="store_true",
+        help="profile suite commands with heaptrack (system allocator only)",
+    )
+    parser.add_argument(
+        "--heap-dir",
+        type=Path,
+        help="enable --heap and save heaptrack traces in a new directory",
+    )
     source.add_argument("--binary", type=Path)
     source.add_argument(
         "--variant",
@@ -289,7 +351,28 @@ def parse_args():
     parser.add_argument(
         "--max", type=budget, action="append", default=[], metavar="METRIC=VALUE"
     )
+    parser.add_argument(
+        "--baseline",
+        type=Path,
+        help="cap dependency count and executable size using a prior build JSON",
+    )
     args = parser.parse_args()
+    validate_paths(parser, args)
+    args.heap = args.heap or args.heap_dir is not None
+    args.suite = args.suite or args.heap
+    if args.suite and args.records < 3:
+        parser.error("--suite requires at least 3 records")
+    select_variants(parser, args)
+    apply_baseline(parser, args)
+    if args.heap_dir:
+        try:
+            args.heap_dir.mkdir(mode=0o700)
+        except OSError as error:
+            parser.error(str(error))
+    return args
+
+
+def validate_paths(parser, args):
     if (
         args.binary
         and args.history
@@ -297,12 +380,37 @@ def parse_args():
         and args.history.samefile(args.binary)
     ):
         parser.error("--history must be separate from --binary")
-    if args.suite and args.records < 3:
-        parser.error("--suite requires at least 3 records")
+    if (
+        args.baseline
+        and args.history
+        and args.history.exists()
+        and args.history.samefile(args.baseline)
+    ):
+        parser.error("--history must be separate from --baseline")
+
+
+def select_variants(parser, args):
+    if args.matrix:
+        args.variant = list(VARIANTS)
+    if args.incremental and (
+        args.binary or len(set(args.incremental)) != len(args.incremental)
+    ):
+        parser.error("--incremental requires builds and distinct crate names")
     if args.variant and len(set(args.variant)) != len(args.variant):
         parser.error("duplicate variant")
 
-    return args
+    if not args.binary and not args.variant:
+        args.variant = ["reporting", "workbench"]
+
+
+def apply_baseline(parser, args):
+    if args.baseline:
+        if args.binary:
+            parser.error("--baseline requires builds")
+        try:
+            args.max.extend(baseline_limits(args.baseline, args.variant, args.profile))
+        except (OSError, ValueError) as error:
+            parser.error(str(error))
 
 
 def main():
