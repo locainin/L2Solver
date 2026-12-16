@@ -7,8 +7,8 @@ use std::{
 };
 
 use l2_active::{
-    RunSummary, StopReason,
-    canary::{BROADCAST_MAC, CanaryMonitor, CanaryReport, CanaryTx},
+    Limits, RunSummary, StopReason,
+    canary::{BROADCAST_MAC, CanaryEncapsulation, CanaryMonitor, CanaryReport, CanaryTx},
 };
 use l2_canary::{AgentId, AgentKey, Canary, CanaryIdentity, NONCE_LEN, RunId, SessionKey};
 use l2_onpath::MacAddress;
@@ -28,6 +28,7 @@ pub struct CanaryAssessmentResult {
     pub source_mac: MacAddress,
     pub receive_mac: MacAddress,
     pub destination_mac: [u8; 6],
+    pub encapsulation: CanaryEncapsulation,
     pub run_id: RunId,
     pub tx_summary: RunSummary,
     pub tx_close_error: Option<io::Error>,
@@ -47,32 +48,27 @@ pub fn run(
             "source and receive interfaces must be distinct",
         )));
     }
-    if cancelled.load(Ordering::Acquire) {
-        return preflight::write_stopped(
-            "canary_assess",
+    validate_encapsulation_args(options)?;
+    let operation = canary_operation(options);
+    let stopped = |stop, stage, output: &mut _| {
+        preflight::write_stopped(
+            operation,
             &options.source_interface,
             None,
             format,
             output,
-            PreflightStop::Cancelled,
-            HelperStage::NotStarted,
-        );
+            stop,
+            stage,
+        )
+    };
+    if cancelled.load(Ordering::Acquire) {
+        return stopped(PreflightStop::Cancelled, HelperStage::NotStarted, output);
     }
     let helper = session_options::helper(options.session.helper.as_deref())?;
     let (limits, deadline) = session_options::start(&options.session)?;
     let (source_info, receive_info) = match discover_endpoints(options, deadline, cancelled) {
         Ok(endpoints) => endpoints,
-        Err(SetupStop::Preflight(stop, stage)) => {
-            return preflight::write_stopped(
-                "canary_assess",
-                &options.source_interface,
-                None,
-                format,
-                output,
-                stop,
-                stage,
-            );
-        }
+        Err(SetupStop::Preflight(stop, stage)) => return stopped(stop, stage, output),
         Err(SetupStop::Error(error)) => return Err(error),
     };
     let result = match execute_exchange(
@@ -85,17 +81,7 @@ pub fn run(
         cancelled,
     ) {
         Ok(result) => result,
-        Err(SetupStop::Preflight(stop, stage)) => {
-            return preflight::write_stopped(
-                "canary_assess",
-                &options.source_interface,
-                None,
-                format,
-                output,
-                stop,
-                stage,
-            );
-        }
+        Err(SetupStop::Preflight(stop, stage)) => return stopped(stop, stage, output),
         Err(SetupStop::Error(error)) => return Err(error),
     };
     let outcome = evaluate_outcome(
@@ -105,7 +91,6 @@ pub fn run(
         &result.rx_report,
         result.rx_close_error.as_ref(),
         cancelled,
-        deadline,
     );
     canary_output::write(
         options,
@@ -181,10 +166,19 @@ fn execute_exchange(
     } else {
         BROADCAST_MAC
     };
+    let encapsulation = selected_encapsulation(options, source_info).map_err(SetupStop::Error)?;
     let (canary, key) = fresh_canary().map_err(SetupStop::Error)?;
-    let tx_plan = CanaryTx::new(source_mac, destination_mac, &canary, &key, limits)
-        .map_err(|error| SetupStop::Error(Error::Encoding(io::Error::other(error))))?;
-    let monitor = CanaryMonitor::new(receive_mac, &canary, limits);
+    let tx_plan = prepare_transmission(
+        source_mac,
+        destination_mac,
+        encapsulation,
+        &canary,
+        &key,
+        limits,
+    )
+    .map_err(SetupStop::Error)?;
+    let monitor =
+        prepare_monitor(receive_mac, &canary, encapsulation, limits).map_err(SetupStop::Error)?;
 
     // Open the receive socket first so the kernel BPF filter is active before TX
     let mut rx_link = l2_active_linux::HelperLink::open_canary_listen(
@@ -236,12 +230,154 @@ fn execute_exchange(
         source_mac,
         receive_mac,
         destination_mac,
+        encapsulation,
         run_id: canary.run_id(),
         tx_summary,
         tx_close_error,
         rx_report,
         rx_close_error,
     })
+}
+
+fn prepare_monitor(
+    receive_mac: MacAddress,
+    canary: &Canary,
+    encapsulation: CanaryEncapsulation,
+    limits: Limits,
+) -> Result<CanaryMonitor, Error> {
+    match encapsulation {
+        CanaryEncapsulation::Untagged => Ok(CanaryMonitor::new(receive_mac, canary, limits)),
+        CanaryEncapsulation::SingleTagged { vlan } => {
+            CanaryMonitor::new_single_tagged(receive_mac, canary, vlan, limits)
+                .map_err(|error| Error::Encoding(io::Error::other(error)))
+        }
+        CanaryEncapsulation::DoubleTagged {
+            outer_vlan,
+            inner_vlan,
+        } => CanaryMonitor::new_double_tagged(receive_mac, canary, outer_vlan, inner_vlan, limits)
+            .map_err(|error| Error::Encoding(io::Error::other(error))),
+    }
+}
+
+fn prepare_transmission(
+    source_mac: MacAddress,
+    destination_mac: [u8; 6],
+    encapsulation: CanaryEncapsulation,
+    canary: &Canary,
+    key: &SessionKey,
+    limits: l2_active::Limits,
+) -> Result<CanaryTx, Error> {
+    match encapsulation {
+        CanaryEncapsulation::Untagged => {
+            CanaryTx::new(source_mac, destination_mac, canary, key, limits)
+        }
+        CanaryEncapsulation::SingleTagged { vlan } => {
+            CanaryTx::new_single_tagged(source_mac, destination_mac, vlan, canary, key, limits)
+        }
+        CanaryEncapsulation::DoubleTagged {
+            outer_vlan,
+            inner_vlan,
+        } => CanaryTx::new_double_tagged(
+            source_mac,
+            destination_mac,
+            outer_vlan,
+            inner_vlan,
+            canary,
+            key,
+            limits,
+        ),
+    }
+    .map_err(|error| Error::Encoding(io::Error::other(error)))
+}
+
+fn selected_encapsulation(
+    options: &CanaryAssessArgs,
+    source_info: &l2_active_linux::InterfaceInfo,
+) -> Result<CanaryEncapsulation, Error> {
+    match (options.vlan, options.outer_vlan, options.inner_vlan) {
+        (None, None, None) => Ok(CanaryEncapsulation::Untagged),
+        (Some(vlan), None, None) => {
+            if source_info.vlan().is_some() {
+                return Err(Error::Scope(io::Error::new(
+                    io::ErrorKind::Unsupported,
+                    "single-tag assessment requires a non-VLAN source interface",
+                )));
+            }
+            Ok(CanaryEncapsulation::SingleTagged { vlan })
+        }
+        (None, Some(outer_vlan), Some(inner_vlan)) => {
+            if source_info.vlan().is_some() {
+                return Err(Error::Scope(io::Error::new(
+                    io::ErrorKind::Unsupported,
+                    "double-tag assessment requires a non-VLAN source interface",
+                )));
+            }
+            Ok(CanaryEncapsulation::DoubleTagged {
+                outer_vlan,
+                inner_vlan,
+            })
+        }
+        _ => Err(Error::Scope(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "select either --vlan or the --outer-vlan/--inner-vlan pair",
+        ))),
+    }
+}
+
+const fn canary_operation(options: &CanaryAssessArgs) -> &'static str {
+    if options.vlan.is_some() {
+        "canary_single_tag_assess"
+    } else if options.outer_vlan.is_some() || options.inner_vlan.is_some() {
+        "canary_double_tag_assess"
+    } else {
+        "canary_assess"
+    }
+}
+
+fn validate_encapsulation_args(options: &CanaryAssessArgs) -> Result<(), Error> {
+    match (options.vlan, options.outer_vlan, options.inner_vlan) {
+        (None, None, None)
+            if options.allow_single_tag
+                || options.allow_double_tag
+                || options.dedicated_interface =>
+        {
+            Err(Error::Scope(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "tagged-assessment acknowledgements require --vlan or both double-tag VLANs",
+            )))
+        }
+        (Some(_), None, None) if !options.allow_single_tag || !options.dedicated_interface => {
+            Err(Error::Scope(io::Error::new(
+                io::ErrorKind::PermissionDenied,
+                "single-tag assessment requires --allow-single-tag and --dedicated-interface",
+            )))
+        }
+        (Some(_), None, None) if options.allow_double_tag => Err(Error::Scope(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "--allow-double-tag cannot be combined with --vlan",
+        ))),
+        (None, Some(_), Some(_)) if !options.allow_double_tag || !options.dedicated_interface => {
+            Err(Error::Scope(io::Error::new(
+                io::ErrorKind::PermissionDenied,
+                "double-tag assessment requires --allow-double-tag and --dedicated-interface",
+            )))
+        }
+        (None, Some(_), Some(_)) if options.allow_single_tag => Err(Error::Scope(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "--allow-single-tag cannot be combined with double-tag VLANs",
+        ))),
+        (None, Some(outer_vlan), Some(inner_vlan)) if outer_vlan == inner_vlan => {
+            Err(Error::Scope(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "outer and inner VLAN IDs must differ",
+            )))
+        }
+        (None | Some(_), None, None) | (None, Some(_), Some(_)) => Ok(()),
+        _ => Err(Error::Scope(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "select either --vlan or the --outer-vlan/--inner-vlan pair",
+        ))),
+    }
 }
 
 fn evaluate_outcome(
@@ -251,7 +387,6 @@ fn evaluate_outcome(
     rx_report: &CanaryReport,
     rx_close_error: Option<&io::Error>,
     cancelled: &AtomicBool,
-    _deadline: Instant,
 ) -> ActiveOutcome {
     if cancelled.load(Ordering::Acquire)
         || tx_summary.stop_reason() == StopReason::Cancelled
@@ -260,10 +395,10 @@ fn evaluate_outcome(
         return ActiveOutcome::Cancelled;
     }
     if tx_summary.sent_bytes() == 0
-        || summary_has_error(tx_summary)
+        || report_common::has_errors(tx_summary)
         || tx_close_error.is_some()
         || rx_close_error.is_some()
-        || summary_has_error(rx_report.summary())
+        || report_common::has_errors(rx_report.summary())
     {
         return ActiveOutcome::Incomplete;
     }
@@ -282,7 +417,7 @@ fn evaluate_outcome(
     }
 }
 
-fn fresh_canary() -> Result<(Canary, SessionKey), Error> {
+pub fn fresh_canary() -> Result<(Canary, SessionKey), Error> {
     let run_id = RunId::from_recorded(nonzero_16()?)
         .map_err(|error| Error::Entropy(io::Error::other(error)))?;
     let source_agent =
@@ -306,13 +441,6 @@ fn fresh_canary() -> Result<(Canary, SessionKey), Error> {
     let key = SessionKey::derive(&agent_key, &identity)
         .map_err(|error| Error::Entropy(io::Error::other(error)))?;
     Ok((canary, key))
-}
-
-const fn summary_has_error(summary: &RunSummary) -> bool {
-    summary.transport_error().is_some()
-        || summary.loss_error().is_some()
-        || summary.accounting_error().is_some()
-        || summary.backlog_error().is_some()
 }
 
 fn nonzero_16() -> Result<[u8; l2_canary::ID_LEN], Error> {
