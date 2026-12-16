@@ -11,9 +11,13 @@ use rscap::linux::l2::L2Socket;
 mod tests;
 
 const STP_GROUP: [u8; 6] = [1, 0x80, 0xc2, 0, 0, 0];
+const PVST_GROUP: [u8; 6] = [1, 0, 0x0c, 0xcc, 0xcc, 0xcd];
+const LACP_GROUP: [u8; 6] = [1, 0x80, 0xc2, 0, 0, 2];
 const PAE_GROUP: [u8; 6] = [1, 0x80, 0xc2, 0, 0, 3];
 const VRRP_GROUP: [u8; 6] = [1, 0, 0x5e, 0, 0, 0x12];
+const VRRP_V6_GROUP: [u8; 6] = [0x33, 0x33, 0, 0, 0, 0x12];
 const HSRP_GROUP: [u8; 6] = [1, 0, 0x5e, 0, 0, 2];
+const GLBP_GROUP: [u8; 6] = [1, 0, 0x5e, 0, 0, 0x66];
 const CISCO_GROUP: [u8; 6] = [1, 0, 0x0c, 0xcc, 0xcc, 0xcc];
 const IPV6_ALL_NODES_GROUP: [u8; 6] = [0x33, 0x33, 0, 0, 0, 1];
 const DISCOVERY_GROUPS: [[u8; 6]; 4] =
@@ -79,6 +83,16 @@ pub(super) fn join_stp(socket: L2Socket, ifindex: u32) -> Result<L2Socket, Membe
     join_fixed(socket, ifindex, [STP_GROUP])
 }
 
+/// Join only the Cisco PVST+ multicast group, closing the socket on failure
+pub(super) fn join_pvst(socket: L2Socket, ifindex: u32) -> Result<L2Socket, MembershipError> {
+    join_fixed(socket, ifindex, [PVST_GROUP])
+}
+
+/// Join only the IEEE slow-protocols multicast group, closing the socket on failure
+pub(super) fn join_lacp(socket: L2Socket, ifindex: u32) -> Result<L2Socket, MembershipError> {
+    join_fixed(socket, ifindex, [LACP_GROUP])
+}
+
 /// Join only the fixed PAE group, closing the socket on any failure
 pub(super) fn join_pae(socket: L2Socket, ifindex: u32) -> Result<L2Socket, MembershipError> {
     join_fixed(socket, ifindex, [PAE_GROUP])
@@ -121,9 +135,19 @@ pub(super) fn join_vrrp(socket: L2Socket, ifindex: u32) -> Result<L2Socket, Memb
     join_fixed(socket, ifindex, [VRRP_GROUP])
 }
 
+/// Join only the IPv6 VRRP multicast group
+pub(super) fn join_vrrp_v6(socket: L2Socket, ifindex: u32) -> Result<L2Socket, MembershipError> {
+    join_fixed(socket, ifindex, [VRRP_V6_GROUP])
+}
+
 /// Join only the `HSRPv1` multicast group
 pub(super) fn join_hsrp(socket: L2Socket, ifindex: u32) -> Result<L2Socket, MembershipError> {
     join_fixed(socket, ifindex, [HSRP_GROUP])
+}
+
+/// Join only the GLBP IPv4 multicast group
+pub(super) fn join_glbp(socket: L2Socket, ifindex: u32) -> Result<L2Socket, MembershipError> {
+    join_fixed(socket, ifindex, [GLBP_GROUP])
 }
 
 /// Join only the Cisco DTP and VTP multicast group

@@ -66,6 +66,19 @@ def frames():
     eap_foreign_start = mutate(eap_start, 11, bytes([2]))
     eap_spoofed_start = mutate(eap_start, 18, b"private inbound data")
 
+    mka_body = bytearray(48)
+    mka_body[0:4] = bytes((3, 5, 0xE0, 28))
+    mka_body[4:12] = bytes.fromhex(peer.replace(":", "")) + bytes.fromhex("0007")
+    mka = (
+        bytes.fromhex("0180c2000003")
+        + bytes.fromhex(peer.replace(":", ""))
+        + bytes.fromhex("888e03050030")
+        + bytes(mka_body)
+    )
+    mka_local = mutate(mka, 0, bytes.fromhex(local.replace(":", "")))
+    mka_wrong_type = mutate(mka, 15, bytes((3,)))
+    mka_other_destination = mutate(mka, 5, bytes((4,)))
+
     lldp = (CRATES / "l2-active/tests/fixtures/lldp-advertisement.bin").read_bytes()
     lldp = mutate(lldp, 6, bytes.fromhex(peer.replace(":", "")))
     lldp_wrong_scope = mutate(lldp, 5, bytes([15]))
@@ -81,6 +94,14 @@ def frames():
     stp_other_group = mutate(stp, 5, bytes([14]))
     stp_bad_protocol = mutate(stp, 17, bytes([1]))
 
+    pppoe = (bytes.fromhex(local.replace(":", "")) + bytes.fromhex(peer.replace(":", "")) + bytes.fromhex("8863110700000000")).ljust(60, bytes(1))
+    pppoe_broadcast = mutate(pppoe, 0, bytes.fromhex("ffffffffffff"))
+    pppoe_wrong_code = mutate(pppoe, 15, bytes([0x09]))
+    pppoe_session = mutate(pppoe, 17, bytes([1]))
+    pppoe_other_destination = mutate(pppoe, 5, bytes([3]))
+    pppoe_wrong_type = mutate(pppoe, 13, bytes([0x64]))
+    pppoe_request = mutate(mutate(pppoe, 0, bytes.fromhex("ffffffffffff")), 15, bytes([0x09]))
+
     unrelated_ip = bytes.fromhex("02000000000102000000000208004500002e0000000040060000c0000201c0000202") + b"private unrelated traffic"
     cases = [
         ([arp, arp_broadcast_reply, arp_bad_header], [unrelated_ip, arp_wrong_target, arp_other_client, arp_other_destination, arp_other_target_mac, arp_inbound_request], arp_request),
@@ -89,6 +110,8 @@ def frames():
         ([eap, eap_bad_version, eap_group_request], [unrelated_ip, eap_response, eapol_key, nonempty_start, eap_other_destination, eap_foreign_start, eap_spoofed_start], eap_start),
         ([lldp, lldp_bad_tlv, cdp, lldp_nearest_non_tpmr, lldp_nearest_customer], [unrelated_ip, lldp_wrong_scope, cdp_wrong_scope], lldp),
         ([stp, stp_bad_protocol], [unrelated_ip, stp_other_llc, stp_other_group], stp),
+        ([mka, mka_local], [unrelated_ip, eap, mka_wrong_type, mka_other_destination], eap_start),
+        ([pppoe, pppoe_broadcast], [unrelated_ip, pppoe_wrong_code, pppoe_session, pppoe_other_destination, pppoe_wrong_type], pppoe_request),
     ]
     # Each profile must reject a tag stripped into kernel VLAN metadata
     for accepted, rejected, _ in cases:

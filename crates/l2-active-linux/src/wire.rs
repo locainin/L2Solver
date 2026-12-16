@@ -11,9 +11,9 @@ use l2_onpath::MacAddress;
 mod tests;
 
 pub const OPEN: u8 = 1;
-// Version 29 adds an explicit zero-based attempt index to every SEND request
-// while preserving all typed operation tags introduced through version 28.
-pub const VERSION: u8 = 29;
+// Version 30 adds the closed extended-operation tag range while preserving the
+// explicit zero-based SEND attempt index and every tag from version 29.
+pub const VERSION: u8 = 30;
 pub const SEND: u8 = 2;
 pub const RECEIVE: u8 = 3;
 pub const LOSS: u8 = 4;

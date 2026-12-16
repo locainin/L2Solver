@@ -113,24 +113,50 @@ pub fn send_record<Fd: AsFd>(fd: &Fd, record: &[u8], deadline: Instant) -> io::R
     }
 }
 
-pub fn try_receive_checked<Fd: AsFd>(
+struct ReceiveScratch {
+    bytes: Vec<u8>,
+    ancillary: Vec<u8>,
+}
+
+impl ReceiveScratch {
+    const fn empty() -> Self {
+        Self {
+            bytes: Vec::new(),
+            ancillary: Vec::new(),
+        }
+    }
+
+    fn ensure_allocated(&mut self) -> io::Result<()> {
+        if self.bytes.len() != wire::MAX_RECORD {
+            self.bytes = crate::buffer::zeroed(wire::MAX_RECORD)?;
+        }
+        // Linux emits credentials first and closes descriptors that do not fit
+        let space = nix::sys::socket::cmsg_space::<nix::libc::ucred>();
+        if self.ancillary.len() == space {
+            self.ancillary.fill(0);
+        } else {
+            self.ancillary = crate::buffer::zeroed(space)?;
+        }
+        Ok(())
+    }
+}
+
+fn try_receive_with_scratch<Fd: AsFd>(
     fd: &Fd,
     deadline: Instant,
     expected_peer: Option<Peer>,
+    scratch: &mut ReceiveScratch,
 ) -> io::Result<Option<ReceivedMessage>> {
     // Avoid allocating receive buffers when the deadline already passed
     crate::deadline::ensure_before(deadline)?;
-    let mut bytes = crate::buffer::zeroed(wire::MAX_RECORD)?;
-    let mut iov = [IoSliceMut::new(&mut bytes)];
-    // Linux emits credentials first and closes descriptors that do not fit
-    let space = nix::sys::socket::cmsg_space::<nix::libc::ucred>();
-    let mut ancillary = crate::buffer::zeroed(space)?;
+    scratch.ensure_allocated()?;
+    let mut iov = [IoSliceMut::new(&mut scratch.bytes)];
     let retry_deadline = deadline.min(Instant::now() + CONTROL_SLICE);
     let received = retry_interrupted(retry_deadline, || {
         recvmsg::<()>(
             fd.as_fd().as_raw_fd(),
             &mut iov,
-            Some(&mut ancillary),
+            Some(&mut scratch.ancillary),
             MsgFlags::MSG_DONTWAIT | MsgFlags::MSG_TRUNC | MsgFlags::MSG_CMSG_CLOEXEC,
         )
         .map(|message| check_message(&message, expected_peer))
@@ -144,16 +170,20 @@ pub fn try_receive_checked<Fd: AsFd>(
         }
         Err(error) => return Err(error),
     };
-    bytes.truncate(count);
+    let slice = scratch
+        .bytes
+        .get(..count)
+        .ok_or_else(wire::invalid_record)?;
     Ok(Some(ReceivedMessage {
-        record: bytes,
+        record: crate::buffer::copy(slice)?,
         credentials,
     }))
 }
 
 pub fn receive_message<Fd: AsFd>(fd: &Fd, deadline: Instant) -> io::Result<ReceivedMessage> {
+    let mut scratch = ReceiveScratch::empty();
     loop {
-        if let Some(message) = try_receive_checked(fd, deadline, None)? {
+        if let Some(message) = try_receive_with_scratch(fd, deadline, None, &mut scratch)? {
             return Ok(message);
         }
         wait_fd(fd, PollFlags::POLLIN, deadline)?;
@@ -163,12 +193,20 @@ pub fn receive_message<Fd: AsFd>(fd: &Fd, deadline: Instant) -> io::Result<Recei
 pub struct Channel {
     fd: OwnedFd,
     peer: Peer,
+    scratch: std::sync::Mutex<ReceiveScratch>,
 }
 
 impl Channel {
     pub fn pair(peer: Peer) -> io::Result<(Self, OwnedFd)> {
         let (parent, child) = seqpacket_pair()?;
-        Ok((Self { fd: parent, peer }, child))
+        Ok((
+            Self {
+                fd: parent,
+                peer,
+                scratch: std::sync::Mutex::new(ReceiveScratch::empty()),
+            },
+            child,
+        ))
     }
 
     pub fn from_owned(fd: OwnedFd, peer: Peer) -> io::Result<Self> {
@@ -181,7 +219,11 @@ impl Channel {
             ));
         }
         setsockopt(&fd, PassCred, &true).map_err(errno)?;
-        Ok(Self { fd, peer })
+        Ok(Self {
+            fd,
+            peer,
+            scratch: std::sync::Mutex::new(ReceiveScratch::empty()),
+        })
     }
 
     pub const fn set_peer(&mut self, peer: Peer) {
@@ -193,7 +235,14 @@ impl Channel {
     }
 
     pub fn try_receive(&self, deadline: Instant) -> io::Result<Option<Vec<u8>>> {
-        Ok(try_receive_checked(&self.fd, deadline, Some(self.peer))?.map(|message| message.record))
+        let mut scratch = self
+            .scratch
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        Ok(
+            try_receive_with_scratch(&self.fd, deadline, Some(self.peer), &mut scratch)?
+                .map(|message| message.record),
+        )
     }
 
     pub fn wait(&self, event: PollFlags, deadline: Instant) -> io::Result<()> {

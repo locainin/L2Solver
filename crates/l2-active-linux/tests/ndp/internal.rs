@@ -33,6 +33,13 @@ fn fixture(assignments: Vec<Ipv6Assignment>) -> Result<NdpInterfaceInfo, Box<dyn
             flags: 0x1001,
             hardware_type: 1,
             assignments: Vec::new(),
+            ipv6_assignments: assignments
+                .iter()
+                .map(|item| crate::Ipv6PrefixAssignment {
+                    address: item.address,
+                    prefix_len: item.prefix_len,
+                })
+                .collect(),
             vlan: None,
         },
         assignments,

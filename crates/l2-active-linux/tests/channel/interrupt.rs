@@ -71,6 +71,7 @@ fn non_socket_receive_propagates_the_kernel_error() -> io::Result<()> {
     let channel = Channel {
         fd: File::open("/dev/null")?.into(),
         peer: own_peer(),
+        scratch: std::sync::Mutex::new(crate::channel::ReceiveScratch::empty()),
     };
     assert_eq!(
         channel

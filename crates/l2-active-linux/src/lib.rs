@@ -1,6 +1,7 @@
 //! Checked Linux interface selection and bounded active packet I/O
 
 mod admission;
+mod capability;
 mod discovery;
 mod selector;
 mod vlan;
@@ -72,7 +73,11 @@ mod worker;
 mod client;
 
 #[cfg(target_os = "linux")]
-pub use client::HelperLink;
+#[doc(hidden)]
+pub use capability::extended_linux_tags;
+
+#[cfg(target_os = "linux")]
+pub use client::{ExtendedPlan, HelperLink};
 
 #[cfg(target_os = "linux")]
 pub use intent::ActiveAssessmentAcknowledgement;
@@ -89,6 +94,9 @@ pub use arp_lab::run_supervisor as run_arp_lab_supervisor;
 pub use arp_lab::{ArpLabCompletion, ArpLabEvidence, ArpLabReport, ArpLabRun, run_arp_lab};
 
 pub use admission::{select_arp_source, select_ipv4_source};
-pub use discovery::{InterfaceInfo, Ipv4Assignment, discover, discover_until};
+pub use capability::EXTENDED_LINUX_CAPABILITIES;
+pub use discovery::{
+    InterfaceInfo, Ipv4Assignment, Ipv6PrefixAssignment, discover, discover_until,
+};
 pub use selector::InterfaceSelector;
 pub use vlan::{VlanInfo, VlanProtocol, VlanScopeChanged};

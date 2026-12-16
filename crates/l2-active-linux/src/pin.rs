@@ -1,4 +1,4 @@
-use crate::{InterfaceInfo, InterfaceSelector, Ipv4Assignment, vlan};
+use crate::{InterfaceInfo, InterfaceSelector, Ipv4Assignment, Ipv6PrefixAssignment, vlan};
 use nix::{errno::Errno, ifaddrs::getifaddrs, net::if_::if_nametoindex};
 use rustix::{
     fd::OwnedFd,
@@ -7,6 +7,7 @@ use rustix::{
 use std::{
     fs::File,
     io::{self, Read},
+    net::Ipv6Addr,
     path::Path,
     sync::atomic::AtomicBool,
     time::{Duration, Instant},
@@ -15,6 +16,7 @@ use std::{
 const NSFS_MAGIC: u64 = 0x6e73_6673;
 const SYSFS_MAGIC: u64 = 0x6265_6572;
 const MAX_IPV4_ASSIGNMENTS: usize = 256;
+const MAX_IPV6_ASSIGNMENTS: usize = 256;
 const DISCOVERY_TIMEOUT: Duration = Duration::from_secs(2);
 
 #[derive(Debug)]
@@ -139,9 +141,11 @@ pub fn snapshot_with_pin(
         text.parse().map_err(invalid_data)
     })?;
     let flags = read_flags(&pinned.interface)?;
-    let mut assignments = ipv4_assignments(selector)?;
+    let (mut assignments, mut ipv6_assignments) = ip_assignments(selector)?;
     assignments.sort_by_key(|assignment| (assignment.address, assignment.netmask));
     assignments.dedup();
+    ipv6_assignments.sort_unstable();
+    ipv6_assignments.dedup();
     // Recheck the held identities and VLAN metadata after sampling properties
     revalidate_scope(selector, pinned, vlan, deadline, cancelled)?;
     Ok(InterfaceInfo {
@@ -152,6 +156,7 @@ pub fn snapshot_with_pin(
         flags,
         hardware_type,
         assignments,
+        ipv6_assignments,
         vlan: vlan.map(vlan::VlanPin::info),
     })
 }
@@ -245,33 +250,75 @@ fn parse_mac(value: &str) -> io::Result<[u8; 6]> {
     Ok(mac)
 }
 
-fn ipv4_assignments(selector: &InterfaceSelector) -> io::Result<Vec<Ipv4Assignment>> {
-    let mut assignments = Vec::new();
+fn ip_assignments(
+    selector: &InterfaceSelector,
+) -> io::Result<(Vec<Ipv4Assignment>, Vec<Ipv6PrefixAssignment>)> {
+    let mut ipv4 = Vec::new();
+    let mut ipv6 = Vec::new();
     for entry in getifaddrs().map_err(|error| io::Error::from_raw_os_error(error as i32))? {
         if entry.interface_name != selector.name() {
             continue;
         }
-        let address = entry.address.and_then(|address| {
+        let address = entry.address.as_ref().and_then(|address| {
             address
                 .as_sockaddr_in()
                 .map(nix::sys::socket::SockaddrIn::ip)
         });
-        let netmask = entry.netmask.and_then(|netmask| {
+        let netmask = entry.netmask.as_ref().and_then(|netmask| {
             netmask
                 .as_sockaddr_in()
                 .map(nix::sys::socket::SockaddrIn::ip)
         });
         if let (Some(address), Some(netmask)) = (address, netmask) {
-            if assignments.len() == MAX_IPV4_ASSIGNMENTS {
+            if ipv4.len() == MAX_IPV4_ASSIGNMENTS {
                 return Err(io::Error::other(
                     "selected interface has too many IPv4 assignments",
                 ));
             }
-            assignments.try_reserve(1).map_err(io::Error::other)?;
-            assignments.push(Ipv4Assignment { address, netmask });
+            ipv4.try_reserve(1).map_err(io::Error::other)?;
+            ipv4.push(Ipv4Assignment { address, netmask });
+        }
+        let ipv6_address = entry.address.as_ref().and_then(|address| {
+            address
+                .as_sockaddr_in6()
+                .map(nix::sys::socket::SockaddrIn6::ip)
+        });
+        let ipv6_netmask = entry.netmask.as_ref().and_then(|netmask| {
+            netmask
+                .as_sockaddr_in6()
+                .map(nix::sys::socket::SockaddrIn6::ip)
+        });
+        if let (Some(address), Some(netmask)) = (ipv6_address, ipv6_netmask) {
+            if ipv6.len() == MAX_IPV6_ASSIGNMENTS {
+                return Err(io::Error::other(
+                    "selected interface has too many IPv6 assignments",
+                ));
+            }
+            ipv6.try_reserve(1).map_err(io::Error::other)?;
+            ipv6.push(Ipv6PrefixAssignment {
+                address,
+                prefix_len: ipv6_prefix_len(netmask)?,
+            });
         }
     }
-    Ok(assignments)
+    Ok((ipv4, ipv6))
+}
+
+fn ipv6_prefix_len(netmask: Ipv6Addr) -> io::Result<u8> {
+    let bits = u128::from_be_bytes(netmask.octets());
+    let prefix_len = u8::try_from(bits.leading_ones()).map_err(io::Error::other)?;
+    let expected = if prefix_len == 0 {
+        0
+    } else {
+        u128::MAX << (128 - u32::from(prefix_len))
+    };
+    if bits != expected {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "interface has a non-contiguous IPv6 netmask",
+        ));
+    }
+    Ok(prefix_len)
 }
 
 fn invalid_data(error: impl std::error::Error + Send + Sync + 'static) -> io::Error {

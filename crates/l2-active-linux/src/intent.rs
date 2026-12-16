@@ -50,6 +50,16 @@ mod mpls_probe_tests;
 #[path = "../tests/intent/vtp.rs"]
 mod vtp_probe_tests;
 
+#[cfg(test)]
+#[path = "../tests/intent/extended.rs"]
+mod extended_tests;
+
+mod extended;
+
+pub use extended::{
+    ExtendedIntentKind, VrrpFamily, decode_open as decode_extended_open, tags_for_capability,
+};
+
 use crate::{InterfaceInfo, select_arp_source, select_ipv4_source};
 use l2_active::{
     ArpProbe, Limits, NdpProbe,
@@ -131,6 +141,11 @@ pub enum ListenKind {
 pub enum MembershipPlan {
     None,
     Listen(ListenKind),
+    Pvst,
+    Lacp,
+    Cisco,
+    VrrpV6,
+    Glbp,
     Pae,
     PaeAndUnicast([u8; 6]),
     Ipv6AllNodes,
@@ -266,6 +281,7 @@ pub enum IntentKind {
         eap: Vec<u8>,
         transparent: bool,
     },
+    Extended(ExtendedIntentKind),
 }
 
 /// One typed operation and the exact bytes admitted for its finite send budget
@@ -707,11 +723,21 @@ impl Intent {
         }
     }
 
-    pub const fn listen_kind(&self) -> Option<ListenKind> {
-        match &self.kind {
-            IntentKind::Listen(kind) => Some(*kind),
-            _ => None,
+    const fn extended_listen(
+        kind: ExtendedIntentKind,
+        source_mac: MacAddress,
+        limits: Limits,
+    ) -> Self {
+        Self {
+            kind: IntentKind::Extended(kind),
+            source_mac,
+            limits,
+            frames: FrameSchedule::Listen,
         }
+    }
+
+    pub(crate) const fn is_listen(&self) -> bool {
+        matches!(self.frames, FrameSchedule::Listen)
     }
 
     pub fn frame(&self) -> &[u8] {
@@ -763,14 +789,19 @@ impl Intent {
                 group: Some(*group),
             }),
             IntentKind::DhcpDiscoverLoad { .. } => MembershipPlan::Unicast,
+            IntentKind::Extended(kind) => kind.membership(),
             _ => MembershipPlan::None,
         }
     }
 
-    pub fn unicast_memberships(&self) -> &[[u8; 6]] {
+    pub fn unicast_memberships(&self) -> Vec<[u8; 6]> {
         match &self.kind {
-            IntentKind::DhcpDiscoverLoad { clients, .. } => clients,
-            _ => &[],
+            IntentKind::DhcpDiscoverLoad { clients, .. } => clients.clone(),
+            IntentKind::Extended(ExtendedIntentKind::Vxlan { steps, .. }) => steps
+                .iter()
+                .map(|step| step.source().mac().bytes())
+                .collect(),
+            _ => Vec::new(),
         }
     }
 
@@ -822,6 +853,7 @@ impl Intent {
             IntentKind::VtpDeleteVlanTransaction { .. } => 35,
             IntentKind::DhcpDiscoverLoad { .. } => 36,
             IntentKind::DhcpRogueServer { .. } => 37,
+            IntentKind::Extended(kind) => kind.tag(),
         }
     }
 
@@ -866,6 +898,7 @@ impl Intent {
                 l2_active::switching::vtp::VTP_DATABASE_INTERVAL
             }
             IntentKind::DhcpDiscoverLoad { .. } => DHCP_DISCOVER_LOAD_INTERVAL,
+            IntentKind::Extended(kind) => kind.minimum_send_interval(),
             _ => Duration::ZERO,
         }
     }
@@ -876,7 +909,7 @@ impl Intent {
 
     pub fn validate(&self, info: &InterfaceInfo) -> io::Result<()> {
         validate_interface(info, self.source_mac)?;
-        if self.listen_kind().is_none() {
+        if !self.is_listen() {
             for attempt in 0..self.max_sends() {
                 let frame = self.expected_frame(attempt).ok_or_else(|| {
                     io::Error::new(
@@ -956,6 +989,9 @@ impl Intent {
                     "MPLS destination MAC must differ from the selected interface",
                 ));
             }
+        }
+        if let IntentKind::Extended(kind) = &self.kind {
+            kind.validate(info)?;
         }
         if let IntentKind::Dot1xRelay {
             ingress_source,
