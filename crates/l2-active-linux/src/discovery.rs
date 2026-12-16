@@ -1,12 +1,49 @@
 use crate::{InterfaceSelector, VlanInfo};
 use l2_capture::LinuxInterfaceIdentity;
-use std::{io, net::Ipv4Addr, sync::atomic::AtomicBool, time::Instant};
+use std::{
+    io,
+    net::{Ipv4Addr, Ipv6Addr},
+    sync::atomic::AtomicBool,
+    time::Instant,
+};
 
 /// One IPv4 address and its interface-reported network mask
 #[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
 pub struct Ipv4Assignment {
     pub(crate) address: Ipv4Addr,
     pub(crate) netmask: Ipv4Addr,
+}
+
+/// One IPv6 address and its kernel-reported on-link prefix length
+#[derive(Clone, Copy, Debug, Eq, Hash, Ord, PartialEq, PartialOrd)]
+pub struct Ipv6PrefixAssignment {
+    pub(crate) address: Ipv6Addr,
+    pub(crate) prefix_len: u8,
+}
+
+impl Ipv6PrefixAssignment {
+    /// Return the address assigned to the selected interface
+    #[must_use]
+    pub const fn address(self) -> Ipv6Addr {
+        self.address
+    }
+
+    /// Return the contiguous kernel-reported prefix length
+    #[must_use]
+    pub const fn prefix_len(self) -> u8 {
+        self.prefix_len
+    }
+
+    /// Return whether a candidate address belongs to this assignment's prefix
+    #[must_use]
+    pub const fn contains(self, candidate: Ipv6Addr) -> bool {
+        if self.prefix_len == 0 || self.prefix_len > 128 {
+            return false;
+        }
+        let shift = 128 - self.prefix_len as u32;
+        u128::from_be_bytes(self.address.octets()) >> shift
+            == u128::from_be_bytes(candidate.octets()) >> shift
+    }
 }
 
 impl Ipv4Assignment {
@@ -33,6 +70,7 @@ pub struct InterfaceInfo {
     pub(crate) flags: u32,
     pub(crate) hardware_type: u16,
     pub(crate) assignments: Vec<Ipv4Assignment>,
+    pub(crate) ipv6_assignments: Vec<Ipv6PrefixAssignment>,
     pub(crate) vlan: Option<VlanInfo>,
 }
 
@@ -89,6 +127,20 @@ impl InterfaceInfo {
     #[must_use]
     pub fn ipv4_assignments(&self) -> &[Ipv4Assignment] {
         &self.assignments
+    }
+
+    /// Return the IPv6 addresses assigned to the selected interface
+    #[must_use]
+    pub fn ipv6_assignments(&self) -> &[Ipv6PrefixAssignment] {
+        &self.ipv6_assignments
+    }
+
+    /// Return whether the exact IPv6 address is assigned to this interface
+    #[must_use]
+    pub fn has_ipv6_address(&self, address: Ipv6Addr) -> bool {
+        self.ipv6_assignments
+            .iter()
+            .any(|assignment| assignment.address == address)
     }
 
     /// Return the sampled logical VLAN and its pinned immediate parent, if any

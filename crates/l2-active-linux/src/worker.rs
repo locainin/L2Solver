@@ -59,6 +59,10 @@ mod discovery_tests;
 #[path = "../tests/worker/operation.rs"]
 mod operation_tests;
 
+#[cfg(test)]
+#[path = "../tests/worker/extended.rs"]
+mod extended_tests;
+
 struct VtpTransactionFields<'a> {
     version: VtpVersion,
     domain: &'a [u8],
@@ -199,6 +203,7 @@ fn decode_open_intent(
         25 | 34 | 35 => decode_vtp_active(reader, kind, mac),
         27 | 30 | 31 => decode_mpls_active(reader, kind, mac),
         29 => decode_dot1x_relay(reader, mac),
+        38..=64 => crate::intent::decode_extended_open(kind, reader, mac),
         _ => Err(wire::invalid_record()),
     }
 }
