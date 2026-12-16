@@ -90,7 +90,7 @@ fn observe(
             filter,
             value,
             "--timeout-ms",
-            "2000",
+            "450",
             "--format",
             "json",
             "--helper",
