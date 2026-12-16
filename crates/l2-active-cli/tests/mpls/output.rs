@@ -383,3 +383,37 @@ fn unsupported_candidates_prevent_claiming_no_label_mismatch_was_seen() -> Resul
     );
     Ok(())
 }
+
+#[test]
+fn mpls_active_probe_without_accepted_send_never_claims_probe_submitted()
+-> Result<(), Box<dyn Error>> {
+    let limits = Limits::new(Duration::from_millis(10), 8, 4_096)?;
+    let probe = l2_active::mpls::MplsTcpSynProbe::new(
+        l2_onpath::MacAddress::new([2, 0, 0, 0, 0, 1])?,
+        l2_onpath::MacAddress::new([2, 0, 0, 0, 0, 2])?,
+        l2_active::mpls::MplsProbeLabels::Single(100),
+        std::net::Ipv4Addr::new(192, 0, 2, 10),
+        std::net::Ipv4Addr::new(198, 51, 100, 44),
+        std::num::NonZeroU16::new(49_000).ok_or("zero source port")?,
+        std::num::NonZeroU16::new(443).ok_or("zero destination port")?,
+        1,
+        limits,
+    )?;
+    let mut link = crate::test_support::Link::new(Vec::new(), Some(0))?;
+    link.send_error = Some(std::io::ErrorKind::BrokenPipe);
+    let report = probe.run(&mut link, &AtomicBool::new(false))?;
+    assert_eq!(report.summary().sent_packets(), 0);
+
+    let selector = InterfaceSelector::new("test0")?;
+    let context = Context::active(&selector, None, limits, None);
+    let mut output = Vec::new();
+    let outcome =
+        mpls_output::write_tcp_probe(&context, &probe, &report, OutputFormat::Json, &mut output)?;
+    assert_eq!(outcome, crate::ActiveOutcome::Incomplete);
+    let value: serde_json::Value = serde_json::from_slice(&output)?;
+    assert_eq!(
+        value.get("status").and_then(serde_json::Value::as_str),
+        Some("inconclusive")
+    );
+    Ok(())
+}

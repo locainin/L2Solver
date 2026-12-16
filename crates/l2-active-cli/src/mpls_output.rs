@@ -8,7 +8,7 @@ use l2_active::mpls::{
 use serde::Serialize;
 
 use crate::{
-    ActiveOutcome, Error, OutputFormat, format_mac,
+    ActiveOutcome, Error, MacText, OutputFormat,
     listen_output::collection::{Collection, Context, Diagnostics, FrameView, Operation},
     report_common::Evidence,
 };
@@ -36,7 +36,7 @@ impl From<MplsLabel> for Label {
 struct Observation {
     #[serde(flatten)]
     evidence: Claim,
-    source_mac: Option<String>,
+    source_mac: Option<MacText>,
     labels: Vec<Label>,
     top_ttl_is_zero: Option<bool>,
     top_label_matches_expectation: Option<bool>,
@@ -65,12 +65,210 @@ struct Details {
     unrelated_packets: u32,
 }
 
+#[derive(Serialize)]
+struct UdpProbeDetails<'a> {
+    labels: &'a [u32],
+    source_ip: std::net::Ipv4Addr,
+    destination_ip: std::net::Ipv4Addr,
+    source_port: u16,
+    destination_port: u16,
+    destination_mac: MacText,
+    unrelated_packets: u32,
+}
+
+#[derive(Serialize)]
+struct TcpProbeDetails<'a> {
+    labels: &'a [u32],
+    source_ip: std::net::Ipv4Addr,
+    destination_ip: std::net::Ipv4Addr,
+    source_port: u16,
+    destination_port: u16,
+    sequence: u32,
+    destination_mac: MacText,
+    unrelated_packets: u32,
+}
+
+#[derive(Serialize)]
+struct IcmpProbeDetails<'a> {
+    labels: &'a [u32],
+    source_ip: std::net::Ipv4Addr,
+    destination_ip: std::net::Ipv4Addr,
+    identifier: u16,
+    sequence: u16,
+    destination_mac: MacText,
+    unrelated_packets: u32,
+}
+
 pub fn write(
     context: &Context<'_>,
     report: &MplsReport,
     format: OutputFormat,
     output: &mut impl Write,
 ) -> Result<ActiveOutcome, Error> {
+    let (observations, interpreted) = map_observations(context, report)?;
+    let observed = report.status() == MplsStatus::Observed;
+    let unexpected = report.has_unexpected_top_label();
+    // Uninterpreted candidates cannot establish a negative comparison
+    let comparison =
+        (report.expected_top_label().is_some() && observed && (interpreted || unexpected))
+            .then_some(unexpected);
+    let evidence = if !observed || !interpreted {
+        Evidence::Inconclusive
+    } else if unexpected {
+        Evidence::Findings
+    } else {
+        Evidence::Observed
+    };
+    Collection {
+        operation: Operation {
+            name: "mpls_observe",
+            status: if observed { "observed" } else { "inconclusive" },
+            evidence,
+            limitation: "MPLS entries are unauthenticated wire fields; a label mismatch does not prove an LSP, forwarding, isolation, or cause. Custom indicators can make later words data, and captured bytes after the stack may include padding or FCS",
+        },
+        interface: context.interface,
+        vlan: context.vlan,
+        limits: context.limits,
+        summary: report.summary(),
+        observations,
+        details: Details {
+            expected_top_label: report.expected_top_label(),
+            unexpected_top_label: comparison,
+            unrelated_packets: report.unrelated_packets(),
+        },
+        close_error: context.close_error,
+        diagnostics: Diagnostics::CodesOnly,
+        send_mode: crate::report_common::SendMode::Listen,
+    }
+    .write(format, output)
+}
+
+pub fn write_probe(
+    context: &Context<'_>,
+    probe: &l2_active::mpls::MplsUdpProbe,
+    report: &MplsReport,
+    format: OutputFormat,
+    output: &mut impl Write,
+) -> Result<ActiveOutcome, Error> {
+    write_active_probe(
+        context,
+        report,
+        "mpls_udp_probe",
+        "The probe submits one authenticated UDP canary beneath the selected MPLS stack. Kernel acceptance and MPLS traffic observed during the window do not prove label-switch-path installation, forwarding causality, or remote payload delivery",
+        UdpProbeDetails {
+            labels: probe.labels(),
+            source_ip: probe.source_ip(),
+            destination_ip: probe.destination_ip(),
+            source_port: probe.source_port().get(),
+            destination_port: probe.destination_port().get(),
+            destination_mac: MacText(probe.destination_mac().bytes()),
+            unrelated_packets: report.unrelated_packets(),
+        },
+        format,
+        output,
+    )
+}
+
+pub fn write_tcp_probe(
+    context: &Context<'_>,
+    probe: &l2_active::mpls::MplsTcpSynProbe,
+    report: &MplsReport,
+    format: OutputFormat,
+    output: &mut impl Write,
+) -> Result<ActiveOutcome, Error> {
+    write_active_probe(
+        context,
+        report,
+        "mpls_tcp_syn_probe",
+        "The probe submits one minimal TCP SYN beneath the selected MPLS stack. Kernel acceptance and MPLS traffic observed during the window do not prove label-switch-path installation, forwarding causality, TCP reachability, or remote delivery",
+        TcpProbeDetails {
+            labels: probe.labels(),
+            source_ip: probe.source_ip(),
+            destination_ip: probe.destination_ip(),
+            source_port: probe.source_port().get(),
+            destination_port: probe.destination_port().get(),
+            sequence: probe.sequence(),
+            destination_mac: MacText(probe.destination_mac().bytes()),
+            unrelated_packets: report.unrelated_packets(),
+        },
+        format,
+        output,
+    )
+}
+
+pub fn write_icmp_probe(
+    context: &Context<'_>,
+    probe: &l2_active::mpls::MplsIcmpEchoProbe,
+    report: &MplsReport,
+    format: OutputFormat,
+    output: &mut impl Write,
+) -> Result<ActiveOutcome, Error> {
+    write_active_probe(
+        context,
+        report,
+        "mpls_icmp_echo_probe",
+        "The probe submits one minimal ICMP Echo Request beneath the selected MPLS stack. Kernel acceptance and MPLS traffic observed during the window do not prove label-switch-path installation, forwarding causality, reachability, or remote delivery",
+        IcmpProbeDetails {
+            labels: probe.labels(),
+            source_ip: probe.source_ip(),
+            destination_ip: probe.destination_ip(),
+            identifier: probe.identifier(),
+            sequence: probe.sequence(),
+            destination_mac: MacText(probe.destination_mac().bytes()),
+            unrelated_packets: report.unrelated_packets(),
+        },
+        format,
+        output,
+    )
+}
+
+fn write_active_probe<D: Serialize>(
+    context: &Context<'_>,
+    report: &MplsReport,
+    operation: &'static str,
+    limitation: &'static str,
+    details: D,
+    format: OutputFormat,
+    output: &mut impl Write,
+) -> Result<ActiveOutcome, Error> {
+    let (observations, interpreted) = map_observations(context, report)?;
+    let response_observed = report.status() == MplsStatus::Observed && interpreted;
+    let submitted =
+        report.summary().sent_packets() > 0 && !crate::report_common::has_errors(report.summary());
+    Collection {
+        operation: Operation {
+            name: operation,
+            status: if response_observed {
+                "mpls_response_observed"
+            } else if submitted {
+                "probe_submitted"
+            } else {
+                "inconclusive"
+            },
+            evidence: if response_observed {
+                Evidence::Observed
+            } else {
+                Evidence::Inconclusive
+            },
+            limitation,
+        },
+        interface: context.interface,
+        vlan: context.vlan,
+        limits: context.limits,
+        summary: report.summary(),
+        observations,
+        details,
+        close_error: context.close_error,
+        diagnostics: Diagnostics::CodesOnly,
+        send_mode: crate::report_common::SendMode::Single,
+    }
+    .write(format, output)
+}
+
+fn map_observations(
+    context: &Context<'_>,
+    report: &MplsReport,
+) -> Result<(Vec<Observation>, bool), Error> {
     let mut observations = Vec::new();
     observations
         .try_reserve_exact(report.observations().len())
@@ -107,7 +305,7 @@ pub fn write(
             };
         observations.push(Observation {
             evidence,
-            source_mac: item.source_mac().map(|mac| format_mac(mac.bytes())),
+            source_mac: item.source_mac().map(|mac| MacText(mac.bytes())),
             top_ttl_is_zero: top.map(|label| label.ttl == 0),
             top_label_matches_expectation,
             captured_bytes_after_stack: item.captured_bytes_after_stack(),
@@ -115,40 +313,7 @@ pub fn write(
             frame: FrameView::for_disclosure(item.frame(), context.disclosure)?,
         });
     }
-    let observed = report.status() == MplsStatus::Observed;
-    let unexpected = report.has_unexpected_top_label();
-    // Uninterpreted candidates cannot establish a negative comparison
-    let comparison =
-        (report.expected_top_label().is_some() && observed && (interpreted || unexpected))
-            .then_some(unexpected);
-    let evidence = if !observed || !interpreted {
-        Evidence::Inconclusive
-    } else if unexpected {
-        Evidence::Findings
-    } else {
-        Evidence::Observed
-    };
-    Collection {
-        operation: Operation {
-            name: "mpls_observe",
-            status: if observed { "observed" } else { "inconclusive" },
-            evidence,
-            limitation: "MPLS entries are unauthenticated wire fields; a label mismatch does not prove an LSP, forwarding, isolation, or cause. Custom indicators can make later words data, and captured bytes after the stack may include padding or FCS",
-        },
-        interface: context.interface,
-        vlan: context.vlan,
-        limits: context.limits,
-        summary: report.summary(),
-        observations,
-        details: Details {
-            expected_top_label: report.expected_top_label(),
-            unexpected_top_label: comparison,
-            unrelated_packets: report.unrelated_packets(),
-        },
-        close_error: context.close_error,
-        diagnostics: Diagnostics::CodesOnly,
-    }
-    .write(format, output)
+    Ok((observations, interpreted))
 }
 
 const fn malformed(reason: MplsMalformed) -> &'static str {

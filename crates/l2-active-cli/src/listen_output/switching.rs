@@ -12,7 +12,8 @@ use l2_active::switching::{
 use serde::Serialize;
 
 use super::collection::Context;
-use crate::{ActiveOutcome, Error, OutputFormat, format_mac, report_common::frame_hex};
+use crate::report_common::Evidence;
+use crate::{ActiveOutcome, Error, MacText, OutputFormat, report_common::frame_hex};
 
 #[cfg(test)]
 #[path = "../../tests/switching/renderer.rs"]
@@ -22,7 +23,7 @@ mod tests;
 #[serde(tag = "disposition", rename_all = "snake_case")]
 enum DtpClaim {
     Advertisement {
-        source_mac: String,
+        source_mac: MacText,
         domain_hex: Option<String>,
         status_raw: Option<u8>,
         operating_status: Option<&'static str>,
@@ -30,7 +31,7 @@ enum DtpClaim {
         trunk_type_raw: Option<u8>,
         operating_encapsulation: Option<&'static str>,
         administrative_encapsulation: Option<&'static str>,
-        sender_id: Option<String>,
+        sender_id: Option<MacText>,
     },
     Malformed {
         reason: &'static str,
@@ -41,11 +42,18 @@ enum DtpClaim {
     ParserLimit,
 }
 
+type DtpClaims = (
+    Vec<super::collection::Observation<DtpClaim>>,
+    usize,
+    usize,
+    usize,
+);
+
 #[derive(Serialize)]
 #[serde(tag = "disposition", rename_all = "snake_case")]
 enum VtpClaim {
     Message {
-        source_mac: String,
+        source_mac: MacText,
         version: u8,
         domain_hex: String,
         #[serde(flatten)]
@@ -97,26 +105,100 @@ struct Details {
     unmatched_packets: u32,
 }
 
+#[derive(Serialize)]
+struct DtpProbeDetails {
+    unmatched_packets: u32,
+    negotiable_responses: usize,
+    advertised_domain_hex: String,
+    interval_ms: u128,
+    advertisements_sent: u32,
+}
+
+#[derive(Serialize)]
+struct VtpTransactionDetails {
+    unmatched_packets: u32,
+    domain_hex: String,
+    advertised_revision: u32,
+    target_vlan: Option<u16>,
+    transaction_frames_sent: u32,
+    peer_messages: usize,
+}
+
 pub fn write_dtp(
     context: &Context<'_>,
     report: &DtpReport,
     format: OutputFormat,
     output: &mut impl Write,
 ) -> Result<ActiveOutcome, Error> {
+    let (observations, decoded, _, _) = dtp_claims(context, report)?;
+    context.claims(
+        "dtp_observe",
+        "DTP fields are unauthenticated claims; they do not prove sender identity, actual trunk state, or access enforcement; silence is inconclusive",
+        report.summary(),
+        Details { unmatched_packets: report.unmatched_packets() },
+        observations,
+        decoded,
+    ).write(format, output)
+}
+
+pub fn write_dtp_probe(
+    context: &Context<'_>,
+    probe: &l2_active::switching::dtp::DtpProbe,
+    report: &DtpReport,
+    format: OutputFormat,
+    output: &mut impl Write,
+) -> Result<ActiveOutcome, Error> {
+    let (observations, decoded, negotiable, explicit_non_negotiable) = dtp_claims(context, report)?;
+    let (status, evidence) = if negotiable != 0 {
+        ("trunk_negotiable", Evidence::Findings)
+    } else if explicit_non_negotiable != 0
+        && explicit_non_negotiable == decoded
+        && decoded == observations.len()
+    {
+        ("non_negotiable_advertisement_observed", Evidence::Observed)
+    } else {
+        ("inconclusive", Evidence::Inconclusive)
+    };
+    context
+        .active_claims(
+            "dtp_negotiate",
+            status,
+            evidence,
+            "DTP advertisements observed during the probe are unauthenticated and uncorrelated claims; a negotiable state proves exposed negotiation but not end-to-end VLAN reachability, while a non-negotiable advertisement or silence does not prove the probe was rejected",
+            report.summary(),
+            DtpProbeDetails {
+                unmatched_packets: report.unmatched_packets(),
+                negotiable_responses: negotiable,
+                advertised_domain_hex: frame_hex(probe.domain())?,
+                interval_ms: probe.interval().as_millis(),
+                advertisements_sent: report.summary().sent_packets(),
+            },
+            observations,
+            u32::from(l2_active::switching::dtp::DTP_PROBE_SENDS),
+        )
+        .write(format, output)
+}
+
+fn dtp_claims(context: &Context<'_>, report: &DtpReport) -> Result<DtpClaims, Error> {
     let mut observations = Vec::new();
     observations
         .try_reserve_exact(report.observations().len())
         .map_err(|_| Error::Allocation)?;
     let mut decoded = 0;
+    let mut negotiable = 0;
+    let mut explicit_non_negotiable = 0;
     for item in report.observations() {
         // Keep malformed or unsupported candidates visible without treating them as claims
         let evidence = match item.evidence() {
             DtpEvidence::Advertisement(claim) => {
                 decoded += 1;
+                negotiable += usize::from(dtp_is_negotiable(claim.status()));
+                explicit_non_negotiable +=
+                    usize::from(dtp_is_explicit_non_negotiable(claim.status()));
                 let status = claim.status();
                 let trunk_type = claim.trunk_type();
                 DtpClaim::Advertisement {
-                    source_mac: format_mac(claim.source_mac()),
+                    source_mac: MacText(claim.source_mac()),
                     // Hex preserves the exact advertised bytes without terminal controls
                     domain_hex: claim.domain().map(frame_hex).transpose()?,
                     status_raw: status.map(l2_active::switching::dtp::DtpStatus::raw),
@@ -128,7 +210,7 @@ pub fn write_dtp(
                         .map(|value| encapsulation(value.operating())),
                     administrative_encapsulation: trunk_type
                         .map(|value| encapsulation(value.administrative())),
-                    sender_id: claim.sender_id().map(format_mac),
+                    sender_id: claim.sender_id().map(MacText),
                 }
             }
             DtpEvidence::Malformed(reason) => DtpClaim::Malformed {
@@ -141,14 +223,26 @@ pub fn write_dtp(
         };
         observations.push(context.observation(item.frame(), evidence)?);
     }
-    context.claims(
-        "dtp_observe",
-        "DTP fields are unauthenticated claims; they do not prove sender identity, actual trunk state, or access enforcement; silence is inconclusive",
-        report.summary(),
-        Details { unmatched_packets: report.unmatched_packets() },
-        observations,
-        decoded,
-    ).write(format, output)
+    Ok((observations, decoded, negotiable, explicit_non_negotiable))
+}
+
+fn dtp_is_negotiable(status: Option<l2_active::switching::dtp::DtpStatus>) -> bool {
+    status.is_some_and(|value| {
+        value.operating() == DtpOperatingStatus::Trunk
+            || matches!(
+                value.administrative(),
+                DtpAdministrativeStatus::On
+                    | DtpAdministrativeStatus::Desirable
+                    | DtpAdministrativeStatus::Auto
+            )
+    })
+}
+
+fn dtp_is_explicit_non_negotiable(status: Option<l2_active::switching::dtp::DtpStatus>) -> bool {
+    status.is_some_and(|value| {
+        value.operating() == DtpOperatingStatus::Access
+            && value.administrative() == DtpAdministrativeStatus::Off
+    })
 }
 
 pub fn write_vtp(
@@ -157,6 +251,62 @@ pub fn write_vtp(
     format: OutputFormat,
     output: &mut impl Write,
 ) -> Result<ActiveOutcome, Error> {
+    let (observations, decoded) = vtp_claims(context, report)?;
+    context.claims(
+        "vtp_observe",
+        "VTP fields are unauthenticated claims; digest and summary extensions are not validated, and one subset does not prove a complete VLAN database or enforcement",
+        report.summary(),
+        Details { unmatched_packets: report.unmatched_packets() },
+        observations,
+        decoded,
+    ).write(format, output)
+}
+
+#[expect(
+    clippy::too_many_arguments,
+    reason = "the renderer receives the complete typed transaction and output context"
+)]
+pub fn write_vtp_transaction(
+    context: &Context<'_>,
+    operation: &'static str,
+    domain: &[u8],
+    revision: u32,
+    target_vlan: Option<u16>,
+    report: &VtpReport,
+    format: OutputFormat,
+    output: &mut impl Write,
+) -> Result<ActiveOutcome, Error> {
+    let (observations, decoded) = vtp_claims(context, report)?;
+    let (status, evidence) = if decoded != 0 {
+        ("vtp_activity_observed", Evidence::Observed)
+    } else {
+        ("inconclusive", Evidence::Inconclusive)
+    };
+    context
+        .active_claims(
+            operation,
+            status,
+            evidence,
+            "The helper submitted a digest-consistent Summary followed by the complete typed Subset database; socket acceptance or unrelated VTP traffic does not prove switch installation, deletion, or control-plane convergence",
+            report.summary(),
+            VtpTransactionDetails {
+                unmatched_packets: report.unmatched_packets(),
+                domain_hex: frame_hex(domain)?,
+                advertised_revision: revision,
+                target_vlan,
+                transaction_frames_sent: report.summary().sent_packets(),
+                peer_messages: decoded,
+            },
+            observations,
+            u32::from(l2_active::switching::vtp::VTP_DATABASE_SENDS),
+        )
+        .write(format, output)
+}
+
+fn vtp_claims(
+    context: &Context<'_>,
+    report: &VtpReport,
+) -> Result<(Vec<super::collection::Observation<VtpClaim>>, usize), Error> {
     let mut observations = Vec::new();
     observations
         .try_reserve_exact(report.observations().len())
@@ -168,7 +318,7 @@ pub fn write_vtp(
             VtpEvidence::Message(claim) => {
                 decoded += 1;
                 VtpClaim::Message {
-                    source_mac: format_mac(claim.source_mac()),
+                    source_mac: MacText(claim.source_mac()),
                     version: claim.version(),
                     domain_hex: frame_hex(claim.domain())?,
                     message: vtp_kind(claim.kind())?,
@@ -185,14 +335,7 @@ pub fn write_vtp(
         };
         observations.push(context.observation(item.frame(), evidence)?);
     }
-    context.claims(
-        "vtp_observe",
-        "VTP fields are unauthenticated claims; digest and summary extensions are not validated, and one subset does not prove a complete VLAN database or enforcement",
-        report.summary(),
-        Details { unmatched_packets: report.unmatched_packets() },
-        observations,
-        decoded,
-    ).write(format, output)
+    Ok((observations, decoded))
 }
 
 fn vtp_kind(kind: &VtpMessageKind) -> Result<VtpKind, Error> {

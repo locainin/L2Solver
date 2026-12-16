@@ -16,8 +16,8 @@ use serde::Serialize;
 use super::{
     ActiveOutcome, Error, NdpProbeArgs, OutputFormat, format_mac,
     report_common::{
-        self, CapturedFrameView, ProbeHeader, expected_match_label, map_entries, neighbor_evidence,
-        neighbor_status_name,
+        self, CapturedFrameView, ProbeHeader, SendMode, expected_match_label, map_entries,
+        neighbor_evidence, neighbor_status_name,
     },
 };
 
@@ -67,6 +67,7 @@ pub fn write(
         vlan,
         limits: probe.limits(),
         summary: report.summary(),
+        send_mode: SendMode::Single,
         close_error,
         limitation: LIMITATION,
     };
