@@ -119,6 +119,34 @@ fn dtp_vtp_isl_and_mpls_decoders_enforce_bounds() -> Result<(), Box<dyn Error>> 
 }
 
 #[test]
+fn vtp_subset_preserves_nested_vlan_tlvs() -> Result<(), Box<dyn Error>> {
+    let mut vtp = vec![0_u8; 40];
+    vtp.get_mut(..7)
+        .ok_or("vtp header")?
+        .copy_from_slice(&[1, 2, 1, 3, b'L', b'A', b'B']);
+    vtp.get_mut(36..40)
+        .ok_or("vtp revision")?
+        .copy_from_slice(&17_u32.to_be_bytes());
+    vtp.extend_from_slice(&[
+        20, 1, 2, 4, 0x03, 0xea, 0x11, 0x00, 0x00, 0x01, 0x86, 0xaa, b'F', b'D', b'D', b'I', 0x08,
+        1, 0x12, 0x34,
+    ]);
+
+    let decoded = decode_vtp(&vtp)?;
+    let VtpKind::Subset { vlans, .. } = decoded.kind else {
+        return Err("expected VTP subset".into());
+    };
+    let vlan = vlans.first().ok_or("missing VLAN")?;
+    assert_eq!((vlan.status, vlan.vlan_type), (1, 2));
+    assert_eq!((vlan.mtu, vlan.said), (4352, 100_010));
+    assert_eq!(vlan.name, b"FDDI");
+    let extension = vlan.tlvs.first().ok_or("missing nested TLV")?;
+    assert_eq!(extension.tag, 0x08);
+    assert_eq!(extension.values, [0x1234]);
+    Ok(())
+}
+
+#[test]
 fn eapol_start_round_trip_and_validation() -> Result<(), Box<dyn Error>> {
     let start = EapolFrame::start(2);
     assert_eq!(eapol_encoded_len(&start)?, EAPOL_HEADER_LEN);

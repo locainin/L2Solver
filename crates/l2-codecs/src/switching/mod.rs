@@ -6,5 +6,5 @@ mod vtp;
 pub use dtp::{DTP_MAX_DOMAIN_BYTES, DTP_MAX_TLVS, DtpError, DtpFrame, decode_dtp};
 pub use vtp::{
     VTP_MAX_DOMAIN_BYTES, VTP_MAX_TLVS, VTP_MAX_VLANS, VtpError, VtpFrame, VtpKind, VtpVlanRecord,
-    decode_vtp,
+    VtpVlanTlv, decode_vtp,
 };
