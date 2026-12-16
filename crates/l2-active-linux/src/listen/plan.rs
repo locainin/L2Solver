@@ -27,6 +27,26 @@ pub fn join_pae(socket: L2Socket, ifindex: u32) -> io::Result<L2Socket> {
     membership::join_pae(socket, ifindex).map_err(membership_error)
 }
 
+pub fn join_pvst(socket: L2Socket, ifindex: u32) -> io::Result<L2Socket> {
+    membership::join_pvst(socket, ifindex).map_err(membership_error)
+}
+
+pub fn join_lacp(socket: L2Socket, ifindex: u32) -> io::Result<L2Socket> {
+    membership::join_lacp(socket, ifindex).map_err(membership_error)
+}
+
+pub fn join_cisco(socket: L2Socket, ifindex: u32) -> io::Result<L2Socket> {
+    membership::join_cisco(socket, ifindex).map_err(membership_error)
+}
+
+pub fn join_vrrp_v6(socket: L2Socket, ifindex: u32) -> io::Result<L2Socket> {
+    membership::join_vrrp_v6(socket, ifindex).map_err(membership_error)
+}
+
+pub fn join_glbp(socket: L2Socket, ifindex: u32) -> io::Result<L2Socket> {
+    membership::join_glbp(socket, ifindex).map_err(membership_error)
+}
+
 pub fn join_pae_and_unicast(socket: L2Socket, ifindex: u32, peer: [u8; 6]) -> io::Result<L2Socket> {
     membership::join_pae_and_unicast(socket, ifindex, peer).map_err(membership_error)
 }

@@ -80,11 +80,42 @@ impl DirectLink {
         deadline: Instant,
         cancelled: &AtomicBool,
     ) -> io::Result<()> {
-        let _frame = self.next_request_frame(attempt)?;
-        self.send_admitted(deadline, cancelled)
+        let frame_attempt = self.admitted_attempt(attempt)?;
+        self.send_admitted(frame_attempt, deadline, cancelled)
     }
 
-    fn send_admitted(&mut self, deadline: Instant, cancelled: &AtomicBool) -> io::Result<()> {
+    fn admitted_attempt(&self, attempt: u8) -> io::Result<u8> {
+        if attempt == self.send_attempts {
+            let _frame = self.next_request_frame(attempt)?;
+            return Ok(attempt);
+        }
+        // Allow RaGuard cancellation after frame 0 to skip directly to the final withdrawal frame
+        if matches!(
+            self.intent.kind(),
+            IntentKind::Extended(crate::intent::ExtendedIntentKind::RaGuard { .. })
+        ) && self.send_attempts == 1
+            && attempt == 2
+        {
+            let _frame = self.intent.expected_frame(2).ok_or_else(|| {
+                io::Error::new(
+                    io::ErrorKind::PermissionDenied,
+                    "send authorization is exhausted",
+                )
+            })?;
+            return Ok(2);
+        }
+        Err(io::Error::new(
+            io::ErrorKind::PermissionDenied,
+            "send attempt does not match the admitted sequence",
+        ))
+    }
+
+    fn send_admitted(
+        &mut self,
+        attempt: u8,
+        deadline: Instant,
+        cancelled: &AtomicBool,
+    ) -> io::Result<()> {
         self.check_time(deadline, cancelled)?;
         if self.send_attempts == 0 {
             self.drain(deadline, cancelled)?;
@@ -110,8 +141,7 @@ impl DirectLink {
         self.revalidate(deadline, cancelled)?;
         self.check_time(deadline, cancelled)?;
         // Consume authorization before entering the kernel so errors cannot be retried for free
-        let attempt = self.send_attempts;
-        self.send_attempts = self.send_attempts.saturating_add(1);
+        self.send_attempts = attempt.saturating_add(1);
         self.last_send = Some(Instant::now());
         let frame = self.intent.expected_frame(attempt).ok_or_else(|| {
             io::Error::new(
@@ -352,13 +382,19 @@ fn join_intent_groups(socket: L2Socket, ifindex: u32, intent: &Intent) -> io::Re
     match intent.membership() {
         MembershipPlan::None => Ok(socket),
         MembershipPlan::Listen(kind) => crate::listen::join(socket, ifindex, kind),
+        MembershipPlan::Pvst => crate::listen::join_pvst(socket, ifindex),
+        MembershipPlan::Lacp => crate::listen::join_lacp(socket, ifindex),
+        MembershipPlan::Cisco => crate::listen::join_cisco(socket, ifindex),
+        MembershipPlan::VrrpV6 => crate::listen::join_vrrp_v6(socket, ifindex),
+        MembershipPlan::Glbp => crate::listen::join_glbp(socket, ifindex),
         MembershipPlan::Pae => crate::listen::join_pae(socket, ifindex),
         MembershipPlan::PaeAndUnicast(peer) => {
             crate::listen::join_pae_and_unicast(socket, ifindex, peer)
         }
         MembershipPlan::Ipv6AllNodes => crate::listen::join_ipv6_all_nodes(socket, ifindex),
         MembershipPlan::Unicast => {
-            crate::listen::join_unicast(socket, ifindex, intent.unicast_memberships())
+            let addresses = intent.unicast_memberships();
+            crate::listen::join_unicast(socket, ifindex, &addresses)
         }
     }
 }
@@ -373,15 +409,28 @@ impl ActiveLink for DirectLink {
     }
 
     fn send(&mut self, frame: &[u8], deadline: Instant, cancelled: &AtomicBool) -> io::Result<()> {
-        if self.intent.listen_kind().is_some()
-            || self.intent.expected_frame(self.send_attempts) != Some(frame)
-        {
+        if self.intent.is_listen() {
             return Err(io::Error::new(
                 io::ErrorKind::PermissionDenied,
                 "frame is not the admitted request",
             ));
         }
-        self.send_admitted(deadline, cancelled)
+        let attempt = if self.intent.expected_frame(self.send_attempts) == Some(frame) {
+            self.send_attempts
+        } else if matches!(
+            self.intent.kind(),
+            IntentKind::Extended(crate::intent::ExtendedIntentKind::RaGuard { .. })
+        ) && self.send_attempts == 1
+            && self.intent.expected_frame(2) == Some(frame)
+        {
+            2
+        } else {
+            return Err(io::Error::new(
+                io::ErrorKind::PermissionDenied,
+                "frame is not the admitted request",
+            ));
+        };
+        self.send_admitted(attempt, deadline, cancelled)
     }
 
     fn receive(
@@ -393,7 +442,7 @@ impl ActiveLink for DirectLink {
         // The one-client DHCP server is the only active intent whose typed state
         // machine begins with an inbound request before authorizing its first send
         let receive_first = matches!(self.intent.kind(), IntentKind::DhcpRogueServer { .. });
-        if (!self.sent && self.intent.listen_kind().is_none() && !receive_first) || max_bytes == 0 {
+        if (!self.sent && !self.intent.is_listen() && !receive_first) || max_bytes == 0 {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidInput,
                 "receive requires an admitted operation and nonzero byte limit",
@@ -563,14 +612,165 @@ fn verify_admission(
     } else if let IntentKind::RouterSolicit { source } | IntentKind::Dhcpv6 { source, .. } =
         intent.kind()
     {
-        let current = discover_verified_ipv6(info, selector, deadline, cancelled)?;
-        let (mac, verified_source) = crate::ndp::select_link_local(&current, Some(*source))?;
-        if mac != intent.source_mac() || verified_source != *source {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidInput,
-                "IPv6 link-local request does not match the selected interface assignment",
-            ));
+        verify_link_local_admission(intent, *source, info, selector, deadline, cancelled)?;
+    } else if let IntentKind::Extended(extended) = intent.kind() {
+        verify_extended_ipv6_admission(intent, extended, info, selector, deadline, cancelled)?;
+    }
+    Ok(())
+}
+
+fn verify_link_local_admission(
+    intent: &Intent,
+    source: std::net::Ipv6Addr,
+    info: &InterfaceInfo,
+    selector: &InterfaceSelector,
+    deadline: Instant,
+    cancelled: &AtomicBool,
+) -> io::Result<()> {
+    let current = discover_verified_ipv6(info, selector, deadline, cancelled)?;
+    let (mac, verified_source) = crate::ndp::select_link_local(&current, Some(source))?;
+    if mac != intent.source_mac() || verified_source != source {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "IPv6 link-local request does not match the selected interface assignment",
+        ));
+    }
+    Ok(())
+}
+
+fn verify_extended_ipv6_admission(
+    intent: &Intent,
+    extended: &crate::intent::ExtendedIntentKind,
+    info: &InterfaceInfo,
+    selector: &InterfaceSelector,
+    deadline: Instant,
+    cancelled: &AtomicBool,
+) -> io::Result<()> {
+    match extended {
+        crate::intent::ExtendedIntentKind::RaGuard { source_ip, .. }
+        | crate::intent::ExtendedIntentKind::VrrpV3 {
+            family:
+                crate::intent::VrrpFamily::Ipv6 {
+                    source: source_ip, ..
+                },
+            ..
+        } => verify_link_local_admission(intent, *source_ip, info, selector, deadline, cancelled)?,
+        crate::intent::ExtendedIntentKind::Dhcpv6Shield {
+            server_ip,
+            client_ip,
+            ..
+        } => {
+            verify_extended_dhcpv6_shield(
+                info, selector, *server_ip, *client_ip, deadline, cancelled,
+            )?;
         }
+        crate::intent::ExtendedIntentKind::NeighborOverride {
+            observer_ip,
+            target_ip,
+            prefix_len,
+            ..
+        } => {
+            verify_extended_neighbor_override(
+                info,
+                selector,
+                *observer_ip,
+                *target_ip,
+                *prefix_len,
+                deadline,
+                cancelled,
+            )?;
+        }
+        _ => {}
+    }
+    Ok(())
+}
+
+fn verify_extended_dhcpv6_shield(
+    info: &InterfaceInfo,
+    selector: &InterfaceSelector,
+    server_ip: std::net::Ipv6Addr,
+    client_ip: std::net::Ipv6Addr,
+    deadline: Instant,
+    cancelled: &AtomicBool,
+) -> io::Result<()> {
+    let current = discover_verified_ipv6(info, selector, deadline, cancelled)?;
+    if current.interface().mtu() < 1280 {
+        return Err(io::Error::new(
+            io::ErrorKind::Unsupported,
+            "DHCPv6 Shield requires an IPv6-sized MTU",
+        ));
+    }
+    let eligible_source = current.assignments().iter().copied().any(|assignment| {
+        crate::ndp::is_eligible(assignment)
+            && assignment.address() == server_ip
+            && server_ip.is_unicast_link_local() == client_ip.is_unicast_link_local()
+            && crate::ndp::prefix_contains(assignment.address(), assignment.prefix_len(), client_ip)
+    });
+    if !eligible_source {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "DHCPv6 Shield requires an eligible on-link IPv6 server assignment",
+        ));
+    }
+    if !server_ip.is_unicast_link_local() {
+        crate::route::verify_on_link(
+            selector,
+            info.identity(),
+            server_ip,
+            client_ip,
+            deadline,
+            cancelled,
+        )?;
+    }
+    Ok(())
+}
+
+fn verify_extended_neighbor_override(
+    info: &InterfaceInfo,
+    selector: &InterfaceSelector,
+    observer_ip: std::net::Ipv6Addr,
+    target_ip: std::net::Ipv6Addr,
+    prefix_len: u8,
+    deadline: Instant,
+    cancelled: &AtomicBool,
+) -> io::Result<()> {
+    let current = discover_verified_ipv6(info, selector, deadline, cancelled)?;
+    if current.interface().mtu() < 1280 {
+        return Err(io::Error::new(
+            io::ErrorKind::Unsupported,
+            "neighbor override requires an IPv6-sized MTU",
+        ));
+    }
+    let matched = current.assignments().iter().copied().find(|assignment| {
+        crate::ndp::is_eligible(*assignment)
+            && assignment.prefix_len() == prefix_len
+            && assignment.address().is_unicast_link_local() == observer_ip.is_unicast_link_local()
+            && crate::ndp::prefix_contains(assignment.address(), prefix_len, observer_ip)
+            && crate::ndp::prefix_contains(assignment.address(), prefix_len, target_ip)
+    });
+    let Some(assignment) = matched else {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "neighbor override requires an eligible matching IPv6 prefix assignment",
+        ));
+    };
+    if !observer_ip.is_unicast_link_local() {
+        crate::route::verify_on_link(
+            selector,
+            info.identity(),
+            assignment.address(),
+            observer_ip,
+            deadline,
+            cancelled,
+        )?;
+        crate::route::verify_on_link(
+            selector,
+            info.identity(),
+            assignment.address(),
+            target_ip,
+            deadline,
+            cancelled,
+        )?;
     }
     Ok(())
 }
