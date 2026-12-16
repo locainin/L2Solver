@@ -5,6 +5,10 @@ use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 
 use crate::IpFamily;
 
+mod glbp;
+
+pub use glbp::{GlbpAuthPosture, GlbpError, GlbpGatewayState, GlbpHello, decode_glbp_hello};
+
 /// Fixed wire size of an `HSRPv1` message
 pub const HSRP_V1_LEN: usize = 20;
 /// Fixed wire size of a VRRP header before the address list
@@ -99,6 +103,10 @@ pub const fn decode_hsrp_v1(payload: &[u8]) -> Result<HsrpHeader, FirstHopError>
 /// # Errors
 /// Reports missing bytes, unsupported layouts or inconsistent fields and TLV lengths
 pub fn decode_hsrp_v2(payload: &[u8]) -> Result<HsrpHeader, FirstHopError> {
+    parse_hsrp_v2(payload).map(|(header, _)| header)
+}
+
+fn parse_hsrp_v2(payload: &[u8]) -> Result<(HsrpHeader, HsrpAuthPosture), FirstHopError> {
     let [kind, length, ..] = payload else {
         return Err(FirstHopError::Truncated);
     };
@@ -124,26 +132,47 @@ pub fn decode_hsrp_v2(payload: &[u8]) -> Result<HsrpHeader, FirstHopError> {
     if opcode > 2 || state > 6 || group > 4095 {
         return Err(FirstHopError::Malformed);
     }
+    let mut posture = HsrpAuthPosture::NoneOrEmpty;
     while !tail.is_empty() {
         let [kind, length, value_and_rest @ ..] = tail else {
             return Err(FirstHopError::Truncated);
         };
-        // Reject a second group and validate known extension sizes without reading their values
-        match (*kind, *length) {
-            (2, 4) | (3, 8) | (4, 28) => {}
+        let len = usize::from(*length);
+        // Reject a second group and validate known extension sizes while tracking auth posture
+        match (*kind, len) {
+            (2, 4) => {
+                if value_and_rest.len() < 4 {
+                    return Err(FirstHopError::Truncated);
+                }
+            }
+            (3, 8) => {
+                let auth: [u8; 8] = value_and_rest
+                    .get(..8)
+                    .ok_or(FirstHopError::Truncated)?
+                    .try_into()
+                    .map_err(|_| FirstHopError::Malformed)?;
+                posture = classify_hsrp_text_auth(auth);
+            }
+            (4, 28) => {
+                if value_and_rest.len() < 28 {
+                    return Err(FirstHopError::Truncated);
+                }
+                posture = HsrpAuthPosture::Md5;
+            }
             (1..=4, _) => return Err(FirstHopError::Malformed),
             _ => return Err(FirstHopError::Unsupported),
         }
-        tail = value_and_rest
-            .get(usize::from(*length)..)
-            .ok_or(FirstHopError::Truncated)?;
+        tail = value_and_rest.get(len..).ok_or(FirstHopError::Truncated)?;
     }
-    Ok(HsrpHeader {
-        opcode,
-        state,
-        group,
-        family,
-    })
+    Ok((
+        HsrpHeader {
+            opcode,
+            state,
+            group,
+            family,
+        },
+        posture,
+    ))
 }
 
 /// Decode a VRRP advertisement header and bound the address list by its enclosing IP family
@@ -317,30 +346,7 @@ pub fn classify_hsrp_v1_auth(payload: &[u8]) -> Option<HsrpAuthPosture> {
 /// Classify `HSRPv2` authentication posture across optional TLVs without retaining secret bytes
 #[must_use]
 pub fn classify_hsrp_v2_auth(payload: &[u8]) -> Option<HsrpAuthPosture> {
-    if decode_hsrp_v2(payload).is_err() {
-        return None;
-    }
-    let mut tail = payload.get(42..)?;
-    let mut posture = HsrpAuthPosture::NoneOrEmpty;
-    while !tail.is_empty() {
-        let [kind, length, rest @ ..] = tail else {
-            return None;
-        };
-        let len = usize::from(*length);
-        let value = rest.get(..len)?;
-        match *kind {
-            3 => {
-                let auth: [u8; 8] = value.try_into().ok()?;
-                posture = classify_hsrp_text_auth(auth);
-            }
-            4 => {
-                posture = HsrpAuthPosture::Md5;
-            }
-            _ => {}
-        }
-        tail = rest.get(len..)?;
-    }
-    Some(posture)
+    parse_hsrp_v2(payload).ok().map(|(_, posture)| posture)
 }
 
 /// Classify `VRRPv2`/`VRRPv3` authentication posture without retaining secret bytes
