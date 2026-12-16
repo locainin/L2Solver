@@ -150,7 +150,7 @@ pub fn write_ra_guard(
                 output,
                 "Accepted sequence frames: {}; withdrawal transmitted: {}",
                 summary.sent_packets(),
-                complete_sequence
+                summary.cleanup_transmitted()
             )
             .map_err(Error::Output)?;
             report_common::write_text_quality(summary, close_error, output)
@@ -168,7 +168,7 @@ pub fn write_ra_guard(
                 },
                 RaGuardBody {
                     sequence_frames: summary.sent_packets(),
-                    withdrawal_transmitted: complete_sequence,
+                    withdrawal_transmitted: summary.cleanup_transmitted(),
                 },
             ))
         },
@@ -223,7 +223,7 @@ pub fn write_tagged_arp(
                 output,
                 "Accepted sequence frames: {}; restoration transmitted: {}",
                 summary.sent_packets(),
-                complete_sequence
+                summary.cleanup_transmitted()
             )
             .map_err(Error::Output)?;
             report_common::write_text_quality(summary, close_error, output)
@@ -240,7 +240,7 @@ pub fn write_tagged_arp(
                 },
                 TaggedArpBody {
                     sequence_frames: summary.sent_packets(),
-                    restoration_transmitted: complete_sequence,
+                    restoration_transmitted: summary.cleanup_transmitted(),
                 },
             ))
         },
@@ -369,7 +369,7 @@ pub fn write_neighbor_override(
                 output,
                 "Accepted sequence frames: {}; restoration transmitted: {}",
                 summary.sent_packets(),
-                complete_sequence
+                summary.cleanup_transmitted()
             )
             .map_err(Error::Output)?;
             report_common::write_text_quality(summary, close_error, output)
@@ -386,7 +386,7 @@ pub fn write_neighbor_override(
                 },
                 NeighborOverrideBody {
                     sequence_frames: summary.sent_packets(),
-                    restoration_transmitted: complete_sequence,
+                    restoration_transmitted: summary.cleanup_transmitted(),
                 },
             ))
         },
