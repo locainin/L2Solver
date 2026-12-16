@@ -147,7 +147,7 @@ impl RaGuardAssessment {
         if valid_lifetime.as_secs() > u64::from(u32::MAX) {
             return Err(RaGuardPlanError::PrefixLifetimeOverflow);
         }
-        if limits.timeout() < RA_GUARD_INTERVAL * 2 {
+        if limits.timeout() < RA_GUARD_INTERVAL * 2 + crate::session::CLEANUP_SEND_RESERVE {
             return Err(RaGuardPlanError::ScheduleExceedsTimeout);
         }
         // Compute the active RA ICMPv6 payload once for both standard and extension-header frames

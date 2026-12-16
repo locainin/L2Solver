@@ -27,6 +27,8 @@ mod post_read_tests;
 mod burst_tests;
 
 pub const MAX_OBSERVATIONS: usize = 64;
+/// Minimum deadline reserve kept after the final cleanup interval so mandatory restoration can send
+pub const CLEANUP_SEND_RESERVE: Duration = Duration::from_millis(25);
 
 pub struct BoundedCollection<T> {
     pub observations: Vec<T>,
@@ -264,17 +266,32 @@ pub fn run_cleanup_sequence_until(
         summary.stop_reason = StopReason::Cancelled;
         return Ok(summary);
     }
-    if Instant::now() >= deadline {
+    // Require enough budget for at least one cleanup interval plus cleanup send reserve before
+    // transmitting any state-mutating stimulus, and reserve that budget across the sequence
+    let Some(cleanup_wait_limit) = deadline.checked_sub(CLEANUP_SEND_RESERVE) else {
+        return Ok(summary);
+    };
+    let Some(stimulus_deadline) = cleanup_wait_limit.checked_sub(interval) else {
+        return Ok(summary);
+    };
+    if Instant::now() >= stimulus_deadline {
         return Ok(summary);
     }
     summary.send_attempted = true;
     let mut interrupted = None;
     for (index, frame) in stimuli.iter().enumerate() {
-        if index != 0 && !wait_interval(interval, cancelled, deadline, &mut summary) {
+        if index != 0 && !wait_interval(interval, cancelled, stimulus_deadline, &mut summary) {
             interrupted = Some(summary.stop_reason);
             break;
         }
-        let sent = send_frame(link, frame, cancelled, deadline, &mut summary, true);
+        let sent = send_frame(
+            link,
+            frame,
+            cancelled,
+            stimulus_deadline,
+            &mut summary,
+            true,
+        );
         let pre_send_valid = pre_send_accounted(link, limits, sent, &mut summary);
         if !sent || !pre_send_valid {
             interrupted = Some(summary.stop_reason);
@@ -290,7 +307,7 @@ pub fn run_cleanup_sequence_until(
     );
     if summary.sent_packets > 0 && transport_ok {
         // Once a state-mutating stimulus was accepted, always attempt the mandatory cleanup frame
-        wait_cleanup_interval(interval, deadline);
+        wait_cleanup_interval(interval, cleanup_wait_limit);
         let never_cancelled = AtomicBool::new(false);
         let sent = send_frame(
             link,
@@ -300,6 +317,7 @@ pub fn run_cleanup_sequence_until(
             &mut summary,
             true,
         );
+        summary.cleanup_transmitted = sent;
         let _ = pre_send_accounted(link, limits, sent, &mut summary);
         if sent && let Some(reason) = interrupted {
             summary.stop_reason = reason;
@@ -557,6 +575,7 @@ fn empty_summary(link: &impl ActiveLink) -> RunSummary {
         interface: link.interface(),
         stop_reason: StopReason::Deadline,
         send_attempted: false,
+        cleanup_transmitted: false,
         pre_send_usage: Some(PreSendUsage::new(0, 0)),
         sent_packets: 0,
         sent_bytes: 0,

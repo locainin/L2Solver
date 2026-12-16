@@ -122,7 +122,7 @@ impl TaggedArpAssessment {
         {
             return Err(TaggedArpPlanError::SameIdentity);
         }
-        if limits.timeout() < TAGGED_ARP_INTERVAL {
+        if limits.timeout() < TAGGED_ARP_INTERVAL + crate::session::CLEANUP_SEND_RESERVE {
             return Err(TaggedArpPlanError::ScheduleExceedsTimeout);
         }
 
