@@ -81,7 +81,32 @@ impl DirectLink {
         cancelled: &AtomicBool,
     ) -> io::Result<()> {
         let frame_attempt = self.admitted_attempt(attempt)?;
-        self.send_admitted(frame_attempt, deadline, cancelled)
+        // Once a state-mutating stimulus was accepted, permit the mandatory cleanup frame even
+        // after worker cancellation while continuing to reject any further stimulus frame
+        let never_cancelled = AtomicBool::new(false);
+        let effective_cancelled = if self.is_mandatory_cleanup_attempt(frame_attempt) {
+            &never_cancelled
+        } else {
+            cancelled
+        };
+        self.send_admitted(frame_attempt, deadline, effective_cancelled)
+    }
+
+    const fn is_mandatory_cleanup_attempt(&self, attempt: u8) -> bool {
+        self.send_attempts > 0
+            && matches!(
+                (self.intent.kind(), attempt),
+                (
+                    IntentKind::Extended(crate::intent::ExtendedIntentKind::RaGuard { .. }),
+                    2
+                ) | (
+                    IntentKind::Extended(
+                        crate::intent::ExtendedIntentKind::TaggedArp { .. }
+                            | crate::intent::ExtendedIntentKind::NeighborOverride { .. },
+                    ),
+                    1
+                )
+            )
     }
 
     fn admitted_attempt(&self, attempt: u8) -> io::Result<u8> {
