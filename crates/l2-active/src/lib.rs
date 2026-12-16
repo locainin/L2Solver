@@ -4,6 +4,7 @@
 
 mod arp;
 pub mod canary;
+mod capability;
 mod cisco_snap;
 pub mod dhcp;
 pub mod dhcpv6;
@@ -32,12 +33,13 @@ pub mod vxlan;
 mod wire;
 
 pub use arp::{ArpObservation, ArpProbe, ArpReport, validate_ipv4_target};
+pub use capability::{CapabilityId, EXTENDED_CAPABILITIES};
 pub use error::{PlanError, RunError};
 pub use limits::{Limits, MAX_RECEIVED_BYTES, MAX_RECEIVED_PACKETS, MAX_TIMEOUT};
 pub use link::{ActiveLink, PreSendUsage, ReceiveEvent};
 pub use ndp::{
-    NdpObservation, NdpPlanError, NdpProbe, NdpReport, NeighborOverrideAssessment,
-    NeighborOverrideError,
+    NEIGHBOR_OVERRIDE_INTERVAL, NdpObservation, NdpPlanError, NdpProbe, NdpReport,
+    NeighborOverrideAssessment, NeighborOverrideError,
 };
 pub use neighbor::NeighborStatus;
 pub use report::{RunSummary, StopReason};

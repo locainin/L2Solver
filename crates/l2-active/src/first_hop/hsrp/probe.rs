@@ -161,6 +161,54 @@ impl HsrpAdvertisementProfile {
             authentication,
         })
     }
+
+    /// Return the advertised virtual IPv4 address
+    #[must_use]
+    pub const fn virtual_ip(self) -> Ipv4Addr {
+        self.virtual_ip
+    }
+
+    /// Return the advertised HSRP group
+    #[must_use]
+    pub const fn group(self) -> u8 {
+        self.group
+    }
+
+    /// Return the advertised Hello interval
+    #[must_use]
+    pub const fn hello_seconds(self) -> u8 {
+        self.hello_seconds
+    }
+
+    /// Return the advertised hold interval
+    #[must_use]
+    pub const fn hold_seconds(self) -> u8 {
+        self.hold_seconds
+    }
+
+    /// Return the advertised election priority
+    #[must_use]
+    pub const fn priority(self) -> u8 {
+        self.priority
+    }
+
+    /// Return the advertised operation
+    #[must_use]
+    pub const fn opcode(self) -> HsrpOpcode {
+        self.opcode
+    }
+
+    /// Return the advertised role state
+    #[must_use]
+    pub const fn state(self) -> HsrpState {
+        self.state
+    }
+
+    /// Return the fixed-width authentication field
+    #[must_use]
+    pub const fn authentication(self) -> [u8; 8] {
+        self.authentication
+    }
 }
 
 /// A bounded sequence of one typed `HSRPv1` advertisement
@@ -274,6 +322,24 @@ impl HsrpAdvertisementProbe {
         &self.frame
     }
 
+    /// Return the selected Ethernet source
+    #[must_use]
+    pub const fn source_mac(&self) -> MacAddress {
+        self.source_mac
+    }
+
+    /// Return the selected IPv4 source
+    #[must_use]
+    pub const fn source_ip(&self) -> Ipv4Addr {
+        self.source_ip
+    }
+
+    /// Return the complete typed advertisement profile
+    #[must_use]
+    pub const fn profile(&self) -> HsrpAdvertisementProfile {
+        self.profile
+    }
+
     /// Return the finite send count
     #[must_use]
     pub const fn repetitions(&self) -> NonZeroU8 {
@@ -286,6 +352,12 @@ impl HsrpAdvertisementProbe {
         self.interval
     }
 
+    /// Return the finite operation budgets
+    #[must_use]
+    pub const fn limits(&self) -> Limits {
+        self.limits
+    }
+
     /// Run the typed advertisement sequence under its configured timeout
     ///
     /// # Errors
@@ -295,6 +367,19 @@ impl HsrpAdvertisementProbe {
         link: &mut impl ActiveLink,
         cancelled: &AtomicBool,
     ) -> Result<HsrpReport, RunError> {
+        self.run_until(link, cancelled, deadline_for(self.limits)?)
+    }
+
+    /// Run the typed advertisement sequence under one shared absolute deadline
+    ///
+    /// # Errors
+    /// Returns an allocation, transport, accounting, or deadline error
+    pub fn run_until(
+        &self,
+        link: &mut impl ActiveLink,
+        cancelled: &AtomicBool,
+        deadline: Instant,
+    ) -> Result<HsrpReport, RunError> {
         let collected = collect_burst_until(
             link,
             self.frame(),
@@ -302,7 +387,7 @@ impl HsrpAdvertisementProbe {
             self.interval,
             self.limits,
             cancelled,
-            deadline_for(self.limits)?,
+            deadline,
             MAX_OBSERVATIONS,
             |frame, _| classify_hsrp(frame, self.profile.group),
         )?;
@@ -576,22 +661,24 @@ fn encode_hsrp(
         hold_seconds,
         authentication,
     } = profile;
-    let state = if opcode == HSRP_COUP {
-        HSRP_SPEAK_STATE
+    let (opcode, state) = if opcode == HSRP_COUP {
+        (HsrpOpcode::Coup, HsrpState::Speak)
     } else {
-        HSRP_ACTIVE_STATE
+        (HsrpOpcode::Hello, HsrpState::Active)
     };
-    encode_hsrp_fields(
+    encode_hsrp_profile(
         source_mac,
         source_ip,
-        virtual_ip,
-        group,
-        hello_seconds,
-        hold_seconds,
-        255,
-        opcode,
-        state,
-        authentication,
+        HsrpAdvertisementProfile {
+            virtual_ip,
+            group,
+            hello_seconds,
+            hold_seconds,
+            priority: 255,
+            opcode,
+            state,
+            authentication,
+        },
     )
 }
 
@@ -600,51 +687,21 @@ fn encode_hsrp_profile(
     source_ip: Ipv4Addr,
     profile: HsrpAdvertisementProfile,
 ) -> Result<[u8; FRAME_LEN], HsrpProbeError> {
-    encode_hsrp_fields(
-        source_mac,
-        source_ip,
-        profile.virtual_ip,
-        profile.group,
-        profile.hello_seconds,
-        profile.hold_seconds,
-        profile.priority,
-        opcode_byte(profile.opcode),
-        state_byte(profile.state),
-        profile.authentication,
-    )
-}
-
-#[expect(
-    clippy::too_many_arguments,
-    reason = "the private encoder receives every validated fixed-header field explicitly"
-)]
-fn encode_hsrp_fields(
-    source_mac: MacAddress,
-    source_ip: Ipv4Addr,
-    virtual_ip: Ipv4Addr,
-    group: u8,
-    hello_seconds: u8,
-    hold_seconds: u8,
-    priority: u8,
-    opcode: u8,
-    state: u8,
-    authentication: [u8; 8],
-) -> Result<[u8; FRAME_LEN], HsrpProbeError> {
     let mut body = [0_u8; HSRP_BODY_LEN];
     // HSRPv1 starts with the protocol version followed by the opcode. Reversing these fields
     // still produces a checksummed datagram but changes the control message on the wire.
     body[..8].copy_from_slice(&[
         0,
-        opcode,
-        state,
-        hello_seconds,
-        hold_seconds,
-        priority,
-        group,
+        opcode_byte(profile.opcode),
+        state_byte(profile.state),
+        profile.hello_seconds,
+        profile.hold_seconds,
+        profile.priority,
+        profile.group,
         0,
     ]);
-    body[8..16].copy_from_slice(&authentication);
-    body[16..20].copy_from_slice(&virtual_ip.octets());
+    body[8..16].copy_from_slice(&profile.authentication);
+    body[16..20].copy_from_slice(&profile.virtual_ip.octets());
 
     encode_ipv4_udp_array::<FRAME_LEN>(
         HSRP_DESTINATION_MAC,

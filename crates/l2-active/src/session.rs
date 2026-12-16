@@ -247,6 +247,86 @@ pub fn run_sequence_until<'a>(
     Ok(summary)
 }
 
+/// Transmit stimulus frames followed by one mandatory final cleanup frame without collecting replies
+pub fn run_cleanup_sequence_until(
+    link: &mut impl ActiveLink,
+    stimuli: &[&[u8]],
+    cleanup: &[u8],
+    interval: Duration,
+    limits: Limits,
+    cancelled: &AtomicBool,
+    deadline: Instant,
+) -> Result<RunSummary, RunError> {
+    let latest = deadline_for(limits)?;
+    let deadline = deadline.min(latest);
+    let mut summary = empty_summary(link);
+    if cancelled.load(Ordering::Acquire) {
+        summary.stop_reason = StopReason::Cancelled;
+        return Ok(summary);
+    }
+    if Instant::now() >= deadline {
+        return Ok(summary);
+    }
+    summary.send_attempted = true;
+    let mut interrupted = None;
+    for (index, frame) in stimuli.iter().enumerate() {
+        if index != 0 && !wait_interval(interval, cancelled, deadline, &mut summary) {
+            interrupted = Some(summary.stop_reason);
+            break;
+        }
+        let sent = send_frame(link, frame, cancelled, deadline, &mut summary, true);
+        let pre_send_valid = pre_send_accounted(link, limits, sent, &mut summary);
+        if !sent || !pre_send_valid {
+            interrupted = Some(summary.stop_reason);
+            break;
+        }
+    }
+    let transport_ok = !matches!(
+        summary.stop_reason,
+        StopReason::InterfaceDown
+            | StopReason::TransportError
+            | StopReason::BackendViolation
+            | StopReason::AccountingUnavailable
+    );
+    if summary.sent_packets > 0 && transport_ok {
+        // Once a state-mutating stimulus was accepted, always attempt the mandatory cleanup frame
+        wait_cleanup_interval(interval, deadline);
+        let never_cancelled = AtomicBool::new(false);
+        let sent = send_frame(
+            link,
+            cleanup,
+            &never_cancelled,
+            deadline,
+            &mut summary,
+            true,
+        );
+        let _ = pre_send_accounted(link, limits, sent, &mut summary);
+        if sent && let Some(reason) = interrupted {
+            summary.stop_reason = reason;
+        }
+    }
+    record_quality(link, &mut summary);
+    Ok(summary)
+}
+
+fn wait_cleanup_interval(interval: Duration, deadline: Instant) {
+    let Some(target) = Instant::now().checked_add(interval) else {
+        return;
+    };
+    while Instant::now() < target {
+        let now = Instant::now();
+        if now >= deadline {
+            return;
+        }
+        thread::sleep(
+            target
+                .saturating_duration_since(now)
+                .min(deadline.saturating_duration_since(now))
+                .min(Duration::from_millis(20)),
+        );
+    }
+}
+
 fn wait_interval(
     interval: Duration,
     cancelled: &AtomicBool,

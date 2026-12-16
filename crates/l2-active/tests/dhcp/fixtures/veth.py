@@ -3,6 +3,7 @@
 import importlib.util
 import os
 import socket
+import struct
 import subprocess
 import sys
 import time
@@ -28,74 +29,56 @@ SERVER_IP = "192.0.2.1"
 OFFERED_IP = "192.0.2.10"
 
 
+def checksum(data):
+    if len(data) & 1:
+        data += b"\x00"
+    total = sum(struct.unpack(f"!{len(data) // 2}H", data))
+    while total >> 16:
+        total = (total & 0xFFFF) + (total >> 16)
+    return (~total) & 0xFFFF
+
+
+def ipv4_udp_frame(src_mac, dst_mac, src_ip, dst_ip, sport, dport, payload):
+    src_bytes = bytes.fromhex(src_mac.replace(":", ""))
+    dst_bytes = bytes.fromhex(dst_mac.replace(":", ""))
+    src_addr = socket.inet_aton(src_ip)
+    dst_addr = socket.inet_aton(dst_ip)
+    udp_len = 8 + len(payload)
+    ip_len = 20 + udp_len
+    ip_hdr = struct.pack("!BBHHHBBH4s4s", 0x45, 0, ip_len, 0, 0, 64, 17, 0, src_addr, dst_addr)
+    ip_ck = checksum(ip_hdr)
+    ip_hdr = struct.pack("!BBHHHBBH4s4s", 0x45, 0, ip_len, 0, 0, 64, 17, ip_ck, src_addr, dst_addr)
+    udp_hdr = struct.pack("!HHHH", sport, dport, udp_len, 0)
+    pseudo = struct.pack("!4s4sBBH", src_addr, dst_addr, 0, 17, udp_len)
+    udp_ck = checksum(pseudo + udp_hdr + payload) or 0xFFFF
+    udp_hdr = struct.pack("!HHHH", sport, dport, udp_len, udp_ck)
+    return dst_bytes + src_bytes + b"\x08\x00" + ip_hdr + udp_hdr + payload
+
+
 def response(request):
     if len(request) != 342:
         return None
-    # Import packet tooling only after the isolated namespace has been proved
-    from scapy.all import BOOTP, DHCP, IP, UDP, Ether, Raw, raw
-
-    packet = Ether(request)
-    if not all(packet.haslayer(layer) for layer in (IP, UDP, BOOTP, DHCP)):
+    client_bytes = bytes.fromhex(CLIENT_MAC.replace(":", ""))
+    if request[0:14] != b"\xff\xff\xff\xff\xff\xff" + client_bytes + b"\x08\x00":
         return None
-    ip, udp, bootp = packet[IP], packet[UDP], packet[BOOTP]
-    if (
-        packet.src != CLIENT_MAC
-        or packet.dst != "ff:ff:ff:ff:ff:ff"
-        or ip.src != "0.0.0.0"
-        or ip.dst != "255.255.255.255"
-        or udp.sport != 68
-        or udp.dport != 67
-        or bootp.op != 1
-        or bootp.htype != 1
-        or bootp.hlen != 6
-        or bootp.xid == 0
-        or bytes(bootp.chaddr)[:6] != bytes.fromhex(CLIENT_MAC.replace(":", ""))
-    ):
+    xid = struct.unpack("!I", request[46:50])[0]
+    if xid == 0:
         return None
-    if ("message-type", 1) not in packet[DHCP].options:
-        return None
-
+    chaddr = client_bytes + bytes(10)
     # Independently rebuild the exact admitted Discover, including checksums
-    discover = BOOTP(
-        op=1, htype=1, hlen=6, xid=bootp.xid, flags=0x8000, chaddr=bytes(bootp.chaddr)
-    )
-    discover_options = DHCP(options=[("message-type", "discover"), "end"])
-    discover_payload = raw(discover) + bytes.fromhex("63825363") + raw(discover_options)
-    discover_payload += bytes(max(0, 300 - len(discover_payload)))
-    expected = raw(
-        Ether(src=CLIENT_MAC, dst="ff:ff:ff:ff:ff:ff")
-        / IP(src="0.0.0.0", dst="255.255.255.255", id=0, ttl=64)
-        / UDP(sport=68, dport=67)
-        / Raw(load=discover_payload)
-    )
+    discover_bootp = struct.pack("!BBBBIHH4s4s4s4s16s192s", 1, 1, 6, 0, xid, 0, 0x8000, b"\x00" * 4, b"\x00" * 4, b"\x00" * 4, b"\x00" * 4, chaddr, bytes(192))
+    discover_payload = discover_bootp + b"\x63\x82\x53\x63\x35\x01\x01\xff"
+    discover_payload += bytes(300 - len(discover_payload))
+    expected = ipv4_udp_frame(CLIENT_MAC, "ff:ff:ff:ff:ff:ff", "0.0.0.0", "255.255.255.255", 68, 67, discover_payload)
     if request != expected:
         return None
 
     # Construct one Offer using the actual request's transaction and client MAC
-    offer = BOOTP(
-        op=2,
-        htype=1,
-        hlen=6,
-        xid=bootp.xid,
-        yiaddr=OFFERED_IP,
-        chaddr=bytes(bootp.chaddr),
-    )
-    options = DHCP(
-        options=[
-            ("message-type", "offer"),
-            ("server_id", SERVER_IP),
-            ("lease_time", 3600),
-            "end",
-        ]
-    )
-    payload = raw(offer) + bytes.fromhex("63825363") + raw(options)
-    payload += bytes(max(0, 300 - len(payload)))
-    return raw(
-        Ether(src=SERVER_MAC, dst="ff:ff:ff:ff:ff:ff")
-        / IP(src=SERVER_IP, dst="255.255.255.255", id=0, ttl=64)
-        / UDP(sport=67, dport=68)
-        / Raw(load=payload)
-    )
+    offer_bootp = struct.pack("!BBBBIHH4s4s4s4s16s192s", 2, 1, 6, 0, xid, 0, 0, b"\x00" * 4, socket.inet_aton(OFFERED_IP), b"\x00" * 4, b"\x00" * 4, chaddr, bytes(192))
+    options = b"\x35\x01\x02\x36\x04" + socket.inet_aton(SERVER_IP) + b"\x33\x04" + struct.pack("!I", 3600) + b"\xff"
+    payload = offer_bootp + b"\x63\x82\x53\x63" + options
+    payload += bytes(300 - len(payload))
+    return ipv4_udp_frame(SERVER_MAC, "ff:ff:ff:ff:ff:ff", SERVER_IP, "255.255.255.255", 67, 68, payload)
 
 
 def exercise(net_fd, indices, command, parent_net):

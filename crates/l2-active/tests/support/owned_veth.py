@@ -2,6 +2,7 @@
 
 import importlib.util
 import os
+import socket
 import subprocess
 import sys
 import time
@@ -85,6 +86,109 @@ def child(raw_fds, parent_uid, command, exercise, success):
     if not cleanup:
         raise RuntimeError("owned interface cleanup was not confirmed")
     print(f"{success} cleanup_confirmed=true")
+
+
+def run_exchange(
+    net_fd,
+    indices,
+    command,
+    parent_net,
+    interface_env,
+    admit,
+    respond,
+    expected_frames,
+    *,
+    timeout=8,
+    drain_after_exit=0.05,
+    verify_frames=None,
+    label="fixture",
+):
+    if not command:
+        raise RuntimeError(f"{label} requires the CLI test command")
+    require_owned_scope(net_fd, indices)
+    with (
+        socket.socket(socket.AF_PACKET, socket.SOCK_RAW, socket.htons(3)) as peer,
+        socket.socket(socket.AF_PACKET, socket.SOCK_RAW, socket.htons(3)) as client,
+    ):
+        peer.bind((ns.PEER, 0))
+        client.bind((ns.SOURCE, 0))
+        peer.settimeout(0.02)
+        client.settimeout(0.02)
+        env = os.environ.copy()
+        env.update(
+            {
+                "L2_TEST_PARENT_NET_DEVICE": str(parent_net[0]),
+                "L2_TEST_PARENT_NET_INODE": str(parent_net[1]),
+                interface_env: ns.SOURCE,
+            }
+        )
+        process = subprocess.Popen(command, stdout=subprocess.PIPE, stderr=subprocess.PIPE, env=env)
+        frames = []
+        response_sent = False
+        finished_at = None
+        try:
+            deadline = time.monotonic() + timeout
+            while time.monotonic() < deadline:
+                try:
+                    frame, address = peer.recvfrom(65_535)
+                except TimeoutError:
+                    if process.poll() is not None:
+                        if drain_after_exit <= 0:
+                            break
+                        if finished_at is None:
+                            finished_at = time.monotonic() + drain_after_exit
+                        elif time.monotonic() >= finished_at:
+                            break
+                    continue
+                if address[2] == socket.PACKET_OUTGOING or not admit(frame):
+                    continue
+                frames.append(frame)
+                if len(frames) > expected_frames:
+                    raise RuntimeError(f"{label} exceeded its send budget")
+                if not response_sent:
+                    reply = respond(frame)
+                    if reply is None:
+                        frames.pop()
+                        continue
+                    require_owned_scope(net_fd, indices)
+                    if peer.send(reply) != len(reply):
+                        raise RuntimeError(f"partial owned-veth {label} send")
+                    next_packet(client, reply, deadline)
+                    response_sent = True
+            stdout, stderr = process.communicate(timeout=2)
+            if process.returncode != 0 or len(frames) != expected_frames or not response_sent:
+                raise RuntimeError(
+                    f"{label} failed: frames={len(frames)}, exit={process.returncode}, "
+                    f"stdout={stdout.decode(errors='replace')}, "
+                    f"stderr={stderr.decode(errors='replace')}"
+                )
+            if verify_frames is not None:
+                verify_frames(frames)
+            require_selected_test(command, stdout)
+        finally:
+            if process.poll() is None:
+                process.kill()
+                process.communicate(timeout=2)
+
+
+def run_cli(entry, exercise, success):
+    try:
+        if len(sys.argv) >= 6 and sys.argv[1] == "--child":
+            label = success() if callable(success) else success
+            child(
+                [int(value) for value in sys.argv[2:5]],
+                int(sys.argv[5]),
+                sys.argv[6:],
+                exercise,
+                label,
+            )
+        elif len(sys.argv) > 2 and sys.argv[1] == "--":
+            parent(entry, sys.argv[2:])
+        else:
+            raise RuntimeError(f"usage: {Path(entry).name} -- COMMAND ARG ...")
+    except (OSError, RuntimeError, subprocess.SubprocessError, ValueError) as error:
+        print(f"isolated fixture error: {error}", file=sys.stderr)
+        sys.exit(1)
 
 
 def parent(entry, command):

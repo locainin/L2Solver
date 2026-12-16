@@ -3,9 +3,8 @@
 use std::num::NonZeroU8;
 
 use l2_codecs::checksum::{VrrpChecksumScope, verify_vrrp_v3_checksum};
-use l2_codecs::{FirstHopError, IpFamily, VRRP_HEADER_LEN, decode_vrrp_frame};
+use l2_codecs::{FirstHopError, IpFamily, VRRP_HEADER_LEN, decode_vrrp};
 use l2_core::{EthernetFrame, FrameField};
-use l2_discovery::{FingerprintStatus, Protocol};
 use l2_onpath::MacAddress;
 use smoltcp::wire::Ipv4Packet;
 
@@ -62,7 +61,7 @@ fn candidate(frame: &EthernetFrame<'_>, selected: Option<NonZeroU8>) -> bool {
 fn decode(frame: &EthernetFrame<'_>) -> Result<VrrpEvidence, VrrpMalformed> {
     let source_mac = MacAddress::new(frame.source).map_err(|_| VrrpMalformed::SourceMac)?;
     let (ip, header_len) = ipv4(frame)?;
-    advertisement(frame, &ip, header_len, source_mac)
+    advertisement(&ip, header_len, source_mac)
 }
 
 fn ipv4<'a>(frame: &EthernetFrame<'a>) -> Result<(Ipv4Packet<&'a [u8]>, usize), VrrpMalformed> {
@@ -87,7 +86,6 @@ fn ipv4<'a>(frame: &EthernetFrame<'a>) -> Result<(Ipv4Packet<&'a [u8]>, usize), 
 }
 
 fn advertisement(
-    frame: &EthernetFrame<'_>,
     ip: &Ipv4Packet<&[u8]>,
     header_len: usize,
     source_mac: MacAddress,
@@ -98,13 +96,16 @@ fn advertisement(
     if version != 3 {
         return Ok(VrrpEvidence::UnsupportedVersion(version));
     }
-    validate_fingerprint(frame)?;
-    let decoded = decode_vrrp_frame(body, IpFamily::V4).map_err(|err| match err {
+    let decoded = decode_vrrp(body, IpFamily::V4).map_err(|err| match err {
         FirstHopError::Truncated => VrrpMalformed::Truncated,
         FirstHopError::Malformed | FirstHopError::Unsupported => VrrpMalformed::Header,
     })?;
     let vrid = NonZeroU8::new(decoded.virtual_router_id).ok_or(VrrpMalformed::Header)?;
-    let count = decoded.addresses.len();
+    let &[_, _, _, _, byte4, byte5, _, _] = body
+        .first_chunk::<VRRP_HEADER_LEN>()
+        .ok_or(VrrpMalformed::Truncated)?;
+    let max_adver_int = u16::from_be_bytes([byte4, byte5]) & 0x0fff;
+    let count = usize::from(decoded.address_count);
     let message_len = VRRP_HEADER_LEN + count * 4;
     let message = body.get(..message_len).ok_or(VrrpMalformed::Truncated)?;
     // RFC 9568 checks the VRRP message alone, without an IPv4 pseudo-header
@@ -119,21 +120,8 @@ fn advertisement(
         source_mac,
         vrid,
         priority: decoded.priority,
-        interval_centiseconds: decoded.max_adver_int,
+        interval_centiseconds: max_adver_int,
         addresses: addresses_start..addresses_end,
         trailing_ip_bytes: body.len() - message_len,
     }))
-}
-
-fn validate_fingerprint(frame: &EthernetFrame<'_>) -> Result<(), VrrpMalformed> {
-    match l2_discovery::fingerprint(frame) {
-        Some(fingerprint) if fingerprint.protocol == Protocol::Vrrp => match fingerprint.status {
-            FingerprintStatus::Observed => Ok(()),
-            FingerprintStatus::Truncated => Err(VrrpMalformed::Truncated),
-            FingerprintStatus::Malformed | FingerprintStatus::Unsupported => {
-                Err(VrrpMalformed::Header)
-            }
-        },
-        _ => Err(VrrpMalformed::Header),
-    }
 }
