@@ -5,9 +5,10 @@ use std::{
     sync::atomic::AtomicBool,
 };
 
+#[cfg(target_os = "linux")]
+use crate::preflight::require_acknowledgements;
 use crate::{
     ActiveOutcome, Error, HsrpClaimActiveArgs, OutputFormat,
-    preflight::require_acknowledgements,
     runner::{InterfaceProbe, run_interface_probe},
 };
 
@@ -57,7 +58,7 @@ impl InterfaceProbe for HsrpRunner<'_> {
             source_ip,
             self.0.virtual_ip,
             self.0.group,
-            authentication(self.0)?,
+            authentication_file(self.0.authentication_file.as_deref())?,
             limits,
         )
         .map_err(|error| Error::Encoding(io::Error::other(error)))
@@ -110,8 +111,8 @@ impl InterfaceProbe for HsrpRunner<'_> {
     }
 }
 
-fn authentication(options: &HsrpClaimActiveArgs) -> Result<[u8; 8], Error> {
-    let Some(path) = &options.authentication_file else {
+pub fn authentication_file(path: Option<&std::path::Path>) -> Result<[u8; 8], Error> {
+    let Some(path) = path else {
         // Public HSRPv1 protocol default, not an operator-supplied secret
         return Ok(*b"cisco\0\0\0");
     };
@@ -180,7 +181,7 @@ mod tests {
             return Err("expected HSRP claim-active args".into());
         };
         assert!(matches!(
-            authentication(&args),
+            authentication_file(args.authentication_file.as_deref()),
             Err(Error::Scope(ref err)) if err.kind() == io::ErrorKind::InvalidInput
         ));
         Ok(())

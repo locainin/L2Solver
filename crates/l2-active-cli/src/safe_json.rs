@@ -14,6 +14,15 @@ pub fn write_json<T: Serialize, F: Formatter>(
     value.serialize(&mut serializer)
 }
 
+pub fn write_compact_line<T: Serialize>(
+    output: &mut impl Write,
+    value: &T,
+) -> Result<(), crate::Error> {
+    write_json(&mut *output, value, serde_json::ser::CompactFormatter)
+        .map_err(crate::Error::Json)?;
+    writeln!(output).map_err(crate::Error::Output)
+}
+
 // JSON escapes preserve the original value when a consumer decodes it
 struct SafeFormatter<F>(F);
 
@@ -22,6 +31,14 @@ impl<F: Formatter> Formatter for SafeFormatter<F> {
     where
         W: ?Sized + Write,
     {
+        // Fast path for printable ASCII (serde_json already splits out quotes, backslashes, and 0x00..=0x1f)
+        if fragment
+            .as_bytes()
+            .iter()
+            .all(|&byte| (0x20..0x7f).contains(&byte))
+        {
+            return writer.write_all(fragment.as_bytes());
+        }
         for chunk in fragment.split_inclusive(needs_escape) {
             let mut chars = chunk.chars();
             if let Some(character) = chars.next_back()
