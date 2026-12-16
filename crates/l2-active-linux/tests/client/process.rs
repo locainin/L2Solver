@@ -105,7 +105,7 @@ fn link_for_deadline(
             intent: crate::intent::Intent::arp(&probe)?,
             identity: LinuxInterfaceIdentity::new(1, 2, 3, 4, 5)?,
             deadline,
-            send_confirmed: false,
+            send_confirmations: 0,
             poisoned: false,
             signalled: false,
         },
@@ -360,7 +360,7 @@ fn confirmed_send_is_rejected_before_the_expired_deadline_check()
 -> Result<(), Box<dyn std::error::Error>> {
     let now = Instant::now();
     let (mut link, _peer) = link_for_deadline(earlier(now, 1)?)?;
-    link.send_confirmed = true;
+    link.send_confirmations = link.intent.max_sends();
     let frame = link.intent.frame().to_vec();
     assert_eq!(
         err_kind(link.send(

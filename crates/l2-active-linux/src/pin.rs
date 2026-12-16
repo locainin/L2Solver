@@ -40,6 +40,17 @@ impl PinnedInterface {
         Ok(read_flags(&self.interface)? & 1 != 0)
     }
 
+    pub fn is_running(&self) -> io::Result<bool> {
+        with_property(&self.interface, "carrier", |value| match value {
+            "0" => Ok(false),
+            "1" => Ok(true),
+            _ => Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "interface carrier has an unexpected value",
+            )),
+        })
+    }
+
     pub fn open(selector: &InterfaceSelector) -> io::Result<Self> {
         let namespace = fs::openat(
             CWD,
@@ -58,9 +69,9 @@ impl PinnedInterface {
         )?;
         require_filesystem(&interface, SYSFS_MAGIC)?;
         let interface_metadata = fs::fstat(&interface)?;
-        let reported_ifindex = read_property(&interface, "ifindex")?
-            .parse::<u32>()
-            .map_err(invalid_data)?;
+        let reported_ifindex = with_property(&interface, "ifindex", |text| {
+            text.parse::<u32>().map_err(invalid_data)
+        })?;
         if ifindex != reported_ifindex || ifindex != interface_index(selector)? {
             return Err(io::Error::other("selected interface changed while pinning"));
         }
@@ -120,13 +131,13 @@ pub fn snapshot_with_pin(
     deadline: Instant,
     cancelled: &AtomicBool,
 ) -> io::Result<InterfaceInfo> {
-    let mac = parse_mac(&read_property(&pinned.interface, "address")?)?;
-    let mtu = read_property(&pinned.interface, "mtu")?
-        .parse()
-        .map_err(invalid_data)?;
-    let hardware_type = read_property(&pinned.interface, "type")?
-        .parse()
-        .map_err(invalid_data)?;
+    let mac = with_property(&pinned.interface, "address", parse_mac)?;
+    let mtu = with_property(&pinned.interface, "mtu", |text| {
+        text.parse().map_err(invalid_data)
+    })?;
+    let hardware_type = with_property(&pinned.interface, "type", |text| {
+        text.parse().map_err(invalid_data)
+    })?;
     let flags = read_flags(&pinned.interface)?;
     let mut assignments = ipv4_assignments(selector)?;
     assignments.sort_by_key(|assignment| (assignment.address, assignment.netmask));
@@ -159,8 +170,9 @@ pub fn revalidate_scope(
 }
 
 fn read_flags(interface: &OwnedFd) -> io::Result<u32> {
-    let text = read_property(interface, "flags")?;
-    u32::from_str_radix(text.trim_start_matches("0x"), 16).map_err(invalid_data)
+    with_property(interface, "flags", |text| {
+        u32::from_str_radix(text.trim_start_matches("0x"), 16).map_err(invalid_data)
+    })
 }
 
 fn interface_index(selector: &InterfaceSelector) -> io::Result<u32> {
@@ -179,35 +191,58 @@ fn require_filesystem(fd: &OwnedFd, expected: u64) -> io::Result<()> {
     Ok(())
 }
 
-fn read_property(directory: &OwnedFd, name: &str) -> io::Result<String> {
+fn with_property<T>(
+    directory: &OwnedFd,
+    name: &str,
+    parse: impl FnOnce(&str) -> io::Result<T>,
+) -> io::Result<T> {
     let fd = fs::openat(
         directory,
         name,
         OFlags::RDONLY | OFlags::CLOEXEC | OFlags::NOFOLLOW,
         Mode::empty(),
     )?;
-    let mut contents = String::new();
-    File::from(fd).take(128).read_to_string(&mut contents)?;
-    if contents.len() == 128 {
+    // Read bounded sysfs properties onto the stack to avoid heap allocations on poll ticks
+    let mut file = File::from(fd);
+    let mut buffer = [0_u8; 128];
+    let mut length = 0_usize;
+    while length < buffer.len() {
+        let Some(slot) = buffer.get_mut(length..) else {
+            break;
+        };
+        match file.read(slot)? {
+            0 => break,
+            read => length += read,
+        }
+    }
+    if length == buffer.len() {
         return Err(io::Error::new(
             io::ErrorKind::InvalidData,
             "oversized interface property",
         ));
     }
-    Ok(contents.trim().to_owned())
+    let slice = buffer.get(..length).unwrap_or(&[]);
+    let text = std::str::from_utf8(slice).map_err(invalid_data)?;
+    parse(text.trim())
 }
 
 fn parse_mac(value: &str) -> io::Result<[u8; 6]> {
-    let parsed: Result<Vec<_>, _> = value
-        .split(':')
-        .map(|part| u8::from_str_radix(part, 16))
-        .collect();
-    parsed.map_err(invalid_data)?.try_into().map_err(|_| {
-        io::Error::new(
+    let mut mac = [0_u8; 6];
+    let mut count = 0_usize;
+    for part in value.split(':') {
+        let byte = u8::from_str_radix(part, 16).map_err(invalid_data)?;
+        if let Some(slot) = mac.get_mut(count) {
+            *slot = byte;
+        }
+        count += 1;
+    }
+    if count != 6 {
+        return Err(io::Error::new(
             io::ErrorKind::Unsupported,
             "interface does not have a six-byte hardware address",
-        )
-    })
+        ));
+    }
+    Ok(mac)
 }
 
 fn ipv4_assignments(selector: &InterfaceSelector) -> io::Result<Vec<Ipv4Assignment>> {

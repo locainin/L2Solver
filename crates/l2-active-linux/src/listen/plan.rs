@@ -13,8 +13,12 @@ pub fn join(socket: L2Socket, ifindex: u32, kind: ListenKind) -> io::Result<L2So
         ListenKind::Vrrp { .. } => membership::join_vrrp(socket, ifindex),
         ListenKind::Hsrp { .. } => membership::join_hsrp(socket, ifindex),
         ListenKind::Dtp | ListenKind::Vtp => membership::join_cisco(socket, ifindex),
+        ListenKind::Dot1xRelay => membership::join_pae(socket, ifindex),
         ListenKind::Isl => membership::join_isl(socket, ifindex),
-        ListenKind::Mpls | ListenKind::Canary => Ok(socket),
+        ListenKind::Mpls
+        | ListenKind::Canary
+        | ListenKind::CanarySingleTagged { .. }
+        | ListenKind::CanaryDoubleTagged { .. } => Ok(socket),
     };
     joined.map_err(membership_error)
 }
@@ -23,8 +27,16 @@ pub fn join_pae(socket: L2Socket, ifindex: u32) -> io::Result<L2Socket> {
     membership::join_pae(socket, ifindex).map_err(membership_error)
 }
 
+pub fn join_pae_and_unicast(socket: L2Socket, ifindex: u32, peer: [u8; 6]) -> io::Result<L2Socket> {
+    membership::join_pae_and_unicast(socket, ifindex, peer).map_err(membership_error)
+}
+
 pub fn join_ipv6_all_nodes(socket: L2Socket, ifindex: u32) -> io::Result<L2Socket> {
     membership::join_ipv6_all_nodes(socket, ifindex).map_err(membership_error)
+}
+
+pub fn join_unicast(socket: L2Socket, ifindex: u32, addresses: &[[u8; 6]]) -> io::Result<L2Socket> {
+    membership::join_unicast(socket, ifindex, addresses).map_err(membership_error)
 }
 
 fn membership_error(error: membership::MembershipError) -> io::Error {
