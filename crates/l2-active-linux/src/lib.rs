@@ -75,6 +75,9 @@ mod client;
 pub use client::HelperLink;
 
 #[cfg(target_os = "linux")]
+pub use intent::ActiveAssessmentAcknowledgement;
+
+#[cfg(target_os = "linux")]
 #[doc(hidden)]
 pub use worker::run_helper;
 
@@ -85,7 +88,7 @@ pub use arp_lab::run_supervisor as run_arp_lab_supervisor;
 #[cfg(target_os = "linux")]
 pub use arp_lab::{ArpLabCompletion, ArpLabEvidence, ArpLabReport, ArpLabRun, run_arp_lab};
 
-pub use admission::select_arp_source;
+pub use admission::{select_arp_source, select_ipv4_source};
 pub use discovery::{InterfaceInfo, Ipv4Assignment, discover, discover_until};
 pub use selector::InterfaceSelector;
 pub use vlan::{VlanInfo, VlanProtocol, VlanScopeChanged};

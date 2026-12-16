@@ -82,6 +82,28 @@ def mpls_frames():
     return accepted, rejected, valid
 
 
+def dhcp_load_frames():
+    directory = CRATES / "l2-active/tests/dhcp/fixtures"
+    offer = (directory / "offer.bin").read_bytes()
+    accepted = [offer]
+    rejected = [
+        (directory / "discover.bin").read_bytes(),
+        (directory / "wrong-destination-mac.bin").read_bytes(),
+        (directory / "wrong-port.bin").read_bytes(),
+        (directory / "wrong-destination-port.bin").read_bytes(),
+    ]
+    return accepted, rejected, offer
+
+
+def dhcp_server_frames():
+    directory = CRATES / "l2-active/tests/dhcp/fixtures"
+    discover = (directory / "discover.bin").read_bytes()
+    wrong_transaction = replace(discover, 46, bytes.fromhex("12345679"))
+    wrong_client = replace(discover, 70, bytes.fromhex("020000000009"))
+    wrong_direction = (directory / "offer.bin").read_bytes()
+    return [discover], [wrong_transaction, wrong_client, wrong_direction], discover
+
+
 def frames(profile):
     if profile == "vrrp-any":
         accepted, rejected, outgoing = vrrp_frames(False)
@@ -89,6 +111,10 @@ def frames(profile):
         accepted, rejected, outgoing = vrrp_frames(True)
     elif profile == "mpls":
         accepted, rejected, outgoing = mpls_frames()
+    elif profile == "dhcp-load":
+        accepted, rejected, outgoing = dhcp_load_frames()
+    elif profile == "dhcp-server":
+        accepted, rejected, outgoing = dhcp_server_frames()
     else:
         raise RuntimeError("unsupported fixed filter test profile")
     # The witness checks the stripped tag and kernel VLAN metadata separately

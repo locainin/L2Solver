@@ -24,6 +24,52 @@ pub fn select_arp_source(
             "ARP probe requires an Ethernet interface",
         ));
     }
+    let source = assigned_ipv4_source(info, requested, target)?;
+    if source == target
+        || !info
+            .ipv4_assignments()
+            .iter()
+            .any(|assignment| assignment.address == source && is_on_link(*assignment, target))
+    {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "target is not a distinct on-link unicast host",
+        ));
+    }
+    Ok(source)
+}
+
+/// Select an assigned unicast IPv4 source for an encapsulated destination that may be off-link
+///
+/// # Errors
+/// Returns `Unsupported` for a non-Ethernet link, or `InvalidInput` for an
+/// absent, ambiguous, non-unicast, or self-targeted address
+pub fn select_ipv4_source(
+    info: &InterfaceInfo,
+    requested: Option<Ipv4Addr>,
+    target: Ipv4Addr,
+) -> io::Result<Ipv4Addr> {
+    if info.hardware_type() != 1 {
+        return Err(io::Error::new(
+            io::ErrorKind::Unsupported,
+            "IPv4 probe requires an Ethernet interface",
+        ));
+    }
+    let source = assigned_ipv4_source(info, requested, target)?;
+    if source == target {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "target IPv4 address must differ from the selected source",
+        ));
+    }
+    Ok(source)
+}
+
+fn assigned_ipv4_source(
+    info: &InterfaceInfo,
+    requested: Option<Ipv4Addr>,
+    target: Ipv4Addr,
+) -> io::Result<Ipv4Addr> {
     l2_active::validate_ipv4_target(target).map_err(invalid_input)?;
     let assignments = info.ipv4_assignments();
     let source = match requested {
@@ -37,17 +83,6 @@ pub fn select_arp_source(
         None => unique_source(assignments)?,
     };
     l2_active::validate_ipv4_target(source).map_err(invalid_input)?;
-    if source == target
-        || !info
-            .ipv4_assignments()
-            .iter()
-            .any(|assignment| assignment.address == source && is_on_link(*assignment, target))
-    {
-        return Err(io::Error::new(
-            io::ErrorKind::InvalidInput,
-            "target is not a distinct on-link unicast host",
-        ));
-    }
     Ok(source)
 }
 

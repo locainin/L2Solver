@@ -1,20 +1,10 @@
-use super::Intent;
-use crate::InterfaceInfo;
+use super::{Intent, test_fixture};
 use l2_active::{Limits, dhcp::DhcpProbe};
 use l2_onpath::MacAddress;
 use std::{io, num::NonZeroU32, time::Duration};
 
-fn fixture() -> Result<InterfaceInfo, Box<dyn std::error::Error>> {
-    Ok(InterfaceInfo {
-        name: "veth0".into(),
-        identity: l2_capture::LinuxInterfaceIdentity::new(1, 2, 3, 4, 5)?,
-        mac: [2, 0, 0, 0, 0, 1],
-        mtu: 1500,
-        flags: 1,
-        hardware_type: 1,
-        assignments: Vec::new(),
-        vlan: None,
-    })
+fn fixture() -> Result<crate::InterfaceInfo, Box<dyn std::error::Error>> {
+    test_fixture::ethernet(1)
 }
 
 fn probe() -> Result<DhcpProbe, Box<dyn std::error::Error>> {

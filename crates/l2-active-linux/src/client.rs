@@ -1,21 +1,32 @@
 use crate::{
     InterfaceInfo, InterfaceSelector,
     channel::{Channel, Peer},
-    intent::{Intent, IntentKind, ListenKind},
+    intent::{ActiveAssessmentAcknowledgement, Intent, IntentKind, ListenKind, MplsScope},
     packet::errno,
     wire::{self, Reader, Writer},
 };
 use l2_active::{
     ActiveLink, ArpProbe, Limits, NdpProbe, PreSendUsage, ReceiveEvent,
-    canary::{CanaryMonitor, CanaryTx},
-    dhcp::DhcpProbe,
+    canary::{CanaryEncapsulation, CanaryMonitor, CanaryTx},
+    dhcp::{DhcpDiscoverLoadProbe, DhcpProbe, DhcpReleaseProbe, DhcpRogueServerProbe},
     dhcpv6::Dhcpv6Probe,
-    dot1x::Dot1xProbe,
-    first_hop::{hsrp::HsrpMonitor, vrrp::VrrpMonitor},
+    discovery::{CdpAdvertiseProbe, CdpLoadProbe},
+    dot1x::{Dot1xProbe, Dot1xRelayProbe, RelayDestination},
+    first_hop::{
+        hsrp::{HsrpActiveProbe, HsrpMonitor},
+        vrrp::VrrpMonitor,
+    },
     isl::IslMonitor,
-    mpls::MplsMonitor,
+    mpls::{MplsIcmpEchoProbe, MplsMonitor, MplsProbeLabels, MplsTcpSynProbe, MplsUdpProbe},
     router::RouterProbe,
-    switching::{dtp::DtpMonitor, vtp::VtpMonitor},
+    stp::{StpGuardProbe, StpTcnProbe},
+    switching::{
+        dtp::{DtpMonitor, DtpProbe},
+        vtp::{
+            VtpAddVlanProbe, VtpAddVlanTransactionProbe, VtpDatabaseSnapshot, VtpDeleteVlanProbe,
+            VtpEthernetVlan, VtpMonitor, VtpVersion,
+        },
+    },
 };
 use l2_capture::{
     CaptureMetadata, CapturedFrame, Direction, FcsStatus, InterfaceId, LinuxInterfaceIdentity,
@@ -25,6 +36,7 @@ use l2_onpath::MacAddress;
 use nix::{fcntl::OFlag, poll::PollFlags, unistd::pipe2};
 use std::{
     io,
+    net::Ipv4Addr,
     os::fd::OwnedFd,
     os::unix::process::CommandExt,
     path::Path,
@@ -56,7 +68,7 @@ pub struct HelperLink {
     intent: Intent,
     identity: LinuxInterfaceIdentity,
     deadline: Instant,
-    send_confirmed: bool,
+    send_confirmations: u8,
     poisoned: bool,
     signalled: bool,
 }
@@ -71,433 +83,462 @@ impl std::fmt::Debug for HelperLink {
     }
 }
 
+macro_rules! define_open {
+    (
+        $(#[$meta:meta])*
+        pub fn $name:ident(expected: &InterfaceInfo, $($arg:ident: $arg_ty:ty),+) => |$exp:ident| $intent:expr
+    ) => {
+        $(#[$meta])*
+        pub fn $name(
+            executable: &Path,
+            selector: &InterfaceSelector,
+            $exp: &InterfaceInfo,
+            $($arg: $arg_ty),+,
+            requested_deadline: Instant,
+            cancelled: &AtomicBool,
+        ) -> io::Result<Self> {
+            Self::open_operation(
+                executable,
+                selector,
+                $exp,
+                $intent,
+                requested_deadline,
+                cancelled,
+            )
+        }
+    };
+    (
+        $(#[$meta:meta])*
+        pub fn $name:ident(expected: &crate::ndp::NdpInterfaceInfo, $($arg:ident: $arg_ty:ty),+) => $intent:expr
+    ) => {
+        $(#[$meta])*
+        pub fn $name(
+            executable: &Path,
+            selector: &InterfaceSelector,
+            expected: &crate::ndp::NdpInterfaceInfo,
+            $($arg: $arg_ty),+,
+            requested_deadline: Instant,
+            cancelled: &AtomicBool,
+        ) -> io::Result<Self> {
+            Self::open_operation(
+                executable,
+                selector,
+                expected.interface(),
+                $intent,
+                requested_deadline,
+                cancelled,
+            )
+        }
+    };
+}
+
 impl HelperLink {
-    /// Launch a helper for a fixed probe and the previously discovered interface
-    ///
-    /// The helper executable must be a trusted installation of the matching
-    /// version; it needs Linux `CAP_NET_RAW` to open its own packet socket
-    ///
-    /// # Errors
-    /// Returns launch, credential, admission, or capability errors
-    pub fn open(
-        executable: &Path,
-        selector: &InterfaceSelector,
-        expected: &InterfaceInfo,
-        probe: &ArpProbe,
-        requested_deadline: Instant,
-        cancelled: &AtomicBool,
-    ) -> io::Result<Self> {
-        Self::open_operation(
-            executable,
-            selector,
-            expected,
-            Intent::arp(probe),
-            requested_deadline,
-            cancelled,
-        )
-    }
+    define_open!(
+        /// Launch a helper for a fixed probe and the previously discovered interface
+        ///
+        /// The helper executable must be a trusted installation of the matching
+        /// version; it needs Linux `CAP_NET_RAW` to open its own packet socket
+        ///
+        /// # Errors
+        /// Returns launch, credential, admission, or capability errors
+        pub fn open(expected: &InterfaceInfo, probe: &ArpProbe) => |expected| Intent::arp(probe)
+    );
 
-    /// Launch one helper for a fixed DHCP Discover on the selected interface
-    ///
-    /// The worker reconstructs the request from its own checked MAC and XID
-    ///
-    /// # Errors
-    /// Returns launch, credential, admission, encoding, or capability errors
-    pub fn open_dhcp(
-        executable: &Path,
-        selector: &InterfaceSelector,
-        expected: &InterfaceInfo,
-        probe: &DhcpProbe,
-        requested_deadline: Instant,
-        cancelled: &AtomicBool,
-    ) -> io::Result<Self> {
-        Self::open_operation(
-            executable,
-            selector,
-            expected,
-            Intent::dhcp(probe),
-            requested_deadline,
-            cancelled,
-        )
-    }
+    define_open!(
+        /// Launch one helper for a fixed DHCP Discover on the selected interface
+        ///
+        /// The worker reconstructs the request from its own checked MAC and XID
+        ///
+        /// # Errors
+        /// Returns launch, credential, admission, encoding, or capability errors
+        pub fn open_dhcp(expected: &InterfaceInfo, probe: &DhcpProbe) => |expected| Intent::dhcp(probe)
+    );
 
-    /// Launch one helper for a fixed NDP solicitation on the selected interface
-    ///
-    /// The worker rechecks the assigned IPv6 source and target scope before send
-    ///
-    /// # Errors
-    /// Returns launch, credential, admission, or capability errors
-    pub fn open_ndp(
-        executable: &Path,
-        selector: &InterfaceSelector,
-        expected: &crate::ndp::NdpInterfaceInfo,
-        probe: &NdpProbe,
-        requested_deadline: Instant,
-        cancelled: &AtomicBool,
-    ) -> io::Result<Self> {
-        Self::open_operation(
-            executable,
-            selector,
-            expected.interface(),
-            Intent::ndp(probe),
-            requested_deadline,
-            cancelled,
-        )
-    }
+    define_open!(
+        /// Launch one typed unicast `DHCPRELEASE` lease-control request
+        ///
+        /// # Errors
+        /// Returns launch, credential, admission, or capability errors
+        pub fn open_dhcp_release(expected: &InterfaceInfo, probe: &DhcpReleaseProbe) => |expected| Intent::dhcp_release(probe)
+    );
 
-    /// Launch one fixed 802.1X Start on an explicitly dedicated interface
-    ///
-    /// The operator must acknowledge that the selected interface is dedicated;
-    /// a Start can affect another supplicant using the same interface
-    ///
-    /// # Errors
-    /// Returns `PermissionDenied` without acknowledgement, or launch,
-    /// credential, admission, multicast membership, or capability errors
-    pub fn open_dot1x(
-        executable: &Path,
-        selector: &InterfaceSelector,
-        expected: &InterfaceInfo,
-        probe: &Dot1xProbe,
-        dedicated_interface_ack: bool,
-        requested_deadline: Instant,
-        cancelled: &AtomicBool,
-    ) -> io::Result<Self> {
-        let intent = if dedicated_interface_ack {
-            Intent::dot1x(probe)
-        } else {
-            Err(io::Error::new(
-                io::ErrorKind::PermissionDenied,
-                "802.1X requires explicit dedicated-interface acknowledgement",
-            ))
-        };
-        Self::open_operation(
-            executable,
-            selector,
-            expected,
-            intent,
-            requested_deadline,
-            cancelled,
-        )
-    }
+    define_open!(
+        /// Launch one finite multi-identity DHCP Discover assessment
+        ///
+        /// # Errors
+        /// Returns launch, credential, admission, or capability errors
+        pub fn open_dhcp_discover_load(
+            expected: &InterfaceInfo,
+            probe: &DhcpDiscoverLoadProbe,
+            acknowledgement: ActiveAssessmentAcknowledgement
+        ) => |expected| Intent::dhcp_discover_load(probe, acknowledgement)
+    );
 
-    /// Launch a receive-only helper for fixed LLDP and CDP multicast scopes
-    ///
-    /// No promiscuous mode is requested, and no send is permitted
-    ///
-    /// # Errors
-    /// Returns launch, credential, multicast membership, or capability errors
-    pub fn open_discovery(
-        executable: &Path,
-        selector: &InterfaceSelector,
-        expected: &InterfaceInfo,
-        limits: Limits,
-        requested_deadline: Instant,
-        cancelled: &AtomicBool,
-    ) -> io::Result<Self> {
-        Self::open_operation(
-            executable,
-            selector,
-            expected,
-            listen_intent(expected, limits, ListenKind::Discovery),
-            requested_deadline,
-            cancelled,
-        )
-    }
+    define_open!(
+        /// Launch one bounded, exactly correlated DHCP server exchange
+        ///
+        /// # Errors
+        /// Returns launch, credential, admission, or capability errors
+        pub fn open_dhcp_rogue_server(
+            expected: &InterfaceInfo,
+            probe: &DhcpRogueServerProbe,
+            acknowledgement: ActiveAssessmentAcknowledgement
+        ) => |expected| Intent::dhcp_rogue_server(probe, acknowledgement)
+    );
 
-    /// Launch a receive-only helper for the fixed STP multicast destination
-    ///
-    /// No promiscuous mode is requested, and no send is permitted
-    ///
-    /// # Errors
-    /// Returns launch, credential, multicast membership, or capability errors
-    pub fn open_stp(
-        executable: &Path,
-        selector: &InterfaceSelector,
-        expected: &InterfaceInfo,
-        limits: Limits,
-        requested_deadline: Instant,
-        cancelled: &AtomicBool,
-    ) -> io::Result<Self> {
-        Self::open_operation(
-            executable,
-            selector,
-            expected,
-            listen_intent(expected, limits, ListenKind::Stp),
-            requested_deadline,
-            cancelled,
-        )
-    }
+    define_open!(
+        /// Launch one helper for a fixed NDP solicitation on the selected interface
+        ///
+        /// The worker rechecks the assigned IPv6 source and target scope before send
+        ///
+        /// # Errors
+        /// Returns launch, credential, admission, or capability errors
+        pub fn open_ndp(expected: &crate::ndp::NdpInterfaceInfo, probe: &NdpProbe) => Intent::ndp(probe)
+    );
 
-    /// Launch a receive-only helper for IPv4 `VRRPv3` advertisements
-    ///
-    /// Use the same monitor selection when collecting through this link
-    ///
-    /// # Errors
-    /// Returns launch, admission, multicast membership, or capability errors
-    pub fn open_vrrp(
-        executable: &Path,
-        selector: &InterfaceSelector,
-        expected: &InterfaceInfo,
-        monitor: &VrrpMonitor,
-        requested_deadline: Instant,
-        cancelled: &AtomicBool,
-    ) -> io::Result<Self> {
-        let intent = listen_intent(
-            expected,
-            monitor.limits(),
-            ListenKind::Vrrp {
-                vrid: monitor.vrid(),
-            },
-        );
-        Self::open_operation(
-            executable,
-            selector,
-            expected,
-            intent,
-            requested_deadline,
-            cancelled,
-        )
-    }
+    define_open!(
+        /// Launch one fixed 802.1X Start on an explicitly dedicated interface
+        ///
+        /// The operator must acknowledge that the selected interface is dedicated;
+        /// a Start can affect another supplicant using the same interface
+        ///
+        /// # Errors
+        /// Returns `PermissionDenied` without acknowledgement, or launch,
+        /// credential, admission, multicast membership, or capability errors
+        pub fn open_dot1x(
+            expected: &InterfaceInfo,
+            probe: &Dot1xProbe,
+            dedicated_interface_ack: bool
+        ) => |expected| {
+            if dedicated_interface_ack {
+                Intent::dot1x(probe)
+            } else {
+                Err(io::Error::new(
+                    io::ErrorKind::PermissionDenied,
+                    "802.1X requires explicit dedicated-interface acknowledgement",
+                ))
+            }
+        }
+    );
 
-    /// Launch a receive-only helper for IPv4 `HSRPv1` messages
-    ///
-    /// Use the same monitor selection when collecting through this link
-    ///
-    /// # Errors
-    /// Returns launch, admission, multicast membership, or capability errors
-    pub fn open_hsrp(
-        executable: &Path,
-        selector: &InterfaceSelector,
-        expected: &InterfaceInfo,
-        monitor: &HsrpMonitor,
-        requested_deadline: Instant,
-        cancelled: &AtomicBool,
-    ) -> io::Result<Self> {
-        let intent = listen_intent(
-            expected,
-            monitor.limits(),
-            ListenKind::Hsrp {
-                group: monitor.group(),
-            },
-        );
-        Self::open_operation(
-            executable,
-            selector,
-            expected,
-            intent,
-            requested_deadline,
-            cancelled,
-        )
-    }
+    define_open!(
+        /// Launch a receive-only helper for bounded EAP relay traffic
+        ///
+        /// # Errors
+        /// Returns launch, credential, admission, multicast membership, or capability errors
+        pub fn open_dot1x_relay_listener(expected: &InterfaceInfo, limits: Limits) => |expected| {
+            listen_intent(expected, limits, ListenKind::Dot1xRelay)
+        }
+    );
 
-    /// Launch a receive-only helper for the Cisco DTP multicast profile
-    ///
-    /// Use the same monitor for collection through this link
-    ///
-    /// # Errors
-    /// Returns launch, admission, multicast membership, or capability errors
-    pub fn open_dtp(
-        executable: &Path,
-        selector: &InterfaceSelector,
-        expected: &InterfaceInfo,
-        monitor: &DtpMonitor,
-        requested_deadline: Instant,
-        cancelled: &AtomicBool,
-    ) -> io::Result<Self> {
-        Self::open_operation(
-            executable,
-            selector,
-            expected,
-            listen_intent(expected, monitor.limits(), ListenKind::Dtp),
-            requested_deadline,
-            cancelled,
-        )
-    }
+    define_open!(
+        /// Launch one independently reconstructed, EAP-only relay transmission
+        ///
+        /// # Errors
+        /// Returns launch, credential, admission, encoding, or capability errors
+        pub fn open_dot1x_relay(
+            expected: &InterfaceInfo,
+            probe: &Dot1xRelayProbe,
+            dedicated_interface_ack: bool
+        ) => |expected| {
+            if dedicated_interface_ack {
+                Intent::dot1x_relay_on(
+                    probe,
+                    MacAddress::new(expected.mac()).map_err(io::Error::other)?,
+                )
+            } else {
+                Err(io::Error::new(
+                    io::ErrorKind::PermissionDenied,
+                    "802.1X relay requires dedicated-interface acknowledgement",
+                ))
+            }
+        }
+    );
 
-    /// Launch a receive-only helper for the Cisco VTP multicast profile
-    ///
-    /// Use the same monitor for collection through this link
-    ///
-    /// # Errors
-    /// Returns launch, admission, multicast membership, or capability errors
-    pub fn open_vtp(
-        executable: &Path,
-        selector: &InterfaceSelector,
-        expected: &InterfaceInfo,
-        monitor: &VtpMonitor,
-        requested_deadline: Instant,
-        cancelled: &AtomicBool,
-    ) -> io::Result<Self> {
-        Self::open_operation(
-            executable,
-            selector,
-            expected,
-            listen_intent(expected, monitor.limits(), ListenKind::Vtp),
-            requested_deadline,
-            cancelled,
-        )
-    }
+    define_open!(
+        /// Launch a receive-only helper for fixed LLDP and CDP multicast scopes
+        ///
+        /// No promiscuous mode is requested, and no send is permitted
+        ///
+        /// # Errors
+        /// Returns launch, credential, multicast membership, or capability errors
+        pub fn open_discovery(expected: &InterfaceInfo, limits: Limits) => |expected| {
+            listen_intent(expected, limits, ListenKind::Discovery)
+        }
+    );
 
-    /// Launch a receive-only helper for MPLS frames addressed to the local MAC
-    ///
-    /// Use the same monitor selection when collecting through this link
-    ///
-    /// # Errors
-    /// Returns an error for a nonlocal destination, or on launch or admission
-    pub fn open_mpls(
-        executable: &Path,
-        selector: &InterfaceSelector,
-        expected: &InterfaceInfo,
-        monitor: &MplsMonitor,
-        requested_deadline: Instant,
-        cancelled: &AtomicBool,
-    ) -> io::Result<Self> {
-        let intent = if monitor.destination().bytes() == expected.mac() {
-            Ok(Intent::listen(
-                monitor.destination(),
+    define_open!(
+        /// Launch a receive-only helper for the fixed STP multicast destination
+        ///
+        /// No promiscuous mode is requested, and no send is permitted
+        ///
+        /// # Errors
+        /// Returns launch, credential, multicast membership, or capability errors
+        pub fn open_stp(expected: &InterfaceInfo, limits: Limits) => |expected| {
+            listen_intent(expected, limits, ListenKind::Stp)
+        }
+    );
+
+    define_open!(
+        /// Launch a receive-only helper for IPv4 `VRRPv3` advertisements
+        ///
+        /// Use the same monitor selection when collecting through this link
+        ///
+        /// # Errors
+        /// Returns launch, admission, multicast membership, or capability errors
+        pub fn open_vrrp(expected: &InterfaceInfo, monitor: &VrrpMonitor) => |expected| {
+            listen_intent(
+                expected,
                 monitor.limits(),
-                ListenKind::Mpls,
-            ))
-        } else {
-            Err(io::Error::new(
-                io::ErrorKind::InvalidInput,
-                "MPLS destination does not match the selected interface",
-            ))
-        };
-        Self::open_operation(
-            executable,
-            selector,
-            expected,
-            intent,
-            requested_deadline,
-            cancelled,
-        )
-    }
+                ListenKind::Vrrp {
+                    vrid: monitor.vrid(),
+                },
+            )
+        }
+    );
 
-    /// Launch a receive-only helper for Ethernet-media Cisco ISL frames
-    ///
-    /// Only the fixed Ethernet media multicast addresses are joined
-    /// Use the same monitor for collection through this link
-    ///
-    /// # Errors
-    /// Returns launch, admission, multicast membership, or capability errors
-    pub fn open_isl(
-        executable: &Path,
-        selector: &InterfaceSelector,
-        expected: &InterfaceInfo,
-        monitor: &IslMonitor,
-        requested_deadline: Instant,
-        cancelled: &AtomicBool,
-    ) -> io::Result<Self> {
-        Self::open_operation(
-            executable,
-            selector,
-            expected,
-            listen_intent(expected, monitor.limits(), ListenKind::Isl),
-            requested_deadline,
-            cancelled,
-        )
-    }
-
-    /// Launch one helper for a fixed IPv6 Router Solicitation on the selected interface
-    ///
-    /// # Errors
-    /// Returns launch, credential, admission, multicast membership, or capability errors
-    pub fn open_router(
-        executable: &Path,
-        selector: &InterfaceSelector,
-        expected: &crate::ndp::NdpInterfaceInfo,
-        probe: &RouterProbe,
-        requested_deadline: Instant,
-        cancelled: &AtomicBool,
-    ) -> io::Result<Self> {
-        Self::open_operation(
-            executable,
-            selector,
-            expected.interface(),
-            Intent::router_solicit(probe),
-            requested_deadline,
-            cancelled,
-        )
-    }
-
-    /// Launch one helper for a fixed `DHCPv6` Solicit on the selected interface
-    ///
-    /// # Errors
-    /// Returns launch, credential, admission, or capability errors
-    pub fn open_dhcpv6(
-        executable: &Path,
-        selector: &InterfaceSelector,
-        expected: &crate::ndp::NdpInterfaceInfo,
-        probe: &Dhcpv6Probe,
-        requested_deadline: Instant,
-        cancelled: &AtomicBool,
-    ) -> io::Result<Self> {
-        Self::open_operation(
-            executable,
-            selector,
-            expected.interface(),
-            Intent::dhcpv6(probe),
-            requested_deadline,
-            cancelled,
-        )
-    }
-
-    /// Launch a receive-only helper for authenticated `l2-canary` frames (`EtherType 0x88b5`)
-    ///
-    /// # Errors
-    /// Returns launch, credential, admission, or capability errors
-    pub fn open_canary_listen(
-        executable: &Path,
-        selector: &InterfaceSelector,
-        expected: &InterfaceInfo,
-        monitor: &CanaryMonitor,
-        requested_deadline: Instant,
-        cancelled: &AtomicBool,
-    ) -> io::Result<Self> {
-        let intent = if monitor.receiver_mac().bytes() == expected.mac() {
-            Ok(Intent::listen(
-                monitor.receiver_mac(),
+    define_open!(
+        /// Launch a receive-only helper for IPv4 `HSRPv1` messages
+        ///
+        /// Use the same monitor selection when collecting through this link
+        ///
+        /// # Errors
+        /// Returns launch, admission, multicast membership, or capability errors
+        pub fn open_hsrp(expected: &InterfaceInfo, monitor: &HsrpMonitor) => |expected| {
+            listen_intent(
+                expected,
                 monitor.limits(),
-                ListenKind::Canary,
-            ))
-        } else {
-            Err(io::Error::new(
-                io::ErrorKind::InvalidInput,
-                "canary receiver MAC does not match the selected interface",
-            ))
-        };
-        Self::open_operation(
-            executable,
-            selector,
-            expected,
-            intent,
-            requested_deadline,
-            cancelled,
-        )
-    }
+                ListenKind::Hsrp {
+                    group: monitor.group(),
+                },
+            )
+        }
+    );
 
-    /// Launch one transmit helper for an authenticated `l2-canary` frame
-    ///
-    /// # Errors
-    /// Returns launch, credential, admission, or capability errors
-    pub fn open_canary_tx(
-        executable: &Path,
-        selector: &InterfaceSelector,
-        expected: &InterfaceInfo,
-        tx: &CanaryTx,
-        requested_deadline: Instant,
-        cancelled: &AtomicBool,
-    ) -> io::Result<Self> {
-        Self::open_operation(
-            executable,
-            selector,
-            expected,
-            Intent::canary_tx(tx),
-            requested_deadline,
-            cancelled,
-        )
-    }
+    define_open!(
+        /// Launch the bounded `HSRPv1` maximum-priority Active-role assessment
+        ///
+        /// # Errors
+        /// Returns launch, admission, multicast membership, or capability errors
+        pub fn open_hsrp_active_probe(expected: &InterfaceInfo, probe: &HsrpActiveProbe) => |expected| {
+            Intent::hsrp_active_probe(probe)
+        }
+    );
+
+    define_open!(
+        /// Launch a receive-only helper for the Cisco DTP multicast profile
+        ///
+        /// Use the same monitor for collection through this link
+        ///
+        /// # Errors
+        /// Returns launch, admission, multicast membership, or capability errors
+        pub fn open_dtp(expected: &InterfaceInfo, monitor: &DtpMonitor) => |expected| {
+            listen_intent(expected, monitor.limits(), ListenKind::Dtp)
+        }
+    );
+
+    define_open!(
+        /// Launch a helper for the fixed three-frame DTP Dynamic Desirable assessment
+        ///
+        /// # Errors
+        /// Returns launch, admission, multicast membership, or capability errors
+        pub fn open_dtp_probe(expected: &InterfaceInfo, probe: &DtpProbe) => |expected| {
+            Intent::dtp_probe(probe)
+        }
+    );
+
+    define_open!(
+        /// Open one fixed superior-BPDU guard assessment
+        ///
+        /// # Errors
+        /// Returns an error if scope validation, helper startup, or typed admission fails
+        pub fn open_stp_guard_probe(expected: &InterfaceInfo, probe: &StpGuardProbe) => |expected| {
+            Intent::stp_guard_probe(probe)
+        }
+    );
+
+    define_open!(
+        /// Open one fixed spanning-tree Topology Change Notification assessment
+        ///
+        /// # Errors
+        /// Returns an error if scope validation, helper startup, or typed admission fails
+        pub fn open_stp_tcn_probe(expected: &InterfaceInfo, probe: &StpTcnProbe) => |expected| {
+            Intent::stp_tcn_probe(probe)
+        }
+    );
+
+    define_open!(
+        /// Open one fixed VTP add-one-VLAN subset-advertisement assessment
+        ///
+        /// # Errors
+        /// Returns an error if scope validation, helper startup, or typed admission fails
+        pub fn open_vtp_add_vlan_probe(expected: &InterfaceInfo, probe: &VtpAddVlanProbe) => |expected| {
+            Intent::vtp_add_vlan_probe(probe)
+        }
+    );
+
+    define_open!(
+        /// Open one digest-consistent VTP add transaction reconstructed by the helper
+        ///
+        /// # Errors
+        /// Returns an error if scope validation, helper startup, or typed admission fails
+        pub fn open_vtp_add_vlan_transaction(expected: &InterfaceInfo, probe: &VtpAddVlanTransactionProbe) => |expected| {
+            Intent::vtp_add_vlan_transaction(probe)
+        }
+    );
+
+    define_open!(
+        /// Open one digest-consistent VTP delete transaction reconstructed by the helper
+        ///
+        /// # Errors
+        /// Returns an error if scope validation, helper startup, or typed admission fails
+        pub fn open_vtp_delete_vlan_transaction(
+            expected: &InterfaceInfo,
+            probe: &VtpDeleteVlanProbe,
+            snapshot: &VtpDatabaseSnapshot
+        ) => |expected| Intent::vtp_delete_vlan_transaction_from_snapshot(probe, snapshot)
+    );
+
+    define_open!(
+        /// Open one fixed CDP virtual-device advertisement assessment
+        ///
+        /// # Errors
+        /// Returns an error if scope validation, helper startup, or typed admission fails
+        pub fn open_cdp_advertise_probe(expected: &InterfaceInfo, probe: &CdpAdvertiseProbe) => |expected| {
+            Intent::cdp_advertise_probe(probe)
+        }
+    );
+
+    define_open!(
+        /// Open one bounded sequence of distinct CDP virtual-neighbor advertisements
+        ///
+        /// # Errors
+        /// Returns an error if scope validation, helper startup, or typed admission fails
+        pub fn open_cdp_load_probe(expected: &InterfaceInfo, probe: &CdpLoadProbe) => |expected| {
+            Intent::cdp_load_probe(probe)
+        }
+    );
+
+    define_open!(
+        /// Launch a receive-only helper for the Cisco VTP multicast profile
+        ///
+        /// Use the same monitor for collection through this link
+        ///
+        /// # Errors
+        /// Returns launch, admission, multicast membership, or capability errors
+        pub fn open_vtp(expected: &InterfaceInfo, monitor: &VtpMonitor) => |expected| {
+            listen_intent(expected, monitor.limits(), ListenKind::Vtp)
+        }
+    );
+
+    define_open!(
+        /// Launch a receive-only helper for MPLS frames addressed to the local MAC
+        ///
+        /// Use the same monitor selection when collecting through this link
+        ///
+        /// # Errors
+        /// Returns an error for a nonlocal destination, or on launch or admission
+        pub fn open_mpls(expected: &InterfaceInfo, monitor: &MplsMonitor) => |expected| {
+            if monitor.destination().bytes() == expected.mac() {
+                Ok(Intent::listen(
+                    monitor.destination(),
+                    monitor.limits(),
+                    ListenKind::Mpls,
+                ))
+            } else {
+                Err(io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    "MPLS destination does not match the selected interface",
+                ))
+            }
+        }
+    );
+
+    define_open!(
+        /// Launch one typed MPLS/IPv4/UDP canary assessment
+        ///
+        /// # Errors
+        /// Returns launch, admission, route, encoding, or capability errors
+        pub fn open_mpls_udp_probe(expected: &InterfaceInfo, probe: &MplsUdpProbe) => |expected| {
+            Intent::mpls_udp_probe(probe)
+        }
+    );
+
+    define_open!(
+        /// Launch one typed MPLS/IPv4/TCP SYN assessment
+        ///
+        /// # Errors
+        /// Returns launch, admission, route, encoding, or capability errors
+        pub fn open_mpls_tcp_syn_probe(expected: &InterfaceInfo, probe: &MplsTcpSynProbe) => |expected| {
+            Intent::mpls_tcp_syn_probe(probe)
+        }
+    );
+
+    define_open!(
+        /// Launch one typed MPLS/IPv4/ICMP Echo assessment
+        ///
+        /// # Errors
+        /// Returns launch, admission, route, encoding, or capability errors
+        pub fn open_mpls_icmp_echo_probe(expected: &InterfaceInfo, probe: &MplsIcmpEchoProbe) => |expected| {
+            Intent::mpls_icmp_echo_probe(probe)
+        }
+    );
+
+    define_open!(
+        /// Launch a receive-only helper for Ethernet-media Cisco ISL frames
+        ///
+        /// Only the fixed Ethernet media multicast addresses are joined
+        /// Use the same monitor for collection through this link
+        ///
+        /// # Errors
+        /// Returns launch, admission, multicast membership, or capability errors
+        pub fn open_isl(expected: &InterfaceInfo, monitor: &IslMonitor) => |expected| {
+            listen_intent(expected, monitor.limits(), ListenKind::Isl)
+        }
+    );
+
+    define_open!(
+        /// Launch one helper for a fixed IPv6 Router Solicitation on the selected interface
+        ///
+        /// # Errors
+        /// Returns launch, credential, admission, multicast membership, or capability errors
+        pub fn open_router(expected: &crate::ndp::NdpInterfaceInfo, probe: &RouterProbe) => Intent::router_solicit(probe)
+    );
+
+    define_open!(
+        /// Launch one helper for a fixed `DHCPv6` Solicit on the selected interface
+        ///
+        /// # Errors
+        /// Returns launch, credential, admission, or capability errors
+        pub fn open_dhcpv6(expected: &crate::ndp::NdpInterfaceInfo, probe: &Dhcpv6Probe) => Intent::dhcpv6(probe)
+    );
+
+    define_open!(
+        /// Launch a receive-only helper for authenticated `l2-canary` frames (`EtherType 0x88b5`)
+        ///
+        /// # Errors
+        /// Returns launch, credential, admission, or capability errors
+        pub fn open_canary_listen(expected: &InterfaceInfo, monitor: &CanaryMonitor) => |expected| {
+            if monitor.receiver_mac().bytes() == expected.mac() {
+                Ok(Intent::canary_listen(monitor))
+            } else {
+                Err(io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    "canary receiver MAC does not match the selected interface",
+                ))
+            }
+        }
+    );
+
+    define_open!(
+        /// Launch one transmit helper for an authenticated `l2-canary` frame
+        ///
+        /// # Errors
+        /// Returns launch, credential, admission, or capability errors
+        pub fn open_canary_tx(expected: &InterfaceInfo, tx: &CanaryTx) => |expected| {
+            Intent::canary_tx(tx)
+        }
+    );
 
     fn open_operation(
         executable: &Path,
@@ -545,7 +586,7 @@ impl HelperLink {
             intent,
             identity: expected.identity(),
             deadline: admitted_deadline,
-            send_confirmed: false,
+            send_confirmations: 0,
             poisoned: false,
             signalled: false,
         };
@@ -587,8 +628,7 @@ impl HelperLink {
             ));
         }
         let deadline = Instant::now() + RESPONSE_RESERVE;
-        self.channel
-            .send(&Writer::new(wire::CLOSE).finish(), deadline)?;
+        self.channel.send(&[wire::CLOSE], deadline)?;
         let response = self.channel.receive(deadline)?;
         expect_ok(&response)?;
         drop(self.control.take());
@@ -674,6 +714,24 @@ impl HelperLink {
             }
         }
     }
+    fn query<T>(
+        &mut self,
+        opcode: u8,
+        expected_reply: u8,
+        parse: impl FnOnce(&mut Reader<'_>) -> io::Result<T>,
+    ) -> io::Result<T> {
+        let response = self.exchange(&[opcode], Instant::now() + RESPONSE_RESERVE, None)?;
+        let mut reader = Reader::new(&response);
+        match reader.u8()? {
+            wire::ERROR => Err(wire::read_error(&mut reader)?),
+            tag if tag == expected_reply => {
+                let value = parse(&mut reader)?;
+                reader.finish()?;
+                Ok(value)
+            }
+            _ => Err(wire::invalid_record()),
+        }
+    }
 }
 
 fn listen_intent(expected: &InterfaceInfo, limits: Limits, kind: ListenKind) -> io::Result<Intent> {
@@ -703,51 +761,43 @@ impl ActiveLink for HelperLink {
     }
 
     fn pre_send_usage(&mut self) -> io::Result<Option<PreSendUsage>> {
-        let response = self.exchange(
-            &Writer::new(wire::PRE_SEND).finish(),
-            Instant::now() + RESPONSE_RESERVE,
-            None,
-        )?;
-        let mut reader = Reader::new(&response);
-        match reader.u8()? {
-            wire::ERROR => Err(wire::read_error(&mut reader)?),
-            wire::USAGE => {
-                let usage = match reader.u8()? {
-                    0 => None,
-                    1 => Some(PreSendUsage::new(reader.u32()?, reader.u64()?)),
-                    _ => return Err(wire::invalid_record()),
-                };
-                reader.finish()?;
-                Ok(usage)
-            }
+        self.query(wire::PRE_SEND, wire::USAGE, |reader| match reader.u8()? {
+            0 => Ok(None),
+            1 => Ok(Some(PreSendUsage::new(reader.u32()?, reader.u64()?))),
             _ => Err(wire::invalid_record()),
-        }
+        })
     }
 
     fn send(&mut self, frame: &[u8], deadline: Instant, cancelled: &AtomicBool) -> io::Result<()> {
-        if self.intent.listen_kind().is_some()
-            || self.send_confirmed
-            || frame != self.intent.frame()
-        {
+        let admitted = self.intent.expected_frame(self.send_confirmations);
+        if self.intent.listen_kind().is_some() || admitted != Some(frame) {
             return Err(io::Error::new(
                 io::ErrorKind::PermissionDenied,
                 "frame differs from the admitted request",
             ));
         }
         let deadline = deadline.min(self.deadline);
-        let mut request = Writer::new(wire::SEND);
-        request.u64(crate::deadline::encode_deadline(
-            deadline,
-            l2_active::MAX_TIMEOUT,
-        )?);
-        let response = self.exchange(
-            &request.finish(),
-            deadline + RESPONSE_RESERVE,
-            Some(cancelled),
-        )?;
+        // The worker consumes authorization before entering the kernel. Carry
+        // the caller's confirmed index so a failed kernel send cannot make a
+        // retry silently advance to the next frame in a typed sequence.
+        let encoded = crate::deadline::encode_deadline(deadline, l2_active::MAX_TIMEOUT)?;
+        let [d0, d1, d2, d3, d4, d5, d6, d7] = encoded.to_be_bytes();
+        let request = [
+            wire::SEND,
+            self.send_confirmations,
+            d0,
+            d1,
+            d2,
+            d3,
+            d4,
+            d5,
+            d6,
+            d7,
+        ];
+        let response = self.exchange(&request, deadline + RESPONSE_RESERVE, Some(cancelled))?;
         expect_ok(&response)?;
-        // Preserve the worker's single-send result even after the deadline
-        self.send_confirmed = true;
+        // Preserve every worker-confirmed send even after the operation deadline
+        self.send_confirmations = self.send_confirmations.saturating_add(1);
         Ok(())
     }
 
@@ -763,6 +813,8 @@ impl ActiveLink for HelperLink {
                 "invalid capture byte allowance",
             ));
         }
+        let max_bytes_u32 = u32::try_from(max_bytes).map_err(io::Error::other)?;
+        let [m0, m1, m2, m3] = max_bytes_u32.to_be_bytes();
         loop {
             if cancelled.load(Ordering::Acquire) {
                 self.cancel();
@@ -774,7 +826,6 @@ impl ActiveLink for HelperLink {
                 return Ok(status);
             }
             let effective = deadline.min(self.deadline);
-            let mut request = Writer::new(wire::RECEIVE);
             let Some(encoded) = receive_deadline(effective)? else {
                 return Ok(if self.deadline < deadline {
                     ReceiveEvent::BackendTimedOut
@@ -782,13 +833,24 @@ impl ActiveLink for HelperLink {
                     ReceiveEvent::TimedOut
                 });
             };
-            request.u64(encoded);
-            request.u32(u32::try_from(max_bytes).map_err(io::Error::other)?);
-            let response = self.exchange(
-                &request.finish(),
-                effective + RESPONSE_RESERVE,
-                Some(cancelled),
-            )?;
+            let [d0, d1, d2, d3, d4, d5, d6, d7] = encoded.to_be_bytes();
+            let request = [
+                wire::RECEIVE,
+                d0,
+                d1,
+                d2,
+                d3,
+                d4,
+                d5,
+                d6,
+                d7,
+                m0,
+                m1,
+                m2,
+                m3,
+            ];
+            let response =
+                self.exchange(&request, effective + RESPONSE_RESERVE, Some(cancelled))?;
             let mut reader = Reader::new(&response);
             match reader.u8()? {
                 wire::FRAME => {
@@ -817,48 +879,22 @@ impl ActiveLink for HelperLink {
     }
 
     fn capture_loss(&mut self) -> io::Result<Option<u64>> {
-        let response = self.exchange(
-            &Writer::new(wire::LOSS).finish(),
-            Instant::now() + RESPONSE_RESERVE,
-            None,
-        )?;
-        let mut reader = Reader::new(&response);
-        match reader.u8()? {
-            wire::ERROR => Err(wire::read_error(&mut reader)?),
-            wire::STATS => {
-                let loss = match reader.u8()? {
-                    0 => None,
-                    1 => Some(reader.u64()?),
-                    _ => return Err(wire::invalid_record()),
-                };
-                reader.finish()?;
-                Ok(loss)
-            }
+        self.query(wire::LOSS, wire::STATS, |reader| match reader.u8()? {
+            0 => Ok(None),
+            1 => Ok(Some(reader.u64()?)),
             _ => Err(wire::invalid_record()),
-        }
+        })
     }
 
     fn capture_backlog(&mut self) -> io::Result<Option<bool>> {
-        let response = self.exchange(
-            &Writer::new(wire::BACKLOG).finish(),
-            Instant::now() + RESPONSE_RESERVE,
-            None,
-        )?;
-        let mut reader = Reader::new(&response);
-        match reader.u8()? {
-            wire::ERROR => Err(wire::read_error(&mut reader)?),
-            wire::BACKLOG_RESULT => {
-                let result = match reader.u8()? {
-                    0 => None,
-                    1 => Some(false),
-                    2 => Some(true),
-                    _ => return Err(wire::invalid_record()),
-                };
-                reader.finish()?;
-                Ok(result)
+        self.query(wire::BACKLOG, wire::BACKLOG_RESULT, |reader| {
+            match reader.u8()? {
+                0 => Ok(None),
+                1 => Ok(Some(false)),
+                2 => Ok(Some(true)),
+                _ => Err(wire::invalid_record()),
             }
-            _ => Err(wire::invalid_record()),
-        }
+        })
     }
 }
 
@@ -890,25 +926,77 @@ impl Drop for HelperLink {
     }
 }
 
-fn open_record(
+pub fn open_record(
     selector: &InterfaceSelector,
     expected: &InterfaceInfo,
     intent: &Intent,
     deadline: u64,
 ) -> io::Result<Vec<u8>> {
-    let mut writer = Writer::new(wire::OPEN);
+    let mut writer = Writer::with_capacity(wire::OPEN, 128)?;
     writer.u8(wire::VERSION);
     writer.u8(intent.tag());
-    writer.u8(u8::try_from(selector.name().len()).map_err(io::Error::other)?);
-    writer.bytes(selector.name().as_bytes());
+    writer.u8_bytes(selector.name().as_bytes())?;
     wire::write_identity(&mut writer, expected.identity());
     wire::write_vlan(&mut writer, expected.vlan());
     writer.bytes(&intent.source_mac().bytes());
     writer.u16(intent.profile());
-    match intent.kind() {
+    write_open_kind(&mut writer, intent.kind())?;
+    writer.u32(u32::try_from(intent.limits().timeout().as_millis()).map_err(io::Error::other)?);
+    writer.u32(intent.limits().max_received_packets());
+    writer.u64(intent.limits().max_received_bytes());
+    writer.u64(deadline);
+    Ok(writer.finish())
+}
+
+fn write_vtp_transaction_header(
+    writer: &mut Writer,
+    version: VtpVersion,
+    domain: &[u8],
+    learned_revision: u32,
+    updater: Ipv4Addr,
+    vlans: &[VtpEthernetVlan],
+) -> io::Result<()> {
+    writer.u8(match version {
+        VtpVersion::One => 1,
+        VtpVersion::Two => 2,
+    });
+    writer.u8_bytes(domain)?;
+    writer.u32(learned_revision);
+    writer.ipv4(updater);
+    writer.u8(u8::try_from(vlans.len()).map_err(io::Error::other)?);
+    for vlan in vlans {
+        write_vtp_vlan(writer, vlan)?;
+    }
+    Ok(())
+}
+
+fn write_vtp_vlan(writer: &mut Writer, vlan: &VtpEthernetVlan) -> io::Result<()> {
+    writer.u16(vlan.id());
+    writer.u8(vlan.status());
+    writer.u8(vlan.vlan_type());
+    writer.u16(vlan.mtu());
+    writer.u32(vlan.said());
+    writer.u8_bytes(vlan.name())?;
+    writer.u8(u8::try_from(vlan.tlvs().len()).map_err(io::Error::other)?);
+    for tlv in vlan.tlvs() {
+        writer.u8(tlv.tag);
+        writer.u8(u8::try_from(tlv.values.len()).map_err(io::Error::other)?);
+        for value in &tlv.values {
+            writer.u16(*value);
+        }
+    }
+    Ok(())
+}
+
+#[expect(
+    clippy::too_many_lines,
+    reason = "the exhaustive typed helper serializer is intentionally centralized"
+)]
+fn write_open_kind(writer: &mut Writer, kind: &IntentKind) -> io::Result<()> {
+    match kind {
         IntentKind::Arp { source, target } => {
-            writer.bytes(&source.octets());
-            writer.bytes(&target.octets());
+            writer.ipv4(*source);
+            writer.ipv4(*target);
         }
         IntentKind::Dhcp { transaction } => writer.u32(transaction.get()),
         IntentKind::Ndp {
@@ -916,35 +1004,265 @@ fn open_record(
             prefix_len,
             target,
         } => {
-            writer.bytes(&source.octets());
+            writer.ipv6(*source);
             writer.u8(*prefix_len);
-            writer.bytes(&target.octets());
+            writer.ipv6(*target);
         }
+        IntentKind::Listen(ListenKind::CanaryDoubleTagged {
+            outer_vlan,
+            inner_vlan,
+        }) => {
+            writer.u16(*outer_vlan);
+            writer.u16(*inner_vlan);
+        }
+        IntentKind::Listen(ListenKind::CanarySingleTagged { vlan }) => writer.u16(*vlan),
         IntentKind::Listen(_) => {}
-        IntentKind::Dot1x => writer.u8(1),
-        IntentKind::RouterSolicit { source } => {
-            writer.bytes(&source.octets());
-        }
+        IntentKind::Dot1x | IntentKind::StpGuardProbe | IntentKind::StpTcnProbe => writer.u8(1),
+        IntentKind::RouterSolicit { source } => writer.ipv6(*source),
         IntentKind::Dhcpv6 {
             source,
             transaction,
         } => {
-            writer.bytes(&source.octets());
+            writer.ipv6(*source);
             writer.bytes(transaction);
         }
         IntentKind::CanaryTx {
             destination,
             payload,
+            encapsulation,
         } => {
             writer.bytes(destination);
             writer.bytes(payload);
+            match encapsulation {
+                CanaryEncapsulation::Untagged => {}
+                CanaryEncapsulation::SingleTagged { vlan } => {
+                    writer.u8(1);
+                    writer.u16(*vlan);
+                }
+                CanaryEncapsulation::DoubleTagged {
+                    outer_vlan,
+                    inner_vlan,
+                } => {
+                    writer.u8(1);
+                    writer.u16(*outer_vlan);
+                    writer.u16(*inner_vlan);
+                }
+            }
+        }
+        IntentKind::DtpProbe {
+            domain,
+            interval_ms,
+        } => {
+            writer.u8_bytes(domain)?;
+            writer.u16(*interval_ms);
+            writer.u8(1);
+        }
+        IntentKind::CdpAdvertiseProbe { device, port } => {
+            writer.u8_bytes(device)?;
+            writer.u8_bytes(port)?;
+            writer.u8(1);
+        }
+        IntentKind::CdpLoadProbe {
+            device_prefix,
+            port,
+            identity_count,
+        } => {
+            writer.u8_bytes(device_prefix)?;
+            writer.u8_bytes(port)?;
+            writer.u8(*identity_count);
+            writer.u8(1);
+        }
+        IntentKind::HsrpActiveProbe {
+            source,
+            virtual_ip,
+            group,
+            authentication,
+        } => {
+            writer.ipv4(*source);
+            writer.ipv4(*virtual_ip);
+            writer.u8(*group);
+            writer.bytes(authentication);
+            writer.u8(1);
+        }
+        IntentKind::DhcpRelease {
+            client_ip,
+            server_mac,
+            server_ip,
+            transaction,
+        } => {
+            writer.ipv4(*client_ip);
+            writer.bytes(&server_mac.bytes());
+            writer.ipv4(*server_ip);
+            writer.u32(transaction.get());
+            writer.u8(1);
+        }
+        IntentKind::DhcpDiscoverLoad {
+            transaction_seed,
+            identity_count,
+            acknowledgement,
+            ..
+        } => {
+            writer.u32(transaction_seed.get());
+            writer.u8(*identity_count);
+            writer.u8(acknowledgement.wire_value());
+        }
+        IntentKind::DhcpRogueServer {
+            scope,
+            lease,
+            final_response,
+            acknowledgement,
+        } => {
+            writer.bytes(&scope.server_mac().bytes());
+            writer.ipv4(scope.server_ip());
+            writer.bytes(&scope.client_mac().bytes());
+            writer.u32(scope.transaction().get());
+            writer.ipv4(lease.address());
+            writer.ipv4(lease.subnet_mask());
+            writer.ipv4(lease.router());
+            writer.ipv4(lease.dns_server());
+            writer.u32(lease.lease_seconds());
+            writer.u32(lease.renew_seconds());
+            writer.u8_bytes(lease.domain().as_bytes())?;
+            writer.u8(match final_response {
+                l2_active::dhcp::DhcpServerFinalResponse::Ack => 1,
+                l2_active::dhcp::DhcpServerFinalResponse::Nak => 2,
+            });
+            writer.u8(acknowledgement.wire_value());
+        }
+        IntentKind::Dot1xRelay {
+            ingress_source,
+            destination,
+            version,
+            eap,
+            transparent,
+        } => {
+            writer.bytes(&ingress_source.bytes());
+            match destination {
+                RelayDestination::PaeGroup => writer.u8(0),
+                RelayDestination::Unicast(mac) => {
+                    writer.u8(1);
+                    writer.bytes(&mac.bytes());
+                }
+            }
+            writer.u8(*version);
+            writer.u16(u16::try_from(eap.len()).map_err(io::Error::other)?);
+            writer.bytes(eap);
+            writer.bool(*transparent);
+            writer.u8(1);
+        }
+        IntentKind::VtpAddVlanProbe {
+            domain,
+            revision,
+            vlan_id,
+            vlan_name,
+        } => {
+            writer.u8_bytes(domain)?;
+            writer.u32(*revision);
+            writer.u16(*vlan_id);
+            writer.u8_bytes(vlan_name)?;
+            writer.u8(1);
+        }
+        IntentKind::VtpAddVlanTransaction {
+            version,
+            domain,
+            learned_revision,
+            updater,
+            current_vlans,
+            added_vlan,
+        } => {
+            write_vtp_transaction_header(
+                writer,
+                *version,
+                domain,
+                *learned_revision,
+                *updater,
+                current_vlans,
+            )?;
+            write_vtp_vlan(writer, added_vlan)?;
+            writer.u8(1);
+        }
+        IntentKind::VtpDeleteVlanTransaction {
+            version,
+            domain,
+            learned_revision,
+            updater,
+            current_vlans,
+            mode,
+        } => {
+            write_vtp_transaction_header(
+                writer,
+                *version,
+                domain,
+                *learned_revision,
+                *updater,
+                current_vlans,
+            )?;
+            match mode {
+                l2_active::switching::vtp::VtpDeleteMode::One(id) => {
+                    writer.u8(1);
+                    writer.u16(*id);
+                }
+                l2_active::switching::vtp::VtpDeleteMode::AllUserVlans => writer.u8(2),
+            }
+            writer.u8(1);
+        }
+        IntentKind::MplsUdpProbe {
+            scope,
+            source_port,
+            destination_port,
+            canary_identity,
+            payload,
+        } => {
+            write_mpls_scope(writer, *scope);
+            writer.u16(source_port.get());
+            writer.u16(destination_port.get());
+            writer.bytes(canary_identity.run_id().as_bytes());
+            writer.bytes(canary_identity.source_agent_id().as_bytes());
+            writer.bytes(canary_identity.destination_agent_id().as_bytes());
+            writer.bytes(payload);
+            writer.u8(1);
+        }
+        IntentKind::MplsTcpSynProbe {
+            scope,
+            source_port,
+            destination_port,
+            sequence,
+        } => {
+            write_mpls_scope(writer, *scope);
+            writer.u16(source_port.get());
+            writer.u16(destination_port.get());
+            writer.u32(*sequence);
+            writer.u8(1);
+        }
+        IntentKind::MplsIcmpEchoProbe {
+            scope,
+            identifier,
+            sequence,
+        } => {
+            write_mpls_scope(writer, *scope);
+            writer.u16(*identifier);
+            writer.u16(*sequence);
+            writer.u8(1);
         }
     }
-    writer.u32(u32::try_from(intent.limits().timeout().as_millis()).map_err(io::Error::other)?);
-    writer.u32(intent.limits().max_received_packets());
-    writer.u64(intent.limits().max_received_bytes());
-    writer.u64(deadline);
-    Ok(writer.finish())
+    Ok(())
+}
+
+fn write_mpls_scope(writer: &mut Writer, scope: MplsScope) {
+    writer.bytes(&scope.destination_mac.bytes());
+    match scope.labels {
+        MplsProbeLabels::Single(label) => {
+            writer.u8(1);
+            writer.u32(label);
+        }
+        MplsProbeLabels::Double { outer, inner } => {
+            writer.u8(2);
+            writer.u32(outer);
+            writer.u32(inner);
+        }
+    }
+    writer.ipv4(scope.source_ip);
+    writer.ipv4(scope.destination_ip);
 }
 
 fn expect_ok(record: &[u8]) -> io::Result<()> {
@@ -1007,11 +1325,7 @@ fn decode_frame(
     identity: LinuxInterfaceIdentity,
     max_bytes: usize,
 ) -> io::Result<CapturedFrame> {
-    let source_matches = match reader.u8()? {
-        0 => false,
-        1 => true,
-        _ => return Err(wire::invalid_record()),
-    };
+    let source_matches = reader.bool()?;
     let direction = match reader.u8()? {
         0 => Direction::Unknown,
         1 => Direction::Inbound,
