@@ -1,5 +1,6 @@
 //! Fixed packet admission filters for narrowly scoped helper operations
 
+mod extended;
 mod hsrp;
 mod isl;
 mod mpls;
@@ -74,6 +75,9 @@ enum Label {
     CanaryDestination,
     DhcpLocalSuffix,
     DhcpVirtualClients,
+    VxlanDestinationIp,
+    EapolKeyDestinationSuffix,
+    EapolKeyEnvelope,
     Accept,
 }
 
@@ -84,6 +88,9 @@ enum JumpField {
     Unconditional,
 }
 
+const LABEL_COUNT: usize = 25;
+
+#[derive(Clone, Copy)]
 struct Patch {
     instruction: usize,
     field: JumpField,
@@ -93,25 +100,23 @@ struct Patch {
 // A small forward-only assembler keeps each fixed rule readable and verifiable
 struct Program {
     code: Vec<BpfInstruction>,
-    labels: Vec<(Label, usize)>,
-    patches: Vec<Patch>,
+    labels: [Option<usize>; LABEL_COUNT],
+    patches: [Option<Patch>; MAX_INSTRUCTIONS],
+    patch_count: usize,
+    patch_overflow: bool,
 }
 
 impl Program {
     fn new() -> io::Result<Self> {
         let mut code = Vec::new();
-        let mut labels = Vec::new();
-        let mut patches = Vec::new();
         code.try_reserve_exact(MAX_INSTRUCTIONS)
-            .map_err(io::Error::other)?;
-        labels.try_reserve_exact(16).map_err(io::Error::other)?;
-        patches
-            .try_reserve_exact(MAX_INSTRUCTIONS)
             .map_err(io::Error::other)?;
         Ok(Self {
             code,
-            labels,
-            patches,
+            labels: [None; LABEL_COUNT],
+            patches: [None; MAX_INSTRUCTIONS],
+            patch_count: 0,
+            patch_overflow: false,
         })
     }
 
@@ -125,21 +130,32 @@ impl Program {
     }
 
     fn mark(&mut self, label: Label) {
-        self.labels.push((label, self.code.len()));
+        if let Some(slot) = self.labels.get_mut(label as usize) {
+            *slot = Some(self.code.len());
+        }
+    }
+
+    fn push_patch(&mut self, patch: Patch) {
+        if let Some(slot) = self.patches.get_mut(self.patch_count) {
+            *slot = Some(patch);
+            self.patch_count += 1;
+        } else {
+            self.patch_overflow = true;
+        }
     }
 
     fn branch(&mut self, code: u16, value: u32, yes: Option<Label>, no: Option<Label>) {
         let index = self.code.len();
         self.emit(code, value);
         if let Some(label) = yes {
-            self.patches.push(Patch {
+            self.push_patch(Patch {
                 instruction: index,
                 field: JumpField::True,
                 label,
             });
         }
         if let Some(label) = no {
-            self.patches.push(Patch {
+            self.push_patch(Patch {
                 instruction: index,
                 field: JumpField::False,
                 label,
@@ -159,7 +175,7 @@ impl Program {
     fn jump(&mut self, label: Label) {
         let index = self.code.len();
         self.emit(JUMP, 0);
-        self.patches.push(Patch {
+        self.push_patch(Patch {
             instruction: index,
             field: JumpField::Unconditional,
             label,
@@ -173,12 +189,22 @@ impl Program {
     fn finish(mut self) -> io::Result<Vec<BpfInstruction>> {
         self.mark(Label::Reject);
         self.emit(RETURN, 0);
-        for patch in self.patches {
+        if self.patch_overflow || self.code.len() > MAX_INSTRUCTIONS {
+            return Err(io::Error::other(
+                "packet filter exceeds maximum instruction budget",
+            ));
+        }
+        for patch in self
+            .patches
+            .iter()
+            .take(self.patch_count)
+            .filter_map(|slot| *slot)
+        {
             let target = self
                 .labels
-                .iter()
-                .find(|(label, _)| *label == patch.label)
-                .map(|(_, position)| *position)
+                .get(patch.label as usize)
+                .copied()
+                .flatten()
                 .ok_or_else(|| io::Error::other("missing packet-filter label"))?;
             let offset = target
                 .checked_sub(patch.instruction + 1)
@@ -220,7 +246,7 @@ fn instructions(intent: &Intent) -> io::Result<Vec<BpfInstruction>> {
         intent.kind(),
         IntentKind::Listen(
             ListenKind::CanarySingleTagged { .. } | ListenKind::CanaryDoubleTagged { .. },
-        )
+        ) | IntentKind::Extended(crate::intent::ExtendedIntentKind::ProviderQinQMonitor { .. })
     ) {
         canary_tagged_preamble(&mut program);
     } else {
@@ -334,6 +360,9 @@ fn instructions(intent: &Intent) -> io::Result<Vec<BpfInstruction>> {
         ),
         IntentKind::CanaryTx { .. } | IntentKind::DhcpRelease { .. } => {
             program.jump(Label::Reject);
+        }
+        IntentKind::Extended(kind) => {
+            extended::apply(&mut program, kind, intent.source_mac().bytes());
         }
     }
     program.finish()
@@ -562,11 +591,11 @@ fn eapol_destination(program: &mut Program, local: [u8; 6], alternate: Option<[u
         program.load_eq(LOAD_HALF, 4, suffix);
     }
     program.mark(Label::EapType);
-    program.load_eq(LOAD_BYTE, 15, 0);
 }
 
 fn dot1x(program: &mut Program, local: [u8; 6]) {
     eapol_destination(program, local, None);
+    program.load_eq(LOAD_BYTE, 15, 0);
     // EAP code one is a Request
     program.load_eq(LOAD_BYTE, 18, 1);
     program.accept();
@@ -574,6 +603,7 @@ fn dot1x(program: &mut Program, local: [u8; 6]) {
 
 fn dot1x_relay(program: &mut Program, local: [u8; 6], alternate: Option<[u8; 6]>) {
     eapol_destination(program, local, alternate);
+    program.load_eq(LOAD_BYTE, 15, 0);
     // Only EAP Request, Response, Success, and Failure enter user space
     program.emit(LOAD_BYTE, 18);
     program.require(GREATER_EQUAL, 1);

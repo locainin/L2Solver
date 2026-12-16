@@ -10,6 +10,7 @@ pub fn ethernet(flags: u32) -> Result<InterfaceInfo, Box<dyn Error>> {
         flags,
         hardware_type: 1,
         assignments: Vec::new(),
+        ipv6_assignments: Vec::new(),
         vlan: None,
     })
 }

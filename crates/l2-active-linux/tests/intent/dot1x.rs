@@ -33,7 +33,10 @@ fn relay_intents_are_typed_single_send_and_receive_only() -> Result<(), Box<dyn 
 
     let listen = Intent::listen(local, limits, ListenKind::Dot1xRelay);
     assert_eq!(listen.tag(), 28);
-    assert_eq!(listen.listen_kind(), Some(ListenKind::Dot1xRelay));
+    assert!(matches!(
+        listen.kind(),
+        super::IntentKind::Listen(ListenKind::Dot1xRelay)
+    ));
     assert_eq!(listen.expected_frame(0), None);
     listen.validate(&interface()?)?;
     Ok(())
