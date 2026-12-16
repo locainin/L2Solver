@@ -102,6 +102,10 @@ impl Error {
         }
     }
 
+    pub(crate) fn encoding(error: impl std::error::Error + Send + Sync + 'static) -> Self {
+        Self::Encoding(io::Error::other(error))
+    }
+
     pub(crate) fn codes_only(self) -> Self {
         Self::CodesOnly {
             code: self.code(),
