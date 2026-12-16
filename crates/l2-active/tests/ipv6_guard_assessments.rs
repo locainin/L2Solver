@@ -148,8 +148,12 @@ fn ra_guard_frames_validation_and_cancel_withdrawal() -> Result<(), Box<dyn Erro
     link.cancel_after_sends = Some(1);
     let summary = cancel_run.run(&mut link, &AtomicBool::new(false))?;
     assert_eq!(
-        (summary.stop_reason(), summary.sent_packets()),
-        (l2_active::StopReason::Cancelled, 2)
+        (
+            summary.stop_reason(),
+            summary.sent_packets(),
+            summary.cleanup_transmitted()
+        ),
+        (l2_active::StopReason::Cancelled, 2, true)
     );
     assert_eq!(
         link.sent.as_slice(),
@@ -304,19 +308,31 @@ fn neighbor_override_frames_validation_and_run() -> Result<(), Box<dyn Error>> {
 
     let mut link = support::Link::new(Vec::new(), Some(0))?;
     let summary = assessment.run(&mut link, &AtomicBool::new(false))?;
-    assert_eq!(summary.sent_packets(), 2);
+    assert_eq!(
+        (summary.sent_packets(), summary.cleanup_transmitted()),
+        (2, true)
+    );
     assert_eq!(
         link.sent.as_slice(),
         [assessment.claim_frame(), assessment.restoration_frame()]
     );
+    // A shortened shared deadline without room for the cleanup interval + send reserve must not send
+    let mut short_link = support::Link::new(Vec::new(), Some(0))?;
+    let skipped = assessment.run_until(
+        &mut short_link,
+        &AtomicBool::new(false),
+        Instant::now() + Duration::from_millis(100),
+    )?;
+    assert!(!skipped.send_attempted() && !skipped.cleanup_transmitted());
+    assert_eq!(short_link.sent.len(), 0);
     Ok(())
 }
 
 #[test]
 fn state_mutating_assessments_reject_timeouts_shorter_than_cleanup_interval()
 -> Result<(), Box<dyn Error>> {
-    let short = Limits::new(Duration::from_millis(50), 32, 65_536)?;
-    let ra_short = Limits::new(Duration::from_millis(150), 32, 65_536)?;
+    let short = Limits::new(Duration::from_millis(100), 32, 65_536)?;
+    let ra_short = Limits::new(Duration::from_millis(200), 32, 65_536)?;
     assert!(ra_guard("fe80::1", "2001:db8::", 60, 30, ra_short).is_err());
     assert!(
         NeighborOverrideAssessment::new(

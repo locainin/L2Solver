@@ -42,6 +42,7 @@ pub struct RunSummary {
     pub(crate) interface: LinuxInterfaceIdentity,
     pub(crate) stop_reason: StopReason,
     pub(crate) send_attempted: bool,
+    pub(crate) cleanup_transmitted: bool,
     pub(crate) pre_send_usage: Option<PreSendUsage>,
     pub(crate) sent_packets: u32,
     pub(crate) sent_bytes: u64,
@@ -75,6 +76,12 @@ impl RunSummary {
     #[must_use]
     pub const fn send_attempted(&self) -> bool {
         self.send_attempted
+    }
+
+    /// Return whether a mandatory cleanup or restoration frame was accepted by the socket
+    #[must_use]
+    pub const fn cleanup_transmitted(&self) -> bool {
+        self.cleanup_transmitted
     }
 
     /// Return how many complete frames the socket accepted

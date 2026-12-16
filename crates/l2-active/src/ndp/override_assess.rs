@@ -126,7 +126,7 @@ impl NeighborOverrideAssessment {
         {
             return Err(NeighborOverrideError::InvalidIdentity);
         }
-        if limits.timeout() < NEIGHBOR_OVERRIDE_INTERVAL {
+        if limits.timeout() < NEIGHBOR_OVERRIDE_INTERVAL + crate::session::CLEANUP_SEND_RESERVE {
             return Err(NeighborOverrideError::ScheduleExceedsTimeout);
         }
         let claim = encode(
