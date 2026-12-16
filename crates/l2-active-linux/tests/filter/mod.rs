@@ -139,7 +139,7 @@ fn owned_namespace_child_checks_each_filter() -> Result<(), Box<dyn Error>> {
 fn each_fixed_profile_produces_a_bounded_forward_only_program() -> Result<(), Box<dyn Error>> {
     for intent in intents()? {
         let instructions = super::instructions(&intent)?;
-        assert_ne!(instructions, [] as [rscap::filter::BpfInstruction; 0]);
+        assert_ne!(instructions.len(), 0);
         assert!(instructions.len() <= super::MAX_INSTRUCTIONS);
     }
     Ok(())
@@ -158,16 +158,189 @@ fn router_dhcpv6_and_canary_profiles_produce_bounded_programs() -> Result<(), Bo
         [0xab; l2_canary::WIRE_LEN],
         limits,
     )?;
+    let relay_peer = MacAddress::new([2, 0, 0, 0, 0, 2])?;
+    let relay = l2_active::dot1x::Dot1xRelayProbe::from_eap_transparent(
+        relay_peer,
+        l2_active::dot1x::RelayDestination::PaeGroup,
+        2,
+        &[1, 7, 0, 5, 1],
+        limits,
+    )?;
     let extended = [
         Intent::router_solicit(&router)?,
         Intent::dhcpv6(&dhcpv6)?,
         Intent::listen(mac, limits, ListenKind::Canary),
+        Intent::listen(mac, limits, ListenKind::CanarySingleTagged { vlan: 37 }),
+        Intent::listen(
+            mac,
+            limits,
+            ListenKind::CanaryDoubleTagged {
+                outer_vlan: 10,
+                inner_vlan: 20,
+            },
+        ),
         Intent::canary_tx(&canary_tx)?,
+        Intent::dot1x_relay_on(&relay, mac)?,
     ];
     for intent in extended {
         let instructions = super::instructions(&intent)?;
-        assert_ne!(instructions, [] as [rscap::filter::BpfInstruction; 0]);
+        assert_ne!(instructions.len(), 0);
         assert!(instructions.len() <= super::MAX_INSTRUCTIONS);
+    }
+    Ok(())
+}
+
+fn eval_cbpf(program: &[rscap::filter::BpfInstruction], frame: &[u8]) -> Result<u32, &'static str> {
+    let mut pc = 0_usize;
+    let mut acc = 0_u32;
+    let mut index = 0_u32;
+    while let Some(insn) = program.get(pc) {
+        pc += 1;
+        match insn.code {
+            super::LOAD_WORD => {
+                acc = match insn.k {
+                    super::VLAN_TAG_PRESENT | super::PACKET_TYPE => 0,
+                    offset => {
+                        let start = usize::try_from(offset).map_err(|_| "offset")?;
+                        let bytes: [u8; 4] = frame
+                            .get(start..start + 4)
+                            .ok_or("oob word")?
+                            .try_into()
+                            .map_err(|_| "word")?;
+                        u32::from_be_bytes(bytes)
+                    }
+                };
+            }
+            super::LOAD_HALF => {
+                let start = usize::try_from(insn.k).map_err(|_| "offset")?;
+                let bytes: [u8; 2] = frame
+                    .get(start..start + 2)
+                    .ok_or("oob half")?
+                    .try_into()
+                    .map_err(|_| "half")?;
+                acc = u32::from(u16::from_be_bytes(bytes));
+            }
+            super::LOAD_BYTE => {
+                let start = usize::try_from(insn.k).map_err(|_| "offset")?;
+                acc = u32::from(*frame.get(start).ok_or("oob byte")?);
+            }
+            super::LOAD_HALF_INDEXED => {
+                let start = usize::try_from(insn.k + index).map_err(|_| "offset")?;
+                let bytes: [u8; 2] = frame
+                    .get(start..start + 2)
+                    .ok_or("oob indexed half")?
+                    .try_into()
+                    .map_err(|_| "indexed half")?;
+                acc = u32::from(u16::from_be_bytes(bytes));
+            }
+            super::LOAD_HEADER_LENGTH => {
+                let start = usize::try_from(insn.k).map_err(|_| "offset")?;
+                index = u32::from((*frame.get(start).ok_or("oob ihl")? & 0x0f) * 4);
+            }
+            super::SUBTRACT_INDEX => acc = acc.wrapping_sub(index),
+            super::AND => acc &= insn.k,
+            super::EQUAL => pc += usize::from(if acc == insn.k { insn.jt } else { insn.jf }),
+            super::GREATER => pc += usize::from(if acc > insn.k { insn.jt } else { insn.jf }),
+            super::GREATER_EQUAL => {
+                pc += usize::from(if acc >= insn.k { insn.jt } else { insn.jf });
+            }
+            super::GREATER_EQUAL_INDEX => {
+                pc += usize::from(if acc >= index { insn.jt } else { insn.jf });
+            }
+            super::ANY_BITS => {
+                pc += usize::from(if acc & insn.k != 0 { insn.jt } else { insn.jf });
+            }
+            super::JUMP => pc += usize::try_from(insn.k).map_err(|_| "jump")?,
+            super::RETURN => return Ok(insn.k),
+            _ => return Err("unsupported bpf opcode"),
+        }
+    }
+    Err("program did not terminate")
+}
+
+#[test]
+fn dot1x_relay_filter_accepts_same_and_distinct_oui_transparent_peers() -> Result<(), Box<dyn Error>>
+{
+    let limits = Limits::new(Duration::from_secs(1), 16, 4096)?;
+    let local = MacAddress::new([2, 0, 0, 0, 0, 1])?;
+    for peer_bytes in [[2, 0, 0, 0, 0, 2], [2, 0, 0, 1, 0, 2]] {
+        let peer = MacAddress::new(peer_bytes)?;
+        let probe = l2_active::dot1x::Dot1xRelayProbe::from_eap_transparent(
+            peer,
+            l2_active::dot1x::RelayDestination::PaeGroup,
+            2,
+            &[1, 7, 0, 5, 1],
+            limits,
+        )?;
+        let program = super::instructions(&Intent::dot1x_relay_on(&probe, local)?)?;
+        let eapol_frame = |destination: [u8; 6], eapol_type: u8| -> Vec<u8> {
+            let mut frame = Vec::with_capacity(20);
+            frame.extend_from_slice(&destination);
+            frame.extend_from_slice(&[2, 0, 0, 9, 0, 9]);
+            frame.extend_from_slice(&0x888e_u16.to_be_bytes());
+            frame.extend_from_slice(&[2, eapol_type, 0, 5, 1, 7, 0, 5, 1]);
+            frame
+        };
+        assert_ne!(
+            eval_cbpf(&program, &eapol_frame([1, 0x80, 0xc2, 0, 0, 3], 0))?,
+            0
+        );
+        assert_ne!(eval_cbpf(&program, &eapol_frame(local.bytes(), 0))?, 0);
+        assert_ne!(eval_cbpf(&program, &eapol_frame(peer_bytes, 0))?, 0);
+        assert_eq!(eval_cbpf(&program, &eapol_frame([2, 0, 0, 0, 0, 3], 0))?, 0);
+        assert_eq!(eval_cbpf(&program, &eapol_frame([2, 0, 0, 1, 0, 3], 0))?, 0);
+        assert_eq!(eval_cbpf(&program, &eapol_frame(peer_bytes, 1))?, 0);
+    }
+    Ok(())
+}
+
+#[test]
+fn dhcp_load_filter_and_memberships_admit_virtual_client_unicast_replies()
+-> Result<(), Box<dyn Error>> {
+    let limits = Limits::new(Duration::from_secs(1), 64, 65_536)?;
+    let seed = std::num::NonZeroU32::new(0x1122_3344).ok_or("zero seed")?;
+    for local_bytes in [[2, 0, 0, 0, 0, 1], [0, 0x11, 0x22, 0x33, 0x44, 0x55]] {
+        let local = MacAddress::new(local_bytes)?;
+        let probe = l2_active::dhcp::DhcpDiscoverLoadProbe::new(local, seed, 16, limits)?;
+        let intent = Intent::dhcp_discover_load(
+            &probe,
+            crate::ActiveAssessmentAcknowledgement::new(true, true)?,
+        )?;
+        assert_eq!(intent.membership(), crate::intent::MembershipPlan::Unicast);
+        assert_eq!(intent.unicast_memberships().len(), 16);
+        let program = super::instructions(&intent)?;
+        assert!(program.len() <= super::MAX_INSTRUCTIONS);
+
+        let dhcp_offer = |destination: [u8; 6]| -> Vec<u8> {
+            let mut frame = Vec::with_capacity(60);
+            frame.extend_from_slice(&destination);
+            frame.extend_from_slice(&[2, 0, 0, 9, 0, 1]);
+            frame.extend_from_slice(&0x0800_u16.to_be_bytes());
+            frame.extend_from_slice(&[0x45, 0, 0, 46, 0, 0, 0, 0, 64, 17, 0, 0]);
+            frame.extend_from_slice(&[192, 0, 2, 1, 192, 0, 2, 2]);
+            frame.extend_from_slice(&67_u16.to_be_bytes());
+            frame.extend_from_slice(&68_u16.to_be_bytes());
+            frame.resize(60, 0);
+            frame
+        };
+
+        assert_ne!(eval_cbpf(&program, &dhcp_offer([0xff; 6]))?, 0);
+        assert_ne!(eval_cbpf(&program, &dhcp_offer(local_bytes))?, 0);
+        for client in probe.clients() {
+            assert_ne!(
+                eval_cbpf(&program, &dhcp_offer(client.source_mac().bytes()))?,
+                0
+            );
+        }
+        // Unrelated same-prefix host outside the 16 generated virtual clients must be rejected
+        let mut unrelated = probe
+            .clients()
+            .first()
+            .ok_or("missing virtual client")?
+            .source_mac()
+            .bytes();
+        unrelated[5] = unrelated[5].wrapping_add(40);
+        assert_eq!(eval_cbpf(&program, &dhcp_offer(unrelated))?, 0);
     }
     Ok(())
 }

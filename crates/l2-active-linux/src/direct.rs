@@ -1,6 +1,6 @@
 use crate::{
     InterfaceInfo, InterfaceSelector, VlanInfo,
-    intent::{Intent, IntentKind},
+    intent::{Intent, IntentKind, MembershipPlan},
     packet::{self, PacketAuxdata},
     pin::{self, PinnedInterface},
     vlan::VlanPin,
@@ -45,7 +45,8 @@ pub struct DirectLink {
     deadline: Instant,
     deadline_bound: u64,
     sent: bool,
-    attempted: bool,
+    send_attempts: u8,
+    last_send: Option<Instant>,
     pre_send: PreSendUsage,
     received_packets: u32,
     received_bytes: u64,
@@ -56,6 +57,77 @@ pub struct DirectLink {
 impl DirectLink {
     pub fn request_frame(&self) -> &[u8] {
         self.intent.frame()
+    }
+
+    pub fn next_request_frame(&self, attempt: u8) -> io::Result<&[u8]> {
+        if attempt != self.send_attempts {
+            return Err(io::Error::new(
+                io::ErrorKind::PermissionDenied,
+                "send attempt is out of sequence",
+            ));
+        }
+        self.intent.expected_frame(attempt).ok_or_else(|| {
+            io::Error::new(
+                io::ErrorKind::PermissionDenied,
+                "send authorization is exhausted",
+            )
+        })
+    }
+
+    pub fn send_attempt(
+        &mut self,
+        attempt: u8,
+        deadline: Instant,
+        cancelled: &AtomicBool,
+    ) -> io::Result<()> {
+        let _frame = self.next_request_frame(attempt)?;
+        self.send_admitted(deadline, cancelled)
+    }
+
+    fn send_admitted(&mut self, deadline: Instant, cancelled: &AtomicBool) -> io::Result<()> {
+        self.check_time(deadline, cancelled)?;
+        if self.send_attempts == 0 {
+            self.drain(deadline, cancelled)?;
+        }
+        if let Some(last_send) = self.last_send
+            && last_send.elapsed() < self.intent.minimum_send_interval()
+        {
+            return Err(io::Error::new(
+                io::ErrorKind::PermissionDenied,
+                "minimum interval between admitted sends has not elapsed",
+            ));
+        }
+        let deadline = deadline.min(self.deadline);
+        // Refresh mutable properties against the original retained scope
+        let current = pin::snapshot_with_pin(
+            &self.selector,
+            &self.pinned,
+            self.vlan.as_ref(),
+            deadline,
+            cancelled,
+        )?;
+        verify_admission(&self.intent, &current, &self.selector, deadline, cancelled)?;
+        self.revalidate(deadline, cancelled)?;
+        self.check_time(deadline, cancelled)?;
+        // Consume authorization before entering the kernel so errors cannot be retried for free
+        let attempt = self.send_attempts;
+        self.send_attempts = self.send_attempts.saturating_add(1);
+        self.last_send = Some(Instant::now());
+        let frame = self.intent.expected_frame(attempt).ok_or_else(|| {
+            io::Error::new(
+                io::ErrorKind::PermissionDenied,
+                "send authorization is exhausted",
+            )
+        })?;
+        let sent = self.socket.send(frame)?;
+        if sent != frame.len() {
+            return Err(io::Error::new(
+                io::ErrorKind::WriteZero,
+                "packet socket accepted a partial frame",
+            ));
+        }
+        self.sent = true;
+        Ok(())
     }
 
     pub const fn request_tag(&self) -> u8 {
@@ -103,6 +175,13 @@ impl DirectLink {
             ));
         }
         verify_admission(&intent, &info, selector, deadline, &cancelled)?;
+        // Carrier is a volatile sysfs property, not a reliable InterfaceInfo flag
+        if matches!(intent.kind(), IntentKind::StpGuardProbe) && !pinned.is_running()? {
+            return Err(io::Error::new(
+                io::ErrorKind::NotConnected,
+                "STP guard assessment requires an interface with active carrier",
+            ));
+        }
         if Instant::now() >= deadline {
             return Err(io::Error::new(
                 io::ErrorKind::TimedOut,
@@ -123,16 +202,7 @@ impl DirectLink {
             Interface::new(selector.name())?,
             L2Protocol::Other(all_protocols),
         )?;
-        let socket = if let Some(kind) = intent.listen_kind() {
-            // Join only the fixed multicast groups before the worker reports readiness
-            crate::listen::join(socket, pinned.identity.ifindex(), kind)?
-        } else if matches!(intent.kind(), IntentKind::Dot1x) {
-            crate::listen::join_pae(socket, pinned.identity.ifindex())?
-        } else if matches!(intent.kind(), IntentKind::RouterSolicit { .. }) {
-            crate::listen::join_ipv6_all_nodes(socket, pinned.identity.ifindex())?
-        } else {
-            socket
-        };
+        let socket = join_intent_groups(socket, pinned.identity.ifindex(), &intent)?;
         // Keep a conservative monotonic bound for the client and expired requests
         let deadline_bound = crate::deadline::encode_deadline(deadline, l2_active::MAX_TIMEOUT)?;
         let link = Self {
@@ -144,7 +214,8 @@ impl DirectLink {
             deadline,
             deadline_bound,
             sent: false,
-            attempted: false,
+            send_attempts: 0,
+            last_send: None,
             pre_send: PreSendUsage::new(0, 0),
             received_packets: 0,
             received_bytes: 0,
@@ -220,6 +291,9 @@ impl DirectLink {
         if !self.pinned.is_up()? {
             return Ok(Some(ReceiveEvent::InterfaceDown));
         }
+        if matches!(self.intent.kind(), IntentKind::StpGuardProbe) && !self.pinned.is_running()? {
+            return Ok(Some(ReceiveEvent::InterfaceDown));
+        }
         Ok(self.terminal_status(deadline, cancelled))
     }
 
@@ -273,6 +347,22 @@ impl DirectLink {
     }
 }
 
+fn join_intent_groups(socket: L2Socket, ifindex: u32, intent: &Intent) -> io::Result<L2Socket> {
+    // Join only the fixed multicast groups before the worker reports readiness
+    match intent.membership() {
+        MembershipPlan::None => Ok(socket),
+        MembershipPlan::Listen(kind) => crate::listen::join(socket, ifindex, kind),
+        MembershipPlan::Pae => crate::listen::join_pae(socket, ifindex),
+        MembershipPlan::PaeAndUnicast(peer) => {
+            crate::listen::join_pae_and_unicast(socket, ifindex, peer)
+        }
+        MembershipPlan::Ipv6AllNodes => crate::listen::join_ipv6_all_nodes(socket, ifindex),
+        MembershipPlan::Unicast => {
+            crate::listen::join_unicast(socket, ifindex, intent.unicast_memberships())
+        }
+    }
+}
+
 impl ActiveLink for DirectLink {
     fn interface(&self) -> LinuxInterfaceIdentity {
         self.pinned.identity
@@ -283,37 +373,15 @@ impl ActiveLink for DirectLink {
     }
 
     fn send(&mut self, frame: &[u8], deadline: Instant, cancelled: &AtomicBool) -> io::Result<()> {
-        if self.intent.listen_kind().is_some() || self.attempted || frame != self.intent.frame() {
+        if self.intent.listen_kind().is_some()
+            || self.intent.expected_frame(self.send_attempts) != Some(frame)
+        {
             return Err(io::Error::new(
                 io::ErrorKind::PermissionDenied,
                 "frame is not the admitted request",
             ));
         }
-        self.check_time(deadline, cancelled)?;
-        self.drain(deadline, cancelled)?;
-        let deadline = deadline.min(self.deadline);
-        self.revalidate(deadline, cancelled)?;
-        // Refresh mutable properties against the original retained scope
-        let current = pin::snapshot_with_pin(
-            &self.selector,
-            &self.pinned,
-            self.vlan.as_ref(),
-            deadline,
-            cancelled,
-        )?;
-        verify_admission(&self.intent, &current, &self.selector, deadline, cancelled)?;
-        self.revalidate(deadline, cancelled)?;
-        self.check_time(deadline, cancelled)?;
-        self.attempted = true;
-        let sent = self.socket.send(frame)?;
-        if sent != frame.len() {
-            return Err(io::Error::new(
-                io::ErrorKind::WriteZero,
-                "packet socket accepted a partial frame",
-            ));
-        }
-        self.sent = true;
-        Ok(())
+        self.send_admitted(deadline, cancelled)
     }
 
     fn receive(
@@ -322,7 +390,10 @@ impl ActiveLink for DirectLink {
         cancelled: &AtomicBool,
         max_bytes: usize,
     ) -> io::Result<ReceiveEvent> {
-        if (!self.sent && self.intent.listen_kind().is_none()) || max_bytes == 0 {
+        // The one-client DHCP server is the only active intent whose typed state
+        // machine begins with an inbound request before authorizing its first send
+        let receive_first = matches!(self.intent.kind(), IntentKind::DhcpRogueServer { .. });
+        if (!self.sent && self.intent.listen_kind().is_none() && !receive_first) || max_bytes == 0 {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidInput,
                 "receive requires an admitted operation and nonzero byte limit",
@@ -433,6 +504,25 @@ fn post_read_result(
     }
 }
 
+fn discover_verified_ipv6(
+    info: &InterfaceInfo,
+    selector: &InterfaceSelector,
+    deadline: Instant,
+    cancelled: &AtomicBool,
+) -> io::Result<crate::ndp::NdpInterfaceInfo> {
+    let current = crate::ndp::discover_until(selector, deadline, cancelled)?;
+    if current.interface().identity() != info.identity() {
+        return Err(io::Error::other("interface changed during IPv6 admission"));
+    }
+    if current.interface().vlan() != info.vlan() {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            crate::VlanScopeChanged,
+        ));
+    }
+    Ok(current)
+}
+
 fn verify_admission(
     intent: &Intent,
     info: &InterfaceInfo,
@@ -447,16 +537,7 @@ fn verify_admission(
         prefix_len,
     } = intent.kind()
     {
-        let current = crate::ndp::discover_until(selector, deadline, cancelled)?;
-        if current.interface().identity() != info.identity() {
-            return Err(io::Error::other("interface changed during IPv6 admission"));
-        }
-        if current.interface().vlan() != info.vlan() {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidData,
-                crate::VlanScopeChanged,
-            ));
-        }
+        let current = discover_verified_ipv6(info, selector, deadline, cancelled)?;
         let prepared =
             crate::ndp::prepare(&current, Some(*source), *target, None, intent.limits())?;
         if prepared.source_mac() != intent.source_mac()
@@ -482,16 +563,7 @@ fn verify_admission(
     } else if let IntentKind::RouterSolicit { source } | IntentKind::Dhcpv6 { source, .. } =
         intent.kind()
     {
-        let current = crate::ndp::discover_until(selector, deadline, cancelled)?;
-        if current.interface().identity() != info.identity() {
-            return Err(io::Error::other("interface changed during IPv6 admission"));
-        }
-        if current.interface().vlan() != info.vlan() {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidData,
-                crate::VlanScopeChanged,
-            ));
-        }
+        let current = discover_verified_ipv6(info, selector, deadline, cancelled)?;
         let (mac, verified_source) = crate::ndp::select_link_local(&current, Some(*source))?;
         if mac != intent.source_mac() || verified_source != *source {
             return Err(io::Error::new(

@@ -1,12 +1,19 @@
-use std::io;
+use std::{
+    io,
+    net::{Ipv4Addr, Ipv6Addr},
+    num::{NonZeroU16, NonZeroU32},
+};
+
+use l2_onpath::MacAddress;
 
 #[cfg(test)]
 #[path = "../tests/wire/codec.rs"]
 mod tests;
 
 pub const OPEN: u8 = 1;
-// Version 11 includes the admitted worker deadline in the open acknowledgement
-pub const VERSION: u8 = 11;
+// Version 29 adds an explicit zero-based attempt index to every SEND request
+// while preserving all typed operation tags introduced through version 28.
+pub const VERSION: u8 = 29;
 pub const SEND: u8 = 2;
 pub const RECEIVE: u8 = 3;
 pub const LOSS: u8 = 4;
@@ -54,6 +61,20 @@ impl Writer {
     pub fn bytes(&mut self, value: &[u8]) {
         self.0.extend_from_slice(value);
     }
+    pub fn bool(&mut self, value: bool) {
+        self.u8(u8::from(value));
+    }
+    pub fn ipv4(&mut self, value: Ipv4Addr) {
+        self.bytes(&value.octets());
+    }
+    pub fn ipv6(&mut self, value: Ipv6Addr) {
+        self.bytes(&value.octets());
+    }
+    pub fn u8_bytes(&mut self, value: &[u8]) -> io::Result<()> {
+        self.u8(u8::try_from(value.len()).map_err(io::Error::other)?);
+        self.bytes(value);
+        Ok(())
+    }
     pub fn finish(self) -> Vec<u8> {
         self.0
     }
@@ -94,6 +115,36 @@ impl<'a> Reader<'a> {
         Ok(u64::from_be_bytes(
             self.take(8)?.try_into().map_err(|_| invalid_record())?,
         ))
+    }
+    pub fn array<const N: usize>(&mut self) -> io::Result<[u8; N]> {
+        self.take(N)?.try_into().map_err(|_| invalid_record())
+    }
+    pub fn ipv4(&mut self) -> io::Result<Ipv4Addr> {
+        Ok(Ipv4Addr::from(self.array::<4>()?))
+    }
+    pub fn ipv6(&mut self) -> io::Result<Ipv6Addr> {
+        Ok(Ipv6Addr::from(self.array::<16>()?))
+    }
+    pub fn mac(&mut self) -> io::Result<MacAddress> {
+        MacAddress::new(self.array::<6>()?)
+            .map_err(|error| io::Error::new(io::ErrorKind::InvalidInput, error))
+    }
+    pub fn bool(&mut self) -> io::Result<bool> {
+        match self.u8()? {
+            0 => Ok(false),
+            1 => Ok(true),
+            _ => Err(invalid_record()),
+        }
+    }
+    pub fn non_zero_u16(&mut self) -> io::Result<NonZeroU16> {
+        NonZeroU16::new(self.u16()?).ok_or_else(invalid_record)
+    }
+    pub fn non_zero_u32(&mut self) -> io::Result<NonZeroU32> {
+        NonZeroU32::new(self.u32()?).ok_or_else(invalid_record)
+    }
+    pub fn u8_slice(&mut self) -> io::Result<&'a [u8]> {
+        let length = usize::from(self.u8()?);
+        self.take(length)
     }
     pub fn rest(&mut self) -> io::Result<&'a [u8]> {
         self.take(self.bytes.len() - self.offset)
@@ -164,11 +215,7 @@ pub fn read_vlan(
             {
                 return Err(invalid_record());
             }
-            let reorders_headers = match reader.u8()? {
-                0 => false,
-                1 => true,
-                _ => return Err(invalid_record()),
-            };
+            let reorders_headers = reader.bool()?;
             Ok(Some(crate::VlanInfo {
                 id,
                 protocol,
