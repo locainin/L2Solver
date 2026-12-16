@@ -4,6 +4,8 @@ mod bounds;
 mod fixture;
 #[path = "support/listen_invariants.rs"]
 mod listen_invariants;
+#[path = "isl/probe.rs"]
+mod probe;
 #[path = "support/sensitive_error.rs"]
 mod sensitive_error;
 #[path = "isl/session.rs"]

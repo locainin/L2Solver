@@ -3,14 +3,15 @@
 use std::{sync::atomic::AtomicBool, time::Instant};
 
 use l2_canary::{ETHER_TYPE, SessionKey, UnverifiedCanary};
-use l2_core::FrameField;
+use l2_core::{FrameField, TPID_8021Q, VlanTag};
 use l2_onpath::MacAddress;
 
 use crate::{ActiveLink, RunError, RunSummary, session};
 
 use super::{BROADCAST_MAC, CanaryMonitor, CanaryObservation, CanaryReport, CanaryTx};
 
-const MAX_OBSERVATIONS: usize = 16;
+// Monitor stops on the first authenticated canary arrival
+const MAX_OBSERVATIONS: usize = 1;
 
 impl CanaryTx {
     /// Transmit the prepared canary frame once and return immediately
@@ -32,6 +33,10 @@ impl CanaryMonitor {
     ///
     /// # Errors
     /// Returns an error only for preparation failures before receiving
+    #[expect(
+        clippy::too_many_lines,
+        reason = "the authenticated classifier and three explicit encapsulation scopes remain visible together"
+    )]
     pub fn collect_until(
         &self,
         link: &mut impl ActiveLink,
@@ -49,52 +54,111 @@ impl CanaryMonitor {
         let expected_identity = self.expected_identity();
         let expected_sequence = self.expected_sequence();
         let expected_nonce = self.expected_nonce();
+        let encapsulation = self.encapsulation();
 
-        let summary =
-            session::run_listen_until(link, self.limits(), cancelled, deadline, |frame| {
-                let Ok(ethernet) = l2_core::decode(frame.bytes()) else {
-                    unmatched_packets += 1;
-                    return false;
-                };
-                if !ethernet.vlan_tags.is_empty()
-                    || ethernet.field != FrameField::EtherType(ETHER_TYPE)
-                    || (ethernet.destination != BROADCAST_MAC
-                        && ethernet.destination != receiver_bytes)
-                {
-                    unmatched_packets += 1;
-                    return false;
-                }
-                let Ok(source_mac) = MacAddress::new(ethernet.source) else {
-                    invalid_canary_frames += 1;
-                    return false;
-                };
-                let Ok(verified) = l2_canary::verify_for(
-                    UnverifiedCanary::new(ethernet.payload),
-                    key,
-                    &expected_identity,
-                ) else {
-                    invalid_canary_frames += 1;
-                    return false;
-                };
-                let fields = verified.as_canary();
-                if fields.sequence() != expected_sequence || fields.nonce() != expected_nonce {
-                    invalid_canary_frames += 1;
-                    return false;
-                }
-                observations.push(CanaryObservation {
-                    source_mac,
-                    destination_mac: ethernet.destination,
-                    verified,
-                    frame,
-                });
-                // Stop promptly once the exact authenticated canary arrival is proven
-                true
-            })?;
+        let mut classify = |frame: l2_capture::CapturedFrame| {
+            let Ok(ethernet) = l2_core::decode(frame.bytes()) else {
+                unmatched_packets += 1;
+                return false;
+            };
+            if !matches_encapsulation(&ethernet.vlan_tags, encapsulation)
+                || ethernet.field != FrameField::EtherType(ETHER_TYPE)
+                || (ethernet.destination != BROADCAST_MAC && ethernet.destination != receiver_bytes)
+            {
+                unmatched_packets += 1;
+                return false;
+            }
+            let Ok(source_mac) = MacAddress::new(ethernet.source) else {
+                invalid_canary_frames += 1;
+                return false;
+            };
+            let Ok(verified) = l2_canary::verify_for(
+                UnverifiedCanary::new(ethernet.payload),
+                key,
+                &expected_identity,
+            ) else {
+                invalid_canary_frames += 1;
+                return false;
+            };
+            let fields = verified.as_canary();
+            if fields.sequence() != expected_sequence || fields.nonce() != expected_nonce {
+                invalid_canary_frames += 1;
+                return false;
+            }
+            observations.push(CanaryObservation {
+                source_mac,
+                destination_mac: ethernet.destination,
+                verified,
+                frame,
+            });
+            // Stop promptly once the exact authenticated canary arrival is proven
+            true
+        };
+        let summary = match encapsulation {
+            super::CanaryEncapsulation::Untagged => {
+                session::run_listen_until(link, self.limits(), cancelled, deadline, &mut classify)?
+            }
+            super::CanaryEncapsulation::SingleTagged { vlan } => {
+                // The shared scoped listener accepts auxiliary VLAN metadata for either supplied
+                // identifier. Repeating the one admitted VLAN preserves that exact scope.
+                session::run_listen_double_tag_until(
+                    link,
+                    self.limits(),
+                    cancelled,
+                    deadline,
+                    vlan,
+                    vlan,
+                    &mut classify,
+                )?
+            }
+            super::CanaryEncapsulation::DoubleTagged {
+                outer_vlan,
+                inner_vlan,
+            } => session::run_listen_double_tag_until(
+                link,
+                self.limits(),
+                cancelled,
+                deadline,
+                outer_vlan,
+                inner_vlan,
+                &mut classify,
+            )?,
+        };
         Ok(CanaryReport {
             observations,
             invalid_canary_frames,
             unmatched_packets,
             summary,
         })
+    }
+}
+
+const fn matches_encapsulation(tags: &[VlanTag], expected: super::CanaryEncapsulation) -> bool {
+    match expected {
+        super::CanaryEncapsulation::Untagged => tags.is_empty(),
+        super::CanaryEncapsulation::SingleTagged { vlan } => match tags {
+            // An access-port receiver can see the authenticated payload after tag removal
+            [] => true,
+            // A trunk or directly connected peer retains the transmitted tag
+            [tag] => tag.tpid == TPID_8021Q && tag.tci & 0x0fff == vlan,
+            _ => false,
+        },
+        super::CanaryEncapsulation::DoubleTagged {
+            outer_vlan,
+            inner_vlan,
+        } => match tags {
+            // An access-port receiver sees the authenticated payload without a tag
+            [] => true,
+            // A trunk receiver can retain the target VLAN after the outer tag is removed
+            [inner] => inner.tpid == TPID_8021Q && inner.tci & 0x0fff == inner_vlan,
+            // A directly connected capture peer retains the transmitted stack
+            [outer, inner] => {
+                outer.tpid == TPID_8021Q
+                    && outer.tci & 0x0fff == outer_vlan
+                    && inner.tpid == TPID_8021Q
+                    && inner.tci & 0x0fff == inner_vlan
+            }
+            _ => false,
+        },
     }
 }

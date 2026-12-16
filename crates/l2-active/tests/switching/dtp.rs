@@ -1,11 +1,147 @@
 use std::{error::Error, sync::atomic::AtomicBool};
 
 use l2_active::switching::dtp::{
-    DtpAdministrativeStatus, DtpEvidence, DtpMonitor, DtpObservation, DtpOperatingStatus,
-    DtpTrunkEncapsulation,
+    DtpAdministrativeStatus, DtpEvidence, DtpMonitor, DtpObservation, DtpOperatingStatus, DtpProbe,
+    DtpProfile, DtpTrunkEncapsulation,
 };
+use l2_onpath::MacAddress;
 
 use crate::{fixture, support::Link};
+
+#[test]
+fn active_probe_sends_three_desirable_advertisements_and_collects_response()
+-> Result<(), Box<dyn Error>> {
+    let limits = fixture::limits(8, 4096)?;
+    let probe = DtpProbe::new(
+        MacAddress::new([2, 0, 0, 0, 0, 1])?,
+        b"PRIVATE-DOMAIN",
+        std::time::Duration::from_millis(10),
+        limits,
+    )?;
+    let frame = l2_core::decode(probe.frame())?;
+    assert_eq!(frame.destination, [1, 0, 0x0c, 0xcc, 0xcc, 0xcc]);
+    assert_eq!(frame.source, [2, 0, 0, 0, 0, 1]);
+    let mut link = Link::new(vec![fixture::event(fixture::DTP)?], Some(0))?;
+    let report = probe.run(&mut link, &AtomicBool::new(false))?;
+    assert_eq!(link.sent.len(), 3);
+    assert!(link.sent.iter().all(|sent| sent == probe.frame()));
+    assert_eq!(report.summary().sent_packets(), 3);
+    assert_eq!(report.observations().len(), 1);
+    Ok(())
+}
+
+#[test]
+fn active_probe_rejects_sub_millisecond_interval_precision() -> Result<(), Box<dyn Error>> {
+    let source = MacAddress::new([2, 0, 0, 0, 0, 1])?;
+    assert!(
+        DtpProbe::new(
+            source,
+            b"LAB",
+            std::time::Duration::from_millis(10) + std::time::Duration::from_nanos(1),
+            fixture::limits(8, 4096)?,
+        )
+        .is_err()
+    );
+    Ok(())
+}
+
+#[test]
+fn typed_profile_encodes_selected_valid_dtp_fields() -> Result<(), Box<dyn Error>> {
+    let source = MacAddress::new([2, 0, 0, 0, 0, 1])?;
+    let sender = MacAddress::new([2, 0, 0, 0, 0, 9])?;
+    let limits = l2_active::Limits::new(std::time::Duration::from_secs(1), 8, 4096)?;
+    let profile = DtpProfile::new(
+        b"LAB",
+        DtpOperatingStatus::Trunk,
+        DtpAdministrativeStatus::Desirable,
+        DtpTrunkEncapsulation::Isl,
+        DtpTrunkEncapsulation::Dot1q,
+        sender,
+    )?;
+    let probe = DtpProbe::with_profile(
+        source,
+        profile,
+        std::num::NonZeroU8::new(2).ok_or("invalid count")?,
+        std::time::Duration::from_millis(100),
+        limits,
+    )?;
+    let mut link = Link::new(vec![fixture::event(probe.frame())?], Some(0))?;
+    let report =
+        DtpMonitor::new(fixture::limits(8, 4096)?).run(&mut link, &AtomicBool::new(false))?;
+    let DtpEvidence::Advertisement(advertisement) = report
+        .observations()
+        .first()
+        .ok_or("missing advertisement")?
+        .evidence()
+    else {
+        return Err("profile did not decode".into());
+    };
+    assert_eq!(
+        advertisement
+            .status()
+            .map(l2_active::switching::dtp::DtpStatus::raw),
+        Some(0x83)
+    );
+    assert_eq!(
+        advertisement
+            .trunk_type()
+            .map(l2_active::switching::dtp::DtpTrunkType::raw),
+        Some(0x45)
+    );
+    assert_eq!(advertisement.sender_id(), Some(sender.bytes()));
+    Ok(())
+}
+
+#[test]
+fn peer_adaptive_probe_is_finite_and_preserves_desirable_administration()
+-> Result<(), Box<dyn Error>> {
+    let limits = l2_active::Limits::new(std::time::Duration::from_secs(1), 8, 4096)?;
+    let mut link = Link::new(vec![fixture::event(fixture::DTP)?], Some(0))?;
+    let report = DtpMonitor::new(limits).run(&mut link, &AtomicBool::new(false))?;
+    let DtpEvidence::Advertisement(peer) = report
+        .observations()
+        .first()
+        .ok_or("missing peer")?
+        .evidence()
+    else {
+        return Err("peer did not decode".into());
+    };
+    let base = DtpProbe::new(
+        MacAddress::new([2, 0, 0, 0, 0, 1])?,
+        b"PRIVATE-DOMAIN",
+        std::time::Duration::from_millis(10),
+        limits,
+    )?;
+    let adapted = base.adapt_to_peer(
+        peer,
+        std::num::NonZeroU8::new(4).ok_or("invalid count")?,
+        std::time::Duration::from_millis(100),
+    )?;
+    assert_eq!(adapted.repetitions().get(), 4);
+    let mut replay = Link::new(vec![fixture::event(adapted.frame())?], Some(0))?;
+    let decoded = DtpMonitor::new(limits).run(&mut replay, &AtomicBool::new(false))?;
+    let DtpEvidence::Advertisement(advertisement) = decoded
+        .observations()
+        .first()
+        .ok_or("missing adapted advertisement")?
+        .evidence()
+    else {
+        return Err("adapted advertisement did not decode".into());
+    };
+    assert_eq!(
+        advertisement
+            .status()
+            .map(l2_active::switching::dtp::DtpStatus::raw),
+        Some(0x83)
+    );
+    assert_eq!(
+        advertisement
+            .status()
+            .map(l2_active::switching::dtp::DtpStatus::administrative),
+        Some(DtpAdministrativeStatus::Desirable)
+    );
+    Ok(())
+}
 
 #[test]
 fn scapy_dtp_claims_preserve_exact_values_without_sending() -> Result<(), Box<dyn Error>> {
