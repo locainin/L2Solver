@@ -12,6 +12,8 @@ const UDP_CHECKSUM_OFFSET: usize = 6;
 const ICMPV6_MIN_LEN: usize = 4;
 const CDP_HEADER_LEN: usize = 4;
 const VRRP_HEADER_LEN: usize = 8;
+// Fold after 32,768 32-byte blocks (1 MiB) so four u64 lanes stay below 2^50 for any slice length
+const MAX_ACCUMULATE_BLOCKS: usize = 32_768;
 
 /// Transport scope controlling how a `VRRPv3` checksum is verified per RFC 9568
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -130,14 +132,15 @@ const fn valid_ipv4_header_len(len: usize) -> bool {
 
 fn ipv4_pseudo_sum(src: Ipv4Addr, dst: Ipv4Addr, protocol: u8, payload_len: usize) -> Option<u32> {
     let length = u16::try_from(payload_len).ok()?;
-    let mut pseudo = [0_u8; 12];
-    pseudo.get_mut(..4)?.copy_from_slice(&src.octets());
-    pseudo.get_mut(4..8)?.copy_from_slice(&dst.octets());
-    pseudo.get_mut(8..10)?.copy_from_slice(&[0, protocol]);
-    pseudo
-        .get_mut(10..12)?
-        .copy_from_slice(&length.to_be_bytes());
-    Some(sum_words(&pseudo))
+    let [s0, s1, s2, s3] = src.octets();
+    let [d0, d1, d2, d3] = dst.octets();
+    let sum = u32::from(u16::from_be_bytes([s0, s1]))
+        + u32::from(u16::from_be_bytes([s2, s3]))
+        + u32::from(u16::from_be_bytes([d0, d1]))
+        + u32::from(u16::from_be_bytes([d2, d3]))
+        + u32::from(protocol)
+        + u32::from(length);
+    Some(fold_u32(sum))
 }
 
 fn ipv6_pseudo_sum(
@@ -147,50 +150,110 @@ fn ipv6_pseudo_sum(
     payload_len: usize,
 ) -> Option<u32> {
     let length = u32::try_from(payload_len).ok()?;
-    let mut pseudo = [0_u8; 40];
-    pseudo.get_mut(..16)?.copy_from_slice(&src.octets());
-    pseudo.get_mut(16..32)?.copy_from_slice(&dst.octets());
-    pseudo
-        .get_mut(32..36)?
-        .copy_from_slice(&length.to_be_bytes());
-    pseudo
-        .get_mut(36..40)?
-        .copy_from_slice(&[0, 0, 0, next_header]);
-    Some(sum_words(&pseudo))
+    let mut sum = u32::from(next_header) + (length >> 16) + (length & 0xffff);
+    for segment in src.segments() {
+        sum += u32::from(segment);
+    }
+    for segment in dst.segments() {
+        sum += u32::from(segment);
+    }
+    Some(fold_u32(sum))
 }
 
-const WORD_FOLD_CHUNK: usize = 32_768;
-
-fn sum_even_words(pairs: &[[u8; 2]]) -> u32 {
-    let mut sum = 0_u32;
-    // Fold every 32,768 words so intermediate u32 sums stay below u32::MAX for any slice length
-    for chunk in pairs.chunks(WORD_FOLD_CHUNK) {
-        for pair in chunk {
-            sum += u32::from(u16::from_be_bytes(*pair));
+fn sum_even_bytes(data: &[u8]) -> u32 {
+    // RFC 1071 §2(B): one's-complement addition is endianness-invariant; sum native u32 lanes
+    // into four independent u64 accumulators in bounded 1 MiB chunks so arbitrary slice lengths
+    // cannot overflow u64, then swap once after folding down to 16 bits
+    let (wide, tail) = data.as_chunks::<32>();
+    let mut sum = 0_u64;
+    for chunk in wide.chunks(MAX_ACCUMULATE_BLOCKS) {
+        let (mut s0, mut s1, mut s2, mut s3) = (0_u64, 0_u64, 0_u64, 0_u64);
+        for block in chunk {
+            let [
+                a0,
+                a1,
+                a2,
+                a3,
+                a4,
+                a5,
+                a6,
+                a7,
+                b0,
+                b1,
+                b2,
+                b3,
+                b4,
+                b5,
+                b6,
+                b7,
+                c0,
+                c1,
+                c2,
+                c3,
+                c4,
+                c5,
+                c6,
+                c7,
+                d0,
+                d1,
+                d2,
+                d3,
+                d4,
+                d5,
+                d6,
+                d7,
+            ] = *block;
+            s0 += u64::from(u32::from_ne_bytes([a0, a1, a2, a3]))
+                + u64::from(u32::from_ne_bytes([a4, a5, a6, a7]));
+            s1 += u64::from(u32::from_ne_bytes([b0, b1, b2, b3]))
+                + u64::from(u32::from_ne_bytes([b4, b5, b6, b7]));
+            s2 += u64::from(u32::from_ne_bytes([c0, c1, c2, c3]))
+                + u64::from(u32::from_ne_bytes([c4, c5, c6, c7]));
+            s3 += u64::from(u32::from_ne_bytes([d0, d1, d2, d3]))
+                + u64::from(u32::from_ne_bytes([d4, d5, d6, d7]));
         }
-        sum = fold_u32(sum);
+        sum = fold_u64(sum + (s0 + s1) + (s2 + s3));
+    }
+    let (words, rest) = tail.as_chunks::<4>();
+    for word in words {
+        sum += u64::from(u32::from_ne_bytes(*word));
+    }
+    let (pairs, _) = rest.as_chunks::<2>();
+    for pair in pairs {
+        sum += u64::from(u16::from_ne_bytes(*pair));
+    }
+    let [.., high, low] = fold_u64(sum).to_be_bytes();
+    let native = u16::from_be_bytes([high, low]);
+    u32::from(u16::from_be_bytes(native.to_ne_bytes()))
+}
+
+const fn fold_u64(mut sum: u64) -> u64 {
+    while sum >> 16 != 0 {
+        sum = (sum & 0xffff) + (sum >> 16);
     }
     sum
 }
 
 fn sum_words(data: &[u8]) -> u32 {
-    let (pairs, remainder) = data.as_chunks::<2>();
-    let mut sum = sum_even_words(pairs);
-    if let [last] = remainder {
-        sum = fold_u32(sum + (u32::from(*last) << 8));
+    let mut sum = sum_even_bytes(data);
+    if data.len() & 1 != 0
+        && let Some(&last) = data.last()
+    {
+        sum = fold_u32(sum + (u32::from(last) << 8));
     }
     sum
 }
 
 fn sum_cdp_words(data: &[u8]) -> u32 {
-    let (pairs, remainder) = data.as_chunks::<2>();
-    let mut sum = sum_even_words(pairs);
-    if let [last] = remainder {
+    let mut sum = sum_even_bytes(data);
+    if data.len() & 1 != 0
+        && let Some(&last) = data.last()
+    {
         // The CDP odd-byte rule sign-extends the final octet before reduction
-        let tail = if *last >= 0x80 {
-            0xff00 | u32::from(*last - 1)
+        let tail = if last >= 0x80 {
+            0xff00 | u32::from(last - 1)
         } else {
-            u32::from(*last)
+            u32::from(last)
         };
         sum = fold_u32(sum + tail);
     }

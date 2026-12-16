@@ -2,9 +2,9 @@ use std::error::Error;
 use std::net::{Ipv4Addr, Ipv6Addr};
 
 use l2_codecs::checksum::{
-    VrrpChecksumScope, ipv4_pseudo_checksum, ipv6_pseudo_checksum, verify_cdp_checksum,
-    verify_icmpv6, verify_ipv4_header, verify_ones_complement, verify_udp_ipv4,
-    verify_vrrp_v2_checksum, verify_vrrp_v3_checksum,
+    VrrpChecksumScope, ipv4_pseudo_checksum, ipv6_pseudo_checksum, ones_complement_checksum,
+    verify_cdp_checksum, verify_icmpv6, verify_ipv4_header, verify_ones_complement,
+    verify_udp_ipv4, verify_vrrp_v2_checksum, verify_vrrp_v3_checksum,
 };
 
 fn hex(value: &str) -> Result<Vec<u8>, Box<dyn Error>> {
@@ -26,9 +26,30 @@ fn ones_complement_and_ipv4_header_verification() -> Result<(), Box<dyn Error>> 
     assert!(!verify_ones_complement(&with_checksum));
     assert!(!verify_ones_complement(&[]));
 
-    // Odd-length buffer and large buffer avoiding u32 overflow (131,076 bytes of 0xff)
+    // Odd-length buffer and multi-chunk buffers crossing the 1 MiB fold boundary
     assert!(verify_ones_complement(&[0x12, 0x34, 0x42, 0xcb, 0xab]));
     assert!(verify_ones_complement(&vec![0xff_u8; 131_076]));
+    assert!(verify_ones_complement(&vec![0xff_u8; 1_048_640]));
+    let mut multi_chunk = vec![0xff_u8; 1_048_576 + 37];
+    for (index, byte) in multi_chunk.iter_mut().enumerate().take(64) {
+        *byte = u8::try_from(index * 3 + 1)?;
+    }
+    let mut expected = 0_u32;
+    let (pairs, rem) = multi_chunk.as_chunks::<2>();
+    for pair in pairs {
+        expected += u32::from(u16::from_be_bytes(*pair));
+        expected = (expected & 0xffff) + (expected >> 16);
+    }
+    if let [last] = rem {
+        expected += u32::from(*last) << 8;
+        expected = (expected & 0xffff) + (expected >> 16);
+    }
+    expected = (expected & 0xffff) + (expected >> 16);
+    let [_, _, hi, lo] = expected.to_be_bytes();
+    assert_eq!(
+        ones_complement_checksum(&multi_chunk),
+        !u16::from_be_bytes([hi, lo])
+    );
 
     // Standard 20-byte IPv4 header vector with embedded checksum 0xb861
     let mut header = hex("45000073000040004011b861c0a80001c0a800c7")?;
