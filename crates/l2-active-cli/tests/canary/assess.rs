@@ -15,7 +15,7 @@ use l2_onpath::MacAddress;
 use super::{
     ActiveOutcome, BROADCAST_MAC, CanaryExpectation, CanaryMonitor, CanaryTx, HelperStage,
     PreflightStop, SetupStop, classify_discovery_error, classify_open_error, evaluate_outcome,
-    fresh_canary,
+    fresh_canary, validate_encapsulation_args,
 };
 
 struct MockLink {
@@ -109,7 +109,6 @@ fn assess(
         &report,
         None,
         &cancelled,
-        deadline,
     ))
 }
 
@@ -198,4 +197,52 @@ fn setup_interruption_maps_to_cancelled_only_when_flag_is_set() {
         classify_open_error(io::Error::from(io::ErrorKind::Interrupted), &running),
         SetupStop::Error(_)
     ));
+}
+
+fn base_canary_args() -> Result<super::CanaryAssessArgs, Box<dyn StdError>> {
+    Ok(super::CanaryAssessArgs {
+        source_interface: l2_active_linux::InterfaceSelector::new("source0")?,
+        receive_interface: l2_active_linux::InterfaceSelector::new("receive0")?,
+        expect: CanaryExpectation::Isolated,
+        unicast: false,
+        vlan: None,
+        allow_single_tag: false,
+        outer_vlan: None,
+        inner_vlan: None,
+        allow_double_tag: false,
+        dedicated_interface: false,
+        session: crate::SessionArgs {
+            helper: None,
+            timeout_ms: 100,
+            max_received_packets: 8,
+            max_received_bytes: 4096,
+        },
+    })
+}
+
+#[test]
+fn invalid_double_tag_arguments_fail_before_network_setup() -> Result<(), Box<dyn StdError>> {
+    let mut base = base_canary_args()?;
+    base.outer_vlan = Some(10);
+    assert!(validate_encapsulation_args(&base).is_err());
+    base.inner_vlan = Some(20);
+    assert!(validate_encapsulation_args(&base).is_err());
+    let mut equal = base;
+    equal.allow_double_tag = true;
+    equal.dedicated_interface = true;
+    equal.inner_vlan = Some(10);
+    assert!(validate_encapsulation_args(&equal).is_err());
+    Ok(())
+}
+
+#[test]
+fn single_tag_requires_acknowledgement_and_dedicated_interface() -> Result<(), Box<dyn StdError>> {
+    let mut options = base_canary_args()?;
+    options.vlan = Some(37);
+    assert!(validate_encapsulation_args(&options).is_err());
+    options.allow_single_tag = true;
+    assert!(validate_encapsulation_args(&options).is_err());
+    options.dedicated_interface = true;
+    validate_encapsulation_args(&options)?;
+    Ok(())
 }

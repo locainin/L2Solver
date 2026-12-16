@@ -12,7 +12,7 @@ use serde::Serialize;
 
 use super::{
     ActiveOutcome, Dot1xProbeArgs, Error, OutputFormat, format_mac,
-    report_common::{self, CapturedFrameView, Evidence, ProbeHeader, map_entries},
+    report_common::{self, CapturedFrameView, Evidence, ProbeHeader, SendMode, map_entries},
 };
 
 const LIMITATION: &str = "EAP Requests are unauthenticated and have no transaction binding to Start; they do not prove causation, successful authentication, or port enforcement";
@@ -63,15 +63,12 @@ pub fn write(
     let header = ProbeHeader {
         operation: "dot1x_probe",
         status,
-        evidence: if report.status() == Dot1xStatus::Observed && report.malformed().is_empty() {
-            Evidence::Observed
-        } else {
-            Evidence::Inconclusive
-        },
+        evidence: evidence(report),
         interface: &options.interface,
         vlan,
         limits: probe.limits(),
         summary: report.summary(),
+        send_mode: SendMode::Single,
         close_error,
         limitation: LIMITATION,
     };
@@ -139,6 +136,14 @@ pub fn write(
             ))
         },
     )
+}
+
+fn evidence(report: &Dot1xReport) -> Evidence {
+    if report.status() == Dot1xStatus::Observed && report.malformed().is_empty() {
+        Evidence::Observed
+    } else {
+        Evidence::Inconclusive
+    }
 }
 
 const fn destination(value: Dot1xDestination) -> &'static str {

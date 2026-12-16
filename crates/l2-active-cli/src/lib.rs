@@ -42,21 +42,27 @@ mod canary_assess;
 #[cfg(target_os = "linux")]
 mod canary_output;
 mod capabilities;
+mod cdp_probe;
+mod dhcp_active;
 #[cfg(target_os = "linux")]
 mod dhcp_output;
 mod dhcp_probe;
+mod dhcp_release;
 #[cfg(target_os = "linux")]
 mod dhcpv6_output;
 mod dhcpv6_probe;
 #[cfg(target_os = "linux")]
 mod dot1x_output;
 mod dot1x_probe;
+mod dot1x_relay;
+mod dtp_probe;
 mod error;
 mod ethernet_view;
 mod execution;
 #[cfg(target_os = "linux")]
 mod first_hop_output;
 mod first_hop_probe;
+mod hsrp_probe;
 mod interface_capabilities;
 mod interface_view;
 mod isl_probe;
@@ -84,26 +90,51 @@ mod runner;
 mod safe_json;
 #[cfg(target_os = "linux")]
 mod session_options;
+mod stp_probe;
 mod switching_probe;
 mod vlan_arguments;
 mod vlan_assessment;
+mod vtp_probe;
 
 pub use arguments::{
     ActiveArgs, ActiveCommand, ArpCommand, ArpLabArgs, ArpProbeArgs, CanaryAssessArgs,
-    CanaryCommand, CanaryExpectation, Cli, DhcpCommand, DhcpProbeArgs, Dhcpv6ProbeArgs,
-    Dot1xCommand, Dot1xProbeArgs, InterfaceArgs, ListenArgs, ListenCommand, NdpCommand,
-    NdpProbeArgs, OutputFormat, RouterProbeArgs, SessionArgs,
+    CanaryCommand, CanaryExpectation, CdpAdvertiseArgs, CdpLoadArgs, Cli, DhcpCommand,
+    DhcpDiscoverLoadArgs, DhcpProbeArgs, DhcpReleaseArgs, DhcpRogueServerArgs, DhcpServerResponse,
+    Dhcpv6ProbeArgs, DiscoveryCommand, Dot1xCommand, Dot1xProbeArgs, Dot1xRelayArgs, DtpCommand,
+    DtpNegotiateArgs, InterfaceArgs, ListenArgs, ListenCommand, NdpCommand, NdpProbeArgs,
+    OutputFormat, RouterProbeArgs, SessionArgs, StpCommand, StpGuardArgs, StpTcnArgs,
+    VtpAddVlanArgs, VtpCommand, VtpDeleteAllVlansArgs, VtpDeleteVlanArgs,
 };
 pub use error::{Error, write_error};
 pub use execution::{ActiveOutcome, execute, execute_process};
 pub use l2_io::BrokenPipeWriter;
 pub use observer_arguments::{
-    HsrpCommand, HsrpObserveArgs, MplsCommand, MplsObserveArgs, ObserveArgs, ObserveCommand,
-    VrrpCommand, VrrpObserveArgs,
+    HsrpClaimActiveArgs, HsrpCommand, HsrpObserveArgs, MplsCommand, MplsIcmpEchoProbeArgs,
+    MplsObserveArgs, MplsProbeArgs, MplsTcpSynProbeArgs, ObserveArgs, ObserveCommand, VrrpCommand,
+    VrrpObserveArgs,
 };
 pub use vlan_arguments::{VlanAssessmentArgs, VlanCommand};
 
+/// Zero-allocation stack formatter and JSON serializer for six-byte MAC addresses
+#[derive(Clone, Copy)]
+pub(crate) struct MacText(pub [u8; 6]);
+
+impl std::fmt::Display for MacText {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let [first, second, third, fourth, fifth, sixth] = self.0;
+        write!(
+            formatter,
+            "{first:02x}:{second:02x}:{third:02x}:{fourth:02x}:{fifth:02x}:{sixth:02x}"
+        )
+    }
+}
+
+impl serde::Serialize for MacText {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        serializer.collect_str(self)
+    }
+}
+
 pub(crate) fn format_mac(bytes: [u8; 6]) -> String {
-    let [first, second, third, fourth, fifth, sixth] = bytes;
-    format!("{first:02x}:{second:02x}:{third:02x}:{fourth:02x}:{fifth:02x}:{sixth:02x}")
+    MacText(bytes).to_string()
 }
