@@ -91,7 +91,7 @@ impl ActiveLink for MockLink {
 
     fn receive(
         &mut self,
-        deadline: Instant,
+        _deadline: Instant,
         _cancelled: &AtomicBool,
         _max_bytes: usize,
     ) -> io::Result<ReceiveEvent> {
@@ -101,7 +101,6 @@ impl ActiveLink for MockLink {
         if let Some(error) = self.receive_error {
             return Err(error());
         }
-        std::thread::sleep(deadline.saturating_duration_since(Instant::now()));
         Ok(ReceiveEvent::TimedOut)
     }
 
