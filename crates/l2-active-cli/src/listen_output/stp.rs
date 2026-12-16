@@ -74,6 +74,54 @@ struct TcnProbeDetails {
     topology_change_acknowledgements: usize,
 }
 
+#[derive(Serialize)]
+struct ExtendedProbeDetails {
+    unrelated_packets: u32,
+    advertisements_sent: u32,
+}
+
+pub fn write_extended_probe(
+    operation: &'static str,
+    limitation: &'static str,
+    context: &Context<'_>,
+    report: &StpReport,
+    expected_sends: u32,
+    format: OutputFormat,
+    output: &mut impl Write,
+) -> Result<ActiveOutcome, Error> {
+    let obs = observations(report, None)?;
+    let interface_down = report.summary().stop_reason() == l2_active::StopReason::InterfaceDown;
+    let fully_decoded = obs.decoded_count != 0 && obs.decoded_count == obs.items.len();
+    let (status, evidence) = if interface_down {
+        ("interface_down_after_advertisement", Evidence::Observed)
+    } else if fully_decoded {
+        ("stp_activity_observed", Evidence::Observed)
+    } else {
+        ("inconclusive", Evidence::Inconclusive)
+    };
+    Collection {
+        operation: Operation {
+            name: operation,
+            status,
+            evidence,
+            limitation,
+        },
+        interface: context.interface,
+        vlan: context.vlan,
+        limits: context.limits,
+        summary: report.summary(),
+        observations: obs.items,
+        details: ExtendedProbeDetails {
+            unrelated_packets: report.unrelated_packets(),
+            advertisements_sent: report.summary().sent_packets(),
+        },
+        close_error: context.close_error,
+        diagnostics: Diagnostics::CodesOnly,
+        send_mode: SendMode::BurstOrInterfaceDown(expected_sends),
+    }
+    .write(format, output)
+}
+
 struct StpObservations {
     items: Vec<Observation>,
     decoded_count: usize,
