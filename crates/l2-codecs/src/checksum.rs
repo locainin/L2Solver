@@ -22,6 +22,12 @@ pub enum VrrpChecksumScope {
     Ipv6 { src: Ipv6Addr, dst: Ipv6Addr },
 }
 
+/// Compute an RFC 1071 ones-complement checksum over a byte slice
+#[must_use]
+pub fn ones_complement_checksum(data: &[u8]) -> u16 {
+    !fold(sum_words(data))
+}
+
 /// Verify that a byte slice with an embedded RFC 1071 checksum sums to `0xffff`
 #[must_use]
 pub fn verify_ones_complement(data: &[u8]) -> bool {
@@ -83,6 +89,12 @@ pub fn verify_icmpv6(src: Ipv6Addr, dst: Ipv6Addr, icmpv6_packet: &[u8]) -> bool
     }
     ipv6_pseudo_sum(src, dst, ICMPV6_NEXT_HEADER, icmpv6_packet.len())
         .is_some_and(|pseudo| fold(pseudo + sum_words(icmpv6_packet)) == 0xffff)
+}
+
+/// Compute a Cisco CDP checksum using the CDP odd-byte sign-extension rule
+#[must_use]
+pub fn cdp_checksum(packet: &[u8]) -> u16 {
+    !fold(sum_cdp_words(packet))
 }
 
 /// Verify a Cisco CDP packet checksum using the CDP odd-byte sign-extension rule
@@ -149,8 +161,7 @@ fn ipv6_pseudo_sum(
 
 const WORD_FOLD_CHUNK: usize = 32_768;
 
-fn sum_words(data: &[u8]) -> u32 {
-    let (pairs, remainder) = data.as_chunks::<2>();
+fn sum_even_words(pairs: &[[u8; 2]]) -> u32 {
     let mut sum = 0_u32;
     // Fold every 32,768 words so intermediate u32 sums stay below u32::MAX for any slice length
     for chunk in pairs.chunks(WORD_FOLD_CHUNK) {
@@ -159,6 +170,12 @@ fn sum_words(data: &[u8]) -> u32 {
         }
         sum = fold_u32(sum);
     }
+    sum
+}
+
+fn sum_words(data: &[u8]) -> u32 {
+    let (pairs, remainder) = data.as_chunks::<2>();
+    let mut sum = sum_even_words(pairs);
     if let [last] = remainder {
         sum = fold_u32(sum + (u32::from(*last) << 8));
     }
@@ -167,13 +184,7 @@ fn sum_words(data: &[u8]) -> u32 {
 
 fn sum_cdp_words(data: &[u8]) -> u32 {
     let (pairs, remainder) = data.as_chunks::<2>();
-    let mut sum = 0_u32;
-    for chunk in pairs.chunks(WORD_FOLD_CHUNK) {
-        for pair in chunk {
-            sum += u32::from(u16::from_be_bytes(*pair));
-        }
-        sum = fold_u32(sum);
-    }
+    let mut sum = sum_even_words(pairs);
     if let [last] = remainder {
         // The CDP odd-byte rule sign-extends the final octet before reduction
         let tail = if *last >= 0x80 {

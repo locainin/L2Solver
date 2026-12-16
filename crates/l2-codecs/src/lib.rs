@@ -10,6 +10,7 @@ mod decoder;
 pub mod dot1x;
 mod encoder;
 mod error;
+pub mod evpn;
 mod first_hop;
 pub mod isl;
 mod model;
@@ -31,9 +32,10 @@ pub use dot1x::{
 pub use encoder::{encode_lldp, lldp_encoded_len};
 pub use error::{DecodeError, EncodeError};
 pub use first_hop::{
-    FirstHopError, HSRP_V1_LEN, HsrpAuthPosture, HsrpHeader, HsrpV1Frame, VRRP_HEADER_LEN,
-    VrrpAuthPosture, VrrpFrame, VrrpHeader, classify_hsrp_v1_auth, classify_hsrp_v2_auth,
-    classify_vrrp_auth, decode_hsrp_v1, decode_hsrp_v1_frame, decode_hsrp_v2, decode_vrrp,
+    FirstHopError, GlbpAuthPosture, GlbpError, GlbpGatewayState, GlbpHello, HSRP_V1_LEN,
+    HsrpAuthPosture, HsrpHeader, HsrpV1Frame, VRRP_HEADER_LEN, VrrpAuthPosture, VrrpFrame,
+    VrrpHeader, classify_hsrp_v1_auth, classify_hsrp_v2_auth, classify_vrrp_auth,
+    decode_glbp_hello, decode_hsrp_v1, decode_hsrp_v1_frame, decode_hsrp_v2, decode_vrrp,
     decode_vrrp_frame,
 };
 pub use isl::{IslError, IslHeader, decode_isl_header};
@@ -47,5 +49,6 @@ pub use stp_model::{
     StpVersion,
 };
 pub use switching::{
-    DtpError, DtpFrame, VtpError, VtpFrame, VtpKind, VtpVlanRecord, decode_dtp, decode_vtp,
+    DtpError, DtpFrame, VtpError, VtpFrame, VtpKind, VtpVlanRecord, VtpVlanTlv, decode_dtp,
+    decode_vtp,
 };

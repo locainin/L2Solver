@@ -54,6 +54,17 @@ pub struct VtpVlanRecord {
     pub mtu: u16,
     pub said: u32,
     pub name: Vec<u8>,
+    /// Nested VLAN information fields in their declared order
+    pub tlvs: Vec<VtpVlanTlv>,
+}
+
+/// One bounded nested information field carried after a VTP VLAN name
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct VtpVlanTlv {
+    /// Information-field tag
+    pub tag: u8,
+    /// Declared 16-bit values, preserved in wire order
+    pub values: Vec<u16>,
 }
 
 /// Supported VTP v1/v2 message variants
@@ -103,15 +114,12 @@ pub fn decode_vtp(payload: &[u8]) -> Result<VtpFrame, VtpError> {
     if domain_len > VTP_MAX_DOMAIN_BYTES || payload.len() < COMMON_BYTES {
         return Err(VtpError::Malformed);
     }
-    let domain = payload
-        .get(4..4 + domain_len)
-        .ok_or(VtpError::Malformed)?
-        .to_vec();
+    let domain = payload.get(4..4 + domain_len).ok_or(VtpError::Malformed)?;
     let field = *payload.get(2).ok_or(VtpError::Malformed)?;
     let kind = decode_kind(code, field, payload)?;
     Ok(VtpFrame {
         version,
-        domain,
+        domain: domain.to_vec(),
         kind,
     })
 }
@@ -187,22 +195,30 @@ fn decode_vlan_record(record: &[u8], tlv_count: &mut usize) -> Result<VtpVlanRec
     let name_padded = align4(name_len);
     let name = record
         .get(VLAN_HEADER_BYTES..VLAN_HEADER_BYTES + name_len)
-        .ok_or(VtpError::Malformed)?
-        .to_vec();
+        .ok_or(VtpError::Malformed)?;
     let mut extensions = record
         .get(VLAN_HEADER_BYTES + name_padded..)
         .ok_or(VtpError::Malformed)?;
+    let mut tlvs = Vec::new();
     // Nested VLAN TLV length counts 16-bit values rather than bytes
     while !extensions.is_empty() {
         if *tlv_count == VTP_MAX_TLVS {
             return Err(VtpError::LimitExceeded);
         }
-        let ([_, words], body) = extensions
+        let ([tag, words], body) = extensions
             .split_first_chunk::<2>()
             .ok_or(VtpError::Malformed)?;
-        let (_, next) = body
+        let (encoded_values, next) = body
             .split_at_checked(usize::from(*words) * 2)
             .ok_or(VtpError::Malformed)?;
+        let mut values = Vec::new();
+        values
+            .try_reserve_exact(usize::from(*words))
+            .map_err(|_| VtpError::LimitExceeded)?;
+        for value in encoded_values.as_chunks::<2>().0 {
+            values.push(u16::from_be_bytes(*value));
+        }
+        tlvs.push(VtpVlanTlv { tag: *tag, values });
         *tlv_count += 1;
         extensions = next;
     }
@@ -212,7 +228,8 @@ fn decode_vlan_record(record: &[u8], tlv_count: &mut usize) -> Result<VtpVlanRec
         vlan_type,
         mtu: be16(record, 6)?,
         said: be32(record, 8)?,
-        name,
+        name: name.to_vec(),
+        tlvs,
     })
 }
 
