@@ -1,20 +1,87 @@
-use super::Intent;
-use crate::InterfaceInfo;
-use l2_active::{Limits, dot1x::Dot1xProbe};
+use super::{Intent, IntentKind, ListenKind, test_fixture};
+use l2_active::{
+    Limits,
+    dot1x::{Dot1xProbe, Dot1xRelayProbe, RelayDestination},
+};
 use l2_onpath::MacAddress;
 use std::{error::Error, io, time::Duration};
 
-fn interface() -> Result<InterfaceInfo, Box<dyn Error>> {
-    Ok(InterfaceInfo {
-        name: "veth0".into(),
-        identity: l2_capture::LinuxInterfaceIdentity::new(1, 2, 3, 4, 5)?,
-        mac: [2, 0, 0, 0, 0, 1],
-        mtu: 1_500,
-        flags: 0x1001,
-        hardware_type: 1,
-        assignments: Vec::new(),
-        vlan: None,
-    })
+fn interface() -> Result<crate::InterfaceInfo, Box<dyn Error>> {
+    test_fixture::ethernet(0x1001)
+}
+
+#[test]
+fn relay_intents_are_typed_single_send_and_receive_only() -> Result<(), Box<dyn Error>> {
+    let limits = Limits::new(Duration::from_secs(1), 10, 4_096)?;
+    let local = MacAddress::new([2, 0, 0, 0, 0, 1])?;
+    let ingress = MacAddress::new([2, 0, 0, 0, 0, 2])?;
+    let probe = Dot1xRelayProbe::from_eap(
+        ingress,
+        local,
+        RelayDestination::PaeGroup,
+        2,
+        &[1, 7, 0, 5, 1],
+        limits,
+    )?;
+    let transmit = Intent::dot1x_relay_on(&probe, local)?;
+    assert_eq!(transmit.tag(), 29);
+    assert_eq!(transmit.max_sends(), 1);
+    assert_eq!(transmit.expected_frame(0), Some(probe.frame()));
+    assert_eq!(transmit.expected_frame(1), None);
+    assert!(matches!(transmit.kind(), IntentKind::Dot1xRelay { .. }));
+    transmit.validate(&interface()?)?;
+
+    let listen = Intent::listen(local, limits, ListenKind::Dot1xRelay);
+    assert_eq!(listen.tag(), 28);
+    assert_eq!(listen.listen_kind(), Some(ListenKind::Dot1xRelay));
+    assert_eq!(listen.expected_frame(0), None);
+    listen.validate(&interface()?)?;
+    Ok(())
+}
+
+#[test]
+fn transparent_relay_pins_interface_admission_but_preserves_peer_source()
+-> Result<(), Box<dyn Error>> {
+    let limits = Limits::new(Duration::from_secs(1), 10, 4_096)?;
+    let local = MacAddress::new([2, 0, 0, 0, 0, 1])?;
+    let peer = MacAddress::new([2, 0, 0, 0, 0, 2])?;
+    let destination = RelayDestination::PaeGroup;
+    let probe =
+        Dot1xRelayProbe::from_eap_transparent(peer, destination, 2, &[1, 7, 0, 5, 1], limits)?;
+    let intent = Intent::dot1x_relay_on(&probe, local)?;
+    assert_eq!(intent.source_mac(), local);
+    assert_eq!(intent.frame().get(6..12), Some(peer.bytes().as_slice()));
+    assert!(matches!(
+        intent.kind(),
+        IntentKind::Dot1xRelay {
+            transparent: true,
+            ..
+        }
+    ));
+    intent.validate(&interface()?)?;
+    Ok(())
+}
+
+#[test]
+fn transparent_relay_rejects_a_peer_identity_equal_to_the_interface() -> Result<(), Box<dyn Error>>
+{
+    let local = MacAddress::new([2, 0, 0, 0, 0, 1])?;
+    let probe = Dot1xRelayProbe::from_eap_transparent(
+        local,
+        RelayDestination::PaeGroup,
+        2,
+        &[1, 7, 0, 5, 1],
+        Limits::new(Duration::from_secs(1), 10, 4_096)?,
+    )?;
+    let intent = Intent::dot1x_relay_on(&probe, local)?;
+    assert_eq!(
+        intent
+            .validate(&interface()?)
+            .err()
+            .map(|error| error.kind()),
+        Some(io::ErrorKind::InvalidInput)
+    );
+    Ok(())
 }
 
 fn intent() -> Result<Intent, Box<dyn Error>> {

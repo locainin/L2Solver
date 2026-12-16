@@ -23,6 +23,10 @@ mod tests;
 #[path = "../tests/filter/fixed_scopes.rs"]
 mod scope_tests;
 
+#[cfg(test)]
+#[path = "../tests/filter/dhcp.rs"]
+mod dhcp_tests;
+
 // Classic BPF instructions load network-order values from the Ethernet frame
 const LOAD_WORD: u16 = 0x20;
 const LOAD_HALF: u16 = 0x28;
@@ -58,10 +62,19 @@ enum Label {
     LldpThirdGroup,
     EapGroup,
     EapLocal,
+    EapLocalSuffix,
+    EapAlternate,
     EapType,
     RaAllNodes,
     RaLocal,
     RaBody,
+    CanaryTagged,
+    CanarySingleTag,
+    CanaryDoubleTag,
+    CanaryDestination,
+    DhcpLocalSuffix,
+    DhcpVirtualClients,
+    Accept,
 }
 
 #[derive(Clone, Copy)]
@@ -138,6 +151,11 @@ impl Program {
         self.branch(code, value, None, Some(Label::Reject));
     }
 
+    fn load_eq(&mut self, load: u16, offset: u32, value: u32) {
+        self.emit(load, offset);
+        self.require(EQUAL, value);
+    }
+
     fn jump(&mut self, label: Label) {
         let index = self.code.len();
         self.emit(JUMP, 0);
@@ -192,9 +210,22 @@ pub fn attach(socket: &L2Socket, intent: &Intent) -> io::Result<()> {
     socket.lock_filter()
 }
 
+#[expect(
+    clippy::too_many_lines,
+    reason = "the fixed protocol-to-filter dispatch is kept in one exhaustive match"
+)]
 fn instructions(intent: &Intent) -> io::Result<Vec<BpfInstruction>> {
     let mut program = Program::new()?;
-    preamble(&mut program);
+    if matches!(
+        intent.kind(),
+        IntentKind::Listen(
+            ListenKind::CanarySingleTagged { .. } | ListenKind::CanaryDoubleTagged { .. },
+        )
+    ) {
+        canary_tagged_preamble(&mut program);
+    } else {
+        preamble(&mut program);
+    }
     match intent.kind() {
         IntentKind::Arp { source, target } => arp(
             &mut program,
@@ -203,7 +234,26 @@ fn instructions(intent: &Intent) -> io::Result<Vec<BpfInstruction>> {
             intent.source_mac().bytes(),
         ),
         IntentKind::Dhcp { transaction } => {
-            dhcp(&mut program, transaction.get(), intent.source_mac().bytes());
+            let local = intent.source_mac().bytes();
+            dhcp_udp(
+                &mut program,
+                67,
+                68,
+                Some((transaction.get(), local)),
+                local,
+            );
+        }
+        IntentKind::DhcpDiscoverLoad { clients, .. } => {
+            dhcp_udp_load(&mut program, intent.source_mac().bytes(), clients);
+        }
+        IntentKind::DhcpRogueServer { scope, .. } => {
+            dhcp_udp(
+                &mut program,
+                68,
+                67,
+                Some((scope.transaction().get(), scope.client_mac().bytes())),
+                intent.source_mac().bytes(),
+            );
         }
         IntentKind::Ndp { source, target, .. } => ndp(
             &mut program,
@@ -212,19 +262,64 @@ fn instructions(intent: &Intent) -> io::Result<Vec<BpfInstruction>> {
             intent.source_mac().bytes(),
         ),
         IntentKind::Dot1x => dot1x(&mut program, intent.source_mac().bytes()),
-        IntentKind::Listen(ListenKind::Discovery) => discovery(&mut program),
-        IntentKind::Listen(ListenKind::Stp) => stp(&mut program),
+        IntentKind::Dot1xRelay {
+            ingress_source,
+            transparent,
+            ..
+        } => {
+            dot1x_relay(
+                &mut program,
+                intent.source_mac().bytes(),
+                transparent.then(|| ingress_source.bytes()),
+            );
+        }
+        IntentKind::Listen(ListenKind::Dot1xRelay) => {
+            dot1x_relay(&mut program, intent.source_mac().bytes(), None);
+        }
+        IntentKind::Listen(ListenKind::Discovery)
+        | IntentKind::CdpAdvertiseProbe { .. }
+        | IntentKind::CdpLoadProbe { .. } => {
+            discovery(&mut program);
+        }
+        IntentKind::Listen(ListenKind::Stp)
+        | IntentKind::StpGuardProbe
+        | IntentKind::StpTcnProbe => stp(&mut program),
         IntentKind::Listen(ListenKind::Vrrp { vrid }) => vrrp::vrrp(&mut program, *vrid),
         IntentKind::Listen(ListenKind::Hsrp { group }) => hsrp::hsrp(&mut program, *group),
-        IntentKind::Listen(ListenKind::Dtp) => switching::dtp(&mut program),
-        IntentKind::Listen(ListenKind::Vtp) => switching::vtp(&mut program),
-        IntentKind::Listen(ListenKind::Mpls) => {
+        IntentKind::HsrpActiveProbe { group, .. } => {
+            hsrp::hsrp(&mut program, Some(*group));
+        }
+        IntentKind::Listen(ListenKind::Dtp) | IntentKind::DtpProbe { .. } => {
+            switching::dtp(&mut program);
+        }
+        IntentKind::Listen(ListenKind::Vtp)
+        | IntentKind::VtpAddVlanProbe { .. }
+        | IntentKind::VtpAddVlanTransaction { .. }
+        | IntentKind::VtpDeleteVlanTransaction { .. } => {
+            switching::vtp(&mut program);
+        }
+        IntentKind::Listen(ListenKind::Mpls)
+        | IntentKind::MplsUdpProbe { .. }
+        | IntentKind::MplsTcpSynProbe { .. }
+        | IntentKind::MplsIcmpEchoProbe { .. } => {
             mpls::mpls(&mut program, intent.source_mac().bytes());
         }
         IntentKind::Listen(ListenKind::Isl) => isl::isl(&mut program),
         IntentKind::Listen(ListenKind::Canary) => {
             canary_rx(&mut program, intent.source_mac().bytes());
         }
+        IntentKind::Listen(ListenKind::CanarySingleTagged { vlan }) => {
+            canary_single_tag_rx(&mut program, intent.source_mac().bytes(), *vlan);
+        }
+        IntentKind::Listen(ListenKind::CanaryDoubleTagged {
+            outer_vlan,
+            inner_vlan,
+        }) => canary_double_tag_rx(
+            &mut program,
+            intent.source_mac().bytes(),
+            *outer_vlan,
+            *inner_vlan,
+        ),
         IntentKind::RouterSolicit { .. } => {
             router_solicit(&mut program, intent.source_mac().bytes());
         }
@@ -237,7 +332,9 @@ fn instructions(intent: &Intent) -> io::Result<Vec<BpfInstruction>> {
             *transaction,
             intent.source_mac().bytes(),
         ),
-        IntentKind::CanaryTx { .. } => program.jump(Label::Reject),
+        IntentKind::CanaryTx { .. } | IntentKind::DhcpRelease { .. } => {
+            program.jump(Label::Reject);
+        }
     }
     program.finish()
 }
@@ -255,39 +352,37 @@ fn preamble(program: &mut Program) {
     program.branch(EQUAL, PACKET_OUTGOING, Some(Label::Reject), None);
 }
 
+fn canary_tagged_preamble(program: &mut Program) {
+    // VLAN offload can expose an access-port egress as untagged bytes; the HMAC
+    // still binds an admitted frame to this one assessment
+    program.emit(LOAD_WORD, PACKET_TYPE);
+    program.branch(EQUAL, PACKET_OUTGOING, Some(Label::Reject), None);
+}
+
 fn ethernet_type(program: &mut Program, value: u32) {
-    program.emit(LOAD_HALF, 12);
-    program.require(EQUAL, value);
+    program.load_eq(LOAD_HALF, 12, value);
 }
 
 fn arp(program: &mut Program, source: u32, target: u32, local: [u8; 6]) {
     let (prefix, suffix) = mac_parts(local);
     ethernet_type(program, 0x0806);
     // Opcode identifies a reply even when other ARP header fields are malformed
-    program.emit(LOAD_HALF, 20);
-    program.require(EQUAL, 2);
+    program.load_eq(LOAD_HALF, 20, 2);
     // Bind the sender and target addresses to this query's endpoints
-    program.emit(LOAD_WORD, 28);
-    program.require(EQUAL, target);
-    program.emit(LOAD_WORD, 32);
-    program.require(EQUAL, prefix);
-    program.emit(LOAD_HALF, 36);
-    program.require(EQUAL, suffix);
-    program.emit(LOAD_WORD, 38);
-    program.require(EQUAL, source);
+    program.load_eq(LOAD_WORD, 28, target);
+    program.load_eq(LOAD_WORD, 32, prefix);
+    program.load_eq(LOAD_HALF, 36, suffix);
+    program.load_eq(LOAD_WORD, 38, source);
     local_or_broadcast(program, local);
 }
 
 fn ipv4_header(program: &mut Program, protocol: u32, fragment_mask: u32) {
     ethernet_type(program, 0x0800);
+    // Byte 14 holds version (4) in the high nibble and IHL (5..=15) in the low nibble: 0x45..=0x4f
     program.emit(LOAD_BYTE, 14);
-    program.emit(AND, 0xf0);
-    program.require(EQUAL, 0x40);
-    program.emit(LOAD_BYTE, 14);
-    program.emit(AND, 0x0f);
-    program.require(GREATER_EQUAL, 5);
-    program.emit(LOAD_BYTE, 23);
-    program.require(EQUAL, protocol);
+    program.require(GREATER_EQUAL, 0x45);
+    program.branch(GREATER, 0x4f, Some(Label::Reject), None);
+    program.load_eq(LOAD_BYTE, 23, protocol);
     program.emit(LOAD_HALF, 20);
     program.branch(ANY_BITS, fragment_mask, Some(Label::Reject), None);
     // X holds the IPv4 header length, including any options
@@ -304,39 +399,82 @@ fn ipv4_multicast_payload(
 ) {
     local_address(program, mac);
     ipv4_header(program, protocol, fragment_mask);
-    program.emit(LOAD_WORD, 30);
-    program.require(EQUAL, destination_ip);
+    program.load_eq(LOAD_WORD, 30, destination_ip);
     program.emit(LOAD_HALF, 16);
     program.require(GREATER_EQUAL_INDEX, 0);
     program.emit(SUBTRACT_INDEX, 0);
     program.require(GREATER_EQUAL, min_payload);
 }
 
-fn dhcp(program: &mut Program, transaction: u32, local: [u8; 6]) {
-    let (prefix, suffix) = mac_parts(local);
+fn dhcp_udp(
+    program: &mut Program,
+    src_port: u32,
+    dst_port: u32,
+    scope: Option<(u32, [u8; 6])>,
+    local: [u8; 6],
+) {
     ipv4_header(program, 17, 0x3fff);
-    program.emit(LOAD_HALF_INDEXED, 14);
-    program.require(EQUAL, 67);
-    program.emit(LOAD_HALF_INDEXED, 16);
-    program.require(EQUAL, 68);
-    program.emit(LOAD_WORD_INDEXED, 26);
-    program.require(EQUAL, transaction);
-    // A caller-selected transaction ID alone cannot authorize another client
-    program.emit(LOAD_WORD_INDEXED, 50);
-    program.require(EQUAL, prefix);
-    program.emit(LOAD_HALF_INDEXED, 54);
-    program.require(EQUAL, suffix);
+    program.load_eq(LOAD_HALF_INDEXED, 14, src_port);
+    program.load_eq(LOAD_HALF_INDEXED, 16, dst_port);
+    if let Some((transaction, client_mac)) = scope {
+        let (prefix, suffix) = mac_parts(client_mac);
+        program.load_eq(LOAD_WORD_INDEXED, 26, transaction);
+        // Bind both transaction ID and client hardware address so one XID cannot admit other clients
+        program.load_eq(LOAD_WORD_INDEXED, 50, prefix);
+        program.load_eq(LOAD_HALF_INDEXED, 54, suffix);
+    }
     local_or_broadcast(program, local);
+}
+
+fn dhcp_udp_load(program: &mut Program, local: [u8; 6], clients: &[[u8; 6]]) {
+    ipv4_header(program, 17, 0x3fff);
+    program.load_eq(LOAD_HALF_INDEXED, 14, 67);
+    program.load_eq(LOAD_HALF_INDEXED, 16, 68);
+    let (local_prefix, local_suffix) = mac_parts(local);
+    // Admit broadcast replies, replies to the physical interface MAC, or replies to generated virtual clients
+    program.emit(LOAD_WORD, 0);
+    program.branch(
+        EQUAL,
+        u32::MAX,
+        Some(Label::BroadcastDestination),
+        Some(Label::LocalDestination),
+    );
+    program.mark(Label::BroadcastDestination);
+    program.load_eq(LOAD_HALF, 4, u32::from(u16::MAX));
+    program.accept();
+    program.mark(Label::LocalDestination);
+    program.branch(
+        EQUAL,
+        local_prefix,
+        Some(Label::DhcpLocalSuffix),
+        Some(Label::DhcpVirtualClients),
+    );
+    program.mark(Label::DhcpLocalSuffix);
+    program.emit(LOAD_HALF, 4);
+    program.branch(EQUAL, local_suffix, Some(Label::Accept), None);
+    // Reload word 0 so a virtual client sharing local_prefix is still checked
+    program.emit(LOAD_WORD, 0);
+    program.mark(Label::DhcpVirtualClients);
+    if let Some(&first_client) = clients.first() {
+        let (virtual_prefix, _) = mac_parts(first_client);
+        program.require(EQUAL, virtual_prefix);
+        program.emit(LOAD_HALF, 4);
+        for &mac in clients {
+            let (_, suffix) = mac_parts(mac);
+            program.branch(EQUAL, suffix, Some(Label::Accept), None);
+        }
+    }
+    program.jump(Label::Reject);
+    program.mark(Label::Accept);
+    program.accept();
 }
 
 fn ndp(program: &mut Program, source: [u8; 16], target: [u8; 16], local: [u8; 6]) {
     ethernet_type(program, 0x86dd);
     local_address(program, local);
     // Admit direct ICMPv6 advertisements addressed to the selected source
-    program.emit(LOAD_BYTE, 20);
-    program.require(EQUAL, 58);
-    program.emit(LOAD_BYTE, 54);
-    program.require(EQUAL, 136);
+    program.load_eq(LOAD_BYTE, 20, 58);
+    program.load_eq(LOAD_BYTE, 54, 136);
     ipv6_address(program, 38, source);
     ipv6_address(program, 62, target);
     program.accept();
@@ -344,14 +482,11 @@ fn ndp(program: &mut Program, source: [u8; 16], target: [u8; 16], local: [u8; 6]
 
 fn stp(program: &mut Program) {
     // Match the bridge group and 802.3 LLC envelope before reading a BPDU
-    program.emit(LOAD_WORD, 0);
-    program.require(EQUAL, 0x0180_c200);
-    program.emit(LOAD_HALF, 4);
-    program.require(EQUAL, 0);
+    program.load_eq(LOAD_WORD, 0, 0x0180_c200);
+    program.load_eq(LOAD_HALF, 4, 0);
     program.emit(LOAD_HALF, 12);
     program.branch(GREATER, 1500, Some(Label::Reject), None);
-    program.emit(LOAD_BYTE, 14);
-    program.require(EQUAL, 0x42);
+    program.load_eq(LOAD_BYTE, 14, 0x42);
     program.accept();
 }
 
@@ -365,8 +500,7 @@ fn discovery(program: &mut Program) {
     );
     // LLDP uses three fixed bridge multicast destinations
     program.mark(Label::DiscoveryLldp);
-    program.emit(LOAD_WORD, 0);
-    program.require(EQUAL, 0x0180_c200);
+    program.load_eq(LOAD_WORD, 0, 0x0180_c200);
     program.emit(LOAD_HALF, 4);
     program.branch(EQUAL, 0, None, Some(Label::LldpSecondGroup));
     program.accept();
@@ -379,21 +513,17 @@ fn discovery(program: &mut Program) {
     // CDP uses its own group with an LLC and SNAP protocol identifier
     program.mark(Label::DiscoveryCdp);
     program.branch(GREATER, 1500, Some(Label::Reject), None);
-    program.emit(LOAD_WORD, 0);
-    program.require(EQUAL, 0x0100_0ccc);
-    program.emit(LOAD_HALF, 4);
-    program.require(EQUAL, 0xcccc);
-    program.emit(LOAD_WORD, 14);
-    program.require(EQUAL, 0xaaaa_0300);
-    program.emit(LOAD_WORD, 18);
-    program.require(EQUAL, 0x000c_2000);
+    program.load_eq(LOAD_WORD, 0, 0x0100_0ccc);
+    program.load_eq(LOAD_HALF, 4, 0xcccc);
+    program.load_eq(LOAD_WORD, 14, 0xaaaa_0300);
+    program.load_eq(LOAD_WORD, 18, 0x000c_2000);
     program.accept();
 }
 
-fn dot1x(program: &mut Program, local: [u8; 6]) {
+fn eapol_destination(program: &mut Program, local: [u8; 6], alternate: Option<[u8; 6]>) {
     let (prefix, suffix) = mac_parts(local);
     ethernet_type(program, 0x888e);
-    // Requests may be addressed to the selected interface or the PAE group
+    // Frames may arrive at the PAE group, the pinned interface MAC, or one transparent peer MAC
     program.emit(LOAD_WORD, 0);
     program.branch(
         EQUAL,
@@ -402,19 +532,52 @@ fn dot1x(program: &mut Program, local: [u8; 6]) {
         Some(Label::EapLocal),
     );
     program.mark(Label::EapGroup);
-    program.emit(LOAD_HALF, 4);
-    program.require(EQUAL, 3);
+    program.load_eq(LOAD_HALF, 4, 3);
     program.jump(Label::EapType);
     program.mark(Label::EapLocal);
-    program.require(EQUAL, prefix);
-    program.emit(LOAD_HALF, 4);
-    program.require(EQUAL, suffix);
+    if let Some(alternate) = alternate {
+        let (alternate_prefix, alternate_suffix) = mac_parts(alternate);
+        if alternate_prefix == prefix {
+            // Same four-byte OUI prefix: check prefix once, then admit either two-byte suffix
+            program.require(EQUAL, prefix);
+            program.emit(LOAD_HALF, 4);
+            program.branch(EQUAL, suffix, Some(Label::EapType), None);
+            program.require(EQUAL, alternate_suffix);
+        } else {
+            program.branch(
+                EQUAL,
+                prefix,
+                Some(Label::EapLocalSuffix),
+                Some(Label::EapAlternate),
+            );
+            program.mark(Label::EapLocalSuffix);
+            program.load_eq(LOAD_HALF, 4, suffix);
+            program.jump(Label::EapType);
+            program.mark(Label::EapAlternate);
+            program.require(EQUAL, alternate_prefix);
+            program.load_eq(LOAD_HALF, 4, alternate_suffix);
+        }
+    } else {
+        program.require(EQUAL, prefix);
+        program.load_eq(LOAD_HALF, 4, suffix);
+    }
     program.mark(Label::EapType);
-    // EAPOL packet type zero carries an EAP packet; code one is a Request
-    program.emit(LOAD_BYTE, 15);
-    program.require(EQUAL, 0);
+    program.load_eq(LOAD_BYTE, 15, 0);
+}
+
+fn dot1x(program: &mut Program, local: [u8; 6]) {
+    eapol_destination(program, local, None);
+    // EAP code one is a Request
+    program.load_eq(LOAD_BYTE, 18, 1);
+    program.accept();
+}
+
+fn dot1x_relay(program: &mut Program, local: [u8; 6], alternate: Option<[u8; 6]>) {
+    eapol_destination(program, local, alternate);
+    // Only EAP Request, Response, Success, and Failure enter user space
     program.emit(LOAD_BYTE, 18);
-    program.require(EQUAL, 1);
+    program.require(GREATER_EQUAL, 1);
+    program.branch(GREATER, 4, Some(Label::Reject), None);
     program.accept();
 }
 
@@ -430,18 +593,14 @@ fn router_solicit(program: &mut Program, local: [u8; 6]) {
         Some(Label::RaLocal),
     );
     program.mark(Label::RaAllNodes);
-    program.emit(LOAD_HALF, 4);
-    program.require(EQUAL, 1);
+    program.load_eq(LOAD_HALF, 4, 1);
     program.jump(Label::RaBody);
     program.mark(Label::RaLocal);
     program.require(EQUAL, prefix);
-    program.emit(LOAD_HALF, 4);
-    program.require(EQUAL, suffix);
+    program.load_eq(LOAD_HALF, 4, suffix);
     program.mark(Label::RaBody);
-    program.emit(LOAD_BYTE, 20);
-    program.require(EQUAL, 58);
-    program.emit(LOAD_BYTE, 54);
-    program.require(EQUAL, 134);
+    program.load_eq(LOAD_BYTE, 20, 58);
+    program.load_eq(LOAD_BYTE, 54, 134);
     program.accept();
 }
 
@@ -449,16 +608,13 @@ fn dhcpv6(program: &mut Program, source: [u8; 16], transaction: [u8; 3], local: 
     ethernet_type(program, 0x86dd);
     local_address(program, local);
     // UDP (17) carrying DHCPv6 Advertise (2) + matching 24-bit XID to our link-local source
-    program.emit(LOAD_BYTE, 20);
-    program.require(EQUAL, 17);
+    program.load_eq(LOAD_BYTE, 20, 17);
     ipv6_address(program, 38, source);
-    program.emit(LOAD_HALF, 54);
-    program.require(EQUAL, 547);
-    program.emit(LOAD_HALF, 56);
-    program.require(EQUAL, 546);
-    program.emit(LOAD_WORD, 62);
-    program.require(
-        EQUAL,
+    program.load_eq(LOAD_HALF, 54, 547);
+    program.load_eq(LOAD_HALF, 56, 546);
+    program.load_eq(
+        LOAD_WORD,
+        62,
         u32::from_be_bytes([2, transaction[0], transaction[1], transaction[2]]),
     );
     program.accept();
@@ -469,7 +625,65 @@ fn canary_rx(program: &mut Program, local: [u8; 6]) {
     local_or_broadcast(program, local);
 }
 
+fn canary_single_tag_rx(program: &mut Program, local: [u8; 6], vlan: u16) {
+    program.emit(LOAD_HALF, 12);
+    program.branch(
+        EQUAL,
+        u32::from(l2_canary::ETHER_TYPE),
+        Some(Label::CanaryDestination),
+        Some(Label::CanaryTagged),
+    );
+    program.mark(Label::CanaryTagged);
+    // A still holds the EtherType loaded at offset 12
+    program.require(EQUAL, 0x8100);
+    program.emit(LOAD_HALF, 14);
+    program.emit(AND, 0x0fff);
+    program.require(EQUAL, u32::from(vlan));
+    // Requiring the canary EtherType immediately after the one tag rejects double stacks.
+    program.load_eq(LOAD_HALF, 16, u32::from(l2_canary::ETHER_TYPE));
+    program.mark(Label::CanaryDestination);
+    local_or_broadcast(program, local);
+}
+
+fn canary_double_tag_rx(program: &mut Program, local: [u8; 6], outer_vlan: u16, inner_vlan: u16) {
+    program.emit(LOAD_HALF, 12);
+    program.branch(
+        EQUAL,
+        u32::from(l2_canary::ETHER_TYPE),
+        Some(Label::CanaryDestination),
+        Some(Label::CanaryTagged),
+    );
+    program.mark(Label::CanaryTagged);
+    // A still holds the outer EtherType loaded at offset 12
+    program.require(EQUAL, 0x8100);
+    program.emit(LOAD_HALF, 16);
+    program.branch(
+        EQUAL,
+        u32::from(l2_canary::ETHER_TYPE),
+        Some(Label::CanarySingleTag),
+        Some(Label::CanaryDoubleTag),
+    );
+    program.mark(Label::CanarySingleTag);
+    program.emit(LOAD_HALF, 14);
+    program.emit(AND, 0x0fff);
+    program.require(EQUAL, u32::from(inner_vlan));
+    program.jump(Label::CanaryDestination);
+    program.mark(Label::CanaryDoubleTag);
+    // A still holds the inner EtherType loaded at offset 16
+    program.require(EQUAL, 0x8100);
+    program.emit(LOAD_HALF, 14);
+    program.emit(AND, 0x0fff);
+    program.require(EQUAL, u32::from(outer_vlan));
+    program.emit(LOAD_HALF, 18);
+    program.emit(AND, 0x0fff);
+    program.require(EQUAL, u32::from(inner_vlan));
+    program.load_eq(LOAD_HALF, 20, u32::from(l2_canary::ETHER_TYPE));
+    program.mark(Label::CanaryDestination);
+    local_or_broadcast(program, local);
+}
+
 fn local_or_broadcast(program: &mut Program, local: [u8; 6]) {
+    let (prefix, suffix) = mac_parts(local);
     // Some valid replies use broadcast Ethernet while naming the local client
     program.emit(LOAD_WORD, 0);
     program.branch(
@@ -479,28 +693,26 @@ fn local_or_broadcast(program: &mut Program, local: [u8; 6]) {
         Some(Label::LocalDestination),
     );
     program.mark(Label::BroadcastDestination);
-    program.emit(LOAD_HALF, 4);
-    program.require(EQUAL, u32::from(u16::MAX));
+    program.load_eq(LOAD_HALF, 4, u32::from(u16::MAX));
     program.accept();
     program.mark(Label::LocalDestination);
-    local_address(program, local);
+    // A still holds the destination MAC prefix loaded at offset 0
+    program.require(EQUAL, prefix);
+    program.load_eq(LOAD_HALF, 4, suffix);
     program.accept();
 }
 
 fn local_address(program: &mut Program, local: [u8; 6]) {
     let (prefix, suffix) = mac_parts(local);
-    program.emit(LOAD_WORD, 0);
-    program.require(EQUAL, prefix);
-    program.emit(LOAD_HALF, 4);
-    program.require(EQUAL, suffix);
+    program.load_eq(LOAD_WORD, 0, prefix);
+    program.load_eq(LOAD_HALF, 4, suffix);
 }
 
 fn ipv6_address(program: &mut Program, offset: u32, address: [u8; 16]) {
     // Compare the complete address as four network-order words
     let (words, _) = address.as_chunks::<4>();
     for (relative, part) in [0_u32, 4, 8, 12].into_iter().zip(words.iter().copied()) {
-        program.emit(LOAD_WORD, offset + relative);
-        program.require(EQUAL, u32::from_be_bytes(part));
+        program.load_eq(LOAD_WORD, offset + relative, u32::from_be_bytes(part));
     }
 }
 

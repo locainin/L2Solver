@@ -77,6 +77,7 @@ fn owned_namespace_child_rejects_raw_send_opcode() -> Result<(), Box<dyn Error>>
 
     // Exercise the helper's raw SEND opcode without the client-side guard
     let mut request = Writer::new(wire::SEND);
+    request.u8(0);
     request.u64(crate::deadline::encode_deadline(
         deadline,
         limits.timeout(),
