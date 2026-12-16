@@ -1,11 +1,20 @@
 //! Arguments for bounded receive-only first-hop observation
 
-use std::num::NonZeroU8;
+use std::{
+    fmt,
+    net::Ipv4Addr,
+    num::{NonZeroU8, NonZeroU16},
+    path::PathBuf,
+};
 
 use clap::{Args, Subcommand};
 use l2_active_linux::InterfaceSelector;
+use l2_onpath::MacAddress;
 
-use super::{SessionArgs, arguments::interface_selector};
+use super::{
+    SessionArgs,
+    arguments::{interface_selector, ipv4_address, mac_address},
+};
 
 /// Shared interface, disclosure, and limits for sensitive receive-only evidence
 #[derive(Clone, Debug, Eq, Args, PartialEq)]
@@ -35,6 +44,12 @@ pub enum ObserveCommand {
 pub enum MplsCommand {
     /// Observe MPLS stacks addressed to the selected interface
     Observe(MplsObserveArgs),
+    /// Send one authenticated UDP canary beneath one or two MPLS labels
+    Probe(MplsProbeArgs),
+    /// Send one minimal TCP SYN beneath one or two MPLS labels
+    ProbeTcpSyn(MplsTcpSynProbeArgs),
+    /// Send one minimal ICMP Echo Request beneath one or two MPLS labels
+    ProbeIcmpEcho(MplsIcmpEchoProbeArgs),
 }
 
 /// Scope and optional expected top label for an MPLS observation
@@ -47,6 +62,123 @@ pub struct MplsObserveArgs {
     /// Compare the top label with this operator-supplied 20-bit value
     #[arg(long, value_name = "LABEL", value_parser = clap::value_parser!(u32).range(0..=1_048_575))]
     pub expected_top_label: Option<u32>,
+}
+
+/// Explicit MPLS label stack and inner IPv4/UDP endpoints for one canary
+#[derive(Clone, Debug, Eq, Args, PartialEq)]
+pub struct MplsProbeArgs {
+    /// Dedicated physical interface carrying the MPLS frame
+    #[arg(long, value_name = "INTERFACE", value_parser = interface_selector)]
+    pub interface: InterfaceSelector,
+
+    /// Directly connected unicast Ethernet destination
+    #[arg(long, value_name = "MAC", value_parser = mac_address)]
+    pub destination_mac: MacAddress,
+
+    /// One or two ordinary MPLS labels in outer-to-inner order
+    #[arg(long, value_name = "LABEL", required = true, num_args = 1..=2, value_parser = clap::value_parser!(u32).range(16..=1_048_575))]
+    pub label: Vec<u32>,
+
+    /// Select one IPv4 source assigned to the interface
+    #[arg(long, value_name = "IPV4", value_parser = ipv4_address)]
+    pub source_ip: Option<Ipv4Addr>,
+
+    /// Directly connected inner IPv4 destination
+    #[arg(long, value_name = "IPV4", value_parser = ipv4_address)]
+    pub destination_ip: Ipv4Addr,
+
+    /// Nonzero inner UDP source port
+    #[arg(long, default_value_t = NonZeroU16::new(49_152).unwrap_or(NonZeroU16::MIN))]
+    pub source_port: NonZeroU16,
+
+    /// Nonzero inner UDP destination port
+    #[arg(long, default_value_t = NonZeroU16::new(33_434).unwrap_or(NonZeroU16::MIN))]
+    pub destination_port: NonZeroU16,
+
+    /// Acknowledge that an MPLS-labelled frame will be transmitted
+    #[arg(long, required = true, action = clap::ArgAction::SetTrue)]
+    pub allow_mpls_probe: bool,
+
+    /// Assert that the selected interface is dedicated to this assessment
+    #[arg(long, required = true, action = clap::ArgAction::SetTrue)]
+    pub dedicated_interface: bool,
+
+    /// Shared helper selection and finite observation budgets
+    #[command(flatten)]
+    pub session: SessionArgs,
+}
+
+/// Explicit MPLS label stack and inner IPv4/TCP endpoints for one SYN
+#[derive(Clone, Debug, Eq, Args, PartialEq)]
+pub struct MplsTcpSynProbeArgs {
+    /// Dedicated physical interface carrying the MPLS frame
+    #[arg(long, value_name = "INTERFACE", value_parser = interface_selector)]
+    pub interface: InterfaceSelector,
+    /// Directly connected unicast Ethernet destination
+    #[arg(long, value_name = "MAC", value_parser = mac_address)]
+    pub destination_mac: MacAddress,
+    /// One or two ordinary MPLS labels in outer-to-inner order
+    #[arg(long, value_name = "LABEL", required = true, num_args = 1..=2, value_parser = clap::value_parser!(u32).range(16..=1_048_575))]
+    pub label: Vec<u32>,
+    /// Select one IPv4 source assigned to the interface
+    #[arg(long, value_name = "IPV4", value_parser = ipv4_address)]
+    pub source_ip: Option<Ipv4Addr>,
+    /// Directly connected inner IPv4 destination
+    #[arg(long, value_name = "IPV4", value_parser = ipv4_address)]
+    pub destination_ip: Ipv4Addr,
+    /// Nonzero inner TCP source port
+    #[arg(long, default_value_t = NonZeroU16::new(49_152).unwrap_or(NonZeroU16::MIN))]
+    pub source_port: NonZeroU16,
+    /// Nonzero inner TCP destination port
+    #[arg(long, default_value_t = NonZeroU16::new(443).unwrap_or(NonZeroU16::MIN))]
+    pub destination_port: NonZeroU16,
+    /// TCP initial sequence number
+    #[arg(long, default_value_t = 0x666)]
+    pub sequence: u32,
+    /// Acknowledge that an MPLS-labelled frame will be transmitted
+    #[arg(long, required = true, action = clap::ArgAction::SetTrue)]
+    pub allow_mpls_probe: bool,
+    /// Assert that the selected interface is dedicated to this assessment
+    #[arg(long, required = true, action = clap::ArgAction::SetTrue)]
+    pub dedicated_interface: bool,
+    /// Shared helper selection and finite observation budgets
+    #[command(flatten)]
+    pub session: SessionArgs,
+}
+
+/// Explicit MPLS label stack and inner IPv4 endpoints for one Echo Request
+#[derive(Clone, Debug, Eq, Args, PartialEq)]
+pub struct MplsIcmpEchoProbeArgs {
+    /// Dedicated physical interface carrying the MPLS frame
+    #[arg(long, value_name = "INTERFACE", value_parser = interface_selector)]
+    pub interface: InterfaceSelector,
+    /// Directly connected unicast Ethernet destination
+    #[arg(long, value_name = "MAC", value_parser = mac_address)]
+    pub destination_mac: MacAddress,
+    /// One or two ordinary MPLS labels in outer-to-inner order
+    #[arg(long, value_name = "LABEL", required = true, num_args = 1..=2, value_parser = clap::value_parser!(u32).range(16..=1_048_575))]
+    pub label: Vec<u32>,
+    /// Select one IPv4 source assigned to the interface
+    #[arg(long, value_name = "IPV4", value_parser = ipv4_address)]
+    pub source_ip: Option<Ipv4Addr>,
+    /// Directly connected inner IPv4 destination
+    #[arg(long, value_name = "IPV4", value_parser = ipv4_address)]
+    pub destination_ip: Ipv4Addr,
+    /// ICMP Echo identifier
+    #[arg(long, default_value_t = 0x42)]
+    pub identifier: u16,
+    /// ICMP Echo sequence number
+    #[arg(long, default_value_t = 0x42)]
+    pub sequence: u16,
+    /// Acknowledge that an MPLS-labelled frame will be transmitted
+    #[arg(long, required = true, action = clap::ArgAction::SetTrue)]
+    pub allow_mpls_probe: bool,
+    /// Assert that the selected interface is dedicated to this assessment
+    #[arg(long, required = true, action = clap::ArgAction::SetTrue)]
+    pub dedicated_interface: bool,
+    /// Shared helper selection and finite observation budgets
+    #[command(flatten)]
+    pub session: SessionArgs,
 }
 
 /// Supported bounded IPv4 VRRP version 3 operations
@@ -73,6 +205,8 @@ pub struct VrrpObserveArgs {
 pub enum HsrpCommand {
     /// Observe HSRP version 1 messages without transmitting
     Observe(HsrpObserveArgs),
+    /// Send three priority-255 Coup messages and classify election responses
+    ClaimActive(HsrpClaimActiveArgs),
 }
 
 /// Scope and disclosure for an IPv4 HSRP version 1 observation
@@ -85,4 +219,62 @@ pub struct HsrpObserveArgs {
     /// Observe only this HSRP group number
     #[arg(long, value_name = "GROUP")]
     pub group: Option<u8>,
+}
+
+/// Explicit scope for one bounded `HSRPv1` Active-role claim
+#[derive(Clone, Eq, Args, PartialEq)]
+pub struct HsrpClaimActiveArgs {
+    /// Dedicated physical interface connected to the assessed segment
+    #[arg(long, value_name = "INTERFACE", value_parser = interface_selector)]
+    pub interface: InterfaceSelector,
+
+    /// Virtual IPv4 address claimed by the assessed HSRP group
+    #[arg(long, value_name = "IPV4", value_parser = ipv4_address)]
+    pub virtual_ip: Ipv4Addr,
+
+    /// Select one IPv4 source assigned to the interface
+    #[arg(long, value_name = "IPV4", value_parser = ipv4_address)]
+    pub source_ip: Option<Ipv4Addr>,
+
+    /// `HSRPv1` group number
+    #[arg(long, default_value_t = 0)]
+    pub group: u8,
+
+    /// Read a custom cleartext authentication field from an exact 1–8 byte file
+    ///
+    /// When omitted, the non-secret `cisco` protocol default is used. Custom
+    /// authentication is intentionally not accepted through process arguments.
+    #[arg(long, value_name = "PATH")]
+    pub authentication_file: Option<PathBuf>,
+
+    /// Acknowledge that the claim can change the active router election
+    #[arg(long)]
+    pub allow_active_claim: bool,
+
+    /// Assert that the selected interface is dedicated to this assessment
+    #[arg(long)]
+    pub dedicated_interface: bool,
+
+    /// Shared helper selection and finite observation budgets
+    #[command(flatten)]
+    pub session: SessionArgs,
+}
+
+impl fmt::Debug for HsrpClaimActiveArgs {
+    fn fmt(&self, output: &mut fmt::Formatter<'_>) -> fmt::Result {
+        output
+            .debug_struct("HsrpClaimActiveArgs")
+            .field("interface", &self.interface)
+            .field("virtual_ip", &self.virtual_ip)
+            .field("source_ip", &self.source_ip)
+            .field("group", &self.group)
+            .field(
+                "authentication_file",
+                &self.authentication_file.as_ref().map(|_| "[REDACTED]"),
+            )
+            .field("allow_active_claim", &self.allow_active_claim)
+            .field("dedicated_interface", &self.dedicated_interface)
+            .field("session", &self.session)
+            .finish()
+    }
 }

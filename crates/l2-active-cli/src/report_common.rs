@@ -1,6 +1,6 @@
 //! Shared collection quality and presentation for native operations
 
-use std::{fmt::Write as _, io};
+use std::{fmt, io};
 
 use l2_active::{Limits, NeighborStatus, RunSummary, StopReason};
 use l2_active_linux::{InterfaceSelector, VlanInfo};
@@ -18,6 +18,9 @@ mod tests;
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum SendMode {
     Single,
+    SendOnly,
+    Burst(u32),
+    BurstOrInterfaceDown(u32),
     Listen,
 }
 
@@ -47,24 +50,49 @@ pub fn outcome(
     }
 }
 
+pub const fn has_errors(summary: &RunSummary) -> bool {
+    summary.transport_error().is_some()
+        || summary.loss_error().is_some()
+        || summary.accounting_error().is_some()
+        || summary.backlog_error().is_some()
+}
+
 pub fn complete(summary: &RunSummary, mode: SendMode, close_error: Option<&io::Error>) -> bool {
-    let transmission_complete = match mode {
-        SendMode::Single => summary.sent_packets() == 1,
-        SendMode::Listen => !summary.send_attempted() && summary.sent_packets() == 0,
+    let base_ok = summary.total_received_packets().is_some()
+        && summary.total_received_bytes().is_some()
+        && !has_errors(summary)
+        && close_error.is_none();
+    if mode == SendMode::SendOnly {
+        // Send-only operations do not enter receive collection, so capture loss/backlog remain unset
+        return summary.stop_reason() == StopReason::Deadline
+            && summary.sent_packets() == 1
+            && base_ok;
+    }
+    let operation_complete = match mode {
+        SendMode::Single => {
+            summary.stop_reason() == StopReason::Deadline && summary.sent_packets() == 1
+        }
+        SendMode::Burst(expected) => {
+            summary.stop_reason() == StopReason::Deadline && summary.sent_packets() == expected
+        }
+        SendMode::BurstOrInterfaceDown(expected) => match summary.stop_reason() {
+            StopReason::Deadline => summary.sent_packets() == expected,
+            StopReason::InterfaceDown => summary.sent_packets() != 0,
+            _ => false,
+        },
+        SendMode::Listen => {
+            summary.stop_reason() == StopReason::Deadline
+                && !summary.send_attempted()
+                && summary.sent_packets() == 0
+        }
+        SendMode::SendOnly => false,
     };
-    summary.stop_reason() == StopReason::Deadline
-        && transmission_complete
+    operation_complete
         && summary.capture_loss() == Some(0)
         && summary.capture_backlog() == Some(false)
         && summary.truncated_packets() == 0
         && summary.unscoped_packets() == 0
-        && summary.total_received_packets().is_some()
-        && summary.total_received_bytes().is_some()
-        && summary.transport_error().is_none()
-        && summary.loss_error().is_none()
-        && summary.accounting_error().is_none()
-        && summary.backlog_error().is_none()
-        && close_error.is_none()
+        && base_ok
 }
 
 #[derive(Debug, Serialize)]
@@ -248,15 +276,25 @@ fn code_only_diagnostic(error: &io::Error) -> Diagnostic {
     }
 }
 
-pub fn frame_hex(bytes: &[u8]) -> Result<String, Error> {
-    let mut output = String::new();
-    output
-        .try_reserve_exact(bytes.len() * 2)
-        .map_err(|_| Error::Allocation)?;
-    for byte in bytes {
-        let _ = write!(output, "{byte:02x}");
+const fn hex_nibble(nibble: u8) -> u8 {
+    if nibble < 10 {
+        b'0' + nibble
+    } else {
+        b'a' + (nibble - 10)
     }
-    Ok(output)
+}
+
+pub fn frame_hex(bytes: &[u8]) -> Result<String, Error> {
+    let mut output = Vec::new();
+    let capacity = bytes.len().checked_mul(2).ok_or(Error::Allocation)?;
+    output
+        .try_reserve_exact(capacity)
+        .map_err(|_| Error::Allocation)?;
+    for &byte in bytes {
+        output.push(hex_nibble(byte >> 4));
+        output.push(hex_nibble(byte & 0x0f));
+    }
+    String::from_utf8(output).map_err(|_| Error::Allocation)
 }
 
 pub fn write_text_quality(
@@ -272,8 +310,8 @@ pub fn write_text_quality(
     writeln!(
         output,
         "Captured totals: {} packets, {} bytes; collection: {} packets, {} bytes",
-        optional_count(summary.total_received_packets()),
-        optional_count(summary.total_received_bytes()),
+        OptionalCount(summary.total_received_packets()),
+        OptionalCount(summary.total_received_bytes()),
         summary.received_packets(),
         summary.received_bytes()
     )
@@ -284,7 +322,7 @@ pub fn write_text_quality(
         summary.outbound_packets(),
         summary.truncated_packets(),
         summary.unscoped_packets(),
-        optional_count(summary.capture_loss()),
+        OptionalCount(summary.capture_loss()),
         match summary.capture_backlog() {
             Some(true) => "present",
             Some(false) => "none at sample",
@@ -320,8 +358,15 @@ pub fn write_text_quality(
     .map_err(Error::Output)
 }
 
-fn optional_count(value: Option<u64>) -> String {
-    value.map_or_else(|| "unavailable".to_owned(), |count| count.to_string())
+struct OptionalCount(Option<u64>);
+
+impl fmt::Display for OptionalCount {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self.0 {
+            Some(count) => write!(formatter, "{count}"),
+            None => formatter.write_str("unavailable"),
+        }
+    }
 }
 
 #[derive(Serialize)]
@@ -388,6 +433,7 @@ pub struct ProbeHeader<'a> {
     pub vlan: Option<VlanInfo>,
     pub limits: Limits,
     pub summary: &'a RunSummary,
+    pub send_mode: SendMode,
     pub close_error: Option<&'a io::Error>,
     pub limitation: &'static str,
 }
@@ -452,7 +498,7 @@ where
     );
     let outcome = outcome(
         header.summary,
-        SendMode::Single,
+        header.send_mode,
         header.evidence,
         header.close_error,
     );

@@ -91,6 +91,21 @@ impl<'a> Context<'a> {
         }
     }
 
+    pub(crate) const fn active(
+        interface: &'a InterfaceSelector,
+        vlan: Option<l2_active_linux::VlanInfo>,
+        limits: Limits,
+        close_error: Option<&'a io::Error>,
+    ) -> Self {
+        Self {
+            interface,
+            vlan,
+            limits,
+            close_error,
+            disclosure: Disclosure::OmitRaw,
+        }
+    }
+
     pub(crate) fn observation<T>(
         &self,
         frame: &CapturedFrame,
@@ -134,6 +149,41 @@ impl<'a> Context<'a> {
             close_error: self.close_error,
             // Raw frame opt-in never includes backend messages
             diagnostics: Diagnostics::CodesOnly,
+            send_mode: SendMode::Listen,
+        }
+    }
+
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "the report envelope keeps status, evidence, limits, observations, and send budget explicit"
+    )]
+    pub(crate) const fn active_claims<'report, T, D>(
+        &'report self,
+        name: &'static str,
+        status: &'static str,
+        evidence: Evidence,
+        limitation: &'static str,
+        summary: &'report RunSummary,
+        details: D,
+        observations: Vec<Observation<T>>,
+        expected_sends: u32,
+    ) -> Collection<'report, Observation<T>, D> {
+        Collection {
+            operation: Operation {
+                name,
+                status,
+                evidence,
+                limitation,
+            },
+            interface: self.interface,
+            vlan: self.vlan,
+            limits: self.limits,
+            summary,
+            observations,
+            details,
+            close_error: self.close_error,
+            diagnostics: Diagnostics::CodesOnly,
+            send_mode: SendMode::Burst(expected_sends),
         }
     }
 }
@@ -170,6 +220,7 @@ pub struct Collection<'a, T, D> {
     pub details: D,
     pub close_error: Option<&'a io::Error>,
     pub diagnostics: Diagnostics,
+    pub send_mode: SendMode,
 }
 
 impl<T: Serialize, D: Serialize> Collection<'_, T, D> {
@@ -180,7 +231,7 @@ impl<T: Serialize, D: Serialize> Collection<'_, T, D> {
     ) -> Result<ActiveOutcome, Error> {
         let outcome = report_common::outcome(
             self.summary,
-            SendMode::Listen,
+            self.send_mode,
             self.operation.evidence,
             self.close_error,
         );

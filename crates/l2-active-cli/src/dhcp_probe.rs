@@ -125,7 +125,7 @@ impl ProbeSpec for DhcpRunner<'_> {
 }
 
 #[cfg(target_os = "linux")]
-fn transaction() -> Result<std::num::NonZeroU32, Error> {
+pub fn transaction() -> Result<std::num::NonZeroU32, Error> {
     for _ in 0..8 {
         let mut bytes = [0_u8; 4];
         getrandom::fill(&mut bytes)

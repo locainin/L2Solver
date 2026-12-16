@@ -16,7 +16,7 @@ use serde::Serialize;
 use super::{
     ActiveOutcome, DhcpProbeArgs, Error, OutputFormat, format_mac,
     report_common::{
-        self, CapturedFrameView, Evidence, ProbeHeader, expected_match_label, map_entries,
+        self, CapturedFrameView, Evidence, ProbeHeader, SendMode, expected_match_label, map_entries,
     },
 };
 
@@ -71,6 +71,7 @@ pub fn write(
         vlan,
         limits: probe.limits(),
         summary: report.summary(),
+        send_mode: SendMode::Single,
         close_error,
         limitation: LIMITATION,
     };

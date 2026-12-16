@@ -14,6 +14,20 @@ use super::{ActiveOutcome, Error, OutputFormat};
 #[path = "../tests/cli/preflight.rs"]
 mod tests;
 
+pub fn require_acknowledgements(
+    disruptive: bool,
+    dedicated_interface: bool,
+    subject: &'static str,
+) -> Result<(), Error> {
+    if disruptive && dedicated_interface {
+        return Ok(());
+    }
+    Err(Error::Scope(std::io::Error::new(
+        std::io::ErrorKind::PermissionDenied,
+        format!("{subject} requires explicit acknowledgement and a dedicated interface"),
+    )))
+}
+
 pub fn discovery_deadline() -> Result<Instant, Error> {
     Instant::now()
         .checked_add(Duration::from_secs(2))

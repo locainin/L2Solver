@@ -154,6 +154,132 @@ pub trait ObserverSpec {
     ) -> Result<ActiveOutcome, Error>;
 }
 
+pub trait InterfaceProbe {
+    fn operation(&self) -> &'static str;
+    fn interface(&self) -> &InterfaceSelector;
+
+    #[cfg(target_os = "linux")]
+    type Plan;
+    #[cfg(target_os = "linux")]
+    type Report;
+
+    #[cfg(target_os = "linux")]
+    fn session(&self) -> &SessionArgs;
+
+    #[cfg(target_os = "linux")]
+    fn prepare(
+        &self,
+        info: &l2_active_linux::InterfaceInfo,
+        limits: Limits,
+    ) -> Result<Self::Plan, Error>;
+
+    #[cfg(target_os = "linux")]
+    fn open(
+        &self,
+        helper: &Path,
+        info: &l2_active_linux::InterfaceInfo,
+        plan: &Self::Plan,
+        deadline: Instant,
+        cancelled: &AtomicBool,
+    ) -> io::Result<HelperLink>;
+
+    #[cfg(target_os = "linux")]
+    fn collect(
+        &self,
+        plan: &Self::Plan,
+        link: &mut HelperLink,
+        cancelled: &AtomicBool,
+        deadline: Instant,
+    ) -> Result<Self::Report, RunError>;
+
+    #[cfg(target_os = "linux")]
+    fn write(
+        &self,
+        info: &l2_active_linux::InterfaceInfo,
+        plan: &Self::Plan,
+        report: &Self::Report,
+        close_error: Option<&io::Error>,
+        format: OutputFormat,
+        output: &mut impl Write,
+    ) -> Result<ActiveOutcome, Error>;
+}
+
+struct InterfaceRunner<'a, P>(&'a P);
+
+impl<P: InterfaceProbe> ProbeSpec for InterfaceRunner<'_, P> {
+    fn preflight(&self) -> Preflight<'_> {
+        Preflight::new(self.0.operation(), self.0.interface())
+    }
+
+    #[cfg(target_os = "linux")]
+    type Info = l2_active_linux::InterfaceInfo;
+    #[cfg(target_os = "linux")]
+    type Plan = P::Plan;
+    #[cfg(target_os = "linux")]
+    type Report = P::Report;
+
+    #[cfg(target_os = "linux")]
+    fn session(&self) -> &SessionArgs {
+        self.0.session()
+    }
+
+    #[cfg(target_os = "linux")]
+    fn discover(&self, lookup: Instant, cancelled: &AtomicBool) -> io::Result<Self::Info> {
+        l2_active_linux::discover_until(self.0.interface(), lookup, cancelled)
+    }
+
+    #[cfg(target_os = "linux")]
+    fn prepare(&self, info: &Self::Info, limits: Limits) -> Result<Self::Plan, Error> {
+        self.0.prepare(info, limits)
+    }
+
+    #[cfg(target_os = "linux")]
+    fn open(
+        &self,
+        helper: &Path,
+        info: &Self::Info,
+        plan: &Self::Plan,
+        deadline: Instant,
+        cancelled: &AtomicBool,
+    ) -> io::Result<HelperLink> {
+        self.0.open(helper, info, plan, deadline, cancelled)
+    }
+
+    #[cfg(target_os = "linux")]
+    fn collect(
+        &self,
+        plan: &Self::Plan,
+        link: &mut HelperLink,
+        cancelled: &AtomicBool,
+        deadline: Instant,
+    ) -> Result<Self::Report, RunError> {
+        self.0.collect(plan, link, cancelled, deadline)
+    }
+
+    #[cfg(target_os = "linux")]
+    fn write(
+        &self,
+        info: &Self::Info,
+        plan: &Self::Plan,
+        report: &Self::Report,
+        close_error: Option<&io::Error>,
+        format: OutputFormat,
+        output: &mut impl Write,
+    ) -> Result<ActiveOutcome, Error> {
+        self.0
+            .write(info, plan, report, close_error, format, output)
+    }
+}
+
+pub fn run_interface_probe(
+    spec: &impl InterfaceProbe,
+    format: OutputFormat,
+    cancelled: &AtomicBool,
+    output: &mut impl Write,
+) -> Result<ActiveOutcome, Error> {
+    run_probe(&InterfaceRunner(spec), format, cancelled, output)
+}
+
 pub fn run_probe(
     spec: &impl ProbeSpec,
     format: OutputFormat,
