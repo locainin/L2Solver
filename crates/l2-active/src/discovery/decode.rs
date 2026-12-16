@@ -41,36 +41,65 @@ pub(super) enum Content {
 }
 
 pub(super) fn decode(bytes: &[u8]) -> Option<Decoded> {
+    decode_with_lldp(bytes, |_, _, _| ()).0
+}
+
+/// Decode one discovery frame once, optionally letting callers inspect a valid decoded LLDP payload
+pub(super) fn decode_with_lldp<T>(
+    bytes: &[u8],
+    inspect_lldp: impl FnOnce([u8; 6], [u8; 6], &l2_codecs::LldpFrame<'_>) -> T,
+) -> (Option<Decoded>, Option<T>) {
     let Ok(frame) = l2_core::decode(bytes) else {
-        return malformed_cdp_envelope(bytes);
+        return (malformed_cdp_envelope(bytes), None);
     };
     // Tagged discovery traffic is outside the selected untagged link scope
     if !frame.vlan_tags.is_empty() {
-        return None;
+        return (None, None);
     }
+    let [first, ..] = frame.source;
+    let valid_sender = frame.source != [0; 6] && first & 1 == 0;
+    let mut inspected = None;
     let (protocol, content) = match (frame.field, frame.destination) {
         (FrameField::EtherType(0x88cc), LLDP_NEAREST | LLDP_NON_TPMR | LLDP_CUSTOMER) => {
-            (DiscoveryProtocol::Lldp, decode_lldp(frame.payload))
+            let content = match l2_codecs::decode_lldp(frame.payload) {
+                Ok(lldp) => {
+                    // Suppress MED/DCBX peer inspection when the Ethernet source MAC is invalid
+                    if valid_sender {
+                        inspected = Some(inspect_lldp(frame.source, frame.destination, &lldp));
+                    }
+                    lldp_identity(&lldp).map_or(Content::Malformed, Content::Valid)
+                }
+                Err(
+                    l2_codecs::DecodeError::TooManyTlvs { .. }
+                    | l2_codecs::DecodeError::FrameTooLong { .. },
+                ) => Content::LimitExceeded,
+                Err(_) => Content::Malformed,
+            };
+            (DiscoveryProtocol::Lldp, content)
         }
         (FrameField::Length(_), CDP_DESTINATION) => {
-            let payload = frame.payload.strip_prefix(&CDP_SNAP)?;
+            let Some(payload) = frame.payload.strip_prefix(&CDP_SNAP) else {
+                return (None, None);
+            };
             (DiscoveryProtocol::Cdp, decode_cdp(payload))
         }
-        _ => return None,
+        _ => return (None, None),
     };
-    let [first, ..] = frame.source;
     // Preserve recognizable frames with invalid senders as malformed evidence
-    let content = if frame.source == [0; 6] || first & 1 != 0 {
-        Content::Malformed
-    } else {
+    let content = if valid_sender {
         content
+    } else {
+        Content::Malformed
     };
-    Some(Decoded {
-        protocol,
-        source_mac: frame.source,
-        destination_mac: frame.destination,
-        content,
-    })
+    (
+        Some(Decoded {
+            protocol,
+            source_mac: frame.source,
+            destination_mac: frame.destination,
+            content,
+        }),
+        inspected,
+    )
 }
 
 fn malformed_cdp_envelope(bytes: &[u8]) -> Option<Decoded> {
@@ -81,17 +110,6 @@ fn malformed_cdp_envelope(bytes: &[u8]) -> Option<Decoded> {
         destination_mac: CDP_DESTINATION,
         content: Content::Malformed,
     })
-}
-
-fn decode_lldp(payload: &[u8]) -> Content {
-    match l2_codecs::decode_lldp(payload) {
-        Ok(frame) => lldp_identity(&frame).map_or(Content::Malformed, Content::Valid),
-        Err(
-            l2_codecs::DecodeError::TooManyTlvs { .. }
-            | l2_codecs::DecodeError::FrameTooLong { .. },
-        ) => Content::LimitExceeded,
-        Err(_) => Content::Malformed,
-    }
 }
 
 fn lldp_identity(frame: &l2_codecs::LldpFrame<'_>) -> Option<IdentityFields> {

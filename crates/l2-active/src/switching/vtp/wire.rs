@@ -46,6 +46,7 @@ fn decode(source: [u8; 6], payload: &[u8]) -> VtpEvidence {
                             mtu: vlan.mtu,
                             said: vlan.said,
                             name: vlan.name,
+                            tlvs: vlan.tlvs,
                         })
                         .collect(),
                 },
