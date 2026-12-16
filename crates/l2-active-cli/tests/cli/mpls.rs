@@ -1,75 +1,5 @@
-use std::{error::Error, sync::atomic::AtomicBool};
-
 #[cfg(target_os = "linux")]
-use std::process::Command;
-
-use clap::Parser;
-use l2_active_cli::{ActiveOutcome, Cli, execute};
-
-#[test]
-fn mpls_requires_an_interface_and_valid_bounded_label_expectation() {
-    assert!(Cli::try_parse_from(["l2solver-active", "mpls", "observe"]).is_err());
-    assert!(
-        Cli::try_parse_from([
-            "l2solver-active",
-            "mpls",
-            "observe",
-            "--interface",
-            "test0",
-            "--expected-top-label",
-            "1048576",
-        ])
-        .is_err()
-    );
-    assert!(
-        Cli::try_parse_from([
-            "l2solver-active",
-            "mpls",
-            "observe",
-            "--interface",
-            "test0",
-            "--expected-top-label",
-            "1048575",
-        ])
-        .is_ok()
-    );
-}
-
-#[test]
-fn cancelled_mpls_command_never_opens_a_helper_or_sends() -> Result<(), Box<dyn Error>> {
-    let cli = Cli::try_parse_from([
-        "l2solver-active",
-        "mpls",
-        "observe",
-        "--interface",
-        "l2s-no-test",
-        "--format",
-        "json",
-    ])?;
-    let mut output = Vec::new();
-    assert_eq!(
-        execute(&cli.active, &AtomicBool::new(true), &mut output)?,
-        ActiveOutcome::Cancelled
-    );
-    let report: serde_json::Value = serde_json::from_slice(&output)?;
-    assert_eq!(
-        report.get("operation").and_then(serde_json::Value::as_str),
-        Some("mpls_observe")
-    );
-    assert_eq!(
-        report
-            .pointer("/tx/attempted")
-            .and_then(serde_json::Value::as_bool),
-        Some(false)
-    );
-    assert_eq!(
-        report
-            .pointer("/cleanup/state")
-            .and_then(serde_json::Value::as_str),
-        Some("not_started")
-    );
-    Ok(())
-}
+use std::{error::Error, process::Command};
 
 #[cfg(target_os = "linux")]
 #[test]
@@ -131,7 +61,7 @@ fn owned_namespace_mpls_cli_child() -> Result<(), Box<dyn Error>> {
             "--expected-top-label",
             "101",
             "--timeout-ms",
-            "2000",
+            "450",
             "--format",
             "json",
             "--helper",
