@@ -42,7 +42,14 @@ def verify():
         links = ns.links()
         base = {"lo", ns.SOURCE, ns.PEER}
         vlan = {"l2bridge0", "l2ctrl0", "l2test0", "l2peer37", "l2peer38"}
-        if set(links) not in (base, base | vlan) or set(os.listdir("/sys/class/net")) != set(links):
+        key_relay = {"l2supp0", "l2suppp0"}
+        key_relay_enabled = (
+            os.environ.get("L2_ACTIVE_CLI_TEST_CHILD") == "eapol-key-relay"
+            and os.environ.get("L2_TEST_EAPOL_KEY_AUTH_INTERFACE") == ns.SOURCE
+            and os.environ.get("L2_TEST_EAPOL_KEY_SUPP_INTERFACE") == "l2supp0"
+        )
+        allowed = (base, base | vlan, base | key_relay) if key_relay_enabled else (base, base | vlan)
+        if set(links) not in allowed or set(os.listdir("/sys/class/net")) != set(links):
             raise RuntimeError("unexpected interface inventory")
         parents = {ns.SOURCE: ns.PEER, ns.PEER: ns.SOURCE}
         kinds = {ns.SOURCE: "veth", ns.PEER: "veth"}
@@ -50,6 +57,9 @@ def verify():
             kinds.update({"l2bridge0": "bridge", **{name: "vlan" for name in vlan - {"l2bridge0"}}})
             parents.update({"l2ctrl0": ns.SOURCE, "l2test0": ns.SOURCE,
                             "l2peer37": ns.PEER, "l2peer38": ns.PEER})
+        if set(links) == base | key_relay:
+            kinds.update({name: "veth" for name in key_relay})
+            parents.update({"l2supp0": "l2suppp0", "l2suppp0": "l2supp0"})
         for name, kind in kinds.items():
             if links[name].get("linkinfo", {}).get("info_kind") != kind:
                 raise RuntimeError("unexpected interface kind")

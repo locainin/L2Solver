@@ -147,7 +147,7 @@ fn observe_fixture(protocol: &str, prefix: &str, group: &str) -> Result<(), Box<
             "--interface",
             &interface,
             "--timeout-ms",
-            "2000",
+            "450",
             "--format",
             "json",
             "--helper",

@@ -33,6 +33,66 @@ fn real_vtp_cli_observes_claims_without_transmission_or_raw_disclosure()
 }
 
 #[test]
+fn real_vtp_cli_requests_and_acquires_a_complete_database() -> Result<(), Box<dyn Error>> {
+    if crate::namespace::child_mode("vtp-acquire")? {
+        let interface = std::env::var("L2_TEST_VTP_ACQUIRE_INTERFACE")?;
+        let (report, text) = crate::namespace::run_cli_json(
+            &[
+                "vtp",
+                "acquire",
+                "--interface",
+                &interface,
+                "--peer-mac",
+                "02:00:00:00:00:02",
+                "--domain",
+                "PRIVATE-DOMAIN",
+                "--allow-database-request",
+                "--dedicated-interface",
+            ],
+            "800",
+        )?;
+        assert_eq!(
+            crate::json_str(&report, "/operation")?,
+            "vtp_database_acquire"
+        );
+        assert_eq!(crate::json_str(&report, "/status")?, "database_acquired");
+        assert_eq!(crate::json_str(&report, "/completion")?, "complete");
+        assert_eq!(crate::json_u64(&report, "/tx/accepted_packets")?, 1);
+        assert!(!crate::json_bool(&report, "/tx/delivery_confirmed")?);
+        assert!(crate::json_bool(&report, "/cleanup/confirmed")?);
+        assert_eq!(
+            crate::json_u64(&report, "/snapshot/revision")?,
+            0x0102_0304_u64
+        );
+        assert_eq!(
+            crate::json_array(&report, "/snapshot/vlans")?
+                .iter()
+                .filter_map(|vlan| vlan.get("id").and_then(serde_json::Value::as_u64))
+                .collect::<Vec<_>>(),
+            [37, 84]
+        );
+        for private in ["DIGEST-SECRET", "PADDING-SECRET", "frame_hex", "md5_digest"] {
+            assert!(
+                !text.contains(private),
+                "private VTP bytes leaked into output"
+            );
+        }
+        return Ok(());
+    }
+    crate::namespace::run_veth_fixture(
+        "../l2-active/tests/switching/fixtures/vtp_acquire_veth.py",
+        "vtp-acquire",
+        "switching::real_vtp_cli_requests_and_acquires_a_complete_database",
+        &[],
+        &[
+            "vtp_request_captured=true database_delivered=true",
+            "cleanup_confirmed=true",
+        ],
+    )?;
+    Ok(())
+}
+
+#[test]
 fn real_isl_cli_observes_claims_without_transmission_or_raw_disclosure()
 -> Result<(), Box<dyn Error>> {
     if crate::namespace::child_mode("isl")? {
@@ -116,7 +176,7 @@ fn observe(
             "--interface",
             &interface,
             "--timeout-ms",
-            "2000",
+            "450",
             "--format",
             "json",
             "--helper",

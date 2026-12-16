@@ -3,6 +3,7 @@ use std::{
     ffi::OsStr,
     path::PathBuf,
     process::{Command, Output},
+    sync::OnceLock,
 };
 
 /// Build the helper from the same workspace and return Cargo's artifact path
@@ -56,11 +57,17 @@ pub fn build_helper(cargo: &OsStr) -> Result<PathBuf, Box<dyn Error>> {
 /// # Errors
 /// Returns an error when building the helper fails
 pub fn matching_helper() -> Result<PathBuf, Box<dyn Error>> {
+    static BUILT_HELPER: OnceLock<Result<PathBuf, String>> = OnceLock::new();
     if let Some(path) = std::env::var_os("L2_TEST_ACTIVE_HELPER") {
         return Ok(PathBuf::from(path));
     }
-    let cargo = std::env::var_os("CARGO").unwrap_or_else(|| "cargo".into());
-    build_helper(&cargo)
+    match BUILT_HELPER.get_or_init(|| {
+        let cargo = std::env::var_os("CARGO").unwrap_or_else(|| "cargo".into());
+        build_helper(&cargo).map_err(|error| error.to_string())
+    }) {
+        Ok(path) => Ok(path.clone()),
+        Err(error) => Err(error.clone().into()),
+    }
 }
 
 /// Build the command selected by the test environment
@@ -210,4 +217,91 @@ pub fn memberships(index: u32, group: &str) -> Result<u32, Box<dyn Error>> {
         }
     }
     Ok(0)
+}
+
+/// Run an isolated Python veth fixture, assert success, and return stdout
+///
+/// # Errors
+/// Returns an error when building the helper or running the fixture fails
+///
+/// # Panics
+/// Panics when the fixture exits non-zero or omits a required marker
+pub fn run_veth_fixture(
+    fixture_rel: &str,
+    mode: &str,
+    test: &str,
+    extra_env: &[(&str, &str)],
+    markers: &[&str],
+) -> Result<String, Box<dyn Error>> {
+    let helper = matching_helper()?;
+    let fixture = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join(fixture_rel);
+    let mut cmd = Command::new("python3");
+    cmd.arg(fixture)
+        .arg("--")
+        .arg(std::env::current_exe()?)
+        .args(["--exact", test])
+        .env("L2_ACTIVE_CLI_TEST_CHILD", mode)
+        .env("L2_TEST_ACTIVE_HELPER", helper);
+    for (key, value) in extra_env {
+        cmd.env(key, value);
+    }
+    let output = cmd.output()?;
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let stdout = String::from_utf8(output.stdout)?;
+    for marker in markers {
+        assert!(
+            stdout.contains(marker),
+            "missing marker `{marker}` in stdout: {stdout}"
+        );
+    }
+    Ok(stdout)
+}
+
+/// Run the active CLI inside a namespace child and return its parsed JSON report and raw stdout
+///
+/// # Errors
+/// Returns an error when the helper env var is missing or the CLI output is not valid UTF-8/JSON
+///
+/// # Panics
+/// Panics when the CLI exits with a non-zero status
+pub fn run_cli_json(
+    args: &[&str],
+    timeout_ms: &str,
+) -> Result<(serde_json::Value, String), Box<dyn Error>> {
+    let helper = std::env::var_os("L2_TEST_ACTIVE_HELPER").ok_or("missing helper")?;
+    let output = command()
+        .args(args)
+        .args(["--timeout-ms", timeout_ms, "--format", "json", "--helper"])
+        .arg(helper)
+        .output()?;
+    assert_eq!(
+        output.status.code(),
+        Some(0),
+        "stdout={} stderr={}",
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr),
+    );
+    let text = String::from_utf8(output.stdout)?;
+    let report: serde_json::Value = serde_json::from_str(&text)?;
+    Ok((report, text))
+}
+
+/// Encode bytes as lowercase hex for passing fixtures over environment variables
+#[must_use]
+pub fn hex_encode(bytes: &[u8]) -> String {
+    let mut value = String::with_capacity(bytes.len() * 2);
+    for &byte in bytes {
+        for nibble in [byte >> 4, byte & 0x0f] {
+            value.push(char::from(if nibble < 10 {
+                b'0' + nibble
+            } else {
+                b'a' + nibble - 10
+            }));
+        }
+    }
+    value
 }
