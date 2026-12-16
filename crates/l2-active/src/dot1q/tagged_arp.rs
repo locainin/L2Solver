@@ -1,11 +1,23 @@
 //! Prepare a finite tagged ARP claim and its exact restoration frame
 
-use std::{fmt, net::Ipv4Addr};
+use std::{
+    fmt,
+    net::Ipv4Addr,
+    sync::atomic::AtomicBool,
+    time::{Duration, Instant},
+};
 
 use l2_core::{EthernetFrame, FrameField, TPID_8021Q, VlanTag};
 use l2_onpath::MacAddress;
 
-use crate::{Limits, validate_ipv4_target};
+use crate::{
+    ActiveLink, Limits, RunError, RunSummary,
+    session::{deadline_for, run_cleanup_sequence_until},
+    validate_ipv4_target,
+};
+
+/// Fixed delay between the directed claim and mandatory restoration
+pub const TAGGED_ARP_INTERVAL: Duration = Duration::from_millis(100);
 
 const FRAME_LEN: usize = 60;
 
@@ -21,6 +33,8 @@ pub enum TaggedArpPlanError {
     SameAddress,
     /// The assessor, legitimate owner, and assessed target require distinct MAC identities
     SameIdentity,
+    /// Timeout cannot fit the mandatory restoration delay
+    ScheduleExceedsTimeout,
     /// The shared Ethernet encoder rejected a frame
     Encode(l2_core::EncodeError),
 }
@@ -40,6 +54,9 @@ impl fmt::Display for TaggedArpPlanError {
             Self::SameIdentity => {
                 output.write_str("assessor, legitimate owner, and assessed target MACs must differ")
             }
+            Self::ScheduleExceedsTimeout => {
+                output.write_str("tagged ARP restoration cannot finish before the timeout")
+            }
             Self::Encode(error) => write!(output, "cannot encode tagged ARP frame: {error}"),
         }
     }
@@ -49,9 +66,11 @@ impl std::error::Error for TaggedArpPlanError {
     fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
         match self {
             Self::Encode(error) => Some(error),
-            Self::InvalidVlan | Self::InvalidAddress | Self::SameAddress | Self::SameIdentity => {
-                None
-            }
+            Self::InvalidVlan
+            | Self::InvalidAddress
+            | Self::SameAddress
+            | Self::SameIdentity
+            | Self::ScheduleExceedsTimeout => None,
         }
     }
 }
@@ -102,6 +121,9 @@ impl TaggedArpAssessment {
             || legitimate_owner_mac == target_mac
         {
             return Err(TaggedArpPlanError::SameIdentity);
+        }
+        if limits.timeout() < TAGGED_ARP_INTERVAL {
+            return Err(TaggedArpPlanError::ScheduleExceedsTimeout);
         }
 
         // The claim names the assessor as owner; restoration names the known legitimate owner.
@@ -188,6 +210,39 @@ impl TaggedArpAssessment {
     #[must_use]
     pub const fn limits(&self) -> Limits {
         self.limits
+    }
+
+    /// Send the claim and mandatory restoration under the configured timeout
+    ///
+    /// # Errors
+    /// Returns a bounded transport, accounting, or deadline error
+    pub fn run(
+        &self,
+        link: &mut impl ActiveLink,
+        cancelled: &AtomicBool,
+    ) -> Result<RunSummary, RunError> {
+        self.run_until(link, cancelled, deadline_for(self.limits)?)
+    }
+
+    /// Send the complete sequence under one shared absolute deadline
+    ///
+    /// # Errors
+    /// Returns a bounded transport, accounting, or deadline error
+    pub fn run_until(
+        &self,
+        link: &mut impl ActiveLink,
+        cancelled: &AtomicBool,
+        deadline: Instant,
+    ) -> Result<RunSummary, RunError> {
+        run_cleanup_sequence_until(
+            link,
+            &[self.claim_frame.as_slice()],
+            self.restoration_frame.as_slice(),
+            TAGGED_ARP_INTERVAL,
+            self.limits,
+            cancelled,
+            deadline,
+        )
     }
 }
 

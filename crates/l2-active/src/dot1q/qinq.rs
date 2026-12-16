@@ -87,11 +87,16 @@ impl QinQTag {
         self.dei
     }
 
+    /// Return the exact Tag Control Information value placed on the wire
+    #[must_use]
+    pub const fn tci(self) -> u16 {
+        ((self.pcp as u16) << 13) | ((self.dei as u16) << 12) | self.vlan
+    }
+
     const fn wire(self) -> VlanTag {
         VlanTag {
             tpid: self.tpid.wire(),
-            // Construction limits PCP to three bits, so this widening cast is lossless
-            tci: ((self.pcp as u16) << 13) | ((self.dei as u16) << 12) | self.vlan,
+            tci: self.tci(),
         }
     }
 }
@@ -148,6 +153,8 @@ pub enum QinQPlanError {
     InvalidMatrix,
     /// Signing the authenticated canary failed
     Key(l2_canary::KeyError),
+    /// The fixed payload does not contain the supplied typed canary identity
+    InvalidPayload,
     /// Ethernet encoding failed
     Encode(l2_core::EncodeError),
 }
@@ -166,6 +173,9 @@ impl fmt::Display for QinQPlanError {
                 output.write_str("QinQ matrix requires one through eight unique cells")
             }
             Self::Key(error) => write!(output, "cannot authenticate QinQ canary: {error}"),
+            Self::InvalidPayload => {
+                output.write_str("QinQ canary payload does not match its typed identity")
+            }
             Self::Encode(error) => write!(output, "cannot encode QinQ canary: {error}"),
         }
     }
@@ -179,7 +189,8 @@ impl std::error::Error for QinQPlanError {
             Self::InvalidVlan
             | Self::InvalidPcp
             | Self::InvalidDestination
-            | Self::InvalidMatrix => None,
+            | Self::InvalidMatrix
+            | Self::InvalidPayload => None,
         }
     }
 }
@@ -221,6 +232,7 @@ pub struct ProviderQinQProbe {
     source_mac: MacAddress,
     destination: [u8; 6],
     stack: QinQStack,
+    canary_identity: CanaryIdentity,
     payload: [u8; WIRE_LEN],
     limits: Limits,
     frame: Vec<u8>,
@@ -240,7 +252,14 @@ impl ProviderQinQProbe {
         limits: Limits,
     ) -> Result<Self, QinQPlanError> {
         let payload = l2_canary::encode(canary, key).map_err(QinQPlanError::Key)?;
-        Self::from_payload(source_mac, destination, stack, payload, limits)
+        Self::from_authenticated_payload(
+            source_mac,
+            destination,
+            stack,
+            canary.identity(),
+            payload,
+            limits,
+        )
     }
 
     /// Reconstruct the exact frame from an already authenticated payload
@@ -251,6 +270,55 @@ impl ProviderQinQProbe {
         source_mac: MacAddress,
         destination: [u8; 6],
         stack: QinQStack,
+        payload: [u8; WIRE_LEN],
+        limits: Limits,
+    ) -> Result<Self, QinQPlanError> {
+        let canary_identity = crate::wire::structural_canary(&payload)
+            .map(l2_onpath::Canary::identity)
+            .ok_or(QinQPlanError::InvalidPayload)?;
+        Self::build(
+            source_mac,
+            destination,
+            stack,
+            canary_identity,
+            payload,
+            limits,
+        )
+    }
+
+    /// Reconstruct one exact frame from a fixed authenticated payload and typed identity
+    ///
+    /// This boundary lets a privileged helper validate the fixed canary envelope while encoding
+    /// the Ethernet and VLAN headers independently.
+    ///
+    /// # Errors
+    /// Rejects an invalid destination, payload identity mismatch, or Ethernet encoding failure
+    pub fn from_authenticated_payload(
+        source_mac: MacAddress,
+        destination: [u8; 6],
+        stack: QinQStack,
+        canary_identity: CanaryIdentity,
+        payload: [u8; WIRE_LEN],
+        limits: Limits,
+    ) -> Result<Self, QinQPlanError> {
+        if !crate::wire::valid_canary_payload(&payload, canary_identity) {
+            return Err(QinQPlanError::InvalidPayload);
+        }
+        Self::build(
+            source_mac,
+            destination,
+            stack,
+            canary_identity,
+            payload,
+            limits,
+        )
+    }
+
+    fn build(
+        source_mac: MacAddress,
+        destination: [u8; 6],
+        stack: QinQStack,
+        canary_identity: CanaryIdentity,
         payload: [u8; WIRE_LEN],
         limits: Limits,
     ) -> Result<Self, QinQPlanError> {
@@ -273,6 +341,7 @@ impl ProviderQinQProbe {
             source_mac,
             destination,
             stack,
+            canary_identity,
             payload,
             limits,
             frame,
@@ -316,10 +385,22 @@ impl ProviderQinQProbe {
         self.stack
     }
 
+    /// Return the typed identity bound into the authenticated payload
+    #[must_use]
+    pub const fn canary_identity(&self) -> CanaryIdentity {
+        self.canary_identity
+    }
+
     /// Return the authenticated payload
     #[must_use]
     pub const fn payload(&self) -> &[u8; WIRE_LEN] {
         &self.payload
+    }
+
+    /// Return the admitted deadline and receive budgets
+    #[must_use]
+    pub const fn limits(&self) -> Limits {
+        self.limits
     }
 }
 
@@ -351,6 +432,42 @@ impl ProviderQinQMonitor {
             stack,
             limits,
         }
+    }
+
+    /// Return the receive-side physical MAC identity
+    #[must_use]
+    pub const fn receiver_mac(&self) -> MacAddress {
+        self.receiver_mac
+    }
+
+    /// Return the authenticated canary identity
+    #[must_use]
+    pub const fn identity(&self) -> CanaryIdentity {
+        self.identity
+    }
+
+    /// Return the exact canary sequence expected by this cell
+    #[must_use]
+    pub const fn sequence(&self) -> u64 {
+        self.sequence
+    }
+
+    /// Return the exact canary nonce expected by this cell
+    #[must_use]
+    pub const fn nonce(&self) -> [u8; l2_canary::NONCE_LEN] {
+        self.nonce
+    }
+
+    /// Return the exact transmitted tag stack
+    #[must_use]
+    pub const fn stack(&self) -> QinQStack {
+        self.stack
+    }
+
+    /// Return the admitted deadline and receive budgets
+    #[must_use]
+    pub const fn limits(&self) -> Limits {
+        self.limits
     }
 
     /// Collect until one exact HMAC-authenticated transformation is observed

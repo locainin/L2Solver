@@ -8,4 +8,4 @@ pub use qinq::{
     ProviderQinQProbe, ProviderQinQReport, QinQPlanError, QinQStack, QinQTag, QinQTpid,
     QinQTransformation,
 };
-pub use tagged_arp::{TaggedArpAssessment, TaggedArpPlanError};
+pub use tagged_arp::{TAGGED_ARP_INTERVAL, TaggedArpAssessment, TaggedArpPlanError};

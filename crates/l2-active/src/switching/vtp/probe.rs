@@ -13,14 +13,15 @@ use l2_onpath::MacAddress;
 use md5::{Digest, Md5};
 
 use crate::{
-    ActiveLink, Limits, RunError,
+    ActiveLink, Limits, RunError, RunSummary,
     session::{
         CollectAction, MAX_OBSERVATIONS, collect_burst_until, collect_sequence_until, deadline_for,
+        run_listen_until, send_only_until,
     },
     wire::{is_printable_ascii, valid_vlan, zero_pad},
 };
 
-use super::{VtpObservation, VtpReport, wire};
+use super::{VtpEvidence, VtpMessage, VtpObservation, VtpReport, wire};
 
 /// Fixed advertisement count for one VTP add-one-VLAN assessment
 pub const VTP_ADD_SENDS: u8 = 3;
@@ -205,29 +206,7 @@ impl VtpEthernetVlan {
         name: &[u8],
         tlvs: &[VtpVlanTlv],
     ) -> Result<Self, VtpProbeError> {
-        if !valid_vlan(id)
-            || name.is_empty()
-            || name.len() > MAX_VLAN_NAME
-            || tlvs.len() > VTP_MAX_TLVS
-        {
-            return Err(VtpProbeError::InvalidDatabase);
-        }
-        let extension_len = tlvs.iter().try_fold(0_usize, |total, tlv| {
-            if tlv.values.len() > usize::from(u8::MAX) {
-                return None;
-            }
-            total.checked_add(2 + tlv.values.len() * 2)
-        });
-        let Some(extension_len) = extension_len else {
-            return Err(VtpProbeError::InvalidDatabase);
-        };
-        let record_len = 12_usize
-            .checked_add(name.len().div_ceil(4) * 4)
-            .and_then(|length| length.checked_add(extension_len))
-            .ok_or(VtpProbeError::InvalidDatabase)?;
-        if record_len > usize::from(u8::MAX) {
-            return Err(VtpProbeError::InvalidDatabase);
-        }
+        validate_vlan_fields(id, name, tlvs)?;
         Ok(Self {
             id,
             status,
@@ -236,6 +215,27 @@ impl VtpEthernetVlan {
             said,
             name: name.to_vec(),
             tlvs: tlvs.to_vec(),
+        })
+    }
+
+    fn from_parts(
+        id: u16,
+        status: u8,
+        vlan_type: u8,
+        mtu: u16,
+        said: u32,
+        name: Vec<u8>,
+        tlvs: Vec<VtpVlanTlv>,
+    ) -> Result<Self, VtpProbeError> {
+        validate_vlan_fields(id, &name, &tlvs)?;
+        Ok(Self {
+            id,
+            status,
+            vlan_type,
+            mtu,
+            said,
+            name,
+            tlvs,
         })
     }
 
@@ -369,10 +369,6 @@ impl VtpDatabaseAcquisitionPlan {
     /// Rejects a non-Summary frame, invalid version/domain, or follower count above the VLAN
     /// record budget
     pub fn from_summary(source_mac: MacAddress, summary: &VtpFrame) -> Result<Self, VtpProbeError> {
-        let version = VtpVersion::try_from(summary.version)?;
-        if !is_printable_ascii(&summary.domain, 1, MAX_DOMAIN) {
-            return Err(VtpProbeError::InvalidDomain);
-        }
         let VtpKind::Summary {
             revision,
             followers,
@@ -381,24 +377,71 @@ impl VtpDatabaseAcquisitionPlan {
         else {
             return Err(VtpProbeError::AcquisitionMismatch);
         };
-        if *followers == 0 {
+        Self::from_summary_parts(
+            source_mac,
+            summary.version,
+            &summary.domain,
+            *revision,
+            *followers,
+        )
+    }
+
+    /// Plan from one structurally checked observation without exposing retained raw bytes
+    ///
+    /// # Errors
+    /// Applies the same version, domain, kind, and follower bounds as [`Self::from_summary`]
+    pub fn from_message(message: &VtpMessage) -> Result<Self, VtpProbeError> {
+        let super::VtpMessageKind::Summary {
+            revision,
+            followers,
+            ..
+        } = message.kind()
+        else {
+            return Err(VtpProbeError::AcquisitionMismatch);
+        };
+        let source_mac = MacAddress::new(message.source_mac())
+            .map_err(|_| VtpProbeError::AcquisitionMismatch)?;
+        Self::from_summary_parts(
+            source_mac,
+            message.version(),
+            message.domain(),
+            *revision,
+            *followers,
+        )
+    }
+
+    fn from_summary_parts(
+        source_mac: MacAddress,
+        version: u8,
+        domain: &[u8],
+        revision: u32,
+        followers: u8,
+    ) -> Result<Self, VtpProbeError> {
+        let version = VtpVersion::try_from(version)?;
+        if !is_printable_ascii(domain, 1, MAX_DOMAIN) {
+            return Err(VtpProbeError::InvalidDomain);
+        }
+        if followers == 0 {
             return Ok(Self::Request {
                 source_mac,
                 version,
-                domain: summary.domain.clone(),
-                revision: *revision,
+                domain: domain.to_vec(),
+                revision,
                 start_value: 1,
             });
         }
-        if usize::from(*followers) > VTP_MAX_VLANS {
+        if revision == 0 {
+            return Err(VtpProbeError::InvalidRevision);
+        }
+        if usize::from(followers) > VTP_MAX_VLANS {
             return Err(VtpProbeError::InvalidDatabase);
         }
         Ok(Self::Collect(VtpDatabaseAcquisition {
             source_mac,
             version,
-            domain: summary.domain.clone(),
-            revision: *revision,
-            subsets: vec![None; usize::from(*followers)],
+            domain: domain.to_vec(),
+            revision,
+            subsets: vec![None; usize::from(followers)],
             received: 0,
         }))
     }
@@ -426,12 +469,6 @@ impl VtpDatabaseAcquisition {
         source_mac: MacAddress,
         subset: &VtpFrame,
     ) -> Result<Option<VtpDatabaseSnapshot>, VtpProbeError> {
-        if source_mac != self.source_mac
-            || VtpVersion::try_from(subset.version)? != self.version
-            || subset.domain != self.domain
-        {
-            return Err(VtpProbeError::AcquisitionMismatch);
-        }
         let VtpKind::Subset {
             revision,
             sequence,
@@ -440,38 +477,169 @@ impl VtpDatabaseAcquisition {
         else {
             return Err(VtpProbeError::AcquisitionMismatch);
         };
-        let index = usize::from(*sequence)
-            .checked_sub(1)
-            .ok_or(VtpProbeError::AcquisitionMismatch)?;
-        if *revision != self.revision {
-            return Err(VtpProbeError::AcquisitionMismatch);
-        }
-        let slot = self
-            .subsets
-            .get_mut(index)
-            .ok_or(VtpProbeError::AcquisitionMismatch)?;
-        if slot.is_some() {
-            return Err(VtpProbeError::AcquisitionMismatch);
-        }
+        let index = self.validate_subset_header(
+            source_mac,
+            subset.version,
+            &subset.domain,
+            *revision,
+            *sequence,
+        )?;
         let decoded = vlans
             .iter()
             .map(VtpEthernetVlan::from_record)
             .collect::<Result<Vec<_>, _>>()?;
-        *slot = Some(decoded);
-        self.received += 1;
-        if self.received != self.subsets.len() {
+        self.commit_subset(index, decoded)
+    }
+
+    /// Accept one structurally checked observed Subset
+    ///
+    /// # Errors
+    /// Applies the same pinned source, revision, sequence, and database checks as
+    /// [`Self::accept_subset`]
+    pub fn accept_message(
+        &mut self,
+        message: &VtpMessage,
+    ) -> Result<Option<VtpDatabaseSnapshot>, VtpProbeError> {
+        let super::VtpMessageKind::Subset {
+            revision,
+            sequence,
+            vlans,
+        } = message.kind()
+        else {
+            return Err(VtpProbeError::AcquisitionMismatch);
+        };
+        let source_mac = MacAddress::new(message.source_mac())
+            .map_err(|_| VtpProbeError::AcquisitionMismatch)?;
+        let index = self.validate_subset_header(
+            source_mac,
+            message.version(),
+            message.domain(),
+            *revision,
+            *sequence,
+        )?;
+        let decoded = vlans
+            .iter()
+            .map(vlan_from_observed)
+            .collect::<Result<Vec<_>, _>>()?;
+        self.commit_subset(index, decoded)
+    }
+
+    fn accept_owned_message(
+        &mut self,
+        message: VtpMessage,
+    ) -> Result<Option<VtpDatabaseSnapshot>, VtpProbeError> {
+        let super::VtpMessageKind::Subset {
+            revision,
+            sequence,
+            vlans,
+        } = message.kind
+        else {
+            return Err(VtpProbeError::AcquisitionMismatch);
+        };
+        let source_mac =
+            MacAddress::new(message.source).map_err(|_| VtpProbeError::AcquisitionMismatch)?;
+        let index = self.validate_subset_header(
+            source_mac,
+            message.version,
+            &message.domain,
+            revision,
+            sequence,
+        )?;
+        let mut decoded = Vec::new();
+        decoded
+            .try_reserve_exact(vlans.len())
+            .map_err(|_| VtpProbeError::InvalidDatabase)?;
+        for vlan in vlans {
+            decoded.push(vlan_from_owned(vlan)?);
+        }
+        self.commit_subset(index, decoded)
+    }
+
+    fn validate_subset_header(
+        &self,
+        source_mac: MacAddress,
+        version: u8,
+        domain: &[u8],
+        revision: u32,
+        sequence: u8,
+    ) -> Result<usize, VtpProbeError> {
+        if self.received >= self.subsets.len()
+            || source_mac != self.source_mac
+            || VtpVersion::try_from(version)? != self.version
+            || domain != self.domain
+            || revision != self.revision
+        {
+            return Err(VtpProbeError::AcquisitionMismatch);
+        }
+        let index = usize::from(sequence)
+            .checked_sub(1)
+            .ok_or(VtpProbeError::AcquisitionMismatch)?;
+        let slot = self
+            .subsets
+            .get(index)
+            .ok_or(VtpProbeError::AcquisitionMismatch)?;
+        if slot.is_some() {
+            return Err(VtpProbeError::AcquisitionMismatch);
+        }
+        Ok(index)
+    }
+
+    fn commit_subset(
+        &mut self,
+        index: usize,
+        decoded: Vec<VtpEthernetVlan>,
+    ) -> Result<Option<VtpDatabaseSnapshot>, VtpProbeError> {
+        let expected = self.subsets.len();
+        if self.received + 1 != expected {
+            if let Some(slot) = self.subsets.get_mut(index) {
+                *slot = Some(decoded);
+            }
+            self.received += 1;
             return Ok(None);
         }
 
-        let mut database = Vec::new();
-        for records in &self.subsets {
-            let records = records.as_ref().ok_or(VtpProbeError::AcquisitionMismatch)?;
-            if database.len() + records.len() > VTP_MAX_VLANS {
+        // Validate the combined VLAN table before moving any stored subset out of state
+        let mut total_vlans = 0_usize;
+        let mut total_tlvs = 0_usize;
+        let mut seen = [0_u64; 64];
+        for (slot_index, records) in self.subsets.iter().enumerate() {
+            let records = if slot_index == index {
+                decoded.as_slice()
+            } else {
+                records
+                    .as_deref()
+                    .ok_or(VtpProbeError::AcquisitionMismatch)?
+            };
+            total_vlans += records.len();
+            if total_vlans > VTP_MAX_VLANS {
                 return Err(VtpProbeError::InvalidDatabase);
             }
-            database.extend(records.iter().cloned());
+            for vlan in records {
+                if !mark_vlan_id(&mut seen, vlan.id) {
+                    return Err(VtpProbeError::InvalidDatabase);
+                }
+                total_tlvs += vlan.tlvs.len();
+            }
         }
-        validate_database(&database)?;
+        if total_vlans == 0 || total_tlvs > VTP_MAX_TLVS {
+            return Err(VtpProbeError::InvalidDatabase);
+        }
+
+        let mut database = Vec::new();
+        database
+            .try_reserve_exact(total_vlans)
+            .map_err(|_| VtpProbeError::InvalidDatabase)?;
+        let mut decoded = Some(decoded);
+        for (slot_index, slot) in self.subsets.iter_mut().enumerate() {
+            let chunk = if slot_index == index {
+                decoded.take()
+            } else {
+                slot.take()
+            }
+            .ok_or(VtpProbeError::AcquisitionMismatch)?;
+            database.extend(chunk);
+        }
+        self.received += 1;
         Ok(Some(VtpDatabaseSnapshot {
             source_mac: self.source_mac,
             version: self.version,
@@ -479,6 +647,413 @@ impl VtpDatabaseAcquisition {
             revision: self.revision,
             vlans: database,
         }))
+    }
+}
+
+/// Typed scope for one active request required by a zero-follower Summary
+#[derive(Clone, Eq, PartialEq)]
+pub struct VtpDatabaseRequestScope {
+    peer: MacAddress,
+    version: VtpVersion,
+    domain: Vec<u8>,
+    revision: u32,
+    start_value: u16,
+}
+
+impl fmt::Debug for VtpDatabaseRequestScope {
+    fn fmt(&self, output: &mut fmt::Formatter<'_>) -> fmt::Result {
+        output
+            .debug_struct("VtpDatabaseRequestScope")
+            .field("peer", &self.peer)
+            .field("version", &self.version)
+            .field("domain_len", &self.domain.len())
+            .field("revision", &self.revision)
+            .field("start_value", &self.start_value)
+            .finish_non_exhaustive()
+    }
+}
+
+impl VtpDatabaseRequestScope {
+    /// Return the exact peer pinned from the Summary
+    #[must_use]
+    pub const fn peer(&self) -> MacAddress {
+        self.peer
+    }
+
+    /// Return the observed VTP version
+    #[must_use]
+    pub const fn version(&self) -> VtpVersion {
+        self.version
+    }
+
+    /// Borrow the observed management domain
+    #[must_use]
+    pub fn domain(&self) -> &[u8] {
+        &self.domain
+    }
+
+    /// Return the revision that caused this request plan
+    #[must_use]
+    pub const fn revision(&self) -> u32 {
+        self.revision
+    }
+
+    /// Return the first requested database value
+    #[must_use]
+    pub const fn start_value(&self) -> u16 {
+        self.start_value
+    }
+}
+
+/// Bounded result of correlating one VTP Summary and its complete follower set
+pub struct VtpDatabaseAcquisitionReport {
+    snapshot: Option<VtpDatabaseSnapshot>,
+    request: Option<VtpDatabaseRequestScope>,
+    rejected_messages: u32,
+    unmatched_packets: u32,
+    summary: RunSummary,
+}
+
+impl fmt::Debug for VtpDatabaseAcquisitionReport {
+    fn fmt(&self, output: &mut fmt::Formatter<'_>) -> fmt::Result {
+        // Follow VtpReport redaction by omitting raw summary error strings and domain bytes
+        output
+            .debug_struct("VtpDatabaseAcquisitionReport")
+            .field("has_snapshot", &self.snapshot.is_some())
+            .field("request", &self.request)
+            .field("rejected_messages", &self.rejected_messages)
+            .field("unmatched_packets", &self.unmatched_packets)
+            .field("stop_reason", &self.summary.stop_reason())
+            .field("received_packets", &self.summary.received_packets())
+            .finish_non_exhaustive()
+    }
+}
+
+impl VtpDatabaseAcquisitionReport {
+    /// Borrow the complete correlated database when every declared follower arrived
+    #[must_use]
+    pub const fn snapshot(&self) -> Option<&VtpDatabaseSnapshot> {
+        self.snapshot.as_ref()
+    }
+
+    /// Borrow the typed request scope when the Summary declared no followers
+    #[must_use]
+    pub const fn request(&self) -> Option<&VtpDatabaseRequestScope> {
+        self.request.as_ref()
+    }
+
+    /// Count structurally valid VTP messages rejected by the pinned transaction state
+    #[must_use]
+    pub const fn rejected_messages(&self) -> u32 {
+        self.rejected_messages
+    }
+
+    /// Count non-VTP or malformed frames ignored during acquisition
+    #[must_use]
+    pub const fn unmatched_packets(&self) -> u32 {
+        self.unmatched_packets
+    }
+
+    /// Borrow termination and capture-quality accounting
+    #[must_use]
+    pub const fn summary(&self) -> &RunSummary {
+        &self.summary
+    }
+}
+
+/// Receive-only correlation of one peer and management domain into a complete database
+#[derive(Clone, Eq, PartialEq)]
+pub struct VtpDatabaseAcquisitionMonitor {
+    peer: MacAddress,
+    domain: Vec<u8>,
+    limits: Limits,
+}
+
+impl fmt::Debug for VtpDatabaseAcquisitionMonitor {
+    fn fmt(&self, output: &mut fmt::Formatter<'_>) -> fmt::Result {
+        output
+            .debug_struct("VtpDatabaseAcquisitionMonitor")
+            .field("peer", &self.peer)
+            .field("domain_len", &self.domain.len())
+            .field("limits", &self.limits)
+            .finish_non_exhaustive()
+    }
+}
+
+impl VtpDatabaseAcquisitionMonitor {
+    /// Pin one expected VTP peer and management domain
+    ///
+    /// # Errors
+    /// Rejects an empty, oversized, or non-printable management domain
+    pub fn new(peer: MacAddress, domain: &[u8], limits: Limits) -> Result<Self, VtpProbeError> {
+        if !printable(domain, MAX_DOMAIN) {
+            return Err(VtpProbeError::InvalidDomain);
+        }
+        Ok(Self {
+            peer,
+            domain: domain.to_vec(),
+            limits,
+        })
+    }
+
+    /// Return the pinned peer identity
+    #[must_use]
+    pub const fn peer(&self) -> MacAddress {
+        self.peer
+    }
+
+    /// Borrow the pinned management domain
+    #[must_use]
+    pub fn domain(&self) -> &[u8] {
+        &self.domain
+    }
+
+    /// Return the finite receive budgets
+    #[must_use]
+    pub const fn limits(&self) -> Limits {
+        self.limits
+    }
+
+    /// Correlate until a complete snapshot or an active request requirement is available
+    ///
+    /// # Errors
+    /// Returns deadline preparation or bounded transport failures
+    pub fn run(
+        &self,
+        link: &mut impl ActiveLink,
+        cancelled: &AtomicBool,
+    ) -> Result<VtpDatabaseAcquisitionReport, RunError> {
+        self.run_until(link, cancelled, deadline_for(self.limits)?)
+    }
+
+    /// Correlate under a shared absolute deadline
+    ///
+    /// # Errors
+    /// Returns deadline preparation or bounded transport failures
+    pub fn run_until(
+        &self,
+        link: &mut impl ActiveLink,
+        cancelled: &AtomicBool,
+        deadline: Instant,
+    ) -> Result<VtpDatabaseAcquisitionReport, RunError> {
+        let mut acquisition: Option<VtpDatabaseAcquisition> = None;
+        let mut snapshot = None;
+        let mut request = None;
+        let mut rejected_messages = 0_u32;
+        let mut unmatched_packets = 0_u32;
+        let summary = run_listen_until(link, self.limits, cancelled, deadline, |captured| {
+            let Some(VtpEvidence::Message(message)) = wire::classify(captured.bytes()) else {
+                unmatched_packets = unmatched_packets.saturating_add(1);
+                return false;
+            };
+            if message.source_mac() != self.peer.bytes() || message.domain() != self.domain {
+                rejected_messages = rejected_messages.saturating_add(1);
+                return false;
+            }
+            if let Some(current) = acquisition.as_mut() {
+                // Only Summary messages can supersede a stalled or outdated follower sequence
+                if matches!(message.kind(), super::VtpMessageKind::Summary { .. })
+                    && let Ok(VtpDatabaseAcquisitionPlan::Collect(replacement)) =
+                        VtpDatabaseAcquisitionPlan::from_message(&message)
+                {
+                    acquisition = Some(replacement);
+                    return false;
+                }
+                return match current.accept_owned_message(message) {
+                    Ok(Some(complete)) => {
+                        snapshot = Some(complete);
+                        true
+                    }
+                    Ok(None) => false,
+                    Err(_) => {
+                        rejected_messages = rejected_messages.saturating_add(1);
+                        false
+                    }
+                };
+            }
+            match VtpDatabaseAcquisitionPlan::from_message(&message) {
+                Ok(VtpDatabaseAcquisitionPlan::Request {
+                    source_mac,
+                    version,
+                    domain,
+                    revision,
+                    start_value,
+                }) => {
+                    request = Some(VtpDatabaseRequestScope {
+                        peer: source_mac,
+                        version,
+                        domain,
+                        revision,
+                        start_value,
+                    });
+                    true
+                }
+                Ok(VtpDatabaseAcquisitionPlan::Collect(current)) => {
+                    acquisition = Some(current);
+                    false
+                }
+                Err(_) => {
+                    rejected_messages = rejected_messages.saturating_add(1);
+                    false
+                }
+            }
+        })?;
+        Ok(VtpDatabaseAcquisitionReport {
+            snapshot,
+            request,
+            rejected_messages,
+            unmatched_packets,
+            summary,
+        })
+    }
+}
+
+/// One independently reconstructed VTP database advertisement request
+#[derive(Clone, Eq, PartialEq)]
+pub struct VtpDatabaseRequestProbe {
+    source_mac: MacAddress,
+    scope: VtpDatabaseRequestScope,
+    limits: Limits,
+    frame: Vec<u8>,
+}
+
+impl fmt::Debug for VtpDatabaseRequestProbe {
+    fn fmt(&self, output: &mut fmt::Formatter<'_>) -> fmt::Result {
+        output
+            .debug_struct("VtpDatabaseRequestProbe")
+            .field("source_mac", &self.source_mac)
+            .field("scope", &self.scope)
+            .field("limits", &self.limits)
+            .field("frame_len", &self.frame.len())
+            .finish_non_exhaustive()
+    }
+}
+
+impl VtpDatabaseRequestProbe {
+    /// Reconstruct one request from independently validated semantic fields
+    ///
+    /// This constructor is used across the privileged-helper boundary so the worker recreates the
+    /// authorized frame instead of accepting caller-supplied Ethernet bytes.
+    ///
+    /// # Errors
+    /// Rejects a source/peer loop or an invalid domain
+    pub fn from_fields(
+        source_mac: MacAddress,
+        peer: MacAddress,
+        version: VtpVersion,
+        domain: &[u8],
+        revision: u32,
+        start_value: u16,
+        limits: Limits,
+    ) -> Result<Self, VtpProbeError> {
+        Self::new(
+            source_mac,
+            VtpDatabaseRequestScope {
+                peer,
+                version,
+                domain: domain.to_vec(),
+                revision,
+                start_value,
+            },
+            limits,
+        )
+    }
+
+    /// Build one request from a zero-follower Summary scope
+    ///
+    /// # Errors
+    /// Rejects a source/peer loop or an invalid domain
+    pub fn new(
+        source_mac: MacAddress,
+        scope: VtpDatabaseRequestScope,
+        limits: Limits,
+    ) -> Result<Self, VtpProbeError> {
+        if !printable(&scope.domain, MAX_DOMAIN) {
+            return Err(VtpProbeError::InvalidDomain);
+        }
+        if source_mac == scope.peer {
+            return Err(VtpProbeError::AcquisitionMismatch);
+        }
+        let frame = encode_request(source_mac, scope.version, &scope.domain, scope.start_value)?;
+        Ok(Self {
+            source_mac,
+            scope,
+            limits,
+            frame,
+        })
+    }
+
+    /// Return the selected interface source
+    #[must_use]
+    pub const fn source_mac(&self) -> MacAddress {
+        self.source_mac
+    }
+
+    /// Return the exact peer expected to answer
+    #[must_use]
+    pub const fn peer(&self) -> MacAddress {
+        self.scope.peer
+    }
+
+    /// Return the requested VTP version
+    #[must_use]
+    pub const fn version(&self) -> VtpVersion {
+        self.scope.version
+    }
+
+    /// Borrow the requested management domain
+    #[must_use]
+    pub fn domain(&self) -> &[u8] {
+        &self.scope.domain
+    }
+
+    /// Return the peer revision that caused this request
+    #[must_use]
+    pub const fn revision(&self) -> u32 {
+        self.scope.revision
+    }
+
+    /// Return the requested starting value
+    #[must_use]
+    pub const fn start_value(&self) -> u16 {
+        self.scope.start_value
+    }
+
+    /// Return the finite operation limits
+    #[must_use]
+    pub const fn limits(&self) -> Limits {
+        self.limits
+    }
+
+    /// Borrow the exact request frame
+    #[must_use]
+    pub fn frame(&self) -> &[u8] {
+        &self.frame
+    }
+
+    /// Submit exactly one typed request without claiming a database response
+    ///
+    /// # Errors
+    /// Returns deadline preparation or bounded transport failures
+    pub fn run(
+        &self,
+        link: &mut impl ActiveLink,
+        cancelled: &AtomicBool,
+    ) -> Result<RunSummary, RunError> {
+        self.run_until(link, cancelled, deadline_for(self.limits)?)
+    }
+
+    /// Submit under a shared absolute deadline
+    ///
+    /// # Errors
+    /// Returns deadline preparation or bounded transport failures
+    pub fn run_until(
+        &self,
+        link: &mut impl ActiveLink,
+        cancelled: &AtomicBool,
+        deadline: Instant,
+    ) -> Result<RunSummary, RunError> {
+        send_only_until(link, self.frame(), self.limits, cancelled, deadline)
     }
 }
 
@@ -714,20 +1289,55 @@ impl VtpDeleteVlanProbe {
     }
 }
 
+fn validate_vlan_fields(id: u16, name: &[u8], tlvs: &[VtpVlanTlv]) -> Result<(), VtpProbeError> {
+    if !valid_vlan(id) || name.is_empty() || name.len() > MAX_VLAN_NAME || tlvs.len() > VTP_MAX_TLVS
+    {
+        return Err(VtpProbeError::InvalidDatabase);
+    }
+    let extension_len = tlvs.iter().try_fold(0_usize, |total, tlv| {
+        if tlv.values.len() > usize::from(u8::MAX) {
+            return None;
+        }
+        total.checked_add(2 + tlv.values.len() * 2)
+    });
+    let Some(extension_len) = extension_len else {
+        return Err(VtpProbeError::InvalidDatabase);
+    };
+    let record_len = 12_usize
+        .checked_add(name.len().div_ceil(4) * 4)
+        .and_then(|length| length.checked_add(extension_len))
+        .ok_or(VtpProbeError::InvalidDatabase)?;
+    if record_len > usize::from(u8::MAX) {
+        return Err(VtpProbeError::InvalidDatabase);
+    }
+    Ok(())
+}
+
+fn mark_vlan_id(seen: &mut [u64; 64], id: u16) -> bool {
+    let Some(word) = seen.get_mut(usize::from(id >> 6)) else {
+        return false;
+    };
+    let bit = 1_u64 << (id & 63);
+    if *word & bit != 0 {
+        return false;
+    }
+    *word |= bit;
+    true
+}
+
 fn validate_database(vlans: &[VtpEthernetVlan]) -> Result<(), VtpProbeError> {
     if vlans.is_empty() || vlans.len() > VTP_MAX_VLANS {
         return Err(VtpProbeError::InvalidDatabase);
     }
-    for (index, vlan) in vlans.iter().enumerate() {
-        if vlans
-            .iter()
-            .take(index)
-            .any(|earlier| earlier.id == vlan.id)
-        {
+    let mut seen = [0_u64; 64];
+    let mut total_tlvs = 0_usize;
+    for vlan in vlans {
+        if !mark_vlan_id(&mut seen, vlan.id) {
             return Err(VtpProbeError::InvalidDatabase);
         }
+        total_tlvs += vlan.tlvs.len();
     }
-    if vlans.iter().map(|vlan| vlan.tlvs.len()).sum::<usize>() > VTP_MAX_TLVS {
+    if total_tlvs > VTP_MAX_TLVS {
         return Err(VtpProbeError::InvalidDatabase);
     }
     Ok(())
@@ -1259,6 +1869,25 @@ fn encode_subset_database(
     encode_vtp_envelope(source_mac, &subset).map_err(VtpProbeError::Encode)
 }
 
+fn encode_request(
+    source_mac: MacAddress,
+    version: VtpVersion,
+    domain: &[u8],
+    start_value: u16,
+) -> Result<Vec<u8>, VtpProbeError> {
+    let mut request = Vec::with_capacity(38);
+    request.extend_from_slice(&[
+        version.wire(),
+        3,
+        0,
+        u8::try_from(domain.len()).map_err(|_| VtpProbeError::InvalidDomain)?,
+    ]);
+    request.extend_from_slice(domain);
+    request.resize(36, 0);
+    request.extend_from_slice(&start_value.to_be_bytes());
+    encode_vtp_envelope(source_mac, &request).map_err(VtpProbeError::Encode)
+}
+
 fn encode_vtp_envelope(
     source_mac: MacAddress,
     vtp: &[u8],
@@ -1289,6 +1918,30 @@ fn classify_vtp_frame(frame: l2_capture::CapturedFrame) -> CollectAction<VtpObse
     wire::classify(frame.bytes()).map_or(CollectAction::Unmatched, |evidence| {
         CollectAction::Retain(VtpObservation { frame, evidence })
     })
+}
+
+fn vlan_from_observed(vlan: &super::VtpVlan) -> Result<VtpEthernetVlan, VtpProbeError> {
+    VtpEthernetVlan::from_parts(
+        vlan.id,
+        vlan.status,
+        vlan.vlan_type,
+        vlan.mtu,
+        vlan.said,
+        vlan.name.clone(),
+        vlan.tlvs.clone(),
+    )
+}
+
+fn vlan_from_owned(vlan: super::VtpVlan) -> Result<VtpEthernetVlan, VtpProbeError> {
+    VtpEthernetVlan::from_parts(
+        vlan.id,
+        vlan.status,
+        vlan.vlan_type,
+        vlan.mtu,
+        vlan.said,
+        vlan.name,
+        vlan.tlvs,
+    )
 }
 
 fn run_database_transaction(

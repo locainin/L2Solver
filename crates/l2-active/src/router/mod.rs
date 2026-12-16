@@ -6,7 +6,7 @@ mod report;
 mod session;
 mod wire;
 
-pub use guard::{RaGuardAssessment, RaGuardPlanError};
+pub use guard::{RA_GUARD_INTERVAL, RaGuardAssessment, RaGuardPlanError};
 pub use plan::{RouterPlanError, RouterProbe};
 pub use report::{
     AdvertisedPrefix, RouterAdvertisement, RouterObservation, RouterPreference, RouterReport,

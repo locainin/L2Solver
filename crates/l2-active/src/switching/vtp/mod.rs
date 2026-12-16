@@ -9,8 +9,10 @@ pub use l2_codecs::switching::VtpVlanTlv;
 pub use probe::{
     VTP_ADD_INTERVAL, VTP_ADD_SENDS, VTP_DATABASE_INTERVAL, VTP_DATABASE_SENDS,
     VTP_DELETE_INTERVAL, VTP_DELETE_SENDS, VtpAddVlanProbe, VtpAddVlanTransactionProbe,
-    VtpDatabaseAcquisition, VtpDatabaseAcquisitionPlan, VtpDatabaseSnapshot, VtpDeleteMode,
-    VtpDeleteVlanProbe, VtpEthernetVlan, VtpProbeError, VtpVersion,
+    VtpDatabaseAcquisition, VtpDatabaseAcquisitionMonitor, VtpDatabaseAcquisitionPlan,
+    VtpDatabaseAcquisitionReport, VtpDatabaseRequestProbe, VtpDatabaseRequestScope,
+    VtpDatabaseSnapshot, VtpDeleteMode, VtpDeleteVlanProbe, VtpEthernetVlan, VtpProbeError,
+    VtpVersion,
 };
 pub use report::{
     VtpEvidence, VtpMalformed, VtpMessage, VtpMessageKind, VtpObservation, VtpReport, VtpVlan,
