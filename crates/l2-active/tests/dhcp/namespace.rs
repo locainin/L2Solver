@@ -40,22 +40,30 @@ fn owned_veth_responder_copies_the_request_transaction() -> Result<(), Box<dyn E
     let client = r"
 import os
 import socket
+import struct
 from pathlib import Path
-from scapy.all import BOOTP, Ether, IP, UDP, raw
-request = Ether((Path(os.environ['L2_TEST_DHCP_FIXTURE']) / 'discover.bin').read_bytes())
-request[BOOTP].xid = 0x87654321
-del request[IP].chksum
-del request[UDP].chksum
+def cksum(data):
+    if len(data) & 1:
+        data += b'\x00'
+    total = sum(struct.unpack(f'!{len(data)//2}H', data))
+    while total >> 16:
+        total = (total & 0xFFFF) + (total >> 16)
+    return (~total) & 0xFFFF
+raw_req = bytearray((Path(os.environ['L2_TEST_DHCP_FIXTURE']) / 'discover.bin').read_bytes())
+raw_req[46:50] = struct.pack('!I', 0x87654321)
+raw_req[40:42] = b'\x00\x00'
+pseudo = raw_req[26:34] + struct.pack('!BBH', 0, 17, len(raw_req) - 34)
+raw_req[40:42] = struct.pack('!H', cksum(pseudo + bytes(raw_req[34:])) or 0xFFFF)
 with socket.socket(socket.AF_PACKET, socket.SOCK_RAW, socket.htons(3)) as link:
     link.bind((os.environ['L2_TEST_DHCP_INTERFACE'], 0))
     link.settimeout(2)
-    encoded = raw(request)
+    encoded = bytes(raw_req)
     if link.send(encoded) != len(encoded):
         raise RuntimeError('partial test request')
     for _ in range(16):
-        reply = Ether(link.recv(65535))
-        if reply.haslayer(BOOTP) and reply[BOOTP].op == 2:
-            if reply[BOOTP].xid != 0x87654321:
+        reply = link.recv(65535)
+        if len(reply) >= 50 and reply[12:14] == b'\x08\x00' and reply[23] == 17 and reply[42] == 2:
+            if struct.unpack('!I', reply[46:50])[0] != 0x87654321:
                 raise RuntimeError('response transaction mismatch')
             break
     else:

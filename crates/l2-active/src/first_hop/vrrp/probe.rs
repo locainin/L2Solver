@@ -5,7 +5,7 @@ use std::{
     net::{Ipv4Addr, Ipv6Addr},
     num::{NonZeroU8, NonZeroU16},
     sync::atomic::AtomicBool,
-    time::Duration,
+    time::{Duration, Instant},
 };
 
 use l2_codecs::{
@@ -13,7 +13,6 @@ use l2_codecs::{
     checksum::{
         VrrpChecksumScope, ipv6_pseudo_checksum, ones_complement_checksum, verify_vrrp_v3_checksum,
     },
-    decode_vrrp_frame,
 };
 use l2_core::{EthernetFrame, FrameField};
 use l2_onpath::MacAddress;
@@ -262,6 +261,42 @@ impl VrrpV3Probe {
         self.source_mac
     }
 
+    /// Borrow the IPv4 source and virtual-address list when this is an IPv4 profile
+    #[must_use]
+    pub fn ipv4_scope(&self) -> Option<(Ipv4Addr, &[Ipv4Addr])> {
+        match &self.family {
+            Family::Ipv4 { source, addresses } => Some((*source, addresses)),
+            Family::Ipv6 { .. } => None,
+        }
+    }
+
+    /// Borrow the IPv6 source and virtual-address list when this is an IPv6 profile
+    #[must_use]
+    pub fn ipv6_scope(&self) -> Option<(Ipv6Addr, &[Ipv6Addr])> {
+        match &self.family {
+            Family::Ipv4 { .. } => None,
+            Family::Ipv6 { source, addresses } => Some((*source, addresses)),
+        }
+    }
+
+    /// Return the finite send count
+    #[must_use]
+    pub const fn repetitions(&self) -> NonZeroU8 {
+        self.repetitions
+    }
+
+    /// Return the enforced delay between advertisements
+    #[must_use]
+    pub const fn send_interval(&self) -> Duration {
+        self.send_interval
+    }
+
+    /// Return the finite operation budgets
+    #[must_use]
+    pub const fn limits(&self) -> Limits {
+        self.limits
+    }
+
     /// Transmit the finite sequence and count checksum-valid peer advertisements
     ///
     /// # Errors
@@ -271,6 +306,19 @@ impl VrrpV3Probe {
         link: &mut impl ActiveLink,
         cancelled: &AtomicBool,
     ) -> Result<VrrpProbeReport, RunError> {
+        self.run_until(link, cancelled, deadline_for(self.limits)?)
+    }
+
+    /// Run the finite sequence under one shared absolute deadline
+    ///
+    /// # Errors
+    /// Returns an allocation, transport, accounting, or deadline error
+    pub fn run_until(
+        &self,
+        link: &mut impl ActiveLink,
+        cancelled: &AtomicBool,
+        deadline: Instant,
+    ) -> Result<VrrpProbeReport, RunError> {
         let mut peer_advertisements = 0_u32;
         let summary = run_burst_until(
             link,
@@ -279,7 +327,7 @@ impl VrrpV3Probe {
             self.send_interval,
             self.limits,
             cancelled,
-            deadline_for(self.limits)?,
+            deadline,
             |frame| {
                 if self.peer_advertisement(frame.bytes()) {
                     peer_advertisements = peer_advertisements.saturating_add(1);
@@ -402,10 +450,10 @@ fn peer_v4(frame: &EthernetFrame<'_>, vrid: NonZeroU8, local: Ipv4Addr) -> bool 
         && ip.dst_addr() == IPV4_DESTINATION
         && ip.src_addr() != local
         && ip.verify_checksum()
-        // Pre-filter VRID before allocating the address list in decode_vrrp_frame
+        // Pre-filter VRID and decode header without allocating the address list
         && ip.payload().get(1) == Some(&vrid.get())
-        && decode_vrrp_frame(ip.payload(), IpFamily::V4).is_ok_and(|claim| {
-            let message_len = VRRP_HEADER_LEN + claim.addresses.len() * 4;
+        && l2_codecs::decode_vrrp(ip.payload(), IpFamily::V4).is_ok_and(|claim| {
+            let message_len = VRRP_HEADER_LEN + usize::from(claim.address_count) * 4;
             claim.virtual_router_id == vrid.get()
                 && ip.payload().get(..message_len).is_some_and(|message| {
                     verify_vrrp_v3_checksum(message, VrrpChecksumScope::Ipv4)
@@ -429,8 +477,8 @@ fn peer_v6(frame: &EthernetFrame<'_>, vrid: NonZeroU8, local: Ipv6Addr) -> bool 
         && ip.src_addr() != local
         && ip.src_addr().is_unicast_link_local()
         && ip.payload().get(1) == Some(&vrid.get())
-        && decode_vrrp_frame(ip.payload(), IpFamily::V6).is_ok_and(|claim| {
-            let message_len = VRRP_HEADER_LEN + claim.addresses.len() * 16;
+        && l2_codecs::decode_vrrp(ip.payload(), IpFamily::V6).is_ok_and(|claim| {
+            let message_len = VRRP_HEADER_LEN + usize::from(claim.address_count) * 16;
             claim.virtual_router_id == vrid.get()
                 && ip.payload().get(..message_len).is_some_and(|message| {
                     verify_vrrp_v3_checksum(

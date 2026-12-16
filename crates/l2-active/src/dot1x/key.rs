@@ -1,17 +1,20 @@
 //! Strict EAPOL-Key posture decoding and finite peer-pinned relay planning
 
-use std::fmt;
+use std::{fmt, sync::atomic::AtomicBool, time::Instant};
 
 use l2_codecs::dot1x::{EAPOL_ETHERTYPE, EAPOL_HEADER_LEN, EAPOL_PACKET_KEY, decode_eapol};
 use l2_core::{EthernetFrame, FrameField};
 use l2_onpath::MacAddress;
+
+use crate::{ActiveLink, Limits, RunError, RunSummary, session};
 
 const PAE_GROUP: [u8; 6] = [0x01, 0x80, 0xc2, 0, 0, 0x03];
 const KEY_DESCRIPTOR_FIXED_LEN: usize = 95;
 const NONCE_LEN: usize = 32;
 const MIC_OFFSET: usize = 77;
 const MIC_LEN: usize = 16;
-const MAX_RELAY_FRAMES: u8 = 16;
+/// Hard ceiling for one EAPOL-Key relay transaction
+pub const EAPOL_KEY_MAX_RELAY_FRAMES: u8 = 16;
 
 /// Direction inferred from pinned endpoint identity and the Key ACK flag
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -220,7 +223,7 @@ impl fmt::Display for EapolKeyError {
 impl std::error::Error for EapolKeyError {}
 
 /// One strictly decoded EAPOL-Key frame and its canonical peer-directed form
-#[derive(Clone, Debug, Eq, PartialEq)]
+#[derive(Clone, Eq, PartialEq)]
 pub struct EapolKeyRelayFrame {
     source: MacAddress,
     destination: [u8; 6],
@@ -228,6 +231,21 @@ pub struct EapolKeyRelayFrame {
     posture: EapolKeyPosture,
     eapol: Vec<u8>,
     frame: Vec<u8>,
+}
+
+impl fmt::Debug for EapolKeyRelayFrame {
+    fn fmt(&self, output: &mut fmt::Formatter<'_>) -> fmt::Result {
+        // Omit raw EAPOL and Ethernet frame bytes so nonces, MICs, and key data stay out of logs
+        output
+            .debug_struct("EapolKeyRelayFrame")
+            .field("source", &self.source)
+            .field("destination", &self.destination)
+            .field("direction", &self.direction)
+            .field("posture", &self.posture)
+            .field("eapol_len", &self.eapol.len())
+            .field("frame_len", &self.frame.len())
+            .finish_non_exhaustive()
+    }
 }
 
 impl EapolKeyRelayFrame {
@@ -252,6 +270,12 @@ impl EapolKeyRelayFrame {
     #[must_use]
     pub const fn source(&self) -> MacAddress {
         self.source
+    }
+
+    /// Return the Ethernet destination observed or selected for this frame
+    #[must_use]
+    pub const fn destination(&self) -> [u8; 6] {
+        self.destination
     }
 
     /// Return the pinned relay direction
@@ -279,8 +303,335 @@ impl EapolKeyRelayFrame {
     }
 }
 
+/// One peer-pinned EAPOL-Key receive window
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct EapolKeyMonitor {
+    authenticator: MacAddress,
+    supplicant: MacAddress,
+    direction: EapolKeyRelayDirection,
+    limits: Limits,
+}
+
+impl EapolKeyMonitor {
+    /// Prepare a receive window for exactly one expected relay direction
+    ///
+    /// # Errors
+    /// Rejects an endpoint loop
+    pub fn new(
+        authenticator: MacAddress,
+        supplicant: MacAddress,
+        direction: EapolKeyRelayDirection,
+        limits: Limits,
+    ) -> Result<Self, EapolKeyError> {
+        if authenticator == supplicant {
+            return Err(EapolKeyError::Loop);
+        }
+        Ok(Self {
+            authenticator,
+            supplicant,
+            direction,
+            limits,
+        })
+    }
+
+    /// Return the pinned authenticator identity
+    #[must_use]
+    pub const fn authenticator(&self) -> MacAddress {
+        self.authenticator
+    }
+
+    /// Return the pinned supplicant identity
+    #[must_use]
+    pub const fn supplicant(&self) -> MacAddress {
+        self.supplicant
+    }
+
+    /// Return the expected relay direction
+    #[must_use]
+    pub const fn direction(&self) -> EapolKeyRelayDirection {
+        self.direction
+    }
+
+    /// Return the expected Ethernet source for this receive window
+    #[must_use]
+    pub const fn expected_source(&self) -> MacAddress {
+        peers_for_direction(self.authenticator, self.supplicant, self.direction).0
+    }
+
+    /// Return the only unicast destination admitted in addition to the PAE group
+    #[must_use]
+    pub const fn expected_destination(&self) -> MacAddress {
+        peers_for_direction(self.authenticator, self.supplicant, self.direction).1
+    }
+
+    /// Return the finite receive budgets
+    #[must_use]
+    pub const fn limits(&self) -> Limits {
+        self.limits
+    }
+
+    /// Strictly decode one candidate within this pinned peer and direction scope
+    ///
+    /// # Errors
+    /// Rejects malformed EAPOL-Key data, a different source or destination, or a mismatched ACK
+    pub fn inspect(&self, captured: &[u8]) -> Result<EapolKeyRelayFrame, EapolKeyError> {
+        let parsed = decode_borrowed(captured)?;
+        if parsed.source != self.expected_source() {
+            return Err(EapolKeyError::WrongSource);
+        }
+        if parsed.direction != self.direction {
+            return Err(EapolKeyError::DirectionFlags);
+        }
+        if parsed.destination != PAE_GROUP
+            && parsed.destination != self.expected_destination().bytes()
+        {
+            return Err(EapolKeyError::WrongDestination);
+        }
+        Ok(EapolKeyRelayFrame {
+            source: parsed.source,
+            destination: parsed.destination,
+            direction: parsed.direction,
+            posture: parsed.posture,
+            eapol: parsed.eapol.to_vec(),
+            frame: captured.to_vec(),
+        })
+    }
+
+    /// Collect the first strictly valid EAPOL-Key candidate
+    ///
+    /// # Errors
+    /// Returns deadline preparation or bounded transport failures
+    pub fn run(
+        &self,
+        link: &mut impl ActiveLink,
+        cancelled: &AtomicBool,
+    ) -> Result<EapolKeyCapture, RunError> {
+        self.run_until(link, cancelled, session::deadline_for(self.limits)?)
+    }
+
+    /// Collect under a shared absolute deadline
+    ///
+    /// # Errors
+    /// Returns deadline preparation or bounded transport failures
+    pub fn run_until(
+        &self,
+        link: &mut impl ActiveLink,
+        cancelled: &AtomicBool,
+        deadline: Instant,
+    ) -> Result<EapolKeyCapture, RunError> {
+        let mut frame = None;
+        let mut rejected_frames = 0_u32;
+        let summary =
+            session::run_listen_until(link, self.limits, cancelled, deadline, |captured| {
+                self.inspect(captured.bytes()).map_or_else(
+                    |_| {
+                        rejected_frames = rejected_frames.saturating_add(1);
+                        false
+                    },
+                    |candidate| {
+                        frame = Some(candidate);
+                        true
+                    },
+                )
+            })?;
+        Ok(EapolKeyCapture {
+            frame,
+            rejected_frames,
+            summary,
+        })
+    }
+}
+
+/// Result of one peer-pinned EAPOL-Key receive window
+pub struct EapolKeyCapture {
+    frame: Option<EapolKeyRelayFrame>,
+    rejected_frames: u32,
+    summary: RunSummary,
+}
+
+impl fmt::Debug for EapolKeyCapture {
+    fn fmt(&self, output: &mut fmt::Formatter<'_>) -> fmt::Result {
+        output
+            .debug_struct("EapolKeyCapture")
+            .field("frame", &self.frame)
+            .field("rejected_frames", &self.rejected_frames)
+            .field("stop_reason", &self.summary.stop_reason())
+            .field("received_packets", &self.summary.received_packets())
+            .finish_non_exhaustive()
+    }
+}
+
+impl EapolKeyCapture {
+    /// Borrow the first admitted key frame
+    #[must_use]
+    pub const fn frame(&self) -> Option<&EapolKeyRelayFrame> {
+        self.frame.as_ref()
+    }
+
+    /// Consume the result and return its admitted frame
+    #[must_use]
+    pub fn into_frame(self) -> Option<EapolKeyRelayFrame> {
+        self.frame
+    }
+
+    /// Return the number of structurally or directionally rejected candidates
+    #[must_use]
+    pub const fn rejected_frames(&self) -> u32 {
+        self.rejected_frames
+    }
+
+    /// Borrow bounded execution and capture-quality accounting
+    #[must_use]
+    pub const fn summary(&self) -> &RunSummary {
+        &self.summary
+    }
+}
+
+/// One independently reconstructed EAPOL-Key relay transmission
+#[derive(Clone, Eq, PartialEq)]
+pub struct EapolKeyRelayProbe {
+    authenticator: MacAddress,
+    supplicant: MacAddress,
+    direction: EapolKeyRelayDirection,
+    posture: EapolKeyPosture,
+    eapol: Vec<u8>,
+    frame: Vec<u8>,
+    limits: Limits,
+}
+
+impl fmt::Debug for EapolKeyRelayProbe {
+    fn fmt(&self, output: &mut fmt::Formatter<'_>) -> fmt::Result {
+        output
+            .debug_struct("EapolKeyRelayProbe")
+            .field("authenticator", &self.authenticator)
+            .field("supplicant", &self.supplicant)
+            .field("direction", &self.direction)
+            .field("posture", &self.posture)
+            .field("eapol_len", &self.eapol.len())
+            .field("frame_len", &self.frame.len())
+            .field("limits", &self.limits)
+            .finish_non_exhaustive()
+    }
+}
+
+impl EapolKeyRelayProbe {
+    /// Reconstruct one exact peer-directed frame from typed peer roles and declared EAPOL bytes
+    ///
+    /// # Errors
+    /// Rejects loops, malformed or padded EAPOL data, and ACK flags inconsistent with direction
+    pub fn from_eapol(
+        authenticator: MacAddress,
+        supplicant: MacAddress,
+        direction: EapolKeyRelayDirection,
+        eapol: &[u8],
+        limits: Limits,
+    ) -> Result<Self, EapolKeyError> {
+        if authenticator == supplicant {
+            return Err(EapolKeyError::Loop);
+        }
+        // Validate the EAPOL-Key payload before Ethernet framing so truncated inputs report protocol errors
+        let (posture, decoded_direction, parsed_eapol) = decode_eapol_key_bytes(eapol)?;
+        if parsed_eapol.len() != eapol.len() {
+            return Err(EapolKeyError::InvalidEapol);
+        }
+        if decoded_direction != direction {
+            return Err(EapolKeyError::DirectionFlags);
+        }
+        let (source, destination) = peers_for_direction(authenticator, supplicant, direction);
+        let frame = encode_peer_frame(source, destination, parsed_eapol)?;
+        Ok(Self {
+            authenticator,
+            supplicant,
+            direction,
+            posture,
+            eapol: parsed_eapol.to_vec(),
+            frame,
+            limits,
+        })
+    }
+
+    /// Return the pinned authenticator identity
+    #[must_use]
+    pub const fn authenticator(&self) -> MacAddress {
+        self.authenticator
+    }
+
+    /// Return the pinned supplicant identity
+    #[must_use]
+    pub const fn supplicant(&self) -> MacAddress {
+        self.supplicant
+    }
+
+    /// Return this frame's relay direction
+    #[must_use]
+    pub const fn direction(&self) -> EapolKeyRelayDirection {
+        self.direction
+    }
+
+    /// Return this frame's Ethernet source identity
+    #[must_use]
+    pub const fn source(&self) -> MacAddress {
+        peers_for_direction(self.authenticator, self.supplicant, self.direction).0
+    }
+
+    /// Return this frame's Ethernet destination identity
+    #[must_use]
+    pub const fn destination(&self) -> MacAddress {
+        peers_for_direction(self.authenticator, self.supplicant, self.direction).1
+    }
+
+    /// Return structurally decoded posture without claiming MIC verification
+    #[must_use]
+    pub const fn posture(&self) -> EapolKeyPosture {
+        self.posture
+    }
+
+    /// Borrow the exact declared EAPOL bytes carried across the helper boundary
+    #[must_use]
+    pub fn eapol(&self) -> &[u8] {
+        &self.eapol
+    }
+
+    /// Borrow the canonical peer-directed Ethernet frame
+    #[must_use]
+    pub fn frame(&self) -> &[u8] {
+        &self.frame
+    }
+
+    /// Return the admitted operation limits
+    #[must_use]
+    pub const fn limits(&self) -> Limits {
+        self.limits
+    }
+
+    /// Submit exactly one independently reconstructed frame
+    ///
+    /// # Errors
+    /// Returns deadline preparation or bounded transport failures
+    pub fn run(
+        &self,
+        link: &mut impl ActiveLink,
+        cancelled: &AtomicBool,
+    ) -> Result<RunSummary, RunError> {
+        self.run_until(link, cancelled, session::deadline_for(self.limits)?)
+    }
+
+    /// Submit exactly one frame under a shared absolute deadline
+    ///
+    /// # Errors
+    /// Returns deadline preparation or bounded transport failures
+    pub fn run_until(
+        &self,
+        link: &mut impl ActiveLink,
+        cancelled: &AtomicBool,
+        deadline: Instant,
+    ) -> Result<RunSummary, RunError> {
+        session::send_only_until(link, self.frame(), self.limits, cancelled, deadline)
+    }
+}
+
 /// Finite state for relaying EAPOL-Key frames between two pinned identities
-#[derive(Clone, Debug, Eq, PartialEq)]
+#[derive(Clone, Eq, PartialEq)]
 pub struct EapolKeyRelay {
     authenticator: MacAddress,
     supplicant: MacAddress,
@@ -290,6 +641,22 @@ pub struct EapolKeyRelay {
     last_direction: Option<EapolKeyRelayDirection>,
     last_replay: Option<u64>,
     last_eapol: Vec<u8>,
+}
+
+impl fmt::Debug for EapolKeyRelay {
+    fn fmt(&self, output: &mut fmt::Formatter<'_>) -> fmt::Result {
+        output
+            .debug_struct("EapolKeyRelay")
+            .field("authenticator", &self.authenticator)
+            .field("supplicant", &self.supplicant)
+            .field("max_frames", &self.max_frames)
+            .field("accepted_frames", &self.accepted_frames)
+            .field("retransmissions", &self.retransmissions)
+            .field("last_direction", &self.last_direction)
+            .field("last_replay", &self.last_replay)
+            .field("last_eapol_len", &self.last_eapol.len())
+            .finish_non_exhaustive()
+    }
 }
 
 impl EapolKeyRelay {
@@ -305,7 +672,7 @@ impl EapolKeyRelay {
         if authenticator == supplicant {
             return Err(EapolKeyError::Loop);
         }
-        if max_frames == 0 || max_frames > MAX_RELAY_FRAMES {
+        if max_frames == 0 || max_frames > EAPOL_KEY_MAX_RELAY_FRAMES {
             return Err(EapolKeyError::InvalidFrameBudget);
         }
         Ok(Self {
@@ -412,6 +779,17 @@ impl EapolKeyRelay {
     }
 }
 
+const fn peers_for_direction(
+    authenticator: MacAddress,
+    supplicant: MacAddress,
+    direction: EapolKeyRelayDirection,
+) -> (MacAddress, MacAddress) {
+    match direction {
+        EapolKeyRelayDirection::AuthenticatorToSupplicant => (authenticator, supplicant),
+        EapolKeyRelayDirection::SupplicantToAuthenticator => (supplicant, authenticator),
+    }
+}
+
 fn decode_posture(body: &[u8]) -> Result<EapolKeyPosture, EapolKeyError> {
     let fixed = body
         .get(..KEY_DESCRIPTOR_FIXED_LEN)
@@ -496,13 +874,10 @@ struct BorrowedKeyFrame<'a> {
     eapol: &'a [u8],
 }
 
-fn decode_borrowed(captured: &[u8]) -> Result<BorrowedKeyFrame<'_>, EapolKeyError> {
-    let ethernet = l2_core::decode(captured).map_err(|_| EapolKeyError::InvalidEthernet)?;
-    if ethernet.field != FrameField::EtherType(EAPOL_ETHERTYPE) || !ethernet.vlan_tags.is_empty() {
-        return Err(EapolKeyError::InvalidEthernet);
-    }
-    let source = MacAddress::new(ethernet.source).map_err(|_| EapolKeyError::InvalidEthernet)?;
-    let packet = decode_eapol(ethernet.payload).map_err(|_| EapolKeyError::InvalidEapol)?;
+fn decode_eapol_key_bytes(
+    payload: &[u8],
+) -> Result<(EapolKeyPosture, EapolKeyRelayDirection, &[u8]), EapolKeyError> {
+    let packet = decode_eapol(payload).map_err(|_| EapolKeyError::InvalidEapol)?;
     if packet.header.packet_type != EAPOL_PACKET_KEY {
         return Err(EapolKeyError::UnsupportedPacketType(
             packet.header.packet_type,
@@ -510,8 +885,7 @@ fn decode_borrowed(captured: &[u8]) -> Result<BorrowedKeyFrame<'_>, EapolKeyErro
     }
     let posture = decode_posture(packet.body)?;
     let eapol_len = EAPOL_HEADER_LEN + packet.body.len();
-    let eapol = ethernet
-        .payload
+    let eapol = payload
         .get(..eapol_len)
         .ok_or(EapolKeyError::InvalidEapol)?;
     let direction = if posture.acknowledgement() {
@@ -519,6 +893,16 @@ fn decode_borrowed(captured: &[u8]) -> Result<BorrowedKeyFrame<'_>, EapolKeyErro
     } else {
         EapolKeyRelayDirection::SupplicantToAuthenticator
     };
+    Ok((posture, direction, eapol))
+}
+
+fn decode_borrowed(captured: &[u8]) -> Result<BorrowedKeyFrame<'_>, EapolKeyError> {
+    let ethernet = l2_core::decode(captured).map_err(|_| EapolKeyError::InvalidEthernet)?;
+    if ethernet.field != FrameField::EtherType(EAPOL_ETHERTYPE) || !ethernet.vlan_tags.is_empty() {
+        return Err(EapolKeyError::InvalidEthernet);
+    }
+    let source = MacAddress::new(ethernet.source).map_err(|_| EapolKeyError::InvalidEthernet)?;
+    let (posture, direction, eapol) = decode_eapol_key_bytes(ethernet.payload)?;
     Ok(BorrowedKeyFrame {
         source,
         destination: ethernet.destination,

@@ -77,6 +77,51 @@ pub struct VxlanCanaryStep {
     canary: Canary,
 }
 
+/// One fixed authenticated canary payload bound to an explicitly authorized VTEP
+#[derive(Clone, Copy, Eq, PartialEq)]
+pub struct VxlanAuthenticatedStep {
+    source: VxlanEndpoint,
+    payload: [u8; l2_canary::WIRE_LEN],
+}
+
+impl VxlanAuthenticatedStep {
+    /// Validate and bind one already authenticated canary payload to its source VTEP
+    ///
+    /// This type carries the fixed HMAC bytes across the privileged-helper boundary without
+    /// accepting an arbitrary outer Ethernet, IPv4, UDP, or VXLAN header.
+    ///
+    /// # Errors
+    /// Rejects a structurally invalid canary payload
+    pub fn new(
+        source: VxlanEndpoint,
+        payload: [u8; l2_canary::WIRE_LEN],
+    ) -> Result<Self, VxlanProbeError> {
+        crate::wire::structural_canary(&payload).ok_or(VxlanProbeError::InvalidPayload)?;
+        Ok(Self { source, payload })
+    }
+
+    /// Return the authorized source VTEP
+    #[must_use]
+    pub const fn source(self) -> VxlanEndpoint {
+        self.source
+    }
+
+    /// Return the exact fixed authenticated payload
+    #[must_use]
+    pub const fn payload(&self) -> &[u8; l2_canary::WIRE_LEN] {
+        &self.payload
+    }
+}
+
+impl fmt::Debug for VxlanAuthenticatedStep {
+    fn fmt(&self, output: &mut fmt::Formatter<'_>) -> fmt::Result {
+        output
+            .debug_struct("VxlanAuthenticatedStep")
+            .field("source", &self.source)
+            .finish_non_exhaustive()
+    }
+}
+
 impl VxlanCanaryStep {
     /// Bind one authenticated sequence value to one authorized VTEP identity
     #[must_use]
@@ -115,6 +160,8 @@ pub enum VxlanProbeError {
     DuplicateVtep,
     /// Mobility canaries must share one identity and use consecutive sequences
     InvalidSequence,
+    /// A fixed canary payload is structurally invalid
+    InvalidPayload,
     /// Mobility interval is below the fixed minimum
     InvalidInterval,
     /// Mobility schedule cannot finish inside the admitted timeout
@@ -142,7 +189,7 @@ impl fmt::Display for VxlanProbeError {
             ),
             Self::InvalidStepCount => write!(
                 output,
-                "VXLAN mobility assessment requires 2 through {VXLAN_MAX_MOBILITY_STEPS} steps",
+                "VXLAN assessment requires 1 through {VXLAN_MAX_MOBILITY_STEPS} steps (2 through {VXLAN_MAX_MOBILITY_STEPS} for mobility)",
             ),
             Self::DuplicateVtep => output.write_str(
                 "VXLAN mobility steps require distinct authorized VTEP MAC and IPv4 identities",
@@ -150,9 +197,12 @@ impl fmt::Display for VxlanProbeError {
             Self::InvalidSequence => output.write_str(
                 "VXLAN mobility canaries must share one identity and use consecutive sequences",
             ),
+            Self::InvalidPayload => {
+                output.write_str("VXLAN canary payload is structurally invalid")
+            }
             Self::InvalidInterval => write!(
                 output,
-                "VXLAN mobility interval must be at least {} ms",
+                "VXLAN single-step interval must be zero and mobility interval at least {} ms",
                 VXLAN_MIN_INTERVAL.as_millis(),
             ),
             Self::ScheduleExceedsTimeout => {
@@ -177,6 +227,7 @@ impl std::error::Error for VxlanProbeError {
             | Self::InvalidStepCount
             | Self::DuplicateVtep
             | Self::InvalidSequence
+            | Self::InvalidPayload
             | Self::InvalidInterval
             | Self::ScheduleExceedsTimeout
             | Self::Length => None,
@@ -184,16 +235,28 @@ impl std::error::Error for VxlanProbeError {
     }
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone)]
 struct PreparedStep {
     source: VxlanEndpoint,
     sequence: u64,
     nonce: [u8; l2_canary::NONCE_LEN],
+    payload: [u8; l2_canary::WIRE_LEN],
     frame: [u8; VXLAN_FRAME_LEN],
 }
 
+impl fmt::Debug for PreparedStep {
+    fn fmt(&self, output: &mut fmt::Formatter<'_>) -> fmt::Result {
+        output
+            .debug_struct("PreparedStep")
+            .field("source", &self.source)
+            .field("sequence", &self.sequence)
+            .field("frame_len", &self.frame.len())
+            .finish_non_exhaustive()
+    }
+}
+
 /// A finite authenticated VXLAN injection or MAC-mobility assessment
-#[derive(Clone, Debug)]
+#[derive(Clone)]
 pub struct VxlanProbe {
     destination: VxlanEndpoint,
     vni: u32,
@@ -203,6 +266,21 @@ pub struct VxlanProbe {
     interval: Duration,
     limits: Limits,
     steps: Vec<PreparedStep>,
+}
+
+impl fmt::Debug for VxlanProbe {
+    fn fmt(&self, output: &mut fmt::Formatter<'_>) -> fmt::Result {
+        output
+            .debug_struct("VxlanProbe")
+            .field("destination", &self.destination)
+            .field("vni", &self.vni)
+            .field("inner_source", &self.inner_source)
+            .field("inner_destination", &self.inner_destination)
+            .field("interval", &self.interval)
+            .field("limits", &self.limits)
+            .field("step_count", &self.steps.len())
+            .finish_non_exhaustive()
+    }
 }
 
 impl VxlanProbe {
@@ -224,37 +302,19 @@ impl VxlanProbe {
         key: &SessionKey,
         limits: Limits,
     ) -> Result<Self, VxlanProbeError> {
-        validate_scope(
-            &[VxlanCanaryStep::new(source, *canary)],
-            destination,
-            vni,
-            inner_source,
-            inner_destination,
-        )?;
+        let step = [VxlanCanaryStep::new(source, *canary)];
+        // Validate endpoints, VNI, and identities before performing HMAC authentication
+        validate_scope(&step, destination, vni, inner_source, inner_destination)?;
         let payload = l2_canary::encode(canary, key).map_err(VxlanProbeError::Key)?;
-        let frame = encode_frame(
-            source,
+        Self::from_authenticated_steps(
+            &[VxlanAuthenticatedStep::new(source, payload)?],
             destination,
             vni,
             inner_source,
             inner_destination,
-            &payload,
-        )?;
-        Ok(Self {
-            destination,
-            vni,
-            inner_source,
-            inner_destination,
-            identity: canary.identity(),
-            interval: Duration::ZERO,
+            Duration::ZERO,
             limits,
-            steps: vec![PreparedStep {
-                source,
-                sequence: canary.sequence(),
-                nonce: canary.nonce(),
-                frame,
-            }],
-        })
+        )
     }
 
     /// Build two through eight authenticated advertisements of one inner MAC from distinct VTEPs
@@ -278,24 +338,79 @@ impl VxlanProbe {
         if !(2..=usize::from(VXLAN_MAX_MOBILITY_STEPS)).contains(&steps.len()) {
             return Err(VxlanProbeError::InvalidStepCount);
         }
+        // Validate schedule, scope, and sequence ordering before performing HMAC authentication
         validate_schedule(steps.len(), interval, limits)?;
         validate_scope(steps, destination, vni, inner_source, inner_destination)?;
-        let identity = validate_sequences(steps)?;
-        let mut prepared = Vec::with_capacity(steps.len());
+        let _ = validate_sequences(steps)?;
+        let mut authenticated = Vec::with_capacity(steps.len());
         for step in steps {
             let canary = step.canary();
             let payload = l2_canary::encode(&canary, key).map_err(VxlanProbeError::Key)?;
+            authenticated.push(VxlanAuthenticatedStep::new(step.source(), payload)?);
+        }
+        Self::from_authenticated_steps(
+            &authenticated,
+            destination,
+            vni,
+            inner_source,
+            inner_destination,
+            interval,
+            limits,
+        )
+    }
+
+    /// Reconstruct one finite assessment from typed endpoints and fixed authenticated payloads
+    ///
+    /// The helper-facing boundary independently creates every Ethernet, IPv4, UDP, and VXLAN
+    /// header. A single step requires a zero interval; two through eight steps require consecutive
+    /// canary sequences and the fixed mobility interval floor.
+    ///
+    /// # Errors
+    /// Rejects invalid payloads, endpoints, VNI, identity sequences, timing, or encoding failures
+    pub fn from_authenticated_steps(
+        steps: &[VxlanAuthenticatedStep],
+        destination: VxlanEndpoint,
+        vni: u32,
+        inner_source: MacAddress,
+        inner_destination: MacAddress,
+        interval: Duration,
+        limits: Limits,
+    ) -> Result<Self, VxlanProbeError> {
+        if steps.len() == 1 {
+            if interval != Duration::ZERO {
+                return Err(VxlanProbeError::InvalidInterval);
+            }
+        } else if (2..=usize::from(VXLAN_MAX_MOBILITY_STEPS)).contains(&steps.len()) {
+            validate_schedule(steps.len(), interval, limits)?;
+        } else {
+            return Err(VxlanProbeError::InvalidStepCount);
+        }
+        let semantic: Result<Vec<_>, _> = steps
+            .iter()
+            .map(|step| {
+                let canary = crate::wire::structural_canary(&step.payload)
+                    .ok_or(VxlanProbeError::InvalidPayload)?;
+                Ok(VxlanCanaryStep::new(step.source, canary))
+            })
+            .collect();
+        let semantic = semantic?;
+        validate_scope(&semantic, destination, vni, inner_source, inner_destination)?;
+        let identity = validate_sequences(&semantic)?;
+        let mut prepared = Vec::with_capacity(steps.len());
+        for (authenticated, decoded) in steps.iter().zip(&semantic) {
+            let canary = decoded.canary();
             prepared.push(PreparedStep {
-                source: step.source(),
+                source: authenticated.source,
                 sequence: canary.sequence(),
                 nonce: canary.nonce(),
+                payload: authenticated.payload,
                 frame: encode_frame(
-                    step.source(),
+                    authenticated.source,
                     destination,
                     vni,
                     inner_source,
                     inner_destination,
-                    &payload,
+                    &authenticated.payload,
                 )?,
             });
         }
@@ -372,6 +487,16 @@ impl VxlanProbe {
             .iter()
             .map(|step| step.frame.as_slice())
             .collect()
+    }
+
+    /// Iterate over the typed authenticated steps needed for independent helper reconstruction
+    pub fn authenticated_steps(
+        &self,
+    ) -> impl ExactSizeIterator<Item = VxlanAuthenticatedStep> + '_ {
+        self.steps.iter().map(|step| VxlanAuthenticatedStep {
+            source: step.source,
+            payload: step.payload,
+        })
     }
 
     /// Return the exact independently precomputed frame for a send attempt
