@@ -24,34 +24,49 @@ pub(super) struct Offer {
 }
 
 pub(super) fn offer(frame: &[u8], source: MacAddress, transaction: NonZeroU32) -> Option<Offer> {
-    let (source_mac, payload) = ethernet(frame, source)?;
-    let ip = ipv4(payload)?;
+    offer_matching(frame, |destination, client_mac, xid| {
+        ((destination == source.bytes() || destination == [0xff; 6])
+            && client_mac == source.bytes()
+            && xid == transaction.get())
+        .then_some(())
+    })
+    .map(|((), offer)| offer)
+}
+
+/// Parse Ethernet, IPv4, UDP, and DHCP headers once and correlate against a caller-selected client
+pub(super) fn offer_matching<T>(
+    frame: &[u8],
+    match_client: impl FnOnce([u8; 6], [u8; 6], u32) -> Option<T>,
+) -> Option<(T, Offer)> {
+    let ethernet = l2_core::decode(frame).ok()?;
+    if ethernet.field != FrameField::EtherType(0x0800) || !ethernet.vlan_tags.is_empty() {
+        return None;
+    }
+    let source_mac = MacAddress::new(ethernet.source).ok()?;
+    let ip = ipv4(ethernet.payload)?;
     let udp = udp(&ip)?;
     let payload = udp.payload();
-    let dhcp = dhcp(payload, source, transaction)?;
+    let dhcp = dhcp_reply(payload)?;
+    let matched = match_client(
+        ethernet.destination,
+        dhcp.client_hardware_address().0,
+        dhcp.transaction_id(),
+    )?;
     let address = dhcp.your_ip();
     let (server, lease_seconds) = options::offer(payload)?;
     validate_addresses(server, address, ip.dst_addr())?;
-    Some(Offer {
-        server,
-        address,
-        lease_seconds,
-        source_mac,
-        source_ip: ip.src_addr(),
-        relay_ip: dhcp.relay_agent_ip(),
-        udp_checksum_present: udp.checksum() != 0,
-    })
-}
-
-fn ethernet(frame: &[u8], source: MacAddress) -> Option<(MacAddress, &[u8])> {
-    let frame = l2_core::decode(frame).ok()?;
-    if frame.field != FrameField::EtherType(0x0800)
-        || !frame.vlan_tags.is_empty()
-        || (frame.destination != source.bytes() && frame.destination != [0xff; 6])
-    {
-        return None;
-    }
-    Some((MacAddress::new(frame.source).ok()?, frame.payload))
+    Some((
+        matched,
+        Offer {
+            server,
+            address,
+            lease_seconds,
+            source_mac,
+            source_ip: ip.src_addr(),
+            relay_ip: dhcp.relay_agent_ip(),
+            udp_checksum_present: udp.checksum() != 0,
+        },
+    ))
 }
 
 fn ipv4(payload: &[u8]) -> Option<Ipv4Packet<&[u8]>> {
@@ -100,14 +115,12 @@ fn udp<'a>(ip: &Ipv4Packet<&'a [u8]>) -> Option<UdpPacket<&'a [u8]>> {
     Some(udp)
 }
 
-fn dhcp(payload: &[u8], source: MacAddress, transaction: NonZeroU32) -> Option<DhcpPacket<&[u8]>> {
+fn dhcp_reply(payload: &[u8]) -> Option<DhcpPacket<&[u8]>> {
     let packet = DhcpPacket::new_checked(payload).ok()?;
     if packet.opcode() != DhcpOpCode::Reply
         || packet.hardware_type() != ArpHardware::Ethernet
         || packet.hardware_len() != 6
         || packet.magic_number() != 0x6382_5363
-        || packet.transaction_id() != transaction.get()
-        || packet.client_hardware_address().0 != source.bytes()
     {
         return None;
     }

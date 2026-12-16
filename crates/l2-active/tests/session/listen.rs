@@ -16,6 +16,27 @@ fn limits(packets: u32, bytes: u64) -> Result<Limits, Box<dyn Error>> {
     Ok(Limits::new(Duration::from_millis(40), packets, bytes)?)
 }
 
+fn captured_with_vlan(
+    bytes: Vec<u8>,
+    vlan: l2_capture::VlanAuxData,
+) -> Result<l2_capture::CapturedFrame, Box<dyn Error>> {
+    let original_len = u32::try_from(bytes.len())?;
+    let metadata = l2_capture::CaptureMetadata::new(
+        l2_capture::InterfaceId {
+            section: 0,
+            index: 5,
+        },
+        original_len,
+        None,
+        None,
+        l2_capture::Direction::Inbound,
+        Some(vlan),
+        l2_capture::FcsStatus::Absent,
+    )
+    .with_linux_interface(support::identity()?);
+    Ok(l2_capture::CapturedFrame::new(bytes, metadata)?)
+}
+
 #[test]
 fn listening_collects_actual_frames_without_send_or_presend_drain() -> Result<(), Box<dyn Error>> {
     let bytes = vec![7; 60];
@@ -127,5 +148,88 @@ fn listening_charges_unrelated_frames_against_packet_limit() -> Result<(), Box<d
     assert_eq!(summary.outbound_packets(), 1);
     assert_eq!(summary.total_received_packets(), Some(1));
     assert_eq!(summary.stop_reason(), StopReason::PacketLimit);
+    Ok(())
+}
+
+#[test]
+fn double_tag_listener_admits_only_expected_auxiliary_vlan() -> Result<(), Box<dyn Error>> {
+    let accepted = captured_with_vlan(
+        vec![7; 60],
+        l2_capture::VlanAuxData {
+            tpid: 0x8100,
+            tci: 20,
+        },
+    )?;
+    let rejected = captured_with_vlan(
+        vec![8; 60],
+        l2_capture::VlanAuxData {
+            tpid: 0x8100,
+            tci: 30,
+        },
+    )?;
+    let mut link = support::Link::new(
+        vec![ReceiveEvent::Frame(rejected), ReceiveEvent::Frame(accepted)],
+        Some(0),
+    )?;
+    let mut observed = 0;
+    let summary = super::run_listen_double_tag_until(
+        &mut link,
+        limits(4, 1024)?,
+        &AtomicBool::new(false),
+        Instant::now() + Duration::from_secs(1),
+        10,
+        20,
+        |_| {
+            observed += 1;
+            true
+        },
+    )?;
+    assert_eq!(observed, 1);
+    assert_eq!(summary.unscoped_packets(), 1);
+    assert_eq!(summary.stop_reason(), StopReason::ObservationLimit);
+    Ok(())
+}
+
+#[test]
+fn typed_tag_listener_requires_matching_auxiliary_tpid_and_vlan() -> Result<(), Box<dyn Error>> {
+    let wrong_tpid = captured_with_vlan(
+        vec![8; 60],
+        l2_capture::VlanAuxData {
+            tpid: l2_core::TPID_8021Q,
+            tci: 100,
+        },
+    )?;
+    let service_tag = captured_with_vlan(
+        vec![7; 60],
+        l2_capture::VlanAuxData {
+            tpid: l2_core::TPID_8021AD,
+            tci: 100,
+        },
+    )?;
+    let mut link = support::Link::new(
+        vec![
+            ReceiveEvent::Frame(wrong_tpid),
+            ReceiveEvent::Frame(service_tag),
+        ],
+        Some(0),
+    )?;
+    let mut observed = 0;
+    let summary = super::run_listen_tag_stack_until(
+        &mut link,
+        limits(4, 1024)?,
+        &AtomicBool::new(false),
+        Instant::now() + Duration::from_secs(1),
+        l2_core::TPID_8021AD,
+        100,
+        l2_core::TPID_8021Q,
+        37,
+        |_| {
+            observed += 1;
+            true
+        },
+    )?;
+    assert_eq!(observed, 1);
+    assert_eq!(summary.unscoped_packets(), 1);
+    assert_eq!(summary.stop_reason(), StopReason::ObservationLimit);
     Ok(())
 }

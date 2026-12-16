@@ -19,13 +19,14 @@ __pycache__/
 /pcap_samples
 /tests/pcaps
 /review
-/docs
+/docs/*
 /notes
 /reports
 /investigations
 *.[mM][dD]
 *.[rR][sS][tT]
 *.[lL][oO][gG]
+!/docs/red-team-parity.md
 .env
 .env.*
 

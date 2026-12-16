@@ -43,6 +43,7 @@ pub struct RunSummary {
     pub(crate) stop_reason: StopReason,
     pub(crate) send_attempted: bool,
     pub(crate) pre_send_usage: Option<PreSendUsage>,
+    pub(crate) sent_packets: u32,
     pub(crate) sent_bytes: u64,
     pub(crate) received_packets: u32,
     pub(crate) received_bytes: u64,
@@ -79,7 +80,7 @@ impl RunSummary {
     /// Return how many complete frames the socket accepted
     #[must_use]
     pub const fn sent_packets(&self) -> u32 {
-        (self.sent_bytes != 0) as u32
+        self.sent_packets
     }
 
     /// Return socket-accepted frame bytes, excluding FCS
