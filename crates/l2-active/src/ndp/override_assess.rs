@@ -1,6 +1,11 @@
 //! Finite Neighbor Advertisement override assessment with precomputed restoration
 
-use std::{fmt, net::Ipv6Addr};
+use std::{
+    fmt,
+    net::Ipv6Addr,
+    sync::atomic::AtomicBool,
+    time::{Duration, Instant},
+};
 
 use l2_core::{EthernetFrame, FrameField};
 use l2_onpath::MacAddress;
@@ -12,13 +17,19 @@ use smoltcp::{
     },
 };
 
-use crate::Limits;
+use crate::{
+    ActiveLink, Limits, RunError, RunSummary,
+    session::{deadline_for, run_cleanup_sequence_until},
+};
 
 use super::plan::usable_unicast;
 
 const IPV6_LEN: usize = 40;
 const NA_LEN: usize = 32;
 const FRAME_LEN: usize = 14 + IPV6_LEN + NA_LEN;
+
+/// Fixed delay between the directed claim and mandatory restoration
+pub const NEIGHBOR_OVERRIDE_INTERVAL: Duration = Duration::from_millis(100);
 
 /// Failure to prepare a scoped Neighbor Advertisement override assessment
 #[derive(Debug)]
@@ -32,6 +43,8 @@ pub enum NeighborOverrideError {
     TargetOffLink,
     /// Claimant, legitimate owner, and observer identities must be distinct
     InvalidIdentity,
+    /// Timeout cannot fit the mandatory restoration delay
+    ScheduleExceedsTimeout,
     /// Shared Ethernet encoding failed
     Encode(l2_core::EncodeError),
 }
@@ -48,6 +61,9 @@ impl fmt::Display for NeighborOverrideError {
             }
             Self::InvalidIdentity => {
                 output.write_str("observer, claimant, and legitimate owner MACs must be distinct")
+            }
+            Self::ScheduleExceedsTimeout => {
+                output.write_str("neighbor override restoration cannot finish before the timeout")
             }
             Self::Encode(error) => write!(output, "cannot encode neighbor advertisement: {error}"),
         }
@@ -109,6 +125,9 @@ impl NeighborOverrideAssessment {
             || claimant_mac == legitimate_owner_mac
         {
             return Err(NeighborOverrideError::InvalidIdentity);
+        }
+        if limits.timeout() < NEIGHBOR_OVERRIDE_INTERVAL + crate::session::CLEANUP_SEND_RESERVE {
+            return Err(NeighborOverrideError::ScheduleExceedsTimeout);
         }
         let claim = encode(
             claimant_mac,
@@ -199,6 +218,39 @@ impl NeighborOverrideAssessment {
     #[must_use]
     pub const fn limits(&self) -> Limits {
         self.limits
+    }
+
+    /// Send the directed claim and mandatory restoration sequence
+    ///
+    /// # Errors
+    /// Returns a bounded transport, accounting, or deadline error
+    pub fn run(
+        &self,
+        link: &mut impl ActiveLink,
+        cancelled: &AtomicBool,
+    ) -> Result<RunSummary, RunError> {
+        self.run_until(link, cancelled, deadline_for(self.limits)?)
+    }
+
+    /// Send the complete sequence under one shared absolute deadline
+    ///
+    /// # Errors
+    /// Returns a bounded transport, accounting, or deadline error
+    pub fn run_until(
+        &self,
+        link: &mut impl ActiveLink,
+        cancelled: &AtomicBool,
+        deadline: Instant,
+    ) -> Result<RunSummary, RunError> {
+        run_cleanup_sequence_until(
+            link,
+            &[self.claim.as_slice()],
+            self.restoration.as_slice(),
+            NEIGHBOR_OVERRIDE_INTERVAL,
+            self.limits,
+            cancelled,
+            deadline,
+        )
     }
 }
 

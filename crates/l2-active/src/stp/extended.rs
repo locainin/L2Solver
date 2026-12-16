@@ -252,6 +252,69 @@ impl MstpProbe {
         &self.frame
     }
 
+    /// Return the advertising bridge identity
+    #[must_use]
+    pub const fn source_mac(&self) -> MacAddress {
+        self.source_mac
+    }
+
+    /// Return the selected external CIST root identity
+    #[must_use]
+    pub const fn external_root(&self) -> MacAddress {
+        self.external_root
+    }
+
+    /// Return the selected regional root identity
+    #[must_use]
+    pub const fn regional_root(&self) -> MacAddress {
+        self.regional_root
+    }
+
+    /// Borrow the unpadded printable region name
+    #[must_use]
+    pub fn region_name(&self) -> &[u8] {
+        // Construction validates the retained length; fail closed if that invariant is ever broken
+        self.region_name
+            .get(..usize::from(self.region_name_len))
+            .unwrap_or_default()
+    }
+
+    /// Return the region configuration revision
+    #[must_use]
+    pub const fn revision(&self) -> u16 {
+        self.revision
+    }
+
+    /// Return the region configuration digest
+    #[must_use]
+    pub const fn digest(&self) -> [u8; 16] {
+        self.digest
+    }
+
+    /// Return the external root path cost
+    #[must_use]
+    pub const fn external_root_cost(&self) -> u32 {
+        self.external_root_cost
+    }
+
+    /// Return the internal regional-root path cost
+    #[must_use]
+    pub const fn internal_root_cost(&self) -> u32 {
+        self.internal_root_cost
+    }
+
+    /// Return the nonzero twelve-bit port number
+    #[must_use]
+    pub const fn port_number(&self) -> NonZeroU16 {
+        self.port_number
+    }
+
+    /// Return the remaining CIST hop count
+    #[must_use]
+    pub const fn remaining_hops(&self) -> NonZeroU8 {
+        self.remaining_hops
+    }
+
     /// Return the exact finite send count
     #[must_use]
     pub const fn sends(&self) -> NonZeroU8 {
@@ -454,6 +517,12 @@ impl PvstProbe {
     #[must_use]
     pub const fn root_mac(&self) -> MacAddress {
         self.root_mac
+    }
+
+    /// Return the admitted capture limits
+    #[must_use]
+    pub const fn limits(&self) -> Limits {
+        self.limits
     }
 
     /// Run the finite matrix and correlate PVST+ peer advertisements

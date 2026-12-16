@@ -96,11 +96,11 @@ pub(super) fn pado(probe: &PppoeDiscoveryProbe, bytes: &[u8]) -> Option<PppoePad
 fn parse_tags(tags: &[u8], host_unique: [u8; 16], requested_service: &[u8]) -> Option<ParsedTags> {
     let mut offset = 0;
     let mut count = 0;
-    let mut service_name = None;
-    let mut ac_name = None;
+    let mut service_name: Option<&[u8]> = None;
+    let mut ac_name: Option<&[u8]> = None;
     let mut matched_host = false;
-    let mut ac_cookie = None;
-    let mut relay_session_id = None;
+    let mut ac_cookie: Option<&[u8]> = None;
+    let mut relay_session_id: Option<&[u8]> = None;
     while offset < tags.len() {
         count += 1;
         if count > MAX_TAGS {
@@ -121,22 +121,22 @@ fn parse_tags(tags: &[u8], host_unique: [u8; 16], requested_service: &[u8]) -> O
             TAG_SERVICE_NAME if value.len() <= super::MAX_SERVICE_NAME_LEN => {
                 // RFC 2516 §5.2 allows multiple Service-Name tags; prefer an exact match or keep the first valid tag
                 if service_name.is_none() || value == requested_service {
-                    service_name = Some(value.to_vec());
+                    service_name = Some(value);
                 }
             }
             TAG_AC_NAME
                 if ac_name.is_none() && !value.is_empty() && value.len() <= MAX_AC_NAME_LEN =>
             {
-                ac_name = Some(value.to_vec());
+                ac_name = Some(value);
             }
             TAG_HOST_UNIQ if !matched_host && value == host_unique => matched_host = true,
             TAG_AC_COOKIE if ac_cookie.is_none() && value.len() <= MAX_OPAQUE_TAG_LEN => {
-                ac_cookie = Some(value.to_vec());
+                ac_cookie = Some(value);
             }
             TAG_RELAY_SESSION_ID
                 if relay_session_id.is_none() && value.len() <= MAX_OPAQUE_TAG_LEN =>
             {
-                relay_session_id = Some(value.to_vec());
+                relay_session_id = Some(value);
             }
             TAG_END_OF_LIST | TAG_SERVICE_NAME | TAG_AC_NAME | TAG_HOST_UNIQ | TAG_AC_COOKIE
             | TAG_RELAY_SESSION_ID => return None,
@@ -147,10 +147,10 @@ fn parse_tags(tags: &[u8], host_unique: [u8; 16], requested_service: &[u8]) -> O
         return None;
     }
     Some(ParsedTags {
-        ac_name: ac_name?,
-        service_name: service_name?,
-        ac_cookie,
-        relay_session_id,
+        ac_name: ac_name?.to_vec(),
+        service_name: service_name?.to_vec(),
+        ac_cookie: ac_cookie.map(ToOwned::to_owned),
+        relay_session_id: relay_session_id.map(ToOwned::to_owned),
     })
 }
 

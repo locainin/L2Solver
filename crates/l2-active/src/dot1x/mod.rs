@@ -8,7 +8,8 @@ mod session;
 mod wire;
 
 pub use key::{
-    EapolKeyError, EapolKeyPosture, EapolKeyRelay, EapolKeyRelayDirection, EapolKeyRelayFrame,
+    EAPOL_KEY_MAX_RELAY_FRAMES, EapolKeyCapture, EapolKeyError, EapolKeyMonitor, EapolKeyPosture,
+    EapolKeyRelay, EapolKeyRelayDirection, EapolKeyRelayFrame, EapolKeyRelayProbe,
 };
 pub use plan::Dot1xProbe;
 pub use relay::{

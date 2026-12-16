@@ -1,10 +1,18 @@
 //! Finite rogue-server stimuli for DHCPv6-Shield assessment
 
-use std::{fmt, net::Ipv6Addr, time::Duration};
+use std::{
+    fmt,
+    net::Ipv6Addr,
+    sync::atomic::AtomicBool,
+    time::{Duration, Instant},
+};
 
 use l2_onpath::MacAddress;
 
-use crate::Limits;
+use crate::{
+    ActiveLink, Limits, RunError, RunSummary,
+    session::{deadline_for, send_only_until},
+};
 
 const CLIENT_PORT: u16 = 546;
 const SERVER_PORT: u16 = 547;
@@ -132,9 +140,12 @@ pub struct Dhcpv6ShieldAssessment {
     client: Dhcpv6ClientTransaction,
     server_mac: MacAddress,
     server_ip: Ipv6Addr,
+    server_duid: Vec<u8>,
     client_mac: MacAddress,
     client_ip: Ipv6Addr,
     offered_address: Ipv6Addr,
+    preferred_lifetime: Duration,
+    valid_lifetime: Duration,
     limits: Limits,
     frame: Vec<u8>,
 }
@@ -199,9 +210,12 @@ impl Dhcpv6ShieldAssessment {
             client,
             server_mac,
             server_ip,
+            server_duid: server_duid.to_vec(),
             client_mac,
             client_ip,
             offered_address,
+            preferred_lifetime,
+            valid_lifetime,
             limits,
             frame,
         })
@@ -237,6 +251,12 @@ impl Dhcpv6ShieldAssessment {
         self.server_ip
     }
 
+    /// Return the exact server DUID encoded in the response
+    #[must_use]
+    pub fn server_duid(&self) -> &[u8] {
+        &self.server_duid
+    }
+
     /// Return the selected client MAC
     #[must_use]
     pub const fn client_mac(&self) -> MacAddress {
@@ -255,10 +275,47 @@ impl Dhcpv6ShieldAssessment {
         self.offered_address
     }
 
+    /// Return the offered preferred lifetime
+    #[must_use]
+    pub const fn preferred_lifetime(&self) -> Duration {
+        self.preferred_lifetime
+    }
+
+    /// Return the offered valid lifetime
+    #[must_use]
+    pub const fn valid_lifetime(&self) -> Duration {
+        self.valid_lifetime
+    }
+
     /// Return admitted execution limits
     #[must_use]
     pub const fn limits(&self) -> Limits {
         self.limits
+    }
+
+    /// Send the one exact transaction-correlated response
+    ///
+    /// # Errors
+    /// Returns a bounded transport, accounting, or deadline error
+    pub fn run(
+        &self,
+        link: &mut impl ActiveLink,
+        cancelled: &AtomicBool,
+    ) -> Result<RunSummary, RunError> {
+        self.run_until(link, cancelled, deadline_for(self.limits)?)
+    }
+
+    /// Send the response under one shared absolute deadline
+    ///
+    /// # Errors
+    /// Returns a bounded transport, accounting, or deadline error
+    pub fn run_until(
+        &self,
+        link: &mut impl ActiveLink,
+        cancelled: &AtomicBool,
+        deadline: Instant,
+    ) -> Result<RunSummary, RunError> {
+        send_only_until(link, self.frame(), self.limits, cancelled, deadline)
     }
 }
 

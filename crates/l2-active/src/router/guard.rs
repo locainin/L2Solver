@@ -1,6 +1,11 @@
 //! Finite Router Advertisement Guard assessment frames
 
-use std::{fmt, net::Ipv6Addr, time::Duration};
+use std::{
+    fmt,
+    net::Ipv6Addr,
+    sync::atomic::AtomicBool,
+    time::{Duration, Instant},
+};
 
 use l2_core::{EthernetFrame, FrameField};
 use l2_onpath::MacAddress;
@@ -13,7 +18,13 @@ use smoltcp::{
     },
 };
 
-use crate::Limits;
+use crate::{
+    ActiveLink, Limits, RunError, RunSummary,
+    session::{deadline_for, run_cleanup_sequence_until},
+};
+
+/// Fixed delay between Router Advertisement Guard assessment frames
+pub const RA_GUARD_INTERVAL: Duration = Duration::from_millis(100);
 
 const IPV6_LEN: usize = 40;
 const DESTINATION_OPTIONS_LEN: usize = 8;
@@ -37,6 +48,8 @@ pub enum RaGuardPlanError {
     PrefixLifetimeOverflow,
     /// Router lifetime does not fit the RFC 4861 field
     RouterLifetimeOverflow,
+    /// Timeout cannot fit the mandatory inter-frame intervals and withdrawal
+    ScheduleExceedsTimeout,
     /// The shared Ethernet encoder rejected a frame
     Encode(l2_core::EncodeError),
 }
@@ -57,6 +70,8 @@ impl fmt::Display for RaGuardPlanError {
             Self::RouterLifetimeOverflow => {
                 output.write_str("router lifetime exceeds the 16-bit wire field")
             }
+            Self::ScheduleExceedsTimeout => output
+                .write_str("router advertisement guard schedule cannot finish before the timeout"),
             Self::Encode(error) => write!(output, "cannot encode router advertisement: {error}"),
         }
     }
@@ -78,6 +93,9 @@ pub struct RaGuardAssessment {
     source_ip: Ipv6Addr,
     prefix: Ipv6Addr,
     prefix_len: u8,
+    router_lifetime: Duration,
+    valid_lifetime: Duration,
+    preferred_lifetime: Duration,
     limits: Limits,
     standard: [u8; STANDARD_FRAME_LEN],
     extension_header: [u8; EXTENSION_FRAME_LEN],
@@ -129,6 +147,9 @@ impl RaGuardAssessment {
         if valid_lifetime.as_secs() > u64::from(u32::MAX) {
             return Err(RaGuardPlanError::PrefixLifetimeOverflow);
         }
+        if limits.timeout() < RA_GUARD_INTERVAL * 2 + crate::session::CLEANUP_SEND_RESERVE {
+            return Err(RaGuardPlanError::ScheduleExceedsTimeout);
+        }
         // Compute the active RA ICMPv6 payload once for both standard and extension-header frames
         let active_body = ra_payload(
             source_mac,
@@ -158,6 +179,9 @@ impl RaGuardAssessment {
             source_ip,
             prefix,
             prefix_len,
+            router_lifetime,
+            valid_lifetime,
+            preferred_lifetime,
             limits,
             standard,
             extension_header,
@@ -207,10 +231,61 @@ impl RaGuardAssessment {
         self.prefix_len
     }
 
+    /// Return the advertised router lifetime
+    #[must_use]
+    pub const fn router_lifetime(&self) -> Duration {
+        self.router_lifetime
+    }
+
+    /// Return the advertised valid prefix lifetime
+    #[must_use]
+    pub const fn valid_lifetime(&self) -> Duration {
+        self.valid_lifetime
+    }
+
+    /// Return the advertised preferred prefix lifetime
+    #[must_use]
+    pub const fn preferred_lifetime(&self) -> Duration {
+        self.preferred_lifetime
+    }
+
     /// Return the admitted assessment limits
     #[must_use]
     pub const fn limits(&self) -> Limits {
         self.limits
+    }
+
+    /// Send the standard, extension-header, and mandatory withdrawal sequence
+    ///
+    /// # Errors
+    /// Returns a bounded transport, accounting, or deadline error
+    pub fn run(
+        &self,
+        link: &mut impl ActiveLink,
+        cancelled: &AtomicBool,
+    ) -> Result<RunSummary, RunError> {
+        self.run_until(link, cancelled, deadline_for(self.limits)?)
+    }
+
+    /// Send the complete sequence under one shared absolute deadline
+    ///
+    /// # Errors
+    /// Returns a bounded transport, accounting, or deadline error
+    pub fn run_until(
+        &self,
+        link: &mut impl ActiveLink,
+        cancelled: &AtomicBool,
+        deadline: Instant,
+    ) -> Result<RunSummary, RunError> {
+        run_cleanup_sequence_until(
+            link,
+            &[self.standard.as_slice(), self.extension_header.as_slice()],
+            self.withdrawal.as_slice(),
+            RA_GUARD_INTERVAL,
+            self.limits,
+            cancelled,
+            deadline,
+        )
     }
 }
 

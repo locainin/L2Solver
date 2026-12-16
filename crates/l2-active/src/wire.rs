@@ -306,28 +306,40 @@ pub fn valid_canary_payload(
     payload: &[u8; l2_canary::WIRE_LEN],
     identity: l2_canary::CanaryIdentity,
 ) -> bool {
-    let Some(run) = payload.get(l2_canary::RUN_ID_OFFSET..l2_canary::SOURCE_AGENT_ID_OFFSET) else {
-        return false;
-    };
-    let Some(source) =
-        payload.get(l2_canary::SOURCE_AGENT_ID_OFFSET..l2_canary::DESTINATION_AGENT_ID_OFFSET)
-    else {
-        return false;
-    };
-    let Some(destination) =
-        payload.get(l2_canary::DESTINATION_AGENT_ID_OFFSET..l2_canary::SEQUENCE_OFFSET)
-    else {
-        return false;
-    };
-    let Some(sequence) = payload
-        .get(l2_canary::SEQUENCE_OFFSET..l2_canary::NONCE_OFFSET)
-        .and_then(|bytes| <[u8; 8]>::try_from(bytes).ok())
-    else {
-        return false;
-    };
-    payload.first().copied() == Some(l2_canary::VERSION)
-        && run == identity.run_id().as_bytes()
-        && source == identity.source_agent_id().as_bytes()
-        && destination == identity.destination_agent_id().as_bytes()
-        && u64::from_be_bytes(sequence) != 0
+    structural_canary(payload).is_some_and(|canary| canary.identity() == identity)
+}
+
+/// Decode structurally checked canary fields without treating the HMAC as verified
+pub fn structural_canary(payload: &[u8; l2_canary::WIRE_LEN]) -> Option<l2_canary::Canary> {
+    if payload.first().copied() != Some(l2_canary::VERSION) {
+        return None;
+    }
+    let run = payload
+        .get(l2_canary::RUN_ID_OFFSET..l2_canary::SOURCE_AGENT_ID_OFFSET)?
+        .try_into()
+        .ok()?;
+    let source = payload
+        .get(l2_canary::SOURCE_AGENT_ID_OFFSET..l2_canary::DESTINATION_AGENT_ID_OFFSET)?
+        .try_into()
+        .ok()?;
+    let destination = payload
+        .get(l2_canary::DESTINATION_AGENT_ID_OFFSET..l2_canary::SEQUENCE_OFFSET)?
+        .try_into()
+        .ok()?;
+    let sequence = payload
+        .get(l2_canary::SEQUENCE_OFFSET..l2_canary::NONCE_OFFSET)?
+        .try_into()
+        .ok()
+        .map(u64::from_be_bytes)?;
+    let nonce = payload
+        .get(l2_canary::NONCE_OFFSET..l2_canary::NONCE_OFFSET + l2_canary::NONCE_LEN)?
+        .try_into()
+        .ok()?;
+    let identity = l2_canary::CanaryIdentity::new(
+        l2_canary::RunId::from_recorded(run).ok()?,
+        l2_canary::AgentId::new(source).ok()?,
+        l2_canary::AgentId::new(destination).ok()?,
+    )
+    .ok()?;
+    l2_canary::Canary::new(identity, sequence, nonce).ok()
 }
