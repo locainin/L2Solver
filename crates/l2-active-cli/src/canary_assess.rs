@@ -443,6 +443,26 @@ pub fn fresh_canary() -> Result<(Canary, SessionKey), Error> {
     Ok((canary, key))
 }
 
+pub fn fresh_canary_sequence(
+    count: std::num::NonZeroU8,
+) -> Result<(Vec<Canary>, SessionKey), Error> {
+    let (first, key) = fresh_canary()?;
+    let mut canaries = Vec::new();
+    canaries
+        .try_reserve_exact(usize::from(count.get()))
+        .map_err(|_| Error::Allocation)?;
+    canaries.push(first);
+    for sequence in 2..=u64::from(count.get()) {
+        let mut nonce = [0_u8; NONCE_LEN];
+        fill_entropy(&mut nonce)?;
+        canaries.push(
+            Canary::new(first.identity(), sequence, nonce)
+                .map_err(|error| Error::Entropy(io::Error::other(error)))?,
+        );
+    }
+    Ok((canaries, key))
+}
+
 fn nonzero_16() -> Result<[u8; l2_canary::ID_LEN], Error> {
     for _ in 0..8 {
         let mut bytes = [0_u8; l2_canary::ID_LEN];

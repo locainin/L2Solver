@@ -20,6 +20,7 @@ pub enum SendMode {
     Single,
     SendOnly,
     Burst(u32),
+    BurstOrObservation(u32),
     BurstOrInterfaceDown(u32),
     Listen,
 }
@@ -29,6 +30,16 @@ pub enum Evidence {
     Observed,
     Findings,
     Inconclusive,
+}
+
+impl Evidence {
+    pub const fn observed(observed: bool) -> Self {
+        if observed {
+            Self::Observed
+        } else {
+            Self::Inconclusive
+        }
+    }
 }
 
 pub fn outcome(
@@ -74,6 +85,12 @@ pub fn complete(summary: &RunSummary, mode: SendMode, close_error: Option<&io::E
         }
         SendMode::Burst(expected) => {
             summary.stop_reason() == StopReason::Deadline && summary.sent_packets() == expected
+        }
+        SendMode::BurstOrObservation(expected) => {
+            matches!(
+                summary.stop_reason(),
+                StopReason::Deadline | StopReason::ObservationLimit
+            ) && summary.sent_packets() == expected
         }
         SendMode::BurstOrInterfaceDown(expected) => match summary.stop_reason() {
             StopReason::Deadline => summary.sent_packets() == expected,
@@ -276,23 +293,15 @@ fn code_only_diagnostic(error: &io::Error) -> Diagnostic {
     }
 }
 
-const fn hex_nibble(nibble: u8) -> u8 {
-    if nibble < 10 {
-        b'0' + nibble
-    } else {
-        b'a' + (nibble - 10)
-    }
-}
-
 pub fn frame_hex(bytes: &[u8]) -> Result<String, Error> {
-    let mut output = Vec::new();
     let capacity = bytes.len().checked_mul(2).ok_or(Error::Allocation)?;
+    let mut output = Vec::new();
     output
         .try_reserve_exact(capacity)
         .map_err(|_| Error::Allocation)?;
-    for &byte in bytes {
-        output.push(hex_nibble(byte >> 4));
-        output.push(hex_nibble(byte & 0x0f));
+    output.resize(capacity, 0);
+    for (pair, &byte) in output.as_chunks_mut::<2>().0.iter_mut().zip(bytes) {
+        *pair = [crate::hex_digit(byte >> 4), crate::hex_digit(byte)];
     }
     String::from_utf8(output).map_err(|_| Error::Allocation)
 }
@@ -479,6 +488,32 @@ pub fn write_probe_header(
     scope.write_text(output)
 }
 
+pub fn write_standard_probe<S, B, W>(
+    label: &str,
+    header: &ProbeHeader<'_>,
+    format: OutputFormat,
+    output: &mut W,
+    write_details: impl FnOnce(&mut W) -> Result<(), Error>,
+    build_json: impl FnOnce() -> Result<(S, B), Error>,
+) -> Result<ActiveOutcome, Error>
+where
+    S: Serialize,
+    B: Serialize,
+    W: io::Write,
+{
+    write_probe(
+        header,
+        format,
+        output,
+        |scope, outcome, output| {
+            write_probe_header(label, scope, header.status, outcome, header.summary, output)?;
+            write_details(output)?;
+            write_text_quality(header.summary, header.close_error, output)
+        },
+        build_json,
+    )
+}
+
 pub fn write_probe<S, B, W>(
     header: &ProbeHeader<'_>,
     format: OutputFormat,
@@ -519,8 +554,7 @@ where
                 body,
                 limitation: header.limitation,
             };
-            serde_json::to_writer(&mut *output, &value).map_err(Error::Json)?;
-            writeln!(output).map_err(Error::Output)?;
+            crate::safe_json::write_compact_line(&mut *output, &value)?;
         }
     }
     Ok(outcome)

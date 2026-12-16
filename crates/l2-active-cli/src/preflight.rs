@@ -128,6 +128,48 @@ pub enum HelperStage {
 }
 
 #[cfg(target_os = "linux")]
+pub enum Step<T> {
+    Stopped(PreflightStop),
+    Ready(Box<T>),
+}
+
+#[cfg(target_os = "linux")]
+pub fn discover_or_stop(
+    interface: &l2_active_linux::InterfaceSelector,
+    lookup: std::time::Instant,
+    cancelled: &std::sync::atomic::AtomicBool,
+) -> Result<Step<l2_active_linux::InterfaceInfo>, Error> {
+    match l2_active_linux::discover_until(interface, lookup, cancelled) {
+        Ok(info) => Ok(Step::Ready(Box::new(info))),
+        Err(error) => discovery_failure(error, cancelled).map(Step::Stopped),
+    }
+}
+
+#[cfg(target_os = "linux")]
+pub fn discover_pair_or_stop(
+    first: &l2_active_linux::InterfaceSelector,
+    second: &l2_active_linux::InterfaceSelector,
+    lookup: std::time::Instant,
+    cancelled: &std::sync::atomic::AtomicBool,
+) -> Result<
+    Step<(
+        l2_active_linux::InterfaceInfo,
+        l2_active_linux::InterfaceInfo,
+    )>,
+    Error,
+> {
+    let first_info = match discover_or_stop(first, lookup, cancelled)? {
+        Step::Stopped(stop) => return Ok(Step::Stopped(stop)),
+        Step::Ready(info) => *info,
+    };
+    let second_info = match discover_or_stop(second, lookup, cancelled)? {
+        Step::Stopped(stop) => return Ok(Step::Stopped(stop)),
+        Step::Ready(info) => *info,
+    };
+    Ok(Step::Ready(Box::new((first_info, second_info))))
+}
+
+#[cfg(target_os = "linux")]
 pub fn open_failure(
     error: std::io::Error,
     cancelled: &std::sync::atomic::AtomicBool,

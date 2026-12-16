@@ -10,12 +10,13 @@ use std::{
 
 use super::{
     ActiveArgs, ActiveCommand, ArpCommand, CanaryCommand, DhcpCommand, DiscoveryCommand,
-    Dot1xCommand, DtpCommand, Error, HsrpCommand, MplsCommand, NdpCommand, ObserveCommand,
-    StpCommand, VlanCommand, VrrpCommand, VtpCommand, capabilities, cdp_probe, dhcp_active,
-    dhcp_probe, dhcp_release, dhcpv6_probe, dot1x_probe, dot1x_relay, dtp_probe, first_hop_probe,
-    hsrp_probe, interface_capabilities, isl_probe, listen_probe, mpls_probe, ndp_probe,
+    Dot1xCommand, DtpCommand, Error, GlbpCommand, HsrpCommand, IslCommand, LinkControlCommand,
+    MplsCommand, NdpCommand, PppoeCommand, StpCommand, VlanCommand, VrrpCommand, VtpCommand,
+    VxlanCommand, capabilities, cdp_probe, dhcp_active, dhcp_probe, dhcp_release, dhcpv6_probe,
+    dot1x_probe, dot1x_relay, dtp_probe, eapol_key_relay, first_hop_probe, hsrp_probe,
+    interface_capabilities, isl_probe, listen_probe, mka_probe, mpls_probe, ndp_probe, pppoe_probe,
     preflight::{self, HelperStage, PreflightStop},
-    probe, router_probe, stp_probe, switching_probe, vtp_probe,
+    probe, router_probe, stp_probe, switching_probe, vtp_acquire, vtp_probe, vxlan_probe,
 };
 
 #[cfg(target_os = "linux")]
@@ -58,98 +59,75 @@ pub fn execute_process(args: &ActiveArgs, output: &mut impl Write) -> Result<Act
 ///
 /// # Errors
 /// Returns a typed error for discovery, scope, helper, or output failures
-#[expect(
-    clippy::too_many_lines,
-    reason = "the top-level dispatcher keeps every typed CLI operation visible in one exhaustive match"
-)]
 pub fn execute(
     args: &ActiveArgs,
     cancelled: &AtomicBool,
     output: &mut impl Write,
 ) -> Result<ActiveOutcome, Error> {
+    let format = args.format;
     match &args.command {
         ActiveCommand::Capabilities(options) => {
-            query_capabilities(options, args.format, cancelled, output)
+            query_capabilities(options, format, cancelled, output)
         }
-        ActiveCommand::Arp { command } => execute_arp(command, args.format, cancelled, output),
-        ActiveCommand::Dhcp {
-            command: DhcpCommand::Probe(options),
-        } => dhcp_probe::run(options, args.format, cancelled, output),
-        ActiveCommand::Dhcp {
-            command: DhcpCommand::Load(options),
-        } => dhcp_active::run_load(options, args.format, cancelled, output),
-        ActiveCommand::Dhcp {
-            command: DhcpCommand::ServerAssess(options),
-        } => dhcp_active::run_server(options, args.format, cancelled, output),
-        ActiveCommand::Dhcp {
-            command: DhcpCommand::ProbeV6(options),
-        } => dhcpv6_probe::run(options, args.format, cancelled, output),
-        ActiveCommand::Dhcp {
-            command: DhcpCommand::Release(options),
-        } => dhcp_release::run(options, args.format, cancelled, output),
-        ActiveCommand::Ndp {
-            command: NdpCommand::Probe(options),
-        } => ndp_probe::run(options, args.format, cancelled, output),
-        ActiveCommand::Ndp {
-            command: NdpCommand::RouterProbe(options),
-        } => router_probe::run(options, args.format, cancelled, output),
-        ActiveCommand::Stp { command } => execute_stp(command, args.format, cancelled, output),
+        ActiveCommand::Arp { command } => execute_arp(command, format, cancelled, output),
+        ActiveCommand::Dhcp { command } => execute_dhcp(command, format, cancelled, output),
+        ActiveCommand::Ndp { command } => execute_ndp(command, format, cancelled, output),
+        ActiveCommand::Stp { command } => execute_stp(command, format, cancelled, output),
         ActiveCommand::Discovery { command } => {
-            execute_discovery(command, args.format, cancelled, output)
+            execute_discovery(command, format, cancelled, output)
         }
-        ActiveCommand::Dot1x {
-            command: Dot1xCommand::Probe(options),
-        } => dot1x_probe::run(options, args.format, cancelled, output),
-        ActiveCommand::Dot1x {
-            command: Dot1xCommand::Relay(options),
-        } => dot1x_relay::run(options, args.format, cancelled, output),
+        ActiveCommand::Link { command } => execute_link(command, format, cancelled, output),
+        ActiveCommand::Dot1x { command } => execute_dot1x(command, format, cancelled, output),
         ActiveCommand::Vrrp {
             command: VrrpCommand::Observe(options),
-        } => first_hop_probe::vrrp(options, args.format, cancelled, output)
+        } => first_hop_probe::vrrp(options, format, cancelled, output).map_err(Error::codes_only),
+        ActiveCommand::Vrrp {
+            command: VrrpCommand::Advertise(options),
+        } => crate::first_hop_extended_probe::run_vrrp(options, format, cancelled, output),
+        ActiveCommand::Hsrp { command } => execute_hsrp(command, format, cancelled, output),
+        ActiveCommand::Glbp {
+            command: GlbpCommand::Observe(options),
+        } => crate::first_hop_extended_probe::observe_glbp(options, format, cancelled, output)
             .map_err(Error::codes_only),
-        ActiveCommand::Hsrp { command } => execute_hsrp(command, args.format, cancelled, output),
+        ActiveCommand::Glbp {
+            command: GlbpCommand::Advertise(options),
+        } => crate::first_hop_extended_probe::run_glbp(options, format, cancelled, output),
         ActiveCommand::Vlan {
             command: VlanCommand::Assess(options),
-        } => super::vlan_assessment::run(options, args.format, cancelled, output)
+        } => super::vlan_assessment::run(options, format, cancelled, output)
             .map_err(Error::codes_only),
+        ActiveCommand::Vlan {
+            command: VlanCommand::ProviderQinq(options),
+        } => super::provider_qinq::run(options, format, cancelled, output),
         ActiveCommand::Canary {
             command: CanaryCommand::Assess(options),
-        } => execute_canary(options, args.format, cancelled, output),
+        } => execute_canary(options, format, cancelled, output),
         ActiveCommand::Dtp {
             command: DtpCommand::Observe(options),
         } => switching_probe::run(
             switching_probe::Kind::Dtp,
             options,
-            args.format,
+            format,
             cancelled,
             output,
         )
         .map_err(Error::codes_only),
         ActiveCommand::Dtp {
             command: DtpCommand::Negotiate(options),
-        } => dtp_probe::run(options, args.format, cancelled, output),
-        ActiveCommand::Vtp {
-            command: VtpCommand::Observe(options),
-        } => switching_probe::run(
-            switching_probe::Kind::Vtp,
-            options,
-            args.format,
-            cancelled,
-            output,
-        )
-        .map_err(Error::codes_only),
-        ActiveCommand::Vtp {
-            command: VtpCommand::AddVlan(options),
-        } => vtp_probe::run_add(options, args.format, cancelled, output),
-        ActiveCommand::Vtp {
-            command: VtpCommand::DeleteVlan(options),
-        } => vtp_probe::run_delete(options, args.format, cancelled, output),
-        ActiveCommand::Vtp {
-            command: VtpCommand::DeleteAllVlans(options),
-        } => vtp_probe::run_delete_all(options, args.format, cancelled, output),
+        } => dtp_probe::run(options, format, cancelled, output),
+        ActiveCommand::Vtp { command } => execute_vtp(command, format, cancelled, output),
         ActiveCommand::Isl {
-            command: ObserveCommand::Observe(options),
-        } => isl_probe::run(options, args.format, cancelled, output).map_err(Error::codes_only),
+            command: IslCommand::Observe(options),
+        } => isl_probe::run(options, format, cancelled, output).map_err(Error::codes_only),
+        ActiveCommand::Isl {
+            command: IslCommand::Assess(options),
+        } => isl_probe::run_active(options, args.format, cancelled, output),
+        ActiveCommand::Pppoe {
+            command: PppoeCommand::Discover(options),
+        } => pppoe_probe::run(options, args.format, cancelled, output),
+        ActiveCommand::Vxlan {
+            command: VxlanCommand::Assess(options),
+        } => vxlan_probe::run(options, args.format, cancelled, output),
         ActiveCommand::Mpls {
             command: MplsCommand::Observe(options),
         } => mpls_probe::run(options, args.format, cancelled, output).map_err(Error::codes_only),
@@ -176,6 +154,9 @@ fn execute_hsrp(
             first_hop_probe::hsrp(options, format, cancelled, output).map_err(Error::codes_only)
         }
         HsrpCommand::ClaimActive(options) => hsrp_probe::run(options, format, cancelled, output),
+        HsrpCommand::Advertise(options) => {
+            crate::first_hop_extended_probe::run_hsrp(options, format, cancelled, output)
+        }
     }
 }
 
@@ -191,6 +172,12 @@ fn execute_stp(
         }
         StpCommand::GuardAssess(options) => stp_probe::run(options, format, cancelled, output),
         StpCommand::TcnAssess(options) => stp_probe::run_tcn(options, format, cancelled, output),
+        StpCommand::LoadAssess(options) => stp_probe::run_load(options, format, cancelled, output),
+        StpCommand::AlternateAssess(options) => {
+            stp_probe::run_alternate(options, format, cancelled, output)
+        }
+        StpCommand::MstpAssess(options) => stp_probe::run_mstp(options, format, cancelled, output),
+        StpCommand::PvstAssess(options) => stp_probe::run_pvst(options, format, cancelled, output),
     }
 }
 
@@ -214,6 +201,15 @@ fn execute_discovery(
         DiscoveryCommand::LoadCdp(options) => {
             cdp_probe::run_load(options, format, cancelled, output)
         }
+        DiscoveryCommand::RefreshCdp(options) => {
+            crate::discovery_extended_probe::run_cdp(options, format, cancelled, output)
+        }
+        DiscoveryCommand::AssessLldpMed(options) => {
+            crate::discovery_extended_probe::run_lldp_med(options, format, cancelled, output)
+        }
+        DiscoveryCommand::AssessDcbx(options) => {
+            crate::discovery_extended_probe::run_dcbx(options, format, cancelled, output)
+        }
     }
 }
 
@@ -225,6 +221,9 @@ fn execute_arp(
 ) -> Result<ActiveOutcome, Error> {
     match command {
         ArpCommand::Probe(options) => probe::run(options, format, cancelled, output),
+        ArpCommand::TaggedAssess(options) => {
+            crate::state_assessment_probe::run_tagged_arp(options, format, cancelled, output)
+        }
         #[cfg(target_os = "linux")]
         ArpCommand::Lab(options) => arp_lab::run(options, format, cancelled, output),
         #[cfg(not(target_os = "linux"))]
@@ -246,6 +245,103 @@ fn execute_canary(
     {
         let _ = (options, format, cancelled, output);
         Err(Error::Unsupported("canary_assess"))
+    }
+}
+
+fn execute_dhcp(
+    command: &DhcpCommand,
+    format: super::OutputFormat,
+    cancelled: &AtomicBool,
+    output: &mut impl Write,
+) -> Result<ActiveOutcome, Error> {
+    match command {
+        DhcpCommand::Probe(options) => dhcp_probe::run(options, format, cancelled, output),
+        DhcpCommand::Load(options) => dhcp_active::run_load(options, format, cancelled, output),
+        DhcpCommand::ServerAssess(options) => {
+            dhcp_active::run_server(options, format, cancelled, output)
+        }
+        DhcpCommand::ProbeV6(options) => dhcpv6_probe::run(options, format, cancelled, output),
+        DhcpCommand::ShieldV6Assess(options) => {
+            crate::state_assessment_probe::run_dhcpv6_shield(options, format, cancelled, output)
+        }
+        DhcpCommand::Release(options) => dhcp_release::run(options, format, cancelled, output),
+    }
+}
+
+fn execute_ndp(
+    command: &NdpCommand,
+    format: super::OutputFormat,
+    cancelled: &AtomicBool,
+    output: &mut impl Write,
+) -> Result<ActiveOutcome, Error> {
+    match command {
+        NdpCommand::Probe(options) => ndp_probe::run(options, format, cancelled, output),
+        NdpCommand::RouterProbe(options) => router_probe::run(options, format, cancelled, output),
+        NdpCommand::RaGuardAssess(options) => {
+            crate::state_assessment_probe::run_ra_guard(options, format, cancelled, output)
+        }
+        NdpCommand::OverrideAssess(options) => {
+            crate::state_assessment_probe::run_neighbor_override(options, format, cancelled, output)
+        }
+    }
+}
+
+fn execute_link(
+    command: &LinkControlCommand,
+    format: super::OutputFormat,
+    cancelled: &AtomicBool,
+    output: &mut impl Write,
+) -> Result<ActiveOutcome, Error> {
+    match command {
+        LinkControlCommand::AssessLacp(options) => {
+            crate::link_control_probe::run_lacp(options, format, cancelled, output)
+        }
+        LinkControlCommand::AssessPagp(options) => {
+            crate::link_control_probe::run_pagp(options, format, cancelled, output)
+        }
+        LinkControlCommand::AssessUdld(options) => {
+            crate::link_control_probe::run_udld(options, format, cancelled, output)
+        }
+    }
+}
+
+fn execute_dot1x(
+    command: &Dot1xCommand,
+    format: super::OutputFormat,
+    cancelled: &AtomicBool,
+    output: &mut impl Write,
+) -> Result<ActiveOutcome, Error> {
+    match command {
+        Dot1xCommand::Probe(options) => dot1x_probe::run(options, format, cancelled, output),
+        Dot1xCommand::MkaPosture(options) => mka_probe::run(options, format, cancelled, output),
+        Dot1xCommand::Relay(options) => dot1x_relay::run(options, format, cancelled, output),
+        Dot1xCommand::KeyRelay(options) => eapol_key_relay::run(options, format, cancelled, output),
+    }
+}
+
+fn execute_vtp(
+    command: &VtpCommand,
+    format: super::OutputFormat,
+    cancelled: &AtomicBool,
+    output: &mut impl Write,
+) -> Result<ActiveOutcome, Error> {
+    match command {
+        VtpCommand::Observe(options) => switching_probe::run(
+            switching_probe::Kind::Vtp,
+            options,
+            format,
+            cancelled,
+            output,
+        )
+        .map_err(Error::codes_only),
+        VtpCommand::Acquire(options) => vtp_acquire::run(options, format, cancelled, output),
+        VtpCommand::AddVlan(options) => vtp_probe::run_add(options, format, cancelled, output),
+        VtpCommand::DeleteVlan(options) => {
+            vtp_probe::run_delete(options, format, cancelled, output)
+        }
+        VtpCommand::DeleteAllVlans(options) => {
+            vtp_probe::run_delete_all(options, format, cancelled, output)
+        }
     }
 }
 
