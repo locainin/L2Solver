@@ -12,3 +12,5 @@ mod support;
 mod truncation;
 #[path = "switching/vtp.rs"]
 mod vtp;
+#[path = "switching/vtp_probe.rs"]
+mod vtp_probe;

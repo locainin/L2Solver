@@ -12,7 +12,7 @@ use std::{
 
 use l2_active::{
     Limits, ReceiveEvent,
-    canary::{BROADCAST_MAC, CanaryMonitor, CanaryTx},
+    canary::{BROADCAST_MAC, CanaryEncapsulation, CanaryMonitor, CanaryTx},
     dhcpv6::{Dhcpv6PlanError, Dhcpv6Probe, Dhcpv6Status},
     router::{RouterPlanError, RouterPreference, RouterProbe, RouterStatus},
 };
@@ -426,6 +426,171 @@ fn canary_verifies_authentic_frame_and_rejects_tampered_tag() -> Result<(), Box<
             .source_mac(),
         local_mac()?
     );
+    Ok(())
+}
+
+#[test]
+fn double_tagged_canary_encodes_exact_vlan_stack() -> Result<(), Box<dyn Error>> {
+    let run_id = RunId::from_recorded([0x11; 16])?;
+    let src_agent = AgentId::new([0x22; 16])?;
+    let dst_agent = AgentId::new([0x33; 16])?;
+    let identity = CanaryIdentity::new(run_id, src_agent, dst_agent)?;
+    let canary = Canary::new(identity, 1, [0x44; 16])?;
+    let agent_key = AgentKey::new(src_agent, &[0x55; 32])?;
+    let session_key = SessionKey::derive(&agent_key, &identity)?;
+
+    let tx = CanaryTx::new_double_tagged(
+        local_mac()?,
+        BROADCAST_MAC,
+        10,
+        20,
+        &canary,
+        &session_key,
+        limits()?,
+    )?;
+    assert_eq!(
+        tx.encapsulation(),
+        CanaryEncapsulation::DoubleTagged {
+            outer_vlan: 10,
+            inner_vlan: 20,
+        }
+    );
+    let decoded = l2_core::decode(tx.frame())?;
+    let outer = decoded.vlan_tags.first().ok_or("missing outer VLAN")?;
+    let inner = decoded.vlan_tags.get(1).ok_or("missing inner VLAN")?;
+    assert_eq!(decoded.vlan_tags.len(), 2);
+    assert_eq!((outer.tpid, outer.tci), (l2_core::TPID_8021Q, 10));
+    assert_eq!((inner.tpid, inner.tci), (l2_core::TPID_8021Q, 20));
+    assert_eq!(
+        decoded.field,
+        l2_core::FrameField::EtherType(l2_canary::ETHER_TYPE)
+    );
+    assert_eq!(decoded.payload.len(), l2_canary::WIRE_LEN);
+
+    let monitor = CanaryMonitor::new_double_tagged(peer_mac()?, &canary, 10, 20, limits()?)?;
+    let mut rx_link = support::Link::new(Vec::new(), None)?;
+    let interface = rx_link.source;
+    rx_link
+        .events
+        .push_back(ReceiveEvent::Frame(support::captured(
+            tx.frame().to_vec(),
+            Some(interface),
+            u32::try_from(tx.frame().len())?,
+        )?));
+    rx_link.events.push_back(ReceiveEvent::TimedOut);
+    let report = monitor.collect_until(
+        &mut rx_link,
+        &session_key,
+        &AtomicBool::new(false),
+        Instant::now() + Duration::from_secs(2),
+    )?;
+    assert!(report.arrived());
+    Ok(())
+}
+
+#[test]
+fn single_tagged_canary_encodes_and_verifies_exact_vlan() -> Result<(), Box<dyn Error>> {
+    let run_id = RunId::from_recorded([0x61; 16])?;
+    let src_agent = AgentId::new([0x62; 16])?;
+    let dst_agent = AgentId::new([0x63; 16])?;
+    let identity = CanaryIdentity::new(run_id, src_agent, dst_agent)?;
+    let canary = Canary::new(identity, 9, [0x64; 16])?;
+    let agent_key = AgentKey::new(src_agent, &[0x65; 32])?;
+    let session_key = SessionKey::derive(&agent_key, &identity)?;
+
+    let tx = CanaryTx::new_single_tagged(
+        local_mac()?,
+        BROADCAST_MAC,
+        37,
+        &canary,
+        &session_key,
+        limits()?,
+    )?;
+    assert_eq!(
+        tx.encapsulation(),
+        CanaryEncapsulation::SingleTagged { vlan: 37 }
+    );
+    let decoded = l2_core::decode(tx.frame())?;
+    assert_eq!(decoded.vlan_tags.len(), 1);
+    assert_eq!(
+        decoded.vlan_tags.first().map(|tag| (tag.tpid, tag.tci)),
+        Some((l2_core::TPID_8021Q, 37))
+    );
+    assert_eq!(
+        decoded.field,
+        l2_core::FrameField::EtherType(l2_canary::ETHER_TYPE)
+    );
+
+    let monitor = CanaryMonitor::new_single_tagged(peer_mac()?, &canary, 37, limits()?)?;
+    let mut rx_link = support::Link::new(Vec::new(), None)?;
+    let interface = rx_link.source;
+    rx_link
+        .events
+        .push_back(ReceiveEvent::Frame(support::captured(
+            tx.frame().to_vec(),
+            Some(interface),
+            u32::try_from(tx.frame().len())?,
+        )?));
+    rx_link.events.push_back(ReceiveEvent::TimedOut);
+    let report = monitor.collect_until(
+        &mut rx_link,
+        &session_key,
+        &AtomicBool::new(false),
+        Instant::now() + Duration::from_secs(2),
+    )?;
+    assert!(report.arrived());
+    Ok(())
+}
+
+#[test]
+fn single_tagged_canary_rejects_reserved_vlan_ids() -> Result<(), Box<dyn Error>> {
+    let run_id = RunId::from_recorded([0x71; 16])?;
+    let src_agent = AgentId::new([0x72; 16])?;
+    let dst_agent = AgentId::new([0x73; 16])?;
+    let identity = CanaryIdentity::new(run_id, src_agent, dst_agent)?;
+    let canary = Canary::new(identity, 1, [0x74; 16])?;
+    let agent_key = AgentKey::new(src_agent, &[0x75; 32])?;
+    let session_key = SessionKey::derive(&agent_key, &identity)?;
+    for vlan in [0, 4095] {
+        assert!(
+            CanaryTx::new_single_tagged(
+                local_mac()?,
+                BROADCAST_MAC,
+                vlan,
+                &canary,
+                &session_key,
+                limits()?,
+            )
+            .is_err()
+        );
+        assert!(CanaryMonitor::new_single_tagged(peer_mac()?, &canary, vlan, limits()?).is_err());
+    }
+    Ok(())
+}
+
+#[test]
+fn double_tagged_canary_rejects_reserved_or_equal_vlan_ids() -> Result<(), Box<dyn Error>> {
+    let run_id = RunId::from_recorded([0x11; 16])?;
+    let src_agent = AgentId::new([0x22; 16])?;
+    let dst_agent = AgentId::new([0x33; 16])?;
+    let identity = CanaryIdentity::new(run_id, src_agent, dst_agent)?;
+    let canary = Canary::new(identity, 1, [0x44; 16])?;
+    let agent_key = AgentKey::new(src_agent, &[0x55; 32])?;
+    let session_key = SessionKey::derive(&agent_key, &identity)?;
+    for (outer, inner) in [(0, 20), (10, 0), (4095, 20), (10, 4095), (20, 20)] {
+        assert!(
+            CanaryTx::new_double_tagged(
+                local_mac()?,
+                BROADCAST_MAC,
+                outer,
+                inner,
+                &canary,
+                &session_key,
+                limits()?,
+            )
+            .is_err()
+        );
+    }
     Ok(())
 }
 

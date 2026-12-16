@@ -1,8 +1,10 @@
 //! One bounded transmit and capture loop shared by active protocols
 
 use std::{
+    num::NonZeroU8,
     sync::atomic::{AtomicBool, Ordering},
-    time::Instant,
+    thread,
+    time::{Duration, Instant},
 };
 
 use l2_capture::{CapturedFrame, Direction, LinkType};
@@ -19,6 +21,10 @@ mod listen_tests;
 #[cfg(test)]
 #[path = "../tests/session/post_read.rs"]
 mod post_read_tests;
+
+#[cfg(test)]
+#[path = "../tests/session/burst.rs"]
+mod burst_tests;
 
 pub const MAX_OBSERVATIONS: usize = 64;
 
@@ -57,26 +63,97 @@ pub fn collect_bounded_with<T>(
     limits: Limits,
     cancelled: &AtomicBool,
     deadline: Instant,
+    classify: impl FnMut(CapturedFrame, &[T]) -> CollectAction<T>,
+) -> Result<BoundedCollection<T>, RunError> {
+    collect_with(MAX_OBSERVATIONS, classify, |accept| {
+        run_listen_until(link, limits, cancelled, deadline, accept)
+    })
+}
+
+pub fn collect_single_until<T>(
+    link: &mut impl ActiveLink,
+    frame: &[u8],
+    limits: Limits,
+    cancelled: &AtomicBool,
+    deadline: Instant,
+    capacity: usize,
+    classify: impl FnMut(CapturedFrame, &[T]) -> CollectAction<T>,
+) -> Result<BoundedCollection<T>, RunError> {
+    collect_with(capacity, classify, |accept| {
+        run_single_until(link, frame, limits, cancelled, deadline, accept)
+    })
+}
+
+#[expect(
+    clippy::too_many_arguments,
+    reason = "the shared burst collector keeps link, frame, budgets, cancellation, deadline, capacity, and classifier explicit"
+)]
+pub fn collect_burst_until<T>(
+    link: &mut impl ActiveLink,
+    frame: &[u8],
+    repetitions: NonZeroU8,
+    interval: Duration,
+    limits: Limits,
+    cancelled: &AtomicBool,
+    deadline: Instant,
+    capacity: usize,
+    classify: impl FnMut(CapturedFrame, &[T]) -> CollectAction<T>,
+) -> Result<BoundedCollection<T>, RunError> {
+    collect_with(capacity, classify, |accept| {
+        run_burst_until(
+            link,
+            frame,
+            repetitions,
+            interval,
+            limits,
+            cancelled,
+            deadline,
+            accept,
+        )
+    })
+}
+
+#[expect(
+    clippy::too_many_arguments,
+    reason = "the shared sequence collector keeps link, frames, interval, budgets, cancellation, deadline, capacity, and classifier explicit"
+)]
+pub fn collect_sequence_until<'a, T>(
+    link: &mut impl ActiveLink,
+    frames: impl ExactSizeIterator<Item = &'a [u8]>,
+    interval: Duration,
+    limits: Limits,
+    cancelled: &AtomicBool,
+    deadline: Instant,
+    capacity: usize,
+    classify: impl FnMut(CapturedFrame, &[T]) -> CollectAction<T>,
+) -> Result<BoundedCollection<T>, RunError> {
+    collect_with(capacity, classify, |accept| {
+        run_sequence_until(link, frames, interval, limits, cancelled, deadline, accept)
+    })
+}
+
+fn collect_with<T>(
+    capacity: usize,
     mut classify: impl FnMut(CapturedFrame, &[T]) -> CollectAction<T>,
+    run: impl FnOnce(&mut dyn FnMut(CapturedFrame) -> bool) -> Result<RunSummary, RunError>,
 ) -> Result<BoundedCollection<T>, RunError> {
     let mut observations = Vec::new();
     observations
-        .try_reserve_exact(MAX_OBSERVATIONS)
+        .try_reserve_exact(capacity)
         .map_err(|_| RunError::Allocation)?;
     let mut unmatched_packets = 0_u32;
-    let summary = run_listen_until(link, limits, cancelled, deadline, |frame| {
-        match classify(frame, &observations) {
-            CollectAction::Retain(observation) => {
-                observations.push(observation);
-                observations.len() == MAX_OBSERVATIONS
-            }
-            CollectAction::Ignore => false,
-            CollectAction::Unmatched => {
-                unmatched_packets += 1;
-                false
-            }
+    let mut accept = |frame: CapturedFrame| match classify(frame, &observations) {
+        CollectAction::Retain(observation) => {
+            observations.push(observation);
+            observations.len() == capacity
         }
-    })?;
+        CollectAction::Ignore => false,
+        CollectAction::Unmatched => {
+            unmatched_packets += 1;
+            false
+        }
+    };
+    let summary = run(&mut accept)?;
     Ok(BoundedCollection {
         observations,
         unmatched_packets,
@@ -92,7 +169,165 @@ pub fn run_single_until(
     deadline: Instant,
     accept: impl FnMut(CapturedFrame) -> bool,
 ) -> Result<RunSummary, RunError> {
-    run_until(link, Some(frame), limits, cancelled, deadline, accept)
+    run_until(link, Some(frame), limits, cancelled, deadline, None, accept)
+}
+
+/// Transmit one fixed frame a finite number of times, then collect scoped responses
+#[expect(
+    clippy::too_many_arguments,
+    reason = "the shared burst loop keeps link, frame, budgets, cancellation, deadline, and classifier explicit"
+)]
+pub fn run_burst_until(
+    link: &mut impl ActiveLink,
+    frame: &[u8],
+    repetitions: NonZeroU8,
+    interval: Duration,
+    limits: Limits,
+    cancelled: &AtomicBool,
+    deadline: Instant,
+    accept: impl FnMut(CapturedFrame) -> bool,
+) -> Result<RunSummary, RunError> {
+    run_sequence_until(
+        link,
+        std::iter::repeat_n(frame, usize::from(repetitions.get())),
+        interval,
+        limits,
+        cancelled,
+        deadline,
+        accept,
+    )
+}
+
+/// Transmit an ordered finite sequence of preauthorized frames, then collect scoped responses
+pub fn run_sequence_until<'a>(
+    link: &mut impl ActiveLink,
+    frames: impl ExactSizeIterator<Item = &'a [u8]>,
+    interval: Duration,
+    limits: Limits,
+    cancelled: &AtomicBool,
+    deadline: Instant,
+    mut accept: impl FnMut(CapturedFrame) -> bool,
+) -> Result<RunSummary, RunError> {
+    let latest = deadline_for(limits)?;
+    let deadline = deadline.min(latest);
+    let mut summary = empty_summary(link);
+    if cancelled.load(Ordering::Acquire) {
+        summary.stop_reason = StopReason::Cancelled;
+        return Ok(summary);
+    }
+    if Instant::now() >= deadline {
+        return Ok(summary);
+    }
+    let total = u32::try_from(frames.len()).unwrap_or(u32::MAX);
+    summary.send_attempted = true;
+    let mut pre_send_valid = false;
+    for (index, frame) in frames.enumerate() {
+        if index != 0 && !wait_interval(interval, cancelled, deadline, &mut summary) {
+            break;
+        }
+        let sent = send_frame(link, frame, cancelled, deadline, &mut summary, true);
+        // Query and validate pre-send drain accounting after every attempted send
+        pre_send_valid = pre_send_accounted(link, limits, sent, &mut summary);
+        if !sent || !pre_send_valid {
+            break;
+        }
+    }
+    if summary.sent_packets == total && pre_send_valid {
+        collect(
+            link,
+            limits,
+            cancelled,
+            deadline,
+            None,
+            &mut summary,
+            &mut accept,
+        );
+    }
+    record_quality(link, &mut summary);
+    Ok(summary)
+}
+
+fn wait_interval(
+    interval: Duration,
+    cancelled: &AtomicBool,
+    deadline: Instant,
+    summary: &mut RunSummary,
+) -> bool {
+    if cancelled.load(Ordering::Acquire) {
+        summary.stop_reason = StopReason::Cancelled;
+        return false;
+    }
+    if Instant::now() >= deadline {
+        summary.stop_reason = StopReason::Deadline;
+        return false;
+    }
+    let Some(target) = Instant::now().checked_add(interval) else {
+        summary.stop_reason = StopReason::Deadline;
+        return false;
+    };
+    while Instant::now() < target {
+        if cancelled.load(Ordering::Acquire) {
+            summary.stop_reason = StopReason::Cancelled;
+            return false;
+        }
+        let now = Instant::now();
+        if now >= deadline {
+            summary.stop_reason = StopReason::Deadline;
+            return false;
+        }
+        thread::sleep(
+            target
+                .saturating_duration_since(now)
+                .min(deadline.saturating_duration_since(now))
+                .min(Duration::from_millis(20)),
+        );
+    }
+    true
+}
+
+fn send_frame(
+    link: &mut impl ActiveLink,
+    frame: &[u8],
+    cancelled: &AtomicBool,
+    deadline: Instant,
+    summary: &mut RunSummary,
+    map_interface_down: bool,
+) -> bool {
+    match link.send(frame, deadline, cancelled) {
+        Ok(()) => {
+            summary.sent_packets += 1;
+            summary.sent_bytes = summary
+                .sent_bytes
+                .saturating_add(u64::try_from(frame.len()).unwrap_or(u64::MAX));
+            true
+        }
+        Err(error)
+            if error.kind() == std::io::ErrorKind::Interrupted
+                && cancelled.load(Ordering::Acquire) =>
+        {
+            summary.stop_reason = StopReason::Cancelled;
+            false
+        }
+        Err(error) if error.kind() == std::io::ErrorKind::TimedOut => {
+            summary.stop_reason = StopReason::Deadline;
+            false
+        }
+        Err(error)
+            if map_interface_down
+                && matches!(
+                    error.kind(),
+                    std::io::ErrorKind::NotConnected | std::io::ErrorKind::NetworkDown
+                ) =>
+        {
+            summary.stop_reason = StopReason::InterfaceDown;
+            false
+        }
+        Err(error) => {
+            summary.stop_reason = StopReason::TransportError;
+            summary.transport_error = Some(TransportFailure::Send(error));
+            false
+        }
+    }
 }
 
 pub fn run_listen_until(
@@ -102,7 +337,58 @@ pub fn run_listen_until(
     deadline: Instant,
     accept: impl FnMut(CapturedFrame) -> bool,
 ) -> Result<RunSummary, RunError> {
-    run_until(link, None, limits, cancelled, deadline, accept)
+    run_until(link, None, limits, cancelled, deadline, None, accept)
+}
+
+/// Collect one double-tag canary while preserving strict auxiliary VLAN scope
+pub fn run_listen_double_tag_until(
+    link: &mut impl ActiveLink,
+    limits: Limits,
+    cancelled: &AtomicBool,
+    deadline: Instant,
+    outer_vlan: u16,
+    inner_vlan: u16,
+    accept: impl FnMut(CapturedFrame) -> bool,
+) -> Result<RunSummary, RunError> {
+    run_until(
+        link,
+        None,
+        limits,
+        cancelled,
+        deadline,
+        Some([
+            (l2_core::TPID_8021Q, outer_vlan),
+            (l2_core::TPID_8021Q, inner_vlan),
+        ]),
+        accept,
+    )
+}
+
+/// Collect one typed two-tag canary while preserving exact auxiliary TPID and VLAN scope
+#[expect(
+    clippy::too_many_arguments,
+    reason = "both exact tag profiles remain explicit at the packet-metadata trust boundary"
+)]
+pub fn run_listen_tag_stack_until(
+    link: &mut impl ActiveLink,
+    limits: Limits,
+    cancelled: &AtomicBool,
+    deadline: Instant,
+    outer_tpid: u16,
+    outer_vlan: u16,
+    inner_tpid: u16,
+    inner_vlan: u16,
+    accept: impl FnMut(CapturedFrame) -> bool,
+) -> Result<RunSummary, RunError> {
+    run_until(
+        link,
+        None,
+        limits,
+        cancelled,
+        deadline,
+        Some([(outer_tpid, outer_vlan), (inner_tpid, inner_vlan)]),
+        accept,
+    )
 }
 
 /// Transmit one preauthorized frame and finish without waiting for replies
@@ -115,52 +401,14 @@ pub fn send_only_until(
 ) -> Result<RunSummary, RunError> {
     let latest = deadline_for(limits)?;
     let deadline = deadline.min(latest);
-    let mut summary = RunSummary {
-        interface: link.interface(),
-        stop_reason: StopReason::Deadline,
-        send_attempted: false,
-        pre_send_usage: Some(PreSendUsage::new(0, 0)),
-        sent_bytes: 0,
-        received_packets: 0,
-        received_bytes: 0,
-        outbound_packets: 0,
-        truncated_packets: 0,
-        unscoped_packets: 0,
-        capture_loss: None,
-        capture_backlog: None,
-        transport_error: None,
-        loss_error: None,
-        accounting_error: None,
-        backlog_error: None,
-    };
+    let mut summary = empty_summary(link);
     if cancelled.load(Ordering::Acquire) {
         summary.stop_reason = StopReason::Cancelled;
     } else if Instant::now() >= deadline {
         summary.stop_reason = StopReason::Deadline;
     } else {
         summary.send_attempted = true;
-        let sent = match link.send(frame, deadline, cancelled) {
-            Ok(()) => {
-                summary.sent_bytes = u64::try_from(frame.len()).unwrap_or(u64::MAX);
-                true
-            }
-            Err(error)
-                if error.kind() == std::io::ErrorKind::Interrupted
-                    && cancelled.load(Ordering::Acquire) =>
-            {
-                summary.stop_reason = StopReason::Cancelled;
-                false
-            }
-            Err(error) if error.kind() == std::io::ErrorKind::TimedOut => {
-                summary.stop_reason = StopReason::Deadline;
-                false
-            }
-            Err(error) => {
-                summary.stop_reason = StopReason::TransportError;
-                summary.transport_error = Some(TransportFailure::Send(error));
-                false
-            }
-        };
+        let sent = send_frame(link, frame, cancelled, deadline, &mut summary, false);
         let _ = pre_send_accounted(link, limits, sent, &mut summary);
     }
     Ok(summary)
@@ -172,15 +420,65 @@ fn run_until(
     limits: Limits,
     cancelled: &AtomicBool,
     deadline: Instant,
+    auxiliary_vlans: Option<[(u16, u16); 2]>,
     mut accept: impl FnMut(CapturedFrame) -> bool,
 ) -> Result<RunSummary, RunError> {
     let latest = deadline_for(limits)?;
     let deadline = deadline.min(latest);
-    let mut summary = RunSummary {
+    let mut summary = empty_summary(link);
+    let mut sample_quality = false;
+    if cancelled.load(Ordering::Acquire) {
+        summary.stop_reason = StopReason::Cancelled;
+    } else if Instant::now() >= deadline {
+        summary.stop_reason = StopReason::Deadline;
+    } else if let Some(frame) = frame {
+        summary.send_attempted = true;
+        sample_quality = true;
+        let sent = send_frame(link, frame, cancelled, deadline, &mut summary, false);
+        if pre_send_accounted(link, limits, sent, &mut summary) && sent {
+            collect(
+                link,
+                limits,
+                cancelled,
+                deadline,
+                auxiliary_vlans,
+                &mut summary,
+                &mut accept,
+            );
+        }
+    } else {
+        sample_quality = true;
+        collect(
+            link,
+            limits,
+            cancelled,
+            deadline,
+            auxiliary_vlans,
+            &mut summary,
+            &mut accept,
+        );
+    }
+    if sample_quality {
+        record_quality(link, &mut summary);
+    }
+    Ok(summary)
+}
+
+/// Record an already-exhausted receive phase without reading further frames
+pub fn exhausted_listen(link: &mut impl ActiveLink, stop_reason: StopReason) -> RunSummary {
+    let mut summary = empty_summary(link);
+    summary.stop_reason = stop_reason;
+    record_quality(link, &mut summary);
+    summary
+}
+
+fn empty_summary(link: &impl ActiveLink) -> RunSummary {
+    RunSummary {
         interface: link.interface(),
         stop_reason: StopReason::Deadline,
         send_attempted: false,
         pre_send_usage: Some(PreSendUsage::new(0, 0)),
+        sent_packets: 0,
         sent_bytes: 0,
         received_packets: 0,
         received_bytes: 0,
@@ -193,55 +491,18 @@ fn run_until(
         loss_error: None,
         accounting_error: None,
         backlog_error: None,
-    };
-    let mut sample_quality = false;
-    if cancelled.load(Ordering::Acquire) {
-        summary.stop_reason = StopReason::Cancelled;
-    } else if Instant::now() >= deadline {
-        summary.stop_reason = StopReason::Deadline;
-    } else if let Some(frame) = frame {
-        summary.send_attempted = true;
-        sample_quality = true;
-        let sent = match link.send(frame, deadline, cancelled) {
-            Ok(()) => {
-                summary.sent_bytes = u64::try_from(frame.len()).unwrap_or(u64::MAX);
-                true
-            }
-            Err(error)
-                if error.kind() == std::io::ErrorKind::Interrupted
-                    && cancelled.load(Ordering::Acquire) =>
-            {
-                summary.stop_reason = StopReason::Cancelled;
-                false
-            }
-            Err(error) if error.kind() == std::io::ErrorKind::TimedOut => {
-                summary.stop_reason = StopReason::Deadline;
-                false
-            }
-            Err(error) => {
-                summary.stop_reason = StopReason::TransportError;
-                summary.transport_error = Some(TransportFailure::Send(error));
-                false
-            }
-        };
-        if pre_send_accounted(link, limits, sent, &mut summary) && sent {
-            collect(link, limits, cancelled, deadline, &mut summary, &mut accept);
-        }
-    } else {
-        sample_quality = true;
-        collect(link, limits, cancelled, deadline, &mut summary, &mut accept);
     }
-    if sample_quality {
-        match link.capture_loss() {
-            Ok(loss) => summary.capture_loss = loss,
-            Err(error) => summary.loss_error = Some(error),
-        }
-        match link.capture_backlog() {
-            Ok(backlog) => summary.capture_backlog = backlog,
-            Err(error) => summary.backlog_error = Some(error),
-        }
+}
+
+fn record_quality(link: &mut impl ActiveLink, summary: &mut RunSummary) {
+    match link.capture_loss() {
+        Ok(loss) => summary.capture_loss = loss,
+        Err(error) => summary.loss_error = Some(error),
     }
-    Ok(summary)
+    match link.capture_backlog() {
+        Ok(backlog) => summary.capture_backlog = backlog,
+        Err(error) => summary.backlog_error = Some(error),
+    }
 }
 
 fn pre_send_accounted(
@@ -279,6 +540,7 @@ fn collect(
     limits: Limits,
     cancelled: &AtomicBool,
     deadline: Instant,
+    auxiliary_vlans: Option<[(u16, u16); 2]>,
     summary: &mut RunSummary,
     accept: &mut impl FnMut(CapturedFrame) -> bool,
 ) {
@@ -315,7 +577,7 @@ fn collect(
                     summary.stop_reason = StopReason::BackendViolation;
                     break;
                 }
-                if scoped(frame, summary, accept) {
+                if scoped(frame, auxiliary_vlans, summary, accept) {
                     summary.stop_reason = StopReason::ObservationLimit;
                     break;
                 }
@@ -357,6 +619,7 @@ fn collect(
 
 fn scoped(
     frame: CapturedFrame,
+    auxiliary_vlans: Option<[(u16, u16); 2]>,
     summary: &mut RunSummary,
     accept: &mut impl FnMut(CapturedFrame) -> bool,
 ) -> bool {
@@ -378,9 +641,16 @@ fn scoped(
         }
         Direction::Inbound => {}
     }
-    if metadata.vlan().is_some() {
-        summary.unscoped_packets += 1;
-        return false;
+    if let Some(vlan) = metadata.vlan() {
+        let admitted = auxiliary_vlans.is_some_and(|profiles| {
+            profiles
+                .iter()
+                .any(|(tpid, identifier)| vlan.tpid == *tpid && vlan.tci & 0x0fff == *identifier)
+        });
+        if !admitted {
+            summary.unscoped_packets += 1;
+            return false;
+        }
     }
     if frame.is_truncated() {
         summary.truncated_packets += 1;

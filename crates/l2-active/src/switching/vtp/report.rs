@@ -3,6 +3,7 @@
 use std::{fmt, net::Ipv4Addr};
 
 use l2_capture::CapturedFrame;
+use l2_codecs::switching::VtpVlanTlv;
 
 use crate::RunSummary;
 
@@ -14,6 +15,7 @@ pub struct VtpVlan {
     pub(super) mtu: u16,
     pub(super) said: u32,
     pub(super) name: Vec<u8>,
+    pub(super) tlvs: Vec<VtpVlanTlv>,
 }
 
 impl fmt::Debug for VtpVlan {
@@ -26,6 +28,7 @@ impl fmt::Debug for VtpVlan {
             .field("mtu", &self.mtu)
             .field("said", &self.said)
             .field("name_len", &self.name.len())
+            .field("tlv_count", &self.tlvs.len())
             .finish_non_exhaustive()
     }
 }
@@ -60,6 +63,11 @@ impl VtpVlan {
     #[must_use]
     pub fn name(&self) -> &[u8] {
         &self.name
+    }
+    /// Borrow the exact bounded nested information fields
+    #[must_use]
+    pub fn tlvs(&self) -> &[VtpVlanTlv] {
+        &self.tlvs
     }
 }
 

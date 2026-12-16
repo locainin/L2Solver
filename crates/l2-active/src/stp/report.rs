@@ -87,7 +87,9 @@ impl StpReport {
     /// a topology change or identifying the cause
     #[must_use]
     pub fn has_sender_root_changes(&self) -> bool {
-        for (index, current) in self.observations.iter().enumerate() {
+        // Decode each observation once and detect root conflicts per (source, bridge, port)
+        let mut seen = Vec::with_capacity(self.observations.len());
+        for current in &self.observations {
             let Some(decoded) = current.decoded() else {
                 continue;
             };
@@ -99,18 +101,15 @@ impl StpReport {
             let Some(source) = current.frame.bytes().get(6..12) else {
                 continue;
             };
-            // Other senders or bridge ports can legitimately advertise another root
-            for prior in self.observations.iter().take(index) {
-                if prior.frame.bytes().get(6..12) != Some(source) {
-                    continue;
-                }
-                if prior.decoded().is_some_and(|previous| {
-                    previous.bridge == Some(bridge)
-                        && previous.port == Some(port)
-                        && previous.root.is_some_and(|old_root| old_root != root)
-                }) {
+            if let Some((_, _, _, prior_root)) = seen
+                .iter()
+                .find(|(s, b, p, _)| *s == source && *b == bridge && *p == port)
+            {
+                if *prior_root != root {
                     return true;
                 }
+            } else {
+                seen.push((source, bridge, port, root));
             }
         }
         false
