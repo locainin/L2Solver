@@ -1,4 +1,4 @@
-"""Check the resource and artifact evidence for one challenge matrix run."""
+"""Check the resource and artifact evidence for one memory matrix run."""
 
 from pathlib import PurePosixPath
 
@@ -8,7 +8,7 @@ from .recovery_acceptance import (
     _valid_length,
 )
 
-CHALLENGE_MEMORY_BYTES = 512 * 1024 * 1024
+MEMORY_LIMIT_BYTES = 512 * 1024 * 1024
 _IO_FIELDS = ("rchar_bytes", "wchar_bytes", "read_bytes", "write_bytes")
 _EVENT_FIELDS = ("high", "max", "oom", "oom_kill")
 
@@ -54,11 +54,11 @@ def _hierarchy_valid(hierarchy):
         previous = current
     return (
         limits[-1].get("path") == "/"
-        and limits[0].get("max") == CHALLENGE_MEMORY_BYTES
+        and limits[0].get("max") == MEMORY_LIMIT_BYTES
         and hierarchy.get("effective_visible_max_bytes") == min(maxima, default=None)
         and hierarchy.get("effective_visible_high_bytes") == min(highs, default=None)
         and _count(hierarchy.get("effective_visible_max_bytes"), positive=True)
-        and hierarchy["effective_visible_max_bytes"] <= CHALLENGE_MEMORY_BYTES
+        and hierarchy["effective_visible_max_bytes"] <= MEMORY_LIMIT_BYTES
     )
 
 
@@ -92,7 +92,7 @@ def _identities(artifacts):
     return sorted(values)
 
 
-def assess_challenge_trial(trial, expected_artifacts, *, jobs, expected_cases):
+def assess_memory_trial(trial, expected_artifacts, *, jobs, expected_cases):
     """Assess one run after the existing output and oracle validators have run.
 
     A failed or unavailable measurement is a failed check, not an inferred zero.
@@ -119,7 +119,7 @@ def assess_challenge_trial(trial, expected_artifacts, *, jobs, expected_cases):
     ):
         failures.append("exit_status")
     if (
-        group.get("memory_max_bytes") != CHALLENGE_MEMORY_BYTES
+        group.get("memory_max_bytes") != MEMORY_LIMIT_BYTES
         or type(group.get("swap_max_bytes")) is not int
         or group["swap_max_bytes"] != 0
     ):
@@ -149,9 +149,9 @@ def assess_challenge_trial(trial, expected_artifacts, *, jobs, expected_cases):
     if not (
         type(jobs) is int and jobs in (1, 2, 4)
         and _count(memory.get("samples"), positive=True)
-        and memory.get("limit_bytes") == CHALLENGE_MEMORY_BYTES
+        and memory.get("limit_bytes") == MEMORY_LIMIT_BYTES
         and _count(memory.get("peak_charged_bytes"), positive=True)
-        and memory["peak_charged_bytes"] <= CHALLENGE_MEMORY_BYTES
+        and memory["peak_charged_bytes"] <= MEMORY_LIMIT_BYTES
         and _count(memory.get("peak_active_cases"), positive=True)
         and memory["peak_active_cases"] <= jobs
         and _count(memory.get("admitted_cases"), positive=True)
@@ -160,15 +160,14 @@ def assess_challenge_trial(trial, expected_artifacts, *, jobs, expected_cases):
         failures.append("memory_admission")
     # An absent progress message leaves the pool size unknown
     pool_size = progress.get("recovery_worker_pool_size")
-    if pool_size is not None and not (
+    if pool_size is not None and "memory_admission" not in failures and not (
         _count(pool_size, positive=True)
         and type(jobs) is int
         and pool_size <= jobs
         and _count(memory.get("peak_active_cases"), positive=True)
         and memory["peak_active_cases"] <= pool_size
     ):
-        if "memory_admission" not in failures:
-            failures.append("memory_admission")
+        failures.append("memory_admission")
     if not (
         _count(expected_cases, positive=True)
         and type(evidence.get("selected_cases")) is int and evidence["selected_cases"] == expected_cases
