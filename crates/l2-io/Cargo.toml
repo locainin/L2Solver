@@ -8,6 +8,13 @@ publish = false
 [lints]
 workspace = true
 
+[features]
+test-support = []
+
 [dependencies]
 l2-capture = { version = "=0.1.0", path = "../l2-capture" }
 l2-pcap = { version = "=0.1.0", path = "../l2-pcap" }
+
+[dev-dependencies]
+# Integration tests link the library without cfg(test)
+l2-io = { version = "=0.1.0", path = ".", features = ["test-support"] }

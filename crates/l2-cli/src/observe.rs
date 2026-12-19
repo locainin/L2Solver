@@ -1,14 +1,16 @@
 //! Passive replay uses capture time for aging while retaining delivery order
 
 use crate::{replay_time, report, stp_render};
-use l2_engine::{Clock, EngineConfig, Event, EventEngine, FakeClock, StpObserver, StpUpdate};
+use l2_engine::{Clock, EngineConfig, Event, EventEngine, ManualClock, StpObserver, StpUpdate};
 use l2_io::LinkIo;
 use std::{error::Error, io::Write, time::Duration};
 
 pub fn observe<L: LinkIo>(link: &mut L, output: &mut impl Write) -> Result<bool, Box<dyn Error>> {
-    let mut engine = EventEngine::new(FakeClock::default(), EngineConfig::default())?;
+    // Replaying the same capture must expire observations at the same packet timestamps
+    let mut engine = EventEngine::with_default_clock(EngineConfig::default())?;
     let mut observer = StpObserver::new(Duration::from_secs(20))?;
     let mut origin = None;
+    let mut previous = None;
     let mut frames = 0_u64;
     let mut stp_frames = 0_u64;
     let mut regressions = 0_u64;
@@ -30,6 +32,7 @@ pub fn observe<L: LinkIo>(link: &mut L, output: &mut impl Write) -> Result<bool,
             &mut engine,
             &packet,
             &mut origin,
+            &mut previous,
             &mut regressions,
             &mut missing,
         )?;
@@ -88,7 +91,7 @@ pub fn observe<L: LinkIo>(link: &mut L, output: &mut impl Write) -> Result<bool,
 
 fn expire_observations(
     observer: &mut StpObserver,
-    engine: &EventEngine<FakeClock>,
+    engine: &EventEngine<ManualClock>,
     output: &mut impl Write,
 ) -> Result<(), Box<dyn Error>> {
     let update = observer.expire(engine.clock().now())?;
@@ -134,9 +137,10 @@ fn count_assessment(
 }
 
 fn advance_replay_clock(
-    engine: &mut EventEngine<FakeClock>,
+    engine: &mut EventEngine<ManualClock>,
     packet: &l2_capture::CapturedFrame,
     origin: &mut Option<i128>,
+    previous: &mut Option<i128>,
     regressions: &mut u64,
     missing: &mut u64,
 ) -> Result<(), Box<dyn Error>> {
@@ -146,13 +150,19 @@ fn advance_replay_clock(
         return Ok(());
     };
     let absolute = replay_time::nanoseconds(timestamp);
+    // Compare adjacent timed frames even while the capture clock is catching up
+    if previous
+        .replace(absolute)
+        .is_some_and(|last| absolute < last)
+    {
+        *regressions = regressions.saturating_add(1);
+    }
     // Anchor replay at the first known capture instant
     let start = *origin.get_or_insert(absolute);
     let elapsed = absolute - start;
     let now = engine.clock().now().nanos();
     if elapsed < i128::from(now) {
-        // A regressing capture clock cannot move the monotonic engine backwards
-        *regressions = regressions.saturating_add(1);
+        // Late packets share the current replay instant until capture time catches up
         return Ok(());
     }
     let elapsed = u64::try_from(elapsed).map_err(|_| {

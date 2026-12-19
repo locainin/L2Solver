@@ -1,5 +1,6 @@
 use l2_capture::{CaptureMetadata, CapturedFrame, InterfaceId, LinkType};
-use l2_io::{FakeLink, LinkEvent, LinkIo, PcapNgRecorder, RecordingLink};
+use l2_io::test_support::FakeLink;
+use l2_io::{LinkEvent, LinkIo, PcapNgRecorder, RecordingLink};
 use std::io::Cursor;
 
 #[test]

@@ -2,9 +2,8 @@ use l2_capture::{
     CaptureMetadata, CaptureTimestamp, CapturedFrame, Direction, FcsStatus, InterfaceId,
     TimestampResolution, TimestampSource,
 };
-use l2_io::{
-    FakeLink, FrameRecorder, LinkEvent, LinkIo, PcapNgRecorder, RecordingError, RecordingLink,
-};
+use l2_io::test_support::FakeLink;
+use l2_io::{FrameRecorder, LinkEvent, LinkIo, PcapNgRecorder, RecordingError, RecordingLink};
 use l2_pcap::{PcapNgReader, WriterError};
 use std::{
     error::Error,
