@@ -2,7 +2,7 @@
 
 mod completions;
 #[cfg(feature = "dev-tools")]
-mod dev;
+pub mod dev;
 pub mod evidence;
 pub use evidence::EvidenceArgs;
 #[cfg(all(target_os = "linux", feature = "daemon"))]
@@ -51,8 +51,6 @@ mod tshark;
 mod workbench;
 
 pub use completions::generate_completions;
-#[cfg(feature = "dev-tools")]
-pub use dev::{DevCommand, DevDecodeCommand};
 #[cfg(all(target_os = "linux", feature = "daemon"))]
 pub use model::DaemonOptions;
 pub use model::{
