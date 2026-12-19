@@ -3,6 +3,7 @@
 mod analyzer;
 mod bytes;
 mod code_links;
+#[cfg(feature = "image-analysis")]
 mod color_reachability;
 mod der;
 mod elf;
@@ -12,6 +13,7 @@ mod model;
 mod origin_memory;
 mod pe;
 mod png;
+#[cfg(feature = "image-analysis")]
 mod png_pixels;
 mod png_stream;
 mod r2;
@@ -36,6 +38,7 @@ pub use code_links::{
     CodeLinkSourceVerification, CodeLinkStatus, MAX_CODE_LINKS, MAX_RUNTIME_MODULE_MAPPINGS,
     RuntimeModuleMap, RuntimeModuleMapping, link_code_to_trace,
 };
+#[cfg(feature = "image-analysis")]
 pub use color_reachability::{
     DEFAULT_RGB_CONVERSION_BUDGET, FixedPointYcbcrCoefficients, FixedPointYcbcrModel,
     FixedPointYcbcrModelError, MAX_PIXEL_REACHABILITY_REPORT_BYTES,
@@ -62,6 +65,7 @@ pub use model::{
     ExternalObservation, FileMapping, FileRange, FunctionRejectionReason, RejectedFunction,
 };
 pub use png::{PNG_SIGNATURE, PngChunk, PngError, PngLimits, PngReport, parse_png};
+#[cfg(feature = "image-analysis")]
 pub use png_pixels::{
     CanonicalPixelLayout, MAX_PNG_DECODER_BYTES, MAX_PNG_PIXEL_BYTES, MAX_PNG_PIXEL_INPUT_BYTES,
     MAX_PNG_PIXEL_WORK_BYTES, MAX_PNG_PIXELS, PngPixel, PngPixelDecodeError, PngPixelImage,
