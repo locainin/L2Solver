@@ -120,11 +120,15 @@ fn run(command: &Command) -> Result<RunOutcome, Box<dyn Error>> {
 fn execute_operation(
     options: &arguments::Operations,
     output: &mut impl Write,
-) -> Result<(), Box<dyn Error>> {
+) -> Result<RunOutcome, Box<dyn Error>> {
     use arguments::Operations;
     match options {
-        Operations::History(args) => history::run(&args.capture, args.window_ms, output),
-        Operations::AirHistory(args) => air_history::run(&args.capture, args.window_ms, output),
+        Operations::History(args) => {
+            return history::run(&args.capture, args.window_ms, output).map(completion_outcome);
+        }
+        Operations::AirHistory(args) => {
+            return air_history::run(&args.capture, args.window_ms, output).map(completion_outcome);
+        }
         Operations::Controls {
             file,
             previous,
@@ -136,7 +140,8 @@ fn execute_operation(
         Operations::Evidence(args) => evidence::run(args, output),
         #[cfg(all(target_os = "linux", feature = "daemon"))]
         Operations::Reports(args) => daemon::reports(args, output),
-    }
+    }?;
+    Ok(RunOutcome::Completed)
 }
 
 fn execute(command: &Command, output: &mut impl Write) -> Result<RunOutcome, Box<dyn Error>> {
@@ -144,9 +149,7 @@ fn execute(command: &Command, output: &mut impl Write) -> Result<RunOutcome, Box
     match command {
         #[cfg(any(feature = "workbench", feature = "live"))]
         Command::Active(options) => active::run(options, output),
-        Command::Operations(options) => {
-            execute_operation(options, output).map(|()| RunOutcome::Completed)
-        }
+        Command::Operations(options) => execute_operation(options, output),
         Command::Aggregate(options) => aggregate::execute(options, output).map(completion_outcome),
         #[cfg(all(target_os = "linux", feature = "daemon"))]
         Command::ReportStdio { report } => {
