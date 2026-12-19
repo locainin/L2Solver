@@ -1,6 +1,9 @@
 //! Static report pages escape all report text before adding it to HTML
 
-use std::io::{self, Write};
+use std::{
+    error::Error,
+    io::{self, Write},
+};
 
 // The CSP hash covers STYLE exactly, so both values change together
 const DOCUMENT_PREFIX: &[u8] = b"<!doctype html><html lang=\"en\"><head><meta charset=\"utf-8\"><meta name=\"viewport\" content=\"width=device-width, initial-scale=1\"><meta http-equiv=\"Content-Security-Policy\" content=\"default-src 'none'; style-src 'sha256-nEs63+zSVYcJ0I0tlXhG/nHIiqkuJ3435paiurz9wxg='; base-uri 'none'; form-action 'none'\"><title>";
@@ -8,10 +11,25 @@ const STYLE: &[u8] = b"body{max-width:76rem;margin:3rem auto;padding:0 1.5rem;ba
 
 pub fn write(output: &mut impl Write, report: &str) -> io::Result<()> {
     begin(output, "L2Solver passive survey")?;
-    output.write_all(b"<pre>")?;
-    escaped(output, report)?;
-    output.write_all(b"</pre>")?;
+    write_pre(output, report)?;
     end(output)
+}
+
+pub fn write_pre(output: &mut impl Write, text: &str) -> io::Result<()> {
+    output.write_all(b"<pre>")?;
+    escaped(output, text)?;
+    output.write_all(b"</pre>")
+}
+
+pub fn write_pre_from<E: Into<Box<dyn Error>>>(
+    output: &mut impl Write,
+    render: impl FnOnce(&mut Vec<u8>) -> Result<(), E>,
+) -> Result<(), Box<dyn Error>> {
+    // Render plain text first so the whole preformatted block can be HTML-escaped once
+    let mut buffer = Vec::new();
+    render(&mut buffer).map_err(Into::into)?;
+    write_pre(output, std::str::from_utf8(&buffer)?)?;
+    Ok(())
 }
 
 pub fn begin(output: &mut impl Write, title: &str) -> io::Result<()> {

@@ -286,13 +286,10 @@ fn render_quality(row: &Entry, output: &mut impl Write) -> io::Result<()> {
 }
 
 fn render_html(report: &Report<'_>, output: &mut impl Write) -> Result<(), Box<dyn Error>> {
-    let mut body = Vec::new();
-    render(report, &mut body)?;
     html_report::begin(output, "Control evidence")?;
     render_requirements(report, output)?;
-    output.write_all(b"<h2>Evidence and change history</h2><pre>")?;
-    html_report::escaped(output, std::str::from_utf8(&body)?)?;
-    output.write_all(b"</pre>")?;
+    output.write_all(b"<h2>Evidence and change history</h2>")?;
+    html_report::write_pre_from(output, |body| render(report, body))?;
     html_report::end(output)?;
     Ok(())
 }

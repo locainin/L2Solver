@@ -135,16 +135,11 @@ pub(super) fn html(
     output: &mut impl Write,
 ) -> Result<(), Box<dyn Error>> {
     html_report::begin(output, "L2Solver evidence query")?;
-    let mut header = Vec::new();
-    counts(report, &mut header)?;
-    output.write_all(b"<pre>")?;
-    html_report::escaped(output, &String::from_utf8(header)?)?;
-    output.write_all(b"</pre><details><summary>Sources and coverage notes</summary><pre>")?;
-    let mut buffer = Vec::new();
-    summary(report, &mut buffer)?;
-    html_report::escaped(output, &String::from_utf8(buffer)?)?;
+    html_report::write_pre_from(output, |header| counts(report, header))?;
+    output.write_all(b"<details><summary>Sources and coverage notes</summary>")?;
+    html_report::write_pre_from(output, |buffer| summary(report, buffer))?;
     output.write_all(
-        b"</pre></details><nav aria-label=\"Evidence kinds\"><h2>Shown results by kind</h2><ul>",
+        b"</details><nav aria-label=\"Evidence kinds\"><h2>Shown results by kind</h2><ul>",
     )?;
     let mut kinds: BTreeMap<&str, Vec<&ScopedMatch>> = BTreeMap::new();
     for result in &report.matches {
@@ -167,11 +162,9 @@ pub(super) fn html(
                 result.evidence.node_id
             )?;
             html_report::escaped(output, result.page.as_deref().unwrap_or("saved case"))?;
-            output.write_all(b"</summary><pre>")?;
-            let mut buffer = Vec::new();
-            observation(result, &mut buffer)?;
-            html_report::escaped(output, &String::from_utf8(buffer)?)?;
-            output.write_all(b"</pre></details>")?;
+            output.write_all(b"</summary>")?;
+            html_report::write_pre_from(output, |buffer| observation(result, buffer))?;
+            output.write_all(b"</details>")?;
         }
         output.write_all(b"</section>")?;
     }
