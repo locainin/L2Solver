@@ -115,6 +115,19 @@ fn separator_allows_real_hyphenated_inputs_for_recovery_commands() -> TestResult
 }
 
 #[test]
+fn refinement_only_accepts_serial_jobs() -> TestResult {
+    arguments::parse_from(["l2solver", "refine", "input.bin", "--jobs", "1"])?;
+    let output = run_cli(&["refine", "input.bin", "--jobs", "4", "--dry-run"])?;
+    assert_eq!(output.status.code(), Some(2));
+    let error = String::from_utf8(output.stderr)?;
+    assert!(
+        error.contains("--jobs") && error.contains("serial"),
+        "{error}"
+    );
+    Ok(())
+}
+
+#[test]
 fn refine_help_describes_supported_inputs_and_owned_results() -> TestResult {
     let output = run_cli(&["refine", "--help"])?;
     assert!(output.status.success());
@@ -122,6 +135,7 @@ fn refine_help_describes_supported_inputs_and_owned_results() -> TestResult {
     let normalized = help.split_whitespace().collect::<Vec<_>>().join(" ");
     for detail in [
         "ordinary file or export directory",
+        "processes sources serially",
         ".bin",
         "without requiring a PCAP",
         "INPUT.refined",
