@@ -2,7 +2,7 @@
 
 use crate::{
     CleanupReport, Clock, ConfigError, EngineConfig, EngineError, Event, EventEnvelope, EventQueue,
-    EventSequence, FakeClock, IngestError, IngestStatus, MonoTime, TimerId, TimerQueue,
+    EventSequence, IngestError, IngestStatus, ManualClock, MonoTime, TimerId, TimerQueue,
 };
 use l2_io::{LinkEvent, LinkIo};
 use std::time::Duration;
@@ -340,13 +340,13 @@ impl<C: Clock> EventEngine<C> {
     }
 }
 
-impl EventEngine<FakeClock> {
-    /// Construct an engine with the default deterministic fake clock
+impl EventEngine<ManualClock> {
+    /// Construct an engine with a manual clock starting at zero
     ///
     /// # Errors
     ///
     /// Returns [`ConfigError`] when custom limits are invalid
     pub fn with_default_clock(config: EngineConfig) -> Result<Self, ConfigError> {
-        Self::new(FakeClock::default(), config)
+        Self::new(ManualClock::default(), config)
     }
 }
