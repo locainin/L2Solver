@@ -6,7 +6,7 @@ use crate::{
     Error, MAX_BLOCK_LENGTH,
     header::{ByteOrder, decode_u16, decode_u32, field},
     pcapng_options::{OptionScope, parse_options},
-    reader::{read_chunk, read_exact_counted},
+    reader::{read_exact_counted, read_optional_header},
 };
 
 pub const SECTION_HEADER_BLOCK: u32 = 0x0a0d_0d0a;
@@ -228,7 +228,9 @@ fn read_block_header<R: Read>(
     if let Some(remaining @ 1..12) = section_remaining {
         return Err(Error::SectionEndedEarly { remaining });
     }
-    let Some(header) = read_header_bytes(reader, input_bytes, max_input_bytes)? else {
+    let Some(header) =
+        read_optional_header(reader, input_bytes, max_input_bytes, "PCAPNG block header")?
+    else {
         if let Some(remaining @ 1..) = section_remaining {
             return Err(Error::SectionEndedEarly { remaining });
         }
@@ -289,62 +291,6 @@ fn read_block_header<R: Read>(
         declared_length,
         block_type,
     }))
-}
-
-fn read_header_bytes<R: Read>(
-    reader: &mut R,
-    input_bytes: &mut u64,
-    max_input_bytes: u64,
-) -> Result<Option<[u8; GENERAL_HEADER_LENGTH]>, Error> {
-    let mut header = [0; GENERAL_HEADER_LENGTH];
-    let mut received = 0;
-    while received < GENERAL_HEADER_LENGTH {
-        // Keep the total input budget authoritative even when a reader returns
-        // more bytes than the remaining header slice can hold
-        let remaining_budget = max_input_bytes.saturating_sub(*input_bytes);
-        if remaining_budget == 0 {
-            let mut probe = [0; 1];
-            let read = read_chunk(reader, &mut probe)?;
-            if read == 0 {
-                if received == 0 {
-                    return Ok(None);
-                }
-                return Err(Error::UnexpectedEof {
-                    section: "PCAPNG block header",
-                    expected: GENERAL_HEADER_LENGTH,
-                    received,
-                });
-            }
-            return Err(Error::InputLimitExceeded {
-                attempted: max_input_bytes.saturating_add(1),
-                limit: max_input_bytes,
-            });
-        }
-        let budget = usize::try_from(remaining_budget).unwrap_or(usize::MAX);
-        let requested = (GENERAL_HEADER_LENGTH - received).min(budget);
-        let destination = header
-            .get_mut(received..received + requested)
-            .ok_or(Error::InvalidHeaderLayout)?;
-        let read = read_chunk(reader, destination)?;
-        if read == 0 {
-            if received == 0 {
-                return Ok(None);
-            }
-            return Err(Error::UnexpectedEof {
-                section: "PCAPNG block header",
-                expected: GENERAL_HEADER_LENGTH,
-                received,
-            });
-        }
-        *input_bytes = input_bytes
-            .checked_add(u64::try_from(read).unwrap_or(u64::MAX))
-            .ok_or(Error::InputLimitExceeded {
-                attempted: u64::MAX,
-                limit: max_input_bytes,
-            })?;
-        received += read;
-    }
-    Ok(Some(header))
 }
 
 fn validate_block_length(block_type: u32, length: u32) -> Result<(), Error> {

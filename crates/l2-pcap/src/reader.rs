@@ -100,7 +100,13 @@ impl<R: Read> CaptureReader<R> {
 
     fn read_next_packet(&mut self) -> Result<Option<Packet>, Error> {
         let record_offset = self.input_bytes;
-        let Some(header_bytes) = self.read_record_header()? else {
+        let Some(header_bytes) = read_optional_header(
+            &mut self.reader,
+            &mut self.input_bytes,
+            self.limits.max_input_bytes(),
+            "record header",
+        )?
+        else {
             return Ok(None);
         };
         let data_offset = self.input_bytes;
@@ -177,80 +183,59 @@ impl<R: Read> CaptureReader<R> {
             .map(Some)
             .map_err(Error::from)
     }
+}
 
-    fn read_record_header(&mut self) -> Result<Option<[u8; RECORD_HEADER_LENGTH]>, Error> {
-        let mut bytes = [0; RECORD_HEADER_LENGTH];
-        let mut received = 0;
-
-        // A successful Read call must advance by at least one byte. A fixed
-        // number of transitions therefore bounds even a broken reader whose
-        // EOF result has been changed into a non-progressing success
-        for _ in 0..RECORD_HEADER_LENGTH {
-            if received == RECORD_HEADER_LENGTH {
-                return Ok(Some(bytes));
+// Both formats allow EOF only between records, including exactly at the input limit
+pub fn read_optional_header<const N: usize>(
+    reader: &mut impl Read,
+    input_bytes: &mut u64,
+    max_input_bytes: u64,
+    section: &'static str,
+) -> Result<Option<[u8; N]>, Error> {
+    let mut bytes = [0; N];
+    let mut received = 0;
+    // Each successful read advances by at least one byte
+    for _ in 0..N {
+        let remaining = max_input_bytes.saturating_sub(*input_bytes);
+        // Only this read must fit usize, even when the file budget exceeds 4 GiB
+        let budget = usize::try_from(remaining).unwrap_or(usize::MAX);
+        // Probe one byte at the limit to distinguish a clean EOF from excess input
+        let requested = (N - received).min(budget.max(1));
+        let destination = bytes
+            .get_mut(received..received + requested)
+            .ok_or(Error::InvalidHeaderLayout)?;
+        let read = read_chunk(reader, destination)?;
+        if read == 0 {
+            if received == 0 {
+                return Ok(None);
             }
-
-            // Limit each read to the bytes that remain in the total input budget
-            let available = self.limits.max_input_bytes() - self.input_bytes;
-            if available == 0 {
-                let mut probe = [0; 1];
-                let read = read_chunk(&mut self.reader, &mut probe)?;
-                if read == 0 {
-                    if received == 0 {
-                        return Ok(None);
-                    }
-                    return Err(Error::UnexpectedEof {
-                        section: "record header",
-                        expected: RECORD_HEADER_LENGTH,
-                        received,
-                    });
-                }
-                return Err(Error::InputLimitExceeded {
-                    attempted: self.input_bytes + 1,
-                    limit: self.limits.max_input_bytes(),
-                });
-            }
-            let available = usize::try_from(available).map_err(|_| Error::InputLimitExceeded {
-                attempted: u64::MAX,
-                limit: self.limits.max_input_bytes(),
-            })?;
-            let needed = RECORD_HEADER_LENGTH - received;
-            let requested = needed.min(available);
-            let Some(destination) = bytes.get_mut(received..received + requested) else {
-                return Err(Error::InvalidHeaderLayout);
-            };
-            let read = read_chunk(&mut self.reader, destination)?;
-            if read == 0 {
-                if received == 0 {
-                    return Ok(None);
-                }
-                return Err(Error::UnexpectedEof {
-                    section: "record header",
-                    expected: RECORD_HEADER_LENGTH,
-                    received,
-                });
-            }
-            self.input_bytes = self
-                .input_bytes
-                .checked_add(u64::try_from(read).unwrap_or(u64::MAX))
-                .ok_or_else(|| Error::InputLimitExceeded {
-                    attempted: u64::MAX,
-                    limit: self.limits.max_input_bytes(),
-                })?;
-            received += read;
+            return Err(Error::UnexpectedEof {
+                section,
+                expected: N,
+                received,
+            });
         }
-
-        // The loop can only finish with a complete header after a positive
-        // read on its final transition
-        if received == RECORD_HEADER_LENGTH {
-            Ok(Some(bytes))
-        } else {
-            Err(Error::ReaderContractViolation {
-                returned: 0,
-                requested: RECORD_HEADER_LENGTH.saturating_sub(received),
-            })
+        if remaining == 0 {
+            return Err(Error::InputLimitExceeded {
+                attempted: max_input_bytes.saturating_add(1),
+                limit: max_input_bytes,
+            });
+        }
+        *input_bytes = input_bytes
+            .checked_add(u64::try_from(read).unwrap_or(u64::MAX))
+            .ok_or(Error::InputLimitExceeded {
+                attempted: u64::MAX,
+                limit: max_input_bytes,
+            })?;
+        received += read;
+        if received == N {
+            return Ok(Some(bytes));
         }
     }
+    Err(Error::ReaderContractViolation {
+        returned: 0,
+        requested: N.saturating_sub(received),
+    })
 }
 
 fn decode_record_fields(
@@ -303,7 +288,7 @@ const fn timestamp_resolution(nanoseconds: bool) -> TimestampResolution {
     }
 }
 
-pub fn read_chunk<R: Read>(reader: &mut R, destination: &mut [u8]) -> Result<usize, Error> {
+fn read_chunk<R: Read>(reader: &mut R, destination: &mut [u8]) -> Result<usize, Error> {
     let mut interrupted: u32 = 0;
     loop {
         match reader.read(destination) {
