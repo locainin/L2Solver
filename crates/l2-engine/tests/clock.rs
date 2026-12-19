@@ -1,9 +1,9 @@
-use l2_engine::{Clock, FakeClock, MonoTime};
+use l2_engine::{Clock, ManualClock, MonoTime};
 use std::{error::Error, time::Duration};
 
 #[test]
-fn checks_fake_clock_advances() -> Result<(), Box<dyn Error>> {
-    let mut clock = FakeClock::at(MonoTime::from_nanos(u64::MAX - 2));
+fn manual_clock_advances_without_overflow() -> Result<(), Box<dyn Error>> {
+    let mut clock = ManualClock::at(MonoTime::from_nanos(u64::MAX - 2));
     assert_eq!(clock.now(), MonoTime::from_nanos(u64::MAX - 2));
     assert_eq!(
         clock.advance(Duration::from_nanos(2))?,
@@ -33,7 +33,7 @@ fn rejects_invalid_monotonic_intervals() -> Result<(), Box<dyn Error>> {
     );
     assert!(MonoTime::from_nanos(u64::MAX).checked_add_nanos(1).is_err());
 
-    let mut clock = FakeClock::new();
+    let mut clock = ManualClock::new();
     assert_eq!(clock.advance_nanos(4)?, MonoTime::from_nanos(4));
     Ok(())
 }
