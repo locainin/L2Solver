@@ -141,17 +141,18 @@ def _memory_admission_summary(events):
     summary = None
     for event in events:
         memory = event.get("memory_admission")
-        if memory is None:
-            continue
-        if not isinstance(memory, dict) or not isinstance(memory.get("working_sets"), dict):
-            raise ValueError("invalid memory admission snapshot")
-        working_sets = memory["working_sets"]
-        values = {
-            "limit_bytes": memory.get("limit_bytes"),
-            "peak_charged_bytes": memory.get("peak_bytes"),
-            "peak_active_cases": working_sets.get("peak_active_cases"),
-            "admitted_cases": working_sets.get("admitted_cases"),
-        }
+        match memory:
+            case None:
+                continue
+            case {"working_sets": dict() as working_sets}:
+                values = {
+                    "limit_bytes": memory.get("limit_bytes"),
+                    "peak_charged_bytes": memory.get("peak_bytes"),
+                    "peak_active_cases": working_sets.get("peak_active_cases"),
+                    "admitted_cases": working_sets.get("admitted_cases"),
+                }
+            case _:
+                raise ValueError("invalid memory admission snapshot")
         if any(type(value) is not int or value < 0 for value in values.values()):
             raise ValueError("invalid memory admission measurements")
         if (
