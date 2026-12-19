@@ -206,14 +206,7 @@ fn block(kind: u32, body: &[u8]) -> Result<Vec<u8>, Box<dyn std::error::Error>> 
 
 #[test]
 fn reports_missing_simple_packet_timestamp() -> Result<(), Box<dyn std::error::Error>> {
-    let mut capture = pcapng_prefix(None)?;
-    let frame = crate::captures::LINUX_STP
-        .get(40..)
-        .ok_or("missing frame")?;
-    let mut packet = u32::try_from(frame.len())?.to_le_bytes().to_vec();
-    packet.extend_from_slice(frame);
-    packet.resize(packet.len().next_multiple_of(4), 0);
-    capture.extend(block(3, &packet)?);
+    let capture = stp_capture(&[None])?;
     let directory =
         std::env::temp_dir().join(format!("l2solver-missing-time-{}", std::process::id()));
     std::fs::create_dir(&directory)?;
@@ -233,7 +226,7 @@ fn reports_missing_simple_packet_timestamp() -> Result<(), Box<dyn std::error::E
     Ok(())
 }
 
-fn pcapng_prefix(resolution: Option<u8>) -> Result<Vec<u8>, Box<dyn std::error::Error>> {
+fn stp_capture(times: &[Option<u64>]) -> Result<Vec<u8>, Box<dyn std::error::Error>> {
     let mut capture = block(
         0x0a0d_0d0a,
         &[
@@ -241,29 +234,67 @@ fn pcapng_prefix(resolution: Option<u8>) -> Result<Vec<u8>, Box<dyn std::error::
         ],
     )?;
     let mut interface = vec![1, 0, 0, 0, 0xff, 0xff, 0, 0];
-    if let Some(resolution) = resolution {
-        interface.extend_from_slice(&[9, 0, 1, 0, resolution, 0, 0, 0, 0, 0, 0, 0]);
-    }
+    // Use whole seconds in enhanced packets and simple packets for untimed frames
+    interface.extend_from_slice(&[9, 0, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0]);
     capture.extend(block(1, &interface)?);
+    let frame = crate::captures::LINUX_STP
+        .get(40..)
+        .ok_or("missing frame")?;
+    let length = u32::try_from(frame.len())?.to_le_bytes();
+    for time in times {
+        let mut packet = Vec::new();
+        let kind = if let Some(ticks) = time {
+            packet.extend_from_slice(&0_u32.to_le_bytes());
+            packet.extend_from_slice(&u32::try_from(ticks >> 32)?.to_le_bytes());
+            packet.extend_from_slice(&u32::try_from(ticks & 0xffff_ffff)?.to_le_bytes());
+            packet.extend_from_slice(&length);
+            6
+        } else {
+            3
+        };
+        packet.extend_from_slice(&length);
+        packet.extend_from_slice(frame);
+        packet.resize(packet.len().next_multiple_of(4), 0);
+        capture.extend(block(kind, &packet)?);
+    }
     Ok(capture)
 }
 
 #[test]
-fn preserves_unsupported_timestamp_span() -> Result<(), Box<dyn std::error::Error>> {
-    let mut capture = pcapng_prefix(Some(0))?;
-    let frame = crate::captures::LINUX_STP
-        .get(40..)
-        .ok_or("missing frame")?;
-    for ticks in [0_u64, u64::MAX] {
-        let mut packet = 0_u32.to_le_bytes().to_vec();
-        packet.extend_from_slice(&u32::try_from(ticks >> 32)?.to_le_bytes());
-        packet.extend_from_slice(&u32::try_from(ticks & 0xffff_ffff)?.to_le_bytes());
-        packet.extend_from_slice(&u32::try_from(frame.len())?.to_le_bytes());
-        packet.extend_from_slice(&u32::try_from(frame.len())?.to_le_bytes());
-        packet.extend_from_slice(frame);
-        packet.resize(packet.len().next_multiple_of(4), 0);
-        capture.extend(block(6, &packet)?);
+fn counts_adjacent_regressions_during_recovery() -> Result<(), Box<dyn std::error::Error>> {
+    let capture = stp_capture(&[
+        Some(5),
+        Some(10),
+        None,
+        Some(7),
+        Some(7),
+        Some(8),
+        Some(10),
+        Some(11),
+    ])?;
+    let directory = tempfile::tempdir()?;
+    let path = directory.path().join("recovery.pcapng");
+    std::fs::write(&path, capture)?;
+    let output = Command::new(env!("CARGO_BIN_EXE_l2solver"))
+        .args(["capture", "observe"])
+        .arg(path)
+        .output()?;
+    assert_eq!(output.status.code(), Some(3));
+    let text = String::from_utf8(output.stdout)?;
+    assert!(
+        text.contains("timestamp_regressions=1 missing_timestamps=1"),
+        "{text}"
+    );
+    for event in 2..=7 {
+        assert!(text.contains(&format!("event={event} time=5000000000ns")));
     }
+    assert!(text.contains("event=8 time=6000000000ns"));
+    Ok(())
+}
+
+#[test]
+fn preserves_unsupported_timestamp_span() -> Result<(), Box<dyn std::error::Error>> {
+    let capture = stp_capture(&[Some(0), Some(u64::MAX)])?;
     let directory = std::env::temp_dir().join(format!("l2solver-range-{}", std::process::id()));
     std::fs::create_dir(&directory)?;
     let path = directory.join("range.pcapng");
