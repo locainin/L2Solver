@@ -1,4 +1,5 @@
-use super::label;
+use super::{label, presentation::write_directory_summary};
+use crate::output::write_json_line;
 use crate::{
     arguments::{IndexedCommand, IndexedFlowArgs, OutputFormat},
     input, publish,
@@ -55,19 +56,17 @@ pub(super) fn create(
         File::open(staging)?.sync_all()?;
         Ok(receipt)
     })?;
-    match format {
-        OutputFormat::Json => serde_json::to_writer(output, &receipt)?,
-        OutputFormat::Text => {
-            let path = directory.display().to_string();
-            writeln!(output, "Created index directory: {}", path.escape_debug())?;
-            writeln!(
-                output,
-                "Sources: {}; packets: {}; flows: {}",
-                receipt.inventory.sources, receipt.inventory.packets, receipt.inventory.flows
-            )?;
-        }
-        OutputFormat::Html => return Err("directory summaries support only text or JSON".into()),
-    }
+    write_directory_summary(
+        output,
+        format,
+        "index",
+        directory,
+        &receipt,
+        format_args!(
+            "Sources: {}; packets: {}; flows: {}",
+            receipt.inventory.sources, receipt.inventory.packets, receipt.inventory.flows
+        ),
+    )?;
     Ok(true)
 }
 
@@ -89,10 +88,12 @@ pub(super) fn run(
             )?;
         }
         IndexedCommand::Flows { after, limit } => {
-            store.visit_flows(*after, *limit, |flow| json_line(output, &flow))?;
+            store.visit_flows(*after, *limit, |flow| write_json_line(&flow, output))?;
         }
         IndexedCommand::Relationships { limit } => {
-            store.visit_relationships(*limit, |relationship| json_line(output, &relationship))?;
+            store.visit_relationships(*limit, |relationship| {
+                write_json_line(&relationship, output)
+            })?;
         }
         IndexedCommand::SharedGroups {
             after_kind,
@@ -100,8 +101,9 @@ pub(super) fn run(
             limit,
         } => {
             let cursor = group_cursor(after_kind.as_deref(), after_key_hex.as_deref())?;
-            store
-                .visit_shared_groups(cursor.as_ref(), *limit, |group| json_line(output, &group))?;
+            store.visit_shared_groups(cursor.as_ref(), *limit, |group| {
+                write_json_line(&group, output)
+            })?;
         }
         IndexedCommand::SharedOccurrences {
             kind,
@@ -114,7 +116,7 @@ pub(super) fn run(
             let key = decode_hex(key_hex)?;
             let cursor = occurrence_cursor(after_source.as_deref(), *after_packet)?;
             store.visit_shared_occurrences(kind, &key, cursor.as_ref(), *limit, |occurrence| {
-                json_line(output, &occurrence)
+                write_json_line(&occurrence, output)
             })?;
         }
         IndexedCommand::Packet { source, packet } => {
@@ -188,10 +190,4 @@ fn reconstruct(
     let result = store.investigate_flows(&args.flow, args.limits())?;
     result.case.write_json(output)?;
     Ok(result.complete)
-}
-
-fn json_line(output: &mut impl Write, value: &impl Serialize) -> Result<(), Box<dyn Error>> {
-    serde_json::to_writer(&mut *output, value)?;
-    output.write_all(b"\n")?;
-    Ok(())
 }

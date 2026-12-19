@@ -1,6 +1,7 @@
 //! Handle journal commands that inspect retained state
 
 use crate::arguments::JournalCommand;
+use crate::output::write_json_line;
 use l2_workbench::journal::{ChainPlan, Journal};
 use std::{error::Error, io::Write};
 
@@ -37,11 +38,11 @@ pub(super) fn run(
             after,
             limit,
         } => journal.visit_checks(hypothesis, *after, *limit, |check| {
-            super::line(output, &check)
+            write_json_line(&check, output)
         })?,
         JournalCommand::Entries { after, limit } => {
             journal.visit_entries(after.as_deref(), *limit, |entry| {
-                super::line(output, &entry)
+                write_json_line(&entry, output)
             })?;
         }
         JournalCommand::Review { format, limit } => {
@@ -49,7 +50,7 @@ pub(super) fn run(
         }
         JournalCommand::Chains { plan } => {
             let plan: ChainPlan = super::read_json(plan, max_entry_bytes)?;
-            journal.visit_chains(&plan, |chain| super::line(output, &chain))?;
+            journal.visit_chains(&plan, |chain| write_json_line(&chain, output))?;
         }
         JournalCommand::Export { hypothesis } => output.write_all(&journal.output(hypothesis)?)?,
         JournalCommand::ExportEvidence { reference } => {

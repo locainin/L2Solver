@@ -64,8 +64,7 @@ fn write_json<T: Serialize>(
     complete: bool,
     output: &mut impl Write,
 ) -> Result<bool, Box<dyn Error>> {
-    serde_json::to_writer(&mut *output, value)?;
-    writeln!(output)?;
+    crate::output::write_json_line(value, output)?;
     Ok(complete)
 }
 
@@ -82,15 +81,14 @@ fn write_mft_stream(path: &Path, output: &mut impl Write) -> Result<bool, Box<dy
         .map_err(io::Error::other)?;
         writeln!(output)
     })?;
-    serde_json::to_writer(
-        &mut *output,
+    write_json(
         &MftSummaryLine {
             record_type: "summary",
             report: &report,
         },
-    )?;
-    writeln!(output)?;
-    Ok(report.complete)
+        report.complete,
+        output,
+    )
 }
 
 #[derive(Serialize)]
@@ -128,9 +126,7 @@ fn run_strace(
         reconstruction,
         correlations,
     };
-    serde_json::to_writer(&mut *output, &report)?;
-    writeln!(output)?;
-    Ok(complete)
+    write_json(&report, complete, output)
 }
 
 #[derive(Serialize)]
