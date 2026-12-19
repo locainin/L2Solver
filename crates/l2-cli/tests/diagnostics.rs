@@ -116,10 +116,14 @@ fn doctor_checks_helper_without_launching_it() -> Result<(), Box<dyn Error>> {
     use std::{
         fs,
         os::unix::fs::{PermissionsExt, symlink},
+        path::Path,
     };
-    let dir = tempfile::tempdir()?;
+    // A parallel process launch can inherit a copy's write handle and block exec
+    // Keep the fixture on the build filesystem so it can link the executable directly
+    let binary = Path::new(env!("CARGO_BIN_EXE_l2solver"));
+    let dir = tempfile::tempdir_in(binary.parent().ok_or("missing CLI build directory")?)?;
     let cli = dir.path().join("l2solver");
-    fs::copy(env!("CARGO_BIN_EXE_l2solver"), &cli)?;
+    fs::hard_link(binary, &cli)?;
     let helper = dir.path().join("l2-capture-helper");
     let check = |expected: &str| -> Result<(), Box<dyn Error>> {
         let output = Command::new(&cli).args(["doctor", "--json"]).output()?;
