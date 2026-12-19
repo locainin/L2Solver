@@ -207,7 +207,7 @@ enum TopCommand {
 #[derive(Debug, Args)]
 struct CapturePath {
     /// Capture file to read
-    #[arg(value_name = "CAPTURE", allow_hyphen_values = true)]
+    #[arg(value_name = "CAPTURE")]
     capture: PathBuf,
 }
 
@@ -251,11 +251,7 @@ struct RefineArgs {
 #[derive(Debug, Args)]
 struct CaptureSource {
     /// Read this capture file or use --interface for live capture
-    #[arg(
-        value_name = "CAPTURE",
-        conflicts_with = "interface",
-        allow_hyphen_values = true
-    )]
+    #[arg(value_name = "CAPTURE", conflicts_with = "interface")]
     capture: Option<PathBuf>,
     /// Capture from this live interface instead of reading CAPTURE
     #[arg(
