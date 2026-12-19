@@ -1,18 +1,30 @@
 //! Terminal rendering never writes network-provided control bytes directly
 
-use std::io::{self, Write};
+use std::{
+    fmt,
+    io::{self, Write},
+};
+
+/// Format colon-separated lowercase hexadecimal octets
+pub struct HexColon<'a>(pub &'a [u8]);
+
+impl fmt::Display for HexColon<'_> {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let mut separator = "";
+        for byte in self.0 {
+            write!(formatter, "{separator}{byte:02x}")?;
+            separator = ":";
+        }
+        Ok(())
+    }
+}
 
 /// Render one MAC address into the output stream
 ///
 /// # Errors
 /// Returns the output error when the destination rejects the rendered address
 pub fn mac(output: &mut impl Write, address: [u8; 6]) -> io::Result<()> {
-    let mut separator = "";
-    for byte in address {
-        write!(output, "{separator}{byte:02x}")?;
-        separator = ":";
-    }
-    Ok(())
+    write!(output, "{}", HexColon(&address))
 }
 
 /// Render source bytes with terminal controls escaped
