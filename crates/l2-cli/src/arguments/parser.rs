@@ -4,8 +4,8 @@ mod capture;
 use super::model::{CacheCommand, ExportOptions, RecoveryOptions, RefineOptions};
 use super::{
     model::{
-        ColorChoice, Command, CompletionShell, DevCommand, DevDecodeCommand, ReportOptions,
-        SurveyInput, SurveyOptions, WifiOptions,
+        ColorChoice, Command, CompletionShell, ReportOptions, SurveyInput, SurveyOptions,
+        WifiOptions,
     },
     value,
 };
@@ -63,8 +63,18 @@ Exit status:
     )
 }
 
-const DEV_HELP: &str =
-    "Developer:\n  l2solver dev --help       Internal diagnostics and fixture tooling";
+#[cfg(feature = "dev-tools")]
+fn dev_help() -> String {
+    let description = if cfg!(feature = "dev-fixtures") {
+        "Internal diagnostics and fixture tooling"
+    } else {
+        "Internal diagnostics"
+    };
+    format!(
+        "{}\n\nDeveloper:\n  l2solver dev --help       {description}",
+        root_help()
+    )
+}
 
 #[cfg(feature = "workbench")]
 const EXTRACT_HELP: &str = r"Reuse verifies SHA-256 digests of the complete source and outputs. --refresh atomically replaces owned output, including results from another input. Unrelated destinations are refused. Standard input requires --output. Use -- before a filename starting with -.
@@ -88,9 +98,9 @@ Examples:
     about = ABOUT,
     long_about = None,
     after_help = root_help(),
-    after_long_help = format!("{}\n\n{DEV_HELP}", root_help()),
     arg_required_else_help = true
 )]
+#[cfg_attr(feature = "dev-tools", command(after_long_help = dev_help()))]
 struct Cli {
     #[command(subcommand)]
     command: TopCommand,
@@ -185,10 +195,11 @@ enum TopCommand {
         #[command(subcommand)]
         command: PolicyCommand,
     },
+    #[cfg(feature = "dev-tools")]
     #[command(hide = true)]
     Dev {
         #[command(subcommand)]
-        command: RawDevCommand,
+        command: super::dev::DevCommand,
     },
     // Older scripts can keep using these names without duplicating the public commands
     #[command(hide = true)]
@@ -410,81 +421,6 @@ fn legacy_limit(value: &str) -> Result<super::model::LiveLimit, String> {
     }
 }
 
-#[derive(Debug, Subcommand)]
-enum RawDevCommand {
-    Catalog,
-    Planner {
-        report: PathBuf,
-    },
-    Decode {
-        #[command(subcommand)]
-        command: RawDecodeCommand,
-    },
-    Pcapng {
-        #[command(subcommand)]
-        command: PcapNgCommand,
-    },
-    Policy {
-        #[command(subcommand)]
-        command: DevPolicyCommand,
-    },
-    Canary {
-        #[command(subcommand)]
-        command: CanaryCommand,
-    },
-    Helper {
-        #[command(subcommand)]
-        command: HelperCommand,
-    },
-    Report {
-        #[command(subcommand)]
-        command: ReportCommand,
-    },
-    #[cfg(feature = "dev-fixtures")]
-    Fixture {
-        #[command(subcommand)]
-        command: FixtureCommand,
-    },
-    Limits,
-}
-
-#[derive(Debug, Subcommand)]
-enum RawDecodeCommand {
-    Ethernet { hex: String },
-    Radiotap { capture: PathBuf },
-}
-
-#[derive(Debug, Subcommand)]
-enum PcapNgCommand {
-    Blocks { capture: PathBuf },
-}
-
-#[derive(Debug, Subcommand)]
-enum DevPolicyCommand {
-    Dump { policy: PathBuf },
-}
-
-#[derive(Debug, Subcommand)]
-enum CanaryCommand {
-    Inspect { capture: PathBuf },
-}
-
-#[derive(Debug, Subcommand)]
-enum HelperCommand {
-    Decode { capture: PathBuf },
-}
-
-#[derive(Debug, Subcommand)]
-enum ReportCommand {
-    Render { report: PathBuf },
-}
-
-#[cfg(feature = "dev-fixtures")]
-#[derive(Debug, Subcommand)]
-enum FixtureCommand {
-    Inspect { name: String },
-}
-
 /// Parse command arguments supplied without the executable name
 ///
 /// # Errors
@@ -584,7 +520,8 @@ impl TopCommand {
             Self::Wifi { command } => command.finish(),
             Self::Interfaces => Ok(Command::Interfaces),
             Self::Policy { command } => Ok(command.finish()),
-            Self::Dev { command } => Ok(Command::Dev(command.finish())),
+            #[cfg(feature = "dev-tools")]
+            Self::Dev { command } => Ok(Command::Dev(command)),
             Self::Inspect(path) => Ok(Command::Inspect(path.capture)),
             Self::Relationships(path) => Ok(Command::Relationships(path.capture)),
             Self::Observe(path) => Ok(Command::Observe(path.capture)),
@@ -704,45 +641,6 @@ impl PolicyCommand {
     fn finish(self) -> Command {
         match self {
             Self::Validate { policy } => Command::PolicyValidate { policy },
-        }
-    }
-}
-
-impl RawDevCommand {
-    fn finish(self) -> DevCommand {
-        match self {
-            Self::Catalog => DevCommand::Catalog,
-            Self::Planner { report } => DevCommand::Planner { report },
-            Self::Decode { command } => DevCommand::Decode(command.finish()),
-            Self::Pcapng { command } => match command {
-                PcapNgCommand::Blocks { capture } => DevCommand::PcapNgBlocks { capture },
-            },
-            Self::Policy { command } => match command {
-                DevPolicyCommand::Dump { policy } => DevCommand::PolicyDump { policy },
-            },
-            Self::Canary { command } => match command {
-                CanaryCommand::Inspect { capture } => DevCommand::CanaryInspect { capture },
-            },
-            Self::Helper { command } => match command {
-                HelperCommand::Decode { capture } => DevCommand::HelperDecode { capture },
-            },
-            Self::Report { command } => match command {
-                ReportCommand::Render { report } => DevCommand::ReportRender { report },
-            },
-            #[cfg(feature = "dev-fixtures")]
-            Self::Fixture { command } => match command {
-                FixtureCommand::Inspect { name } => DevCommand::FixtureInspect { name },
-            },
-            Self::Limits => DevCommand::Limits,
-        }
-    }
-}
-
-impl RawDecodeCommand {
-    fn finish(self) -> DevDecodeCommand {
-        match self {
-            Self::Ethernet { hex } => DevDecodeCommand::Ethernet { hex },
-            Self::Radiotap { capture } => DevDecodeCommand::Radiotap { capture },
         }
     }
 }

@@ -20,6 +20,7 @@ mod extract_all;
 mod file_signatures;
 mod framing_materialize;
 pub mod full_source;
+#[cfg(feature = "image-analysis")]
 mod image_reachability;
 mod imports;
 mod indexed;

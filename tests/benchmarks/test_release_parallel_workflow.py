@@ -455,3 +455,14 @@ def test_offline_cli_gate_covers_saved_histories(workflow_doc, step_named):
     assert "--no-default-features" in args
     suites = {name for flag, name in pairwise(args) if flag == "--test"}
     assert {"cli", "history", "dhcp_history", "change_history", "air_history"} <= suites
+
+
+def test_workbench_without_image_analysis(workflow_doc, step_named):
+    steps = workflow_doc["jobs"]["quality"]["steps"]
+    gate = step_named(steps, "Test workbench without image analysis")
+    assert "if" not in gate and not gate.get("continue-on-error")
+    # The shared test archive enables every feature, including the optional PNG decoder
+    assert shlex.split(gate["run"]) == [
+        "cargo", "test", "--locked", "-p", "l2-workbench", "--no-default-features",
+        "--lib", "--test", "artifact",
+    ]

@@ -1,6 +1,8 @@
 //! Typed command boundary for offline, live, wireless, and developer tools
 
 mod completions;
+#[cfg(feature = "dev-tools")]
+pub mod dev;
 pub mod evidence;
 pub use evidence::EvidenceArgs;
 #[cfg(all(target_os = "linux", feature = "daemon"))]
@@ -25,7 +27,7 @@ mod decode;
 mod expand;
 #[cfg(feature = "workbench")]
 mod framing_materialize;
-#[cfg(feature = "workbench")]
+#[cfg(feature = "image-analysis")]
 mod image_reachability;
 #[cfg(feature = "workbench")]
 mod indexed;
@@ -49,13 +51,15 @@ mod tshark;
 mod workbench;
 
 pub use completions::generate_completions;
+#[cfg(feature = "image-analysis")]
+pub use image_reachability::{ImageConnectivity, ImageReachabilityArgs, ImageReachabilityModel};
 #[cfg(all(target_os = "linux", feature = "daemon"))]
 pub use model::DaemonOptions;
 pub use model::{
     AggregateFormat, AggregateOptions, CaptureCompareOptions, CaptureFieldsOptions, ColorChoice,
-    Command, CompletionShell, DevCommand, DevDecodeCommand, DisplaySource, FieldFormat,
-    FieldRedaction, HistoryOptions, LiveLimit, MAX_SOURCE_LABEL_BYTES, Operations, OutputFormat,
-    ReportOptions, SourceMapping, SurveyInput, SurveyOptions, WifiOptions, valid_source_label,
+    Command, CompletionShell, DisplaySource, FieldFormat, FieldRedaction, HistoryOptions,
+    LiveLimit, MAX_SOURCE_LABEL_BYTES, Operations, OutputFormat, ReportOptions, SourceMapping,
+    SurveyInput, SurveyOptions, WifiOptions, valid_source_label,
 };
 pub use parser::{command, parse, parse_from};
 
@@ -68,7 +72,6 @@ pub use self::{
     decode::DecodeArgs,
     expand::ExpandArgs,
     framing_materialize::MaterializeFramesArgs,
-    image_reachability::{ImageConnectivity, ImageReachabilityArgs, ImageReachabilityModel},
     indexed::{IndexedCommand, IndexedFlowArgs},
     journal::{JournalArgs, JournalCommand},
     messages::MessagesArgs,

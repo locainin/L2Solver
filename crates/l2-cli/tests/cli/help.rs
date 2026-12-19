@@ -13,13 +13,20 @@ fn short_help_developer_namespace_hidden() -> Result<(), Box<dyn std::error::Err
 }
 
 #[test]
-fn long_help_points_developer_namespace() -> Result<(), Box<dyn std::error::Error>> {
+fn long_help_matches_enabled_diagnostics() -> Result<(), Box<dyn std::error::Error>> {
     let output = Command::new(env!("CARGO_BIN_EXE_l2solver"))
         .arg("--help")
         .output()?;
     assert!(output.status.success());
     let text = String::from_utf8(output.stdout)?;
-    assert!(text.contains("l2solver dev --help"));
+    assert_eq!(
+        text.contains("l2solver dev --help"),
+        cfg!(feature = "dev-tools")
+    );
+    assert_eq!(
+        text.contains("fixture tooling"),
+        cfg!(feature = "dev-fixtures")
+    );
     assert!(!text.contains("dev  Internal diagnostics"));
     assert!(text.contains("Exit status:"));
     assert!(text.contains(if cfg!(feature = "workbench") {
