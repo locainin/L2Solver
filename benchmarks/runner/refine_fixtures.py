@@ -110,20 +110,25 @@ def generate(root, sizes):
     encoded_zip = fixtures / "encoded-reference.zip"
     _write_archive(encoded_zip, first, second, random_block, sizes.encoded_member_bytes)
     compressed = fixtures / "encoded-reference.gz"
-    with encoded_zip.open("rb") as source, compressed.open("xb") as raw:
-        with gzip.GzipFile(filename="", mode="wb", fileobj=raw, compresslevel=1, mtime=0) as target:
-            shutil.copyfileobj(source, target, MIB)
+    with (
+        encoded_zip.open("rb") as source,
+        compressed.open("xb") as raw,
+        gzip.GzipFile(filename="", mode="wb", fileobj=raw, compresslevel=1, mtime=0) as target,
+    ):
+        shutil.copyfileobj(source, target, MIB)
     with compressed.open("rb") as source, (fixtures / "encoded-gzip.txt").open("xb") as target:
         for part in iter(lambda: source.read(3 * BLOCK), b""):
             target.write(base64.b64encode(part))
 
     expanded = hashlib.sha256()
-    with (fixtures / "output-limit.gz").open("xb") as raw:
-        with gzip.GzipFile(filename="", mode="wb", fileobj=raw, compresslevel=1, mtime=0) as target:
-            _write_repeated(target, random_block, sizes.refusal_random_bytes, expanded)
-            _write_repeated(target, b"\0" * BLOCK, sizes.refusal_zero_bytes, expanded)
-            target.write(first)
-            expanded.update(first)
+    with (
+        (fixtures / "output-limit.gz").open("xb") as raw,
+        gzip.GzipFile(filename="", mode="wb", fileobj=raw, compresslevel=1, mtime=0) as target,
+    ):
+        _write_repeated(target, random_block, sizes.refusal_random_bytes, expanded)
+        _write_repeated(target, b"\0" * BLOCK, sizes.refusal_zero_bytes, expanded)
+        target.write(first)
+        expanded.update(first)
     files = {path.name: {"length": path.stat().st_size, "sha256": hash_file(path)}
              for path in sorted(fixtures.iterdir())}
     report = {"near_eof_offset": offset, "zip_central_directory_offset": central_offset,

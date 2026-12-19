@@ -33,10 +33,7 @@ def _checked_file(path, expected, kind):
     return actual
 
 
-def _artifacts(output, manifest):
-    artifacts = manifest.get("artifacts")
-    if not isinstance(artifacts, list):
-        raise ValueError("artifact list is missing")
+def _artifacts(output, artifacts):
     result, names = [], set()
     for artifact in artifacts:
         if not isinstance(artifact, dict) or not _safe_name(artifact.get("file")):
@@ -154,7 +151,11 @@ def validate_case(root, case):
     omissions = sources[0].get("omissions")
     if not isinstance(omissions, list) or not omissions:
         raise ValueError("partial result has no omissions")
-    artifacts = _artifacts(output, manifest)
+    match manifest:
+        case {"artifacts": list() as entries}:
+            artifacts = _artifacts(output, entries)
+        case _:
+            raise ValueError("artifact list is missing")
     _case_requirements(case, artifacts, omissions, fixtures["files"])
     monitor = receipt["monitor"]
     if (monitor.get("memory_scope") != "analyzer_process_only"
