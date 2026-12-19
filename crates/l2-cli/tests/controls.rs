@@ -327,7 +327,9 @@ fn rejects_invalid_profiles_and_exceptions() -> Result<()> {
 #[test]
 fn conflict_survives_exception_and_reordering() -> Result<()> {
     let mut input = policy();
+    *input.get_mut("as_of").ok_or("time")? = json!(98);
     let old = input.to_string();
+    *input.get_mut("as_of").ok_or("time")? = json!(99);
     input
         .get_mut("claims")
         .and_then(Value::as_array_mut)
@@ -347,6 +349,7 @@ fn conflict_survives_exception_and_reordering() -> Result<()> {
         Some(&json!(["observed_conflict", "new_conflict"]))
     );
     let prior = input.to_string();
+    *input.get_mut("as_of").ok_or("time")? = json!(100);
     for path in ["/profiles/1/rules/0/required", "/claims", "/profiles"] {
         input
             .pointer_mut(path)
@@ -425,7 +428,9 @@ fn events_only_supply_observations() -> Result<()> {
     *input
         .pointer_mut("/events/0/state")
         .ok_or("/events/0/state")? = json!("disabled");
+    *input.get_mut("as_of").ok_or("time")? = json!(99);
     let result = report(&input, None)?;
+    *input.get_mut("as_of").ok_or("time")? = json!(100);
     assert_eq!(
         result.pointer("/controls/0/status"),
         Some(&json!("conflict"))
@@ -457,7 +462,11 @@ fn compares_revalidated_reports() -> Result<()> {
         snapshot(&[claim("a", "verified", "enabled", "review")]),
         policy(),
     ] {
-        let mut prior = report(&input, None)?;
+        let mut previous = input.clone();
+        if let Some(time) = previous.get_mut("as_of") {
+            *time = json!(99);
+        }
+        let mut prior = report(&previous, None)?;
         assert_eq!(
             report(&input, Some(&prior.to_string()))?
                 .get("history")
@@ -545,7 +554,7 @@ fn detects_policy_drift_without_assuming_enabled_is_better() -> Result<()> {
         .ok_or("required")? = json!(["declared", "observed", "verified"]);
     let series =
         json!({"schema":"control-history-v1","approved_as_of":99,"snapshots":[base]}).to_string();
-    let current = policy();
+    let mut current = policy();
     let result = report(&current, Some(&series))?;
     assert_eq!(
         result.pointer("/baseline/regressions/0/reasons"),
@@ -559,6 +568,7 @@ fn detects_policy_drift_without_assuming_enabled_is_better() -> Result<()> {
         result.pointer("/trend/1/policy_changes/0/after"),
         Some(&json!(["observed", "verified"]))
     );
+    *current.get_mut("as_of").ok_or("time")? = json!(101);
     assert_eq!(
         report(&current, Some(&result.to_string()))?.get("baseline"),
         Some(&Value::Null)
@@ -578,8 +588,10 @@ fn renders_event_provenance() -> Result<()> {
 
 #[test]
 fn rejects_inconsistent_saved_evidence() -> Result<()> {
-    let input = policy();
+    let mut input = policy();
+    *input.get_mut("as_of").ok_or("time")? = json!(99);
     let saved = report(&input, None)?;
+    *input.get_mut("as_of").ok_or("time")? = json!(100);
     for (field, value) in [
         ("/current/lineage/0/id", json!("local")),
         ("/current/schema", json!("control-evidence-v1")),
@@ -617,6 +629,25 @@ fn history_requires_bounded_dated_snapshots() -> Result<()> {
         let series = json!({"schema":"control-history-v1","snapshots":frames});
         let output = run(&input.to_string(), Some(&series.to_string()), "json")?;
         assert!(!output.status.success() && output.stdout.is_empty());
+    }
+    Ok(())
+}
+
+#[test]
+fn single_previous_requires_increasing_dates() -> Result<()> {
+    let dated = |time: u64| json!({"schema":"control-events-v1","as_of":time,"events":[]});
+    let current = dated(100).to_string();
+    for (before, valid) in [
+        (dated(99), true),
+        (dated(100), false),
+        (dated(200), false),
+        (snapshot(&[]), true),
+    ] {
+        for previous in [before.clone(), report(&before, None)?] {
+            let output = run(&current, Some(&previous.to_string()), "json")?;
+            assert_eq!(output.status.success(), valid, "{output:?}");
+            assert_eq!(output.stdout.is_empty(), !valid);
+        }
     }
     Ok(())
 }
