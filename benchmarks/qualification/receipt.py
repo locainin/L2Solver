@@ -3,8 +3,8 @@
 # These trials need separate approved evidence before a release claim
 EXTERNAL_SCENARIOS = (
     (
-        "cgroup-challenge",
-        "Real 512 MiB normal/deep worker matrix and exact challenge oracle",
+        "cgroup-memory-matrix",
+        "Real 512 MiB normal/deep worker matrix and exact match against expected artifacts",
     ),
     (
         "cgroup-cache-publication-refinement",
@@ -30,7 +30,7 @@ EXTERNAL_SCENARIOS = (
     ("older-evidence-compatibility", "Supported older evidence is read or migrated"),
     (
         "evidence-amplification",
-        "Challenge provenance, all Case records and physical-size comparison",
+        "Capture provenance, all Case records and physical-size comparison",
     ),
     (
         "heldout-protocols",
