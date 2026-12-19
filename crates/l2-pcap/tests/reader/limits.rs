@@ -12,6 +12,52 @@ use pcapng::{
 use std::io::Cursor;
 
 #[test]
+fn classic_large_budgets_read_small_records() -> TestResult {
+    let frame = [0x55; 14];
+    let capture = le_packet(64, 1, &frame, 14);
+    let mut source = CaptureSource::with_limits(capture.as_slice(), CaptureLimits::STREAMING)?;
+    assert_eq!(source.next_packet()?.ok_or("missing frame")?.bytes(), frame);
+    assert!(source.next_packet()?.is_none());
+
+    // Even the first EOF check may have a larger budget than a 32-bit address space
+    let empty = global_header(LE, false, 64, 1);
+    let mut source = CaptureSource::with_limits(empty.as_slice(), CaptureLimits::new(1 << 33, 1)?)?;
+    assert!(source.next_packet()?.is_none());
+    Ok(())
+}
+
+#[test]
+fn partial_headers_distinguish_eof_from_budget_exhaustion() -> TestResult {
+    for (mut bytes, section, expected) in [
+        (global_header(LE, false, 64, 1), "record header", 16),
+        (
+            section_header_without_options(NgOrder::Little, -1),
+            "PCAPNG block header",
+            8,
+        ),
+    ] {
+        bytes.push(1);
+        let limit = u64::try_from(bytes.len())?;
+        let limits = CaptureLimits::new(limit, 1)?;
+        let mut source = CaptureSource::with_limits(bytes.as_slice(), limits)?;
+        assert!(matches!(
+            source.next_packet(),
+            Err(Error::UnexpectedEof { section: name, expected: length, received: 1 })
+                if name == section && length == expected
+        ));
+
+        bytes.push(2);
+        let mut source = CaptureSource::with_limits(bytes.as_slice(), limits)?;
+        assert!(matches!(
+            source.next_packet(),
+            Err(Error::InputLimitExceeded { attempted, limit: actual })
+                if attempted == limit + 1 && actual == limit
+        ));
+    }
+    Ok(())
+}
+
+#[test]
 fn classic_input_and_record_limits() -> TestResult {
     let capture = le_packet(64, 1, &[1, 2, 3], 3);
     let len = u64::try_from(capture.len())?;
