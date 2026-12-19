@@ -15,3 +15,6 @@ workspace = true
 l2-capture = { version = "=0.1.0", path = "../l2-capture" }
 l2-io = { version = "=0.1.0", path = "../l2-io" }
 l2-codecs = { version = "=0.1.0", path = "../l2-codecs" }
+
+[dev-dependencies]
+l2-io = { version = "=0.1.0", path = "../l2-io", features = ["test-support"] }
