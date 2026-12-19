@@ -97,9 +97,9 @@ impl Job<'_> {
             | Action::AirHistory { .. }
             | Action::Controls {
                 previous: Some(_), ..
-            }
-            | Action::ReportValidate { .. }
-            | Action::Aggregate { .. } => Some(2),
+            } => Some(2),
+            // Revision 2 could reuse assessments with inconsistent forensic counts
+            Action::ReportValidate { .. } | Action::Aggregate { .. } => Some(3),
             _ => None,
         }
     }
