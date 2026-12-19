@@ -482,21 +482,17 @@ fn structured_progress(command: &Command) -> bool {
 }
 
 fn print_output_notice(command: &Command, outcome: RunOutcome) {
-    let path = match command {
-        Command::CaptureFields(options) => options.output.as_deref(),
-        Command::Aggregate(options) => options.output.as_deref(),
-        Command::Assess(options) => options.report.output.as_deref(),
-        Command::Wifi(options) => options.report.output.as_deref(),
-        #[cfg(feature = "workbench")]
+    #[cfg(feature = "workbench")]
+    if matches!(
+        command,
         Command::Workbench(
             arguments::WorkbenchCommand::Tshark(_)
-            | arguments::WorkbenchCommand::ExtractNode { .. },
-        ) => None,
-        #[cfg(feature = "workbench")]
-        Command::Workbench(command) => command.output(),
-        _ => None,
-    };
-    let Some(path) = path else {
+                | arguments::WorkbenchCommand::ExtractNode { .. }
+        )
+    ) {
+        return;
+    }
+    let Some(path) = report_output(command) else {
         return;
     };
     let incomplete = if outcome == RunOutcome::Incomplete {
