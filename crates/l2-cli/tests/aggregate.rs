@@ -544,3 +544,51 @@ fn trends_follow_declared_time_and_clock() -> Result<()> {
     assert_eq!(mixed.stdout, b"");
     Ok(())
 }
+
+#[test]
+fn wired_inventory_counts() -> Result<()> {
+    let paths = CapturePaths::new()?;
+    let mut input = save(&paths, "a", "lldp.pcap", false)?;
+    let check = |report: &Value, valid: bool| -> Result<()> {
+        fs::write(paths.path("b"), serde_json::to_vec(report)?)?;
+        let validate = Command::new(env!("CARGO_BIN_EXE_l2solver"))
+            .arg("report-validate")
+            .arg(paths.path("b"))
+            .output()?;
+        for output in [validate, aggregate(&paths, &["one=a", "two=b"])?] {
+            assert_eq!(output.status.code(), Some(i32::from(!valid)), "{output:?}");
+            assert_eq!(output.stdout.is_empty(), !valid);
+        }
+        Ok(())
+    };
+    // LLDP is stored in the neighbor inventory, so include a protocol row for count checks
+    let observation = json!({"protocol":"eapol","frames":1,"packet":1,"status":"observed"});
+    *input
+        .pointer_mut("/interfaces/0/protocols")
+        .ok_or("protocols")? = json!([observation]);
+    for (pointer, value) in [
+        ("/quality/frames", json!(1000)),
+        ("/interfaces/0/protocols", json!([observation, observation])),
+        ("/interfaces/0/stp_frames", json!(12)),
+        ("/interfaces/0/protocols/0/frames", json!(2)),
+        ("/interfaces", json!([])),
+    ] {
+        let mut invalid = input.clone();
+        *invalid.pointer_mut(pointer).ok_or(pointer)? = value;
+        check(&invalid, false)?;
+    }
+    let mut second = input.pointer("/interfaces/0").ok_or("interface")?.clone();
+    *second.get_mut("index").ok_or("index")? = json!(1);
+    *second.get_mut("stp_frames").ok_or("stp")? = json!(1);
+    input
+        .get_mut("interfaces")
+        .and_then(Value::as_array_mut)
+        .ok_or("interfaces")?
+        .push(second);
+    *input.pointer_mut("/quality/frames").ok_or("frames")? = json!(2);
+    check(&input, true)?;
+    *input.pointer_mut("/interfaces/1/frames").ok_or("frames")? = json!(u64::MAX);
+    check(&input, false)?;
+    input.as_object_mut().ok_or("report")?.remove("interfaces");
+    check(&input, true)
+}
