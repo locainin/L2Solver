@@ -1,6 +1,6 @@
 use l2_capture::{CapturedFrame, InterfaceId};
 use l2_engine::{Clock, EngineConfig, EngineError, Event, EventEngine, FakeClock, MonoTime};
-use l2_io::FakeLink;
+use l2_io::test_support::{FakeLink, QueueError};
 use std::{error::Error, fmt::Display, time::Duration};
 
 const fn interface(section: u32, index: u32) -> InterfaceId {
@@ -282,11 +282,11 @@ fn preserves_engine_error_contracts() {
     assert_displayed(l2_engine::ClockError::DurationTooLarge { nanos: 7 });
     assert_displayed(l2_engine::ConfigError::QueuedEvents { value: 0, max: 1 });
     assert_displayed(EngineError::InvalidCaptureGap);
-    assert_displayed(l2_engine::IngestError::<l2_io::QueueError>::Engine(
+    assert_displayed(l2_engine::IngestError::<QueueError>::Engine(
         EngineError::Cancelled,
     ));
-    assert_displayed(l2_engine::IngestError::<l2_io::QueueError>::Source(
-        l2_io::QueueError::Closed,
+    assert_displayed(l2_engine::IngestError::<QueueError>::Source(
+        QueueError::Closed,
     ));
 
     let queued = l2_engine::IngestStatus::Queued;
@@ -306,7 +306,7 @@ fn nested_clock_errors_available_sources() {
 
 #[test]
 fn ingest_source_errors_available_sources() {
-    let ingest = l2_engine::IngestError::Source(l2_io::QueueError::Closed);
+    let ingest = l2_engine::IngestError::Source(QueueError::Closed);
     assert!(std::error::Error::source(&ingest).is_some());
 }
 

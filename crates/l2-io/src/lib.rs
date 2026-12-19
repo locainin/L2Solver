@@ -2,13 +2,13 @@
 
 #![forbid(unsafe_code)]
 
-mod fake;
 mod pcapng_recorder;
 mod pipe;
 mod recording;
 mod replay;
+#[cfg(feature = "test-support")]
+pub mod test_support;
 
-pub use fake::{FakeLink, MAX_QUEUE_EVENTS, QueueError};
 pub use l2_capture::CapturedFrame;
 pub use l2_capture::CapturedFrame as Packet;
 pub use l2_capture::LinkType;
