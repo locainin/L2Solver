@@ -11,7 +11,7 @@ pub fn run(command: &CacheCommand, output: &mut impl Write) -> Result<(), Box<dy
         } => *bytes,
         _ => RecoveryOptions::default().cache_max_bytes,
     };
-    let cache = Cache::from_environment(maximum)?;
+    let cache = Cache::open_for_maintenance(maximum)?;
     match command {
         CacheCommand::Stats => {
             let stats = cache.stats()?;
@@ -38,7 +38,7 @@ pub fn run(command: &CacheCommand, output: &mut impl Write) -> Result<(), Box<dy
             if stats.over_limit_bytes != 0 {
                 writeln!(
                     output,
-                    "Active data above cache limit: {}",
+                    "Data above default cache limit: {}",
                     indicatif::HumanBytes(stats.over_limit_bytes)
                 )?;
             }

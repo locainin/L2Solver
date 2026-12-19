@@ -263,7 +263,7 @@ impl Cache {
         state_root: impl AsRef<Path>,
         max_bytes: u64,
     ) -> Result<Self> {
-        Self::open_at_inner(cache_root.as_ref(), state_root.as_ref(), max_bytes, None)
+        Self::open_for_recovery(cache_root.as_ref(), state_root.as_ref(), max_bytes, None)
     }
 
     /// Opens a cache with its shared memory budget installed before startup maintenance
@@ -276,7 +276,7 @@ impl Cache {
         max_bytes: u64,
         budget: MemoryBudget,
     ) -> Result<Self> {
-        Self::open_at_inner(
+        Self::open_for_recovery(
             cache_root.as_ref(),
             state_root.as_ref(),
             max_bytes,
@@ -284,7 +284,22 @@ impl Cache {
         )
     }
 
-    fn open_at_inner(
+    fn open_for_recovery(
+        cache_root: &Path,
+        state_root: &Path,
+        max_bytes: u64,
+        budget: Option<MemoryBudget>,
+    ) -> Result<Self> {
+        let cache = Self::open_paired(cache_root, state_root, max_bytes, budget)?;
+        match cache.prune() {
+            Ok(_) | Err(CacheError::CacheBusy) => {}
+            Err(error) => return Err(error),
+        }
+        Ok(cache)
+    }
+
+    // Recovery and maintenance share root checks and pairing before any eviction
+    fn open_paired(
         cache_root: &Path,
         state_root: &Path,
         max_bytes: u64,
@@ -304,8 +319,8 @@ impl Cache {
         let staging = cache_root.open_child_or_create("staging")?;
         let locks = state_root.open_child_or_create("locks")?;
         // Pair both roots before startup maintenance can remove any generations
-        let cache_pair = cache_root.lock_with_retry("pairing.lock", true)?;
-        let state_pair = state_root.lock_with_retry("pairing.lock", true)?;
+        let _cache_pair = cache_root.lock_with_retry("pairing.lock", true)?;
+        let _state_pair = state_root.lock_with_retry("pairing.lock", true)?;
         pairing::bind(&cache_root, &state_root, &entries, &staging, &locks)?;
         database::configure_limit(&mut state_root, max_bytes)?;
         let memory_budget =
@@ -320,17 +335,10 @@ impl Cache {
             memory_budget,
         });
         inner.check_locations()?;
-        let cache = Self {
+        Ok(Self {
             inner,
             memory_scope: None,
-        };
-        drop(state_pair);
-        drop(cache_pair);
-        match cache.prune() {
-            Ok(_) | Err(CacheError::CacheBusy) => {}
-            Err(error) => return Err(error),
-        }
-        Ok(cache)
+        })
     }
 
     /// Opens the default cache under the user's XDG cache and state directories
@@ -342,7 +350,8 @@ impl Cache {
     /// # Errors
     /// Returns an error when the required home or XDG paths are missing, relative, or unsafe
     pub fn from_environment(max_bytes: u64) -> Result<Self> {
-        Self::from_environment_inner(max_bytes, None)
+        let (cache, state) = environment_roots()?;
+        Self::open_at(cache, state, max_bytes)
     }
 
     /// Opens the default cache with a budget installed before startup maintenance
@@ -353,19 +362,19 @@ impl Cache {
         max_bytes: u64,
         budget: MemoryBudget,
     ) -> Result<Self> {
-        Self::from_environment_inner(max_bytes, Some(budget))
+        let (cache, state) = environment_roots()?;
+        Self::open_at_with_memory_budget(cache, state, max_bytes, budget)
     }
 
-    fn from_environment_inner(max_bytes: u64, budget: Option<MemoryBudget>) -> Result<Self> {
-        let cache_base = xdg_path("XDG_CACHE_HOME", Path::new(".cache"))?;
-        let state_fallback = PathBuf::from(".local").join("state");
-        let state_base = xdg_path("XDG_STATE_HOME", &state_fallback)?;
-        Self::open_at_inner(
-            &cache_base.join("l2solver"),
-            &state_base.join("l2solver"),
-            max_bytes,
-            budget,
-        )
+    /// Opens the default cache for inspection or explicit maintenance without startup pruning
+    ///
+    /// The size limit applies to this handle and is enforced by an explicit call to [`Self::prune`]
+    ///
+    /// # Errors
+    /// Returns an error if the XDG roots cannot be resolved or the cache cannot be opened safely
+    pub fn open_for_maintenance(max_bytes: u64) -> Result<Self> {
+        let (cache, state) = environment_roots()?;
+        Self::open_paired(&cache, &state, max_bytes, None)
     }
 
     /// Attaches the shared live-memory budget before the first cache data operation
@@ -1545,6 +1554,13 @@ pub(super) fn column_length(
     // Incremental blob handles expose encoded length without materializing the column
     let blob = connection.blob_open("main", table, column, rowid, true)?;
     u64::try_from(blob.len()).map_err(|_| CacheError::SizeOverflow)
+}
+
+fn environment_roots() -> Result<(PathBuf, PathBuf)> {
+    let cache_base = xdg_path("XDG_CACHE_HOME", Path::new(".cache"))?;
+    let state_fallback = PathBuf::from(".local").join("state");
+    let state_base = xdg_path("XDG_STATE_HOME", &state_fallback)?;
+    Ok((cache_base.join("l2solver"), state_base.join("l2solver")))
 }
 
 fn xdg_path(name: &str, fallback: &Path) -> Result<PathBuf> {
