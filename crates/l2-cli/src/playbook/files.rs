@@ -1,6 +1,6 @@
 //! Immutable evidence and bounded SHA-256 verification for restartable jobs
 
-use super::{Context, Job, Result};
+use super::{Context, Job, Result, plan::Action};
 use crate::{bounded_json, input, publish};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
@@ -72,6 +72,8 @@ impl Context<'_> {
 pub(super) struct Receipt {
     plan_sha256: String,
     version: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    action_revision: Option<u8>,
     inputs: BTreeMap<String, String>,
     pub sha256: String,
     pub complete: bool,
@@ -87,6 +89,21 @@ struct Checkpoint<T> {
 }
 
 impl Job<'_> {
+    // Earlier builds of this package accepted inconsistent counts, dates or loss status
+    // Keep the original receipt encoding for actions whose results are unchanged
+    const fn action_revision(&self) -> Option<u8> {
+        match self.step.action {
+            Action::History { .. }
+            | Action::AirHistory { .. }
+            | Action::Controls {
+                previous: Some(_), ..
+            }
+            | Action::ReportValidate { .. }
+            | Action::Aggregate { .. } => Some(2),
+            _ => None,
+        }
+    }
+
     fn checksum(&self, receipt: &Receipt) -> Result<String> {
         Ok(digest(&serde_json::to_vec(&(&self.step.id, receipt))?))
     }
@@ -122,6 +139,9 @@ impl Job<'_> {
         let file = input::regular_no_follow(&self.run.base.join(self.step.receipt()))?;
         let Checkpoint { checksum, receipt }: Checkpoint<Receipt> =
             bounded_json::read(file, 65536)?;
+        if receipt.action_revision != self.action_revision() {
+            return Err("incompatible action revision in step receipt. Run the playbook in a fresh output directory".into());
+        }
         if checksum != self.checksum(&receipt)? {
             return Err("invalid step receipt checksum".into());
         }
@@ -164,6 +184,7 @@ impl Job<'_> {
         let receipt = Receipt {
             plan_sha256: self.run.digest.to_owned(),
             version: env!("CARGO_PKG_VERSION").to_owned(),
+            action_revision: self.action_revision(),
             inputs,
             sha256,
             complete: result.complete,
