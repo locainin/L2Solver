@@ -198,41 +198,6 @@ pub fn valid_source_label(label: &str) -> bool {
     l2_audit::valid_source_label(label)
 }
 
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub enum DevDecodeCommand {
-    Ethernet { hex: String },
-    Radiotap { capture: PathBuf },
-}
-
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub enum DevCommand {
-    Catalog,
-    Planner {
-        report: PathBuf,
-    },
-    Decode(DevDecodeCommand),
-    PcapNgBlocks {
-        capture: PathBuf,
-    },
-    PolicyDump {
-        policy: PathBuf,
-    },
-    CanaryInspect {
-        capture: PathBuf,
-    },
-    HelperDecode {
-        capture: PathBuf,
-    },
-    ReportRender {
-        report: PathBuf,
-    },
-    #[cfg(feature = "dev-fixtures")]
-    FixtureInspect {
-        name: String,
-    },
-    Limits,
-}
-
 #[cfg(feature = "workbench")]
 /// Recover files and other complete byte objects from one capture
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -506,7 +471,8 @@ pub enum Command {
     PolicyValidate {
         policy: PathBuf,
     },
-    Dev(DevCommand),
+    #[cfg(feature = "dev-tools")]
+    Dev(super::dev::DevCommand),
 }
 
 /// Local maintenance and saved evidence operations

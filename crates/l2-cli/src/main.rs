@@ -26,6 +26,7 @@ mod completion;
 mod controls;
 #[cfg(all(target_os = "linux", feature = "daemon"))]
 mod daemon;
+#[cfg(feature = "dev-tools")]
 mod dev;
 mod evidence;
 #[cfg(feature = "workbench")]
@@ -210,6 +211,7 @@ fn execute(command: &Command, output: &mut impl Write) -> Result<RunOutcome, Box
             sources,
         } => compare_baseline(path, capture, sources, *fail_on_change, output),
         Command::PolicyValidate { policy } => validate_policy(policy, output),
+        #[cfg(feature = "dev-tools")]
         Command::Dev(command) => dev::run(command, output).map(|()| RunOutcome::Completed),
     }
 }
