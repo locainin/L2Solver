@@ -27,7 +27,7 @@ mod decode;
 mod expand;
 #[cfg(feature = "workbench")]
 mod framing_materialize;
-#[cfg(feature = "workbench")]
+#[cfg(feature = "image-analysis")]
 mod image_reachability;
 #[cfg(feature = "workbench")]
 mod indexed;
@@ -51,6 +51,8 @@ mod tshark;
 mod workbench;
 
 pub use completions::generate_completions;
+#[cfg(feature = "image-analysis")]
+pub use image_reachability::{ImageConnectivity, ImageReachabilityArgs, ImageReachabilityModel};
 #[cfg(all(target_os = "linux", feature = "daemon"))]
 pub use model::DaemonOptions;
 pub use model::{
@@ -70,7 +72,6 @@ pub use self::{
     decode::DecodeArgs,
     expand::ExpandArgs,
     framing_materialize::MaterializeFramesArgs,
-    image_reachability::{ImageConnectivity, ImageReachabilityArgs, ImageReachabilityModel},
     indexed::{IndexedCommand, IndexedFlowArgs},
     journal::{JournalArgs, JournalCommand},
     messages::MessagesArgs,

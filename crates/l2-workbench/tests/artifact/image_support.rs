@@ -1,3 +1,4 @@
+#[cfg(feature = "image-analysis")]
 use png::{BitDepth, ColorType, Encoder};
 use std::error::Error;
 
@@ -30,6 +31,7 @@ fn append_chunk(
     Ok(())
 }
 
+#[cfg(feature = "image-analysis")]
 pub(super) fn encode_png(
     width: u32,
     height: u32,
