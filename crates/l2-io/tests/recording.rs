@@ -1,8 +1,6 @@
 use l2_capture::{CaptureMetadata, CapturedFrame, InterfaceId};
-use l2_io::{
-    CaptureGap, FakeLink, FrameRecorder, LinkEvent, LinkIo, QueueError, RecordingError,
-    RecordingLink,
-};
+use l2_io::test_support::{FakeLink, QueueError};
+use l2_io::{CaptureGap, FrameRecorder, LinkEvent, LinkIo, RecordingError, RecordingLink};
 use std::{error::Error, fmt};
 
 fn frame(bytes: &[u8]) -> Result<CapturedFrame, Box<dyn Error>> {

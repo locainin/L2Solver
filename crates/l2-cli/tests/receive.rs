@@ -10,7 +10,8 @@ mod report;
 #[path = "../src/source_collection.rs"]
 pub mod source_collection;
 
-use l2_io::{FakeLink, Packet};
+use l2_io::Packet;
+use l2_io::test_support::FakeLink;
 
 #[test]
 fn counts_loss_continues_malformed() -> Result<(), Box<dyn std::error::Error>> {

@@ -1,5 +1,6 @@
 use l2_capture::{CapturedFrame, InterfaceId};
-use l2_io::{CaptureGap, FakeLink, LinkEvent, LinkIo, QueueError};
+use l2_io::test_support::{FakeLink, MAX_QUEUE_EVENTS, QueueError};
+use l2_io::{CaptureGap, LinkEvent, LinkIo};
 use std::error::Error;
 
 fn frame(bytes: &[u8], original_len: usize) -> Result<CapturedFrame, Box<dyn Error>> {
@@ -159,10 +160,10 @@ fn invalid_capacity_shutdown_overflow_atomic() -> Result<(), Box<dyn Error>> {
         Err(QueueError::InvalidCapacity)
     ));
     assert!(matches!(
-        FakeLink::with_capacity(l2_io::MAX_QUEUE_EVENTS + 1),
+        FakeLink::with_capacity(MAX_QUEUE_EVENTS + 1),
         Err(QueueError::InvalidCapacity)
     ));
-    assert!(FakeLink::with_capacity(l2_io::MAX_QUEUE_EVENTS).is_ok());
+    assert!(FakeLink::with_capacity(MAX_QUEUE_EVENTS).is_ok());
 
     let mut link = FakeLink::with_capacity(1)?;
     link.push_rx(frame(&[0xaa], 1)?)?;
