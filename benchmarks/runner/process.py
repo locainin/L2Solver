@@ -2,6 +2,7 @@
 
 import math
 import os
+import selectors
 import signal
 import stat
 import subprocess
@@ -18,6 +19,8 @@ except ImportError:
     resource = None
 
 DEFAULT_MAX_LOG_BYTES = 1024 * 1024
+_SAMPLE_INTERVAL = 0.05
+_EXIT_POLL_INTERVAL = 0.002
 _LOG_READ_CHUNK_BYTES = 64 * 1024
 _PROCESS_IO_FIELDS = ("rchar", "wchar", "read_bytes", "write_bytes")
 _HAS_WAITID_WNOWAIT = os.name == "posix" and all(
@@ -135,7 +138,7 @@ class _ProcessIoSampler:
         try:
             # Keep procfs access when older kernels change a zombie's file owner
             self.stream = self.handles.enter_context(
-                Path(f"/proc/{self.child.pid}/io").open("r", encoding="ascii")
+                Path(f"/proc/{self.child.pid}/io").open("r", encoding="ascii")  # noqa: SIM115 - owned by the monitor ExitStack
             )
         except OSError:
             pass
@@ -230,12 +233,10 @@ def _capture_available(stream, maximum_logs, deadline=None):
 
 
 def _drain_available(stream, maximum_logs, deadline=None):
-    data_read = False
     while True:
         read_data, issue = _capture_available(stream, maximum_logs, deadline)
-        data_read |= read_data
         if issue is not None or not read_data:
-            return data_read, issue
+            return issue
 
 
 def _stop_result(child, streams, status, message, metrics, process_io):
@@ -265,22 +266,49 @@ def _timeout_result(child, streams, metrics, process_io):
     )
 
 
+def _monitor_events(child, streams, handles):
+    # Windows selectors only accept sockets, so poll nonblocking pipes there
+    if os.name != "posix":
+        return None, False
+    try:
+        selector = handles.enter_context(selectors.DefaultSelector())
+        for stream in streams:
+            selector.register(stream.pipe, selectors.EVENT_READ)
+    except OSError:
+        # Some hosts cannot monitor anonymous pipes with the default selector
+        return None, False
+
+    # A pidfd reports exit even if descendants hold pipes or the leader closes them early
+    if hasattr(os, "pidfd_open"):
+        try:
+            pidfd = os.pidfd_open(child.pid)
+            handles.callback(os.close, pidfd)
+            selector.register(pidfd, selectors.EVENT_READ)
+        except OSError:
+            # Older kernels and restricted environments can reject pidfds
+            pass
+        else:
+            return selector, True
+    return selector, False
+
+
 def monitor(child, streams, deadline, maximum_logs, interrupt_when=None, sample=None):
     with ExitStack() as handles:
-        process_io = _ProcessIoSampler(child, handles)
         return _monitor(
-            child, streams, deadline, maximum_logs, interrupt_when, sample, process_io
+            child, streams, deadline, maximum_logs, interrupt_when, sample, handles
         )
 
 
 def _monitor(
-    child, streams, deadline, maximum_logs, interrupt_when, sample, process_io
+    child, streams, deadline, maximum_logs, interrupt_when, sample, handles
 ):
+    process_io = _ProcessIoSampler(child, handles)
+    selector, exit_notification = _monitor_events(child, streams, handles)
     metrics = {
         "peak_sampled_rss_bytes": None,
         "rss_samples": 0,
         "memory_scope": "analyzer_process_only",
-        "sampling_interval_seconds": 0.05,
+        "sampling_interval_seconds": _SAMPLE_INTERVAL,
         "process_cleanup_scope": _PROCESS_CLEANUP_SCOPE,
         "log_capture_complete": False,
         "user_cpu_seconds": None,
@@ -291,22 +319,26 @@ def _monitor(
         "io_samples": 0,
         "interrupt_sent": False,
     }
+    next_sample = time.monotonic()
     interrupt_condition_seen = False
     while True:
         # A process observed after its deadline cannot be accepted as a successful run
-        if time.monotonic() >= deadline:
+        now = time.monotonic()
+        if now >= deadline:
             return _timeout_result(child, streams, metrics, process_io)
-        if sample is not None:
-            # A failed observer stops the owned child instead of reporting missing data as zero
-            sample()
-        rss = sampled_rss(child.pid)
-        if rss is not None:
-            metrics["rss_samples"] += 1
-            metrics["peak_sampled_rss_bytes"] = max(
-                rss, metrics["peak_sampled_rss_bytes"] or 0
-            )
-        process_io.sample(metrics)
-        data_read = False
+        # Frequent log events should not change the resource sampling cadence
+        if now >= next_sample:
+            next_sample = now + _SAMPLE_INTERVAL
+            if sample is not None:
+                # A failed observer stops the owned child instead of reporting missing data as zero
+                sample()
+            rss = sampled_rss(child.pid)
+            if rss is not None:
+                metrics["rss_samples"] += 1
+                metrics["peak_sampled_rss_bytes"] = max(
+                    rss, metrics["peak_sampled_rss_bytes"] or 0
+                )
+            process_io.sample(metrics)
         for stream in streams:
             if not _log_path_matches(stream):
                 return _stop_result(
@@ -317,8 +349,12 @@ def _monitor(
                     metrics,
                     process_io,
                 )
-            read_data, issue = _drain_available(stream, maximum_logs, deadline)
-            data_read |= read_data
+            if stream.eof:
+                continue
+            issue = _drain_available(stream, maximum_logs, deadline)
+            # EOF remains readable even when the child keeps running
+            if stream.eof and selector is not None:
+                selector.unregister(stream.pipe)
             if issue == "deadline":
                 return _timeout_result(child, streams, metrics, process_io)
             if issue is not None:
@@ -340,7 +376,7 @@ def _monitor(
         if exited:
             # Drain the bounded configured tail, then require pipe EOF before accepting the logs
             for stream in streams:
-                _, issue = _drain_available(stream, maximum_logs, deadline)
+                issue = _drain_available(stream, maximum_logs, deadline)
                 if issue == "deadline":
                     return _timeout_result(child, streams, metrics, process_io)
                 if issue is not None:
@@ -371,8 +407,13 @@ def _monitor(
             process_io.sample(metrics)
             stop_owned_processes(child)
             return child.returncode, None, None, metrics
-        if not data_read:
-            time.sleep(min(0.05, max(0, deadline - time.monotonic())))
+        timeout = max(0, min(next_sample, deadline) - time.monotonic())
+        if not exit_notification:
+            timeout = min(timeout, _EXIT_POLL_INTERVAL)
+        if selector is None:
+            time.sleep(timeout)
+        else:
+            selector.select(timeout)
 
 
 def run_child(

@@ -82,9 +82,8 @@ def write_recovery_analyzer(root):
             },
             'cancel_requested': False,
         }
-        print(json.dumps(event), file=sys.stderr, flush=True)
-
-        if interrupted_output and not checkpoint.exists():
+        await_interrupt = interrupted_output and not checkpoint.exists()
+        if await_interrupt:
             # The index finishes before the search phase and remains usable on resume
             stage.write_text(profile, encoding='utf-8')
 
@@ -93,6 +92,10 @@ def write_recovery_analyzer(root):
                 checkpoint.write_text('saved work', encoding='utf-8')
                 raise SystemExit(130)
             signal.signal(signal.SIGINT, stop)
+
+        # Publishing a complete progress line can trigger SIGINT immediately
+        print(json.dumps(event), file=sys.stderr, flush=True)
+        if await_interrupt:
             for _ in range(50):
                 time.sleep(0.01)
 
@@ -327,7 +330,10 @@ def test_progress_watcher_triggers_only_for_active_search_work(tmp_path):
         }
     ]
     with log.open("a") as stream:
-        stream.write(json.dumps(event) + "\n")
+        stream.write(json.dumps(event))
+        stream.flush()
+        assert not watcher.should_interrupt({"stderr": log})
+        stream.write("\n")
 
     assert watcher.should_interrupt({"stderr": log})
     assert watcher.trigger_event["current_phase"] == "transform_discovery"
