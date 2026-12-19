@@ -98,6 +98,7 @@ struct Report {
 
 #[derive(Deserialize)]
 struct Interface {
+    frames: u64,
     protocols: Vec<Observation>,
     stp_frames: u64,
 }
@@ -108,23 +109,39 @@ struct Observation {
     frames: u64,
 }
 
-fn distributions(interfaces: Vec<Interface>) -> Result<BTreeMap<Protocol, u64>, &'static str> {
+fn distributions(
+    interfaces: Vec<Interface>,
+    frames: u64,
+) -> Result<BTreeMap<Protocol, u64>, &'static str> {
     let mut result = BTreeMap::new();
+    let mut total = 0_u64;
     for interface in interfaces {
-        let mut observations = interface.protocols;
-        // STP has a separate inventory counter in schema 8. Avoid double counting
-        if interface.stp_frames > 0 && !observations.iter().any(|o| o.protocol == Protocol::Stp) {
-            observations.push(Observation {
-                protocol: Protocol::Stp,
-                frames: interface.stp_frames,
-            });
+        total = total
+            .checked_add(interface.frames)
+            .ok_or("interface frame count overflow")?;
+        if interface.stp_frames > interface.frames {
+            return Err("STP count exceeds interface frames");
         }
-        for observation in observations {
-            let count = result.entry(observation.protocol).or_insert(0_u64);
+        // Status rows split one protocol's observations, but different protocols may overlap
+        let mut counts = BTreeMap::new();
+        for observation in interface.protocols {
+            let count = counts.entry(observation.protocol).or_insert(0_u64);
             *count = count
                 .checked_add(observation.frames)
-                .ok_or("protocol count overflow")?;
+                .filter(|&n| n <= interface.frames)
+                .ok_or("protocol count exceeds interface frames")?;
         }
+        // Schema 8 also records decoded STP frames separately
+        if interface.stp_frames > 0 {
+            counts.entry(Protocol::Stp).or_insert(interface.stp_frames);
+        }
+        for (protocol, count) in counts {
+            // Each contribution is bounded by its share of the checked total
+            *result.entry(protocol).or_insert(0_u64) += count;
+        }
+    }
+    if total != frames {
+        return Err("interface and report frame counts disagree");
     }
     Ok(result)
 }
@@ -314,7 +331,10 @@ impl Report {
             sha256,
             declared_window: None,
             digest_verified: None,
-            protocol_frames: self.interfaces.map(distributions).transpose()?,
+            protocol_frames: self
+                .interfaces
+                .map(|interfaces| distributions(interfaces, frames))
+                .transpose()?,
             kind,
             analysis_complete: self.analysis_complete,
             acquisition_quality: self.acquisition_quality,
