@@ -138,7 +138,7 @@ impl Write for FailAfter {
 fn rejects_bytes_after_output_limit() -> Result<(), Box<dyn Error>> {
     const { assert!(output::MAX_SURVEY_JSON_BYTES == 33_554_432) };
     let mut destination = Vec::new();
-    let mut writer = output::BoundedWriter::new(&mut destination, 256);
+    let mut writer = output::BoundedWriter::named(&mut destination, 256, "survey JSON");
     writer.write_all(&[0; 256])?;
     let error = match writer.write_all(&[1]) {
         Ok(()) => return Err("bytes over the limit were accepted".into()),
@@ -163,10 +163,10 @@ fn rejects_bytes_after_output_limit() -> Result<(), Box<dyn Error>> {
 
 #[test]
 fn bounded_writer_validates_counts_flushes() -> Result<(), Box<dyn Error>> {
-    let mut invalid = output::BoundedWriter::new(OverReportingWriter, 8);
+    let mut invalid = output::BoundedWriter::named(OverReportingWriter, 8, "test");
     assert!(invalid.write(&[1]).is_err());
 
-    let mut failed = output::BoundedWriter::new(FailedFlush, 8);
+    let mut failed = output::BoundedWriter::named(FailedFlush, 8, "test");
     let Err(error) = failed.flush() else {
         return Err("flush failure was discarded".into());
     };
@@ -249,5 +249,24 @@ fn json_publisher_each_short() -> Result<(), Box<dyn Error>> {
         );
         assert!(sink.accepted <= boundary);
     }
+    Ok(())
+}
+
+#[test]
+fn json_lines_count_the_final_newline() -> Result<(), Box<dyn Error>> {
+    let value = serde_json::json!({"a": 1});
+    let mut output = Vec::new();
+    output::write_json_pretty(&value, &mut output)?;
+    assert_eq!(output, b"{\n  \"a\": 1\n}\n");
+
+    output.clear();
+    let expected = b"{\"a\":1}\n";
+    let error = output::write_json(&value, &mut output, expected.len() - 1)
+        .err()
+        .ok_or("accepted a document without room for its newline")?;
+    assert!(error.to_string().contains("survey JSON"));
+    assert_eq!(output, b"");
+    output::write_json(&value, &mut output, expected.len())?;
+    assert_eq!(output, expected);
     Ok(())
 }

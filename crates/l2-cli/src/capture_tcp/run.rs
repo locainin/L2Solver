@@ -16,21 +16,14 @@ const MAX_REPORT_BYTES: usize = 32 * 1024 * 1024;
 /// Returns capture, selection, source-range, or output errors
 pub fn run(options: &CaptureTcpOptions, output: &mut impl Write) -> Result<bool, Box<dyn Error>> {
     let report = collect(options)?;
-    let mut document = Vec::new();
-    {
-        let mut bounded =
-            output::BoundedWriter::named(&mut document, MAX_REPORT_BYTES, "TCP range report");
+    output::write_bounded(output, MAX_REPORT_BYTES, "TCP range report", |bounded| {
         match options.format {
-            OutputFormat::Json => {
-                serde_json::to_writer(&mut bounded, &report)?;
-                bounded.write_all(b"\n")?;
-            }
-            OutputFormat::Text => render::text(&report, &mut bounded)?,
+            OutputFormat::Json => output::write_json_line(&report, bounded)?,
+            OutputFormat::Text => render::text(&report, bounded)?,
             OutputFormat::Html => return Err("TCP range format must be text or json".into()),
         }
-        bounded.flush()?;
-    }
-    output.write_all(&document)?;
+        Ok(())
+    })?;
     Ok(report.complete)
 }
 

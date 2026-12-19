@@ -164,15 +164,9 @@ pub fn create(
     let baseline = snapshot(&report, sources)?;
     // Serialize before creating the file so model failures cannot leave a baseline behind
     let mut bytes = Vec::new();
-    {
-        let mut bounded = output_limits::BoundedWriter::named(
-            &mut bytes,
-            MAX_BASELINE_JSON_BYTES,
-            "baseline JSON",
-        );
-        serde_json::to_writer(&mut bounded, &baseline)?;
-        bounded.write_all(b"\n")?;
-    }
+    let mut bounded =
+        output_limits::BoundedWriter::named(&mut bytes, MAX_BASELINE_JSON_BYTES, "baseline JSON");
+    output_limits::write_json_line(&baseline, &mut bounded)?;
     publish::create(path, |file| file.write_all(&bytes))?;
     writeln!(
         output,
