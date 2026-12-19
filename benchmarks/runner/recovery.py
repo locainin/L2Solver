@@ -116,16 +116,14 @@ def _decode_progress_event(line):
     return event
 
 
-def _idle_placeholder(event, identity):
-    return (
+def _pre_restore_placeholder(event, identity):
+    if not (
         event.get("created_at_unix_ms") == identity
         and type(event.get("elapsed_ms")) is int
         and event["elapsed_ms"] >= 0
-        and event.get("current_phase") is None
         and bool(event["phases"])
         and all(
             isinstance(phase, dict)
-            and phase.get("state") == "pending"
             and type(phase.get("completed")) is int
             and phase["completed"] == 0
             for phase in event["phases"]
@@ -134,7 +132,21 @@ def _idle_placeholder(event, identity):
         and all(
             type(value) is int and value == 0 for value in event["counters"].values()
         )
-    )
+    ):
+        return False
+
+    # The first progress sample can land while the cache is opening, before
+    # the checkpoint supplies its original job identity and counters
+    started = [phase for phase in event["phases"] if phase.get("state") != "pending"]
+    match event.get("current_phase"), started:
+        case None, []:
+            return True
+        case "preparation", [
+            {"phase": "preparation", "state": "in_progress", "message": "opening recovery cache"}
+        ]:
+            return True
+        case _:
+            return False
 
 
 def _memory_admission_summary(events):
@@ -244,7 +256,7 @@ def read_progress_log(path, maximum_bytes=DEFAULT_MAX_LOG_BYTES):
 
     pending_initial_job = None
     if len(job_identity_transitions) > 1:
-        # Elapsed wall time can grow while the placeholder remains entirely idle
+        # Only the initial placeholder may give way to a restored job
         if len(job_identity_transitions) != 2:
             raise ValueError("progress log contains multiple job identities")
         initial_identity, restored_identity = job_identity_transitions
@@ -255,7 +267,7 @@ def read_progress_log(path, maximum_bytes=DEFAULT_MAX_LOG_BYTES):
         )
         placeholders = events[:first_restored]
         if not placeholders or not all(
-            _idle_placeholder(event, initial_identity) for event in placeholders
+            _pre_restore_placeholder(event, initial_identity) for event in placeholders
         ):
             raise ValueError("progress log contains multiple job identities")
         pending_initial_job = job_identity_transitions[0]
