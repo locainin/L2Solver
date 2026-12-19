@@ -289,7 +289,7 @@ pub struct RecoveryOptions {
     /// Choose progress output: auto, always, never, or json
     #[arg(long, value_enum, default_value = "auto")]
     pub progress: ProgressMode,
-    /// Limit the number of parallel workers; default chooses automatically
+    /// Limit extraction workers (default: automatic). Serial refinement accepts only 1
     #[arg(long, value_name = "COUNT", value_parser = super::value::nonzero_jobs)]
     pub jobs: Option<usize>,
     /// Hide routine recovery progress and status messages
