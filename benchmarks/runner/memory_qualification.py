@@ -160,15 +160,14 @@ def assess_challenge_trial(trial, expected_artifacts, *, jobs, expected_cases):
         failures.append("memory_admission")
     # An absent progress message leaves the pool size unknown
     pool_size = progress.get("recovery_worker_pool_size")
-    if pool_size is not None and not (
+    if pool_size is not None and "memory_admission" not in failures and not (
         _count(pool_size, positive=True)
         and type(jobs) is int
         and pool_size <= jobs
         and _count(memory.get("peak_active_cases"), positive=True)
         and memory["peak_active_cases"] <= pool_size
     ):
-        if "memory_admission" not in failures:
-            failures.append("memory_admission")
+        failures.append("memory_admission")
     if not (
         _count(expected_cases, positive=True)
         and type(evidence.get("selected_cases")) is int and evidence["selected_cases"] == expected_cases
