@@ -255,6 +255,7 @@ mod hierarchy {
         Ok(())
     }
 
+    #[cfg(feature = "dev-tools")]
     #[test]
     fn dev_namespace_is_parseable() -> Result<(), Box<dyn std::error::Error>> {
         assert!(matches!(parse(&args(&["dev", "limits"]))?, Command::Dev(_)));
