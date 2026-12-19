@@ -24,7 +24,10 @@ mod zip_detector_memory;
 )]
 #[path = "zip_support.rs"]
 mod zip_support;
-#[expect(dead_code, reason = "the shared image fixtures cover additional cases")]
+#[cfg_attr(
+    feature = "image-analysis",
+    expect(dead_code, reason = "structural PNG tests do not use encode_png")
+)]
 mod image_support {
     use crate as l2_workbench;
 
