@@ -257,11 +257,10 @@ fn continues_only_independent_work() -> Result<(), Box<dyn Error>> {
     Ok(())
 }
 
-#[test]
-fn checks_generated_reports() -> Result<(), Box<dyn Error>> {
-    let files = CapturePaths::new()?;
-    let plan = format!(
+fn generated_reports_plan(resume: bool) -> String {
+    format!(
         r#"version = 1
+resume = {resume}
 {WIRED}id = "a"
 profile = "standard"
 {}id = "b"
@@ -281,7 +280,13 @@ depends_on = ["a","b"]
 output = "total.json"
 "#,
         WIRED.replace("wired.json", "second.json")
-    );
+    )
+}
+
+#[test]
+fn checks_generated_reports() -> Result<(), Box<dyn Error>> {
+    let files = CapturePaths::new()?;
+    let plan = generated_reports_plan(false);
     run(&files, &plan, true, 0)?;
     assert!(!files.path("total.json").exists());
     run(&files, &plan, false, 0)?;
@@ -435,6 +440,72 @@ fn history_windows_and_formats() -> Result<(), Box<dyn Error>> {
         serde_json::from_slice(&fs::read(files.path("history.json"))?)?;
     assert_eq!(history.get("window_ms"), Some(&250.into()));
     assert!(fs::read_to_string(files.path("air.txt"))?.starts_with("air-history window_ms=1000 "));
+    Ok(())
+}
+
+#[test]
+fn resume_rejects_history_before_loss_tracking() -> Result<(), Box<dyn Error>> {
+    let files = CapturePaths::new()?;
+    let plan = format!("version = 1\nresume = true\n{HISTORY}");
+    run(&files, &plan, false, 0)?;
+    run(&files, &plan, false, 0)?;
+
+    // Earlier builds of the same package version recorded success even with declared loss
+    for name in ["history.json", "air.txt"] {
+        rejects_legacy_receipt(&files, name, 2, None)?;
+    }
+    Ok(())
+}
+
+#[test]
+fn resume_rejects_reports_before_forensic_count_checks() -> Result<(), Box<dyn Error>> {
+    let files = CapturePaths::new()?;
+    let plan = generated_reports_plan(true);
+    run(&files, &plan, false, 0)?;
+    run(&files, &plan, false, 0)?;
+    run(&files, &plan, true, 0)?;
+
+    for name in ["valid.json", "total.json"] {
+        rejects_legacy_receipt(&files, name, 3, Some(2))?;
+    }
+    Ok(())
+}
+
+fn rejects_legacy_receipt(
+    files: &CapturePaths,
+    name: &str,
+    current: u8,
+    previous: Option<u8>,
+) -> Result<(), Box<dyn Error>> {
+    let path = files.path(&format!("{name}.receipt.json"));
+    let original = fs::read(&path)?;
+    let output = fs::read(files.path(name))?;
+    let mut checkpoint: serde_json::Value = serde_json::from_slice(&original)?;
+    let receipt = checkpoint
+        .get_mut("receipt")
+        .and_then(serde_json::Value::as_object_mut)
+        .ok_or("missing receipt")?;
+    let revision = receipt.remove("action_revision");
+    if let Some(previous) = previous {
+        receipt.insert("action_revision".into(), previous.into());
+    }
+    let legacy = serde_json::to_vec(&checkpoint)?;
+    fs::write(&path, &legacy)?;
+    for check in [false, true] {
+        let mut command = Command::new(env!("CARGO_BIN_EXE_l2solver"));
+        command.arg("playbook").arg(files.path("plan.toml"));
+        if check {
+            command.arg("--check");
+        }
+        let result = command.output()?;
+        assert_eq!(result.status.code(), Some(1), "{name}");
+        // Check the diagnostic so a stale checksum alone cannot satisfy the test
+        assert!(String::from_utf8(result.stderr)?.contains("action revision"));
+        assert_eq!(fs::read(&path)?, legacy);
+        assert_eq!(fs::read(files.path(name))?, output);
+    }
+    assert_eq!(revision, Some(current.into()));
+    fs::write(path, original)?;
     Ok(())
 }
 

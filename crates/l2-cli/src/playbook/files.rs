@@ -1,6 +1,6 @@
 //! Immutable evidence and bounded SHA-256 verification for restartable jobs
 
-use super::{Job, Result};
+use super::{Context, Job, Result, plan::Action};
 use crate::{bounded_json, input, publish};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
@@ -54,14 +54,17 @@ fn verify_bytes(path: &Path, bytes: &[u8]) -> Result<()> {
     Ok(())
 }
 
-pub(super) fn publish_bytes(path: &Path, bytes: &[u8], resume: bool) -> Result<()> {
-    // A completed run may already have identical summaries, never replace different bytes
-    if destination(path, resume)? {
-        verify_bytes(path, bytes)?;
-    } else {
-        publish::create(path, |file| file.write_all(bytes))?;
+impl Context<'_> {
+    pub(super) fn verify_or_publish(&self, name: &str, bytes: &[u8]) -> Result<()> {
+        let path = self.base.join(name);
+        // Check mode enforces the same immutable bytes but leaves missing files absent
+        if destination(&path, self.plan.resume)? {
+            verify_bytes(&path, bytes)?;
+        } else if !self.check {
+            publish::create(&path, |file| file.write_all(bytes))?;
+        }
+        Ok(())
     }
-    Ok(())
 }
 
 #[derive(Serialize, Deserialize)]
@@ -69,6 +72,8 @@ pub(super) fn publish_bytes(path: &Path, bytes: &[u8], resume: bool) -> Result<(
 pub(super) struct Receipt {
     plan_sha256: String,
     version: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    action_revision: Option<u8>,
     inputs: BTreeMap<String, String>,
     pub sha256: String,
     pub complete: bool,
@@ -84,6 +89,21 @@ struct Checkpoint<T> {
 }
 
 impl Job<'_> {
+    // Earlier builds of this package accepted inconsistent counts, dates or loss status
+    // Keep the original receipt encoding for actions whose results are unchanged
+    const fn action_revision(&self) -> Option<u8> {
+        match self.step.action {
+            Action::History { .. }
+            | Action::AirHistory { .. }
+            | Action::Controls {
+                previous: Some(_), ..
+            } => Some(2),
+            // Revision 2 could reuse assessments with inconsistent forensic counts
+            Action::ReportValidate { .. } | Action::Aggregate { .. } => Some(3),
+            _ => None,
+        }
+    }
+
     fn checksum(&self, receipt: &Receipt) -> Result<String> {
         Ok(digest(&serde_json::to_vec(&(&self.step.id, receipt))?))
     }
@@ -119,6 +139,9 @@ impl Job<'_> {
         let file = input::regular_no_follow(&self.run.base.join(self.step.receipt()))?;
         let Checkpoint { checksum, receipt }: Checkpoint<Receipt> =
             bounded_json::read(file, 65536)?;
+        if receipt.action_revision != self.action_revision() {
+            return Err("incompatible action revision in step receipt. Run the playbook in a fresh output directory".into());
+        }
         if checksum != self.checksum(&receipt)? {
             return Err("invalid step receipt checksum".into());
         }
@@ -161,6 +184,7 @@ impl Job<'_> {
         let receipt = Receipt {
             plan_sha256: self.run.digest.to_owned(),
             version: env!("CARGO_PKG_VERSION").to_owned(),
+            action_revision: self.action_revision(),
             inputs,
             sha256,
             complete: result.complete,
@@ -199,20 +223,12 @@ impl Job<'_> {
     }
 
     fn checkpoint(&self, receipt: &Receipt) -> Result<()> {
-        let path = self.run.base.join(self.step.receipt());
         let bytes = serde_json::to_vec(&Checkpoint {
             checksum: self.checksum(receipt)?,
             receipt,
         })?;
-        // A crash can leave only the receipt. Check replay against it even in dry runs
-        if self.run.check {
-            if destination(&path, true)? {
-                verify_bytes(&path, &bytes)?;
-            }
-            return Ok(());
-        }
-        // Commit the receipt first so interruption can be recovered by deterministic replay
-        publish_bytes(&path, &bytes, true)
+        // A crash can leave only the receipt, so verify replay even in check mode
+        self.run.verify_or_publish(&self.step.receipt(), &bytes)
     }
 
     fn publish(path: &Path, target: &Path) -> Result<()> {

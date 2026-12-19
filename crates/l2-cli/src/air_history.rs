@@ -139,10 +139,11 @@ impl History {
 }
 
 /// Report observations without retaining addresses, names or absolute timestamps
+/// Return false when the source reports incomplete collection
 ///
 /// # Errors
 /// Returns capture, option validation or output errors
-pub fn run(path: &Path, window_ms: u64, output: &mut impl Write) -> Result<(), Box<dyn Error>> {
+pub fn run(path: &Path, window_ms: u64, output: &mut impl Write) -> Result<bool, Box<dyn Error>> {
     if path == Path::new("-") {
         return Err("air-history requires a saved capture file".into());
     }
@@ -156,6 +157,5 @@ pub fn run(path: &Path, window_ms: u64, output: &mut impl Write) -> Result<(), B
         history.bin(time, window_ms).observe(&frame);
     }
     history.write(window_ms, output)?;
-    source_collection::text(link.collection_summary(), output)?;
-    Ok(())
+    Ok(source_collection::text(link.collection_summary(), output)?)
 }
