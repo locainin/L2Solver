@@ -1,3 +1,5 @@
+#![cfg(feature = "dev-tools")]
+
 use std::{error::Error, process::Command};
 
 #[test]

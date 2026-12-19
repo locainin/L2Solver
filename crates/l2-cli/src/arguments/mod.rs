@@ -1,6 +1,8 @@
 //! Typed command boundary for offline, live, wireless, and developer tools
 
 mod completions;
+#[cfg(feature = "dev-tools")]
+mod dev;
 pub mod evidence;
 pub use evidence::EvidenceArgs;
 #[cfg(all(target_os = "linux", feature = "daemon"))]
@@ -49,13 +51,15 @@ mod tshark;
 mod workbench;
 
 pub use completions::generate_completions;
+#[cfg(feature = "dev-tools")]
+pub use dev::{DevCommand, DevDecodeCommand};
 #[cfg(all(target_os = "linux", feature = "daemon"))]
 pub use model::DaemonOptions;
 pub use model::{
     AggregateFormat, AggregateOptions, CaptureCompareOptions, CaptureFieldsOptions, ColorChoice,
-    Command, CompletionShell, DevCommand, DevDecodeCommand, DisplaySource, FieldFormat,
-    FieldRedaction, HistoryOptions, LiveLimit, MAX_SOURCE_LABEL_BYTES, Operations, OutputFormat,
-    ReportOptions, SourceMapping, SurveyInput, SurveyOptions, WifiOptions, valid_source_label,
+    Command, CompletionShell, DisplaySource, FieldFormat, FieldRedaction, HistoryOptions,
+    LiveLimit, MAX_SOURCE_LABEL_BYTES, Operations, OutputFormat, ReportOptions, SourceMapping,
+    SurveyInput, SurveyOptions, WifiOptions, valid_source_label,
 };
 pub use parser::{command, parse, parse_from};
 

@@ -25,6 +25,7 @@ fn recovery_commands_follow_build_features() -> Result<(), Box<dyn std::error::E
 #[test]
 fn optional_commands_match_binary_features() -> Result<(), Box<dyn std::error::Error>> {
     for (command, enabled) in [
+        ("dev", cfg!(feature = "dev-tools")),
         ("playbook", cfg!(feature = "playbook")),
         (
             "report-stdio",
