@@ -4,7 +4,7 @@ mod history;
 mod policy;
 mod snapshot;
 
-use crate::{arguments::OutputFormat, html_report};
+use crate::{arguments::OutputFormat, html_report, output::write_json_pretty};
 use serde::Serialize;
 use snapshot::{Entry, Metadata, Snapshot};
 use std::{
@@ -142,10 +142,7 @@ pub fn run(
         history,
     };
     match format {
-        OutputFormat::Json => {
-            serde_json::to_writer_pretty(&mut *output, &report)?;
-            writeln!(output).map_err(Into::into)
-        }
+        OutputFormat::Json => write_json_pretty(&report, output),
         OutputFormat::Text => render(&report, output).map_err(Into::into),
         OutputFormat::Html => render_html(&report, output),
     }
