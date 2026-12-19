@@ -1,4 +1,4 @@
-"""The challenge matrix binds runs to recorded inputs and never starts work."""
+"""The memory matrix binds runs to recorded inputs and never starts work."""
 
 import hashlib
 import json
@@ -10,7 +10,7 @@ import pytest
 import benchmarks.memory_qualification as qualification
 from benchmarks.runner.catalogue import read_json_bytes
 from tests.benchmarks.recovery_support import oracle_artifact, provenance, write_export
-from tests.benchmarks.runner.test_memory_qualification import make_challenge_trial
+from tests.benchmarks.runner.test_memory_qualification import make_memory_trial
 
 
 def digest(data):
@@ -70,8 +70,8 @@ def matrix_inputs(tmp_path, monkeypatch):
     binary = tmp_path / "l2solver"
     binary.write_bytes(b"candidate executable")
     binary.chmod(0o700)
-    capture = tmp_path / "challenge.pcap"
-    capture.write_bytes(b"challenge bytes")
+    capture = tmp_path / "workload.pcap"
+    capture.write_bytes(b"workload bytes")
     monkeypatch.setattr(qualification, "_git_state", lambda _root: ("a" * 40, False))
     rows, artifact_oracle = sample_artifacts()
     artifacts = [{"sha256": digest(row["bytes"]), "byte_length": len(row["bytes"])} for row in rows]
@@ -105,7 +105,7 @@ def test_preparation_produces_six_scoped_commands_without_running_them(matrix_in
     plan = qualification.prepare_matrix(**matrix_inputs, timeout=180)
     scenarios = plan["scenarios"]
     assert set(scenarios) == {
-        f"challenge-{profile}-jobs-{jobs}" for profile in ("normal", "deep") for jobs in (1, 2, 4)
+        f"memory-{profile}-jobs-{jobs}" for profile in ("normal", "deep") for jobs in (1, 2, 4)
     }
     for name, scenario in scenarios.items():
         assert scenario["command"][0] == str(matrix_inputs["binary"].resolve())
@@ -115,6 +115,32 @@ def test_preparation_produces_six_scoped_commands_without_running_them(matrix_in
         assert scenario["scope_command"][scenario["scope_command"].index("--max-log-bytes") + 1] == str(matrix_inputs["max_log_bytes"])
         assert scenario["scope_command"][-len(scenario["command"]):] == scenario["command"]
         assert not (matrix_inputs["directory"] / name / "cgroup.json").exists()
+
+
+def test_collect_legacy_matrix_directories(matrix_inputs):
+    directory = matrix_inputs["directory"]
+    plan = qualification.prepare_matrix(**matrix_inputs, timeout=180)
+    # Earlier plans used a different prefix in both paths and saved commands
+    legacy = json.dumps(plan)
+    for name in plan["scenarios"]:
+        legacy_name = name.replace("memory-", "challenge-")
+        legacy = legacy.replace(name, legacy_name)
+        (directory / name).rename(directory / legacy_name)
+    (directory / "plan.json").write_text(legacy)
+
+    result = qualification.collect_matrix(directory)
+    assert result["scenarios"].keys() == json.loads(legacy)["scenarios"].keys()
+    assert all(row["failures"] == ["cgroup_receipt_missing"] for row in result["scenarios"].values())
+
+
+def test_collect_rejects_mixed_scenario_names(matrix_inputs):
+    directory = matrix_inputs["directory"]
+    plan = qualification.prepare_matrix(**matrix_inputs, timeout=180)
+    scenarios = plan["scenarios"]
+    scenarios["challenge-normal-jobs-1"] = scenarios.pop("memory-normal-jobs-1")
+    (directory / "plan.json").write_text(json.dumps(plan))
+    result = qualification.collect_matrix(directory)
+    assert result["failures"] == ["plan"]
 
 
 def test_unrun_matrix_is_blocked_and_never_claims_gate_completion(matrix_inputs):
@@ -144,7 +170,7 @@ def test_modified_input_after_preparation_invalidates_matrix(matrix_inputs, targ
 
 def test_recorded_command_cannot_claim_another_workload(matrix_inputs):
     qualification.prepare_matrix(**matrix_inputs, timeout=180)
-    scenario = matrix_inputs["directory"] / "challenge-normal-jobs-1"
+    scenario = matrix_inputs["directory"] / "memory-normal-jobs-1"
     (scenario / "cgroup.json").write_text(json.dumps({"command": ["different-binary"]}))
     result = qualification.collect_matrix(matrix_inputs["directory"])
     assert result["scenarios"][scenario.name]["status"] == "failed"
@@ -251,7 +277,7 @@ def test_cpu_scope_limit_observation():
 
 def test_collector_checks_real_trial_files_and_keeps_other_trials_blocked(matrix_inputs):
     plan = qualification.prepare_matrix(**matrix_inputs, timeout=180)
-    name = "challenge-normal-jobs-4"
+    name = "memory-normal-jobs-4"
     trial = matrix_inputs["directory"] / name
     rows, _ = sample_artifacts()
     write_export(trial / "output", artifact_rows=rows)
@@ -267,7 +293,7 @@ def test_collector_checks_real_trial_files_and_keeps_other_trials_blocked(matrix
     ))
     manifest = json.loads(manifest_path.read_text())
 
-    observed = make_challenge_trial()
+    observed = make_memory_trial()
     receipt = observed["cgroup_receipt"]
     receipt["command"] = plan["scenarios"][name]["command"]
     receipt["max_log_bytes"] = matrix_inputs["max_log_bytes"]

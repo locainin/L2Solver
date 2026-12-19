@@ -1,4 +1,4 @@
-"""Prepare and collect the fixed six-run challenge memory matrix without executing it."""
+"""Prepare and collect the fixed six-run memory matrix without executing it."""
 
 import argparse
 import hashlib
@@ -12,13 +12,21 @@ from pathlib import Path, PurePosixPath
 
 from .runner.catalogue import hash_file, read_json, read_json_bytes, unique_object
 from .runner.memory_qualification import (
-    CHALLENGE_MEMORY_BYTES,
+    MEMORY_LIMIT_BYTES,
     _identities,
-    assess_challenge_trial,
+    assess_memory_trial,
 )
 from .runner.process import validate_timeout
-from .runner.recovery import build_extract_command, read_progress_log, validate_export_output
-from .runner.recovery_acceptance import _read_recovery_oracle, _valid_digest, compare_recovery_artifacts
+from .runner.recovery import (
+    build_extract_command,
+    read_progress_log,
+    validate_export_output,
+)
+from .runner.recovery_acceptance import (
+    _read_recovery_oracle,
+    _valid_digest,
+    compare_recovery_artifacts,
+)
 
 MAX_RECEIPT_BYTES = 1024 * 1024
 _SCENARIOS = tuple((profile, jobs) for profile in ("normal", "deep") for jobs in (1, 2, 4))
@@ -139,8 +147,8 @@ def _inputs(paths):
     return identity, expected, oracle_document
 
 
-def _scenario_name(profile, jobs):
-    return f"challenge-{profile}-jobs-{jobs}"
+def _scenario_names(prefix):
+    return {(profile, jobs): f"{prefix}-{profile}-jobs-{jobs}" for profile, jobs in _SCENARIOS}
 
 
 def _command(paths, directory, profile, jobs):
@@ -178,15 +186,14 @@ def prepare_matrix(
     directory.mkdir(mode=0o700)
     scenarios = {}
     harness = Path(__file__).resolve().parent / "cgroup_enforcement.py"
-    for profile, jobs in _SCENARIOS:
-        name = _scenario_name(profile, jobs)
+    for (profile, jobs), name in _scenario_names("memory").items():
         trial = directory / name
         trial.mkdir(mode=0o700)
         command = _command(paths, trial, profile, jobs)
         scope_command = [
             "systemd-run", "--user", "--scope", "--quiet", "-p", "Delegate=yes",
             "-p", f"CPUQuota={cpu_quota_percent}%", sys.executable, str(harness),
-            "--directory", str(trial), "--memory-max", str(CHALLENGE_MEMORY_BYTES),
+            "--directory", str(trial), "--memory-max", str(MEMORY_LIMIT_BYTES),
             "--timeout", str(timeout), "--max-log-bytes", str(max_log_bytes), "--", *command,
         ]
         scenarios[name] = {
@@ -303,7 +310,7 @@ def _trial(directory, command, jobs, expected, oracle, cpu_quota_percent, max_lo
         output = validate_export_output(output_dir, exit_code=receipt["exit_code"])
         acceptance = compare_recovery_artifacts({"output": output}, oracle)
         observed = {"cgroup_receipt": receipt, "progress": progress, "output": output, "oracle": acceptance}
-        assessment = assess_challenge_trial(
+        assessment = assess_memory_trial(
             observed, expected["artifacts"], jobs=jobs, expected_cases=expected["expected_cases"]
         )
         return {
@@ -343,11 +350,21 @@ def collect_matrix(directory):
         or type(plan.get("schema_version")) is not int
         or plan["schema_version"] != 1
         or plan.get("directory") != str(directory)
+        or not isinstance(plan.get("scenarios"), dict)
         or type(plan.get("cpu_quota_percent")) is not int
         or not 1 <= plan["cpu_quota_percent"] <= 800
         or type(plan.get("max_log_bytes")) is not int
         or plan["max_log_bytes"] <= 0
     ):
+        result["status"] = "failed"
+        failures.append("plan")
+        return result
+    # Saved commands include trial paths, so keep each matrix in its original layout
+    for prefix in ("memory", "challenge"):
+        names = _scenario_names(prefix)
+        if plan["scenarios"].keys() == set(names.values()):
+            break
+    else:
         result["status"] = "failed"
         failures.append("plan")
         return result
@@ -363,8 +380,7 @@ def collect_matrix(directory):
         return result
     result["identity"] = before
     result["cpu_quota_percent_requested"] = plan.get("cpu_quota_percent")
-    for profile, jobs in _SCENARIOS:
-        name = _scenario_name(profile, jobs)
+    for (profile, jobs), name in names.items():
         trial = directory / name
         if not trial.is_dir() or trial.is_symlink():
             result["scenarios"][name] = {"status": "blocked", "failures": ["trial_missing"]}
@@ -384,8 +400,8 @@ def collect_matrix(directory):
     scenarios = result["scenarios"]
     # Compare origins only after every scenario has independently validated its output
     if all(scenario["status"] == "passed" for scenario in scenarios.values()):
-        normal = [_origins(scenarios[_scenario_name("normal", jobs)]["output"]) for jobs in (1, 2, 4)]
-        deep = [_origins(scenarios[_scenario_name("deep", jobs)]["output"]) for jobs in (1, 2, 4)]
+        normal = [_origins(scenarios[names["normal", jobs]]["output"]) for jobs in (1, 2, 4)]
+        deep = [_origins(scenarios[names["deep", jobs]]["output"]) for jobs in (1, 2, 4)]
         if any(origins != normal[0] for origins in normal[1:]) or any(origins != deep[0] for origins in deep[1:]):
             failures.append("worker_origins")
         if any(not origins.issubset(deep[0].get(identity, set())) for identity, origins in normal[0].items()):
