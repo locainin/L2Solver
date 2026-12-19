@@ -545,22 +545,88 @@ fn trends_follow_declared_time_and_clock() -> Result<()> {
     Ok(())
 }
 
+fn check_report(paths: &CapturePaths, report: &Value, valid: bool) -> Result<()> {
+    fs::write(paths.path("b"), serde_json::to_vec(report)?)?;
+    let validate = Command::new(env!("CARGO_BIN_EXE_l2solver"))
+        .arg("report-validate")
+        .arg(paths.path("b"))
+        .output()?;
+    let combined = aggregate(paths, &["one=a", "two=b"])?;
+    let partial = report.get("analysis_complete") == Some(&json!(false));
+    for (output, success) in [(validate, 0), (combined, if partial { 3 } else { 0 })] {
+        assert_eq!(
+            output.status.code(),
+            Some(if valid { success } else { 1 }),
+            "{output:?}"
+        );
+        assert_eq!(output.stdout.is_empty(), !valid);
+    }
+    Ok(())
+}
+
+#[test]
+fn forensic_counts() -> Result<()> {
+    let paths = CapturePaths::new()?;
+    let mut input = save(&paths, "a", "lldp.pcap", false)?;
+    assert_eq!(input.pointer("/quality/frames"), Some(&json!(1)));
+    for (complete, seen, parsed, candidates, messages, valid) in [
+        (true, 1, 1, 1, 1, true),
+        (true, 2, 2, 0, 0, false),
+        (false, 2, 2, 0, 0, false),
+        (false, 0, 1, 0, 0, false),
+        (false, 1, 0, 1, 0, false),
+        (false, 1, 1, 0, 1, false),
+        (false, 1, 0, 0, 0, true),
+        (false, 1, 1, 1, 0, true),
+    ] {
+        *input.get_mut("analysis_complete").ok_or("completion")? = json!(complete);
+        *input.get_mut("forensics").ok_or("forensics")? = json!({
+            "ip_frames_seen": seen, "ip_frames_parsed": parsed,
+            "dns_candidates_seen": candidates, "dns_messages_parsed": messages
+        });
+        check_report(&paths, &input, valid)?;
+    }
+    Ok(())
+}
+
+#[test]
+fn partial_wired_counts() -> Result<()> {
+    let paths = CapturePaths::new()?;
+    let mut input = save(&paths, "a", "lldp.pcap", false)?;
+    *input.get_mut("analysis_complete").ok_or("completion")? = json!(false);
+    *input.pointer_mut("/quality/dropped").ok_or("drops")? = json!(u64::MAX);
+    *input
+        .pointer_mut("/quality/unsupported_link_types")
+        .ok_or("link")? = json!(1);
+    *input.pointer_mut("/quality/truncated").ok_or("truncated")? = json!(1);
+    // A single frame can be both truncated and on an unsupported link
+    check_report(&paths, &input, true)?;
+    *input.pointer_mut("/quality/truncated").ok_or("truncated")? = json!(2);
+    check_report(&paths, &input, false)?;
+    *input.pointer_mut("/quality/truncated").ok_or("truncated")? = json!(0);
+    let mut invalid = input.clone();
+    *invalid.pointer_mut("/quality/invalid").ok_or("invalid")? = json!(1);
+    check_report(&paths, &invalid, false)?;
+    *input
+        .pointer_mut("/forensics/ip_frames_seen")
+        .ok_or("seen")? = json!(1);
+    check_report(&paths, &input, false)?;
+
+    // Decode errors can overlap IP observations but not other decode outcomes
+    *input
+        .pointer_mut("/quality/unsupported_link_types")
+        .ok_or("link")? = json!(0);
+    *input.pointer_mut("/quality/malformed").ok_or("malformed")? = json!(1);
+    check_report(&paths, &input, true)?;
+    *input.pointer_mut("/quality/invalid").ok_or("invalid")? = json!(1);
+    check_report(&paths, &input, false)
+}
+
 #[test]
 fn wired_inventory_counts() -> Result<()> {
     let paths = CapturePaths::new()?;
     let mut input = save(&paths, "a", "lldp.pcap", false)?;
-    let check = |report: &Value, valid: bool| -> Result<()> {
-        fs::write(paths.path("b"), serde_json::to_vec(report)?)?;
-        let validate = Command::new(env!("CARGO_BIN_EXE_l2solver"))
-            .arg("report-validate")
-            .arg(paths.path("b"))
-            .output()?;
-        for output in [validate, aggregate(&paths, &["one=a", "two=b"])?] {
-            assert_eq!(output.status.code(), Some(i32::from(!valid)), "{output:?}");
-            assert_eq!(output.stdout.is_empty(), !valid);
-        }
-        Ok(())
-    };
+    let check = |report: &Value, valid: bool| check_report(&paths, report, valid);
     // LLDP is stored in the neighbor inventory, so include a protocol row for count checks
     let observation = json!({"protocol":"eapol","frames":1,"packet":1,"status":"observed"});
     *input
