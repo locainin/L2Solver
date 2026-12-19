@@ -133,7 +133,7 @@ enum TopCommand {
     #[cfg(feature = "workbench")]
     /// Refine an ordinary file or export directory without requiring a capture
     #[command(
-        long_about = "Analyze an ordinary file or export directory, including .bin files, without requiring a PCAP or PCAPNG input. Use -- before a filename starting with -. Refinement writes artifacts, a manifest, and a summary into a result directory. Small inputs may be retained; larger inputs stay in place while bounded PNG and ZIP ranges may be published with partial coverage. By default the directory is INPUT.refined; use --output to select another directory. Use --dry-run to report planned work without writing a result. --salvage enables recovery of supported partial archive members; it does not repair arbitrary damaged files. Reuse verifies full SHA-256 digests of the source and output files against the recorded result. If untrusted users previously had write access to the result, create a fresh result at a trusted destination. --refresh recomputes and atomically replaces that owned result. Unrelated existing paths are refused. Shared search, progress, cache, worker, and memory controls are available through the recovery options."
+        long_about = "Analyze an ordinary file or export directory, including .bin files, without requiring a PCAP or PCAPNG input. Use -- before a filename starting with -. Refinement writes artifacts, a manifest, and a summary into a result directory. Small inputs may be retained; larger inputs stay in place while bounded PNG and ZIP ranges may be published with partial coverage. By default the directory is INPUT.refined; use --output to select another directory. Use --dry-run to report planned work without writing a result. --salvage enables recovery of supported partial archive members; it does not repair arbitrary damaged files. Reuse verifies full SHA-256 digests of the source and output files against the recorded result. If untrusted users previously had write access to the result, create a fresh result at a trusted destination. --refresh recomputes and atomically replaces that owned result. Unrelated existing paths are refused. Refinement processes sources serially to enforce shared resource limits."
     )]
     Refine(RefineArgs),
     #[cfg(feature = "workbench")]
@@ -556,6 +556,13 @@ impl TopCommand {
             #[cfg(feature = "workbench")]
             Self::Refine(arguments) => {
                 let mut recovery = arguments.recovery;
+                // Keep explicit single-worker invocations compatible with the serial source loop
+                if recovery.jobs.is_some_and(|jobs| jobs > 1) {
+                    return Err(Cli::command().error(
+                        ErrorKind::ValueValidation,
+                        "refine processes sources serially. Omit --jobs or use --jobs 1",
+                    ));
+                }
                 recovery.source_read_limit = arguments.source_read_limit;
                 Ok(Command::Refine(RefineOptions {
                     input: arguments.input,
