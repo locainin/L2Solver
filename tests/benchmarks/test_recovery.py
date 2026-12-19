@@ -82,9 +82,8 @@ def write_recovery_analyzer(root):
             },
             'cancel_requested': False,
         }
-        print(json.dumps(event), file=sys.stderr, flush=True)
-
-        if interrupted_output and not checkpoint.exists():
+        await_interrupt = interrupted_output and not checkpoint.exists()
+        if await_interrupt:
             # The index finishes before the search phase and remains usable on resume
             stage.write_text(profile, encoding='utf-8')
 
@@ -93,6 +92,10 @@ def write_recovery_analyzer(root):
                 checkpoint.write_text('saved work', encoding='utf-8')
                 raise SystemExit(130)
             signal.signal(signal.SIGINT, stop)
+
+        # Publishing a complete progress line can trigger SIGINT immediately
+        print(json.dumps(event), file=sys.stderr, flush=True)
+        if await_interrupt:
             for _ in range(50):
                 time.sleep(0.01)
 
@@ -327,7 +330,10 @@ def test_progress_watcher_triggers_only_for_active_search_work(tmp_path):
         }
     ]
     with log.open("a") as stream:
-        stream.write(json.dumps(event) + "\n")
+        stream.write(json.dumps(event))
+        stream.flush()
+        assert not watcher.should_interrupt({"stderr": log})
+        stream.write("\n")
 
     assert watcher.should_interrupt({"stderr": log})
     assert watcher.trigger_event["current_phase"] == "transform_discovery"
@@ -498,6 +504,45 @@ def test_progress_log_accepts_multiple_idle_placeholders_with_elapsed_time(tmp_p
     assert receipt["events"] == 3
     assert receipt["job_created_at_unix_ms"] == 456
     assert receipt["pending_initial_job_created_at_unix_ms"] == 123
+
+
+@pytest.mark.parametrize(
+    "message,completed,cache_hits,valid",
+    [
+        ("opening recovery cache", 0, 0, True),
+        ("opening recovery cache", 1, 0, False),
+        ("opening recovery cache", 0, 1, False),
+        ("publishing results", 0, 0, False),
+    ],
+)
+def test_progress_log_cache_open_before_restore(tmp_path, message, completed, cache_hits, valid):
+    log = tmp_path / "stderr.log"
+    opening = {
+        "created_at_unix_ms": 456,
+        "elapsed_ms": 2,
+        "current_phase": "preparation",
+        "phases": [
+            {"phase": "preparation", "state": "in_progress", "completed": completed, "message": message},
+            {"phase": "ingestion", "state": "pending", "completed": 0},
+        ],
+        "counters": {"cache_hits": cache_hits},
+    }
+    restored = {
+        "created_at_unix_ms": 123,
+        "current_phase": "framing_record_discovery",
+        "phases": [{"phase": "ingestion", "state": "skipped", "completed": 0}],
+        "counters": {"cache_hits": 2},
+    }
+    log.write_text(json.dumps(opening) + "\n" + json.dumps(restored) + "\n")
+
+    if not valid:
+        with pytest.raises(ValueError, match="multiple job identities"):
+            read_progress_log(log)
+        return
+    receipt = read_progress_log(log)
+    assert receipt["pending_initial_job_created_at_unix_ms"] == 456
+    assert receipt["job_created_at_unix_ms"] == 123
+    assert receipt["index_cache_hit"] is True
 
 
 def test_progress_log_rejects_placeholder_that_started_work_before_restore(tmp_path):
