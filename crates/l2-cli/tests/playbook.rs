@@ -439,6 +439,35 @@ fn history_windows_and_formats() -> Result<(), Box<dyn Error>> {
 }
 
 #[test]
+fn resume_rejects_history_before_loss_tracking() -> Result<(), Box<dyn Error>> {
+    let files = CapturePaths::new()?;
+    let plan = format!("version = 1\nresume = true\n{HISTORY}");
+    run(&files, &plan, false, 0)?;
+    run(&files, &plan, false, 0)?;
+
+    // Earlier builds of the same package version recorded success even with declared loss
+    for name in ["history.json", "air.txt"] {
+        let path = files.path(&format!("{name}.receipt.json"));
+        let original = fs::read(&path)?;
+        let mut legacy: serde_json::Value = serde_json::from_slice(&original)?;
+        legacy
+            .get_mut("receipt")
+            .and_then(serde_json::Value::as_object_mut)
+            .ok_or("missing receipt")?
+            .remove("action_revision");
+        fs::write(&path, serde_json::to_vec(&legacy)?)?;
+        let result = Command::new(env!("CARGO_BIN_EXE_l2solver"))
+            .arg("playbook")
+            .arg(files.path("plan.toml"))
+            .output()?;
+        assert_eq!(result.status.code(), Some(1), "{name}");
+        assert!(String::from_utf8(result.stderr)?.contains("action revision"));
+        fs::write(path, original)?;
+    }
+    Ok(())
+}
+
+#[test]
 fn selected_fields_track_both_captures() -> Result<(), Box<dyn Error>> {
     let files = CapturePaths::new()?;
     let plan = format!("version = 1\nresume = true\n{SELECT}");
