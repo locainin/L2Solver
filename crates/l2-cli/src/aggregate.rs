@@ -98,6 +98,7 @@ struct Report {
 
 #[derive(Deserialize)]
 struct Interface {
+    frames: u64,
     protocols: Vec<Observation>,
     stp_frames: u64,
 }
@@ -108,23 +109,39 @@ struct Observation {
     frames: u64,
 }
 
-fn distributions(interfaces: Vec<Interface>) -> Result<BTreeMap<Protocol, u64>, &'static str> {
+fn distributions(
+    interfaces: Vec<Interface>,
+    frames: u64,
+) -> Result<BTreeMap<Protocol, u64>, &'static str> {
     let mut result = BTreeMap::new();
+    let mut total = 0_u64;
     for interface in interfaces {
-        let mut observations = interface.protocols;
-        // STP has a separate inventory counter in schema 8. Avoid double counting
-        if interface.stp_frames > 0 && !observations.iter().any(|o| o.protocol == Protocol::Stp) {
-            observations.push(Observation {
-                protocol: Protocol::Stp,
-                frames: interface.stp_frames,
-            });
+        total = total
+            .checked_add(interface.frames)
+            .ok_or("interface frame count overflow")?;
+        if interface.stp_frames > interface.frames {
+            return Err("STP count exceeds interface frames");
         }
-        for observation in observations {
-            let count = result.entry(observation.protocol).or_insert(0_u64);
+        // Status rows split one protocol's observations, but different protocols may overlap
+        let mut counts = BTreeMap::new();
+        for observation in interface.protocols {
+            let count = counts.entry(observation.protocol).or_insert(0_u64);
             *count = count
                 .checked_add(observation.frames)
-                .ok_or("protocol count overflow")?;
+                .filter(|&n| n <= interface.frames)
+                .ok_or("protocol count exceeds interface frames")?;
         }
+        // Schema 8 also records decoded STP frames separately
+        if interface.stp_frames > 0 {
+            counts.entry(Protocol::Stp).or_insert(interface.stp_frames);
+        }
+        for (protocol, count) in counts {
+            // Each contribution is bounded by its share of the checked total
+            *result.entry(protocol).or_insert(0_u64) += count;
+        }
+    }
+    if total != frames {
+        return Err("interface and report frame counts disagree");
     }
     Ok(result)
 }
@@ -176,6 +193,8 @@ struct WifiSummary {
     resource_limited: u64,
     truncated: u64,
     incomplete: u64,
+    #[serde(default)]
+    protected: u64,
     #[serde(deserialize_with = "l2_audit::capture_collection::deserialize")]
     source_collection: l2_pcap::CollectionSummary,
     live: Option<Live>,
@@ -234,19 +253,40 @@ fn nonempty<'de, D: Deserializer<'de>>(deserializer: D) -> Result<(), D::Error> 
 }
 
 impl WiredQuality {
+    const fn decode_errors(&self) -> [u64; 4] {
+        [
+            self.malformed,
+            self.invalid,
+            self.unsupported_stp,
+            self.unsupported_fingerprints,
+        ]
+    }
+
+    fn valid_counts(&self, forensic: &Forensics) -> bool {
+        // Truncated and unsupported frames can overlap, but both skip decoding
+        let skipped = self.truncated.max(self.unsupported_link_types);
+        let Some(eligible) = self.frames.checked_sub(skipped) else {
+            return false;
+        };
+        // A frame can have a decode error and still contribute IP observations
+        self.decode_errors()
+            .into_iter()
+            .try_fold(eligible, u64::checked_sub)
+            .is_some()
+            && forensic.ip_frames_seen <= eligible
+            && forensic.ip_frames_parsed <= forensic.ip_frames_seen
+            && forensic.dns_candidates_seen <= forensic.ip_frames_parsed
+            && forensic.dns_messages_parsed <= forensic.dns_candidates_seen
+    }
+
     fn complete(&self, forensic: &Forensics, limits: &Limits) -> bool {
         // Embedded payload limits alone do not prevent complete wired analysis
         self.frames > 0
             && !self.incomplete
-            && [
-                self.malformed,
-                self.invalid,
-                self.truncated,
-                self.dropped,
-                self.unsupported_stp,
-                self.unsupported_fingerprints,
-                self.unsupported_link_types,
-            ] == [0; 7]
+            && self.decode_errors() == [0; 4]
+            && self.truncated == 0
+            && self.dropped == 0
+            && self.unsupported_link_types == 0
             && forensic.ip_frames_seen == forensic.ip_frames_parsed
             && forensic.dns_candidates_seen == forensic.dns_messages_parsed
             && !limits.reached.contains(&Limit::Incomplete)
@@ -254,17 +294,32 @@ impl WiredQuality {
 }
 
 impl WifiSummary {
+    const fn incomplete_statuses(&self) -> [u64; 6] {
+        [
+            self.malformed,
+            self.noncanonical,
+            self.unsupported,
+            self.unsupported_link,
+            self.resource_limited,
+            self.incomplete,
+        ]
+    }
+
+    fn valid_counts(&self) -> bool {
+        // Truncation is independent of the single observation status per frame
+        self.truncated <= self.frames
+            && self
+                .incomplete_statuses()
+                .into_iter()
+                .chain([self.protected])
+                .try_fold(self.frames, u64::checked_sub)
+                .is_some()
+    }
+
     fn complete(&self) -> bool {
         self.frames > 0
-            && [
-                self.malformed,
-                self.noncanonical,
-                self.unsupported,
-                self.unsupported_link,
-                self.resource_limited,
-                self.truncated,
-                self.incomplete,
-            ] == [0; 7]
+            && self.incomplete_statuses() == [0; 6]
+            && self.truncated == 0
             && self.live.as_ref().is_none_or(Live::complete)
             && !l2_audit::capture_collection::reports_incomplete_collection(self.source_collection)
     }
@@ -278,6 +333,7 @@ impl Report {
                     let forensic = self.forensics.ok_or("missing forensic counters")?;
                     let limits = self.resource_limits.ok_or("missing resource limits")?;
                     if q.acquisition_authority != self.acquisition_quality.authority
+                        || !q.valid_counts(&forensic)
                         || (self.analysis_complete && !q.complete(&forensic, &limits))
                     {
                         return Err("inconsistent wired analysis quality".into());
@@ -301,6 +357,7 @@ impl Report {
                         || q.source_collection.authority()
                             == l2_capture::CollectionAuthority::SourceDeclared;
                     if declared != (self.acquisition_quality.authority == Authority::SourceDeclared)
+                        || !q.valid_counts()
                         || (self.analysis_complete && !q.complete())
                     {
                         return Err("inconsistent Wi-Fi analysis quality".into());
@@ -314,7 +371,10 @@ impl Report {
             sha256,
             declared_window: None,
             digest_verified: None,
-            protocol_frames: self.interfaces.map(distributions).transpose()?,
+            protocol_frames: self
+                .interfaces
+                .map(|interfaces| distributions(interfaces, frames))
+                .transpose()?,
             kind,
             analysis_complete: self.analysis_complete,
             acquisition_quality: self.acquisition_quality,

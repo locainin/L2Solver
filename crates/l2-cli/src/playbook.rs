@@ -93,16 +93,12 @@ impl Manifest<'_> {
         Ok(html)
     }
 
-    fn publish(&self, plan: &Plan, base: &Path) -> Result<()> {
-        if let Some(name) = &plan.summary {
-            files::publish_bytes(&base.join(name), &self.html()?, plan.resume)?;
+    fn verify_or_publish(&self, run: &Context<'_>) -> Result<()> {
+        if let Some(name) = &run.plan.summary {
+            run.verify_or_publish(name, &self.html()?)?;
         }
-        if let Some(name) = &plan.manifest {
-            files::publish_bytes(
-                &base.join(name),
-                &serde_json::to_vec_pretty(self)?,
-                plan.resume,
-            )?;
+        if let Some(name) = &run.plan.manifest {
+            run.verify_or_publish(name, &serde_json::to_vec_pretty(self)?)?;
         }
         Ok(())
     }
@@ -244,21 +240,9 @@ pub fn run(path: &Path, check: bool, output: &mut impl Write) -> Result<RunOutco
                 writeln!(output, "batch {} {} -> {}", index + 1, step.id, step.output)?;
             }
         }
-    } else if let Some(name) = &plan.schedule {
-        let schedule = Schedule {
-            plan: &plan,
-            plan_sha256: &digest,
-            batches: &batches,
-        };
-        files::publish_bytes(
-            &base.join(name),
-            &serde_json::to_vec_pretty(&schedule)?,
-            plan.resume,
-        )?;
     }
     let stage = tempfile::tempdir()?;
 
-    let mut progress = Progress::default();
     let context = Context {
         plan: &plan,
         digest: &digest,
@@ -266,6 +250,15 @@ pub fn run(path: &Path, check: bool, output: &mut impl Write) -> Result<RunOutco
         stage: stage.path(),
         check,
     };
+    if let Some(name) = &plan.schedule {
+        let schedule = Schedule {
+            plan: &plan,
+            plan_sha256: &digest,
+            batches: &batches,
+        };
+        context.verify_or_publish(name, &serde_json::to_vec_pretty(&schedule)?)?;
+    }
+    let mut progress = Progress::default();
     progress.execute(batches, &context, output)?;
     let outcome = progress.outcome(plan.fail_on_findings);
     let manifest = Manifest {
@@ -287,8 +280,8 @@ pub fn run(path: &Path, check: bool, output: &mut impl Write) -> Result<RunOutco
         steps: progress.steps,
     };
     // Resumable failures keep per-step receipts and reserve final summaries for success
-    if !check && (progress.errors.is_empty() || !plan.resume) {
-        manifest.publish(&plan, base)?;
+    if progress.errors.is_empty() || !plan.resume {
+        manifest.verify_or_publish(&context)?;
     }
     if !progress.errors.is_empty() {
         return Err(progress.errors.join("\n").into());
