@@ -5,7 +5,7 @@ use std::path::PathBuf;
 #[derive(Clone, Debug, PartialEq, Eq, Args)]
 pub struct TsharkOptions {
     /// Capture file to read without opening a capture interface
-    #[arg(value_name = "CAPTURE", allow_hyphen_values = true)]
+    #[arg(value_name = "CAPTURE")]
     pub capture: PathBuf,
     /// `TShark` executable, resolved through `PATH` when it is not a path
     #[arg(long, default_value = "tshark", value_name = "PROGRAM")]
