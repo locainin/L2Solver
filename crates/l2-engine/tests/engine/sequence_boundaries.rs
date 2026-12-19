@@ -1,7 +1,7 @@
 use super::*;
 
 // Snapshot internal queues as well as counters so failure cannot discard pending work
-fn snapshot(engine: &EventEngine<FakeClock>) -> String {
+fn snapshot(engine: &EventEngine<ManualClock>) -> String {
     format!(
         "{:?}",
         (
