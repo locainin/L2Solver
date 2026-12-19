@@ -82,6 +82,12 @@ fn help_follows_feature() -> Result<(), &'static str> {
         .to_string();
     assert!(capture.contains("compare"));
     assert_eq!(capture.contains("tcp-range"), WORKBENCH);
+    if let Some(workbench) = root.find_subcommand_mut("workbench") {
+        assert_eq!(
+            workbench.find_subcommand("image-reachability").is_some(),
+            cfg!(feature = "image-analysis")
+        );
+    }
     Ok(())
 }
 
@@ -96,6 +102,10 @@ fn completions_follow_feature() -> Result<(), Box<dyn std::error::Error>> {
         generate_completions(shell, &mut output)?;
         let script = String::from_utf8(output)?;
         assert!(script.contains("compare"));
+        assert_eq!(
+            script.contains("image-reachability"),
+            cfg!(feature = "image-analysis")
+        );
         // Fish declares long options with -l instead of a leading double dash
         for word in [
             "workbench",
