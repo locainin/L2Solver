@@ -80,5 +80,9 @@ fn html_renderer_propagates_every_short() -> Result<(), Box<dyn std::error::Erro
         );
         assert!(sink.accepted <= boundary);
     }
+
+    // A failure after the opening tag must reach the renderer's caller
+    let mut sink = FailAfter::new(b"<pre>".len());
+    assert!(html_report::write_pre_from(&mut sink, |buf| buf.write_all(text.as_bytes())).is_err());
     Ok(())
 }
