@@ -120,10 +120,12 @@ impl Job<'_> {
                     inspect_capture(&self.resolve(capture), writer)? == RunOutcome::Completed;
             }
             Action::History { capture, window_ms } => {
-                crate::history::run(&self.resolve(capture), window_ms.get(), writer)?;
+                outcome.complete =
+                    crate::history::run(&self.resolve(capture), window_ms.get(), writer)?;
             }
             Action::AirHistory { capture, window_ms } => {
-                crate::air_history::run(&self.resolve(capture), window_ms.get(), writer)?;
+                outcome.complete =
+                    crate::air_history::run(&self.resolve(capture), window_ms.get(), writer)?;
             }
             Action::Controls { file, previous } => {
                 let previous = previous.as_ref().map(|name| self.resolve(name));
