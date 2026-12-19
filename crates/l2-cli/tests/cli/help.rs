@@ -53,16 +53,19 @@ fn subcommand_help_is_scoped() -> Result<(), Box<dyn std::error::Error>> {
 }
 
 #[test]
-fn root_inspect_is_listed() -> Result<(), Box<dyn std::error::Error>> {
+fn root_help_uses_capture_inspect() -> Result<(), Box<dyn std::error::Error>> {
     let output = Command::new(env!("CARGO_BIN_EXE_l2solver"))
         .arg("--help")
         .output()?;
     assert!(output.status.success());
     let text = String::from_utf8(output.stdout)?;
+    assert!(text.contains("l2solver capture inspect traffic.pcapng"));
+    assert!(text.contains("l2solver capture inspect -- -trace.pcap"));
+    assert!(!text.contains("l2solver inspect "));
     assert!(
-        text.lines()
-            .any(|line| line.trim_start().starts_with("inspect ")),
-        "root help does not list inspect:\n{text}"
+        !text
+            .lines()
+            .any(|line| line.trim_start().starts_with("inspect "))
     );
     Ok(())
 }
