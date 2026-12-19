@@ -12,6 +12,7 @@ mod endpoints;
 mod expand;
 mod export;
 mod extract_all;
+#[cfg(feature = "image-analysis")]
 mod image_reachability;
 mod imports;
 mod indexed;

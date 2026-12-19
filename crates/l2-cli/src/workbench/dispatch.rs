@@ -3,8 +3,8 @@
 use super::{
     binary, capture, carrier_discovery, carrier_plan, carrier_results, carriers, code_links,
     concatenate, correlation, decode, endpoints, expand, export, extract_all, framing_materialize,
-    full_source, image_reachability, imports, indexed, journal, patterns, protocol, query,
-    receipt_verification, records, review, searches, stream, tshark,
+    full_source, imports, indexed, journal, patterns, protocol, query, receipt_verification,
+    records, review, searches, stream, tshark,
 };
 use crate::{
     arguments::{OutputFormat, WorkbenchCommand},
@@ -41,7 +41,8 @@ pub fn run(command: &WorkbenchCommand, output: &mut impl Write) -> Result<bool, 
         WorkbenchCommand::Records(args) => records::run(args, output),
         WorkbenchCommand::Concatenate(args) => concatenate::run(args, output),
         WorkbenchCommand::Expand(args) => expand::run(args, output),
-        WorkbenchCommand::ImageReachability(args) => image_reachability::run(args, output),
+        #[cfg(feature = "image-analysis")]
+        WorkbenchCommand::ImageReachability(args) => super::image_reachability::run(args, output),
         WorkbenchCommand::MaterializeFrames(args) => framing_materialize::run(args, output),
         WorkbenchCommand::Inspect { case, format, .. } => inspect_saved(case, *format, output),
         WorkbenchCommand::VerifyReceipt {
