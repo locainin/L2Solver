@@ -1,5 +1,11 @@
 use super::collection::ReviewReport;
-use crate::{html_report, workbench::journal};
+use crate::{
+    html_report,
+    workbench::{
+        journal,
+        presentation::{write_html_event, write_html_pre_json},
+    },
+};
 use std::{error::Error, io::Write};
 
 pub(super) fn text(report: &ReviewReport, output: &mut impl Write) -> Result<(), Box<dyn Error>> {
@@ -70,17 +76,17 @@ pub(super) fn html(
         output,
         "<p>View complete: {complete}. HTML detail preview limit: {preview}.</p>"
     )?;
-    output.write_all(b"<p>Observations, transformations and acceptance checks retain separate meanings. Preview omissions do not remove stored evidence.</p><nav><a href=\"#hypotheses\">Hypotheses</a> | <a href=\"#tools\">Tool evidence</a> | <a href=\"#carriers\">Carrier results</a> | <a href=\"#identities\">Identities and clocks</a></nav><pre>")?;
-    let mut summary = Vec::new();
-    text_with_status(report, complete, &mut summary)?;
-    html_report::escaped(output, &String::from_utf8(summary)?)?;
-    output.write_all(b"</pre><section id=\"hypotheses\"><h2>Hypotheses and checks</h2>")?;
+    output.write_all(b"<p>Observations, transformations and acceptance checks retain separate meanings. Preview omissions do not remove stored evidence.</p><nav><a href=\"#hypotheses\">Hypotheses</a> | <a href=\"#tools\">Tool evidence</a> | <a href=\"#carriers\">Carrier results</a> | <a href=\"#identities\">Identities and clocks</a></nav>")?;
+    html_report::write_pre_from(output, |summary| {
+        text_with_status(report, complete, summary)
+    })?;
+    output.write_all(b"<section id=\"hypotheses\"><h2>Hypotheses and checks</h2>")?;
     for entry in &report.hypotheses {
         journal::write_html_entry(entry, output)?;
     }
-    output.write_all(b"</section><section id=\"tools\"><h2>Tool evidence</h2><pre>")?;
-    html_report::escaped(output, &serde_json::to_string_pretty(&report.tools)?)?;
-    output.write_all(b"</pre><p>Export a retained check with journal export-evidence. Tool evidence hashes identify the original imported reports; tool-derived fields do not invent physical byte ranges.</p></section><section id=\"carriers\"><h2>Carrier results</h2>")?;
+    output.write_all(b"</section><section id=\"tools\"><h2>Tool evidence</h2>")?;
+    write_html_pre_json(output, &report.tools)?;
+    output.write_all(b"<p>Export a retained check with journal export-evidence. Tool evidence hashes identify the original imported reports; tool-derived fields do not invent physical byte ranges.</p></section><section id=\"carriers\"><h2>Carrier results</h2>")?;
     carrier_details(report, output)?;
     identity_details(report, preview, output)?;
     html_report::end(output)?;
@@ -99,9 +105,9 @@ fn carrier_details(report: &ReviewReport, output: &mut impl Write) -> Result<(),
                 store.omitted_candidates
             ),
         )?;
-        output.write_all(b"</summary><pre>")?;
-        html_report::escaped(output, &serde_json::to_string_pretty(store)?)?;
-        output.write_all(b"</pre><p>Use carrier-results show for mapped printable runs, export for exact transformed bytes, and replay to check the original source and plan.</p></details>")?;
+        output.write_all(b"</summary>")?;
+        write_html_pre_json(output, store)?;
+        output.write_all(b"<p>Use carrier-results show for mapped printable runs, export for exact transformed bytes, and replay to check the original source and plan.</p></details>")?;
     }
     Ok(())
 }
@@ -111,33 +117,19 @@ fn identity_details(
     preview: usize,
     output: &mut impl Write,
 ) -> Result<(), Box<dyn Error>> {
-    output
-        .write_all(b"</section><section id=\"identities\"><h2>Identities and clocks</h2><pre>")?;
+    output.write_all(b"</section><section id=\"identities\"><h2>Identities and clocks</h2>")?;
     let associations: Vec<_> = report
         .correlation
         .header_associations
         .iter()
         .take(preview)
         .collect();
-    html_report::escaped(
+    write_html_pre_json(
         output,
-        &serde_json::to_string_pretty(
-            &serde_json::json!({"groups":report.correlation.groups,"header_associations":associations,"header_associations_omitted":report.correlation.header_associations.len().saturating_sub(preview),"comparisons":report.correlation.comparisons,"bindings":report.correlation.bindings,"calibrations":report.correlation.calibrations,"limitations":report.correlation.limitations}),
-        )?,
+        &serde_json::json!({"groups":report.correlation.groups,"header_associations":associations,"header_associations_omitted":report.correlation.header_associations.len().saturating_sub(preview),"comparisons":report.correlation.comparisons,"bindings":report.correlation.bindings,"calibrations":report.correlation.calibrations,"limitations":report.correlation.limitations}),
     )?;
-    output.write_all(b"</pre>")?;
     for event in report.correlation.events.iter().take(preview) {
-        output.write_all(b"<details><summary>")?;
-        html_report::escaped(
-            output,
-            &format!(
-                "{} record {} {}",
-                event.event.source, event.event.packet, event.event.kind
-            ),
-        )?;
-        output.write_all(b"</summary><pre>")?;
-        html_report::escaped(output, &serde_json::to_string_pretty(event)?)?;
-        output.write_all(b"</pre></details>")?;
+        write_html_event(event, None, output)?;
     }
     writeln!(
         output,

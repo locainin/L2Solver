@@ -27,6 +27,7 @@ mod indexed;
 mod journal;
 mod messages;
 mod patterns;
+mod presentation;
 mod protocol;
 mod query;
 mod receipt_verification;
