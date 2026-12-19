@@ -189,6 +189,11 @@ jobs:
           cargo clippy --workspace --all-targets --all-features --locked --
           -D warnings
 
+      - name: Test workbench without image analysis
+        run: >-
+          cargo test --locked -p l2-workbench --no-default-features
+          --lib --test artifact
+
       - name: Check reporting and lean build profiles
         run: |
           cargo test --locked -p l2-cli --no-default-features --test diagnostics --test evidence
