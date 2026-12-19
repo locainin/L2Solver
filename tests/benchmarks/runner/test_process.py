@@ -127,9 +127,10 @@ def test_child_receives_explicit_environment_overrides(tmp_path):
 @POSIX_ONLY
 def test_child_can_be_interrupted_after_a_log_event(tmp_path):
     command = py_cmd("""
-        import signal, sys, time
+        import os, signal, sys, time
         def stop(_signal, _frame):
-            print('received-interrupt', file=sys.stderr, flush=True)
+            # SIGINT can arrive before the buffered stderr write has returned
+            os.write(2, b'received-interrupt')
             raise SystemExit(130)
         signal.signal(signal.SIGINT, stop)
         print('active-search', file=sys.stderr, flush=True)
@@ -185,7 +186,7 @@ def test_io_counts_include_writes_after_initial_sample_when_zombie_open_is_denie
                     with open(name, 'wb') as target:
                         target.write(b'x' * {payload_size}); target.flush(); os.fsync(target.fileno())
         """)
-        original_popen, original_open, original_sleep = subprocess.Popen, Path.open, time.sleep
+        original_popen, original_open = subprocess.Popen, Path.open
         state = {"child": None, "exited": False, "initial_open_denied": False}
 
         def start_child(*args, **kwargs):
@@ -205,22 +206,19 @@ def test_io_counts_include_writes_after_initial_sample_when_zombie_open_is_denie
                     raise PermissionError("proc I/O is temporarily unavailable")
             return original_open(path, *args, **kwargs)
 
-        def finish_child_before_next_sample(seconds):
-            if state["exited"]:
-                original_sleep(seconds)
-                return
+        def finish_child_before_next_sample(_logs):
             # Let both writes finish after the first sample and before the next one
             parent_socket.sendall(b"x")
             assert parent_socket.recv(1) == b""
             os.waitid(os.P_PID, state["child"].pid, os.WEXITED | os.WNOWAIT)
             state["exited"] = True
+            return False
 
         with (
             patch.object(process_module.subprocess, "Popen", side_effect=start_child),
             patch.object(Path, "open", deny_zombie_open),
-            patch.object(process_module.time, "sleep", finish_child_before_next_sample),
         ):
-            result = run_child(command, tmp_path, 5)
+            result = run_child(command, tmp_path, 5, interrupt_when=finish_child_before_next_sample)
 
         assert result[:3] == (0, None, None) and state["exited"]
         assert state["initial_open_denied"] == deny_initial_open
@@ -389,21 +387,85 @@ def test_replaced_logs_cannot_hide_output(tmp_path):
     assert "log" in result[2].lower()
 
 
-@pytest.mark.parametrize("mode", ["late-completion", "slow-startup"])
-def test_deadline_enforces_timeout_across_startup_and_sleep(tmp_path, mode):
-    if mode == "late-completion":
-        original_sleep = time.sleep
-        with patch("benchmarks.runner.process.time.sleep", side_effect=lambda _s: original_sleep(0.1)):
-            result = run_child(py_cmd("import time; time.sleep(0.05)"), tmp_path, 0.01)
-    else:
-        original_popen = subprocess.Popen
+@WAITID_ONLY
+@pytest.mark.parametrize("late", [False, True], ids=["prompt", "late"])
+def test_quiet_exit_between_polls(tmp_path, late):
+    command = py_cmd("""
+        import os, time
+        deadline = time.monotonic() + 5
+        while not os.path.exists('finish'):
+            if time.monotonic() >= deadline:
+                os._exit(1)
+            time.sleep(0.001)
+    """)
+    observe = process_module._child_exit_observed
+    now = 0.0
 
-        def delayed_popen(*args, **kwargs):
-            time.sleep(0.25)
-            return original_popen(*args, **kwargs)
+    def advance(seconds):
+        nonlocal now
+        now += seconds
 
-        with patch("benchmarks.runner.process.subprocess.Popen", side_effect=delayed_popen):
-            result = run_child(py_cmd("import time; time.sleep(0.02)"), tmp_path, 0.1)
+    def release_after_poll(child):
+        exited = observe(child)
+        if not exited:
+            # Complete between observation and the idle wait, independent of host load
+            (tmp_path / "finish").touch()
+            deadline = time.monotonic() + 5
+            while not observe(child):
+                assert time.monotonic() < deadline, "quiet child failed to exit"
+                time.sleep(0.001)
+            advance(0.04 if late else 0.005)
+        return exited
+
+    with (
+        patch.object(process_module, "time") as clock,
+        patch.object(process_module, "_child_exit_observed", release_after_poll),
+    ):
+        clock.monotonic.side_effect = lambda: now
+        clock.sleep.side_effect = advance
+        samples = []
+        result = run_child(command, tmp_path, 0.04, sample=lambda: samples.append(now))
+    assert samples == [0.0]
+    assert result[:2] == (0, "timeout" if late else None)
+    assert result[3]["log_capture_complete"] is not late
+
+
+@POSIX_ONLY
+def test_closed_pipes_wait_for_exit_without_pidfd(tmp_path):
+    command = py_cmd("""
+        import os, time
+        os.close(1)
+        os.close(2)
+        time.sleep(0.08)
+        os._exit(3)
+    """)
+    with (
+        patch.object(os, "pidfd_open", side_effect=OSError, create=True),
+        patch.object(process_module, "_child_exit_observed", wraps=process_module._child_exit_observed) as observe,
+    ):
+        result = run_child(command, tmp_path, 5)
+    assert result[:3] == (3, None, None) and result[3]["log_capture_complete"]
+    # A registered EOF pipe would wake continuously while the child remains alive
+    assert observe.call_count < 500
+
+
+@POSIX_ONLY
+def test_unselectable_pipes_fall_back_to_polling(tmp_path):
+    with patch.object(process_module.selectors.DefaultSelector, "register", side_effect=OSError):
+        result = run_child(py_cmd("print('ready')"), tmp_path, 5)
+    assert result[:3] == (0, None, None) and result[3]["log_capture_complete"]
+    assert (tmp_path / "stdout.log").read_bytes() == b"ready\n"
+
+
+def test_deadline_includes_startup(tmp_path):
+    original_popen = subprocess.Popen
+
+    def delayed_popen(*args, **kwargs):
+        time.sleep(0.25)
+        return original_popen(*args, **kwargs)
+
+    with patch("benchmarks.runner.process.subprocess.Popen", side_effect=delayed_popen):
+        result = run_child(py_cmd("import time; time.sleep(0.02)"), tmp_path, 0.1)
     assert result[1] == "timeout"
 
 
