@@ -3,6 +3,7 @@ mod html_report;
 
 use base64::{Engine, engine::general_purpose::STANDARD};
 use sha2::{Digest, Sha256};
+use std::io::Write;
 
 #[test]
 fn text_cannot_html_markup() -> Result<(), Box<dyn std::error::Error>> {
@@ -34,6 +35,18 @@ fn document_title_escaped_head_body() -> Result<(), Box<dyn std::error::Error>> 
     assert!(html.contains("<title>&lt;script&gt;title&lt;/script&gt;</title>"));
     assert!(html.contains("<h1>&lt;script&gt;title&lt;/script&gt;</h1>"));
     assert!(!html.contains("<script>"));
+    Ok(())
+}
+
+#[test]
+fn pre_escapes_only_valid_text() -> Result<(), Box<dyn std::error::Error>> {
+    let mut output = Vec::new();
+    html_report::write_pre_from(&mut output, |buf| buf.write_all(b"<tag> &"))?;
+    assert_eq!(output, b"<pre>&lt;tag&gt; &amp;</pre>");
+
+    output.clear();
+    assert!(html_report::write_pre_from(&mut output, |buf| buf.write_all(&[0xff])).is_err());
+    assert_eq!(output, b"");
     Ok(())
 }
 

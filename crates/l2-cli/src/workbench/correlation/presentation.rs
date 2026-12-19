@@ -1,4 +1,7 @@
-use crate::html_report;
+use crate::{
+    html_report,
+    workbench::presentation::{event_label, write_html_event, write_html_pre_json},
+};
 use l2_workbench::identity::CorrelationReport;
 use std::{error::Error, io::Write};
 
@@ -44,11 +47,9 @@ pub(super) fn html(
     output: &mut impl Write,
 ) -> Result<(), Box<dyn Error>> {
     html_report::begin(output, "Identity and clock evidence")?;
-    output.write_all(b"<p>Supplied identity and clock mappings retain their evidence and uncertainty. Equal labels do not establish physical ownership or causation.</p><pre>")?;
-    let mut summary = Vec::new();
-    text(report, &mut summary)?;
-    html_report::escaped(output, &String::from_utf8(summary)?)?;
-    output.write_all(b"</pre><h2>Identity groups</h2>")?;
+    output.write_all(b"<p>Supplied identity and clock mappings retain their evidence and uncertainty. Equal labels do not establish physical ownership or causation.</p>")?;
+    html_report::write_pre_from(output, |summary| text(report, summary))?;
+    output.write_all(b"<h2>Identity groups</h2>")?;
     for group in &report.groups {
         output.write_all(b"<details><summary>")?;
         html_report::escaped(
@@ -63,38 +64,20 @@ pub(super) fn html(
         for index in &group.event_indices {
             if let Some(event) = report.events.get(*index) {
                 write!(output, "<li><a href=\"#event-{}\">", event.identity)?;
-                html_report::escaped(
-                    output,
-                    &format!(
-                        "{} record {} {}",
-                        event.event.source, event.event.packet, event.event.kind
-                    ),
-                )?;
+                html_report::escaped(output, &event_label(event))?;
                 output.write_all(b"</a></li>")?;
             }
         }
         output.write_all(b"</ul></details>")?;
     }
-    output.write_all(b"<h2>Mappings and time comparisons</h2><pre>")?;
-    html_report::escaped(
+    output.write_all(b"<h2>Mappings and time comparisons</h2>")?;
+    write_html_pre_json(
         output,
-        &serde_json::to_string_pretty(
-            &serde_json::json!({"bindings":report.bindings,"calibrations":report.calibrations,"comparisons":report.comparisons}),
-        )?,
+        &serde_json::json!({"bindings":report.bindings,"calibrations":report.calibrations,"comparisons":report.comparisons}),
     )?;
-    output.write_all(b"</pre><h2>Source observations</h2>")?;
+    output.write_all(b"<h2>Source observations</h2>")?;
     for event in &report.events {
-        write!(output, "<details id=\"event-{}\"><summary>", event.identity)?;
-        html_report::escaped(
-            output,
-            &format!(
-                "{} record {} {}",
-                event.event.source, event.event.packet, event.event.kind
-            ),
-        )?;
-        output.write_all(b"</summary><pre>")?;
-        html_report::escaped(output, &serde_json::to_string_pretty(event)?)?;
-        output.write_all(b"</pre></details>")?;
+        write_html_event(event, Some(&event.identity), output)?;
     }
     html_report::end(output)?;
     Ok(())

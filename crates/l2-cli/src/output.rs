@@ -22,11 +22,6 @@ impl<W> BoundedWriter<W> {
         self.written
     }
 
-    #[must_use]
-    pub const fn new(inner: W, limit: usize) -> Self {
-        Self::named(inner, limit, "survey JSON")
-    }
-
     /// Create a bounded writer with a precise artifact name for diagnostics
     #[must_use]
     pub const fn named(inner: W, limit: usize, artifact: &'static str) -> Self {
@@ -66,18 +61,43 @@ impl<W: Write> Write for BoundedWriter<W> {
     }
 }
 
-pub fn write_json<T: serde::Serialize>(
-    value: &T,
+pub fn write_json_line(
+    value: &impl serde::Serialize,
+    output: &mut impl Write,
+) -> Result<(), Box<dyn Error>> {
+    serde_json::to_writer(&mut *output, value)?;
+    writeln!(output)?;
+    Ok(())
+}
+
+pub fn write_json_pretty(
+    value: &(impl serde::Serialize + ?Sized),
+    output: &mut impl Write,
+) -> Result<(), Box<dyn Error>> {
+    serde_json::to_writer_pretty(&mut *output, value)?;
+    writeln!(output)?;
+    Ok(())
+}
+
+pub fn write_bounded(
+    output: &mut impl Write,
+    limit: usize,
+    artifact: &'static str,
+    render: impl FnOnce(&mut BoundedWriter<Vec<u8>>) -> Result<(), Box<dyn Error>>,
+) -> Result<(), Box<dyn Error>> {
+    // Include the final newline in the limit before publishing any document bytes
+    let mut document = BoundedWriter::named(Vec::new(), limit, artifact);
+    render(&mut document)?;
+    output.write_all(&document.inner)?;
+    Ok(())
+}
+
+pub fn write_json(
+    value: &impl serde::Serialize,
     output: &mut impl Write,
     limit: usize,
 ) -> Result<(), Box<dyn Error>> {
-    // Complete the bounded document before publishing any bytes to the destination
-    let mut document = Vec::new();
-    {
-        let mut bounded = BoundedWriter::new(&mut document, limit);
-        serde_json::to_writer(&mut bounded, value)?;
-        bounded.write_all(b"\n")?;
-    }
-    output.write_all(&document)?;
-    Ok(())
+    write_bounded(output, limit, "survey JSON", |doc| {
+        write_json_line(value, doc)
+    })
 }

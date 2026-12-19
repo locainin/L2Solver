@@ -1,6 +1,6 @@
 //! Read-only developer diagnostics built on production parsers and limits
 
-use crate::{bounded_json, input};
+use crate::{bounded_json, input, output::write_json_pretty};
 use l2_cli::arguments::dev::{self, DevCommand, DevDecodeCommand};
 use l2_io::{LinkIo, ReplayLink};
 use std::{error::Error, io::Read, io::Write, path::Path};
@@ -10,13 +10,13 @@ const MAX_DEV_INPUT_BYTES: u64 = 1024 * 1024;
 pub fn run(command: &DevCommand, output: &mut impl Write) -> Result<(), Box<dyn Error>> {
     // Developer commands reuse production parsers and never add transmit authority
     match command {
-        DevCommand::Catalog => write_json(output, l2_audit::catalog()),
+        DevCommand::Catalog => write_json_pretty(l2_audit::catalog(), output),
         DevCommand::ShowPlan { report } => {
             let document = read_json(report)?;
             let plan = document
                 .get("plan")
                 .ok_or("report does not contain a plan")?;
-            write_json(output, plan)
+            write_json_pretty(plan, output)
         }
         DevCommand::Decode(command) => decode(command, output),
         DevCommand::Capture(dev::CaptureCommand::Frames { capture }) => {
@@ -26,7 +26,7 @@ pub fn run(command: &DevCommand, output: &mut impl Write) -> Result<(), Box<dyn 
         DevCommand::Canary(dev::CanaryCommand::Length { file }) => canary_length(file, output),
         DevCommand::Helper(dev::HelperCommand::Decode { file }) => helper(file, output),
         DevCommand::Json(dev::JsonCommand::Pretty { file }) => {
-            write_json(output, &read_json(file)?)
+            write_json_pretty(&read_json(file)?, output)
         }
         #[cfg(feature = "dev-fixtures")]
         DevCommand::Fixture(dev::FixtureCommand::Inspect { name }) => fixture(name, output),
@@ -36,15 +36,6 @@ pub fn run(command: &DevCommand, output: &mut impl Write) -> Result<(), Box<dyn 
 
 fn read_json(path: &Path) -> Result<serde_json::Value, Box<dyn Error>> {
     bounded_json::read(input::regular(path)?, MAX_DEV_INPUT_BYTES)
-}
-
-fn write_json(
-    output: &mut impl Write,
-    value: &(impl serde::Serialize + ?Sized),
-) -> Result<(), Box<dyn Error>> {
-    serde_json::to_writer_pretty(&mut *output, value)?;
-    writeln!(output)?;
-    Ok(())
 }
 
 fn decode(command: &DevDecodeCommand, output: &mut impl Write) -> Result<(), Box<dyn Error>> {
@@ -85,7 +76,7 @@ fn capture_frames(path: &Path, output: &mut impl Write) -> Result<(), Box<dyn Er
 fn policy_dump(path: &Path, output: &mut impl Write) -> Result<(), Box<dyn Error>> {
     let policy: l2_audit::Policy = bounded_json::read(input::regular(path)?, 65_536)?;
     policy.validate()?;
-    write_json(output, &policy)
+    write_json_pretty(&policy, output)
 }
 
 fn canary_length(path: &Path, output: &mut impl Write) -> Result<(), Box<dyn Error>> {

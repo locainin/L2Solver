@@ -2,7 +2,9 @@
 
 #[cfg(feature = "live")]
 use crate::completion::LiveCaptureQuality;
-use crate::{arguments::ReportOptions, output as output_limits, presentation::Presentation};
+use crate::{
+    arguments::ReportOptions, output as output_limits, presentation::Presentation, render,
+};
 use serde::Serialize;
 use std::{error::Error, io::Write};
 use wifi_discovery::{ObservationStatus, Survey};
@@ -245,7 +247,7 @@ fn write_findings(
         writeln!(
             output,
             "         BSSID     {}",
-            display_mac(finding.bssid().octets())
+            render::HexColon(&finding.bssid().octets())
         )?;
         if options.evidence {
             writeln!(
@@ -270,8 +272,8 @@ fn write_attack_surface(
         writeln!(
             output,
             "AP {}  SSID {}  channel {:?}  security {:?}",
-            display_mac(access_point.bssid().octets()),
-            display_bytes(access_point.ssid().unwrap_or_default()),
+            render::HexColon(&access_point.bssid().octets()),
+            access_point.ssid().unwrap_or_default().escape_ascii(),
             access_point.channel(),
             access_point.security()
         )?;
@@ -343,11 +345,11 @@ fn write_inventory(
         writeln!(
             output,
             "ap={} ssid={} ssid_conflict={} ssid_inconsistent={} channel={:?} channel_changed={} security={:?} security_inconsistent={} pmf_capable={} pmf_required={} wps={}",
-            display_mac(access_point.bssid().octets()),
-            display_bytes(access_point.ssid().unwrap_or_default()),
+            render::HexColon(&access_point.bssid().octets()),
+            access_point.ssid().unwrap_or_default().escape_ascii(),
             access_point
                 .ssid_conflict()
-                .map_or_else(|| "-".into(), display_bytes),
+                .map_or_else(|| "-".into(), |bytes| bytes.escape_ascii().to_string()),
             access_point.ssid_inconsistent(),
             access_point.channel(),
             access_point.channel_changed(),
@@ -362,10 +364,10 @@ fn write_inventory(
         writeln!(
             output,
             "station={} associated_bssid={} association_changed={} frames={}",
-            display_mac(station.address().octets()),
+            render::HexColon(&station.address().octets()),
             station.associated_bssid().map_or_else(
                 || String::from("-"),
-                |address| display_mac(address.octets()),
+                |address| render::HexColon(&address.octets()).to_string(),
             ),
             station.association_changed(),
             station.frames()
@@ -437,7 +439,7 @@ fn write_evidence(
         writeln!(
             output,
             "  {id} BSSID={} packets={packets:?}",
-            display_mac(bssid)
+            render::HexColon(&bssid)
         )?;
     }
     if rows == 0 {
@@ -448,20 +450,4 @@ fn write_evidence(
         "  Keep the original capture as authoritative packet evidence"
     )?;
     Ok(())
-}
-
-fn display_bytes(bytes: &[u8]) -> String {
-    let mut output = String::new();
-    // ASCII escaping blocks terminal control sequences from wireless identifiers
-    for byte in bytes {
-        for escaped in std::ascii::escape_default(*byte) {
-            output.push(char::from(escaped));
-        }
-    }
-    output
-}
-
-fn display_mac(octets: [u8; 6]) -> String {
-    let [first, second, third, fourth, fifth, sixth] = octets;
-    format!("{first:02x}:{second:02x}:{third:02x}:{fourth:02x}:{fifth:02x}:{sixth:02x}")
 }

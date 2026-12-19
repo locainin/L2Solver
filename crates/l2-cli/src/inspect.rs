@@ -112,12 +112,7 @@ fn write_network(network: &NetworkEnvelope<'_>, output: &mut impl Write) -> io::
             network.protocol(),
             cooked.address_length()
         )?;
-        for (index, byte) in cooked.address().iter().enumerate() {
-            if index != 0 {
-                write!(output, ":")?;
-            }
-            write!(output, "{byte:02x}")?;
-        }
+        write!(output, "{}", render::HexColon(cooked.address()))?;
         if let Some(ifindex) = cooked.interface_index() {
             write!(output, " ifindex={ifindex}")?;
         }

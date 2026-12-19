@@ -148,21 +148,15 @@ fn render(
     format: FieldFormat,
     output: &mut impl Write,
 ) -> Result<(), Box<dyn Error>> {
-    if format == FieldFormat::Csv {
-        csv::write(report, output)?;
-    } else if format == FieldFormat::Json {
-        serde_json::to_writer(&mut *output, report)?;
-        writeln!(output)?;
-    } else if format == FieldFormat::Html {
-        let mut text = Vec::new();
-        write_text(report, &mut text)?;
-        crate::html_report::begin(output, "Saved packet fields")?;
-        output.write_all(b"<pre>")?;
-        crate::html_report::escaped(output, std::str::from_utf8(&text)?)?;
-        output.write_all(b"</pre>")?;
-        crate::html_report::end(output)?;
-    } else {
-        write_text(report, output)?;
+    match format {
+        FieldFormat::Csv => csv::write(report, output)?,
+        FieldFormat::Json => crate::output::write_json_line(report, output)?,
+        FieldFormat::Html => {
+            crate::html_report::begin(output, "Saved packet fields")?;
+            crate::html_report::write_pre_from(output, |text| write_text(report, text))?;
+            crate::html_report::end(output)?;
+        }
+        FieldFormat::Text => write_text(report, output)?,
     }
     Ok(())
 }

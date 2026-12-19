@@ -132,6 +132,8 @@ fn html_bounds_associations_json_observations() -> Result<(), Box<dyn Error>> {
     assert!(html.contains("192.0.2.1"));
     assert!(!html.contains("192.0.2.3"));
     assert!(html.contains("header_associations_omitted"));
+    assert!(html.contains("<details><summary>capture record 1 packet_tcp</summary><pre>"));
+    assert!(html.contains("</pre></details>"));
     let output = run(
         &[
             "review",

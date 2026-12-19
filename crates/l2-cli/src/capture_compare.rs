@@ -98,27 +98,21 @@ pub fn run(options: &CaptureCompareOptions, output: &mut impl Write) -> Result<(
         interpretation: "This report describes selected captured bytes only; it does not infer encryption, concealment, or intent",
     };
 
-    let mut document = Vec::new();
-    {
-        let mut bounded = output::BoundedWriter::named(
-            &mut document,
-            MAX_COMPARISON_REPORT_BYTES,
-            "capture comparison report",
-        );
-        match options.format {
-            OutputFormat::Text => write_text(&report, &mut bounded)?,
-            OutputFormat::Json => {
-                serde_json::to_writer(&mut bounded, &report)?;
-                bounded.write_all(b"\n")?;
+    output::write_bounded(
+        output,
+        MAX_COMPARISON_REPORT_BYTES,
+        "capture comparison report",
+        |bounded| {
+            match options.format {
+                OutputFormat::Text => write_text(&report, bounded)?,
+                OutputFormat::Json => output::write_json_line(&report, bounded)?,
+                OutputFormat::Html => {
+                    return Err("capture comparison format must be text or json".into());
+                }
             }
-            OutputFormat::Html => {
-                return Err("capture comparison format must be text or json".into());
-            }
-        }
-        bounded.flush()?;
-    }
-    output.write_all(&document)?;
-    Ok(())
+            Ok(())
+        },
+    )
 }
 
 fn read_selected_packets(

@@ -500,36 +500,34 @@ fn carrier_discover_defaults_text() -> Result<(), Box<dyn Error>> {
     Ok(())
 }
 
+fn result_views(args: &[&str]) -> Result<(String, Value, String), Box<dyn Error>> {
+    let read = |flags: &[&str]| -> Result<_, Box<dyn Error>> {
+        let output = run(&[args, flags].concat(), b"")?;
+        assert!(output.status.success(), "{args:?} {flags:?}: {output:?}");
+        Ok(output.stdout)
+    };
+    // Omitting the format exercises the default text view for each page
+    let text = String::from_utf8(read(&[])?)?;
+    let json = serde_json::from_slice(&read(&["--format", "json"])?)?;
+    let html = String::from_utf8(read(&["--format", "html"])?)?;
+    assert!(html.starts_with("<!doctype html>"));
+    assert!(html.contains("<pre>"));
+    assert!(html.ends_with("</pre></body></html>\n"));
+    Ok((text, json, html))
+}
+
 #[test]
 fn carrier_results_publish_list_candidates() -> Result<(), Box<dyn Error>> {
     let directory = tempfile::tempdir()?;
     let fixture = carrier_results_fixture(directory.path())?;
     let results_arg = path_arg(&fixture.result_directory)?;
-    let listed = run(
-        &["carrier-results", "list", results_arg, "--limit", "1"],
-        b"",
-    )?;
-    assert!(listed.status.success());
-    let listing_text = String::from_utf8(listed.stdout)?;
+    let (listing_text, listing, listed_html) =
+        result_views(&["carrier-results", "list", results_arg, "--limit", "1"])?;
     assert!(listing_text.contains("candidate 0"));
     assert!(listing_text.contains("parameter combinations"));
     assert!(!listing_text.contains("SHA-256"));
     assert!(!listing_text.contains("SHA-256="));
 
-    let listed_json = run(
-        &[
-            "carrier-results",
-            "list",
-            results_arg,
-            "--limit",
-            "1",
-            "--format",
-            "json",
-        ],
-        b"",
-    )?;
-    assert!(listed_json.status.success());
-    let listing: Value = serde_json::from_slice(&listed_json.stdout)?;
     assert_eq!(listing.pointer("/page/rows/0/id"), Some(&json!(0)));
     assert_eq!(listing.pointer("/page/next_after"), Some(&json!(0)));
     assert!(listing.pointer("/summary/plan_sha256").is_some());
@@ -539,6 +537,10 @@ fn carrier_results_publish_list_candidates() -> Result<(), Box<dyn Error>> {
             .pointer("/page/rows/0/discovery/output_sha256")
             .is_some()
     );
+
+    assert!(listed_html.contains("<title>Carrier discovery candidates</title>"));
+    assert!(listed_html.contains("candidate 0:"));
+    assert!(listed_html.contains("use cursor 0 for the next page"));
     Ok(())
 }
 
@@ -554,56 +556,20 @@ fn carrier_results_sources_exact_mappings() -> Result<(), Box<dyn Error>> {
 }
 
 fn assert_carrier_result_detail_formats(results_arg: &str) -> Result<(), Box<dyn Error>> {
-    let shown = run(
-        &[
-            "carrier-results",
-            "show",
-            results_arg,
-            "0",
-            "--partition",
-            "discovery",
-            "--format",
-            "json",
-        ],
-        b"",
-    )?;
-    assert!(shown.status.success());
-    let detail: Value = serde_json::from_slice(&shown.stdout)?;
+    let (shown_text, detail, shown_html) = result_views(&[
+        "carrier-results",
+        "show",
+        results_arg,
+        "0",
+        "--partition",
+        "discovery",
+    ])?;
     assert_eq!(detail.pointer("/runs/rows/0/text"), Some(&json!("EARLY")));
 
-    let shown_html = run(
-        &[
-            "carrier-results",
-            "show",
-            results_arg,
-            "0",
-            "--partition",
-            "discovery",
-            "--format",
-            "html",
-        ],
-        b"",
-    )?;
-    assert!(shown_html.status.success());
-    let shown_html = String::from_utf8(shown_html.stdout)?;
-    assert!(shown_html.contains("<!doctype html>"));
     assert!(shown_html.contains("candidate 0"));
     assert!(shown_html.contains("source-bit map"));
     assert!(!shown_html.contains("SHA-256"));
 
-    let shown_text = run(
-        &[
-            "carrier-results",
-            "show",
-            results_arg,
-            "0",
-            "--partition",
-            "discovery",
-        ],
-        b"",
-    )?;
-    assert!(shown_text.status.success());
-    let shown_text = String::from_utf8(shown_text.stdout)?;
     assert!(shown_text.contains("candidate 0"));
     assert!(shown_text.contains("printable run"));
 
@@ -611,42 +577,24 @@ fn assert_carrier_result_detail_formats(results_arg: &str) -> Result<(), Box<dyn
 }
 
 fn assert_carrier_result_source_receipt(results_arg: &str) -> Result<(), Box<dyn Error>> {
-    let sources = run(
-        &[
-            "carrier-results",
-            "sources",
-            results_arg,
-            "--after-sample-id",
-            "0",
-            "--limit",
-            "1",
-        ],
-        b"",
-    )?;
-    assert!(sources.status.success());
-    let sources = String::from_utf8(sources.stdout)?;
+    let (sources, source_report, sources_html) = result_views(&[
+        "carrier-results",
+        "sources",
+        results_arg,
+        "--after-sample-id",
+        "0",
+        "--limit",
+        "1",
+    ])?;
     assert!(sources.contains("source receipt"));
     assert!(sources.contains("partition=Discovery"));
     assert!(sources.contains("offset=54"));
     assert!(!sources.contains("SHA-256="));
 
-    let sources_json = run(
-        &[
-            "carrier-results",
-            "sources",
-            results_arg,
-            "--after-sample-id",
-            "0",
-            "--limit",
-            "1",
-            "--format",
-            "json",
-        ],
-        b"",
-    )?;
-    assert!(sources_json.status.success());
-    let source_report: Value = serde_json::from_slice(&sources_json.stdout)?;
     assert!(source_report.pointer("/page/rows/0/input_sha256").is_some());
+
+    assert!(sources_html.contains("<title>Carrier discovery source mappings</title>"));
+    assert!(sources_html.contains("<pre>source receipt sample "));
 
     Ok(())
 }

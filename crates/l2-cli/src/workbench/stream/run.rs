@@ -5,7 +5,9 @@ use super::{
     model::{Manifest, Receipt},
     pages, source,
 };
-use crate::{arguments::OutputFormat, input, publish};
+use crate::{
+    arguments::OutputFormat, input, publish, workbench::presentation::write_directory_summary,
+};
 use std::{error::Error, fs::File, io::Write, path::Path};
 
 pub(in crate::workbench) fn run(
@@ -44,33 +46,21 @@ pub(in crate::workbench) fn run(
             ),
         })
     })?;
-    write_receipt(output, format, directory, &receipt)?;
+    write_directory_summary(
+        output,
+        format,
+        "stream",
+        directory,
+        &receipt,
+        format_args!(
+            "Pages: {}; raw records retained: {}; analysis: {}; acquisition: unverified (authority={})",
+            receipt.pages,
+            completeness(receipt.raw_collection_complete),
+            completeness(receipt.analysis_complete),
+            receipt.acquisition_quality.authority
+        ),
+    )?;
     Ok(receipt.raw_collection_complete && receipt.analysis_complete)
-}
-
-fn write_receipt(
-    output: &mut impl Write,
-    format: OutputFormat,
-    directory: &Path,
-    receipt: &Receipt,
-) -> Result<(), Box<dyn Error>> {
-    match format {
-        OutputFormat::Json => serde_json::to_writer(output, receipt)?,
-        OutputFormat::Text => {
-            let path = directory.display().to_string();
-            writeln!(output, "Created stream directory: {}", path.escape_debug())?;
-            writeln!(
-                output,
-                "Pages: {}; raw records retained: {}; analysis: {}; acquisition: unverified (authority={})",
-                receipt.pages,
-                completeness(receipt.raw_collection_complete),
-                completeness(receipt.analysis_complete),
-                receipt.acquisition_quality.authority
-            )?;
-        }
-        OutputFormat::Html => return Err("directory summaries support only text or JSON".into()),
-    }
-    Ok(())
 }
 
 const fn completeness(complete: bool) -> &'static str {
