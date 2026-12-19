@@ -20,6 +20,13 @@ fn mac_zero_padded_lowercase_octets() -> Result<(), Box<dyn std::error::Error>> 
 }
 
 #[test]
+fn variable_length_addresses() {
+    assert_eq!(render::HexColon(&[]).to_string(), "");
+    assert_eq!(render::HexColon(&[0x0a]).to_string(), "0a");
+    assert_eq!(render::HexColon(&[1, 15, 255]).to_string(), "01:0f:ff");
+}
+
+#[test]
 fn rendering_propagates_output_capacity_errors() {
     let mut empty = [].as_mut_slice();
     assert!(render::bytes(&mut empty, b"x").is_err());
