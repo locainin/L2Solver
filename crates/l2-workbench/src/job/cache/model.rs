@@ -98,7 +98,7 @@ pub struct CacheStats {
     pub entries: u64,
     /// Stage, active, retired, and in-flight reserved bytes
     pub entry_bytes: u64,
-    /// Bytes above the configured limit because leases or checkpoints prevent eviction
+    /// Bytes above the configured limit, including any entries awaiting pruning
     pub over_limit_bytes: u64,
     /// Number of saved job checkpoints
     pub checkpoints: u64,
