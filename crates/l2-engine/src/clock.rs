@@ -1,4 +1,4 @@
-//! Monotonic time primitives used by deterministic engine tests
+//! Monotonic time for capture replay and deterministic event scheduling
 
 use std::{fmt, time::Duration};
 
@@ -124,13 +124,13 @@ impl fmt::Display for ClockError {
 
 impl std::error::Error for ClockError {}
 
-/// A manually advanced clock for deterministic state-machine tests
+/// A clock advanced explicitly by capture timestamps or a deterministic test
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
-pub struct FakeClock {
+pub struct ManualClock {
     now: MonoTime,
 }
 
-impl FakeClock {
+impl ManualClock {
     /// Construct a clock at the initial instant
     #[must_use]
     pub const fn new() -> Self {
@@ -174,7 +174,7 @@ pub trait Clock {
     fn now(&self) -> MonoTime;
 }
 
-impl Clock for FakeClock {
+impl Clock for ManualClock {
     fn now(&self) -> MonoTime {
         self.now
     }

@@ -1,6 +1,6 @@
 [workspace]
 members = ["crates/*", "xtask"]
-# Keep default local checks focused on Layer 2/Wireless crates; pass --workspace for forensic workbench tests
+# Run library tests for the offline workbench and wireless simulator with --workspace
 default-members = [
     "crates/l2-active",
     "crates/l2-active-cli",
@@ -24,7 +24,6 @@ default-members = [
     "crates/wifi-codecs",
     "crates/wifi-core",
     "crates/wifi-discovery",
-    "crates/wifi-lab",
     "crates/wifi-linux",
     "crates/wifi-radiotap",
     "xtask",

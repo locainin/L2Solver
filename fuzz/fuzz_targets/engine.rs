@@ -1,10 +1,10 @@
 #![no_main]
-use l2_engine::{EngineConfig, Event, EventEngine, FakeClock};
+use l2_engine::{EngineConfig, Event, EventEngine};
 use libfuzzer_sys::fuzz_target;
 
 // Input length bounds the workload even when cancellation or queue pressure occurs
 fuzz_target!(|data: &[u8]| {
-    let Ok(mut engine) = EventEngine::new(FakeClock::default(), EngineConfig::default()) else {
+    let Ok(mut engine) = EventEngine::with_default_clock(EngineConfig::default()) else {
         return;
     };
     let mut previous = 0;

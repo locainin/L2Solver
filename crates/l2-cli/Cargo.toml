@@ -75,6 +75,7 @@ tikv-jemallocator = { optional = true, version = "=0.7.0", default-features = fa
 [dev-dependencies]
 base64 = "0.23.1"
 crc32fast = "1.5.0"
+l2-io = { version = "=0.1.0", path = "../l2-io", features = ["test-support"] }
 png = "=0.18.1"
 rusqlite = "0.41.0"
 zip = { version = "=9.0.5", default-features = false }
