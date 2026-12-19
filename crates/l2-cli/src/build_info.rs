@@ -13,6 +13,7 @@ pub fn features() -> Vec<&'static str> {
     [
         ("daemon", cfg!(feature = "daemon")),
         ("dev-fixtures", cfg!(feature = "dev-fixtures")),
+        ("dev-tools", cfg!(feature = "dev-tools")),
         ("live", cfg!(feature = "live")),
         ("playbook", cfg!(feature = "playbook")),
         ("workbench", cfg!(feature = "workbench")),
