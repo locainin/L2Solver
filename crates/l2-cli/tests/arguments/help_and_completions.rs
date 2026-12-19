@@ -188,3 +188,33 @@ fn completions_generate_scripts_and_propagate_writer_errors() -> TestResult {
     assert!(arguments::generate_completions(CompletionShell::Bash, &mut ClosedWriter).is_err());
     Ok(())
 }
+
+#[test]
+fn unknown_options_never_open_a_matching_capture() -> TestResult {
+    let directory = tempfile::tempdir()?;
+    let run = |args: &[&str]| {
+        Command::new(env!("CARGO_BIN_EXE_l2solver"))
+            .current_dir(directory.path())
+            .args(args)
+            .output()
+    };
+    for exists in [false, true] {
+        if exists {
+            fs::write(directory.path().join("--formatt"), crate::captures::LLDP)?;
+        }
+        for command in ["assess", "inspect"] {
+            let output = run(&[command, "--formatt"])?;
+            assert_eq!(output.status.code(), Some(2), "{command} exists={exists}");
+            assert_eq!(output.stdout, b"", "{command} exists={exists}");
+            assert!(String::from_utf8(output.stderr)?.contains("--formatt"));
+        }
+    }
+    let output = run(&["assess", "--format", "json", "--", "--formatt"])?;
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    serde_json::from_slice::<serde_json::Value>(&output.stdout)?;
+    Ok(())
+}
