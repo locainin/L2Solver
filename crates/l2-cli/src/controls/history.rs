@@ -120,6 +120,13 @@ pub(super) fn read(path: &Path) -> Result<Frame, Box<dyn Error>> {
     Ok(parse::<Document>(&bounded_json::read_bytes(input::regular(path)?, LIMIT)?)?.resolve()?)
 }
 
+const fn check_order(before: u64, now: u64) -> Result<(), &'static str> {
+    if before >= now {
+        return Err("history requires increasing snapshot times");
+    }
+    Ok(())
+}
+
 impl History {
     pub fn read(path: &Path, current: &Frame) -> Result<Self, Box<dyn Error>> {
         // Pretty-printed reports can expand beyond the raw evidence ceiling
@@ -138,6 +145,10 @@ impl History {
             }
             _ => parse::<Document>(bytes)?.resolve()?,
         };
+        // Legacy evidence may lack a date on either side of a single comparison
+        if let (Some(before), Some(now)) = (frame.0.as_of, current.0.as_of) {
+            check_order(before, now)?;
+        }
         Ok(Self {
             frames: vec![frame],
             approved: None,
@@ -155,10 +166,13 @@ impl History {
             .collect::<Result<Vec<_>, _>>()?;
         let mut last = None;
         for (meta, _) in frames.iter().chain([current]) {
-            if meta.as_of <= last {
-                return Err("history requires increasing snapshot times");
+            let now = meta
+                .as_of
+                .ok_or("history requires increasing snapshot times")?;
+            if let Some(before) = last {
+                check_order(before, now)?;
             }
-            last = meta.as_of;
+            last = Some(now);
         }
         if series.approved_as_of.is_some()
             && !frames.iter().any(|(m, _)| m.as_of == series.approved_as_of)
