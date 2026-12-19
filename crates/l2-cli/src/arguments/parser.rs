@@ -198,7 +198,7 @@ enum TopCommand {
     #[command(hide = true)]
     Dev {
         #[command(subcommand)]
-        command: super::dev::RawDevCommand,
+        command: super::dev::DevCommand,
     },
     // Compatibility names remain parseable for one release but stay out of help
     #[command(hide = true)]
@@ -515,7 +515,7 @@ impl TopCommand {
             Self::Interfaces => Ok(Command::Interfaces),
             Self::Policy { command } => Ok(command.finish()),
             #[cfg(feature = "dev-tools")]
-            Self::Dev { command } => Ok(Command::Dev(command.finish())),
+            Self::Dev { command } => Ok(Command::Dev(command)),
             Self::Inspect(path) => Ok(Command::Inspect(path.capture)),
             Self::Relationships(path) => Ok(Command::Relationships(path.capture)),
             Self::Observe(path) => Ok(Command::Observe(path.capture)),
