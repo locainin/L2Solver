@@ -1,6 +1,9 @@
 //! Render bounded journal previews and links to retained evidence
 
-use crate::{arguments::OutputFormat, html_report};
+use crate::{
+    arguments::OutputFormat, html_report, output::write_json_line,
+    workbench::presentation::write_html_pre_json,
+};
 use l2_workbench::journal::{Entry, Journal, Overview};
 use std::{error::Error, io::Write};
 
@@ -22,28 +25,27 @@ fn render_snapshot(
     let summary = journal.overview()?;
     if format == OutputFormat::Html {
         html_report::begin(output, "L2Solver investigation")?;
-        output.write_all(b"<p>Checks, contradictions and unresolved models retain their original evidence. Ordering does not establish causation or malicious intent.</p><pre>")?;
-        html_report::escaped(output, &serde_json::to_string_pretty(&summary)?)?;
-        output.write_all(b"</pre>")?;
+        output.write_all(b"<p>Checks, contradictions and unresolved models retain their original evidence. Ordering does not establish causation or malicious intent.</p>")?;
+        write_html_pre_json(output, &summary)?;
         journal.visit_review(limit, |entry| write_html_entry(&entry, output))?;
         write_html_receipt_section(journal, output)?;
         html_report::end(output)?;
     } else {
         if format == OutputFormat::Json {
-            line(output, &summary)?;
+            write_json_line(&summary, output)?;
         } else {
             text_overview(output, &summary)?;
         }
         journal.visit_review(limit, |entry| {
             if format == OutputFormat::Json {
-                line(output, &entry)
+                write_json_line(&entry, output)
             } else {
                 text_entry(output, &entry)
             }
         })?;
         journal.visit_tool_receipts(None, None, |receipt| {
             if format == OutputFormat::Json {
-                line(output, &receipt)
+                write_json_line(&receipt, output)
             } else {
                 writeln!(
                     output,
@@ -114,9 +116,9 @@ pub fn write_html_entry(entry: &Entry, output: &mut impl Write) -> Result<(), Bo
         output,
         &format!("{}: {}", entry.conclusion, entry.hypothesis.title),
     )?;
-    output.write_all(b"</summary><pre>")?;
-    html_report::escaped(output, &serde_json::to_string_pretty(entry)?)?;
-    output.write_all(b"</pre><p>Full check history: journal checks ")?;
+    output.write_all(b"</summary>")?;
+    write_html_pre_json(output, entry)?;
+    output.write_all(b"<p>Full check history: journal checks ")?;
     html_report::escaped(output, &entry.id)?;
     output.write_all(b"</p></details>")?;
     Ok(())
@@ -140,11 +142,5 @@ pub fn write_html_receipt_section(
         Ok(())
     })?;
     output.write_all(b"</ul>")?;
-    Ok(())
-}
-
-fn line(output: &mut impl Write, value: &impl serde::Serialize) -> Result<(), Box<dyn Error>> {
-    serde_json::to_writer(&mut *output, value)?;
-    output.write_all(b"\n")?;
     Ok(())
 }

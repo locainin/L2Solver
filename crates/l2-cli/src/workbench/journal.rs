@@ -15,7 +15,6 @@ pub(super) use review::write_html_entry;
 use super::{input, load, read_bounded};
 use crate::arguments::{JournalArgs, JournalCommand};
 use l2_workbench::journal::{Journal, JournalOptions};
-use serde::Serialize;
 use std::{error::Error, io::Write, path::Path};
 
 pub(super) fn run(args: &JournalArgs, output: &mut impl Write) -> Result<bool, Box<dyn Error>> {
@@ -89,10 +88,4 @@ fn read_json<T: serde::de::DeserializeOwned>(
         input::regular(path)?,
         budget,
     )?)?)
-}
-
-fn line(output: &mut impl Write, value: &impl Serialize) -> Result<(), Box<dyn Error>> {
-    serde_json::to_writer(&mut *output, value)?;
-    output.write_all(b"\n")?;
-    Ok(())
 }
