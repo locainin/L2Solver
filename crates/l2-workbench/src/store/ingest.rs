@@ -107,7 +107,14 @@ impl Store {
         }
         // Keep the database and retained evidence rooted at their opened directories
         check_storage_locations(&self.directory, &self.sources)?;
-        let existing_sources = self.sources.file_bytes()?;
+        // Free space already reflects retained files. Only an absolute ceiling
+        // needs their logical lengths, including sparse files and orphans
+        let remaining = match ceiling {
+            Some(limit) => limit
+                .checked_sub(self.sources.file_bytes()?)
+                .ok_or_else(|| invalid("capture workspace byte limit exceeded"))?,
+            None => u64::MAX,
+        };
         let available = self
             .directory
             .available_bytes()?
@@ -117,7 +124,7 @@ impl Store {
         let transaction = self
             .connection
             .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
-        let workspace = Workspace::new(&transaction, available, existing_sources, ceiling)?;
+        let workspace = Workspace::new(&transaction, available, remaining)?;
         transaction.execute("INSERT INTO sources(label) VALUES(?1)", [label])?;
         let source = transaction.last_insert_rowid();
         let mut hash = Sha256::new();

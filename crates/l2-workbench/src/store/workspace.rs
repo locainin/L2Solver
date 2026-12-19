@@ -16,16 +16,10 @@ pub(super) struct Workspace {
     total: u64,
     page_size: u64,
     journal: u64,
-    existing_sources: u64,
 }
 
 impl Workspace {
-    pub fn new(
-        connection: &Connection,
-        available: u64,
-        existing_sources: u64,
-        ceiling: Option<u64>,
-    ) -> Result<Self> {
+    pub fn new(connection: &Connection, available: u64, remaining: u64) -> Result<Self> {
         let mode: String = connection.pragma_query_value(None, "journal_mode", |row| row.get(0))?;
         if mode != "delete" {
             return Err(invalid(
@@ -43,14 +37,13 @@ impl Workspace {
             .checked_mul(page_size + 8 + 2 * sector)
             .and_then(|size| size.checked_add(2 * sector))
             .ok_or_else(|| invalid("workspace journal size overflow"))?;
-        let total = database
-            .saturating_add(existing_sources)
-            .saturating_add(workspace_capacity(available));
+        // Existing database pages count toward the ceiling but require no new allocation
         let workspace = Self {
-            total: ceiling.map_or(total, |limit| total.min(limit)),
+            total: database
+                .saturating_add(workspace_capacity(available))
+                .min(remaining),
             page_size,
             journal,
-            existing_sources,
         };
         workspace.admit(connection, 0)?;
         Ok(workspace)
@@ -60,7 +53,6 @@ impl Workspace {
         let pages = self
             .total
             .checked_sub(self.journal)
-            .and_then(|remaining| remaining.checked_sub(self.existing_sources))
             .and_then(|remaining| remaining.checked_sub(source))
             // One statement journal can retain a copy of each database page
             .map(|remaining| (remaining / (2 * self.page_size + 4)).min(MAX_DATABASE_PAGES))

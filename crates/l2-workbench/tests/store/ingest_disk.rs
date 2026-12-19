@@ -170,8 +170,10 @@ fn orphan_headroom_and_wal_rejection() -> TestResult {
     let tmp = tempfile::tempdir()?;
     let mut store = Store::create(tmp.path(), Options::default())?;
     let orphan = tmp.path().join("sources").join("orphan.pcap");
-    fs::write(&orphan, vec![0x5a; 4_100_000])?;
+    // Absolute ceilings charge logical length even when the orphan is sparse
+    fs::File::create_new(&orphan)?.set_len(4_100_000)?;
     let short = capture(1);
+    assert!(ingest_budget(&mut store, short.as_slice(), u64::MAX, 1).is_err());
     let err = ingest_budget(
         &mut store,
         Cursor::new(&short),
@@ -206,5 +208,41 @@ fn orphan_headroom_and_wal_rejection() -> TestResult {
     );
     assert_eq!(s2.inventory()?.sources, 0);
     assert_eq!(fs::read_dir(tmp2.path().join("sources"))?.count(), 0);
+    Ok(())
+}
+
+#[cfg(unix)]
+#[test]
+fn uncapped_ingest_skips_source_listing() -> TestResult {
+    use std::os::unix::fs::PermissionsExt;
+
+    let tmp = tempfile::tempdir()?;
+    let mut store = Store::create(tmp.path(), Options::default())?;
+    store.ingest("first.pcap", Cursor::new(capture(1)))?;
+
+    // Allow publication by name while denying directory enumeration
+    let sources = tmp.path().join("sources");
+    let permissions = fs::metadata(&sources)?.permissions();
+    fs::set_permissions(&sources, fs::Permissions::from_mode(0o300))?;
+    let second = store.ingest("second.pcap", Cursor::new(capture(2)));
+    fs::set_permissions(&sources, permissions)?;
+    assert_eq!(second?.packets, 2);
+    assert_eq!(store.inventory()?.sources, 2);
+    store.verify_sources()?;
+    Ok(())
+}
+
+#[test]
+fn workspace_capacity_extremes() -> TestResult {
+    use super::super::Workspace;
+
+    let tmp = tempfile::tempdir()?;
+    let store = Store::create(tmp.path(), Options::default())?;
+    let connection = &store.connection;
+    // Without free space even the current database cannot reserve its journals
+    assert!(Workspace::new(connection, 0, u64::MAX).is_err());
+    Workspace::new(connection, u64::MAX, u64::MAX)?;
+    // A nearly exhausted absolute limit must still constrain abundant free space
+    assert!(Workspace::new(connection, u64::MAX, 1).is_err());
     Ok(())
 }
