@@ -29,12 +29,12 @@ const EXAMPLES: &str = r"Examples:
   l2solver refine unknown.bin --dry-run
   l2solver cache stats
   l2solver completions bash
-  l2solver inspect traffic.pcapng
+  l2solver capture inspect traffic.pcapng
   l2solver workbench --help";
 #[cfg(not(feature = "workbench"))]
 const EXAMPLES: &str = r"Examples:
   l2solver completions bash
-  l2solver inspect traffic.pcapng";
+  l2solver capture inspect traffic.pcapng";
 
 #[cfg(feature = "workbench")]
 const INCOMPLETE: &str = "Assessment, collection, export, or workbench result is incomplete";
@@ -50,7 +50,7 @@ fn root_help() -> String {
     format!(
         r"{EXAMPLES}
 
-Use -- before a capture filename starting with -, for example l2solver inspect -- -trace.pcap
+Use -- before a capture filename starting with -, for example l2solver capture inspect -- -trace.pcap
 Run l2solver version --features to see which optional features this binary includes.
 
 Exit status:
@@ -150,8 +150,6 @@ enum TopCommand {
         #[arg(value_enum, value_name = "SHELL")]
         shell: CompletionShell,
     },
-    /// Decode captured frames and inspect protocol details
-    Inspect(CapturePath),
     /// Show MAC/IP, ARP, DNS, and transport relationships in one capture
     Relationships(CapturePath),
     /// Assess an offline capture or a bounded live interface
@@ -192,7 +190,9 @@ enum TopCommand {
         #[command(subcommand)]
         command: RawDevCommand,
     },
-    // Compatibility names remain parseable for one release but stay out of help
+    // Older scripts can keep using these names without duplicating the public commands
+    #[command(hide = true)]
+    Inspect(CapturePath),
     #[command(hide = true)]
     Survey(AssessmentArgs),
     #[command(hide = true)]
