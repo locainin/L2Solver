@@ -1,5 +1,42 @@
 use super::{CapturePaths, EXTENDED, WIRED, run};
-use std::{error::Error, fs};
+use std::{collections::BTreeMap, error::Error, fs, io};
+
+#[test]
+fn check_verifies_metadata_without_writes() -> Result<(), Box<dyn Error>> {
+    let files = CapturePaths::new()?;
+    let plan = format!(
+        "version = 1\nresume = true\nplan_output = 'schedule.json'\nmanifest = 'run.json'\nsummary = 'run.html'\n{WIRED}"
+    );
+    fs::write(files.path("plan.toml"), &plan)?;
+    let contents = || {
+        fs::read_dir(files.path(""))?
+            .map(|entry| {
+                let entry = entry?;
+                Ok((entry.file_name(), fs::read(entry.path())?))
+            })
+            .collect::<io::Result<BTreeMap<_, _>>>()
+    };
+    let check = |code| -> Result<(), Box<dyn Error>> {
+        let before = contents()?;
+        run(&files, &plan, true, code)?;
+        assert_eq!(contents()?, before);
+        Ok(())
+    };
+    check(0)?;
+    run(&files, &plan, false, 0)?;
+    check(0)?;
+    for name in ["schedule.json", "run.json", "run.html"] {
+        let path = files.path(name);
+        let original = fs::read(&path)?;
+        // Keep the length unchanged to exercise the byte comparison
+        let mut changed = original.clone();
+        *changed.first_mut().ok_or("empty metadata")? ^= 1;
+        fs::write(&path, changed)?;
+        check(1)?;
+        fs::write(path, original)?;
+    }
+    Ok(())
+}
 
 #[test]
 fn scheduled_plan_is_immutable() -> Result<(), Box<dyn Error>> {
