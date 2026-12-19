@@ -1,13 +1,13 @@
-"""The challenge matrix accepts only observed resource and output evidence."""
+"""The memory matrix accepts only observed resource and output evidence."""
 
 from copy import deepcopy
 
 import pytest
 
-from benchmarks.runner.memory_qualification import assess_challenge_trial
+from benchmarks.runner.memory_qualification import assess_memory_trial
 
 
-def make_challenge_trial():
+def make_memory_trial():
     artifacts = [
         {"file": f"artifact-{index}", "sha256": f"{index:064x}", "byte_length": index, "origins": []}
         for index in range(1, 4)
@@ -58,8 +58,8 @@ def make_challenge_trial():
 
 
 @pytest.fixture
-def challenge_trial():
-    return make_challenge_trial()
+def memory_trial():
+    return make_memory_trial()
 
 
 def identities(trial):
@@ -67,24 +67,24 @@ def identities(trial):
             for item in trial["output"]["artifacts"]]
 
 
-def test_partial_capture_with_exact_artifacts_and_measured_limits_is_accepted(challenge_trial):
-    result = assess_challenge_trial(challenge_trial, identities(challenge_trial), jobs=4, expected_cases=3)
+def test_partial_capture_with_exact_artifacts_and_measured_limits_is_accepted(memory_trial):
+    result = assess_memory_trial(memory_trial, identities(memory_trial), jobs=4, expected_cases=3)
     assert result == {"accepted": True, "failures": []}
 
 
 @pytest.mark.parametrize(("cases", "artifact_count"), [(1, 1), (2, 2), (7, 5)])
-def test_trial_accepts_different_caller_supplied_workloads(challenge_trial, cases, artifact_count):
+def test_trial_accepts_different_caller_supplied_workloads(memory_trial, cases, artifact_count):
     artifacts = [
         {"file": f"artifact-{index}", "sha256": f"{index:064x}", "byte_length": index, "origins": []}
         for index in range(1, artifact_count + 1)
     ]
-    challenge_trial["output"]["artifacts"] = artifacts
-    challenge_trial["output"]["artifact_count"] = artifact_count
-    evidence = challenge_trial["output"]["coverage"]["evidence"]
+    memory_trial["output"]["artifacts"] = artifacts
+    memory_trial["output"]["artifact_count"] = artifact_count
+    evidence = memory_trial["output"]["coverage"]["evidence"]
     evidence.update(selected_cases=cases, retained_cases=cases)
-    memory = challenge_trial["progress"]["memory_admission"]
+    memory = memory_trial["progress"]["memory_admission"]
     memory.update(peak_active_cases=min(2, cases), admitted_cases=cases)
-    result = assess_challenge_trial(challenge_trial, identities(challenge_trial), jobs=4, expected_cases=cases)
+    result = assess_memory_trial(memory_trial, identities(memory_trial), jobs=4, expected_cases=cases)
     assert result == {"accepted": True, "failures": []}
 
 
@@ -105,44 +105,44 @@ def test_trial_accepts_different_caller_supplied_workloads(challenge_trial, case
         (("oracle", "accepted"), False, "oracle"),
     ],
 )
-def test_missing_or_failed_required_evidence_is_not_accepted(challenge_trial, path, value, failure):
-    part = challenge_trial
+def test_missing_or_failed_required_evidence_is_not_accepted(memory_trial, path, value, failure):
+    part = memory_trial
     for name in path[:-1]:
         part = part[name]
     part[path[-1]] = value
-    result = assess_challenge_trial(challenge_trial, identities(challenge_trial), jobs=4, expected_cases=3)
+    result = assess_memory_trial(memory_trial, identities(memory_trial), jobs=4, expected_cases=3)
     assert not result["accepted"]
     assert failure in result["failures"]
 
 
-def test_artifact_identity_change_is_rejected(challenge_trial):
-    expected = identities(challenge_trial)
-    challenge_trial["output"]["artifacts"][0]["sha256"] = "f" * 64
-    result = assess_challenge_trial(challenge_trial, expected, jobs=4, expected_cases=3)
+def test_artifact_identity_change_is_rejected(memory_trial):
+    expected = identities(memory_trial)
+    memory_trial["output"]["artifacts"][0]["sha256"] = "f" * 64
+    result = assess_memory_trial(memory_trial, expected, jobs=4, expected_cases=3)
     assert "artifact_identities" in result["failures"]
 
 
-def test_oom_or_tool_failure_is_not_a_partial_success(challenge_trial):
-    challenge_trial["cgroup_receipt"]["exit_code"] = 1
-    result = assess_challenge_trial(challenge_trial, identities(challenge_trial), jobs=4, expected_cases=3)
+def test_oom_or_tool_failure_is_not_a_partial_success(memory_trial):
+    memory_trial["cgroup_receipt"]["exit_code"] = 1
+    result = assess_memory_trial(memory_trial, identities(memory_trial), jobs=4, expected_cases=3)
     assert "exit_status" in result["failures"]
 
 
-def test_changed_inherited_limits_are_not_treated_as_one_stable_trial(challenge_trial):
-    challenge_trial["cgroup_receipt"]["cgroup"]["hierarchy_after"]["effective_visible_max_bytes"] = 268435456
-    result = assess_challenge_trial(challenge_trial, identities(challenge_trial), jobs=4, expected_cases=3)
+def test_changed_inherited_limits_are_not_treated_as_one_stable_trial(memory_trial):
+    memory_trial["cgroup_receipt"]["cgroup"]["hierarchy_after"]["effective_visible_max_bytes"] = 268435456
+    result = assess_memory_trial(memory_trial, identities(memory_trial), jobs=4, expected_cases=3)
     assert "cgroup_hierarchy" in result["failures"]
 
 
-def test_missing_artifact_oracle_does_not_qualify(challenge_trial):
-    challenge_trial["oracle"] = None
-    result = assess_challenge_trial(challenge_trial, identities(challenge_trial), jobs=4, expected_cases=3)
+def test_missing_artifact_oracle_does_not_qualify(memory_trial):
+    memory_trial["oracle"] = None
+    result = assess_memory_trial(memory_trial, identities(memory_trial), jobs=4, expected_cases=3)
     assert "oracle" in result["failures"]
 
 
-def test_exit_and_manifest_status_must_agree(challenge_trial):
-    challenge_trial["output"]["export_status"] = "complete"
-    result = assess_challenge_trial(challenge_trial, identities(challenge_trial), jobs=4, expected_cases=3)
+def test_exit_and_manifest_status_must_agree(memory_trial):
+    memory_trial["output"]["export_status"] = "complete"
+    result = assess_memory_trial(memory_trial, identities(memory_trial), jobs=4, expected_cases=3)
     assert "exit_status" in result["failures"]
 
 
@@ -154,44 +154,44 @@ def test_exit_and_manifest_status_must_agree(challenge_trial):
         (("output", "coverage", "evidence", "omitted_cases"), "case_coverage"),
     ],
 )
-def test_boolean_values_are_not_numeric_measurements(challenge_trial, path, failure):
-    part = challenge_trial
+def test_boolean_values_are_not_numeric_measurements(memory_trial, path, failure):
+    part = memory_trial
     for name in path[:-1]:
         part = part[name]
     part[path[-1]] = False
-    result = assess_challenge_trial(challenge_trial, identities(challenge_trial), jobs=4, expected_cases=3)
+    result = assess_memory_trial(memory_trial, identities(memory_trial), jobs=4, expected_cases=3)
     assert failure in result["failures"]
 
 
-def test_absent_process_status_is_not_accepted(challenge_trial):
-    del challenge_trial["cgroup_receipt"]["status"]
-    result = assess_challenge_trial(challenge_trial, identities(challenge_trial), jobs=4, expected_cases=3)
+def test_absent_process_status_is_not_accepted(memory_trial):
+    del memory_trial["cgroup_receipt"]["status"]
+    result = assess_memory_trial(memory_trial, identities(memory_trial), jobs=4, expected_cases=3)
     assert "exit_status" in result["failures"]
 
 
-def test_admitted_peak_cannot_exceed_the_reported_pool_size(challenge_trial):
-    challenge_trial["progress"]["recovery_worker_pool_size"] = 1
-    result = assess_challenge_trial(challenge_trial, identities(challenge_trial), jobs=4, expected_cases=3)
+def test_admitted_peak_cannot_exceed_the_reported_pool_size(memory_trial):
+    memory_trial["progress"]["recovery_worker_pool_size"] = 1
+    result = assess_memory_trial(memory_trial, identities(memory_trial), jobs=4, expected_cases=3)
     assert "memory_admission" in result["failures"]
 
 
 @pytest.mark.parametrize("expected_cases", [None, True, 0, -1, 1.5, 2, 4])
-def test_case_coverage_requires_the_caller_supplied_positive_count(challenge_trial, expected_cases):
-    result = assess_challenge_trial(
-        challenge_trial, identities(challenge_trial), jobs=4, expected_cases=expected_cases,
+def test_case_coverage_requires_the_caller_supplied_positive_count(memory_trial, expected_cases):
+    result = assess_memory_trial(
+        memory_trial, identities(memory_trial), jobs=4, expected_cases=expected_cases,
     )
     assert "case_coverage" in result["failures"]
 
 
-def test_exact_artifact_count_and_identities_follow_the_reference(challenge_trial):
-    expected = identities(challenge_trial)
-    challenge_trial["output"]["artifact_count"] = 2
-    result = assess_challenge_trial(challenge_trial, expected, jobs=4, expected_cases=3)
+def test_exact_artifact_count_and_identities_follow_the_reference(memory_trial):
+    expected = identities(memory_trial)
+    memory_trial["output"]["artifact_count"] = 2
+    result = assess_memory_trial(memory_trial, expected, jobs=4, expected_cases=3)
     assert "artifact_identities" in result["failures"]
 
 
-def test_empty_artifact_reference_does_not_qualify(challenge_trial):
-    challenge_trial["output"]["artifacts"] = []
-    challenge_trial["output"]["artifact_count"] = 0
-    result = assess_challenge_trial(challenge_trial, [], jobs=4, expected_cases=3)
+def test_empty_artifact_reference_does_not_qualify(memory_trial):
+    memory_trial["output"]["artifacts"] = []
+    memory_trial["output"]["artifact_count"] = 0
+    result = assess_memory_trial(memory_trial, [], jobs=4, expected_cases=3)
     assert "artifact_identities" in result["failures"]
