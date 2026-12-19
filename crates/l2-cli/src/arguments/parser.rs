@@ -50,6 +50,9 @@ fn root_help() -> String {
     format!(
         r"{EXAMPLES}
 
+Use -- before a capture filename starting with -, for example l2solver inspect -- -trace.pcap
+Run l2solver version --features to see which optional features this binary includes.
+
 Exit status:
   0  Command completed within its declared scope
   1  Runtime, I/O, or internal failure
