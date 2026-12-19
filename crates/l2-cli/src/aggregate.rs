@@ -251,19 +251,40 @@ fn nonempty<'de, D: Deserializer<'de>>(deserializer: D) -> Result<(), D::Error> 
 }
 
 impl WiredQuality {
+    const fn decode_errors(&self) -> [u64; 4] {
+        [
+            self.malformed,
+            self.invalid,
+            self.unsupported_stp,
+            self.unsupported_fingerprints,
+        ]
+    }
+
+    fn valid_counts(&self, forensic: &Forensics) -> bool {
+        // Truncated and unsupported frames can overlap, but both skip decoding
+        let skipped = self.truncated.max(self.unsupported_link_types);
+        let Some(eligible) = self.frames.checked_sub(skipped) else {
+            return false;
+        };
+        // A frame can have a decode error and still contribute IP observations
+        self.decode_errors()
+            .into_iter()
+            .try_fold(eligible, u64::checked_sub)
+            .is_some()
+            && forensic.ip_frames_seen <= eligible
+            && forensic.ip_frames_parsed <= forensic.ip_frames_seen
+            && forensic.dns_candidates_seen <= forensic.ip_frames_parsed
+            && forensic.dns_messages_parsed <= forensic.dns_candidates_seen
+    }
+
     fn complete(&self, forensic: &Forensics, limits: &Limits) -> bool {
         // Embedded payload limits alone do not prevent complete wired analysis
         self.frames > 0
             && !self.incomplete
-            && [
-                self.malformed,
-                self.invalid,
-                self.truncated,
-                self.dropped,
-                self.unsupported_stp,
-                self.unsupported_fingerprints,
-                self.unsupported_link_types,
-            ] == [0; 7]
+            && self.decode_errors() == [0; 4]
+            && self.truncated == 0
+            && self.dropped == 0
+            && self.unsupported_link_types == 0
             && forensic.ip_frames_seen == forensic.ip_frames_parsed
             && forensic.dns_candidates_seen == forensic.dns_messages_parsed
             && !limits.reached.contains(&Limit::Incomplete)
@@ -295,6 +316,7 @@ impl Report {
                     let forensic = self.forensics.ok_or("missing forensic counters")?;
                     let limits = self.resource_limits.ok_or("missing resource limits")?;
                     if q.acquisition_authority != self.acquisition_quality.authority
+                        || !q.valid_counts(&forensic)
                         || (self.analysis_complete && !q.complete(&forensic, &limits))
                     {
                         return Err("inconsistent wired analysis quality".into());
