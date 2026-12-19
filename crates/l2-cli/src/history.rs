@@ -48,6 +48,8 @@ struct Report {
     window_ms: u64,
     #[serde(flatten)]
     summary: Summary,
+    #[serde(serialize_with = "l2_audit::capture_collection::serialize")]
+    source_collection: l2_pcap::CollectionSummary,
     bins: Vec<Bin>,
 }
 
@@ -213,11 +215,11 @@ impl Recorder<'_> {
     }
 }
 
-/// Write one aggregate JSON report after reading the complete saved capture
+/// Write the aggregate JSON report and return false for declared incomplete collection
 ///
 /// # Errors
 /// Returns errors for zero windows, non-file sources, invalid captures or failed writes
-pub fn run(path: &Path, window_ms: u64, output: &mut impl Write) -> Result<(), Box<dyn Error>> {
+pub fn run(path: &Path, window_ms: u64, output: &mut impl Write) -> Result<bool, Box<dyn Error>> {
     if window_ms == 0 {
         return Err("history requires a positive window in milliseconds".into());
     }
@@ -241,9 +243,11 @@ pub fn run(path: &Path, window_ms: u64, output: &mut impl Write) -> Result<(), B
         schema_version: 1,
         window_ms,
         summary,
+        // Interface statistics can follow the final packet
+        source_collection: source.collection_summary(),
         bins: timeline.bins.into_values().collect(),
     };
     serde_json::to_writer(&mut *output, &report)?;
     writeln!(output)?;
-    Ok(())
+    Ok(!l2_audit::capture_collection::reports_incomplete_collection(report.source_collection))
 }

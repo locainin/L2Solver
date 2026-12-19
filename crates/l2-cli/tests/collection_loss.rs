@@ -234,3 +234,70 @@ fn zero_loss_receipts() -> Result<(), Box<dyn Error>> {
     }
     Ok(())
 }
+
+#[test]
+fn history_loss_status() -> Result<(), Box<dyn Error>> {
+    let directory = tempfile::tempdir()?;
+    let path = directory.path().join("source.pcapng");
+    for (epb, interface, status, counts) in [
+        (Some(9), None, 3, ["9", "unknown", "unknown"]),
+        (None, Some(4), 3, ["unknown", "4", "unknown"]),
+        (Some(0), None, 0, ["0", "unknown", "unknown"]),
+        (None, None, 0, ["unknown", "unknown", "unknown"]),
+    ] {
+        std::fs::write(&path, capture(epb, interface, None))?;
+        let output = run(&path, &["history"])?;
+        assert_eq!(output.status.code(), Some(status));
+        let report: Value = serde_json::from_slice(&output.stdout)?;
+        let summary = report
+            .get("source_collection")
+            .ok_or("missing source collection")?;
+        assert_eq!(
+            summary.get("enhanced_packet_packets_dropped"),
+            epb.map(Value::from).as_ref()
+        );
+        assert_eq!(
+            summary.get("interface_statistics_interface_dropped"),
+            interface.map(Value::from).as_ref()
+        );
+
+        let output = run(&path, &["air-history"])?;
+        assert_eq!(output.status.code(), Some(status));
+        assert_text_drop_counts(&String::from_utf8(output.stdout)?, counts);
+    }
+    Ok(())
+}
+
+#[cfg(feature = "playbook")]
+#[test]
+fn history_loss_receipts() -> Result<(), Box<dyn Error>> {
+    let directory = tempfile::tempdir()?;
+    let base = directory.path();
+    std::fs::write(base.join("source.pcapng"), capture(Some(9), None, None))?;
+    let plan = base.join("plan.toml");
+    std::fs::write(
+        &plan,
+        r#"version = 1
+manifest = "run.json"
+[[steps]]
+kind = "history"
+capture = "source.pcapng"
+output = "history.json"
+[[steps]]
+kind = "air-history"
+capture = "source.pcapng"
+output = "air.txt"
+"#,
+    )?;
+    let output = run(&plan, &["playbook"])?;
+    assert_eq!(output.status.code(), Some(3), "{output:?}");
+    let manifest: Value = serde_json::from_slice(&std::fs::read(base.join("run.json"))?)?;
+    assert_eq!(manifest.get("outcome"), Some(&json!("incomplete")));
+    for index in 0..2 {
+        assert_eq!(
+            manifest.pointer(&format!("/steps/{index}/receipt/complete")),
+            Some(&json!(false))
+        );
+    }
+    Ok(())
+}
