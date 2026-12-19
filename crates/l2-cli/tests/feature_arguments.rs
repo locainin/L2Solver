@@ -63,6 +63,7 @@ fn help_follows_feature() -> Result<(), &'static str> {
     let mut root = command();
     for help in [root.render_help(), root.render_long_help()] {
         let text = help.to_string();
+        assert!(text.contains("l2solver version --features"));
         for word in [
             "extract",
             "export",
