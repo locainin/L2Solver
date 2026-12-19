@@ -9,16 +9,28 @@ use std::io::{self, Write};
 /// # Errors
 /// Returns an error when the output writer cannot accept the generated script
 pub fn generate_completions(shell: CompletionShell, output: &mut impl Write) -> io::Result<()> {
-    let mut command = super::command();
+    let mut parser = super::command();
     let shell = match shell {
         CompletionShell::Bash => clap_complete::Shell::Bash,
         CompletionShell::Zsh => clap_complete::Shell::Zsh,
         CompletionShell::Fish => clap_complete::Shell::Fish,
     };
 
-    // The parser command tree is the single source of completion names and options
-    let binary_name = command.get_name().to_owned();
-    command.set_bin_name(binary_name);
+    // Some shell generators ignore clap's hidden marker. Move whole public branches
+    // to a fresh root before clap builds the automatic help subcommands
+    let name = parser.get_name().to_owned();
+    let mut command = clap::Command::new(name.clone())
+        .bin_name(name)
+        .args(parser.get_arguments().cloned())
+        .subcommands(
+            parser
+                .get_subcommands_mut()
+                .filter(|command| !command.is_hide_set())
+                .map(std::mem::take),
+        );
+    if let Some(version) = parser.get_version() {
+        command = command.version(version.to_owned());
+    }
     command.build();
     shell.try_generate(&command, output)
 }
