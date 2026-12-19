@@ -1,5 +1,5 @@
 use l2_capture::{CapturedFrame, InterfaceId};
-use l2_engine::{Clock, EngineConfig, EngineError, Event, EventEngine, FakeClock, MonoTime};
+use l2_engine::{Clock, EngineConfig, EngineError, Event, EventEngine, ManualClock, MonoTime};
 use l2_io::test_support::{FakeLink, QueueError};
 use std::{error::Error, fmt::Display, time::Duration};
 
@@ -15,7 +15,7 @@ fn frame(bytes: &[u8], original_len: usize) -> Result<CapturedFrame, Box<dyn Err
 
 #[test]
 fn orders_ready_events_by_time() -> Result<(), Box<dyn Error>> {
-    let mut engine = EventEngine::new(FakeClock::default(), EngineConfig::default())?;
+    let mut engine = EventEngine::with_default_clock(EngineConfig::default())?;
     let later = MonoTime::from_nanos(10);
     engine.enqueue_at(later, Event::InterfaceDown(interface(0, 2)))?;
     engine.enqueue(Event::InterfaceUp(interface(0, 1)))?;
@@ -36,7 +36,7 @@ fn orders_ready_events_by_time() -> Result<(), Box<dyn Error>> {
 
 #[test]
 fn orders_and_cancels_timers() -> Result<(), Box<dyn Error>> {
-    let mut engine = EventEngine::new(FakeClock::default(), EngineConfig::default())?;
+    let mut engine = EventEngine::with_default_clock(EngineConfig::default())?;
     let first = engine.set_timer(Duration::from_secs(2))?;
     let second = engine.set_timer(Duration::from_secs(2))?;
     assert!(engine.cancel_timer(first));
@@ -54,7 +54,7 @@ fn orders_and_cancels_timers() -> Result<(), Box<dyn Error>> {
 #[test]
 fn rejects_queue_without_dropping_events() -> Result<(), Box<dyn Error>> {
     let config = EngineConfig::new(1, 4, 4)?;
-    let mut engine = EventEngine::new(FakeClock::default(), config)?;
+    let mut engine = EventEngine::with_default_clock(config)?;
     engine.enqueue(Event::InterfaceUp(interface(0, 0)))?;
     assert_eq!(
         engine.enqueue(Event::InterfaceDown(interface(0, 0))),
@@ -69,7 +69,7 @@ fn rejects_queue_without_dropping_events() -> Result<(), Box<dyn Error>> {
 #[test]
 fn prioritizes_ready_over_due_timer() -> Result<(), Box<dyn Error>> {
     let config = EngineConfig::new(1, 2, 4)?;
-    let mut engine = EventEngine::new(FakeClock::default(), config)?;
+    let mut engine = EventEngine::with_default_clock(config)?;
     engine.enqueue(Event::InterfaceUp(interface(0, 0)))?;
     let timer = engine.set_timer(Duration::from_nanos(1))?;
     engine.clock_mut().advance(Duration::from_nanos(1))?;
@@ -92,7 +92,7 @@ fn prioritizes_ready_over_due_timer() -> Result<(), Box<dyn Error>> {
 #[test]
 fn rejects_ingest_before_source_consume() -> Result<(), Box<dyn Error>> {
     let config = EngineConfig::new(1, 1, 4)?;
-    let mut engine = EventEngine::new(FakeClock::default(), config)?;
+    let mut engine = EventEngine::with_default_clock(config)?;
     let mut source = FakeLink::with_capacity(2)?;
     source.push_rx(frame(&[1], 1)?)?;
     source.push_rx(frame(&[2], 2)?)?;
@@ -116,7 +116,7 @@ fn rejects_ingest_before_source_consume() -> Result<(), Box<dyn Error>> {
 
 #[test]
 fn event_queue_invalid_gaps() -> Result<(), Box<dyn Error>> {
-    let mut engine = EventEngine::new(FakeClock::default(), EngineConfig::default())?;
+    let mut engine = EventEngine::with_default_clock(EngineConfig::default())?;
     assert_eq!(
         engine.enqueue(Event::CaptureGap { dropped: 0 }),
         Err(EngineError::InvalidCaptureGap)
@@ -158,7 +158,7 @@ fn accepts_runtime_limit_boundaries() -> Result<(), Box<dyn Error>> {
 fn time_out_engine_clock() -> Result<(), Box<dyn Error>> {
     let mut link = FakeLink::with_capacity(2)?;
     link.push_rx(frame(&[7, 7], 2)?)?;
-    let mut engine = EventEngine::new(FakeClock::default(), EngineConfig::default())?;
+    let mut engine = EventEngine::with_default_clock(EngineConfig::default())?;
     assert!(engine.ingest_next(&mut link)?.is_queued());
     let envelope = engine.next_ready()?.ok_or("missing captured frame")?;
     let Event::FrameReceived(received) = envelope.event() else {
@@ -179,7 +179,7 @@ fn maps_control_events_in_order() -> Result<(), Box<dyn Error>> {
     link.push_interface_down(id)?;
     link.push_interface_up(id)?;
     link.push_shutdown()?;
-    let mut engine = EventEngine::new(FakeClock::default(), EngineConfig::default())?;
+    let mut engine = EventEngine::with_default_clock(EngineConfig::default())?;
 
     for _ in 0..4 {
         assert!(engine.ingest_next(&mut link)?.is_queued());
@@ -218,7 +218,7 @@ fn maps_control_events_in_order() -> Result<(), Box<dyn Error>> {
 
 #[test]
 fn cancellation_cleanup_safe_repeat() -> Result<(), Box<dyn Error>> {
-    let mut engine = EventEngine::new(FakeClock::default(), EngineConfig::default())?;
+    let mut engine = EventEngine::with_default_clock(EngineConfig::default())?;
     engine.enqueue(Event::InterfaceUp(interface(0, 0)))?;
     engine.set_timer(Duration::from_secs(30))?;
     assert!(engine.request_cancel()?);
@@ -240,7 +240,7 @@ fn cancellation_cleanup_safe_repeat() -> Result<(), Box<dyn Error>> {
 
 #[test]
 fn keeps_timer_ids_stable() -> Result<(), Box<dyn Error>> {
-    let mut engine = EventEngine::new(FakeClock::default(), EngineConfig::default())?;
+    let mut engine = EventEngine::with_default_clock(EngineConfig::default())?;
     let first = engine.set_timer(Duration::ZERO)?;
     assert!(engine.cancel_timer(first));
     let second = engine.set_timer(Duration::ZERO)?;
@@ -252,7 +252,7 @@ fn keeps_timer_ids_stable() -> Result<(), Box<dyn Error>> {
 
 #[test]
 fn orders_same_deadline_events() -> Result<(), Box<dyn Error>> {
-    let mut engine = EventEngine::new(FakeClock::default(), EngineConfig::default())?;
+    let mut engine = EventEngine::with_default_clock(EngineConfig::default())?;
     let deadline = MonoTime::from_nanos(4);
     engine.enqueue_at(deadline, Event::InterfaceUp(interface(0, 2)))?;
     let timer = engine.set_timer(Duration::from_nanos(4))?;
@@ -313,7 +313,7 @@ fn ingest_source_errors_available_sources() {
 #[test]
 fn preserves_work_on_invalid_timer() -> Result<(), Box<dyn Error>> {
     let config = EngineConfig::new(4, 1, 4)?;
-    let mut engine = EventEngine::new(FakeClock::default(), config)?;
+    let mut engine = EventEngine::with_default_clock(config)?;
 
     assert_eq!(
         engine.enqueue_at(MonoTime::from_nanos(u64::MAX), Event::Cancelled),
@@ -341,7 +341,7 @@ fn preserves_work_on_invalid_timer() -> Result<(), Box<dyn Error>> {
 #[test]
 fn cancellation_preempts_pending_events() -> Result<(), Box<dyn Error>> {
     let config = EngineConfig::new(1, 1, 4)?;
-    let mut engine = EventEngine::new(FakeClock::default(), config)?;
+    let mut engine = EventEngine::with_default_clock(config)?;
     engine.enqueue(Event::InterfaceUp(interface(0, 0)))?;
 
     assert!(engine.request_cancel()?);
@@ -359,7 +359,7 @@ fn cancellation_preempts_pending_events() -> Result<(), Box<dyn Error>> {
 #[test]
 fn drain_ready_obeys_operation_bound() -> Result<(), Box<dyn Error>> {
     let config = EngineConfig::new(4, 1, 2)?;
-    let mut engine = EventEngine::new(FakeClock::default(), config)?;
+    let mut engine = EventEngine::with_default_clock(config)?;
     engine.enqueue(Event::InterfaceUp(interface(0, 0)))?;
     engine.enqueue(Event::InterfaceDown(interface(0, 0)))?;
     engine.enqueue(Event::InterfaceUp(interface(0, 1)))?;
@@ -373,7 +373,7 @@ fn drain_ready_obeys_operation_bound() -> Result<(), Box<dyn Error>> {
 #[test]
 fn timer_deadline_overflow_not_timer() -> Result<(), Box<dyn Error>> {
     let mut engine = EventEngine::new(
-        FakeClock::at(MonoTime::from_nanos(u64::MAX)),
+        ManualClock::at(MonoTime::from_nanos(u64::MAX)),
         EngineConfig::default(),
     )?;
     assert!(matches!(

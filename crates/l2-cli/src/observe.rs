@@ -1,12 +1,13 @@
 //! Passive replay uses capture time for aging while retaining delivery order
 
 use crate::{replay_time, report, stp_render};
-use l2_engine::{Clock, EngineConfig, Event, EventEngine, FakeClock, StpObserver, StpUpdate};
+use l2_engine::{Clock, EngineConfig, Event, EventEngine, ManualClock, StpObserver, StpUpdate};
 use l2_io::LinkIo;
 use std::{error::Error, io::Write, time::Duration};
 
 pub fn observe<L: LinkIo>(link: &mut L, output: &mut impl Write) -> Result<bool, Box<dyn Error>> {
-    let mut engine = EventEngine::new(FakeClock::default(), EngineConfig::default())?;
+    // Replaying the same capture must expire observations at the same packet timestamps
+    let mut engine = EventEngine::with_default_clock(EngineConfig::default())?;
     let mut observer = StpObserver::new(Duration::from_secs(20))?;
     let mut origin = None;
     let mut previous = None;
@@ -90,7 +91,7 @@ pub fn observe<L: LinkIo>(link: &mut L, output: &mut impl Write) -> Result<bool,
 
 fn expire_observations(
     observer: &mut StpObserver,
-    engine: &EventEngine<FakeClock>,
+    engine: &EventEngine<ManualClock>,
     output: &mut impl Write,
 ) -> Result<(), Box<dyn Error>> {
     let update = observer.expire(engine.clock().now())?;
@@ -136,7 +137,7 @@ fn count_assessment(
 }
 
 fn advance_replay_clock(
-    engine: &mut EventEngine<FakeClock>,
+    engine: &mut EventEngine<ManualClock>,
     packet: &l2_capture::CapturedFrame,
     origin: &mut Option<i128>,
     previous: &mut Option<i128>,

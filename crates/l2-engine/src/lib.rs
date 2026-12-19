@@ -15,7 +15,7 @@ mod queue;
 mod stp;
 mod timer;
 
-pub use clock::{Clock, ClockError, FakeClock, MonoTime};
+pub use clock::{Clock, ClockError, ManualClock, MonoTime};
 pub use config::{
     ABSOLUTE_MAX_DRAIN_EVENTS, ABSOLUTE_MAX_QUEUED_EVENTS, ABSOLUTE_MAX_TIMERS, ConfigError,
     EngineConfig,
