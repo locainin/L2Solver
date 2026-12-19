@@ -28,7 +28,7 @@ def test_passed_candidate_checks_do_not_claim_unrun_release_scenarios():
     assert receipt["external_scenarios"]
     assert all(row["status"] == "blocked" for row in receipt["external_scenarios"])
     assert {row["id"] for row in receipt["external_scenarios"]} >= {
-        "cgroup-challenge",
+        "cgroup-memory-matrix",
         "interruption-and-crash-recovery",
         "filesystem-failures",
         "concurrent-writers",
