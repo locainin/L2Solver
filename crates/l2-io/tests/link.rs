@@ -1,5 +1,6 @@
 use l2_capture::{CaptureMetadata, CapturedFrame, InterfaceId};
-use l2_io::{FakeLink, LinkEvent, LinkIo, QueueError};
+use l2_io::test_support::{FakeLink, QueueError};
+use l2_io::{LinkEvent, LinkIo};
 use std::error::Error;
 
 #[path = "../../../tests/fixtures/captures.rs"]
