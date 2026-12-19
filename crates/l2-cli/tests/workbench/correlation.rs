@@ -108,6 +108,9 @@ fn assert_escaped_html_output(output: Output) -> Result<(), Box<dyn Error>> {
     let html = String::from_utf8(output.stdout)?;
     assert!(html.contains("&lt;device&gt;"));
     assert!(!html.contains("<device>"));
+    assert!(html.contains("<details id=\"event-"));
+    assert!(html.contains("<summary>capture record 1 packet_tcp</summary><pre>"));
+    assert!(html.contains("</pre></details>"));
     Ok(())
 }
 
