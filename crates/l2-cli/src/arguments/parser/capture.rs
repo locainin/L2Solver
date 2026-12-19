@@ -16,7 +16,7 @@ pub(super) enum CaptureCommand {
     Observe(CapturePath),
     /// Export one machine-readable record per frame
     Dump {
-        #[arg(value_name = "CAPTURE", allow_hyphen_values = true)]
+        #[arg(value_name = "CAPTURE")]
         capture: PathBuf,
         #[arg(long, default_value = "ndjson", value_parser = ["ndjson"])]
         format: String,
@@ -36,7 +36,7 @@ pub(super) enum CaptureCommand {
 #[derive(Debug, Args)]
 pub(super) struct CaptureTcpArgs {
     /// Capture path or - for standard input
-    #[arg(value_name = "CAPTURE", allow_hyphen_values = true)]
+    #[arg(value_name = "CAPTURE")]
     capture: PathBuf,
     /// First included record; selects directed IP endpoints, ports, and capture/VLAN scope
     #[arg(long, value_parser = value::capture_packet_index)]
@@ -57,7 +57,7 @@ pub(super) struct CaptureTcpArgs {
 #[derive(Debug, Args)]
 pub(super) struct CaptureCompareArgs {
     /// Capture path or - for standard input
-    #[arg(value_name = "CAPTURE", allow_hyphen_values = true)]
+    #[arg(value_name = "CAPTURE")]
     capture: PathBuf,
     /// One-based record number for the left byte source
     #[arg(long, value_parser = value::capture_packet_index)]

@@ -29,12 +29,12 @@ const EXAMPLES: &str = r"Examples:
   l2solver refine unknown.bin --dry-run
   l2solver cache stats
   l2solver completions bash
-  l2solver inspect traffic.pcapng
+  l2solver capture inspect traffic.pcapng
   l2solver workbench --help";
 #[cfg(not(feature = "workbench"))]
 const EXAMPLES: &str = r"Examples:
   l2solver completions bash
-  l2solver inspect traffic.pcapng";
+  l2solver capture inspect traffic.pcapng";
 
 #[cfg(feature = "workbench")]
 const INCOMPLETE: &str = "Assessment, collection, export, or workbench result is incomplete";
@@ -49,6 +49,9 @@ fn root_help() -> String {
     };
     format!(
         r"{EXAMPLES}
+
+Use -- before a capture filename starting with -, for example l2solver capture inspect -- -trace.pcap
+Run l2solver version --features to see which optional features this binary includes.
 
 Exit status:
   0  Command completed within its declared scope
@@ -133,7 +136,7 @@ enum TopCommand {
     #[cfg(feature = "workbench")]
     /// Refine an ordinary file or export directory without requiring a capture
     #[command(
-        long_about = "Analyze an ordinary file or export directory, including .bin files, without requiring a PCAP or PCAPNG input. Use -- before a filename starting with -. Refinement writes artifacts, a manifest, and a summary into a result directory. Small inputs may be retained; larger inputs stay in place while bounded PNG and ZIP ranges may be published with partial coverage. By default the directory is INPUT.refined; use --output to select another directory. Use --dry-run to report planned work without writing a result. --salvage enables recovery of supported partial archive members; it does not repair arbitrary damaged files. Reuse verifies full SHA-256 digests of the source and output files against the recorded result. If untrusted users previously had write access to the result, create a fresh result at a trusted destination. --refresh recomputes and atomically replaces that owned result. Unrelated existing paths are refused. Shared search, progress, cache, worker, and memory controls are available through the recovery options."
+        long_about = "Analyze an ordinary file or export directory, including .bin files, without requiring a PCAP or PCAPNG input. Use -- before a filename starting with -. Refinement writes artifacts, a manifest, and a summary into a result directory. Small inputs may be retained; larger inputs stay in place while bounded PNG and ZIP ranges may be published with partial coverage. By default the directory is INPUT.refined; use --output to select another directory. Use --dry-run to report planned work without writing a result. --salvage enables recovery of supported partial archive members; it does not repair arbitrary damaged files. Reuse verifies full SHA-256 digests of the source and output files against the recorded result. If untrusted users previously had write access to the result, create a fresh result at a trusted destination. --refresh recomputes and atomically replaces that owned result. Unrelated existing paths are refused. Refinement processes sources serially to enforce shared resource limits."
     )]
     Refine(RefineArgs),
     #[cfg(feature = "workbench")]
@@ -147,8 +150,6 @@ enum TopCommand {
         #[arg(value_enum, value_name = "SHELL")]
         shell: CompletionShell,
     },
-    /// Decode captured frames and inspect protocol details
-    Inspect(CapturePath),
     /// Show MAC/IP, ARP, DNS, and transport relationships in one capture
     Relationships(CapturePath),
     /// Assess an offline capture or a bounded live interface
@@ -189,7 +190,9 @@ enum TopCommand {
         #[command(subcommand)]
         command: RawDevCommand,
     },
-    // Compatibility names remain parseable for one release but stay out of help
+    // Older scripts can keep using these names without duplicating the public commands
+    #[command(hide = true)]
+    Inspect(CapturePath),
     #[command(hide = true)]
     Survey(AssessmentArgs),
     #[command(hide = true)]
@@ -207,7 +210,7 @@ enum TopCommand {
 #[derive(Debug, Args)]
 struct CapturePath {
     /// Capture file to read
-    #[arg(value_name = "CAPTURE", allow_hyphen_values = true)]
+    #[arg(value_name = "CAPTURE")]
     capture: PathBuf,
 }
 
@@ -251,11 +254,7 @@ struct RefineArgs {
 #[derive(Debug, Args)]
 struct CaptureSource {
     /// Read this capture file or use --interface for live capture
-    #[arg(
-        value_name = "CAPTURE",
-        conflicts_with = "interface",
-        allow_hyphen_values = true
-    )]
+    #[arg(value_name = "CAPTURE", conflicts_with = "interface")]
     capture: Option<PathBuf>,
     /// Capture from this live interface instead of reading CAPTURE
     #[arg(
@@ -556,6 +555,13 @@ impl TopCommand {
             #[cfg(feature = "workbench")]
             Self::Refine(arguments) => {
                 let mut recovery = arguments.recovery;
+                // Keep explicit single-worker invocations compatible with the serial source loop
+                if recovery.jobs.is_some_and(|jobs| jobs > 1) {
+                    return Err(Cli::command().error(
+                        ErrorKind::ValueValidation,
+                        "refine processes sources serially. Omit --jobs or use --jobs 1",
+                    ));
+                }
                 recovery.source_read_limit = arguments.source_read_limit;
                 Ok(Command::Refine(RefineOptions {
                     input: arguments.input,

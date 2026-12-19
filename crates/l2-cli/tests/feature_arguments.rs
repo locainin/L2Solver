@@ -8,6 +8,7 @@ fn offline_commands_remain_available() -> Result<(), clap::Error> {
     for args in [
         &["inspect", "a.pcap"][..],
         &["assess", "a.pcap"],
+        &["assess", "a.pcap", "--format", "json"],
         &["wifi", "assess", "a.pcap"],
         &[
             "capture",
@@ -62,6 +63,7 @@ fn help_follows_feature() -> Result<(), &'static str> {
     let mut root = command();
     for help in [root.render_help(), root.render_long_help()] {
         let text = help.to_string();
+        assert!(text.contains("l2solver version --features"));
         for word in [
             "extract",
             "export",
@@ -104,6 +106,44 @@ fn completions_follow_feature() -> Result<(), Box<dyn std::error::Error>> {
         ] {
             assert_eq!(script.contains(word), WORKBENCH, "{shell:?}: {word}");
         }
+    }
+    Ok(())
+}
+
+#[test]
+fn capture_paths_require_a_separator_for_option_names() -> Result<(), clap::Error> {
+    for args in [
+        &["inspect"][..],
+        &["assess"],
+        &["wifi", "assess"],
+        &["capture", "dump"],
+        &[
+            "capture",
+            "compare",
+            "--left-packet",
+            "1",
+            "--right-packet",
+            "2",
+        ],
+        #[cfg(feature = "workbench")]
+        &["capture", "tcp-range", "--packet", "1", "--length", "8"],
+        #[cfg(feature = "workbench")]
+        &["workbench", "build"],
+        #[cfg(feature = "workbench")]
+        &["workbench", "tshark"],
+    ] {
+        let parse = |tail: &[&str]| {
+            parse_from(std::iter::once("l2solver").chain(args.iter().chain(tail).copied()))
+        };
+        for typo in ["--formatt", "-z"] {
+            assert_eq!(
+                parse(&[typo]).err().map(|error| error.kind()),
+                Some(ErrorKind::UnknownArgument),
+                "{args:?} {typo}"
+            );
+            parse(&["--", typo])?;
+        }
+        parse(&["-"])?;
     }
     Ok(())
 }

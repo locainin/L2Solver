@@ -51,6 +51,7 @@ fn extract_help_describes_recovery_and_optional_enrichment()
         "default: 512MiB",
         "default: 2GiB",
         "--jobs",
+        "Limit extraction workers",
         "--quiet",
         "--verbose",
         "--progress",

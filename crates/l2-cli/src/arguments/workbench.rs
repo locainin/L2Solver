@@ -104,7 +104,7 @@ pub enum WorkbenchCommand {
         after_help = "For all original packets, use workbench index CAPTURE --directory NEW_DIRECTORY.\nFor analysis of every record in bounded windows, use workbench stream CAPTURE --directory NEW_DIRECTORY."
     )]
     Build {
-        #[arg(value_name = "CAPTURE", allow_hyphen_values = true)]
+        #[arg(value_name = "CAPTURE")]
         capture: PathBuf,
         #[command(flatten)]
         resources: ReconstructionArgs,
