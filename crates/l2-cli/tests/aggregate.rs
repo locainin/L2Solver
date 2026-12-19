@@ -623,6 +623,30 @@ fn partial_wired_counts() -> Result<()> {
 }
 
 #[test]
+fn partial_wifi_counts() -> Result<()> {
+    let paths = CapturePaths::new()?;
+    save(&paths, "a", "lldp.pcap", false)?;
+    let mut input = save(&paths, "b", "wifi-drift-radiotap.pcap", true)?;
+    let summary = input.get_mut("summary").ok_or("summary")?;
+    *summary.get_mut("frames").ok_or("frames")? = json!(1);
+    *summary.get_mut("truncated").ok_or("truncated")? = json!(1);
+    *summary.get_mut("unsupported_link").ok_or("link")? = json!(1);
+    check_report(&paths, &input, true)?;
+    *input.pointer_mut("/summary/truncated").ok_or("truncated")? = json!(2);
+    check_report(&paths, &input, false)?;
+    *input.pointer_mut("/summary/truncated").ok_or("truncated")? = json!(0);
+    *input.pointer_mut("/summary/protected").ok_or("protected")? = json!(1);
+    check_report(&paths, &input, false)?;
+    // Existing reports can omit the protected frame count
+    input
+        .get_mut("summary")
+        .and_then(Value::as_object_mut)
+        .ok_or("summary")?
+        .remove("protected");
+    check_report(&paths, &input, true)
+}
+
+#[test]
 fn wired_inventory_counts() -> Result<()> {
     let paths = CapturePaths::new()?;
     let mut input = save(&paths, "a", "lldp.pcap", false)?;

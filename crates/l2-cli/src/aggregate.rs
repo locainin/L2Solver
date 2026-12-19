@@ -193,6 +193,8 @@ struct WifiSummary {
     resource_limited: u64,
     truncated: u64,
     incomplete: u64,
+    #[serde(default)]
+    protected: u64,
     #[serde(deserialize_with = "l2_audit::capture_collection::deserialize")]
     source_collection: l2_pcap::CollectionSummary,
     live: Option<Live>,
@@ -292,17 +294,32 @@ impl WiredQuality {
 }
 
 impl WifiSummary {
+    const fn incomplete_statuses(&self) -> [u64; 6] {
+        [
+            self.malformed,
+            self.noncanonical,
+            self.unsupported,
+            self.unsupported_link,
+            self.resource_limited,
+            self.incomplete,
+        ]
+    }
+
+    fn valid_counts(&self) -> bool {
+        // Truncation is independent of the single observation status per frame
+        self.truncated <= self.frames
+            && self
+                .incomplete_statuses()
+                .into_iter()
+                .chain([self.protected])
+                .try_fold(self.frames, u64::checked_sub)
+                .is_some()
+    }
+
     fn complete(&self) -> bool {
         self.frames > 0
-            && [
-                self.malformed,
-                self.noncanonical,
-                self.unsupported,
-                self.unsupported_link,
-                self.resource_limited,
-                self.truncated,
-                self.incomplete,
-            ] == [0; 7]
+            && self.incomplete_statuses() == [0; 6]
+            && self.truncated == 0
             && self.live.as_ref().is_none_or(Live::complete)
             && !l2_audit::capture_collection::reports_incomplete_collection(self.source_collection)
     }
@@ -340,6 +357,7 @@ impl Report {
                         || q.source_collection.authority()
                             == l2_capture::CollectionAuthority::SourceDeclared;
                     if declared != (self.acquisition_quality.authority == Authority::SourceDeclared)
+                        || !q.valid_counts()
                         || (self.analysis_complete && !q.complete())
                     {
                         return Err("inconsistent Wi-Fi analysis quality".into());
