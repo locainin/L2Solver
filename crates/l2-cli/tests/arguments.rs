@@ -13,6 +13,7 @@ mod expand;
 mod extract;
 #[path = "arguments/help_and_completions.rs"]
 mod help_and_completions;
+#[cfg(feature = "image-analysis")]
 #[path = "arguments/image_reachability.rs"]
 mod image_reachability;
 #[path = "arguments/reconstruction.rs"]

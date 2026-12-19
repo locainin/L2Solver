@@ -8,10 +8,12 @@ mod inspect;
 mod limits;
 mod origin_memory;
 mod png;
+#[cfg(feature = "image-analysis")]
 mod png_pixels;
 mod png_stream;
 mod r2;
 mod range_analysis;
+#[cfg(feature = "image-analysis")]
 mod rgb_reachability;
 mod signature_evidence;
 mod signatures;

@@ -1,8 +1,7 @@
 use super::{
     CarrierResultsArgs, CodeLinksArgs, ConcatenateArgs, CorrelationArgs, DecodeArgs, ExpandArgs,
-    ImageReachabilityArgs, IndexedCommand, JournalArgs, MaterializeFramesArgs, OutputFormat,
-    PatternReportLimits, ProtocolAnalysisArgs, ReconstructionArgs, RecordsArgs, ReviewArgs,
-    TsharkOptions, value,
+    IndexedCommand, JournalArgs, MaterializeFramesArgs, OutputFormat, PatternReportLimits,
+    ProtocolAnalysisArgs, ReconstructionArgs, RecordsArgs, ReviewArgs, TsharkOptions, value,
 };
 use clap::Subcommand;
 use std::path::{Path, PathBuf};
@@ -156,8 +155,9 @@ pub enum WorkbenchCommand {
     Concatenate(ConcatenateArgs),
     /// Recursively expand supported structured artifacts with byte-exact provenance
     Expand(ExpandArgs),
+    #[cfg(feature = "image-analysis")]
     /// Test PNG pixels against the complete JPEG BT.601 full-range fixed-point RGB set
-    ImageReachability(ImageReachabilityArgs),
+    ImageReachability(super::ImageReachabilityArgs),
     /// Validate a saved case and inspect its evidence inventory
     Inspect {
         #[arg(value_name = "CASE", allow_hyphen_values = true)]
@@ -336,6 +336,7 @@ impl WorkbenchCommand {
             | Self::Experiment { output, .. } => output.as_deref(),
             Self::Records(args) => args.output.as_deref(),
             Self::Expand(args) => args.output.as_deref(),
+            #[cfg(feature = "image-analysis")]
             Self::ImageReachability(args) => args.output.as_deref(),
             Self::Concatenate(args) => args.output.as_deref(),
             Self::Decode(args) => args.output.as_deref(),

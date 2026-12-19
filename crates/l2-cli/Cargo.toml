@@ -25,6 +25,8 @@ workbench = [
     "dep:rayon",
     "dep:tikv-jemallocator",
 ]
+# Pixel classification is separate from normal artifact detection and recovery
+image-analysis = ["workbench", "l2-workbench/image-analysis"]
 playbook = ["dep:toml"]
 daemon = ["rustix/event","rustix/termios","dep:ctrlc", "ctrlc/termination", "rustix/net"]
 live = ["dep:l2-active-cli", "dep:ctrlc", "ctrlc/termination", "dep:l2-helper", "dep:l2-live", "dep:tokio", "dep:wifi-linux"]
