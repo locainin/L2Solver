@@ -401,3 +401,85 @@ fn cancelled_preflight_names_both_interfaces_and_does_not_claim_a_send()
     }
     Ok(())
 }
+
+#[test]
+fn deadline_preflight_and_failure_cleanup_states_are_rendered_accurately()
+-> Result<(), Box<dyn Error>> {
+    // Non-cancelled preflight stop returns Incomplete and escapes control chars in text mode
+    let mut text_out = Vec::new();
+    let outcome = write_stopped(
+        "ctrl\u{202e}0",
+        "test\u{1b}0",
+        Ipv4Addr::new(192, 0, 2, 9),
+        MacAddress::new([2, 0, 0, 0, 0, 9])?,
+        SkipReason::Deadline,
+        OutputFormat::Text,
+        &mut text_out,
+    )?;
+    assert_eq!(outcome, ActiveOutcome::Incomplete);
+    let text = String::from_utf8(text_out)?;
+    assert!(text.contains("deadline"), "{text}");
+    assert!(!text.contains('\u{202e}') && !text.contains('\u{1b}'));
+
+    let mut json_out = Vec::new();
+    assert_eq!(
+        write_stopped(
+            "control0",
+            "test0",
+            Ipv4Addr::new(192, 0, 2, 9),
+            MacAddress::new([2, 0, 0, 0, 0, 9])?,
+            SkipReason::Deadline,
+            OutputFormat::Json,
+            &mut json_out,
+        )?,
+        ActiveOutcome::Incomplete
+    );
+    let preflight: Value = serde_json::from_slice(&json_out)?;
+    assert_eq!(preflight.get("completion"), Some(&json!("incomplete")));
+    assert_eq!(preflight.get("stop_reason"), Some(&json!("deadline")));
+
+    // FailureStage cleanup mapping: Prepare -> not_started, Run(None) -> confirmed, Run(Some) -> unconfirmed
+    let ctx = context()?;
+    let result = Assessment {
+        before: Step::Attempted {
+            limits: ctx.budget,
+            outcome: Attempt::Failure {
+                stage: FailureStage::Prepare,
+                error: io::Error::new(io::ErrorKind::InvalidInput, "prep"),
+                close_error: None,
+            },
+        },
+        test: Step::Attempted {
+            limits: ctx.budget,
+            outcome: Attempt::Failure {
+                stage: FailureStage::Run,
+                error: io::Error::new(io::ErrorKind::TimedOut, "run"),
+                close_error: None,
+            },
+        },
+        after: Step::Attempted {
+            limits: ctx.budget,
+            outcome: Attempt::Failure {
+                stage: FailureStage::Run,
+                error: io::Error::new(io::ErrorKind::TimedOut, "run2"),
+                close_error: Some(io::Error::new(io::ErrorKind::BrokenPipe, "close")),
+            },
+        },
+    };
+    let (outcome, json, _) = render_json(&ctx, &result, false)?;
+    assert_eq!(outcome, ActiveOutcome::Incomplete);
+    for (pointer, expected) in [
+        ("/control_before/stage", json!("prepare")),
+        ("/control_before/cleanup", json!("not_started")),
+        ("/control_before/cleanup_error", Value::Null),
+        ("/test/stage", json!("run")),
+        ("/test/cleanup", json!("confirmed")),
+        ("/test/cleanup_error", Value::Null),
+        ("/control_after/stage", json!("run")),
+        ("/control_after/cleanup", json!("unconfirmed")),
+        ("/control_after/cleanup_error", json!("io_error")),
+    ] {
+        assert_eq!(json.pointer(pointer), Some(&expected), "{pointer}");
+    }
+    Ok(())
+}
