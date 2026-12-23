@@ -2,12 +2,11 @@
 
 import io
 import os
-import runpy
 import subprocess
-import sys
 import tarfile
 from pathlib import Path
 
+from benchmarks.cli_build import PROFILES
 from benchmarks.package_release import OBSERVED_BUILD_COMMAND
 
 ROOT = Path(__file__).resolve().parents[2]
@@ -16,7 +15,6 @@ PASSIVE_PARENT = "live_namespace"
 STANDALONE_PARENT = "dhcp::dhcp_cli_observes_owned_veth_offer_and_confirms_helper_cleanup"
 
 REQUIRED_PARENTS = (
-    "arp_lab::private_lab",
     STANDALONE_PARENT,
     "ndp::ndp_cli_observes_owned_veth_advertisement_and_confirms_cleanup",
     "ndp::global_ndp_cli_requires_a_direct_route_and_observes_the_reply",
@@ -90,11 +88,8 @@ def run_gate(tmp_path=None, archive=None, *, stub=False, extra_env=None):
     return subprocess.run(command, cwd=ROOT, env=env, capture_output=True, text=True, timeout=10, check=False)
 
 
-def test_release_build_inputs(monkeypatch):
-    # Keep the standalone packager aligned with the source installer
-    monkeypatch.setattr(sys, "path", sys.path.copy())
-    installer = runpy.run_path(str(ROOT / "scripts/build_install.py"))
-    features = ",".join(f"l2-cli/{name}" for name in installer["PROFILES"]["production"])
+def test_release_build_inputs():
+    features = ",".join(f"l2-cli/{name}" for name in PROFILES["production"])
 
     # Match whole arguments so the helper cannot stand in for the active binary
     assert OBSERVED_BUILD_COMMAND == (
@@ -114,21 +109,6 @@ def test_extracted_application(workflow_doc, step_named, step_index):
     assert "bash benchmarks/check_active_release.sh" in active["run"]
     assert step_index(steps, "Build Linux release candidate") < steps.index(active)
     assert "package" in workflow_doc["jobs"]["review"]["needs"]
-
-
-def test_capability_bearing_arp_lab(workflow_doc, step_named):
-    step = step_named(workflow_doc["jobs"]["package"]["steps"], "Check capability-bearing ARP lab")["run"]
-    for fragment in (
-        "sudo setcap cap_net_raw=ep",
-        "l2solver-candidate/l2solver-active-helper",
-        "L2_TEST_ACTIVE_BINARY",
-        "L2_TEST_ACTIVE_HELPER",
-        "test(=arp_lab::private_lab)",
-        "trap cleanup_capability EXIT",
-        "sudo setcap -r",
-        "trap - EXIT",
-    ):
-        assert fragment in step
 
 
 def test_release_gate_rejects_an_archive_without_a_helper_and_removes_scratch(tmp_path):

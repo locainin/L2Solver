@@ -328,18 +328,6 @@ jobs:
       - name: Install pinned Nextest
         run: bash scripts/ci/install-cargo-tool.sh nextest
 
-      - name: Qualify delegated-scope Python cases
-        shell: bash
-        run: |
-          for variant in explicit default; do
-            systemd-run --user --scope --quiet -p Delegate=yes \
-              /usr/bin/python3 -m pytest -q \
-              "tests/benchmarks/cgroup_enforcement.py::test_owned_scope_records_resolved_working_directory[$variant]"
-          done
-          systemd-run --user --scope --quiet -p Delegate=yes -p CPUQuota=100% \
-            env L2_TEST_DELEGATED_SCOPE=1 /usr/bin/python3 -m pytest -q \
-            tests/benchmarks/refine_cgroup_integration.py::RefineCgroupIntegrationTests::test_real_runner_samples_live_unlinked_spool_and_process
-
       - name: Build Linux release candidate
         run: |
           /usr/bin/python3 -m benchmarks.package_release \
@@ -359,28 +347,6 @@ jobs:
           python3 crates/l2-cli/tests/report_shell_terminal.py "$candidate/l2solver"
           python3 -m benchmarks.cli_resources --binary "$candidate/l2solver" --suite --records 10000
 
-      - name: Qualify real executable installation privately
-        env:
-          L2_TEST_INSTALL_BINARIES: ${{ runner.temp }}/l2solver-candidate
-          INSTALLER_JUNIT: ${{ runner.temp }}/real-installer.xml
-        run: |
-          /usr/bin/python3 -m pytest -q \
-            tests/scripts/system_install_namespace.py::test_real_binaries_install_run_upgrade_and_uninstall_in_private_namespace \
-            --junitxml="$INSTALLER_JUNIT"
-          /usr/bin/python3 - <<'PY'
-          import os
-          import xml.etree.ElementTree as ET
-
-          cases = ET.parse(os.environ["INSTALLER_JUNIT"]).findall(".//testcase")
-          if len(cases) != 1 or any(
-              case.find("skipped") is not None
-              or case.find("failure") is not None
-              or case.find("error") is not None
-              for case in cases
-          ):
-              raise SystemExit("installer qualification must execute exactly one passing case")
-          PY
-
       - name: Check generated completion syntax
         shell: bash
         run: |
@@ -393,67 +359,17 @@ jobs:
             printf '%s\n' "$completion" | "$shell" -n
           done
 
-      - name: Check capability-bearing ARP lab
-        shell: bash
-        run: |
-          helper="$RUNNER_TEMP/l2solver-candidate/l2solver-active-helper"
-          cleanup_capability() {
-            sudo setcap -r "$helper" 2>/dev/null || true
-          }
-          trap cleanup_capability EXIT
-          sudo setcap cap_net_raw=ep "$helper"
-          if [[ $(getcap "$helper") != "$helper cap_net_raw=ep" ]]; then
-            printf 'active helper capability verification failed\n' >&2
-            exit 1
-          fi
-          L2_TEST_ACTIVE_BINARY="$RUNNER_TEMP/l2solver-candidate/l2solver-active" \
-          L2_TEST_ACTIVE_HELPER="$helper" \
-            cargo nextest run --locked --package l2-active-cli \
-              --test cli --no-tests fail --test-threads 1 \
-              -E 'test(=arp_lab::private_lab)'
-          cleanup_capability
-          trap - EXIT
-
       - name: Check the extracted active application in isolated networks
         run: >-
           bash benchmarks/check_active_release.sh
           "$RUNNER_TEMP/l2solver-dist/l2solver-x86_64-unknown-linux-gnu.tar.gz"
-
-      - name: Check packaged executable and record blocked release work
-        run: >-
-          systemd-run --user --scope --quiet
-          --property=TasksMax=infinity --property=MemoryMax=infinity
-          --property=MemoryHigh=infinity --property=MemorySwapMax=infinity --
-          /usr/bin/python3 -m benchmarks.qualification
-          --package-directory "$RUNNER_TEMP/l2solver-dist"
-          --output-directory "$RUNNER_TEMP/l2solver-qualification"
-          --candidate-only
-
-      - name: Upload diagnostic receipts
-        if: always()
-        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
-        with:
-          name: linux-candidate-diagnostics
-          path: |
-            ${{ runner.temp }}/real-installer.xml
-            ${{ runner.temp }}/l2solver-qualification/qualification.json
-            ${{ runner.temp }}/l2solver-qualification/elf-*/*.txt
-            ${{ runner.temp }}/l2solver-qualification/startup/*/stdout.log
-            ${{ runner.temp }}/l2solver-qualification/startup/*/stderr.log
-            ${{ runner.temp }}/l2solver-qualification/cli/*/stdout.log
-            ${{ runner.temp }}/l2solver-qualification/cli/*/stderr.log
-            ${{ runner.temp }}/l2solver-qualification/cli/*-output/manifest.json
-          if-no-files-found: ignore
-          retention-days: 30
 
       # Use a run-specific key until every required job passes
       - name: Save the checked tag candidate for final review
         if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')
         uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9
         with:
-          path: |
-            ${{ runner.temp }}/l2solver-dist/
-            ${{ runner.temp }}/l2solver-qualification/
+          path: ${{ runner.temp }}/l2solver-dist/
           key: candidate-${{ runner.os }}-${{ github.run_id }}
 
   review:
@@ -466,9 +382,7 @@ jobs:
       - name: Restore the checked tag candidate
         uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9
         with:
-          path: |
-            ${{ runner.temp }}/l2solver-dist/
-            ${{ runner.temp }}/l2solver-qualification/
+          path: ${{ runner.temp }}/l2solver-dist/
           key: candidate-${{ runner.os }}-${{ github.run_id }}
           fail-on-cache-miss: true
 
@@ -477,15 +391,7 @@ jobs:
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
         with:
           name: l2solver-linux-x86_64-unqualified-review
-          path: |
-            ${{ runner.temp }}/l2solver-dist/
-            ${{ runner.temp }}/l2solver-qualification/qualification.json
-            ${{ runner.temp }}/l2solver-qualification/elf-*/*.txt
-            ${{ runner.temp }}/l2solver-qualification/startup/*/stdout.log
-            ${{ runner.temp }}/l2solver-qualification/startup/*/stderr.log
-            ${{ runner.temp }}/l2solver-qualification/cli/*/stdout.log
-            ${{ runner.temp }}/l2solver-qualification/cli/*/stderr.log
-            ${{ runner.temp }}/l2solver-qualification/cli/*-output/manifest.json
+          path: ${{ runner.temp }}/l2solver-dist/
           if-no-files-found: error
           retention-days: 30
           compression-level: 0

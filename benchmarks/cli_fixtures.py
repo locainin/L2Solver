@@ -1,15 +1,91 @@
 """Deterministic saved Ethernet captures for CLI profiling."""
 
 import struct
-
-from benchmarks.qualification.fixture import http_capture
-from benchmarks.runner.capture import iter_packets
+from dataclasses import dataclass
 
 KINDS = ("mixed", "malformed", "multi", "diverse")
+HTTP_BODY = b"l2solver packaged candidate fixture\n"
+
+
+@dataclass(frozen=True)
+class Packet:
+    offset: int
+    length: int
+    link_type: int
+
+
+def _checksum(data):
+    if len(data) % 2:
+        data += b"\x00"
+    total = sum(struct.unpack(f"!{len(data) // 2}H", data))
+    while total >> 16:
+        total = (total & 0xFFFF) + (total >> 16)
+    return (~total) & 0xFFFF
+
+
+def _tcp_frame(sequence, flags, payload):
+    source = bytes((192, 0, 2, 10))
+    destination = bytes((192, 0, 2, 20))
+    length = 20 + len(payload)
+    tcp = (
+        struct.pack("!HHIIBBHHH", 40000, 80, sequence, 0, 0x50, flags, 1024, 0, 0)
+        + payload
+    )
+    # Real packet checksums keep the fixture usable by independent tools
+    pseudo = source + destination + struct.pack("!BBH", 0, 6, length)
+    tcp = tcp[:16] + struct.pack("!H", _checksum(pseudo + tcp)) + tcp[18:]
+    header = struct.pack(
+        "!BBHHHBBH4s4s", 0x45, 0, 20 + length, 1, 0, 64, 6, 0, source, destination
+    )
+    header = header[:10] + struct.pack("!H", _checksum(header)) + header[12:]
+    return b"\x00" * 12 + b"\x08\x00" + header + tcp
+
+
+def http_capture():
+    request = (
+        b"POST /upload HTTP/1.1\r\nHost: example.test\r\nContent-Length: "
+        + str(len(HTTP_BODY)).encode("ascii")
+        + b"\r\n\r\n"
+        + HTTP_BODY
+    )
+    frames = (_tcp_frame(100, 0x02, b""), _tcp_frame(101, 0x18, request))
+    capture = bytearray(struct.pack("<IHHIIII", 0xA1B2C3D4, 2, 4, 0, 0, 65535, 1))
+    for number, frame in enumerate(frames):
+        capture.extend(struct.pack("<IIII", 1, number, len(frame), len(frame)))
+        capture.extend(frame)
+    return bytes(capture)
+
+
+def iter_packets(data):
+    """Yield packet offsets and lengths from a classic PCAP or PCAPNG byte buffer."""
+    magic = bytes(data[:4])
+    if magic in (b"\xd4\xc3\xb2\xa1", b"\xa1\xb2\xc3\xd4"):
+        endian = "<" if magic == b"\xd4\xc3\xb2\xa1" else ">"
+        link_type = struct.unpack_from(endian + "I", data, 20)[0] & 0xFFFF
+        cursor = 24
+        while cursor < len(data):
+            _, _, captured, _ = struct.unpack_from(endian + "IIII", data, cursor)
+            yield Packet(cursor + 16, captured, link_type)
+            cursor += 16 + captured
+        return
+    if magic != b"\x0a\x0d\x0d\x0a":
+        raise ValueError("unsupported capture magic")
+    interfaces, cursor, endian = [], 0, "<"
+    while cursor < len(data):
+        if bytes(data[cursor : cursor + 4]) == b"\x0a\x0d\x0d\x0a":
+            endian = "<" if bytes(data[cursor + 8 : cursor + 12]) == b"\x4d\x3c\x2b\x1a" else ">"
+            interfaces = []
+        kind, length = struct.unpack_from(endian + "II", data, cursor)
+        if kind == 1:
+            interfaces.append(struct.unpack_from(endian + "H", data, cursor + 8)[0])
+        elif kind == 6:
+            interface, _, _, captured, _ = struct.unpack_from(endian + "IIIII", data, cursor + 8)
+            yield Packet(cursor + 28, captured, interfaces[interface])
+        cursor += length
 
 
 def write_capture(path, records):
-    # Repeat the two qualification frames with increasing microsecond timestamps
+    # Repeat the two fixture frames with increasing microsecond timestamps
     fixture = http_capture()
     frames = [
         fixture[p.offset - 8 : p.offset + p.length] for p in iter_packets(fixture)

@@ -6,7 +6,7 @@ import sys
 import pytest
 
 from benchmarks import cli_resources as profile
-from benchmarks.qualification.fixture import http_capture
+from benchmarks.cli_fixtures import http_capture, iter_packets
 
 
 def test_capture_preserves_frames_and_odd_count(tmp_path):
@@ -98,7 +98,7 @@ def test_zero_limits_fail_before_build(option):
 
 
 def test_installer_features(tmp_path):
-    from scripts.build_install import PROFILES
+    from benchmarks.cli_build import PROFILES
 
     for variant, features in PROFILES.items():
         command = profile.build_command(tmp_path, variant, 1, "debug")
@@ -109,8 +109,6 @@ def test_installer_features(tmp_path):
 
 @pytest.mark.parametrize("kind", ["mixed", "malformed", "multi"])
 def test_saved_fixtures(tmp_path, kind):
-    from benchmarks.runner.capture import iter_packets
-
     path = tmp_path / "input.pcapng"
     profile.write_pcapng(path, 7, kind)
     data = path.read_bytes()
@@ -319,7 +317,7 @@ def test_history_cannot_append_to_binary(tmp_path):
 def test_matrix_has_each_shipping_combination_once(monkeypatch):
     from itertools import combinations
 
-    from scripts.build_install import PROFILES
+    from benchmarks.cli_build import PROFILES
 
     monkeypatch.setattr(sys, "argv", ["profile", "--matrix"])
     variants = profile.parse_args().variant
@@ -359,8 +357,6 @@ def test_incremental_build_leaves_original_untouched(tmp_path, monkeypatch):
 
 
 def test_diverse_cycle(tmp_path):
-    from benchmarks.runner.capture import iter_packets
-
     path = tmp_path / "diverse.pcapng"
     profile.write_pcapng(path, 12, "diverse")
     data = path.read_bytes()
@@ -409,8 +405,6 @@ def test_baseline_caps_build_growth(tmp_path, monkeypatch):
 
 
 def test_diverse_addresses_are_bounded(tmp_path):
-    from benchmarks.runner.capture import iter_packets
-
     path = tmp_path / "input.pcapng"
     profile.write_pcapng(path, 6 * 100, "diverse")
     data = path.read_bytes()
