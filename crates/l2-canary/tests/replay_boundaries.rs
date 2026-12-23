@@ -50,3 +50,74 @@ fn max_sequence_not_change_state() -> Result<(), Box<dyn Error>> {
     assert_eq!(guard.len(), 1);
     Ok(())
 }
+
+#[test]
+fn stale_rejection_preserves_local_history() -> Result<(), Box<dyn Error>> {
+    let mut guard = ReplayGuard::new();
+    let earlier = verified(3)?;
+    let latest = verified(8)?;
+    guard.accept(&latest)?;
+    assert_eq!(
+        guard.accept(&earlier),
+        Err(ReplayError::NonIncreasing {
+            previous: 8,
+            sequence: 3,
+        })
+    );
+
+    // A fresh guard starts independently even while the original remains live
+    let mut fresh = ReplayGuard::default();
+    fresh.accept(&earlier)?;
+    assert_eq!(
+        guard.accept(&latest),
+        Err(ReplayError::NonIncreasing {
+            previous: 8,
+            sequence: 8,
+        })
+    );
+    guard.accept(&verified(9)?)?;
+    assert_eq!(guard.len(), 1);
+    Ok(())
+}
+
+#[test]
+fn full_guard_preserves_existing_watermarks() -> Result<(), Box<dyn Error>> {
+    let mut guard = ReplayGuard::new();
+    let source = l2_canary::AgentId::new(SOURCE)?;
+    let destination = l2_canary::AgentId::new(DESTINATION)?;
+    let agent = AgentKey::new(source, &[7; MIN_KEY_LEN])?;
+    let sample = |id: u128, sequence| -> Result<_, Box<dyn Error>> {
+        let identity =
+            CanaryIdentity::new(RunId::from_recorded(id.to_be_bytes())?, source, destination)?;
+        let value = Canary::new(identity, sequence, [1; l2_canary::NONCE_LEN])?;
+        let key = SessionKey::derive(&agent, &identity)?;
+        let wire = encode(&value, &key)?;
+        Ok(verify(UnverifiedCanary::new(&wire), &key)?)
+    };
+    let limit = l2_canary::MAX_REPLAY_IDENTITIES;
+    for run in 1..=limit {
+        guard.accept(&sample(run as u128, 1)?)?;
+    }
+    assert_eq!(
+        guard.accept(&sample(limit as u128 + 1, 1)?),
+        Err(ReplayError::IdentityLimit { max: limit })
+    );
+    guard.accept(&sample(1, 2)?)?;
+    assert_eq!(
+        guard.accept(&sample(1, 1)?),
+        Err(ReplayError::NonIncreasing {
+            previous: 2,
+            sequence: 1
+        })
+    );
+    // Neither overflow nor advancing the first run may replace or advance the last run
+    assert_eq!(
+        guard.accept(&sample(limit as u128, 1)?),
+        Err(ReplayError::NonIncreasing {
+            previous: 1,
+            sequence: 1,
+        })
+    );
+    assert_eq!(guard.len(), limit);
+    Ok(())
+}
