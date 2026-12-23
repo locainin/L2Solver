@@ -163,7 +163,7 @@ fn rejects_undefined_peer_flags() -> Result<(), Box<dyn Error>> {
 }
 
 #[test]
-fn participant_partnerless_encoding_and_error_bounds() -> Result<(), Box<dyn Error>> {
+fn pagp_participant_bounds() -> Result<(), Box<dyn Error>> {
     use l2_active::pagp::PagpError;
 
     for (prio, port_if, grp_if) in [(0, 1, 1), (1, 0, 1), (1, 1, 0)] {
@@ -245,7 +245,7 @@ fn participant_partnerless_encoding_and_error_bounds() -> Result<(), Box<dyn Err
 }
 
 #[test]
-fn pagp_error_display_covers_all_variants() {
+fn pagp_error_display() {
     use l2_active::pagp::PagpError;
 
     for (error, needle) in [
@@ -259,7 +259,7 @@ fn pagp_error_display_covers_all_variants() {
     }
 }
 
-fn pagp_frame_with_tlvs(
+fn pagp_tlv_frame(
     base_frame: &[u8],
     tlv_count: u16,
     tlv_bytes: &[u8],
@@ -286,8 +286,7 @@ fn pagp_frame_with_tlvs(
 }
 
 #[test]
-fn decoder_validates_tlvs_partner_correlation_and_rejects_malformed_extensions()
--> Result<(), Box<dyn Error>> {
+fn pagp_tlv_decoding() -> Result<(), Box<dyn Error>> {
     let local = PagpProbe::new(
         mac(1)?,
         PagpFlags::new(false, false, true),
@@ -306,7 +305,7 @@ fn decoder_validates_tlvs_partner_correlation_and_rejects_malformed_extensions()
     valid_tlvs.extend_from_slice(&[0, 2, 0, 9, b'G', b'i', b'0', b'/', b'1']);
     valid_tlvs.extend_from_slice(&[0, 3, 0, 10, 2, 0, 0, 0, 0, 2]);
     valid_tlvs.extend_from_slice(&[0, 4, 0, 6, 0xaa, 0xbb]);
-    let with_valid_tlvs = pagp_frame_with_tlvs(peer.frame(), 4, &valid_tlvs)?;
+    let with_valid_tlvs = pagp_tlv_frame(peer.frame(), 4, &valid_tlvs)?;
 
     // Invalid cases:
     // 1. Self-echo
@@ -317,19 +316,19 @@ fn decoder_validates_tlvs_partner_correlation_and_rejects_malformed_extensions()
     let mut bad_learn = peer.frame().to_vec();
     *bad_learn.get_mut(30).ok_or("learn cap")? = 3;
     // 4. Unknown TLV kind (5)
-    let bad_kind = pagp_frame_with_tlvs(peer.frame(), 1, &[0, 5, 0, 4])?;
+    let bad_kind = pagp_tlv_frame(peer.frame(), 1, &[0, 5, 0, 4])?;
     // 5. Non-printable ASCII in TLV kind 1
-    let bad_ascii = pagp_frame_with_tlvs(peer.frame(), 1, &[0, 1, 0, 6, 0x01, 0x02])?;
+    let bad_ascii = pagp_tlv_frame(peer.frame(), 1, &[0, 1, 0, 6, 0x01, 0x02])?;
     // 6. Kind 3 with wrong length (5 instead of 6 value bytes -> total 9)
-    let bad_kind3 = pagp_frame_with_tlvs(peer.frame(), 1, &[0, 3, 0, 9, 1, 2, 3, 4, 5])?;
+    let bad_kind3 = pagp_tlv_frame(peer.frame(), 1, &[0, 3, 0, 9, 1, 2, 3, 4, 5])?;
     // 7. Trailing unconsumed bytes after declared TLV count
-    let trailing = pagp_frame_with_tlvs(peer.frame(), 0, &[0, 4, 0, 4])?;
+    let trailing = pagp_tlv_frame(peer.frame(), 0, &[0, 4, 0, 4])?;
     // 8. Too many TLVs (17 > MAX_TLVS=16)
     let mut seventeen = Vec::new();
     for _ in 0..17 {
         seventeen.extend_from_slice(&[0, 4, 0, 4]);
     }
-    let too_many_tlvs = pagp_frame_with_tlvs(peer.frame(), 17, &seventeen)?;
+    let too_many_tlvs = pagp_tlv_frame(peer.frame(), 17, &seventeen)?;
 
     let to_event = |frame: Vec<u8>| -> Result<ReceiveEvent, Box<dyn Error>> {
         let len = u32::try_from(frame.len())?;

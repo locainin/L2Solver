@@ -48,7 +48,7 @@ fn interrupted_discovery_is_cancelled_only_when_cancellation_was_requested() {
 }
 
 #[test]
-fn require_acknowledgements_requires_both_disruptive_and_dedicated_flags() {
+fn acknowledgement_flags_required() {
     assert!(require_acknowledgements(true, true, "test assessment").is_ok());
     for (disruptive, dedicated) in [(false, true), (true, false), (false, false)] {
         let result = require_acknowledgements(disruptive, dedicated, "test assessment");
@@ -66,7 +66,7 @@ fn require_acknowledgements_requires_both_disruptive_and_dedicated_flags() {
 
 #[cfg(target_os = "linux")]
 #[test]
-fn discovery_and_open_failures_classify_timeout_cancel_and_io_errors() {
+fn preflight_error_classification() {
     let cancelled = AtomicBool::new(true);
     let running = AtomicBool::new(false);
 
@@ -183,8 +183,7 @@ fn assert_stopped_case(
 
 #[cfg(target_os = "linux")]
 #[test]
-fn write_stopped_renders_text_and_json_for_all_preflight_stages_and_stops()
--> Result<(), Box<dyn StdError>> {
+fn write_stopped_rendering() -> Result<(), Box<dyn StdError>> {
     let selector = l2_active_linux::InterfaceSelector::new("test0")?;
     let target: IpAddr = "192.0.2.10".parse()?;
     let cases = [

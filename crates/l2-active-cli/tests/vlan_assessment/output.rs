@@ -403,8 +403,7 @@ fn cancelled_preflight_names_both_interfaces_and_does_not_claim_a_send()
 }
 
 #[test]
-fn deadline_preflight_and_failure_cleanup_states_are_rendered_accurately()
--> Result<(), Box<dyn Error>> {
+fn vlan_cleanup_rendering() -> Result<(), Box<dyn Error>> {
     // Non-cancelled preflight stop returns Incomplete and escapes control chars in text mode
     let mut text_out = Vec::new();
     let outcome = write_stopped(

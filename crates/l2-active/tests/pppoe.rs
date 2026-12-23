@@ -292,8 +292,7 @@ fn encode_pado_tags(tags: &[u8]) -> Result<Vec<u8>, Box<dyn Error>> {
 }
 
 #[test]
-fn pado_handles_end_of_list_unknown_tags_fallback_service_and_dedup() -> Result<(), Box<dyn Error>>
-{
+fn pado_tag_handling() -> Result<(), Box<dyn Error>> {
     let probe = probe(None)?;
     // Unknown vendor tag + two non-matching Service-Name tags (keeps first) + End-Of-List at end
     let mut tags = Vec::new();
@@ -336,8 +335,7 @@ fn pado_handles_end_of_list_unknown_tags_fallback_service_and_dedup() -> Result<
 }
 
 #[test]
-fn pado_rejects_malformed_duplicate_oversized_and_trailing_eol_tags() -> Result<(), Box<dyn Error>>
-{
+fn pado_malformed_tags() -> Result<(), Box<dyn Error>> {
     let probe = probe(None)?;
 
     // 1. Non-empty End-Of-List tag

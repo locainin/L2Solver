@@ -306,8 +306,7 @@ fn excessive_or_truncated_proc_data_is_rejected() {
 }
 
 #[test]
-fn select_link_local_and_builders_enforce_eligibility_and_unambiguity() -> Result<(), Box<dyn Error>>
-{
+fn link_local_selection() -> Result<(), Box<dyn Error>> {
     let single = fixture(vec![
         assignment("2001:db8::1", 64, 0, 0x80)?,
         assignment(SOURCE, 64, 0x20, 0x80)?,
@@ -356,8 +355,7 @@ fn select_link_local_and_builders_enforce_eligibility_and_unambiguity() -> Resul
 }
 
 #[test]
-fn select_link_local_rejects_unsuitable_links_invalid_macs_and_unusable_addresses()
--> Result<(), Box<dyn Error>> {
+fn link_local_rejections() -> Result<(), Box<dyn Error>> {
     for (hardware_type, flags, mtu) in [
         (0, 0x1001, 1500),
         (1, 0x1000, 1500),
@@ -429,7 +427,7 @@ fn select_link_local_rejects_unsuitable_links_invalid_macs_and_unusable_addresse
 }
 
 #[test]
-fn prefix_contains_enforces_bounds_and_prefix_length_boundaries() -> Result<(), Box<dyn Error>> {
+fn prefix_contains_bounds() -> Result<(), Box<dyn Error>> {
     let base: Ipv6Addr = "2001:db8:1::1".parse()?;
     let same_64: Ipv6Addr = "2001:db8:1::ffff".parse()?;
     let other_64: Ipv6Addr = "2001:db8:2::1".parse()?;

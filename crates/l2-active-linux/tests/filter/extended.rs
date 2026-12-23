@@ -462,7 +462,7 @@ fn dhcp_load_filter_and_memberships_admit_virtual_client_unicast_replies() -> Te
 }
 
 #[test]
-fn vrrp_v6_filter_enforces_multicast_hop_limit_and_vrid() -> TestResult {
+fn vrrp_v6_filter_rules() -> TestResult {
     use std::num::{NonZeroU8, NonZeroU16};
 
     let limits = test_limits(1, 32, 65_536)?;
@@ -488,7 +488,7 @@ fn vrrp_v6_filter_enforces_multicast_hop_limit_and_vrid() -> TestResult {
 }
 
 #[test]
-fn lacp_pagp_and_udld_filters_enforce_protocol_envelopes() -> TestResult {
+fn link_control_filters() -> TestResult {
     use std::num::NonZeroU8;
 
     let limits = test_limits(1, 32, 65_536)?;
@@ -567,7 +567,7 @@ fn fresh_nonce(tag: u64) -> [u8; l2_canary::NONCE_LEN] {
 }
 
 #[test]
-fn vxlan_mobility_filter_admits_step_ips_and_rejects_multicast_outer_mac() -> TestResult {
+fn vxlan_mobility_filter() -> TestResult {
     let limits = test_limits(1, 32, 65_536)?;
     let (local, peer, second) = (mac(LOCAL_MAC)?, mac(PEER_MAC)?, mac([2, 0, 0, 0, 0, 3])?);
     let (canary_a, key) = test_canary_and_key()?;
@@ -615,7 +615,7 @@ fn vxlan_mobility_filter_admits_step_ips_and_rejects_multicast_outer_mac() -> Te
 }
 
 #[test]
-fn vtp_domain_remainders_glbp_wildcard_eapol_key_pae_and_reject_only_filters() -> TestResult {
+fn extended_protocol_filters() -> TestResult {
     let limits = test_limits(1, 32, 65_536)?;
     let (local, peer) = (mac(LOCAL_MAC)?, mac(PEER_MAC)?);
 

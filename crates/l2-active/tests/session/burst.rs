@@ -127,7 +127,7 @@ fn sequence_refreshes_pre_send_accounting_after_each_send() -> Result<(), Box<dy
 }
 
 #[test]
-fn burst_maps_interface_down_and_missing_pre_send_accounting() -> Result<(), Box<dyn Error>> {
+fn burst_error_accounting() -> Result<(), Box<dyn Error>> {
     let limits = Limits::new(Duration::from_millis(50), 8, 4096)?;
 
     // NetworkDown and NotConnected map to StopReason::InterfaceDown
@@ -168,8 +168,7 @@ fn burst_maps_interface_down_and_missing_pre_send_accounting() -> Result<(), Box
 }
 
 #[test]
-fn cleanup_sequence_skips_cleanup_when_never_sent_or_transport_failed() -> Result<(), Box<dyn Error>>
-{
+fn cleanup_skipped_unsent() -> Result<(), Box<dyn Error>> {
     let limits = Limits::new(Duration::from_millis(200), 8, 4096)?;
     let stimulus = [1_u8; 60];
     let cleanup = [2_u8; 60];

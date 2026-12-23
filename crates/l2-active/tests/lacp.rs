@@ -136,7 +136,7 @@ fn rejects_unbounded_or_identical_profiles() -> Result<(), Box<dyn Error>> {
 }
 
 #[test]
-fn participant_and_state_bit_mapping_bounds() -> Result<(), Box<dyn Error>> {
+fn lacp_participant_bounds() -> Result<(), Box<dyn Error>> {
     use l2_active::lacp::LacpError;
 
     for (sys_prio, key, port_prio, port) in [(0, 7, 1, 1), (1, 0, 1, 1), (1, 7, 0, 1), (1, 7, 1, 0)]
@@ -188,7 +188,7 @@ fn participant_and_state_bit_mapping_bounds() -> Result<(), Box<dyn Error>> {
 }
 
 #[test]
-fn interval_schedule_and_error_display_bounds() -> Result<(), Box<dyn Error>> {
+fn lacp_schedule_errors() -> Result<(), Box<dyn Error>> {
     use l2_active::lacp::LacpError;
 
     let one = NonZeroU8::MIN;
@@ -241,8 +241,7 @@ fn interval_schedule_and_error_display_bounds() -> Result<(), Box<dyn Error>> {
 }
 
 #[test]
-fn decode_rejects_self_echo_malformed_tlvs_and_nonzero_reserved_bytes() -> Result<(), Box<dyn Error>>
-{
+fn lacp_decode_rejections() -> Result<(), Box<dyn Error>> {
     let local = LacpProbe::new(
         mac(1)?,
         participant(1, 1)?,

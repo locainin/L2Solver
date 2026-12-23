@@ -311,8 +311,7 @@ fn provider_qinq_reconstructs_auxiliary_offloaded_vlan_tags() -> Result<(), Box<
 }
 
 #[test]
-fn tagged_arp_run_restores_on_normal_and_cancelled_runs_and_checks_bounds()
--> Result<(), Box<dyn Error>> {
+fn tagged_arp_restoration() -> Result<(), Box<dyn Error>> {
     use l2_active::dot1q::TaggedArpPlanError;
 
     // Invalid IPs, remaining MAC collisions, and exact schedule boundary (124ms vs 125ms)
@@ -395,7 +394,7 @@ fn tagged_arp_run_restores_on_normal_and_cancelled_runs_and_checks_bounds()
 }
 
 #[test]
-fn dot1q_plan_errors_have_descriptive_display() {
+fn dot1q_error_display() {
     use l2_active::dot1q::{QinQPlanError, TaggedArpPlanError};
 
     for (error, needle) in [
@@ -421,8 +420,7 @@ fn dot1q_plan_errors_have_descriptive_display() {
 }
 
 #[test]
-fn provider_qinq_validates_payload_destination_and_rejects_bad_canaries()
--> Result<(), Box<dyn Error>> {
+fn provider_qinq_validation() -> Result<(), Box<dyn Error>> {
     use l2_active::dot1q::QinQPlanError;
 
     let (canary, key) = canary()?;

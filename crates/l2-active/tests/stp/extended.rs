@@ -197,7 +197,7 @@ fn pvst_rejects_reserved_duplicate_or_oversized_matrices() -> Result<(), Box<dyn
 }
 
 #[test]
-fn mstp_validates_region_port_and_schedule_bounds() -> Result<(), Box<dyn Error>> {
+fn mstp_plan_bounds() -> Result<(), Box<dyn Error>> {
     let one_u8 = NonZeroU8::MIN;
     let one_u16 = NonZeroU16::MIN;
     let lim = limits()?;
@@ -258,7 +258,7 @@ fn mstp_validates_region_port_and_schedule_bounds() -> Result<(), Box<dyn Error>
 }
 
 #[test]
-fn mstp_rejects_mismatched_region_self_echo_and_invalid_v3_length() -> Result<(), Box<dyn Error>> {
+fn mstp_decode_rejections() -> Result<(), Box<dyn Error>> {
     let one_u8 = NonZeroU8::MIN;
     let one_u16 = NonZeroU16::MIN;
     let lim = limits()?;
@@ -333,8 +333,7 @@ fn mstp_rejects_mismatched_region_self_echo_and_invalid_v3_length() -> Result<()
 }
 
 #[test]
-fn pvst_rejects_ambiguous_identity_mismatched_origin_tlv_and_checks_errors()
--> Result<(), Box<dyn Error>> {
+fn pvst_decode_rejections() -> Result<(), Box<dyn Error>> {
     assert!(matches!(
         PvstProbe::new(mac(1)?, mac(1)?, &[10], limits()?),
         Err(ExtendedStpError::AmbiguousIdentity)

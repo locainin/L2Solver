@@ -235,8 +235,7 @@ fn typed_tag_listener_requires_matching_auxiliary_tpid_and_vlan() -> Result<(), 
 }
 
 #[test]
-fn listening_enforces_byte_limit_backend_violation_and_terminal_events()
--> Result<(), Box<dyn Error>> {
+fn listen_limit_violations() -> Result<(), Box<dyn Error>> {
     // ByteLimit reached cleanly after one 60-byte frame
     let frame = support::captured(vec![1; 60], Some(support::identity()?), 60)?;
     let mut link = support::Link::new(vec![ReceiveEvent::Frame(frame)], Some(0))?;

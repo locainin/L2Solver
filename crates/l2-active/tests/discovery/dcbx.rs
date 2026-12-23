@@ -271,7 +271,7 @@ fn dcbx_matches_reordered_peer_applications() -> Result<(), Box<dyn Error>> {
 }
 
 #[test]
-fn dcbx_sticky_mismatch_selectors_malformed_peer_and_error_display() -> Result<(), Box<dyn Error>> {
+fn dcbx_peer_mismatch_errors() -> Result<(), Box<dyn Error>> {
     let cbs_ets = DcbxEts::new(
         false,
         true,
@@ -340,7 +340,7 @@ fn dcbx_sticky_mismatch_selectors_malformed_peer_and_error_display() -> Result<(
 }
 
 #[test]
-fn dcbx_malformed_peer_tsa_falls_back_to_lldp_activity() -> Result<(), Box<dyn Error>> {
+fn dcbx_malformed_tsa_fallback() -> Result<(), Box<dyn Error>> {
     let probe = DcbxProbe::new(
         MacAddress::new([2, 0, 0, 0, 0, 1])?,
         DcbxProfile::new(
@@ -380,7 +380,7 @@ fn dcbx_malformed_peer_tsa_falls_back_to_lldp_activity() -> Result<(), Box<dyn E
 }
 
 #[test]
-fn dcbx_error_display_covers_all_variants() {
+fn dcbx_error_display() {
     use l2_active::discovery::DcbxError;
 
     for (error, needle) in [

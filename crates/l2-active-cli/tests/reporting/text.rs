@@ -92,8 +92,7 @@ fn listener_json_propagates_real_output_failure() -> Result<(), Box<dyn Error>> 
 }
 
 #[test]
-fn safe_json_compact_line_escapes_controls_in_keys_and_values_and_roundtrips()
--> Result<(), Box<dyn Error>> {
+fn safe_json_control_escaping() -> Result<(), Box<dyn Error>> {
     let key = "k\u{202e}\u{0085}ey";
     let value = "ok \x00\x1b\x7f\u{0080}\u{009f}\u{061c}\u{200e}\u{200f}\u{2028}\u{2029}\u{202e}\u{2066}\u{206f} café 🚀";
     let mut map = serde_json::Map::new();

@@ -291,7 +291,7 @@ fn check_direct_plan_wrappers(
 }
 
 #[test]
-fn membership_error_formats_and_exposes_underlying_io_source() {
+fn membership_error_display() {
     let binding = MembershipError::Binding(io::Error::new(io::ErrorKind::InvalidInput, "bad fd"));
     assert!(
         binding
@@ -322,7 +322,7 @@ fn membership_error_formats_and_exposes_underlying_io_source() {
 }
 
 #[test]
-fn isl_groups_enumerate_all_thirty_two_cisco_multicast_destinations() {
+fn isl_multicast_groups() {
     let groups: Vec<[u8; 6]> = isl_groups().collect();
     assert_eq!(groups.len(), 32);
     let unique: HashSet<[u8; 6]> = groups.iter().copied().collect();

@@ -164,7 +164,7 @@ fn rejects_checksum_corruption_as_unmatched() -> Result<(), Box<dyn Error>> {
 }
 
 #[test]
-fn profile_validates_protocol_and_send_intervals_and_text_bounds() -> Result<(), Box<dyn Error>> {
+fn udld_profile_bounds() -> Result<(), Box<dyn Error>> {
     use l2_active::udld::UdldError;
 
     assert!(matches!(
@@ -240,8 +240,7 @@ fn profile_validates_protocol_and_send_intervals_and_text_bounds() -> Result<(),
 }
 
 #[test]
-fn profile_rejects_sequence_overflow_and_timeout_schedules_with_clear_errors()
--> Result<(), Box<dyn Error>> {
+fn udld_schedule_errors() -> Result<(), Box<dyn Error>> {
     use l2_active::udld::UdldError;
 
     let local = identity(b"LOCAL", b"Gi0/1")?;
@@ -379,7 +378,7 @@ fn malformed_udld_candidates(
 }
 
 #[test]
-fn odd_length_checksum_unknown_tlv_and_strict_correlation_rules() -> Result<(), Box<dyn Error>> {
+fn udld_tlv_correlation() -> Result<(), Box<dyn Error>> {
     // Odd-length device name ("SW1") exercises RFC 5171 low-order odd-byte checksum path
     let local_id = identity(b"LOCAL-1", b"Gi0/1")?;
     let peer_id = identity(b"PEER-2", b"Gi0/2")?;

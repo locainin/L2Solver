@@ -283,7 +283,7 @@ fn preparation_and_run_failures_keep_their_error_and_cleanup_details() -> Result
 }
 
 #[test]
-fn close_error_and_fatal_stop_reasons_stop_remaining_phases() -> Result<(), Box<dyn Error>> {
+fn fatal_stop_halts_phases() -> Result<(), Box<dyn Error>> {
     let budget = Limits::new(Duration::from_secs(1), 10, 1_000)?;
     let ok_report = report(&[arp_fixture::REMOTE_MAC], Some(PreSendUsage::new(0, 0)))?;
     let mut reports = VecDeque::from([ok_report]);
@@ -337,8 +337,7 @@ fn close_error_and_fatal_stop_reasons_stop_remaining_phases() -> Result<(), Box<
 }
 
 #[test]
-fn pre_cancelled_or_expired_engine_skips_all_phases_without_executing() -> Result<(), Box<dyn Error>>
-{
+fn precancelled_engine_skips() -> Result<(), Box<dyn Error>> {
     let budget = Limits::new(Duration::from_secs(1), 10, 1_000)?;
     let mut calls = 0;
     let cancelled_result = engine::run(

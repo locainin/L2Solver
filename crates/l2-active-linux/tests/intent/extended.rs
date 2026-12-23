@@ -378,7 +378,7 @@ fn vlan_tag() -> TestResult<crate::VlanInfo> {
     })
 }
 
-fn ipv6_and_arp_intents(
+fn ipv6_arp_intents(
     source: MacAddress,
     peer: MacAddress,
     owner: MacAddress,
@@ -531,7 +531,7 @@ fn encapsulation_intents(
     ])
 }
 
-fn first_hop_and_control_intents(
+fn first_hop_control_intents(
     source: MacAddress,
     peer: MacAddress,
     owner: MacAddress,
@@ -762,7 +762,7 @@ fn eapol_key_intents(
 }
 
 #[test]
-fn extended_intents_cover_all_tags_intervals_memberships_and_capabilities() -> TestResult {
+fn extended_intent_coverage() -> TestResult {
     let (source, peer, owner) = (test_mac(1)?, test_mac(2)?, test_mac(3)?);
     let limits = Limits::new(Duration::from_secs(12), 32, 65_536)?;
     let ack = ActiveAssessmentAcknowledgement::new(true, true)?;
@@ -776,11 +776,9 @@ fn extended_intents_cover_all_tags_intervals_memberships_and_capabilities() -> T
         );
     }
 
-    let mut all = ipv6_and_arp_intents(source, peer, owner, limits, ack)?;
+    let mut all = ipv6_arp_intents(source, peer, owner, limits, ack)?;
     all.extend(encapsulation_intents(source, peer, owner, limits, ack)?);
-    all.extend(first_hop_and_control_intents(
-        source, peer, owner, limits, ack,
-    )?);
+    all.extend(first_hop_control_intents(source, peer, owner, limits, ack)?);
 
     for (tag, intent, interval, membership) in &all {
         assert_eq!(intent.tag(), *tag);
@@ -813,7 +811,7 @@ fn extended_intents_cover_all_tags_intervals_memberships_and_capabilities() -> T
 }
 
 #[test]
-fn extended_validation_enforces_non_vlan_restrictions_and_vlan_allowance() -> TestResult {
+fn vlan_interface_validation() -> TestResult {
     let (source, peer, owner) = (test_mac(1)?, test_mac(2)?, test_mac(3)?);
     let limits = Limits::new(Duration::from_secs(12), 32, 65_536)?;
     let ack = ActiveAssessmentAcknowledgement::new(true, true)?;
@@ -836,7 +834,7 @@ fn extended_validation_enforces_non_vlan_restrictions_and_vlan_allowance() -> Te
             rejected.push(case.intent);
         }
     }
-    for (tag, intent, _, _) in first_hop_and_control_intents(source, peer, owner, limits, ack)? {
+    for (tag, intent, _, _) in first_hop_control_intents(source, peer, owner, limits, ack)? {
         if matches!(tag, 53 | 57 | 58 | 59 | 61 | 62 | 64) {
             rejected.push(intent);
         }
@@ -865,12 +863,12 @@ fn extended_validation_enforces_non_vlan_restrictions_and_vlan_allowance() -> Te
     let single_v4_vlan = dual_stack_interface(Some(vlan_tag()?))?;
     let pppoe = PppoeDiscoveryProbe::new(source, b"svc", [0x5a; 16], None, limits)?;
     Intent::pppoe_discovery(&pppoe)?.validate(&single_v4_vlan)?;
-    for (tag, intent, _, _) in ipv6_and_arp_intents(source, peer, owner, limits, ack)? {
+    for (tag, intent, _, _) in ipv6_arp_intents(source, peer, owner, limits, ack)? {
         if tag != 41 {
             intent.validate(&single_v4_vlan)?;
         }
     }
-    for (tag, intent, _, _) in first_hop_and_control_intents(source, peer, owner, limits, ack)? {
+    for (tag, intent, _, _) in first_hop_control_intents(source, peer, owner, limits, ack)? {
         if matches!(tag, 54..=56) {
             intent.validate(&single_v4_vlan)?;
         }
@@ -879,7 +877,7 @@ fn extended_validation_enforces_non_vlan_restrictions_and_vlan_allowance() -> Te
 }
 
 #[test]
-fn extended_validation_enforces_ipv6_scopes() -> TestResult {
+fn ipv6_scope_validation() -> TestResult {
     let (source, peer, owner) = (test_mac(1)?, test_mac(2)?, test_mac(3)?);
     let limits = Limits::new(Duration::from_secs(12), 32, 65_536)?;
     let ack = ActiveAssessmentAcknowledgement::new(true, true)?;
@@ -946,7 +944,7 @@ fn extended_validation_enforces_ipv6_scopes() -> TestResult {
 }
 
 #[test]
-fn extended_validation_enforces_tagged_arp_and_vxlan_scopes() -> TestResult {
+fn tagged_arp_vxlan_scopes() -> TestResult {
     let (source, peer, owner) = (test_mac(1)?, test_mac(2)?, test_mac(3)?);
     let limits = Limits::new(Duration::from_secs(12), 32, 65_536)?;
     let ack = ActiveAssessmentAcknowledgement::new(true, true)?;
@@ -1015,7 +1013,7 @@ fn extended_validation_enforces_tagged_arp_and_vxlan_scopes() -> TestResult {
 }
 
 #[test]
-fn extended_validation_enforces_eapol_key_and_pppoe_scopes() -> TestResult {
+fn eapol_pppoe_scopes() -> TestResult {
     let (source, peer) = (test_mac(1)?, test_mac(2)?);
     let limits = Limits::new(Duration::from_secs(12), 32, 65_536)?;
     let ack = ActiveAssessmentAcknowledgement::new(true, true)?;
@@ -1073,7 +1071,7 @@ fn extended_validation_enforces_eapol_key_and_pppoe_scopes() -> TestResult {
 }
 
 #[test]
-fn extended_validation_enforces_first_hop_scopes_and_hsrp_mac_binding() -> TestResult {
+fn first_hop_scope_validation() -> TestResult {
     let (source, peer) = (test_mac(1)?, test_mac(2)?);
     let limits = Limits::new(Duration::from_secs(12), 32, 65_536)?;
     let ack = ActiveAssessmentAcknowledgement::new(true, true)?;

@@ -133,8 +133,7 @@ fn structured_quality_reports_unknown_loss_and_exact_retained_bytes()
 }
 
 #[test]
-fn quality_codes_only_redacts_all_diagnostic_messages_and_cleanup() -> Result<(), Box<dyn StdError>>
-{
+fn quality_codes_only_redaction() -> Result<(), Box<dyn StdError>> {
     let limits = Limits::new(Duration::from_millis(20), 8, 1024)?;
     let mut link = MockLink::listen([])?;
     link.receive_error = Some(|| io::Error::new(io::ErrorKind::PermissionDenied, "DIAG-TX"));
@@ -171,7 +170,7 @@ fn quality_codes_only_redacts_all_diagnostic_messages_and_cleanup() -> Result<()
 }
 
 #[test]
-fn send_modes_cover_burst_interface_down_and_truncation() -> Result<(), Box<dyn StdError>> {
+fn send_mode_errors() -> Result<(), Box<dyn StdError>> {
     let limits = Limits::new(Duration::from_millis(20), 8, 1024)?;
     let probe = l2_active::ArpProbe::new(
         l2_core::MacAddress::new([2, 0, 0, 0, 0, 1])?,
@@ -235,7 +234,7 @@ fn send_modes_cover_burst_interface_down_and_truncation() -> Result<(), Box<dyn 
 }
 
 #[test]
-fn report_common_labels_cover_neighbor_and_stop_reason_variants() {
+fn report_common_labels() {
     assert_eq!(report_common::expected_match_label(Some(true)), "yes");
     assert_eq!(report_common::expected_match_label(Some(false)), "no");
     assert_eq!(report_common::expected_match_label(None), "not specified");
