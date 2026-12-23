@@ -11,8 +11,8 @@ use std::{
 use std::os::unix::fs::PermissionsExt;
 
 use super::{
-    BINARIES, MARKER_NAME, build_specification, collect_artifacts, install_binaries,
-    resolve_bin_directory, uninstall_binaries,
+    BINARIES, MARKER_NAME, build_specification, collect_artifacts, collect_artifacts_with_suffix,
+    install_binaries, installed_filenames, resolve_bin_directory, uninstall_binaries,
 };
 
 #[test]
@@ -111,12 +111,13 @@ fn parses_compiler_artifact_messages_and_detects_missing_binaries() -> Result<()
         "{\"reason\":\"compiler-artifact\",\"target\":{\"name\":\"l2-capture-helper\"},\"executable\":\"/tmp/target/release/l2-capture-helper\"}\n"
     );
     let artifacts = collect_artifacts(Cursor::new(stream), &["l2solver", "l2-capture-helper"])?;
+    let suffix = std::env::consts::EXE_SUFFIX;
     assert_eq!(
-        artifacts.get("l2solver"),
+        artifacts.get(&format!("l2solver{suffix}")),
         Some(&PathBuf::from("/tmp/target/release/l2solver"))
     );
     assert_eq!(
-        artifacts.get("l2-capture-helper"),
+        artifacts.get(&format!("l2-capture-helper{suffix}")),
         Some(&PathBuf::from("/tmp/target/release/l2-capture-helper"))
     );
     assert_eq!(artifacts.len(), 2);
@@ -582,5 +583,40 @@ fn truncated_stream_after_last_artifact_fails() -> Result<(), Box<dyn Error>> {
             .downcast_ref::<serde_json::Error>()
             .is_some_and(serde_json::Error::is_eof)
     );
+    Ok(())
+}
+
+#[test]
+fn windows_executable_suffix_is_preserved_across_install_and_uninstall()
+-> Result<(), Box<dyn Error>> {
+    let root = tempfile::tempdir()?;
+    let source = root.path().join("l2solver.exe");
+    let bin_dir = root.path().join("prefix/bin");
+    fs::write(&source, b"pe-binary")?;
+
+    let stream = serde_json::json!({
+        "reason": "compiler-artifact",
+        "target": {"name": "l2solver"},
+        "executable": source,
+    })
+    .to_string();
+    let artifacts = collect_artifacts_with_suffix(Cursor::new(stream), &["l2solver"], ".exe")?;
+    assert_eq!(artifacts.get("l2solver.exe"), Some(&source));
+
+    let installed = install_binaries(&bin_dir, &artifacts)?;
+    assert_eq!(installed, vec![bin_dir.join("l2solver.exe")]);
+    assert_eq!(fs::read(bin_dir.join("l2solver.exe"))?, b"pe-binary");
+    assert!(!bin_dir.join("l2solver").exists());
+    assert_eq!(
+        fs::read_to_string(bin_dir.join(MARKER_NAME))?,
+        "l2solver.exe\n"
+    );
+
+    let filenames = installed_filenames(&["l2solver"], ".exe");
+    let known = filenames.iter().map(String::as_str).collect::<Vec<_>>();
+    let removed = uninstall_binaries(&bin_dir, &known)?;
+    assert_eq!(removed, vec![bin_dir.join("l2solver.exe")]);
+    assert!(!bin_dir.join("l2solver.exe").exists());
+    assert!(!bin_dir.join(MARKER_NAME).exists());
     Ok(())
 }

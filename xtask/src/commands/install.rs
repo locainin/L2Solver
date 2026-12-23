@@ -69,7 +69,9 @@ pub(super) fn uninstall(install_root: Option<&Path>) -> Result<(), Box<dyn Error
         env::var_os("CARGO_HOME").as_ref(),
         env::var_os("HOME").as_ref(),
     )?;
-    let removed = uninstall_binaries(&bin_dir, BINARIES)?;
+    let filenames = installed_filenames(BINARIES, env::consts::EXE_SUFFIX);
+    let known = filenames.iter().map(String::as_str).collect::<Vec<_>>();
+    let removed = uninstall_binaries(&bin_dir, &known)?;
     if removed.is_empty() {
         println!("no L2Solver binaries found in {}", bin_dir.display());
     } else {
@@ -78,6 +80,17 @@ pub(super) fn uninstall(install_root: Option<&Path>) -> Result<(), Box<dyn Error
         }
     }
     Ok(())
+}
+
+fn installed_filename(target: &str, exe_suffix: &str) -> String {
+    format!("{target}{exe_suffix}")
+}
+
+fn installed_filenames(targets: &[&str], exe_suffix: &str) -> Vec<String> {
+    targets
+        .iter()
+        .map(|target| installed_filename(target, exe_suffix))
+        .collect()
 }
 
 fn reject_root_user() -> Result<(), Box<dyn Error>> {
@@ -161,6 +174,14 @@ fn collect_artifacts<R: BufRead>(
     reader: R,
     expected: &[&str],
 ) -> Result<BTreeMap<String, PathBuf>, Box<dyn Error>> {
+    collect_artifacts_with_suffix(reader, expected, env::consts::EXE_SUFFIX)
+}
+
+fn collect_artifacts_with_suffix<R: BufRead>(
+    reader: R,
+    expected: &[&str],
+    exe_suffix: &str,
+) -> Result<BTreeMap<String, PathBuf>, Box<dyn Error>> {
     let mut artifacts = BTreeMap::new();
     for line in reader.lines() {
         let line = line?;
@@ -182,13 +203,16 @@ fn collect_artifacts<R: BufRead>(
             continue;
         };
         if expected.contains(&name) {
-            artifacts.insert(name.to_owned(), PathBuf::from(executable));
+            artifacts.insert(
+                installed_filename(name, exe_suffix),
+                PathBuf::from(executable),
+            );
         }
     }
     let missing = expected
         .iter()
         .copied()
-        .filter(|name| !artifacts.contains_key(*name))
+        .filter(|name| !artifacts.contains_key(&installed_filename(name, exe_suffix)))
         .collect::<Vec<_>>();
     if !missing.is_empty() {
         return Err(format!(
