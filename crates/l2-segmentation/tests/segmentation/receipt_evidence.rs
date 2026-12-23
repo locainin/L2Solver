@@ -1,6 +1,6 @@
 use l2_segmentation::{
-    AgentId, EvaluationStatus, Evaluator, Plan, Probe, ReceiptError, RuleExpectation, TxCommitment,
-    TxReceipt, plan,
+    AgentId, ControllerEventLedger, EvaluationStatus, Evaluator, Plan, Probe, ReceiptError,
+    RuleExpectation, TxCommitment, TxReceipt, plan,
 };
 
 use super::support::{
@@ -352,5 +352,176 @@ fn per_evaluator_idempotence_and_max_controller_ordinals() -> TestResult {
     max_eval.record_commitment(max_commit)?;
     max_eval.record_tx(max_tx)?;
     max_eval.record_window(max_win)?;
+    Ok(())
+}
+
+fn ledger_tx(run: [u8; 16], seq: u64, ordinal: u64) -> TestResult<TxReceipt> {
+    Ok(TxReceipt::new(
+        run,
+        seq,
+        iface(3)?,
+        [0xab; 32],
+        tx_timing(run, seq, 11, 100, ordinal)?,
+    )?)
+}
+
+fn ledger_win(
+    run: [u8; 16],
+    seq: u64,
+    events: [u64; 3],
+) -> TestResult<l2_segmentation::ObservationWindowReceipt> {
+    Ok(win_receipt(
+        run,
+        seq,
+        dst_agent()?,
+        iface(3)?,
+        win_timing(run, seq, 22, (90, 200), events)?,
+        (0, true),
+    )?)
+}
+
+#[test]
+fn controller_event_ledger_atomic_bundle_and_run_scope() -> TestResult {
+    let other_run = [0x99; 16];
+    let tx = ledger_tx(RUN, 1, 13)?;
+    let win = ledger_win(RUN, 1, [11, 15, 17])?;
+
+    // Atomic bundle succeeds, is idempotent, and isolates ordinals per run ID
+    let mut ledger = ControllerEventLedger::default();
+    ledger.reserve_transmit_and_window(tx, win)?;
+    ledger.reserve_transmit_and_window(tx, win)?;
+    ledger.reserve_transmit_and_window(
+        ledger_tx(other_run, 1, 13)?,
+        ledger_win(other_run, 1, [11, 15, 17])?,
+    )?;
+
+    // Intra-batch collisions between transmit and any window event fail atomically
+    for (tx_ord, expected_ord) in [(11, 11), (15, 15), (17, 17)] {
+        let mut fresh = ControllerEventLedger::default();
+        assert_eq!(
+            fresh.reserve_transmit_and_window(ledger_tx(RUN, 1, tx_ord)?, win),
+            Err(ReceiptError::ControllerEventReuse {
+                ordinal: expected_ord,
+            })
+        );
+        // None of the colliding batch's ordinals may remain reserved after failure
+        fresh.reserve_transmit_and_window(tx, win)?;
+    }
+
+    // Pre-existing owner collision inside a bundle leaves all new ordinals unclaimed
+    let mut partial = ControllerEventLedger::default();
+    partial.reserve_transmit(tx)?;
+    let colliding_tx = ledger_tx(RUN, 2, 23)?;
+    assert_eq!(
+        partial.reserve_transmit_and_window(colliding_tx, ledger_win(RUN, 2, [12, 13, 27])?),
+        Err(ReceiptError::ControllerEventReuse { ordinal: 13 })
+    );
+    partial.reserve_transmit_and_window(colliding_tx, ledger_win(RUN, 2, [12, 25, 27])?)?;
+    Ok(())
+}
+
+#[test]
+fn evaluator_rejects_unknown_wrong_receiver_and_conflicting_receipts() -> TestResult {
+    let planned = deny_plan()?;
+    let probe = probe_at(&planned, 0)?;
+    let seq = probe.sequence();
+    let commitment = planned_commitment(probe, iface(3)?, 5)?;
+    let mut evaluator = Evaluator::new(&planned);
+
+    // Unknown probe is rejected for commitments and windows
+    let foreign_commit = TxCommitment::from_frame_claim(RUN, 99, iface(3)?, &[0_u8; 14])?;
+    assert_eq!(
+        evaluator.record_commitment(foreign_commit),
+        Err(ReceiptError::UnknownProbe)
+    );
+    assert_eq!(
+        evaluator.record_window(ledger_win(RUN, 99, [1, 5, 7])?),
+        Err(ReceiptError::UnknownProbe)
+    );
+
+    // Wrong receiver on a planned probe window is rejected
+    let wrong_receiver_win = win_receipt(
+        RUN,
+        seq,
+        AgentId::new([SRC; 16])?,
+        iface(3)?,
+        win_timing(RUN, seq, 22, (90, 200), [1, 5, 7])?,
+        (0, true),
+    )?;
+    assert_eq!(
+        evaluator.record_window(wrong_receiver_win),
+        Err(ReceiptError::WrongReceiver)
+    );
+
+    // Identical commitment before record_tx is idempotent; conflicting tx/window fail
+    evaluator.record_commitment(commitment)?;
+    evaluator.record_commitment(commitment)?;
+    evaluator.record_tx(TxReceipt::new(
+        RUN,
+        seq,
+        iface(3)?,
+        commitment.frame_hash(),
+        tx_timing(RUN, seq, 11, 100, 13)?,
+    )?)?;
+    assert_eq!(
+        evaluator.record_tx(TxReceipt::new(
+            RUN,
+            seq,
+            iface(3)?,
+            commitment.frame_hash(),
+            tx_timing(RUN, seq, 11, 101, 14)?,
+        )?),
+        Err(ReceiptError::ConflictingReceipt)
+    );
+
+    let incomplete_win = win_receipt(
+        RUN,
+        seq,
+        dst_agent()?,
+        iface(3)?,
+        win_timing(RUN, seq, 22, (90, 200), [11, 15, 17])?,
+        (0, false),
+    )?;
+    evaluator.record_window(incomplete_win)?;
+    assert_eq!(
+        evaluator.record_window(ledger_win(RUN, seq, [11, 15, 17])?),
+        Err(ReceiptError::ConflictingReceipt)
+    );
+    Ok(())
+}
+
+#[test]
+fn incomplete_window_keeps_deny_inconclusive() -> TestResult {
+    let single_plan = plan_input(
+        RUN,
+        &[1, 2],
+        &[(SRC, 1, 3), (DST, 2, 3)],
+        &[(1, 2, RuleExpectation::Deny, 1)],
+    )?
+    .plan()?;
+    let probe = probe_at(&single_plan, 0)?;
+    let commitment = planned_commitment(probe, iface(3)?, 6)?;
+    let mut evaluator = Evaluator::new(&single_plan);
+    evaluator.record_commitment(commitment)?;
+    evaluator.record_tx(TxReceipt::new(
+        RUN,
+        1,
+        iface(3)?,
+        commitment.frame_hash(),
+        tx_timing(RUN, 1, 11, 100, 13)?,
+    )?)?;
+    evaluator.record_window(win_receipt(
+        RUN,
+        1,
+        dst_agent()?,
+        iface(3)?,
+        win_timing(RUN, 1, 22, (90, 200), [11, 15, 17])?,
+        (0, false),
+    )?)?;
+
+    let report = evaluator.evaluate(&healthy());
+    let result = first_result(&report)?;
+    assert_eq!(result.status(), EvaluationStatus::Inconclusive);
+    assert_eq!(result.absence_evidence(), []);
     Ok(())
 }

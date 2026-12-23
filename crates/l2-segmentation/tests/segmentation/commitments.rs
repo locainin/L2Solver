@@ -1,8 +1,9 @@
-use l2_canary::encode;
+use l2_canary::{AgentId, Canary, CanaryIdentity, KeyError, RunId, encode};
 use l2_segmentation::{
-    EvaluationStatus, Evaluator, PlannedCanaryFrame, ReceiptError, RuleExpectation, TxCommitment,
-    TxReceipt,
+    CommitmentSubject, EvaluationStatus, Evaluator, PlannedCanaryFrame, PlannedFrameError,
+    ReceiptError, RuleExpectation, TxCommitment, TxReceipt,
 };
+use sha2::{Digest, Sha256};
 
 use super::support::{
     RUN, TestResult, eth_frame, healthy_status, iface, key_for, plan_with_rule, probe_at,
@@ -119,10 +120,78 @@ fn commitment_and_absence_window_require_planned_interfaces() -> TestResult {
 
 #[test]
 fn planned_canary_unrelated_authenticated_payload() -> TestResult {
-    let plan = plan_with_rule(RuleExpectation::Allow, 1)?;
-    let probe = probe_at(&plan, 0)?;
-    let key = key_for(&probe.canary()?)?;
-    let frame = eth_frame(&[0x66; l2_canary::WIRE_LEN], 2);
-    assert!(PlannedCanaryFrame::from_probe(probe, &key, &frame).is_err());
+    let plan = plan_with_rule(RuleExpectation::Allow, 2)?;
+    let first = probe_at(&plan, 0)?;
+    let second = probe_at(&plan, 1)?;
+    let first_canary = first.canary()?;
+    let second_canary = second.canary()?;
+    let key = key_for(&first_canary)?;
+
+    // Exact planned frame preserves wire bytes, hash, length, and canary subject
+    let valid_wire = encode(&first_canary, &key)?;
+    let valid_frame = eth_frame(&valid_wire, 2);
+    let planned = PlannedCanaryFrame::from_canary(first_canary, &key, &valid_frame)?;
+    assert_eq!(planned.canary(), first_canary);
+    assert_eq!(planned.bytes(), valid_frame.as_slice());
+    assert_eq!(
+        planned.frame_hash(),
+        <[u8; 32]>::from(Sha256::digest(&valid_frame))
+    );
+    assert_eq!(planned.frame_length(), u64::try_from(valid_frame.len())?);
+    assert_eq!(
+        TxCommitment::from_planned_frame(&planned, iface(1)?).subject(),
+        CommitmentSubject::Canary(first_canary)
+    );
+    assert_eq!(
+        TxCommitment::from_frame_claim(RUN, 1, iface(1)?, &valid_frame)?.subject(),
+        CommitmentSubject::UnboundFrameClaim
+    );
+
+    // Arbitrary bytes or a different authenticated canary fail payload verification
+    let arbitrary = eth_frame(&[0x66; l2_canary::WIRE_LEN], 2);
+    assert_eq!(
+        PlannedCanaryFrame::from_probe(first, &key, &arbitrary),
+        Err(PlannedFrameError::CanaryPayloadMismatch)
+    );
+    let other_wire = encode(&second_canary, &key_for(&second_canary)?)?;
+    assert_eq!(
+        PlannedCanaryFrame::from_probe(first, &key, &eth_frame(&other_wire, 2)),
+        Err(PlannedFrameError::CanaryPayloadMismatch)
+    );
+
+    // Non-canary EtherType and IEEE 802.3 length frames are rejected
+    for field in [0x0800_u16, u16::try_from(valid_wire.len())?] {
+        let mut wrong_field = Vec::with_capacity(14 + valid_wire.len());
+        wrong_field.extend_from_slice(&[0x02, 0, 0, 0, 0, 2]);
+        wrong_field.extend_from_slice(&[0x02, 0, 0, 0, 1, 2]);
+        wrong_field.extend_from_slice(&field.to_be_bytes());
+        wrong_field.extend_from_slice(&valid_wire);
+        assert_eq!(
+            PlannedCanaryFrame::from_probe(first, &key, &wrong_field),
+            Err(PlannedFrameError::WrongEtherType)
+        );
+    }
+
+    // Truncated Ethernet headers report structural decode errors
+    assert!(matches!(
+        PlannedCanaryFrame::from_probe(first, &key, &[0_u8; 10]),
+        Err(PlannedFrameError::Frame(_))
+    ));
+
+    // A session key bound to another run cannot encode this probe's canary
+    let foreign_canary = Canary::new(
+        CanaryIdentity::new(
+            RunId::from_recorded([0x99; 16])?,
+            first_canary.source_agent_id(),
+            AgentId::new([0x88; 16])?,
+        )?,
+        1,
+        first_canary.nonce(),
+    )?;
+    let foreign_key = key_for(&foreign_canary)?;
+    assert_eq!(
+        PlannedCanaryFrame::from_probe(first, &foreign_key, &valid_frame),
+        Err(PlannedFrameError::Key(KeyError::RunMismatch))
+    );
     Ok(())
 }
