@@ -8,6 +8,14 @@ fn compliant_and_empty_survey_coverage() -> TestResult {
     let compliant = assess_frame(&beacon(EXPECTED_AP, true, false), 4)?;
     assert_eq!(compliant.findings(), []);
     assert_eq!(compliant.exposures(), []);
+    let entries = compliant.coverage_entries();
+    assert!(entries.is_sorted_by_key(wifi_audit::Coverage::id));
+    assert_eq!(entries.len(), wifi_audit::active_catalog().len() + 2);
+    for check in wifi_audit::active_catalog() {
+        let id = check.id();
+        let entry = compliant.coverage(id).ok_or(id)?;
+        assert_eq!(entry.status(), CoverageStatus::NotTested, "{id}");
+    }
 
     let empty = assess(
         &Survey::new(SurveyLimits::default())?,
@@ -30,7 +38,7 @@ fn compliant_and_empty_survey_coverage() -> TestResult {
 }
 
 #[test]
-fn active_catalog_and_radio_coverage_limits() -> TestResult {
+fn active_catalog_metadata() -> TestResult {
     let catalog = wifi_audit::active_catalog();
     let first = catalog.first().ok_or("empty active catalog")?;
     assert_eq!(
@@ -49,7 +57,11 @@ fn active_catalog_and_radio_coverage_limits() -> TestResult {
         assert!(check.requires_transmit() || check.required_agents() > 0);
         assert!(check.packet_budget() > 0 && check.duration_ms() > 0);
     }
+    Ok(())
+}
 
+#[test]
+fn radio_coverage_limit_preserves_every_entry() -> TestResult {
     let mut survey = Survey::new(SurveyLimits::new(1, 1, 1, 300)?)?;
     let mut coverage = Vec::new();
     for radio in 0_u16..=256 {
@@ -57,7 +69,13 @@ fn active_catalog_and_radio_coverage_limits() -> TestResult {
         coverage.push(survey.channel_coverage(radio)?);
     }
     let prefix = coverage.get(..256).ok_or("missing prefix")?;
-    assert!(assess(&survey, &WirelessPolicy::default(), prefix).is_ok());
+    let report = assess(&survey, &WirelessPolicy::default(), prefix)?;
+    let channels = report
+        .coverage("WIFI-CHANNEL-COVERAGE")
+        .ok_or("missing channel coverage")?;
+    assert_eq!(channels.status(), CoverageStatus::NotTested);
+    assert_eq!(channels.reason().matches(": 0 basis points").count(), 256);
+    assert!(channels.reason().contains("radio 255: 0 basis points"));
     assert!(matches!(
         assess(&survey, &WirelessPolicy::default(), &coverage),
         Err(AuditError::AssessmentLimit {
@@ -113,5 +131,61 @@ fn radio_dwell_and_protected_frame_coverage() -> TestResult {
             .reason()
             .contains("incomplete")
     );
+    Ok(())
+}
+
+#[test]
+fn first_nanosecond_of_dwell_completes_mixed_coverage() -> TestResult {
+    let mut survey = Survey::new(SurveyLimits::default())?;
+    survey.record_radio_schedule(1, 100)?;
+    survey.record_radio_schedule(2, 10_001)?;
+    survey.record_channel_dwell(1, 2412, 100)?;
+    let coverage = [survey.channel_coverage(1)?, survey.channel_coverage(2)?];
+    let result = assess(&survey, &WirelessPolicy::default(), &coverage)?;
+    let channels = result
+        .coverage("WIFI-CHANNEL-COVERAGE")
+        .ok_or("missing channel coverage")?;
+    assert_eq!(channels.status(), CoverageStatus::Incomplete);
+    assert!(channels.reason().contains("radio 1: 10000 basis points"));
+    assert!(channels.reason().contains("radio 2: 0 basis points"));
+
+    // Positive dwell can still round down to zero basis points
+    survey.record_channel_dwell(2, 5180, 1)?;
+    let coverage = [survey.channel_coverage(2)?, survey.channel_coverage(1)?];
+    let updated = assess(&survey, &WirelessPolicy::default(), &coverage)?;
+    let channels = updated
+        .coverage("WIFI-CHANNEL-COVERAGE")
+        .ok_or("missing updated coverage")?;
+    assert_eq!(channels.status(), CoverageStatus::Tested);
+    assert!(channels.reason().contains("radio 2: 0 basis points"));
+    Ok(())
+}
+
+#[test]
+fn inventory_limit_is_visible_in_assessment() -> TestResult {
+    let mut survey = Survey::new(SurveyLimits::new(1, 4, 4, 4)?)?;
+    for (id, bssid, expected) in [
+        (1, EXPECTED_AP, ObservationStatus::Observed),
+        (
+            2,
+            super::support::ROGUE_AP,
+            ObservationStatus::ResourceLimited,
+        ),
+    ] {
+        let frame = beacon(bssid, true, false);
+        assert_eq!(
+            survey.observe(
+                WirelessInput::Ieee80211(&frame),
+                ObservationContext::without_time(id)
+            ),
+            expected
+        );
+    }
+    let assessment = assess(&survey, &WirelessPolicy::default(), &[])?;
+    let passive = assessment
+        .coverage("WIFI-PASSIVE-SURVEY")
+        .ok_or("missing passive coverage")?;
+    assert_eq!(passive.status(), CoverageStatus::Incomplete);
+    assert!(passive.reason().contains("resource limit"));
     Ok(())
 }

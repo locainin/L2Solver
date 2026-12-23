@@ -270,3 +270,29 @@ fn radiotap_fcs_oversized_ssid_and_inventory_limits() -> TestResult {
     );
     Ok(())
 }
+
+#[test]
+fn repeated_untimed_channel_is_stable() -> TestResult {
+    let mut survey = Survey::new(SurveyLimits::default())?;
+    let highest = beacon_frame(AP, b"Lab", 0, Some(233), &[]);
+    for count in 1..=2 {
+        assert_eq!(
+            survey.observe(
+                WirelessInput::Ieee80211(&highest),
+                ObservationContext::without_time(9)
+            ),
+            ObservationStatus::Observed
+        );
+        let ap = first_ap(&survey)?;
+        assert_eq!(ap.frames(), count);
+        assert_eq!(ap.observed_channels(), [233]);
+        assert!(!ap.channel_changed());
+    }
+    let moved = beacon_frame(AP, b"Lab", 0, Some(1), &[]);
+    obs_ie(&mut survey, &moved, 10, ObservationStatus::Observed);
+    let ap = first_ap(&survey)?;
+    assert_eq!(ap.observed_channels(), [1, 233]);
+    assert!(ap.channel_changed());
+    assert_eq!(ap.channel(), Some(1));
+    Ok(())
+}
