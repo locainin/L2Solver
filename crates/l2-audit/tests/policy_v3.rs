@@ -169,3 +169,29 @@ fn schema_v3_serializes_stable_ports() -> Result<(), Box<dyn std::error::Error>>
     decoded.validate()?;
     Ok(())
 }
+
+#[test]
+fn stable_ports_at_collection_limit() -> Result<(), Box<dyn std::error::Error>> {
+    let mut policy = policy_v3()?;
+    let binding = |id: usize| -> Result<_, SourceLabelMapError> {
+        Ok(StablePortBinding {
+            source: StableSourceLabel::new(format!("desk-{id}"))?,
+            segment: "trusted".into(),
+            role: "access".into(),
+        })
+    };
+    policy.stable_ports = Some((0..4096).map(binding).collect::<Result<_, _>>()?);
+    policy.validate()?;
+    policy
+        .stable_ports
+        .as_mut()
+        .ok_or("missing ports")?
+        .push(binding(4096)?);
+    assert!(matches!(
+        policy.validate(),
+        Err(AuditError::Policy(
+            "versioned policy collection limit exceeded"
+        ))
+    ));
+    Ok(())
+}

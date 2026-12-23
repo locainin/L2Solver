@@ -138,8 +138,12 @@ impl SessionBudget {
     }
 
     /// Start a server budget from the instant shared with its control deadline
-    pub(crate) fn start_at(limits: SessionLimits, started: Instant) -> Result<Self, BudgetError> {
-        if started > Instant::now() {
+    pub(crate) fn start_at(
+        limits: SessionLimits,
+        started: Instant,
+        now: Instant,
+    ) -> Result<Self, BudgetError> {
+        if started > now {
             return Err(BudgetError::FutureStart);
         }
         Ok(Self {

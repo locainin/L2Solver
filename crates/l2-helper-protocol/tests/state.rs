@@ -1,5 +1,6 @@
 use l2_helper_protocol::{
-    ControlAction, Message, MessageKind, PeerState, ProtocolError, SessionId,
+    ControlAction, InterfaceBindingRequest, Message, MessageKind, PeerState, ProtocolError,
+    SessionId,
 };
 
 fn session(value: u8) -> Result<SessionId, ProtocolError> {
@@ -56,6 +57,12 @@ fn enforces_handshake_and_sequence() -> Result<(), Box<dyn std::error::Error>> {
         Err(ProtocolError::SequenceNotIncreasing)
     );
 
+    // A rejected second handshake must not consume the next workload sequence
+    let repeated = Message::new(MessageKind::Hello, expected, 2, &[])?;
+    assert_eq!(
+        state.accept(&repeated),
+        Err(ProtocolError::UnexpectedMessageKind(MessageKind::Hello))
+    );
     let receive = Message::new(MessageKind::ReceiveNext, expected, 2, &[])?;
     assert_eq!(state.accept(&receive)?, ControlAction::ReceiveNext);
     Ok(())
@@ -106,5 +113,35 @@ fn closes_session_idempotently() -> Result<(), Box<dyn std::error::Error>> {
     assert_eq!(state.accept(&close_again)?, ControlAction::Close);
     let open = Message::new(MessageKind::OpenReceive, expected, 4, &[0; 24])?;
     assert_eq!(state.accept(&open), Err(ProtocolError::SessionClosed));
+    Ok(())
+}
+
+#[test]
+fn invalid_binding_retry() -> Result<(), Box<dyn std::error::Error>> {
+    let id = session(3)?;
+    let mut state = PeerState::new(id);
+    state.accept(&Message::new(MessageKind::Hello, id, 1, &[])?)?;
+
+    // Only the namespace inode is zero
+    let mut payload = *b"ABCDEFGHabcdefgh12345678";
+    payload.get_mut(8..16).ok_or("inode")?.fill(0);
+    let invalid = Message::new(MessageKind::OpenReceive, id, 2, &payload)?;
+    assert_eq!(
+        state.accept(&invalid),
+        Err(ProtocolError::InvalidInterfaceBinding)
+    );
+
+    let retry = Message::new(MessageKind::OpenReceive, id, 2, b"ABCDEFGHabcdefgh12345678")?;
+    let binding = InterfaceBindingRequest::new(
+        0x4142_4344_4546_4748,
+        0x6162_6364_6566_6768,
+        0x3132_3334,
+        0x3536_3738,
+    )?;
+    assert_eq!(state.accept(&retry)?, ControlAction::OpenReceive(binding));
+    assert_eq!(
+        state.accept(&retry),
+        Err(ProtocolError::SequenceNotIncreasing)
+    );
     Ok(())
 }

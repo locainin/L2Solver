@@ -24,6 +24,7 @@ fn sixteen_byte_control_keeps_addresses() -> Result<(), DecodeError> {
         let bytes = control_frame(frame_control, &[0xde, 0xad]);
         let frame = decode(&bytes)?;
 
+        assert_eq!(frame.control().frame_type(), wifi_core::FrameType::Control);
         assert_eq!(frame.kind(), FrameKind::Control(subtype));
         assert_eq!(frame.receiver(), Some(MacAddress::new(RECEIVER)));
         assert_eq!(frame.transmitter(), Some(MacAddress::new(TRANSMITTER)));

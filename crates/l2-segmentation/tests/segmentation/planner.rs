@@ -1,7 +1,10 @@
 use std::collections::BTreeSet;
 
 use l2_canary::Canary;
-use l2_segmentation::{AgentId, DirectedRule, PlanError, RuleExpectation, SegmentId, plan};
+use l2_segmentation::{
+    AgentId, DirectedRule, MAX_ATTEMPTS_PER_RULE, MIN_ATTEMPTS_PER_RULE, Plan, PlanError,
+    RuleExpectation, SegmentId, plan,
+};
 
 use super::support::{
     RUN, TestResult, agent, input_with_rule, key_for, plan_input, plan_with_rule, probe_at,
@@ -141,6 +144,150 @@ fn same_segment_plans_distinct_pairs_and_rejects_underpopulated() -> TestResult 
         assert_eq!(
             plan(&input),
             Err(PlanError::NoDistinctAgentPairs { segment })
+        );
+    }
+    Ok(())
+}
+
+#[test]
+fn plan_deterministic_sorting() -> TestResult {
+    let input = plan_input(
+        RUN,
+        &[3, 1, 2],
+        &[(0x20, 2, 20), (0x12, 1, 12), (0x10, 1, 10), (0x30, 3, 30)],
+        &[
+            (2, 3, RuleExpectation::Allow, 1),
+            (1, 2, RuleExpectation::Deny, 1),
+            (1, 3, RuleExpectation::Allow, 1),
+        ],
+    )?;
+
+    let from_fn = plan(&input)?;
+    let from_try = Plan::try_from(&input)?;
+    let from_method = input.plan()?;
+    assert_eq!(from_fn, from_try);
+    assert_eq!(from_fn, from_method);
+
+    // Agents sort by segment first and agent identity second
+    let agent_order: Vec<_> = from_try
+        .agents()
+        .iter()
+        .map(|entry| (entry.segment().get(), entry.id().bytes()))
+        .collect();
+    assert_eq!(
+        agent_order,
+        [
+            (1, [0x10; 16]),
+            (1, [0x12; 16]),
+            (2, [0x20; 16]),
+            (3, [0x30; 16]),
+        ]
+    );
+    let rule_order: Vec<_> = from_try
+        .rules()
+        .iter()
+        .map(|rule| (rule.source().get(), rule.destination().get()))
+        .collect();
+    assert_eq!(rule_order, [(1, 2), (1, 3), (2, 3)]);
+    Ok(())
+}
+
+#[test]
+fn planner_invalid_references() -> TestResult {
+    let dup_segment = plan_input(RUN, &[2, 1, 2], &[], &[])?;
+    assert_eq!(
+        Plan::try_from(&dup_segment),
+        Err(PlanError::DuplicateSegment {
+            segment: SegmentId::new(2),
+        })
+    );
+
+    let unknown_agent_seg = plan_input(RUN, &[1], &[(5, 9, 5)], &[])?;
+    assert_eq!(
+        plan(&unknown_agent_seg),
+        Err(PlanError::UnknownAgentSegment {
+            agent: AgentId::new([5; 16])?,
+            segment: SegmentId::new(9),
+        })
+    );
+
+    // Duplicate agent identity is rejected both within one segment and across segments
+    for agents in [&[(4, 1, 4), (4, 1, 5)][..], &[(4, 1, 4), (4, 2, 5)][..]] {
+        let dup_agent = plan_input(RUN, &[1, 2], agents, &[])?;
+        assert_eq!(
+            plan(&dup_agent),
+            Err(PlanError::DuplicateAgent {
+                agent: AgentId::new([4; 16])?,
+            })
+        );
+    }
+
+    let unknown_src = plan_input(
+        RUN,
+        &[2],
+        &[(2, 2, 2)],
+        &[(9, 2, RuleExpectation::Allow, 1)],
+    )?;
+    assert_eq!(
+        plan(&unknown_src),
+        Err(PlanError::UnknownSourceSegment {
+            segment: SegmentId::new(9),
+        })
+    );
+
+    let unknown_dst = plan_input(
+        RUN,
+        &[1],
+        &[(1, 1, 1)],
+        &[(1, 9, RuleExpectation::Allow, 1)],
+    )?;
+    assert_eq!(
+        plan(&unknown_dst),
+        Err(PlanError::UnknownDestinationSegment {
+            segment: SegmentId::new(9),
+        })
+    );
+
+    // Duplicate directed rules are rejected regardless of expectation
+    for second_expectation in [RuleExpectation::Deny, RuleExpectation::Allow] {
+        let dup_rule = plan_input(
+            RUN,
+            &[1, 2],
+            &[(1, 1, 1), (2, 2, 2)],
+            &[
+                (1, 2, RuleExpectation::Deny, 1),
+                (1, 2, second_expectation, 2),
+            ],
+        )?;
+        assert_eq!(
+            plan(&dup_rule),
+            Err(PlanError::DuplicateRule {
+                source: SegmentId::new(1),
+                destination: SegmentId::new(2),
+            })
+        );
+    }
+    Ok(())
+}
+
+#[test]
+fn planner_enforces_attempts_bounds() -> TestResult {
+    // Attempts range is inclusive at both ends
+    for valid_attempts in [MIN_ATTEMPTS_PER_RULE, MAX_ATTEMPTS_PER_RULE] {
+        let valid = input_with_rule(RuleExpectation::Allow, valid_attempts)?;
+        assert_eq!(plan(&valid)?.probes().len(), usize::from(valid_attempts));
+    }
+    for invalid_attempts in [0, MAX_ATTEMPTS_PER_RULE + 1] {
+        let invalid = input_with_rule(RuleExpectation::Allow, invalid_attempts)?;
+        assert_eq!(
+            plan(&invalid),
+            Err(PlanError::AttemptsOutOfRange {
+                source: SegmentId::new(1),
+                destination: SegmentId::new(2),
+                attempts: invalid_attempts,
+                minimum: MIN_ATTEMPTS_PER_RULE,
+                maximum: MAX_ATTEMPTS_PER_RULE,
+            })
         );
     }
     Ok(())

@@ -250,7 +250,8 @@ fn assessment_information_elements_are_typed() -> Result<(), Box<dyn std::error:
     let raw = [
         7, 3, b'U', b'S', b' ', 11, 1, 0, 45, 1, 0, 52, 1, 0, 54, 1, 0, 127, 1, 0, 191, 1, 0, 192,
         1, 0, 221, 4, 0x00, 0x50, 0xf2, 1, 221, 4, 0x00, 0x50, 0xf2, 4, 244, 1, 0, 255, 2, 35, 0,
-        255, 2, 108, 0,
+        255, 2, 108, 0, 1, 1, 2, 50, 1, 4, 61, 1, 6, 221, 3, 0, 0x50, 0xf2, 255, 1, 36, 255, 1,
+        106, 255, 1, 240,
     ];
     let bytes = management_frame(4, &raw);
     let frame = decode(&bytes)?;
@@ -264,49 +265,143 @@ fn assessment_information_elements_are_typed() -> Result<(), Box<dyn std::error:
         .map(wifi_codecs::InformationElement::kind)
         .collect();
 
-    for expected in [
-        ElementKind::Country,
-        ElementKind::BssLoad,
-        ElementKind::HtCapabilities,
-        ElementKind::NeighborReport,
-        ElementKind::MobilityDomain,
-        ElementKind::ExtendedCapabilities,
-        ElementKind::VhtCapabilities,
-        ElementKind::VhtOperation,
-        ElementKind::Wpa,
-        ElementKind::Wps,
-        ElementKind::RsnExtension,
-        ElementKind::HeCapabilities,
-        ElementKind::EhtCapabilities,
+    assert_eq!(
+        kinds,
+        [
+            ElementKind::Country,
+            ElementKind::BssLoad,
+            ElementKind::HtCapabilities,
+            ElementKind::NeighborReport,
+            ElementKind::MobilityDomain,
+            ElementKind::ExtendedCapabilities,
+            ElementKind::VhtCapabilities,
+            ElementKind::VhtOperation,
+            ElementKind::Wpa,
+            ElementKind::Wps,
+            ElementKind::RsnExtension,
+            ElementKind::HeCapabilities,
+            ElementKind::EhtCapabilities,
+            ElementKind::SupportedRates,
+            ElementKind::ExtendedSupportedRates,
+            ElementKind::HtOperation,
+            ElementKind::VendorSpecific,
+            ElementKind::HeOperation,
+            ElementKind::EhtOperation,
+            ElementKind::Extension(240),
+        ]
+    );
+    Ok(())
+}
+
+#[test]
+fn truncated_element_bytes() -> Result<(), Box<dyn std::error::Error>> {
+    // The first element occupies three bytes. A missing length points at
+    // byte four, while a short value points at the second element's ID
+    for (body, offset, needed, available) in [
+        (&[0, 1, b'a', 3][..], 4, 5, 4),
+        (&[0, 1, b'a', 3, 2, 6][..], 3, 7, 6),
     ] {
-        assert!(kinds.contains(&expected), "missing {expected:?}");
+        let bytes = management_frame(4, body);
+        assert_eq!(
+            parse_management(&decode(&bytes)?),
+            Err(ManagementError::TruncatedElement {
+                offset,
+                needed,
+                available,
+            })
+        );
     }
     Ok(())
 }
 
 #[test]
-fn malformed_element_length_is_rejected() -> Result<(), Box<dyn std::error::Error>> {
-    let bytes = management_frame(4, &[0, 5, b'a']);
-    let frame = decode(&bytes)?;
+fn full_element_next_header() -> Result<(), Box<dyn std::error::Error>> {
+    let value = [0xa5; 255];
+    let mut body = vec![222, 255];
+    body.extend(value);
+    body.extend([3, 1, 11]);
+    let bytes = management_frame(4, &body);
+    let parsed = parse_management(&decode(&bytes)?)?;
+    let ManagementBody::ProbeRequest(probe) = parsed.body() else {
+        return Err("missing probe request".into());
+    };
+    let [unknown, channel] = probe.elements() else {
+        return Err("expected exactly two elements".into());
+    };
+    assert_eq!(unknown.id(), 222);
+    assert_eq!(unknown.bytes(), value);
+    assert_eq!(channel.kind(), ElementKind::DsParameter);
+    assert_eq!(channel.bytes(), [11]);
+    Ok(())
+}
 
+#[test]
+fn empty_extension_boundary() -> Result<(), Box<dyn std::error::Error>> {
+    let bytes = management_frame(4, &[255, 0, 35, 0]);
+    let error = parse_management(&decode(&bytes)?)
+        .err()
+        .ok_or("accepted empty extension")?;
     assert!(matches!(
-        parse_management(&frame),
-        Err(ManagementError::TruncatedElement { .. })
+        error,
+        ManagementError::InvalidElement { id: 255, .. }
     ));
+    assert_eq!(
+        error.to_string(),
+        "invalid 802.11 information element 255: extension ID is missing"
+    );
+    Ok(())
+}
+
+#[test]
+fn reassoc_ssid_boundary() -> Result<(), Box<dyn std::error::Error>> {
+    let bytes = management_frame(
+        2,
+        &[
+            0x34, 0x12, 0x78, 0x56, // Capability and listen interval
+            2, 3, 4, 5, 6, 7, // Current access point
+            0, 2, b'a', b'b',
+        ],
+    );
+    let parsed = parse_management(&decode(&bytes)?)?;
+    let ManagementBody::ReassociationRequest(request) = parsed.body() else {
+        return Err("missing reassociation request".into());
+    };
+    assert_eq!(request.capability, 0x1234);
+    assert_eq!(request.listen_interval, 0x5678);
+    assert_eq!(request.current_access_point.octets(), [2, 3, 4, 5, 6, 7]);
+    let [ssid] = request.elements.as_slice() else {
+        return Err("expected one element after the address".into());
+    };
+    assert_eq!(ssid.kind(), ElementKind::Ssid);
+    assert_eq!(ssid.bytes(), b"ab");
     Ok(())
 }
 
 #[test]
 fn management_action_frames() -> Result<(), Box<dyn std::error::Error>> {
-    let bytes = management_frame(13, &[7, 9]);
-    let frame = decode(&bytes)?;
-    let decoded = parse_management(&frame)?;
-    let ManagementBody::Action(action) = decoded.body() else {
-        return Err("action body was not recognized".into());
-    };
-    assert_eq!(action.category, 7);
-    assert_eq!(action.action, 9);
-    assert_eq!(action.payload, []);
+    for payload in [&[][..], &[10, 11, 12]] {
+        let bytes = management_frame(13, &[&[7, 9][..], payload].concat());
+        let frame = decode(&bytes)?;
+        let decoded = parse_management(&frame)?;
+        let ManagementBody::Action(action) = decoded.body() else {
+            return Err("action body was not recognized".into());
+        };
+        assert_eq!(
+            (action.category, action.action, action.payload),
+            (7, 9, payload)
+        );
+    }
+    for short in [&[][..], &[7]] {
+        let bytes = management_frame(13, short);
+        assert_eq!(
+            parse_management(&decode(&bytes)?),
+            Err(ManagementError::TruncatedBody {
+                context: "action header",
+                needed: 2,
+                available: short.len()
+            })
+        );
+    }
     Ok(())
 }
 
@@ -366,17 +461,19 @@ fn fixed_management_subtypes_enforce_lengths() -> Result<(), Box<dyn std::error:
         (10, 2),
         (11, 6),
         (12, 2),
-        (13, 2),
     ];
     for (subtype, required) in cases {
         let body = vec![0_u8; required];
         assert!(parse_management(&decode(&management_frame(subtype, &body))?).is_ok());
-        if let Some(shorter) = body.get(..required.saturating_sub(1)) {
-            assert!(matches!(
+        let shorter = body.split_last().ok_or("missing fixed body")?.1;
+        assert!(
+            matches!(
                 parse_management(&decode(&management_frame(subtype, shorter))?),
-                Err(ManagementError::TruncatedBody { .. })
-            ));
-        }
+                Err(ManagementError::TruncatedBody { needed, available, .. })
+                    if needed == required && available == shorter.len()
+            ),
+            "subtype {subtype}"
+        );
     }
     Ok(())
 }
@@ -495,4 +592,69 @@ fn management_errors() {
         SecurityError::InvalidPmf.to_string(),
         "PMF required bit set without PMF capability"
     );
+}
+
+#[test]
+fn zero_length_element_limit() -> Result<(), Box<dyn std::error::Error>> {
+    let mut body = vec![0; 12];
+    body.extend([222, 0].repeat(256));
+    let bytes = management_frame(8, &body);
+    let parsed = parse_management(&decode(&bytes)?)?;
+    let ManagementBody::Beacon(beacon) = parsed.body() else {
+        return Err("missing beacon".into());
+    };
+    assert_eq!(beacon.elements().len(), 256);
+    assert!(
+        beacon
+            .elements()
+            .iter()
+            .all(|item| item.kind() == ElementKind::Unknown(222) && item.bytes().is_empty())
+    );
+    body.extend([222, 0]);
+    let excess = management_frame(8, &body);
+    assert!(matches!(
+        parse_management(&decode(&excess)?),
+        Err(ManagementError::ElementLimit { maximum: 256 })
+    ));
+    Ok(())
+}
+
+#[test]
+fn unknown_subtype_raw_body() -> Result<(), Box<dyn std::error::Error>> {
+    for subtype in [6, 7, 9, 14, 15] {
+        let bytes = management_frame(subtype, &[0xff, 0x80, 0]);
+        let frame = decode(&bytes)?;
+        let result = parse_management(&frame)?;
+        assert_eq!(
+            result.subtype(),
+            wifi_core::ManagementSubtype::Other(subtype)
+        );
+        assert!(matches!(
+            result.body(),
+            ManagementBody::Other([0xff, 0x80, 0])
+        ));
+    }
+    Ok(())
+}
+
+#[test]
+fn security_error_field() -> Result<(), Box<dyn std::error::Error>> {
+    for (offset, value, expected) in [
+        (2, 2, SecurityError::UnsupportedVersion(2)),
+        (8, 0, SecurityError::EmptySuiteList("pairwise cipher")),
+        (14, 0, SecurityError::EmptySuiteList("AKM")),
+        (20, 0x40, SecurityError::InvalidPmf),
+    ] {
+        let mut raw = rsn_ie();
+        *raw.get_mut(offset).ok_or("missing field")? = value;
+        let bytes = management_frame(4, &raw);
+        let frame = decode(&bytes)?;
+        let parsed = parse_management(&frame)?;
+        let ManagementBody::ProbeRequest(request) = parsed.body() else {
+            return Err("missing elements".into());
+        };
+        let rsn = request.elements().first().ok_or("missing RSN")?;
+        assert_eq!(parse_security(rsn).err(), Some(expected));
+    }
+    Ok(())
 }

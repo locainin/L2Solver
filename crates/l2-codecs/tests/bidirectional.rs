@@ -172,3 +172,87 @@ fn eapol_start_round_trip_and_validation() -> Result<(), Box<dyn Error>> {
     ));
     Ok(())
 }
+
+#[test]
+fn mpls_field_separation() -> Result<(), Box<dyn Error>> {
+    // Exercise every combination of the shared label and traffic-class octet
+    for low in 0..=15_u8 {
+        for class in 0..=7_u8 {
+            let entry = [0xab, 0xcd, low * 16 + class * 2 + 1, 239];
+            let (labels, rest) = decode_mpls_stack(&entry, 1)?;
+            let label = labels.first().ok_or("missing label")?;
+            assert_eq!(label.value(), 0x000a_bcd0 + u32::from(low));
+            assert_eq!((label.traffic_class(), label.ttl()), (class, 239));
+            assert_eq!(rest, []);
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn mpls_misplaced_special_label() {
+    for (octet, value) in [(0, 0), (0x11, 1), (0x20, 2), (0x30, 3)] {
+        let result = decode_mpls_stack(&[0, 0, octet, 64], 1).map(|_| ());
+        assert_eq!(
+            result,
+            Err(MplsError::InvalidSpecialPurposeLabel { value, decoded: 1 })
+        );
+        if let Err(error) = result {
+            assert_eq!(
+                error.to_string(),
+                format!("invalid special-purpose MPLS label {value} at depth 1")
+            );
+        }
+    }
+}
+
+#[test]
+fn mpls_depth_boundary() -> Result<(), Box<dyn Error>> {
+    // Router alert followed by IPv6 explicit null at the bottom of the stack
+    let stack = [0, 0, 0x10, 64, 0, 0, 0x21, 32, 0x60];
+    assert_eq!(
+        decode_mpls_stack(stack.get(..7).ok_or("short stack")?, 1),
+        Err(MplsError::TruncatedStack { decoded: 1 })
+    );
+    assert_eq!(
+        decode_mpls_stack(&stack, 1),
+        Err(MplsError::StackDepthLimit { max_depth: 1 })
+    );
+    let (labels, rest) = decode_mpls_stack(&stack, 2)?;
+    assert_eq!(labels.last().map(|label| label.value()), Some(2));
+    assert_eq!(rest, &[0x60]);
+    for (octet, value) in [(0x41, 4), (0xf1, 15)] {
+        assert_eq!(
+            decode_mpls_stack(&[0, 1, 0, 64, 0, 0, octet, 32], 2),
+            Err(MplsError::UnsupportedSpecialPurposeLabel { value, decoded: 2 })
+        );
+    }
+    Ok(())
+}
+
+#[test]
+fn isl_alternate_user_bits() -> Result<(), Box<dyn Error>> {
+    let bytes = [
+        3, 0, 12, 0, 0, 0x0e, 0, 0, 0, 0, 0, 0, 0, 76, 0xaa, 0xaa, 3, 0, 0, 12, 0xff, 0xfe, 1, 2,
+        3, 4,
+    ];
+    let header = decode_isl_header(&bytes)?;
+    assert_eq!(header.destination_prefix(), [3, 0, 12, 0, 0]);
+    assert_eq!(
+        (header.media_type(), header.user(), header.priority()),
+        (0, 14, 2)
+    );
+    assert_eq!((header.vlan_id(), header.bpdu()), (32767, false));
+    assert_eq!((header.port_index, header.reserved), (0x0102, 0x0304));
+    for (offset, byte, error) in [
+        (0, 2, IslError::InvalidPrefix),
+        (5, 0x2e, IslError::UnsupportedMedia(2)),
+        (16, 0, IslError::InvalidLlcOrHsa),
+        (19, 0, IslError::InvalidLlcOrHsa),
+    ] {
+        let mut invalid = bytes;
+        *invalid.get_mut(offset).ok_or("ISL field")? = byte;
+        assert_eq!(decode_isl_header(&invalid), Err(error));
+    }
+    Ok(())
+}

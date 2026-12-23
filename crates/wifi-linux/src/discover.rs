@@ -51,27 +51,12 @@ async fn collect_with_connection<T>(
 
 async fn finish_connection(task: JoinHandle<()>) -> Result<(), DiscoveryError> {
     task.abort();
-    // Keep task cleanup separate from the result classification checked by the tests
-    let outcome = match task.await {
-        Ok(()) => ConnectionOutcome::Completed,
+    match task.await {
+        Ok(()) => Ok(()),
         // Discovery owns this task and deliberately stops it after collection
-        Err(error) if error.is_cancelled() => ConnectionOutcome::Cancelled,
-        Err(error) => ConnectionOutcome::Failed(error.to_string()),
-    };
-    connection_result(outcome)
-}
-
-enum ConnectionOutcome {
-    Completed,
-    Cancelled,
-    Failed(String),
-}
-
-fn connection_result(outcome: ConnectionOutcome) -> Result<(), DiscoveryError> {
-    match outcome {
-        ConnectionOutcome::Completed | ConnectionOutcome::Cancelled => Ok(()),
-        ConnectionOutcome::Failed(reason) => Err(DiscoveryError::Netlink(format!(
-            "connection worker failed: {reason}"
+        Err(error) if error.is_cancelled() => Ok(()),
+        Err(error) => Err(DiscoveryError::Netlink(format!(
+            "connection worker failed: {error}"
         ))),
     }
 }

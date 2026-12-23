@@ -132,3 +132,30 @@ fn interface_ids_orderable_section_index() {
     };
     assert!(first < second);
 }
+
+#[test]
+fn empty_capture_wire_length() -> Result<(), FrameError> {
+    let interface = InterfaceId {
+        section: 0,
+        index: 1,
+    };
+    // Zero retained bytes can represent either an empty record or total truncation
+    for (original, truncated) in [(0, false), (u32::MAX, true)] {
+        let frame = CapturedFrame::new(Vec::new(), CaptureMetadata::unknown(interface, original))?;
+        assert_eq!(frame.captured_len(), 0);
+        assert_eq!(frame.metadata().original_len(), original);
+        assert_eq!(frame.is_truncated(), truncated);
+    }
+    Ok(())
+}
+
+#[test]
+fn authority_requires_declaration() {
+    use l2_capture::CollectionAuthority;
+    assert_eq!(CollectionAuthority::default(), CollectionAuthority::Absent);
+    assert_eq!(CollectionAuthority::Absent.as_str(), "absent");
+    assert_eq!(
+        CollectionAuthority::SourceDeclared.as_str(),
+        "source_declared"
+    );
+}

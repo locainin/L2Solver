@@ -65,7 +65,8 @@ fn limits_and_loss_fail_closed() -> Result<(), Box<dyn std::error::Error>> {
     assert!(survey.observe(&packet).is_err());
     assert!(survey.finish(&Policy::default()).is_err());
     let mut survey = Survey::new();
-    survey.record_quality(14, true)?;
+    survey.record_quality(9, true)?;
+    survey.record_quality(5, false)?;
     let report = survey.finish(&Policy::default())?;
     assert_eq!(report.quality.dropped, 14);
     assert!(report.quality.incomplete);
@@ -74,14 +75,36 @@ fn limits_and_loss_fail_closed() -> Result<(), Box<dyn std::error::Error>> {
         entry.status != CoverageStatus::Tested
             || entry.reason.contains("capture quality is incomplete")
     }));
+    Ok(())
+}
+
+#[test]
+fn drop_overflow_isolated() -> Result<(), Box<dyn std::error::Error>> {
+    let packet = captured(ethernet_frame([0; 6], source_with_suffix(1), 0x0800, &[]))?;
     let mut survey = Survey::new();
     survey.record_quality(u64::MAX, false)?;
-    assert!(survey.record_quality(1, false).is_err());
+    assert!(matches!(
+        survey.record_quality(1, false),
+        Err(AuditError::Limit("drop counter"))
+    ));
+    assert!(matches!(
+        survey.record_quality(0, false),
+        Err(AuditError::Terminated)
+    ));
+    assert!(matches!(
+        survey.observe(&packet),
+        Err(AuditError::Terminated)
+    ));
     assert!(matches!(
         survey.record_acquisition_authority(CollectionAuthority::SourceDeclared),
         Err(AuditError::Terminated)
     ));
     assert!(survey.finish(&Policy::default()).is_err());
+    let mut fresh = Survey::default();
+    fresh.observe(&packet)?;
+    let report = fresh.finish(&Policy::default())?;
+    assert_eq!((report.quality.frames, report.quality.dropped), (1, 0));
+    assert!(!report.quality.incomplete);
     Ok(())
 }
 

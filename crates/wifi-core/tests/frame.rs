@@ -158,14 +158,36 @@ fn control_length() {
 }
 
 #[test]
-fn subtype_bits() {
-    let qos = DataSubtype::from_wire_nibble(0xf8);
-    assert_eq!(qos.value(), 8);
-    assert!(qos.has_qos());
+fn subtype_ignores_upper_nibble() {
+    for raw in 0..=u8::MAX {
+        let subtype = DataSubtype::from_wire_nibble(raw);
+        let expected = raw % 16;
+        assert_eq!(subtype.value(), expected, "raw={raw:#04x}");
+        assert_eq!(subtype.has_qos(), expected >= 8, "raw={raw:#04x}");
+    }
+}
 
-    let non_qos = DataSubtype::from_wire_nibble(0x07);
-    assert_eq!(non_qos.value(), 7);
-    assert!(!non_qos.has_qos());
+#[test]
+fn fragmentation_ignores_seq() -> Result<(), DecodeError> {
+    // Build the two sequence-control fields independently for both flag states
+    for more in [false, true] {
+        let mut bytes = header(if more { 0x0408 } else { 0x0008 });
+        for sequence in 0..4096_u16 {
+            for fragment in 0..16 {
+                let word = sequence * 16 + fragment;
+                bytes.truncate(22);
+                bytes.extend_from_slice(&word.to_le_bytes());
+                let frame = decode(&bytes)?;
+                assert_eq!(frame.sequence_control(), Some(word));
+                assert_eq!(
+                    frame.is_fragmented(),
+                    more || fragment != 0,
+                    "more={more}, sequence={sequence}, fragment={fragment}"
+                );
+            }
+        }
+    }
+    Ok(())
 }
 
 #[test]
@@ -214,4 +236,25 @@ fn arbitrary_short_inputs_never_panic() {
         let bytes = vec![0xff; length];
         let _ = decode(&bytes);
     }
+}
+
+#[test]
+fn extension_opaque_body() -> Result<(), DecodeError> {
+    for subtype in 0..=15 {
+        let bytes = [subtype << 4 | 0x0c, 0, 0xaa, 0xbb, 1, 2, 3];
+        let frame = decode(&bytes)?;
+        assert_eq!(frame.kind(), FrameKind::Extension(subtype));
+        assert_eq!(frame.control().frame_type(), FrameType::Extension);
+        assert_eq!(
+            (
+                frame.receiver(),
+                frame.transmitter(),
+                frame.sequence_control()
+            ),
+            (None, None, None)
+        );
+        assert_eq!(frame.body(), [1, 2, 3]);
+        assert!(decode(&[subtype << 4 | 0x0c, 0, 0xaa]).is_err());
+    }
+    Ok(())
 }

@@ -243,3 +243,95 @@ fn rejects_empty_overlong_xor_keys() {
         ));
     }
 }
+
+#[test]
+fn short_diff_maximal_spans() -> Result<(), Box<dyn std::error::Error>> {
+    for pattern in 0..=u8::MAX {
+        let right: [u8; 8] = std::array::from_fn(|i| (pattern >> i) & 1);
+        let result = compare(
+            &[0; 8],
+            &right,
+            CompareOptions {
+                left_offset: 0,
+                right_offset: 0,
+                length: None,
+                xor_key: None,
+            },
+        )?;
+        // A run begins at each set bit whose predecessor is clear
+        let starts = pattern & !(pattern << 1);
+        assert_eq!(result.spans.len(), usize::try_from(starts.count_ones())?);
+        assert_eq!(
+            result.differing_bytes,
+            usize::try_from(pattern.count_ones())?
+        );
+        let mut restored = 0_u8;
+        let mut end = 0;
+        for span in result.spans {
+            assert!(span.length > 0 && span.offset >= end);
+            end = span.offset + span.length;
+            assert!(end <= 8);
+            for bit in span.offset..end {
+                restored |= 1 << bit;
+            }
+        }
+        assert_eq!(restored, pattern);
+    }
+    Ok(())
+}
+
+#[test]
+fn max_offset_full_remainder() -> Result<(), Box<dyn std::error::Error>> {
+    let mut left = vec![0; MAX_BYTE_OFFSET];
+    left.resize(MAX_BYTE_OFFSET + MAX_SELECTED_BYTES, 7);
+    let right = vec![7; MAX_SELECTED_BYTES];
+    let result = compare(
+        &left,
+        &right,
+        CompareOptions {
+            left_offset: MAX_BYTE_OFFSET,
+            right_offset: 0,
+            length: None,
+            xor_key: None,
+        },
+    )?;
+    assert_eq!(result.compared_length, MAX_SELECTED_BYTES);
+    assert_eq!(
+        (
+            result.differing_bytes,
+            result.left_tail_length,
+            result.right_tail_length
+        ),
+        (0, 0, 0)
+    );
+    assert_eq!(result.spans, []);
+    Ok(())
+}
+
+#[test]
+fn span_list_truncation() -> Result<(), CompareError> {
+    let mut right = [1, 0].repeat(MAX_REPORTED_SPANS);
+    let left = vec![0; right.len() + 3];
+    for (extra, truncated) in [(0, false), (3, true)] {
+        right.resize(2 * MAX_REPORTED_SPANS + extra, 1);
+        let result = compare(
+            &left,
+            &right,
+            CompareOptions {
+                left_offset: 0,
+                right_offset: 0,
+                length: None,
+                xor_key: None,
+            },
+        )?;
+        assert_eq!(result.spans_truncated, truncated);
+        assert_eq!(result.right_tail_length, 0);
+        assert_eq!(result.left_tail_length, 3 - extra);
+        assert_eq!(result.differing_bytes, MAX_REPORTED_SPANS + extra);
+        assert_eq!(result.spans.len(), MAX_REPORTED_SPANS);
+        for (index, span) in result.spans.iter().enumerate() {
+            assert_eq!((span.offset, span.length), (2 * index, 1));
+        }
+    }
+    Ok(())
+}

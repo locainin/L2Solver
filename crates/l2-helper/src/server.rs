@@ -145,7 +145,7 @@ impl<S: ReceiveSocket> HelperServer<S> {
     pub fn run(mut self) -> Result<SessionReport, HelperError> {
         let started = Instant::now();
         let limits = self.config.limits;
-        let budget = SessionBudget::start_at(limits, started)?;
+        let budget = SessionBudget::start_at(limits, started, Instant::now())?;
         let deadline = started + limits.duration();
         let shared = Arc::new(SharedState::new(self.config.session, deadline));
         let control = self.transport.clone_control()?;

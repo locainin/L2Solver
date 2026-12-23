@@ -35,8 +35,46 @@ fn unknown_field_keeps_payload_location() -> Result<(), DecodeError> {
 
     assert!(!frame.metadata_complete());
     assert_eq!(frame.first_unsupported_field(), Some(16));
+    assert_eq!(Some(frame.header_bytes()), bytes.get(..12));
     assert_eq!(frame.wifi_bytes(), &[0x08, 0x00]);
     Ok(())
+}
+
+#[test]
+fn extended_presence_alignment() -> Result<(), DecodeError> {
+    let bytes = [
+        0, 0, 32, 0, 0x61, 0x40, 0, 0x80, // TSFT, signal, noise, RX flags and extension
+        0x04, 0, 0, 0, // Bit 2 in the second word is field 34
+        0xaa, 0xbb, 0xcc, 0xdd, // TSFT starts at the next eight-byte boundary
+        8, 7, 6, 5, 4, 3, 2, 1, // TSFT
+        0xd6, 0x9c, 0x34, 0x12, // Signal, noise and RX flags
+        0xde, 0xad, 0xbe, 0xef, // Opaque metadata
+        0x08, 0x00,
+    ];
+    let frame = decode(&bytes)?;
+
+    assert_eq!(frame.fields().tsft(), Some(0x0102_0304_0506_0708));
+    assert_eq!(frame.fields().signal_dbm(), Some(-42));
+    assert_eq!(frame.fields().noise_dbm(), Some(-100));
+    assert_eq!(frame.fields().rx_flags(), Some(0x1234));
+    assert_eq!(frame.first_unsupported_field(), Some(34));
+    assert!(!frame.metadata_complete());
+    assert_eq!(frame.wifi_bytes(), &[0x08, 0x00]);
+    Ok(())
+}
+
+#[test]
+fn presence_word_bounds() {
+    // The last byte of the second word falls outside the declared header
+    let bytes = [0, 0, 11, 0, 0, 0, 0, 0x80, 0, 0, 0, 0];
+    assert_eq!(
+        decode(&bytes),
+        Err(DecodeError::Truncated {
+            context: "presence word",
+            needed: 12,
+            available: 11,
+        })
+    );
 }
 
 #[test]
@@ -62,10 +100,13 @@ fn malformed_envelope_lengths_are_distinct() {
             available: 3,
         })
     );
-    assert!(matches!(
+    assert_eq!(
         decode(&[0, 0, 7, 0, 0, 0, 0]),
-        Err(DecodeError::InvalidHeaderLength { .. })
-    ));
+        Err(DecodeError::InvalidHeaderLength {
+            declared: 7,
+            minimum: 8,
+        })
+    );
     assert!(matches!(
         decode(&[0, 0, 12, 0, 0, 0, 0, 0]),
         Err(DecodeError::Truncated { .. })
@@ -201,6 +242,22 @@ fn radiotap_errors() {
     assert_eq!(
         DecodeError::UnsupportedVersion(1).to_string(),
         "unsupported radiotap version 1"
+    );
+    assert_eq!(
+        DecodeError::InvalidHeaderLength {
+            declared: 7,
+            minimum: 8
+        }
+        .to_string(),
+        "invalid radiotap header length 7, minimum is 8"
+    );
+    assert_eq!(
+        DecodeError::PresenceWordLimit { maximum: 8 }.to_string(),
+        "radiotap presence words exceed limit 8"
+    );
+    assert_eq!(
+        DecodeError::InvalidFieldLayout { field: 14 }.to_string(),
+        "invalid radiotap field 14 layout"
     );
     assert_eq!(
         EncodeError::OutputTooSmall {
