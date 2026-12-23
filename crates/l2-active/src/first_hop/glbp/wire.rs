@@ -33,17 +33,34 @@ pub(super) fn classify(bytes: &[u8], selected_group: Option<u16>) -> Candidate {
     {
         return Candidate::Unmatched;
     }
-    decode_claim(&frame, selected_group).map_or(Candidate::Malformed, Candidate::Claim)
+    let Ok(ip) = Ipv4Packet::new_checked(frame.payload) else {
+        return Candidate::Malformed;
+    };
+    if ip.version() != 4 || ip.next_header() != IpProtocol::Udp || ip.dst_addr() != DESTINATION_IP {
+        return Candidate::Unmatched;
+    }
+    // Separate GLBP (UDP/3222) from unrelated 224.0.0.102 traffic such as HSRPv2 (UDP/1985)
+    if !ip.more_frags() && ip.frag_offset() == 0 {
+        let Ok(udp) = UdpPacket::new_checked(ip.payload()) else {
+            return Candidate::Malformed;
+        };
+        if udp.src_port() != PORT || udp.dst_port() != PORT {
+            return Candidate::Unmatched;
+        }
+    }
+    match decode_claim(&frame, &ip) {
+        Some(claim) if selected_group.is_some_and(|group| claim.hello.group != group) => {
+            Candidate::Unmatched
+        }
+        Some(claim) => Candidate::Claim(claim),
+        None => Candidate::Malformed,
+    }
 }
 
-fn decode_claim(frame: &EthernetFrame<'_>, selected_group: Option<u16>) -> Option<GlbpClaim> {
+fn decode_claim(frame: &EthernetFrame<'_>, ip: &Ipv4Packet<&[u8]>) -> Option<GlbpClaim> {
     let source_mac = MacAddress::new(frame.source).ok()?;
-    // Parse IPv4 once and reject fragmented or reserved-flag datagrams directly
-    let ip = Ipv4Packet::new_checked(frame.payload).ok()?;
-    if ip.version() != 4
-        || ip.hop_limit() != 255
-        || ip.next_header() != IpProtocol::Udp
-        || ip.dst_addr() != DESTINATION_IP
+    // Reject fragmented, non-link-local TTL, or reserved-flag datagrams directly
+    if ip.hop_limit() != 255
         || ip.more_frags()
         || ip.frag_offset() != 0
         || frame.payload.get(6).is_none_or(|flags| flags & 0x80 != 0)
@@ -65,9 +82,6 @@ fn decode_claim(frame: &EthernetFrame<'_>, selected_group: Option<u16>) -> Optio
         return None;
     }
     let hello = decode_glbp_hello(udp.payload()).ok()?;
-    if selected_group.is_some_and(|group| hello.group != group) {
-        return None;
-    }
     Some(GlbpClaim {
         source_mac,
         source_ip: ip.src_addr(),

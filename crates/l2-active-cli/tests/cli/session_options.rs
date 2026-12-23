@@ -1,12 +1,19 @@
-use std::{error::Error as StdError, io, sync::atomic::AtomicBool, time::Instant};
+use std::{
+    error::Error as StdError,
+    io,
+    path::Path,
+    sync::atomic::AtomicBool,
+    time::{Duration, Instant},
+};
 
 use clap::Parser;
+use l2_active::{Limits, PlanError};
 use serde_json::{Value, json};
 
-use super::{finish, start};
+use super::{finish, helper, remaining_limits, start};
 use crate::{
     ActiveCommand, ActiveOutcome, ArpCommand, Cli, DhcpCommand, Dot1xCommand, Error, NdpCommand,
-    OutputFormat, dhcp_probe, dot1x_probe, execute, ndp_probe, probe,
+    OutputFormat, SessionArgs, dhcp_probe, dot1x_probe, execute, ndp_probe, probe,
 };
 
 const PROBES: [(&str, &str, Option<&str>, &[&str]); 4] = [
@@ -182,4 +189,108 @@ fn confirmed_close_keeps_the_preparation_failure() {
         result,
         Err(Error::Run(l2_active::RunError::DeadlineOverflow))
     ));
+}
+
+#[test]
+fn confirmed_close_report() -> Result<(), Box<dyn StdError>> {
+    let (report, close) = finish(Ok(7), Ok(()))?;
+    assert_eq!(report, 7);
+    assert!(close.is_none());
+    Ok(())
+}
+
+#[test]
+fn session_start_bounds() -> Result<(), Box<dyn StdError>> {
+    let before = Instant::now();
+    let valid = SessionArgs {
+        helper: None,
+        timeout_ms: 250,
+        max_received_packets: 16,
+        max_received_bytes: 4_096,
+    };
+    let (limits, deadline) = start(&valid)?;
+    assert_eq!(limits.timeout(), Duration::from_millis(250));
+    assert_eq!(limits.max_received_packets(), 16);
+    assert_eq!(limits.max_received_bytes(), 4_096);
+    assert!(deadline >= before + Duration::from_millis(250));
+
+    let invalid_cases = [
+        (0, 16, 4_096, PlanError::InvalidTimeout),
+        (30_001, 16, 4_096, PlanError::InvalidTimeout),
+        (250, 0, 4_096, PlanError::InvalidPacketLimit),
+        (
+            250,
+            l2_active::MAX_RECEIVED_PACKETS + 1,
+            4_096,
+            PlanError::InvalidPacketLimit,
+        ),
+        (250, 16, 0, PlanError::InvalidByteLimit),
+        (
+            250,
+            16,
+            l2_active::MAX_RECEIVED_BYTES + 1,
+            PlanError::InvalidByteLimit,
+        ),
+    ];
+    for (timeout_ms, max_received_packets, max_received_bytes, expected) in invalid_cases {
+        let options = SessionArgs {
+            helper: None,
+            timeout_ms,
+            max_received_packets,
+            max_received_bytes,
+        };
+        let Err(Error::Plan(actual)) = start(&options) else {
+            return Err(format!("expected PlanError::{expected:?}").into());
+        };
+        assert_eq!(
+            std::mem::discriminant(&actual),
+            std::mem::discriminant(&expected),
+            "got {actual:?}, expected {expected:?}"
+        );
+    }
+    Ok(())
+}
+
+#[test]
+fn helper_path_resolution() -> Result<(), Box<dyn StdError>> {
+    let explicit = Path::new("/opt/l2solver/custom-helper");
+    assert_eq!(helper(Some(explicit))?, explicit);
+
+    let default_helper = helper(None)?;
+    assert_eq!(
+        default_helper.file_name().and_then(std::ffi::OsStr::to_str),
+        Some("l2solver-active-helper")
+    );
+    assert_eq!(default_helper.parent(), std::env::current_exe()?.parent());
+    Ok(())
+}
+
+#[test]
+fn remaining_limits_budget() -> Result<(), Box<dyn StdError>> {
+    let limits = Limits::new(Duration::from_millis(500), 10, 1_000)?;
+    let now = Instant::now();
+
+    // Remaining time beyond limits.timeout() clamps to limits.timeout()
+    let reduced = remaining_limits(limits, now + Duration::from_secs(5), 3, 250)?
+        .ok_or("expected remaining limits")?;
+    assert_eq!(reduced.timeout(), Duration::from_millis(500));
+    assert_eq!(reduced.max_received_packets(), 7);
+    assert_eq!(reduced.max_received_bytes(), 750);
+
+    // Sub-millisecond nonzero remaining time clamps to 1ms instead of failing with InvalidTimeout
+    let sub_ms = remaining_limits(limits, Instant::now() + Duration::from_micros(900), 0, 0)?;
+    if let Some(clamped) = sub_ms {
+        assert_eq!(clamped.timeout(), Duration::from_millis(1));
+    }
+
+    // Expired deadline, exhausted packets/bytes, and overdrawn counters return Ok(None)
+    assert!(remaining_limits(limits, now, 0, 0)?.is_none());
+    let future = Instant::now() + Duration::from_secs(2);
+    for (used_packets, used_bytes) in [(10, 0), (11, 0), (0, 1_000), (0, 1_001)] {
+        assert!(
+            remaining_limits(limits, future, used_packets, used_bytes)?.is_none(),
+            "expected exhaustion for packets={used_packets}, bytes={used_bytes}"
+        );
+    }
+    Ok(())
 }

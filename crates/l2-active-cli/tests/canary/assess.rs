@@ -244,5 +244,207 @@ fn single_tag_requires_acknowledgement_and_dedicated_interface() -> Result<(), B
     assert!(validate_encapsulation_args(&options).is_err());
     options.dedicated_interface = true;
     validate_encapsulation_args(&options)?;
+
+    // Untracked/conflicting acknowledgement combinations fail closed
+    let mut stray = base_canary_args()?;
+    stray.dedicated_interface = true;
+    assert!(validate_encapsulation_args(&stray).is_err());
+
+    let mut mixed_single = base_canary_args()?;
+    mixed_single.vlan = Some(37);
+    mixed_single.allow_single_tag = true;
+    mixed_single.allow_double_tag = true;
+    mixed_single.dedicated_interface = true;
+    assert!(validate_encapsulation_args(&mixed_single).is_err());
+
+    let mut mixed_double = base_canary_args()?;
+    mixed_double.outer_vlan = Some(10);
+    mixed_double.inner_vlan = Some(20);
+    mixed_double.allow_double_tag = true;
+    mixed_double.allow_single_tag = true;
+    mixed_double.dedicated_interface = true;
+    assert!(validate_encapsulation_args(&mixed_double).is_err());
+    Ok(())
+}
+
+#[test]
+fn outcome_cleanup_cancellation() -> Result<(), Box<dyn StdError>> {
+    let (canary, key) = fresh_canary()?;
+    let src_mac = MacAddress::new([0x02, 0x11, 0x22, 0x33, 0x44, 0x55])?;
+    let rx_mac = MacAddress::new([0x02, 0x66, 0x77, 0x88, 0x99, 0xaa])?;
+    let limits = Limits::new(Duration::from_secs(2), 16, 4096)?;
+    let tx = CanaryTx::new(src_mac, BROADCAST_MAC, &canary, &key, limits)?;
+    let deadline = Instant::now() + Duration::from_secs(2);
+    let tx_summary = tx.send_until(&mut MockLink::new([])?, &AtomicBool::new(false), deadline)?;
+    let monitor = CanaryMonitor::new(rx_mac, &canary, limits);
+    let frame_len = u32::try_from(tx.frame().len())?;
+
+    let empty_report = monitor.collect_until(
+        &mut MockLink::new([ReceiveEvent::TimedOut])?,
+        &key,
+        &AtomicBool::new(false),
+        deadline,
+    )?;
+    let mut arrived_rx = MockLink::new([])?;
+    let frame = frame_with_original_len(tx.frame().to_vec(), frame_len, arrived_rx.interface)?;
+    arrived_rx.events.push_back(ReceiveEvent::Frame(frame));
+    let arrived_report =
+        monitor.collect_until(&mut arrived_rx, &key, &AtomicBool::new(false), deadline)?;
+
+    let running = AtomicBool::new(false);
+    let cancelled = AtomicBool::new(true);
+    let close_err = io::Error::other("close failed");
+
+    assert_eq!(
+        evaluate_outcome(
+            CanaryExpectation::Reachable,
+            &tx_summary,
+            None,
+            &arrived_report,
+            None,
+            &running,
+        ),
+        ActiveOutcome::Completed
+    );
+    assert_eq!(
+        evaluate_outcome(
+            CanaryExpectation::Reachable,
+            &tx_summary,
+            None,
+            &empty_report,
+            None,
+            &running,
+        ),
+        ActiveOutcome::Findings
+    );
+    assert_eq!(
+        evaluate_outcome(
+            CanaryExpectation::Reachable,
+            &tx_summary,
+            Some(&close_err),
+            &arrived_report,
+            None,
+            &running,
+        ),
+        ActiveOutcome::Incomplete
+    );
+    assert_eq!(
+        evaluate_outcome(
+            CanaryExpectation::Isolated,
+            &tx_summary,
+            None,
+            &arrived_report,
+            Some(&close_err),
+            &running,
+        ),
+        ActiveOutcome::Incomplete
+    );
+    assert_eq!(
+        evaluate_outcome(
+            CanaryExpectation::Isolated,
+            &tx_summary,
+            None,
+            &arrived_report,
+            None,
+            &cancelled,
+        ),
+        ActiveOutcome::Cancelled
+    );
+    Ok(())
+}
+
+fn double_tagged_arrival_fixture() -> Result<super::CanaryAssessmentResult, Box<dyn StdError>> {
+    let (canary, key) = fresh_canary()?;
+    let src_mac = MacAddress::new([0x02, 0x11, 0x22, 0x33, 0x44, 0x55])?;
+    let rx_mac = MacAddress::new([0x02, 0x66, 0x77, 0x88, 0x99, 0xaa])?;
+    let limits = Limits::new(Duration::from_secs(2), 16, 4096)?;
+    let tx = CanaryTx::new(src_mac, BROADCAST_MAC, &canary, &key, limits)?;
+    let deadline = Instant::now() + Duration::from_secs(2);
+    let tx_summary = tx.send_until(&mut MockLink::new([])?, &AtomicBool::new(false), deadline)?;
+    let monitor = CanaryMonitor::new(rx_mac, &canary, limits);
+    let mut arrived_rx = MockLink::new([])?;
+    let frame = frame_with_original_len(
+        tx.frame().to_vec(),
+        u32::try_from(tx.frame().len())?,
+        arrived_rx.interface,
+    )?;
+    arrived_rx.events.push_back(ReceiveEvent::Frame(frame));
+    let rx_report =
+        monitor.collect_until(&mut arrived_rx, &key, &AtomicBool::new(false), deadline)?;
+    Ok(super::CanaryAssessmentResult {
+        source_mac: src_mac,
+        receive_mac: rx_mac,
+        destination_mac: BROADCAST_MAC,
+        encapsulation: super::CanaryEncapsulation::DoubleTagged {
+            outer_vlan: 10,
+            inner_vlan: 20,
+        },
+        run_id: canary.run_id(),
+        tx_summary,
+        tx_close_error: Some(io::Error::other("tx\u{1b}[31mclose")),
+        rx_report,
+        rx_close_error: Some(io::Error::other("rx\u{202e}close")),
+    })
+}
+
+#[test]
+fn canary_output_rendering() -> Result<(), Box<dyn StdError>> {
+    let result = double_tagged_arrival_fixture()?;
+    let lo_info = l2_active_linux::discover(&l2_active_linux::InterfaceSelector::new("lo")?)?;
+    let mut options = base_canary_args()?;
+    options.source_interface = l2_active_linux::InterfaceSelector::new("src\u{202e}0")?;
+    options.receive_interface = l2_active_linux::InterfaceSelector::new("rx0")?;
+
+    let mut text_buf = Vec::new();
+    let outcome = crate::canary_output::write(
+        &options,
+        &lo_info,
+        &lo_info,
+        &result,
+        ActiveOutcome::Incomplete,
+        crate::OutputFormat::Text,
+        &mut text_buf,
+    )?;
+    assert_eq!(outcome, ActiveOutcome::Incomplete);
+    let text = String::from_utf8(text_buf)?;
+    assert!(text.contains("Encapsulation: double-tagged  outer VLAN: 10  inner VLAN: 20"));
+    assert!(text.contains("Verified canary arrival:"));
+    assert!(text.contains("TX helper close error:"));
+    assert!(text.contains("RX helper close error:"));
+    assert!(!text.contains('\u{1b}') && !text.contains('\u{202e}'));
+
+    let mut json_buf = Vec::new();
+    crate::canary_output::write(
+        &options,
+        &lo_info,
+        &lo_info,
+        &result,
+        ActiveOutcome::Findings,
+        crate::OutputFormat::Json,
+        &mut json_buf,
+    )?;
+    let raw = String::from_utf8(json_buf)?;
+    assert!(!raw.contains('\u{1b}') && !raw.contains('\u{202e}'));
+    let value: serde_json::Value = serde_json::from_str(&raw)?;
+    assert_eq!(
+        value.get("operation").and_then(serde_json::Value::as_str),
+        Some("canary_double_tag_assess")
+    );
+    assert_eq!(
+        value.get("status").and_then(serde_json::Value::as_str),
+        Some("isolation_breach")
+    );
+    assert_eq!(
+        value.get("outer_vlan").and_then(serde_json::Value::as_u64),
+        Some(10)
+    );
+    assert_eq!(
+        value.get("inner_vlan").and_then(serde_json::Value::as_u64),
+        Some(20)
+    );
+    assert_eq!(
+        value.get("arrived").and_then(serde_json::Value::as_bool),
+        Some(true)
+    );
     Ok(())
 }

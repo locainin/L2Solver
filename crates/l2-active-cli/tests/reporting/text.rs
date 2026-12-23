@@ -90,3 +90,29 @@ fn listener_json_propagates_real_output_failure() -> Result<(), Box<dyn Error>> 
     ));
     Ok(())
 }
+
+#[test]
+fn safe_json_control_escaping() -> Result<(), Box<dyn Error>> {
+    let key = "k\u{202e}\u{0085}ey";
+    let value = "ok \x00\x1b\x7f\u{0080}\u{009f}\u{061c}\u{200e}\u{200f}\u{2028}\u{2029}\u{202e}\u{2066}\u{206f} café 🚀";
+    let mut map = serde_json::Map::new();
+    map.insert(key.to_owned(), serde_json::json!([value, "plain_ascii"]));
+    let payload = serde_json::Value::Object(map);
+
+    let mut buffer = Vec::new();
+    crate::safe_json::write_compact_line(&mut buffer, &payload)?;
+    let line = String::from_utf8(buffer)?;
+    assert!(line.ends_with('\n'));
+    assert_eq!(line.lines().count(), 1);
+    for control in [
+        '\x00', '\x1b', '\x7f', '\u{0080}', '\u{0085}', '\u{009f}', '\u{061c}', '\u{200e}',
+        '\u{200f}', '\u{2028}', '\u{2029}', '\u{202e}', '\u{2066}', '\u{206f}',
+    ] {
+        assert!(!line.contains(control), "un-escaped {control:?} in {line}");
+    }
+    assert!(line.contains("plain_ascii"));
+    assert!(line.contains("café 🚀"));
+    let decoded: serde_json::Value = serde_json::from_str(&line)?;
+    assert_eq!(decoded, payload);
+    Ok(())
+}
