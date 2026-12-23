@@ -298,6 +298,14 @@ fn single_and_mobility_runs_correlate_returns_without_claiming_delivery()
     Ok(())
 }
 
+fn fresh_nonce(tag: u64) -> [u8; l2_canary::NONCE_LEN] {
+    use std::{collections::hash_map::RandomState, hash::BuildHasher};
+    let state = RandomState::new();
+    let hi = state.hash_one(tag);
+    let lo = state.hash_one(tag ^ u64::MAX);
+    ((u128::from(hi) << 64) | u128::from(lo)).to_be_bytes()
+}
+
 #[test]
 fn validation_rejects_bad_endpoints_inner_loops_and_duplicate_vteps() -> Result<(), Box<dyn Error>>
 {
@@ -305,8 +313,8 @@ fn validation_rejects_bad_endpoints_inner_loops_and_duplicate_vteps() -> Result<
     use std::net::Ipv4Addr;
 
     let f = Fixture::new()?;
-    let c1 = Canary::new(f.identity, 1, [0x11; 16])?;
-    let c2 = Canary::new(f.identity, 2, [0x22; 16])?;
+    let c1 = Canary::new(f.identity, 1, fresh_nonce(1))?;
+    let c2 = Canary::new(f.identity, 2, fresh_nonce(2))?;
 
     for bad_ip in [
         Ipv4Addr::UNSPECIFIED,
@@ -376,14 +384,14 @@ fn validation_rejects_mismatched_identity_schedules_and_invalid_payloads()
     use l2_active::vxlan::VxlanProbeError;
 
     let f = Fixture::new()?;
-    let c1 = Canary::new(f.identity, 1, [0x11; 16])?;
-    let c2 = Canary::new(f.identity, 2, [0x22; 16])?;
+    let c1 = Canary::new(f.identity, 1, fresh_nonce(3))?;
+    let c2 = Canary::new(f.identity, 2, fresh_nonce(4))?;
     let other_id = CanaryIdentity::new(
         RunId::from_recorded([0x99; 16])?,
         AgentId::new([0x22; 16])?,
         AgentId::new([0x33; 16])?,
     )?;
-    let other_canary = Canary::new(other_id, 2, [0x22; 16])?;
+    let other_canary = Canary::new(other_id, 2, fresh_nonce(5))?;
 
     assert!(matches!(
         VxlanProbe::new_mobility(
@@ -516,13 +524,17 @@ fn mutated_vxlan_replies(
     *bad_hmac.last_mut().ok_or("last byte")? ^= 0xff;
     recompute_ipv4_udp(&mut bad_hmac)?;
 
+    let mut different_nonce = c1.nonce();
+    if let Some(first) = different_nonce.first_mut() {
+        *first ^= 0xff;
+    }
     let wrong_nonce = VxlanProbe::new_single(
         f.remote,
         f.source_a,
         7000,
         f.inner_dst,
         f.inner_src,
-        &Canary::new(f.identity, 1, [0xcc; 16])?,
+        &Canary::new(f.identity, 1, different_nonce)?,
         &f.key,
         f.limits,
     )?
@@ -544,8 +556,8 @@ fn mutated_vxlan_replies(
 fn decode_envelope_rejects_malformed_envelopes_and_deduplicates_returns()
 -> Result<(), Box<dyn Error>> {
     let f = Fixture::new()?;
-    let c1 = Canary::new(f.identity, 1, [0xaa; 16])?;
-    let c2 = Canary::new(f.identity, 2, [0xbb; 16])?;
+    let c1 = Canary::new(f.identity, 1, fresh_nonce(6))?;
+    let c2 = Canary::new(f.identity, 2, fresh_nonce(7))?;
     let mobility = VxlanProbe::new_mobility(
         &[
             VxlanCanaryStep::new(f.source_a, c1),

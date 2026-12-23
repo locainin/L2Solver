@@ -826,6 +826,14 @@ fn dhcpv6_validates_plan_bounds_status_code_malformed_options_and_dedup()
     Ok(())
 }
 
+fn fresh_nonce(tag: u64) -> [u8; l2_canary::NONCE_LEN] {
+    use std::{collections::hash_map::RandomState, hash::BuildHasher};
+    let state = RandomState::new();
+    let hi = state.hash_one(tag);
+    let lo = state.hash_one(tag ^ u64::MAX);
+    ((u128::from(hi) << 64) | u128::from(lo)).to_be_bytes()
+}
+
 #[test]
 fn canary_monitor_handles_egress_tag_stripping_wrong_sequence_and_plan_errors()
 -> Result<(), Box<dyn Error>> {
@@ -835,8 +843,9 @@ fn canary_monitor_handles_egress_tag_stripping_wrong_sequence_and_plan_errors()
     let src_agent = AgentId::new([0x82; 16])?;
     let dst_agent = AgentId::new([0x83; 16])?;
     let identity = CanaryIdentity::new(run_id, src_agent, dst_agent)?;
-    let c1 = Canary::new(identity, 1, [0x84; 16])?;
-    let c2 = Canary::new(identity, 2, [0x84; 16])?;
+    let nonce = fresh_nonce(1);
+    let c1 = Canary::new(identity, 1, nonce)?;
+    let c2 = Canary::new(identity, 2, nonce)?;
     let session_key = SessionKey::derive(&AgentKey::new(src_agent, &[0x85; 32])?, &identity)?;
 
     assert!(matches!(

@@ -558,12 +558,20 @@ fn lacp_pagp_and_udld_filters_enforce_protocol_envelopes() -> TestResult {
     Ok(())
 }
 
+fn fresh_nonce(tag: u64) -> [u8; l2_canary::NONCE_LEN] {
+    use std::{collections::hash_map::RandomState, hash::BuildHasher};
+    let state = RandomState::new();
+    let hi = state.hash_one(tag);
+    let lo = state.hash_one(tag ^ u64::MAX);
+    ((u128::from(hi) << 64) | u128::from(lo)).to_be_bytes()
+}
+
 #[test]
 fn vxlan_mobility_filter_admits_step_ips_and_rejects_multicast_outer_mac() -> TestResult {
     let limits = test_limits(1, 32, 65_536)?;
     let (local, peer, second) = (mac(LOCAL_MAC)?, mac(PEER_MAC)?, mac([2, 0, 0, 0, 0, 3])?);
     let (canary_a, key) = test_canary_and_key()?;
-    let canary_b = l2_canary::Canary::new(canary_a.identity(), 2, [0x45; 16])?;
+    let canary_b = l2_canary::Canary::new(canary_a.identity(), 2, fresh_nonce(2))?;
 
     let src_a = l2_active::vxlan::VxlanEndpoint::new(local, Ipv4Addr::new(192, 0, 2, 10))?;
     let src_b = l2_active::vxlan::VxlanEndpoint::new(second, Ipv4Addr::new(192, 0, 2, 11))?;

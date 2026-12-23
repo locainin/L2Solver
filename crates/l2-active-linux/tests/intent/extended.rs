@@ -454,6 +454,14 @@ fn ipv6_and_arp_intents(
     ])
 }
 
+fn fresh_nonce(tag: u64) -> [u8; l2_canary::NONCE_LEN] {
+    use std::{collections::hash_map::RandomState, hash::BuildHasher};
+    let state = RandomState::new();
+    let hi = state.hash_one(tag);
+    let lo = state.hash_one(tag ^ u64::MAX);
+    ((u128::from(hi) << 64) | u128::from(lo)).to_be_bytes()
+}
+
 fn encapsulation_intents(
     source: MacAddress,
     peer: MacAddress,
@@ -461,8 +469,8 @@ fn encapsulation_intents(
     limits: Limits,
     ack: ActiveAssessmentAcknowledgement,
 ) -> TestResult<Vec<(u8, Intent, Duration, MembershipPlan)>> {
-    let (canary_a, key) = canary_pair(7, [0x44; 16])?;
-    let canary_b = Canary::new(canary_a.identity(), 8, [0x45; 16])?;
+    let (canary_a, key) = canary_pair(7, fresh_nonce(1))?;
+    let canary_b = Canary::new(canary_a.identity(), 8, fresh_nonce(2))?;
     let stack = QinQStack::new(
         QinQTag::new(QinQTpid::Service, 100, 5, true)?,
         QinQTag::new(QinQTpid::Customer, 37, 3, false)?,
@@ -968,8 +976,8 @@ fn extended_validation_enforces_tagged_arp_and_vxlan_scopes() -> TestResult {
         );
     }
 
-    let (canary_a, key) = canary_pair(1, [0x11; 16])?;
-    let canary_b = Canary::new(canary_a.identity(), 2, [0x22; 16])?;
+    let (canary_a, key) = canary_pair(1, fresh_nonce(3))?;
+    let canary_b = Canary::new(canary_a.identity(), 2, fresh_nonce(4))?;
     let vxlan = VxlanProbe::new_mobility(
         &[
             VxlanCanaryStep::new(

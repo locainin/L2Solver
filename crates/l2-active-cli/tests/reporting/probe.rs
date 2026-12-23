@@ -137,22 +137,22 @@ fn quality_codes_only_redacts_all_diagnostic_messages_and_cleanup() -> Result<()
 {
     let limits = Limits::new(Duration::from_millis(20), 8, 1024)?;
     let mut link = MockLink::listen([])?;
-    link.receive_error = Some(|| io::Error::new(io::ErrorKind::PermissionDenied, "SECRET-TX"));
-    link.loss_error = Some(|| io::Error::new(io::ErrorKind::NotFound, "SECRET-LOSS"));
-    link.backlog_error = Some(|| io::Error::new(io::ErrorKind::TimedOut, "SECRET-BACKLOG"));
+    link.receive_error = Some(|| io::Error::new(io::ErrorKind::PermissionDenied, "DIAG-TX"));
+    link.loss_error = Some(|| io::Error::new(io::ErrorKind::NotFound, "DIAG-LOSS"));
+    link.backlog_error = Some(|| io::Error::new(io::ErrorKind::TimedOut, "DIAG-BACKLOG"));
     link.pre_send = None;
     let report = StpMonitor::new(limits).run(&mut link, &AtomicBool::new(false))?;
-    let close = io::Error::new(io::ErrorKind::Interrupted, "SECRET-CLOSE");
+    let close = io::Error::new(io::ErrorKind::Interrupted, "DIAG-CLOSE");
 
     let value = serde_json::to_value(report_common::QualityView::codes_only(
         report.summary(),
         Some(&close),
     ))?;
     let serialized = value.to_string();
-    for secret in ["SECRET-TX", "SECRET-LOSS", "SECRET-BACKLOG", "SECRET-CLOSE"] {
+    for detail in ["DIAG-TX", "DIAG-LOSS", "DIAG-BACKLOG", "DIAG-CLOSE"] {
         assert!(
-            !serialized.contains(secret),
-            "leaked {secret}: {serialized}"
+            !serialized.contains(detail),
+            "codes-only view leaked diagnostic detail"
         );
     }
     for (pointer, expected) in [
