@@ -375,3 +375,108 @@ fn error_order() -> Result<(), Box<dyn Error>> {
     assert_eq!(report.observed_bytes, 1);
     Ok(())
 }
+
+#[test]
+fn conflict_survives_retransmission_in_every_arrival_order() -> Result<(), Box<dyn Error>> {
+    // Across sequence wrap, the first and third observations agree on B
+    // The competing X remains visible even after the later matching copy
+    let start = u32::MAX - 1;
+    let first = segment(start, 0x10, b"ABC");
+    let second = Segment {
+        packet_index: 2,
+        ..segment(u32::MAX, 0x10, b"XCD")
+    };
+    let third = Segment {
+        packet_index: 3,
+        ..segment(u32::MAX, 0x10, b"BC")
+    };
+    for order in [
+        [first, second, third],
+        [first, third, second],
+        [second, first, third],
+        [second, third, first],
+        [third, first, second],
+        [third, second, first],
+    ] {
+        let mut range = TcpRange::new(start, 5)?;
+        for item in order {
+            assert!(range.observe(item)?);
+        }
+        let report = range.finish();
+        assert_eq!(
+            (
+                report.observed_bytes,
+                report.conflicting_bytes,
+                report.missing_bytes
+            ),
+            (3, 1, 1)
+        );
+        assert_eq!(report.observations.len(), 3);
+        assert_eq!(
+            report
+                .spans
+                .iter()
+                .map(|span| (span.offset, span.length, span.status, span.bytes.as_deref()))
+                .collect::<Vec<_>>(),
+            [
+                (0, 1, SpanStatus::Observed, Some(b"A".as_slice())),
+                (1, 1, SpanStatus::Conflict, None),
+                (2, 2, SpanStatus::Observed, Some(b"CD".as_slice())),
+                (4, 1, SpanStatus::Gap, None)
+            ]
+        );
+    }
+    Ok(())
+}
+
+#[test]
+fn rejected_segments_do_not_consume_the_last_slot() -> Result<(), Box<dyn Error>> {
+    use l2_workbench::tcp_range::MAX_SEGMENT_BYTES;
+    let mut range = TcpRange::new_with_limits(0, 1, 1, 1)?;
+    let mut payload = vec![0x55; MAX_SEGMENT_BYTES + 1];
+    assert!(range.observe(segment(0, 0, &payload)).is_err());
+    assert!(
+        range
+            .observe(Segment {
+                payload_frame_offset: usize::MAX,
+                ..segment(0, 0, b"x")
+            })
+            .is_err()
+    );
+    // PSH alone carries no sequence-space control evidence
+    assert!(!range.observe(segment(0, 0x08, &[]))?);
+    payload.pop();
+    assert!(range.observe(segment(0, 0, &payload))?);
+    let report = range.finish();
+    assert_eq!(
+        (report.observations.len(), report.omitted_observations),
+        (1, 0)
+    );
+    assert_eq!(
+        report.spans.first().and_then(|span| span.bytes.as_deref()),
+        Some([0x55].as_slice())
+    );
+    Ok(())
+}
+
+#[test]
+fn adjacent_control_segments_keep_their_source_location() -> Result<(), Box<dyn Error>> {
+    // Neither half-open payload intersects [100, 103). Only the FINs are retained
+    let mut range = TcpRange::new(100, 3)?;
+    for (packet_index, sequence) in [(1, 97), (2, 103)] {
+        assert!(range.observe(Segment {
+            packet_index,
+            ..segment(sequence, 0x11, b"abc")
+        })?);
+    }
+    let report = range.finish();
+    assert_eq!((report.missing_bytes, report.observed_bytes), (3, 0));
+    assert_eq!(report.observations.len(), 2);
+    for (item, sequence) in report.observations.iter().zip([97, 103]) {
+        assert_eq!((item.sequence, item.flags), (sequence, 0x11));
+        assert_eq!(item.bytes, [0_u8; 0]);
+        // With no clipped bytes there is no displacement into either buffer
+        assert_eq!((item.payload_frame_offset, item.range_offset), (54, 0));
+    }
+    Ok(())
+}

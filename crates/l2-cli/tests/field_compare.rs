@@ -364,3 +364,34 @@ fn omits_ttl_from_semantically_invalid_lldp() -> Result {
     assert_eq!(report.pointer("/packet/fields/lldp.ttl_seconds"), None);
     Ok(())
 }
+
+#[test]
+fn missing_comparison_field_is_removed_only_where_present() -> Result {
+    let bytes = capture(&[&arp(1), &[0], &[1]])?;
+    let args = [
+        "--packet",
+        "1",
+        "--compare",
+        "2",
+        "--also",
+        "3",
+        "--field",
+        "arp.operation",
+        "--format",
+        "json",
+    ];
+    let report: Value = serde_json::from_str(&success(run(&bytes, &args)?)?)?;
+    assert_eq!(
+        report.get("changes"),
+        Some(&serde_json::json!({"arp.operation": "removed"}))
+    );
+    assert_eq!(
+        report.get("differences"),
+        Some(&serde_json::json!(["arp.operation"]))
+    );
+    assert_eq!(
+        report.get("additional_changes"),
+        Some(&serde_json::json!({"3": {}}))
+    );
+    Ok(())
+}
