@@ -49,7 +49,7 @@ cargo xtask uninstall
 
 Use the same `--root <DIR>` for installation and removal. The installer tracks filenames in `bin/.l2solver-installed`. Upgrades and removal also affect local replacements at those paths.
 
-> Offline analysis runs without root. Linux live capture and active Layer 2 probing require `CAP_NET_RAW` on the helper binaries; see `scripts/install.sh` and `scripts/system_install.py` for audited `/usr/local` deployment with rollback and shell completions.
+> Offline analysis runs without root. Linux live capture and active Layer 2 probing require `CAP_NET_RAW` on the helper binaries (e.g. `sudo setcap cap_net_raw=ep ~/.cargo/bin/l2-capture-helper ~/.cargo/bin/l2solver-active-helper`).
 
 ---
 
@@ -121,7 +121,7 @@ The suite generates its own captures and prints JSON with throughput, elapsed ti
 - **Passive L2/L3/L4 auditing** — Decodes 25+ wired protocols across PCAP/PCAPNG, diffs baselines, and outputs Text, JSON, HTML, NDJSON, or CSV with CI exit gating.
 - **Forensic workbench & recovery** — Streams multi-GiB captures into a hardened SQLite index, reassembles IP/TCP streams, carves and validates archives & binaries under zip-bomb budgets, runs explicit decode recipes, and supports optional TShark enrichment (`--tls-keylog`).
 - **Bounded active L2 (Linux)** — 40+ typed observe and active checks across switching, redundancy, DHCP, 802.1X/MACsec, VLAN/QinQ, MPLS/VXLAN, IPv6 NDP, and HMAC canaries with dual consent and mandatory cleanup frames ([red-team parity](docs/red-team-parity.md)).
-- **802.11 wireless assessment** — Decodes Radiotap and RSN/WPA2/WPA3/PMF/WPS frames, evaluates 20 exposures & policy checks, queries Linux `nl80211` read-only, and includes an offline radio simulator.
+- **802.11 wireless assessment** — Decodes Radiotap and RSN/WPA2/WPA3/PMF/WPS frames, evaluates 20 exposures & policy checks, and queries Linux `nl80211` read-only.
 
 <details>
 <summary>Supported protocols &amp; command groups</summary>

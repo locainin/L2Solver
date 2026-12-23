@@ -5,7 +5,11 @@ import shutil
 import subprocess
 from itertools import combinations
 
-from scripts.build_install import PROFILES
+PROFILES = {
+    "production": ("workbench", "live", "playbook", "daemon"),
+    "lean": ("live",),
+    "reporting": (),
+}
 
 VARIANTS = {**PROFILES, "workbench": ("workbench",)}
 # Keep installer names for existing history and omit development-only fixtures
