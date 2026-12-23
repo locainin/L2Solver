@@ -17,8 +17,8 @@ use l2_active::{
     router::{RouterPlanError, RouterPreference, RouterProbe, RouterStatus},
 };
 use l2_canary::{AgentId, AgentKey, Canary, CanaryIdentity, RunId, SessionKey};
+use l2_core::MacAddress;
 use l2_core::{EthernetFrame, FrameField};
-use l2_onpath::MacAddress;
 use smoltcp::{
     phy::ChecksumCapabilities,
     wire::{Icmpv6Packet, IpAddress, IpProtocol, Ipv6Packet, Ipv6Repr, UdpPacket, UdpRepr},

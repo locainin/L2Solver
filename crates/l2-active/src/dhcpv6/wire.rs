@@ -2,8 +2,8 @@
 
 use std::net::Ipv6Addr;
 
+use l2_core::MacAddress;
 use l2_core::{EthernetFrame, FrameField};
-use l2_onpath::MacAddress;
 use smoltcp::{
     phy::ChecksumCapabilities,
     wire::{IpAddress, IpProtocol, Ipv6Packet, Ipv6Repr, UdpPacket, UdpRepr},

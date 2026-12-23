@@ -5,7 +5,7 @@ use crate::{
 };
 use l2_active::{ActiveLink, ArpProbe, Limits, ReceiveEvent};
 use l2_capture::LinuxInterfaceIdentity;
-use l2_onpath::MacAddress;
+use l2_core::MacAddress;
 use nix::unistd::{Pid, getpgid, getpgrp};
 use nix::{fcntl::OFlag, unistd::pipe2};
 use std::{

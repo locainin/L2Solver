@@ -4,8 +4,8 @@ use std::{fmt, sync::atomic::AtomicBool, time::Instant};
 
 use l2_canary::{Canary, CanaryIdentity, ETHER_TYPE, SessionKey, UnverifiedCanary, WIRE_LEN};
 use l2_capture::CapturedFrame;
+use l2_core::MacAddress;
 use l2_core::{EthernetFrame, FrameField, TPID_8021AD, TPID_8021Q, VlanTag};
-use l2_onpath::MacAddress;
 
 use crate::{ActiveLink, Limits, RunError, RunSummary, session};
 
@@ -274,7 +274,7 @@ impl ProviderQinQProbe {
         limits: Limits,
     ) -> Result<Self, QinQPlanError> {
         let canary_identity = crate::wire::structural_canary(&payload)
-            .map(l2_onpath::Canary::identity)
+            .map(l2_canary::Canary::identity)
             .ok_or(QinQPlanError::InvalidPayload)?;
         Self::build(
             source_mac,

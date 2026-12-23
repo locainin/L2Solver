@@ -5,7 +5,7 @@ use std::{
 
 use clap::Parser;
 use l2_active::{Limits, ReceiveEvent, dhcp::DhcpProbe};
-use l2_onpath::MacAddress;
+use l2_core::MacAddress;
 
 use super::write;
 use crate::test_support as support;

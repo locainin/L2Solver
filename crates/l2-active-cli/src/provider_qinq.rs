@@ -73,7 +73,7 @@ mod linux {
         },
     };
     use l2_active_linux::{ActiveAssessmentAcknowledgement, HelperLink, InterfaceInfo};
-    use l2_onpath::MacAddress;
+    use l2_core::MacAddress;
     use serde::Serialize;
 
     use super::OPERATION;

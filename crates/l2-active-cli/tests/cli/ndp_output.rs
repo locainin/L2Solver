@@ -2,7 +2,7 @@ use std::{error::Error as StdError, sync::atomic::AtomicBool, time::Duration};
 
 use clap::Parser;
 use l2_active::{Limits, NdpProbe, ReceiveEvent};
-use l2_onpath::MacAddress;
+use l2_core::MacAddress;
 
 use super::write;
 use crate::{ActiveCommand, ActiveOutcome, Cli, NdpCommand, OutputFormat, test_support as support};

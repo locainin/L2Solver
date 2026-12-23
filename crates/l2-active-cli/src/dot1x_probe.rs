@@ -80,7 +80,7 @@ impl ProbeSpec for Dot1xRunner<'_> {
 
     #[cfg(target_os = "linux")]
     fn prepare(&self, info: &Self::Info, limits: l2_active::Limits) -> Result<Self::Plan, Error> {
-        let source = l2_onpath::MacAddress::new(info.mac()).map_err(Error::Address)?;
+        let source = l2_core::MacAddress::new(info.mac()).map_err(Error::Address)?;
         l2_active::dot1x::Dot1xProbe::new(source, limits)
             .map_err(|error| Error::Encoding(io::Error::other(error)))
     }

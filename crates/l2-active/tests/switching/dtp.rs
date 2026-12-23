@@ -4,7 +4,7 @@ use l2_active::switching::dtp::{
     DtpAdministrativeStatus, DtpEvidence, DtpMonitor, DtpObservation, DtpOperatingStatus, DtpProbe,
     DtpProfile, DtpTrunkEncapsulation,
 };
-use l2_onpath::MacAddress;
+use l2_core::MacAddress;
 
 use crate::{fixture, support::Link};
 

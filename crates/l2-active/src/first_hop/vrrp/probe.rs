@@ -14,8 +14,8 @@ use l2_codecs::{
         VrrpChecksumScope, ipv6_pseudo_checksum, ones_complement_checksum, verify_vrrp_v3_checksum,
     },
 };
+use l2_core::MacAddress;
 use l2_core::{EthernetFrame, FrameField};
-use l2_onpath::MacAddress;
 use smoltcp::wire::{IpProtocol, Ipv4Packet, Ipv6Packet};
 
 use crate::{

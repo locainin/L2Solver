@@ -149,7 +149,7 @@ fn udld_cli_sends_exact_sequence_and_observes_peer_echo() -> Result<(), Box<dyn 
 
 fn udld_peer_frame() -> Result<Vec<u8>, Box<dyn Error>> {
     let probe = l2_active::udld::UdldProbe::new(
-        l2_onpath::MacAddress::new([2, 0, 0, 0, 0, 2])?,
+        l2_core::MacAddress::new([2, 0, 0, 0, 0, 2])?,
         l2_active::udld::UdldOpcode::Probe,
         l2_active::udld::UdldFlags::new(true, false),
         l2_active::udld::UdldIdentity::new(b"PEER-DEVICE", b"Gi0/2")?,

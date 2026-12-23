@@ -2,7 +2,7 @@
 
 use std::{net::Ipv4Addr, num::NonZeroU32};
 
-use l2_onpath::MacAddress;
+use l2_core::MacAddress;
 use smoltcp::wire::{DhcpMessageType, DhcpPacket, DhcpRepr, EthernetAddress};
 
 use crate::wire::encode_ipv4_udp_array;

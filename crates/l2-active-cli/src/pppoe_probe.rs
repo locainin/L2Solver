@@ -46,7 +46,7 @@ impl InterfaceProbe for PppoeRunner<'_> {
         let mut host_unique = [0_u8; 16];
         getrandom::fill(&mut host_unique)
             .map_err(|error| Error::Entropy(std::io::Error::other(error.to_string())))?;
-        let source = l2_onpath::MacAddress::new(info.mac()).map_err(Error::Address)?;
+        let source = l2_core::MacAddress::new(info.mac()).map_err(Error::Address)?;
         let expected = (!self.0.expected_access_concentrator.is_empty())
             .then(|| self.0.expected_access_concentrator.clone());
         l2_active::pppoe::PppoeDiscoveryProbe::new(

@@ -22,7 +22,7 @@ use l2_active::{
     vxlan::{VxlanAuthenticatedStep, VxlanEndpoint},
 };
 use l2_canary::CanaryIdentity;
-use l2_onpath::MacAddress;
+use l2_core::MacAddress;
 
 use crate::intent::{ActiveAssessmentAcknowledgement, ListenKind, MembershipPlan};
 

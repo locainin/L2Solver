@@ -179,7 +179,7 @@ fn remaining_error_variants_and_escaped_text_output() -> Result<(), Box<dyn Erro
     let json_err = serde_json::from_str::<serde_json::Value>("{")
         .err()
         .ok_or("expected JSON parse error")?;
-    let addr_err = l2_onpath::MacAddress::new([0xff; 6])
+    let addr_err = l2_core::MacAddress::new([0xff; 6])
         .err()
         .ok_or("expected multicast MAC rejection")?;
     assert_error_shape(

@@ -2,7 +2,7 @@ use std::{error::Error, time::Duration};
 
 use l2_active::{Limits, dot1x::Dot1xProbe};
 use l2_capture::CapturedFrame;
-use l2_onpath::MacAddress;
+use l2_core::MacAddress;
 
 use crate::support::{captured, identity};
 

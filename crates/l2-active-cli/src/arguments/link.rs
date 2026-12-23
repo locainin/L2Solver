@@ -2,7 +2,7 @@
 
 use clap::{Args, Subcommand};
 use l2_active_linux::InterfaceSelector;
-use l2_onpath::MacAddress;
+use l2_core::MacAddress;
 
 use super::{
     parsers::{

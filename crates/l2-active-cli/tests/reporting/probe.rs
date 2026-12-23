@@ -174,7 +174,7 @@ fn quality_codes_only_redacts_all_diagnostic_messages_and_cleanup() -> Result<()
 fn send_modes_cover_burst_interface_down_and_truncation() -> Result<(), Box<dyn StdError>> {
     let limits = Limits::new(Duration::from_millis(20), 8, 1024)?;
     let probe = l2_active::ArpProbe::new(
-        l2_onpath::MacAddress::new([2, 0, 0, 0, 0, 1])?,
+        l2_core::MacAddress::new([2, 0, 0, 0, 0, 1])?,
         std::net::Ipv4Addr::new(192, 0, 2, 10),
         std::net::Ipv4Addr::new(192, 0, 2, 20),
         None,

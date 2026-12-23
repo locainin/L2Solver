@@ -3,7 +3,7 @@
 use std::net::Ipv4Addr;
 
 use l2_active_linux::InterfaceSelector;
-use l2_onpath::MacAddress;
+use l2_core::MacAddress;
 
 use super::{dhcp::Dhcpv6Duid, encapsulation::VxlanMobilitySource};
 

@@ -3,7 +3,7 @@ use l2_active::{
     Limits,
     dot1x::{Dot1xProbe, Dot1xRelayProbe, RelayDestination},
 };
-use l2_onpath::MacAddress;
+use l2_core::MacAddress;
 use std::{error::Error, io, time::Duration};
 
 fn interface() -> Result<crate::InterfaceInfo, Box<dyn Error>> {

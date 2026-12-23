@@ -7,7 +7,7 @@ use l2_codecs::dot1x::{
     encode_eapol,
 };
 use l2_core::FrameField;
-use l2_onpath::MacAddress;
+use l2_core::MacAddress;
 
 use crate::{ActiveLink, Limits, RunError, RunSummary, session};
 

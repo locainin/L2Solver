@@ -12,8 +12,8 @@ use l2_active::{
         PppoeDiscoveryProbe, PppoeDiscoveryStatus,
     },
 };
+use l2_core::MacAddress;
 use l2_core::{EthernetFrame, FrameField};
-use l2_onpath::MacAddress;
 
 const HOST_UNIQ: [u8; 16] = [0x5a; 16];
 

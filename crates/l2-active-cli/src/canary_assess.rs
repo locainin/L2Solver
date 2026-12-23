@@ -11,7 +11,7 @@ use l2_active::{
     canary::{BROADCAST_MAC, CanaryEncapsulation, CanaryMonitor, CanaryReport, CanaryTx},
 };
 use l2_canary::{AgentId, AgentKey, Canary, CanaryIdentity, NONCE_LEN, RunId, SessionKey};
-use l2_onpath::MacAddress;
+use l2_core::MacAddress;
 
 use crate::{
     ActiveOutcome, CanaryAssessArgs, CanaryExpectation, Error, OutputFormat, canary_output,

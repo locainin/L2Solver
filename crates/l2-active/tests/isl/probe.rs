@@ -6,7 +6,7 @@ use l2_active::{
 };
 use l2_canary::{AgentId, AgentKey, Canary, CanaryIdentity, RunId, SessionKey, UnverifiedCanary};
 use l2_codecs::isl::{ISL_HEADER_LEN, ISL_SUFFIX_LEN, decode_isl_header};
-use l2_onpath::MacAddress;
+use l2_core::MacAddress;
 
 use crate::support;
 

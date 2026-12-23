@@ -92,8 +92,8 @@ fn apply_first_hop_and_access(program: &mut Program, kind: &ExtendedIntentKind, 
 
 fn eapol_key_for_direction(
     program: &mut Program,
-    authenticator: l2_onpath::MacAddress,
-    supplicant: l2_onpath::MacAddress,
+    authenticator: l2_core::MacAddress,
+    supplicant: l2_core::MacAddress,
     direction: l2_active::dot1x::EapolKeyRelayDirection,
     expect_opposite: bool,
 ) {
@@ -113,7 +113,7 @@ fn vxlan(
     program: &mut Program,
     destination: l2_active::vxlan::VxlanEndpoint,
     vni: u32,
-    inner_source: l2_onpath::MacAddress,
+    inner_source: l2_core::MacAddress,
     steps: &[l2_active::vxlan::VxlanAuthenticatedStep],
 ) {
     let Some((last, earlier)) = steps.split_last() else {
@@ -270,8 +270,8 @@ fn mka_posture(program: &mut Program, local: [u8; 6]) {
 
 fn eapol_key(
     program: &mut Program,
-    expected_source: l2_onpath::MacAddress,
-    expected_destination: l2_onpath::MacAddress,
+    expected_source: l2_core::MacAddress,
+    expected_destination: l2_core::MacAddress,
 ) {
     let (source_prefix, source_suffix) = super::mac_parts(expected_source.bytes());
     program.load_eq(LOAD_WORD, 6, source_prefix);
@@ -308,7 +308,7 @@ fn pppoe_discovery(program: &mut Program, local: [u8; 6]) {
 
 fn vtp_database_response(
     program: &mut Program,
-    peer: l2_onpath::MacAddress,
+    peer: l2_core::MacAddress,
     version: l2_active::switching::vtp::VtpVersion,
     domain: &[u8],
 ) {

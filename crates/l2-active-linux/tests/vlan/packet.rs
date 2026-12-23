@@ -4,7 +4,7 @@ mod synchronize;
 
 use l2_active::{ArpProbe, ArpReport, Limits, NeighborStatus, StopReason};
 use l2_active_linux::{HelperLink, InterfaceSelector, discover};
-use l2_onpath::MacAddress;
+use l2_core::MacAddress;
 use std::{
     error::Error,
     net::Ipv4Addr,

@@ -1,7 +1,7 @@
 use std::{error::Error, net::Ipv4Addr, num::NonZeroU32, sync::atomic::AtomicBool, time::Duration};
 
 use l2_active::{Limits, dhcp::DhcpReleaseProbe};
-use l2_onpath::MacAddress;
+use l2_core::MacAddress;
 use smoltcp::wire::{DhcpMessageType, DhcpPacket, DhcpRepr, IpAddress, Ipv4Packet, UdpPacket};
 
 use crate::{fixture, support};

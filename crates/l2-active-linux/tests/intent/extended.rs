@@ -33,7 +33,7 @@ use l2_active::{
     vxlan::{VxlanCanaryStep, VxlanEndpoint, VxlanProbe},
 };
 use l2_canary::{AgentId, AgentKey, Canary, CanaryIdentity, RunId, SessionKey};
-use l2_onpath::MacAddress;
+use l2_core::MacAddress;
 
 use super::{
     ActiveAssessmentAcknowledgement, Intent, IntentKind, ListenKind, MembershipPlan, test_fixture,

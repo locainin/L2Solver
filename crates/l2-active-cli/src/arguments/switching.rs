@@ -4,7 +4,7 @@ use std::{net::Ipv4Addr, path::PathBuf};
 
 use clap::{Args, Subcommand, ValueEnum};
 use l2_active_linux::InterfaceSelector;
-use l2_onpath::MacAddress;
+use l2_core::MacAddress;
 
 use super::{
     parsers::{dtp_domain, hex_16, interface_selector, mac_address, stp_region, vtp_text},

@@ -3,7 +3,7 @@
 use std::{io, net::Ipv4Addr, sync::atomic::AtomicBool, time::Instant};
 
 use l2_active_linux::{InterfaceInfo, InterfaceSelector};
-use l2_onpath::MacAddress;
+use l2_core::MacAddress;
 
 use crate::{Error, preflight, vlan_arguments::VlanAssessmentArgs};
 

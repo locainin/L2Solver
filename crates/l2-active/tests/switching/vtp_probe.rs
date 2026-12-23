@@ -10,7 +10,7 @@ use l2_active::{
     },
 };
 use l2_codecs::switching::{VtpFrame, VtpKind, VtpVlanRecord, VtpVlanTlv};
-use l2_onpath::MacAddress;
+use l2_core::MacAddress;
 use md5::{Digest, Md5};
 
 use crate::{fixture, support};

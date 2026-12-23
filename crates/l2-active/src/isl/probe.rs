@@ -4,7 +4,7 @@ use std::{fmt, num::NonZeroU16, sync::atomic::AtomicBool, time::Instant};
 
 use l2_canary::{Canary, CanaryIdentity, SessionKey};
 use l2_codecs::isl::{ISL_HEADER_LEN, ISL_HSA, ISL_LLC, ISL_SUFFIX_LEN};
-use l2_onpath::MacAddress;
+use l2_core::MacAddress;
 
 use crate::{
     ActiveLink, Limits, RunError,

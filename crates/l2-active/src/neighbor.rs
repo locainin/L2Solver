@@ -1,6 +1,6 @@
 //! Shared interpretation of unauthenticated neighbor identity claims
 
-use l2_onpath::MacAddress;
+use l2_core::MacAddress;
 
 /// What correlated ARP or NDP identity claims establish
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]

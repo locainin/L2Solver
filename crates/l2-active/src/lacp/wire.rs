@@ -1,7 +1,7 @@
 //! IEEE 802.1AX LACPDU encoding and peer-claim decoding
 
+use l2_core::MacAddress;
 use l2_core::{EthernetFrame, FrameField};
-use l2_onpath::MacAddress;
 
 use super::{LacpClaim, LacpError, LacpParticipant, LacpState};
 

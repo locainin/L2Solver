@@ -12,7 +12,7 @@ use l2_active::{
     dot1x::{Dot1xDestination, Dot1xProbe, Dot1xStatus},
 };
 use l2_active_linux::{HelperLink, InterfaceSelector, discover};
-use l2_onpath::MacAddress;
+use l2_core::MacAddress;
 
 #[path = "support/probe_fixture.rs"]
 mod support;

@@ -47,7 +47,7 @@ pub fn run_icmp_echo(
 
 #[cfg(target_os = "linux")]
 struct MplsScope<'a> {
-    destination_mac: l2_onpath::MacAddress,
+    destination_mac: l2_core::MacAddress,
     labels: &'a [u32],
     source_ip: Option<std::net::Ipv4Addr>,
     destination_ip: std::net::Ipv4Addr,
@@ -61,7 +61,7 @@ fn prepare_scope(
     info: &l2_active_linux::InterfaceInfo,
 ) -> Result<
     (
-        l2_onpath::MacAddress,
+        l2_core::MacAddress,
         l2_active::mpls::MplsProbeLabels,
         std::net::Ipv4Addr,
     ),
@@ -91,7 +91,7 @@ fn prepare_scope(
         }
     };
     Ok((
-        l2_onpath::MacAddress::new(info.mac()).map_err(Error::Address)?,
+        l2_core::MacAddress::new(info.mac()).map_err(Error::Address)?,
         labels,
         source_ip,
     ))

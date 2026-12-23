@@ -6,6 +6,7 @@ mod decode;
 mod encode;
 mod error;
 mod ethernet;
+mod mac;
 mod vlan;
 
 // Re-export the small public surface so callers do not depend on module layout
@@ -13,6 +14,7 @@ pub use decode::decode;
 pub use encode::{encode, encoded_len};
 pub use error::{DecodeContext, DecodeError, EncodeError};
 pub use ethernet::{EthernetFrame, FrameField};
+pub use mac::{MacAddress, MacAddressError};
 pub use vlan::VlanTag;
 
 /// Maximum number of bytes accepted by the bounded frame decoder

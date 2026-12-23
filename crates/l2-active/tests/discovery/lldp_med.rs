@@ -7,7 +7,7 @@ use l2_active::{
         LldpMedProfile,
     },
 };
-use l2_onpath::MacAddress;
+use l2_core::MacAddress;
 
 use crate::{fixture, support::Link};
 

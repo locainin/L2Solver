@@ -1,7 +1,7 @@
 use std::{error::Error, sync::atomic::AtomicBool, time::Duration};
 
 use l2_active::{Limits, ReceiveEvent, mka::MkaPostureProbe};
-use l2_onpath::MacAddress;
+use l2_core::MacAddress;
 
 use crate::{
     ActiveOutcome, Dot1xProbeArgs, OutputFormat, SessionArgs,

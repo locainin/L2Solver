@@ -2,7 +2,7 @@
 
 use l2_active::{ArpProbe, Limits, dhcp::DhcpProbe, dot1x::Dot1xProbe};
 use l2_active_linux::{HelperLink, InterfaceSelector, discover, select_arp_source};
-use l2_onpath::MacAddress;
+use l2_core::MacAddress;
 use std::{
     io,
     net::Ipv4Addr,

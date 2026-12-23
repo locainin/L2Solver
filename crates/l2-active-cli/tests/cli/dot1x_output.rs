@@ -2,7 +2,7 @@ use std::{error::Error as StdError, sync::atomic::AtomicBool, time::Duration};
 
 use clap::Parser;
 use l2_active::{Limits, ReceiveEvent, dot1x::Dot1xProbe};
-use l2_onpath::MacAddress;
+use l2_core::MacAddress;
 
 use super::write;
 use crate::{

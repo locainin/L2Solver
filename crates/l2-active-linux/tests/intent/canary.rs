@@ -3,7 +3,7 @@ use l2_active::{
     Limits,
     canary::{BROADCAST_MAC, CanaryEncapsulation, CanaryTx},
 };
-use l2_onpath::MacAddress;
+use l2_core::MacAddress;
 use std::{io, time::Duration};
 
 fn interface(

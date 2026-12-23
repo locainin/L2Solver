@@ -2,8 +2,8 @@
 
 use std::net::Ipv4Addr;
 
+use l2_core::MacAddress;
 use l2_core::{EthernetFrame, FrameField};
-use l2_onpath::MacAddress;
 
 use crate::{Limits, PlanError};
 

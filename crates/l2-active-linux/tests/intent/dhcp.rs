@@ -1,6 +1,6 @@
 use super::{Intent, test_fixture};
 use l2_active::{Limits, dhcp::DhcpProbe};
-use l2_onpath::MacAddress;
+use l2_core::MacAddress;
 use std::{io, num::NonZeroU32, time::Duration};
 
 fn fixture() -> Result<crate::InterfaceInfo, Box<dyn std::error::Error>> {

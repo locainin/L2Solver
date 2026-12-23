@@ -7,7 +7,7 @@ use l2_active::{
         DhcpServerFinalResponse, DhcpServerLease, DhcpServerScope,
     },
 };
-use l2_onpath::MacAddress;
+use l2_core::MacAddress;
 use std::{
     net::Ipv4Addr,
     num::NonZeroU32,

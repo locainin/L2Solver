@@ -5,8 +5,8 @@ use l2_active::{
     mka::{MkaMacsecCapability, MkaPostureProbe},
 };
 use l2_codecs::dot1x::{EAPOL_PACKET_MKA, EapolFrame, EapolHeader, encode_eapol};
+use l2_core::MacAddress;
 use l2_core::{EthernetFrame, FrameField};
-use l2_onpath::MacAddress;
 
 #[path = "support/mod.rs"]
 mod support;

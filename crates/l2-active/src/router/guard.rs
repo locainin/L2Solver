@@ -7,8 +7,8 @@ use std::{
     time::{Duration, Instant},
 };
 
+use l2_core::MacAddress;
 use l2_core::{EthernetFrame, FrameField};
-use l2_onpath::MacAddress;
 use smoltcp::{
     phy::ChecksumCapabilities,
     time::Duration as SmolDuration,

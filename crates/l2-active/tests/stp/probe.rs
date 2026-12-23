@@ -12,7 +12,7 @@ use l2_active::{
     },
 };
 use l2_codecs::{PortRole, StpBpduType, StpVersion};
-use l2_onpath::MacAddress;
+use l2_core::MacAddress;
 
 use crate::{fixture, support::Link};
 

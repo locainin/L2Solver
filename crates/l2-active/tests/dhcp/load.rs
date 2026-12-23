@@ -7,7 +7,7 @@ use l2_active::{
         DhcpDiscoverLoadProbe,
     },
 };
-use l2_onpath::MacAddress;
+use l2_core::MacAddress;
 use smoltcp::wire::{DhcpMessageType, DhcpPacket, DhcpRepr, IpAddress, Ipv4Packet, UdpPacket};
 
 use super::fixture::{OFFER, capture};

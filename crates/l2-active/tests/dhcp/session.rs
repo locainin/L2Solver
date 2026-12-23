@@ -4,7 +4,7 @@ use l2_active::{
     ActiveLink, Limits, ReceiveEvent, RunSummary, StopReason,
     dhcp::{DhcpProbe, DhcpReport, DhcpStatus},
 };
-use l2_onpath::MacAddress;
+use l2_core::MacAddress;
 
 use super::fixture::{
     BAD_COOKIE, BAD_HARDWARE_LENGTH, BAD_HARDWARE_TYPE, BAD_OPCODE, BAD_OVERLOAD, CLIENT_MAC,
