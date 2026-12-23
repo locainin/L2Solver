@@ -28,7 +28,6 @@ const HIGH_LAYER_CRATES: &[&str] = &[
     "l2-cli",
     "l2-helper",
     "l2-audit",
-    "l2-onpath",
     "l2-segmentation",
     "l2-engine",
     "l2-discovery",
@@ -38,13 +37,7 @@ const HIGH_LAYER_CRATES: &[&str] = &[
     "wifi-lab",
 ];
 // These layers evaluate or plan observations and cannot own helper authority
-const AUDIT_CRATES: &[&str] = &[
-    "l2-audit",
-    "l2-onpath",
-    "l2-segmentation",
-    "wifi-audit",
-    "l2-workbench",
-];
+const AUDIT_CRATES: &[&str] = &["l2-audit", "l2-segmentation", "wifi-audit", "l2-workbench"];
 // The helper implementation stays below all protocol and audit stacks
 const HELPER_FORBIDDEN_CRATES: &[&str] = &[
     "l2-workbench",
@@ -52,7 +45,6 @@ const HELPER_FORBIDDEN_CRATES: &[&str] = &[
     "l2-codecs",
     "l2-discovery",
     "l2-audit",
-    "l2-onpath",
     "l2-segmentation",
     "wifi-core",
     "wifi-codecs",

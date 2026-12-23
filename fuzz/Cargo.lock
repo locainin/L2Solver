@@ -795,7 +795,6 @@ dependencies = [
  "l2-codecs",
  "l2-core",
  "l2-discovery",
- "l2-onpath",
  "md-5",
  "smoltcp",
 ]
@@ -811,8 +810,8 @@ dependencies = [
  "l2-active-linux",
  "l2-canary",
  "l2-capture",
+ "l2-core",
  "l2-io",
- "l2-onpath",
  "serde",
  "serde_json",
  "tokio",
@@ -827,8 +826,8 @@ dependencies = [
  "l2-active",
  "l2-canary",
  "l2-capture",
+ "l2-core",
  "l2-helper",
- "l2-onpath",
  "netlink-packet-core",
  "netlink-packet-generic",
  "netlink-packet-route",
@@ -836,7 +835,6 @@ dependencies = [
  "nix",
  "rscap",
  "rustix",
- "serde_json",
 ]
 
 [[package]]
@@ -957,18 +955,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "l2-onpath"
-version = "0.1.0"
-dependencies = [
- "l2-canary",
- "l2-core",
- "l2-discovery",
- "l2-helper-protocol",
- "l2-segmentation",
- "sha2 0.10.9",
-]
-
-[[package]]
 name = "l2-pcap"
 version = "0.1.0"
 dependencies = [
@@ -1027,7 +1013,6 @@ dependencies = [
  "l2-discovery",
  "l2-engine",
  "l2-helper-protocol",
- "l2-onpath",
  "l2-pcap",
  "l2-segmentation",
  "l2-workbench",
