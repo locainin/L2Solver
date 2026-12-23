@@ -624,3 +624,314 @@ fn canary_send_failure_still_accounts_for_pre_send_draining() -> Result<(), Box<
     assert_eq!(summary.total_received_bytes(), Some(256));
     Ok(())
 }
+
+#[test]
+fn router_probe_checks_allowlist_bounds_sllao_mismatch_preferences_and_dedup()
+-> Result<(), Box<dyn Error>> {
+    let src_ip = Ipv6Addr::new(0xfe80, 0, 0, 0, 0, 0, 0, 1);
+    let router_ip = Ipv6Addr::new(0xfe80, 0, 0, 0, 0, 0, 0, 0xfe);
+    assert!(matches!(
+        RouterProbe::new(local_mac()?, src_ip, Some(vec![peer_mac()?; 65]), limits()?,),
+        Err(RouterPlanError::TooManyExpectedRouters)
+    ));
+    assert_eq!(RouterPreference::High.as_str(), "high");
+    assert_eq!(RouterPreference::Medium.as_str(), "medium");
+    assert_eq!(RouterPreference::Low.as_str(), "low");
+    assert_eq!(RouterPreference::Reserved.as_str(), "reserved");
+
+    // Expected router whose SLLAO disagrees with Ethernet source still triggers has_findings()
+    let spoofed_lladdr = [0x02, 0xde, 0xad, 0xbe, 0xef, 0x01];
+    let mismatched_sllao = build_ra_frame(
+        peer_mac()?.bytes(),
+        [0x33, 0x33, 0, 0, 0, 1],
+        router_ip,
+        Ipv6Addr::new(0xff02, 0, 0, 0, 0, 0, 0, 1),
+        255,
+        spoofed_lladdr,
+    )?;
+    // Malformed RA with zero-length option (opt_units == 0) must be discarded
+    let mut bad_opt = mismatched_sllao.clone();
+    *bad_opt.get_mut(14 + 40 + 17).ok_or("sllao len")? = 0;
+    let icmp_slice = bad_opt.get_mut(14 + 40..).ok_or("icmp")?;
+    Icmpv6Packet::new_unchecked(icmp_slice)
+        .fill_checksum(&router_ip, &Ipv6Addr::new(0xff02, 0, 0, 0, 0, 0, 0, 1));
+
+    let probe = RouterProbe::new(local_mac()?, src_ip, Some(vec![peer_mac()?]), limits()?)?;
+    let mut link = support::Link::new(Vec::new(), None)?;
+    let id = link.source;
+    for frame in [bad_opt, mismatched_sllao.clone(), mismatched_sllao] {
+        let len = u32::try_from(frame.len())?;
+        link.events.push_back(ReceiveEvent::Frame(support::captured(
+            frame,
+            Some(id),
+            len,
+        )?));
+    }
+    link.events.push_back(ReceiveEvent::TimedOut);
+
+    let report = probe.run(&mut link, &AtomicBool::new(false))?;
+    assert_eq!(report.status(), RouterStatus::MatchedExpected);
+    assert!(report.has_findings());
+    // Duplicate identical RA is deduplicated; malformed RA is counted unmatched
+    assert_eq!(report.observations().len(), 1);
+    assert_eq!(report.unmatched_packets(), 1);
+    assert!(
+        report
+            .observations()
+            .first()
+            .ok_or("missing RA")?
+            .advertisement()
+            .has_lladdr_mismatch()
+    );
+
+    // No-reply and no-allowlist Observed statuses + error Display
+    let mut empty = support::Link::new(vec![ReceiveEvent::TimedOut], None)?;
+    assert_eq!(
+        probe.run(&mut empty, &AtomicBool::new(false))?.status(),
+        RouterStatus::NoReply
+    );
+    for (error, needle) in [
+        (RouterPlanError::InvalidSource, "link-local"),
+        (RouterPlanError::TooManyExpectedRouters, "allowlist"),
+    ] {
+        assert!(error.to_string().contains(needle));
+        assert!(error.source().is_none());
+    }
+    Ok(())
+}
+
+fn build_dhcpv6_from_body(
+    server_mac: [u8; 6],
+    client_mac: [u8; 6],
+    server_ip: Ipv6Addr,
+    client_ip: Ipv6Addr,
+    body: &[u8],
+) -> Result<Vec<u8>, Box<dyn Error>> {
+    let mut ipv6_buf = vec![0_u8; 40 + 8 + body.len()];
+    let ipv6_repr = Ipv6Repr {
+        src_addr: server_ip,
+        dst_addr: client_ip,
+        next_header: IpProtocol::Udp,
+        payload_len: 8 + body.len(),
+        hop_limit: 64,
+    };
+    let mut ipv6_pkt = Ipv6Packet::new_unchecked(&mut ipv6_buf);
+    ipv6_repr.emit(&mut ipv6_pkt);
+    let mut udp_pkt = UdpPacket::new_unchecked(ipv6_pkt.payload_mut());
+    UdpRepr {
+        src_port: 547,
+        dst_port: 546,
+    }
+    .emit(
+        &mut udp_pkt,
+        &IpAddress::Ipv6(server_ip),
+        &IpAddress::Ipv6(client_ip),
+        body.len(),
+        |dst| dst.copy_from_slice(body),
+        &ChecksumCapabilities::default(),
+    );
+    let eth = EthernetFrame {
+        destination: client_mac,
+        source: server_mac,
+        vlan_tags: Vec::new(),
+        field: FrameField::EtherType(0x86dd),
+        payload: &ipv6_buf,
+        padding: &[],
+    };
+    let mut wire = vec![0_u8; 14 + ipv6_buf.len()];
+    l2_core::encode(&eth, &mut wire)?;
+    Ok(wire)
+}
+
+#[test]
+fn dhcpv6_validates_plan_bounds_status_code_malformed_options_and_dedup()
+-> Result<(), Box<dyn Error>> {
+    let client_ip = Ipv6Addr::new(0xfe80, 0, 0, 0, 0, 0, 0, 0x10);
+    let server_ip = Ipv6Addr::new(0xfe80, 0, 0, 0, 0, 0, 0, 0x54);
+    let xid = [0x11, 0x22, 0x33];
+    assert!(matches!(
+        Dhcpv6Probe::new(
+            local_mac()?,
+            Ipv6Addr::new(0x2001, 0xdb8, 0, 0, 0, 0, 0, 1),
+            xid,
+            None,
+            limits()?,
+        ),
+        Err(Dhcpv6PlanError::InvalidSource)
+    ));
+    assert!(matches!(
+        Dhcpv6Probe::new(
+            local_mac()?,
+            client_ip,
+            xid,
+            Some(vec![peer_mac()?; 65]),
+            limits()?,
+        ),
+        Err(Dhcpv6PlanError::TooManyExpectedServers)
+    ));
+
+    let probe = Dhcpv6Probe::new(local_mac()?, client_ip, xid, None, limits()?)?;
+    // Valid Advertise with Status Code = 2 (NoAddrsAvail)
+    let mut valid_body = vec![2, xid[0], xid[1], xid[2], 0, 1, 0, 10, 0, 3, 0, 1];
+    valid_body.extend_from_slice(&local_mac()?.bytes());
+    valid_body.extend_from_slice(&[
+        0, 2, 0, 4, 0xaa, 0xbb, 0xcc, 0xdd, 0, 13, 0, 4, 0, 2, b'n', b'o',
+    ]);
+
+    let mut no_server_id = vec![2, xid[0], xid[1], xid[2], 0, 1, 0, 10, 0, 3, 0, 1];
+    no_server_id.extend_from_slice(&local_mac()?.bytes());
+    let mut bad_pref = valid_body.clone();
+    bad_pref.extend_from_slice(&[0, 7, 0, 2, 1, 2]);
+    let mut bad_dns = valid_body.clone();
+    bad_dns.extend_from_slice(&[0, 23, 0, 8, 1, 2, 3, 4, 5, 6, 7, 8]);
+
+    let mut link = support::Link::new(Vec::new(), None)?;
+    let id = link.source;
+    for body in [
+        no_server_id,
+        bad_pref,
+        bad_dns,
+        valid_body.clone(),
+        valid_body,
+    ] {
+        let frame = build_dhcpv6_from_body(
+            peer_mac()?.bytes(),
+            local_mac()?.bytes(),
+            server_ip,
+            client_ip,
+            &body,
+        )?;
+        let len = u32::try_from(frame.len())?;
+        link.events.push_back(ReceiveEvent::Frame(support::captured(
+            frame,
+            Some(id),
+            len,
+        )?));
+    }
+    link.events.push_back(ReceiveEvent::TimedOut);
+
+    let report = probe.run(&mut link, &AtomicBool::new(false))?;
+    assert_eq!(report.status(), Dhcpv6Status::Observed);
+    assert_eq!(report.observations().len(), 1);
+    assert_eq!(report.unmatched_packets(), 3);
+    assert_eq!(
+        report
+            .observations()
+            .first()
+            .ok_or("missing Advertise")?
+            .advertise()
+            .status_code,
+        Some(2)
+    );
+    Ok(())
+}
+
+#[test]
+fn canary_monitor_handles_egress_tag_stripping_wrong_sequence_and_plan_errors()
+-> Result<(), Box<dyn Error>> {
+    use l2_active::canary::CanaryPlanError;
+
+    let run_id = RunId::from_recorded([0x81; 16])?;
+    let src_agent = AgentId::new([0x82; 16])?;
+    let dst_agent = AgentId::new([0x83; 16])?;
+    let identity = CanaryIdentity::new(run_id, src_agent, dst_agent)?;
+    let c1 = Canary::new(identity, 1, [0x84; 16])?;
+    let c2 = Canary::new(identity, 2, [0x84; 16])?;
+    let session_key = SessionKey::derive(&AgentKey::new(src_agent, &[0x85; 32])?, &identity)?;
+
+    assert!(matches!(
+        CanaryTx::new(
+            local_mac()?,
+            [0x03, 0, 0, 0, 0, 1],
+            &c1,
+            &session_key,
+            limits()?
+        ),
+        Err(CanaryPlanError::InvalidDestination)
+    ));
+    let double_tx = CanaryTx::new_double_tagged(
+        local_mac()?,
+        BROADCAST_MAC,
+        10,
+        20,
+        &c1,
+        &session_key,
+        limits()?,
+    )?;
+    // Reconstruct from payload
+    let rebuilt = CanaryTx::from_double_tagged_payload(
+        local_mac()?,
+        BROADCAST_MAC,
+        10,
+        20,
+        *double_tx.payload(),
+        limits()?,
+    )?;
+    assert_eq!(rebuilt.frame(), double_tx.frame());
+
+    // Double-tag monitor rejects wrong VLAN (30), counts valid-HMAC wrong-sequence c2 as invalid,
+    // and accepts inner-only egress (outer tag popped) for c1
+    let wrong_vlan = CanaryTx::new_single_tagged(
+        local_mac()?,
+        BROADCAST_MAC,
+        30,
+        &c1,
+        &session_key,
+        limits()?,
+    )?;
+    let wrong_seq = CanaryTx::new(local_mac()?, BROADCAST_MAC, &c2, &session_key, limits()?)?;
+    let inner_only = CanaryTx::new_single_tagged(
+        local_mac()?,
+        BROADCAST_MAC,
+        20,
+        &c1,
+        &session_key,
+        limits()?,
+    )?;
+
+    let monitor = CanaryMonitor::new_double_tagged(peer_mac()?, &c1, 10, 20, limits()?)?;
+    let mut rx_link = support::Link::new(Vec::new(), None)?;
+    let id = rx_link.source;
+    for frame in [wrong_vlan.frame(), wrong_seq.frame(), inner_only.frame()] {
+        let len = u32::try_from(frame.len())?;
+        rx_link
+            .events
+            .push_back(ReceiveEvent::Frame(support::captured(
+                frame.to_vec(),
+                Some(id),
+                len,
+            )?));
+    }
+    let report = monitor.collect_until(
+        &mut rx_link,
+        &session_key,
+        &AtomicBool::new(false),
+        Instant::now() + Duration::from_secs(2),
+    )?;
+    assert!(report.arrived());
+    assert_eq!(report.unmatched_packets(), 1);
+    assert_eq!(report.invalid_canary_frames(), 1);
+    Ok(())
+}
+
+#[test]
+fn canary_and_dhcpv6_plan_errors_have_descriptive_display() {
+    use l2_active::canary::CanaryPlanError;
+
+    for (error, needle) in [
+        (CanaryPlanError::InvalidDestination, "destination"),
+        (CanaryPlanError::InvalidDoubleTag, "double-tag"),
+        (CanaryPlanError::InvalidSingleTag, "single-tag"),
+    ] {
+        assert!(error.to_string().contains(needle));
+        assert!(error.source().is_none());
+    }
+    for (error, needle) in [
+        (Dhcpv6PlanError::InvalidSource, "link-local"),
+        (Dhcpv6PlanError::ZeroTransactionId, "non-zero"),
+        (Dhcpv6PlanError::TooManyExpectedServers, "allowlist"),
+    ] {
+        assert!(error.to_string().contains(needle));
+        assert!(error.source().is_none());
+    }
+}

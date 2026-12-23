@@ -233,3 +233,93 @@ fn typed_tag_listener_requires_matching_auxiliary_tpid_and_vlan() -> Result<(), 
     assert_eq!(summary.stop_reason(), StopReason::ObservationLimit);
     Ok(())
 }
+
+#[test]
+fn listening_enforces_byte_limit_backend_violation_and_terminal_events()
+-> Result<(), Box<dyn Error>> {
+    // ByteLimit reached cleanly after one 60-byte frame
+    let frame = support::captured(vec![1; 60], Some(support::identity()?), 60)?;
+    let mut link = support::Link::new(vec![ReceiveEvent::Frame(frame)], Some(0))?;
+    let summary = super::run_listen_until(
+        &mut link,
+        limits(4, 60)?,
+        &AtomicBool::new(false),
+        Instant::now() + Duration::from_secs(1),
+        |_| false,
+    )?;
+    assert_eq!(summary.stop_reason(), StopReason::ByteLimit);
+    assert_eq!(summary.total_received_bytes(), Some(60));
+
+    // Backend exceeding max_bytes triggers BackendViolation
+    let oversized = support::captured(vec![2; 100], Some(support::identity()?), 100)?;
+    let mut bad_link = support::Link::new(vec![ReceiveEvent::Frame(oversized)], Some(0))?;
+    bad_link.ignore_receive_capacity = true;
+    let violation = super::run_listen_until(
+        &mut bad_link,
+        limits(4, 60)?,
+        &AtomicBool::new(false),
+        Instant::now() + Duration::from_secs(1),
+        |_| false,
+    )?;
+    assert_eq!(violation.stop_reason(), StopReason::BackendViolation);
+
+    // Terminal ReceiveEvent variants map directly
+    for (event, expected) in [
+        (ReceiveEvent::InterfaceDown, StopReason::InterfaceDown),
+        (ReceiveEvent::Cancelled, StopReason::Cancelled),
+    ] {
+        let mut term_link = support::Link::new(vec![event], Some(0))?;
+        let term = super::run_listen_until(
+            &mut term_link,
+            limits(4, 1024)?,
+            &AtomicBool::new(false),
+            Instant::now() + Duration::from_secs(1),
+            |_| false,
+        )?;
+        assert_eq!(term.stop_reason(), expected);
+    }
+
+    // Truncated, unknown-direction, and wrong-interface frames are counted and not delivered
+    let truncated = support::captured(vec![3; 40], Some(support::identity()?), 60)?;
+    let unknown_dir = support::captured_with_direction(
+        vec![4; 60],
+        Some(support::identity()?),
+        60,
+        l2_capture::Direction::Unknown,
+    )?;
+    let wrong_if = support::captured(
+        vec![5; 60],
+        Some(l2_capture::LinuxInterfaceIdentity::new(9, 9, 9, 9, 9)?),
+        60,
+    )?;
+    let mut filter_link = support::Link::new(
+        vec![
+            ReceiveEvent::Frame(truncated),
+            ReceiveEvent::Frame(unknown_dir),
+            ReceiveEvent::Frame(wrong_if),
+            ReceiveEvent::TimedOut,
+        ],
+        Some(0),
+    )?;
+    let mut delivered = 0_u32;
+    let filtered = super::run_listen_until(
+        &mut filter_link,
+        limits(8, 1024)?,
+        &AtomicBool::new(false),
+        Instant::now() + Duration::from_secs(1),
+        |_| {
+            delivered += 1;
+            false
+        },
+    )?;
+    assert_eq!(delivered, 0);
+    assert_eq!(filtered.truncated_packets(), 1);
+    assert_eq!(filtered.unscoped_packets(), 2);
+
+    // exhausted_listen records stop reason and quality without receiving
+    let mut ex_link = support::Link::new(Vec::new(), Some(5))?;
+    let ex = super::exhausted_listen(&mut ex_link, StopReason::PacketLimit);
+    assert_eq!(ex.stop_reason(), StopReason::PacketLimit);
+    assert_eq!(ex.capture_loss(), Some(5));
+    Ok(())
+}
