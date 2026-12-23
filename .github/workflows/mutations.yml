@@ -1,0 +1,29 @@
+---
+name: Rust mutation tests
+
+"on":
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  mutations:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    env:
+      CARGO_PROFILE_DEV_DEBUG: "0"
+      CARGO_PROFILE_TEST_DEBUG: "0"
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+      - name: Install the qualified compiler
+        run: |
+          rustup toolchain install 1.99.1 --profile minimal
+          rustup default 1.99.1
+      - run: cargo install --locked cargo-mutants --version 27.1.0
+      - name: Check offline data types, classification, framing and scheduling
+        run: >-
+          cargo mutants --cargo-arg=--locked --jobs 2 --timeout 60
+          -p l2-core -p l2-discovery -p l2-helper-protocol -p l2-engine -p wifi-core
