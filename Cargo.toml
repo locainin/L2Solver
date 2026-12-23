@@ -1,6 +1,6 @@
 [workspace]
 members = ["crates/*", "xtask"]
-# Run library tests for the offline workbench and wireless simulator with --workspace
+# Run library tests for the offline workbench with --workspace
 default-members = [
     "crates/l2-active",
     "crates/l2-active-cli",
@@ -17,7 +17,6 @@ default-members = [
     "crates/l2-helper-protocol",
     "crates/l2-io",
     "crates/l2-live",
-    "crates/l2-onpath",
     "crates/l2-pcap",
     "crates/l2-segmentation",
     "crates/wifi-audit",
