@@ -269,3 +269,132 @@ fn dcbx_matches_reordered_peer_applications() -> Result<(), Box<dyn Error>> {
     assert_eq!(reordered_report.mismatched_peers(), 0);
     Ok(())
 }
+
+#[test]
+fn dcbx_sticky_mismatch_selectors_malformed_peer_and_error_display() -> Result<(), Box<dyn Error>> {
+    let cbs_ets = DcbxEts::new(
+        false,
+        true,
+        4,
+        [0, 1, 2, 3, 0, 1, 2, 3],
+        [25, 25, 25, 25, 0, 0, 0, 0],
+        [
+            DcbxTsa::CreditBasedShaper,
+            DcbxTsa::EnhancedTransmissionSelection,
+            DcbxTsa::Strict,
+            DcbxTsa::VendorSpecific,
+            DcbxTsa::Strict,
+            DcbxTsa::Strict,
+            DcbxTsa::Strict,
+            DcbxTsa::Strict,
+        ],
+    )?;
+    let custom_profile = DcbxProfile::new(
+        b"Eth0",
+        4,
+        cbs_ets,
+        DcbxPfc::new(false, true, 4, 0x05)?,
+        vec![
+            DcbxApplication::new(2, DcbxApplicationSelector::UdpOrDccp, 4791)?,
+            DcbxApplication::new(5, DcbxApplicationSelector::AnyTransportPort, 5000)?,
+        ],
+    )?;
+    let probe = DcbxProbe::new(
+        MacAddress::new([2, 0, 0, 0, 0, 1])?,
+        custom_profile.clone(),
+        2,
+        limits()?,
+    )?;
+
+    // Same peer (same chassis + same port_id) sends a mismatched frame first, then a matching frame
+    let peer_mac = MacAddress::new([2, 0, 0, 0, 0, 2])?;
+    let mismatched_profile = DcbxProfile::new(
+        b"Eth0",
+        4,
+        ets()?,
+        DcbxPfc::new(true, false, 8, 0x01)?,
+        vec![DcbxApplication::new(
+            3,
+            DcbxApplicationSelector::EtherType,
+            0x8906,
+        )?],
+    )?;
+    let peer_mismatched = DcbxProbe::new(peer_mac, mismatched_profile, 2, limits()?)?
+        .frame()
+        .to_vec();
+    let peer_matching = DcbxProbe::new(peer_mac, custom_profile, 2, limits()?)?
+        .frame()
+        .to_vec();
+    let mut link = Link::new(
+        vec![
+            fixture::event(peer_mismatched)?,
+            fixture::event(peer_matching)?,
+        ],
+        Some(0),
+    )?;
+    let report = probe.run(&mut link, &AtomicBool::new(false))?;
+    assert_eq!(report.status(), DcbxAssessmentStatus::PeerMismatch);
+    assert_eq!(report.mismatched_peers(), 1);
+    assert_eq!(report.matched_peers(), 0);
+    Ok(())
+}
+
+#[test]
+fn dcbx_malformed_peer_tsa_falls_back_to_lldp_activity() -> Result<(), Box<dyn Error>> {
+    let probe = DcbxProbe::new(
+        MacAddress::new([2, 0, 0, 0, 0, 1])?,
+        DcbxProfile::new(
+            b"Eth0",
+            4,
+            ets()?,
+            DcbxPfc::new(true, false, 8, 0x0c)?,
+            vec![DcbxApplication::new(
+                3,
+                DcbxApplicationSelector::EtherType,
+                0x8906,
+            )?],
+        )?,
+        2,
+        limits()?,
+    )?;
+    let mut bad_tsa = DcbxProbe::new(
+        MacAddress::new([2, 0, 0, 0, 0, 3])?,
+        profile(0x0c)?,
+        2,
+        limits()?,
+    )?
+    .frame()
+    .to_vec();
+    let ets_pos = bad_tsa
+        .windows(4)
+        .position(|w| w == [0, 0x80, 0xc2, 9])
+        .ok_or("missing ETS TLV")?;
+    *bad_tsa.get_mut(ets_pos + 17).ok_or("tsa slot")? = 7;
+    let mut bad_link = Link::new(vec![fixture::event(bad_tsa)?], Some(0))?;
+    let bad_report = probe.run(&mut bad_link, &AtomicBool::new(false))?;
+    assert_eq!(
+        bad_report.status(),
+        DcbxAssessmentStatus::LldpActivityObserved
+    );
+    Ok(())
+}
+
+#[test]
+fn dcbx_error_display_covers_all_variants() {
+    use l2_active::discovery::DcbxError;
+
+    for (error, needle) in [
+        (DcbxError::InvalidPort, "ASCII"),
+        (DcbxError::InvalidTtl, "TTL"),
+        (DcbxError::InvalidEts, "bandwidth"),
+        (DcbxError::InvalidPfc, "PFC"),
+        (DcbxError::InvalidPriority, "priority"),
+        (DcbxError::InvalidApplication, "nonzero"),
+        (DcbxError::InvalidApplications, "unique"),
+        (DcbxError::InvalidSendCount, "advertisements"),
+        (DcbxError::InvalidRefreshWindow, "timeout"),
+    ] {
+        assert!(error.to_string().contains(needle));
+        assert!(error.source().is_none());
+    }
+}

@@ -162,3 +162,66 @@ fn lldp_med_ignores_invalid_sender_mac_while_retaining_malformed_evidence()
     assert_eq!(cdp_report.discovery().unmatched_packets(), 1);
     Ok(())
 }
+
+#[test]
+fn lldp_med_encodes_untagged_signaling_checks_peer_class_and_errors() -> Result<(), Box<dyn Error>>
+{
+    use l2_active::discovery::LldpMedError;
+
+    let source = MacAddress::new([2, 0, 0, 0, 0, 1])?;
+    let untagged = LldpMedProfile::new(
+        b"Port 1",
+        4,
+        LldpMedApplication::VoiceSignaling,
+        false,
+        1,
+        0,
+        0,
+    )?;
+    let probe = LldpMedProbe::new(source, untagged, 2, limits()?)?;
+    // TTL=4 -> 4/4 = 1s interval
+    assert_eq!(probe.interval(), Duration::from_secs(1));
+    let eth = l2_core::decode(probe.frame())?;
+    let decoded = l2_codecs::decode_lldp(eth.payload)?;
+    let policy = decoded
+        .tlvs
+        .iter()
+        .find(|tlv| tlv.kind == 127 && tlv.value.get(..4) == Some([0, 0x12, 0xbb, 2].as_slice()))
+        .ok_or("missing policy TLV")?;
+    // VoiceSignaling=2, tagged=false (bit 22=0), vlan=1 (bit 9), prio=0, dscp=0 -> 0x000200
+    assert_eq!(policy.value, &[0, 0x12, 0xbb, 2, 2, 0x00, 0x02, 0x00]);
+
+    // Peer MED Capabilities TLV with invalid device class (5) does not count as PeerMedObserved
+    let mut bad_class = probe.frame().to_vec();
+    bad_class
+        .get_mut(6..12)
+        .ok_or("peer src")?
+        .copy_from_slice(&[2, 0, 0, 0, 0, 2]);
+    let cap_pos = bad_class
+        .windows(4)
+        .position(|w| w == [0, 0x12, 0xbb, 1])
+        .ok_or("missing MED cap")?;
+    *bad_class.get_mut(cap_pos + 6).ok_or("device class")? = 5;
+
+    let mut link = Link::new(vec![fixture::event(bad_class)?], Some(0))?;
+    let report = probe.run(&mut link, &AtomicBool::new(false))?;
+    assert_eq!(
+        report.status(),
+        LldpMedAssessmentStatus::LldpActivityObserved
+    );
+    assert_eq!(report.peer_responses(), 0);
+
+    for (error, needle) in [
+        (LldpMedError::InvalidPort, "ASCII"),
+        (LldpMedError::InvalidTtl, "TTL"),
+        (LldpMedError::InvalidVlan, "VLAN"),
+        (LldpMedError::InvalidPriority, "priority"),
+        (LldpMedError::InvalidDscp, "DSCP"),
+        (LldpMedError::InvalidSendCount, "advertisements"),
+        (LldpMedError::InvalidRefreshWindow, "timeout"),
+    ] {
+        assert!(error.to_string().contains(needle));
+        assert!(error.source().is_none());
+    }
+    Ok(())
+}
