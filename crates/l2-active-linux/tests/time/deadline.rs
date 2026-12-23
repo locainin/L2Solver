@@ -107,5 +107,20 @@ fn decoded_deadline_enforces_exact_expiry_and_worker_ceiling() -> io::Result<()>
         Some(io::ErrorKind::InvalidInput),
         "a deadline above the worker ceiling is rejected"
     );
+    assert_eq!(
+        decode_deadline_at(monotonic - 1, sampled, monotonic)
+            .err()
+            .map(|error| error.kind()),
+        Some(io::ErrorKind::TimedOut),
+        "a deadline earlier than the sampled clock is expired"
+    );
+    if let Some(past) = sampled.checked_sub(Duration::from_secs(1)) {
+        assert_eq!(
+            encode_deadline(past, Duration::from_secs(1))
+                .err()
+                .map(|error| error.kind()),
+            Some(io::ErrorKind::TimedOut)
+        );
+    }
     Ok(())
 }
