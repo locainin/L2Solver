@@ -30,7 +30,7 @@ def _write_elf_candidate(directory):
     return directory
 
 
-def test_check_packaged_extract_verifies_cold_warm_and_required_tshark(tmp_path, monkeypatch):
+def test_packaged_extract_smoke(tmp_path, monkeypatch):
     digest = hashlib.sha256(HTTP_BODY).hexdigest()
     script = f"""#!{sys.executable}
 import json, pathlib, sys
@@ -55,7 +55,7 @@ raise SystemExit(3 if required else 0)
     check.check_packaged_extract(candidate)
 
 
-def test_check_elf_links_rejects_missing_library(tmp_path, monkeypatch):
+def test_elf_missing_library(tmp_path, monkeypatch):
     candidate = _write_elf_candidate(tmp_path / "candidate")
     monkeypatch.setattr(
         check.subprocess,
@@ -68,13 +68,13 @@ def test_check_elf_links_rejects_missing_library(tmp_path, monkeypatch):
         check.check_elf_links(candidate)
 
 
-def test_check_elf_links_rejects_non_elf_files(tmp_path):
+def test_elf_rejects_text(tmp_path):
     candidate = _write_candidate(tmp_path / "candidate", "plain text\n")
     with pytest.raises(ValueError, match="not an ELF executable"):
         check.check_elf_links(candidate)
 
 
-def test_check_elf_links_rejects_unexpected_ldd_failure(tmp_path, monkeypatch):
+def test_elf_ldd_error(tmp_path, monkeypatch):
     candidate = _write_elf_candidate(tmp_path / "candidate")
     monkeypatch.setattr(
         check.subprocess,
@@ -85,7 +85,7 @@ def test_check_elf_links_rejects_unexpected_ldd_failure(tmp_path, monkeypatch):
         check.check_elf_links(candidate)
 
 
-def test_check_elf_links_accepts_static_and_dynamic_elf(tmp_path, monkeypatch):
+def test_elf_static_dynamic(tmp_path, monkeypatch):
     candidate = _write_elf_candidate(tmp_path / "candidate")
     for status, stdout, stderr in (
         (0, "libc.so.6 => /lib/libc.so.6\n", ""),
@@ -101,7 +101,7 @@ def test_check_elf_links_accepts_static_and_dynamic_elf(tmp_path, monkeypatch):
         check.check_elf_links(candidate)
 
 
-def test_check_packaged_extract_rejects_modified_warm_output(tmp_path, monkeypatch):
+def test_warm_output_immutable(tmp_path, monkeypatch):
     script = f"""#!{sys.executable}
 import json, pathlib, sys
 args = sys.argv[1:]
