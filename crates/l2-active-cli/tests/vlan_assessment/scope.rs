@@ -1,7 +1,7 @@
 use std::{error::Error, io};
 
 use l2_capture::LinuxInterfaceIdentity;
-use l2_onpath::MacAddress;
+use l2_core::MacAddress;
 
 use super::scope::validate_pair;
 

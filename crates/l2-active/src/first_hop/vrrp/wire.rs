@@ -4,8 +4,8 @@ use std::num::NonZeroU8;
 
 use l2_codecs::checksum::{VrrpChecksumScope, verify_vrrp_v3_checksum};
 use l2_codecs::{FirstHopError, IpFamily, VRRP_HEADER_LEN, decode_vrrp};
+use l2_core::MacAddress;
 use l2_core::{EthernetFrame, FrameField};
-use l2_onpath::MacAddress;
 use smoltcp::wire::Ipv4Packet;
 
 use crate::validate_ipv4_target;

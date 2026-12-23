@@ -49,7 +49,7 @@ impl InterfaceProbe for DtpRunner<'_> {
             self.0.dedicated_interface,
             "DTP negotiation",
         )?;
-        let source = l2_onpath::MacAddress::new(info.mac()).map_err(Error::Address)?;
+        let source = l2_core::MacAddress::new(info.mac()).map_err(Error::Address)?;
         l2_active::switching::dtp::DtpProbe::new(
             source,
             self.0.domain.as_bytes(),

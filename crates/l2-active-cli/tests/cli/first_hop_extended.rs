@@ -186,7 +186,7 @@ fn limits() -> Result<l2_active::Limits, Box<dyn Error>> {
 
 fn peer_hsrp() -> Result<Vec<u8>, Box<dyn Error>> {
     let probe = l2_active::first_hop::hsrp::HsrpAdvertisementProbe::new(
-        l2_onpath::MacAddress::new([2, 0, 0, 0, 0, 2])?,
+        l2_core::MacAddress::new([2, 0, 0, 0, 0, 2])?,
         Ipv4Addr::new(192, 0, 2, 20),
         l2_active::first_hop::hsrp::HsrpAdvertisementProfile::new(
             Ipv4Addr::new(192, 0, 2, 1),
@@ -235,7 +235,7 @@ fn peer_vrrp6() -> Result<Vec<u8>, Box<dyn Error>> {
 
 fn peer_glbp() -> Result<Vec<u8>, Box<dyn Error>> {
     let probe = l2_active::first_hop::glbp::GlbpProbe::new(
-        l2_onpath::MacAddress::new([2, 0, 0, 0, 0, 2])?,
+        l2_core::MacAddress::new([2, 0, 0, 0, 0, 2])?,
         Ipv4Addr::new(192, 0, 2, 20),
         l2_active::first_hop::glbp::GlbpProfile::new(
             17,

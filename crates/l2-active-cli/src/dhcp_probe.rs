@@ -65,7 +65,7 @@ impl ProbeSpec for DhcpRunner<'_> {
 
     #[cfg(target_os = "linux")]
     fn prepare(&self, info: &Self::Info, limits: l2_active::Limits) -> Result<Self::Plan, Error> {
-        let source = l2_onpath::MacAddress::new(info.mac()).map_err(Error::Address)?;
+        let source = l2_core::MacAddress::new(info.mac()).map_err(Error::Address)?;
         let allowed =
             (!self.0.expected_server.is_empty()).then_some(self.0.expected_server.as_slice());
         l2_active::dhcp::DhcpProbe::new(source, transaction()?, allowed, limits)

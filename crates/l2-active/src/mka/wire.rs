@@ -2,7 +2,7 @@
 
 use l2_codecs::dot1x::{EAPOL_ETHERTYPE, EAPOL_PACKET_MKA, decode_eapol};
 use l2_core::FrameField;
-use l2_onpath::MacAddress;
+use l2_core::MacAddress;
 
 use super::{MkaMacsecCapability, MkaPosture};
 

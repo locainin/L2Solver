@@ -4,7 +4,7 @@ use std::net::Ipv4Addr;
 
 use clap::{Args, Subcommand};
 use l2_active_linux::InterfaceSelector;
-use l2_onpath::MacAddress;
+use l2_core::MacAddress;
 
 use super::{
     parsers::{interface_selector, ipv4_address, mac_address, vxlan_mobility_source},

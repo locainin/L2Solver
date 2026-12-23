@@ -9,7 +9,7 @@ use l2_active::{
     Limits, ReceiveEvent,
     udld::{UdldFlags, UdldIdentity, UdldOpcode, UdldProbe},
 };
-use l2_onpath::MacAddress;
+use l2_core::MacAddress;
 
 #[path = "support/mod.rs"]
 mod support;

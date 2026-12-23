@@ -58,7 +58,7 @@ impl InterfaceProbe for DhcpReleaseRunner<'_> {
         let client_ip =
             l2_active_linux::select_arp_source(info, Some(self.0.client_ip), self.0.server_ip)
                 .map_err(Error::Scope)?;
-        let source_mac = l2_onpath::MacAddress::new(info.mac()).map_err(Error::Address)?;
+        let source_mac = l2_core::MacAddress::new(info.mac()).map_err(Error::Address)?;
         l2_active::dhcp::DhcpReleaseProbe::new(
             source_mac,
             client_ip,
@@ -184,7 +184,7 @@ struct Body {
 mod tests {
     use super::*;
     use l2_active::{Limits, PreSendUsage, dhcp::DhcpReleaseProbe};
-    use l2_onpath::MacAddress;
+    use l2_core::MacAddress;
     use std::{net::Ipv4Addr, num::NonZeroU32, time::Duration};
 
     #[test]

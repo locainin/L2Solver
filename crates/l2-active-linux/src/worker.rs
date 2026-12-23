@@ -27,7 +27,7 @@ use l2_active::{
     },
 };
 use l2_capture::{CapturedFrame, Direction};
-use l2_onpath::MacAddress;
+use l2_core::MacAddress;
 use nix::{
     poll::{PollFd, PollFlags, poll},
     unistd::dup,

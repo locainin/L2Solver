@@ -4,7 +4,7 @@ use std::{
     num::{NonZeroU16, NonZeroU32},
 };
 
-use l2_onpath::MacAddress;
+use l2_core::MacAddress;
 
 #[cfg(test)]
 #[path = "../tests/wire/codec.rs"]

@@ -12,7 +12,7 @@ use l2_active::{
     mka::MkaPostureProbe,
     pppoe::PppoeDiscoveryProbe,
 };
-use l2_onpath::MacAddress;
+use l2_core::MacAddress;
 
 use super::{Intent, IntentKind, MembershipPlan, test_fixture};
 

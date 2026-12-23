@@ -1,7 +1,7 @@
 //! Recognize and check the RFC 2281 fixed-header profile
 
+use l2_core::MacAddress;
 use l2_core::{EthernetFrame, FrameField};
-use l2_onpath::MacAddress;
 use smoltcp::wire::{IpAddress, Ipv4Packet, UdpPacket};
 
 use crate::validate_ipv4_target;

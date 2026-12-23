@@ -3,7 +3,7 @@ use std::{error::Error, net::Ipv4Addr, sync::atomic::AtomicBool, time::Instant};
 use l2_active::{
     ActiveLink, ArpProbe, ArpReport, Limits, NeighborStatus, ReceiveEvent, RunSummary, StopReason,
 };
-use l2_onpath::MacAddress;
+use l2_core::MacAddress;
 
 use super::fixture::{
     LOCAL_IP, LOCAL_MAC, Link, OTHER_MAC, REMOTE_MAC, TARGET_IP, captured, identity, probe, reply,

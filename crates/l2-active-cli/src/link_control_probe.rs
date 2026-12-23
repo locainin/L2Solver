@@ -74,7 +74,7 @@ impl InterfaceProbe for LacpRunner<'_> {
             self.0.dedicated_interface,
             "LACP assessment",
         )?;
-        let source = l2_onpath::MacAddress::new(info.mac()).map_err(Error::Address)?;
+        let source = l2_core::MacAddress::new(info.mac()).map_err(Error::Address)?;
         let actor = l2_active::lacp::LacpParticipant::new(
             self.0.actor_system_priority,
             self.0.actor_system.unwrap_or(source),
@@ -190,7 +190,7 @@ impl InterfaceProbe for PagpRunner<'_> {
             self.0.dedicated_interface,
             "PAgP assessment",
         )?;
-        let source = l2_onpath::MacAddress::new(info.mac()).map_err(Error::Address)?;
+        let source = l2_core::MacAddress::new(info.mac()).map_err(Error::Address)?;
         let local = l2_active::pagp::PagpParticipant::new(
             self.0.local_device.unwrap_or(source),
             self.0.local_learn,
@@ -317,7 +317,7 @@ impl InterfaceProbe for UdldRunner<'_> {
             self.0.dedicated_interface,
             "UDLD assessment",
         )?;
-        let source = l2_onpath::MacAddress::new(info.mac()).map_err(Error::Address)?;
+        let source = l2_core::MacAddress::new(info.mac()).map_err(Error::Address)?;
         let local =
             l2_active::udld::UdldIdentity::new(self.0.device.as_bytes(), self.0.port.as_bytes())
                 .map_err(Error::encoding)?;

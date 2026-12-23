@@ -3,8 +3,8 @@
 use std::net::Ipv4Addr;
 
 use l2_codecs::decode_glbp_hello;
+use l2_core::MacAddress;
 use l2_core::{EthernetFrame, FrameField};
-use l2_onpath::MacAddress;
 use smoltcp::wire::{IpAddress, IpProtocol, Ipv4Packet, UdpPacket};
 
 use super::{GlbpClaim, GlbpProbeError, GlbpProfile};

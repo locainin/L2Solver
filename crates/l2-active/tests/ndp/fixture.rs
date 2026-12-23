@@ -1,7 +1,7 @@
 use std::{error::Error, net::Ipv6Addr, time::Duration};
 
 use l2_active::{Limits, NdpProbe, ReceiveEvent};
-use l2_onpath::MacAddress;
+use l2_core::MacAddress;
 use smoltcp::wire::Icmpv6Packet;
 
 use crate::support::{captured, identity};

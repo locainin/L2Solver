@@ -3,7 +3,7 @@
 use l2_capture::CapturedFrame;
 use l2_codecs::StpError;
 use l2_core::FrameField;
-use l2_onpath::MacAddress;
+use l2_core::MacAddress;
 
 use super::{MalformedStp, StpEvidence};
 

@@ -1,6 +1,6 @@
 use super::{Intent, IntentKind, test_fixture};
 use l2_active::{Limits, switching::dtp::DtpProbe};
-use l2_onpath::MacAddress;
+use l2_core::MacAddress;
 use std::time::Duration;
 
 fn interface() -> Result<crate::InterfaceInfo, Box<dyn std::error::Error>> {

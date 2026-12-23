@@ -7,8 +7,8 @@ use std::{
     time::{Duration, Instant},
 };
 
+use l2_core::MacAddress;
 use l2_core::{EthernetFrame, FrameField, TPID_8021Q, VlanTag};
-use l2_onpath::MacAddress;
 
 use crate::{
     ActiveLink, Limits, RunError, RunSummary,

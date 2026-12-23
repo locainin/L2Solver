@@ -67,7 +67,7 @@ impl ProbeSpec for ArpRunner<'_> {
     fn prepare(&self, info: &Self::Info, limits: l2_active::Limits) -> Result<Self::Plan, Error> {
         let source = l2_active_linux::select_arp_source(info, self.0.source_ip, self.0.target)
             .map_err(Error::Scope)?;
-        let mac = l2_onpath::MacAddress::new(info.mac()).map_err(Error::Address)?;
+        let mac = l2_core::MacAddress::new(info.mac()).map_err(Error::Address)?;
         l2_active::ArpProbe::new(mac, source, self.0.target, self.0.expected_mac, limits)
             .map_err(Error::Plan)
     }

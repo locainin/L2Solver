@@ -49,7 +49,7 @@ impl InterfaceProbe for HsrpRunner<'_> {
             self.0.dedicated_interface,
             "HSRP Active-role assessment",
         )?;
-        let source_mac = l2_onpath::MacAddress::new(info.mac()).map_err(Error::Address)?;
+        let source_mac = l2_core::MacAddress::new(info.mac()).map_err(Error::Address)?;
         let source_ip =
             l2_active_linux::select_arp_source(info, self.0.source_ip, self.0.virtual_ip)
                 .map_err(Error::Scope)?;

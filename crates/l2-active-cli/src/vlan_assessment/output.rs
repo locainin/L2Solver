@@ -9,7 +9,7 @@ use std::{
 use l2_active::{Limits, StopReason};
 use l2_active_linux::VlanInfo;
 use l2_capture::LinuxInterfaceIdentity;
-use l2_onpath::MacAddress;
+use l2_core::MacAddress;
 use serde::Serialize;
 use serde_json::ser::{CompactFormatter, PrettyFormatter};
 

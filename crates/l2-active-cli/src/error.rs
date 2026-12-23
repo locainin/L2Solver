@@ -30,7 +30,7 @@ pub enum Error {
     /// A fixed native request could not be encoded
     Encoding(io::Error),
     /// The discovered Ethernet address cannot identify a unicast endpoint
-    Address(l2_onpath::ModelError),
+    Address(l2_core::MacAddressError),
     /// Probe preparation failed before transmission
     Run(l2_active::RunError),
     /// Preparation failed and the helper did not confirm closure

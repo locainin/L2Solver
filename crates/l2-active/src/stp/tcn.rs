@@ -6,7 +6,7 @@ use std::{
     time::{Duration, Instant},
 };
 
-use l2_onpath::MacAddress;
+use l2_core::MacAddress;
 
 use crate::{ActiveLink, Limits, RunError, session::deadline_for};
 

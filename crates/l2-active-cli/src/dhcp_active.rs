@@ -74,7 +74,7 @@ impl InterfaceProbe for DhcpLoadRunner<'_> {
             self.0.dedicated_interface,
             "DHCP Discover load assessment",
         )?;
-        let source_mac = l2_onpath::MacAddress::new(info.mac()).map_err(Error::Address)?;
+        let source_mac = l2_core::MacAddress::new(info.mac()).map_err(Error::Address)?;
         DhcpDiscoverLoadProbe::new(
             source_mac,
             crate::dhcp_probe::transaction()?,
@@ -289,7 +289,7 @@ impl InterfaceProbe for DhcpServerRunner<'_> {
         let server_ip =
             l2_active_linux::select_arp_source(info, Some(self.0.server_ip), self.0.offered_ip)
                 .map_err(Error::Scope)?;
-        let server_mac = l2_onpath::MacAddress::new(info.mac()).map_err(Error::Address)?;
+        let server_mac = l2_core::MacAddress::new(info.mac()).map_err(Error::Address)?;
         let transaction = NonZeroU32::new(self.0.transaction).ok_or_else(|| {
             Error::Scope(io::Error::new(
                 io::ErrorKind::InvalidInput,
@@ -716,7 +716,7 @@ mod server_output_tests {
         dhcp::{DhcpRogueServerProbe, DhcpServerFinalResponse, DhcpServerLease, DhcpServerScope},
     };
     use l2_active_linux::InterfaceSelector;
-    use l2_onpath::MacAddress;
+    use l2_core::MacAddress;
     use std::{net::Ipv4Addr, num::NonZeroU32, time::Duration};
 
     #[test]

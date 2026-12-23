@@ -4,7 +4,7 @@ use l2_active::{
     ActiveLink, Limits, ReceiveEvent, RunSummary, StopReason,
     dot1x::{Dot1xDestination, Dot1xProbe, Dot1xReport, Dot1xStatus, MalformedReason},
 };
-use l2_onpath::MacAddress;
+use l2_core::MacAddress;
 
 use super::fixture::{AUTHENTICATOR, CLIENT, GROUP, REQUEST, START, capture, probe};
 use crate::{probe_invariants::ProbeHarness, support::Link};

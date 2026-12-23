@@ -12,7 +12,7 @@ use l2_active::{
     },
     discovery::{CdpLoadProbe, DiscoveryMonitor, DiscoveryProtocol},
 };
-use l2_onpath::MacAddress;
+use l2_core::MacAddress;
 use std::{
     error::Error,
     io,

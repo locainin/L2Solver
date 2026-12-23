@@ -5,7 +5,7 @@ use l2_active::{
     dhcp::{DhcpProbe, DhcpStatus},
 };
 use l2_active_linux::{HelperLink, InterfaceSelector, discover};
-use l2_onpath::MacAddress;
+use l2_core::MacAddress;
 use std::{
     error::Error,
     io::{self, Read},

@@ -14,7 +14,7 @@ use l2_active::{
     pppoe::PppoeDiscoveryProbe,
 };
 use l2_canary::{AgentId, AgentKey, Canary, CanaryIdentity, RunId, SessionKey};
-use l2_onpath::MacAddress;
+use l2_core::MacAddress;
 
 use crate::{
     client::write_open_kind,

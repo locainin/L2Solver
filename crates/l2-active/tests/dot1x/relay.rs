@@ -9,7 +9,7 @@ use l2_active::{
 };
 use l2_codecs::dot1x::{EAPOL_ETHERTYPE, EAPOL_PACKET_EAP, decode_eapol};
 use l2_core::FrameField;
-use l2_onpath::MacAddress;
+use l2_core::MacAddress;
 
 use crate::fixture::{AUTHENTICATOR, CLIENT, REQUEST, START};
 use crate::support::Link;

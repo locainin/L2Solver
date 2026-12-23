@@ -82,7 +82,7 @@ impl InterfaceProbe for VxlanRunner<'_> {
             )));
         }
 
-        let source_mac = l2_onpath::MacAddress::new(info.mac()).map_err(Error::Address)?;
+        let source_mac = l2_core::MacAddress::new(info.mac()).map_err(Error::Address)?;
         let source = l2_active::vxlan::VxlanEndpoint::new(source_mac, self.0.source_ip)
             .map_err(Error::encoding)?;
         let destination =

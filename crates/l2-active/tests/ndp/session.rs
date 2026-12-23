@@ -1,7 +1,7 @@
 use std::{error::Error, sync::atomic::AtomicBool, time::Instant};
 
 use l2_active::{ActiveLink, Limits, NdpProbe, NdpReport, NeighborStatus, RunSummary, StopReason};
-use l2_onpath::MacAddress;
+use l2_core::MacAddress;
 
 use crate::{
     fixture::{LOCAL_MAC, OTHER_MAC, REMOTE_MAC, RESPONSE, event, fix_checksum, probe, with_mac},

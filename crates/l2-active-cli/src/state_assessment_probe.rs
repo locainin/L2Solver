@@ -81,7 +81,7 @@ impl InterfaceProbe for RaGuardRunner<'_> {
             "RA Guard assessment",
         )?;
         let source_ip = selected_link_local(info, self.0.source_ip)?;
-        let source_mac = l2_onpath::MacAddress::new(info.mac()).map_err(Error::Address)?;
+        let source_mac = l2_core::MacAddress::new(info.mac()).map_err(Error::Address)?;
         l2_active::router::RaGuardAssessment::new(
             source_mac,
             source_ip,
@@ -189,7 +189,7 @@ impl InterfaceProbe for TaggedArpRunner<'_> {
         // Both addresses must be distinct on-link hosts under the same assigned interface scope.
         l2_active_linux::select_arp_source(info, None, self.0.claimed_ip).map_err(Error::Scope)?;
         l2_active_linux::select_arp_source(info, None, self.0.target_ip).map_err(Error::Scope)?;
-        let assessor_mac = l2_onpath::MacAddress::new(info.mac()).map_err(Error::Address)?;
+        let assessor_mac = l2_core::MacAddress::new(info.mac()).map_err(Error::Address)?;
         l2_active::dot1q::TaggedArpAssessment::new(
             assessor_mac,
             self.0.legitimate_owner_mac,
@@ -297,7 +297,7 @@ impl InterfaceProbe for Dhcpv6ShieldRunner<'_> {
             self.0.iaid,
         )
         .map_err(Error::encoding)?;
-        let server_mac = l2_onpath::MacAddress::new(info.mac()).map_err(Error::Address)?;
+        let server_mac = l2_core::MacAddress::new(info.mac()).map_err(Error::Address)?;
         l2_active::dhcpv6::Dhcpv6ShieldAssessment::new(
             message,
             client,
@@ -399,7 +399,7 @@ impl InterfaceProbe for NeighborOverrideRunner<'_> {
             self.0.dedicated_interface,
             "neighbor override assessment",
         )?;
-        let claimant_mac = l2_onpath::MacAddress::new(info.mac()).map_err(Error::Address)?;
+        let claimant_mac = l2_core::MacAddress::new(info.mac()).map_err(Error::Address)?;
         l2_active::NeighborOverrideAssessment::new(
             self.0.observer_mac,
             self.0.observer_ip,

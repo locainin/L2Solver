@@ -3,8 +3,8 @@
 use std::{fmt, sync::atomic::AtomicBool, time::Instant};
 
 use l2_codecs::dot1x::{EAPOL_ETHERTYPE, EAPOL_HEADER_LEN, EAPOL_PACKET_KEY, decode_eapol};
+use l2_core::MacAddress;
 use l2_core::{EthernetFrame, FrameField};
-use l2_onpath::MacAddress;
 
 use crate::{ActiveLink, Limits, RunError, RunSummary, session};
 

@@ -57,7 +57,7 @@ impl InterfaceProbe for CdpLoadRunner<'_> {
             self.0.dedicated_interface,
             "CDP load assessment",
         )?;
-        let source = l2_onpath::MacAddress::new(info.mac()).map_err(Error::Address)?;
+        let source = l2_core::MacAddress::new(info.mac()).map_err(Error::Address)?;
         l2_active::discovery::CdpLoadProbe::new(
             source,
             self.0.device_prefix.as_bytes(),
@@ -143,7 +143,7 @@ impl InterfaceProbe for CdpRunner<'_> {
             self.0.dedicated_interface,
             "CDP advertisement",
         )?;
-        let source = l2_onpath::MacAddress::new(info.mac()).map_err(Error::Address)?;
+        let source = l2_core::MacAddress::new(info.mac()).map_err(Error::Address)?;
         l2_active::discovery::CdpAdvertiseProbe::new(
             source,
             self.0.device.as_bytes(),

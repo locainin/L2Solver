@@ -76,7 +76,7 @@ impl InterfaceProbe for MstpRunner<'_> {
             self.0.dedicated_interface,
             "MSTP assessment",
         )?;
-        let source = l2_onpath::MacAddress::new(info.mac()).map_err(Error::Address)?;
+        let source = l2_core::MacAddress::new(info.mac()).map_err(Error::Address)?;
         let port = std::num::NonZeroU16::new(self.0.port_number).ok_or_else(|| {
             Error::Scope(io::Error::new(
                 io::ErrorKind::InvalidInput,
@@ -194,7 +194,7 @@ impl InterfaceProbe for PvstRunner<'_> {
             self.0.dedicated_interface,
             "PVST assessment",
         )?;
-        let source = l2_onpath::MacAddress::new(info.mac()).map_err(Error::Address)?;
+        let source = l2_core::MacAddress::new(info.mac()).map_err(Error::Address)?;
         l2_active::stp::PvstProbe::new(source, self.0.root_mac, &self.0.vlan, limits)
             .map_err(|error| Error::Encoding(io::Error::other(error)))
     }
@@ -281,7 +281,7 @@ impl InterfaceProbe for StpLoadRunner<'_> {
             self.0.dedicated_interface,
             "STP load assessment",
         )?;
-        let source = l2_onpath::MacAddress::new(info.mac()).map_err(Error::Address)?;
+        let source = l2_core::MacAddress::new(info.mac()).map_err(Error::Address)?;
         let kind = match self.0.kind {
             StpLoadMode::Configuration => l2_active::stp::StpLoadKind::Configuration,
             StpLoadMode::TopologyChange => l2_active::stp::StpLoadKind::TopologyChange,
@@ -378,7 +378,7 @@ impl InterfaceProbe for StpAlternateRunner<'_> {
             self.0.dedicated_interface,
             "STP alternate-role assessment",
         )?;
-        let source = l2_onpath::MacAddress::new(info.mac()).map_err(Error::Address)?;
+        let source = l2_core::MacAddress::new(info.mac()).map_err(Error::Address)?;
         let cost = std::num::NonZeroU32::new(self.0.root_path_cost).ok_or_else(|| {
             Error::Scope(io::Error::new(
                 io::ErrorKind::InvalidInput,
@@ -501,7 +501,7 @@ impl InterfaceProbe for StpTcnRunner<'_> {
             self.0.dedicated_interface,
             "STP TCN assessment",
         )?;
-        let source = l2_onpath::MacAddress::new(info.mac()).map_err(Error::Address)?;
+        let source = l2_core::MacAddress::new(info.mac()).map_err(Error::Address)?;
         l2_active::stp::StpTcnProbe::new(source, limits)
             .map_err(|error| Error::Encoding(io::Error::other(error)))
     }
@@ -583,7 +583,7 @@ impl InterfaceProbe for StpRunner<'_> {
             self.0.dedicated_interface,
             "STP guard assessment",
         )?;
-        let source = l2_onpath::MacAddress::new(info.mac()).map_err(Error::Address)?;
+        let source = l2_core::MacAddress::new(info.mac()).map_err(Error::Address)?;
         l2_active::stp::StpGuardProbe::new(source, limits)
             .map_err(|error| Error::Encoding(io::Error::other(error)))
     }

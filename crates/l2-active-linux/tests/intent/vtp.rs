@@ -6,7 +6,7 @@ use l2_active::{
         VtpDeleteVlanProbe, VtpEthernetVlan, VtpVersion,
     },
 };
-use l2_onpath::MacAddress;
+use l2_core::MacAddress;
 use std::{net::Ipv4Addr, time::Duration};
 
 fn interface() -> Result<crate::InterfaceInfo, Box<dyn std::error::Error>> {

@@ -3,8 +3,8 @@
 use std::fmt;
 
 use l2_canary::{Canary, CanaryIdentity, ETHER_TYPE, SessionKey, WIRE_LEN};
+use l2_core::MacAddress;
 use l2_core::{EthernetFrame, FrameField, TPID_8021Q, VlanTag};
-use l2_onpath::MacAddress;
 
 use crate::Limits;
 

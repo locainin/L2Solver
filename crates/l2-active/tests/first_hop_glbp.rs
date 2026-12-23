@@ -4,7 +4,7 @@ use l2_active::{
     Limits,
     first_hop::glbp::{GlbpGatewayState, GlbpMonitor, GlbpProbe},
 };
-use l2_onpath::MacAddress;
+use l2_core::MacAddress;
 use smoltcp::wire::{IpAddress, Ipv4Packet, UdpPacket};
 
 #[path = "support/mod.rs"]

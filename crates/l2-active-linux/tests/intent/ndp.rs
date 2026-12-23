@@ -1,6 +1,6 @@
 use super::Intent;
 use l2_active::{Limits, NdpProbe};
-use l2_onpath::MacAddress;
+use l2_core::MacAddress;
 use std::{net::Ipv6Addr, time::Duration};
 
 #[test]

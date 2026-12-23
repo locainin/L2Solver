@@ -2,8 +2,8 @@
 
 use std::net::{Ipv4Addr, Ipv6Addr};
 
+use l2_core::MacAddress;
 use l2_core::{EthernetFrame, FrameField, VlanTag};
-use l2_onpath::MacAddress;
 use smoltcp::wire::{IpAddress, IpProtocol, Ipv4Packet, Ipv6Packet, UdpPacket};
 
 pub const ETHERNET_HEADER_LEN: usize = 14;

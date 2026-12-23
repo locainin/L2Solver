@@ -4,7 +4,7 @@ use std::{fmt, net::Ipv4Addr, num::NonZeroU32, sync::atomic::AtomicBool, time::I
 
 use l2_capture::CapturedFrame;
 use l2_core::FrameField;
-use l2_onpath::MacAddress;
+use l2_core::MacAddress;
 use smoltcp::wire::{
     ArpHardware, DhcpMessageType, DhcpOpCode, DhcpOption, DhcpPacket, DhcpRepr, EthernetAddress,
     IpAddress, IpProtocol, Ipv4Packet, UdpPacket,

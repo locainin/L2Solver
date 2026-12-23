@@ -70,7 +70,7 @@ impl InterfaceProbe for CdpRefreshRunner<'_> {
             self.0.dedicated_interface,
             "CDP refresh assessment",
         )?;
-        let source = l2_onpath::MacAddress::new(info.mac()).map_err(Error::Address)?;
+        let source = l2_core::MacAddress::new(info.mac()).map_err(Error::Address)?;
         let mut profile =
             l2_active::discovery::CdpProfile::new(self.0.device.as_bytes(), self.0.port.as_bytes())
                 .and_then(|profile| profile.with_version(self.0.version))
@@ -180,7 +180,7 @@ impl InterfaceProbe for LldpMedRunner<'_> {
             self.0.dedicated_interface,
             "LLDP-MED assessment",
         )?;
-        let source = l2_onpath::MacAddress::new(info.mac()).map_err(Error::Address)?;
+        let source = l2_core::MacAddress::new(info.mac()).map_err(Error::Address)?;
         let profile = l2_active::discovery::LldpMedProfile::new(
             self.0.port.as_bytes(),
             self.0.ttl_seconds,
@@ -281,7 +281,7 @@ impl InterfaceProbe for DcbxRunner<'_> {
             self.0.dedicated_interface,
             "DCBX assessment",
         )?;
-        let source = l2_onpath::MacAddress::new(info.mac()).map_err(Error::Address)?;
+        let source = l2_core::MacAddress::new(info.mac()).map_err(Error::Address)?;
         let ets = l2_active::discovery::DcbxEts::new(
             self.0.ets_willing,
             self.0.credit_based_shaper,
