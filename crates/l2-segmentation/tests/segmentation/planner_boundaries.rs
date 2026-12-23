@@ -1,6 +1,6 @@
 use l2_segmentation::{
-    DirectedRule, MAX_AGENTS, MAX_ATTEMPTS_PER_RULE, MAX_PROBES, MAX_SEGMENTS, PlanError,
-    PlanInput, RuleExpectation, SegmentId, plan,
+    DirectedRule, MAX_AGENTS, MAX_ATTEMPTS_PER_RULE, MAX_DIRECTED_RULES, MAX_PROBES, MAX_SEGMENTS,
+    PlanError, PlanInput, RuleExpectation, SegmentId, plan,
 };
 
 use super::support::{TestResult, agent, plan_input};
@@ -133,5 +133,49 @@ fn planner_rejects_probe_count_overflow_and_empty_rule_sides() -> TestResult {
         let input = plan_input(run, &[1, 2], agents, &[(1, 2, RuleExpectation::Deny, 1)])?;
         assert_eq!(plan(&input), Err(expected));
     }
+    Ok(())
+}
+
+#[test]
+fn planner_collection_limits() -> TestResult {
+    let mut too_many_rules = PlanInput::for_replay([7; 16])?;
+    too_many_rules.rules.resize(
+        MAX_DIRECTED_RULES + 1,
+        DirectedRule::new(
+            SegmentId::new(99),
+            SegmentId::new(100),
+            RuleExpectation::Deny,
+            0,
+        ),
+    );
+    assert_eq!(
+        plan(&too_many_rules),
+        Err(PlanError::RuleLimitExceeded {
+            count: MAX_DIRECTED_RULES + 1,
+            maximum: MAX_DIRECTED_RULES,
+        })
+    );
+
+    let mut too_many_segments = PlanInput::for_replay([8; 16])?;
+    too_many_segments
+        .segments
+        .resize(MAX_SEGMENTS + 1, SegmentId::new(1));
+    assert_eq!(
+        plan(&too_many_segments),
+        Err(PlanError::SegmentLimitExceeded {
+            count: MAX_SEGMENTS + 1,
+            maximum: MAX_SEGMENTS,
+        })
+    );
+
+    let mut too_many_agents = PlanInput::for_replay([9; 16])?;
+    too_many_agents.agents.resize(MAX_AGENTS + 1, agent(1, 99)?);
+    assert_eq!(
+        plan(&too_many_agents),
+        Err(PlanError::AgentLimitExceeded {
+            count: MAX_AGENTS + 1,
+            maximum: MAX_AGENTS,
+        })
+    );
     Ok(())
 }

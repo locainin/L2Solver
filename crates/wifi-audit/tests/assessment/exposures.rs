@@ -86,3 +86,19 @@ fn advertisement_drift_remains_exposed() -> TestResult {
     assert_eq!(passive_status(&assessment)?, CoverageStatus::Incomplete);
     Ok(())
 }
+
+#[test]
+fn tkip_group_pairwise_suites() -> TestResult {
+    for selector in [7, 13] {
+        let mut raw = rsn_sae();
+        *raw.get_mut(selector).ok_or("missing cipher selector")? = 2;
+        let frame = super::support::beacon_with(EXPECTED_AP, b"Corp", 0x10, &raw);
+        let result = assess_frame(&frame, 17)?;
+        let exposure = result
+            .exposure("WIFI-ENC-TKIP")
+            .ok_or("missing TKIP evidence")?;
+        assert_eq!(exposure.severity(), Severity::High);
+        assert_eq!(exposure.evidence_sequences(), [17]);
+    }
+    Ok(())
+}

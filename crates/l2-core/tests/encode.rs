@@ -68,10 +68,11 @@ fn accepts_output_type_length_boundaries() -> Result<(), Box<dyn std::error::Err
         &[],
         &[],
     );
-    let needed = encoded_len(&four_tags)?;
+    let needed = 30;
+    assert_eq!(encoded_len(&four_tags)?, needed);
     let mut output = vec![0xa5; needed + 1];
     assert_eq!(encode(&four_tags, &mut output)?, needed);
-    assert_eq!(output.get(needed), Some(&0xa5));
+    assert_eq!(output.get(28..), Some([0x06, 0x00, 0xa5].as_slice()));
 
     let payload = [0; 1_500];
     let maximum_length_frame = ethernet_frame(Vec::new(), FrameField::Length(1_500), &payload, &[]);
@@ -123,22 +124,57 @@ fn short_output_buffer_left_unchanged() -> Result<(), Box<dyn std::error::Error>
 }
 
 #[test]
-fn rejects_invalid_frame_fields_writing() {
+fn invalid_field_range() {
+    for (field, value) in [
+        (FrameField::EtherType(1_500), 1_500),
+        (FrameField::EtherType(1_535), 1_535),
+        (FrameField::Length(1_536), 1_536),
+    ] {
+        let frame = ethernet_frame(Vec::new(), field, &[], &[]);
+        assert_eq!(
+            encoded_len(&frame),
+            Err(EncodeError::ReservedField { value })
+        );
+    }
+}
+
+#[test]
+fn unsupported_tag_position() {
+    let valid = VlanTag {
+        tpid: 0x8100,
+        tci: 0,
+    };
+    let invalid = VlanTag {
+        tpid: 0x9100,
+        tci: 0,
+    };
+    for (tags, index) in [(vec![invalid], 0), (vec![valid, invalid], 1)] {
+        let frame = ethernet_frame(tags, FrameField::EtherType(0x0800), &[], &[]);
+        let mut output = [0xa5; 22];
+        assert_eq!(
+            encode(&frame, &mut output),
+            Err(EncodeError::UnsupportedVlanTpid {
+                index,
+                tpid: 0x9100
+            })
+        );
+        assert_eq!(output, [0xa5; 22]);
+    }
+}
+
+#[test]
+fn invalid_field_no_write() {
     let cases = [
         (
-            ethernet_frame(
-                vec![VlanTag {
-                    tpid: 0x9100,
-                    tci: 0,
-                }],
-                FrameField::EtherType(0x0800),
-                &[],
-                &[],
-            ),
-            EncodeError::UnsupportedVlanTpid {
-                index: 0,
-                tpid: 0x9100,
+            ethernet_frame(Vec::new(), FrameField::Length(0), &[1], &[]),
+            EncodeError::LengthMismatch {
+                declared: 0,
+                payload: 1,
             },
+        ),
+        (
+            ethernet_frame(Vec::new(), FrameField::Length(1_501), &[], &[]),
+            EncodeError::ReservedField { value: 1_501 },
         ),
         (
             ethernet_frame(
@@ -160,7 +196,7 @@ fn rejects_invalid_frame_fields_writing() {
             EncodeError::ReservedField { value: 1501 },
         ),
         (
-            ethernet_frame(Vec::new(), FrameField::Length(3), &[1, 2], &[]),
+            ethernet_frame(Vec::new(), FrameField::Length(3), &[1, 2], &[3]),
             EncodeError::LengthMismatch {
                 declared: 3,
                 payload: 2,
@@ -190,7 +226,10 @@ fn rejects_invalid_frame_fields_writing() {
         assert_eq!(encode(&frame, &mut output), Err(expected));
         assert_eq!(output, before);
     }
+}
 
+#[test]
+fn oversized_frame_preserves_output() {
     let oversized_payload = vec![0; l2_core::MAX_FRAME_LEN];
     let oversized = ethernet_frame(
         Vec::new(),
@@ -206,32 +245,75 @@ fn rejects_invalid_frame_fields_writing() {
             max: l2_core::MAX_FRAME_LEN,
         })
     );
+    assert_eq!(output, [0xa5; 128]);
+}
+
+#[test]
+fn padding_frame_limit() {
+    let padding = vec![0; 65_522];
+    let oversized = ethernet_frame(Vec::new(), FrameField::Length(0), &[], &padding);
+    let mut output = [0xa5; 128];
+    assert_eq!(
+        encode(&oversized, &mut output),
+        Err(EncodeError::FrameTooLong {
+            length: 65_536,
+            max: l2_core::MAX_FRAME_LEN,
+        })
+    );
+    assert_eq!(output, [0xa5; 128]);
 }
 
 #[test]
 fn every_encode_error_diagnostic_text() {
     let errors = [
-        EncodeError::FrameTooLong { length: 2, max: 1 },
-        EncodeError::BufferTooShort {
-            needed: 2,
-            available: 1,
-        },
-        EncodeError::TooManyVlanTags { max: 4 },
-        EncodeError::UnsupportedVlanTpid {
-            index: 0,
-            tpid: 0x9100,
-        },
-        EncodeError::ReservedField { value: 1_501 },
-        EncodeError::LengthMismatch {
-            declared: 2,
-            payload: 1,
-        },
-        EncodeError::VlanTpidAsFinalType { value: 0x8100 },
-        EncodeError::LengthOverflow,
+        (
+            EncodeError::FrameTooLong {
+                length: 65_536,
+                max: 65_535,
+            },
+            "encoded frame length 65536 exceeds maximum 65535",
+        ),
+        (
+            EncodeError::BufferTooShort {
+                needed: 14,
+                available: 13,
+            },
+            "output buffer is too short: need 14 bytes, have 13",
+        ),
+        (
+            EncodeError::TooManyVlanTags { max: 4 },
+            "frame contains more than 4 VLAN tags",
+        ),
+        (
+            EncodeError::UnsupportedVlanTpid {
+                index: 1,
+                tpid: 0x0abc,
+            },
+            "VLAN tag 1 uses unsupported TPID 0x0abc",
+        ),
+        (
+            EncodeError::ReservedField { value: 1_501 },
+            "reserved EtherType/length value 0x05dd",
+        ),
+        (
+            EncodeError::LengthMismatch {
+                declared: 2,
+                payload: 1,
+            },
+            "802.3 length field declares 2 bytes, payload has 1",
+        ),
+        (
+            EncodeError::VlanTpidAsFinalType { value: 0x88a8 },
+            "terminal EtherType 0x88a8 is a VLAN TPID and requires a tag",
+        ),
+        (
+            EncodeError::LengthOverflow,
+            "encoded frame length overflowed",
+        ),
     ];
 
-    for error in errors {
-        assert_ne!(error.to_string(), "");
+    for (error, expected) in errors {
+        assert_eq!(error.to_string(), expected);
     }
 }
 

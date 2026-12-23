@@ -1,5 +1,7 @@
 use l2_core::{EthernetFrame, FrameField, VlanTag};
-use l2_discovery::{FingerprintStatus, IdentityRole, NetworkAddress, Protocol, discover};
+use l2_discovery::{
+    FingerprintStatus, IdentityRole, NetworkAddress, Protocol, ProtocolIdentity, discover,
+};
 
 const OUTER_SOURCE: [u8; 6] = [0x02, 0x11, 0x22, 0x33, 0x44, 0x55];
 
@@ -161,6 +163,109 @@ fn malformed_protocols_produce_no_identity() -> Result<(), Box<dyn std::error::E
             FingerprintStatus::Malformed | FingerprintStatus::Truncated
         ));
         assert_eq!(result.identity, None);
+    }
+    Ok(())
+}
+
+#[test]
+fn unspecified_source_ignored() -> Result<(), Box<dyn std::error::Error>> {
+    let mut client = ipv4_udp(68, 67, &dhcp_payload());
+    client.get_mut(12..16).ok_or("missing source")?.fill(0);
+    let mut neighbor = vec![0x60, 0, 0, 0, 0, 24, 58, 255];
+    neighbor.extend_from_slice(&[0; 32]);
+    neighbor.extend_from_slice(&[135, 0, 0, 0, 0, 0, 0, 0]);
+    neighbor.extend_from_slice(&[1; 16]);
+    for (kind, payload, role) in [
+        (0x0800, client, IdentityRole::DhcpClient),
+        (0x86dd, neighbor, IdentityRole::Ipv6Neighbor),
+    ] {
+        let identity = discover(&ethernet(FrameField::EtherType(kind), &payload))
+            .and_then(|item| item.identity)
+            .ok_or("missing participant")?;
+        assert_eq!(identity.role, role);
+        assert_eq!(identity.source_mac, OUTER_SOURCE);
+        assert_eq!(identity.address, None);
+    }
+    Ok(())
+}
+
+#[test]
+fn nonzero_sender_claim() -> Result<(), Box<dyn std::error::Error>> {
+    let mut payload = vec![0, 1, 8, 0, 6, 4, 0, 1];
+    payload.extend(OUTER_SOURCE);
+    payload.extend([192, 0, 2, 7]);
+    payload.extend([0; 6]);
+    payload.extend([192, 0, 2, 1]);
+    let identity = discover(&ethernet(FrameField::EtherType(0x0806), &payload))
+        .and_then(|item| item.identity)
+        .ok_or("missing claim")?;
+    assert_eq!(identity.role, IdentityRole::AddressClaim);
+    assert_eq!(identity.address, Some(NetworkAddress::Ipv4([192, 0, 2, 7])));
+    Ok(())
+}
+
+#[test]
+fn aggregation_outer_source() -> Result<(), Box<dyn std::error::Error>> {
+    let pagp = [0xaa, 0xaa, 3, 0, 0, 0x0c, 1, 4];
+    for (protocol, frame) in [
+        (
+            Protocol::Lacp,
+            ethernet(FrameField::EtherType(0x8809), &[1, 1]),
+        ),
+        (Protocol::Pagp, ethernet(FrameField::Length(8), &pagp)),
+    ] {
+        let result = discover(&frame).ok_or("missing aggregation fingerprint")?;
+        assert_eq!(result.fingerprint.protocol, protocol);
+        assert_eq!(
+            result.identity,
+            Some(ProtocolIdentity {
+                role: IdentityRole::AggregationParticipant,
+                source_mac: OUTER_SOURCE,
+                claimed_mac: None,
+                address: None,
+            }),
+            "{protocol:?}"
+        );
+    }
+
+    // An unsupported LACP version still has a fingerprint but no identity
+    let result = discover(&ethernet(FrameField::EtherType(0x8809), &[1, 2]))
+        .ok_or("missing LACP fingerprint")?;
+    assert_eq!(result.fingerprint.status, FingerprintStatus::Unsupported);
+    assert_eq!(result.identity, None);
+    Ok(())
+}
+
+#[test]
+fn dhcpv6_source_claim() -> Result<(), Box<dyn std::error::Error>> {
+    use std::net::Ipv6Addr;
+
+    // A single nonzero bit distinguishes the second source from the unspecified address
+    let source = Ipv6Addr::LOCALHOST.octets();
+    for (sender, address) in [
+        ([0; 16], None),
+        (source, Some(NetworkAddress::Ipv6(source))),
+    ] {
+        let mut packet = vec![0x60, 0, 0, 0, 0, 12, 17, 1];
+        packet.extend(sender);
+        packet.extend("ff02::1:2".parse::<Ipv6Addr>()?.octets());
+        packet.extend(546_u16.to_be_bytes());
+        packet.extend(547_u16.to_be_bytes());
+        // UDP length and checksum followed by a synthetic Solicit with transaction ID 1
+        packet.extend([0, 12, 0, 0, 1, 0, 0, 1]);
+        let result = discover(&ethernet(FrameField::EtherType(0x86dd), &packet))
+            .ok_or("missing DHCPv6 fingerprint")?;
+        assert_eq!(result.fingerprint.protocol, Protocol::Dhcpv6);
+        assert_eq!(
+            result.identity,
+            Some(ProtocolIdentity {
+                role: IdentityRole::Dhcpv6Participant,
+                source_mac: OUTER_SOURCE,
+                claimed_mac: None,
+                address,
+            }),
+            "{sender:?}"
+        );
     }
     Ok(())
 }

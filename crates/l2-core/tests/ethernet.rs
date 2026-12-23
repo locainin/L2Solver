@@ -185,7 +185,7 @@ fn treats_unrecognized_tpid_frame_field() {
 
 #[test]
 fn rejects_reserved_type_length_values() {
-    for value in [1501, 1510, 1535] {
+    for value in 1501..=1535 {
         assert_eq!(
             decode(&header(value)),
             Err(DecodeError::ReservedField { value })
@@ -234,54 +234,44 @@ fn frames_larger_bounded_input_limit() {
 }
 
 #[test]
-fn reports_truncation_at_each_boundary() {
-    let frame = vlan_frame(&[(0x8100, 7), (0x88a8, 8)], 3, &[0xaa, 0xbb, 0xcc, 0]);
+fn truncation_boundaries() -> Result<(), DecodeError> {
+    let mut frame = vlan_frame(&[(0x8100, 7), (0x88a8, 8)], 3, &[0xaa, 0xbb, 0xcc, 0x99]);
 
-    for end in 0..=frame.len() {
-        if let Some(truncated) = frame.get(..end) {
-            let result = catch_unwind(AssertUnwindSafe(|| decode(truncated)));
-            assert!(result.is_ok(), "decoder panicked for {end}-byte input");
-        }
+    // Strip padding first, then walk backwards through the two known tag offsets
+    let complete = decode(&frame)?;
+    assert_eq!(complete.payload, &[0xaa, 0xbb, 0xcc]);
+    assert_eq!(complete.padding, &[0x99]);
+    frame.truncate(25);
+    let exact = decode(&frame)?;
+    assert_eq!(exact.payload, &[0xaa, 0xbb, 0xcc]);
+    assert_eq!(exact.padding, []);
+
+    for end in (0..25).rev() {
+        frame.truncate(end);
+        let expected = match end {
+            0..=13 => DecodeError::Truncated {
+                context: DecodeContext::EthernetHeader,
+                needed: 14,
+                available: end,
+            },
+            14..=15 | 18..=19 => DecodeError::Truncated {
+                context: DecodeContext::VlanTag,
+                needed: 4,
+                available: if end < 16 { end - 12 } else { end - 16 },
+            },
+            16..=17 | 20..=21 => DecodeError::Truncated {
+                context: DecodeContext::TypeLengthField,
+                needed: 2,
+                available: if end < 18 { end - 16 } else { end - 20 },
+            },
+            _ => DecodeError::PayloadTruncated {
+                declared: 3,
+                available: end - 22,
+            },
+        };
+        assert_eq!(decode(&frame), Err(expected), "prefix length {end}");
     }
-}
-
-#[test]
-fn truncated_vlan_tag_truncated_field() {
-    let mut truncated_tag = header(0x8100);
-    truncated_tag.push(0);
-    assert_eq!(
-        decode(&truncated_tag),
-        Err(DecodeError::Truncated {
-            context: DecodeContext::VlanTag,
-            needed: 4,
-            available: 3,
-        })
-    );
-
-    let truncated_field = header(0x8100);
-    assert_eq!(
-        decode(&truncated_field),
-        Err(DecodeError::Truncated {
-            context: DecodeContext::VlanTag,
-            needed: 4,
-            available: 2,
-        })
-    );
-}
-
-#[test]
-fn rejects_missing_type_length_vlan() {
-    let mut frame = vlan_frame(&[(0x8100, 7)], 0x0800, &[]);
-    frame.truncate(frame.len() - 2);
-
-    assert_eq!(
-        decode(&frame),
-        Err(DecodeError::Truncated {
-            context: DecodeContext::TypeLengthField,
-            needed: 2,
-            available: 0,
-        })
-    );
+    Ok(())
 }
 
 #[test]

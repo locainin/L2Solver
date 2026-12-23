@@ -27,16 +27,48 @@ fn golden_cancel_trips_exact_bytes() -> Result<(), Box<dyn std::error::Error>> {
 }
 
 #[test]
-fn rejects_truncated_messages() -> Result<(), Box<dyn std::error::Error>> {
-    let payload = [0x22; 24];
-    let message = Message::new(MessageKind::OpenReceive, session()?, 1, &payload)?;
-    let mut encoded = vec![0; HEADER_LENGTH + payload.len()];
-    encode(&message, &mut encoded)?;
+fn open_receive_frame_boundaries() -> Result<(), Box<dyn std::error::Error>> {
+    // Literal v1 frame keeps the wire oracle independent of both codecs
+    let frame = b"L2HP\x00\x01\x00\x02\x00\x00\x00\x18\
+                 0123456789abcdef\x81\x02\x03\x04\x05\x06\x07\x08\
+                 ABCDEFGHabcdefgh12345678";
+    let message = Message::new(
+        MessageKind::OpenReceive,
+        SessionId::new(*b"0123456789abcdef")?,
+        0x8102_0304_0506_0708,
+        b"ABCDEFGHabcdefgh12345678",
+    )?;
+    assert_eq!(MAX_MESSAGE_LENGTH, frame.len());
+    assert_eq!(decode(frame)?, message);
 
-    for length in 0..encoded.len() {
-        assert!(decode(encoded.get(..length).ok_or("prefix")?).is_err());
+    for available in 0..frame.len() {
+        // The payload requirement is known only once the header is complete
+        assert_eq!(
+            decode(frame.get(..available).ok_or("prefix")?),
+            Err(ProtocolError::InputTooShort {
+                needed: if available < 36 { 36 } else { 60 },
+                available,
+            })
+        );
+        let mut output = [0xa5; 60];
+        assert_eq!(
+            encode(&message, output.get_mut(..available).ok_or("destination")?),
+            Err(ProtocolError::OutputTooShort {
+                needed: 60,
+                available
+            })
+        );
+        assert_eq!(output, [0xa5; 60]);
     }
-    assert_eq!(decode(&encoded)?, message);
+
+    let mut exact = [0; 60];
+    assert_eq!(encode(&message, &mut exact)?, 60);
+    assert_eq!(&exact, frame);
+
+    let mut output = [0xa5; 61];
+    assert_eq!(encode(&message, &mut output)?, 60);
+    assert_eq!(output.split_last(), Some((&0xa5, frame.as_slice())));
+    assert_eq!(decode(&output), Err(ProtocolError::TrailingBytes));
     Ok(())
 }
 
@@ -112,6 +144,5 @@ fn bounds_advertised_payload() -> Result<(), Box<dyn std::error::Error>> {
             length: usize::try_from(u32::MAX)?,
         })
     );
-    assert_eq!(MAX_MESSAGE_LENGTH, HEADER_LENGTH + 24);
     Ok(())
 }

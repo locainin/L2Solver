@@ -309,3 +309,197 @@ fn provider_qinq_reconstructs_auxiliary_offloaded_vlan_tags() -> Result<(), Box<
     }
     Ok(())
 }
+
+#[test]
+fn tagged_arp_restoration() -> Result<(), Box<dyn Error>> {
+    use l2_active::dot1q::TaggedArpPlanError;
+
+    // Invalid IPs, remaining MAC collisions, and exact schedule boundary (124ms vs 125ms)
+    assert_eq!(
+        TaggedArpAssessment::new(
+            mac(1)?,
+            mac(2)?,
+            mac(3)?,
+            Ipv4Addr::LOCALHOST,
+            Ipv4Addr::new(192, 0, 2, 30),
+            37,
+            limits()?,
+        )
+        .err(),
+        Some(TaggedArpPlanError::InvalidAddress)
+    );
+    for (a, b, c) in [(1, 2, 1), (1, 2, 2)] {
+        assert_eq!(
+            TaggedArpAssessment::new(
+                mac(a)?,
+                mac(b)?,
+                mac(c)?,
+                Ipv4Addr::new(192, 0, 2, 1),
+                Ipv4Addr::new(192, 0, 2, 30),
+                37,
+                limits()?,
+            )
+            .err(),
+            Some(TaggedArpPlanError::SameIdentity)
+        );
+    }
+    assert_eq!(
+        TaggedArpAssessment::new(
+            mac(1)?,
+            mac(2)?,
+            mac(3)?,
+            Ipv4Addr::new(192, 0, 2, 1),
+            Ipv4Addr::new(192, 0, 2, 30),
+            37,
+            Limits::new(Duration::from_millis(124), 16, 16_384)?,
+        )
+        .err(),
+        Some(TaggedArpPlanError::ScheduleExceedsTimeout)
+    );
+
+    let plan = TaggedArpAssessment::new(
+        mac(1)?,
+        mac(2)?,
+        mac(3)?,
+        Ipv4Addr::new(192, 0, 2, 1),
+        Ipv4Addr::new(192, 0, 2, 30),
+        37,
+        Limits::new(Duration::from_millis(300), 16, 16_384)?,
+    )?;
+    // Normal run sends claim then restoration
+    let mut link = support::Link::new(Vec::new(), Some(0))?;
+    let summary = plan.run(&mut link, &AtomicBool::new(false))?;
+    assert_eq!(
+        (summary.sent_packets(), summary.cleanup_transmitted()),
+        (2, true)
+    );
+    assert_eq!(
+        link.sent.as_slice(),
+        [
+            plan.claim_frame().as_slice(),
+            plan.restoration_frame().as_slice()
+        ]
+    );
+
+    // Cancellation immediately after claim still transmits mandatory restoration
+    let mut cancel_link = support::Link::new(Vec::new(), Some(0))?;
+    cancel_link.cancel_after_sends = Some(1);
+    let cancelled = plan.run(&mut cancel_link, &AtomicBool::new(false))?;
+    assert_eq!(
+        (cancelled.sent_packets(), cancelled.cleanup_transmitted()),
+        (2, true)
+    );
+    assert_eq!(cancelled.stop_reason(), l2_active::StopReason::Deadline);
+    Ok(())
+}
+
+#[test]
+fn dot1q_error_display() {
+    use l2_active::dot1q::{QinQPlanError, TaggedArpPlanError};
+
+    for (error, needle) in [
+        (TaggedArpPlanError::InvalidVlan, "VLAN"),
+        (TaggedArpPlanError::InvalidAddress, "IPv4"),
+        (TaggedArpPlanError::SameAddress, "differ"),
+        (TaggedArpPlanError::SameIdentity, "MACs"),
+        (TaggedArpPlanError::ScheduleExceedsTimeout, "timeout"),
+    ] {
+        assert!(error.to_string().contains(needle));
+        assert!(error.source().is_none());
+    }
+    for (error, needle) in [
+        (QinQPlanError::InvalidVlan, "VLAN"),
+        (QinQPlanError::InvalidPcp, "PCP"),
+        (QinQPlanError::InvalidDestination, "destination"),
+        (QinQPlanError::InvalidMatrix, "matrix"),
+        (QinQPlanError::InvalidPayload, "payload"),
+    ] {
+        assert!(error.to_string().contains(needle));
+        assert!(error.source().is_none());
+    }
+}
+
+#[test]
+fn provider_qinq_validation() -> Result<(), Box<dyn Error>> {
+    use l2_active::dot1q::QinQPlanError;
+
+    let (canary, key) = canary()?;
+    let stack = stack(100, 37)?;
+    let probe = ProviderQinQProbe::new(mac(1)?, mac(2)?.bytes(), stack, &canary, &key, limits()?)?;
+
+    // Round-trip via from_payload and from_authenticated_payload
+    let rebuilt = ProviderQinQProbe::from_payload(
+        mac(1)?,
+        mac(2)?.bytes(),
+        stack,
+        *probe.payload(),
+        limits()?,
+    )?;
+    assert_eq!(rebuilt.frame(), probe.frame());
+    assert!(matches!(
+        ProviderQinQProbe::from_payload(
+            mac(1)?,
+            [3, 0, 0, 0, 0, 1],
+            stack,
+            *probe.payload(),
+            limits()?
+        ),
+        Err(QinQPlanError::InvalidDestination)
+    ));
+    let other_id = CanaryIdentity::new(
+        RunId::from_recorded([0x99; 16])?,
+        AgentId::new([0x22; 16])?,
+        AgentId::new([0x33; 16])?,
+    )?;
+    assert!(matches!(
+        ProviderQinQProbe::from_authenticated_payload(
+            mac(1)?,
+            [0xff; 6],
+            stack,
+            other_id,
+            *probe.payload(),
+            limits()?,
+        ),
+        Err(QinQPlanError::InvalidPayload)
+    ));
+
+    // Monitor rejects tampered HMAC, wrong destination, wrong VLAN, then accepts unicast to receiver
+    let mut tampered = probe.frame().to_vec();
+    *tampered.last_mut().ok_or("last")? ^= 0xff;
+    let wrong_dst =
+        ProviderQinQProbe::new(mac(1)?, mac(9)?.bytes(), stack, &canary, &key, limits()?)?
+            .frame()
+            .to_vec();
+    let wrong_vlan = ProviderQinQProbe::new(
+        mac(1)?,
+        [0xff; 6],
+        self::stack(100, 38)?,
+        &canary,
+        &key,
+        limits()?,
+    )?
+    .frame()
+    .to_vec();
+
+    let monitor = ProviderQinQMonitor::new(mac(2)?, &canary, stack, limits()?);
+    let mut link = support::Link::new(Vec::new(), None)?;
+    let id = link.source;
+    for frame in [wrong_dst, wrong_vlan, tampered, probe.frame().to_vec()] {
+        let len = u32::try_from(frame.len())?;
+        link.events.push_back(ReceiveEvent::Frame(support::captured(
+            frame,
+            Some(id),
+            len,
+        )?));
+    }
+    let report = monitor.collect_until(
+        &mut link,
+        &key,
+        &AtomicBool::new(false),
+        Instant::now() + Duration::from_secs(2),
+    )?;
+    assert!(report.arrived());
+    assert_eq!(report.unmatched_packets(), 2);
+    assert_eq!(report.invalid_canaries(), 1);
+    Ok(())
+}

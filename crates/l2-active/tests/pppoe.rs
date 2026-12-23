@@ -273,3 +273,142 @@ fn push_tag(output: &mut Vec<u8>, kind: u16, value: &[u8]) -> Result<(), Box<dyn
     output.extend_from_slice(value);
     Ok(())
 }
+
+fn encode_pado_tags(tags: &[u8]) -> Result<Vec<u8>, Box<dyn Error>> {
+    let mut payload = vec![0x11, 0x07, 0, 0];
+    payload.extend_from_slice(&u16::try_from(tags.len())?.to_be_bytes());
+    payload.extend_from_slice(tags);
+    let ethernet = EthernetFrame {
+        destination: source()?.bytes(),
+        source: access_concentrator()?.bytes(),
+        vlan_tags: Vec::new(),
+        field: FrameField::EtherType(0x8863),
+        payload: &payload,
+        padding: &[],
+    };
+    let mut wire = vec![0; 14 + payload.len()];
+    l2_core::encode(&ethernet, &mut wire)?;
+    Ok(wire)
+}
+
+#[test]
+fn pado_tag_handling() -> Result<(), Box<dyn Error>> {
+    let probe = probe(None)?;
+    // Unknown vendor tag + two non-matching Service-Name tags (keeps first) + End-Of-List at end
+    let mut tags = Vec::new();
+    push_tag(&mut tags, 0x0105, &[0xde, 0xad])?;
+    push_tag(&mut tags, 0x0101, b"first-alt")?;
+    push_tag(&mut tags, 0x0101, b"second-alt")?;
+    push_tag(&mut tags, 0x0102, b"ac-west")?;
+    push_tag(&mut tags, 0x0103, &HOST_UNIQ)?;
+    push_tag(&mut tags, 0x0000, &[])?;
+    let valid = encode_pado_tags(&tags)?;
+    let len = u32::try_from(valid.len())?;
+
+    let mut link = support::Link::new(
+        vec![
+            ReceiveEvent::Frame(support::captured(
+                valid.clone(),
+                Some(support::identity()?),
+                len,
+            )?),
+            // Exact duplicate is ignored without incrementing unmatched_packets
+            ReceiveEvent::Frame(support::captured(valid, Some(support::identity()?), len)?),
+            ReceiveEvent::TimedOut,
+        ],
+        Some(0),
+    )?;
+    let report = probe.run(&mut link, &AtomicBool::new(false))?;
+    assert_eq!(report.status(), PppoeDiscoveryStatus::Observed);
+    assert_eq!(report.observations().len(), 1);
+    assert_eq!(report.unmatched_packets(), 0);
+    assert_eq!(
+        report
+            .observations()
+            .first()
+            .ok_or("missing offer")?
+            .advertisement()
+            .service_name(),
+        b"first-alt"
+    );
+    Ok(())
+}
+
+#[test]
+fn pado_malformed_tags() -> Result<(), Box<dyn Error>> {
+    let probe = probe(None)?;
+
+    // 1. Non-empty End-Of-List tag
+    let mut bad_eol = Vec::new();
+    push_tag(&mut bad_eol, 0x0101, b"managed-service")?;
+    push_tag(&mut bad_eol, 0x0102, b"ac")?;
+    push_tag(&mut bad_eol, 0x0103, &HOST_UNIQ)?;
+    push_tag(&mut bad_eol, 0x0000, &[1])?;
+
+    // 2. Trailing tag after End-Of-List
+    let mut trailing_eol = Vec::new();
+    push_tag(&mut trailing_eol, 0x0101, b"managed-service")?;
+    push_tag(&mut trailing_eol, 0x0102, b"ac")?;
+    push_tag(&mut trailing_eol, 0x0103, &HOST_UNIQ)?;
+    push_tag(&mut trailing_eol, 0x0000, &[])?;
+    push_tag(&mut trailing_eol, 0x0105, &[1])?;
+
+    // 3. Duplicate AC-Name tag
+    let mut dup_ac = Vec::new();
+    push_tag(&mut dup_ac, 0x0101, b"managed-service")?;
+    push_tag(&mut dup_ac, 0x0102, b"ac1")?;
+    push_tag(&mut dup_ac, 0x0102, b"ac2")?;
+    push_tag(&mut dup_ac, 0x0103, &HOST_UNIQ)?;
+
+    // 4. Empty AC-Name tag
+    let mut empty_ac = Vec::new();
+    push_tag(&mut empty_ac, 0x0101, b"managed-service")?;
+    push_tag(&mut empty_ac, 0x0102, b"")?;
+    push_tag(&mut empty_ac, 0x0103, &HOST_UNIQ)?;
+
+    // 5. Duplicate Host-Uniq
+    let mut dup_host = Vec::new();
+    push_tag(&mut dup_host, 0x0101, b"managed-service")?;
+    push_tag(&mut dup_host, 0x0102, b"ac")?;
+    push_tag(&mut dup_host, 0x0103, &HOST_UNIQ)?;
+    push_tag(&mut dup_host, 0x0103, &HOST_UNIQ)?;
+
+    // 6. More than 32 tags (30 unknown + 3 required = 33)
+    let mut too_many = Vec::new();
+    push_tag(&mut too_many, 0x0101, b"managed-service")?;
+    push_tag(&mut too_many, 0x0102, b"ac")?;
+    push_tag(&mut too_many, 0x0103, &HOST_UNIQ)?;
+    for _ in 0..30 {
+        push_tag(&mut too_many, 0x0105, &[])?;
+    }
+
+    let mut events = Vec::new();
+    for raw_tags in [bad_eol, trailing_eol, dup_ac, empty_ac, dup_host, too_many] {
+        let frame = encode_pado_tags(&raw_tags)?;
+        let len = u32::try_from(frame.len())?;
+        events.push(ReceiveEvent::Frame(support::captured(
+            frame,
+            Some(support::identity()?),
+            len,
+        )?));
+    }
+    events.push(ReceiveEvent::TimedOut);
+
+    let mut link = support::Link::new(events, Some(0))?;
+    let report = probe.run(&mut link, &AtomicBool::new(false))?;
+    assert_eq!(report.status(), PppoeDiscoveryStatus::NoOffer);
+    assert_eq!(report.unmatched_packets(), 6);
+
+    for (error, needle) in [
+        (PppoeDiscoveryPlanError::ZeroHostUnique, "nonzero"),
+        (PppoeDiscoveryPlanError::ServiceNameTooLong, "Service-Name"),
+        (
+            PppoeDiscoveryPlanError::TooManyExpectedAccessConcentrators,
+            "allowlist",
+        ),
+    ] {
+        assert!(error.to_string().contains(needle));
+        assert!(error.source().is_none());
+    }
+    Ok(())
+}

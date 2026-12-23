@@ -195,3 +195,202 @@ fn pvst_rejects_reserved_duplicate_or_oversized_matrices() -> Result<(), Box<dyn
     }
     Ok(())
 }
+
+#[test]
+fn mstp_plan_bounds() -> Result<(), Box<dyn Error>> {
+    let one_u8 = NonZeroU8::MIN;
+    let one_u16 = NonZeroU16::MIN;
+    let lim = limits()?;
+    for bad_name in [&b""[..], &[b'A'; 33][..], &b"BAD\x01NAME"[..]] {
+        assert!(matches!(
+            MstpProbe::new(
+                mac(1)?,
+                mac(2)?,
+                mac(3)?,
+                bad_name,
+                0,
+                [0; 16],
+                0,
+                0,
+                one_u16,
+                one_u8,
+                one_u8,
+                lim
+            ),
+            Err(ExtendedStpError::InvalidRegionName)
+        ));
+    }
+    assert!(matches!(
+        MstpProbe::new(
+            mac(1)?,
+            mac(2)?,
+            mac(3)?,
+            b"REG",
+            0,
+            [0; 16],
+            0,
+            0,
+            NonZeroU16::new(0x1000).ok_or("0x1000")?,
+            one_u8,
+            one_u8,
+            lim,
+        ),
+        Err(ExtendedStpError::InvalidControlField)
+    ));
+    assert!(matches!(
+        MstpProbe::new(
+            mac(1)?,
+            mac(2)?,
+            mac(3)?,
+            b"REG",
+            0,
+            [0; 16],
+            0,
+            0,
+            one_u16,
+            one_u8,
+            NonZeroU8::new(3).ok_or("3")?,
+            Limits::new(Duration::from_millis(200), 16, 4096)?,
+        ),
+        Err(ExtendedStpError::ScheduleExceedsTimeout)
+    ));
+    Ok(())
+}
+
+#[test]
+fn mstp_decode_rejections() -> Result<(), Box<dyn Error>> {
+    let one_u8 = NonZeroU8::MIN;
+    let one_u16 = NonZeroU16::MIN;
+    let lim = limits()?;
+    let probe = MstpProbe::new(
+        mac(1)?,
+        mac(2)?,
+        mac(3)?,
+        b"REGION-A",
+        5,
+        [0xaa; 16],
+        10,
+        5,
+        one_u16,
+        one_u8,
+        one_u8,
+        lim,
+    )?;
+    assert!(!format!("{probe:?}").contains("digest"));
+
+    let wrong_rev = MstpProbe::new(
+        mac(4)?,
+        mac(2)?,
+        mac(3)?,
+        b"REGION-A",
+        6,
+        [0xaa; 16],
+        10,
+        5,
+        one_u16,
+        one_u8,
+        one_u8,
+        lim,
+    )?
+    .frame()
+    .to_vec();
+    let mut bad_v3_len = MstpProbe::new(
+        mac(4)?,
+        mac(2)?,
+        mac(3)?,
+        b"REGION-A",
+        5,
+        [0xaa; 16],
+        10,
+        5,
+        one_u16,
+        one_u8,
+        one_u8,
+        lim,
+    )?
+    .frame()
+    .to_vec();
+    // Ethernet (14) + LLC (3) + v3_len offset (36..38) = 53..55
+    bad_v3_len
+        .get_mut(53..55)
+        .ok_or("v3 len")?
+        .copy_from_slice(&65_u16.to_be_bytes());
+
+    let mut events = Vec::new();
+    for frame in [probe.frame().to_vec(), wrong_rev, bad_v3_len] {
+        let len = u32::try_from(frame.len())?;
+        events.push(l2_active::ReceiveEvent::Frame(support::captured(
+            frame,
+            Some(support::identity()?),
+            len,
+        )?));
+    }
+    let mut link = support::Link::new(events, Some(0))?;
+    let report = probe.run(&mut link, &AtomicBool::new(false))?;
+    assert!(report.observations().is_empty());
+    assert_eq!(report.unmatched_packets(), 3);
+    Ok(())
+}
+
+#[test]
+fn pvst_decode_rejections() -> Result<(), Box<dyn Error>> {
+    assert!(matches!(
+        PvstProbe::new(mac(1)?, mac(1)?, &[10], limits()?),
+        Err(ExtendedStpError::AmbiguousIdentity)
+    ));
+    assert!(matches!(
+        PvstProbe::new(
+            mac(1)?,
+            mac(2)?,
+            &[10, 20, 30],
+            Limits::new(Duration::from_millis(200), 16, 4096)?,
+        ),
+        Err(ExtendedStpError::ScheduleExceedsTimeout)
+    ));
+
+    let probe = PvstProbe::new(mac(1)?, mac(2)?, &[10], limits()?)?;
+    // Peer advertising VLAN 20 (outside matrix) and peer whose origin TLV disagrees with bridge ext
+    let other_vlan = PvstProbe::new(mac(4)?, mac(2)?, &[20], limits()?)?
+        .frames()
+        .first()
+        .ok_or("other vlan")?
+        .clone();
+    let mut bad_origin = PvstProbe::new(mac(4)?, mac(2)?, &[10], limits()?)?
+        .frames()
+        .first()
+        .ok_or("base")?
+        .clone();
+    // Origin TLV VLAN is the last 2 bytes of payload: Ethernet (14) + SNAP (8) + BPDU (35) + hdr (4) = 61..63
+    bad_origin
+        .get_mut(61..63)
+        .ok_or("origin vlan")?
+        .copy_from_slice(&11_u16.to_be_bytes());
+    let self_echo = probe.frames().first().ok_or("self")?.clone();
+
+    let mut events = Vec::new();
+    for frame in [self_echo, other_vlan, bad_origin] {
+        let len = u32::try_from(frame.len())?;
+        events.push(l2_active::ReceiveEvent::Frame(support::captured(
+            frame,
+            Some(support::identity()?),
+            len,
+        )?));
+    }
+    let mut link = support::Link::new(events, Some(0))?;
+    let report = probe.run(&mut link, &AtomicBool::new(false))?;
+    assert!(report.observations().is_empty());
+    assert_eq!(report.unmatched_packets(), 3);
+
+    for (error, needle) in [
+        (ExtendedStpError::InvalidSendCount, "sends"),
+        (ExtendedStpError::ScheduleExceedsTimeout, "timeout"),
+        (ExtendedStpError::InvalidRegionName, "ASCII"),
+        (ExtendedStpError::InvalidControlField, "nonzero"),
+        (ExtendedStpError::AmbiguousIdentity, "distinct"),
+        (ExtendedStpError::InvalidVlanMatrix, "VLANs"),
+    ] {
+        assert!(error.to_string().contains(needle));
+        assert!(error.source().is_none());
+    }
+    Ok(())
+}

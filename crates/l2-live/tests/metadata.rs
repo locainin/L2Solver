@@ -19,3 +19,14 @@ fn live_timestamp_preserves_microsecond_precision() -> Result<(), Box<dyn std::e
     assert!(metadata::timestamp(i64::MAX, 0).is_err());
     Ok(())
 }
+
+#[test]
+fn last_representable_microsecond() -> Result<(), Box<dyn std::error::Error>> {
+    // The whole seconds fit in both cases, only the final fraction overflows
+    assert_eq!(
+        metadata::timestamp(18_446_744_073_709, 551_615)?.ticks(),
+        u64::MAX
+    );
+    assert!(metadata::timestamp(18_446_744_073_709, 551_616).is_err());
+    Ok(())
+}

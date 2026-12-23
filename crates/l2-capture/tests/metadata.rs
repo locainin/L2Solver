@@ -12,6 +12,8 @@ fn pcapng_constants_keep_wire_meaning() {
 
 #[test]
 fn fcs_lengths_accept_protocol_boundaries() -> Result<(), MetadataError> {
+    assert_eq!(FcsStatus::Unknown.length(), None);
+    assert_eq!(FcsStatus::Absent.length(), None);
     let shortest = FcsStatus::present(1)?;
     let longest = FcsStatus::present(MAX_FCS_LENGTH)?;
 

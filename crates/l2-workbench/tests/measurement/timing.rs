@@ -110,3 +110,127 @@ fn resolution_offset_not_silently_normalized() -> Result<(), Box<dyn Error>> {
     assert_eq!(report.clock_mismatches, 1);
     Ok(())
 }
+
+#[test]
+fn clock_resolution_limits() -> Result<(), Box<dyn Error>> {
+    use l2_workbench::measurement::MeasurementError;
+    let id = "é".repeat(64);
+    let scope = "s".repeat(256);
+    let base = Clock::new(&id, &scope, 2, 127, i64::MIN)?;
+    for invalid in [
+        Clock {
+            id: format!("{id}x"),
+            ..base.clone()
+        },
+        Clock {
+            scope: format!("{scope}x"),
+            ..base.clone()
+        },
+        Clock {
+            id: String::new(),
+            ..base.clone()
+        },
+        Clock {
+            scope: String::new(),
+            ..base.clone()
+        },
+        Clock {
+            id: "a\nb".into(),
+            ..base.clone()
+        },
+        Clock {
+            scope: "a\0b".into(),
+            ..base.clone()
+        },
+        Clock {
+            radix: 8,
+            ..base.clone()
+        },
+        Clock {
+            exponent: 128,
+            ..base.clone()
+        },
+    ] {
+        // Callers can supply a modified public clock after construction
+        assert!(matches!(
+            measure_timing(&[
+                sample(1, base.clone(), Some(0)),
+                sample(2, invalid, Some(1))
+            ]),
+            Err(MeasurementError::InvalidClock)
+        ));
+    }
+    Ok(())
+}
+
+#[test]
+fn strict_packet_order() -> Result<(), Box<dyn Error>> {
+    use l2_workbench::measurement::MeasurementError;
+    let clock = clock("a", "s")?;
+    for (a, b) in [(0, 1), (1, 0), (1, 1), (3, 2)] {
+        assert!(matches!(
+            measure_timing(&[
+                sample(a, clock.clone(), None),
+                sample(b, clock.clone(), None)
+            ]),
+            Err(MeasurementError::InvalidPacketOrder)
+        ));
+    }
+    Ok(())
+}
+
+#[test]
+fn full_series_equal_ticks() -> Result<(), Box<dyn Error>> {
+    use l2_workbench::measurement::MeasurementError;
+    assert!(matches!(
+        measure_timing(&[]),
+        Err(MeasurementError::InvalidTimingSeries)
+    ));
+    let clock = clock("a", "s")?;
+    let mut samples: Vec<_> = (1..=4096)
+        .map(|n| sample(n, clock.clone(), Some(u64::MAX)))
+        .collect();
+    let report = measure_timing(&samples)?;
+    assert_eq!(report.intervals.len(), 4095);
+    for (interval, from) in report.intervals.iter().zip(1..) {
+        assert_eq!((interval.from_packet, interval.to_packet), (from, from + 1));
+        assert_eq!(
+            (interval.status, interval.delta_ticks),
+            (IntervalStatus::Measured, Some(0))
+        );
+    }
+    samples.push(sample(4097, clock, None));
+    assert!(matches!(
+        measure_timing(&samples),
+        Err(MeasurementError::InvalidTimingSeries)
+    ));
+    Ok(())
+}
+
+#[test]
+fn local_interval_resume() -> Result<(), Box<dyn Error>> {
+    let a = clock("clock", "one")?;
+    let b = Clock::new("clock", "one", 2, 6, 0)?;
+    let c = clock("other", "two")?;
+    let report = measure_timing(&[
+        sample(1, a, Some(1)),
+        sample(3, b, Some(2)),
+        sample(7, c.clone(), Some(0)),
+        sample(8, c, Some(u64::MAX)),
+    ])?;
+    assert!(!report.comparable);
+    assert_eq!((report.scope_mismatches, report.clock_mismatches), (1, 1));
+    assert_eq!(
+        report
+            .intervals
+            .iter()
+            .map(|i| (i.status, i.delta_ticks))
+            .collect::<Vec<_>>(),
+        [
+            (IntervalStatus::ClockMismatch, None),
+            (IntervalStatus::ScopeMismatch, None),
+            (IntervalStatus::Measured, Some(u64::MAX))
+        ]
+    );
+    Ok(())
+}

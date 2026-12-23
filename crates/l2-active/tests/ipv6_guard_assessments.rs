@@ -360,3 +360,265 @@ fn state_mutating_assessments_reject_timeouts_shorter_than_cleanup_interval()
     );
     Ok(())
 }
+
+#[test]
+fn ra_guard_validation() -> Result<(), Box<dyn Error>> {
+    let prefix: Ipv6Addr = "2001:db8:1234::".parse()?;
+    let link_local: Ipv6Addr = "fe80::1".parse()?;
+    for bad_len in [0_u8, 129] {
+        assert!(matches!(
+            RaGuardAssessment::new(
+                mac(1)?,
+                link_local,
+                prefix,
+                bad_len,
+                Duration::from_secs(30),
+                Duration::from_secs(60),
+                Duration::from_secs(30),
+                limits()?,
+            ),
+            Err(RaGuardPlanError::InvalidPrefix)
+        ));
+    }
+    for bad_prefix in ["fe80::", "::", "ff02::"] {
+        assert!(matches!(
+            RaGuardAssessment::new(
+                mac(1)?,
+                link_local,
+                bad_prefix.parse()?,
+                64,
+                Duration::from_secs(30),
+                Duration::from_secs(60),
+                Duration::from_secs(30),
+                limits()?,
+            ),
+            Err(RaGuardPlanError::InvalidPrefix)
+        ));
+    }
+    assert!(matches!(
+        RaGuardAssessment::new(
+            mac(1)?,
+            link_local,
+            prefix,
+            64,
+            Duration::from_secs(u64::from(u16::MAX) + 1),
+            Duration::from_secs(60),
+            Duration::from_secs(30),
+            limits()?,
+        ),
+        Err(RaGuardPlanError::RouterLifetimeOverflow)
+    ));
+    assert!(matches!(
+        RaGuardAssessment::new(
+            mac(1)?,
+            link_local,
+            prefix,
+            64,
+            Duration::from_secs(30),
+            Duration::from_secs(u64::from(u32::MAX) + 1),
+            Duration::from_secs(30),
+            limits()?,
+        ),
+        Err(RaGuardPlanError::PrefixLifetimeOverflow)
+    ));
+
+    let full = ra_guard("fe80::1", "2001:db8::", 60, 30, limits()?)?;
+    let mut link = support::Link::new(Vec::new(), Some(0))?;
+    let summary = full.run(&mut link, &AtomicBool::new(false))?;
+    assert_eq!(
+        (summary.sent_packets(), summary.cleanup_transmitted()),
+        (3, true)
+    );
+    assert_eq!(
+        link.sent.as_slice(),
+        [
+            full.standard_frame(),
+            full.extension_header_frame(),
+            full.withdrawal_frame()
+        ]
+    );
+    Ok(())
+}
+
+#[test]
+fn ra_guard_error_display() {
+    for (error, needle) in [
+        (RaGuardPlanError::InvalidSource, "link-local"),
+        (RaGuardPlanError::InvalidPrefix, "prefix"),
+        (RaGuardPlanError::InvalidLifetime, "lifetime"),
+        (RaGuardPlanError::PrefixLifetimeOverflow, "32-bit"),
+        (RaGuardPlanError::RouterLifetimeOverflow, "16-bit"),
+        (RaGuardPlanError::ScheduleExceedsTimeout, "timeout"),
+    ] {
+        assert!(error.to_string().contains(needle));
+        assert!(error.source().is_none());
+    }
+}
+
+#[test]
+fn dhcpv6_shield_validation() -> Result<(), Box<dyn Error>> {
+    let client = Dhcpv6ClientTransaction::new([1, 2, 3], &[0, 3, 0, 1, 2, 0, 0, 0, 0, 2], 7)?;
+    let server_duid = [0, 3, 0, 1, 2, 0, 0, 0, 0, 1];
+    let offered: Ipv6Addr = "2001:db8::20".parse()?;
+    let (pref, valid, lim) = (Duration::from_secs(30), Duration::from_secs(60), limits()?);
+
+    assert!(matches!(
+        Dhcpv6ClientTransaction::new([1, 2, 3], &[1; 129], 1),
+        Err(Dhcpv6ShieldError::InvalidDuid)
+    ));
+    assert!(matches!(
+        Dhcpv6ShieldAssessment::new(
+            Dhcpv6ServerMessage::Reply,
+            client.clone(),
+            mac(1)?,
+            "fe80::1".parse()?,
+            &[],
+            mac(2)?,
+            "fe80::2".parse()?,
+            offered,
+            pref,
+            valid,
+            lim,
+        ),
+        Err(Dhcpv6ShieldError::InvalidDuid)
+    ));
+    for (s_mac, s_ip, c_mac, c_ip) in [
+        (1, "2001:db8::1", 2, "fe80::2"),
+        (1, "fe80::1", 2, "2001:db8::2"),
+        (1, "fe80::1", 2, "fe80::1"),
+        (1, "fe80::1", 1, "fe80::2"),
+    ] {
+        assert!(matches!(
+            Dhcpv6ShieldAssessment::new(
+                Dhcpv6ServerMessage::Reply,
+                client.clone(),
+                mac(s_mac)?,
+                s_ip.parse()?,
+                &server_duid,
+                mac(c_mac)?,
+                c_ip.parse()?,
+                offered,
+                pref,
+                valid,
+                lim,
+            ),
+            Err(Dhcpv6ShieldError::InvalidEndpoint)
+        ));
+    }
+    for bad_offer in ["fe80::9", "::", "::1", "ff02::1", "::ffff:192.0.2.1"] {
+        assert!(matches!(
+            Dhcpv6ShieldAssessment::new(
+                Dhcpv6ServerMessage::Reply,
+                client.clone(),
+                mac(1)?,
+                "fe80::1".parse()?,
+                &server_duid,
+                mac(2)?,
+                "fe80::2".parse()?,
+                bad_offer.parse()?,
+                pref,
+                valid,
+                lim,
+            ),
+            Err(Dhcpv6ShieldError::InvalidOfferedAddress)
+        ));
+    }
+    Ok(())
+}
+
+#[test]
+fn dhcpv6_shield_reply_type() -> Result<(), Box<dyn Error>> {
+    let client = Dhcpv6ClientTransaction::new([1, 2, 3], &[0, 3, 0, 1, 2, 0, 0, 0, 0, 2], 7)?;
+    let reply = Dhcpv6ShieldAssessment::new(
+        Dhcpv6ServerMessage::Reply,
+        client,
+        mac(1)?,
+        "fe80::1".parse()?,
+        &[0, 3, 0, 1, 2, 0, 0, 0, 0, 1],
+        mac(2)?,
+        "fe80::2".parse()?,
+        "2001:db8::20".parse()?,
+        Duration::from_secs(30),
+        Duration::from_secs(60),
+        limits()?,
+    )?;
+    let eth = l2_core::decode(reply.frame())?;
+    let udp = UdpPacket::new_checked(Ipv6Packet::new_checked(eth.payload)?.payload())?;
+    assert_eq!(udp.payload().first().copied(), Some(7));
+    Ok(())
+}
+
+#[test]
+fn dhcpv6_shield_error_display() {
+    for (error, needle) in [
+        (Dhcpv6ShieldError::ZeroTransaction, "zero"),
+        (Dhcpv6ShieldError::InvalidDuid, "DUID"),
+        (Dhcpv6ShieldError::InvalidEndpoint, "link-local"),
+        (Dhcpv6ShieldError::InvalidOfferedAddress, "unicast"),
+        (Dhcpv6ShieldError::InvalidLifetime, "lifetime"),
+        (Dhcpv6ShieldError::LengthOverflow, "overflowed"),
+    ] {
+        assert!(error.to_string().contains(needle));
+        assert!(error.source().is_none());
+    }
+}
+
+#[test]
+fn neighbor_override_validation() -> Result<(), Box<dyn Error>> {
+    let obs: Ipv6Addr = "2001:db8::1".parse()?;
+    let tgt: Ipv6Addr = "2001:db8::2".parse()?;
+
+    for (o, t) in [
+        (obs, obs),
+        (Ipv6Addr::LOCALHOST, tgt),
+        (obs, Ipv6Addr::UNSPECIFIED),
+    ] {
+        assert!(matches!(
+            NeighborOverrideAssessment::new(mac(1)?, o, 64, t, mac(2)?, mac(3)?, limits()?),
+            Err(NeighborOverrideError::InvalidAddress)
+        ));
+    }
+    for bad_prefix in [0_u8, 129] {
+        assert!(matches!(
+            NeighborOverrideAssessment::new(
+                mac(1)?,
+                obs,
+                bad_prefix,
+                tgt,
+                mac(2)?,
+                mac(3)?,
+                limits()?
+            ),
+            Err(NeighborOverrideError::InvalidPrefix)
+        ));
+    }
+    assert!(matches!(
+        NeighborOverrideAssessment::new(mac(1)?, obs, 128, tgt, mac(2)?, mac(3)?, limits()?),
+        Err(NeighborOverrideError::TargetOffLink)
+    ));
+    for (o_m, c_m, l_m) in [(1, 1, 3), (1, 2, 1)] {
+        assert!(matches!(
+            NeighborOverrideAssessment::new(
+                mac(o_m)?,
+                obs,
+                64,
+                tgt,
+                mac(c_m)?,
+                mac(l_m)?,
+                limits()?
+            ),
+            Err(NeighborOverrideError::InvalidIdentity)
+        ));
+    }
+    for (error, needle) in [
+        (NeighborOverrideError::InvalidAddress, "IPv6"),
+        (NeighborOverrideError::InvalidPrefix, "prefix"),
+        (NeighborOverrideError::TargetOffLink, "on-link"),
+        (NeighborOverrideError::InvalidIdentity, "MACs"),
+        (NeighborOverrideError::ScheduleExceedsTimeout, "timeout"),
+    ] {
+        assert!(error.to_string().contains(needle));
+        assert!(error.source().is_none());
+    }
+    Ok(())
+}

@@ -234,3 +234,25 @@ fn policy_limits_are_bounded() -> TestResult {
     ));
     Ok(())
 }
+
+#[test]
+fn ssid_length_counts_raw_octets() -> TestResult {
+    for length in [0, 33] {
+        assert!(matches!(
+            WirelessNetworkPolicy::new(vec![0xff; length]),
+            Err(AuditError::InvalidPolicy(_))
+        ));
+    }
+    let network = WirelessNetworkPolicy::new(vec![0xff; 32])?;
+    assert!(matches!(
+        network.clone().with_allowed_channels(vec![0, 1]),
+        Err(AuditError::InvalidPolicy(_))
+    ));
+    let network = network.with_allowed_channels(vec![6, 1, 6])?;
+    WirelessPolicy::new(vec![network.clone()])?;
+    assert!(matches!(
+        WirelessPolicy::new(vec![network.clone(), network]),
+        Err(AuditError::InvalidPolicy(_))
+    ));
+    Ok(())
+}

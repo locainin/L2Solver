@@ -1,5 +1,7 @@
 use super::common::{ethernet, observed, status};
-use l2_discovery::{FingerprintStatus, Protocol, fingerprint};
+use l2_discovery::{
+    FingerprintStatus, IdentityRole, NetworkAddress, Protocol, discover, fingerprint,
+};
 
 pub fn ipv4_udp(
     source_port: u16,
@@ -45,7 +47,18 @@ fn recognizes_dhcp_and_hsrp_ports() {
     observed(&ethernet(0x0800, &dhcp), Protocol::Dhcp);
     let hsrp_body = hsrp_payload(0, 0, 16);
     let hsrp = ipv4_udp(1985, 1985, 28, 48, 0, &hsrp_body);
-    observed(&ethernet(0x0800, &hsrp), Protocol::Hsrp);
+    // Only version two suppresses the router identity
+    let router = discover(&ethernet(0x0800, &hsrp));
+    assert_eq!(router.map(|r| r.fingerprint.protocol), Some(Protocol::Hsrp));
+    assert_eq!(
+        router
+            .and_then(|r| r.identity)
+            .map(|id| (id.role, id.address)),
+        Some((
+            IdentityRole::FirstHopRouter,
+            Some(NetworkAddress::Ipv4([192, 0, 2, 1]))
+        ))
+    );
     let hsrp_ipv6_port = ipv4_udp(2029, 1985, 28, 48, 0, &hsrp_body);
     observed(&ethernet(0x0800, &hsrp_ipv6_port), Protocol::Hsrp);
 }

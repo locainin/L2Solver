@@ -228,3 +228,151 @@ fn preserves_snaplen_and_unknown_options() -> TestResult {
     assert_eq!((opts.len(), opts.first().ok_or("opt")?.code), (1, 99));
     Ok(())
 }
+
+#[test]
+fn short_fixed_fields_rejected() -> TestResult {
+    // Each block has a matching trailer but lacks the final word of its fixed body
+    for (ty, body_len) in [(1, 4), (2, 16), (3, 0), (6, 16)] {
+        let mut reader = open(cap(&[
+            shb_idb(BE, 64, &[]),
+            block(BE, ty, &vec![0; body_len]),
+            simple_packet(BE, &[42], 1),
+        ]))?;
+        assert!(
+            matches!(reader.next_packet(), Err(Error::InvalidBlockLength { block_type, length })
+            if block_type == ty && usize::try_from(length)? == body_len + 12),
+            "block {ty}"
+        );
+        assert!(matches!(reader.next_packet(), Err(Error::ReaderTerminated)));
+    }
+    Ok(())
+}
+
+#[test]
+fn simple_packet_padding() {
+    for bytes in [&[][..], &[1, 2, 3, 4, 5, 6, 7, 8]] {
+        let capture = cap(&[shb_idb(LE, 3, &[]), simple_packet(LE, bytes, 9)]);
+        assert!(matches!(
+            next_res(capture),
+            Err(Error::InvalidBlockLength { block_type: 3, .. })
+        ));
+    }
+}
+
+#[test]
+fn invalid_interface_options() -> TestResult {
+    for code in [0, 13] {
+        let mut reader = open(shb_idb(LE, 64, &[(code, &[7])]))?;
+        let error = reader
+            .next_packet()
+            .err()
+            .ok_or("accepted invalid interface option")?;
+        if code == 0 {
+            assert!(matches!(
+                error,
+                Error::InvalidOptionLength {
+                    block_type: 1,
+                    code: 0,
+                    length: 1,
+                    expected: Some(0),
+                    ..
+                }
+            ));
+        } else {
+            assert!(matches!(error, Error::UnsupportedFcsLength { bits: 7 }));
+        }
+        assert_eq!(reader.interface_descriptions(), []);
+        assert!(matches!(reader.next_packet(), Err(Error::ReaderTerminated)));
+    }
+    Ok(())
+}
+
+#[test]
+fn section_resets_interface_limit() -> TestResult {
+    let mut capture = section_header(LE, -1);
+    capture.extend(interface(LE, 64, &[]).repeat(64));
+    capture.extend(enhanced_packet(LE, 63, 1, &[42], 1, &[]));
+    capture.extend(section_header(BE, -1));
+    capture.extend(interface(BE, 64, &[]).repeat(65));
+    let mut reader = open(capture)?;
+    assert_eq!(first_frame(&mut reader)?.metadata().interface().index, 63);
+    assert!(matches!(
+        reader.next_packet(),
+        Err(Error::InterfaceLimitExceeded { limit: 64 })
+    ));
+    assert_eq!(reader.interface_descriptions().len(), 64);
+    assert_eq!(
+        reader
+            .interface_descriptions()
+            .last()
+            .ok_or("missing interface")?
+            .id
+            .section,
+        1
+    );
+    assert!(matches!(reader.next_packet(), Err(Error::ReaderTerminated)));
+    Ok(())
+}
+
+#[test]
+fn invalid_block_length() -> TestResult {
+    for length in [8_u32, 13] {
+        let mut capture = section_header(BE, -1);
+        capture.extend(6_u32.to_be_bytes());
+        capture.extend(length.to_be_bytes());
+        let end = u64::try_from(capture.len())?;
+        capture.extend([0xaa; 16]);
+        let mut input = Cursor::new(capture);
+        let error = PcapNgReader::new(&mut input)?
+            .next_packet()
+            .err()
+            .ok_or("accepted invalid length")?;
+        assert!(matches!(
+            (length, error),
+            (
+                8,
+                Error::InvalidBlockLength {
+                    block_type: 6,
+                    length: 8
+                }
+            ) | (
+                13,
+                Error::BlockLengthNotAligned {
+                    block_type: 6,
+                    length: 13
+                }
+            )
+        ));
+        assert_eq!(input.position(), end);
+    }
+    Ok(())
+}
+
+#[test]
+fn missing_section_vs_truncated() {
+    assert!(matches!(
+        open(Vec::new()),
+        Err(Error::UnexpectedEof {
+            section: "PCAPNG section header",
+            expected: 28,
+            received: 0
+        })
+    ));
+    let magic = [0x0a, 0x0d, 0x0d, 0x0a];
+    assert!(matches!(
+        CaptureSource::new(&magic[..3]),
+        Err(Error::UnexpectedEof {
+            section: "capture format prefix",
+            expected: 4,
+            received: 3
+        })
+    ));
+    assert!(matches!(
+        CaptureSource::new(&magic[..]),
+        Err(Error::UnexpectedEof {
+            section: "PCAPNG block header",
+            expected: 8,
+            received: 4
+        })
+    ));
+}

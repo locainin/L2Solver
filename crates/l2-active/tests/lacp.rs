@@ -134,3 +134,180 @@ fn rejects_unbounded_or_identical_profiles() -> Result<(), Box<dyn Error>> {
     );
     Ok(())
 }
+
+#[test]
+fn lacp_participant_bounds() -> Result<(), Box<dyn Error>> {
+    use l2_active::lacp::LacpError;
+
+    for (sys_prio, key, port_prio, port) in [(0, 7, 1, 1), (1, 0, 1, 1), (1, 7, 0, 1), (1, 7, 1, 0)]
+    {
+        assert!(matches!(
+            LacpParticipant::new(sys_prio, mac(1)?, key, port_prio, port, state()),
+            Err(LacpError::InvalidParticipant)
+        ));
+    }
+
+    let cases = [
+        (
+            LacpState::new(true, false, false, false, false, false, false, false),
+            0x01,
+        ),
+        (
+            LacpState::new(false, true, false, false, false, false, false, false),
+            0x02,
+        ),
+        (
+            LacpState::new(false, false, true, false, false, false, false, false),
+            0x04,
+        ),
+        (
+            LacpState::new(false, false, false, true, false, false, false, false),
+            0x08,
+        ),
+        (
+            LacpState::new(false, false, false, false, true, false, false, false),
+            0x10,
+        ),
+        (
+            LacpState::new(false, false, false, false, false, true, false, false),
+            0x20,
+        ),
+        (
+            LacpState::new(false, false, false, false, false, false, true, false),
+            0x40,
+        ),
+        (
+            LacpState::new(false, false, false, false, false, false, false, true),
+            0x80,
+        ),
+    ];
+    for (flag, expected) in cases {
+        assert_eq!(flag.raw(), expected);
+    }
+    Ok(())
+}
+
+#[test]
+fn lacp_schedule_errors() -> Result<(), Box<dyn Error>> {
+    use l2_active::lacp::LacpError;
+
+    let one = NonZeroU8::MIN;
+    for bad_interval in [
+        Duration::from_millis(99),
+        Duration::from_millis(1001),
+        Duration::from_nanos(100_000_001),
+    ] {
+        assert!(matches!(
+            LacpProbe::new(
+                mac(1)?,
+                participant(1, 1)?,
+                participant(2, 2)?,
+                0,
+                one,
+                bad_interval,
+                limits()?
+            ),
+            Err(LacpError::InvalidInterval)
+        ));
+    }
+    assert!(matches!(
+        LacpProbe::new(
+            mac(1)?,
+            participant(1, 1)?,
+            participant(2, 2)?,
+            0,
+            NonZeroU8::new(4).ok_or("four")?,
+            Duration::from_millis(200),
+            limits()?,
+        ),
+        Err(LacpError::InvalidSchedule)
+    ));
+    for (error, needle) in [
+        (LacpError::IdenticalParticipants, "distinct"),
+        (LacpError::InvalidParticipant, "nonzero"),
+        (LacpError::InvalidInterval, "milliseconds"),
+        (LacpError::InvalidSchedule, "budget"),
+    ] {
+        assert!(error.to_string().contains(needle));
+        assert!(error.source().is_none());
+    }
+    let encode_err = LacpError::Encode(l2_core::EncodeError::BufferTooShort {
+        needed: 124,
+        available: 10,
+    });
+    assert!(encode_err.to_string().contains("LACPDU"));
+    assert!(encode_err.source().is_some());
+    Ok(())
+}
+
+#[test]
+fn lacp_decode_rejections() -> Result<(), Box<dyn Error>> {
+    let local = LacpProbe::new(
+        mac(1)?,
+        participant(1, 1)?,
+        participant(2, 2)?,
+        0,
+        NonZeroU8::MIN,
+        Duration::from_millis(100),
+        limits()?,
+    )?;
+    let peer = LacpProbe::new(
+        mac(2)?,
+        participant(2, 2)?,
+        participant(1, 1)?,
+        0,
+        NonZeroU8::MIN,
+        Duration::from_millis(100),
+        limits()?,
+    )?;
+    let base = peer.frame().to_vec();
+
+    // Self-echo
+    let self_echo = local.frame().to_vec();
+    // Truncated payload
+    let mut short = base.clone();
+    short.pop();
+    // Wrong version
+    let mut bad_version = base.clone();
+    *bad_version.get_mut(15).ok_or("version")? = 2;
+    // Nonzero actor reserved byte (payload offset 19 -> frame offset 33)
+    let mut actor_rsv = base.clone();
+    *actor_rsv.get_mut(33).ok_or("actor reserved")? = 1;
+    // Wrong partner TLV length (payload offset 23 -> frame offset 37)
+    let mut partner_len = base.clone();
+    *partner_len.get_mut(37).ok_or("partner len")? = 19;
+    // Nonzero collector reserved / terminator tail (payload offset 46 -> frame offset 60)
+    let mut tail_rsv = base.clone();
+    *tail_rsv.get_mut(60).ok_or("tail reserved")? = 1;
+    // Zero actor port (payload offset 16..18 -> frame offset 30..32)
+    let mut zero_port = base;
+    zero_port
+        .get_mut(30..32)
+        .ok_or("actor port")?
+        .copy_from_slice(&[0, 0]);
+
+    let mut events = Vec::new();
+    for frame in [
+        self_echo,
+        short,
+        bad_version,
+        actor_rsv,
+        partner_len,
+        tail_rsv,
+        zero_port,
+    ] {
+        let len = u32::try_from(frame.len())?;
+        events.push(ReceiveEvent::Frame(support::captured(
+            frame,
+            Some(support::identity()?),
+            len,
+        )?));
+    }
+    events.push(ReceiveEvent::TimedOut);
+
+    let mut link = support::Link::new(events, Some(0))?;
+    let report = local.run(&mut link, &AtomicBool::new(false))?;
+    assert!(report.observations().is_empty());
+    assert_eq!(report.unmatched_packets(), 7);
+    Ok(())
+}
