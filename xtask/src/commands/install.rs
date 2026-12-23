@@ -63,6 +63,23 @@ pub(super) fn run(
     Ok(())
 }
 
+pub(super) fn uninstall(install_root: Option<&Path>) -> Result<(), Box<dyn std::error::Error>> {
+    let bin_dir = resolve_bin_directory(
+        install_root,
+        env::var_os("CARGO_HOME").as_ref(),
+        env::var_os("HOME").as_ref(),
+    )?;
+    let removed = uninstall_binaries(&bin_dir, expected_binaries())?;
+    if removed.is_empty() {
+        println!("no L2Solver binaries found in {}", bin_dir.display());
+    } else {
+        for path in &removed {
+            println!("removed {}", path.display());
+        }
+    }
+    Ok(())
+}
+
 const fn expected_binaries() -> &'static [&'static str] {
     BINARIES
 }
@@ -199,6 +216,28 @@ fn install_binaries(
         installed.push(destination);
     }
     Ok(installed)
+}
+
+fn uninstall_binaries(
+    bin_dir: &Path,
+    names: &[&str],
+) -> Result<Vec<PathBuf>, Box<dyn std::error::Error>> {
+    let mut removed = Vec::new();
+    for name in names {
+        let path = bin_dir.join(name);
+        match fs::symlink_metadata(&path) {
+            Ok(meta) if meta.is_dir() => {
+                return Err(format!("refusing to remove directory {}", path.display()).into());
+            }
+            Ok(_) => {
+                fs::remove_file(&path)?;
+                removed.push(path);
+            }
+            Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+            Err(error) => return Err(error.into()),
+        }
+    }
+    Ok(removed)
 }
 
 fn atomic_copy_executable(

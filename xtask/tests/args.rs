@@ -20,6 +20,19 @@ fn parses_each_maintenance_command() {
                 root: Some(PathBuf::from("/tmp/l2solver-root")),
             },
         ),
+        (vec!["uninstall"], Command::Uninstall { root: None }),
+        (
+            vec!["uninstall", "--root", "/tmp/l2solver-root"],
+            Command::Uninstall {
+                root: Some(PathBuf::from("/tmp/l2solver-root")),
+            },
+        ),
+        (
+            vec!["uninstall", "--root=/tmp/l2solver-root"],
+            Command::Uninstall {
+                root: Some(PathBuf::from("/tmp/l2solver-root")),
+            },
+        ),
         (vec!["fuzz-smoke"], Command::FuzzSmoke),
         (vec!["fuzz-release"], Command::FuzzRelease),
         (vec!["mutate"], Command::Mutate),
@@ -64,16 +77,18 @@ fn unknown_nonunicode_args_panic_free() {
 }
 
 #[test]
-fn install_rejects_invalid_options() {
-    for arguments in [
-        vec!["install", "--root"],
-        vec!["install", "--root", ""],
-        vec!["install", "--root="],
-        vec!["install", "--unknown"],
-        vec!["install", "/tmp/l2solver-root"],
-        vec!["install", "--root", "/tmp/a", "extra"],
-    ] {
-        assert!(matches!(parse(arguments), Err(ParseError::Usage(_))));
+fn install_and_uninstall_reject_invalid_options() {
+    for subcommand in ["install", "uninstall"] {
+        for arguments in [
+            vec![subcommand, "--root"],
+            vec![subcommand, "--root", ""],
+            vec![subcommand, "--root="],
+            vec![subcommand, "--unknown"],
+            vec![subcommand, "/tmp/l2solver-root"],
+            vec![subcommand, "--root", "/tmp/a", "extra"],
+        ] {
+            assert!(matches!(parse(arguments), Err(ParseError::Usage(_))));
+        }
     }
 }
 
@@ -82,6 +97,7 @@ fn usage_describes_the_public_commands() {
     let text = usage();
     assert!(text.contains("cargo xtask check"));
     assert!(text.contains("cargo xtask install"));
+    assert!(text.contains("cargo xtask uninstall"));
     assert!(text.contains("cargo xtask package-review <N>"));
 }
 

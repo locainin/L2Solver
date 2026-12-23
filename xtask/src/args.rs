@@ -11,6 +11,7 @@ pub enum Command {
     Help,
     Check,
     Install { root: Option<PathBuf> },
+    Uninstall { root: Option<PathBuf> },
     FuzzSmoke,
     FuzzRelease,
     Mutate,
@@ -40,7 +41,7 @@ impl std::error::Error for ParseError {}
 /// Public command usage text
 #[must_use]
 pub const fn usage() -> &'static str {
-    "Usage:\n  cargo xtask check\n  cargo xtask install [--root <DIR>]\n  cargo xtask fuzz-smoke\n  cargo xtask fuzz-release\n  cargo xtask mutate\n  cargo xtask profile\n  cargo xtask corpus-minimize\n  cargo xtask package-review <N>"
+    "Usage:\n  cargo xtask check\n  cargo xtask install [--root <DIR>]\n  cargo xtask uninstall [--root <DIR>]\n  cargo xtask fuzz-smoke\n  cargo xtask fuzz-release\n  cargo xtask mutate\n  cargo xtask profile\n  cargo xtask corpus-minimize\n  cargo xtask package-review <N>"
 }
 
 /// Parse `cargo xtask` arguments after the executable name
@@ -62,6 +63,9 @@ where
         [command, rest @ ..] if command == "install" => Ok(Command::Install {
             root: Some(parse_root_option("install", rest)?),
         }),
+        [command, rest @ ..] if command == "uninstall" => Ok(Command::Uninstall {
+            root: Some(parse_root_option("uninstall", rest)?),
+        }),
         [command, number] if command == "package-review" => parse_review(number),
         [command, ..] if command == "package-review" => Err(ParseError::Usage(String::from(
             "package-review accepts exactly one review number",
@@ -77,6 +81,7 @@ fn parse_single(value: &OsString) -> Result<Command, ParseError> {
         "-h" | "--help" | "help" => Ok(Command::Help),
         "check" => Ok(Command::Check),
         "install" => Ok(Command::Install { root: None }),
+        "uninstall" => Ok(Command::Uninstall { root: None }),
         "fuzz-smoke" => Ok(Command::FuzzSmoke),
         "fuzz-release" => Ok(Command::FuzzRelease),
         "mutate" => Ok(Command::Mutate),
