@@ -50,10 +50,12 @@ pub fn mac_address(value: &str) -> Result<MacAddress, String> {
         let Some(part) = parts.next() else {
             return Err("MAC address requires six hexadecimal octets".into());
         };
-        if part.len() != 2 {
+        let &[high, low] = part.as_bytes() else {
             return Err("MAC address requires two digits per octet".into());
-        }
-        *byte = u8::from_str_radix(part, 16).map_err(|_| "invalid hexadecimal MAC address")?;
+        };
+        let high = hex_nibble(high).ok_or("invalid hexadecimal MAC address")?;
+        let low = hex_nibble(low).ok_or("invalid hexadecimal MAC address")?;
+        *byte = (high << 4) | low;
     }
     if parts.next().is_some() {
         return Err("MAC address requires six hexadecimal octets".into());
@@ -91,16 +93,10 @@ pub(super) fn stp_region(value: &str) -> Result<String, String> {
 }
 
 pub(super) fn hex_16(value: &str) -> Result<[u8; 16], String> {
-    if value.len() != 32 {
-        return Err("digest requires exactly 32 hexadecimal digits".into());
-    }
-    let mut bytes = [0_u8; 16];
-    for (index, byte) in bytes.iter_mut().enumerate() {
-        let offset = index * 2;
-        *byte = u8::from_str_radix(&value[offset..offset + 2], 16)
-            .map_err(|_| "digest contains invalid hexadecimal digits")?;
-    }
-    Ok(bytes)
+    let bytes = decode_hex(value, 16, 16, "digest")?;
+    bytes
+        .try_into()
+        .map_err(|_| "digest requires exactly 32 hexadecimal digits".into())
 }
 
 pub(super) fn hex_3(value: &str) -> Result<[u8; 3], String> {
@@ -229,10 +225,19 @@ pub(super) fn dcbx_application(
 }
 
 fn parse_u16_auto(value: &str) -> Result<u16, String> {
-    value
-        .strip_prefix("0x")
-        .map_or_else(|| value.parse::<u16>(), |hex| u16::from_str_radix(hex, 16))
-        .map_err(|_| "invalid 16-bit protocol value".into())
+    if let Some(hex) = value.strip_prefix("0x") {
+        if !hex.is_empty() && hex.bytes().all(|byte| byte.is_ascii_hexdigit()) {
+            return u16::from_str_radix(hex, 16)
+                .map_err(|_| "invalid 16-bit protocol value".into());
+        }
+        return Err("invalid 16-bit protocol value".into());
+    }
+    if !value.is_empty() && value.bytes().all(|byte| byte.is_ascii_digit()) {
+        return value
+            .parse::<u16>()
+            .map_err(|_| "invalid 16-bit protocol value".into());
+    }
+    Err("invalid 16-bit protocol value".into())
 }
 
 pub(super) fn pagp_learn(value: &str) -> Result<l2_active::pagp::PagpLearnCapability, String> {
