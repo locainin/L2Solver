@@ -281,3 +281,118 @@ fn preparation_and_run_failures_keep_their_error_and_cleanup_details() -> Result
     }
     Ok(())
 }
+
+#[test]
+fn close_error_and_fatal_stop_reasons_stop_remaining_phases() -> Result<(), Box<dyn Error>> {
+    let budget = Limits::new(Duration::from_secs(1), 10, 1_000)?;
+    let ok_report = report(&[arp_fixture::REMOTE_MAC], Some(PreSendUsage::new(0, 0)))?;
+    let mut reports = VecDeque::from([ok_report]);
+    let mut calls = 0;
+    let with_close_error = engine::run(
+        budget,
+        Instant::now() + Duration::from_secs(1),
+        &AtomicBool::new(false),
+        |_, _, _| {
+            calls += 1;
+            reports.pop_front().map_or_else(
+                || Attempt::Failure {
+                    stage: FailureStage::Open,
+                    error: io::Error::other("unexpected extra attempt"),
+                    close_error: None,
+                },
+                |report| Attempt::Report {
+                    report,
+                    close_error: Some(io::Error::other("close failed")),
+                },
+            )
+        },
+    );
+    assert_eq!(calls, 1);
+    assert!(matches!(
+        with_close_error.test,
+        Step::Skipped(SkipReason::PreviousFailure)
+    ));
+    assert!(matches!(
+        with_close_error.after,
+        Step::Skipped(SkipReason::PreviousFailure)
+    ));
+
+    // InterfaceDown and BackendDeadline stop subsequent phases even after send acceptance
+    for event in [ReceiveEvent::InterfaceDown, ReceiveEvent::BackendTimedOut] {
+        let mut link = arp_fixture::Link::new(vec![event], Some(0))?;
+        let phase_report = arp_fixture::probe(Some(arp_fixture::REMOTE_MAC), 10, 1_000)?
+            .run(&mut link, &AtomicBool::new(false))?;
+        let (phase_calls, result) = run_single_report(phase_report)?;
+        assert_eq!(phase_calls, 1);
+        assert!(matches!(
+            result.test,
+            Step::Skipped(SkipReason::PreviousFailure)
+        ));
+        assert!(matches!(
+            result.after,
+            Step::Skipped(SkipReason::PreviousFailure)
+        ));
+    }
+    Ok(())
+}
+
+#[test]
+fn pre_cancelled_or_expired_engine_skips_all_phases_without_executing() -> Result<(), Box<dyn Error>>
+{
+    let budget = Limits::new(Duration::from_secs(1), 10, 1_000)?;
+    let mut calls = 0;
+    let cancelled_result = engine::run(
+        budget,
+        Instant::now() + Duration::from_secs(1),
+        &AtomicBool::new(true),
+        |_, _, _| {
+            calls += 1;
+            Attempt::Failure {
+                stage: FailureStage::Prepare,
+                error: io::Error::other("should not run"),
+                close_error: None,
+            }
+        },
+    );
+    assert_eq!(calls, 0);
+    assert!(matches!(
+        cancelled_result.before,
+        Step::Skipped(SkipReason::Cancelled)
+    ));
+    assert!(matches!(
+        cancelled_result.test,
+        Step::Skipped(SkipReason::Cancelled)
+    ));
+    assert!(matches!(
+        cancelled_result.after,
+        Step::Skipped(SkipReason::Cancelled)
+    ));
+
+    let expired_result = engine::run(
+        budget,
+        Instant::now(),
+        &AtomicBool::new(false),
+        |_, _, _| {
+            calls += 1;
+            Attempt::Failure {
+                stage: FailureStage::Prepare,
+                error: io::Error::other("should not run"),
+                close_error: None,
+            }
+        },
+    );
+    assert_eq!(calls, 0);
+    assert!(matches!(
+        expired_result.before,
+        Step::Skipped(SkipReason::Deadline)
+    ));
+    assert!(matches!(
+        expired_result.test,
+        Step::Skipped(SkipReason::Deadline)
+    ));
+    assert!(matches!(
+        expired_result.after,
+        Step::Skipped(SkipReason::Deadline)
+    ));
+    Ok(())
+}

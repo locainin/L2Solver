@@ -131,3 +131,159 @@ fn structured_quality_reports_unknown_loss_and_exact_retained_bytes()
     assert!(!text.contains('\u{1b}'));
     Ok(())
 }
+
+#[test]
+fn quality_codes_only_redacts_all_diagnostic_messages_and_cleanup() -> Result<(), Box<dyn StdError>>
+{
+    let limits = Limits::new(Duration::from_millis(20), 8, 1024)?;
+    let mut link = MockLink::listen([])?;
+    link.receive_error = Some(|| io::Error::new(io::ErrorKind::PermissionDenied, "SECRET-TX"));
+    link.loss_error = Some(|| io::Error::new(io::ErrorKind::NotFound, "SECRET-LOSS"));
+    link.backlog_error = Some(|| io::Error::new(io::ErrorKind::TimedOut, "SECRET-BACKLOG"));
+    link.pre_send = None;
+    let report = StpMonitor::new(limits).run(&mut link, &AtomicBool::new(false))?;
+    let close = io::Error::new(io::ErrorKind::Interrupted, "SECRET-CLOSE");
+
+    let value = serde_json::to_value(report_common::QualityView::codes_only(
+        report.summary(),
+        Some(&close),
+    ))?;
+    let serialized = value.to_string();
+    for secret in ["SECRET-TX", "SECRET-LOSS", "SECRET-BACKLOG", "SECRET-CLOSE"] {
+        assert!(
+            !serialized.contains(secret),
+            "leaked {secret}: {serialized}"
+        );
+    }
+    for (pointer, expected) in [
+        ("/transport_error/code", json!("permission_denied")),
+        ("/transport_error/message", json!("permission_denied")),
+        ("/loss_error/code", json!("not_found")),
+        ("/loss_error/message", json!("not_found")),
+        ("/backlog_error/code", json!("timeout")),
+        ("/backlog_error/message", json!("timeout")),
+        ("/cleanup/confirmed", json!(false)),
+        ("/cleanup/error", json!("cancelled")),
+    ] {
+        assert_eq!(value.pointer(pointer), Some(&expected), "{pointer}");
+    }
+    Ok(())
+}
+
+#[test]
+fn send_modes_cover_burst_interface_down_and_truncation() -> Result<(), Box<dyn StdError>> {
+    let limits = Limits::new(Duration::from_millis(20), 8, 1024)?;
+    let probe = l2_active::ArpProbe::new(
+        l2_onpath::MacAddress::new([2, 0, 0, 0, 0, 1])?,
+        std::net::Ipv4Addr::new(192, 0, 2, 10),
+        std::net::Ipv4Addr::new(192, 0, 2, 20),
+        None,
+        limits,
+    )?;
+
+    // InterfaceDown after accepted send satisfies BurstOrInterfaceDown(3) but not Burst(3)
+    let mut down_link = MockLink::new([l2_active::ReceiveEvent::InterfaceDown])?;
+    let down_report = probe.run(&mut down_link, &AtomicBool::new(false))?;
+    assert!(report_common::complete(
+        down_report.summary(),
+        SendMode::BurstOrInterfaceDown(3),
+        None
+    ));
+    assert!(!report_common::complete(
+        down_report.summary(),
+        SendMode::Burst(3),
+        None
+    ));
+
+    // InterfaceDown with zero accepted sends fails BurstOrInterfaceDown
+    let mut unsent_down = MockLink::new([l2_active::ReceiveEvent::InterfaceDown])?;
+    unsent_down.send_error = Some(|| io::Error::from(io::ErrorKind::BrokenPipe));
+    let unsent_report = probe.run(&mut unsent_down, &AtomicBool::new(false))?;
+    assert!(!report_common::complete(
+        unsent_report.summary(),
+        SendMode::BurstOrInterfaceDown(1),
+        None
+    ));
+    assert_eq!(
+        report_common::acceptance(unsent_report.summary()),
+        "unconfirmed"
+    );
+
+    // Truncated packet breaks completeness even when capture loss and backlog are clean
+    let truncated_meta = l2_capture::CaptureMetadata::new(
+        l2_capture::InterfaceId {
+            section: 0,
+            index: 5,
+        },
+        128,
+        None,
+        None,
+        l2_capture::Direction::Inbound,
+        None,
+        l2_capture::FcsStatus::Absent,
+    )
+    .with_linux_interface(crate::test_support::identity()?);
+    let truncated_frame = l2_capture::CapturedFrame::new(vec![0_u8; 60], truncated_meta)?;
+    let mut trunc_link = MockLink::new([l2_active::ReceiveEvent::Frame(truncated_frame)])?;
+    let trunc_report = probe.run(&mut trunc_link, &AtomicBool::new(false))?;
+    assert!(!report_common::complete(
+        trunc_report.summary(),
+        SendMode::Single,
+        None
+    ));
+    Ok(())
+}
+
+#[test]
+fn report_common_labels_cover_neighbor_and_stop_reason_variants() {
+    assert_eq!(report_common::expected_match_label(Some(true)), "yes");
+    assert_eq!(report_common::expected_match_label(Some(false)), "no");
+    assert_eq!(report_common::expected_match_label(None), "not specified");
+
+    assert_eq!(
+        report_common::neighbor_evidence(l2_active::NeighborStatus::Inconclusive, true),
+        Evidence::Inconclusive
+    );
+    assert_eq!(
+        report_common::neighbor_evidence(l2_active::NeighborStatus::UnexpectedIdentity, false),
+        Evidence::Findings
+    );
+    assert_eq!(
+        report_common::neighbor_evidence(l2_active::NeighborStatus::Observed, true),
+        Evidence::Findings
+    );
+    assert_eq!(
+        report_common::neighbor_evidence(l2_active::NeighborStatus::Observed, false),
+        Evidence::Observed
+    );
+    assert_eq!(
+        report_common::neighbor_status_name(l2_active::NeighborStatus::Observed),
+        "observed"
+    );
+    assert_eq!(
+        report_common::neighbor_status_name(l2_active::NeighborStatus::UnexpectedIdentity),
+        "unexpected_identity"
+    );
+    assert_eq!(
+        report_common::neighbor_status_name(l2_active::NeighborStatus::Inconclusive),
+        "inconclusive"
+    );
+
+    for (reason, expected) in [
+        (l2_active::StopReason::Deadline, "deadline"),
+        (l2_active::StopReason::BackendDeadline, "backend_deadline"),
+        (l2_active::StopReason::Cancelled, "cancelled"),
+        (l2_active::StopReason::InterfaceDown, "interface_down"),
+        (l2_active::StopReason::PacketLimit, "packet_limit"),
+        (l2_active::StopReason::ByteLimit, "byte_limit"),
+        (l2_active::StopReason::ObservationLimit, "observation_limit"),
+        (l2_active::StopReason::TransportError, "transport_error"),
+        (l2_active::StopReason::BackendViolation, "backend_violation"),
+        (
+            l2_active::StopReason::AccountingUnavailable,
+            "accounting_unavailable",
+        ),
+    ] {
+        assert_eq!(report_common::stop_name(reason), expected);
+    }
+}
