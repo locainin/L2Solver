@@ -494,6 +494,6 @@ def test_history_preserves_baseline(tmp_path, monkeypatch):
     ],
     ids=["zero-length-pcapng", "mismatched-trailer-pcapng", "truncated-classic-pcap"],
 )
-def test_iter_packets_rejects_malformed_bounds(bad_data):
+def test_iter_packets_malformed(bad_data):
     with pytest.raises(ValueError):
         list(iter_packets(bad_data))
