@@ -115,12 +115,18 @@ fn parse_reason(bytes: &[u8]) -> Result<ReasonBody<'_>, ManagementError> {
     })
 }
 
-fn parse_action(bytes: &[u8]) -> Result<ActionBody<'_>, ManagementError> {
-    require(bytes, 2, "action header")?;
+const fn parse_action(bytes: &[u8]) -> Result<ActionBody<'_>, ManagementError> {
+    let [category, action, payload @ ..] = bytes else {
+        return Err(ManagementError::truncated_body(
+            "action header",
+            2,
+            bytes.len(),
+        ));
+    };
     Ok(ActionBody {
-        category: read_byte(bytes, 0, "action category")?,
-        action: read_byte(bytes, 1, "action code")?,
-        payload: tail(bytes, 2, "action payload")?,
+        category: *category,
+        action: *action,
+        payload,
     })
 }
 
@@ -147,13 +153,6 @@ fn tail<'a>(
     bytes
         .get(offset..)
         .ok_or_else(|| ManagementError::truncated_body(context, offset, bytes.len()))
-}
-
-fn read_byte(bytes: &[u8], offset: usize, context: &'static str) -> Result<u8, ManagementError> {
-    bytes
-        .get(offset)
-        .copied()
-        .ok_or_else(|| ManagementError::truncated_body(context, offset + 1, bytes.len()))
 }
 
 fn read_u16(bytes: &[u8], offset: usize, context: &'static str) -> Result<u16, ManagementError> {
