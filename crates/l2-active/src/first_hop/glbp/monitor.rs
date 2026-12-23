@@ -4,7 +4,7 @@ use std::{sync::atomic::AtomicBool, time::Instant};
 
 use crate::{
     ActiveLink, Limits, RunError,
-    session::{collect_bounded, deadline_for},
+    session::{CollectAction, collect_bounded_with, deadline_for},
 };
 
 use super::{
@@ -62,20 +62,18 @@ impl GlbpMonitor {
     ) -> Result<GlbpReport, RunError> {
         let mut malformed_packets = 0_u32;
         let collected =
-            collect_bounded(
-                link,
-                self.limits,
-                cancelled,
-                deadline,
-                |frame| match wire::classify(frame.bytes(), self.group) {
-                    Candidate::Claim(claim) => Some(GlbpObservation { frame, claim }),
+            collect_bounded_with(link, self.limits, cancelled, deadline, |frame, _| {
+                match wire::classify(frame.bytes(), self.group) {
+                    Candidate::Claim(claim) => {
+                        CollectAction::Retain(GlbpObservation { frame, claim })
+                    }
                     Candidate::Malformed => {
                         malformed_packets = malformed_packets.saturating_add(1);
-                        None
+                        CollectAction::Ignore
                     }
-                    Candidate::Unmatched => None,
-                },
-            )?;
+                    Candidate::Unmatched => CollectAction::Unmatched,
+                }
+            })?;
         Ok(GlbpReport {
             observations: collected.observations,
             malformed_packets,
