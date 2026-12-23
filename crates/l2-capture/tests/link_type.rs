@@ -2,23 +2,24 @@ use l2_capture::{CaptureMetadata, InterfaceId, LinkType};
 
 #[test]
 fn maps_datalinks_and_bounds_unknown() {
-    assert_eq!(LinkType::from_raw(1), LinkType::Ethernet);
-    assert_eq!(LinkType::from_raw(105), LinkType::Ieee80211);
-    assert_eq!(LinkType::from_raw(113), LinkType::LinuxSll);
-    assert_eq!(LinkType::from_raw(127), LinkType::Ieee80211Radiotap);
-    assert_eq!(LinkType::from_raw(276), LinkType::LinuxSll2);
-    assert_eq!(LinkType::from_raw(u16::MAX), LinkType::Unknown(u16::MAX));
-
-    assert_eq!(LinkType::Ethernet.raw(), 1);
-    assert_eq!(LinkType::Ieee80211.raw(), 105);
-    assert_eq!(LinkType::LinuxSll.raw(), 113);
-    assert_eq!(LinkType::Ieee80211Radiotap.raw(), 127);
-    assert_eq!(LinkType::LinuxSll2.raw(), 276);
-    assert_eq!(LinkType::Unknown(0x1234).raw(), 0x1234);
+    for (raw, kind, label) in [
+        (1, LinkType::Ethernet, "Ethernet"),
+        (105, LinkType::Ieee80211, "IEEE 802.11"),
+        (113, LinkType::LinuxSll, "Linux cooked SLL"),
+        (127, LinkType::Ieee80211Radiotap, "IEEE 802.11 Radiotap"),
+        (276, LinkType::LinuxSll2, "Linux cooked SLL2"),
+        (u16::MAX, LinkType::Unknown(u16::MAX), "unknown (65535)"),
+    ] {
+        assert_eq!(LinkType::from(raw), kind);
+        assert_eq!(u16::from(kind), raw);
+        assert_eq!(kind.to_string(), label);
+    }
 }
 
 #[test]
 fn unknown_link_type_not_ethernet() {
+    assert!(LinkType::Ethernet.is_ethernet());
+    assert_eq!(LinkType::Unknown(101).name(), "unknown");
     assert!(LinkType::Ethernet.is_supported());
     assert!(LinkType::Ieee80211.is_supported());
     assert!(LinkType::LinuxSll.is_supported());

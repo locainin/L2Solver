@@ -83,5 +83,9 @@ fn adapts_frame_only_backend() -> Result<(), Box<dyn Error>> {
         Some(LinkEvent::Frame(frame)) if frame.bytes() == [0x11, 0x22]
     ));
     assert!(link.next_event()?.is_none());
+    let summary = link.collection_summary();
+    assert_eq!(summary.sections, 0);
+    assert_eq!(summary.authority(), l2_capture::CollectionAuthority::Absent);
+    assert_eq!(summary.enhanced_packet_packets_dropped, None);
     Ok(())
 }

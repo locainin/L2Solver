@@ -249,6 +249,13 @@ fn rejects_mismatched_and_lossy_metadata() -> TestResult {
 
 #[test]
 fn config_snaplen_and_timestamps() -> TestResult {
+    assert!(matches!(
+        InterfaceConfig::new(65_536, US, 0, UNK_F),
+        Err(WriterError::InvalidSnaplen {
+            snaplen: 65_536,
+            maximum: 65_535
+        })
+    ));
     let (fcs, bin) = (FcsStatus::present(4)?, TimestampResolution::binary(10)?);
     let c = InterfaceConfig::new(64, bin, -7, fcs)?;
     assert_eq!(
@@ -398,5 +405,130 @@ fn rejects_invalid_writer_limits_and_streams_past_spool_ceiling() -> TestResult 
     w.finish()?;
     assert!(w.bytes_written() > 64 * 1024 * 1024);
     assert_eq!(w.packet_count(), 1_025);
+    Ok(())
+}
+
+#[test]
+fn interface_identity_survives_rejected_frame_and_retry() -> TestResult {
+    let identity = LinuxInterfaceIdentity::new(11, 12, 13, 14, 15)?;
+    let mut writer = vec_writer(MAX)?;
+    let config = cfg(UNK_F)?.with_linux_interface(identity);
+    assert_eq!(config.linux_interface(), Some(identity));
+    writer.add_interface(SRC, config)?;
+    let before = writer.bytes_written();
+    let frame = pkt(&[1, 2], UNK_D, UNK_F)?;
+    assert!(matches!(
+        writer.write_frame(&frame),
+        Err(WriterError::LinuxInterfaceIdentityMismatch)
+    ));
+    assert_eq!((writer.bytes_written(), writer.packet_count()), (before, 0));
+    let corrected = CapturedFrame::new(
+        frame.bytes().to_vec(),
+        frame.metadata().clone().with_linux_interface(identity),
+    )?;
+    writer.write_frame(&corrected)?;
+    writer.finish()?;
+    let saved = decode_only(writer.into_inner())?;
+    assert_eq!(saved.metadata().linux_interface(), Some(identity));
+    assert_eq!(saved.bytes(), [1, 2]);
+    Ok(())
+}
+
+#[test]
+fn reusing_packet_buffer_drops_old_payload_and_flags() -> TestResult {
+    let mut writer = vec_writer(MAX)?;
+    writer.add_interface(SRC, cfg(UNK_F)?)?;
+    let large = pkt(&vec![0xaa; 65_535], Direction::Inbound, UNK_F)?;
+    writer.write_frame(&large)?;
+    writer.write_frame(&pkt(&[7], UNK_D, UNK_F)?)?;
+    writer.finish()?;
+    let mut reader = PcapNgReader::new(Cursor::new(writer.into_inner()))?;
+    let first = reader.next_packet()?.ok_or("missing first packet")?;
+    assert_eq!(first.bytes(), large.bytes());
+    assert_eq!(first.metadata().direction(), Direction::Inbound);
+    let last = reader.next_packet()?.ok_or("missing last packet")?;
+    assert_eq!(last.bytes(), [7]);
+    assert_eq!(last.metadata().direction(), UNK_D);
+    assert_eq!(reader.next_packet()?, None);
+    Ok(())
+}
+
+#[test]
+fn partial_packet_write_preserves_committed_counts() -> TestResult {
+    let config = cfg(UNK_F)?;
+    let packet = pkt(&[1], UNK_D, UNK_F)?;
+    let mut complete = vec_writer(MAX)?;
+    complete.add_interface_and_write_frame(SRC, config, &packet)?;
+    let committed = complete.bytes_written();
+    let mut writer = PcapNgWriter::new(
+        FailingWriter {
+            bytes: Vec::new(),
+            remaining: usize::try_from(committed)? + 1,
+        },
+        MAX,
+    )?;
+    writer.add_interface(SRC, config)?;
+    writer.write_frame(&packet)?;
+    assert!(matches!(
+        writer.write_frame(&packet),
+        Err(WriterError::Io(_))
+    ));
+    assert_eq!(
+        (
+            writer.bytes_written(),
+            writer.packet_count(),
+            writer.interface_count()
+        ),
+        (committed, 1, 1)
+    );
+    assert!(matches!(
+        writer.write_frame(&packet),
+        Err(WriterError::Terminated)
+    ));
+    assert!(matches!(writer.finish(), Err(WriterError::Terminated)));
+    assert_eq!(
+        u64::try_from(writer.into_inner().bytes.len())?,
+        committed + 1
+    );
+    Ok(())
+}
+
+#[test]
+fn rejected_registration_keeps_last_interface_usable() -> TestResult {
+    let mut writer = vec_writer(MAX)?;
+    let config = cfg(UNK_F)?;
+    let packet = pkt(&[42], UNK_D, UNK_F)?;
+    let other = InterfaceId { section: 8, ..SRC };
+    assert!(matches!(
+        writer.add_interface_and_write_frame(other, config, &packet),
+        Err(WriterError::UnknownInterface { source: SRC })
+    ));
+    for index in 0..63 {
+        assert_eq!(
+            writer.add_interface(InterfaceId { index, ..other }, config)?,
+            index
+        );
+    }
+    assert_eq!(writer.add_interface(SRC, config)?, 63);
+    let committed = writer.bytes_written();
+    assert!(matches!(
+        writer.add_interface(InterfaceId { index: 63, ..other }, config),
+        Err(WriterError::InterfaceLimitExceeded { limit: 64 })
+    ));
+    assert_eq!(
+        (writer.interface_count(), writer.bytes_written()),
+        (64, committed)
+    );
+    writer.write_frame(&packet)?;
+    writer.finish()?;
+    let saved = decode_only(writer.into_inner())?;
+    assert_eq!(
+        saved.metadata().interface(),
+        InterfaceId {
+            section: 0,
+            index: 63
+        }
+    );
+    assert_eq!(saved.bytes(), [42]);
     Ok(())
 }

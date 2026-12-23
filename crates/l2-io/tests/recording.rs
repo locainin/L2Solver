@@ -88,7 +88,10 @@ fn stops_delivery_after_recording_failure() -> Result<(), Box<dyn Error>> {
     ));
     assert!(matches!(link.next_event(), Err(RecordingError::Terminated)));
     assert!(link.is_terminated());
-    assert_eq!(link.recorder().packets, [] as [std::vec::Vec<u8>; 0]);
+    assert!(matches!(link.recv(), Err(RecordingError::Terminated)));
+    let (remaining, recorder) = link.into_parts();
+    assert_eq!(remaining.pending_events(), 1);
+    assert_eq!(recorder.packets, [] as [std::vec::Vec<u8>; 0]);
     Ok(())
 }
 
@@ -156,4 +159,55 @@ fn recording_errors_source_context() {
 fn new_recording_links_start_nonterminal() {
     let link = RecordingLink::new(FakeLink::default(), TestRecorder::default());
     assert!(!link.is_terminated());
+}
+
+#[test]
+fn source_failure_preserves_commit_prefix_and_unread_tail() -> Result<(), Box<dyn Error>> {
+    let packets = [vec![1], vec![2, 3], vec![1], vec![4]];
+    let interface = InterfaceId {
+        section: 2,
+        index: 7,
+    };
+
+    // Move a control event across every frame boundary, including both ends
+    for split in 0..=packets.len() {
+        let (prefix, tail) = packets.split_at(split);
+        let mut source = FakeLink::default();
+        for bytes in prefix {
+            source.push_rx(frame(bytes)?)?;
+        }
+        source.push_interface_up(interface)?;
+        for bytes in tail {
+            source.push_rx(frame(bytes)?)?;
+        }
+        source.push_shutdown()?;
+
+        let mut link = RecordingLink::new(source, TestRecorder::default());
+        for bytes in prefix {
+            assert_eq!(link.next_event()?, Some(LinkEvent::Frame(frame(bytes)?)));
+        }
+        assert!(matches!(
+            link.recv(),
+            Err(RecordingError::Source(
+                QueueError::ControlEventRequiresEventApi
+            ))
+        ));
+        assert!(link.is_terminated());
+        assert!(matches!(link.next_event(), Err(RecordingError::Terminated)));
+        assert!(matches!(link.recv(), Err(RecordingError::Terminated)));
+
+        // Recovery must expose the original control event and every unread frame
+        let (mut remaining, recorder) = link.into_parts();
+        assert_eq!(recorder.packets, prefix);
+        assert_eq!(
+            remaining.next_event()?,
+            Some(LinkEvent::InterfaceUp(interface))
+        );
+        for bytes in tail {
+            assert_eq!(remaining.recv()?, Some(frame(bytes)?));
+        }
+        assert_eq!(remaining.next_event()?, Some(LinkEvent::Shutdown));
+        assert_eq!(remaining.next_event()?, None);
+    }
+    Ok(())
 }
