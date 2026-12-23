@@ -10,7 +10,7 @@ use l2_active::{ActiveLink, Limits, PreSendUsage, ReceiveEvent};
 use l2_capture::{
     CaptureMetadata, CapturedFrame, Direction, FcsStatus, InterfaceId, LinuxInterfaceIdentity,
 };
-use l2_onpath::MacAddress;
+use l2_core::MacAddress;
 
 use super::{
     ActiveOutcome, BROADCAST_MAC, CanaryExpectation, CanaryMonitor, CanaryTx, HelperStage,

@@ -30,7 +30,7 @@ use l2_active::{
     vxlan::{VxlanAuthenticatedStep, VxlanEndpoint, VxlanProbe},
 };
 use l2_canary::Canary;
-use l2_onpath::MacAddress;
+use l2_core::MacAddress;
 
 use crate::{intent::Intent, wire::Reader};
 

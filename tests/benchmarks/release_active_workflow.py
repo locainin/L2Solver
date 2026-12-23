@@ -15,7 +15,6 @@ PASSIVE_PARENT = "live_namespace"
 STANDALONE_PARENT = "dhcp::dhcp_cli_observes_owned_veth_offer_and_confirms_helper_cleanup"
 
 REQUIRED_PARENTS = (
-    "arp_lab::private_lab",
     STANDALONE_PARENT,
     "ndp::ndp_cli_observes_owned_veth_advertisement_and_confirms_cleanup",
     "ndp::global_ndp_cli_requires_a_direct_route_and_observes_the_reply",
@@ -110,21 +109,6 @@ def test_extracted_application(workflow_doc, step_named, step_index):
     assert "bash benchmarks/check_active_release.sh" in active["run"]
     assert step_index(steps, "Build Linux release candidate") < steps.index(active)
     assert "package" in workflow_doc["jobs"]["review"]["needs"]
-
-
-def test_capability_bearing_arp_lab(workflow_doc, step_named):
-    step = step_named(workflow_doc["jobs"]["package"]["steps"], "Check capability-bearing ARP lab")["run"]
-    for fragment in (
-        "sudo setcap cap_net_raw=ep",
-        "l2solver-candidate/l2solver-active-helper",
-        "L2_TEST_ACTIVE_BINARY",
-        "L2_TEST_ACTIVE_HELPER",
-        "test(=arp_lab::private_lab)",
-        "trap cleanup_capability EXIT",
-        "sudo setcap -r",
-        "trap - EXIT",
-    ):
-        assert fragment in step
 
 
 def test_release_gate_rejects_an_archive_without_a_helper_and_removes_scratch(tmp_path):

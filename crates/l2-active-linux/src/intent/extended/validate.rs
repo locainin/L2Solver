@@ -1,6 +1,6 @@
 use std::io;
 
-use l2_onpath::MacAddress;
+use l2_core::MacAddress;
 
 use crate::InterfaceInfo;
 

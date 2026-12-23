@@ -42,7 +42,6 @@ l2-discovery = { path = "../crates/l2-discovery", version = "0.1.0" }
 l2-workbench = { path = "../crates/l2-workbench", version = "0.1.0" }
 l2-engine = { path = "../crates/l2-engine", version = "0.1.0" }
 l2-helper-protocol = { path = "../crates/l2-helper-protocol", version = "0.1.0" }
-l2-onpath = { path = "../crates/l2-onpath", version = "0.1.0" }
 l2-pcap = { path = "../crates/l2-pcap", version = "0.1.0" }
 l2-segmentation = { path = "../crates/l2-segmentation", version = "0.1.0" }
 wifi-codecs = { path = "../crates/wifi-codecs", version = "0.1.0" }
@@ -172,13 +171,6 @@ bench = false
 [[bin]]
 name = "wifi_discovery"
 path = "fuzz_targets/wifi_discovery.rs"
-test = false
-doc = false
-bench = false
-
-[[bin]]
-name = "onpath"
-path = "fuzz_targets/onpath.rs"
 test = false
 doc = false
 bench = false

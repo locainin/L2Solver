@@ -119,7 +119,7 @@ impl InterfaceProbe for IslCanaryRunner<'_> {
         info: &l2_active_linux::InterfaceInfo,
         limits: l2_active::Limits,
     ) -> Result<Self::Plan, Error> {
-        let source = l2_onpath::MacAddress::new(info.mac()).map_err(Error::Address)?;
+        let source = l2_core::MacAddress::new(info.mac()).map_err(Error::Address)?;
         let port_index = std::num::NonZeroU16::new(self.0.port_index).ok_or_else(|| {
             Error::Scope(io::Error::new(
                 io::ErrorKind::InvalidInput,

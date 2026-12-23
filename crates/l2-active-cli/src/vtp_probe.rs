@@ -154,7 +154,7 @@ fn read_snapshot(path: &Path) -> Result<Vec<l2_active::switching::vtp::VtpEthern
 
 #[cfg(target_os = "linux")]
 fn load_snapshot(
-    source: l2_onpath::MacAddress,
+    source: l2_core::MacAddress,
     scope: &VtpScope<'_>,
 ) -> Result<l2_active::switching::vtp::VtpDatabaseSnapshot, Error> {
     require_acknowledgements(
@@ -197,7 +197,7 @@ impl InterfaceProbe for AddRunner<'_> {
         info: &l2_active_linux::InterfaceInfo,
         limits: l2_active::Limits,
     ) -> Result<Self::Plan, Error> {
-        let source = l2_onpath::MacAddress::new(info.mac()).map_err(Error::Address)?;
+        let source = l2_core::MacAddress::new(info.mac()).map_err(Error::Address)?;
         let scope = VtpScope {
             interface: &self.0.interface,
             domain: &self.0.domain,
@@ -314,7 +314,7 @@ impl InterfaceProbe for DeleteRunner<'_> {
         info: &l2_active_linux::InterfaceInfo,
         limits: l2_active::Limits,
     ) -> Result<Self::Plan, Error> {
-        let source = l2_onpath::MacAddress::new(info.mac()).map_err(Error::Address)?;
+        let source = l2_core::MacAddress::new(info.mac()).map_err(Error::Address)?;
         let snapshot = load_snapshot(source, &self.0)?;
         let mode = self.1.map_or(
             l2_active::switching::vtp::VtpDeleteMode::AllUserVlans,

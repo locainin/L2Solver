@@ -1,7 +1,7 @@
 use std::{error::Error, net::Ipv4Addr};
 
 use l2_active::{ArpProbe, Limits};
-use l2_onpath::MacAddress;
+use l2_core::MacAddress;
 
 pub use crate::support::{Link, captured, identity};
 

@@ -4,7 +4,7 @@ use l2_active::{
     mpls::{MplsIcmpEchoProbe, MplsProbeLabels, MplsTcpSynProbe, MplsUdpProbe},
 };
 use l2_canary::{AgentId, AgentKey, Canary, CanaryIdentity, RunId, SessionKey};
-use l2_onpath::MacAddress;
+use l2_core::MacAddress;
 use std::{net::Ipv4Addr, num::NonZeroU16, time::Duration};
 
 fn interface() -> Result<crate::InterfaceInfo, Box<dyn std::error::Error>> {

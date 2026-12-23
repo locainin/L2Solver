@@ -3,7 +3,7 @@
 use std::io;
 
 use l2_capture::LinuxInterfaceIdentity;
-use l2_onpath::MacAddress;
+use l2_core::MacAddress;
 
 pub fn validate_pair(
     control: LinuxInterfaceIdentity,

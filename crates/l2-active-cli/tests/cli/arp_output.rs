@@ -3,7 +3,7 @@ use std::{error::Error as StdError, io, net::Ipv4Addr, sync::atomic::AtomicBool,
 use l2_active::{ArpProbe, Limits, PreSendUsage, ReceiveEvent};
 use l2_active_linux::InterfaceSelector;
 use l2_capture::{CapturedFrame, Direction};
-use l2_onpath::MacAddress;
+use l2_core::MacAddress;
 use serde_json::{Value, json};
 
 use super as output;

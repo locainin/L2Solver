@@ -49,7 +49,7 @@ impl InterfaceProbe for MkaRunner<'_> {
         info: &l2_active_linux::InterfaceInfo,
         limits: l2_active::Limits,
     ) -> Result<Self::Plan, Error> {
-        let source = l2_onpath::MacAddress::new(info.mac()).map_err(Error::Address)?;
+        let source = l2_core::MacAddress::new(info.mac()).map_err(Error::Address)?;
         l2_active::mka::MkaPostureProbe::new(source, limits)
             .map_err(|error| Error::Encoding(io::Error::other(error)))
     }

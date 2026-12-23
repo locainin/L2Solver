@@ -15,7 +15,7 @@ use l2_active::{
     },
     router::{RaGuardAssessment, RaGuardPlanError},
 };
-use l2_onpath::MacAddress;
+use l2_core::MacAddress;
 use smoltcp::wire::{
     Icmpv6Message, Icmpv6Packet, IpAddress, IpProtocol, Ipv6Packet, NdiscNeighborFlags, UdpPacket,
 };

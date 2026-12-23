@@ -1,8 +1,8 @@
 //! Shared LLDP Ethernet frame encoding for active LLDP-MED and DCBX assessments
 
 use l2_codecs::{LldpFrame, Tlv, Validity};
+use l2_core::MacAddress;
 use l2_core::{EthernetFrame, FrameField};
-use l2_onpath::MacAddress;
 
 pub(super) const LLDP_DESTINATION: [u8; 6] = [1, 0x80, 0xc2, 0, 0, 14];
 pub(super) const LLDP_ETHERTYPE: u16 = 0x88cc;

@@ -3,8 +3,8 @@
 use std::{sync::atomic::AtomicBool, time::Instant};
 
 use l2_canary::{ETHER_TYPE, SessionKey, UnverifiedCanary};
+use l2_core::MacAddress;
 use l2_core::{FrameField, TPID_8021Q, VlanTag};
-use l2_onpath::MacAddress;
 
 use crate::{ActiveLink, RunError, RunSummary, session};
 

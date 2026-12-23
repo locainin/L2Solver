@@ -41,7 +41,7 @@ use l2_capture::{
     CaptureMetadata, CapturedFrame, Direction, FcsStatus, InterfaceId, LinuxInterfaceIdentity,
     VlanAuxData,
 };
-use l2_onpath::MacAddress;
+use l2_core::MacAddress;
 use nix::{fcntl::OFlag, poll::PollFlags, unistd::pipe2};
 use std::{
     io,

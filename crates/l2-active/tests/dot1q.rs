@@ -16,8 +16,8 @@ use l2_active::{
     },
 };
 use l2_canary::{AgentId, AgentKey, Canary, CanaryIdentity, RunId, SessionKey};
+use l2_core::MacAddress;
 use l2_core::{EthernetFrame, FrameField, VlanTag};
-use l2_onpath::MacAddress;
 
 fn limits() -> Result<Limits, Box<dyn Error>> {
     Ok(Limits::new(Duration::from_secs(2), 16, 16_384)?)

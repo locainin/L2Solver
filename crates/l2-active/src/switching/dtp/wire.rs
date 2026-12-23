@@ -1,8 +1,8 @@
 //! Decode the version 1 DTP TLV profile with finite work
 
 use l2_codecs::switching::{DtpError, decode_dtp};
+use l2_core::MacAddress;
 use l2_core::{EthernetFrame, FrameField};
-use l2_onpath::MacAddress;
 
 use super::{DtpAdvertisement, DtpEvidence, DtpMalformed, DtpStatus, DtpTrunkType};
 use crate::{

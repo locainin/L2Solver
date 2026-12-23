@@ -1,7 +1,7 @@
 use std::{error::Error, net::Ipv4Addr, time::Duration};
 
 use l2_active::{ArpProbe, Limits, validate_ipv4_target};
-use l2_onpath::MacAddress;
+use l2_core::MacAddress;
 
 use super::fixture::{LOCAL_IP, LOCAL_MAC, TARGET_IP, probe};
 

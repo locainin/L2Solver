@@ -104,20 +104,23 @@ fn foundation_rejects_indirect_io_dependency() -> Result<(), Box<dyn Error>> {
 }
 
 #[test]
-fn onpath_helper_dependency_rejected() -> Result<(), Box<dyn Error>> {
+fn audit_helper_dependency_rejected() -> Result<(), Box<dyn Error>> {
     let json = metadata(&[
         package(
             "l2-audit",
-            &dependency("l2-helper-protocol", false, None, None),
+            &format!(
+                "{}, {}",
+                dependency("l2-helper-protocol", false, None, None),
+                dependency("l2-helper", false, None, None),
+            ),
         ),
-        package("l2-onpath", &dependency("l2-helper", false, None, None)),
         empty_package("l2-helper-protocol"),
         empty_package("l2-helper"),
     ])?;
     let error = validate_metadata(&json)
         .err()
-        .ok_or_else(|| std::io::Error::other("onpath must not reach helper"))?;
-    forbidden(error, "l2-onpath", "l2-helper")
+        .ok_or_else(|| std::io::Error::other("audit must not reach helper"))?;
+    forbidden(error, "l2-audit", "l2-helper")
 }
 
 #[test]

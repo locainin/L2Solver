@@ -1,7 +1,7 @@
 use std::{io, net::Ipv6Addr};
 
 use l2_active::{Limits, NdpPlanError, NdpProbe, dhcpv6::Dhcpv6Probe, router::RouterProbe};
-use l2_onpath::MacAddress;
+use l2_core::MacAddress;
 
 use super::{Ipv6Assignment, NdpInterfaceInfo};
 

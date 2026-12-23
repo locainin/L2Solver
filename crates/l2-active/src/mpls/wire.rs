@@ -2,7 +2,7 @@
 
 use l2_codecs::mpls::{MPLS_DEFAULT_MAX_DEPTH, MPLS_LABEL_LEN, MplsError, decode_mpls_stack};
 use l2_core::FrameField;
-use l2_onpath::MacAddress;
+use l2_core::MacAddress;
 
 use super::{MplsEvidence, MplsMalformed, MplsUnsupported};
 

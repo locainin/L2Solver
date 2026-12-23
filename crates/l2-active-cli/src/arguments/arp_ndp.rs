@@ -1,16 +1,13 @@
 //! ARP and IPv6 NDP neighbor/router discovery CLI arguments
 
-use std::{
-    net::{Ipv4Addr, Ipv6Addr},
-    path::PathBuf,
-};
+use std::net::{Ipv4Addr, Ipv6Addr};
 
 use clap::{Args, Subcommand};
 use l2_active_linux::InterfaceSelector;
-use l2_onpath::MacAddress;
+use l2_core::MacAddress;
 
 use super::{
-    parsers::{absolute_helper, interface_selector, ipv4_address, mac_address},
+    parsers::{interface_selector, ipv4_address, mac_address},
     root::SessionArgs,
 };
 
@@ -21,20 +18,6 @@ pub enum ArpCommand {
     Probe(ArpProbeArgs),
     /// Send one VLAN-tagged ARP claim followed by an exact legitimate-binding restoration
     TaggedAssess(TaggedArpArgs),
-    /// Run the fixed ARP redirection self-test in an isolated lab
-    Lab(ArpLabArgs),
-}
-
-/// Trusted helper selection and one finite isolated-lab deadline
-#[derive(Clone, Debug, Eq, Args, PartialEq)]
-pub struct ArpLabArgs {
-    /// Absolute path to the trusted helper when it is not beside this program
-    #[arg(long, value_name = "PATH", value_parser = absolute_helper)]
-    pub helper: Option<PathBuf>,
-
-    /// Maximum complete lab time in milliseconds
-    #[arg(long, default_value_t = 10_000, value_parser = clap::value_parser!(u64).range(1..=l2_active::MAX_TIMEOUT.as_secs() * 1_000))]
-    pub timeout_ms: u64,
 }
 
 /// Explicit scope and finite receive limits for one ARP probe

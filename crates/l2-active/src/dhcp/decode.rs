@@ -3,7 +3,7 @@
 use std::{net::Ipv4Addr, num::NonZeroU32};
 
 use l2_core::FrameField;
-use l2_onpath::MacAddress;
+use l2_core::MacAddress;
 use smoltcp::wire::{
     ArpHardware, DhcpOpCode, DhcpPacket, IpAddress, IpProtocol, Ipv4Packet, UdpPacket,
 };

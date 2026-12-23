@@ -1,7 +1,7 @@
 //! Source-backed results from a single on-link ARP request
 
 use l2_capture::CapturedFrame;
-use l2_onpath::MacAddress;
+use l2_core::MacAddress;
 
 use crate::{NeighborStatus, RunSummary, neighbor};
 

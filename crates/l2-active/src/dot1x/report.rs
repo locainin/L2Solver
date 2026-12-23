@@ -1,7 +1,7 @@
 //! Source-backed EAP Request observations and malformed frame evidence
 
 use l2_capture::CapturedFrame;
-use l2_onpath::MacAddress;
+use l2_core::MacAddress;
 
 use crate::RunSummary;
 

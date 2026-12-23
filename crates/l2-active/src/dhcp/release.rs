@@ -2,7 +2,7 @@
 
 use std::{fmt, net::Ipv4Addr, num::NonZeroU32, sync::atomic::AtomicBool, time::Instant};
 
-use l2_onpath::MacAddress;
+use l2_core::MacAddress;
 use smoltcp::wire::{DhcpMessageType, DhcpPacket, DhcpRepr, EthernetAddress};
 
 use crate::{ActiveLink, Limits, RunError, RunSummary, session, wire::encode_ipv4_udp_array};

@@ -12,7 +12,7 @@ use l2_active::{
         Dot1xRelayFrame, Dot1xRelayMonitor, Dot1xRelayProbe, RelayDestination, RelayExpectation,
     },
 };
-use l2_onpath::MacAddress;
+use l2_core::MacAddress;
 use serde::Serialize;
 
 use crate::{ActiveOutcome, Dot1xRelayArgs, Error, MacText, OutputFormat, session_options};

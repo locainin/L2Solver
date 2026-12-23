@@ -4,8 +4,8 @@ use l2_active::{
     Limits, ReceiveEvent,
     first_hop::glbp::{GlbpGatewayState, GlbpMonitor, GlbpProbe, GlbpProbeError, GlbpProfile},
 };
+use l2_core::MacAddress;
 use l2_core::{EthernetFrame, TPID_8021Q, VlanTag};
-use l2_onpath::MacAddress;
 use smoltcp::wire::{IpAddress, IpProtocol, Ipv4Packet, UdpPacket};
 
 #[path = "support/mod.rs"]

@@ -22,7 +22,7 @@ use l2_active::{
     udld::UdldProbe,
     vxlan::VxlanProbe,
 };
-use l2_onpath::MacAddress;
+use l2_core::MacAddress;
 
 use crate::intent::{ActiveAssessmentAcknowledgement, Intent, IntentKind};
 

@@ -389,8 +389,8 @@ fn mpls_active_probe_without_accepted_send_never_claims_probe_submitted()
 -> Result<(), Box<dyn Error>> {
     let limits = Limits::new(Duration::from_millis(10), 8, 4_096)?;
     let probe = l2_active::mpls::MplsTcpSynProbe::new(
-        l2_onpath::MacAddress::new([2, 0, 0, 0, 0, 1])?,
-        l2_onpath::MacAddress::new([2, 0, 0, 0, 0, 2])?,
+        l2_core::MacAddress::new([2, 0, 0, 0, 0, 1])?,
+        l2_core::MacAddress::new([2, 0, 0, 0, 0, 2])?,
         l2_active::mpls::MplsProbeLabels::Single(100),
         std::net::Ipv4Addr::new(192, 0, 2, 10),
         std::net::Ipv4Addr::new(198, 51, 100, 44),

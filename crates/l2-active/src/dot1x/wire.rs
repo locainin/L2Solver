@@ -4,8 +4,8 @@ use l2_codecs::dot1x::{
     EAPOL_ETHERTYPE, EAPOL_HEADER_LEN, EAPOL_PACKET_EAP, EapolError, EapolFrame, decode_eapol,
     encode_eapol,
 };
+use l2_core::MacAddress;
 use l2_core::{EthernetFrame, FrameField};
-use l2_onpath::MacAddress;
 
 use super::{Dot1xDestination, MalformedReason};
 

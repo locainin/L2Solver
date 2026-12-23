@@ -9,7 +9,7 @@ use std::{
 };
 
 use l2_codecs::{GlbpAuthPosture, GlbpGatewayState};
-use l2_onpath::MacAddress;
+use l2_core::MacAddress;
 
 use crate::{
     ActiveLink, Limits, RunError,

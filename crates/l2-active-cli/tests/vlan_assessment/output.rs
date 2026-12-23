@@ -2,7 +2,7 @@ use std::{error::Error, io, net::Ipv4Addr, sync::atomic::AtomicBool, time::Durat
 
 use l2_active::{ArpProbe, Limits, ReceiveEvent};
 use l2_capture::LinuxInterfaceIdentity;
-use l2_onpath::MacAddress;
+use l2_core::MacAddress;
 use serde_json::{Value, json};
 
 use super::{Context, Endpoint, write, write_stopped};

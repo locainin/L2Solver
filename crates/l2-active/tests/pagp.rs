@@ -4,7 +4,7 @@ use l2_active::{
     Limits, ReceiveEvent,
     pagp::{PagpFlags, PagpLearnCapability, PagpParticipant, PagpProbe},
 };
-use l2_onpath::MacAddress;
+use l2_core::MacAddress;
 
 #[path = "support/mod.rs"]
 mod support;

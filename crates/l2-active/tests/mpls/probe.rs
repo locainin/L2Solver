@@ -5,7 +5,7 @@ use l2_active::{
     mpls::{MPLS_PROBE_SENDS, MplsIcmpEchoProbe, MplsProbeLabels, MplsTcpSynProbe, MplsUdpProbe},
 };
 use l2_canary::{AgentId, AgentKey, Canary, CanaryIdentity, RunId, SessionKey, UnverifiedCanary};
-use l2_onpath::MacAddress;
+use l2_core::MacAddress;
 use smoltcp::wire::{
     Icmpv4Message, Icmpv4Packet, IpAddress, IpProtocol, Ipv4Packet, TcpPacket, UdpPacket,
 };

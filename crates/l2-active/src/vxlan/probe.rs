@@ -10,7 +10,7 @@ use std::{
 use l2_canary::{Canary, CanaryIdentity, SessionKey, UnverifiedCanary, VerifiedCanary};
 use l2_capture::CapturedFrame;
 use l2_core::FrameField;
-use l2_onpath::MacAddress;
+use l2_core::MacAddress;
 use smoltcp::wire::{IpAddress, IpProtocol, Ipv4Packet, UdpPacket};
 
 use crate::{

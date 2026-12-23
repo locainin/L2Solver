@@ -10,7 +10,7 @@ use l2_active::{
     dot1q::{ProviderQinQMonitor, QinQStack},
 };
 use l2_canary::{AgentId, AgentKey, Canary, CanaryIdentity, RunId, SessionKey};
-use l2_onpath::MacAddress;
+use l2_core::MacAddress;
 use rscap::filter::BpfInstruction;
 
 use super::filter;

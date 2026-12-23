@@ -9,7 +9,7 @@ use std::{
 };
 
 use l2_codecs::switching::{VTP_MAX_TLVS, VtpFrame, VtpKind, VtpVlanRecord, VtpVlanTlv};
-use l2_onpath::MacAddress;
+use l2_core::MacAddress;
 use md5::{Digest, Md5};
 
 use crate::{

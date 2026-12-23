@@ -2,7 +2,7 @@
 
 use l2_active::{ActiveLink, ArpProbe, Limits, NeighborStatus, ReceiveEvent, StopReason};
 use l2_active_linux::{HelperLink, InterfaceInfo, InterfaceSelector, discover};
-use l2_onpath::MacAddress;
+use l2_core::MacAddress;
 use std::{
     error::Error,
     net::Ipv4Addr,

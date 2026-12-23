@@ -3,7 +3,7 @@
 use std::{fmt, net::Ipv4Addr, num::NonZeroU16, sync::atomic::AtomicBool, time::Instant};
 
 use l2_canary::{Canary, CanaryIdentity, SessionKey};
-use l2_onpath::MacAddress;
+use l2_core::MacAddress;
 use smoltcp::wire::{Icmpv4Message, Icmpv4Packet, IpAddress, IpProtocol, TcpPacket, TcpSeqNumber};
 
 use crate::{

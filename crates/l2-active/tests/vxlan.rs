@@ -13,7 +13,7 @@ use l2_active::{
     },
 };
 use l2_canary::{AgentId, AgentKey, Canary, CanaryIdentity, RunId, SessionKey, UnverifiedCanary};
-use l2_onpath::MacAddress;
+use l2_core::MacAddress;
 use smoltcp::wire::{IpAddress, Ipv4Packet, UdpPacket};
 
 struct Fixture {

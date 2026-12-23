@@ -11,8 +11,8 @@ mod switching;
 
 pub use self::{
     arp_ndp::{
-        ArpCommand, ArpLabArgs, ArpProbeArgs, NdpCommand, NdpProbeArgs, NeighborOverrideArgs,
-        RaGuardArgs, RouterProbeArgs, TaggedArpArgs,
+        ArpCommand, ArpProbeArgs, NdpCommand, NdpProbeArgs, NeighborOverrideArgs, RaGuardArgs,
+        RouterProbeArgs, TaggedArpArgs,
     },
     dhcp::{
         DhcpCommand, DhcpDiscoverLoadArgs, DhcpProbeArgs, DhcpReleaseArgs, DhcpRogueServerArgs,

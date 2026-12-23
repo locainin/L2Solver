@@ -82,7 +82,7 @@ use l2_active::{
         VtpVersion,
     },
 };
-use l2_onpath::MacAddress;
+use l2_core::MacAddress;
 use std::{
     io,
     net::{Ipv4Addr, Ipv6Addr},

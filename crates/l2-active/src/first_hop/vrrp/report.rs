@@ -3,7 +3,7 @@
 use std::{fmt, net::Ipv4Addr, num::NonZeroU8, ops::Range};
 
 use l2_capture::CapturedFrame;
-use l2_onpath::MacAddress;
+use l2_core::MacAddress;
 
 use crate::RunSummary;
 

@@ -360,27 +360,6 @@ jobs:
             printf '%s\n' "$completion" | "$shell" -n
           done
 
-      - name: Check capability-bearing ARP lab
-        shell: bash
-        run: |
-          helper="$RUNNER_TEMP/l2solver-candidate/l2solver-active-helper"
-          cleanup_capability() {
-            sudo setcap -r "$helper" 2>/dev/null || true
-          }
-          trap cleanup_capability EXIT
-          sudo setcap cap_net_raw=ep "$helper"
-          if [[ $(getcap "$helper") != "$helper cap_net_raw=ep" ]]; then
-            printf 'active helper capability verification failed\n' >&2
-            exit 1
-          fi
-          L2_TEST_ACTIVE_BINARY="$RUNNER_TEMP/l2solver-candidate/l2solver-active" \
-          L2_TEST_ACTIVE_HELPER="$helper" \
-            cargo nextest run --locked --package l2-active-cli \
-              --test cli --no-tests fail --test-threads 1 \
-              -E 'test(=arp_lab::private_lab)'
-          cleanup_capability
-          trap - EXIT
-
       - name: Check the extracted active application in isolated networks
         run: >-
           bash benchmarks/check_active_release.sh

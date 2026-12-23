@@ -2,7 +2,7 @@
 
 use std::num::{NonZeroU8, NonZeroU32};
 
-use l2_onpath::MacAddress;
+use l2_core::MacAddress;
 
 use crate::{
     cisco_snap::{self, CISCO_MULTICAST, Candidate, push_tlv_u16},

@@ -1,6 +1,6 @@
 //! Prepare a single link-local EAPOL Start before opening a backend
 
-use l2_onpath::MacAddress;
+use l2_core::MacAddress;
 
 use crate::Limits;
 
