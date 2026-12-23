@@ -82,3 +82,75 @@ fn dns_message_evidence_and_shared_forensic_limits() -> TestResult {
     );
     Ok(())
 }
+
+#[test]
+fn omitted_messages_stop_new_links_but_preserve_history() -> TestResult {
+    let report = assess_limit_frames(
+        SurveyLimits::default().with_dns_messages(3)?,
+        [
+            std_query(1)?,
+            std_ans(1)?,
+            std_query(2)?,
+            // Both responses are omitted while an earlier answer still awaits use
+            std_ans(2)?,
+            std_ans(2)?,
+            use_ip(CLIENT, ANSWER)?,
+        ],
+    )?;
+    assert_limited(&report, ResourceLimit::DnsMessages);
+    let f = &report.forensics;
+    assert_eq!((f.dns_candidates_seen, f.dns_messages_parsed), (5, 5));
+    assert_eq!(
+        f.dns_observations
+            .iter()
+            .map(|o| o.packet)
+            .collect::<Vec<_>>(),
+        [1, 2, 3]
+    );
+    assert_eq!(f.dns_matches.len(), 1);
+    let retained = at(&f.dns_matches, 0)?;
+    assert_eq!(
+        (retained.query_packet, retained.response_packet),
+        (Some(1), 2)
+    );
+    assert_empty(&f.dns_address_uses);
+    Ok(())
+}
+
+#[test]
+fn reused_query_keeps_independent_first_uses() -> TestResult {
+    let report = assess_frames([
+        std_query(1)?,
+        std_ans(1)?,
+        use_ip(CLIENT, ANSWER)?,
+        std_query(1)?,
+        std_ans(1)?,
+        use_ip(OTHER_CLIENT, ANSWER)?,
+        use_ip(CLIENT, ANSWER)?,
+        use_ip(OTHER_CLIENT, ANSWER)?,
+    ])?;
+    let uses = report
+        .forensics
+        .dns_address_uses
+        .iter()
+        .map(|u| {
+            (
+                u.query_packet,
+                u.response_packet,
+                u.packet,
+                u.client_matches_requester,
+            )
+        })
+        .collect::<Vec<_>>();
+    // Packet six completes the first pair while the second still needs its requester
+    assert_eq!(
+        uses,
+        [
+            (1, 2, 3, true),
+            (1, 2, 6, false),
+            (4, 5, 6, false),
+            (4, 5, 7, true)
+        ]
+    );
+    Ok(())
+}

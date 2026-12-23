@@ -20,6 +20,7 @@ fn status_role_labels_stable() {
             "access-control participant",
         ),
         (IdentityRole::AddressClaim, "address claim"),
+        (IdentityRole::AddressProbe, "address probe"),
         (
             IdentityRole::AggregationParticipant,
             "aggregation participant",

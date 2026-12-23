@@ -1,4 +1,4 @@
-use l2_audit::{Policy, ResourceLimit, Survey, SurveyLimits};
+use l2_audit::{AuditError, Policy, ResourceLimit, Survey, SurveyLimits};
 use l2_capture::{CaptureMetadata, CapturedFrame, InterfaceId};
 
 fn captured(bytes: Vec<u8>) -> Result<CapturedFrame, Box<dyn std::error::Error>> {
@@ -100,7 +100,7 @@ fn inventory_limits_report_omitted_facts() -> Result<(), Box<dyn std::error::Err
         .with_vlan_contexts(1)?
         .with_neighbors(1)?;
     let mut survey = Survey::with_limits(limits);
-    for suffix in 1..=3 {
+    for suffix in [3, 2, 1] {
         survey.observe(&captured(ethernet([2, 0, 0, 0, 0, suffix], 0x0800, &[]))?)?;
     }
     survey.observe(&captured(tagged([2, 0, 0, 0, 0, 1], 10))?)?;
@@ -111,7 +111,7 @@ fn inventory_limits_report_omitted_facts() -> Result<(), Box<dyn std::error::Err
     let report = survey.finish(&Policy::default())?;
     let interface = report.interfaces.first().ok_or("interface")?;
     assert_eq!(report.quality.frames, 7);
-    assert_eq!(interface.macs.len(), 2);
+    assert_eq!(interface.macs, ["02:00:00:00:00:02", "02:00:00:00:00:03"]);
     assert_eq!(interface.vlans.len(), 1);
     assert_eq!(interface.neighbors.len(), 1);
     for limit in [
@@ -130,14 +130,15 @@ fn full_neighbor_table_identity_updates() -> Result<(), Box<dyn std::error::Erro
     let limits = SurveyLimits::default().with_neighbors(1)?;
     let mut survey = Survey::with_limits(limits);
     survey.observe(&captured(lldp(1, b"old"))?)?;
-    survey.observe(&captured(lldp(1, b"new"))?)?;
     survey.observe(&captured(lldp(2, b"omitted"))?)?;
+    survey.observe(&captured(lldp(1, b"new"))?)?;
+    survey.observe(&captured(lldp(1, b"new"))?)?;
 
     let report = survey.finish(&Policy::default())?;
     let neighbors = &report.interfaces.first().ok_or("interface")?.neighbors;
     assert_eq!(neighbors.len(), 1);
     assert_eq!(neighbors.first().ok_or("neighbor")?.system_name, b"new");
-    assert_eq!(neighbors.first().ok_or("neighbor")?.packet, 2);
+    assert_eq!(neighbors.first().ok_or("neighbor")?.packet, 3);
     assert!(report.resource_limits.is_reached(ResourceLimit::Neighbors));
     Ok(())
 }
@@ -162,91 +163,31 @@ fn bounds_stp_without_losing_counts() -> Result<(), Box<dyn std::error::Error>> 
 }
 
 #[test]
-fn validates_mac_fact_boundaries() {
-    assert!(SurveyLimits::default().with_mac_facts(65_536).is_ok());
-    assert!(SurveyLimits::default().with_mac_facts(65_537).is_err());
-    assert!(SurveyLimits::default().with_mac_facts(0).is_err());
-}
+fn inventory_limit_boundaries() {
+    #[track_caller]
+    fn check(set: fn(SurveyLimits, usize) -> Result<SurveyLimits, AuditError>, maximum: usize) {
+        for limit in [1, maximum] {
+            assert!(set(SurveyLimits::default(), limit).is_ok(), "limit {limit}");
+        }
+        for limit in [0, maximum + 1] {
+            assert!(
+                matches!(
+                    set(SurveyLimits::default(), limit),
+                    Err(AuditError::InvalidLimit(_))
+                ),
+                "limit {limit}"
+            );
+        }
+    }
 
-#[test]
-fn validates_vlan_context_boundaries() {
-    assert!(SurveyLimits::default().with_vlan_contexts(4_096).is_ok());
-    assert!(SurveyLimits::default().with_vlan_contexts(4_097).is_err());
-    assert!(SurveyLimits::default().with_vlan_contexts(0).is_err());
-}
-
-#[test]
-fn validates_neighbor_boundaries() {
-    assert!(SurveyLimits::default().with_neighbors(4_096).is_ok());
-    assert!(SurveyLimits::default().with_neighbors(4_097).is_err());
-    assert!(SurveyLimits::default().with_neighbors(0).is_err());
-}
-
-#[test]
-fn validates_protocol_identity_boundaries() {
-    assert!(
-        SurveyLimits::default()
-            .with_protocol_identities(65_536)
-            .is_ok()
-    );
-    assert!(
-        SurveyLimits::default()
-            .with_protocol_identities(65_537)
-            .is_err()
-    );
-    assert!(SurveyLimits::default().with_protocol_identities(0).is_err());
-}
-
-#[test]
-fn validates_stp_transition_boundaries() {
-    assert!(SurveyLimits::default().with_stp_transitions(10_000).is_ok());
-    assert!(
-        SurveyLimits::default()
-            .with_stp_transitions(10_001)
-            .is_err()
-    );
-    assert!(SurveyLimits::default().with_stp_transitions(0).is_err());
-}
-
-#[test]
-fn validates_evidence_reference_boundaries() {
-    assert!(
-        SurveyLimits::default()
-            .with_evidence_references(262_144)
-            .is_ok()
-    );
-    assert!(
-        SurveyLimits::default()
-            .with_evidence_references(262_145)
-            .is_err()
-    );
-    assert!(SurveyLimits::default().with_evidence_references(0).is_err());
-}
-
-#[test]
-fn validates_embedded_packet_boundaries() {
-    assert!(SurveyLimits::default().with_embedded_packets(4_096).is_ok());
-    assert!(
-        SurveyLimits::default()
-            .with_embedded_packets(4_097)
-            .is_err()
-    );
-    assert!(SurveyLimits::default().with_embedded_packets(0).is_err());
-}
-
-#[test]
-fn validates_embedded_byte_boundaries() {
-    assert!(
-        SurveyLimits::default()
-            .with_embedded_bytes(67_108_864)
-            .is_ok()
-    );
-    assert!(
-        SurveyLimits::default()
-            .with_embedded_bytes(67_108_865)
-            .is_err()
-    );
-    assert!(SurveyLimits::default().with_embedded_bytes(0).is_err());
+    check(SurveyLimits::with_mac_facts, 65_536);
+    check(SurveyLimits::with_vlan_contexts, 4_096);
+    check(SurveyLimits::with_neighbors, 4_096);
+    check(SurveyLimits::with_protocol_identities, 65_536);
+    check(SurveyLimits::with_stp_transitions, 10_000);
+    check(SurveyLimits::with_evidence_references, 262_144);
+    check(SurveyLimits::with_embedded_packets, 4_096);
+    check(SurveyLimits::with_embedded_bytes, 67_108_864);
 }
 
 #[test]
@@ -269,8 +210,9 @@ fn embedded_byte_limit_checks_boundary() -> Result<(), Box<dyn std::error::Error
 #[test]
 fn survey_sorts_inventory_before_export() -> Result<(), Box<dyn std::error::Error>> {
     let mut survey = Survey::new();
-    survey.observe(&captured(ethernet([2, 0, 0, 0, 0, 2], 0x0800, &[]))?)?;
-    survey.observe(&captured(ethernet([2, 0, 0, 0, 0, 1], 0x0800, &[]))?)?;
+    for (suffix, vlan) in [(2, 20), (1, 10), (1, 20)] {
+        survey.observe(&captured(tagged([2, 0, 0, 0, 0, suffix], vlan))?)?;
+    }
     let report = survey.finish(&Policy::default())?;
     let interface = report.interfaces.first().ok_or("missing interface")?;
     assert_eq!(
@@ -280,5 +222,11 @@ fn survey_sorts_inventory_before_export() -> Result<(), Box<dyn std::error::Erro
             String::from("02:00:00:00:00:02"),
         ]
     );
+    let [low, high] = interface.vlans.as_slice() else {
+        return Err("expected two distinct VLANs".into());
+    };
+    assert_eq!(low.tags, [(0x8100, 10)]);
+    assert_eq!(high.tags, [(0x8100, 20)]);
+    assert_eq!((low.packet, high.packet), (2, 1));
     Ok(())
 }

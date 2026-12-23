@@ -383,3 +383,54 @@ fn timer_deadline_overflow_not_timer() -> Result<(), Box<dyn Error>> {
     assert_eq!(engine.pending_timers(), 0);
     Ok(())
 }
+
+#[test]
+fn cancellation_blocks_new_work_without_consuming_input() -> Result<(), Box<dyn Error>> {
+    let config = EngineConfig::new(3, 2, 1)?;
+    let mut engine = EventEngine::with_default_clock(config)?;
+    assert_eq!(engine.config(), config);
+    let mut source = FakeLink::with_capacity(1)?;
+    source.push_rx(frame(&[1], 1)?)?;
+    engine.request_cancel()?;
+    assert_eq!(
+        engine.enqueue(Event::InterfaceUp(interface(0, 1))),
+        Err(EngineError::Cancelled)
+    );
+    assert_eq!(
+        engine.set_timer(Duration::ZERO),
+        Err(EngineError::Cancelled)
+    );
+    assert_eq!(
+        engine.set_timer_at(MonoTime::ZERO),
+        Err(EngineError::Cancelled)
+    );
+    assert!(matches!(
+        engine.ingest_next(&mut source),
+        Err(l2_engine::IngestError::Engine(EngineError::Cancelled))
+    ));
+    assert_eq!(source.pending_events(), 1);
+    assert_eq!((engine.pending_events(), engine.pending_timers()), (0, 0));
+    assert_eq!(
+        engine
+            .next_ready()?
+            .map(l2_engine::EventEnvelope::into_event),
+        Some(Event::Cancelled)
+    );
+    Ok(())
+}
+
+#[test]
+fn absolute_deadlines_equal_to_now_are_ready() -> Result<(), Box<dyn Error>> {
+    let mut engine = EventEngine::with_default_clock(EngineConfig::default())?;
+    let now = engine.clock_mut().advance_nanos(13)?;
+    let timer = engine.set_timer_at(now)?;
+    engine.enqueue_at(now, Event::InterfaceUp(interface(0, 1)))?;
+    for expected in [
+        Event::InterfaceUp(interface(0, 1)),
+        Event::TimerExpired(timer),
+    ] {
+        let event = engine.next_ready()?.ok_or("missing ready event")?;
+        assert_eq!((event.at(), event.event()), (now, &expected));
+    }
+    Ok(())
+}
