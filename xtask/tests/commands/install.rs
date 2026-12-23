@@ -11,12 +11,12 @@ use std::{
 use std::os::unix::fs::PermissionsExt;
 
 use super::{
-    BINARIES, MARKER_NAME, build_specification, collect_artifacts, collect_artifacts_with_suffix,
-    install_binaries, installed_filenames, resolve_bin_directory, uninstall_binaries,
+    BINARIES, MARKER_NAME, build_specification, collect_artifacts, install_binaries,
+    resolve_bin_directory, uninstall_binaries,
 };
 
 #[test]
-fn build_spec_uses_locked_release_and_full_features() -> Result<(), Box<dyn Error>> {
+fn build_spec_features() -> Result<(), Box<dyn Error>> {
     let spec = build_specification(OsString::from("cargo"));
     let args = spec
         .arguments()
@@ -45,13 +45,11 @@ fn build_spec_uses_locked_release_and_full_features() -> Result<(), Box<dyn Erro
         "l2-cli/workbench",
         "l2-cli/image-analysis",
         "l2-cli/playbook",
+        "l2-cli/live",
+        "l2-cli/daemon",
+        "l2-helper/live",
     ] {
         assert!(features.contains(required), "missing feature {required}");
-    }
-    if cfg!(target_os = "linux") {
-        for required in ["l2-cli/live", "l2-cli/daemon", "l2-helper/live"] {
-            assert!(features.contains(required), "missing feature {required}");
-        }
     }
     for binary in BINARIES {
         assert!(
@@ -66,7 +64,7 @@ fn build_spec_uses_locked_release_and_full_features() -> Result<(), Box<dyn Erro
 }
 
 #[test]
-fn resolves_destination_from_root_cargo_home_or_home() -> Result<(), Box<dyn Error>> {
+fn resolve_bin_dir() -> Result<(), Box<dyn Error>> {
     // An explicit empty root must never silently redirect an install to the default location
     let fallback = OsString::from("fallback");
     assert!(resolve_bin_directory(Some(Path::new("")), Some(&fallback), None).is_err());
@@ -100,7 +98,7 @@ fn resolves_destination_from_root_cargo_home_or_home() -> Result<(), Box<dyn Err
 }
 
 #[test]
-fn parses_compiler_artifact_messages_and_detects_missing_binaries() -> Result<(), Box<dyn Error>> {
+fn collect_artifacts_parsing() -> Result<(), Box<dyn Error>> {
     let stream = concat!(
         "  \n",
         "{\"reason\":\"build-script-executed\"}\n",
@@ -111,13 +109,12 @@ fn parses_compiler_artifact_messages_and_detects_missing_binaries() -> Result<()
         "{\"reason\":\"compiler-artifact\",\"target\":{\"name\":\"l2-capture-helper\"},\"executable\":\"/tmp/target/release/l2-capture-helper\"}\n"
     );
     let artifacts = collect_artifacts(Cursor::new(stream), &["l2solver", "l2-capture-helper"])?;
-    let suffix = std::env::consts::EXE_SUFFIX;
     assert_eq!(
-        artifacts.get(&format!("l2solver{suffix}")),
+        artifacts.get("l2solver"),
         Some(&PathBuf::from("/tmp/target/release/l2solver"))
     );
     assert_eq!(
-        artifacts.get(&format!("l2-capture-helper{suffix}")),
+        artifacts.get("l2-capture-helper"),
         Some(&PathBuf::from("/tmp/target/release/l2-capture-helper"))
     );
     assert_eq!(artifacts.len(), 2);
@@ -128,7 +125,7 @@ fn parses_compiler_artifact_messages_and_detects_missing_binaries() -> Result<()
 }
 
 #[test]
-fn installs_upgrades_and_uninstalls_managed_binaries_cleanly() -> Result<(), Box<dyn Error>> {
+fn install_upgrade_uninstall() -> Result<(), Box<dyn Error>> {
     let base = tempfile::tempdir()?;
     let source_dir = base.path().join("src");
     let bin_dir = base.path().join("root/bin");
@@ -191,7 +188,7 @@ fn installs_upgrades_and_uninstalls_managed_binaries_cleanly() -> Result<(), Box
 }
 
 #[test]
-fn install_preserves_unmanaged_files() -> Result<(), Box<dyn Error>> {
+fn install_unmanaged_rejected() -> Result<(), Box<dyn Error>> {
     let base = tempfile::tempdir()?;
     let source_dir = base.path().join("src");
     let bin_dir = base.path().join("bin");
@@ -222,7 +219,7 @@ fn install_preserves_unmanaged_files() -> Result<(), Box<dyn Error>> {
 }
 
 #[test]
-fn uninstall_preserves_unmanaged_files() -> Result<(), Box<dyn Error>> {
+fn uninstall_unmanaged_rejected() -> Result<(), Box<dyn Error>> {
     let base = tempfile::tempdir()?;
     let bin_dir = base.path().join("bin");
     fs::create_dir_all(&bin_dir)?;
@@ -241,7 +238,7 @@ fn uninstall_preserves_unmanaged_files() -> Result<(), Box<dyn Error>> {
 }
 
 #[test]
-fn failed_install_preserves_previous_release() -> Result<(), Box<dyn Error>> {
+fn failed_install_rollback() -> Result<(), Box<dyn Error>> {
     let base = tempfile::tempdir()?;
     let source_dir = base.path().join("src");
     let bin_dir = base.path().join("bin");
@@ -280,7 +277,7 @@ fn failed_install_preserves_previous_release() -> Result<(), Box<dyn Error>> {
 }
 
 #[test]
-fn failed_uninstall_preserves_existing_installation() -> Result<(), Box<dyn Error>> {
+fn failed_uninstall_rollback() -> Result<(), Box<dyn Error>> {
     let base = tempfile::tempdir()?;
     let source_dir = base.path().join("src");
     let bin_dir = base.path().join("bin");
@@ -316,7 +313,7 @@ fn failed_uninstall_preserves_existing_installation() -> Result<(), Box<dyn Erro
 }
 
 #[test]
-fn install_failure_reports_affected_path() -> Result<(), Box<dyn Error>> {
+fn install_error_path() -> Result<(), Box<dyn Error>> {
     let base = tempfile::tempdir()?;
     let bin_dir = base.path().join("bin");
     fs::create_dir_all(&bin_dir)?;
@@ -344,7 +341,7 @@ fn install_failure_reports_affected_path() -> Result<(), Box<dyn Error>> {
 }
 
 #[test]
-fn missing_backup_source_rolls_back_prior_replacement() -> Result<(), Box<dyn Error>> {
+fn missing_backup_rollback() -> Result<(), Box<dyn Error>> {
     let root = tempfile::tempdir()?;
     let bin = root.path();
     let first = bin.join("first");
@@ -387,7 +384,7 @@ fn missing_backup_source_rolls_back_prior_replacement() -> Result<(), Box<dyn Er
 
 #[cfg(target_os = "linux")]
 #[test]
-fn staging_read_failure_identifies_both_paths() -> Result<(), Box<dyn Error>> {
+fn stage_read_error_paths() -> Result<(), Box<dyn Error>> {
     let root = tempfile::tempdir()?;
     // Linux permits opening a directory as a file but fails on the first read
     let source = root.path().join("source");
@@ -403,7 +400,7 @@ fn staging_read_failure_identifies_both_paths() -> Result<(), Box<dyn Error>> {
 }
 
 #[test]
-fn failed_marker_publish_restores_old_and_removes_new() -> Result<(), Box<dyn Error>> {
+fn marker_publish_rollback() -> Result<(), Box<dyn Error>> {
     let root = tempfile::tempdir()?;
     let bin = root.path();
     fs::write(bin.join("old"), b"original")?;
@@ -425,7 +422,7 @@ fn failed_marker_publish_restores_old_and_removes_new() -> Result<(), Box<dyn Er
 }
 
 #[test]
-fn invalid_marker_preserves_the_installation() -> Result<(), Box<dyn Error>> {
+fn invalid_marker_rejected() -> Result<(), Box<dyn Error>> {
     let root = tempfile::tempdir()?;
     let bin = root.path().join("bin");
     let source = root.path().join("source");
@@ -476,7 +473,7 @@ fn path_matches_directory_aliases() -> Result<(), Box<dyn Error>> {
 }
 
 #[test]
-fn uninstall_reports_inaccessible_marker() -> Result<(), Box<dyn Error>> {
+fn inaccessible_marker_error() -> Result<(), Box<dyn Error>> {
     let root = tempfile::tempdir()?;
     let bin = root.path().join("bin");
     fs::write(&bin, b"file in place of directory")?;
@@ -488,7 +485,7 @@ fn uninstall_reports_inaccessible_marker() -> Result<(), Box<dyn Error>> {
 }
 
 #[test]
-fn oversized_marker_is_rejected_before_decoding() -> Result<(), Box<dyn Error>> {
+fn oversized_marker_rejected() -> Result<(), Box<dyn Error>> {
     let root = tempfile::tempdir()?;
     let marker = root.path().join(MARKER_NAME);
     // A marker can contain at most one line per executable
@@ -501,7 +498,7 @@ fn oversized_marker_is_rejected_before_decoding() -> Result<(), Box<dyn Error>> 
 }
 
 #[test]
-fn uninstall_rolls_back_and_retries_after_backup_collision() -> Result<(), Box<dyn Error>> {
+fn backup_collision_rollback() -> Result<(), Box<dyn Error>> {
     let root = tempfile::tempdir()?;
     let bin = root.path();
     let names = ["l2-capture-helper", "l2solver"];
@@ -539,7 +536,7 @@ fn uninstall_rolls_back_and_retries_after_backup_collision() -> Result<(), Box<d
 }
 
 #[test]
-fn partial_install_preserves_unlisted_binary() -> Result<(), Box<dyn Error>> {
+fn unlisted_binary_preserved() -> Result<(), Box<dyn Error>> {
     let root = tempfile::tempdir()?;
     let bin = root.path().join("bin");
     fs::create_dir(&bin)?;
@@ -571,7 +568,7 @@ fn partial_install_preserves_unlisted_binary() -> Result<(), Box<dyn Error>> {
 }
 
 #[test]
-fn truncated_stream_after_last_artifact_fails() -> Result<(), Box<dyn Error>> {
+fn truncated_artifact_stream() -> Result<(), Box<dyn Error>> {
     let stream =
         br#"{"reason":"compiler-artifact","target":{"name":"l2solver"},"executable":"fixture"}
 {"reason":"build-finished""#;
@@ -583,40 +580,5 @@ fn truncated_stream_after_last_artifact_fails() -> Result<(), Box<dyn Error>> {
             .downcast_ref::<serde_json::Error>()
             .is_some_and(serde_json::Error::is_eof)
     );
-    Ok(())
-}
-
-#[test]
-fn windows_executable_suffix_is_preserved_across_install_and_uninstall()
--> Result<(), Box<dyn Error>> {
-    let root = tempfile::tempdir()?;
-    let source = root.path().join("l2solver.exe");
-    let bin_dir = root.path().join("prefix/bin");
-    fs::write(&source, b"pe-binary")?;
-
-    let stream = serde_json::json!({
-        "reason": "compiler-artifact",
-        "target": {"name": "l2solver"},
-        "executable": source,
-    })
-    .to_string();
-    let artifacts = collect_artifacts_with_suffix(Cursor::new(stream), &["l2solver"], ".exe")?;
-    assert_eq!(artifacts.get("l2solver.exe"), Some(&source));
-
-    let installed = install_binaries(&bin_dir, &artifacts)?;
-    assert_eq!(installed, vec![bin_dir.join("l2solver.exe")]);
-    assert_eq!(fs::read(bin_dir.join("l2solver.exe"))?, b"pe-binary");
-    assert!(!bin_dir.join("l2solver").exists());
-    assert_eq!(
-        fs::read_to_string(bin_dir.join(MARKER_NAME))?,
-        "l2solver.exe\n"
-    );
-
-    let filenames = installed_filenames(&["l2solver"], ".exe");
-    let known = filenames.iter().map(String::as_str).collect::<Vec<_>>();
-    let removed = uninstall_binaries(&bin_dir, &known)?;
-    assert_eq!(removed, vec![bin_dir.join("l2solver.exe")]);
-    assert!(!bin_dir.join("l2solver.exe").exists());
-    assert!(!bin_dir.join(MARKER_NAME).exists());
     Ok(())
 }
