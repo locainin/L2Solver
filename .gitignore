@@ -26,6 +26,7 @@ __pycache__/
 *.[mM][dD]
 *.[rR][sS][tT]
 *.[lL][oO][gG]
+!/README.md
 !/docs/red-team-parity.md
 .env
 .env.*
