@@ -161,6 +161,10 @@ fn packet_block_uses_section_endianness_and_selected_interface() -> TestResult {
 
 #[test]
 fn packet_block_unknown_options_and_validation() -> TestResult {
+    // An empty legacy packet without options is exactly the minimum block size
+    let empty = packet_block_raw(LE, 0, 0, 0, &[], (0, 0), None);
+    assert_eq!(read_one(le_one(64, empty))?.bytes(), []);
+
     let unk = le_one(64, packet_block(LE, 0, 0, 0, &[0xaa], 1, &[(6, &[])]));
     assert_eq!(read_one(unk)?.bytes(), [0xaa]);
 
@@ -187,6 +191,40 @@ fn packet_block_unknown_options_and_validation() -> TestResult {
     padded.extend_from_slice(&packet_block(LE, 0, 0, 0, &[0xaa, 0xbb, 0xcc], 3, &[]));
     *padded.get_mut(off + 31).ok_or("padding missing")? = 0x55;
     assert_eq!(read_one(padded)?.bytes(), [0xaa, 0xbb, 0xcc]);
+    Ok(())
+}
+
+#[test]
+fn legacy_packet_flags_are_unique_and_hashes_may_repeat() -> TestResult {
+    let packet =
+        |options: &[(u16, &[u8])]| le_one(64, packet_block(LE, 0, 0, 0, &[42], 1, options));
+    let flags = (2, &[0; 4][..]);
+    assert!(matches!(
+        next_res(packet(&[flags, flags])),
+        Err(Error::DuplicateOption {
+            block_type: 2,
+            code: 2
+        })
+    ));
+    assert!(matches!(
+        next_res(packet(&[(2, &[0; 3])])),
+        Err(Error::InvalidOptionLength {
+            block_type: 2,
+            code: 2,
+            expected: Some(4),
+            ..
+        })
+    ));
+    assert!(matches!(
+        next_res(packet(&[(3, &[])])),
+        Err(Error::InvalidOptionLength {
+            block_type: 2,
+            code: 3,
+            minimum: Some(1),
+            ..
+        })
+    ));
+    assert_eq!(read_one(packet(&[(3, &[0]), (3, &[1])]))?.bytes(), [42]);
     Ok(())
 }
 

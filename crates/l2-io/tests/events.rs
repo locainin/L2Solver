@@ -190,3 +190,45 @@ fn queue_errors_include_actionable_text() {
     assert_ne!(QueueError::ControlEventRequiresEventApi.to_string(), "");
     assert_ne!(QueueError::InvalidCapacity.to_string(), "");
 }
+
+#[test]
+fn full_queue_rotates_without_losing_events() -> Result<(), Box<dyn Error>> {
+    for capacity in 1..=MAX_QUEUE_EVENTS {
+        let mut link = FakeLink::with_capacity(capacity)?;
+        let width = u64::try_from(capacity)?;
+        for dropped in 1..=width {
+            link.push_gap(dropped)?;
+        }
+
+        // Consecutive counts identify the oldest event across two full rotations
+        for oldest in 1..=2 * width {
+            assert_eq!(link.push_shutdown(), Err(QueueError::Full));
+            assert_eq!(link.recv(), Err(QueueError::ControlEventRequiresEventApi));
+            assert!(!link.is_closed());
+            assert_eq!(link.pending_events(), capacity);
+            assert_eq!(
+                link.next_event()?,
+                Some(LinkEvent::CaptureGap(CaptureGap { dropped: oldest }))
+            );
+            assert_eq!(link.pending_events(), capacity - 1);
+            link.push_gap(oldest + width)?;
+        }
+
+        // Replace the first freed slot with a terminal marker behind the survivors
+        for dropped in (2 * width + 1)..=3 * width {
+            assert_eq!(
+                link.next_event()?,
+                Some(LinkEvent::CaptureGap(CaptureGap { dropped }))
+            );
+            if dropped == 2 * width + 1 {
+                link.push_shutdown()?;
+                assert_eq!(link.push_gap(1), Err(QueueError::Closed));
+            }
+        }
+        assert_eq!(link.recv()?, None);
+        assert_eq!(link.pending_events(), 0);
+        assert!(link.is_closed());
+        assert_eq!(link.push_shutdown(), Err(QueueError::Closed));
+    }
+    Ok(())
+}

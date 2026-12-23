@@ -281,3 +281,60 @@ fn recorder_finish_propagates_flush_failures() -> Result<(), Box<dyn Error>> {
     ));
     Ok(())
 }
+
+#[test]
+fn updating_collection_report_preserves_recorded_frame() -> Result<(), Box<dyn Error>> {
+    use l2_pcap::{CollectionGoal, CollectionReport, CollectionStopReason};
+    let pending = CollectionReport::new(
+        CollectionStopReason::Unavailable,
+        CollectionGoal::Packets,
+        0,
+        0,
+        0,
+        false,
+    );
+    let mut recorder =
+        PcapNgRecorder::new_with_collection_report(Cursor::new(Vec::new()), 4096, pending)?;
+    recorder.record(&frame(
+        InterfaceId {
+            section: 0,
+            index: 0,
+        },
+        7,
+        &[1, 2, 3],
+    )?)?;
+    let before = recorder.bytes_written();
+    let finished = CollectionReport::new(
+        CollectionStopReason::PacketLimit,
+        CollectionGoal::Packets,
+        1,
+        2,
+        3,
+        true,
+    );
+    recorder.update_collection_report(finished)?;
+    recorder.finish()?;
+    assert_eq!(
+        (
+            recorder.bytes_written(),
+            recorder.packet_count(),
+            recorder.interface_count()
+        ),
+        (before, 1, 1)
+    );
+    // Follow the on-disk metadata through both wrappers used by offline replay
+    let replay = l2_io::ReplayLink::new(Cursor::new(recorder.into_inner().into_inner()))?;
+    let mut reader = RecordingLink::new(replay, PcapNgRecorder::new(Vec::new(), 4096)?);
+    assert_eq!(reader.recv()?.ok_or("missing packet")?.bytes(), [1, 2, 3]);
+    assert!(reader.recv()?.is_none());
+    let report = reader.collection_summary();
+    assert_eq!(
+        (
+            report.incomplete_sections,
+            report.capture_dropped,
+            report.interface_dropped
+        ),
+        (1, 2, 3)
+    );
+    Ok(())
+}

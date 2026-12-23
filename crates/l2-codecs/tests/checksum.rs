@@ -155,3 +155,21 @@ fn cdp_and_vrrp_checksum_verification() -> Result<(), Box<dyn Error>> {
     assert!(!verify_vrrp_v3_checksum(&[0; 7], VrrpChecksumScope::Ipv4));
     Ok(())
 }
+
+#[test]
+fn minimum_checksum_scopes() {
+    // The two loopback addresses, length and next header contribute 0x0040
+    let local = Ipv6Addr::LOCALHOST;
+    assert!(verify_icmpv6(local, local, &[0x80, 0, 0x7f, 0xbf]));
+    assert!(!verify_icmpv6(local, local, &[0x80, 0, 0x7f]));
+    // This only tests checksum scope, independent of protocol validity
+    let scope = VrrpChecksumScope::Ipv4;
+    assert!(verify_vrrp_v3_checksum(
+        &[0x31, 1, 0, 0, 0, 0, 0xce, 0xfe],
+        scope
+    ));
+    assert!(!verify_vrrp_v3_checksum(
+        &[0xff, 0xff, 0, 0, 0, 0, 0],
+        scope
+    ));
+}
