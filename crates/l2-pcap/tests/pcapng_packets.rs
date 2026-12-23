@@ -195,7 +195,7 @@ fn packet_block_unknown_options_and_validation() -> TestResult {
 }
 
 #[test]
-fn legacy_packet_flags_are_unique_and_hashes_may_repeat() -> TestResult {
+fn legacy_flags_hash_repeats() -> TestResult {
     let packet =
         |options: &[(u16, &[u8])]| le_one(64, packet_block(LE, 0, 0, 0, &[42], 1, options));
     let flags = (2, &[0; 4][..]);

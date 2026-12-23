@@ -294,7 +294,7 @@ fn assessment_information_elements_are_typed() -> Result<(), Box<dyn std::error:
 }
 
 #[test]
-fn truncated_elements_report_the_missing_bytes() -> Result<(), Box<dyn std::error::Error>> {
+fn truncated_element_bytes() -> Result<(), Box<dyn std::error::Error>> {
     // The first element occupies three bytes. A missing length points at
     // byte four, while a short value points at the second element's ID
     for (body, offset, needed, available) in [
@@ -315,7 +315,7 @@ fn truncated_elements_report_the_missing_bytes() -> Result<(), Box<dyn std::erro
 }
 
 #[test]
-fn full_length_element_preserves_the_next_header() -> Result<(), Box<dyn std::error::Error>> {
+fn full_element_next_header() -> Result<(), Box<dyn std::error::Error>> {
     let value = [0xa5; 255];
     let mut body = vec![222, 255];
     body.extend(value);
@@ -336,7 +336,7 @@ fn full_length_element_preserves_the_next_header() -> Result<(), Box<dyn std::er
 }
 
 #[test]
-fn empty_extension_cannot_borrow_the_next_id() -> Result<(), Box<dyn std::error::Error>> {
+fn empty_extension_boundary() -> Result<(), Box<dyn std::error::Error>> {
     let bytes = management_frame(4, &[255, 0, 35, 0]);
     let error = parse_management(&decode(&bytes)?)
         .err()
@@ -353,7 +353,7 @@ fn empty_extension_cannot_borrow_the_next_id() -> Result<(), Box<dyn std::error:
 }
 
 #[test]
-fn reassociation_fields_end_before_the_ssid() -> Result<(), Box<dyn std::error::Error>> {
+fn reassoc_ssid_boundary() -> Result<(), Box<dyn std::error::Error>> {
     let bytes = management_frame(
         2,
         &[
@@ -595,7 +595,7 @@ fn management_errors() {
 }
 
 #[test]
-fn zero_length_elements_still_count_toward_limit() -> Result<(), Box<dyn std::error::Error>> {
+fn zero_length_element_limit() -> Result<(), Box<dyn std::error::Error>> {
     let mut body = vec![0; 12];
     body.extend([222, 0].repeat(256));
     let bytes = management_frame(8, &body);
@@ -620,7 +620,7 @@ fn zero_length_elements_still_count_toward_limit() -> Result<(), Box<dyn std::er
 }
 
 #[test]
-fn unknown_management_subtypes_keep_the_raw_body() -> Result<(), Box<dyn std::error::Error>> {
+fn unknown_subtype_raw_body() -> Result<(), Box<dyn std::error::Error>> {
     for subtype in [6, 7, 9, 14, 15] {
         let bytes = management_frame(subtype, &[0xff, 0x80, 0]);
         let frame = decode(&bytes)?;
@@ -638,7 +638,7 @@ fn unknown_management_subtypes_keep_the_raw_body() -> Result<(), Box<dyn std::er
 }
 
 #[test]
-fn security_errors_identify_the_failed_field() -> Result<(), Box<dyn std::error::Error>> {
+fn security_error_field() -> Result<(), Box<dyn std::error::Error>> {
     for (offset, value, expected) in [
         (2, 2, SecurityError::UnsupportedVersion(2)),
         (8, 0, SecurityError::EmptySuiteList("pairwise cipher")),

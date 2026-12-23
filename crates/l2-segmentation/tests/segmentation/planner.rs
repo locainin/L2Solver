@@ -150,7 +150,7 @@ fn same_segment_plans_distinct_pairs_and_rejects_underpopulated() -> TestResult 
 }
 
 #[test]
-fn try_from_and_plan_method_preserve_deterministic_sorting() -> TestResult {
+fn plan_deterministic_sorting() -> TestResult {
     let input = plan_input(
         RUN,
         &[3, 1, 2],
@@ -193,7 +193,7 @@ fn try_from_and_plan_method_preserve_deterministic_sorting() -> TestResult {
 }
 
 #[test]
-fn planner_rejects_duplicate_and_unknown_references() -> TestResult {
+fn planner_invalid_references() -> TestResult {
     let dup_segment = plan_input(RUN, &[2, 1, 2], &[], &[])?;
     assert_eq!(
         Plan::try_from(&dup_segment),

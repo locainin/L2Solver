@@ -253,7 +253,7 @@ fn json_lines_count_the_final_newline() -> Result<(), Box<dyn Error>> {
 }
 
 #[test]
-fn short_writes_charge_only_accepted_bytes() -> io::Result<()> {
+fn short_write_accounting() -> io::Result<()> {
     let mut destination = [0; 2];
     let mut writer = output::BoundedWriter::named(destination.as_mut_slice(), 4, "record");
     assert_eq!(writer.write(b"abcd")?, 2);
@@ -265,7 +265,7 @@ fn short_writes_charge_only_accepted_bytes() -> io::Result<()> {
 }
 
 #[test]
-fn rejected_chunk_leaves_space_for_a_smaller_retry() -> Result<(), Box<dyn Error>> {
+fn rejected_chunk_retry() -> Result<(), Box<dyn Error>> {
     let mut destination = Vec::new();
     let mut writer = output::BoundedWriter::named(&mut destination, 5, "record");
     writer.write_all(b"abc")?;
@@ -279,7 +279,7 @@ fn rejected_chunk_leaves_space_for_a_smaller_retry() -> Result<(), Box<dyn Error
 }
 
 #[test]
-fn interrupted_write_preserves_the_budget() -> io::Result<()> {
+fn interrupted_write_budget() -> io::Result<()> {
     let mut sink = InterruptedOnce::default();
     let mut writer = output::BoundedWriter::named(&mut sink, 3, "record");
     writer.write_all(b"abc")?;
@@ -290,7 +290,7 @@ fn interrupted_write_preserves_the_budget() -> io::Result<()> {
 }
 
 #[test]
-fn failed_render_preserves_prior_records() -> Result<(), Box<dyn Error>> {
+fn failed_render_preserves_prior() -> Result<(), Box<dyn Error>> {
     let mut destination = b"first\n".to_vec();
     let error = output::write_bounded(&mut destination, 8, "record", |doc| {
         doc.write_all(b"partial")?;

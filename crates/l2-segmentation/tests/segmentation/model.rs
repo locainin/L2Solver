@@ -359,7 +359,7 @@ fn plan_error_display_contracts() -> TestResult {
 }
 
 #[test]
-fn planned_frame_and_evaluation_error_contracts() {
+fn planned_frame_errors() {
     let canary_err = PlannedFrameError::Canary(CanaryError::ZeroSequence);
     assert_eq!(
         canary_err.to_string(),

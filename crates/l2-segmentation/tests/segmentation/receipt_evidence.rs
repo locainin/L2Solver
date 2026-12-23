@@ -381,7 +381,7 @@ fn ledger_win(
 }
 
 #[test]
-fn controller_event_ledger_atomic_bundle_and_run_scope() -> TestResult {
+fn event_ledger_run_scope() -> TestResult {
     let other_run = [0x99; 16];
     let tx = ledger_tx(RUN, 1, 13)?;
     let win = ledger_win(RUN, 1, [11, 15, 17])?;
@@ -421,7 +421,7 @@ fn controller_event_ledger_atomic_bundle_and_run_scope() -> TestResult {
 }
 
 #[test]
-fn evaluator_rejects_unknown_wrong_receiver_and_conflicting_receipts() -> TestResult {
+fn evaluator_invalid_receipts() -> TestResult {
     let planned = deny_plan()?;
     let probe = probe_at(&planned, 0)?;
     let seq = probe.sequence();
@@ -491,7 +491,7 @@ fn evaluator_rejects_unknown_wrong_receiver_and_conflicting_receipts() -> TestRe
 }
 
 #[test]
-fn incomplete_window_keeps_deny_inconclusive() -> TestResult {
+fn incomplete_window_inconclusive() -> TestResult {
     let single_plan = plan_input(
         RUN,
         &[1, 2],

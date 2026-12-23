@@ -37,7 +37,7 @@ fn report_distinguishes_unknown_and_zero_drops() -> Result<(), Box<dyn std::erro
 }
 
 #[test]
-fn only_reported_loss_marks_collection_incomplete() {
+fn reported_loss_incomplete() {
     let clean = CollectionSummary {
         enhanced_packet_packets_dropped: Some(0),
         interface_statistics_interface_dropped: Some(0),
@@ -90,7 +90,7 @@ fn only_reported_loss_marks_collection_incomplete() {
 }
 
 #[test]
-fn collection_fields_keep_distinct_counts() -> Result<(), Box<dyn std::error::Error>> {
+fn collection_distinct_counts() -> Result<(), Box<dyn std::error::Error>> {
     let expected = CollectionSummary {
         sections: 3,
         reported_sections: 2,
@@ -119,7 +119,7 @@ fn collection_fields_keep_distinct_counts() -> Result<(), Box<dyn std::error::Er
 }
 
 #[test]
-fn legacy_summary_rejects_inconsistent_declarations() -> Result<(), Box<dyn std::error::Error>> {
+fn legacy_summary_mismatch() -> Result<(), Box<dyn std::error::Error>> {
     let legacy = json!({
         "sections": 2, "reported_sections": 1, "incomplete_sections": 1,
         "capture_dropped": 0, "interface_dropped": 0

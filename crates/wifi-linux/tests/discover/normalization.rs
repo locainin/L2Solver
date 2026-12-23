@@ -6,7 +6,7 @@ use wl_nl80211::{
 };
 
 #[test]
-fn mode_ids_preserve_identity_and_labels() {
+fn mode_id_labels() {
     // Both nl80211 attributes use the same Linux interface type IDs at different widths
     for (id, expected, label) in [
         (1_u16, Mode::Adhoc, "adhoc"),
@@ -37,7 +37,7 @@ fn mode_ids_preserve_identity_and_labels() {
 }
 
 #[test]
-fn band_identity_survives_without_frequencies() -> TestResult {
+fn band_empty_frequencies() -> TestResult {
     for (kind, expected) in [
         (Kind::Band2GHz, BandKind::Ghz2),
         (Kind::Band5GHz, BandKind::Ghz5),
@@ -58,7 +58,7 @@ fn band_identity_survives_without_frequencies() -> TestResult {
 }
 
 #[test]
-fn frequency_flags_stay_on_their_own_channel() -> TestResult {
+fn frequency_flag_isolation() -> TestResult {
     let record = |index, info| Nl80211Frequency { index, info };
     let raw = Nl80211Band {
         kind: Kind::Band5GHz,
@@ -85,7 +85,7 @@ fn frequency_flags_stay_on_their_own_channel() -> TestResult {
 }
 
 #[test]
-fn record_limit_counts_duplicates_across_frequency_groups() -> TestResult {
+fn duplicate_frequency_limit() -> TestResult {
     let mut raw = band(&[5180; MAX_CHANNEL_RECORDS]);
     raw.info.push(Info::Freqs(vec![Nl80211Frequency {
         index: 2,

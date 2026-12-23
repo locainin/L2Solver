@@ -363,7 +363,7 @@ fn overall_status_conservative_and_empty_plan_inconclusive() -> TestResult {
 }
 
 #[test]
-fn evaluation_context_supports_absence_pass_matrix() {
+fn absence_pass_matrix() {
     assert!(EvaluationContext::healthy().supports_absence_pass());
     for sender in [false, true] {
         for receiver in [false, true] {
@@ -386,7 +386,7 @@ fn evaluation_context_supports_absence_pass_matrix() {
 }
 
 #[test]
-fn overall_status_precedence_and_degraded_allow_pass() -> TestResult {
+fn status_precedence() -> TestResult {
     let mut input = input_with_rule(RuleExpectation::Deny, 1)?;
     input.rules.push(DirectedRule::new(
         SegmentId::new(2),
@@ -456,7 +456,7 @@ fn overall_status_precedence_and_degraded_allow_pass() -> TestResult {
 }
 
 #[test]
-fn stale_deny_arrival_still_disproves_absence_for_that_probe() -> TestResult {
+fn stale_deny_disproves_absence() -> TestResult {
     let planned = plan_with_rule(RuleExpectation::Deny, 2)?;
     let mut evaluator = Evaluator::new(&planned);
     let first = probe_at(&planned, 0)?.canary()?;

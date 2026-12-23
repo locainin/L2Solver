@@ -112,7 +112,7 @@ fn resolution_offset_not_silently_normalized() -> Result<(), Box<dyn Error>> {
 }
 
 #[test]
-fn clock_labels_and_resolution_at_limits() -> Result<(), Box<dyn Error>> {
+fn clock_resolution_limits() -> Result<(), Box<dyn Error>> {
     use l2_workbench::measurement::MeasurementError;
     let id = "é".repeat(64);
     let scope = "s".repeat(256);
@@ -164,7 +164,7 @@ fn clock_labels_and_resolution_at_limits() -> Result<(), Box<dyn Error>> {
 }
 
 #[test]
-fn packet_order_is_strict_even_without_ticks() -> Result<(), Box<dyn Error>> {
+fn strict_packet_order() -> Result<(), Box<dyn Error>> {
     use l2_workbench::measurement::MeasurementError;
     let clock = clock("a", "s")?;
     for (a, b) in [(0, 1), (1, 0), (1, 1), (3, 2)] {
@@ -180,7 +180,7 @@ fn packet_order_is_strict_even_without_ticks() -> Result<(), Box<dyn Error>> {
 }
 
 #[test]
-fn full_timing_series_accepts_equal_ticks() -> Result<(), Box<dyn Error>> {
+fn full_series_equal_ticks() -> Result<(), Box<dyn Error>> {
     use l2_workbench::measurement::MeasurementError;
     assert!(matches!(
         measure_timing(&[]),
@@ -208,7 +208,7 @@ fn full_timing_series_accepts_equal_ticks() -> Result<(), Box<dyn Error>> {
 }
 
 #[test]
-fn local_intervals_resume_after_clock_changes() -> Result<(), Box<dyn Error>> {
+fn local_interval_resume() -> Result<(), Box<dyn Error>> {
     let a = clock("clock", "one")?;
     let b = Clock::new("clock", "one", 2, 6, 0)?;
     let c = clock("other", "two")?;

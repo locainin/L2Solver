@@ -2,7 +2,7 @@ use l2_engine::{EngineConfig, EngineError, Event, EventEngine, ManualClock, Mono
 use std::error::Error;
 
 #[test]
-fn mixed_deadlines_after_timer_refill() -> Result<(), Box<dyn Error>> {
+fn mixed_deadline_refill() -> Result<(), Box<dyn Error>> {
     // Assign each of six submissions independently to time zero or one
     for mask in 0..64_u64 {
         let at = |slot: u32| MonoTime::from_nanos((mask >> slot) & 1);
@@ -51,7 +51,7 @@ fn mixed_deadlines_after_timer_refill() -> Result<(), Box<dyn Error>> {
 }
 
 #[test]
-fn regressed_clock_preserves_due_work() -> Result<(), Box<dyn Error>> {
+fn regressed_clock_due_work() -> Result<(), Box<dyn Error>> {
     let mut engine = EventEngine::with_default_clock(EngineConfig::default())?;
     engine.clock_mut().advance_nanos(1)?;
     engine.enqueue(Event::SourceClosed)?;

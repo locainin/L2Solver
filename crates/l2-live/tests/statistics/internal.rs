@@ -16,7 +16,7 @@ fn counters_accumulate_without_claiming_completeness() {
 }
 
 #[test]
-fn saturated_receive_count_keeps_tracking_drops() {
+fn saturated_count_tracks_drops() {
     let mut stats = LiveStatistics::from_counters(u32::MAX - 1, 7, 12);
     // Socket deltas accumulate even when the interface counter resets
     stats.record(3, 2, 1);

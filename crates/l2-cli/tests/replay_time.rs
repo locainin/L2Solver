@@ -41,7 +41,7 @@ fn timestamps_bound_offsets_and_precision() -> Result<(), l2_capture::MetadataEr
 }
 
 #[test]
-fn fractional_ticks_round_down_before_signed_offset() -> Result<(), l2_capture::MetadataError> {
+fn fractional_tick_rounding() -> Result<(), l2_capture::MetadataError> {
     let decimal = TimestampResolution::decimal(10)?;
     let binary = TimestampResolution::binary(10)?;
     for (ticks, resolution, expected) in [
@@ -60,7 +60,7 @@ fn fractional_ticks_round_down_before_signed_offset() -> Result<(), l2_capture::
 }
 
 #[test]
-fn last_resolutions_that_can_reach_one_nanosecond() -> Result<(), l2_capture::MetadataError> {
+fn min_nanosecond_resolutions() -> Result<(), l2_capture::MetadataError> {
     // One nanosecond takes 10^19 decimal ticks or 2^84 / 5^9 binary ticks
     for (resolution, finer, first_tick) in [
         (

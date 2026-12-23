@@ -174,7 +174,7 @@ fn eapol_start_round_trip_and_validation() -> Result<(), Box<dyn Error>> {
 }
 
 #[test]
-fn mpls_keeps_label_class_and_ttl_separate() -> Result<(), Box<dyn Error>> {
+fn mpls_field_separation() -> Result<(), Box<dyn Error>> {
     // Exercise every combination of the shared label and traffic-class octet
     for low in 0..=15_u8 {
         for class in 0..=7_u8 {
@@ -190,7 +190,7 @@ fn mpls_keeps_label_class_and_ttl_separate() -> Result<(), Box<dyn Error>> {
 }
 
 #[test]
-fn mpls_rejects_misplaced_special_labels() {
+fn mpls_misplaced_special_label() {
     for (octet, value) in [(0, 0), (0x11, 1), (0x20, 2), (0x30, 3)] {
         let result = decode_mpls_stack(&[0, 0, octet, 64], 1).map(|_| ());
         assert_eq!(
@@ -207,7 +207,7 @@ fn mpls_rejects_misplaced_special_labels() {
 }
 
 #[test]
-fn mpls_depth_limit_requires_another_whole_label() -> Result<(), Box<dyn Error>> {
+fn mpls_depth_boundary() -> Result<(), Box<dyn Error>> {
     // Router alert followed by IPv6 explicit null at the bottom of the stack
     let stack = [0, 0, 0x10, 64, 0, 0, 0x21, 32, 0x60];
     assert_eq!(
@@ -231,7 +231,7 @@ fn mpls_depth_limit_requires_another_whole_label() -> Result<(), Box<dyn Error>>
 }
 
 #[test]
-fn isl_alternate_prefix_preserves_user_bits() -> Result<(), Box<dyn Error>> {
+fn isl_alternate_user_bits() -> Result<(), Box<dyn Error>> {
     let bytes = [
         3, 0, 12, 0, 0, 0x0e, 0, 0, 0, 0, 0, 0, 0, 76, 0xaa, 0xaa, 3, 0, 0, 12, 0xff, 0xfe, 1, 2,
         3, 4,

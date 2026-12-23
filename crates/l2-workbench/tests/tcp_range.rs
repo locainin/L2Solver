@@ -377,7 +377,7 @@ fn error_order() -> Result<(), Box<dyn Error>> {
 }
 
 #[test]
-fn conflict_survives_retransmission_in_every_arrival_order() -> Result<(), Box<dyn Error>> {
+fn retransmission_conflict_order() -> Result<(), Box<dyn Error>> {
     // Across sequence wrap, the first and third observations agree on B
     // The competing X remains visible even after the later matching copy
     let start = u32::MAX - 1;
@@ -430,7 +430,7 @@ fn conflict_survives_retransmission_in_every_arrival_order() -> Result<(), Box<d
 }
 
 #[test]
-fn rejected_segments_do_not_consume_the_last_slot() -> Result<(), Box<dyn Error>> {
+fn rejected_segment_slot_free() -> Result<(), Box<dyn Error>> {
     use l2_workbench::tcp_range::MAX_SEGMENT_BYTES;
     let mut range = TcpRange::new_with_limits(0, 1, 1, 1)?;
     let mut payload = vec![0x55; MAX_SEGMENT_BYTES + 1];
@@ -460,7 +460,7 @@ fn rejected_segments_do_not_consume_the_last_slot() -> Result<(), Box<dyn Error>
 }
 
 #[test]
-fn adjacent_control_segments_keep_their_source_location() -> Result<(), Box<dyn Error>> {
+fn adjacent_control_location() -> Result<(), Box<dyn Error>> {
     // Neither half-open payload intersects [100, 103). Only the FINs are retained
     let mut range = TcpRange::new(100, 3)?;
     for (packet_index, sequence) in [(1, 97), (2, 103)] {

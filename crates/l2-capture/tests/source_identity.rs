@@ -1,7 +1,7 @@
 use l2_capture::{CaptureMetadata, InterfaceId, LinuxInterfaceIdentity};
 
 #[test]
-fn linux_interface_identity_zero_component() -> Result<(), String> {
+fn zero_identity_component() -> Result<(), String> {
     use l2_capture::LinuxInterfaceIdentityField as Field;
     for (device, inode, link_device, link_inode, index, field) in [
         (0, 12, 13, 14, 15, Field::NamespaceDevice),

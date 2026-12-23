@@ -85,7 +85,7 @@ fn selected_duration_controls_exact_deadline() {
 
 #[cfg(target_os = "linux")]
 #[test]
-fn invalid_limits_precede_interface_lookup() {
+fn limits_checked_first() {
     use l2_live::LiveLink;
 
     // An empty name cannot identify a real interface

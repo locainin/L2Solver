@@ -18,7 +18,7 @@ fn group_unicast_addresses_distinct() {
 }
 
 #[test]
-fn each_address_octet_survives_in_isolation() {
+fn address_octet_isolation() {
     // A nonzero suffix alone distinguishes a station from the unspecified address
     for position in 0..6 {
         for value in 1..=u8::MAX {

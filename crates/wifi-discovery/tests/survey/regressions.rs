@@ -207,7 +207,7 @@ fn untimed_watermark_group_identities_and_diagnostic_budget() -> TestResult {
 }
 
 #[test]
-fn full_inventory_keeps_existing_stations() -> TestResult {
+fn full_inventory_stations() -> TestResult {
     let mut survey = Survey::new(SurveyLimits::new(1, 2, 1, 1)?)?;
     let high = [2, 0, 0, 0, 0, 9];
     let extra = [2, 0, 0, 0, 0, 5];
@@ -241,7 +241,7 @@ fn full_inventory_keeps_existing_stations() -> TestResult {
 }
 
 #[test]
-fn diagnostic_limit_skips_truncated_input() -> TestResult {
+fn diagnostic_limit_truncated() -> TestResult {
     let limits = SurveyLimits::new(1, 1, 1, 1)?;
     let frame = frame_header(0x0108, AP, STATION, AP, &[]);
     let mut survey = Survey::new(limits)?;

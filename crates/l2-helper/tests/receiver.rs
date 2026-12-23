@@ -6,7 +6,7 @@ use l2_helper::{
 use std::error::Error;
 
 #[test]
-fn cancelled_read_leaves_first_frame_queued() -> Result<(), Box<dyn Error>> {
+fn cancelled_read_queued() -> Result<(), Box<dyn Error>> {
     let binding = InterfaceBindingRequest::new(1, 2, 3, 1)?;
     let mut receiver = QueueReceiveSocket::new(binding, vec![vec![1], vec![2]])?;
     let stop = CancellationToken::default();
@@ -21,7 +21,7 @@ fn cancelled_read_leaves_first_frame_queued() -> Result<(), Box<dyn Error>> {
 }
 
 #[test]
-fn oversized_queued_frames_report_the_largest_length() -> Result<(), Box<dyn Error>> {
+fn oversized_frame_max_length() -> Result<(), Box<dyn Error>> {
     let binding = InterfaceBindingRequest::new(1, 2, 3, 1)?;
     let frames = vec![
         vec![0; MAX_FRAME_BYTES + 1],
@@ -40,7 +40,7 @@ fn oversized_queued_frames_report_the_largest_length() -> Result<(), Box<dyn Err
 }
 
 #[test]
-fn replacement_does_not_redefine_original_binding() -> Result<(), Box<dyn Error>> {
+fn replacement_keeps_binding() -> Result<(), Box<dyn Error>> {
     let original = InterfaceBindingRequest::new(1, 2, 3, 1)?;
     let replacement = InterfaceBindingRequest::new(1, 2, 4, 1)?;
     let mut receiver = QueueReceiveSocket::new(original, vec![])?;

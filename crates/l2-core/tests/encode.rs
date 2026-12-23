@@ -124,7 +124,7 @@ fn short_output_buffer_left_unchanged() -> Result<(), Box<dyn std::error::Error>
 }
 
 #[test]
-fn rejects_fields_in_the_wrong_range() {
+fn invalid_field_range() {
     for (field, value) in [
         (FrameField::EtherType(1_500), 1_500),
         (FrameField::EtherType(1_535), 1_535),
@@ -139,7 +139,7 @@ fn rejects_fields_in_the_wrong_range() {
 }
 
 #[test]
-fn reports_unsupported_tag_position_without_writing() {
+fn unsupported_tag_position() {
     let valid = VlanTag {
         tpid: 0x8100,
         tci: 0,
@@ -163,7 +163,7 @@ fn reports_unsupported_tag_position_without_writing() {
 }
 
 #[test]
-fn rejects_invalid_fields_before_writing() {
+fn invalid_field_no_write() {
     let cases = [
         (
             ethernet_frame(Vec::new(), FrameField::Length(0), &[1], &[]),
@@ -249,7 +249,7 @@ fn oversized_frame_preserves_output() {
 }
 
 #[test]
-fn padding_counts_toward_frame_limit() {
+fn padding_frame_limit() {
     let padding = vec![0; 65_522];
     let oversized = ethernet_frame(Vec::new(), FrameField::Length(0), &[], &padding);
     let mut output = [0xa5; 128];

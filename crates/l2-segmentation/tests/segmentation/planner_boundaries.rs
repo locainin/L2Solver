@@ -137,7 +137,7 @@ fn planner_rejects_probe_count_overflow_and_empty_rule_sides() -> TestResult {
 }
 
 #[test]
-fn planner_rejects_collection_limits_before_content_validation() -> TestResult {
+fn planner_collection_limits() -> TestResult {
     let mut too_many_rules = PlanInput::for_replay([7; 16])?;
     too_many_rules.rules.resize(
         MAX_DIRECTED_RULES + 1,

@@ -245,7 +245,7 @@ fn accepted_arrival_reserves_window_events() -> TestResult {
 }
 
 #[test]
-fn canary_arrival_receipt_validates_scope_receiver_and_window_bounds() -> TestResult {
+fn arrival_receipt_bounds() -> TestResult {
     let (_plan, probe, canary, key, wire) = setup(RuleExpectation::Allow, 1)?;
     let verified = verify(UnverifiedCanary::new(&wire), &key)?;
     let dest = probe.destination_agent_id();
@@ -333,7 +333,7 @@ fn canary_arrival_receipt_validates_scope_receiver_and_window_bounds() -> TestRe
 }
 
 #[test]
-fn observe_wire_rejects_scope_mismatch_and_conflicting_window() -> TestResult {
+fn observe_wire_rejections() -> TestResult {
     let (plan, first, canary, key, wire) = setup(RuleExpectation::Allow, 2)?;
     let second = probe_at(&plan, 1)?;
     let dest = first.destination_agent_id();

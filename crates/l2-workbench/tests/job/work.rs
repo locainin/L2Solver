@@ -243,7 +243,7 @@ fn root_phase_replacement_rejects_an_overflow_with_scoped_work() -> TestResult {
 }
 
 #[test]
-fn phase_overflow_rolls_back_scoped_restore_and_allows_retry() -> TestResult {
+fn phase_overflow_rollback() -> TestResult {
     let phase = Phase::Ingestion;
     let id = "9".repeat(64);
     let source = Job::new("saved work");

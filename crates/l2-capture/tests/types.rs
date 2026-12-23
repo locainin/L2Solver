@@ -134,7 +134,7 @@ fn interface_ids_orderable_section_index() {
 }
 
 #[test]
-fn empty_capture_preserves_wire_length() -> Result<(), FrameError> {
+fn empty_capture_wire_length() -> Result<(), FrameError> {
     let interface = InterfaceId {
         section: 0,
         index: 1,
@@ -150,7 +150,7 @@ fn empty_capture_preserves_wire_length() -> Result<(), FrameError> {
 }
 
 #[test]
-fn collection_authority_requires_a_declaration() {
+fn authority_requires_declaration() {
     use l2_capture::CollectionAuthority;
     assert_eq!(CollectionAuthority::default(), CollectionAuthority::Absent);
     assert_eq!(CollectionAuthority::Absent.as_str(), "absent");

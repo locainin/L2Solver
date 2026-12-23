@@ -234,7 +234,7 @@ fn frames_larger_bounded_input_limit() {
 }
 
 #[test]
-fn reports_truncation_at_each_boundary() -> Result<(), DecodeError> {
+fn truncation_boundaries() -> Result<(), DecodeError> {
     let mut frame = vlan_frame(&[(0x8100, 7), (0x88a8, 8)], 3, &[0xaa, 0xbb, 0xcc, 0x99]);
 
     // Strip padding first, then walk backwards through the two known tag offsets

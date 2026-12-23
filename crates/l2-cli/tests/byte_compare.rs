@@ -245,7 +245,7 @@ fn rejects_empty_overlong_xor_keys() {
 }
 
 #[test]
-fn every_short_difference_pattern_has_maximal_spans() -> Result<(), Box<dyn std::error::Error>> {
+fn short_diff_maximal_spans() -> Result<(), Box<dyn std::error::Error>> {
     for pattern in 0..=u8::MAX {
         let right: [u8; 8] = std::array::from_fn(|i| (pattern >> i) & 1);
         let result = compare(
@@ -281,7 +281,7 @@ fn every_short_difference_pattern_has_maximal_spans() -> Result<(), Box<dyn std:
 }
 
 #[test]
-fn maximum_offset_can_select_a_full_remainder() -> Result<(), Box<dyn std::error::Error>> {
+fn max_offset_full_remainder() -> Result<(), Box<dyn std::error::Error>> {
     let mut left = vec![0; MAX_BYTE_OFFSET];
     left.resize(MAX_BYTE_OFFSET + MAX_SELECTED_BYTES, 7);
     let right = vec![7; MAX_SELECTED_BYTES];
@@ -309,7 +309,7 @@ fn maximum_offset_can_select_a_full_remainder() -> Result<(), Box<dyn std::error
 }
 
 #[test]
-fn full_span_list_truncates_only_on_another_run() -> Result<(), CompareError> {
+fn span_list_truncation() -> Result<(), CompareError> {
     let mut right = [1, 0].repeat(MAX_REPORTED_SPANS);
     let left = vec![0; right.len() + 3];
     for (extra, truncated) in [(0, false), (3, true)] {

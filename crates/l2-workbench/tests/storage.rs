@@ -6,7 +6,7 @@ use std::{
 use tempfile::NamedTempFile;
 
 #[test]
-fn mixed_write_rejection_preserves_pending_hole() -> io::Result<()> {
+fn mixed_write_preserves_hole() -> io::Result<()> {
     const RUN: usize = 64 * 1024;
     for (first, last) in [(0, 7), (7, 0)] {
         let mut file = NamedTempFile::new()?;
@@ -37,7 +37,7 @@ fn mixed_write_rejection_preserves_pending_hole() -> io::Result<()> {
 }
 
 #[test]
-fn leading_hole_preserves_unaligned_markers() -> io::Result<()> {
+fn leading_hole_markers() -> io::Result<()> {
     const HOLE: usize = 128 * 1024;
     let mut file = NamedTempFile::new()?;
     let path = file.path().to_owned();
@@ -61,7 +61,7 @@ fn leading_hole_preserves_unaligned_markers() -> io::Result<()> {
 }
 
 #[test]
-fn offset_rejection_allows_rewind_and_retry() -> io::Result<()> {
+fn offset_rejection_rewind() -> io::Result<()> {
     let mut file = NamedTempFile::new()?;
     file.seek(SeekFrom::Start(9))?;
     let error = SparseWriter::new(file.as_file_mut(), 8)
@@ -79,7 +79,7 @@ fn offset_rejection_allows_rewind_and_retry() -> io::Result<()> {
 
 #[cfg(unix)]
 #[test]
-fn read_only_file_propagates_write_and_finish_errors() -> io::Result<()> {
+fn read_only_write_errors() -> io::Result<()> {
     let file = NamedTempFile::new()?;
     let mut reader = fs::File::open(file.path())?;
     let mut dense = SparseWriter::new(&mut reader, 1)?;

@@ -21,7 +21,7 @@ fn rejects_malformed_json_inputs() {
 }
 
 #[test]
-fn over_budget_reads_only_one_probe_byte() -> Result<(), Box<dyn std::error::Error>> {
+fn over_budget_probe_byte() -> Result<(), Box<dyn std::error::Error>> {
     for maximum in [0, 1, 3, 5] {
         let mut input = Cursor::new(b"[1234] trailing");
         assert!(bounded_json::read_bytes(&mut input, maximum).is_err());
@@ -35,7 +35,7 @@ fn over_budget_reads_only_one_probe_byte() -> Result<(), Box<dyn std::error::Err
 }
 
 #[test]
-fn multibyte_json_budget_is_in_bytes() -> Result<(), Box<dyn std::error::Error>> {
+fn multibyte_byte_budget() -> Result<(), Box<dyn std::error::Error>> {
     let input = "\"é\"".as_bytes();
     assert_eq!(bounded_json::read::<String>(input, 4)?, "é");
     assert!(bounded_json::read::<String>(input, 3).is_err());
@@ -43,7 +43,7 @@ fn multibyte_json_budget_is_in_bytes() -> Result<(), Box<dyn std::error::Error>>
 }
 
 #[test]
-fn file_limit_precedes_parsing_and_preserves_the_tail() -> Result<(), Box<dyn std::error::Error>> {
+fn file_limit_preserves_tail() -> Result<(), Box<dyn std::error::Error>> {
     use std::io::{Read, Seek, Write};
     let mut file = tempfile::tempfile()?;
     file.write_all(b"skip[1]xtrue")?;
@@ -65,7 +65,7 @@ fn file_limit_precedes_parsing_and_preserves_the_tail() -> Result<(), Box<dyn st
 }
 
 #[test]
-fn read_failure_after_valid_json_is_not_eof() -> Result<(), Box<dyn std::error::Error>> {
+fn trailing_read_error() -> Result<(), Box<dyn std::error::Error>> {
     use std::io::{self, Read};
     struct FailedTail;
     impl Read for FailedTail {
@@ -87,7 +87,7 @@ fn read_failure_after_valid_json_is_not_eof() -> Result<(), Box<dyn std::error::
 }
 
 #[test]
-fn file_bytes_are_distinct_from_json_values() -> Result<(), Box<dyn std::error::Error>> {
+fn file_bytes_vs_values() -> Result<(), Box<dyn std::error::Error>> {
     let raw = b"[0]\0\xff";
     assert_eq!(bounded_json::read_bytes(raw.as_slice(), 5)?, raw);
     let error = bounded_json::read::<u8>(b"256".as_slice(), 3)
