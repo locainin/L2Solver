@@ -1,11 +1,12 @@
 //! Build and install the complete `L2Solver` CLI and helpers in one Cargo pass
 
 use std::{
-    collections::BTreeMap,
+    collections::{BTreeMap, BTreeSet},
     env,
+    error::Error,
     ffi::{OsStr, OsString},
-    fs::{self, OpenOptions},
-    io::{self, BufRead, BufReader},
+    fs,
+    io::{self, BufRead, BufReader, Write},
     path::{Path, PathBuf},
     process::{Command, Stdio},
 };
@@ -37,10 +38,9 @@ const BINARIES: &[&str] = &[
 #[cfg(not(target_os = "linux"))]
 const BINARIES: &[&str] = &["l2solver"];
 
-pub(super) fn run(
-    root: &Path,
-    install_root: Option<&Path>,
-) -> Result<(), Box<dyn std::error::Error>> {
+const MARKER_NAME: &str = ".l2solver-installed";
+
+pub(super) fn run(root: &Path, install_root: Option<&Path>) -> Result<(), Box<dyn Error>> {
     reject_root_user()?;
     let bin_dir = resolve_bin_directory(
         install_root,
@@ -49,7 +49,7 @@ pub(super) fn run(
     )?;
     let cargo = env::var_os("CARGO").unwrap_or_else(|| OsString::from("cargo"));
     let spec = build_specification(cargo);
-    let artifacts = build_release(root, &spec, expected_binaries())?;
+    let artifacts = build_release(root, &spec, BINARIES)?;
     let installed = install_binaries(&bin_dir, &artifacts)?;
     for path in &installed {
         println!("installed {}", path.display());
@@ -63,13 +63,13 @@ pub(super) fn run(
     Ok(())
 }
 
-pub(super) fn uninstall(install_root: Option<&Path>) -> Result<(), Box<dyn std::error::Error>> {
+pub(super) fn uninstall(install_root: Option<&Path>) -> Result<(), Box<dyn Error>> {
     let bin_dir = resolve_bin_directory(
         install_root,
         env::var_os("CARGO_HOME").as_ref(),
         env::var_os("HOME").as_ref(),
     )?;
-    let removed = uninstall_binaries(&bin_dir, expected_binaries())?;
+    let removed = uninstall_binaries(&bin_dir, BINARIES)?;
     if removed.is_empty() {
         println!("no L2Solver binaries found in {}", bin_dir.display());
     } else {
@@ -80,11 +80,7 @@ pub(super) fn uninstall(install_root: Option<&Path>) -> Result<(), Box<dyn std::
     Ok(())
 }
 
-const fn expected_binaries() -> &'static [&'static str] {
-    BINARIES
-}
-
-fn reject_root_user() -> Result<(), Box<dyn std::error::Error>> {
+fn reject_root_user() -> Result<(), Box<dyn Error>> {
     #[cfg(target_os = "linux")]
     {
         use std::os::unix::fs::MetadataExt;
@@ -118,7 +114,7 @@ fn resolve_bin_directory(
     install_root: Option<&Path>,
     cargo_home: Option<&OsString>,
     home: Option<&OsString>,
-) -> Result<PathBuf, Box<dyn std::error::Error>> {
+) -> Result<PathBuf, Box<dyn Error>> {
     if let Some(root) = install_root {
         if root.as_os_str().is_empty() {
             return Err("installation root cannot be empty".into());
@@ -141,7 +137,7 @@ fn build_release(
     workspace_root: &Path,
     spec: &CommandSpec,
     expected: &[&str],
-) -> Result<BTreeMap<String, PathBuf>, Box<dyn std::error::Error>> {
+) -> Result<BTreeMap<String, PathBuf>, Box<dyn Error>> {
     // Allow Cargo network access when needed on fresh checkouts and stream diagnostics live
     let mut child = Command::new(spec.program())
         .args(spec.arguments())
@@ -164,7 +160,7 @@ fn build_release(
 fn collect_artifacts<R: BufRead>(
     reader: R,
     expected: &[&str],
-) -> Result<BTreeMap<String, PathBuf>, Box<dyn std::error::Error>> {
+) -> Result<BTreeMap<String, PathBuf>, Box<dyn Error>> {
     let mut artifacts = BTreeMap::new();
     for line in reader.lines() {
         let line = line?;
@@ -207,94 +203,230 @@ fn collect_artifacts<R: BufRead>(
 fn install_binaries(
     bin_dir: &Path,
     artifacts: &BTreeMap<String, PathBuf>,
-) -> Result<Vec<PathBuf>, Box<dyn std::error::Error>> {
-    fs::create_dir_all(bin_dir)?;
-    let mut installed = Vec::with_capacity(artifacts.len());
-    for (index, (name, source)) in artifacts.iter().enumerate() {
+) -> Result<Vec<PathBuf>, Box<dyn Error>> {
+    fs::create_dir_all(bin_dir)
+        .map_err(|error| format!("could not create {}: {error}", bin_dir.display()))?;
+    let names = artifacts.keys().map(String::as_str).collect::<Vec<_>>();
+    let owned = read_marker(bin_dir, &names)?;
+
+    // Validate all sources and destinations before modifying anything
+    let mut existed = BTreeMap::new();
+    for (name, source) in artifacts {
+        let meta = fs::metadata(source)
+            .map_err(|error| format!("could not read {}: {error}", source.display()))?;
+        if !meta.is_file() {
+            return Err(format!("{} is not a regular file", source.display()).into());
+        }
         let destination = bin_dir.join(name);
-        atomic_copy_executable(source, &destination, name, index)?;
-        installed.push(destination);
+        existed.insert(
+            name.clone(),
+            check_owned(&destination, owned.contains(name), "overwrite")?,
+        );
     }
-    Ok(installed)
+
+    // Keep staged files on the destination filesystem and clean up on any early return
+    let staging = tempfile::tempdir_in(bin_dir)
+        .map_err(|error| format!("could not stage in {}: {error}", bin_dir.display()))?;
+    let staged_marker = staging.path().join(MARKER_NAME);
+    let mut marker = fs::File::create_new(&staged_marker)
+        .map_err(|error| format!("could not create {}: {error}", staged_marker.display()))?;
+    let mut staged = Vec::with_capacity(artifacts.len());
+    for (name, source) in artifacts {
+        let path = staging.path().join(name);
+        stage_file(source, &path)?;
+        writeln!(marker, "{name}")
+            .map_err(|error| format!("could not write {}: {error}", staged_marker.display()))?;
+        staged.push((name.clone(), bin_dir.join(name), path));
+    }
+    marker
+        .sync_all()
+        .map_err(|error| format!("could not sync {}: {error}", staged_marker.display()))?;
+    drop(marker);
+    publish_staged(bin_dir, &staged, &existed, &staged_marker)
 }
 
-fn uninstall_binaries(
-    bin_dir: &Path,
-    names: &[&str],
-) -> Result<Vec<PathBuf>, Box<dyn std::error::Error>> {
-    let mut removed = Vec::new();
-    for name in names {
-        let path = bin_dir.join(name);
-        match fs::symlink_metadata(&path) {
-            Ok(meta) if meta.is_dir() => {
-                return Err(format!("refusing to remove directory {}", path.display()).into());
-            }
-            Ok(_) => {
-                fs::remove_file(&path)?;
-                removed.push(path);
-            }
-            Err(error) if error.kind() == io::ErrorKind::NotFound => {}
-            Err(error) => return Err(error.into()),
+fn uninstall_binaries(bin_dir: &Path, known: &[&str]) -> Result<Vec<PathBuf>, Box<dyn Error>> {
+    let owned = read_marker(bin_dir, known)?;
+    if owned.is_empty() {
+        for name in known {
+            check_owned(&bin_dir.join(name), false, "remove")?;
         }
+        return Ok(Vec::new());
+    }
+
+    // Only the validated names in the marker belong to this installation
+    let mut targets = Vec::new();
+    for name in &owned {
+        let path = bin_dir.join(name);
+        if check_owned(&path, true, "remove")? {
+            targets.push((name, path));
+        }
+    }
+
+    let mut backups = Vec::with_capacity(targets.len());
+    let result = (|| -> Result<(), Box<dyn Error>> {
+        for (index, (name, path)) in targets.iter().enumerate() {
+            let backup = temp_path(bin_dir, name, "rm", index)?;
+            fs::rename(path, &backup)
+                .map_err(|error| format!("could not remove {}: {error}", path.display()))?;
+            backups.push((path.clone(), backup));
+        }
+        let marker = bin_dir.join(MARKER_NAME);
+        fs::remove_file(&marker)
+            .map_err(|error| format!("could not remove {}: {error}", marker.display()))?;
+        Ok(())
+    })();
+
+    if let Err(error) = result {
+        for (original, backup) in backups.iter().rev() {
+            let _ = fs::rename(backup, original);
+        }
+        return Err(error);
+    }
+    let mut removed = Vec::with_capacity(backups.len());
+    for (original, backup) in backups {
+        let _ = fs::remove_file(&backup);
+        removed.push(original);
     }
     Ok(removed)
 }
 
-fn atomic_copy_executable(
-    source: &Path,
-    destination: &Path,
-    name: &str,
-    index: usize,
-) -> Result<(), Box<dyn std::error::Error>> {
-    let parent = destination
-        .parent()
-        .ok_or("installation destination has no parent directory")?;
-    let (staged_path, mut staged_file) = create_staged_file(parent, name, index)?;
-    let copy_result = (|| -> io::Result<()> {
-        let mut reader = fs::File::open(source)?;
-        io::copy(&mut reader, &mut staged_file)?;
-        #[cfg(unix)]
-        staged_file.set_permissions(fs::Permissions::from_mode(0o755))?;
-        staged_file.sync_all()?;
-        Ok(())
-    })();
-    drop(staged_file);
-    if let Err(error) = copy_result {
-        let _ = fs::remove_file(&staged_path);
-        return Err(error.into());
+fn check_owned(path: &Path, managed: bool, action: &str) -> Result<bool, Box<dyn Error>> {
+    let Some(meta) = metadata_if_present(path)? else {
+        return Ok(false);
+    };
+    if !meta.is_file() {
+        return Err(format!("refusing to {action} non-regular path {}", path.display()).into());
     }
-    // Atomic rename avoids ETXTBSY when replacing an executable that is currently running
-    if let Err(error) = fs::rename(&staged_path, destination) {
-        let _ = fs::remove_file(&staged_path);
-        return Err(error.into());
+    if !managed {
+        return Err(format!("refusing to {action} unmanaged file {}", path.display()).into());
     }
+    Ok(true)
+}
+
+fn stage_file(source: &Path, path: &Path) -> Result<(), Box<dyn Error>> {
+    let mut src = fs::File::open(source)
+        .map_err(|error| format!("could not open {}: {error}", source.display()))?;
+    let mut dest = fs::File::create_new(path)
+        .map_err(|error| format!("could not stage {}: {error}", path.display()))?;
+    io::copy(&mut src, &mut dest).map_err(|error| {
+        format!(
+            "could not copy {} to {}: {error}",
+            source.display(),
+            path.display()
+        )
+    })?;
+    #[cfg(unix)]
+    dest.set_permissions(fs::Permissions::from_mode(0o755))
+        .map_err(|error| format!("could not chmod {}: {error}", path.display()))?;
+    dest.sync_all()
+        .map_err(|error| format!("could not sync {}: {error}", path.display()))?;
     Ok(())
 }
 
-fn create_staged_file(
+fn publish_staged(
+    bin_dir: &Path,
+    staged: &[(String, PathBuf, PathBuf)],
+    existed: &BTreeMap<String, bool>,
+    staged_marker: &Path,
+) -> Result<Vec<PathBuf>, Box<dyn Error>> {
+    let mut backups = Vec::new();
+    let mut created = Vec::new();
+    let mut installed = Vec::with_capacity(staged.len());
+
+    let commit = (|| -> Result<(), Box<dyn Error>> {
+        for (index, (name, destination, staged_path)) in staged.iter().enumerate() {
+            if existed.get(name).copied().unwrap_or(false) {
+                let backup = temp_path(bin_dir, name, "bak", index)?;
+                fs::rename(destination, &backup).map_err(|error| {
+                    format!("could not back up {}: {error}", destination.display())
+                })?;
+                backups.push((destination.clone(), backup));
+            } else {
+                created.push(destination.clone());
+            }
+            // Atomic rename avoids ETXTBSY when replacing an executable that is currently running
+            fs::rename(staged_path, destination)
+                .map_err(|error| format!("could not install {}: {error}", destination.display()))?;
+            installed.push(destination.clone());
+        }
+        let marker = bin_dir.join(MARKER_NAME);
+        fs::rename(staged_marker, &marker)
+            .map_err(|error| format!("could not write {}: {error}", marker.display()))?;
+        Ok(())
+    })();
+
+    if let Err(error) = commit {
+        for path in &created {
+            let _ = fs::remove_file(path);
+        }
+        for (destination, backup) in backups.iter().rev() {
+            let _ = fs::rename(backup, destination);
+        }
+        return Err(error);
+    }
+    for (_, backup) in &backups {
+        let _ = fs::remove_file(backup);
+    }
+    Ok(installed)
+}
+
+fn read_marker(bin_dir: &Path, known: &[&str]) -> Result<BTreeSet<String>, Box<dyn Error>> {
+    let path = bin_dir.join(MARKER_NAME);
+    let Some(meta) = metadata_if_present(&path)? else {
+        return Ok(BTreeSet::new());
+    };
+    let invalid = || format!("invalid installation marker {}", path.display());
+    if !meta.is_file() {
+        return Err(invalid().into());
+    }
+    // At most one line per known executable
+    let max_bytes: u64 = known.iter().map(|name| name.len() as u64 + 1).sum();
+    if meta.len() > max_bytes {
+        return Err(format!("installation marker {} is too large", path.display()).into());
+    }
+    let text = fs::read_to_string(&path)
+        .map_err(|error| format!("could not read {}: {error}", path.display()))?;
+    let mut files = BTreeSet::new();
+    for name in text.lines() {
+        if !known.contains(&name) || !files.insert(name.to_owned()) {
+            return Err(invalid().into());
+        }
+    }
+    if files.is_empty() {
+        return Err(invalid().into());
+    }
+    Ok(files)
+}
+
+fn metadata_if_present(path: &Path) -> Result<Option<fs::Metadata>, Box<dyn Error>> {
+    match fs::symlink_metadata(path) {
+        Ok(meta) => Ok(Some(meta)),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(None),
+        Err(error) => Err(format!("could not inspect {}: {error}", path.display()).into()),
+    }
+}
+
+fn temp_path(
     parent: &Path,
     name: &str,
+    tag: &str,
     index: usize,
-) -> Result<(PathBuf, fs::File), io::Error> {
+) -> Result<PathBuf, Box<dyn Error>> {
     let process = std::process::id();
     for attempt in 0..1_024_u32 {
         let candidate = parent.join(format!(
-            ".{name}.l2solver-install-{process}-{index}-{attempt}.tmp"
+            ".{name}.l2solver-{tag}-{process}-{index}-{attempt}.tmp"
         ));
-        match OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .open(&candidate)
-        {
-            Ok(file) => return Ok((candidate, file)),
-            Err(error) if error.kind() == io::ErrorKind::AlreadyExists => {}
-            Err(error) => return Err(error),
+        if metadata_if_present(&candidate)?.is_none() {
+            return Ok(candidate);
         }
     }
-    Err(io::Error::new(
-        io::ErrorKind::AlreadyExists,
-        "could not allocate a temporary staging file in destination directory",
-    ))
+    Err(format!(
+        "could not allocate a temporary path in {}",
+        parent.display()
+    )
+    .into())
 }
 
 fn is_on_path(bin_dir: &Path, path_env: Option<&OsStr>) -> bool {
