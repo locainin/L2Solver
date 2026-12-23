@@ -1,7 +1,9 @@
 use std::sync::mpsc::sync_channel;
 use std::time::Duration;
 
-use l2_helper::{HelperError, HelperReplyKind, QueueReceiveSocket, SessionStop, decode_reply};
+use l2_helper::{
+    ClientReply, HelperError, HelperReplyKind, QueueReceiveSocket, SessionStop, decode_reply,
+};
 use l2_helper_protocol::MessageKind;
 
 use super::{
@@ -33,22 +35,34 @@ fn genuine_control_not_data_shutdown() -> TestResult {
 
 #[test]
 fn terminal_acknowledgements_survive_immediate_frontend_drop() -> TestResult {
-    for (id, do_close, expected) in [
-        (82, true, SessionStop::Closed),
-        (83, false, SessionStop::Cancelled),
+    for (id, expected, frames, bytes) in [
+        (82, SessionStop::Closed, 0, 0),
+        (83, SessionStop::Cancelled, 0, 0),
+        (86, SessionStop::Closed, 2, 5),
+        (87, SessionStop::Cancelled, 2, 5),
     ] {
         let (sid, bind) = (session(id)?, binding(id)?);
         let Some(srv) = RunningServer::spawn(
             sid,
-            server_config(sid)?,
-            QueueReceiveSocket::new(bind, vec![])?,
+            config_with(sid, 2, 5, Duration::from_secs(5))?,
+            QueueReceiveSocket::new(bind, vec![vec![1, 2], vec![3, 4, 5]])?,
             None,
         )?
         else {
             return Ok(());
         };
-        if do_close {
-            assert_eq!(srv.client.hello()?, HelperReplyKind::Ready);
+        if frames > 0 || expected == SessionStop::Closed {
+            srv.client.hello()?;
+        }
+        if frames > 0 {
+            srv.client.open_receive(bind)?;
+            assert_eq!(srv.client.receive_next()?, ClientReply::Frame(vec![1, 2]));
+            assert_eq!(
+                srv.client.receive_next()?,
+                ClientReply::Frame(vec![3, 4, 5])
+            );
+        }
+        if expected == SessionStop::Closed {
             assert_eq!(srv.client.close()?, HelperReplyKind::Closed);
         } else {
             assert_eq!(srv.client.cancel()?, HelperReplyKind::Cancelled);
@@ -62,7 +76,11 @@ fn terminal_acknowledgements_survive_immediate_frontend_drop() -> TestResult {
         } = srv;
         drop((client, raw));
         let result = RunningServer::recv_and_join(&results, worker, Duration::from_secs(1))?;
-        assert!(matches!(result, Ok(report) if report.stop() == expected));
+        let report = result?;
+        assert_eq!(
+            (report.stop(), report.frames(), report.bytes()),
+            (expected, frames, bytes)
+        );
     }
     Ok(())
 }

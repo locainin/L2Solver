@@ -248,25 +248,40 @@ fn cancellation_unblocks_receive_and_works_before_handshake() -> TestResult {
 
 #[test]
 fn session_budget_stops_second_frame() -> TestResult {
+    use l2_helper::BudgetError::{FrameWouldExceedBytes, FrameWouldExceedCount};
+
     let (sid, bind) = (session(6)?, binding(6)?);
-    let cfg = config_with(sid, 1, 100, Duration::from_secs(5))?;
-    let Some(srv) = RunningServer::spawn(
-        sid,
-        cfg,
-        QueueReceiveSocket::new(bind, vec![vec![1], vec![2]])?,
-        None,
-    )?
-    else {
-        return Ok(());
-    };
-    srv.client.hello()?;
-    srv.client.open_receive(bind)?;
-    assert_eq!(srv.client.receive_next()?, ClientReply::Frame(vec![1]));
-    assert!(matches!(
-        srv.client.receive_next(),
-        Err(HelperError::RemoteBudgetExhausted)
-    ));
-    assert!(matches!(srv.join()?, Err(HelperError::Budget(_))));
+    for (frames, bytes, expected) in [
+        (1, 100, FrameWouldExceedCount),
+        (2, 1, FrameWouldExceedBytes),
+        (1, 1, FrameWouldExceedCount),
+    ] {
+        let cfg = config_with(sid, frames, bytes, Duration::from_secs(5))?;
+        assert_eq!(cfg.session(), sid);
+        assert_eq!(cfg.expected_peer(), PeerIdentity::current());
+        assert_eq!(
+            (cfg.limits().max_frames(), cfg.limits().max_bytes()),
+            (frames, bytes)
+        );
+        let Some(srv) = RunningServer::spawn(
+            sid,
+            cfg,
+            QueueReceiveSocket::new(bind, vec![vec![1], vec![2]])?,
+            None,
+        )?
+        else {
+            return Ok(());
+        };
+        srv.client.hello()?;
+        srv.client.open_receive(bind)?;
+        assert_eq!(srv.client.receive_next()?, ClientReply::Frame(vec![1]));
+        assert!(matches!(
+            srv.client.receive_next(),
+            Err(HelperError::RemoteBudgetExhausted)
+        ));
+        // The server checks the frame ceiling before reading another payload
+        assert!(matches!(srv.join()?, Err(HelperError::Budget(cause)) if cause == expected));
+    }
     Ok(())
 }
 
