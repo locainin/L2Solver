@@ -60,28 +60,60 @@ def iter_packets(data):
     """Yield packet offsets and lengths from a classic PCAP or PCAPNG byte buffer."""
     magic = bytes(data[:4])
     if magic in (b"\xd4\xc3\xb2\xa1", b"\xa1\xb2\xc3\xd4"):
+        if len(data) < 24:
+            raise ValueError("truncated classic PCAP header")
         endian = "<" if magic == b"\xd4\xc3\xb2\xa1" else ">"
         link_type = struct.unpack_from(endian + "I", data, 20)[0] & 0xFFFF
         cursor = 24
         while cursor < len(data):
-            _, _, captured, _ = struct.unpack_from(endian + "IIII", data, cursor)
+            if len(data) - cursor < 16:
+                raise ValueError("truncated classic PCAP record")
+            _, _, captured, original = struct.unpack_from(endian + "IIII", data, cursor)
+            end = cursor + 16 + captured
+            if captured > original or end > len(data):
+                raise ValueError("invalid classic PCAP record bounds")
             yield Packet(cursor + 16, captured, link_type)
-            cursor += 16 + captured
+            cursor = end
         return
     if magic != b"\x0a\x0d\x0d\x0a":
         raise ValueError("unsupported capture magic")
-    interfaces, cursor, endian = [], 0, "<"
+    interfaces, cursor, endian = [], 0, None
     while cursor < len(data):
+        if len(data) - cursor < 12:
+            raise ValueError("truncated PCAPNG block")
         if bytes(data[cursor : cursor + 4]) == b"\x0a\x0d\x0d\x0a":
-            endian = "<" if bytes(data[cursor + 8 : cursor + 12]) == b"\x4d\x3c\x2b\x1a" else ">"
+            order = bytes(data[cursor + 8 : cursor + 12])
+            endian = {b"\x4d\x3c\x2b\x1a": "<", b"\x1a\x2b\x3c\x4d": ">"}.get(order)
             interfaces = []
+        if endian is None:
+            raise ValueError("missing PCAPNG section byte order")
         kind, length = struct.unpack_from(endian + "II", data, cursor)
+        end = cursor + length
+        if (
+            length < 12
+            or length % 4
+            or end > len(data)
+            or struct.unpack_from(endian + "I", data, end - 4)[0] != length
+        ):
+            raise ValueError("invalid PCAPNG block bounds")
         if kind == 1:
+            if length < 20:
+                raise ValueError("truncated PCAPNG interface block")
             interfaces.append(struct.unpack_from(endian + "H", data, cursor + 8)[0])
         elif kind == 6:
-            interface, _, _, captured, _ = struct.unpack_from(endian + "IIIII", data, cursor + 8)
+            if length < 32:
+                raise ValueError("truncated PCAPNG packet block")
+            interface, _, _, captured, original = struct.unpack_from(
+                endian + "IIIII", data, cursor + 8
+            )
+            if (
+                interface >= len(interfaces)
+                or captured > original
+                or cursor + 28 + ((captured + 3) & ~3) > end - 4
+            ):
+                raise ValueError("invalid PCAPNG packet bounds")
             yield Packet(cursor + 28, captured, interfaces[interface])
-        cursor += length
+        cursor = end
 
 
 def write_capture(path, records):

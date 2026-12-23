@@ -345,6 +345,7 @@ jobs:
           output=$(mktemp -d)
           bash tests/lab/namespace.sh "$candidate/l2solver" "$output"
           python3 crates/l2-cli/tests/report_shell_terminal.py "$candidate/l2solver"
+          python3 -m benchmarks.check_packaged_extract "$candidate"
           python3 -m benchmarks.cli_resources --binary "$candidate/l2solver" --suite --records 10000
 
       - name: Check generated completion syntax

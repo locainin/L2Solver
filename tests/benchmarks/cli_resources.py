@@ -483,3 +483,17 @@ def test_history_preserves_baseline(tmp_path, monkeypatch):
     )
     with pytest.raises(SystemExit):
         profile.parse_args()
+
+
+@pytest.mark.parametrize(
+    "bad_data",
+    [
+        b"\x0a\x0d\x0d\x0a\x00\x00\x00\x00\x4d\x3c\x2b\x1a",
+        b"\x0a\x0d\x0d\x0a\x1c\x00\x00\x00\x4d\x3c\x2b\x1a" + b"\x00" * 12 + b"\x00\x00\x00\x00",
+        b"\xd4\xc3\xb2\xa1" + b"\x00" * 20 + b"\x01\x00\x00\x00\x00\x00\x00\x00\x20\x00\x00\x00\x20\x00\x00\x00",
+    ],
+    ids=["zero-length-pcapng", "mismatched-trailer-pcapng", "truncated-classic-pcap"],
+)
+def test_iter_packets_rejects_malformed_bounds(bad_data):
+    with pytest.raises(ValueError):
+        list(iter_packets(bad_data))

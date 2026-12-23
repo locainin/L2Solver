@@ -410,6 +410,7 @@ def test_release_candidate_exercises_passive_sibling(workflow_doc, step_named):
     assert "tests/lab/namespace.sh" in smoke["run"]
     assert "l2-capture-helper" in smoke["run"]
     assert "report_shell_terminal.py" in smoke["run"]
+    assert "benchmarks.check_packaged_extract" in smoke["run"]
     assert "benchmarks.cli_resources" in smoke["run"]
     assert steps.index(step_named(steps, "Build Linux release candidate")) < steps.index(smoke)
 
