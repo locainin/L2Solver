@@ -15,6 +15,7 @@
 <p>
   <a href="#installation">Installation</a> ·
   <a href="#quick-start">Quick Start</a> ·
+  <a href="#run-the-benchmarks">Benchmarks</a> ·
   <a href="#capabilities">Capabilities</a> ·
   <a href="#security-and-architecture">Security &amp; Architecture</a>
 </p>
@@ -25,7 +26,7 @@
 
 ## Installation
 
-Requires **Rust 1.96+**, Cargo, `cc`, and `make`. Installs `l2solver` (all features) and its Linux helpers into `~/.cargo/bin` (pass `--root <DIR>` for a custom prefix).
+Requires **Rust 1.96+**, Cargo, `cc`, and `make`. Installs `l2solver` with all supported production features for your platform (plus Linux helpers) into `$CARGO_HOME/bin` (default `~/.cargo/bin`; pass `--root <DIR>` for a custom prefix).
 
 ```sh
 git clone https://github.com/locainin/L2Solver.git
@@ -45,6 +46,8 @@ Uninstall:
 ```sh
 cargo xtask uninstall
 ```
+
+Use the same `--root <DIR>` for installation and removal. The installer tracks filenames in `bin/.l2solver-installed`. Upgrades and removal also affect local replacements at those paths.
 
 > Offline analysis runs without root. Linux live capture and active Layer 2 probing require `CAP_NET_RAW` on the helper binaries; see `scripts/install.sh` and `scripts/system_install.py` for audited `/usr/local` deployment with rollback and shell completions.
 
@@ -98,6 +101,18 @@ l2solver active stp guard-assess -i eth0 --allow-superior-bpdu --dedicated-inter
 
 > [!CAUTION]
 > **Treat recovered files as untrusted.** HTTP and FTP payloads, carved binaries, and archive members may be malicious. Review `recovered/summary.txt` and `recovered/manifest.json` before opening extracted files.
+
+---
+
+## Run the benchmarks
+
+The benchmark tools stay in the repository. To repeat the Linux CI workload from a checkout, use Python 3.11+, GNU `time`, and an installed `l2solver` on your `PATH`.
+
+```sh
+python3 -m benchmarks.cli_resources --binary "$(command -v l2solver)" --suite --records 10000
+```
+
+The suite generates its own captures and prints JSON with throughput, elapsed time and peak memory. Compare runs on the same machine with the same build profile and feature set.
 
 ---
 
