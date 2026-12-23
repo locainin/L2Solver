@@ -1,7 +1,7 @@
 use l2_core::{MacAddress, MacAddressError};
 
 #[test]
-fn unicast_mac_is_accepted_and_preserves_bytes() -> Result<(), MacAddressError> {
+fn unicast_mac_valid() -> Result<(), MacAddressError> {
     for raw in [
         [0x02, 0x00, 0x00, 0x00, 0x00, 0x01],
         [0x00, 0x11, 0x22, 0x33, 0x44, 0x55],
@@ -14,7 +14,7 @@ fn unicast_mac_is_accepted_and_preserves_bytes() -> Result<(), MacAddressError> 
 }
 
 #[test]
-fn zero_broadcast_and_multicast_macs_are_rejected() {
+fn invalid_mac_rejected() {
     assert_eq!(MacAddress::new([0; 6]), Err(MacAddressError::Zero));
     assert_eq!(MacAddress::new([0xff; 6]), Err(MacAddressError::Broadcast));
     assert_eq!(
