@@ -856,7 +856,6 @@ dependencies = [
  "nix",
  "rscap",
  "rustix",
- "serde_json",
 ]
 
 [[package]]
@@ -2023,13 +2022,6 @@ dependencies = [
  "wifi-codecs",
  "wifi-core",
  "wifi-radiotap",
-]
-
-[[package]]
-name = "wifi-lab"
-version = "0.1.0"
-dependencies = [
- "wifi-discovery",
 ]
 
 [[package]]

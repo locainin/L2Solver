@@ -20,7 +20,7 @@ use super::{
 };
 
 #[cfg(target_os = "linux")]
-use super::{arp_lab, canary_assess};
+use super::canary_assess;
 
 /// Process outcome that the main application can map to its own exit policy
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -224,10 +224,6 @@ fn execute_arp(
         ArpCommand::TaggedAssess(options) => {
             crate::state_assessment_probe::run_tagged_arp(options, format, cancelled, output)
         }
-        #[cfg(target_os = "linux")]
-        ArpCommand::Lab(options) => arp_lab::run(options, format, cancelled, output),
-        #[cfg(not(target_os = "linux"))]
-        ArpCommand::Lab(_) => Err(Error::Unsupported("arp_lab")),
     }
 }
 

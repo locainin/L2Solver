@@ -145,20 +145,6 @@ fn error_variants_map_codes_stages_and_sources() {
         "interface scope is invalid",
     );
     assert_error_shape(
-        &ActiveError::ArpLab(std::io::Error::new(ErrorKind::PermissionDenied, "denied")),
-        "permission_denied",
-        "helper",
-        true,
-        "network namespace support",
-    );
-    assert_error_shape(
-        &ActiveError::ArpLab(std::io::Error::other("lab error")),
-        "io_error",
-        "helper",
-        true,
-        "isolated ARP lab failed: lab error",
-    );
-    assert_error_shape(
         &ActiveError::Plan(l2_active::PlanError::InvalidTimeout),
         "invalid_scope",
         "preparation",

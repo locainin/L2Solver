@@ -45,12 +45,7 @@ impl Peer {
     }
 }
 
-pub struct ReceivedMessage {
-    pub record: Vec<u8>,
-    pub credentials: UnixCredentials,
-}
-
-pub fn seqpacket_pair() -> io::Result<(OwnedFd, OwnedFd)> {
+fn seqpacket_pair() -> io::Result<(OwnedFd, OwnedFd)> {
     let (parent, child) = socketpair(
         AddressFamily::Unix,
         SockType::SeqPacket,
@@ -63,7 +58,7 @@ pub fn seqpacket_pair() -> io::Result<(OwnedFd, OwnedFd)> {
     Ok((parent, child))
 }
 
-pub fn wait_fd<Fd: AsFd>(fd: &Fd, event: PollFlags, deadline: Instant) -> io::Result<()> {
+fn wait_fd<Fd: AsFd>(fd: &Fd, event: PollFlags, deadline: Instant) -> io::Result<()> {
     let now = Instant::now();
     if now >= deadline {
         return Err(io::Error::new(
@@ -86,7 +81,7 @@ pub fn wait_fd<Fd: AsFd>(fd: &Fd, event: PollFlags, deadline: Instant) -> io::Re
     }
 }
 
-pub fn send_record<Fd: AsFd>(fd: &Fd, record: &[u8], deadline: Instant) -> io::Result<()> {
+fn send_record<Fd: AsFd>(fd: &Fd, record: &[u8], deadline: Instant) -> io::Result<()> {
     if record.is_empty() || record.len() > wire::MAX_RECORD {
         return Err(wire::invalid_record());
     }
@@ -144,9 +139,9 @@ impl ReceiveScratch {
 fn try_receive_with_scratch<Fd: AsFd>(
     fd: &Fd,
     deadline: Instant,
-    expected_peer: Option<Peer>,
+    expected_peer: Peer,
     scratch: &mut ReceiveScratch,
-) -> io::Result<Option<ReceivedMessage>> {
+) -> io::Result<Option<Vec<u8>>> {
     // Avoid allocating receive buffers when the deadline already passed
     crate::deadline::ensure_before(deadline)?;
     scratch.ensure_allocated()?;
@@ -161,7 +156,7 @@ fn try_receive_with_scratch<Fd: AsFd>(
         )
         .map(|message| check_message(&message, expected_peer))
     });
-    let (count, credentials) = match received {
+    let count = match received {
         Ok(result) => result?,
         Err(error) if error.kind() == io::ErrorKind::WouldBlock => return Ok(None),
         // A retry slice may end before the operation's actual deadline
@@ -174,20 +169,7 @@ fn try_receive_with_scratch<Fd: AsFd>(
         .bytes
         .get(..count)
         .ok_or_else(wire::invalid_record)?;
-    Ok(Some(ReceivedMessage {
-        record: crate::buffer::copy(slice)?,
-        credentials,
-    }))
-}
-
-pub fn receive_message<Fd: AsFd>(fd: &Fd, deadline: Instant) -> io::Result<ReceivedMessage> {
-    let mut scratch = ReceiveScratch::empty();
-    loop {
-        if let Some(message) = try_receive_with_scratch(fd, deadline, None, &mut scratch)? {
-            return Ok(message);
-        }
-        wait_fd(fd, PollFlags::POLLIN, deadline)?;
-    }
+    Ok(Some(crate::buffer::copy(slice)?))
 }
 
 pub struct Channel {
@@ -239,10 +221,7 @@ impl Channel {
             .scratch
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        Ok(
-            try_receive_with_scratch(&self.fd, deadline, Some(self.peer), &mut scratch)?
-                .map(|message| message.record),
-        )
+        try_receive_with_scratch(&self.fd, deadline, self.peer, &mut scratch)
     }
 
     pub fn wait(&self, event: PollFlags, deadline: Instant) -> io::Result<()> {
@@ -261,8 +240,8 @@ impl Channel {
 
 fn check_message(
     message: &nix::sys::socket::RecvMsg<'_, '_, ()>,
-    expected_peer: Option<Peer>,
-) -> io::Result<(usize, UnixCredentials)> {
+    expected_peer: Peer,
+) -> io::Result<usize> {
     let count = message.bytes;
     let truncated = message.flags.contains(MsgFlags::MSG_CTRUNC);
     let mut credentials = None;
@@ -273,7 +252,7 @@ fn check_message(
         for control in message.cmsgs().map_err(errno)? {
             match control {
                 ControlMessageOwned::ScmCredentials(credential) => {
-                    let matches = expected_peer.is_none_or(|peer| peer.matches(&credential));
+                    let matches = expected_peer.matches(&credential);
                     wrong_peer |= credentials.is_some() || !matches;
                     if credentials.replace(credential).is_some() {
                         extra = true;
@@ -308,19 +287,13 @@ fn check_message(
             "unexpected helper peer credentials",
         ));
     }
-    if count == 0 || truncated || extra || count > wire::MAX_RECORD {
+    if count == 0 || truncated || extra || count > wire::MAX_RECORD || credentials.is_none() {
         return Err(io::Error::new(
             io::ErrorKind::InvalidData,
             "invalid helper record or ancillary data",
         ));
     }
-    let Some(credentials) = credentials else {
-        return Err(io::Error::new(
-            io::ErrorKind::InvalidData,
-            "invalid helper record or ancillary data",
-        ));
-    };
-    Ok((count, credentials))
+    Ok(count)
 }
 
 fn retry_interrupted<T>(
