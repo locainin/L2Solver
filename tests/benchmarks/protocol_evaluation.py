@@ -215,11 +215,31 @@ def test_blind_manifest_rejects_paths_outside_its_root(tmp_path):
         load_blind_manifest(tmp_path / "manifest.json")
 
 
-def test_blind_manifest_enforces_per_capture_and_aggregate_byte_limits(tmp_path):
+def test_case_limit_must_be_positive():
+    with pytest.raises(ValueError, match="max_cases"):
+        BlindEvaluationLimits(max_cases=0)
+
+
+@pytest.mark.parametrize(("payload", "messages", "field"), [
+    (b"", 1, "capture_bytes"),
+    (b"capture", 0, "message_count"),
+])
+def test_protocol_cases_require_nonempty_input(tmp_path, payload, messages, field):
+    case = _case(tmp_path, "sample", "development", "family-a", "group-a", payload)
+    case["message_count"] = messages
+    with pytest.raises(ValueError, match=field):
+        load_blind_manifest(_manifest(tmp_path, [case]))
+
+
+def test_blind_manifest_enforces_case_and_byte_limits(tmp_path):
     first = _case(tmp_path, "first", "development", "family-a", "group-a", b"1234567")
     second = _case(tmp_path, "second", "development", "family-a", "group-a", b"7654321")
     manifest_path = _manifest(tmp_path, [first, second])
 
+    exact = BlindEvaluationLimits(max_cases=2, max_capture_bytes=7, max_input_bytes=14)
+    assert len(load_blind_manifest(manifest_path, limits=exact).cases) == 2
+    with pytest.raises(ValueError, match="case count"):
+        load_blind_manifest(manifest_path, limits=BlindEvaluationLimits(max_cases=1))
     with pytest.raises(ValueError, match="oversized capture_bytes"):
         load_blind_manifest(
             manifest_path,

@@ -65,7 +65,7 @@ from pathlib import Path
 cfg = json.loads(sys.argv[1])
 if cfg["test_caps"]:
     sys.path.insert(0, cfg["test_dir"])
-    from test_installer_recovery import use_test_capabilities
+    from installer_recovery import use_test_capabilities
 
 spec = importlib.util.spec_from_file_location("publisher", cfg["publisher"])
 installer = importlib.util.module_from_spec(spec)

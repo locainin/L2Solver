@@ -563,6 +563,37 @@ class IndexExecutionTests(unittest.TestCase):
             self.assertEqual(result["status"], "evidence_failure")
             self.assertIn("source", result["error"])
 
+    def test_request_before_response_matches_index_and_export(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            catalogue, _, metadata, capture, packets = packet_sample(
+                root, payloads=(b"request", b"\xc0\x00\x02\x02", b"destination"),
+            )
+            flows, relationships = sample_facts(metadata, packets)
+            flows[0].update(first_packet=2, last_packet=3,
+                            frame_bytes=sum(packet.length for packet in packets[1:]))
+            relationships[0].update(request_packet=1, response_packet=2, destination_packet=3,
+                                    association="matched")
+            relationships[0]["answer_range"].update(packet=2, offset=packets[1].offset)
+            binary = program(root, capture, metadata, packets, flows, relationships)
+            result = run_sample(load_catalogue(catalogue)[0], binary, "matched", 5, mode="index")
+            self.assertEqual(result["status"], "complete", result.get("error"))
+
+    def test_request_cannot_be_its_own_response(self):
+        for source in ("index", "export"):
+            with self.subTest(source=source), tempfile.TemporaryDirectory() as directory:
+                root = Path(directory)
+                catalogue, _, metadata, capture, packets = packet_sample(root)
+                flows, exported = sample_facts(metadata, packets)
+                indexed = [dict(exported[0])]
+                row = indexed[0] if source == "index" else exported[0]
+                row["request_packet"] = row["response_packet"]
+                binary = program(root, capture, metadata, packets, flows, exported,
+                                 database_relationships=indexed)
+                result = run_sample(load_catalogue(catalogue)[0], binary, source, 5, mode="index")
+                self.assertEqual(result["status"], "evidence_failure")
+                self.assertIn("request is not before", result["error"])
+
     def test_rejects_invalid_relationship_capture_order(self):
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)

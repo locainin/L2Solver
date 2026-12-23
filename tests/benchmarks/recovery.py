@@ -631,6 +631,16 @@ def test_recovery_benchmark_runs_cold_warm_deep_and_verified_resume(
     assert (tmp_path / result_directory / "recovery.json").is_file()
 
 
+def test_zero_jobs_rejected_before_recovery_starts(tmp_path):
+    from benchmarks.runner.catalogue import load_catalogue
+
+    catalogue, *_ = write_sample(tmp_path)
+    sample = load_catalogue(catalogue)[0]
+    with pytest.raises(ValueError, match="jobs must be a positive integer"):
+        run_recovery_benchmark(sample, tmp_path / "unused", tmp_path / "results",
+                               run_id="zero-jobs", jobs=0)
+
+
 def test_recovery_benchmark_can_stop_after_same_output_warm_run(tmp_path):
     catalogue, _sample_dir, _metadata, _capture = write_sample(tmp_path)
     from benchmarks.runner.catalogue import load_catalogue
@@ -644,12 +654,14 @@ def test_recovery_benchmark_can_stop_after_same_output_warm_run(tmp_path):
         run_id="cold-warm",
         catalogue_path=catalogue,
         scenario_set="cold-warm",
+        jobs=2,
         timeout=10,
     )
 
     assert report["status"] == "complete"
     assert report["conditions"]["scenario_set"] == "cold-warm"
     assert list(report["runs"]) == ["cold", "warm"]
+    assert all(run["jobs"] == 2 for run in report["runs"].values())
     assert report["runs"]["warm"]["same_output_identity_as_cold"] is True
 
 

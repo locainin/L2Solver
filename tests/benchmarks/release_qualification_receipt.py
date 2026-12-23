@@ -8,21 +8,16 @@ from benchmarks.qualification import __main__ as qualification
 from benchmarks.qualification.receipt import build_receipt, runner_identity_status
 
 
-def test_passed_candidate_checks_do_not_claim_unrun_release_scenarios():
-    receipt = build_receipt(
-        {"source_commit": "a" * 40},
-        {
-            name: {"status": "passed"}
-            for name in (
-                "source_identity",
-                "runner_identity",
-                "package",
-                "elf",
-                "packaged_startup",
-                "packaged_cli",
-            )
-        },
-    )
+@pytest.fixture
+def passed_checks():
+    return {
+        name: {"status": "passed"}
+        for name in ("source_identity", "runner_identity", "package", "elf", "packaged_startup", "packaged_cli")
+    }
+
+
+def test_passed_candidate_checks_do_not_claim_unrun_release_scenarios(passed_checks):
+    receipt = build_receipt({"source_commit": "a" * 40}, passed_checks)
     assert receipt["candidate_checks_passed"] is True
     assert receipt["release_qualified"] is False
     assert receipt["external_scenarios"]
@@ -42,23 +37,20 @@ def test_passed_candidate_checks_do_not_claim_unrun_release_scenarios():
     }
 
 
-def test_blocked_or_failed_candidate_checks_cannot_pass_the_candidate_gate():
-    for status in ("blocked", "failed"):
-        checks = {
-            name: {"status": "passed"}
-            for name in (
-                "source_identity",
-                "runner_identity",
-                "package",
-                "elf",
-                "packaged_startup",
-                "packaged_cli",
-            )
-        }
-        checks["elf"] = {"status": status}
-        receipt = build_receipt({}, checks)
-        assert receipt["candidate_checks_passed"] is False
-        assert receipt["release_qualified"] is False
+@pytest.mark.parametrize(
+    ("status", "candidate_only", "exit_code"),
+    [("passed", True, 0), ("passed", False, 3), ("blocked", True, 3), ("failed", True, 1)],
+)
+def test_candidate_gate_exit_status(monkeypatch, passed_checks, status, candidate_only, exit_code):
+    passed_checks["elf"]["status"] = status
+    receipt = build_receipt({}, passed_checks)
+    assert receipt["candidate_checks_passed"] is (status == "passed")
+    assert receipt["release_qualified"] is False
+    monkeypatch.setattr(qualification, "execute", lambda *_: receipt)
+    args = ["--package-directory", "package", "--output-directory", "output"]
+    if candidate_only:
+        args.append("--candidate-only")
+    assert qualification.main(args) == exit_code
 
 
 def test_missing_candidate_check_cannot_pass_the_candidate_gate():

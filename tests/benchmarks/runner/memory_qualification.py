@@ -67,8 +67,10 @@ def identities(trial):
             for item in trial["output"]["artifacts"]]
 
 
-def test_partial_capture_with_exact_artifacts_and_measured_limits_is_accepted(memory_trial):
-    result = assess_memory_trial(memory_trial, identities(memory_trial), jobs=4, expected_cases=3)
+def test_partial_capture_at_memory_and_worker_limits_is_accepted(memory_trial):
+    memory = memory_trial["progress"]["memory_admission"]
+    memory["peak_charged_bytes"] = memory["limit_bytes"]
+    result = assess_memory_trial(memory_trial, identities(memory_trial), jobs=2, expected_cases=3)
     assert result == {"accepted": True, "failures": []}
 
 
@@ -169,10 +171,12 @@ def test_absent_process_status_is_not_accepted(memory_trial):
     assert "exit_status" in result["failures"]
 
 
-def test_admitted_peak_cannot_exceed_the_reported_pool_size(memory_trial):
-    memory_trial["progress"]["recovery_worker_pool_size"] = 1
+@pytest.mark.parametrize(("pool", "accepted"), [(1, False), (2, True), (4, True), (5, False)])
+def test_pool_size_between_peak_and_job_limit(memory_trial, pool, accepted):
+    memory_trial["progress"]["recovery_worker_pool_size"] = pool
     result = assess_memory_trial(memory_trial, identities(memory_trial), jobs=4, expected_cases=3)
-    assert "memory_admission" in result["failures"]
+    assert result["accepted"] is accepted
+    assert result["failures"] == ([] if accepted else ["memory_admission"])
 
 
 @pytest.mark.parametrize("expected_cases", [None, True, 0, -1, 1.5, 2, 4])

@@ -3,6 +3,7 @@
 import os
 import shutil
 import subprocess
+import sys
 from pathlib import Path
 
 import pytest
@@ -70,6 +71,21 @@ def test_probes_use_isolated_user_config(discovery, tmp_path, monkeypatch):
     homes = marker.read_text().splitlines()
     assert len(homes) == 2
     assert all(home != os.environ.get("HOME") for home in homes)
+
+
+@pytest.mark.parametrize(
+    "output, status, accepted",
+    [
+        ("b'x' * 65536", 0, True),
+        ("b'x' * 65537", 0, False),
+        ("b'valid path'", 1, False),
+        (r"b'invalid\xff'", 0, False),
+    ],
+    ids=["exact-limit", "one-byte-over", "failed-process", "invalid-utf8"],
+)
+def test_probe_requires_complete_valid_output(discovery, output, status, accepted):
+    command = [sys.executable, "-c", f"import sys; sys.stdout.buffer.write({output}); sys.exit({status})"]
+    assert discovery.probe(command, dict(os.environ)) == (["x" * 65536] if accepted else [])
 
 
 def test_probe_stops_program_when_output_exceeds_its_limit(discovery, tmp_path):

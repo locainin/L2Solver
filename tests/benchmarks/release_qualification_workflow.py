@@ -63,6 +63,6 @@ def test_review_workflow_runs_python_doctests_and_warning_checked_rustdoc(workfl
         "cargo doc --workspace --all-features --no-deps --locked",
     ):
         assert required in workflow_text
-    assert "--ignore=tests/benchmarks/test_cgroup_enforcement.py" not in workflow_text
-    assert "--ignore=tests/benchmarks/test_filesystem_fault_runner.py" not in workflow_text
+    assert "--ignore=tests/benchmarks/cgroup_enforcement.py" not in workflow_text
+    assert "--ignore=tests/benchmarks/filesystem_fault_runner.py" not in workflow_text
     assert workflow_text.count("RUSTDOCFLAGS: -D warnings") >= 2

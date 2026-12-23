@@ -1,6 +1,5 @@
 """Synthetic PCAP and PCAPNG files exercise the independent record index."""
 
-import hashlib
 import io
 import struct
 import unittest
@@ -33,13 +32,15 @@ class CaptureTests(unittest.TestCase):
         reader = TrackingReader(capture_bytes)
         capture = SeekableCapture(reader)
 
+        self.assertEqual(capture[0], capture_bytes[0])
+        self.assertEqual(capture[-1], capture_bytes[-1])
+        self.assertEqual(capture.read_range(len(capture), 0), b"")
+        self.assertEqual(list(capture.iter_chunks(len(capture), 0)), [])
         self.assertEqual(sum(1 for _ in iter_packets(capture)), 256)
         crossing = CAPTURE_READ_CHUNK_BYTES - 3
         self.assertEqual(capture.read_range(crossing, 20), capture_bytes[crossing:crossing + 20])
-        digest = hashlib.sha256()
-        for chunk in capture.iter_chunks(0, len(capture)):
-            digest.update(chunk)
-        self.assertEqual(digest.digest(), hashlib.sha256(capture_bytes).digest())
+        chunks = capture.iter_chunks(0, len(capture))
+        self.assertEqual(b"".join(chunks), capture_bytes)
         self.assertLessEqual(reader.largest_read, CAPTURE_READ_CHUNK_BYTES)
 
     def test_classic_index_bounds_retained_records(self):

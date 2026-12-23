@@ -1,9 +1,11 @@
 """Keep packaged CLI acceptance tied to real outputs and observed status."""
 
 import hashlib
+import struct
 
 import pytest
 
+from benchmarks.qualification import cli
 from benchmarks.qualification.cli import (
     check_export,
     check_packaged_startup,
@@ -40,8 +42,13 @@ def test_packaged_startup_rejects_loader_failure_for_each_executable(tmp_path, f
 
 def test_http_fixture_contains_two_independently_readable_packets():
     capture = http_capture()
-    assert packet_index(capture).total == 2
+    packets = packet_index(capture)
+    assert packets.total == 2
     assert BODY in capture
+    for packet in packets.records:
+        # The IPv4 header including its checksum must sum to zero modulo 65535
+        words = struct.unpack_from("!10H", capture, packet.offset + 14)
+        assert sum(words) % 65535 == 0
 
 
 def valid_output():
@@ -104,3 +111,21 @@ def test_stdout_reports_publication_or_reuse_separately_from_json_progress(tmp_p
     path.write_text('{"counters": {}}\n', encoding="utf-8")
     with pytest.raises(ValueError, match="stdout"):
         check_stdout(path, reused=False)
+
+
+@pytest.mark.parametrize(("hits", "changed"), [(1, False), (0, False), (1, True)])
+def test_warm_reuse_requires_cache_hit_and_unchanged_files(tmp_path, monkeypatch, hits, changed):
+    def observed_run(*args, reused=False, **kwargs):
+        files = ["changed"] if reused and changed else ["original"]
+        return {"output": {"files": files}, "progress": {"cache_hits": hits if reused else 0}}
+
+    monkeypatch.setattr(cli, "_run", observed_run)
+    monkeypatch.setattr(cli.shutil, "which", lambda _: None)
+    directory = tmp_path / "qualification"
+    if changed or not hits:
+        with pytest.raises(ValueError, match="warm publication reuse"):
+            cli.run_packaged_cli("candidate", directory)
+    else:
+        result = cli.run_packaged_cli("candidate", directory)
+        assert result["status"] == "blocked"
+        assert "TShark" in result["reason"]

@@ -10,6 +10,9 @@ import pytest
 ROOT = Path(__file__).resolve().parents[2]
 PUBLISHER = ROOT / "scripts/system_install.py"
 
+# This standalone child changes sys.path when launched in an isolated namespace
+collect_ignore = ["namespace_install.py"]
+
 
 def load_script(name, relative_path):
     spec = importlib.util.spec_from_file_location(name, ROOT / relative_path)

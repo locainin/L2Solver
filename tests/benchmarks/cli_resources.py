@@ -117,6 +117,9 @@ def test_saved_fixtures(tmp_path, kind):
     packets = list(iter_packets(data))
     assert len(packets) == 7
     assert {packet.link_type for packet in packets} == {1}
+    # The interface ID is the first field after the enhanced packet block header
+    interfaces = [struct.unpack_from("<I", data, packet.offset - 20)[0] for packet in packets]
+    assert interfaces == ([0, 1, 0, 1, 0, 1, 0] if kind == "multi" else [0] * 7)
     if kind == "malformed":
         assert any(packet.length < 14 for packet in packets)
     else:
@@ -245,6 +248,31 @@ def test_changed_binary_is_rejected(tmp_path):
         capture_output=True,
     )
     assert result.returncode and b"binary changed" in result.stderr
+
+
+def test_suite_requires_three_records(monkeypatch, capsys):
+    args = ["cli_resources", "--suite", "--records", "2"]
+    monkeypatch.setattr(sys, "argv", args)
+    with pytest.raises(SystemExit) as error:
+        profile.parse_args()
+    assert error.value.code == 2
+    assert "at least 3 records" in capsys.readouterr().err
+    args[-1] = "3"
+    assert profile.parse_args().records == 3
+
+
+@pytest.mark.parametrize(("frames", "parsed"), [(6, 3), (7, 4), (9, 4), (10, 5)])
+def test_diverse_incomplete_cycle(frames, parsed):
+    report = {
+        "interfaces": [{"frames": frames}],
+        "forensics": {"ip_frames_parsed": parsed},
+        "analysis_complete": True,
+        "quality": {"malformed": 0},
+    }
+    profile.validate_report(report, frames, "diverse")
+    report["forensics"]["ip_frames_parsed"] += 1
+    with pytest.raises(ValueError, match="diverse"):
+        profile.validate_report(report, frames, "diverse")
 
 
 def test_malformed_counts_are_required():

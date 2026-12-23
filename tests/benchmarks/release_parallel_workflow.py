@@ -14,9 +14,9 @@ ROOT = Path(__file__).resolve().parents[2]
 NEXTEST = ROOT / ".config/nextest.toml"
 UPDATE = ["bash", "scripts/ci/update-ubuntu-apt.sh"]
 INSTALLER_TESTS = (
-    "tests/scripts/test_ci_update_ubuntu_apt.sh",
-    "tests/scripts/test_ci_install_bubblewrap.sh",
-    "tests/scripts/test_ci_install_tshark.sh",
+    "tests/scripts/ci_update_ubuntu_apt.sh",
+    "tests/scripts/ci_install_bubblewrap.sh",
+    "tests/scripts/ci_install_tshark.sh",
 )
 TAG_CONDITION = "github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')"
 CACHE_SAVE = "actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9"
@@ -243,9 +243,11 @@ def test_independent_python_job(workflow_doc, workflow_text, step_named):
     assert "rustup default 1.99.1" in compiler_run
 
     command = (
-        "/usr/bin/python3 -m pytest -q tests/benchmarks tests/scripts tests/crates "
+        "/usr/bin/python3 -m pytest -q tests/benchmarks tests/scripts tests/lab/linux "
         '-p subtests --junitxml="$RUNNER_TEMP/python-regressions.xml"'
     )
+    discovery = step_named(python["steps"], "Check Rust benchmark discovery")
+    assert discovery["run"] == "cargo test --locked -p xtask --test offline -- --ignored"
     run_step = step_named(python["steps"], "Run Python benchmark regressions")["run"]
     assert command in " ".join(run_step.split())
     assert " ".join(workflow_text.split()).count(command) == 1

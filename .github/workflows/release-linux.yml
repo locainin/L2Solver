@@ -115,7 +115,7 @@ jobs:
           if-no-files-found: ignore
           retention-days: 30
 
-  # The Python suite builds its own benchmark without using release binaries
+  # Benchmark discovery builds its own test target without using release binaries
   python:
     name: Python regressions
     runs-on: ubuntu-24.04
@@ -136,9 +136,12 @@ jobs:
 
       - uses: ./.github/actions/prepare-test-runner
 
+      - name: Check Rust benchmark discovery
+        run: cargo test --locked -p xtask --test offline -- --ignored
+
       - name: Run Python benchmark regressions
         run: >-
-          /usr/bin/python3 -m pytest -q tests/benchmarks tests/scripts tests/crates
+          /usr/bin/python3 -m pytest -q tests/benchmarks tests/scripts tests/lab/linux
           -p subtests --junitxml="$RUNNER_TEMP/python-regressions.xml"
 
       - name: Upload Python test results
@@ -173,9 +176,9 @@ jobs:
 
       - name: Test CI installers
         run: |
-          bash tests/scripts/test_ci_update_ubuntu_apt.sh
-          bash tests/scripts/test_ci_install_bubblewrap.sh
-          bash tests/scripts/test_ci_install_tshark.sh
+          bash tests/scripts/ci_update_ubuntu_apt.sh
+          bash tests/scripts/ci_install_bubblewrap.sh
+          bash tests/scripts/ci_install_tshark.sh
 
       - uses: ./.github/actions/cache-rust-build
         with:
@@ -331,11 +334,11 @@ jobs:
           for variant in explicit default; do
             systemd-run --user --scope --quiet -p Delegate=yes \
               /usr/bin/python3 -m pytest -q \
-              "tests/benchmarks/test_cgroup_enforcement.py::test_owned_scope_records_resolved_working_directory[$variant]"
+              "tests/benchmarks/cgroup_enforcement.py::test_owned_scope_records_resolved_working_directory[$variant]"
           done
           systemd-run --user --scope --quiet -p Delegate=yes -p CPUQuota=100% \
             env L2_TEST_DELEGATED_SCOPE=1 /usr/bin/python3 -m pytest -q \
-            tests/benchmarks/test_refine_cgroup_integration.py::RefineCgroupIntegrationTests::test_real_runner_samples_live_unlinked_spool_and_process
+            tests/benchmarks/refine_cgroup_integration.py::RefineCgroupIntegrationTests::test_real_runner_samples_live_unlinked_spool_and_process
 
       - name: Build Linux release candidate
         run: |
@@ -362,7 +365,7 @@ jobs:
           INSTALLER_JUNIT: ${{ runner.temp }}/real-installer.xml
         run: |
           /usr/bin/python3 -m pytest -q \
-            tests/scripts/test_system_install_namespace.py::test_real_binaries_install_run_upgrade_and_uninstall_in_private_namespace \
+            tests/scripts/system_install_namespace.py::test_real_binaries_install_run_upgrade_and_uninstall_in_private_namespace \
             --junitxml="$INSTALLER_JUNIT"
           /usr/bin/python3 - <<'PY'
           import os

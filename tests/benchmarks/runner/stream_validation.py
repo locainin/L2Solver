@@ -46,6 +46,18 @@ class StreamValidationTests(unittest.TestCase):
         self.assertEqual(result["pages_checked"], 2)
         self.assertEqual(result["primary_packet_nodes"], 6)
 
+    def test_limitation_length_boundary(self):
+        path = self.bundle / "manifest.json"
+        self.manifest["limitations"] = ["x" * 2048]
+        path.write_text(json.dumps(self.manifest))
+        result = validate_stream_bundle(self.bundle, self.capture, self.metadata, self.exit_code)
+        self.assertTrue(result["analysis_complete"])
+
+        self.manifest["limitations"][0] += "x"
+        path.write_text(json.dumps(self.manifest))
+        with self.assertRaisesRegex(ValueError, "limitations entry"):
+            validate_stream_bundle(self.bundle, self.capture, self.metadata, self.exit_code)
+
     def test_schema_rejects_noninteger_versions(self):
         manifest_path = self.bundle / "manifest.json"
         for version in (True, 1.0, "1", None):

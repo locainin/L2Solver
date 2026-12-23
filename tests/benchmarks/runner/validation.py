@@ -266,7 +266,13 @@ class ValidationTests(unittest.TestCase):
         run = case["nodes"][2]
         run["kind"] = "tcp_byte_run"
         case["nodes"].append({"id": 5, "kind": "ftp_control_candidate", "blob": run["blob"],
-            "ranges": [dict(source_range, offset=46)],
+            "ranges": [dict(source_range)],
             "details": {"tcp_byte_run_node": run["id"], "run_range": {"offset": 0, "length": 6}}})
+        argument = case["nodes"][-1]["ranges"][0]
+        result = validate_case(case, capture, metadata, 0)
+        self.assertEqual(result["literal_nodes_checked"], 3)
+
+        argument["offset"] = 46
+        # The second occurrence has identical bytes but falls outside the retained run
         with self.assertRaisesRegex(ValueError, "parent.*mapping"):
             validate_case(case, capture, metadata, 0)

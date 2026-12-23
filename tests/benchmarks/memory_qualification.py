@@ -10,7 +10,7 @@ import pytest
 import benchmarks.memory_qualification as qualification
 from benchmarks.runner.catalogue import read_json_bytes
 from tests.benchmarks.recovery_support import oracle_artifact, provenance, write_export
-from tests.benchmarks.runner.test_memory_qualification import make_memory_trial
+from tests.benchmarks.runner.memory_qualification import make_memory_trial
 
 
 def digest(data):
@@ -262,6 +262,11 @@ def test_cpu_scope_limit_observation():
         "hierarchy": {"limits": [{"path": "/slice/run-owned.scope/workload"}]},
         "cpu_hierarchy": hierarchy, "cpu_hierarchy_after": hierarchy,
     }}
+    assert qualification._cpu_scope_status(receipt, 200) == "observed"
+    # An unlimited child still inherits the stricter parent quota
+    hierarchy["limits"][0].update(quota_us="max", period_us=0)
+    assert qualification._cpu_scope_status(receipt, 200) == "failed"
+    hierarchy["limits"][0]["period_us"] = 100000
     assert qualification._cpu_scope_status(receipt, 200) == "observed"
     hierarchy["limits"][1]["quota_us"] = 100000
     assert qualification._cpu_scope_status(receipt, 200) == "failed"
