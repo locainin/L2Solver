@@ -647,7 +647,7 @@ const INVALID_PROFILE_CASES: &[&str] = &[
 ];
 
 #[test]
-fn rejects_missing_consent_or_dedicated_interface_on_every_active_command() {
+fn missing_consent_flags() {
     for &(base, consent, dedicated) in DUAL_CONSENT_CASES {
         assert!(
             parse(&format!("{base} {consent}")).is_err(),
@@ -665,7 +665,7 @@ fn rejects_missing_consent_or_dedicated_interface_on_every_active_command() {
 }
 
 #[test]
-fn rejects_malformed_hex_and_mac_parsers() {
+fn malformed_hex_mac_rejected() {
     // 32-byte UTF-8 string whose multi-byte characters cross even byte offsets must reject cleanly without panicking
     let utf8_32_bytes = format!("a{}a", "€".repeat(10));
     assert_eq!(utf8_32_bytes.len(), 32);
@@ -730,7 +730,7 @@ fn rejects_malformed_hex_and_mac_parsers() {
 }
 
 #[test]
-fn validates_pppoe_service_name_and_dhcpv6_duid_bounds() {
+fn pppoe_duid_bounds() {
     let long_service = "a".repeat(l2_active::pppoe::MAX_SERVICE_NAME_LEN);
     let over_service = "a".repeat(l2_active::pppoe::MAX_SERVICE_NAME_LEN + 1);
     for (service, expect_ok) in [(&long_service, true), (&over_service, false)] {
@@ -797,7 +797,7 @@ fn validates_pppoe_service_name_and_dhcpv6_duid_bounds() {
 }
 
 #[test]
-fn validates_protocol_profile_parsers_and_numeric_bounds() {
+fn protocol_profile_parsers() {
     for cmd in [
         "vlan provider-qinq --source-interface eth0 --receive-interface eth1 \
          --cell 0x88a8:1:7:true/0x8100:4094:0:false --cell 88a8:100:2:1/8100:200:3:0 \
@@ -816,7 +816,7 @@ fn validates_protocol_profile_parsers_and_numeric_bounds() {
 }
 
 #[test]
-fn rejects_non_printable_and_overlong_protocol_text_fields() {
+fn invalid_protocol_text() {
     let over_32 = "a".repeat(33);
     let over_61 = "a".repeat(62);
     let over_64 = "a".repeat(65);

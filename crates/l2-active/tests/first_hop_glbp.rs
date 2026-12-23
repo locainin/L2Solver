@@ -194,7 +194,7 @@ fn probe_sends_finite_sequence_and_reports_peer_claim() -> Result<(), Box<dyn Er
 }
 
 #[test]
-fn profile_validates_group_priority_state_address_and_timer_bounds() {
+fn glbp_profile_bounds() {
     let vip = Ipv4Addr::new(192, 0, 2, 1);
     assert!(GlbpProfile::new(1023, vip, GlbpGatewayState::Speak, 1, 10, 11, 1, 2).is_ok());
     assert_eq!(
@@ -273,7 +273,7 @@ fn profile_validates_group_priority_state_address_and_timer_bounds() {
 }
 
 #[test]
-fn probe_rejects_bad_source_counts_schedule_and_authenticated_peer() -> Result<(), Box<dyn Error>> {
+fn glbp_probe_validation() -> Result<(), Box<dyn Error>> {
     let vip = Ipv4Addr::new(192, 0, 2, 1);
     let valid = GlbpProfile::new(1, vip, GlbpGatewayState::Speak, 100, 1_000, 3_000, 60, 120)?;
     let mac = MacAddress::new([2, 0, 0, 0, 0, 2])?;
@@ -338,8 +338,7 @@ fn probe_rejects_bad_source_counts_schedule_and_authenticated_peer() -> Result<(
 }
 
 #[test]
-fn monitor_distinguishes_unmatched_other_group_and_malformed_without_double_counting()
--> Result<(), Box<dyn Error>> {
+fn glbp_monitor_classification() -> Result<(), Box<dyn Error>> {
     let group2 = encoded_peer_for(2, [2, 0, 0, 0, 0, 3], Ipv4Addr::new(192, 0, 2, 12))?;
 
     // Unrelated UDP traffic on shared multicast 224.0.0.102 (such as HSRPv2 on UDP/1985)
@@ -413,7 +412,7 @@ fn monitor_distinguishes_unmatched_other_group_and_malformed_without_double_coun
 }
 
 #[test]
-fn probe_ignores_self_echo_by_mac_or_ip() -> Result<(), Box<dyn Error>> {
+fn glbp_ignores_self_echo() -> Result<(), Box<dyn Error>> {
     let local_mac = [2, 0, 0, 0, 0, 2];
     let local_ip = Ipv4Addr::new(192, 0, 2, 11);
     let same_mac = encoded_peer_for(1, local_mac, Ipv4Addr::new(192, 0, 2, 99))?;

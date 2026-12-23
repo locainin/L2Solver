@@ -71,8 +71,7 @@ fn redacted_error_code_and_stage() -> Result<(), Box<dyn StdError>> {
 }
 
 #[test]
-fn hsrp_authentication_file_validates_bounds_and_redacts_io_errors() -> Result<(), Box<dyn StdError>>
-{
+fn hsrp_auth_file_validation() -> Result<(), Box<dyn StdError>> {
     use std::{fs, path::PathBuf};
 
     assert_eq!(
@@ -115,7 +114,7 @@ fn hsrp_authentication_file_validates_bounds_and_redacts_io_errors() -> Result<(
 }
 
 #[test]
-fn hsrp_claim_active_requires_acknowledgements_at_runtime() -> Result<(), Box<dyn StdError>> {
+fn hsrp_claim_acknowledgements() -> Result<(), Box<dyn StdError>> {
     use clap::Parser;
 
     let running = AtomicBool::new(false);
@@ -240,8 +239,7 @@ const PRE_CANCELLED_TWO_IFACE_CASES: &[&[&str]] = &[
 ];
 
 #[test]
-fn multi_interface_commands_reject_identical_scopes_and_honor_cancellation()
--> Result<(), Box<dyn StdError>> {
+fn multi_interface_scopes() -> Result<(), Box<dyn StdError>> {
     use clap::Parser;
 
     let running = AtomicBool::new(false);

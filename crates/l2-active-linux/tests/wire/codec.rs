@@ -240,7 +240,7 @@ fn typed_wire_primitives_round_trip() -> io::Result<()> {
 }
 
 #[test]
-fn typed_wire_primitives_reject_overflow_and_invalid_values() -> io::Result<()> {
+fn wire_primitive_bounds() -> io::Result<()> {
     assert_eq!(
         Writer::with_capacity(1, usize::MAX)
             .err()
@@ -304,7 +304,7 @@ fn typed_wire_primitives_reject_overflow_and_invalid_values() -> io::Result<()> 
 }
 
 #[test]
-fn identity_and_vlan_reject_zero_ifindex_and_different_namespace_device() -> io::Result<()> {
+fn identity_vlan_rejections() -> io::Result<()> {
     let (selected, _) = identities()?;
     let mut zero_ifindex = Writer::new(0);
     zero_ifindex.u64(1);
@@ -337,7 +337,7 @@ fn identity_and_vlan_reject_zero_ifindex_and_different_namespace_device() -> io:
 }
 
 #[test]
-fn error_record_maps_all_kinds_and_truncates_utf8_cleanly() -> io::Result<()> {
+fn error_record_utf8_truncation() -> io::Result<()> {
     for (input_kind, expected_kind) in [
         (io::ErrorKind::InvalidInput, io::ErrorKind::InvalidInput),
         (

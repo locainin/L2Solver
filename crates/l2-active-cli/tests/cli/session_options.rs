@@ -192,7 +192,7 @@ fn confirmed_close_keeps_the_preparation_failure() {
 }
 
 #[test]
-fn confirmed_close_returns_report_with_no_cleanup_error() -> Result<(), Box<dyn StdError>> {
+fn confirmed_close_report() -> Result<(), Box<dyn StdError>> {
     let (report, close) = finish(Ok(7), Ok(()))?;
     assert_eq!(report, 7);
     assert!(close.is_none());
@@ -200,7 +200,7 @@ fn confirmed_close_returns_report_with_no_cleanup_error() -> Result<(), Box<dyn 
 }
 
 #[test]
-fn start_validates_all_session_bounds_and_computes_deadline() -> Result<(), Box<dyn StdError>> {
+fn session_start_bounds() -> Result<(), Box<dyn StdError>> {
     let before = Instant::now();
     let valid = SessionArgs {
         helper: None,
@@ -252,8 +252,7 @@ fn start_validates_all_session_bounds_and_computes_deadline() -> Result<(), Box<
 }
 
 #[test]
-fn helper_preserves_explicit_path_and_defaults_beside_current_exe() -> Result<(), Box<dyn StdError>>
-{
+fn helper_path_resolution() -> Result<(), Box<dyn StdError>> {
     let explicit = Path::new("/opt/l2solver/custom-helper");
     assert_eq!(helper(Some(explicit))?, explicit);
 
@@ -267,8 +266,7 @@ fn helper_preserves_explicit_path_and_defaults_beside_current_exe() -> Result<()
 }
 
 #[test]
-fn remaining_limits_subtracts_usage_clamps_timeout_and_stops_when_exhausted()
--> Result<(), Box<dyn StdError>> {
+fn remaining_limits_budget() -> Result<(), Box<dyn StdError>> {
     let limits = Limits::new(Duration::from_millis(500), 10, 1_000)?;
     let now = Instant::now();
 

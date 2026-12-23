@@ -183,8 +183,7 @@ fn encode_mka_to(
 }
 
 #[test]
-fn decodes_unicast_versions_capabilities_and_word_aligned_parameter_sets()
--> Result<(), Box<dyn Error>> {
+fn mka_parameter_decoding() -> Result<(), Box<dyn Error>> {
     // Version 1, unicast to local MAC, capability=NotImplemented (0), non-word-aligned vendor param (len=5 -> padded to 8), 0-byte Distributed SAK
     let mut body1 = [0_u8; 64];
     body1[0] = 1;
@@ -247,7 +246,7 @@ fn decodes_unicast_versions_capabilities_and_word_aligned_parameter_sets()
 }
 
 #[test]
-fn separates_malformed_mka_candidates_from_unrelated_frames() -> Result<(), Box<dyn Error>> {
+fn mka_malformed_separation() -> Result<(), Box<dyn Error>> {
     let probe = MkaPostureProbe::new(mac(1)?, limits()?)?;
 
     // Unrelated frames (unmatched_packets):

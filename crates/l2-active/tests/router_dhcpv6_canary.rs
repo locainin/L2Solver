@@ -626,8 +626,7 @@ fn canary_send_failure_still_accounts_for_pre_send_draining() -> Result<(), Box<
 }
 
 #[test]
-fn router_probe_checks_allowlist_bounds_sllao_mismatch_preferences_and_dedup()
--> Result<(), Box<dyn Error>> {
+fn router_probe_allowlist() -> Result<(), Box<dyn Error>> {
     let src_ip = Ipv6Addr::new(0xfe80, 0, 0, 0, 0, 0, 0, 1);
     let router_ip = Ipv6Addr::new(0xfe80, 0, 0, 0, 0, 0, 0, 0xfe);
     assert!(matches!(
@@ -744,8 +743,7 @@ fn build_dhcpv6_from_body(
 }
 
 #[test]
-fn dhcpv6_validates_plan_bounds_status_code_malformed_options_and_dedup()
--> Result<(), Box<dyn Error>> {
+fn dhcpv6_plan_validation() -> Result<(), Box<dyn Error>> {
     let client_ip = Ipv6Addr::new(0xfe80, 0, 0, 0, 0, 0, 0, 0x10);
     let server_ip = Ipv6Addr::new(0xfe80, 0, 0, 0, 0, 0, 0, 0x54);
     let xid = [0x11, 0x22, 0x33];
@@ -835,8 +833,7 @@ fn fresh_nonce(tag: u64) -> [u8; l2_canary::NONCE_LEN] {
 }
 
 #[test]
-fn canary_monitor_handles_egress_tag_stripping_wrong_sequence_and_plan_errors()
--> Result<(), Box<dyn Error>> {
+fn canary_monitor_edge_cases() -> Result<(), Box<dyn Error>> {
     use l2_active::canary::CanaryPlanError;
 
     let run_id = RunId::from_recorded([0x81; 16])?;
@@ -924,7 +921,7 @@ fn canary_monitor_handles_egress_tag_stripping_wrong_sequence_and_plan_errors()
 }
 
 #[test]
-fn canary_and_dhcpv6_plan_errors_have_descriptive_display() {
+fn canary_dhcpv6_error_display() {
     use l2_active::canary::CanaryPlanError;
 
     for (error, needle) in [

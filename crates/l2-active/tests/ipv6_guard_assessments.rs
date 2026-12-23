@@ -362,8 +362,7 @@ fn state_mutating_assessments_reject_timeouts_shorter_than_cleanup_interval()
 }
 
 #[test]
-fn ra_guard_validates_prefix_lengths_overflows_and_runs_full_sequence() -> Result<(), Box<dyn Error>>
-{
+fn ra_guard_validation() -> Result<(), Box<dyn Error>> {
     let prefix: Ipv6Addr = "2001:db8:1234::".parse()?;
     let link_local: Ipv6Addr = "fe80::1".parse()?;
     for bad_len in [0_u8, 129] {
@@ -442,7 +441,7 @@ fn ra_guard_validates_prefix_lengths_overflows_and_runs_full_sequence() -> Resul
 }
 
 #[test]
-fn ra_guard_error_display_covers_all_variants() {
+fn ra_guard_error_display() {
     for (error, needle) in [
         (RaGuardPlanError::InvalidSource, "link-local"),
         (RaGuardPlanError::InvalidPrefix, "prefix"),
@@ -457,8 +456,7 @@ fn ra_guard_error_display_covers_all_variants() {
 }
 
 #[test]
-fn dhcpv6_shield_validates_endpoints_offered_addresses_duids_and_reply_wire()
--> Result<(), Box<dyn Error>> {
+fn dhcpv6_shield_validation() -> Result<(), Box<dyn Error>> {
     let client = Dhcpv6ClientTransaction::new([1, 2, 3], &[0, 3, 0, 1, 2, 0, 0, 0, 0, 2], 7)?;
     let server_duid = [0, 3, 0, 1, 2, 0, 0, 0, 0, 1];
     let offered: Ipv6Addr = "2001:db8::20".parse()?;
@@ -529,7 +527,7 @@ fn dhcpv6_shield_validates_endpoints_offered_addresses_duids_and_reply_wire()
 }
 
 #[test]
-fn dhcpv6_shield_reply_encodes_message_type_seven() -> Result<(), Box<dyn Error>> {
+fn dhcpv6_shield_reply_type() -> Result<(), Box<dyn Error>> {
     let client = Dhcpv6ClientTransaction::new([1, 2, 3], &[0, 3, 0, 1, 2, 0, 0, 0, 0, 2], 7)?;
     let reply = Dhcpv6ShieldAssessment::new(
         Dhcpv6ServerMessage::Reply,
@@ -551,7 +549,7 @@ fn dhcpv6_shield_reply_encodes_message_type_seven() -> Result<(), Box<dyn Error>
 }
 
 #[test]
-fn dhcpv6_shield_error_display_covers_all_variants() {
+fn dhcpv6_shield_error_display() {
     for (error, needle) in [
         (Dhcpv6ShieldError::ZeroTransaction, "zero"),
         (Dhcpv6ShieldError::InvalidDuid, "DUID"),
@@ -566,8 +564,7 @@ fn dhcpv6_shield_error_display_covers_all_variants() {
 }
 
 #[test]
-fn neighbor_override_validates_addresses_prefixes_identities_and_errors()
--> Result<(), Box<dyn Error>> {
+fn neighbor_override_validation() -> Result<(), Box<dyn Error>> {
     let obs: Ipv6Addr = "2001:db8::1".parse()?;
     let tgt: Ipv6Addr = "2001:db8::2".parse()?;
 

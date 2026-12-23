@@ -164,8 +164,7 @@ fn lldp_med_ignores_invalid_sender_mac_while_retaining_malformed_evidence()
 }
 
 #[test]
-fn lldp_med_encodes_untagged_signaling_checks_peer_class_and_errors() -> Result<(), Box<dyn Error>>
-{
+fn lldp_med_untagged_signaling() -> Result<(), Box<dyn Error>> {
     use l2_active::discovery::LldpMedError;
 
     let source = MacAddress::new([2, 0, 0, 0, 0, 1])?;

@@ -114,8 +114,7 @@ fn one_address_with_multiple_masks_remains_an_unambiguous_source()
 }
 
 #[test]
-fn arp_source_handles_point_to_point_host_zero_mask_and_self_targets()
--> Result<(), Box<dyn std::error::Error>> {
+fn arp_source_edge_cases() -> Result<(), Box<dyn std::error::Error>> {
     // RFC 3021 /31 subnets permit both endpoints without reserving network or broadcast addresses
     let mut p2p = fixture()?;
     p2p.assignments = vec![Ipv4Assignment {
@@ -171,8 +170,7 @@ fn arp_source_handles_point_to_point_host_zero_mask_and_self_targets()
 }
 
 #[test]
-fn ipv4_source_admits_off_link_unicast_and_rejects_unsuitable_or_ambiguous_inputs()
--> Result<(), Box<dyn std::error::Error>> {
+fn ipv4_source_selection() -> Result<(), Box<dyn std::error::Error>> {
     let mut non_eth = fixture()?;
     non_eth.hardware_type = 772;
     assert_eq!(

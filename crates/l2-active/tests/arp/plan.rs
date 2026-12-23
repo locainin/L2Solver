@@ -50,7 +50,7 @@ fn invalid_target_and_insufficient_resource_limits_are_rejected() -> Result<(), 
 }
 
 #[test]
-fn limits_ceilings_and_presend_consistency_bounds() -> Result<(), Box<dyn Error>> {
+fn limits_presend_bounds() -> Result<(), Box<dyn Error>> {
     use l2_active::{
         MAX_RECEIVED_BYTES, MAX_RECEIVED_PACKETS, MAX_TIMEOUT, PlanError, PreSendUsage,
     };
@@ -100,7 +100,7 @@ fn limits_ceilings_and_presend_consistency_bounds() -> Result<(), Box<dyn Error>
 }
 
 #[test]
-fn extended_capabilities_and_core_error_display() {
+fn capability_error_display() {
     use l2_active::{EXTENDED_CAPABILITIES, PlanError, RunError};
 
     assert_eq!(EXTENDED_CAPABILITIES.len(), 24);

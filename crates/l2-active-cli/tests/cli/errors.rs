@@ -122,7 +122,7 @@ fn assert_error_shape(
 }
 
 #[test]
-fn error_variants_map_codes_stages_and_sources() {
+fn error_code_stage_mapping() {
     assert_error_shape(
         &ActiveError::Allocation,
         "allocation_failed",
@@ -189,7 +189,7 @@ fn error_variants_map_codes_stages_and_sources() {
 }
 
 #[test]
-fn remaining_error_variants_and_escaped_text_output() -> Result<(), Box<dyn Error>> {
+fn error_variant_formatting() -> Result<(), Box<dyn Error>> {
     let json_err = serde_json::from_str::<serde_json::Value>("{")
         .err()
         .ok_or("expected JSON parse error")?;
@@ -269,7 +269,7 @@ fn remaining_error_variants_and_escaped_text_output() -> Result<(), Box<dyn Erro
 }
 
 #[test]
-fn write_error_text_escapes_terminal_controls() -> Result<(), Box<dyn Error>> {
+fn error_text_escaping() -> Result<(), Box<dyn Error>> {
     // Text formatting escapes terminal controls and newlines so diagnostics stay single-line
     let dirty = ActiveError::Scope(std::io::Error::other("bad\u{1b}[31m\n\u{202e}detail"));
     let mut text = Vec::new();

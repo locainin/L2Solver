@@ -670,7 +670,7 @@ fn extended_worker_rejects_missing_ack_mismatched_vxlan_mac_and_bad_glbp_group()
 }
 
 #[test]
-fn extended_worker_round_trips_secondary_discovery_and_dhcpv6_variants() -> TestResult {
+fn worker_discovery_dhcpv6() -> TestResult {
     use l2_active::dhcpv6::{Dhcpv6ClientTransaction, Dhcpv6ServerMessage, Dhcpv6ShieldAssessment};
 
     let (source, peer, consent) = (mac(1)?, mac(2)?, ack()?);
@@ -732,7 +732,7 @@ fn extended_worker_round_trips_secondary_discovery_and_dhcpv6_variants() -> Test
 }
 
 #[test]
-fn extended_worker_round_trips_all_hsrp_opcodes_and_states() -> TestResult {
+fn worker_hsrp_variants() -> TestResult {
     use l2_active::first_hop::hsrp::{
         HsrpAdvertisementProbe, HsrpAdvertisementProfile, HsrpOpcode, HsrpState,
     };
@@ -775,7 +775,7 @@ fn extended_worker_round_trips_all_hsrp_opcodes_and_states() -> TestResult {
 }
 
 #[test]
-fn extended_worker_round_trips_secondary_control_and_access_variants() -> TestResult {
+fn worker_control_access() -> TestResult {
     use l2_active::{
         dot1x::{EapolKeyMonitor, EapolKeyRelayDirection, EapolKeyRelayProbe},
         first_hop::glbp::{GlbpGatewayState, GlbpMonitor, GlbpProbe, GlbpProfile},
@@ -866,7 +866,7 @@ fn assert_extended_invalid(source: MacAddress, tag: u8, payload: &[u8]) {
 }
 
 #[test]
-fn extended_worker_rejects_unknown_tags_and_invalid_discriminants() -> TestResult {
+fn worker_invalid_tags() -> TestResult {
     let source = mac(1)?;
     for tag in [0, 37, 65, 255] {
         assert_extended_invalid(source, tag, &[]);
@@ -903,7 +903,7 @@ fn extended_worker_rejects_unknown_tags_and_invalid_discriminants() -> TestResul
 }
 
 #[test]
-fn extended_worker_rejects_invalid_nested_enums_and_zero_fields() -> TestResult {
+fn worker_invalid_nested_enums() -> TestResult {
     let source = mac(1)?;
 
     let mut bad_alt = Writer::new(0);

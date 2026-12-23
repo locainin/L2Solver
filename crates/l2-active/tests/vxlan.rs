@@ -307,8 +307,7 @@ fn fresh_nonce(tag: u64) -> [u8; l2_canary::NONCE_LEN] {
 }
 
 #[test]
-fn validation_rejects_bad_endpoints_inner_loops_and_duplicate_vteps() -> Result<(), Box<dyn Error>>
-{
+fn vxlan_endpoint_validation() -> Result<(), Box<dyn Error>> {
     use l2_active::vxlan::VxlanProbeError;
     use std::net::Ipv4Addr;
 
@@ -379,8 +378,7 @@ fn validation_rejects_bad_endpoints_inner_loops_and_duplicate_vteps() -> Result<
 }
 
 #[test]
-fn validation_rejects_mismatched_identity_schedules_and_invalid_payloads()
--> Result<(), Box<dyn Error>> {
+fn vxlan_schedule_validation() -> Result<(), Box<dyn Error>> {
     use l2_active::vxlan::VxlanProbeError;
 
     let f = Fixture::new()?;
@@ -463,7 +461,7 @@ fn validation_rejects_mismatched_identity_schedules_and_invalid_payloads()
 }
 
 #[test]
-fn probe_error_display_and_source_cover_all_variants() {
+fn vxlan_error_display() {
     use l2_active::vxlan::VxlanProbeError;
 
     for (error, needle) in [
@@ -553,8 +551,7 @@ fn mutated_vxlan_replies(
 }
 
 #[test]
-fn decode_envelope_rejects_malformed_envelopes_and_deduplicates_returns()
--> Result<(), Box<dyn Error>> {
+fn vxlan_envelope_decoding() -> Result<(), Box<dyn Error>> {
     let f = Fixture::new()?;
     let c1 = Canary::new(f.identity, 1, fresh_nonce(6))?;
     let c2 = Canary::new(f.identity, 2, fresh_nonce(7))?;

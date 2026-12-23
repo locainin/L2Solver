@@ -268,8 +268,7 @@ fn single_tag_requires_acknowledgement_and_dedicated_interface() -> Result<(), B
 }
 
 #[test]
-fn evaluate_outcome_covers_reachable_cleanup_errors_and_cancellation()
--> Result<(), Box<dyn StdError>> {
+fn outcome_cleanup_cancellation() -> Result<(), Box<dyn StdError>> {
     let (canary, key) = fresh_canary()?;
     let src_mac = MacAddress::new([0x02, 0x11, 0x22, 0x33, 0x44, 0x55])?;
     let rx_mac = MacAddress::new([0x02, 0x66, 0x77, 0x88, 0x99, 0xaa])?;
@@ -389,8 +388,7 @@ fn double_tagged_arrival_fixture() -> Result<super::CanaryAssessmentResult, Box<
 }
 
 #[test]
-fn canary_output_renders_text_and_json_encapsulations_and_escapes_errors()
--> Result<(), Box<dyn StdError>> {
+fn canary_output_rendering() -> Result<(), Box<dyn StdError>> {
     let result = double_tagged_arrival_fixture()?;
     let lo_info = l2_active_linux::discover(&l2_active_linux::InterfaceSelector::new("lo")?)?;
     let mut options = base_canary_args()?;
