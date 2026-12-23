@@ -2,12 +2,11 @@
 
 import io
 import os
-import runpy
 import subprocess
-import sys
 import tarfile
 from pathlib import Path
 
+from benchmarks.cli_build import PROFILES
 from benchmarks.package_release import OBSERVED_BUILD_COMMAND
 
 ROOT = Path(__file__).resolve().parents[2]
@@ -90,11 +89,8 @@ def run_gate(tmp_path=None, archive=None, *, stub=False, extra_env=None):
     return subprocess.run(command, cwd=ROOT, env=env, capture_output=True, text=True, timeout=10, check=False)
 
 
-def test_release_build_inputs(monkeypatch):
-    # Keep the standalone packager aligned with the source installer
-    monkeypatch.setattr(sys, "path", sys.path.copy())
-    installer = runpy.run_path(str(ROOT / "scripts/build_install.py"))
-    features = ",".join(f"l2-cli/{name}" for name in installer["PROFILES"]["production"])
+def test_release_build_inputs():
+    features = ",".join(f"l2-cli/{name}" for name in PROFILES["production"])
 
     # Match whole arguments so the helper cannot stand in for the active binary
     assert OBSERVED_BUILD_COMMAND == (

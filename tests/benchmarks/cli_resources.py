@@ -6,7 +6,7 @@ import sys
 import pytest
 
 from benchmarks import cli_resources as profile
-from benchmarks.qualification.fixture import http_capture
+from benchmarks.cli_fixtures import http_capture, iter_packets
 
 
 def test_capture_preserves_frames_and_odd_count(tmp_path):
@@ -98,7 +98,7 @@ def test_zero_limits_fail_before_build(option):
 
 
 def test_installer_features(tmp_path):
-    from scripts.build_install import PROFILES
+    from benchmarks.cli_build import PROFILES
 
     for variant, features in PROFILES.items():
         command = profile.build_command(tmp_path, variant, 1, "debug")
@@ -109,14 +109,15 @@ def test_installer_features(tmp_path):
 
 @pytest.mark.parametrize("kind", ["mixed", "malformed", "multi"])
 def test_saved_fixtures(tmp_path, kind):
-    from benchmarks.runner.capture import iter_packets
-
     path = tmp_path / "input.pcapng"
     profile.write_pcapng(path, 7, kind)
     data = path.read_bytes()
     packets = list(iter_packets(data))
     assert len(packets) == 7
     assert {packet.link_type for packet in packets} == {1}
+    # The interface ID is the first field after the enhanced packet block header
+    interfaces = [struct.unpack_from("<I", data, packet.offset - 20)[0] for packet in packets]
+    assert interfaces == ([0, 1, 0, 1, 0, 1, 0] if kind == "multi" else [0] * 7)
     if kind == "malformed":
         assert any(packet.length < 14 for packet in packets)
     else:
@@ -247,6 +248,31 @@ def test_changed_binary_is_rejected(tmp_path):
     assert result.returncode and b"binary changed" in result.stderr
 
 
+def test_suite_requires_three_records(monkeypatch, capsys):
+    args = ["cli_resources", "--suite", "--records", "2"]
+    monkeypatch.setattr(sys, "argv", args)
+    with pytest.raises(SystemExit) as error:
+        profile.parse_args()
+    assert error.value.code == 2
+    assert "at least 3 records" in capsys.readouterr().err
+    args[-1] = "3"
+    assert profile.parse_args().records == 3
+
+
+@pytest.mark.parametrize(("frames", "parsed"), [(6, 3), (7, 4), (9, 4), (10, 5)])
+def test_diverse_incomplete_cycle(frames, parsed):
+    report = {
+        "interfaces": [{"frames": frames}],
+        "forensics": {"ip_frames_parsed": parsed},
+        "analysis_complete": True,
+        "quality": {"malformed": 0},
+    }
+    profile.validate_report(report, frames, "diverse")
+    report["forensics"]["ip_frames_parsed"] += 1
+    with pytest.raises(ValueError, match="diverse"):
+        profile.validate_report(report, frames, "diverse")
+
+
 def test_malformed_counts_are_required():
     report = {
         "interfaces": [{"frames": 3}],
@@ -291,7 +317,7 @@ def test_history_cannot_append_to_binary(tmp_path):
 def test_matrix_has_each_shipping_combination_once(monkeypatch):
     from itertools import combinations
 
-    from scripts.build_install import PROFILES
+    from benchmarks.cli_build import PROFILES
 
     monkeypatch.setattr(sys, "argv", ["profile", "--matrix"])
     variants = profile.parse_args().variant
@@ -331,8 +357,6 @@ def test_incremental_build_leaves_original_untouched(tmp_path, monkeypatch):
 
 
 def test_diverse_cycle(tmp_path):
-    from benchmarks.runner.capture import iter_packets
-
     path = tmp_path / "diverse.pcapng"
     profile.write_pcapng(path, 12, "diverse")
     data = path.read_bytes()
@@ -381,8 +405,6 @@ def test_baseline_caps_build_growth(tmp_path, monkeypatch):
 
 
 def test_diverse_addresses_are_bounded(tmp_path):
-    from benchmarks.runner.capture import iter_packets
-
     path = tmp_path / "input.pcapng"
     profile.write_pcapng(path, 6 * 100, "diverse")
     data = path.read_bytes()
@@ -461,3 +483,17 @@ def test_history_preserves_baseline(tmp_path, monkeypatch):
     )
     with pytest.raises(SystemExit):
         profile.parse_args()
+
+
+@pytest.mark.parametrize(
+    "bad_data",
+    [
+        b"\x0a\x0d\x0d\x0a\x00\x00\x00\x00\x4d\x3c\x2b\x1a",
+        b"\x0a\x0d\x0d\x0a\x1c\x00\x00\x00\x4d\x3c\x2b\x1a" + b"\x00" * 12 + b"\x00\x00\x00\x00",
+        b"\xd4\xc3\xb2\xa1" + b"\x00" * 20 + b"\x01\x00\x00\x00\x00\x00\x00\x00\x20\x00\x00\x00\x20\x00\x00\x00",
+    ],
+    ids=["zero-length-pcapng", "mismatched-trailer-pcapng", "truncated-classic-pcap"],
+)
+def test_iter_packets_malformed(bad_data):
+    with pytest.raises(ValueError):
+        list(iter_packets(bad_data))
