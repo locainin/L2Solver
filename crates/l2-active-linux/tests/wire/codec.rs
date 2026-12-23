@@ -1,7 +1,15 @@
-use super::{ERROR, Reader, Writer, error_record, read_error, read_vlan, write_vlan};
+use super::{
+    ERROR, Reader, Writer, error_record, read_error, read_identity, read_vlan, write_identity,
+    write_vlan,
+};
 use crate::{VlanInfo, VlanProtocol};
 use l2_capture::LinuxInterfaceIdentity;
-use std::io;
+use l2_onpath::MacAddress;
+use std::{
+    io,
+    net::{Ipv4Addr, Ipv6Addr},
+    num::{NonZeroU16, NonZeroU32},
+};
 
 fn identities() -> io::Result<(LinuxInterfaceIdentity, LinuxInterfaceIdentity)> {
     Ok((
@@ -193,5 +201,185 @@ fn helper_error_rejects_unknown_codes_invalid_text_and_oversized_messages() -> i
     let decoded = read_error(&mut Reader::new(&record))?;
     assert_eq!(decoded.kind(), io::ErrorKind::PermissionDenied);
     assert_eq!(decoded.to_string().len(), 512);
+    Ok(())
+}
+
+#[test]
+fn typed_wire_primitives_round_trip() -> io::Result<()> {
+    let mut writer = Writer::with_capacity(9, 128)?;
+    writer.bool(false);
+    writer.bool(true);
+    writer.ipv4(Ipv4Addr::new(192, 0, 2, 10));
+    let ipv6 = Ipv6Addr::new(0x2001, 0xdb8, 0, 0, 0, 0, 0, 1);
+    writer.ipv6(ipv6);
+    writer.bytes(&[2, 0, 0, 0, 0, 1]);
+    writer.u16(42);
+    writer.u32(70_000);
+    writer.u8_bytes(b"")?;
+    writer.u8_bytes(&[0x5a; 255])?;
+    let bytes = writer.finish();
+
+    let mut reader = Reader::new(&bytes);
+    assert_eq!(reader.u8()?, 9);
+    assert!(!reader.bool()?);
+    assert!(reader.bool()?);
+    assert_eq!(reader.ipv4()?, Ipv4Addr::new(192, 0, 2, 10));
+    assert_eq!(reader.ipv6()?, ipv6);
+    assert_eq!(
+        reader.mac()?,
+        MacAddress::new([2, 0, 0, 0, 0, 1]).map_err(io::Error::other)?
+    );
+    assert_eq!(reader.non_zero_u16()?, NonZeroU16::MIN.saturating_add(41));
+    assert_eq!(
+        reader.non_zero_u32()?,
+        NonZeroU32::MIN.saturating_add(69_999)
+    );
+    assert_eq!(reader.u8_slice()?, b"");
+    assert_eq!(reader.u8_slice()?, [0x5a; 255].as_slice());
+    reader.finish()
+}
+
+#[test]
+fn typed_wire_primitives_reject_overflow_and_invalid_values() -> io::Result<()> {
+    assert_eq!(
+        Writer::with_capacity(1, usize::MAX)
+            .err()
+            .map(|error| error.kind()),
+        Some(io::ErrorKind::Other)
+    );
+    let mut oversized = Writer::new(1);
+    assert_eq!(
+        oversized
+            .u8_bytes(&[0; 256])
+            .err()
+            .map(|error| error.kind()),
+        Some(io::ErrorKind::Other)
+    );
+    assert_eq!(
+        Reader::new(&[2]).bool().err().map(|error| error.kind()),
+        Some(io::ErrorKind::InvalidData)
+    );
+    assert_eq!(
+        Reader::new(&[0, 0])
+            .non_zero_u16()
+            .err()
+            .map(|error| error.kind()),
+        Some(io::ErrorKind::InvalidData)
+    );
+    assert_eq!(
+        Reader::new(&[0, 0, 0, 0])
+            .non_zero_u32()
+            .err()
+            .map(|error| error.kind()),
+        Some(io::ErrorKind::InvalidData)
+    );
+    assert_eq!(
+        Reader::new(&[5, 1, 2])
+            .u8_slice()
+            .err()
+            .map(|error| error.kind()),
+        Some(io::ErrorKind::InvalidData)
+    );
+    assert_eq!(
+        Reader::new(&[1, 0, 0, 0, 0, 0])
+            .mac()
+            .err()
+            .map(|error| error.kind()),
+        Some(io::ErrorKind::InvalidInput)
+    );
+    assert_eq!(
+        Reader::new(&[2, 0, 0, 0, 0])
+            .mac()
+            .err()
+            .map(|error| error.kind()),
+        Some(io::ErrorKind::InvalidData)
+    );
+    let mut overflow = Reader::new(&[1, 2, 3]);
+    assert_eq!(overflow.u8()?, 1);
+    assert_eq!(
+        overflow.take(usize::MAX).err().map(|error| error.kind()),
+        Some(io::ErrorKind::InvalidData)
+    );
+    Ok(())
+}
+
+#[test]
+fn identity_and_vlan_reject_zero_ifindex_and_different_namespace_device() -> io::Result<()> {
+    let (selected, _) = identities()?;
+    let mut zero_ifindex = Writer::new(0);
+    zero_ifindex.u64(1);
+    zero_ifindex.u64(2);
+    zero_ifindex.u64(3);
+    zero_ifindex.u64(4);
+    zero_ifindex.u32(0);
+    let bytes = zero_ifindex.finish();
+    let mut reader = Reader::new(&bytes);
+    assert_eq!(reader.u8()?, 0);
+    assert_eq!(
+        read_identity(&mut reader).err().map(|error| error.kind()),
+        Some(io::ErrorKind::InvalidData)
+    );
+
+    let other_device_parent =
+        LinuxInterfaceIdentity::new(9, 2, 3, 6, 7).map_err(io::Error::other)?;
+    let mut writer = Writer::new(1);
+    writer.u16(37);
+    writer.u8(1);
+    write_identity(&mut writer, other_device_parent);
+    writer.u8(1);
+    assert_eq!(
+        read_vlan(&mut Reader::new(&writer.finish()), selected)
+            .err()
+            .map(|error| error.kind()),
+        Some(io::ErrorKind::InvalidData)
+    );
+    Ok(())
+}
+
+#[test]
+fn error_record_maps_all_kinds_and_truncates_utf8_cleanly() -> io::Result<()> {
+    for (input_kind, expected_kind) in [
+        (io::ErrorKind::InvalidInput, io::ErrorKind::InvalidInput),
+        (
+            io::ErrorKind::PermissionDenied,
+            io::ErrorKind::PermissionDenied,
+        ),
+        (io::ErrorKind::NotFound, io::ErrorKind::NotFound),
+        (io::ErrorKind::Unsupported, io::ErrorKind::Unsupported),
+        (io::ErrorKind::Interrupted, io::ErrorKind::Interrupted),
+        (io::ErrorKind::TimedOut, io::ErrorKind::TimedOut),
+        (io::ErrorKind::NotConnected, io::ErrorKind::NotConnected),
+        (
+            io::ErrorKind::NetworkUnreachable,
+            io::ErrorKind::NetworkUnreachable,
+        ),
+        (
+            io::ErrorKind::HostUnreachable,
+            io::ErrorKind::HostUnreachable,
+        ),
+        (io::ErrorKind::BrokenPipe, io::ErrorKind::Other),
+    ] {
+        let encoded = error_record(&io::Error::new(input_kind, "msg"));
+        let mut reader = Reader::new(&encoded);
+        assert_eq!(reader.u8()?, ERROR);
+        let decoded = read_error(&mut reader)?;
+        assert_eq!(decoded.kind(), expected_kind);
+        assert_eq!(decoded.to_string(), "msg");
+    }
+
+    // Multi-byte UTF-8 characters truncate at 128 scalar values without splitting codepoints
+    let long = "\u{00e9}".repeat(200);
+    let encoded = error_record(&io::Error::new(io::ErrorKind::InvalidInput, long));
+    let mut reader = Reader::new(&encoded);
+    assert_eq!(reader.u8()?, ERROR);
+    let decoded = read_error(&mut reader)?;
+    assert_eq!(decoded.to_string().chars().count(), 128);
+
+    assert_eq!(
+        read_error(&mut Reader::new(&[]))
+            .err()
+            .map(|error| error.kind()),
+        Some(io::ErrorKind::InvalidData)
+    );
     Ok(())
 }

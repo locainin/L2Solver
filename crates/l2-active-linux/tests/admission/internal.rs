@@ -1,4 +1,4 @@
-use super::select_arp_source;
+use super::{select_arp_source, select_ipv4_source};
 use crate::{InterfaceInfo, Ipv4Assignment};
 use std::{io, net::Ipv4Addr};
 
@@ -109,6 +109,127 @@ fn one_address_with_multiple_masks_remains_an_unambiguous_source()
     assert_eq!(
         select_arp_source(&info, None, Ipv4Addr::new(192, 0, 2, 2))?,
         Ipv4Addr::new(192, 0, 2, 1)
+    );
+    Ok(())
+}
+
+#[test]
+fn arp_source_handles_point_to_point_host_zero_mask_and_self_targets()
+-> Result<(), Box<dyn std::error::Error>> {
+    // RFC 3021 /31 subnets permit both endpoints without reserving network or broadcast addresses
+    let mut p2p = fixture()?;
+    p2p.assignments = vec![Ipv4Assignment {
+        address: Ipv4Addr::new(192, 0, 2, 0),
+        netmask: Ipv4Addr::new(255, 255, 255, 254),
+    }];
+    assert_eq!(
+        select_arp_source(&p2p, None, Ipv4Addr::new(192, 0, 2, 1))?,
+        Ipv4Addr::new(192, 0, 2, 0)
+    );
+    assert_eq!(
+        select_arp_source(&p2p, None, Ipv4Addr::new(192, 0, 2, 0))
+            .err()
+            .map(|error| error.kind()),
+        Some(io::ErrorKind::InvalidInput)
+    );
+
+    // /32 host routes, /0 default masks, empty assignments, and self-targets fail closed
+    for (assignments, target) in [
+        (
+            vec![Ipv4Assignment {
+                address: Ipv4Addr::new(192, 0, 2, 1),
+                netmask: Ipv4Addr::BROADCAST,
+            }],
+            Ipv4Addr::new(192, 0, 2, 2),
+        ),
+        (
+            vec![Ipv4Assignment {
+                address: Ipv4Addr::new(192, 0, 2, 1),
+                netmask: Ipv4Addr::UNSPECIFIED,
+            }],
+            Ipv4Addr::new(192, 0, 2, 2),
+        ),
+        (Vec::new(), Ipv4Addr::new(192, 0, 2, 2)),
+        (
+            vec![Ipv4Assignment {
+                address: Ipv4Addr::new(192, 0, 2, 1),
+                netmask: Ipv4Addr::new(255, 255, 255, 0),
+            }],
+            Ipv4Addr::new(192, 0, 2, 1),
+        ),
+    ] {
+        let mut info = fixture()?;
+        info.assignments = assignments;
+        assert_eq!(
+            select_arp_source(&info, None, target)
+                .err()
+                .map(|error| error.kind()),
+            Some(io::ErrorKind::InvalidInput)
+        );
+    }
+    Ok(())
+}
+
+#[test]
+fn ipv4_source_admits_off_link_unicast_and_rejects_unsuitable_or_ambiguous_inputs()
+-> Result<(), Box<dyn std::error::Error>> {
+    let mut non_eth = fixture()?;
+    non_eth.hardware_type = 772;
+    assert_eq!(
+        select_ipv4_source(&non_eth, None, Ipv4Addr::new(198, 51, 100, 1))
+            .err()
+            .map(|error| error.kind()),
+        Some(io::ErrorKind::Unsupported)
+    );
+
+    let info = fixture()?;
+    assert_eq!(
+        select_ipv4_source(&info, None, Ipv4Addr::new(198, 51, 100, 1))?,
+        Ipv4Addr::new(192, 0, 2, 1)
+    );
+    for bad_target in [
+        Ipv4Addr::new(192, 0, 2, 1),
+        Ipv4Addr::UNSPECIFIED,
+        Ipv4Addr::LOCALHOST,
+        Ipv4Addr::new(224, 0, 0, 1),
+        Ipv4Addr::BROADCAST,
+    ] {
+        assert_eq!(
+            select_ipv4_source(&info, None, bad_target)
+                .err()
+                .map(|error| error.kind()),
+            Some(io::ErrorKind::InvalidInput)
+        );
+    }
+
+    let mut multi = fixture()?;
+    multi.assignments.push(Ipv4Assignment {
+        address: Ipv4Addr::new(192, 0, 2, 9),
+        netmask: Ipv4Addr::new(255, 255, 255, 0),
+    });
+    assert_eq!(
+        select_ipv4_source(&multi, None, Ipv4Addr::new(198, 51, 100, 1))
+            .err()
+            .map(|error| error.kind()),
+        Some(io::ErrorKind::InvalidInput)
+    );
+    assert_eq!(
+        select_ipv4_source(
+            &multi,
+            Some(Ipv4Addr::new(192, 0, 2, 9)),
+            Ipv4Addr::new(198, 51, 100, 1)
+        )?,
+        Ipv4Addr::new(192, 0, 2, 9)
+    );
+    assert_eq!(
+        select_ipv4_source(
+            &multi,
+            Some(Ipv4Addr::new(192, 0, 2, 99)),
+            Ipv4Addr::new(198, 51, 100, 1)
+        )
+        .err()
+        .map(|error| error.kind()),
+        Some(io::ErrorKind::InvalidInput)
     );
     Ok(())
 }
