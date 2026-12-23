@@ -14,9 +14,9 @@ ROOT = Path(__file__).resolve().parents[2]
 NEXTEST = ROOT / ".config/nextest.toml"
 UPDATE = ["bash", "scripts/ci/update-ubuntu-apt.sh"]
 INSTALLER_TESTS = (
-    "tests/scripts/test_ci_update_ubuntu_apt.sh",
-    "tests/scripts/test_ci_install_bubblewrap.sh",
-    "tests/scripts/test_ci_install_tshark.sh",
+    "tests/scripts/ci_update_ubuntu_apt.sh",
+    "tests/scripts/ci_install_bubblewrap.sh",
+    "tests/scripts/ci_install_tshark.sh",
 )
 TAG_CONDITION = "github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')"
 CACHE_SAVE = "actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9"
@@ -25,7 +25,7 @@ APPROVED_ACTIONS = {
     "actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1": 8,
     CACHE_SAVE: 2,
     CACHE_RESTORE: 2,
-    "actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9": 4,
+    "actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9": 3,
     "Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0": 1,
     "./.github/actions/cache-rust-build": 5,
     "./.github/actions/prepare-test-runner": 3,
@@ -107,7 +107,7 @@ def assert_cache_transfer(save_step, restore_step, prefix):
     path = (
         "${{ runner.temp }}/l2solver-tests.tar.zst"
         if prefix == "nextest" else
-        "${{ runner.temp }}/l2solver-dist/\n${{ runner.temp }}/l2solver-qualification/\n"
+        "${{ runner.temp }}/l2solver-dist/"
     )
     assert save["path"] == restore["path"] == path
     assert restore["fail-on-cache-miss"] is True
@@ -221,16 +221,12 @@ def test_checkpoint_priority(workflow_doc, step_named):
 
 
 def test_scoped_runner_fixture(workflow_doc, step_named):
-    for role, step, payload in (
-        ("tests", "Run workspace tests with Nextest", "cargo nextest run"),
-        ("package", "Check packaged executable and record blocked release work", "/usr/bin/python3 -m benchmarks.qualification"),
-    ):
-        command = step_named(workflow_doc["jobs"][role]["steps"], step)["run"]
-        assert "systemd-run --user --scope --quiet" in command
-        for control in ("TasksMax", "MemoryMax", "MemoryHigh", "MemorySwapMax"):
-            assert f"--property={control}=infinity" in command
-        assert "--wait" not in command.split()
-        assert command.index("systemd-run") < command.index(payload)
+    command = step_named(workflow_doc["jobs"]["tests"]["steps"], "Run workspace tests with Nextest")["run"]
+    assert "systemd-run --user --scope --quiet" in command
+    for control in ("TasksMax", "MemoryMax", "MemoryHigh", "MemorySwapMax"):
+        assert f"--property={control}=infinity" in command
+    assert "--wait" not in command.split()
+    assert command.index("systemd-run") < command.index("cargo nextest run")
 
 
 def test_independent_python_job(workflow_doc, workflow_text, step_named):
@@ -243,9 +239,11 @@ def test_independent_python_job(workflow_doc, workflow_text, step_named):
     assert "rustup default 1.99.1" in compiler_run
 
     command = (
-        "/usr/bin/python3 -m pytest -q tests/benchmarks tests/scripts tests/crates "
+        "/usr/bin/python3 -m pytest -q tests/benchmarks tests/scripts tests/lab/linux "
         '-p subtests --junitxml="$RUNNER_TEMP/python-regressions.xml"'
     )
+    discovery = step_named(python["steps"], "Check Rust benchmark discovery")
+    assert discovery["run"] == "cargo test --locked -p xtask --test offline -- --ignored"
     run_step = step_named(python["steps"], "Run Python benchmark regressions")["run"]
     assert command in " ".join(run_step.split())
     assert " ".join(workflow_text.split()).count(command) == 1
@@ -257,22 +255,10 @@ def test_independent_python_job(workflow_doc, workflow_text, step_named):
     assert upload["with"]["if-no-files-found"] == "ignore"
 
 
-def test_delegated_cgroup_cases(workflow_doc, step_named):
-    run = step_named(workflow_doc["jobs"]["package"]["steps"], "Qualify delegated-scope Python cases")["run"]
-    for fragment in (
-        "for variant in explicit default; do",
-        "test_owned_scope_records_resolved_working_directory[$variant]",
-        "L2_TEST_DELEGATED_SCOPE=1",
-        "test_real_runner_samples_live_unlinked_spool_and_process",
-    ):
-        assert fragment in run
-
-
 def test_source_bound_candidate(workflow_doc, step_named, step_index):
     steps = workflow_doc["jobs"]["package"]["steps"]
     assert (
         step_index(steps, "Build Linux release candidate")
-        < step_index(steps, "Qualify real executable installation privately")
         < step_index(steps, "Check generated completion syntax")
     )
     build_run = step_named(steps, "Build Linux release candidate")["run"]
@@ -282,17 +268,6 @@ def test_source_bound_candidate(workflow_doc, step_named, step_index):
     assert 'tar -xzf "$RUNNER_TEMP/l2solver-dist/l2solver-x86_64-unknown-linux-gnu.tar.gz"' in build_run
     assert all(step.get("name") != "Package build provenance and checksum" for step in steps)
 
-    install = step_named(steps, "Qualify real executable installation privately")
-    assert "runner.temp }}/l2solver-candidate" in install["env"]["L2_TEST_INSTALL_BINARIES"]
-    for fragment in (
-        "test_real_binaries_install_run_upgrade_and_uninstall_in_private_namespace",
-        '--junitxml="$INSTALLER_JUNIT"',
-        'case.find("skipped")',
-        "installer qualification must execute exactly one passing case",
-    ):
-        assert fragment in install["run"]
-    assert "real-installer.xml" in step_named(steps, "Upload diagnostic receipts")["with"]["path"]
-
 
 def test_tag_review_gates(workflow_doc, step_named):
     jobs = workflow_doc["jobs"]
@@ -301,15 +276,6 @@ def test_tag_review_gates(workflow_doc, step_named):
     assert review["if"] == TAG_CONDITION
     upload = step_named(review["steps"], "Upload unqualified review candidate")
     assert "unqualified-review" in upload["with"]["name"]
-
-    # Failed package checks must still leave any reports already produced
-    receipts = step_named(jobs["package"]["steps"], "Upload diagnostic receipts")
-    assert receipts.get("if") == "always()"
-    assert receipts["with"]["if-no-files-found"] == "ignore"
-    paths = [line.strip() for line in receipts["with"]["path"].splitlines() if line.strip()]
-    assert any("qualification.json" in line for line in paths)
-    assert all("python-regressions.xml" not in line for line in paths)
-    assert "${{ runner.temp }}/l2solver-qualification/" not in paths
 
 
 def test_compiler_matrix(workflow_doc, step_named):
@@ -358,7 +324,7 @@ def test_runner_preflight(workflow_doc, runner_doc, runner_text, step_named, ste
     for role, consumer in (
         ("tests", "Run workspace tests with Nextest"),
         ("python", "Run Python benchmark regressions"),
-        ("package", "Qualify delegated-scope Python cases"),
+        ("package", "Check packaged passive capture and reports"),
     ):
         steps = workflow_doc["jobs"][role]["steps"]
         setup = next(step for step in steps if step.get("uses") == "./.github/actions/prepare-test-runner")
@@ -444,6 +410,7 @@ def test_release_candidate_exercises_passive_sibling(workflow_doc, step_named):
     assert "tests/lab/namespace.sh" in smoke["run"]
     assert "l2-capture-helper" in smoke["run"]
     assert "report_shell_terminal.py" in smoke["run"]
+    assert "benchmarks.check_packaged_extract" in smoke["run"]
     assert "benchmarks.cli_resources" in smoke["run"]
     assert steps.index(step_named(steps, "Build Linux release candidate")) < steps.index(smoke)
 

@@ -4,13 +4,12 @@
 import fcntl
 import json
 import os
-from pathlib import Path
 import platform
 import socket
 import subprocess
 import sys
 import unittest
-
+from pathlib import Path
 
 # These are Linux nsfs ioctl values and namespace type flags
 NS_GET_USERNS = 0xB701
@@ -108,12 +107,13 @@ class NamespacePreflightTests(unittest.TestCase):
         with open("/proc/self/ns/net", "rb") as network, open(
             "/proc/self/ns/user", "rb"
         ) as user:
-            with self.subTest("current network namespace"):
-                with self.assertRaisesRegex(IdentityError, "network namespace did not change"):
-                    namespace_evidence(network.fileno(), user.fileno())
-            with self.subTest("wrong namespace type"):
-                with self.assertRaisesRegex(IdentityError, "wrong type"):
-                    namespace_evidence(user.fileno(), user.fileno())
+            with (
+                self.subTest("current network namespace"),
+                self.assertRaisesRegex(IdentityError, "network namespace did not change"),
+            ):
+                namespace_evidence(network.fileno(), user.fileno())
+            with self.subTest("wrong namespace type"), self.assertRaisesRegex(IdentityError, "wrong type"):
+                namespace_evidence(user.fileno(), user.fileno())
 
     def test_fresh_network_is_owned_by_fresh_user_namespace_and_has_only_loopback(self):
         with open("/proc/self/ns/net", "rb") as network, open(
@@ -138,6 +138,7 @@ class NamespacePreflightTests(unittest.TestCase):
                 ],
                 pass_fds=(network.fileno(), user.fileno()),
                 capture_output=True,
+                check=False,
                 timeout=15,
             )
         self.assertEqual(result.returncode, 0, result.stderr.decode(errors="replace"))
