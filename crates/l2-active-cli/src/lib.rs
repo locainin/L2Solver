@@ -40,10 +40,6 @@ mod test_support;
 
 mod arguments;
 #[cfg(target_os = "linux")]
-mod arp_lab;
-#[cfg(target_os = "linux")]
-mod arp_lab_output;
-#[cfg(target_os = "linux")]
 mod arp_output;
 #[cfg(target_os = "linux")]
 mod canary_assess;
@@ -130,18 +126,17 @@ mod vxlan_output;
 mod vxlan_probe;
 
 pub use arguments::{
-    ActiveArgs, ActiveCommand, ArpCommand, ArpLabArgs, ArpProbeArgs, CanaryAssessArgs,
-    CanaryCommand, CanaryExpectation, CdpAdvertiseArgs, CdpLoadArgs, CdpRefreshArgs, Cli, DcbxArgs,
-    DhcpCommand, DhcpDiscoverLoadArgs, DhcpProbeArgs, DhcpReleaseArgs, DhcpRogueServerArgs,
-    DhcpServerResponse, Dhcpv6Duid, Dhcpv6ProbeArgs, Dhcpv6ShieldArgs, Dhcpv6ShieldMessage,
-    DiscoveryCommand, Dot1xCommand, Dot1xProbeArgs, Dot1xRelayArgs, DtpCommand, DtpNegotiateArgs,
-    EapolKeyRelayArgs, InterfaceArgs, IslCanaryArgs, IslCommand, LacpArgs, LinkControlCommand,
-    ListenArgs, ListenCommand, LldpMedArgs, MstpArgs, NdpCommand, NdpProbeArgs,
-    NeighborOverrideArgs, OutputFormat, PagpArgs, PppoeCommand, PppoeDiscoverArgs, PvstArgs,
-    RaGuardArgs, RouterProbeArgs, SessionArgs, StpAlternateArgs, StpCommand, StpGuardArgs,
-    StpLoadArgs, StpLoadMode, StpTcnArgs, TaggedArpArgs, UdldArgs, VtpAcquireArgs, VtpAddVlanArgs,
-    VtpCommand, VtpDeleteAllVlansArgs, VtpDeleteVlanArgs, VxlanAssessArgs, VxlanCommand,
-    VxlanMobilitySource,
+    ActiveArgs, ActiveCommand, ArpCommand, ArpProbeArgs, CanaryAssessArgs, CanaryCommand,
+    CanaryExpectation, CdpAdvertiseArgs, CdpLoadArgs, CdpRefreshArgs, Cli, DcbxArgs, DhcpCommand,
+    DhcpDiscoverLoadArgs, DhcpProbeArgs, DhcpReleaseArgs, DhcpRogueServerArgs, DhcpServerResponse,
+    Dhcpv6Duid, Dhcpv6ProbeArgs, Dhcpv6ShieldArgs, Dhcpv6ShieldMessage, DiscoveryCommand,
+    Dot1xCommand, Dot1xProbeArgs, Dot1xRelayArgs, DtpCommand, DtpNegotiateArgs, EapolKeyRelayArgs,
+    InterfaceArgs, IslCanaryArgs, IslCommand, LacpArgs, LinkControlCommand, ListenArgs,
+    ListenCommand, LldpMedArgs, MstpArgs, NdpCommand, NdpProbeArgs, NeighborOverrideArgs,
+    OutputFormat, PagpArgs, PppoeCommand, PppoeDiscoverArgs, PvstArgs, RaGuardArgs,
+    RouterProbeArgs, SessionArgs, StpAlternateArgs, StpCommand, StpGuardArgs, StpLoadArgs,
+    StpLoadMode, StpTcnArgs, TaggedArpArgs, UdldArgs, VtpAcquireArgs, VtpAddVlanArgs, VtpCommand,
+    VtpDeleteAllVlansArgs, VtpDeleteVlanArgs, VxlanAssessArgs, VxlanCommand, VxlanMobilitySource,
 };
 #[doc(hidden)]
 pub use coverage::{EXTENDED_CLI_CAPABILITIES, cli_subcommand_paths};

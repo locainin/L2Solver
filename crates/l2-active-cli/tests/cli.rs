@@ -45,11 +45,6 @@ fn json_array<'a>(
         .map(Vec::as_slice)
         .ok_or_else(|| format!("JSON value at {pointer} is not an array").into())
 }
-#[cfg(target_os = "linux")]
-#[path = "cli/arp_lab.rs"]
-mod arp_lab;
-#[path = "cli/arp_lab_args.rs"]
-mod arp_lab_args;
 #[path = "cli/cancellation.rs"]
 mod cancellation;
 #[path = "cli/capabilities.rs"]

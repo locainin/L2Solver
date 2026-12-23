@@ -1,6 +1,6 @@
 //! Clap value parsers shared across active CLI argument modules
 
-use std::{net::Ipv4Addr, path::PathBuf};
+use std::net::Ipv4Addr;
 
 use l2_active_linux::InterfaceSelector;
 use l2_onpath::MacAddress;
@@ -9,15 +9,6 @@ use super::{dhcp::Dhcpv6Duid, encapsulation::VxlanMobilitySource};
 
 pub fn interface_selector(name: &str) -> Result<InterfaceSelector, String> {
     InterfaceSelector::new(name).map_err(|error| error.to_string())
-}
-
-pub(super) fn absolute_helper(value: &str) -> Result<PathBuf, String> {
-    let path = PathBuf::from(value);
-    if path.is_absolute() {
-        Ok(path)
-    } else {
-        Err("helper path must be absolute".into())
-    }
 }
 
 pub(super) fn pppoe_service_name(value: &str) -> Result<String, String> {
