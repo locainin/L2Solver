@@ -145,7 +145,7 @@ fn run_sequence_and_interface_identity_are_enforced() -> TestResult {
 }
 
 #[test]
-fn receipt_constructors_reject_sentinel_fields_and_expose_timing() -> TestResult {
+fn receipt_sentinel_fields() -> TestResult {
     let dst = AgentId::new([DST; 16])?;
     let valid_tx_timing = tx_timing(RUN, 1, 0x11, 50, 3)?;
     assert_eq!(valid_tx_timing.local_commit(), clock(0x11, 50)?);
@@ -205,7 +205,7 @@ fn receipt_constructors_reject_sentinel_fields_and_expose_timing() -> TestResult
 }
 
 #[test]
-fn window_causality_and_absence_proof_boundaries() -> TestResult {
+fn window_causality_bounds() -> TestResult {
     let dst = AgentId::new([DST; 16])?;
     let timing = win_timing(RUN, 1, 0x22, (100, 200), [10, 20, 30])?;
     let complete_window = win_receipt(RUN, 1, dst, iface(8)?, timing, (0, true))?;

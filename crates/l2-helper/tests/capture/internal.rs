@@ -66,7 +66,7 @@ fn executable_custody_rejects_links_and_writable_files() -> io::Result<()> {
 }
 
 #[test]
-fn shutdown_deadline_excludes_the_last_poll() -> io::Result<()> {
+fn shutdown_deadline_boundary() -> io::Result<()> {
     use std::{process::Command, time::Instant};
 
     // A reaped child always has a ready status, independent of scheduler timing
@@ -80,7 +80,7 @@ fn shutdown_deadline_excludes_the_last_poll() -> io::Result<()> {
 }
 
 #[test]
-fn failed_request_closes_channel_before_drop() -> io::Result<()> {
+fn failed_request_closes_channel() -> io::Result<()> {
     use std::{process::Command, sync::Arc};
 
     let (client, peer) = socketpair(

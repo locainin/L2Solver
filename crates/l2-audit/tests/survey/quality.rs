@@ -79,7 +79,7 @@ fn limits_and_loss_fail_closed() -> Result<(), Box<dyn std::error::Error>> {
 }
 
 #[test]
-fn drop_overflow_terminates_only_one_survey() -> Result<(), Box<dyn std::error::Error>> {
+fn drop_overflow_isolated() -> Result<(), Box<dyn std::error::Error>> {
     let packet = captured(ethernet_frame([0; 6], source_with_suffix(1), 0x0800, &[]))?;
     let mut survey = Survey::new();
     survey.record_quality(u64::MAX, false)?;

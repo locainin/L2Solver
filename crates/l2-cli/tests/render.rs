@@ -56,7 +56,7 @@ fn root_changes_readable_mac_addresses() -> std::io::Result<()> {
 }
 
 #[test]
-fn escaped_bytes_preserve_literal_backslashes_and_controls() -> std::io::Result<()> {
+fn escaped_bytes_controls() -> std::io::Result<()> {
     let mut output = Vec::new();
     render::bytes(&mut output, b"\\n\n\t\r\x00\x1b[0m\x7f\xc3\xa9")?;
     assert_eq!(output, br"\\n\n\t\r\x00\x1b[0m\x7f\xc3\xa9");
@@ -64,7 +64,7 @@ fn escaped_bytes_preserve_literal_backslashes_and_controls() -> std::io::Result<
 }
 
 #[test]
-fn escape_failure_keeps_the_written_prefix() -> Result<(), Box<dyn std::error::Error>> {
+fn escape_failure_prefix() -> Result<(), Box<dyn std::error::Error>> {
     let mut output = [0; 4];
     let error = render::bytes(&mut output.as_mut_slice(), b"A\xffB")
         .err()

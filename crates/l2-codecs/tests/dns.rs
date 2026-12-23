@@ -24,7 +24,7 @@ fn root_questions_at_entry_limit() -> Result<(), Box<dyn Error>> {
 }
 
 #[test]
-fn expanded_name_limit_includes_root() -> Result<(), Box<dyn Error>> {
+fn dns_name_limit_root() -> Result<(), Box<dyn Error>> {
     for last in [61_u8, 62] {
         let mut message = vec![0, 1, 0, 0, 0, 1, 0, 0, 0, 0, 0, 0];
         // Three 64-byte labels plus the last label and one root octet
@@ -48,7 +48,7 @@ fn expanded_name_limit_includes_root() -> Result<(), Box<dyn Error>> {
 }
 
 #[test]
-fn opaque_record_fills_message_budget() -> Result<(), Box<dyn Error>> {
+fn opaque_record_budget() -> Result<(), Box<dyn Error>> {
     // A 12-byte header and an 11-byte record prefix leave 16,361 data bytes
     let mut message = vec![
         0, 1, 0x80, 0, 0, 0, 0, 1, 0, 0, 0, 0, 0, 0xff, 0, 0, 1, 0, 0, 0, 1, 0x3f, 0xe9,

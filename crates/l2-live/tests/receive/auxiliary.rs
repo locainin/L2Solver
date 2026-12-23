@@ -77,7 +77,7 @@ fn restored_tag_only_truncates_past_snaplen() -> io::Result<()> {
 }
 
 #[test]
-fn snaplen_ends_exactly_after_vlan_tag() -> io::Result<()> {
+fn snaplen_vlan_boundary() -> io::Result<()> {
     let mut bytes = [0x42; 16];
     let tag = Some([0x81, 0, 0, 7]);
     assert_eq!(restore(&mut bytes, 14, LinkType::Ethernet, tag)?, (16, 18));
@@ -89,7 +89,7 @@ fn snaplen_ends_exactly_after_vlan_tag() -> io::Result<()> {
 }
 
 #[test]
-fn vlan_wire_length_overflow_preserves_scratch() -> io::Result<()> {
+fn vlan_overflow_preserves_scratch() -> io::Result<()> {
     let tag = Some([0x81, 0, 0, 7]);
     let mut bytes = [0x42; 18];
     // The kernel length fits u32 but the restored frame needs four more bytes

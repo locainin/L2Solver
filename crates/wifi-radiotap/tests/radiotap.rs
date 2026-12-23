@@ -41,7 +41,7 @@ fn unknown_field_keeps_payload_location() -> Result<(), DecodeError> {
 }
 
 #[test]
-fn extended_presence_preserves_aligned_metadata() -> Result<(), DecodeError> {
+fn extended_presence_alignment() -> Result<(), DecodeError> {
     let bytes = [
         0, 0, 32, 0, 0x61, 0x40, 0, 0x80, // TSFT, signal, noise, RX flags and extension
         0x04, 0, 0, 0, // Bit 2 in the second word is field 34
@@ -64,7 +64,7 @@ fn extended_presence_preserves_aligned_metadata() -> Result<(), DecodeError> {
 }
 
 #[test]
-fn presence_word_cannot_borrow_payload_bytes() {
+fn presence_word_bounds() {
     // The last byte of the second word falls outside the declared header
     let bytes = [0, 0, 11, 0, 0, 0, 0, 0x80, 0, 0, 0, 0];
     assert_eq!(

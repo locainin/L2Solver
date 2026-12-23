@@ -52,7 +52,7 @@ fn max_sequence_not_change_state() -> Result<(), Box<dyn Error>> {
 }
 
 #[test]
-fn stale_rejection_preserves_local_history() -> Result<(), Box<dyn Error>> {
+fn stale_rejection_isolated() -> Result<(), Box<dyn Error>> {
     let mut guard = ReplayGuard::new();
     let earlier = verified(3)?;
     let latest = verified(8)?;
@@ -89,7 +89,7 @@ fn fresh_nonce(tag: u128) -> [u8; l2_canary::NONCE_LEN] {
 }
 
 #[test]
-fn full_guard_preserves_existing_watermarks() -> Result<(), Box<dyn Error>> {
+fn full_guard_watermarks() -> Result<(), Box<dyn Error>> {
     let mut guard = ReplayGuard::new();
     let source = l2_canary::AgentId::new(SOURCE)?;
     let destination = l2_canary::AgentId::new(DESTINATION)?;

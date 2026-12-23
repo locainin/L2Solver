@@ -264,7 +264,7 @@ proptest! {
 }
 
 #[test]
-fn split_records_enforce_limits_before_finalization() -> TestResult {
+fn split_record_limits() -> TestResult {
     use crate::model::{MAX_BANDS_PER_PHY, MAX_MODES_PER_PHY};
 
     let mut radio = discover::RawPhy::new(7);

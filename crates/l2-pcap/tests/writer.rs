@@ -409,7 +409,7 @@ fn rejects_invalid_writer_limits_and_streams_past_spool_ceiling() -> TestResult 
 }
 
 #[test]
-fn interface_identity_survives_rejected_frame_and_retry() -> TestResult {
+fn interface_survives_retry() -> TestResult {
     let identity = LinuxInterfaceIdentity::new(11, 12, 13, 14, 15)?;
     let mut writer = vec_writer(MAX)?;
     let config = cfg(UNK_F)?.with_linux_interface(identity);
@@ -435,7 +435,7 @@ fn interface_identity_survives_rejected_frame_and_retry() -> TestResult {
 }
 
 #[test]
-fn reusing_packet_buffer_drops_old_payload_and_flags() -> TestResult {
+fn buffer_reuse_clears_state() -> TestResult {
     let mut writer = vec_writer(MAX)?;
     writer.add_interface(SRC, cfg(UNK_F)?)?;
     let large = pkt(&vec![0xaa; 65_535], Direction::Inbound, UNK_F)?;
@@ -454,7 +454,7 @@ fn reusing_packet_buffer_drops_old_payload_and_flags() -> TestResult {
 }
 
 #[test]
-fn partial_packet_write_preserves_committed_counts() -> TestResult {
+fn partial_write_counts() -> TestResult {
     let config = cfg(UNK_F)?;
     let packet = pkt(&[1], UNK_D, UNK_F)?;
     let mut complete = vec_writer(MAX)?;
@@ -494,7 +494,7 @@ fn partial_packet_write_preserves_committed_counts() -> TestResult {
 }
 
 #[test]
-fn rejected_registration_keeps_last_interface_usable() -> TestResult {
+fn rejected_registration_isolated() -> TestResult {
     let mut writer = vec_writer(MAX)?;
     let config = cfg(UNK_F)?;
     let packet = pkt(&[42], UNK_D, UNK_F)?;

@@ -272,7 +272,7 @@ fn radiotap_fcs_oversized_ssid_and_inventory_limits() -> TestResult {
 }
 
 #[test]
-fn repeated_untimed_channel_is_stable() -> TestResult {
+fn untimed_channel_stable() -> TestResult {
     let mut survey = Survey::new(SurveyLimits::default())?;
     let highest = beacon_frame(AP, b"Lab", 0, Some(233), &[]);
     for count in 1..=2 {

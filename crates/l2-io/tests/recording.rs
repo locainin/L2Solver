@@ -162,7 +162,7 @@ fn new_recording_links_start_nonterminal() {
 }
 
 #[test]
-fn source_failure_preserves_commit_prefix_and_unread_tail() -> Result<(), Box<dyn Error>> {
+fn source_failure_preserves_tail() -> Result<(), Box<dyn Error>> {
     let packets = [vec![1], vec![2, 3], vec![1], vec![4]];
     let interface = InterfaceId {
         section: 2,

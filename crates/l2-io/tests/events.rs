@@ -192,7 +192,7 @@ fn queue_errors_include_actionable_text() {
 }
 
 #[test]
-fn full_queue_rotates_without_losing_events() -> Result<(), Box<dyn Error>> {
+fn full_queue_rotation() -> Result<(), Box<dyn Error>> {
     for capacity in 1..=MAX_QUEUE_EVENTS {
         let mut link = FakeLink::with_capacity(capacity)?;
         let width = u64::try_from(capacity)?;

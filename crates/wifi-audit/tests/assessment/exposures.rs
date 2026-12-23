@@ -88,7 +88,7 @@ fn advertisement_drift_remains_exposed() -> TestResult {
 }
 
 #[test]
-fn tkip_evidence_distinguishes_group_and_pairwise_suites() -> TestResult {
+fn tkip_group_pairwise_suites() -> TestResult {
     for selector in [7, 13] {
         let mut raw = rsn_sae();
         *raw.get_mut(selector).ok_or("missing cipher selector")? = 2;

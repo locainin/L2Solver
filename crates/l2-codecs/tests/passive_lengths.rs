@@ -19,7 +19,7 @@ fn status(kind: u16, payload: &[u8]) -> Option<(Protocol, FingerprintStatus)> {
 }
 
 #[test]
-fn exact_ipv4_header_and_partial_tcp_tuple() -> Result<(), Box<dyn Error>> {
+fn ipv4_header_partial_tcp() -> Result<(), Box<dyn Error>> {
     let mut packet = vec![
         0x45, 0, 0, 20, 0, 0, 0, 0, 64, 6, 0, 0, 192, 0, 2, 1, 192, 0, 2, 2,
     ];
@@ -37,7 +37,7 @@ fn exact_ipv4_header_and_partial_tcp_tuple() -> Result<(), Box<dyn Error>> {
 }
 
 #[test]
-fn exact_ipv4_payloads_are_complete() -> Result<(), Box<dyn Error>> {
+fn exact_ipv4_payloads() -> Result<(), Box<dyn Error>> {
     for (number, protocol, body) in [
         (2, Protocol::Igmp, &[0x11, 0, 0, 0, 0, 0, 0, 0][..]),
         (
@@ -72,7 +72,7 @@ fn exact_ipv4_payloads_are_complete() -> Result<(), Box<dyn Error>> {
 }
 
 #[test]
-fn exact_router_advertisement_is_complete() {
+fn exact_ra_length() {
     let mut packet = vec![0x60, 0, 0, 0, 0, 16, 58, 255];
     packet.resize(40, 0);
     packet.push(134);
@@ -89,7 +89,7 @@ fn exact_router_advertisement_is_complete() {
 }
 
 #[test]
-fn vrrp_version_requires_a_complete_unfragmented_packet() {
+fn vrrp_version_bounds() {
     use l2_codecs::passive::{RedundancyVersion, redundancy_version};
 
     for (flags, total, expected) in [
@@ -120,7 +120,7 @@ fn vrrp_version_requires_a_complete_unfragmented_packet() {
 }
 
 #[test]
-fn hsrp_version_respects_udp_and_ip_boundaries() {
+fn hsrp_version_bounds() {
     use l2_codecs::passive::{RedundancyVersion, redundancy_version};
 
     // One padding byte outside IP is harmless, but a byte inside IP after UDP is ambiguous
@@ -192,7 +192,7 @@ fn check_membership(
 }
 
 #[test]
-fn membership_reports_bound_each_record() -> Result<(), Box<dyn Error>> {
+fn membership_report_bounds() -> Result<(), Box<dyn Error>> {
     use FingerprintStatus::{Malformed, Observed, Truncated, Unsupported};
 
     for (kind, protocol, width) in [(0x22, Protocol::Igmp, 4), (143, Protocol::Mld, 16)] {
@@ -220,7 +220,7 @@ fn membership_reports_bound_each_record() -> Result<(), Box<dyn Error>> {
 }
 
 #[test]
-fn legacy_igmp_messages_require_exact_headers() -> Result<(), Box<dyn Error>> {
+fn legacy_igmp_bounds() -> Result<(), Box<dyn Error>> {
     use FingerprintStatus::{Malformed, Observed, Truncated};
 
     for kind in [0x12, 0x16, 0x17] {
@@ -235,7 +235,7 @@ fn legacy_igmp_messages_require_exact_headers() -> Result<(), Box<dyn Error>> {
 }
 
 #[test]
-fn membership_queries_bound_the_source_list() -> Result<(), Box<dyn Error>> {
+fn membership_query_bounds() -> Result<(), Box<dyn Error>> {
     use FingerprintStatus::{Malformed, Observed, Truncated};
 
     // Both queries declare one source, but MLD permits trailing octets

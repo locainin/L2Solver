@@ -117,7 +117,7 @@ fn closes_session_idempotently() -> Result<(), Box<dyn std::error::Error>> {
 }
 
 #[test]
-fn invalid_binding_allows_same_sequence_retry() -> Result<(), Box<dyn std::error::Error>> {
+fn invalid_binding_retry() -> Result<(), Box<dyn std::error::Error>> {
     let id = session(3)?;
     let mut state = PeerState::new(id);
     state.accept(&Message::new(MessageKind::Hello, id, 1, &[])?)?;

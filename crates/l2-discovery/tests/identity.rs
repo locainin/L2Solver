@@ -168,7 +168,7 @@ fn malformed_protocols_produce_no_identity() -> Result<(), Box<dyn std::error::E
 }
 
 #[test]
-fn unspecified_sources_never_create_address_claims() -> Result<(), Box<dyn std::error::Error>> {
+fn unspecified_source_ignored() -> Result<(), Box<dyn std::error::Error>> {
     let mut client = ipv4_udp(68, 67, &dhcp_payload());
     client.get_mut(12..16).ok_or("missing source")?.fill(0);
     let mut neighbor = vec![0x60, 0, 0, 0, 0, 24, 58, 255];
@@ -190,7 +190,7 @@ fn unspecified_sources_never_create_address_claims() -> Result<(), Box<dyn std::
 }
 
 #[test]
-fn request_with_nonzero_sender_is_a_claim() -> Result<(), Box<dyn std::error::Error>> {
+fn nonzero_sender_claim() -> Result<(), Box<dyn std::error::Error>> {
     let mut payload = vec![0, 1, 8, 0, 6, 4, 0, 1];
     payload.extend(OUTER_SOURCE);
     payload.extend([192, 0, 2, 7]);
@@ -205,7 +205,7 @@ fn request_with_nonzero_sender_is_a_claim() -> Result<(), Box<dyn std::error::Er
 }
 
 #[test]
-fn aggregation_uses_only_the_outer_source() -> Result<(), Box<dyn std::error::Error>> {
+fn aggregation_outer_source() -> Result<(), Box<dyn std::error::Error>> {
     let pagp = [0xaa, 0xaa, 3, 0, 0, 0x0c, 1, 4];
     for (protocol, frame) in [
         (
@@ -237,7 +237,7 @@ fn aggregation_uses_only_the_outer_source() -> Result<(), Box<dyn std::error::Er
 }
 
 #[test]
-fn dhcpv6_claim_depends_on_source_address() -> Result<(), Box<dyn std::error::Error>> {
+fn dhcpv6_source_claim() -> Result<(), Box<dyn std::error::Error>> {
     use std::net::Ipv6Addr;
 
     // A single nonzero bit distinguishes the second source from the unspecified address

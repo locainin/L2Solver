@@ -86,7 +86,7 @@ fn finish_requires_running_work_or_an_unstarted_skip() -> TestResult {
 }
 
 #[test]
-fn initial_snapshot_has_distinct_display_labels() -> TestResult {
+fn snapshot_display_labels() -> TestResult {
     use std::collections::BTreeSet;
 
     let snapshot = Job::new("new job").snapshot()?;
@@ -148,7 +148,7 @@ fn restore_rejects_a_target_when_every_stage_was_skipped() -> TestResult {
 }
 
 #[test]
-fn terminal_phases_reject_edits_without_disturbing_running_work() -> TestResult {
+fn terminal_phase_immutable() -> TestResult {
     let done = Phase::Ingestion;
     let active = Phase::Reports;
     for (outcome, expected) in OUTCOMES {

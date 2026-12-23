@@ -168,7 +168,7 @@ fn subtype_ignores_upper_nibble() {
 }
 
 #[test]
-fn fragmentation_ignores_sequence_number() -> Result<(), DecodeError> {
+fn fragmentation_ignores_seq() -> Result<(), DecodeError> {
     // Build the two sequence-control fields independently for both flag states
     for more in [false, true] {
         let mut bytes = header(if more { 0x0408 } else { 0x0008 });
@@ -239,7 +239,7 @@ fn arbitrary_short_inputs_never_panic() {
 }
 
 #[test]
-fn extension_subtypes_keep_opaque_bodies() -> Result<(), DecodeError> {
+fn extension_opaque_body() -> Result<(), DecodeError> {
     for subtype in 0..=15 {
         let bytes = [subtype << 4 | 0x0c, 0, 0xaa, 0xbb, 1, 2, 3];
         let frame = decode(&bytes)?;

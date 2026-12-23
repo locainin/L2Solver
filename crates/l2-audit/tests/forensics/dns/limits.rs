@@ -84,7 +84,7 @@ fn dns_message_evidence_and_shared_forensic_limits() -> TestResult {
 }
 
 #[test]
-fn omitted_messages_stop_new_links_but_preserve_history() -> TestResult {
+fn omitted_messages_preserve_history() -> TestResult {
     let report = assess_limit_frames(
         SurveyLimits::default().with_dns_messages(3)?,
         [
@@ -118,7 +118,7 @@ fn omitted_messages_stop_new_links_but_preserve_history() -> TestResult {
 }
 
 #[test]
-fn reused_query_keeps_independent_first_uses() -> TestResult {
+fn reused_query_first_uses() -> TestResult {
     let report = assess_frames([
         std_query(1)?,
         std_ans(1)?,

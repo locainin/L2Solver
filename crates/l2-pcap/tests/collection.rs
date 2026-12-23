@@ -274,7 +274,7 @@ fn malformed_duplicate_never_complete_evidence() {
 }
 
 #[test]
-fn unreserved_update_leaves_header_intact() -> TestResult {
+fn unreserved_update_intact() -> TestResult {
     let mut writer = PcapNgWriter::new(Cursor::new(Vec::new()), 1024)?;
     let complete = report(CollectionStopReason::PacketLimit, 1, 0, 0, true);
     assert!(matches!(
@@ -290,7 +290,7 @@ fn unreserved_update_leaves_header_intact() -> TestResult {
 }
 
 #[test]
-fn misplaced_seek_terminates_report_update() -> TestResult {
+fn misplaced_seek_rejected() -> TestResult {
     use std::io::{self, Seek, SeekFrom, Write};
 
     struct MisplacedSeek {

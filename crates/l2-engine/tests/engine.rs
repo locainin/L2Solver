@@ -385,7 +385,7 @@ fn timer_deadline_overflow_not_timer() -> Result<(), Box<dyn Error>> {
 }
 
 #[test]
-fn cancellation_blocks_new_work_without_consuming_input() -> Result<(), Box<dyn Error>> {
+fn cancel_preserves_input() -> Result<(), Box<dyn Error>> {
     let config = EngineConfig::new(3, 2, 1)?;
     let mut engine = EventEngine::with_default_clock(config)?;
     assert_eq!(engine.config(), config);
@@ -420,7 +420,7 @@ fn cancellation_blocks_new_work_without_consuming_input() -> Result<(), Box<dyn 
 }
 
 #[test]
-fn absolute_deadlines_equal_to_now_are_ready() -> Result<(), Box<dyn Error>> {
+fn exact_deadline_ready() -> Result<(), Box<dyn Error>> {
     let mut engine = EventEngine::with_default_clock(EngineConfig::default())?;
     let now = engine.clock_mut().advance_nanos(13)?;
     let timer = engine.set_timer_at(now)?;

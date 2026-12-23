@@ -230,7 +230,7 @@ fn preserves_snaplen_and_unknown_options() -> TestResult {
 }
 
 #[test]
-fn rejects_short_fixed_fields_before_next_packet() -> TestResult {
+fn short_fixed_fields_rejected() -> TestResult {
     // Each block has a matching trailer but lacks the final word of its fixed body
     for (ty, body_len) in [(1, 4), (2, 16), (3, 0), (6, 16)] {
         let mut reader = open(cap(&[
@@ -249,7 +249,7 @@ fn rejects_short_fixed_fields_before_next_packet() -> TestResult {
 }
 
 #[test]
-fn simple_packet_requires_exact_padded_body() {
+fn simple_packet_padding() {
     for bytes in [&[][..], &[1, 2, 3, 4, 5, 6, 7, 8]] {
         let capture = cap(&[shb_idb(LE, 3, &[]), simple_packet(LE, bytes, 9)]);
         assert!(matches!(
@@ -260,7 +260,7 @@ fn simple_packet_requires_exact_padded_body() {
 }
 
 #[test]
-fn rejects_invalid_interface_options_before_registration() -> TestResult {
+fn invalid_interface_options() -> TestResult {
     for code in [0, 13] {
         let mut reader = open(shb_idb(LE, 64, &[(code, &[7])]))?;
         let error = reader
@@ -288,7 +288,7 @@ fn rejects_invalid_interface_options_before_registration() -> TestResult {
 }
 
 #[test]
-fn interface_limit_resets_at_section_boundary() -> TestResult {
+fn section_resets_interface_limit() -> TestResult {
     let mut capture = section_header(LE, -1);
     capture.extend(interface(LE, 64, &[]).repeat(64));
     capture.extend(enhanced_packet(LE, 63, 1, &[42], 1, &[]));
@@ -315,7 +315,7 @@ fn interface_limit_resets_at_section_boundary() -> TestResult {
 }
 
 #[test]
-fn rejects_invalid_lengths_before_reading_body() -> TestResult {
+fn invalid_block_length() -> TestResult {
     for length in [8_u32, 13] {
         let mut capture = section_header(BE, -1);
         capture.extend(6_u32.to_be_bytes());
@@ -349,7 +349,7 @@ fn rejects_invalid_lengths_before_reading_body() -> TestResult {
 }
 
 #[test]
-fn distinguishes_missing_section_from_truncated_detection() {
+fn missing_section_vs_truncated() {
     assert!(matches!(
         open(Vec::new()),
         Err(Error::UnexpectedEof {

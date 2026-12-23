@@ -283,7 +283,7 @@ fn recorder_finish_propagates_flush_failures() -> Result<(), Box<dyn Error>> {
 }
 
 #[test]
-fn updating_collection_report_preserves_recorded_frame() -> Result<(), Box<dyn Error>> {
+fn report_update_preserves_frame() -> Result<(), Box<dyn Error>> {
     use l2_pcap::{CollectionGoal, CollectionReport, CollectionStopReason};
     let pending = CollectionReport::new(
         CollectionStopReason::Unavailable,

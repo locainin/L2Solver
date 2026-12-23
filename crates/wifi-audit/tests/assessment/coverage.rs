@@ -61,7 +61,7 @@ fn active_catalog_metadata() -> TestResult {
 }
 
 #[test]
-fn radio_coverage_limit_preserves_every_entry() -> TestResult {
+fn radio_coverage_limit() -> TestResult {
     let mut survey = Survey::new(SurveyLimits::new(1, 1, 1, 300)?)?;
     let mut coverage = Vec::new();
     for radio in 0_u16..=256 {
@@ -135,7 +135,7 @@ fn radio_dwell_and_protected_frame_coverage() -> TestResult {
 }
 
 #[test]
-fn first_nanosecond_of_dwell_completes_mixed_coverage() -> TestResult {
+fn dwell_first_nanosecond() -> TestResult {
     let mut survey = Survey::new(SurveyLimits::default())?;
     survey.record_radio_schedule(1, 100)?;
     survey.record_radio_schedule(2, 10_001)?;
@@ -162,7 +162,7 @@ fn first_nanosecond_of_dwell_completes_mixed_coverage() -> TestResult {
 }
 
 #[test]
-fn inventory_limit_is_visible_in_assessment() -> TestResult {
+fn inventory_limit_reported() -> TestResult {
     let mut survey = Survey::new(SurveyLimits::new(1, 4, 4, 4)?)?;
     for (id, bssid, expected) in [
         (1, EXPECTED_AP, ObservationStatus::Observed),

@@ -3,7 +3,7 @@ use std::time::{Duration, Instant};
 use super::{BudgetError, SessionBudget, SessionLimits};
 
 #[test]
-fn budget_accepts_current_but_not_future_start() -> Result<(), BudgetError> {
+fn future_start_rejected() -> Result<(), BudgetError> {
     let limits = SessionLimits::new(1, 1, Duration::from_secs(1))?;
     let now = Instant::now();
     // Consecutive clock reads may return the same instant
@@ -18,8 +18,7 @@ fn budget_accepts_current_but_not_future_start() -> Result<(), BudgetError> {
 }
 
 #[test]
-fn expiry_blocks_new_frames_but_preserves_queued_replies() -> Result<(), Box<dyn std::error::Error>>
-{
+fn expiry_preserves_queued() -> Result<(), Box<dyn std::error::Error>> {
     let duration = Duration::from_secs(1);
     let limits = SessionLimits::new(2, 8, duration)?;
     let now = Instant::now();

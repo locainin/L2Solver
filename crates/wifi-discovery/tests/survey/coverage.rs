@@ -120,7 +120,7 @@ fn unordered_radio_schedules_and_channel_mapping() -> TestResult {
 }
 
 #[test]
-fn dwell_overflow_preserves_both_radios() -> TestResult {
+fn dwell_overflow_radios() -> TestResult {
     let mut survey = Survey::new(SurveyLimits::new(1, 1, 1, 2)?)?;
     survey.record_radio_schedule(1, u64::MAX)?;
     survey.record_radio_schedule(2, 0)?;

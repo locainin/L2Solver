@@ -366,7 +366,7 @@ fn omits_ttl_from_semantically_invalid_lldp() -> Result {
 }
 
 #[test]
-fn missing_comparison_field_is_removed_only_where_present() -> Result {
+fn missing_field_removal() -> Result {
     let bytes = capture(&[&arp(1), &[0], &[1]])?;
     let args = [
         "--packet",
