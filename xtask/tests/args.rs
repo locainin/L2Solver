@@ -1,11 +1,25 @@
 #[cfg(unix)]
 use std::ffi::OsString;
+use std::path::PathBuf;
 use xtask::args::{Command, MAX_REVIEW_NUMBER, ParseError, parse, usage};
 
 #[test]
 fn parses_each_maintenance_command() {
     let cases = [
         (vec!["check"], Command::Check),
+        (vec!["install"], Command::Install { root: None }),
+        (
+            vec!["install", "--root", "/tmp/l2solver-root"],
+            Command::Install {
+                root: Some(PathBuf::from("/tmp/l2solver-root")),
+            },
+        ),
+        (
+            vec!["install", "--root=/tmp/l2solver-root"],
+            Command::Install {
+                root: Some(PathBuf::from("/tmp/l2solver-root")),
+            },
+        ),
         (vec!["fuzz-smoke"], Command::FuzzSmoke),
         (vec!["fuzz-release"], Command::FuzzRelease),
         (vec!["mutate"], Command::Mutate),
@@ -50,9 +64,24 @@ fn unknown_nonunicode_args_panic_free() {
 }
 
 #[test]
+fn install_rejects_invalid_options() {
+    for arguments in [
+        vec!["install", "--root"],
+        vec!["install", "--root", ""],
+        vec!["install", "--root="],
+        vec!["install", "--unknown"],
+        vec!["install", "/tmp/l2solver-root"],
+        vec!["install", "--root", "/tmp/a", "extra"],
+    ] {
+        assert!(matches!(parse(arguments), Err(ParseError::Usage(_))));
+    }
+}
+
+#[test]
 fn usage_describes_the_public_commands() {
     let text = usage();
     assert!(text.contains("cargo xtask check"));
+    assert!(text.contains("cargo xtask install"));
     assert!(text.contains("cargo xtask package-review <N>"));
 }
 
