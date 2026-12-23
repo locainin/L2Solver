@@ -278,19 +278,30 @@ impl CaptureClient {
             Ok(())
         })?;
         let end = Instant::now() + Duration::from_secs(1);
-        while Instant::now() < end {
-            if let Some(status) = session.child.try_wait()? {
-                return if status.success() {
-                    Ok(())
-                } else {
-                    Err(io::Error::other(status.to_string()))
-                };
+        match wait_for_exit(&mut session.child, end, Instant::now)? {
+            Some(status) if status.success() => Ok(()),
+            Some(status) => Err(io::Error::other(status.to_string())),
+            None => {
+                session.abort();
+                Err(io::ErrorKind::TimedOut.into())
             }
-            std::thread::sleep(Duration::from_millis(1));
         }
-        session.abort();
-        Err(io::ErrorKind::TimedOut.into())
     }
+}
+
+fn wait_for_exit(
+    child: &mut Child,
+    end: Instant,
+    now: impl Fn() -> Instant,
+) -> io::Result<Option<std::process::ExitStatus>> {
+    // At the deadline the caller takes over termination, even if a status is ready
+    while now() < end {
+        if let Some(status) = child.try_wait()? {
+            return Ok(Some(status));
+        }
+        std::thread::sleep(Duration::from_millis(1));
+    }
+    Ok(None)
 }
 
 fn decode_frame(
