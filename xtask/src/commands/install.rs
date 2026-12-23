@@ -18,79 +18,71 @@ use serde_json::Value;
 
 use crate::process::CommandSpec;
 
-#[cfg(target_os = "linux")]
 const PACKAGES: &[&str] = &["l2-cli", "l2-helper", "l2-active-cli", "l2-active-linux"];
-#[cfg(not(target_os = "linux"))]
-const PACKAGES: &[&str] = &["l2-cli"];
-
-#[cfg(target_os = "linux")]
 const FEATURES: &str = "l2-cli/workbench,l2-cli/image-analysis,l2-cli/live,l2-cli/playbook,l2-cli/daemon,l2-helper/live";
-#[cfg(not(target_os = "linux"))]
-const FEATURES: &str = "l2-cli/workbench,l2-cli/image-analysis,l2-cli/playbook";
-
-#[cfg(target_os = "linux")]
 const BINARIES: &[&str] = &[
     "l2solver",
     "l2-capture-helper",
     "l2solver-active",
     "l2solver-active-helper",
 ];
-#[cfg(not(target_os = "linux"))]
-const BINARIES: &[&str] = &["l2solver"];
 
 const MARKER_NAME: &str = ".l2solver-installed";
 
 pub(super) fn run(root: &Path, install_root: Option<&Path>) -> Result<(), Box<dyn Error>> {
-    reject_root_user()?;
-    let bin_dir = resolve_bin_directory(
-        install_root,
-        env::var_os("CARGO_HOME").as_ref(),
-        env::var_os("HOME").as_ref(),
-    )?;
-    let cargo = env::var_os("CARGO").unwrap_or_else(|| OsString::from("cargo"));
-    let spec = build_specification(cargo);
-    let artifacts = build_release(root, &spec, BINARIES)?;
-    let installed = install_binaries(&bin_dir, &artifacts)?;
-    for path in &installed {
-        println!("installed {}", path.display());
+    #[cfg(not(target_os = "linux"))]
+    {
+        let _ = (root, install_root);
+        return Err("cargo xtask install is only supported on Linux".into());
     }
-    if !is_on_path(&bin_dir, env::var_os("PATH").as_deref()) {
-        println!(
-            "note: add {} to your PATH to invoke l2solver directly",
-            bin_dir.display()
-        );
+    #[cfg(target_os = "linux")]
+    {
+        reject_root_user()?;
+        let bin_dir = resolve_bin_directory(
+            install_root,
+            env::var_os("CARGO_HOME").as_ref(),
+            env::var_os("HOME").as_ref(),
+        )?;
+        let cargo = env::var_os("CARGO").unwrap_or_else(|| OsString::from("cargo"));
+        let spec = build_specification(cargo);
+        let artifacts = build_release(root, &spec, BINARIES)?;
+        let installed = install_binaries(&bin_dir, &artifacts)?;
+        for path in &installed {
+            println!("installed {}", path.display());
+        }
+        if !is_on_path(&bin_dir, env::var_os("PATH").as_deref()) {
+            println!(
+                "note: add {} to your PATH to invoke l2solver directly",
+                bin_dir.display()
+            );
+        }
+        Ok(())
     }
-    Ok(())
 }
 
 pub(super) fn uninstall(install_root: Option<&Path>) -> Result<(), Box<dyn Error>> {
-    let bin_dir = resolve_bin_directory(
-        install_root,
-        env::var_os("CARGO_HOME").as_ref(),
-        env::var_os("HOME").as_ref(),
-    )?;
-    let filenames = installed_filenames(BINARIES, env::consts::EXE_SUFFIX);
-    let known = filenames.iter().map(String::as_str).collect::<Vec<_>>();
-    let removed = uninstall_binaries(&bin_dir, &known)?;
-    if removed.is_empty() {
-        println!("no L2Solver binaries found in {}", bin_dir.display());
-    } else {
-        for path in &removed {
-            println!("removed {}", path.display());
-        }
+    #[cfg(not(target_os = "linux"))]
+    {
+        let _ = install_root;
+        return Err("cargo xtask uninstall is only supported on Linux".into());
     }
-    Ok(())
-}
-
-fn installed_filename(target: &str, exe_suffix: &str) -> String {
-    format!("{target}{exe_suffix}")
-}
-
-fn installed_filenames(targets: &[&str], exe_suffix: &str) -> Vec<String> {
-    targets
-        .iter()
-        .map(|target| installed_filename(target, exe_suffix))
-        .collect()
+    #[cfg(target_os = "linux")]
+    {
+        let bin_dir = resolve_bin_directory(
+            install_root,
+            env::var_os("CARGO_HOME").as_ref(),
+            env::var_os("HOME").as_ref(),
+        )?;
+        let removed = uninstall_binaries(&bin_dir, BINARIES)?;
+        if removed.is_empty() {
+            println!("no L2Solver binaries found in {}", bin_dir.display());
+        } else {
+            for path in &removed {
+                println!("removed {}", path.display());
+            }
+        }
+        Ok(())
+    }
 }
 
 fn reject_root_user() -> Result<(), Box<dyn Error>> {
@@ -174,14 +166,6 @@ fn collect_artifacts<R: BufRead>(
     reader: R,
     expected: &[&str],
 ) -> Result<BTreeMap<String, PathBuf>, Box<dyn Error>> {
-    collect_artifacts_with_suffix(reader, expected, env::consts::EXE_SUFFIX)
-}
-
-fn collect_artifacts_with_suffix<R: BufRead>(
-    reader: R,
-    expected: &[&str],
-    exe_suffix: &str,
-) -> Result<BTreeMap<String, PathBuf>, Box<dyn Error>> {
     let mut artifacts = BTreeMap::new();
     for line in reader.lines() {
         let line = line?;
@@ -203,16 +187,13 @@ fn collect_artifacts_with_suffix<R: BufRead>(
             continue;
         };
         if expected.contains(&name) {
-            artifacts.insert(
-                installed_filename(name, exe_suffix),
-                PathBuf::from(executable),
-            );
+            artifacts.insert(name.to_owned(), PathBuf::from(executable));
         }
     }
     let missing = expected
         .iter()
         .copied()
-        .filter(|name| !artifacts.contains_key(&installed_filename(name, exe_suffix)))
+        .filter(|name| !artifacts.contains_key(*name))
         .collect::<Vec<_>>();
     if !missing.is_empty() {
         return Err(format!(

@@ -51,7 +51,7 @@ fn child_uses_offline_workspace() -> Result<(), Box<dyn std::error::Error>> {
 
 #[cfg(unix)]
 #[test]
-fn spawn_and_exit_errors_are_distinct() -> Result<(), Box<dyn std::error::Error>> {
+fn spawn_exit_errors() -> Result<(), Box<dyn std::error::Error>> {
     use xtask::process::{ProcessError, output, run};
     let root = tempfile::tempdir()?;
     let missing = CommandSpec::new(root.path().join("missing"));

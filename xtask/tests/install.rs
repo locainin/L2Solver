@@ -10,7 +10,7 @@ use std::{
 };
 
 #[test]
-fn install_and_remove_in_custom_prefix() -> Result<(), Box<dyn Error>> {
+fn custom_prefix_lifecycle() -> Result<(), Box<dyn Error>> {
     let root = tempfile::tempdir()?;
     let prefix = root.path().join("custom prefix");
     let bin = prefix.join("bin");
@@ -83,7 +83,7 @@ fn install_and_remove_in_custom_prefix() -> Result<(), Box<dyn Error>> {
 }
 
 #[test]
-fn missing_home_requires_an_explicit_destination() -> Result<(), Box<dyn Error>> {
+fn missing_home_rejected() -> Result<(), Box<dyn Error>> {
     let root = tempfile::tempdir()?;
     fs::write(root.path().join("Cargo.toml"), "[workspace]\n")?;
     let is_root = fs::metadata("/proc/self")?.uid() == 0;
@@ -111,7 +111,7 @@ fn missing_home_requires_an_explicit_destination() -> Result<(), Box<dyn Error>>
 }
 
 #[test]
-fn root_refused_before_build() -> Result<(), Box<dyn Error>> {
+fn root_user_refused() -> Result<(), Box<dyn Error>> {
     // A private user namespace exercises the root check without elevating privileges
     let root = tempfile::tempdir()?;
     fs::write(root.path().join("Cargo.toml"), "[workspace]\n")?;

@@ -10,7 +10,7 @@
 
 **Analyze packet captures, recover artifacts, and audit wired Layer 2 & 802.11 networks.**
 
-`Rust 2024` · `MSRV 1.96+` · `unsafe_code = "forbid"` · `Offline PCAP/PCAPNG & Linux`
+`Rust 2024` · `MSRV 1.96+` · `unsafe_code = "forbid"` · `Linux`
 
 <p>
   <a href="#installation">Installation</a> ·
@@ -25,7 +25,7 @@
 
 ## Installation
 
-Requires **Rust 1.96+**, Cargo, `cc`, and `make`. Installs `l2solver` with all supported production features for your platform (plus Linux helpers) into `$CARGO_HOME/bin` (default `~/.cargo/bin`; pass `--root <DIR>` for a custom prefix).
+Requires **Linux**, **Rust 1.96+**, Cargo, `cc`, and `make`. Installs `l2solver` with all production features and its Linux helpers into `$CARGO_HOME/bin` (default `~/.cargo/bin`; pass `--root <DIR>` for a custom prefix).
 
 ```sh
 git clone https://github.com/locainin/L2Solver.git

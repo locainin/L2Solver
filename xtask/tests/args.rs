@@ -77,7 +77,7 @@ fn unknown_nonunicode_args_panic_free() {
 }
 
 #[test]
-fn install_and_uninstall_reject_invalid_options() {
+fn install_invalid_options() {
     for subcommand in ["install", "uninstall"] {
         for arguments in [
             vec![subcommand, "--root"],
@@ -106,7 +106,7 @@ fn usage_describes_the_public_commands() {
 use std::os::unix::ffi::OsStringExt;
 
 #[test]
-fn help_and_usage_identify_the_invalid_command() -> Result<(), Box<dyn std::error::Error>> {
+fn invalid_command_usage() -> Result<(), Box<dyn std::error::Error>> {
     for help in ["help", "-h", "--help"] {
         assert_eq!(parse([help]), Ok(Command::Help));
     }
