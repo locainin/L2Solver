@@ -12,6 +12,7 @@ use std::{
 };
 
 mod check;
+mod install;
 
 const FUZZ_SMOKE_RUNS: &str = "1000";
 const FUZZ_RELEASE_SECONDS: &str = "300";
@@ -57,6 +58,8 @@ pub fn execute(root: &Path, command: Command) -> Result<(), Box<dyn std::error::
             Ok(())
         }
         Command::Check => check::run(root),
+        Command::Install { root: install_root } => install::run(root, install_root.as_deref()),
+        Command::Uninstall { root: install_root } => install::uninstall(install_root.as_deref()),
         Command::FuzzSmoke => fuzz(root, false),
         Command::FuzzRelease => fuzz(root, true),
         Command::Mutate => mutate(root),
