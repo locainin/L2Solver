@@ -1,15 +1,17 @@
 //! Argument parsing for repository maintenance tasks
 
-use std::{ffi::OsString, fmt};
+use std::{ffi::OsString, fmt, path::PathBuf};
 
 /// Maximum review number accepted in an output filename
 pub const MAX_REVIEW_NUMBER: u32 = 10_000;
 
 /// Supported repository maintenance commands
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[derive(Clone, Debug, Eq, PartialEq)]
 pub enum Command {
     Help,
     Check,
+    Install { root: Option<PathBuf> },
+    Uninstall { root: Option<PathBuf> },
     FuzzSmoke,
     FuzzRelease,
     Mutate,
@@ -39,7 +41,7 @@ impl std::error::Error for ParseError {}
 /// Public command usage text
 #[must_use]
 pub const fn usage() -> &'static str {
-    "Usage:\n  cargo xtask check\n  cargo xtask fuzz-smoke\n  cargo xtask fuzz-release\n  cargo xtask mutate\n  cargo xtask profile\n  cargo xtask corpus-minimize\n  cargo xtask package-review <N>"
+    "Usage:\n  cargo xtask check\n  cargo xtask install [--root <DIR>]\n  cargo xtask uninstall [--root <DIR>]\n  cargo xtask fuzz-smoke\n  cargo xtask fuzz-release\n  cargo xtask mutate\n  cargo xtask profile\n  cargo xtask corpus-minimize\n  cargo xtask package-review <N>"
 }
 
 /// Parse `cargo xtask` arguments after the executable name
@@ -58,6 +60,12 @@ where
     match values.as_slice() {
         [] => Err(ParseError::Usage(String::from("a command is required"))),
         [command] => parse_single(command),
+        [command, rest @ ..] if command == "install" => Ok(Command::Install {
+            root: Some(parse_root_option("install", rest)?),
+        }),
+        [command, rest @ ..] if command == "uninstall" => Ok(Command::Uninstall {
+            root: Some(parse_root_option("uninstall", rest)?),
+        }),
         [command, number] if command == "package-review" => parse_review(number),
         [command, ..] if command == "package-review" => Err(ParseError::Usage(String::from(
             "package-review accepts exactly one review number",
@@ -72,6 +80,8 @@ fn parse_single(value: &OsString) -> Result<Command, ParseError> {
     match value.to_str().ok_or(ParseError::NonUnicode)? {
         "-h" | "--help" | "help" => Ok(Command::Help),
         "check" => Ok(Command::Check),
+        "install" => Ok(Command::Install { root: None }),
+        "uninstall" => Ok(Command::Uninstall { root: None }),
         "fuzz-smoke" => Ok(Command::FuzzSmoke),
         "fuzz-release" => Ok(Command::FuzzRelease),
         "mutate" => Ok(Command::Mutate),
@@ -81,6 +91,36 @@ fn parse_single(value: &OsString) -> Result<Command, ParseError> {
             "package-review requires a review number",
         ))),
         _ => Err(ParseError::Usage(String::from("unknown xtask command"))),
+    }
+}
+
+fn parse_root_option(command: &str, arguments: &[OsString]) -> Result<PathBuf, ParseError> {
+    match arguments {
+        [flag, value] if flag == "--root" => {
+            if value.is_empty() {
+                return Err(ParseError::Usage(String::from(
+                    "--root requires a non-empty path",
+                )));
+            }
+            Ok(PathBuf::from(value))
+        }
+        [option] => {
+            let text = option.to_str().ok_or(ParseError::NonUnicode)?;
+            if let Some(path) = text.strip_prefix("--root=") {
+                if path.is_empty() {
+                    return Err(ParseError::Usage(String::from(
+                        "--root requires a non-empty path",
+                    )));
+                }
+                return Ok(PathBuf::from(path));
+            }
+            Err(ParseError::Usage(format!(
+                "{command} accepts only an optional --root <DIR> flag"
+            )))
+        }
+        _ => Err(ParseError::Usage(format!(
+            "{command} accepts only an optional --root <DIR> flag"
+        ))),
     }
 }
 
