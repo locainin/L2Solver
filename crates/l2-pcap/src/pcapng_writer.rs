@@ -19,7 +19,6 @@ const OPTION_IF_TSOFFSET: u16 = 14;
 const OPTION_EPB_FLAGS: u16 = 2;
 const EPB_FCS_MAX_BYTES: u8 = 15;
 const EPB_FIXED_BODY_LENGTH: usize = 20;
-const PACKET_BUFFER_RETAIN_LIMIT: usize = 256 * 1024;
 
 /// Largest output addressable by signed file offsets
 pub const MAX_EVIDENCE_OUTPUT_BYTES: u64 = ABSOLUTE_MAX_INPUT_BYTES;
@@ -640,10 +639,8 @@ fn packet_block_into(
     let timestamp_low =
         u32::try_from(timestamp & u64::from(u32::MAX)).map_err(|_| WriterError::LengthOverflow)?;
 
+    // CapturedFrame bounds the payload, so reuse the space for one padded block
     output.clear();
-    if output.capacity() > PACKET_BUFFER_RETAIN_LIMIT && total_usize <= PACKET_BUFFER_RETAIN_LIMIT {
-        output.shrink_to(PACKET_BUFFER_RETAIN_LIMIT);
-    }
     output.reserve(total_usize);
     put_u32(output, ENHANCED_PACKET_BLOCK);
     put_u32(output, total);
