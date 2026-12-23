@@ -559,3 +559,167 @@ fn window_limit_and_error_display() -> TestResult {
     }
     Ok(())
 }
+
+#[test]
+fn full_schedule_rejects_only_excess_dwell() -> TestResult {
+    let mut radio = VirtualRadio::new(7);
+    radio.set_scheduled_ns(10)?;
+    radio.tune(4, 10, 2437)?;
+    radio.tune(0, 4, 2412)?;
+    assert_eq!(
+        radio.tune(10, 11, 2412),
+        Err(LabError::DwellExceedsSchedule {
+            radio: 7,
+            dwell_ns: 11,
+            scheduled_ns: 10
+        })
+    );
+    assert_eq!(
+        radio.windows(),
+        [
+            DwellWindow::new(0, 4, 2412)?,
+            DwellWindow::new(4, 10, 2437)?
+        ]
+    );
+    Ok(())
+}
+
+#[test]
+fn coverage_merges_repeated_frequencies_before_reporting() -> TestResult {
+    let channel = ChannelDwell::new;
+    let coverage = CoverageInput::new(
+        2,
+        12,
+        vec![channel(2437, 2), channel(2412, 3), channel(2437, 4)],
+    )?;
+    assert_eq!(coverage.channels(), [channel(2412, 3), channel(2437, 6)]);
+    assert_eq!(cov_summary(&coverage), (12, 9, 7500));
+    for frequency in [2412, 2437] {
+        assert_eq!(
+            CoverageInput::new(
+                2,
+                u64::MAX,
+                vec![channel(2412, u64::MAX), channel(frequency, 1)]
+            ),
+            Err(LabError::ArithmeticOverflow)
+        );
+    }
+    Ok(())
+}
+
+#[test]
+fn retuning_counts_revisits_and_excludes_idle_time() -> TestResult {
+    let mut radio = tuned_radio(7, &[(7, 10, 2412), (2, 6, 2437), (0, 2, 2412)])?;
+    radio.set_scheduled_ns(10)?;
+    assert_eq!(
+        radio.tune_for(6, 0, 2412),
+        Err(LabError::ZeroLengthWindow { at_ns: 6 })
+    );
+    assert_eq!(
+        radio.set_scheduled_ns(8),
+        Err(LabError::DwellExceedsSchedule {
+            radio: 7,
+            dwell_ns: 9,
+            scheduled_ns: 8,
+        })
+    );
+
+    let mut air = VirtualAir::new();
+    air.add_radio(radio)?;
+    // Only the new channel owns the switch instant, and [6, 7) is idle
+    air.add_capture(7, 2412, CaptureInput::radiotap([1, 2]))?;
+    air.add_capture(2, 2412, ieee(&[3]))?;
+    air.add_capture(2, 2437, ieee(&[4]))?;
+    air.add_capture(6, 2437, ieee(&[5]))?;
+    let report = air.run()?;
+    let [coverage] = report.coverage_inputs() else {
+        return Err("expected one coverage input".into());
+    };
+    assert_eq!(cov_summary(coverage), (10, 9, 9000));
+    assert_eq!(
+        coverage.channels(),
+        [ChannelDwell::new(2412, 5), ChannelDwell::new(2437, 4)]
+    );
+    assert_eq!(accounting_summary(report.accounting()), (4, 2, 2, 2, 3));
+    let [stats] = report.radio_accounting() else {
+        return Err("expected one radio".into());
+    };
+    assert_eq!(radio_summary(stats), (7, 10, 9, 2, 2, 2));
+    let [switch, revisit] = report.observations() else {
+        return Err("expected two captures".into());
+    };
+    assert_eq!((switch.sequence(), revisit.sequence()), (2, 0));
+    assert!(matches!(
+        revisit.wireless_input(),
+        wifi_discovery::WirelessInput::Radiotap([1, 2])
+    ));
+    let [old, idle] = report.losses() else {
+        return Err("expected two losses".into());
+    };
+    assert_eq!(
+        (old.sequence(), old.reason()),
+        (1, LossReason::FrequencyNotTuned)
+    );
+    assert_eq!(
+        (idle.sequence(), idle.reason()),
+        (3, LossReason::OutsideDwell)
+    );
+    Ok(())
+}
+
+#[test]
+fn rejected_radios_leave_room_for_a_shared_channel() -> TestResult {
+    let limits = LabLimits::new(2, 2, 1, 32, 1)?;
+    let mut air = VirtualAir::with_limits(limits)?;
+    assert_eq!(air.limits(), limits);
+    let first = tuned_radio(2, &[(0, 3, 2412)])?;
+    air.add_radio(first.clone())?;
+    assert_eq!(
+        air.add_radio(VirtualRadio::new(2)),
+        Err(LabError::DuplicateRadio { radio: 2 })
+    );
+    assert_eq!(
+        air.add_radio(tuned_radio(1, &[(0, 3, 2437)])?),
+        Err(LabError::ChannelLimit { maximum: 1 })
+    );
+    let second = tuned_radio(1, &[(3, 5, 2412)])?;
+    air.add_radio(second.clone())?;
+    assert_eq!(air.radios(), [second, first]);
+    Ok(())
+}
+
+#[test]
+fn coverage_checks_raw_count_frequency_and_total_dwell() -> TestResult {
+    let maximum = wifi_lab::MAX_CHANNELS;
+    let mut channels = vec![ChannelDwell::new(2412, 1); maximum];
+    let horizon = u64::try_from(maximum)?;
+    channels.push(ChannelDwell::new(2412, 1));
+    assert_eq!(
+        CoverageInput::new(3, horizon + 1, channels.clone()),
+        Err(LabError::ChannelLimit { maximum })
+    );
+    channels.pop();
+    let coverage = CoverageInput::new(3, horizon, channels)?;
+    assert_eq!(coverage.channels(), [ChannelDwell::new(2412, horizon)]);
+    assert_eq!(
+        CoverageInput::new(
+            3,
+            2,
+            vec![ChannelDwell::new(2412, 1), ChannelDwell::new(0, 1)]
+        ),
+        Err(LabError::InvalidFrequency { frequency_mhz: 0 })
+    );
+    assert_eq!(
+        CoverageInput::new(
+            3,
+            2,
+            vec![ChannelDwell::new(2412, 1), ChannelDwell::new(2437, 2)]
+        ),
+        Err(LabError::DwellExceedsSchedule {
+            radio: 3,
+            dwell_ns: 3,
+            scheduled_ns: 2
+        })
+    );
+    Ok(())
+}

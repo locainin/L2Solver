@@ -1,4 +1,6 @@
-use wifi_discovery::{ObservationContext, ObservationStatus, Survey, SurveyLimits, WirelessInput};
+use wifi_discovery::{
+    DiagnosticKind, ObservationContext, ObservationStatus, Survey, SurveyLimits, WirelessInput,
+};
 
 use super::common::{
     AP, STATION, TestResult, context, first_ap, first_sta, obs_ie, obs_rt, sta_bssid, survey_one,
@@ -201,5 +203,74 @@ fn untimed_watermark_group_identities_and_diagnostic_budget() -> TestResult {
         (limited.inventory_incomplete(), limited.diagnostics().len()),
         (true, 1)
     );
+    Ok(())
+}
+
+#[test]
+fn full_inventory_keeps_existing_stations() -> TestResult {
+    let mut survey = Survey::new(SurveyLimits::new(1, 2, 1, 1)?)?;
+    let high = [2, 0, 0, 0, 0, 9];
+    let extra = [2, 0, 0, 0, 0, 5];
+    for (seq, address, status) in [
+        (1, high, ObservationStatus::Observed),
+        (2, STATION, ObservationStatus::Observed),
+        (3, extra, ObservationStatus::ResourceLimited),
+        (4, high, ObservationStatus::Observed),
+    ] {
+        obs_ie(
+            &mut survey,
+            &frame_header(0x0108, AP, address, AP, &[]),
+            seq,
+            status,
+        );
+    }
+    assert!(survey.inventory_incomplete());
+    let rows: Vec<_> = survey
+        .stations()
+        .map(|s| {
+            (
+                s.address().octets(),
+                s.first_sequence(),
+                s.last_sequence(),
+                s.frames(),
+            )
+        })
+        .collect();
+    assert_eq!(rows, [(STATION, 2, 2, 1), (high, 1, 4, 2)]);
+    Ok(())
+}
+
+#[test]
+fn diagnostic_limit_skips_truncated_input() -> TestResult {
+    let limits = SurveyLimits::new(1, 1, 1, 1)?;
+    let frame = frame_header(0x0108, AP, STATION, AP, &[]);
+    let mut survey = Survey::new(limits)?;
+    obs_ie(&mut survey, &frame, 8, ObservationStatus::Observed);
+    obs_ie(&mut survey, &frame, 7, ObservationStatus::NonCanonical);
+    assert_eq!(
+        survey.observe(
+            WirelessInput::Ieee80211(&frame),
+            context(9).with_capture_truncated(true)
+        ),
+        ObservationStatus::ResourceLimited
+    );
+    assert!(survey.inventory_incomplete());
+    let [diagnostic] = survey.diagnostics() else {
+        return Err("expected only the original ordering diagnostic".into());
+    };
+    assert_eq!(
+        (diagnostic.sequence(), diagnostic.kind()),
+        (7, DiagnosticKind::Capture)
+    );
+    assert_eq!(diagnostic.message(), "observation order regressed");
+    obs_ie(&mut survey, &frame, 10, ObservationStatus::Observed);
+    let station = first_sta(&survey)?;
+    assert_eq!((station.frames(), station.last_sequence()), (2, 10));
+
+    let mut fresh = Survey::new(limits)?;
+    obs_ie(&mut fresh, &frame, 1, ObservationStatus::Observed);
+    assert_eq!(first_sta(&fresh)?.frames(), 1);
+    assert_eq!(fresh.diagnostics(), []);
+    assert!(!fresh.inventory_incomplete());
     Ok(())
 }

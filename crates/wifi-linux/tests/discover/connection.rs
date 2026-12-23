@@ -1,6 +1,4 @@
-use super::discover::{
-    ConnectionOutcome, collect_with_connection, connection_result, finish_connection,
-};
+use super::discover::{collect_with_connection, finish_connection};
 use std::future::Future;
 use std::sync::{
     Arc,
@@ -54,18 +52,21 @@ fn finish_and_failed_connection_outcomes() -> TestResult {
             tokio::task::yield_now().await;
         }
         finish_connection(task).await?;
-        Ok(())
-    })?;
 
-    assert_eq!(
-        connection_result(ConnectionOutcome::Failed(
-            "simulated connection failure".into()
-        )),
-        Err(crate::DiscoveryError::Netlink(
-            "connection worker failed: simulated connection failure".into(),
-        ))
-    );
-    Ok(())
+        // Wait for the failure before cleanup so abort cannot win the race
+        let failed = tokio::spawn(async {
+            std::panic::resume_unwind(Box::new("worker stopped"));
+        });
+        while !failed.is_finished() {
+            tokio::task::yield_now().await;
+        }
+        assert!(matches!(
+            finish_connection(failed).await,
+            Err(crate::DiscoveryError::Netlink(message))
+                if message.contains("connection worker failed") && message.contains("worker stopped")
+        ));
+        Ok(())
+    })
 }
 
 #[test]

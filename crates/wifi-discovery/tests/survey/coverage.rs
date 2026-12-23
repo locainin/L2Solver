@@ -7,8 +7,9 @@ use super::frames::{beacon_frame, radiotap_at, rsn_psk};
 fn dwell_tracking_validation_and_limits() -> TestResult {
     let mut survey = Survey::new(SurveyLimits::default())?;
     survey.record_radio_schedule(2, 1_000)?;
+    survey.record_channel_dwell(2, 2_437, 25)?;
     survey.record_channel_dwell(2, 2_412, 400)?;
-    survey.record_channel_dwell(2, 2_437, 100)?;
+    survey.record_channel_dwell(2, 2_437, 75)?;
     let cov = survey.channel_coverage(2)?;
     assert_eq!(
         (
@@ -115,5 +116,39 @@ fn unordered_radio_schedules_and_channel_mapping() -> TestResult {
         );
         assert_eq!(first_ap(&s)?.channel(), expected);
     }
+    Ok(())
+}
+
+#[test]
+fn dwell_overflow_preserves_both_radios() -> TestResult {
+    let mut survey = Survey::new(SurveyLimits::new(1, 1, 1, 2)?)?;
+    survey.record_radio_schedule(1, u64::MAX)?;
+    survey.record_radio_schedule(2, 0)?;
+    assert_eq!(survey.channel_coverage(2)?.coverage_basis_points(), 0);
+    survey.record_radio_schedule(2, 3)?;
+    survey.record_channel_dwell(1, 2_412, u64::MAX - 1)?;
+    survey.record_channel_dwell(2, 2_412, 2)?;
+
+    // The channel budget spans radios, but existing entries can still grow
+    assert_eq!(
+        survey.record_channel_dwell(1, 2_437, 1),
+        Err(SurveyError::ChannelLimit { maximum: 2 })
+    );
+    assert_eq!(
+        survey.record_channel_dwell(1, 2_412, 2),
+        Err(SurveyError::ArithmeticOverflow)
+    );
+    assert_eq!(survey.channel_coverage(1)?.observed_ns(), u64::MAX - 1);
+    survey.record_channel_dwell(1, 2_412, 1)?;
+    let full = survey.channel_coverage(1)?;
+    assert_eq!(
+        (full.observed_ns(), full.coverage_basis_points()),
+        (u64::MAX, 10_000)
+    );
+    let other = survey.channel_coverage(2)?;
+    assert_eq!(
+        (other.observed_ns(), other.coverage_basis_points()),
+        (2, 6_666)
+    );
     Ok(())
 }

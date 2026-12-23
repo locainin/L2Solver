@@ -262,3 +262,71 @@ proptest! {
         prop_assert_eq!(actual, expected);
     }
 }
+
+#[test]
+fn split_records_enforce_limits_before_finalization() -> TestResult {
+    use crate::model::{MAX_BANDS_PER_PHY, MAX_MODES_PER_PHY};
+
+    let mut radio = discover::RawPhy::new(7);
+    let modes = |id| A::SupportedIftypes(vec![Nl80211IfMode::Other(id)]);
+    let bands = |id| {
+        A::WiphyBands(vec![Nl80211Band {
+            kind: Nl80211BandType::Other(id),
+            info: vec![],
+        }])
+    };
+    for index in 0..MAX_MODES_PER_PHY {
+        radio.merge(vec![modes(u16::try_from(index)?)])?;
+    }
+    for index in 0..MAX_BANDS_PER_PHY {
+        radio.merge(vec![bands(u16::try_from(index)?)])?;
+    }
+    // Repeated records consume no extra slots, even at capacity
+    radio.merge(vec![modes(0), bands(0)])?;
+    assert_limit(
+        &radio.merge(vec![modes(u16::MAX)]),
+        "modes per physical radio",
+        MAX_MODES_PER_PHY + 1,
+        MAX_MODES_PER_PHY,
+    );
+    assert_limit(
+        &radio.merge(vec![bands(u16::MAX)]),
+        "bands per physical radio",
+        MAX_BANDS_PER_PHY + 1,
+        MAX_BANDS_PER_PHY,
+    );
+    let retained = radio.finish()?;
+    assert_eq!(retained.modes().len(), MAX_MODES_PER_PHY);
+    assert_eq!(retained.bands().len(), MAX_BANDS_PER_PHY);
+    Ok(())
+}
+
+#[test]
+fn radio_name_limit_counts_bytes() -> TestResult {
+    for invalid in ["", "phy\0suffix"] {
+        let mut radio = discover::RawPhy::new(7);
+        assert_invalid(
+            &radio.merge(vec![A::WiphyName(invalid.into())]),
+            "physical radio name",
+        );
+        assert_eq!(radio.finish()?.name(), None);
+    }
+    let name = "é".repeat(32);
+    let inventory = normalize_messages(
+        vec![msg(vec![A::Wiphy(7), A::WiphyName(name.clone())])],
+        vec![],
+    )?;
+    assert_eq!(
+        inventory
+            .phys()
+            .first()
+            .and_then(crate::PhyCapabilities::name),
+        Some(name.as_str())
+    );
+    let over = msg(vec![A::Wiphy(7), A::WiphyName(format!("{name}x"))]);
+    assert_invalid(
+        &normalize_messages(vec![over], vec![]),
+        "physical radio name",
+    );
+    Ok(())
+}

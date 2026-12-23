@@ -1,6 +1,7 @@
 mod cases;
 mod connection;
 mod dump_completion;
+mod normalization;
 mod support;
 
 use super as discover;
