@@ -1,6 +1,6 @@
 use l2_onpath::{
-    CanaryExpectation, CheckKind, ID_LEN, MAX_CANARIES, MAX_COMMITMENTS, MAX_ENDPOINTS,
-    MAX_STIMULI, PathExpectation, PlanError, Stimulus, TxCommitment,
+    AddressFamily, CanaryExpectation, CheckKind, ID_LEN, MAX_CANARIES, MAX_COMMITMENTS,
+    MAX_ENDPOINTS, MAX_STIMULI, PathExpectation, PlanError, Stimulus, TxCommitment,
 };
 
 use super::support::{
@@ -108,12 +108,54 @@ fn cleanup_commitments_reject_wrong_interface_and_reused_sequences() -> TestResu
             frame_commitment(RUN, 11, 0x70, first.interface())?,
             PlanError::DuplicateCommitment { sequence: 11 },
         ),
+        (
+            frame_commitment([8; ID_LEN], 13, 0x70, first.interface())?,
+            PlanError::WrongRun,
+        ),
+        (
+            canary_commitment(canary(0x31, 1, 2, 13, 7)?, first.interface())?,
+            PlanError::UnexpectedCanaryCommitment { sequence: 13 },
+        ),
     ] {
         assert_eq!(
             plan.add_cleanup_commitment(first.id(), first.family(), commitment),
             Err(expected)
         );
     }
+    assert_eq!(
+        plan.add_cleanup_commitment(
+            agent(9)?,
+            AddressFamily::Ipv4,
+            frame_commitment(RUN, 14, 0x70, first.interface())?,
+        ),
+        Err(PlanError::UnknownEndpoint {
+            endpoint: agent(9)?,
+        })
+    );
+    // A canary-bearing commitment cannot be attached to a stimulus sequence
+    assert_eq!(
+        plan.add_commitment(canary_commitment(
+            canary(0x31, 1, 2, 11, 7)?,
+            first.interface()
+        )?),
+        Err(PlanError::UnexpectedCanaryCommitment { sequence: 11 })
+    );
+    plan.add_cleanup_commitment(
+        first.id(),
+        first.family(),
+        frame_commitment(RUN, 15, 0x70, first.interface())?,
+    )?;
+    assert_eq!(
+        plan.add_cleanup_commitment(
+            first.id(),
+            first.family(),
+            frame_commitment(RUN, 16, 0x70, first.interface())?,
+        ),
+        Err(PlanError::DuplicateCleanupCommitment {
+            endpoint: first.id(),
+            family: first.family(),
+        })
+    );
     Ok(())
 }
 

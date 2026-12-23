@@ -2,8 +2,8 @@ use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 
 use l2_onpath::{
     ActivityClass, AddressFamily, Budget, CanaryExpectation, CheckKind, ControlledEndpoint,
-    MacAddress, NeighborBinding, NeighborDisposition as D, PathExpectation, ProtocolFamily,
-    RiskClass, Stimulus, StimulusId,
+    MacAddress, ModelError, NeighborBinding, NeighborDisposition as D, PathExpectation,
+    ProtocolFamily, RiskClass, Stimulus, StimulusId,
 };
 
 use super::support::{TestResult, agent, canary, iface};
@@ -102,6 +102,24 @@ fn canary_expectations_check_identity() -> TestResult {
     ] {
         assert!(!expectation.matches(&changed));
     }
+    Ok(())
+}
+
+#[test]
+fn stimulus_and_canary_expectation_reject_zero_ids_and_sequences() -> TestResult {
+    assert_eq!(StimulusId::new(0), Err(ModelError::ZeroStimulusId));
+    assert_eq!(
+        Stimulus::new(0, CheckKind::ArpSpoofSusceptibility, agent(3)?, 1),
+        Err(ModelError::ZeroStimulusId)
+    );
+    assert_eq!(
+        Stimulus::new(1, CheckKind::ArpSpoofSusceptibility, agent(3)?, 0),
+        Err(ModelError::ZeroSequence)
+    );
+    assert_eq!(
+        CanaryExpectation::new(canary(1, 3, 4, 11, 9)?, PathExpectation::Blocked, 0),
+        Err(ModelError::ZeroStimulusId)
+    );
     Ok(())
 }
 

@@ -2,14 +2,15 @@ use std::net::Ipv6Addr;
 
 use l2_onpath::{
     AddressFamily, AssessmentPhase, AssessmentPlan, AssessmentSession, CheckKind,
-    ControlledEndpoint, MacAddress, NeighborBinding, NeighborDisposition,
-    NeighborTransitionReceipt, ReceiptError, Stimulus,
+    ControlledEndpoint, ControllerEvent, ID_LEN, MacAddress, NeighborBinding, NeighborDisposition,
+    NeighborTransitionReceipt, ObservationWindowReceipt, ObservationWindowTiming, ReceiptError,
+    Stimulus, StimulusId,
 };
 
 use super::support::{
     RUN, Scenario, TestResult, agent, assert_receipt_err, binding_mac, budget_time,
-    cleanup_commitment, endpoint, endpoint_interface, iface, session_armed, session_with_stimulus,
-    stim_receipt, stimulus_commitment, transition, tx, window_on,
+    cleanup_commitment, clock, endpoint, endpoint_interface, iface, session_armed,
+    session_with_stimulus, stim_receipt, stimulus_commitment, transition, tx, window_on,
 };
 
 fn transition_receipt(
@@ -190,6 +191,116 @@ fn transition_binding_disposition_session_state() -> TestResult {
         )?,
         budget_time(5)?,
     )?;
+    assert_eq!(session.phase(), AssessmentPhase::TransitionsRecorded);
+    Ok(())
+}
+
+fn rejected_transition(
+    run: [u8; ID_LEN],
+    stimulus: StimulusId,
+    window: ObservationWindowReceipt,
+) -> TestResult<NeighborTransitionReceipt> {
+    Ok(NeighborTransitionReceipt::new(
+        run,
+        stimulus,
+        AddressFamily::Ipv4,
+        NeighborDisposition::ConflictRejected,
+        window,
+    )?)
+}
+
+#[test]
+fn transition_rejects_bad_scope_and_unchanged_binding() -> TestResult {
+    let scenario = Scenario::blocked()?;
+    let original = scenario.ep(0)?.binding();
+    let mut session = session_with_stimulus(&scenario)?;
+
+    let wrong_run = [9; ID_LEN];
+    let wrong_run_win = ObservationWindowReceipt::new(
+        wrong_run,
+        1,
+        agent(1)?,
+        endpoint_interface(1)?,
+        ObservationWindowTiming::new(
+            clock(22, 10)?,
+            clock(22, 21)?,
+            ControllerEvent::new(wrong_run, 1, 11)?,
+            ControllerEvent::new(wrong_run, 1, 15)?,
+            ControllerEvent::new(wrong_run, 1, 17)?,
+        )?,
+        0,
+        true,
+    )?;
+    let cases = [
+        (
+            rejected_transition(wrong_run, scenario.stimulus.id(), wrong_run_win)?,
+            ReceiptError::WrongRun,
+        ),
+        (
+            rejected_transition(
+                RUN,
+                StimulusId::new(99)?,
+                window_on(1, agent(1)?, endpoint_interface(1)?, (10, 21), (11, 15, 17))?,
+            )?,
+            ReceiptError::UnknownStimulus {
+                id: StimulusId::new(99)?,
+            },
+        ),
+        (
+            rejected_transition(
+                RUN,
+                scenario.stimulus.id(),
+                window_on(2, agent(1)?, endpoint_interface(1)?, (10, 21), (11, 15, 17))?,
+            )?,
+            ReceiptError::WrongSequence {
+                expected: 1,
+                actual: 2,
+            },
+        ),
+        (
+            rejected_transition(
+                RUN,
+                scenario.stimulus.id(),
+                window_on(1, agent(2)?, endpoint_interface(1)?, (10, 21), (11, 15, 17))?,
+            )?,
+            ReceiptError::WrongReceiver,
+        ),
+        // An accepted conflict with an unchanged original binding lacks changed-binding evidence
+        (
+            transition_receipt(
+                scenario.stimulus,
+                NeighborDisposition::ConflictAccepted,
+                Some(original),
+            )?,
+            ReceiptError::MissingChangedBinding {
+                disposition: NeighborDisposition::ConflictAccepted,
+            },
+        ),
+    ];
+    for (receipt, expected) in cases {
+        assert_receipt_err(
+            session.record_transition(receipt, budget_time(5)?),
+            expected,
+        );
+        assert_eq!(session.phase(), AssessmentPhase::StimuliCommitted);
+    }
+    Ok(())
+}
+
+#[test]
+fn transition_idempotency_and_conflict() -> TestResult {
+    let scenario = Scenario::blocked()?;
+    let mut session = session_with_stimulus(&scenario)?;
+    let clean = transition(scenario.stimulus, NeighborDisposition::ConflictRejected, 0)?;
+    session.record_transition(clean, budget_time(5)?)?;
+    session.record_transition(clean, budget_time(5)?)?;
+    assert_receipt_err(
+        session.record_transition(
+            transition(scenario.stimulus, NeighborDisposition::Stable, 0)?,
+            budget_time(5)?,
+        ),
+        ReceiptError::ConflictingReceipt,
+    );
     assert_eq!(session.phase(), AssessmentPhase::TransitionsRecorded);
     Ok(())
 }

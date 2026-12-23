@@ -1,4 +1,4 @@
-use std::net::Ipv4Addr;
+use std::{error::Error, net::Ipv4Addr};
 
 use l2_onpath::neighbor::{
     arp::{ArpScope, ArpSnapshotError, ModeledArpSnapshots, ModeledBindingRelation},
@@ -107,6 +107,12 @@ fn relations_and_preexisting_bindings() -> TestResult {
             Some(sender_mac),
             ModeledBindingRelation::Unchanged,
         ),
+        (
+            None,
+            Some(sender_mac),
+            ModeledBindingRelation::MatchingConflict,
+        ),
+        (None, Some(other_mac), ModeledBindingRelation::OtherBinding),
         (None, None, ModeledBindingRelation::Absent),
     ] {
         let b = StateRecordClaim {
@@ -136,6 +142,7 @@ fn relations_and_preexisting_bindings() -> TestResult {
             sub_mac,
             ModeledBindingRelation::OtherBinding,
         ),
+        (None, sub_mac, ModeledBindingRelation::OtherBinding),
     ] {
         assert_eq!(
             compare(
@@ -355,4 +362,33 @@ fn source_quality_and_references() -> TestResult {
         Err(StateSourceError::SourceMismatch)
     );
     Ok(())
+}
+
+#[test]
+fn arp_snapshot_error_display_and_source() {
+    for (error, expected) in [
+        (
+            ArpSnapshotError::RunMismatch,
+            "state record run does not match",
+        ),
+        (
+            ArpSnapshotError::ScopeMismatch,
+            "state record does not match the ARP scope",
+        ),
+        (
+            ArpSnapshotError::IncompleteSource,
+            "state source is incomplete or lossy",
+        ),
+        (
+            ArpSnapshotError::ClockDomainMismatch,
+            "state record clock domains do not match",
+        ),
+        (
+            ArpSnapshotError::InvalidTimeOrder,
+            "state records are not strictly ordered",
+        ),
+    ] {
+        assert_eq!(error.to_string(), expected);
+        assert!(Error::source(&error).is_none());
+    }
 }

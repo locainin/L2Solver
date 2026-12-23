@@ -55,6 +55,10 @@ fn valid_source_references_and_tampered_bytes() -> TestResult {
     let reference = StateRecordReference::new(source.source(), 1)?;
     let resolved = source.resolve(reference)?;
     assert_eq!(
+        (reference.source(), reference.record_number()),
+        (source.source(), 1)
+    );
+    assert_eq!(
         (
             resolved.reference(),
             resolved.record(),
@@ -272,4 +276,41 @@ fn invalid_addresses_macs_and_noncanonical_encodings_rejected() -> TestResult {
         assert_patch_invalid(ipv4_src.bytes(), range, &zeros)?;
     }
     Ok(())
+}
+
+#[test]
+fn state_source_error_display_and_source() {
+    for (error, expected) in [
+        (
+            StateSourceError::RecordLimit,
+            "state source record limit exceeded",
+        ),
+        (
+            StateSourceError::InvalidAddress,
+            "invalid neighbor address in state record",
+        ),
+        (
+            StateSourceError::InvalidEncoding,
+            "invalid state source encoding",
+        ),
+        (
+            StateSourceError::ZeroRecord,
+            "state record number must be nonzero",
+        ),
+        (
+            StateSourceError::SourceMismatch,
+            "state reference names another source",
+        ),
+        (
+            StateSourceError::RecordOutOfBounds,
+            "state record is outside the source",
+        ),
+        (
+            StateSourceError::Allocation,
+            "state source allocation failed",
+        ),
+    ] {
+        assert_eq!(error.to_string(), expected);
+        assert!(Error::source(&error).is_none());
+    }
 }

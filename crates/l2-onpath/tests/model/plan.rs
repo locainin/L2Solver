@@ -1,7 +1,7 @@
 use l2_canary::{AgentKey, MIN_KEY_LEN, SessionKey};
 use l2_onpath::{
-    AssessmentPlan, CanaryExpectation, CheckKind, ID_LEN, MAX_CANARIES, MAX_ENDPOINTS, MAX_STIMULI,
-    PathExpectation, PlanError, Stimulus, StimulusId,
+    AddressFamily, AssessmentPlan, CanaryExpectation, CheckKind, ID_LEN, MAX_CANARIES,
+    MAX_ENDPOINTS, MAX_STIMULI, PathExpectation, PlanError, Stimulus, StimulusId,
 };
 
 use super::support::{TestResult, agent, canary, endpoint};
@@ -227,5 +227,57 @@ fn accepted_canary_derives_session_key() -> TestResult {
         let agent_key = AgentKey::new(c.source_agent_id(), &[0x42; MIN_KEY_LEN])?;
         assert!(SessionKey::derive(&agent_key, &c.identity()).is_ok());
     }
+    Ok(())
+}
+
+#[test]
+fn plan_new_and_validation_rejects_duplicates_unknown_checks_and_wrong_family() -> TestResult {
+    let generated = AssessmentPlan::new()?;
+    assert_ne!(*generated.run_id(), [0; ID_LEN]);
+
+    let mut plan = AssessmentPlan::for_replay([0x0a; ID_LEN])?;
+    let ep = endpoint(1, 1)?;
+    plan.add_endpoint(ep)?;
+    assert_eq!(
+        plan.add_endpoint(ep),
+        Err(PlanError::DuplicateEndpoint {
+            endpoint: ep.id(),
+            family: AddressFamily::Ipv4,
+        })
+    );
+    assert_eq!(
+        plan.add_stimulus(Stimulus::new(
+            1,
+            CheckKind::ArpSpoofSusceptibility,
+            ep.id(),
+            1
+        )?),
+        Err(PlanError::UnknownCheck {
+            kind: CheckKind::ArpSpoofSusceptibility
+        })
+    );
+    plan.add_check(CheckKind::NdpSpoofSusceptibility)?;
+    assert_eq!(
+        plan.add_stimulus(Stimulus::new(
+            1,
+            CheckKind::NdpSpoofSusceptibility,
+            ep.id(),
+            1
+        )?),
+        Err(PlanError::WrongFamily {
+            check: CheckKind::NdpSpoofSusceptibility,
+            family: AddressFamily::Ipv4,
+        })
+    );
+
+    let mut run_plan = two_endpoint_plan(0x0b)?;
+    assert_eq!(
+        run_plan.add_canary(CanaryExpectation::new(
+            canary(0x0c, 1, 2, 2, 1)?,
+            PathExpectation::Blocked,
+            1,
+        )?),
+        Err(PlanError::WrongRun)
+    );
     Ok(())
 }

@@ -1,4 +1,9 @@
-use l2_onpath::{CommitmentSubject, neighbor::arp::ValidatedArpAnnouncement};
+use std::error::Error;
+
+use l2_onpath::{
+    CommitmentSubject,
+    neighbor::arp::{ArpProofError, ValidatedArpAnnouncement},
+};
 
 use super::fixture::{self, TestResult};
 
@@ -53,25 +58,26 @@ fn truncated_and_mismatched_ethernet_or_arp_fields_are_rejected() -> TestResult 
             "length {end}"
         );
     }
-    for (offset, replacement) in [
-        (0, &[2][..]),
-        (6, &[4]),
-        (12, &[8, 0]),
-        (14, &[0, 2]),
-        (16, &[0x86, 0xdd]),
-        (18, &[5]),
-        (19, &[16]),
-        (20, &[0, 2]),
-        (20, &[0, 3]),
-        (22, &[4]),
-        (28, &[192, 0, 2, 2]),
-        (32, &[2]),
-        (38, &[192, 0, 2, 2]),
+    for (offset, replacement, expected) in [
+        (0, &[2][..], ArpProofError::WrongDestination),
+        (6, &[4], ArpProofError::WrongSource),
+        (12, &[8, 0], ArpProofError::WrongEtherType),
+        (14, &[0, 2], ArpProofError::InvalidArp),
+        (16, &[0x86, 0xdd], ArpProofError::InvalidArp),
+        (18, &[5], ArpProofError::InvalidArp),
+        (19, &[16], ArpProofError::InvalidArp),
+        (20, &[0, 2], ArpProofError::WrongOperation),
+        (20, &[0, 3], ArpProofError::InvalidArp),
+        (22, &[4], ArpProofError::WrongSenderHardware),
+        (28, &[192, 0, 2, 2], ArpProofError::WrongProtocolAddress),
+        (32, &[2], ArpProofError::WrongTargetHardware),
+        (38, &[192, 0, 2, 2], ArpProofError::WrongProtocolAddress),
     ] {
         let mut changed = bytes.clone();
         fixture::overwrite(&mut changed, offset, replacement)?;
-        assert!(
-            ValidatedArpAnnouncement::from_frame(fixture::run_id()?, scope, &changed).is_err(),
+        assert_eq!(
+            ValidatedArpAnnouncement::from_frame(fixture::run_id()?, scope, &changed),
+            Err(expected),
             "offset {offset}"
         );
     }
@@ -87,7 +93,10 @@ fn tagged_and_overlong_frames_are_rejected_but_padding_is_committed() -> TestRes
     let mut tagged = Vec::from(bytes.get(..12).ok_or("missing ethernet addresses")?);
     tagged.extend_from_slice(&[0x81, 0, 0, 10, 8, 6]);
     tagged.extend_from_slice(bytes.get(14..).ok_or("missing arp payload")?);
-    assert!(ValidatedArpAnnouncement::from_frame(fixture::run_id()?, scope, &tagged).is_err());
+    assert_eq!(
+        ValidatedArpAnnouncement::from_frame(fixture::run_id()?, scope, &tagged),
+        Err(ArpProofError::WrongEtherType)
+    );
 
     for length in 0..=18 {
         let mut padded = bytes.clone();
@@ -119,6 +128,111 @@ fn tagged_and_overlong_frames_are_rejected_but_padding_is_committed() -> TestRes
 
     let mut overlong = bytes;
     overlong.extend_from_slice(&[0; 19]);
-    assert!(ValidatedArpAnnouncement::from_frame(fixture::run_id()?, scope, &overlong).is_err());
+    assert_eq!(
+        ValidatedArpAnnouncement::from_frame(fixture::run_id()?, scope, &overlong),
+        Err(ArpProofError::FrameTooLong { length: 61 })
+    );
+    Ok(())
+}
+
+const LEAF_ERROR_CASES: &[(ArpProofError, &str)] = &[
+    (ArpProofError::UnsupportedCheck, "unsupported ARP check"),
+    (
+        ArpProofError::SenderMismatch,
+        "stimulus sender does not match the scope",
+    ),
+    (
+        ArpProofError::Ipv4Required,
+        "ARP scope requires IPv4 bindings",
+    ),
+    (
+        ArpProofError::NonEthernetInterface,
+        "ARP scope requires Ethernet interfaces",
+    ),
+    (
+        ArpProofError::DuplicateAgent,
+        "ARP observer must be a different agent",
+    ),
+    (
+        ArpProofError::ConflictingIdentity,
+        "one agent has conflicting endpoint identities",
+    ),
+    (
+        ArpProofError::DuplicateInterface,
+        "different agents share an interface",
+    ),
+    (
+        ArpProofError::DuplicateAddress,
+        "different agents share an IPv4 address",
+    ),
+    (
+        ArpProofError::DuplicateMac,
+        "different agents share a MAC address",
+    ),
+    (
+        ArpProofError::FrameTooLong { length: 61 },
+        "ARP frame length 61 exceeds 60 bytes",
+    ),
+    (
+        ArpProofError::WrongEtherType,
+        "frame does not carry untagged ARP",
+    ),
+    (
+        ArpProofError::WrongDestination,
+        "ARP announcement destination is not broadcast",
+    ),
+    (
+        ArpProofError::WrongSource,
+        "Ethernet source does not match the sender",
+    ),
+    (
+        ArpProofError::InvalidArp,
+        "invalid Ethernet/IPv4 ARP packet",
+    ),
+    (
+        ArpProofError::WrongOperation,
+        "ARP announcement is not a request",
+    ),
+    (
+        ArpProofError::WrongSenderHardware,
+        "ARP sender hardware does not match the sender",
+    ),
+    (
+        ArpProofError::WrongProtocolAddress,
+        "ARP protocol addresses do not match the subject",
+    ),
+    (
+        ArpProofError::WrongTargetHardware,
+        "ARP target hardware address is not zero",
+    ),
+];
+
+#[test]
+fn arp_proof_error_display_and_source() -> TestResult {
+    for &(error, expected) in LEAF_ERROR_CASES {
+        assert_eq!(error.to_string(), expected);
+        assert!(Error::source(&error).is_none());
+    }
+
+    let Err(eth_err) = l2_core::decode(&[]) else {
+        return Err("empty slice should fail Ethernet decode".into());
+    };
+    let scope = fixture::conflict()?;
+    let Err(commit_err) =
+        l2_onpath::TxCommitment::from_frame_claim([0; 16], 1, scope.sender().interface(), b"frame")
+    else {
+        return Err("zero run ID should fail commitment".into());
+    };
+    for (error, prefix) in [
+        (ArpProofError::Ethernet(eth_err), "invalid Ethernet frame:"),
+        (
+            ArpProofError::Commitment(commit_err),
+            "ARP frame commitment failed:",
+        ),
+    ] {
+        let rendered = error.to_string();
+        assert!(rendered.starts_with(prefix), "unexpected: {rendered}");
+        assert!(Error::source(&error).is_some());
+    }
     Ok(())
 }

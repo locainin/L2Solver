@@ -1,7 +1,7 @@
 use l2_onpath::{
     AddressFamily, ArmReceipt, AuthenticatedCanaryReceipt, CanaryArrivalReceipt, CanaryTraversal,
-    EvidenceOrigin, ID_LEN, NeighborDisposition, NeighborTransitionReceipt, OriginalBindingReceipt,
-    PrecheckReceipt, StimulusId, StimulusReceipt,
+    EvidenceOrigin, ID_LEN, ModelError, NeighborDisposition, NeighborTransitionReceipt,
+    OriginalBindingReceipt, PrecheckReceipt, StimulusId, StimulusReceipt,
 };
 use l2_segmentation::TxReceipt;
 
@@ -190,5 +190,45 @@ fn canary_and_cleanup_receipts_preserve_fields() -> TestResult {
         ),
         (false, 2, cleanup_tx(ep, 3)?, packet_ref(0xc1, 14)?)
     );
+    Ok(())
+}
+
+#[test]
+fn stimulus_and_transition_receipts_reject_invalid_runs() -> TestResult {
+    let scenario = Scenario::blocked()?;
+    let transmit = tx(scenario.stimulus)?;
+    let pkt = packet_ref(0x11, 10)?;
+    for (run, expected) in [
+        ([0; ID_LEN], ModelError::ZeroIdentity),
+        ([9; ID_LEN], ModelError::RunMismatch),
+    ] {
+        assert_eq!(
+            StimulusReceipt::new(run, scenario.stimulus.id(), transmit, pkt),
+            Err(expected)
+        );
+    }
+
+    let win = window_on(
+        scenario.stimulus.sequence(),
+        agent(1)?,
+        receiver_interface()?,
+        (10, 21),
+        (11, 15, 17),
+    )?;
+    for (run, expected) in [
+        ([0; ID_LEN], ModelError::ZeroIdentity),
+        ([9; ID_LEN], ModelError::RunMismatch),
+    ] {
+        assert_eq!(
+            NeighborTransitionReceipt::new(
+                run,
+                scenario.stimulus.id(),
+                AddressFamily::Ipv4,
+                NeighborDisposition::ConflictRejected,
+                win,
+            ),
+            Err(expected)
+        );
+    }
     Ok(())
 }

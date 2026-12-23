@@ -40,7 +40,12 @@ fn deny_receipt_confirmed_failure_and_survives_cancellation() -> TestResult {
         ObservationDisposition::Accepted
     );
     let report = evaluator.evaluate(&healthy());
+    assert_eq!(report.plan(), &planned);
     let result = first_result(&report)?;
+    assert_eq!(
+        (result.source(), result.destination(), result.expectation()),
+        (SegmentId::new(1), SegmentId::new(2), RuleExpectation::Deny)
+    );
     assert_eq!(result.status(), EvaluationStatus::Fail);
     assert_eq!(
         (
@@ -56,6 +61,9 @@ fn deny_receipt_confirmed_failure_and_survives_cancellation() -> TestResult {
         .ok_or("missing arrival evidence")?;
     assert_eq!(evidence.packet_reference(), packet_ref(0x88, 42)?);
     assert_eq!(evidence.canary(), first);
+    assert_eq!(evidence.frame_sha256(), evidence.commitment().frame_hash());
+    assert_eq!(evidence.frame_sha256(), evidence.transmit().frame_hash());
+    assert_eq!(evidence.arrival().canary(), first);
     assert_eq!(
         (
             evidence.source_interface(),
@@ -124,6 +132,15 @@ fn absence_receipt_requires_complete_uncancelled_deny_to_pass() -> TestResult {
         assert_eq!(
             (result.absence_evidence().len(), result.matching_receipts()),
             (1, 0)
+        );
+        let absence = result
+            .absence_evidence()
+            .first()
+            .ok_or("missing absence evidence")?;
+        assert_eq!(absence.frame_sha256(), absence.commitment().frame_hash());
+        assert_eq!(
+            absence.transmit_event(),
+            absence.transmit().committed_event()
         );
 
         // Cancellation prevents a deny pass even when all receipts are present
@@ -339,7 +356,128 @@ fn overall_status_conservative_and_empty_plan_inconclusive() -> TestResult {
 
     let empty = l2_segmentation::plan(&PlanInput::for_replay(RUN)?)?;
     let report = Evaluator::new(&empty).evaluate(&healthy());
+    assert_eq!(report.plan(), &empty);
     assert_eq!(report.overall_status(), EvaluationStatus::Inconclusive);
     assert_eq!(report.results(), []);
+    Ok(())
+}
+
+#[test]
+fn evaluation_context_supports_absence_pass_matrix() {
+    assert!(EvaluationContext::healthy().supports_absence_pass());
+    for sender in [false, true] {
+        for receiver in [false, true] {
+            for quality in [
+                CaptureQuality::Complete,
+                CaptureQuality::Incomplete,
+                CaptureQuality::Dropped,
+            ] {
+                for cancelled in [false, true] {
+                    let context = ctx(sender, receiver, quality, cancelled);
+                    let expected = sender
+                        && receiver
+                        && matches!(quality, CaptureQuality::Complete)
+                        && !cancelled;
+                    assert_eq!(context.supports_absence_pass(), expected);
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn overall_status_precedence_and_degraded_allow_pass() -> TestResult {
+    let mut input = input_with_rule(RuleExpectation::Deny, 1)?;
+    input.rules.push(DirectedRule::new(
+        SegmentId::new(2),
+        SegmentId::new(1),
+        RuleExpectation::Allow,
+        1,
+    ));
+    let planned = l2_segmentation::plan(&input)?;
+    let deny_canary = probe_at(&planned, 0)?.canary()?;
+    let allow_canary = probe_at(&planned, 1)?.canary()?;
+
+    // Pass + Inconclusive yields Inconclusive regardless of which rule passed first
+    let mut allow_pass_eval = Evaluator::new(&planned);
+    assert_eq!(
+        observe(&mut allow_pass_eval, &allow_canary, 301)?,
+        ObservationDisposition::Accepted
+    );
+    assert_eq!(
+        allow_pass_eval.evaluate(&healthy()).overall_status(),
+        EvaluationStatus::Inconclusive
+    );
+
+    // Allow with all planned receipts still passes even under degraded or cancelled context
+    let degraded = ctx(false, false, CaptureQuality::Dropped, true);
+    let allow_result = allow_pass_eval
+        .evaluate(&degraded)
+        .results()
+        .get(1)
+        .ok_or("missing allow result")?
+        .status();
+    assert_eq!(allow_result, EvaluationStatus::Pass);
+
+    // All rules passing (Deny Pass + Allow Pass) yields overall Pass
+    let deny_key = key_for(&deny_canary)?;
+    let deny_wire = encode(&deny_canary, &deny_key)?;
+    record_transmit(&mut allow_pass_eval, &deny_canary, &deny_key, &deny_wire)?;
+    allow_pass_eval.record_window(observation_claim(&deny_canary)?.0)?;
+    assert_eq!(
+        allow_pass_eval.evaluate(&healthy()).overall_status(),
+        EvaluationStatus::Pass
+    );
+
+    // Deny Pass + Allow Inconclusive yields Inconclusive
+    let mut deny_pass_eval = Evaluator::new(&planned);
+    record_transmit(&mut deny_pass_eval, &deny_canary, &deny_key, &deny_wire)?;
+    deny_pass_eval.record_window(observation_claim(&deny_canary)?.0)?;
+    assert_eq!(
+        deny_pass_eval.evaluate(&healthy()).overall_status(),
+        EvaluationStatus::Inconclusive
+    );
+
+    // Fail dominates both Pass and Inconclusive
+    let mut fail_and_pass = Evaluator::new(&planned);
+    assert_eq!(
+        observe(&mut fail_and_pass, &allow_canary, 302)?,
+        ObservationDisposition::Accepted
+    );
+    assert_eq!(
+        observe(&mut fail_and_pass, &deny_canary, 303)?,
+        ObservationDisposition::Accepted
+    );
+    assert_eq!(
+        fail_and_pass.evaluate(&healthy()).overall_status(),
+        EvaluationStatus::Fail
+    );
+    Ok(())
+}
+
+#[test]
+fn stale_deny_arrival_still_disproves_absence_for_that_probe() -> TestResult {
+    let planned = plan_with_rule(RuleExpectation::Deny, 2)?;
+    let mut evaluator = Evaluator::new(&planned);
+    let first = probe_at(&planned, 0)?.canary()?;
+    let second = probe_at(&planned, 1)?.canary()?;
+    let (k1, k2) = (key_for(&first)?, key_for(&second)?);
+    let (w1, w2) = (encode(&first, &k1)?, encode(&second, &k2)?);
+    record_transmit(&mut evaluator, &first, &k1, &w1)?;
+    record_transmit(&mut evaluator, &second, &k2, &w2)?;
+
+    assert_eq!(
+        observe_after_transmit(&mut evaluator, &second, &k2, &w2, 402)?,
+        ObservationDisposition::Accepted
+    );
+    assert_eq!(
+        observe_after_transmit(&mut evaluator, &first, &k1, &w1, 401)?,
+        ObservationDisposition::Ignored(ObservationRejection::Stale)
+    );
+    let report = evaluator.evaluate(&healthy());
+    let result = first_result(&report)?;
+    assert_eq!(result.status(), EvaluationStatus::Fail);
+    assert_eq!(result.matching_receipts(), 1);
+    assert_eq!(result.absence_evidence(), []);
     Ok(())
 }

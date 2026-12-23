@@ -1,13 +1,13 @@
 use l2_onpath::{
-    AssessmentPhase, AssessmentSession, AssessmentStatus, CheckKind, NeighborDisposition,
-    PathExpectation,
+    AddressFamily, AssessmentPhase, AssessmentSession, AssessmentStatus, CheckKind,
+    NeighborDisposition, NeighborTransitionReceipt, ObservationWindowReceipt, PathExpectation,
 };
 
 use super::support::{
-    CanaryFixture, Scenario, TestResult, advance_to_armed_with_unavailable_origin,
-    assert_limitation, budget_time, budget_timebase, canary_for, cleanup_receipt, finish_cleanup,
-    packet_ref, receiver_interface, result, session_at_transitions, session_with_stimulus,
-    stim_receipt, transition, tx,
+    CanaryFixture, RUN, Scenario, TestResult, advance_to_armed_with_unavailable_origin, agent,
+    assert_limitation, budget_time, budget_timebase, canary_for, cleanup_receipt,
+    endpoint_interface, finish_cleanup, packet_ref, receiver_interface, result,
+    session_at_transitions, session_with_stimulus, stim_receipt, transition, tx, window_timing,
 };
 
 #[test]
@@ -88,6 +88,14 @@ fn assessment_status_predicates() {
     assert!(
         !AssessmentStatus::Inconclusive.is_vulnerable()
             && !AssessmentStatus::Inconclusive.is_protected()
+    );
+    assert_eq!(
+        (
+            AssessmentStatus::Protected.as_str(),
+            AssessmentStatus::Vulnerable.as_str(),
+            AssessmentStatus::Inconclusive.as_str(),
+        ),
+        ("protected", "vulnerable", "inconclusive")
     );
 }
 
@@ -260,5 +268,156 @@ fn incomplete_restoration_capture_loss_and_missing_canary_stay_inconclusive() ->
     let report = s.evaluate();
     assert_eq!(report.overall_status(), AssessmentStatus::Inconclusive);
     assert_limitation(&report, "no authenticated canary expectation")?;
+    Ok(())
+}
+
+#[test]
+fn multi_check_isolation_missing_stimulus_and_packet_deduplication() -> TestResult {
+    let mut scenario = Scenario::blocked()?;
+    scenario.plan.add_check(CheckKind::Dai)?;
+    let mut session = session_at_transitions(&scenario, NeighborDisposition::ConflictRejected)?;
+    let canary = canary_for(&scenario.plan)?;
+    // Reuse the stimulus packet reference to verify report packet deduplication
+    let shared_pkt = packet_ref(0xa1, 1)?;
+    session.record_blocked_canary_wire(
+        &canary.wire,
+        &canary.key,
+        canary.tx()?,
+        canary.window(0, true)?,
+        shared_pkt,
+        budget_time(6)?,
+    )?;
+    finish_cleanup(&mut session, &scenario.plan, true)?;
+
+    let report = session.evaluate();
+    assert_eq!(report.overall_status(), AssessmentStatus::Inconclusive);
+    assert_eq!(report.results().len(), 2);
+
+    let arp = report.results().first().ok_or("missing ARP result")?;
+    assert_eq!(
+        (
+            arp.check(),
+            arp.committed_stimuli(),
+            arp.planned_stimuli(),
+            arp.transitions(),
+            arp.canary_traversals(),
+            arp.evidence_packets(),
+        ),
+        (
+            CheckKind::ArpSpoofSusceptibility,
+            1,
+            1,
+            1,
+            1,
+            &[shared_pkt][..],
+        )
+    );
+    assert!(
+        arp.limitations()
+            .iter()
+            .any(|text| text.contains("check-specific semantic binding"))
+    );
+    assert!(
+        !arp.limitations()
+            .iter()
+            .any(|text| text.contains("no planned stimulus"))
+    );
+
+    let dai = report.results().get(1).ok_or("missing DAI result")?;
+    assert_eq!(
+        (
+            dai.check(),
+            dai.status(),
+            dai.defensible_evidence(),
+            dai.committed_stimuli(),
+            dai.planned_stimuli(),
+            dai.transitions(),
+            dai.canary_traversals(),
+            dai.evidence_packets().is_empty(),
+        ),
+        (
+            CheckKind::Dai,
+            AssessmentStatus::Inconclusive,
+            false,
+            0,
+            0,
+            0,
+            0,
+            true,
+        )
+    );
+    assert!(
+        dai.limitations()
+            .iter()
+            .any(|text| text.contains("the selected check has no planned stimulus"))
+    );
+    Ok(())
+}
+
+#[test]
+fn cleanup_capture_loss_and_incomplete_transition_window_stay_inconclusive() -> TestResult {
+    let scenario = Scenario::blocked()?;
+    let canary = canary_for(&scenario.plan)?;
+
+    // Cleanup that restored bindings but reported capture loss remains inconclusive
+    let mut lossy_cleanup =
+        session_at_transitions(&scenario, NeighborDisposition::ConflictRejected)?;
+    lossy_cleanup.record_blocked_canary_wire(
+        &canary.wire,
+        &canary.key,
+        canary.tx()?,
+        canary.window(0, true)?,
+        packet_ref(0xb1, 1)?,
+        budget_time(6)?,
+    )?;
+    let (first, second) = (scenario.ep(0)?, scenario.ep(1)?);
+    lossy_cleanup.record_cleanup(
+        &cleanup_receipt(first, 3, first.binding(), true, 1)?.with_capture_loss(1),
+        budget_time(50)?,
+    )?;
+    lossy_cleanup.record_cleanup(
+        &cleanup_receipt(second, 4, second.binding(), true, 2)?,
+        budget_time(50)?,
+    )?;
+    let cleanup_report = lossy_cleanup.evaluate();
+    assert_eq!(
+        cleanup_report.overall_status(),
+        AssessmentStatus::Inconclusive
+    );
+    assert_limitation(&cleanup_report, "capture loss or incomplete observation")?;
+
+    // Zero-loss transition whose window did not complete remains inconclusive
+    let mut incomplete_win = session_with_stimulus(&scenario)?;
+    let win = ObservationWindowReceipt::new(
+        RUN,
+        scenario.stimulus.sequence(),
+        agent(1)?,
+        endpoint_interface(1)?,
+        window_timing(scenario.stimulus.sequence(), (10, 21), (11, 15, 17))?,
+        0,
+        false,
+    )?;
+    incomplete_win.record_transition(
+        NeighborTransitionReceipt::new(
+            RUN,
+            scenario.stimulus.id(),
+            AddressFamily::Ipv4,
+            NeighborDisposition::ConflictRejected,
+            win,
+        )?,
+        budget_time(5)?,
+    )?;
+    incomplete_win.record_blocked_canary_wire(
+        &canary.wire,
+        &canary.key,
+        canary.tx()?,
+        canary.window(0, true)?,
+        packet_ref(0xb1, 1)?,
+        budget_time(6)?,
+    )?;
+    finish_cleanup(&mut incomplete_win, &scenario.plan, true)?;
+    let win_report = incomplete_win.evaluate();
+    assert_eq!(win_report.overall_status(), AssessmentStatus::Inconclusive);
+    assert_limitation(&win_report, "capture loss or incomplete observation")?;
     Ok(())
 }

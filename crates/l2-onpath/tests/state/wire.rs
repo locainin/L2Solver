@@ -1,7 +1,8 @@
+use l2_canary::{AgentKey, Canary, CanaryIdentity, MIN_KEY_LEN, RunId, SessionKey, encode};
 use l2_onpath::{
-    AssessmentPhase, AuthenticatedCanaryReceipt, CanaryArrivalReceipt, ControllerEvent, ID_LEN,
-    ModelError, NeighborDisposition, ObservationWindowReceipt, ObservationWindowTiming,
-    ReceiptError, SessionError, TxTiming,
+    AssessmentPhase, AuthenticatedCanaryReceipt, CanaryArrivalReceipt, CheckKind, ControllerEvent,
+    ID_LEN, ModelError, NeighborDisposition, ObservationWindowReceipt, ObservationWindowTiming,
+    ReceiptError, SessionError, StimulusId, StimulusReceipt, TxTiming,
 };
 use l2_segmentation::TxReceipt;
 
@@ -323,5 +324,244 @@ fn stimulus_and_canary_commitments_checked() -> TestResult {
         ),
         ReceiptError::MissingCommitment { sequence: 2 },
     );
+    Ok(())
+}
+
+#[test]
+fn stimulus_validation_idempotency_and_conflicts() -> TestResult {
+    let scenario = Scenario::blocked()?;
+    let mut session = session_armed(&scenario.plan)?;
+    let valid_tx = tx(scenario.stimulus)?;
+
+    let wrong_run = [9; ID_LEN];
+    let wrong_run_tx = TxReceipt::new(
+        wrong_run,
+        1,
+        transmit_interface()?,
+        valid_tx.frame_hash(),
+        TxTiming::new(clock(11, 15)?, ControllerEvent::new(wrong_run, 1, 13)?),
+    )?;
+    assert_receipt_err(
+        session.record_stimulus(
+            StimulusReceipt::new(
+                wrong_run,
+                scenario.stimulus.id(),
+                wrong_run_tx,
+                packet_ref(0xa1, 1)?,
+            )?,
+            budget_time(4)?,
+        ),
+        ReceiptError::WrongRun,
+    );
+
+    assert_receipt_err(
+        session.record_stimulus(
+            StimulusReceipt::new(RUN, StimulusId::new(99)?, valid_tx, packet_ref(0xa1, 1)?)?,
+            budget_time(4)?,
+        ),
+        ReceiptError::UnknownStimulus {
+            id: StimulusId::new(99)?,
+        },
+    );
+
+    let wrong_seq_tx = TxReceipt::new(
+        RUN,
+        2,
+        transmit_interface()?,
+        valid_tx.frame_hash(),
+        tx_timing(2, 15, 23)?,
+    )?;
+    assert_receipt_err(
+        session.record_stimulus(
+            stim_receipt(scenario.stimulus, wrong_seq_tx, 1)?,
+            budget_time(4)?,
+        ),
+        ReceiptError::WrongSequence {
+            expected: 1,
+            actual: 2,
+        },
+    );
+    assert_eq!(session.phase(), AssessmentPhase::EndpointsArmed);
+
+    // Identical replay is idempotent and does not double-count budget usage
+    let accepted = stim_receipt(scenario.stimulus, valid_tx, 1)?;
+    session.record_stimulus(accepted, budget_time(4)?)?;
+    let usage_after_first = session.budget_usage(CheckKind::ArpSpoofSusceptibility);
+    session.record_stimulus(accepted, budget_time(4)?)?;
+    assert_eq!(
+        session.budget_usage(CheckKind::ArpSpoofSusceptibility),
+        usage_after_first
+    );
+    assert_receipt_err(
+        session.record_stimulus(
+            stim_receipt(scenario.stimulus, valid_tx, 2)?,
+            budget_time(4)?,
+        ),
+        ReceiptError::ConflictingReceipt,
+    );
+    assert_eq!(session.phase(), AssessmentPhase::StimuliCommitted);
+    Ok(())
+}
+
+fn verified_canary_for(
+    run: [u8; ID_LEN],
+    seq: u64,
+    nonce: u8,
+) -> TestResult<l2_canary::VerifiedCanary> {
+    let identity = CanaryIdentity::new(RunId::from_recorded(run)?, agent(1)?, agent(2)?)?;
+    let c = Canary::new(identity, seq, [nonce; l2_canary::NONCE_LEN])?;
+    let key = SessionKey::derive(&AgentKey::new(agent(1)?, &[9; MIN_KEY_LEN])?, &identity)?;
+    let wire = encode(&c, &key)?;
+    Ok(l2_canary::verify(
+        l2_canary::UnverifiedCanary::new(&wire),
+        &key,
+    )?)
+}
+
+fn wrong_run_canary_evidence(
+    run: [u8; ID_LEN],
+    seq: u64,
+) -> TestResult<(TxReceipt, ObservationWindowReceipt)> {
+    let tx_r = TxReceipt::new(
+        run,
+        seq,
+        transmit_interface()?,
+        [6; 32],
+        TxTiming::new(clock(11, 27)?, ControllerEvent::new(run, seq, 23)?),
+    )?;
+    let win = ObservationWindowReceipt::new(
+        run,
+        seq,
+        agent(2)?,
+        receiver_interface()?,
+        ObservationWindowTiming::new(
+            clock(22, 25)?,
+            clock(22, 30)?,
+            ControllerEvent::new(run, seq, 21)?,
+            ControllerEvent::new(run, seq, 25)?,
+            ControllerEvent::new(run, seq, 27)?,
+        )?,
+        0,
+        true,
+    )?;
+    Ok((tx_r, win))
+}
+
+#[test]
+fn blocked_canary_receipt_rejects_scope_mismatches() -> TestResult {
+    let scenario = Scenario::blocked()?;
+    let canary = canary_for(&scenario.plan)?;
+    let seq = canary.canary.sequence();
+    let verified = l2_canary::verify(l2_canary::UnverifiedCanary::new(&canary.wire), &canary.key)?;
+    let (wrong_tx_run, wrong_win_run) = wrong_run_canary_evidence([8; ID_LEN], seq)?;
+    let wrong_tx_seq = TxReceipt::new(
+        RUN,
+        seq + 1,
+        transmit_interface()?,
+        [6; 32],
+        tx_timing(seq + 1, 27, 33)?,
+    )?;
+
+    for (tx_r, win) in [
+        (wrong_tx_run, canary.window(0, true)?),
+        (wrong_tx_seq, canary.window(0, true)?),
+        (canary.tx()?, wrong_win_run),
+        (
+            canary.tx()?,
+            window_on(
+                seq + 1,
+                agent(2)?,
+                receiver_interface()?,
+                (25, 30),
+                (31, 35, 37),
+            )?,
+        ),
+        (
+            canary.tx()?,
+            window_on(
+                seq,
+                agent(1)?,
+                receiver_interface()?,
+                (25, 30),
+                (21, 25, 27),
+            )?,
+        ),
+    ] {
+        assert_eq!(
+            AuthenticatedCanaryReceipt::from_verified_blocked(
+                verified,
+                tx_r,
+                win,
+                packet_ref(0xb1, 1)?,
+            ),
+            Err(ModelError::EvidenceScopeMismatch)
+        );
+    }
+    Ok(())
+}
+
+#[test]
+fn canary_session_rejects_wrong_run_unknown_and_handles_idempotency() -> TestResult {
+    let scenario = Scenario::blocked()?;
+    let canary = canary_for(&scenario.plan)?;
+    let seq = canary.canary.sequence();
+    let verified = l2_canary::verify(l2_canary::UnverifiedCanary::new(&canary.wire), &canary.key)?;
+    let wrong_run = [8; ID_LEN];
+    let (wrong_tx_run, wrong_win_run) = wrong_run_canary_evidence(wrong_run, seq)?;
+
+    let mut session = session_at_transitions(&scenario, NeighborDisposition::ConflictRejected)?;
+    assert_receipt_err(
+        session.record_blocked_canary(
+            verified_canary_for(wrong_run, seq, 3)?,
+            wrong_tx_run,
+            wrong_win_run,
+            packet_ref(0xb1, 1)?,
+            budget_time(6)?,
+        ),
+        ReceiptError::WrongRun,
+    );
+    assert_receipt_err(
+        session.record_blocked_canary(
+            verified_canary_for(RUN, seq, 0x99)?,
+            canary.tx()?,
+            canary.window(0, true)?,
+            packet_ref(0xb1, 1)?,
+            budget_time(6)?,
+        ),
+        ReceiptError::UnknownCanary,
+    );
+    assert_eq!(session.phase(), AssessmentPhase::TransitionsRecorded);
+
+    // Direct record_blocked_canary is idempotent and rejects conflicting packet references
+    session.record_blocked_canary(
+        verified,
+        canary.tx()?,
+        canary.window(0, true)?,
+        packet_ref(0xb1, 1)?,
+        budget_time(6)?,
+    )?;
+    let usage_after_first = session.budget_usage(CheckKind::ArpSpoofSusceptibility);
+    session.record_blocked_canary(
+        verified,
+        canary.tx()?,
+        canary.window(0, true)?,
+        packet_ref(0xb1, 1)?,
+        budget_time(6)?,
+    )?;
+    assert_eq!(
+        session.budget_usage(CheckKind::ArpSpoofSusceptibility),
+        usage_after_first
+    );
+    assert_receipt_err(
+        session.record_blocked_canary(
+            verified,
+            canary.tx()?,
+            canary.window(0, true)?,
+            packet_ref(0xb1, 2)?,
+            budget_time(6)?,
+        ),
+        ReceiptError::ConflictingReceipt,
+    );
+    assert_eq!(session.phase(), AssessmentPhase::CanariesRecorded);
     Ok(())
 }

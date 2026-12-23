@@ -41,29 +41,115 @@ fn scope_derives_control_conflict_and_namespace_isolation() -> TestResult {
 }
 
 #[test]
-fn scope_rejects_invalid_roles_and_duplicate_identity_facts() -> TestResult {
+fn scope_rejects_invalid_roles_and_conflicting_identities() -> TestResult {
     let (sender, observer, subject) = fixture::roles()?;
     let wrong_check = Stimulus::new(7, CheckKind::Dai, sender.id(), 17)?;
     let bad_sub = fixture::endpoint(2, Ipv4Addr::new(192, 0, 2, 2), 2, 4)?;
+
+    for (stim, s, o, sub, expected) in [
+        (
+            wrong_check,
+            sender,
+            observer,
+            subject,
+            ArpProofError::UnsupportedCheck,
+        ),
+        (
+            fixture::stimulus(subject)?,
+            sender,
+            observer,
+            subject,
+            ArpProofError::SenderMismatch,
+        ),
+        (
+            fixture::stimulus(sender)?,
+            sender,
+            sender,
+            subject,
+            ArpProofError::DuplicateAgent,
+        ),
+        (
+            fixture::stimulus(sender)?,
+            sender,
+            subject,
+            subject,
+            ArpProofError::DuplicateAgent,
+        ),
+        (
+            fixture::stimulus(subject)?,
+            subject,
+            observer,
+            bad_sub,
+            ArpProofError::ConflictingIdentity,
+        ),
+    ] {
+        assert_eq!(ArpScope::new(stim, s, o, sub), Err(expected));
+    }
+    Ok(())
+}
+
+#[test]
+fn scope_rejects_duplicate_identity_facts() -> TestResult {
+    let (sender, observer, subject) = fixture::roles()?;
     let dup_mac = fixture::endpoint(3, Ipv4Addr::new(192, 0, 2, 66), 2, 3)?;
     let dup_ip = fixture::endpoint(3, Ipv4Addr::new(192, 0, 2, 1), 3, 3)?;
     let dup_iface = fixture::endpoint(3, Ipv4Addr::new(192, 0, 2, 66), 3, 2)?;
     let obs_sub_mac = fixture::endpoint(1, Ipv4Addr::new(192, 0, 2, 10), 2, 1)?;
     let obs_sub_ip = fixture::endpoint(1, Ipv4Addr::new(192, 0, 2, 1), 1, 1)?;
+    let obs_sub_iface = fixture::endpoint(1, Ipv4Addr::new(192, 0, 2, 10), 1, 2)?;
 
-    for (stim, s, o, sub) in [
-        (wrong_check, sender, observer, subject),
-        (fixture::stimulus(subject)?, sender, observer, subject),
-        (fixture::stimulus(sender)?, sender, sender, subject),
-        (fixture::stimulus(sender)?, sender, subject, subject),
-        (fixture::stimulus(subject)?, subject, observer, bad_sub),
-        (fixture::stimulus(dup_mac)?, dup_mac, observer, subject),
-        (fixture::stimulus(dup_ip)?, dup_ip, observer, subject),
-        (fixture::stimulus(dup_iface)?, dup_iface, observer, subject),
-        (fixture::stimulus(sender)?, sender, obs_sub_mac, subject),
-        (fixture::stimulus(sender)?, sender, obs_sub_ip, subject),
+    for (stim, s, o, sub, expected) in [
+        (
+            fixture::stimulus(dup_mac)?,
+            dup_mac,
+            observer,
+            subject,
+            ArpProofError::DuplicateMac,
+        ),
+        (
+            fixture::stimulus(dup_ip)?,
+            dup_ip,
+            observer,
+            subject,
+            ArpProofError::DuplicateAddress,
+        ),
+        (
+            fixture::stimulus(dup_iface)?,
+            dup_iface,
+            observer,
+            subject,
+            ArpProofError::DuplicateInterface,
+        ),
+        (
+            fixture::stimulus(sender)?,
+            sender,
+            obs_sub_mac,
+            subject,
+            ArpProofError::DuplicateMac,
+        ),
+        (
+            fixture::stimulus(sender)?,
+            sender,
+            obs_sub_ip,
+            subject,
+            ArpProofError::DuplicateAddress,
+        ),
+        (
+            fixture::stimulus(sender)?,
+            sender,
+            obs_sub_iface,
+            subject,
+            ArpProofError::DuplicateInterface,
+        ),
+        (
+            fixture::stimulus(subject)?,
+            subject,
+            obs_sub_iface,
+            subject,
+            ArpProofError::DuplicateInterface,
+        ),
     ] {
-        assert!(ArpScope::new(stim, s, o, sub).is_err());
+        assert_eq!(ArpScope::new(stim, s, o, sub), Err(expected));
     }
     Ok(())
 }
