@@ -84,6 +84,7 @@ fn install_and_uninstall_reject_invalid_options() {
             vec![subcommand, "--root", ""],
             vec![subcommand, "--root="],
             vec![subcommand, "--unknown"],
+            vec![subcommand, "--other", "/tmp/example"],
             vec![subcommand, "/tmp/l2solver-root"],
             vec![subcommand, "--root", "/tmp/a", "extra"],
         ] {
@@ -103,3 +104,27 @@ fn usage_describes_the_public_commands() {
 
 #[cfg(unix)]
 use std::os::unix::ffi::OsStringExt;
+
+#[test]
+fn help_and_usage_identify_the_invalid_command() -> Result<(), Box<dyn std::error::Error>> {
+    for help in ["help", "-h", "--help"] {
+        assert_eq!(parse([help]), Ok(Command::Help));
+    }
+    for (args, reason) in [
+        (vec![], "a command is required"),
+        (vec!["check", "5"], "do not accept positional arguments"),
+        (vec!["package-review"], "requires a review number"),
+        (
+            vec!["package-review", "1", "2"],
+            "exactly one review number",
+        ),
+    ] {
+        let Err(error) = parse(args) else {
+            return Err("invalid command succeeded".into());
+        };
+        let message = error.to_string();
+        assert!(message.contains(reason), "{message}");
+        assert!(message.contains(usage()));
+    }
+    Ok(())
+}
