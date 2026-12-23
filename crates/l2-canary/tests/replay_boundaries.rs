@@ -80,6 +80,14 @@ fn stale_rejection_preserves_local_history() -> Result<(), Box<dyn Error>> {
     Ok(())
 }
 
+fn fresh_nonce(tag: u128) -> [u8; l2_canary::NONCE_LEN] {
+    use std::{collections::hash_map::RandomState, hash::BuildHasher};
+    let state = RandomState::new();
+    let hi = state.hash_one(tag);
+    let lo = state.hash_one(tag ^ u128::MAX);
+    ((u128::from(hi) << 64) | u128::from(lo)).to_be_bytes()
+}
+
 #[test]
 fn full_guard_preserves_existing_watermarks() -> Result<(), Box<dyn Error>> {
     let mut guard = ReplayGuard::new();
@@ -89,7 +97,7 @@ fn full_guard_preserves_existing_watermarks() -> Result<(), Box<dyn Error>> {
     let sample = |id: u128, sequence| -> Result<_, Box<dyn Error>> {
         let identity =
             CanaryIdentity::new(RunId::from_recorded(id.to_be_bytes())?, source, destination)?;
-        let value = Canary::new(identity, sequence, [1; l2_canary::NONCE_LEN])?;
+        let value = Canary::new(identity, sequence, fresh_nonce(id))?;
         let key = SessionKey::derive(&agent, &identity)?;
         let wire = encode(&value, &key)?;
         Ok(verify(UnverifiedCanary::new(&wire), &key)?)
