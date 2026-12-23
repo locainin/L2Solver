@@ -50,6 +50,7 @@ fn live_conversion_bytes_truncation() -> Result<(), Box<dyn std::error::Error>> 
     )?;
     assert_eq!(frame.bytes(), &[1, 2, 3]);
     assert!(frame.is_truncated());
+    assert_eq!(frame.metadata().original_len(), 4);
     assert_eq!(frame.metadata().linux_interface(), Some(source));
     assert_eq!(frame.metadata().direction(), l2_capture::Direction::Unknown);
     assert_eq!(

@@ -75,3 +75,30 @@ fn restored_tag_only_truncates_past_snaplen() -> io::Result<()> {
     assert!(restore(&mut bytes, usize::MAX, LinkType::Ethernet, tag).is_err());
     Ok(())
 }
+
+#[test]
+fn snaplen_ends_exactly_after_vlan_tag() -> io::Result<()> {
+    let mut bytes = [0x42; 16];
+    let tag = Some([0x81, 0, 0, 7]);
+    assert_eq!(restore(&mut bytes, 14, LinkType::Ethernet, tag)?, (16, 18));
+    assert_eq!(bytes.get(12..), Some([0x81, 0, 0, 7].as_slice()));
+    let mut short = [0x42; 15];
+    assert!(restore(&mut short, 14, LinkType::Ethernet, tag).is_err());
+    assert_eq!(short, [0x42; 15]);
+    Ok(())
+}
+
+#[test]
+fn vlan_wire_length_overflow_preserves_scratch() -> io::Result<()> {
+    let tag = Some([0x81, 0, 0, 7]);
+    let mut bytes = [0x42; 18];
+    // The kernel length fits u32 but the restored frame needs four more bytes
+    let limit = usize::try_from(u32::MAX).map_err(io::Error::other)? - 4;
+    assert!(restore(&mut bytes, limit + 1, LinkType::Ethernet, tag).is_err());
+    assert_eq!(bytes, [0x42; 18]);
+    assert_eq!(
+        restore(&mut bytes, limit, LinkType::Ethernet, tag)?,
+        (18, u32::MAX)
+    );
+    Ok(())
+}

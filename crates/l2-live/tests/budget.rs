@@ -32,11 +32,16 @@ fn deadline_reports_at_boundary() {
     let mut budget = Budget::new(2, DEFAULT_CAPTURE_DURATION, start);
     let boundary = start + DEFAULT_CAPTURE_DURATION;
 
-    assert_eq!(budget.poll(start + Duration::from_secs(29)), None);
+    let last_tick = start + Duration::new(29, 999_999_999);
+    budget.consume_packet();
+    assert_eq!(budget.poll(last_tick), None);
+    assert_eq!(budget.stop_reason(), None);
     assert_eq!(budget.poll(boundary), Some(StopReason::Deadline));
+    // A stale time sample cannot reopen a completed capture
+    assert_eq!(budget.poll(last_tick), Some(StopReason::Deadline));
     assert_eq!(
-        budget.poll(boundary + Duration::from_secs(1)),
-        Some(StopReason::Deadline)
+        budget.remaining_duration(boundary + Duration::from_secs(1)),
+        Duration::ZERO
     );
     assert_eq!(budget.stop_reason(), Some(StopReason::Deadline));
 }
@@ -76,4 +81,23 @@ fn selected_duration_controls_exact_deadline() {
     assert_eq!(budget.remaining_duration(start + duration), Duration::ZERO);
     assert_eq!(budget.poll(start + Duration::from_secs(74)), None);
     assert_eq!(budget.poll(start + duration), Some(StopReason::Deadline));
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn invalid_limits_precede_interface_lookup() {
+    use l2_live::LiveLink;
+
+    // An empty name cannot identify a real interface
+    for result in [LiveLink::open("", 0), LiveLink::open("", 10_001)] {
+        assert_eq!(
+            result.err().map(|error| error.to_string()).as_deref(),
+            Some("packet count must be from 1 to 10000")
+        );
+    }
+    let result = LiveLink::open_with_limits("", 1, Duration::ZERO);
+    assert_eq!(
+        result.err().map(|error| error.to_string()).as_deref(),
+        Some("capture duration must be from 1s to 5m")
+    );
 }

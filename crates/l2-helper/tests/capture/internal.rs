@@ -64,3 +64,54 @@ fn executable_custody_rejects_links_and_writable_files() -> io::Result<()> {
     assert_eq!(pinned.metadata()?.len(), 7);
     Ok(())
 }
+
+#[test]
+fn shutdown_deadline_excludes_the_last_poll() -> io::Result<()> {
+    use std::{process::Command, time::Instant};
+
+    // A reaped child always has a ready status, independent of scheduler timing
+    let mut child = Command::new("true").spawn()?;
+    assert!(child.wait()?.success());
+    let before = Instant::now();
+    let end = before + Duration::from_nanos(1);
+    assert!(super::wait_for_exit(&mut child, end, || before)?.is_some());
+    assert!(super::wait_for_exit(&mut child, end, || end)?.is_none());
+    Ok(())
+}
+
+#[test]
+fn failed_request_closes_channel_before_drop() -> io::Result<()> {
+    use std::{process::Command, sync::Arc};
+
+    let (client, peer) = socketpair(
+        AddressFamily::Unix,
+        SockType::SeqPacket,
+        None,
+        SockFlag::SOCK_CLOEXEC,
+    )?;
+    // Prequeue a worker failure so no helper or live interface is needed
+    wire::write(&peer, 7, wire::FAILED, b"fixture stopped")?;
+    let mut session = super::Session {
+        child: Command::new("true").spawn()?,
+        socket: super::CaptureCancellation(Arc::new(client)),
+        sequence: 7,
+        buffer: vec![0; wire::MAX_RECORD],
+    };
+    let Err(error) = session.request(wire::NEXT, &[], |_, _| Ok(())) else {
+        return Err(io::Error::other("worker failure accepted"));
+    };
+    assert_eq!(error.to_string(), "capture helper: fixture stopped");
+
+    let mut buffer = [0; wire::HEADER_LEN];
+    assert_eq!(
+        wire::read(&peer, 7, &mut buffer, Duration::ZERO)?,
+        (wire::NEXT, &[][..])
+    );
+    assert_eq!(
+        wire::read(&peer, 8, &mut buffer, Duration::ZERO)
+            .err()
+            .map(|error| error.kind()),
+        Some(io::ErrorKind::UnexpectedEof)
+    );
+    Ok(())
+}
