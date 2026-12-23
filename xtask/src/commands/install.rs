@@ -309,3 +309,7 @@ fn is_on_path(bin_dir: &Path, path_env: Option<&OsStr>) -> bool {
                 .is_some_and(|target| fs::canonicalize(&entry).ok().as_ref() == Some(target))
     })
 }
+
+#[cfg(test)]
+#[path = "../../tests/commands/install.rs"]
+mod tests;
