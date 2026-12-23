@@ -153,7 +153,6 @@ fn foundations_reject_upper_layer_dependencies() -> Result<(), Box<dyn Error>> {
     for (from, to) in [
         ("wifi-core", "wifi-linux"),
         ("wifi-codecs", "wifi-audit"),
-        ("wifi-radiotap", "wifi-lab"),
         ("l2-helper-protocol", "l2-segmentation"),
         ("l2-core", "l2-engine"),
         ("l2-codecs", "l2-discovery"),

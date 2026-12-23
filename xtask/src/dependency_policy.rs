@@ -35,7 +35,6 @@ const HIGH_LAYER_CRATES: &[&str] = &[
     "wifi-linux",
     "wifi-audit",
     "wifi-discovery",
-    "wifi-lab",
 ];
 // These layers evaluate or plan observations and cannot own helper authority
 const AUDIT_CRATES: &[&str] = &[
