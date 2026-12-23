@@ -1,8 +1,8 @@
 use std::{error::Error, thread};
 
 use l2_workbench::job::{
-    Counter, Job, Phase, RecoveryTransition, RecoveryTransitionOutcome, RecoveryTransitionRecord,
-    RecoveryTransitionStage, WorkSnapshot,
+    Counter, Job, JobError, Phase, RecoveryTransition, RecoveryTransitionOutcome,
+    RecoveryTransitionRecord, RecoveryTransitionStage, WorkSnapshot,
 };
 
 type TestResult = Result<(), Box<dyn Error>>;
@@ -113,10 +113,10 @@ fn concurrent_work_updates_are_isolated_and_share_cancellation() -> TestResult {
     let second = job.work_scope(&"2".repeat(64))?;
     thread::scope(|threads| -> TestResult {
         let mut workers = Vec::new();
-        for work in [&first, &second] {
+        for (work, amount) in [(&first, 1), (&second, 2)] {
             workers.push(threads.spawn(move || {
                 for _ in 0..1_000 {
-                    work.increment(Counter::CandidatesExamined, 1)?;
+                    work.increment(Counter::CandidatesExamined, amount)?;
                 }
                 Ok::<_, l2_workbench::job::JobError>(())
             }));
@@ -128,7 +128,15 @@ fn concurrent_work_updates_are_isolated_and_share_cancellation() -> TestResult {
         }
         Ok(())
     })?;
-    assert_eq!(counter(&job, Counter::CandidatesExamined)?, 2_000);
+    assert_eq!(
+        first.work_snapshot()?.counter(Counter::CandidatesExamined),
+        1_000
+    );
+    assert_eq!(
+        second.work_snapshot()?.counter(Counter::CandidatesExamined),
+        2_000
+    );
+    assert_eq!(counter(&job, Counter::CandidatesExamined)?, 3_000);
     job.request_cancel();
     assert!(first.check_cancelled().is_err());
     assert!(second.check_cancelled().is_err());
@@ -230,6 +238,55 @@ fn root_phase_replacement_rejects_an_overflow_with_scoped_work() -> TestResult {
             .phase(Phase::TransformDiscovery)
             .map(|phase| phase.completed),
         Some(1)
+    );
+    Ok(())
+}
+
+#[test]
+fn phase_overflow_rolls_back_scoped_restore_and_allows_retry() -> TestResult {
+    let phase = Phase::Ingestion;
+    let id = "9".repeat(64);
+    let source = Job::new("saved work");
+    source.start(phase, None)?;
+    let saved = source.work_scope(&id)?;
+    saved.record_work(phase, Counter::Records, 7)?;
+    let replacement = saved.work_snapshot()?;
+
+    let job = Job::new("resume");
+    job.start(phase, None)?;
+    let work = job.work_scope(&id)?;
+    let peer = job.work_scope(&"a".repeat(64))?;
+    work.record_work(phase, Counter::Records, 2)?;
+    peer.record_work(phase, Counter::Records, 3)?;
+    let before = work.work_snapshot()?;
+    let peer_before = peer.work_snapshot()?;
+
+    // The counter fits, but the replacement and peer need ten phase units
+    job.set_completed(phase, u64::MAX - 9)?;
+    assert_eq!(
+        work.restore_work(replacement.clone()),
+        Err(JobError::PhaseOverflow(phase))
+    );
+    assert_eq!(work.work_snapshot()?, before);
+    assert_eq!(counter(&job, Counter::Records)?, 5);
+    assert_eq!(
+        job.snapshot()?.phase(phase).map(|p| p.completed),
+        Some(u64::MAX - 4)
+    );
+
+    // At the exact limit the old two units must be replaced, never added
+    job.set_completed(phase, u64::MAX - 10)?;
+    work.restore_work(replacement.clone())?;
+    assert_eq!(work.work_snapshot()?, replacement);
+    assert_eq!(peer.work_snapshot()?, peer_before);
+    assert_eq!(counter(&job, Counter::Records)?, 10);
+    assert_eq!(
+        job.snapshot()?.phase(phase).map(|p| p.completed),
+        Some(u64::MAX)
+    );
+    assert_eq!(
+        job.checkpoint_snapshot()?.phase(phase).map(|p| p.completed),
+        Some(u64::MAX - 10)
     );
     Ok(())
 }

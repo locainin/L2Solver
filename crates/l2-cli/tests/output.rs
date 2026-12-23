@@ -2,10 +2,8 @@
 mod output;
 
 use std::{
-    cell::Cell,
     error::Error,
     io::{self, Write},
-    rc::Rc,
 };
 
 struct OverReportingWriter;
@@ -32,42 +30,27 @@ impl Write for FailedFlush {
     }
 }
 
-struct BrokenPipeCounter {
-    attempts: Rc<Cell<usize>>,
+#[derive(Default)]
+struct ClosingPipe {
+    before_close: usize,
+    attempts: usize,
+    accepted: usize,
 }
 
-impl Write for BrokenPipeCounter {
-    fn write(&mut self, _bytes: &[u8]) -> io::Result<usize> {
-        self.attempts.set(self.attempts.get() + 1);
-        Err(io::Error::new(io::ErrorKind::BrokenPipe, "closed pipe"))
-    }
-
-    fn flush(&mut self) -> io::Result<()> {
-        self.attempts.set(self.attempts.get() + 1);
-        Err(io::Error::new(io::ErrorKind::BrokenPipe, "closed pipe"))
-    }
-}
-
-struct PartialBrokenPipe {
-    attempts: Rc<Cell<usize>>,
-    accepted: Rc<Cell<usize>>,
-}
-
-impl Write for PartialBrokenPipe {
+impl Write for ClosingPipe {
     fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
-        let attempt = self.attempts.get();
-        self.attempts.set(attempt + 1);
-        if attempt == 0 {
-            let accepted = bytes.len().min(2);
-            self.accepted.set(accepted);
-            return Ok(accepted);
+        self.attempts += 1;
+        if self.accepted == self.before_close {
+            return Err(io::ErrorKind::BrokenPipe.into());
         }
-        Err(io::Error::new(io::ErrorKind::BrokenPipe, "closed pipe"))
+        let count = bytes.len().min(self.before_close - self.accepted);
+        self.accepted += count;
+        Ok(count)
     }
 
     fn flush(&mut self) -> io::Result<()> {
-        self.attempts.set(self.attempts.get() + 1);
-        Err(io::Error::new(io::ErrorKind::BrokenPipe, "closed pipe"))
+        self.attempts += 1;
+        Err(io::ErrorKind::BrokenPipe.into())
     }
 }
 
@@ -176,16 +159,14 @@ fn bounded_writer_validates_counts_flushes() -> Result<(), Box<dyn Error>> {
 
 #[test]
 fn closed_pipe_discards_later_output() -> Result<(), Box<dyn Error>> {
-    let attempts = Rc::new(Cell::new(0));
-    let mut writer = output::BrokenPipeWriter::new(BrokenPipeCounter {
-        attempts: Rc::clone(&attempts),
-    });
+    let mut pipe = ClosingPipe::default();
+    let mut writer = output::BrokenPipeWriter::new(&mut pipe);
 
     writer.write_all(b"first")?;
     writer.write_all(b"second")?;
     writer.flush()?;
 
-    assert_eq!(attempts.get(), 1);
+    assert_eq!(pipe.attempts, 1);
     Ok(())
 }
 
@@ -215,18 +196,18 @@ fn pipe_write_all_interrupt_zero() -> Result<(), Box<dyn Error>> {
 
 #[test]
 fn buffered_pipe_errors() -> Result<(), Box<dyn Error>> {
-    let attempts = Rc::new(Cell::new(0));
-    let accepted = Rc::new(Cell::new(0));
-    let sink = output::BrokenPipeWriter::new(PartialBrokenPipe {
-        attempts: Rc::clone(&attempts),
-        accepted: Rc::clone(&accepted),
-    });
-    let mut writer = io::BufWriter::with_capacity(4, sink);
-    writer.write_all(b"abcdef")?;
-    writer.write_all(b"later")?;
-    writer.flush()?;
-    assert_eq!(attempts.get(), 2);
-    assert_eq!(accepted.get(), 2);
+    let mut pipe = ClosingPipe {
+        before_close: 2,
+        ..ClosingPipe::default()
+    };
+    {
+        let sink = output::BrokenPipeWriter::new(&mut pipe);
+        let mut writer = io::BufWriter::with_capacity(4, sink);
+        writer.write_all(b"abcdef")?;
+        writer.write_all(b"later")?;
+        writer.flush()?;
+    }
+    assert_eq!((pipe.attempts, pipe.accepted), (2, 2));
 
     let sink = output::BrokenPipeWriter::new(FailedFlush);
     let mut writer = io::BufWriter::new(sink);
@@ -268,5 +249,61 @@ fn json_lines_count_the_final_newline() -> Result<(), Box<dyn Error>> {
     assert_eq!(output, b"");
     output::write_json(&value, &mut output, expected.len())?;
     assert_eq!(output, expected);
+    Ok(())
+}
+
+#[test]
+fn short_writes_charge_only_accepted_bytes() -> io::Result<()> {
+    let mut destination = [0; 2];
+    let mut writer = output::BoundedWriter::named(destination.as_mut_slice(), 4, "record");
+    assert_eq!(writer.write(b"abcd")?, 2);
+    assert_eq!(writer.written(), 2);
+    assert_eq!(writer.write(b"cd")?, 0);
+    assert_eq!(writer.written(), 2);
+    assert_eq!(destination, *b"ab");
+    Ok(())
+}
+
+#[test]
+fn rejected_chunk_leaves_space_for_a_smaller_retry() -> Result<(), Box<dyn Error>> {
+    let mut destination = Vec::new();
+    let mut writer = output::BoundedWriter::named(&mut destination, 5, "record");
+    writer.write_all(b"abc")?;
+    assert!(writer.write(b"xyz").is_err());
+    assert_eq!(writer.written(), 3);
+    writer.write_all(b"de")?;
+    assert_eq!(writer.write(b"")?, 0);
+    assert_eq!(writer.written(), 5);
+    assert_eq!(destination, b"abcde");
+    Ok(())
+}
+
+#[test]
+fn interrupted_write_preserves_the_budget() -> io::Result<()> {
+    let mut sink = InterruptedOnce::default();
+    let mut writer = output::BoundedWriter::named(&mut sink, 3, "record");
+    writer.write_all(b"abc")?;
+    assert_eq!(writer.written(), 3);
+    assert_eq!(sink.attempts, 2);
+    assert_eq!(sink.bytes, b"abc");
+    Ok(())
+}
+
+#[test]
+fn failed_render_preserves_prior_records() -> Result<(), Box<dyn Error>> {
+    let mut destination = b"first\n".to_vec();
+    let error = output::write_bounded(&mut destination, 8, "record", |doc| {
+        doc.write_all(b"partial")?;
+        Err(io::Error::from(io::ErrorKind::InvalidData).into())
+    })
+    .err()
+    .ok_or("published failed render")?;
+    assert_eq!(
+        error.downcast::<io::Error>()?.kind(),
+        io::ErrorKind::InvalidData
+    );
+    assert_eq!(destination, b"first\n");
+    output::write_json(&true, &mut destination, 5)?;
+    assert_eq!(destination, b"first\ntrue\n");
     Ok(())
 }
