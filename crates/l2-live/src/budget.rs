@@ -1,6 +1,9 @@
 //! Bounded live-capture budget with deterministic stop reasons
 
-use std::time::{Duration, Instant};
+use std::{
+    io,
+    time::{Duration, Instant},
+};
 
 /// Maximum number of frames one live capture may retain
 pub const MAX_PACKET_COUNT: u32 = 10_000;
@@ -10,6 +13,16 @@ pub const DEFAULT_CAPTURE_DURATION: Duration = Duration::from_secs(30);
 
 /// Absolute wall-clock duration for one live capture
 pub const MAX_CAPTURE_DURATION: Duration = Duration::from_mins(5);
+
+/// Validate packet-count and wall-clock limits for a live capture session
+///
+/// # Errors
+/// Returns an error when `packets` or `duration` falls outside the bounded capture policy
+pub fn validate_capture_limits(packets: u32, duration: Duration) -> io::Result<()> {
+    Budget::validate_packet_count(packets).map_err(io::Error::other)?;
+    Budget::validate_duration(duration).map_err(io::Error::other)?;
+    Ok(())
+}
 
 /// Normal reason a live capture stopped producing frames
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]

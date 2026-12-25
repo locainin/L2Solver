@@ -10,7 +10,7 @@ mod metadata;
 mod packet;
 mod receive;
 
-pub use budget::{DEFAULT_CAPTURE_DURATION, StopReason};
+pub use budget::{DEFAULT_CAPTURE_DURATION, StopReason, validate_capture_limits};
 pub use interface::LiveInterfaceIdentity;
 pub use packet::capture_with_link_type;
 pub use receive::{LiveLink, LiveStatistics};

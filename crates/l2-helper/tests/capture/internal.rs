@@ -115,3 +115,19 @@ fn failed_request_closes_channel() -> io::Result<()> {
     );
     Ok(())
 }
+
+#[test]
+fn write_two_scatter_gather_round_trips() -> io::Result<()> {
+    let (sender, receiver) = socketpair(
+        AddressFamily::Unix,
+        SockType::SeqPacket,
+        None,
+        SockFlag::SOCK_CLOEXEC,
+    )?;
+    wire::write_two(&sender, 9, wire::FRAME, &[1, 2, 3, 4], &[5, 6, 7])?;
+    let mut buffer = [0; 64];
+    let (tag, body) = wire::read(&receiver, 9, &mut buffer, Duration::from_secs(1))?;
+    assert_eq!(tag, wire::FRAME);
+    assert_eq!(body, &[1, 2, 3, 4, 5, 6, 7]);
+    Ok(())
+}

@@ -19,7 +19,7 @@ NAMES = ("user", "mnt", "net", "pid")
 PARENT_FDS = "L2_TEST_LIVE_PARENT_FDS"
 PARENT_UID = "L2_TEST_LIVE_PARENT_UID"
 CHILD_MODE = "L2_TEST_LIVE_NAMESPACE_CHILD"
-TEST_NAME = "expired_deadline_stops_after_loopback_traffic"
+TEST_NAME = "receive::expired_deadline_stops_after_loopback_traffic"
 
 
 def prove_scope(fds, parent_uid):

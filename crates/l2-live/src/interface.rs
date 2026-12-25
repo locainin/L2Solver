@@ -101,6 +101,10 @@ pub struct InterfaceSnapshot {
 
 /// Descriptors that keep the original namespace and interface object alive
 pub struct PinnedInterface {
+    #[cfg_attr(
+        not(test),
+        expect(dead_code, reason = "held open to pin the network namespace inode")
+    )]
     namespace: rustix::fd::OwnedFd,
     interface: rustix::fd::OwnedFd,
     interface_path: std::path::PathBuf,
@@ -225,11 +229,10 @@ pub fn validate_capture(
 ) -> io::Result<LiveInterfaceIdentity> {
     let (bound_ifindex, datalink) = socket_binding(capture)?;
     let after = snapshot_with_path(interface, &pinned.interface_path)?;
-    validate_pinned_descriptors(pinned)?;
     validate_bound_identity(pinned.identity(), bound_ifindex, after, datalink)
 }
 
-/// Revalidate a live descriptor immediately around frame acquisition
+/// Revalidate a live descriptor against current namespace, sysfs, and socket bindings
 pub fn revalidate_capture(
     capture: &rscap::linux::l2::L2Socket,
     interface: &str,
@@ -238,7 +241,7 @@ pub fn revalidate_capture(
 ) -> io::Result<()> {
     let (bound_ifindex, datalink) = socket_binding(capture)?;
     let current = snapshot_with_path(interface, &pinned.interface_path)?;
-    validate_pinned_descriptors(pinned)?;
+    // Already-open pinned fds have immutable (st_dev, st_ino), so re-stating them is redundant
     validate_current_identity(
         expected,
         pinned.identity(),
@@ -268,24 +271,6 @@ pub fn packet_binding(address: &nix::sys::socket::SockaddrStorage) -> io::Result
         .map_err(|_| io::Error::other("capture socket interface index is out of range"))?;
     let layout = crate::linux::link_type(link_address.hatype())?;
     Ok((index, u32::from(layout.raw())))
-}
-
-fn validate_pinned_descriptors(pinned: &PinnedInterface) -> io::Result<()> {
-    use rustix::fs;
-
-    let namespace = fs::fstat(&pinned.namespace)?;
-    let interface = fs::fstat(&pinned.interface)?;
-    let expected = pinned.identity();
-    if namespace.st_dev != expected.namespace_device
-        || namespace.st_ino != expected.namespace_inode
-        || interface.st_dev != expected.interface_device
-        || interface.st_ino != expected.interface_inode
-    {
-        return Err(io::Error::other(
-            "held live interface descriptors changed identity",
-        ));
-    }
-    Ok(())
 }
 
 fn validate_bound_identity(

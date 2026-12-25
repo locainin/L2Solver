@@ -56,6 +56,42 @@ fn startup_failure_is_reported() -> TestResult {
 }
 
 #[test]
+fn invalid_limits_rejected_before_spawning_helper() -> TestResult {
+    isolated(|| {
+        // Exhausting file descriptors proves validation runs before socketpair/spawn
+        let original = getrlimit(Resource::Nofile);
+        setrlimit(
+            Resource::Nofile,
+            Rlimit {
+                current: Some(3),
+                ..original
+            },
+        )?;
+        let zero_packets = CaptureClient::open_with_limits("lo", 0, Duration::from_secs(1));
+        let excess_packets = CaptureClient::open_with_limits("lo", 10_001, Duration::from_secs(1));
+        let short_duration = CaptureClient::open_with_limits("lo", 1, Duration::from_millis(999));
+        let long_duration = CaptureClient::open_with_limits("lo", 1, Duration::from_secs(301));
+        setrlimit(Resource::Nofile, original)?;
+
+        for result in [zero_packets, excess_packets] {
+            let message = result
+                .err()
+                .map(|err| err.to_string())
+                .ok_or("expected packet limit error")?;
+            assert_eq!(message, "packet count must be from 1 to 10000");
+        }
+        for result in [short_duration, long_duration] {
+            let message = result
+                .err()
+                .map(|err| err.to_string())
+                .ok_or("expected duration limit error")?;
+            assert_eq!(message, "capture duration must be from 1s to 5m");
+        }
+        Ok(())
+    })
+}
+
+#[test]
 fn rejects_non_socket_launcher() -> TestResult {
     let status = std::process::Command::new(env!("CARGO_BIN_EXE_l2-capture-helper"))
         .stdin(std::process::Stdio::null())

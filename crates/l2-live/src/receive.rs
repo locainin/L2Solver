@@ -1,6 +1,6 @@
 //! A live capture handle has no transmit API in this crate
 
-use super::budget::{Budget, DEFAULT_CAPTURE_DURATION, StopReason};
+use super::budget::{Budget, DEFAULT_CAPTURE_DURATION, StopReason, validate_capture_limits};
 use l2_capture::{CapturedFrame, LinkType};
 use l2_io::LinkIo;
 use std::{
@@ -8,6 +8,55 @@ use std::{
     task::Poll,
     time::{Duration, Instant},
 };
+
+// Revalidate sysfs/nsfs binding periodically rather than twice per received packet
+const REVALIDATE_INTERVAL: Duration = Duration::from_millis(50);
+const REVALIDATE_PACKET_BATCH: u32 = 64;
+
+#[derive(Clone, Copy, Debug)]
+struct RevalidationSchedule {
+    last_validated: Instant,
+    packets_since_validation: u32,
+    force_next: bool,
+}
+
+impl RevalidationSchedule {
+    const fn new(now: Instant) -> Self {
+        Self {
+            last_validated: now,
+            packets_since_validation: 0,
+            force_next: false,
+        }
+    }
+
+    fn is_due(&self, now: Instant) -> bool {
+        self.force_next
+            || self.packets_since_validation >= REVALIDATE_PACKET_BATCH
+            || now.saturating_duration_since(self.last_validated) >= REVALIDATE_INTERVAL
+    }
+
+    fn remaining(&self, now: Instant) -> Duration {
+        if self.force_next || self.packets_since_validation >= REVALIDATE_PACKET_BATCH {
+            Duration::ZERO
+        } else {
+            REVALIDATE_INTERVAL.saturating_sub(now.saturating_duration_since(self.last_validated))
+        }
+    }
+
+    const fn record(&mut self, now: Instant) {
+        self.last_validated = now;
+        self.packets_since_validation = 0;
+        self.force_next = false;
+    }
+
+    const fn observe_packet(&mut self) {
+        self.packets_since_validation = self.packets_since_validation.saturating_add(1);
+    }
+
+    const fn mark_due(&mut self) {
+        self.force_next = true;
+    }
+}
 
 #[cfg(test)]
 #[path = "../tests/statistics/internal.rs"]
@@ -88,6 +137,7 @@ pub struct LiveLink {
     /// Data-link identity checked after binding
     link_type: LinkType,
     interface_identity: super::interface::LiveInterfaceIdentity,
+    revalidation: RevalidationSchedule,
 }
 
 impl LiveLink {
@@ -111,8 +161,7 @@ impl LiveLink {
         packets: u32,
         duration: Duration,
     ) -> Result<Self, io::Error> {
-        Budget::validate_packet_count(packets).map_err(io::Error::other)?;
-        Budget::validate_duration(duration).map_err(io::Error::other)?;
+        validate_capture_limits(packets, duration)?;
         let pinned_interface = super::interface::pin(interface)?;
         let initial_drops = pinned_interface.drops()?;
         let capture = crate::linux::open_socket(interface)?;
@@ -121,16 +170,18 @@ impl LiveLink {
         let link_type = LinkType::from_raw(
             u16::try_from(interface_identity.datalink()).map_err(io::Error::other)?,
         );
+        let now = Instant::now();
         Ok(Self {
             capture,
             scratch: crate::linux::Scratch::new(),
             totals: LiveStatistics::EMPTY,
             initial_drops,
-            budget: Budget::new(packets, duration, Instant::now()),
+            budget: Budget::new(packets, duration, now),
             interface_name: interface.to_owned(),
             pinned_interface,
             link_type,
             interface_identity,
+            revalidation: RevalidationSchedule::new(now),
         })
     }
 
@@ -145,7 +196,7 @@ impl LiveLink {
     /// # Errors
     /// Returns an error when source identity changed or capture statistics are unavailable
     pub fn statistics(&mut self) -> Result<LiveStatistics, io::Error> {
-        self.revalidate_interface()?;
+        self.revalidate_now()?;
         let drops = self
             .pinned_interface
             .drops()?
@@ -156,7 +207,7 @@ impl LiveLink {
             delta.dropped(),
             u32::try_from(drops).unwrap_or(u32::MAX),
         );
-        self.revalidate_interface()?;
+        self.revalidate_now()?;
         Ok(self.totals)
     }
 
@@ -188,19 +239,39 @@ impl LiveLink {
         )
     }
 
+    fn revalidate_now(&mut self) -> io::Result<()> {
+        match self.revalidate_interface() {
+            Ok(()) => {
+                self.revalidation.record(Instant::now());
+                Ok(())
+            }
+            Err(error) => {
+                // Keep subsequent receives failing immediately after an observed identity error
+                self.revalidation.mark_due();
+                Err(error)
+            }
+        }
+    }
+
     /// Wait for readiness for at most one poll interval within the live deadline
     ///
     /// # Errors
     /// Returns an error if polling the capture descriptor fails
     pub fn wait_for_packet(&self) -> io::Result<()> {
         const POLL_INTERVAL: Duration = Duration::from_millis(100);
-        let remaining = self.budget.remaining_duration(Instant::now());
+        let now = Instant::now();
+        let remaining = self.budget.remaining_duration(now);
         if remaining.is_zero() {
             return Ok(());
         }
+        let revalidation_wait = self.revalidation.remaining(now);
+        if revalidation_wait.is_zero() {
+            return Ok(());
+        }
         // Wait for kernel packet readiness instead of sleeping on a fixed timer
-        let timeout = rustix::event::Timespec::try_from(remaining.min(POLL_INTERVAL))
-            .map_err(io::Error::other)?;
+        let timeout =
+            rustix::event::Timespec::try_from(remaining.min(POLL_INTERVAL).min(revalidation_wait))
+                .map_err(io::Error::other)?;
         let mut fds = [rustix::event::PollFd::new(
             &self.capture,
             rustix::event::PollFlags::IN,
@@ -219,20 +290,22 @@ impl LiveLink {
     /// # Errors
     /// Returns an error if capture, frame conversion or identity validation fails
     pub fn try_recv(&mut self) -> io::Result<Poll<Option<CapturedFrame>>> {
+        let now = Instant::now();
         // The budget decides whether EOF is a normal packet-limit or deadline stop
-        if self.budget.poll(Instant::now()).is_some() {
+        if self.budget.poll(now).is_some() {
             return Ok(Poll::Ready(None));
         }
-        // Never expose bytes after the requested kernel object has changed
-        self.revalidate_interface()?;
+        // Batch sysfs/nsfs checks while per-packet recvmsg still verifies sockaddr_ll ifindex and hatype
+        if self.revalidation.is_due(now) {
+            self.revalidate_now()?;
+        }
         let Some(frame) =
             self.scratch
                 .receive(&self.capture, self.interface_identity, self.link_type)?
         else {
             return Ok(Poll::Pending);
         };
-        // A change during acquisition invalidates the copied frame
-        self.revalidate_interface()?;
+        self.revalidation.observe_packet();
         #[cfg(test)]
         delivery_tests::before_delivery();
         // A frame acquired too late cannot satisfy the packet limit
