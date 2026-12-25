@@ -6,7 +6,9 @@ use super::input::PlannerInput;
 use super::requirements::{
     reason_for, resource_available, resource_requirement_label, scope_available,
 };
-use super::types::{CheckPlan, PlanEntry, Recommendation, RiskClass};
+use super::types::{
+    CheckPlan, PlanEntry, PolicyRequirement, Recommendation, Requirement, RiskClass,
+};
 use crate::assessment::CoverageStatus;
 use crate::{AuditError, Policy, SourceLabelMap};
 
@@ -34,6 +36,14 @@ pub fn plan_passive_with_source_labels(
 ) -> Result<CheckPlan, AuditError> {
     let sources: Vec<_> = input.sources().iter().copied().collect();
     policy.validate_source_mapping(labels, &sources)?;
+    plan_passive_validated_with_source_labels(input, policy, labels)
+}
+
+pub fn plan_passive_validated_with_source_labels(
+    input: &PlannerInput,
+    policy: &Policy,
+    labels: &SourceLabelMap,
+) -> Result<CheckPlan, AuditError> {
     let coverage = PolicyCoverage::for_input_with_source_labels(input, policy, labels)?;
     Ok(plan_passive_with_coverage(input, coverage))
 }
@@ -47,6 +57,9 @@ fn plan_passive_with_coverage(input: &PlannerInput, policy_coverage: PolicyCover
     debug_assert!(input.agent_count() <= super::MAX_AGENT_COUNT);
 
     for descriptor in CATALOG {
+        let requires_stp_root_policy = descriptor
+            .prerequisites
+            .contains(&Requirement::Policy(PolicyRequirement::ExpectedStpRoot));
         let missing_scope: Vec<_> = descriptor
             .prerequisites
             .iter()
@@ -58,9 +71,16 @@ fn plan_passive_with_coverage(input: &PlannerInput, policy_coverage: PolicyCover
             .iter()
             .filter(|requirement| {
                 scope_available(**requirement, input, policy_coverage)
-                    && !resource_available(**requirement, input, policy_coverage)
+                    && !resource_available(
+                        **requirement,
+                        input,
+                        policy_coverage,
+                        requires_stp_root_policy,
+                    )
             })
-            .map(|requirement| resource_requirement_label(*requirement, policy_coverage))
+            .map(|requirement| {
+                resource_requirement_label(*requirement, policy_coverage, requires_stp_root_policy)
+            })
             .collect();
         let applicable = missing_scope.is_empty();
         // Scope failures make a check inapplicable. Resource failures keep the

@@ -2,7 +2,9 @@
 
 use super::input::PlannerInput;
 use super::types::PolicyRequirement;
-use crate::{AuditError, DEFAULT_SOURCE, Disposition, Policy, SegmentExpectations, SourceLabelMap};
+use crate::{
+    AuditError, DEFAULT_SOURCE, Disposition, Policy, Protocol, SegmentExpectations, SourceLabelMap,
+};
 
 /// Policy fields explicitly covered by the observed source scope
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
@@ -10,8 +12,9 @@ pub(super) struct PolicyCoverage {
     any: u16,
     all: u16,
     matched_source: bool,
-    multiple_matched_sources: bool,
-    all_have_stp_root_advertisements: bool,
+    expected_stp_root_sources: usize,
+    all_expected_stp_root_have_advertisements: bool,
+    has_macsec_protocol_policy: bool,
 }
 
 impl PolicyCoverage {
@@ -57,35 +60,56 @@ impl PolicyCoverage {
     /// Add every explicit field represented by one borrowed segment
     fn include_segment(&mut self, segment: &SegmentExpectations, has_stp_root: bool) {
         let mut fields = 0_u16;
-        if segment.allowed_vlans.is_some() {
-            fields |= PolicyRequirement::AllowedVlans.mask();
+        for (present, req) in [
+            (
+                segment.allowed_vlans.is_some(),
+                PolicyRequirement::AllowedVlans,
+            ),
+            (
+                segment.require_8021x == Some(true),
+                PolicyRequirement::Dot1xRequired,
+            ),
+            (
+                segment.lldp != Disposition::Unspecified,
+                PolicyRequirement::LldpVisibility,
+            ),
+            (
+                segment.priority_tagged != Disposition::Unspecified,
+                PolicyRequirement::PriorityTaggedFrames,
+            ),
+            (
+                segment.stp_endpoint != Disposition::Unspecified,
+                PolicyRequirement::StpEndpointVisibility,
+            ),
+            (
+                segment.untagged != Disposition::Unspecified,
+                PolicyRequirement::UntaggedFrames,
+            ),
+            (
+                segment.max_vlan_depth.is_some(),
+                PolicyRequirement::MaximumVlanDepth,
+            ),
+            (
+                segment.expected_stp_bridge.is_some(),
+                PolicyRequirement::ExpectedStpRoot,
+            ),
+            (
+                !segment.protocols.is_empty(),
+                PolicyRequirement::ProtocolPolicy,
+            ),
+            (
+                !segment.isolation_from.is_empty() || !segment.allow_to.is_empty(),
+                PolicyRequirement::SegmentationPaths,
+            ),
+        ] {
+            if present {
+                fields |= req.mask();
+            }
         }
-        if segment.require_8021x == Some(true) {
-            fields |= PolicyRequirement::Dot1xRequired.mask();
-        }
-        if segment.lldp != Disposition::Unspecified {
-            fields |= PolicyRequirement::LldpVisibility.mask();
-        }
-        if segment.priority_tagged != Disposition::Unspecified {
-            fields |= PolicyRequirement::PriorityTaggedFrames.mask();
-        }
-        if segment.stp_endpoint != Disposition::Unspecified {
-            fields |= PolicyRequirement::StpEndpointVisibility.mask();
-        }
-        if segment.untagged != Disposition::Unspecified {
-            fields |= PolicyRequirement::UntaggedFrames.mask();
-        }
-        if segment.max_vlan_depth.is_some() {
-            fields |= PolicyRequirement::MaximumVlanDepth.mask();
-        }
-        if segment.expected_stp_bridge.is_some() {
-            fields |= PolicyRequirement::ExpectedStpRoot.mask();
-        }
-        if !segment.protocols.is_empty() {
-            fields |= PolicyRequirement::ProtocolPolicy.mask();
-        }
-        if !segment.isolation_from.is_empty() || !segment.allow_to.is_empty() {
-            fields |= PolicyRequirement::SegmentationPaths.mask();
+        if segment.protocols.contains_key(&Protocol::Macsec)
+            || segment.protocols.contains_key(&Protocol::Mka)
+        {
+            self.has_macsec_protocol_policy = true;
         }
         self.include_fields(fields, has_stp_root);
     }
@@ -116,12 +140,18 @@ impl PolicyCoverage {
         self.any |= fields;
         if self.matched_source {
             self.all &= fields;
-            self.all_have_stp_root_advertisements &= has_stp_root;
-            self.multiple_matched_sources = true;
         } else {
             self.all = fields;
-            self.all_have_stp_root_advertisements = has_stp_root;
             self.matched_source = true;
+        }
+        // Only segments that assert an expected STP root require root-bearing BPDUs
+        if fields & PolicyRequirement::ExpectedStpRoot.mask() != 0 {
+            if self.expected_stp_root_sources == 0 {
+                self.all_expected_stp_root_have_advertisements = has_stp_root;
+            } else {
+                self.all_expected_stp_root_have_advertisements &= has_stp_root;
+            }
+            self.expected_stp_root_sources += 1;
         }
     }
 
@@ -137,15 +167,21 @@ impl PolicyCoverage {
         self.matched_source && self.all & requirement.mask() != 0
     }
 
-    /// Return whether every matched source supplied a root-bearing advertisement
+    /// Return whether every source with an expected-STP-root policy supplied a root advertisement
     #[must_use]
-    pub(super) const fn all_have_stp_root_advertisements(self) -> bool {
-        self.matched_source && self.all_have_stp_root_advertisements
+    pub(super) const fn all_expected_stp_root_have_advertisements(self) -> bool {
+        self.expected_stp_root_sources > 0 && self.all_expected_stp_root_have_advertisements
     }
 
-    /// Return whether more than one source contributed to policy coverage
+    /// Return whether more than one source asserts an expected-STP-root policy
     #[must_use]
-    pub(super) const fn has_multiple_sources(self) -> bool {
-        self.multiple_matched_sources
+    pub(super) const fn has_multiple_expected_stp_root_sources(self) -> bool {
+        self.expected_stp_root_sources > 1
+    }
+
+    /// Return whether any matched segment explicitly configures `MACsec` or MKA policy
+    #[must_use]
+    pub(super) const fn has_macsec_protocol_policy(self) -> bool {
+        self.has_macsec_protocol_policy
     }
 }

@@ -3,21 +3,10 @@ use l2_audit::{
     StpObservation, VlanObservation, assess, infer_port_role,
 };
 
-const fn interface() -> InterfaceObservation {
+fn interface() -> InterfaceObservation {
     InterfaceObservation {
-        section: 2,
-        index: 7,
         frames: 10,
-        macs: Vec::new(),
-        vlans: Vec::new(),
-        untagged_packet: None,
-        neighbors: Vec::new(),
-        protocols: Vec::new(),
-        identities: Vec::new(),
-        stp_frames: 0,
-        stp_packet: None,
-        stp: Vec::new(),
-        misconfigurations: Vec::new(),
+        ..crate::blank_interface(2, 7)
     }
 }
 

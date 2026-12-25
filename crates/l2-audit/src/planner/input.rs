@@ -54,6 +54,7 @@ impl PlannerInput {
     pub fn from_interfaces(interfaces: &[InterfaceObservation]) -> Self {
         let mut input = Self::new();
         input.sources.clear();
+        input.capture_available = !interfaces.is_empty();
         for interface in interfaces {
             input.sources.insert(InterfaceId {
                 section: interface.section,

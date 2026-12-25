@@ -3,17 +3,17 @@
 use crate::{
     BridgeIdentity, InterfaceObservation, Neighbor, ProtocolIdentityObservation,
     ProtocolObservation, ResourceLimit, ResourceLimitStatus, StpObservation, VlanObservation,
+    model::VlanStack,
 };
 use l2_capture::VlanAuxData;
 use l2_codecs::{LldpFrame, StpFrame};
 use l2_core::{EthernetFrame, VlanTag};
 use l2_discovery::{Fingerprint, IdentityRole, NetworkAddress, Protocol, ProtocolIdentity};
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{HashMap, HashSet};
 
-type VlanTags = Vec<(u16, u16)>;
-type VlanKey = (u32, u32, VlanTags);
+type VlanKey = (u32, u32, VlanStack);
 
-#[derive(Clone, Debug, Eq, Ord, PartialEq, PartialOrd)]
+#[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
 struct IdentityKey {
     section: u32,
     interface: u32,
@@ -22,7 +22,7 @@ struct IdentityKey {
     source_mac: [u8; 6],
     claimed_mac: Option<[u8; 6]>,
     address: Option<NetworkAddress>,
-    vlan_tags: VlanTags,
+    vlan_tags: VlanStack,
     vlan_aux: Option<(u16, u16)>,
 }
 
@@ -38,13 +38,13 @@ pub struct InventoryTracker {
     protocol_identities: usize,
     stp_transitions: usize,
     vlan_contexts: usize,
-    mac_keys: BTreeSet<(u32, u32, [u8; 6])>,
-    vlan_keys: BTreeSet<VlanKey>,
-    identity_indexes: BTreeMap<IdentityKey, usize>,
+    mac_keys: HashSet<(u32, u32, [u8; 6])>,
+    vlan_keys: HashSet<VlanKey>,
+    identity_indexes: HashMap<IdentityKey, usize>,
 }
 
 impl InventoryTracker {
-    pub const fn new(
+    pub fn new(
         max_mac_facts: usize,
         max_vlan_contexts: usize,
         max_neighbors: usize,
@@ -62,55 +62,10 @@ impl InventoryTracker {
             protocol_identities: 0,
             stp_transitions: 0,
             vlan_contexts: 0,
-            mac_keys: BTreeSet::new(),
-            vlan_keys: BTreeSet::new(),
-            identity_indexes: BTreeMap::new(),
+            mac_keys: HashSet::new(),
+            vlan_keys: HashSet::new(),
+            identity_indexes: HashMap::new(),
         }
-    }
-
-    fn reserve_mac(&mut self, status: &mut ResourceLimitStatus) -> bool {
-        reserve(
-            &mut self.mac_facts,
-            self.max_mac_facts,
-            status,
-            ResourceLimit::MacFacts,
-        )
-    }
-
-    fn reserve_neighbor(&mut self, status: &mut ResourceLimitStatus) -> bool {
-        reserve(
-            &mut self.neighbors,
-            self.max_neighbors,
-            status,
-            ResourceLimit::Neighbors,
-        )
-    }
-
-    fn reserve_stp_transition(&mut self, status: &mut ResourceLimitStatus) -> bool {
-        reserve(
-            &mut self.stp_transitions,
-            self.max_stp_transitions,
-            status,
-            ResourceLimit::StpTransitions,
-        )
-    }
-
-    fn reserve_protocol_identity(&mut self, status: &mut ResourceLimitStatus) -> bool {
-        reserve(
-            &mut self.protocol_identities,
-            self.max_protocol_identities,
-            status,
-            ResourceLimit::ProtocolIdentities,
-        )
-    }
-
-    fn reserve_vlan(&mut self, status: &mut ResourceLimitStatus) -> bool {
-        reserve(
-            &mut self.vlan_contexts,
-            self.max_vlan_contexts,
-            status,
-            ResourceLimit::VlanContexts,
-        )
     }
 }
 
@@ -145,22 +100,32 @@ pub fn ethernet(
     let scope = (interface.section, interface.index);
     // MAC and VLAN facts are independent observations from the same valid frame
     let mac_key = (scope.0, scope.1, frame.source);
-    if !tracker.mac_keys.contains(&mac_key) && tracker.reserve_mac(status) {
+    if !tracker.mac_keys.contains(&mac_key)
+        && reserve(
+            &mut tracker.mac_facts,
+            tracker.max_mac_facts,
+            status,
+            ResourceLimit::MacFacts,
+        )
+    {
         tracker.mac_keys.insert(mac_key);
         interface.macs.push(mac(frame.source));
         changed = true;
     }
     if !frame.vlan_tags.is_empty() {
-        let tags: Vec<_> = frame
-            .vlan_tags
-            .iter()
-            .map(|tag| (tag.tpid, tag.tci))
-            .collect();
-        let vlan_key = (scope.0, scope.1, tags.clone());
-        if !tracker.vlan_keys.contains(&vlan_key) && tracker.reserve_vlan(status) {
+        let tags = VlanStack::from_iter(frame.vlan_tags.iter().map(|tag| (tag.tpid, tag.tci)));
+        let vlan_key = (scope.0, scope.1, tags);
+        if !tracker.vlan_keys.contains(&vlan_key)
+            && reserve(
+                &mut tracker.vlan_contexts,
+                tracker.max_vlan_contexts,
+                status,
+                ResourceLimit::VlanContexts,
+            )
+        {
             tracker.vlan_keys.insert(vlan_key);
             interface.vlans.push(VlanObservation {
-                tags,
+                tags: tags.to_vec(),
                 packet: sequence,
             });
             changed = true;
@@ -196,28 +161,40 @@ pub fn lldp(
         (Some(name), None) => name.value,
         _ => &[],
     };
-    if let Some(neighbor) = interface
+    // Neighbors stay sorted by (chassis_id, port_id), enabling O(log N) lookup
+    match interface
         .neighbors
-        .iter_mut()
-        .find(|n| n.chassis_id == chassis && n.port_id == port)
+        .binary_search_by(|n| (n.chassis_id.as_slice(), n.port_id.as_slice()).cmp(&(chassis, port)))
     {
-        if neighbor.system_name == name {
-            return false;
+        Ok(index) => {
+            let Some(neighbor) = interface.neighbors.get_mut(index) else {
+                return false;
+            };
+            if neighbor.system_name == name {
+                return false;
+            }
+            neighbor.system_name = name.to_vec();
+            neighbor.packet = sequence;
         }
-        neighbor.system_name = name.to_vec();
-        neighbor.packet = sequence;
-    } else if tracker.reserve_neighbor(status) {
-        interface.neighbors.push(Neighbor {
-            chassis_id: chassis.to_vec(),
-            port_id: port.to_vec(),
-            system_name: name.to_vec(),
-            packet: sequence,
-        });
-        interface.neighbors.sort_by(|left, right| {
-            (&left.chassis_id, &left.port_id).cmp(&(&right.chassis_id, &right.port_id))
-        });
-    } else {
-        return false;
+        Err(index) => {
+            if !reserve(
+                &mut tracker.neighbors,
+                tracker.max_neighbors,
+                status,
+                ResourceLimit::Neighbors,
+            ) {
+                return false;
+            }
+            interface.neighbors.insert(
+                index,
+                Neighbor {
+                    chassis_id: chassis.to_vec(),
+                    port_id: port.to_vec(),
+                    system_name: name.to_vec(),
+                    packet: sequence,
+                },
+            );
+        }
     }
     true
 }
@@ -255,6 +232,7 @@ pub fn protocol_identity(
     tracker: &mut InventoryTracker,
     status: &mut ResourceLimitStatus,
 ) -> bool {
+    let vlan_tags = VlanStack::from_iter(vlan_context.0.iter().map(|tag| (tag.tpid, tag.tci)));
     // Identity keys retain source and VLAN scope to avoid cross-segment merging
     let key = IdentityKey {
         section: interface.section,
@@ -264,11 +242,7 @@ pub fn protocol_identity(
         source_mac: identity.source_mac,
         claimed_mac: identity.claimed_mac,
         address: identity.address,
-        vlan_tags: vlan_context
-            .0
-            .iter()
-            .map(|tag| (tag.tpid, tag.tci))
-            .collect(),
+        vlan_tags,
         vlan_aux: vlan_context.1.map(|tag| (tag.tpid, tag.tci)),
     };
     if let Some(index) = tracker.identity_indexes.get(&key) {
@@ -277,7 +251,12 @@ pub fn protocol_identity(
         }
         return false;
     }
-    if !tracker.reserve_protocol_identity(status) {
+    if !reserve(
+        &mut tracker.protocol_identities,
+        tracker.max_protocol_identities,
+        status,
+        ResourceLimit::ProtocolIdentities,
+    ) {
         return false;
     }
     let index = interface.identities.len();
@@ -287,7 +266,7 @@ pub fn protocol_identity(
         source_mac: mac(identity.source_mac),
         claimed_mac: identity.claimed_mac.map(mac),
         address: identity.address,
-        vlan_tags: key.vlan_tags.clone(),
+        vlan_tags: vlan_tags.to_vec(),
         vlan_aux: key.vlan_aux,
         frames: 1,
         packet: sequence,
@@ -326,12 +305,15 @@ pub fn sort_interfaces(interfaces: &mut [InterfaceObservation]) {
                     right.vlan_aux,
                 ))
         });
+        interface.misconfigurations.sort_by(|left, right| {
+            (left.kind, &left.detail, left.packet).cmp(&(right.kind, &right.detail, right.packet))
+        });
     }
 }
 
 pub fn stp(
     interface: &mut InterfaceObservation,
-    frame: StpFrame<'_>,
+    frame: &StpFrame<'_>,
     sequence: u64,
     untagged: bool,
     tracker: &mut InventoryTracker,
@@ -360,7 +342,12 @@ pub fn stp(
         previous.frames += 1;
         return changed;
     }
-    if !tracker.reserve_stp_transition(status) {
+    if !reserve(
+        &mut tracker.stp_transitions,
+        tracker.max_stp_transitions,
+        status,
+        ResourceLimit::StpTransitions,
+    ) {
         return changed;
     }
     interface.stp.push(StpObservation {

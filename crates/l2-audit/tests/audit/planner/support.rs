@@ -17,21 +17,11 @@ pub fn entry<'a>(plan: &'a CheckPlan, check_id: &str) -> Result<&'a PlanEntry, B
 }
 
 // A small source with no protocol facts is enough for policy scope tests
-pub const fn interface(index: u32) -> InterfaceObservation {
+pub fn interface(index: u32) -> InterfaceObservation {
     InterfaceObservation {
-        section: 0,
-        index,
         frames: 1,
-        macs: Vec::new(),
-        vlans: Vec::new(),
         untagged_packet: Some(1),
-        neighbors: Vec::new(),
-        protocols: Vec::new(),
-        identities: Vec::new(),
-        stp_frames: 0,
-        stp_packet: None,
-        stp: Vec::new(),
-        misconfigurations: Vec::new(),
+        ..crate::blank_interface(0, index)
     }
 }
 

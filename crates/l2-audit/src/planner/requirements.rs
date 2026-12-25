@@ -32,13 +32,17 @@ pub(super) fn resource_available(
     requirement: Requirement,
     input: &PlannerInput,
     policy_coverage: PolicyCoverage,
+    requires_stp_root_policy: bool,
 ) -> bool {
     match requirement {
         Requirement::Capability(capability) => input.capabilities.contains(&capability),
         Requirement::AgentsAtLeast(required) => input.agent_count() >= required,
         Requirement::Capture => input.capture_available(),
         Requirement::Policy(field) => policy_coverage.contains_all(field),
-        Requirement::StpRootAdvertisement => policy_coverage.all_have_stp_root_advertisements(),
+        Requirement::StpRootAdvertisement if requires_stp_root_policy => {
+            policy_coverage.all_expected_stp_root_have_advertisements()
+        }
+        Requirement::StpRootAdvertisement => input.stp_root_advertisement(),
         Requirement::Observed(_) | Requirement::DiscoveryHint(_) => true,
     }
 }
@@ -47,6 +51,7 @@ pub(super) fn resource_available(
 pub(super) fn resource_requirement_label(
     requirement: Requirement,
     policy_coverage: PolicyCoverage,
+    requires_stp_root_policy: bool,
 ) -> String {
     if let Requirement::Policy(field) = requirement
         && policy_coverage.contains_any(field)
@@ -55,8 +60,9 @@ pub(super) fn resource_requirement_label(
         return format!("{} for every matched source", policy_label(field));
     }
     if requirement == Requirement::StpRootAdvertisement
-        && policy_coverage.has_multiple_sources()
-        && !policy_coverage.all_have_stp_root_advertisements()
+        && requires_stp_root_policy
+        && policy_coverage.has_multiple_expected_stp_root_sources()
+        && !policy_coverage.all_expected_stp_root_have_advertisements()
     {
         return format!("{requirement} from every matched source");
     }
@@ -137,9 +143,7 @@ fn standard_relevance(
                 })
         }
         Protocol::Lacp => input.port_roles().contains(&PortRole::AggregatedLink),
-        Protocol::Macsec | Protocol::Mka => {
-            policy_coverage.contains_any(PolicyRequirement::ProtocolPolicy)
-        }
+        Protocol::Macsec | Protocol::Mka => policy_coverage.has_macsec_protocol_policy(),
         Protocol::Lldp
         | Protocol::Cdp
         | Protocol::Vtp

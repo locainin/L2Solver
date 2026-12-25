@@ -50,13 +50,12 @@ fn evaluate_allowed_vlans(
     policy: &ResolvedExpectations,
     findings: &mut Findings,
 ) {
-    let disallowed = vlan
-        .vids()
-        .filter_map(|vid| match vid {
-            Vid::Vlan(value) => Some(value.get()),
-            Vid::PriorityTagged | Vid::Reserved => None,
-        })
-        .any(|id| !policy.allowed_vlans.contains(&id));
+    let disallowed = vlan.vids().any(|vid| match vid {
+        Vid::Vlan(value) => !policy.allowed_vlans.contains(&value.get()),
+        // Reserved VID 4095 is never a valid allowed VLAN and must fail closed
+        Vid::Reserved => true,
+        Vid::PriorityTagged => false,
+    });
     if !policy.has_allowed_vlan_policy() || !disallowed {
         return;
     }

@@ -3,7 +3,7 @@ use l2_audit::{ForensicReport, ForensicScope, ForensicTracker, ResourceLimitStat
 use l2_capture::{CapturedFrame, InterfaceId};
 use l2_discovery::link::decode_network_frame;
 
-#[path = "../../../../../tests/fixtures/cooked.rs"]
+#[path = "../../../../../../tests/fixtures/cooked.rs"]
 mod fixture;
 use fixture::cooked;
 

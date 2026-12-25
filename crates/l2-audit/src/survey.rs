@@ -3,8 +3,8 @@
 use crate::{
     AssessmentProfile, AuditError, EvidenceLocator, EvidenceRef, InterfaceObservation,
     LinuxInterfaceEvidence, PacketEvidence, PlannerInput, Policy, Quality, Report, ResourceLimit,
-    ResourceLimitStatus, SourceLabelMap, assess_with_input, assess_with_input_and_source_labels,
-    forensics::ForensicTracker, inventory,
+    ResourceLimitStatus, SourceLabelMap, assess_with_input,
+    assessment::assess_validated_with_source_labels, forensics::ForensicTracker, inventory,
 };
 use l2_capture::{CaptureLocator, CaptureTimestamp, CapturedFrame};
 use l2_codecs::{StpError, Validity};
@@ -55,130 +55,92 @@ impl Default for SurveyLimits {
         }
     }
 }
+macro_rules! limit_setter {
+    ($(#[$meta:meta])* $method:ident, $field:ident, $max:ident, $msg:literal) => {
+        $(#[$meta])*
+        /// # Errors
+        /// Rejects zero or a value above the absolute process ceiling
+        pub const fn $method(mut self, limit: usize) -> Result<Self, AuditError> {
+            if limit == 0 || limit > $max {
+                return Err(AuditError::InvalidLimit($msg));
+            }
+            self.$field = limit;
+            Ok(self)
+        }
+    };
+}
+
 impl SurveyLimits {
-    /// Bound retained DNS message layouts independently of lightweight relationships
-    /// # Errors
-    /// Rejects zero or a value above the absolute process ceiling
-    pub const fn with_dns_messages(mut self, limit: usize) -> Result<Self, AuditError> {
-        if limit == 0 || limit > ABSOLUTE_MAX_DNS_MESSAGES {
-            return Err(AuditError::InvalidLimit("DNS messages must be in 1..=4096"));
-        }
-        self.dns_messages = limit;
-        Ok(self)
-    }
-
-    /// Set the shared ceiling for communication, ARP, change, and trailing-data records
-    /// # Errors
-    /// Rejects zero or a value above the absolute process ceiling
-    pub const fn with_forensic_records(mut self, limit: usize) -> Result<Self, AuditError> {
-        if limit == 0 || limit > ABSOLUTE_MAX_FORENSIC_RECORDS {
-            return Err(AuditError::InvalidLimit(
-                "forensic records must be in 1..=65536",
-            ));
-        }
-        self.forensic_records = limit;
-        Ok(self)
-    }
-
-    /// Set the maximum number of distinct source-MAC facts
-    /// # Errors
-    /// Rejects zero or a value above the absolute process ceiling
-    pub const fn with_mac_facts(mut self, limit: usize) -> Result<Self, AuditError> {
-        if limit == 0 || limit > ABSOLUTE_MAX_MAC_FACTS {
-            return Err(AuditError::InvalidLimit("MAC facts must be in 1..=65536"));
-        }
-        self.mac_facts = limit;
-        Ok(self)
-    }
-
-    /// Set the maximum number of distinct VLAN-stack contexts
-    /// # Errors
-    /// Rejects zero or a value above the absolute process ceiling
-    pub const fn with_vlan_contexts(mut self, limit: usize) -> Result<Self, AuditError> {
-        if limit == 0 || limit > ABSOLUTE_MAX_VLAN_CONTEXTS {
-            return Err(AuditError::InvalidLimit(
-                "VLAN contexts must be in 1..=4096",
-            ));
-        }
-        self.vlan_contexts = limit;
-        Ok(self)
-    }
-
-    /// Set the maximum number of distinct LLDP neighbors
-    /// # Errors
-    /// Rejects zero or a value above the absolute process ceiling
-    pub const fn with_neighbors(mut self, limit: usize) -> Result<Self, AuditError> {
-        if limit == 0 || limit > ABSOLUTE_MAX_NEIGHBORS {
-            return Err(AuditError::InvalidLimit("neighbors must be in 1..=4096"));
-        }
-        self.neighbors = limit;
-        Ok(self)
-    }
-
-    /// Set the maximum number of distinct protocol identity claims
-    /// # Errors
-    /// Rejects zero or a value above the absolute process ceiling
-    pub const fn with_protocol_identities(mut self, limit: usize) -> Result<Self, AuditError> {
-        if limit == 0 || limit > ABSOLUTE_MAX_PROTOCOL_IDENTITIES {
-            return Err(AuditError::InvalidLimit(
-                "protocol identities must be in 1..=65536",
-            ));
-        }
-        self.protocol_identities = limit;
-        Ok(self)
-    }
-
-    /// Set the maximum number of retained STP root transitions
-    /// # Errors
-    /// Rejects zero or a value above the absolute process ceiling
-    pub const fn with_stp_transitions(mut self, limit: usize) -> Result<Self, AuditError> {
-        if limit == 0 || limit > ABSOLUTE_MAX_STP_TRANSITIONS {
-            return Err(AuditError::InvalidLimit(
-                "STP transitions must be in 1..=10000",
-            ));
-        }
-        self.stp_transitions = limit;
-        Ok(self)
-    }
-
-    /// Set the maximum number of hashed evidence references
-    /// # Errors
-    /// Rejects zero or a value above the absolute process ceiling
-    pub const fn with_evidence_references(mut self, limit: usize) -> Result<Self, AuditError> {
-        if limit == 0 || limit > ABSOLUTE_MAX_EVIDENCE_REFS {
-            return Err(AuditError::InvalidLimit(
-                "evidence references must be in 1..=262144",
-            ));
-        }
-        self.evidence_references = limit;
-        Ok(self)
-    }
-
-    /// Set the maximum number of embedded raw packets
-    /// # Errors
-    /// Rejects zero or a value above the absolute process ceiling
-    pub const fn with_embedded_packets(mut self, limit: usize) -> Result<Self, AuditError> {
-        if limit == 0 || limit > ABSOLUTE_MAX_EMBEDDED_PACKETS {
-            return Err(AuditError::InvalidLimit(
-                "embedded packets must be in 1..=4096",
-            ));
-        }
-        self.embedded_packets = limit;
-        Ok(self)
-    }
-
-    /// Set the maximum total bytes retained in embedded raw packets
-    /// # Errors
-    /// Rejects zero or a value above the absolute process ceiling
-    pub const fn with_embedded_bytes(mut self, limit: usize) -> Result<Self, AuditError> {
-        if limit == 0 || limit > ABSOLUTE_MAX_EMBEDDED_BYTES {
-            return Err(AuditError::InvalidLimit(
-                "embedded bytes must be in 1..=67108864",
-            ));
-        }
-        self.embedded_bytes = limit;
-        Ok(self)
-    }
+    limit_setter!(
+        /// Bound retained DNS message layouts independently of lightweight relationships
+        with_dns_messages,
+        dns_messages,
+        ABSOLUTE_MAX_DNS_MESSAGES,
+        "DNS messages must be in 1..=4096"
+    );
+    limit_setter!(
+        /// Set the shared ceiling for communication, ARP, change, and trailing-data records
+        with_forensic_records,
+        forensic_records,
+        ABSOLUTE_MAX_FORENSIC_RECORDS,
+        "forensic records must be in 1..=65536"
+    );
+    limit_setter!(
+        /// Set the maximum number of distinct source-MAC facts
+        with_mac_facts,
+        mac_facts,
+        ABSOLUTE_MAX_MAC_FACTS,
+        "MAC facts must be in 1..=65536"
+    );
+    limit_setter!(
+        /// Set the maximum number of distinct VLAN-stack contexts
+        with_vlan_contexts,
+        vlan_contexts,
+        ABSOLUTE_MAX_VLAN_CONTEXTS,
+        "VLAN contexts must be in 1..=4096"
+    );
+    limit_setter!(
+        /// Set the maximum number of distinct LLDP neighbors
+        with_neighbors,
+        neighbors,
+        ABSOLUTE_MAX_NEIGHBORS,
+        "neighbors must be in 1..=4096"
+    );
+    limit_setter!(
+        /// Set the maximum number of distinct protocol identity claims
+        with_protocol_identities,
+        protocol_identities,
+        ABSOLUTE_MAX_PROTOCOL_IDENTITIES,
+        "protocol identities must be in 1..=65536"
+    );
+    limit_setter!(
+        /// Set the maximum number of retained STP root transitions
+        with_stp_transitions,
+        stp_transitions,
+        ABSOLUTE_MAX_STP_TRANSITIONS,
+        "STP transitions must be in 1..=10000"
+    );
+    limit_setter!(
+        /// Set the maximum number of hashed evidence references
+        with_evidence_references,
+        evidence_references,
+        ABSOLUTE_MAX_EVIDENCE_REFS,
+        "evidence references must be in 1..=262144"
+    );
+    limit_setter!(
+        /// Set the maximum number of embedded raw packets
+        with_embedded_packets,
+        embedded_packets,
+        ABSOLUTE_MAX_EMBEDDED_PACKETS,
+        "embedded packets must be in 1..=4096"
+    );
+    limit_setter!(
+        /// Set the maximum total bytes retained in embedded raw packets
+        with_embedded_bytes,
+        embedded_bytes,
+        ABSOLUTE_MAX_EMBEDDED_BYTES,
+        "embedded bytes must be in 1..=67108864"
+    );
 }
 
 pub struct Survey {
@@ -329,21 +291,9 @@ impl Survey {
                 index: interface.index,
             })
             .collect();
-        let assessment = if policy.uses_stable_fields() {
-            let labels = labels.ok_or(AuditError::SourceMapping(
-                crate::SourceLabelMapError::MissingMapping,
-            ))?;
+        let assessment = if let Some(labels) = labels {
             policy.validate_source_mapping(labels, &source_ids)?;
-            assess_with_input_and_source_labels(
-                &interfaces,
-                policy,
-                &self.quality,
-                &planner_input,
-                labels,
-            )?
-        } else if let Some(labels) = labels {
-            policy.validate_source_mapping(labels, &source_ids)?;
-            assess_with_input_and_source_labels(
+            assess_validated_with_source_labels(
                 &interfaces,
                 policy,
                 &self.quality,
@@ -507,9 +457,56 @@ fn collect_decoded(
             }
         }
     }
-    changed |= crate::misconfigurations::collect(interface, frame, fingerprint, sequence, limits);
+    // Decode STP once so both inventory and misconfiguration checks reuse it
+    let decoded_stp = decode_stp_candidate(frame, quality, &mut changed);
+    changed |= crate::misconfigurations::collect(
+        interface,
+        frame,
+        fingerprint,
+        decoded_stp.as_ref(),
+        sequence,
+        limits,
+    );
     changed |= collect_lldp(interface, frame, sequence, quality, tracker, limits);
-    changed | collect_stp(interface, frame, sequence, quality, tracker, limits)
+    if let Some(stp) = decoded_stp {
+        changed |= inventory::stp(
+            interface,
+            &stp,
+            sequence,
+            frame.vlan_tags.is_empty(),
+            tracker,
+            limits,
+        );
+    }
+    changed
+}
+
+fn decode_stp_candidate<'a>(
+    frame: &l2_core::EthernetFrame<'a>,
+    quality: &mut Quality,
+    changed: &mut bool,
+) -> Option<l2_codecs::StpFrame<'a>> {
+    if !matches!(frame.field, FrameField::Length(_))
+        || !frame.payload.starts_with(&[0x42, 0x42, 0x03])
+    {
+        return None;
+    }
+    match l2_codecs::decode_stp(frame.payload) {
+        Ok(stp) => Some(stp),
+        Err(
+            StpError::UnsupportedVersion { .. }
+            | StpError::UnsupportedType { .. }
+            | StpError::UnsupportedExtension { .. },
+        ) => {
+            quality.unsupported_stp += 1;
+            *changed |= quality.unsupported_stp == 1;
+            None
+        }
+        Err(_) => {
+            quality.malformed += 1;
+            None
+        }
+    }
 }
 
 fn collect_lldp(
@@ -537,43 +534,6 @@ fn collect_lldp(
             let first = !limits.is_reached(ResourceLimit::LldpTlvs);
             limits.mark(ResourceLimit::LldpTlvs);
             first
-        }
-        Err(_) => {
-            quality.malformed += 1;
-            false
-        }
-    }
-}
-
-fn collect_stp(
-    interface: &mut InterfaceObservation,
-    frame: &l2_core::EthernetFrame<'_>,
-    sequence: u64,
-    quality: &mut Quality,
-    tracker: &mut inventory::InventoryTracker,
-    limits: &mut ResourceLimitStatus,
-) -> bool {
-    if !matches!(frame.field, FrameField::Length(_))
-        || !frame.payload.starts_with(&[0x42, 0x42, 0x03])
-    {
-        return false;
-    }
-    match l2_codecs::decode_stp(frame.payload) {
-        Ok(stp) => inventory::stp(
-            interface,
-            stp,
-            sequence,
-            frame.vlan_tags.is_empty(),
-            tracker,
-            limits,
-        ),
-        Err(
-            StpError::UnsupportedVersion { .. }
-            | StpError::UnsupportedType { .. }
-            | StpError::UnsupportedExtension { .. },
-        ) => {
-            quality.unsupported_stp += 1;
-            quality.unsupported_stp == 1
         }
         Err(_) => {
             quality.malformed += 1;

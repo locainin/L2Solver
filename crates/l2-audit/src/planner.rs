@@ -8,7 +8,10 @@ mod requirements;
 mod types;
 
 pub use input::{PlannerError, PlannerInput};
-pub use plan::{catalog, plan_passive, plan_passive_with_source_labels};
+pub use plan::{
+    catalog, plan_passive, plan_passive_validated_with_source_labels,
+    plan_passive_with_source_labels,
+};
 pub use types::{
     AssessmentProfile, Capability, CheckCategory, CheckDescriptor, CheckPlan, CleanupPolicy,
     PlanEntry, PolicyRequirement, Recommendation, Requirement, RequirementKind, RiskClass,

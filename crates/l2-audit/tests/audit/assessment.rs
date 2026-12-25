@@ -10,19 +10,10 @@ mod limits;
 
 fn interface() -> InterfaceObservation {
     InterfaceObservation {
-        section: 0,
-        index: 0,
         frames: 4,
         macs: vec!["00:11:22:33:44:55".into()],
-        vlans: Vec::new(),
         untagged_packet: Some(1),
-        neighbors: Vec::new(),
-        protocols: Vec::new(),
-        identities: Vec::new(),
-        stp_frames: 0,
-        stp_packet: None,
-        stp: Vec::new(),
-        misconfigurations: Vec::new(),
+        ..crate::blank_interface(0, 0)
     }
 }
 

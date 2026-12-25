@@ -1,18 +1,23 @@
 use super::{
-    ArpBindingChange, ArpObservation, ForensicScope,
+    ArpBindingChange, ArpObservation,
+    model::ScopeKey,
     tracker::{ForensicTracker, PacketCount},
 };
 use crate::{ResourceLimit, ResourceLimitStatus, inventory};
 use l2_core::EthernetFrame;
 use l2_discovery::{ArpPacket, IpPacket, NetworkAddress};
 
-pub(super) type BindingKey = (ForensicScope, NetworkAddress);
+pub(super) type BindingKey = (ScopeKey, NetworkAddress);
 
-#[derive(Clone, Debug, Eq, Ord, PartialEq, PartialOrd)]
+#[derive(Clone, Copy, Debug, Eq, Hash, Ord, PartialEq, PartialOrd)]
 pub(super) struct ArpKey {
-    scope: ForensicScope,
+    scope: ScopeKey,
     source_mac: [u8; 6],
-    arp: ArpPacket,
+    operation: u16,
+    sender_mac: [u8; 6],
+    sender_ip: [u8; 4],
+    target_mac: [u8; 6],
+    target_ip: [u8; 4],
 }
 
 pub(super) struct BindingState {
@@ -24,21 +29,26 @@ pub(super) struct BindingState {
 impl ForensicTracker {
     pub(super) fn arp(
         &mut self,
-        scope: &ForensicScope,
+        scope: ScopeKey,
         frame: &EthernetFrame<'_>,
         arp: ArpPacket,
         packet: u64,
+        can_reference: bool,
         status: &mut ResourceLimitStatus,
     ) -> bool {
         let key = ArpKey {
-            scope: scope.clone(),
+            scope,
             source_mac: frame.source,
-            arp,
+            operation: arp.operation,
+            sender_mac: arp.sender_mac,
+            sender_ip: arp.sender_ip,
+            target_mac: arp.target_mac,
+            target_ip: arp.target_ip,
         };
         let mut changed = if let Some(count) = self.arp_observations.get_mut(&key) {
             count.frames += 1;
             false
-        } else if self.reserve(status) {
+        } else if self.try_reserve_new(can_reference, status) {
             self.arp_observations
                 .insert(key, PacketCount { frames: 1, packet });
             true
@@ -46,31 +56,32 @@ impl ForensicTracker {
             return false;
         };
         if arp.is_binding_claim() && scope.supports_binding_comparison() {
-            changed |= self.binding(scope, arp, packet, status);
+            changed |= self.binding(scope, arp, packet, can_reference, status);
         }
         changed
     }
 
     fn binding(
         &mut self,
-        scope: &ForensicScope,
+        scope: ScopeKey,
         arp: ArpPacket,
         packet: u64,
+        can_reference: bool,
         status: &mut ResourceLimitStatus,
     ) -> bool {
-        let key = (scope.clone(), NetworkAddress::Ipv4(arp.sender_ip));
+        let key = (scope, NetworkAddress::Ipv4(arp.sender_ip));
         let pending_change = if let Some(previous) = self.bindings.get(&key) {
             if previous.mac == arp.sender_mac {
                 return false;
             }
             let previous_mac = previous.mac;
             let previous_packet = previous.packet;
-            if !self.reserve(status) {
+            if !self.try_reserve_new(can_reference, status) {
                 return false;
             }
             let index = self.arp_changes.len();
             self.arp_changes.push(ArpBindingChange {
-                scope: scope.clone(),
+                scope: scope.into_scope(),
                 address: key.1,
                 previous_mac: inventory::mac(previous_mac),
                 claimed_mac: inventory::mac(arp.sender_mac),
@@ -79,6 +90,8 @@ impl ForensicTracker {
                 followup_packet: None,
             });
             Some(index)
+        } else if status.is_reached(ResourceLimit::ForensicRecords) {
+            return false;
         } else {
             // The first claim establishes an observed starting point, not a change
             None
@@ -96,20 +109,25 @@ impl ForensicTracker {
 
     pub(super) fn followup(
         &mut self,
-        scope: &ForensicScope,
+        scope: ScopeKey,
         frame: &EthernetFrame<'_>,
         ip: IpPacket<'_>,
         packet: u64,
-        status: &ResourceLimitStatus,
+        can_reference: bool,
+        status: &mut ResourceLimitStatus,
     ) -> bool {
         // Omitted facts stop all later correlation, so a stale claim cannot complete a chain
         if status.is_reached(ResourceLimit::ForensicRecords) {
             return false;
         }
-        let Some(binding) = self.bindings.get_mut(&(scope.clone(), ip.destination)) else {
+        let Some(binding) = self.bindings.get_mut(&(scope, ip.destination)) else {
             return false;
         };
-        if binding.mac != frame.destination {
+        if binding.mac != frame.destination || binding.pending_change.is_none() {
+            return false;
+        }
+        if !can_reference {
+            status.mark(ResourceLimit::EvidenceReferences);
             return false;
         }
         let Some(index) = binding.pending_change.take() else {
@@ -126,13 +144,13 @@ impl ForensicTracker {
 impl ArpKey {
     pub(super) fn finish(self, count: PacketCount) -> ArpObservation {
         ArpObservation {
-            scope: self.scope,
+            scope: self.scope.into_scope(),
             source_mac: inventory::mac(self.source_mac),
-            operation: self.arp.operation,
-            sender_mac: inventory::mac(self.arp.sender_mac),
-            sender_address: NetworkAddress::Ipv4(self.arp.sender_ip),
-            target_mac: inventory::mac(self.arp.target_mac),
-            target_address: NetworkAddress::Ipv4(self.arp.target_ip),
+            operation: self.operation,
+            sender_mac: inventory::mac(self.sender_mac),
+            sender_address: NetworkAddress::Ipv4(self.sender_ip),
+            target_mac: inventory::mac(self.target_mac),
+            target_address: NetworkAddress::Ipv4(self.target_ip),
             frames: count.frames,
             packet: count.packet,
         }

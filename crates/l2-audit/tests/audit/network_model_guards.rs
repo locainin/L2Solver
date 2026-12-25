@@ -3,19 +3,9 @@ use l2_discovery::{IdentityRole, NetworkAddress, Protocol};
 
 fn interface(identities: Vec<ProtocolIdentityObservation>) -> InterfaceObservation {
     InterfaceObservation {
-        section: 0,
-        index: 0,
         frames: u64::try_from(identities.len()).unwrap_or(u64::MAX),
-        macs: Vec::new(),
-        vlans: Vec::new(),
-        untagged_packet: None,
-        neighbors: Vec::new(),
-        protocols: Vec::new(),
         identities,
-        stp_frames: 0,
-        stp_packet: None,
-        stp: Vec::new(),
-        misconfigurations: Vec::new(),
+        ..crate::blank_interface(0, 0)
     }
 }
 

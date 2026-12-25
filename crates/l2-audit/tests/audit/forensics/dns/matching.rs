@@ -67,8 +67,19 @@ fn query_order_and_compression_pointers() -> TestResult {
 #[test]
 fn response_matching_tuple_id_question_and_port() -> TestResult {
     let base = std_q()?;
+    // Verify positive baseline matches before checking every single-field mismatch
+    let matched_msg = dns_msg(7, 0x8180, std::slice::from_ref(&base), &[a_ptr(ANSWER)])?;
+    let matched_rep = assess_frames([
+        std_query(7)?,
+        udp4((RESOLVER, CLIENT), (DNS_PORT, CLIENT_PORT), &matched_msg)?,
+    ])?;
+    assert_eq!(
+        at(&matched_rep.forensics.dns_matches, 0)?.query_packet,
+        Some(1)
+    );
+
     for (label, ips, dport, id, quest) in [
-        ("id", (CLIENT, RESOLVER), CLIENT_PORT, 8, base.clone()),
+        ("id", (RESOLVER, CLIENT), CLIENT_PORT, 8, base.clone()),
         (
             "source",
             ([192, 0, 2, 54], CLIENT),
@@ -83,24 +94,24 @@ fn response_matching_tuple_id_question_and_port() -> TestResult {
             7,
             base.clone(),
         ),
-        ("client port", (CLIENT, RESOLVER), 53001, 7, base),
+        ("client port", (RESOLVER, CLIENT), 53001, 7, base),
         (
             "name",
-            (CLIENT, RESOLVER),
+            (RESOLVER, CLIENT),
             CLIENT_PORT,
             7,
             q("other.example", 1, 1)?,
         ),
         (
             "type",
-            (CLIENT, RESOLVER),
+            (RESOLVER, CLIENT),
             CLIENT_PORT,
             7,
             q("Host.Example", 28, 1)?,
         ),
         (
             "class",
-            (CLIENT, RESOLVER),
+            (RESOLVER, CLIENT),
             CLIENT_PORT,
             7,
             q("Host.Example", 1, 3)?,
