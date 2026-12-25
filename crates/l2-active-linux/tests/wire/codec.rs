@@ -108,20 +108,6 @@ fn vlan_scope_change_keeps_its_typed_source_across_the_helper_channel() -> io::R
 }
 
 #[test]
-fn route_unreachable_errors_keep_their_kind_across_the_helper_channel() -> io::Result<()> {
-    for kind in [
-        io::ErrorKind::NetworkUnreachable,
-        io::ErrorKind::HostUnreachable,
-    ] {
-        let encoded = error_record(&io::Error::new(kind, "route unavailable"));
-        let mut reader = Reader::new(&encoded);
-        assert_eq!(reader.u8()?, ERROR);
-        assert_eq!(read_error(&mut reader)?.kind(), kind);
-    }
-    Ok(())
-}
-
-#[test]
 fn finite_wire_values_round_trip_and_require_full_consumption() -> io::Result<()> {
     let mut writer = Writer::new(7);
     writer.u8(42);
@@ -158,23 +144,54 @@ fn incomplete_or_trailing_wire_values_are_rejected() -> io::Result<()> {
 }
 
 #[test]
-fn helper_error_codes_preserve_their_meaning() -> io::Result<()> {
-    for (code, kind) in [
-        (0, io::ErrorKind::Other),
-        (1, io::ErrorKind::InvalidInput),
-        (2, io::ErrorKind::PermissionDenied),
-        (3, io::ErrorKind::NotFound),
-        (4, io::ErrorKind::Unsupported),
-        (5, io::ErrorKind::Interrupted),
-        (6, io::ErrorKind::TimedOut),
-        (7, io::ErrorKind::NotConnected),
-        (8, io::ErrorKind::NetworkUnreachable),
-        (9, io::ErrorKind::HostUnreachable),
+fn helper_error_codes_and_utf8_truncation_round_trip() -> io::Result<()> {
+    for (code, input_kind, expected_kind) in [
+        (0, io::ErrorKind::BrokenPipe, io::ErrorKind::Other),
+        (1, io::ErrorKind::InvalidInput, io::ErrorKind::InvalidInput),
+        (
+            2,
+            io::ErrorKind::PermissionDenied,
+            io::ErrorKind::PermissionDenied,
+        ),
+        (3, io::ErrorKind::NotFound, io::ErrorKind::NotFound),
+        (4, io::ErrorKind::Unsupported, io::ErrorKind::Unsupported),
+        (5, io::ErrorKind::Interrupted, io::ErrorKind::Interrupted),
+        (6, io::ErrorKind::TimedOut, io::ErrorKind::TimedOut),
+        (7, io::ErrorKind::NotConnected, io::ErrorKind::NotConnected),
+        (
+            8,
+            io::ErrorKind::NetworkUnreachable,
+            io::ErrorKind::NetworkUnreachable,
+        ),
+        (
+            9,
+            io::ErrorKind::HostUnreachable,
+            io::ErrorKind::HostUnreachable,
+        ),
     ] {
-        let decoded = read_error(&mut Reader::new(&[code, b'x']))?;
-        assert_eq!(decoded.kind(), kind, "error code {code}");
-        assert_eq!(decoded.to_string(), "x", "error code {code}");
+        let encoded = error_record(&io::Error::new(input_kind, "msg"));
+        assert_eq!(encoded.get(..2), Some([ERROR, code].as_slice()));
+        let mut reader = Reader::new(&encoded);
+        assert_eq!(reader.u8()?, ERROR);
+        let decoded = read_error(&mut reader)?;
+        assert_eq!(decoded.kind(), expected_kind, "error code {code}");
+        assert_eq!(decoded.to_string(), "msg", "error code {code}");
     }
+
+    // Multi-byte UTF-8 characters truncate at 128 scalar values without splitting codepoints
+    let long = "\u{00e9}".repeat(200);
+    let encoded = error_record(&io::Error::new(io::ErrorKind::InvalidInput, long));
+    let mut reader = Reader::new(&encoded);
+    assert_eq!(reader.u8()?, ERROR);
+    let decoded = read_error(&mut reader)?;
+    assert_eq!(decoded.to_string().chars().count(), 128);
+
+    assert_eq!(
+        read_error(&mut Reader::new(&[]))
+            .err()
+            .map(|error| error.kind()),
+        Some(io::ErrorKind::InvalidData)
+    );
     Ok(())
 }
 
@@ -329,54 +346,6 @@ fn identity_vlan_rejections() -> io::Result<()> {
     writer.u8(1);
     assert_eq!(
         read_vlan(&mut Reader::new(&writer.finish()), selected)
-            .err()
-            .map(|error| error.kind()),
-        Some(io::ErrorKind::InvalidData)
-    );
-    Ok(())
-}
-
-#[test]
-fn error_record_utf8_truncation() -> io::Result<()> {
-    for (input_kind, expected_kind) in [
-        (io::ErrorKind::InvalidInput, io::ErrorKind::InvalidInput),
-        (
-            io::ErrorKind::PermissionDenied,
-            io::ErrorKind::PermissionDenied,
-        ),
-        (io::ErrorKind::NotFound, io::ErrorKind::NotFound),
-        (io::ErrorKind::Unsupported, io::ErrorKind::Unsupported),
-        (io::ErrorKind::Interrupted, io::ErrorKind::Interrupted),
-        (io::ErrorKind::TimedOut, io::ErrorKind::TimedOut),
-        (io::ErrorKind::NotConnected, io::ErrorKind::NotConnected),
-        (
-            io::ErrorKind::NetworkUnreachable,
-            io::ErrorKind::NetworkUnreachable,
-        ),
-        (
-            io::ErrorKind::HostUnreachable,
-            io::ErrorKind::HostUnreachable,
-        ),
-        (io::ErrorKind::BrokenPipe, io::ErrorKind::Other),
-    ] {
-        let encoded = error_record(&io::Error::new(input_kind, "msg"));
-        let mut reader = Reader::new(&encoded);
-        assert_eq!(reader.u8()?, ERROR);
-        let decoded = read_error(&mut reader)?;
-        assert_eq!(decoded.kind(), expected_kind);
-        assert_eq!(decoded.to_string(), "msg");
-    }
-
-    // Multi-byte UTF-8 characters truncate at 128 scalar values without splitting codepoints
-    let long = "\u{00e9}".repeat(200);
-    let encoded = error_record(&io::Error::new(io::ErrorKind::InvalidInput, long));
-    let mut reader = Reader::new(&encoded);
-    assert_eq!(reader.u8()?, ERROR);
-    let decoded = read_error(&mut reader)?;
-    assert_eq!(decoded.to_string().chars().count(), 128);
-
-    assert_eq!(
-        read_error(&mut Reader::new(&[]))
             .err()
             .map(|error| error.kind()),
         Some(io::ErrorKind::InvalidData)

@@ -196,10 +196,20 @@ fn start() -> io::Result<SyncSender<Task>> {
         .name("l2-active-reaper".into())
         .spawn(move || {
             loop {
-                match receiver.recv_timeout(Duration::from_millis(100)) {
-                    Ok(task) => pending.push(task),
-                    Err(RecvTimeoutError::Disconnected) if pending.is_empty() => break,
-                    Err(RecvTimeoutError::Timeout | RecvTimeoutError::Disconnected) => {}
+                // Block indefinitely when idle instead of waking periodically
+                if pending.is_empty() {
+                    let Ok(task) = receiver.recv() else {
+                        break;
+                    };
+                    pending.push(task);
+                } else {
+                    match receiver.recv_timeout(Duration::from_millis(100)) {
+                        Ok(task) => pending.push(task),
+                        Err(RecvTimeoutError::Timeout | RecvTimeoutError::Disconnected) => {}
+                    }
+                }
+                while let Ok(task) = receiver.try_recv() {
+                    pending.push(task);
                 }
                 let mut index = 0;
                 while let Some(task) = pending.get_mut(index) {

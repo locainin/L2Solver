@@ -6,10 +6,6 @@ use l2_active::{
 use l2_core::MacAddress;
 use std::time::Duration;
 
-fn interface() -> Result<crate::InterfaceInfo, Box<dyn std::error::Error>> {
-    test_fixture::ethernet(0x1001)
-}
-
 #[test]
 fn cdp_load_intent_authorizes_only_the_indexed_sequence() -> Result<(), Box<dyn std::error::Error>>
 {
@@ -39,7 +35,7 @@ fn cdp_load_intent_authorizes_only_the_indexed_sequence() -> Result<(), Box<dyn 
     }
     assert_eq!(intent.expected_frame(4), None);
     assert!(matches!(intent.kind(), IntentKind::CdpLoadProbe { .. }));
-    intent.validate(&interface()?)?;
+    intent.validate(&test_fixture::ethernet(0x1001)?)?;
     Ok(())
 }
 
@@ -61,6 +57,6 @@ fn cdp_intent_reconstructs_the_fixed_three_frame_profile() -> Result<(), Box<dyn
         intent.kind(),
         IntentKind::CdpAdvertiseProbe { .. }
     ));
-    intent.validate(&interface()?)?;
+    intent.validate(&test_fixture::ethernet(0x1001)?)?;
     Ok(())
 }

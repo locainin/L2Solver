@@ -7,9 +7,7 @@ use std::{
     time::{Duration, Instant},
 };
 
-#[path = "child_mode.rs"]
-pub mod child_mode;
-pub use child_mode::assert_owned;
+pub use crate::child_mode::{ENV, assert_owned, selected};
 
 use l2_active::{ActiveLink, Limits, RunSummary};
 use l2_active_linux::{HelperLink, InterfaceInfo, InterfaceSelector, discover};
@@ -67,7 +65,7 @@ pub fn run_fixture(fixture: &str, parent: &str, marker: &str) -> Result<(), Box<
         .arg("--")
         .arg(std::env::current_exe()?)
         .args(["--exact", parent, "--nocapture"])
-        .env(child_mode::ENV, parent)
+        .env(ENV, parent)
         .env(
             "L2_TEST_ACTIVE_HELPER",
             env!("CARGO_BIN_EXE_l2solver-active-helper"),

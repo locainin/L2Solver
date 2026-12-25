@@ -133,6 +133,32 @@ fn rejects_invalid_netlink_error_codes_and_preserves_kernel_errno() -> Result<()
 }
 
 #[test]
+fn netlink_error_with_capped_and_ack_tlv_flags_preserves_kernel_errno() -> Result<(), Box<dyn Error>>
+{
+    const NLM_F_CAPPED: u16 = 0x100;
+    const NLM_F_ACK_TLVS: u16 = 0x200;
+
+    let query = RouteQuery {
+        source: "2001:db8:1::1".parse()?,
+        target: "2001:db8:1::2".parse()?,
+        ifindex: 2,
+    };
+    let mut packet = NetlinkMessage::<RouteNetlinkMessage>::deserialize(&response(query, 7, 11))?;
+    let mut error = ErrorMessage::default();
+    error.code = NonZeroI32::new(-nix::libc::ENETUNREACH);
+    packet.header.flags = NLM_F_CAPPED | NLM_F_ACK_TLVS;
+    packet.payload = NetlinkPayload::Error(error);
+    packet.finalize();
+    let mut encoded = vec![0; packet.buffer_len()];
+    packet.serialize(&mut encoded);
+    let err = parse_reply(&encoded, SocketAddr::new(0, 0), 7, 11, query)
+        .err()
+        .ok_or("flagged error reply was accepted")?;
+    assert_eq!(err.raw_os_error(), Some(nix::libc::ENETUNREACH));
+    Ok(())
+}
+
+#[test]
 fn request_names_exact_source_target_and_output_interface() -> Result<(), Box<dyn Error>> {
     let query = RouteQuery {
         source: "2001:db8:1::1".parse()?,

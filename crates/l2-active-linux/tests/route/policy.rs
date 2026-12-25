@@ -135,3 +135,54 @@ fn rejects_unusable_route_state_and_unknown_attributes() -> Result<(), Box<dyn E
     }
     Ok(())
 }
+
+#[test]
+fn pref_source_must_match_when_rta_src_is_absent_and_never_duplicate() -> Result<(), Box<dyn Error>>
+{
+    let query = query()?;
+    let other: Ipv6Addr = "2001:db8:1::99".parse()?;
+
+    // Matching PrefSource without RTA_SRC is accepted
+    let mut matching_pref = direct(query);
+    matching_pref
+        .attributes
+        .push(RouteAttribute::PrefSource(RouteAddress::Inet6(
+            query.source,
+        )));
+    assert!(validate_route(&matching_pref, query).is_ok());
+
+    // Mismatched PrefSource without RTA_SRC is rejected
+    let mut wrong_pref = direct(query);
+    wrong_pref
+        .attributes
+        .push(RouteAttribute::PrefSource(RouteAddress::Inet6(other)));
+    assert_eq!(
+        validate_route(&wrong_pref, query)
+            .err()
+            .map(|error| error.kind()),
+        Some(io::ErrorKind::Unsupported)
+    );
+
+    // Duplicate PrefSource is rejected
+    let mut duplicate_pref = matching_pref;
+    duplicate_pref
+        .attributes
+        .push(RouteAttribute::PrefSource(RouteAddress::Inet6(
+            query.source,
+        )));
+    assert_eq!(
+        validate_route(&duplicate_pref, query)
+            .err()
+            .map(|error| error.kind()),
+        Some(io::ErrorKind::Unsupported)
+    );
+
+    // When RTA_SRC is present and matches, kernel's default unbound PrefSource is tolerated
+    let mut with_rta_src = wrong_pref;
+    with_rta_src.header.source_prefix_length = 128;
+    with_rta_src
+        .attributes
+        .push(RouteAttribute::Source(RouteAddress::Inet6(query.source)));
+    assert!(validate_route(&with_rta_src, query).is_ok());
+    Ok(())
+}

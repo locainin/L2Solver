@@ -1,21 +1,16 @@
-#![cfg(target_os = "linux")]
-
 use std::{error::Error, sync::atomic::AtomicBool};
 
 use l2_active::isl::{IslEvidence, IslMalformed, IslMonitor, IslStatus};
 use l2_active_linux::HelperLink;
 
-#[path = "support/switching_membership.rs"]
-mod membership;
-#[path = "support/receive_only.rs"]
-mod support;
+use crate::{receive_only as support, switching_membership as membership};
 
-const VALID: &[u8] = include_bytes!("../../l2-active/tests/isl/fixtures/valid.bin");
-const PARENT_TEST: &str = "owned_veth_delivers_isl_through_the_restricted_helper";
+const VALID: &[u8] = include_bytes!("../../../l2-active/tests/isl/fixtures/valid.bin");
+const PARENT_TEST: &str = "isl::owned_veth_delivers_isl_through_the_restricted_helper";
 
 #[test]
 fn owned_veth_delivers_isl_through_the_restricted_helper() -> Result<(), Box<dyn Error>> {
-    if support::child_mode::selected(PARENT_TEST)? {
+    if support::selected(PARENT_TEST)? {
         return owned_namespace_child_observes_isl_without_sending();
     }
     support::run_fixture(

@@ -2,8 +2,11 @@ use std::{
     io,
     net::{Ipv4Addr, Ipv6Addr},
     num::{NonZeroU16, NonZeroU32},
+    time::{Duration, Instant},
 };
 
+use l2_active::Limits;
+use l2_canary::CanaryIdentity;
 use l2_core::MacAddress;
 
 #[cfg(test)]
@@ -73,6 +76,17 @@ impl Writer {
     pub fn u8_bytes(&mut self, value: &[u8]) -> io::Result<()> {
         self.u8(u8::try_from(value.len()).map_err(io::Error::other)?);
         self.bytes(value);
+        Ok(())
+    }
+    pub fn write_vec<T>(
+        &mut self,
+        items: &[T],
+        mut write_item: impl FnMut(&mut Self, &T) -> io::Result<()>,
+    ) -> io::Result<()> {
+        self.u8(u8::try_from(items.len()).map_err(io::Error::other)?);
+        for item in items {
+            write_item(self, item)?;
+        }
         Ok(())
     }
     pub fn finish(self) -> Vec<u8> {
@@ -145,6 +159,18 @@ impl<'a> Reader<'a> {
     pub fn u8_slice(&mut self) -> io::Result<&'a [u8]> {
         let length = usize::from(self.u8()?);
         self.take(length)
+    }
+    pub fn read_vec<T>(
+        &mut self,
+        mut read_item: impl FnMut(&mut Self) -> io::Result<T>,
+    ) -> io::Result<Vec<T>> {
+        let count = usize::from(self.u8()?);
+        let mut items = Vec::new();
+        items.try_reserve_exact(count).map_err(io::Error::other)?;
+        for _ in 0..count {
+            items.push(read_item(self)?);
+        }
+        Ok(items)
     }
     pub fn rest(&mut self) -> io::Result<&'a [u8]> {
         self.take(self.bytes.len() - self.offset)
@@ -276,6 +302,35 @@ pub fn read_error(reader: &mut Reader<'_>) -> io::Result<io::Error> {
         return Ok(io::Error::new(kind, crate::VlanScopeChanged));
     }
     Ok(io::Error::new(kind, message.to_owned()))
+}
+
+pub fn write_canary_identity(writer: &mut Writer, identity: CanaryIdentity) {
+    writer.bytes(identity.run_id().as_bytes());
+    writer.bytes(identity.source_agent_id().as_bytes());
+    writer.bytes(identity.destination_agent_id().as_bytes());
+}
+
+pub fn read_canary_identity(reader: &mut Reader<'_>) -> io::Result<CanaryIdentity> {
+    CanaryIdentity::new(
+        l2_canary::RunId::from_recorded(reader.array::<{ l2_canary::ID_LEN }>()?)
+            .map_err(crate::invalid_input)?,
+        l2_canary::AgentId::new(reader.array::<{ l2_canary::ID_LEN }>()?)
+            .map_err(crate::invalid_input)?,
+        l2_canary::AgentId::new(reader.array::<{ l2_canary::ID_LEN }>()?)
+            .map_err(crate::invalid_input)?,
+    )
+    .map_err(crate::invalid_input)
+}
+
+pub fn read_trailer(reader: &mut Reader<'_>) -> io::Result<(Limits, Instant)> {
+    let limits = Limits::new(
+        Duration::from_millis(u64::from(reader.u32()?)),
+        reader.u32()?,
+        reader.u64()?,
+    )
+    .map_err(crate::invalid_input)?;
+    let requested = crate::deadline::decode_deadline(reader.u64()?)?;
+    Ok((limits, requested))
 }
 
 pub fn invalid_record() -> io::Error {

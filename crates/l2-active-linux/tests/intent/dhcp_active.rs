@@ -1,11 +1,11 @@
 use super::{Intent, IntentKind, test_fixture};
-use crate::{ActiveAssessmentAcknowledgement, HelperLink, InterfaceInfo, InterfaceSelector};
-use l2_active::{
-    Limits,
-    dhcp::{
-        DHCP_DISCOVER_LOAD_INTERVAL, DhcpDiscoverLoadProbe, DhcpRogueServerProbe,
-        DhcpServerFinalResponse, DhcpServerLease, DhcpServerScope,
-    },
+use crate::{
+    ActiveAssessmentAcknowledgement, HelperLink, InterfaceSelector,
+    test_fixtures::{ack, limits},
+};
+use l2_active::dhcp::{
+    DHCP_DISCOVER_LOAD_INTERVAL, DhcpDiscoverLoadProbe, DhcpRogueServerProbe,
+    DhcpServerFinalResponse, DhcpServerLease, DhcpServerScope,
 };
 use l2_core::MacAddress;
 use std::{
@@ -16,32 +16,15 @@ use std::{
     time::{Duration, Instant},
 };
 
-fn interface_with_flags(flags: u32) -> Result<InterfaceInfo, Box<dyn std::error::Error>> {
-    test_fixture::ipv4(flags)
-}
-
-fn interface() -> Result<InterfaceInfo, Box<dyn std::error::Error>> {
-    // Linux IFF_UP | IFF_BROADCAST | IFF_MULTICAST
-    interface_with_flags(0x1003)
-}
-
-fn limits() -> Result<Limits, Box<dyn std::error::Error>> {
-    Ok(Limits::new(Duration::from_secs(2), 32, 65_536)?)
-}
-
-fn acknowledgement() -> Result<ActiveAssessmentAcknowledgement, Box<dyn std::error::Error>> {
-    Ok(ActiveAssessmentAcknowledgement::new(true, true)?)
-}
-
 #[test]
 fn discover_load_authorizes_only_the_indexed_sequence() -> Result<(), Box<dyn std::error::Error>> {
     let probe = DhcpDiscoverLoadProbe::new(
         MacAddress::new([2, 0, 0, 0, 0, 1])?,
         NonZeroU32::new(7).ok_or("zero transaction")?,
         4,
-        limits()?,
+        limits(2)?,
     )?;
-    let intent = Intent::dhcp_discover_load(&probe, acknowledgement()?)?;
+    let intent = Intent::dhcp_discover_load(&probe, ack()?)?;
     assert_eq!(intent.tag(), 36);
     assert_eq!(intent.max_sends(), 4);
     assert_eq!(intent.minimum_send_interval(), DHCP_DISCOVER_LOAD_INTERVAL);
@@ -53,7 +36,7 @@ fn discover_load_authorizes_only_the_indexed_sequence() -> Result<(), Box<dyn st
     }
     assert_eq!(intent.expected_frame(4), None);
     assert!(matches!(intent.kind(), IntentKind::DhcpDiscoverLoad { .. }));
-    intent.validate(&interface()?)?;
+    intent.validate(&test_fixture::ipv4(0x1003)?)?;
     Ok(())
 }
 
@@ -76,14 +59,14 @@ fn rogue_server_authorizes_offer_then_terminal_response() -> Result<(), Box<dyn 
         1_800,
         "audit.example",
     )?;
-    let probe = DhcpRogueServerProbe::new(scope, lease, DhcpServerFinalResponse::Ack, limits()?)?;
-    let intent = Intent::dhcp_rogue_server(&probe, acknowledgement()?)?;
+    let probe = DhcpRogueServerProbe::new(scope, lease, DhcpServerFinalResponse::Ack, limits(2)?)?;
+    let intent = Intent::dhcp_rogue_server(&probe, ack()?)?;
     assert_eq!(intent.tag(), 37);
     assert_eq!(intent.max_sends(), 2);
     assert_eq!(intent.expected_frame(0), Some(probe.offer_frame()));
     assert_eq!(intent.expected_frame(1), Some(probe.ack_frame()));
     assert_eq!(intent.expected_frame(2), None);
-    intent.validate(&interface()?)?;
+    intent.validate(&test_fixture::ipv4(0x1003)?)?;
     Ok(())
 }
 
@@ -94,15 +77,15 @@ fn dhcp_active_requires_broadcast_not_multicast_capability()
         MacAddress::new([2, 0, 0, 0, 0, 1])?,
         NonZeroU32::new(7).ok_or("zero transaction")?,
         2,
-        limits()?,
+        limits(2)?,
     )?;
-    let intent = Intent::dhcp_discover_load(&probe, acknowledgement()?)?;
+    let intent = Intent::dhcp_discover_load(&probe, ack()?)?;
 
     // Linux IFF_UP | IFF_BROADCAST is sufficient for a DHCP broadcast operation
-    intent.validate(&interface_with_flags(0x0003)?)?;
+    intent.validate(&test_fixture::ipv4(0x0003)?)?;
 
     // Linux IFF_UP | IFF_MULTICAST must not substitute for broadcast support
-    let Err(error) = intent.validate(&interface_with_flags(0x1001)?) else {
+    let Err(error) = intent.validate(&test_fixture::ipv4(0x1001)?) else {
         return Err("DHCP broadcast operation accepted an interface without IFF_BROADCAST".into());
     };
     assert_eq!(error.kind(), std::io::ErrorKind::Unsupported);
@@ -113,7 +96,7 @@ fn dhcp_active_requires_broadcast_not_multicast_capability()
 #[test]
 fn dhcp_active_helper_api_requires_both_operator_acknowledgements()
 -> Result<(), Box<dyn std::error::Error>> {
-    let interface = interface()?;
+    let interface = test_fixture::ipv4(0x1003)?;
     let selector = InterfaceSelector::new("veth0")?;
     let missing = Path::new("/proc/self/fd/no-such-active-helper");
     let cancelled = AtomicBool::new(false);
@@ -122,7 +105,7 @@ fn dhcp_active_helper_api_requires_both_operator_acknowledgements()
         MacAddress::new([2, 0, 0, 0, 0, 1])?,
         NonZeroU32::new(7).ok_or("zero transaction")?,
         2,
-        limits()?,
+        limits(2)?,
     )?;
 
     for (allow_disruption, dedicated_interface) in [(false, false), (true, false), (false, true)] {
@@ -160,7 +143,7 @@ fn dhcp_active_helper_api_requires_both_operator_acknowledgements()
         1_800,
         "audit.example",
     )?;
-    let server = DhcpRogueServerProbe::new(scope, lease, DhcpServerFinalResponse::Ack, limits()?)?;
+    let server = DhcpRogueServerProbe::new(scope, lease, DhcpServerFinalResponse::Ack, limits(2)?)?;
     let error = HelperLink::open_dhcp_rogue_server(
         missing,
         &selector,

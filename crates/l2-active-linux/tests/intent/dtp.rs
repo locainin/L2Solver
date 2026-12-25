@@ -3,10 +3,6 @@ use l2_active::{Limits, switching::dtp::DtpProbe};
 use l2_core::MacAddress;
 use std::time::Duration;
 
-fn interface() -> Result<crate::InterfaceInfo, Box<dyn std::error::Error>> {
-    test_fixture::ethernet(0x1001)
-}
-
 #[test]
 fn dtp_intent_reconstructs_the_fixed_three_frame_profile() -> Result<(), Box<dyn std::error::Error>>
 {
@@ -23,6 +19,6 @@ fn dtp_intent_reconstructs_the_fixed_three_frame_profile() -> Result<(), Box<dyn
     assert_eq!(intent.max_sends(), 3);
     assert_eq!(intent.minimum_send_interval(), Duration::from_millis(250));
     assert!(matches!(intent.kind(), IntentKind::DtpProbe { .. }));
-    intent.validate(&interface()?)?;
+    intent.validate(&test_fixture::ethernet(0x1001)?)?;
     Ok(())
 }

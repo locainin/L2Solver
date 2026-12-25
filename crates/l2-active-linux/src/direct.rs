@@ -1,12 +1,13 @@
 use crate::{
     InterfaceInfo, InterfaceSelector, VlanInfo,
-    intent::{Intent, IntentKind, MembershipPlan},
+    intent::{Intent, IntentKind},
+    netlink,
     packet::{self, PacketAuxdata},
     pin::{self, PinnedInterface},
     vlan::VlanPin,
 };
 use l2_active::{ActiveLink, PreSendUsage, ReceiveEvent};
-use l2_capture::LinuxInterfaceIdentity;
+use l2_capture::{CaptureMetadata, CapturedFrame, LinuxInterfaceIdentity};
 use nix::{
     poll::{PollFd, PollFlags, poll},
     sys::socket::{SockaddrStorage, getsockname, setsockopt},
@@ -25,6 +26,7 @@ use std::{
 const DRAIN_PACKET_LIMIT: usize = 64;
 const DRAIN_BYTE_LIMIT: u64 = 1_048_576;
 const POLL_INTERVAL: Duration = Duration::from_millis(20);
+const IDLE_REVALIDATE_INTERVAL: Duration = Duration::from_millis(100);
 const FINAL_SCOPE_TIMEOUT: Duration = Duration::from_millis(500);
 
 #[cfg(test)]
@@ -40,6 +42,8 @@ pub struct DirectLink {
     selector: InterfaceSelector,
     pinned: PinnedInterface,
     vlan: Option<VlanPin>,
+    netlink: netlink::RouteClient,
+    last_validated: Option<Instant>,
     socket: L2Socket,
     intent: Intent,
     deadline: Instant,
@@ -84,29 +88,15 @@ impl DirectLink {
         // Once a state-mutating stimulus was accepted, permit the mandatory cleanup frame even
         // after worker cancellation while continuing to reject any further stimulus frame
         let never_cancelled = AtomicBool::new(false);
-        let effective_cancelled = if self.is_mandatory_cleanup_attempt(frame_attempt) {
+        let effective_cancelled = if self
+            .intent
+            .is_mandatory_cleanup_attempt(self.send_attempts, frame_attempt)
+        {
             &never_cancelled
         } else {
             cancelled
         };
         self.send_admitted(frame_attempt, deadline, effective_cancelled)
-    }
-
-    const fn is_mandatory_cleanup_attempt(&self, attempt: u8) -> bool {
-        self.send_attempts > 0
-            && matches!(
-                (self.intent.kind(), attempt),
-                (
-                    IntentKind::Extended(crate::intent::ExtendedIntentKind::RaGuard { .. }),
-                    2
-                ) | (
-                    IntentKind::Extended(
-                        crate::intent::ExtendedIntentKind::TaggedArp { .. }
-                            | crate::intent::ExtendedIntentKind::NeighborOverride { .. },
-                    ),
-                    1
-                )
-            )
     }
 
     fn admitted_attempt(&self, attempt: u8) -> io::Result<u8> {
@@ -155,7 +145,8 @@ impl DirectLink {
         }
         let deadline = deadline.min(self.deadline);
         // Refresh mutable properties against the original retained scope
-        let current = pin::snapshot_with_pin(
+        let current = pin::snapshot_with_pin_and_client(
+            &mut self.netlink,
             &self.selector,
             &self.pinned,
             self.vlan.as_ref(),
@@ -165,24 +156,40 @@ impl DirectLink {
         verify_admission(&self.intent, &current, &self.selector, deadline, cancelled)?;
         self.revalidate(deadline, cancelled)?;
         self.check_time(deadline, cancelled)?;
-        // Consume authorization before entering the kernel so errors cannot be retried for free
-        self.send_attempts = attempt.saturating_add(1);
-        self.last_send = Some(Instant::now());
         let frame = self.intent.expected_frame(attempt).ok_or_else(|| {
             io::Error::new(
                 io::ErrorKind::PermissionDenied,
                 "send authorization is exhausted",
             )
         })?;
-        let sent = self.socket.send(frame)?;
-        if sent != frame.len() {
-            return Err(io::Error::new(
-                io::ErrorKind::WriteZero,
-                "packet socket accepted a partial frame",
-            ));
+        // Retry transient EINTR / WouldBlock without burning send_attempts; consume
+        // authorization once the send completes or hits a non-transient kernel error
+        let socket = &self.socket;
+        match send_with_retry(
+            deadline,
+            cancelled,
+            || socket.send(frame),
+            |limit| wait_socket(socket, PollFlags::POLLOUT, limit),
+        ) {
+            SendRetryResult::Transient(error) => Err(error),
+            SendRetryResult::Terminal(error) => {
+                self.send_attempts = attempt.saturating_add(1);
+                self.last_send = Some(Instant::now());
+                Err(error)
+            }
+            SendRetryResult::Sent(sent) => {
+                self.send_attempts = attempt.saturating_add(1);
+                self.last_send = Some(Instant::now());
+                if sent != frame.len() {
+                    return Err(io::Error::new(
+                        io::ErrorKind::WriteZero,
+                        "packet socket accepted a partial frame",
+                    ));
+                }
+                self.sent = true;
+                Ok(())
+            }
         }
-        self.sent = true;
-        Ok(())
     }
 
     pub const fn request_tag(&self) -> u8 {
@@ -207,17 +214,19 @@ impl DirectLink {
         expected_vlan: Option<VlanInfo>,
         intent: Intent,
         deadline: Instant,
+        cancelled: &AtomicBool,
     ) -> io::Result<Self> {
-        if Instant::now() >= deadline {
-            return Err(io::Error::new(
-                io::ErrorKind::TimedOut,
-                "operation deadline elapsed",
-            ));
-        }
+        netlink::check_control(deadline, cancelled)?;
         // Admit the one typed operation before requesting a raw packet socket
         let pinned = PinnedInterface::open(selector)?;
-        let cancelled = AtomicBool::new(false);
-        let (info, vlan) = pin::discover_with_pin(selector, &pinned, deadline, &cancelled)?;
+        let mut netlink = netlink::RouteClient::new(crate::vlan::MAX_REPLY_BYTES)?;
+        let (info, vlan) = pin::discover_with_pin_and_client(
+            &mut netlink,
+            selector,
+            &pinned,
+            deadline,
+            cancelled,
+        )?;
         if pinned.identity != expected {
             return Err(io::Error::other(
                 "selected interface changed during admission",
@@ -229,7 +238,7 @@ impl DirectLink {
                 crate::VlanScopeChanged,
             ));
         }
-        verify_admission(&intent, &info, selector, deadline, &cancelled)?;
+        verify_admission(&intent, &info, selector, deadline, cancelled)?;
         // Carrier is a volatile sysfs property, not a reliable InterfaceInfo flag
         if matches!(intent.kind(), IntentKind::StpGuardProbe) && !pinned.is_running()? {
             return Err(io::Error::new(
@@ -237,12 +246,7 @@ impl DirectLink {
                 "STP guard assessment requires an interface with active carrier",
             ));
         }
-        if Instant::now() >= deadline {
-            return Err(io::Error::new(
-                io::ErrorKind::TimedOut,
-                "operation deadline elapsed",
-            ));
-        }
+        netlink::check_control(deadline, cancelled)?;
         let socket = L2Socket::new()?;
         // Protocol zero receives nothing until the locked profile is installed
         crate::filter::attach(&socket, &intent)?;
@@ -257,13 +261,21 @@ impl DirectLink {
             Interface::new(selector.name())?,
             L2Protocol::Other(all_protocols),
         )?;
-        let socket = join_intent_groups(socket, pinned.identity.ifindex(), &intent)?;
+        let unicast = intent.unicast_memberships();
+        let socket = crate::listen::join_plan(
+            socket,
+            pinned.identity.ifindex(),
+            intent.membership(),
+            &unicast,
+        )?;
         // Keep a conservative monotonic bound for the client and expired requests
         let deadline_bound = crate::deadline::encode_deadline(deadline, l2_active::MAX_TIMEOUT)?;
-        let link = Self {
+        let mut link = Self {
             selector: selector.clone(),
             pinned,
             vlan,
+            netlink,
+            last_validated: None,
             socket,
             intent,
             deadline,
@@ -277,12 +289,81 @@ impl DirectLink {
             drops: 0,
             scratch: packet::FrameScratch::new()?,
         };
-        link.revalidate(deadline, &cancelled)?;
+        link.revalidate(deadline, cancelled)?;
         Ok(link)
     }
 
-    fn revalidate(&self, deadline: Instant, cancelled: &AtomicBool) -> io::Result<()> {
-        pin::revalidate_scope(
+    pub fn receive_with<T>(
+        &mut self,
+        deadline: Instant,
+        cancelled: &AtomicBool,
+        max_bytes: usize,
+        on_frame: impl FnOnce(&[u8], CaptureMetadata) -> io::Result<T>,
+        on_event: impl FnOnce(ReceiveEvent) -> T,
+    ) -> io::Result<T> {
+        // The one-client DHCP server is the only active intent whose typed state
+        // machine begins with an inbound request before authorizing its first send
+        let receive_first = matches!(self.intent.kind(), IntentKind::DhcpRogueServer { .. });
+        if (!self.sent && !self.intent.is_listen() && !receive_first) || max_bytes == 0 {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "receive requires an admitted operation and nonzero byte limit",
+            ));
+        }
+        let limits = self.intent.limits();
+        if self.received_packets >= limits.max_received_packets()
+            || self.received_bytes >= limits.max_received_bytes()
+        {
+            return Err(io::Error::other("receive budget exhausted"));
+        }
+        let remaining = usize::try_from(limits.max_received_bytes() - self.received_bytes)
+            .unwrap_or(usize::MAX);
+        let max_bytes = max_bytes.min(remaining).min(l2_capture::MAX_FRAME_LENGTH);
+        loop {
+            if let Some(status) = self.terminal_status(deadline, cancelled) {
+                return Ok(on_event(status));
+            }
+            if self
+                .last_validated
+                .is_none_or(|checked| checked.elapsed() >= IDLE_REVALIDATE_INTERVAL)
+                && let Some(status) = self.receive_status(deadline, cancelled)?
+            {
+                return Ok(on_event(status));
+            }
+            match packet::read_frame_into_scratch(
+                &self.socket,
+                self.pinned.identity,
+                max_bytes,
+                &mut self.scratch,
+                |length| {
+                    self.received_packets += 1;
+                    self.received_bytes += u64::try_from(length).map_err(io::Error::other)?;
+                    Ok(())
+                },
+            ) {
+                Ok((captured_len, metadata)) => {
+                    // A consumed frame must be checked against the operation deadline,
+                    // not the shorter idle polling slice
+                    let validation = self.revalidate(self.deadline, cancelled);
+                    if let Some(status) = post_read_result(validation, self.deadline)? {
+                        return Ok(on_event(status));
+                    }
+                    return on_frame(self.scratch.bytes(captured_len)?, metadata);
+                }
+                Err(error) if error.kind() == io::ErrorKind::WouldBlock => {
+                    wait_socket(&self.socket, PollFlags::POLLIN, deadline.min(self.deadline))?;
+                }
+                Err(error) if error.raw_os_error() == Some(nix::libc::ENETDOWN) => {
+                    return Ok(on_event(ReceiveEvent::InterfaceDown));
+                }
+                Err(error) => return Err(error),
+            }
+        }
+    }
+
+    fn revalidate(&mut self, deadline: Instant, cancelled: &AtomicBool) -> io::Result<()> {
+        pin::revalidate_scope_with_client(
+            &mut self.netlink,
             &self.selector,
             &self.pinned,
             self.vlan.as_ref(),
@@ -299,6 +380,7 @@ impl DirectLink {
                 "packet socket is bound to a different interface",
             ));
         }
+        self.last_validated = Some(Instant::now());
         Ok(())
     }
 
@@ -319,7 +401,7 @@ impl DirectLink {
     }
 
     fn receive_status(
-        &self,
+        &mut self,
         deadline: Instant,
         cancelled: &AtomicBool,
     ) -> io::Result<Option<ReceiveEvent>> {
@@ -375,7 +457,7 @@ impl DirectLink {
                 .min(DRAIN_BYTE_LIMIT - self.pre_send.bytes())
                 .min(l2_capture::MAX_FRAME_LENGTH as u64);
             let max_bytes = usize::try_from(remaining).map_err(io::Error::other)?;
-            match packet::read_frame(
+            match packet::read_frame_into_scratch(
                 &self.socket,
                 self.pinned.identity,
                 max_bytes,
@@ -402,25 +484,53 @@ impl DirectLink {
     }
 }
 
-fn join_intent_groups(socket: L2Socket, ifindex: u32, intent: &Intent) -> io::Result<L2Socket> {
-    // Join only the fixed multicast groups before the worker reports readiness
-    match intent.membership() {
-        MembershipPlan::None => Ok(socket),
-        MembershipPlan::Listen(kind) => crate::listen::join(socket, ifindex, kind),
-        MembershipPlan::Pvst => crate::listen::join_pvst(socket, ifindex),
-        MembershipPlan::Lacp => crate::listen::join_lacp(socket, ifindex),
-        MembershipPlan::Cisco => crate::listen::join_cisco(socket, ifindex),
-        MembershipPlan::VrrpV6 => crate::listen::join_vrrp_v6(socket, ifindex),
-        MembershipPlan::Glbp => crate::listen::join_glbp(socket, ifindex),
-        MembershipPlan::Pae => crate::listen::join_pae(socket, ifindex),
-        MembershipPlan::PaeAndUnicast(peer) => {
-            crate::listen::join_pae_and_unicast(socket, ifindex, peer)
+enum SendRetryResult {
+    Sent(usize),
+    Transient(io::Error),
+    Terminal(io::Error),
+}
+
+fn send_with_retry(
+    deadline: Instant,
+    cancelled: &AtomicBool,
+    mut try_send: impl FnMut() -> io::Result<usize>,
+    mut wait_writable: impl FnMut(Instant) -> io::Result<()>,
+) -> SendRetryResult {
+    loop {
+        if cancelled.load(Ordering::Acquire) {
+            return SendRetryResult::Transient(io::Error::new(
+                io::ErrorKind::Interrupted,
+                "operation cancelled",
+            ));
         }
-        MembershipPlan::Ipv6AllNodes => crate::listen::join_ipv6_all_nodes(socket, ifindex),
-        MembershipPlan::Unicast => {
-            let addresses = intent.unicast_memberships();
-            crate::listen::join_unicast(socket, ifindex, &addresses)
+        if Instant::now() >= deadline {
+            return SendRetryResult::Transient(io::Error::new(
+                io::ErrorKind::TimedOut,
+                "operation deadline elapsed",
+            ));
         }
+        match try_send() {
+            Ok(sent) => return SendRetryResult::Sent(sent),
+            Err(error) if error.kind() == io::ErrorKind::Interrupted => {}
+            Err(error) if error.kind() == io::ErrorKind::WouldBlock => {
+                if let Err(wait_error) = wait_writable(deadline) {
+                    return SendRetryResult::Transient(wait_error);
+                }
+            }
+            Err(error) => return SendRetryResult::Terminal(error),
+        }
+    }
+}
+
+fn wait_socket(socket: &L2Socket, interest: PollFlags, deadline: Instant) -> io::Result<()> {
+    let timeout = deadline
+        .saturating_duration_since(Instant::now())
+        .min(POLL_INTERVAL);
+    let millis = u16::try_from(timeout.as_millis().max(1)).unwrap_or(20);
+    let mut descriptors = [PollFd::new(socket.as_fd(), interest)];
+    match poll(&mut descriptors, millis) {
+        Ok(_) | Err(nix::errno::Errno::EINTR) => Ok(()),
+        Err(error) => Err(packet::errno(error)),
     }
 }
 
@@ -455,7 +565,7 @@ impl ActiveLink for DirectLink {
                 "frame is not the admitted request",
             ));
         };
-        self.send_admitted(attempt, deadline, cancelled)
+        self.send_attempt(attempt, deadline, cancelled)
     }
 
     fn receive(
@@ -464,66 +574,18 @@ impl ActiveLink for DirectLink {
         cancelled: &AtomicBool,
         max_bytes: usize,
     ) -> io::Result<ReceiveEvent> {
-        // The one-client DHCP server is the only active intent whose typed state
-        // machine begins with an inbound request before authorizing its first send
-        let receive_first = matches!(self.intent.kind(), IntentKind::DhcpRogueServer { .. });
-        if (!self.sent && !self.intent.is_listen() && !receive_first) || max_bytes == 0 {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidInput,
-                "receive requires an admitted operation and nonzero byte limit",
-            ));
-        }
-        let limits = self.intent.limits();
-        if self.received_packets >= limits.max_received_packets()
-            || self.received_bytes >= limits.max_received_bytes()
-        {
-            return Err(io::Error::other("receive budget exhausted"));
-        }
-        let remaining = usize::try_from(limits.max_received_bytes() - self.received_bytes)
-            .unwrap_or(usize::MAX);
-        let max_bytes = max_bytes.min(remaining).min(l2_capture::MAX_FRAME_LENGTH);
-        loop {
-            if let Some(status) = self.receive_status(deadline, cancelled)? {
-                return Ok(status);
-            }
-            match packet::read_frame(
-                &self.socket,
-                self.pinned.identity,
-                max_bytes,
-                &mut self.scratch,
-                |length| {
-                    self.received_packets += 1;
-                    self.received_bytes += u64::try_from(length).map_err(io::Error::other)?;
-                    Ok(())
-                },
-            ) {
-                Ok(frame) => {
-                    // A consumed frame must be checked against the operation deadline,
-                    // not the shorter idle polling slice
-                    let validation = self.revalidate(self.deadline, cancelled);
-                    if let Some(status) = post_read_result(validation, self.deadline)? {
-                        return Ok(status);
-                    }
-                    return Ok(ReceiveEvent::Frame(frame));
-                }
-                Err(error) if error.kind() == io::ErrorKind::WouldBlock => {
-                    let timeout = deadline
-                        .min(self.deadline)
-                        .saturating_duration_since(Instant::now())
-                        .min(POLL_INTERVAL);
-                    let millis = u16::try_from(timeout.as_millis().max(1)).unwrap_or(20);
-                    let mut descriptors = [PollFd::new(self.socket.as_fd(), PollFlags::POLLIN)];
-                    match poll(&mut descriptors, millis) {
-                        Ok(_) | Err(nix::errno::Errno::EINTR) => {}
-                        Err(error) => return Err(packet::errno(error)),
-                    }
-                }
-                Err(error) if error.raw_os_error() == Some(nix::libc::ENETDOWN) => {
-                    return Ok(ReceiveEvent::InterfaceDown);
-                }
-                Err(error) => return Err(error),
-            }
-        }
+        self.receive_with(
+            deadline,
+            cancelled,
+            max_bytes,
+            |bytes, metadata| {
+                let owned = crate::buffer::copy(bytes)?;
+                CapturedFrame::new(owned, metadata)
+                    .map(ReceiveEvent::Frame)
+                    .map_err(crate::invalid_data)
+            },
+            |event| event,
+        )
     }
 
     fn capture_loss(&mut self) -> io::Result<Option<u64>> {
@@ -539,7 +601,13 @@ impl ActiveLink for DirectLink {
             &AtomicBool::new(false),
         )?;
         let mut descriptors = [PollFd::new(self.socket.as_fd(), PollFlags::POLLIN)];
-        poll(&mut descriptors, 0_u16).map_err(packet::errno)?;
+        loop {
+            match poll(&mut descriptors, 0_u16) {
+                Ok(_) => break,
+                Err(nix::errno::Errno::EINTR) => {}
+                Err(error) => return Err(packet::errno(error)),
+            }
+        }
         let events = descriptors
             .first()
             .and_then(PollFd::revents)

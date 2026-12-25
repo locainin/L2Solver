@@ -163,173 +163,65 @@ pub trait ExtendedPlan: extended_plan_sealed::Sealed {
 }
 
 macro_rules! extended_plan {
+    (consented $plan:ty, $label:literal, |$self:ident, $mac:ident, $ack:ident| $intent:expr) => {
+        impl extended_plan_sealed::Sealed for $plan {}
+        impl ExtendedPlan for $plan {
+            fn open_helper(
+                &$self,
+                executable: &Path,
+                selector: &InterfaceSelector,
+                expected: &InterfaceInfo,
+                acknowledgement: Option<ActiveAssessmentAcknowledgement>,
+                requested_deadline: Instant,
+                cancelled: &AtomicBool,
+            ) -> io::Result<HelperLink> {
+                let $ack = acknowledgement.ok_or_else(|| {
+                    io::Error::new(
+                        io::ErrorKind::PermissionDenied,
+                        concat!($label, " requires active-assessment acknowledgement"),
+                    )
+                })?;
+                let $mac = expected;
+                HelperLink::open_operation(
+                    executable,
+                    selector,
+                    expected,
+                    $intent,
+                    requested_deadline,
+                    cancelled,
+                )
+            }
+        }
+    };
+    (unconsented $plan:ty, $message:literal, |$self:ident, $mac:ident| $intent:expr) => {
+        impl extended_plan_sealed::Sealed for $plan {}
+        impl ExtendedPlan for $plan {
+            fn open_helper(
+                &$self,
+                executable: &Path,
+                selector: &InterfaceSelector,
+                expected: &InterfaceInfo,
+                acknowledgement: Option<ActiveAssessmentAcknowledgement>,
+                requested_deadline: Instant,
+                cancelled: &AtomicBool,
+            ) -> io::Result<HelperLink> {
+                if acknowledgement.is_some() {
+                    return Err(io::Error::new(io::ErrorKind::InvalidInput, $message));
+                }
+                let $mac = expected;
+                HelperLink::open_operation(
+                    executable,
+                    selector,
+                    expected,
+                    $intent,
+                    requested_deadline,
+                    cancelled,
+                )
+            }
+        }
+    };
     (consented $plan:ty, $intent:ident, $label:literal) => {
-        impl extended_plan_sealed::Sealed for $plan {}
-        impl ExtendedPlan for $plan {
-            fn open_helper(
-                &self,
-                executable: &Path,
-                selector: &InterfaceSelector,
-                expected: &InterfaceInfo,
-                acknowledgement: Option<ActiveAssessmentAcknowledgement>,
-                requested_deadline: Instant,
-                cancelled: &AtomicBool,
-            ) -> io::Result<HelperLink> {
-                let acknowledgement = acknowledgement.ok_or_else(|| {
-                    io::Error::new(
-                        io::ErrorKind::PermissionDenied,
-                        concat!($label, " requires active-assessment acknowledgement"),
-                    )
-                })?;
-                HelperLink::open_operation(
-                    executable,
-                    selector,
-                    expected,
-                    Intent::$intent(self, acknowledgement),
-                    requested_deadline,
-                    cancelled,
-                )
-            }
-        }
-    };
-    (consented_ifmac $plan:ty, $intent:ident, $label:literal) => {
-        impl extended_plan_sealed::Sealed for $plan {}
-        impl ExtendedPlan for $plan {
-            fn open_helper(
-                &self,
-                executable: &Path,
-                selector: &InterfaceSelector,
-                expected: &InterfaceInfo,
-                acknowledgement: Option<ActiveAssessmentAcknowledgement>,
-                requested_deadline: Instant,
-                cancelled: &AtomicBool,
-            ) -> io::Result<HelperLink> {
-                let acknowledgement = acknowledgement.ok_or_else(|| {
-                    io::Error::new(
-                        io::ErrorKind::PermissionDenied,
-                        concat!($label, " requires active-assessment acknowledgement"),
-                    )
-                })?;
-                let interface_source = MacAddress::new(expected.mac()).map_err(io::Error::other)?;
-                HelperLink::open_operation(
-                    executable,
-                    selector,
-                    expected,
-                    Intent::$intent(self, interface_source, acknowledgement),
-                    requested_deadline,
-                    cancelled,
-                )
-            }
-        }
-    };
-    (consented_ifmac_first $plan:ty, $intent:ident, $label:literal) => {
-        impl extended_plan_sealed::Sealed for $plan {}
-        impl ExtendedPlan for $plan {
-            fn open_helper(
-                &self,
-                executable: &Path,
-                selector: &InterfaceSelector,
-                expected: &InterfaceInfo,
-                acknowledgement: Option<ActiveAssessmentAcknowledgement>,
-                requested_deadline: Instant,
-                cancelled: &AtomicBool,
-            ) -> io::Result<HelperLink> {
-                let acknowledgement = acknowledgement.ok_or_else(|| {
-                    io::Error::new(
-                        io::ErrorKind::PermissionDenied,
-                        concat!($label, " requires active-assessment acknowledgement"),
-                    )
-                })?;
-                let interface_source = MacAddress::new(expected.mac()).map_err(io::Error::other)?;
-                HelperLink::open_operation(
-                    executable,
-                    selector,
-                    expected,
-                    Intent::$intent(interface_source, self, acknowledgement),
-                    requested_deadline,
-                    cancelled,
-                )
-            }
-        }
-    };
-    (unconsented $plan:ty, $intent:ident, $message:literal) => {
-        impl extended_plan_sealed::Sealed for $plan {}
-        impl ExtendedPlan for $plan {
-            fn open_helper(
-                &self,
-                executable: &Path,
-                selector: &InterfaceSelector,
-                expected: &InterfaceInfo,
-                acknowledgement: Option<ActiveAssessmentAcknowledgement>,
-                requested_deadline: Instant,
-                cancelled: &AtomicBool,
-            ) -> io::Result<HelperLink> {
-                if acknowledgement.is_some() {
-                    return Err(io::Error::new(io::ErrorKind::InvalidInput, $message));
-                }
-                HelperLink::open_operation(
-                    executable,
-                    selector,
-                    expected,
-                    Intent::$intent(self),
-                    requested_deadline,
-                    cancelled,
-                )
-            }
-        }
-    };
-    (unconsented_const $plan:ty, $intent:ident, $message:literal) => {
-        impl extended_plan_sealed::Sealed for $plan {}
-        impl ExtendedPlan for $plan {
-            fn open_helper(
-                &self,
-                executable: &Path,
-                selector: &InterfaceSelector,
-                expected: &InterfaceInfo,
-                acknowledgement: Option<ActiveAssessmentAcknowledgement>,
-                requested_deadline: Instant,
-                cancelled: &AtomicBool,
-            ) -> io::Result<HelperLink> {
-                if acknowledgement.is_some() {
-                    return Err(io::Error::new(io::ErrorKind::InvalidInput, $message));
-                }
-                HelperLink::open_operation(
-                    executable,
-                    selector,
-                    expected,
-                    Ok(Intent::$intent(self)),
-                    requested_deadline,
-                    cancelled,
-                )
-            }
-        }
-    };
-    (unconsented_ifmac $plan:ty, $intent:ident, $message:literal) => {
-        impl extended_plan_sealed::Sealed for $plan {}
-        impl ExtendedPlan for $plan {
-            fn open_helper(
-                &self,
-                executable: &Path,
-                selector: &InterfaceSelector,
-                expected: &InterfaceInfo,
-                acknowledgement: Option<ActiveAssessmentAcknowledgement>,
-                requested_deadline: Instant,
-                cancelled: &AtomicBool,
-            ) -> io::Result<HelperLink> {
-                if acknowledgement.is_some() {
-                    return Err(io::Error::new(io::ErrorKind::InvalidInput, $message));
-                }
-                let interface_source = MacAddress::new(expected.mac()).map_err(io::Error::other)?;
-                HelperLink::open_operation(
-                    executable,
-                    selector,
-                    expected,
-                    Ok(Intent::$intent(interface_source, self)),
-                    requested_deadline,
-                    cancelled,
-                )
-            }
-        }
+        extended_plan!(consented $plan, $label, |self, _expected, ack| Intent::$intent(self, ack));
     };
 }
 
@@ -353,13 +245,27 @@ extended_plan!(consented UdldProbe, udld, "UDLD assessment");
 extended_plan!(consented MkaPostureProbe, mka_posture, "MKA posture trigger");
 extended_plan!(consented GlbpProbe, glbp_probe, "GLBP assessment");
 extended_plan!(consented VtpDatabaseRequestProbe, vtp_database_request, "VTP database acquisition");
-extended_plan!(consented_ifmac HsrpAdvertisementProbe, hsrp_advertisement, "HSRP advertisement assessment");
-extended_plan!(consented_ifmac VrrpV3Probe, vrrp_v3, "VRRPv3 assessment");
-extended_plan!(consented_ifmac_first EapolKeyRelayProbe, eapol_key_relay, "EAPOL-Key relay");
-extended_plan!(unconsented PppoeDiscoveryProbe, pppoe_discovery, "PPPoE discovery does not accept disruptive-operation acknowledgement");
-extended_plan!(unconsented_const ProviderQinQMonitor, provider_qinq_monitor, "provider-QinQ monitoring does not accept disruptive-operation acknowledgement");
-extended_plan!(unconsented_ifmac GlbpMonitor, glbp_monitor, "GLBP monitoring does not accept disruptive-operation acknowledgement");
-extended_plan!(unconsented_ifmac EapolKeyMonitor, eapol_key_monitor, "EAPOL-Key monitoring does not accept active-assessment acknowledgement");
+extended_plan!(consented HsrpAdvertisementProbe, "HSRP advertisement assessment", |self, expected, ack| {
+    Intent::hsrp_advertisement(self, MacAddress::new(expected.mac()).map_err(io::Error::other)?, ack)
+});
+extended_plan!(consented VrrpV3Probe, "VRRPv3 assessment", |self, expected, ack| {
+    Intent::vrrp_v3(self, MacAddress::new(expected.mac()).map_err(io::Error::other)?, ack)
+});
+extended_plan!(consented EapolKeyRelayProbe, "EAPOL-Key relay", |self, expected, ack| {
+    Intent::eapol_key_relay(MacAddress::new(expected.mac()).map_err(io::Error::other)?, self, ack)
+});
+extended_plan!(unconsented PppoeDiscoveryProbe, "PPPoE discovery does not accept disruptive-operation acknowledgement", |self, _expected| {
+    Intent::pppoe_discovery(self)
+});
+extended_plan!(unconsented ProviderQinQMonitor, "provider-QinQ monitoring does not accept disruptive-operation acknowledgement", |self, _expected| {
+    Ok(Intent::provider_qinq_monitor(self))
+});
+extended_plan!(unconsented GlbpMonitor, "GLBP monitoring does not accept disruptive-operation acknowledgement", |self, expected| {
+    Ok(Intent::glbp_monitor(MacAddress::new(expected.mac()).map_err(io::Error::other)?, self))
+});
+extended_plan!(unconsented EapolKeyMonitor, "EAPOL-Key monitoring does not accept active-assessment acknowledgement", |self, expected| {
+    Ok(Intent::eapol_key_monitor(MacAddress::new(expected.mac()).map_err(io::Error::other)?, self))
+});
 
 impl HelperLink {
     /// Launch one sealed extended plan through the typed helper boundary
@@ -920,6 +826,16 @@ impl HelperLink {
         deadline: Instant,
         cancelled: Option<&AtomicBool>,
     ) -> io::Result<Vec<u8>> {
+        self.exchange_with(request, deadline, cancelled, crate::buffer::copy)
+    }
+
+    fn exchange_with<T>(
+        &mut self,
+        request: &[u8],
+        deadline: Instant,
+        cancelled: Option<&AtomicBool>,
+        parse: impl FnOnce(&[u8]) -> io::Result<T>,
+    ) -> io::Result<T> {
         if self.poisoned {
             return Err(io::Error::new(
                 io::ErrorKind::BrokenPipe,
@@ -937,6 +853,7 @@ impl HelperLink {
             self.poisoned = true;
             return Err(error);
         }
+        let mut parse = Some(parse);
         loop {
             if cancelled.is_some_and(|token| token.load(Ordering::Acquire)) {
                 self.cancel();
@@ -948,14 +865,24 @@ impl HelperLink {
                     ));
                 }
             }
-            match self.channel.try_receive(deadline) {
-                Ok(Some(record)) => return Ok(record),
+            match self.channel.try_receive_with(deadline, |record| {
+                // parse is only invoked once when a record arrives
+                let Some(handler) = parse.take() else {
+                    return Err(wire::invalid_record());
+                };
+                handler(record)
+            }) {
+                Ok(Some(value)) => return Ok(value),
                 Ok(None) => {}
                 Err(error) => {
-                    if error.kind() == io::ErrorKind::TimedOut {
-                        self.cancel();
+                    // Only poison or cancel on transport errors; valid worker wire::ERROR replies
+                    // have already consumed `parse` and keep the channel consistent
+                    if parse.is_some() {
+                        if error.kind() == io::ErrorKind::TimedOut {
+                            self.cancel();
+                        }
+                        self.poisoned = true;
                     }
-                    self.poisoned = true;
                     return Err(error);
                 }
             }
@@ -972,17 +899,23 @@ impl HelperLink {
         expected_reply: u8,
         parse: impl FnOnce(&mut Reader<'_>) -> io::Result<T>,
     ) -> io::Result<T> {
-        let response = self.exchange(&[opcode], Instant::now() + RESPONSE_RESERVE, None)?;
-        let mut reader = Reader::new(&response);
-        match reader.u8()? {
-            wire::ERROR => Err(wire::read_error(&mut reader)?),
-            tag if tag == expected_reply => {
-                let value = parse(&mut reader)?;
-                reader.finish()?;
-                Ok(value)
-            }
-            _ => Err(wire::invalid_record()),
-        }
+        self.exchange_with(
+            &[opcode],
+            Instant::now() + RESPONSE_RESERVE,
+            None,
+            |response| {
+                let mut reader = Reader::new(response);
+                match reader.u8()? {
+                    wire::ERROR => Err(wire::read_error(&mut reader)?),
+                    tag if tag == expected_reply => {
+                        let value = parse(&mut reader)?;
+                        reader.finish()?;
+                        Ok(value)
+                    }
+                    _ => Err(wire::invalid_record()),
+                }
+            },
+        )
     }
 }
 
@@ -1049,8 +982,21 @@ impl ActiveLink for HelperLink {
         let encoded = crate::deadline::encode_deadline(deadline, l2_active::MAX_TIMEOUT)?;
         let [d0, d1, d2, d3, d4, d5, d6, d7] = encoded.to_be_bytes();
         let request = [wire::SEND, attempt, d0, d1, d2, d3, d4, d5, d6, d7];
-        let response = self.exchange(&request, deadline + RESPONSE_RESERVE, Some(cancelled))?;
-        expect_ok(&response)?;
+        // Match DirectLink::send_attempt: permit mandatory cleanup frames even after cancellation
+        let effective_cancelled = if self
+            .intent
+            .is_mandatory_cleanup_attempt(self.send_confirmations, attempt)
+        {
+            None
+        } else {
+            Some(cancelled)
+        };
+        self.exchange_with(
+            &request,
+            deadline + RESPONSE_RESERVE,
+            effective_cancelled,
+            expect_ok,
+        )?;
         // Preserve every worker-confirmed send even after the operation deadline
         self.send_confirmations = attempt.saturating_add(1);
         Ok(())
@@ -1104,31 +1050,25 @@ impl ActiveLink for HelperLink {
                 m2,
                 m3,
             ];
-            let response =
-                self.exchange(&request, effective + RESPONSE_RESERVE, Some(cancelled))?;
-            let mut reader = Reader::new(&response);
-            match reader.u8()? {
-                wire::FRAME => {
-                    // IPC scheduling cannot turn a late read into timely evidence
-                    crate::deadline::ensure_before(effective)?;
-                    return decode_frame(&mut reader, self.identity, max_bytes)
-                        .map(ReceiveEvent::Frame);
-                }
-                wire::TIMEOUT => reader.finish()?,
-                wire::FINAL_TIMEOUT => {
-                    reader.finish()?;
-                    return Ok(ReceiveEvent::BackendTimedOut);
-                }
-                wire::CANCELLED => {
-                    reader.finish()?;
-                    return Ok(ReceiveEvent::Cancelled);
-                }
-                wire::DOWN => {
-                    reader.finish()?;
-                    return Ok(ReceiveEvent::InterfaceDown);
-                }
-                wire::ERROR => return Err(wire::read_error(&mut reader)?),
-                _ => return Err(wire::invalid_record()),
+            let identity = self.identity;
+            let backend_deadline = self.deadline;
+            let event = self.exchange_with(
+                &request,
+                effective + RESPONSE_RESERVE,
+                Some(cancelled),
+                |response| {
+                    decode_receive_reply(
+                        response,
+                        Instant::now(),
+                        deadline,
+                        backend_deadline,
+                        identity,
+                        max_bytes,
+                    )
+                },
+            )?;
+            if let Some(event) = event {
+                return Ok(event);
             }
         }
     }
@@ -1218,11 +1158,7 @@ fn write_vtp_transaction_header(
     writer.u8_bytes(domain)?;
     writer.u32(learned_revision);
     writer.ipv4(updater);
-    writer.u8(u8::try_from(vlans.len()).map_err(io::Error::other)?);
-    for vlan in vlans {
-        write_vtp_vlan(writer, vlan)?;
-    }
-    Ok(())
+    writer.write_vec(vlans, write_vtp_vlan)
 }
 
 fn write_vtp_vlan(writer: &mut Writer, vlan: &VtpEthernetVlan) -> io::Result<()> {
@@ -1232,15 +1168,13 @@ fn write_vtp_vlan(writer: &mut Writer, vlan: &VtpEthernetVlan) -> io::Result<()>
     writer.u16(vlan.mtu());
     writer.u32(vlan.said());
     writer.u8_bytes(vlan.name())?;
-    writer.u8(u8::try_from(vlan.tlvs().len()).map_err(io::Error::other)?);
-    for tlv in vlan.tlvs() {
+    writer.write_vec(vlan.tlvs(), |writer, tlv| {
         writer.u8(tlv.tag);
-        writer.u8(u8::try_from(tlv.values.len()).map_err(io::Error::other)?);
-        for value in &tlv.values {
+        writer.write_vec(&tlv.values, |writer, value| {
             writer.u16(*value);
-        }
-    }
-    Ok(())
+            Ok(())
+        })
+    })
 }
 
 #[expect(
@@ -1471,9 +1405,7 @@ pub fn write_open_kind(writer: &mut Writer, kind: &IntentKind) -> io::Result<()>
             write_mpls_scope(writer, *scope);
             writer.u16(source_port.get());
             writer.u16(destination_port.get());
-            writer.bytes(canary_identity.run_id().as_bytes());
-            writer.bytes(canary_identity.source_agent_id().as_bytes());
-            writer.bytes(canary_identity.destination_agent_id().as_bytes());
+            wire::write_canary_identity(writer, *canary_identity);
             writer.bytes(payload);
             writer.u8(1);
         }
@@ -1570,6 +1502,47 @@ fn expect_open(
                 client_deadline.min(crate::deadline::decode_deadline(admitted_deadline)?);
             crate::deadline::ensure_before(admitted)?;
             Ok(admitted)
+        }
+        wire::ERROR => Err(wire::read_error(&mut reader)?),
+        _ => Err(wire::invalid_record()),
+    }
+}
+
+fn decode_receive_reply(
+    response: &[u8],
+    now: Instant,
+    deadline: Instant,
+    backend_deadline: Instant,
+    identity: LinuxInterfaceIdentity,
+    max_bytes: usize,
+) -> io::Result<Option<ReceiveEvent>> {
+    let mut reader = Reader::new(response);
+    match reader.u8()? {
+        wire::FRAME => {
+            // IPC scheduling cannot turn a late read into timely evidence, but a deadline
+            // boundary race is still a clean timeout rather than a transport failure
+            if let Some(status) = crate::direct::deadline_status(now, deadline, backend_deadline) {
+                return Ok(Some(status));
+            }
+            decode_frame(&mut reader, identity, max_bytes)
+                .map(ReceiveEvent::Frame)
+                .map(Some)
+        }
+        wire::TIMEOUT => {
+            reader.finish()?;
+            Ok(None)
+        }
+        wire::FINAL_TIMEOUT => {
+            reader.finish()?;
+            Ok(Some(ReceiveEvent::BackendTimedOut))
+        }
+        wire::CANCELLED => {
+            reader.finish()?;
+            Ok(Some(ReceiveEvent::Cancelled))
+        }
+        wire::DOWN => {
+            reader.finish()?;
+            Ok(Some(ReceiveEvent::InterfaceDown))
         }
         wire::ERROR => Err(wire::read_error(&mut reader)?),
         _ => Err(wire::invalid_record()),

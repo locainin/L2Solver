@@ -1,5 +1,3 @@
-#![cfg(target_os = "linux")]
-
 use std::{
     error::Error, num::NonZeroU8, os::unix::fs::MetadataExt, process::Command,
     sync::atomic::AtomicBool,
@@ -8,19 +6,16 @@ use std::{
 use l2_active::first_hop::vrrp::{VrrpEvidence, VrrpMalformed, VrrpMonitor, VrrpStatus};
 use l2_active_linux::HelperLink;
 
-#[path = "support/switching_membership.rs"]
-mod membership;
-#[path = "support/receive_only.rs"]
-mod support;
+use crate::{receive_only as support, switching_membership as membership};
 
-const PARENT_TEST: &str = "owned_veth_helper_observes_vrrp_v3_without_sending_or_exposing_v2";
+const PARENT_TEST: &str = "vrrp::owned_veth_helper_observes_vrrp_v3_without_sending_or_exposing_v2";
 
 #[test]
 fn receive_only_child_rejects_the_parent_network_namespace() -> Result<(), Box<dyn Error>> {
     let ns = std::fs::metadata("/proc/thread-self/ns/net")?;
     let output = Command::new(std::env::current_exe()?)
         .args(["--exact", PARENT_TEST, "--nocapture"])
-        .env(support::child_mode::ENV, PARENT_TEST)
+        .env(support::ENV, PARENT_TEST)
         .env("L2_TEST_PARENT_NET_DEVICE", ns.dev().to_string())
         .env("L2_TEST_PARENT_NET_INODE", ns.ino().to_string())
         .output()?;
@@ -34,7 +29,7 @@ fn receive_only_child_rejects_the_parent_network_namespace() -> Result<(), Box<d
 #[test]
 fn owned_veth_helper_observes_vrrp_v3_without_sending_or_exposing_v2() -> Result<(), Box<dyn Error>>
 {
-    if support::child_mode::selected(PARENT_TEST)? {
+    if support::selected(PARENT_TEST)? {
         return owned_namespace_child_observes_vrrp_without_sending();
     }
     support::run_fixture(

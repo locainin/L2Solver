@@ -12,6 +12,8 @@ use netlink_packet_generic::{
     ctrl::{GenlCtrl, GenlCtrlCmd, nlas::GenlCtrlAttrs},
 };
 
+use crate::invalid_data as invalid;
+
 use super::transport;
 
 const FEATURES_GET: u8 = 11;
@@ -173,8 +175,4 @@ impl Emitable for Request {
     fn emit(&self, bytes: &mut [u8]) {
         self.attrs.as_slice().emit(bytes);
     }
-}
-
-fn invalid(error: impl Into<Box<dyn std::error::Error + Send + Sync>>) -> io::Error {
-    io::Error::new(io::ErrorKind::InvalidData, error)
 }

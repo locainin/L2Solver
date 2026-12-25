@@ -1,10 +1,9 @@
 use std::{
-    io,
     net::{Ipv4Addr, Ipv6Addr},
     num::NonZeroU32,
     path::Path,
     process::Command,
-    time::{Duration, Instant},
+    time::Duration,
 };
 
 use l2_active::{
@@ -16,10 +15,6 @@ use l2_active::{
     switching::vtp::{
         VtpAddVlanTransactionProbe, VtpDatabaseRequestProbe, VtpEthernetVlan, VtpVersion,
     },
-};
-use rscap::{
-    Interface,
-    linux::{addr::L2Protocol, l2::L2Socket},
 };
 
 use super::{
@@ -68,51 +63,13 @@ fn owned_namespace_child_checks_each_filter() -> TestResult {
     let directory =
         std::env::var_os("L2_TEST_FILTER_DIRECTORY").ok_or("missing fixture directory")?;
     let directory = Path::new(&directory);
-    let cases = intents()?;
-    for (index, intent) in cases.iter().enumerate() {
-        let socket = L2Socket::new()?;
-        socket.set_nonblocking(true)?;
-        filter::attach(&socket, intent)?;
-        let mut replacement = rscap::filter::PacketFilter::accept_all();
-        assert_eq!(
-            socket
-                .set_filter(&mut replacement)
-                .err()
-                .map(|error| error.kind()),
-            Some(io::ErrorKind::PermissionDenied)
-        );
-        let all = u16::try_from(nix::libc::ETH_P_ALL)?.to_be();
-        socket.bind(Interface::new(&interface)?, L2Protocol::Other(all))?;
-        std::fs::write(directory.join(format!("ready-{index}")), b"ready")?;
-        let count: usize =
-            std::fs::read_to_string(directory.join(format!("count-{index}")))?.parse()?;
-        let expected = (0..count)
-            .map(|item| std::fs::read(directory.join(format!("expected-{index}-{item}"))))
-            .collect::<Result<Vec<_>, _>>()?;
-        let mut seen = Vec::new();
-        let deadline = Instant::now() + Duration::from_secs(3);
-        let mut bytes = [0; 2048];
-        while Instant::now() < deadline && seen.len() < count {
-            match socket.recv(&mut bytes) {
-                Ok(length) => seen.push(
-                    bytes
-                        .get(..length)
-                        .ok_or("invalid captured length")?
-                        .to_vec(),
-                ),
-                Err(error) if error.kind() == io::ErrorKind::WouldBlock => std::thread::yield_now(),
-                Err(error) => return Err(error.into()),
-            }
-        }
-        assert_eq!(seen, expected, "unexpected admitted packets for {index}");
-        // A late unrelated packet must not be available after the expected pair
-        std::thread::sleep(Duration::from_millis(40));
-        assert_eq!(
-            socket.recv(&mut bytes).err().map(|error| error.kind()),
-            Some(io::ErrorKind::WouldBlock)
-        );
-        drop(socket);
-        std::fs::write(directory.join(format!("observed-{index}")), b"observed")?;
+    for (index, intent) in intents()?.iter().enumerate() {
+        filter::scope_tests::verify_filter_socket(
+            &interface,
+            directory,
+            &format!("-{index}"),
+            |socket| filter::attach(socket, intent),
+        )?;
     }
     Ok(())
 }

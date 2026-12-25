@@ -261,13 +261,7 @@ fn instructions(intent: &Intent) -> io::Result<Vec<BpfInstruction>> {
         ),
         IntentKind::Dhcp { transaction } => {
             let local = intent.source_mac().bytes();
-            dhcp_udp(
-                &mut program,
-                67,
-                68,
-                Some((transaction.get(), local)),
-                local,
-            );
+            dhcp_udp(&mut program, 67, 68, (transaction.get(), local), local);
         }
         IntentKind::DhcpDiscoverLoad { clients, .. } => {
             dhcp_udp_load(&mut program, intent.source_mac().bytes(), clients);
@@ -277,7 +271,7 @@ fn instructions(intent: &Intent) -> io::Result<Vec<BpfInstruction>> {
                 &mut program,
                 68,
                 67,
-                Some((scope.transaction().get(), scope.client_mac().bytes())),
+                (scope.transaction().get(), scope.client_mac().bytes()),
                 intent.source_mac().bytes(),
             );
         }
@@ -439,19 +433,18 @@ fn dhcp_udp(
     program: &mut Program,
     src_port: u32,
     dst_port: u32,
-    scope: Option<(u32, [u8; 6])>,
+    scope: (u32, [u8; 6]),
     local: [u8; 6],
 ) {
+    let (transaction, client_mac) = scope;
+    let (prefix, suffix) = mac_parts(client_mac);
     ipv4_header(program, 17, 0x3fff);
     program.load_eq(LOAD_HALF_INDEXED, 14, src_port);
     program.load_eq(LOAD_HALF_INDEXED, 16, dst_port);
-    if let Some((transaction, client_mac)) = scope {
-        let (prefix, suffix) = mac_parts(client_mac);
-        program.load_eq(LOAD_WORD_INDEXED, 26, transaction);
-        // Bind both transaction ID and client hardware address so one XID cannot admit other clients
-        program.load_eq(LOAD_WORD_INDEXED, 50, prefix);
-        program.load_eq(LOAD_HALF_INDEXED, 54, suffix);
-    }
+    program.load_eq(LOAD_WORD_INDEXED, 26, transaction);
+    // Bind both transaction ID and client hardware address so one XID cannot admit other clients
+    program.load_eq(LOAD_WORD_INDEXED, 50, prefix);
+    program.load_eq(LOAD_HALF_INDEXED, 54, suffix);
     local_or_broadcast(program, local);
 }
 
@@ -541,11 +534,22 @@ fn discovery(program: &mut Program) {
     program.accept();
     // CDP uses its own group with an LLC and SNAP protocol identifier
     program.mark(Label::DiscoveryCdp);
-    program.branch(GREATER, 1500, Some(Label::Reject), None);
+    cisco_snap(program, 0x2000);
+}
+
+fn cisco_snap_header(program: &mut Program, dst_suffix: u32, protocol: u16) {
     program.load_eq(LOAD_WORD, 0, 0x0100_0ccc);
-    program.load_eq(LOAD_HALF, 4, 0xcccc);
+    program.load_eq(LOAD_HALF, 4, dst_suffix);
+    // The SNAP signature must fit within the declared 802.3 payload
+    program.emit(LOAD_HALF, 12);
+    program.require(GREATER_EQUAL, 8);
+    program.branch(GREATER, 1500, Some(Label::Reject), None);
     program.load_eq(LOAD_WORD, 14, 0xaaaa_0300);
-    program.load_eq(LOAD_WORD, 18, 0x000c_2000);
+    program.load_eq(LOAD_WORD, 18, 0x000c_0000 | u32::from(protocol));
+}
+
+fn cisco_snap(program: &mut Program, protocol: u16) {
+    cisco_snap_header(program, 0xcccc, protocol);
     program.accept();
 }
 

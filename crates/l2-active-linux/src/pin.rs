@@ -1,4 +1,7 @@
-use crate::{InterfaceInfo, InterfaceSelector, Ipv4Assignment, Ipv6PrefixAssignment, vlan};
+use crate::{
+    InterfaceInfo, InterfaceSelector, Ipv4Assignment, Ipv6PrefixAssignment, invalid_data, netlink,
+    vlan,
+};
 use nix::{errno::Errno, ifaddrs::getifaddrs, net::if_::if_nametoindex};
 use rustix::{
     fd::OwnedFd,
@@ -62,7 +65,6 @@ impl PinnedInterface {
         )?;
         require_filesystem(&namespace, NSFS_MAGIC)?;
         let namespace_metadata = fs::fstat(&namespace)?;
-        let ifindex = interface_index(selector)?;
         let interface = fs::openat(
             CWD,
             Path::new("/sys/class/net").join(selector.name()),
@@ -74,7 +76,9 @@ impl PinnedInterface {
         let reported_ifindex = with_property(&interface, "ifindex", |text| {
             text.parse::<u32>().map_err(invalid_data)
         })?;
-        if ifindex != reported_ifindex || ifindex != interface_index(selector)? {
+        // Resolve the name once after opening sysfs to confirm the directory still matches it
+        let ifindex = interface_index(selector)?;
+        if ifindex != reported_ifindex {
             return Err(io::Error::other("selected interface changed while pinning"));
         }
         let identity = l2_capture::LinuxInterfaceIdentity::new(
@@ -126,12 +130,49 @@ pub fn discover_with_pin(
     Ok((info, vlan))
 }
 
+pub fn discover_with_pin_and_client(
+    client: &mut netlink::RouteClient,
+    selector: &InterfaceSelector,
+    pinned: &PinnedInterface,
+    deadline: Instant,
+    cancelled: &AtomicBool,
+) -> io::Result<(InterfaceInfo, Option<vlan::VlanPin>)> {
+    let vlan = vlan::pin_with_client(client, selector, pinned, deadline, cancelled)?;
+    let info =
+        snapshot_with_pin_and_client(client, selector, pinned, vlan.as_ref(), deadline, cancelled)?;
+    Ok((info, vlan))
+}
+
 pub fn snapshot_with_pin(
     selector: &InterfaceSelector,
     pinned: &PinnedInterface,
     vlan: Option<&vlan::VlanPin>,
     deadline: Instant,
     cancelled: &AtomicBool,
+) -> io::Result<InterfaceInfo> {
+    snapshot_with(selector, pinned, vlan, || {
+        revalidate_scope(selector, pinned, vlan, deadline, cancelled)
+    })
+}
+
+pub fn snapshot_with_pin_and_client(
+    client: &mut netlink::RouteClient,
+    selector: &InterfaceSelector,
+    pinned: &PinnedInterface,
+    vlan: Option<&vlan::VlanPin>,
+    deadline: Instant,
+    cancelled: &AtomicBool,
+) -> io::Result<InterfaceInfo> {
+    snapshot_with(selector, pinned, vlan, || {
+        revalidate_scope_with_client(client, selector, pinned, vlan, deadline, cancelled)
+    })
+}
+
+fn snapshot_with(
+    selector: &InterfaceSelector,
+    pinned: &PinnedInterface,
+    vlan: Option<&vlan::VlanPin>,
+    revalidate: impl FnOnce() -> io::Result<()>,
 ) -> io::Result<InterfaceInfo> {
     let mac = with_property(&pinned.interface, "address", parse_mac)?;
     let mtu = with_property(&pinned.interface, "mtu", |text| {
@@ -147,7 +188,7 @@ pub fn snapshot_with_pin(
     ipv6_assignments.sort_unstable();
     ipv6_assignments.dedup();
     // Recheck the held identities and VLAN metadata after sampling properties
-    revalidate_scope(selector, pinned, vlan, deadline, cancelled)?;
+    revalidate()?;
     Ok(InterfaceInfo {
         name: selector.name().to_owned(),
         identity: pinned.identity,
@@ -172,6 +213,20 @@ pub fn revalidate_scope(
         || vlan::check_unscoped(selector, selected, deadline, cancelled),
         |vlan| vlan.revalidate(selector, selected, deadline, cancelled),
     )
+}
+
+pub fn revalidate_scope_with_client(
+    client: &mut netlink::RouteClient,
+    selector: &InterfaceSelector,
+    selected: &PinnedInterface,
+    vlan: Option<&vlan::VlanPin>,
+    deadline: Instant,
+    cancelled: &AtomicBool,
+) -> io::Result<()> {
+    match vlan {
+        None => vlan::check_unscoped_with_client(client, selector, selected, deadline, cancelled),
+        Some(vlan) => vlan.revalidate_with_client(client, selector, selected, deadline, cancelled),
+    }
 }
 
 fn read_flags(interface: &OwnedFd) -> io::Result<u32> {
@@ -210,14 +265,23 @@ fn with_property<T>(
     // Read bounded sysfs properties onto the stack to avoid heap allocations on poll ticks
     let mut file = File::from(fd);
     let mut buffer = [0_u8; 128];
+    let length = read_bounded(&mut file, &mut buffer)?;
+    let slice = buffer.get(..length).unwrap_or(&[]);
+    let text = std::str::from_utf8(slice).map_err(invalid_data)?;
+    parse(text.trim())
+}
+
+fn read_bounded(reader: &mut impl Read, buffer: &mut [u8]) -> io::Result<usize> {
     let mut length = 0_usize;
     while length < buffer.len() {
         let Some(slot) = buffer.get_mut(length..) else {
             break;
         };
-        match file.read(slot)? {
-            0 => break,
-            read => length += read,
+        match reader.read(slot) {
+            Ok(0) => break,
+            Ok(read) => length += read,
+            Err(error) if error.kind() == io::ErrorKind::Interrupted => {}
+            Err(error) => return Err(error),
         }
     }
     if length == buffer.len() {
@@ -226,9 +290,7 @@ fn with_property<T>(
             "oversized interface property",
         ));
     }
-    let slice = buffer.get(..length).unwrap_or(&[]);
-    let text = std::str::from_utf8(slice).map_err(invalid_data)?;
-    parse(text.trim())
+    Ok(length)
 }
 
 fn parse_mac(value: &str) -> io::Result<[u8; 6]> {
@@ -321,6 +383,51 @@ fn ipv6_prefix_len(netmask: Ipv6Addr) -> io::Result<u8> {
     Ok(prefix_len)
 }
 
-fn invalid_data(error: impl std::error::Error + Send + Sync + 'static) -> io::Error {
-    io::Error::new(io::ErrorKind::InvalidData, error)
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    struct InterruptedReader<'a> {
+        interrupts: usize,
+        data: &'a [u8],
+    }
+
+    impl Read for InterruptedReader<'_> {
+        fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+            if self.interrupts > 0 {
+                self.interrupts -= 1;
+                return Err(io::Error::from(io::ErrorKind::Interrupted));
+            }
+            let count = self.data.len().min(buf.len());
+            if let (Some(dst), Some(src)) = (buf.get_mut(..count), self.data.get(..count)) {
+                dst.copy_from_slice(src);
+            }
+            self.data = self.data.get(count..).unwrap_or(&[]);
+            Ok(count)
+        }
+    }
+
+    #[test]
+    fn read_bounded_retries_eintr_and_rejects_oversized_property() -> io::Result<()> {
+        let mut reader = InterruptedReader {
+            interrupts: 2,
+            data: b"0x1003\n",
+        };
+        let mut buffer = [0_u8; 32];
+        let length = read_bounded(&mut reader, &mut buffer)?;
+        assert_eq!(buffer.get(..length), Some(b"0x1003\n".as_slice()));
+
+        let mut oversized = InterruptedReader {
+            interrupts: 1,
+            data: &[b'a'; 16],
+        };
+        let mut small = [0_u8; 16];
+        assert_eq!(
+            read_bounded(&mut oversized, &mut small)
+                .err()
+                .map(|error| error.kind()),
+            Some(io::ErrorKind::InvalidData)
+        );
+        Ok(())
+    }
 }

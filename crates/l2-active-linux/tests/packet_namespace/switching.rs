@@ -1,5 +1,3 @@
-#![cfg(target_os = "linux")]
-
 use std::{error::Error, sync::atomic::AtomicBool};
 
 use l2_active::switching::{
@@ -8,22 +6,19 @@ use l2_active::switching::{
 };
 use l2_active_linux::HelperLink;
 
-#[path = "support/switching_membership.rs"]
-mod membership;
-#[path = "support/receive_only.rs"]
-mod support;
+use crate::{receive_only as support, switching_membership as membership};
 
-const DTP: &[u8] = include_bytes!("../../l2-active/tests/switching/fixtures/dtp.bin");
-const VTP: &[u8] = include_bytes!("../../l2-active/tests/switching/fixtures/vtp-summary.bin");
+const DTP: &[u8] = include_bytes!("../../../l2-active/tests/switching/fixtures/dtp.bin");
+const VTP: &[u8] = include_bytes!("../../../l2-active/tests/switching/fixtures/vtp-summary.bin");
 const MULTICAST: &str = "01000ccccccc";
 const FIXTURE: &str = "../l2-active/tests/switching/fixtures/veth.py";
 const MARKER: &str = "switching_delivered=true no_client_send=true cleanup_confirmed=true";
-const DTP_PARENT_TEST: &str = "owned_veth_delivers_dtp_through_the_restricted_helper";
-const VTP_PARENT_TEST: &str = "owned_veth_delivers_vtp_through_the_restricted_helper";
+const DTP_PARENT_TEST: &str = "switching::owned_veth_delivers_dtp_through_the_restricted_helper";
+const VTP_PARENT_TEST: &str = "switching::owned_veth_delivers_vtp_through_the_restricted_helper";
 
 #[test]
 fn owned_veth_delivers_dtp_through_the_restricted_helper() -> Result<(), Box<dyn Error>> {
-    if support::child_mode::selected(DTP_PARENT_TEST)? {
+    if support::selected(DTP_PARENT_TEST)? {
         return owned_namespace_child_observes_dtp_without_sending();
     }
     support::run_fixture(FIXTURE, DTP_PARENT_TEST, MARKER)
@@ -31,7 +26,7 @@ fn owned_veth_delivers_dtp_through_the_restricted_helper() -> Result<(), Box<dyn
 
 #[test]
 fn owned_veth_delivers_vtp_through_the_restricted_helper() -> Result<(), Box<dyn Error>> {
-    if support::child_mode::selected(VTP_PARENT_TEST)? {
+    if support::selected(VTP_PARENT_TEST)? {
         return owned_namespace_child_observes_vtp_without_sending();
     }
     support::run_fixture(FIXTURE, VTP_PARENT_TEST, MARKER)

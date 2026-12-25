@@ -14,9 +14,14 @@ impl InterfaceSelector {
             || name.len() >= 16
             || name == "."
             || name == ".."
-            || name
-                .bytes()
-                .any(|byte| byte == 0 || byte == b'/' || byte == b':' || byte.is_ascii_whitespace())
+            || name.bytes().any(|byte| {
+                // Match Linux dev_valid_name(): reject NUL, '/', ':', and C isspace() (including '\v')
+                byte == 0
+                    || byte == b'/'
+                    || byte == b':'
+                    || byte.is_ascii_whitespace()
+                    || byte == 0x0b
+            })
         {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidInput,

@@ -1,5 +1,4 @@
-#[path = "../support/child_mode.rs"]
-mod child_mode;
+use crate::child_mode;
 mod synchronize;
 
 use l2_active::{ArpProbe, ArpReport, Limits, NeighborStatus, StopReason};
@@ -63,8 +62,7 @@ fn fixture(protocol: &str, case: &str) -> Result<(), Box<dyn Error>> {
     Ok(())
 }
 
-#[test]
-fn ieee8021q_arp_uses_the_configured_vlan_and_filters_wrong_vid() -> Result<(), Box<dyn Error>> {
+pub fn run_ieee8021q_arp() -> Result<(), Box<dyn Error>> {
     if child_mode::selected("vlan-normal")? {
         return owned_vlan_child_rejects_wrong_vid_and_observes_matching_reply();
     }
@@ -76,8 +74,7 @@ fn ieee8021ad_arp_uses_the_configured_vlan_and_filters_wrong_vid() -> Result<(),
     fixture("802.1ad", "normal")
 }
 
-#[test]
-fn reorder_off_is_rejected_before_any_transmission() -> Result<(), Box<dyn Error>> {
+pub fn run_reorder_off() -> Result<(), Box<dyn Error>> {
     if child_mode::selected("vlan-change")? {
         return owned_vlan_child_checks_reorder_admission_and_changes();
     }

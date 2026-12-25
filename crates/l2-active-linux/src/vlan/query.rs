@@ -7,7 +7,7 @@ use netlink_packet_route::{RouteNetlinkMessage, link::LinkMessage};
 
 use super::{VlanData, decode};
 
-const MAX_REPLY_BYTES: usize = 65_536;
+pub const MAX_REPLY_BYTES: usize = 65_536;
 
 pub(super) fn lookup(
     index: u32,
@@ -19,6 +19,18 @@ pub(super) fn lookup(
             request(index, sequence, port)
         })?;
     decode::decode_link(&bytes, index)
+}
+
+pub(super) fn lookup_with_client(
+    client: &mut crate::netlink::RouteClient,
+    index: u32,
+    deadline: Instant,
+    cancelled: &AtomicBool,
+) -> io::Result<Option<VlanData>> {
+    let bytes = client.exchange(deadline, cancelled, |sequence, port| {
+        request(index, sequence, port)
+    })?;
+    decode::decode_link(bytes, index)
 }
 
 pub(super) fn request(index: u32, sequence: u32, port: u32) -> NetlinkMessage<RouteNetlinkMessage> {

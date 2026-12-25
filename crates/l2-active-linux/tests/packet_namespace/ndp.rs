@@ -1,5 +1,3 @@
-#![cfg(target_os = "linux")]
-
 use l2_active::{ActiveLink, Limits, NeighborStatus, StopReason};
 use l2_active_linux::{HelperLink, InterfaceSelector, ndp};
 use l2_core::MacAddress;
@@ -13,12 +11,12 @@ use std::{
     time::{Duration, Instant},
 };
 
-#[path = "support/probe_fixture.rs"]
-mod support;
+use crate::probe_fixture as support;
 
 const FIXTURE: &str = "../l2-active/tests/ndp/fixtures/veth.py";
 const MARKER: &str = "request_captured=true advertisement_captured=true cleanup_confirmed=true";
-const PARENT_TEST: &str = "owned_veth_carries_one_typed_link_local_solicitation_and_advertisement";
+const PARENT_TEST: &str =
+    "ndp::owned_veth_carries_one_typed_link_local_solicitation_and_advertisement";
 
 #[test]
 fn ndp_fixture_witnesses_synthetic_exchange_and_cleanup() -> Result<(), Box<dyn Error>> {
@@ -52,7 +50,7 @@ fn ndp_fixture_rejects_a_command_that_sends_no_solicitation() -> Result<(), Box<
 #[test]
 fn owned_veth_carries_one_typed_link_local_solicitation_and_advertisement()
 -> Result<(), Box<dyn Error>> {
-    if support::child_mode::selected(PARENT_TEST)? {
+    if support::selected(PARENT_TEST)? {
         return owned_namespace_child_performs_one_link_local_ndp_probe();
     }
     run_owned_veth(None)

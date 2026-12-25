@@ -3,11 +3,12 @@ use crate::{
     channel::{Channel, Peer},
     direct::DirectLink,
     intent::{ActiveAssessmentAcknowledgement, Intent, ListenKind, MplsScope},
+    invalid_input,
     packet::errno,
-    wire::{self, Reader, Writer},
+    wire::{self, Reader, Writer, read_trailer},
 };
 use l2_active::{
-    ActiveLink, ArpProbe, Limits, NdpProbe, ReceiveEvent,
+    ActiveLink, ArpProbe, NdpProbe, ReceiveEvent,
     canary::CanaryTx,
     dhcp::{
         DhcpDiscoverLoadProbe, DhcpProbe, DhcpReleaseProbe, DhcpRogueServerProbe,
@@ -26,10 +27,10 @@ use l2_active::{
         VtpDeleteVlanProbe, VtpEthernetVlan, VtpVersion,
     },
 };
-use l2_capture::{CapturedFrame, Direction};
+use l2_capture::{CaptureMetadata, Direction};
 use l2_core::MacAddress;
 use nix::{
-    poll::{PollFd, PollFlags, poll},
+    poll::{PollFd, PollFlags, PollTimeout, poll},
     unistd::dup,
 };
 use std::{
@@ -106,8 +107,15 @@ pub fn run_helper() -> io::Result<()> {
         channel.send(&wire::error_record(&error), startup_deadline)?;
         return Err(error);
     }
+    // Start cancellation monitoring before OPEN admission; the monitor thread drops
+    // its own capabilities immediately so it never retains CAP_NET_RAW
+    let cancelled = Arc::new(AtomicBool::new(false));
+    if let Err(error) = start_cancellation_monitor(control, Arc::clone(&cancelled)) {
+        channel.send(&wire::error_record(&error), startup_deadline)?;
+        return Err(error);
+    }
     let request = channel.receive(startup_deadline)?;
-    let opened = open_request(&request).and_then(|opened| {
+    let opened = open_request(&request, &cancelled).and_then(|opened| {
         // The already-bound socket remains usable after dropping raw authority
         crate::privileges::drop_all()?;
         Ok(opened)
@@ -120,11 +128,6 @@ pub fn run_helper() -> io::Result<()> {
         }
     };
     let operation_deadline = deadline + CLEANUP_RESERVE;
-    let cancelled = Arc::new(AtomicBool::new(false));
-    if let Err(error) = start_cancellation_monitor(control, Arc::clone(&cancelled)) {
-        channel.send(&wire::error_record(&error), startup_deadline)?;
-        return Err(error);
-    }
     let frame = link.request_frame();
     let mut opened = Writer::with_capacity(wire::OK, frame.len() + 14)?;
     opened.u8(link.request_tag());
@@ -152,7 +155,7 @@ pub fn run_helper() -> io::Result<()> {
     }
 }
 
-fn open_request(bytes: &[u8]) -> io::Result<(DirectLink, Instant)> {
+fn open_request(bytes: &[u8], cancelled: &AtomicBool) -> io::Result<(DirectLink, Instant)> {
     let mut reader = Reader::new(bytes);
     if reader.u8()? != wire::OPEN || reader.u8()? != wire::VERSION {
         return Err(wire::invalid_record());
@@ -167,19 +170,8 @@ fn open_request(bytes: &[u8]) -> io::Result<(DirectLink, Instant)> {
     let (intent, requested) = decode_open_intent(&mut reader, kind, profile, mac)?;
     reader.finish()?;
     let deadline = requested.min(Instant::now() + intent.limits().timeout());
-    let link = DirectLink::open(&selector, identity, vlan, intent, deadline)?;
+    let link = DirectLink::open(&selector, identity, vlan, intent, deadline, cancelled)?;
     Ok((link, deadline))
-}
-
-fn read_trailer(reader: &mut Reader<'_>) -> io::Result<(Limits, Instant)> {
-    let limits = Limits::new(
-        Duration::from_millis(u64::from(reader.u32()?)),
-        reader.u32()?,
-        reader.u64()?,
-    )
-    .map_err(invalid_input)?;
-    let requested = crate::deadline::decode_deadline(reader.u64()?)?;
-    Ok((limits, requested))
 }
 
 fn decode_open_intent(
@@ -597,15 +589,7 @@ fn decode_mpls_active(
         27 => {
             let source_port = reader.non_zero_u16()?;
             let destination_port = reader.non_zero_u16()?;
-            let canary_identity = l2_canary::CanaryIdentity::new(
-                l2_canary::RunId::from_recorded(reader.array::<{ l2_canary::ID_LEN }>()?)
-                    .map_err(invalid_input)?,
-                l2_canary::AgentId::new(reader.array::<{ l2_canary::ID_LEN }>()?)
-                    .map_err(invalid_input)?,
-                l2_canary::AgentId::new(reader.array::<{ l2_canary::ID_LEN }>()?)
-                    .map_err(invalid_input)?,
-            )
-            .map_err(invalid_input)?;
+            let canary_identity = wire::read_canary_identity(reader)?;
             let payload = reader.array::<{ l2_canary::WIRE_LEN }>()?;
             require_active_ack(reader)?;
             let (limits, requested) = read_trailer(reader)?;
@@ -693,14 +677,7 @@ fn read_vtp_transaction<'a>(reader: &mut Reader<'a>) -> io::Result<VtpTransactio
     let domain = reader.u8_slice()?;
     let learned_revision = reader.u32()?;
     let updater = reader.ipv4()?;
-    let count = usize::from(reader.u8()?);
-    let mut current_vlans = Vec::new();
-    current_vlans
-        .try_reserve_exact(count)
-        .map_err(io::Error::other)?;
-    for _ in 0..count {
-        current_vlans.push(read_vtp_vlan(reader)?);
-    }
+    let current_vlans = reader.read_vec(read_vtp_vlan)?;
     Ok(VtpTransactionFields {
         version,
         domain,
@@ -717,22 +694,11 @@ fn read_vtp_vlan(reader: &mut Reader<'_>) -> io::Result<VtpEthernetVlan> {
     let mtu = reader.u16()?;
     let said = reader.u32()?;
     let name = reader.u8_slice()?;
-    let tlv_count = usize::from(reader.u8()?);
-    let mut tlvs = Vec::new();
-    tlvs.try_reserve_exact(tlv_count)
-        .map_err(io::Error::other)?;
-    for _ in 0..tlv_count {
+    let tlvs = reader.read_vec(|reader| {
         let tag = reader.u8()?;
-        let value_count = usize::from(reader.u8()?);
-        let mut values = Vec::new();
-        values
-            .try_reserve_exact(value_count)
-            .map_err(io::Error::other)?;
-        for _ in 0..value_count {
-            values.push(reader.u16()?);
-        }
-        tlvs.push(l2_active::switching::vtp::VtpVlanTlv { tag, values });
-    }
+        let values = reader.read_vec(Reader::u16)?;
+        Ok(l2_active::switching::vtp::VtpVlanTlv { tag, values })
+    })?;
     VtpEthernetVlan::from_fields(id, status, vlan_type, mtu, said, name, &tlvs)
         .map_err(invalid_input)
 }
@@ -783,13 +749,22 @@ fn operation(
                 }
                 Err(error) => return Err(error),
             };
-            match link.receive(deadline, cancelled, max_bytes)? {
-                ReceiveEvent::Frame(frame) => encode_frame(&frame),
-                ReceiveEvent::TimedOut => Ok(Writer::new(wire::TIMEOUT).finish()),
-                ReceiveEvent::BackendTimedOut => Ok(Writer::new(wire::FINAL_TIMEOUT).finish()),
-                ReceiveEvent::Cancelled => Ok(Writer::new(wire::CANCELLED).finish()),
-                ReceiveEvent::InterfaceDown => Ok(Writer::new(wire::DOWN).finish()),
-            }
+            link.receive_with(
+                deadline,
+                cancelled,
+                max_bytes,
+                |bytes, metadata| encode_frame_parts(bytes, &metadata),
+                |event| {
+                    let opcode = match event {
+                        ReceiveEvent::TimedOut => wire::TIMEOUT,
+                        ReceiveEvent::BackendTimedOut => wire::FINAL_TIMEOUT,
+                        ReceiveEvent::Cancelled => wire::CANCELLED,
+                        ReceiveEvent::InterfaceDown => wire::DOWN,
+                        ReceiveEvent::Frame(_) => wire::ERROR,
+                    };
+                    Writer::new(opcode).finish()
+                },
+            )
         }
         wire::PRE_SEND => {
             reader.finish()?;
@@ -830,9 +805,8 @@ fn operation(
     }
 }
 
-fn encode_frame(frame: &CapturedFrame) -> io::Result<Vec<u8>> {
-    let metadata = frame.metadata();
-    let mut writer = Writer::with_capacity(wire::FRAME, frame.captured_len() + 16)?;
+fn encode_frame_parts(bytes: &[u8], metadata: &CaptureMetadata) -> io::Result<Vec<u8>> {
+    let mut writer = Writer::with_capacity(wire::FRAME, bytes.len() + 16)?;
     writer.u8(u8::from(metadata.linux_interface().is_some()));
     writer.u8(match metadata.direction() {
         Direction::Inbound => 1,
@@ -848,7 +822,7 @@ fn encode_frame(frame: &CapturedFrame) -> io::Result<Vec<u8>> {
         None => writer.u8(0),
     }
     writer.u32(metadata.original_len());
-    writer.bytes(frame.bytes());
+    writer.bytes(bytes);
     let record = writer.finish();
     if record.len() > wire::MAX_RECORD {
         return Err(wire::invalid_record());
@@ -857,26 +831,25 @@ fn encode_frame(frame: &CapturedFrame) -> io::Result<Vec<u8>> {
 }
 
 fn start_cancellation_monitor(control: OwnedFd, cancelled: Arc<AtomicBool>) -> io::Result<()> {
+    let (ready_tx, ready_rx) = std::sync::mpsc::sync_channel(1);
     std::thread::Builder::new()
         .name("l2-active-cancel".into())
         .spawn(move || {
+            let dropped = crate::privileges::drop_all();
+            let ok = dropped.is_ok();
+            let _ignored = ready_tx.send(dropped);
+            if !ok {
+                return;
+            }
             let mut descriptors = [PollFd::new(
                 control.as_fd(),
                 PollFlags::POLLIN | PollFlags::POLLHUP,
             )];
-            loop {
-                match poll(&mut descriptors, 20_u16) {
-                    Ok(0) | Err(nix::errno::Errno::EINTR) => {}
-                    _ => {
-                        cancelled.store(true, Ordering::Release);
-                        break;
-                    }
-                }
-            }
+            // Block until the parent signals cancellation or closes the control pipe
+            while poll(&mut descriptors, PollTimeout::NONE) == Err(nix::errno::Errno::EINTR) {}
+            cancelled.store(true, Ordering::Release);
         })?;
-    Ok(())
-}
-
-fn invalid_input(error: impl std::error::Error + Send + Sync + 'static) -> io::Error {
-    io::Error::new(io::ErrorKind::InvalidInput, error)
+    ready_rx
+        .recv()
+        .map_err(|_| io::Error::other("cancellation monitor failed during startup"))?
 }

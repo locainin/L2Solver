@@ -1,6 +1,6 @@
+use crate::invalid_data;
 use l2_capture::{
-    CaptureMetadata, CapturedFrame, Direction, FcsStatus, InterfaceId, LinuxInterfaceIdentity,
-    VlanAuxData,
+    CaptureMetadata, Direction, FcsStatus, InterfaceId, LinuxInterfaceIdentity, VlanAuxData,
 };
 use nix::sys::socket::{ControlMessageOwned, MsgFlags, SockaddrStorage, recvmsg};
 use nix::{libc, setsockopt_impl, sockopt_impl};
@@ -46,36 +46,50 @@ impl FrameScratch {
             ancillary: crate::buffer::zeroed(nix::sys::socket::cmsg_space::<[u8; 20]>())?,
         })
     }
+
+    pub fn bytes(&self, length: usize) -> io::Result<&[u8]> {
+        self.bytes
+            .get(..length)
+            .ok_or_else(|| io::Error::other("captured frame length exceeds scratch buffer"))
+    }
 }
 
-pub fn read_frame(
+pub fn read_frame_into_scratch(
     socket: &L2Socket,
     identity: LinuxInterfaceIdentity,
     max_bytes: usize,
     scratch: &mut FrameScratch,
     charge: impl FnOnce(usize) -> io::Result<()>,
-) -> io::Result<CapturedFrame> {
+) -> io::Result<(usize, CaptureMetadata)> {
     let retained_limit = max_bytes.min(l2_capture::MAX_FRAME_LENGTH);
-    let buffer = scratch
-        .bytes
-        .get_mut(..retained_limit)
-        .ok_or_else(|| io::Error::other("receive scratch buffer is undersized"))?;
-    scratch.ancillary.fill(0);
-    let mut iov = [IoSliceMut::new(buffer)];
-    let message = recvmsg::<SockaddrStorage>(
-        socket.as_raw_fd(),
-        &mut iov,
-        Some(&mut scratch.ancillary),
-        MsgFlags::MSG_DONTWAIT | MsgFlags::MSG_TRUNC,
-    )
-    .map_err(errno)?;
+    let (raw_len, address, auxiliary) = loop {
+        let buffer = scratch
+            .bytes
+            .get_mut(..retained_limit)
+            .ok_or_else(|| io::Error::other("receive scratch buffer is undersized"))?;
+        scratch.ancillary.fill(0);
+        let mut iov = [IoSliceMut::new(buffer)];
+        match recvmsg::<SockaddrStorage>(
+            socket.as_raw_fd(),
+            &mut iov,
+            Some(&mut scratch.ancillary),
+            MsgFlags::MSG_DONTWAIT | MsgFlags::MSG_TRUNC,
+        ) {
+            Ok(message) => {
+                let address = message
+                    .address
+                    .and_then(|value| value.as_link_addr().copied());
+                let auxiliary = read_auxiliary(&message);
+                break (message.bytes, address, auxiliary);
+            }
+            Err(nix::errno::Errno::EINTR) => {}
+            Err(error) => return Err(errno(error)),
+        }
+    };
     // The socket consumed this record even if later metadata checks fail
-    let captured_len = message.bytes.min(retained_limit);
+    let captured_len = raw_len.min(retained_limit);
     charge(captured_len)?;
-    let original_len = u32::try_from(message.bytes).map_err(invalid_data)?;
-    let address = message
-        .address
-        .and_then(|value| value.as_link_addr().copied());
+    let original_len = u32::try_from(raw_len).map_err(invalid_data)?;
     let source_matches = address
         .is_some_and(|value| u32::try_from(value.ifindex()).ok() == Some(identity.ifindex()));
     let direction = match address
@@ -86,13 +100,7 @@ pub fn read_frame(
         Some(4) => Direction::Outbound,
         _ => Direction::Unknown,
     };
-    let auxiliary = read_auxiliary(&message);
     let (direction, vlan) = qualify_auxiliary(direction, auxiliary);
-    let captured = scratch
-        .bytes
-        .get(..captured_len)
-        .ok_or_else(|| io::Error::other("captured frame length exceeds scratch buffer"))?;
-    let bytes = crate::buffer::copy(captured)?;
     let mut metadata = CaptureMetadata::new(
         InterfaceId {
             section: 0,
@@ -108,7 +116,7 @@ pub fn read_frame(
     if source_matches {
         metadata = metadata.with_linux_interface(identity);
     }
-    CapturedFrame::new(bytes, metadata).map_err(invalid_data)
+    Ok((captured_len, metadata))
 }
 
 fn read_auxiliary(message: &nix::sys::socket::RecvMsg<'_, '_, SockaddrStorage>) -> Auxiliary {
@@ -177,8 +185,4 @@ fn read_array<const SIZE: usize>(bytes: &[u8], offset: usize) -> io::Result<[u8;
 
 pub fn errno(error: nix::errno::Errno) -> io::Error {
     io::Error::from_raw_os_error(error as i32)
-}
-
-fn invalid_data(error: impl std::error::Error + Send + Sync + 'static) -> io::Error {
-    io::Error::new(io::ErrorKind::InvalidData, error)
 }
