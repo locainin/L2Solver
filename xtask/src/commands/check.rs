@@ -2,7 +2,7 @@
 
 use std::path::Path;
 
-use crate::{dependency_policy, process::CommandSpec};
+use crate::{dependency_policy, process::CommandSpec, structure};
 
 const WORKSPACE_OPTIONS: &[&str] = &[
     "--workspace",
@@ -15,6 +15,8 @@ const WORKSPACE_OPTIONS: &[&str] = &[
 pub(super) fn run(root: &Path) -> Result<(), Box<dyn std::error::Error>> {
     println!("checking workspace dependency policy");
     dependency_policy::check(root)?;
+    println!("checking repository structure");
+    structure::check(root)?;
     for specification in specifications() {
         super::run(root, &specification)?;
     }

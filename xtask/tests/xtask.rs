@@ -15,3 +15,5 @@ mod offline;
 mod package;
 #[path = "xtask/process.rs"]
 mod process;
+#[path = "xtask/structure.rs"]
+mod structure;
