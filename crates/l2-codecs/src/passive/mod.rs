@@ -4,7 +4,7 @@
 //! to the discovery adapter and is applied only after classification
 
 mod arp;
-mod bytes;
+pub(crate) mod bytes;
 mod cdp;
 pub(crate) mod dhcp;
 mod dispatch;
@@ -12,18 +12,17 @@ pub mod dns;
 mod eapol;
 mod first_hop;
 mod fragments;
-mod igmp;
+pub(crate) mod igmp;
 mod integrity;
 mod ip;
 mod ipv4;
 mod ipv6;
 pub mod link;
 mod macsec;
-mod mka;
-mod mld;
+pub(crate) mod mka;
 mod model;
 mod slow;
-mod snap;
+pub(crate) mod snap;
 mod transport;
 mod udp;
 

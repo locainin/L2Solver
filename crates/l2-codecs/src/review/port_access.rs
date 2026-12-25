@@ -52,41 +52,13 @@ fn eap(body: &[u8]) -> Option<Fields> {
 }
 
 fn mka(body: &[u8]) -> Option<Fields> {
-    // Exclude the mandatory integrity value from the parameter walk
-    let (sets, _) = body.split_last_chunk::<16>()?;
-    let (&[version @ 1..=3, _, hi, lo], tail) = sets.split_first_chunk::<4>()? else {
-        return None;
-    };
-    let length = parameter_len(hi, lo);
-    if length < 28 {
-        return None;
-    }
-    let mut rest = tail.get(length.next_multiple_of(4)..)?;
-    let mut count = 1;
-    let mut indicator = false;
-    while !rest.is_empty() {
-        if count == 65 {
-            return None;
-        }
-        let (&[kind, _, hi, lo], tail) = rest.split_first_chunk::<4>()?;
-        let length = parameter_len(hi, lo);
-        count += 1;
-        if kind == 255 {
-            if length != 16 || !tail.is_empty() {
-                return None;
-            }
-            indicator = true;
-            break;
-        }
-        rest = tail.get(length.next_multiple_of(4)..)?;
-    }
+    let summary = crate::passive::mka::inspect(body).ok()?;
     Some(Fields::from([
-        ("mka.version", version.into()),
-        ("mka.parameter_count", count),
-        ("mka.icv_indicator_present", indicator.into()),
+        ("mka.version", summary.version.into()),
+        ("mka.parameter_count", summary.parameter_count),
+        (
+            "mka.icv_indicator_present",
+            summary.icv_indicator_present.into(),
+        ),
     ]))
-}
-
-fn parameter_len(hi: u8, lo: u8) -> usize {
-    usize::from(u16::from_be_bytes([hi & 15, lo]))
 }

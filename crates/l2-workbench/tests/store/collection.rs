@@ -323,6 +323,7 @@ fn packet_block_drops_and_interface_loss_persistence() -> TestResult {
         stats.extend_from_slice(&5_u16.to_le_bytes());
         stats.extend_from_slice(&8_u16.to_le_bytes());
         stats.extend_from_slice(&drops.to_le_bytes());
+        stats.extend_from_slice(&0_u32.to_le_bytes());
         let len = u32::try_from(stats.len() + 12)?;
         bytes.extend_from_slice(&5_u32.to_le_bytes());
         bytes.extend_from_slice(&len.to_le_bytes());

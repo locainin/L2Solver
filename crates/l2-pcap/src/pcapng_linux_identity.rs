@@ -16,6 +16,28 @@ pub fn encode(identity: LinuxInterfaceIdentity) -> String {
     )
 }
 
+pub const fn encoded_len(identity: LinuxInterfaceIdentity) -> usize {
+    PREFIX.len()
+        + decimal_len(identity.namespace_device())
+        + 1
+        + decimal_len(identity.namespace_inode())
+        + 1
+        + decimal_len(identity.interface_device())
+        + 1
+        + decimal_len(identity.interface_inode())
+        + 1
+        + decimal_len(identity.ifindex() as u64)
+}
+
+const fn decimal_len(mut value: u64) -> usize {
+    let mut digits = 1;
+    while value >= 10 {
+        value /= 10;
+        digits += 1;
+    }
+    digits
+}
+
 pub fn decode(bytes: &[u8]) -> Result<Option<LinuxInterfaceIdentity>, Error> {
     // Ordinary descriptions and unknown versions do not assert a recognized identity
     let Some(suffix) = bytes.strip_prefix(PREFIX.as_bytes()) else {

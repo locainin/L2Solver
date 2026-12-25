@@ -3,8 +3,10 @@
 use crate::{
     CollectionSummary, Error,
     header::ByteOrder,
-    pcapng_blocks::{BLOCK_TRAILER_LENGTH, INTERFACE_STATISTICS_BLOCK, read_u32, read_u64},
-    pcapng_options::{OptionScope, parse_options},
+    pcapng_blocks::{
+        BLOCK_TRAILER_LENGTH, INTERFACE_STATISTICS_BLOCK, invalid_block_length, read_u32, read_u64,
+    },
+    pcapng_options::{OptionScope, visit_options},
 };
 
 const MIN_LENGTH: usize = 24;
@@ -17,27 +19,28 @@ pub struct Statistics {
 
 pub fn decode(bytes: &[u8], order: ByteOrder) -> Result<(u32, Statistics), Error> {
     if bytes.len() < MIN_LENGTH {
-        return Err(Error::InvalidBlockLength {
-            block_type: INTERFACE_STATISTICS_BLOCK,
-            length: u32::try_from(bytes.len()).unwrap_or(u32::MAX),
-        });
+        return Err(invalid_block_length(
+            INTERFACE_STATISTICS_BLOCK,
+            bytes.len(),
+        ));
     }
     let interface = read_u32(bytes, 8, order)?;
     let body_end = bytes.len() - BLOCK_TRAILER_LENGTH;
-    let options = parse_options(
+    let mut statistics = Statistics::default();
+    visit_options(
         INTERFACE_STATISTICS_BLOCK,
         bytes.get(20..body_end).ok_or(Error::InvalidHeaderLayout)?,
         OptionScope::InterfaceStatistics,
         order,
+        |code, value| {
+            match code {
+                5 => statistics.interface_dropped = Some(read_u64(value, 0, order)?),
+                7 => statistics.os_dropped = Some(read_u64(value, 0, order)?),
+                _ => {}
+            }
+            Ok(())
+        },
     )?;
-    let mut statistics = Statistics::default();
-    for option in options {
-        match option.code {
-            5 => statistics.interface_dropped = Some(read_u64(&option.value, 0, order)?),
-            7 => statistics.os_dropped = Some(read_u64(&option.value, 0, order)?),
-            _ => {}
-        }
-    }
     Ok((interface, statistics))
 }
 

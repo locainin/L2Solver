@@ -8,7 +8,7 @@ mod neighbor;
 mod port_access;
 mod tree;
 
-use crate::passive::{self, Protocol, link::decode_network_frame};
+use crate::passive::{self, link::decode_network_frame};
 use l2_capture::LinkType;
 use l2_core::{FrameField, VlanTag};
 use std::collections::BTreeMap;
@@ -58,21 +58,22 @@ fn llc(frame: &l2_core::EthernetFrame<'_>) -> Option<Fields> {
     if let Some(bpdu) = frame.payload.strip_prefix(&[0x42, 0x42, 3]) {
         return tree::spanning_tree(bpdu);
     }
-    // The passive classifier checks SNAP framing, OUI and protocol ID
-    let observation = passive::fingerprint(frame)?;
-    if observation.status != passive::FingerprintStatus::Observed {
-        return None;
-    }
-    snap(observation.protocol, frame.payload.get(8..)?)
-}
-
-fn snap(protocol: Protocol, data: &[u8]) -> Option<Fields> {
-    match protocol {
-        Protocol::PvstPlus => tree::pvst(data),
-        Protocol::Cdp => discovery::cdp(data),
-        Protocol::Dtp => cisco::dtp(data),
-        Protocol::Vtp => cisco::vtp(data),
-        Protocol::Pagp => cisco::pagp(data),
+    let pid = passive::snap::cisco_pid(frame.payload)?;
+    let data = frame.payload.get(8..)?;
+    match pid {
+        0x2000 => {
+            let FrameField::Length(declared) = frame.field else {
+                return None;
+            };
+            if frame.payload.len() != usize::from(declared) {
+                return None;
+            }
+            discovery::cdp(data)
+        }
+        0x010b => tree::pvst(data),
+        0x2004 => cisco::dtp(data),
+        0x2003 => cisco::vtp(data),
+        0x0104 => cisco::pagp(data),
         _ => None,
     }
 }

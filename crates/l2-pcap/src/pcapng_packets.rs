@@ -1,4 +1,4 @@
-//! Packet-block decoding for the bounded PCAPNG reader.
+//! Packet-block decoding for the bounded PCAPNG reader
 
 use l2_capture::{
     CaptureLocator, CaptureMetadata, CaptureTimestamp, CapturedFrame, Direction, FcsStatus,
@@ -7,17 +7,18 @@ use l2_capture::{
 
 use crate::{
     Error,
-    header::{ByteOrder, decode_u32},
+    header::ByteOrder,
     pcapng_blocks::{
         BLOCK_TRAILER_LENGTH, ENHANCED_PACKET_BLOCK, ENHANCED_PACKET_MIN_LENGTH, PACKET_BLOCK,
-        PACKET_BLOCK_MIN_LENGTH, SIMPLE_PACKET_BLOCK, SIMPLE_PACKET_MIN_LENGTH, read_u16, read_u32,
-        read_u64,
+        PACKET_BLOCK_MIN_LENGTH, SIMPLE_PACKET_BLOCK, SIMPLE_PACKET_MIN_LENGTH,
+        invalid_block_length, read_u16, read_u32, read_u64,
     },
-    pcapng_model::{InterfaceDescription, PcapNgOption},
-    pcapng_options::{OptionScope, padded_length, parse_options},
+    pcapng_model::InterfaceDescription,
+    pcapng_options::{OptionScope, padded_length, visit_options},
 };
 
 const PACKET_DATA_START: usize = 28;
+const SIMPLE_PACKET_DATA_START: usize = 12;
 
 #[derive(Clone, Copy)]
 struct PacketFields {
@@ -37,7 +38,7 @@ pub struct DecodedPacket {
     pub drops_count: Option<u64>,
 }
 
-/// Decode one Enhanced Packet Block against the interfaces in the active section.
+/// Decode one Enhanced Packet Block against the interfaces in the active section
 pub fn decode_enhanced_packet(
     bytes: &[u8],
     order: ByteOrder,
@@ -46,34 +47,15 @@ pub fn decode_enhanced_packet(
     block_offset: u64,
 ) -> Result<DecodedPacket, Error> {
     if bytes.len() < ENHANCED_PACKET_MIN_LENGTH {
-        return Err(Error::InvalidBlockLength {
-            block_type: ENHANCED_PACKET_BLOCK,
-            length: u32::try_from(bytes.len()).unwrap_or(u32::MAX),
-        });
+        return Err(invalid_block_length(ENHANCED_PACKET_BLOCK, bytes.len()));
     }
     let interface_index = read_u32(bytes, 8, order)?;
     let interface = interface(interfaces, section, interface_index)?;
-    let timestamp_high = read_u32(bytes, 12, order)?;
-    let timestamp_low = read_u32(bytes, 16, order)?;
-    // The two fields are ordered high-word then low-word in both byte orders
-    let timestamp_ticks = (u64::from(timestamp_high) << 32) + u64::from(timestamp_low);
-    let captured_length = read_u32(bytes, 20, order)?;
-    let original_length = read_u32(bytes, 24, order)?;
-    decode_packet(
-        bytes,
-        order,
-        interface,
-        block_offset,
-        PacketFields {
-            block_type: ENHANCED_PACKET_BLOCK,
-            timestamp_ticks,
-            captured_length,
-            original_length,
-        },
-    )
+    let fields = read_timestamped_fields(ENHANCED_PACKET_BLOCK, bytes, order)?;
+    decode_packet(bytes, order, interface, block_offset, fields)
 }
 
-/// Decode one obsolete Packet Block using the active section's interface table.
+/// Decode one obsolete Packet Block using the active section's interface table
 pub fn decode_packet_block(
     bytes: &[u8],
     order: ByteOrder,
@@ -82,32 +64,33 @@ pub fn decode_packet_block(
     block_offset: u64,
 ) -> Result<DecodedPacketBlock, Error> {
     if bytes.len() < PACKET_BLOCK_MIN_LENGTH {
-        return Err(invalid_packet_length(PACKET_BLOCK, bytes));
+        return Err(invalid_block_length(PACKET_BLOCK, bytes.len()));
     }
     let interface_index = u32::from(read_u16(bytes, 8, order)?);
     let drops_count = read_u16(bytes, 10, order)?;
     let interface = interface(interfaces, section, interface_index)?;
-    let timestamp_high = read_u32(bytes, 12, order)?;
-    let timestamp_low = read_u32(bytes, 16, order)?;
-    // The timestamp uses the same high-word then low-word encoding as an EPB
-    let timestamp_ticks = (u64::from(timestamp_high) << 32) + u64::from(timestamp_low);
-    let captured_length = read_u32(bytes, 20, order)?;
-    let original_length = read_u32(bytes, 24, order)?;
-    let decoded = decode_packet(
-        bytes,
-        order,
-        interface,
-        block_offset,
-        PacketFields {
-            block_type: PACKET_BLOCK,
-            timestamp_ticks,
-            captured_length,
-            original_length,
-        },
-    )?;
+    let fields = read_timestamped_fields(PACKET_BLOCK, bytes, order)?;
+    let decoded = decode_packet(bytes, order, interface, block_offset, fields)?;
     Ok(DecodedPacketBlock {
         frame: decoded.frame,
         drops_count,
+    })
+}
+
+fn read_timestamped_fields(
+    block_type: u32,
+    bytes: &[u8],
+    order: ByteOrder,
+) -> Result<PacketFields, Error> {
+    let timestamp_high = read_u32(bytes, 12, order)?;
+    let timestamp_low = read_u32(bytes, 16, order)?;
+    // High word precedes low word in both section byte orders
+    let timestamp_ticks = (u64::from(timestamp_high) << 32) | u64::from(timestamp_low);
+    Ok(PacketFields {
+        block_type,
+        timestamp_ticks,
+        captured_length: read_u32(bytes, 20, order)?,
+        original_length: read_u32(bytes, 24, order)?,
     })
 }
 
@@ -146,72 +129,57 @@ fn decode_packet(
             length: packet.captured_length,
         })?;
     let (data_end, body_end) = packet_bounds(packet.block_type, bytes, captured_length)?;
-    let (direction, fcs, drops_count) = if data_end == body_end {
-        (
-            Direction::Unknown,
-            interface.fcs_status().map_err(Error::from)?,
-            None,
-        )
-    } else {
+    let mut raw_flags: Option<u32> = None;
+    let mut drops_count: Option<u64> = None;
+    if data_end != body_end {
         let option_scope = if packet.block_type == PACKET_BLOCK {
             OptionScope::PacketBlock
         } else {
             OptionScope::EnhancedPacket
         };
-        let options = parse_options(
+        visit_options(
             packet.block_type,
             bytes
                 .get(data_end..body_end)
                 .ok_or(Error::InvalidHeaderLayout)?,
             option_scope,
             order,
+            |code, value| {
+                if code == 2 {
+                    raw_flags = Some(read_u32(value, 0, order)?);
+                } else if code == 4 && packet.block_type == ENHANCED_PACKET_BLOCK {
+                    // Option 4 carries epb_dropcount only on enhanced packets
+                    drops_count = Some(read_u64(value, 0, order)?);
+                }
+                Ok(())
+            },
         )?;
-        let (direction, fcs) = packet_flags(&options, interface, order)?;
-        // Option 4 has this meaning only on enhanced packets, not obsolete blocks
-        let drops_count = if packet.block_type == ENHANCED_PACKET_BLOCK {
-            options
-                .iter()
-                .find(|option| option.code == 4)
-                .map(|option| read_u64(&option.value, 0, order))
-                .transpose()?
-        } else {
-            None
-        };
-        (direction, fcs, drops_count)
+    }
+    let (direction, fcs) = match raw_flags {
+        Some(flags) => decode_packet_flags(flags)?,
+        None => (
+            Direction::Unknown,
+            interface.fcs_status().map_err(Error::from)?,
+        ),
     };
-    let packet_bytes = bytes
-        .get(PACKET_DATA_START..PACKET_DATA_START + captured_length)
-        .ok_or(Error::InvalidHeaderLayout)?
-        .to_vec();
     let timestamp = CaptureTimestamp::new(
         packet.timestamp_ticks,
         interface.timestamp_resolution,
         interface.timestamp_offset_seconds,
         TimestampSource::CaptureFile,
     );
-    let metadata = CaptureMetadata::new(
-        interface.id,
+    let frame = build_captured_frame(
+        bytes,
+        PACKET_DATA_START,
+        captured_length,
+        interface,
         packet.original_length,
-        Some(CaptureLocator::PcapNg {
-            block_offset,
-            data_offset: block_offset
-                .checked_add(
-                    u64::try_from(PACKET_DATA_START).map_err(|_| Error::InvalidHeaderLayout)?,
-                )
-                .ok_or(Error::InvalidHeaderLayout)?,
-            block_type: packet.block_type,
-        }),
+        block_offset,
+        packet.block_type,
         Some(timestamp),
         direction,
-        None,
         fcs,
-    )
-    .with_link_type(interface.link_type);
-    let metadata = match interface.linux_interface() {
-        Some(identity) => metadata.with_linux_interface(identity),
-        None => metadata,
-    };
-    let frame = CapturedFrame::new(packet_bytes, metadata).map_err(Error::from)?;
+    )?;
     Ok(DecodedPacket { frame, drops_count })
 }
 
@@ -222,32 +190,18 @@ fn packet_bounds(
 ) -> Result<(usize, usize), Error> {
     let data_end = PACKET_DATA_START
         .checked_add(padded_length(captured_length)?)
-        .ok_or_else(|| invalid_packet_length(block_type, bytes))?;
+        .ok_or_else(|| invalid_block_length(block_type, bytes.len()))?;
     let body_end = bytes
         .len()
         .checked_sub(BLOCK_TRAILER_LENGTH)
-        .ok_or_else(|| invalid_packet_length(block_type, bytes))?;
+        .ok_or_else(|| invalid_block_length(block_type, bytes.len()))?;
     if data_end > body_end {
-        return Err(invalid_packet_length(block_type, bytes));
+        return Err(invalid_block_length(block_type, bytes.len()));
     }
-    // Alignment bytes are bounded independently from the captured frame
-    let unpadded_end = PACKET_DATA_START
-        .checked_add(captured_length)
-        .ok_or(Error::InvalidHeaderLayout)?;
-    let _frame_padding = bytes
-        .get(unpadded_end..data_end)
-        .ok_or(Error::InvalidHeaderLayout)?;
     Ok((data_end, body_end))
 }
 
-fn invalid_packet_length(block_type: u32, bytes: &[u8]) -> Error {
-    Error::InvalidBlockLength {
-        block_type,
-        length: u32::try_from(bytes.len()).unwrap_or(u32::MAX),
-    }
-}
-
-/// Decode one Simple Packet Block using its section's implicit interface.
+/// Decode one Simple Packet Block using its section's implicit interface
 pub fn decode_simple_packet(
     bytes: &[u8],
     order: ByteOrder,
@@ -255,10 +209,7 @@ pub fn decode_simple_packet(
     block_offset: u64,
 ) -> Result<CapturedFrame, Error> {
     if bytes.len() < SIMPLE_PACKET_MIN_LENGTH {
-        return Err(Error::InvalidBlockLength {
-            block_type: SIMPLE_PACKET_BLOCK,
-            length: u32::try_from(bytes.len()).unwrap_or(u32::MAX),
-        });
+        return Err(invalid_block_length(SIMPLE_PACKET_BLOCK, bytes.len()));
     }
     let Some(interface) = interfaces.first() else {
         return Err(Error::SimplePacketWithoutInterface);
@@ -273,50 +224,68 @@ pub fn decode_simple_packet(
     let captured_length = usize::try_from(captured_length).map_err(|_| Error::LengthOverflow {
         length: captured_length,
     })?;
-    let padded_length = padded_length(captured_length)?;
-    let data_start: usize = 12;
-    let data_end =
-        data_start
-            .checked_add(padded_length)
-            .ok_or_else(|| Error::InvalidBlockLength {
-                block_type: SIMPLE_PACKET_BLOCK,
-                length: u32::try_from(bytes.len()).unwrap_or(u32::MAX),
-            })?;
+    let data_end = SIMPLE_PACKET_DATA_START
+        .checked_add(padded_length(captured_length)?)
+        .ok_or_else(|| invalid_block_length(SIMPLE_PACKET_BLOCK, bytes.len()))?;
     let body_end = bytes
         .len()
         .checked_sub(BLOCK_TRAILER_LENGTH)
-        .ok_or_else(|| Error::InvalidBlockLength {
-            block_type: SIMPLE_PACKET_BLOCK,
-            length: u32::try_from(bytes.len()).unwrap_or(u32::MAX),
-        })?;
+        .ok_or_else(|| invalid_block_length(SIMPLE_PACKET_BLOCK, bytes.len()))?;
     if data_end != body_end {
-        return Err(Error::InvalidBlockLength {
-            block_type: SIMPLE_PACKET_BLOCK,
-            length: u32::try_from(bytes.len()).unwrap_or(u32::MAX),
-        });
+        return Err(invalid_block_length(SIMPLE_PACKET_BLOCK, bytes.len()));
     }
-    // Simple packet alignment bytes are not part of the captured frame
-    let _frame_padding = bytes
-        .get(data_start + captured_length..data_end)
+    build_captured_frame(
+        bytes,
+        SIMPLE_PACKET_DATA_START,
+        captured_length,
+        interface,
+        original_length,
+        block_offset,
+        SIMPLE_PACKET_BLOCK,
+        None,
+        Direction::Unknown,
+        interface.fcs_status().map_err(Error::from)?,
+    )
+}
+
+#[expect(
+    clippy::too_many_arguments,
+    reason = "internal helper unifies EPB, PB, and SPB frame metadata construction"
+)]
+fn build_captured_frame(
+    bytes: &[u8],
+    data_start: usize,
+    captured_length: usize,
+    interface: &InterfaceDescription,
+    original_length: u32,
+    block_offset: u64,
+    block_type: u32,
+    timestamp: Option<CaptureTimestamp>,
+    direction: Direction,
+    fcs: FcsStatus,
+) -> Result<CapturedFrame, Error> {
+    let data_end = data_start
+        .checked_add(captured_length)
         .ok_or(Error::InvalidHeaderLayout)?;
     let packet_bytes = bytes
-        .get(data_start..data_start + captured_length)
+        .get(data_start..data_end)
         .ok_or(Error::InvalidHeaderLayout)?
         .to_vec();
+    let data_offset = block_offset
+        .checked_add(u64::try_from(data_start).map_err(|_| Error::InvalidHeaderLayout)?)
+        .ok_or(Error::InvalidHeaderLayout)?;
     let metadata = CaptureMetadata::new(
         interface.id,
         original_length,
         Some(CaptureLocator::PcapNg {
             block_offset,
-            data_offset: block_offset
-                .checked_add(u64::try_from(data_start).map_err(|_| Error::InvalidHeaderLayout)?)
-                .ok_or(Error::InvalidHeaderLayout)?,
-            block_type: SIMPLE_PACKET_BLOCK,
+            data_offset,
+            block_type,
         }),
+        timestamp,
+        direction,
         None,
-        Direction::Unknown,
-        None,
-        interface.fcs_status().map_err(Error::from)?,
+        fcs,
     )
     .with_link_type(interface.link_type);
     let metadata = match interface.linux_interface() {
@@ -352,43 +321,24 @@ fn validate_packet_lengths(
     Ok(())
 }
 
-fn packet_flags(
-    options: &[PcapNgOption],
-    interface: &InterfaceDescription,
-    order: ByteOrder,
-) -> Result<(Direction, FcsStatus), Error> {
-    let mut direction = Direction::Unknown;
-    let mut fcs = interface.fcs_status().map_err(Error::from)?;
-    for option in options {
-        if option.code != 2 {
-            continue;
-        }
-        let value: [u8; 4] = option
-            .value
-            .as_slice()
-            .try_into()
-            .map_err(|_| Error::InvalidHeaderLayout)?;
-        let flags = decode_u32(value, order);
-        if flags & 0x0000_f000 != 0 {
-            return Err(Error::InvalidPacketFlags { flags });
-        }
-        direction = match flags & 0x03 {
-            0 => Direction::Unknown,
-            1 => Direction::Inbound,
-            2 => Direction::Outbound,
-            _ => return Err(Error::InvalidPacketFlags { flags }),
-        };
-        let fcs_length =
-            u8::try_from((flags >> 5) & 0x0f).map_err(|_| Error::InvalidPacketFlags { flags })?;
-        // An EPB flags option is an explicit per-packet override. A zero
-        // length means that packet FCS information is unavailable, so it
-        // must not inherit an interface declaration. With no option, the
-        // inherited interface value remains unchanged.
-        fcs = if fcs_length == 0 {
-            FcsStatus::Unknown
-        } else {
-            FcsStatus::present(fcs_length).map_err(Error::from)?
-        };
+fn decode_packet_flags(flags: u32) -> Result<(Direction, FcsStatus), Error> {
+    // Reject reserved bits 9..=15 (0xfe00) and undefined reception types 5..=7
+    if flags & 0x0000_fe00 != 0 || ((flags >> 2) & 0x07) > 4 {
+        return Err(Error::InvalidPacketFlags { flags });
     }
+    let direction = match flags & 0x03 {
+        0 => Direction::Unknown,
+        1 => Direction::Inbound,
+        2 => Direction::Outbound,
+        _ => return Err(Error::InvalidPacketFlags { flags }),
+    };
+    let fcs_length =
+        u8::try_from((flags >> 5) & 0x0f).map_err(|_| Error::InvalidPacketFlags { flags })?;
+    // An EPB flags option overrides interface FCS; zero means unavailable
+    let fcs = if fcs_length == 0 {
+        FcsStatus::Unknown
+    } else {
+        FcsStatus::present(fcs_length).map_err(Error::from)?
+    };
     Ok((direction, fcs))
 }

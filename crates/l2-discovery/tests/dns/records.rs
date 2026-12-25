@@ -1,7 +1,7 @@
 use l2_discovery::NetworkAddress;
 use l2_discovery::dns::{DnsErrorKind, DnsRecord, DnsSection, DnsValue, decode};
 
-use crate::support::{
+use super::support::{
     MultiSectionRecordFixture, append_record, header, labels, multi_section_record_fixture,
     range_bytes, root_name,
 };

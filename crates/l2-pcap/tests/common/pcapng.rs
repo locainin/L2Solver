@@ -135,17 +135,8 @@ pub fn statistics(o: ByteOrder, id: u32, opts: &[Opt<'_>]) -> Vec<u8> {
 }
 
 #[must_use]
-pub fn cap(blocks: &[Vec<u8>]) -> Vec<u8> {
-    let mut out = Vec::with_capacity(blocks.iter().map(Vec::len).sum());
-    for part in blocks {
-        out.extend_from_slice(part);
-    }
-    out
-}
-
-#[must_use]
 pub fn shb_idb(o: ByteOrder, snaplen: u32, opts: &[Opt<'_>]) -> Vec<u8> {
-    cap(&[section_header(o, -1), interface(o, snaplen, opts)])
+    concat(&[section_header(o, -1), interface(o, snaplen, opts)])
 }
 
 /// # Errors

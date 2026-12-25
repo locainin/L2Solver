@@ -1,15 +1,17 @@
 //! Bounded little-endian PCAPNG evidence generation
 
-use crate::{ABSOLUTE_MAX_INPUT_BYTES, ABSOLUTE_MAX_RECORD_COUNT, MAX_FRAME_LENGTH, WriterError};
+use crate::{
+    ABSOLUTE_MAX_INPUT_BYTES, ABSOLUTE_MAX_RECORD_COUNT, WriterError,
+    pcapng_blocks::{
+        BYTE_ORDER_MAGIC, ENHANCED_PACKET_BLOCK, INTERFACE_DESCRIPTION_BLOCK, SECTION_HEADER_BLOCK,
+    },
+};
 use l2_capture::{
     CapturedFrame, Direction, FcsStatus, InterfaceId, LinkType, LinuxInterfaceIdentity,
     TimestampResolution,
 };
 use std::io::{Seek, SeekFrom, Write};
 
-const SECTION_HEADER_BLOCK: u32 = 0x0a0d_0d0a;
-const INTERFACE_DESCRIPTION_BLOCK: u32 = 1;
-const ENHANCED_PACKET_BLOCK: u32 = 6;
 const MAX_INTERFACES: usize = 64;
 const OPTION_END: u16 = 0;
 const OPTION_IF_DESCRIPTION: u16 = 3;
@@ -19,6 +21,7 @@ const OPTION_IF_TSOFFSET: u16 = 14;
 const OPTION_EPB_FLAGS: u16 = 2;
 const EPB_FCS_MAX_BYTES: u8 = 15;
 const EPB_FIXED_BODY_LENGTH: usize = 20;
+const IDB_FIXED_LENGTH: usize = 20;
 
 /// Largest output addressable by signed file offsets
 pub const MAX_EVIDENCE_OUTPUT_BYTES: u64 = ABSOLUTE_MAX_INPUT_BYTES;
@@ -40,7 +43,7 @@ impl InterfaceConfig {
     /// A zero snapshot length means that the source did not declare a limit
     ///
     /// # Errors
-    /// Returns an error when the snapshot length exceeds the frame ceiling
+    /// Retained for source compatibility; any `u32` snapshot length is accepted
     pub const fn new(
         snaplen: u32,
         timestamp_resolution: TimestampResolution,
@@ -59,7 +62,7 @@ impl InterfaceConfig {
     /// Construct one checked interface declaration with its explicit data-link type
     ///
     /// # Errors
-    /// Returns an error when the snapshot length exceeds the frame ceiling
+    /// Retained for source compatibility; any `u32` snapshot length is accepted
     pub const fn new_with_link_type(
         link_type: LinkType,
         snaplen: u32,
@@ -67,12 +70,6 @@ impl InterfaceConfig {
         timestamp_offset_seconds: i64,
         fcs: FcsStatus,
     ) -> Result<Self, WriterError> {
-        if snaplen > MAX_FRAME_LENGTH {
-            return Err(WriterError::InvalidSnaplen {
-                snaplen,
-                maximum: MAX_FRAME_LENGTH,
-            });
-        }
         Ok(Self {
             link_type,
             snaplen,
@@ -146,13 +143,6 @@ enum WriterState {
 struct RegisteredInterface {
     source: InterfaceId,
     config: InterfaceConfig,
-}
-
-// Both blocks are assembled before either one is sent to the caller's sink
-struct PreparedInterfaceFrame {
-    interface: RegisteredInterface,
-    index: u32,
-    bytes: Vec<u8>,
 }
 
 /// Streaming PCAPNG writer with bounded per-block buffering and output accounting
@@ -233,8 +223,9 @@ impl<W: Write> PcapNgWriter<W> {
     ) -> Result<u32, WriterError> {
         self.require_active()?;
         let index = self.next_interface_index(source)?;
-        let block = interface_block(config)?;
-        self.commit(&block)?;
+        self.packet_buffer.clear();
+        append_interface_block(&mut self.packet_buffer, config)?;
+        self.commit_packet_buffer()?;
         self.interfaces.push(RegisteredInterface { source, config });
         Ok(index)
     }
@@ -256,8 +247,11 @@ impl<W: Write> PcapNgWriter<W> {
         config: InterfaceConfig,
         frame: &CapturedFrame,
     ) -> Result<u64, WriterError> {
-        let prepared = self.prepare_interface_frame(source, config, frame)?;
-        self.checked_attempted(prepared.bytes.len())
+        let (_, _, flags) = self.validate_interface_frame(source, config, frame)?;
+        let total_length = interface_block_len(config)?
+            .checked_add(packet_block_len(frame.captured_len(), flags.is_some())?)
+            .ok_or(WriterError::LengthOverflow)?;
+        self.checked_attempted(total_length)
     }
 
     /// Add a new interface and write its first packet as one preflighted transaction
@@ -277,12 +271,23 @@ impl<W: Write> PcapNgWriter<W> {
         config: InterfaceConfig,
         frame: &CapturedFrame,
     ) -> Result<u32, WriterError> {
-        let prepared = self.prepare_interface_frame(source, config, frame)?;
-        self.commit(&prepared.bytes)?;
-        self.interfaces.push(prepared.interface);
-        // `prepare_interface_frame` rejects the maximum packet count first
+        let (index, timestamp_ticks, flags) =
+            self.validate_interface_frame(source, config, frame)?;
+        self.packet_buffer.clear();
+        append_interface_block(&mut self.packet_buffer, config)?;
+        append_packet_block(
+            &mut self.packet_buffer,
+            index,
+            timestamp_ticks,
+            frame.bytes(),
+            frame.metadata().original_len(),
+            flags,
+        )?;
+        self.commit_packet_buffer()?;
+        self.interfaces.push(RegisteredInterface { source, config });
+        // `validate_interface_frame` rejects the maximum packet count first
         self.packet_count += 1;
-        Ok(prepared.index)
+        Ok(index)
     }
 
     /// Emit one Enhanced Packet Block after checking its interface metadata
@@ -309,23 +314,27 @@ impl<W: Write> PcapNgWriter<W> {
         };
         let output_index = u32::try_from(output_index).map_err(|_| WriterError::LengthOverflow)?;
         let registered = *registered;
-        Self::prepare_packet_block_into(frame, output_index, registered, &mut self.packet_buffer)?;
-        let attempted = self.checked_attempted(self.packet_buffer.len())?;
-        if let Err(error) = self.output.write_all(&self.packet_buffer) {
-            self.state = WriterState::Terminated;
-            return Err(WriterError::Io(error));
-        }
-        self.bytes_written = attempted;
+        let (timestamp_ticks, flags) = validate_packet(frame, registered)?;
+        self.packet_buffer.clear();
+        append_packet_block(
+            &mut self.packet_buffer,
+            output_index,
+            timestamp_ticks,
+            frame.bytes(),
+            frame.metadata().original_len(),
+            flags,
+        )?;
+        self.commit_packet_buffer()?;
         self.packet_count += 1;
         Ok(())
     }
 
-    fn prepare_interface_frame(
+    fn validate_interface_frame(
         &self,
         source: InterfaceId,
         config: InterfaceConfig,
         frame: &CapturedFrame,
-    ) -> Result<PreparedInterfaceFrame, WriterError> {
+    ) -> Result<(u32, u64, Option<u32>), WriterError> {
         self.require_active()?;
         if self.packet_count == ABSOLUTE_MAX_RECORD_COUNT {
             return Err(WriterError::PacketLimitExceeded {
@@ -333,76 +342,9 @@ impl<W: Write> PcapNgWriter<W> {
             });
         }
         let index = self.next_interface_index(source)?;
-        let interface = RegisteredInterface { source, config };
-        let interface_block = interface_block(config)?;
-        let packet_block = Self::prepare_packet_block(frame, index, interface)?;
-        let bytes = transaction(&interface_block, &packet_block)?;
-        Ok(PreparedInterfaceFrame {
-            interface,
-            index,
-            bytes,
-        })
-    }
-
-    fn prepare_packet_block(
-        frame: &CapturedFrame,
-        output_index: u32,
-        registered: RegisteredInterface,
-    ) -> Result<Vec<u8>, WriterError> {
-        let mut block = Vec::new();
-        Self::prepare_packet_block_into(frame, output_index, registered, &mut block)?;
-        Ok(block)
-    }
-
-    fn prepare_packet_block_into(
-        frame: &CapturedFrame,
-        output_index: u32,
-        registered: RegisteredInterface,
-        output: &mut Vec<u8>,
-    ) -> Result<(), WriterError> {
-        let source = frame.metadata().interface();
-        if source != registered.source {
-            return Err(WriterError::UnknownInterface { source });
-        }
-        if frame.metadata().link_type() != registered.config.link_type {
-            return Err(WriterError::LinkTypeConfigurationMismatch);
-        }
-        let captured =
-            u32::try_from(frame.captured_len()).map_err(|_| WriterError::LengthOverflow)?;
-        if registered.config.snaplen != 0 && captured > registered.config.snaplen {
-            return Err(WriterError::CapturedLengthExceedsSnaplen {
-                captured,
-                snaplen: registered.config.snaplen,
-            });
-        }
-        if frame.metadata().vlan().is_some() {
-            return Err(WriterError::UnsupportedVlanMetadata);
-        }
-        if frame.metadata().linux_interface() != registered.config.linux_interface {
-            return Err(WriterError::LinuxInterfaceIdentityMismatch);
-        }
-        let timestamp = frame
-            .metadata()
-            .timestamp()
-            .ok_or(WriterError::MissingTimestamp)?;
-        if timestamp.resolution() != registered.config.timestamp_resolution
-            || timestamp.offset_seconds() != registered.config.timestamp_offset_seconds
-        {
-            return Err(WriterError::TimestampConfigurationMismatch);
-        }
-        let flags = packet_flags(
-            frame.metadata().direction(),
-            frame.metadata().fcs(),
-            registered.config.fcs,
-        )?;
-        packet_block_into(
-            output,
-            output_index,
-            timestamp.ticks(),
-            frame.bytes(),
-            frame.metadata().original_len(),
-            flags,
-        )
+        let (timestamp_ticks, flags) =
+            validate_packet(frame, RegisteredInterface { source, config })?;
+        Ok((index, timestamp_ticks, flags))
     }
 
     fn next_interface_index(&self, source: InterfaceId) -> Result<u32, WriterError> {
@@ -546,6 +488,16 @@ impl<W: Write> PcapNgWriter<W> {
         Ok(())
     }
 
+    fn commit_packet_buffer(&mut self) -> Result<(), WriterError> {
+        let attempted = self.checked_attempted(self.packet_buffer.len())?;
+        if let Err(error) = self.output.write_all(&self.packet_buffer) {
+            self.state = WriterState::Terminated;
+            return Err(WriterError::Io(error));
+        }
+        self.bytes_written = attempted;
+        Ok(())
+    }
+
     fn checked_attempted(&self, length: usize) -> Result<u64, WriterError> {
         let length = u64::try_from(length).map_err(|_| WriterError::LengthOverflow)?;
         let attempted = self
@@ -562,9 +514,51 @@ impl<W: Write> PcapNgWriter<W> {
     }
 }
 
+fn validate_packet(
+    frame: &CapturedFrame,
+    registered: RegisteredInterface,
+) -> Result<(u64, Option<u32>), WriterError> {
+    let source = frame.metadata().interface();
+    if source != registered.source {
+        return Err(WriterError::UnknownInterface { source });
+    }
+    if frame.metadata().link_type() != registered.config.link_type {
+        return Err(WriterError::LinkTypeConfigurationMismatch);
+    }
+    let captured = u32::try_from(frame.captured_len()).map_err(|_| WriterError::LengthOverflow)?;
+    if registered.config.snaplen != 0 && captured > registered.config.snaplen {
+        return Err(WriterError::CapturedLengthExceedsSnaplen {
+            captured,
+            snaplen: registered.config.snaplen,
+        });
+    }
+    if frame.metadata().vlan().is_some() {
+        return Err(WriterError::UnsupportedVlanMetadata);
+    }
+    if frame.metadata().linux_interface() != registered.config.linux_interface {
+        return Err(WriterError::LinuxInterfaceIdentityMismatch);
+    }
+    let timestamp = frame
+        .metadata()
+        .timestamp()
+        .ok_or(WriterError::MissingTimestamp)?;
+    if timestamp.resolution() != registered.config.timestamp_resolution
+        || timestamp.offset_seconds() != registered.config.timestamp_offset_seconds
+    {
+        return Err(WriterError::TimestampConfigurationMismatch);
+    }
+    let flags = packet_flags(
+        frame.metadata().direction(),
+        frame.metadata().fcs(),
+        registered.config.fcs,
+    )?;
+    Ok((timestamp.ticks(), flags))
+}
+
 fn section_header(report: Option<crate::CollectionReport>) -> Result<Vec<u8>, WriterError> {
-    let mut output = start_block(SECTION_HEADER_BLOCK, 28);
-    put_u32(&mut output, 0x1a2b_3c4d);
+    let mut output = Vec::with_capacity(28);
+    let start = start_block(&mut output, SECTION_HEADER_BLOCK);
+    put_u32(&mut output, BYTE_ORDER_MAGIC);
     put_u16(&mut output, 1);
     put_u16(&mut output, 0);
     output.extend_from_slice(&(-1_i64).to_le_bytes());
@@ -573,20 +567,63 @@ fn section_header(report: Option<crate::CollectionReport>) -> Result<Vec<u8>, Wr
         put_option(&mut output, 1, declaration.as_bytes())?;
         put_option(&mut output, OPTION_END, &[])?;
     }
-    finish_block(&mut output)?;
+    finish_block(&mut output, start)?;
     Ok(output)
 }
 
-fn interface_block(config: InterfaceConfig) -> Result<Vec<u8>, WriterError> {
-    let mut output = start_block(INTERFACE_DESCRIPTION_BLOCK, 52);
-    put_u16(&mut output, config.link_type.raw());
-    put_u16(&mut output, 0);
-    put_u32(&mut output, config.snaplen);
+fn interface_block_len(config: InterfaceConfig) -> Result<usize, WriterError> {
+    let mut length = IDB_FIXED_LENGTH;
+    if let Some(identity) = config.linux_interface {
+        let value_len = crate::pcapng_linux_identity::encoded_len(identity);
+        let _ = u16::try_from(value_len).map_err(|_| WriterError::LengthOverflow)?;
+        length = length
+            .checked_add(option_wire_len(value_len)?)
+            .ok_or(WriterError::LengthOverflow)?;
+    }
+    // if_tsresol (1B -> 8B) + opt_endofopt (0B -> 4B)
+    length = length
+        .checked_add(option_wire_len(1)? + 4)
+        .ok_or(WriterError::LengthOverflow)?;
+    if config.timestamp_offset_seconds != 0 {
+        length = length
+            .checked_add(option_wire_len(8)?)
+            .ok_or(WriterError::LengthOverflow)?;
+    }
+    match config.fcs {
+        FcsStatus::Unknown => {}
+        FcsStatus::Absent => {
+            length = length
+                .checked_add(option_wire_len(1)?)
+                .ok_or(WriterError::LengthOverflow)?;
+        }
+        FcsStatus::Present { length: fcs_len } => {
+            fcs_len
+                .get()
+                .checked_mul(8)
+                .ok_or(WriterError::LengthOverflow)?;
+            length = length
+                .checked_add(option_wire_len(1)?)
+                .ok_or(WriterError::LengthOverflow)?;
+        }
+    }
+    let _ = u32::try_from(length).map_err(|_| WriterError::LengthOverflow)?;
+    Ok(length)
+}
+
+fn append_interface_block(
+    output: &mut Vec<u8>,
+    config: InterfaceConfig,
+) -> Result<(), WriterError> {
+    output.reserve(interface_block_len(config)?);
+    let start = start_block(output, INTERFACE_DESCRIPTION_BLOCK);
+    put_u16(output, config.link_type.raw());
+    put_u16(output, 0);
+    put_u32(output, config.snaplen);
 
     if let Some(identity) = config.linux_interface {
         // The standard description option keeps this readable by other tools
         let description = crate::pcapng_linux_identity::encode(identity);
-        put_option(&mut output, OPTION_IF_DESCRIPTION, description.as_bytes())?;
+        put_option(output, OPTION_IF_DESCRIPTION, description.as_bytes())?;
     }
 
     let resolution = if config.timestamp_resolution.radix() == 2 {
@@ -594,31 +631,42 @@ fn interface_block(config: InterfaceConfig) -> Result<Vec<u8>, WriterError> {
     } else {
         config.timestamp_resolution.exponent()
     };
-    put_option(&mut output, OPTION_IF_TSRESOL, &[resolution])?;
+    put_option(output, OPTION_IF_TSRESOL, &[resolution])?;
     if config.timestamp_offset_seconds != 0 {
         put_option(
-            &mut output,
+            output,
             OPTION_IF_TSOFFSET,
             &config.timestamp_offset_seconds.to_le_bytes(),
         )?;
     }
     match config.fcs {
         FcsStatus::Unknown => {}
-        FcsStatus::Absent => put_option(&mut output, OPTION_IF_FCSLEN, &[0])?,
+        FcsStatus::Absent => put_option(output, OPTION_IF_FCSLEN, &[0])?,
         FcsStatus::Present { length } => {
             let bits = length
                 .get()
                 .checked_mul(8)
                 .ok_or(WriterError::LengthOverflow)?;
-            put_option(&mut output, OPTION_IF_FCSLEN, &[bits])?;
+            put_option(output, OPTION_IF_FCSLEN, &[bits])?;
         }
     }
-    put_option(&mut output, OPTION_END, &[])?;
-    finish_block(&mut output)?;
-    Ok(output)
+    put_option(output, OPTION_END, &[])?;
+    finish_block(output, start)
 }
 
-fn packet_block_into(
+fn packet_block_len(captured_len: usize, has_flags: bool) -> Result<usize, WriterError> {
+    let padded = padded_length(captured_len)?;
+    let option_length = if has_flags { 12 } else { 0 };
+    let total = 12_usize
+        .checked_add(EPB_FIXED_BODY_LENGTH)
+        .and_then(|length| length.checked_add(padded))
+        .and_then(|length| length.checked_add(option_length))
+        .ok_or(WriterError::LengthOverflow)?;
+    let _ = u32::try_from(total).map_err(|_| WriterError::LengthOverflow)?;
+    Ok(total)
+}
+
+fn append_packet_block(
     output: &mut Vec<u8>,
     interface: u32,
     timestamp: u64,
@@ -627,21 +675,15 @@ fn packet_block_into(
     flags: Option<u32>,
 ) -> Result<(), WriterError> {
     let padded = padded_length(bytes.len())?;
-    let option_length = if flags.is_some() { 12 } else { 0 };
-    let total_usize = 12_usize
-        .checked_add(EPB_FIXED_BODY_LENGTH)
-        .and_then(|length| length.checked_add(padded))
-        .and_then(|length| length.checked_add(option_length))
-        .ok_or(WriterError::LengthOverflow)?;
+    let total_usize = packet_block_len(bytes.len(), flags.is_some())?;
     let total = u32::try_from(total_usize).map_err(|_| WriterError::LengthOverflow)?;
     let captured_len = u32::try_from(bytes.len()).map_err(|_| WriterError::LengthOverflow)?;
     let timestamp_high = u32::try_from(timestamp >> 32).map_err(|_| WriterError::LengthOverflow)?;
     let timestamp_low =
         u32::try_from(timestamp & u64::from(u32::MAX)).map_err(|_| WriterError::LengthOverflow)?;
 
-    // CapturedFrame bounds the payload, so reuse the space for one padded block
-    output.clear();
     output.reserve(total_usize);
+    let block_start = output.len();
     put_u32(output, ENHANCED_PACKET_BLOCK);
     put_u32(output, total);
     put_u32(output, interface);
@@ -650,24 +692,13 @@ fn packet_block_into(
     put_u32(output, captured_len);
     put_u32(output, original_len);
     output.extend_from_slice(bytes);
-    output.resize(8 + EPB_FIXED_BODY_LENGTH + padded, 0);
+    output.resize(block_start + 8 + EPB_FIXED_BODY_LENGTH + padded, 0);
     if let Some(flags) = flags {
         put_option(output, OPTION_EPB_FLAGS, &flags.to_le_bytes())?;
         put_option(output, OPTION_END, &[])?;
     }
     put_u32(output, total);
     Ok(())
-}
-
-fn transaction(first: &[u8], second: &[u8]) -> Result<Vec<u8>, WriterError> {
-    let length = first
-        .len()
-        .checked_add(second.len())
-        .ok_or(WriterError::LengthOverflow)?;
-    let mut bytes = Vec::with_capacity(length);
-    bytes.extend_from_slice(first);
-    bytes.extend_from_slice(second);
-    Ok(bytes)
 }
 
 fn packet_flags(
@@ -693,24 +724,33 @@ fn packet_flags(
     Ok(Some(direction_bits | (u32::from(fcs_length) << 5)))
 }
 
-fn start_block(block_type: u32, capacity: usize) -> Vec<u8> {
-    let mut output = Vec::with_capacity(capacity);
-    put_u32(&mut output, block_type);
-    put_u32(&mut output, 0);
-    output
+fn start_block(output: &mut Vec<u8>, block_type: u32) -> usize {
+    let start = output.len();
+    put_u32(output, block_type);
+    put_u32(output, 0);
+    start
 }
 
-fn finish_block(output: &mut Vec<u8>) -> Result<(), WriterError> {
+fn finish_block(output: &mut Vec<u8>, start: usize) -> Result<(), WriterError> {
     let total = output
         .len()
-        .checked_add(4)
+        .checked_sub(start)
+        .and_then(|length| length.checked_add(4))
         .ok_or(WriterError::LengthOverflow)?;
     let total = u32::try_from(total).map_err(|_| WriterError::LengthOverflow)?;
     let total_bytes = total.to_le_bytes();
-    let header_len = output.get_mut(4..8).ok_or(WriterError::LengthOverflow)?;
+    let header_len = output
+        .get_mut(start + 4..start + 8)
+        .ok_or(WriterError::LengthOverflow)?;
     header_len.copy_from_slice(&total_bytes);
     output.extend_from_slice(&total_bytes);
     Ok(())
+}
+
+fn option_wire_len(value_len: usize) -> Result<usize, WriterError> {
+    4_usize
+        .checked_add(padded_length(value_len)?)
+        .ok_or(WriterError::LengthOverflow)
 }
 
 fn put_option(output: &mut Vec<u8>, code: u16, value: &[u8]) -> Result<(), WriterError> {

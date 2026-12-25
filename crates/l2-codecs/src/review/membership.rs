@@ -1,6 +1,7 @@
 //! Membership messages share record framing but differ in address width
 
 use super::Fields;
+use crate::passive::igmp::parse_membership_report;
 
 #[derive(Clone, Copy)]
 pub(super) enum Family {
@@ -26,9 +27,9 @@ impl Family {
                 fields.insert(sources_key, query(body.get(offset..)?, width)?);
             }
             (Self::Igmp, 0x22, _) | (Self::Mld, 143, _) => {
-                let report = Report::parse(body, width)?;
-                fields.insert(records_key, report.records.into());
-                fields.insert(sources_key, report.sources);
+                let (records, sources) = parse_membership_report(body, width).ok()?;
+                fields.insert(records_key, records.into());
+                fields.insert(sources_key, sources);
             }
             _ => return None,
         }
@@ -40,30 +41,4 @@ fn query(data: &[u8], width: usize) -> Option<u64> {
     let (count, sources) = data.split_first_chunk::<2>()?;
     let count = u16::from_be_bytes(*count);
     (sources.len() == usize::from(count) * width).then_some(count.into())
-}
-
-struct Report {
-    records: u16,
-    sources: u64,
-}
-
-impl Report {
-    fn parse(body: &[u8], width: usize) -> Option<Self> {
-        let (count, mut rest) = body.get(6..)?.split_first_chunk::<2>()?;
-        let records = u16::from_be_bytes(*count);
-        if records > 256 {
-            return None;
-        }
-        let mut sources = 0;
-        for _ in 0..records {
-            let (&[1..=6, words, hi, lo], addresses) = rest.split_first_chunk::<4>()? else {
-                return None;
-            };
-            let count = u16::from_be_bytes([hi, lo]);
-            // One group address precedes the sources and optional auxiliary words
-            rest = addresses.get((1 + usize::from(count)) * width + usize::from(words) * 4..)?;
-            sources += u64::from(count);
-        }
-        rest.is_empty().then_some(Self { records, sources })
-    }
 }

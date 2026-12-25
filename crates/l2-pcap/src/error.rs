@@ -203,6 +203,16 @@ pub enum Error {
         /// Block type containing the invalid option list
         block_type: u32,
     },
+    /// A non-empty PCAPNG option list ended without `opt_endofopt`
+    MissingOptionTerminator {
+        /// Block type containing the unterminated option list
+        block_type: u32,
+    },
+    /// Too many consecutive non-packet PCAPNG blocks appeared without a packet or EOF
+    NonPacketBlockLimitExceeded {
+        /// Maximum consecutive non-packet blocks skipped in one read
+        limit: u32,
+    },
     /// A PCAPNG option has an invalid value length
     InvalidOptionLength {
         /// Block type containing the option
@@ -239,253 +249,206 @@ pub enum Error {
 }
 
 impl fmt::Display for Error {
+    #[expect(
+        clippy::too_many_lines,
+        reason = "single exhaustive Display match avoids cascading Option helpers"
+    )]
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        if let Self::InvalidCaptureLimits {
-            max_input_bytes,
-            max_records,
-        } = self
-        {
-            return write!(
+        match self {
+            Self::InvalidCaptureLimits {
+                max_input_bytes,
+                max_records,
+            } => write!(
                 f,
                 "capture limits exceed the absolute ceilings: {max_input_bytes} bytes and {max_records} records"
-            );
-        }
-        if let Some(result) = format_classic(self, f) {
-            return result;
-        }
-        if let Some(result) = format_pcapng(self, f) {
-            return result;
-        }
-        f.write_str("unrecognized capture reader error")
-    }
-}
-
-fn format_classic(error: &Error, f: &mut fmt::Formatter<'_>) -> Option<fmt::Result> {
-    if let Some(result) = format_classic_file(error, f) {
-        return Some(result);
-    }
-    format_classic_record(error, f)
-}
-
-fn format_classic_file(error: &Error, f: &mut fmt::Formatter<'_>) -> Option<fmt::Result> {
-    let result = match error {
-        Error::Io(error) => write!(f, "PCAP input/output error: {error}"),
-        Error::UnexpectedEof {
-            section,
-            expected,
-            received,
-        } => write!(
-            f,
-            "unexpected end of input in {section}: expected {expected} bytes, received {received}"
-        ),
-        Error::UnsupportedFormat { name } => write!(f, "unsupported capture format: {name}"),
-        Error::UnsupportedMagic { magic } => write!(
-            f,
-            "unsupported PCAP magic {:02x}{:02x}{:02x}{:02x}",
-            magic[0], magic[1], magic[2], magic[3]
-        ),
-        Error::UnsupportedVersion { major, minor } => write!(
-            f,
-            "unsupported PCAP version {major}.{minor}; only 2.4 is supported"
-        ),
-        Error::InvalidSnaplen { snaplen } => {
-            write!(
+            ),
+            Self::Io(error) => write!(f, "PCAP input/output error: {error}"),
+            Self::UnexpectedEof {
+                section,
+                expected,
+                received,
+            } => write!(
+                f,
+                "unexpected end of input in {section}: expected {expected} bytes, received {received}"
+            ),
+            Self::UnsupportedFormat { name } => write!(f, "unsupported capture format: {name}"),
+            Self::UnsupportedMagic { magic } => write!(
+                f,
+                "unsupported PCAP magic {:02x}{:02x}{:02x}{:02x}",
+                magic[0], magic[1], magic[2], magic[3]
+            ),
+            Self::UnsupportedVersion { major, minor } => write!(
+                f,
+                "unsupported PCAP version {major}.{minor}; only 2.4 is supported"
+            ),
+            Self::InvalidSnaplen { snaplen } => write!(
                 f,
                 "invalid PCAP snapshot length {snaplen}; expected a nonzero u32"
-            )
-        }
-        Error::UnsupportedLinkMetadata { value } => write!(
-            f,
-            "unsupported link-layer metadata in network field 0x{value:08x}"
-        ),
-        _ => return None,
-    };
-    Some(result)
-}
-
-fn format_classic_record(error: &Error, f: &mut fmt::Formatter<'_>) -> Option<fmt::Result> {
-    let result = match error {
-        Error::InvalidCapturedLength { captured, snaplen } => write!(
-            f,
-            "captured packet length {captured} exceeds snapshot length {snaplen}"
-        ),
-        Error::InvalidOriginalLength { captured, original } => write!(
-            f,
-            "captured packet length {captured} exceeds original length {original}"
-        ),
-        Error::InvalidTimestampFraction {
-            fraction,
-            nanoseconds,
-        } => {
-            let unit = if *nanoseconds {
-                "nanoseconds"
-            } else {
-                "microseconds"
-            };
-            let limit = if *nanoseconds {
-                1_000_000_000
-            } else {
-                1_000_000
-            };
-            write!(
+            ),
+            Self::UnsupportedLinkMetadata { value } => write!(
                 f,
-                "invalid timestamp {fraction} {unit}; expected a value below {limit}"
-            )
-        }
-        Error::LengthOverflow { length } => {
-            write!(f, "packet length {length} cannot be represented safely")
-        }
-        Error::InputLimitExceeded { attempted, limit } => write!(
-            f,
-            "PCAP input budget exceeded: {attempted} bytes would be processed (limit {limit})"
-        ),
-        Error::RecordLimitExceeded { limit } => {
-            write!(f, "PCAP record limit exceeded: maximum {limit} records")
-        }
-        Error::ReaderContractViolation {
-            returned,
-            requested,
-        } => write!(
-            f,
-            "input reader returned {returned} bytes for a {requested}-byte buffer"
-        ),
-        Error::ReaderTerminated => f.write_str("PCAP reader is terminated after a previous error"),
-        Error::InvalidHeaderLayout => f.write_str("invalid fixed PCAP header layout"),
-        Error::InterruptedLimitExceeded { limit } => {
-            write!(
+                "unsupported link-layer metadata in network field 0x{value:08x}"
+            ),
+            Self::InvalidCapturedLength { captured, snaplen } => write!(
+                f,
+                "captured packet length {captured} exceeds snapshot length {snaplen}"
+            ),
+            Self::InvalidOriginalLength { captured, original } => write!(
+                f,
+                "captured packet length {captured} exceeds original length {original}"
+            ),
+            Self::InvalidTimestampFraction {
+                fraction,
+                nanoseconds,
+            } => format_timestamp_fraction(f, *fraction, *nanoseconds),
+            Self::LengthOverflow { length } => {
+                write!(f, "packet length {length} cannot be represented safely")
+            }
+            Self::InputLimitExceeded { attempted, limit } => write!(
+                f,
+                "PCAP input budget exceeded: {attempted} bytes would be processed (limit {limit})"
+            ),
+            Self::RecordLimitExceeded { limit } => {
+                write!(f, "PCAP record limit exceeded: maximum {limit} records")
+            }
+            Self::ReaderContractViolation {
+                returned,
+                requested,
+            } => write!(
+                f,
+                "input reader returned {returned} bytes for a {requested}-byte buffer"
+            ),
+            Self::ReaderTerminated => {
+                f.write_str("PCAP reader is terminated after a previous error")
+            }
+            Self::InvalidHeaderLayout => f.write_str("invalid fixed PCAP header layout"),
+            Self::InterruptedLimitExceeded { limit } => write!(
                 f,
                 "input reader returned Interrupted {limit} consecutive times"
-            )
-        }
-        _ => return None,
-    };
-    Some(result)
-}
-
-fn format_pcapng(error: &Error, f: &mut fmt::Formatter<'_>) -> Option<fmt::Result> {
-    if let Some(result) = format_pcapng_section(error, f) {
-        return Some(result);
-    }
-    format_pcapng_packet(error, f)
-}
-
-fn format_pcapng_section(error: &Error, f: &mut fmt::Formatter<'_>) -> Option<fmt::Result> {
-    let result = match error {
-        Error::InvalidBlockLength { block_type, length } => {
-            write!(
+            ),
+            Self::InvalidBlockLength { block_type, length } => write!(
                 f,
                 "PCAPNG block 0x{block_type:08x} has invalid length {length}"
-            )
+            ),
+            Self::BlockLengthExceeded {
+                block_type,
+                length,
+                limit,
+            } => write!(
+                f,
+                "PCAPNG block 0x{block_type:08x} length {length} exceeds limit {limit}"
+            ),
+            Self::BlockLengthNotAligned { block_type, length } => write!(
+                f,
+                "PCAPNG block 0x{block_type:08x} length {length} is not 4-byte aligned"
+            ),
+            Self::BlockLengthMismatch {
+                block_type,
+                declared,
+                trailing,
+            } => write!(
+                f,
+                "PCAPNG block 0x{block_type:08x} length mismatch: header {declared}, trailer {trailing}"
+            ),
+            Self::InvalidByteOrderMagic { magic } => {
+                write!(f, "invalid PCAPNG byte-order magic 0x{magic:08x}")
+            }
+            Self::UnsupportedPcapNgVersion { major, minor } => write!(
+                f,
+                "unsupported PCAPNG section version {major}.{minor}; supported versions are 1.0 and 1.2"
+            ),
+            Self::InvalidSectionLength { length } => {
+                write!(f, "invalid PCAPNG section length {length}")
+            }
+            Self::SectionEndedEarly { remaining } => {
+                write!(f, "PCAPNG section ended with {remaining} bytes remaining")
+            }
+            Self::BlockExceedsSection {
+                block_type,
+                length,
+                remaining,
+            } => write!(
+                f,
+                "PCAPNG block 0x{block_type:08x} length {length} exceeds remaining section length {remaining}"
+            ),
+            Self::SectionHeaderExpected => {
+                f.write_str("PCAPNG section header required at section boundary")
+            }
+            Self::SectionHeaderRequired => {
+                f.write_str("PCAPNG input must begin with a section header block")
+            }
+            Self::InterfaceLimitExceeded { limit } => write!(
+                f,
+                "PCAPNG section contains more than {limit} interface descriptions"
+            ),
+            Self::UnknownInterface { section, index } => write!(
+                f,
+                "PCAPNG block references unknown interface {index} in section {section}"
+            ),
+            Self::SimplePacketWithoutInterface => {
+                f.write_str("PCAPNG simple packet has no interface description")
+            }
+            Self::DuplicateOption { block_type, code } => write!(
+                f,
+                "PCAPNG block 0x{block_type:08x} repeats known option {code}"
+            ),
+            Self::OptionLimitExceeded { limit } => {
+                write!(f, "PCAPNG option list exceeds the {limit}-entry limit")
+            }
+            Self::OptionAfterTerminator { block_type } => write!(
+                f,
+                "PCAPNG block 0x{block_type:08x} contains an option after opt_endofopt"
+            ),
+            Self::MissingOptionTerminator { block_type } => {
+                write!(f, "PCAPNG block 0x{block_type:08x} is missing opt_endofopt")
+            }
+            Self::NonPacketBlockLimitExceeded { limit } => write!(
+                f,
+                "PCAPNG consecutive non-packet block limit exceeded: maximum {limit} blocks"
+            ),
+            Self::InvalidOptionLength {
+                block_type,
+                code,
+                length,
+                expected,
+                minimum,
+            } => format_option_length(f, *block_type, *code, *length, *expected, *minimum),
+            Self::UnsupportedFcsLength { bits } => write!(
+                f,
+                "unsupported PCAPNG FCS length {bits} bits; the reader requires whole octets"
+            ),
+            Self::InvalidPacketFlags { flags } => {
+                write!(f, "invalid PCAPNG enhanced-packet flags 0x{flags:08x}")
+            }
+            Self::InvalidLinuxInterfaceIdentity => {
+                f.write_str("invalid Linux identity in PCAPNG interface description")
+            }
+            Self::InvalidCollectionReport => {
+                f.write_str("invalid or duplicate PCAPNG collection declaration")
+            }
+            Self::LossCounterOverflow => {
+                f.write_str("PCAPNG reported packet-loss counter overflow")
+            }
+            Self::Frame(error) => write!(f, "invalid captured frame: {error}"),
+            Self::Metadata(error) => write!(f, "invalid capture metadata: {error}"),
         }
-        Error::BlockLengthExceeded {
-            block_type,
-            length,
-            limit,
-        } => write!(
-            f,
-            "PCAPNG block 0x{block_type:08x} length {length} exceeds limit {limit}"
-        ),
-        Error::BlockLengthNotAligned { block_type, length } => write!(
-            f,
-            "PCAPNG block 0x{block_type:08x} length {length} is not 4-byte aligned"
-        ),
-        Error::BlockLengthMismatch {
-            block_type,
-            declared,
-            trailing,
-        } => write!(
-            f,
-            "PCAPNG block 0x{block_type:08x} length mismatch: header {declared}, trailer {trailing}"
-        ),
-        Error::InvalidByteOrderMagic { magic } => {
-            write!(f, "invalid PCAPNG byte-order magic 0x{magic:08x}")
-        }
-        Error::UnsupportedPcapNgVersion { major, minor } => write!(
-            f,
-            "unsupported PCAPNG section version {major}.{minor}; supported versions are 1.0 and 1.2"
-        ),
-        Error::InvalidSectionLength { length } => {
-            write!(f, "invalid PCAPNG section length {length}")
-        }
-        Error::SectionEndedEarly { remaining } => {
-            write!(f, "PCAPNG section ended with {remaining} bytes remaining")
-        }
-        Error::BlockExceedsSection {
-            block_type,
-            length,
-            remaining,
-        } => write!(
-            f,
-            "PCAPNG block 0x{block_type:08x} length {length} exceeds remaining section length {remaining}"
-        ),
-        Error::SectionHeaderExpected => {
-            f.write_str("PCAPNG section header required at section boundary")
-        }
-        Error::SectionHeaderRequired => {
-            f.write_str("PCAPNG input must begin with a section header block")
-        }
-        _ => return None,
-    };
-    Some(result)
+    }
 }
 
-fn format_pcapng_packet(error: &Error, f: &mut fmt::Formatter<'_>) -> Option<fmt::Result> {
-    let result = match error {
-        Error::InterfaceLimitExceeded { limit } => write!(
-            f,
-            "PCAPNG section contains more than {limit} interface descriptions"
-        ),
-        Error::UnknownInterface { section, index } => write!(
-            f,
-            "PCAPNG block references unknown interface {index} in section {section}"
-        ),
-        Error::SimplePacketWithoutInterface => {
-            f.write_str("PCAPNG simple packet has no interface description")
-        }
-        Error::DuplicateOption { block_type, code } => write!(
-            f,
-            "PCAPNG block 0x{block_type:08x} repeats known option {code}"
-        ),
-        Error::OptionLimitExceeded { limit } => {
-            write!(f, "PCAPNG option list exceeds the {limit}-entry limit")
-        }
-        Error::OptionAfterTerminator { block_type } => write!(
-            f,
-            "PCAPNG block 0x{block_type:08x} contains an option after opt_endofopt"
-        ),
-        Error::InvalidOptionLength {
-            block_type,
-            code,
-            length,
-            expected,
-            minimum,
-        } => format_option_length(
-            f,
-            *block_type,
-            *code,
-            *length,
-            expected.as_ref(),
-            minimum.as_ref(),
-        ),
-        Error::UnsupportedFcsLength { bits } => write!(
-            f,
-            "unsupported PCAPNG FCS length {bits} bits; the reader requires whole octets"
-        ),
-        Error::InvalidPacketFlags { flags } => {
-            write!(f, "invalid PCAPNG enhanced-packet flags 0x{flags:08x}")
-        }
-        Error::InvalidLinuxInterfaceIdentity => {
-            f.write_str("invalid Linux identity in PCAPNG interface description")
-        }
-        Error::InvalidCollectionReport => {
-            f.write_str("invalid or duplicate PCAPNG collection declaration")
-        }
-        Error::LossCounterOverflow => f.write_str("PCAPNG reported packet-loss counter overflow"),
-        Error::Frame(error) => write!(f, "invalid captured frame: {error}"),
-        Error::Metadata(error) => write!(f, "invalid capture metadata: {error}"),
-        _ => return None,
+fn format_timestamp_fraction(
+    f: &mut fmt::Formatter<'_>,
+    fraction: u32,
+    nanoseconds: bool,
+) -> fmt::Result {
+    let (unit, limit) = if nanoseconds {
+        ("nanoseconds", 1_000_000_000_u32)
+    } else {
+        ("microseconds", 1_000_000_u32)
     };
-    Some(result)
+    write!(
+        f,
+        "invalid timestamp {fraction} {unit}; expected a value below {limit}"
+    )
 }
 
 fn format_option_length(
@@ -493,8 +456,8 @@ fn format_option_length(
     block_type: u32,
     code: u16,
     length: usize,
-    expected: Option<&usize>,
-    minimum: Option<&usize>,
+    expected: Option<usize>,
+    minimum: Option<usize>,
 ) -> fmt::Result {
     match (expected, minimum) {
         (Some(expected), _) => write!(
