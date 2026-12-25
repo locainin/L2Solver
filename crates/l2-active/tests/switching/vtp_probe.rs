@@ -13,7 +13,8 @@ use l2_codecs::switching::{VtpFrame, VtpKind, VtpVlanRecord, VtpVlanTlv};
 use l2_core::MacAddress;
 use md5::{Digest, Md5};
 
-use crate::{fixture, support};
+use super::fixture;
+use crate::support;
 
 const UPDATER: Ipv4Addr = Ipv4Addr::new(192, 0, 2, 10);
 
@@ -531,7 +532,9 @@ fn delete_probes_encode_digest_run_and_validate() -> Result<(), Box<dyn Error>> 
     );
     assert_eq!(vlan_ids(probe.retained_vlans()), [1, 38, 1002]);
     let [summary_wire, subset_wire] = probe.frames();
-    assert_eq!(summary_wire.len(), subset_wire.len());
+    // IEEE 802.3 frames >= 60 bytes must not carry extra trailing padding beyond their declared length
+    assert_eq!(summary_wire.len(), 94);
+    assert!(subset_wire.len() > summary_wire.len());
     assert_eq!(
         assert_database_frames(probe.frames(), probe.limits(), 9, &[1, 38, 1002])?,
         1

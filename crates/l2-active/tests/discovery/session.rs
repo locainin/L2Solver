@@ -1,12 +1,11 @@
-use std::{error::Error, sync::atomic::AtomicBool, time::Instant};
+use std::{error::Error, sync::atomic::AtomicBool};
 
 use l2_active::discovery::{
     DiscoveryDisposition, DiscoveryMonitor, DiscoveryProtocol, DiscoveryReport, DiscoveryStatus,
 };
-use l2_active::{ActiveLink, Limits, ReceiveEvent, RunSummary, StopReason};
+use l2_active::{ReceiveEvent, StopReason};
 
-use crate::fixture::{CDP, DEVICE, PORT, event, limits, lldp};
-use crate::listen_invariants::ListenHarness;
+use super::fixture::{CDP, DEVICE, PORT, event, limits, lldp};
 use crate::support::{Link, identity};
 
 #[test]
@@ -146,47 +145,22 @@ fn reports_unsupported_cdp_version() -> Result<(), Box<dyn Error>> {
     Ok(())
 }
 
-struct DiscoveryHarness;
-
-impl ListenHarness for DiscoveryHarness {
-    type Report = DiscoveryReport;
-    fn run(
-        &self,
-        limits: Limits,
-        link: &mut impl ActiveLink,
-        cancelled: &AtomicBool,
-    ) -> Result<Self::Report, Box<dyn Error>> {
-        Ok(DiscoveryMonitor::new(limits).run(link, cancelled)?)
-    }
-    fn run_until(
-        &self,
-        limits: Limits,
-        link: &mut impl ActiveLink,
-        cancelled: &AtomicBool,
-        deadline: Instant,
-    ) -> Result<Self::Report, Box<dyn Error>> {
-        Ok(DiscoveryMonitor::new(limits).run_until(link, cancelled, deadline)?)
-    }
-    fn summary(report: &Self::Report) -> &RunSummary {
-        report.summary()
-    }
-    fn observations(report: &Self::Report) -> usize {
-        report.observations().len()
-    }
-    fn is_observed(report: &Self::Report) -> bool {
-        report.status() == DiscoveryStatus::Observed
-    }
-    fn is_inconclusive(report: &Self::Report) -> bool {
-        report.status() == DiscoveryStatus::Inconclusive
-    }
-    fn sample_frame(&self, _index: u8) -> Result<Vec<u8>, Box<dyn Error>> {
-        lldp(120, 14)
-    }
-}
-
 #[test]
 fn shared_listen_invariants_hold() -> Result<(), Box<dyn Error>> {
-    crate::listen_invariants::verify(&DiscoveryHarness)
+    crate::listen_invariants::verify(&crate::listen_invariants::ListenSpec {
+        run: &|limits, link, cancelled, deadline| {
+            let m = DiscoveryMonitor::new(limits);
+            Ok(match deadline {
+                Some(d) => m.run_until(link, cancelled, d)?,
+                None => m.run(link, cancelled)?,
+            })
+        },
+        summary: DiscoveryReport::summary,
+        observations: |r| r.observations().len(),
+        is_observed: Some(|r| r.status() == DiscoveryStatus::Observed),
+        is_inconclusive: Some(|r| r.status() == DiscoveryStatus::Inconclusive),
+        sample_frame: &|_| lldp(120, 14),
+    })
 }
 
 #[test]

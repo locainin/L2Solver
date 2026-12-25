@@ -1,6 +1,6 @@
 //! Prepare one scoped DHCP discovery before acquiring transmit authority
 
-use std::{net::Ipv4Addr, num::NonZeroU32};
+use std::{net::Ipv4Addr, num::NonZeroU32, sync::Arc};
 
 use l2_core::MacAddress;
 
@@ -16,7 +16,7 @@ const MAX_AUTHORIZED_SERVERS: usize = 64;
 pub struct DhcpProbe {
     pub(super) source: MacAddress,
     pub(super) transaction: NonZeroU32,
-    pub(super) allowed: Option<Vec<Ipv4Addr>>,
+    pub(super) allowed: Option<Arc<[Ipv4Addr]>>,
     pub(super) limits: Limits,
     frame: [u8; encode::FRAME_LEN],
 }
@@ -74,14 +74,14 @@ impl DhcpProbe {
     }
 }
 
-fn validate_allowlist(addresses: &[Ipv4Addr]) -> Result<Vec<Ipv4Addr>, DhcpError> {
-    if addresses.is_empty() || addresses.len() > MAX_AUTHORIZED_SERVERS {
-        return Err(DhcpError::InvalidServerAllowlist);
-    }
-    if addresses.iter().enumerate().any(|(index, address)| {
-        validate_ipv4_target(*address).is_err()
-            || addresses.iter().take(index).any(|other| other == address)
-    }) {
+fn validate_allowlist(addresses: &[Ipv4Addr]) -> Result<Arc<[Ipv4Addr]>, DhcpError> {
+    if addresses.is_empty()
+        || addresses.len() > MAX_AUTHORIZED_SERVERS
+        || !crate::wire::unique(addresses)
+        || addresses
+            .iter()
+            .any(|address| validate_ipv4_target(*address).is_err())
+    {
         return Err(DhcpError::InvalidServerAllowlist);
     }
     let mut result = Vec::new();
@@ -89,5 +89,5 @@ fn validate_allowlist(addresses: &[Ipv4Addr]) -> Result<Vec<Ipv4Addr>, DhcpError
         .try_reserve_exact(addresses.len())
         .map_err(|_| DhcpError::Allocation)?;
     result.extend_from_slice(addresses);
-    Ok(result)
+    Ok(Arc::from(result))
 }

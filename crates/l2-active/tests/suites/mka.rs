@@ -8,8 +8,7 @@ use l2_codecs::dot1x::{EAPOL_PACKET_MKA, EapolFrame, EapolHeader, encode_eapol};
 use l2_core::MacAddress;
 use l2_core::{EthernetFrame, FrameField};
 
-#[path = "support/mod.rs"]
-mod support;
+use crate::support;
 
 fn mac(last: u8) -> Result<MacAddress, Box<dyn Error>> {
     Ok(MacAddress::new([2, 0, 0, 0, 0, last])?)

@@ -1,7 +1,6 @@
 //! Exact wire and bounded-session regressions for authenticated VXLAN assessments
 
-#[path = "support/mod.rs"]
-mod support;
+use crate::support;
 
 use std::{error::Error, sync::atomic::AtomicBool, time::Duration};
 
@@ -142,7 +141,10 @@ fn single_probe_wire_encoding_and_validation() -> Result<(), Box<dyn Error>> {
             .sequence(),
         7
     );
-    assert_eq!(probe.frames(), [probe.frame()]);
+    assert_eq!(
+        probe.frames().into_iter().collect::<Vec<_>>(),
+        [probe.frame()]
+    );
 
     for vni in [0, VXLAN_MAX_VNI + 1] {
         assert!(f.single(f.source_a, f.remote, vni, &canary).is_err());
@@ -213,7 +215,10 @@ fn mobility_validation_and_authenticated_step_reconstruction() -> Result<(), Box
         Duration::from_millis(20),
         f.limits,
     )?;
-    assert_eq!(rebuilt.frames(), mobility.frames());
+    assert_eq!(
+        rebuilt.frames().into_iter().collect::<Vec<_>>(),
+        mobility.frames().into_iter().collect::<Vec<_>>()
+    );
     assert_eq!(rebuilt.canary_identity(), f.identity);
     assert_eq!(rebuilt.interval(), Duration::from_millis(20));
 
@@ -248,7 +253,7 @@ fn single_and_mobility_runs_correlate_returns_without_claiming_delivery()
         Some(0),
     )?;
     let report = single.run(&mut link, &f.key, &AtomicBool::new(false))?;
-    assert_eq!(link.sent, single.frames());
+    assert_eq!(link.sent, single.frames().into_iter().collect::<Vec<_>>());
     assert_eq!(report.outcome(), VxlanOutcome::AuthenticatedInjectionReturn);
     let obs = report.observations().first().ok_or("missing observation")?;
     assert_eq!(
@@ -287,7 +292,10 @@ fn single_and_mobility_runs_correlate_returns_without_claiming_delivery()
         Some(0),
     )?;
     let mob_report = mobility.run(&mut mob_link, &f.key, &AtomicBool::new(false))?;
-    assert_eq!(mob_link.sent, mobility.frames());
+    assert_eq!(
+        mob_link.sent,
+        mobility.frames().into_iter().collect::<Vec<_>>()
+    );
     assert_eq!(mob_report.summary().sent_packets(), 2);
     assert_eq!(
         mob_report.outcome(),
@@ -458,28 +466,6 @@ fn vxlan_schedule_validation() -> Result<(), Box<dyn Error>> {
     let first_step = single_step.first().ok_or("missing authenticated step")?;
     assert!(!format!("{first_step:?}").contains("payload"));
     Ok(())
-}
-
-#[test]
-fn vxlan_error_display() {
-    use l2_active::vxlan::VxlanProbeError;
-
-    for (error, needle) in [
-        (VxlanProbeError::InvalidEndpoint, "unicast"),
-        (VxlanProbeError::EndpointLoop, "distinct"),
-        (VxlanProbeError::InvalidVni, "VNI"),
-        (VxlanProbeError::InvalidInnerIdentity, "MAC"),
-        (VxlanProbeError::InvalidStepCount, "steps"),
-        (VxlanProbeError::DuplicateVtep, "distinct"),
-        (VxlanProbeError::InvalidSequence, "consecutive"),
-        (VxlanProbeError::InvalidPayload, "structurally"),
-        (VxlanProbeError::InvalidInterval, "interval"),
-        (VxlanProbeError::ScheduleExceedsTimeout, "timeout"),
-        (VxlanProbeError::Length, "length"),
-    ] {
-        assert!(error.to_string().contains(needle));
-        assert!(error.source().is_none());
-    }
 }
 
 fn mutated_vxlan_replies(

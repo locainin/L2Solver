@@ -1,7 +1,5 @@
 //! Bounded MPLS evidence and capture-quality accounting
 
-use std::fmt;
-
 use l2_capture::CapturedFrame;
 use l2_core::MacAddress;
 
@@ -106,16 +104,11 @@ pub struct MplsObservation {
     pub(super) label_count: usize,
 }
 
-impl fmt::Debug for MplsObservation {
-    fn fmt(&self, output: &mut fmt::Formatter<'_>) -> fmt::Result {
-        output
-            .debug_struct("MplsObservation")
-            .field("evidence", &self.evidence)
-            .field("label_count", &self.label_count)
-            .field("captured_len", &self.frame.captured_len())
-            .finish_non_exhaustive()
-    }
-}
+impl_redacted_debug!(MplsObservation, |s| {
+    "evidence" => s.evidence,
+    "label_count" => s.label_count,
+    "captured_len" => s.frame.captured_len(),
+});
 
 impl MplsObservation {
     /// Borrow original capture bytes, including opaque payload and padding
@@ -188,22 +181,13 @@ pub struct MplsReport {
 }
 
 // Backend errors may include attacker-controlled or sensitive text
-impl fmt::Debug for MplsReport {
-    fn fmt(&self, output: &mut fmt::Formatter<'_>) -> fmt::Result {
-        output
-            .debug_struct("MplsReport")
-            .field("status", &self.status())
-            .field("observations", &self.observations)
-            .field("unrelated_packets", &self.unrelated_packets)
-            .field("expected_top_label", &self.expected_top_label)
-            .field("stop_reason", &self.summary.stop_reason())
-            .field("received_packets", &self.summary.received_packets())
-            .field("received_bytes", &self.summary.received_bytes())
-            .field("capture_loss", &self.summary.capture_loss())
-            .field("capture_backlog", &self.summary.capture_backlog())
-            .finish_non_exhaustive()
-    }
-}
+impl_redacted_report_debug!(MplsReport, |s| {
+    "status" => s.status(),
+    "observations" => s.observations,
+    "unrelated_packets" => s.unrelated_packets,
+    "expected_top_label" => s.expected_top_label,
+    "capture_backlog" => s.summary.capture_backlog(),
+});
 
 impl MplsReport {
     /// Classify the window without treating silence as evidence of absence

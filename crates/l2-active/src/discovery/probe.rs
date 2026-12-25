@@ -16,7 +16,7 @@ use crate::{
     session::{
         CollectAction, MAX_OBSERVATIONS, collect_burst_until, collect_sequence_until, deadline_for,
     },
-    wire::{derive_virtual_mac, is_printable_ascii, zero_pad},
+    wire::{derive_virtual_mac, is_printable_ascii},
 };
 
 use super::{DiscoveryObservation, DiscoveryReport, decode};
@@ -506,11 +506,7 @@ impl CdpRefreshProbe {
             return Err(CdpProbeError::InvalidHoldTime);
         }
         let interval = Duration::from_secs(u64::from((profile.hold_seconds / 3).max(5)));
-        let gaps = u32::from(send_count.saturating_sub(1));
-        if interval
-            .checked_mul(gaps)
-            .is_none_or(|required| required >= limits.timeout())
-        {
+        if !crate::wire::fits_burst_timeout(send_count, interval, limits.timeout()) {
             return Err(CdpProbeError::InvalidRefreshWindow);
         }
         Ok(Self {
@@ -635,41 +631,36 @@ fn encode_profile(
     source: MacAddress,
     profile: &CdpProfile,
 ) -> Result<Vec<u8>, l2_core::EncodeError> {
-    // Build SNAP + CDP header + TLVs in one payload buffer and patch the checksum in place
-    let mut payload = Vec::with_capacity(80 + profile.device.len() + profile.port.len());
-    payload.extend_from_slice(&CDP_SNAP);
-    payload.extend_from_slice(&[profile.version, profile.hold_seconds, 0, 0]);
-    let _ = push_tlv_u16(&mut payload, 1, &profile.device);
+    // Build Ethernet + SNAP + CDP header + TLVs in a single buffer and patch checksum/length in place
+    let mut frame = crate::wire::start_8023_frame(
+        CISCO_MULTICAST,
+        source.bytes(),
+        80 + profile.device.len() + profile.port.len(),
+    );
+    frame.extend_from_slice(&CDP_SNAP);
+    let cdp_offset = frame.len();
+    frame.extend_from_slice(&[profile.version, profile.hold_seconds, 0, 0]);
+    let _ = push_tlv_u16(&mut frame, 1, &profile.device);
     if let Some(address) = profile.address {
         let [a, b, c, d] = address.octets();
         // NLPID 0xcc identifies IPv4 in a CDP Address TLV
         let value = [0, 0, 0, 1, 1, 1, 0xcc, 0, 4, a, b, c, d];
-        let _ = push_tlv_u16(&mut payload, 2, &value);
+        let _ = push_tlv_u16(&mut frame, 2, &value);
     }
-    let _ = push_tlv_u16(&mut payload, 3, &profile.port);
-    let _ = push_tlv_u16(&mut payload, 4, &profile.capabilities.to_be_bytes());
+    let _ = push_tlv_u16(&mut frame, 3, &profile.port);
+    let _ = push_tlv_u16(&mut frame, 4, &profile.capabilities.to_be_bytes());
     if let Some(software) = &profile.software {
-        let _ = push_tlv_u16(&mut payload, 5, software);
+        let _ = push_tlv_u16(&mut frame, 5, software);
     }
     if let Some(platform) = &profile.platform {
-        let _ = push_tlv_u16(&mut payload, 6, platform);
+        let _ = push_tlv_u16(&mut frame, 6, platform);
     }
-    let checksum = payload
-        .get(CDP_SNAP.len()..)
+    let checksum = frame
+        .get(cdp_offset..)
         .map_or(0, l2_codecs::checksum::cdp_checksum);
-    if let Some(slot) = payload.get_mut(CDP_SNAP.len() + 2..CDP_SNAP.len() + 4) {
+    if let Some(slot) = frame.get_mut(cdp_offset + 2..cdp_offset + 4) {
         slot.copy_from_slice(&checksum.to_be_bytes());
     }
-    let pad_len = 46_usize.saturating_sub(payload.len());
-    let ethernet = l2_core::EthernetFrame {
-        destination: CISCO_MULTICAST,
-        source: source.bytes(),
-        vlan_tags: Vec::new(),
-        field: l2_core::FrameField::Length(u16::try_from(payload.len()).unwrap_or(u16::MAX)),
-        payload: &payload,
-        padding: zero_pad(pad_len).unwrap_or(&[]),
-    };
-    let mut frame = vec![0_u8; l2_core::encoded_len(&ethernet)?];
-    l2_core::encode(&ethernet, &mut frame)?;
+    crate::wire::finish_8023_frame(&mut frame).ok_or(l2_core::EncodeError::LengthOverflow)?;
     Ok(frame)
 }

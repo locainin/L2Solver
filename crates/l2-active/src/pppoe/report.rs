@@ -1,5 +1,7 @@
 //! Correlated `PPPoE` discovery observations and allowlist classification
 
+use std::sync::Arc;
+
 use l2_capture::CapturedFrame;
 use l2_core::MacAddress;
 
@@ -84,7 +86,7 @@ pub enum PppoeDiscoveryStatus {
 /// Bounded result of one PADI/PADO discovery exchange
 #[derive(Debug)]
 pub struct PppoeDiscoveryReport {
-    pub(super) expected: Option<Vec<MacAddress>>,
+    pub(super) expected: Option<Arc<[MacAddress]>>,
     pub(super) observations: Vec<PppoeDiscoveryObservation>,
     pub(super) unmatched_packets: u32,
     pub(super) summary: RunSummary,

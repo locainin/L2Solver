@@ -15,77 +15,65 @@ const UDP_HEADER_LEN: usize = 8;
 
 pub(super) fn classify(bytes: &[u8], selected: Option<u8>) -> Option<HsrpEvidence> {
     let frame = l2_core::decode(bytes).ok()?;
-    if !candidate(&frame, selected) {
-        return None;
-    }
-    Some(match decode(&frame) {
-        Ok(evidence) => evidence,
-        Err(reason) => HsrpEvidence::Malformed(reason),
-    })
-}
-
-fn candidate(frame: &EthernetFrame<'_>, selected: Option<u8>) -> bool {
-    let ip = frame.payload;
+    let raw_ip = frame.payload;
     if frame.field != FrameField::EtherType(0x0800)
         || !frame.vlan_tags.is_empty()
         || frame.destination != DESTINATION_MAC
-        || ip.get(9) != Some(&17)
-        || ip.get(16..20) != Some(&DESTINATION_IP)
+        || raw_ip.get(9) != Some(&17)
+        || raw_ip.get(16..20) != Some(&DESTINATION_IP)
     {
-        return false;
+        return None;
     }
-    // Selection uses only bytes within the declared IP and UDP envelopes
-    let Some(first) = ip.first() else {
-        return false;
-    };
+    // Parse IPv4 length/fragment metadata once for both candidate scoping and full decode
+    let first = *raw_ip.first()?;
     let header_len = usize::from(first & 0x0f) * 4;
-    let Some(length) = ip.get(2..4).and_then(|b| <[u8; 2]>::try_from(b).ok()) else {
-        return false;
-    };
-    let total_len = usize::from(u16::from_be_bytes(length));
+    let total_len = usize::from(u16::from_be_bytes(raw_ip.get(2..4)?.try_into().ok()?));
     if header_len < 20 || total_len < header_len + 4 {
-        return false;
+        return None;
     }
-    let end = total_len.min(ip.len());
-    let Some(udp) = ip.get(header_len..end) else {
-        return false;
-    };
+    let raw_udp = raw_ip.get(header_len..total_len.min(raw_ip.len()))?;
     let port = HSRP_PORT.to_be_bytes();
-    if udp.get(..2) != Some(port.as_slice()) || udp.get(2..4) != Some(port.as_slice()) {
-        return false;
+    if raw_udp.get(..2) != Some(port.as_slice()) || raw_udp.get(2..4) != Some(port.as_slice()) {
+        return None;
     }
-    let Some(group) = selected else {
-        return true;
-    };
-    // Fragments and other versions do not expose a trustworthy v1 group field
-    if ip
+    let frag_bits = raw_ip
         .get(6..8)
         .and_then(|flags| <[u8; 2]>::try_from(flags).ok())
-        .is_none_or(|flags| u16::from_be_bytes(flags) & 0x3fff != 0)
-    {
-        return false;
+        .map(u16::from_be_bytes);
+    let fragmented = frag_bits.is_none_or(|flags| flags & 0x3fff != 0);
+    let reserved_flag = frag_bits.is_none_or(|flags| flags & 0x8000 != 0);
+    if let Some(group) = selected {
+        if fragmented {
+            return None;
+        }
+        let udp_len = usize::from(u16::from_be_bytes(raw_udp.get(4..6)?.try_into().ok()?));
+        if udp_len < UDP_HEADER_LEN + 7
+            || raw_udp.get(UDP_HEADER_LEN) != Some(&0)
+            || raw_udp.get(UDP_HEADER_LEN + 6) != Some(&group)
+        {
+            return None;
+        }
     }
-    let Some(length) = udp.get(4..6).and_then(|b| <[u8; 2]>::try_from(b).ok()) else {
-        return false;
-    };
-    let udp_len = usize::from(u16::from_be_bytes(length));
-    if udp_len < UDP_HEADER_LEN + 7 {
-        return false;
-    }
-    udp.get(UDP_HEADER_LEN) == Some(&0) && udp.get(UDP_HEADER_LEN + 6) == Some(&group)
+    Some(
+        match decode(&frame, first >> 4, total_len, fragmented || reserved_flag) {
+            Ok(evidence) => evidence,
+            Err(reason) => HsrpEvidence::Malformed(reason),
+        },
+    )
 }
 
-fn decode(frame: &EthernetFrame<'_>) -> Result<HsrpEvidence, HsrpMalformed> {
+fn decode(
+    frame: &EthernetFrame<'_>,
+    ip_version: u8,
+    total_len: usize,
+    fragmented: bool,
+) -> Result<HsrpEvidence, HsrpMalformed> {
     let source_mac = MacAddress::new(frame.source).map_err(|_| HsrpMalformed::SourceMac)?;
-    let header = l2_discovery::ip_header(frame).ok_or(HsrpMalformed::Ipv4)?;
-    if header.fragmented {
+    if ip_version != 4 || fragmented {
         return Err(HsrpMalformed::Ipv4);
     }
     // Ignore captured link padding beyond the declared IPv4 datagram
-    let packet = frame
-        .payload
-        .get(..header.total_len)
-        .ok_or(HsrpMalformed::Ipv4)?;
+    let packet = frame.payload.get(..total_len).ok_or(HsrpMalformed::Ipv4)?;
     let ip = Ipv4Packet::new_checked(packet).map_err(|_| HsrpMalformed::Ipv4)?;
     if ip.hop_limit() != 1 || !ip.verify_checksum() || validate_ipv4_target(ip.src_addr()).is_err()
     {
@@ -93,9 +81,7 @@ fn decode(frame: &EthernetFrame<'_>) -> Result<HsrpEvidence, HsrpMalformed> {
     }
     let payload = ip.payload();
     let udp = UdpPacket::new_checked(payload).map_err(|_| HsrpMalformed::Udp)?;
-    if udp.src_port() != HSRP_PORT
-        || udp.dst_port() != HSRP_PORT
-        || usize::from(udp.len()) != payload.len()
+    if usize::from(udp.len()) != payload.len()
         || !udp.verify_checksum(
             &IpAddress::Ipv4(ip.src_addr()),
             &IpAddress::Ipv4(ip.dst_addr()),

@@ -5,4 +5,4 @@ mod report;
 mod wire;
 
 pub use probe::{LACP_MAX_SENDS, LacpError, LacpProbe};
-pub use report::{LacpClaim, LacpObservation, LacpParticipant, LacpReport, LacpState};
+pub use report::{LacpClaim, LacpObservation, LacpParticipant, LacpReport, LacpState, LacpSystem};

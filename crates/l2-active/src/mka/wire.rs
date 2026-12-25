@@ -4,11 +4,14 @@ use l2_codecs::dot1x::{EAPOL_ETHERTYPE, EAPOL_PACKET_MKA, decode_eapol};
 use l2_core::FrameField;
 use l2_core::MacAddress;
 
+use crate::wire::PAE_GROUP;
+
 use super::{MkaMacsecCapability, MkaPosture};
 
-const PAE_GROUP: [u8; 6] = [0x01, 0x80, 0xc2, 0, 0, 0x03];
 const BASIC_PARAMETER_LEN: usize = 32;
 const DEFAULT_ICV_LEN: usize = 16;
+const EXTENDED_ICV_LEN: usize = 32;
+const ICV_INDICATOR_TYPE: u8 = 255;
 const MAX_PARAMETER_SETS: usize = 64;
 
 pub(super) enum MkaClassification {
@@ -67,7 +70,23 @@ fn parse_posture(body: &[u8]) -> Option<MkaPosture> {
         2 => MkaMacsecCapability::Confidentiality,
         _ => MkaMacsecCapability::ConfidentialityWithOffsets,
     };
-    let mut cursor = basic_end;
+    let (parameter_flags, cipher_suite) = parse_parameter_sets(body, basic_end, parameter_end)?;
+    Some(MkaPosture {
+        version,
+        key_server_priority: *body.get(1)?,
+        basic_flags: flags_length & 0xf0,
+        capability,
+        sci,
+        parameter_flags,
+        cipher_suite,
+    })
+}
+
+fn parse_parameter_sets(
+    body: &[u8],
+    mut cursor: usize,
+    parameter_end: usize,
+) -> Option<(u8, Option<[u8; 8]>)> {
     let mut count = 0_usize;
     let mut parameter_flags = 0_u8;
     let mut cipher_suite = None;
@@ -82,10 +101,17 @@ fn parse_posture(body: &[u8]) -> Option<MkaPosture> {
         let length = usize::from(high & 0x0f) * 256 + usize::from(low);
         let value_start = cursor.checked_add(4)?;
         let next = value_start.checked_add(align_word(length)?)?;
+        if kind == ICV_INDICATOR_TYPE {
+            // IEEE 802.1X ICV Indicator carries the final 16- or 32-byte ICV as its own body
+            if !matches!(length, DEFAULT_ICV_LEN | EXTENDED_ICV_LEN) || next != body.len() {
+                return None;
+            }
+            break;
+        }
         if next > parameter_end {
             return None;
         }
-        match kind & 0x7f {
+        match kind {
             3 if length >= 8 => parameter_flags |= 1,
             4 if length == 0 || length == 28 || length >= 36 => {
                 parameter_flags |= 2;
@@ -99,15 +125,7 @@ fn parse_posture(body: &[u8]) -> Option<MkaPosture> {
         }
         cursor = next;
     }
-    Some(MkaPosture {
-        version,
-        key_server_priority: *body.get(1)?,
-        basic_flags: flags_length & 0xf0,
-        capability,
-        sci,
-        parameter_flags,
-        cipher_suite,
-    })
+    Some((parameter_flags, cipher_suite))
 }
 
 const fn align_word(length: usize) -> Option<usize> {

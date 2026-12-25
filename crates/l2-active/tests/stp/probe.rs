@@ -14,7 +14,8 @@ use l2_active::{
 use l2_codecs::{PortRole, StpBpduType, StpVersion};
 use l2_core::MacAddress;
 
-use crate::{fixture, support::Link};
+use super::fixture;
+use crate::support::Link;
 
 #[test]
 fn superior_probe_sends_three_priority_zero_configuration_bpdus() -> Result<(), Box<dyn Error>> {

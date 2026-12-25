@@ -52,7 +52,7 @@ impl StpMonitor {
     ) -> Result<StpReport, RunError> {
         let collected =
             collect_bounded_with(link, self.limits, cancelled, deadline, |frame, seen| {
-                let Some(evidence) = wire::classify(&frame) else {
+                let Some(classified) = wire::classify(&frame) else {
                     return CollectAction::Unmatched;
                 };
                 // Identical copies count as work but do not consume another slot
@@ -62,7 +62,11 @@ impl StpMonitor {
                 {
                     return CollectAction::Ignore;
                 }
-                CollectAction::Retain(StpObservation { frame, evidence })
+                CollectAction::Retain(StpObservation {
+                    frame,
+                    evidence: classified.evidence,
+                    sender_root: classified.sender_root,
+                })
             })?;
         Ok(StpReport {
             observations: collected.observations,

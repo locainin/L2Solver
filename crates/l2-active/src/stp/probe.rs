@@ -135,7 +135,7 @@ pub(super) fn run_dedup_burst(
         deadline,
         MAX_OBSERVATIONS,
         |captured, observations: &[StpObservation]| {
-            let Some(evidence) = wire::classify(&captured) else {
+            let Some(classified) = wire::classify(&captured) else {
                 return CollectAction::Unmatched;
             };
             if observations
@@ -146,7 +146,8 @@ pub(super) fn run_dedup_burst(
             }
             CollectAction::Retain(StpObservation {
                 frame: captured,
-                evidence,
+                evidence: classified.evidence,
+                sender_root: classified.sender_root,
             })
         },
     )?;

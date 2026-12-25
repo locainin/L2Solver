@@ -1,11 +1,9 @@
-use std::{error::Error, sync::atomic::AtomicBool, time::Instant};
+use std::{error::Error, sync::atomic::AtomicBool};
 
-use l2_active::{
-    ActiveLink, Limits, RunSummary,
-    isl::{IslEvidence, IslMalformed, IslMonitor, IslObservation, IslReport, IslStatus},
-};
+use l2_active::isl::{IslEvidence, IslMalformed, IslMonitor, IslObservation, IslReport, IslStatus};
 
-use crate::{fixture, listen_invariants::ListenHarness, support::Link};
+use super::fixture;
+use crate::support::Link;
 
 #[test]
 fn independent_isl_frame_exposes_bounded_header_claims_without_a_send() -> Result<(), Box<dyn Error>>
@@ -153,47 +151,22 @@ fn isl_never_claims_crc_validation_for_unchecked_fcs_bytes() -> Result<(), Box<d
     Ok(())
 }
 
-struct IslHarness;
-
-impl ListenHarness for IslHarness {
-    type Report = IslReport;
-    fn run(
-        &self,
-        limits: Limits,
-        link: &mut impl ActiveLink,
-        cancelled: &AtomicBool,
-    ) -> Result<Self::Report, Box<dyn Error>> {
-        Ok(IslMonitor::new(limits).run(link, cancelled)?)
-    }
-    fn run_until(
-        &self,
-        limits: Limits,
-        link: &mut impl ActiveLink,
-        cancelled: &AtomicBool,
-        deadline: Instant,
-    ) -> Result<Self::Report, Box<dyn Error>> {
-        Ok(IslMonitor::new(limits).run_until(link, cancelled, deadline)?)
-    }
-    fn summary(report: &Self::Report) -> &RunSummary {
-        report.summary()
-    }
-    fn observations(report: &Self::Report) -> usize {
-        report.observations().len()
-    }
-    fn is_observed(report: &Self::Report) -> bool {
-        report.status() == IslStatus::Observed
-    }
-    fn is_inconclusive(report: &Self::Report) -> bool {
-        report.status() == IslStatus::Inconclusive
-    }
-    fn sample_frame(&self, _index: u8) -> Result<Vec<u8>, Box<dyn Error>> {
-        Ok(fixture::VALID.to_vec())
-    }
-}
-
 #[test]
 fn shared_listen_invariants_and_error_redaction_hold() -> Result<(), Box<dyn Error>> {
-    crate::listen_invariants::verify(&IslHarness)?;
+    crate::listen_invariants::verify(&crate::listen_invariants::ListenSpec {
+        run: &|limits, link, cancelled, deadline| {
+            let m = IslMonitor::new(limits);
+            Ok(match deadline {
+                Some(d) => m.run_until(link, cancelled, d)?,
+                None => m.run(link, cancelled)?,
+            })
+        },
+        summary: IslReport::summary,
+        observations: |r| r.observations().len(),
+        is_observed: Some(|r| r.status() == IslStatus::Observed),
+        is_inconclusive: Some(|r| r.status() == IslStatus::Inconclusive),
+        sample_frame: &|_| Ok(fixture::VALID.to_vec()),
+    })?;
     crate::sensitive_error::verify_redaction(
         |link| Ok(IslMonitor::new(fixture::limits(8, 4096)?).run(link, &AtomicBool::new(false))?),
         IslReport::summary,

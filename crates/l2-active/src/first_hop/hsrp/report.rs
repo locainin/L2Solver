@@ -1,6 +1,6 @@
 //! Bounded HSRP claims and their capture provenance
 
-use std::{fmt, net::Ipv4Addr};
+use std::net::Ipv4Addr;
 
 use l2_capture::CapturedFrame;
 use l2_core::MacAddress;
@@ -153,15 +153,10 @@ pub struct HsrpObservation {
     pub(super) evidence: HsrpEvidence,
 }
 
-impl fmt::Debug for HsrpObservation {
-    fn fmt(&self, output: &mut fmt::Formatter<'_>) -> fmt::Result {
-        output
-            .debug_struct("HsrpObservation")
-            .field("evidence", &self.evidence)
-            .field("captured_len", &self.frame.captured_len())
-            .finish_non_exhaustive()
-    }
-}
+impl_redacted_debug!(HsrpObservation, |s| {
+    "evidence" => s.evidence,
+    "captured_len" => s.frame.captured_len(),
+});
 
 impl HsrpObservation {
     /// Borrow the captured frame, which can contain cleartext authentication and padding
@@ -187,20 +182,11 @@ pub struct HsrpReport {
 }
 
 // Backend error messages can contain arbitrary captured bytes
-impl fmt::Debug for HsrpReport {
-    fn fmt(&self, output: &mut fmt::Formatter<'_>) -> fmt::Result {
-        output
-            .debug_struct("HsrpReport")
-            .field("status", &self.status())
-            .field("observations", &self.observations)
-            .field("unmatched_packets", &self.unmatched_packets)
-            .field("stop_reason", &self.summary.stop_reason())
-            .field("received_packets", &self.summary.received_packets())
-            .field("received_bytes", &self.summary.received_bytes())
-            .field("capture_loss", &self.summary.capture_loss())
-            .finish_non_exhaustive()
-    }
-}
+impl_redacted_report_debug!(HsrpReport, |s| {
+    "status" => s.status(),
+    "observations" => s.observations,
+    "unmatched_packets" => s.unmatched_packets,
+});
 
 impl HsrpReport {
     /// Classify the observed claims without treating silence as absence

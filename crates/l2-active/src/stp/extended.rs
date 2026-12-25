@@ -8,15 +8,13 @@ use std::{
 };
 
 use l2_capture::CapturedFrame;
-use l2_core::MacAddress;
-use l2_core::{EthernetFrame, FrameField};
+use l2_core::{FrameField, MacAddress};
 
 use crate::{
     ActiveLink, Limits, RunError, RunSummary,
     session::{
         CollectAction, MAX_OBSERVATIONS, collect_burst_until, collect_sequence_until, deadline_for,
     },
-    wire::zero_pad,
 };
 
 const STP_DESTINATION: [u8; 6] = [0x01, 0x80, 0xc2, 0, 0, 0];
@@ -589,11 +587,7 @@ fn validate_schedule(sends: NonZeroU8, limits: Limits) -> Result<(), ExtendedStp
     if sends.get() > EXTENDED_STP_MAX_SENDS {
         return Err(ExtendedStpError::InvalidSendCount);
     }
-    let intervals = u32::from(sends.get().saturating_sub(1));
-    let required = EXTENDED_STP_INTERVAL
-        .checked_mul(intervals)
-        .ok_or(ExtendedStpError::ScheduleExceedsTimeout)?;
-    if required >= limits.timeout() {
+    if !crate::wire::fits_burst_timeout(sends.get(), EXTENDED_STP_INTERVAL, limits.timeout()) {
         return Err(ExtendedStpError::ScheduleExceedsTimeout);
     }
     Ok(())
@@ -693,19 +687,8 @@ fn encode_length_frame(
     source: MacAddress,
     payload: &[u8],
 ) -> Result<Vec<u8>, ExtendedStpError> {
-    let padding_len = 46_usize.saturating_sub(payload.len());
-    let length = u16::try_from(payload.len()).map_err(|_| ExtendedStpError::InvalidControlField)?;
-    let ethernet = EthernetFrame {
-        destination,
-        source: source.bytes(),
-        vlan_tags: Vec::new(),
-        field: FrameField::Length(length),
-        payload,
-        padding: zero_pad(padding_len).ok_or(ExtendedStpError::InvalidControlField)?,
-    };
-    let mut frame = vec![0_u8; l2_core::encoded_len(&ethernet).map_err(ExtendedStpError::Encode)?];
-    l2_core::encode(&ethernet, &mut frame).map_err(ExtendedStpError::Encode)?;
-    Ok(frame)
+    crate::wire::encode_8023_vec(destination, source.bytes(), payload)
+        .ok_or(ExtendedStpError::InvalidControlField)
 }
 
 fn strict_mstp_region(bpdu: &[u8]) -> Option<([u8; 32], u16, [u8; 16])> {

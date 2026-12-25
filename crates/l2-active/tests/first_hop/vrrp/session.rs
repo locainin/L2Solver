@@ -1,7 +1,7 @@
-use std::{error::Error, net::Ipv4Addr, sync::atomic::AtomicBool, time::Instant};
+use std::{error::Error, net::Ipv4Addr, sync::atomic::AtomicBool};
 
 use l2_active::{
-    ActiveLink, Limits, ReceiveEvent, RunSummary, StopReason,
+    ReceiveEvent, StopReason,
     first_hop::vrrp::{VrrpEvidence, VrrpMalformed, VrrpMonitor, VrrpReport, VrrpStatus},
 };
 
@@ -10,7 +10,7 @@ use super::fixture::{
     PSEUDO, RELINQUISH, RESERVED, SHORT_IP, V2_AUTH, VALID, ZERO_COUNT, ZERO_VRID, capture,
     monitor,
 };
-use crate::{listen_invariants::ListenHarness, support::Link};
+use crate::support::Link;
 
 #[test]
 fn scoped_advertisement_preserves_claims_addresses_and_receive_only_accounting()
@@ -430,47 +430,22 @@ fn malformed_ipv4_headers_and_every_incomplete_message_prefix_are_not_claims()
     Ok(())
 }
 
-struct VrrpHarness;
-
-impl ListenHarness for VrrpHarness {
-    type Report = VrrpReport;
-    fn run(
-        &self,
-        limits: Limits,
-        link: &mut impl ActiveLink,
-        cancelled: &AtomicBool,
-    ) -> Result<Self::Report, Box<dyn Error>> {
-        Ok(VrrpMonitor::new(None, limits).run(link, cancelled)?)
-    }
-    fn run_until(
-        &self,
-        limits: Limits,
-        link: &mut impl ActiveLink,
-        cancelled: &AtomicBool,
-        deadline: Instant,
-    ) -> Result<Self::Report, Box<dyn Error>> {
-        Ok(VrrpMonitor::new(None, limits).run_until(link, cancelled, deadline)?)
-    }
-    fn summary(report: &Self::Report) -> &RunSummary {
-        report.summary()
-    }
-    fn observations(report: &Self::Report) -> usize {
-        report.observations().len()
-    }
-    fn is_observed(report: &Self::Report) -> bool {
-        report.status() == VrrpStatus::Observed
-    }
-    fn is_inconclusive(report: &Self::Report) -> bool {
-        report.status() == VrrpStatus::Inconclusive
-    }
-    fn sample_frame(&self, _index: u8) -> Result<Vec<u8>, Box<dyn Error>> {
-        Ok(VALID.to_vec())
-    }
-}
-
 #[test]
 fn shared_listen_invariants_and_error_redaction_hold() -> Result<(), Box<dyn Error>> {
-    crate::listen_invariants::verify(&VrrpHarness)?;
+    crate::listen_invariants::verify(&crate::listen_invariants::ListenSpec {
+        run: &|limits, link, cancelled, deadline| {
+            let m = VrrpMonitor::new(None, limits);
+            Ok(match deadline {
+                Some(d) => m.run_until(link, cancelled, d)?,
+                None => m.run(link, cancelled)?,
+            })
+        },
+        summary: VrrpReport::summary,
+        observations: |r| r.observations().len(),
+        is_observed: Some(|r| r.status() == VrrpStatus::Observed),
+        is_inconclusive: Some(|r| r.status() == VrrpStatus::Inconclusive),
+        sample_frame: &|_| Ok(VALID.to_vec()),
+    })?;
     crate::sensitive_error::verify_redaction(
         |link| Ok(monitor(None, 1, 4_096)?.run(link, &AtomicBool::new(false))?),
         VrrpReport::summary,

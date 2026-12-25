@@ -2,7 +2,8 @@ use std::{error::Error, sync::atomic::AtomicBool};
 
 use l2_active::discovery::{DiscoveryDisposition, DiscoveryMonitor, DiscoveryProtocol};
 
-use crate::{fixture, support::Link};
+use super::fixture;
+use crate::support::Link;
 
 // Serialized independently with Scapy Ethernet and LLDP layers
 const SCAPY_LLDP: &[u8] = include_bytes!("../fixtures/lldp-advertisement.bin");

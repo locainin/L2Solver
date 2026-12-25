@@ -5,7 +5,8 @@ use l2_active::switching::{
     vtp::{VtpEvidence, VtpMonitor},
 };
 
-use crate::{fixture, support::Link};
+use super::fixture;
+use crate::support::Link;
 
 fn payload_end(frame: &[u8]) -> Result<usize, Box<dyn Error>> {
     let length = <[u8; 2]>::try_from(frame.get(12..14).ok_or("missing length field")?)?;

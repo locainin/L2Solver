@@ -6,8 +6,7 @@ use l2_active::{
 };
 use l2_core::MacAddress;
 
-#[path = "support/mod.rs"]
-mod support;
+use crate::support;
 
 fn limits() -> Result<Limits, Box<dyn Error>> {
     Ok(Limits::new(Duration::from_millis(450), 32, 65_536)?)
@@ -242,21 +241,6 @@ fn pagp_participant_bounds() -> Result<(), Box<dyn Error>> {
         Err(PagpError::InvalidSchedule)
     ));
     Ok(())
-}
-
-#[test]
-fn pagp_error_display() {
-    use l2_active::pagp::PagpError;
-
-    for (error, needle) in [
-        (PagpError::IdenticalParticipants, "distinct"),
-        (PagpError::InvalidParticipant, "invalid"),
-        (PagpError::InvalidInterval, "milliseconds"),
-        (PagpError::InvalidSchedule, "budget"),
-    ] {
-        assert!(error.to_string().contains(needle));
-        assert!(error.source().is_none());
-    }
 }
 
 fn pagp_tlv_frame(

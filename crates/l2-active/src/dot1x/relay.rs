@@ -11,7 +11,7 @@ use l2_core::MacAddress;
 
 use crate::{ActiveLink, Limits, RunError, RunSummary, session};
 
-const PAE_GROUP: [u8; 6] = [0x01, 0x80, 0xc2, 0, 0, 0x03];
+use crate::wire::PAE_GROUP;
 const ETHERNET_MIN_PAYLOAD: usize = 46;
 const MAX_RELAY_EAP: usize = 4_096;
 

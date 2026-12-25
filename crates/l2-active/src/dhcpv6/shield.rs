@@ -182,12 +182,7 @@ impl Dhcpv6ShieldAssessment {
         {
             return Err(Dhcpv6ShieldError::InvalidEndpoint);
         }
-        if offered_address.is_unspecified()
-            || offered_address.is_loopback()
-            || offered_address.is_multicast()
-            || offered_address.is_unicast_link_local()
-            || offered_address.to_ipv4().is_some()
-        {
+        if !crate::wire::usable_non_link_local_ipv6(offered_address) {
             return Err(Dhcpv6ShieldError::InvalidOfferedAddress);
         }
         if preferred_lifetime > valid_lifetime {

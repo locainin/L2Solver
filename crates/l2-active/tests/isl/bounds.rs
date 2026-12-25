@@ -2,7 +2,8 @@ use std::{error::Error, sync::atomic::AtomicBool};
 
 use l2_active::isl::{IslEvidence, IslMonitor, IslObservation};
 
-use crate::{fixture, support::Link};
+use super::fixture;
+use crate::support::Link;
 
 #[test]
 fn isl_rejects_all_shortened_headers_and_declared_payloads() -> Result<(), Box<dyn Error>> {

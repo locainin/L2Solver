@@ -18,16 +18,6 @@ const ETHERNET_HEADER: usize = 14;
 
 pub(super) fn classify(bytes: &[u8], selected: Option<NonZeroU8>) -> Option<VrrpEvidence> {
     let frame = l2_core::decode(bytes).ok()?;
-    if !candidate(&frame, selected) {
-        return None;
-    }
-    Some(match decode(&frame) {
-        Ok(evidence) => evidence,
-        Err(reason) => VrrpEvidence::Malformed(reason),
-    })
-}
-
-fn candidate(frame: &EthernetFrame<'_>, selected: Option<NonZeroU8>) -> bool {
     // Restrict the scope before interpreting attacker-controlled protocol bytes
     if frame.field != FrameField::EtherType(0x0800)
         || !frame.vlan_tags.is_empty()
@@ -35,45 +25,65 @@ fn candidate(frame: &EthernetFrame<'_>, selected: Option<NonZeroU8>) -> bool {
         || frame.payload.get(9) != Some(&112)
         || frame.payload.get(16..20) != Some(&DESTINATION_IP)
     {
-        return false;
+        return None;
     }
+    // Parse IPv4 header bounds once for both VRID filtering and full decode
+    let first = frame.payload.first().copied();
+    let header_len = first.map_or(0, |byte| usize::from(byte & 0x0f) * 4);
+    let total_len = frame
+        .payload
+        .get(2..4)
+        .and_then(|bytes| <[u8; 2]>::try_from(bytes).ok())
+        .map_or(0, |bytes| usize::from(u16::from_be_bytes(bytes)));
     if let Some(vrid) = selected {
-        let Some(first) = frame.payload.first() else {
-            return false;
-        };
-        let Some(length) = frame
-            .payload
-            .get(2..4)
-            .and_then(|bytes| <[u8; 2]>::try_from(bytes).ok())
-        else {
-            return false;
-        };
-        let header_len = usize::from(first & 0x0f) * 4;
-        let total_len = usize::from(u16::from_be_bytes(length));
         // The selected identifier must belong to the declared IP packet, not padding
-        return header_len >= 20
-            && total_len >= header_len + 2
-            && frame.payload.get(header_len + 1) == Some(&vrid.get());
+        if header_len < 20
+            || total_len < header_len + 2
+            || frame.payload.get(header_len + 1) != Some(&vrid.get())
+        {
+            return None;
+        }
     }
-    true
+    Some(match decode(&frame, first, header_len, total_len) {
+        Ok(evidence) => evidence,
+        Err(reason) => VrrpEvidence::Malformed(reason),
+    })
 }
 
-fn decode(frame: &EthernetFrame<'_>) -> Result<VrrpEvidence, VrrpMalformed> {
+fn decode(
+    frame: &EthernetFrame<'_>,
+    first: Option<u8>,
+    header_len: usize,
+    total_len: usize,
+) -> Result<VrrpEvidence, VrrpMalformed> {
     let source_mac = MacAddress::new(frame.source).map_err(|_| VrrpMalformed::SourceMac)?;
-    let (ip, header_len) = ipv4(frame)?;
+    let ip = ipv4(frame.payload, first, header_len, total_len)?;
     advertisement(&ip, header_len, source_mac)
 }
 
-fn ipv4<'a>(frame: &EthernetFrame<'a>) -> Result<(Ipv4Packet<&'a [u8]>, usize), VrrpMalformed> {
-    let header = l2_discovery::ip_header(frame).ok_or(VrrpMalformed::Ipv4Header)?;
-    if header.fragmented {
+fn ipv4(
+    payload: &[u8],
+    first: Option<u8>,
+    header_len: usize,
+    total_len: usize,
+) -> Result<Ipv4Packet<&[u8]>, VrrpMalformed> {
+    let version = first.ok_or(VrrpMalformed::Ipv4Header)? >> 4;
+    if version != 4 || header_len < 20 || total_len < header_len || payload.len() < header_len {
+        return Err(VrrpMalformed::Ipv4Header);
+    }
+    let frag_bits = payload
+        .get(6..8)
+        .and_then(|bytes| <[u8; 2]>::try_from(bytes).ok())
+        .map(u16::from_be_bytes)
+        .ok_or(VrrpMalformed::Ipv4Header)?;
+    if frag_bits & 0x8000 != 0 {
+        return Err(VrrpMalformed::Ipv4Header);
+    }
+    if frag_bits & 0x3fff != 0 {
         return Err(VrrpMalformed::Fragmented);
     }
     // Exclude Ethernet padding before passing the packet to the IPv4 decoder
-    let packet = frame
-        .payload
-        .get(..header.total_len)
-        .ok_or(VrrpMalformed::Truncated)?;
+    let packet = payload.get(..total_len).ok_or(VrrpMalformed::Truncated)?;
     let ip = Ipv4Packet::new_checked(packet).map_err(|_| VrrpMalformed::Ipv4Header)?;
     if !ip.verify_checksum() {
         return Err(VrrpMalformed::Ipv4Checksum);
@@ -82,7 +92,7 @@ fn ipv4<'a>(frame: &EthernetFrame<'a>) -> Result<(Ipv4Packet<&'a [u8]>, usize), 
         return Err(VrrpMalformed::Ttl);
     }
     validate_ipv4_target(ip.src_addr()).map_err(|_| VrrpMalformed::SourceIp)?;
-    Ok((ip, header.header_len))
+    Ok(ip)
 }
 
 fn advertisement(

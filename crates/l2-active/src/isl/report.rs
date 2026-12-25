@@ -1,7 +1,5 @@
 //! ISL header claims and privacy-preserving diagnostics
 
-use std::fmt;
-
 use l2_capture::CapturedFrame;
 use l2_codecs::isl::{ISL_HSA, ISL_LLC, ISL_SUFFIX_LEN};
 
@@ -123,15 +121,10 @@ pub struct IslObservation {
     pub(super) evidence: IslEvidence,
 }
 
-impl fmt::Debug for IslObservation {
-    fn fmt(&self, output: &mut fmt::Formatter<'_>) -> fmt::Result {
-        output
-            .debug_struct("IslObservation")
-            .field("evidence", &self.evidence)
-            .field("captured_len", &self.frame.captured_len())
-            .finish_non_exhaustive()
-    }
-}
+impl_redacted_debug!(IslObservation, |s| {
+    "evidence" => s.evidence,
+    "captured_len" => s.frame.captured_len(),
+});
 
 impl IslObservation {
     /// Borrow the captured frame, which can contain arbitrary sensitive user traffic
@@ -163,20 +156,11 @@ pub struct IslReport {
 }
 
 // Transport error text can itself contain sensitive or attacker-controlled data
-impl fmt::Debug for IslReport {
-    fn fmt(&self, output: &mut fmt::Formatter<'_>) -> fmt::Result {
-        output
-            .debug_struct("IslReport")
-            .field("status", &self.status())
-            .field("observations", &self.observations)
-            .field("unmatched_packets", &self.unmatched_packets)
-            .field("stop_reason", &self.summary.stop_reason())
-            .field("received_packets", &self.summary.received_packets())
-            .field("received_bytes", &self.summary.received_bytes())
-            .field("capture_loss", &self.summary.capture_loss())
-            .finish_non_exhaustive()
-    }
-}
+impl_redacted_report_debug!(IslReport, |s| {
+    "status" => s.status(),
+    "observations" => s.observations,
+    "unmatched_packets" => s.unmatched_packets,
+});
 
 impl IslReport {
     /// Classify observed claims without drawing conclusions from silence

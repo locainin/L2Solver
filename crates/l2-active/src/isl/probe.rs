@@ -97,20 +97,15 @@ pub struct IslCanaryProbe {
     frame: Vec<u8>,
 }
 
-impl fmt::Debug for IslCanaryProbe {
-    fn fmt(&self, output: &mut fmt::Formatter<'_>) -> fmt::Result {
-        output
-            .debug_struct("IslCanaryProbe")
-            .field("source_mac", &self.source_mac)
-            .field("destination_mac", &self.destination_mac)
-            .field("vlan_id", &self.vlan_id)
-            .field("priority", &self.priority)
-            .field("port_index", &self.port_index)
-            .field("canary_identity", &self.canary_identity)
-            .field("limits", &self.limits)
-            .finish_non_exhaustive()
-    }
-}
+impl_redacted_debug!(IslCanaryProbe, |s| {
+    "source_mac" => s.source_mac,
+    "destination_mac" => s.destination_mac,
+    "vlan_id" => s.vlan_id,
+    "priority" => s.priority,
+    "port_index" => s.port_index,
+    "canary_identity" => s.canary_identity,
+    "limits" => s.limits,
+});
 
 impl IslCanaryProbe {
     /// Encode one typed ISL frame carrying an HMAC-authenticated canary

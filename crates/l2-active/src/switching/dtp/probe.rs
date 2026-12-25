@@ -82,17 +82,12 @@ pub struct DtpProfile {
     sender_id: MacAddress,
 }
 
-impl fmt::Debug for DtpProfile {
-    fn fmt(&self, output: &mut fmt::Formatter<'_>) -> fmt::Result {
-        output
-            .debug_struct("DtpProfile")
-            .field("domain_len", &self.domain.len())
-            .field("status", &self.status)
-            .field("trunk_type", &self.trunk_type)
-            .field("sender_id", &self.sender_id)
-            .finish_non_exhaustive()
-    }
-}
+impl_redacted_debug!(DtpProfile, |s| {
+    "domain_len" => s.domain.len(),
+    "status" => s.status,
+    "trunk_type" => s.trunk_type,
+    "sender_id" => s.sender_id,
+});
 
 impl DtpProfile {
     /// Construct a typed `DTPv1` profile from recognized protocol states
@@ -153,18 +148,13 @@ pub struct DtpProbe {
     frame: Vec<u8>,
 }
 
-impl fmt::Debug for DtpProbe {
-    fn fmt(&self, output: &mut fmt::Formatter<'_>) -> fmt::Result {
-        output
-            .debug_struct("DtpProbe")
-            .field("source_mac", &self.source_mac)
-            .field("profile", &self.profile)
-            .field("repetitions", &self.repetitions)
-            .field("interval", &self.interval)
-            .field("limits", &self.limits)
-            .finish_non_exhaustive()
-    }
-}
+impl_redacted_debug!(DtpProbe, |s| {
+    "source_mac" => s.source_mac,
+    "profile" => s.profile,
+    "repetitions" => s.repetitions,
+    "interval" => s.interval,
+    "limits" => s.limits,
+});
 
 impl DtpProbe {
     /// Prepare the exact DTP advertisement burst
@@ -209,11 +199,7 @@ impl DtpProbe {
         if repetitions.get() > DTP_MAX_SENDS {
             return Err(DtpProbeError::InvalidProfile);
         }
-        let gaps = u32::from(repetitions.get().saturating_sub(1));
-        if interval
-            .checked_mul(gaps)
-            .is_none_or(|required| required >= limits.timeout())
-        {
+        if !crate::wire::fits_burst_timeout(repetitions.get(), interval, limits.timeout()) {
             return Err(DtpProbeError::InvalidSchedule);
         }
         let frame = wire::encode_profile(

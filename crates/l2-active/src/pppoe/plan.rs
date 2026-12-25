@@ -1,6 +1,6 @@
 //! Validate and pre-encode one bounded `PPPoE` Active Discovery Initiation
 
-use std::fmt;
+use std::{fmt, sync::Arc};
 
 use l2_core::MacAddress;
 
@@ -60,7 +60,7 @@ pub struct PppoeDiscoveryProbe {
     pub(super) source_mac: MacAddress,
     pub(super) service_name: Vec<u8>,
     pub(super) host_unique: [u8; 16],
-    pub(super) expected: Option<Vec<MacAddress>>,
+    pub(super) expected: Option<Arc<[MacAddress]>>,
     pub(super) limits: Limits,
     frame: Vec<u8>,
 }
@@ -97,7 +97,7 @@ impl PppoeDiscoveryProbe {
             source_mac,
             service_name: service_name.to_vec(),
             host_unique,
-            expected,
+            expected: expected.map(Arc::from),
             limits,
             frame,
         })

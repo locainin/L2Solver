@@ -2,6 +2,7 @@
 
 use std::num::{NonZeroU8, NonZeroU32};
 
+use l2_codecs::checksum::{cdp_checksum, verify_cdp_checksum};
 use l2_core::MacAddress;
 
 use crate::{
@@ -88,7 +89,7 @@ pub(super) fn encode_first(
     let pdu = frame
         .get(PDU_OFFSET..PDU_OFFSET + pdu_len)
         .ok_or(UdldError::LengthOverflow)?;
-    let sum = checksum(pdu);
+    let sum = cdp_checksum(pdu);
     frame
         .get_mut(PDU_OFFSET + 2..PDU_OFFSET + 4)
         .ok_or(UdldError::LengthOverflow)?
@@ -116,7 +117,7 @@ pub(super) fn patch_sequence_and_checksum(
     let pdu = frame
         .get(PDU_OFFSET..PDU_OFFSET + pdu_len)
         .ok_or(UdldError::LengthOverflow)?;
-    let sum = checksum(pdu);
+    let sum = cdp_checksum(pdu);
     frame
         .get_mut(PDU_OFFSET + 2..PDU_OFFSET + 4)
         .ok_or(UdldError::LengthOverflow)?
@@ -145,7 +146,7 @@ pub(super) fn decode(frame: &[u8], local_source: MacAddress) -> Option<UdldClaim
     };
     if source == local_source.bytes()
         || !(HEADER_LEN..=MAX_PDU_LEN).contains(&bytes.len())
-        || checksum(bytes) != 0
+        || !verify_cdp_checksum(bytes)
     {
         return None;
     }
@@ -285,20 +286,4 @@ fn take_echo_id(input: &[u8]) -> Option<(&[u8], &[u8])> {
 
 pub(super) fn valid_text(value: &[u8]) -> bool {
     is_printable_ascii(value, 1, MAX_ID_LEN)
-}
-
-// RFC 5171 uses the low-order half of the final word for an odd trailing byte
-fn checksum(bytes: &[u8]) -> u16 {
-    let mut sum = 0_u32;
-    let (chunks, remainder) = bytes.as_chunks::<2>();
-    for &[high, low] in chunks {
-        sum = sum.saturating_add(u32::from(u16::from_be_bytes([high, low])));
-    }
-    if let Some(byte) = remainder.first() {
-        sum = sum.saturating_add(u32::from(*byte));
-    }
-    while sum >> 16 != 0 {
-        sum = (sum & 0xffff) + (sum >> 16);
-    }
-    !u16::try_from(sum).unwrap_or(u16::MAX)
 }

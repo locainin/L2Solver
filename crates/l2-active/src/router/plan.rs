@@ -1,6 +1,6 @@
 //! Validate one IPv6 link-local source and prepare its Router Solicitation
 
-use std::{fmt, net::Ipv6Addr};
+use std::{fmt, net::Ipv6Addr, sync::Arc};
 
 use l2_core::MacAddress;
 
@@ -53,7 +53,7 @@ impl std::error::Error for RouterPlanError {
 pub struct RouterProbe {
     pub(super) source_mac: MacAddress,
     pub(super) source_ip: Ipv6Addr,
-    pub(super) expected: Option<Vec<MacAddress>>,
+    pub(super) expected: Option<Arc<[MacAddress]>>,
     pub(super) limits: Limits,
     frame: [u8; wire::SOLICIT_FRAME_LEN],
 }
@@ -81,7 +81,7 @@ impl RouterProbe {
         Ok(Self {
             source_mac,
             source_ip,
-            expected,
+            expected: expected.map(Arc::from),
             limits,
             frame,
         })

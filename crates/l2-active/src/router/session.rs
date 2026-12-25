@@ -1,12 +1,13 @@
 //! Send one Router Solicitation and retain qualifying Router Advertisements
 
-use std::{sync::atomic::AtomicBool, time::Instant};
+use std::{sync::Arc, sync::atomic::AtomicBool, time::Instant};
 
-use crate::{ActiveLink, RunError, session};
+use crate::{
+    ActiveLink, RunError,
+    session::{CollectAction, MAX_OBSERVATIONS, collect_single_until, deadline_for},
+};
 
 use super::{RouterObservation, RouterProbe, RouterReport, wire};
-
-const MAX_OBSERVATIONS: usize = 64;
 
 impl RouterProbe {
     /// Send the prepared Router Solicitation and retain qualifying Router Advertisements
@@ -18,8 +19,7 @@ impl RouterProbe {
         link: &mut impl ActiveLink,
         cancelled: &AtomicBool,
     ) -> Result<RouterReport, RunError> {
-        let deadline = session::deadline_for(self.limits)?;
-        self.run_until(link, cancelled, deadline)
+        self.run_until(link, cancelled, deadline_for(self.limits)?)
     }
 
     /// Run under an absolute deadline shared with interface and helper setup
@@ -32,49 +32,34 @@ impl RouterProbe {
         cancelled: &AtomicBool,
         deadline: Instant,
     ) -> Result<RouterReport, RunError> {
-        let mut observations = Vec::new();
-        observations
-            .try_reserve_exact(MAX_OBSERVATIONS)
-            .map_err(|_| RunError::Allocation)?;
-        let expected = if let Some(routers) = &self.expected {
-            let mut copy = Vec::new();
-            copy.try_reserve_exact(routers.len())
-                .map_err(|_| RunError::Allocation)?;
-            copy.extend_from_slice(routers);
-            Some(copy)
-        } else {
-            None
-        };
-        let mut unmatched_packets = 0_u32;
-        let summary = session::run_single_until(
+        let collected = collect_single_until(
             link,
             self.frame(),
             self.limits,
             cancelled,
             deadline,
-            |frame| {
+            MAX_OBSERVATIONS,
+            |frame, observations: &[RouterObservation]| {
                 let Some(advertisement) = wire::advertisement(self, frame.bytes()) else {
-                    unmatched_packets += 1;
-                    return false;
+                    return CollectAction::Unmatched;
                 };
                 if observations
                     .iter()
-                    .any(|item: &RouterObservation| item.advertisement == advertisement)
+                    .any(|item| item.advertisement == advertisement)
                 {
-                    return false;
+                    return CollectAction::Ignore;
                 }
-                observations.push(RouterObservation {
+                CollectAction::Retain(RouterObservation {
                     advertisement,
                     frame,
-                });
-                observations.len() == MAX_OBSERVATIONS
+                })
             },
         )?;
         Ok(RouterReport {
-            expected,
-            observations,
-            unmatched_packets,
-            summary,
+            expected: self.expected.as_ref().map(Arc::clone),
+            observations: collected.observations,
+            unmatched_packets: collected.unmatched_packets,
+            summary: collected.summary,
         })
     }
 }

@@ -1,7 +1,5 @@
 //! Source-backed DTP claims and safe diagnostic formatting
 
-use std::fmt;
-
 use l2_capture::CapturedFrame;
 
 use crate::RunSummary;
@@ -123,18 +121,13 @@ pub struct DtpAdvertisement {
     pub(super) sender_id: Option<[u8; 6]>,
 }
 
-impl fmt::Debug for DtpAdvertisement {
-    fn fmt(&self, output: &mut fmt::Formatter<'_>) -> fmt::Result {
-        output
-            .debug_struct("DtpAdvertisement")
-            .field("source", &self.source)
-            .field("domain_present", &self.domain.is_some())
-            .field("status", &self.status)
-            .field("trunk_type", &self.trunk_type)
-            .field("sender_id", &self.sender_id)
-            .finish_non_exhaustive()
-    }
-}
+impl_redacted_debug!(DtpAdvertisement, |s| {
+    "source" => s.source,
+    "domain_present" => s.domain.is_some(),
+    "status" => s.status,
+    "trunk_type" => s.trunk_type,
+    "sender_id" => s.sender_id,
+});
 
 impl DtpAdvertisement {
     /// Return the Ethernet source captured with this claim
@@ -194,15 +187,10 @@ pub struct DtpObservation {
     pub(super) evidence: DtpEvidence,
 }
 
-impl fmt::Debug for DtpObservation {
-    fn fmt(&self, output: &mut fmt::Formatter<'_>) -> fmt::Result {
-        output
-            .debug_struct("DtpObservation")
-            .field("evidence", &self.evidence)
-            .field("captured_len", &self.frame.captured_len())
-            .finish_non_exhaustive()
-    }
-}
+impl_redacted_debug!(DtpObservation, |s| {
+    "evidence" => s.evidence,
+    "captured_len" => s.frame.captured_len(),
+});
 
 impl DtpObservation {
     /// Borrow the captured frame, including possibly sensitive domain and padding bytes
@@ -225,19 +213,10 @@ pub struct DtpReport {
 }
 
 // Transport diagnostics can contain sensitive or attacker-controlled bytes
-impl fmt::Debug for DtpReport {
-    fn fmt(&self, output: &mut fmt::Formatter<'_>) -> fmt::Result {
-        output
-            .debug_struct("DtpReport")
-            .field("observations", &self.observations)
-            .field("unmatched_packets", &self.unmatched_packets)
-            .field("stop_reason", &self.summary.stop_reason())
-            .field("received_packets", &self.summary.received_packets())
-            .field("received_bytes", &self.summary.received_bytes())
-            .field("capture_loss", &self.summary.capture_loss())
-            .finish_non_exhaustive()
-    }
-}
+impl_redacted_report_debug!(DtpReport, |s| {
+    "observations" => s.observations,
+    "unmatched_packets" => s.unmatched_packets,
+});
 
 impl DtpReport {
     /// Borrow scoped candidates in capture order

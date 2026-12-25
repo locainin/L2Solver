@@ -9,7 +9,8 @@ use l2_active::{
 };
 use l2_core::MacAddress;
 
-use crate::{fixture, support::Link};
+use super::fixture;
+use crate::support::Link;
 
 fn limits() -> Result<Limits, Box<dyn Error>> {
     Ok(Limits::new(Duration::from_secs(8), 16, 65_536)?)

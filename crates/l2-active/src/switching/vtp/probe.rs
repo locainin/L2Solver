@@ -18,7 +18,7 @@ use crate::{
         CollectAction, MAX_OBSERVATIONS, collect_burst_until, collect_sequence_until, deadline_for,
         run_listen_until, send_only_until,
     },
-    wire::{is_printable_ascii, valid_vlan, zero_pad},
+    wire::{is_printable_ascii, valid_vlan},
 };
 
 use super::{VtpEvidence, VtpMessage, VtpObservation, VtpReport, wire};
@@ -660,18 +660,13 @@ pub struct VtpDatabaseRequestScope {
     start_value: u16,
 }
 
-impl fmt::Debug for VtpDatabaseRequestScope {
-    fn fmt(&self, output: &mut fmt::Formatter<'_>) -> fmt::Result {
-        output
-            .debug_struct("VtpDatabaseRequestScope")
-            .field("peer", &self.peer)
-            .field("version", &self.version)
-            .field("domain_len", &self.domain.len())
-            .field("revision", &self.revision)
-            .field("start_value", &self.start_value)
-            .finish_non_exhaustive()
-    }
-}
+impl_redacted_debug!(VtpDatabaseRequestScope, |s| {
+    "peer" => s.peer,
+    "version" => s.version,
+    "domain_len" => s.domain.len(),
+    "revision" => s.revision,
+    "start_value" => s.start_value,
+});
 
 impl VtpDatabaseRequestScope {
     /// Return the exact peer pinned from the Summary
@@ -714,20 +709,14 @@ pub struct VtpDatabaseAcquisitionReport {
     summary: RunSummary,
 }
 
-impl fmt::Debug for VtpDatabaseAcquisitionReport {
-    fn fmt(&self, output: &mut fmt::Formatter<'_>) -> fmt::Result {
-        // Follow VtpReport redaction by omitting raw summary error strings and domain bytes
-        output
-            .debug_struct("VtpDatabaseAcquisitionReport")
-            .field("has_snapshot", &self.snapshot.is_some())
-            .field("request", &self.request)
-            .field("rejected_messages", &self.rejected_messages)
-            .field("unmatched_packets", &self.unmatched_packets)
-            .field("stop_reason", &self.summary.stop_reason())
-            .field("received_packets", &self.summary.received_packets())
-            .finish_non_exhaustive()
-    }
-}
+impl_redacted_debug!(VtpDatabaseAcquisitionReport, |s| {
+    "has_snapshot" => s.snapshot.is_some(),
+    "request" => s.request,
+    "rejected_messages" => s.rejected_messages,
+    "unmatched_packets" => s.unmatched_packets,
+    "stop_reason" => s.summary.stop_reason(),
+    "received_packets" => s.summary.received_packets(),
+});
 
 impl VtpDatabaseAcquisitionReport {
     /// Borrow the complete correlated database when every declared follower arrived
@@ -769,16 +758,11 @@ pub struct VtpDatabaseAcquisitionMonitor {
     limits: Limits,
 }
 
-impl fmt::Debug for VtpDatabaseAcquisitionMonitor {
-    fn fmt(&self, output: &mut fmt::Formatter<'_>) -> fmt::Result {
-        output
-            .debug_struct("VtpDatabaseAcquisitionMonitor")
-            .field("peer", &self.peer)
-            .field("domain_len", &self.domain.len())
-            .field("limits", &self.limits)
-            .finish_non_exhaustive()
-    }
-}
+impl_redacted_debug!(VtpDatabaseAcquisitionMonitor, |s| {
+    "peer" => s.peer,
+    "domain_len" => s.domain.len(),
+    "limits" => s.limits,
+});
 
 impl VtpDatabaseAcquisitionMonitor {
     /// Pin one expected VTP peer and management domain
@@ -814,18 +798,6 @@ impl VtpDatabaseAcquisitionMonitor {
         self.limits
     }
 
-    /// Correlate until a complete snapshot or an active request requirement is available
-    ///
-    /// # Errors
-    /// Returns deadline preparation or bounded transport failures
-    pub fn run(
-        &self,
-        link: &mut impl ActiveLink,
-        cancelled: &AtomicBool,
-    ) -> Result<VtpDatabaseAcquisitionReport, RunError> {
-        self.run_until(link, cancelled, deadline_for(self.limits)?)
-    }
-
     /// Correlate under a shared absolute deadline
     ///
     /// # Errors
@@ -851,13 +823,12 @@ impl VtpDatabaseAcquisitionMonitor {
                 return false;
             }
             if let Some(current) = acquisition.as_mut() {
-                // Only Summary messages can supersede a stalled or outdated follower sequence
+                // Any valid Summary supersedes a stalled or outdated multi-follower sequence,
+                // including a zero-follower Summary that requires an active Advertisement Request
                 if matches!(message.kind(), super::VtpMessageKind::Summary { .. })
-                    && let Ok(VtpDatabaseAcquisitionPlan::Collect(replacement)) =
-                        VtpDatabaseAcquisitionPlan::from_message(&message)
+                    && let Ok(plan) = VtpDatabaseAcquisitionPlan::from_message(&message)
                 {
-                    acquisition = Some(replacement);
-                    return false;
+                    return apply_acquisition_plan(plan, &mut acquisition, &mut request);
                 }
                 return match current.accept_owned_message(message) {
                     Ok(Some(complete)) => {
@@ -871,32 +842,13 @@ impl VtpDatabaseAcquisitionMonitor {
                     }
                 };
             }
-            match VtpDatabaseAcquisitionPlan::from_message(&message) {
-                Ok(VtpDatabaseAcquisitionPlan::Request {
-                    source_mac,
-                    version,
-                    domain,
-                    revision,
-                    start_value,
-                }) => {
-                    request = Some(VtpDatabaseRequestScope {
-                        peer: source_mac,
-                        version,
-                        domain,
-                        revision,
-                        start_value,
-                    });
-                    true
-                }
-                Ok(VtpDatabaseAcquisitionPlan::Collect(current)) => {
-                    acquisition = Some(current);
-                    false
-                }
-                Err(_) => {
+            VtpDatabaseAcquisitionPlan::from_message(&message).map_or_else(
+                |_| {
                     rejected_messages = rejected_messages.saturating_add(1);
                     false
-                }
-            }
+                },
+                |plan| apply_acquisition_plan(plan, &mut acquisition, &mut request),
+            )
         })?;
         Ok(VtpDatabaseAcquisitionReport {
             snapshot,
@@ -905,6 +857,38 @@ impl VtpDatabaseAcquisitionMonitor {
             unmatched_packets,
             summary,
         })
+    }
+}
+
+impl_run_with_deadline!(VtpDatabaseAcquisitionMonitor, VtpDatabaseAcquisitionReport);
+
+fn apply_acquisition_plan(
+    plan: VtpDatabaseAcquisitionPlan,
+    acquisition: &mut Option<VtpDatabaseAcquisition>,
+    request: &mut Option<VtpDatabaseRequestScope>,
+) -> bool {
+    match plan {
+        VtpDatabaseAcquisitionPlan::Collect(next) => {
+            *acquisition = Some(next);
+            false
+        }
+        VtpDatabaseAcquisitionPlan::Request {
+            source_mac,
+            version,
+            domain,
+            revision,
+            start_value,
+        } => {
+            *acquisition = None;
+            *request = Some(VtpDatabaseRequestScope {
+                peer: source_mac,
+                version,
+                domain,
+                revision,
+                start_value,
+            });
+            true
+        }
     }
 }
 
@@ -917,17 +901,12 @@ pub struct VtpDatabaseRequestProbe {
     frame: Vec<u8>,
 }
 
-impl fmt::Debug for VtpDatabaseRequestProbe {
-    fn fmt(&self, output: &mut fmt::Formatter<'_>) -> fmt::Result {
-        output
-            .debug_struct("VtpDatabaseRequestProbe")
-            .field("source_mac", &self.source_mac)
-            .field("scope", &self.scope)
-            .field("limits", &self.limits)
-            .field("frame_len", &self.frame.len())
-            .finish_non_exhaustive()
-    }
-}
+impl_redacted_debug!(VtpDatabaseRequestProbe, |s| {
+    "source_mac" => s.source_mac,
+    "scope" => s.scope,
+    "limits" => s.limits,
+    "frame_len" => s.frame.len(),
+});
 
 impl VtpDatabaseRequestProbe {
     /// Reconstruct one request from independently validated semantic fields
@@ -1363,11 +1342,14 @@ fn retained_database(
             retained.push(vlan.clone());
         }
     }
-    if removed {
-        Ok(retained)
-    } else {
-        Err(VtpProbeError::MissingTarget)
+    if !removed {
+        return Err(VtpProbeError::MissingTarget);
     }
+    // A valid VTP database must advertise at least one retained VLAN
+    if retained.is_empty() {
+        return Err(VtpProbeError::InvalidDatabase);
+    }
+    Ok(retained)
 }
 
 impl std::error::Error for VtpProbeError {
@@ -1412,35 +1394,13 @@ impl VtpAddVlanTransactionProbe {
         added_vlan: VtpEthernetVlan,
         limits: Limits,
     ) -> Result<Self, VtpProbeError> {
-        if !printable(domain, MAX_DOMAIN) {
-            return Err(VtpProbeError::InvalidDomain);
-        }
-        if crate::validate_ipv4_target(updater).is_err() {
-            return Err(VtpProbeError::InvalidUpdater);
-        }
-        validate_database(current_vlans)?;
-        if current_vlans.len() == VTP_MAX_VLANS {
-            return Err(VtpProbeError::InvalidDatabase);
-        }
-        if current_vlans.iter().any(|vlan| vlan.id == added_vlan.id) {
-            return Err(VtpProbeError::ExistingTarget);
-        }
-        let mut advertised_vlans = Vec::new();
-        advertised_vlans
-            .try_reserve_exact(current_vlans.len() + 1)
-            .map_err(|_| VtpProbeError::InvalidDatabase)?;
-        advertised_vlans.extend_from_slice(current_vlans);
-        advertised_vlans.push(added_vlan.clone());
-        // Canonical ordering makes the digest and emitted database independent of capture order
-        advertised_vlans.sort_unstable_by_key(|vlan| vlan.id);
-
         Self::build(
             source_mac,
             VtpVersion::Two,
             domain,
             learned_revision,
             updater,
-            advertised_vlans,
+            current_vlans,
             added_vlan,
             limits,
         )
@@ -1457,26 +1417,13 @@ impl VtpAddVlanTransactionProbe {
         added_vlan: VtpEthernetVlan,
         limits: Limits,
     ) -> Result<Self, VtpProbeError> {
-        validate_database(&snapshot.vlans)?;
-        if snapshot.vlans.len() == VTP_MAX_VLANS {
-            return Err(VtpProbeError::InvalidDatabase);
-        }
-        if snapshot.vlans.iter().any(|vlan| vlan.id == added_vlan.id) {
-            return Err(VtpProbeError::ExistingTarget);
-        }
-        let mut advertised_vlans = snapshot.vlans.clone();
-        let insertion = advertised_vlans
-            .iter()
-            .position(|vlan| vlan.id > added_vlan.id)
-            .unwrap_or(advertised_vlans.len());
-        advertised_vlans.insert(insertion, added_vlan.clone());
         Self::build(
             source_mac,
             snapshot.version,
             &snapshot.domain,
             snapshot.revision,
             updater,
-            advertised_vlans,
+            &snapshot.vlans,
             added_vlan,
             limits,
         )
@@ -1492,7 +1439,7 @@ impl VtpAddVlanTransactionProbe {
         domain: &[u8],
         learned_revision: u32,
         updater: Ipv4Addr,
-        advertised_vlans: Vec<VtpEthernetVlan>,
+        current_vlans: &[VtpEthernetVlan],
         added_vlan: VtpEthernetVlan,
         limits: Limits,
     ) -> Result<Self, VtpProbeError> {
@@ -1502,9 +1449,24 @@ impl VtpAddVlanTransactionProbe {
         if crate::validate_ipv4_target(updater).is_err() {
             return Err(VtpProbeError::InvalidUpdater);
         }
+        validate_database(current_vlans)?;
+        if current_vlans.len() == VTP_MAX_VLANS {
+            return Err(VtpProbeError::InvalidDatabase);
+        }
+        if current_vlans.iter().any(|vlan| vlan.id == added_vlan.id) {
+            return Err(VtpProbeError::ExistingTarget);
+        }
         let revision = learned_revision
             .checked_add(1)
             .ok_or(VtpProbeError::RevisionOverflow)?;
+        let mut advertised_vlans = Vec::new();
+        advertised_vlans
+            .try_reserve_exact(current_vlans.len() + 1)
+            .map_err(|_| VtpProbeError::InvalidDatabase)?;
+        advertised_vlans.extend_from_slice(current_vlans);
+        advertised_vlans.push(added_vlan.clone());
+        // Canonical ordering makes the digest and emitted database independent of capture order
+        advertised_vlans.sort_unstable_by_key(|vlan| vlan.id);
         validate_database(&advertised_vlans)?;
         let frames = build_database_frames(
             source_mac,
@@ -1759,11 +1721,7 @@ fn build_database_frames(
     let records = encode_records(vlans)?;
     let summary = encode_summary(source_mac, version, domain, revision, updater, &records)?;
     let subset = encode_subset_database(source_mac, version, domain, revision, &records)?;
-    let target_len = summary.len().max(subset.len());
-    Ok([
-        pad_frame(summary, target_len),
-        pad_frame(subset, target_len),
-    ])
+    Ok([summary, subset])
 }
 
 fn encode_records(vlans: &[VtpEthernetVlan]) -> Result<Vec<u8>, VtpProbeError> {
@@ -1813,6 +1771,32 @@ fn encode_records(vlans: &[VtpEthernetVlan]) -> Result<Vec<u8>, VtpProbeError> {
     Ok(records)
 }
 
+fn start_vtp_frame(
+    source_mac: MacAddress,
+    vtp_len_hint: usize,
+    version: VtpVersion,
+    message_type: u8,
+    followers_or_seq: u8,
+    domain: &[u8],
+) -> Result<(Vec<u8>, usize), VtpProbeError> {
+    let mut frame = crate::wire::start_8023_frame(
+        crate::cisco_snap::CISCO_MULTICAST,
+        source_mac.bytes(),
+        VTP_SNAP.len() + vtp_len_hint,
+    );
+    frame.extend_from_slice(&VTP_SNAP);
+    let vtp_offset = frame.len();
+    frame.extend_from_slice(&[
+        version.wire(),
+        message_type,
+        followers_or_seq,
+        u8::try_from(domain.len()).map_err(|_| VtpProbeError::InvalidDomain)?,
+    ]);
+    frame.extend_from_slice(domain);
+    frame.resize(vtp_offset + 36, 0);
+    Ok((frame, vtp_offset))
+}
+
 fn encode_summary(
     source_mac: MacAddress,
     version: VtpVersion,
@@ -1821,31 +1805,30 @@ fn encode_summary(
     updater: Ipv4Addr,
     records: &[u8],
 ) -> Result<Vec<u8>, VtpProbeError> {
-    let mut summary = Vec::with_capacity(VTP_SUMMARY_LEN);
-    summary.extend_from_slice(&[
-        version.wire(),
-        1,
-        1,
-        u8::try_from(domain.len()).map_err(|_| VtpProbeError::InvalidDomain)?,
-    ]);
-    summary.extend_from_slice(domain);
-    summary.resize(36, 0);
-    summary.extend_from_slice(&revision.to_be_bytes());
-    summary.extend_from_slice(&updater.octets());
-    summary.extend_from_slice(&[0; 12]);
-    summary.extend_from_slice(&[0; 16]);
-    // Stream the VTP MD5 digest without allocating an intermediate concatenation buffer
+    let (mut frame, vtp_offset) =
+        start_vtp_frame(source_mac, VTP_SUMMARY_LEN, version, 1, 1, domain)?;
+    frame.extend_from_slice(&revision.to_be_bytes());
+    frame.extend_from_slice(&updater.octets());
+    frame.extend_from_slice(&[0; 12]);
+    frame.extend_from_slice(&[0; 16]);
+    // Stream the VTP MD5 digest directly over the single frame buffer
     let mut hasher = Md5::new();
     hasher.update(VTP_DIGEST_PADDING);
-    hasher.update(&summary);
+    hasher.update(
+        frame
+            .get(vtp_offset..)
+            .ok_or(VtpProbeError::InvalidDatabase)?,
+    );
     hasher.update(records);
     hasher.update(VTP_DIGEST_PADDING);
     let digest: [u8; 16] = hasher.finalize().into();
-    summary
-        .get_mut(56..72)
+    frame
+        .get_mut(vtp_offset + 56..vtp_offset + 72)
         .ok_or(VtpProbeError::InvalidDatabase)?
         .copy_from_slice(&digest);
-    encode_vtp_envelope(source_mac, &summary).map_err(VtpProbeError::Encode)
+    crate::wire::finish_8023_frame(&mut frame)
+        .ok_or(VtpProbeError::Encode(l2_core::EncodeError::LengthOverflow))?;
+    Ok(frame)
 }
 
 fn encode_subset_database(
@@ -1855,18 +1838,19 @@ fn encode_subset_database(
     revision: u32,
     records: &[u8],
 ) -> Result<Vec<u8>, VtpProbeError> {
-    let mut subset = Vec::with_capacity(VTP_SUBSET_HEADER_LEN + records.len());
-    subset.extend_from_slice(&[
-        version.wire(),
+    let (mut frame, _) = start_vtp_frame(
+        source_mac,
+        VTP_SUBSET_HEADER_LEN + records.len(),
+        version,
         2,
         1,
-        u8::try_from(domain.len()).map_err(|_| VtpProbeError::InvalidDomain)?,
-    ]);
-    subset.extend_from_slice(domain);
-    subset.resize(36, 0);
-    subset.extend_from_slice(&revision.to_be_bytes());
-    subset.extend_from_slice(records);
-    encode_vtp_envelope(source_mac, &subset).map_err(VtpProbeError::Encode)
+        domain,
+    )?;
+    frame.extend_from_slice(&revision.to_be_bytes());
+    frame.extend_from_slice(records);
+    crate::wire::finish_8023_frame(&mut frame)
+        .ok_or(VtpProbeError::Encode(l2_core::EncodeError::LengthOverflow))?;
+    Ok(frame)
 }
 
 fn encode_request(
@@ -1875,43 +1859,11 @@ fn encode_request(
     domain: &[u8],
     start_value: u16,
 ) -> Result<Vec<u8>, VtpProbeError> {
-    let mut request = Vec::with_capacity(38);
-    request.extend_from_slice(&[
-        version.wire(),
-        3,
-        0,
-        u8::try_from(domain.len()).map_err(|_| VtpProbeError::InvalidDomain)?,
-    ]);
-    request.extend_from_slice(domain);
-    request.resize(36, 0);
-    request.extend_from_slice(&start_value.to_be_bytes());
-    encode_vtp_envelope(source_mac, &request).map_err(VtpProbeError::Encode)
-}
-
-fn encode_vtp_envelope(
-    source_mac: MacAddress,
-    vtp: &[u8],
-) -> Result<Vec<u8>, l2_core::EncodeError> {
-    let mut payload = Vec::with_capacity(VTP_SNAP.len() + vtp.len());
-    payload.extend_from_slice(&VTP_SNAP);
-    payload.extend_from_slice(vtp);
-    let pad_len = 46_usize.saturating_sub(payload.len());
-    let ethernet = l2_core::EthernetFrame {
-        destination: crate::cisco_snap::CISCO_MULTICAST,
-        source: source_mac.bytes(),
-        vlan_tags: Vec::new(),
-        field: l2_core::FrameField::Length(u16::try_from(payload.len()).unwrap_or(u16::MAX)),
-        payload: &payload,
-        padding: zero_pad(pad_len).unwrap_or(&[]),
-    };
-    let mut frame = vec![0_u8; l2_core::encoded_len(&ethernet)?];
-    l2_core::encode(&ethernet, &mut frame)?;
+    let (mut frame, _) = start_vtp_frame(source_mac, 38, version, 3, 0, domain)?;
+    frame.extend_from_slice(&start_value.to_be_bytes());
+    crate::wire::finish_8023_frame(&mut frame)
+        .ok_or(VtpProbeError::Encode(l2_core::EncodeError::LengthOverflow))?;
     Ok(frame)
-}
-
-fn pad_frame(mut frame: Vec<u8>, target_len: usize) -> Vec<u8> {
-    frame.resize(target_len, 0);
-    frame
 }
 
 fn classify_vtp_frame(frame: l2_capture::CapturedFrame) -> CollectAction<VtpObservation> {

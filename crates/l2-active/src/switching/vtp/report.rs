@@ -107,17 +107,12 @@ pub struct VtpMessage {
     pub(super) kind: VtpMessageKind,
 }
 
-impl fmt::Debug for VtpMessage {
-    fn fmt(&self, output: &mut fmt::Formatter<'_>) -> fmt::Result {
-        output
-            .debug_struct("VtpMessage")
-            .field("source", &self.source)
-            .field("version", &self.version)
-            .field("domain_len", &self.domain.len())
-            .field("kind", &self.kind)
-            .finish_non_exhaustive()
-    }
-}
+impl_redacted_debug!(VtpMessage, |s| {
+    "source" => s.source,
+    "version" => s.version,
+    "domain_len" => s.domain.len(),
+    "kind" => s.kind,
+});
 
 impl VtpMessage {
     /// Return the Ethernet source captured with the message
@@ -174,15 +169,10 @@ pub struct VtpObservation {
     pub(super) evidence: VtpEvidence,
 }
 
-impl fmt::Debug for VtpObservation {
-    fn fmt(&self, output: &mut fmt::Formatter<'_>) -> fmt::Result {
-        output
-            .debug_struct("VtpObservation")
-            .field("evidence", &self.evidence)
-            .field("captured_len", &self.frame.captured_len())
-            .finish_non_exhaustive()
-    }
-}
+impl_redacted_debug!(VtpObservation, |s| {
+    "evidence" => s.evidence,
+    "captured_len" => s.frame.captured_len(),
+});
 
 impl VtpObservation {
     /// Borrow the captured frame, including domain, digest, and padding bytes
@@ -205,19 +195,10 @@ pub struct VtpReport {
 }
 
 // Backend error strings can contain sensitive or attacker-controlled bytes
-impl fmt::Debug for VtpReport {
-    fn fmt(&self, output: &mut fmt::Formatter<'_>) -> fmt::Result {
-        output
-            .debug_struct("VtpReport")
-            .field("observations", &self.observations)
-            .field("unmatched_packets", &self.unmatched_packets)
-            .field("stop_reason", &self.summary.stop_reason())
-            .field("received_packets", &self.summary.received_packets())
-            .field("received_bytes", &self.summary.received_bytes())
-            .field("capture_loss", &self.summary.capture_loss())
-            .finish_non_exhaustive()
-    }
-}
+impl_redacted_report_debug!(VtpReport, |s| {
+    "observations" => s.observations,
+    "unmatched_packets" => s.unmatched_packets,
+});
 
 impl VtpReport {
     /// Borrow scoped candidates in capture order

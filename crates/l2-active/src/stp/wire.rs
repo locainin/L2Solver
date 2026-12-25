@@ -75,21 +75,16 @@ fn build_bpdu_common(
 }
 
 fn encode_stp_frame(source: MacAddress, payload: &[u8]) -> Result<Vec<u8>, l2_core::EncodeError> {
-    let pad_len = 46_usize.saturating_sub(payload.len());
-    let ethernet = l2_core::EthernetFrame {
-        destination: STP_DESTINATION,
-        source: source.bytes(),
-        vlan_tags: Vec::new(),
-        field: FrameField::Length(u16::try_from(payload.len()).unwrap_or(u16::MAX)),
-        payload,
-        padding: crate::wire::zero_pad(pad_len).unwrap_or(&[]),
-    };
-    let mut frame = vec![0_u8; l2_core::encoded_len(&ethernet)?];
-    l2_core::encode(&ethernet, &mut frame)?;
-    Ok(frame)
+    crate::wire::encode_8023_vec(STP_DESTINATION, source.bytes(), payload)
+        .ok_or(l2_core::EncodeError::LengthOverflow)
 }
 
-pub fn classify(frame: &CapturedFrame) -> Option<StpEvidence> {
+pub(super) struct ClassifiedStp {
+    pub(super) evidence: StpEvidence,
+    pub(super) sender_root: Option<super::report::SenderRootClaim>,
+}
+
+pub(super) fn classify(frame: &CapturedFrame) -> Option<ClassifiedStp> {
     let bytes = frame.bytes();
     if bytes.get(..STP_DESTINATION.len())? != STP_DESTINATION {
         return None;
@@ -98,7 +93,10 @@ pub fn classify(frame: &CapturedFrame) -> Option<StpEvidence> {
         Ok(ethernet) => ethernet,
         // A broken length still identifies a candidate when STP LLC is visible
         Err(error) if bytes.get(ETHERNET_HEADER) == Some(&STP_DSAP) => {
-            return Some(StpEvidence::Malformed(MalformedStp::Ethernet(error)));
+            return Some(ClassifiedStp {
+                evidence: StpEvidence::Malformed(MalformedStp::Ethernet(error)),
+                sender_root: None,
+            });
         }
         Err(_) => return None,
     };
@@ -109,17 +107,37 @@ pub fn classify(frame: &CapturedFrame) -> Option<StpEvidence> {
         return None;
     }
     if MacAddress::new(ethernet.source).is_err() {
-        return Some(StpEvidence::Malformed(MalformedStp::SourceAddress));
+        return Some(ClassifiedStp {
+            evidence: StpEvidence::Malformed(MalformedStp::SourceAddress),
+            sender_root: None,
+        });
     }
-    // Keep unsupported versions distinct from structurally broken packets
+    // Keep unsupported versions distinct from structurally broken packets and cache root claim once
     Some(match l2_codecs::decode_stp(ethernet.payload) {
-        Ok(_) => StpEvidence::Decoded,
+        Ok(decoded) => ClassifiedStp {
+            evidence: StpEvidence::Decoded,
+            sender_root: match (decoded.root, decoded.bridge, decoded.port) {
+                (Some(root), Some(bridge), Some(port)) => Some(super::report::SenderRootClaim {
+                    source: ethernet.source,
+                    bridge,
+                    port,
+                    root,
+                }),
+                _ => None,
+            },
+        },
         Err(
             error @ (StpError::UnsupportedVersion { .. }
             | StpError::UnsupportedType { .. }
             | StpError::UnsupportedExtension { .. }),
-        ) => StpEvidence::Unsupported(error),
-        Err(error) => StpEvidence::Malformed(MalformedStp::Bpdu(error)),
+        ) => ClassifiedStp {
+            evidence: StpEvidence::Unsupported(error),
+            sender_root: None,
+        },
+        Err(error) => ClassifiedStp {
+            evidence: StpEvidence::Malformed(MalformedStp::Bpdu(error)),
+            sender_root: None,
+        },
     })
 }
 

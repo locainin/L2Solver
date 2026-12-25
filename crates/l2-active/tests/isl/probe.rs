@@ -75,7 +75,7 @@ fn isl_probe_sends_exactly_one_typed_frame() -> Result<(), Box<dyn Error>> {
     let (probe, _) = probe()?;
     let mut link = support::Link::new(
         vec![
-            crate::fixture::event(probe.frame())?,
+            super::fixture::event(probe.frame())?,
             ReceiveEvent::TimedOut,
         ],
         Some(0),

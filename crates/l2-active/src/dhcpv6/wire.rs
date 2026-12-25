@@ -132,8 +132,11 @@ pub(super) fn advertise(probe: &Dhcpv6Probe, bytes: &[u8]) -> Option<Dhcpv6Adver
         return None;
     }
     let udp = UdpPacket::new_checked(ip.payload()).ok()?;
+    // RFC 8200 §8.1 forbids a zero UDP checksum in IPv6; smoltcp treats zero as valid
     if udp.src_port() != SERVER_PORT
         || udp.dst_port() != CLIENT_PORT
+        || usize::from(udp.len()) != ip.payload().len()
+        || udp.checksum() == 0
         || !udp.verify_checksum(
             &IpAddress::Ipv6(ip.src_addr()),
             &IpAddress::Ipv6(ip.dst_addr()),

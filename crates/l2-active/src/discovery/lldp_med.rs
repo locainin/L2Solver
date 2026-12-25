@@ -284,11 +284,7 @@ impl LldpMedProbe {
             return Err(LldpMedError::InvalidSendCount);
         }
         let interval = Duration::from_secs(u64::from((profile.ttl_seconds / 4).max(1)));
-        let gaps = u32::from(send_count.saturating_sub(1));
-        if interval
-            .checked_mul(gaps)
-            .is_none_or(|required| required >= limits.timeout())
-        {
+        if !crate::wire::fits_burst_timeout(send_count, interval, limits.timeout()) {
             return Err(LldpMedError::InvalidRefreshWindow);
         }
         let frame = encode_frame(source_mac, &profile)?;

@@ -1,14 +1,11 @@
-use std::{error::Error, net::Ipv4Addr, sync::atomic::AtomicBool, time::Instant};
+use std::{error::Error, net::Ipv4Addr, sync::atomic::AtomicBool};
 
-use l2_active::{
-    ActiveLink, ArpProbe, ArpReport, Limits, NeighborStatus, ReceiveEvent, RunSummary, StopReason,
-};
+use l2_active::{ArpProbe, ArpReport, NeighborStatus, ReceiveEvent, StopReason};
 use l2_core::MacAddress;
 
 use super::fixture::{
     LOCAL_IP, LOCAL_MAC, Link, OTHER_MAC, REMOTE_MAC, TARGET_IP, captured, identity, probe, reply,
 };
-use crate::probe_invariants::ProbeHarness;
 
 #[test]
 fn exact_correlated_reply_is_retained_as_an_observation() -> Result<(), Box<dyn Error>> {
@@ -198,267 +195,26 @@ fn malformed_wrong_operation_and_mismatched_hardware_are_ignored() -> Result<(),
 }
 
 #[test]
-fn backend_that_exceeds_the_byte_allowance_is_reported_with_actual_accounting()
--> Result<(), Box<dyn Error>> {
-    let bytes = vec![0; 100];
-    let mut link = Link::new(
-        vec![ReceiveEvent::Frame(captured(
-            bytes,
-            Some(identity()?),
-            100,
-        )?)],
-        None,
-    )?;
-    link.ignore_receive_capacity = true;
-    let report = probe(None, 10, 60)?.run(&mut link, &AtomicBool::new(false))?;
-    assert_eq!(report.summary().stop_reason(), StopReason::BackendViolation);
-    assert_eq!(report.summary().received_bytes(), 100);
-    assert_eq!(report.summary().received_packets(), 1);
-    assert_eq!(report.status(), NeighborStatus::Inconclusive);
-    Ok(())
-}
-
-#[test]
-fn transport_and_loss_failures_preserve_actual_attempt_and_capture_accounting()
--> Result<(), Box<dyn Error>> {
-    let mut link = Link::new(vec![], None)?;
-    link.send_error = Some(std::io::ErrorKind::PermissionDenied);
-    let report = probe(None, 10, 1024)?.run(&mut link, &AtomicBool::new(false))?;
-    assert_eq!(report.summary().stop_reason(), StopReason::TransportError);
-    assert!(report.summary().send_attempted());
-    assert_eq!(report.summary().sent_packets(), 0);
-    assert_eq!(
-        report
-            .summary()
-            .transport_error()
-            .ok_or("missing error")?
-            .kind(),
-        std::io::ErrorKind::PermissionDenied
-    );
-
-    let mut link = Link::new(vec![], None)?;
-    link.receive_error = Some(std::io::ErrorKind::BrokenPipe);
-    link.loss_error = Some(std::io::ErrorKind::Unsupported);
-    let report = probe(None, 10, 1024)?.run(&mut link, &AtomicBool::new(false))?;
-    assert_eq!(report.summary().stop_reason(), StopReason::TransportError);
-    assert_eq!(report.summary().sent_packets(), 1);
-    assert_eq!(
-        report
-            .summary()
-            .transport_error()
-            .ok_or("missing error")?
-            .kind(),
-        std::io::ErrorKind::BrokenPipe
-    );
-    assert_eq!(
-        report
-            .summary()
-            .loss_error()
-            .ok_or("missing loss error")?
-            .kind(),
-        std::io::ErrorKind::Unsupported
-    );
-    assert_eq!(report.summary().capture_loss(), None);
-    assert_eq!(report.summary().total_received_packets(), None);
-    assert_eq!(report.summary().total_received_bytes(), None);
-    Ok(())
-}
-
-#[test]
-fn unknown_pre_send_usage_stops_capture_without_inventing_a_total() -> Result<(), Box<dyn Error>> {
-    let frame = captured(
-        reply(REMOTE_MAC, TARGET_IP, LOCAL_IP),
-        Some(identity()?),
-        60,
-    )?;
-    let mut link = Link::new(vec![ReceiveEvent::Frame(frame)], None)?;
-    link.pre_send = None;
-    let report = probe(None, 2, 120)?.run(&mut link, &AtomicBool::new(false))?;
-    assert_eq!(
-        report.summary().stop_reason(),
-        StopReason::AccountingUnavailable
-    );
-    assert_eq!(report.summary().sent_packets(), 1);
-    assert_eq!(report.summary().total_received_packets(), None);
-    assert_eq!(report.summary().total_received_bytes(), None);
-    assert_eq!(report.status(), NeighborStatus::Inconclusive);
-    Ok(())
-}
-
-#[test]
-fn impossible_pre_send_usage_is_rejected_without_claiming_valid_accounting()
--> Result<(), Box<dyn Error>> {
-    let mut link = Link::new(vec![], None)?;
-    link.pre_send = Some(l2_active::PreSendUsage::new(0, 1));
-    let report = probe(None, 10, 1024)?.run(&mut link, &AtomicBool::new(false))?;
-    assert_eq!(report.summary().stop_reason(), StopReason::BackendViolation);
-    assert_eq!(report.summary().total_received_bytes(), None);
-    assert_eq!(
-        report
-            .summary()
-            .pre_send_usage()
-            .ok_or("missing raw count")?
-            .bytes(),
-        1
-    );
-    assert_eq!(report.status(), NeighborStatus::Inconclusive);
-    Ok(())
-}
-
-#[test]
-fn pre_send_work_survives_send_failure_and_accounting_query_failure_is_visible()
--> Result<(), Box<dyn Error>> {
-    let mut link = Link::new(vec![], None)?;
-    link.send_error = Some(std::io::ErrorKind::PermissionDenied);
-    link.pre_send = Some(l2_active::PreSendUsage::new(2, 120));
-    let report = probe(None, 10, 1024)?.run(&mut link, &AtomicBool::new(false))?;
-    assert_eq!(report.summary().stop_reason(), StopReason::TransportError);
-    assert_eq!(report.summary().sent_packets(), 0);
-    assert_eq!(report.summary().total_received_packets(), Some(2));
-    assert_eq!(report.summary().total_received_bytes(), Some(120));
-
-    let mut link = Link::new(vec![], None)?;
-    link.pre_send_error = Some(std::io::ErrorKind::BrokenPipe);
-    let report = probe(None, 10, 1024)?.run(&mut link, &AtomicBool::new(false))?;
-    assert_eq!(
-        report.summary().stop_reason(),
-        StopReason::AccountingUnavailable
-    );
-    assert_eq!(
-        report
-            .summary()
-            .accounting_error()
-            .ok_or("missing accounting error")?
-            .kind(),
-        std::io::ErrorKind::BrokenPipe
-    );
-    assert_eq!(report.summary().total_received_packets(), None);
-    Ok(())
-}
-
-#[test]
-fn exhausted_capture_limit_is_not_hidden_by_a_concurrent_deadline() -> Result<(), Box<dyn Error>> {
-    let frame = captured(
-        reply(REMOTE_MAC, TARGET_IP, LOCAL_IP),
-        Some(identity()?),
-        60,
-    )?;
-    let mut link = Link::new(vec![ReceiveEvent::Frame(frame)], Some(0))?;
-    link.receive_delay = std::time::Duration::from_millis(30);
-    let report = probe(None, 1, 1024)?.run(&mut link, &AtomicBool::new(false))?;
-    assert_eq!(report.summary().stop_reason(), StopReason::PacketLimit);
-    assert_eq!(report.summary().received_packets(), 1);
-    let frame = captured(
-        reply(REMOTE_MAC, TARGET_IP, LOCAL_IP),
-        Some(identity()?),
-        60,
-    )?;
-    let mut link = Link::new(vec![ReceiveEvent::Frame(frame)], Some(0))?;
-    link.receive_delay = std::time::Duration::from_millis(30);
-    let report = probe(None, 10, 60)?.run(&mut link, &AtomicBool::new(false))?;
-    assert_eq!(report.summary().stop_reason(), StopReason::ByteLimit);
-    assert_eq!(report.summary().received_bytes(), 60);
-    Ok(())
-}
-
-#[test]
-fn caller_cannot_extend_the_admitted_timeout() -> Result<(), Box<dyn Error>> {
-    let mut link = Link::new(vec![], Some(0))?;
-    let long_deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
-    let report =
-        probe(None, 10, 1024)?.run_until(&mut link, &AtomicBool::new(false), long_deadline)?;
-    assert_eq!(report.summary().sent_packets(), 1);
-    let deadline = link.sent_deadline.ok_or("missing sent deadline")?;
-    let sent_at = link.sent_at.ok_or("missing send instant")?;
-    assert!(deadline.saturating_duration_since(sent_at) <= std::time::Duration::from_millis(20));
-    Ok(())
-}
-
-#[test]
-fn final_backlog_and_query_failure_remain_visible_beside_observed_replies()
--> Result<(), Box<dyn Error>> {
-    let frame = captured(
-        reply(REMOTE_MAC, TARGET_IP, LOCAL_IP),
-        Some(identity()?),
-        60,
-    )?;
-    let mut link = Link::new(vec![ReceiveEvent::Frame(frame)], Some(0))?;
-    link.backlog = Some(true);
-    let report = probe(None, 10, 1024)?.run(&mut link, &AtomicBool::new(false))?;
-    assert_eq!(report.status(), NeighborStatus::Observed);
-    assert_eq!(report.summary().capture_backlog(), Some(true));
-
-    let mut link = Link::new(vec![], None)?;
-    link.backlog_error = Some(std::io::ErrorKind::BrokenPipe);
-    let report = probe(None, 10, 1024)?.run(&mut link, &AtomicBool::new(false))?;
-    assert_eq!(report.summary().capture_backlog(), None);
-    assert_eq!(
-        report
-            .summary()
-            .backlog_error()
-            .ok_or("missing backlog error")?
-            .kind(),
-        std::io::ErrorKind::BrokenPipe
-    );
-    Ok(())
-}
-
-struct ArpHarness;
-
-impl ProbeHarness for ArpHarness {
-    type Report = ArpReport;
-    fn run(
-        &self,
-        limits: Limits,
-        link: &mut impl ActiveLink,
-        cancelled: &AtomicBool,
-    ) -> Result<Self::Report, Box<dyn Error>> {
-        Ok(ArpProbe::new(
-            MacAddress::new(LOCAL_MAC)?,
-            LOCAL_IP,
-            TARGET_IP,
-            None,
-            limits,
-        )?
-        .run(link, cancelled)?)
-    }
-    fn run_until(
-        &self,
-        limits: Limits,
-        link: &mut impl ActiveLink,
-        cancelled: &AtomicBool,
-        deadline: Instant,
-    ) -> Result<Self::Report, Box<dyn Error>> {
-        Ok(ArpProbe::new(
-            MacAddress::new(LOCAL_MAC)?,
-            LOCAL_IP,
-            TARGET_IP,
-            None,
-            limits,
-        )?
-        .run_until(link, cancelled, deadline)?)
-    }
-    fn summary(report: &Self::Report) -> &RunSummary {
-        report.summary()
-    }
-    fn observations(report: &Self::Report) -> usize {
-        report.observations().len()
-    }
-    fn is_observed(report: &Self::Report) -> bool {
-        report.status() == NeighborStatus::Observed
-    }
-    fn is_inconclusive(report: &Self::Report) -> bool {
-        report.status() == NeighborStatus::Inconclusive
-    }
-    fn valid_frame(&self) -> Vec<u8> {
-        reply(REMOTE_MAC, TARGET_IP, LOCAL_IP)
-    }
-    fn unrelated_frame(&self) -> Vec<u8> {
-        reply(REMOTE_MAC, Ipv4Addr::new(192, 0, 2, 99), LOCAL_IP)
-    }
-}
-
-#[test]
 fn shared_probe_invariants_hold() -> Result<(), Box<dyn Error>> {
-    crate::probe_invariants::verify(&ArpHarness)
+    crate::probe_invariants::verify(&crate::probe_invariants::ProbeSpec {
+        run: &|limits, link, cancelled, deadline| {
+            let p = ArpProbe::new(
+                MacAddress::new(LOCAL_MAC)?,
+                LOCAL_IP,
+                TARGET_IP,
+                None,
+                limits,
+            )?;
+            Ok(match deadline {
+                Some(d) => p.run_until(link, cancelled, d)?,
+                None => p.run(link, cancelled)?,
+            })
+        },
+        summary: ArpReport::summary,
+        observations: |r| r.observations().len(),
+        is_observed: |r| r.status() == NeighborStatus::Observed,
+        is_inconclusive: |r| r.status() == NeighborStatus::Inconclusive,
+        valid_frame: reply(REMOTE_MAC, TARGET_IP, LOCAL_IP),
+        unrelated_frame: reply(REMOTE_MAC, Ipv4Addr::new(192, 0, 2, 99), LOCAL_IP),
+    })
 }

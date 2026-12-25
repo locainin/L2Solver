@@ -1,7 +1,8 @@
 //! RFC 2516 PADI encoding and strictly correlated PADO decoding
 
-use l2_core::MacAddress;
-use l2_core::{EthernetFrame, FrameField};
+use l2_core::{FrameField, MacAddress};
+
+use crate::wire::{ETHERNET_HEADER_LEN, MIN_ETHERNET_FRAME_LEN};
 
 use super::{PppoeDiscoveryPlanError, PppoeDiscoveryProbe, PppoePado};
 
@@ -31,28 +32,24 @@ pub(super) fn padi(
     service_name: &[u8],
     host_unique: [u8; 16],
 ) -> Result<Vec<u8>, PppoeDiscoveryPlanError> {
-    // Write the 6-byte PPPoE header and both tags into a single payload buffer
+    // Write Ethernet, PPPoE header, and tags directly into one buffer
     let tags_len = 4_usize
         .checked_add(service_name.len())
         .and_then(|n| n.checked_add(4 + host_unique.len()))
         .and_then(|n| u16::try_from(n).ok())
         .ok_or(PppoeDiscoveryPlanError::ServiceNameTooLong)?;
-    let mut payload = Vec::with_capacity(6 + usize::from(tags_len));
-    payload.extend_from_slice(&[PPPOE_VERSION_TYPE, PADI_CODE, 0, 0]);
-    payload.extend_from_slice(&tags_len.to_be_bytes());
-    push_tag(&mut payload, TAG_SERVICE_NAME, service_name)?;
-    push_tag(&mut payload, TAG_HOST_UNIQ, &host_unique)?;
-    let pad_len = 46_usize.saturating_sub(payload.len());
-    let ethernet = EthernetFrame {
-        destination: [0xff; 6],
-        source: source_mac.bytes(),
-        vlan_tags: Vec::new(),
-        field: FrameField::EtherType(PPPOE_DISCOVERY_ETHERTYPE),
-        payload: &payload,
-        padding: crate::wire::zero_pad(pad_len).unwrap_or(&[]),
-    };
-    let mut frame = vec![0_u8; 14 + payload.len() + pad_len];
-    l2_core::encode(&ethernet, &mut frame).map_err(PppoeDiscoveryPlanError::Encode)?;
+    let frame_len = (ETHERNET_HEADER_LEN + 6 + usize::from(tags_len)).max(MIN_ETHERNET_FRAME_LEN);
+    let mut frame = Vec::with_capacity(frame_len);
+    frame.extend_from_slice(&[0xff; 6]);
+    frame.extend_from_slice(&source_mac.bytes());
+    frame.extend_from_slice(&PPPOE_DISCOVERY_ETHERTYPE.to_be_bytes());
+    frame.extend_from_slice(&[PPPOE_VERSION_TYPE, PADI_CODE, 0, 0]);
+    frame.extend_from_slice(&tags_len.to_be_bytes());
+    push_tag(&mut frame, TAG_SERVICE_NAME, service_name)?;
+    push_tag(&mut frame, TAG_HOST_UNIQ, &host_unique)?;
+    if frame.len() < MIN_ETHERNET_FRAME_LEN {
+        frame.resize(MIN_ETHERNET_FRAME_LEN, 0);
+    }
     Ok(frame)
 }
 

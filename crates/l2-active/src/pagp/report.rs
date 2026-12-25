@@ -1,7 +1,5 @@
 //! Decoded `PAgP` peer claims and bounded assessment reports
 
-use std::fmt;
-
 use l2_capture::CapturedFrame;
 use l2_core::MacAddress;
 
@@ -57,15 +55,10 @@ pub struct PagpObservation {
     pub(super) claim: PagpClaim,
 }
 
-impl fmt::Debug for PagpObservation {
-    fn fmt(&self, output: &mut fmt::Formatter<'_>) -> fmt::Result {
-        output
-            .debug_struct("PagpObservation")
-            .field("claim", &self.claim)
-            .field("captured_len", &self.frame.captured_len())
-            .finish_non_exhaustive()
-    }
-}
+impl_redacted_debug!(PagpObservation, |s| {
+    "claim" => s.claim,
+    "captured_len" => s.frame.captured_len(),
+});
 
 impl PagpObservation {
     /// Return the decoded unauthenticated claim

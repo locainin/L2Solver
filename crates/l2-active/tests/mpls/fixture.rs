@@ -1,9 +1,8 @@
-use std::{error::Error, time::Duration};
+use std::error::Error;
 
-use l2_active::{Limits, mpls::MplsMonitor};
-use l2_capture::CapturedFrame;
+use l2_active::mpls::MplsMonitor;
 
-use crate::support::{captured, identity};
+pub use crate::support::capture;
 
 pub const DESTINATION: [u8; 6] = [2, 0, 0, 0, 0, 1];
 pub const VALID: &[u8] = include_bytes!("fixtures/valid.bin");
@@ -29,14 +28,6 @@ pub fn monitor(
     Ok(MplsMonitor::new(
         DESTINATION,
         expected,
-        Limits::new(Duration::from_millis(20), packets, bytes)?,
+        crate::support::limits_ms(20, packets, bytes)?,
     )?)
-}
-
-pub fn capture(bytes: &[u8]) -> Result<CapturedFrame, Box<dyn Error>> {
-    captured(
-        bytes.to_vec(),
-        Some(identity()?),
-        u32::try_from(bytes.len())?,
-    )
 }
