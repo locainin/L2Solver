@@ -3,6 +3,7 @@
 mod integrity;
 mod model;
 mod reader;
+mod rows;
 mod writer;
 
 pub use model::{
