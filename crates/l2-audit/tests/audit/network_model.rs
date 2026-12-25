@@ -4,21 +4,10 @@ use l2_audit::{
 };
 use l2_discovery::{IdentityRole, NetworkAddress, Protocol};
 
-const fn interface(section: u32, index: u32) -> InterfaceObservation {
+fn interface(section: u32, index: u32) -> InterfaceObservation {
     InterfaceObservation {
-        section,
-        index,
         frames: 10,
-        macs: Vec::new(),
-        vlans: Vec::new(),
-        untagged_packet: None,
-        neighbors: Vec::new(),
-        protocols: Vec::new(),
-        identities: Vec::new(),
-        stp_frames: 0,
-        stp_packet: None,
-        stp: Vec::new(),
-        misconfigurations: Vec::new(),
+        ..crate::blank_interface(section, index)
     }
 }
 

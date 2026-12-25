@@ -1,8 +1,17 @@
+use super::common::{captured, ethernet_frame, source_with_suffix};
 use l2_audit::{AssessmentProfile, CoverageStatus, Policy, Survey};
 
 #[test]
 fn full_profile_unseen_active_applicable() -> Result<(), Box<dyn std::error::Error>> {
-    let report = Survey::new().finish_with_profile(&Policy::default(), AssessmentProfile::Full)?;
+    // Full profile promotes unseen active checks when a capture scope exists
+    let mut survey = Survey::new();
+    survey.observe(&captured(ethernet_frame(
+        [0xff; 6],
+        source_with_suffix(1),
+        0x88b5,
+        &[],
+    ))?)?;
+    let report = survey.finish_with_profile(&Policy::default(), AssessmentProfile::Full)?;
     let dtp = report
         .plan
         .entry("DTP-001")

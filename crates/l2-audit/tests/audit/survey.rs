@@ -1,10 +1,9 @@
-#[path = "../../../tests/fixtures/captures.rs"]
-pub mod captures;
+pub use crate::captures;
 
-#[path = "../../../tests/fixtures/cdp.rs"]
+#[path = "../../../../tests/fixtures/cdp.rs"]
 mod cdp_fixture;
 
-#[path = "../../../tests/fixtures/lldp_limit.rs"]
+#[path = "../../../../tests/fixtures/lldp_limit.rs"]
 mod lldp_limit;
 
 #[path = "survey/cdp.rs"]

@@ -1,8 +1,7 @@
 use l2_audit::{EvidenceLocator, Policy, ResourceLimit, Survey, SurveyLimits};
 use l2_capture::{CaptureMetadata, CapturedFrame, InterfaceId};
 
-#[path = "../../../tests/fixtures/captures.rs"]
-pub mod captures;
+pub use crate::captures;
 
 fn ethernet_frame(source_suffix: u16) -> Result<CapturedFrame, Box<dyn std::error::Error>> {
     let [high, low] = source_suffix.to_be_bytes();

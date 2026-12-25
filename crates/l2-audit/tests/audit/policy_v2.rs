@@ -66,18 +66,12 @@ fn policy_v2() -> Policy {
 
 fn interface(index: u32, vlan: u16, root: Option<BridgeIdentity>) -> InterfaceObservation {
     InterfaceObservation {
-        section: 0,
-        index,
         frames: 1,
         macs: vec![format!("02:00:00:00:00:{index:02x}")],
         vlans: vec![VlanObservation {
             tags: vec![(0x8100, vlan)],
             packet: u64::from(index),
         }],
-        untagged_packet: None,
-        neighbors: Vec::new(),
-        protocols: Vec::new(),
-        identities: Vec::new(),
         stp_frames: u64::from(root.is_some()),
         stp_packet: root.as_ref().map(|_| u64::from(index)),
         stp: root.map_or_else(Vec::new, |root| {
@@ -88,7 +82,7 @@ fn interface(index: u32, vlan: u16, root: Option<BridgeIdentity>) -> InterfaceOb
                 frames: 1,
             }]
         }),
-        misconfigurations: Vec::new(),
+        ..crate::blank_interface(0, index)
     }
 }
 
