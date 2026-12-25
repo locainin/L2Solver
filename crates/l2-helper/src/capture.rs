@@ -85,10 +85,25 @@ impl Session {
         data: &[u8],
         decode: impl FnOnce(u8, &[u8]) -> io::Result<T>,
     ) -> io::Result<T> {
+        self.request_two(tag, data, &[], decode)
+    }
+
+    fn request_two<T>(
+        &mut self,
+        tag: u8,
+        first: &[u8],
+        second: &[u8],
+        decode: impl FnOnce(u8, &[u8]) -> io::Result<T>,
+    ) -> io::Result<T> {
         let sequence = self.sequence;
         self.sequence = sequence.checked_add(1).ok_or_else(wire::invalid)?;
         let fd = &*self.socket.0;
-        let result = wire::write(fd, sequence, tag, data)
+        let write_result = if second.is_empty() {
+            wire::write(fd, sequence, tag, first)
+        } else {
+            wire::write_two(fd, sequence, tag, first, second)
+        };
+        let result = write_result
             .and_then(|()| wire::read(fd, sequence, &mut self.buffer, wire::REPLY_TIMEOUT))
             .and_then(|(kind, bytes)| {
                 if kind == wire::FAILED {
@@ -143,28 +158,27 @@ impl CaptureClient {
     /// # Errors
     /// Returns an error if startup, validation or privilege reduction failed
     pub fn open_with_limits(interface: &str, packets: u32, duration: Duration) -> io::Result<Self> {
+        // Reject out-of-range limits locally before spawning a privileged helper process
+        l2_live::validate_capture_limits(packets, duration)?;
         if interface.len() >= nix::libc::IFNAMSIZ {
             return Err(io::Error::other("unknown capture interface"));
         }
-        let mut data = Vec::with_capacity(12 + interface.len());
-        data.extend(packets.to_be_bytes());
-        data.extend(
-            u64::try_from(duration.as_nanos())
-                .map_err(io::Error::other)?
-                .to_be_bytes(),
-        );
-        data.extend(interface.as_bytes());
+        let duration_nanos = u64::try_from(duration.as_nanos()).map_err(io::Error::other)?;
+        let [p0, p1, p2, p3] = packets.to_be_bytes();
+        let [d0, d1, d2, d3, d4, d5, d6, d7] = duration_nanos.to_be_bytes();
+        let limits = [p0, p1, p2, p3, d0, d1, d2, d3, d4, d5, d6, d7];
         let mut session = Session::launch()?;
-        let (identity, layout) = session.request(wire::OPEN, &data, |tag, bytes| {
-            let identity = LiveInterfaceIdentity::resolve(interface)?;
-            let layout = LinkType::from_raw(
-                u16::try_from(identity.datalink()).map_err(|_| wire::invalid())?,
-            );
-            if tag != wire::OPEN || bytes != wire::identity(identity) {
-                return Err(wire::invalid());
-            }
-            Ok((identity, layout))
-        })?;
+        let (identity, layout) =
+            session.request_two(wire::OPEN, &limits, interface.as_bytes(), |tag, bytes| {
+                let identity = LiveInterfaceIdentity::resolve(interface)?;
+                let layout = LinkType::from_raw(
+                    u16::try_from(identity.datalink()).map_err(|_| wire::invalid())?,
+                );
+                if tag != wire::OPEN || bytes != wire::identity(identity).as_slice() {
+                    return Err(wire::invalid());
+                }
+                Ok((identity, layout))
+            })?;
         Ok(Self {
             session: Mutex::new(session),
             identity,
@@ -206,7 +220,7 @@ impl CaptureClient {
     /// Returns an error on transport failure or identity drift
     pub fn interface_identity(&self) -> io::Result<LiveInterfaceIdentity> {
         self.session()?.request(wire::IDENTITY, &[], |tag, bytes| {
-            if tag != wire::IDENTITY || bytes != wire::identity(self.identity) {
+            if tag != wire::IDENTITY || bytes != wire::identity(self.identity).as_slice() {
                 return Err(wire::invalid());
             }
             Ok(self.identity)

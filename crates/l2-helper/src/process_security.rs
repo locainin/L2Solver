@@ -2,26 +2,31 @@
 
 use nix::{
     dir::Dir,
-    fcntl::OFlag,
+    fcntl::{AT_FDCWD, OFlag, openat},
     sys::{
         socket::{SockType, getsockopt, sockopt},
         stat::Mode,
     },
-    unistd::{close, getegid, geteuid, getgid, getppid, getuid},
+    unistd::{close, geteuid, getgid, getppid, getresgid, getresuid, getuid},
 };
 use rustix::{
     process,
     thread::{self, CapabilitySet, CapabilitySets},
 };
 use std::{
-    fs::{File, OpenOptions},
+    ffi::OsStr,
+    fs::{File, Metadata},
     io,
     os::{
         fd::{AsFd, AsRawFd},
-        unix::fs::{MetadataExt, OpenOptionsExt},
+        unix::fs::MetadataExt,
     },
-    path::Path,
+    path::{Component, Path},
 };
+
+const STICKY_BIT: u32 = 0o1000;
+const GROUP_WORLD_WRITE: u32 = 0o0022;
+const UNTRUSTED_EXEC_BITS: u32 = 0o6022;
 
 /// Verified parent peer identity on an inherited helper socket
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -32,28 +37,101 @@ pub struct ParentPeer {
     pub uid: u32,
 }
 
+fn untrusted_executable() -> io::Error {
+    io::Error::new(
+        io::ErrorKind::PermissionDenied,
+        "untrusted helper executable",
+    )
+}
+
+fn open_path_nofollow(dir: impl AsFd, entry: &OsStr) -> io::Result<File> {
+    let fd = openat(
+        dir,
+        entry,
+        OFlag::O_PATH | OFlag::O_NOFOLLOW | OFlag::O_CLOEXEC,
+        Mode::empty(),
+    )?;
+    Ok(File::from(fd))
+}
+
+fn is_trusted_ancestor(metadata: &Metadata) -> bool {
+    if !metadata.is_dir() {
+        return false;
+    }
+    let mode = metadata.mode();
+    // Allow root-owned sticky system directories such as /tmp (which map to overflowuid inside userns)
+    mode & GROUP_WORLD_WRITE == 0 || (mode & STICKY_BIT) != 0
+}
+
+fn is_trusted_parent(metadata: &Metadata, euid: u32) -> bool {
+    metadata.is_dir()
+        && metadata.mode() & GROUP_WORLD_WRITE == 0
+        && (metadata.uid() == 0 || metadata.uid() == euid)
+}
+
+fn is_trusted_regular_executable(metadata: &Metadata, euid: u32) -> bool {
+    metadata.is_file()
+        && metadata.mode() & UNTRUSTED_EXEC_BITS == 0
+        && (metadata.uid() == 0 || metadata.uid() == euid)
+}
+
 /// Pin a helper executable inode with `O_PATH | O_NOFOLLOW` and verify ownership and permissions
 ///
-/// Rejects symlinks, non-regular files, setuid/setgid binaries, group- or world-writable files,
-/// and files owned by neither root nor the current effective user
+/// Walks every component without following symlinks, rejects parent traversal (`..`), untrusted
+/// or writable intermediate directories, non-regular files, setuid/setgid binaries, group- or
+/// world-writable files, and files owned by neither root nor the current effective user
 ///
 /// # Errors
-/// Returns an error if opening the path fails or the target fails trust checks
+/// Returns an error if opening the path fails or the target or its ancestors fail trust checks
 pub fn pin_trusted_executable(path: &Path) -> io::Result<File> {
-    // Open the inode directly so a concurrent rename cannot swap the worker binary
-    let file = OpenOptions::new()
-        .read(true)
-        .custom_flags(nix::libc::O_PATH | nix::libc::O_NOFOLLOW)
-        .open(path)?;
-    let metadata = file.metadata()?;
-    if !metadata.is_file()
-        || metadata.mode() & 0o6022 != 0
-        || (metadata.uid() != 0 && metadata.uid() != geteuid().as_raw())
-    {
-        return Err(io::Error::new(
-            io::ErrorKind::PermissionDenied,
-            "untrusted helper executable",
-        ));
+    if path.as_os_str().is_empty() {
+        return Err(io::Error::from_raw_os_error(nix::libc::ENOENT));
+    }
+    let euid = geteuid().as_raw();
+    let mut components = path.components().peekable();
+    let start = match components.peek() {
+        Some(Component::RootDir) => {
+            components.next();
+            OsStr::new("/")
+        }
+        _ => OsStr::new("."),
+    };
+    let mut current = open_path_nofollow(AT_FDCWD, start)?;
+    if !is_trusted_ancestor(&current.metadata()?) {
+        return Err(untrusted_executable());
+    }
+
+    let mut segments = Vec::new();
+    for component in components {
+        match component {
+            Component::CurDir => {}
+            Component::Normal(segment) => segments.push(segment),
+            Component::ParentDir | Component::RootDir | Component::Prefix(_) => {
+                return Err(untrusted_executable());
+            }
+        }
+    }
+    let Some((final_name, parents)) = segments.split_last() else {
+        return Err(untrusted_executable());
+    };
+
+    for segment in parents {
+        // Open each ancestor without following symlinks so intermediate swaps cannot redirect lookup
+        let next = open_path_nofollow(&current, segment)?;
+        if !is_trusted_ancestor(&next.metadata()?) {
+            return Err(untrusted_executable());
+        }
+        current = next;
+    }
+    // Require strict ownership and non-writable permissions on the immediate containing directory
+    if !is_trusted_parent(&current.metadata()?, euid) {
+        return Err(untrusted_executable());
+    }
+
+    // Open the final inode directly from the verified parent directory
+    let file = open_path_nofollow(&current, final_name)?;
+    if !is_trusted_regular_executable(&file.metadata()?, euid) {
+        return Err(untrusted_executable());
     }
     Ok(file)
 }
@@ -104,10 +182,18 @@ pub fn restrict_capabilities(keep: CapabilitySet) -> io::Result<()> {
 /// # Errors
 /// Returns an error if any capability reduction or process hardening step fails
 pub fn restrict_worker_process(keep: CapabilitySet) -> io::Result<()> {
+    let parent_before = getppid();
     let desired = apply_capability_restriction(keep)?;
     process::set_dumpable_behavior(process::DumpableBehavior::NotDumpable)?;
     // Credential changes can clear the death signal, so arm it after each reduction
     process::set_parent_process_death_signal(Some(process::Signal::KILL))?;
+    // Close the standalone race where the parent exits before PR_SET_PDEATHSIG is armed
+    if getppid() != parent_before {
+        return Err(io::Error::new(
+            io::ErrorKind::BrokenPipe,
+            "helper parent exited before death signal was armed",
+        ));
+    }
     confirm_capabilities(desired)
 }
 
@@ -146,9 +232,50 @@ pub fn close_inherited_fds() -> io::Result<()> {
     Ok(())
 }
 
-/// Verify that `socket` is connected to the current parent process with matching real UID
+fn check_peer_identity(
+    observed_process: i32,
+    observed_user: u32,
+    observed_group: u32,
+    expected_process: i32,
+    expected_user: u32,
+    expected_group: u32,
+) -> io::Result<ParentPeer> {
+    if observed_process <= 0
+        || observed_process != expected_process
+        || observed_user != expected_user
+        || observed_group != expected_group
+    {
+        return Err(io::Error::new(
+            io::ErrorKind::PermissionDenied,
+            "helper launcher identity mismatch",
+        ));
+    }
+    let pid = u32::try_from(expected_process).map_err(io::Error::other)?;
+    Ok(ParentPeer {
+        pid,
+        uid: expected_user,
+    })
+}
+
+fn check_unprivileged_ids(users: [u32; 3], groups: [u32; 3]) -> io::Result<()> {
+    let [real_user, effective_user, saved_user] = users;
+    let [real_group, effective_group, saved_group] = groups;
+    if real_user != effective_user
+        || real_user != saved_user
+        || real_group != effective_group
+        || real_group != saved_group
+    {
+        return Err(io::Error::new(
+            io::ErrorKind::PermissionDenied,
+            "helper process has mismatched real, effective, or saved identifiers",
+        ));
+    }
+    Ok(())
+}
+
+/// Verify that `socket` is connected to the current parent process with matching real UID and GID
 ///
-/// Optionally requires `SockType::SeqPacket` and matching real/effective UID and GID
+/// Optionally requires `SockType::SeqPacket` and matching real, effective, and saved UID/GID
 ///
 /// # Errors
 /// Returns an error if querying socket options fails or any identity check fails
@@ -166,20 +293,25 @@ pub fn verify_parent_peer(
     }
     let parent = getppid().as_raw();
     let uid = getuid().as_raw();
-    if peer.pid() <= 0 || peer.pid() != parent || peer.uid() != uid {
-        return Err(io::Error::new(
-            io::ErrorKind::PermissionDenied,
-            "helper launcher identity mismatch",
-        ));
+    let gid = getgid().as_raw();
+    let verified = check_peer_identity(peer.pid(), peer.uid(), peer.gid(), parent, uid, gid)?;
+    if require_unprivileged_ids {
+        let uids = getresuid()?;
+        let gids = getresgid()?;
+        check_unprivileged_ids(
+            [
+                uids.real.as_raw(),
+                uids.effective.as_raw(),
+                uids.saved.as_raw(),
+            ],
+            [
+                gids.real.as_raw(),
+                gids.effective.as_raw(),
+                gids.saved.as_raw(),
+            ],
+        )?;
     }
-    if require_unprivileged_ids && (getuid() != geteuid() || getgid() != getegid()) {
-        return Err(io::Error::new(
-            io::ErrorKind::PermissionDenied,
-            "helper process has mismatched real and effective identifiers",
-        ));
-    }
-    let pid = u32::try_from(parent).map_err(io::Error::other)?;
-    Ok(ParentPeer { pid, uid })
+    Ok(verified)
 }
 
 fn invalid_fd_entry() -> io::Error {
@@ -188,3 +320,7 @@ fn invalid_fd_entry() -> io::Error {
         "invalid descriptor entry in /proc/thread-self/fd",
     )
 }
+
+#[cfg(test)]
+#[path = "../tests/process_security/mod.rs"]
+mod tests;
