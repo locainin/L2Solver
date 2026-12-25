@@ -58,15 +58,31 @@ pub fn has_zip_end_record(bytes: &[u8]) -> bool {
     !matches!(find_eocd(&view), EocdSelection::None)
 }
 
+pub(in crate::artifact) fn find_zip_eocd_for_slice(
+    bytes: &[u8],
+    memory: Option<&MemoryLease>,
+) -> Result<EocdSelection, MemoryError> {
+    let _scratch = if let Some(lease) = memory {
+        let charge = u64::try_from(scan_scratch_bytes(bytes.len()))
+            .map_err(|_| MemoryError::ObservationOverflow)?;
+        // The tail and a ZIP64 search buffer can exist at the same time
+        Some(lease.try_sibling(charge)?)
+    } else {
+        None
+    };
+    let view = View::new(Cursor::new(bytes), bytes.len(), usize::MAX);
+    Ok(find_eocd(&view))
+}
+
+#[cfg(test)]
 pub(in crate::artifact) fn has_zip_end_record_with_memory(
     bytes: &[u8],
     memory: &MemoryLease,
 ) -> Result<bool, MemoryError> {
-    let charge = u64::try_from(scan_scratch_bytes(bytes.len()))
-        .map_err(|_| MemoryError::ObservationOverflow)?;
-    // The tail and a ZIP64 search buffer can exist at the same time
-    let _scratch = memory.try_sibling(charge)?;
-    Ok(has_zip_end_record(bytes))
+    Ok(!matches!(
+        find_zip_eocd_for_slice(bytes, Some(memory))?,
+        EocdSelection::None
+    ))
 }
 
 /// Inspect a ZIP archive at a known nested depth
@@ -112,12 +128,31 @@ pub fn inspect_zip_at_depth_with_memory(
     operation_budget_remaining: &mut usize,
     memory: &mut MemoryLease,
 ) -> Result<ZipArtifactReport, ZipMemoryError> {
-    inspect_zip_slice(
+    inspect_zip_at_depth_with_preparsed_eocd(
         bytes,
         limits,
         depth,
         Some(operation_budget_remaining),
         Some(memory),
+        None,
+    )
+}
+
+pub(in crate::artifact) fn inspect_zip_at_depth_with_preparsed_eocd(
+    bytes: &[u8],
+    limits: ZipArtifactLimits,
+    depth: usize,
+    operation_budget_remaining: Option<&mut usize>,
+    memory: Option<&mut MemoryLease>,
+    preparsed_eocd: Option<EocdSelection>,
+) -> Result<ZipArtifactReport, ZipMemoryError> {
+    inspect_zip_slice(
+        bytes,
+        limits,
+        depth,
+        operation_budget_remaining,
+        memory,
+        preparsed_eocd,
     )
     .map_err(|error| match error {
         ZipReadError::Memory(error) => ZipMemoryError::Memory(error),
@@ -195,11 +230,12 @@ fn inspect_zip_reader(
     let view = View::new(reader, source_length, budget.read_bytes_remaining);
     let result = inspect_view(
         &view,
-        source_sha256,
+        SourceDigest::Known(source_sha256),
         limits.archive,
         depth,
         Some(&mut budget.expanded_bytes_remaining),
         limits.max_directory_bytes,
+        None,
         &mut admission,
     );
     budget.read_bytes_remaining = view.remaining();
@@ -227,12 +263,26 @@ fn inspect_zip_at_depth_inner(
     depth: usize,
     operation_budget_remaining: Option<&mut usize>,
 ) -> Result<ZipArtifactReport, ZipArtifactError> {
-    inspect_zip_slice(bytes, limits, depth, operation_budget_remaining, None).map_err(|error| {
-        match error {
+    inspect_zip_slice(bytes, limits, depth, operation_budget_remaining, None, None).map_err(
+        |error| match error {
             ZipReadError::Format(error) => error,
             _ => ZipArtifactError::InvalidArchive,
+        },
+    )
+}
+
+enum SourceDigest<'a> {
+    Known(&'a str),
+    Compute(&'a [u8]),
+}
+
+impl SourceDigest<'_> {
+    fn into_string(self) -> String {
+        match self {
+            Self::Known(digest) => digest.to_owned(),
+            Self::Compute(bytes) => crate::sha256(bytes),
         }
-    })
+    }
 }
 
 fn inspect_zip_slice(
@@ -241,16 +291,19 @@ fn inspect_zip_slice(
     depth: usize,
     operation_budget_remaining: Option<&mut usize>,
     memory: Option<&mut MemoryLease>,
+    preparsed_eocd: Option<EocdSelection>,
 ) -> Result<ZipArtifactReport, ZipReadError> {
     let mut admission = ZipAdmission::new(memory, scan_scratch_bytes(bytes.len()))?;
     let view = View::new(Cursor::new(bytes), bytes.len(), usize::MAX);
+    // Defer SHA-256 until limits, EOCD, and directory structure checks succeed
     let result = inspect_view(
         &view,
-        &crate::sha256(bytes),
+        SourceDigest::Compute(bytes),
         limits,
         depth,
         operation_budget_remaining,
         usize::MAX,
+        preparsed_eocd,
         &mut admission,
     );
     if view.take_failure().is_some() {
@@ -262,13 +315,19 @@ fn inspect_zip_slice(
     admission.finish(result)
 }
 
+#[expect(
+    clippy::too_many_arguments,
+    clippy::too_many_lines,
+    reason = "shared slice and reader inspection path validates limits, layout, admission, and members"
+)]
 fn inspect_view<R: Read + Seek>(
     bytes: &View<R>,
-    source_sha256: &str,
+    source_digest: SourceDigest<'_>,
     limits: ZipArtifactLimits,
     depth: usize,
     mut operation_budget_remaining: Option<&mut usize>,
     max_directory_bytes: usize,
+    preparsed_eocd: Option<EocdSelection>,
     admission: &mut ZipAdmission<'_>,
 ) -> Result<ZipArtifactReport, ZipReadError> {
     validate_limits(limits).map_err(ZipReadError::Format)?;
@@ -278,17 +337,23 @@ fn inspect_view<R: Read + Seek>(
             maximum: limits.max_archive_bytes,
         }));
     }
-    // The declared count is checked before the ZIP library allocates records
-    let declared_entry_count = declared_entry_count(bytes).map_err(ZipReadError::Format)?;
-    let entry_count = usize::try_from(declared_entry_count).map_err(|_| {
+    // Parse EOCD and ZIP64 counts once before the ZIP library allocates records
+    let parsed_eocd = match preparsed_eocd.unwrap_or_else(|| find_eocd(bytes)) {
+        EocdSelection::None => return Err(ZipReadError::Format(ZipArtifactError::InvalidArchive)),
+        EocdSelection::Ambiguous => {
+            return Err(ZipReadError::Format(ZipArtifactError::AmbiguousEndRecords));
+        }
+        EocdSelection::Unique(parsed) => parsed,
+    };
+    let entry_count = usize::try_from(parsed_eocd.entry_count).map_err(|_| {
         ZipReadError::Format(ZipArtifactError::EntryCountOutOfRange {
-            count: declared_entry_count,
+            count: parsed_eocd.entry_count,
         })
     })?;
     if depth > limits.max_depth {
         return limited_report(
             bytes,
-            source_sha256,
+            source_digest.into_string(),
             depth,
             entry_count,
             ZipArtifactOmissionReason::DepthLimit,
@@ -298,14 +363,15 @@ fn inspect_view<R: Read + Seek>(
     if entry_count > limits.max_entries {
         return limited_report(
             bytes,
-            source_sha256,
+            source_digest.into_string(),
             depth,
             entry_count,
             ZipArtifactOmissionReason::EntryCountLimit,
         )
         .map_err(ZipReadError::Format);
     }
-    let directory = declared_directory_layout(bytes, entry_count).map_err(ZipReadError::Format)?;
+    let directory =
+        declared_directory_layout(bytes, parsed_eocd, entry_count).map_err(ZipReadError::Format)?;
     let zip64_metadata = directory.zip64_record_offset.map_or(0, |start| {
         directory
             .eocd_offset
@@ -336,7 +402,7 @@ fn inspect_view<R: Read + Seek>(
         )?;
         admission.reserve_output(output_bytes, uses_deflate)?;
     }
-    let mut report = empty_report(bytes, source_sha256, depth, entry_count);
+    let mut report = empty_report(bytes, source_digest.into_string(), depth, entry_count);
     report
         .entries
         .try_reserve_exact(entry_count)
@@ -453,6 +519,7 @@ struct DirectoryLayout {
     size: u64,
     relative_offset: u64,
     eocd_offset: usize,
+    eocd_fields: EocdFields,
     zip64_record_offset: Option<usize>,
 }
 
@@ -536,23 +603,58 @@ fn validate_central_directory(
 
     // Walk record boundaries so signature-like bytes inside names and comments cannot affect the count
     while cursor < end {
-        let signature = read_u32(bytes, cursor).ok_or(ZipArtifactError::InvalidArchive)?;
-        let record_size = match signature {
-            CENTRAL_FILE_HEADER_SIGNATURE => {
-                observed_entries = observed_entries
-                    .checked_add(1)
-                    .ok_or(ZipArtifactError::InvalidArchive)?;
-                central_file_header_size(bytes, cursor)?
-            }
-            CENTRAL_DIGITAL_SIGNATURE => central_variable_record_size(bytes, cursor, 6, 4, false)?,
-            CENTRAL_ARCHIVE_EXTRA_SIGNATURE => {
-                // The archive-extra record is optional, singular, and precedes all member headers
-                if cursor != start {
-                    return Err(ZipArtifactError::InvalidArchive);
+        let (signature, record_size) = if end - cursor >= 34 {
+            // Read signature and central file header length fields in one view access
+            let header = bytes
+                .array::<34>(cursor)
+                .ok_or(ZipArtifactError::InvalidArchive)?;
+            let signature = slice_u32_le(&header, 0).ok_or(ZipArtifactError::InvalidArchive)?;
+            let record_size = match signature {
+                CENTRAL_FILE_HEADER_SIGNATURE => {
+                    observed_entries = observed_entries
+                        .checked_add(1)
+                        .ok_or(ZipArtifactError::InvalidArchive)?;
+                    central_file_header_size_from_slice(&header)?
                 }
-                central_variable_record_size(bytes, cursor, 8, 4, true)?
-            }
-            _ => return Err(ZipArtifactError::InvalidArchive),
+                CENTRAL_DIGITAL_SIGNATURE => {
+                    let payload = usize::from(
+                        slice_u16_le(&header, 4).ok_or(ZipArtifactError::InvalidArchive)?,
+                    );
+                    6_usize
+                        .checked_add(payload)
+                        .ok_or(ZipArtifactError::InvalidArchive)?
+                }
+                CENTRAL_ARCHIVE_EXTRA_SIGNATURE => {
+                    // The archive-extra record is optional, singular, and precedes all member headers
+                    if cursor != start {
+                        return Err(ZipArtifactError::InvalidArchive);
+                    }
+                    let payload = usize::try_from(
+                        slice_u32_le(&header, 4).ok_or(ZipArtifactError::InvalidArchive)?,
+                    )
+                    .map_err(|_| ZipArtifactError::InvalidArchive)?;
+                    8_usize
+                        .checked_add(payload)
+                        .ok_or(ZipArtifactError::InvalidArchive)?
+                }
+                _ => return Err(ZipArtifactError::InvalidArchive),
+            };
+            (signature, record_size)
+        } else {
+            let signature = read_u32(bytes, cursor).ok_or(ZipArtifactError::InvalidArchive)?;
+            let record_size = match signature {
+                CENTRAL_DIGITAL_SIGNATURE => {
+                    central_variable_record_size(bytes, cursor, 6, 4, false)?
+                }
+                CENTRAL_ARCHIVE_EXTRA_SIGNATURE => {
+                    if cursor != start {
+                        return Err(ZipArtifactError::InvalidArchive);
+                    }
+                    central_variable_record_size(bytes, cursor, 8, 4, true)?
+                }
+                _ => return Err(ZipArtifactError::InvalidArchive),
+            };
+            (signature, record_size)
         };
         let next = cursor
             .checked_add(record_size)
@@ -570,34 +672,13 @@ fn validate_central_directory(
     Ok(())
 }
 
-fn central_file_header_size(
-    bytes: &View<impl Read + Seek>,
-    offset: usize,
-) -> Result<usize, ZipArtifactError> {
-    let name_length = read_u16(
-        bytes,
-        offset
-            .checked_add(28)
-            .ok_or(ZipArtifactError::InvalidArchive)?,
-    )
-    .map(usize::from)
-    .ok_or(ZipArtifactError::InvalidArchive)?;
-    let extra_length = read_u16(
-        bytes,
-        offset
-            .checked_add(30)
-            .ok_or(ZipArtifactError::InvalidArchive)?,
-    )
-    .map(usize::from)
-    .ok_or(ZipArtifactError::InvalidArchive)?;
-    let comment_length = read_u16(
-        bytes,
-        offset
-            .checked_add(32)
-            .ok_or(ZipArtifactError::InvalidArchive)?,
-    )
-    .map(usize::from)
-    .ok_or(ZipArtifactError::InvalidArchive)?;
+fn central_file_header_size_from_slice(header: &[u8; 34]) -> Result<usize, ZipArtifactError> {
+    let name_length =
+        usize::from(slice_u16_le(header, 28).ok_or(ZipArtifactError::InvalidArchive)?);
+    let extra_length =
+        usize::from(slice_u16_le(header, 30).ok_or(ZipArtifactError::InvalidArchive)?);
+    let comment_length =
+        usize::from(slice_u16_le(header, 32).ok_or(ZipArtifactError::InvalidArchive)?);
     CENTRAL_FILE_HEADER_SIZE
         .checked_add(name_length)
         .and_then(|size| size.checked_add(extra_length))
@@ -641,14 +722,14 @@ fn validate_limits(limits: ZipArtifactLimits) -> Result<(), ZipArtifactError> {
     Ok(())
 }
 
-fn empty_report(
+const fn empty_report(
     bytes: &View<impl Read + Seek>,
-    source_sha256: &str,
+    archive_sha256: String,
     depth: usize,
     entry_count: usize,
 ) -> ZipArtifactReport {
     ZipArtifactReport {
-        archive_sha256: source_sha256.to_owned(),
+        archive_sha256,
         archive_size: bytes.len(),
         depth,
         entry_count,
@@ -663,70 +744,29 @@ fn empty_report(
 
 fn limited_report(
     bytes: &View<impl Read + Seek>,
-    source_sha256: &str,
+    archive_sha256: String,
     depth: usize,
     entry_count: usize,
     reason: ZipArtifactOmissionReason,
 ) -> Result<ZipArtifactReport, ZipArtifactError> {
-    let mut report = empty_report(bytes, source_sha256, depth, entry_count);
+    let mut report = empty_report(bytes, archive_sha256, depth, entry_count);
     record_omission(&mut report, reason, entry_count)?;
     Ok(report)
 }
 
-fn declared_entry_count(bytes: &View<impl Read + Seek>) -> Result<u64, ZipArtifactError> {
-    let eocd_offset = match find_eocd(bytes) {
-        EocdSelection::None => return Err(ZipArtifactError::InvalidArchive),
-        EocdSelection::Ambiguous => return Err(ZipArtifactError::AmbiguousEndRecords),
-        EocdSelection::Unique(offset) => offset,
-    };
-    let disk_number = read_u16(bytes, eocd_offset + 4).ok_or(ZipArtifactError::InvalidArchive)?;
-    let directory_disk =
-        read_u16(bytes, eocd_offset + 6).ok_or(ZipArtifactError::InvalidArchive)?;
-    let entries_on_disk =
-        read_u16(bytes, eocd_offset + 8).ok_or(ZipArtifactError::InvalidArchive)?;
-    let total_entries =
-        read_u16(bytes, eocd_offset + 10).ok_or(ZipArtifactError::InvalidArchive)?;
-    let directory_size =
-        read_u32(bytes, eocd_offset + 12).ok_or(ZipArtifactError::InvalidArchive)?;
-    let directory_offset =
-        read_u32(bytes, eocd_offset + 16).ok_or(ZipArtifactError::InvalidArchive)?;
-    if disk_number != 0 || directory_disk != 0 {
-        return Err(ZipArtifactError::InvalidArchive);
-    }
-
-    let has_zip64_markers = entries_on_disk == u16::MAX
-        || total_entries == u16::MAX
-        || directory_size == u32::MAX
-        || directory_offset == u32::MAX;
-    if !has_zip64_markers {
-        if entries_on_disk != total_entries {
-            return Err(ZipArtifactError::InvalidArchive);
-        }
-        return Ok(u64::from(total_entries));
-    }
-
-    let zip64_entries = zip64_entry_count(bytes, eocd_offset)?;
-    if (entries_on_disk != u16::MAX && u64::from(entries_on_disk) != zip64_entries)
-        || (total_entries != u16::MAX && u64::from(total_entries) != zip64_entries)
-    {
-        return Err(ZipArtifactError::InvalidArchive);
-    }
-    Ok(zip64_entries)
-}
-
 fn declared_directory_layout(
     bytes: &View<impl Read + Seek>,
+    parsed: ParsedEocd,
     entry_count: usize,
 ) -> Result<DirectoryLayout, ZipArtifactError> {
-    let eocd_offset = match find_eocd(bytes) {
-        EocdSelection::None => return Err(ZipArtifactError::InvalidArchive),
-        EocdSelection::Ambiguous => return Err(ZipArtifactError::AmbiguousEndRecords),
-        EocdSelection::Unique(offset) => offset,
+    let eocd_offset = parsed.eocd_offset;
+    let size = parsed.directory_size;
+    let relative_offset = parsed.directory_offset;
+    let optional_zip64 = if parsed.zip64_checked {
+        parsed.zip64_record_offset
+    } else {
+        find_zip64_eocd_record(bytes, None, eocd_offset).map(|record| record.record_offset)
     };
-    let fields = read_eocd_fields(bytes, eocd_offset).ok_or(ZipArtifactError::InvalidArchive)?;
-    let (size, relative_offset) = plausible_directory_fields(bytes, eocd_offset, fields)
-        .ok_or(ZipArtifactError::InvalidArchive)?;
-    let optional_zip64 = zip64_record_before_eocd(bytes, eocd_offset);
     if size == 0 {
         let end = optional_zip64.unwrap_or(eocd_offset);
         let start = u64::try_from(end).map_err(|_| ZipArtifactError::InvalidArchive)?;
@@ -736,6 +776,7 @@ fn declared_directory_layout(
             size,
             relative_offset,
             eocd_offset,
+            eocd_fields: parsed.fields,
             zip64_record_offset: optional_zip64,
         });
     }
@@ -765,6 +806,7 @@ fn declared_directory_layout(
             size,
             relative_offset,
             eocd_offset,
+            eocd_fields: parsed.fields,
             zip64_record_offset,
         });
     }
@@ -789,8 +831,7 @@ fn normalized_reader_patches(
         .relative_offset
         .checked_add(extra_size)
         .ok_or(ZipArtifactError::InvalidArchive)?;
-    let fields =
-        read_eocd_fields(bytes, directory.eocd_offset).ok_or(ZipArtifactError::InvalidArchive)?;
+    let fields = directory.eocd_fields;
     let mut patches = Vec::new();
     patches
         .try_reserve_exact(4)
@@ -827,9 +868,20 @@ fn normalized_reader_patches(
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
-enum EocdSelection {
+pub(in crate::artifact) struct ParsedEocd {
+    eocd_offset: usize,
+    fields: EocdFields,
+    entry_count: u64,
+    directory_size: u64,
+    directory_offset: u64,
+    zip64_record_offset: Option<usize>,
+    zip64_checked: bool,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(in crate::artifact) enum EocdSelection {
     None,
-    Unique(usize),
+    Unique(ParsedEocd),
     Ambiguous,
 }
 
@@ -842,51 +894,108 @@ fn find_eocd(bytes: &View<impl Read + Seek>) -> EocdSelection {
         return EocdSelection::None;
     };
 
-    // ZIP comments can contain a second end-aligned record, so retain every plausible interpretation
+    // Parse candidate EOCD fields directly from the buffered tail scan
     let mut selected = None;
     for relative_offset in memchr::memmem::find_iter(&scan, EOCD_SIGNATURE) {
-        let Some(offset) = scan_start.checked_add(relative_offset) else {
+        let Some(parsed) = parse_eocd_from_scan(bytes, &scan, scan_start, relative_offset) else {
             continue;
         };
-        let Some(comment_size) = offset
-            .checked_add(20)
-            .and_then(|field| read_u16(bytes, field))
-            .map(usize::from)
-        else {
-            continue;
-        };
-        let Some(record_end) = offset
-            .checked_add(EOCD_FIXED_SIZE)
-            .and_then(|end| end.checked_add(comment_size))
-        else {
-            continue;
-        };
-        if record_end != bytes.len() || !plausible_eocd(bytes, offset) {
-            continue;
-        }
         if selected.is_some() {
             return EocdSelection::Ambiguous;
         }
-        selected = Some(offset);
+        selected = Some(parsed);
     }
     selected.map_or(EocdSelection::None, EocdSelection::Unique)
 }
 
-fn plausible_eocd(bytes: &View<impl Read + Seek>, offset: usize) -> bool {
-    let Some(fields) = read_eocd_fields(bytes, offset) else {
-        return false;
+fn parse_eocd_from_scan(
+    bytes: &View<impl Read + Seek>,
+    scan: &[u8],
+    scan_start: usize,
+    relative_offset: usize,
+) -> Option<ParsedEocd> {
+    let offset = scan_start.checked_add(relative_offset)?;
+    let header_end = relative_offset.checked_add(EOCD_FIXED_SIZE)?;
+    let header = scan.get(relative_offset..header_end)?;
+    let comment_size = usize::from(slice_u16_le(header, 20)?);
+    let record_end = offset
+        .checked_add(EOCD_FIXED_SIZE)
+        .and_then(|end| end.checked_add(comment_size))?;
+    if record_end != bytes.len() {
+        return None;
+    }
+    let disk_number = slice_u16_le(header, 4)?;
+    let directory_disk = slice_u16_le(header, 6)?;
+    if disk_number != 0 || directory_disk != 0 {
+        return None;
+    }
+    let fields = EocdFields {
+        entries_on_disk: slice_u16_le(header, 8)?,
+        total_entries: slice_u16_le(header, 10)?,
+        directory_size: slice_u32_le(header, 12)?,
+        directory_offset: slice_u32_le(header, 16)?,
     };
-    let Some((directory_size, directory_offset)) =
-        plausible_directory_fields(bytes, offset, fields)
-    else {
-        return false;
-    };
-    directory_offset
+    let has_zip64_markers = fields.entries_on_disk == u16::MAX
+        || fields.total_entries == u16::MAX
+        || fields.directory_size == u32::MAX
+        || fields.directory_offset == u32::MAX;
+    let (entry_count, directory_size, directory_offset, zip64_record_offset, zip64_checked) =
+        if has_zip64_markers {
+            let zip64 = find_zip64_eocd_record(bytes, Some((scan, scan_start)), offset)?;
+            if (fields.entries_on_disk != u16::MAX
+                && u64::from(fields.entries_on_disk) != zip64.entry_count)
+                || (fields.total_entries != u16::MAX
+                    && u64::from(fields.total_entries) != zip64.entry_count)
+            {
+                return None;
+            }
+            let directory_size = if fields.directory_size == u32::MAX {
+                zip64.directory_size
+            } else {
+                u64::from(fields.directory_size)
+            };
+            let directory_offset = if fields.directory_offset == u32::MAX {
+                zip64.directory_offset
+            } else {
+                u64::from(fields.directory_offset)
+            };
+            (
+                zip64.entry_count,
+                directory_size,
+                directory_offset,
+                Some(zip64.record_offset),
+                true,
+            )
+        } else {
+            if fields.entries_on_disk != fields.total_entries {
+                return None;
+            }
+            (
+                u64::from(fields.total_entries),
+                u64::from(fields.directory_size),
+                u64::from(fields.directory_offset),
+                None,
+                false,
+            )
+        };
+    if directory_offset
         .checked_add(directory_size)
-        .is_some_and(|end| end <= u64::try_from(offset).unwrap_or(u64::MAX))
+        .is_none_or(|end| end > u64::try_from(offset).unwrap_or(u64::MAX))
+    {
+        return None;
+    }
+    Some(ParsedEocd {
+        eocd_offset: offset,
+        fields,
+        entry_count,
+        directory_size,
+        directory_offset,
+        zip64_record_offset,
+        zip64_checked,
+    })
 }
 
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
 struct EocdFields {
     entries_on_disk: u16,
     total_entries: u16,
@@ -894,83 +1003,34 @@ struct EocdFields {
     directory_offset: u32,
 }
 
-fn read_eocd_fields(bytes: &View<impl Read + Seek>, offset: usize) -> Option<EocdFields> {
-    let disk_number = read_u16(bytes, offset.checked_add(4)?)?;
-    let directory_disk = read_u16(bytes, offset.checked_add(6)?)?;
-    if disk_number != 0 || directory_disk != 0 {
-        return None;
-    }
-    Some(EocdFields {
-        entries_on_disk: read_u16(bytes, offset.checked_add(8)?)?,
-        total_entries: read_u16(bytes, offset.checked_add(10)?)?,
-        directory_size: read_u32(bytes, offset.checked_add(12)?)?,
-        directory_offset: read_u32(bytes, offset.checked_add(16)?)?,
-    })
+#[derive(Clone, Copy)]
+struct Zip64Record {
+    record_offset: usize,
+    entry_count: u64,
+    directory_size: u64,
+    directory_offset: u64,
 }
 
-fn plausible_directory_fields(
+fn find_zip64_eocd_record(
     bytes: &View<impl Read + Seek>,
+    cached: Option<(&[u8], usize)>,
     eocd_offset: usize,
-    fields: EocdFields,
-) -> Option<(u64, u64)> {
-    let has_zip64_markers = fields.entries_on_disk == u16::MAX
-        || fields.total_entries == u16::MAX
-        || fields.directory_size == u32::MAX
-        || fields.directory_offset == u32::MAX;
-    if !has_zip64_markers {
-        return (fields.entries_on_disk == fields.total_entries).then_some((
-            u64::from(fields.directory_size),
-            u64::from(fields.directory_offset),
-        ));
-    }
-
-    let count = zip64_entry_count(bytes, eocd_offset).ok()?;
-    if (fields.entries_on_disk != u16::MAX && u64::from(fields.entries_on_disk) != count)
-        || (fields.total_entries != u16::MAX && u64::from(fields.total_entries) != count)
-    {
-        return None;
-    }
-    zip64_directory_fields(bytes, eocd_offset, fields)
-}
-
-fn zip64_directory_fields(
-    bytes: &View<impl Read + Seek>,
-    eocd_offset: usize,
-    fields: EocdFields,
-) -> Option<(u64, u64)> {
-    if fields.directory_size != u32::MAX && fields.directory_offset != u32::MAX {
-        return Some((
-            u64::from(fields.directory_size),
-            u64::from(fields.directory_offset),
-        ));
-    }
+) -> Option<Zip64Record> {
     let locator_offset = eocd_offset.checked_sub(ZIP64_LOCATOR_SIZE)?;
-    let record_offset = find_zip64_record_offset(bytes, locator_offset)?;
-    let zip64_size = read_u64(bytes, record_offset.checked_add(40)?)?;
-    let zip64_offset = read_u64(bytes, record_offset.checked_add(48)?)?;
-    Some((
-        if fields.directory_size == u32::MAX {
-            zip64_size
-        } else {
-            u64::from(fields.directory_size)
-        },
-        if fields.directory_offset == u32::MAX {
-            zip64_offset
-        } else {
-            u64::from(fields.directory_offset)
-        },
-    ))
-}
-
-fn find_zip64_record_offset(
-    bytes: &View<impl Read + Seek>,
-    locator_offset: usize,
-) -> Option<usize> {
-    let direct = read_u64(bytes, locator_offset.checked_add(8)?)
-        .and_then(|offset| usize::try_from(offset).ok())
-        .filter(|offset| zip64_record_entry_count(bytes, *offset, locator_offset).is_some());
-    if direct.is_some() {
-        return direct;
+    let locator = read_array_cached::<ZIP64_LOCATOR_SIZE>(bytes, cached, locator_offset)?;
+    if locator.get(..4) != Some(ZIP64_LOCATOR_SIGNATURE.as_slice()) {
+        return None;
+    }
+    let disk_number = slice_u32_le(&locator, 4)?;
+    let disk_count = slice_u32_le(&locator, 16)?;
+    if disk_number != 0 || disk_count != 1 {
+        return None;
+    }
+    let direct = usize::try_from(slice_u64_le(&locator, 8)?).ok();
+    if let Some(record_offset) = direct
+        && let Some(record) = parse_zip64_record(bytes, cached, record_offset, locator_offset)
+    {
+        return Some(record);
     }
     let mut end = locator_offset;
     while end > 0 {
@@ -978,8 +1038,10 @@ fn find_zip64_record_offset(
         let scan = bytes.get(start..end)?;
         for relative in memchr::memmem::rfind_iter(&scan, ZIP64_EOCD_SIGNATURE) {
             let offset = start.checked_add(relative)?;
-            if zip64_record_entry_count(bytes, offset, locator_offset).is_some() {
-                return Some(offset);
+            if let Some(record) =
+                parse_zip64_record(bytes, Some((&scan, start)), offset, locator_offset)
+            {
+                return Some(record);
             }
         }
         if start == 0 {
@@ -990,37 +1052,17 @@ fn find_zip64_record_offset(
     None
 }
 
-fn zip64_record_before_eocd(bytes: &View<impl Read + Seek>, eocd_offset: usize) -> Option<usize> {
-    let locator_offset = eocd_offset.checked_sub(ZIP64_LOCATOR_SIZE)?;
-    if bytes.get(locator_offset..locator_offset.checked_add(4)?)? != ZIP64_LOCATOR_SIGNATURE {
-        return None;
-    }
-    let disk_number = read_u32(bytes, locator_offset.checked_add(4)?)?;
-    let disk_count = read_u32(bytes, locator_offset.checked_add(16)?)?;
-    if disk_number != 0 || disk_count != 1 {
-        return None;
-    }
-    find_zip64_record_offset(bytes, locator_offset)
-}
-
-fn zip64_entry_count(
+fn parse_zip64_record(
     bytes: &View<impl Read + Seek>,
-    eocd_offset: usize,
-) -> Result<u64, ZipArtifactError> {
-    let record_offset =
-        zip64_record_before_eocd(bytes, eocd_offset).ok_or(ZipArtifactError::InvalidArchive)?;
-    read_u64(bytes, record_offset + 32).ok_or(ZipArtifactError::InvalidArchive)
-}
-
-fn zip64_record_entry_count(
-    bytes: &View<impl Read + Seek>,
+    cached: Option<(&[u8], usize)>,
     record_offset: usize,
     locator_offset: usize,
-) -> Option<u64> {
-    if bytes.get(record_offset..record_offset.checked_add(4)?)? != ZIP64_EOCD_SIGNATURE {
+) -> Option<Zip64Record> {
+    let header = read_array_cached::<56>(bytes, cached, record_offset)?;
+    if header.get(..4) != Some(ZIP64_EOCD_SIGNATURE.as_slice()) {
         return None;
     }
-    let record_size = read_u64(bytes, record_offset.checked_add(4)?)?;
+    let record_size = slice_u64_le(&header, 4)?;
     if record_size < ZIP64_EOCD_MIN_SIZE {
         return None;
     }
@@ -1029,13 +1071,49 @@ fn zip64_record_entry_count(
     if record_end != locator_offset {
         return None;
     }
+    let disk_number = slice_u32_le(&header, 16)?;
+    let directory_disk = slice_u32_le(&header, 20)?;
+    let entries_on_disk = slice_u64_le(&header, 24)?;
+    let entry_count = slice_u64_le(&header, 32)?;
+    if disk_number != 0 || directory_disk != 0 || entries_on_disk != entry_count {
+        return None;
+    }
+    Some(Zip64Record {
+        record_offset,
+        entry_count,
+        directory_size: slice_u64_le(&header, 40)?,
+        directory_offset: slice_u64_le(&header, 48)?,
+    })
+}
 
-    let disk_number = read_u32(bytes, record_offset.checked_add(16)?)?;
-    let directory_disk = read_u32(bytes, record_offset.checked_add(20)?)?;
-    let entries_on_disk = read_u64(bytes, record_offset.checked_add(24)?)?;
-    let entry_count = read_u64(bytes, record_offset.checked_add(32)?)?;
-    (disk_number == 0 && directory_disk == 0 && entries_on_disk == entry_count)
-        .then_some(entry_count)
+fn read_array_cached<const N: usize>(
+    bytes: &View<impl Read + Seek>,
+    cached: Option<(&[u8], usize)>,
+    offset: usize,
+) -> Option<[u8; N]> {
+    if let Some((slice, base)) = cached
+        && let Some(relative) = offset.checked_sub(base)
+        && let Some(end) = relative.checked_add(N)
+        && let Some(chunk) = slice.get(relative..end)
+    {
+        return chunk.try_into().ok();
+    }
+    bytes.array::<N>(offset)
+}
+
+fn slice_u16_le(bytes: &[u8], offset: usize) -> Option<u16> {
+    let chunk: [u8; 2] = bytes.get(offset..offset.checked_add(2)?)?.try_into().ok()?;
+    Some(u16::from_le_bytes(chunk))
+}
+
+fn slice_u32_le(bytes: &[u8], offset: usize) -> Option<u32> {
+    let chunk: [u8; 4] = bytes.get(offset..offset.checked_add(4)?)?.try_into().ok()?;
+    Some(u32::from_le_bytes(chunk))
+}
+
+fn slice_u64_le(bytes: &[u8], offset: usize) -> Option<u64> {
+    let chunk: [u8; 8] = bytes.get(offset..offset.checked_add(8)?)?.try_into().ok()?;
+    Some(u64::from_le_bytes(chunk))
 }
 
 struct MemberLayout {
@@ -1051,14 +1129,16 @@ fn member_layout(
 ) -> Option<MemberLayout> {
     let header_start = usize::try_from(metadata.local_header_offset).ok()?;
     let header_end = header_start.checked_add(30)?;
-    if bytes.get(header_start..header_start.checked_add(4)?)? != b"PK\x03\x04" {
+    // Read the complete 30-byte fixed local header in one view access
+    let header = bytes.array::<30>(header_start)?;
+    if header.get(..4) != Some(b"PK\x03\x04".as_slice()) {
         return None;
     }
-    let flags = read_u16(bytes, header_start.checked_add(6)?)?;
-    let local_compressed_size = read_u32(bytes, header_start.checked_add(18)?)?;
-    let local_expanded_size = read_u32(bytes, header_start.checked_add(22)?)?;
-    let name_length = usize::from(read_u16(bytes, header_start.checked_add(26)?)?);
-    let extra_length = usize::from(read_u16(bytes, header_start.checked_add(28)?)?);
+    let flags = slice_u16_le(&header, 6)?;
+    let local_compressed_size = slice_u32_le(&header, 18)?;
+    let local_expanded_size = slice_u32_le(&header, 22)?;
+    let name_length = usize::from(slice_u16_le(&header, 26)?);
+    let extra_length = usize::from(slice_u16_le(&header, 28)?);
     let extra_start = header_end.checked_add(name_length)?;
     let data_start = extra_start.checked_add(extra_length)?;
     let data_end = data_start.checked_add(usize::try_from(metadata.compressed_size).ok()?)?;

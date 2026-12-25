@@ -79,8 +79,9 @@ pub fn link_code_to_trace(
     limits: CodeLinkLimits,
 ) -> Result<CodeLinkReport, CodeLinkError> {
     validate_limits(limits)?;
-    let source_verification = verify_source_identities(receipt, mapping, trace, sources)?;
-    let indexes = build_link_indexes(receipt, mapping, sources, limits)?;
+    let (source_verification, binary_sha256) =
+        verify_source_identities(receipt, mapping, trace, sources)?;
+    let indexes = build_link_indexes(receipt, mapping, sources, binary_sha256.as_deref(), limits)?;
     let trace_events = index_correlations(trace, correlations)?;
     let batch = link_events(trace, &trace_events, &indexes, limits.max_links)?;
     let partial = batch.omitted_links > 0
@@ -106,6 +107,7 @@ fn build_link_indexes<'receipt>(
     receipt: &'receipt AnalysisReceipt,
     mapping: &RuntimeModuleMap,
     sources: &CodeLinkSourceChecks<'_>,
+    binary_sha256: Option<&str>,
     limits: CodeLinkLimits,
 ) -> Result<LinkIndexes<'receipt>, CodeLinkError> {
     let runtime_ranges = validate_mappings(mapping, limits, sources.binary_bytes.map(<[u8]>::len))?;
@@ -116,7 +118,7 @@ fn build_link_indexes<'receipt>(
             range.index,
         )
     }));
-    let functions = validate_functions(&receipt.functions, sources.binary_bytes)?;
+    let functions = validate_functions(&receipt.functions, sources.binary_bytes, binary_sha256)?;
     let function_index = RangeLookupIndex::from_ranges(functions.iter().enumerate().filter_map(
         |(index, function)| {
             Some((
@@ -196,7 +198,7 @@ fn verify_source_identities(
     mapping: &RuntimeModuleMap,
     trace: &TraceIoReport,
     sources: &CodeLinkSourceChecks<'_>,
-) -> Result<CodeLinkSourceVerification, CodeLinkError> {
+) -> Result<(CodeLinkSourceVerification, Option<String>), CodeLinkError> {
     validate_sha256(&receipt.source_sha256, "analysis receipt source")?;
     validate_sha256(&mapping.binary_sha256, "runtime map binary")?;
     validate_sha256(&mapping.mapping_source_sha256, "runtime map source")?;
@@ -215,13 +217,14 @@ fn verify_source_identities(
     {
         return Err(CodeLinkError::BinaryHashMismatch);
     }
-    let binary_source_verified = if let Some(bytes) = sources.binary_bytes {
-        if !crate::sha256(bytes).eq_ignore_ascii_case(&receipt.source_sha256) {
+    let binary_sha256 = if let Some(bytes) = sources.binary_bytes {
+        let digest = crate::sha256(bytes);
+        if !digest.eq_ignore_ascii_case(&receipt.source_sha256) {
             return Err(CodeLinkError::BinarySourceHashMismatch);
         }
-        true
+        Some(digest)
     } else {
-        false
+        None
     };
     let mapping_source_verified = if let Some(bytes) = sources.mapping_source_bytes {
         if !crate::sha256(bytes).eq_ignore_ascii_case(&mapping.mapping_source_sha256) {
@@ -231,10 +234,13 @@ fn verify_source_identities(
     } else {
         false
     };
-    Ok(CodeLinkSourceVerification {
-        binary_source_verified,
-        mapping_source_verified,
-    })
+    Ok((
+        CodeLinkSourceVerification {
+            binary_source_verified: binary_sha256.is_some(),
+            mapping_source_verified,
+        },
+        binary_sha256,
+    ))
 }
 
 fn make_link(

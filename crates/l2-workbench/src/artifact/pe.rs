@@ -91,7 +91,7 @@ pub(super) fn parse(
             .ok_or(ArtifactError::InvalidHeader {
                 field: "PE entry address",
             })?;
-        let file_offset = map_address(&image, address, 1, true)?;
+        let file_offset = super::model::map_address(&image.mappings, address, 1, true)?;
         Some(EntryPoint {
             address,
             file_offset: Some(file_offset),
@@ -750,38 +750,5 @@ fn rva_to_offset(image: &PeImage, rva: u32, length: usize) -> Result<usize, Arti
             .ok_or(ArtifactError::InvalidHeader {
                 field: "PE RVA address",
             })?;
-    map_address(image, address, length, false)
-}
-
-fn map_address(
-    image: &PeImage,
-    address: u64,
-    length: usize,
-    executable_only: bool,
-) -> Result<usize, ArtifactError> {
-    let length_u64 =
-        u64::try_from(length).map_err(|_| ArtifactError::UnmappedAddress { address, length })?;
-    let mut offsets = image.mappings.iter().filter_map(|mapping| {
-        if executable_only && !mapping.executable {
-            return None;
-        }
-        let displacement = address.checked_sub(mapping.address)?;
-        let end = displacement.checked_add(length_u64)?;
-        let file_size = u64::try_from(mapping.file_size).ok()?;
-        if end <= file_size {
-            usize::try_from(displacement)
-                .ok()
-                .and_then(|delta| mapping.file_offset.checked_add(delta))
-        } else {
-            None
-        }
-    });
-    let first = offsets
-        .next()
-        .ok_or(ArtifactError::UnmappedAddress { address, length })?;
-    if offsets.next().is_some() {
-        Err(ArtifactError::AmbiguousAddress { address })
-    } else {
-        Ok(first)
-    }
+    super::model::map_address(&image.mappings, address, length, false)
 }

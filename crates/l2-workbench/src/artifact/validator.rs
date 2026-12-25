@@ -14,9 +14,9 @@ use super::{
     png::parse_png_optional_memory,
     signatures::matches_zip_signature,
     zip::{
-        ZipArtifactError, ZipArtifactLimits, ZipArtifactOmissionReason, ZipArtifactReport,
-        ZipMemoryError, inspect_zip_at_depth_with_memory,
-        inspect_zip_at_depth_with_operation_budget, inspect_zip_with_limits,
+        EocdSelection, ZipArtifactError, ZipArtifactLimits, ZipArtifactOmissionReason,
+        ZipArtifactReport, ZipMemoryError, find_zip_eocd_for_slice,
+        inspect_zip_at_depth_with_preparsed_eocd,
     },
 };
 use crate::job::{MemoryError, MemoryLease};
@@ -309,17 +309,17 @@ impl ArtifactValidator {
         let mut first_rejection = None;
 
         for format in candidates.into_iter().flatten() {
-            if format == ArtifactValidationFormat::Zip && !matches_zip_signature(bytes) {
-                // A successful earlier candidate wins before ZIP detection needs its tail buffer
-                let has_end = if let Some(lease) = memory.as_deref() {
-                    super::zip::has_zip_end_record_with_memory(bytes, lease)?
+            let preparsed_eocd =
+                if format == ArtifactValidationFormat::Zip && !matches_zip_signature(bytes) {
+                    // A successful earlier candidate wins before ZIP detection needs its tail buffer
+                    let selection = find_zip_eocd_for_slice(bytes, memory.as_deref())?;
+                    if matches!(selection, EocdSelection::None) {
+                        continue;
+                    }
+                    Some(selection)
                 } else {
-                    super::zip::has_zip_end_record(bytes)
+                    None
                 };
-                if !has_end {
-                    continue;
-                }
-            }
             let mut candidate_memory = memory
                 .as_deref()
                 .map(|lease| lease.try_sibling(0))
@@ -329,6 +329,7 @@ impl ArtifactValidator {
                 bytes,
                 zip_budget_remaining.as_deref_mut(),
                 candidate_memory.as_mut(),
+                preparsed_eocd,
             )?;
             match outcome {
                 outcome @ ArtifactValidationOutcome::Validated { .. } => {
@@ -383,7 +384,7 @@ impl ArtifactValidator {
         bytes: &'a [u8],
     ) -> ArtifactValidationOutcome<'a> {
         unmetered_outcome(
-            self.validate_as_with_operation_budget(format, bytes, None, None),
+            self.validate_as_with_operation_budget(format, bytes, None, None, None),
             bytes,
             Some(format),
         )
@@ -401,7 +402,7 @@ impl ArtifactValidator {
         bytes: &'a [u8],
         memory: &mut MemoryLease,
     ) -> Result<ArtifactValidationOutcome<'a>, MemoryError> {
-        self.validate_as_with_operation_budget(format, bytes, None, Some(memory))
+        self.validate_as_with_operation_budget(format, bytes, None, Some(memory), None)
     }
 
     /// Validate one explicit format while consuming a shared ZIP expansion budget
@@ -416,7 +417,13 @@ impl ArtifactValidator {
         zip_budget_remaining: &mut usize,
     ) -> ArtifactValidationOutcome<'a> {
         unmetered_outcome(
-            self.validate_as_with_operation_budget(format, bytes, Some(zip_budget_remaining), None),
+            self.validate_as_with_operation_budget(
+                format,
+                bytes,
+                Some(zip_budget_remaining),
+                None,
+                None,
+            ),
             bytes,
             Some(format),
         )
@@ -428,6 +435,7 @@ impl ArtifactValidator {
         bytes: &'a [u8],
         zip_budget_remaining: Option<&mut usize>,
         memory: Option<&mut MemoryLease>,
+        preparsed_eocd: Option<EocdSelection>,
     ) -> Result<ArtifactValidationOutcome<'a>, MemoryError> {
         let input_range = complete_range(bytes);
         if bytes.len() > self.policy.max_input_bytes {
@@ -456,30 +464,14 @@ impl ArtifactValidator {
                 }
             }
             ArtifactValidationFormat::Zip => {
-                let result = if let Some(lease) = memory {
-                    let mut unlimited = usize::MAX;
-                    inspect_zip_at_depth_with_memory(
-                        bytes,
-                        self.policy.zip_limits,
-                        0,
-                        zip_budget_remaining.unwrap_or(&mut unlimited),
-                        lease,
-                    )
-                } else {
-                    zip_budget_remaining
-                        .map_or_else(
-                            || inspect_zip_with_limits(bytes, self.policy.zip_limits),
-                            |remaining| {
-                                inspect_zip_at_depth_with_operation_budget(
-                                    bytes,
-                                    self.policy.zip_limits,
-                                    0,
-                                    remaining,
-                                )
-                            },
-                        )
-                        .map_err(ZipMemoryError::Archive)
-                };
+                let result = inspect_zip_at_depth_with_preparsed_eocd(
+                    bytes,
+                    self.policy.zip_limits,
+                    0,
+                    zip_budget_remaining,
+                    memory,
+                    preparsed_eocd,
+                );
                 match result {
                     Ok(report) => zip_result(format, input_range, self.policy.zip_limits, report),
                     Err(ZipMemoryError::Archive(error)) => {

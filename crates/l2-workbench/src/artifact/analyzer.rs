@@ -859,7 +859,11 @@ fn zip_member_candidate(
     let retained = owned
         .bytes
         .capacity()
-        .checked_add(origin_owned_bytes(&origin)?)
+        .checked_add(
+            origin
+                .owned_heap_bytes()
+                .ok_or(AnalyzerError::AllocationFailure)?,
+        )
         .ok_or(AnalyzerError::AllocationFailure)?;
     memory::resize(&mut owned.memory, retained)?;
     Ok(PendingArtifact {
@@ -1270,16 +1274,30 @@ fn record_transform_result(
         let output = std::mem::take(&mut result.report.output);
         let (cue_origins, cue_memory) = memory::copy_cues(proposal.cue_origins, memory)?;
         memory::absorb(&mut candidate_memory, cue_memory);
+        let op_bytes = super::origin_memory::operation_bytes(operation)
+            .ok_or(AnalyzerError::AllocationFailure)?;
+        // Charge cloned operation heap storage before creating the retained origin
+        memory::grow(&mut candidate_memory, op_bytes)?;
+        let origin = ArtifactOrigin::Transformation {
+            parent_index: context.index,
+            input_range: proposal.input_range,
+            operation: operation.clone(),
+            evidence: proposal.proposal.evidence.clone(),
+            cue_origins,
+        };
+        let retained = output
+            .capacity()
+            .checked_add(
+                origin
+                    .owned_heap_bytes()
+                    .ok_or(AnalyzerError::AllocationFailure)?,
+            )
+            .ok_or(AnalyzerError::AllocationFailure)?;
+        memory::resize(&mut candidate_memory, retained)?;
         drop(result);
         found.push(PendingArtifact {
             bytes: output,
-            origin: ArtifactOrigin::Transformation {
-                parent_index: context.index,
-                input_range: proposal.input_range,
-                operation: operation.clone(),
-                evidence: proposal.proposal.evidence.clone(),
-                cue_origins,
-            },
+            origin,
             depth: context.depth.saturating_add(1),
             memory: candidate_memory,
         })?;
@@ -1763,13 +1781,7 @@ fn archive_member_name(metadata: &super::zip::ZipArtifactEntryMetadata) -> (Stri
 }
 
 fn bytes_hex_preview(bytes: &[u8], maximum: usize) -> String {
-    use std::fmt::Write as _;
-    let preview = bytes.get(..bytes.len().min(maximum)).unwrap_or_default();
-    let mut output = String::with_capacity(preview.len().saturating_mul(2));
-    for byte in preview {
-        let _ = write!(output, "{byte:02x}");
-    }
-    output
+    super::bytes::encode_hex(bytes.get(..bytes.len().min(maximum)).unwrap_or_default())
 }
 
 const fn complete_range(length: usize) -> FileRange {
@@ -1849,7 +1861,10 @@ fn record_duplicate_origin(
         .ok_or(AnalyzerError::AllocationFailure)?;
     if !existing.origins.contains(&candidate.origin) {
         memory::reserve_one(&mut existing.origins, memory)?;
-        let retained = origin_owned_bytes(&candidate.origin)?;
+        let retained = candidate
+            .origin
+            .owned_heap_bytes()
+            .ok_or(AnalyzerError::AllocationFailure)?;
         let PendingArtifact {
             memory: mut candidate_memory,
             bytes,
@@ -1862,36 +1877,6 @@ fn record_duplicate_origin(
         memory::absorb(memory, candidate_memory);
     }
     Ok(())
-}
-
-fn origin_owned_bytes(origin: &ArtifactOrigin) -> Result<usize, AnalyzerError> {
-    match origin {
-        ArtifactOrigin::ArchiveMember {
-            raw_name_sha256,
-            raw_name_hex_preview,
-            ..
-        } => raw_name_sha256
-            .capacity()
-            .checked_add(raw_name_hex_preview.capacity())
-            .ok_or(AnalyzerError::AllocationFailure),
-        ArtifactOrigin::SourceArchiveMember {
-            archive_sha256,
-            raw_name_sha256,
-            raw_name_hex_preview,
-            ..
-        } => archive_sha256
-            .capacity()
-            .checked_add(raw_name_sha256.capacity())
-            .and_then(|bytes| bytes.checked_add(raw_name_hex_preview.capacity()))
-            .ok_or(AnalyzerError::AllocationFailure),
-        ArtifactOrigin::Transformation { cue_origins, .. } => cue_origins
-            .capacity()
-            .checked_mul(std::mem::size_of::<RegionCueOrigin>())
-            .ok_or(AnalyzerError::AllocationFailure),
-        ArtifactOrigin::Source
-        | ArtifactOrigin::SourceRange { .. }
-        | ArtifactOrigin::EmbeddedObject { .. } => Ok(0),
-    }
 }
 
 #[derive(Clone, Copy)]
@@ -1955,5 +1940,63 @@ const fn origin_parent(origin: &ArtifactOrigin) -> Option<usize> {
         ArtifactOrigin::EmbeddedObject { parent_index, .. }
         | ArtifactOrigin::ArchiveMember { parent_index, .. }
         | ArtifactOrigin::Transformation { parent_index, .. } => Some(*parent_index),
+    }
+}
+
+#[cfg(test)]
+mod origin_memory_tests {
+    use super::*;
+    use crate::job::{MemoryBudget, MemoryClass};
+    use std::error::Error;
+
+    #[test]
+    fn duplicate_transform_origin_retains_operation_heap_bytes() -> Result<(), Box<dyn Error>> {
+        let key = vec![0x5a_u8; 64];
+        let key_cap = key.capacity();
+        let operation = Operation::XorRepeat { key, offset: 0 };
+        let origin = ArtifactOrigin::Transformation {
+            parent_index: 0,
+            input_range: FileRange {
+                offset: 0,
+                length: 4,
+            },
+            operation,
+            evidence: TransformEvidence::HexSyntax { digit_count: 4 },
+            cue_origins: Vec::new(),
+        };
+        assert_eq!(origin.owned_heap_bytes(), Some(key_cap));
+
+        let budget = MemoryBudget::new(16 * 1024);
+        let mut lease = Some(budget.try_reserve(MemoryClass::Executor, 0)?);
+        let mut report = ArtifactAnalysis {
+            source_sha256: String::new(),
+            source_length: 4,
+            artifacts: vec![AnalyzedArtifact {
+                index: 0,
+                origins: vec![ArtifactOrigin::Source],
+                sha256: String::new(),
+                signature_match_count: 0,
+                signatures_scanned: false,
+                validation: unsupported_validation(),
+                bytes: b"abcd".to_vec(),
+            }],
+            status: AnalysisStatus::Complete,
+            omissions: Vec::new(),
+            region_transform_reports: Vec::new(),
+            work_bytes: 0,
+            zip_expanded_work_bytes: 0,
+        };
+        let bytes = b"abcd".to_vec();
+        let candidate_charge = memory::sibling(&lease, bytes.capacity() + key_cap)?;
+        let candidate = PendingArtifact {
+            bytes,
+            origin,
+            depth: 1,
+            memory: candidate_charge,
+        };
+        record_duplicate_origin(&mut report, candidate, 0, &mut lease)?;
+        let charged = lease.as_ref().ok_or("missing lease")?.bytes();
+        assert!(charged >= u64::try_from(key_cap)?);
+        Ok(())
     }
 }

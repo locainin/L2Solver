@@ -9,6 +9,7 @@ mod der;
 mod elf;
 mod embedded;
 mod inspect;
+mod lease;
 mod model;
 mod origin_memory;
 mod pe;

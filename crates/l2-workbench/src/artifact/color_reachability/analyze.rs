@@ -1,5 +1,5 @@
 use super::{FixedPointYcbcrModel, ReachableRgbSet, RgbColor};
-use crate::artifact::PngPixelImage;
+use crate::artifact::{CanonicalPixelLayout, PngPixelImage};
 use core::fmt;
 use std::mem::size_of;
 
@@ -236,7 +236,7 @@ pub fn analyze_rgb_reachability(
     validate_limits(limits)?;
     let (width, height, pixel_count) = image_dimensions(image, limits)?;
     let (mut candidate_bits, reachable_pixel_count) =
-        classify_pixels(image, reachable, width, pixel_count, limits)?;
+        classify_pixels(image, reachable, pixel_count, limits)?;
 
     let source_sha256 = image.source_sha256().to_owned();
     let base_report_bytes = size_of::<RgbReachabilityReport>()
@@ -302,7 +302,6 @@ fn image_dimensions(
 fn classify_pixels(
     image: &PngPixelImage,
     reachable: &ReachableRgbSet,
-    width: usize,
     pixel_count: usize,
     limits: PixelReachabilityLimits,
 ) -> Result<(Vec<u8>, usize), RgbReachabilityError> {
@@ -325,21 +324,34 @@ fn classify_pixels(
     }
     candidate_bits.resize(mask_bytes, 0);
 
-    // Every decision uses RGB values before component grouping
+    // Stream contiguous pixel chunks directly to avoid per-pixel div/mod coordinate math
     let mut reachable_pixel_count = 0_usize;
-    for pixel_index in 0..pixel_count {
-        let x = u32::try_from(pixel_index % width)
-            .map_err(|_| RgbReachabilityError::InvalidImageData)?;
-        let y = u32::try_from(pixel_index / width)
-            .map_err(|_| RgbReachabilityError::InvalidImageData)?;
-        let pixel = image
-            .pixel(x, y)
-            .ok_or(RgbReachabilityError::InvalidImageData)?;
-        let [red, green, blue] = pixel.rgb;
-        if reachable.contains(RgbColor::new(red, green, blue)) {
-            reachable_pixel_count += 1;
-        } else {
-            set_bit(&mut candidate_bits, pixel_index)?;
+    match image.layout() {
+        CanonicalPixelLayout::Rgb8 => {
+            let (pixels, remainder) = image.pixel_bytes().as_chunks::<3>();
+            if !remainder.is_empty() || pixels.len() != pixel_count {
+                return Err(RgbReachabilityError::InvalidImageData);
+            }
+            for (pixel_index, &[red, green, blue]) in pixels.iter().enumerate() {
+                if reachable.contains(RgbColor::new(red, green, blue)) {
+                    reachable_pixel_count += 1;
+                } else {
+                    set_bit(&mut candidate_bits, pixel_index)?;
+                }
+            }
+        }
+        CanonicalPixelLayout::Rgba8 => {
+            let (pixels, remainder) = image.pixel_bytes().as_chunks::<4>();
+            if !remainder.is_empty() || pixels.len() != pixel_count {
+                return Err(RgbReachabilityError::InvalidImageData);
+            }
+            for (pixel_index, &[red, green, blue, _]) in pixels.iter().enumerate() {
+                if reachable.contains(RgbColor::new(red, green, blue)) {
+                    reachable_pixel_count += 1;
+                } else {
+                    set_bit(&mut candidate_bits, pixel_index)?;
+                }
+            }
         }
     }
     Ok((candidate_bits, reachable_pixel_count))
@@ -415,7 +427,12 @@ fn walk_component(
 
     // Flood fill consumes bits so no image-sized component label map is needed
     while let Some(current) = stack.pop() {
-        let point = coordinate(current, context.width)?;
+        let x = current % context.width;
+        let y = current / context.width;
+        let point = (
+            u32::try_from(x).map_err(|_| RgbReachabilityError::InvalidImageData)?,
+            u32::try_from(y).map_err(|_| RgbReachabilityError::InvalidImageData)?,
+        );
         bounds.min_x = bounds.min_x.min(point.0);
         bounds.min_y = bounds.min_y.min(point.1);
         bounds.max_x = bounds.max_x.max(point.0);
@@ -427,7 +444,14 @@ fn walk_component(
             context.component_capacity,
             context.limits.max_report_bytes,
         )?;
-        for neighbor in neighbors(current, context.width, context.height, context.connectivity) {
+        for neighbor in neighbors(
+            current,
+            x,
+            y,
+            context.width,
+            context.height,
+            context.connectivity,
+        ) {
             if bit_is_set(candidate_bits, neighbor) {
                 clear_bit(candidate_bits, neighbor)?;
                 push_stack(
@@ -476,12 +500,12 @@ fn coordinate(index: usize, width: usize) -> Result<(u32, u32), RgbReachabilityE
 
 fn neighbors(
     index: usize,
+    x: usize,
+    y: usize,
     width: usize,
     height: usize,
     connectivity: PixelConnectivity,
 ) -> impl Iterator<Item = usize> {
-    let x = index % width;
-    let y = index / width;
     let left_column = x.checked_sub(1);
     let right_column = x.checked_add(1).filter(|next_x| *next_x < width);
     let left = left_column.and_then(|_| index.checked_sub(1));

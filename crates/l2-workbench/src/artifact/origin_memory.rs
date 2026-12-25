@@ -65,7 +65,7 @@ impl AnalysisOmission {
     }
 }
 
-fn operation_bytes(operation: &Operation) -> Option<usize> {
+pub(super) fn operation_bytes(operation: &Operation) -> Option<usize> {
     match operation {
         Operation::XorRepeat { key, .. } => Some(key.capacity()),
         Operation::Sha256CounterXor { seed, .. } => Some(operand_bytes(seed)),

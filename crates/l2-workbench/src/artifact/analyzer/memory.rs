@@ -98,15 +98,16 @@ pub(super) fn copy_cues(
 }
 
 pub(super) fn copy_string(source: &str, parent: &mut Charge) -> Result<String, AnalyzerError> {
-    let mut memory = sibling(parent, source.len())?;
-    let mut value = String::new();
-    value
-        .try_reserve_exact(source.len())
-        .map_err(|_| AnalyzerError::AllocationFailure)?;
-    resize(&mut memory, value.capacity())?;
-    value.push_str(source);
-    absorb(parent, memory);
-    Ok(value)
+    if let Some(parent) = parent {
+        crate::artifact::lease::copy_string(source, parent).map_err(map_lease_error)
+    } else {
+        let mut value = String::new();
+        value
+            .try_reserve_exact(source.len())
+            .map_err(|_| AnalyzerError::AllocationFailure)?;
+        value.push_str(source);
+        Ok(value)
+    }
 }
 
 pub(super) fn digest(source: &[u8], parent: &mut Charge) -> Result<String, AnalyzerError> {
