@@ -11,6 +11,7 @@ use std::{error::Error, fs, path::Path};
 const NEW_RESULT: &[u8] = b"new-result";
 
 #[test]
+#[ignore = "spawned by retirement_unlink_failure_retains_accounting_until_cleanup_succeeds"]
 fn terminal_retirement_failure_child() -> Result<(), Box<dyn Error>> {
     let Some(base) = std::env::var_os("L2_TEST_TERMINAL_RETIRE_ROOT") else {
         return Ok(());
@@ -59,7 +60,8 @@ fn retirement_unlink_failure_retains_accounting_until_cleanup_succeeds()
             "-e",
             "inject=unlinkat:error=EIO:when=1",
         ],
-        "cache::terminal_retirement::terminal_retirement_failure_child",
+        "job::cache::terminal_retirement::terminal_retirement_failure_child",
+        super::ChildTestKind::Ignored,
         "L2_TEST_TERMINAL_RETIRE_ROOT",
         temporary.path(),
     )?

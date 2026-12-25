@@ -9,14 +9,12 @@ use l2_workbench::{
     },
     evidence::SourceRange,
 };
-use std::error::Error;
 
 mod scaling;
 mod source_verification;
 
 const NO_XREFS: &[u8] = b"[]";
-type TestResult<T = ()> = Result<T, Box<dyn Error>>;
-
+use crate::support::TestResult;
 const fn default_mapping() -> RuntimeModuleMapping {
     RuntimeModuleMapping {
         runtime_start: 0x7000_0000,

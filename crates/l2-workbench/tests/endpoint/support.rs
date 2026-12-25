@@ -3,8 +3,8 @@ use std::{
     ops::Range,
 };
 
+// Self-contained alias so both l2-workbench tests and fuzz/src/endpoint_seeds.rs can include this file
 pub type TestResult<T = ()> = Result<T, Box<dyn std::error::Error>>;
-
 pub const CLIENT_IP: [u8; 4] = [192, 0, 2, 10];
 pub const SERVER_IP: [u8; 4] = [198, 51, 100, 20];
 pub const ALT_CLIENT_IP: [u8; 4] = [203, 0, 113, 10];

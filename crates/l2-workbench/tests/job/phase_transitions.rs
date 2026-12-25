@@ -1,10 +1,6 @@
-use std::{error::Error, io};
-
-use l2_workbench::job::{
-    Job, JobError, JobSnapshot, Phase, PhaseOutcome, PhaseSnapshot, PhaseState,
-};
-
-type TestResult = Result<(), Box<dyn Error>>;
+use super::phase;
+use crate::support::TestResult;
+use l2_workbench::job::{Job, JobError, Phase, PhaseOutcome, PhaseState};
 
 const PHASES: [Phase; 10] = [
     Phase::Preparation,
@@ -18,12 +14,6 @@ const PHASES: [Phase; 10] = [
     Phase::Reports,
     Phase::Publication,
 ];
-
-fn phase(snapshot: &JobSnapshot, phase: Phase) -> Result<&PhaseSnapshot, io::Error> {
-    snapshot
-        .phase(phase)
-        .ok_or_else(|| io::Error::other("expected phase is missing"))
-}
 
 #[test]
 fn zero_work_phase_reaches_one_hundred_percent_only_when_completed() -> TestResult {
@@ -108,42 +98,23 @@ fn snapshot_display_labels() -> TestResult {
 }
 
 #[test]
-fn restore_rejects_a_target_with_a_skipped_stage_and_no_current_phase() -> TestResult {
-    let source = Job::new("pending source");
-    let snapshot = source.snapshot()?;
-
-    let target = Job::new("restore target");
-    target.finish(Phase::Ingestion, PhaseOutcome::Skipped)?;
-    let target_snapshot = target.snapshot()?;
-    assert_eq!(target_snapshot.current_phase, None);
-    assert_eq!(
-        phase(&target_snapshot, Phase::Ingestion)?.state,
-        PhaseState::Skipped
-    );
-    assert_eq!(target.restore(snapshot), Err(JobError::RestoreAfterStart));
-    Ok(())
-}
-
-#[test]
-fn restore_rejects_a_target_when_every_stage_was_skipped() -> TestResult {
-    let source = Job::new("pending source");
-    let snapshot = source.snapshot()?;
-
-    let target = Job::new("fully skipped target");
-    // A job with no current phase can still contain completed stage decisions
-    for phase in PHASES {
-        target.finish(phase, PhaseOutcome::Skipped)?;
+fn restore_rejects_targets_with_one_or_all_skipped_stages() -> TestResult {
+    let snapshot = Job::new("pending source").snapshot()?;
+    for stages in [vec![Phase::Ingestion], PHASES.to_vec()] {
+        let target = Job::new("skipped target");
+        for stage in &stages {
+            target.finish(*stage, PhaseOutcome::Skipped)?;
+        }
+        let target_snapshot = target.snapshot()?;
+        assert_eq!(target_snapshot.current_phase, None);
+        for stage in stages {
+            assert_eq!(phase(&target_snapshot, stage)?.state, PhaseState::Skipped);
+        }
+        assert_eq!(
+            target.restore(snapshot.clone()),
+            Err(JobError::RestoreAfterStart)
+        );
     }
-
-    let target_snapshot = target.snapshot()?;
-    assert_eq!(target_snapshot.current_phase, None);
-    assert!(
-        target_snapshot
-            .phases
-            .iter()
-            .all(|phase| phase.state == PhaseState::Skipped)
-    );
-    assert_eq!(target.restore(snapshot), Err(JobError::RestoreAfterStart));
     Ok(())
 }
 

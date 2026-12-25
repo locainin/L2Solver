@@ -1,17 +1,28 @@
+use super::support::{hypothesis, open_db, reverse_recipe};
+use crate::support::TestResult;
 use l2_workbench::{
     derivation::{Operation, Recipe},
     evidence::Case,
-    journal::{Check, CheckKind, CheckOutcome, Hypothesis, Journal, JournalOptions},
+    journal::{
+        Check, CheckKind, CheckOutcome, DerivationInput, Hypothesis, Journal, JournalOptions,
+    },
 };
 use serde_json::json;
-use std::error::Error;
 use std::path::Path;
 
+fn sample_journal(path: &Path) -> TestResult<(Journal, u64)> {
+    let mut case = Case::new();
+    let node = case.add_bytes_node("sample", b"abc", Vec::new(), json!({}))?;
+    Ok((
+        Journal::create(path, &case, JournalOptions::default())?,
+        node,
+    ))
+}
+
 #[test]
-fn hypotheses_deduplicate_reported_rejections_reopen() -> Result<(), Box<dyn Error>> {
+fn hypotheses_deduplicate_reported_rejections_reopen() -> TestResult {
     let dir = tempfile::tempdir()?;
-    let case = Case::new();
-    let mut journal = Journal::create(dir.path(), &case, JournalOptions::default())?;
+    let mut journal = Journal::create(dir.path(), &Case::new(), JournalOptions::default())?;
     let model = Hypothesis {
         title: "A selected decoding model".into(),
         input: json!({"source":"sample","offset":4}),
@@ -43,19 +54,11 @@ fn hypotheses_deduplicate_reported_rejections_reopen() -> Result<(), Box<dyn Err
 }
 
 #[test]
-fn derivations_store_without_base_case() -> Result<(), Box<dyn Error>> {
+fn derivations_store_without_base_case() -> TestResult {
     let dir = tempfile::tempdir()?;
-    let mut case = Case::new();
-    let node = case.add_bytes_node("sample", b"abc", Vec::new(), json!({}))?;
-    let mut journal = Journal::create(dir.path(), &case, JournalOptions::default())?;
+    let (mut journal, node) = sample_journal(dir.path())?;
     let before = std::fs::read(dir.path().join("base-case.json"))?;
-    let id = journal.derive(
-        l2_workbench::journal::DerivationInput::BaseNode(node),
-        &Recipe {
-            steps: vec![Operation::Reverse {}],
-            constraints: Vec::new(),
-        },
-    )?;
+    let id = journal.derive(DerivationInput::BaseNode(node), &reverse_recipe())?;
     let entry = journal.entry(&id)?;
     assert_eq!(journal.output(&id)?, b"cba");
     assert_eq!(entry.conclusion, "unresolved");
@@ -64,7 +67,7 @@ fn derivations_store_without_base_case() -> Result<(), Box<dyn Error>> {
 }
 
 #[test]
-fn missing_hypotheses_base_evidence_rejected() -> Result<(), Box<dyn Error>> {
+fn missing_hypotheses_base_evidence_rejected() -> TestResult {
     let dir = tempfile::tempdir()?;
     let mut journal = Journal::create(dir.path(), &Case::new(), JournalOptions::default())?;
     assert!(
@@ -86,7 +89,7 @@ fn missing_hypotheses_base_evidence_rejected() -> Result<(), Box<dyn Error>> {
 }
 
 #[test]
-fn verification_changed_metadata_budgets_insertion() -> Result<(), Box<dyn Error>> {
+fn verification_changed_metadata_budgets_insertion() -> TestResult {
     let dir = tempfile::tempdir()?;
     let mut journal = Journal::create(
         dir.path(),
@@ -97,21 +100,9 @@ fn verification_changed_metadata_budgets_insertion() -> Result<(), Box<dyn Error
             ..JournalOptions::default()
         },
     )?;
-    let too_large = Hypothesis {
-        title: "x".repeat(256),
-        input: json!({}),
-        operation: json!({}),
-        assumptions: Vec::new(),
-    };
-    assert!(journal.record(&too_large).is_err());
+    assert!(journal.record(&hypothesis(&"x".repeat(256))).is_err());
     assert_eq!(journal.overview()?.hypotheses, 0);
-    let model = Hypothesis {
-        title: "model".into(),
-        input: json!({}),
-        operation: json!({}),
-        assumptions: Vec::new(),
-    };
-    let id = journal.record(&model)?;
+    let id = journal.record(&hypothesis("model"))?;
     journal.record_check(
         &id,
         &Check {
@@ -122,27 +113,18 @@ fn verification_changed_metadata_budgets_insertion() -> Result<(), Box<dyn Error
         b"original",
     )?;
     journal.verify()?;
-    let connection = rusqlite::Connection::open(dir.path().join("journal.sqlite"))?;
-    connection.execute("UPDATE objects SET bytes=?1", [b"changed".as_slice()])?;
+    open_db(dir.path())?.execute("UPDATE objects SET bytes=?1", [b"changed".as_slice()])?;
     assert!(journal.verify().is_err());
     Ok(())
 }
 
 #[test]
-fn journal_verification_receipt_linked_output() -> Result<(), Box<dyn Error>> {
+fn journal_verification_receipt_linked_output() -> TestResult {
     let dir = tempfile::tempdir()?;
-    let mut case = Case::new();
-    let node = case.add_bytes_node("sample", b"abc", Vec::new(), json!({}))?;
-    let mut journal = Journal::create(dir.path(), &case, JournalOptions::default())?;
-    let id = journal.derive(
-        l2_workbench::journal::DerivationInput::BaseNode(node),
-        &Recipe {
-            steps: vec![Operation::Reverse {}],
-            constraints: Vec::new(),
-        },
-    )?;
+    let (mut journal, node) = sample_journal(dir.path())?;
+    let id = journal.derive(DerivationInput::BaseNode(node), &reverse_recipe())?;
     journal.verify()?;
-    let db = rusqlite::Connection::open(dir.path().join("journal.sqlite"))?;
+    let db = open_db(dir.path())?;
     let digest = l2_workbench::sha256(b"other output");
     db.execute(
         "INSERT INTO objects VALUES(?1,?2)",
@@ -157,7 +139,7 @@ fn journal_verification_receipt_linked_output() -> Result<(), Box<dyn Error>> {
 }
 
 #[test]
-fn long_histories_without_omitted_failure() -> Result<(), Box<dyn Error>> {
+fn long_histories_without_omitted_failure() -> TestResult {
     let dir = tempfile::tempdir()?;
     let mut journal = Journal::create(
         dir.path(),
@@ -168,12 +150,7 @@ fn long_histories_without_omitted_failure() -> Result<(), Box<dyn Error>> {
             ..JournalOptions::default()
         },
     )?;
-    let id = journal.record(&Hypothesis {
-        title: "model".into(),
-        input: json!({}),
-        operation: json!({}),
-        assumptions: Vec::new(),
-    })?;
+    let id = journal.record(&hypothesis("model"))?;
     for index in 0..12 {
         journal.record_check(
             &id,
@@ -192,8 +169,7 @@ fn long_histories_without_omitted_failure() -> Result<(), Box<dyn Error>> {
     let preview = journal.entry(&id)?;
     assert!(preview.checks_omitted > 0);
     assert_eq!(preview.conclusion, "falsified_under_recorded_checks");
-    let mut cursor = 0;
-    let mut seen = 0;
+    let (mut cursor, mut seen) = (0, 0);
     loop {
         let mut added = 0;
         journal.visit_checks(&id, cursor, Some(3), |check| {
@@ -212,16 +188,10 @@ fn long_histories_without_omitted_failure() -> Result<(), Box<dyn Error>> {
 }
 
 #[test]
-fn derived_outputs_failed_parents_rejected() -> Result<(), Box<dyn Error>> {
-    use l2_workbench::journal::DerivationInput;
+fn derived_outputs_failed_parents_rejected() -> TestResult {
     let dir = tempfile::tempdir()?;
-    let mut case = Case::new();
-    let node = case.add_bytes_node("sample", b"abc", Vec::new(), json!({}))?;
-    let mut journal = Journal::create(dir.path(), &case, JournalOptions::default())?;
-    let reverse = Recipe {
-        steps: vec![Operation::Reverse {}],
-        constraints: Vec::new(),
-    };
+    let (mut journal, node) = sample_journal(dir.path())?;
+    let reverse = reverse_recipe();
     let parent = journal.derive(DerivationInput::BaseNode(node), &reverse)?;
     let child = journal.derive(DerivationInput::DerivedOutput(&parent), &reverse)?;
     assert_eq!(journal.output(&child)?, b"abc");
@@ -255,17 +225,13 @@ fn derived_outputs_failed_parents_rejected() -> Result<(), Box<dyn Error>> {
 }
 
 #[test]
-fn entry_models_current_reader_budget() -> Result<(), Box<dyn Error>> {
+fn entry_and_review_enforce_current_reader_budget() -> TestResult {
+    // Oversized model exceeds reader budget on reopen
     let dir = tempfile::tempdir()?;
-    let mut journal = Journal::create(dir.path(), &Case::new(), JournalOptions::default())?;
-    let id = journal.record(&Hypothesis {
-        title: "large".repeat(200),
-        input: json!({}),
-        operation: json!({}),
-        assumptions: Vec::new(),
-    })?;
-    drop(journal);
-    let journal = Journal::open(
+    let mut writer = Journal::create(dir.path(), &Case::new(), JournalOptions::default())?;
+    let id = writer.record(&hypothesis(&"large".repeat(200)))?;
+    drop(writer);
+    let reader = Journal::open(
         dir.path(),
         JournalOptions {
             cache_mib: 1,
@@ -273,21 +239,13 @@ fn entry_models_current_reader_budget() -> Result<(), Box<dyn Error>> {
             ..JournalOptions::default()
         },
     )?;
-    assert!(journal.entry(&id).is_err());
-    Ok(())
-}
+    assert!(reader.entry(&id).is_err());
 
-#[test]
-fn entry_oversized_evaluating_json() -> Result<(), Box<dyn Error>> {
-    let dir = tempfile::tempdir()?;
-    let mut journal = Journal::create(dir.path(), &Case::new(), JournalOptions::default())?;
-    let id = journal.record(&Hypothesis {
-        title: "model".into(),
-        input: json!({}),
-        operation: json!({}),
-        assumptions: Vec::new(),
-    })?;
-    journal.record_check(
+    // Oversized check exceeds reader budget before evaluating malformed JSON
+    let dir2 = tempfile::tempdir()?;
+    let mut writer = Journal::create(dir2.path(), &Case::new(), JournalOptions::default())?;
+    let id = writer.record(&hypothesis("model"))?;
+    writer.record_check(
         &id,
         &Check {
             kind: CheckKind::Independent,
@@ -296,20 +254,19 @@ fn entry_oversized_evaluating_json() -> Result<(), Box<dyn Error>> {
         },
         b"support",
     )?;
-    drop(journal);
-    let journal = Journal::open(
-        dir.path(),
+    drop(writer);
+    let reader = Journal::open(
+        dir2.path(),
         JournalOptions {
             cache_mib: 1,
             max_entry_bytes: 256,
             ..JournalOptions::default()
         },
     )?;
-    assert!(journal.entry(&id).is_err());
-    assert!(journal.visit_review(None, |_| Ok(())).is_err());
-    let connection = rusqlite::Connection::open(dir.path().join("journal.sqlite"))?;
-    connection.execute("UPDATE checks SET value=?1", ["malformed".repeat(100)])?;
-    let error = journal
+    assert!(reader.entry(&id).is_err());
+    assert!(reader.visit_review(None, |_| Ok(())).is_err());
+    open_db(dir2.path())?.execute("UPDATE checks SET value=?1", ["malformed".repeat(100)])?;
+    let error = reader
         .entry(&id)
         .err()
         .ok_or("expected oversized metadata error")?;
@@ -322,18 +279,10 @@ fn entry_oversized_evaluating_json() -> Result<(), Box<dyn Error>> {
 }
 
 #[test]
-fn derivation_receipts_inside_shared_snapshot() -> Result<(), Box<dyn Error>> {
+fn derivation_receipts_inside_shared_snapshot() -> TestResult {
     let directory = tempfile::tempdir()?;
-    let mut case = Case::new();
-    let node = case.add_bytes_node("sample", b"abc", Vec::new(), json!({}))?;
-    let mut journal = Journal::create(directory.path(), &case, JournalOptions::default())?;
-    let id = journal.derive(
-        l2_workbench::journal::DerivationInput::BaseNode(node),
-        &Recipe {
-            steps: vec![Operation::Reverse {}],
-            constraints: Vec::new(),
-        },
-    )?;
+    let (mut journal, node) = sample_journal(directory.path())?;
+    let id = journal.derive(DerivationInput::BaseNode(node), &reverse_recipe())?;
     journal.record_check(
         &id,
         &Check {
@@ -356,169 +305,75 @@ fn derivation_receipts_inside_shared_snapshot() -> Result<(), Box<dyn Error>> {
     Ok(())
 }
 
-fn supported_journal(path: &Path) -> Result<(Journal, String, String), Box<dyn Error>> {
-    let mut journal = Journal::create(path, &Case::new(), JournalOptions::default())?;
-    let model = Hypothesis {
-        title: "Candidate".into(),
-        input: json!({"source":"sample"}),
-        operation: json!({"kind":"inspect"}),
-        assumptions: Vec::new(),
-    };
-    let id = journal.record(&model)?;
-    journal.record_check(
-        &id,
-        &Check {
-            kind: CheckKind::Independent,
-            outcome: CheckOutcome::Pass,
-            explanation: "supporting bytes were checked".into(),
-        },
-        b"original supporting evidence",
-    )?;
-    let evidence_hash = journal
-        .entry(&id)?
-        .checks
-        .first()
-        .ok_or("missing supporting check")?
-        .evidence_sha256
-        .clone();
-    Ok((journal, id, evidence_hash))
-}
-
-fn tamper_evidence_object(path: &Path, evidence_hash: &str) -> Result<(), Box<dyn Error>> {
-    let connection = rusqlite::Connection::open(path.join("journal.sqlite"))?;
-    connection.execute(
-        "UPDATE objects SET bytes=?1 WHERE sha256=?2",
-        rusqlite::params![b"changed supporting evidence".as_slice(), evidence_hash],
-    )?;
-    Ok(())
-}
-
-fn tamper_model_identity(path: &Path, id: &str) -> Result<(), Box<dyn Error>> {
-    let connection = rusqlite::Connection::open(path.join("journal.sqlite"))?;
-    let changed = Hypothesis {
-        title: "Candidate".into(),
-        input: json!({"source":"sample"}),
-        operation: json!({"kind":"different operation"}),
-        assumptions: Vec::new(),
-    };
-    connection.execute(
-        "UPDATE hypotheses SET model=?1 WHERE id=?2",
-        rusqlite::params![serde_json::to_string(&changed)?, id],
-    )?;
-    Ok(())
+#[derive(Clone, Copy)]
+enum TamperKind {
+    Evidence,
+    Model,
 }
 
 #[test]
-fn entry_tampered_evidence_model_identity() -> Result<(), Box<dyn Error>> {
-    for tamper in ["evidence", "model"] {
+fn entry_entries_and_review_reject_tampered_evidence_and_model_before_visiting() -> TestResult {
+    for tamper in [TamperKind::Evidence, TamperKind::Model] {
         let directory = tempfile::tempdir()?;
-        let (journal, id, evidence_hash) = supported_journal(directory.path())?;
+        let mut journal =
+            Journal::create(directory.path(), &Case::new(), JournalOptions::default())?;
+        let id = journal.record(&hypothesis("Candidate"))?;
+        journal.record_check(
+            &id,
+            &Check {
+                kind: CheckKind::Independent,
+                outcome: CheckOutcome::Pass,
+                explanation: "supporting bytes were checked".into(),
+            },
+            b"original supporting evidence",
+        )?;
+        let evidence_hash = journal
+            .entry(&id)?
+            .checks
+            .first()
+            .ok_or("missing supporting check")?
+            .evidence_sha256
+            .clone();
+        let db = open_db(directory.path())?;
         match tamper {
-            "evidence" => tamper_evidence_object(directory.path(), &evidence_hash)?,
-            "model" => tamper_model_identity(directory.path(), &id)?,
-            _ => return Err("unknown test tamper".into()),
+            TamperKind::Evidence => {
+                db.execute(
+                    "UPDATE objects SET bytes=?1 WHERE sha256=?2",
+                    rusqlite::params![b"changed supporting evidence".as_slice(), evidence_hash],
+                )?;
+            }
+            TamperKind::Model => {
+                let mut changed = hypothesis("Candidate");
+                changed.operation = json!({"kind":"different operation"});
+                db.execute(
+                    "UPDATE hypotheses SET model=?1 WHERE id=?2",
+                    rusqlite::params![serde_json::to_string(&changed)?, id],
+                )?;
+            }
         }
 
-        assert!(
-            journal.entry(&id).is_err(),
-            "entry accepted {tamper} tampering"
-        );
-    }
-    Ok(())
-}
-
-#[test]
-fn entries_tampered_model_visiting_entry() -> Result<(), Box<dyn Error>> {
-    for tamper in ["evidence", "model"] {
-        let directory = tempfile::tempdir()?;
-        let (journal, id, evidence_hash) = supported_journal(directory.path())?;
-        match tamper {
-            "evidence" => tamper_evidence_object(directory.path(), &evidence_hash)?,
-            "model" => tamper_model_identity(directory.path(), &id)?,
-            _ => return Err("unknown test tamper".into()),
-        }
+        assert!(journal.entry(&id).is_err());
 
         let mut visited = false;
-        let result = journal.visit_entries(None, None, |_| {
-            visited = true;
-            Ok(())
-        });
-        assert!(result.is_err(), "entries accepted {tamper} tampering");
+        assert!(
+            journal
+                .visit_entries(None, None, |_| {
+                    visited = true;
+                    Ok(())
+                })
+                .is_err()
+        );
         assert!(!visited, "entries must verify before invoking the visitor");
+
+        assert!(
+            journal
+                .visit_review(None, |_| {
+                    visited = true;
+                    Ok(())
+                })
+                .is_err()
+        );
+        assert!(!visited, "review must validate before emitting entries");
     }
-    Ok(())
-}
-
-#[test]
-fn tampered_evidence_visiting_entries() -> Result<(), Box<dyn Error>> {
-    let directory = tempfile::tempdir()?;
-    let mut journal = Journal::create(directory.path(), &Case::new(), JournalOptions::default())?;
-    let id = journal.record(&Hypothesis {
-        title: "Candidate".into(),
-        input: json!({"source":"sample"}),
-        operation: json!({"kind":"inspect"}),
-        assumptions: Vec::new(),
-    })?;
-    journal.record_check(
-        &id,
-        &Check {
-            kind: CheckKind::Independent,
-            outcome: CheckOutcome::Pass,
-            explanation: "supporting bytes were checked".into(),
-        },
-        b"original supporting evidence",
-    )?;
-    let connection = rusqlite::Connection::open(directory.path().join("journal.sqlite"))?;
-    connection.execute(
-        "UPDATE objects SET bytes=?1 WHERE sha256=(SELECT evidence FROM checks WHERE hypothesis=?2)",
-        rusqlite::params![b"changed supporting evidence".as_slice(), id],
-    )?;
-
-    let mut visited = false;
-    let result = journal.visit_review(None, |_| {
-        visited = true;
-        Ok(())
-    });
-
-    assert!(result.is_err());
-    assert!(
-        !visited,
-        "review must validate the journal before emitting entries"
-    );
-    Ok(())
-}
-
-#[test]
-fn tampered_model_identity_visiting_entries() -> Result<(), Box<dyn Error>> {
-    let directory = tempfile::tempdir()?;
-    let mut journal = Journal::create(directory.path(), &Case::new(), JournalOptions::default())?;
-    let model = Hypothesis {
-        title: "Candidate".into(),
-        input: json!({"source":"sample"}),
-        operation: json!({"kind":"inspect"}),
-        assumptions: Vec::new(),
-    };
-    let id = journal.record(&model)?;
-    let changed = Hypothesis {
-        operation: json!({"kind":"different operation"}),
-        ..model
-    };
-    let connection = rusqlite::Connection::open(directory.path().join("journal.sqlite"))?;
-    connection.execute(
-        "UPDATE hypotheses SET model=?1 WHERE id=?2",
-        rusqlite::params![serde_json::to_string(&changed)?, id],
-    )?;
-
-    let mut visited = false;
-    let result = journal.visit_review(None, |_| {
-        visited = true;
-        Ok(())
-    });
-
-    assert!(result.is_err());
-    assert!(
-        !visited,
-        "review must validate the journal before emitting entries"
-    );
     Ok(())
 }

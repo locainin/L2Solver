@@ -4,13 +4,12 @@ use l2_workbench::protocol::observation::{
     ConstraintOutcome, ObservationError, ObservationInput, ObservationLimits, ObservationOrigin,
     ObservationPlan, ObservationProvenance, SampleRange, observe,
 };
-use l2_workbench::protocol::{
-    ByteRange, Direction, FramingKind, MessageContext, MessageRole, MessageSample,
+use l2_workbench::protocol::{ByteRange, Direction, MessageContext, MessageRole, MessageSample};
+
+use crate::support::{
+    TestResult,
+    protocol::{lp as len_hyp, message_context},
 };
-use std::error::Error;
-
-type TestResult<T = ()> = Result<T, Box<dyn Error>>;
-
 const fn range(start: usize, end: usize) -> ByteRange {
     ByteRange { start, end }
 }
@@ -19,20 +18,6 @@ const fn sr(sample: u64, start: usize, end: usize) -> SampleRange {
     SampleRange {
         sample,
         range: range(start, end),
-    }
-}
-
-const fn len_hyp(
-    offset: usize,
-    width: usize,
-    byte_order: ByteOrder,
-    meaning: LengthMeaning,
-) -> FramingKind {
-    FramingKind::LengthPrefix {
-        offset,
-        width,
-        byte_order,
-        meaning,
     }
 }
 
@@ -53,12 +38,7 @@ const fn literal_input(
 }
 
 fn context(source: &str, session: u64) -> MessageContext {
-    MessageContext {
-        source: source.to_owned(),
-        scope: "tcp".to_owned(),
-        session,
-        direction: Direction::FirstToSecond,
-    }
+    message_context(source, "tcp", session, Direction::FirstToSecond)
 }
 
 #[test]

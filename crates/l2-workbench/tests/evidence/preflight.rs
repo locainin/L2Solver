@@ -1,4 +1,4 @@
-use crate::TestResult;
+use super::TestResult;
 use l2_workbench::evidence::{
     Case, EvidenceError, MAX_NODE_DETAILS_BYTES, MAX_TOTAL_DETAILS_BYTES,
 };

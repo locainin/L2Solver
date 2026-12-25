@@ -11,8 +11,7 @@ use super::{
     zip_support::{self, FixtureEntry, build_zip},
 };
 
-type TestResult = Result<(), Box<dyn Error>>;
-
+use crate::support::TestResult;
 fn discovery_limits(scan_bytes: usize) -> EmbeddedDiscoveryLimits {
     EmbeddedDiscoveryLimits {
         max_scan_bytes: scan_bytes,

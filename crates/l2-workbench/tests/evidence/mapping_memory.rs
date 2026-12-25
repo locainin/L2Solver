@@ -1,4 +1,4 @@
-use crate::{TestResult, assert_mem_limit, byte_mapping};
+use super::{TestResult, assert_mem_limit, byte_mapping};
 use l2_workbench::{
     evidence::{ByteMapping, EvidenceError, clip_byte_mappings_with_memory},
     job::{MemoryBudget, MemoryClass},

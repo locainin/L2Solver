@@ -4,7 +4,7 @@ use super::*;
 use std::path::Path;
 
 const CHILD_ROOT: &str = "L2_TEST_CLEANUP_LIMIT_ROOT";
-const CHILD_TEST: &str = "cache::execution_update::cleanup_limits::cleanup_rejects_oversized_directory_without_reading_it";
+const CHILD_TEST: &str = "job::cache::execution_update::cleanup_limits::cleanup_rejects_oversized_directory_without_reading_it";
 const CHILD_RECEIPT: &str = "bounded-cleanup-checked";
 const OVERSIZED: usize = 2 * 1024 * 1024;
 const MAX_READ_BYTES: u64 = 512 * 1024;

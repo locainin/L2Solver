@@ -1,5 +1,4 @@
 use std::{
-    error::Error,
     fs,
     time::{Duration, Instant},
 };
@@ -13,8 +12,7 @@ use serde_json::json;
 
 use super::{cache_at, stage_key, write_entry};
 
-type TestResult = Result<(), Box<dyn Error>>;
-
+use crate::support::TestResult;
 #[test]
 fn wal_writer_does_not_block_a_valid_hit_and_later_reads_refresh_lru() -> TestResult {
     let temporary = tempfile::tempdir()?;

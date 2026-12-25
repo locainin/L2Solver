@@ -1,4 +1,4 @@
-use crate::cooked_analysis;
+use crate::support::cooked_analysis;
 use l2_capture::{CaptureMetadata, CapturedFrame};
 use l2_workbench::{
     evidence::Case,

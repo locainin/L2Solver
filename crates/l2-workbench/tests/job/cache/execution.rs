@@ -12,13 +12,11 @@ use l2_workbench::job::{
 };
 use serde_json::{Value, json};
 use std::{
-    error::Error,
     fs, io,
     path::{Path, PathBuf},
 };
 
-type TestResult<T = ()> = Result<T, Box<dyn Error>>;
-
+use crate::support::TestResult;
 pub(super) const fn limits() -> ExecutionCheckpointLimits {
     ExecutionCheckpointLimits {
         max_encoded_bytes: 4_096,
@@ -298,6 +296,7 @@ fn active_generation_count(path: &Path) -> io::Result<usize> {
 
 #[cfg(target_os = "linux")]
 #[test]
+#[ignore = "spawned by killing_after_generation_rename_keeps_the_previous_database_pointer"]
 fn active_generation_crash_child() -> TestResult {
     use std::{
         thread,
@@ -351,11 +350,13 @@ fn killing_after_generation_rename_keeps_the_previous_database_pointer() -> Test
     assert_eq!(active_generation_count(&entries)?, 1);
 
     let mut child = OwnedCrashChild(
-        isolated_child::exact_command("cache::execution::active_generation_crash_child")?
-            .env("L2_TEST_GENERATION_CRASH_ROOT", fx.root())
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .spawn()?,
+        isolated_child::exact_ignored_command(
+            "job::cache::execution::active_generation_crash_child",
+        )?
+        .env("L2_TEST_GENERATION_CRASH_ROOT", fx.root())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()?,
     );
     wait_for_ready(
         &mut child.0,

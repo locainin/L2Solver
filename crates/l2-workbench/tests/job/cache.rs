@@ -17,8 +17,10 @@ use l2_workbench::job::{
 };
 use serde_json::{Value, json};
 
-#[path = "../support/isolated_child.rs"]
-mod isolated_child;
+use crate::support::isolated_child;
+
+#[path = "cache/capacity.rs"]
+mod capacity;
 
 #[path = "cache/fingerprint.rs"]
 mod fingerprint;
@@ -95,6 +97,19 @@ fn write_entry(cache: &Cache, key: &StageKey, body: &[u8]) -> Result<PathBuf, Ca
     Ok(entry.directory().to_path_buf())
 }
 
+fn set_access_order(root: &Path, older: &StageKey, newer: &StageKey) -> rusqlite::Result<()> {
+    let db = open_db(root)?;
+    db.execute(
+        "UPDATE entries SET accessed_ns = 1 WHERE key = ?1",
+        [older.as_str()],
+    )?;
+    db.execute(
+        "UPDATE entries SET accessed_ns = 2 WHERE key = ?1",
+        [newer.as_str()],
+    )?;
+    Ok(())
+}
+
 fn open_db(root: &Path) -> rusqlite::Result<rusqlite::Connection> {
     rusqlite::Connection::open(root.join("state/cache.sqlite3"))
 }
@@ -124,11 +139,19 @@ fn thread_read_bytes() -> Result<u64, Box<dyn Error>> {
 }
 
 #[cfg(target_os = "linux")]
+#[derive(Clone, Copy)]
+enum ChildTestKind {
+    Normal,
+    Ignored,
+}
+
+#[cfg(target_os = "linux")]
 fn strace_exact(
     trace: &Path,
     path_filter: Option<&Path>,
     extra_args: &[&str],
     test: &str,
+    kind: ChildTestKind,
     env_key: &str,
     env_val: &Path,
 ) -> io::Result<Command> {
@@ -142,8 +165,11 @@ fn strace_exact(
         .arg("-o")
         .arg(trace)
         .arg(std::env::current_exe()?)
-        .args(["--exact", test, "--nocapture"])
-        .env(env_key, env_val);
+        .args(["--exact", test]);
+    if matches!(kind, ChildTestKind::Ignored) {
+        command.arg("--ignored");
+    }
+    command.arg("--nocapture").env(env_key, env_val);
     Ok(command)
 }
 
@@ -169,198 +195,210 @@ fn wait_for_ready(
 }
 
 #[test]
-fn fast_source_fingerprint_detects_same_length_content_changes() -> Result<(), Box<dyn Error>> {
+fn source_fingerprints_hints_and_stage_key_invalidation() -> crate::support::TestResult {
     let temporary = tempfile::tempdir()?;
     let source = temporary.path().join("source.bin");
     fs::write(&source, b"first-content")?;
     let before = SourceFingerprint::fast(&source)?;
     let strong_before = SourceIdentity::sha256_file(&source)?;
 
-    // Equal lengths keep the size field constant, so the sampled bytes must distinguish the versions
+    // Equal lengths keep the size field constant, so sampled bytes must distinguish versions
     fs::write(&source, b"other-content")?;
-    let after = SourceFingerprint::fast(&source)?;
-    let strong_after = SourceIdentity::sha256_file(&source)?;
+    assert_ne!(before, SourceFingerprint::fast(&source)?);
+    assert_ne!(strong_before, SourceIdentity::sha256_file(&source)?);
 
-    assert_ne!(before, after);
-    assert_ne!(strong_before, strong_after);
-    Ok(())
-}
-
-#[test]
-fn sample_hint_matches_a_copied_source_but_stays_fast() -> Result<(), Box<dyn Error>> {
-    let temporary = tempfile::tempdir()?;
-    let original = temporary.path().join("original.bin");
+    // Sample hints match across copied files while stripping inode/mtime metadata
     let copy = temporary.path().join("copy.bin");
-    fs::write(&original, b"same-content")?;
-    fs::copy(&original, &copy)?;
+    fs::copy(&source, &copy)?;
+    let orig_fp = SourceFingerprint::fast(&source)?;
+    let copy_fp = SourceFingerprint::fast(&copy)?;
+    let hint = orig_fp.sample_hint();
+    assert_ne!(orig_fp, copy_fp);
+    assert_eq!(hint, copy_fp.sample_hint());
+    assert_eq!(
+        (hint.device_id, hint.file_id, hint.modified, hint.changed),
+        (None, None, None, None)
+    );
 
-    let original_fingerprint = SourceFingerprint::fast(&original)?;
-    let copy_fingerprint = SourceFingerprint::fast(&copy)?;
-    let hint = original_fingerprint.sample_hint();
-
-    assert_ne!(original_fingerprint, copy_fingerprint);
-    assert_eq!(hint, copy_fingerprint.sample_hint());
-    assert_eq!(hint.device_id, None);
-    assert_eq!(hint.file_id, None);
-    assert_eq!(hint.modified, None);
-    assert_eq!(hint.changed, None);
-    Ok(())
-}
-
-#[test]
-fn stage_keys_include_algorithm_policy_and_dependencies() -> Result<(), Box<dyn Error>> {
-    let source = source_identity()?;
-    let dependency = stage_key("source-ingestion")?;
+    // Stage keys vary with algorithm, policy, and dependencies, and reject malformed digests
+    let src_id = source_identity()?;
+    let dep = stage_key("source-ingestion")?;
     let first = StageKey::new(
         "flow-analysis",
         1,
         "algorithm-a",
         &json!({"strict": true}),
-        &source,
-        std::slice::from_ref(&dependency),
+        &src_id,
+        std::slice::from_ref(&dep),
     )?;
-    let algorithm_change = StageKey::new(
-        "flow-analysis",
-        1,
-        "algorithm-b",
-        &json!({"strict": true}),
-        &source,
-        std::slice::from_ref(&dependency),
-    )?;
-    let policy_change = StageKey::new(
-        "flow-analysis",
-        1,
-        "algorithm-a",
-        &json!({"strict": false}),
-        &source,
-        std::slice::from_ref(&dependency),
-    )?;
-    let dependency_change = StageKey::new(
-        "flow-analysis",
-        1,
-        "algorithm-a",
-        &json!({"strict": true}),
-        &source,
-        &[stage_key("different-source-ingestion")?],
-    )?;
-
-    assert_ne!(first, algorithm_change);
-    assert_ne!(first, policy_change);
-    assert_ne!(first, dependency_change);
-    Ok(())
-}
-
-#[test]
-fn stage_keys_reject_malformed_source_digests() {
-    let source = SourceIdentity::Sha256("not-a-digest".to_owned());
-
+    assert_ne!(
+        first,
+        StageKey::new(
+            "flow-analysis",
+            1,
+            "algorithm-b",
+            &json!({"strict": true}),
+            &src_id,
+            std::slice::from_ref(&dep)
+        )?
+    );
+    assert_ne!(
+        first,
+        StageKey::new(
+            "flow-analysis",
+            1,
+            "algorithm-a",
+            &json!({"strict": false}),
+            &src_id,
+            std::slice::from_ref(&dep)
+        )?
+    );
+    assert_ne!(
+        first,
+        StageKey::new(
+            "flow-analysis",
+            1,
+            "algorithm-a",
+            &json!({"strict": true}),
+            &src_id,
+            &[stage_key("different-source-ingestion")?]
+        )?
+    );
     assert!(matches!(
-        StageKey::new("stage", 1, "algorithm", &json!({}), &source, &[]),
+        StageKey::new(
+            "stage",
+            1,
+            "algorithm",
+            &json!({}),
+            &SourceIdentity::Sha256("not-a-digest".to_owned()),
+            &[]
+        ),
         Err(CacheError::InvalidInput(_))
     ));
+    Ok(())
 }
 
 #[test]
-fn partial_entries_are_not_reused_as_complete_results() -> Result<(), Box<dyn Error>> {
+fn entry_lookup_policies_round_trip_empty_and_corruption() -> crate::support::TestResult {
     let temporary = tempfile::tempdir()?;
     let cache = cache_at(temporary.path(), 1024)?;
-    let key = stage_key("candidate-search")?;
-    let lease = cache.lease(&key)?;
-    fs::write(lease.directory().join("partial.json"), b"[]")?;
-    let entry = lease.commit(StageStatus::Partial, json!({"found": 0}))?;
-    drop(entry);
 
-    assert!(cache.lookup(&key, CacheReadPolicy::CompleteOnly)?.is_none());
+    // Partial entries are only visible under AllowPartial
+    let partial_key = stage_key("candidate-search")?;
+    let lease = cache.lease(&partial_key)?;
+    fs::write(lease.directory().join("partial.json"), b"[]")?;
+    drop(lease.commit(StageStatus::Partial, json!({"found": 0}))?);
+    assert!(
+        cache
+            .lookup(&partial_key, CacheReadPolicy::CompleteOnly)?
+            .is_none()
+    );
     let partial = cache
-        .lookup(&key, CacheReadPolicy::AllowPartial)?
+        .lookup(&partial_key, CacheReadPolicy::AllowPartial)?
         .ok_or_else(|| missing("partial entry should remain available for resume"))?;
     assert_eq!(partial.status(), StageStatus::Partial);
-    Ok(())
-}
+    drop(partial);
 
-#[test]
-fn completed_entries_round_trip_metadata_and_relative_files() -> Result<(), Box<dyn Error>> {
-    let temporary = tempfile::tempdir()?;
-    let cache = cache_at(temporary.path(), 1024)?;
+    // Empty complete entries remain terminal cache hits
+    let empty_key = stage_key("empty-result")?;
+    drop(
+        cache
+            .lease(&empty_key)?
+            .commit(StageStatus::Complete, json!({"matches": 0}))?,
+    );
+    let cached = cache
+        .lookup(&empty_key, CacheReadPolicy::CompleteOnly)?
+        .ok_or_else(|| missing("complete empty result should be a cache hit"))?;
+    assert_eq!(
+        (cached.status(), cached.metadata().get("matches")),
+        (StageStatus::Complete, Some(&Value::from(0)))
+    );
+    drop(cached);
+
+    // Completed entries round-trip metadata/files and report on-disk corruption
+    let temp2 = tempfile::tempdir()?;
+    let fresh = cache_at(temp2.path(), 1024)?;
     let key = stage_key("validated-result")?;
-    let directory = write_entry(&cache, &key, b"stable-result")?;
-
-    let entry = cache
+    let directory = write_entry(&fresh, &key, b"stable-result")?;
+    let entry = fresh
         .lookup(&key, CacheReadPolicy::CompleteOnly)?
         .ok_or_else(|| missing("complete entry should be reusable"))?;
-    assert_eq!(entry.status(), StageStatus::Complete);
-    assert_eq!(entry.metadata().get("items"), Some(&Value::from(1)));
+    assert_eq!(
+        (entry.status(), entry.metadata().get("items")),
+        (StageStatus::Complete, Some(&Value::from(1)))
+    );
     assert_eq!(fs::read(directory.join("result.bin"))?, b"stable-result");
-    let stats = cache.stats()?;
-    assert_eq!(stats.entries, 1);
-    assert_eq!(stats.entry_bytes, u64::try_from(b"stable-result".len())?);
+    let stats = fresh.stats()?;
+    assert_eq!(
+        (stats.entries, stats.entry_bytes),
+        (1, u64::try_from(b"stable-result".len())?)
+    );
+    drop(entry);
+
+    fs::write(directory.join("result.bin"), b"short")?;
+    assert!(matches!(
+        fresh.lookup(&key, CacheReadPolicy::CompleteOnly),
+        Err(CacheError::CorruptEntry(_))
+    ));
     Ok(())
 }
 
 #[test]
-fn committing_a_new_entry_evicts_the_oldest_unpinned_entry_automatically()
--> Result<(), Box<dyn Error>> {
-    let temporary = tempfile::tempdir()?;
-    let cache = cache_at(temporary.path(), 3)?;
+fn quota_eviction_oversized_and_pinned_commit_rules() -> crate::support::TestResult {
+    // 1. Committing a new entry evicts the oldest unpinned entry automatically
+    let temp = tempfile::tempdir()?;
+    let cache = cache_at(temp.path(), 3)?;
     let oldest_key = stage_key("automatic-lru-oldest")?;
     let newest_key = stage_key("automatic-lru-newest")?;
-    let oldest_directory = write_entry(&cache, &oldest_key, b"old")?;
-    thread::sleep(Duration::from_millis(2));
-
-    let newest_directory = write_entry(&cache, &newest_key, b"new")?;
-
-    assert!(!oldest_directory.exists());
-    assert!(newest_directory.is_dir());
+    let oldest_dir = write_entry(&cache, &oldest_key, b"old")?;
+    open_db(temp.path())?.execute(
+        "UPDATE entries SET accessed_ns = 1 WHERE key = ?1",
+        [oldest_key.as_str()],
+    )?;
+    let newest_dir = write_entry(&cache, &newest_key, b"new")?;
+    assert!(!oldest_dir.exists() && newest_dir.is_dir());
     let stats = cache.stats()?;
-    assert_eq!(stats.entries, 1);
-    assert_eq!(stats.entry_bytes, cache.max_bytes());
-    assert_eq!(stats.over_limit_bytes, 0);
-    Ok(())
-}
+    assert_eq!(
+        (stats.entries, stats.entry_bytes, stats.over_limit_bytes),
+        (1, cache.max_bytes(), 0)
+    );
 
-#[test]
-fn committing_an_oversized_stage_is_rejected_without_retaining_it() -> Result<(), Box<dyn Error>> {
-    let temporary = tempfile::tempdir()?;
-    let cache = cache_at(temporary.path(), 2)?;
-    let key = stage_key("oversized-stage")?;
-    let lease = cache.lease(&key)?;
+    // 2. Oversized stage is rejected and staging directory cleaned up
+    let temp2 = tempfile::tempdir()?;
+    let small = cache_at(temp2.path(), 2)?;
+    let lease = small.lease(&stage_key("oversized-stage")?)?;
     let staging_path = lease.directory().to_path_buf();
     fs::write(staging_path.join("result.bin"), b"three")?;
-
     assert!(matches!(
         lease.commit(StageStatus::Complete, json!({})),
         Err(CacheError::QuotaExceeded {
             limit_bytes: 2,
-            required_bytes: 5,
+            required_bytes: 5
         })
     ));
     assert!(!staging_path.exists());
-    assert_eq!(cache.stats()?.entry_bytes, 0);
-    Ok(())
-}
+    assert_eq!(small.stats()?.entry_bytes, 0);
 
-#[test]
-fn committing_rejects_growth_when_existing_entries_are_pinned() -> Result<(), Box<dyn Error>> {
-    let temporary = tempfile::tempdir()?;
-    let cache = cache_at(temporary.path(), 3)?;
+    // 3. Pinned entry blocks incoming commit exceeding quota
+    let temp3 = tempfile::tempdir()?;
+    let pinned_cache = cache_at(temp3.path(), 3)?;
     let pinned_key = stage_key("pinned-entry")?;
     let incoming_key = stage_key("quota-blocked-entry")?;
-    let pinned_directory = {
-        let lease = cache.lease(&pinned_key)?;
+    let pinned = {
+        let lease = pinned_cache.lease(&pinned_key)?;
         fs::write(lease.directory().join("result.bin"), b"old")?;
         lease.commit(StageStatus::Complete, json!({}))?
     };
-    let lease = cache.lease(&incoming_key)?;
-    fs::write(lease.directory().join("result.bin"), b"new")?;
-
+    let incoming = pinned_cache.lease(&incoming_key)?;
+    fs::write(incoming.directory().join("result.bin"), b"new")?;
     assert!(matches!(
-        lease.commit(StageStatus::Complete, json!({})),
+        incoming.commit(StageStatus::Complete, json!({})),
         Err(CacheError::QuotaExceeded { .. })
     ));
-    assert!(pinned_directory.directory().join("result.bin").is_file());
-    assert_eq!(cache.stats()?.entry_bytes, 3);
+    assert!(pinned.directory().join("result.bin").is_file());
+    assert_eq!(pinned_cache.stats()?.entry_bytes, 3);
     assert!(
-        cache
+        pinned_cache
             .lookup(&incoming_key, CacheReadPolicy::CompleteOnly)?
             .is_none()
     );
@@ -368,80 +406,31 @@ fn committing_rejects_growth_when_existing_entries_are_pinned() -> Result<(), Bo
 }
 
 #[test]
-fn complete_empty_results_remain_terminal_cache_hits() -> Result<(), Box<dyn Error>> {
-    let temporary = tempfile::tempdir()?;
-    let cache = cache_at(temporary.path(), 1024)?;
-    let key = stage_key("empty-result")?;
-    let lease = cache.lease(&key)?;
-    let entry = lease.commit(StageStatus::Complete, json!({"matches": 0}))?;
-    drop(entry);
-
-    let cached = cache
-        .lookup(&key, CacheReadPolicy::CompleteOnly)?
-        .ok_or_else(|| missing("complete empty result should be a cache hit"))?;
-    assert_eq!(cached.status(), StageStatus::Complete);
-    assert_eq!(cached.metadata().get("matches"), Some(&Value::from(0)));
-    Ok(())
-}
-
-#[test]
-fn missing_or_changed_entry_files_are_reported_as_corruption() -> Result<(), Box<dyn Error>> {
-    let temporary = tempfile::tempdir()?;
-    let cache = cache_at(temporary.path(), 1024)?;
-    let key = stage_key("validated-result")?;
-    let directory = write_entry(&cache, &key, b"original")?;
-    fs::write(directory.join("result.bin"), b"short")?;
-
+fn cache_schema_rejects_incompatible_and_unrecognized_databases() -> crate::support::TestResult {
+    let temp = tempfile::tempdir()?;
+    drop(cache_at(temp.path(), 1024)?);
+    open_db(temp.path())?.pragma_update(None, "user_version", 999_i64)?;
     assert!(matches!(
-        cache.lookup(&key, CacheReadPolicy::CompleteOnly),
-        Err(CacheError::CorruptEntry(_))
-    ));
-    Ok(())
-}
-
-#[test]
-fn cache_schema_rejects_an_incompatible_database_version() -> Result<(), Box<dyn Error>> {
-    let temporary = tempfile::tempdir()?;
-    let cache_root = temporary.path().join("cache");
-    let state_root = temporary.path().join("state");
-    drop(Cache::open_at(&cache_root, &state_root, 1024)?);
-    let database = rusqlite::Connection::open(state_root.join("cache.sqlite3"))?;
-    database.pragma_update(None, "user_version", 999_i64)?;
-    drop(database);
-
-    assert!(matches!(
-        Cache::open_at(cache_root, state_root, 1024),
+        cache_at(temp.path(), 1024),
         Err(CacheError::IncompatibleSchema(999))
     ));
-    Ok(())
-}
 
-#[test]
-fn version_zero_database_with_existing_tables_is_rejected_without_rewriting_it()
--> Result<(), Box<dyn Error>> {
-    let temporary = tempfile::tempdir()?;
-    let cache_root = temporary.path().join("cache");
-    let state_root = temporary.path().join("state");
-    fs::create_dir_all(&state_root)?;
-    let database_path = state_root.join("cache.sqlite3");
-    let database = rusqlite::Connection::open(&database_path)?;
-    database.execute("CREATE TABLE unrecognized_data (value TEXT)", [])?;
-    drop(database);
-
-    let Err(error) = Cache::open_at(&cache_root, &state_root, 1024) else {
+    let temp2 = tempfile::tempdir()?;
+    fs::create_dir_all(temp2.path().join("state"))?;
+    open_db(temp2.path())?.execute("CREATE TABLE unrecognized_data (value TEXT)", [])?;
+    let Err(error) = cache_at(temp2.path(), 1024) else {
         return Err("unversioned user tables must not be treated as a new cache".into());
     };
     assert!(matches!(&error, CacheError::IncompatibleDatabase));
     assert!(error.to_string().contains("unrecognized or incomplete"));
-    let database = rusqlite::Connection::open(&database_path)?;
-    let table_count: i64 = database.query_row(
+    let db = open_db(temp2.path())?;
+    let table_count: i64 = db.query_row(
         "SELECT count(*) FROM sqlite_master WHERE type = 'table' AND name = 'unrecognized_data'",
         [],
         |row| row.get(0),
     )?;
-    let version: i64 = database.pragma_query_value(None, "user_version", |row| row.get(0))?;
-    assert_eq!(table_count, 1);
-    assert_eq!(version, 0);
+    let version: i64 = db.pragma_query_value(None, "user_version", |row| row.get(0))?;
+    assert_eq!((table_count, version), (1, 0));
     Ok(())
 }
 
@@ -455,23 +444,17 @@ fn concurrent_processes_can_initialize_the_same_cache() -> Result<(), Box<dyn Er
     let state_root = temporary.path().join("state");
     let release = temporary.path().join("release-open");
     let mut children = Vec::with_capacity(PROCESS_COUNT);
-    let executable = std::env::current_exe()?;
-
     for index in 0..PROCESS_COUNT {
         let ready = temporary.path().join(format!("ready-{index}"));
-        let child = Command::new(&executable)
-            .args([
-                "--exact",
-                "cache::concurrent_cache_open_child",
-                "--nocapture",
-            ])
-            .env("L2_CACHE_OPEN_CACHE_ROOT", &cache_root)
-            .env("L2_CACHE_OPEN_STATE_ROOT", &state_root)
-            .env("L2_CACHE_OPEN_READY", &ready)
-            .env("L2_CACHE_OPEN_RELEASE", &release)
-            .stdout(Stdio::piped())
-            .stderr(Stdio::piped())
-            .spawn()?;
+        let child =
+            isolated_child::exact_ignored_command("job::cache::concurrent_cache_open_child")?
+                .env("L2_CACHE_OPEN_CACHE_ROOT", &cache_root)
+                .env("L2_CACHE_OPEN_STATE_ROOT", &state_root)
+                .env("L2_CACHE_OPEN_READY", &ready)
+                .env("L2_CACHE_OPEN_RELEASE", &release)
+                .stdout(Stdio::piped())
+                .stderr(Stdio::piped())
+                .spawn()?;
         children.push((ready, child));
     }
 
@@ -504,6 +487,7 @@ fn concurrent_processes_can_initialize_the_same_cache() -> Result<(), Box<dyn Er
 
 #[cfg(unix)]
 #[test]
+#[ignore = "spawned by concurrent_processes_can_initialize_the_same_cache"]
 fn concurrent_cache_open_child() -> Result<(), Box<dyn Error>> {
     let child_configuration = (
         std::env::var_os("L2_CACHE_OPEN_CACHE_ROOT"),
@@ -578,8 +562,8 @@ fn pruning_skips_live_reader_pins_then_evicts_oldest_unpinned_entries() -> Resul
     let oldest_key = stage_key("oldest-stage")?;
     let newest_key = stage_key("newest-stage")?;
     let oldest_directory = write_entry(&cache, &oldest_key, b"old")?;
-    thread::sleep(Duration::from_millis(2));
     let newest_directory = write_entry(&cache, &newest_key, b"new")?;
+    set_access_order(temporary.path(), &oldest_key, &newest_key)?;
     drop(cache.lookup(&newest_key, CacheReadPolicy::CompleteOnly)?);
     let oldest_pin = cache
         .lookup(&oldest_key, CacheReadPolicy::CompleteOnly)?
@@ -604,8 +588,9 @@ fn opening_cache_evicts_the_least_recently_used_unpinned_entry() -> Result<(), B
     let oldest_key = stage_key("least-recent-stage")?;
     let newest_key = stage_key("most-recent-stage")?;
     let oldest_directory = write_entry(&cache, &oldest_key, b"old")?;
-    thread::sleep(Duration::from_millis(2));
     let newest_directory = write_entry(&cache, &newest_key, b"new")?;
+    // Seed deterministic recency before lookup refreshes `oldest_key` to wall-clock time
+    set_access_order(temporary.path(), &oldest_key, &newest_key)?;
     drop(cache.lookup(&oldest_key, CacheReadPolicy::CompleteOnly)?);
 
     let tight_cache = cache_at(temporary.path(), 3)?;
@@ -833,7 +818,7 @@ fn oversized_cache_metadata_has_a_typed_size_error() -> Result<(), Box<dyn Error
 
 #[cfg(unix)]
 #[test]
-fn symlinked_roots_and_replaced_roots_are_rejected() -> Result<(), Box<dyn Error>> {
+fn symlinked_roots_replaced_roots_and_key_locks_are_rejected() -> crate::support::TestResult {
     use std::os::unix::fs::symlink;
 
     let temporary = tempfile::tempdir()?;
@@ -852,34 +837,27 @@ fn symlinked_roots_and_replaced_roots_are_rejected() -> Result<(), Box<dyn Error
     let state_root = temporary.path().join("state-root");
     let cache = Cache::open_at(&cache_root, &state_root, 1024)?;
     let key = stage_key("path-replacement")?;
-    let moved_cache = temporary.path().join("moved-cache");
-    fs::rename(&cache_root, &moved_cache)?;
+    fs::rename(&cache_root, temporary.path().join("moved-cache"))?;
     symlink(&actual_cache, &cache_root)?;
-
     assert!(matches!(cache.lease(&key), Err(CacheError::UnsafePath(_))));
-    Ok(())
-}
 
-#[cfg(unix)]
-#[test]
-fn symlinked_key_lock_is_rejected_without_opening_its_target() -> Result<(), Box<dyn Error>> {
-    use std::os::unix::fs::symlink;
-
-    let temporary = tempfile::tempdir()?;
-    let cache = cache_at(temporary.path(), 1024)?;
-    let key = stage_key("symlinked-lock")?;
-    let outside = temporary.path().join("outside.lock");
+    // Symlinked lock file is rejected without opening or modifying its target
+    let temp2 = tempfile::tempdir()?;
+    let lock_cache = cache_at(temp2.path(), 1024)?;
+    let lock_key = stage_key("symlinked-lock")?;
+    let outside = temp2.path().join("outside.lock");
     fs::write(&outside, b"outside-data")?;
     symlink(
         &outside,
-        temporary
+        temp2
             .path()
-            .join("state")
-            .join("locks")
-            .join(format!("{}.lock", key.as_str())),
+            .join("state/locks")
+            .join(format!("{}.lock", lock_key.as_str())),
     )?;
-
-    assert!(matches!(cache.lease(&key), Err(CacheError::UnsafePath(_))));
+    assert!(matches!(
+        lock_cache.lease(&lock_key),
+        Err(CacheError::UnsafePath(_))
+    ));
     assert_eq!(fs::read(outside)?, b"outside-data");
     Ok(())
 }

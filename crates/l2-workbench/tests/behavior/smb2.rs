@@ -1,230 +1,149 @@
+use crate::support::TestResult;
 use l2_workbench::{
-    behavior::{BehaviorConfig, BehaviorKind, analyze_case},
-    evidence::Case,
+    behavior::{BehaviorConfig, BehaviorKind, BehaviorReport, analyze_case},
+    evidence::{Case, EvidenceStatus, SourceRange},
     sha256,
 };
-use std::error::Error;
+use serde_json::json;
 
-#[test]
-fn smb2_file_times_field_ranges() -> Result<(), Box<dyn Error>> {
-    let message = smb2_file_basic_set()?;
+fn analyze_stream(stream: &[u8]) -> TestResult<(u64, BehaviorReport)> {
     let mut case = Case::new();
     let source = case.add_source(
         "generic-stream.bin",
         "stream",
-        u64::try_from(message.len())?,
-        &sha256(&message),
+        u64::try_from(stream.len())?,
+        &sha256(stream),
         None,
     )?;
-    let run = add_tcp_run(&mut case, &message, &source)?;
-    let report = analyze_case(&case, &BehaviorConfig::default())?;
+    let stream_blob = case.add_blob(stream)?;
+    let run = case.add_node(
+        "tcp_byte_run",
+        Some(&stream_blob),
+        vec![SourceRange {
+            source,
+            packet: Some(1),
+            offset: 0,
+            length: u64::try_from(stream.len())?,
+        }],
+        json!({
+            "offset": 0,
+            "length": stream.len(),
+            "start_known": true,
+            "end_observed": true,
+            "generation_ambiguous": false,
+        }),
+    )?;
+    Ok((run, analyze_case(&case, &BehaviorConfig::default())?))
+}
+
+#[test]
+fn smb2_file_times_padded_offsets_and_negative_filetime() -> TestResult {
+    let message = smb2_file_basic_set()?;
+    let (run, report) = analyze_stream(&message)?;
     let finding = report
         .findings
         .iter()
-        .find(|finding| finding.kind == BehaviorKind::Smb2FileBasicInfoSetRequest)
+        .find(|f| f.kind == BehaviorKind::Smb2FileBasicInfoSetRequest)
         .ok_or("SMB2 SET_INFO candidate missing")?;
 
     assert_eq!(finding.node_ids, [run]);
+    for (ptr, expected) in [
+        ("/file_id", json!("000102030405060708090a0b0c0d0e0f")),
+        ("/operation_result", json!("unresolved")),
+        ("/timestamps/0/raw_ticks", json!(0)),
+        ("/timestamps/0/meaning", json!("no_change")),
+        ("/timestamps/1/raw_ticks", json!(111)),
+        ("/timestamps/1/meaning", json!("literal_time_request")),
+        ("/timestamps/3/raw_ticks", json!(u64::MAX)),
+        ("/timestamps/3/meaning", json!("disable_future_updates")),
+        ("/timestamps/1/stream_range/offset", json!(108)),
+        ("/timestamps/1/stream_range/length", json!(8)),
+    ] {
+        assert_eq!(finding.details.pointer(ptr), Some(&expected), "ptr {ptr}");
+    }
     assert_eq!(
-        finding.details.get("file_id"),
-        Some(&serde_json::json!("000102030405060708090a0b0c0d0e0f"))
-    );
-    assert_eq!(
-        finding.details.get("operation_result"),
-        Some(&serde_json::json!("unresolved"))
-    );
-    assert_eq!(
-        finding.details.pointer("/timestamps/0/raw_ticks"),
-        Some(&serde_json::json!(0))
-    );
-    assert_eq!(
-        finding.details.pointer("/timestamps/0/meaning"),
-        Some(&serde_json::json!("no_change"))
-    );
-    assert_eq!(
-        finding.details.pointer("/timestamps/1/raw_ticks"),
-        Some(&serde_json::json!(111))
-    );
-    assert_eq!(
-        finding.details.pointer("/timestamps/1/meaning"),
-        Some(&serde_json::json!("literal_time_request"))
-    );
-    assert_eq!(
-        finding.details.pointer("/timestamps/3/raw_ticks"),
-        Some(&serde_json::json!(u64::MAX))
-    );
-    assert_eq!(
-        finding.details.pointer("/timestamps/3/meaning"),
-        Some(&serde_json::json!("disable_future_updates"))
-    );
-    assert_eq!(
-        finding.details.pointer("/timestamps/1/stream_range/offset"),
-        Some(&serde_json::json!(108))
-    );
-    assert_eq!(
-        finding.details.pointer("/timestamps/1/stream_range/length"),
-        Some(&serde_json::json!(8))
-    );
-    assert_eq!(
-        finding.source_ranges.first().map(|range| range.packet),
+        finding.source_ranges.first().map(|r| r.packet),
         Some(Some(1))
     );
+
+    // Padded buffer updates both stream and source offsets
+    let mut padded = smb2_file_basic_set()?;
+    padded.splice(100..100, [0xaa, 0xbb, 0xcc, 0xdd]);
+    write_field(&mut padded, 3, &140_u8.to_be_bytes())?;
+    write_field(&mut padded, 76, &100_u16.to_le_bytes())?;
+    let (_, report) = analyze_stream(&padded)?;
+    let finding = report
+        .findings
+        .iter()
+        .find(|f| f.kind == BehaviorKind::Smb2FileBasicInfoSetRequest)
+        .ok_or("padded SMB2 SET_INFO candidate missing")?;
+    assert_eq!(
+        (
+            finding.details.pointer("/timestamps/1/stream_range/offset"),
+            finding
+                .details
+                .pointer("/timestamps/1/source_ranges/0/offset")
+        ),
+        (Some(&json!(112)), Some(&json!(112)))
+    );
+
+    // Negative FILETIME is not classified as a literal timestamp
+    let mut negative = smb2_file_basic_set()?;
+    write_field(&mut negative, 116, &(u64::MAX - 2).to_le_bytes())?;
+    let (_, report) = analyze_stream(&negative)?;
+    let finding = report
+        .findings
+        .iter()
+        .find(|f| f.kind == BehaviorKind::Smb2FileBasicInfoSetRequest)
+        .ok_or("negative FILETIME SMB2 SET_INFO candidate missing")?;
+    assert_eq!(
+        finding.details.pointer("/timestamps/2/meaning"),
+        Some(&json!("invalid_negative_time_request"))
+    );
     Ok(())
 }
 
 #[test]
-fn smb2_parser_inconsistent_netbios_frames() -> Result<(), Box<dyn Error>> {
+fn smb2_malformed_truncated_and_trailing_frames_report_unparsed_ranges() -> TestResult {
     let mut truncated = smb2_file_basic_set()?;
     truncated.pop();
-    let mut malformed = smb2_file_basic_set()?;
-    let length_byte = malformed.get_mut(3).ok_or("NetBIOS header is incomplete")?;
+    let mut bad_netbios = smb2_file_basic_set()?;
+    let length_byte = bad_netbios.get_mut(3).ok_or("NetBIOS header incomplete")?;
     *length_byte = length_byte.wrapping_add(1);
+    let mut bad_info = smb2_file_basic_set()?;
+    write_field(&mut bad_info, 72, &39_u32.to_le_bytes())?;
 
-    for bytes in [truncated, malformed] {
-        let mut case = Case::new();
-        let source = case.add_source(
-            "generic-stream.bin",
-            "stream",
-            u64::try_from(bytes.len())?,
-            &sha256(&bytes),
-            None,
-        )?;
-        let run = add_tcp_run(&mut case, &bytes, &source)?;
-        let report = analyze_case(&case, &BehaviorConfig::default())?;
-        assert!(report.findings.iter().all(|finding| {
-            finding.kind != BehaviorKind::Smb2FileBasicInfoSetRequest || finding.node_ids != [run]
+    for bytes in [truncated, bad_netbios, bad_info] {
+        let (run, report) = analyze_stream(&bytes)?;
+        assert!(report.findings.iter().all(|f| {
+            f.kind != BehaviorKind::Smb2FileBasicInfoSetRequest || f.node_ids != [run]
         }));
-        assert!(report.findings.iter().any(|finding| {
-            finding.kind == BehaviorKind::Smb2UnparsedRange
-                && finding.status == l2_workbench::evidence::EvidenceStatus::Unresolved
-                && finding.node_ids == [run]
+        assert!(report.findings.iter().any(|f| {
+            f.kind == BehaviorKind::Smb2UnparsedRange
+                && f.status == EvidenceStatus::Unresolved
+                && f.node_ids == [run]
         }));
     }
-    Ok(())
-}
 
-#[test]
-fn smb2_parser_frame_valid_message() -> Result<(), Box<dyn Error>> {
-    let mut bytes = smb2_file_basic_set()?;
-    let frame_offset = bytes.len();
-    bytes.extend_from_slice(&[0x7f, 0x55]);
-    let mut case = Case::new();
-    let source = case.add_source(
-        "generic-stream.bin",
-        "stream",
-        u64::try_from(bytes.len())?,
-        &sha256(&bytes),
-        None,
-    )?;
-    let run = add_tcp_run(&mut case, &bytes, &source)?;
-
-    let report = analyze_case(&case, &BehaviorConfig::default())?;
-
+    // Trailing partial frame after a valid SMB2 message is reported at exact stream offset
+    let mut trailing = smb2_file_basic_set()?;
+    let frame_offset = trailing.len();
+    trailing.extend_from_slice(&[0x7f, 0x55]);
+    let (run, report) = analyze_stream(&trailing)?;
     let unparsed = report
         .findings
         .iter()
-        .find(|finding| finding.kind == BehaviorKind::Smb2UnparsedRange)
+        .find(|f| f.kind == BehaviorKind::Smb2UnparsedRange)
         .ok_or("trailing partial frame was not reported")?;
     assert_eq!(unparsed.node_ids, [run]);
     assert_eq!(
         unparsed.details.get("stream_range"),
-        Some(&serde_json::json!({"offset":frame_offset,"length":2}))
+        Some(&json!({"offset": frame_offset, "length": 2}))
     );
     Ok(())
 }
 
-#[test]
-fn malformed_file_info_visible_unresolved() -> Result<(), Box<dyn Error>> {
-    let mut bytes = smb2_file_basic_set()?;
-    write_field(&mut bytes, 72, &39_u32.to_le_bytes())?;
-    let mut case = Case::new();
-    let source = case.add_source(
-        "generic-stream.bin",
-        "stream",
-        u64::try_from(bytes.len())?,
-        &sha256(&bytes),
-        None,
-    )?;
-    let run = add_tcp_run(&mut case, &bytes, &source)?;
-
-    let report = analyze_case(&case, &BehaviorConfig::default())?;
-
-    assert!(report.findings.iter().any(|finding| {
-        finding.kind == BehaviorKind::Smb2UnparsedRange
-            && finding.status == l2_workbench::evidence::EvidenceStatus::Unresolved
-            && finding.node_ids == [run]
-    }));
-    assert!(report.findings.iter().all(|finding| {
-        finding.kind != BehaviorKind::Smb2FileBasicInfoSetRequest || finding.node_ids != [run]
-    }));
-    Ok(())
-}
-
-#[test]
-fn padded_file_actual_stream_offset() -> Result<(), Box<dyn Error>> {
-    let mut bytes = smb2_file_basic_set()?;
-    bytes.splice(100..100, [0xaa, 0xbb, 0xcc, 0xdd]);
-    write_field(&mut bytes, 3, &140_u8.to_be_bytes())?;
-    write_field(&mut bytes, 76, &100_u16.to_le_bytes())?;
-    let mut case = Case::new();
-    let source = case.add_source(
-        "generic-stream.bin",
-        "stream",
-        u64::try_from(bytes.len())?,
-        &sha256(&bytes),
-        None,
-    )?;
-    add_tcp_run(&mut case, &bytes, &source)?;
-
-    let report = analyze_case(&case, &BehaviorConfig::default())?;
-
-    let finding = report
-        .findings
-        .iter()
-        .find(|finding| finding.kind == BehaviorKind::Smb2FileBasicInfoSetRequest)
-        .ok_or("SMB2 SET_INFO candidate missing")?;
-    assert_eq!(
-        finding.details.pointer("/timestamps/1/stream_range/offset"),
-        Some(&serde_json::json!(112))
-    );
-    assert_eq!(
-        finding
-            .details
-            .pointer("/timestamps/1/source_ranges/0/offset"),
-        Some(&serde_json::json!(112))
-    );
-    Ok(())
-}
-
-#[test]
-fn negative_filetime_not_literal_timestamps() -> Result<(), Box<dyn Error>> {
-    let mut bytes = smb2_file_basic_set()?;
-    write_field(&mut bytes, 116, &(u64::MAX - 2).to_le_bytes())?;
-    let mut case = Case::new();
-    let source = case.add_source(
-        "generic-stream.bin",
-        "stream",
-        u64::try_from(bytes.len())?,
-        &sha256(&bytes),
-        None,
-    )?;
-    add_tcp_run(&mut case, &bytes, &source)?;
-
-    let report = analyze_case(&case, &BehaviorConfig::default())?;
-
-    let finding = report
-        .findings
-        .iter()
-        .find(|finding| finding.kind == BehaviorKind::Smb2FileBasicInfoSetRequest)
-        .ok_or("SMB2 SET_INFO candidate missing")?;
-    assert_eq!(
-        finding.details.pointer("/timestamps/2/meaning"),
-        Some(&serde_json::json!("invalid_negative_time_request"))
-    );
-    Ok(())
-}
-
-fn smb2_file_basic_set() -> Result<Vec<u8>, Box<dyn Error>> {
+fn smb2_file_basic_set() -> TestResult<Vec<u8>> {
     let mut smb = vec![0; 64 + 32 + 40];
     write_field(&mut smb, 0, b"\xfeSMB")?;
     write_field(&mut smb, 4, &64_u16.to_le_bytes())?;
@@ -236,16 +155,16 @@ fn smb2_file_basic_set() -> Result<Vec<u8>, Box<dyn Error>> {
     write_field(&mut smb, 68, &40_u32.to_le_bytes())?;
     write_field(&mut smb, 72, &96_u16.to_le_bytes())?;
     for index in 0..16 {
-        let byte = smb
-            .get_mut(80 + index)
-            .ok_or("file id fixture is too short")?;
+        let byte = smb.get_mut(80 + index).ok_or("file id fixture too short")?;
         *byte = u8::try_from(index)?;
     }
-    let timestamps = [0, 111, 222, u64::MAX];
-    let buffer = smb
-        .get_mut(96..128)
-        .ok_or("timestamp fixture is too short")?;
-    for (target, timestamp) in buffer.as_chunks_mut::<8>().0.iter_mut().zip(timestamps) {
+    let buffer = smb.get_mut(96..128).ok_or("timestamp fixture too short")?;
+    for (target, timestamp) in buffer
+        .as_chunks_mut::<8>()
+        .0
+        .iter_mut()
+        .zip([0, 111, 222, u64::MAX])
+    {
         target.copy_from_slice(&timestamp.to_le_bytes());
     }
     let mut frame = vec![0, 0, 0, u8::try_from(smb.len())?];
@@ -253,34 +172,11 @@ fn smb2_file_basic_set() -> Result<Vec<u8>, Box<dyn Error>> {
     Ok(frame)
 }
 
-fn write_field(bytes: &mut [u8], offset: usize, value: &[u8]) -> Result<(), Box<dyn Error>> {
-    let end = offset
-        .checked_add(value.len())
-        .ok_or("fixture offset overflow")?;
-    let target = bytes
+fn write_field(bytes: &mut [u8], offset: usize, value: &[u8]) -> TestResult {
+    let end = offset.checked_add(value.len()).ok_or("offset overflow")?;
+    bytes
         .get_mut(offset..end)
-        .ok_or("fixture field is out of bounds")?;
-    target.copy_from_slice(value);
+        .ok_or("fixture field is out of bounds")?
+        .copy_from_slice(value);
     Ok(())
-}
-
-fn add_tcp_run(case: &mut Case, stream: &[u8], source: &str) -> Result<u64, Box<dyn Error>> {
-    let stream_blob = case.add_blob(stream)?;
-    Ok(case.add_node(
-        "tcp_byte_run",
-        Some(&stream_blob),
-        vec![l2_workbench::evidence::SourceRange {
-            source: source.to_owned(),
-            packet: Some(1),
-            offset: 0,
-            length: u64::try_from(stream.len())?,
-        }],
-        serde_json::json!({
-            "offset": 0,
-            "length": stream.len(),
-            "start_known": true,
-            "end_observed": true,
-            "generation_ambiguous": false,
-        }),
-    )?)
 }

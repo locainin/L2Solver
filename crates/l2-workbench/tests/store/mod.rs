@@ -1,62 +1,23 @@
-#[path = "reconstruction/ipv4.rs"]
-mod ipv4;
+use crate::support::{
+    captures as support, cooked as cooked_fixture, fragment as fragments, tcp as frames,
+};
 
-#[path = "reconstruction/fragment.rs"]
-mod fragments;
-
-#[path = "reconstruction/tcp.rs"]
-mod frames;
-
-#[path = "store/collection.rs"]
-mod collection;
-
-#[path = "../../../tests/fixtures/cooked.rs"]
-mod cooked_fixture;
-
-#[path = "store/cooked.rs"]
-mod cooked;
-
-#[path = "store/cache.rs"]
 mod cache;
-
-#[path = "store/integrity.rs"]
-mod integrity;
-
-#[path = "store/retained.rs"]
-mod retained;
-
-#[path = "store/link_types.rs"]
-mod link_types;
-
-#[path = "store/dns_relationships.rs"]
+mod collection;
+mod cooked;
 mod dns_relationships;
-
-#[path = "store/flow_frames.rs"]
 mod flow_frames;
-
-#[path = "store/multi_flow.rs"]
-mod multi_flow;
-
-#[path = "store/perf.rs"]
-mod perf;
-
-#[path = "store/memory.rs"]
+mod integrity;
+mod link_types;
 mod memory;
-
-#[path = "store/scopes.rs"]
+mod multi_flow;
+mod perf;
+mod retained;
 mod scopes;
-
-#[path = "store/selection_budget.rs"]
 mod selection_budget;
-
-#[path = "store/sparse.rs"]
+mod shared;
 mod sparse;
-
-#[path = "store/truncated.rs"]
 mod truncated;
-
-#[path = "store/support.rs"]
-mod support;
 
 use l2_capture::CapturedFrame;
 use l2_workbench::{
@@ -75,15 +36,14 @@ use std::{
 };
 use support::capture;
 
-pub(crate) type TestResult = Result<(), Box<dyn Error>>;
-
-pub(crate) fn temp_store() -> Result<(tempfile::TempDir, Store), Box<dyn Error>> {
+pub use crate::support::TestResult;
+pub fn temp_store() -> Result<(tempfile::TempDir, Store), Box<dyn Error>> {
     let dir = tempfile::tempdir()?;
     let store = Store::create(dir.path(), Options::default())?;
     Ok((dir, store))
 }
 
-pub(crate) fn ingest_frames(
+pub fn ingest_frames(
     store: &mut Store,
     name: &str,
     frames: &[CapturedFrame],
@@ -91,25 +51,25 @@ pub(crate) fn ingest_frames(
     store.ingest(name, Cursor::new(capture(frames)?))
 }
 
-pub(crate) fn open_db(dir: &Path) -> Result<Connection, Box<dyn Error>> {
+pub fn open_db(dir: &Path) -> Result<Connection, Box<dyn Error>> {
     Ok(Connection::open(dir.join("index.sqlite"))?)
 }
 
-pub(crate) fn flow_id(store: &Store, source: &str, packet: u32) -> Result<i64, Box<dyn Error>> {
+pub fn flow_id(store: &Store, source: &str, packet: u32) -> Result<i64, Box<dyn Error>> {
     store
         .packet(source, packet)?
         .flow
         .ok_or_else(|| "packet has no indexed flow".into())
 }
 
-pub(crate) fn source_pcap_path(dir: &Path, source_id: &str) -> Result<PathBuf, Box<dyn Error>> {
+pub fn source_pcap_path(dir: &Path, source_id: &str) -> Result<PathBuf, Box<dyn Error>> {
     let digest = source_id
         .strip_prefix("sha256:")
         .ok_or("source identity lacks sha256 prefix")?;
     Ok(dir.join("sources").join(format!("{digest}.pcap")))
 }
 
-pub(crate) fn pcapng_single(
+pub fn pcapng_single(
     frame: &CapturedFrame,
     report: Option<l2_pcap::CollectionReport>,
 ) -> Result<Vec<u8>, Box<dyn Error>> {
@@ -138,7 +98,7 @@ pub(crate) fn pcapng_single(
     Ok(writer.into_inner())
 }
 
-pub(crate) fn classic_with_link(
+pub fn classic_with_link(
     link_type: u16,
     seconds: u32,
     frames: &[CapturedFrame],
@@ -157,7 +117,7 @@ pub(crate) fn classic_with_link(
     Ok(bytes)
 }
 
-pub(crate) fn collect_relationships(
+pub fn collect_relationships(
     store: &Store,
     max: Option<u64>,
 ) -> Result<Vec<Relationship>, Box<dyn Error>> {
@@ -169,7 +129,7 @@ pub(crate) fn collect_relationships(
     Ok(out)
 }
 
-pub(crate) fn collect_flows(store: &Store) -> Result<Vec<Flow>, Box<dyn Error>> {
+pub fn collect_flows(store: &Store) -> Result<Vec<Flow>, Box<dyn Error>> {
     let mut out = Vec::new();
     store.visit_flows(0, None, |flow| {
         out.push(flow);
@@ -178,14 +138,14 @@ pub(crate) fn collect_flows(store: &Store) -> Result<Vec<Flow>, Box<dyn Error>> 
     Ok(out)
 }
 
-pub(crate) fn find_node<'a>(case: &'a Case, kind: &str) -> Result<&'a Node, Box<dyn Error>> {
+pub fn find_node<'a>(case: &'a Case, kind: &str) -> Result<&'a Node, Box<dyn Error>> {
     case.nodes()
         .iter()
         .find(|node| node.kind == kind)
         .ok_or_else(|| format!("missing {kind} node").into())
 }
 
-pub(crate) fn verify_selection(
+pub fn verify_selection(
     case: &Case,
 ) -> Result<(&Node, IndexFlowSelectionVerification), Box<dyn Error>> {
     let node = find_node(case, "index_flow_selection")?;
@@ -193,7 +153,7 @@ pub(crate) fn verify_selection(
     Ok((node, report))
 }
 
-pub(crate) fn packet_records(case: &Case) -> Vec<u64> {
+pub fn packet_records(case: &Case) -> Vec<u64> {
     case.nodes()
         .iter()
         .filter(|node| node.kind == "packet")
@@ -205,7 +165,7 @@ pub(crate) fn packet_records(case: &Case) -> Vec<u64> {
         .collect()
 }
 
-pub(crate) fn udp(reverse: bool, payload: &[u8]) -> Result<CapturedFrame, Box<dyn Error>> {
+pub fn udp(reverse: bool, payload: &[u8]) -> Result<CapturedFrame, Box<dyn Error>> {
     let (src, dst) = if reverse {
         (53_u16, 44_000_u16)
     } else {
@@ -231,7 +191,7 @@ pub(crate) fn udp(reverse: bool, payload: &[u8]) -> Result<CapturedFrame, Box<dy
     Ok(CapturedFrame::new(bytes, frame.metadata().clone())?)
 }
 
-pub(crate) fn dns(response: bool) -> Vec<u8> {
+pub fn dns(response: bool) -> Vec<u8> {
     let mut bytes = vec![0, 7];
     bytes.extend_from_slice(&if response { 0x8180_u16 } else { 0x0100 }.to_be_bytes());
     bytes.extend_from_slice(&[0, 1, 0, u8::from(response), 0, 0, 0, 0]);
@@ -242,7 +202,7 @@ pub(crate) fn dns(response: bool) -> Vec<u8> {
     bytes
 }
 
-pub(crate) fn vlan(frame: &CapturedFrame, vid: u16) -> Result<CapturedFrame, Box<dyn Error>> {
+pub fn vlan(frame: &CapturedFrame, vid: u16) -> Result<CapturedFrame, Box<dyn Error>> {
     let mut bytes = frame
         .bytes()
         .get(..12)

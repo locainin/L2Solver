@@ -1,18 +1,15 @@
 use std::{
-    error::Error,
     fs::File,
     io::{self, Cursor, Read, Seek, SeekFrom, Write},
 };
 
 use super::image_support::structural_png;
+use crate::support::{FailedRead, TestResult};
 use l2_workbench::artifact::{
     FileRange, PNG_SIGNATURE, PngError, PngLimits, PngRangeChunk, PngReadError, parse_png,
     parse_png_from_reader, parse_png_from_reader_with_memory,
 };
 use l2_workbench::job::{MemoryBudget, MemoryClass, MemoryError};
-
-type TestResult = Result<(), Box<dyn Error>>;
-
 #[test]
 fn png_chunk_metadata_uses_the_shared_live_memory_lease() -> TestResult {
     let bytes = structural_png(&[])?;
@@ -148,15 +145,6 @@ fn streaming_png_and_slice_parser_share_chunk_boundaries_and_errors() -> TestRes
 
 #[test]
 fn streaming_png_propagates_underlying_read_errors() {
-    struct FailedRead;
-    impl Read for FailedRead {
-        fn read(&mut self, _: &mut [u8]) -> io::Result<usize> {
-            Err(io::Error::new(
-                io::ErrorKind::PermissionDenied,
-                "read failed",
-            ))
-        }
-    }
     assert!(matches!(
         parse_png_from_reader(&mut FailedRead, 64, PngLimits::default()),
         Err(PngReadError::Io(e)) if e.kind() == io::ErrorKind::PermissionDenied

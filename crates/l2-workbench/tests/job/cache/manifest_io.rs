@@ -7,6 +7,7 @@ use serde_json::json;
 use std::{error::Error, fs, path::Path};
 
 #[test]
+#[ignore = "spawned by manifest_read_resource_failures_remain_typed_io_errors"]
 fn manifest_lookup_with_injected_failure_child() -> Result<(), Box<dyn Error>> {
     let Some(base) = std::env::var_os("L2_TEST_MANIFEST_IO_ROOT") else {
         return Ok(());
@@ -57,7 +58,8 @@ fn manifest_read_resource_failures_remain_typed_io_errors() -> Result<(), Box<dy
             &trace_path,
             Some(path),
             &["-e", &trace, "-e", &injection],
-            "cache::manifest_io::manifest_lookup_with_injected_failure_child",
+            "job::cache::manifest_io::manifest_lookup_with_injected_failure_child",
+            super::ChildTestKind::Ignored,
             "L2_TEST_MANIFEST_IO_ROOT",
             temporary.path(),
         )?

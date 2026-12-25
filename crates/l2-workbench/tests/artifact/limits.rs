@@ -1,10 +1,8 @@
 use l2_workbench::artifact::{self, ArtifactError, MAX_REFERENCES};
-use std::error::Error;
 
 use super::support::{minimal_pe, put_u32};
 
-type TestResult = Result<(), Box<dyn Error>>;
-
+use crate::support::TestResult;
 #[test]
 fn pe_import_descriptor_exact_quota_and_text_budget() -> TestResult {
     let section = 0x98 + 224;

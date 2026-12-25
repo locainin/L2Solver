@@ -1,7 +1,6 @@
-#[path = "../../../../tests/fixtures/truncated_tcp.rs"]
-mod fixture;
+use crate::support::truncated_tcp as fixture;
 
-use crate::{TestResult, first_stream, run_frames};
+use super::{TestResult, first_stream, run_frames};
 use l2_capture::CapturedFrame;
 
 fn partial_tcp_header() -> TestResult<CapturedFrame> {

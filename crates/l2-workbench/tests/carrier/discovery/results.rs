@@ -226,6 +226,7 @@ fn store_schema_and_snapshot_isolation() -> TestResult {
 
     // Open store holds a snapshot lock that blocks concurrent writers
     let writer = open_db(dir.path())?;
+    writer.busy_timeout(std::time::Duration::ZERO)?;
     let sql = "UPDATE candidates SET payload = payload || ' ' WHERE candidate_id = 0";
     assert!(writer.execute(sql, []).is_err());
     assert_eq!(store.candidate(0)?.id, 0);

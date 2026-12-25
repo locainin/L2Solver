@@ -1,11 +1,9 @@
 use l2_workbench::artifact::{self, CanonicalPixelLayout, PngPixelDecodeError, PngPixelLimits};
 use png::{BitDepth, ColorType};
-use std::error::Error;
 
 use super::image_support::{encode_png, structural_png};
 
-type TestResult = Result<(), Box<dyn Error>>;
-
+use crate::support::TestResult;
 #[test]
 fn png_pixels_grayscale_palette_sources() -> TestResult {
     let gray = encode_png(

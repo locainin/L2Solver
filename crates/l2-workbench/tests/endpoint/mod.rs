@@ -24,22 +24,14 @@ use support::{
     strace_sendto_line, sysmon_event_xml, usn_record,
 };
 
-#[path = "endpoint/capture.rs"]
 mod capture;
-#[path = "endpoint/event_xml.rs"]
 mod event_xml;
 #[cfg(target_os = "linux")]
-#[path = "endpoint/isolation.rs"]
 mod isolation;
-#[path = "endpoint/strace.rs"]
 mod strace;
-#[path = "endpoint/support.rs"]
 mod support;
-#[path = "endpoint/trace_completeness.rs"]
 mod trace_completeness;
-#[path = "endpoint/trace_match.rs"]
 mod trace_match;
-#[path = "endpoint/trace_perf.rs"]
 mod trace_perf;
 
 #[test]
@@ -337,7 +329,7 @@ fn strace_correlate_io_captured_packets() -> TestResult {
             "trace=network",
             "--",
         ])
-        .args(["/usr/bin/python3", "-c", LOOPBACK_SCRIPT])
+        .args(["python3", "-c", LOOPBACK_SCRIPT])
         .arg(port.to_string())
         .output()?;
     assert!(output.status.success());

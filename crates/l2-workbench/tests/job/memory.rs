@@ -5,8 +5,7 @@ use std::thread;
 use std::time::Duration;
 use std::time::Instant;
 
-type TestResult = Result<(), Box<dyn Error + Send + Sync>>;
-
+use crate::support::SyncTestResult as TestResult;
 #[path = "memory/process_working_set.rs"]
 mod process_working_set;
 #[path = "memory/split.rs"]

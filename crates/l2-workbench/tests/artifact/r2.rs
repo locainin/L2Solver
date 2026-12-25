@@ -2,7 +2,6 @@ use l2_workbench::artifact::{
     self, AnalysisReceipt, ArtifactError, FunctionRejectionReason, MAX_R2_CODE_BYTES,
     MAX_R2_FUNCTION_BYTES,
 };
-use std::error::Error;
 
 use super::support::minimal_elf;
 
@@ -12,8 +11,7 @@ const XREFS: &[u8] =
     br#"[{"from":4194305,"addr":4194560,"type":"CALL","refname":"sym.imp.network_send"}]"#;
 const EMPTY: &[u8] = b"[]";
 
-type TestResult = Result<(), Box<dyn Error>>;
-
+use crate::support::TestResult;
 fn import_functions(bytes: &[u8], functions: &[u8]) -> Result<AnalysisReceipt, ArtifactError> {
     let hash = l2_workbench::sha256(bytes);
     artifact::import_r2_json(bytes, &hash, "6.2.2", EMPTY, functions, EMPTY, EMPTY)

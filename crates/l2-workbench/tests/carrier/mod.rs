@@ -20,16 +20,14 @@ use l2_workbench::{
 };
 use std::{
     cell::Cell,
-    error::Error,
     fs::File,
     io::{self, Cursor, Read, Seek, SeekFrom, Write},
     rc::Rc,
 };
 
-#[path = "carrier/discovery.rs"]
 mod discovery;
 
-type TestResult<T = ()> = Result<T, Box<dyn Error>>;
+pub use crate::support::TestResult;
 const CHUNK_BYTES: usize = 64 * 1024;
 
 struct ReadTrackingCursor {

@@ -4,38 +4,11 @@ use l2_workbench::protocol::{
     RecordInput, RecordLengthMeaning, RecordLimits, RecordSchema, assemble_record_groups,
     assemble_record_groups_from_inputs, parse_records, parse_records_with_limits,
 };
-use std::error::Error;
 
-type TestResult<T = ()> = Result<T, Box<dyn Error>>;
-
-const fn int_field(offset: usize, width: usize, byte_order: ByteOrder) -> IntegerField {
-    IntegerField {
-        offset,
-        width,
-        byte_order,
-    }
-}
-
-const fn counted_schema(id_w: usize, seq_w: usize, len_w: usize) -> RecordSchema {
-    let seq_o = id_w;
-    let len_o = id_w + seq_w;
-    RecordSchema {
-        records_offset: 1,
-        count: RecordCount::Field {
-            field: int_field(0, 1, ByteOrder::BigEndian),
-        },
-        identifier: ByteField {
-            offset: 0,
-            width: id_w,
-        },
-        sequence: int_field(seq_o, seq_w, ByteOrder::BigEndian),
-        length: int_field(len_o, len_w, ByteOrder::BigEndian),
-        data_offset: len_o + len_w,
-        length_meaning: RecordLengthMeaning::PayloadBytes,
-        sequence_base: 0,
-        terminal_sequence: None,
-    }
-}
+use crate::support::{
+    TestResult,
+    protocol::{counted_schema, int_field},
+};
 
 const fn counted_payload_schema() -> RecordSchema {
     counted_schema(2, 4, 4)

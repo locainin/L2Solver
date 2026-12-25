@@ -6,10 +6,8 @@ use l2_workbench::job::{
     RecoveryTransitionOutcome, RecoveryTransitionSample, RecoveryTransitionStage,
 };
 use serde_json::{Value, json};
-use std::error::Error;
 
-type TestResult<T = ()> = Result<T, Box<dyn Error>>;
-
+use crate::support::TestResult;
 const fn candidate_sample(candidate_index: u64) -> RecoveryCandidateSample {
     RecoveryCandidateSample {
         candidate_index,

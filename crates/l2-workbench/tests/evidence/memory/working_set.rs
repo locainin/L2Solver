@@ -1,4 +1,4 @@
-use crate::{TestResult, assert_mem_limit, bytes_node};
+use super::super::{TestResult, assert_mem_limit, bytes_node};
 use l2_workbench::{
     evidence::{Case, EvidenceError},
     job::{MemoryBudget, MemoryError},

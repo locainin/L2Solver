@@ -12,8 +12,7 @@ const CHILD_MODE: &str = "L2_TEST_ENDPOINT_NAMESPACE_CHILD";
 const PARENT_FDS: &str = "L2_TEST_ENDPOINT_PARENT_FDS";
 const PARENT_UID: &str = "L2_TEST_ENDPOINT_PARENT_UID";
 
-#[path = "../support/isolated_child.rs"]
-mod isolated_child;
+use crate::support::isolated_child;
 
 fn fixture_path() -> PathBuf {
     Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/endpoint/namespace.py")
@@ -88,7 +87,7 @@ fn assert_rejected(out: &Output, marker: &Path) {
 #[test]
 fn child_rejects_unproved_and_current_namespace() -> TestResult {
     let (dir, marker) = setup_fake_capture()?;
-    let out = isolated_child::exact_command("strace_correlate_io_captured_packets")?
+    let out = isolated_child::exact_command("endpoint::strace_correlate_io_captured_packets")?
         .env(CHILD_MODE, "1")
         .env_remove(PARENT_FDS)
         .env_remove(PARENT_UID)
@@ -109,7 +108,7 @@ fds = [os.open('/proc/self/ns/' + n, os.O_RDONLY) for n in ('user', 'mnt', 'net'
 for fd in fds: os.set_inheritable(fd, True)
 os.environ['L2_TEST_ENDPOINT_PARENT_FDS'] = ','.join(map(str, fds))
 os.environ['L2_TEST_ENDPOINT_PARENT_UID'] = str(os.getuid())
-os.execv(sys.argv[1], [sys.argv[1], '--exact', 'strace_correlate_io_captured_packets', '--nocapture'])
+os.execv(sys.argv[1], [sys.argv[1], '--exact', 'endpoint::strace_correlate_io_captured_packets', '--nocapture'])
 ";
     let out = Command::new("python3")
         .args(["-c", launcher])

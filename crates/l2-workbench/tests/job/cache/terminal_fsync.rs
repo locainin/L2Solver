@@ -23,6 +23,7 @@ pub(super) fn strace_available(directory: &Path) -> bool {
 }
 
 #[test]
+#[ignore = "spawned by terminal_fsync_failure_keeps_previous_entry_and_active_generation"]
 fn terminal_fsync_failure_child() -> Result<(), Box<dyn Error>> {
     let Some(base) = std::env::var_os("L2_TEST_TERMINAL_FSYNC_ROOT") else {
         return Ok(());
@@ -125,7 +126,8 @@ fn run_child(root: &Path, trace: &Path, fault: Option<usize>) -> Result<(), Box<
         trace,
         None,
         &extra,
-        "cache::terminal_fsync::terminal_fsync_failure_child",
+        "job::cache::terminal_fsync::terminal_fsync_failure_child",
+        super::ChildTestKind::Ignored,
         "L2_TEST_TERMINAL_FSYNC_ROOT",
         root,
     )?;

@@ -3,12 +3,10 @@ use l2_workbench::artifact::zip::{
     ZipArtifactReport, ZipEntryDataFailure, inspect_zip_at_depth,
     inspect_zip_at_depth_with_operation_budget, inspect_zip_with_limits,
 };
-use std::error::Error;
 
 use super::zip_support::{FixtureEntry, build_zip, deflate, zip64_count_archive};
 
-type TestResult = Result<(), Box<dyn Error>>;
-
+use crate::support::TestResult;
 fn has_omission(
     report: &ZipArtifactReport,
     reason: ZipArtifactOmissionReason,

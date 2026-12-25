@@ -1,45 +1,18 @@
-#[path = "reconstruction/ipv4.rs"]
-mod ipv4;
-
-#[path = "reconstruction/fragment.rs"]
-mod fragments;
-
-#[path = "reconstruction/tcp.rs"]
-mod frames;
-
-#[path = "store/support.rs"]
-mod support;
-
+use super::{fragments, frames, ingest_frames as ingest, temp_store, vlan};
+use crate::support::TestResult;
 use l2_capture::{
-    CaptureMetadata, CaptureTimestamp, CapturedFrame, InterfaceId, LinkType, TimestampResolution,
+    CaptureMetadata, CaptureTimestamp, CapturedFrame, LinkType, TimestampResolution,
     TimestampSource,
 };
 use l2_pcap::{InterfaceConfig, PcapNgWriter};
 use l2_workbench::store::{
-    IngestReceipt, Options, SharedFactKind, SharedGroup, SharedGroupCursor, SharedOccurrence,
-    SharedOccurrenceCursor, SharedWarning, Store,
+    SharedFactKind, SharedGroup, SharedGroupCursor, SharedOccurrence, SharedOccurrenceCursor,
+    SharedWarning, Store,
 };
 use sha2::{Digest, Sha256};
-use std::{collections::BTreeSet, error::Error, io::Cursor};
-use support::capture;
+use std::{collections::BTreeSet, io::Cursor};
 
-type TestResult = Result<(), Box<dyn Error>>;
-
-fn temp_store() -> Result<(tempfile::TempDir, Store), Box<dyn Error>> {
-    let dir = tempfile::tempdir()?;
-    let store = Store::create(dir.path(), Options::default())?;
-    Ok((dir, store))
-}
-
-fn ingest(
-    store: &mut Store,
-    name: &str,
-    frames: &[CapturedFrame],
-) -> Result<IngestReceipt, Box<dyn Error>> {
-    store.ingest(name, Cursor::new(capture(frames)?))
-}
-
-fn private_ip_frame(payload: &[u8]) -> Result<CapturedFrame, Box<dyn Error>> {
+fn private_ip_frame(payload: &[u8]) -> TestResult<CapturedFrame> {
     let frame = frames::tcp(false, 1, 0x18, payload)?;
     let mut bytes = frame.bytes().to_vec();
     bytes
@@ -53,25 +26,6 @@ fn private_ip_frame(payload: &[u8]) -> Result<CapturedFrame, Box<dyn Error>> {
     Ok(CapturedFrame::new(bytes, frame.metadata().clone())?)
 }
 
-fn vlan(frame: &CapturedFrame, vid: u16) -> Result<CapturedFrame, Box<dyn Error>> {
-    let mut bytes = frame
-        .bytes()
-        .get(..12)
-        .ok_or("missing Ethernet header")?
-        .to_vec();
-    bytes.extend_from_slice(&0x8100_u16.to_be_bytes());
-    bytes.extend_from_slice(&vid.to_be_bytes());
-    bytes.extend_from_slice(frame.bytes().get(12..).ok_or("missing EtherType")?);
-    let meta = CaptureMetadata::unknown(
-        InterfaceId {
-            section: 0,
-            index: 0,
-        },
-        u32::try_from(bytes.len())?,
-    );
-    Ok(CapturedFrame::new(bytes, meta)?)
-}
-
 fn packet_digest(bytes: &[u8]) -> [u8; 32] {
     Sha256::digest(bytes).into()
 }
@@ -83,7 +37,7 @@ fn dns_message(name: &[u8]) -> Vec<u8> {
     message
 }
 
-fn dns_query(name: &[u8]) -> Result<CapturedFrame, Box<dyn Error>> {
+fn dns_query(name: &[u8]) -> TestResult<CapturedFrame> {
     let msg = dns_message(name);
     let mut udp = vec![0xab, 0xc0, 0, 53];
     udp.extend_from_slice(&u16::try_from(8 + msg.len())?.to_be_bytes());
@@ -92,7 +46,7 @@ fn dns_query(name: &[u8]) -> Result<CapturedFrame, Box<dyn Error>> {
     fragments::fragment(0, &udp)
 }
 
-fn unknown_link_capture(frame: &CapturedFrame) -> Result<Vec<u8>, Box<dyn Error>> {
+fn unknown_link_capture(frame: &CapturedFrame) -> TestResult<Vec<u8>> {
     let src = frame.metadata();
     let link_type = LinkType::Unknown(999);
     let ts = CaptureTimestamp::new(
@@ -125,7 +79,7 @@ fn unknown_link_capture(frame: &CapturedFrame) -> Result<Vec<u8>, Box<dyn Error>
     Ok(writer.into_inner())
 }
 
-fn groups(store: &Store) -> Result<Vec<SharedGroup>, Box<dyn Error>> {
+fn groups(store: &Store) -> TestResult<Vec<SharedGroup>> {
     let mut values = Vec::new();
     store.visit_shared_groups(None, None, |g| {
         values.push(g);
@@ -140,7 +94,7 @@ fn occurrences(
     key: &[u8],
     after: Option<&SharedOccurrenceCursor>,
     limit: Option<u64>,
-) -> Result<Vec<SharedOccurrence>, Box<dyn Error>> {
+) -> TestResult<Vec<SharedOccurrence>> {
     let mut out = Vec::new();
     store.visit_shared_occurrences(kind, key, after, limit, |occ| {
         out.push(occ);
@@ -157,7 +111,7 @@ fn group_for<'a>(
     groups.iter().find(|g| g.kind == kind && g.key == key)
 }
 
-fn scope_vlan(occ: &SharedOccurrence) -> Result<u64, Box<dyn Error>> {
+fn scope_vlan(occ: &SharedOccurrence) -> TestResult<u64> {
     occ.scope
         .as_ref()
         .and_then(|s| s.pointer("/vlan_ids/0/1"))

@@ -1,10 +1,8 @@
 use l2_workbench::artifact::{self, ArtifactError, ArtifactFormat, ArtifactReferenceKind};
-use std::error::Error;
 
 use super::support::{minimal_elf, minimal_pe, put_u32, put_u64};
 
-type TestResult = Result<(), Box<dyn Error>>;
-
+use crate::support::TestResult;
 #[test]
 fn elf_and_pe_inspection_extract_sections_entrypoints_and_imports() -> TestResult {
     let elf = minimal_elf()?;

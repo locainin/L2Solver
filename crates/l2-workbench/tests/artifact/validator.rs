@@ -6,12 +6,10 @@ use l2_workbench::artifact::{
     DerLimits, FileRange, PNG_SIGNATURE, PngError, PngLimits,
 };
 use l2_workbench::job::{MemoryBudget, MemoryClass, MemoryError};
-use std::error::Error;
 
 use super::{png, support, zip_support};
 
-type TestResult = Result<(), Box<dyn Error>>;
-
+use crate::support::TestResult;
 #[test]
 fn png_and_zip_validation_prove_exact_boundaries_and_reject_bare_signatures() -> TestResult {
     let validator = ArtifactValidator::default();

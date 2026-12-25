@@ -1,24 +1,8 @@
+use crate::support::{TestResult, protocol::lp};
 use l2_workbench::protocol::{
     self, ByteOrder, FramingCandidate, FramingKind, FramingReport, LengthMeaning, MessageRole,
     MessageSample, ProtocolError, ProtocolLimits,
 };
-use std::error::Error;
-
-type TestResult<T = ()> = Result<T, Box<dyn Error>>;
-
-const fn lp(
-    offset: usize,
-    width: usize,
-    byte_order: ByteOrder,
-    meaning: LengthMeaning,
-) -> FramingKind {
-    FramingKind::LengthPrefix {
-        offset,
-        width,
-        byte_order,
-        meaning,
-    }
-}
 
 fn samples<'a>(messages: &[&'a [u8]]) -> TestResult<Vec<MessageSample<'a>>> {
     messages
@@ -217,7 +201,7 @@ fn framing_input_validation_and_error_reporting() -> TestResult {
     let error = protocol::infer_framing(&[])
         .err()
         .ok_or("an empty sample set should be rejected")?;
-    let std_err: &dyn Error = &error;
+    let std_err: &dyn std::error::Error = &error;
     assert_ne!(error.to_string(), "");
     assert!(std_err.source().is_none());
     Ok(())

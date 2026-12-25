@@ -1,19 +1,15 @@
 use std::{
-    error::Error,
     fs::File,
     io::{self, Cursor, Read, Seek, SeekFrom, Write},
 };
 
 use super::zip_support::{FixtureEntry, add_optional_zip64_footer, build_zip};
+use crate::support::{FailedRead, TestResult, file_sha256 as file_digest};
 use l2_workbench::artifact::zip::{
     ZipArtifactLimits, ZipArtifactOmissionReason, ZipArtifactReport, ZipReadError, ZipReaderBudget,
     ZipReaderLimits, inspect_zip_at_depth_with_operation_budget,
     inspect_zip_from_reader_with_source_sha256,
 };
-use sha2::{Digest, Sha256};
-
-type TestResult = Result<(), Box<dyn Error>>;
-
 const fn reader_budget(read_bytes: usize, expanded_bytes: usize) -> ZipReaderBudget {
     ZipReaderBudget {
         read_bytes_remaining: read_bytes,
@@ -182,24 +178,10 @@ fn seekable_zip_limits_errors_and_slice_parity() -> TestResult {
 
 #[test]
 fn seekable_zip_reports_underlying_read_failure() {
-    struct FailedReader;
-    impl Read for FailedReader {
-        fn read(&mut self, _: &mut [u8]) -> io::Result<usize> {
-            Err(io::Error::new(
-                io::ErrorKind::PermissionDenied,
-                "read failed",
-            ))
-        }
-    }
-    impl Seek for FailedReader {
-        fn seek(&mut self, _: SeekFrom) -> io::Result<u64> {
-            Ok(0)
-        }
-    }
     let mut budget = reader_budget(1024, 1024);
     assert!(matches!(
         inspect_zip_from_reader_with_source_sha256(
-            &mut FailedReader,
+            &mut FailedRead,
             64,
             &l2_workbench::sha256(b"data"),
             ZipReaderLimits::default(),
@@ -227,18 +209,4 @@ impl Seek for CountingFile {
     fn seek(&mut self, position: SeekFrom) -> io::Result<u64> {
         self.file.seek(position)
     }
-}
-
-fn file_digest(file: &mut File) -> Result<String, Box<dyn Error>> {
-    file.seek(SeekFrom::Start(0))?;
-    let mut digest = Sha256::new();
-    let mut buffer = [0_u8; 16 * 1024];
-    loop {
-        let count = file.read(&mut buffer)?;
-        if count == 0 {
-            break;
-        }
-        digest.update(buffer.get(..count).ok_or("digest buffer length invalid")?);
-    }
-    Ok(format!("{:x}", digest.finalize()))
 }

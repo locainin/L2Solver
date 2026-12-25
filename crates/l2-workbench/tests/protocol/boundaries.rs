@@ -3,21 +3,19 @@ use l2_workbench::protocol::{
     ByteRunSample, Direction, FrameBoundary, FramingKind, LengthMeaning, MessageContext,
     ProtocolError, ProtocolLimits,
 };
-use std::error::Error;
 
-type TestResult<T = ()> = Result<T, Box<dyn Error>>;
-
+use crate::support::{TestResult, protocol as proto};
 const fn range(start: usize, end: usize) -> ByteRange {
     ByteRange { start, end }
 }
 
 const fn lp(offset: usize, width: usize) -> FramingKind {
-    FramingKind::LengthPrefix {
+    proto::lp(
         offset,
         width,
-        byte_order: ByteOrder::BigEndian,
-        meaning: LengthMeaning::WholeMessage,
-    }
+        ByteOrder::BigEndian,
+        LengthMeaning::WholeMessage,
+    )
 }
 
 const fn run(sample: u64, bytes: &[u8], context: Option<MessageContext>) -> ByteRunSample<'_> {
@@ -29,12 +27,7 @@ const fn run(sample: u64, bytes: &[u8], context: Option<MessageContext>) -> Byte
 }
 
 fn ctx(session: u64) -> MessageContext {
-    MessageContext {
-        source: "source-a".to_owned(),
-        scope: "scope-a".to_owned(),
-        session,
-        direction: Direction::FirstToSecond,
-    }
+    proto::message_context("source-a", "scope-a", session, Direction::FirstToSecond)
 }
 
 #[test]

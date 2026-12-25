@@ -1,8 +1,6 @@
 use l2_workbench::job::{JsonMemoryError, MemoryBudget, MemoryClass, admit_json};
-use std::error::Error;
 
-type TestResult = Result<(), Box<dyn Error>>;
-
+use crate::support::TestResult;
 #[test]
 fn owned_json_admission_keeps_retained_state_charged_after_decoding() -> TestResult {
     let bytes = br#"{"inputs":[{"name":"seed\u0020range","offset":32}],"enabled":true}"#;

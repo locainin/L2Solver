@@ -1,10 +1,8 @@
 use l2_workbench::protocol::{
     self, CorrelationStatus, Direction, MessageContext, MessageRole, MessageSample, ProtocolError,
 };
-use std::error::Error;
 
-type TestResult<T = ()> = Result<T, Box<dyn Error>>;
-
+use crate::support::TestResult;
 fn message_samples<'a>(messages: &[(&'a [u8], MessageRole)]) -> TestResult<Vec<MessageSample<'a>>> {
     messages
         .iter()

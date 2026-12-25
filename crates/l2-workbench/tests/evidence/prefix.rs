@@ -1,4 +1,4 @@
-use crate::{TestResult, assert_mem_limit, encode_snapshot, snapshot_limits};
+use super::{TestResult, assert_mem_limit, encode_snapshot, snapshot_limits};
 use l2_workbench::{
     evidence::Case,
     job::{MemoryBudget, MemoryClass},

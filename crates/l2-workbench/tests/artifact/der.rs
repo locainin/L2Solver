@@ -1,9 +1,6 @@
-use std::error::Error;
-
 use l2_workbench::artifact::{self, DerError, DerLimits, DerReport, DerTagClass, FileRange};
 
-type TestResult = Result<(), Box<dyn Error>>;
-
+use crate::support::TestResult;
 const fn full(bytes: &[u8]) -> FileRange {
     FileRange {
         offset: 0,

@@ -7,10 +7,9 @@ use l2_workbench::{
     },
     job::{MemoryBudget, MemoryClass, MemoryError, MemoryLease},
 };
-use std::{error::Error, io::Cursor};
+use std::io::Cursor;
 
-type TestResult = Result<(), Box<dyn Error>>;
-
+use crate::support::TestResult;
 fn inspect_slice(
     archive: &[u8],
     work: &mut usize,

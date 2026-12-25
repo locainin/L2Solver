@@ -1,4 +1,4 @@
-use crate::{TestResult, bytes_node, edge, encode_snapshot, range, snapshot_limits};
+use super::{TestResult, bytes_node, edge, encode_snapshot, range, snapshot_limits};
 use l2_workbench::{
     evidence::{
         Case, CaseSnapshotLimits, EvidenceError, EvidenceStatus::Observed, MAX_CASE_JSON_BYTES,

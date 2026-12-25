@@ -1,4 +1,4 @@
-use std::{cell::Cell, error::Error, fs};
+use std::{cell::Cell, fs};
 
 use l2_workbench::job::{
     Job, MemoryBudget, MemoryClass, MemoryError,
@@ -13,8 +13,7 @@ use serde_json::json;
 use super::thread_read_bytes;
 use super::{cache_at, open_db, stage_key};
 
-type TestResult<T = ()> = Result<T, Box<dyn Error>>;
-
+use crate::support::TestResult;
 #[cfg(target_os = "linux")]
 const LARGE_METADATA_BYTES: usize = 1024 * 1024;
 

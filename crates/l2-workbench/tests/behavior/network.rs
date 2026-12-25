@@ -5,10 +5,8 @@ use l2_workbench::{
     query::IpCidr,
 };
 use serde_json::json;
-use std::error::Error;
 
-type TestResult<T = ()> = Result<T, Box<dyn Error>>;
-
+use crate::support::TestResult;
 const SRC: [u8; 4] = [192, 0, 2, 10];
 const DST: [u8; 4] = [198, 51, 100, 20];
 

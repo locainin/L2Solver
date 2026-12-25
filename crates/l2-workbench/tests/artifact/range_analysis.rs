@@ -1,7 +1,4 @@
-use std::{
-    error::Error,
-    io::{self, Cursor, Read},
-};
+use std::io::{self, Cursor, Read};
 
 use super::{image_support::structural_png, zip_support};
 use l2_workbench::artifact::{
@@ -12,8 +9,7 @@ use l2_workbench::artifact::{
 };
 use l2_workbench::job::{MemoryBudget, MemoryClass, MemoryError};
 
-type TestResult = Result<(), Box<dyn Error>>;
-
+use crate::support::{FailedRead, TestResult};
 const NO_ZIP_SCAN: ZipEndScanLimits = ZipEndScanLimits {
     max_scan_bytes: 0,
     max_candidates: 0,
@@ -425,17 +421,6 @@ fn rolling_ranges_work_limits_errors_and_stream_bounds() -> TestResult {
         );
     }
     Ok(())
-}
-
-struct FailedRead;
-
-impl Read for FailedRead {
-    fn read(&mut self, _: &mut [u8]) -> io::Result<usize> {
-        Err(io::Error::new(
-            io::ErrorKind::PermissionDenied,
-            "source read failed",
-        ))
-    }
 }
 
 #[test]

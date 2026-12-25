@@ -1,4 +1,4 @@
-use crate::{TestResult, b64};
+use super::{TestResult, b64};
 use l2_workbench::{
     derivation::{Base64Alphabet, Base64Padding, DerivationStatus, Operation, run},
     protocol::ByteRange,

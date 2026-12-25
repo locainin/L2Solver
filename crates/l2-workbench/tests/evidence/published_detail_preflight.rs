@@ -1,5 +1,5 @@
+use super::{TestResult, node};
 use super::{canonical, decode_v, encode_case, replace};
-use crate::{TestResult, node};
 use l2_workbench::evidence::{Case, MAX_NODE_DETAILS_BYTES};
 use serde_json::{Value, json};
 

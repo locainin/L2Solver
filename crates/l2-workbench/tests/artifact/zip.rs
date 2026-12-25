@@ -9,8 +9,7 @@ use super::zip_support::{
     deflate, prepend_central_record, zip64_count_archive, zip64_data_descriptor_archive,
 };
 
-type TestResult = Result<(), Box<dyn Error>>;
-
+use crate::support::TestResult;
 fn assert_invalid_archive(bytes: &[u8]) {
     assert!(matches!(
         inspect_zip(bytes),

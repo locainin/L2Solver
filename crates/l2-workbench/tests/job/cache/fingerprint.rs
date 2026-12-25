@@ -1,16 +1,25 @@
-use std::{error::Error, fs};
+use crate::support::TestResult;
+use l2_workbench::{
+    job::cache::{SourceFingerprint, SourceIdentity},
+    sha256,
+};
+use std::{
+    cell::Cell,
+    fs,
+    io::{self, Seek, SeekFrom, Write},
+    path::PathBuf,
+};
 
-use l2_workbench::{job::cache::SourceFingerprint, sha256};
+fn temp_source(bytes: &[u8]) -> TestResult<(tempfile::TempDir, PathBuf)> {
+    let dir = tempfile::tempdir()?;
+    let source = dir.path().join("source.bin");
+    fs::write(&source, bytes)?;
+    Ok((dir, source))
+}
 
 #[test]
-fn expected_length_blocks_fingerprinting_and_hashing_before_any_content_read()
--> Result<(), Box<dyn Error>> {
-    use l2_workbench::job::cache::SourceIdentity;
-    use std::io::Seek;
-
-    let directory = tempfile::tempdir()?;
-    let source = directory.path().join("source.bin");
-    fs::write(&source, vec![3_u8; 256 * 1024])?;
+fn expected_length_blocks_fingerprinting_and_hashing_before_any_content_read() -> TestResult {
+    let (_dir, source) = temp_source(&vec![3_u8; 256 * 1024])?;
     let mut file = fs::File::open(source)?;
     assert!(
         SourceFingerprint::fast_open_file_with_expected_length_and_observer(&mut file, 1, |_| Ok(
@@ -32,8 +41,7 @@ fn expected_length_blocks_fingerprinting_and_hashing_before_any_content_read()
         )
         .is_err()
     );
-    assert_eq!(checks, 0);
-    assert_eq!(file.stream_position()?, 0);
+    assert_eq!((checks, file.stream_position()?), (0, 0));
     Ok(())
 }
 
@@ -55,11 +63,9 @@ fn fingerprint_read_reservation_matches_whole_and_three_range_samples() {
 }
 
 #[test]
-fn fingerprint_observer_reports_actual_sample_reads() -> Result<(), Box<dyn Error>> {
-    let temporary = tempfile::tempdir()?;
-    let source = temporary.path().join("source.bin");
-    fs::write(&source, vec![0_u8; 256 * 1024])?;
-    let mut file = fs::File::open(source)?;
+fn fingerprint_and_hash_observers_report_completed_reads_and_cancellation() -> TestResult {
+    let (_dir, source) = temp_source(&vec![0_u8; 256 * 1024])?;
+    let mut file = fs::File::open(&source)?;
     let mut observed = 0_usize;
     SourceFingerprint::fast_open_file_with_expected_length_and_observer(
         &mut file,
@@ -70,73 +76,90 @@ fn fingerprint_observer_reports_actual_sample_reads() -> Result<(), Box<dyn Erro
         },
     )?;
     assert_eq!(observed, 3 * 64 * 1024);
+
+    // Path fingerprint observer matches fast() and reports each sample read
+    let mut path_observed = 0_usize;
+    let actual = SourceFingerprint::fast_with_observer(&source, |count| {
+        path_observed += count;
+        Ok(())
+    })?;
+    assert_eq!(actual, SourceFingerprint::fast(&source)?);
+    assert_eq!(path_observed, 3 * 64 * 1024);
+
+    // Cancelled open-file hash reports only successful reads
+    let (mut checks, mut observed) = (0, 0_usize);
+    assert!(
+        SourceIdentity::sha256_open_file_with_expected_length_and_check(
+            &mut file,
+            256 * 1024,
+            || {
+                checks += 1;
+                if checks == 2 {
+                    Err(io::Error::other("cancelled"))
+                } else {
+                    Ok(())
+                }
+            },
+            |count| {
+                observed += count;
+                Ok(())
+            },
+        )
+        .is_err()
+    );
+    assert_eq!(observed, 64 * 1024);
+
+    // Path hash checks cancellation and reports completed reads
+    let cancelled = Cell::new(false);
+    let mut path_hash_observed = 0_usize;
+    assert!(
+        SourceIdentity::sha256_file_with_check_and_observer(
+            &source,
+            || {
+                if cancelled.get() {
+                    Err(io::Error::other("cancelled during source hashing"))
+                } else {
+                    Ok(())
+                }
+            },
+            |count| {
+                path_hash_observed += count;
+                cancelled.set(true);
+                Ok(())
+            },
+        )
+        .is_err()
+    );
+    assert_eq!(path_hash_observed, 64 * 1024);
     Ok(())
 }
 
 #[test]
-fn cancelled_full_hash_observer_reports_only_successful_reads() -> Result<(), Box<dyn Error>> {
-    use l2_workbench::job::cache::SourceIdentity;
-    use std::io;
+fn opened_file_and_path_identity_match_source_bytes_and_stop_on_cancel_or_growth() -> TestResult {
+    let bytes = vec![42_u8; 256 * 1024 + 7];
+    let (_dir, source) = temp_source(&bytes)?;
+    let mut file = fs::File::open(&source)?;
+    file.seek(SeekFrom::Start(99))?;
+    assert_eq!(
+        SourceFingerprint::fast_open_file(&mut file)?,
+        SourceFingerprint::fast(&source)?
+    );
+    file.seek(SeekFrom::Start(99))?;
+    let expected = SourceIdentity::from_sha256(sha256(&bytes))?;
+    assert_eq!(SourceIdentity::sha256_open_file(&mut file)?, expected);
 
-    let temporary = tempfile::tempdir()?;
-    let source = temporary.path().join("source.bin");
-    fs::write(&source, vec![0_u8; 256 * 1024])?;
-    let mut file = fs::File::open(source)?;
-    let mut checks = 0;
     let mut observed = 0_usize;
-    let result = SourceIdentity::sha256_open_file_with_expected_length_and_check(
-        &mut file,
-        256 * 1024,
-        || {
-            checks += 1;
-            if checks == 2 {
-                Err(io::Error::other("cancelled"))
-            } else {
-                Ok(())
-            }
-        },
+    let actual = SourceIdentity::sha256_file_with_check_and_observer(
+        &source,
+        || Ok(()),
         |count| {
             observed += count;
             Ok(())
         },
-    );
-    assert!(result.is_err());
-    assert_eq!(observed, 64 * 1024);
-    Ok(())
-}
+    )?;
+    assert_eq!((actual, observed), (expected, bytes.len()));
 
-#[test]
-fn opened_file_identity_reads_from_start_and_matches_the_source_bytes() -> Result<(), Box<dyn Error>>
-{
-    use l2_workbench::job::cache::SourceIdentity;
-    use std::io::{Seek, SeekFrom};
-
-    let temporary = tempfile::tempdir()?;
-    let source = temporary.path().join("source.bin");
-    let bytes = vec![42_u8; 300_000];
-    fs::write(&source, &bytes)?;
-    let mut file = fs::File::open(&source)?;
-    file.seek(SeekFrom::Start(99))?;
-
-    let fingerprint = SourceFingerprint::fast_open_file(&mut file)?;
-    assert_eq!(fingerprint, SourceFingerprint::fast(&source)?);
-    file.seek(SeekFrom::Start(99))?;
-    assert_eq!(
-        SourceIdentity::sha256_open_file(&mut file)?,
-        SourceIdentity::from_sha256(sha256(&bytes))?
-    );
-    Ok(())
-}
-
-#[test]
-fn opened_file_digest_stops_when_the_cancellation_check_fails() -> Result<(), Box<dyn Error>> {
-    use l2_workbench::job::cache::SourceIdentity;
-    use std::io;
-
-    let temporary = tempfile::tempdir()?;
-    let source = temporary.path().join("source.bin");
-    fs::write(&source, vec![0_u8; 256 * 1024])?;
-    let mut file = fs::File::open(source)?;
+    // Open-file digest stops on cancellation check failure
     let mut checks = 0;
     let error = SourceIdentity::sha256_open_file_with_check(&mut file, || {
         checks += 1;
@@ -150,54 +173,53 @@ fn opened_file_digest_stops_when_the_cancellation_check_fails() -> Result<(), Bo
     .ok_or("cancelled hashing completed")?;
     assert!(error.to_string().contains("cancelled during hashing"));
     assert_eq!(checks, 3);
-    Ok(())
-}
 
-#[test]
-fn opened_file_digest_rejects_growth_after_the_opening_length() -> Result<(), Box<dyn Error>> {
-    use l2_workbench::job::cache::SourceIdentity;
-    use std::io::Write;
-
-    let temporary = tempfile::tempdir()?;
-    let source = temporary.path().join("source.bin");
-    fs::write(&source, vec![0_u8; 128 * 1024])?;
-    let mut file = fs::File::open(&source)?;
-    let mut writer = fs::OpenOptions::new().append(true).open(&source)?;
+    // Open-file digest rejects growth after the opening length
+    let (_gdir, growing) = temp_source(&vec![0_u8; 128 * 1024])?;
+    let mut gfile = fs::File::open(&growing)?;
+    let mut writer = fs::OpenOptions::new().append(true).open(&growing)?;
     let growth = vec![1_u8; 64 * 1024];
-    let mut checks = 0;
-    let result = SourceIdentity::sha256_open_file_with_check(&mut file, || {
-        checks += 1;
-        if checks >= 2 {
+    let mut growth_checks = 0;
+    let result = SourceIdentity::sha256_open_file_with_check(&mut gfile, || {
+        growth_checks += 1;
+        if growth_checks >= 2 {
             writer.write_all(&growth)?;
         }
         Ok(())
     });
     assert!(result.is_err(), "growing source was accepted");
-    assert!(checks <= 4, "hashing did not stop at the opening length");
+    assert!(
+        growth_checks <= 4,
+        "hashing did not stop at the opening length"
+    );
     Ok(())
 }
 
 #[cfg(unix)]
 #[test]
-fn opened_file_identity_rejects_non_regular_and_unreadable_handles() -> Result<(), Box<dyn Error>> {
-    use l2_workbench::job::cache::SourceIdentity;
-    use std::io::Write;
-
-    let temporary = tempfile::tempdir()?;
-    let mut directory = fs::File::open(temporary.path())?;
+fn source_identities_reject_non_regular_unreadable_and_symlink_handles() -> TestResult {
+    let dir = tempfile::tempdir()?;
+    let mut directory = fs::File::open(dir.path())?;
     assert!(SourceFingerprint::fast_open_file(&mut directory).is_err());
     assert!(SourceIdentity::sha256_open_file(&mut directory).is_err());
-    let source = temporary.path().join("write-only.bin");
-    let mut write_only = fs::File::create(source)?;
+
+    let write_path = dir.path().join("write-only.bin");
+    let mut write_only = fs::File::create(&write_path)?;
     write_only.write_all(b"x")?;
     assert!(SourceFingerprint::fast_open_file(&mut write_only).is_err());
     assert!(SourceIdentity::sha256_open_file(&mut write_only).is_err());
+
+    let link = dir.path().join("linked.bin");
+    std::os::unix::fs::symlink(&write_path, &link)?;
+    assert!(SourceFingerprint::fast_with_observer(&link, |_| Ok(())).is_err());
+    assert!(
+        SourceIdentity::sha256_file_with_check_and_observer(&link, || Ok(()), |_| Ok(())).is_err()
+    );
     Ok(())
 }
 
 #[test]
-fn whole_file_fingerprints_cross_the_read_buffer_boundary_without_changing_digest_format()
--> Result<(), Box<dyn Error>> {
+fn whole_and_three_range_fingerprints_keep_exact_digest_format() -> TestResult {
     let temporary = tempfile::tempdir()?;
     let source = temporary.path().join("source.bin");
     for size in [0_usize, 65_535, 65_536, 65_537, 131_073, 196_607, 196_608] {
@@ -207,7 +229,6 @@ fn whole_file_fingerprints_cross_the_read_buffer_boundary_without_changing_diges
         fs::write(&source, &bytes)?;
         let fingerprint = SourceFingerprint::fast(&source)?;
 
-        // The range identity covers its offset and length before the sampled bytes
         let mut expected_input = 0_u64.to_be_bytes().to_vec();
         expected_input.extend_from_slice(&u64::try_from(size)?.to_be_bytes());
         expected_input.extend_from_slice(&bytes);
@@ -218,13 +239,7 @@ fn whole_file_fingerprints_cross_the_read_buffer_boundary_without_changing_diges
             "whole-file sample identity changed for {size} bytes"
         );
     }
-    Ok(())
-}
 
-#[test]
-fn larger_file_fingerprints_keep_the_existing_three_range_identity() -> Result<(), Box<dyn Error>> {
-    let temporary = tempfile::tempdir()?;
-    let source = temporary.path().join("source.bin");
     for (size, ranges) in [
         (
             196_609_usize,
@@ -241,7 +256,6 @@ fn larger_file_fingerprints_keep_the_existing_three_range_identity() -> Result<(
         fs::write(&source, &bytes)?;
         let fingerprint = SourceFingerprint::fast(&source)?;
 
-        // Larger files use three 64 KiB samples at their start, midpoint, and end
         let mut expected_input = Vec::new();
         for (start, end) in ranges {
             expected_input.extend_from_slice(&u64::try_from(start)?.to_be_bytes());
@@ -250,96 +264,10 @@ fn larger_file_fingerprints_keep_the_existing_three_range_identity() -> Result<(
                 .extend_from_slice(bytes.get(start..end).ok_or("invalid sample fixture")?);
         }
         assert_eq!(
-            fingerprint.sample_sha256,
-            sha256(&expected_input),
+            (fingerprint.size_bytes, fingerprint.sample_sha256),
+            (u64::try_from(size)?, sha256(&expected_input)),
             "three-range sample identity changed for {size} bytes"
         );
-        assert_eq!(fingerprint.size_bytes, u64::try_from(size)?);
     }
-    Ok(())
-}
-
-#[test]
-fn path_source_hash_checks_cancellation_and_reports_completed_reads() -> Result<(), Box<dyn Error>>
-{
-    use l2_workbench::job::cache::SourceIdentity;
-    use std::{cell::Cell, io};
-
-    let directory = tempfile::tempdir()?;
-    let source = directory.path().join("source.bin");
-    fs::write(&source, vec![42_u8; 256 * 1024])?;
-    let cancelled = Cell::new(false);
-    let mut observed = 0_usize;
-    let result = SourceIdentity::sha256_file_with_check_and_observer(
-        &source,
-        || {
-            if cancelled.get() {
-                Err(io::Error::other("cancelled during source hashing"))
-            } else {
-                Ok(())
-            }
-        },
-        |count| {
-            observed += count;
-            cancelled.set(true);
-            Ok(())
-        },
-    );
-    assert!(result.is_err());
-    assert_eq!(observed, 64 * 1024);
-    Ok(())
-}
-
-#[test]
-fn path_source_hash_keeps_its_digest_and_reports_actual_bytes() -> Result<(), Box<dyn Error>> {
-    use l2_workbench::job::cache::SourceIdentity;
-
-    let directory = tempfile::tempdir()?;
-    let source = directory.path().join("source.bin");
-    let bytes = vec![17_u8; 256 * 1024 + 7];
-    fs::write(&source, &bytes)?;
-    let mut observed = 0_usize;
-    let actual = SourceIdentity::sha256_file_with_check_and_observer(
-        &source,
-        || Ok(()),
-        |count| {
-            observed += count;
-            Ok(())
-        },
-    )?;
-    assert_eq!(actual, SourceIdentity::from_sha256(sha256(&bytes))?);
-    assert_eq!(observed, bytes.len());
-    Ok(())
-}
-
-#[test]
-fn path_fingerprint_observer_reports_each_sample_read() -> Result<(), Box<dyn Error>> {
-    let directory = tempfile::tempdir()?;
-    let source = directory.path().join("source.bin");
-    fs::write(&source, vec![17_u8; 256 * 1024])?;
-    let mut observed = 0_usize;
-    let actual = SourceFingerprint::fast_with_observer(&source, |count| {
-        observed += count;
-        Ok(())
-    })?;
-    assert_eq!(actual, SourceFingerprint::fast(&source)?);
-    assert_eq!(observed, 3 * 64 * 1024);
-    Ok(())
-}
-
-#[cfg(unix)]
-#[test]
-fn observed_source_identities_reject_symlink_paths() -> Result<(), Box<dyn Error>> {
-    use l2_workbench::job::cache::SourceIdentity;
-
-    let directory = tempfile::tempdir()?;
-    let source = directory.path().join("source.bin");
-    let link = directory.path().join("linked.bin");
-    fs::write(&source, b"source")?;
-    std::os::unix::fs::symlink(source, &link)?;
-    assert!(SourceFingerprint::fast_with_observer(&link, |_| Ok(())).is_err());
-    assert!(
-        SourceIdentity::sha256_file_with_check_and_observer(&link, || Ok(()), |_| Ok(())).is_err()
-    );
     Ok(())
 }

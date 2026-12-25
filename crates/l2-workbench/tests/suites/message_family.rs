@@ -5,8 +5,7 @@ use l2_workbench::protocol::{
 use std::error::Error;
 use std::mem::size_of;
 
-type TestResult = Result<(), Box<dyn Error>>;
-
+use crate::support::TestResult;
 #[test]
 fn family_discovery_keeps_region_facts_without_unrelated_length_analysis() -> TestResult {
     let samples = [

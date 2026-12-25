@@ -1,7 +1,8 @@
+use crate::support::TestResult;
 use l2_workbench::query::{IpCidr, IpDirection, Selector};
 
 #[test]
-fn filter_parser_explicit_bounded_values() -> Result<(), Box<dyn std::error::Error>> {
+fn filter_parser_accepts_explicit_bounded_values_protocols_and_fields() -> TestResult {
     let selector = Selector::parse(&[
         "ip=192.0.2.0/24",
         "ip_direction=destination",
@@ -13,56 +14,51 @@ fn filter_parser_explicit_bounded_values() -> Result<(), Box<dyn std::error::Err
         "kind=packet",
         "status=observed",
     ])?;
-
-    assert_eq!(selector.ip_direction, IpDirection::Destination);
-    assert_eq!(selector.destination_port, Some(443));
     assert_eq!(
-        selector.packet_range.map(|range| (range.first, range.last)),
-        Some((10, 20))
+        (
+            selector.ip_direction,
+            selector.destination_port,
+            selector.packet_range.map(|r| (r.first, r.last)),
+            selector.interface.map(|s| (s.section, s.index)),
+            selector.vlan,
+        ),
+        (
+            IpDirection::Destination,
+            Some(443),
+            Some((10, 20)),
+            Some((2, 4)),
+            Some(37),
+        )
     );
-    assert_eq!(
-        selector.interface.map(|scope| (scope.section, scope.index)),
-        Some((2, 4))
-    );
-    assert_eq!(selector.vlan, Some(37));
-    Ok(())
-}
 
-#[test]
-fn filter_parser_protocol_names_numbers() -> Result<(), Box<dyn std::error::Error>> {
     for protocol in ["arp", "icmp", "icmpv6", "1", "58", "255"] {
-        let selector = Selector::parse(&[&format!("proto={protocol}")])?;
-        assert_eq!(selector.protocol.as_deref(), Some(protocol));
+        assert_eq!(
+            Selector::parse(&[&format!("proto={protocol}")])?
+                .protocol
+                .as_deref(),
+            Some(protocol)
+        );
     }
-    Ok(())
-}
 
-#[test]
-fn filter_parser_packet_field_values() -> Result<(), Box<dyn std::error::Error>> {
-    let selector = Selector::parse(&["ip=192.0.2.10", "time=12..20", "field.ip.proto=1"])?;
-    let exact_address = "192.0.2.10".parse()?;
-
-    assert!(
-        selector
-            .ip
-            .is_some_and(|network| network.contains(exact_address))
-    );
+    let fielded = Selector::parse(&["ip=192.0.2.10", "time=12..20", "field.ip.proto=1"])?;
+    let exact = "192.0.2.10".parse()?;
+    assert!(fielded.ip.is_some_and(|network| network.contains(exact)));
     assert_eq!(
-        selector.time_range.map(|range| (range.first, range.last)),
+        fielded.time_range.map(|r| (r.first, r.last)),
         Some((12, 20))
     );
     assert_eq!(
-        selector
+        fielded
             .fields
             .first()
-            .map(|field| (field.name.as_str(), field.value.as_str())),
+            .map(|f| (f.name.as_str(), f.value.as_str())),
         Some(("ip.proto", "1"))
     );
     Ok(())
 }
 
 #[test]
-fn filter_parser_expressions_invalid_bounds() {
+fn filter_parser_rejects_invalid_expressions_and_bounds() {
     for filters in [
         vec!["unknown=value"],
         vec!["ip=192.0.2.1/24; true"],
@@ -75,6 +71,7 @@ fn filter_parser_expressions_invalid_bounds() {
         vec!["packet=20..10"],
         vec!["vlan=4095"],
         vec!["kind=packet", "kind=tcp_episode"],
+        vec!["src=192.0.2.0/24", "source=192.0.2.0/24"],
     ] {
         assert!(Selector::parse(&filters).is_err(), "accepted {filters:?}");
     }
@@ -83,14 +80,12 @@ fn filter_parser_expressions_invalid_bounds() {
     let too_long_kind = format!("kind={}", "a".repeat(65));
     assert!(Selector::parse(&too_many).is_err());
     assert!(Selector::parse(&[&too_long_kind]).is_err());
-    assert!(Selector::parse(&["src=192.0.2.0/24", "source=192.0.2.0/24"]).is_err());
 }
 
 #[test]
-fn cidr_matching_family_prefix_bounds() -> Result<(), Box<dyn std::error::Error>> {
+fn cidr_matching_family_prefix_bounds() -> TestResult {
     let ipv4 = IpCidr::parse("192.0.2.0/24")?;
     let ipv6 = IpCidr::parse("2001:db8::/32")?;
-
     assert!(ipv4.contains("192.0.2.99".parse()?));
     assert!(!ipv4.contains("192.0.3.1".parse()?));
     assert!(!ipv4.contains("2001:db8::1".parse()?));

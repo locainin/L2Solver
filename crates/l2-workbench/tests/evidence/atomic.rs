@@ -1,4 +1,4 @@
-use crate::{TestResult, range};
+use super::{TestResult, range};
 use l2_workbench::evidence::{Case, MAX_LIMITATIONS, MAX_NODE_RANGES};
 use serde_json::json;
 

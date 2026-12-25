@@ -4,10 +4,9 @@ use l2_workbench::protocol::{
     RecordSchema, RecordSchemaProposalLimits, RecordWorkBudget,
     analyze_record_inputs_with_repeated_boundaries_and_offsets_observed,
 };
-use std::{error::Error, ops::ControlFlow};
+use std::ops::ControlFlow;
 
-type TestResult = Result<(), Box<dyn Error>>;
-
+use crate::support::TestResult;
 const fn schema() -> RecordSchema {
     RecordSchema {
         records_offset: 0,

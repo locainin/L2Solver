@@ -1,10 +1,9 @@
 use super::{cache_at, stage_key};
 use l2_workbench::job::cache::{CacheError, CacheReadPolicy, CommitOutcome, StageStatus};
 use serde_json::json;
-use std::{error::Error, fs};
+use std::fs;
 
-type TestResult = Result<(), Box<dyn Error>>;
-
+use crate::support::TestResult;
 #[test]
 fn quota_denial_retains_usable_private_work_until_its_owner_drops() -> TestResult {
     let directory = tempfile::tempdir()?;

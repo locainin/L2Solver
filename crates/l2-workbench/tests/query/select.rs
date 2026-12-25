@@ -1,4 +1,4 @@
-use crate::behavior_support::{PacketSpec, case_with_packets, tcp_frame, udp_frame};
+use crate::behavior::support::{PacketSpec, case_with_packets, tcp_frame, udp_frame};
 use l2_workbench::query::{Selector, select};
 use std::error::Error;
 

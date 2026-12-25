@@ -1,7 +1,4 @@
-#[path = "../reconstruction/ipv4.rs"]
-mod ipv4;
-#[path = "../reconstruction/tcp.rs"]
-mod tcp;
+use crate::support::{ipv4, tcp};
 
 use l2_capture::CapturedFrame;
 use l2_workbench::{
@@ -12,10 +9,8 @@ use l2_workbench::{
     },
     reconstruction::{Limits, ReconstructionReport, Reconstructor},
 };
-use std::error::Error;
 
-type TestResult<T = ()> = Result<T, Box<dyn Error>>;
-
+use crate::support::TestResult;
 const SOURCE_ID: &str = "sha256:0000000000000000000000000000000000000000000000000000000000000000";
 
 fn discover<'a>(

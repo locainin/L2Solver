@@ -1,9 +1,10 @@
+use super::support::assert_error_contains;
+use crate::support::TestResult;
 use l2_workbench::{
     evidence::Case,
     journal::{Check, CheckKind, CheckOutcome, Hypothesis, Journal, JournalOptions},
 };
 use serde_json::json;
-use std::error::Error;
 
 fn model(title: &str) -> Hypothesis {
     Hypothesis {
@@ -22,23 +23,8 @@ fn check(outcome: CheckOutcome) -> Check {
     }
 }
 
-fn assert_error_contains<T, E: std::fmt::Display>(
-    result: Result<T, E>,
-    expected: &str,
-) -> Result<(), Box<dyn Error>> {
-    let message = match result {
-        Err(error) => error.to_string(),
-        Ok(_) => return Err(format!("expected error containing {expected:?}, got success").into()),
-    };
-    assert!(
-        message.contains(expected),
-        "expected error containing {expected:?}, got {message:?}"
-    );
-    Ok(())
-}
-
 #[test]
-fn entry_verify_valid_outcome_tamper() -> Result<(), Box<dyn Error>> {
+fn entry_verify_valid_outcome_tamper() -> TestResult {
     let directory = tempfile::tempdir()?;
     let mut journal = Journal::create(directory.path(), &Case::new(), JournalOptions::default())?;
     let id = journal.record(&model("candidate"))?;
@@ -62,7 +48,7 @@ fn entry_verify_valid_outcome_tamper() -> Result<(), Box<dyn Error>> {
 }
 
 #[test]
-fn check_identity_bound_hypothesis() -> Result<(), Box<dyn Error>> {
+fn check_identity_bound_hypothesis() -> TestResult {
     let directory = tempfile::tempdir()?;
     let mut journal = Journal::create(directory.path(), &Case::new(), JournalOptions::default())?;
     let original = journal.record(&model("original"))?;
@@ -81,7 +67,7 @@ fn check_identity_bound_hypothesis() -> Result<(), Box<dyn Error>> {
 }
 
 #[test]
-fn check_identity_bound_evidence_hash() -> Result<(), Box<dyn Error>> {
+fn check_identity_bound_evidence_hash() -> TestResult {
     let directory = tempfile::tempdir()?;
     let mut journal = Journal::create(directory.path(), &Case::new(), JournalOptions::default())?;
     let id = journal.record(&model("candidate"))?;

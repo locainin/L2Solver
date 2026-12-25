@@ -1,34 +1,22 @@
-#[path = "reconstruction/cooked_network.rs"]
 mod cooked_network;
-#[path = "reconstruction/handshake.rs"]
 mod handshake;
-#[path = "reconstruction/limits.rs"]
 mod limits;
-#[path = "reconstruction/review.rs"]
 mod review;
-#[path = "reconstruction/runs.rs"]
 mod runs;
-#[path = "reconstruction/selected.rs"]
 mod selected;
-#[path = "reconstruction/sessions.rs"]
 mod sessions;
-#[path = "reconstruction/support.rs"]
-mod support;
-#[path = "reconstruction/truncated.rs"]
+pub mod support;
 mod truncated;
-#[path = "reconstruction/workflow.rs"]
 mod workflow;
 
 use l2_capture::CapturedFrame;
 use l2_workbench::reconstruction::{
     Coverage, InputSelection, Limits, ReconstructionReport, Reconstructor, Stream,
 };
-use std::error::Error;
 use support::{fragment, frame, tcp};
 
-pub(crate) type TestResult<T = ()> = Result<T, Box<dyn Error>>;
-
-pub(crate) fn with_ack(pkt: &CapturedFrame, value: u32) -> TestResult<CapturedFrame> {
+pub use crate::support::TestResult;
+pub fn with_ack(pkt: &CapturedFrame, value: u32) -> TestResult<CapturedFrame> {
     let mut bytes = pkt.bytes().to_vec();
     bytes
         .get_mut(42..46)
@@ -37,17 +25,17 @@ pub(crate) fn with_ack(pkt: &CapturedFrame, value: u32) -> TestResult<CapturedFr
     Ok(CapturedFrame::new(bytes, pkt.metadata().clone())?)
 }
 
-pub(crate) fn truncated_frame(pkt: &CapturedFrame, missing: usize) -> TestResult<CapturedFrame> {
+pub fn truncated_frame(pkt: &CapturedFrame, missing: usize) -> TestResult<CapturedFrame> {
     let mut bytes = pkt.bytes().to_vec();
     bytes.truncate(bytes.len().checked_sub(missing).ok_or("invalid snaplen")?);
     Ok(CapturedFrame::new(bytes, pkt.metadata().clone())?)
 }
 
-pub(crate) fn udp_frag_hdr() -> TestResult<CapturedFrame> {
+pub fn udp_frag_hdr() -> TestResult<CapturedFrame> {
     fragment(0x2000, &[0x9c, 0x40, 0x23, 0x45, 0, 14, 0, 0])
 }
 
-pub(crate) fn first_stream(report: &ReconstructionReport) -> TestResult<&Stream> {
+pub fn first_stream(report: &ReconstructionReport) -> TestResult<&Stream> {
     report
         .sessions
         .first()
@@ -55,14 +43,14 @@ pub(crate) fn first_stream(report: &ReconstructionReport) -> TestResult<&Stream>
         .ok_or_else(|| "missing stream".into())
 }
 
-pub(crate) fn first_coverage(report: &ReconstructionReport) -> TestResult<&Coverage> {
+pub fn first_coverage(report: &ReconstructionReport) -> TestResult<&Coverage> {
     first_stream(report)?
         .coverage
         .as_ref()
         .ok_or_else(|| "missing coverage".into())
 }
 
-pub(crate) fn run_frames(
+pub fn run_frames(
     limits: Option<Limits>,
     frames: &[CapturedFrame],
 ) -> TestResult<ReconstructionReport> {
@@ -76,7 +64,7 @@ pub(crate) fn run_frames(
     Ok(engine.finish()?)
 }
 
-pub(crate) fn run_tcp_with(
+pub fn run_tcp_with(
     limits: Option<Limits>,
     segs: &[(bool, u32, u8, &[u8])],
 ) -> TestResult<ReconstructionReport> {
@@ -88,7 +76,8 @@ pub(crate) fn run_tcp_with(
 }
 
 #[test]
-fn reordered_tcp_reconstructs_stream() -> TestResult {
+fn tcp_reordering_acknowledgements_conflicts_and_limits() -> TestResult {
+    // Reordered segments reconstruct one unique stream
     let report = run_tcp_with(
         None,
         &[
@@ -113,12 +102,9 @@ fn reordered_tcp_reconstructs_stream() -> TestResult {
         Some(b"abcdef".as_slice())
     );
     assert!(stream.coverage.as_ref().is_some_and(Coverage::unique));
-    Ok(())
-}
 
-#[test]
-fn bare_acknowledgements_not_payload_coverage() -> TestResult {
-    let report = run_tcp_with(
+    // Bare ACKs do not expand payload coverage
+    let ack_rep = run_tcp_with(
         None,
         &[
             (false, 100, 2, b""),
@@ -126,49 +112,39 @@ fn bare_acknowledgements_not_payload_coverage() -> TestResult {
             (false, 10000, 0x10, b""),
         ],
     )?;
-    assert_eq!(first_coverage(&report)?.length, 3);
-    Ok(())
-}
+    assert_eq!(first_coverage(&ack_rep)?.length, 3);
 
-#[test]
-fn sequence_limit_reports_omission() -> TestResult {
-    let lim = Limits {
-        range_bytes: 4,
-        ..Limits::default()
-    };
-    let report = run_tcp_with(
-        Some(lim),
+    // Sequence limit reports omission and ambiguity
+    let lim_rep = run_tcp_with(
+        Some(Limits {
+            range_bytes: 4,
+            ..Limits::default()
+        }),
         &[(false, 100, 2, b""), (false, 101, 0x10, b"abcde")],
     )?;
-    let stream = first_stream(&report)?;
+    let stream = first_stream(&lim_rep)?;
     assert!(
-        !report.complete
-            && report.omitted_ranges == 1
+        !lim_rep.complete
+            && lim_rep.omitted_ranges == 1
             && stream.coverage.is_none()
             && stream.sequence_ambiguous
     );
-    Ok(())
-}
 
-#[test]
-fn reconstruction_rejects_gapped_records() -> TestResult {
+    // Non-consecutive record numbers are rejected
     let mut engine = Reconstructor::new();
     let packet = tcp(false, 100, 2, b"")?;
     assert!(engine.observe(0, &packet).is_err());
     engine.observe(1, &packet)?;
     assert!(engine.observe(3, &packet).is_err());
     engine.observe(2, &packet)?;
-    let report = engine.finish()?;
+    let consecutive = engine.finish()?;
     assert_eq!(
-        (report.frames, report.input_selection),
+        (consecutive.frames, consecutive.input_selection),
         (2, Some(InputSelection::ConsecutiveRecords))
     );
-    Ok(())
-}
 
-#[test]
-fn tcp_conflicts_separate_artifacts() -> TestResult {
-    let report = run_tcp_with(
+    // Conflicting overlap splits stream runs and marks coverage non-unique
+    let conflict_rep = run_tcp_with(
         None,
         &[
             (false, 100, 0x02, b""),
@@ -177,7 +153,7 @@ fn tcp_conflicts_separate_artifacts() -> TestResult {
             (false, 106, 0x11, b"f"),
         ],
     )?;
-    let stream = first_stream(&report)?;
+    let stream = first_stream(&conflict_rep)?;
     let cov = stream.coverage.as_ref().ok_or("missing coverage")?;
     assert_eq!(
         (
@@ -192,8 +168,8 @@ fn tcp_conflicts_separate_artifacts() -> TestResult {
 }
 
 #[test]
-fn tuple_reuse_preserves_generation_ambiguity() -> TestResult {
-    let report = run_tcp_with(
+fn tcp_tuple_reuse_repeated_syn_and_scope_quota() -> TestResult {
+    let reuse = run_tcp_with(
         None,
         &[
             (false, 100, 0x02, b""),
@@ -202,13 +178,39 @@ fn tuple_reuse_preserves_generation_ambiguity() -> TestResult {
             (false, 901, 0x10, b"new"),
         ],
     )?;
-    assert_eq!(report.sessions.len(), 2);
-    assert!(report.sessions.iter().all(|s| s.generation_ambiguous));
+    assert_eq!(reuse.sessions.len(), 2);
+    assert!(reuse.sessions.iter().all(|s| s.generation_ambiguous));
+
+    let syn = (false, 100, 2, b"".as_slice());
+    let repeated = run_tcp_with(None, &[syn, syn, syn, syn, (false, 101, 0x10, b"abc")])?;
+    assert_eq!(repeated.sessions.len(), 1);
+    assert!(
+        !repeated
+            .sessions
+            .first()
+            .is_some_and(|s| s.generation_ambiguous)
+    );
+
+    let quota = run_frames(
+        Some(Limits {
+            frames: 2,
+            ..Limits::default()
+        }),
+        &[
+            frame(0, &tcp(false, 100, 0x02, b"")?)?,
+            frame(1, &tcp(false, 101, 0x10, b"abc")?)?,
+            tcp(false, 104, 0x11, b"")?,
+        ],
+    )?;
+    assert_eq!(
+        (quota.sessions.len(), quota.omitted_frames, quota.complete),
+        (2, 1, false)
+    );
     Ok(())
 }
 
 #[test]
-fn fragment_origins() -> TestResult {
+fn fragment_origins_and_conflicting_overlap() -> TestResult {
     let tail = fragment(1, b"abcdefgh")?;
     let report = run_frames(None, &[tail.clone(), udp_frag_hdr()?, tail])?;
     let dg = report.datagrams.first().ok_or("missing datagram")?;
@@ -242,12 +244,8 @@ fn fragment_origins() -> TestResult {
             .collect::<Vec<_>>(),
         [(1, 40, 2), (3, 40, 2)]
     );
-    Ok(())
-}
 
-#[test]
-fn fragment_overlap_prevents_transport_recovery() -> TestResult {
-    let report = run_frames(
+    let overlap = run_frames(
         None,
         &[
             udp_frag_hdr()?,
@@ -255,45 +253,6 @@ fn fragment_overlap_prevents_transport_recovery() -> TestResult {
             fragment(1, b"Xbcdef")?,
         ],
     )?;
-    assert!(!report.datagrams.first().is_some_and(|item| item.complete) && report.udp.is_empty());
-    Ok(())
-}
-
-#[test]
-fn scope_quota_prevents_unobserved_joins() -> TestResult {
-    let lim = Limits {
-        frames: 2,
-        ..Limits::default()
-    };
-    let report = run_frames(
-        Some(lim),
-        &[
-            frame(0, &tcp(false, 100, 0x02, b"")?)?,
-            frame(1, &tcp(false, 101, 0x10, b"abc")?)?,
-            tcp(false, 104, 0x11, b"")?,
-        ],
-    )?;
-    assert_eq!(
-        (
-            report.sessions.len(),
-            report.omitted_frames,
-            report.complete
-        ),
-        (2, 1, false)
-    );
-    Ok(())
-}
-
-#[test]
-fn repeated_syn_candidate_episode() -> TestResult {
-    let syn = (false, 100, 2, b"".as_slice());
-    let report = run_tcp_with(None, &[syn, syn, syn, syn, (false, 101, 0x10, b"abc")])?;
-    assert_eq!(report.sessions.len(), 1);
-    assert!(
-        !report
-            .sessions
-            .first()
-            .is_some_and(|s| s.generation_ambiguous)
-    );
+    assert!(!overlap.datagrams.first().is_some_and(|i| i.complete) && overlap.udp.is_empty());
     Ok(())
 }

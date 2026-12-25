@@ -12,8 +12,7 @@ use l2_workbench::{
 };
 use std::error::Error;
 
-type TestResult = Result<(), Box<dyn Error>>;
-
+use crate::support::TestResult;
 type NestedArchive = (Vec<u8>, Vec<u8>, Vec<u8>);
 
 fn nested_archive() -> Result<NestedArchive, Box<dyn Error>> {

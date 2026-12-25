@@ -3,7 +3,7 @@ use l2_workbench::artifact::{
 };
 use std::error::Error;
 
-type TestResult = Result<(), Box<dyn Error>>;
+use crate::support::TestResult;
 const ISO_SECTOR: usize = 2_048;
 
 fn put_at(bytes: &mut [u8], offset: usize, data: &[u8]) -> TestResult {
