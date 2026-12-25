@@ -14,7 +14,7 @@ use l2_active_linux::VlanInfo;
 use serde::Serialize;
 
 use super::{
-    ActiveOutcome, Error, NdpProbeArgs, OutputFormat, format_mac,
+    ActiveOutcome, Error, MacText, NdpProbeArgs, OutputFormat,
     report_common::{
         self, CapturedFrameView, ProbeHeader, SendMode, expected_match_label, map_entries,
         neighbor_evidence, neighbor_status_name,
@@ -27,14 +27,14 @@ const LIMITATION: &str = "Neighbor advertisements are unauthenticated claims and
 struct Scope {
     source_ip: Ipv6Addr,
     source_prefix_len: u8,
-    source_mac: String,
+    source_mac: MacText,
     target: Ipv6Addr,
-    expected_mac: Option<String>,
+    expected_mac: Option<MacText>,
 }
 
 #[derive(Serialize)]
 struct Reply {
-    mac: String,
+    mac: MacText,
     source_ip: Ipv6Addr,
     matches_expected: Option<bool>,
     #[serde(flatten)]
@@ -63,7 +63,7 @@ pub fn write(
         operation: "ndp_probe",
         status,
         evidence: neighbor_evidence(report.status(), report.has_conflicting_identities()),
-        interface: &options.interface,
+        interface: &options.scope.interface,
         vlan,
         limits: probe.limits(),
         summary: report.summary(),
@@ -91,7 +91,7 @@ pub fn write(
                 writeln!(
                     output,
                     "Reply: {} from {}  expected match: {}",
-                    format_mac(observation.mac().bytes()),
+                    MacText(observation.mac().bytes()),
                     observation.source_ip(),
                     expected_match_label(
                         probe
@@ -113,7 +113,7 @@ pub fn write(
         || {
             let replies = map_entries(report.observations(), |observation| {
                 Ok(Reply {
-                    mac: format_mac(observation.mac().bytes()),
+                    mac: MacText(observation.mac().bytes()),
                     source_ip: observation.source_ip(),
                     matches_expected: probe
                         .expected()
@@ -125,9 +125,9 @@ pub fn write(
                 Scope {
                     source_ip: probe.source_ip(),
                     source_prefix_len: probe.prefix_len(),
-                    source_mac: format_mac(probe.source_mac().bytes()),
+                    source_mac: MacText(probe.source_mac().bytes()),
                     target: probe.target(),
-                    expected_mac: probe.expected().map(|mac| format_mac(mac.bytes())),
+                    expected_mac: probe.expected().map(|mac| MacText(mac.bytes())),
                 },
                 Body {
                     conflicting_identities: report.has_conflicting_identities(),

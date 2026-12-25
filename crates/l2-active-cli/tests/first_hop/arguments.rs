@@ -146,7 +146,7 @@ fn active_first_hop_commands_preserve_typed_scope() -> Result<(), Box<dyn Error>
     else {
         return Err("expected HSRP Active-role claim".into());
     };
-    assert_eq!(claim.interface.name(), "test0");
+    assert_eq!(claim.scope.interface.name(), "test0");
     assert_eq!(claim.virtual_ip, "192.0.2.1".parse::<Ipv4Addr>()?);
     assert_eq!(claim.source_ip, Some("192.0.2.10".parse::<Ipv4Addr>()?));
     assert_eq!(claim.group, 255);

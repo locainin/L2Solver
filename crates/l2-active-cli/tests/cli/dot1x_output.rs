@@ -3,11 +3,12 @@ use std::{error::Error as StdError, sync::atomic::AtomicBool, time::Duration};
 use clap::Parser;
 use l2_active::{Limits, ReceiveEvent, dot1x::Dot1xProbe};
 use l2_core::MacAddress;
+use serde_json::json;
 
 use super::write;
 use crate::{
     ActiveCommand, ActiveOutcome, Cli, Dot1xCommand, Dot1xProbeArgs, OutputFormat,
-    test_support as support,
+    fixture_assert::assert_pointers, test_support as support,
 };
 
 const REQUEST: &[u8] = include_bytes!("../../../l2-active/tests/dot1x/fixtures/request.bin");
@@ -96,23 +97,17 @@ fn observed_request_retains_frame_without_claiming_authentication() -> Result<()
     );
     let value: serde_json::Value = serde_json::from_slice(&output)?;
     crate::fixture_assert::sampled_non_vlan_scope(&value);
-    assert_eq!(
-        value
-            .pointer("/requests/0/identifier")
-            .and_then(serde_json::Value::as_u64),
-        Some(41)
-    );
-    assert_eq!(
-        value
-            .pointer("/requests/0/captured_bytes")
-            .and_then(serde_json::Value::as_u64),
-        Some(u64::try_from(REQUEST.len())?)
-    );
-    assert_eq!(
-        value
-            .get("authenticated")
-            .and_then(serde_json::Value::as_bool),
-        Some(false)
+    assert_pointers(
+        &value,
+        &[
+            ("/requests/0/identifier", json!(41)),
+            (
+                "/requests/0/captured_bytes",
+                json!(u64::try_from(REQUEST.len())?),
+            ),
+            ("/authenticated", json!(false)),
+        ],
+        "dot1x_observed_request",
     );
     assert_eq!(link.sent.len(), 1);
     Ok(())
@@ -143,21 +138,14 @@ fn malformed_frame_keeps_valid_request_but_makes_completion_incomplete()
         ActiveOutcome::Incomplete
     );
     let value: serde_json::Value = serde_json::from_slice(&output)?;
-    assert_eq!(
-        value.get("status").and_then(serde_json::Value::as_str),
-        Some("observed")
-    );
-    assert_eq!(
-        value
-            .pointer("/malformed/0/reason")
-            .and_then(serde_json::Value::as_str),
-        Some("EapolHeader")
-    );
-    assert_eq!(
-        value
-            .pointer("/requests/0/identifier")
-            .and_then(serde_json::Value::as_u64),
-        Some(41)
+    assert_pointers(
+        &value,
+        &[
+            ("/status", json!("observed")),
+            ("/malformed/0/reason", json!("EapolHeader")),
+            ("/requests/0/identifier", json!(41)),
+        ],
+        "dot1x_malformed_keeps_request",
     );
     Ok(())
 }

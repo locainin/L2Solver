@@ -102,7 +102,7 @@ impl ObserverSpec for FirstHopRunner<'_> {
         match plan {
             Plan::Vrrp(monitor) => l2_active_linux::HelperLink::open_vrrp(
                 &prepared.helper,
-                &self.1.interface,
+                &self.1.scope.interface,
                 &prepared.info,
                 monitor,
                 prepared.deadline,
@@ -110,7 +110,7 @@ impl ObserverSpec for FirstHopRunner<'_> {
             ),
             Plan::Hsrp(monitor) => l2_active_linux::HelperLink::open_hsrp(
                 &prepared.helper,
-                &self.1.interface,
+                &self.1.scope.interface,
                 &prepared.info,
                 monitor,
                 prepared.deadline,

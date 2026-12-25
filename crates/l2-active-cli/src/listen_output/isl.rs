@@ -6,7 +6,7 @@ use l2_active::isl::{IslEvidence, IslMalformed, IslReport};
 use serde::Serialize;
 
 use super::collection::Context;
-use crate::{ActiveOutcome, Error, OutputFormat, format_mac, report_common::frame_hex};
+use crate::{ActiveOutcome, Error, MacText, OutputFormat, report_common::frame_hex};
 
 #[cfg(test)]
 #[path = "../../tests/switching/isl_renderer.rs"]
@@ -17,7 +17,7 @@ mod tests;
 enum Claim {
     Frame {
         destination_prefix_hex: String,
-        source_mac: String,
+        source_mac: MacText,
         media_type: u8,
         user: u8,
         priority: u8,
@@ -65,7 +65,7 @@ pub fn write(
                 decoded += 1;
                 Claim::Frame {
                     destination_prefix_hex: frame_hex(&header.destination_prefix())?,
-                    source_mac: format_mac(header.source_mac()),
+                    source_mac: MacText(header.source_mac()),
                     media_type: header.media_type(),
                     user: header.user(),
                     priority: header.priority(),

@@ -6,7 +6,7 @@ use l2_active_linux::{InterfaceInfo, ethernet_capabilities::EthernetCapabilities
 use serde::Serialize;
 
 use super::{
-    Error, OutputFormat, ethernet_view::EthernetView, format_mac,
+    Error, MacText, OutputFormat, ethernet_view::EthernetView,
     interface_capabilities::WirelessCapabilities, interface_view::InterfaceView,
 };
 
@@ -22,7 +22,7 @@ struct Report<'a> {
     operation: &'static str,
     #[serde(flatten)]
     interface: InterfaceView<'a>,
-    mac: String,
+    mac: MacText,
     mtu: u32,
     hardware_type: u16,
     up: bool,
@@ -56,7 +56,7 @@ pub fn write(
                 status: "ok",
                 operation: "capabilities",
                 interface: InterfaceView::new(info.name(), info.identity(), info.vlan()),
-                mac: format_mac(info.mac()),
+                mac: MacText(info.mac()),
                 mtu: info.mtu(),
                 hardware_type: info.hardware_type(),
                 up: info.is_up(),
@@ -66,8 +66,7 @@ pub fn write(
                 wireless,
                 ethernet: EthernetView::new(ethernet),
             };
-            serde_json::to_writer(&mut *output, &report).map_err(Error::Json)?;
-            writeln!(output).map_err(Error::Output)
+            crate::safe_json::write_compact_line(output, &report)
         }
     }
 }
@@ -90,7 +89,7 @@ fn write_text(
         output,
         "Link: {}  MAC: {}  MTU: {}  hardware type: {}",
         if info.is_up() { "up" } else { "down" },
-        format_mac(info.mac()),
+        MacText(info.mac()),
         info.mtu(),
         info.hardware_type()
     )
@@ -149,4 +148,43 @@ fn write_text(
     .map_err(Error::Output)?;
     EthernetView::new(ethernet).write_text(output)?;
     writeln!(output, "Raw packet permission: not checked").map_err(Error::Output)
+}
+
+#[cfg(all(test, target_os = "linux"))]
+mod tests {
+    use std::sync::atomic::AtomicBool;
+
+    use super::*;
+
+    #[test]
+    fn json_escapes_bidi_and_c1_controls_in_wireless_diagnostics()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let selector = l2_active_linux::InterfaceSelector::new("lo")?;
+        let info = l2_active_linux::discover(&selector)?;
+        let ethernet = l2_active_linux::ethernet_capabilities::discover(
+            &selector,
+            info.identity(),
+            crate::preflight::discovery_deadline()?,
+            &AtomicBool::new(false),
+        )?;
+        let wireless = WirelessCapabilities {
+            status: "unknown",
+            reason: Some("err\u{202e}reason".to_owned()),
+            detail: Some("c1\u{0085}detail".to_owned()),
+            phy_id: None,
+            phy_name: Some("phy\u{202e}0".to_owned()),
+            current_mode: None,
+            supported_modes: Vec::new(),
+            monitor_mode: "unknown",
+            injection: "unknown",
+        };
+        let mut out = Vec::new();
+        write(&info, &wireless, ethernet, OutputFormat::Json, &mut out)?;
+        let text = String::from_utf8(out)?;
+        assert!(!text.contains('\u{202e}'), "{text}");
+        assert!(!text.contains('\u{0085}'), "{text}");
+        assert!(text.contains("\\u202e"), "{text}");
+        assert!(text.contains("\\u0085"), "{text}");
+        Ok(())
+    }
 }

@@ -1,161 +1,46 @@
-//! Execute bounded active spanning-tree guard and TCN assessments
-
-#[cfg(target_os = "linux")]
-use std::io;
-use std::{io::Write, sync::atomic::AtomicBool};
+//! Execute bounded active spanning-tree guard, TCN, load, alternate, MSTP, and PVST+ assessments
 
 use crate::{
-    ActiveOutcome, Error, MstpArgs, OutputFormat, PvstArgs, StpAlternateArgs, StpGuardArgs,
-    StpLoadArgs, StpTcnArgs,
-    runner::{InterfaceProbe, run_interface_probe},
+    MstpArgs, PvstArgs, StpAlternateArgs, StpGuardArgs, StpLoadArgs, StpTcnArgs,
+    runner::define_interface_probe,
 };
 #[cfg(target_os = "linux")]
 use crate::{StpLoadMode, preflight::require_acknowledgements};
 
-pub fn run_load(
-    options: &StpLoadArgs,
-    format: OutputFormat,
-    cancelled: &AtomicBool,
-    output: &mut impl Write,
-) -> Result<ActiveOutcome, Error> {
-    run_interface_probe(&StpLoadRunner(options), format, cancelled, output)
-}
-
-pub fn run_alternate(
-    options: &StpAlternateArgs,
-    format: OutputFormat,
-    cancelled: &AtomicBool,
-    output: &mut impl Write,
-) -> Result<ActiveOutcome, Error> {
-    run_interface_probe(&StpAlternateRunner(options), format, cancelled, output)
-}
-
-pub fn run_mstp(
-    options: &MstpArgs,
-    format: OutputFormat,
-    cancelled: &AtomicBool,
-    output: &mut impl Write,
-) -> Result<ActiveOutcome, Error> {
-    run_interface_probe(&MstpRunner(options), format, cancelled, output)
-}
-
-pub fn run_pvst(
-    options: &PvstArgs,
-    format: OutputFormat,
-    cancelled: &AtomicBool,
-    output: &mut impl Write,
-) -> Result<ActiveOutcome, Error> {
-    run_interface_probe(&PvstRunner(options), format, cancelled, output)
-}
-
-struct MstpRunner<'a>(&'a MstpArgs);
-
-impl InterfaceProbe for MstpRunner<'_> {
-    fn operation(&self) -> &'static str {
-        "mstp_assess"
-    }
-    fn interface(&self) -> &l2_active_linux::InterfaceSelector {
-        &self.0.interface
-    }
-    #[cfg(target_os = "linux")]
-    type Plan = l2_active::stp::MstpProbe;
-    #[cfg(target_os = "linux")]
-    type Report = l2_active::stp::MstpReport;
-    #[cfg(target_os = "linux")]
-    fn session(&self) -> &crate::SessionArgs {
-        &self.0.session
-    }
-    #[cfg(target_os = "linux")]
-    fn prepare(
-        &self,
-        info: &l2_active_linux::InterfaceInfo,
-        limits: l2_active::Limits,
-    ) -> Result<Self::Plan, Error> {
+define_interface_probe! {
+    run: run_mstp,
+    runner: MstpRunner,
+    args: MstpArgs,
+    operation: "mstp_assess",
+    plan: l2_active::stp::MstpProbe,
+    report: l2_active::stp::MstpReport,
+    prepare: |options, info, limits| {
         require_acknowledgements(
-            self.0.allow_mstp_advertisement,
-            self.0.dedicated_interface,
+            options.allow_mstp_advertisement,
+            options.dedicated_interface,
             "MSTP assessment",
         )?;
-        let source = l2_core::MacAddress::new(info.mac()).map_err(Error::Address)?;
-        let port = std::num::NonZeroU16::new(self.0.port_number).ok_or_else(|| {
-            Error::Scope(io::Error::new(
-                io::ErrorKind::InvalidInput,
-                "MSTP port number is zero",
-            ))
-        })?;
-        let hops = std::num::NonZeroU8::new(self.0.remaining_hops).ok_or_else(|| {
-            Error::Scope(io::Error::new(
-                io::ErrorKind::InvalidInput,
-                "MSTP remaining hops is zero",
-            ))
-        })?;
-        let sends = std::num::NonZeroU8::new(self.0.sends).ok_or_else(|| {
-            Error::Scope(io::Error::new(
-                io::ErrorKind::InvalidInput,
-                "MSTP send count is zero",
-            ))
-        })?;
+        let source = l2_core::MacAddress::new(info.mac()).map_err(crate::Error::Address)?;
         l2_active::stp::MstpProbe::new(
             source,
-            self.0.external_root,
-            self.0.regional_root,
-            self.0.region_name.as_bytes(),
-            self.0.revision,
-            self.0.digest,
-            self.0.external_root_cost,
-            self.0.internal_root_cost,
-            port,
-            hops,
-            sends,
+            options.external_root,
+            options.regional_root,
+            options.region_name.as_bytes(),
+            options.revision,
+            options.digest,
+            options.external_root_cost,
+            options.internal_root_cost,
+            options.port_number,
+            options.remaining_hops,
+            options.sends,
             limits,
         )
-        .map_err(|error| Error::Encoding(io::Error::other(error)))
-    }
-    #[cfg(target_os = "linux")]
-    fn open(
-        &self,
-        helper: &std::path::Path,
-        info: &l2_active_linux::InterfaceInfo,
-        plan: &Self::Plan,
-        deadline: std::time::Instant,
-        cancelled: &AtomicBool,
-    ) -> io::Result<l2_active_linux::HelperLink> {
-        let acknowledgement = l2_active_linux::ActiveAssessmentAcknowledgement::new(
-            self.0.allow_mstp_advertisement,
-            self.0.dedicated_interface,
-        )?;
-        l2_active_linux::HelperLink::open_extended(
-            helper,
-            &self.0.interface,
-            info,
-            plan,
-            Some(acknowledgement),
-            deadline,
-            cancelled,
-        )
-    }
-    #[cfg(target_os = "linux")]
-    fn collect(
-        &self,
-        plan: &Self::Plan,
-        link: &mut l2_active_linux::HelperLink,
-        cancelled: &AtomicBool,
-        deadline: std::time::Instant,
-    ) -> Result<Self::Report, l2_active::RunError> {
-        plan.run_until(link, cancelled, deadline)
-    }
-    #[cfg(target_os = "linux")]
-    fn write(
-        &self,
-        info: &l2_active_linux::InterfaceInfo,
-        plan: &Self::Plan,
-        report: &Self::Report,
-        close_error: Option<&io::Error>,
-        format: OutputFormat,
-        output: &mut impl Write,
-    ) -> Result<ActiveOutcome, Error> {
+        .map_err(crate::Error::encoding)
+    },
+    open_consented: |options| (options.allow_mstp_advertisement, options.dedicated_interface),
+    write: |options, info, plan, report, close_error, format, output| {
         crate::stp_extended_output::write_mstp(
-            self.0,
+            options,
             info.vlan(),
             plan,
             report,
@@ -163,86 +48,30 @@ impl InterfaceProbe for MstpRunner<'_> {
             format,
             output,
         )
-    }
+    },
 }
 
-struct PvstRunner<'a>(&'a PvstArgs);
-
-impl InterfaceProbe for PvstRunner<'_> {
-    fn operation(&self) -> &'static str {
-        "pvst_assess"
-    }
-    fn interface(&self) -> &l2_active_linux::InterfaceSelector {
-        &self.0.interface
-    }
-    #[cfg(target_os = "linux")]
-    type Plan = l2_active::stp::PvstProbe;
-    #[cfg(target_os = "linux")]
-    type Report = l2_active::stp::PvstReport;
-    #[cfg(target_os = "linux")]
-    fn session(&self) -> &crate::SessionArgs {
-        &self.0.session
-    }
-    #[cfg(target_os = "linux")]
-    fn prepare(
-        &self,
-        info: &l2_active_linux::InterfaceInfo,
-        limits: l2_active::Limits,
-    ) -> Result<Self::Plan, Error> {
+define_interface_probe! {
+    run: run_pvst,
+    runner: PvstRunner,
+    args: PvstArgs,
+    operation: "pvst_assess",
+    plan: l2_active::stp::PvstProbe,
+    report: l2_active::stp::PvstReport,
+    prepare: |options, info, limits| {
         require_acknowledgements(
-            self.0.allow_pvst_advertisement,
-            self.0.dedicated_interface,
+            options.allow_pvst_advertisement,
+            options.dedicated_interface,
             "PVST assessment",
         )?;
-        let source = l2_core::MacAddress::new(info.mac()).map_err(Error::Address)?;
-        l2_active::stp::PvstProbe::new(source, self.0.root_mac, &self.0.vlan, limits)
-            .map_err(|error| Error::Encoding(io::Error::other(error)))
-    }
-    #[cfg(target_os = "linux")]
-    fn open(
-        &self,
-        helper: &std::path::Path,
-        info: &l2_active_linux::InterfaceInfo,
-        plan: &Self::Plan,
-        deadline: std::time::Instant,
-        cancelled: &AtomicBool,
-    ) -> io::Result<l2_active_linux::HelperLink> {
-        let acknowledgement = l2_active_linux::ActiveAssessmentAcknowledgement::new(
-            self.0.allow_pvst_advertisement,
-            self.0.dedicated_interface,
-        )?;
-        l2_active_linux::HelperLink::open_extended(
-            helper,
-            &self.0.interface,
-            info,
-            plan,
-            Some(acknowledgement),
-            deadline,
-            cancelled,
-        )
-    }
-    #[cfg(target_os = "linux")]
-    fn collect(
-        &self,
-        plan: &Self::Plan,
-        link: &mut l2_active_linux::HelperLink,
-        cancelled: &AtomicBool,
-        deadline: std::time::Instant,
-    ) -> Result<Self::Report, l2_active::RunError> {
-        plan.run_until(link, cancelled, deadline)
-    }
-    #[cfg(target_os = "linux")]
-    fn write(
-        &self,
-        info: &l2_active_linux::InterfaceInfo,
-        plan: &Self::Plan,
-        report: &Self::Report,
-        close_error: Option<&io::Error>,
-        format: OutputFormat,
-        output: &mut impl Write,
-    ) -> Result<ActiveOutcome, Error> {
+        let source = l2_core::MacAddress::new(info.mac()).map_err(crate::Error::Address)?;
+        l2_active::stp::PvstProbe::new(source, options.root_mac, &options.vlan, limits)
+            .map_err(crate::Error::encoding)
+    },
+    open_consented: |options| (options.allow_pvst_advertisement, options.dedicated_interface),
+    write: |options, info, plan, report, close_error, format, output| {
         crate::stp_extended_output::write_pvst(
-            self.0,
+            options,
             info.vlan(),
             plan,
             report,
@@ -250,90 +79,34 @@ impl InterfaceProbe for PvstRunner<'_> {
             format,
             output,
         )
-    }
+    },
 }
 
-struct StpLoadRunner<'a>(&'a StpLoadArgs);
-
-impl InterfaceProbe for StpLoadRunner<'_> {
-    fn operation(&self) -> &'static str {
-        "stp_load_assess"
-    }
-    fn interface(&self) -> &l2_active_linux::InterfaceSelector {
-        &self.0.interface
-    }
-    #[cfg(target_os = "linux")]
-    type Plan = l2_active::stp::StpLoadProbe;
-    #[cfg(target_os = "linux")]
-    type Report = l2_active::stp::StpReport;
-    #[cfg(target_os = "linux")]
-    fn session(&self) -> &crate::SessionArgs {
-        &self.0.session
-    }
-    #[cfg(target_os = "linux")]
-    fn prepare(
-        &self,
-        info: &l2_active_linux::InterfaceInfo,
-        limits: l2_active::Limits,
-    ) -> Result<Self::Plan, Error> {
+define_interface_probe! {
+    run: run_load,
+    runner: StpLoadRunner,
+    args: StpLoadArgs,
+    operation: "stp_load_assess",
+    plan: l2_active::stp::StpLoadProbe,
+    report: l2_active::stp::StpReport,
+    prepare: |options, info, limits| {
         require_acknowledgements(
-            self.0.allow_control_plane_load,
-            self.0.dedicated_interface,
+            options.allow_control_plane_load,
+            options.dedicated_interface,
             "STP load assessment",
         )?;
-        let source = l2_core::MacAddress::new(info.mac()).map_err(Error::Address)?;
-        let kind = match self.0.kind {
+        let source = l2_core::MacAddress::new(info.mac()).map_err(crate::Error::Address)?;
+        let kind = match options.kind {
             StpLoadMode::Configuration => l2_active::stp::StpLoadKind::Configuration,
             StpLoadMode::TopologyChange => l2_active::stp::StpLoadKind::TopologyChange,
         };
-        l2_active::stp::StpLoadProbe::new(source, kind, self.0.identity_count, limits)
-            .map_err(|error| Error::Encoding(io::Error::other(error)))
-    }
-    #[cfg(target_os = "linux")]
-    fn open(
-        &self,
-        helper: &std::path::Path,
-        info: &l2_active_linux::InterfaceInfo,
-        plan: &Self::Plan,
-        deadline: std::time::Instant,
-        cancelled: &AtomicBool,
-    ) -> io::Result<l2_active_linux::HelperLink> {
-        let acknowledgement = l2_active_linux::ActiveAssessmentAcknowledgement::new(
-            self.0.allow_control_plane_load,
-            self.0.dedicated_interface,
-        )?;
-        l2_active_linux::HelperLink::open_extended(
-            helper,
-            &self.0.interface,
-            info,
-            plan,
-            Some(acknowledgement),
-            deadline,
-            cancelled,
-        )
-    }
-    #[cfg(target_os = "linux")]
-    fn collect(
-        &self,
-        plan: &Self::Plan,
-        link: &mut l2_active_linux::HelperLink,
-        cancelled: &AtomicBool,
-        deadline: std::time::Instant,
-    ) -> Result<Self::Report, l2_active::RunError> {
-        plan.run_until(link, cancelled, deadline)
-    }
-    #[cfg(target_os = "linux")]
-    fn write(
-        &self,
-        info: &l2_active_linux::InterfaceInfo,
-        plan: &Self::Plan,
-        report: &Self::Report,
-        close_error: Option<&io::Error>,
-        format: OutputFormat,
-        output: &mut impl Write,
-    ) -> Result<ActiveOutcome, Error> {
+        l2_active::stp::StpLoadProbe::new(source, kind, options.identity_count, limits)
+            .map_err(crate::Error::encoding)
+    },
+    open_consented: |options| (options.allow_control_plane_load, options.dedicated_interface),
+    write: |options, info, plan, report, close_error, format, output| {
         let context = crate::listen_output::collection::Context::active(
-            &self.0.interface,
+            &options.scope.interface,
             info.vlan(),
             plan.limits(),
             close_error,
@@ -347,98 +120,36 @@ impl InterfaceProbe for StpLoadRunner<'_> {
             format,
             output,
         )
-    }
+    },
 }
 
-struct StpAlternateRunner<'a>(&'a StpAlternateArgs);
-
-impl InterfaceProbe for StpAlternateRunner<'_> {
-    fn operation(&self) -> &'static str {
-        "stp_alternate_assess"
-    }
-    fn interface(&self) -> &l2_active_linux::InterfaceSelector {
-        &self.0.interface
-    }
-    #[cfg(target_os = "linux")]
-    type Plan = l2_active::stp::StpAlternateProbe;
-    #[cfg(target_os = "linux")]
-    type Report = l2_active::stp::StpReport;
-    #[cfg(target_os = "linux")]
-    fn session(&self) -> &crate::SessionArgs {
-        &self.0.session
-    }
-    #[cfg(target_os = "linux")]
-    fn prepare(
-        &self,
-        info: &l2_active_linux::InterfaceInfo,
-        limits: l2_active::Limits,
-    ) -> Result<Self::Plan, Error> {
+define_interface_probe! {
+    run: run_alternate,
+    runner: StpAlternateRunner,
+    args: StpAlternateArgs,
+    operation: "stp_alternate_assess",
+    plan: l2_active::stp::StpAlternateProbe,
+    report: l2_active::stp::StpReport,
+    prepare: |options, info, limits| {
         require_acknowledgements(
-            self.0.allow_role_advertisement,
-            self.0.dedicated_interface,
+            options.allow_role_advertisement,
+            options.dedicated_interface,
             "STP alternate-role assessment",
         )?;
-        let source = l2_core::MacAddress::new(info.mac()).map_err(Error::Address)?;
-        let cost = std::num::NonZeroU32::new(self.0.root_path_cost).ok_or_else(|| {
-            Error::Scope(io::Error::new(
-                io::ErrorKind::InvalidInput,
-                "root path cost is zero",
-            ))
-        })?;
-        let port = std::num::NonZeroU16::new(self.0.port_number).ok_or_else(|| {
-            Error::Scope(io::Error::new(
-                io::ErrorKind::InvalidInput,
-                "port number is zero",
-            ))
-        })?;
-        l2_active::stp::StpAlternateProbe::new(source, self.0.root_mac, cost, port, limits)
-            .map_err(|error| Error::Encoding(io::Error::other(error)))
-    }
-    #[cfg(target_os = "linux")]
-    fn open(
-        &self,
-        helper: &std::path::Path,
-        info: &l2_active_linux::InterfaceInfo,
-        plan: &Self::Plan,
-        deadline: std::time::Instant,
-        cancelled: &AtomicBool,
-    ) -> io::Result<l2_active_linux::HelperLink> {
-        let acknowledgement = l2_active_linux::ActiveAssessmentAcknowledgement::new(
-            self.0.allow_role_advertisement,
-            self.0.dedicated_interface,
-        )?;
-        l2_active_linux::HelperLink::open_extended(
-            helper,
-            &self.0.interface,
-            info,
-            plan,
-            Some(acknowledgement),
-            deadline,
-            cancelled,
+        let source = l2_core::MacAddress::new(info.mac()).map_err(crate::Error::Address)?;
+        l2_active::stp::StpAlternateProbe::new(
+            source,
+            options.root_mac,
+            options.root_path_cost,
+            options.port_number,
+            limits,
         )
-    }
-    #[cfg(target_os = "linux")]
-    fn collect(
-        &self,
-        plan: &Self::Plan,
-        link: &mut l2_active_linux::HelperLink,
-        cancelled: &AtomicBool,
-        deadline: std::time::Instant,
-    ) -> Result<Self::Report, l2_active::RunError> {
-        plan.run_until(link, cancelled, deadline)
-    }
-    #[cfg(target_os = "linux")]
-    fn write(
-        &self,
-        info: &l2_active_linux::InterfaceInfo,
-        plan: &Self::Plan,
-        report: &Self::Report,
-        close_error: Option<&io::Error>,
-        format: OutputFormat,
-        output: &mut impl Write,
-    ) -> Result<ActiveOutcome, Error> {
+        .map_err(crate::Error::encoding)
+    },
+    open_consented: |options| (options.allow_role_advertisement, options.dedicated_interface),
+    write: |options, info, plan, report, close_error, format, output| {
         let context = crate::listen_output::collection::Context::active(
-            &self.0.interface,
+            &options.scope.interface,
             info.vlan(),
             plan.limits(),
             close_error,
@@ -452,99 +163,38 @@ impl InterfaceProbe for StpAlternateRunner<'_> {
             format,
             output,
         )
-    }
+    },
 }
 
-pub fn run(
-    options: &StpGuardArgs,
-    format: OutputFormat,
-    cancelled: &AtomicBool,
-    output: &mut impl Write,
-) -> Result<ActiveOutcome, Error> {
-    run_interface_probe(&StpRunner(options), format, cancelled, output)
-}
-
-pub fn run_tcn(
-    options: &StpTcnArgs,
-    format: OutputFormat,
-    cancelled: &AtomicBool,
-    output: &mut impl Write,
-) -> Result<ActiveOutcome, Error> {
-    run_interface_probe(&StpTcnRunner(options), format, cancelled, output)
-}
-
-struct StpTcnRunner<'a>(&'a StpTcnArgs);
-
-impl InterfaceProbe for StpTcnRunner<'_> {
-    fn operation(&self) -> &'static str {
-        "stp_tcn_assess"
-    }
-    fn interface(&self) -> &l2_active_linux::InterfaceSelector {
-        &self.0.interface
-    }
-    #[cfg(target_os = "linux")]
-    type Plan = l2_active::stp::StpTcnProbe;
-    #[cfg(target_os = "linux")]
-    type Report = l2_active::stp::StpReport;
-    #[cfg(target_os = "linux")]
-    fn session(&self) -> &crate::SessionArgs {
-        &self.0.session
-    }
-    #[cfg(target_os = "linux")]
-    fn prepare(
-        &self,
-        info: &l2_active_linux::InterfaceInfo,
-        limits: l2_active::Limits,
-    ) -> Result<Self::Plan, Error> {
+define_interface_probe! {
+    run: run_tcn,
+    runner: StpTcnRunner,
+    args: StpTcnArgs,
+    operation: "stp_tcn_assess",
+    plan: l2_active::stp::StpTcnProbe,
+    report: l2_active::stp::StpReport,
+    prepare: |options, info, limits| {
         require_acknowledgements(
-            self.0.allow_topology_change,
-            self.0.dedicated_interface,
+            options.allow_topology_change,
+            options.dedicated_interface,
             "STP TCN assessment",
         )?;
-        let source = l2_core::MacAddress::new(info.mac()).map_err(Error::Address)?;
-        l2_active::stp::StpTcnProbe::new(source, limits)
-            .map_err(|error| Error::Encoding(io::Error::other(error)))
-    }
-    #[cfg(target_os = "linux")]
-    fn open(
-        &self,
-        helper: &std::path::Path,
-        info: &l2_active_linux::InterfaceInfo,
-        plan: &Self::Plan,
-        deadline: std::time::Instant,
-        cancelled: &AtomicBool,
-    ) -> io::Result<l2_active_linux::HelperLink> {
+        let source = l2_core::MacAddress::new(info.mac()).map_err(crate::Error::Address)?;
+        l2_active::stp::StpTcnProbe::new(source, limits).map_err(crate::Error::encoding)
+    },
+    open: |options, helper, info, plan, deadline, cancelled| {
         l2_active_linux::HelperLink::open_stp_tcn_probe(
             helper,
-            &self.0.interface,
+            &options.scope.interface,
             info,
             plan,
             deadline,
             cancelled,
         )
-    }
-    #[cfg(target_os = "linux")]
-    fn collect(
-        &self,
-        plan: &Self::Plan,
-        link: &mut l2_active_linux::HelperLink,
-        cancelled: &AtomicBool,
-        deadline: std::time::Instant,
-    ) -> Result<Self::Report, l2_active::RunError> {
-        plan.run_until(link, cancelled, deadline)
-    }
-    #[cfg(target_os = "linux")]
-    fn write(
-        &self,
-        info: &l2_active_linux::InterfaceInfo,
-        plan: &Self::Plan,
-        report: &Self::Report,
-        close_error: Option<&io::Error>,
-        format: OutputFormat,
-        output: &mut impl Write,
-    ) -> Result<ActiveOutcome, Error> {
+    },
+    write: |options, info, plan, report, close_error, format, output| {
         crate::listen_output::write_stp_tcn_probe(
-            &self.0.interface,
+            &options.scope.interface,
             info.vlan(),
             plan.limits(),
             report,
@@ -552,81 +202,38 @@ impl InterfaceProbe for StpTcnRunner<'_> {
             format,
             output,
         )
-    }
+    },
 }
 
-struct StpRunner<'a>(&'a StpGuardArgs);
-
-impl InterfaceProbe for StpRunner<'_> {
-    fn operation(&self) -> &'static str {
-        "stp_guard_assess"
-    }
-    fn interface(&self) -> &l2_active_linux::InterfaceSelector {
-        &self.0.interface
-    }
-    #[cfg(target_os = "linux")]
-    type Plan = l2_active::stp::StpGuardProbe;
-    #[cfg(target_os = "linux")]
-    type Report = l2_active::stp::StpReport;
-    #[cfg(target_os = "linux")]
-    fn session(&self) -> &crate::SessionArgs {
-        &self.0.session
-    }
-    #[cfg(target_os = "linux")]
-    fn prepare(
-        &self,
-        info: &l2_active_linux::InterfaceInfo,
-        limits: l2_active::Limits,
-    ) -> Result<Self::Plan, Error> {
+define_interface_probe! {
+    run: run,
+    runner: StpRunner,
+    args: StpGuardArgs,
+    operation: "stp_guard_assess",
+    plan: l2_active::stp::StpGuardProbe,
+    report: l2_active::stp::StpReport,
+    prepare: |options, info, limits| {
         require_acknowledgements(
-            self.0.allow_superior_bpdu,
-            self.0.dedicated_interface,
+            options.allow_superior_bpdu,
+            options.dedicated_interface,
             "STP guard assessment",
         )?;
-        let source = l2_core::MacAddress::new(info.mac()).map_err(Error::Address)?;
-        l2_active::stp::StpGuardProbe::new(source, limits)
-            .map_err(|error| Error::Encoding(io::Error::other(error)))
-    }
-    #[cfg(target_os = "linux")]
-    fn open(
-        &self,
-        helper: &std::path::Path,
-        info: &l2_active_linux::InterfaceInfo,
-        plan: &Self::Plan,
-        deadline: std::time::Instant,
-        cancelled: &AtomicBool,
-    ) -> io::Result<l2_active_linux::HelperLink> {
+        let source = l2_core::MacAddress::new(info.mac()).map_err(crate::Error::Address)?;
+        l2_active::stp::StpGuardProbe::new(source, limits).map_err(crate::Error::encoding)
+    },
+    open: |options, helper, info, plan, deadline, cancelled| {
         l2_active_linux::HelperLink::open_stp_guard_probe(
             helper,
-            &self.0.interface,
+            &options.scope.interface,
             info,
             plan,
             deadline,
             cancelled,
         )
-    }
-    #[cfg(target_os = "linux")]
-    fn collect(
-        &self,
-        plan: &Self::Plan,
-        link: &mut l2_active_linux::HelperLink,
-        cancelled: &AtomicBool,
-        deadline: std::time::Instant,
-    ) -> Result<Self::Report, l2_active::RunError> {
-        plan.run_until(link, cancelled, deadline)
-    }
-    #[cfg(target_os = "linux")]
-    fn write(
-        &self,
-        info: &l2_active_linux::InterfaceInfo,
-        plan: &Self::Plan,
-        report: &Self::Report,
-        close_error: Option<&io::Error>,
-        format: OutputFormat,
-        output: &mut impl Write,
-    ) -> Result<ActiveOutcome, Error> {
+    },
+    write: |options, info, plan, report, close_error, format, output| {
         let context = crate::listen_output::collection::Context::active(
-            &self.0.interface,
+            &options.scope.interface,
             info.vlan(),
             plan.limits(),
             close_error,
@@ -638,5 +245,5 @@ impl InterfaceProbe for StpRunner<'_> {
             format,
             output,
         )
-    }
+    },
 }

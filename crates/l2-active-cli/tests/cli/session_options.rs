@@ -64,25 +64,25 @@ fn run_expired_probe(
         ActiveCommand::Arp {
             command: ArpCommand::Probe(args),
         } => {
-            let (limits, _) = start(&args.session)?;
+            let (limits, _) = start(&args.scope.session)?;
             probe::run_until(args, limits, now, OutputFormat::Json, &cancelled, output)?
         }
         ActiveCommand::Dhcp {
             command: DhcpCommand::Probe(args),
         } => {
-            let (limits, _) = start(&args.session)?;
+            let (limits, _) = start(&args.scope.session)?;
             dhcp_probe::run_until(args, limits, now, OutputFormat::Json, &cancelled, output)?
         }
         ActiveCommand::Ndp {
             command: NdpCommand::Probe(args),
         } => {
-            let (limits, _) = start(&args.session)?;
+            let (limits, _) = start(&args.scope.session)?;
             ndp_probe::run_until(args, limits, now, OutputFormat::Json, &cancelled, output)?
         }
         ActiveCommand::Dot1x {
             command: Dot1xCommand::Probe(args),
         } => {
-            let (limits, _) = start(&args.session)?;
+            let (limits, _) = start(&args.scope.session)?;
             dot1x_probe::run_until(args, limits, now, OutputFormat::Json, &cancelled, output)?
         }
         _ => return Err("expected a probe".into()),
@@ -98,16 +98,16 @@ fn probe_budget_precedes_lookup() -> Result<(), Box<dyn StdError>> {
         let session = match &mut cli.active.command {
             ActiveCommand::Arp {
                 command: ArpCommand::Probe(args),
-            } => &mut args.session,
+            } => &mut args.scope.session,
             ActiveCommand::Dhcp {
                 command: DhcpCommand::Probe(args),
-            } => &mut args.session,
+            } => &mut args.scope.session,
             ActiveCommand::Ndp {
                 command: NdpCommand::Probe(args),
-            } => &mut args.session,
+            } => &mut args.scope.session,
             ActiveCommand::Dot1x {
                 command: Dot1xCommand::Probe(args),
-            } => &mut args.session,
+            } => &mut args.scope.session,
             _ => return Err("expected a probe".into()),
         };
         session.timeout_ms = 0;

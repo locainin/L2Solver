@@ -6,10 +6,13 @@ use std::{
 use clap::Parser;
 use l2_active::{Limits, ReceiveEvent, dhcp::DhcpProbe};
 use l2_core::MacAddress;
+use serde_json::json;
 
 use super::write;
-use crate::test_support as support;
-use crate::{ActiveCommand, ActiveOutcome, Cli, DhcpCommand, DhcpProbeArgs, OutputFormat};
+use crate::{
+    ActiveCommand, ActiveOutcome, Cli, DhcpCommand, DhcpProbeArgs, OutputFormat,
+    fixture_assert::assert_pointers, test_support as support,
+};
 
 const OFFER: &[u8] = include_bytes!("../../../l2-active/tests/dhcp/fixtures/offer.bin");
 const UNEXPECTED: &[u8] =
@@ -97,21 +100,17 @@ fn unexpected_server_is_a_finding_with_its_original_offer() -> Result<(), Box<dy
     assert_eq!(outcome, ActiveOutcome::Findings);
     let value: serde_json::Value = serde_json::from_slice(&bytes)?;
     crate::fixture_assert::sampled_non_vlan_scope(&value);
-    assert_eq!(
-        value.get("status").and_then(serde_json::Value::as_str),
-        Some("unexpected_server")
-    );
-    assert_eq!(
-        value
-            .pointer("/offers/0/matches_expected")
-            .and_then(serde_json::Value::as_bool),
-        Some(false)
-    );
-    assert_eq!(
-        value
-            .pointer("/offers/0/captured_bytes")
-            .and_then(serde_json::Value::as_u64),
-        Some(u64::try_from(UNEXPECTED.len())?)
+    assert_pointers(
+        &value,
+        &[
+            ("/status", json!("unexpected_server")),
+            ("/offers/0/matches_expected", json!(false)),
+            (
+                "/offers/0/captured_bytes",
+                json!(u64::try_from(UNEXPECTED.len())?),
+            ),
+        ],
+        "dhcp_unexpected_server",
     );
     assert_eq!(link.sent.len(), 1);
     Ok(())
@@ -167,27 +166,15 @@ fn loss_and_failed_cleanup_keep_the_observed_offer_in_an_incomplete_report()
     )?;
     assert_eq!(outcome, ActiveOutcome::Incomplete);
     let value: serde_json::Value = serde_json::from_slice(&bytes)?;
-    assert_eq!(
-        value.get("status").and_then(serde_json::Value::as_str),
-        Some("observed")
-    );
-    assert_eq!(
-        value
-            .pointer("/rx/capture_loss")
-            .and_then(serde_json::Value::as_u64),
-        Some(2)
-    );
-    assert_eq!(
-        value
-            .pointer("/cleanup/confirmed")
-            .and_then(serde_json::Value::as_bool),
-        Some(false)
-    );
-    assert_eq!(
-        value
-            .pointer("/offers/0/server_identifier")
-            .and_then(serde_json::Value::as_str),
-        Some("192.0.2.1")
+    assert_pointers(
+        &value,
+        &[
+            ("/status", json!("observed")),
+            ("/rx/capture_loss", json!(2)),
+            ("/cleanup/confirmed", json!(false)),
+            ("/offers/0/server_identifier", json!("192.0.2.1")),
+        ],
+        "dhcp_loss_and_cleanup",
     );
     Ok(())
 }

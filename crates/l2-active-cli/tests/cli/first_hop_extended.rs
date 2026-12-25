@@ -5,49 +5,42 @@ use std::{
     time::Duration,
 };
 
+use crate::namespace::{CliCase, run_cli_case};
+
 const FIXTURE: &str = "../l2-active/tests/first_hop/extended/fixtures/veth.py";
 
 fn run_case(
     mode: &str,
     test: &str,
     peer: impl FnOnce() -> Result<Vec<u8>, Box<dyn Error>>,
-    args: &[&str],
+    args: &str,
     operation: &str,
     status: &str,
-    evidence_path: &str,
+    evidence_ptr: &str,
 ) -> Result<(), Box<dyn Error>> {
-    if crate::namespace::child_mode(mode)? {
-        let interface = std::env::var("L2_TEST_FIRST_HOP_INTERFACE")?;
-        let mut full = args.to_vec();
-        full.extend(["--interface", interface.as_str()]);
-        let (report, _) = crate::namespace::run_cli_json(&full, "600")?;
-        assert_eq!(crate::json_str(&report, "/operation")?, operation);
-        assert_eq!(crate::json_str(&report, "/status")?, status);
-        assert_eq!(crate::json_str(&report, "/completion")?, "complete");
-        assert_eq!(crate::json_u64(&report, "/tx/accepted_packets")?, 2);
-        assert!(crate::json_bool(&report, "/cleanup/confirmed")?);
-        let evidence = report
-            .pointer(evidence_path)
-            .ok_or("missing peer evidence")?;
-        assert!(
-            evidence.as_u64().is_some_and(|v| v != 0)
-                || evidence.as_array().is_some_and(|v| !v.is_empty()),
-            "assessment did not retain the owned-veth peer frame: {report}"
-        );
-        return Ok(());
-    }
-    let hex = crate::namespace::hex_encode(&peer()?);
-    crate::namespace::run_veth_fixture(
-        FIXTURE,
+    let hex = if std::env::var_os("L2_ACTIVE_CLI_TEST_CHILD").is_some() {
+        String::new()
+    } else {
+        crate::namespace::hex_encode(&peer()?)
+    };
+    run_cli_case(&CliCase {
+        fixture: FIXTURE,
         mode,
         test,
-        &[("L2_TEST_FIRST_HOP_PEER_HEX", &hex)],
-        &[
+        interface_env: "L2_TEST_FIRST_HOP_INTERFACE",
+        args,
+        timeout_ms: "600",
+        operation,
+        status,
+        sends: 2,
+        check_delivery_unconfirmed: false,
+        evidence_ptr: Some(evidence_ptr),
+        extra_env: &[("L2_TEST_FIRST_HOP_PEER_HEX", &hex)],
+        markers: &[
             "frames_captured=2",
             "peer_frame_delivered=true cleanup_confirmed=true",
         ],
-    )?;
-    Ok(())
+    })
 }
 
 #[test]
@@ -56,28 +49,9 @@ fn hsrp_advertisement_cli_transmits_and_observes_peer() -> Result<(), Box<dyn Er
         "hsrp-advertise",
         "first_hop_extended::hsrp_advertisement_cli_transmits_and_observes_peer",
         peer_hsrp,
-        &[
-            "hsrp",
-            "advertise",
-            "--virtual-ip",
-            "192.0.2.1",
-            "--source-ip",
-            "192.0.2.10",
-            "--group",
-            "7",
-            "--hello-seconds",
-            "1",
-            "--hold-seconds",
-            "3",
-            "--priority",
-            "120",
-            "--sends",
-            "2",
-            "--interval-ms",
-            "100",
-            "--allow-hsrp-advertisement",
-            "--dedicated-interface",
-        ],
+        "hsrp advertise --virtual-ip 192.0.2.1 --source-ip 192.0.2.10 --group 7 \
+         --hello-seconds 1 --hold-seconds 3 --priority 120 --sends 2 --interval-ms 100 \
+         --allow-hsrp-advertisement --dedicated-interface",
         "hsrp_advertise",
         "peer_advertisement_observed",
         "/peer_advertisements",
@@ -90,24 +64,9 @@ fn vrrp_v3_cli_transmits_and_observes_peer() -> Result<(), Box<dyn Error>> {
         "vrrp-advertise",
         "first_hop_extended::vrrp_v3_cli_transmits_and_observes_peer",
         peer_vrrp,
-        &[
-            "vrrp",
-            "advertise",
-            "--source-ip",
-            "192.0.2.10",
-            "--virtual-ip",
-            "192.0.2.1",
-            "--vrid",
-            "11",
-            "--priority",
-            "110",
-            "--sends",
-            "2",
-            "--interval-ms",
-            "100",
-            "--allow-vrrp-advertisement",
-            "--dedicated-interface",
-        ],
+        "vrrp advertise --source-ip 192.0.2.10 --virtual-ip 192.0.2.1 --vrid 11 \
+         --priority 110 --sends 2 --interval-ms 100 --allow-vrrp-advertisement \
+         --dedicated-interface",
         "vrrp_v3_advertise",
         "peer_advertisement_observed",
         "/peer_advertisements",
@@ -120,24 +79,9 @@ fn vrrp_v3_ipv6_cli_transmits_and_observes_peer() -> Result<(), Box<dyn Error>> 
         "vrrp6-advertise",
         "first_hop_extended::vrrp_v3_ipv6_cli_transmits_and_observes_peer",
         peer_vrrp6,
-        &[
-            "vrrp",
-            "advertise",
-            "--source-ip",
-            "fe80::10",
-            "--virtual-ip",
-            "2001:db8::1",
-            "--vrid",
-            "12",
-            "--priority",
-            "110",
-            "--sends",
-            "2",
-            "--interval-ms",
-            "100",
-            "--allow-vrrp-advertisement",
-            "--dedicated-interface",
-        ],
+        "vrrp advertise --source-ip fe80::10 --virtual-ip 2001:db8::1 --vrid 12 \
+         --priority 110 --sends 2 --interval-ms 100 --allow-vrrp-advertisement \
+         --dedicated-interface",
         "vrrp_v3_advertise",
         "peer_advertisement_observed",
         "/peer_advertisements",
@@ -150,30 +94,10 @@ fn glbp_cli_transmits_and_observes_peer() -> Result<(), Box<dyn Error>> {
         "glbp-advertise",
         "first_hop_extended::glbp_cli_transmits_and_observes_peer",
         peer_glbp,
-        &[
-            "glbp",
-            "advertise",
-            "--virtual-ip",
-            "192.0.2.1",
-            "--source-ip",
-            "192.0.2.10",
-            "--group",
-            "17",
-            "--priority",
-            "120",
-            "--hello-ms",
-            "100",
-            "--hold-ms",
-            "300",
-            "--redirect-seconds",
-            "600",
-            "--forwarder-timeout-seconds",
-            "1200",
-            "--sends",
-            "2",
-            "--allow-glbp-advertisement",
-            "--dedicated-interface",
-        ],
+        "glbp advertise --virtual-ip 192.0.2.1 --source-ip 192.0.2.10 --group 17 \
+         --priority 120 --hello-ms 100 --hold-ms 300 --redirect-seconds 600 \
+         --forwarder-timeout-seconds 1200 --sends 2 --allow-glbp-advertisement \
+         --dedicated-interface",
         "glbp_advertise",
         "peer_hello_observed",
         "/observations",

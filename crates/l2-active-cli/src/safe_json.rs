@@ -23,6 +23,11 @@ pub fn write_compact_line<T: Serialize>(
     writeln!(output).map_err(crate::Error::Output)
 }
 
+pub fn write_compact_line_io<T: Serialize>(output: &mut impl Write, value: &T) -> io::Result<()> {
+    write_json(&mut *output, value, serde_json::ser::CompactFormatter).map_err(io::Error::other)?;
+    writeln!(output)
+}
+
 // JSON escapes preserve the original value when a consumer decodes it
 struct SafeFormatter<F>(F);
 

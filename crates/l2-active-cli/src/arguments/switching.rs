@@ -1,14 +1,20 @@
 //! Switching control-plane CLI arguments for DTP, VTP, and STP/RSTP/MSTP/PVST+
 
-use std::{net::Ipv4Addr, path::PathBuf};
+use std::{
+    net::Ipv4Addr,
+    num::{NonZeroU8, NonZeroU16, NonZeroU32},
+    path::PathBuf,
+};
 
 use clap::{Args, Subcommand, ValueEnum};
-use l2_active_linux::InterfaceSelector;
 use l2_core::MacAddress;
 
 use super::{
-    parsers::{dtp_domain, hex_16, interface_selector, mac_address, stp_region, vtp_text},
-    root::{ListenArgs, SessionArgs},
+    parsers::{
+        dtp_domain, hex_16, mac_address, nonzero_u8_range, nonzero_u16_range, nonzero_u32_range,
+        stp_region, vtp_text,
+    },
+    root::{InterfaceSessionArgs, ListenArgs},
 };
 use crate::observer_arguments::ObserveArgs;
 
@@ -24,9 +30,9 @@ pub enum DtpCommand {
 /// Explicit interface and bounded DTP negotiation parameters
 #[derive(Clone, Debug, Eq, Args, PartialEq)]
 pub struct DtpNegotiateArgs {
-    /// Dedicated physical interface connected to the assessed switch port
-    #[arg(long, value_name = "INTERFACE", value_parser = interface_selector)]
-    pub interface: InterfaceSelector,
+    /// Dedicated physical interface and finite observation budgets
+    #[command(flatten)]
+    pub scope: InterfaceSessionArgs,
 
     /// DTP/VTP domain advertised by the probe; empty uses the protocol default
     #[arg(long, value_name = "ASCII", default_value = "", value_parser = dtp_domain)]
@@ -43,10 +49,6 @@ pub struct DtpNegotiateArgs {
     /// Assert that the selected interface is dedicated to this assessment
     #[arg(long, required = true, action = clap::ArgAction::SetTrue)]
     pub dedicated_interface: bool,
-
-    /// Shared helper selection and finite observation budgets
-    #[command(flatten)]
-    pub session: SessionArgs,
 }
 
 /// Supported VTP observation and bounded add-one-VLAN operations
@@ -57,19 +59,19 @@ pub enum VtpCommand {
     /// Acquire one peer-pinned database, sending one request only when the Summary has no followers
     Acquire(VtpAcquireArgs),
     /// Add one VLAN using a digest-consistent Summary and complete Subset database
-    AddVlan(VtpAddVlanArgs),
+    AddVlan(Box<VtpAddVlanArgs>),
     /// Delete one VLAN using a digest-consistent complete database transaction
-    DeleteVlan(VtpDeleteVlanArgs),
+    DeleteVlan(Box<VtpDeleteVlanArgs>),
     /// Delete all supplied non-default VLANs using a complete database transaction
-    DeleteAllVlans(VtpDeleteAllVlansArgs),
+    DeleteAllVlans(Box<VtpDeleteAllVlansArgs>),
 }
 
 /// Pinned peer and consent for one bounded VTP database acquisition
 #[derive(Clone, Debug, Eq, Args, PartialEq)]
 pub struct VtpAcquireArgs {
-    /// Dedicated physical interface connected to the assessed switch port
-    #[arg(long, value_name = "INTERFACE", value_parser = interface_selector)]
-    pub interface: InterfaceSelector,
+    /// Dedicated physical interface and finite observation budgets
+    #[command(flatten)]
+    pub scope: InterfaceSessionArgs,
 
     /// Exact Ethernet identity of the VTP peer whose database is accepted
     #[arg(long, value_name = "MAC", value_parser = mac_address)]
@@ -86,18 +88,14 @@ pub struct VtpAcquireArgs {
     /// Assert that the selected interface is dedicated to this assessment
     #[arg(long, required = true, action = clap::ArgAction::SetTrue)]
     pub dedicated_interface: bool,
-
-    /// Shared helper selection and finite observation budgets
-    #[command(flatten)]
-    pub session: SessionArgs,
 }
 
-/// Explicit fields and acknowledgements for one VTP VLAN advertisement
+/// Shared interface, snapshot, revision, and consent fields for VTP database transactions
 #[derive(Clone, Debug, Eq, Args, PartialEq)]
-pub struct VtpAddVlanArgs {
-    /// Dedicated physical interface connected to the assessed switch port
-    #[arg(long, value_name = "INTERFACE", value_parser = interface_selector)]
-    pub interface: InterfaceSelector,
+pub struct VtpTransactionArgs {
+    /// Dedicated physical interface and finite observation budgets
+    #[command(flatten)]
+    pub scope: InterfaceSessionArgs,
 
     /// Printable VTP management domain, 1 through 32 bytes
     #[arg(long, value_name = "ASCII", value_parser = vtp_text)]
@@ -115,21 +113,13 @@ pub struct VtpAddVlanArgs {
     #[arg(
         long,
         value_name = "PATH",
-        long_help = "JSON object with a `vlans` array. Each record requires id, status, vlan_type, mtu, said, name, and optional `tlvs` entries containing tag and values. The complete current database is required."
+        long_help = "JSON object with a `vlans` array or a `vtp acquire` JSON report/snapshot. Each record requires id, status, vlan_type, mtu, said, either `name` or `name_hex`, and optional `tlvs` entries containing tag and values. The complete current database is required."
     )]
     pub snapshot: PathBuf,
 
     /// Updater IPv4 address included in the digest-bearing Summary
     #[arg(long, value_name = "IPV4")]
     pub updater: Ipv4Addr,
-
-    /// VLAN identifier carried by the typed subset record
-    #[arg(long, value_name = "VLAN", value_parser = clap::value_parser!(u16).range(1..=4094))]
-    pub vlan_id: u16,
-
-    /// Printable VLAN name, 1 through 32 bytes
-    #[arg(long, value_name = "ASCII", value_parser = vtp_text)]
-    pub vlan_name: String,
 
     /// Acknowledge that VTP advertisements can change a switch VLAN database
     #[arg(long, required = true, action = clap::ArgAction::SetTrue)]
@@ -138,66 +128,42 @@ pub struct VtpAddVlanArgs {
     /// Assert that the selected interface is dedicated to this assessment
     #[arg(long, required = true, action = clap::ArgAction::SetTrue)]
     pub dedicated_interface: bool,
+}
 
-    /// Shared helper selection and finite observation budgets
+/// Explicit fields and acknowledgements for one VTP VLAN advertisement
+#[derive(Clone, Debug, Eq, Args, PartialEq)]
+pub struct VtpAddVlanArgs {
+    /// Shared VTP transaction scope, snapshot, and consent
     #[command(flatten)]
-    pub session: SessionArgs,
+    pub transaction: VtpTransactionArgs,
+
+    /// VLAN identifier carried by the typed subset record
+    #[arg(long, value_name = "VLAN", value_parser = clap::value_parser!(u16).range(1..=4094))]
+    pub vlan_id: u16,
+
+    /// Printable VLAN name, 1 through 32 bytes
+    #[arg(long, value_name = "ASCII", value_parser = vtp_text)]
+    pub vlan_name: String,
 }
 
 /// Explicit fields for one VTP delete-one database transaction
 #[derive(Clone, Debug, Eq, Args, PartialEq)]
 pub struct VtpDeleteVlanArgs {
-    #[arg(long, value_name = "INTERFACE", value_parser = interface_selector)]
-    pub interface: InterfaceSelector,
-    #[arg(long, value_name = "ASCII", value_parser = vtp_text)]
-    pub domain: String,
-    #[arg(long, value_name = "REVISION", value_parser = clap::value_parser!(u32).range(1..))]
-    pub revision: u32,
-    #[arg(long, default_value_t = 2, value_parser = clap::value_parser!(u8).range(1..=2))]
-    pub version: u8,
-    #[arg(
-        long,
-        value_name = "PATH",
-        long_help = "JSON object with a `vlans` array. Each record requires id, status, vlan_type, mtu, said, name, and optional `tlvs` entries containing tag and values. The complete current database is required."
-    )]
-    pub snapshot: PathBuf,
-    #[arg(long, value_name = "IPV4")]
-    pub updater: Ipv4Addr,
+    /// Shared VTP transaction scope, snapshot, and consent
+    #[command(flatten)]
+    pub transaction: VtpTransactionArgs,
+
+    /// VLAN identifier removed by the database transaction
     #[arg(long, value_name = "VLAN", value_parser = clap::value_parser!(u16).range(1..=4094))]
     pub vlan_id: u16,
-    #[arg(long, required = true, action = clap::ArgAction::SetTrue)]
-    pub allow_vlan_advertisement: bool,
-    #[arg(long, required = true, action = clap::ArgAction::SetTrue)]
-    pub dedicated_interface: bool,
-    #[command(flatten)]
-    pub session: SessionArgs,
 }
 
 /// Explicit fields for one VTP delete-all-user-VLANs database transaction
 #[derive(Clone, Debug, Eq, Args, PartialEq)]
 pub struct VtpDeleteAllVlansArgs {
-    #[arg(long, value_name = "INTERFACE", value_parser = interface_selector)]
-    pub interface: InterfaceSelector,
-    #[arg(long, value_name = "ASCII", value_parser = vtp_text)]
-    pub domain: String,
-    #[arg(long, value_name = "REVISION", value_parser = clap::value_parser!(u32).range(1..))]
-    pub revision: u32,
-    #[arg(long, default_value_t = 2, value_parser = clap::value_parser!(u8).range(1..=2))]
-    pub version: u8,
-    #[arg(
-        long,
-        value_name = "PATH",
-        long_help = "JSON object with a `vlans` array. Each record requires id, status, vlan_type, mtu, said, name, and optional `tlvs` entries containing tag and values. The complete current database is required."
-    )]
-    pub snapshot: PathBuf,
-    #[arg(long, value_name = "IPV4")]
-    pub updater: Ipv4Addr,
-    #[arg(long, required = true, action = clap::ArgAction::SetTrue)]
-    pub allow_vlan_advertisement: bool,
-    #[arg(long, required = true, action = clap::ArgAction::SetTrue)]
-    pub dedicated_interface: bool,
+    /// Shared VTP transaction scope, snapshot, and consent
     #[command(flatten)]
-    pub session: SessionArgs,
+    pub transaction: VtpTransactionArgs,
 }
 
 /// Supported STP observation and active guard assessment operations
@@ -214,7 +180,7 @@ pub enum StpCommand {
     /// Advertise a fixed RSTP alternate-role profile
     AlternateAssess(StpAlternateArgs),
     /// Advertise one complete MSTP CIST and region profile
-    MstpAssess(MstpArgs),
+    MstpAssess(Box<MstpArgs>),
     /// Advertise one PVST+ root profile per selected VLAN
     PvstAssess(PvstArgs),
 }
@@ -231,9 +197,9 @@ pub enum StpLoadMode {
 /// Dedicated-interface scope for a finite STP identity-load assessment
 #[derive(Clone, Debug, Eq, Args, PartialEq)]
 pub struct StpLoadArgs {
-    /// Dedicated physical interface connected to the assessed switch port
-    #[arg(long, value_name = "INTERFACE", value_parser = interface_selector)]
-    pub interface: InterfaceSelector,
+    /// Dedicated physical interface and finite observation budgets
+    #[command(flatten)]
+    pub scope: InterfaceSessionArgs,
 
     /// Select the fixed BPDU class sent for every derived identity
     #[arg(long, value_enum, default_value = "configuration")]
@@ -250,30 +216,26 @@ pub struct StpLoadArgs {
     /// Assert that the selected interface is dedicated to this assessment
     #[arg(long, required = true, action = clap::ArgAction::SetTrue)]
     pub dedicated_interface: bool,
-
-    /// Shared helper selection and finite observation budgets
-    #[command(flatten)]
-    pub session: SessionArgs,
 }
 
 /// Dedicated-interface scope for an RSTP alternate-role advertisement
 #[derive(Clone, Debug, Eq, Args, PartialEq)]
 pub struct StpAlternateArgs {
-    /// Dedicated physical interface connected to the assessed switch port
-    #[arg(long, value_name = "INTERFACE", value_parser = interface_selector)]
-    pub interface: InterfaceSelector,
+    /// Dedicated physical interface and finite observation budgets
+    #[command(flatten)]
+    pub scope: InterfaceSessionArgs,
 
     /// Distinct root identity carried by the RSTP advertisement
     #[arg(long, value_name = "MAC", value_parser = mac_address)]
     pub root_mac: MacAddress,
 
     /// Nonzero root path cost carried by the advertisement
-    #[arg(long, value_parser = clap::value_parser!(u32).range(1..))]
-    pub root_path_cost: u32,
+    #[arg(long, value_parser = nonzero_u32_range::<1, { u32::MAX }>)]
+    pub root_path_cost: NonZeroU32,
 
     /// Nonzero twelve-bit RSTP port number
-    #[arg(long, value_parser = clap::value_parser!(u16).range(1..=4095))]
-    pub port_number: u16,
+    #[arg(long, value_parser = nonzero_u16_range::<1, 4095>)]
+    pub port_number: NonZeroU16,
 
     /// Acknowledge that the advertisement can affect spanning-tree role selection
     #[arg(long, required = true, action = clap::ArgAction::SetTrue)]
@@ -282,18 +244,14 @@ pub struct StpAlternateArgs {
     /// Assert that the selected interface is dedicated to this assessment
     #[arg(long, required = true, action = clap::ArgAction::SetTrue)]
     pub dedicated_interface: bool,
-
-    /// Shared helper selection and finite observation budgets
-    #[command(flatten)]
-    pub session: SessionArgs,
 }
 
 /// Complete typed MSTP CIST and region profile
 #[derive(Clone, Debug, Eq, Args, PartialEq)]
 pub struct MstpArgs {
-    /// Dedicated physical interface connected to the assessed switch port
-    #[arg(long, value_name = "INTERFACE", value_parser = interface_selector)]
-    pub interface: InterfaceSelector,
+    /// Dedicated physical interface and finite observation budgets
+    #[command(flatten)]
+    pub scope: InterfaceSessionArgs,
     /// CIST external root bridge MAC address
     #[arg(long, value_name = "MAC", value_parser = mac_address)]
     pub external_root: MacAddress,
@@ -316,31 +274,28 @@ pub struct MstpArgs {
     #[arg(long, default_value_t = 0)]
     pub internal_root_cost: u32,
     /// Local port number (`1..=4095`)
-    #[arg(long, value_parser = clap::value_parser!(u16).range(1..=4095))]
-    pub port_number: u16,
+    #[arg(long, value_parser = nonzero_u16_range::<1, 4095>)]
+    pub port_number: NonZeroU16,
     /// Remaining MST hop count (`1..=255`)
-    #[arg(long, value_parser = clap::value_parser!(u8).range(1..=255))]
-    pub remaining_hops: u8,
+    #[arg(long, value_parser = nonzero_u8_range::<1, 255>)]
+    pub remaining_hops: NonZeroU8,
     /// Finite number of MSTP BPDUs to transmit
-    #[arg(long, value_parser = clap::value_parser!(u8).range(1..=8))]
-    pub sends: u8,
+    #[arg(long, value_parser = nonzero_u8_range::<1, 8>)]
+    pub sends: NonZeroU8,
     /// Acknowledge that MSTP advertisements can influence spanning-tree state
     #[arg(long, required = true, action = clap::ArgAction::SetTrue)]
     pub allow_mstp_advertisement: bool,
     /// Assert that the selected interface is dedicated to this assessment
     #[arg(long, required = true, action = clap::ArgAction::SetTrue)]
     pub dedicated_interface: bool,
-    /// Shared helper selection and finite observation budgets
-    #[command(flatten)]
-    pub session: SessionArgs,
 }
 
 /// Typed PVST+ root identity and finite VLAN matrix
 #[derive(Clone, Debug, Eq, Args, PartialEq)]
 pub struct PvstArgs {
-    /// Dedicated physical interface connected to the assessed switch port
-    #[arg(long, value_name = "INTERFACE", value_parser = interface_selector)]
-    pub interface: InterfaceSelector,
+    /// Dedicated physical interface and finite observation budgets
+    #[command(flatten)]
+    pub scope: InterfaceSessionArgs,
     /// Advertised PVST+ root bridge MAC address
     #[arg(long, value_name = "MAC", value_parser = mac_address)]
     pub root_mac: MacAddress,
@@ -353,17 +308,14 @@ pub struct PvstArgs {
     /// Assert that the selected interface is dedicated to this assessment
     #[arg(long, required = true, action = clap::ArgAction::SetTrue)]
     pub dedicated_interface: bool,
-    /// Shared helper selection and finite observation budgets
-    #[command(flatten)]
-    pub session: SessionArgs,
 }
 
 /// Explicit interface and acknowledgements for a superior-BPDU assessment
 #[derive(Clone, Debug, Eq, Args, PartialEq)]
 pub struct StpGuardArgs {
-    /// Dedicated physical interface connected to the assessed switch port
-    #[arg(long, value_name = "INTERFACE", value_parser = interface_selector)]
-    pub interface: InterfaceSelector,
+    /// Dedicated physical interface and finite observation budgets
+    #[command(flatten)]
+    pub scope: InterfaceSessionArgs,
 
     /// Acknowledge that a superior BPDU can change spanning-tree state or disable the port
     #[arg(long, required = true, action = clap::ArgAction::SetTrue)]
@@ -372,18 +324,14 @@ pub struct StpGuardArgs {
     /// Assert that the selected interface is dedicated to this assessment
     #[arg(long, required = true, action = clap::ArgAction::SetTrue)]
     pub dedicated_interface: bool,
-
-    /// Shared helper selection and finite observation budgets
-    #[command(flatten)]
-    pub session: SessionArgs,
 }
 
 /// Explicit interface and acknowledgements for a topology-change assessment
 #[derive(Clone, Debug, Eq, Args, PartialEq)]
 pub struct StpTcnArgs {
-    /// Dedicated physical interface connected to the assessed switch port
-    #[arg(long, value_name = "INTERFACE", value_parser = interface_selector)]
-    pub interface: InterfaceSelector,
+    /// Dedicated physical interface and finite observation budgets
+    #[command(flatten)]
+    pub scope: InterfaceSessionArgs,
 
     /// Acknowledge that a TCN can trigger MAC-table relearning and topology propagation
     #[arg(long, required = true, action = clap::ArgAction::SetTrue)]
@@ -392,8 +340,4 @@ pub struct StpTcnArgs {
     /// Assert that the selected interface is dedicated to this assessment
     #[arg(long, required = true, action = clap::ArgAction::SetTrue)]
     pub dedicated_interface: bool,
-
-    /// Shared helper selection and finite observation budgets
-    #[command(flatten)]
-    pub session: SessionArgs,
 }

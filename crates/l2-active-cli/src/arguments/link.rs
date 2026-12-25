@@ -1,33 +1,36 @@
 //! Link aggregation, link integrity, 802.1X/EAPOL, and `PPPoE` CLI arguments
 
+use std::num::{NonZeroU8, NonZeroU32};
+
 use clap::{Args, Subcommand};
 use l2_active_linux::InterfaceSelector;
 use l2_core::MacAddress;
 
 use super::{
     parsers::{
-        cdp_identity, interface_selector, mac_address, pagp_learn, pppoe_service_name, udld_opcode,
+        interface_selector, mac_address, nonzero_u8_range, nonzero_u32_range, pagp_learn,
+        pppoe_service_name, udld_identity, udld_opcode,
     },
-    root::SessionArgs,
+    root::{InterfaceSessionArgs, SessionArgs},
 };
 
 /// Bounded link aggregation and link-integrity operations
 #[derive(Clone, Debug, Eq, PartialEq, Subcommand)]
 pub enum LinkControlCommand {
     /// Advertise a finite IEEE LACP actor/partner profile
-    AssessLacp(LacpArgs),
+    AssessLacp(Box<LacpArgs>),
     /// Advertise a finite Cisco `PAgP` information profile
-    AssessPagp(PagpArgs),
+    AssessPagp(Box<PagpArgs>),
     /// Advertise a finite Cisco UDLD probe or echo sequence
-    AssessUdld(UdldArgs),
+    AssessUdld(Box<UdldArgs>),
 }
 
 /// Complete typed IEEE LACP profile
 #[derive(Clone, Debug, Eq, Args, PartialEq)]
 pub struct LacpArgs {
-    /// Dedicated physical interface connected to the assessed switch port
-    #[arg(long, value_name = "INTERFACE", value_parser = interface_selector)]
-    pub interface: InterfaceSelector,
+    /// Dedicated physical interface and finite observation budgets
+    #[command(flatten)]
+    pub scope: InterfaceSessionArgs,
     /// Optional LACP actor system MAC (defaults to interface MAC)
     #[arg(long, value_name = "MAC", value_parser = mac_address)]
     pub actor_system: Option<MacAddress>,
@@ -68,8 +71,8 @@ pub struct LacpArgs {
     #[arg(long, default_value_t = 0)]
     pub collector_max_delay: u16,
     /// Finite number of LACPDUs to transmit
-    #[arg(long, default_value_t = 2, value_parser = clap::value_parser!(u8).range(1..=8))]
-    pub sends: u8,
+    #[arg(long, default_value = "2", value_parser = nonzero_u8_range::<1, 8>)]
+    pub sends: NonZeroU8,
     /// Delay between LACPDUs in milliseconds
     #[arg(long, default_value_t = 100, value_parser = clap::value_parser!(u16).range(100..=1000))]
     pub interval_ms: u16,
@@ -79,9 +82,6 @@ pub struct LacpArgs {
     /// Assert that the selected interface is dedicated to this assessment
     #[arg(long, required = true, action = clap::ArgAction::SetTrue)]
     pub dedicated_interface: bool,
-    /// Shared helper selection and finite observation budgets
-    #[command(flatten)]
-    pub session: SessionArgs,
 }
 
 /// Complete typed Cisco `PAgP` profile
@@ -91,9 +91,9 @@ pub struct LacpArgs {
     reason = "the independent PAgP profile and consent flags map directly to CLI options"
 )]
 pub struct PagpArgs {
-    /// Dedicated physical interface connected to the assessed switch port
-    #[arg(long, value_name = "INTERFACE", value_parser = interface_selector)]
-    pub interface: InterfaceSelector,
+    /// Dedicated physical interface and finite observation budgets
+    #[command(flatten)]
+    pub scope: InterfaceSessionArgs,
     /// Optional local `PAgP` device MAC (defaults to interface MAC)
     #[arg(long, value_name = "MAC", value_parser = mac_address)]
     pub local_device: Option<MacAddress>,
@@ -143,8 +143,8 @@ pub struct PagpArgs {
     #[arg(long, action = clap::ArgAction::SetTrue)]
     pub consistent_state: bool,
     /// Finite number of `PAgP` frames to transmit
-    #[arg(long, default_value_t = 2, value_parser = clap::value_parser!(u8).range(1..=8))]
-    pub sends: u8,
+    #[arg(long, default_value = "2", value_parser = nonzero_u8_range::<1, 8>)]
+    pub sends: NonZeroU8,
     /// Delay between `PAgP` frames in milliseconds
     #[arg(long, default_value_t = 100, value_parser = clap::value_parser!(u16).range(100..=1000))]
     pub interval_ms: u16,
@@ -154,9 +154,6 @@ pub struct PagpArgs {
     /// Assert that the selected interface is dedicated to this assessment
     #[arg(long, required = true, action = clap::ArgAction::SetTrue)]
     pub dedicated_interface: bool,
-    /// Shared helper selection and finite observation budgets
-    #[command(flatten)]
-    pub session: SessionArgs,
 }
 
 /// Complete typed Cisco UDLD profile
@@ -166,26 +163,26 @@ pub struct PagpArgs {
     reason = "the independent UDLD profile and consent flags map directly to CLI options"
 )]
 pub struct UdldArgs {
-    /// Dedicated physical interface connected to the assessed switch port
-    #[arg(long, value_name = "INTERFACE", value_parser = interface_selector)]
-    pub interface: InterfaceSelector,
+    /// Dedicated physical interface and finite observation budgets
+    #[command(flatten)]
+    pub scope: InterfaceSessionArgs,
     /// UDLD opcode (`probe` or `echo`)
     #[arg(long, default_value = "probe", value_parser = udld_opcode)]
     pub opcode: l2_active::udld::UdldOpcode,
     /// Local UDLD Device ID
-    #[arg(long, value_name = "ASCII", value_parser = cdp_identity)]
+    #[arg(long, value_name = "ASCII", value_parser = udld_identity)]
     pub device: String,
     /// Local UDLD Port ID
-    #[arg(long, value_name = "ASCII", value_parser = cdp_identity)]
+    #[arg(long, value_name = "ASCII", value_parser = udld_identity)]
     pub port: String,
     /// Local UDLD Device Name
-    #[arg(long, value_name = "ASCII", value_parser = cdp_identity)]
+    #[arg(long, value_name = "ASCII", value_parser = udld_identity)]
     pub device_name: String,
     /// Optional echoed peer Device ID (requires `--echo-port`)
-    #[arg(long, value_name = "ASCII", value_parser = cdp_identity, requires = "echo_port")]
+    #[arg(long, value_name = "ASCII", value_parser = udld_identity, requires = "echo_port")]
     pub echo_device: Option<String>,
     /// Optional echoed peer Port ID (requires `--echo-device`)
-    #[arg(long, value_name = "ASCII", value_parser = cdp_identity, requires = "echo_device")]
+    #[arg(long, value_name = "ASCII", value_parser = udld_identity, requires = "echo_device")]
     pub echo_port: Option<String>,
     /// Set the UDLD recommended-timeout flag
     #[arg(long, action = clap::ArgAction::SetTrue)]
@@ -194,17 +191,17 @@ pub struct UdldArgs {
     #[arg(long, action = clap::ArgAction::SetTrue)]
     pub resynchronize: bool,
     /// UDLD message interval in seconds (`1..=90`)
-    #[arg(long, default_value_t = 7, value_parser = clap::value_parser!(u8).range(1..=90))]
-    pub message_interval: u8,
+    #[arg(long, default_value = "7", value_parser = nonzero_u8_range::<1, 90>)]
+    pub message_interval: NonZeroU8,
     /// Optional UDLD timeout interval in seconds (`1..=90`)
-    #[arg(long, value_parser = clap::value_parser!(u8).range(1..=90))]
-    pub timeout_interval: Option<u8>,
+    #[arg(long, value_parser = nonzero_u8_range::<1, 90>)]
+    pub timeout_interval: Option<NonZeroU8>,
     /// Initial UDLD sequence number
-    #[arg(long, default_value_t = 1, value_parser = clap::value_parser!(u32).range(1..=i64::from(u32::MAX)))]
-    pub initial_sequence: u32,
+    #[arg(long, default_value = "1", value_parser = nonzero_u32_range::<1, { u32::MAX }>)]
+    pub initial_sequence: NonZeroU32,
     /// Finite number of UDLD frames to transmit
-    #[arg(long, default_value_t = 2, value_parser = clap::value_parser!(u8).range(1..=8))]
-    pub sends: u8,
+    #[arg(long, default_value = "2", value_parser = nonzero_u8_range::<1, 8>)]
+    pub sends: NonZeroU8,
     /// Delay between UDLD frames in milliseconds
     #[arg(long, default_value_t = 100, value_parser = clap::value_parser!(u16).range(100..=1000))]
     pub interval_ms: u16,
@@ -214,9 +211,6 @@ pub struct UdldArgs {
     /// Assert that the selected interface is dedicated to this assessment
     #[arg(long, required = true, action = clap::ArgAction::SetTrue)]
     pub dedicated_interface: bool,
-    /// Shared helper selection and finite observation budgets
-    #[command(flatten)]
-    pub session: SessionArgs,
 }
 
 /// Supported bounded 802.1X operations
@@ -227,17 +221,17 @@ pub enum Dot1xCommand {
     /// Trigger and collect structurally valid, unauthenticated `MACsec` MKA posture
     MkaPosture(Dot1xProbeArgs),
     /// Relay a bounded EAP exchange between two dedicated interfaces
-    Relay(Dot1xRelayArgs),
+    Relay(Box<Dot1xRelayArgs>),
     /// Relay a peer-pinned EAPOL-Key exchange and report unverified key posture
-    KeyRelay(EapolKeyRelayArgs),
+    KeyRelay(Box<EapolKeyRelayArgs>),
 }
 
 /// A dedicated interface, explicit disruption acknowledgement, and limits
 #[derive(Clone, Debug, Eq, Args, PartialEq)]
 pub struct Dot1xProbeArgs {
-    /// Explicit dedicated interface carrying the EAPOL Start
-    #[arg(long, value_name = "INTERFACE", value_parser = interface_selector)]
-    pub interface: InterfaceSelector,
+    /// Explicit dedicated interface and finite observation budgets
+    #[command(flatten)]
+    pub scope: InterfaceSessionArgs,
 
     /// Acknowledge that EAPOL Start can disrupt an existing supplicant; use a dedicated interface
     #[arg(long, required = true, action = clap::ArgAction::SetTrue)]
@@ -246,10 +240,6 @@ pub struct Dot1xProbeArgs {
     /// Assert that the selected interface is dedicated to this assessment
     #[arg(long, required = true, action = clap::ArgAction::SetTrue)]
     pub dedicated_interface: bool,
-
-    /// Shared helper selection and finite observation budgets
-    #[command(flatten)]
-    pub session: SessionArgs,
 }
 
 /// Two dedicated links and finite budgets for an EAP-only 802.1X relay
@@ -330,9 +320,9 @@ pub enum PppoeCommand {
 /// One exact `PPPoE` service request and optional Access Concentrator allowlist
 #[derive(Clone, Debug, Eq, Args, PartialEq)]
 pub struct PppoeDiscoverArgs {
-    /// Explicit interface carrying the discovery request
-    #[arg(long, value_name = "INTERFACE", value_parser = interface_selector)]
-    pub interface: InterfaceSelector,
+    /// Explicit interface and finite observation budgets
+    #[command(flatten)]
+    pub scope: InterfaceSessionArgs,
 
     /// Requested Service-Name; omit for the RFC-defined any-service request
     #[arg(long, value_name = "UTF8", value_parser = pppoe_service_name)]
@@ -341,8 +331,4 @@ pub struct PppoeDiscoverArgs {
     /// Compare correlated PADO sources with this allowlist; repeat for multiple identities
     #[arg(long, value_name = "MAC", value_parser = mac_address)]
     pub expected_access_concentrator: Vec<MacAddress>,
-
-    /// Shared helper selection and finite observation budgets
-    #[command(flatten)]
-    pub session: SessionArgs,
 }

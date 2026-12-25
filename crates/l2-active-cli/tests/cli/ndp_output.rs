@@ -3,9 +3,13 @@ use std::{error::Error as StdError, sync::atomic::AtomicBool, time::Duration};
 use clap::Parser;
 use l2_active::{Limits, NdpProbe, ReceiveEvent};
 use l2_core::MacAddress;
+use serde_json::json;
 
 use super::write;
-use crate::{ActiveCommand, ActiveOutcome, Cli, NdpCommand, OutputFormat, test_support as support};
+use crate::{
+    ActiveCommand, ActiveOutcome, Cli, NdpCommand, OutputFormat, fixture_assert::assert_pointers,
+    test_support as support,
+};
 
 const ADVERTISEMENT: &[u8] =
     include_bytes!("../../../l2-active/tests/ndp/fixtures/advertisement.bin");
@@ -120,27 +124,18 @@ fn unexpected_neighbor_claim_is_retained_when_capture_loss_makes_it_incomplete()
         );
         let value: serde_json::Value = serde_json::from_slice(&bytes)?;
         crate::fixture_assert::sampled_non_vlan_scope(&value);
-        assert_eq!(
-            value.get("status").and_then(serde_json::Value::as_str),
-            Some("unexpected_identity")
-        );
-        assert_eq!(
-            value
-                .pointer("/replies/0/matches_expected")
-                .and_then(serde_json::Value::as_bool),
-            Some(false)
-        );
-        assert_eq!(
-            value
-                .pointer("/rx/capture_loss")
-                .and_then(serde_json::Value::as_u64),
-            Some(loss)
-        );
-        assert_eq!(
-            value
-                .pointer("/replies/0/captured_bytes")
-                .and_then(serde_json::Value::as_u64),
-            Some(u64::try_from(ADVERTISEMENT.len())?)
+        assert_pointers(
+            &value,
+            &[
+                ("/status", json!("unexpected_identity")),
+                ("/replies/0/matches_expected", json!(false)),
+                ("/rx/capture_loss", json!(loss)),
+                (
+                    "/replies/0/captured_bytes",
+                    json!(u64::try_from(ADVERTISEMENT.len())?),
+                ),
+            ],
+            "ndp_unexpected_claim",
         );
         let reply = value.pointer("/replies/0").ok_or("missing reply")?;
         crate::fixture_assert::frame_hex(reply, ADVERTISEMENT)?;

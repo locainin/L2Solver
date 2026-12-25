@@ -1,131 +1,75 @@
 //! Execute finite DHCP load and one-client server assessments
 
-use std::{
-    io::{self, Write},
-    num::NonZeroU32,
-    sync::atomic::AtomicBool,
-};
+#[cfg(target_os = "linux")]
+use std::{io, io::Write};
 
-use l2_active::dhcp::{
-    DhcpDiscoverLoadProbe, DhcpDiscoverLoadReport, DhcpRogueServerOutcome, DhcpRogueServerProbe,
-    DhcpRogueServerReport, DhcpServerFinalResponse, DhcpServerLease, DhcpServerScope,
+#[cfg(target_os = "linux")]
+use l2_active::{
+    RunSummary, StopReason,
+    dhcp::{
+        DhcpDiscoverLoadProbe, DhcpDiscoverLoadReport, DhcpRogueServerOutcome,
+        DhcpRogueServerProbe, DhcpRogueServerReport, DhcpServerFinalResponse, DhcpServerLease,
+        DhcpServerScope,
+    },
 };
-use l2_active::{RunSummary, StopReason};
+#[cfg(target_os = "linux")]
 use serde::Serialize;
 
+#[cfg(target_os = "linux")]
 use crate::{
-    ActiveOutcome, DhcpDiscoverLoadArgs, DhcpRogueServerArgs, DhcpServerResponse, Error, MacText,
-    OutputFormat,
+    ActiveOutcome, DhcpServerResponse, Error, MacText, OutputFormat,
     interface_view::InterfaceView,
     preflight::require_acknowledgements,
     report_common::{
         self, CapturedFrameView, Evidence, LimitsView, ProbeHeader, QualityView, SendMode,
         map_entries,
     },
-    runner::{InterfaceProbe, run_interface_probe},
 };
+use crate::{DhcpDiscoverLoadArgs, DhcpRogueServerArgs, runner::define_interface_probe};
 
+#[cfg(target_os = "linux")]
 const LOAD_LIMITATION: &str = "Kernel send acceptance proves only that the exact bounded Discover sequence entered the selected interface; correlated Offers are unauthenticated and silence does not prove DHCP snooping or rate limiting";
+#[cfg(target_os = "linux")]
 const SERVER_LIMITATION: &str = "The report covers one exact client transaction and one fixed lease only; socket acceptance does not prove client configuration, persistence, or reachability, and no unlisted client or address is served";
 
-pub fn run_load(
-    options: &DhcpDiscoverLoadArgs,
-    format: OutputFormat,
-    cancelled: &AtomicBool,
-    output: &mut impl Write,
-) -> Result<ActiveOutcome, Error> {
-    run_interface_probe(&DhcpLoadRunner(options), format, cancelled, output)
-}
-
-pub fn run_server(
-    options: &DhcpRogueServerArgs,
-    format: OutputFormat,
-    cancelled: &AtomicBool,
-    output: &mut impl Write,
-) -> Result<ActiveOutcome, Error> {
-    run_interface_probe(&DhcpServerRunner(options), format, cancelled, output)
-}
-
-struct DhcpLoadRunner<'a>(&'a DhcpDiscoverLoadArgs);
-
-impl InterfaceProbe for DhcpLoadRunner<'_> {
-    fn operation(&self) -> &'static str {
-        "dhcp_discover_load"
-    }
-    fn interface(&self) -> &l2_active_linux::InterfaceSelector {
-        &self.0.interface
-    }
-    #[cfg(target_os = "linux")]
-    type Plan = DhcpDiscoverLoadProbe;
-    #[cfg(target_os = "linux")]
-    type Report = DhcpDiscoverLoadReport;
-    #[cfg(target_os = "linux")]
-    fn session(&self) -> &crate::SessionArgs {
-        &self.0.session
-    }
-    #[cfg(target_os = "linux")]
-    fn prepare(
-        &self,
-        info: &l2_active_linux::InterfaceInfo,
-        limits: l2_active::Limits,
-    ) -> Result<Self::Plan, Error> {
+define_interface_probe! {
+    run: run_load,
+    runner: DhcpLoadRunner,
+    args: DhcpDiscoverLoadArgs,
+    operation: "dhcp_discover_load",
+    plan: DhcpDiscoverLoadProbe,
+    report: DhcpDiscoverLoadReport,
+    prepare: |options, info, limits| {
         require_acknowledgements(
-            self.0.allow_dhcp_load,
-            self.0.dedicated_interface,
+            options.allow_dhcp_load,
+            options.dedicated_interface,
             "DHCP Discover load assessment",
         )?;
         let source_mac = l2_core::MacAddress::new(info.mac()).map_err(Error::Address)?;
         DhcpDiscoverLoadProbe::new(
             source_mac,
             crate::dhcp_probe::transaction()?,
-            self.0.identities,
+            options.identities,
             limits,
         )
-        .map_err(|error| Error::Encoding(io::Error::other(error)))
-    }
-    #[cfg(target_os = "linux")]
-    fn open(
-        &self,
-        helper: &std::path::Path,
-        info: &l2_active_linux::InterfaceInfo,
-        plan: &Self::Plan,
-        deadline: std::time::Instant,
-        cancelled: &AtomicBool,
-    ) -> io::Result<l2_active_linux::HelperLink> {
+        .map_err(Error::encoding)
+    },
+    open: |options, helper, info, plan, deadline, cancelled| {
         let acknowledgement = l2_active_linux::ActiveAssessmentAcknowledgement::new(
-            self.0.allow_dhcp_load,
-            self.0.dedicated_interface,
+            options.allow_dhcp_load,
+            options.dedicated_interface,
         )?;
         l2_active_linux::HelperLink::open_dhcp_discover_load(
             helper,
-            &self.0.interface,
+            &options.scope.interface,
             info,
             plan,
             acknowledgement,
             deadline,
             cancelled,
         )
-    }
-    #[cfg(target_os = "linux")]
-    fn collect(
-        &self,
-        plan: &Self::Plan,
-        link: &mut l2_active_linux::HelperLink,
-        cancelled: &AtomicBool,
-        deadline: std::time::Instant,
-    ) -> Result<Self::Report, l2_active::RunError> {
-        plan.run_until(link, cancelled, deadline)
-    }
-    #[cfg(target_os = "linux")]
-    fn write(
-        &self,
-        info: &l2_active_linux::InterfaceInfo,
-        plan: &Self::Plan,
-        report: &Self::Report,
-        close_error: Option<&io::Error>,
-        format: OutputFormat,
-        output: &mut impl Write,
-    ) -> Result<ActiveOutcome, Error> {
+    },
+    write: |options, info, plan, report, close_error, format, output| {
         let status = load_status(
             report.summary().sent_packets(),
             plan.identity_count(),
@@ -135,7 +79,7 @@ impl InterfaceProbe for DhcpLoadRunner<'_> {
             operation: "dhcp_discover_load",
             status,
             evidence: Evidence::Observed,
-            interface: &self.0.interface,
+            interface: &options.scope.interface,
             vlan: info.vlan(),
             limits: plan.limits(),
             summary: report.summary(),
@@ -143,35 +87,23 @@ impl InterfaceProbe for DhcpLoadRunner<'_> {
             close_error,
             limitation: LOAD_LIMITATION,
         };
-        report_common::write_probe(
+        report_common::write_standard_probe(
+            "DHCP Discover load",
             &header,
             format,
             output,
-            |scope, outcome, output| {
-                write_load_text(scope, outcome, status, plan, report, close_error, output)
-            },
+            |output| write_load_details(plan, report, output),
             || build_load_json(plan, report),
         )
-    }
+    },
 }
 
-fn write_load_text(
-    scope: &InterfaceView<'_>,
-    outcome: ActiveOutcome,
-    status: &'static str,
+#[cfg(target_os = "linux")]
+fn write_load_details(
     plan: &DhcpDiscoverLoadProbe,
     report: &DhcpDiscoverLoadReport,
-    close_error: Option<&io::Error>,
     output: &mut impl Write,
 ) -> Result<(), Error> {
-    report_common::write_probe_header(
-        "DHCP Discover load",
-        scope,
-        status,
-        outcome,
-        report.summary(),
-        output,
-    )?;
     writeln!(
         output,
         "Authorized identities: {}  correlated offers: {}  unmatched candidates: {}",
@@ -200,9 +132,10 @@ fn write_load_text(
         )
         .map_err(Error::Output)?;
     }
-    report_common::write_text_quality(report.summary(), close_error, output)
+    Ok(())
 }
 
+#[cfg(target_os = "linux")]
 fn build_load_json(
     plan: &DhcpDiscoverLoadProbe,
     report: &DhcpDiscoverLoadReport,
@@ -234,6 +167,7 @@ fn build_load_json(
     ))
 }
 
+#[cfg(target_os = "linux")]
 const fn load_status(sent_packets: u32, identity_count: u8, offers_observed: bool) -> &'static str {
     if sent_packets < identity_count as u32 {
         "transmission_incomplete"
@@ -244,7 +178,7 @@ const fn load_status(sent_packets: u32, identity_count: u8, offers_observed: boo
     }
 }
 
-#[cfg(test)]
+#[cfg(all(test, target_os = "linux"))]
 mod tests {
     use super::load_status;
 
@@ -256,141 +190,102 @@ mod tests {
     }
 }
 
-struct DhcpServerRunner<'a>(&'a DhcpRogueServerArgs);
-
-impl InterfaceProbe for DhcpServerRunner<'_> {
-    fn operation(&self) -> &'static str {
-        "dhcp_server_assess"
-    }
-    fn interface(&self) -> &l2_active_linux::InterfaceSelector {
-        &self.0.interface
-    }
-    #[cfg(target_os = "linux")]
-    type Plan = DhcpRogueServerProbe;
-    #[cfg(target_os = "linux")]
-    type Report = DhcpRogueServerReport;
-    #[cfg(target_os = "linux")]
-    fn session(&self) -> &crate::SessionArgs {
-        &self.0.session
-    }
-    #[cfg(target_os = "linux")]
-    fn prepare(
-        &self,
-        info: &l2_active_linux::InterfaceInfo,
-        limits: l2_active::Limits,
-    ) -> Result<Self::Plan, Error> {
+define_interface_probe! {
+    run: run_server,
+    runner: DhcpServerRunner,
+    args: DhcpRogueServerArgs,
+    operation: "dhcp_server_assess",
+    plan: DhcpRogueServerProbe,
+    report: DhcpRogueServerReport,
+    prepare: |options, info, limits| {
         require_acknowledgements(
-            self.0.allow_dhcp_server,
-            self.0.dedicated_interface,
+            options.allow_dhcp_server,
+            options.dedicated_interface,
             "DHCP server assessment",
         )?;
         // This simultaneously proves the server address is assigned and the one offered
         // address belongs to a directly connected route on the selected interface
         let server_ip =
-            l2_active_linux::select_arp_source(info, Some(self.0.server_ip), self.0.offered_ip)
+            l2_active_linux::select_arp_source(info, Some(options.server_ip), options.offered_ip)
                 .map_err(Error::Scope)?;
         let server_mac = l2_core::MacAddress::new(info.mac()).map_err(Error::Address)?;
-        let transaction = NonZeroU32::new(self.0.transaction).ok_or_else(|| {
-            Error::Scope(io::Error::new(
-                io::ErrorKind::InvalidInput,
-                "DHCP server transaction must be nonzero",
-            ))
-        })?;
-        let scope = DhcpServerScope::new(server_mac, server_ip, self.0.client_mac, transaction)
-            .map_err(|error| Error::Encoding(io::Error::other(error)))?;
+        let scope =
+            DhcpServerScope::new(server_mac, server_ip, options.client_mac, options.transaction)
+                .map_err(Error::encoding)?;
         let lease = DhcpServerLease::new(
-            self.0.offered_ip,
-            self.0.subnet_mask,
-            self.0.router,
-            self.0.dns_server,
-            self.0.lease_seconds,
-            self.0.renew_seconds,
-            &self.0.domain,
+            options.offered_ip,
+            options.subnet_mask,
+            options.router,
+            options.dns_server,
+            options.lease_seconds,
+            options.renew_seconds,
+            &options.domain,
         )
-        .map_err(|error| Error::Encoding(io::Error::other(error)))?;
-        let final_response = match self.0.final_response {
+        .map_err(Error::encoding)?;
+        let final_response = match options.final_response {
             DhcpServerResponse::Ack => DhcpServerFinalResponse::Ack,
             DhcpServerResponse::Nak => DhcpServerFinalResponse::Nak,
         };
-        DhcpRogueServerProbe::new(scope, lease, final_response, limits)
-            .map_err(|error| Error::Encoding(io::Error::other(error)))
-    }
-    #[cfg(target_os = "linux")]
-    fn open(
-        &self,
-        helper: &std::path::Path,
-        info: &l2_active_linux::InterfaceInfo,
-        plan: &Self::Plan,
-        deadline: std::time::Instant,
-        cancelled: &AtomicBool,
-    ) -> io::Result<l2_active_linux::HelperLink> {
+        DhcpRogueServerProbe::new(scope, lease, final_response, limits).map_err(Error::encoding)
+    },
+    open: |options, helper, info, plan, deadline, cancelled| {
         let acknowledgement = l2_active_linux::ActiveAssessmentAcknowledgement::new(
-            self.0.allow_dhcp_server,
-            self.0.dedicated_interface,
+            options.allow_dhcp_server,
+            options.dedicated_interface,
         )?;
         l2_active_linux::HelperLink::open_dhcp_rogue_server(
             helper,
-            &self.0.interface,
+            &options.scope.interface,
             info,
             plan,
             acknowledgement,
             deadline,
             cancelled,
         )
+    },
+    write: |options, info, plan, report, close_error, format, output| {
+        write_server(options, info, plan, report, close_error, format, output)
+    },
+}
+
+#[cfg(target_os = "linux")]
+mod server_output {
+    use super::{CapturedFrameView, MacText, Serialize};
+
+    #[derive(Serialize)]
+    pub(super) struct LoadScope {
+        pub source_mac: MacText,
+        pub identity_count: u8,
+        pub transaction_seed: u32,
     }
-    #[cfg(target_os = "linux")]
-    fn collect(
-        &self,
-        plan: &Self::Plan,
-        link: &mut l2_active_linux::HelperLink,
-        cancelled: &AtomicBool,
-        deadline: std::time::Instant,
-    ) -> Result<Self::Report, l2_active::RunError> {
-        plan.run_until(link, cancelled, deadline)
+
+    #[derive(Serialize)]
+    pub(super) struct LoadClient {
+        pub source_mac: MacText,
+        pub transaction: u32,
     }
-    #[cfg(target_os = "linux")]
-    fn write(
-        &self,
-        info: &l2_active_linux::InterfaceInfo,
-        plan: &Self::Plan,
-        report: &Self::Report,
-        close_error: Option<&io::Error>,
-        format: OutputFormat,
-        output: &mut impl Write,
-    ) -> Result<ActiveOutcome, Error> {
-        write_server(self.0, info, plan, report, close_error, format, output)
+
+    #[derive(Serialize)]
+    pub(super) struct LoadOffer {
+        pub identity_index: u8,
+        pub server_identifier: std::net::Ipv4Addr,
+        pub offered_address: std::net::Ipv4Addr,
+        pub lease_seconds: u32,
+        pub evidence: CapturedFrameView,
+    }
+
+    #[derive(Serialize)]
+    pub(super) struct LoadBody {
+        pub clients: Vec<LoadClient>,
+        pub offers: Vec<LoadOffer>,
+        pub unmatched_packets: u32,
     }
 }
 
-#[derive(Serialize)]
-struct LoadScope {
-    source_mac: MacText,
-    identity_count: u8,
-    transaction_seed: u32,
-}
+#[cfg(target_os = "linux")]
+use server_output::{LoadBody, LoadClient, LoadOffer, LoadScope};
 
-#[derive(Serialize)]
-struct LoadClient {
-    source_mac: MacText,
-    transaction: u32,
-}
-
-#[derive(Serialize)]
-struct LoadOffer {
-    identity_index: u8,
-    server_identifier: std::net::Ipv4Addr,
-    offered_address: std::net::Ipv4Addr,
-    lease_seconds: u32,
-    evidence: CapturedFrameView,
-}
-
-#[derive(Serialize)]
-struct LoadBody {
-    clients: Vec<LoadClient>,
-    offers: Vec<LoadOffer>,
-    unmatched_packets: u32,
-}
-
+#[cfg(target_os = "linux")]
 fn write_server(
     options: &DhcpRogueServerArgs,
     info: &l2_active_linux::InterfaceInfo,
@@ -404,7 +299,7 @@ fn write_server(
     let status = server_status(report.outcome());
     let representative = representative_summary(report);
     let interface = InterfaceView::new(
-        options.interface.name(),
+        options.scope.interface.name(),
         representative.interface(),
         info.vlan(),
     );
@@ -436,6 +331,7 @@ fn write_server(
     Ok(outcome)
 }
 
+#[cfg(target_os = "linux")]
 #[expect(
     clippy::too_many_arguments,
     reason = "text renderer receives precomputed status and outcome alongside scoped report data"
@@ -453,7 +349,7 @@ fn write_server_text(
     writeln!(
         output,
         "DHCP server assessment on {}: {status}  completion: {}",
-        options.interface.name().escape_debug(),
+        options.scope.interface.name().escape_debug(),
         report_common::completion_name(outcome),
     )
     .map_err(Error::Output)?;
@@ -488,6 +384,7 @@ fn write_server_text(
     writeln!(output, "{SERVER_LIMITATION}").map_err(Error::Output)
 }
 
+#[cfg(target_os = "linux")]
 fn write_server_json(
     plan: &DhcpRogueServerProbe,
     report: &DhcpRogueServerReport,
@@ -543,10 +440,10 @@ fn write_server_json(
         },
         limitation: SERVER_LIMITATION,
     };
-    serde_json::to_writer(&mut *output, &value).map_err(Error::Json)?;
-    writeln!(output).map_err(Error::Output)
+    crate::safe_json::write_compact_line(output, &value)
 }
 
+#[cfg(target_os = "linux")]
 fn write_server_phase(
     label: &str,
     summary: Option<&RunSummary>,
@@ -569,6 +466,7 @@ fn write_server_phase(
 }
 
 // Attach helper cleanup errors to the last phase that actually executed
+#[cfg(target_os = "linux")]
 const fn phase_close_errors<'a>(
     report: &DhcpRogueServerReport,
     close_error: Option<&'a io::Error>,
@@ -589,6 +487,7 @@ const fn phase_close_errors<'a>(
     }
 }
 
+#[cfg(target_os = "linux")]
 fn representative_summary(report: &DhcpRogueServerReport) -> &RunSummary {
     report
         .final_response()
@@ -597,6 +496,7 @@ fn representative_summary(report: &DhcpRogueServerReport) -> &RunSummary {
         .unwrap_or_else(|| report.discovery())
 }
 
+#[cfg(target_os = "linux")]
 fn server_outcome(
     report: &DhcpRogueServerReport,
     close_error: Option<&io::Error>,
@@ -628,6 +528,7 @@ fn server_outcome(
     ActiveOutcome::Completed
 }
 
+#[cfg(target_os = "linux")]
 fn phase_quality_complete(summary: &RunSummary) -> bool {
     let capture_sampling_complete = if summary.send_attempted() && summary.received_packets() == 0 {
         // A send-only phase has pre-send accounting but intentionally performs no
@@ -646,6 +547,7 @@ fn phase_quality_complete(summary: &RunSummary) -> bool {
         && summary.total_received_bytes().is_some()
 }
 
+#[cfg(target_os = "linux")]
 const fn server_status(outcome: DhcpRogueServerOutcome) -> &'static str {
     match outcome {
         DhcpRogueServerOutcome::NoDiscover => "no_matching_discover",
@@ -657,6 +559,7 @@ const fn server_status(outcome: DhcpRogueServerOutcome) -> &'static str {
     }
 }
 
+#[cfg(target_os = "linux")]
 const fn terminal_name(response: DhcpServerFinalResponse) -> &'static str {
     match response {
         DhcpServerFinalResponse::Ack => "ack",
@@ -664,6 +567,7 @@ const fn terminal_name(response: DhcpServerFinalResponse) -> &'static str {
     }
 }
 
+#[cfg(target_os = "linux")]
 #[derive(Serialize)]
 struct ServerReport<'a> {
     operation: &'static str,
@@ -676,6 +580,7 @@ struct ServerReport<'a> {
     limitation: &'static str,
 }
 
+#[cfg(target_os = "linux")]
 #[derive(Serialize)]
 struct ServerScope<'a> {
     #[serde(flatten)]
@@ -694,6 +599,7 @@ struct ServerScope<'a> {
     terminal_response: &'static str,
 }
 
+#[cfg(target_os = "linux")]
 #[derive(Serialize)]
 struct ServerPhases {
     discovery: QualityView,
@@ -702,13 +608,14 @@ struct ServerPhases {
     final_response: Option<QualityView>,
 }
 
+#[cfg(target_os = "linux")]
 #[derive(Serialize)]
 struct ServerEvidence {
     discover: Option<CapturedFrameView>,
     request: Option<CapturedFrameView>,
 }
 
-#[cfg(test)]
+#[cfg(all(test, target_os = "linux"))]
 mod server_output_tests {
     use super::*;
     use l2_active::{
@@ -717,6 +624,7 @@ mod server_output_tests {
     };
     use l2_active_linux::InterfaceSelector;
     use l2_core::MacAddress;
+    use std::sync::atomic::AtomicBool;
     use std::{net::Ipv4Addr, num::NonZeroU32, time::Duration};
 
     #[test]
@@ -769,6 +677,48 @@ mod server_output_tests {
                 .and_then(serde_json::Value::as_str)
                 .is_some()
         );
+        Ok(())
+    }
+
+    #[test]
+    fn server_json_escapes_bidi_and_c1_controls() -> Result<(), Box<dyn std::error::Error>> {
+        let limits = Limits::new(Duration::from_millis(20), 8, 4096)?;
+        let scope = DhcpServerScope::new(
+            MacAddress::new([2, 0, 0, 0, 0, 1])?,
+            Ipv4Addr::new(192, 0, 2, 1),
+            MacAddress::new([2, 0, 0, 0, 0, 2])?,
+            NonZeroU32::new(7).ok_or("zero transaction")?,
+        )?;
+        let lease = DhcpServerLease::new(
+            Ipv4Addr::new(192, 0, 2, 50),
+            Ipv4Addr::new(255, 255, 255, 0),
+            Ipv4Addr::new(192, 0, 2, 1),
+            Ipv4Addr::new(192, 0, 2, 53),
+            3_600,
+            1_800,
+            "assessment.test",
+        )?;
+        let probe = DhcpRogueServerProbe::new(scope, lease, DhcpServerFinalResponse::Ack, limits)?;
+        let mut link = crate::test_support::Link::new(Vec::new(), Some(0))?;
+        let report = probe.run(&mut link, &AtomicBool::new(false))?;
+        let close_error = io::Error::other("dirty\u{202e}\u{0085}close");
+        let selector = InterfaceSelector::new("eth0")?;
+        let interface = InterfaceView::new(selector.name(), report.discovery().interface(), None);
+        let mut json_buf = Vec::new();
+        write_server_json(
+            &probe,
+            &report,
+            Some(&close_error),
+            interface,
+            ActiveOutcome::Incomplete,
+            "inconclusive",
+            &mut json_buf,
+        )?;
+        let text = String::from_utf8(json_buf)?;
+        assert!(!text.contains('\u{202e}'), "{text}");
+        assert!(!text.contains('\u{0085}'), "{text}");
+        assert!(text.contains("\\u202e"), "{text}");
+        assert!(text.contains("\\u0085"), "{text}");
         Ok(())
     }
 }

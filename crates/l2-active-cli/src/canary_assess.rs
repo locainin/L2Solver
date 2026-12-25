@@ -108,20 +108,6 @@ enum SetupStop {
     Error(Error),
 }
 
-fn classify_discovery_error(error: io::Error, cancelled: &AtomicBool) -> SetupStop {
-    match preflight::discovery_failure(error, cancelled) {
-        Ok(stop) => SetupStop::Preflight(stop, HelperStage::NotStarted),
-        Err(error) => SetupStop::Error(error),
-    }
-}
-
-fn classify_open_error(error: io::Error, cancelled: &AtomicBool) -> SetupStop {
-    match preflight::open_failure(error, cancelled) {
-        Ok(stop) => SetupStop::Preflight(stop, HelperStage::Opening),
-        Err(error) => SetupStop::Error(error),
-    }
-}
-
 fn discover_endpoints(
     options: &CanaryAssessArgs,
     deadline: Instant,
@@ -133,12 +119,20 @@ fn discover_endpoints(
     ),
     SetupStop,
 > {
-    let source_info =
-        l2_active_linux::discover_until(&options.source_interface, deadline, cancelled)
-            .map_err(|error| classify_discovery_error(error, cancelled))?;
-    let receive_info =
-        l2_active_linux::discover_until(&options.receive_interface, deadline, cancelled)
-            .map_err(|error| classify_discovery_error(error, cancelled))?;
+    let lookup = preflight::lookup_deadline(deadline).map_err(SetupStop::Error)?;
+    let (source_info, receive_info) = match preflight::discover_pair_or_stop(
+        &options.source_interface,
+        &options.receive_interface,
+        lookup,
+        cancelled,
+    )
+    .map_err(SetupStop::Error)?
+    {
+        preflight::Step::Stopped(stop) => {
+            return Err(SetupStop::Preflight(stop, HelperStage::NotStarted));
+        }
+        preflight::Step::Ready(pair) => *pair,
+    };
     if source_info.identity() == receive_info.identity() {
         return Err(SetupStop::Error(Error::Scope(io::Error::new(
             io::ErrorKind::InvalidInput,
@@ -181,36 +175,25 @@ fn execute_exchange(
         prepare_monitor(receive_mac, &canary, encapsulation, limits).map_err(SetupStop::Error)?;
 
     // Open the receive socket first so the kernel BPF filter is active before TX
-    let mut rx_link = l2_active_linux::HelperLink::open_canary_listen(
+    let (mut rx_link, mut tx_link) = open_exchange_links(
         helper,
-        &options.receive_interface,
+        options,
+        source_info,
         receive_info,
         &monitor,
-        deadline,
-        cancelled,
-    )
-    .map_err(|error| classify_open_error(error, cancelled))?;
-    let mut tx_link = match l2_active_linux::HelperLink::open_canary_tx(
-        helper,
-        &options.source_interface,
-        source_info,
         &tx_plan,
         deadline,
         cancelled,
-    ) {
-        Ok(link) => link,
-        Err(error) => {
-            let _ = rx_link.close();
-            return Err(classify_open_error(error, cancelled));
-        }
-    };
+    )?;
     let tx_deadline = tx_link.deadline();
     let tx_summary = match tx_plan.send_until(&mut tx_link, cancelled, tx_deadline) {
         Ok(summary) => summary,
-        Err(error) => {
-            let _ = tx_link.close();
-            let _ = rx_link.close();
-            return Err(SetupStop::Error(Error::Run(error)));
+        Err(preparation) => {
+            return Err(SetupStop::Error(combine_cleanup_errors(
+                preparation,
+                tx_link.close(),
+                rx_link.close(),
+            )));
         }
     };
     let tx_close_error = tx_link.close().err();
@@ -239,6 +222,73 @@ fn execute_exchange(
     })
 }
 
+#[expect(
+    clippy::too_many_arguments,
+    reason = "paired helper setup takes both endpoint descriptors and prepared plans"
+)]
+fn open_exchange_links(
+    helper: &std::path::Path,
+    options: &CanaryAssessArgs,
+    source_info: &l2_active_linux::InterfaceInfo,
+    receive_info: &l2_active_linux::InterfaceInfo,
+    monitor: &CanaryMonitor,
+    tx_plan: &CanaryTx,
+    deadline: Instant,
+    cancelled: &AtomicBool,
+) -> Result<(l2_active_linux::HelperLink, l2_active_linux::HelperLink), SetupStop> {
+    let rx_link = l2_active_linux::HelperLink::open_canary_listen(
+        helper,
+        &options.receive_interface,
+        receive_info,
+        monitor,
+        deadline,
+        cancelled,
+    )
+    .map_err(|error| classify_open_error(error, cancelled))?;
+    match l2_active_linux::HelperLink::open_canary_tx(
+        helper,
+        &options.source_interface,
+        source_info,
+        tx_plan,
+        deadline,
+        cancelled,
+    ) {
+        Ok(tx_link) => Ok((rx_link, tx_link)),
+        Err(error) => {
+            if let Err(close) = rx_link.close() {
+                return Err(SetupStop::Error(Error::Helper(io::Error::other(format!(
+                    "{error}; receive helper close failed: {close}"
+                )))));
+            }
+            Err(classify_open_error(error, cancelled))
+        }
+    }
+}
+
+fn classify_open_error(error: io::Error, cancelled: &AtomicBool) -> SetupStop {
+    match preflight::open_failure(error, cancelled) {
+        Ok(stop) => SetupStop::Preflight(stop, HelperStage::Opening),
+        Err(error) => SetupStop::Error(error),
+    }
+}
+
+fn combine_cleanup_errors(
+    preparation: l2_active::RunError,
+    tx_close: io::Result<()>,
+    rx_close: io::Result<()>,
+) -> Error {
+    match (tx_close, rx_close) {
+        (Ok(()), Ok(())) => Error::Run(preparation),
+        (Err(close), Ok(())) | (Ok(()), Err(close)) => Error::Cleanup { preparation, close },
+        (Err(tx_err), Err(rx_err)) => Error::Cleanup {
+            preparation,
+            close: io::Error::other(format!(
+                "TX close failed: {tx_err}; RX close failed: {rx_err}"
+            )),
+        },
+    }
+}
+
 fn prepare_monitor(
     receive_mac: MacAddress,
     canary: &Canary,
@@ -249,13 +299,13 @@ fn prepare_monitor(
         CanaryEncapsulation::Untagged => Ok(CanaryMonitor::new(receive_mac, canary, limits)),
         CanaryEncapsulation::SingleTagged { vlan } => {
             CanaryMonitor::new_single_tagged(receive_mac, canary, vlan, limits)
-                .map_err(|error| Error::Encoding(io::Error::other(error)))
+                .map_err(Error::encoding)
         }
         CanaryEncapsulation::DoubleTagged {
             outer_vlan,
             inner_vlan,
         } => CanaryMonitor::new_double_tagged(receive_mac, canary, outer_vlan, inner_vlan, limits)
-            .map_err(|error| Error::Encoding(io::Error::other(error))),
+            .map_err(Error::encoding),
     }
 }
 
@@ -287,7 +337,7 @@ fn prepare_transmission(
             limits,
         ),
     }
-    .map_err(|error| Error::Encoding(io::Error::other(error)))
+    .map_err(Error::encoding)
 }
 
 fn selected_encapsulation(

@@ -11,16 +11,15 @@ use l2_active_linux::VlanInfo;
 use l2_capture::LinuxInterfaceIdentity;
 use l2_core::MacAddress;
 use serde::Serialize;
-use serde_json::ser::{CompactFormatter, PrettyFormatter};
+use serde_json::ser::PrettyFormatter;
 
 use crate::{
-    ActiveOutcome, Error, OutputFormat,
+    ActiveOutcome, Error, MacText, OutputFormat,
     error::io_error_code,
-    format_mac,
     interface_view::InterfaceView,
     listen_output::collection::{Disclosure, FrameView},
-    report_common::{self, LimitsView, QualityView, SendMode},
-    safe_json::write_json as write_safe_json,
+    report_common::{self, LimitsView, QualityView, SendMode, map_entries},
+    safe_json::{write_compact_line, write_json as write_safe_json},
 };
 
 use super::{
@@ -57,7 +56,7 @@ struct EndpointView<'a> {
     interface: InterfaceView<'a>,
     segment_status: &'static str,
     source_ip: Ipv4Addr,
-    source_mac: String,
+    source_mac: MacText,
 }
 
 impl<'a> EndpointView<'a> {
@@ -70,7 +69,7 @@ impl<'a> EndpointView<'a> {
                 "unknown"
             },
             source_ip: endpoint.source_ip,
-            source_mac: format_mac(endpoint.source_mac.bytes()),
+            source_mac: MacText(endpoint.source_mac.bytes()),
         }
     }
 }
@@ -80,13 +79,13 @@ struct ScopeView<'a> {
     control: EndpointView<'a>,
     test: EndpointView<'a>,
     target: Ipv4Addr,
-    expected_mac: String,
+    expected_mac: MacText,
     canary_placement: &'static str,
 }
 
 #[derive(Serialize)]
 struct ReplyView {
-    mac: String,
+    mac: MacText,
     matches_expected: Option<bool>,
     #[serde(flatten)]
     frame: FrameView,
@@ -224,18 +223,13 @@ fn step_view(step: &Step, disclosure: Disclosure) -> Result<StepView, Error> {
                     close_error,
                 },
         } => {
-            let mut replies = Vec::new();
-            replies
-                .try_reserve_exact(report.observations().len())
-                .map_err(|_| Error::Allocation)?;
-            for item in report.observations() {
-                let frame = item.frame();
-                replies.push(ReplyView {
-                    mac: format_mac(item.mac().bytes()),
+            let replies = map_entries(report.observations(), |item| {
+                Ok(ReplyView {
+                    mac: MacText(item.mac().bytes()),
                     matches_expected: report.expected_match(item.mac()),
-                    frame: FrameView::for_disclosure(frame, disclosure)?,
-                });
-            }
+                    frame: FrameView::for_disclosure(item.frame(), disclosure)?,
+                })
+            })?;
             Ok(StepView::Collected {
                 limits: LimitsView::new(*limits),
                 quality: QualityView::codes_only(report.summary(), close_error.as_ref()),
@@ -261,7 +255,7 @@ fn write_json(
             control: EndpointView::new(&context.control),
             test: EndpointView::new(&context.test),
             target: context.target,
-            expected_mac: format_mac(context.expected.bytes()),
+            expected_mac: MacText(context.expected.bytes()),
             canary_placement: "operator_asserted",
         },
         per_interface_budget: LimitsView::new(context.budget),
@@ -272,8 +266,7 @@ fn write_json(
         control_after: step_view(&result.after, context.disclosure)?,
         limitation: LIMITATION,
     };
-    write_safe_json(&mut *output, &report, CompactFormatter).map_err(Error::Json)?;
-    writeln!(output).map_err(Error::Output)
+    write_compact_line(output, &report)
 }
 
 fn write_text(
@@ -286,7 +279,7 @@ fn write_text(
         output,
         "VLAN canary assessment: {} expected {}",
         context.target,
-        format_mac(context.expected.bytes())
+        MacText(context.expected.bytes())
     )
     .map_err(Error::Output)?;
     writeln!(
@@ -303,7 +296,7 @@ fn write_text(
             "{label} interface: {}  source: {} ({})",
             endpoint.name.escape_debug(),
             endpoint.source_ip,
-            format_mac(endpoint.source_mac.bytes())
+            MacText(endpoint.source_mac.bytes())
         )
         .map_err(Error::Output)?;
         InterfaceView::new(endpoint.name, endpoint.identity, endpoint.vlan).write_text(output)?;
@@ -350,7 +343,7 @@ struct PreflightScope<'a> {
     control_interface: &'a str,
     test_interface: &'a str,
     target: Ipv4Addr,
-    expected_mac: String,
+    expected_mac: MacText,
 }
 
 #[derive(Serialize)]
@@ -404,7 +397,7 @@ pub(super) fn write_stopped(
                     control_interface: control,
                     test_interface: test,
                     target,
-                    expected_mac: format_mac(expected.bytes()),
+                    expected_mac: MacText(expected.bytes()),
                 },
                 tx: PreflightTransmit {
                     attempted: false,
@@ -413,8 +406,7 @@ pub(super) fn write_stopped(
                 },
                 cleanup: "not_started",
             };
-            write_safe_json(&mut *output, &report, CompactFormatter).map_err(Error::Json)?;
-            writeln!(output).map_err(Error::Output)?;
+            write_compact_line(output, &report)?;
         }
     }
     Ok(outcome)

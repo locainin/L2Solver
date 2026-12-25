@@ -28,14 +28,14 @@ pub use self::{
         Dot1xCommand, Dot1xProbeArgs, Dot1xRelayArgs, EapolKeyRelayArgs, LacpArgs,
         LinkControlCommand, PagpArgs, PppoeCommand, PppoeDiscoverArgs, UdldArgs,
     },
-    parsers::{interface_selector, ipv4_address, mac_address},
+    parsers::{interface_selector, ipv4_address, mac_address, nonzero_u8_range, nonzero_u16_range},
     root::{
         ActiveArgs, ActiveCommand, CanaryAssessArgs, CanaryCommand, CanaryExpectation, Cli,
-        InterfaceArgs, ListenArgs, ListenCommand, OutputFormat, SessionArgs,
+        InterfaceArgs, InterfaceSessionArgs, ListenArgs, OutputFormat, SessionArgs,
     },
     switching::{
         DtpCommand, DtpNegotiateArgs, MstpArgs, PvstArgs, StpAlternateArgs, StpCommand,
         StpGuardArgs, StpLoadArgs, StpLoadMode, StpTcnArgs, VtpAcquireArgs, VtpAddVlanArgs,
-        VtpCommand, VtpDeleteAllVlansArgs, VtpDeleteVlanArgs,
+        VtpCommand, VtpDeleteAllVlansArgs, VtpDeleteVlanArgs, VtpTransactionArgs,
     },
 };

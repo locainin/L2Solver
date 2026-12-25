@@ -78,10 +78,10 @@ mod linux {
 
     use super::OPERATION;
     use crate::{
-        ActiveOutcome, Error, OutputFormat, ProviderQinQArgs, QinQExpectedTransformation,
-        format_mac,
+        ActiveOutcome, Error, MacText, OutputFormat, ProviderQinQArgs, QinQExpectedTransformation,
         preflight::{HelperStage, PreflightStop},
-        report_common, session_options,
+        report_common::{self, LimitsView},
+        session_options::{self, PairIdentityCheck},
     };
 
     const LIMITATION: &str = "Each result authenticates the canary payload and classifies the observed tag stack; it does not prove provider policy intent, end-to-end service isolation beyond the selected interfaces, or behavior outside the finite matrix";
@@ -154,7 +154,12 @@ mod linux {
             }
             crate::preflight::Step::Ready(pair) => *pair,
         };
-        validate_interfaces(&source_info, &receive_info)?;
+        session_options::validate_distinct_physical_pair(
+            &source_info,
+            &receive_info,
+            PairIdentityCheck::DistinctInterface,
+            "provider-QinQ",
+        )?;
         let cell_limits = partition_limits(total_limits, matrix.cells().len())?;
         let context = MatrixContext {
             helper: &helper,
@@ -216,22 +221,6 @@ mod linux {
             .map(|cell| cell.stack().map_err(Error::encoding))
             .collect::<Result<Vec<_>, _>>()?;
         ProviderQinQMatrix::new(cells).map_err(Error::encoding)
-    }
-
-    fn validate_interfaces(source: &InterfaceInfo, receiver: &InterfaceInfo) -> Result<(), Error> {
-        if source.identity() == receiver.identity() {
-            return Err(Error::Scope(io::Error::new(
-                io::ErrorKind::InvalidInput,
-                "provider-QinQ selectors resolved to the same kernel interface",
-            )));
-        }
-        if source.vlan().is_some() || receiver.vlan().is_some() {
-            return Err(Error::Scope(io::Error::new(
-                io::ErrorKind::Unsupported,
-                "provider-QinQ assessment requires two non-VLAN interfaces",
-            )));
-        }
-        Ok(())
     }
 
     fn partition_limits(total: Limits, cells: usize) -> Result<Limits, Error> {
@@ -406,9 +395,9 @@ mod linux {
             output,
             "Source {} ({})  receiver {} ({})  expected: {}",
             summary.options.source_interface.name().escape_debug(),
-            format_mac(summary.source_info.mac()),
+            MacText(summary.source_info.mac()),
             summary.options.receive_interface.name().escape_debug(),
-            format_mac(summary.receive_info.mac()),
+            MacText(summary.receive_info.mac()),
             expected_name(summary.options.expect),
         )
         .map_err(Error::Output)?;
@@ -538,7 +527,7 @@ mod linux {
         status: &'static str,
         completion: &'static str,
         scope: JsonScope<'a>,
-        limits: JsonLimits,
+        limits: LimitsView,
         cells_completed: usize,
         cells_expected: usize,
         cells: Vec<JsonCell>,
@@ -564,18 +553,13 @@ mod linux {
                 completion: crate::report_common::completion_name(outcome),
                 scope: JsonScope {
                     source_interface: summary.options.source_interface.name(),
-                    source_mac: format_mac(summary.source_info.mac()),
+                    source_mac: MacText(summary.source_info.mac()),
                     receive_interface: summary.options.receive_interface.name(),
-                    receive_mac: format_mac(summary.receive_info.mac()),
+                    receive_mac: MacText(summary.receive_info.mac()),
                     expected_transformation: expected_name(summary.options.expect),
                     dedicated_interfaces_acknowledged: summary.options.dedicated_interfaces,
                 },
-                limits: JsonLimits {
-                    timeout_ms: u64::try_from(summary.limits.timeout().as_millis())
-                        .unwrap_or(u64::MAX),
-                    max_received_packets: summary.limits.max_received_packets(),
-                    max_received_bytes: summary.limits.max_received_bytes(),
-                },
+                limits: LimitsView::new(summary.limits),
                 cells_completed: summary.cells.len(),
                 cells_expected: summary.expected_cells,
                 cells,
@@ -587,18 +571,11 @@ mod linux {
     #[derive(Serialize)]
     struct JsonScope<'a> {
         source_interface: &'a str,
-        source_mac: String,
+        source_mac: MacText,
         receive_interface: &'a str,
-        receive_mac: String,
+        receive_mac: MacText,
         expected_transformation: &'static str,
         dedicated_interfaces_acknowledged: bool,
-    }
-
-    #[derive(Serialize)]
-    struct JsonLimits {
-        timeout_ms: u64,
-        max_received_packets: u32,
-        max_received_bytes: u64,
     }
 
     #[derive(Serialize)]

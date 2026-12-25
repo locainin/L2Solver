@@ -79,7 +79,7 @@ impl ObserverSpec for SwitchingRunner<'_> {
         match plan {
             Plan::Dtp(monitor) => l2_active_linux::HelperLink::open_dtp(
                 &prepared.helper,
-                &self.1.interface,
+                &self.1.scope.interface,
                 &prepared.info,
                 monitor,
                 prepared.deadline,
@@ -87,7 +87,7 @@ impl ObserverSpec for SwitchingRunner<'_> {
             ),
             Plan::Vtp(monitor) => l2_active_linux::HelperLink::open_vtp(
                 &prepared.helper,
-                &self.1.interface,
+                &self.1.scope.interface,
                 &prepared.info,
                 monitor,
                 prepared.deadline,

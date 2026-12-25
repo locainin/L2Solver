@@ -66,11 +66,11 @@ fn switching_and_stp_active_arguments_require_scope_and_consent() -> Result<(), 
     };
     assert_eq!(
         (
-            add.domain.as_str(),
-            add.revision,
+            add.transaction.domain.as_str(),
+            add.transaction.revision,
             add.vlan_id,
             add.vlan_name.as_str(),
-            add.version
+            add.transaction.version
         ),
         ("LAB", 7, 37, "AUDIT", 2)
     );
@@ -148,7 +148,7 @@ fn check_mpls_probe_arguments() -> Result<(), Box<dyn Error>> {
     };
     assert_eq!(
         (
-            udp.label.as_slice(),
+            udp.common.label.as_slice(),
             udp.source_port.get(),
             udp.destination_port.get()
         ),
@@ -166,7 +166,7 @@ fn check_mpls_probe_arguments() -> Result<(), Box<dyn Error>> {
     };
     assert_eq!(
         (
-            tcp.label.as_slice(),
+            tcp.common.label.as_slice(),
             tcp.destination_port.get(),
             tcp.sequence
         ),
@@ -183,7 +183,7 @@ fn check_mpls_probe_arguments() -> Result<(), Box<dyn Error>> {
         return Err("expected MPLS ICMP probe".into());
     };
     assert_eq!(
-        (icmp.label.as_slice(), icmp.identifier, icmp.sequence),
+        (icmp.common.label.as_slice(), icmp.identifier, icmp.sequence),
         (&[100, 200][..], 66, 67)
     );
     Ok(())

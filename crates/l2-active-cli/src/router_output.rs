@@ -10,7 +10,7 @@ use l2_active_linux::VlanInfo;
 use serde::Serialize;
 
 use super::{
-    ActiveOutcome, Error, OutputFormat, RouterProbeArgs, format_mac,
+    ActiveOutcome, Error, MacText, OutputFormat, RouterProbeArgs,
     report_common::{
         self, CapturedFrameView, Evidence, ProbeHeader, SendMode, expected_match_label, map_entries,
     },
@@ -21,8 +21,8 @@ const LIMITATION: &str = "Router advertisements are unauthenticated claims unles
 #[derive(Serialize)]
 struct Scope {
     source_ip: Ipv6Addr,
-    source_mac: String,
-    expected_routers: Option<Vec<String>>,
+    source_mac: MacText,
+    expected_routers: Option<Vec<MacText>>,
 }
 
 #[derive(Serialize)]
@@ -36,28 +36,28 @@ struct PrefixView {
 }
 
 #[derive(Serialize)]
-struct RouterView {
-    ethernet_mac: String,
+struct RouterView<'a> {
+    ethernet_mac: MacText,
     source_ip: Ipv6Addr,
     cur_hop_limit: u8,
     managed: bool,
     other: bool,
     preference: &'static str,
     router_lifetime_secs: u16,
-    source_lladdr: Option<String>,
+    source_lladdr: Option<MacText>,
     lladdr_mismatch: bool,
     prefixes: Vec<PrefixView>,
-    rdnss: Vec<Ipv6Addr>,
+    rdnss: &'a [Ipv6Addr],
     matches_expected: Option<bool>,
     #[serde(flatten)]
     frame: CapturedFrameView,
 }
 
 #[derive(Serialize)]
-struct Body {
+struct Body<'a> {
     unmatched_packets: u32,
     authenticated: bool,
-    routers: Vec<RouterView>,
+    routers: Vec<RouterView<'a>>,
 }
 
 pub fn write(
@@ -81,7 +81,7 @@ pub fn write(
         operation: "ndp_router_probe",
         status,
         evidence,
-        interface: &options.interface,
+        interface: &options.scope.interface,
         vlan,
         limits: probe.limits(),
         summary: report.summary(),
@@ -89,22 +89,12 @@ pub fn write(
         close_error,
         limitation: LIMITATION,
     };
-    report_common::write_probe(
+    report_common::write_standard_probe(
+        "IPv6 router probe",
         &header,
         format,
         output,
-        |scope, outcome, output| {
-            report_common::write_probe_header(
-                "IPv6 router probe",
-                scope,
-                status,
-                outcome,
-                report.summary(),
-                output,
-            )?;
-            write_routers_text(probe, report, output)?;
-            report_common::write_text_quality(report.summary(), close_error, output)
-        },
+        |output| write_routers_text(probe, report, output),
         || build_json_body(probe, report),
     )
 }
@@ -122,7 +112,7 @@ fn write_routers_text(
         writeln!(
             output,
             "Router: {} ({})  lifetime {}s  M={} O={} pref={}  prefixes={}  rdnss={}  lladdr_mismatch={}  expected: {}",
-            format_mac(ra.ethernet_mac.bytes()),
+            MacText(ra.ethernet_mac.bytes()),
             ra.source_ip,
             ra.router_lifetime_secs,
             ra.managed,
@@ -138,7 +128,10 @@ fn write_routers_text(
     writeln!(output, "Unmatched packets: {}", report.unmatched_packets()).map_err(Error::Output)
 }
 
-fn build_json_body(probe: &RouterProbe, report: &RouterReport) -> Result<(Scope, Body), Error> {
+fn build_json_body<'a>(
+    probe: &RouterProbe,
+    report: &'a RouterReport,
+) -> Result<(Scope, Body<'a>), Error> {
     let routers = map_entries(report.observations(), |obs| {
         let ra = obs.advertisement();
         let prefixes = map_entries(&ra.prefixes, |p| {
@@ -152,32 +145,31 @@ fn build_json_body(probe: &RouterProbe, report: &RouterReport) -> Result<(Scope,
             })
         })?;
         Ok(RouterView {
-            ethernet_mac: format_mac(ra.ethernet_mac.bytes()),
+            ethernet_mac: MacText(ra.ethernet_mac.bytes()),
             source_ip: ra.source_ip,
             cur_hop_limit: ra.cur_hop_limit,
             managed: ra.managed,
             other: ra.other,
             preference: ra.preference.as_str(),
             router_lifetime_secs: ra.router_lifetime_secs,
-            source_lladdr: ra.source_lladdr.map(|mac| format_mac(mac.bytes())),
+            source_lladdr: ra.source_lladdr.map(|mac| MacText(mac.bytes())),
             lladdr_mismatch: ra.has_lladdr_mismatch(),
             prefixes,
-            rdnss: ra.rdnss.clone(),
+            rdnss: ra.rdnss.as_slice(),
             matches_expected: probe
                 .expected_routers()
                 .map(|list| list.contains(&ra.ethernet_mac)),
             frame: CapturedFrameView::new(obs.frame())?,
         })
     })?;
-    let expected_routers = probe.expected_routers().map(|list| {
-        list.iter()
-            .map(|mac| format_mac(mac.bytes()))
-            .collect::<Vec<_>>()
-    });
+    let expected_routers = probe
+        .expected_routers()
+        .map(|list| map_entries(list, |mac| Ok(MacText(mac.bytes()))))
+        .transpose()?;
     Ok((
         Scope {
             source_ip: probe.source_ip(),
-            source_mac: format_mac(probe.source_mac().bytes()),
+            source_mac: MacText(probe.source_mac().bytes()),
             expected_routers,
         },
         Body {

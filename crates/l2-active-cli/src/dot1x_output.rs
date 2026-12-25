@@ -11,7 +11,7 @@ use l2_active_linux::VlanInfo;
 use serde::Serialize;
 
 use super::{
-    ActiveOutcome, Dot1xProbeArgs, Error, OutputFormat, format_mac,
+    ActiveOutcome, Dot1xProbeArgs, Error, MacText, OutputFormat,
     report_common::{self, CapturedFrameView, Evidence, ProbeHeader, SendMode, map_entries},
 };
 
@@ -19,13 +19,13 @@ const LIMITATION: &str = "EAP Requests are unauthenticated and have no transacti
 
 #[derive(Serialize)]
 struct Scope {
-    source_mac: String,
+    source_mac: MacText,
     dedicated_interface_acknowledged: bool,
 }
 
 #[derive(Serialize)]
 struct Request {
-    source_mac: String,
+    source_mac: MacText,
     destination: &'static str,
     eapol_version: u8,
     identifier: u8,
@@ -64,7 +64,7 @@ pub fn write(
         operation: "dot1x_probe",
         status,
         evidence: evidence(report),
-        interface: &options.interface,
+        interface: &options.scope.interface,
         vlan,
         limits: probe.limits(),
         summary: report.summary(),
@@ -72,24 +72,17 @@ pub fn write(
         close_error,
         limitation: LIMITATION,
     };
-    report_common::write_probe(
+    report_common::write_standard_probe(
+        "802.1X probe",
         &header,
         format,
         output,
-        |scope, outcome, output| {
-            report_common::write_probe_header(
-                "802.1X probe",
-                scope,
-                status,
-                outcome,
-                report.summary(),
-                output,
-            )?;
+        |output| {
             for item in report.observations() {
                 writeln!(
                     output,
                     "EAP Request: source {}  destination {}  identifier {}  type {}",
-                    format_mac(item.source_mac().bytes()),
+                    MacText(item.source_mac().bytes()),
                     destination(item.destination()),
                     item.identifier(),
                     item.request_type()
@@ -102,13 +95,12 @@ pub fn write(
                 report.malformed().len(),
                 report.unrelated_packets()
             )
-            .map_err(Error::Output)?;
-            report_common::write_text_quality(report.summary(), close_error, output)
+            .map_err(Error::Output)
         },
         || {
             let requests = map_entries(report.observations(), |item| {
                 Ok(Request {
-                    source_mac: format_mac(item.source_mac().bytes()),
+                    source_mac: MacText(item.source_mac().bytes()),
                     destination: destination(item.destination()),
                     eapol_version: item.version(),
                     identifier: item.identifier(),
@@ -124,7 +116,7 @@ pub fn write(
             })?;
             Ok((
                 Scope {
-                    source_mac: format_mac(probe.source_mac().bytes()),
+                    source_mac: MacText(probe.source_mac().bytes()),
                     dedicated_interface_acknowledged: options.dedicated_interface,
                 },
                 Body {

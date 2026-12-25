@@ -1,6 +1,6 @@
 //! Present first-hop claims without exposing sensitive frames by default
 
-mod hsrp;
+pub mod hsrp;
 mod vrrp;
 
 pub use crate::listen_output::collection::Context;

@@ -226,3 +226,32 @@ fn write_stopped_rendering() -> Result<(), Box<dyn StdError>> {
     }
     Ok(())
 }
+
+#[cfg(target_os = "linux")]
+#[test]
+fn write_stopped_json_escapes_bidi_and_c1_controls() -> Result<(), Box<dyn StdError>> {
+    let selector = l2_active_linux::InterfaceSelector::new("test0")?;
+    let mut json_buf = Vec::new();
+    let outcome = write_stopped(
+        "probe\u{202e}\u{0085}",
+        &selector,
+        None,
+        OutputFormat::Json,
+        &mut json_buf,
+        PreflightStop::Cancelled,
+        HelperStage::NotStarted,
+    )?;
+    assert_eq!(outcome, ActiveOutcome::Cancelled);
+    let raw = String::from_utf8(json_buf)?;
+    assert!(
+        !raw.contains('\u{202e}') && !raw.contains('\u{0085}'),
+        "{raw}"
+    );
+    assert!(raw.contains("\\u202e") && raw.contains("\\u0085"), "{raw}");
+    let value: Value = serde_json::from_str(&raw)?;
+    assert_eq!(
+        value.get("operation").and_then(Value::as_str),
+        Some("probe\u{202e}\u{0085}")
+    );
+    Ok(())
+}

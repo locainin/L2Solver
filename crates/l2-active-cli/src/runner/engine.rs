@@ -357,7 +357,7 @@ pub fn run_observer(
     output: &mut impl Write,
 ) -> Result<ActiveOutcome, Error> {
     let options = spec.observe();
-    let preflight = Preflight::new(spec.operation(), &options.interface);
+    let preflight = Preflight::new(spec.operation(), &options.scope.interface);
     if cancelled.load(Ordering::Acquire) {
         return preflight.stopped(
             format,

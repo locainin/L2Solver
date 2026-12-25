@@ -14,7 +14,7 @@ use l2_active_linux::{InterfaceSelector, VlanInfo};
 use serde::Serialize;
 
 use super::{
-    ActiveOutcome, Error, OutputFormat, format_mac,
+    ActiveOutcome, Error, MacText, OutputFormat,
     interface_view::InterfaceView,
     report_common::{
         self, CapturedFrameView, ProbeHeader, SendMode, expected_match_label, map_entries,
@@ -27,14 +27,14 @@ const LIMITATION: &str = "ARP replies are unauthenticated and do not establish f
 #[derive(Serialize)]
 struct Scope {
     source_ip: Ipv4Addr,
-    source_mac: String,
+    source_mac: MacText,
     target: Ipv4Addr,
-    expected_mac: Option<String>,
+    expected_mac: Option<MacText>,
 }
 
 #[derive(Serialize)]
 struct Reply {
-    mac: String,
+    mac: MacText,
     matches_expected: Option<bool>,
     #[serde(flatten)]
     frame: CapturedFrameView,
@@ -76,7 +76,7 @@ pub fn write(
         || {
             let replies = map_entries(report.observations(), |observation| {
                 Ok(Reply {
-                    mac: format_mac(observation.mac().bytes()),
+                    mac: MacText(observation.mac().bytes()),
                     matches_expected: report.expected_match(observation.mac()),
                     frame: CapturedFrameView::new(observation.frame())?,
                 })
@@ -84,9 +84,9 @@ pub fn write(
             Ok((
                 Scope {
                     source_ip: probe.source_ip(),
-                    source_mac: format_mac(probe.source_mac().bytes()),
+                    source_mac: MacText(probe.source_mac().bytes()),
                     target: probe.target(),
-                    expected_mac: probe.expected().map(|mac| format_mac(mac.bytes())),
+                    expected_mac: probe.expected().map(|mac| MacText(mac.bytes())),
                 },
                 Body {
                     conflicting_identities: report.has_conflicting_identities(),
@@ -120,7 +120,7 @@ fn write_text(
         output,
         "Source: {} ({})",
         probe.source_ip(),
-        format_mac(probe.source_mac().bytes())
+        MacText(probe.source_mac().bytes())
     )
     .map_err(Error::Output)?;
     writeln!(
@@ -136,7 +136,7 @@ fn write_text(
         writeln!(
             output,
             "Reply: {}  expected match: {}",
-            format_mac(observation.mac().bytes()),
+            MacText(observation.mac().bytes()),
             expected_match_label(report.expected_match(observation.mac()))
         )
         .map_err(Error::Output)?;

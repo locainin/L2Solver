@@ -3,12 +3,11 @@
 use std::net::{Ipv4Addr, Ipv6Addr};
 
 use clap::{Args, Subcommand};
-use l2_active_linux::InterfaceSelector;
 use l2_core::MacAddress;
 
 use super::{
-    parsers::{interface_selector, ipv4_address, mac_address},
-    root::SessionArgs,
+    parsers::{ipv4_address, mac_address},
+    root::InterfaceSessionArgs,
 };
 
 /// Supported bounded ARP operations
@@ -17,15 +16,15 @@ pub enum ArpCommand {
     /// Send one ARP request and correlate observed replies
     Probe(ArpProbeArgs),
     /// Send one VLAN-tagged ARP claim followed by an exact legitimate-binding restoration
-    TaggedAssess(TaggedArpArgs),
+    TaggedAssess(Box<TaggedArpArgs>),
 }
 
 /// Explicit scope and finite receive limits for one ARP probe
 #[derive(Clone, Debug, Eq, Args, PartialEq)]
 pub struct ArpProbeArgs {
-    /// Explicit interface carrying the probe
-    #[arg(long, value_name = "INTERFACE", value_parser = interface_selector)]
-    pub interface: InterfaceSelector,
+    /// Explicit interface and finite observation budgets
+    #[command(flatten)]
+    pub scope: InterfaceSessionArgs,
 
     /// One target IPv4 address on the selected interface's network
     #[arg(long, value_name = "IPV4", value_parser = ipv4_address)]
@@ -38,18 +37,14 @@ pub struct ArpProbeArgs {
     /// Compare observed sender MAC addresses with this expected identity
     #[arg(long, value_name = "MAC", value_parser = mac_address)]
     pub expected_mac: Option<MacAddress>,
-
-    /// Shared helper selection and finite observation budgets
-    #[command(flatten)]
-    pub session: SessionArgs,
 }
 
 /// One directed tagged ARP claim and mandatory exact restoration
 #[derive(Clone, Debug, Eq, Args, PartialEq)]
 pub struct TaggedArpArgs {
-    /// Dedicated non-VLAN interface carrying the explicitly tagged sequence
-    #[arg(long, value_name = "INTERFACE", value_parser = interface_selector)]
-    pub interface: InterfaceSelector,
+    /// Dedicated non-VLAN interface and finite operation budgets
+    #[command(flatten)]
+    pub scope: InterfaceSessionArgs,
 
     /// Known legitimate Ethernet owner restored after the assessment claim
     #[arg(long, value_name = "MAC", value_parser = mac_address)]
@@ -78,10 +73,6 @@ pub struct TaggedArpArgs {
     /// Assert that the selected interface is dedicated to this assessment
     #[arg(long, required = true, action = clap::ArgAction::SetTrue)]
     pub dedicated_interface: bool,
-
-    /// Shared helper selection and finite operation budgets
-    #[command(flatten)]
-    pub session: SessionArgs,
 }
 
 /// Supported bounded IPv6 neighbor and router discovery operations
@@ -92,17 +83,17 @@ pub enum NdpCommand {
     /// Send one IPv6 Router Solicitation and collect Router Advertisements
     RouterProbe(RouterProbeArgs),
     /// Send standard and extension-header Router Advertisements followed by withdrawal
-    RaGuardAssess(RaGuardArgs),
+    RaGuardAssess(Box<RaGuardArgs>),
     /// Send one directed Neighbor Advertisement override followed by restoration
-    OverrideAssess(NeighborOverrideArgs),
+    OverrideAssess(Box<NeighborOverrideArgs>),
 }
 
 /// One explicit IPv6 target and optional selected source
 #[derive(Clone, Debug, Eq, Args, PartialEq)]
 pub struct NdpProbeArgs {
-    /// Explicit interface carrying the solicitation
-    #[arg(long, value_name = "INTERFACE", value_parser = interface_selector)]
-    pub interface: InterfaceSelector,
+    /// Explicit interface and finite observation budgets
+    #[command(flatten)]
+    pub scope: InterfaceSessionArgs,
 
     /// One IPv6 neighbor on this interface; global targets require a direct route
     #[arg(long, value_name = "IPV6")]
@@ -115,18 +106,14 @@ pub struct NdpProbeArgs {
     /// Compare observed target MAC addresses with this expected identity
     #[arg(long, value_name = "MAC", value_parser = mac_address)]
     pub expected_mac: Option<MacAddress>,
-
-    /// Shared helper selection and finite observation budgets
-    #[command(flatten)]
-    pub session: SessionArgs,
 }
 
 /// One directed Neighbor Advertisement override and mandatory restoration
 #[derive(Clone, Debug, Eq, Args, PartialEq)]
 pub struct NeighborOverrideArgs {
-    /// Dedicated interface whose MAC is used only for the assessment claim
-    #[arg(long, value_name = "INTERFACE", value_parser = interface_selector)]
-    pub interface: InterfaceSelector,
+    /// Dedicated interface and finite operation budgets
+    #[command(flatten)]
+    pub scope: InterfaceSessionArgs,
 
     /// Controlled neighbor receiving both directed advertisements
     #[arg(long, value_name = "MAC", value_parser = mac_address)]
@@ -155,18 +142,14 @@ pub struct NeighborOverrideArgs {
     /// Assert that the selected interface is dedicated to this assessment
     #[arg(long, required = true, action = clap::ArgAction::SetTrue)]
     pub dedicated_interface: bool,
-
-    /// Shared helper selection and finite operation budgets
-    #[command(flatten)]
-    pub session: SessionArgs,
 }
 
 /// One finite Router Advertisement Guard parser assessment
 #[derive(Clone, Debug, Eq, Args, PartialEq)]
 pub struct RaGuardArgs {
-    /// Dedicated interface carrying the Router Advertisement sequence
-    #[arg(long, value_name = "INTERFACE", value_parser = interface_selector)]
-    pub interface: InterfaceSelector,
+    /// Dedicated interface and finite operation budgets
+    #[command(flatten)]
+    pub scope: InterfaceSessionArgs,
 
     /// Assigned link-local IPv6 source; required when more than one is available
     #[arg(long, value_name = "IPV6")]
@@ -199,18 +182,14 @@ pub struct RaGuardArgs {
     /// Assert that the selected interface is dedicated to this assessment
     #[arg(long, required = true, action = clap::ArgAction::SetTrue)]
     pub dedicated_interface: bool,
-
-    /// Shared helper selection and finite operation budgets
-    #[command(flatten)]
-    pub session: SessionArgs,
 }
 
 /// Link-local IPv6 router discovery arguments
 #[derive(Clone, Debug, Eq, Args, PartialEq)]
 pub struct RouterProbeArgs {
-    /// Explicit interface carrying the Router Solicitation
-    #[arg(long, value_name = "INTERFACE", value_parser = interface_selector)]
-    pub interface: InterfaceSelector,
+    /// Explicit interface and finite observation budgets
+    #[command(flatten)]
+    pub scope: InterfaceSessionArgs,
 
     /// Select a specific link-local IPv6 source when multiple exist
     #[arg(long, value_name = "IPV6")]
@@ -219,8 +198,4 @@ pub struct RouterProbeArgs {
     /// Compare responding router MAC addresses with this allowlist; repeat for multiple routers
     #[arg(long, value_name = "MAC", value_parser = mac_address)]
     pub expected_router: Vec<MacAddress>,
-
-    /// Shared helper selection and finite observation budgets
-    #[command(flatten)]
-    pub session: SessionArgs,
 }
