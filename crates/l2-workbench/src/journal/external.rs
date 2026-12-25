@@ -76,10 +76,11 @@ impl Journal {
             };
             let event_identity =
                 super::events::insert_event(&transaction, self.options.max_entry_bytes, &event)?;
-            transaction.execute(
-                "INSERT OR IGNORE INTO event_receipts(event_identity,receipt_sha256,frame) VALUES(?1,?2,?3)",
-                params![event_identity, report_sha256, packet.packet_number],
-            )?;
+            transaction
+                .prepare_cached(
+                    "INSERT OR IGNORE INTO event_receipts(event_identity,receipt_sha256,frame) VALUES(?1,?2,?3)",
+                )?
+                .execute(params![event_identity, report_sha256, packet.packet_number])?;
         }
         transaction.commit()?;
         Ok(report_sha256)
@@ -175,34 +176,14 @@ fn verify_receipt_event(
     frame_index: usize,
     budget: usize,
 ) -> Result<()> {
-    let identity_length: u64 = row.get(2)?;
-    let value_length: u64 = row.get(8)?;
-    let budget = u64::try_from(budget)?;
-    if identity_length != 64 {
-        return Err(invalid("journal event identity is invalid"));
-    }
-    for (index, name) in [(3, "source"), (4, "scope"), (5, "kind")] {
-        if row.get::<_, u64>(index)? > budget {
-            return Err(invalid(format!(
-                "journal event index column {name} exceeds the configured reader budget"
-            )));
-        }
-    }
-    for (index, name) in [(6, "actor"), (7, "peer")] {
-        if row
-            .get::<_, Option<u64>>(index)?
-            .is_some_and(|length| length > budget)
-        {
-            return Err(invalid(format!(
-                "journal event index column {name} exceeds the configured reader budget"
-            )));
-        }
-    }
-    if value_length > budget {
-        return Err(invalid("TShark event exceeds the configured reader budget"));
-    }
-
-    let event_identity: String = row.get(9)?;
+    let budget_u64 = u64::try_from(budget)?;
+    super::event_reader::validate_index_column_lengths(
+        row,
+        budget_u64,
+        [(3, "source"), (4, "scope"), (5, "kind")],
+        [(6, "actor"), (7, "peer")],
+    )?;
+    let event_identity = super::required_sha256(row, 2, 9, "journal event identity")?;
     let frame: u64 = row.get(1)?;
     let source: String = row.get(10)?;
     let scope: String = row.get(11)?;
@@ -210,7 +191,7 @@ fn verify_receipt_event(
     let kind: String = row.get(13)?;
     let actor: Option<String> = row.get(14)?;
     let peer: Option<String> = row.get(15)?;
-    let value: String = row.get(16)?;
+    let value = super::bounded_text(row, 8, 16, budget, "TShark event")?;
     let event: Event = serde_json::from_str(&value)?;
     let packet = report
         .packets
@@ -243,7 +224,7 @@ fn verify_receipt_event(
         || kind != expected_event.kind
         || actor != expected_event.actor
         || peer != expected_event.peer
-        || serde_json::to_value(event)? != serde_json::to_value(expected_event)?
+        || event != expected_event
     {
         return Err(invalid(
             "journal TShark event link disagrees with its retained report",

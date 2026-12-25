@@ -1,6 +1,6 @@
-use super::Result;
+use super::{Result, schema};
 use l2_audit::ForensicScope;
-use rusqlite::{Connection, OptionalExtension};
+use rusqlite::Connection;
 use std::collections::HashMap;
 
 const CACHE_ENTRIES: usize = 8192;
@@ -17,18 +17,12 @@ impl Cache {
             return Ok(*id);
         }
         let value = serde_json::to_vec(scope)?;
-        let inserted = connection
-            .prepare_cached(
-                "INSERT INTO scopes(value) VALUES(?1) ON CONFLICT(value) DO NOTHING RETURNING id",
-            )?
-            .query_row([&value], |row| row.get(0))
-            .optional()?;
-        let id = match inserted {
-            Some(id) => id,
-            None => connection
-                .prepare_cached("SELECT id FROM scopes WHERE value=?1")?
-                .query_row([&value], |row| row.get(0))?,
-        };
+        let id = schema::upsert_id(
+            connection,
+            "INSERT INTO scopes(value) VALUES(?1) ON CONFLICT(value) DO NOTHING RETURNING id",
+            "SELECT id FROM scopes WHERE value=?1",
+            [&value],
+        )?;
         // Eviction changes lookup cost and never discards disk-resident evidence
         if self.values.len() == CACHE_ENTRIES {
             self.values.clear();

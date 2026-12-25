@@ -1,11 +1,10 @@
 //! Update bounded execution metadata without rewriting its immutable Case streams
 
 use super::{
-    CacheError, CheckpointStatus, Component, ENVELOPE_VERSION, Envelope, EnvelopeRef,
-    ExecutionCheckpointLimits, JOB_SNAPSHOT_VERSION, JobSnapshot, Lease, MAX_RELATIVE_PATH_BYTES,
-    MemoryLease, OptionalExtension, Result, TransactionBehavior, column_length, database,
-    encode_sized_envelope, envelope_revision, memory, now_ns, params,
-    supports_job_snapshot_version,
+    CacheError, CheckpointStatus, Component, ENVELOPE_VERSION, EnvelopeRef,
+    ExecutionCheckpointLimits, JOB_SNAPSHOT_VERSION, JobSnapshot, Lease, MemoryLease, Result,
+    TransactionBehavior, database, encode_sized_envelope, load_validated_envelope, memory, now_ns,
+    params,
 };
 use serde::Serialize;
 use sha2::{Digest, Sha256};
@@ -120,83 +119,34 @@ pub(super) fn read_previous(
 ) -> Result<PreviousEnvelope> {
     let mut connection = database::open_connection(&lease.cache.inner.state_root)?;
     let transaction = connection.transaction()?;
-    let rowid = transaction
-        .query_row(
-            "SELECT rowid FROM executions WHERE key = ?1",
-            [lease.key.as_str()],
-            |row| row.get::<_, i64>(0),
-        )
-        .optional()?
-        .ok_or(CacheError::CorruptCheckpoint)?;
-    let path_len = column_length(&transaction, "executions", "relative_path", rowid)?;
-    let envelope_len = column_length(&transaction, "executions", "envelope_json", rowid)?;
-    if path_len == 0
-        || path_len
-            > u64::try_from(MAX_RELATIVE_PATH_BYTES).map_err(|_| CacheError::SizeOverflow)?
-        || envelope_len > limits.max_metadata_bytes
+    let loaded = load_validated_envelope(
+        &transaction,
+        lease.key.as_str(),
+        limits,
+        lease.cache.memory_budget(),
+        false,
+        || CacheError::CorruptCheckpoint,
+    )?
+    .ok_or(CacheError::CorruptCheckpoint)?;
+    if <[u8; 32]>::from(Sha256::digest(loaded.json.as_bytes())) != generation.envelope_digest
+        || loaded.relative != generation.relative_path
+        || loaded.envelope.components != generation.components
     {
         return Err(CacheError::CorruptCheckpoint);
     }
-    // Admit the previous encoded and decoded envelope before SQLite returns its contents
-    let old_charge = memory::serialized_charge(envelope_len)?
-        .checked_add(memory::metadata_charge(envelope_len)?)
-        .and_then(|bytes| bytes.checked_add(path_len))
-        .ok_or(CacheError::SizeOverflow)?;
-    let mut admitted = memory::reserve(lease.cache.memory_budget(), old_charge)?;
-    let (path, json, recorded_bytes): (String, String, i64) = transaction.query_row(
-        "SELECT relative_path, envelope_json, bytes FROM executions WHERE rowid = ?1",
-        [rowid],
-        |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
-    )?;
-    if <[u8; 32]>::from(Sha256::digest(json.as_bytes())) != generation.envelope_digest {
-        return Err(CacheError::CorruptCheckpoint);
-    }
-    let envelope: Envelope =
-        serde_json::from_str(&json).map_err(|_| CacheError::CorruptCheckpoint)?;
-    let revision = envelope_revision(envelope.version, envelope.revision)
-        .ok_or(CacheError::CorruptCheckpoint)?;
-    if !supports_job_snapshot_version(envelope.snapshot_version)
-        || !envelope.snapshot.is_valid_checkpoint()
-        || path != generation.relative_path
-        || envelope.components != generation.components
-    {
-        return Err(CacheError::CorruptCheckpoint);
-    }
-    let [graph, blobs, executor] = &envelope.components;
-    let encoded = graph
-        .bytes
-        .checked_add(blobs.bytes)
-        .ok_or(CacheError::SizeOverflow)?;
-    let streams = encoded
-        .checked_add(executor.bytes)
-        .ok_or(CacheError::SizeOverflow)?;
-    let total = streams
-        .checked_add(envelope_len)
-        .ok_or(CacheError::SizeOverflow)?;
-    if encoded > limits.max_encoded_bytes
-        || executor.bytes > limits.max_executor_bytes
-        || u64::try_from(recorded_bytes).ok() != Some(total)
-    {
-        return Err(CacheError::CorruptCheckpoint);
-    }
-    drop(envelope);
+    drop(loaded.envelope);
+    drop(loaded.retained);
     transaction.commit()?;
     drop(connection);
-    if let Some(memory) = &mut admitted {
-        // Only the encoded envelope and path remain live while the new version is prepared
-        let retained = memory::serialized_charge(envelope_len)?
-            .checked_add(path_len)
-            .ok_or(CacheError::SizeOverflow)?;
-        memory.try_resize(retained)?;
-    }
+    let _ = (loaded.envelope_size, loaded.path_len);
     Ok(PreviousEnvelope {
-        path,
-        json,
-        recorded_bytes,
-        streams,
-        total,
-        revision,
-        _memory: admitted,
+        path: loaded.relative,
+        json: loaded.json,
+        recorded_bytes: loaded.recorded_bytes,
+        streams: loaded.streams,
+        total: loaded.total,
+        revision: loaded.revision,
+        _memory: loaded.transient,
     })
 }
 

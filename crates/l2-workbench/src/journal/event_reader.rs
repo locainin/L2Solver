@@ -97,7 +97,12 @@ fn validated_event(row: &rusqlite::Row<'_>, budget: u64) -> Result<Event> {
     if row.get::<_, u64>(3)? > budget {
         return Err(invalid("event exceeds configured metadata reader budget"));
     }
-    validate_index_column_lengths(row, budget)?;
+    validate_index_column_lengths(
+        row,
+        budget,
+        [(5, "source"), (7, "scope"), (10, "kind")],
+        [(12, "actor"), (14, "peer")],
+    )?;
 
     // Parse the canonical evidence before comparing each duplicated query index
     let identity = row.get_ref(1)?.as_str()?;
@@ -121,15 +126,20 @@ fn validated_event(row: &rusqlite::Row<'_>, budget: u64) -> Result<Event> {
     Ok(event)
 }
 
-fn validate_index_column_lengths(row: &rusqlite::Row<'_>, budget: u64) -> Result<()> {
-    for (index, name) in [(5, "source"), (7, "scope"), (10, "kind")] {
+pub(super) fn validate_index_column_lengths(
+    row: &rusqlite::Row<'_>,
+    budget: u64,
+    required: [(usize, &str); 3],
+    optional: [(usize, &str); 2],
+) -> Result<()> {
+    for (index, name) in required {
         if row.get::<_, u64>(index)? > budget {
             return Err(invalid(format!(
                 "event index column {name} exceeds configured metadata reader budget"
             )));
         }
     }
-    for (index, name) in [(12, "actor"), (14, "peer")] {
+    for (index, name) in optional {
         if row
             .get::<_, Option<u64>>(index)?
             .is_some_and(|length| length > budget)

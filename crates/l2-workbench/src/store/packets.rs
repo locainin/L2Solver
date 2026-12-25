@@ -6,6 +6,25 @@ use sha2::{Digest, Sha256};
 use std::{collections::HashMap, fs::File, io, path::Path};
 
 const CONTEXT_CACHE_ENTRIES: usize = 4096;
+pub(super) const FRAME_ROW_COLUMNS: &str = "s.sha256,p.number,p.offset,p.length,p.flow,p.original_length,p.ticks,p.framing_offset,p.format,p.context,p.sha256";
+
+pub(super) fn locator_columns(frame: &CapturedFrame) -> Result<(u64, u64, u32)> {
+    match frame
+        .metadata()
+        .locator()
+        .ok_or_else(|| invalid("capture packet locator is missing"))?
+    {
+        CaptureLocator::ClassicPcap {
+            record_offset,
+            data_offset,
+        } => Ok((data_offset, record_offset, 0)),
+        CaptureLocator::PcapNg {
+            block_offset,
+            data_offset,
+            block_type,
+        } => Ok((data_offset, block_offset, block_type)),
+    }
+}
 
 pub(super) struct FrameRow {
     pub(super) packet: Packet,
@@ -183,7 +202,7 @@ pub(super) fn source_row(row: &Row<'_>) -> Result<Source> {
 
 impl Store {
     pub(super) fn retained_source(&self, source_id: &str) -> Result<Source> {
-        let mut statement = self.connection.prepare(
+        let mut statement = self.connection.prepare_cached(
             "SELECT sha256,label,bytes,packets,collection_summary FROM sources WHERE sha256=?1",
         )?;
         let mut rows = statement.query([source_id])?;
@@ -193,21 +212,26 @@ impl Store {
         )
     }
 
-    /// Locate one flow's original source and its packet-row count
+    /// Locate one flow's original source, total packet count, and source-local packet count
     ///
     /// # Errors
     /// Returns an error for a missing tuple or malformed stored source metadata
-    pub(super) fn flow_source(&self, flow: i64) -> Result<(Source, u64)> {
-        let mut statement = self.connection.prepare(
+    pub(super) fn flow_source(&self, flow: i64) -> Result<(Source, u64, u64)> {
+        let mut statement = self.connection.prepare_cached(
             "SELECT s.sha256,s.label,s.bytes,s.packets,s.collection_summary,
-                    (SELECT COUNT(*) FROM packets p WHERE p.flow=f.id)
-             FROM flows f JOIN sources s ON s.id=f.source WHERE f.id=?1",
+                    COUNT(p.number),
+                    COALESCE(SUM(p.source=f.source),0)
+             FROM flows f
+             JOIN sources s ON s.id=f.source
+             LEFT JOIN packets p ON p.flow=f.id
+             WHERE f.id=?1
+             GROUP BY f.id",
         )?;
         let mut rows = statement.query([flow])?;
         let row = rows
             .next()?
             .ok_or_else(|| invalid(format!("indexed flow {flow} was not found")))?;
-        Ok((source_row(row)?, row.get(5)?))
+        Ok((source_row(row)?, row.get(5)?, row.get(6)?))
     }
 
     /// Look up one original source record without scanning unrelated packets
@@ -225,7 +249,9 @@ impl Store {
     pub fn frame(&self, source: &str, number: u32) -> Result<CapturedFrame> {
         let row = self
             .connection
-            .prepare_cached("SELECT s.sha256,p.number,p.offset,p.length,p.flow,p.original_length,p.ticks,p.framing_offset,p.format,p.context,p.sha256 FROM packets p JOIN sources s ON s.id=p.source WHERE s.sha256=CAST(?1 AS TEXT) AND p.number=CAST(?2 AS INTEGER)")?
+            .prepare_cached(&format!(
+                "SELECT {FRAME_ROW_COLUMNS} FROM packets p JOIN sources s ON s.id=p.source WHERE s.sha256=CAST(?1 AS TEXT) AND p.number=CAST(?2 AS INTEGER)"
+            ))?
             .query_row(params![source, number], frame_row)?;
         let mut reader = FrameReader::open(&self.sources.path(), source)?;
         let mut contexts = ContextCache::default();
@@ -241,7 +267,7 @@ impl Store {
         flow: i64,
         mut visitor: impl FnMut(Packet) -> Result<()>,
     ) -> Result<()> {
-        let mut statement = self.connection.prepare("SELECT s.sha256,p.number,p.offset,p.length,p.flow FROM packets p JOIN sources s ON s.id=p.source WHERE p.flow=?1 ORDER BY p.number")?;
+        let mut statement = self.connection.prepare_cached("SELECT s.sha256,p.number,p.offset,p.length,p.flow FROM packets p JOIN sources s ON s.id=p.source WHERE p.flow=?1 ORDER BY p.number")?;
         let mut rows = statement.query([flow])?;
         while let Some(row) = rows.next()? {
             visitor(packet_row(row)?)?;
@@ -258,10 +284,12 @@ impl Store {
         flow: i64,
         mut visitor: impl FnMut(Packet, CapturedFrame) -> Result<()>,
     ) -> Result<()> {
-        let (source, _) = self.flow_source(flow)?;
+        let (source, _, _) = self.flow_source(flow)?;
         let mut reader = FrameReader::open(&self.sources.path(), &source.source_id)?;
         let mut contexts = ContextCache::default();
-        let mut statement = self.connection.prepare("SELECT s.sha256,p.number,p.offset,p.length,p.flow,p.original_length,p.ticks,p.framing_offset,p.format,p.context,p.sha256 FROM packets p JOIN sources s ON s.id=p.source WHERE p.flow=?1 ORDER BY p.number")?;
+        let mut statement = self.connection.prepare_cached(&format!(
+            "SELECT {FRAME_ROW_COLUMNS} FROM packets p JOIN sources s ON s.id=p.source WHERE p.flow=?1 ORDER BY p.number"
+        ))?;
         let mut rows = statement.query([flow])?;
         while let Some(row) = rows.next()? {
             let row = frame_row(row)?;
@@ -284,7 +312,9 @@ impl Store {
         &self,
         mut visitor: impl FnMut(Packet, CapturedFrame) -> Result<()>,
     ) -> Result<()> {
-        let mut statement = self.connection.prepare("SELECT s.sha256,p.number,p.offset,p.length,p.flow,p.original_length,p.ticks,p.framing_offset,p.format,p.context,p.sha256 FROM packets p JOIN sources s ON s.id=p.source ORDER BY p.source,p.number")?;
+        let mut statement = self.connection.prepare_cached(&format!(
+            "SELECT {FRAME_ROW_COLUMNS} FROM packets p JOIN sources s ON s.id=p.source ORDER BY p.source,p.number"
+        ))?;
         let mut rows = statement.query([])?;
         let mut current: Option<(String, FrameReader)> = None;
         let mut contexts = ContextCache::default();

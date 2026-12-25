@@ -48,7 +48,31 @@ pub(super) fn finish<const ADMITTED: bool>(
     omitted_observations: u64,
     omitted_coverage: &[bool],
 ) -> RangeReport {
-    let mut positions = vec![Position::default(); length];
+    let mut positions = Vec::new();
+    if positions.try_reserve_exact(length).is_err() {
+        return RangeReport {
+            start_sequence,
+            length,
+            observed_bytes: 0,
+            missing_bytes: length,
+            conflicting_bytes: 0,
+            omitted_bytes: length,
+            omitted_observations: omitted_observations.saturating_add(1),
+            observations,
+            spans: if length == 0 {
+                Vec::new()
+            } else {
+                vec![Span {
+                    offset: 0,
+                    length,
+                    status: SpanStatus::Omitted,
+                    omitted_observation: true,
+                    bytes: None,
+                }]
+            },
+        };
+    }
+    positions.resize(length, Position::default());
     for observation in &observations {
         for (position, &byte) in positions
             .iter_mut()
@@ -175,4 +199,30 @@ fn finish_omitted_tail<const ADMITTED: bool>(
         omitted_observation: true,
         bytes: None,
     });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn finish_handles_position_allocation_failure_without_aborting() {
+        let length = usize::MAX / 2;
+        let report = finish::<false>(100, length, Vec::new(), 0, &[]);
+        assert_eq!(report.start_sequence, 100);
+        assert_eq!(report.length, length);
+        assert_eq!(report.observed_bytes, 0);
+        assert_eq!(report.missing_bytes, length);
+        assert_eq!(report.omitted_bytes, length);
+        assert_eq!(report.omitted_observations, 1);
+        assert!(!report.has_unique_coverage());
+        assert_eq!(report.spans.len(), 1);
+        assert_eq!(
+            report
+                .spans
+                .first()
+                .map(|span| (span.status, span.omitted_observation, span.length)),
+            Some((SpanStatus::Omitted, true, length))
+        );
+    }
 }

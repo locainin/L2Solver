@@ -8,17 +8,21 @@ impl Journal {
     /// # Errors
     /// Rejects missing descriptions, oversized metadata and storage errors
     pub fn record(&mut self, model: &Hypothesis) -> Result<String> {
+        let (id, encoded) = self.encode_hypothesis(model)?;
+        self.connection
+            .prepare_cached("INSERT OR IGNORE INTO hypotheses(id,model) VALUES(?1,?2)")?
+            .execute(params![id, encoded])?;
+        Ok(id)
+    }
+
+    pub(super) fn encode_hypothesis(&self, model: &Hypothesis) -> Result<(String, String)> {
         if model.title.trim().is_empty() {
             return Err(invalid("hypothesis needs a title"));
         }
         let identity = self.encoded(&json!({"input":model.input,"operation":model.operation,"assumptions":model.assumptions}))?;
         let id = crate::sha256(&identity);
         let encoded = String::from_utf8(self.encoded(model)?)?;
-        self.connection.execute(
-            "INSERT OR IGNORE INTO hypotheses(id,model) VALUES(?1,?2)",
-            params![id, encoded],
-        )?;
-        Ok(id)
+        Ok((id, encoded))
     }
 
     /// Append a check with the exact supporting document, never replacing earlier outcomes
@@ -69,7 +73,7 @@ impl Journal {
 
     pub(super) fn entry_in_snapshot(&self, id: &str) -> Result<Entry> {
         let (model, output, receipt) = {
-            let mut query = self.connection.prepare(
+            let mut query = self.connection.prepare_cached(
                 "SELECT length(CAST(model AS BLOB)),model,length(CAST(output AS BLOB)),output,length(CAST(receipt AS BLOB)),receipt FROM hypotheses WHERE id=?1",
             )?;
             let mut rows = query.query([id])?;
@@ -225,7 +229,7 @@ impl Journal {
                 "SELECT id,length(CAST(hypothesis AS BLOB)),hypothesis,length(CAST(value AS BLOB)),length(CAST(identity AS BLOB)),identity,length(CAST(evidence AS BLOB)),evidence,value,length(CAST(binding_origin AS BLOB)),binding_origin FROM checks ORDER BY hypothesis,id"
             }
         };
-        let mut statement = self.connection.prepare(query)?;
+        let mut statement = self.connection.prepare_cached(query)?;
         let mut rows = match (hypothesis, after) {
             (Some(hypothesis), Some(after)) => statement.query(params![
                 hypothesis,
@@ -238,35 +242,13 @@ impl Journal {
             ])?,
             (None, _) => statement.query([])?,
         };
-        let budget = u64::try_from(self.options.max_entry_bytes)?;
         while let Some(row) = rows.next()? {
-            let hypothesis_length: u64 = row.get(1)?;
-            if hypothesis_length != 64 {
-                return Err(invalid(
-                    "journal check hypothesis must be a 64-character SHA-256 hash",
-                ));
-            }
-            let value_length: u64 = row.get(3)?;
-            if value_length > budget {
-                return Err(invalid("check exceeds configured metadata reader budget"));
-            }
-            let identity_length: u64 = row.get(4)?;
-            if identity_length != 64 {
-                return Err(invalid(
-                    "journal check identity must be a 64-character SHA-256 hash",
-                ));
-            }
-            let evidence_length: u64 = row.get(6)?;
-            if evidence_length != 64 {
-                return Err(invalid(
-                    "journal check evidence must be a 64-character SHA-256 hash",
-                ));
-            }
             let id: u64 = row.get(0)?;
-            let stored_hypothesis: String = row.get(2)?;
-            let identity: String = row.get(5)?;
-            let evidence: String = row.get(7)?;
-            let value: String = row.get(8)?;
+            let stored_hypothesis = super::required_sha256(row, 1, 2, "journal check hypothesis")?;
+            let value = super::bounded_text(row, 3, 8, self.options.max_entry_bytes, "check")?;
+            let value_length = value.len();
+            let identity = super::required_sha256(row, 4, 5, "journal check identity")?;
+            let evidence = super::required_sha256(row, 6, 7, "journal check evidence")?;
             let binding_origin =
                 super::bounded_text(row, 9, 10, self.options.max_entry_bytes, "check")?;
             let recorded = super::checks::decode(
@@ -277,7 +259,7 @@ impl Journal {
                 evidence,
                 &binding_origin,
             )?;
-            visitor(recorded, usize::try_from(value_length)?)?;
+            visitor(recorded, value_length)?;
         }
         Ok(())
     }

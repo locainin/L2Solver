@@ -549,6 +549,13 @@ impl LockGuard {
     }
 }
 
+impl Drop for LockGuard {
+    fn drop(&mut self) {
+        // Explicit unlock releases the open file description even if a concurrent fork() inherited the fd
+        unlock(&self.file);
+    }
+}
+
 fn validate_component(value: &str) -> Result<()> {
     if value.is_empty() || value == "." || value == ".." || value.contains(['/', '\\']) {
         return Err(CacheError::InvalidInput("cache path component is invalid"));
@@ -678,5 +685,49 @@ fn set_lock(file: &File, mode: LockMode) -> Result<()> {
         Err(CacheError::InvalidInput(
             "OS advisory file locks are unavailable",
         ))
+    }
+}
+
+fn unlock(file: &File) {
+    #[cfg(not(any(
+        target_os = "espidf",
+        target_os = "horizon",
+        target_os = "solaris",
+        target_os = "vita",
+        target_os = "wasi"
+    )))]
+    {
+        let _ = rustix::fs::flock(file, rustix::fs::FlockOperation::Unlock);
+    }
+    #[cfg(any(
+        target_os = "espidf",
+        target_os = "horizon",
+        target_os = "solaris",
+        target_os = "vita",
+        target_os = "wasi"
+    ))]
+    {
+        let _ = file;
+    }
+}
+
+#[cfg(all(test, unix))]
+mod lock_tests {
+    use super::*;
+
+    #[test]
+    fn dropping_lock_guard_unlocks_even_with_duplicated_fd()
+    -> std::result::Result<(), Box<dyn std::error::Error>> {
+        let dir = tempfile::tempdir()?;
+        let held = HeldDirectory::open_root(dir.path())?;
+        let guard = held.lock("entry.lock", true)?;
+        // Simulate a concurrent fork() holding a duplicated descriptor before execve()
+        let inherited = guard.file.try_clone()?;
+        drop(guard);
+
+        let reacquired = held.lock("entry.lock", false)?;
+        drop(reacquired);
+        drop(inherited);
+        Ok(())
     }
 }

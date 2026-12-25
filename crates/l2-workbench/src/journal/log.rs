@@ -16,6 +16,7 @@ pub(super) const APPLICATION_ID: u32 = 0x4c32_4a52;
 pub(super) const VERSION: u32 = 3;
 pub(super) const CHECK_IDENTITY_INDEX_SQL: &str =
     "CREATE INDEX IF NOT EXISTS checks_identity_order ON checks(identity,id)";
+pub(super) const EVENT_RECEIPTS_INDEX_SQL: &str = "CREATE INDEX IF NOT EXISTS event_receipts_receipt_frame ON event_receipts(receipt_sha256,frame)";
 
 /// One immutable base case and a transactional, append-only investigation database
 pub struct Journal {
@@ -59,7 +60,7 @@ impl Journal {
           CREATE INDEX events_kind_actor_order ON events(kind,actor,source,scope,packet);
           CREATE TABLE tool_receipts(id INTEGER PRIMARY KEY,sha256 TEXT UNIQUE NOT NULL REFERENCES objects(sha256),tool TEXT NOT NULL,version TEXT NOT NULL,source_sha256 TEXT NOT NULL,schema_version INTEGER NOT NULL) STRICT;
           CREATE TABLE event_receipts(event_identity TEXT NOT NULL REFERENCES events(identity),receipt_sha256 TEXT NOT NULL REFERENCES tool_receipts(sha256),frame INTEGER NOT NULL CHECK(frame>0),PRIMARY KEY(event_identity,receipt_sha256)) STRICT;")?;
-        ensure_check_identity_index(&connection)?;
+        ensure_performance_indexes(&connection)?;
         connection.execute(
             "INSERT INTO metadata VALUES('base_case_sha256',?1)",
             [crate::sha256(&bytes)],
@@ -95,7 +96,7 @@ impl Journal {
             return Err(invalid("unsupported investigation journal"));
         }
         // Version 3 predates this performance-only index, so writable opens repair it in place
-        ensure_check_identity_index(&connection)?;
+        ensure_performance_indexes(&connection)?;
         let chain_deadline = chains::install_progress_handler(&mut connection)?;
         Ok(Self {
             connection,
@@ -215,8 +216,9 @@ impl Journal {
     }
 }
 
-fn ensure_check_identity_index(connection: &Connection) -> Result<()> {
+fn ensure_performance_indexes(connection: &Connection) -> Result<()> {
     connection.execute(CHECK_IDENTITY_INDEX_SQL, [])?;
+    connection.execute(EVENT_RECEIPTS_INDEX_SQL, [])?;
     Ok(())
 }
 
@@ -248,15 +250,13 @@ pub(super) fn configure(connection: &Connection, options: JournalOptions) -> Res
         ));
     }
     connection.execute_batch("PRAGMA foreign_keys=ON; PRAGMA trusted_schema=OFF; PRAGMA temp_store=FILE; PRAGMA mmap_size=0;")?;
+    connection.set_prepared_statement_cache_capacity(64);
     Ok(())
 }
 
 fn configure_readonly(connection: &Connection, options: JournalOptions) -> Result<()> {
-    require_sqlite_json(connection)?;
-    connection.pragma_update(None, "cache_size", -i64::from(options.cache_mib) * 1024)?;
-    connection.execute_batch(
-        "PRAGMA foreign_keys=ON; PRAGMA trusted_schema=OFF; PRAGMA temp_store=FILE; PRAGMA mmap_size=0; PRAGMA query_only=ON;",
-    )?;
+    configure(connection, options)?;
+    connection.execute_batch("PRAGMA query_only=ON;")?;
     Ok(())
 }
 
@@ -338,11 +338,40 @@ pub(super) fn base_case_sha256(connection: &Connection) -> Result<String> {
 }
 
 pub(super) fn encode_metadata(value: &impl serde::Serialize, maximum: usize) -> Result<Vec<u8>> {
-    let mut counter = crate::serialization::CountWriter::new(maximum);
-    serde_json::to_writer(&mut counter, value).map_err(|e| {
+    let mut writer = crate::serialization::BoundedWriter::new(
+        Vec::new(),
+        u64::try_from(maximum).unwrap_or(u64::MAX),
+    );
+    serde_json::to_writer(&mut writer, value).map_err(|e| {
         invalid(format!(
             "metadata exceeds configured entry budget or cannot serialize: {e}"
         ))
     })?;
-    Ok(serde_json::to_vec(value)?)
+    Ok(writer.into_inner())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use tempfile::tempdir;
+
+    #[test]
+    fn open_readonly_validates_cache_size_and_create_adds_receipt_index() -> Result<()> {
+        let dir = tempdir()?;
+        let journal = Journal::create(dir.path(), &Case::new(), JournalOptions::default())?;
+        let index_exists: bool = journal.connection.query_row(
+            "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='index' AND name='event_receipts_receipt_frame')",
+            [],
+            |row| row.get(0),
+        )?;
+        assert!(index_exists);
+        drop(journal);
+
+        let oversized = JournalOptions {
+            cache_mib: u32::MAX,
+            ..JournalOptions::default()
+        };
+        assert!(Journal::open_readonly(dir.path(), oversized).is_err());
+        Ok(())
+    }
 }

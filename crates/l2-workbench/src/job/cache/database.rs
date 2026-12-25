@@ -157,13 +157,13 @@ pub(super) fn open_connection(state: &HeldDirectory) -> Result<CacheConnection<'
         &database_path,
         OpenFlags::SQLITE_OPEN_READ_WRITE | OpenFlags::SQLITE_OPEN_NOFOLLOW,
     )?;
+    connection.busy_timeout(Duration::from_secs(5))?;
     if let Some(limit) = state.database_limit() {
         let page_size: u64 = connection.pragma_query_value(None, "page_size", |row| row.get(0))?;
         let pages = (limit / page_size).clamp(1, u64::from(u32::MAX) - 1);
         connection.pragma_update(None, "max_page_count", pages)?;
         connection.pragma_update(None, "journal_size_limit", limit)?;
     }
-    connection.busy_timeout(Duration::from_secs(5))?;
     connection.execute_batch("PRAGMA foreign_keys = ON; PRAGMA trusted_schema = OFF;")?;
     // Sync committed WAL changes before old generation files can be removed
     connection.pragma_update(None, "synchronous", 2_i64)?;

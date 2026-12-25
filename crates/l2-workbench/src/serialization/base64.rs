@@ -2,7 +2,7 @@
 
 use ::base64::{Engine as _, display::Base64Display, engine::general_purpose::STANDARD};
 use serde::{Deserializer, Serializer, de::Visitor};
-use std::{fmt, fmt::Write as _};
+use std::fmt;
 
 /// Encode bytes as a canonical padded Base64 string
 ///
@@ -46,7 +46,7 @@ where
             STANDARD
                 .decode_vec(encoded, &mut bytes)
                 .map_err(E::custom)?;
-            if bytes.len() != decoded_length || !is_canonical(&bytes, encoded) {
+            if bytes.len() != decoded_length {
                 return Err(E::custom("base64 bytes are not canonical"));
             }
             Ok(bytes)
@@ -77,29 +77,27 @@ pub fn decoded_length(encoded: &str) -> Option<usize> {
         .checked_sub(padding)
 }
 
-fn is_canonical(bytes: &[u8], encoded: &str) -> bool {
-    struct ExactText<'a> {
-        expected: &'a [u8],
-        offset: usize,
-    }
+#[cfg(test)]
+mod tests {
+    use serde::{Deserialize, Serialize};
 
-    impl fmt::Write for ExactText<'_> {
-        fn write_str(&mut self, value: &str) -> fmt::Result {
-            let Some(end) = self.offset.checked_add(value.len()) else {
-                return Err(fmt::Error);
-            };
-            if self.expected.get(self.offset..end) != Some(value.as_bytes()) {
-                return Err(fmt::Error);
-            }
-            self.offset = end;
-            Ok(())
+    #[derive(Debug, Eq, PartialEq, Serialize, Deserialize)]
+    struct Wrapped(#[serde(with = "super")] Vec<u8>);
+
+    #[test]
+    fn canonical_roundtrip_and_noncanonical_rejection() -> Result<(), serde_json::Error> {
+        for payload in [b"".as_slice(), b"a", b"ab", b"abc", b"abcd"] {
+            let encoded = serde_json::to_string(&Wrapped(payload.to_vec()))?;
+            let decoded: Wrapped = serde_json::from_str(&encoded)?;
+            assert_eq!(decoded.0, payload);
         }
+        // Non-zero trailing bits and bad padding are rejected without re-encoding
+        for bad in ["\"AB==\"", "\"AAA\"", "\"A===\"", "\"A=AA\"", "\"AA== \""] {
+            assert!(
+                serde_json::from_str::<Wrapped>(bad).is_err(),
+                "expected rejection for {bad}"
+            );
+        }
+        Ok(())
     }
-
-    let mut output = ExactText {
-        expected: encoded.as_bytes(),
-        offset: 0,
-    };
-    write!(&mut output, "{}", Base64Display::new(bytes, &STANDARD)).is_ok()
-        && output.offset == encoded.len()
 }

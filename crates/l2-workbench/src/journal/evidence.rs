@@ -3,6 +3,7 @@ use sha2::{Digest, Sha256};
 use std::io::Write;
 
 const IO_BUFFER_BYTES: usize = 64 * 1024;
+const CHECK_EVIDENCE_COLUMNS: &str = "id,length(CAST(hypothesis AS BLOB)),hypothesis,length(CAST(identity AS BLOB)),identity,length(CAST(value AS BLOB)),value,length(CAST(evidence AS BLOB)),evidence,length(CAST(binding_origin AS BLOB)),binding_origin";
 
 impl Journal {
     /// Stream a check's evidence by check ID, check identity, or object SHA-256
@@ -31,9 +32,9 @@ impl Journal {
                 "evidence reference must be a check ID or SHA-256 hash",
             ));
         }
-        let mut statement = self.connection.prepare(
-            "SELECT id,length(CAST(hypothesis AS BLOB)),hypothesis,length(CAST(identity AS BLOB)),identity,length(CAST(value AS BLOB)),value,length(CAST(evidence AS BLOB)),evidence,length(CAST(binding_origin AS BLOB)),binding_origin FROM checks WHERE identity=?1 ORDER BY id LIMIT 1",
-        )?;
+        let mut statement = self.connection.prepare_cached(&format!(
+            "SELECT {CHECK_EVIDENCE_COLUMNS} FROM checks WHERE identity=?1 ORDER BY id LIMIT 1"
+        ))?;
         let mut rows = statement.query([reference])?;
         if let Some(row) = rows.next()? {
             return self.decode_evidence_hash(row);
@@ -42,9 +43,9 @@ impl Journal {
     }
 
     fn check_evidence_by_id(&self, id: u64) -> Result<String> {
-        let mut statement = self.connection.prepare(
-            "SELECT id,length(CAST(hypothesis AS BLOB)),hypothesis,length(CAST(identity AS BLOB)),identity,length(CAST(value AS BLOB)),value,length(CAST(evidence AS BLOB)),evidence,length(CAST(binding_origin AS BLOB)),binding_origin FROM checks WHERE id=?1",
-        )?;
+        let mut statement = self.connection.prepare_cached(&format!(
+            "SELECT {CHECK_EVIDENCE_COLUMNS} FROM checks WHERE id=?1"
+        ))?;
         let mut rows = statement.query([id])?;
         let row = rows.next()?.ok_or(rusqlite::Error::QueryReturnedNoRows)?;
         self.decode_evidence_hash(row)

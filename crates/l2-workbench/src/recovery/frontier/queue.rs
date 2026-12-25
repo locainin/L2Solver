@@ -451,8 +451,7 @@ impl RecoveryCoordinator {
         if !result_allowed_at(stage, &candidate.task, &result) {
             return Err(RecoveryError::InvalidResultStage);
         }
-        let inputs = candidate.inputs.clone();
-        case_refs::validate_result_node(case, id, &inputs, &result)?;
+        case_refs::validate_result_node(case, id, &candidate.inputs, &result)?;
         let candidate = self
             .candidates
             .get_mut(id.index())

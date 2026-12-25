@@ -22,7 +22,6 @@ impl RecoveryCoordinator {
         task: &RecoveryTask,
         derivation_parents: &[RecoveryCandidateId],
     ) -> Result<Option<EnqueueOutcome>, RecoveryError> {
-        let work_identity = (identity.key.0.clone(), identity.key.1.clone());
         let existing =
             self.find_candidate(case, &identity.key, task, &prepared.inputs, &prepared.blobs)?;
         if let Some(id) = existing {
@@ -57,7 +56,6 @@ impl RecoveryCoordinator {
         let ancestor = match self.cycle_ancestor(
             case,
             derivation_parents,
-            &work_identity,
             task,
             &prepared.inputs,
             &prepared.blobs,

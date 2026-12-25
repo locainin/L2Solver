@@ -4,6 +4,7 @@ pub mod cache;
 pub mod checkpoint_bytes;
 pub mod checkpoint_relational_output;
 
+mod bounded_serde;
 mod cache_fallback;
 mod json_memory;
 mod memory;
@@ -35,6 +36,7 @@ pub use recovery_transition::{
     RecoveryTransitionSourceRange, RecoveryTransitionStage, RecoveryTransitionSummary,
 };
 
+pub(super) use bounded_serde::{deserialize_bounded_unique_vec, deserialize_bounded_vec};
 pub use resource_plan::{
     HostCapacity, InputSize, ObjectLimitMode, ResourceLimits, ResourcePlan, ResourcePlanError,
     workspace_capacity,

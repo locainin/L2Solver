@@ -263,7 +263,7 @@ impl Store {
     }
 
     fn next_pair_key(&self, after_id: i64) -> Result<Option<PairKey>> {
-        let mut statement = self.connection.prepare(
+        let mut statement = self.connection.prepare_cached(
             "SELECT id,flows,records,frame_bytes FROM temp.l2_workbench_ip_pair_groups WHERE id>?1 ORDER BY id LIMIT 1",
         )?;
         let mut rows = statement.query([after_id])?;
@@ -316,21 +316,7 @@ impl Store {
         let mut exhausted = true;
 
         while let Some(row) = rows.next()? {
-            let flow = Flow {
-                id: row.get(0)?,
-                source_id: row.get(1)?,
-                protocol: row.get(2)?,
-                endpoint_a: super::flows::ip(&row.get::<_, Vec<u8>>(3)?)?,
-                port_a: row.get(4)?,
-                endpoint_b: super::flows::ip(&row.get::<_, Vec<u8>>(5)?)?,
-                port_b: row.get(6)?,
-                first_packet: u32::try_from(row.get::<_, i64>(7)?)?,
-                last_packet: u32::try_from(row.get::<_, i64>(8)?)?,
-                packets: u64::try_from(row.get::<_, i64>(9)?)?,
-                frame_bytes: u64::try_from(row.get::<_, i64>(10)?)?,
-                payload_bytes: u64::try_from(row.get::<_, i64>(11)?)?,
-                scope: serde_json::from_slice(&row.get::<_, Vec<u8>>(12)?)?,
-            };
+            let flow = super::flows::flow_row(row)?;
             let candidate_cursor = FlowCursor {
                 first_packet: flow.first_packet,
                 flow_id: flow.id,

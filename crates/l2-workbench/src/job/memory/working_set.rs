@@ -299,19 +299,28 @@ impl Drop for Scope {
 
 impl MemoryLease {
     pub(crate) fn validate_working_set(&self, budget: &MemoryBudget) -> Result<(), MemoryError> {
-        if !self.budget.same_ledger(budget) || budget.scope.is_none() {
+        if !self.budget.same_ledger(budget) {
             return Err(MemoryError::IncompatibleWorkingSet);
         }
-        if self.budget.same_owner(budget) {
-            return Ok(());
-        }
+        let target = budget
+            .scope
+            .as_ref()
+            .ok_or(MemoryError::IncompatibleWorkingSet)?;
         let state = self
             .budget
             .shared
             .state
             .lock()
             .map_err(|_| MemoryError::StatePoisoned)?;
-        if let Some(scope) = &self.budget.scope
+        if state
+            .scopes
+            .get(&target.id)
+            .is_none_or(|scope| !scope.active)
+        {
+            return Err(MemoryError::IncompatibleWorkingSet);
+        }
+        if !self.budget.same_owner(budget)
+            && let Some(scope) = &self.budget.scope
             && state.scopes.get(&scope.id).is_none_or(|scope| scope.active)
         {
             return Err(MemoryError::IncompatibleWorkingSet);
@@ -321,16 +330,41 @@ impl MemoryLease {
     }
 
     pub(crate) fn rebind_working_set(&mut self, budget: &MemoryBudget) -> Result<(), MemoryError> {
-        self.validate_working_set(budget)?;
-        if self.budget.same_owner(budget) {
-            return Ok(());
+        if !self.budget.same_ledger(budget) {
+            return Err(MemoryError::IncompatibleWorkingSet);
         }
+        let target = budget
+            .scope
+            .as_ref()
+            .ok_or(MemoryError::IncompatibleWorkingSet)?;
         let mut state = self
             .budget
             .shared
             .state
             .lock()
             .map_err(|_| MemoryError::StatePoisoned)?;
+        // Validate target liveness, source inactivity, and arithmetic under one lock
+        let next = state
+            .scopes
+            .get(&target.id)
+            .filter(|scope| scope.active)
+            .ok_or(MemoryError::IncompatibleWorkingSet)?;
+        if self.budget.same_owner(budget) {
+            return Ok(());
+        }
+        if let Some(old) = &self.budget.scope
+            && state.scopes.get(&old.id).is_none_or(|scope| scope.active)
+        {
+            return Err(MemoryError::IncompatibleWorkingSet);
+        }
+        let next_used = next
+            .used
+            .checked_add(self.bytes)
+            .ok_or(MemoryError::ObservationOverflow)?;
+        let next_maximum = next
+            .maximum
+            .checked_add(self.bytes)
+            .ok_or(MemoryError::ObservationOverflow)?;
         if let Some(old) = &self.budget.scope {
             state
                 .scopes
@@ -338,21 +372,64 @@ impl MemoryLease {
                 .ok_or(MemoryError::IncompatibleWorkingSet)?
                 .used -= self.bytes;
         }
-        let next = budget
-            .scope
-            .as_ref()
-            .ok_or(MemoryError::IncompatibleWorkingSet)?;
         let next = state
             .scopes
-            .get_mut(&next.id)
+            .get_mut(&target.id)
             .ok_or(MemoryError::IncompatibleWorkingSet)?;
         // These bytes were already charged globally before entering this worker
-        next.used += self.bytes;
-        next.maximum += self.bytes;
+        next.used = next_used;
+        next.maximum = next_maximum;
         drop(state);
         let previous = std::mem::replace(&mut self.budget, budget.clone());
         // A final old scope handle can take the same lock while it is dropped
         drop(previous);
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn rebind_rejects_dropped_target_working_set() -> Result<(), MemoryError> {
+        let budget = MemoryBudget::new(1024 * 1024);
+        let mut lease = budget.try_reserve(MemoryClass::Base, 64)?;
+        let target_set = budget.try_working_set(128)?;
+        let target_budget = target_set.budget().clone();
+        drop(target_set);
+
+        assert!(matches!(
+            lease.validate_working_set(&target_budget),
+            Err(MemoryError::IncompatibleWorkingSet)
+        ));
+        assert!(matches!(
+            lease.rebind_working_set(&target_budget),
+            Err(MemoryError::IncompatibleWorkingSet)
+        ));
+        assert_eq!(
+            budget.snapshot()?.used_bytes,
+            64 + budget.snapshot()?.by_class.executor
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn rebind_rejects_target_maximum_overflow() -> Result<(), MemoryError> {
+        let budget = MemoryBudget::new(u64::MAX);
+        let mut lease = budget.try_reserve(MemoryClass::Base, 16)?;
+        let target_set = budget.try_working_set(128)?;
+        let target_budget = target_set.budget().clone();
+        if let Some(scope) = &target_budget.scope
+            && let Ok(mut state) = target_budget.shared.state.lock()
+            && let Some(saved) = state.scopes.get_mut(&scope.id)
+        {
+            saved.maximum = u64::MAX - 8;
+        }
+        assert!(matches!(
+            lease.rebind_working_set(&target_budget),
+            Err(MemoryError::ObservationOverflow)
+        ));
         Ok(())
     }
 }

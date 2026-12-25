@@ -2,61 +2,15 @@
 
 use crate::{
     allocation::{VectorAllocationError, reserve_one_with_memory},
-    job::{MemoryError, MemoryLease},
+    job::MemoryLease,
     recovery::proposals::{
-        ProposalMemoryError, TransformProposalBudget, TransformProposalReport, propose_transforms,
+        TransformProposalBudget, TransformProposalReport, propose_transforms,
         propose_transforms_with_memory,
     },
 };
-use std::{convert::Infallible, error::Error, fmt};
+use std::convert::Infallible;
 
-#[derive(Clone, Copy, Debug)]
-pub enum RegionMemoryError {
-    Memory(MemoryError),
-    Allocation,
-}
-
-impl fmt::Display for RegionMemoryError {
-    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
-        match self {
-            Self::Memory(error) => error.fmt(formatter),
-            Self::Allocation => formatter.write_str("transform region allocation failed"),
-        }
-    }
-}
-
-impl Error for RegionMemoryError {
-    fn source(&self) -> Option<&(dyn Error + 'static)> {
-        match self {
-            Self::Memory(error) => Some(error),
-            Self::Allocation => None,
-        }
-    }
-}
-
-impl From<MemoryError> for RegionMemoryError {
-    fn from(error: MemoryError) -> Self {
-        Self::Memory(error)
-    }
-}
-
-impl From<VectorAllocationError> for RegionMemoryError {
-    fn from(error: VectorAllocationError) -> Self {
-        match error {
-            VectorAllocationError::Memory(error) => Self::Memory(error),
-            VectorAllocationError::Allocation => Self::Allocation,
-        }
-    }
-}
-
-impl From<ProposalMemoryError> for RegionMemoryError {
-    fn from(error: ProposalMemoryError) -> Self {
-        match error {
-            ProposalMemoryError::Memory(error) => Self::Memory(error),
-            ProposalMemoryError::Allocation => Self::Allocation,
-        }
-    }
-}
+pub type RegionMemoryError = VectorAllocationError;
 
 pub(super) trait RegionAdmission {
     type Error;
@@ -138,7 +92,7 @@ impl RegionAdmission for Shared<'_> {
         values: &mut Vec<T>,
         lease: &mut Self::Lease,
     ) -> Result<(), Self::Error> {
-        reserve_one_with_memory(values, lease).map_err(Into::into)
+        reserve_one_with_memory(values, lease)
     }
 
     fn propose(
@@ -147,7 +101,7 @@ impl RegionAdmission for Shared<'_> {
         budget: TransformProposalBudget,
         lease: &mut Self::Lease,
     ) -> Result<TransformProposalReport, Self::Error> {
-        propose_transforms_with_memory(input, budget, lease).map_err(Into::into)
+        propose_transforms_with_memory(input, budget, lease)
     }
 
     fn absorb(&self, target: &mut Self::Lease, source: Self::Lease) {

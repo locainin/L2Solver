@@ -65,12 +65,12 @@ pub enum SourceIdentity {
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
-struct MetadataIdentity {
-    size_bytes: u64,
-    device_id: Option<u64>,
-    file_id: Option<u64>,
-    modified: Option<FileTimestamp>,
-    changed: Option<FileTimestamp>,
+pub(super) struct MetadataIdentity {
+    pub(super) size_bytes: u64,
+    pub(super) device_id: Option<u64>,
+    pub(super) file_id: Option<u64>,
+    pub(super) modified: Option<FileTimestamp>,
+    pub(super) changed: Option<FileTimestamp>,
 }
 
 impl SourceFingerprint {
@@ -431,7 +431,7 @@ fn full_digest(
     Ok(format!("{:x}", hasher.finalize()))
 }
 
-fn metadata_identity(metadata: &Metadata) -> MetadataIdentity {
+pub(super) fn metadata_identity(metadata: &Metadata) -> MetadataIdentity {
     #[cfg(unix)]
     {
         use std::os::unix::fs::MetadataExt;

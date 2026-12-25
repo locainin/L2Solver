@@ -4,7 +4,7 @@ use std::fmt;
 
 use serde::{
     Deserialize, Deserializer, Serialize,
-    de::{self, IgnoredAny, SeqAccess, Visitor},
+    de::{self, Visitor},
 };
 
 const MAX_SAMPLE_BYTES: usize = 160;
@@ -317,48 +317,14 @@ impl<'de> Deserialize<'de> for BoundedRecords {
     where
         D: Deserializer<'de>,
     {
-        struct RecordsVisitor;
-
-        impl<'de> Visitor<'de> for RecordsVisitor {
-            type Value = BoundedRecords;
-
-            fn expecting(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
-                write!(
-                    formatter,
-                    "at most {MAX_RECORDS} unique cache fallback records"
-                )
-            }
-
-            fn visit_seq<A>(self, mut sequence: A) -> Result<Self::Value, A::Error>
-            where
-                A: SeqAccess<'de>,
-            {
-                let capacity = sequence.size_hint().unwrap_or_default().min(MAX_RECORDS);
-                let mut records = Vec::new();
-                records.try_reserve(capacity).map_err(de::Error::custom)?;
-                while records.len() < MAX_RECORDS {
-                    let Some(record) = sequence.next_element::<CacheFallbackRecord>()? else {
-                        return Ok(BoundedRecords(records));
-                    };
-                    if records.iter().any(|existing: &CacheFallbackRecord| {
-                        existing.stage == record.stage && existing.kind == record.kind
-                    }) {
-                        return Err(de::Error::custom(
-                            "cache fallback summary has duplicate records",
-                        ));
-                    }
-                    records.push(record);
-                }
-                if sequence.next_element::<IgnoredAny>()?.is_some() {
-                    return Err(de::Error::custom(
-                        "cache fallback summary has too many records",
-                    ));
-                }
-                Ok(BoundedRecords(records))
-            }
-        }
-
-        deserializer.deserialize_seq(RecordsVisitor)
+        super::deserialize_bounded_unique_vec::<D, CacheFallbackRecord, MAX_RECORDS>(
+            deserializer,
+            "at most MAX_RECORDS unique cache fallback records",
+            "cache fallback summary has duplicate records",
+            "cache fallback summary has too many records",
+            |existing, record| existing.stage == record.stage && existing.kind == record.kind,
+        )
+        .map(Self)
     }
 }
 

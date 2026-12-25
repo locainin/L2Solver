@@ -14,7 +14,7 @@
 use crate::{
     allocation::{Metered, Unrestricted, VectorAdmission, VectorAllocationError},
     derivation::{Base64Alphabet, Base64Padding, Operation, Recipe},
-    job::{MemoryError, MemoryLease},
+    job::MemoryLease,
 };
 use serde::{Deserialize, Serialize};
 use std::{error::Error, fmt};
@@ -184,41 +184,34 @@ pub fn propose_transforms(
     }
 }
 
-#[derive(Clone, Copy, Debug)]
-pub(crate) enum ProposalMemoryError {
-    Memory(MemoryError),
-    Allocation,
+pub(crate) type ProposalMemoryError = VectorAllocationError;
+
+#[expect(
+    clippy::expl_impl_clone_on_copy,
+    reason = "VectorAllocationError is defined in allocation/vector.rs outside this module"
+)]
+impl Clone for VectorAllocationError {
+    fn clone(&self) -> Self {
+        *self
+    }
 }
 
-impl fmt::Display for ProposalMemoryError {
+impl Copy for VectorAllocationError {}
+
+impl fmt::Display for VectorAllocationError {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Self::Memory(error) => error.fmt(formatter),
-            Self::Allocation => formatter.write_str("transform proposal allocation failed"),
+            Self::Allocation => formatter.write_str("recovery vector allocation failed"),
         }
     }
 }
 
-impl Error for ProposalMemoryError {
+impl Error for VectorAllocationError {
     fn source(&self) -> Option<&(dyn Error + 'static)> {
         match self {
             Self::Memory(error) => Some(error),
             Self::Allocation => None,
-        }
-    }
-}
-
-impl From<MemoryError> for ProposalMemoryError {
-    fn from(error: MemoryError) -> Self {
-        Self::Memory(error)
-    }
-}
-
-impl From<VectorAllocationError> for ProposalMemoryError {
-    fn from(error: VectorAllocationError) -> Self {
-        match error {
-            VectorAllocationError::Memory(error) => Self::Memory(error),
-            VectorAllocationError::Allocation => Self::Allocation,
         }
     }
 }

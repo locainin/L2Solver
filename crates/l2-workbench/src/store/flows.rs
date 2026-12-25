@@ -1,6 +1,6 @@
-use super::{Flow, Result, Store, invalid};
+use super::{Flow, Result, Store, invalid, schema};
 use l2_discovery::NetworkAddress;
-use rusqlite::{Connection, OptionalExtension, params};
+use rusqlite::{Connection, Row, params};
 use std::{collections::HashMap, net::IpAddr};
 
 pub(super) const CACHE_ENTRIES: usize = 8192;
@@ -26,19 +26,7 @@ pub(super) struct Transport<'a> {
     pub payload_offset: u64,
 }
 
-type Endpoint<'a> = (&'a [u8], u16);
-
 impl Transport<'_> {
-    pub(super) fn endpoints(&self) -> [Endpoint<'_>; 2] {
-        let first = (address_slice(&self.source), self.ports.0);
-        let second = (address_slice(&self.destination), self.ports.1);
-        if first <= second {
-            [first, second]
-        } else {
-            [second, first]
-        }
-    }
-
     pub(super) fn direction(&self) -> u8 {
         u8::from(
             (address_slice(&self.source), self.ports.0)
@@ -46,7 +34,7 @@ impl Transport<'_> {
         )
     }
 
-    fn ordered_addresses(&self) -> [(NetworkAddress, u16); 2] {
+    pub(super) fn ordered_addresses(&self) -> [(NetworkAddress, u16); 2] {
         let first = (address_slice(&self.source), self.ports.0);
         let second = (address_slice(&self.destination), self.ports.1);
         if first <= second {
@@ -99,20 +87,44 @@ pub(super) fn retain(
     }
     let a_bytes = address_slice(&a_addr);
     let b_bytes = address_slice(&b_addr);
-    let inserted = connection.prepare_cached("INSERT INTO flows(source,scope,protocol,a,ap,b,bp) VALUES(?1,?2,?3,?4,?5,?6,?7) ON CONFLICT(source,scope,protocol,a,ap,b,bp) DO NOTHING RETURNING id")?
-        .query_row(params![source, transport.scope, transport.protocol, a_bytes, a_port, b_bytes, b_port], |row| row.get(0)).optional()?;
-    let id = match inserted {
-        Some(id) => id,
-        None => connection
-            .prepare_cached("SELECT id FROM flows WHERE source=?1 AND scope=?2 AND protocol=?3 AND a=?4 AND ap=?5 AND b=?6 AND bp=?7")?
-            .query_row(params![source, transport.scope, transport.protocol, a_bytes, a_port, b_bytes, b_port], |row| row.get(0))?,
-    };
+    let id = schema::upsert_id(
+        connection,
+        "INSERT INTO flows(source,scope,protocol,a,ap,b,bp) VALUES(?1,?2,?3,?4,?5,?6,?7) ON CONFLICT(source,scope,protocol,a,ap,b,bp) DO NOTHING RETURNING id",
+        "SELECT id FROM flows WHERE source=?1 AND scope=?2 AND protocol=?3 AND a=?4 AND ap=?5 AND b=?6 AND bp=?7",
+        params![
+            source,
+            transport.scope,
+            transport.protocol,
+            a_bytes,
+            a_port,
+            b_bytes,
+            b_port
+        ],
+    )?;
     // The database owns lifetime state; this small cache only avoids repeated lookups
     if cache.len() == CACHE_ENTRIES {
         cache.clear();
     }
     cache.insert(key, id);
     Ok(id)
+}
+
+pub(super) fn flow_row(row: &Row<'_>) -> Result<Flow> {
+    Ok(Flow {
+        id: row.get(0)?,
+        source_id: row.get(1)?,
+        protocol: row.get(2)?,
+        endpoint_a: ip(&row.get::<_, Vec<u8>>(3)?)?,
+        port_a: row.get(4)?,
+        endpoint_b: ip(&row.get::<_, Vec<u8>>(5)?)?,
+        port_b: row.get(6)?,
+        first_packet: u32::try_from(row.get::<_, i64>(7)?)?,
+        last_packet: u32::try_from(row.get::<_, i64>(8)?)?,
+        packets: u64::try_from(row.get::<_, i64>(9)?)?,
+        frame_bytes: u64::try_from(row.get::<_, i64>(10)?)?,
+        payload_bytes: u64::try_from(row.get::<_, i64>(11)?)?,
+        scope: serde_json::from_slice(&row.get::<_, Vec<u8>>(12)?)?,
+    })
 }
 
 impl Store {
@@ -126,27 +138,13 @@ impl Store {
         maximum: Option<u64>,
         mut visitor: impl FnMut(Flow) -> Result<()>,
     ) -> Result<()> {
-        let mut statement = self.connection.prepare("SELECT f.id,s.sha256,f.protocol,f.a,f.ap,f.b,f.bp,MIN(p.number),MAX(p.number),COUNT(*),SUM(p.length),SUM(p.payload_length),c.value FROM flows f JOIN sources s ON s.id=f.source JOIN scopes c ON c.id=f.scope JOIN packets p ON p.flow=f.id WHERE f.id>?1 GROUP BY f.id ORDER BY f.id LIMIT ?2")?;
+        let mut statement = self.connection.prepare_cached("SELECT f.id,s.sha256,f.protocol,f.a,f.ap,f.b,f.bp,MIN(p.number),MAX(p.number),COUNT(*),SUM(p.length),SUM(p.payload_length),c.value FROM flows f JOIN sources s ON s.id=f.source JOIN scopes c ON c.id=f.scope JOIN packets p ON p.flow=f.id WHERE f.id>?1 GROUP BY f.id ORDER BY f.id LIMIT ?2")?;
         let mut rows = statement.query(params![
             after,
             maximum.map(i64::try_from).transpose()?.unwrap_or(-1)
         ])?;
         while let Some(row) = rows.next()? {
-            visitor(Flow {
-                id: row.get(0)?,
-                source_id: row.get(1)?,
-                scope: serde_json::from_slice(&row.get::<_, Vec<u8>>(12)?)?,
-                protocol: row.get(2)?,
-                endpoint_a: ip(&row.get::<_, Vec<u8>>(3)?)?,
-                port_a: row.get(4)?,
-                endpoint_b: ip(&row.get::<_, Vec<u8>>(5)?)?,
-                port_b: row.get(6)?,
-                first_packet: row.get(7)?,
-                last_packet: row.get(8)?,
-                packets: row.get(9)?,
-                frame_bytes: row.get(10)?,
-                payload_bytes: row.get(11)?,
-            })?;
+            visitor(flow_row(row)?)?;
         }
         Ok(())
     }
