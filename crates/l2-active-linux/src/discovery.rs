@@ -37,13 +37,17 @@ impl Ipv6PrefixAssignment {
     /// Return whether a candidate address belongs to this assignment's prefix
     #[must_use]
     pub const fn contains(self, candidate: Ipv6Addr) -> bool {
-        if self.prefix_len == 0 || self.prefix_len > 128 {
-            return false;
-        }
-        let shift = 128 - self.prefix_len as u32;
-        u128::from_be_bytes(self.address.octets()) >> shift
-            == u128::from_be_bytes(candidate.octets()) >> shift
+        ipv6_prefix_contains(self.address, self.prefix_len, candidate)
     }
+}
+
+pub const fn ipv6_prefix_contains(network: Ipv6Addr, prefix_len: u8, candidate: Ipv6Addr) -> bool {
+    if prefix_len == 0 || prefix_len > 128 {
+        return false;
+    }
+    let shift = 128 - prefix_len as u32;
+    u128::from_be_bytes(network.octets()) >> shift
+        == u128::from_be_bytes(candidate.octets()) >> shift
 }
 
 impl Ipv4Assignment {

@@ -3,7 +3,7 @@
 use std::{io, sync::atomic::AtomicBool, time::Instant};
 
 use crate::{
-    InterfaceSelector, netlink,
+    InterfaceSelector, invalid_data, netlink,
     pin::{InterfaceIdentityChanged, PinnedInterface},
 };
 
@@ -33,6 +33,32 @@ impl VlanPin {
         deadline: Instant,
         cancelled: &AtomicBool,
     ) -> io::Result<()> {
+        self.revalidate_with(selector, selected, deadline, cancelled, |index, d, c| {
+            query::lookup(index, d, c)
+        })
+    }
+
+    pub fn revalidate_with_client(
+        &self,
+        client: &mut netlink::RouteClient,
+        selector: &InterfaceSelector,
+        selected: &PinnedInterface,
+        deadline: Instant,
+        cancelled: &AtomicBool,
+    ) -> io::Result<()> {
+        self.revalidate_with(selector, selected, deadline, cancelled, |index, d, c| {
+            query::lookup_with_client(client, index, d, c)
+        })
+    }
+
+    fn revalidate_with(
+        &self,
+        selector: &InterfaceSelector,
+        selected: &PinnedInterface,
+        deadline: Instant,
+        cancelled: &AtomicBool,
+        mut lookup: impl FnMut(u32, Instant, &AtomicBool) -> io::Result<Option<VlanData>>,
+    ) -> io::Result<()> {
         netlink::check_control(deadline, cancelled)?;
         selected
             .revalidate(selector)
@@ -40,7 +66,7 @@ impl VlanPin {
         self.parent
             .revalidate(&self.parent_selector)
             .map_err(changed_if_identity_replaced)?;
-        let current = query::lookup(selected.identity.ifindex(), deadline, cancelled)
+        let current = lookup(selected.identity.ifindex(), deadline, cancelled)
             .map_err(changed_if_scope_gone_or_unsupported)?;
         let expected = VlanData {
             id: self.info.id,
@@ -51,8 +77,12 @@ impl VlanPin {
         if current != Some(expected) {
             return Err(scope_changed());
         }
-        reject_stacked(self.parent.identity.ifindex(), deadline, cancelled)
-            .map_err(changed_if_scope_gone_or_unsupported)?;
+        if lookup(self.parent.identity.ifindex(), deadline, cancelled)
+            .map_err(changed_if_scope_gone_or_unsupported)?
+            .is_some()
+        {
+            return Err(scope_changed());
+        }
         selected
             .revalidate(selector)
             .map_err(changed_if_identity_replaced)?;
@@ -69,12 +99,36 @@ pub fn check_unscoped(
     deadline: Instant,
     cancelled: &AtomicBool,
 ) -> io::Result<()> {
+    check_unscoped_with(selector, selected, deadline, cancelled, |index, d, c| {
+        query::lookup(index, d, c)
+    })
+}
+
+pub fn check_unscoped_with_client(
+    client: &mut netlink::RouteClient,
+    selector: &InterfaceSelector,
+    selected: &PinnedInterface,
+    deadline: Instant,
+    cancelled: &AtomicBool,
+) -> io::Result<()> {
+    check_unscoped_with(selector, selected, deadline, cancelled, |index, d, c| {
+        query::lookup_with_client(client, index, d, c)
+    })
+}
+
+fn check_unscoped_with(
+    selector: &InterfaceSelector,
+    selected: &PinnedInterface,
+    deadline: Instant,
+    cancelled: &AtomicBool,
+    mut lookup: impl FnMut(u32, Instant, &AtomicBool) -> io::Result<Option<VlanData>>,
+) -> io::Result<()> {
     netlink::check_control(deadline, cancelled)?;
     // Check the retained interface on both sides of the kernel query
     selected
         .revalidate(selector)
         .map_err(changed_if_identity_replaced)?;
-    if query::lookup(selected.identity.ifindex(), deadline, cancelled)
+    if lookup(selected.identity.ifindex(), deadline, cancelled)
         .map_err(changed_if_scope_gone_or_unsupported)?
         .is_some()
     {
@@ -92,24 +146,50 @@ pub fn pin(
     deadline: Instant,
     cancelled: &AtomicBool,
 ) -> io::Result<Option<VlanPin>> {
+    pin_with(selector, selected, deadline, cancelled, |index, d, c| {
+        query::lookup(index, d, c)
+    })
+}
+
+pub fn pin_with_client(
+    client: &mut netlink::RouteClient,
+    selector: &InterfaceSelector,
+    selected: &PinnedInterface,
+    deadline: Instant,
+    cancelled: &AtomicBool,
+) -> io::Result<Option<VlanPin>> {
+    pin_with(selector, selected, deadline, cancelled, |index, d, c| {
+        query::lookup_with_client(client, index, d, c)
+    })
+}
+
+fn pin_with(
+    selector: &InterfaceSelector,
+    selected: &PinnedInterface,
+    deadline: Instant,
+    cancelled: &AtomicBool,
+    mut lookup: impl FnMut(u32, Instant, &AtomicBool) -> io::Result<Option<VlanData>>,
+) -> io::Result<Option<VlanPin>> {
     netlink::check_control(deadline, cancelled)?;
-    let Some(data) = query::lookup(selected.identity.ifindex(), deadline, cancelled)? else {
+    let Some(data) = lookup(selected.identity.ifindex(), deadline, cancelled)? else {
         selected.revalidate(selector)?;
         netlink::check_control(deadline, cancelled)?;
         return Ok(None);
     };
     // Resolve the parent in the same namespace and hold its kernel object
     let name = nix::net::if_::if_indextoname(data.parent_ifindex).map_err(io::Error::from)?;
-    let name = std::str::from_utf8(name.as_bytes()).map_err(invalid)?;
+    let name = std::str::from_utf8(name.as_bytes()).map_err(invalid_data)?;
     let parent_selector = InterfaceSelector::new(name)?;
     let parent = PinnedInterface::open(&parent_selector)?;
     if parent.identity.ifindex() != data.parent_ifindex
         || parent.identity.namespace_device() != selected.identity.namespace_device()
         || parent.identity.namespace_inode() != selected.identity.namespace_inode()
     {
-        return Err(invalid("VLAN parent identity changed"));
+        return Err(invalid_data("VLAN parent identity changed"));
     }
-    reject_stacked(data.parent_ifindex, deadline, cancelled)?;
+    if lookup(data.parent_ifindex, deadline, cancelled)?.is_some() {
+        return Err(unsupported("stacked VLAN interfaces are unsupported"));
+    }
     let info = VlanInfo {
         id: data.id,
         protocol: data.protocol,
@@ -121,19 +201,8 @@ pub fn pin(
         parent_selector,
         parent,
     };
-    pinned.revalidate(selector, selected, deadline, cancelled)?;
+    pinned.revalidate_with(selector, selected, deadline, cancelled, lookup)?;
     Ok(Some(pinned))
-}
-
-fn reject_stacked(index: u32, deadline: Instant, cancelled: &AtomicBool) -> io::Result<()> {
-    if query::lookup(index, deadline, cancelled)?.is_some() {
-        return Err(unsupported("stacked VLAN interfaces are unsupported"));
-    }
-    Ok(())
-}
-
-fn invalid(error: impl Into<Box<dyn std::error::Error + Send + Sync>>) -> io::Error {
-    io::Error::new(io::ErrorKind::InvalidData, error)
 }
 
 fn scope_changed() -> io::Error {

@@ -876,10 +876,25 @@ impl Intent {
 
     pub fn max_sends(&self) -> u8 {
         match &self.frames {
-            FrameSchedule::Listen => 1,
+            FrameSchedule::Listen => 0,
             FrameSchedule::Repeated { count, .. } => *count,
             FrameSchedule::Sequence(frames) => u8::try_from(frames.len()).unwrap_or(u8::MAX),
         }
+    }
+
+    pub(crate) const fn is_mandatory_cleanup_attempt(&self, sent_count: u8, attempt: u8) -> bool {
+        sent_count > 0
+            && matches!(
+                (&self.kind, attempt),
+                (IntentKind::Extended(ExtendedIntentKind::RaGuard { .. }), 2)
+                    | (
+                        IntentKind::Extended(
+                            ExtendedIntentKind::TaggedArp { .. }
+                                | ExtendedIntentKind::NeighborOverride { .. },
+                        ),
+                        1
+                    )
+            )
     }
 
     pub fn minimum_send_interval(&self) -> Duration {
@@ -909,16 +924,14 @@ impl Intent {
 
     pub fn validate(&self, info: &InterfaceInfo) -> io::Result<()> {
         validate_interface(info, self.source_mac)?;
-        if !self.is_listen() {
-            for attempt in 0..self.max_sends() {
-                let frame = self.expected_frame(attempt).ok_or_else(|| {
-                    io::Error::new(
-                        io::ErrorKind::InvalidInput,
-                        "active intent has an incomplete frame sequence",
-                    )
-                })?;
-                validate_frame_mtu(info, frame)?;
-            }
+        for attempt in 0..self.max_sends() {
+            let frame = self.expected_frame(attempt).ok_or_else(|| {
+                io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    "active intent has an incomplete frame sequence",
+                )
+            })?;
+            validate_frame_mtu(info, frame)?;
         }
         // Listening and IPv6/EAPOL group replies require multicast reception
         let needs_multicast = !matches!(
@@ -1020,6 +1033,17 @@ impl Intent {
             return Err(io::Error::new(
                 io::ErrorKind::Unsupported,
                 "explicit tagged transmission requires a non-VLAN interface to avoid implicit tagging",
+            ));
+        }
+        if matches!(
+            &self.kind,
+            IntentKind::Listen(
+                ListenKind::CanarySingleTagged { .. } | ListenKind::CanaryDoubleTagged { .. }
+            )
+        ) {
+            return Err(io::Error::new(
+                io::ErrorKind::Unsupported,
+                "explicit tagged canary monitoring requires a non-VLAN interface",
             ));
         }
         if matches!(

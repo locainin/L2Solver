@@ -1,10 +1,12 @@
-//! Scoped multicast membership for an owned, already-bound packet socket
+//! Scoped multicast and unicast membership for an owned, already-bound packet socket
 
 use std::{fmt, io, os::fd::AsRawFd};
 
 use nix::sys::socket::{SockaddrStorage, getsockname, setsockopt};
 use nix::{libc, setsockopt_impl, sockopt_impl};
 use rscap::linux::l2::L2Socket;
+
+use crate::intent::{ListenKind, MembershipPlan};
 
 #[cfg(test)]
 #[path = "../../tests/listen/membership.rs"]
@@ -73,131 +75,82 @@ impl std::error::Error for MembershipError {
     }
 }
 
-/// Join the fixed groups on the verified socket, closing it on any failure
-pub(super) fn join_discovery(socket: L2Socket, ifindex: u32) -> Result<L2Socket, MembershipError> {
-    join_fixed(socket, ifindex, DISCOVERY_GROUPS)
-}
-
-/// Join only the fixed STP group, closing the socket on any failure
-pub(super) fn join_stp(socket: L2Socket, ifindex: u32) -> Result<L2Socket, MembershipError> {
-    join_fixed(socket, ifindex, [STP_GROUP])
-}
-
-/// Join only the Cisco PVST+ multicast group, closing the socket on failure
-pub(super) fn join_pvst(socket: L2Socket, ifindex: u32) -> Result<L2Socket, MembershipError> {
-    join_fixed(socket, ifindex, [PVST_GROUP])
-}
-
-/// Join only the IEEE slow-protocols multicast group, closing the socket on failure
-pub(super) fn join_lacp(socket: L2Socket, ifindex: u32) -> Result<L2Socket, MembershipError> {
-    join_fixed(socket, ifindex, [LACP_GROUP])
-}
-
-/// Join only the fixed PAE group, closing the socket on any failure
-pub(super) fn join_pae(socket: L2Socket, ifindex: u32) -> Result<L2Socket, MembershipError> {
-    join_fixed(socket, ifindex, [PAE_GROUP])
-}
-
-/// Join the PAE group and one exact peer-unicast identity for transparent relay replies
-pub(super) fn join_pae_and_unicast(
+/// Join only the fixed multicast or unicast groups required by `plan`, closing the socket on failure
+pub fn join_plan(
     socket: L2Socket,
     ifindex: u32,
-    peer: [u8; 6],
-) -> Result<L2Socket, MembershipError> {
-    join_entries(
-        socket,
-        ifindex,
-        [
-            (PAE_GROUP, libc::PACKET_MR_MULTICAST),
-            (peer, libc::PACKET_MR_UNICAST),
-        ],
-    )
-}
-
-/// Join exact unicast identities so hardware-filtered interfaces deliver replies to virtual clients
-pub(super) fn join_unicast(
-    socket: L2Socket,
-    ifindex: u32,
-    addresses: &[[u8; 6]],
-) -> Result<L2Socket, MembershipError> {
-    join_entries(
-        socket,
-        ifindex,
-        addresses
-            .iter()
-            .copied()
-            .map(|mac| (mac, libc::PACKET_MR_UNICAST)),
-    )
-}
-
-/// Join only the VRRP multicast group
-pub(super) fn join_vrrp(socket: L2Socket, ifindex: u32) -> Result<L2Socket, MembershipError> {
-    join_fixed(socket, ifindex, [VRRP_GROUP])
-}
-
-/// Join only the IPv6 VRRP multicast group
-pub(super) fn join_vrrp_v6(socket: L2Socket, ifindex: u32) -> Result<L2Socket, MembershipError> {
-    join_fixed(socket, ifindex, [VRRP_V6_GROUP])
-}
-
-/// Join only the `HSRPv1` multicast group
-pub(super) fn join_hsrp(socket: L2Socket, ifindex: u32) -> Result<L2Socket, MembershipError> {
-    join_fixed(socket, ifindex, [HSRP_GROUP])
-}
-
-/// Join only the GLBP IPv4 multicast group
-pub(super) fn join_glbp(socket: L2Socket, ifindex: u32) -> Result<L2Socket, MembershipError> {
-    join_fixed(socket, ifindex, [GLBP_GROUP])
-}
-
-/// Join only the Cisco DTP and VTP multicast group
-pub(super) fn join_cisco(socket: L2Socket, ifindex: u32) -> Result<L2Socket, MembershipError> {
-    join_fixed(socket, ifindex, [CISCO_GROUP])
-}
-
-/// Join the fixed Ethernet ISL multicast destinations
-pub(super) fn join_isl(socket: L2Socket, ifindex: u32) -> Result<L2Socket, MembershipError> {
-    join_fixed(socket, ifindex, isl_groups())
-}
-
-/// Join the IPv6 all-nodes multicast destination for Router Advertisements
-pub(super) fn join_ipv6_all_nodes(
-    socket: L2Socket,
-    ifindex: u32,
-) -> Result<L2Socket, MembershipError> {
-    join_fixed(socket, ifindex, [IPV6_ALL_NODES_GROUP])
-}
-
-fn join_fixed(
-    socket: L2Socket,
-    ifindex: u32,
-    groups: impl IntoIterator<Item = [u8; 6]>,
-) -> Result<L2Socket, MembershipError> {
-    let index = verify_binding(&socket, ifindex).map_err(MembershipError::Binding)?;
-    let mr_type = u16::try_from(libc::PACKET_MR_MULTICAST)
-        .map_err(io::Error::other)
-        .map_err(MembershipError::Binding)?;
-    join_groups(groups, |address| {
-        add_membership(&socket, index, mr_type, address)
-    })?;
-    // Ownership reaches the caller only after every fixed membership succeeded
-    Ok(socket)
-}
-
-fn join_groups(
-    groups: impl IntoIterator<Item = [u8; 6]>,
-    mut join: impl FnMut([u8; 6]) -> io::Result<()>,
-) -> Result<(), MembershipError> {
-    for (joined, address) in groups.into_iter().enumerate() {
-        if let Err(source) = join(address) {
-            return Err(MembershipError::Join {
-                joined,
-                address,
-                source,
-            });
+    plan: MembershipPlan,
+    unicast: &[[u8; 6]],
+) -> io::Result<L2Socket> {
+    let joined = match plan {
+        MembershipPlan::None
+        | MembershipPlan::Listen(
+            ListenKind::Mpls
+            | ListenKind::Canary
+            | ListenKind::CanarySingleTagged { .. }
+            | ListenKind::CanaryDoubleTagged { .. },
+        ) => Ok(socket),
+        MembershipPlan::Listen(ListenKind::Discovery) => {
+            join_multicast(socket, ifindex, DISCOVERY_GROUPS)
         }
-    }
-    Ok(())
+        MembershipPlan::Listen(ListenKind::Stp) => join_multicast(socket, ifindex, [STP_GROUP]),
+        MembershipPlan::Listen(ListenKind::Vrrp { .. }) => {
+            join_multicast(socket, ifindex, [VRRP_GROUP])
+        }
+        MembershipPlan::Listen(ListenKind::Hsrp { .. }) => {
+            join_multicast(socket, ifindex, [HSRP_GROUP])
+        }
+        MembershipPlan::Listen(ListenKind::Dtp | ListenKind::Vtp) | MembershipPlan::Cisco => {
+            join_multicast(socket, ifindex, [CISCO_GROUP])
+        }
+        MembershipPlan::Listen(ListenKind::Dot1xRelay) | MembershipPlan::Pae => {
+            join_multicast(socket, ifindex, [PAE_GROUP])
+        }
+        MembershipPlan::Listen(ListenKind::Isl) => join_multicast(socket, ifindex, isl_groups()),
+        MembershipPlan::Pvst => join_multicast(socket, ifindex, [PVST_GROUP]),
+        MembershipPlan::Lacp => join_multicast(socket, ifindex, [LACP_GROUP]),
+        MembershipPlan::VrrpV6 => join_multicast(socket, ifindex, [VRRP_V6_GROUP]),
+        MembershipPlan::Glbp => join_multicast(socket, ifindex, [GLBP_GROUP]),
+        MembershipPlan::Ipv6AllNodes => join_multicast(socket, ifindex, [IPV6_ALL_NODES_GROUP]),
+        MembershipPlan::PaeAndUnicast(peer) => join_entries(
+            socket,
+            ifindex,
+            [
+                (PAE_GROUP, libc::PACKET_MR_MULTICAST),
+                (peer, libc::PACKET_MR_UNICAST),
+            ],
+        ),
+        MembershipPlan::Unicast => join_entries(
+            socket,
+            ifindex,
+            unicast
+                .iter()
+                .copied()
+                .map(|mac| (mac, libc::PACKET_MR_UNICAST)),
+        ),
+    };
+    joined.map_err(membership_error)
+}
+
+fn membership_error(error: MembershipError) -> io::Error {
+    let kind = match &error {
+        MembershipError::Binding(source) | MembershipError::Join { source, .. } => source.kind(),
+    };
+    io::Error::new(kind, error)
+}
+
+fn join_multicast(
+    socket: L2Socket,
+    ifindex: u32,
+    groups: impl IntoIterator<Item = [u8; 6]>,
+) -> Result<L2Socket, MembershipError> {
+    join_entries(
+        socket,
+        ifindex,
+        groups
+            .into_iter()
+            .map(|address| (address, libc::PACKET_MR_MULTICAST)),
+    )
 }
 
 fn join_entries(
@@ -206,11 +159,20 @@ fn join_entries(
     entries: impl IntoIterator<Item = ([u8; 6], i32)>,
 ) -> Result<L2Socket, MembershipError> {
     let index = verify_binding(&socket, ifindex).map_err(MembershipError::Binding)?;
+    join_with(entries, |address, kind| {
+        let mr_type = u16::try_from(kind).map_err(io::Error::other)?;
+        add_membership(&socket, index, mr_type, address)
+    })?;
+    // Ownership reaches the caller only after every fixed membership succeeded
+    Ok(socket)
+}
+
+fn join_with(
+    entries: impl IntoIterator<Item = ([u8; 6], i32)>,
+    mut join: impl FnMut([u8; 6], i32) -> io::Result<()>,
+) -> Result<(), MembershipError> {
     for (joined, (address, kind)) in entries.into_iter().enumerate() {
-        let mr_type = u16::try_from(kind)
-            .map_err(io::Error::other)
-            .map_err(MembershipError::Binding)?;
-        if let Err(source) = add_membership(&socket, index, mr_type, address) {
+        if let Err(source) = join(address, kind) {
             return Err(MembershipError::Join {
                 joined,
                 address,
@@ -218,8 +180,7 @@ fn join_entries(
             });
         }
     }
-    // Ownership reaches the caller only after every fixed membership succeeded
-    Ok(socket)
+    Ok(())
 }
 
 fn add_membership(

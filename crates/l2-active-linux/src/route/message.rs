@@ -33,15 +33,12 @@ pub(super) fn request(
 }
 
 pub(super) fn parse_reply(bytes: &[u8], query: RouteQuery) -> io::Result<()> {
-    let packet = NetlinkMessage::<RouteNetlinkMessage>::deserialize(bytes).map_err(invalid)?;
+    let packet =
+        NetlinkMessage::<RouteNetlinkMessage>::deserialize(bytes).map_err(crate::invalid_data)?;
     match packet.payload {
         NetlinkPayload::InnerMessage(RouteNetlinkMessage::NewRoute(route)) => {
             policy::validate_route(&route, query)
         }
-        _ => Err(invalid("unexpected route reply type")),
+        _ => Err(crate::invalid_data("unexpected route reply type")),
     }
-}
-
-fn invalid(error: impl Into<Box<dyn std::error::Error + Send + Sync>>) -> io::Error {
-    io::Error::new(io::ErrorKind::InvalidData, error)
 }

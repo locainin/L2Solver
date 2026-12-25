@@ -14,6 +14,10 @@ mod child_mode;
 #[path = "../tests/support/exact_child.rs"]
 mod exact_child;
 
+#[cfg(all(test, target_os = "linux"))]
+#[path = "../tests/support/fixtures.rs"]
+mod test_fixtures;
+
 /// Hardware and driver capabilities for one selected Ethernet interface
 pub mod ethernet_capabilities;
 
@@ -90,3 +94,15 @@ pub use discovery::{
 };
 pub use selector::InterfaceSelector;
 pub use vlan::{VlanInfo, VlanProtocol, VlanScopeChanged};
+
+pub(crate) fn invalid_data(
+    error: impl Into<Box<dyn std::error::Error + Send + Sync>>,
+) -> std::io::Error {
+    std::io::Error::new(std::io::ErrorKind::InvalidData, error)
+}
+
+pub(crate) fn invalid_input(
+    error: impl Into<Box<dyn std::error::Error + Send + Sync>>,
+) -> std::io::Error {
+    std::io::Error::new(std::io::ErrorKind::InvalidInput, error)
+}

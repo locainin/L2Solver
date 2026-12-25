@@ -2,7 +2,7 @@
 
 use std::{io, sync::atomic::AtomicBool, time::Instant};
 
-use netlink_sys::{Socket, protocols::NETLINK_GENERIC};
+use netlink_sys::protocols::NETLINK_GENERIC;
 
 use crate::netlink;
 
@@ -15,9 +15,7 @@ pub fn exchange(
     build: impl FnOnce(u32, u32) -> io::Result<Vec<u8>>,
 ) -> io::Result<Vec<u8>> {
     netlink::check_control(deadline, cancelled)?;
-    let mut socket = Socket::new(NETLINK_GENERIC)?;
-    socket.set_non_blocking(true)?;
-    let port = socket.bind_auto()?.port_number();
+    let (socket, port) = netlink::open_socket(NETLINK_GENERIC)?;
     let request = build(SEQUENCE, port)?;
     netlink::send(&socket, &request, deadline, cancelled)?;
     netlink::receive(&socket, MAX_REPLY, SEQUENCE, port, deadline, cancelled)

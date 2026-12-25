@@ -5,51 +5,24 @@ use l2_active::{
     switching::vtp::VtpVersion, udld::UdldOpcode,
 };
 
-use crate::wire::Writer;
+use crate::wire::{Writer, write_canary_identity};
 
 use super::{
     ExtendedIntentKind, VrrpFamily,
     wire_helpers::{
         dcbx_selector_wire, dcbx_tsa_wire, duration_millis, duration_millis_u32,
         duration_millis_u64, eapol_key_direction_wire, hsrp_opcode_wire, hsrp_state_wire,
-        write_canary_identity, write_lacp_participant, write_optional_bytes, write_optional_ipv4,
-        write_pagp_participant, write_qinq_stack, write_udld_identity,
+        write_lacp_participant, write_optional_bytes, write_optional_ipv4, write_pagp_participant,
+        write_qinq_stack, write_udld_identity,
     },
 };
 
 impl ExtendedIntentKind {
+    #[expect(
+        clippy::too_many_lines,
+        reason = "the exhaustive typed extended serializer is intentionally centralized"
+    )]
     pub(crate) fn write_open(&self, writer: &mut Writer) -> io::Result<()> {
-        match self {
-            Self::RaGuard { .. } | Self::Dhcpv6Shield { .. } => self.write_ipv6_state(writer),
-            Self::NeighborOverride { .. } | Self::TaggedArp { .. } => {
-                self.write_override_and_arp(writer)
-            }
-            Self::ProviderQinQProbe { .. }
-            | Self::ProviderQinQMonitor { .. }
-            | Self::Vxlan { .. }
-            | Self::IslCanary { .. } => self.write_encapsulation(writer),
-            Self::StpLoad { .. }
-            | Self::StpAlternate { .. }
-            | Self::Mstp { .. }
-            | Self::Pvst { .. } => self.write_stp(writer),
-            Self::CdpRefresh { .. } | Self::LldpMed { .. } => self.write_cdp_and_lldp(writer),
-            Self::Dcbx { .. } => self.write_dcbx(writer),
-            Self::HsrpAdvertisement { .. } | Self::GlbpMonitor { .. } | Self::GlbpProbe { .. } => {
-                self.write_hsrp_and_glbp(writer)
-            }
-            Self::VrrpV3 { .. } => self.write_vrrp(writer),
-            Self::Lacp { .. } | Self::Pagp { .. } | Self::Udld { .. } => {
-                self.write_link_control(writer)
-            }
-            Self::MkaPosture { .. }
-            | Self::EapolKeyMonitor { .. }
-            | Self::EapolKeyRelay { .. }
-            | Self::PppoeDiscovery { .. }
-            | Self::VtpDatabaseRequest { .. } => self.write_access_and_switching(writer),
-        }
-    }
-
-    fn write_ipv6_state(&self, writer: &mut Writer) -> io::Result<()> {
         match self {
             Self::RaGuard {
                 source_ip,
@@ -98,13 +71,6 @@ impl ExtendedIntentKind {
                 writer.u64(duration_millis_u64(*preferred_lifetime)?);
                 writer.u64(duration_millis_u64(*valid_lifetime)?);
             }
-            _ => return Err(crate::wire::invalid_record()),
-        }
-        Ok(())
-    }
-
-    fn write_override_and_arp(&self, writer: &mut Writer) -> io::Result<()> {
-        match self {
             Self::NeighborOverride {
                 observer_mac,
                 observer_ip,
@@ -135,13 +101,6 @@ impl ExtendedIntentKind {
                 writer.ipv4(*target_ip);
                 writer.u16(*vlan);
             }
-            _ => return Err(crate::wire::invalid_record()),
-        }
-        Ok(())
-    }
-
-    fn write_encapsulation(&self, writer: &mut Writer) -> io::Result<()> {
-        match self {
             Self::ProviderQinQProbe {
                 destination,
                 stack,
@@ -182,12 +141,12 @@ impl ExtendedIntentKind {
                 writer.bytes(&inner_source.bytes());
                 writer.bytes(&inner_destination.bytes());
                 writer.u64(duration_millis_u64(*interval)?);
-                writer.u8(u8::try_from(steps.len()).map_err(io::Error::other)?);
-                for step in steps {
+                writer.write_vec(steps, |writer, step| {
                     writer.bytes(&step.source().mac().bytes());
                     writer.ipv4(step.source().ip());
                     writer.bytes(step.payload());
-                }
+                    Ok(())
+                })?;
             }
             Self::IslCanary {
                 destination_mac,
@@ -206,13 +165,6 @@ impl ExtendedIntentKind {
                 write_canary_identity(writer, *canary_identity);
                 writer.bytes(payload);
             }
-            _ => return Err(crate::wire::invalid_record()),
-        }
-        Ok(())
-    }
-
-    fn write_stp(&self, writer: &mut Writer) -> io::Result<()> {
-        match self {
             Self::StpLoad {
                 kind,
                 identity_count,
@@ -268,18 +220,11 @@ impl ExtendedIntentKind {
             } => {
                 writer.u8(acknowledgement.wire_value());
                 writer.bytes(&root_mac.bytes());
-                writer.u8(u8::try_from(vlans.len()).map_err(io::Error::other)?);
-                for vlan in vlans {
+                writer.write_vec(vlans, |writer, vlan| {
                     writer.u16(*vlan);
-                }
+                    Ok(())
+                })?;
             }
-            _ => return Err(crate::wire::invalid_record()),
-        }
-        Ok(())
-    }
-
-    fn write_cdp_and_lldp(&self, writer: &mut Writer) -> io::Result<()> {
-        match self {
             Self::CdpRefresh {
                 version,
                 hold_seconds,
@@ -291,7 +236,6 @@ impl ExtendedIntentKind {
                 platform,
                 send_count,
                 acknowledgement,
-                ..
             } => {
                 writer.u8(acknowledgement.wire_value());
                 writer.u8(*version);
@@ -314,7 +258,6 @@ impl ExtendedIntentKind {
                 dscp,
                 send_count,
                 acknowledgement,
-                ..
             } => {
                 writer.u8(acknowledgement.wire_value());
                 writer.u8_bytes(port_id)?;
@@ -329,12 +272,28 @@ impl ExtendedIntentKind {
                 writer.u8(*dscp);
                 writer.u8(*send_count);
             }
-            _ => return Err(crate::wire::invalid_record()),
+            Self::Dcbx { .. }
+            | Self::HsrpAdvertisement { .. }
+            | Self::VrrpV3 { .. }
+            | Self::GlbpMonitor { .. }
+            | Self::GlbpProbe { .. }
+            | Self::Lacp { .. }
+            | Self::Pagp { .. }
+            | Self::Udld { .. }
+            | Self::MkaPosture { .. }
+            | Self::EapolKeyMonitor { .. }
+            | Self::EapolKeyRelay { .. }
+            | Self::PppoeDiscovery { .. }
+            | Self::VtpDatabaseRequest { .. } => self.write_open_tail(writer)?,
         }
         Ok(())
     }
 
-    fn write_dcbx(&self, writer: &mut Writer) -> io::Result<()> {
+    #[expect(
+        clippy::too_many_lines,
+        reason = "the second half of the extended serializer avoids cognitive complexity limits"
+    )]
+    fn write_open_tail(&self, writer: &mut Writer) -> io::Result<()> {
         match self {
             Self::Dcbx {
                 port_id,
@@ -344,7 +303,6 @@ impl ExtendedIntentKind {
                 applications,
                 send_count,
                 acknowledgement,
-                ..
             } => {
                 writer.u8(acknowledgement.wire_value());
                 writer.u8_bytes(port_id)?;
@@ -361,21 +319,14 @@ impl ExtendedIntentKind {
                 writer.bool(pfc.macsec_bypass_capable());
                 writer.u8(pfc.max_traffic_classes());
                 writer.u8(pfc.enabled_priorities());
-                writer.u8(u8::try_from(applications.len()).map_err(io::Error::other)?);
-                for application in applications {
+                writer.write_vec(applications, |writer, application| {
                     writer.u8(application.priority());
                     writer.u8(dcbx_selector_wire(application.selector()));
                     writer.u16(application.protocol());
-                }
+                    Ok(())
+                })?;
                 writer.u8(*send_count);
             }
-            _ => return Err(crate::wire::invalid_record()),
-        }
-        Ok(())
-    }
-
-    fn write_hsrp_and_glbp(&self, writer: &mut Writer) -> io::Result<()> {
-        match self {
             Self::HsrpAdvertisement {
                 use_virtual_mac,
                 source_ip,
@@ -404,6 +355,40 @@ impl ExtendedIntentKind {
                 writer.bytes(authentication);
                 writer.u8(*repetitions);
                 writer.u32(duration_millis_u32(*interval)?);
+            }
+            Self::VrrpV3 {
+                family,
+                vrid,
+                priority,
+                interval_centiseconds,
+                repetitions,
+                send_interval,
+                acknowledgement,
+            } => {
+                writer.u8(acknowledgement.wire_value());
+                match family {
+                    VrrpFamily::Ipv4 { source, addresses } => {
+                        writer.u8(4);
+                        writer.ipv4(*source);
+                        writer.write_vec(addresses, |writer, address| {
+                            writer.ipv4(*address);
+                            Ok(())
+                        })?;
+                    }
+                    VrrpFamily::Ipv6 { source, addresses } => {
+                        writer.u8(6);
+                        writer.ipv6(*source);
+                        writer.write_vec(addresses, |writer, address| {
+                            writer.ipv6(*address);
+                            Ok(())
+                        })?;
+                    }
+                }
+                writer.u8(*vrid);
+                writer.u8(*priority);
+                writer.u16(*interval_centiseconds);
+                writer.u8(*repetitions);
+                writer.u32(duration_millis_u32(*send_interval)?);
             }
             Self::GlbpMonitor { group } => {
                 writer.bool(group.is_some());
@@ -436,54 +421,6 @@ impl ExtendedIntentKind {
                 writer.u16(*forwarder_timeout_seconds);
                 writer.u8(*repetitions);
             }
-            _ => return Err(crate::wire::invalid_record()),
-        }
-        Ok(())
-    }
-
-    fn write_vrrp(&self, writer: &mut Writer) -> io::Result<()> {
-        match self {
-            Self::VrrpV3 {
-                family,
-                vrid,
-                priority,
-                interval_centiseconds,
-                repetitions,
-                send_interval,
-                acknowledgement,
-            } => {
-                writer.u8(acknowledgement.wire_value());
-                match family {
-                    VrrpFamily::Ipv4 { source, addresses } => {
-                        writer.u8(4);
-                        writer.ipv4(*source);
-                        writer.u8(u8::try_from(addresses.len()).map_err(io::Error::other)?);
-                        for address in addresses {
-                            writer.ipv4(*address);
-                        }
-                    }
-                    VrrpFamily::Ipv6 { source, addresses } => {
-                        writer.u8(6);
-                        writer.ipv6(*source);
-                        writer.u8(u8::try_from(addresses.len()).map_err(io::Error::other)?);
-                        for address in addresses {
-                            writer.ipv6(*address);
-                        }
-                    }
-                }
-                writer.u8(*vrid);
-                writer.u8(*priority);
-                writer.u16(*interval_centiseconds);
-                writer.u8(*repetitions);
-                writer.u32(duration_millis_u32(*send_interval)?);
-            }
-            _ => return Err(crate::wire::invalid_record()),
-        }
-        Ok(())
-    }
-
-    fn write_link_control(&self, writer: &mut Writer) -> io::Result<()> {
-        match self {
             Self::Lacp {
                 actor,
                 partner,
@@ -553,16 +490,7 @@ impl ExtendedIntentKind {
                 writer.u8(*repetitions);
                 writer.u16(duration_millis(*interval)?);
             }
-            _ => return Err(crate::wire::invalid_record()),
-        }
-        Ok(())
-    }
-
-    fn write_access_and_switching(&self, writer: &mut Writer) -> io::Result<()> {
-        match self {
-            Self::MkaPosture { acknowledgement } => {
-                writer.u8(acknowledgement.wire_value());
-            }
+            Self::MkaPosture { acknowledgement } => writer.u8(acknowledgement.wire_value()),
             Self::EapolKeyMonitor {
                 authenticator,
                 supplicant,

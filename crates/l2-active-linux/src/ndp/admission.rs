@@ -168,12 +168,7 @@ pub const fn is_eligible(assignment: Ipv6Assignment) -> bool {
 }
 
 pub const fn prefix_contains(network: Ipv6Addr, prefix_len: u8, candidate: Ipv6Addr) -> bool {
-    if prefix_len == 0 || prefix_len > 128 {
-        return false;
-    }
-    let shift = 128 - prefix_len as u32;
-    u128::from_be_bytes(network.octets()) >> shift
-        == u128::from_be_bytes(candidate.octets()) >> shift
+    crate::discovery::ipv6_prefix_contains(network, prefix_len, candidate)
 }
 
 const fn eligible(assignment: Ipv6Assignment) -> bool {

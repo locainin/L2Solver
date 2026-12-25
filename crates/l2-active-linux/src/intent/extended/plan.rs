@@ -150,7 +150,6 @@ pub enum ExtendedIntentKind {
         software: Option<Vec<u8>>,
         platform: Option<Vec<u8>>,
         send_count: u8,
-        interval: Duration,
         acknowledgement: ActiveAssessmentAcknowledgement,
     },
     /// A finite consent-gated LLDP-MED network-policy refresh
@@ -163,7 +162,6 @@ pub enum ExtendedIntentKind {
         priority: u8,
         dscp: u8,
         send_count: u8,
-        interval: Duration,
         acknowledgement: ActiveAssessmentAcknowledgement,
     },
     /// A finite consent-gated DCBX posture advertisement
@@ -174,7 +172,6 @@ pub enum ExtendedIntentKind {
         pfc: DcbxPfc,
         applications: Vec<DcbxApplication>,
         send_count: u8,
-        interval: Duration,
         acknowledgement: ActiveAssessmentAcknowledgement,
     },
     /// A finite consent-gated `HSRPv1` control advertisement sequence
@@ -354,10 +351,15 @@ impl ExtendedIntentKind {
             Self::StpLoad { .. } => l2_active::stp::STP_LOAD_INTERVAL,
             Self::StpAlternate { .. } => l2_active::stp::STP_ALTERNATE_INTERVAL,
             Self::Mstp { .. } | Self::Pvst { .. } => l2_active::stp::EXTENDED_STP_INTERVAL,
+            Self::CdpRefresh { hold_seconds, .. } => {
+                let seconds = *hold_seconds / 3;
+                Duration::from_secs(if seconds < 5 { 5 } else { seconds as u64 })
+            }
+            Self::LldpMed { ttl_seconds, .. } | Self::Dcbx { ttl_seconds, .. } => {
+                let seconds = *ttl_seconds / 4;
+                Duration::from_secs(if seconds < 1 { 1 } else { seconds as u64 })
+            }
             Self::Vxlan { interval, .. }
-            | Self::CdpRefresh { interval, .. }
-            | Self::LldpMed { interval, .. }
-            | Self::Dcbx { interval, .. }
             | Self::HsrpAdvertisement { interval, .. }
             | Self::Lacp { interval, .. }
             | Self::Pagp { interval, .. }

@@ -37,6 +37,7 @@ pub(super) fn validate_route(route: &RouteMessage, query: RouteQuery) -> io::Res
     let mut destination = None;
     let mut output = None;
     let mut source = None;
+    let mut pref_source = None;
     for attribute in &route.attributes {
         match attribute {
             RouteAttribute::Destination(RouteAddress::Inet6(address))
@@ -44,8 +45,9 @@ pub(super) fn validate_route(route: &RouteMessage, query: RouteQuery) -> io::Res
             RouteAttribute::Source(RouteAddress::Inet6(address))
                 if source.replace(*address).is_none() => {}
             RouteAttribute::Oif(index) if output.replace(*index).is_none() => {}
-            RouteAttribute::PrefSource(RouteAddress::Inet6(_))
-            | RouteAttribute::CacheInfo(_)
+            RouteAttribute::PrefSource(RouteAddress::Inet6(address))
+                if pref_source.replace(*address).is_none() => {}
+            RouteAttribute::CacheInfo(_)
             | RouteAttribute::Priority(_)
             | RouteAttribute::Table(_)
             | RouteAttribute::Preference(_)
@@ -60,10 +62,13 @@ pub(super) fn validate_route(route: &RouteMessage, query: RouteQuery) -> io::Res
             }
         }
     }
+    // When RTA_SRC is echoed (rtm_src_len != 0), Linux still populates RTA_PREFSRC with the
+    // interface's default unbound source. When RTA_SRC is absent, verify PrefSource matches
     if destination != Some(query.target)
         || output != Some(query.ifindex)
         || (route.header.source_prefix_length != 0 && source.is_none())
         || source.is_some_and(|address| address != query.source)
+        || (source.is_none() && pref_source.is_some_and(|address| address != query.source))
     {
         return Err(unsupported(
             "resolved route does not match the requested source, target, and interface",

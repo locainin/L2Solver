@@ -32,13 +32,16 @@ use l2_active::{
 use l2_canary::Canary;
 use l2_core::MacAddress;
 
-use crate::{intent::Intent, wire::Reader};
+use crate::{
+    intent::Intent,
+    invalid_input,
+    wire::{Reader, read_canary_identity, read_trailer},
+};
 
 use super::wire_helpers::{
-    invalid_input, read_acknowledgement, read_canary_identity, read_dcbx_algorithms,
-    read_dcbx_selector, read_eapol_key_direction, read_glbp_state, read_hsrp_opcode,
-    read_hsrp_state, read_lacp_participant, read_optional_bytes, read_optional_ipv4,
-    read_pagp_flags, read_pagp_participant, read_qinq_stack, read_trailer, read_udld_flags,
+    read_acknowledgement, read_dcbx_algorithms, read_dcbx_selector, read_eapol_key_direction,
+    read_glbp_state, read_hsrp_opcode, read_hsrp_state, read_lacp_participant, read_optional_bytes,
+    read_optional_ipv4, read_pagp_flags, read_pagp_participant, read_qinq_stack, read_udld_flags,
     read_udld_identity,
 };
 
@@ -238,17 +241,15 @@ fn decode_qinq_and_vxlan(
             let inner_source = reader.mac()?;
             let inner_destination = reader.mac()?;
             let interval = Duration::from_millis(reader.u64()?);
-            let count = usize::from(reader.u8()?);
-            if !(1..=usize::from(l2_active::vxlan::VXLAN_MAX_MOBILITY_STEPS)).contains(&count) {
-                return Err(crate::wire::invalid_record());
-            }
-            let mut steps = Vec::new();
-            steps.try_reserve_exact(count).map_err(io::Error::other)?;
-            for _ in 0..count {
+            let steps = reader.read_vec(|reader| {
                 let source =
                     VxlanEndpoint::new(reader.mac()?, reader.ipv4()?).map_err(invalid_input)?;
                 let payload = reader.array::<{ l2_canary::WIRE_LEN }>()?;
-                steps.push(VxlanAuthenticatedStep::new(source, payload).map_err(invalid_input)?);
+                VxlanAuthenticatedStep::new(source, payload).map_err(invalid_input)
+            })?;
+            if !(1..=usize::from(l2_active::vxlan::VXLAN_MAX_MOBILITY_STEPS)).contains(&steps.len())
+            {
+                return Err(crate::wire::invalid_record());
             }
             if steps
                 .first()
@@ -369,12 +370,7 @@ fn decode_mstp_and_pvst(
         49 => {
             let acknowledgement = read_acknowledgement(reader)?;
             let root_mac = reader.mac()?;
-            let count = usize::from(reader.u8()?);
-            let mut vlans = Vec::new();
-            vlans.try_reserve_exact(count).map_err(io::Error::other)?;
-            for _ in 0..count {
-                vlans.push(reader.u16()?);
-            }
+            let vlans = reader.read_vec(Reader::u16)?;
             let (limits, requested) = read_trailer(reader)?;
             let probe =
                 PvstProbe::new(source_mac, root_mac, &vlans, limits).map_err(invalid_input)?;
@@ -474,21 +470,14 @@ fn decode_dcbx(
             .map_err(invalid_input)?;
             let pfc = DcbxPfc::new(reader.bool()?, reader.bool()?, reader.u8()?, reader.u8()?)
                 .map_err(invalid_input)?;
-            let count = usize::from(reader.u8()?);
-            let mut applications = Vec::new();
-            applications
-                .try_reserve_exact(count)
-                .map_err(io::Error::other)?;
-            for _ in 0..count {
-                applications.push(
-                    DcbxApplication::new(
-                        reader.u8()?,
-                        read_dcbx_selector(reader.u8()?)?,
-                        reader.u16()?,
-                    )
-                    .map_err(invalid_input)?,
-                );
-            }
+            let applications = reader.read_vec(|reader| {
+                DcbxApplication::new(
+                    reader.u8()?,
+                    read_dcbx_selector(reader.u8()?)?,
+                    reader.u16()?,
+                )
+                .map_err(invalid_input)
+            })?;
             let send_count = reader.u8()?;
             let (limits, requested) = read_trailer(reader)?;
             let profile = DcbxProfile::new(&port_id, ttl_seconds, ets, pfc, applications)
@@ -555,86 +544,54 @@ fn decode_vrrp(
     source_mac: MacAddress,
     reader: &mut Reader<'_>,
 ) -> io::Result<(Intent, Instant)> {
-    match tag {
-        54 => {
-            let acknowledgement = read_acknowledgement(reader)?;
-            let family = reader.u8()?;
-            match family {
-                4 => {
-                    let source = reader.ipv4()?;
-                    let count = usize::from(reader.u8()?);
-                    let mut addresses = Vec::new();
-                    addresses
-                        .try_reserve_exact(count)
-                        .map_err(io::Error::other)?;
-                    for _ in 0..count {
-                        addresses.push(reader.ipv4()?);
-                    }
-                    let vrid =
-                        NonZeroU8::new(reader.u8()?).ok_or_else(crate::wire::invalid_record)?;
-                    let priority = reader.u8()?;
-                    let interval =
-                        NonZeroU16::new(reader.u16()?).ok_or_else(crate::wire::invalid_record)?;
-                    let repetitions =
-                        NonZeroU8::new(reader.u8()?).ok_or_else(crate::wire::invalid_record)?;
-                    let send_interval = Duration::from_millis(u64::from(reader.u32()?));
-                    let (limits, requested) = read_trailer(reader)?;
-                    let probe = VrrpV3Probe::ipv4(
-                        source,
-                        vrid,
-                        priority,
-                        interval,
-                        &addresses,
-                        repetitions,
-                        send_interval,
-                        limits,
-                    )
-                    .map_err(invalid_input)?;
-                    Ok((
-                        Intent::vrrp_v3(&probe, source_mac, acknowledgement)?,
-                        requested,
-                    ))
-                }
-                6 => {
-                    let source = reader.ipv6()?;
-                    let count = usize::from(reader.u8()?);
-                    let mut addresses = Vec::new();
-                    addresses
-                        .try_reserve_exact(count)
-                        .map_err(io::Error::other)?;
-                    for _ in 0..count {
-                        addresses.push(reader.ipv6()?);
-                    }
-                    let vrid =
-                        NonZeroU8::new(reader.u8()?).ok_or_else(crate::wire::invalid_record)?;
-                    let priority = reader.u8()?;
-                    let interval =
-                        NonZeroU16::new(reader.u16()?).ok_or_else(crate::wire::invalid_record)?;
-                    let repetitions =
-                        NonZeroU8::new(reader.u8()?).ok_or_else(crate::wire::invalid_record)?;
-                    let send_interval = Duration::from_millis(u64::from(reader.u32()?));
-                    let (limits, requested) = read_trailer(reader)?;
-                    let probe = VrrpV3Probe::ipv6(
-                        source,
-                        vrid,
-                        priority,
-                        interval,
-                        &addresses,
-                        repetitions,
-                        send_interval,
-                        limits,
-                    )
-                    .map_err(invalid_input)?;
-                    Ok((
-                        Intent::vrrp_v3(&probe, source_mac, acknowledgement)?,
-                        requested,
-                    ))
-                }
-                _ => Err(crate::wire::invalid_record()),
-            }
-        }
-        _ => Err(crate::wire::invalid_record()),
+    if tag != 54 {
+        return Err(crate::wire::invalid_record());
     }
+    let acknowledgement = read_acknowledgement(reader)?;
+    let family = match reader.u8()? {
+        4 => super::VrrpFamily::Ipv4 {
+            source: reader.ipv4()?,
+            addresses: reader.read_vec(Reader::ipv4)?,
+        },
+        6 => super::VrrpFamily::Ipv6 {
+            source: reader.ipv6()?,
+            addresses: reader.read_vec(Reader::ipv6)?,
+        },
+        _ => return Err(crate::wire::invalid_record()),
+    };
+    let vrid = NonZeroU8::new(reader.u8()?).ok_or_else(crate::wire::invalid_record)?;
+    let priority = reader.u8()?;
+    let interval = NonZeroU16::new(reader.u16()?).ok_or_else(crate::wire::invalid_record)?;
+    let repetitions = NonZeroU8::new(reader.u8()?).ok_or_else(crate::wire::invalid_record)?;
+    let send_interval = Duration::from_millis(u64::from(reader.u32()?));
+    let (limits, requested) = read_trailer(reader)?;
+    let probe = match family {
+        super::VrrpFamily::Ipv4 { source, addresses } => VrrpV3Probe::ipv4(
+            source,
+            vrid,
+            priority,
+            interval,
+            &addresses,
+            repetitions,
+            send_interval,
+            limits,
+        ),
+        super::VrrpFamily::Ipv6 { source, addresses } => VrrpV3Probe::ipv6(
+            source,
+            vrid,
+            priority,
+            interval,
+            &addresses,
+            repetitions,
+            send_interval,
+            limits,
+        ),
+    }
+    .map_err(invalid_input)?;
+    Ok((
+        Intent::vrrp_v3(&probe, source_mac, acknowledgement)?,
+        requested,
+    ))
 }
 
 fn decode_glbp(

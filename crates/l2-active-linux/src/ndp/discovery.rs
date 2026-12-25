@@ -5,7 +5,7 @@ use std::{
     time::{Duration, Instant},
 };
 
-use crate::{InterfaceInfo, InterfaceSelector};
+use crate::{InterfaceInfo, InterfaceSelector, invalid_data};
 
 /// One IPv6 address and the kernel metadata observed for the selected link
 #[derive(Clone, Copy, Debug, Eq, Ord, PartialEq, PartialOrd)]
@@ -125,6 +125,7 @@ fn read_snapshot(name: &str, ifindex: u32) -> io::Result<Vec<Ipv6Assignment>> {
 
     const PROC_SUPER_MAGIC: u64 = 0x9fa0;
     const MAX_SNAPSHOT_BYTES: usize = 1024 * 1024;
+    const INITIAL_CHUNK_BYTES: usize = 4096;
 
     // Open the calling thread's namespace view and verify it is procfs
     let fd = fs::openat(
@@ -146,16 +147,24 @@ fn read_snapshot(name: &str, ifindex: u32) -> io::Result<Vec<Ipv6Assignment>> {
     if u64::try_from(fs::fstatfs(&fd)?.f_type).ok() != Some(PROC_SUPER_MAGIC) {
         return Err(io::Error::other("IPv6 address data is not on procfs"));
     }
+    let mut file = File::from(fd);
     let mut bytes = Vec::new();
-    // One extra byte makes an oversized kernel snapshot detectable
-    bytes
-        .try_reserve_exact(MAX_SNAPSHOT_BYTES + 1)
-        .map_err(io::Error::other)?;
-    File::from(fd)
-        .take((MAX_SNAPSHOT_BYTES + 1) as u64)
-        .read_to_end(&mut bytes)?;
-    if bytes.len() > MAX_SNAPSHOT_BYTES {
-        return Err(invalid_data("IPv6 address data exceeds the snapshot limit"));
+    let mut chunk = [0_u8; INITIAL_CHUNK_BYTES];
+    // Grow lazily from 4 KiB chunks instead of reserving the 1 MiB ceiling upfront
+    loop {
+        match file.read(&mut chunk) {
+            Ok(0) => break,
+            Ok(read) => {
+                if bytes.len().saturating_add(read) > MAX_SNAPSHOT_BYTES {
+                    return Err(invalid_data("IPv6 address data exceeds the snapshot limit"));
+                }
+                bytes.try_reserve(read).map_err(io::Error::other)?;
+                let slice = chunk.get(..read).unwrap_or(&[]);
+                bytes.extend_from_slice(slice);
+            }
+            Err(error) if error.kind() == io::ErrorKind::Interrupted => {}
+            Err(error) => return Err(error),
+        }
     }
     let text = std::str::from_utf8(&bytes).map_err(invalid_data)?;
     parse_snapshot(text, name, ifindex)
@@ -232,8 +241,4 @@ fn hex_field(field: Option<&str>, min: usize, max: usize) -> io::Result<u32> {
         return Err(invalid_data("invalid IPv6 address field"));
     }
     u32::from_str_radix(field, 16).map_err(invalid_data)
-}
-
-fn invalid_data(error: impl Into<Box<dyn std::error::Error + Send + Sync>>) -> io::Error {
-    io::Error::new(io::ErrorKind::InvalidData, error)
 }

@@ -4,8 +4,8 @@ use crate::intent::ExtendedIntentKind;
 
 use super::{
     AND, EQUAL, GREATER, GREATER_EQUAL, LOAD_BYTE, LOAD_BYTE_INDEXED, LOAD_HALF, LOAD_HALF_INDEXED,
-    LOAD_WORD, LOAD_WORD_INDEXED, Label, Program, eapol_destination, ethernet_type,
-    local_or_broadcast,
+    LOAD_WORD, LOAD_WORD_INDEXED, Label, Program, cisco_snap, cisco_snap_header, eapol_destination,
+    ethernet_type, local_or_broadcast,
 };
 
 pub(super) fn apply(program: &mut Program, kind: &ExtendedIntentKind, local: [u8; 6]) {
@@ -33,12 +33,6 @@ pub(super) fn apply(program: &mut Program, kind: &ExtendedIntentKind, local: [u8
         ExtendedIntentKind::CdpRefresh { .. }
         | ExtendedIntentKind::LldpMed { .. }
         | ExtendedIntentKind::Dcbx { .. } => super::discovery(program),
-        _ => apply_first_hop_and_access(program, kind, local),
-    }
-}
-
-fn apply_first_hop_and_access(program: &mut Program, kind: &ExtendedIntentKind, local: [u8; 6]) {
-    match kind {
         ExtendedIntentKind::HsrpAdvertisement { group, .. } => {
             super::hsrp::hsrp(program, Some(*group));
         }
@@ -72,21 +66,6 @@ fn apply_first_hop_and_access(program: &mut Program, kind: &ExtendedIntentKind, 
             domain,
             ..
         } => vtp_database_response(program, *peer, *version, domain),
-        ExtendedIntentKind::RaGuard { .. }
-        | ExtendedIntentKind::Dhcpv6Shield { .. }
-        | ExtendedIntentKind::NeighborOverride { .. }
-        | ExtendedIntentKind::TaggedArp { .. }
-        | ExtendedIntentKind::ProviderQinQProbe { .. }
-        | ExtendedIntentKind::ProviderQinQMonitor { .. }
-        | ExtendedIntentKind::Vxlan { .. }
-        | ExtendedIntentKind::IslCanary { .. }
-        | ExtendedIntentKind::StpLoad { .. }
-        | ExtendedIntentKind::StpAlternate { .. }
-        | ExtendedIntentKind::Mstp { .. }
-        | ExtendedIntentKind::Pvst { .. }
-        | ExtendedIntentKind::CdpRefresh { .. }
-        | ExtendedIntentKind::LldpMed { .. }
-        | ExtendedIntentKind::Dcbx { .. } => program.jump(Label::Reject),
     }
 }
 
@@ -237,22 +216,6 @@ fn lacp(program: &mut Program) {
     program.require(EQUAL, 2);
     program.load_eq(LOAD_HALF, 12, 0x8809);
     program.load_eq(LOAD_HALF, 14, 0x0101);
-    program.accept();
-}
-
-fn cisco_snap_header(program: &mut Program, dst_suffix: u32, protocol: u16) {
-    program.emit(LOAD_WORD, 0);
-    program.require(EQUAL, 0x0100_0ccc);
-    program.load_eq(LOAD_HALF, 4, dst_suffix);
-    program.emit(LOAD_HALF, 12);
-    program.require(GREATER_EQUAL, 8);
-    program.branch(GREATER, 1500, Some(Label::Reject), None);
-    program.load_eq(LOAD_WORD, 14, 0xaaaa_0300);
-    program.load_eq(LOAD_WORD, 18, 0x000c_0000 | u32::from(protocol));
-}
-
-fn cisco_snap(program: &mut Program, protocol: u16) {
-    cisco_snap_header(program, 0xcccc, protocol);
     program.accept();
 }
 

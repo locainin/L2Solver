@@ -1,7 +1,6 @@
 use std::{io, net::Ipv6Addr, time::Duration};
 
 use l2_active::{
-    Limits,
     discovery::{DcbxApplicationSelector, DcbxTsa},
     dot1q::{QinQStack, QinQTag, QinQTpid},
     dot1x::EapolKeyRelayDirection,
@@ -13,11 +12,11 @@ use l2_active::{
     pagp::{PagpFlags, PagpLearnCapability, PagpParticipant},
     udld::{UdldFlags, UdldIdentity},
 };
-use l2_canary::CanaryIdentity;
 
 use crate::{
     InterfaceInfo,
     intent::ActiveAssessmentAcknowledgement,
+    invalid_input,
     wire::{Reader, Writer},
 };
 
@@ -74,22 +73,6 @@ wire_enum!(hsrp_state_wire, read_hsrp_state, HsrpState {
 
 pub(super) fn copy_optional(value: Option<&[u8]>) -> io::Result<Option<Vec<u8>>> {
     value.map(crate::buffer::copy).transpose()
-}
-
-pub(super) fn write_canary_identity(writer: &mut Writer, identity: CanaryIdentity) {
-    writer.bytes(identity.run_id().as_bytes());
-    writer.bytes(identity.source_agent_id().as_bytes());
-    writer.bytes(identity.destination_agent_id().as_bytes());
-}
-
-pub(super) fn read_canary_identity(reader: &mut Reader<'_>) -> io::Result<CanaryIdentity> {
-    CanaryIdentity::new(
-        l2_canary::RunId::from_recorded(reader.array::<{ l2_canary::ID_LEN }>()?)
-            .map_err(invalid_input)?,
-        l2_canary::AgentId::new(reader.array::<{ l2_canary::ID_LEN }>()?).map_err(invalid_input)?,
-        l2_canary::AgentId::new(reader.array::<{ l2_canary::ID_LEN }>()?).map_err(invalid_input)?,
-    )
-    .map_err(invalid_input)
 }
 
 pub(super) fn write_qinq_stack(writer: &mut Writer, stack: QinQStack) {
@@ -323,19 +306,4 @@ pub(super) fn read_acknowledgement(
         )),
         _ => Err(crate::wire::invalid_record()),
     }
-}
-
-pub(super) fn read_trailer(reader: &mut Reader<'_>) -> io::Result<(Limits, std::time::Instant)> {
-    let limits = Limits::new(
-        Duration::from_millis(u64::from(reader.u32()?)),
-        reader.u32()?,
-        reader.u64()?,
-    )
-    .map_err(invalid_input)?;
-    let requested = crate::deadline::decode_deadline(reader.u64()?)?;
-    Ok((limits, requested))
-}
-
-pub(super) fn invalid_input(error: impl std::error::Error + Send + Sync + 'static) -> io::Error {
-    io::Error::new(io::ErrorKind::InvalidInput, error)
 }

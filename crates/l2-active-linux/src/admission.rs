@@ -1,4 +1,4 @@
-use crate::{InterfaceInfo, Ipv4Assignment};
+use crate::{InterfaceInfo, Ipv4Assignment, invalid_input};
 use std::{io, net::Ipv4Addr};
 
 #[cfg(test)]
@@ -116,8 +116,4 @@ fn is_on_link(assignment: Ipv4Assignment, target: Ipv4Addr) -> bool {
     let source = u32::from(assignment.address);
     let host = target & !mask;
     source & mask == target & mask && (prefix >= 31 || (host != 0 && host != !mask))
-}
-
-fn invalid_input(error: impl std::error::Error + Send + Sync + 'static) -> io::Error {
-    io::Error::new(io::ErrorKind::InvalidInput, error)
 }

@@ -2,6 +2,7 @@
 
 use std::{io, str};
 
+use crate::invalid_data as invalid;
 use netlink_packet_core::NlasIterator;
 
 use super::{Capability, FeatureFlags, TimestampCapabilities, UnknownReason, VlanOffloads};
@@ -128,15 +129,23 @@ fn bitset(bytes: &[u8], no_mask: bool) -> io::Result<Bitset<'_>> {
     let mut bits = Vec::new();
     bits.try_reserve_exact(entries.len())
         .map_err(io::Error::other)?;
+    // Track seen bit indices in a 512-bit stack bitset for O(1) duplicate checks
+    let mut seen = [0_u64; 8];
     for entry in entries {
         if entry.kind != 1 {
             return Err(invalid("unexpected bitmap entry"));
         }
         let fields = attributes(entry.value)?;
         let index = integer(required(&fields, 1)?)?;
-        if index >= size || bits.iter().any(|bit: &Bit<'_>| bit.index == index) {
+        let slot = usize::try_from(index).map_err(io::Error::other)?;
+        let word = seen
+            .get_mut(slot / 64)
+            .ok_or_else(|| invalid("duplicate or out-of-range bitmap index"))?;
+        let mask = 1_u64 << (slot % 64);
+        if index >= size || (*word & mask) != 0 {
             return Err(invalid("duplicate or out-of-range bitmap index"));
         }
+        *word |= mask;
         let name = optional(&fields, 2)?.map(name).transpose()?.unwrap_or("");
         let flag = optional(&fields, 3)?;
         if flag.is_some_and(|value| !value.is_empty()) || (no_mask && flag.is_some()) {
@@ -201,8 +210,4 @@ fn optional<'a>(attributes: &[Attribute<'a>], kind: u16) -> io::Result<Option<&'
 
 fn required<'a>(attributes: &[Attribute<'a>], kind: u16) -> io::Result<&'a [u8]> {
     optional(attributes, kind)?.ok_or_else(|| invalid("missing netlink attribute"))
-}
-
-fn invalid(error: impl Into<Box<dyn std::error::Error + Send + Sync>>) -> io::Error {
-    io::Error::new(io::ErrorKind::InvalidData, error)
 }

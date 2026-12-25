@@ -136,12 +136,13 @@ impl ReceiveScratch {
     }
 }
 
-fn try_receive_with_scratch<Fd: AsFd>(
+fn try_receive_with_scratch<Fd: AsFd, T>(
     fd: &Fd,
     deadline: Instant,
     expected_peer: Peer,
     scratch: &mut ReceiveScratch,
-) -> io::Result<Option<Vec<u8>>> {
+    parse: impl FnOnce(&[u8]) -> io::Result<T>,
+) -> io::Result<Option<T>> {
     // Avoid allocating receive buffers when the deadline already passed
     crate::deadline::ensure_before(deadline)?;
     scratch.ensure_allocated()?;
@@ -169,7 +170,7 @@ fn try_receive_with_scratch<Fd: AsFd>(
         .bytes
         .get(..count)
         .ok_or_else(wire::invalid_record)?;
-    Ok(Some(crate::buffer::copy(slice)?))
+    parse(slice).map(Some)
 }
 
 pub struct Channel {
@@ -217,11 +218,19 @@ impl Channel {
     }
 
     pub fn try_receive(&self, deadline: Instant) -> io::Result<Option<Vec<u8>>> {
+        self.try_receive_with(deadline, crate::buffer::copy)
+    }
+
+    pub fn try_receive_with<T>(
+        &self,
+        deadline: Instant,
+        parse: impl FnOnce(&[u8]) -> io::Result<T>,
+    ) -> io::Result<Option<T>> {
         let mut scratch = self
             .scratch
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        try_receive_with_scratch(&self.fd, deadline, self.peer, &mut scratch)
+        try_receive_with_scratch(&self.fd, deadline, self.peer, &mut scratch, parse)
     }
 
     pub fn wait(&self, event: PollFlags, deadline: Instant) -> io::Result<()> {
