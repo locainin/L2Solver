@@ -247,11 +247,6 @@ impl Executor<'_> {
             &RecoveryTask::TransformDiscovery,
             &[run.input_node],
             execution_work,
-        )? || !self.check_output(
-            run.candidate,
-            &RecoveryTask::TransformDiscovery,
-            &[run.input_node],
-            run.input_length,
         )? {
             return Ok(XorStage::Exhausted);
         }
@@ -260,6 +255,30 @@ impl Executor<'_> {
             XorStage::Skipped => return Ok(XorStage::Skipped),
             XorStage::Exhausted => return Ok(XorStage::Exhausted),
         };
+        // Bound total retained XOR output: report + per-proposal raw, normalized, and byte-array receipts
+        let per_proposal_bytes = projections
+            .total_bytes
+            .checked_mul(10)
+            .and_then(|bytes| {
+                projections
+                    .values
+                    .len()
+                    .checked_mul(128)
+                    .and_then(|overhead| bytes.checked_add(overhead))
+            })
+            .ok_or(RecoveryError::InvariantFailure)?;
+        let requested_output_bytes = per_proposal_bytes
+            .checked_mul(report.proposals.len())
+            .and_then(|bytes| bytes.checked_add(encoded.bytes.len()))
+            .ok_or(RecoveryError::InvariantFailure)?;
+        if !self.check_output(
+            run.candidate,
+            &RecoveryTask::TransformDiscovery,
+            &[run.input_node],
+            requested_output_bytes,
+        )? {
+            return Ok(XorStage::Exhausted);
+        }
         let limits = self.policy.derivation_limits;
         let result = self.case_transaction(|case| {
             retain_xor_messages(

@@ -10,6 +10,8 @@ pub(super) fn executor(executor: &Executor<'_>) -> Result<(), RecoveryError> {
         || executor.record_phase_work_charged > executor.policy.record_phase_work_limit
         || executor.record_schema_associations_charged
             > executor.policy.resources.max_pending_origin_links
+        || executor.pending_record_assembly_count > executor.policy.resources.max_candidates
+        || executor.pending_record_suffixes.len() > executor.policy.resources.max_candidates
         || executor
             .validated_artifacts
             .iter()
@@ -73,4 +75,26 @@ pub(super) fn executor(executor: &Executor<'_>) -> Result<(), RecoveryError> {
         }
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod regression_tests {
+    use super::executor as validate_executor;
+    use crate::workbench::recovery_executor::{RecoveryPlan, normal_policy, runner::new_executor};
+    use l2_workbench::{evidence::Case, recovery::RecoveryError};
+
+    #[test]
+    fn validate_executor_rejects_pending_record_assembly_count_over_limit()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let mut case = Case::new();
+        let plan = RecoveryPlan::default();
+        let policy = normal_policy(&case)?;
+        let mut executor = new_executor(&mut case, &plan, policy, true, None, None)?;
+        executor.pending_record_assembly_count = executor.policy.resources.max_candidates + 1;
+        assert_eq!(
+            validate_executor(&executor),
+            Err(RecoveryError::InvalidCheckpoint)
+        );
+        Ok(())
+    }
 }

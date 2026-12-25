@@ -51,7 +51,8 @@ use l2_workbench::{
 };
 use record_gate::{AcceptedRecordSchema, GateStatus, SchemaOffsetScope};
 use serde_json::Value;
-use std::collections::{BTreeSet, HashSet};
+use sha2::{Digest, Sha256};
+use std::collections::{HashMap, HashSet};
 
 const REPORT_KIND: &str = "recovery_relational_transform_report";
 const REPORT_VERSION: u16 = 2;
@@ -160,8 +161,8 @@ struct SampleCohort {
     incomplete_sessions: HashSet<u64>,
     #[serde(with = "crate::workbench::recovery_executor::checkpoint::collections::hash_set")]
     omitted_sample_ids: HashSet<u64>,
-    scheduled_sample_count: usize,
-    completed_sample_count: usize,
+    scheduled_active_digest: Option<[u8; 32]>,
+    completed_active_digest: Option<[u8; 32]>,
     evidence_limit_reported: bool,
     omitted_sessions: usize,
     omitted_samples: usize,
@@ -184,18 +185,41 @@ impl SampleCohort {
             .filter(|sample| !self.incomplete_sessions.contains(&sample.context.session))
     }
 
-    fn active_session_ids(&self) -> Result<HashSet<u64>, RecoveryExecutionError> {
-        let mut sessions = HashSet::new();
-        for sample in self.active_samples() {
-            if !sessions.contains(&sample.context.session) {
-                sessions.try_reserve(1).map_err(|source| {
-                    operational("relational session index allocation failed", source)
-                })?;
-                sessions.insert(sample.context.session);
-            }
-        }
-        Ok(sessions)
+    fn sorted_active_samples(&self) -> Vec<StoredSample> {
+        let mut active = self.active_samples().cloned().collect::<Vec<_>>();
+        active.sort_by_key(|sample| {
+            (
+                sample.context.session,
+                sample.stream_offset,
+                sample.context.direction,
+                sample.node_id,
+            )
+        });
+        active
     }
+}
+
+fn active_node_id_digest(node_ids: &[u64]) -> Option<[u8; 32]> {
+    if node_ids.is_empty() {
+        return None;
+    }
+    let mut hasher = Sha256::new();
+    for &node_id in node_ids {
+        hasher.update(node_id.to_le_bytes());
+    }
+    Some(hasher.finalize().into())
+}
+
+fn count_sorted_sessions(samples: &[StoredSample]) -> usize {
+    let mut count = 0_usize;
+    let mut previous = None;
+    for sample in samples {
+        if previous != Some(sample.context.session) {
+            count += 1;
+            previous = Some(sample.context.session);
+        }
+    }
+    count
 }
 
 #[derive(Default, serde::Serialize, serde::Deserialize)]
@@ -357,6 +381,8 @@ struct RetainedRelationalRule {
     outputs: Vec<AppliedOutput>,
     decoded_frames: Vec<DecodedFrameOutput>,
     accepted_schema: Option<AcceptedRecordSchema>,
+    decoded_alias: Option<application::DecodedAliasKey>,
+    aggregate_aliases: Vec<(Vec<u64>, String)>,
 }
 
 struct CommittedRelationalOutputs {
@@ -401,8 +427,15 @@ impl Executor<'_> {
             .try_reserve(self.relational_samples.incremental_cohorts.len())
             .map_err(|source| operational("relational omission allocation failed", source))?;
         for cohort in &mut self.relational_samples.incremental_cohorts {
-            let sample_count = cohort.active_samples().count();
-            if sample_count <= cohort.completed_sample_count || cohort.evidence_limit_reported {
+            if cohort.evidence_limit_reported {
+                continue;
+            }
+            let active = cohort.sorted_active_samples();
+            let mut node_ids =
+                reserve_exact(active.len(), "relational omission allocation failed")?;
+            node_ids.extend(active.iter().map(|sample| sample.node_id));
+            let active_digest = active_node_id_digest(&node_ids);
+            if active_digest.is_none() || active_digest == cohort.completed_active_digest {
                 continue;
             }
             let source_id = cohort
@@ -411,7 +444,7 @@ impl Executor<'_> {
                 .ok_or(RecoveryError::InvariantFailure)?
                 .source_id
                 .clone();
-            let sessions_available = cohort.active_session_ids()?.len();
+            let sessions_available = count_sorted_sessions(&active);
             self.omissions
                 .push(RecoveryOmission::RelationalTransformAnalysis {
                     source_id,
@@ -480,54 +513,45 @@ impl Executor<'_> {
             RelationalLane::Incremental => RecoveryTask::RelationalTransformDiscoveryIncremental,
         };
         for cohort_index in 0..self.relational_samples.cohorts(lane).len() {
-            let (sample_node_ids, context) = {
+            let Some((active_digest, context)) = ({
                 let cohort = self
                     .relational_samples
                     .cohorts_mut(lane)
                     .get_mut(cohort_index)
                     .ok_or(RecoveryError::InvariantFailure)?;
                 let key = cohort.key.clone().ok_or(RecoveryError::InvariantFailure)?;
-                let mut active = cohort.active_samples().cloned().collect::<Vec<_>>();
-                active.sort_by_key(|sample| {
-                    (
-                        sample.context.session,
-                        sample.stream_offset,
-                        sample.context.direction,
-                        sample.node_id,
-                    )
-                });
-                if active.len() <= cohort.scheduled_sample_count {
-                    continue;
-                }
-                let mut node_ids = Vec::new();
-                node_ids
-                    .try_reserve_exact(active.len())
-                    .map_err(|source| operational("relational input allocation failed", source))?;
+                let active = cohort.sorted_active_samples();
+                let mut node_ids =
+                    reserve_exact(active.len(), "relational input allocation failed")?;
                 node_ids.extend(active.iter().map(|sample| sample.node_id));
-                let sessions_available = active
-                    .iter()
-                    .map(|sample| sample.context.session)
-                    .collect::<BTreeSet<_>>()
-                    .len();
-                cohort.scheduled_sample_count = active.len();
-                (
-                    node_ids.clone(),
-                    RelationalDiscoveryContext {
-                        lane,
-                        key,
-                        sample_node_ids: node_ids,
-                        samples: active,
-                        sessions_available,
-                        omitted_sessions: cohort.omitted_sessions,
-                        omitted_samples: cohort.omitted_samples,
-                        source_eligibility_omissions: cohort.source_eligibility_omissions,
-                        input_coverage_complete: cohort.input_coverage_complete,
-                    },
-                )
+                let active_digest = active_node_id_digest(&node_ids);
+                if active_digest.is_none() || active_digest == cohort.scheduled_active_digest {
+                    None
+                } else {
+                    let sessions_available = count_sorted_sessions(&active);
+                    Some((
+                        active_digest,
+                        RelationalDiscoveryContext {
+                            lane,
+                            key,
+                            sample_node_ids: node_ids,
+                            samples: active,
+                            sessions_available,
+                            omitted_sessions: cohort.omitted_sessions,
+                            omitted_samples: cohort.omitted_samples,
+                            source_eligibility_omissions: cohort.source_eligibility_omissions,
+                            input_coverage_complete: cohort.input_coverage_complete,
+                        },
+                    ))
+                }
+            }) else {
+                continue;
             };
-            let result =
-                self.coordinator
-                    .enqueue_nodes(self.case, &sample_node_ids, task.clone())?;
+            let result = self.coordinator.enqueue_nodes(
+                self.case,
+                &context.sample_node_ids,
+                task.clone(),
+            )?;
             let candidate_id = match &result {
                 EnqueueOutcome::Queued(id)
                 | EnqueueOutcome::Merged(id)
@@ -535,8 +559,14 @@ impl Executor<'_> {
                 | EnqueueOutcome::CycleSkipped { candidate_id: id } => Some(*id),
                 EnqueueOutcome::ResourceExhausted { .. } => None,
             };
-            self.record_enqueue(result, &task, &sample_node_ids)?;
+            self.record_enqueue(result, &task, &context.sample_node_ids)?;
             if let Some(candidate_id) = candidate_id {
+                // Record scheduled state only after the coordinator actually admits the cohort
+                self.relational_samples
+                    .cohorts_mut(lane)
+                    .get_mut(cohort_index)
+                    .ok_or(RecoveryError::InvariantFailure)?
+                    .scheduled_active_digest = active_digest;
                 let contexts = self.relational_discoveries.entry(candidate_id).or_default();
                 if !contexts.iter().any(|existing| {
                     existing.key == context.key
@@ -547,8 +577,8 @@ impl Executor<'_> {
                     })?;
                     contexts.push(context);
                 }
+                scheduled_any = true;
             }
-            scheduled_any = true;
         }
         Ok(scheduled_any)
     }
@@ -683,9 +713,8 @@ impl Executor<'_> {
                 .iter_mut()
                 .find(|stored| stored.key.as_ref() == Some(&cohort.context.key))
             {
-                stored.completed_sample_count = stored
-                    .completed_sample_count
-                    .max(cohort.context.samples.len());
+                stored.completed_active_digest =
+                    active_node_id_digest(&cohort.context.sample_node_ids);
             }
             if let Some(history) = self.relational_samples.histories.published_history(
                 &cohort.context,
@@ -713,6 +742,7 @@ impl Executor<'_> {
                 && cohort.context.input_coverage_complete
                 && cohort.context.omitted_sessions == 0
                 && cohort.context.omitted_samples == 0
+                && cohort.context.source_eligibility_omissions == 0
                 && cohort.reason.is_none()
             {
                 continue;
@@ -762,6 +792,7 @@ fn prepared_output_bytes(
         .ok_or_else(|| invalid_policy("relational output byte count overflowed"))
 }
 
+#[cfg(test)]
 fn admit_sample_views(
     case: &l2_workbench::evidence::Case,
     normal: Option<&mut SampleCohort>,
@@ -793,6 +824,78 @@ fn admit_sample_views(
     Ok(())
 }
 
+struct ActiveCohortAccounting {
+    existing_ids: HashSet<u64>,
+    // Track per-session (sample_count, byte_count) for active sessions in O(1) per incoming group
+    active_sessions: HashMap<u64, (usize, usize)>,
+    active_byte_count: usize,
+}
+
+impl ActiveCohortAccounting {
+    fn from_cohort(
+        case: &l2_workbench::evidence::Case,
+        cohort: &SampleCohort,
+        incoming_len: usize,
+        lane: RelationalLane,
+    ) -> Result<Self, RecoveryExecutionError> {
+        let mut existing_ids = HashSet::new();
+        existing_ids
+            .try_reserve(
+                cohort
+                    .samples
+                    .len()
+                    .saturating_add(cohort.omitted_sample_ids.len())
+                    .saturating_add(if matches!(lane, RelationalLane::Incremental) {
+                        incoming_len
+                    } else {
+                        0
+                    }),
+            )
+            .map_err(|source| operational("relational sample index allocation failed", source))?;
+        let mut active_sessions = HashMap::<u64, (usize, usize)>::new();
+        let mut active_byte_count = 0_usize;
+        for sample in &cohort.samples {
+            existing_ids.insert(sample.node_id);
+            if !cohort.incomplete_sessions.contains(&sample.context.session) {
+                let bytes = sample_blob_len(case, sample.node_id)
+                    .ok_or_else(|| invalid_policy("relational cohort byte count overflowed"))?;
+                active_byte_count = active_byte_count
+                    .checked_add(bytes)
+                    .ok_or_else(|| invalid_policy("relational cohort byte count overflowed"))?;
+                if !active_sessions.contains_key(&sample.context.session) {
+                    active_sessions.try_reserve(1).map_err(|source| {
+                        operational("relational session index allocation failed", source)
+                    })?;
+                }
+                let entry = active_sessions
+                    .entry(sample.context.session)
+                    .or_insert((0, 0));
+                entry.0 = entry
+                    .0
+                    .checked_add(1)
+                    .ok_or_else(|| invalid_policy("relational session sample count overflowed"))?;
+                entry.1 = entry
+                    .1
+                    .checked_add(bytes)
+                    .ok_or_else(|| invalid_policy("relational session byte count overflowed"))?;
+            }
+        }
+        existing_ids.extend(cohort.omitted_sample_ids.iter().copied());
+        Ok(Self {
+            existing_ids,
+            active_sessions,
+            active_byte_count,
+        })
+    }
+}
+
+fn sample_blob_len(case: &l2_workbench::evidence::Case, node_id: u64) -> Option<usize> {
+    case.node(node_id)
+        .and_then(|node| node.blob.as_deref())
+        .and_then(|blob_id| case.blob(blob_id))
+        .map(|blob| blob.bytes.len())
+}
+
 fn append_framed_samples(
     case: &l2_workbench::evidence::Case,
     cohort: &mut SampleCohort,
@@ -800,22 +903,7 @@ fn append_framed_samples(
     limits: l2_workbench::protocol::RelationalTransformLimits,
     lane: RelationalLane,
 ) -> Result<(), RecoveryExecutionError> {
-    let mut existing_ids = HashSet::new();
-    existing_ids
-        .try_reserve(
-            cohort
-                .samples
-                .len()
-                .saturating_add(cohort.omitted_sample_ids.len())
-                .saturating_add(if matches!(lane, RelationalLane::Incremental) {
-                    incoming.len()
-                } else {
-                    0
-                }),
-        )
-        .map_err(|source| operational("relational sample index allocation failed", source))?;
-    existing_ids.extend(cohort.samples.iter().map(|sample| sample.node_id));
-    existing_ids.extend(cohort.omitted_sample_ids.iter().copied());
+    let mut accounting = ActiveCohortAccounting::from_cohort(case, cohort, incoming.len(), lane)?;
 
     // Keep session groups intact so partial input cannot enter a searchable cohort
     let mut cursor = 0_usize;
@@ -835,36 +923,21 @@ fn append_framed_samples(
         let session_samples = incoming
             .get(cursor..end)
             .ok_or(RecoveryError::InvariantFailure)?;
-        append_framed_session(
-            case,
-            cohort,
-            session_samples,
-            &mut existing_ids,
-            limits,
-            lane,
-        )?;
+        append_framed_session(case, cohort, session_samples, &mut accounting, limits, lane)?;
         cursor = end;
     }
     Ok(())
 }
 
-fn append_framed_session(
-    case: &l2_workbench::evidence::Case,
-    cohort: &mut SampleCohort,
+fn collect_new_session_samples(
     incoming: &[StoredSample],
     existing_ids: &mut HashSet<u64>,
-    limits: l2_workbench::protocol::RelationalTransformLimits,
     lane: RelationalLane,
-) -> Result<(), RecoveryExecutionError> {
-    let session_id = incoming
-        .first()
-        .ok_or(RecoveryError::InvariantFailure)?
-        .context
-        .session;
-    let mut new_samples = Vec::new();
-    new_samples
-        .try_reserve_exact(incoming.len())
-        .map_err(|source| operational("relational session sample allocation failed", source))?;
+) -> Result<Vec<StoredSample>, RecoveryExecutionError> {
+    let mut new_samples = reserve_exact(
+        incoming.len(),
+        "relational session sample allocation failed",
+    )?;
     for sample in incoming {
         if existing_ids.insert(sample.node_id) {
             let copied = match lane {
@@ -878,21 +951,89 @@ fn append_framed_session(
             new_samples.push(copied);
         }
     }
+    Ok(new_samples)
+}
+
+fn append_framed_session(
+    case: &l2_workbench::evidence::Case,
+    cohort: &mut SampleCohort,
+    incoming: &[StoredSample],
+    accounting: &mut ActiveCohortAccounting,
+    limits: l2_workbench::protocol::RelationalTransformLimits,
+    lane: RelationalLane,
+) -> Result<(), RecoveryExecutionError> {
+    let session_id = incoming
+        .first()
+        .ok_or(RecoveryError::InvariantFailure)?
+        .context
+        .session;
+    let new_samples = collect_new_session_samples(incoming, &mut accounting.existing_ids, lane)?;
     if new_samples.is_empty() {
         return Ok(());
     }
 
-    let (exceeds_limits, existing_session_samples) =
-        session_exceeds_limits(case, cohort, session_id, &new_samples, limits)?;
+    let (existing_session_samples, existing_session_bytes) = accounting
+        .active_sessions
+        .get(&session_id)
+        .copied()
+        .unwrap_or((0, 0));
+    let mut new_session_bytes = 0_usize;
+    let mut record_too_large = false;
+    for sample in &new_samples {
+        let Some(bytes) = sample_blob_len(case, sample.node_id) else {
+            return Err(invalid_policy("relational session byte count overflowed"));
+        };
+        new_session_bytes = new_session_bytes
+            .checked_add(bytes)
+            .ok_or_else(|| invalid_policy("relational session byte count overflowed"))?;
+        record_too_large |= bytes > limits.max_record_bytes;
+    }
+    let next_sample_count = existing_session_samples
+        .checked_add(new_samples.len())
+        .ok_or_else(|| invalid_policy("relational session sample count overflowed"))?;
+    let next_session_bytes = existing_session_bytes
+        .checked_add(new_session_bytes)
+        .ok_or_else(|| invalid_policy("relational session byte count overflowed"))?;
+    let new_session_count = accounting
+        .active_sessions
+        .len()
+        .checked_add(usize::from(
+            !accounting.active_sessions.contains_key(&session_id),
+        ))
+        .ok_or_else(|| invalid_policy("relational session count overflowed"))?;
+    let next_total_bytes = accounting
+        .active_byte_count
+        .checked_add(new_session_bytes)
+        .ok_or_else(|| invalid_policy("relational cohort byte count overflowed"))?;
+    let exceeds_limits = cohort.incomplete_sessions.contains(&session_id)
+        || next_sample_count > limits.max_records_per_session
+        || next_session_bytes > limits.max_total_bytes
+        || new_session_count > limits.max_sessions
+        || next_total_bytes > limits.max_total_bytes
+        || record_too_large;
     if exceeds_limits {
         record_omitted_session(cohort, session_id, &new_samples, existing_session_samples)?;
+        if let Some((_, removed_bytes)) = accounting.active_sessions.remove(&session_id) {
+            accounting.active_byte_count =
+                accounting.active_byte_count.saturating_sub(removed_bytes);
+        }
         return Ok(());
     }
     cohort
         .samples
         .try_reserve(new_samples.len())
         .map_err(|source| operational("relational cohort sample allocation failed", source))?;
+    if !accounting.active_sessions.contains_key(&session_id) {
+        accounting
+            .active_sessions
+            .try_reserve(1)
+            .map_err(|source| operational("relational session index allocation failed", source))?;
+    }
     cohort.samples.extend(new_samples);
+    accounting
+        .active_sessions
+        .insert(session_id, (next_sample_count, next_session_bytes));
+    accounting.active_byte_count = next_total_bytes;
     Ok(())
 }
 
@@ -914,57 +1055,6 @@ fn try_clone_stored_sample(
     })
 }
 
-fn session_exceeds_limits(
-    case: &l2_workbench::evidence::Case,
-    cohort: &SampleCohort,
-    session_id: u64,
-    new_samples: &[StoredSample],
-    limits: l2_workbench::protocol::RelationalTransformLimits,
-) -> Result<(bool, usize), RecoveryExecutionError> {
-    let existing_session_samples = cohort
-        .samples
-        .iter()
-        .filter(|sample| sample.context.session == session_id)
-        .count();
-    let existing_session_bytes = sample_bytes_for_session(case, &cohort.samples, session_id)?;
-    let new_session_bytes = sample_bytes_for_session(case, new_samples, session_id)?;
-    let next_sample_count = existing_session_samples
-        .checked_add(new_samples.len())
-        .ok_or_else(|| invalid_policy("relational session sample count overflowed"))?;
-    let next_session_bytes = existing_session_bytes
-        .checked_add(new_session_bytes)
-        .ok_or_else(|| invalid_policy("relational session byte count overflowed"))?;
-    let active_session_ids = cohort.active_session_ids()?;
-    let new_session_count = active_session_ids
-        .len()
-        .checked_add(usize::from(!active_session_ids.contains(&session_id)))
-        .ok_or_else(|| invalid_policy("relational session count overflowed"))?;
-    let active_byte_count = cohort
-        .active_samples()
-        .try_fold(0_usize, |total, sample| {
-            case.node(sample.node_id)
-                .and_then(|node| node.blob.as_deref())
-                .and_then(|blob_id| case.blob(blob_id))
-                .and_then(|blob| total.checked_add(blob.bytes.len()))
-        })
-        .ok_or_else(|| invalid_policy("relational cohort byte count overflowed"))?;
-    let next_total_bytes = active_byte_count
-        .checked_add(new_session_bytes)
-        .ok_or_else(|| invalid_policy("relational cohort byte count overflowed"))?;
-    let exceeds_limits = cohort.incomplete_sessions.contains(&session_id)
-        || next_sample_count > limits.max_records_per_session
-        || next_session_bytes > limits.max_total_bytes
-        || new_session_count > limits.max_sessions
-        || next_total_bytes > limits.max_total_bytes
-        || new_samples.iter().any(|sample| {
-            case.node(sample.node_id)
-                .and_then(|node| node.blob.as_deref())
-                .and_then(|blob_id| case.blob(blob_id))
-                .is_none_or(|blob| blob.bytes.len() > limits.max_record_bytes)
-        });
-    Ok((exceeds_limits, existing_session_samples))
-}
-
 fn record_omitted_session(
     cohort: &mut SampleCohort,
     session_id: u64,
@@ -976,12 +1066,10 @@ fn record_omitted_session(
         .try_reserve(1)
         .map_err(|source| operational("relational session omission allocation failed", source))?;
     let first_omission = cohort.incomplete_sessions.insert(session_id);
-    let mut prior_session_ids = Vec::new();
-    prior_session_ids
-        .try_reserve_exact(existing_session_samples)
-        .map_err(|source| {
-            operational("relational omitted sample index allocation failed", source)
-        })?;
+    let mut prior_session_ids = reserve_exact(
+        existing_session_samples,
+        "relational omitted sample index allocation failed",
+    )?;
     prior_session_ids.extend(
         cohort
             .samples
@@ -1017,21 +1105,44 @@ fn record_omitted_session(
     Ok(())
 }
 
-fn sample_bytes_for_session(
-    case: &l2_workbench::evidence::Case,
-    samples: &[StoredSample],
-    session_id: u64,
-) -> Result<usize, RecoveryExecutionError> {
-    samples
-        .iter()
-        .filter(|sample| sample.context.session == session_id)
-        .try_fold(0_usize, |total, sample| {
-            case.node(sample.node_id)
-                .and_then(|node| node.blob.as_deref())
-                .and_then(|blob_id| case.blob(blob_id))
-                .and_then(|blob| total.checked_add(blob.bytes.len()))
-        })
-        .ok_or_else(|| invalid_policy("relational session byte count overflowed"))
+fn reserve_exact<T>(len: usize, message: &'static str) -> Result<Vec<T>, RecoveryExecutionError> {
+    let mut values = Vec::new();
+    values
+        .try_reserve_exact(len)
+        .map_err(|source| operational(message, source))?;
+    Ok(values)
+}
+
+fn check_cancelled(job: Option<&l2_workbench::job::Job>) -> Result<(), RecoveryExecutionError> {
+    if let Some(job) = job {
+        job.check_cancelled()?;
+    }
+    Ok(())
+}
+
+fn reserve_executor_memory(
+    memory: &l2_workbench::job::MemoryBudget,
+    bytes: usize,
+    message: &'static str,
+) -> Result<l2_workbench::job::MemoryLease, RecoveryExecutionError> {
+    let bytes = u64::try_from(bytes).map_err(|_| RecoveryError::InvalidCheckpoint)?;
+    memory
+        .try_reserve(l2_workbench::job::MemoryClass::Executor, bytes)
+        .map_err(|error| operational(message, error))
+}
+
+fn charge_verification(
+    work: &mut l2_workbench::protocol::RelationalRestoreBudget,
+    bytes: usize,
+    message: &'static str,
+) -> Result<(), RecoveryExecutionError> {
+    if !work.try_charge_verification(bytes) {
+        return Err(operational(
+            message,
+            l2_workbench::protocol::RelationalCursorError::<std::convert::Infallible>::RestoreWorkLimit,
+        ));
+    }
+    Ok(())
 }
 
 fn checked_output_sha256<'a>(
@@ -1088,5 +1199,97 @@ impl std::fmt::Display for RelationalRecoveryError {
 impl std::error::Error for RelationalRecoveryError {
     fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
         Some(self.source.as_ref())
+    }
+}
+
+#[cfg(test)]
+fn regression_frame(session: u64, bytes: Vec<u8>) -> DecodedFrameOutput {
+    DecodedFrameOutput {
+        context: MessageContext {
+            source: "source".to_owned(),
+            scope: "scope".to_owned(),
+            session,
+            direction: l2_workbench::protocol::Direction::FirstToSecond,
+        },
+        input_node_id: session,
+        seed_sample: session,
+        session_order: session,
+        transformed_output_sha256: l2_workbench::sha256(&bytes),
+        direction_node_id: session,
+        episode_node_id: session,
+        stream_offset: 0,
+        candidate_index: 0,
+        parser_format: l2_workbench::artifact::ArtifactValidationFormat::Png,
+        expected_session_orders: vec![session],
+        payload_range: l2_workbench::protocol::ByteRange {
+            start: 0,
+            end: bytes.len(),
+        },
+        preserved_header_end: None,
+        bytes,
+    }
+}
+
+#[cfg(test)]
+mod regression_tests {
+    use super::scheduler_tests::{add_cohort_views, simple_cohort};
+    use super::*;
+    use crate::workbench::recovery_executor::{RecoveryPlan, normal_policy, test_support};
+    use std::error::Error;
+
+    type TestResult = Result<(), Box<dyn Error>>;
+
+    #[test]
+    fn changed_active_membership_with_equal_count_is_rescheduled() -> TestResult {
+        let mut case = l2_workbench::evidence::Case::new();
+        let (key, samples) = simple_cohort(&mut case, 1)?;
+        let node = case.add_bytes_node("frame", &[1, 3, 0xa5, 0x5a], Vec::new(), Value::Null)?;
+        let mut replacement = samples.first().ok_or("missing sample")?.clone();
+        replacement.node_id = node;
+        replacement.context.session = 3;
+        replacement.session_order = 3;
+        let plan = RecoveryPlan::default();
+        let policy = normal_policy(&case)?;
+        let mut executor = test_support::build_executor(&mut case, &plan, &policy)?;
+        add_cohort_views(&mut executor, key, &samples, &samples);
+        assert!(executor.flush_relational_cohorts(RelationalLane::Normal)?);
+        assert!(!executor.flush_relational_cohorts(RelationalLane::Normal)?);
+        // One session drops out and a new one arrives, keeping the active count at two
+        let cohort = executor
+            .relational_samples
+            .cohorts
+            .first_mut()
+            .ok_or("missing cohort")?;
+        cohort.incomplete_sessions.insert(1);
+        cohort.samples.push(replacement);
+        assert!(executor.flush_relational_cohorts(RelationalLane::Normal)?);
+        Ok(())
+    }
+
+    #[test]
+    fn sorted_session_count_matches_distinct_sessions() {
+        let sample = |session| StoredSample {
+            node_id: session,
+            context: MessageContext {
+                source: String::new(),
+                scope: String::new(),
+                session,
+                direction: l2_workbench::protocol::Direction::FirstToSecond,
+            },
+            session_order: session,
+            direction_node_id: 0,
+            episode_node_id: 0,
+            stream_offset: 0,
+        };
+        assert_eq!(count_sorted_sessions(&[]), 0);
+        assert_eq!(
+            count_sorted_sessions(&[sample(1), sample(1), sample(2), sample(4)]),
+            3
+        );
+        assert_eq!(active_node_id_digest(&[]), None);
+        assert_ne!(
+            active_node_id_digest(&[1, 2]),
+            active_node_id_digest(&[2, 3])
+        );
     }
 }

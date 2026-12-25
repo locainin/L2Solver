@@ -32,9 +32,7 @@ pub(super) fn add_limited(
     }
     // Reuse the retained output blob instead of copying derived bytes into each finding
     let input_blob = case
-        .nodes()
-        .iter()
-        .find(|node| node.id == input_node)
+        .node(input_node)
         .and_then(|node| node.blob.clone())
         .ok_or("signature input node has no retained byte blob")?;
     let total = report.matches.len();

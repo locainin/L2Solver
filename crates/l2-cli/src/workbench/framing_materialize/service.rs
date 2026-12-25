@@ -54,12 +54,13 @@ struct Selection {
     mappings: Vec<ByteMapping>,
 }
 
-/// Exact selected boundaries and output size before frame evidence is committed
+/// Exact output size and verified provenance before frame evidence is committed
 pub(in crate::workbench) struct PreparedFraming {
     input_node: u64,
     selection: Selection,
     rule: FramingKind,
     basis: FramingSelectionBasis,
+    verified_report_blob: Option<String>,
     output_bytes: usize,
 }
 
@@ -129,7 +130,7 @@ pub(in crate::workbench) fn prepare_recovery_with_basis(
     rule: &FramingKind,
     basis: FramingSelectionBasis,
 ) -> Result<PreparedFraming, Box<dyn Error>> {
-    validate_selection_basis(case, basis)?;
+    let verified_report_blob = validate_selection_basis(case, basis)?;
     let selection = select_input(case, input_node)?;
     let mut output_bytes = 0_usize;
     for boundary in protocol::frame_boundaries(&selection.input_bytes, rule) {
@@ -149,6 +150,7 @@ pub(in crate::workbench) fn prepare_recovery_with_basis(
         selection,
         rule: rule.clone(),
         basis,
+        verified_report_blob,
         output_bytes,
     })
 }
@@ -163,10 +165,22 @@ pub(in crate::workbench) fn commit_recovery(
         selection,
         rule,
         basis,
+        verified_report_blob,
         ..
     } = prepared;
     case.transaction(|case| {
-        validate_selection_basis(case, basis)?;
+        if let Some(report_node_id) = basis.report_node() {
+            // Skip re-parsing the discovery JSON when the report node still references the verified blob
+            let unchanged = verified_report_blob.as_deref().is_some_and(|blob| {
+                case.node(report_node_id).is_some_and(|node| {
+                    node.kind == "recovery_framing_discovery_report"
+                        && node.blob.as_deref() == Some(blob)
+                })
+            });
+            if !unchanged {
+                validate_selection_basis(case, basis)?;
+            }
+        }
         let materialized = materialize(case, input_node, &selection, &rule)?;
         let receipt_node = add_receipt(case, input_node, &selection, &rule, basis, &materialized)?;
         link_receipt(case, input_node, receipt_node, basis, &materialized)?;
@@ -188,14 +202,21 @@ fn add_receipt(
     basis: FramingSelectionBasis,
     materialized: &MaterializedFrames,
 ) -> Result<u64, Box<dyn Error>> {
-    let input_sha256 = l2_workbench::sha256(&selection.input_bytes);
+    // Reuse the content-addressed blob digest instead of re-hashing the input bytes
+    let owned_digest;
+    let input_sha256 = if let Some(digest) = selection.input_blob.strip_prefix("sha256:") {
+        digest
+    } else {
+        owned_digest = l2_workbench::sha256(&selection.input_bytes);
+        &owned_digest
+    };
     let receipt = FramingReceipt {
         schema_version: FRAME_SCHEMA_VERSION,
         input_node,
         input_kind: &selection.input_kind,
         input_blob: &selection.input_blob,
         input_length: selection.input_bytes.len(),
-        input_sha256: &input_sha256,
+        input_sha256,
         framing_rule: rule,
         selection_basis: basis,
         status: materialized.status,
@@ -304,12 +325,24 @@ fn materialize(
         match boundary {
             FrameBoundary::Frame(range) => {
                 let frame_index = result.nodes.len();
-                let frame = add_frame(case, &context, range, frame_index, &mut cursor)?;
+                let frame = add_segment(
+                    case,
+                    &context,
+                    range,
+                    SegmentKind::Frame { frame_index },
+                    &mut cursor,
+                )?;
                 result.nodes.try_reserve(1)?;
                 result.nodes.push(frame);
             }
             FrameBoundary::Tail { range, status } => {
-                result.tail_node = Some(add_tail(case, &context, range, status, &mut cursor)?);
+                result.tail_node = Some(add_segment(
+                    case,
+                    &context,
+                    range,
+                    SegmentKind::Tail { status },
+                    &mut cursor,
+                )?);
                 result.status = status;
                 result.trailing = Some(range);
             }
@@ -318,69 +351,60 @@ fn materialize(
     Ok(result)
 }
 
-fn add_frame(
-    case: &mut Case,
-    context: &MaterializationContext<'_>,
-    range: ByteRange,
-    frame_index: usize,
-    cursor: &mut Option<CheckedByteMappingCursor<'_>>,
-) -> Result<u64, Box<dyn Error>> {
-    let bytes = byte_range(&context.selection.input_bytes, range)?;
-    let mappings = clip_mappings(&context.selection.mappings, cursor, range.start..range.end)?;
-    let frame = case.add_mapped_bytes_node(
-        "custom_protocol_frame",
-        bytes,
-        &mappings,
-        json!({
-            "framing_schema_version":FRAME_SCHEMA_VERSION,
-            "input_node":context.input_node,
-            "frame_index":frame_index,
-            "stream_start":range.start,
-            "stream_end":range.end,
-            "sha256":l2_workbench::sha256(bytes),
-        }),
-    )?;
-    case.add_edge(Edge {
-        from: context.input_node,
-        to: frame,
-        relation: "candidate_framed_as".to_owned(),
-        status: EvidenceStatus::Hypothesis,
-        reason: FRAMED_REASON.to_owned(),
-    })?;
-    Ok(frame)
+#[derive(Clone, Copy)]
+enum SegmentKind {
+    Frame { frame_index: usize },
+    Tail { status: BoundaryStatus },
 }
 
-fn add_tail(
+fn add_segment(
     case: &mut Case,
     context: &MaterializationContext<'_>,
     range: ByteRange,
-    status: BoundaryStatus,
+    segment: SegmentKind,
     cursor: &mut Option<CheckedByteMappingCursor<'_>>,
 ) -> Result<u64, Box<dyn Error>> {
     let bytes = byte_range(&context.selection.input_bytes, range)?;
     let mappings = clip_mappings(&context.selection.mappings, cursor, range.start..range.end)?;
-    let tail = case.add_mapped_bytes_node(
-        "custom_protocol_framing_tail",
-        bytes,
-        &mappings,
-        json!({
-            "framing_schema_version":FRAME_SCHEMA_VERSION,
-            "input_node":context.input_node,
-            "stream_start":range.start,
-            "stream_end":range.end,
-            "status":status,
-            "issue_offset":range.start,
-            "sha256":l2_workbench::sha256(bytes),
-        }),
-    )?;
+    let sha256 = l2_workbench::sha256(bytes);
+    let (node_kind, relation, reason, details) = match segment {
+        SegmentKind::Frame { frame_index } => (
+            "custom_protocol_frame",
+            "candidate_framed_as",
+            FRAMED_REASON,
+            json!({
+                "framing_schema_version":FRAME_SCHEMA_VERSION,
+                "input_node":context.input_node,
+                "frame_index":frame_index,
+                "stream_start":range.start,
+                "stream_end":range.end,
+                "sha256":sha256,
+            }),
+        ),
+        SegmentKind::Tail { status } => (
+            "custom_protocol_framing_tail",
+            "candidate_framing_tail",
+            TAIL_REASON,
+            json!({
+                "framing_schema_version":FRAME_SCHEMA_VERSION,
+                "input_node":context.input_node,
+                "stream_start":range.start,
+                "stream_end":range.end,
+                "status":status,
+                "issue_offset":range.start,
+                "sha256":sha256,
+            }),
+        ),
+    };
+    let node = case.add_mapped_bytes_node(node_kind, bytes, &mappings, details)?;
     case.add_edge(Edge {
         from: context.input_node,
-        to: tail,
-        relation: "candidate_framing_tail".to_owned(),
+        to: node,
+        relation: relation.to_owned(),
         status: EvidenceStatus::Hypothesis,
-        reason: TAIL_REASON.to_owned(),
+        reason: reason.to_owned(),
     })?;
-    Ok(tail)
+    Ok(node)
 }
 
 /// Read the exact stored range from a compact or legacy materialized frame
@@ -405,11 +429,12 @@ pub(in crate::workbench) fn frame_stream_range(details: &Value) -> Option<ByteRa
 fn validate_selection_basis(
     case: &Case,
     basis: FramingSelectionBasis,
-) -> Result<(), Box<dyn Error>> {
+) -> Result<Option<String>, Box<dyn Error>> {
     let Some(report_node) = basis.report_node() else {
-        return Ok(());
+        return Ok(None);
     };
-    retained_discovery_report(case, report_node).map(|_| ())
+    let (blob_id, _) = retained_discovery_report(case, report_node)?;
+    Ok(Some(blob_id))
 }
 
 /// Check caller-specified discovery provenance when the retained report includes candidates
@@ -418,7 +443,7 @@ pub(in crate::workbench) fn validate_cli_discovered_rule(
     report_node: u64,
     rule: &FramingKind,
 ) -> Result<(), Box<dyn Error>> {
-    let report = retained_discovery_report(case, report_node)?;
+    let (_, report) = retained_discovery_report(case, report_node)?;
     let selected_rule = serde_json::to_value(rule)?;
     let hypotheses = report
         .pointer("/bootstrap/hypotheses")
@@ -436,19 +461,19 @@ pub(in crate::workbench) fn validate_cli_discovered_rule(
 fn retained_discovery_report(
     case: &Case,
     report_node_id: u64,
-) -> Result<serde_json::Value, Box<dyn Error>> {
+) -> Result<(String, serde_json::Value), Box<dyn Error>> {
     let report_node = case
-        .nodes()
-        .iter()
-        .find(|node| node.id == report_node_id)
+        .node(report_node_id)
         .ok_or("selected framing discovery report is missing")?;
     if report_node.kind != "recovery_framing_discovery_report" {
         return Err("selected node is not a framing discovery report".into());
     }
-    let report_blob = report_node
+    let blob_id = report_node
         .blob
         .as_deref()
-        .and_then(|blob_id| case.blob(blob_id))
+        .ok_or("selected framing discovery report has no retained bytes")?;
+    let report_blob = case
+        .blob(blob_id)
         .ok_or("selected framing discovery report has no retained bytes")?;
     let report: serde_json::Value = serde_json::from_slice(&report_blob.bytes)?;
     let has_source_identity = report
@@ -464,7 +489,7 @@ fn retained_discovery_report(
     {
         return Err("selected framing discovery report has an unsupported schema".into());
     }
-    Ok(report)
+    Ok((blob_id.to_owned(), report))
 }
 
 fn clip_mappings(

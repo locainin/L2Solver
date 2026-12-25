@@ -472,13 +472,24 @@ fn validate_mapping_receipt(
     mappings: &[ByteMapping],
     input: &ValidatedArtifactInput<'_>,
 ) -> Result<(), Box<dyn Error>> {
+    const fn range_key(range: &SourceRange) -> (&str, Option<u64>, u64, u64) {
+        (
+            range.source.as_str(),
+            range.packet,
+            range.offset,
+            range.length,
+        )
+    }
+    let valid_ranges: std::collections::HashSet<(&str, Option<u64>, u64, u64)> =
+        input.input_node.ranges.iter().map(range_key).collect();
     for mapping in mappings {
         let length = usize::try_from(mapping.range.length)?;
         let end = mapping
             .offset
             .checked_add(length)
             .ok_or("byte mapping output range overflowed")?;
-        if end > input.input_blob.bytes.len() || !input.input_node.ranges.contains(&mapping.range) {
+        if end > input.input_blob.bytes.len() || !valid_ranges.contains(&range_key(&mapping.range))
+        {
             return Err("byte mapping receipt disagrees with its output node ranges".into());
         }
     }
@@ -835,9 +846,9 @@ fn artifact_source_projection<'a>(
     }
 }
 
-fn canonical_node(node: &Node, case: &Case) -> Result<serde_json::Value, Box<dyn Error>> {
-    let mut ranges = node.ranges.clone();
-    ranges.sort_by(|left, right| {
+fn sorted_ranges(ranges: &[SourceRange]) -> Vec<SourceRange> {
+    let mut sorted = ranges.to_vec();
+    sorted.sort_by(|left, right| {
         (&left.source, left.packet, left.offset, left.length).cmp(&(
             &right.source,
             right.packet,
@@ -845,6 +856,11 @@ fn canonical_node(node: &Node, case: &Case) -> Result<serde_json::Value, Box<dyn
             right.length,
         ))
     });
+    sorted
+}
+
+fn canonical_node(node: &Node, case: &Case) -> Result<serde_json::Value, Box<dyn Error>> {
+    let ranges = sorted_ranges(&node.ranges);
     let mut details = node.details.clone();
     canonicalize_node_references(&mut details, case)?;
     Ok(serde_json::json!({
@@ -944,15 +960,7 @@ fn is_optional_node_reference(key: &str) -> bool {
 }
 
 fn canonical_node_reference(node: &Node) -> serde_json::Value {
-    let mut ranges = node.ranges.clone();
-    ranges.sort_by(|left, right| {
-        (&left.source, left.packet, left.offset, left.length).cmp(&(
-            &right.source,
-            right.packet,
-            right.offset,
-            right.length,
-        ))
-    });
+    let ranges = sorted_ranges(&node.ranges);
     serde_json::json!({
         "kind": node.kind,
         "blob": node.blob,

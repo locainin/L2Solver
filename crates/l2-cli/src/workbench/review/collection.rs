@@ -1,4 +1,4 @@
-use super::super::{correlation, input, read_bounded};
+use super::super::{correlation, input, read_json};
 use crate::arguments::ReviewArgs;
 use l2_workbench::{
     carrier::discovery::{
@@ -32,10 +32,10 @@ pub(super) struct ReviewReport {
 
 pub(super) fn collect(args: &ReviewArgs) -> Result<ReviewReport, Box<dyn Error>> {
     let plan = if let Some(path) = &args.correlation_plan {
-        serde_json::from_slice(&read_bounded(
+        read_json(
             input::regular_no_follow(path)?,
             args.resources.max_plan_bytes.get(),
-        )?)?
+        )?
     } else {
         CorrelationPlan::default()
     };

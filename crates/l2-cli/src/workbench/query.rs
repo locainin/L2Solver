@@ -4,8 +4,8 @@ mod model;
 mod packets;
 mod presentation;
 
-use super::visit;
-use crate::{arguments::OutputFormat, output::BoundedWriter};
+use super::{try_admit_json_bytes, visit};
+use crate::arguments::OutputFormat;
 use l2_workbench::{
     evidence::{Case, Edge, MAX_LIMITATIONS, Source},
     query::{Selector, select},
@@ -96,14 +96,8 @@ impl Collection {
                 self.omitted_limitation_occurrences += 1;
             }
         }
-        // Index saved edges once per page and look up nodes directly through Case::node
-        let mut edges: HashMap<_, Vec<&Edge>> = HashMap::new();
-        for edge in case.edges() {
-            edges.entry(edge.from).or_default().push(edge);
-            if edge.from != edge.to {
-                edges.entry(edge.to).or_default().push(edge);
-            }
-        }
+        // Build the per-page edge index lazily only when a match can still be retained
+        let mut edges: Option<HashMap<u64, Vec<&Edge>>> = None;
         for evidence in select(case, selector) {
             if page.primary.is_some_and(|(first, last)| {
                 !evidence.packet_numbers.is_empty()
@@ -115,9 +109,11 @@ impl Collection {
                 continue;
             }
             self.matched_nodes += 1;
-            if self.matches.len() == maximum {
+            let remaining = max_report_bytes - self.bytes;
+            if self.matches.len() == maximum || remaining < 2 {
                 continue;
             }
+            let edge_index = edges.get_or_insert_with(|| index_edges(case));
             let node = case
                 .node(evidence.node_id)
                 .ok_or("query selected a missing saved node")?;
@@ -125,7 +121,7 @@ impl Collection {
                 page: page.path.map(str::to_owned),
                 blob: node.blob.clone(),
                 details: node.details.clone(),
-                relations: edges
+                relations: edge_index
                     .get(&node.id)
                     .into_iter()
                     .flatten()
@@ -134,22 +130,22 @@ impl Collection {
                 packet_filters: packets::filters(&evidence.source_ranges),
                 evidence,
             };
-            // Count JSON through the shared writer without allocating a second match document
-            let mut counter = BoundedWriter::named(
-                std::io::sink(),
-                max_report_bytes - self.bytes,
-                "query match",
-            );
-            match serde_json::to_writer(&mut counter, &result) {
-                Ok(()) => {
-                    self.bytes += counter.written();
-                    self.matches.push(result);
-                }
-                // The sink cannot fail; an I/O error means this match exceeded the byte budget
-                Err(error) if error.is_io() => {}
-                Err(error) => return Err(error.into()),
+            if let Some(written) = try_admit_json_bytes(&result, remaining, "query match")? {
+                self.bytes += written;
+                self.matches.push(result);
             }
         }
         Ok(())
     }
+}
+
+fn index_edges(case: &Case) -> HashMap<u64, Vec<&Edge>> {
+    let mut edges: HashMap<u64, Vec<&Edge>> = HashMap::new();
+    for edge in case.edges() {
+        edges.entry(edge.from).or_default().push(edge);
+        if edge.from != edge.to {
+            edges.entry(edge.to).or_default().push(edge);
+        }
+    }
+    edges
 }

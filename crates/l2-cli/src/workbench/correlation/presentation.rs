@@ -63,7 +63,9 @@ pub(super) fn html(
         output.write_all(b"</summary><ul>")?;
         for index in &group.event_indices {
             if let Some(event) = report.events.get(*index) {
-                write!(output, "<li><a href=\"#event-{}\">", event.identity)?;
+                output.write_all(b"<li><a href=\"#event-")?;
+                html_report::escaped(output, &event.identity)?;
+                output.write_all(b"\">")?;
                 html_report::escaped(output, &event_label(event))?;
                 output.write_all(b"</a></li>")?;
             }

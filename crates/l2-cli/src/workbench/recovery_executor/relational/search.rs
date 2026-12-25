@@ -1,13 +1,15 @@
 use super::super::{Executor, RecoveryExecutionError};
-use super::application::{CandidateApplication, DecodedFrameContext, decoded_payload_frames};
+use super::application::{
+    CandidateApplication, DecodedFrameContext, SampleIndex, decoded_payload_frames_indexed,
+};
 use super::history::RelationalReplayHistories;
 use super::record_gate::SchemaPlanCache;
 use super::record_gate::{GateResult, SchemaCandidateOptions, StructuralAdmission};
 use super::report::{budget_report, insufficient_sessions_report, report_json};
 use super::{
     DecodedFrameOutput, GateAssessment, MAX_RETAINED_RELATIONAL_APPLICATIONS,
-    PreparedRelationalCohort, RelationalDiscoveryContext, StoredSample, invalid_policy,
-    operational,
+    PreparedRelationalCohort, RelationalDiscoveryContext, StoredSample, check_cancelled,
+    invalid_policy, operational, reserve_exact,
 };
 use l2_workbench::{
     artifact::ArtifactValidationPolicy,
@@ -71,6 +73,7 @@ pub(super) struct FinishEvaluationContext<'ctx, 'samples> {
 pub(super) struct CandidateGate<'a> {
     samples: &'a [RelationalRecordSample<'a>],
     stored_samples: &'a [StoredSample],
+    sample_index: Option<SampleIndex>,
     raw_directional_run: bool,
     pub(super) schema_plan_cache: SchemaPlanCache,
     schema_limits: l2_workbench::protocol::RecordSchemaProposalLimits,
@@ -89,9 +92,7 @@ pub(super) fn prepare_contexts(
 ) -> Result<Vec<PreparedRelationalCohort>, RecoveryExecutionError> {
     let mut prepared = Vec::new();
     for context in contexts {
-        if let Some(job) = job {
-            job.check_cancelled()?;
-        }
+        check_cancelled(job)?;
         let cohort = prepare_cohort(
             executor,
             context,
@@ -108,6 +109,24 @@ pub(super) fn prepare_contexts(
 }
 
 impl<'a> CandidateGate<'a> {
+    pub(super) fn for_cohort(
+        executor: &Executor<'_>,
+        context: &'a RelationalDiscoveryContext,
+        samples: &'a [RelationalRecordSample<'a>],
+        job: Option<&'a Job>,
+    ) -> Result<Self, RecoveryExecutionError> {
+        let mut gate = Self::new(
+            samples,
+            &context.samples,
+            context.key.framing_rule_json == super::RAW_RUN_FRAMING_RULE,
+            executor.policy.record_schema_proposal_limits,
+            executor.policy.artifact_validation_policy,
+            job,
+        );
+        gate.sample_index = Some(SampleIndex::build(samples, &context.samples)?);
+        Ok(gate)
+    }
+
     pub(super) fn new(
         samples: &'a [RelationalRecordSample<'a>],
         stored_samples: &'a [StoredSample],
@@ -119,6 +138,7 @@ impl<'a> CandidateGate<'a> {
         Self {
             samples,
             stored_samples,
+            sample_index: None,
             raw_directional_run,
             schema_plan_cache: SchemaPlanCache::default(),
             schema_limits,
@@ -216,21 +236,23 @@ impl<'a> CandidateGate<'a> {
     }
 
     fn frames_for_candidate(
-        &self,
+        &mut self,
         candidate: &l2_workbench::protocol::RelationalTransformCandidate,
         discovery_outputs: &[RelationalAppliedOutput],
         heldout_outputs: &[RelationalAppliedOutput],
     ) -> Result<Vec<DecodedFrameOutput>, RecoveryExecutionError> {
+        if self.sample_index.is_none() {
+            self.sample_index = Some(SampleIndex::build(self.samples, self.stored_samples)?);
+        }
+        let sample_index = self.sample_index.as_ref();
         let output_count = discovery_outputs
             .len()
             .checked_add(heldout_outputs.len())
             .ok_or_else(|| invalid_policy("relational evaluated output count overflowed"))?;
-        let mut ordered_outputs = Vec::new();
-        ordered_outputs
-            .try_reserve_exact(output_count)
-            .map_err(|source| {
-                operational("relational evaluated output allocation failed", source)
-            })?;
+        let mut ordered_outputs = reserve_exact(
+            output_count,
+            "relational evaluated output allocation failed",
+        )?;
         ordered_outputs.extend(discovery_outputs.iter().chain(heldout_outputs));
         ordered_outputs.sort_unstable_by_key(|output| output.session_order);
         let expected_session_orders = ordered_outputs
@@ -248,8 +270,9 @@ impl<'a> CandidateGate<'a> {
         let mut frames = Vec::new();
         for output in ordered_outputs {
             let output_sha256 = super::checked_output_sha256(candidate, output)?;
-            frames.extend(decoded_payload_frames(
+            frames.extend(decoded_payload_frames_indexed(
                 &frame_context,
+                sample_index,
                 output,
                 &candidate.rule,
                 output_sha256,
@@ -307,6 +330,27 @@ pub(super) fn empty_gate_report(
     }
 }
 
+pub(super) const fn records_history(executor: &Executor<'_>) -> bool {
+    executor.policy.relational_incremental_plan.is_some()
+        && executor
+            .relational_samples
+            .incremental_metadata_stop
+            .is_none()
+}
+
+pub(super) fn evaluation_error(
+    error: l2_workbench::protocol::RelationalEvaluationError<RecoveryExecutionError>,
+) -> RecoveryExecutionError {
+    match error {
+        l2_workbench::protocol::RelationalEvaluationError::Search(error) => error.into(),
+        l2_workbench::protocol::RelationalEvaluationError::Evaluator(error) => error,
+        l2_workbench::protocol::RelationalEvaluationError::EvaluatorWorkLimit { .. } => {
+            invalid_policy("relational record gate exceeded its shared work budget")
+        }
+        _ => invalid_policy("relational candidate evaluation failed unexpectedly"),
+    }
+}
+
 pub(super) fn prepare_cohort(
     executor: &Executor<'_>,
     context: RelationalDiscoveryContext,
@@ -321,11 +365,7 @@ pub(super) fn prepare_cohort(
         result
     } else {
         let history = if let Some(histories) = histories
-            && executor.policy.relational_incremental_plan.is_some()
-            && executor
-                .relational_samples
-                .incremental_metadata_stop
-                .is_none()
+            && records_history(executor)
         {
             let limits = executor.policy.relational_transform_plan.limits;
             if histories.can_record_context(&context, limits.max_cohorts, limits.max_total_bytes) {
@@ -499,14 +539,7 @@ fn evaluate_cohort(
 ) -> Result<CohortSearchResult, RecoveryExecutionError> {
     let samples = &preparation.samples;
     let search_plan = &preparation.plan;
-    let mut gate = CandidateGate::new(
-        samples,
-        &context.samples,
-        context.key.framing_rule_json == super::RAW_RUN_FRAMING_RULE,
-        executor.policy.record_schema_proposal_limits,
-        executor.policy.artifact_validation_policy,
-        job,
-    );
+    let mut gate = CandidateGate::for_cohort(executor, context, samples, job)?;
     let evaluation = infer_relational_transform_candidates_with_evaluator_and_history(
         samples,
         search_plan,
@@ -523,26 +556,8 @@ fn evaluate_cohort(
                 heldout_outputs,
             )
         },
-    );
-    let evaluation = match evaluation {
-        Ok(evaluation) => evaluation,
-        Err(l2_workbench::protocol::RelationalEvaluationError::Search(error)) => {
-            return Err(error.into());
-        }
-        Err(l2_workbench::protocol::RelationalEvaluationError::Evaluator(error)) => {
-            return Err(error);
-        }
-        Err(l2_workbench::protocol::RelationalEvaluationError::EvaluatorWorkLimit { .. }) => {
-            return Err(invalid_policy(
-                "relational record gate exceeded its shared work budget",
-            ));
-        }
-        Err(_) => {
-            return Err(invalid_policy(
-                "relational candidate evaluation failed unexpectedly",
-            ));
-        }
-    };
+    )
+    .map_err(evaluation_error)?;
     let history_complete = history.as_deref().map(RelationalReplayHistory::is_complete);
     finish_evaluation(
         FinishEvaluationContext {
@@ -692,10 +707,10 @@ fn fully_published_rules(
             .or_default()
             .extend(output.session_ids.iter().copied());
     }
-    let mut rules = Vec::new();
-    rules
-        .try_reserve_exact(by_candidate.len())
-        .map_err(|source| operational("published relational rule allocation failed", source))?;
+    let mut rules = reserve_exact(
+        by_candidate.len(),
+        "published relational rule allocation failed",
+    )?;
     for (candidate_index, output_sessions) in by_candidate {
         if !sessions.is_empty() && output_sessions == sessions {
             let candidate = report
@@ -712,10 +727,10 @@ pub(super) fn samples_for_context<'a>(
     case: &'a l2_workbench::evidence::Case,
     context: &RelationalDiscoveryContext,
 ) -> Result<Vec<RelationalRecordSample<'a>>, RecoveryExecutionError> {
-    let mut samples = Vec::new();
-    samples
-        .try_reserve_exact(context.sample_node_ids.len())
-        .map_err(|source| operational("relational sample allocation failed", source))?;
+    let mut samples = reserve_exact(
+        context.sample_node_ids.len(),
+        "relational sample allocation failed",
+    )?;
     for stored in &context.samples {
         let node = case
             .node(stored.node_id)

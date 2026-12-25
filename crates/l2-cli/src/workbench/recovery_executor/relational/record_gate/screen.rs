@@ -1,5 +1,8 @@
 use super::super::super::RecoveryExecutionError;
-use super::super::{DecodedFrameOutput, aggregate_validator, invalid_policy, operational};
+use super::super::{
+    DecodedFrameOutput, aggregate_validator, charge_verification, check_cancelled, invalid_policy,
+    operational, reserve_exact, reserve_executor_memory,
+};
 use super::header::{HeaderSchemaModel, HeaderSchemaPlan};
 use super::{
     GateResult, GateStatus, SchemaAlternative, SchemaCandidateOptions, SchemaGateReport,
@@ -106,6 +109,7 @@ struct SchemaEvaluation {
 struct HypothesisEvaluation {
     exact_artifact_matches: usize,
     accepted_receipt: Option<RecordGroupReceipt>,
+    accepted_schema: Option<AcceptedRecordSchema>,
     parser_omissions: usize,
     evidence: HypothesisEvidence,
     work_limited: bool,
@@ -486,15 +490,23 @@ fn evaluate_header_models(
     context: &SchemaScreenContext<'_>,
     plan: &HeaderSchemaPlan,
 ) -> Result<HeaderPlanEvaluation, RecoveryExecutionError> {
-    let inputs = context.inputs;
     let assembly_plan = &plan.assembly_plan;
+    if context.work_limit == 0 {
+        return Ok(HeaderPlanEvaluation {
+            pending: true,
+            work_limited: true,
+            models_deferred_for_work: assembly_plan.model_count(),
+            ..HeaderPlanEvaluation::default()
+        });
+    }
+    let inputs = context.inputs;
     let bound = assembly_plan
         .bind(inputs)
         .map_err(|source| operational("record gate header plan bind failed", source))?;
-    let mut layout_inspections = Vec::new();
-    layout_inspections
-        .try_reserve_exact(assembly_plan.layout_count())
-        .map_err(|source| operational("header layout inspection allocation failed", source))?;
+    let mut layout_inspections = reserve_exact(
+        assembly_plan.layout_count(),
+        "header layout inspection allocation failed",
+    )?;
     layout_inspections.resize(assembly_plan.layout_count(), None::<CandidateInspection>);
     let mut result = HeaderPlanEvaluation {
         prefix_bytes_checked: bound.stats().prefix_bytes_checked,
@@ -510,6 +522,8 @@ fn evaluate_header_models(
         .and_then(|work| work.checked_add(result.layout_membership_checks))
         .ok_or_else(|| invalid_policy("record gate header bind work overflowed"))?;
     if !reserve_schema_work(&mut result.used_work, bind_work, context.work_limit)? {
+        // Bind already performed work, so charge up to the available limit instead of leaving zero
+        result.used_work = context.work_limit;
         result.pending = true;
         result.work_limited = true;
         result.models_deferred_for_work = assembly_plan.model_count();
@@ -538,9 +552,7 @@ fn evaluate_header_model(
     state: &mut BoundHeaderEvaluation<'_, '_>,
     model_index: usize,
 ) -> Result<bool, RecoveryExecutionError> {
-    if let Some(job) = context.job {
-        job.check_cancelled()?;
-    }
+    check_cancelled(context.job)?;
     state.result.models_attempted = state.result.models_attempted.saturating_add(1);
     match state.bound.model_status(model_index) {
         Some(RecordAssemblyModelStatus::Ready) => {}
@@ -677,15 +689,6 @@ fn inspect_header_layout(
         .map_err(|source| operational("record gate layout materialization failed", source))?;
     state.result.layouts_materialized = state.result.layouts_materialized.saturating_add(1);
     let candidate_bytes = materialized.bytes();
-    if !reserve_schema_work(
-        &mut state.result.used_work,
-        candidate_bytes.len(),
-        context.work_limit,
-    )? {
-        state.result.parser_omissions = state.result.parser_omissions.saturating_add(1);
-        state.defer_for_work(plan.assembly_plan.model_count(), model_index);
-        return Ok(None);
-    }
     let inspection =
         inspect_candidate_bytes(candidate_bytes, context, &mut state.result.used_work)?;
     state.result.work_limited |= inspection.work_limited.is_some();
@@ -700,10 +703,10 @@ fn inspect_header_layout(
 }
 
 fn all_frame_indices(frame_count: usize) -> Result<Vec<usize>, RecoveryExecutionError> {
-    let mut indices = Vec::new();
-    indices.try_reserve_exact(frame_count).map_err(|source| {
-        operational("record gate header frame index allocation failed", source)
-    })?;
+    let mut indices = reserve_exact(
+        frame_count,
+        "record gate header frame index allocation failed",
+    )?;
     indices.extend(0..frame_count);
     Ok(indices)
 }
@@ -766,9 +769,7 @@ fn evaluate_alternative(
     options: &PlanScreenOptions<'_>,
     evaluation: &mut SchemaEvaluation,
 ) -> Result<bool, RecoveryExecutionError> {
-    if let Some(job) = options.job {
-        job.check_cancelled()?;
-    }
+    check_cancelled(options.job)?;
     let before = (evaluation.counts, evaluation.used_work);
     let Some(report) = alternative.discovery_report.as_ref() else {
         return evaluate_unreported_alternative(alternative, before.0, evaluation);
@@ -791,12 +792,19 @@ fn evaluate_alternative(
         structural_admission: options.structural_admission,
         full_input_bytes,
     };
+    let strategy = if alternative.label.ends_with(":repeated_boundaries") {
+        RecordSchemaStrategy::RepeatedBoundaries
+    } else {
+        RecordSchemaStrategy::FixedLayout
+    };
     let alt_result: Cow<'_, SchemaAlternativeEvaluation> =
         if let Some(observed) = alternative.observed.as_ref() {
             accumulate_observed_evaluation(evaluation, observed);
             Cow::Borrowed(observed)
         } else {
-            Cow::Owned(evaluate_surviving_schemas(&context, report, evaluation)?)
+            Cow::Owned(evaluate_surviving_schemas(
+                &context, strategy, report, evaluation,
+            )?)
         };
     if evaluation.accepted_schema.is_none() {
         evaluation
@@ -1057,15 +1065,20 @@ pub(super) struct SchemaScreenContext<'a> {
 
 fn evaluate_surviving_schemas(
     context: &SchemaScreenContext<'_>,
+    strategy: RecordSchemaStrategy,
     report: &SchemaGateReport,
     evaluation: &mut SchemaEvaluation,
 ) -> Result<SchemaAlternativeEvaluation, RecoveryExecutionError> {
     let mut alternative = SchemaAlternativeEvaluation::default();
     for (index, hypothesis) in report.surviving.iter().enumerate() {
-        if let Some(job) = context.job {
-            job.check_cancelled()?;
-        }
-        let result = evaluate_hypothesis(context, hypothesis, &mut evaluation.used_work)?;
+        check_cancelled(context.job)?;
+        let result = evaluate_hypothesis_with_accounting(
+            context,
+            hypothesis,
+            &mut evaluation.used_work,
+            true,
+            Some(strategy),
+        )?;
         if result.evidence.is_supported() && alternative.structural_witness.is_none() {
             alternative.structural_witness = capture_structural_witness(context, hypothesis)?;
         }
@@ -1079,6 +1092,7 @@ fn evaluate_surviving_schemas(
         evaluation.pending |= result.pending;
         alternative.pending |= result.pending;
         if result.exact_artifact_matches > 0 {
+            alternative.accepted_schema = result.accepted_schema;
             break;
         }
         if evaluation.used_work >= context.work_limit && index + 1 < report.surviving.len() {
@@ -1115,9 +1129,7 @@ pub(super) fn observe_surviving_schema(
     observer_work: &mut usize,
     evaluation: &mut SchemaAlternativeEvaluation,
 ) -> Result<std::ops::ControlFlow<()>, RecoveryExecutionError> {
-    if let Some(job) = context.job {
-        job.check_cancelled()?;
-    }
+    check_cancelled(context.job)?;
     let before_work = *observer_work;
     let mut parser_work = RecordWorkBudget::new(context.work_limit.saturating_sub(before_work));
     let completed = complete_application_reports(context, hypothesis, inputs, &mut parser_work);
@@ -1146,7 +1158,7 @@ pub(super) fn observe_surviving_schema(
             hypothesis,
             &completed_reports,
             observer_work,
-            &mut evaluation.work_limited,
+            evaluation,
         )?
     {
         let next_bytes = evaluation
@@ -1166,10 +1178,10 @@ pub(super) fn observe_surviving_schema(
             evaluation.header_models_omitted = evaluation.header_models_omitted.saturating_add(1);
         }
     }
-    let mut report_references = Vec::new();
-    report_references
-        .try_reserve_exact(completed_reports.len())
-        .map_err(|source| operational("record gate parse reference allocation failed", source))?;
+    let mut report_references = reserve_exact(
+        completed_reports.len(),
+        "record gate parse reference allocation failed",
+    )?;
     report_references.extend(completed_reports.iter().map(Cow::as_ref));
     let result = evaluate_hypothesis_reports(context, &report_references, observer_work)?;
     if result.evidence.is_supported() && evaluation.structural_witness.is_none() {
@@ -1197,7 +1209,7 @@ fn capture_header_model(
     hypothesis: &RecordSchemaHypothesis,
     reports: &[Cow<'_, RecordParseReport>],
     observer_work: &mut usize,
-    work_limited: &mut bool,
+    evaluation: &mut SchemaAlternativeEvaluation,
 ) -> Result<Option<HeaderSchemaModel>, RecoveryExecutionError> {
     let inputs = context.inputs;
     if inputs.len() != context.frames.len()
@@ -1230,12 +1242,18 @@ fn capture_header_model(
             .saturating_add(prefix_end)
             .saturating_add(report.metadata_bytes());
     }
-    if estimated_bytes > context.limits.discovery.record_limits.max_report_bytes {
+    let max_report_bytes = context.limits.discovery.record_limits.max_report_bytes;
+    if estimated_bytes > max_report_bytes {
+        return Ok(None);
+    }
+    // Skip work charging and template cloning when the cumulative header model budget is full
+    if estimated_bytes > max_report_bytes.saturating_sub(evaluation.header_model_bytes) {
+        evaluation.header_models_omitted = evaluation.header_models_omitted.saturating_add(1);
         return Ok(None);
     }
     // Header templates copy exact prefixes and parser metadata only after the shared gate reserves the cost
     if !reserve_schema_work(observer_work, estimated_bytes, context.work_limit)? {
-        *work_limited = true;
+        evaluation.work_limited = true;
         return Ok(None);
     }
 
@@ -1310,10 +1328,8 @@ fn complete_application_reports<'reports>(
         .len()
         .checked_add(heldout.len())
         .ok_or_else(|| invalid_policy("record gate full parse report count overflowed"))?;
-    let mut indexed_reports = Vec::new();
-    indexed_reports
-        .try_reserve_exact(report_count)
-        .map_err(|source| operational("record gate ordered report allocation failed", source))?;
+    let mut indexed_reports =
+        reserve_exact(report_count, "record gate ordered report allocation failed")?;
     indexed_reports.extend(inputs.all_training_indices.iter().copied().zip(training));
     indexed_reports.extend(inputs.all_heldout_indices.iter().copied().zip(heldout));
     indexed_reports.sort_unstable_by_key(|(index, _)| *index);
@@ -1383,16 +1399,14 @@ fn accepted_record_schema(
             "validated artifact record receipt is incomplete",
         ));
     }
-    let mut frame_indices = Vec::new();
-    frame_indices
-        .try_reserve_exact(context.frame_indices.len())
-        .map_err(|source| operational("accepted schema frame index allocation failed", source))?;
-    let mut frame_identities = Vec::new();
-    frame_identities
-        .try_reserve_exact(context.frame_indices.len())
-        .map_err(|source| {
-            operational("accepted schema frame identity allocation failed", source)
-        })?;
+    let mut frame_indices = reserve_exact(
+        context.frame_indices.len(),
+        "accepted schema frame index allocation failed",
+    )?;
+    let mut frame_identities = reserve_exact(
+        context.frame_indices.len(),
+        "accepted schema frame identity allocation failed",
+    )?;
     if parse_reports.is_some_and(|reports| reports.len() != context.frame_indices.len()) {
         return Err(invalid_policy(
             "accepted schema parse report count differs from its frames",
@@ -1468,10 +1482,11 @@ fn parse_single_input(
     context: &SchemaScreenContext<'_>,
     input: &RecordInput<'_>,
     schema: &RecordSchema,
+    limits: l2_workbench::protocol::RecordLimits,
     work: &mut RecordWorkBudget,
     count_rejections: bool,
 ) -> Result<ParseOutcome<RecordParseReport>, RecoveryExecutionError> {
-    match input.parse_with_work(schema, context.limits.discovery.record_limits, work) {
+    match input.parse_with_work(schema, limits, work) {
         Ok(report) => Ok(ParseOutcome::Complete(report)),
         Err(RecordError::WorkLimitExceeded { .. }) => Ok(ParseOutcome::WorkLimit),
         Err(
@@ -1515,22 +1530,27 @@ fn complete_reports<'reports>(
             return Err(invalid_policy("record gate selected frame is repeated"));
         }
     }
-    let mut reports = Vec::new();
-    reports
-        .try_reserve_exact(all_indices.len())
-        .map_err(|source| operational("record gate full parse report allocation failed", source))?;
+    let mut reports = reserve_exact(
+        all_indices.len(),
+        "record gate full parse report allocation failed",
+    )?;
     for index in all_indices {
         let report = if let Some(report) = selected_by_index.remove(index) {
             Cow::Borrowed(report)
         } else {
-            if let Some(job) = context.job {
-                job.check_cancelled()?;
-            }
+            check_cancelled(context.job)?;
             let input = context
                 .inputs
                 .get(*index)
                 .ok_or_else(|| invalid_policy("record gate full application input is missing"))?;
-            match parse_single_input(context, input, &hypothesis.schema, work, true)? {
+            match parse_single_input(
+                context,
+                input,
+                &hypothesis.schema,
+                context.limits.discovery.record_limits,
+                work,
+                true,
+            )? {
                 ParseOutcome::Complete(report) => Cow::Owned(report),
                 ParseOutcome::Omitted => return Ok(ParseOutcome::Omitted),
                 ParseOutcome::WorkLimit => return Ok(ParseOutcome::WorkLimit),
@@ -1564,19 +1584,12 @@ fn reserve_schema_work(
     Ok(true)
 }
 
-fn evaluate_hypothesis(
-    context: &SchemaScreenContext<'_>,
-    hypothesis: &RecordSchemaHypothesis,
-    used_work: &mut usize,
-) -> Result<HypothesisEvaluation, RecoveryExecutionError> {
-    evaluate_hypothesis_with_accounting(context, hypothesis, used_work, true)
-}
-
 fn evaluate_hypothesis_with_accounting(
     context: &SchemaScreenContext<'_>,
     hypothesis: &RecordSchemaHypothesis,
     used_work: &mut usize,
     count_rejections: bool,
+    capture_strategy: Option<RecordSchemaStrategy>,
 ) -> Result<HypothesisEvaluation, RecoveryExecutionError> {
     let mut parser_work = RecordWorkBudget::new(context.work_limit.saturating_sub(*used_work));
     let parsed = parse_hypothesis_frames(context, hypothesis, &mut parser_work, count_rejections);
@@ -1600,12 +1613,28 @@ fn evaluate_hypothesis_with_accounting(
             });
         }
     };
-    let mut report_references = Vec::new();
-    report_references
-        .try_reserve_exact(parse_reports.len())
-        .map_err(|source| operational("record gate parse reference allocation failed", source))?;
+    let mut report_references = reserve_exact(
+        parse_reports.len(),
+        "record gate parse reference allocation failed",
+    )?;
     report_references.extend(&parse_reports);
-    evaluate_hypothesis_reports(context, &report_references, used_work)
+    let mut result = evaluate_hypothesis_reports(context, &report_references, used_work)?;
+    if result.exact_artifact_matches > 0
+        && let Some(strategy) = capture_strategy
+    {
+        let receipt = result
+            .accepted_receipt
+            .clone()
+            .ok_or_else(|| invalid_policy("validated artifact has no record assembly receipt"))?;
+        result.accepted_schema = Some(accepted_record_schema(
+            context,
+            hypothesis.schema.clone(),
+            strategy,
+            receipt,
+            Some(&report_references),
+        )?);
+    }
+    Ok(result)
 }
 
 fn evaluate_hypothesis_reports(
@@ -1659,17 +1688,41 @@ fn parse_hypothesis_frames(
     work: &mut RecordWorkBudget,
     count_rejections: bool,
 ) -> Result<ParseOutcome<Vec<RecordParseReport>>, RecoveryExecutionError> {
-    let mut reports = Vec::new();
-    reports
-        .try_reserve_exact(context.frame_indices.len())
-        .map_err(|source| operational("record gate parse report allocation failed", source))?;
+    let mut reports = reserve_exact(
+        context.frame_indices.len(),
+        "record gate parse report allocation failed",
+    )?;
+    let base_limits = context.limits.discovery.record_limits;
+    let mut totals = RecordReportTotals::default();
     for &frame_index in context.frame_indices {
+        check_cancelled(context.job)?;
         let input = context
             .inputs
             .get(frame_index)
             .ok_or_else(|| invalid_policy("record gate alternative input is missing"))?;
-        match parse_single_input(context, input, &hypothesis.schema, work, count_rejections)? {
-            ParseOutcome::Complete(parsed) => reports.push(parsed),
+        // Enforce cumulative record and report-byte budgets across all frames in the group
+        let mut frame_limits = base_limits;
+        frame_limits.max_records = base_limits.max_records.saturating_sub(totals.records);
+        frame_limits.max_report_bytes = base_limits
+            .max_report_bytes
+            .saturating_sub(totals.metadata_bytes);
+        if frame_limits.max_records == 0 || frame_limits.max_report_bytes == 0 {
+            return Ok(ParseOutcome::Omitted);
+        }
+        match parse_single_input(
+            context,
+            input,
+            &hypothesis.schema,
+            frame_limits,
+            work,
+            count_rejections,
+        )? {
+            ParseOutcome::Complete(parsed) => {
+                if !totals.include(&parsed, base_limits) {
+                    return Ok(ParseOutcome::Omitted);
+                }
+                reports.push(parsed);
+            }
             ParseOutcome::WorkLimit => return Ok(ParseOutcome::WorkLimit),
             ParseOutcome::Omitted => return Ok(ParseOutcome::Omitted),
             ParseOutcome::Contradicted => return Ok(ParseOutcome::Contradicted),
@@ -1683,14 +1736,11 @@ pub(super) fn verify_checkpoint_schema(
     frames: &[DecodedFrameOutput],
     context: &mut super::checkpoint::SchemaCacheRestoreContext<'_, '_>,
 ) -> Result<(), RecoveryExecutionError> {
-    let _workspace = context
-        .memory
-        .try_reserve(
-            l2_workbench::job::MemoryClass::Executor,
-            u64::try_from(context.maximum_workspace_bytes)
-                .map_err(|_| l2_workbench::recovery::RecoveryError::InvalidCheckpoint)?,
-        )
-        .map_err(|error| operational("structural verification admission failed", error))?;
+    let _workspace = reserve_executor_memory(
+        context.memory,
+        context.maximum_workspace_bytes,
+        "structural verification admission failed",
+    )?;
     let inputs = record_inputs(frames)?;
     let mut limits = context.schema_limits;
     let logical = context.maximum_workspace_bytes / 16;
@@ -1728,11 +1778,12 @@ pub(super) fn verify_checkpoint_schema(
     let mut used = 0;
     // Verification work is separate from the saved search's diagnostics and counters
     let result =
-        evaluate_hypothesis_with_accounting(&screen_context, &hypothesis, &mut used, false);
-    if !context.work.try_charge_verification(used) {
-        return Err(operational("structural verification work limit reached",
-            l2_workbench::protocol::RelationalCursorError::<std::convert::Infallible>::RestoreWorkLimit));
-    }
+        evaluate_hypothesis_with_accounting(&screen_context, &hypothesis, &mut used, false, None);
+    charge_verification(
+        context.work,
+        used,
+        "structural verification work limit reached",
+    )?;
     let result = result?;
     if !result.evidence.is_supported() {
         return Err(l2_workbench::recovery::RecoveryError::InvalidCheckpoint.into());
@@ -1768,10 +1819,10 @@ fn assemble_hypothesis(
     context: &SchemaScreenContext<'_>,
     parse_reports: &[&RecordParseReport],
 ) -> Result<Option<RecordAssemblyOutcome>, RecoveryExecutionError> {
-    let mut inputs = Vec::new();
-    inputs
-        .try_reserve_exact(context.frame_indices.len())
-        .map_err(|source| operational("record gate assembly input allocation failed", source))?;
+    let mut inputs = reserve_exact(
+        context.frame_indices.len(),
+        "record gate assembly input allocation failed",
+    )?;
     if parse_reports.len() != context.frame_indices.len() {
         return Err(invalid_policy(
             "record gate parser report count differs from inputs",
@@ -1987,15 +2038,18 @@ fn inspect_candidate_bytes(
     if !reserve_schema_work(used_work, expansion_work, context.work_limit)? {
         return Ok(CandidateInspection::omitted(true));
     }
-    let exact_artifact_match = matches!(
-        validation,
-        ArtifactValidationOutcome::Validated { ref range, .. }
-            if range.offset == 0 && range.length == candidate_bytes.len()
-    );
-    Ok(CandidateInspection {
-        exact_artifact_match,
-        ..CandidateInspection::default()
-    })
+    match validation {
+        ArtifactValidationOutcome::Validated { range, .. }
+            if range.offset == 0 && range.length == candidate_bytes.len() =>
+        {
+            Ok(CandidateInspection {
+                exact_artifact_match: true,
+                ..CandidateInspection::default()
+            })
+        }
+        ArtifactValidationOutcome::Omitted { .. } => Ok(CandidateInspection::omitted(true)),
+        _ => Ok(CandidateInspection::default()),
+    }
 }
 
 const fn classify_status(
@@ -2070,3 +2124,7 @@ fn evaluation_details(
         "family_unassigned_sample_details":family_unassigned_sample_details,
     })
 }
+
+#[cfg(test)]
+#[path = "../../../../../tests/workbench/recovery_executor/relational/record_gate/screen_regressions.rs"]
+mod regression_tests;

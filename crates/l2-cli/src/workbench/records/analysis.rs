@@ -8,7 +8,11 @@ use l2_workbench::{
     },
 };
 use serde::Serialize;
-use std::error::Error;
+use std::{
+    borrow::Cow,
+    error::Error,
+    io::{self, Write},
+};
 
 #[derive(Clone, Debug, Serialize)]
 pub(super) struct CountSourceReceipt {
@@ -92,37 +96,14 @@ pub(super) fn analyze(
     schema: &RecordSchema,
     limits: RecordLimits,
 ) -> Result<Analysis, Box<dyn Error>> {
-    validate_count_source_cardinality(selected_node_ids, count_source_options)?;
-    let selected_inputs = load_selected_inputs(case, selected_node_ids)?;
-    enforce_aggregate_input_limit(&selected_inputs, limits)?;
-    let count_sources = decode_count_sources(case, count_source_options)?;
-    let (parses, parsed_record_count) =
-        parse_inputs(&selected_inputs, &count_sources, schema, limits)?;
-    let assembly_inputs = selected_inputs
-        .iter()
-        .zip(&parses)
-        .map(|(input, parse)| RecordAssemblyInput::new(input.bytes, parse))
-        .collect::<Vec<_>>();
-    let assembly_input_indexes = (0..selected_inputs.len()).collect::<Vec<_>>();
-    let assembly = protocol::assemble_record_groups_from_inputs(&assembly_inputs, limits)?;
-    let descriptors = describe_inputs(&selected_inputs, count_sources);
-    let optional_parses = parses.into_iter().map(Some).collect::<Vec<_>>();
-    let receipt = serialize_receipt(
-        &descriptors,
-        &optional_parses,
-        &[],
-        &assembly_input_indexes,
-        &assembly,
+    analyze_with_mode(
+        case,
+        selected_node_ids,
+        count_source_options,
+        schema,
         limits,
-    )?;
-    Ok(Analysis {
-        inputs: descriptors,
-        assembly_input_indexes,
-        assembly,
-        parsed_record_count,
-        receipt,
-        rejected_inputs: Vec::new(),
-    })
+        false,
+    )
 }
 
 pub(super) fn analyze_recovery(
@@ -132,6 +113,24 @@ pub(super) fn analyze_recovery(
     schema: &RecordSchema,
     limits: RecordLimits,
 ) -> Result<Analysis, Box<dyn Error>> {
+    analyze_with_mode(
+        case,
+        selected_node_ids,
+        count_source_options,
+        schema,
+        limits,
+        true,
+    )
+}
+
+fn analyze_with_mode(
+    case: &Case,
+    selected_node_ids: &[u64],
+    count_source_options: Option<&[RecordCountSource]>,
+    schema: &RecordSchema,
+    limits: RecordLimits,
+    continue_after_structural_rejection: bool,
+) -> Result<Analysis, Box<dyn Error>> {
     validate_count_source_cardinality(selected_node_ids, count_source_options)?;
     let selected_inputs = load_selected_inputs(case, selected_node_ids)?;
     enforce_aggregate_input_limit(&selected_inputs, limits)?;
@@ -140,7 +139,13 @@ pub(super) fn analyze_recovery(
         parses,
         rejected_inputs,
         record_count: parsed_record_count,
-    } = parse_input_slots(&selected_inputs, &count_sources, schema, limits, true)?;
+    } = parse_input_slots(
+        &selected_inputs,
+        &count_sources,
+        schema,
+        limits,
+        continue_after_structural_rejection,
+    )?;
     let mut assembly_inputs = Vec::new();
     let mut assembly_input_indexes = Vec::new();
     assembly_inputs
@@ -153,6 +158,8 @@ pub(super) fn analyze_recovery(
         if let Some(parse) = parse {
             assembly_inputs.push(RecordAssemblyInput::new(input.bytes, parse));
             assembly_input_indexes.push(input_index);
+        } else if !continue_after_structural_rejection {
+            return Err(RecordError::InvalidReport.into());
         }
     }
     let assembly = protocol::assemble_record_groups_from_inputs(&assembly_inputs, limits)?;
@@ -173,24 +180,6 @@ pub(super) fn analyze_recovery(
         receipt,
         rejected_inputs,
     })
-}
-
-fn parse_inputs(
-    inputs: &[SelectedInput<'_>],
-    count_sources: &[CountSourceReceipt],
-    schema: &RecordSchema,
-    limits: RecordLimits,
-) -> Result<(Vec<RecordParseReport>, usize), RecordError> {
-    let ParsedInputSlots {
-        parses,
-        record_count: parsed_record_count,
-        ..
-    } = parse_input_slots(inputs, count_sources, schema, limits, false)?;
-    let parses = parses
-        .into_iter()
-        .map(|parse| parse.ok_or(RecordError::InvalidReport))
-        .collect::<Result<Vec<_>, _>>()?;
-    Ok((parses, parsed_record_count))
 }
 
 fn parse_input_slots(
@@ -223,32 +212,30 @@ fn parse_input_slots(
             });
         }
 
-        let mut part_schema = schema.clone();
-        if let Some(source) = count_sources.get(input_index) {
-            part_schema.count = RecordCount::Exact {
-                records: source.value,
-            };
-        }
+        let part_schema = schema_for_input(schema, count_sources.get(input_index));
         let part_limits = remaining_parse_limits(limits, records_used, report_bytes_used);
-        let parse =
-            match protocol::parse_records_with_limits(input.bytes, &part_schema, part_limits) {
-                Ok(parse) => parse,
-                Err(error)
-                    if continue_after_structural_rejection && is_structural_rejection(&error) =>
-                {
-                    rejected_inputs
-                        .try_reserve(1)
-                        .map_err(|_| RecordError::AllocationFailed)?;
-                    rejected_inputs.push(RejectedInput {
-                        input_index,
-                        input_node_id: input.node,
-                        error,
-                    });
-                    parses.push(None);
-                    continue;
-                }
-                Err(error) => return Err(error),
-            };
+        let parse = match protocol::parse_records_with_limits(
+            input.bytes,
+            part_schema.as_ref(),
+            part_limits,
+        ) {
+            Ok(parse) => parse,
+            Err(error)
+                if continue_after_structural_rejection && is_structural_rejection(&error) =>
+            {
+                rejected_inputs
+                    .try_reserve(1)
+                    .map_err(|_| RecordError::AllocationFailed)?;
+                rejected_inputs.push(RejectedInput {
+                    input_index,
+                    input_node_id: input.node,
+                    error,
+                });
+                parses.push(None);
+                continue;
+            }
+            Err(error) => return Err(error),
+        };
         records_used =
             records_used
                 .checked_add(parse.records().len())
@@ -277,6 +264,19 @@ fn parse_input_slots(
         parses,
         rejected_inputs,
         record_count: records_used,
+    })
+}
+
+fn schema_for_input<'a>(
+    schema: &'a RecordSchema,
+    count_source: Option<&CountSourceReceipt>,
+) -> Cow<'a, RecordSchema> {
+    count_source.map_or(Cow::Borrowed(schema), |source| {
+        let mut overridden = schema.clone();
+        overridden.count = RecordCount::Exact {
+            records: source.value,
+        };
+        Cow::Owned(overridden)
     })
 }
 
@@ -414,30 +414,56 @@ fn serialize_receipt(
         interpretation: "caller_supplied_record_schema",
     };
 
-    // Count first so oversized JSON is rejected before its output buffer is allocated
-    let mut counter = crate::io_writers::BoundedCounter::new(
-        limits.max_report_bytes - report_storage,
-        "record receipt",
-    );
-    if let Err(error) = serde_json::to_writer(&mut counter, &receipt) {
-        if !counter.exceeded() {
-            return Err(error.into());
+    // Stream directly into a bounded fallible Vec in a single serialization pass
+    let mut writer = BoundedReceiptWriter::new(limits.max_report_bytes - report_storage);
+    if let Err(error) = serde_json::to_writer(&mut writer, &receipt) {
+        if writer.allocation_failed {
+            return Err(RecordError::AllocationFailed.into());
         }
-        let attempted_report_bytes = report_storage.saturating_add(counter.attempted());
-        return Err(RecordError::ReportTooLarge {
-            bytes: attempted_report_bytes,
-            maximum: limits.max_report_bytes,
+        if writer.counter.exceeded() {
+            let attempted_report_bytes = report_storage.saturating_add(writer.counter.attempted());
+            return Err(RecordError::ReportTooLarge {
+                bytes: attempted_report_bytes,
+                maximum: limits.max_report_bytes,
+            }
+            .into());
         }
-        .into());
+        return Err(error.into());
+    }
+    debug_assert_eq!(writer.bytes.len(), writer.counter.written());
+    Ok(writer.bytes)
+}
+
+struct BoundedReceiptWriter {
+    counter: crate::io_writers::BoundedCounter,
+    bytes: Vec<u8>,
+    allocation_failed: bool,
+}
+
+impl BoundedReceiptWriter {
+    const fn new(limit: usize) -> Self {
+        Self {
+            counter: crate::io_writers::BoundedCounter::new(limit, "record receipt"),
+            bytes: Vec::new(),
+            allocation_failed: false,
+        }
+    }
+}
+
+impl Write for BoundedReceiptWriter {
+    fn write(&mut self, chunk: &[u8]) -> io::Result<usize> {
+        self.counter.write_all(chunk)?;
+        if self.bytes.try_reserve(chunk.len()).is_err() {
+            self.allocation_failed = true;
+            return Err(io::Error::other("record receipt allocation failed"));
+        }
+        self.bytes.extend_from_slice(chunk);
+        Ok(chunk.len())
     }
 
-    let mut serialized = Vec::new();
-    serialized
-        .try_reserve_exact(counter.written())
-        .map_err(|_| RecordError::AllocationFailed)?;
-    serde_json::to_writer(&mut serialized, &receipt)?;
-    debug_assert_eq!(serialized.len(), counter.written());
-    Ok(serialized)
+    fn flush(&mut self) -> io::Result<()> {
+        Ok(())
+    }
 }
 
 fn build_input_receipts<'a>(

@@ -464,15 +464,16 @@ fn family_learning<'a>(
             .max_input_bytes
             .min(MAX_PROTOCOL_BYTES),
     )?;
+    let training_sessions: std::collections::HashSet<u64> =
+        partition.training_session_nodes.iter().copied().collect();
     let mut messages = reserve_exact_vec(sample.len(), STAGE, "family message allocation failed")?;
     let mut training = reserve_exact_vec(sample.len(), STAGE, "family training allocation failed")?;
+    let mut training_set = std::collections::HashSet::with_capacity(sample.len());
     let (mut first_session, mut multiple_sessions) = (None, false);
     for input in &sample {
-        if partition
-            .training_session_nodes
-            .contains(&input.session_node_id)
-        {
+        if training_sessions.contains(&input.session_node_id) {
             training.push(input.node_id);
+            training_set.insert(input.node_id);
             match first_session {
                 None => first_session = Some(input.session_node_id),
                 Some(first) if first != input.session_node_id => multiple_sessions = true,
@@ -499,11 +500,11 @@ fn family_learning<'a>(
             sample
                 .iter()
                 .copied()
-                .filter(|input| training.contains(&input.node_id)),
+                .filter(|input| training_set.contains(&input.node_id)),
             sample
                 .iter()
                 .copied()
-                .filter(|input| !training.contains(&input.node_id)),
+                .filter(|input| !training_set.contains(&input.node_id)),
         )?,
         omitted_learning_inputs: context.inputs.len() - sample.len(),
         ..FamilyDiscoveryEvidence::default()
@@ -573,12 +574,13 @@ fn collect_groups(
     let mut groups = Vec::new();
     let selector_search_complete =
         report_complete && learning.discovery.omitted_learning_inputs == 0;
+    let training_set: std::collections::HashSet<u64> = learning.training.iter().copied().collect();
     for selector in selectors {
         // One supported value can still separate data from varied control messages
         let has_other_training_values = selector
             .unassigned
             .iter()
-            .any(|observation| learning.training.contains(&observation.sample));
+            .any(|observation| training_set.contains(&observation.sample));
         if !selector.training_coverage_complete
             || (selector.families.len() < 2 && !has_other_training_values)
         {
@@ -706,11 +708,9 @@ fn make_group(
     if selected.is_empty() || application.len() == context.application_inputs.len() {
         return Ok(None);
     }
-    let is_training = |input: &RecordFrameInput| {
-        partition
-            .training_session_nodes
-            .contains(&input.session_node_id)
-    };
+    let training_sessions: std::collections::HashSet<u64> =
+        partition.training_session_nodes.iter().copied().collect();
+    let is_training = |input: &RecordFrameInput| training_sessions.contains(&input.session_node_id);
     let mut selected_partition = partition.clone();
     selected_partition.training_count = selected.iter().filter(|input| is_training(input)).count();
     if selected_partition.training_count == 0

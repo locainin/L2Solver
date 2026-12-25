@@ -1,5 +1,5 @@
 use super::super::decode;
-use super::evidence::{add_transaction_edge, add_transaction_links, case_evidence_quota};
+use super::evidence::{add_transaction_edge, add_transaction_links};
 use super::{
     DERIVED_REASON, Executor, RecoveryCandidateId, RecoveryExecutionError, RecoveryOmission,
     RecoveryStage, RecoveryTask,
@@ -185,13 +185,8 @@ impl Executor<'_> {
         } = prepared;
         let item_state = summary.state;
         let commit_result = self.case_transaction_and_finish(candidate_id, |case| {
-            let outcome =
-                decode::service::commit_prepared_recipe(case, prepared).map_err(|source| {
-                    RecoveryExecutionError::Operational {
-                        stage: RecoveryStage::Transform,
-                        source,
-                    }
-                })?;
+            let outcome = decode::service::commit_prepared_recipe(case, prepared)
+                .map_err(map_transform_commit_error)?;
             let item = outcome
                 .created_nodes
                 .first()
@@ -201,32 +196,20 @@ impl Executor<'_> {
         let commit = match commit_result {
             Ok(commit) => commit,
             Err(error) => {
-                let quota = if self.is_speculative_transform(candidate_id, recipe) {
-                    transform_case_quota(self.case, &error)
-                } else {
-                    None
-                };
-                let Some((resource, limit, used)) = quota else {
-                    return Err(error);
-                };
-                return self.finish_transform_quota(
-                    candidate_id,
-                    recipe,
-                    &origins,
-                    resource,
-                    limit,
-                    used,
-                );
+                if self.is_speculative_transform(candidate_id, recipe) {
+                    return self.finish_case_evidence_quota(
+                        candidate_id,
+                        RecoveryTask::Transform(recipe.clone()),
+                        &origins,
+                        error,
+                    );
+                }
+                return Err(error);
             }
         };
         self.link_transform_proposals(candidate_id, commit.result_node)?;
         if let Some(output_node) = commit.output_node {
-            let is_cohort_slot = self.transform_cohorts.iter().any(|cohort| {
-                cohort
-                    .slots
-                    .iter()
-                    .any(|slot| slot.candidate == candidate_id)
-            });
+            let is_cohort_slot = self.transform_cohort_candidates.contains(&candidate_id);
             self.register_direct_derived_contexts(
                 candidate_id,
                 output_node,
@@ -285,38 +268,19 @@ impl Executor<'_> {
         self.transform_proposal_receipts.contains_key(&candidate_id)
             && !self.plan.recipes.contains(recipe)
     }
+}
 
-    fn finish_transform_quota(
-        &mut self,
-        candidate_id: RecoveryCandidateId,
-        recipe: &Recipe,
-        origins: &[u64],
-        resource: RecoveryResource,
-        limit: usize,
-        used: usize,
-    ) -> Result<(), RecoveryExecutionError> {
-        let requested = 1;
-        self.finish(
-            candidate_id,
-            RecoveryResult::ResourceExhausted {
-                resource,
-                limit,
-                used,
-                requested,
-            },
-        )?;
-        self.omissions.push(RecoveryOmission::ResourceExhausted {
-            task: RecoveryTask::Transform(recipe.clone()),
-            input_node_ids: origins.to_vec(),
-            resource,
-            limit,
-            used,
-            requested,
-        });
-        Ok(())
+fn map_transform_commit_error(source: Box<dyn std::error::Error>) -> RecoveryExecutionError {
+    match source.downcast::<EvidenceError>() {
+        Ok(error) => RecoveryExecutionError::Evidence(*error),
+        Err(source) => RecoveryExecutionError::Operational {
+            stage: RecoveryStage::Transform,
+            source,
+        },
     }
 }
 
+#[cfg(test)]
 pub(super) fn transform_case_quota(
     case: &l2_workbench::evidence::Case,
     error: &RecoveryExecutionError,
@@ -329,7 +293,7 @@ pub(super) fn transform_case_quota(
         } => source.downcast_ref::<EvidenceError>()?,
         _ => return None,
     };
-    case_evidence_quota(case, evidence_error)
+    super::evidence::case_evidence_quota(case, evidence_error)
 }
 
 fn transform_result(
@@ -454,4 +418,24 @@ fn failed_transform(
         },
         RecoveryResult::Rejected { node_id: issue },
     ))
+}
+
+#[cfg(test)]
+mod regression_tests {
+    use super::{EvidenceError, RecoveryExecutionError, map_transform_commit_error};
+
+    #[test]
+    fn map_transform_commit_error_preserves_evidence_error_for_case_quota_stop() {
+        let mapped = map_transform_commit_error(Box::new(EvidenceError::QuotaExceeded {
+            field: "nodes",
+            maximum: 4,
+        }));
+        assert!(matches!(
+            mapped,
+            RecoveryExecutionError::Evidence(EvidenceError::QuotaExceeded {
+                field: "nodes",
+                maximum: 4
+            })
+        ));
+    }
 }

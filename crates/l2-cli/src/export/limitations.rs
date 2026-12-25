@@ -2,8 +2,8 @@
 
 use super::{
     coverage::{
-        cohort_analysis_complete, coverage_add, flow_reconstruction_coverage,
-        reconstruction_is_complete,
+        cohort_analysis_complete, coverage_add, flow_analysis_complete,
+        flow_reconstruction_coverage, tshark_is_complete,
     },
     evidence::EvidenceCoverage,
     summary::{Summary, summary_text, write_reconstruction_omissions},
@@ -14,7 +14,7 @@ use std::{
     collections::BTreeMap,
     error::Error,
     fs::{self, File},
-    io::{self, BufRead, BufReader, Write},
+    io::{self, BufRead, BufReader, BufWriter, Write},
     path::{Path, PathBuf},
 };
 
@@ -38,7 +38,7 @@ pub(super) enum CaseLimitationOrigin<'a> {
 
 pub(super) struct LimitationSpool {
     path: PathBuf,
-    file: File,
+    file: BufWriter<File>,
     pub(super) count: u64,
     pub(super) blocking_count: u64,
     static_case_limitations: BTreeMap<String, StaticCaseLimitationCoverage>,
@@ -47,7 +47,7 @@ pub(super) struct LimitationSpool {
 impl LimitationSpool {
     pub(super) fn new(staging: &Path) -> io::Result<Self> {
         let path = staging.join(".l2solver-limitations.jsonl");
-        let file = File::options().write(true).create_new(true).open(&path)?;
+        let file = BufWriter::new(File::options().write(true).create_new(true).open(&path)?);
         Ok(Self {
             path,
             file,
@@ -117,9 +117,8 @@ impl LimitationSpool {
         Ok(())
     }
 
-    pub(super) fn write_to(&mut self, output: &mut File) -> Result<(), Box<dyn Error>> {
+    pub(super) fn write_to(&mut self, output: &mut impl Write) -> Result<(), Box<dyn Error>> {
         self.file.flush()?;
-        self.file.sync_all()?;
         let mut rows = BufReader::new(File::open(&self.path)?);
         let mut line = String::new();
         while rows.read_line(&mut line)? != 0 {
@@ -148,7 +147,6 @@ impl LimitationSpool {
     }
 
     pub(super) fn remove(self) -> io::Result<()> {
-        self.file.sync_all()?;
         drop(self.file);
         fs::remove_file(self.path)
     }
@@ -195,41 +193,8 @@ pub(super) fn add_source_limitations(
     )?;
     let collection = source.collection_summary;
     if l2_workbench::capture_collection::reports_incomplete_collection(collection) {
-        let messages = [
-            (
-                collection.incomplete_sections,
-                "Source reports ",
-                " incomplete collection sections",
-            ),
-            (
-                collection.packet_block_packets_dropped,
-                "Obsolete Packet Blocks report ",
-                " packets dropped between captured packets",
-            ),
-            (
-                collection.packet_blocks_with_unavailable_drop_count,
-                "",
-                " obsolete Packet Blocks have an unavailable drop count",
-            ),
-            (
-                collection.enhanced_packet_packets_dropped.unwrap_or(0),
-                "Enhanced Packet Blocks report ",
-                " packets dropped between captured packets",
-            ),
-            (
-                collection
-                    .interface_statistics_interface_dropped
-                    .unwrap_or(0),
-                "Interface Statistics Blocks report ",
-                " cumulative interface drops",
-            ),
-            (
-                collection.interface_statistics_os_dropped.unwrap_or(0),
-                "Interface Statistics Blocks report ",
-                " cumulative operating-system drops",
-            ),
-        ];
-        for (count, prefix, suffix) in messages {
+        for (count, _, prefix, suffix) in super::coverage::source_collection_drop_counts(collection)
+        {
             if count != 0 {
                 limitations.push(None, format!("{prefix}{count}{suffix}"))?;
             }
@@ -256,7 +221,7 @@ pub(super) fn write_limitations(
     if !limitations_required(summary) {
         return Ok(());
     }
-    let mut output = File::create_new(directory.join("limitations.txt"))?;
+    let mut output = BufWriter::new(File::create_new(directory.join("limitations.txt"))?);
     writeln!(output, "L2Solver capture export limitations")?;
     write_flow_limitations(&mut output, summary)?;
     write_cohort_limitations(&mut output, summary)?;
@@ -270,34 +235,49 @@ pub(super) fn write_limitations(
         writeln!(output, "TShark: {}", summary_text(issue))?;
     }
     summary.limitations.write_to(&mut output)?;
-    output.sync_all()?;
+    output
+        .into_inner()
+        .map_err(io::IntoInnerError::into_error)?
+        .sync_all()?;
     Ok(())
 }
 
-const fn limitations_required(summary: &Summary<'_>) -> bool {
-    let analysis = &summary.coverage.analysis;
-    summary.limitations.count != 0
-        || analysis.incomplete_flows != 0
-        || analysis.omitted_flow_records != 0
-        || analysis.range_omission_flows != 0
-        || !reconstruction_is_complete(&flow_reconstruction_coverage(summary.coverage))
-        || !reconstruction_is_complete(&analysis.supplementary_pages.reconstruction_omissions)
-        || !reconstruction_is_complete(&summary.coverage.cohort_reconstruction)
-        || !cohort_analysis_complete(summary.coverage)
-        || l2_workbench::capture_collection::reports_incomplete_collection(
-            summary.coverage.source.collection_summary,
-        )
-        || summary.discovery.artifacts.references_omitted != 0
-        || summary.evidence.omitted_cases != 0
-        || summary.tshark_error.is_some()
-        || !summary.tshark.issues.is_empty()
+pub(super) fn limitations_required(summary: &Summary<'_>) -> bool {
+    limitations_required_for(
+        summary.limitations.count,
+        summary.coverage,
+        summary.discovery.artifacts.references_omitted,
+        summary.evidence.omitted_cases,
+        summary.discovery.recovery.is_complete(),
+        tshark_is_complete(summary.tshark, summary.tshark_error),
+    )
 }
 
-fn write_evidence_limitations(output: &mut File, evidence: EvidenceCoverage) -> io::Result<()> {
+pub(super) const fn limitations_required_for(
+    limitation_count: u64,
+    coverage: &workbench::full_source::FullSourceCoverage,
+    references_omitted: u64,
+    omitted_cases: u64,
+    recovery_complete: bool,
+    tshark_complete: bool,
+) -> bool {
+    limitation_count != 0
+        || !flow_analysis_complete(coverage)
+        || !cohort_analysis_complete(coverage)
+        || references_omitted != 0
+        || omitted_cases != 0
+        || !recovery_complete
+        || !tshark_complete
+}
+
+fn write_evidence_limitations(
+    output: &mut impl Write,
+    evidence: EvidenceCoverage,
+) -> io::Result<()> {
     if evidence.omitted_cases != 0 {
         writeln!(
             output,
-            "Evidence sidecar retained {} of {} Cases; {} complete Case records ({} encoded bytes) exceeded the {} byte aggregate evidence budget",
+            "Evidence sidecar retained {} of {} Cases; {} complete Case records ({} compressed bytes) exceeded the {} byte aggregate evidence budget",
             evidence.retained_cases,
             evidence.selected_cases,
             evidence.omitted_cases,
@@ -308,7 +288,7 @@ fn write_evidence_limitations(output: &mut File, evidence: EvidenceCoverage) -> 
     Ok(())
 }
 
-fn write_flow_limitations(output: &mut File, summary: &Summary<'_>) -> io::Result<()> {
+fn write_flow_limitations(output: &mut impl Write, summary: &Summary<'_>) -> io::Result<()> {
     let analysis = &summary.coverage.analysis;
     if analysis.incomplete_flows != 0 || analysis.omitted_flow_records != 0 {
         writeln!(
@@ -355,7 +335,7 @@ fn write_flow_limitations(output: &mut File, summary: &Summary<'_>) -> io::Resul
     )
 }
 
-fn write_cohort_limitations(output: &mut File, summary: &Summary<'_>) -> io::Result<()> {
+fn write_cohort_limitations(output: &mut impl Write, summary: &Summary<'_>) -> io::Result<()> {
     if !cohort_analysis_complete(summary.coverage) {
         if let Some(cohorts) = summary.coverage.cohort_analysis {
             writeln!(
@@ -391,7 +371,7 @@ fn write_cohort_limitations(output: &mut File, summary: &Summary<'_>) -> io::Res
 }
 
 pub(super) fn write_artifact_limitations(
-    output: &mut File,
+    output: &mut impl Write,
     summary: &Summary<'_>,
 ) -> io::Result<()> {
     let coverage = summary.discovery.artifacts;

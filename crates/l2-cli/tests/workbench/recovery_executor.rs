@@ -3786,12 +3786,12 @@ fn framing_edge_and_node_quotas_record_typed_omissions_with_rollback() -> Result
     for fill_nodes in [false, true] {
         let mut case = Case::new();
         let inp = mapped_tcp_run(&mut case, b"abcd", b"framing quota")?;
-        let (res, lim) = if fill_nodes {
+        let (res, lim, expected_used) = if fill_nodes {
             super::test_support::fill_case_nodes_to_quota(&mut case)?;
-            (RecoveryResource::EvidenceNodes, MAX_NODES)
+            (RecoveryResource::EvidenceNodes, MAX_NODES, MAX_NODES)
         } else {
             fill_edges_to_quota(&mut case, inp, MAX_EDGES - 6)?;
-            (RecoveryResource::EvidenceEdges, MAX_EDGES)
+            (RecoveryResource::EvidenceEdges, MAX_EDGES, MAX_EDGES - 6)
         };
         let rule = FramingKind::FixedSize { bytes: 2 };
         let mut coord = RecoveryCoordinator::new(pol.resources);
@@ -3815,12 +3815,12 @@ fn framing_edge_and_node_quotas_record_typed_omissions_with_rollback() -> Result
                 result: RecoveryResult::ResourceExhausted {
                     resource: res,
                     limit: lim,
-                    used: lim,
+                    used: expected_used,
                     requested: 1
                 },
             })
         );
-        assert!(ex.omissions.iter().any(|o| matches!(o, RecoveryOmission::ResourceExhausted { task: RecoveryTask::MaterializeFraming(FramingKind::FixedSize { bytes: 2 }), input_node_ids, resource, limit, used, requested: 1 } if input_node_ids == &[inp] && *resource == res && *limit == lim && *used == lim)));
+        assert!(ex.omissions.iter().any(|o| matches!(o, RecoveryOmission::ResourceExhausted { task: RecoveryTask::MaterializeFraming(FramingKind::FixedSize { bytes: 2 }), input_node_ids, resource, limit, used, requested: 1 } if input_node_ids == &[inp] && *resource == res && *limit == lim && *used == expected_used)));
     }
     Ok(())
 }

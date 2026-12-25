@@ -32,11 +32,8 @@ pub(in crate::workbench::recovery_executor::relational) fn verify_structural_ass
 }
 
 use super::{
-    AcceptedRecordSchema, GateStatus, MAX_CACHED_SCHEMA_PLANS, SchemaAlternative, SchemaGateReport,
-    SchemaOffsetScope, SchemaPlan, SchemaPlanCache,
-    key::{SchemaHeaderKey, SchemaLayoutKey},
-    operational,
-    screen::SchemaAlternativeEvaluation,
+    AcceptedRecordSchema, GateStatus, MAX_CACHED_SCHEMA_PLANS, SchemaAlternative,
+    SchemaOffsetScope, SchemaPlanCache, operational, screen::SchemaAlternativeEvaluation,
 };
 use crate::workbench::recovery_executor::{
     RecoveryExecutionError,
@@ -49,7 +46,6 @@ use serde::{
     Deserialize, Serialize, Serializer,
     ser::{SerializeSeq, SerializeStruct},
 };
-use serde_json::Value;
 use std::cell::Cell;
 
 // Earlier gate snapshots do not carry the structural witness needed for replay
@@ -126,6 +122,7 @@ impl Serialize for CacheRef<'_> {
             &PlansRef {
                 cache: self.cache,
                 producers,
+                nested_limit_exceeded: &self.nested_limit_exceeded,
             },
         )?;
         result.serialize_field(
@@ -145,6 +142,7 @@ impl Serialize for CacheRef<'_> {
 struct PlansRef<'a> {
     cache: &'a SchemaPlanCache,
     producers: ProducersRef<'a>,
+    nested_limit_exceeded: &'a Cell<bool>,
 }
 
 #[derive(Clone, Copy)]
@@ -165,71 +163,79 @@ impl Serialize for PlansRef<'_> {
                 .as_deref()
                 .and_then(|rule| self.producers.index(rule))
                 .ok_or_else(|| serde::ser::Error::custom("schema producer is missing"))?;
-            sequence.serialize_element(&PlanRef::new(key, producer, plan))?;
+            sequence.serialize_element(&PlanEntryDto {
+                key,
+                producer,
+                plan: PlanBodyDto {
+                    alternatives: AlternativesRef {
+                        alternatives: &plan.alternatives,
+                        nested_limit_exceeded: self.nested_limit_exceeded,
+                    },
+                    observation_work_bytes: plan.observation_work_bytes,
+                    details: &plan.details,
+                    work_limited: plan.work_limited,
+                    has_unassigned_family_messages: plan.has_unassigned_family_messages,
+                    family_search_complete: plan.family_search_complete,
+                    assessment_scope: plan.assessment_scope,
+                },
+            })?;
         }
         sequence.end()
     }
 }
 
-#[derive(Serialize)]
-struct PlanRef<'a> {
-    key: &'a SchemaLayoutKey,
+#[derive(Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+struct PlanEntryDto<K, P> {
+    key: K,
     producer: usize,
-    plan: PlanBodyRef<'a>,
+    plan: P,
 }
 
-impl<'a> PlanRef<'a> {
-    const fn new(key: &'a SchemaLayoutKey, producer: usize, plan: &'a SchemaPlan) -> Self {
-        Self {
-            key,
-            producer,
-            plan: PlanBodyRef(plan),
-        }
-    }
+#[derive(Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+struct PlanBodyDto<A, D> {
+    alternatives: A,
+    observation_work_bytes: usize,
+    details: D,
+    work_limited: bool,
+    has_unassigned_family_messages: bool,
+    family_search_complete: bool,
+    assessment_scope: SchemaOffsetScope,
 }
 
-struct PlanBodyRef<'a>(&'a SchemaPlan);
-
-impl Serialize for PlanBodyRef<'_> {
-    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
-        #[derive(Serialize)]
-        struct Body<'a> {
-            alternatives: AlternativesRef<'a>,
-            observation_work_bytes: usize,
-            details: &'a Value,
-            work_limited: bool,
-            has_unassigned_family_messages: bool,
-            family_search_complete: bool,
-            assessment_scope: SchemaOffsetScope,
-        }
-        let plan = self.0;
-        Body {
-            alternatives: AlternativesRef(&plan.alternatives),
-            observation_work_bytes: plan.observation_work_bytes,
-            details: &plan.details,
-            work_limited: plan.work_limited,
-            has_unassigned_family_messages: plan.has_unassigned_family_messages,
-            family_search_complete: plan.family_search_complete,
-            assessment_scope: plan.assessment_scope,
-        }
-        .serialize(serializer)
-    }
+#[derive(Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+struct HeaderEntryDto<K, D> {
+    key: K,
+    producer: usize,
+    description: D,
+    omitted_models: usize,
 }
 
-struct AlternativesRef<'a>(&'a [SchemaAlternative]);
+struct AlternativesRef<'a> {
+    alternatives: &'a [SchemaAlternative],
+    nested_limit_exceeded: &'a Cell<bool>,
+}
 
 impl Serialize for AlternativesRef<'_> {
     fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
-        let mut sequence = serializer.serialize_seq(Some(self.0.len()))?;
-        for alternative in self.0 {
+        let mut sequence = serializer.serialize_seq(Some(self.alternatives.len()))?;
+        for alternative in self.alternatives {
             let observed = alternative
                 .observed
                 .as_ref()
-                .map(Observed::capture)
-                .transpose()
-                .map_err(serde::ser::Error::custom)?;
-            sequence.serialize_element(&AlternativeRef {
-                label: &alternative.label,
+                .map(|observed| {
+                    Observed::capture(observed).map_err(|error| {
+                        if error == MISSING_WITNESS_ERROR {
+                            self.nested_limit_exceeded.set(true);
+                        }
+                        serde::ser::Error::custom(error)
+                    })
+                })
+                .transpose()?;
+            sequence.serialize_element(&AlternativeDto {
+                label: alternative.label.as_str(),
                 frame_indices: alternative.frame_indices.as_deref(),
                 discovery_report: alternative.discovery_report.as_ref(),
                 limits: alternative.limits,
@@ -248,11 +254,12 @@ impl Serialize for AlternativesRef<'_> {
     }
 }
 
-#[derive(Serialize)]
-struct AlternativeRef<'a> {
-    label: &'a str,
-    frame_indices: Option<&'a [usize]>,
-    discovery_report: Option<&'a SchemaGateReport>,
+#[derive(Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+struct AlternativeDto<L, I, R, O, D> {
+    label: L,
+    frame_indices: Option<I>,
+    discovery_report: Option<R>,
     limits: RecordSchemaProposalLimits,
     discovery_work_bytes: usize,
     learning_message_count: usize,
@@ -261,9 +268,12 @@ struct AlternativeRef<'a> {
     learning_session_count: usize,
     proposal_search_exhaustive: bool,
     status: GateStatus,
-    observed: Option<Observed<&'a AcceptedRecordSchema, &'a structural::StructuralWitness>>,
-    details: &'a Value,
+    observed: Option<O>,
+    details: D,
 }
+
+const MISSING_WITNESS_ERROR: &str =
+    "structural schema evidence cannot be checkpointed without its witness";
 
 #[derive(Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
@@ -298,7 +308,7 @@ impl<'a> Observed<&'a AcceptedRecordSchema, &'a structural::StructuralWitness> {
             && observed.counts.exact_artifact_matches == 0
             && observed.structural_witness.is_none()
         {
-            return Err("structural schema evidence cannot be checkpointed without its witness");
+            return Err(MISSING_WITNESS_ERROR);
         }
         Ok(Self {
             exact_artifact_matches: observed.counts.exact_artifact_matches,
@@ -332,13 +342,6 @@ struct HeadersRef<'a> {
 
 impl Serialize for HeadersRef<'_> {
     fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
-        #[derive(Serialize)]
-        struct HeaderRef<'a, T> {
-            key: &'a SchemaHeaderKey,
-            producer: usize,
-            description: T,
-            omitted_models: usize,
-        }
         let mut sequence = serializer.serialize_seq(Some(self.cache.header_plans.len()))?;
         for (key, plan) in &self.cache.header_plans {
             let producer = plan
@@ -355,7 +358,7 @@ impl Serialize for HeadersRef<'_> {
                     }
                     serde::ser::Error::custom(error)
                 })?;
-            sequence.serialize_element(&HeaderRef {
+            sequence.serialize_element(&HeaderEntryDto {
                 key,
                 producer,
                 description,

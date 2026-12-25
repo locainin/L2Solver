@@ -528,7 +528,14 @@ fn default_resource_policy(
 fn candidate_task_identity_byte_budget(
     max_candidates: usize,
 ) -> Result<usize, RecoveryExecutionError> {
-    let maximum_identity_bytes = maximum_task_identity_bytes(&candidate_task_identity_templates())?;
+    static MAX_IDENTITY_BYTES: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+    let maximum_identity_bytes = if let Some(&value) = MAX_IDENTITY_BYTES.get() {
+        value
+    } else {
+        let value = maximum_task_identity_bytes(&candidate_task_identity_templates())?;
+        let _ = MAX_IDENTITY_BYTES.set(value);
+        value
+    };
     max_candidates
         .checked_mul(maximum_identity_bytes)
         .ok_or_else(|| {
@@ -611,10 +618,17 @@ fn record_identity_templates(byte_orders: [ByteOrder; 2]) -> Vec<RecoveryTask> {
 fn transform_proposal_identity_byte_budget(
     max_associations: usize,
 ) -> Result<usize, RecoveryExecutionError> {
-    let tasks: Vec<_> = transform_proposal_operations()
-        .map(RecoveryTask::transform)
-        .collect();
-    let maximum_identity_bytes = maximum_task_identity_bytes(&tasks)?;
+    static MAX_PROPOSAL_IDENTITY_BYTES: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+    let maximum_identity_bytes = if let Some(&value) = MAX_PROPOSAL_IDENTITY_BYTES.get() {
+        value
+    } else {
+        let tasks: Vec<_> = transform_proposal_operations()
+            .map(RecoveryTask::transform)
+            .collect();
+        let value = maximum_task_identity_bytes(&tasks)?;
+        let _ = MAX_PROPOSAL_IDENTITY_BYTES.set(value);
+        value
+    };
     max_associations
         .checked_mul(maximum_identity_bytes)
         .ok_or_else(|| {

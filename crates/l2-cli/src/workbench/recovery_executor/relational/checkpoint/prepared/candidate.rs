@@ -1,26 +1,27 @@
 //! Replay every retained positive result before publishing a saved cohort
 
 use super::super::super::{
-    AppliedOutput, DecodedFrameOutput, aggregate_validator,
+    AppliedOutput, DecodedFrameOutput,
     application::{AggregateOutput, accepted_record_schema_json, concatenate_outputs},
     operational,
     record_gate::{
-        AcceptedRecordSchema, SchemaCacheRestoreContext, StructuralEvidence,
+        AcceptedFrameIdentity, AcceptedRecordSchema, SchemaCacheRestoreContext, StructuralEvidence,
         checkpoint::{accepted, replay, structural},
     },
-    report,
+    report, reserve_exact, reserve_executor_memory,
 };
-use crate::workbench::recovery_executor::RecoveryExecutionError;
+use crate::{io_writers::BoundedCounter, workbench::recovery_executor::RecoveryExecutionError};
 use l2_workbench::{
-    artifact::{ArtifactValidationOutcome, PngChunk},
-    job::MemoryClass,
+    artifact::ArtifactValidationOutcome,
     protocol::{
-        RelationalFit, RelationalFitStatus, RelationalOutputMapping, RelationalSessionCheck,
-        RelationalSessionId, RelationalTransformRule,
+        RecordGroupReceipt, RecordSchema, RecordSchemaStrategy, RelationalFit, RelationalFitStatus,
+        RelationalOutputMapping, RelationalSessionCheck, RelationalSessionId,
+        RelationalTransformRule,
     },
     recovery::RecoveryError,
     sha256,
 };
+use serde::Deserialize;
 
 #[derive(Clone, Copy)]
 pub(in crate::workbench::recovery_executor::relational) struct CandidateVerification<'a> {
@@ -170,6 +171,17 @@ fn verify_reported_evidence(
     Ok(())
 }
 
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ReportedAcceptedRecordSchema {
+    schema: RecordSchema,
+    strategy: RecordSchemaStrategy,
+    frame_indices: Vec<usize>,
+    frame_identities: Vec<AcceptedFrameIdentity>,
+    artifact_receipt: RecordGroupReceipt,
+    artifact_format: String,
+}
+
 fn verify_reported_schema(
     saved: CandidateVerification<'_>,
     schema_value: &serde_json::Value,
@@ -179,56 +191,59 @@ fn verify_reported_schema(
     // The report holds a complete receipt; the format is displayed as a debug name there
     let limit = (context.maximum_workspace_bytes / 128)
         .min(context.work.remaining_verification_work_bytes());
-    let mut counter =
-        crate::output::BoundedWriter::named(std::io::sink(), limit, "saved schema receipt");
+    let mut counter = BoundedCounter::new(limit, "saved schema receipt");
     let write_result = serde_json::to_writer(&mut counter, schema_value);
     replay::charge(context, counter.written())?;
     write_result.map_err(|error| {
         operational("saved schema receipt exceeds verification workspace", error)
     })?;
-    let _memory = context
-        .memory
-        .try_reserve(
-            MemoryClass::Executor,
-            u64::try_from(context.maximum_workspace_bytes)
-                .map_err(|_| RecoveryError::InvalidCheckpoint)?,
-        )
-        .map_err(|error| operational("reported schema receipt admission failed", error))?;
-    let mut encoded = schema_value.clone();
-    let object = encoded
-        .as_object_mut()
-        .ok_or(RecoveryError::InvalidCheckpoint)?;
-    if object.get("artifact_format")
-        != Some(&serde_json::json!(format!(
-            "{:?}",
-            saved.rule.parser_format
-        )))
-    {
-        return Err(RecoveryError::InvalidCheckpoint.into());
-    }
-    object.insert(
-        "artifact_format".to_owned(),
-        serde_json::to_value(saved.rule.parser_format)
-            .map_err(|_| RecoveryError::InvalidCheckpoint)?,
-    );
-    let reported_schema: AcceptedRecordSchema =
-        serde_json::from_value(encoded).map_err(|_| RecoveryError::InvalidCheckpoint)?;
-    if accepted_record_schema_json(&reported_schema) != *schema_value
-        || saved
-            .accepted_schema
-            .is_some_and(|saved| accepted_record_schema_json(saved) != *schema_value)
-    {
-        return Err(RecoveryError::InvalidCheckpoint.into());
-    }
-    if saved.accepted_schema.is_none() {
-        accepted::verify(
-            &reported_schema,
-            frames,
-            context.schema_limits.discovery.record_limits,
-            context,
+    let decode_reservation = counter
+        .written()
+        .saturating_mul(16)
+        .min(context.maximum_workspace_bytes);
+    if let Some(saved_schema) = saved.accepted_schema {
+        // The retained schema was already replayed above; only verify report equality
+        let _memory = reserve_executor_memory(
+            context.memory,
+            decode_reservation,
+            "reported schema receipt admission failed",
         )?;
+        if accepted_record_schema_json(saved_schema) != *schema_value {
+            return Err(RecoveryError::InvalidCheckpoint.into());
+        }
+        return Ok(());
     }
-    Ok(())
+    let reported_schema = {
+        // Release receipt decode memory before accepted::verify reserves its own workspace
+        let _memory = reserve_executor_memory(
+            context.memory,
+            decode_reservation,
+            "reported schema receipt admission failed",
+        )?;
+        let reported = ReportedAcceptedRecordSchema::deserialize(schema_value)
+            .map_err(|_| RecoveryError::InvalidCheckpoint)?;
+        if reported.artifact_format != format!("{:?}", saved.rule.parser_format) {
+            return Err(RecoveryError::InvalidCheckpoint.into());
+        }
+        let parsed = AcceptedRecordSchema {
+            schema: reported.schema,
+            strategy: reported.strategy,
+            frame_indices: reported.frame_indices,
+            frame_identities: reported.frame_identities,
+            artifact_receipt: reported.artifact_receipt,
+            artifact_format: saved.rule.parser_format,
+        };
+        if accepted_record_schema_json(&parsed) != *schema_value {
+            return Err(RecoveryError::InvalidCheckpoint.into());
+        }
+        parsed
+    };
+    accepted::verify(
+        &reported_schema,
+        frames,
+        context.schema_limits.discovery.record_limits,
+        context,
+    )
 }
 
 fn verify_fit(
@@ -237,10 +252,7 @@ fn verify_fit(
     outputs: &[l2_workbench::protocol::RelationalAppliedOutput],
     context: &mut SchemaCacheRestoreContext<'_, '_>,
 ) -> Result<(), RecoveryExecutionError> {
-    let mut checks = Vec::new();
-    checks
-        .try_reserve_exact(sessions.len())
-        .map_err(|error| operational("saved fit verification allocation failed", error))?;
+    let mut checks = reserve_exact(sessions.len(), "saved fit verification allocation failed")?;
     for session in sessions {
         let output = outputs
             .iter()
@@ -299,14 +311,11 @@ fn verify_aggregate(
 ) -> Result<(), RecoveryExecutionError> {
     let first = outputs.first().ok_or(RecoveryError::InvalidCheckpoint)?;
     let length = aggregate_size(outputs, context)?;
-    let _memory = context
-        .memory
-        .try_reserve(
-            MemoryClass::Executor,
-            u64::try_from(context.maximum_workspace_bytes)
-                .map_err(|_| RecoveryError::InvalidCheckpoint)?,
-        )
-        .map_err(|error| operational("saved aggregate verification admission failed", error))?;
+    let _memory = reserve_executor_memory(
+        context.memory,
+        context.maximum_workspace_bytes,
+        "saved aggregate verification admission failed",
+    )?;
     // Join and check the same ordered mappings used by normal publication
     replay::charge(context, length)?;
     let aggregate = concatenate_outputs(outputs, length, context.job)?;
@@ -320,19 +329,13 @@ fn verify_aggregate(
         verify_saved_aggregate(saved, rule, first, &aggregate, work_bytes, &digest)?;
     }
     // A matching byte string must still have one exact artifact boundary
-    let mut policy = context.artifact_policy;
-    policy.png_limits.max_chunks = policy
-        .png_limits
-        .max_chunks
-        .min((context.maximum_workspace_bytes / 16) / size_of::<PngChunk<'_>>());
-    let allowance = (context.maximum_workspace_bytes / 16)
-        .min(context.work.remaining_verification_work_bytes());
-    let validator = aggregate_validator(policy, length, allowance)?;
-    let mut remaining = allowance;
-    let outcome =
-        validator.validate_as_with_zip_budget(rule.parser_format, &aggregate.bytes, &mut remaining);
-    let expansion_work = allowance - remaining;
-    replay::charge(context, expansion_work)?;
+    let logical_workspace = context.maximum_workspace_bytes / 16;
+    let (outcome, expansion_work) = accepted::run_checkpoint_artifact_validator(
+        rule.parser_format,
+        &aggregate.bytes,
+        logical_workspace,
+        context,
+    )?;
     if let Some(reported) = reported {
         verify_aggregate_report(
             reported,
@@ -344,18 +347,11 @@ fn verify_aggregate(
             &outcome,
         )?;
     }
-    match outcome {
-        ArtifactValidationOutcome::Validated { range, .. }
-            if range.offset == 0 && range.length == length =>
-        {
-            Ok(())
-        }
-        ArtifactValidationOutcome::Omitted { reason, .. } => Err(operational(
-            "saved aggregate parser was resource limited",
-            std::io::Error::other(format!("{reason:?}")),
-        )),
-        _ => Err(RecoveryError::InvalidCheckpoint.into()),
-    }
+    accepted::require_exact_checkpoint_artifact(
+        &outcome,
+        length,
+        "saved aggregate parser was resource limited",
+    )
 }
 
 fn aggregate_size(
@@ -442,4 +438,84 @@ fn verify_aggregate_report(
         return Err(RecoveryError::InvalidCheckpoint.into());
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod regression_tests {
+    use super::*;
+    use crate::workbench::recovery_executor::relational::{
+        gate_checkpoint_tests::{Fixture, PLAN_WORKSPACE_LIMIT},
+        materialization_tests::replay_frozen_frames,
+        record_gate::{SchemaCandidateOptions, SchemaPlanCache},
+    };
+    use l2_workbench::{
+        artifact::{ArtifactValidationFormat, ArtifactValidationPolicy},
+        job::MemoryBudget,
+        protocol::{RecordSchemaProposalLimits, RelationalRestoreBudget},
+    };
+    use std::error::Error;
+
+    const WORK_LIMIT: usize = 64 * 1024 * 1024;
+
+    #[test]
+    fn reported_schema_verification_holds_one_workspace_reservation() -> Result<(), Box<dyn Error>>
+    {
+        let fixture = Fixture::new()?;
+        let (samples, stored) = (fixture.samples(), fixture.stored());
+        let frames = replay_frozen_frames(
+            &samples,
+            &stored,
+            &fixture.sessions,
+            &fixture.correct,
+            WORK_LIMIT,
+        )?;
+        let accepted = SchemaPlanCache::default()
+            .screen_candidate(
+                &frames,
+                &fixture.report,
+                SchemaCandidateOptions {
+                    parser_format: ArtifactValidationFormat::Png,
+                    schema_limits: RecordSchemaProposalLimits::default(),
+                    artifact_policy: ArtifactValidationPolicy::default(),
+                    work_limit: WORK_LIMIT,
+                    job: None,
+                    producer_rule: Some(&fixture.correct),
+                    structural_admission: None,
+                },
+            )?
+            .accepted_schema
+            .ok_or("fixture did not produce an accepted schema")?;
+        let evidence = serde_json::json!({
+            "candidate_index":0,
+            "artifact_validated":true,
+            "structurally_supported":false,
+            "accepted_record_schema":accepted_record_schema_json(&accepted),
+        });
+        // Less than two full workspaces: a second concurrent reservation would be refused
+        let memory = MemoryBudget::new(u64::try_from(PLAN_WORKSPACE_LIMIT + 16 * 1024 * 1024)?);
+        let mut work = RelationalRestoreBudget::new(WORK_LIMIT, 100_000);
+        let mut context = fixture.restore_context(
+            &samples,
+            &stored,
+            RecordSchemaProposalLimits::default(),
+            &memory,
+            &mut work,
+        );
+        verify_candidate(
+            CandidateVerification {
+                candidate_index: 0,
+                rule: &fixture.correct,
+                saved_outputs: &[],
+                saved_frames: &[],
+                accepted_schema: None,
+                structural_evidence: None,
+                reported: None,
+                reported_evidence: Some(&evidence),
+                reported_aggregate: None,
+            },
+            &mut context,
+        )?;
+        assert_eq!(memory.snapshot()?.rejected, 0);
+        Ok(())
+    }
 }

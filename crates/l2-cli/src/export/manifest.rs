@@ -3,7 +3,12 @@
 use super::{coverage::tshark_is_complete, evidence, summary::Summary};
 use crate::workbench;
 use serde::Serialize;
-use std::{error::Error, fs::File, io::Write, path::Path};
+use std::{
+    error::Error,
+    fs::File,
+    io::{self, BufWriter, Write},
+    path::Path,
+};
 
 #[derive(Serialize)]
 struct TsharkManifest {
@@ -33,10 +38,11 @@ pub(super) fn write_manifest(
     if let Some(error) = summary.tshark_error {
         issues.push(error.to_owned());
     }
-    let mut output = File::options()
+    let file = File::options()
         .write(true)
         .create_new(true)
         .open(directory.join("manifest.json"))?;
+    let mut output = BufWriter::new(file);
     output.write_all(b"{\"schema_version\":1,\"export_status\":")?;
     serde_json::to_writer(
         &mut output,
@@ -89,6 +95,9 @@ pub(super) fn write_manifest(
         },
     )?;
     output.write_all(b"}\n")?;
-    output.sync_all()?;
+    output
+        .into_inner()
+        .map_err(io::IntoInnerError::into_error)?
+        .sync_all()?;
     Ok(())
 }

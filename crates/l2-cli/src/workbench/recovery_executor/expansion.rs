@@ -1,12 +1,12 @@
 use super::super::expand;
-use super::evidence::{add_transaction_edge, add_transaction_links, case_evidence_quota};
+use super::evidence::{add_transaction_edge, add_transaction_links};
 use super::format::is_recovery_byte_child_kind;
 use super::{
     DERIVED_REASON, Executor, RecoveryCandidateId, RecoveryExecutionError, RecoveryOmission,
     RecoveryStage, RecoveryTask,
 };
 use l2_workbench::{
-    evidence::{Case, Edge, EvidenceError, EvidenceStatus},
+    evidence::{Case, Edge, EvidenceStatus},
     recovery::{BudgetCheck, RecoveryError, RecoveryResult},
 };
 use serde_json::json;
@@ -55,7 +55,12 @@ impl Executor<'_> {
         let commit = match commit {
             Ok(commit) => commit,
             Err(error) => {
-                self.finish_expansion_case_quota(candidate_id, origins, error)?;
+                self.finish_case_evidence_quota(
+                    candidate_id,
+                    RecoveryTask::RecursiveExpansion,
+                    origins,
+                    error,
+                )?;
                 return Ok(());
             }
         };
@@ -72,50 +77,6 @@ impl Executor<'_> {
         if commit.enqueue_children {
             self.enqueue_derived_children(candidate_id, &commit.children, false)?;
         }
-        Ok(())
-    }
-
-    fn finish_expansion_case_quota(
-        &mut self,
-        candidate_id: RecoveryCandidateId,
-        origins: &[u64],
-        error: RecoveryExecutionError,
-    ) -> Result<(), RecoveryExecutionError> {
-        let evidence_error = match &error {
-            RecoveryExecutionError::Evidence(evidence_error) => Some(evidence_error),
-            RecoveryExecutionError::Operational {
-                stage: RecoveryStage::RecursiveExpansion,
-                source,
-            } => source
-                .source()
-                .and_then(|cause| cause.downcast_ref::<EvidenceError>()),
-            _ => None,
-        };
-        let quota = match evidence_error {
-            Some(evidence_error) => case_evidence_quota(self.case, evidence_error),
-            None => None,
-        };
-        let Some((resource, limit, used)) = quota else {
-            return Err(error);
-        };
-        let requested = 1;
-        self.finish(
-            candidate_id,
-            RecoveryResult::ResourceExhausted {
-                resource,
-                limit,
-                used,
-                requested,
-            },
-        )?;
-        self.omissions.push(RecoveryOmission::ResourceExhausted {
-            task: RecoveryTask::RecursiveExpansion,
-            input_node_ids: origins.to_vec(),
-            resource,
-            limit,
-            used,
-            requested,
-        });
         Ok(())
     }
 }
@@ -297,34 +258,25 @@ fn collect_expansion_outputs(
     case: &Case,
     expansion: &expand::ExpansionOutcome,
 ) -> (Vec<u64>, usize, usize) {
-    let node_kind = |node_id| {
-        case.nodes()
-            .binary_search_by_key(&node_id, |node| node.id)
-            .ok()
-            .and_then(|position| case.nodes().get(position))
-            .map(|node| node.kind.as_str())
-    };
-    let output_nodes = expansion
-        .created_nodes
-        .iter()
-        .copied()
-        .filter(|node_id| node_kind(*node_id).is_some_and(is_recovery_byte_child_kind))
-        .collect::<Vec<_>>();
-    let archive_child_count = output_nodes
-        .iter()
-        .filter(|node_id| node_kind(**node_id).is_some_and(|kind| kind == "archive_member"))
-        .count();
-    let supported_structure_count = expansion
-        .created_nodes
-        .iter()
-        .filter(|node_id| {
-            node_kind(**node_id).is_some_and(|kind| {
-                matches!(
-                    kind,
-                    "archive_structure" | "png_structure" | "der_structure"
-                )
-            })
-        })
-        .count();
+    let mut output_nodes = Vec::new();
+    let mut archive_child_count = 0_usize;
+    let mut supported_structure_count = 0_usize;
+    for node_id in expansion.created_nodes.iter().copied() {
+        let Some(kind) = case.node(node_id).map(|node| node.kind.as_str()) else {
+            continue;
+        };
+        if is_recovery_byte_child_kind(kind) {
+            output_nodes.push(node_id);
+            if kind == "archive_member" {
+                archive_child_count += 1;
+            }
+        }
+        if matches!(
+            kind,
+            "archive_structure" | "png_structure" | "der_structure"
+        ) {
+            supported_structure_count += 1;
+        }
+    }
     (output_nodes, archive_child_count, supported_structure_count)
 }

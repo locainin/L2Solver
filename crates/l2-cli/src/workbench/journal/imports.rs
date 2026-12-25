@@ -4,8 +4,7 @@ use l2_workbench::{
     journal::Journal,
     store::{Options, Store},
 };
-use sha2::{Digest, Sha256};
-use std::{error::Error, io::Read, path::Path};
+use std::{error::Error, io, path::Path};
 
 pub(super) fn events(
     journal: &mut Journal,
@@ -42,33 +41,21 @@ fn hash_source(path: &Path, maximum: u64) -> Result<(String, u64), Box<dyn Error
     if expected_length > maximum {
         return Err(format!("capture exceeds the configured {maximum}-byte source limit").into());
     }
-
-    let mut digest = Sha256::new();
-    let mut length = 0_u64;
-    let mut buffer = vec![0_u8; 64 * 1024].into_boxed_slice();
-    loop {
-        let count = input.read(&mut buffer)?;
-        if count == 0 {
-            break;
-        }
-        length = length
-            .checked_add(u64::try_from(count)?)
-            .ok_or("capture length exceeds the supported range")?;
-        if length > maximum {
-            return Err(
-                format!("capture exceeds the configured {maximum}-byte source limit").into(),
-            );
-        }
-        digest.update(
-            buffer
-                .get(..count)
-                .ok_or("capture reader exceeded its fixed buffer")?,
-        );
-    }
+    let (length, digest) = super::hash_reader(
+        &mut input,
+        maximum,
+        || {
+            io::Error::new(
+                io::ErrorKind::InvalidData,
+                format!("capture exceeds the configured {maximum}-byte source limit"),
+            )
+        },
+        || Ok(()),
+    )?;
     if length != expected_length || input.metadata()?.len() != expected_length {
         return Err("capture changed while its source identity was being checked".into());
     }
-    Ok((format!("{:x}", digest.finalize()), length))
+    Ok((digest, length))
 }
 
 fn mib_bytes(mib: u64) -> Result<u64, Box<dyn Error>> {

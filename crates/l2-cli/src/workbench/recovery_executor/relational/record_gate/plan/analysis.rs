@@ -1,10 +1,11 @@
 use super::super::super::super::RecoveryExecutionError;
+use super::super::super::reserve_exact;
 use super::super::screen::{
     ObservedSchemaEvaluations, SchemaAlternativeEvaluation, SchemaObserverOptions,
     SchemaScreenContext, SurvivingSchemaInputs, observe_surviving_schema,
 };
 use super::super::{GateStatus, SchemaAlternative};
-use super::super::{invalid_policy, operational, record_job_work};
+use super::super::{invalid_policy, record_job_work};
 use super::LearningMessages;
 use l2_workbench::{
     job::{Counter, Job, Phase},
@@ -12,9 +13,9 @@ use l2_workbench::{
         RecordDiscoveryError, RecordError, RecordInput, RecordSchemaAnalysisReport,
         RecordSchemaDiscoveryReport, RecordSchemaMultiStrategyAnalysisReport,
         RecordSchemaProposalLimits, RecordSchemaProposalReport, RecordSchemaStrategy,
-        RecordWorkBudget, analyze_record_inputs_with_repeated_boundaries_and_offsets,
-        analyze_record_inputs_with_repeated_boundaries_and_offsets_observed,
+        RecordWorkBudget, analyze_record_inputs_with_repeated_boundaries_and_offsets_observed,
     },
+    recovery::RecoveryError,
 };
 use serde_json::{Value, json};
 use std::{ops::ControlFlow, sync::Arc};
@@ -53,26 +54,23 @@ pub(super) fn analyze_group(
     let mut observer_work = 0_usize;
     let mut observer_error = None;
     let observer_indices = observer_indices(request)?;
-    let observer_context = observer_context(request, &observer_indices);
+    let context =
+        observer_context(request, &observer_indices).ok_or(RecoveryError::InvariantFailure)?;
     let training_inputs = record_input_refs(request.inputs, &request.messages.training_indices)?;
     let heldout_inputs = record_input_refs(request.inputs, &request.messages.heldout_indices)?;
     let mut schema_work = RecordWorkBudget::new(request.analysis_work_limit);
-    let analysis = if let Some(context) = observer_context.as_ref() {
-        analyze_with_observer(
-            request,
-            context,
-            &training_inputs,
-            &heldout_inputs,
-            ObserverAnalysisState {
-                work: &mut schema_work,
-                observed: &mut observed,
-                observer_work: &mut observer_work,
-                observer_error: &mut observer_error,
-            },
-        )
-    } else {
-        analyze_without_observer(request, &training_inputs, &heldout_inputs, &mut schema_work)
-    };
+    let analysis = analyze_with_observer(
+        request,
+        &context,
+        &training_inputs,
+        &heldout_inputs,
+        ObserverAnalysisState {
+            work: &mut schema_work,
+            observed: &mut observed,
+            observer_work: &mut observer_work,
+            observer_error: &mut observer_error,
+        },
+    );
     if let Some(error) = observer_error {
         return Err(error);
     }
@@ -101,10 +99,7 @@ fn record_input_refs<'inputs, 'bytes>(
     inputs: &'inputs [RecordInput<'bytes>],
     indices: &[usize],
 ) -> Result<Vec<&'inputs RecordInput<'bytes>>, RecoveryExecutionError> {
-    let mut selected = Vec::new();
-    selected
-        .try_reserve_exact(indices.len())
-        .map_err(|source| operational("record gate parser input allocation failed", source))?;
+    let mut selected = reserve_exact(indices.len(), "record gate parser input allocation failed")?;
     for index in indices {
         selected.push(
             inputs
@@ -118,18 +113,15 @@ fn record_input_refs<'inputs, 'bytes>(
 fn observer_indices(
     request: &AnalysisRequest<'_, '_>,
 ) -> Result<Vec<usize>, RecoveryExecutionError> {
-    let mut indices = Vec::new();
     if request.observer.is_none() {
-        return Ok(indices);
+        return Ok(Vec::new());
     }
     let count = request
         .messages
         .all_training_indices
         .len()
         .saturating_add(request.messages.all_heldout_indices.len());
-    indices
-        .try_reserve_exact(count)
-        .map_err(|source| operational("record gate observer index allocation failed", source))?;
+    let mut indices = reserve_exact(count, "record gate observer index allocation failed")?;
     indices.extend_from_slice(&request.messages.all_training_indices);
     indices.extend_from_slice(&request.messages.all_heldout_indices);
     indices.sort_unstable();
@@ -152,21 +144,6 @@ fn observer_context<'a>(
         structural_admission: options.structural_admission,
         full_input_bytes: request.messages.eligible_input_bytes,
     })
-}
-
-fn analyze_without_observer(
-    request: &AnalysisRequest<'_, '_>,
-    training_inputs: &[&RecordInput<'_>],
-    heldout_inputs: &[&RecordInput<'_>],
-    work: &mut RecordWorkBudget,
-) -> Result<RecordSchemaMultiStrategyAnalysisReport, RecordDiscoveryError> {
-    analyze_record_inputs_with_repeated_boundaries_and_offsets(
-        training_inputs,
-        heldout_inputs,
-        request.limits,
-        &request.messages.training_data_offsets,
-        work,
-    )
 }
 
 struct ObserverAnalysisState<'work> {
@@ -288,10 +265,10 @@ fn build_analysis_group(
     let fixed_exhaustive = analysis_exhaustive(&fixed);
     let repeated_exhaustive = repeated.as_ref().is_none_or(analysis_exhaustive);
     let exhaustive = fixed_exhaustive && repeated_exhaustive;
-    let mut alternatives = Vec::new();
-    alternatives
-        .try_reserve_exact(usize::from(repeated.is_some()).saturating_add(1))
-        .map_err(|source| operational("record gate strategy allocation failed", source))?;
+    let mut alternatives = reserve_exact(
+        usize::from(repeated.is_some()).saturating_add(1),
+        "record gate strategy allocation failed",
+    )?;
     alternatives.push(schema_alternative(
         format!("{}:fixed_layout", request.label),
         request,
@@ -467,14 +444,8 @@ fn combine_observed_evaluations(
 ) -> SchemaAlternativeEvaluation {
     let fixed = observed.fixed_layout;
     let repeated = observed.repeated_boundaries;
-    let structural_witness = fixed
-        .structural_witness
-        .clone()
-        .or_else(|| repeated.structural_witness.clone());
-    let accepted_schema = fixed
-        .accepted_schema
-        .clone()
-        .or_else(|| repeated.accepted_schema.clone());
+    let structural_witness = fixed.structural_witness.or(repeated.structural_witness);
+    let accepted_schema = fixed.accepted_schema.or(repeated.accepted_schema);
     let exact_artifact_survivor_ordinal = accepted_schema.as_ref().map_or_else(
         || {
             fixed

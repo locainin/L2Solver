@@ -1,13 +1,15 @@
 //! Compact exact JSON receipt for RGB reachability analysis
 
 use super::columns::ColumnGroup;
-use crate::{arguments::ImageReachabilityArgs, output::BoundedWriter};
+use crate::{
+    arguments::ImageReachabilityArgs, io_writers::FallibleVecWriter, output::BoundedWriter,
+};
 use l2_workbench::artifact::{
     CanonicalPixelLayout, PixelComponent, PixelCoordinate, PngPixelImage, ReachableRgbSet,
     RgbReachabilityReport,
 };
 use serde::{Serialize, Serializer, ser::SerializeSeq};
-use std::{error::Error, io};
+use std::error::Error;
 
 #[derive(Clone, Copy, Serialize)]
 pub(super) struct MaskDescriptor<'a> {
@@ -220,28 +222,10 @@ struct Bounds {
 pub(super) fn encode(context: &ReceiptContext<'_>) -> Result<Vec<u8>, Box<dyn Error>> {
     let receipt = make_receipt(context);
     let maximum = context.args.max_receipt_bytes.get();
-
-    // Count before allocation so a caller budget cannot be crossed by vector growth
-    let mut counter = BoundedWriter::named(io::sink(), maximum, "image reachability receipt");
-    serde_json::to_writer(&mut counter, &receipt)?;
-    let encoded_length = counter.written();
-
-    let mut bytes = Vec::new();
-    bytes
-        .try_reserve_exact(encoded_length)
-        .map_err(|_| "could not allocate the image reachability receipt")?;
-    if bytes.capacity() > maximum {
-        return Err(format!(
-            "image reachability receipt allocated {} bytes; maximum is {maximum}",
-            bytes.capacity()
-        )
-        .into());
-    }
-    serde_json::to_writer(&mut bytes, &receipt)?;
-    if bytes.len() != encoded_length {
-        return Err("image reachability receipt changed between serialization passes".into());
-    }
-    Ok(bytes)
+    let mut storage = FallibleVecWriter::new("could not allocate the image reachability receipt");
+    let mut writer = BoundedWriter::named(&mut storage, maximum, "image reachability receipt");
+    serde_json::to_writer(&mut writer, &receipt)?;
+    Ok(storage.into_vec())
 }
 
 fn make_receipt<'a>(context: &'a ReceiptContext<'a>) -> Receipt<'a> {

@@ -28,12 +28,6 @@ pub(super) struct WorkItem {
     pub(super) root: bool,
 }
 
-struct NodeInput {
-    blob: String,
-    bytes: Option<ChargedInput>,
-    length: usize,
-}
-
 struct ChargedInput {
     bytes: Vec<u8>,
     _memory: Option<MemoryLease>,
@@ -263,7 +257,9 @@ impl<'a> ExpansionService<'a> {
         limits: ExpansionLimits,
         memory: Option<&'a MemoryBudget>,
     ) -> Self {
-        let case_blob_bytes = case.blobs().iter().map(|blob| blob.bytes.len()).sum();
+        let case_blob_bytes = case.blobs().iter().fold(0_usize, |total, blob| {
+            total.saturating_add(blob.bytes.len())
+        });
         let available_nodes = MAX_NODES.saturating_sub(case.nodes().len());
         Self {
             case,
@@ -392,16 +388,9 @@ impl<'a> ExpansionService<'a> {
         let Some((blob, bytes)) = self.input_for_item(item)? else {
             return Ok(());
         };
-        if !item.root && !self.spend_work(bytes.bytes.len())? {
-            self.omit(
-                item.node,
-                "work_byte_limit",
-                &json!({"requested":bytes.bytes.len()}),
-            )?;
-            return Ok(());
-        }
+        let digest = blob.strip_prefix("sha256:").map(str::to_owned);
         self.parsed_blobs.insert(blob, item.node);
-        self.parse_item(item, mode, &bytes.bytes)
+        self.parse_item(item, mode, &bytes.bytes, digest.as_deref())
     }
 
     fn input_for_item(
@@ -416,16 +405,21 @@ impl<'a> ExpansionService<'a> {
             )?;
             return Ok(None);
         }
-        let input = self.node_blob_and_bytes(item.node)?;
-        let Some(bytes) = input.bytes else {
+        let (node, raw_bytes) = selected::bytes(self.case, item.node)?;
+        let blob = node
+            .blob
+            .clone()
+            .ok_or("artifact input node has no retained byte blob")?;
+        if raw_bytes.len() > self.limits.input_bytes {
             self.omit(
                 item.node,
                 "input_byte_limit",
-                &json!({"length":input.length,"maximum":self.limits.input_bytes}),
+                &json!({"length":raw_bytes.len(),"maximum":self.limits.input_bytes}),
             )?;
             return Ok(None);
-        };
-        if let Some(canonical) = self.parsed_blobs.get(&input.blob).copied() {
+        }
+        // Check parsed_blobs before reserving memory and cloning the input bytes
+        if let Some(canonical) = self.parsed_blobs.get(&blob).copied() {
             if canonical != item.node {
                 self.edge(
                     item.node,
@@ -437,7 +431,8 @@ impl<'a> ExpansionService<'a> {
             }
             return Ok(None);
         }
-        Ok(Some((input.blob, bytes)))
+        let charged = self.charge_input_bytes(raw_bytes)?;
+        Ok(Some((blob, charged)))
     }
 
     fn parse_item(
@@ -445,6 +440,7 @@ impl<'a> ExpansionService<'a> {
         item: WorkItem,
         mode: CandidateMode,
         bytes: &[u8],
+        blob_sha256: Option<&str>,
     ) -> Result<(), ExpansionError> {
         let parsed = if bytes.starts_with(&PNG_SIGNATURE) {
             png::expand(self, item, bytes)
@@ -454,13 +450,20 @@ impl<'a> ExpansionService<'a> {
             Ok(())
         } else {
             if item.root {
+                let owned_digest;
+                let sha256 = if let Some(digest) = blob_sha256 {
+                    digest
+                } else {
+                    owned_digest = l2_workbench::sha256(bytes);
+                    &owned_digest
+                };
                 self.reference_node(
                     "artifact_structure_unresolved",
                     item.node,
                     json!({
                         "input_node":item.node,
                         "length":bytes.len(),
-                        "sha256":l2_workbench::sha256(bytes),
+                        "sha256":sha256,
                         "reason":"no supported complete structure matched at byte zero"
                     }),
                 )?;
@@ -534,50 +537,78 @@ impl<'a> ExpansionService<'a> {
         bytes: &[u8],
         details: Value,
     ) -> Result<Option<u64>, Box<dyn Error>> {
+        self.add_byte_node(kind, parent, bytes, details, true)
+    }
+
+    /// Retain bytes whose extraction work was already charged (e.g., ZIP members)
+    pub(super) fn precharged_byte_node(
+        &mut self,
+        kind: &str,
+        parent: u64,
+        bytes: &[u8],
+        details: Value,
+    ) -> Result<Option<u64>, Box<dyn Error>> {
+        self.add_byte_node(kind, parent, bytes, details, false)
+    }
+
+    fn add_byte_node(
+        &mut self,
+        kind: &str,
+        parent: u64,
+        bytes: &[u8],
+        details: Value,
+        charge_work: bool,
+    ) -> Result<Option<u64>, Box<dyn Error>> {
         if !self.reserve_object()? {
             return Ok(None);
         }
         let blob_id = format!("sha256:{}", l2_workbench::sha256(bytes));
-        let already_retained = self.case.blob(&blob_id).is_some();
-        if !already_retained {
-            let next_operation_bytes = self
-                .retained_bytes
-                .checked_add(bytes.len())
-                .ok_or("artifact retained-byte accounting overflow")?;
-            let next_case_bytes = self
-                .case_blob_bytes
-                .checked_add(bytes.len())
-                .ok_or("case blob-byte accounting overflow")?;
-            if next_operation_bytes > self.limits.retained_bytes
-                || self
-                    .case
-                    .blob_byte_limit()
-                    .is_some_and(|maximum| next_case_bytes > maximum)
-            {
-                // Give the reserved object slot to the omission record
-                self.created_objects = self.created_objects.saturating_sub(1);
-                self.omit(
-                    parent,
-                    "retained_byte_limit",
-                    &json!({
-                        "candidate_length":bytes.len(),
-                        "operation_bytes_before":self.retained_bytes,
-                        "operation_maximum":self.limits.retained_bytes,
-                        "case_bytes_before":self.case_blob_bytes,
-                        "case_maximum":self.case.blob_byte_limit()
-                    }),
-                )?;
-                return Ok(None);
-            }
-            if !self.spend_work(bytes.len())? {
-                // Give the reserved object slot to the omission record
-                self.created_objects = self.created_objects.saturating_sub(1);
-                self.omit(parent, "work_byte_limit", &json!({"requested":bytes.len()}))?;
-                return Ok(None);
-            }
-            self.retained_bytes = next_operation_bytes;
-            self.case_blob_bytes = next_case_bytes;
+        if self.case.blob(&blob_id).is_some() {
+            // Reuse the existing blob ID without re-hashing through add_bytes_node
+            return Ok(Some(self.case.add_node(
+                kind,
+                Some(&blob_id),
+                Vec::new(),
+                details,
+            )?));
         }
+        let next_operation_bytes = self
+            .retained_bytes
+            .checked_add(bytes.len())
+            .ok_or("artifact retained-byte accounting overflow")?;
+        let next_case_bytes = self
+            .case_blob_bytes
+            .checked_add(bytes.len())
+            .ok_or("case blob-byte accounting overflow")?;
+        if next_operation_bytes > self.limits.retained_bytes
+            || self
+                .case
+                .blob_byte_limit()
+                .is_some_and(|maximum| next_case_bytes > maximum)
+        {
+            // Give the reserved object slot to the omission record
+            self.created_objects = self.created_objects.saturating_sub(1);
+            self.omit(
+                parent,
+                "retained_byte_limit",
+                &json!({
+                    "candidate_length":bytes.len(),
+                    "operation_bytes_before":self.retained_bytes,
+                    "operation_maximum":self.limits.retained_bytes,
+                    "case_bytes_before":self.case_blob_bytes,
+                    "case_maximum":self.case.blob_byte_limit()
+                }),
+            )?;
+            return Ok(None);
+        }
+        if charge_work && !self.spend_work(bytes.len())? {
+            // Give the reserved object slot to the omission record
+            self.created_objects = self.created_objects.saturating_sub(1);
+            self.omit(parent, "work_byte_limit", &json!({"requested":bytes.len()}))?;
+            return Ok(None);
+        }
+        self.retained_bytes = next_operation_bytes;
+        self.case_blob_bytes = next_case_bytes;
         Ok(Some(self.case.add_bytes_node(
             kind,
             bytes,
@@ -718,19 +749,7 @@ impl<'a> ExpansionService<'a> {
         Ok(())
     }
 
-    fn node_blob_and_bytes(&self, id: u64) -> Result<NodeInput, ExpansionError> {
-        let (node, bytes) = selected::bytes(self.case, id)?;
-        let blob = node
-            .blob
-            .clone()
-            .ok_or("artifact input node has no retained byte blob")?;
-        if bytes.len() > self.limits.input_bytes {
-            return Ok(NodeInput {
-                blob,
-                bytes: None,
-                length: bytes.len(),
-            });
-        }
+    fn charge_input_bytes(&self, bytes: &[u8]) -> Result<ChargedInput, ExpansionError> {
         let requested = u64::try_from(bytes.len()).map_err(ExpansionError::invariant)?;
         let mut memory = self
             .memory
@@ -746,13 +765,9 @@ impl<'a> ExpansionService<'a> {
             )?;
         }
         retained.extend_from_slice(bytes);
-        Ok(NodeInput {
-            blob,
-            bytes: Some(ChargedInput {
-                bytes: retained,
-                _memory: memory,
-            }),
-            length: bytes.len(),
+        Ok(ChargedInput {
+            bytes: retained,
+            _memory: memory,
         })
     }
 }
@@ -765,18 +780,49 @@ fn is_zip(bytes: &[u8]) -> bool {
 }
 
 pub(in crate::workbench) fn encode_hex(bytes: &[u8]) -> String {
+    use fmt::Write as _;
+
     let mut output = String::with_capacity(bytes.len().saturating_mul(2));
     for byte in bytes {
-        output.push(char::from(hex_digit(byte >> 4)));
-        output.push(char::from(hex_digit(byte & 0x0f)));
+        let _ = write!(output, "{byte:02x}");
     }
     output
 }
 
-const fn hex_digit(nibble: u8) -> u8 {
-    match nibble {
-        0..=9 => b'0' + nibble,
-        10..=15 => b'a' + (nibble - 10),
-        _ => b'?',
+#[cfg(test)]
+mod regression_tests {
+    use super::*;
+
+    #[test]
+    fn duplicate_blob_skips_memory_clone_before_dedup() -> Result<(), Box<dyn Error>> {
+        let mut case = Case::new();
+        let payload = vec![0x42_u8; 4096];
+        let first = case.add_bytes_node("candidate", &payload, Vec::new(), json!({}))?;
+        let second = case.add_bytes_node("candidate", &payload, Vec::new(), json!({}))?;
+        let blob_id = case
+            .node(first)
+            .and_then(|node| node.blob.clone())
+            .ok_or("missing blob")?;
+        // A 1-byte budget rejects any clone, proving parsed_blobs short-circuits first
+        let tight = MemoryBudget::new(1);
+        let limits = ExpansionLimits {
+            depth: 1,
+            objects: 8,
+            input_bytes: 8192,
+            archive_entries: 4,
+            member_bytes: 4096,
+            zip_work_bytes: 4096,
+            retained_bytes: 8192,
+        };
+        let mut service = ExpansionService::new(&mut case, limits, Some(&tight));
+        service.parsed_blobs.insert(blob_id, first);
+        let result = service.input_for_item(WorkItem {
+            node: second,
+            depth: 0,
+            root: false,
+        })?;
+        assert!(result.is_none());
+        assert!(case.has_edge(second, first, "same_bytes_as", EvidenceStatus::Observed));
+        Ok(())
     }
 }

@@ -1,6 +1,5 @@
 use super::super::super::RecoveryExecutionError;
-use super::super::DecodedFrameOutput;
-use super::super::{invalid_policy, operational};
+use super::super::{DecodedFrameOutput, invalid_policy, reserve_exact};
 use std::collections::{BTreeMap, BTreeSet};
 
 pub(super) struct LearningSelection {
@@ -40,10 +39,7 @@ pub(super) fn select_learning_frames(
         .try_fold(0_usize, |total, items| total.checked_add(items.len()))
         .ok_or_else(|| invalid_policy("record gate message count overflowed"))?;
     let selection_limit = total_messages.min(maximum_messages);
-    let mut indices = Vec::new();
-    indices
-        .try_reserve_exact(selection_limit)
-        .map_err(|source| operational("record gate selection allocation failed", source))?;
+    let mut indices = reserve_exact(selection_limit, "record gate selection allocation failed")?;
     let sessions = by_session.into_values().collect::<Vec<_>>();
     let mut next_per_session = vec![0_usize; sessions.len()];
     // Take one frame per session at a time so large sessions cannot fill the budget first

@@ -1,11 +1,12 @@
 use super::{
     model::PluginRecord,
-    phase::{require_success, run_phase},
+    phase::{require_success, run_phase_with_job},
     preparation::PreparedCapture,
     process,
     profile::{PROFILE, verify_effective_preferences},
     version,
 };
+use l2_workbench::job::Job;
 use std::{collections::BTreeMap, error::Error, ffi::OsString};
 
 #[cfg(test)]
@@ -25,7 +26,7 @@ pub(super) struct ToolInspection {
 }
 
 pub(super) fn inspect_tool(prepared: &PreparedCapture) -> Result<ToolInspection, Box<dyn Error>> {
-    let (version, version_output) = inspect_version(prepared)?;
+    let (version, version_output) = inspect_version(prepared, None)?;
 
     let profile_args = [
         OsString::from("-n"),
@@ -35,7 +36,8 @@ pub(super) fn inspect_tool(prepared: &PreparedCapture) -> Result<ToolInspection,
     // Glossary requests keep -G first across supported release lines
     let mut plugin_args = vec![OsString::from("-G"), OsString::from("plugins")];
     plugin_args.extend_from_slice(&profile_args);
-    let plugin_output = run_phase(prepared, &plugin_args, prepared.metadata_maximum)?;
+    let plugin_output =
+        run_phase_with_job(prepared, &plugin_args, prepared.metadata_maximum, None)?;
     require_success(
         "plugin inventory",
         plugin_output.status,
@@ -44,7 +46,7 @@ pub(super) fn inspect_tool(prepared: &PreparedCapture) -> Result<ToolInspection,
     let plugins = parse_plugins(&plugin_output.stdout)?;
 
     let (preferences_args, preferences_output, verified_profile_preferences) =
-        inspect_preferences(prepared)?;
+        inspect_preferences(prepared, None)?;
     let effective_preferences_count = preference_count(&preferences_output.stdout)?;
     Ok(ToolInspection {
         version,
@@ -63,12 +65,14 @@ type PreferenceInspection = (Vec<OsString>, process::Output, BTreeMap<String, St
 
 pub(super) fn inspect_preferences(
     prepared: &PreparedCapture,
+    job: Option<&Job>,
 ) -> Result<PreferenceInspection, Box<dyn Error>> {
     let preferences_args = ["-G", "currentprefs", "-n", "-C", PROFILE]
         .into_iter()
         .map(OsString::from)
         .collect::<Vec<_>>();
-    let preferences_output = run_phase(prepared, &preferences_args, prepared.metadata_maximum)?;
+    let preferences_output =
+        run_phase_with_job(prepared, &preferences_args, prepared.metadata_maximum, job)?;
     require_success(
         "effective preferences",
         preferences_output.status,
@@ -80,9 +84,11 @@ pub(super) fn inspect_preferences(
 
 pub(super) fn inspect_version(
     prepared: &PreparedCapture,
+    job: Option<&Job>,
 ) -> Result<(String, process::Output), Box<dyn Error>> {
     let version_args = [OsString::from("-n"), OsString::from("-v")];
-    let version_output = run_phase(prepared, &version_args, prepared.metadata_maximum)?;
+    let version_output =
+        run_phase_with_job(prepared, &version_args, prepared.metadata_maximum, job)?;
     require_success("version", version_output.status, &version_output.stderr)?;
     let version = String::from_utf8(version_output.stdout.clone())?
         .lines()

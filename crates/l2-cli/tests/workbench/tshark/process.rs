@@ -44,7 +44,7 @@ thread_local! {
 }
 
 #[cfg(target_os = "linux")]
-pub(super) fn after_tree_entry() {
+pub(in crate::workbench::tshark) fn after_tree_entry() {
     if let Some(observer) = NEXT_SCANNED_ENTRY.take() {
         observer();
     }

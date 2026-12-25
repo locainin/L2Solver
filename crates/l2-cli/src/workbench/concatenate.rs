@@ -130,6 +130,9 @@ fn collect(
             .blob
             .clone()
             .ok_or("concatenation input has no retained byte blob")?;
+        let input_sha256 = blob
+            .strip_prefix("sha256:")
+            .map_or_else(|| l2_workbench::sha256(bytes), str::to_owned);
         let output_offset = output.len();
         output.extend_from_slice(bytes);
         let length = bytes.len();
@@ -137,7 +140,7 @@ fn collect(
             index,
             input_node: node,
             input_blob: blob,
-            input_sha256: l2_workbench::sha256(bytes),
+            input_sha256,
             input_length: length,
             output_offset,
             output_length: length,

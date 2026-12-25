@@ -1,5 +1,5 @@
-use super::{input, read_bounded, visit};
-use crate::{arguments::PatternReportLimits, output::BoundedWriter};
+use super::{input, read_bounded, try_admit_json_bytes, visit};
+use crate::arguments::PatternReportLimits;
 use l2_workbench::{
     behavior::{self, BehaviorConfig, BehaviorFinding, BehaviorKind, EndpointEventReport},
     query::IpCidr,
@@ -109,31 +109,21 @@ fn run(
             matched_findings = matched_findings
                 .checked_add(1)
                 .ok_or("selected behavior finding count overflow")?;
-            if findings.len() == limits.max_findings.get() {
+            let remaining = limits.max_report_bytes.get() - bytes;
+            if findings.len() == limits.max_findings.get() || remaining < 2 {
                 return Ok(());
             }
             let result = ScopedFinding {
                 page: page.path.map(str::to_owned),
                 finding,
             };
-            // Count encoded bytes without allocating a second JSON document for the finding
-            let mut counter = BoundedWriter::named(
-                std::io::sink(),
-                limits.max_report_bytes.get() - bytes,
-                "behavior finding",
-            );
-            match serde_json::to_writer(&mut counter, &result) {
-                Ok(()) => {
-                    bytes = bytes
-                        .checked_add(counter.written())
-                        .ok_or("retained behavior finding byte count overflow")?;
-                    // Reserve space only for findings that pass both retention budgets
-                    findings.try_reserve(1)?;
-                    findings.push(result);
-                }
-                // The sink cannot fail; I/O errors mean this finding exceeded the byte budget
-                Err(error) if error.is_io() => {}
-                Err(error) => return Err(error.into()),
+            if let Some(written) = try_admit_json_bytes(&result, remaining, "behavior finding")? {
+                bytes = bytes
+                    .checked_add(written)
+                    .ok_or("retained behavior finding byte count overflow")?;
+                // Reserve space only for findings that pass both retention budgets
+                findings.try_reserve(1)?;
+                findings.push(result);
             }
             Ok(())
         })?;

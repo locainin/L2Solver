@@ -45,23 +45,8 @@ pub enum StructuralValidation {
         format: &'static str,
         evidence_node: Option<u64>,
     },
-    Rejected {
-        format: Option<&'static str>,
-        evidence_node: Option<u64>,
-    },
-    BoundaryUnproven {
-        format: Option<&'static str>,
-        evidence_node: Option<u64>,
-    },
-    Unsupported {
-        format: Option<&'static str>,
-        evidence_node: Option<u64>,
-    },
-    Omitted {
-        format: Option<&'static str>,
-        evidence_node: Option<u64>,
-    },
-    Unknown {
+    NonValidated {
+        status: StructuralValidationStatus,
         format: Option<&'static str>,
         evidence_node: Option<u64>,
     },
@@ -90,23 +75,8 @@ impl StructuralValidation {
                 format: format.unwrap_or("unknown"),
                 evidence_node,
             },
-            StructuralValidationStatus::Rejected => Self::Rejected {
-                format,
-                evidence_node,
-            },
-            StructuralValidationStatus::BoundaryUnproven => Self::BoundaryUnproven {
-                format,
-                evidence_node,
-            },
-            StructuralValidationStatus::Unsupported => Self::Unsupported {
-                format,
-                evidence_node,
-            },
-            StructuralValidationStatus::Omitted => Self::Omitted {
-                format,
-                evidence_node,
-            },
-            StructuralValidationStatus::Unknown => Self::Unknown {
+            status => Self::NonValidated {
+                status,
                 format,
                 evidence_node,
             },
@@ -117,11 +87,7 @@ impl StructuralValidation {
         match self {
             Self::NotChecked => StructuralValidationStatus::NotChecked,
             Self::Validated { .. } => StructuralValidationStatus::Validated,
-            Self::Rejected { .. } => StructuralValidationStatus::Rejected,
-            Self::BoundaryUnproven { .. } => StructuralValidationStatus::BoundaryUnproven,
-            Self::Unsupported { .. } => StructuralValidationStatus::Unsupported,
-            Self::Omitted { .. } => StructuralValidationStatus::Omitted,
-            Self::Unknown { .. } => StructuralValidationStatus::Unknown,
+            Self::NonValidated { status, .. } => *status,
         }
     }
 
@@ -129,22 +95,15 @@ impl StructuralValidation {
         match self {
             Self::NotChecked => None,
             Self::Validated { format, .. } => Some(*format),
-            Self::Rejected { format, .. }
-            | Self::BoundaryUnproven { format, .. }
-            | Self::Unsupported { format, .. }
-            | Self::Omitted { format, .. }
-            | Self::Unknown { format, .. } => *format,
+            Self::NonValidated { format, .. } => *format,
         }
     }
 
     pub(super) const fn evidence_node(&self) -> Option<u64> {
         match self {
-            Self::Validated { evidence_node, .. }
-            | Self::Rejected { evidence_node, .. }
-            | Self::BoundaryUnproven { evidence_node, .. }
-            | Self::Unsupported { evidence_node, .. }
-            | Self::Omitted { evidence_node, .. }
-            | Self::Unknown { evidence_node, .. } => *evidence_node,
+            Self::Validated { evidence_node, .. } | Self::NonValidated { evidence_node, .. } => {
+                *evidence_node
+            }
             Self::NotChecked => None,
         }
     }
@@ -780,8 +739,8 @@ pub fn validated_extension(
                 match format {
                     ArtifactValidationFormat::Png => Some("png"),
                     ArtifactValidationFormat::Zip => Some("zip"),
-                    ArtifactValidationFormat::Der
-                    | ArtifactValidationFormat::Elf
+                    ArtifactValidationFormat::Der => Some("der"),
+                    ArtifactValidationFormat::Elf
                     | ArtifactValidationFormat::PortableExecutable => None,
                 }
             }

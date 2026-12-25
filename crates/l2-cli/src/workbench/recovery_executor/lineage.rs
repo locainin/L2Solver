@@ -137,6 +137,7 @@ impl Executor<'_> {
             return Ok(false);
         }
         let cohorts = std::mem::take(&mut self.transform_cohorts);
+        self.transform_cohort_candidates.clear();
         let slot_capacity = transform_slot_capacity(&cohorts)?;
         let mut state = prepare_transform_cohort_state(&cohorts, slot_capacity)?;
         let tasks = task_templates_for_node(self.plan, "decoding_output", false);
@@ -164,15 +165,22 @@ impl Executor<'_> {
         if slots.is_empty() {
             return;
         }
-        let cohort = TransformCohort { task, slots };
-        // Candidate IDs carry normalized task identity; ordered slots carry lineage context
-        if !self
-            .transform_cohorts
+        // Only scan existing cohorts when every slot candidate is already present in some cohort
+        let maybe_duplicate = slots
             .iter()
-            .any(|existing| same_ordered_slots(&existing.slots, &cohort.slots))
+            .all(|slot| self.transform_cohort_candidates.contains(&slot.candidate));
+        if maybe_duplicate
+            && self
+                .transform_cohorts
+                .iter()
+                .any(|existing| same_ordered_slots(&existing.slots, &slots))
         {
-            self.transform_cohorts.push(cohort);
+            return;
         }
+        for slot in &slots {
+            self.transform_cohort_candidates.insert(slot.candidate);
+        }
+        self.transform_cohorts.push(TransformCohort { task, slots });
     }
 
     fn process_transform_cohort(
@@ -242,7 +250,9 @@ impl Executor<'_> {
                 .coordinator
                 .candidate(candidate)
                 .ok_or(RecoveryError::UnknownCandidate { id: candidate })?;
-            let RecoveryCandidateState::Finished { result, .. } = candidate_state.state() else {
+            let (RecoveryCandidateState::Finished { result, .. }
+            | RecoveryCandidateState::ContextPending { result, .. }) = candidate_state.state()
+            else {
                 return Err(RecoveryError::InvariantFailure.into());
             };
             let output_is_shared = candidate_state

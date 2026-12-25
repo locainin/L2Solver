@@ -46,15 +46,7 @@ pub fn retained_notice(path: &Path, progress: ProgressMode) {
         }
         let _ = writeln!(diagnostic, "{}", serde_json::Value::Object(event));
     } else {
-        #[expect(
-            clippy::unnecessary_debug_formatting,
-            reason = "Debug preserves non-Unicode path bytes"
-        )]
-        let display = if path.to_str().is_some() {
-            path.display().to_string().escape_debug().to_string()
-        } else {
-            format!("{:?}", path.as_os_str())
-        };
+        let display = crate::publish::escape_retained_path(path);
         let _ = writeln!(
             diagnostic,
             "Previous output retained at {display}\nRetained output occupies disk space until explicitly removed"

@@ -2,7 +2,9 @@ mod analysis;
 mod family;
 
 use super::super::super::RecoveryExecutionError;
-use super::super::{DecodedFrameOutput, invalid_policy, operational};
+use super::super::{
+    DecodedFrameOutput, check_cancelled, invalid_policy, operational, reserve_exact,
+};
 use super::screen::SchemaObserverOptions;
 use super::selection::{LearningSelection, select_learning_frames};
 use super::{SchemaCandidateOptions, SchemaPlan, record_inputs, total_input_bytes};
@@ -80,57 +82,32 @@ impl LearningMessageContents<'_> {
         selected_count: usize,
         frame_count: usize,
     ) -> Result<LearningMessageContents<'a>, RecoveryExecutionError> {
-        let mut contents = LearningMessageContents {
-            training: Vec::new(),
-            heldout: Vec::new(),
-            training_indices: Vec::new(),
-            heldout_indices: Vec::new(),
-            all_training_indices: Vec::new(),
-            all_heldout_indices: Vec::new(),
-            training_data_offsets: Vec::new(),
+        Ok(LearningMessageContents {
+            training: reserve_exact(selected_count, "record gate training allocation failed")?,
+            heldout: reserve_exact(selected_count, "record gate held-out allocation failed")?,
+            training_data_offsets: reserve_exact(
+                selected_count,
+                "record gate offset allocation failed",
+            )?,
+            training_indices: reserve_exact(
+                selected_count,
+                "record gate training index allocation failed",
+            )?,
+            heldout_indices: reserve_exact(
+                selected_count,
+                "record gate held-out index allocation failed",
+            )?,
+            all_training_indices: reserve_exact(
+                frame_count,
+                "record gate full training index allocation failed",
+            )?,
+            all_heldout_indices: reserve_exact(
+                frame_count,
+                "record gate full held-out index allocation failed",
+            )?,
             learning_bytes: 0,
             eligible_input_bytes: 0,
-        };
-        contents.reserve_selected(selected_count)?;
-        contents.reserve_eligible(frame_count)?;
-        Ok(contents)
-    }
-
-    fn reserve_selected(&mut self, selected_count: usize) -> Result<(), RecoveryExecutionError> {
-        self.training
-            .try_reserve_exact(selected_count)
-            .map_err(|source| operational("record gate training allocation failed", source))?;
-        self.heldout
-            .try_reserve_exact(selected_count)
-            .map_err(|source| operational("record gate held-out allocation failed", source))?;
-        self.training_data_offsets
-            .try_reserve_exact(selected_count)
-            .map_err(|source| operational("record gate offset allocation failed", source))?;
-        self.training_indices
-            .try_reserve_exact(selected_count)
-            .map_err(|source| {
-                operational("record gate training index allocation failed", source)
-            })?;
-        self.heldout_indices
-            .try_reserve_exact(selected_count)
-            .map_err(|source| {
-                operational("record gate held-out index allocation failed", source)
-            })?;
-        Ok(())
-    }
-
-    fn reserve_eligible(&mut self, frame_count: usize) -> Result<(), RecoveryExecutionError> {
-        self.all_training_indices
-            .try_reserve_exact(frame_count)
-            .map_err(|source| {
-                operational("record gate full training index allocation failed", source)
-            })?;
-        self.all_heldout_indices
-            .try_reserve_exact(frame_count)
-            .map_err(|source| {
-                operational("record gate full held-out index allocation failed", source)
-            })?;
-        Ok(())
+        })
     }
 }
 
@@ -272,9 +249,7 @@ fn build_schema_plan_with_scope<'frames>(
 fn analyze_plan(
     request: &PlanAnalysisRequest<'_, '_>,
 ) -> Result<SchemaPlan, RecoveryExecutionError> {
-    if let Some(job) = request.job {
-        job.check_cancelled()?;
-    }
+    check_cancelled(request.job)?;
     let observer = Some(SchemaObserverOptions {
         frames: request.frames,
         parser_format: request.parser_format,
@@ -334,34 +309,38 @@ fn analyze_plan(
     })
 }
 
+fn preserved_header_prefix_end(
+    frames: &[DecodedFrameOutput],
+    frame_indices: &[usize],
+) -> Result<Option<usize>, RecoveryExecutionError> {
+    if frame_indices.is_empty() {
+        return Ok(None);
+    }
+    let mut prefix_end = usize::MAX;
+    for &index in frame_indices {
+        let frame = frames
+            .get(index)
+            .ok_or_else(|| invalid_policy("record gate selected a missing frame"))?;
+        let Some(end) = frame.preserved_header_end else {
+            return Ok(None);
+        };
+        prefix_end = prefix_end.min(end);
+    }
+    Ok(Some(prefix_end))
+}
+
 fn effective_offset_scope(
     frames: &[DecodedFrameOutput],
     frame_indices: &[usize],
     limits: RecordSchemaProposalLimits,
     requested: SchemaOffsetScope,
 ) -> Result<SchemaOffsetScope, RecoveryExecutionError> {
-    if requested == SchemaOffsetScope::CompleteInput || frame_indices.is_empty() {
+    if requested == SchemaOffsetScope::CompleteInput {
         return Ok(SchemaOffsetScope::CompleteInput);
     }
-    let selected_frames = frame_indices
-        .iter()
-        .map(|index| {
-            frames
-                .get(*index)
-                .ok_or_else(|| invalid_policy("record gate scope frame is missing"))
-        })
-        .collect::<Result<Vec<_>, _>>()?;
-    if selected_frames
-        .iter()
-        .any(|frame| frame.preserved_header_end.is_none())
-    {
+    let Some(prefix_end) = preserved_header_prefix_end(frames, frame_indices)? else {
         return Ok(SchemaOffsetScope::CompleteInput);
-    }
-    let prefix_end = selected_frames
-        .iter()
-        .filter_map(|frame| frame.preserved_header_end)
-        .min()
-        .unwrap_or_default();
+    };
     if prefix_end > 0 && prefix_end < limits.max_field_offset {
         Ok(SchemaOffsetScope::PreservedHeader)
     } else {
@@ -501,29 +480,12 @@ fn restrict_header_offsets(
     frames: &[DecodedFrameOutput],
     frame_indices: &[usize],
 ) -> Result<RecordSchemaProposalLimits, RecoveryExecutionError> {
-    let selected_frames = frame_indices
-        .iter()
-        .map(|index| {
-            frames
-                .get(*index)
-                .ok_or_else(|| invalid_policy("record gate selected a missing frame"))
-        })
-        .collect::<Result<Vec<_>, _>>()?;
-    if !selected_frames.is_empty()
-        && selected_frames
-            .iter()
-            .all(|frame| frame.preserved_header_end.is_some())
+    if let Some(prefix_end) = preserved_header_prefix_end(frames, frame_indices)?
+        && prefix_end > 0
     {
-        let prefix_end = selected_frames
-            .iter()
-            .filter_map(|frame| frame.preserved_header_end)
-            .min()
-            .ok_or_else(|| invalid_policy("record gate schema plan has no preserved headers"))?;
-        if prefix_end > 0 {
-            // Include a source-derived boundary one byte beyond the generic prefix-search cap
-            let source_boundary_limit = limits.max_field_offset.saturating_add(1);
-            limits.max_field_offset = prefix_end.min(source_boundary_limit);
-        }
+        // Include a source-derived boundary one byte beyond the generic prefix-search cap
+        let source_boundary_limit = limits.max_field_offset.saturating_add(1);
+        limits.max_field_offset = prefix_end.min(source_boundary_limit);
     }
     Ok(limits)
 }

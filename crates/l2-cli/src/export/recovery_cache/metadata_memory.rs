@@ -3,7 +3,6 @@
 use super::{RecoveryMetadataRef, Result};
 use l2_workbench::job::{MemoryBudget, MemoryClass, MemoryLease};
 use serde_json::Value;
-use std::io::{self, Write};
 
 // This covers object nodes, keys, and scalar values without assuming an RSS measurement
 const JSON_STRUCTURE_FACTOR: u64 = 128;
@@ -54,10 +53,9 @@ fn reserve(
         return Ok(None);
     };
     // Omission payloads are sized separately so long text is not multiplied by the node factor
-    let mut encoded = Counter::default();
+    let mut encoded = crate::io_writers::BoundedCounter::new(usize::MAX, "recovery metadata");
     serde_json::to_writer(&mut encoded, &without_omissions(metadata))?;
-    let mut bytes = encoded
-        .bytes
+    let mut bytes = u64::try_from(encoded.written())?
         .checked_mul(JSON_STRUCTURE_FACTOR)
         .and_then(|bytes| bytes.checked_add(FIXED_BYTES))
         .ok_or("recovery metadata size overflow")?;
@@ -96,23 +94,4 @@ fn add_extra(memory: &mut Option<MemoryLease>, extra: usize) -> Result<()> {
         memory.try_resize(bytes)?;
     }
     Ok(())
-}
-
-#[derive(Default)]
-struct Counter {
-    bytes: u64,
-}
-
-impl Write for Counter {
-    fn write(&mut self, data: &[u8]) -> io::Result<usize> {
-        self.bytes = self
-            .bytes
-            .checked_add(u64::try_from(data.len()).map_err(io::Error::other)?)
-            .ok_or_else(|| io::Error::other("recovery metadata size overflow"))?;
-        Ok(data.len())
-    }
-
-    fn flush(&mut self) -> io::Result<()> {
-        Ok(())
-    }
 }

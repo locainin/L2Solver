@@ -1,25 +1,18 @@
 mod presentation;
 
-use super::{input, read_bounded};
-use crate::{
-    arguments::{CorrelationArgs, CorrelationResources, OutputFormat},
-    output::BoundedWriter,
-};
+use super::{input, read_json, try_admit_json_bytes};
+use crate::arguments::{CorrelationArgs, CorrelationResources, OutputFormat};
 use l2_workbench::{
     identity::{CorrelationOptions, CorrelationPlan, CorrelationReport, correlate},
     journal::{Journal, JournalOptions},
 };
-use std::{
-    error::Error,
-    io::{self, Write},
-    path::Path,
-};
+use std::{error::Error, io::Write, path::Path};
 
 pub(super) fn run(args: &CorrelationArgs, output: &mut impl Write) -> Result<bool, Box<dyn Error>> {
-    let plan: CorrelationPlan = serde_json::from_slice(&read_bounded(
+    let plan: CorrelationPlan = read_json(
         input::regular_no_follow(&args.plan)?,
         args.resources.max_plan_bytes.get(),
-    )?)?;
+    )?;
     let report = collect(&args.directory, &plan, &args.resources)?;
     match args.format {
         OutputFormat::Json => serde_json::to_writer(output, &report)?,
@@ -62,19 +55,15 @@ pub(super) fn collect_in_snapshot(
         if events.len() == args.max_events.get() || !retain_prefix {
             return Ok(());
         }
-        // A sink counts bytes before another event enters the retained working set
-        let mut counter = BoundedWriter::named(
-            io::sink(),
+        if let Some(written) = try_admit_json_bytes(
+            &event,
             args.max_retained_bytes.get() - retained_bytes,
             "correlation events",
-        );
-        match serde_json::to_writer(&mut counter, &event) {
-            Ok(()) => {
-                retained_bytes += counter.written();
-                events.push(event);
-            }
-            Err(error) if error.is_io() => retain_prefix = false,
-            Err(error) => return Err(error.into()),
+        )? {
+            retained_bytes += written;
+            events.push(event);
+        } else {
+            retain_prefix = false;
         }
         Ok(())
     })?;

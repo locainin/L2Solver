@@ -1,7 +1,7 @@
 //! Build a reusable, source-verified carrier plan from evidence nodes
 
 use super::{
-    carriers::{self, CarrierPlan, MappingPlan, SamplePlan, SourcePlan},
+    carriers::{self, CarrierPlan, SamplePlan, SourcePlan},
     input, load,
 };
 use l2_workbench::{
@@ -85,7 +85,7 @@ fn build_plan(
             mappings: mapped
                 .mappings
                 .into_iter()
-                .map(|mapping| MappingPlan {
+                .map(|mapping| ByteMapping {
                     offset: mapping.offset,
                     range: mapping.range,
                 })
@@ -118,33 +118,17 @@ fn verify_retained_bytes(
     if samples.len() != expected_bytes.len() {
         return Err("carrier sample verification inputs disagree".into());
     }
-    let mut mappings = Vec::new();
-    mappings
-        .try_reserve_exact(samples.len())
-        .map_err(|_| "carrier mapping verification allocation failed")?;
-    for sample in samples {
-        let mut sample_mappings = Vec::new();
-        sample_mappings
-            .try_reserve_exact(sample.mappings.len())
-            .map_err(|_| "carrier mapping verification allocation failed")?;
-        sample_mappings.extend(sample.mappings.iter().map(|mapping| ByteMapping {
-            offset: mapping.offset,
-            range: mapping.range.clone(),
-        }));
-        mappings.push(sample_mappings);
-    }
-
     let mut native = Vec::new();
     native
         .try_reserve_exact(samples.len())
         .map_err(|_| "carrier sample verification allocation failed")?;
-    for (sample, sample_mappings) in samples.iter().zip(&mappings) {
+    for sample in samples {
         native.push(Sample {
             id: sample.id,
             event_id: sample.event_id.as_deref(),
             sequence: sample.sequence,
             length: sample.length,
-            mappings: sample_mappings,
+            mappings: &sample.mappings,
             time: None,
             ambiguity: sample.ambiguity,
         });
@@ -228,8 +212,7 @@ fn verify_sources(
             return Err("each selected source identity must have one supplied path".into());
         }
     }
-    let provided: BTreeSet<_> = plans.keys().cloned().collect();
-    if provided != required.clone() {
+    if !plans.keys().eq(required.iter()) {
         return Err("one or more selected source files are missing".into());
     }
     let mut source_plans = Vec::new();

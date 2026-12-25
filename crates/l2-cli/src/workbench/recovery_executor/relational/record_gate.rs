@@ -30,12 +30,15 @@ mod screening_tests;
 use self::screen::screen_with_schema_plan;
 use self::{
     header::HeaderSchemaPlan,
-    key::{SchemaHeaderKey, SchemaLayoutKey, schema_header_key, schema_layout_key},
+    key::{
+        SchemaHeaderKey, SchemaLayoutKey, header_key_size, schema_header_key, schema_layout_key,
+        validate_layout_frames,
+    },
     plan::{build_full_schema_plan, build_schema_plan_with_inputs},
     screen::{screen_with_header_plan, screen_with_schema_plan_with_memory},
 };
 use super::super::RecoveryExecutionError;
-use super::{DecodedFrameOutput, invalid_policy, operational};
+use super::{DecodedFrameOutput, invalid_policy, operational, reserve_exact};
 use l2_workbench::{
     artifact::{ArtifactValidationFormat, ArtifactValidationPolicy},
     job::{Counter, Job, MemoryBudget, Phase},
@@ -180,6 +183,49 @@ impl From<RecordSchemaDiscoveryReport> for SchemaGateReport {
 }
 
 impl SchemaPlanCache {
+    fn find_plan(
+        &self,
+        frames: &[DecodedFrameOutput],
+        report: &RelationalTransformReport,
+        options: SchemaCandidateOptions<'_>,
+    ) -> Option<&Arc<SchemaPlan>> {
+        self.plans
+            .iter()
+            .find(|(key, _)| {
+                key.matches_layout(
+                    frames,
+                    report,
+                    options.parser_format,
+                    options.artifact_policy,
+                    options.schema_limits,
+                    options.work_limit,
+                )
+            })
+            .map(|(_, plan)| plan)
+    }
+
+    fn find_header_plan(
+        &self,
+        frames: &[DecodedFrameOutput],
+        report: &RelationalTransformReport,
+        options: SchemaCandidateOptions<'_>,
+        retained_bytes: usize,
+    ) -> Option<&Arc<HeaderSchemaPlan>> {
+        self.header_plans
+            .iter()
+            .find(|(key, _)| {
+                key.matches_header(
+                    frames,
+                    report,
+                    options.parser_format,
+                    options.artifact_policy,
+                    options.schema_limits,
+                    retained_bytes,
+                )
+            })
+            .map(|(_, plan)| plan)
+    }
+
     /// Check a candidate against the cached cross-session schema plan
     pub(super) fn screen_candidate(
         &mut self,
@@ -187,45 +233,59 @@ impl SchemaPlanCache {
         report: &RelationalTransformReport,
         options: SchemaCandidateOptions<'_>,
     ) -> Result<GateResult, RecoveryExecutionError> {
-        let header_key = schema_header_key(
-            frames,
-            report,
-            options.parser_format,
-            options.artifact_policy,
-            options.schema_limits,
-            options
-                .schema_limits
-                .discovery
-                .record_limits
-                .max_report_bytes
-                .min(MAX_CACHED_HEADER_PLAN_BYTES),
-            options.job,
-        )?;
-        let key = schema_layout_key(
-            frames,
-            report,
-            options.parser_format,
-            options.artifact_policy,
-            options.schema_limits,
-            options.work_limit,
-        )?;
-        // Reuse plans only when their complete cache keys match
-        if let Some(plan) = self.plans.get(&key) {
-            let primary = screen_plan(frames, options, plan, true)?;
-            return self.finish_primary_plan(frames, report, options, primary, header_key.as_ref());
+        let max_header_bytes = options
+            .schema_limits
+            .discovery
+            .record_limits
+            .max_report_bytes
+            .min(MAX_CACHED_HEADER_PLAN_BYTES);
+        let header_retained_bytes = if frames.is_empty() {
+            None
+        } else {
+            header_key_size(frames, report, max_header_bytes, options.job)?
+        };
+        validate_layout_frames(frames)?;
+        // Probe bounded caches without cloning key strings or allocating lookup vectors
+        if let Some(plan) = self.find_plan(frames, report, options) {
+            let primary = screen_with_schema_plan_with_memory(frames, options, plan, true)?;
+            return self.finish_primary_plan(
+                frames,
+                report,
+                options,
+                primary,
+                header_retained_bytes,
+            );
         }
-        if let Some(header_key) = header_key.as_ref()
-            && let Some(plan) = self.header_plans.get(header_key)
+        if let Some(retained_bytes) = header_retained_bytes
+            && let Some(plan) = self.find_header_plan(frames, report, options, retained_bytes)
         {
-            return screen_header_cache_hit(frames, options, plan);
+            return screen_with_header_plan(
+                frames,
+                options.parser_format,
+                options.artifact_policy,
+                options.schema_limits,
+                options.work_limit,
+                options.job,
+                plan,
+            );
         }
 
-        let plan = self.build_and_cache_plan(frames, report, options, key, header_key.as_ref())?;
-        let mut result = screen_plan(frames, options, &plan, false)?;
+        let plan = self.build_and_cache_plan(
+            frames,
+            report,
+            options,
+            header_retained_bytes,
+            max_header_bytes,
+        )?;
+        let mut result = screen_with_schema_plan_with_memory(frames, options, &plan, false)?;
         if let Some(details) = result.details.as_object_mut() {
-            add_header_cache_miss_details(details, header_key.as_ref(), self);
+            let retained_plan = header_retained_bytes.and_then(|bytes| {
+                self.find_header_plan(frames, report, options, bytes)
+                    .map(Arc::as_ref)
+            });
+            add_header_cache_miss_details(details, retained_plan);
         }
-        self.finish_primary_plan(frames, report, options, result, header_key.as_ref())
+        self.finish_primary_plan(frames, report, options, result, header_retained_bytes)
     }
 
     fn build_and_cache_plan(
@@ -233,26 +293,23 @@ impl SchemaPlanCache {
         frames: &[DecodedFrameOutput],
         report: &RelationalTransformReport,
         options: SchemaCandidateOptions<'_>,
-        key: SchemaLayoutKey,
-        header_key: Option<&SchemaHeaderKey>,
+        header_retained_bytes: Option<usize>,
+        max_header_bytes: usize,
     ) -> Result<Arc<SchemaPlan>, RecoveryExecutionError> {
-        let header_inputs = header_key.map(|_| record_inputs(frames)).transpose()?;
+        let header_inputs = header_retained_bytes
+            .map(|_| record_inputs(frames))
+            .transpose()?;
         let mut built_plan =
             build_schema_plan_with_inputs(frames, report, options, header_inputs.as_deref())?;
         let producer_rule = options.producer_rule.map(|rule| Arc::new(rule.clone()));
         built_plan.producer_rule.clone_from(&producer_rule);
-        let header_cache_has_slot = header_key.is_some()
+        let header_cache_has_slot = header_retained_bytes.is_some()
             && self.plans.len().saturating_add(self.header_plans.len()) < MAX_CACHED_SCHEMA_PLANS;
         let header_plan_maximum = if header_cache_has_slot {
             header_plan_model_budget(
-                options
-                    .schema_limits
-                    .discovery
-                    .record_limits
-                    .max_report_bytes
-                    .min(MAX_CACHED_HEADER_PLAN_BYTES),
+                max_header_bytes,
                 self.header_plan_bytes,
-                header_key.map_or(0, SchemaHeaderKey::retained_bytes),
+                header_retained_bytes.unwrap_or(0),
             )
         } else {
             0
@@ -268,22 +325,29 @@ impl SchemaPlanCache {
                 observed.header_model_bytes = 0;
             }
         }
-        if let Some(header_key) = header_key
-            && let Some(header_plan) = header_plan
+        if let Some(header_plan) = header_plan
+            && let Some(header_key) = schema_header_key(
+                frames,
+                report,
+                options.parser_format,
+                options.artifact_policy,
+                options.schema_limits,
+                max_header_bytes,
+                options.job,
+            )?
         {
-            self.cache_header_plan(
-                header_key.clone(),
-                header_plan,
-                options
-                    .schema_limits
-                    .discovery
-                    .record_limits
-                    .max_report_bytes
-                    .min(MAX_CACHED_HEADER_PLAN_BYTES),
-            )?;
+            self.cache_header_plan(header_key, header_plan, max_header_bytes)?;
         }
         let plan = Arc::new(built_plan);
         if self.plans.len().saturating_add(self.header_plans.len()) < MAX_CACHED_SCHEMA_PLANS {
+            let key = schema_layout_key(
+                frames,
+                report,
+                options.parser_format,
+                options.artifact_policy,
+                options.schema_limits,
+                options.work_limit,
+            )?;
             self.plans.try_reserve(1).map_err(|source| {
                 operational("record gate schema cache allocation failed", source)
             })?;
@@ -298,13 +362,15 @@ impl SchemaPlanCache {
         report: &RelationalTransformReport,
         options: SchemaCandidateOptions<'_>,
         primary: GateResult,
-        header_key: Option<&SchemaHeaderKey>,
+        header_retained_bytes: Option<usize>,
     ) -> Result<GateResult, RecoveryExecutionError> {
         if !primary.needs_full_inference() {
             return Ok(primary);
         }
-        let reusable_header_plan =
-            header_key.is_some_and(|key| self.header_plans.contains_key(key));
+        let reusable_header_plan = header_retained_bytes.is_some_and(|bytes| {
+            self.find_header_plan(frames, report, options, bytes)
+                .is_some()
+        });
         if reusable_header_plan {
             return Ok(deferred_header_result(
                 primary,
@@ -424,21 +490,10 @@ const fn header_plan_model_budget(
         .saturating_sub(std::mem::size_of::<HeaderSchemaPlan>())
 }
 
-fn screen_plan(
-    frames: &[DecodedFrameOutput],
-    options: SchemaCandidateOptions<'_>,
-    plan: &SchemaPlan,
-    cache_hit: bool,
-) -> Result<GateResult, RecoveryExecutionError> {
-    screen_with_schema_plan_with_memory(frames, options, plan, cache_hit)
-}
-
 fn add_header_cache_miss_details(
     details: &mut serde_json::Map<String, Value>,
-    header_key: Option<&SchemaHeaderKey>,
-    cache: &SchemaPlanCache,
+    retained_plan: Option<&HeaderSchemaPlan>,
 ) {
-    let retained_plan = header_key.and_then(|key| cache.header_plans.get(key));
     details.insert(
         "header_schema_plan_cache_hit".to_owned(),
         Value::Bool(false),
@@ -518,28 +573,9 @@ fn deferred_header_result(
 fn record_inputs(
     frames: &[DecodedFrameOutput],
 ) -> Result<Vec<RecordInput<'_>>, RecoveryExecutionError> {
-    let mut inputs = Vec::new();
-    inputs
-        .try_reserve_exact(frames.len())
-        .map_err(|source| operational("record gate input identity allocation failed", source))?;
+    let mut inputs = reserve_exact(frames.len(), "record gate input identity allocation failed")?;
     inputs.extend(frames.iter().map(|frame| RecordInput::new(&frame.bytes)));
     Ok(inputs)
-}
-
-fn screen_header_cache_hit(
-    frames: &[DecodedFrameOutput],
-    options: SchemaCandidateOptions<'_>,
-    header_plan: &HeaderSchemaPlan,
-) -> Result<GateResult, RecoveryExecutionError> {
-    screen_with_header_plan(
-        frames,
-        options.parser_format,
-        options.artifact_policy,
-        options.schema_limits,
-        options.work_limit,
-        options.job,
-        header_plan,
-    )
 }
 
 fn take_header_plan(
@@ -562,10 +598,8 @@ fn take_header_plan(
         return Ok(None);
     }
     let models = std::mem::take(&mut observed.header_models);
-    let mut compiled_models = Vec::new();
-    compiled_models
-        .try_reserve_exact(models.len())
-        .map_err(|source| operational("record gate compiled model allocation failed", source))?;
+    let mut compiled_models =
+        reserve_exact(models.len(), "record gate compiled model allocation failed")?;
     for model in models {
         compiled_models.push(RecordAssemblyHeaderModel::new(
             model.schema,

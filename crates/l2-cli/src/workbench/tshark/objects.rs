@@ -2,7 +2,7 @@ use super::{
     budget::{ObjectExportBudget, ObjectExportStatus, ObjectExportUsage, StableObject},
     executable::verify_executable_unchanged,
     inspection::{inspect_preferences, inspect_version},
-    phase::run_phase,
+    phase::run_phase_with_job,
     preparation::{PreparedCapture, prepare_export_capture, verify_prepared_capture},
     process,
     process::StreamingPolicy,
@@ -75,9 +75,9 @@ pub fn export_objects_with_job(
     if let Some(job) = job {
         job.check_cancelled()?;
     }
-    inspect_version(&prepared)?;
-    inspect_preferences(&prepared)?;
-    let types = available_types(&prepared)?;
+    inspect_version(&prepared, job)?;
+    inspect_preferences(&prepared, job)?;
+    let types = available_types(&prepared, job)?;
     if let Some(job) = job {
         job.check_cancelled()?;
     }
@@ -238,7 +238,7 @@ fn resolve_object_export(
 ) -> Result<ResolvedObjectExport, Box<dyn Error>> {
     let retain_partial = |usage: ObjectExportUsage,
                           stable_objects: &[StableObject],
-                          issue: String|
+                          issue: Option<String>|
      -> Result<ResolvedObjectExport, Box<dyn Error>> {
         let snapshot = retain_stable_objects(
             object_root,
@@ -248,7 +248,7 @@ fn resolve_object_export(
             deadline,
             job,
         )?;
-        let mut issues = vec![issue];
+        let mut issues = issue.into_iter().collect::<Vec<_>>();
         if snapshot.omitted_unstable {
             issues.push(String::from(
                 "TShark objects that changed or failed identity checks at the budget stop were omitted",
@@ -274,13 +274,24 @@ fn resolve_object_export(
         Ok(output) => retain_partial(
             output.object_usage,
             &output.objects,
-            describe_failed_export(&output),
+            Some(describe_failed_export(&output)),
         ),
         Err(process::ProcessError::ObjectExportLimit(limit)) => {
-            retain_partial(limit.usage, &limit.stable_objects, limit.describe())
+            retain_partial(limit.usage, &limit.stable_objects, Some(limit.describe()))
         }
-        Err(process::ProcessError::ObjectExportTimeout(timeout)) => {
-            retain_partial(timeout.usage, &timeout.stable_objects, timeout.describe())
+        Err(process::ProcessError::ObjectExportTimeout(timeout)) => retain_partial(
+            timeout.usage,
+            &timeout.stable_objects,
+            Some(timeout.describe()),
+        ),
+        Err(process::ProcessError::ObjectExportResourceLimit(stopped)) => {
+            // Avoid duplicating the resource-limit issue when note_resource_limits will emit it
+            let issue = if containment.and_then(process::resource_limit).is_some() {
+                stopped.diagnostic_issue()
+            } else {
+                Some(stopped.describe())
+            };
+            retain_partial(stopped.usage, &stopped.stable_objects, issue)
         }
         // Keep cancellation typed when returning through the recovery job
         Err(process::ProcessError::Cancelled) => Err(l2_workbench::job::JobError::Cancelled.into()),
@@ -444,6 +455,7 @@ fn retain_stable_objects(
     }
     fs::create_dir(snapshot_root)?;
     let mut directories = std::collections::BTreeMap::<String, PathBuf>::new();
+    let mut buffer = crate::input::io_buffer()?;
     let mut omitted_unstable = false;
     let mut deadline_reached = false;
     for object in stable_objects {
@@ -453,6 +465,7 @@ fn retain_stable_objects(
             object,
             allowed_directories,
             &mut directories,
+            &mut buffer,
             deadline,
             job,
         )? {
@@ -477,12 +490,17 @@ enum CopyOutcome {
     Deadline,
 }
 
+#[expect(
+    clippy::too_many_arguments,
+    reason = "copying a verified object reuses a shared buffer and tracks directories and deadlines"
+)]
 fn copy_stable_object(
     object_root: &Path,
     snapshot_root: &Path,
     object: &StableObject,
     allowed_directories: &[(String, PathBuf)],
     directories: &mut std::collections::BTreeMap<String, PathBuf>,
+    buffer: &mut [u8],
     deadline: Instant,
     job: Option<&Job>,
 ) -> Result<CopyOutcome, Box<dyn Error>> {
@@ -537,10 +555,11 @@ fn copy_stable_object(
     }
     let mut destination = destination_options.open(&destination_path)?;
     // Never read beyond the length verified by the completed tree scan
-    let copied = copy_object_data(
+    let copied = copy_object_data_with_buffer(
         &mut source,
         &mut destination,
         source_metadata.len(),
+        buffer,
         deadline,
         job,
     );
@@ -571,14 +590,26 @@ fn copy_has_time(deadline: Instant, job: Option<&Job>) -> Result<bool, Box<dyn E
     Ok(Instant::now() < deadline)
 }
 
+#[cfg(test)]
 fn copy_object_data(
     source: &mut File,
     destination: &mut File,
-    mut remaining: u64,
+    remaining: u64,
     deadline: Instant,
     job: Option<&Job>,
 ) -> Result<CopyOutcome, Box<dyn Error>> {
     let mut buffer = crate::input::io_buffer()?;
+    copy_object_data_with_buffer(source, destination, remaining, &mut buffer, deadline, job)
+}
+
+fn copy_object_data_with_buffer(
+    source: &mut File,
+    destination: &mut File,
+    mut remaining: u64,
+    buffer: &mut [u8],
+    deadline: Instant,
+    job: Option<&Job>,
+) -> Result<CopyOutcome, Box<dyn Error>> {
     if !copy_has_time(deadline, job)? {
         return Ok(CopyOutcome::Deadline);
     }
@@ -675,7 +706,10 @@ fn build_object_arguments(
     }
 }
 
-fn available_types(prepared: &PreparedCapture) -> Result<Vec<String>, Box<dyn Error>> {
+fn available_types(
+    prepared: &PreparedCapture,
+    job: Option<&Job>,
+) -> Result<Vec<String>, Box<dyn Error>> {
     let arguments = [
         OsString::from("-n"),
         OsString::from("-C"),
@@ -683,7 +717,7 @@ fn available_types(prepared: &PreparedCapture) -> Result<Vec<String>, Box<dyn Er
         OsString::from("--export-objects"),
         OsString::from("help"),
     ];
-    let output = run_phase(prepared, &arguments, prepared.metadata_maximum)?;
+    let output = run_phase_with_job(prepared, &arguments, prepared.metadata_maximum, job)?;
     if !output.status.success() {
         let mut failure = format!(
             "TShark export-object type discovery failed with exit status {}",
@@ -755,4 +789,89 @@ pub(super) fn valid_type(protocol: &str) -> bool {
         && protocol
             .bytes()
             .all(|byte| byte.is_ascii_lowercase() || byte.is_ascii_digit() || byte == b'-')
+}
+
+#[cfg(all(test, target_os = "linux"))]
+mod regression_tests {
+    use super::*;
+    use crate::workbench::tshark::budget::ObjectFileSnapshot;
+    use l2_workbench::{
+        job::CgroupMemoryEvents,
+        tshark::{ScopeReceipt, ScopeUsage},
+    };
+    use std::time::Duration;
+
+    #[test]
+    fn resource_limit_error_retains_partial_snapshot_and_notes_oom() -> Result<(), Box<dyn Error>> {
+        let temp = tempfile::tempdir()?;
+        let root = temp.path().join("objects");
+        let protocol = root.join("http");
+        fs::create_dir_all(&protocol)?;
+        let object = protocol.join("saved.bin");
+        fs::write(&object, b"partial-ok")?;
+        let stable = StableObject {
+            relative_path: PathBuf::from("http/saved.bin"),
+            snapshot: ObjectFileSnapshot::from_metadata(&fs::symlink_metadata(&object)?)
+                .ok_or("snapshot missing")?,
+        };
+        let receipt = ScopeReceipt {
+            memory_max_bytes: 4096,
+            memory_high_bytes: 2048,
+            swap_max_bytes: 0,
+            tasks_max: 8,
+            effective_memory_max_bytes: 4096,
+            effective_memory_high_bytes: 2048,
+            effective_swap_max_bytes: 0,
+            effective_tasks_max: 8,
+            usage: Some(ScopeUsage {
+                memory_peak_bytes: Some(4096),
+                tasks_peak: Some(1),
+                memory_events: Some(CgroupMemoryEvents {
+                    oom: 1,
+                    oom_kill: 1,
+                    ..CgroupMemoryEvents::default()
+                }),
+                tasks_max_events: Some(0),
+                observed_after_stop: true,
+                observed_while_frozen: false,
+            }),
+        };
+        let resolved = resolve_object_export(
+            Err(process::ProcessError::ObjectExportResourceLimit(
+                process::ObjectExportResourceLimit {
+                    limit: process::ResourceLimit::Memory,
+                    stderr: Vec::new(),
+                    stderr_truncated: false,
+                    stderr_complete: true,
+                    usage: ObjectExportUsage {
+                        temporary_bytes_peak: 10,
+                        temporary_files_peak: 1,
+                        temporary_tree_entries_peak: 2,
+                        protocol_directory_count: 1,
+                        temporary_scan_complete: true,
+                    },
+                    stable_objects: vec![stable],
+                },
+            )),
+            &root,
+            &temp.path().join("partial"),
+            &[(String::from("http"), protocol)],
+            Instant::now() + Duration::from_secs(5),
+            None,
+            Some(&receipt),
+        )?;
+        assert_eq!(resolved.status, ObjectExportStatus::Partial);
+        assert_eq!(resolved.directories.len(), 1);
+        let (_, dir) = resolved.directories.first().ok_or("missing directory")?;
+        assert_eq!(fs::read(dir.join("saved.bin"))?, b"partial-ok");
+        assert!(
+            resolved
+                .issues
+                .iter()
+                .any(|issue| issue.contains("out-of-memory")),
+            "issues: {:?}",
+            resolved.issues
+        );
+        Ok(())
+    }
 }

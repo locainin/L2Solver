@@ -275,7 +275,8 @@ impl Executor<'_> {
                 .node(child_id)
                 .ok_or(RecoveryError::UnknownEvidenceNode { node_id: child_id })?;
             let child_kind = child.kind.clone();
-            let child_details = child.details.clone();
+            let child_details =
+                matches!(policy, ChildTaskPolicy::DiscoveredRecords).then(|| child.details.clone());
             for task in self.tasks_for_node(&child_kind, include_expansion) {
                 let allowed = match policy {
                     ChildTaskPolicy::Standard => true,
@@ -284,11 +285,13 @@ impl Executor<'_> {
                         RecoveryTask::Transform(_) | RecoveryTask::AssembleRecords(_)
                     ),
                     ChildTaskPolicy::DiscoveredRecords => {
-                        super::records::discovered_record_task_allowed(
-                            &child_kind,
-                            &child_details,
-                            &task,
-                        )
+                        child_details.as_ref().is_some_and(|details| {
+                            super::records::discovered_record_task_allowed(
+                                &child_kind,
+                                details,
+                                &task,
+                            )
+                        })
                     }
                 };
                 if !allowed {
@@ -639,8 +642,16 @@ impl Executor<'_> {
                 RecoveryCandidateState::Finished {
                     result: RecoveryResult::Derived { evidence_node_id },
                     ..
+                }
+                | RecoveryCandidateState::ContextPending {
+                    result: RecoveryResult::Derived { evidence_node_id },
+                    ..
                 } => Some(*evidence_node_id),
                 RecoveryCandidateState::Finished {
+                    result: RecoveryResult::Rejected { node_id },
+                    ..
+                }
+                | RecoveryCandidateState::ContextPending {
                     result: RecoveryResult::Rejected { node_id },
                     ..
                 } => Some(*node_id),

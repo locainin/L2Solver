@@ -1,17 +1,19 @@
 //! Rebuild cached models only after replaying and checking their exact producers
 
 use super::super::{
-    AcceptedRecordSchema, GateStatus, HeaderSchemaPlan, MAX_CACHED_HEADER_PLAN_BYTES,
-    MAX_CACHED_SCHEMA_PLANS, SchemaAlternative, SchemaGateReport, SchemaOffsetScope, SchemaPlan,
-    SchemaPlanCache,
+    AcceptedRecordSchema, HeaderSchemaPlan, MAX_CACHED_HEADER_PLAN_BYTES, MAX_CACHED_SCHEMA_PLANS,
+    SchemaAlternative, SchemaGateReport, SchemaPlan, SchemaPlanCache,
     key::{SchemaHeaderKey, SchemaLayoutKey},
     operational,
     screen::{SchemaAlternativeEvaluation, SchemaCounters},
 };
-use super::{Observed, VERSION, replay};
+use super::{AlternativeDto, HeaderEntryDto, Observed, PlanBodyDto, PlanEntryDto, VERSION, replay};
 use crate::workbench::recovery_executor::{
-    RecoveryExecutionError,
-    relational::{DecodedFrameOutput, StoredSample},
+    Executor, RecoveryExecutionError,
+    relational::{
+        DecodedFrameOutput, RAW_RUN_FRAMING_RULE, RelationalDiscoveryContext, StoredSample,
+        check_cancelled, reserve_exact, reserve_executor_memory,
+    },
 };
 use l2_workbench::{
     artifact::ArtifactValidationPolicy,
@@ -49,6 +51,51 @@ pub(in crate::workbench::recovery_executor::relational) struct SchemaCacheRestor
     pub(in crate::workbench::recovery_executor::relational) job: Option<&'ctx Job>,
 }
 
+impl<'ctx, 'bytes> SchemaCacheRestoreContext<'ctx, 'bytes> {
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "group shared restore inputs into one context constructor"
+    )]
+    pub(in crate::workbench::recovery_executor::relational) fn for_cohort(
+        executor: &'ctx Executor<'_>,
+        context: &'ctx RelationalDiscoveryContext,
+        samples: &'ctx [RelationalRecordSample<'bytes>],
+        report: &'ctx RelationalTransformReport,
+        relational_limits: RelationalTransformLimits,
+        maximum_checkpoint_bytes: usize,
+        maximum_workspace_bytes: usize,
+        memory: &'ctx MemoryBudget,
+        work: &'ctx mut RelationalRestoreBudget,
+        job: Option<&'ctx Job>,
+    ) -> Self {
+        Self {
+            raw_directional_run: context.key.framing_rule_json == RAW_RUN_FRAMING_RULE,
+            samples,
+            stored_samples: &context.samples,
+            report,
+            relational_limits,
+            schema_limits: executor.policy.record_schema_proposal_limits,
+            artifact_policy: executor.policy.artifact_validation_policy,
+            maximum_checkpoint_bytes,
+            maximum_workspace_bytes,
+            memory,
+            work,
+            job,
+        }
+    }
+}
+
+type AlternativeDescription = AlternativeDto<
+    String,
+    Vec<usize>,
+    SchemaGateReport,
+    Observed<AcceptedRecordSchema, super::structural::StructuralWitness>,
+    Value,
+>;
+type PlanBody = PlanBodyDto<Vec<AlternativeDescription>, Value>;
+type PlanDescription = PlanEntryDto<SchemaLayoutKey, PlanBody>;
+type HeaderDescription = HeaderEntryDto<SchemaHeaderKey, RecordAssemblyPlanDescription>;
+
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Description {
@@ -56,53 +103,6 @@ struct Description {
     producers: Vec<RelationalTransformRule>,
     plans: Vec<PlanDescription>,
     headers: Vec<HeaderDescription>,
-}
-
-#[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
-struct PlanDescription {
-    key: SchemaLayoutKey,
-    producer: usize,
-    plan: PlanBody,
-}
-
-#[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
-struct PlanBody {
-    alternatives: Vec<AlternativeDescription>,
-    observation_work_bytes: usize,
-    details: Value,
-    work_limited: bool,
-    has_unassigned_family_messages: bool,
-    family_search_complete: bool,
-    assessment_scope: SchemaOffsetScope,
-}
-
-#[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
-struct AlternativeDescription {
-    label: String,
-    frame_indices: Option<Vec<usize>>,
-    discovery_report: Option<SchemaGateReport>,
-    limits: RecordSchemaProposalLimits,
-    discovery_work_bytes: usize,
-    learning_message_count: usize,
-    heldout_message_count: usize,
-    omitted_learning_messages: usize,
-    learning_session_count: usize,
-    proposal_search_exhaustive: bool,
-    status: GateStatus,
-    observed: Option<Observed<AcceptedRecordSchema, super::structural::StructuralWitness>>,
-    details: Value,
-}
-
-#[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
-struct HeaderDescription {
-    key: SchemaHeaderKey,
-    producer: usize,
-    description: RecordAssemblyPlanDescription,
-    omitted_models: usize,
 }
 
 impl SchemaPlanCache {
@@ -113,9 +113,7 @@ impl SchemaPlanCache {
         if bytes.len() > context.maximum_checkpoint_bytes {
             return Err(RecoveryError::InvalidCheckpoint.into());
         }
-        if let Some(job) = context.job {
-            job.check_cancelled()?;
-        }
+        check_cancelled(context.job)?;
         let decoding_work = bytes
             .len()
             .checked_mul(2)
@@ -193,10 +191,7 @@ impl SchemaPlanCache {
         producer: &Arc<RelationalTransformRule>,
         context: &mut SchemaCacheRestoreContext<'_, '_>,
     ) -> Result<Vec<PlanDescription>, RecoveryExecutionError> {
-        let mut remaining = Vec::new();
-        remaining
-            .try_reserve_exact(plans.len())
-            .map_err(|error| operational("schema checkpoint plan allocation failed", error))?;
+        let mut remaining = reserve_exact(plans.len(), "schema checkpoint plan allocation failed")?;
         for description in plans {
             if description.producer != index {
                 remaining.push(description);
@@ -227,10 +222,8 @@ impl SchemaPlanCache {
         producer: &Arc<RelationalTransformRule>,
         context: &mut SchemaCacheRestoreContext<'_, '_>,
     ) -> Result<Vec<HeaderDescription>, RecoveryExecutionError> {
-        let mut remaining = Vec::new();
-        remaining
-            .try_reserve_exact(headers.len())
-            .map_err(|error| operational("schema checkpoint header allocation failed", error))?;
+        let mut remaining =
+            reserve_exact(headers.len(), "schema checkpoint header allocation failed")?;
         for description in headers {
             if description.producer != index {
                 remaining.push(description);
@@ -314,10 +307,7 @@ fn rebuild_header_plan(
         .checked_mul(size_of::<&[u8]>())
         .ok_or(RecoveryError::InvalidCheckpoint)?;
     control(input_work).map_err(|error| checkpoint_record_error(&error))?;
-    let mut inputs = Vec::new();
-    inputs
-        .try_reserve_exact(frames.len())
-        .map_err(|error| operational("schema checkpoint header allocation failed", error))?;
+    let mut inputs = reserve_exact(frames.len(), "schema checkpoint header allocation failed")?;
     for frame in frames {
         control(0).map_err(|error| checkpoint_record_error(&error))?;
         inputs.push(frame.bytes.as_slice());
@@ -326,14 +316,11 @@ fn rebuild_header_plan(
         .validate_inputs(&inputs, &mut control)
         .map_err(|error| checkpoint_record_error(&error))?;
     // Cover compiler capacity and allocator slack within the admitted workspace
-    let mut memory = context
-        .memory
-        .try_reserve(
-            MemoryClass::Executor,
-            u64::try_from(context.maximum_workspace_bytes)
-                .map_err(|_| RecoveryError::InvalidCheckpoint)?,
-        )
-        .map_err(|error| operational("schema checkpoint compilation admission failed", error))?;
+    let mut memory = reserve_executor_memory(
+        context.memory,
+        context.maximum_workspace_bytes,
+        "schema checkpoint compilation admission failed",
+    )?;
     let logical_workspace = (context.maximum_workspace_bytes / 4)
         .checked_sub(size_of::<HeaderSchemaPlan>())
         .ok_or(RecoveryError::InvalidCheckpoint)?;
@@ -371,9 +358,7 @@ fn charge_header_key_replay(
         .ok_or(RecoveryError::InvalidCheckpoint)?;
     replay::charge(context, sessions)?;
     for frame in frames {
-        if let Some(job) = context.job {
-            job.check_cancelled()?;
-        }
+        check_cancelled(context.job)?;
         let bytes = frame
             .context
             .source
@@ -413,12 +398,10 @@ impl PlanBody {
         producer: Arc<RelationalTransformRule>,
         context: &mut SchemaCacheRestoreContext<'_, '_>,
     ) -> Result<SchemaPlan, RecoveryExecutionError> {
-        let mut alternatives = Vec::new();
-        alternatives
-            .try_reserve_exact(self.alternatives.len())
-            .map_err(|error| {
-                operational("schema checkpoint alternative allocation failed", error)
-            })?;
+        let mut alternatives = reserve_exact(
+            self.alternatives.len(),
+            "schema checkpoint alternative allocation failed",
+        )?;
         for alternative in self.alternatives {
             if let Some(indices) = &alternative.frame_indices {
                 if indices.len() > frames.len() {
