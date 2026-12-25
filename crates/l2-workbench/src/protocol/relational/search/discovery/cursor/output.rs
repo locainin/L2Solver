@@ -3,11 +3,13 @@
 use super::super::super::replay::{LocatedPayload, saved_output_inputs, transform_work_estimate};
 use super::{
     Job, PreparedSearch, RelationalAppliedOutput, RelationalCursorError, RelationalFit,
-    RelationalRecordSample, RelationalRestoreBudget, RelationalSha256CounterXor,
-    RelationalTransformError, RelationalTransformPlan, RelationalTransformRule, SearchState,
-    SessionGroup,
+    RelationalRecordSample, RelationalRestoreBudget, RelationalTransformError,
+    RelationalTransformPlan, RelationalTransformRule, SearchState, SessionGroup,
 };
-use crate::{derivation, protocol::RelationalCounterReset};
+use crate::{
+    derivation,
+    protocol::{RelationalCounterReset, RelationalSha256CounterXor},
+};
 use sha2::{Digest, Sha256};
 
 // A full chunk ends on a SHA-256 mask boundary, even across source record boundaries
