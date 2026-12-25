@@ -289,30 +289,18 @@ impl Policy {
                 "version-two policy cannot contain stable source bindings",
             ));
         }
-        Self::validate_segments(segments)?;
-        if self.has_legacy_fields() {
-            return Err(AuditError::Policy(
-                "versioned and legacy policy fields cannot be mixed",
-            ));
-        }
-        if segments.len() > MAX_POLICY_SEGMENTS || ports.len() > MAX_POLICY_PORTS {
-            return Err(AuditError::Policy(
-                "versioned policy collection limit exceeded",
-            ));
-        }
-
-        let mut sources = BTreeSet::new();
-        for port in ports {
-            validate_label(&port.segment)?;
-            validate_label(&port.role)?;
-            if !segments.contains_key(&port.segment) {
-                return Err(AuditError::Policy("port references an unknown segment"));
-            }
-            if !sources.insert((port.section, port.index)) {
-                return Err(AuditError::Policy("duplicate source interface binding"));
-            }
-        }
-        Ok(())
+        self.validate_versioned_common(segments, ports.len())?;
+        validate_ports(
+            segments,
+            ports.iter().map(|port| {
+                (
+                    (port.section, port.index),
+                    port.segment.as_str(),
+                    port.role.as_str(),
+                )
+            }),
+            "duplicate source interface binding",
+        )
     }
 
     fn validate_version_three(&self) -> Result<(), AuditError> {
@@ -326,34 +314,20 @@ impl Policy {
                 "version-three policy cannot contain ordinal source bindings",
             ));
         }
-        Self::validate_segments(segments)?;
-        if self.has_legacy_fields() {
-            return Err(AuditError::Policy(
-                "versioned and legacy policy fields cannot be mixed",
-            ));
-        }
-        if ports.len() > MAX_POLICY_PORTS {
-            return Err(AuditError::Policy(
-                "versioned policy collection limit exceeded",
-            ));
-        }
-
-        let mut sources = BTreeSet::new();
-        for port in ports {
-            validate_label(&port.segment)?;
-            validate_label(&port.role)?;
-            if !segments.contains_key(&port.segment) {
-                return Err(AuditError::Policy("port references an unknown segment"));
-            }
-            if !sources.insert(&port.source) {
-                return Err(AuditError::Policy("duplicate stable source binding"));
-            }
-        }
-        Ok(())
+        self.validate_versioned_common(segments, ports.len())?;
+        validate_ports(
+            segments,
+            ports
+                .iter()
+                .map(|port| (&port.source, port.segment.as_str(), port.role.as_str())),
+            "duplicate stable source binding",
+        )
     }
 
-    fn validate_segments(
+    fn validate_versioned_common(
+        &self,
         segments: &BTreeMap<String, SegmentExpectations>,
+        port_count: usize,
     ) -> Result<(), AuditError> {
         if segments.len() > MAX_POLICY_SEGMENTS {
             return Err(AuditError::Policy(
@@ -363,6 +337,16 @@ impl Policy {
         for (name, expectations) in segments {
             validate_label(name)?;
             validate_segment(expectations, segments)?;
+        }
+        if self.has_legacy_fields() {
+            return Err(AuditError::Policy(
+                "versioned and legacy policy fields cannot be mixed",
+            ));
+        }
+        if port_count > MAX_POLICY_PORTS {
+            return Err(AuditError::Policy(
+                "versioned policy collection limit exceeded",
+            ));
         }
         Ok(())
     }
@@ -444,6 +428,25 @@ impl Policy {
 
 const fn source_mapping_error(error: SourceLabelMapError) -> AuditError {
     AuditError::SourceMapping(error)
+}
+
+fn validate_ports<'a, K: Ord>(
+    segments: &BTreeMap<String, SegmentExpectations>,
+    ports: impl Iterator<Item = (K, &'a str, &'a str)>,
+    duplicate_message: &'static str,
+) -> Result<(), AuditError> {
+    let mut sources = BTreeSet::new();
+    for (key, segment, role) in ports {
+        validate_label(segment)?;
+        validate_label(role)?;
+        if !segments.contains_key(segment) {
+            return Err(AuditError::Policy("port references an unknown segment"));
+        }
+        if !sources.insert(key) {
+            return Err(AuditError::Policy(duplicate_message));
+        }
+    }
+    Ok(())
 }
 
 fn resolved_expectations(

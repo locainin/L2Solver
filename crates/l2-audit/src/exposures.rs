@@ -2,7 +2,7 @@
 
 use crate::{
     Exposure, FingerprintStatus, InterfaceObservation, MisconfigurationKind, NetworkModel,
-    Protocol, Severity, planner::MAX_EXPOSURES,
+    Protocol, ResourceLimit, ResourceLimitStatus, Severity, planner::MAX_EXPOSURES,
 };
 use l2_discovery::IdentityRole;
 
@@ -12,36 +12,57 @@ struct ProtocolExposure {
     severity: Severity,
 }
 
-/// Build stable, bounded informational rows from validated passive observations
+/// Build stable, bounded informational rows prioritized so anomalies outrank low-severity noise
 pub fn build_exposures(
     interfaces: &[InterfaceObservation],
     network_model: &NetworkModel,
+    limits: &mut ResourceLimitStatus,
 ) -> Vec<Exposure> {
     let mut ordered: Vec<_> = interfaces.iter().collect();
     // Capture-local ordering is normalized before bounded rows are emitted
     ordered.sort_by_key(|interface| (interface.section, interface.index));
     let mut result = Vec::new();
-    for interface in ordered {
-        if result.len() == MAX_EXPOSURES {
-            break;
-        }
-        append_lldp(&mut result, interface);
-        append_stp(&mut result, interface);
-        append_protocols(&mut result, interface);
-        append_misconfigurations(&mut result, interface);
+    // Emit higher-severity anomalies before Info surfaces so LLDP-001 cannot crowd them out
+    for interface in &ordered {
+        append_misconfigurations(&mut result, interface, limits);
     }
-    append_model_exposures(&mut result, network_model);
+    for interface in &ordered {
+        append_stp_changes(&mut result, interface, limits);
+    }
+    append_model_exposures(&mut result, network_model, limits);
+    for interface in &ordered {
+        append_protocols(&mut result, interface, limits);
+    }
+    for interface in &ordered {
+        append_stp_visibility(&mut result, interface, limits);
+    }
+    for interface in &ordered {
+        append_lldp(&mut result, interface, limits);
+    }
     result
 }
 
-fn append_lldp(result: &mut Vec<Exposure>, interface: &InterfaceObservation) {
+fn push_bounded(
+    result: &mut Vec<Exposure>,
+    limits: &mut ResourceLimitStatus,
+    make: impl FnOnce() -> Exposure,
+) -> bool {
+    if result.len() == MAX_EXPOSURES {
+        limits.mark(ResourceLimit::Exposures);
+        return false;
+    }
+    result.push(make());
+    true
+}
+
+fn append_lldp(
+    result: &mut Vec<Exposure>,
+    interface: &InterfaceObservation,
+    limits: &mut ResourceLimitStatus,
+) {
     let source = format!("{}:{}", interface.section, interface.index);
     for neighbor in &interface.neighbors {
-        // Capacity is checked before cloning any network-controlled identity bytes
-        if result.len() == MAX_EXPOSURES {
-            return;
-        }
-        result.push(Exposure {
+        if !push_bounded(result, limits, || Exposure {
             check_id: "LLDP-001".into(),
             severity: Severity::Info,
             title: "LLDP neighbor metadata is visible".into(),
@@ -54,30 +75,42 @@ fn append_lldp(result: &mut Vec<Exposure>, interface: &InterfaceObservation) {
             limitations: vec![
                 "LLDP identity fields are unauthenticated control-plane claims".into(),
             ],
-        });
+        }) {
+            return;
+        }
     }
 }
 
-fn append_stp(result: &mut Vec<Exposure>, interface: &InterfaceObservation) {
-    if result.len() == MAX_EXPOSURES {
+fn append_stp_visibility(
+    result: &mut Vec<Exposure>,
+    interface: &InterfaceObservation,
+    limits: &mut ResourceLimitStatus,
+) {
+    let Some(packet) = interface.stp_packet else {
+        return;
+    };
+    let source = format!("{}:{}", interface.section, interface.index);
+    push_bounded(result, limits, || Exposure {
+        check_id: "STP-001".into(),
+        severity: Severity::Info,
+        title: "STP control-plane traffic is visible".into(),
+        observed: format!("{} STP frame(s) observed", interface.stp_frames),
+        evidence_packets: vec![packet],
+        source_interfaces: vec![source],
+        limitations: vec!["Passive STP visibility does not establish root protection".into()],
+    });
+}
+
+fn append_stp_changes(
+    result: &mut Vec<Exposure>,
+    interface: &InterfaceObservation,
+    limits: &mut ResourceLimitStatus,
+) {
+    // Root change exposure needs two retained source-scoped advertisements
+    if interface.stp.len() < 2 {
         return;
     }
     let source = format!("{}:{}", interface.section, interface.index);
-    if let Some(packet) = interface.stp_packet {
-        result.push(Exposure {
-            check_id: "STP-001".into(),
-            severity: Severity::Info,
-            title: "STP control-plane traffic is visible".into(),
-            observed: format!("{} STP frame(s) observed", interface.stp_frames),
-            evidence_packets: vec![packet],
-            source_interfaces: vec![source.clone()],
-            limitations: vec!["Passive STP visibility does not establish root protection".into()],
-        });
-    }
-    // Root change exposure needs two retained source-scoped advertisements
-    if interface.stp.len() < 2 || result.len() == MAX_EXPOSURES {
-        return;
-    }
     let first_packet = interface.stp.first().map(|state| state.packet);
     let last_packet = interface.stp.last().map(|state| state.packet);
     let evidence_packets = match (first_packet, last_packet) {
@@ -85,7 +118,7 @@ fn append_stp(result: &mut Vec<Exposure>, interface: &InterfaceObservation) {
         (Some(packet), Some(_) | None) | (None, Some(packet)) => vec![packet],
         (None, None) => Vec::new(),
     };
-    result.push(Exposure {
+    push_bounded(result, limits, || Exposure {
         check_id: "STP-CHANGE-001".into(),
         severity: Severity::Medium,
         title: "STP root advertisements changed during the sample".into(),
@@ -102,12 +135,13 @@ fn append_stp(result: &mut Vec<Exposure>, interface: &InterfaceObservation) {
     });
 }
 
-fn append_protocols(result: &mut Vec<Exposure>, interface: &InterfaceObservation) {
+fn append_protocols(
+    result: &mut Vec<Exposure>,
+    interface: &InterfaceObservation,
+    limits: &mut ResourceLimitStatus,
+) {
     let source = format!("{}:{}", interface.section, interface.index);
     for observation in &interface.protocols {
-        if result.len() == MAX_EXPOSURES {
-            return;
-        }
         // Malformed and unsupported traffic remains a quality diagnostic
         if observation.status != FingerprintStatus::Observed {
             continue;
@@ -115,7 +149,7 @@ fn append_protocols(result: &mut Vec<Exposure>, interface: &InterfaceObservation
         let Some(descriptor) = protocol_exposure(observation.protocol) else {
             continue;
         };
-        result.push(Exposure {
+        if !push_bounded(result, limits, || Exposure {
             check_id: descriptor.check_id.into(),
             severity: descriptor.severity,
             title: descriptor.title.into(),
@@ -129,147 +163,137 @@ fn append_protocols(result: &mut Vec<Exposure>, interface: &InterfaceObservation
                 "Protocol visibility alone does not establish that an active protection is absent"
                     .into(),
             ],
-        });
-    }
-}
-
-const fn protocol_exposure(protocol: Protocol) -> Option<ProtocolExposure> {
-    // Domain helpers keep the catalog readable without changing lookup order
-    if let Some(exposure) = link_protocol_exposure(protocol) {
-        return Some(exposure);
-    }
-    if let Some(exposure) = network_protocol_exposure(protocol) {
-        return Some(exposure);
-    }
-    vendor_protocol_exposure(protocol)
-}
-
-const fn link_protocol_exposure(protocol: Protocol) -> Option<ProtocolExposure> {
-    let (check_id, title, severity) = match protocol {
-        Protocol::Eapol => (
-            "DOT1X-OBS-001",
-            "802.1X access-control traffic is visible",
-            Severity::Info,
-        ),
-        Protocol::Lacp => (
-            "LACP-OBS-001",
-            "LACP aggregation traffic is visible",
-            Severity::Info,
-        ),
-        Protocol::Macsec => (
-            "MACSEC-OBS-001",
-            "MACsec data-plane traffic is visible",
-            Severity::Info,
-        ),
-        Protocol::Mka => (
-            "MKA-OBS-001",
-            "MACsec Key Agreement traffic is visible",
-            Severity::Info,
-        ),
-        _ => return None,
-    };
-    Some(ProtocolExposure {
-        check_id,
-        title,
-        severity,
-    })
-}
-
-const fn network_protocol_exposure(protocol: Protocol) -> Option<ProtocolExposure> {
-    let (check_id, title, severity) = match protocol {
-        Protocol::Hsrp => (
-            "HSRP-OBS-001",
-            "HSRP first-hop redundancy traffic is visible",
-            Severity::Info,
-        ),
-        Protocol::Vrrp => (
-            "VRRP-OBS-001",
-            "VRRP first-hop redundancy traffic is visible",
-            Severity::Info,
-        ),
-        Protocol::Ipv6Ra => (
-            "IPV6-RA-OBS-001",
-            "IPv6 router advertisements are visible",
-            Severity::Info,
-        ),
-        Protocol::Dhcpv6 => (
-            "DHCPV6-OBS-001",
-            "DHCPv6 control traffic is visible",
-            Severity::Info,
-        ),
-        Protocol::Igmp => (
-            "IGMP-OBS-001",
-            "IGMP multicast control traffic is visible",
-            Severity::Info,
-        ),
-        Protocol::Mdns => (
-            "MDNS-OBS-001",
-            "mDNS service-discovery traffic is visible",
-            Severity::Info,
-        ),
-        Protocol::Ssdp => (
-            "SSDP-OBS-001",
-            "SSDP service-discovery traffic is visible",
-            Severity::Info,
-        ),
-        Protocol::Netbios => (
-            "NETBIOS-OBS-001",
-            "NetBIOS broadcast traffic is visible",
-            Severity::Low,
-        ),
-        _ => return None,
-    };
-    Some(ProtocolExposure {
-        check_id,
-        title,
-        severity,
-    })
-}
-
-const fn vendor_protocol_exposure(protocol: Protocol) -> Option<ProtocolExposure> {
-    let (check_id, title, severity) = match protocol {
-        Protocol::Cdp => (
-            "CDP-OBS-001",
-            "Cisco Discovery Protocol metadata is visible",
-            Severity::Info,
-        ),
-        Protocol::Dtp => (
-            "DTP-OBS-001",
-            "Dynamic trunk negotiation traffic is visible",
-            Severity::Low,
-        ),
-        Protocol::Vtp => (
-            "VTP-OBS-001",
-            "VLAN Trunking Protocol traffic is visible",
-            Severity::Low,
-        ),
-        Protocol::Pagp => (
-            "PAGP-OBS-001",
-            "PAgP aggregation traffic is visible",
-            Severity::Info,
-        ),
-        Protocol::PvstPlus => (
-            "PVST-OBS-001",
-            "PVST+ control-plane traffic is visible",
-            Severity::Info,
-        ),
-        _ => return None,
-    };
-    Some(ProtocolExposure {
-        check_id,
-        title,
-        severity,
-    })
-}
-
-fn append_misconfigurations(result: &mut Vec<Exposure>, interface: &InterfaceObservation) {
-    let source = format!("{}:{}", interface.section, interface.index);
-    for item in &interface.misconfigurations {
-        if result.len() == MAX_EXPOSURES {
+        }) {
             return;
         }
+    }
+}
+
+const PROTOCOL_EXPOSURES: &[(Protocol, &str, &str, Severity)] = &[
+    (
+        Protocol::Eapol,
+        "DOT1X-OBS-001",
+        "802.1X access-control traffic is visible",
+        Severity::Info,
+    ),
+    (
+        Protocol::Lacp,
+        "LACP-OBS-001",
+        "LACP aggregation traffic is visible",
+        Severity::Info,
+    ),
+    (
+        Protocol::Macsec,
+        "MACSEC-OBS-001",
+        "MACsec data-plane traffic is visible",
+        Severity::Info,
+    ),
+    (
+        Protocol::Mka,
+        "MKA-OBS-001",
+        "MACsec Key Agreement traffic is visible",
+        Severity::Info,
+    ),
+    (
+        Protocol::Hsrp,
+        "HSRP-OBS-001",
+        "HSRP first-hop redundancy traffic is visible",
+        Severity::Info,
+    ),
+    (
+        Protocol::Vrrp,
+        "VRRP-OBS-001",
+        "VRRP first-hop redundancy traffic is visible",
+        Severity::Info,
+    ),
+    (
+        Protocol::Ipv6Ra,
+        "IPV6-RA-OBS-001",
+        "IPv6 router advertisements are visible",
+        Severity::Info,
+    ),
+    (
+        Protocol::Dhcpv6,
+        "DHCPV6-OBS-001",
+        "DHCPv6 control traffic is visible",
+        Severity::Info,
+    ),
+    (
+        Protocol::Igmp,
+        "IGMP-OBS-001",
+        "IGMP multicast control traffic is visible",
+        Severity::Info,
+    ),
+    (
+        Protocol::Mdns,
+        "MDNS-OBS-001",
+        "mDNS service-discovery traffic is visible",
+        Severity::Info,
+    ),
+    (
+        Protocol::Ssdp,
+        "SSDP-OBS-001",
+        "SSDP service-discovery traffic is visible",
+        Severity::Info,
+    ),
+    (
+        Protocol::Netbios,
+        "NETBIOS-OBS-001",
+        "NetBIOS broadcast traffic is visible",
+        Severity::Low,
+    ),
+    (
+        Protocol::Cdp,
+        "CDP-OBS-001",
+        "Cisco Discovery Protocol metadata is visible",
+        Severity::Info,
+    ),
+    (
+        Protocol::Dtp,
+        "DTP-OBS-001",
+        "Dynamic trunk negotiation traffic is visible",
+        Severity::Low,
+    ),
+    (
+        Protocol::Vtp,
+        "VTP-OBS-001",
+        "VLAN Trunking Protocol traffic is visible",
+        Severity::Low,
+    ),
+    (
+        Protocol::Pagp,
+        "PAGP-OBS-001",
+        "PAgP aggregation traffic is visible",
+        Severity::Info,
+    ),
+    (
+        Protocol::PvstPlus,
+        "PVST-OBS-001",
+        "PVST+ control-plane traffic is visible",
+        Severity::Info,
+    ),
+];
+
+fn protocol_exposure(protocol: Protocol) -> Option<ProtocolExposure> {
+    PROTOCOL_EXPOSURES
+        .iter()
+        .find(|(candidate, ..)| *candidate == protocol)
+        .map(|&(_, check_id, title, severity)| ProtocolExposure {
+            check_id,
+            title,
+            severity,
+        })
+}
+
+fn append_misconfigurations(
+    result: &mut Vec<Exposure>,
+    interface: &InterfaceObservation,
+    limits: &mut ResourceLimitStatus,
+) {
+    let source = format!("{}:{}", interface.section, interface.index);
+    for item in &interface.misconfigurations {
         let (check_id, severity, title, limitation) = misconfiguration_descriptor(item.kind);
-        result.push(Exposure {
+        if !push_bounded(result, limits, || Exposure {
             check_id: check_id.into(),
             severity,
             title: title.into(),
@@ -277,7 +301,9 @@ fn append_misconfigurations(result: &mut Vec<Exposure>, interface: &InterfaceObs
             evidence_packets: vec![item.packet],
             source_interfaces: vec![source.clone()],
             limitations: vec![limitation.into()],
-        });
+        }) {
+            return;
+        }
     }
 }
 
@@ -342,13 +368,14 @@ const fn misconfiguration_descriptor(
     }
 }
 
-fn append_model_exposures(result: &mut Vec<Exposure>, model: &NetworkModel) {
-    // Correlated conflicts are appended only after direct interface observations
+fn append_model_exposures(
+    result: &mut Vec<Exposure>,
+    model: &NetworkModel,
+    limits: &mut ResourceLimitStatus,
+) {
     for conflict in &model.address_conflicts {
-        if result.len() == MAX_EXPOSURES {
-            return;
-        }
-        result.push(Exposure {
+        if !push_bounded(result, limits, || {
+            Exposure {
             check_id: "ARP-CONFLICT-001".into(),
             severity: Severity::Medium,
             title: "Conflicting ARP address claims were observed".into(),
@@ -364,13 +391,13 @@ fn append_model_exposures(result: &mut Vec<Exposure>, model: &NetworkModel) {
                 "Passive claims may reflect legitimate redundancy or address movement and require investigation"
                     .into(),
             ],
-        });
+        }
+        }) {
+            return;
+        }
     }
     // Multiple infrastructure identities remain potential exposures until policy confirms risk
     for group in &model.infrastructure {
-        if result.len() == MAX_EXPOSURES {
-            return;
-        }
         let descriptor = match group.role {
             IdentityRole::DhcpServer if group.source_macs.len() > 1 => Some((
                 "DHCP-MULTIPLE-001",
@@ -384,24 +411,12 @@ fn append_model_exposures(result: &mut Vec<Exposure>, model: &NetworkModel) {
                 "IPv6 router",
                 Severity::Low,
             )),
-            IdentityRole::DhcpServer
-            | IdentityRole::Ipv6Router
-            | IdentityRole::FirstHopRouter
-            | IdentityRole::AccessControlParticipant
-            | IdentityRole::AddressClaim
-            | IdentityRole::AddressProbe
-            | IdentityRole::AggregationParticipant
-            | IdentityRole::ControlPlaneParticipant
-            | IdentityRole::DhcpClient
-            | IdentityRole::Dhcpv6Participant
-            | IdentityRole::Ipv6Neighbor
-            | IdentityRole::LinkSecurityParticipant
-            | IdentityRole::MulticastParticipant => None,
+            _ => None,
         };
         let Some((check_id, title, identity_name, severity)) = descriptor else {
             continue;
         };
-        result.push(Exposure {
+        if !push_bounded(result, limits, || Exposure {
             check_id: check_id.into(),
             severity,
             title: title.into(),
@@ -416,6 +431,8 @@ fn append_model_exposures(result: &mut Vec<Exposure>, model: &NetworkModel) {
             limitations: vec![format!(
                 "Multiple {identity_name} identities can be intentional; compare them with network policy"
             )],
-        });
+        }) {
+            return;
+        }
     }
 }

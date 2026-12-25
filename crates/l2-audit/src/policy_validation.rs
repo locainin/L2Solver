@@ -146,6 +146,7 @@ pub(super) fn validate_label(value: &str) -> Result<(), AuditError> {
     // Path-neutral ASCII labels are safe in logs, JSON keys, and operator mappings
     if value.is_empty()
         || value.len() > MAX_POLICY_LABEL_BYTES
+        || matches!(value, "." | "..")
         || !value
             .bytes()
             .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_' | b'.'))

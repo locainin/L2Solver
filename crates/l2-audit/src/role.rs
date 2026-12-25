@@ -144,11 +144,25 @@ fn uplink_role(
     reasons: &mut Vec<String>,
 ) -> PortRole {
     push_protocol_evidence(interface, &signals.infrastructure, evidence);
-    if let Some(packet) = interface.stp_packet {
+    if let Some(packet) = interface
+        .stp_packet
+        .or_else(|| interface.stp.first().map(|state| state.packet))
+    {
         evidence.push(packet);
     }
     evidence.extend(interface.neighbors.iter().map(|neighbor| neighbor.packet));
-    push_vlan_evidence(interface, evidence);
+    // Fill remaining evidence slots with VLAN packets so early VLANs cannot evict control-plane proof
+    evidence.sort_unstable();
+    evidence.dedup();
+    let remaining = MAX_ROLE_EVIDENCE.saturating_sub(evidence.len());
+    for vlan in &interface.vlans {
+        if evidence.len() >= MAX_ROLE_EVIDENCE {
+            break;
+        }
+        if !evidence.contains(&vlan.packet) && remaining > 0 {
+            evidence.push(vlan.packet);
+        }
+    }
     reasons.push(format!(
         "{} infrastructure control traffic observed",
         protocol_names(&signals.infrastructure)

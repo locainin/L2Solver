@@ -1,14 +1,21 @@
-use super::{DnsObservation, DnsPlan, DnsResponseMatch, PendingAddress, matching};
-use crate::{ForensicScope, ResourceLimit, ResourceLimitStatus, forensics::ForensicTracker};
-use l2_discovery::{IpPacket, dns::DnsDecoding};
+use super::{DnsAddressUse, DnsObservation, DnsResponseMatch, PendingAddress, QueryKey};
+use crate::{
+    ResourceLimit, ResourceLimitStatus,
+    forensics::{ForensicTracker, model::ScopeKey},
+};
+use l2_discovery::{
+    IpPacket, NetworkAddress,
+    dns::{DnsDecoding, DnsMessage, DnsName, DnsSection, DnsValue},
+};
 
 impl ForensicTracker {
     pub(in crate::forensics) fn dns_observe(
         &mut self,
-        scope: &ForensicScope,
+        scope: ScopeKey,
         context: (usize, u64),
         ip: IpPacket<'_>,
         decoding: DnsDecoding,
+        can_reference: bool,
         status: &mut ResourceLimitStatus,
     ) -> bool {
         if status.is_reached(ResourceLimit::DnsMessages) {
@@ -21,19 +28,16 @@ impl ForensicTracker {
             self.dns.addresses.clear();
             return false;
         }
-        if !self.reserve(status) {
-            return false;
-        }
         let Some(transport) = ip.transport else {
             return false;
         };
-        let plan = match &decoding {
-            DnsDecoding::Decoded { message } => matching::plan(scope, ip, message),
-            DnsDecoding::Unresolved { .. } => None,
-        };
+        if !self.try_reserve_new(can_reference, status) {
+            return false;
+        }
         let (payload_offset, packet) = context;
+        let index = self.dns.observations.len();
         self.dns.observations.push(DnsObservation {
-            scope: scope.clone(),
+            scope: scope.into_scope(),
             source: ip.source,
             destination: ip.destination,
             ports: transport.ports,
@@ -42,21 +46,38 @@ impl ForensicTracker {
             payload_length: transport.payload.len(),
             decoding,
         });
-        if let Some(plan) = plan {
-            self.dns_transaction(plan, packet, status);
+        // Extract match key from the stored observation and defer answer walking until unique match
+        let plan = self
+            .dns
+            .observations
+            .get(index)
+            .and_then(|obs| match &obs.decoding {
+                DnsDecoding::Decoded { message } => build_query_key(scope, ip, message),
+                DnsDecoding::Unresolved { .. } => None,
+            });
+        if let Some((key, response)) = plan {
+            self.dns_transaction(key, response, index, packet, can_reference, status);
         }
         true
     }
 
-    fn dns_transaction(&mut self, plan: DnsPlan, packet: u64, status: &mut ResourceLimitStatus) {
-        if !plan.response {
-            self.dns.pending.entry(plan.key).or_default().push(packet);
+    fn dns_transaction(
+        &mut self,
+        key: QueryKey,
+        response: bool,
+        observation_index: usize,
+        packet: u64,
+        can_reference: bool,
+        status: &mut ResourceLimitStatus,
+    ) {
+        if !response {
+            self.dns.pending.entry(key).or_default().push(packet);
             return;
         }
-        if !self.reserve(status) {
+        if !self.try_reserve_new(can_reference, status) {
             return;
         }
-        let candidates = self.dns.pending.get(&plan.key);
+        let candidates = self.dns.pending.get(&key);
         let candidate_queries = candidates.map_or(0, Vec::len);
         let query_packet = match candidates.map(Vec::as_slice) {
             Some([query]) => Some(*query),
@@ -70,14 +91,18 @@ impl ForensicTracker {
         let Some(query) = query_packet else {
             return;
         };
-        // Only a unique observed match consumes a query; collisions remain explicitly ambiguous
-        self.dns.pending.remove(&plan.key);
-        for (record, address) in plan.addresses {
-            let pending = self
-                .dns
-                .addresses
-                .entry((plan.key.scope.clone(), address))
-                .or_default();
+        // Only a unique observed match consumes a query and resolves answer addresses
+        self.dns.pending.remove(&key);
+        let addresses = self
+            .dns
+            .observations
+            .get(observation_index)
+            .map_or_else(Vec::new, |obs| match &obs.decoding {
+                DnsDecoding::Decoded { message } => resolve_addresses(message),
+                DnsDecoding::Unresolved { .. } => Vec::new(),
+            });
+        for (record, address) in addresses {
+            let pending = self.dns.addresses.entry((key.scope, address)).or_default();
             // One address may have duplicate RRs, but it needs only one source record for this response
             if pending
                 .last()
@@ -89,10 +114,162 @@ impl ForensicTracker {
                 query,
                 response: packet,
                 record,
-                requester: plan.key.client,
+                requester: key.client,
                 same_seen: false,
                 other_seen: false,
             });
         }
+    }
+
+    pub(in crate::forensics) fn dns_followup(
+        &mut self,
+        scope: ScopeKey,
+        ip: IpPacket<'_>,
+        packet: u64,
+        can_reference: bool,
+        status: &mut ResourceLimitStatus,
+    ) -> bool {
+        if status.is_reached(ResourceLimit::DnsMessages)
+            || status.is_reached(ResourceLimit::ForensicRecords)
+            || !scope.supports_binding_comparison()
+        {
+            return false;
+        }
+        let key = (scope, ip.destination);
+        let mut retained = self.retained_records();
+        let Some(pending) = self.dns.addresses.get_mut(&key) else {
+            return false;
+        };
+        let mut changed = false;
+        for answer in pending.iter_mut() {
+            let same_client = ip.source == answer.requester;
+            let seen = if same_client {
+                &mut answer.same_seen
+            } else {
+                &mut answer.other_seen
+            };
+            if *seen || answer.response >= packet {
+                continue;
+            }
+            if retained >= self.max_records {
+                status.mark(ResourceLimit::ForensicRecords);
+                break;
+            }
+            if !can_reference {
+                status.mark(ResourceLimit::EvidenceReferences);
+                break;
+            }
+            self.dns.uses.push(DnsAddressUse {
+                query_packet: answer.query,
+                response_packet: answer.response,
+                packet,
+                answer_record: answer.record,
+                address: ip.destination,
+                client_matches_requester: same_client,
+            });
+            retained += 1;
+            *seen = true;
+            changed = true;
+        }
+        // Completed first-use pairs need no further per-packet scanning
+        pending.retain(|answer| !answer.same_seen || !answer.other_seen);
+        if pending.is_empty() {
+            self.dns.addresses.remove(&key);
+        }
+        changed
+    }
+}
+
+fn build_query_key(
+    scope: ScopeKey,
+    ip: IpPacket<'_>,
+    message: &DnsMessage,
+) -> Option<(QueryKey, bool)> {
+    // Reserved VID 4095, non-standard opcodes, and empty questions stay raw observations only
+    if !scope.supports_binding_comparison() || message.opcode() != 0 || message.questions.is_empty()
+    {
+        return None;
+    }
+    let ports = ip.ports()?;
+    let response = message.is_response();
+    let (client, server, client_port, server_port) = if response {
+        (ip.destination, ip.source, ports.1, ports.0)
+    } else {
+        (ip.source, ip.destination, ports.0, ports.1)
+    };
+    Some((
+        QueryKey {
+            scope,
+            client,
+            server,
+            client_port,
+            server_port,
+            id: message.id,
+            questions: message
+                .questions
+                .iter()
+                .map(|question| (question.name.canonical(), question.qtype, question.qclass))
+                .collect(),
+        },
+        response,
+    ))
+}
+
+fn names_eq(left: &DnsName, right: &DnsName) -> bool {
+    left.wire().eq_ignore_ascii_case(right.wire())
+}
+
+fn resolve_addresses(message: &DnsMessage) -> Vec<(usize, NetworkAddress)> {
+    let [question] = message.questions.as_slice() else {
+        return Vec::new();
+    };
+    if question.qclass != 1
+        || !matches!(question.qtype, 1 | 28)
+        || message.flags & 0x0200 != 0
+        || message.response_code() != 0
+    {
+        return Vec::new();
+    }
+    let mut current: &DnsName = &question.name;
+    let mut visited: Vec<&DnsName> = Vec::new();
+    // Every CNAME hop must visit a new owner name, bounding the walk by the message records
+    loop {
+        let mut alias: Option<&DnsName> = None;
+        let mut conflicting_alias = false;
+        let mut found = Vec::new();
+        let mut has_address = false;
+        for (index, record) in message.records.iter().enumerate() {
+            if record.section != DnsSection::Answer
+                || record.class != 1
+                || !names_eq(&record.name, current)
+            {
+                continue;
+            }
+            match &record.value {
+                DnsValue::Name(target) if record.rr_type == 5 => match alias {
+                    None => alias = Some(target),
+                    Some(existing) if names_eq(existing, target) => {}
+                    Some(_) => conflicting_alias = true,
+                },
+                DnsValue::Address(address) => {
+                    has_address = true;
+                    if record.rr_type == question.qtype {
+                        found.push((index, *address));
+                    }
+                }
+                _ => {}
+            }
+        }
+        if conflicting_alias || (alias.is_some() && has_address) {
+            return Vec::new();
+        }
+        let Some(target) = alias else {
+            return found;
+        };
+        visited.push(current);
+        if visited.iter().any(|seen| names_eq(seen, target)) {
+            return Vec::new();
+        }
+        current = target;
     }
 }

@@ -5,7 +5,6 @@
 mod assessment;
 pub mod capture_collection;
 mod checks;
-mod distributed;
 mod error;
 mod exposures;
 mod forensics;
@@ -29,12 +28,6 @@ pub(crate) const DEFAULT_SOURCE: l2_capture::InterfaceId = l2_capture::Interface
 pub use assessment::{
     AssessmentResult, CoverageEntry, CoverageMetric, CoverageStatus, Exposure, assess,
     assess_with_input, assess_with_input_and_source_labels, assess_with_source_labels,
-};
-pub use distributed::{
-    DistributedAgent, DistributedAssessment, DistributedCanaryAbsenceEvidence,
-    DistributedCanaryEvidence, DistributedClockStamp, DistributedInterfaceBinding,
-    DistributedPathResult, DistributedPlan, DistributedPlanError, DistributedResultError,
-    L2PathExpectation, assess_distributed, plan_distributed, plan_distributed_replay,
 };
 pub use error::AuditError;
 pub use forensics::{

@@ -163,36 +163,26 @@ impl Requirement {
 }
 
 /// Policy fields that make a passive assertion meaningful
+#[repr(u8)]
 #[derive(Clone, Copy, Debug, Eq, Hash, Ord, PartialEq, PartialOrd, Serialize)]
 #[serde(rename_all = "snake_case")]
 pub enum PolicyRequirement {
-    AllowedVlans,
-    Dot1xRequired,
-    LldpVisibility,
-    PriorityTaggedFrames,
-    StpEndpointVisibility,
-    UntaggedFrames,
-    MaximumVlanDepth,
-    ExpectedStpRoot,
-    ProtocolPolicy,
-    SegmentationPaths,
+    AllowedVlans = 0,
+    Dot1xRequired = 1,
+    LldpVisibility = 2,
+    PriorityTaggedFrames = 3,
+    StpEndpointVisibility = 4,
+    UntaggedFrames = 5,
+    MaximumVlanDepth = 6,
+    ExpectedStpRoot = 7,
+    ProtocolPolicy = 8,
+    SegmentationPaths = 9,
 }
 
 impl PolicyRequirement {
     /// Return the stable bit used while aggregating policy coverage
     pub(super) const fn mask(self) -> u16 {
-        match self {
-            Self::AllowedVlans => 1,
-            Self::Dot1xRequired => 1 << 1,
-            Self::LldpVisibility => 1 << 2,
-            Self::PriorityTaggedFrames => 1 << 3,
-            Self::StpEndpointVisibility => 1 << 4,
-            Self::UntaggedFrames => 1 << 5,
-            Self::MaximumVlanDepth => 1 << 6,
-            Self::ExpectedStpRoot => 1 << 7,
-            Self::ProtocolPolicy => 1 << 8,
-            Self::SegmentationPaths => 1 << 9,
-        }
+        1_u16 << (self as u8)
     }
 }
 

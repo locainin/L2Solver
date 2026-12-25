@@ -1,21 +1,20 @@
 //! Real control-plane misconfiguration extraction from decoded Layer-2 frames
 
 use l2_codecs::{
-    CdpLimits, HsrpAuthPosture, IpFamily, MAX_CDP_BYTES, VrrpAuthPosture, VtpKind,
-    classify_hsrp_v1_auth, classify_hsrp_v2_auth, classify_vrrp_auth, decode_cdp, decode_dtp,
-    decode_stp, decode_vtp,
+    HsrpAuthPosture, IpFamily, StpFrame, VrrpAuthPosture, VtpKind, classify_hsrp_v1_auth,
+    classify_hsrp_v2_auth, classify_vrrp_auth, decode_dtp, decode_vtp,
 };
 use l2_core::{EthernetFrame, FrameField};
 use l2_discovery::{Fingerprint, FingerprintStatus, Protocol, ip_header, ip_packet};
+use std::fmt::Write;
 
 use crate::{
     InterfaceObservation, MisconfigurationKind, MisconfigurationObservation, ResourceLimit,
-    ResourceLimitStatus,
+    ResourceLimitStatus, inventory,
 };
 
 const MAX_MISCONFIGURATIONS_PER_INTERFACE: usize = 64;
 const SNAP_HEADER_LEN: usize = 8;
-const CDP_LIMITS: CdpLimits = CdpLimits::new(MAX_CDP_BYTES / 4, MAX_CDP_BYTES);
 
 /// Inspect one decoded Ethernet frame for concrete Layer-2 security misconfigurations
 ///
@@ -25,6 +24,7 @@ pub fn collect(
     interface: &mut InterfaceObservation,
     frame: &EthernetFrame<'_>,
     discovery: Option<Fingerprint>,
+    stp: Option<&StpFrame<'_>>,
     sequence: u64,
     limits: &mut ResourceLimitStatus,
 ) -> bool {
@@ -39,9 +39,7 @@ pub fn collect(
             limits,
         );
     }
-    if matches!(frame.field, FrameField::Length(_))
-        && frame.payload.starts_with(&[0x42, 0x42, 0x03])
-        && let Ok(stp) = decode_stp(frame.payload)
+    if let Some(stp) = stp
         && let Some(root) = stp.root
         && root.priority == 0
     {
@@ -52,7 +50,7 @@ pub fn collect(
             format!(
                 "STP BPDU advertises root bridge priority 0 (ext={}, mac={})",
                 root.system_id_extension,
-                format_mac(root.mac),
+                inventory::mac(root.mac),
             ),
             limits,
         );
@@ -98,39 +96,30 @@ fn inspect_hsrp(
         };
         ("HSRPv1", posture)
     };
-    match posture {
-        HsrpAuthPosture::NoneOrEmpty => record(
-            interface,
+    let (kind, reason) = match posture {
+        HsrpAuthPosture::NoneOrEmpty => {
+            (MisconfigurationKind::HsrpWeakAuth, "uses no authentication")
+        }
+        HsrpAuthPosture::DefaultCisco => (
             MisconfigurationKind::HsrpWeakAuth,
-            sequence,
-            format!(
-                "{version} advertisement from {} uses no authentication",
-                format_mac(frame.source)
-            ),
-            limits,
+            "uses default 'cisco' plaintext authentication",
         ),
-        HsrpAuthPosture::DefaultCisco => record(
-            interface,
-            MisconfigurationKind::HsrpWeakAuth,
-            sequence,
-            format!(
-                "{version} advertisement from {} uses default 'cisco' plaintext authentication",
-                format_mac(frame.source)
-            ),
-            limits,
-        ),
-        HsrpAuthPosture::Plaintext => record(
-            interface,
+        HsrpAuthPosture::Plaintext => (
             MisconfigurationKind::HsrpPlaintextAuth,
-            sequence,
-            format!(
-                "{version} advertisement from {} uses plaintext authentication instead of MD5",
-                format_mac(frame.source)
-            ),
-            limits,
+            "uses plaintext authentication instead of MD5",
         ),
-        HsrpAuthPosture::Md5 => false,
-    }
+        HsrpAuthPosture::Md5 => return false,
+    };
+    record(
+        interface,
+        kind,
+        sequence,
+        format!(
+            "{version} advertisement from {} {reason}",
+            inventory::mac(frame.source)
+        ),
+        limits,
+    )
 }
 
 fn inspect_vrrp(
@@ -156,29 +145,24 @@ fn inspect_vrrp(
     let Some(posture) = classify_vrrp_auth(body, family) else {
         return false;
     };
-    match posture {
-        VrrpAuthPosture::None => record(
-            interface,
+    let (kind, detail) = match posture {
+        VrrpAuthPosture::None => (
             MisconfigurationKind::VrrpNoAuth,
-            sequence,
             format!(
                 "VRRP advertisement from {} carries no built-in authentication",
-                format_mac(frame.source)
+                inventory::mac(frame.source)
             ),
-            limits,
         ),
-        VrrpAuthPosture::SimpleText => record(
-            interface,
+        VrrpAuthPosture::SimpleText => (
             MisconfigurationKind::VrrpPlaintextAuth,
-            sequence,
             format!(
                 "VRRPv2 advertisement from {} uses deprecated plaintext authentication",
-                format_mac(frame.source)
+                inventory::mac(frame.source)
             ),
-            limits,
         ),
-        VrrpAuthPosture::IpAuthHeader => false,
-    }
+        VrrpAuthPosture::IpAuthHeader => return false,
+    };
+    record(interface, kind, sequence, detail, limits)
 }
 
 fn inspect_dtp(
@@ -208,7 +192,7 @@ fn inspect_dtp(
         sequence,
         format!(
             "DTP frame from {} advertises negotiable mode '{admin_mode}' (status=0x{status:02x})",
-            format_mac(frame.source)
+            inventory::mac(frame.source)
         ),
         limits,
     )
@@ -243,7 +227,7 @@ fn inspect_vtp(
         format!(
             "VTP v{} exposed from {} domain='{}' ({extra})",
             vtp.version,
-            format_mac(frame.source),
+            inventory::mac(frame.source),
             domain.escape_debug(),
         ),
         limits,
@@ -259,51 +243,54 @@ fn inspect_cdp(
     let Some(body) = frame.payload.get(SNAP_HEADER_LEN..) else {
         return false;
     };
-    let Ok(cdp) = decode_cdp(body, CDP_LIMITS) else {
+    // Observed CDP fingerprints already passed decode_cdp including checksum
+    let (Some(device), has_version, has_platform, has_mgmt) = scan_cdp_tlvs(body) else {
         return false;
     };
-    let (has_version, has_platform, has_mgmt) = scan_cdp_disclosure_tlvs(body);
     if !has_version && !has_platform && !has_mgmt {
         return false;
     }
-    let device = String::from_utf8_lossy(cdp.device.value);
+    let device = String::from_utf8_lossy(device);
     record(
         interface,
         MisconfigurationKind::CdpMetadataDisclosure,
         sequence,
         format!(
             "CDP advertisement from {} (device='{}') exposes metadata (software_version={has_version}, platform={has_platform}, addresses={has_mgmt})",
-            format_mac(frame.source),
+            inventory::mac(frame.source),
             device.escape_debug(),
         ),
         limits,
     )
 }
 
-fn scan_cdp_disclosure_tlvs(body: &[u8]) -> (bool, bool, bool) {
+fn scan_cdp_tlvs(body: &[u8]) -> (Option<&[u8]>, bool, bool, bool) {
     let Some(mut remaining) = body.get(4..) else {
-        return (false, false, false);
+        return (None, false, false, false);
     };
-    let (mut has_version, mut has_platform, mut has_mgmt) = (false, false, false);
+    let (mut device, mut has_version, mut has_platform, mut has_mgmt) = (None, false, false, false);
     while let Some((hdr, rest)) = remaining.split_first_chunk::<4>() {
         let kind = u16::from_be_bytes([hdr[0], hdr[1]]);
         let len = usize::from(u16::from_be_bytes([hdr[2], hdr[3]]));
         let Some(value_len) = len.checked_sub(4) else {
             break;
         };
-        let Some((_, next)) = rest.split_at_checked(value_len) else {
+        let Some((value, next)) = rest.split_at_checked(value_len) else {
             break;
         };
-        // CDP TLV 2/22 = Addresses/Management, TLV 5 = Software Version, TLV 6 = Platform
-        match kind {
-            2 | 22 => has_mgmt = true,
-            5 => has_version = true,
-            6 => has_platform = true,
-            _ => {}
+        // Non-empty TLVs only: 1 = Device ID, 2/22 = Addresses, 5 = Software Version, 6 = Platform
+        if !value.is_empty() {
+            match kind {
+                1 => device = Some(value),
+                2 | 22 => has_mgmt = true,
+                5 => has_version = true,
+                6 => has_platform = true,
+                _ => {}
+            }
         }
         remaining = next;
     }
-    (has_version, has_platform, has_mgmt)
+    (device, has_version, has_platform, has_mgmt)
 }
 
 fn record(
@@ -335,14 +322,12 @@ fn record(
 }
 
 fn format_vlan_stack(frame: &EthernetFrame<'_>) -> String {
-    let mut parts = Vec::with_capacity(frame.vlan_tags.len());
-    for tag in &frame.vlan_tags {
-        parts.push(format!("0x{:04x}:{}", tag.tpid, tag.tci & 0x0fff));
+    let mut output = String::with_capacity(frame.vlan_tags.len() * 14);
+    for (index, tag) in frame.vlan_tags.iter().enumerate() {
+        if index > 0 {
+            output.push_str(" -> ");
+        }
+        let _ = write!(output, "0x{:04x}:{}", tag.tpid, tag.tci & 0x0fff);
     }
-    parts.join(" -> ")
-}
-
-fn format_mac(bytes: [u8; 6]) -> String {
-    let [first, second, third, fourth, fifth, sixth] = bytes;
-    format!("{first:02x}:{second:02x}:{third:02x}:{fourth:02x}:{fifth:02x}:{sixth:02x}")
+    output
 }

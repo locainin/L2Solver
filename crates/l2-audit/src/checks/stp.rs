@@ -28,88 +28,72 @@ pub(super) fn evaluate_stp_policy(
                     source_interfaces: Vec::new(),
                     remediation: "Review endpoint STP filtering and port-role configuration".into(),
                     limitations: vec![
-                    "Passive receipt does not establish whether the endpoint transmitted a BPDU"
-                        .into(),
-                ],
+                        "Passive receipt does not establish whether the endpoint transmitted a BPDU"
+                            .into(),
+                    ],
                 },
             )
         });
     }
     if let Some(expected) = policy.expected_stp_bridge.as_ref() {
-        evaluate_expected_bridge(interface, expected, findings);
+        for observed in &interface.stp {
+            if observed.root.priority == expected.priority
+                && observed.root.system_id_extension == expected.system_id_extension
+                && observed.root.mac.eq_ignore_ascii_case(&expected.mac)
+            {
+                continue;
+            }
+            push_unexpected_root(
+                findings,
+                interface,
+                observed.packet,
+                format!("expected STP bridge {}", describe_bridge(expected)),
+                format!("advertised STP bridge {}", describe_bridge(&observed.root)),
+            );
+        }
     } else if let Some(expected) = policy.expected_stp_root.as_deref() {
-        evaluate_expected_root(interface, expected, findings);
+        for observed in &interface.stp {
+            if observed.root.mac.eq_ignore_ascii_case(expected) {
+                continue;
+            }
+            push_unexpected_root(
+                findings,
+                interface,
+                observed.packet,
+                "The advertised root differs from the expected policy root".into(),
+                format!("advertised root {}; expected {expected}", observed.root.mac),
+            );
+        }
     }
 }
 
-fn evaluate_expected_bridge(
-    interface: &InterfaceObservation,
-    expected: &BridgeIdentity,
+fn push_unexpected_root(
     findings: &mut Findings,
-) {
-    for observed in &interface.stp {
-        let priority_matches = observed.root.priority == expected.priority;
-        let extension_matches = observed.root.system_id_extension == expected.system_id_extension;
-        let mac_matches = observed.root.mac.eq_ignore_ascii_case(&expected.mac);
-        if priority_matches && extension_matches && mac_matches {
-            continue;
-        }
-        findings.push(|| {
-            scoped(
-                Some(interface),
-                Some(observed.packet),
-                Finding {
-                    check_id: "STP-002".into(),
-                    verdict: Verdict::Fail,
-                    severity: Severity::Medium,
-                    title: "Unexpected untagged STP root was advertised".into(),
-                    expected: format!("expected STP bridge {}", describe_bridge(expected)),
-                    observed: format!("advertised STP bridge {}", describe_bridge(&observed.root)),
-                    evidence_packets: Vec::new(),
-                    source_interfaces: Vec::new(),
-                    remediation: "Review bridge priority and root-protection policy".into(),
-                    limitations: vec![
-                        "The observation is an unauthenticated control-plane advertisement".into(),
-                    ],
-                },
-            )
-        });
-    }
-}
-
-fn evaluate_expected_root(
     interface: &InterfaceObservation,
-    expected: &str,
-    findings: &mut Findings,
+    packet: u64,
+    expected: String,
+    observed: String,
 ) {
-    for observed in &interface.stp {
-        if observed.root.mac.eq_ignore_ascii_case(expected) {
-            continue;
-        }
-        findings.push(|| {
-            scoped(
-                Some(interface),
-                Some(observed.packet),
-                Finding {
-                    check_id: "STP-002".into(),
-                    verdict: Verdict::Fail,
-                    severity: Severity::Medium,
-                    title: "Unexpected untagged STP root was advertised".into(),
-                    expected: "The advertised root differs from the expected policy root".into(),
-                    observed: format!(
-                        "advertised root {}; expected {}",
-                        observed.root.mac, expected
-                    ),
-                    evidence_packets: Vec::new(),
-                    source_interfaces: Vec::new(),
-                    remediation: "Review bridge priority and root-protection policy".into(),
-                    limitations: vec![
-                        "The observation is an unauthenticated control-plane advertisement".into(),
-                    ],
-                },
-            )
-        });
-    }
+    findings.push(|| {
+        scoped(
+            Some(interface),
+            Some(packet),
+            Finding {
+                check_id: "STP-002".into(),
+                verdict: Verdict::Fail,
+                severity: Severity::Medium,
+                title: "Unexpected untagged STP root was advertised".into(),
+                expected,
+                observed,
+                evidence_packets: Vec::new(),
+                source_interfaces: Vec::new(),
+                remediation: "Review bridge priority and root-protection policy".into(),
+                limitations: vec![
+                    "The observation is an unauthenticated control-plane advertisement".into(),
+                ],
+            },
+        )
+    });
 }
 
 fn describe_bridge(bridge: &BridgeIdentity) -> String {

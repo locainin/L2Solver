@@ -80,7 +80,7 @@ pub fn assess(
 /// Evaluate a passive assessment with protocol fingerprints supplied by discovery
 ///
 /// # Errors
-/// Returns an error when the policy is invalid
+/// Returns an error when the policy is invalid or requires stable source labels
 pub fn assess_with_input(
     interfaces: &[InterfaceObservation],
     policy: &Policy,
@@ -88,6 +88,11 @@ pub fn assess_with_input(
     input: &PlannerInput,
 ) -> Result<AssessmentResult, AuditError> {
     policy.validate()?;
+    if policy.uses_stable_fields() {
+        return Err(AuditError::SourceMapping(
+            crate::SourceLabelMapError::MissingMapping,
+        ));
+    }
     let findings = checks::evaluate_policy(interfaces, policy);
     let plan = plan_passive(input, policy);
     Ok(build_assessment(interfaces, quality, findings, plan))
@@ -126,15 +131,28 @@ pub fn assess_with_input_and_source_labels(
     Ok(build_assessment(interfaces, quality, findings, plan))
 }
 
+/// Evaluate an assessment when the caller already validated policy and source labels
+pub fn assess_validated_with_source_labels(
+    interfaces: &[InterfaceObservation],
+    policy: &Policy,
+    quality: &Quality,
+    input: &PlannerInput,
+    labels: &SourceLabelMap,
+) -> Result<AssessmentResult, AuditError> {
+    let plan = crate::planner::plan_passive_validated_with_source_labels(input, policy, labels)?;
+    let findings = checks::evaluate_policy_with_source_labels(interfaces, policy, labels)?;
+    Ok(build_assessment(interfaces, quality, findings, plan))
+}
+
 fn build_assessment(
     interfaces: &[InterfaceObservation],
     quality: &Quality,
-    findings: checks::Findings,
+    mut findings: checks::Findings,
     plan: CheckPlan,
 ) -> AssessmentResult {
     let port_roles = infer_port_roles(interfaces);
     let network_model = build_network_model(interfaces);
-    let exposures = build_exposures(interfaces, &network_model);
+    let exposures = build_exposures(interfaces, &network_model, &mut findings.limits);
     let coverage = coverage(&plan, quality);
     let coverage_summary = summarize_coverage(&plan);
     AssessmentResult {

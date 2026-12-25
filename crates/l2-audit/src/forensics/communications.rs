@@ -1,14 +1,15 @@
 use super::{
-    ForensicScope, IpCommunication,
+    IpCommunication,
+    model::ScopeKey,
     tracker::{ForensicTracker, PacketCount},
 };
 use crate::{ResourceLimitStatus, inventory};
 use l2_core::EthernetFrame;
 use l2_discovery::{IpPacket, NetworkAddress};
 
-#[derive(Clone, Debug, Eq, Ord, PartialEq, PartialOrd)]
+#[derive(Clone, Copy, Debug, Eq, Hash, Ord, PartialEq, PartialOrd)]
 pub(super) struct CommunicationKey {
-    scope: ForensicScope,
+    scope: ScopeKey,
     source: NetworkAddress,
     destination: NetworkAddress,
     source_mac: [u8; 6],
@@ -21,14 +22,15 @@ pub(super) struct CommunicationKey {
 impl ForensicTracker {
     pub(super) fn communication(
         &mut self,
-        scope: &ForensicScope,
+        scope: ScopeKey,
         frame: &EthernetFrame<'_>,
         ip: IpPacket<'_>,
         packet: u64,
+        can_reference: bool,
         status: &mut ResourceLimitStatus,
     ) -> bool {
         let key = CommunicationKey {
-            scope: scope.clone(),
+            scope,
             source: ip.source,
             destination: ip.destination,
             source_mac: frame.source,
@@ -41,7 +43,7 @@ impl ForensicTracker {
             count.frames += 1;
             return false;
         }
-        if !self.reserve(status) {
+        if !self.try_reserve_new(can_reference, status) {
             return false;
         }
         self.communications
@@ -53,7 +55,7 @@ impl ForensicTracker {
 impl CommunicationKey {
     pub(super) fn finish(self, count: PacketCount) -> IpCommunication {
         IpCommunication {
-            scope: self.scope,
+            scope: self.scope.into_scope(),
             source: self.source,
             destination: self.destination,
             source_mac: inventory::mac(self.source_mac),
