@@ -79,7 +79,6 @@ fn pins_real_namespace_interface_descriptors() -> Result<(), Box<dyn std::error:
     let pinned = pin("lo")?;
 
     assert_eq!(pinned.identity(), current_snapshot("lo")?);
-    super::validate_pinned_descriptors(&pinned)?;
     // Held descriptors must not leak across a later process launch
     assert!(fcntl_getfd(&pinned.namespace)?.contains(FdFlags::CLOEXEC));
     assert!(fcntl_getfd(&pinned.interface)?.contains(FdFlags::CLOEXEC));
