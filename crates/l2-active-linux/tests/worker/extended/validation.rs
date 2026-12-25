@@ -14,7 +14,7 @@ use super::round_trip::assert_round_trip;
 use crate::{
     client::write_open_kind,
     intent::Intent,
-    test_fixtures::{TestResult, ack, canary_context, eapol_key, limits, mac},
+    test_fixtures::{TestResult, ack, canary_context, eapol_key, fresh_nonce, limits, mac},
     wire::{Reader, Writer},
 };
 
@@ -44,7 +44,7 @@ fn extended_worker_rejects_missing_ack_mismatched_vxlan_mac_and_bad_glbp_group()
     let mut reader = Reader::new(bytes.get(1..).ok_or("prefix")?);
     assert!(super::super::decode_open_intent(&mut reader, 55, 0, source).is_err());
 
-    let (_, canary, key) = canary_context(1, [5; 16])?;
+    let (_, canary, key) = canary_context(1, fresh_nonce(5))?;
     let vxlan = l2_active::vxlan::VxlanProbe::new_single(
         l2_active::vxlan::VxlanEndpoint::new(source, Ipv4Addr::new(192, 0, 2, 10))?,
         l2_active::vxlan::VxlanEndpoint::new(mac(2)?, Ipv4Addr::new(192, 0, 2, 20))?,

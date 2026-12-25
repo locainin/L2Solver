@@ -1,4 +1,4 @@
-use super::format::{REPORT_VERSION, bounded_report_bytes, build_framing_report};
+use super::format::{bounded_report_bytes, build_framing_report};
 use crate::workbench::recovery_executor::{
     Executor, RecoveryCandidateId, RecoveryExecutionError, RecoveryOmission, RecoveryStage,
     RecoveryTask,
@@ -399,7 +399,6 @@ impl Executor<'_> {
             "source_id": context.source_id,
             "input_run_count": context.inputs.len(),
             "report_bytes": report_bytes.len(),
-            "version": REPORT_VERSION,
         });
         let report_node = match self.receipt_node_bytes_and_finish(
             candidate_id,
