@@ -10,7 +10,7 @@ use super::{
     bounded_program, eapol_key_payload, eth_frame, mac, replaced_byte, replaced_slice,
     test_canary_and_key, test_limits, toggled_byte,
 };
-use crate::intent::Intent;
+use crate::{intent::Intent, test_fixtures::fresh_nonce};
 
 #[test]
 fn pppoe_and_glbp_filters_enforce_discovery_and_first_hop_scopes() -> TestResult {
@@ -197,14 +197,6 @@ fn link_control_filters() -> TestResult {
     assert_rejects(&udld_program, pagp.frame())?;
     assert_rejects(&udld_program, &toggled_byte(udld_frame, 5)?)?;
     Ok(())
-}
-
-fn fresh_nonce(tag: u64) -> [u8; l2_canary::NONCE_LEN] {
-    use std::{collections::hash_map::RandomState, hash::BuildHasher};
-    let state = RandomState::new();
-    let hi = state.hash_one(tag);
-    let lo = state.hash_one(tag ^ u64::MAX);
-    ((u128::from(hi) << 64) | u128::from(lo)).to_be_bytes()
 }
 
 #[test]
