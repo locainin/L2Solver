@@ -17,7 +17,7 @@ const MASK_BYTES: usize = 32;
 pub(super) fn verify_retained_outputs<T, E>(
     samples: &[RelationalRecordSample<'_>],
     prepared: &PreparedSearch,
-    search: &SearchState<'_, T>,
+    search: &SearchState<T>,
     plan: &RelationalTransformPlan,
     job: Option<&Job>,
     work: &mut RelationalRestoreBudget,

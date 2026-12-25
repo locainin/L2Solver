@@ -19,7 +19,7 @@ use super::{
         seed_locators,
     },
     prefix_cache::PrefixProbeCache,
-    replay::{EvaluatedSplit, candidate_status, empty_fit, evaluate_split},
+    replay::{EvaluatedSplit, SplitHashMode, candidate_status, empty_fit, evaluate_split},
 };
 use crate::{
     job::{Counter, Job, Phase},
@@ -48,11 +48,9 @@ pub use cursor::{
 
 #[derive(serde::Deserialize)]
 #[serde(deny_unknown_fields)]
-struct SearchState<'history, T> {
+struct SearchState<T> {
     candidates: Vec<RetainedCandidate<T>>,
     candidates_examined: usize,
-    #[serde(skip)]
-    history: Option<&'history mut RelationalReplayHistory>,
     history_reused_rejections: usize,
     history_reused_published: usize,
     history_recording_omissions: usize,
@@ -72,6 +70,13 @@ struct SearchState<'history, T> {
     prefix_probe_complete: bool,
     output_bytes_retained: usize,
     output_capture_omissions: usize,
+}
+
+#[derive(Clone, Copy, Eq, PartialEq)]
+enum CandidateOutcome {
+    Continue,
+    StopPhase { evaluated: bool },
+    StopSearch,
 }
 
 #[derive(serde::Deserialize)]
@@ -978,12 +983,11 @@ impl LocatorPairSchedule {
     }
 }
 
-impl<'history, T> SearchState<'history, T> {
-    const fn new(history: Option<&'history mut RelationalReplayHistory>) -> Self {
+impl<T> SearchState<T> {
+    const fn new() -> Self {
         Self {
             candidates: Vec::new(),
             candidates_examined: 0,
-            history,
             history_reused_rejections: 0,
             history_reused_published: 0,
             history_recording_omissions: 0,
@@ -1006,6 +1010,32 @@ impl<'history, T> SearchState<'history, T> {
         }
     }
 
+    fn with_candidates<U>(self, candidates: Vec<RetainedCandidate<U>>) -> SearchState<U> {
+        SearchState {
+            candidates,
+            candidates_examined: self.candidates_examined,
+            history_reused_rejections: self.history_reused_rejections,
+            history_reused_published: self.history_reused_published,
+            history_recording_omissions: self.history_recording_omissions,
+            equivalent_candidate_aliases: self.equivalent_candidate_aliases,
+            omitted_candidates: self.omitted_candidates,
+            omitted_candidates_exact: self.omitted_candidates_exact,
+            work_bytes: self.work_bytes,
+            search_exhaustive: self.search_exhaustive,
+            search_limit: self.search_limit,
+            search_limits: self.search_limits,
+            locator_candidates_examined: self.locator_candidates_examined,
+            prefix_probe_hypotheses_examined: self.prefix_probe_hypotheses_examined,
+            prefix_probes_examined: self.prefix_probes_examined,
+            prefix_probe_cache_reuses: self.prefix_probe_cache_reuses,
+            prefix_probe_candidates_with_novelty: self.prefix_probe_candidates_with_novelty,
+            prefix_probe_work_bytes: self.prefix_probe_work_bytes,
+            prefix_probe_complete: self.prefix_probe_complete,
+            output_bytes_retained: self.output_bytes_retained,
+            output_capture_omissions: self.output_capture_omissions,
+        }
+    }
+
     fn stop(&mut self, limit: RelationalSearchLimit) {
         self.search_exhaustive = false;
         self.record_limit(limit);
@@ -1022,9 +1052,10 @@ impl<'history, T> SearchState<'history, T> {
 
     fn record_rejection(
         &mut self,
+        history: Option<&mut RelationalReplayHistory>,
         rule: &RelationalTransformRule,
     ) -> Result<(), RelationalTransformError> {
-        if let Some(history) = self.history.as_deref_mut()
+        if let Some(history) = history
             && !history.record_rejection(rule)
         {
             checked_inc(
@@ -1066,6 +1097,7 @@ struct PreparedSearch {
     seed_locators: Vec<LocatorCandidate>,
     payload_locators: Vec<LocatorCandidate>,
     seed_locators_complete: bool,
+    initial_payloads_complete: bool,
     absolute_locators_complete: bool,
 }
 
@@ -1230,16 +1262,16 @@ fn infer_with_evaluator<T, E, F: CandidateEvaluator<T, E>>(
     if let Some(history) = history.as_deref_mut() {
         history.prepare(plan.limits);
     }
-    let mut search = search_candidates(
+    let search = search_candidates(
         samples,
         plan,
         job,
         &mut prepared,
         settings,
-        history,
+        history.as_deref_mut(),
         evaluator,
     )?;
-    if let Some(history) = search.history.as_deref_mut() {
+    if let Some(history) = history {
         history.finish();
     }
     Ok(build_report(search, prepared, plan.limits)?)
@@ -1283,7 +1315,7 @@ fn prepare_search(
         .limits
         .max_locator_candidates
         .saturating_sub(plan.limits.max_locator_candidates.div_ceil(2));
-    let (payload_locators, _) = payload_locators(
+    let (payload_locators, initial_payloads_complete) = payload_locators(
         samples,
         &discovery_groups,
         &discovery_indexes,
@@ -1302,21 +1334,22 @@ fn prepare_search(
         seed_locators,
         payload_locators,
         seed_locators_complete,
+        initial_payloads_complete,
         // The final completeness result is set after the anchor allowance is allocated
         absolute_locators_complete: true,
     })
 }
 
-fn search_candidates<'history, T, E, F: CandidateEvaluator<T, E>>(
+fn search_candidates<T, E, F: CandidateEvaluator<T, E>>(
     samples: &[RelationalRecordSample<'_>],
     plan: &RelationalTransformPlan,
     job: Option<&Job>,
     prepared: &mut PreparedSearch,
     settings: SearchSettings,
-    history: Option<&'history mut RelationalReplayHistory>,
+    history: Option<&mut RelationalReplayHistory>,
     evaluator: &mut F,
-) -> Result<SearchState<'history, T>, RelationalEvaluationError<E>> {
-    let mut search = SearchState::new(history);
+) -> Result<SearchState<T>, RelationalEvaluationError<E>> {
+    let mut search = SearchState::new();
     search.prefix_probe_complete = false;
     search.locator_candidates_examined =
         prepared.seed_locators.len() + prepared.payload_locators.len();
@@ -1333,7 +1366,7 @@ fn search_candidates<'history, T, E, F: CandidateEvaluator<T, E>>(
         active_work_limit: plan.limits.max_work_bytes,
         active_candidate_limit: plan.limits.max_candidates,
     }
-    .search_all(&mut search, evaluator)?;
+    .search_all(&mut search, history, evaluator)?;
     Ok(search)
 }
 
@@ -1353,7 +1386,7 @@ struct SearchContext<'a, 'bytes> {
 impl SearchContext<'_, '_> {
     fn prepare_anchored_payloads<T>(
         &mut self,
-        search: &mut SearchState<'_, T>,
+        search: &mut SearchState<T>,
     ) -> Result<(), RelationalTransformError> {
         let observation_work = self.anchor_allowance(search)?;
         let anchored = self.discover_anchored_payloads(observation_work)?;
@@ -1363,7 +1396,7 @@ impl SearchContext<'_, '_> {
 
     fn anchor_allowance<T>(
         &mut self,
-        search: &SearchState<'_, T>,
+        search: &SearchState<T>,
     ) -> Result<usize, RelationalTransformError> {
         let replay_reserve =
             maximum_full_candidate_work(self.samples, self.plan.limits, &self.plan.counter_widths)?;
@@ -1403,7 +1436,7 @@ impl SearchContext<'_, '_> {
 
     fn record_anchored_observation<T>(
         &self,
-        search: &mut SearchState<'_, T>,
+        search: &mut SearchState<T>,
         anchored: &AnchoredPayloadSearch,
     ) -> Result<(), RelationalTransformError> {
         checked_inc(
@@ -1430,7 +1463,7 @@ impl SearchContext<'_, '_> {
 
     fn merge_anchor_locators<T>(
         &mut self,
-        search: &mut SearchState<'_, T>,
+        search: &mut SearchState<T>,
         anchored: AnchoredPayloadSearch,
     ) -> Result<(), RelationalTransformError> {
         let absolute_limit = self
@@ -1438,34 +1471,54 @@ impl SearchContext<'_, '_> {
             .limits
             .max_locator_candidates
             .saturating_sub(anchored.candidates.len());
-        let job = self.job;
-        let mut check_cancelled =
-            || job.map_or(Ok(()), |job| job.check_cancelled().map_err(Into::into));
-        let (expanded_absolute_payloads, absolute_payloads_complete) = payload_locators(
-            self.samples,
-            &self.prepared.discovery_groups,
-            &self.prepared.discovery_indexes,
-            &self.prepared.common_selectors,
-            self.plan.limits,
-            absolute_limit,
-            &mut check_cancelled,
+        let absolute_payloads_complete = if self.prepared.initial_payloads_complete {
+            true
+        } else if absolute_limit <= self.prepared.payload_locators.len() {
+            false
+        } else {
+            let job = self.job;
+            let mut check_cancelled =
+                || job.map_or(Ok(()), |job| job.check_cancelled().map_err(Into::into));
+            let (expanded_absolute_payloads, complete) = payload_locators(
+                self.samples,
+                &self.prepared.discovery_groups,
+                &self.prepared.discovery_indexes,
+                &self.prepared.common_selectors,
+                self.plan.limits,
+                absolute_limit,
+                &mut check_cancelled,
+            )?;
+            let additional = absolute_limit.saturating_sub(self.prepared.payload_locators.len());
+            let mut to_append = Vec::new();
+            reserve_vec(&mut to_append, additional)?;
+            {
+                let existing: BTreeSet<(
+                    &Selector,
+                    &super::super::model::RelationalByteRangeLocator,
+                )> = self
+                    .prepared
+                    .payload_locators
+                    .iter()
+                    .map(|existing| (&existing.selector, &existing.locator))
+                    .collect();
+                for candidate in expanded_absolute_payloads {
+                    if to_append.len() == additional {
+                        break;
+                    }
+                    if !existing.contains(&(&candidate.selector, &candidate.locator)) {
+                        to_append.push(candidate);
+                    }
+                }
+            }
+            reserve_vec(&mut self.prepared.payload_locators, to_append.len())?;
+            self.prepared.payload_locators.extend(to_append);
+            complete
+        };
+        reserve_vec(
+            &mut self.prepared.payload_locators,
+            anchored.candidates.len(),
         )?;
-        let mut absolute_payloads = std::mem::take(&mut self.prepared.payload_locators);
-        let additional = absolute_limit.saturating_sub(absolute_payloads.len());
-        reserve_vec(&mut absolute_payloads, additional)?;
-        for candidate in expanded_absolute_payloads {
-            if absolute_payloads.len() == absolute_limit {
-                break;
-            }
-            if !absolute_payloads.iter().any(|existing| {
-                existing.selector == candidate.selector && existing.locator == candidate.locator
-            }) {
-                absolute_payloads.push(candidate);
-            }
-        }
-        reserve_vec(&mut absolute_payloads, anchored.candidates.len())?;
-        absolute_payloads.extend(anchored.candidates);
-        self.prepared.payload_locators = absolute_payloads;
+        self.prepared.payload_locators.extend(anchored.candidates);
         self.prepared.absolute_locators_complete =
             self.prepared.seed_locators_complete && absolute_payloads_complete;
         search.locator_candidates_examined = self
@@ -1483,39 +1536,74 @@ impl SearchContext<'_, '_> {
         Ok(())
     }
 
-    fn search_all<T, E, F: CandidateEvaluator<T, E>>(
+    fn run_startup<T, E, F: CandidateEvaluator<T, E>>(
         &mut self,
-        search: &mut SearchState<'_, T>,
+        search: &mut SearchState<T>,
+        mut history: Option<&mut RelationalReplayHistory>,
         evaluator: &mut F,
-    ) -> Result<(), RelationalEvaluationError<E>> {
+    ) -> Result<Option<InitialPairSearch>, RelationalEvaluationError<E>> {
         if search.work_bytes >= self.plan.limits.max_work_bytes {
             stop_for_work_limit(search, false).map_err(RelationalEvaluationError::Search)?;
-            return Ok(());
+            self.record_incomplete_seed_locators(search);
+            return Ok(None);
         }
-        let Some(mut initial) = self.search_initial_pair_window(search, evaluator)? else {
-            return Ok(());
+        let Some(mut initial) =
+            self.search_initial_pair_window(search, history.as_deref_mut(), evaluator)?
+        else {
+            self.record_incomplete_seed_locators(search);
+            return Ok(None);
         };
         self.prepare_anchored_payloads(search)
             .map_err(RelationalEvaluationError::Search)?;
-        if !self.search_ranked_anchor_candidates(search, &mut initial.pre_evaluated, evaluator)? {
-            return Ok(());
-        }
-
-        // Unused anchor allowance returns to the absolute search
+        let keep_going = self.search_ranked_anchor_candidates(
+            search,
+            history,
+            &mut initial.pre_evaluated,
+            evaluator,
+        )?;
+        // Always restore full plan limits after the anchor phase finishes or hits its sub-limit
         self.active_work_limit = self.plan.limits.max_work_bytes;
         self.active_candidate_limit = self.plan.limits.max_candidates;
-        if !self.resume_initial_pairs(search, &initial, evaluator)? {
+        if !keep_going {
+            return Ok(None);
+        }
+        Ok(Some(initial))
+    }
+
+    fn record_incomplete_seed_locators<T>(&self, search: &mut SearchState<T>) {
+        if !self.prepared.seed_locators_complete {
+            search.stop(RelationalSearchLimit::LocatorCount);
+            search.omitted_candidates_exact = false;
+        }
+    }
+
+    fn search_all<T, E, F: CandidateEvaluator<T, E>>(
+        &mut self,
+        search: &mut SearchState<T>,
+        mut history: Option<&mut RelationalReplayHistory>,
+        evaluator: &mut F,
+    ) -> Result<(), RelationalEvaluationError<E>> {
+        let Some(initial) = self.run_startup(search, history.as_deref_mut(), evaluator)? else {
+            return Ok(());
+        };
+        if !self.resume_initial_pairs(search, history.as_deref_mut(), &initial, evaluator)? {
             return Ok(());
         }
-        if !self.search_remaining_absolute_pairs(search, &initial, evaluator)? {
+        if !self.search_remaining_absolute_pairs(
+            search,
+            history.as_deref_mut(),
+            &initial,
+            evaluator,
+        )? {
             return Ok(());
         }
-        self.search_anchored_pairs(search, &initial.pre_evaluated, evaluator)
+        self.search_anchored_pairs(search, history, &initial.pre_evaluated, evaluator)
     }
 
     fn search_initial_pair_window<T, E, F: CandidateEvaluator<T, E>>(
         &self,
-        search: &mut SearchState<'_, T>,
+        search: &mut SearchState<T>,
+        mut history: Option<&mut RelationalReplayHistory>,
         evaluator: &mut F,
     ) -> Result<Option<InitialPairSearch>, RelationalEvaluationError<E>> {
         let mut pair_schedule = LocatorPairSchedule::new(
@@ -1558,13 +1646,15 @@ impl SearchContext<'_, '_> {
                 payload: payload_index,
                 parameter: 0,
             };
-            if !self.try_candidate(
+            if self.try_candidate(
                 search,
+                history.as_deref_mut(),
                 pair.seed_locator,
                 pair.payload_locator,
                 first_parameters,
                 evaluator,
-            )? {
+            )? != CandidateOutcome::Continue
+            {
                 return Ok(None);
             }
             initial.pre_evaluated.insert(id);
@@ -1575,11 +1665,12 @@ impl SearchContext<'_, '_> {
 
     fn search_ranked_anchor_candidates<T, E, F: CandidateEvaluator<T, E>>(
         &self,
-        search: &mut SearchState<'_, T>,
+        search: &mut SearchState<T>,
+        mut history: Option<&mut RelationalReplayHistory>,
         pre_evaluated: &mut BTreeSet<CandidateId>,
         evaluator: &mut F,
     ) -> Result<bool, RelationalEvaluationError<E>> {
-        let mut ranked = self.rank_anchored_candidates(search)?;
+        let mut ranked = self.rank_anchored_candidates(search, history.as_deref())?;
         ranked
             .sort_unstable_by_key(|candidate| (Reverse(candidate.novelty), candidate.search_order));
         for candidate in ranked {
@@ -1604,23 +1695,34 @@ impl SearchContext<'_, '_> {
                     ),
                 ));
             };
-            if !self.try_candidate(
+            match self.try_candidate(
                 search,
+                history.as_deref_mut(),
                 pair.seed_locator,
                 pair.payload_locator,
                 *parameters,
                 evaluator,
             )? {
-                return Ok(false);
+                CandidateOutcome::Continue => {
+                    pre_evaluated.insert(candidate.id);
+                }
+                CandidateOutcome::StopPhase { evaluated } => {
+                    if evaluated {
+                        pre_evaluated.insert(candidate.id);
+                    }
+                    // Anchor sub-limit reached; restore full plan limits and continue search
+                    return Ok(true);
+                }
+                CandidateOutcome::StopSearch => return Ok(false),
             }
-            pre_evaluated.insert(candidate.id);
         }
         Ok(true)
     }
 
     fn resume_initial_pairs<T, E, F: CandidateEvaluator<T, E>>(
         &self,
-        search: &mut SearchState<'_, T>,
+        search: &mut SearchState<T>,
+        mut history: Option<&mut RelationalReplayHistory>,
         initial: &InitialPairSearch,
         evaluator: &mut F,
     ) -> Result<bool, RelationalEvaluationError<E>> {
@@ -1628,7 +1730,13 @@ impl SearchContext<'_, '_> {
             let Some(pair) = self.locator_pair(seed_index, payload_index) else {
                 continue;
             };
-            if !self.search_locator_pair(search, pair, &initial.pre_evaluated, evaluator)? {
+            if !self.search_locator_pair(
+                search,
+                history.as_deref_mut(),
+                pair,
+                &initial.pre_evaluated,
+                evaluator,
+            )? {
                 return Ok(false);
             }
         }
@@ -1637,7 +1745,8 @@ impl SearchContext<'_, '_> {
 
     fn search_remaining_absolute_pairs<T, E, F: CandidateEvaluator<T, E>>(
         &self,
-        search: &mut SearchState<'_, T>,
+        search: &mut SearchState<T>,
+        mut history: Option<&mut RelationalReplayHistory>,
         initial: &InitialPairSearch,
         evaluator: &mut F,
     ) -> Result<bool, RelationalEvaluationError<E>> {
@@ -1657,7 +1766,13 @@ impl SearchContext<'_, '_> {
             if locator_pair_overlaps(self.samples, &self.prepared.discovery_indexes, pair) {
                 continue;
             }
-            if !self.search_locator_pair(search, pair, &initial.pre_evaluated, evaluator)? {
+            if !self.search_locator_pair(
+                search,
+                history.as_deref_mut(),
+                pair,
+                &initial.pre_evaluated,
+                evaluator,
+            )? {
                 return Ok(false);
             }
         }
@@ -1666,7 +1781,8 @@ impl SearchContext<'_, '_> {
 
     fn search_anchored_pairs<T, E, F: CandidateEvaluator<T, E>>(
         &self,
-        search: &mut SearchState<'_, T>,
+        search: &mut SearchState<T>,
+        mut history: Option<&mut RelationalReplayHistory>,
         pre_evaluated: &BTreeSet<CandidateId>,
         evaluator: &mut F,
     ) -> Result<(), RelationalEvaluationError<E>> {
@@ -1683,6 +1799,7 @@ impl SearchContext<'_, '_> {
             };
             if !self.search_locator_pair(
                 search,
+                history.as_deref_mut(),
                 LocatorPair {
                     seed_index,
                     payload_index,
@@ -1709,7 +1826,8 @@ impl SearchContext<'_, '_> {
 
     fn rank_anchored_candidates<T>(
         &self,
-        search: &mut SearchState<'_, T>,
+        search: &mut SearchState<T>,
+        history: Option<&RelationalReplayHistory>,
     ) -> Result<Vec<RankedAnchoredCandidate>, RelationalTransformError> {
         let replay_reserve =
             maximum_full_candidate_work(self.samples, self.plan.limits, &self.plan.counter_widths)?;
@@ -1744,7 +1862,7 @@ impl SearchContext<'_, '_> {
             };
             for (parameter_index, parameters) in self.candidate_parameters.iter().enumerate() {
                 // Prior exact results do not need another prefix transform for ranking
-                if let Some(history) = search.history.as_deref() {
+                if let Some(history) = history {
                     let rule = make_rule(seed_locator, payload_locator, *parameters, self.plan);
                     if history.lookup(&rule).is_some() {
                         continue;
@@ -1812,7 +1930,7 @@ impl SearchContext<'_, '_> {
 
     fn score_anchored_candidate<T>(
         &self,
-        search: &mut SearchState<'_, T>,
+        search: &mut SearchState<T>,
         state: &mut AnchorProbeState,
         seed_locator: &LocatorCandidate,
         payload_locator: &LocatorCandidate,
@@ -1851,7 +1969,6 @@ impl SearchContext<'_, '_> {
             .score_or_compute(selection, operation, || {
                 if probe_allowance == 0 {
                     search.prefix_probe_complete = false;
-                    state.stopped = true;
                     return Ok(PrefixProbeOutcome::WorkLimited { work_bytes: 0 });
                 }
                 // Count a probe only after its prefix transform fits the remaining allowance
@@ -1894,12 +2011,16 @@ impl SearchContext<'_, '_> {
             }
         }
         search.record_probe_completion(outcome);
+        if matches!(outcome, PrefixProbeOutcome::WorkLimited { .. }) {
+            state.stopped = true;
+        }
         Ok(outcome)
     }
 
     fn search_locator_pair<T, E, F: CandidateEvaluator<T, E>>(
         &self,
-        search: &mut SearchState<'_, T>,
+        search: &mut SearchState<T>,
+        mut history: Option<&mut RelationalReplayHistory>,
         pair: LocatorPair<'_>,
         pre_evaluated: &BTreeSet<CandidateId>,
         evaluator: &mut F,
@@ -1919,13 +2040,14 @@ impl SearchContext<'_, '_> {
                 parameter: index,
             };
             if !pre_evaluated.contains(&id)
-                && !self.try_candidate(
+                && self.try_candidate(
                     search,
+                    history.as_deref_mut(),
                     pair.seed_locator,
                     pair.payload_locator,
                     parameters,
                     evaluator,
-                )?
+                )? != CandidateOutcome::Continue
             {
                 return Ok(false);
             }
@@ -1935,32 +2057,29 @@ impl SearchContext<'_, '_> {
 
     fn try_candidate<T, E, F: CandidateEvaluator<T, E>>(
         &self,
-        search: &mut SearchState<'_, T>,
+        search: &mut SearchState<T>,
+        history: Option<&mut RelationalReplayHistory>,
         seed_locator: &LocatorCandidate,
         payload_locator: &LocatorCandidate,
         parameters: CandidateParameters,
         evaluator: &mut F,
-    ) -> Result<bool, RelationalEvaluationError<E>> {
+    ) -> Result<CandidateOutcome, RelationalEvaluationError<E>> {
         if let Some(job) = self.job {
             job.check_cancelled()
                 .map_err(RelationalTransformError::from)?;
         }
         let rule = make_rule(seed_locator, payload_locator, parameters, self.plan);
-        if let Some(disposition) = search
-            .history
-            .as_deref()
-            .and_then(|history| history.lookup(&rule))
-        {
+        if let Some(disposition) = history.as_deref().and_then(|history| history.lookup(&rule)) {
             let count = match disposition {
                 ReplayDisposition::Rejected => &mut search.history_reused_rejections,
                 ReplayDisposition::Published => &mut search.history_reused_published,
             };
             checked_inc(count, 1, "relational history reuse count overflowed")?;
-            return Ok(true);
+            return Ok(CandidateOutcome::Continue);
         }
         if search.candidates_examined >= self.active_candidate_limit {
             if self.active_candidate_limit < self.plan.limits.max_candidates {
-                return Ok(false);
+                return Ok(CandidateOutcome::StopPhase { evaluated: false });
             }
             search.stop(RelationalSearchLimit::CandidateCount);
             checked_inc(
@@ -1969,14 +2088,14 @@ impl SearchContext<'_, '_> {
                 "omitted relational candidate count overflowed",
             )?;
             search.omitted_candidates_exact = false;
-            return Ok(false);
+            return Ok(CandidateOutcome::StopSearch);
         }
         if let Some(job) = self.job {
             job.record_work(Phase::TransformDiscovery, Counter::CandidatesExamined, 1)
                 .map_err(RelationalTransformError::from)?;
         }
         search.candidates_examined += 1;
-        self.evaluate_candidate(search, rule, evaluator)
+        self.evaluate_candidate(search, history, rule, evaluator)
     }
 }
 
@@ -2012,7 +2131,7 @@ fn locator_pair_overlaps(
 }
 
 fn charge_prefix_probe_work<T>(
-    search: &mut SearchState<'_, T>,
+    search: &mut SearchState<T>,
     job: Option<&Job>,
     work_bytes: usize,
     allowance: usize,
@@ -2048,10 +2167,11 @@ fn charge_prefix_probe_work<T>(
 impl SearchContext<'_, '_> {
     fn evaluate_candidate<T, E, F: CandidateEvaluator<T, E>>(
         &self,
-        search: &mut SearchState<'_, T>,
+        search: &mut SearchState<T>,
+        history: Option<&mut RelationalReplayHistory>,
         rule: RelationalTransformRule,
         evaluator: &mut F,
-    ) -> Result<bool, RelationalEvaluationError<E>> {
+    ) -> Result<CandidateOutcome, RelationalEvaluationError<E>> {
         let discovery_evaluation = evaluate_split(
             self.samples,
             &self.prepared.discovery_groups,
@@ -2060,6 +2180,7 @@ impl SearchContext<'_, '_> {
             self.active_limits(),
             &mut search.work_bytes,
             self.settings.capture_outputs_for_evaluator,
+            SplitHashMode::DeferUntilSupported,
         )?;
         let discovery_unresolved_on_budget =
             discovery_evaluation.fit.status == RelationalFitStatus::UnresolvedOnBudget;
@@ -2068,7 +2189,7 @@ impl SearchContext<'_, '_> {
                 && discovery_evaluation.fit.unresolved_sessions.is_empty()
                 && search.work_bytes < self.active_work_limit
             {
-                search.record_rejection(&rule)?;
+                search.record_rejection(history, &rule)?;
             }
             if discovery_evaluation.fit.status == RelationalFitStatus::Contradicted
                 && let Some(job) = self.job
@@ -2079,7 +2200,9 @@ impl SearchContext<'_, '_> {
             if self.active_work_limit < self.plan.limits.max_work_bytes
                 && (discovery_unresolved_on_budget || search.work_bytes >= self.active_work_limit)
             {
-                return Ok(false);
+                return Ok(CandidateOutcome::StopPhase {
+                    evaluated: !discovery_unresolved_on_budget,
+                });
             }
             if discovery_unresolved_on_budget
                 || search.work_bytes >= self.plan.limits.max_work_bytes
@@ -2087,9 +2210,9 @@ impl SearchContext<'_, '_> {
                 stop_for_work_limit(search, true)?;
             }
             if search.work_bytes >= self.active_work_limit {
-                return Ok(false);
+                return Ok(CandidateOutcome::StopSearch);
             }
-            return Ok(true);
+            return Ok(CandidateOutcome::Continue);
         }
         if discovery_unresolved_on_budget
             && self.active_work_limit == self.plan.limits.max_work_bytes
@@ -2097,16 +2220,17 @@ impl SearchContext<'_, '_> {
             search.stop(RelationalSearchLimit::WorkBytes);
             search.omitted_candidates_exact = false;
         }
-        self.evaluate_supported_candidate(search, rule, discovery_evaluation, evaluator)
+        self.evaluate_supported_candidate(search, history, rule, discovery_evaluation, evaluator)
     }
 
     fn evaluate_supported_candidate<T, E, F: CandidateEvaluator<T, E>>(
         &self,
-        search: &mut SearchState<'_, T>,
+        search: &mut SearchState<T>,
+        history: Option<&mut RelationalReplayHistory>,
         rule: RelationalTransformRule,
         discovery_evaluation: EvaluatedSplit,
         evaluator: &mut F,
-    ) -> Result<bool, RelationalEvaluationError<E>> {
+    ) -> Result<CandidateOutcome, RelationalEvaluationError<E>> {
         let EvaluatedSplit {
             fit: discovery,
             outputs: discovery_outputs,
@@ -2161,7 +2285,7 @@ impl SearchContext<'_, '_> {
             evaluation.work_bytes,
             "relational evaluator work accounting overflowed",
         )?;
-        self.record_contradiction_if_unbounded(search, &candidate)?;
+        self.record_contradiction_if_unbounded(search, history, &candidate)?;
         retain_candidate(
             search,
             CandidateRetention {
@@ -2177,15 +2301,17 @@ impl SearchContext<'_, '_> {
         if search.work_bytes >= self.active_work_limit {
             if self.active_work_limit == self.plan.limits.max_work_bytes {
                 stop_for_work_limit(search, false)?;
+                return Ok(CandidateOutcome::StopSearch);
             }
-            return Ok(false);
+            return Ok(CandidateOutcome::StopPhase { evaluated: true });
         }
-        Ok(true)
+        Ok(CandidateOutcome::Continue)
     }
 
     fn record_contradiction_if_unbounded<T>(
         &self,
-        search: &mut SearchState<'_, T>,
+        search: &mut SearchState<T>,
+        history: Option<&mut RelationalReplayHistory>,
         candidate: &RelationalTransformCandidate,
     ) -> Result<(), RelationalTransformError> {
         if matches!(
@@ -2196,7 +2322,7 @@ impl SearchContext<'_, '_> {
             && candidate.heldout.unresolved_sessions.is_empty()
             && search.work_bytes < self.active_work_limit
         {
-            search.record_rejection(&candidate.rule)?;
+            search.record_rejection(history, &candidate.rule)?;
         }
         Ok(())
     }
@@ -2209,7 +2335,7 @@ impl SearchContext<'_, '_> {
 
     fn count_equivalent_candidate_aliases<T>(
         &self,
-        search: &mut SearchState<'_, T>,
+        search: &mut SearchState<T>,
     ) -> Result<(), RelationalTransformError> {
         let count = self
             .plan
@@ -2232,7 +2358,7 @@ fn evaluate_heldout<T>(
     samples: &[RelationalRecordSample<'_>],
     limits: RelationalTransformLimits,
     prepared: &PreparedSearch,
-    search: &mut SearchState<'_, T>,
+    search: &mut SearchState<T>,
     rule: &RelationalTransformRule,
     discovery: &RelationalFit,
     capture_outputs: bool,
@@ -2257,6 +2383,7 @@ fn evaluate_heldout<T>(
         limits,
         &mut search.work_bytes,
         capture_outputs,
+        SplitHashMode::Always,
     )
 }
 
@@ -2276,7 +2403,7 @@ fn count_rejected_candidate(
 }
 
 fn retain_candidate<T>(
-    search: &mut SearchState<'_, T>,
+    search: &mut SearchState<T>,
     retained: CandidateRetention<T>,
     limits: RelationalTransformLimits,
     settings: SearchSettings,
@@ -2331,7 +2458,7 @@ enum RetentionDecision {
 }
 
 fn retention_decision<T>(
-    search: &SearchState<'_, T>,
+    search: &SearchState<T>,
     candidate: &RelationalTransformCandidate,
     priority: u8,
     limits: RelationalTransformLimits,
@@ -2390,7 +2517,7 @@ fn retention_decision<T>(
 }
 
 fn evict_retained_candidate<T>(
-    search: &mut SearchState<'_, T>,
+    search: &mut SearchState<T>,
     index: usize,
 ) -> Result<(), RelationalTransformError> {
     let removed = search
@@ -2425,7 +2552,7 @@ struct OutputCapture {
 }
 
 fn capture_candidate_outputs<T>(
-    search: &mut SearchState<'_, T>,
+    search: &mut SearchState<T>,
     discovery_outputs: Vec<RelationalAppliedOutput>,
     heldout_outputs: Vec<RelationalAppliedOutput>,
     max_retained_output_bytes: usize,
@@ -2464,9 +2591,7 @@ fn capture_candidate_outputs<T>(
     })
 }
 
-fn omit_retained_candidate<T>(
-    search: &mut SearchState<'_, T>,
-) -> Result<(), RelationalTransformError> {
+fn omit_retained_candidate<T>(search: &mut SearchState<T>) -> Result<(), RelationalTransformError> {
     checked_inc(
         &mut search.omitted_candidates,
         1,
@@ -2477,7 +2602,7 @@ fn omit_retained_candidate<T>(
 }
 
 fn stop_for_work_limit<T>(
-    search: &mut SearchState<'_, T>,
+    search: &mut SearchState<T>,
     one_candidate_omitted: bool,
 ) -> Result<(), RelationalTransformError> {
     search.stop(RelationalSearchLimit::WorkBytes);
@@ -2493,7 +2618,7 @@ fn stop_for_work_limit<T>(
 }
 
 fn build_report<T>(
-    mut search: SearchState<'_, T>,
+    mut search: SearchState<T>,
     prepared: PreparedSearch,
     limits: RelationalTransformLimits,
 ) -> Result<RelationalCandidateEvaluationReport<T>, RelationalTransformError> {
@@ -2550,4 +2675,179 @@ fn build_report<T>(
         output_capture_omissions: search.output_capture_omissions,
         output_capture_complete: search.output_capture_omissions == 0,
     })
+}
+
+#[cfg(test)]
+mod unit_tests {
+    use super::*;
+    use crate::{
+        artifact::ArtifactValidationFormat,
+        derivation::{
+            CounterByteOrder, CounterWidth, SeedCounterOrder, preview_sha256_counter_xor,
+        },
+        protocol::{Direction, MessageContext, RelationalParserScope},
+    };
+    use std::error::Error;
+
+    type TestResult<T = ()> = Result<T, Box<dyn Error>>;
+
+    fn anchored_sessions_fixture() -> TestResult<(Vec<Vec<u8>>, RelationalTransformPlan)> {
+        // Two discovery sessions + two held-out sessions with declared seed length and anchored marker
+        let plaintext = b"REPEATED_HEADER_PREFIX_0123456789ABCDEF";
+        let seeds: [[u8; 4]; 4] = [
+            [0x11, 0x22, 0x33, 0x44],
+            [0x55, 0x66, 0x77, 0x88],
+            [0x99, 0xaa, 0xbb, 0xcc],
+            [0xdd, 0xee, 0xff, 0x10],
+        ];
+        let mut messages = Vec::new();
+        for seed in seeds {
+            let cipher = preview_sha256_counter_xor(
+                plaintext,
+                &seed,
+                1,
+                CounterWidth::OneByte,
+                CounterByteOrder::BigEndian,
+                SeedCounterOrder::CounterThenSeed,
+            )
+            .map_err(|_| "preview transform failed")?;
+            let mut msg = vec![0xaa, 0x04];
+            msg.extend_from_slice(&seed);
+            msg.extend_from_slice(&[0xfe, 0xed]);
+            msg.extend_from_slice(&cipher);
+            messages.push(msg);
+        }
+        let plan = RelationalTransformPlan {
+            limits: RelationalTransformLimits {
+                max_marker_bytes: 2,
+                max_marker_offset: 4,
+                max_seed_bytes: 4,
+                max_locator_offset: 4,
+                max_locator_candidates: 64,
+                ..RelationalTransformLimits::default()
+            },
+            parser_scope: RelationalParserScope::AcrossSessions,
+            parser_formats: vec![ArtifactValidationFormat::Png],
+            counter_widths: vec![CounterWidth::OneByte, CounterWidth::TwoBytes],
+            counter_byte_orders: vec![CounterByteOrder::BigEndian, CounterByteOrder::LittleEndian],
+            seed_orders: vec![
+                SeedCounterOrder::SeedThenCounter,
+                SeedCounterOrder::CounterThenSeed,
+            ],
+            initial_counters: vec![0, 1],
+            counter_resets: vec![RelationalCounterReset::Continuous],
+        };
+        Ok((messages, plan))
+    }
+
+    fn build_samples(messages: &[Vec<u8>]) -> Vec<RelationalRecordSample<'_>> {
+        messages
+            .iter()
+            .enumerate()
+            .map(|(index, bytes)| RelationalRecordSample {
+                sample: (index + 1) as u64,
+                context: MessageContext {
+                    source: "src".to_owned(),
+                    scope: "scope".to_owned(),
+                    session: (index + 1) as u64,
+                    direction: Direction::FirstToSecond,
+                },
+                session_order: (index + 1) as u64,
+                bytes: bytes.as_slice(),
+            })
+            .collect()
+    }
+
+    #[test]
+    fn anchor_sub_limit_restores_full_limits_and_continues_search() -> TestResult {
+        let (messages, mut plan) = anchored_sessions_fixture()?;
+        // Force a small candidate cap where the 1/3 anchor allowance is strictly smaller than max_candidates
+        plan.limits.max_candidates = 9;
+        let samples = build_samples(&messages);
+
+        let report = infer_relational_transform_candidates(&samples, &plan)?;
+        // Must not abort early at anchor_candidate_limit (~5) and claim exhaustive
+        assert_eq!(report.candidates_examined, plan.limits.max_candidates);
+        assert!(!report.search_exhaustive_within_plan);
+        assert!(
+            report
+                .search_limits
+                .contains(&RelationalSearchLimit::CandidateCount)
+        );
+
+        // Resumable session must match direct search behavior
+        let mut session = RelationalSearchSession::new(
+            &samples,
+            &plan,
+            None,
+            RelationalTransformEvaluationOptions::default(),
+            None,
+        )?;
+        let mut cursor = None;
+        let final_report = loop {
+            match session.step(cursor, 2, |_, _, _, _| {
+                Ok::<_, Infallible>(RelationalCandidateEvaluation {
+                    priority: 1,
+                    work_bytes: 0,
+                    assessment: (),
+                })
+            })? {
+                RelationalSearchStep::Paused(next) => cursor = Some(next),
+                RelationalSearchStep::Complete(done) => break done.report,
+            }
+        };
+        assert_eq!(final_report.candidates_examined, plan.limits.max_candidates);
+        assert!(!final_report.search_exhaustive_within_plan);
+        assert!(
+            final_report
+                .search_limits
+                .contains(&RelationalSearchLimit::CandidateCount)
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn early_stop_in_initial_window_records_incomplete_seed_locators() -> TestResult {
+        let (messages, mut plan) = anchored_sessions_fixture()?;
+        // Restrict seed locators so seed_locators_complete is false, and stop in initial window
+        plan.limits.max_locator_candidates = 2;
+        plan.limits.max_candidates = 1;
+        let samples = build_samples(&messages);
+
+        let report = infer_relational_transform_candidates(&samples, &plan)?;
+        assert!(!report.search_exhaustive_within_plan);
+        assert!(
+            report
+                .search_limits
+                .contains(&RelationalSearchLimit::CandidateCount)
+        );
+        assert!(
+            report
+                .search_limits
+                .contains(&RelationalSearchLimit::LocatorCount),
+            "expected LocatorCount limit when seed locators were truncated before early stop"
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn anchor_prefix_probe_stops_scanning_after_work_limited() -> TestResult {
+        let (messages, mut plan) = anchored_sessions_fixture()?;
+        // Pick a tight work limit so probe_allowance becomes a tiny positive remainder < 1 prefix probe
+        let samples = build_samples(&messages);
+        let replay_reserve =
+            maximum_full_candidate_work(&samples, plan.limits, &plan.counter_widths)?;
+        plan.limits.max_work_bytes = replay_reserve.saturating_mul(3).saturating_add(16);
+        plan.limits.max_candidates = 64;
+
+        let report = infer_relational_transform_candidates(&samples, &plan)?;
+        assert!(!report.prefix_probe_complete);
+        // Should stop on the very first WorkLimited hypothesis instead of scanning all remaining hypotheses
+        assert!(
+            report.prefix_probe_hypotheses_examined <= 2,
+            "expected prefix probing to stop promptly on WorkLimited, saw {} hypotheses",
+            report.prefix_probe_hypotheses_examined
+        );
+        Ok(())
+    }
 }

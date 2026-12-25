@@ -227,7 +227,7 @@ struct RetainedRef<'a> {
 }
 
 struct SearchRef<'a, T> {
-    search: &'a SearchState<'static, T>,
+    search: &'a SearchState<T>,
     assessments: &'a [EncodedAssessment],
 }
 impl<T> Serialize for SearchRef<'_, T> {
@@ -340,7 +340,7 @@ impl<'a> From<&'a LocatorPairSchedule> for SavedScheduleRef<'a> {
 struct CursorOwned {
     identity: [u8; 32],
     history_identity: Option<[u8; 32]>,
-    search: SearchState<'static, Value>,
+    search: SearchState<Value>,
     payload_locators: Vec<LocatorCandidate>,
     absolute_locators_complete: bool,
     initial_pairs: Vec<(usize, usize)>,
@@ -829,7 +829,7 @@ impl RelationalSearchSession<'_, '_> {
         let cursor = RelationalSearchCursor {
             identity: self.identity,
             session_id: self.session_id,
-            search: move_search!(saved.search, candidates, None),
+            search: saved.search.with_candidates(candidates),
             prepared,
             schedule,
             initial_pairs: saved.initial_pairs,

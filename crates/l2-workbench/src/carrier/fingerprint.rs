@@ -1,7 +1,6 @@
 use super::model::{CarrierError, Rule, TimingStatus, Value};
-use crate::measurement::Clock;
+use crate::{measurement::Clock, serialization::Sha256Writer};
 use serde::Serialize;
-use sha2::{Digest, Sha256};
 
 #[derive(Serialize)]
 struct Comparable<'a> {
@@ -43,8 +42,9 @@ pub(super) fn exact_value_hash(rule: &Rule, value: &Value) -> Result<[u8; 32], C
         rule,
         value: comparable_value(value),
     };
-    let encoded = serde_json::to_vec(&comparable).map_err(|_| CarrierError::Serialization)?;
-    Ok(Sha256::digest(encoded).into())
+    let mut writer = Sha256Writer::new();
+    serde_json::to_writer(&mut writer, &comparable).map_err(|_| CarrierError::Serialization)?;
+    Ok(writer.finalize())
 }
 
 fn comparable_value(value: &Value) -> ComparableValue<'_> {

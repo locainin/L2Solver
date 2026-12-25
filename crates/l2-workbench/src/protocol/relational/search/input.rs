@@ -10,7 +10,74 @@ pub(super) struct SessionGroup {
     pub(super) sample_indices: Vec<usize>,
 }
 
-pub(super) type SelectorIndex = BTreeMap<Selector, Vec<usize>>;
+#[derive(Default)]
+pub(super) struct SelectorIndex {
+    entries: BTreeMap<(crate::protocol::Direction, usize), BTreeMap<Vec<u8>, Vec<usize>>>,
+}
+
+impl SelectorIndex {
+    const fn new() -> Self {
+        Self {
+            entries: BTreeMap::new(),
+        }
+    }
+
+    pub(super) fn get(&self, selector: &Selector) -> Option<&[usize]> {
+        self.get_parts(selector.direction, selector.marker_offset, &selector.marker)
+    }
+
+    pub(super) fn get_parts(
+        &self,
+        direction: crate::protocol::Direction,
+        marker_offset: usize,
+        marker: &[u8],
+    ) -> Option<&[usize]> {
+        self.entries
+            .get(&(direction, marker_offset))
+            .and_then(|by_marker| by_marker.get(marker))
+            .map(Vec::as_slice)
+    }
+
+    fn contains_parts(
+        &self,
+        direction: crate::protocol::Direction,
+        marker_offset: usize,
+        marker: &[u8],
+    ) -> bool {
+        self.entries
+            .get(&(direction, marker_offset))
+            .is_some_and(|by_marker| by_marker.contains_key(marker))
+    }
+
+    fn insert_sample(
+        &mut self,
+        direction: crate::protocol::Direction,
+        marker_offset: usize,
+        marker: &[u8],
+        sample_index: usize,
+    ) -> Result<(), RelationalTransformError> {
+        let by_marker = self.entries.entry((direction, marker_offset)).or_default();
+        if let Some(matching) = by_marker.get_mut(marker) {
+            matching
+                .try_reserve(1)
+                .map_err(|_| RelationalTransformError::AllocationFailed)?;
+            matching.push(sample_index);
+            return Ok(());
+        }
+        let mut owned_marker = Vec::new();
+        owned_marker
+            .try_reserve_exact(marker.len())
+            .map_err(|_| RelationalTransformError::AllocationFailed)?;
+        owned_marker.extend_from_slice(marker);
+        let mut matching = Vec::new();
+        matching
+            .try_reserve(1)
+            .map_err(|_| RelationalTransformError::AllocationFailed)?;
+        matching.push(sample_index);
+        by_marker.insert(owned_marker, matching);
+        Ok(())
+    }
+}
 
 pub(super) fn group_sessions(
     samples: &[RelationalRecordSample<'_>],
@@ -222,7 +289,7 @@ pub(super) fn validate_plan(
         || has_duplicates(&plan.counter_widths, check_cancelled)?
         || has_duplicates(&plan.counter_byte_orders, check_cancelled)?
         || has_duplicates(&plan.seed_orders, check_cancelled)?
-        || has_duplicates(&plan.initial_counters, check_cancelled)?
+        || has_duplicate_counters(&plan.initial_counters, check_cancelled)?
         || has_duplicates(&plan.counter_resets, check_cancelled)?
     {
         return Err(RelationalTransformError::InvalidPlan(
@@ -249,6 +316,22 @@ pub(super) fn validate_plan(
         ));
     }
     Ok(())
+}
+
+fn has_duplicate_counters(
+    items: &[u64],
+    check_cancelled: &mut impl FnMut() -> Result<(), RelationalTransformError>,
+) -> Result<bool, RelationalTransformError> {
+    let mut seen = BTreeSet::new();
+    for (index, &item) in items.iter().enumerate() {
+        if index.is_multiple_of(256) {
+            check_cancelled()?;
+        }
+        if !seen.insert(item) {
+            return Ok(true);
+        }
+    }
+    Ok(false)
 }
 
 fn has_duplicates<T: Eq>(
@@ -306,16 +389,12 @@ pub(super) fn build_selector_indexes(
                     let Some(marker) = sample.bytes.get(marker_offset..marker_end) else {
                         break;
                     };
-                    let selector = Selector {
-                        direction: sample.context.direction,
+                    index.insert_sample(
+                        sample.context.direction,
                         marker_offset,
-                        marker: marker.to_vec(),
-                    };
-                    let matching = index.entry(selector).or_default();
-                    matching
-                        .try_reserve(1)
-                        .map_err(|_| RelationalTransformError::AllocationFailed)?;
-                    matching.push(*sample_index);
+                        marker,
+                        *sample_index,
+                    )?;
                 }
             }
         }
@@ -328,17 +407,26 @@ pub(super) fn shared_selectors(
     indexes: &[SelectorIndex],
     check_cancelled: &mut impl FnMut() -> Result<(), RelationalTransformError>,
 ) -> Result<Vec<Selector>, RelationalTransformError> {
-    let Some(first) = indexes.first() else {
+    let Some((first, rest)) = indexes.split_first() else {
         return Ok(Vec::new());
     };
     let mut selectors = Vec::new();
-    for selector in first.keys() {
-        check_cancelled()?;
-        if indexes.iter().all(|index| index.contains_key(selector)) {
-            selectors
-                .try_reserve(1)
-                .map_err(|_| RelationalTransformError::AllocationFailed)?;
-            selectors.push(selector.clone());
+    for (&(direction, marker_offset), by_marker) in &first.entries {
+        for marker in by_marker.keys() {
+            check_cancelled()?;
+            if rest
+                .iter()
+                .all(|index| index.contains_parts(direction, marker_offset, marker))
+            {
+                selectors
+                    .try_reserve(1)
+                    .map_err(|_| RelationalTransformError::AllocationFailed)?;
+                selectors.push(Selector {
+                    direction,
+                    marker_offset,
+                    marker: marker.clone(),
+                });
+            }
         }
     }
     Ok(selectors)

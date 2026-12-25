@@ -253,56 +253,26 @@ impl RelationalReplayHistory {
         hash: u64,
         disposition: ReplayDisposition,
     ) -> bool {
-        let marker_lengths = rule
+        let min_marker_bytes = rule
             .seed_locator
             .marker
             .len()
-            .checked_add(rule.payload_locator.marker.len());
-        let Some(marker_lengths) =
-            marker_lengths.and_then(|size| self.marker_bytes.checked_add(size))
-        else {
+            .checked_add(rule.payload_locator.marker.len())
+            .and_then(|size| self.marker_bytes.checked_add(size));
+        let Some(min_marker_bytes) = min_marker_bytes else {
             self.complete = false;
             return false;
         };
-        let available_slots =
-            self.max_bytes.saturating_sub(marker_lengths) / mem::size_of::<Entry>();
-        if marker_lengths > self.max_bytes
-            || self.entries.capacity() > available_slots
-            || self.entries.len() >= available_slots
+        let min_available_slots =
+            self.max_bytes.saturating_sub(min_marker_bytes) / mem::size_of::<Entry>();
+        if min_marker_bytes > self.max_bytes
+            || self.entries.capacity() > min_available_slots
+            || self.entries.len() >= min_available_slots
         {
             self.complete = false;
             return false;
         }
-        if self.entries.len() == self.entries.capacity() {
-            // Keep enough of the remaining budget for markers of newly reserved entries
-            let marker_per_entry = marker_lengths - self.marker_bytes;
-            let per_entry = mem::size_of::<Entry>().saturating_add(marker_per_entry);
-            let future_entries = self.max_bytes.saturating_sub(self.storage_bytes()) / per_entry;
-            let marker_aware_slots = self.entries.len().saturating_add(future_entries);
-            let target = self
-                .entries
-                .capacity()
-                .saturating_mul(2)
-                .max(4)
-                .min(available_slots)
-                .min(marker_aware_slots);
-            if self
-                .entries
-                .try_reserve_exact(target - self.entries.len())
-                .is_err()
-            {
-                self.complete = false;
-                return false;
-            }
-            // Some allocators can return a larger capacity than requested
-            if self.entries.capacity() > available_slots {
-                self.entries = Vec::new();
-                self.sorted_len = 0;
-                self.marker_bytes = 0;
-                self.complete = false;
-                return false;
-            }
-        }
+        // Copy and measure actual marker allocations before modifying entry storage
         let Some(rule) = copy_rule(rule) else {
             self.complete = false;
             return false;
@@ -315,15 +285,39 @@ impl RelationalReplayHistory {
             self.complete = false;
             return false;
         };
-        if self
-            .entries
-            .capacity()
-            .saturating_mul(mem::size_of::<Entry>())
-            .saturating_add(marker_bytes)
-            > self.max_bytes
-        {
+        let available_slots = self
+            .max_bytes
+            .checked_sub(marker_bytes)
+            .map(|remaining| remaining / mem::size_of::<Entry>());
+        let Some(available_slots) = available_slots else {
             self.complete = false;
             return false;
+        };
+        if self.entries.capacity() > available_slots || self.entries.len() >= available_slots {
+            self.complete = false;
+            return false;
+        }
+        if self.entries.len() == self.entries.capacity() {
+            // Grow into a fresh buffer so allocator over-provisioning cannot wipe or enlarge self.entries
+            let marker_per_entry = marker_bytes - self.marker_bytes;
+            let per_entry = mem::size_of::<Entry>().saturating_add(marker_per_entry);
+            let future_entries = self.max_bytes.saturating_sub(self.storage_bytes()) / per_entry;
+            let marker_aware_slots = self.entries.len().saturating_add(future_entries.max(1));
+            let target = self
+                .entries
+                .capacity()
+                .saturating_mul(2)
+                .max(4)
+                .min(available_slots)
+                .min(marker_aware_slots)
+                .max(self.entries.len() + 1);
+            let mut grown = Vec::new();
+            if grown.try_reserve_exact(target).is_err() || grown.capacity() > available_slots {
+                self.complete = false;
+                return false;
+            }
+            grown.append(&mut self.entries);
+            self.entries = grown;
         }
         self.marker_bytes = marker_bytes;
         self.entries.push(Entry {
@@ -388,4 +382,86 @@ fn copy_locator(locator: &RelationalByteRangeLocator) -> Option<RelationalByteRa
         value_length: locator.value_length,
         declared_length: locator.declared_length,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{
+        artifact::ArtifactValidationFormat,
+        derivation::{CounterByteOrder, CounterWidth, SeedCounterOrder},
+        protocol::{
+            Direction, RelationalCoordinateBasis, RelationalCounterReset, RelationalParserScope,
+        },
+    };
+
+    fn sample_rule(seed_marker: Vec<u8>, payload_marker: Vec<u8>) -> RelationalTransformRule {
+        RelationalTransformRule {
+            seed_locator: RelationalByteRangeLocator {
+                coordinate_basis: RelationalCoordinateBasis::MessageStartV1,
+                direction: Direction::FirstToSecond,
+                marker_offset: 0,
+                marker: seed_marker,
+                value_offset: 2,
+                value_length: Some(4),
+                declared_length: None,
+            },
+            payload_locator: RelationalByteRangeLocator {
+                coordinate_basis: RelationalCoordinateBasis::MessageStartV1,
+                direction: Direction::FirstToSecond,
+                marker_offset: 0,
+                marker: payload_marker,
+                value_offset: 2,
+                value_length: None,
+                declared_length: None,
+            },
+            operation: RelationalOperationTemplate::Sha256CounterXor(RelationalSha256CounterXor {
+                initial_counter: 0,
+                counter_width: CounterWidth::OneByte,
+                counter_byte_order: CounterByteOrder::BigEndian,
+                seed_order: SeedCounterOrder::SeedThenCounter,
+            }),
+            counter_reset: RelationalCounterReset::Continuous,
+            parser_scope: RelationalParserScope::EachSession,
+            parser_format: ArtifactValidationFormat::Png,
+        }
+    }
+
+    #[test]
+    fn failed_insert_preserves_existing_entries_and_capacity() {
+        let entry_size = mem::size_of::<Entry>();
+        let rule_a = sample_rule(vec![1], vec![2]);
+        let rule_b = sample_rule(vec![3; 64], vec![4; 64]);
+        // Enough for one entry plus its 2 marker bytes, not enough for rule_b's 128 marker bytes
+        let mut history = RelationalReplayHistory::new(entry_size + 16);
+        assert!(history.register_published_rule(&rule_a));
+        history.finish();
+        let storage_before = history.storage_bytes();
+        let cap_before = history.entries.capacity();
+
+        assert!(!history.register_published_rule(&rule_b));
+        assert!(!history.is_complete());
+        assert_eq!(history.storage_bytes(), storage_before);
+        assert_eq!(history.entries.capacity(), cap_before);
+        assert_eq!(history.lookup(&rule_a), Some(ReplayDisposition::Published));
+    }
+
+    #[test]
+    fn over_capacity_insert_does_not_leak_entry_capacity() {
+        let entry_size = mem::size_of::<Entry>();
+        let rule_a = sample_rule(vec![1], vec![2]);
+        let rule_b = sample_rule(vec![3], vec![4]);
+        let mut history = RelationalReplayHistory::new(entry_size + 4);
+        assert!(history.register_published_rule(&rule_a));
+        history.finish();
+        let cap_before = history.entries.capacity();
+        let storage_before = history.storage_bytes();
+
+        // Full at 1 entry: inserting a second entry must fail without growing or wiping history
+        assert!(!history.record_rejection(&rule_b));
+        assert!(!history.is_complete());
+        assert_eq!(history.entries.capacity(), cap_before);
+        assert_eq!(history.storage_bytes(), storage_before);
+        assert_eq!(history.lookup(&rule_a), Some(ReplayDisposition::Published));
+    }
 }

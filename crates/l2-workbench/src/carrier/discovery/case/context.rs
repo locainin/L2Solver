@@ -1,6 +1,6 @@
 //! Resolve packet and stream identity without dropping each sample's original tuple
 
-use super::super::model::{DiscoveryError, DiscoveryMapping};
+use super::super::model::{DiscoveryError, DiscoveryMapping, DiscoveryView};
 use crate::evidence::{Case, Node};
 use std::collections::{BTreeSet, HashMap};
 
@@ -21,6 +21,12 @@ pub(super) struct PacketEndpoints {
     pub(super) ports: Option<(u16, u16)>,
 }
 
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(super) struct CachedPacket {
+    pub(super) endpoints: PacketEndpoints,
+    pub(super) payload_range: Option<(usize, usize)>,
+}
+
 struct RawContext<'a> {
     scope: Option<&'a serde_json::Value>,
     source: Option<String>,
@@ -38,9 +44,16 @@ pub(super) fn case_context(
     contains: &HashMap<u64, Vec<u64>>,
     mappings: &[DiscoveryMapping],
     session_fallback: Option<u64>,
+    cached_endpoints: Option<PacketEndpoints>,
 ) -> Result<CaseContext, DiscoveryError> {
     let raw = match node.kind.as_str() {
-        "packet" => packet_context(case, node, packet_episodes, session_fallback)?,
+        "packet" => packet_context(
+            case,
+            node,
+            packet_episodes,
+            session_fallback,
+            cached_endpoints,
+        )?,
         "udp_payload" => udp_context(node),
         "tcp_byte_run" => tcp_context(case, node, contains)?,
         _ => return Err(DiscoveryError::UnsupportedNodeKind { node_id: node.id }),
@@ -53,8 +66,12 @@ fn packet_context<'a>(
     node: &'a Node,
     packet_episodes: &HashMap<u64, Vec<u64>>,
     session_fallback: Option<u64>,
+    cached_endpoints: Option<PacketEndpoints>,
 ) -> Result<RawContext<'a>, DiscoveryError> {
-    let endpoints = packet_endpoints(case, node)?;
+    let endpoints = match cached_endpoints {
+        Some(endpoints) => endpoints,
+        None => decode_packet_for_view(case, node, DiscoveryView::Bytes)?.endpoints,
+    };
     let protocol = protocol_label(endpoints.protocol);
     let source = socket_identity(endpoints.source, endpoints.ports.map(|(source, _)| source));
     let destination = socket_identity(
@@ -219,10 +236,11 @@ pub(super) fn endpoint_identity(value: &serde_json::Value) -> Option<String> {
     Some(socket_identity(address, Some(port)))
 }
 
-pub(super) fn packet_endpoints(
+pub(super) fn decode_packet_for_view(
     case: &Case,
     node: &Node,
-) -> Result<PacketEndpoints, DiscoveryError> {
+    view: DiscoveryView,
+) -> Result<CachedPacket, DiscoveryError> {
     let blob_id = node
         .blob
         .as_deref()
@@ -231,37 +249,87 @@ pub(super) fn packet_endpoints(
         .blob(blob_id)
         .map(|blob| blob.bytes.as_slice())
         .ok_or(DiscoveryError::MissingBlob { node_id: node.id })?;
-    let frame = l2_core::decode(bytes)
-        .map_err(|_| DiscoveryError::UnresolvedCaseContext { node_id: node.id })?;
-    let ip = l2_discovery::ip_packet(&frame)
-        .filter(|packet| !packet.fragmented)
-        .ok_or(DiscoveryError::UnresolvedCaseContext { node_id: node.id })?;
-    Ok(PacketEndpoints {
-        protocol: ip.protocol,
-        source: ip.source,
-        destination: ip.destination,
-        ports: ip.transport.map(|transport| transport.ports),
-    })
+    decode_packet_bytes(node, bytes, view)
 }
 
-pub(super) fn packet_payload_is_empty(case: &Case, node: &Node) -> Result<bool, DiscoveryError> {
-    let blob_id = node
-        .blob
-        .as_deref()
-        .ok_or(DiscoveryError::MissingBlob { node_id: node.id })?;
-    let bytes = case
-        .blob(blob_id)
-        .map(|blob| blob.bytes.as_slice())
-        .ok_or(DiscoveryError::MissingBlob { node_id: node.id })?;
-    let frame = l2_core::decode(bytes)
-        .map_err(|_| DiscoveryError::InvalidPacketPayload { node_id: node.id })?;
-    let ip = l2_discovery::ip_packet(&frame)
-        .filter(|packet| !packet.fragmented)
-        .ok_or(DiscoveryError::InvalidPacketPayload { node_id: node.id })?;
-    let transport = ip
-        .transport
-        .ok_or(DiscoveryError::InvalidPacketPayload { node_id: node.id })?;
-    Ok(transport.payload.is_empty())
+pub(super) fn decode_packet_bytes(
+    node: &Node,
+    bytes: &[u8],
+    view: DiscoveryView,
+) -> Result<CachedPacket, DiscoveryError> {
+    let node_id = node.id;
+    match view {
+        DiscoveryView::Payload => {
+            if node.kind != "packet"
+                || node
+                    .details
+                    .get("link_type")
+                    .and_then(serde_json::Value::as_u64)
+                    != Some(1)
+                || node
+                    .details
+                    .get("truncated")
+                    .and_then(serde_json::Value::as_bool)
+                    == Some(true)
+                || node
+                    .details
+                    .get("fragmented")
+                    .and_then(serde_json::Value::as_bool)
+                    == Some(true)
+            {
+                return Err(DiscoveryError::InvalidPacketPayload { node_id });
+            }
+            let frame = l2_core::decode(bytes)
+                .map_err(|_| DiscoveryError::InvalidPacketPayload { node_id })?;
+            let ip = l2_discovery::ip_packet(&frame)
+                .filter(|packet| !packet.fragmented)
+                .ok_or(DiscoveryError::InvalidPacketPayload { node_id })?;
+            let transport = ip
+                .transport
+                .ok_or(DiscoveryError::InvalidPacketPayload { node_id })?;
+            let frame_header_length = 14_usize
+                .checked_add(
+                    frame
+                        .vlan_tags
+                        .len()
+                        .checked_mul(4)
+                        .ok_or(DiscoveryError::InvalidPacketPayload { node_id })?,
+                )
+                .ok_or(DiscoveryError::InvalidPacketPayload { node_id })?;
+            let payload_start = frame_header_length
+                .checked_add(transport.payload_offset)
+                .ok_or(DiscoveryError::InvalidPacketPayload { node_id })?;
+            let payload_end = payload_start
+                .checked_add(transport.payload.len())
+                .filter(|end| *end <= bytes.len())
+                .ok_or(DiscoveryError::InvalidPacketPayload { node_id })?;
+            Ok(CachedPacket {
+                endpoints: PacketEndpoints {
+                    protocol: ip.protocol,
+                    source: ip.source,
+                    destination: ip.destination,
+                    ports: Some(transport.ports),
+                },
+                payload_range: Some((payload_start, payload_end)),
+            })
+        }
+        DiscoveryView::Bytes => {
+            let frame = l2_core::decode(bytes)
+                .map_err(|_| DiscoveryError::UnresolvedCaseContext { node_id })?;
+            let ip = l2_discovery::ip_packet(&frame)
+                .filter(|packet| !packet.fragmented)
+                .ok_or(DiscoveryError::UnresolvedCaseContext { node_id })?;
+            Ok(CachedPacket {
+                endpoints: PacketEndpoints {
+                    protocol: ip.protocol,
+                    source: ip.source,
+                    destination: ip.destination,
+                    ports: ip.transport.map(|transport| transport.ports),
+                },
+                payload_range: None,
+            })
+        }
+    }
 }
 
 fn protocol_label(protocol: u8) -> String {
@@ -272,11 +340,14 @@ fn protocol_label(protocol: u8) -> String {
     }
 }
 
-fn socket_identity(address: l2_discovery::NetworkAddress, port: Option<u16>) -> String {
-    let address = address.to_string();
+pub(super) fn format_socket(address: &str, port: Option<u16>) -> String {
     match (address.contains(':'), port) {
         (true, Some(port)) => format!("[{address}]:{port}"),
         (false, Some(port)) => format!("{address}:{port}"),
-        (_, None) => address,
+        (_, None) => address.to_owned(),
     }
+}
+
+fn socket_identity(address: l2_discovery::NetworkAddress, port: Option<u16>) -> String {
+    format_socket(&address.to_string(), port)
 }

@@ -6,8 +6,8 @@ use super::{
     RelationalReplayHistory, RelationalSearchCursor, RelationalSearchStep,
     RelationalTransformCandidate, RelationalTransformError, RelationalTransformEvaluationContext,
     RelationalTransformEvaluationOptions, RelationalTransformPlan, RetentionMode, SearchContext,
-    SearchSettings, SearchState, StepBounds, attach_history, build_report, candidate_parameters,
-    drive, identity, invalid_cursor, prepare_search,
+    SearchSettings, SearchState, StepBounds, build_report, candidate_parameters, drive, identity,
+    invalid_cursor, prepare_search,
 };
 use std::{
     fmt,
@@ -154,7 +154,7 @@ impl<'input, 'bytes> RelationalSearchSession<'input, 'bytes> {
                     return Err(invalid_cursor().into());
                 }
                 (
-                    attach_history(cursor.search, self.history.as_deref_mut()),
+                    cursor.search,
                     cursor.initial_pairs,
                     cursor.pre_evaluated,
                     cursor.position,
@@ -166,7 +166,7 @@ impl<'input, 'bytes> RelationalSearchSession<'input, 'bytes> {
                 if let Some(history) = self.history.as_deref_mut() {
                     history.prepare(plan.limits);
                 }
-                let mut search = SearchState::new(self.history.as_deref_mut());
+                let mut search = SearchState::new();
                 search.prefix_probe_complete = false;
                 search.locator_candidates_examined =
                     prepared.seed_locators.len() + prepared.payload_locators.len();
@@ -182,10 +182,13 @@ impl<'input, 'bytes> RelationalSearchSession<'input, 'bytes> {
                     active_work_limit: plan.limits.max_work_bytes,
                     active_candidate_limit: plan.limits.max_candidates,
                 };
-                let Some(mut initial) =
-                    context.search_initial_pair_window(&mut search, &mut evaluator)?
+                let Some(initial) = context.run_startup(
+                    &mut search,
+                    self.history.as_deref_mut(),
+                    &mut evaluator,
+                )?
                 else {
-                    if let Some(history) = search.history.as_deref_mut() {
+                    if let Some(history) = self.history.as_deref_mut() {
                         history.finish();
                     }
                     self.complete = true;
@@ -195,22 +198,6 @@ impl<'input, 'bytes> RelationalSearchSession<'input, 'bytes> {
                         plan.limits,
                     )?));
                 };
-                context.prepare_anchored_payloads(&mut search)?;
-                if !context.search_ranked_anchor_candidates(
-                    &mut search,
-                    &mut initial.pre_evaluated,
-                    &mut evaluator,
-                )? {
-                    if let Some(history) = search.history.as_deref_mut() {
-                        history.finish();
-                    }
-                    self.complete = true;
-                    return Ok(RelationalSearchStep::Complete(build_report(
-                        search,
-                        prepared,
-                        plan.limits,
-                    )?));
-                }
                 (
                     search,
                     initial.pairs,
@@ -244,6 +231,7 @@ impl<'input, 'bytes> RelationalSearchSession<'input, 'bytes> {
         let completed = drive(
             &context,
             &mut search,
+            self.history.as_deref_mut(),
             &initial_pairs,
             &pre_evaluated,
             &mut position,
@@ -255,7 +243,7 @@ impl<'input, 'bytes> RelationalSearchSession<'input, 'bytes> {
             &mut evaluator,
         )?;
         if completed {
-            if let Some(history) = search.history.as_deref_mut() {
+            if let Some(history) = self.history.as_deref_mut() {
                 history.finish();
             }
             self.complete = true;
@@ -265,7 +253,6 @@ impl<'input, 'bytes> RelationalSearchSession<'input, 'bytes> {
                 plan.limits,
             )?));
         }
-        let search = attach_history(search, None);
         Ok(RelationalSearchStep::Paused(RelationalSearchCursor {
             identity: self.identity,
             session_id: self.session_id,

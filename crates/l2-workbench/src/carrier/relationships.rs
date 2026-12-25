@@ -5,7 +5,7 @@ use super::{
         Relationship, RelationshipMember, Report, Rule, TimingStatus, Value,
     },
 };
-use std::collections::{BTreeMap, BTreeSet};
+use std::{collections::BTreeMap, fmt::Write as _};
 
 const MAX_RELATIONSHIPS: usize = 16_384;
 const MAX_RELATIONSHIP_MEMBERS: usize = 1024;
@@ -111,29 +111,40 @@ fn relationship_facts(
     observations: &[Observation],
     indexes: &[usize],
 ) -> Result<Option<RelationshipFacts>, CarrierError> {
-    let mut sources = BTreeSet::new();
-    let mut events = BTreeSet::new();
+    let mut first_source: Option<&str> = None;
+    let mut cross_sources = false;
+    let mut first_event: Option<&str> = None;
+    let mut cross_events = false;
     let mut ambiguity = Ambiguity::None;
     for index in indexes {
         let observation = observations
             .get(*index)
             .ok_or(CarrierError::InvalidSampleId)?;
         for range in &observation.ranges {
-            sources.insert(range.source.clone());
+            let source = range.source.as_str();
+            match first_source {
+                None => first_source = Some(source),
+                Some(first) if first != source => cross_sources = true,
+                Some(_) => {}
+            }
         }
-        if let Some(event_id) = &observation.event_id {
-            events.insert(event_id.clone());
+        if let Some(event_id) = observation.event_id.as_deref() {
+            match first_event {
+                None => first_event = Some(event_id),
+                Some(first) if first != event_id => cross_events = true,
+                Some(_) => {}
+            }
         }
         if observation.ambiguity == Ambiguity::MultipleCandidates {
             ambiguity = Ambiguity::MultipleCandidates;
         }
     }
-    if sources.is_empty() {
+    if first_source.is_none() {
         return Ok(None);
     }
     Ok(Some(RelationshipFacts {
-        cross_sources: sources.len() > 1,
-        cross_events: events.len() > 1,
+        cross_sources,
+        cross_events,
         ambiguity,
     }))
 }
@@ -208,17 +219,9 @@ fn omit_relationship(report: &mut Report, rule: &Rule, count: usize) {
 }
 
 fn digest_hex(digest: &[u8; 32]) -> String {
-    const HEX: &[u8; 16] = b"0123456789abcdef";
     let mut output = String::with_capacity(64);
     for byte in digest {
-        let high = usize::from(byte >> 4);
-        let low = usize::from(byte & 0x0f);
-        if let Some(digit) = HEX.get(high) {
-            output.push(char::from(*digit));
-        }
-        if let Some(digit) = HEX.get(low) {
-            output.push(char::from(*digit));
-        }
+        let _ = write!(&mut output, "{byte:02x}");
     }
     output
 }

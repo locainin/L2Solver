@@ -1,12 +1,18 @@
 //! Expand one verified endpoint cohort across its original connection tuples
 
 use super::super::model::{DiscoveryError, DiscoveryView};
-use super::context::{PacketEndpoints, packet_endpoints, packet_payload_is_empty};
+use super::context::{CachedPacket, PacketEndpoints, decode_packet_for_view, format_socket};
 use crate::evidence::{Case, Node};
 use std::collections::{HashMap, HashSet};
 
+pub(super) struct SelectedPacket {
+    pub(super) node_id: u64,
+    pub(super) session_fallback: Option<u64>,
+    pub(super) cached_packet: Option<CachedPacket>,
+}
+
 pub(super) struct CohortSelection {
-    pub(super) packets: Vec<(u64, Option<u64>)>,
+    pub(super) packets: Vec<SelectedPacket>,
     pub(super) omitted_empty_sample_ids: Vec<u64>,
     pub(super) direction: String,
     pub(super) local_identity: String,
@@ -28,11 +34,11 @@ pub(super) fn members(
     cohort: &Node,
     view: DiscoveryView,
     max_input_bytes: usize,
+    includes_connection: &HashMap<u64, Vec<u64>>,
+    series_packets: &HashMap<u64, Vec<u64>>,
 ) -> Result<CohortSelection, DiscoveryError> {
     let identity = read_identity(cohort)?;
-    let edges = edge_indexes(case)?;
-    let series_ids = edges
-        .includes_connection
+    let series_ids = includes_connection
         .get(&cohort.id)
         .ok_or(DiscoveryError::InvalidSelection)?;
     let mut collector = PacketCollector::new(identity, view, case, max_input_bytes);
@@ -47,17 +53,15 @@ pub(super) fn members(
         collector.append_series(
             series,
             endpoints,
-            edges.supports.get(series_id).map_or(&[][..], Vec::as_slice),
+            series_packets.get(series_id).map_or(&[][..], Vec::as_slice),
         )?;
     }
-    collector
-        .selected_packets
-        .sort_unstable_by_key(|(node_id, _)| {
-            case.node(*node_id)
-                .and_then(|node| node.details.get("record"))
-                .and_then(serde_json::Value::as_u64)
-                .unwrap_or(*node_id)
-        });
+    collector.selected_packets.sort_unstable_by_key(|selected| {
+        case.node(selected.node_id)
+            .and_then(|node| node.details.get("record"))
+            .and_then(serde_json::Value::as_u64)
+            .unwrap_or(selected.node_id)
+    });
     if collector.selected_packets.is_empty() {
         return Err(DiscoveryError::InvalidSelection);
     }
@@ -68,7 +72,7 @@ pub(super) fn members(
             "{} {} {}",
             identity.protocol_name,
             identity.direction,
-            socket_text(identity.endpoint, identity.port)
+            format_socket(identity.endpoint, Some(identity.port))
         ),
         local_identity: format!("{} {}", identity.protocol_name, identity.local_address),
     })
@@ -128,36 +132,6 @@ const fn protocol_name(protocol: u8) -> Option<&'static str> {
     }
 }
 
-struct CohortEdges {
-    includes_connection: HashMap<u64, Vec<u64>>,
-    supports: HashMap<u64, Vec<u64>>,
-}
-
-fn edge_indexes(case: &Case) -> Result<CohortEdges, DiscoveryError> {
-    let mut includes_connection: HashMap<u64, Vec<u64>> = HashMap::new();
-    let mut supports: HashMap<u64, Vec<u64>> = HashMap::new();
-    includes_connection
-        .try_reserve(case.edges().len())
-        .map_err(|_| DiscoveryError::AllocationFailed)?;
-    supports
-        .try_reserve(case.edges().len())
-        .map_err(|_| DiscoveryError::AllocationFailed)?;
-    for edge in case.edges() {
-        match edge.relation.as_str() {
-            "includes_connection" => includes_connection
-                .entry(edge.from)
-                .or_default()
-                .push(edge.to),
-            "supports" => supports.entry(edge.to).or_default().push(edge.from),
-            _ => {}
-        }
-    }
-    Ok(CohortEdges {
-        includes_connection,
-        supports,
-    })
-}
-
 fn validate_series(
     series: &Node,
     identity: &CohortIdentity<'_>,
@@ -179,7 +153,7 @@ struct PacketCollector<'case, 'identity> {
     case: &'case Case,
     max_input_bytes: usize,
     seen_packets: HashSet<u64>,
-    selected_packets: Vec<(u64, Option<u64>)>,
+    selected_packets: Vec<SelectedPacket>,
     omitted_empty_sample_ids: Vec<u64>,
 }
 
@@ -226,13 +200,21 @@ impl<'case, 'identity> PacketCollector<'case, 'identity> {
             return Ok(());
         }
         if packet.details.get("scope") != Some(self.identity.scope)
-            || packet_endpoints(self.case, packet)? != endpoints
             || !self.seen_packets.insert(packet.id)
         {
             return Err(DiscoveryError::InvalidCaseMapping { node_id: packet.id });
         }
+        // Decode once per packet, enforcing Payload link/truncation/fragmentation diagnostics first
+        let cached = decode_packet_for_view(self.case, packet, self.view)?;
+        if cached.endpoints != endpoints {
+            return Err(DiscoveryError::InvalidCaseMapping { node_id: packet.id });
+        }
         // Empty transport payloads still identify a real connection packet but cannot form a byte sample
-        if self.view == DiscoveryView::Payload && packet_payload_is_empty(self.case, packet)? {
+        if self.view == DiscoveryView::Payload
+            && cached
+                .payload_range
+                .is_some_and(|(start, end)| start == end)
+        {
             self.omitted_empty_sample_ids
                 .try_reserve(1)
                 .map_err(|_| DiscoveryError::AllocationFailed)?;
@@ -241,7 +223,11 @@ impl<'case, 'identity> PacketCollector<'case, 'identity> {
             self.selected_packets
                 .try_reserve(1)
                 .map_err(|_| DiscoveryError::AllocationFailed)?;
-            self.selected_packets.push((packet.id, Some(series.id)));
+            self.selected_packets.push(SelectedPacket {
+                node_id: packet.id,
+                session_fallback: Some(series.id),
+                cached_packet: Some(cached),
+            });
         }
         let selected_count = self
             .selected_packets
@@ -295,13 +281,5 @@ fn matches_identity(tuple: PacketEndpoints, identity: &CohortIdentity<'_>) -> bo
                 && tuple.destination.to_string() == identity.local_address
         }
         _ => false,
-    }
-}
-
-fn socket_text(address: &str, port: u16) -> String {
-    if address.contains(':') {
-        format!("[{address}]:{port}")
-    } else {
-        format!("{address}:{port}")
     }
 }

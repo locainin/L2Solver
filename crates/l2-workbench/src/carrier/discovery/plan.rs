@@ -32,16 +32,11 @@ pub(super) struct WorkUnit {
 }
 pub(super) fn validate_plan(plan: &DiscoveryPlan) -> Result<ValidatedPlan, DiscoveryError> {
     validate_axes(plan)?;
-    let mut widths = plan.widths.clone();
-    let mut phases = plan.phases.clone();
-    let mut start_offsets = plan.start_offsets.clone();
-    let mut reset_modes = plan.reset_modes.clone();
-    let mut sample_orders = plan.sample_orders.clone();
-    widths.sort_unstable();
-    phases.sort_unstable();
-    start_offsets.sort_unstable();
-    reset_modes.sort_unstable();
-    sample_orders.sort_unstable();
+    let widths = sorted_unique(&plan.widths)?;
+    let phases = sorted_unique(&plan.phases)?;
+    let start_offsets = sorted_unique(&plan.start_offsets)?;
+    let reset_modes = sorted_unique(&plan.reset_modes)?;
+    let sample_orders = sorted_unique(&plan.sample_orders)?;
     let parameter_space_size = widths
         .len()
         .checked_mul(phases.len())
@@ -69,6 +64,24 @@ pub(super) fn validate_plan(plan: &DiscoveryPlan) -> Result<ValidatedPlan, Disco
     })
 }
 
+fn sorted_unique<T: Copy + Ord>(values: &[T]) -> Result<Vec<T>, DiscoveryError> {
+    let mut sorted = Vec::new();
+    sorted
+        .try_reserve_exact(values.len())
+        .map_err(|_| DiscoveryError::AllocationFailed)?;
+    sorted.extend_from_slice(values);
+    sorted.sort_unstable();
+    if sorted
+        .windows(2)
+        .any(|pair| matches!(pair, [left, right] if left == right))
+    {
+        return Err(DiscoveryError::InvalidPlan(
+            "hypothesis values must be distinct",
+        ));
+    }
+    Ok(sorted)
+}
+
 fn validate_axes(plan: &DiscoveryPlan) -> Result<(), DiscoveryError> {
     if plan.widths.is_empty()
         || plan.phases.is_empty()
@@ -90,16 +103,6 @@ fn validate_axes(plan: &DiscoveryPlan) -> Result<(), DiscoveryError> {
     {
         return Err(DiscoveryError::InvalidPlan(
             "an axis is empty or contains an unsupported value",
-        ));
-    }
-    if has_duplicates(&plan.widths)
-        || has_duplicates(&plan.phases)
-        || has_duplicates(&plan.start_offsets)
-        || has_duplicates(&plan.reset_modes)
-        || has_duplicates(&plan.sample_orders)
-    {
-        return Err(DiscoveryError::InvalidPlan(
-            "hypothesis values must be distinct",
         ));
     }
     Ok(())
@@ -438,13 +441,5 @@ pub(super) fn units_work(
             .checked_add(unit.input_length)
             .and_then(|next| next.checked_add(output_work))
             .ok_or(DiscoveryError::InvalidPlan("work estimate overflowed"))
-    })
-}
-
-fn has_duplicates<T: Eq>(values: &[T]) -> bool {
-    values.iter().enumerate().any(|(index, value)| {
-        values
-            .get(..index)
-            .is_some_and(|prior| prior.contains(value))
     })
 }

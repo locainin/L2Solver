@@ -6,11 +6,11 @@ use super::super::model::{
     DiscoverySample, DiscoverySampleReceipt, Partition, PrintableRun,
 };
 use super::{
-    integrity::{content_digest, invalid_store, partition_name, put_metadata, store_error},
+    integrity::{invalid_store, partition_name, put_metadata, store_error, writer_content_digest},
     model::{RESULTS_FILE, RESULTS_SCHEMA, StoreOptions, StoredDiscoverySummary},
 };
 use crate::store::paths::Directory;
-use rusqlite::{Connection, OpenFlags, OptionalExtension, params};
+use rusqlite::{Connection, OpenFlags, params};
 use std::{error::Error, fs, fs::File, path::Path};
 
 /// Discover samples through the shared engine and publish all result receipts into a new store
@@ -27,7 +27,8 @@ pub fn discover_samples_to_store(
     options: StoreOptions,
 ) -> Result<StoredDiscoverySummary, Box<dyn Error>> {
     let mut writer = StoreWriter::create(directory, options)?;
-    let report = engine::discover_to_sink(samples, plan, &mut writer)?;
+    let report =
+        engine::discover_with_identity(samples, plan, None, Vec::new(), Some(&mut writer))?;
     writer.finish(&report)
 }
 
@@ -136,7 +137,7 @@ impl StoreWriter {
             .map_err(store_error)?;
         self.add_logical_bytes(1).map_err(store_error)?;
         summary.result_sha256 =
-            content_digest(&self.connection, &summary, self.options.max_disk_bytes)?;
+            writer_content_digest(&self.connection, &summary, self.options.max_disk_bytes)?;
         put_metadata(&self.connection, "summary", &summary)?;
         put_metadata(&self.connection, "complete", &1_u8)?;
         self.check_database_size()?;
@@ -267,82 +268,49 @@ impl StoreWriter {
     }
 
     fn finalize_competitor_counts(&mut self) -> Result<(), Box<dyn Error>> {
-        let mut after_digest = None;
-        loop {
-            let group = match after_digest.as_deref() {
-                Some(digest) => self
-                    .connection
-                    .query_row(
-                        "SELECT discovery_sha256, COUNT(*) FROM candidates \
-                         WHERE discovery_sha256 > ?1 GROUP BY discovery_sha256 \
-                         ORDER BY discovery_sha256 LIMIT 1",
-                        [digest],
-                        |row| Ok((row.get::<_, String>(0)?, row.get::<_, usize>(1)?)),
-                    )
-                    .optional()?,
-                None => self
-                    .connection
-                    .query_row(
-                        "SELECT discovery_sha256, COUNT(*) FROM candidates \
-                         WHERE discovery_sha256 IS NOT NULL GROUP BY discovery_sha256 \
-                         ORDER BY discovery_sha256 LIMIT 1",
-                        [],
-                        |row| Ok((row.get::<_, String>(0)?, row.get::<_, usize>(1)?)),
-                    )
-                    .optional()?,
-            };
-            let Some((digest, count)) = group else {
-                break;
-            };
-            if count > 1 {
-                self.finalize_competitor_group(&digest, count)?;
-            }
-            after_digest = Some(digest);
-        }
-        Ok(())
-    }
-
-    fn finalize_competitor_group(
-        &mut self,
-        discovery_digest: &str,
-        competitor_count: usize,
-    ) -> Result<(), Box<dyn Error>> {
-        let mut after_candidate_id = None;
-        loop {
-            let candidate = match after_candidate_id {
-                Some(candidate_id) => self
-                    .connection
-                    .query_row(
-                        "SELECT candidate_id, payload FROM candidates \
-                         WHERE discovery_sha256 = ?1 AND candidate_id > ?2 \
-                         ORDER BY candidate_id LIMIT 1",
-                        params![discovery_digest, candidate_id],
-                        |row| Ok((row.get::<_, usize>(0)?, row.get::<_, String>(1)?)),
-                    )
-                    .optional()?,
-                None => self
-                    .connection
-                    .query_row(
-                        "SELECT candidate_id, payload FROM candidates \
-                         WHERE discovery_sha256 = ?1 ORDER BY candidate_id LIMIT 1",
-                        [discovery_digest],
-                        |row| Ok((row.get::<_, usize>(0)?, row.get::<_, String>(1)?)),
-                    )
-                    .optional()?,
-            };
-            let Some((candidate_id, payload)) = candidate else {
-                break;
-            };
-            let mut candidate: DiscoveryCandidate = serde_json::from_str(&payload)?;
-            candidate.competitor_count = competitor_count;
-            let encoded = serde_json::to_string(&candidate)?;
-            self.replace_logical_bytes(payload.len(), encoded.len())
-                .map_err(store_error)?;
-            self.connection.execute(
-                "UPDATE candidates SET payload = ?1, payload_sha256 = ?2 WHERE candidate_id = ?3",
-                params![encoded, crate::sha256(encoded.as_bytes()), candidate_id],
+        let groups: Vec<(String, usize)> = {
+            let mut statement = self.connection.prepare(
+                "SELECT discovery_sha256, COUNT(*) FROM candidates \
+                 WHERE discovery_sha256 IS NOT NULL \
+                 GROUP BY discovery_sha256 HAVING COUNT(*) > 1 \
+                 ORDER BY discovery_sha256",
             )?;
-            after_candidate_id = Some(candidate_id);
+            let rows = statement.query_map([], |row| {
+                Ok((row.get::<_, String>(0)?, row.get::<_, usize>(1)?))
+            })?;
+            rows.collect::<Result<Vec<_>, _>>()?
+        };
+        if groups.is_empty() {
+            return Ok(());
+        }
+        let mut updates: Vec<(usize, usize, String, String)> = Vec::new();
+        {
+            let mut select_stmt = self.connection.prepare(
+                "SELECT candidate_id, payload FROM candidates \
+                 WHERE discovery_sha256 = ?1 ORDER BY candidate_id",
+            )?;
+            for (digest, count) in groups {
+                let mut rows = select_stmt.query([&digest])?;
+                while let Some(row) = rows.next()? {
+                    let candidate_id = row.get::<_, usize>(0)?;
+                    let payload = row.get::<_, String>(1)?;
+                    let mut candidate: DiscoveryCandidate = serde_json::from_str(&payload)?;
+                    candidate.competitor_count = count;
+                    let encoded = serde_json::to_string(&candidate)?;
+                    let encoded_digest = crate::sha256(encoded.as_bytes());
+                    updates.push((candidate_id, payload.len(), encoded, encoded_digest));
+                }
+            }
+        }
+        for (_, previous_len, encoded, _) in &updates {
+            self.replace_logical_bytes(*previous_len, encoded.len())
+                .map_err(store_error)?;
+        }
+        let mut update_stmt = self.connection.prepare(
+            "UPDATE candidates SET payload = ?1, payload_sha256 = ?2 WHERE candidate_id = ?3",
+        )?;
+        for (candidate_id, _, encoded, encoded_digest) in updates {
+            update_stmt.execute(params![encoded, encoded_digest, candidate_id])?;
         }
         Ok(())
     }

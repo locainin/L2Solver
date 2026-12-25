@@ -13,7 +13,7 @@ use self::{
 };
 use super::{
     model::{DiscoveryError, DiscoveryLimit, DiscoveryPlan, DiscoveryReport, DiscoverySample},
-    plan::{partition_samples, validate_plan, validate_samples},
+    plan::{WorkUnit, make_units, partition_samples, validate_plan, validate_samples},
 };
 
 pub(super) trait DiscoveryResultSink {
@@ -60,65 +60,6 @@ pub fn discover(
     requested_plan: &DiscoveryPlan,
 ) -> Result<DiscoveryReport, DiscoveryError> {
     discover_with_identity(samples, requested_plan, None, Vec::new(), None)
-}
-
-pub(super) fn discover_to_sink(
-    samples: &[DiscoverySample<'_>],
-    requested_plan: &DiscoveryPlan,
-    sink: &mut dyn DiscoveryResultSink,
-) -> Result<DiscoveryReport, DiscoveryError> {
-    discover_with_identity(samples, requested_plan, None, Vec::new(), Some(sink))
-}
-
-pub(super) fn discover_case_to_sink(
-    samples: &[DiscoverySample<'_>],
-    requested_plan: &DiscoveryPlan,
-    direction: String,
-    local_identity: String,
-    omitted_empty_sample_ids: Vec<u64>,
-    sink: &mut dyn DiscoveryResultSink,
-) -> Result<DiscoveryReport, DiscoveryError> {
-    let source_scope = samples
-        .first()
-        .map(|sample| sample.source_scope.clone())
-        .ok_or(DiscoveryError::InvalidSelection)?;
-    let identity = super::model::DiscoveryIdentity {
-        source_scope,
-        direction,
-        local_identity,
-    };
-    discover_with_identity(
-        samples,
-        requested_plan,
-        Some(&identity),
-        omitted_empty_sample_ids,
-        Some(sink),
-    )
-}
-
-pub(super) fn discover_for_cohort(
-    samples: &[DiscoverySample<'_>],
-    requested_plan: &DiscoveryPlan,
-    direction: String,
-    local_identity: String,
-    omitted_empty_sample_ids: Vec<u64>,
-) -> Result<DiscoveryReport, DiscoveryError> {
-    let source_scope = samples
-        .first()
-        .map(|sample| sample.source_scope.clone())
-        .ok_or(DiscoveryError::InvalidSelection)?;
-    let identity = super::model::DiscoveryIdentity {
-        source_scope,
-        direction,
-        local_identity,
-    };
-    discover_with_identity(
-        samples,
-        requested_plan,
-        Some(&identity),
-        omitted_empty_sample_ids,
-        None,
-    )
 }
 
 pub(super) fn discover_with_identity(
@@ -173,11 +114,46 @@ pub(super) fn discover_with_identity(
         )?;
     }
 
-    'candidates: for width in &plan.widths {
+    enumerate_candidates(
+        samples,
+        &partitions,
+        &plan,
+        &mut report,
+        &mut run_budget,
+        &mut sink,
+    )?;
+    finish_report(&mut report, &run_budget, sink.is_none());
+    Ok(report)
+}
+
+fn enumerate_candidates(
+    samples: &[DiscoverySample<'_>],
+    partitions: &super::plan::Partitions,
+    plan: &super::plan::ValidatedPlan,
+    report: &mut DiscoveryReport,
+    run_budget: &mut PrintableRunBudget,
+    sink: &mut Option<&mut dyn DiscoveryResultSink>,
+) -> Result<(), DiscoveryError> {
+    // Work units depend only on (reset_mode, sample_order), at most 9 combinations
+    let order_count = plan.sample_orders.len();
+    let mut unit_cache: Vec<Option<(Vec<WorkUnit>, Vec<WorkUnit>)>> =
+        (0..plan.reset_modes.len().saturating_mul(order_count))
+            .map(|_| None)
+            .collect();
+
+    for width in &plan.widths {
         for phase in &plan.phases {
             for start_offset in &plan.start_offsets {
-                for reset_mode in &plan.reset_modes {
-                    for sample_order in &plan.sample_orders {
+                for (reset_index, reset_mode) in plan.reset_modes.iter().enumerate() {
+                    for (order_index, sample_order) in plan.sample_orders.iter().enumerate() {
+                        let (discovery_units, control_units) = cached_units(
+                            &mut unit_cache,
+                            reset_index * order_count + order_index,
+                            samples,
+                            partitions,
+                            *reset_mode,
+                            *sample_order,
+                        )?;
                         let coordinates = CandidateCoordinates {
                             width: *width,
                             phase: *phase,
@@ -187,22 +163,42 @@ pub(super) fn discover_with_identity(
                         };
                         if !evaluate_parameter(
                             samples,
-                            &partitions,
-                            &plan,
+                            discovery_units,
+                            control_units,
+                            plan,
                             coordinates,
-                            &mut report,
-                            &mut run_budget,
-                            &mut sink,
+                            report,
+                            run_budget,
+                            sink,
                         )? {
-                            break 'candidates;
+                            return Ok(());
                         }
                     }
                 }
             }
         }
     }
-    finish_report(&mut report, &run_budget, sink.is_none());
-    Ok(report)
+    Ok(())
+}
+
+fn cached_units<'a>(
+    cache: &'a mut [Option<(Vec<WorkUnit>, Vec<WorkUnit>)>],
+    slot_index: usize,
+    samples: &[DiscoverySample<'_>],
+    partitions: &super::plan::Partitions,
+    reset_mode: super::model::ResetMode,
+    sample_order: super::model::SampleOrder,
+) -> Result<(&'a [WorkUnit], &'a [WorkUnit]), DiscoveryError> {
+    let slot = cache
+        .get_mut(slot_index)
+        .ok_or(DiscoveryError::InvalidSelection)?;
+    if slot.is_none() {
+        let discovery = make_units(samples, &partitions.discovery, reset_mode, sample_order)?;
+        let control = make_units(samples, &partitions.control, reset_mode, sample_order)?;
+        *slot = Some((discovery, control));
+    }
+    let (discovery, control) = slot.as_ref().ok_or(DiscoveryError::InvalidSelection)?;
+    Ok((discovery.as_slice(), control.as_slice()))
 }
 
 fn finish_report(
@@ -218,7 +214,7 @@ fn finish_report(
     }
     if include_competing_outputs {
         report.competing_outputs = competing_outputs(&report.candidates);
-        apply_competitor_counts(&mut report.candidates);
+        apply_competitor_counts(&mut report.candidates, &report.competing_outputs);
     }
 }
 
