@@ -2,12 +2,13 @@ use crate::evidence::{Case, Node, SourceRange};
 use l2_capture::{CapturedFrame, LinkType};
 use l2_core::FrameField;
 use l2_discovery::{
-    NetworkAddress, TransportHeader, ip_header_from_payload, ip_packet_from_payload,
+    IpFamily, NetworkAddress, TransportHeader, fragment_transport, ip_header_from_payload,
     link::{NetworkEnvelope, decode_network_frame},
 };
 use serde_json::Value;
 use std::{
     collections::{HashMap, HashSet},
+    fmt,
     net::IpAddr,
 };
 
@@ -276,36 +277,48 @@ fn decode_frame(facts: &mut PacketFacts, frame: &NetworkEnvelope<'_>) {
         return;
     };
     let payload = frame.payload();
-    if let Some(header) = ip_header_from_payload(protocol, payload) {
-        facts.source_ip = Some(to_ip_address(header.source));
-        facts.destination_ip = Some(to_ip_address(header.destination));
-        facts.protocol_number = Some(header.protocol);
-        facts.protocol = protocol_name(header.protocol, header.source);
-        let message_type = (!header.fragmented && header.header_len < header.total_len)
-            .then(|| payload.get(header.header_len))
-            .flatten();
-        match (header.source, header.protocol, message_type) {
-            (NetworkAddress::Ipv4(_), 1, Some(message_type)) => {
-                facts.icmp_type = Some(*message_type);
-            }
-            (NetworkAddress::Ipv6(_), 58, Some(message_type)) => {
-                facts.icmpv6_type = Some(*message_type);
-            }
-            _ => {}
-        }
+    let Some(header) = ip_header_from_payload(protocol, payload) else {
+        return;
+    };
+    facts.source_ip = Some(to_ip_address(header.source));
+    facts.destination_ip = Some(to_ip_address(header.destination));
+    facts.protocol_number = Some(header.protocol);
+    facts.protocol = protocol_name(header.protocol, header.source);
+    if header.fragmented {
+        return;
     }
-    let Some(packet) = ip_packet_from_payload(protocol, payload) else {
-        return;
-    };
-    let Some(transport) = packet.transport else {
-        return;
-    };
-    facts.source_port = Some(transport.ports.0);
-    facts.destination_port = Some(transport.ports.1);
-    facts.tcp_flags = match transport.header {
-        TransportHeader::Tcp { flags, .. } => Some(flags),
-        TransportHeader::Udp => None,
-    };
+    let message_type = (header.header_len < header.total_len)
+        .then(|| payload.get(header.header_len))
+        .flatten();
+    match (header.source, header.protocol, message_type) {
+        (NetworkAddress::Ipv4(_), 1, Some(message_type)) => {
+            facts.icmp_type = Some(*message_type);
+        }
+        (NetworkAddress::Ipv6(_), 58, Some(message_type)) => {
+            facts.icmpv6_type = Some(*message_type);
+        }
+        (_, 6 | 17, _) => {
+            // Reuse the parsed IP header instead of re-decoding IP headers a second time
+            let Some(transport_bytes) = payload.get(header.header_len..header.total_len) else {
+                return;
+            };
+            let family = match header.source {
+                NetworkAddress::Ipv4(_) => IpFamily::V4,
+                NetworkAddress::Ipv6(_) => IpFamily::V6,
+            };
+            let Some(transport) = fragment_transport(family, header.protocol, transport_bytes)
+            else {
+                return;
+            };
+            facts.source_port = Some(transport.ports.0);
+            facts.destination_port = Some(transport.ports.1);
+            facts.tcp_flags = match transport.header {
+                TransportHeader::Tcp { flags, .. } => Some(flags),
+                TransportHeader::Udp => None,
+            };
+        }
+        _ => {}
+    }
 }
 
 const fn protocol_name(protocol: u8, source: NetworkAddress) -> Option<&'static str> {
@@ -320,64 +333,52 @@ const fn protocol_name(protocol: u8, source: NetworkAddress) -> Option<&'static 
 
 impl PacketFacts {
     pub(super) fn matches_field(&self, name: &str, expected: &str) -> bool {
-        let actual = match name {
-            "frame.number" => return self.packet_number.to_string() == expected,
-            "eth.src" => return mac_text(self.source_mac).as_deref() == Some(expected),
-            "eth.dst" => return mac_text(self.destination_mac).as_deref() == Some(expected),
-            "eth.type" => {
-                return self
-                    .eth_type
-                    .map(|value| format!("0x{value:04x}"))
-                    .as_deref()
-                    == Some(expected);
-            }
-            "vlan.id" => return self.vlan_ids.iter().any(|id| id.to_string() == expected),
-            "ip.src" => self
-                .source_ip
-                .filter(IpAddr::is_ipv4)
-                .map(|ip| ip.to_string()),
-            "ip.dst" => self
-                .destination_ip
-                .filter(IpAddr::is_ipv4)
-                .map(|ip| ip.to_string()),
-            "ip.proto" => self
-                .source_ip
-                .filter(IpAddr::is_ipv4)
-                .and(self.protocol_number)
-                .map(|number| number.to_string()),
-            "ipv6.src" => self
-                .source_ip
-                .filter(IpAddr::is_ipv6)
-                .map(|ip| ip.to_string()),
-            "ipv6.dst" => self
-                .destination_ip
-                .filter(IpAddr::is_ipv6)
-                .map(|ip| ip.to_string()),
-            "ipv6.nxt" => self
-                .source_ip
-                .filter(IpAddr::is_ipv6)
-                .and(self.protocol_number)
-                .map(|number| number.to_string()),
+        match name {
+            "frame.number" => matches_formatted(expected, format_args!("{}", self.packet_number)),
+            "eth.src" => matches_mac(self.source_mac, expected),
+            "eth.dst" => matches_mac(self.destination_mac, expected),
+            "eth.type" => self
+                .eth_type
+                .is_some_and(|value| matches_formatted(expected, format_args!("0x{value:04x}"))),
+            "vlan.id" => self
+                .vlan_ids
+                .iter()
+                .any(|id| matches_formatted(expected, format_args!("{id}"))),
+            "ip.src" => matches_display(self.source_ip.filter(IpAddr::is_ipv4), expected),
+            "ip.dst" => matches_display(self.destination_ip.filter(IpAddr::is_ipv4), expected),
+            "ip.proto" => matches_display(
+                self.source_ip
+                    .filter(IpAddr::is_ipv4)
+                    .and(self.protocol_number),
+                expected,
+            ),
+            "ipv6.src" => matches_display(self.source_ip.filter(IpAddr::is_ipv6), expected),
+            "ipv6.dst" => matches_display(self.destination_ip.filter(IpAddr::is_ipv6), expected),
+            "ipv6.nxt" => matches_display(
+                self.source_ip
+                    .filter(IpAddr::is_ipv6)
+                    .and(self.protocol_number),
+                expected,
+            ),
             "tcp.srcport" if self.protocol == Some("tcp") => {
-                self.source_port.map(|port| port.to_string())
+                matches_display(self.source_port, expected)
             }
             "tcp.dstport" if self.protocol == Some("tcp") => {
-                self.destination_port.map(|port| port.to_string())
+                matches_display(self.destination_port, expected)
             }
             "udp.srcport" if self.protocol == Some("udp") => {
-                self.source_port.map(|port| port.to_string())
+                matches_display(self.source_port, expected)
             }
             "udp.dstport" if self.protocol == Some("udp") => {
-                self.destination_port.map(|port| port.to_string())
+                matches_display(self.destination_port, expected)
             }
-            "arp.opcode" => self.arp_operation.map(|value| value.to_string()),
-            "arp.src.proto_ipv4" => self.arp_source_ip.map(|ip| ip.to_string()),
-            "arp.dst.proto_ipv4" => self.arp_destination_ip.map(|ip| ip.to_string()),
-            "icmp.type" => self.icmp_type.map(|value| value.to_string()),
-            "icmpv6.type" => self.icmpv6_type.map(|value| value.to_string()),
-            _ => None,
-        };
-        actual.as_deref() == Some(expected)
+            "arp.opcode" => matches_display(self.arp_operation, expected),
+            "arp.src.proto_ipv4" => matches_display(self.arp_source_ip, expected),
+            "arp.dst.proto_ipv4" => matches_display(self.arp_destination_ip, expected),
+            "icmp.type" => matches_display(self.icmp_type, expected),
+            "icmpv6.type" => matches_display(self.icmpv6_type, expected),
+            _ => false,
+        }
     }
 
     pub(super) fn epoch_second(&self) -> Option<i64> {
@@ -401,6 +402,43 @@ pub fn mac_text(mac: Option<[u8; 6]>) -> Option<String> {
     Some(format!(
         "{first:02x}:{second:02x}:{third:02x}:{fourth:02x}:{fifth:02x}:{sixth:02x}"
     ))
+}
+
+fn matches_display<T: fmt::Display>(value: Option<T>, expected: &str) -> bool {
+    value.is_some_and(|value| matches_formatted(expected, format_args!("{value}")))
+}
+
+fn matches_mac(mac: Option<[u8; 6]>, expected: &str) -> bool {
+    mac.is_some_and(|[a, b, c, d, e, f]| {
+        matches_formatted(
+            expected,
+            format_args!("{a:02x}:{b:02x}:{c:02x}:{d:02x}:{e:02x}:{f:02x}"),
+        )
+    })
+}
+
+fn matches_formatted(expected: &str, args: fmt::Arguments<'_>) -> bool {
+    struct ExactFmt<'a> {
+        expected: &'a [u8],
+        offset: usize,
+    }
+
+    impl fmt::Write for ExactFmt<'_> {
+        fn write_str(&mut self, value: &str) -> fmt::Result {
+            let end = self.offset.checked_add(value.len()).ok_or(fmt::Error)?;
+            if self.expected.get(self.offset..end) != Some(value.as_bytes()) {
+                return Err(fmt::Error);
+            }
+            self.offset = end;
+            Ok(())
+        }
+    }
+
+    let mut matcher = ExactFmt {
+        expected: expected.as_bytes(),
+        offset: 0,
+    };
+    fmt::write(&mut matcher, args).is_ok() && matcher.offset == expected.len()
 }
 
 fn to_ip_address(address: NetworkAddress) -> IpAddr {

@@ -1,22 +1,27 @@
 use super::{
     Result, SharedFactKind, SharedGroup, SharedGroupCursor, SharedOccurrence,
-    SharedOccurrenceCursor, SharedWarning, Store, flows, invalid, scopes,
+    SharedOccurrenceCursor, SharedWarning, Store, flows, invalid,
 };
 use crate::evidence::SourceRange;
-use l2_audit::ForensicScope;
 use l2_capture::{CapturedFrame, EvidenceSourceId};
-use l2_core::FrameField;
-use l2_discovery::{
-    NetworkAddress, dns::DnsMessage, ip_packet_from_payload, link::decode_network_frame,
-};
+use l2_discovery::{NetworkAddress, dns::DnsMessage};
 use rusqlite::{Connection, params};
 use serde_json::Value;
 use std::{net::IpAddr, str::FromStr};
 
 #[derive(Clone, Copy)]
 pub(super) struct PacketFacts {
-    scope: Option<i64>,
-    addresses: Option<[NetworkAddress; 2]>,
+    pub(super) scope: Option<i64>,
+    pub(super) addresses: Option<[NetworkAddress; 2]>,
+}
+
+impl PacketFacts {
+    pub(super) const fn empty() -> Self {
+        Self {
+            scope: None,
+            addresses: None,
+        }
+    }
 }
 
 #[derive(Clone, Copy)]
@@ -57,42 +62,6 @@ pub(super) fn observe_packet(
         }
     }
     Ok(())
-}
-
-pub(super) fn packet_facts(
-    connection: &Connection,
-    cache: &mut scopes::Cache,
-    frame: &CapturedFrame,
-    transport: Option<&flows::Transport<'_>>,
-) -> Result<PacketFacts> {
-    if let Some(transport) = transport {
-        return Ok(PacketFacts {
-            scope: Some(transport.scope),
-            addresses: Some([transport.source, transport.destination]),
-        });
-    }
-    let Some(decoded) = decode_network_frame(frame.metadata().link_type(), frame.bytes()) else {
-        return Ok(PacketFacts {
-            scope: None,
-            addresses: None,
-        });
-    };
-    let scope = cache.retain(
-        connection,
-        &ForensicScope::from_network_frame(frame.metadata(), &decoded),
-    )?;
-    // Unknown cooked protocol meanings cannot be interpreted as IP
-    let ip = match decoded.field() {
-        Some(FrameField::EtherType(protocol)) => {
-            ip_packet_from_payload(protocol, decoded.payload())
-        }
-        Some(FrameField::Length(_)) | None => None,
-    };
-    let addresses = ip.map(|ip| [ip.source, ip.destination]);
-    Ok(PacketFacts {
-        scope: Some(scope),
-        addresses,
-    })
 }
 
 pub(super) fn observe_dns_questions(

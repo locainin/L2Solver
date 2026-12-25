@@ -5,15 +5,15 @@ use super::{
     flows::{self, Transport},
     invalid, packets,
     paths::Directory,
-    scopes, shared,
+    schema, scopes, shared,
     workspace::Workspace,
 };
 use l2_audit::ForensicScope;
-use l2_capture::{CaptureLocator, CapturedFrame, EvidenceSourceId};
+use l2_capture::{CapturedFrame, EvidenceSourceId};
 use l2_core::FrameField;
 use l2_discovery::{ip_packet_from_payload, link::decode_network_frame};
 use l2_pcap::{CaptureLimits, CaptureSource};
-use rusqlite::{Connection, OptionalExtension, params};
+use rusqlite::{Connection, params};
 use sha2::{Digest, Sha256};
 use std::{
     collections::HashMap,
@@ -262,22 +262,8 @@ fn retain_packet(
     scope_cache: &mut scopes::Cache,
 ) -> Result<bool> {
     let context = retain_context(connection, frame, last)?;
-    let (offset, framing, format) = match frame
-        .metadata()
-        .locator()
-        .ok_or_else(|| invalid("capture packet locator is missing"))?
-    {
-        CaptureLocator::ClassicPcap {
-            record_offset,
-            data_offset,
-        } => (data_offset, record_offset, 0),
-        CaptureLocator::PcapNg {
-            block_offset,
-            data_offset,
-            block_type,
-        } => (data_offset, block_offset, block_type),
-    };
-    let transport = transport(frame, offset, connection, scope_cache)?;
+    let (offset, framing, format) = packets::locator_columns(frame)?;
+    let (transport, facts) = decode_packet(frame, offset, connection, scope_cache)?;
     let flow = transport
         .as_ref()
         .map(|transport| flows::retain(connection, cache, source, transport))
@@ -290,7 +276,6 @@ fn retain_packet(
     let digest: [u8; 32] = Sha256::digest(frame.bytes()).into();
     connection.prepare_cached("INSERT INTO packets(source,number,offset,length,original_length,context,ticks,framing_offset,format,flow,payload_length,direction,sha256) VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13)")?
         .execute(params![source,number,offset,frame.bytes().len(),frame.metadata().original_len(),context,ticks.as_ref().map(<[u8;8]>::as_slice),framing,format,flow,transport.as_ref().map_or(0, |transport| transport.payload.len()),direction,digest.as_slice()])?;
-    let facts = shared::packet_facts(connection, scope_cache, frame, transport.as_ref())?;
     shared::observe_packet(connection, source, number, frame, offset, &digest, facts)?;
     if let Some(transport) = transport.as_ref() {
         dns::observe(connection, source, number, transport)?;
@@ -310,62 +295,93 @@ fn retain_context(
         return Ok(*id);
     }
     let value = serde_json::to_string(&context)?;
-    let inserted = connection
-        .prepare_cached(
-            "INSERT INTO contexts(value) VALUES(?1) ON CONFLICT(value) DO NOTHING RETURNING id",
-        )?
-        .query_row([&value], |row| row.get(0))
-        .optional()?;
-    let id = match inserted {
-        Some(id) => id,
-        None => connection
-            .prepare_cached("SELECT id FROM contexts WHERE value=?1")?
-            .query_row([&value], |row| row.get(0))?,
-    };
+    let id = schema::upsert_id(
+        connection,
+        "INSERT INTO contexts(value) VALUES(?1) ON CONFLICT(value) DO NOTHING RETURNING id",
+        "SELECT id FROM contexts WHERE value=?1",
+        [&value],
+    )?;
     *last = Some((context, id));
     Ok(id)
 }
 
-pub(super) fn transport<'a>(
+pub(super) fn decode_packet<'a>(
     frame: &'a CapturedFrame,
     offset: u64,
     connection: &Connection,
     scope_cache: &mut scopes::Cache,
-) -> Result<Option<Transport<'a>>> {
+) -> Result<(Option<Transport<'a>>, shared::PacketFacts)> {
     let Some(decoded) = decode_network_frame(frame.metadata().link_type(), frame.bytes()) else {
-        return Ok(None);
+        return Ok((None, shared::PacketFacts::empty()));
     };
+    let scope = scope_cache.retain(
+        connection,
+        &ForensicScope::from_network_frame(frame.metadata(), &decoded),
+    )?;
     // Cooked protocol fields are usable only when their hardware layout is understood
     let Some(FrameField::EtherType(protocol)) = decoded.field() else {
-        return Ok(None);
+        return Ok((
+            None,
+            shared::PacketFacts {
+                scope: Some(scope),
+                addresses: None,
+            },
+        ));
     };
-    let (source, destination, protocol, ports, payload, payload_offset) =
-        if let Some(ip) = ip_packet_from_payload(protocol, decoded.payload()) {
-            let Some(transport) = ip.transport else {
-                return Ok(None);
-            };
-            (
-                ip.source,
-                ip.destination,
-                ip.protocol,
-                transport.ports,
-                transport.payload,
-                decoded.payload_offset() + transport.payload_offset,
-            )
-        } else if let Some((ip, transport, _)) =
-            l2_discovery::tcp_prefix_from_payload(protocol, decoded.payload())
-        {
-            (
-                ip.source,
-                ip.destination,
-                ip.protocol,
-                transport.ports,
-                transport.payload,
-                decoded.payload_offset() + transport.payload_offset,
-            )
-        } else if let Some((ip, ports)) =
-            l2_discovery::truncated_tcp_tuple_from_payload(protocol, decoded.payload())
-        {
+    let Some(ip) = ip_packet_from_payload(protocol, decoded.payload()) else {
+        return decode_truncated_tcp(
+            frame,
+            offset,
+            scope,
+            protocol,
+            decoded.payload_offset(),
+            decoded.payload(),
+        );
+    };
+    let addresses = Some([ip.source, ip.destination]);
+    let facts = shared::PacketFacts {
+        scope: Some(scope),
+        addresses,
+    };
+    let transport = ip
+        .transport
+        .map(|transport| -> Result<Transport<'a>> {
+            Ok(Transport {
+                scope,
+                protocol: ip.protocol,
+                source: ip.source,
+                destination: ip.destination,
+                ports: transport.ports,
+                payload: transport.payload,
+                payload_offset: offset
+                    + u64::try_from(decoded.payload_offset() + transport.payload_offset)?,
+            })
+        })
+        .transpose()?;
+    Ok((transport, facts))
+}
+
+fn decode_truncated_tcp<'a>(
+    frame: &'a CapturedFrame,
+    offset: u64,
+    scope: i64,
+    protocol: u16,
+    network_offset: usize,
+    payload: &'a [u8],
+) -> Result<(Option<Transport<'a>>, shared::PacketFacts)> {
+    let parsed = if let Some((ip, transport, _)) =
+        l2_discovery::tcp_prefix_from_payload(protocol, payload)
+    {
+        Some((
+            ip.source,
+            ip.destination,
+            ip.protocol,
+            transport.ports,
+            transport.payload,
+            network_offset + transport.payload_offset,
+        ))
+    } else {
+        l2_discovery::truncated_tcp_tuple_from_payload(protocol, payload).map(|(ip, ports)| {
             (
                 ip.source,
                 ip.destination,
@@ -374,20 +390,30 @@ pub(super) fn transport<'a>(
                 &[][..],
                 frame.bytes().len(),
             )
-        } else {
-            return Ok(None);
-        };
-    let scope = scope_cache.retain(
-        connection,
-        &ForensicScope::from_network_frame(frame.metadata(), &decoded),
-    )?;
-    Ok(Some(Transport {
-        scope,
-        protocol,
-        source,
-        destination,
-        ports,
-        payload,
-        payload_offset: offset + u64::try_from(payload_offset)?,
-    }))
+        })
+    };
+    let Some((source, destination, protocol, ports, payload, payload_offset)) = parsed else {
+        return Ok((
+            None,
+            shared::PacketFacts {
+                scope: Some(scope),
+                addresses: None,
+            },
+        ));
+    };
+    Ok((
+        Some(Transport {
+            scope,
+            protocol,
+            source,
+            destination,
+            ports,
+            payload,
+            payload_offset: offset + u64::try_from(payload_offset)?,
+        }),
+        shared::PacketFacts {
+            scope: Some(scope),
+            addresses: Some([source, destination]),
+        },
+    ))
 }

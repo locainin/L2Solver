@@ -9,6 +9,10 @@ use std::{fs, io};
 
 mod reader;
 
+// Bounded streaming cleanup keeps an 8 KiB BufReader plus fixed-size decoded location fields
+const STREAM_BUFFER_BYTES: usize = 8 * 1024;
+const STREAM_READER_MEMORY_BYTES: u64 = 16 * 1024;
+
 struct CursorReference {
     directory: HeldDirectory,
     executor: Component,
@@ -28,14 +32,13 @@ fn read_reference(cache: &Cache, key: &str) -> Result<Option<CursorReference>> {
         return Ok(None);
     };
     let path_bytes = column_length(&connection, "executions", "relative_path", rowid)?;
-    let encoded_bytes = column_length(&connection, "executions", "envelope_json", rowid)?;
+    let _encoded_bytes = column_length(&connection, "executions", "envelope_json", rowid)?;
     if path_bytes == 0 || path_bytes > 256 {
         return Err(CacheError::CorruptCheckpoint);
     }
-    // Startup maintenance charges an attached budget without fixing an absent budget choice
-    let charge = memory::serialized_charge(encoded_bytes)?
+    // Streaming skips metadata without materializing envelope_json, so charge only bounded reader state
+    let charge = STREAM_READER_MEMORY_BYTES
         .checked_add(path_bytes)
-        .and_then(|bytes| bytes.checked_add(8 * 1024))
         .ok_or(CacheError::SizeOverflow)?;
     let admission = memory::reserve(cache.configured_memory_budget(), charge)?;
     let relative: String = connection.query_row(
@@ -45,7 +48,7 @@ fn read_reference(cache: &Cache, key: &str) -> Result<Option<CursorReference>> {
     )?;
     // The incremental column reader skips metadata without materializing its JSON values
     let input = connection.blob_open("main", "executions", "envelope_json", rowid, true)?;
-    let locations = reader::read(io::BufReader::with_capacity(8 * 1024, input))
+    let locations = reader::read(io::BufReader::with_capacity(STREAM_BUFFER_BYTES, input))
         .map_err(|_| CacheError::CorruptCheckpoint)?;
     let [graph, blobs, executor] = locations.components;
     if envelope_revision(locations.version, locations.revision).is_none()
@@ -139,5 +142,62 @@ fn remove_optional_file(directory: &HeldDirectory, name: &str) -> Result<()> {
         Ok(()) => Ok(()),
         Err(CacheError::Io(error)) if error.kind() == io::ErrorKind::NotFound => Ok(()),
         Err(error) => Err(error),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::job::{
+        Job, MemoryBudget,
+        cache::{ExecutionCheckpointLimits, SourceIdentity, StageKey},
+    };
+    use serde_json::json;
+    use std::io::Write;
+    use tempfile::tempdir;
+
+    #[test]
+    fn cleanup_reads_large_envelope_under_tight_streaming_memory_budget() -> Result<()> {
+        let dir = tempdir()?;
+        let cache_root = dir.path().join("cache");
+        let state_root = dir.path().join("state");
+        let cache = Cache::open_at(&cache_root, &state_root, 64 * 1024 * 1024)?;
+        let key = StageKey::new(
+            "cleanup-test",
+            1,
+            "alg",
+            &json!({}),
+            &SourceIdentity::from_sha256(crate::sha256(b"cleanup"))?,
+            &[],
+        )?;
+        let mut lease = cache.lease(&key)?;
+        let snapshot = Job::new("cleanup")
+            .snapshot()
+            .map_err(|_| CacheError::CorruptCheckpoint)?;
+        let limits = ExecutionCheckpointLimits {
+            max_encoded_bytes: 1024 * 1024,
+            max_executor_bytes: 1024 * 1024,
+            max_metadata_bytes: 512 * 1024,
+        };
+        let large_metadata = json!({ "padding": "x".repeat(128 * 1024) });
+        lease.save_active(&snapshot, limits, |writer| {
+            writer.graph.write_all(b"graph")?;
+            writer.blobs.write_all(b"blobs")?;
+            writer.executor.write_all(b"executor")?;
+            Ok(large_metadata.clone())
+        })?;
+        drop(lease);
+        drop(cache);
+
+        // 96 KiB covers 64 KiB startup maintenance plus 16 KiB streaming cleanup,
+        // while staying well below 2 * 128 KiB serialized envelope_json
+        let tight = Cache::open_at_with_memory_budget(
+            &cache_root,
+            &state_root,
+            64 * 1024 * 1024,
+            MemoryBudget::new(96 * 1024),
+        )?;
+        cleanup_cursor_debris(&tight, key.as_str())?;
+        Ok(())
     }
 }

@@ -4,10 +4,10 @@ use super::{
 };
 use crate::evidence::{Case, Edge, EvidenceStatus, Node, SourceRange};
 use serde::Serialize;
-use std::collections::{BTreeSet, HashMap};
+use std::collections::{BTreeSet, HashMap, HashSet};
 
 /// Evidence source for a VLAN filter match
-#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize)]
+#[derive(Clone, Copy, Debug, Eq, Hash, PartialEq, Serialize)]
 #[serde(rename_all = "snake_case")]
 pub enum VlanEvidenceSource {
     /// VLAN tag decoded directly from retained Ethernet bytes
@@ -17,7 +17,7 @@ pub enum VlanEvidenceSource {
 }
 
 /// One packet's evidence for a selected VLAN ID
-#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize)]
+#[derive(Clone, Copy, Debug, Eq, Hash, PartialEq, Serialize)]
 pub struct VlanEvidence {
     /// Original one-based packet record number
     pub packet_number: u64,
@@ -50,17 +50,40 @@ pub fn select(case: &Case, selector: &Selector) -> Vec<QueryMatch> {
     let facts = packet_facts(case);
     let packets = PacketIndex::new(&facts);
     let edge_index = edge_index(case);
+    let protocol = selector.protocol.as_deref().map(CompiledProtocol::parse);
     case.nodes()
         .iter()
         .filter_map(|node| {
             select_node(
                 node,
                 selector,
+                protocol,
                 &packets,
                 edge_index.get(&node.id).map_or(&[], Vec::as_slice),
             )
         })
         .collect()
+}
+
+#[derive(Clone, Copy)]
+enum CompiledProtocol<'a> {
+    Name(&'a str),
+    Number(u8),
+}
+
+impl<'a> CompiledProtocol<'a> {
+    fn parse(protocol: &'a str) -> Self {
+        protocol
+            .parse::<u8>()
+            .map_or(Self::Name(protocol), Self::Number)
+    }
+
+    fn matches(self, facts: &PacketFacts) -> bool {
+        match self {
+            Self::Name(name) => facts.protocol == Some(name),
+            Self::Number(number) => facts.protocol_number == Some(number),
+        }
+    }
 }
 
 struct PacketIndex<'a> {
@@ -123,6 +146,7 @@ fn edge_index(case: &Case) -> HashMap<u64, Vec<&Edge>> {
 fn select_node(
     node: &Node,
     selector: &Selector,
+    protocol: Option<CompiledProtocol<'_>>,
     packets: &PacketIndex<'_>,
     edges: &[&Edge],
 ) -> Option<QueryMatch> {
@@ -136,14 +160,16 @@ fn select_node(
     let mut statuses = Vec::new();
     let mut matched_packets = BTreeSet::new();
     let mut packet_ranges = Vec::new();
+    let mut seen_packet_ranges = HashSet::new();
     let mut vlan_evidence = Vec::new();
+    let mut seen_vlan = HashSet::new();
     for id in packets.supporting_nodes(node, edges) {
         if let Some(facts) = packets.nodes.get(&id)
-            && packet_matches(facts, selector)
+            && packet_matches(facts, selector, protocol)
         {
             matched_packets.insert(facts.packet_number);
-            extend_ranges(&mut packet_ranges, &facts.ranges);
-            record_vlan_evidence(&mut vlan_evidence, facts, selector);
+            extend_range_refs(&mut packet_ranges, &mut seen_packet_ranges, &facts.ranges);
+            record_vlan_evidence(&mut vlan_evidence, &mut seen_vlan, facts, selector);
         }
     }
     if selector.has_network_filter() && matched_packets.is_empty() {
@@ -160,48 +186,70 @@ fn select_node(
         return None;
     }
     let mut source_ranges = node.ranges.clone();
-    extend_ranges(&mut source_ranges, &packet_ranges);
+    let mut seen_source_ranges: HashSet<_> = node.ranges.iter().map(range_key).collect();
+    for range in packet_ranges {
+        if seen_source_ranges.insert(range_key(range)) {
+            source_ranges.push(range.clone());
+        }
+    }
     Some(QueryMatch {
         node_id: node.id,
         kind: node.kind.clone(),
         packet_numbers: matched_packets.into_iter().collect(),
         source_ranges,
-        statuses: statuses.into_iter().collect(),
+        statuses,
         vlan_evidence,
     })
 }
 
 fn record_vlan_evidence(
     evidence: &mut Vec<VlanEvidence>,
+    seen: &mut HashSet<VlanEvidence>,
     facts: &PacketFacts,
     selector: &Selector,
 ) {
     let Some(vlan_id) = selector.vlan else {
         return;
     };
-    let mut sources = Vec::new();
     if facts.vlan_ids.contains(&vlan_id) {
-        sources.push(VlanEvidenceSource::InBandBytes);
-    }
-    if facts.auxiliary_vlan_id == Some(vlan_id) {
-        sources.push(VlanEvidenceSource::CaptureParserMetadata);
-    }
-    for source in sources {
         let fact = VlanEvidence {
             packet_number: facts.packet_number,
             vlan_id,
-            source,
+            source: VlanEvidenceSource::InBandBytes,
         };
-        if !evidence.contains(&fact) {
+        if seen.insert(fact) {
+            evidence.push(fact);
+        }
+    }
+    if facts.auxiliary_vlan_id == Some(vlan_id) {
+        let fact = VlanEvidence {
+            packet_number: facts.packet_number,
+            vlan_id,
+            source: VlanEvidenceSource::CaptureParserMetadata,
+        };
+        if seen.insert(fact) {
             evidence.push(fact);
         }
     }
 }
 
-fn extend_ranges(target: &mut Vec<SourceRange>, source: &[SourceRange]) {
+const fn range_key(range: &SourceRange) -> (&str, Option<u64>, u64, u64) {
+    (
+        range.source.as_str(),
+        range.packet,
+        range.offset,
+        range.length,
+    )
+}
+
+fn extend_range_refs<'a>(
+    target: &mut Vec<&'a SourceRange>,
+    seen: &mut HashSet<(&'a str, Option<u64>, u64, u64)>,
+    source: &'a [SourceRange],
+) {
     for range in source {
-        if !target.contains(range) {
-            target.push(range.clone());
+        if seen.insert(range_key(range)) {
+            target.push(range);
         }
     }
 }
@@ -212,7 +260,11 @@ fn push_status(statuses: &mut Vec<EvidenceStatus>, status: EvidenceStatus) {
     }
 }
 
-fn packet_matches(facts: &PacketFacts, selector: &Selector) -> bool {
+fn packet_matches(
+    facts: &PacketFacts,
+    selector: &Selector,
+    protocol: Option<CompiledProtocol<'_>>,
+) -> bool {
     if selector
         .packet_range
         .is_some_and(|range| facts.packet_number < range.first || facts.packet_number > range.last)
@@ -250,12 +302,7 @@ fn packet_matches(facts: &PacketFacts, selector: &Selector) -> bool {
     {
         return false;
     }
-    if selector.protocol.as_deref().is_some_and(|protocol| {
-        protocol.parse::<u8>().map_or_else(
-            |_| facts.protocol != Some(protocol),
-            |number| facts.protocol_number != Some(number),
-        )
-    }) {
+    if protocol.is_some_and(|compiled| !compiled.matches(facts)) {
         return false;
     }
     if selector

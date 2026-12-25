@@ -74,16 +74,8 @@ impl IpCidr {
 }
 
 fn masked_v4(address: Ipv4Addr, prefix: u8) -> Ipv4Addr {
-    Ipv4Addr::from(masked_v4_bits(u32::from(address), prefix))
-}
-
-const fn masked_v4_bits(value: u32, prefix: u8) -> u32 {
-    if prefix == 0 {
-        return 0;
-    }
-    let prefix = u32::from_le_bytes([prefix, 0, 0, 0]);
-    let shift = 32 - prefix;
-    (value >> shift) << shift
+    let mask = u32::MAX.checked_shl(32 - u32::from(prefix)).unwrap_or(0);
+    Ipv4Addr::from(u32::from(address) & mask)
 }
 
 const fn masked(address: u128, prefix: u8, width: u8) -> u128 {

@@ -58,7 +58,6 @@ impl Journal {
         )?;
         super::configure(&staged_database, options)?;
         migrate_schema(&staged_database, version, options.max_entry_bytes)?;
-        staged_database.pragma_update(None, "user_version", super::VERSION)?;
         drop(staged_database);
 
         let migrated = Self::open_readonly(staging_path, options)?;
@@ -115,11 +114,7 @@ fn migrate_schema(connection: &Connection, version: u32, budget: usize) -> Resul
              binding_origin TEXT NOT NULL CHECK(binding_origin IN ('recorded','legacy_unverified'))
          ) STRICT;",
     )?;
-    if version == 1 {
-        migrate_v1_checks(&transaction, budget)?;
-    } else {
-        migrate_v2_checks(&transaction, budget)?;
-    }
+    migrate_checks(&transaction, version, budget)?;
     transaction.execute_batch(
         "DROP TABLE checks_before_migration;
          CREATE INDEX checks_hypothesis_order ON checks(hypothesis,id);
@@ -139,77 +134,64 @@ fn migrate_schema(connection: &Connection, version: u32, budget: usize) -> Resul
          ) STRICT;",
     )?;
     transaction.execute(super::CHECK_IDENTITY_INDEX_SQL, [])?;
+    transaction.execute(super::EVENT_RECEIPTS_INDEX_SQL, [])?;
     transaction.pragma_update(None, "user_version", super::VERSION)?;
     transaction.commit()?;
     Ok(())
 }
 
-fn migrate_v1_checks(transaction: &rusqlite::Transaction<'_>, budget: usize) -> Result<()> {
-    {
-        let mut statement = transaction.prepare(
-            "SELECT id,length(CAST(hypothesis AS BLOB)),hypothesis,length(CAST(value AS BLOB)),value,length(CAST(evidence AS BLOB)),evidence FROM checks_before_migration ORDER BY id",
-        )?;
-        let mut rows = statement.query([])?;
-        while let Some(row) = rows.next()? {
-            let id: u64 = row.get(0)?;
-            let hypothesis = super::required_sha256(row, 1, 2, "legacy check hypothesis")?;
-            let value_length: u64 = row.get(3)?;
-            if value_length > u64::try_from(budget)? {
-                return Err(invalid(
-                    "legacy check exceeds the migration metadata budget",
-                ));
-            }
-            let value: String = row.get(4)?;
-            let evidence = super::required_sha256(row, 5, 6, "legacy check evidence")?;
-            let identity = checks::identity(&hypothesis, value.as_bytes(), &evidence)?;
-            checks::decode(
-                id,
-                &hypothesis,
-                identity.clone(),
-                value.clone(),
-                evidence.clone(),
-                "legacy_unverified",
-            )?;
-            transaction.execute(
-                "INSERT INTO checks(id,hypothesis,identity,value,evidence,binding_origin) VALUES(?1,?2,?3,?4,?5,'legacy_unverified')",
-                rusqlite::params![id, hypothesis, identity, value, evidence],
-            )?;
-        }
-    }
-    Ok(())
-}
-
-fn migrate_v2_checks(transaction: &rusqlite::Transaction<'_>, budget: usize) -> Result<()> {
-    {
-        let mut statement = transaction.prepare(
+fn migrate_checks(
+    transaction: &rusqlite::Transaction<'_>,
+    version: u32,
+    budget: usize,
+) -> Result<()> {
+    let (query, binding_origin) = if version == 1 {
+        (
+            "SELECT id,length(CAST(hypothesis AS BLOB)),hypothesis,NULL,NULL,length(CAST(value AS BLOB)),value,length(CAST(evidence AS BLOB)),evidence FROM checks_before_migration ORDER BY id",
+            "legacy_unverified",
+        )
+    } else {
+        (
             "SELECT id,length(CAST(hypothesis AS BLOB)),hypothesis,length(CAST(identity AS BLOB)),identity,length(CAST(value AS BLOB)),value,length(CAST(evidence AS BLOB)),evidence FROM checks_before_migration ORDER BY id",
-        )?;
-        let mut rows = statement.query([])?;
-        while let Some(row) = rows.next()? {
-            let id: u64 = row.get(0)?;
-            let hypothesis = super::required_sha256(row, 1, 2, "legacy check hypothesis")?;
-            let identity = super::required_sha256(row, 3, 4, "legacy check identity")?;
-            let value_length: u64 = row.get(5)?;
-            if value_length > u64::try_from(budget)? {
-                return Err(invalid(
-                    "legacy check exceeds the migration metadata budget",
-                ));
-            }
-            let value: String = row.get(6)?;
-            let evidence = super::required_sha256(row, 7, 8, "legacy check evidence")?;
-            checks::decode(
-                id,
-                &hypothesis,
-                identity.clone(),
-                value.clone(),
-                evidence.clone(),
-                "recorded",
-            )?;
-            transaction.execute(
-                "INSERT INTO checks(id,hypothesis,identity,value,evidence,binding_origin) VALUES(?1,?2,?3,?4,?5,'recorded')",
-                rusqlite::params![id, hypothesis, identity, value, evidence],
-            )?;
+            "recorded",
+        )
+    };
+    let mut statement = transaction.prepare(query)?;
+    let mut insert = transaction.prepare(
+        "INSERT INTO checks(id,hypothesis,identity,value,evidence,binding_origin) VALUES(?1,?2,?3,?4,?5,?6)",
+    )?;
+    let mut rows = statement.query([])?;
+    while let Some(row) = rows.next()? {
+        let id: u64 = row.get(0)?;
+        let hypothesis = super::required_sha256(row, 1, 2, "legacy check hypothesis")?;
+        if row.get::<_, u64>(5)? > u64::try_from(budget)? {
+            return Err(invalid(
+                "legacy check exceeds the migration metadata budget",
+            ));
         }
+        let value: String = row.get(6)?;
+        let evidence = super::required_sha256(row, 7, 8, "legacy check evidence")?;
+        let identity = if version == 1 {
+            checks::identity(&hypothesis, value.as_bytes(), &evidence)?
+        } else {
+            super::required_sha256(row, 3, 4, "legacy check identity")?
+        };
+        checks::decode(
+            id,
+            &hypothesis,
+            identity.clone(),
+            value.clone(),
+            evidence.clone(),
+            binding_origin,
+        )?;
+        insert.execute(rusqlite::params![
+            id,
+            hypothesis,
+            identity,
+            value,
+            evidence,
+            binding_origin
+        ])?;
     }
     Ok(())
 }

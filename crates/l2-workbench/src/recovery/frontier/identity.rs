@@ -33,21 +33,12 @@ pub(super) fn candidate_identity(
     })
 }
 
-pub(super) fn candidate_work_identity(
-    inputs: &[RecoveryInput],
-    task: &RecoveryTask,
-) -> Result<(String, String), RecoveryError> {
-    let input_key = case_refs::input_key(inputs, task_has_origin_context(task))?;
-    let task_bytes = task_identity_bytes(task)?;
-    Ok((input_key, sha256(&task_bytes.canonical_bytes)))
-}
-
 fn task_identity_bytes(task: &RecoveryTask) -> Result<TaskIdentityEncoding, RecoveryError> {
     validate_task_identity(task)?;
     let (canonical_bytes, retained_bytes) = if let RecoveryTask::Transform(_) = task {
-        let retained_bytes = serde_json::to_vec(task)
-            .map_err(|_| RecoveryError::IdentityEncoding)?
-            .len();
+        let mut counter = crate::serialization::CountWriter::new(usize::MAX);
+        serde_json::to_writer(&mut counter, task).map_err(|_| RecoveryError::IdentityEncoding)?;
+        let retained_bytes = counter.written();
         let canonical_bytes =
             serde_json::to_vec(&TaskIdentity(task)).map_err(|_| RecoveryError::IdentityEncoding)?;
         (canonical_bytes, retained_bytes)

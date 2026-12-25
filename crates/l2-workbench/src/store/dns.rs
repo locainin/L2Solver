@@ -172,7 +172,7 @@ impl Store {
     ) -> Result<()> {
         // Drive exact scoped endpoint-pair probes instead of scanning shared requester fanout
         // The outer grouping merges the two branches when requester and answer are equal
-        let mut statement = self.connection.prepare(RELATIONSHIP_QUERY)?;
+        let mut statement = self.connection.prepare_cached(RELATIONSHIP_QUERY)?;
         let mut rows = statement.query([maximum.map(i64::try_from).transpose()?.unwrap_or(-1)])?;
         while let Some(row) = rows.next()? {
             let source_id: String = row.get(0)?;

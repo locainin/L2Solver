@@ -106,7 +106,7 @@ pub struct ToolReceiptSummary {
 }
 
 /// A source-scoped observation with its original record order and exact clock
-#[derive(Clone, Debug, Serialize, Deserialize)]
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Event {
     pub source: String,

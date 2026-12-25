@@ -21,8 +21,9 @@ use crate::store::paths;
 pub use chain_deadline::ChainDeadline;
 pub(crate) use events::validate_event;
 use log::{
-    APPLICATION_ID, CHECK_IDENTITY_INDEX_SQL, VERSION, base_case_sha256, bounded_text, configure,
-    encode_metadata, invalid, optional_sha256, required_sha256, validate_options,
+    APPLICATION_ID, CHECK_IDENTITY_INDEX_SQL, EVENT_RECEIPTS_INDEX_SQL, VERSION, base_case_sha256,
+    bounded_text, configure, encode_metadata, invalid, optional_sha256, required_sha256,
+    validate_options,
 };
 pub use log::{Journal, Result};
 pub use model::{

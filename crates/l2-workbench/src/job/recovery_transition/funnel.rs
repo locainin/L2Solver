@@ -9,7 +9,7 @@ use serde::{
     Deserialize, Deserializer, Serialize, Serializer, de,
     ser::{SerializeSeq, SerializeStruct},
 };
-use std::{fmt, marker::PhantomData, sync::Arc};
+use std::sync::Arc;
 
 pub(in crate::job) const MAX_COHORTS: usize = 64;
 const MAX_SESSIONS: usize = 128;
@@ -23,6 +23,7 @@ pub(in crate::job) const fn cohort_capacity_charge() -> usize {
         + MAX_SESSIONS * std::mem::size_of::<u64>()
         + MAX_RECOVERY_FUNNEL_INPUTS * std::mem::size_of::<RecoveryFunnelInput>()
         + MAX_HYPOTHESES * std::mem::size_of::<Hypothesis>()
+        + MAX_HYPOTHESES * std::mem::size_of::<u64>()
         + RecoveryTransitionStage::ALL.len()
             * (std::mem::size_of::<StageView>() + 4 * std::mem::size_of::<NoSurvivorReason>()))
 }
@@ -257,8 +258,9 @@ impl Serialize for FunnelView<'_> {
                         && self.publication_incomplete),
             })
             .collect::<Vec<_>>();
-        for cohort in cohorts {
-            for (total, stage) in totals.iter_mut().zip(cohort.stages()) {
+        let cohort_stages: Vec<Vec<StageView>> = cohorts.iter().map(Cohort::stages).collect();
+        for stages in &cohort_stages {
+            for (total, stage) in totals.iter_mut().zip(stages) {
                 total.observed_cohorts += usize::from(stage.observed_candidates > 0);
                 total.cohorts_with_survivors += usize::from(stage.candidates_with_survivors > 0);
                 total.cohorts_with_rejections += usize::from(stage.rejected_candidates > 0);
@@ -270,11 +272,31 @@ impl Serialize for FunnelView<'_> {
             }
         }
         let mut state = serializer.serialize_struct("Funnel", 4)?;
-        state.serialize_field("cohorts", cohorts)?;
+        state.serialize_field("cohorts", &SerializedCohorts(cohorts, &cohort_stages))?;
         state.serialize_field("funnel_omitted_events", &omitted_events)?;
         state.serialize_field("funnel_omission_reasons", &funnel.omission_reasons)?;
         state.serialize_field("funnel_stages", &totals)?;
         state.end()
+    }
+}
+
+struct SerializedCohorts<'a>(&'a [Cohort], &'a [Vec<StageView>]);
+
+impl Serialize for SerializedCohorts<'_> {
+    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        let mut sequence = serializer.serialize_seq(Some(self.0.len()))?;
+        for (cohort, stages) in self.0.iter().zip(self.1) {
+            sequence.serialize_element(&SerializedCohort(cohort, stages))?;
+        }
+        sequence.end()
+    }
+}
+
+struct SerializedCohort<'a>(&'a Cohort, &'a [StageView]);
+
+impl Serialize for SerializedCohort<'_> {
+    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        serialize_cohort_with_stages(self.0, self.1, serializer, false)
     }
 }
 
@@ -330,6 +352,8 @@ pub(super) struct Cohort {
     sessions: Vec<u64>,
     inputs: Vec<RecoveryFunnelInput>,
     hypotheses: Vec<Hypothesis>,
+    // Sorted deduplicated index of hypotheses' candidate_index values for O(log H) matching
+    candidate_indices: Vec<u64>,
     input_limit_reached: bool,
     hypothesis_limit_reached: bool,
     admission_omissions: AdmissionOmissions,
@@ -423,6 +447,7 @@ impl Cohort {
             sessions: Vec::new(),
             inputs: Vec::new(),
             hypotheses: Vec::new(),
+            candidate_indices: Vec::new(),
             input_limit_reached: false,
             hypothesis_limit_reached: false,
             admission_omissions: AdmissionOmissions {
@@ -473,24 +498,32 @@ impl Cohort {
         validated_artifact_sha256: Option<[u8; 32]>,
     ) {
         let mask = outcome_mask(outcome);
-        if let Some(existing) = self.hypotheses.iter_mut().find(|item| {
-            item.stage == stage
-                && item.input_batch_sha256 == sample.input_batch_sha256
-                && item.task_sha256 == sample.task_sha256
-        }) {
+        let stage_start = self.hypotheses.partition_point(|item| item.stage < stage);
+        if let Some(existing) = self
+            .hypotheses
+            .get_mut(stage_start..)
+            .into_iter()
+            .flatten()
+            .take_while(|item| item.stage == stage)
+            .find(|item| {
+                item.input_batch_sha256 == sample.input_batch_sha256
+                    && item.task_sha256 == sample.task_sha256
+            })
+        {
             existing.outcomes |= mask;
             existing.evidence_node_id =
                 least_available(existing.evidence_node_id, sample.evidence_node_id);
-            existing.validated_artifact_sha256 = existing
-                .validated_artifact_sha256
-                .or(validated_artifact_sha256);
+            existing.validated_artifact_sha256 = least_available(
+                existing.validated_artifact_sha256,
+                validated_artifact_sha256,
+            );
             return;
         }
         if self.hypotheses.len() >= MAX_HYPOTHESES {
             self.hypothesis_limit_reached = true;
             return;
         }
-        self.hypotheses.push(Hypothesis {
+        let hypothesis = Hypothesis {
             stage,
             candidate_index: sample.candidate_index,
             input_batch_sha256: sample.input_batch_sha256,
@@ -499,20 +532,30 @@ impl Cohort {
             validated_artifact_sha256,
             outcomes: mask,
             evidence_node_id: sample.evidence_node_id,
-        });
-        self.hypotheses.sort_unstable();
+        };
+        let insert_at = self
+            .hypotheses
+            .binary_search(&hypothesis)
+            .unwrap_or_else(|i| i);
+        self.hypotheses.insert(insert_at, hypothesis);
+        insert_bounded(
+            &mut self.candidate_indices,
+            sample.candidate_index,
+            MAX_HYPOTHESES,
+        );
     }
 
     fn matches(&self, event: &RecoveryFunnelEvent<'_>) -> bool {
         (event.attribution == RecoveryFunnelAttribution::CandidateAndParents
-            && self.hypotheses.iter().any(|item| {
-                item.candidate_index == event.candidate.candidate_index
-                    || event
-                        .parent_candidates
-                        .iter()
-                        .take(MAX_RECOVERY_FUNNEL_INPUTS)
-                        .any(|parent| *parent == item.candidate_index)
-            }))
+            && (self
+                .candidate_indices
+                .binary_search(&event.candidate.candidate_index)
+                .is_ok()
+                || event
+                    .parent_candidates
+                    .iter()
+                    .take(MAX_RECOVERY_FUNNEL_INPUTS)
+                    .any(|parent| self.candidate_indices.binary_search(parent).is_ok())))
             || event
                 .input_nodes
                 .iter()
@@ -659,9 +702,18 @@ fn serialize_cohort<S: Serializer>(
     serializer: S,
     compact: bool,
 ) -> Result<S::Ok, S::Error> {
+    let stages = cohort.stages();
+    serialize_cohort_with_stages(cohort, &stages, serializer, compact)
+}
+
+fn serialize_cohort_with_stages<S: Serializer>(
+    cohort: &Cohort,
+    stages: &[StageView],
+    serializer: S,
+    compact: bool,
+) -> Result<S::Ok, S::Error> {
     #[derive(Serialize)]
     struct Digest<'a>(#[serde(with = "digest")] &'a [u8; 32]);
-    let stages = cohort.stages();
     let last_viable = stages
         .iter()
         .rev()
@@ -685,7 +737,7 @@ fn serialize_cohort<S: Serializer>(
     state.serialize_field("source_sha256", &Digest(&cohort.identity.source_sha256))?;
     state.serialize_field("cohort_sha256", &Digest(&cohort.identity.cohort_sha256))?;
     state.serialize_field("sessions", &cohort.sessions)?;
-    state.serialize_field("stages", &stages)?;
+    state.serialize_field("stages", stages)?;
     state.serialize_field("last_viable_stage", &last_viable)?;
     state.serialize_field(
         "input_limit_reached",
@@ -803,6 +855,7 @@ impl<'de> Deserialize<'de> for Cohort {
         {
             return Err(de::Error::custom("invalid recovery funnel cohort"));
         }
+        let candidate_indices = unique_candidate_indices(&wire.hypotheses);
         Ok(Self {
             identity: RecoveryFunnelIdentity {
                 source_sha256: wire.source_sha256,
@@ -811,12 +864,20 @@ impl<'de> Deserialize<'de> for Cohort {
             sessions: wire.sessions,
             inputs: wire.input_links,
             hypotheses: wire.hypotheses,
+            candidate_indices,
             input_limit_reached: wire.input_limit_reached,
             hypothesis_limit_reached: wire.hypothesis_limit_reached,
             admission_omissions: wire.admission_omissions,
             checkpoint,
         })
     }
+}
+
+fn unique_candidate_indices(hypotheses: &[Hypothesis]) -> Vec<u64> {
+    let mut indices: Vec<u64> = hypotheses.iter().map(|item| item.candidate_index).collect();
+    indices.sort_unstable();
+    indices.dedup();
+    indices
 }
 
 impl Funnel {
@@ -864,6 +925,7 @@ impl Funnel {
     }
 
     pub(super) fn compact_checkpoint(&mut self) {
+        self.thaw(MAX_COHORTS, MAX_COHORTS);
         for cohort in &mut self.cohorts {
             let stages = cohort.stages();
             let (omitted_input_links, omitted_hypotheses) = cohort.checkpoint_omissions();
@@ -871,6 +933,7 @@ impl Funnel {
             cohort.hypothesis_limit_reached |= omitted_hypotheses > 0;
             cohort.inputs = Vec::new();
             cohort.hypotheses = Vec::new();
+            cohort.candidate_indices = Vec::new();
             cohort.checkpoint = Some(CheckpointBaseline {
                 stages,
                 omitted_input_links,
@@ -880,8 +943,9 @@ impl Funnel {
     }
 
     pub(super) fn omit_cohorts(&mut self, reason: FunnelOmissionReason) {
-        let count = u64::try_from(self.cohorts.len()).unwrap_or(u64::MAX);
+        let count = u64::try_from(self.cohorts().len()).unwrap_or(u64::MAX);
         self.cohorts = Vec::new();
+        self.frozen = None;
         self.omit(reason, count);
     }
 
@@ -1086,6 +1150,7 @@ impl Funnel {
     }
 
     pub(super) fn merge(&mut self, other: Self) {
+        self.thaw(MAX_COHORTS, MAX_COHORTS);
         let mut other = other;
         other.thaw(MAX_COHORTS, MAX_COHORTS);
         self.omission_reasons.merge(other.omission_reasons);
@@ -1095,67 +1160,9 @@ impl Funnel {
                 .binary_search_by_key(&incoming.identity, |cohort| cohort.identity)
             {
                 Ok(index) => {
-                    let Some(current) = self.cohorts.get_mut(index) else {
-                        continue;
-                    };
-                    if let Some(incoming_checkpoint) = incoming.checkpoint {
-                        if let Some(existing) = &mut current.checkpoint {
-                            for (row, previous) in
-                                existing.stages.iter_mut().zip(&incoming_checkpoint.stages)
-                            {
-                                row.include_baseline(previous);
-                            }
-                            existing.omitted_input_links = existing
-                                .omitted_input_links
-                                .saturating_add(incoming_checkpoint.omitted_input_links);
-                            existing.omitted_hypotheses = existing
-                                .omitted_hypotheses
-                                .saturating_add(incoming_checkpoint.omitted_hypotheses);
-                        } else {
-                            current.checkpoint = Some(incoming_checkpoint);
-                        }
+                    if let Some(current) = self.cohorts.get_mut(index) {
+                        current.merge_from(incoming);
                     }
-                    current.input_limit_reached |= incoming.input_limit_reached;
-                    current.hypothesis_limit_reached |= incoming.hypothesis_limit_reached;
-                    current.admission_omissions.resource_exhausted |=
-                        incoming.admission_omissions.resource_exhausted;
-                    current.admission_omissions.cycle_skipped |=
-                        incoming.admission_omissions.cycle_skipped;
-                    for session in incoming.sessions {
-                        current.input_limit_reached |=
-                            !insert_bounded(&mut current.sessions, session, MAX_SESSIONS);
-                    }
-                    for input in incoming.inputs {
-                        if current
-                            .sessions
-                            .binary_search(&input.session_node_id)
-                            .is_err()
-                        {
-                            current.input_limit_reached = true;
-                            continue;
-                        }
-                        current.input_limit_reached |=
-                            !insert_bounded(&mut current.inputs, input, MAX_RECOVERY_FUNNEL_INPUTS);
-                    }
-                    for item in incoming.hypotheses {
-                        if let Some(existing) = current.hypotheses.iter_mut().find(|existing| {
-                            existing.stage == item.stage
-                                && existing.input_batch_sha256 == item.input_batch_sha256
-                                && existing.task_sha256 == item.task_sha256
-                        }) {
-                            existing.outcomes |= item.outcomes;
-                            existing.validated_artifact_sha256 = existing
-                                .validated_artifact_sha256
-                                .or(item.validated_artifact_sha256);
-                            existing.evidence_node_id =
-                                least_available(existing.evidence_node_id, item.evidence_node_id);
-                        } else if current.hypotheses.len() < MAX_HYPOTHESES {
-                            current.hypotheses.push(item);
-                        } else {
-                            current.hypothesis_limit_reached = true;
-                        }
-                    }
-                    current.hypotheses.sort_unstable();
                 }
                 Err(index) if self.cohorts.len() < MAX_COHORTS => {
                     self.cohorts.insert(index, incoming);
@@ -1163,6 +1170,64 @@ impl Funnel {
                 Err(_) => self.omit(FunnelOmissionReason::CohortLimit, 1),
             }
         }
+    }
+}
+
+impl Cohort {
+    fn merge_from(&mut self, incoming: Self) {
+        if let Some(incoming_checkpoint) = incoming.checkpoint {
+            if let Some(existing) = &mut self.checkpoint {
+                for (row, previous) in existing.stages.iter_mut().zip(&incoming_checkpoint.stages) {
+                    row.include_baseline(previous);
+                }
+                existing.omitted_input_links = existing
+                    .omitted_input_links
+                    .saturating_add(incoming_checkpoint.omitted_input_links);
+                existing.omitted_hypotheses = existing
+                    .omitted_hypotheses
+                    .saturating_add(incoming_checkpoint.omitted_hypotheses);
+            } else {
+                self.checkpoint = Some(incoming_checkpoint);
+            }
+        }
+        self.input_limit_reached |= incoming.input_limit_reached;
+        self.hypothesis_limit_reached |= incoming.hypothesis_limit_reached;
+        self.admission_omissions.resource_exhausted |=
+            incoming.admission_omissions.resource_exhausted;
+        self.admission_omissions.cycle_skipped |= incoming.admission_omissions.cycle_skipped;
+        for session in incoming.sessions {
+            self.input_limit_reached |= !insert_bounded(&mut self.sessions, session, MAX_SESSIONS);
+        }
+        for input in incoming.inputs {
+            if self.sessions.binary_search(&input.session_node_id).is_err() {
+                self.input_limit_reached = true;
+                continue;
+            }
+            self.input_limit_reached |=
+                !insert_bounded(&mut self.inputs, input, MAX_RECOVERY_FUNNEL_INPUTS);
+        }
+        for item in incoming.hypotheses {
+            if let Some(existing) = self.hypotheses.iter_mut().find(|existing| {
+                existing.stage == item.stage
+                    && existing.input_batch_sha256 == item.input_batch_sha256
+                    && existing.task_sha256 == item.task_sha256
+            }) {
+                existing.outcomes |= item.outcomes;
+                existing.validated_artifact_sha256 = least_available(
+                    existing.validated_artifact_sha256,
+                    item.validated_artifact_sha256,
+                );
+                existing.evidence_node_id =
+                    least_available(existing.evidence_node_id, item.evidence_node_id);
+            } else if self.hypotheses.len() < MAX_HYPOTHESES {
+                let candidate_index = item.candidate_index;
+                self.hypotheses.push(item);
+                insert_bounded(&mut self.candidate_indices, candidate_index, MAX_HYPOTHESES);
+            } else {
+                self.hypothesis_limit_reached = true;
+            }
+        }
+        self.hypotheses.sort_unstable();
     }
 }
 
@@ -1183,7 +1248,7 @@ fn strictly_ordered<T: Ord>(values: &[T]) -> bool {
         .all(|pair| matches!(pair, [left, right] if left < right))
 }
 
-fn least_available(left: Option<u64>, right: Option<u64>) -> Option<u64> {
+fn least_available<T: Ord>(left: Option<T>, right: Option<T>) -> Option<T> {
     match (left, right) {
         (Some(left), Some(right)) => Some(left.min(right)),
         (Some(value), None) | (None, Some(value)) => Some(value),
@@ -1332,28 +1397,122 @@ fn bounded_no_survivor_reasons<'de, D: Deserializer<'de>>(
 fn bounded_vec<'de, D: Deserializer<'de>, T: Deserialize<'de>, const MAX: usize>(
     deserializer: D,
 ) -> Result<Vec<T>, D::Error> {
-    struct Bounded<T, const N: usize>(PhantomData<T>);
-    impl<'de, T: Deserialize<'de>, const N: usize> de::Visitor<'de> for Bounded<T, N> {
-        type Value = Vec<T>;
-        fn expecting(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
-            write!(formatter, "at most {N} entries")
-        }
-        fn visit_seq<A: de::SeqAccess<'de>>(self, mut sequence: A) -> Result<Vec<T>, A::Error> {
-            let mut values = Vec::new();
-            values
-                .try_reserve(sequence.size_hint().unwrap_or_default().min(N))
-                .map_err(de::Error::custom)?;
-            while values.len() < N {
-                let Some(value) = sequence.next_element()? else {
-                    return Ok(values);
-                };
-                values.push(value);
-            }
-            if sequence.next_element::<de::IgnoredAny>()?.is_some() {
-                return Err(de::Error::custom("recovery funnel limit exceeded"));
-            }
-            Ok(values)
+    crate::job::deserialize_bounded_vec::<D, T, MAX>(deserializer, "recovery funnel limit exceeded")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn sample_identity(byte: u8) -> RecoveryFunnelIdentity {
+        RecoveryFunnelIdentity {
+            source_sha256: [byte; 32],
+            cohort_sha256: [byte.wrapping_add(1); 32],
         }
     }
-    deserializer.deserialize_seq(Bounded::<T, MAX>(PhantomData))
+
+    fn sample_candidate(index: u64, batch: u8, task: u8) -> RecoveryCandidateSample {
+        RecoveryCandidateSample {
+            candidate_index: index,
+            input_node_id: 1,
+            input_blob_sha256: [batch; 32],
+            input_batch_sha256: [batch; 32],
+            task_sha256: [task; 32],
+            source_range: None,
+            input_count: 1,
+            evidence_node_id: Some(index),
+        }
+    }
+
+    #[test]
+    fn frozen_funnel_respects_merge_compact_and_omit() {
+        let mut left = Funnel::default();
+        left.register(RecoveryFunnelRegistration {
+            identity: sample_identity(1),
+            inputs: &[RecoveryFunnelInput {
+                node_id: 10,
+                session_node_id: 20,
+            }],
+            total_inputs: 1,
+            admission: RecoveryFunnelAdmission::Admitted(&sample_candidate(1, 1, 1)),
+        });
+        left.freeze(None);
+
+        // Merging into a frozen funnel preserves existing frozen cohorts
+        let mut right = Funnel::default();
+        right.register(RecoveryFunnelRegistration {
+            identity: sample_identity(2),
+            inputs: &[RecoveryFunnelInput {
+                node_id: 30,
+                session_node_id: 40,
+            }],
+            total_inputs: 1,
+            admission: RecoveryFunnelAdmission::Admitted(&sample_candidate(2, 2, 2)),
+        });
+        left.merge(right);
+        assert_eq!(left.cohorts().len(), 2);
+
+        // Compacting a frozen funnel compacts its frozen cohorts
+        let mut compacted = left.clone();
+        compacted.freeze(None);
+        compacted.compact_checkpoint();
+        assert_eq!(compacted.cohorts().len(), 2);
+        assert!(
+            compacted
+                .cohorts()
+                .iter()
+                .all(|cohort| cohort.checkpoint.is_some() && cohort.hypotheses.is_empty())
+        );
+
+        // Omitting a frozen funnel clears frozen cohorts and counts them
+        let mut omitted = left;
+        omitted.freeze(None);
+        omitted.omit_cohorts(FunnelOmissionReason::CheckpointSize);
+        assert_eq!(omitted.cohorts(), []);
+        assert_eq!(omitted.omission_reasons.checkpoint_size, 2);
+    }
+
+    #[test]
+    fn validated_artifact_sha256_is_order_independent() {
+        let candidate = sample_candidate(7, 3, 4);
+        let small = [0x11; 32];
+        let large = [0xee; 32];
+
+        let mut forward = Cohort::new(sample_identity(1));
+        forward.record(
+            RecoveryTransitionStage::Validation,
+            RecoveryTransitionOutcome::Validated,
+            candidate,
+            Some(small),
+        );
+        forward.record(
+            RecoveryTransitionStage::Validation,
+            RecoveryTransitionOutcome::Validated,
+            candidate,
+            Some(large),
+        );
+
+        let mut reverse = Cohort::new(sample_identity(1));
+        reverse.record(
+            RecoveryTransitionStage::Validation,
+            RecoveryTransitionOutcome::Validated,
+            candidate,
+            Some(large),
+        );
+        reverse.record(
+            RecoveryTransitionStage::Validation,
+            RecoveryTransitionOutcome::Validated,
+            candidate,
+            Some(small),
+        );
+
+        assert_eq!(forward.hypotheses, reverse.hypotheses);
+        assert_eq!(
+            forward
+                .hypotheses
+                .first()
+                .and_then(|item| item.validated_artifact_sha256),
+            Some(small)
+        );
+    }
 }

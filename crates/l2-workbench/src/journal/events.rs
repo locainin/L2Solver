@@ -66,13 +66,7 @@ impl Journal {
                 let Some(p) = by_record.get(&(source, packet)) else {
                     continue;
                 };
-                let scope = serde_json::to_string(&p.scope)?;
-                let clock = p.timestamp.as_ref().map(|t| {
-                    format!(
-                        "{source}:{scope}:{}:{}:{}:{}",
-                        t.radix, t.exponent, t.offset_seconds, t.source
-                    )
-                });
+                let (scope, clock) = scope_and_clock(source, p)?;
                 // One graph observation may have several witnesses; its last witness orders the completed observation
                 insert_event(
                     &tx,
@@ -131,7 +125,9 @@ pub(super) fn insert_event(
     validate_event(event)?;
     let value = String::from_utf8(super::encode_metadata(event, budget)?)?;
     let identity = crate::sha256(value.as_bytes());
-    connection.execute("INSERT OR IGNORE INTO events(identity,source,scope,packet,kind,actor,peer,value) VALUES(?1,?2,?3,?4,?5,?6,?7,?8)",params![identity,event.source,event.scope,event.packet,event.kind,event.actor,event.peer,value])?;
+    connection
+        .prepare_cached("INSERT OR IGNORE INTO events(identity,source,scope,packet,kind,actor,peer,value) VALUES(?1,?2,?3,?4,?5,?6,?7,?8)")?
+        .execute(params![identity,event.source,event.scope,event.packet,event.kind,event.actor,event.peer,value])?;
     Ok(identity)
 }
 
@@ -157,17 +153,25 @@ pub fn validate_event(event: &Event) -> Result<()> {
     Ok(())
 }
 
-fn packet_event(p: &crate::query::packet::PacketFacts) -> Result<Option<Event>> {
-    let Some(source) = &p.source_id else {
-        return Ok(None);
-    };
-    let scope = serde_json::to_string(&p.scope)?;
-    let clock = p.timestamp.as_ref().map(|t| {
+fn scope_and_clock(
+    source: &str,
+    facts: &crate::query::packet::PacketFacts,
+) -> Result<(String, Option<String>)> {
+    let scope = serde_json::to_string(&facts.scope)?;
+    let clock = facts.timestamp.as_ref().map(|t| {
         format!(
             "{source}:{scope}:{}:{}:{}:{}",
             t.radix, t.exponent, t.offset_seconds, t.source
         )
     });
+    Ok((scope, clock))
+}
+
+fn packet_event(p: &crate::query::packet::PacketFacts) -> Result<Option<Event>> {
+    let Some(source) = &p.source_id else {
+        return Ok(None);
+    };
+    let (scope, clock) = scope_and_clock(source, p)?;
     Ok(Some(Event {
         source: source.clone(),
         scope,

@@ -442,68 +442,128 @@ impl Lease {
         let memory_budget = self.cache.memory_budget();
         let mut connection = database::open_connection(&self.cache.inner.state_root)?;
         let transaction = connection.transaction()?;
-        let rowid = transaction
-            .query_row(
-                "SELECT rowid FROM executions WHERE key = ?1",
-                [self.key.as_str()],
-                |row| row.get::<_, i64>(0),
-            )
-            .optional()?;
-        let Some(rowid) = rowid else {
+        let Some(loaded) = load_validated_envelope(
+            &transaction,
+            self.key.as_str(),
+            limits,
+            memory_budget,
+            true,
+            corrupt,
+        )?
+        else {
             return Ok(None);
         };
-        let path_len = column_length(&transaction, "executions", "relative_path", rowid)?;
-        let envelope_size = column_length(&transaction, "executions", "envelope_json", rowid)?;
-        if path_len == 0
-            || path_len > u64::try_from(MAX_RELATIVE_PATH_BYTES).map_err(|_| corrupt())?
-            || envelope_size > limits.max_metadata_bytes
-        {
-            return Err(corrupt());
-        }
-        // Admit the retained decoded envelope and temporary strings before retrieving either
-        let retained = memory::reserve(memory_budget, memory::metadata_charge(envelope_size)?)?;
-        let transient_bytes = memory::serialized_charge(envelope_size)?
-            .checked_add(path_len.checked_mul(2).ok_or(CacheError::SizeOverflow)?)
-            .ok_or(CacheError::SizeOverflow)?;
-        let transient = memory::reserve(memory_budget, transient_bytes)?;
         let scratch = memory::reserve(memory_budget, HASH_MEMORY_BYTES)?;
-        let (relative, json, recorded_bytes): (String, String, i64) = transaction.query_row(
-            "SELECT relative_path, envelope_json, bytes FROM executions WHERE rowid = ?1",
-            [rowid],
-            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
-        )?;
-        let envelope: Envelope = serde_json::from_str(&json).map_err(|_| corrupt())?;
-        if envelope_revision(envelope.version, envelope.revision).is_none()
-            || !supports_job_snapshot_version(envelope.snapshot_version)
-            || !envelope.snapshot.is_valid_checkpoint()
-        {
-            return Err(corrupt());
-        }
-        let streams = verify_streams(
-            self,
-            &relative,
-            &envelope,
-            envelope_size,
-            recorded_bytes,
-            limits,
-        )?;
+        let streams = verify_streams(self, &loaded.relative, &loaded.envelope, loaded.streams)?;
         transaction.commit()?;
-        let generation = ExecutionGeneration::new(relative, envelope.components, &json);
-        drop(json);
-        drop(transient);
+        let generation =
+            ExecutionGeneration::new(loaded.relative, loaded.envelope.components, &loaded.json);
+        drop(loaded.json);
+        drop(loaded.transient);
         drop(scratch);
         Ok(Some(ActiveExecution {
             generation,
-            snapshot: envelope.snapshot,
-            metadata: envelope.metadata,
+            snapshot: loaded.envelope.snapshot,
+            metadata: loaded.envelope.metadata,
             graph: streams.graph,
             blobs: streams.blobs,
             executor: streams.executor,
             executor_bytes: streams.executor_bytes,
             _lease: PhantomData,
-            _memory: retained,
+            _memory: loaded.retained,
         }))
     }
+}
+
+struct LoadedEnvelope {
+    relative: String,
+    path_len: u64,
+    json: String,
+    envelope_size: u64,
+    recorded_bytes: i64,
+    envelope: Envelope,
+    revision: u64,
+    streams: u64,
+    total: u64,
+    retained: Option<MemoryLease>,
+    transient: Option<MemoryLease>,
+}
+
+fn load_validated_envelope(
+    transaction: &rusqlite::Transaction<'_>,
+    key: &str,
+    limits: ExecutionCheckpointLimits,
+    memory_budget: Option<&MemoryBudget>,
+    double_path_charge: bool,
+    on_invalid: fn() -> CacheError,
+) -> Result<Option<LoadedEnvelope>> {
+    let rowid = transaction
+        .query_row(
+            "SELECT rowid FROM executions WHERE key = ?1",
+            [key],
+            |row| row.get::<_, i64>(0),
+        )
+        .optional()?;
+    let Some(rowid) = rowid else {
+        return Ok(None);
+    };
+    let path_len = column_length(transaction, "executions", "relative_path", rowid)?;
+    let envelope_size = column_length(transaction, "executions", "envelope_json", rowid)?;
+    if path_len == 0
+        || path_len > u64::try_from(MAX_RELATIVE_PATH_BYTES).map_err(|_| on_invalid())?
+        || envelope_size > limits.max_metadata_bytes
+    {
+        return Err(on_invalid());
+    }
+    // Admit the retained decoded envelope and temporary strings before retrieving either
+    let retained = memory::reserve(memory_budget, memory::metadata_charge(envelope_size)?)?;
+    let path_charge = if double_path_charge {
+        path_len.checked_mul(2).ok_or(CacheError::SizeOverflow)?
+    } else {
+        path_len
+    };
+    let transient_bytes = memory::serialized_charge(envelope_size)?
+        .checked_add(path_charge)
+        .ok_or(CacheError::SizeOverflow)?;
+    let transient = memory::reserve(memory_budget, transient_bytes)?;
+    let (relative, json, recorded_bytes): (String, String, i64) = transaction.query_row(
+        "SELECT relative_path, envelope_json, bytes FROM executions WHERE rowid = ?1",
+        [rowid],
+        |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+    )?;
+    let envelope: Envelope = serde_json::from_str(&json).map_err(|_| on_invalid())?;
+    let revision = envelope_revision(envelope.version, envelope.revision).ok_or_else(on_invalid)?;
+    if !supports_job_snapshot_version(envelope.snapshot_version)
+        || !envelope.snapshot.is_valid_checkpoint()
+    {
+        return Err(on_invalid());
+    }
+    let [graph, blobs, executor] = &envelope.components;
+    let encoded = graph
+        .bytes
+        .checked_add(blobs.bytes)
+        .ok_or_else(on_invalid)?;
+    let streams = encoded.checked_add(executor.bytes).ok_or_else(on_invalid)?;
+    let total = streams.checked_add(envelope_size).ok_or_else(on_invalid)?;
+    if encoded > limits.max_encoded_bytes
+        || executor.bytes > limits.max_executor_bytes
+        || u64::try_from(recorded_bytes).ok() != Some(total)
+    {
+        return Err(on_invalid());
+    }
+    Ok(Some(LoadedEnvelope {
+        relative,
+        path_len,
+        json,
+        envelope_size,
+        recorded_bytes,
+        envelope,
+        revision,
+        streams,
+        total,
+        retained,
+        transient,
+    }))
 }
 
 struct VerifiedStreams {
@@ -517,22 +577,9 @@ fn verify_streams(
     lease: &Lease,
     relative: &str,
     envelope: &Envelope,
-    envelope_size: u64,
-    recorded_bytes: i64,
-    limits: ExecutionCheckpointLimits,
+    _streams: u64,
 ) -> Result<VerifiedStreams> {
     let [graph, blobs, executor] = &envelope.components;
-    let encoded = graph.bytes.checked_add(blobs.bytes).ok_or_else(corrupt)?;
-    let total = encoded
-        .checked_add(executor.bytes)
-        .and_then(|size| size.checked_add(envelope_size))
-        .ok_or_else(corrupt)?;
-    if encoded > limits.max_encoded_bytes
-        || executor.bytes > limits.max_executor_bytes
-        || u64::try_from(recorded_bytes).ok() != Some(total)
-    {
-        return Err(corrupt());
-    }
     if graph.directory.is_some()
         || blobs.directory.is_some()
         || (envelope.version < 3 && executor.directory.is_some())
@@ -681,50 +728,23 @@ fn finish_component(mut component: ComponentWriter) -> Result<(Component, Writte
     ))
 }
 
-struct BoundedBytes {
-    bytes: Vec<u8>,
-    limit: usize,
-    exceeded: bool,
-}
-
-impl Write for BoundedBytes {
-    fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
-        if bytes.len() > self.limit.saturating_sub(self.bytes.len()) {
-            self.exceeded = true;
-            return Err(io::Error::other("checkpoint metadata limit exceeded"));
-        }
-        self.bytes
-            .try_reserve(bytes.len())
-            .map_err(|_| io::Error::other("checkpoint metadata allocation failed"))?;
-        self.bytes.extend_from_slice(bytes);
-        Ok(bytes.len())
-    }
-    fn flush(&mut self) -> io::Result<()> {
-        Ok(())
-    }
-}
-
 fn encode_envelope<T: Serialize + ?Sized>(
     envelope: &EnvelopeRef<'_, T>,
     limit: u64,
 ) -> Result<String> {
-    let limit = usize::try_from(limit).unwrap_or(usize::MAX);
+    let limit_usize = usize::try_from(limit).unwrap_or(usize::MAX);
     let mut bytes = Vec::new();
-    let _ = bytes.try_reserve(limit.min(64 * 1024));
-    let mut output = BoundedBytes {
-        bytes,
-        limit,
-        exceeded: false,
-    };
+    let _ = bytes.try_reserve(limit_usize.min(64 * 1024));
+    let mut output = crate::serialization::BoundedWriter::new(bytes, limit);
     let result = serde_json::to_writer(&mut output, envelope);
-    if output.exceeded {
+    if output.exceeded() || output.overflowed() {
         return Err(CacheError::MetadataTooLarge {
-            limit_bytes: limit,
-            actual_bytes: limit.saturating_add(1),
+            limit_bytes: limit_usize,
+            actual_bytes: limit_usize.saturating_add(1),
         });
     }
     result?;
-    String::from_utf8(output.bytes)
+    String::from_utf8(output.into_inner())
         .map_err(|_| CacheError::InvalidInput("checkpoint JSON is not UTF-8"))
 }
 

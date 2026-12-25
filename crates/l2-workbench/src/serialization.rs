@@ -96,6 +96,10 @@ impl<W> BoundedWriter<W> {
         self.overflowed
     }
 
+    pub(super) fn into_inner(self) -> W {
+        self.inner
+    }
+
     fn checked_next(&mut self, len: usize) -> io::Result<u64> {
         u64::try_from(len)
             .ok()
@@ -168,44 +172,30 @@ impl<W: Write> Write for BoundedWriter<W> {
 }
 
 /// Count encoded bytes without allocating an output document
-pub struct CountWriter {
-    maximum: usize,
-    written: usize,
-    exceeded: bool,
-}
+pub struct CountWriter(BoundedWriter<Sink>);
 
 impl CountWriter {
-    pub(super) const fn new(maximum: usize) -> Self {
-        Self {
-            maximum,
-            written: 0,
-            exceeded: false,
-        }
+    pub(super) fn new(maximum: usize) -> Self {
+        Self(BoundedWriter::counter(Some(
+            u64::try_from(maximum).unwrap_or(u64::MAX),
+        )))
     }
 
-    pub(super) const fn written(&self) -> usize {
-        self.written
+    pub(super) fn written(&self) -> usize {
+        usize::try_from(self.0.written()).unwrap_or(usize::MAX)
     }
+
     pub(super) const fn exceeded(&self) -> bool {
-        self.exceeded
+        self.0.exceeded() || self.0.overflowed()
     }
 }
 
 impl Write for CountWriter {
     fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
-        let Some(next) = self.written.checked_add(bytes.len()) else {
-            self.exceeded = true;
-            return Err(io::Error::other("encoded JSON size overflow"));
-        };
-        if next > self.maximum {
-            self.exceeded = true;
-            return Err(io::Error::other("encoded JSON exceeds size limit"));
-        }
-        self.written = next;
-        Ok(bytes.len())
+        self.0.write(bytes)
     }
 
     fn flush(&mut self) -> io::Result<()> {
-        Ok(())
+        self.0.flush()
     }
 }

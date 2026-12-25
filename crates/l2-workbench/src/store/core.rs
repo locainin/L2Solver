@@ -93,6 +93,23 @@ impl Store {
     pub const fn memory_budget(&self) -> Option<&MemoryBudget> {
         self.memory_budget.as_ref()
     }
+
+    pub(super) fn read_snapshot<T>(&self, visitor: impl FnOnce(&Self) -> Result<T>) -> Result<T> {
+        let snapshot = self
+            .connection
+            .is_autocommit()
+            .then(|| self.connection.unchecked_transaction())
+            .transpose()?;
+        let result = visitor(self);
+        match (snapshot, result) {
+            (Some(snapshot), Ok(value)) => {
+                snapshot.commit()?;
+                Ok(value)
+            }
+            (Some(_) | None, Err(error)) => Err(error),
+            (None, Ok(value)) => Ok(value),
+        }
+    }
 }
 
 pub(super) fn invalid(message: impl Into<String>) -> Box<dyn Error> {

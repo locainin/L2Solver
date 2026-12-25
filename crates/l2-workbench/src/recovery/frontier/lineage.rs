@@ -4,7 +4,7 @@ use super::super::case_refs;
 use super::super::{
     EnqueueOutcome, RecoveryCandidateId, RecoveryInput, RecoveryResource, RecoveryTask,
 };
-use super::identity::{candidate_work_identity, same_task_identity, task_has_origin_context};
+use super::identity::{same_task_identity, task_has_origin_context};
 use super::{RecoveryCoordinator, RecoveryError};
 use crate::evidence::Case;
 use std::cmp::Reverse;
@@ -51,7 +51,6 @@ impl RecoveryCoordinator {
         &mut self,
         case: &Case,
         parent_ids: &[RecoveryCandidateId],
-        work_identity: &(String, String),
         task: &RecoveryTask,
         inputs: &[RecoveryInput],
         blobs: &[&crate::evidence::Blob],
@@ -59,7 +58,7 @@ impl RecoveryCoordinator {
         if parent_ids.is_empty() {
             return Ok(LineageSearchOutcome::NoAncestor);
         }
-        let scan = match self.scan_lineage(case, parent_ids, work_identity, task, inputs, blobs)? {
+        let scan = match self.scan_lineage(case, parent_ids, task, inputs, blobs)? {
             LineageWorkOutcome::Complete(scan) => scan,
             LineageWorkOutcome::Exhausted(outcome) => {
                 return Ok(LineageSearchOutcome::Exhausted(outcome));
@@ -90,11 +89,11 @@ impl RecoveryCoordinator {
         &mut self,
         case: &Case,
         parent_ids: &[RecoveryCandidateId],
-        work_identity: &(String, String),
         task: &RecoveryTask,
         inputs: &[RecoveryInput],
         blobs: &[&crate::evidence::Blob],
     ) -> Result<LineageWorkOutcome<LineageScan>, RecoveryError> {
+        let has_origin_context = task_has_origin_context(task);
         let mut lineage = Vec::new();
         let mut pending = VecDeque::new();
         pending
@@ -118,10 +117,9 @@ impl RecoveryCoordinator {
             }
             let (matches_task, depth, candidate_parents) = {
                 let candidate = self.candidate(id).ok_or(RecoveryError::InvariantFailure)?;
-                let matches_task = candidate_work_identity(candidate.inputs(), candidate.task())?
-                    == *work_identity
-                    && same_task_identity(candidate.task(), task)
-                    && (!task_has_origin_context(task)
+                // Direct in-memory equality already covers canonical work identity without hashing
+                let matches_task = same_task_identity(candidate.task(), task)
+                    && (!has_origin_context
                         || case_refs::same_origin_context(candidate.inputs(), inputs))
                     && case_refs::same_input_bytes(case, candidate.inputs(), blobs);
                 let mut parents = Vec::new();

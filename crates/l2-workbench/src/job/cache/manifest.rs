@@ -224,53 +224,16 @@ fn manifest_item(relative: &Path, metadata: &Metadata, is_directory: bool) -> Re
     if relative_path.is_empty() {
         return Err(CacheError::UnsafePath("cache entry path is empty"));
     }
-    let identity = metadata_identity(metadata);
+    let identity = super::fingerprint::metadata_identity(metadata);
     Ok(ManifestItem {
         relative_path,
         is_directory,
-        size_bytes: metadata.len(),
-        device_id: identity.0,
-        file_id: identity.1,
-        modified: identity.2,
-        changed: identity.3,
+        size_bytes: identity.size_bytes,
+        device_id: identity.device_id,
+        file_id: identity.file_id,
+        modified: identity.modified,
+        changed: identity.changed,
     })
-}
-
-fn metadata_identity(
-    metadata: &Metadata,
-) -> (
-    Option<u64>,
-    Option<u64>,
-    Option<FileTimestamp>,
-    Option<FileTimestamp>,
-) {
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::MetadataExt;
-        (
-            Some(metadata.dev()),
-            Some(metadata.ino()),
-            Some(FileTimestamp {
-                seconds: metadata.mtime(),
-                nanoseconds: u32::try_from(metadata.mtime_nsec()).unwrap_or_default(),
-            }),
-            Some(FileTimestamp {
-                seconds: metadata.ctime(),
-                nanoseconds: u32::try_from(metadata.ctime_nsec()).unwrap_or_default(),
-            }),
-        )
-    }
-    #[cfg(not(unix))]
-    {
-        let modified = metadata.modified().ok().and_then(|time| {
-            let duration = time.duration_since(std::time::UNIX_EPOCH).ok()?;
-            Some(FileTimestamp {
-                seconds: i64::try_from(duration.as_secs()).ok()?,
-                nanoseconds: duration.subsec_nanos(),
-            })
-        });
-        (None, None, modified, None)
-    }
 }
 
 pub(super) fn safe_entry_path(root: &Path, key: &str, relative: &str) -> Result<PathBuf> {

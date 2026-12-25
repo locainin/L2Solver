@@ -58,13 +58,15 @@ impl Store {
     /// # Errors
     /// Rejects empty selections, missing flows, cross-source cohorts, damaged ranges, and invalid evidence
     pub fn investigate_flows(&self, flow_ids: &[i64], limits: Limits) -> Result<BuildResult> {
-        let selection = self.select_flow_sources(flow_ids)?;
-        let selected_records = selection.counts.iter().try_fold(0_u64, |total, flow| {
-            total
-                .checked_add(flow.packet_records)
-                .ok_or_else(|| invalid("selected flow record count overflow"))
-        })?;
-        self.investigate_selected_flows(flow_ids, &selection, selected_records, limits, None)
+        self.read_snapshot(|store| {
+            let selection = store.select_flow_sources(flow_ids)?;
+            let selected_records = selection.counts.iter().try_fold(0_u64, |total, flow| {
+                total
+                    .checked_add(flow.packet_records)
+                    .ok_or_else(|| invalid("selected flow record count overflow"))
+            })?;
+            store.investigate_selected_flows(flow_ids, &selection, selected_records, limits, None)
+        })
     }
 
     pub(super) fn investigate_indexed_flows_with_packet_map(
@@ -73,19 +75,21 @@ impl Store {
         selected_records: u64,
         limits: Limits,
     ) -> Result<(BuildResult, Vec<(u32, i64)>)> {
-        let selection = self.select_indexed_flows(flows)?;
-        let mut packet_flow_ids = Vec::new();
-        packet_flow_ids
-            .try_reserve_exact(usize::try_from(selected_records)?)
-            .map_err(|_| invalid("cohort packet map allocation failed"))?;
-        let result = self.investigate_selected_flows(
-            &selection.flow_ids,
-            &selection,
-            selected_records,
-            limits,
-            Some(&mut packet_flow_ids),
-        )?;
-        Ok((result, packet_flow_ids))
+        self.read_snapshot(|store| {
+            let selection = store.select_indexed_flows(flows)?;
+            let mut packet_flow_ids = Vec::new();
+            packet_flow_ids
+                .try_reserve_exact(usize::try_from(selected_records)?)
+                .map_err(|_| invalid("cohort packet map allocation failed"))?;
+            let result = store.investigate_selected_flows(
+                &selection.flow_ids,
+                &selection,
+                selected_records,
+                limits,
+                Some(&mut packet_flow_ids),
+            )?;
+            Ok((result, packet_flow_ids))
+        })
     }
 
     fn investigate_selected_flows(
@@ -106,7 +110,7 @@ impl Store {
             packet_flow_ids,
         )?;
         let retained = u64::try_from(records.len())?;
-        let omitted = total - retained;
+        let omitted = omitted_records(total, retained)?;
         let input = BuildInput {
             label: &selection.source.label,
             length: selection.source.bytes,
@@ -120,10 +124,6 @@ impl Store {
         };
         // Preserve required scope and collection receipts before optional packet analysis
         let mut initial = initial_store_case(&selection.source, self.memory_budget())?;
-        // The cohort query checks its own count, while a sparse flow has a separate source count
-        if sparse_flow.is_some() {
-            check_record_count(total, selected_records)?;
-        }
         add_flow_evidence(
             &mut initial,
             &FlowEvidence {
@@ -159,7 +159,7 @@ impl Store {
         visitor: impl FnMut(super::FlowPageAnalysis) -> Result<()>,
     ) -> Result<super::FlowPageCoverage> {
         Reconstructor::with_limits(limits)?;
-        let (source, total_records) = self.flow_source(flow)?;
+        let (source, total_records, _) = self.flow_source(flow)?;
         if retained_prefix_records > total_records {
             return Err(invalid(
                 "retained flow prefix exceeds the indexed flow record count",
@@ -205,7 +205,8 @@ impl Store {
             if !seen_flows.insert(flow) {
                 continue;
             }
-            let (candidate, packet_count) = self.flow_source(flow)?;
+            let (candidate, packet_count, local_count) = self.flow_source(flow)?;
+            check_record_count(local_count, packet_count)?;
             if source
                 .as_ref()
                 .is_some_and(|retained: &super::Source| retained.source_id != candidate.source_id)
@@ -326,7 +327,12 @@ impl Store {
             Ok(true)
         };
         let total = if let Some(flow) = sparse_flow {
-            self.visit_sparse_flow_packets(&source.source_id, flow, &mut retain_packet)?
+            self.visit_sparse_flow_packets(
+                &source.source_id,
+                flow,
+                selected_records,
+                &mut retain_packet,
+            )?
         } else {
             self.visit_flow_cohort_packets(
                 source,
@@ -343,25 +349,30 @@ impl Store {
         &self,
         source_id: &str,
         flow: i64,
+        selected_records: u64,
         mut visitor: impl FnMut(packets::FrameRow) -> Result<bool>,
     ) -> Result<u64> {
-        let parameters = rusqlite::params![flow, source_id];
-        let total: u64 = self
-            .connection
-            .prepare_cached(
-                "SELECT COUNT(*) FROM sources s CROSS JOIN packets p INDEXED BY packets_flow ON p.source=s.id WHERE s.sha256=?2 AND p.flow=?1",
-            )?
-            .query_row(parameters, |row| row.get(0))?;
-        let mut statement = self.connection.prepare_cached(
-            "SELECT s.sha256,p.number,p.offset,p.length,p.flow,p.original_length,p.ticks,p.framing_offset,p.format,p.context,p.sha256 FROM sources s CROSS JOIN packets p INDEXED BY packets_flow ON p.source=s.id WHERE s.sha256=?2 AND p.flow=?1 ORDER BY p.number",
-        )?;
+        let mut statement = self.connection.prepare_cached(&format!(
+            "SELECT {} FROM sources s CROSS JOIN packets p INDEXED BY packets_flow ON p.source=s.id WHERE s.sha256=?2 AND p.flow=?1 ORDER BY p.number",
+            packets::FRAME_ROW_COLUMNS
+        ))?;
         let mut rows = statement.query(rusqlite::params![flow, source_id])?;
+        let mut visited = 0_u64;
+        let mut truncated = false;
         while let Some(row) = rows.next()? {
+            visited = visited
+                .checked_add(1)
+                .ok_or_else(|| invalid("selected flow record count overflow"))?;
             if !visitor(packets::frame_row(row)?)? {
+                truncated = true;
                 break;
             }
         }
-        Ok(total)
+        // flow_source already counted this flow inside the same read snapshot
+        if !truncated {
+            check_record_count(visited, selected_records)?;
+        }
+        Ok(selected_records)
     }
 
     fn insert_cohort_flows(&self, flow_ids: &[i64]) -> Result<()> {
@@ -438,11 +449,17 @@ impl Store {
                 && all_fit;
             // Dense selections keep their natural source order without an extra sort
             let query = if sparse {
-                "SELECT s.sha256,p.number,p.offset,p.length,p.flow,p.original_length,p.ticks,p.framing_offset,p.format,p.context,p.sha256 FROM sources s CROSS JOIN temp.l2_workbench_cohort_flows f CROSS JOIN packets p INDEXED BY packets_flow ON p.source=s.id AND p.flow=f.id WHERE s.sha256=?1 ORDER BY p.number"
+                format!(
+                    "SELECT {} FROM sources s CROSS JOIN temp.l2_workbench_cohort_flows f CROSS JOIN packets p INDEXED BY packets_flow ON p.source=s.id AND p.flow=f.id WHERE s.sha256=?1 ORDER BY p.number",
+                    packets::FRAME_ROW_COLUMNS
+                )
             } else {
-                "SELECT s.sha256,p.number,p.offset,p.length,p.flow,p.original_length,p.ticks,p.framing_offset,p.format,p.context,p.sha256 FROM packets p JOIN sources s ON s.id=p.source JOIN temp.l2_workbench_cohort_flows f ON f.id=p.flow WHERE s.sha256=?1 ORDER BY p.number"
+                format!(
+                    "SELECT {} FROM packets p JOIN sources s ON s.id=p.source JOIN temp.l2_workbench_cohort_flows f ON f.id=p.flow WHERE s.sha256=?1 ORDER BY p.number",
+                    packets::FRAME_ROW_COLUMNS
+                )
             };
-            let mut statement = self.connection.prepare(query)?;
+            let mut statement = self.connection.prepare_cached(&query)?;
             let mut rows = statement.query([&source.source_id])?;
             let mut visited = 0_u64;
             while let Some(row) = rows.next()? {
@@ -614,9 +631,10 @@ fn collect_flow_page_packets(
         page.push(row);
     }
 
-    let mut statement = connection.prepare(
-        "SELECT s.sha256,p.number,p.offset,p.length,p.flow,p.original_length,p.ticks,p.framing_offset,p.format,p.context,p.sha256 FROM packets p JOIN sources s ON s.id=p.source WHERE p.flow=?1 AND p.number>?2 ORDER BY p.number",
-    )?;
+    let mut statement = connection.prepare_cached(&format!(
+        "SELECT {} FROM packets p JOIN sources s ON s.id=p.source WHERE p.flow=?1 AND p.number>?2 ORDER BY p.number",
+        packets::FRAME_ROW_COLUMNS
+    ))?;
     let mut rows = statement.query(rusqlite::params![flow, *after_packet])?;
     let mut exhausted = true;
     while let Some(row) = rows.next()? {
@@ -822,6 +840,12 @@ pub(super) fn capture_summary_retained_records(result: &BuildResult) -> Option<u
         .and_then(serde_json::Value::as_u64)
 }
 
+fn omitted_records(total: u64, retained: u64) -> Result<u64> {
+    total
+        .checked_sub(retained)
+        .ok_or_else(|| invalid("retained flow records exceeded selected record count"))
+}
+
 fn check_record_count(actual: u64, selected: u64) -> Result<()> {
     if actual != selected {
         return Err(invalid(
@@ -892,4 +916,17 @@ fn flow_selection_details(
         details.insert("flow_id".to_owned(), serde_json::json!(flow_id));
     }
     details
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn omitted_records_rejects_underflow() -> Result<()> {
+        assert_eq!(omitted_records(10, 4)?, 6);
+        assert_eq!(omitted_records(10, 10)?, 0);
+        assert!(omitted_records(3, 4).is_err());
+        Ok(())
+    }
 }

@@ -16,6 +16,7 @@ pub(super) struct Workspace {
     total: u64,
     page_size: u64,
     journal: u64,
+    initial_pages: u64,
 }
 
 impl Workspace {
@@ -38,25 +39,30 @@ impl Workspace {
             .and_then(|size| size.checked_add(2 * sector))
             .ok_or_else(|| invalid("workspace journal size overflow"))?;
         // Existing database pages count toward the ceiling but require no new allocation
-        let workspace = Self {
+        let mut workspace = Self {
             total: database
                 .saturating_add(workspace_capacity(available))
                 .min(remaining),
             page_size,
             journal,
+            initial_pages: 0,
         };
-        workspace.admit(connection, 0)?;
+        let initial_pages = workspace.max_pages(0)?;
+        Self::apply_page_limit(connection, initial_pages)?;
+        workspace.initial_pages = initial_pages;
         Ok(workspace)
     }
 
-    fn admit(&self, connection: &Connection, source: u64) -> Result<()> {
-        let pages = self
-            .total
+    fn max_pages(&self, source: u64) -> Result<u64> {
+        self.total
             .checked_sub(self.journal)
             .and_then(|remaining| remaining.checked_sub(source))
             // One statement journal can retain a copy of each database page
             .map(|remaining| (remaining / (2 * self.page_size + 4)).min(MAX_DATABASE_PAGES))
-            .ok_or_else(|| invalid("capture workspace byte limit exceeded"))?;
+            .ok_or_else(|| invalid("capture workspace byte limit exceeded"))
+    }
+
+    fn apply_page_limit(connection: &Connection, pages: u64) -> Result<()> {
         let current: u64 = connection.pragma_query_value(None, "page_count", |row| row.get(0))?;
         if pages < current {
             return Err(invalid("capture workspace byte limit exceeded"));
@@ -79,6 +85,7 @@ impl Workspace {
             workspace: self,
             connection,
             file: SparseWriter::new(file, maximum)?,
+            last_admitted_pages: self.initial_pages,
         })
     }
 }
@@ -109,6 +116,7 @@ pub(super) struct Writer<'a> {
     workspace: &'a Workspace,
     connection: &'a Connection,
     file: SparseWriter<'a>,
+    last_admitted_pages: u64,
 }
 
 impl Writer<'_> {
@@ -124,9 +132,16 @@ impl Write for Writer<'_> {
             .position()
             .checked_add(u64::try_from(bytes.len()).map_err(io::Error::other)?)
             .ok_or_else(|| io::Error::other("capture byte count overflow"))?;
-        self.workspace
-            .admit(self.connection, source)
+        let pages = self
+            .workspace
+            .max_pages(source)
             .map_err(|error| io::Error::other(error.to_string()))?;
+        // SQLite enforces the active max_page_count until source growth lowers the page cap
+        if pages < self.last_admitted_pages {
+            Workspace::apply_page_limit(self.connection, pages)
+                .map_err(|error| io::Error::other(error.to_string()))?;
+            self.last_admitted_pages = pages;
+        }
         self.file.write(bytes)
     }
 

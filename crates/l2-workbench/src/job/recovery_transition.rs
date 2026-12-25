@@ -1,10 +1,6 @@
 //! Bounded summaries of observed recovery transitions
 
-use serde::{
-    Deserialize, Deserializer, Serialize, Serializer,
-    de::{self, IgnoredAny, SeqAccess, Visitor},
-};
-use std::fmt;
+use serde::{Deserialize, Deserializer, Serialize, Serializer, de};
 
 pub(super) mod checkpoint;
 mod digest;
@@ -748,40 +744,13 @@ struct BoundedRecords(Vec<RecoveryTransitionRecord>);
 
 impl<'de> Deserialize<'de> for BoundedRecords {
     fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
-        struct RecordsVisitor;
-        impl<'de> Visitor<'de> for RecordsVisitor {
-            type Value = BoundedRecords;
-            fn expecting(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
-                write!(
-                    formatter,
-                    "at most {MAX_RECORDS} unique recovery transition records"
-                )
-            }
-            fn visit_seq<A: SeqAccess<'de>>(
-                self,
-                mut sequence: A,
-            ) -> Result<Self::Value, A::Error> {
-                let mut records = Vec::new();
-                records
-                    .try_reserve(sequence.size_hint().unwrap_or_default().min(MAX_RECORDS))
-                    .map_err(de::Error::custom)?;
-                while records.len() < MAX_RECORDS {
-                    let Some(record) = sequence.next_element::<RecoveryTransitionRecord>()? else {
-                        return Ok(BoundedRecords(records));
-                    };
-                    if records.iter().any(|existing: &RecoveryTransitionRecord| {
-                        existing.stage == record.stage && existing.outcome == record.outcome
-                    }) {
-                        return Err(de::Error::custom("duplicate recovery transition category"));
-                    }
-                    records.push(record);
-                }
-                if sequence.next_element::<IgnoredAny>()?.is_some() {
-                    return Err(de::Error::custom("too many recovery transition categories"));
-                }
-                Ok(BoundedRecords(records))
-            }
-        }
-        deserializer.deserialize_seq(RecordsVisitor)
+        super::deserialize_bounded_unique_vec::<D, RecoveryTransitionRecord, MAX_RECORDS>(
+            deserializer,
+            "at most MAX_RECORDS unique recovery transition records",
+            "duplicate recovery transition category",
+            "too many recovery transition categories",
+            |existing, record| existing.stage == record.stage && existing.outcome == record.outcome,
+        )
+        .map(Self)
     }
 }

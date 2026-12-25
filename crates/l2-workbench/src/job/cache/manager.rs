@@ -865,24 +865,33 @@ impl Cache {
         key: &StageKey,
         cursor: &mut Option<LruRow>,
     ) -> Result<bool> {
-        while let Some(row) = next_lru_row(transaction, cursor.as_ref())? {
-            if row.key != key.as_str()
-                && !active_checkpoint_in(transaction, &row.key)?
-                && let Some(lock) = self.inner.try_lock_key(&row.key)?
-            {
-                let (path, bytes) = current_entry_record(transaction, &row.key)?
-                    .ok_or(CacheError::CorruptDatabase)?;
-                retired::record(transaction, &self.inner.entries, &row.key, &path, bytes)?;
-                if transaction.execute("DELETE FROM entries WHERE key=?1", [&row.key])? != 1 {
-                    return Err(CacheError::CorruptDatabase);
-                }
-                drop(lock);
-                *cursor = Some(row);
-                return Ok(true);
+        loop {
+            let batch = next_lru_batch(transaction, cursor.as_ref())?;
+            if batch.is_empty() {
+                return Ok(false);
             }
-            *cursor = Some(row);
+            for row in batch {
+                if row.key != key.as_str()
+                    && !active_checkpoint_in(transaction, &row.key)?
+                    && let Some(lock) = self.inner.try_lock_key(&row.key)?
+                {
+                    let (path, bytes) = current_entry_record(transaction, &row.key)?
+                        .ok_or(CacheError::CorruptDatabase)?;
+                    retired::record(transaction, &self.inner.entries, &row.key, &path, bytes)?;
+                    if transaction
+                        .prepare_cached("DELETE FROM entries WHERE key=?1")?
+                        .execute([&row.key])?
+                        != 1
+                    {
+                        return Err(CacheError::CorruptDatabase);
+                    }
+                    drop(lock);
+                    *cursor = Some(row);
+                    return Ok(true);
+                }
+                *cursor = Some(row);
+            }
         }
-        Ok(false)
     }
 
     pub(super) fn reserve_execution_capacity(
@@ -956,20 +965,26 @@ impl Cache {
         if required_bytes > self.inner.max_bytes {
             let connection = database::open_connection(&self.inner.state_root)?;
             let mut cursor = None;
-            while let Some(row) = next_lru_row(&connection, cursor.as_ref())? {
-                if row.key != key.as_str()
-                    && let Some(lock) = self.inner.try_lock_key(&row.key)?
-                {
-                    if !active_checkpoint_in(&connection, &row.key)? {
-                        required_bytes = required_bytes
-                            .checked_sub(row.bytes)
-                            .ok_or(CacheError::CorruptDatabase)?;
-                    }
-                    drop(lock);
-                }
-                cursor = Some(row);
-                if required_bytes <= self.inner.max_bytes {
+            'batches: loop {
+                let batch = next_lru_batch(&connection, cursor.as_ref())?;
+                if batch.is_empty() {
                     break;
+                }
+                for row in batch {
+                    if row.key != key.as_str()
+                        && let Some(lock) = self.inner.try_lock_key(&row.key)?
+                    {
+                        if !active_checkpoint_in(&connection, &row.key)? {
+                            required_bytes = required_bytes
+                                .checked_sub(row.bytes)
+                                .ok_or(CacheError::CorruptDatabase)?;
+                        }
+                        drop(lock);
+                    }
+                    cursor = Some(row);
+                    if required_bytes <= self.inner.max_bytes {
+                        break 'batches;
+                    }
                 }
             }
         }
@@ -997,35 +1012,45 @@ impl Cache {
         let transaction = connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
         let mut cursor = None;
         while remaining > self.inner.max_bytes {
-            let Some(row) = next_lru_row(&transaction, cursor.as_ref())? else {
+            let batch = next_lru_batch(&transaction, cursor.as_ref())?;
+            if batch.is_empty() {
                 return Err(CacheError::QuotaExceeded {
                     limit_bytes: self.inner.max_bytes,
                     required_bytes: remaining,
                 });
-            };
-            if row.key != key.as_str()
-                && let Some(lock) = self.inner.try_lock_key(&row.key)?
-            {
-                if !active_checkpoint_in(&transaction, &row.key)? {
-                    let (path, stored_bytes) = current_entry_record(&transaction, &row.key)?
-                        .ok_or(CacheError::CorruptDatabase)?;
-                    let bytes = nonnegative(stored_bytes)?;
-                    retired::record(
-                        &transaction,
-                        &self.inner.entries,
-                        &row.key,
-                        &path,
-                        stored_bytes,
-                    )?;
-                    if transaction.execute("DELETE FROM entries WHERE key = ?1", [&row.key])? == 1 {
-                        remaining = remaining
-                            .checked_sub(bytes)
-                            .ok_or(CacheError::CorruptDatabase)?;
-                    }
-                }
-                drop(lock);
             }
-            cursor = Some(row);
+            for row in batch {
+                if row.key != key.as_str()
+                    && let Some(lock) = self.inner.try_lock_key(&row.key)?
+                {
+                    if !active_checkpoint_in(&transaction, &row.key)? {
+                        let (path, stored_bytes) = current_entry_record(&transaction, &row.key)?
+                            .ok_or(CacheError::CorruptDatabase)?;
+                        let bytes = nonnegative(stored_bytes)?;
+                        retired::record(
+                            &transaction,
+                            &self.inner.entries,
+                            &row.key,
+                            &path,
+                            stored_bytes,
+                        )?;
+                        if transaction
+                            .prepare_cached("DELETE FROM entries WHERE key = ?1")?
+                            .execute([&row.key])?
+                            == 1
+                        {
+                            remaining = remaining
+                                .checked_sub(bytes)
+                                .ok_or(CacheError::CorruptDatabase)?;
+                        }
+                    }
+                    drop(lock);
+                }
+                cursor = Some(row);
+                if remaining <= self.inner.max_bytes {
+                    break;
+                }
+            }
         }
         // New key pins are barred by the quota gate until this atomic row change commits
         transaction.commit()?;
@@ -1058,15 +1083,21 @@ impl Cache {
         let connection = database::open_connection(&self.inner.state_root)?;
         let mut cursor = None;
         while limit.is_none_or(|limit| remaining > limit) {
-            let Some(row) = next_lru_row(&connection, cursor.as_ref())? else {
+            let batch = next_lru_batch(&connection, cursor.as_ref())?;
+            if batch.is_empty() {
                 break;
-            };
-            if active_checkpoint_in(&connection, &row.key)? {
-                report.skipped_checkpoints = report.skipped_checkpoints.saturating_add(1);
-            } else {
-                self.evict_entry(&row.key, row.bytes, &mut remaining, &mut report)?;
             }
-            cursor = Some(row);
+            for row in batch {
+                if active_checkpoint_in(&connection, &row.key)? {
+                    report.skipped_checkpoints = report.skipped_checkpoints.saturating_add(1);
+                } else {
+                    self.evict_entry(&row.key, row.bytes, &mut remaining, &mut report)?;
+                }
+                cursor = Some(row);
+                if limit.is_some_and(|limit| remaining <= limit) {
+                    break;
+                }
+            }
         }
         report.remaining_bytes = self.stats()?.entry_bytes;
         Ok(report)
@@ -1456,13 +1487,12 @@ fn validate_references(connection: &Connection, entries: &HeldDirectory, key: &s
 
 pub(super) fn is_referenced(connection: &Connection, key: &str, relative: &str) -> Result<bool> {
     connection
-        .query_row(
+        .prepare_cached(
             "SELECT EXISTS(SELECT 1 FROM entries WHERE key = ?1 AND relative_path = ?2)
             OR EXISTS(SELECT 1 FROM executions WHERE key = ?1 AND relative_path = ?2)
             OR EXISTS(SELECT 1 FROM retired_generations WHERE key = ?1 AND relative_path = ?2)",
-            params![key, relative],
-            |row| row.get(0),
-        )
+        )?
+        .query_row(params![key, relative], |row| row.get(0))
         .map_err(Into::into)
 }
 
@@ -1487,23 +1517,27 @@ fn current_entry_record(connection: &Connection, key: &str) -> Result<Option<(St
 
 fn active_checkpoint_in(connection: &Connection, key: &str) -> Result<bool> {
     connection
-        .query_row(
+        .prepare_cached(
             "SELECT EXISTS(SELECT 1 FROM checkpoints WHERE key = ?1 AND status = ?2)
             OR EXISTS(SELECT 1 FROM executions WHERE key = ?1)",
+        )?
+        .query_row(
             params![key, CheckpointStatus::Active.to_database()],
             |row| row.get(0),
         )
         .map_err(Into::into)
 }
 
-fn next_lru_row(connection: &Connection, cursor: Option<&LruRow>) -> Result<Option<LruRow>> {
+const LRU_BATCH_SIZE: usize = 64;
+
+fn next_lru_batch(connection: &Connection, cursor: Option<&LruRow>) -> Result<Vec<LruRow>> {
     let query = if cursor.is_some() {
         "SELECT accessed_ns, created_ns, key, bytes FROM entries
          WHERE (accessed_ns, created_ns, key) > (?1, ?2, ?3)
-         ORDER BY accessed_ns, created_ns, key LIMIT 1"
+         ORDER BY accessed_ns, created_ns, key LIMIT 64"
     } else {
         "SELECT accessed_ns, created_ns, key, bytes FROM entries
-         ORDER BY accessed_ns, created_ns, key LIMIT 1"
+         ORDER BY accessed_ns, created_ns, key LIMIT 64"
     };
     let mut statement = connection.prepare_cached(query)?;
     let mut rows = if let Some(cursor) = cursor {
@@ -1511,22 +1545,23 @@ fn next_lru_row(connection: &Connection, cursor: Option<&LruRow>) -> Result<Opti
     } else {
         statement.query([])?
     };
-    let Some(row) = rows.next()? else {
-        return Ok(None);
-    };
-    let key = row
-        .get_ref(2)?
-        .as_str()
-        .map_err(|_| CacheError::CorruptDatabase)?;
-    if !is_sha256_digest(key) {
-        return Err(CacheError::CorruptDatabase);
+    let mut batch = Vec::with_capacity(LRU_BATCH_SIZE);
+    while let Some(row) = rows.next()? {
+        let key = row
+            .get_ref(2)?
+            .as_str()
+            .map_err(|_| CacheError::CorruptDatabase)?;
+        if !is_sha256_digest(key) {
+            return Err(CacheError::CorruptDatabase);
+        }
+        batch.push(LruRow {
+            accessed_ns: row.get(0)?,
+            created_ns: row.get(1)?,
+            key: key.to_owned(),
+            bytes: nonnegative(row.get(3)?)?,
+        });
     }
-    Ok(Some(LruRow {
-        accessed_ns: row.get(0)?,
-        created_ns: row.get(1)?,
-        key: key.to_owned(),
-        bytes: nonnegative(row.get(3)?)?,
-    }))
+    Ok(batch)
 }
 
 struct EntryLengths {

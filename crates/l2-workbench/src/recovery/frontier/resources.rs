@@ -146,10 +146,9 @@ impl RecoveryCoordinator {
             return Err(RecoveryError::ContextNotPending { id });
         };
         let stage = *stage;
-        let result = result.clone();
-        let inputs = candidate.inputs.clone();
         let pending_before = candidate.pending_origin_node_ids.len();
-        let missing = case_refs::missing_result_origins(case, &inputs, &result)?;
+        let missing = case_refs::missing_result_origins(case, &candidate.inputs, result)?;
+        let result = missing.is_empty().then(|| result.clone());
         let pending_after = missing.len();
         let requested = pending_after.saturating_sub(pending_before);
         let remaining = self
@@ -176,7 +175,7 @@ impl RecoveryCoordinator {
             .ok_or(RecoveryError::UnknownCandidate { id })?;
         candidate.pending_origin_node_ids = missing;
         self.pending_origin_links_retained = pending_retained_after;
-        if candidate.pending_origin_node_ids.is_empty() {
+        if let Some(result) = result {
             candidate.state = RecoveryCandidateState::Finished { stage, result };
             Ok(ContextRegistration::Complete)
         } else {

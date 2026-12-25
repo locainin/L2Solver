@@ -5,10 +5,10 @@
 use crate::{
     allocation::{Metered, Unrestricted, VectorAdmission, VectorAllocationError},
     derivation::{Operation, Recipe},
-    job::{MemoryError, MemoryLease},
+    job::MemoryLease,
 };
 use serde::{Deserialize, Serialize};
-use std::{error::Error, fmt};
+use std::fmt;
 
 /// Version of XOR scoring, search limits, message normalization, and evidence format
 pub const XOR_PROPOSAL_FORMAT_VERSION: u16 = 1;
@@ -62,38 +62,7 @@ pub struct XorProposalReport {
 }
 
 /// Failure to reserve storage for a bounded XOR search
-#[derive(Debug)]
-pub enum XorProposalError {
-    Memory(MemoryError),
-    Allocation,
-}
-
-impl fmt::Display for XorProposalError {
-    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
-        match self {
-            Self::Memory(error) => error.fmt(formatter),
-            Self::Allocation => formatter.write_str("xor proposal allocation failed"),
-        }
-    }
-}
-
-impl Error for XorProposalError {
-    fn source(&self) -> Option<&(dyn Error + 'static)> {
-        match self {
-            Self::Memory(error) => Some(error),
-            Self::Allocation => None,
-        }
-    }
-}
-
-impl From<VectorAllocationError> for XorProposalError {
-    fn from(error: VectorAllocationError) -> Self {
-        match error {
-            VectorAllocationError::Memory(error) => Self::Memory(error),
-            VectorAllocationError::Allocation => Self::Allocation,
-        }
-    }
-}
+pub type XorProposalError = VectorAllocationError;
 
 /// Upper bound on byte visits and histogram scoring for one discovery pass
 #[must_use]

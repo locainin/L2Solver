@@ -1,8 +1,26 @@
 use super::{Options, Result, SCHEMA_VERSION, invalid};
-use rusqlite::Connection;
 use rusqlite::limits::Limit;
+use rusqlite::{Connection, OptionalExtension, Params};
 
 const APPLICATION_ID: i64 = 0x4c32_5349;
+
+pub(super) fn upsert_id<P: Params + Copy>(
+    connection: &Connection,
+    insert_sql: &str,
+    select_sql: &str,
+    params: P,
+) -> Result<i64> {
+    if let Some(id) = connection
+        .prepare_cached(insert_sql)?
+        .query_row(params, |row| row.get(0))
+        .optional()?
+    {
+        return Ok(id);
+    }
+    Ok(connection
+        .prepare_cached(select_sql)?
+        .query_row(params, |row| row.get(0))?)
+}
 
 pub(super) fn configure(connection: &Connection, options: Options) -> Result<()> {
     // The database contains compact metadata, while large evidence bytes stay in source files
@@ -39,6 +57,21 @@ pub(super) fn create(connection: &Connection) -> Result<()> {
         CREATE TABLE dns_exchanges(source INTEGER NOT NULL REFERENCES sources(id), response INTEGER NOT NULL, request INTEGER, status TEXT NOT NULL, questions TEXT NOT NULL, PRIMARY KEY(source,response), FOREIGN KEY(source,response) REFERENCES packets(source,number), FOREIGN KEY(source,request) REFERENCES packets(source,number)) WITHOUT ROWID, STRICT;
         CREATE TABLE dns_addresses(source INTEGER NOT NULL REFERENCES sources(id), scope INTEGER NOT NULL REFERENCES scopes(id), response INTEGER NOT NULL, request INTEGER, requester BLOB NOT NULL, address BLOB NOT NULL, offset INTEGER NOT NULL, length INTEGER NOT NULL, status TEXT NOT NULL, owner BLOB NOT NULL, PRIMARY KEY(source,response,offset), FOREIGN KEY(source,response) REFERENCES dns_exchanges(source,response)) WITHOUT ROWID, STRICT;
         CREATE INDEX dns_addresses_address ON dns_addresses(source,address,response);")?;
+    Ok(())
+}
+
+/// Minimal schema for throwaway source-verification scratch databases (no unused tables or indexes)
+pub(super) fn create_verify_scratch(connection: &Connection) -> Result<()> {
+    connection.execute_batch(
+        "PRAGMA synchronous=OFF; PRAGMA journal_mode=MEMORY; PRAGMA foreign_keys=OFF;
+        PRAGMA trusted_schema=OFF; PRAGMA temp_store=FILE; PRAGMA mmap_size=0;
+        CREATE TABLE scopes(id INTEGER PRIMARY KEY, value BLOB NOT NULL UNIQUE) STRICT;
+        CREATE TABLE shared_facts(kind TEXT NOT NULL, fact_key BLOB NOT NULL, source INTEGER NOT NULL, packet INTEGER NOT NULL, scope INTEGER, offset INTEGER NOT NULL, length INTEGER NOT NULL, PRIMARY KEY(kind,fact_key,source,packet)) WITHOUT ROWID, STRICT;
+        CREATE TABLE dns_pending(key BLOB NOT NULL, source INTEGER NOT NULL, packet INTEGER NOT NULL, PRIMARY KEY(key,packet)) WITHOUT ROWID, STRICT;
+        CREATE TABLE dns_exchanges(source INTEGER NOT NULL, response INTEGER NOT NULL, request INTEGER, status TEXT NOT NULL, questions TEXT NOT NULL, PRIMARY KEY(source,response)) WITHOUT ROWID, STRICT;
+        CREATE TABLE dns_addresses(source INTEGER NOT NULL, scope INTEGER NOT NULL, response INTEGER NOT NULL, request INTEGER, requester BLOB NOT NULL, address BLOB NOT NULL, offset INTEGER NOT NULL, length INTEGER NOT NULL, status TEXT NOT NULL, owner BLOB NOT NULL, PRIMARY KEY(source,response,offset)) WITHOUT ROWID, STRICT;",
+    )?;
+    connection.set_prepared_statement_cache_capacity(32);
     Ok(())
 }
 
