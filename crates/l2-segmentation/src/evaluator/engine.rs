@@ -1,35 +1,37 @@
 //! Stateful evaluator implementation for authenticated canary observations
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::{collections::HashMap, ops::Range};
 
-use l2_canary::{Canary, ReplayError, ReplayGuard, SessionKey, UnverifiedCanary};
+use l2_canary::{Canary, SessionKey, UnverifiedCanary};
 
 use crate::{
-    CanaryArrivalReceipt, ClockStamp, ControllerEventLedger, EvaluationError,
-    InterfaceBindingRequest, ObservationWindowReceipt, Plan, Probe, ReceiptError, RuleExpectation,
-    TxCommitment, TxReceipt,
+    AgentId, CanaryArrivalReceipt, ClockStamp, ControllerEventLedger, DirectedRule,
+    EvaluationError, InterfaceBindingRequest, ObservationWindowReceipt, Plan, Probe, ReceiptError,
+    RuleExpectation, TxCommitment, TxReceipt,
 };
 
-use super::{
-    support::{
-        ObservationIdentity, ObservationKey, ReceiptKey, append_context_limitations, receipt_is_new,
-    },
-    types::{
-        AbsenceEvidence, ArrivalEvidence, EvaluationContext, EvaluationReport, EvaluationStatus,
-        ObservationDisposition, ObservationRejection, RuleResult,
-    },
+use super::types::{
+    AbsenceEvidence, ArrivalEvidence, CaptureQuality, EvaluationContext, EvaluationReport,
+    EvaluationStatus, ObservationDisposition, ObservationRejection, RuleResult,
 };
+
+#[derive(Clone, Copy, Debug, Default)]
+struct ProbeState {
+    commitment: Option<TxCommitment>,
+    tx_receipt: Option<TxReceipt>,
+    window: Option<ObservationWindowReceipt>,
+    observed: bool,
+    accepted: Option<ArrivalEvidence>,
+}
 
 /// Stateful bounded evaluator for one immutable plan
 #[derive(Clone, Debug)]
 pub struct Evaluator {
     plan: Plan,
-    replay: BTreeMap<ObservationIdentity, ReplayGuard>,
-    accepted: BTreeMap<ObservationKey, ArrivalEvidence>,
-    observed: BTreeSet<ObservationKey>,
-    commitments: BTreeMap<ReceiptKey, TxCommitment>,
-    tx_receipts: BTreeMap<ReceiptKey, TxReceipt>,
-    windows: BTreeMap<ReceiptKey, ObservationWindowReceipt>,
+    // Flat sequence-indexed storage (`sequence - 1`), bounded by `plan.probes().len()`
+    probes: Vec<ProbeState>,
+    // Highest accepted sequence per (source, destination) agent pair
+    max_sequence: HashMap<(AgentId, AgentId), u64>,
     controller_events: ControllerEventLedger,
 }
 
@@ -39,12 +41,8 @@ impl Evaluator {
     pub fn new(plan: &Plan) -> Self {
         Self {
             plan: plan.clone(),
-            replay: BTreeMap::new(),
-            accepted: BTreeMap::new(),
-            observed: BTreeSet::new(),
-            commitments: BTreeMap::new(),
-            tx_receipts: BTreeMap::new(),
-            windows: BTreeMap::new(),
+            probes: vec![ProbeState::default(); plan.probes().len()],
+            max_sequence: HashMap::new(),
             controller_events: ControllerEventLedger::default(),
         }
     }
@@ -65,8 +63,8 @@ impl Evaluator {
     /// Rejects commitments outside the plan, conflicting hashes, or changes
     /// made after the transmit receipt is recorded
     pub fn record_commitment(&mut self, commitment: TxCommitment) -> Result<(), ReceiptError> {
-        let key = ReceiptKey::new(commitment.run_id(), commitment.sequence());
-        let Some(probe) = self.probe_for_key(key) else {
+        let Some((index, probe)) = self.probe_for_key(commitment.run_id(), commitment.sequence())
+        else {
             return Err(ReceiptError::UnknownProbe);
         };
         // Segmentation probes always commit the exact authenticated canary
@@ -79,19 +77,21 @@ impl Evaluator {
         if commitment.interface() != probe.source_interface() {
             return Err(ReceiptError::SourceInterfaceMismatch);
         }
+        let Some(state) = self.probes.get_mut(index) else {
+            return Err(ReceiptError::UnknownProbe);
+        };
         // A receipt closes the commitment for this probe
-        if self.tx_receipts.contains_key(&key) {
+        if state.tx_receipt.is_some() {
             return Err(ReceiptError::LateCommitment);
         }
-        if let Some(existing) = self.commitments.get(&key) {
-            return if *existing == commitment {
+        if let Some(existing) = state.commitment {
+            return if existing == commitment {
                 Ok(())
             } else {
                 Err(ReceiptError::ConflictingCommitment)
             };
         }
-        // The plan key check above bounds this map to the immutable probe set
-        self.commitments.insert(key, commitment);
+        state.commitment = Some(commitment);
         Ok(())
     }
 
@@ -102,12 +102,14 @@ impl Evaluator {
     /// Rejects receipts outside the plan, missing commitments, hash mismatches,
     /// or evidence that changes after recording
     pub fn record_tx(&mut self, receipt: TxReceipt) -> Result<(), ReceiptError> {
-        let key = ReceiptKey::new(receipt.run_id(), receipt.sequence());
-        if !self.has_probe_key(key) {
+        let Some((index, _)) = self.probe_for_key(receipt.run_id(), receipt.sequence()) else {
             return Err(ReceiptError::UnknownProbe);
-        }
+        };
+        let Some(state) = self.probes.get(index) else {
+            return Err(ReceiptError::UnknownProbe);
+        };
         // A transmit receipt is meaningful only against predeclared frame material
-        let Some(commitment) = self.commitments.get(&key) else {
+        let Some(commitment) = state.commitment else {
             return Err(ReceiptError::MissingCommitment);
         };
         if commitment.interface() != receipt.interface() {
@@ -116,11 +118,17 @@ impl Evaluator {
         if commitment.frame_hash() != receipt.frame_hash() {
             return Err(ReceiptError::CommitmentMismatch);
         }
-        if !receipt_is_new(&self.tx_receipts, key, &receipt)? {
-            return Ok(());
+        if let Some(existing) = state.tx_receipt {
+            return if existing == receipt {
+                Ok(())
+            } else {
+                Err(ReceiptError::ConflictingReceipt)
+            };
         }
         self.controller_events.reserve_transmit(receipt)?;
-        self.tx_receipts.insert(key, receipt);
+        if let Some(state) = self.probes.get_mut(index) {
+            state.tx_receipt = Some(receipt);
+        }
         Ok(())
     }
 
@@ -130,8 +138,7 @@ impl Evaluator {
     ///
     /// Rejects receipts outside the plan, for the wrong receiver, or conflicting evidence
     pub fn record_window(&mut self, receipt: ObservationWindowReceipt) -> Result<(), ReceiptError> {
-        let key = ReceiptKey::new(receipt.run_id(), receipt.sequence());
-        let Some(probe) = self.probe_for_key(key) else {
+        let Some((index, probe)) = self.probe_for_key(receipt.run_id(), receipt.sequence()) else {
             return Err(ReceiptError::UnknownProbe);
         };
         if receipt.receiver() != probe.destination_agent_id() {
@@ -140,11 +147,17 @@ impl Evaluator {
         if receipt.receiver_interface() != probe.destination_interface() {
             return Err(ReceiptError::DestinationInterfaceMismatch);
         }
-        if !receipt_is_new(&self.windows, key, &receipt)? {
-            return Ok(());
+        if let Some(existing) = self.probes.get(index).and_then(|state| state.window) {
+            return if existing == receipt {
+                Ok(())
+            } else {
+                Err(ReceiptError::ConflictingReceipt)
+            };
         }
         self.controller_events.reserve_window(receipt)?;
-        self.windows.insert(key, receipt);
+        if let Some(state) = self.probes.get_mut(index) {
+            state.window = Some(receipt);
+        }
         Ok(())
     }
 
@@ -168,7 +181,7 @@ impl Evaluator {
         let fields = canary.as_canary();
 
         // Classify unrelated authenticated traffic before validating its claim
-        let Some(probe) = self.matching_probe(fields) else {
+        let Some((index, probe)) = self.matching_probe(fields) else {
             return Ok(ObservationDisposition::Ignored(
                 self.classify_mismatch(fields),
             ));
@@ -176,6 +189,17 @@ impl Evaluator {
         if window.receiver() != fields.destination_agent_id() {
             return Ok(ObservationDisposition::Ignored(
                 ObservationRejection::WrongObservationPoint,
+            ));
+        }
+        // Check duplicate before validating/recording the window so re-observed
+        // probes under a later or different window remain Duplicate
+        if self
+            .probes
+            .get(index)
+            .is_some_and(|state| state.accepted.is_some())
+        {
+            return Ok(ObservationDisposition::Ignored(
+                ObservationRejection::Duplicate,
             ));
         }
         if window.receiver_interface() != probe.destination_interface() {
@@ -190,11 +214,13 @@ impl Evaluator {
             observed_at,
             evidence_packet,
         )?;
-        let receipt_key = ReceiptKey::new(fields.run_id().into_bytes(), fields.sequence());
-        let Some(transmit) = self.tx_receipts.get(&receipt_key).copied() else {
+        let Some(state) = self.probes.get(index) else {
+            return Err(ReceiptError::UnknownProbe.into());
+        };
+        let Some(transmit) = state.tx_receipt else {
             return Err(ReceiptError::MissingTransmitReceipt.into());
         };
-        let Some(commitment) = self.commitments.get(&receipt_key).copied() else {
+        let Some(commitment) = state.commitment else {
             return Err(ReceiptError::MissingCommitment.into());
         };
         if !arrival.window().causally_covers(transmit) {
@@ -202,19 +228,32 @@ impl Evaluator {
         }
         self.record_window(arrival.window())?;
         // Every valid destination arrival disproves absence, even when replay
-        // classification later identifies the packet as stale or duplicate
-        self.observed
-            .insert(ObservationKey::from_canary(&arrival.canary()));
-        Ok(self.observe_arrival(&ArrivalEvidence::new(&arrival, &commitment, &transmit)))
+        // classification later identifies the packet as stale
+        if let Some(state) = self.probes.get_mut(index) {
+            state.observed = true;
+        }
+        Ok(self.observe_arrival(
+            index,
+            &ArrivalEvidence::new(&arrival, &commitment, &transmit),
+        ))
     }
 
     /// Build conservative results from all observations and collection facts
     #[must_use]
     pub fn evaluate(&self, context: &EvaluationContext) -> EvaluationReport {
-        // Results follow the same stable rule order as the immutable plan
+        // Planner groups probes contiguously in exact rule order, enabling a single O(R+P) sweep
         let mut results = Vec::with_capacity(self.plan.rules().len());
+        let mut cursor = 0_usize;
+        let probes = self.plan.probes();
         for rule in self.plan.rules() {
-            results.push(self.evaluate_rule(*rule, *context));
+            let start = cursor;
+            while let Some(probe) = probes.get(cursor)
+                && probe.source_segment() == rule.source
+                && probe.destination_segment() == rule.destination
+            {
+                cursor += 1;
+            }
+            results.push(self.evaluate_rule(*rule, start..cursor, *context));
         }
         EvaluationReport {
             plan: self.plan.clone(),
@@ -222,107 +261,123 @@ impl Evaluator {
         }
     }
 
-    fn observe_arrival(&mut self, evidence: &ArrivalEvidence) -> ObservationDisposition {
-        let verified = evidence.arrival().verified();
-        let canary = *verified.as_canary();
-        let key = ObservationKey::from_canary(&canary);
-        // A duplicate is reported separately from a stale sequence
-        if self.accepted.contains_key(&key) {
-            return ObservationDisposition::Ignored(ObservationRejection::Duplicate);
+    fn observe_arrival(
+        &mut self,
+        index: usize,
+        evidence: &ArrivalEvidence,
+    ) -> ObservationDisposition {
+        let canary = evidence.canary();
+        let pair = (canary.source_agent_id(), canary.destination_agent_id());
+        let sequence = canary.sequence();
+        if self
+            .max_sequence
+            .get(&pair)
+            .is_some_and(|previous| sequence <= *previous)
+        {
+            return ObservationDisposition::Ignored(ObservationRejection::Stale);
         }
-        let identity = ObservationIdentity::from_canary(&canary);
-        // One guard per identity keeps l2-canary's table bound local
-        let replay = self.replay.entry(identity).or_default();
-        match replay.accept(&verified) {
-            Ok(()) => {
-                self.accepted.insert(key, *evidence);
-                ObservationDisposition::Accepted
-            }
-            Err(ReplayError::NonIncreasing { .. }) => {
-                ObservationDisposition::Ignored(ObservationRejection::Stale)
-            }
-            Err(ReplayError::IdentityLimit { .. }) => {
-                ObservationDisposition::Ignored(ObservationRejection::ReplayLimit)
-            }
+        self.max_sequence.insert(pair, sequence);
+        if let Some(state) = self.probes.get_mut(index) {
+            state.accepted = Some(*evidence);
         }
+        ObservationDisposition::Accepted
     }
 
-    fn matching_probe(&self, canary: &Canary) -> Option<Probe> {
-        self.plan.probes().iter().copied().find(|probe| {
-            probe.run_id.into_bytes() == canary.run_id().into_bytes()
-                && probe.source_agent_id() == canary.source_agent_id()
-                && probe.destination_agent_id() == canary.destination_agent_id()
-                && probe.sequence == canary.sequence()
-                && probe.nonce == canary.nonce()
-        })
+    fn probe_for_key(&self, run_id: [u8; 16], sequence: u64) -> Option<(usize, Probe)> {
+        if run_id != *self.plan.run_id() || sequence == 0 {
+            return None;
+        }
+        let index = usize::try_from(sequence - 1).ok()?;
+        let probe = *self.plan.probes().get(index)?;
+        (probe.sequence == sequence).then_some((index, probe))
+    }
+
+    fn matching_probe(&self, canary: &Canary) -> Option<(usize, Probe)> {
+        let (index, probe) = self.probe_for_key(canary.run_id().into_bytes(), canary.sequence())?;
+        let matches = probe.source_agent_id() == canary.source_agent_id()
+            && probe.destination_agent_id() == canary.destination_agent_id()
+            && probe.nonce == canary.nonce();
+        matches.then_some((index, probe))
     }
 
     fn classify_mismatch(&self, canary: &Canary) -> ObservationRejection {
         if canary.run_id().into_bytes() != *self.plan.run_id() {
             return ObservationRejection::WrongRun;
         }
-        let source_exists = self.plan.probes().iter().any(|probe| {
-            probe.run_id.into_bytes() == canary.run_id().into_bytes()
-                && probe.source_agent_id() == canary.source_agent_id()
-        });
+        // Check declared plan agents so reverse-direction canaries classify as WrongDirection
+        let source_exists = self
+            .plan
+            .agents()
+            .iter()
+            .any(|agent| agent.id() == canary.source_agent_id());
         if !source_exists {
             return ObservationRejection::WrongSource;
         }
-        let destination_exists = self.plan.probes().iter().any(|probe| {
-            probe.run_id.into_bytes() == canary.run_id().into_bytes()
-                && probe.destination_agent_id() == canary.destination_agent_id()
-        });
+        let destination_exists = self
+            .plan
+            .agents()
+            .iter()
+            .any(|agent| agent.id() == canary.destination_agent_id());
         if !destination_exists {
             return ObservationRejection::WrongDestination;
         }
         let direction_exists = self.plan.probes().iter().any(|probe| {
-            probe.run_id.into_bytes() == canary.run_id().into_bytes()
-                && probe.source_agent_id() == canary.source_agent_id()
+            probe.source_agent_id() == canary.source_agent_id()
                 && probe.destination_agent_id() == canary.destination_agent_id()
         });
         if !direction_exists {
             return ObservationRejection::WrongDirection;
         }
-        let sequence_exists = self.plan.probes().iter().any(|probe| {
-            probe.run_id.into_bytes() == canary.run_id().into_bytes()
-                && probe.source_agent_id() == canary.source_agent_id()
-                && probe.destination_agent_id() == canary.destination_agent_id()
-                && probe.sequence == canary.sequence()
-        });
+        let sequence_exists = self
+            .probe_for_key(canary.run_id().into_bytes(), canary.sequence())
+            .is_some_and(|(_, probe)| {
+                probe.source_agent_id() == canary.source_agent_id()
+                    && probe.destination_agent_id() == canary.destination_agent_id()
+            });
         if !sequence_exists {
             return ObservationRejection::WrongSequence;
         }
         ObservationRejection::WrongNonce
     }
 
-    fn evaluate_rule(&self, rule: crate::DirectedRule, context: EvaluationContext) -> RuleResult {
-        let planned_attempts = self
-            .plan
-            .probes()
-            .iter()
-            .filter(|probe| {
-                probe.source_segment() == rule.source
-                    && probe.destination_segment() == rule.destination
-            })
-            .count();
-        let evidence: Vec<_> = self
-            .plan
-            .probes()
-            .iter()
-            .filter(|probe| {
-                probe.source_segment() == rule.source
-                    && probe.destination_segment() == rule.destination
-            })
-            .filter_map(|probe| {
-                self.accepted
-                    .get(&ObservationKey::from_probe(probe))
-                    .copied()
-            })
-            .collect();
+    fn evaluate_rule(
+        &self,
+        rule: DirectedRule,
+        range: Range<usize>,
+        context: EvaluationContext,
+    ) -> RuleResult {
+        let planned_attempts = range.len();
+        let mut evidence = Vec::new();
+        let mut absence_evidence = Vec::new();
+        let mut missing_commitment = false;
+        let mut missing_tx = false;
+        let mut incomplete_window = false;
+
+        let probes = self.plan.probes().get(range.clone()).unwrap_or_default();
+        let records = self.probes.get(range).unwrap_or_default();
+        for (probe, state) in probes.iter().zip(records) {
+            if let Some(arrival) = state.accepted {
+                evidence.push(arrival);
+            }
+            if !state.observed
+                && let (Some(commitment), Some(transmit), Some(window)) =
+                    (state.commitment, state.tx_receipt, state.window)
+                && window.proves_complete_absence_for(transmit)
+                && let Ok(canary) = probe.canary()
+            {
+                absence_evidence.push(AbsenceEvidence::new(canary, commitment, transmit, window));
+            }
+            missing_commitment |= state.commitment.is_none();
+            missing_tx |= state.tx_receipt.is_none();
+            incomplete_window |= match (state.tx_receipt, state.window) {
+                (Some(transmit), Some(window)) => !window.proves_complete_absence_for(transmit),
+                _ => true,
+            };
+        }
+
         let matching_receipts = evidence.len();
         // Accepted receipts are always a subset of the planned probes
         let missing_attempts = planned_attempts - matching_receipts;
-        let absence_evidence = self.absence_evidence(rule);
         let mut limitations = Vec::new();
         let status = match rule.expectation {
             // Any destination-scoped arrival claim contradicts a deny rule
@@ -340,10 +395,12 @@ impl Evaluator {
             }
             RuleExpectation::Deny => {
                 append_context_limitations(&mut limitations, context);
-                self.append_receipt_limitations(&mut limitations, rule);
-                limitations.push(String::from(
-                    "one or more planned deny attempts had no matching receipt",
-                ));
+                append_receipt_limitations(
+                    &mut limitations,
+                    missing_commitment,
+                    missing_tx,
+                    incomplete_window,
+                );
                 EvaluationStatus::Inconclusive
             }
             RuleExpectation::Allow if missing_attempts == 0 => {
@@ -372,97 +429,48 @@ impl Evaluator {
             limitations,
         }
     }
+}
 
-    fn has_probe_key(&self, key: ReceiptKey) -> bool {
-        self.probe_for_key(key).is_some()
+fn append_context_limitations(limitations: &mut Vec<String>, context: EvaluationContext) {
+    if !context.sender_available {
+        limitations.push(String::from("sender availability was incomplete"));
     }
-
-    fn probe_for_key(&self, key: ReceiptKey) -> Option<&Probe> {
-        self.plan
-            .probes()
-            .iter()
-            .find(|probe| probe.run_id.into_bytes() == key.run_id && probe.sequence == key.sequence)
+    if !context.receiver_available {
+        limitations.push(String::from("receiver availability was incomplete"));
     }
-
-    fn absence_evidence(&self, rule: crate::DirectedRule) -> Vec<AbsenceEvidence> {
-        self.plan
-            .probes()
-            .iter()
-            .filter(|probe| {
-                probe.source_segment() == rule.source
-                    && probe.destination_segment() == rule.destination
-            })
-            .filter_map(|probe| {
-                let canary = probe.canary().ok()?;
-                if self.observed.contains(&ObservationKey::from_probe(probe)) {
-                    return None;
-                }
-                let key = ReceiptKey::from_probe(probe);
-                let commitment = self.commitments.get(&key).copied()?;
-                let transmit = self.tx_receipts.get(&key).copied()?;
-                let window = self.windows.get(&key).copied()?;
-                if commitment.planned_canary() != Some(canary)
-                    || commitment.interface() != transmit.interface()
-                    || commitment.frame_hash() != transmit.frame_hash()
-                    || !window.proves_complete_absence_for(transmit)
-                {
-                    return None;
-                }
-                Some(AbsenceEvidence::new(canary, commitment, transmit, window))
-            })
-            .collect()
+    match context.capture_quality {
+        CaptureQuality::Complete => {}
+        CaptureQuality::Incomplete => {
+            limitations.push(String::from("capture quality was incomplete"));
+        }
+        CaptureQuality::Dropped => {
+            limitations.push(String::from("capture reported dropped observations"));
+        }
     }
+    if context.cancelled {
+        limitations.push(String::from("observation was cancelled before completion"));
+    }
+}
 
-    fn append_receipt_limitations(&self, limitations: &mut Vec<String>, rule: crate::DirectedRule) {
-        let mut missing_tx = false;
-        let mut missing_commitment = false;
-        let mut mismatched_hash = false;
-        let mut mismatched_interface = false;
-        let mut incomplete_window = false;
-        for probe in self.plan.probes().iter().filter(|probe| {
-            probe.source_segment() == rule.source && probe.destination_segment() == rule.destination
-        }) {
-            let key = ReceiptKey::from_probe(probe);
-            let commitment = self.commitments.get(&key);
-            missing_commitment |= commitment.is_none();
-            mismatched_hash |= match (commitment, self.tx_receipts.get(&key)) {
-                (Some(expected), Some(transmit)) => expected.frame_hash() != transmit.frame_hash(),
-                _ => false,
-            };
-            mismatched_interface |= match (commitment, self.tx_receipts.get(&key)) {
-                (Some(expected), Some(transmit)) => expected.interface() != transmit.interface(),
-                _ => false,
-            };
-            missing_tx |= !self.tx_receipts.contains_key(&key);
-            incomplete_window |= match (self.tx_receipts.get(&key), self.windows.get(&key)) {
-                (Some(transmit), Some(window)) => !window.proves_complete_absence_for(*transmit),
-                _ => true,
-            };
-        }
-        if missing_commitment {
-            limitations.push(String::from(
-                "one or more planned probes lack an expected transmit commitment",
-            ));
-        }
-        if mismatched_hash {
-            limitations.push(String::from(
-                "one or more transmit receipts do not match their expected frame commitment",
-            ));
-        }
-        if mismatched_interface {
-            limitations.push(String::from(
-                "one or more transmit receipts use a different interface than their commitment",
-            ));
-        }
-        if missing_tx {
-            limitations.push(String::from(
-                "one or more planned probes lack a committed transmit receipt",
-            ));
-        }
-        if incomplete_window {
-            limitations.push(String::from(
-                "one or more receiver windows lack complete loss-free coverage of the committed send",
-            ));
-        }
+fn append_receipt_limitations(
+    limitations: &mut Vec<String>,
+    missing_commitment: bool,
+    missing_tx: bool,
+    incomplete_window: bool,
+) {
+    if missing_commitment {
+        limitations.push(String::from(
+            "one or more planned probes lack an expected transmit commitment",
+        ));
+    }
+    if missing_tx {
+        limitations.push(String::from(
+            "one or more planned probes lack a committed transmit receipt",
+        ));
+    }
+    if incomplete_window {
+        limitations.push(String::from(
+            "one or more receiver windows lack complete loss-free coverage of the committed send",
+        ));
     }
 }

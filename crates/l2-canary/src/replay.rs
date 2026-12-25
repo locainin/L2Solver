@@ -1,10 +1,6 @@
-use crate::{CanaryIdentity, MAX_REPLAY_IDENTITIES, ReplayError, VerifiedCanary};
+use std::collections::HashMap;
 
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-struct ReplayEntry {
-    identity: CanaryIdentity,
-    sequence: u64,
-}
+use crate::{CanaryIdentity, MAX_REPLAY_IDENTITIES, ReplayError, VerifiedCanary};
 
 /// Bounded sequence tracking for authenticated canaries
 ///
@@ -12,16 +8,14 @@ struct ReplayEntry {
 /// It stores identities and the newest sequence without payloads or secrets
 #[derive(Clone, Debug, Default)]
 pub struct ReplayGuard {
-    entries: Vec<ReplayEntry>,
+    entries: HashMap<CanaryIdentity, u64>,
 }
 
 impl ReplayGuard {
     /// Create an empty guard
     #[must_use]
-    pub const fn new() -> Self {
-        Self {
-            entries: Vec::new(),
-        }
+    pub fn new() -> Self {
+        Self::default()
     }
 
     /// Accept a sequence only when it increases for its identity tuple
@@ -32,18 +26,15 @@ impl ReplayGuard {
     /// or [`ReplayError::IdentityLimit`] when the bounded table is full
     pub fn accept(&mut self, canary: &VerifiedCanary) -> Result<(), ReplayError> {
         let identity = canary.identity();
-        if let Some(entry) = self
-            .entries
-            .iter_mut()
-            .find(|entry| entry.identity == identity)
-        {
-            if canary.sequence() <= entry.sequence {
+        let sequence = canary.sequence();
+        if let Some(previous) = self.entries.get_mut(&identity) {
+            if sequence <= *previous {
                 return Err(ReplayError::NonIncreasing {
-                    previous: entry.sequence,
-                    sequence: canary.sequence(),
+                    previous: *previous,
+                    sequence,
                 });
             }
-            entry.sequence = canary.sequence();
+            *previous = sequence;
             return Ok(());
         }
         if self.entries.len() >= MAX_REPLAY_IDENTITIES {
@@ -51,22 +42,19 @@ impl ReplayGuard {
                 max: MAX_REPLAY_IDENTITIES,
             });
         }
-        self.entries.push(ReplayEntry {
-            identity,
-            sequence: canary.sequence(),
-        });
+        self.entries.insert(identity, sequence);
         Ok(())
     }
 
     /// Number of identity tuples currently retained
     #[must_use]
-    pub const fn len(&self) -> usize {
+    pub fn len(&self) -> usize {
         self.entries.len()
     }
 
     /// Whether no identity tuples have been accepted
     #[must_use]
-    pub const fn is_empty(&self) -> bool {
+    pub fn is_empty(&self) -> bool {
         self.entries.is_empty()
     }
 }

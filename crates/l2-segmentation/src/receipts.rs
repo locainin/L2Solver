@@ -6,9 +6,8 @@
 use l2_canary::{Canary, ID_LEN, VerifiedCanary};
 use l2_capture::PacketReference;
 use l2_helper_protocol::InterfaceBindingRequest;
-use sha2::{Digest, Sha256};
 
-use crate::{AgentId, PlannedCanaryFrame, ReceiptError};
+use crate::{AgentId, PlannedCanaryFrame, ReceiptError, planned_frame::frame_digest_and_len};
 
 /// Checked identity for one local monotonic clock domain
 #[derive(Clone, Copy, Debug, Eq, Hash, Ord, PartialEq, PartialOrd)]
@@ -274,9 +273,8 @@ impl TxCommitment {
         }
         // Commitments represent complete frames, not arbitrary digest claims
         l2_core::decode(frame).map_err(|_| ReceiptError::InvalidFrame)?;
-        let frame_hash: [u8; 32] = Sha256::digest(frame).into();
-        let frame_length =
-            u64::try_from(frame.len()).map_err(|_| ReceiptError::FrameLengthOverflow)?;
+        let (frame_hash, frame_length) =
+            frame_digest_and_len(frame).ok_or(ReceiptError::FrameLengthOverflow)?;
         if frame_hash.iter().all(|byte| *byte == 0) {
             return Err(ReceiptError::ZeroFrameHash);
         }
@@ -556,12 +554,12 @@ impl ObservationWindowReceipt {
     /// causally
     #[must_use]
     pub fn causally_covers(self, transmit: TxReceipt) -> bool {
+        // Constructors already guarantee arm_ack.run_id == self.run_id,
+        // transmit.committed_event.run_id == transmit.run_id, and close_issued < complete
         self.run_id == transmit.run_id
             && self.sequence == transmit.sequence
-            && self.timing.arm_ack().run_id() == transmit.committed_event().run_id()
             && self.timing.arm_ack().ordinal() < transmit.committed_event().ordinal()
             && transmit.committed_event().ordinal() < self.timing.close_issued().ordinal()
-            && self.timing.close_issued().ordinal() < self.timing.complete().ordinal()
     }
 
     /// Return whether the supplied claims structurally support causal absence
@@ -632,11 +630,6 @@ impl CanaryArrivalReceipt {
     #[must_use]
     pub const fn canary(self) -> Canary {
         self.verified.into_canary()
-    }
-
-    /// Return the authenticated wrapper for replay validation inside this crate
-    pub(crate) const fn verified(self) -> VerifiedCanary {
-        self.verified
     }
 
     /// Return the receiver that claims the destination observation

@@ -1,7 +1,7 @@
 //! Time-ordered bounded event storage
 
 use crate::{Event, MonoTime};
-use std::collections::{BTreeMap, VecDeque};
+use std::collections::{BTreeMap, VecDeque, btree_map::Entry};
 
 #[derive(Debug)]
 pub struct EventQueue {
@@ -31,10 +31,12 @@ impl EventQueue {
     }
 
     pub(super) fn pop_at(&mut self, at: MonoTime) -> Option<Event> {
-        let mut pending = self.by_time.remove(&at)?;
-        let event = pending.pop_front()?;
-        if !pending.is_empty() {
-            self.by_time.insert(at, pending);
+        let Entry::Occupied(mut entry) = self.by_time.entry(at) else {
+            return None;
+        };
+        let event = entry.get_mut().pop_front()?;
+        if entry.get().is_empty() {
+            entry.remove();
         }
         self.length -= 1;
         Some(event)

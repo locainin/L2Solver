@@ -1,7 +1,6 @@
 //! Stateful evaluation of authenticated canary observations
 
 mod engine;
-mod support;
 mod types;
 
 pub use self::engine::Evaluator;

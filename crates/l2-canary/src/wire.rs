@@ -22,18 +22,17 @@ mod internal_tests;
 /// Rejects fields outside the directional session-key scope
 pub fn encode(canary: &Canary, key: &SessionKey) -> Result<[u8; WIRE_LEN], KeyError> {
     validate_key_scope(canary.identity(), key.identity())?;
-    let header = encode_header(canary, VERSION)?;
-    let tag = authenticate(key, DOMAIN_SEPARATOR, &ETHER_TYPE.to_be_bytes(), &header)?;
+    let header = encode_header(canary)?;
+    let tag = authenticate(key, &header)?;
     let mut wire = [0; WIRE_LEN];
     write_at(&mut wire, 0, &header)?;
     write_at(&mut wire, HEADER_LEN, &tag)?;
     Ok(wire)
 }
 
-// The UDP marker reuses these identity fields with its own HMAC domain
-pub fn encode_header(canary: &Canary, version: u8) -> Result<[u8; HEADER_LEN], KeyError> {
+fn encode_header(canary: &Canary) -> Result<[u8; HEADER_LEN], KeyError> {
     let mut header = [0; HEADER_LEN];
-    write_at(&mut header, 0, &[version])?;
+    write_at(&mut header, 0, &[VERSION])?;
     write_at(&mut header, RUN_ID_OFFSET, canary.run_id().as_bytes())?;
     write_at(
         &mut header,
@@ -66,21 +65,15 @@ pub fn verify(
     key: &SessionKey,
 ) -> Result<VerifiedCanary, DecodeError> {
     let input = packet.wire();
-    let (header, tag) = checked_wire_parts::<WIRE_LEN, HEADER_LEN>(input, VERSION)?;
-    verify_tag(
-        key,
-        DOMAIN_SEPARATOR,
-        &ETHER_TYPE.to_be_bytes(),
-        header,
-        tag,
-    )?;
+    let (header, tag) = checked_wire_parts(input)?;
+    verify_tag(key, header, tag)?;
     let canary = decode_header(input)?;
     validate_decode_scope(canary.identity(), key.identity())?;
     Ok(VerifiedCanary::new(canary, Sha256::digest(input).into()))
 }
 
 // Fields are decoded only after the containing wire passes authentication
-pub fn decode_header(input: &[u8]) -> Result<Canary, DecodeError> {
+fn decode_header(input: &[u8]) -> Result<Canary, DecodeError> {
     let Some(run_id) = read_array::<ID_LEN>(input, RUN_ID_OFFSET) else {
         return Err(truncated(input));
     };
@@ -107,48 +100,35 @@ pub fn decode_header(input: &[u8]) -> Result<Canary, DecodeError> {
     Canary::new(identity, sequence, nonce).map_err(|_| DecodeError::ZeroSequence)
 }
 
-pub fn checked_wire_parts<const WIRE: usize, const HEADER: usize>(
-    input: &[u8],
-    expected_version: u8,
-) -> Result<(&[u8], &[u8]), DecodeError> {
-    let truncated = || DecodeError::Truncated {
-        needed: WIRE,
-        available: input.len(),
-    };
-    if input.len() < WIRE {
-        return Err(truncated());
+fn checked_wire_parts(input: &[u8]) -> Result<(&[u8], &[u8]), DecodeError> {
+    if input.len() < WIRE_LEN {
+        return Err(truncated(input));
     }
-    if input.len() > WIRE {
+    if input.len() > WIRE_LEN {
         return Err(DecodeError::TrailingBytes {
-            expected: WIRE,
+            expected: WIRE_LEN,
             actual: input.len(),
         });
     }
     let Some(&version) = input.first() else {
-        return Err(truncated());
+        return Err(truncated(input));
     };
-    if version != expected_version {
+    if version != VERSION {
         return Err(DecodeError::UnsupportedVersion { value: version });
     }
-    let Some(header) = input.get(..HEADER) else {
-        return Err(truncated());
+    let Some(header) = input.get(..HEADER_LEN) else {
+        return Err(truncated(input));
     };
-    let Some(tag) = input.get(HEADER..WIRE) else {
-        return Err(truncated());
+    let Some(tag) = input.get(HEADER_LEN..WIRE_LEN) else {
+        return Err(truncated(input));
     };
     Ok((header, tag))
 }
 
-pub fn verify_tag(
-    key: &SessionKey,
-    domain: &[u8],
-    protocol: &[u8],
-    header: &[u8],
-    tag: &[u8],
-) -> Result<(), DecodeError> {
+fn verify_tag(key: &SessionKey, header: &[u8], tag: &[u8]) -> Result<(), DecodeError> {
     let mut mac = new_mac(key).map_err(|_| DecodeError::InvalidTag)?;
-    mac.update(domain);
-    mac.update(protocol);
+    mac.update(DOMAIN_SEPARATOR);
+    mac.update(&ETHER_TYPE.to_be_bytes());
     mac.update(header);
     if mac.verify_slice(tag).is_err() {
         return Err(DecodeError::InvalidTag);
@@ -175,16 +155,7 @@ pub fn verify_for(
     expected: &CanaryIdentity,
 ) -> Result<VerifiedCanary, DecodeError> {
     let canary = verify(packet, key)?;
-    let fields = canary.as_canary();
-    if fields.run_id() != expected.run_id() {
-        return Err(DecodeError::UnexpectedRun);
-    }
-    if fields.source_agent_id() != expected.source_agent_id() {
-        return Err(DecodeError::UnexpectedSourceAgent);
-    }
-    if fields.destination_agent_id() != expected.destination_agent_id() {
-        return Err(DecodeError::UnexpectedDestinationAgent);
-    }
+    validate_decode_scope(canary.identity(), *expected)?;
     Ok(canary)
 }
 
@@ -192,15 +163,10 @@ fn new_mac(key: &SessionKey) -> Result<HmacSha256, KeyError> {
     HmacSha256::new_from_slice(key.as_bytes()?).map_err(|_| KeyError::InternalInvariant)
 }
 
-pub fn authenticate(
-    key: &SessionKey,
-    domain: &[u8],
-    protocol: &[u8],
-    header: &[u8],
-) -> Result<[u8; TAG_LEN], KeyError> {
+fn authenticate(key: &SessionKey, header: &[u8]) -> Result<[u8; TAG_LEN], KeyError> {
     let mut mac = new_mac(key)?;
-    mac.update(domain);
-    mac.update(protocol);
+    mac.update(DOMAIN_SEPARATOR);
+    mac.update(&ETHER_TYPE.to_be_bytes());
     mac.update(header);
     let mut output = mac.finalize().into_bytes();
     let mut tag = [0; TAG_LEN];
@@ -209,10 +175,7 @@ pub fn authenticate(
     Ok(tag)
 }
 
-pub fn validate_key_scope(
-    actual: CanaryIdentity,
-    expected: CanaryIdentity,
-) -> Result<(), KeyError> {
+fn validate_key_scope(actual: CanaryIdentity, expected: CanaryIdentity) -> Result<(), KeyError> {
     if actual.run_id() != expected.run_id() {
         return Err(KeyError::RunMismatch);
     }
@@ -225,7 +188,7 @@ pub fn validate_key_scope(
     Ok(())
 }
 
-pub fn validate_decode_scope(
+fn validate_decode_scope(
     actual: CanaryIdentity,
     expected: CanaryIdentity,
 ) -> Result<(), DecodeError> {
@@ -241,13 +204,13 @@ pub fn validate_decode_scope(
     Ok(())
 }
 
-pub fn read_array<const N: usize>(input: &[u8], offset: usize) -> Option<[u8; N]> {
+fn read_array<const N: usize>(input: &[u8], offset: usize) -> Option<[u8; N]> {
     let end = offset.checked_add(N)?;
     let bytes = input.get(offset..end)?;
     bytes.try_into().ok()
 }
 
-pub fn write_at<const W: usize, const N: usize>(
+fn write_at<const W: usize, const N: usize>(
     wire: &mut [u8; W],
     offset: usize,
     value: &[u8; N],
