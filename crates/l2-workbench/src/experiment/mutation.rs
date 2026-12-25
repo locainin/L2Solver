@@ -140,14 +140,6 @@ fn decode_hex(hex: &str) -> Result<Vec<u8>, MutationFailure> {
         return Err(MutationFailure::InvalidHex);
     }
     let mut output = reserve(hex.len() / 2)?;
-    for &[high, low] in hex.as_bytes().as_chunks::<2>().0 {
-        let Some(high) = crate::hex::decode_nibble(high) else {
-            return Err(MutationFailure::InvalidHex);
-        };
-        let Some(low) = crate::hex::decode_nibble(low) else {
-            return Err(MutationFailure::InvalidHex);
-        };
-        output.push((high << 4) | low);
-    }
+    l2_core::hex::decode_hex_into(hex, &mut output).map_err(|_| MutationFailure::InvalidHex)?;
     Ok(output)
 }

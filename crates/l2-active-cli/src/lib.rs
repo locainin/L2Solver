@@ -157,41 +157,13 @@ pub use vlan_arguments::{
     VlanCommand,
 };
 
-pub(crate) const fn hex_digit(nibble: u8) -> u8 {
-    let masked = nibble & 0x0f;
-    if masked < 10 {
-        b'0' + masked
-    } else {
-        b'a' + (masked - 10)
-    }
-}
-
 /// Zero-allocation stack formatter and JSON serializer for six-byte MAC addresses
 #[derive(Clone, Copy)]
 pub(crate) struct MacText(pub [u8; 6]);
 
 impl MacText {
     const fn to_ascii(self) -> [u8; 17] {
-        let [b0, b1, b2, b3, b4, b5] = self.0;
-        [
-            hex_digit(b0 >> 4),
-            hex_digit(b0),
-            b':',
-            hex_digit(b1 >> 4),
-            hex_digit(b1),
-            b':',
-            hex_digit(b2 >> 4),
-            hex_digit(b2),
-            b':',
-            hex_digit(b3 >> 4),
-            hex_digit(b3),
-            b':',
-            hex_digit(b4 >> 4),
-            hex_digit(b4),
-            b':',
-            hex_digit(b5 >> 4),
-            hex_digit(b5),
-        ]
+        l2_core::format_mac_ascii(self.0)
     }
 }
 

@@ -102,7 +102,7 @@ pub(super) fn solicit(
     let ethernet = EthernetFrame {
         destination: ALL_DHCP_MAC,
         source: source_mac.bytes(),
-        vlan_tags: Vec::new(),
+        vlan_tags: l2_core::VlanTags::new(),
         field: FrameField::EtherType(0x86dd),
         payload: &payload,
         padding: &[],

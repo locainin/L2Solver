@@ -105,17 +105,12 @@ pub(super) fn byte_length(value: &str) -> Result<usize, String> {
 /// # Errors
 /// Returns an error if the length is odd or any byte is not an ASCII hex digit
 pub fn decode_hex(value: &str) -> Result<Vec<u8>, &'static str> {
-    let bytes = value.as_bytes();
-    if !bytes.len().is_multiple_of(2) {
-        return Err("hex input must contain an even number of ASCII hexadecimal digits");
-    }
-    let mut output = Vec::with_capacity(bytes.len() / 2);
-    for &[high, low] in bytes.as_chunks::<2>().0 {
-        let high = hex_nibble(high).ok_or("hex input contains an invalid digit")?;
-        let low = hex_nibble(low).ok_or("hex input contains an invalid digit")?;
-        output.push((high << 4) | low);
-    }
-    Ok(output)
+    l2_core::hex::decode_hex(value).map_err(|error| match error {
+        l2_core::hex::HexDecodeError::OddLength => {
+            "hex input must contain an even number of ASCII hexadecimal digits"
+        }
+        l2_core::hex::HexDecodeError::InvalidDigit { .. } => "hex input contains an invalid digit",
+    })
 }
 
 pub(super) fn xor_key(value: &str) -> Result<Vec<u8>, String> {
@@ -128,15 +123,6 @@ pub(super) fn xor_key(value: &str) -> Result<Vec<u8>, String> {
         return Err(String::from("XOR key must contain at most 256 bytes"));
     }
     decode_hex(value).map_err(|_| String::from(INVALID_XOR_HEX))
-}
-
-const fn hex_nibble(value: u8) -> Option<u8> {
-    match value {
-        b'0'..=b'9' => Some(value - b'0'),
-        b'a'..=b'f' => Some(value - b'a' + 10),
-        b'A'..=b'F' => Some(value - b'A' + 10),
-        _ => None,
-    }
 }
 
 pub(super) fn profile(value: &str) -> Result<AssessmentProfile, String> {

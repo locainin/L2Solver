@@ -9,7 +9,7 @@ const MANIFEST_LIMITATION: &str = "Acquisition note retained only in the bundle 
 
 fn capture_with_context_only_tcp_run() -> Result<Vec<u8>, Box<dyn Error>> {
     let mut bytes = empty_capture();
-    let tcp = tcp_support::frame(100, 0x02, b"abc", Vec::new(), 0)?;
+    let tcp = tcp_support::frame(100, 0x02, b"abc", &[], 0)?;
     crate::pcap_support::append_pcap_record(&mut bytes, 1, 0, tcp.bytes())?;
     crate::pcap_support::append_pcap_record(
         &mut bytes,

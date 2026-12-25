@@ -492,21 +492,7 @@ fn map_range(
     Ok(ranges)
 }
 
-fn read_array<const N: usize>(bytes: &[u8], offset: usize) -> Option<[u8; N]> {
-    bytes.get(offset..offset.checked_add(N)?)?.try_into().ok()
-}
-
-fn read_u16(bytes: &[u8], offset: usize) -> Option<u16> {
-    Some(u16::from_le_bytes(read_array(bytes, offset)?))
-}
-
-fn read_u32(bytes: &[u8], offset: usize) -> Option<u32> {
-    Some(u32::from_le_bytes(read_array(bytes, offset)?))
-}
-
-fn read_u64(bytes: &[u8], offset: usize) -> Option<u64> {
-    Some(u64::from_le_bytes(read_array(bytes, offset)?))
-}
+use l2_core::wire::{read_u16_le as read_u16, read_u32_le as read_u32, read_u64_le as read_u64};
 
 #[cfg(test)]
 mod tests {

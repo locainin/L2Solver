@@ -259,7 +259,7 @@ fn pagp_tlv_frame(
     let ethernet = l2_core::EthernetFrame {
         destination: decoded.destination,
         source: decoded.source,
-        vlan_tags: Vec::new(),
+        vlan_tags: l2_core::VlanTags::new(),
         field: l2_core::FrameField::Length(u16::try_from(payload.len())?),
         payload: &payload,
         padding: &[],

@@ -4,13 +4,13 @@ use l2_codecs::{
     HsrpAuthPosture, IpFamily, StpFrame, VrrpAuthPosture, VtpKind, classify_hsrp_v1_auth,
     classify_hsrp_v2_auth, classify_vrrp_auth, decode_dtp, decode_vtp,
 };
-use l2_core::{EthernetFrame, FrameField};
+use l2_core::{EthernetFrame, FrameField, display_mac};
 use l2_discovery::{Fingerprint, FingerprintStatus, Protocol, ip_header, ip_packet};
 use std::fmt::Write;
 
 use crate::{
     InterfaceObservation, MisconfigurationKind, MisconfigurationObservation, ResourceLimit,
-    ResourceLimitStatus, inventory,
+    ResourceLimitStatus,
 };
 
 const MAX_MISCONFIGURATIONS_PER_INTERFACE: usize = 64;
@@ -50,7 +50,7 @@ pub fn collect(
             format!(
                 "STP BPDU advertises root bridge priority 0 (ext={}, mac={})",
                 root.system_id_extension,
-                inventory::mac(root.mac),
+                display_mac(root.mac),
             ),
             limits,
         );
@@ -116,7 +116,7 @@ fn inspect_hsrp(
         sequence,
         format!(
             "{version} advertisement from {} {reason}",
-            inventory::mac(frame.source)
+            display_mac(frame.source)
         ),
         limits,
     )
@@ -150,14 +150,14 @@ fn inspect_vrrp(
             MisconfigurationKind::VrrpNoAuth,
             format!(
                 "VRRP advertisement from {} carries no built-in authentication",
-                inventory::mac(frame.source)
+                display_mac(frame.source)
             ),
         ),
         VrrpAuthPosture::SimpleText => (
             MisconfigurationKind::VrrpPlaintextAuth,
             format!(
                 "VRRPv2 advertisement from {} uses deprecated plaintext authentication",
-                inventory::mac(frame.source)
+                display_mac(frame.source)
             ),
         ),
         VrrpAuthPosture::IpAuthHeader => return false,
@@ -192,7 +192,7 @@ fn inspect_dtp(
         sequence,
         format!(
             "DTP frame from {} advertises negotiable mode '{admin_mode}' (status=0x{status:02x})",
-            inventory::mac(frame.source)
+            display_mac(frame.source)
         ),
         limits,
     )
@@ -227,7 +227,7 @@ fn inspect_vtp(
         format!(
             "VTP v{} exposed from {} domain='{}' ({extra})",
             vtp.version,
-            inventory::mac(frame.source),
+            display_mac(frame.source),
             domain.escape_debug(),
         ),
         limits,
@@ -257,7 +257,7 @@ fn inspect_cdp(
         sequence,
         format!(
             "CDP advertisement from {} (device='{}') exposes metadata (software_version={has_version}, platform={has_platform}, addresses={has_mgmt})",
-            inventory::mac(frame.source),
+            display_mac(frame.source),
             device.escape_debug(),
         ),
         limits,

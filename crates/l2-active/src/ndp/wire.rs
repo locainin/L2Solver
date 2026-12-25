@@ -59,7 +59,7 @@ pub(super) fn solicitation(
     let ethernet = EthernetFrame {
         destination: [0x33, 0x33, 0xff, a, b, c],
         source: source_mac.bytes(),
-        vlan_tags: Vec::new(),
+        vlan_tags: l2_core::VlanTags::new(),
         field: FrameField::EtherType(0x86dd),
         payload: &payload,
         padding: &[],

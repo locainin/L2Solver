@@ -60,7 +60,7 @@ fn key_frame(
     let ethernet = EthernetFrame {
         destination,
         source,
-        vlan_tags: Vec::new(),
+        vlan_tags: l2_core::VlanTags::new(),
         field: FrameField::EtherType(EAPOL_ETHERTYPE),
         payload: &eapol,
         padding: &[],

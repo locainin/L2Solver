@@ -135,32 +135,13 @@ fn decode_hex_bytes(hex: &str) -> Result<Vec<u8>, Error> {
     let mut out = Vec::new();
     out.try_reserve_exact(bytes.len() / 2)
         .map_err(|_| Error::Allocation)?;
-    for &[high, low] in bytes.as_chunks::<2>().0 {
-        let high = hex_nibble(high).ok_or_else(|| {
-            Error::Encoding(io::Error::new(
-                io::ErrorKind::InvalidInput,
-                "VTP snapshot `name_hex` contains non-hex data",
-            ))
-        })?;
-        let low = hex_nibble(low).ok_or_else(|| {
-            Error::Encoding(io::Error::new(
-                io::ErrorKind::InvalidInput,
-                "VTP snapshot `name_hex` contains non-hex data",
-            ))
-        })?;
-        out.push((high << 4) | low);
-    }
+    l2_core::hex::decode_hex_into(hex, &mut out).map_err(|_| {
+        Error::Encoding(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "VTP snapshot `name_hex` contains non-hex data",
+        ))
+    })?;
     Ok(out)
-}
-
-#[cfg(target_os = "linux")]
-const fn hex_nibble(value: u8) -> Option<u8> {
-    match value {
-        b'0'..=b'9' => Some(value - b'0'),
-        b'a'..=b'f' => Some(value - b'a' + 10),
-        b'A'..=b'F' => Some(value - b'A' + 10),
-        _ => None,
-    }
 }
 
 #[cfg(target_os = "linux")]

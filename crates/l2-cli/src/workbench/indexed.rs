@@ -158,24 +158,14 @@ fn occurrence_cursor(
 }
 
 fn decode_hex(value: &str) -> Result<Vec<u8>, Box<dyn Error>> {
-    let (chunks, remainder) = value.as_bytes().as_chunks::<2>();
-    let mut bytes = Vec::with_capacity(value.len() / 2);
-    for &[high, low] in chunks {
-        bytes.push((hex_digit(high)? << 4) | hex_digit(low)?);
-    }
-    if !remainder.is_empty() {
-        return Err(invalid_argument("hex key must contain pairs of digits"));
-    }
-    Ok(bytes)
-}
-
-fn hex_digit(value: u8) -> Result<u8, Box<dyn Error>> {
-    match value {
-        b'0'..=b'9' => Ok(value - b'0'),
-        b'a'..=b'f' => Ok(value - b'a' + 10),
-        b'A'..=b'F' => Ok(value - b'A' + 10),
-        _ => Err(invalid_argument("hex key contains a non-hexadecimal digit")),
-    }
+    l2_core::hex::decode_hex(value).map_err(|error| match error {
+        l2_core::hex::HexDecodeError::OddLength => {
+            invalid_argument("hex key must contain pairs of digits")
+        }
+        l2_core::hex::HexDecodeError::InvalidDigit { .. } => {
+            invalid_argument("hex key contains a non-hexadecimal digit")
+        }
+    })
 }
 
 fn invalid_argument(message: &str) -> Box<dyn Error> {

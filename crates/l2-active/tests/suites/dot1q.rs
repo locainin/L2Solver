@@ -44,12 +44,12 @@ fn stack(service_vlan: u16, customer_vlan: u16) -> Result<QinQStack, Box<dyn Err
     ))
 }
 
-fn transformed_frame(frame: &[u8], tags: Vec<VlanTag>) -> Result<Vec<u8>, Box<dyn Error>> {
+fn transformed_frame(frame: &[u8], tags: &[VlanTag]) -> Result<Vec<u8>, Box<dyn Error>> {
     let decoded = l2_core::decode(frame)?;
     let transformed = EthernetFrame {
         destination: decoded.destination,
         source: decoded.source,
-        vlan_tags: tags,
+        vlan_tags: l2_core::VlanTags::try_from_slice(tags)?,
         field: FrameField::EtherType(l2_canary::ETHER_TYPE),
         payload: decoded.payload,
         padding: &[],
@@ -180,12 +180,12 @@ fn provider_qinq_classifies_each_exact_tag_transformation() -> Result<(), Box<dy
         (
             transformed_frame(
                 probe.frame(),
-                vec![*decoded.vlan_tags.get(1).ok_or("missing inner tag")?],
+                &[*decoded.vlan_tags.get(1).ok_or("missing inner tag")?],
             )?,
             QinQTransformation::OuterTagPopped,
         ),
         (
-            transformed_frame(probe.frame(), Vec::new())?,
+            transformed_frame(probe.frame(), &[])?,
             QinQTransformation::AllTagsPopped,
         ),
     ];
@@ -252,7 +252,7 @@ fn provider_qinq_reconstructs_auxiliary_offloaded_vlan_tags() -> Result<(), Box<
     let cases = [
         // Linux RX offload strips the outer tag from an intact double-tagged frame
         (
-            transformed_frame(probe.frame(), vec![inner])?,
+            transformed_frame(probe.frame(), &[inner])?,
             l2_capture::VlanAuxData {
                 tpid: outer.tpid,
                 tci: outer.tci,
@@ -261,7 +261,7 @@ fn provider_qinq_reconstructs_auxiliary_offloaded_vlan_tags() -> Result<(), Box<
         ),
         // Linux RX offload strips the remaining inner tag from an outer-popped frame
         (
-            transformed_frame(probe.frame(), Vec::new())?,
+            transformed_frame(probe.frame(), &[])?,
             l2_capture::VlanAuxData {
                 tpid: inner.tpid,
                 tci: inner.tci,

@@ -18,7 +18,7 @@ pub(super) fn start(source: MacAddress) -> Result<[u8; START_LEN], l2_core::Enco
     let frame = EthernetFrame {
         destination: PAE_GROUP,
         source: source.bytes(),
-        vlan_tags: Vec::new(),
+        vlan_tags: l2_core::VlanTags::new(),
         field: FrameField::EtherType(EAPOL_ETHERTYPE),
         payload: &eapol,
         padding: &[0; 42],

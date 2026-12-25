@@ -86,7 +86,7 @@ fn build_ra_frame(
     let eth = EthernetFrame {
         destination: eth_dst,
         source: eth_src,
-        vlan_tags: Vec::new(),
+        vlan_tags: l2_core::VlanTags::new(),
         field: FrameField::EtherType(0x86dd),
         payload: &ipv6_buf,
         padding: &[],
@@ -153,7 +153,7 @@ fn build_dhcpv6_advertise_frame(
     let eth = EthernetFrame {
         destination: client_mac,
         source: server_mac,
-        vlan_tags: Vec::new(),
+        vlan_tags: l2_core::VlanTags::new(),
         field: FrameField::EtherType(0x86dd),
         payload: &ipv6_buf,
         padding: &[],
@@ -458,7 +458,7 @@ fn build_dhcpv6_from_body(
     let eth = EthernetFrame {
         destination: client_mac,
         source: server_mac,
-        vlan_tags: Vec::new(),
+        vlan_tags: l2_core::VlanTags::new(),
         field: FrameField::EtherType(0x86dd),
         payload: &ipv6_buf,
         padding: &[],

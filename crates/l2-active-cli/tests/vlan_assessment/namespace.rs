@@ -177,16 +177,7 @@ fn check_scope(report: &serde_json::Value) -> Result<(), Box<dyn Error>> {
 }
 
 fn parse_mac(text: &str) -> Result<[u8; 6], Box<dyn Error>> {
-    let mut bytes = [0_u8; 6];
-    let mut parts = text.split(':');
-    for slot in &mut bytes {
-        let part = parts.next().ok_or("short MAC address")?;
-        *slot = u8::from_str_radix(part, 16)?;
-    }
-    if parts.next().is_some() {
-        return Err("trailing MAC address octet".into());
-    }
-    Ok(bytes)
+    Ok(l2_core::parse_mac(text)?)
 }
 
 fn expected_reply_hex(report: &serde_json::Value, phase: &str) -> Result<String, Box<dyn Error>> {

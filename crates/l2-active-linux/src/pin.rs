@@ -294,22 +294,15 @@ fn read_bounded(reader: &mut impl Read, buffer: &mut [u8]) -> io::Result<usize> 
 }
 
 fn parse_mac(value: &str) -> io::Result<[u8; 6]> {
-    let mut mac = [0_u8; 6];
-    let mut count = 0_usize;
-    for part in value.split(':') {
-        let byte = u8::from_str_radix(part, 16).map_err(invalid_data)?;
-        if let Some(slot) = mac.get_mut(count) {
-            *slot = byte;
-        }
-        count += 1;
-    }
-    if count != 6 {
-        return Err(io::Error::new(
+    l2_core::parse_mac(value).map_err(|error| match error {
+        l2_core::MacParseError::InvalidOctetCount => io::Error::new(
             io::ErrorKind::Unsupported,
             "interface does not have a six-byte hardware address",
-        ));
-    }
-    Ok(mac)
+        ),
+        l2_core::MacParseError::InvalidOctetLength | l2_core::MacParseError::InvalidHexDigit => {
+            invalid_data(error)
+        }
+    })
 }
 
 fn ip_assignments(

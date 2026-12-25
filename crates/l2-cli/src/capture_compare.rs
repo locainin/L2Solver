@@ -9,7 +9,7 @@ use l2_cli::byte_compare::{self, ByteComparison, CompareOptions};
 use l2_pcap::CaptureSource;
 use serde::Serialize;
 use sha2::{Digest, Sha256};
-use std::{error::Error, fmt::Write as FmtWrite, io::Write};
+use std::{error::Error, io::Write};
 
 const MAX_COMPARISON_REPORT_BYTES: usize = 64 * 1024;
 
@@ -76,7 +76,7 @@ pub fn run(options: &CaptureCompareOptions, output: &mut impl Write) -> Result<(
     // The compared prefix plus each separate tail recovers its selected length
     let left_selected_length = comparison.compared_length + comparison.left_tail_length;
     let right_selected_length = comparison.compared_length + comparison.right_tail_length;
-    let supplied_xor_key_hex = options.xor_key.as_deref().map(hex_encode).transpose()?;
+    let supplied_xor_key_hex = options.xor_key.as_deref().map(l2_core::hex::encode_hex);
 
     let report = CaptureCompareReport {
         schema_version: 1,
@@ -169,14 +169,6 @@ fn selection_report(
         captured_frame_offset: offset,
         selected_length,
     }
-}
-
-fn hex_encode(bytes: &[u8]) -> Result<String, std::fmt::Error> {
-    let mut encoded = String::with_capacity(bytes.len() * 2);
-    for byte in bytes {
-        write!(&mut encoded, "{byte:02x}")?;
-    }
-    Ok(encoded)
 }
 
 fn write_text(report: &CaptureCompareReport, output: &mut impl Write) -> std::io::Result<()> {

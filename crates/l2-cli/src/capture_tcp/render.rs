@@ -53,11 +53,7 @@ pub(super) fn text(report: &CaptureTcpReport, output: &mut impl Write) -> io::Re
 }
 
 fn hex_line(bytes: &[u8], output: &mut impl Write) -> io::Result<()> {
-    write!(output, "  hex=")?;
-    for byte in bytes {
-        write!(output, "{byte:02x}")?;
-    }
-    writeln!(output)
+    writeln!(output, "  hex={}", l2_core::hex::encode_hex(bytes))
 }
 
 fn summary(report: &CaptureTcpReport, output: &mut impl Write) -> io::Result<()> {

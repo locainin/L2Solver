@@ -38,22 +38,7 @@ pub(super) fn ipv4_literal(value: &str) -> Result<Ipv4Addr, String> {
 }
 
 pub fn mac_address(value: &str) -> Result<MacAddress, String> {
-    let mut parts = value.split(':');
-    let mut bytes = [0_u8; 6];
-    for byte in &mut bytes {
-        let Some(part) = parts.next() else {
-            return Err("MAC address requires six hexadecimal octets".into());
-        };
-        let &[high, low] = part.as_bytes() else {
-            return Err("MAC address requires two digits per octet".into());
-        };
-        let high = hex_nibble(high).ok_or("invalid hexadecimal MAC address")?;
-        let low = hex_nibble(low).ok_or("invalid hexadecimal MAC address")?;
-        *byte = (high << 4) | low;
-    }
-    if parts.next().is_some() {
-        return Err("MAC address requires six hexadecimal octets".into());
-    }
+    let bytes = l2_core::parse_mac(value).map_err(|error| error.to_string())?;
     MacAddress::new(bytes).map_err(|error| error.to_string())
 }
 
@@ -172,21 +157,9 @@ fn decode_hex(value: &str, minimum: usize, maximum: usize, label: &str) -> Resul
     decoded
         .try_reserve_exact(bytes.len() / 2)
         .map_err(|_| format!("could not allocate {label}"))?;
-    for &[high, low] in bytes.as_chunks::<2>().0 {
-        let high = hex_nibble(high).ok_or_else(|| format!("{label} contains non-hex data"))?;
-        let low = hex_nibble(low).ok_or_else(|| format!("{label} contains non-hex data"))?;
-        decoded.push((high << 4) | low);
-    }
+    l2_core::hex::decode_hex_into(value, &mut decoded)
+        .map_err(|_| format!("{label} contains non-hex data"))?;
     Ok(decoded)
-}
-
-const fn hex_nibble(value: u8) -> Option<u8> {
-    match value {
-        b'0'..=b'9' => Some(value - b'0'),
-        b'a'..=b'f' => Some(value - b'a' + 10),
-        b'A'..=b'F' => Some(value - b'A' + 10),
-        _ => None,
-    }
 }
 
 pub(super) fn lldp_med_application(

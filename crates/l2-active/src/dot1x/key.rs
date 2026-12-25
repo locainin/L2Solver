@@ -909,7 +909,7 @@ fn encode_peer_frame(
     let ethernet = EthernetFrame {
         destination: destination.bytes(),
         source: source.bytes(),
-        vlan_tags: Vec::new(),
+        vlan_tags: l2_core::VlanTags::new(),
         field: FrameField::EtherType(EAPOL_ETHERTYPE),
         payload: eapol,
         padding: &[],

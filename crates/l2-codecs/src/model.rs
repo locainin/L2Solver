@@ -1,7 +1,7 @@
 //! Borrowed LLDP output types and parser budgets
 
 /// Maximum number of bytes accepted for one LLDP data unit
-pub const MAX_FRAME_LEN: usize = 0xffff;
+pub use l2_core::MAX_FRAME_LEN;
 
 /// Maximum number of non-End TLVs retained in one LLDP data unit
 pub const MAX_TLVS: usize = 128;

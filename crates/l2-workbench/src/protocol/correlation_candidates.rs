@@ -1,7 +1,4 @@
-use std::{
-    collections::{BTreeMap, BTreeSet, HashMap, HashSet},
-    fmt::Write as _,
-};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 
 use super::{
     CorrelationAlias, CorrelationCandidate, CorrelationCandidateFit, CorrelationCandidateReport,
@@ -318,11 +315,7 @@ fn evaluate_group(
 }
 
 fn hex(bytes: &[u8]) -> String {
-    let mut result = String::with_capacity(bytes.len() * 2);
-    for byte in bytes {
-        let _ = write!(result, "{byte:02x}");
-    }
-    result
+    l2_core::hex::encode_hex(bytes)
 }
 
 fn sample_ids(samples: &[MessageSample<'_>], indices: &[usize]) -> Result<Vec<u64>, ProtocolError> {

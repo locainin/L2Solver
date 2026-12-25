@@ -21,7 +21,7 @@ pub(super) const fn validate_limits(limits: CodeLinkLimits) -> Result<(), CodeLi
 }
 
 pub(super) fn validate_sha256(value: &str, field: &'static str) -> Result<(), CodeLinkError> {
-    if value.len() != 64 || !value.bytes().all(|byte| byte.is_ascii_hexdigit()) {
+    if value.len() != 64 || !l2_core::hex::is_ascii_hex(value) {
         return Err(CodeLinkError::InvalidHash { field });
     }
     Ok(())
@@ -292,18 +292,7 @@ fn validate_function<'a>(
 }
 
 fn decode_hex(value: &str) -> Option<Vec<u8>> {
-    if !value.len().is_multiple_of(2) {
-        return None;
-    }
-    value
-        .as_bytes()
-        .as_chunks::<2>()
-        .0
-        .iter()
-        .map(|&[high, low]| {
-            Some(crate::hex::decode_nibble(high)? * 16 + crate::hex::decode_nibble(low)?)
-        })
-        .collect()
+    l2_core::hex::decode_hex(value).ok()
 }
 
 #[derive(Eq, Ord, PartialEq, PartialOrd)]

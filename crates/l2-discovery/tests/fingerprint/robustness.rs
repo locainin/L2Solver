@@ -37,7 +37,7 @@ fn all_parsers_handle_captured_prefixes() {
             let prefix_frame = EthernetFrame {
                 destination: DESTINATION,
                 source: SOURCE,
-                vlan_tags: Vec::new(),
+                vlan_tags: l2_core::VlanTags::new(),
                 payload: prefix,
                 padding: &[],
                 field,

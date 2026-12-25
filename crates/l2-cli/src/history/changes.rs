@@ -4,35 +4,21 @@
 use super::timing::MAX_KEYS;
 use l2_capture::{CapturedFrame, InterfaceId};
 use l2_codecs::{CdpLimits, LldpFrame, MAX_CDP_BYTES, decode_cdp, passive};
-use l2_core::{EthernetFrame, FrameField, MAX_VLAN_TAGS, VlanTag};
+use l2_core::{EthernetFrame, FrameField, VlanTag, VlanTags};
 use serde::Serialize;
 use std::collections::{BTreeMap, btree_map::Entry};
 
 type Fields = BTreeMap<&'static str, u64>;
 
-#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
-struct Stack {
-    tags: [(u16, u16); MAX_VLAN_TAGS],
-    len: u8,
-}
-
-impl Stack {
-    fn from_tags(input: &[VlanTag]) -> Self {
-        let mut tags = [(0, 0); MAX_VLAN_TAGS];
-        let mut len = 0_u8;
-        for (slot, tag) in tags.iter_mut().zip(input) {
-            *slot = (tag.tpid, tag.tci & 0xfff);
-            len += 1;
-        }
-        Self { tags, len }
-    }
+fn vid_stack(input: &[VlanTag]) -> VlanTags {
+    VlanTags::from_iter_bounded(input.iter().copied().map(VlanTag::with_vid_only))
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 struct Sender {
     interface: InterfaceId,
     source: [u8; 6],
-    stack: Stack,
+    stack: VlanTags,
 }
 
 #[derive(PartialEq, Eq, PartialOrd, Ord)]
@@ -114,7 +100,7 @@ type Actor = (Sender, [u8; 6], [u8; 2]);
 // bounds tag depth, identity sizes and the set of projected RA fields
 #[derive(Default)]
 struct Baselines {
-    stacks: BTreeMap<Flow, Option<Stack>>,
+    stacks: BTreeMap<Flow, Option<VlanTags>>,
     ports: BTreeMap<Sender, Ports>,
     revisions: BTreeMap<Domain, Option<u64>>,
     states: BTreeMap<Actor, Option<(u64, u64)>>,
@@ -147,7 +133,7 @@ impl Changes {
         let sender = Sender {
             interface: packet.metadata().interface(),
             source: frame.source,
-            stack: Stack::from_tags(&frame.vlan_tags),
+            stack: vid_stack(&frame.vlan_tags),
         };
         let stack_event = Encapsulation::of(frame).and_then(|kind| {
             let flow = (sender.interface, sender.source, frame.destination, kind);

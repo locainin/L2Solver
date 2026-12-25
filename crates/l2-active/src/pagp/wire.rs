@@ -38,7 +38,7 @@ pub(super) fn encode(
     let ethernet = EthernetFrame {
         destination: CISCO_MULTICAST,
         source: source.bytes(),
-        vlan_tags: Vec::new(),
+        vlan_tags: l2_core::VlanTags::new(),
         field: FrameField::Length(u16::try_from(PAGP_PAYLOAD_LEN).unwrap_or(u16::MAX)),
         payload: &payload,
         padding: &[],

@@ -24,7 +24,7 @@ impl fmt::Display for HexColon<'_> {
 /// # Errors
 /// Returns the output error when the destination rejects the rendered address
 pub fn mac(output: &mut impl Write, address: [u8; 6]) -> io::Result<()> {
-    write!(output, "{}", HexColon(&address))
+    output.write_all(&l2_core::format_mac_ascii(address))
 }
 
 /// Render source bytes with terminal controls escaped

@@ -286,7 +286,7 @@ fn encode(
     let ethernet = EthernetFrame {
         destination: observer_mac.bytes(),
         source: ethernet_source.bytes(),
-        vlan_tags: Vec::new(),
+        vlan_tags: l2_core::VlanTags::new(),
         field: FrameField::EtherType(0x86dd),
         payload: &payload,
         padding: &[],

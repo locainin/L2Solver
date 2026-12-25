@@ -191,5 +191,5 @@ const fn map_validation_failure(reason: ValidationFailure) -> ConstraintFailure 
 }
 
 fn is_sha256_hex(value: &str) -> bool {
-    value.len() == 64 && value.bytes().all(|byte| byte.is_ascii_hexdigit())
+    value.len() == 64 && l2_core::hex::is_ascii_hex(value)
 }
