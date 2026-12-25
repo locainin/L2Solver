@@ -10,7 +10,7 @@ use crate::{Limits, PreSendUsage, StopReason};
 
 mod support {
     use crate as l2_active;
-    include!("../support/mod.rs");
+    include!("../support/link.rs");
 }
 
 #[test]

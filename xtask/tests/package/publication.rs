@@ -136,7 +136,10 @@ fn renamed_root_receives_normal_publication() -> Result<(), Box<dyn std::error::
         "review-43.zip.sha256",
         "review-43.manifest",
     ] {
-        assert!(renamed.join(name).is_file(), "missing {name} in pinned root");
+        assert!(
+            renamed.join(name).is_file(),
+            "missing {name} in pinned root"
+        );
         assert!(!replacement.join(name).exists(), "redirected {name}");
     }
     assert!(fs::read_to_string(renamed.join("review-43.manifest"))?.contains("source.txt\t6\t"));
