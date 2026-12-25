@@ -5,9 +5,10 @@ use super::{
     ArtifactAnalysis, ArtifactAnalysisOptions, ArtifactOrigin, ArtifactValidationState,
     EmbeddedDiscoveryLimits, EmbeddedFormat, EmbeddedValidationEvidence, FileRange, PngLimits,
     ValidationSummary, ZipEndObservation, ZipEndScanLimits, discover_embedded_objects_with_work,
-    signatures::count_file_signature_matches, source_hash::SourceHasher, zip::ZipArtifactLimits,
+    lease, signatures::count_file_signature_matches, source_hash::SourceHasher,
+    zip::ZipArtifactLimits,
 };
-use crate::job::MemoryLease;
+use crate::job::{LeaseAllocError, MemoryLease};
 use std::io::{self, Read};
 
 // Two windows fit within the caller's in-memory input budget
@@ -84,6 +85,12 @@ pub fn analyze_artifacts_observing_zip_ends(
     let (png_memory, report_memory) = memory.map_or((None, None), |memory| {
         (Some(memory.png_metadata), Some(memory.report))
     });
+    // Charge retained range data into a sibling lease so errors leave the caller's lease intact
+    let mut pending_report = report_memory
+        .as_deref()
+        .map(|lease| lease.try_sibling(0))
+        .transpose()
+        .map_err(io::Error::other)?;
     let scan_work = source_length.min(limits.max_scan_bytes);
     let mut scan_options = options;
     scan_options.limits.max_total_work_bytes = options
@@ -104,8 +111,8 @@ pub fn analyze_artifacts_observing_zip_ends(
             scan_options,
             checkpoint,
             Some(limits),
-            png_memory,
-            report_memory,
+            png_memory.as_deref(),
+            pending_report.as_mut(),
         )?
     } else {
         let mut reader = ScannedReader::new(
@@ -114,7 +121,7 @@ pub fn analyze_artifacts_observing_zip_ends(
             scan_options,
             checkpoint,
             Some(limits),
-            report_memory,
+            pending_report.as_mut(),
         )?;
         reader.drain_source()?;
         let (analysis, prefix_sha256, zip_observation) = reader.finish()?;
@@ -125,11 +132,14 @@ pub fn analyze_artifacts_observing_zip_ends(
             zip_observation,
         }
     };
-    result.analysis.work_bytes = result
-        .analysis
-        .work_bytes
-        .checked_add(scan_work)
-        .ok_or_else(|| io::Error::other("ZIP observation work overflows"))?;
+    let Some(total_work) = result.analysis.work_bytes.checked_add(scan_work) else {
+        drop(result);
+        return Err(io::Error::other("ZIP observation work overflows"));
+    };
+    result.analysis.work_bytes = total_work;
+    if let (Some(caller_report), Some(pending)) = (report_memory, pending_report) {
+        caller_report.absorb(pending);
+    }
     Ok(result)
 }
 
@@ -143,7 +153,7 @@ fn analyze_png_inner(
     options: ArtifactAnalysisOptions,
     checkpoint: Option<usize>,
     zip_limits: Option<ZipEndScanLimits>,
-    mut memory: Option<&mut MemoryLease>,
+    memory: Option<&MemoryLease>,
     report_memory: Option<&mut MemoryLease>,
 ) -> io::Result<StreamSourceAnalysis> {
     if source_length >= options.limits.max_total_work_bytes {
@@ -175,8 +185,12 @@ fn analyze_png_inner(
             .max_chunks
             .min((options.limits.max_input_bytes / metadata_bytes).max(1)),
     };
-    let before = memory.as_ref().map(|lease| lease.bytes());
-    let result = if let Some(lease) = memory.as_deref_mut() {
+    // Use a sibling lease for temporary PNG chunk metadata so early returns always release it
+    let mut png_lease = memory
+        .map(|lease| lease.try_sibling(0))
+        .transpose()
+        .map_err(io::Error::other)?;
+    let result = if let Some(lease) = png_lease.as_mut() {
         super::parse_png_from_reader_with_memory(&mut reader, source_length, limits, lease)
     } else {
         super::parse_png_from_reader(&mut reader, source_length, limits)
@@ -187,6 +201,10 @@ fn analyze_png_inner(
     let (png, omission) = match result {
         Ok(report) => {
             let length = report.bytes_after_iend_range.offset;
+            let chunk_count = report.chunks.len();
+            // Drop chunk metadata before the sibling lease is released on any path
+            drop(report);
+            drop(png_lease);
             if length != consumed {
                 return Err(io::Error::other(
                     "PNG boundary differs from the consumed stream",
@@ -197,21 +215,30 @@ fn analyze_png_inner(
                 Some(StreamPngBoundary {
                     range: FileRange { offset: 0, length },
                     sha256: reader.scanned.hasher.current_digest(),
-                    chunk_count: report.chunks.len(),
+                    chunk_count,
                 }),
                 None,
             )
         }
-        Err(super::PngReadError::Io(error)) => return Err(error),
-        Err(super::PngReadError::Memory(error)) => return Err(io::Error::other(error)),
+        Err(super::PngReadError::Io(error)) => {
+            drop(png_lease);
+            return Err(error);
+        }
+        Err(super::PngReadError::Memory(error)) => {
+            drop(png_lease);
+            return Err(io::Error::other(error));
+        }
         Err(super::PngReadError::Format(
             error @ (super::PngError::TooManyChunks { .. } | super::PngError::AllocationFailure),
-        )) => (None, Some(error.to_string())),
-        Err(super::PngReadError::Format(_)) => (None, None),
+        )) => {
+            drop(png_lease);
+            (None, Some(error.to_string()))
+        }
+        Err(super::PngReadError::Format(_)) => {
+            drop(png_lease);
+            (None, None)
+        }
     };
-    if let (Some(lease), Some(before)) = (memory, before) {
-        lease.try_resize(before).map_err(io::Error::other)?;
-    }
     reader.drain_source()?;
     let (mut analysis, prefix_sha256, zip_observation) = reader.finish()?;
     analysis.work_bytes = analysis
@@ -413,8 +440,15 @@ impl<'a> RangeCollector<'a> {
             self.window.clear();
             return Ok(());
         }
+        let window_end = self.offset + self.window.len();
         self.state
             .inspect_window(&self.window, self.offset, self.step)?;
+        if window_end == self.source_length {
+            // The final window already covered the remaining bytes through EOF
+            self.window.clear();
+            self.offset = self.source_length;
+            return Ok(());
+        }
         // The overlap gives boundary-spanning objects another complete window
         let consumed = self.step.min(self.window.len());
         self.window.copy_within(consumed.., 0);
@@ -455,17 +489,6 @@ struct RangeState<'a> {
 }
 
 impl<'a> RangeState<'a> {
-    fn charge_report(&mut self, bytes: usize) -> io::Result<()> {
-        if let Some(lease) = &mut self.report_memory {
-            let total = lease
-                .bytes()
-                .checked_add(u64::try_from(bytes).map_err(io::Error::other)?)
-                .ok_or_else(|| io::Error::other("range report memory overflows"))?;
-            lease.try_resize(total).map_err(io::Error::other)?;
-        }
-        Ok(())
-    }
-
     fn refund_work(&mut self, bytes: usize) -> io::Result<()> {
         self.work_remaining = self
             .work_remaining
@@ -549,7 +572,11 @@ impl<'a> RangeState<'a> {
         self.zip_entry_count_limited = self
             .zip_entry_count_limited
             .saturating_add(discovery.omissions.zip_entry_count_limited);
-        self.scanned_end = offset + step.min(window.len());
+        self.scanned_end = if offset + window.len() == self.source_length {
+            self.source_length
+        } else {
+            offset + step.min(window.len())
+        };
 
         for candidate in discovery.candidates {
             let Ok(evidence) = candidate.validation else {
@@ -649,36 +676,35 @@ impl<'a> RangeState<'a> {
         origin: ArtifactOrigin,
         digest_capacity: usize,
     ) -> io::Result<(Vec<u8>, Vec<ArtifactOrigin>)> {
-        // Admit vector growth before keeping the candidate and its provenance
-        let artifact_growth = vector_growth(&self.artifacts);
-        let metadata = artifact_growth
-            .checked_mul(std::mem::size_of::<AnalyzedArtifact>())
-            .and_then(|count| count.checked_add(std::mem::size_of::<ArtifactOrigin>()))
-            .and_then(|count| count.checked_add(digest_capacity))
-            .ok_or_else(|| io::Error::other("range artifact metadata overflows"))?;
-        self.charge_report(
-            bytes
-                .len()
-                .checked_add(metadata)
-                .ok_or_else(|| io::Error::other("range artifact memory overflows"))?,
-        )?;
-        let mut retained = Vec::new();
-        retained
-            .try_reserve_exact(bytes.len())
-            .map_err(io::Error::other)?;
-        self.charge_report(retained.capacity() - bytes.len())?;
-        retained.extend_from_slice(bytes);
-        let previous_capacity = self.artifacts.capacity();
-        self.artifacts
-            .try_reserve_exact(artifact_growth)
-            .map_err(io::Error::other)?;
-        self.charge_report(
-            (self.artifacts.capacity() - previous_capacity - artifact_growth)
-                * std::mem::size_of::<AnalyzedArtifact>(),
-        )?;
+        // Admit vector growth and retained copies while charging reallocation overlap
+        let required_artifacts = self
+            .artifacts
+            .len()
+            .checked_add(1)
+            .ok_or_else(|| io::Error::other("range artifact count overflows"))?;
         let mut origins = Vec::new();
-        origins.try_reserve_exact(1).map_err(io::Error::other)?;
-        self.charge_report((origins.capacity() - 1) * std::mem::size_of::<ArtifactOrigin>())?;
+        let retained = if let Some(lease) = self.report_memory.as_deref_mut() {
+            lease
+                .reserve_usize(digest_capacity)
+                .map_err(map_lease_error)?;
+            let retained = lease::copy_bytes(bytes, lease).map_err(map_lease_error)?;
+            lease
+                .grow_vec(&mut self.artifacts, required_artifacts)
+                .map_err(map_lease_error)?;
+            lease
+                .grow_vec_exact(&mut origins, 1)
+                .map_err(map_lease_error)?;
+            retained
+        } else {
+            let mut retained = Vec::new();
+            retained
+                .try_reserve_exact(bytes.len())
+                .map_err(io::Error::other)?;
+            retained.extend_from_slice(bytes);
+            self.artifacts.try_reserve(1).map_err(io::Error::other)?;
+            origins.try_reserve_exact(1).map_err(io::Error::other)?;
+            retained
+        };
         origins.push(origin);
         Ok((retained, origins))
     }
@@ -686,7 +712,7 @@ impl<'a> RangeState<'a> {
     fn add_existing_origin(&mut self, index: usize, origin: ArtifactOrigin) -> io::Result<()> {
         let existing = self
             .artifacts
-            .get(index)
+            .get_mut(index)
             .ok_or_else(|| io::Error::other("range artifact is missing"))?;
         if existing.origins.contains(&origin) {
             return Ok(());
@@ -695,23 +721,18 @@ impl<'a> RangeState<'a> {
             self.omitted_candidates = self.omitted_candidates.saturating_add(1);
             return Ok(());
         }
-        let growth = vector_growth(&existing.origins);
-        self.charge_report(growth * std::mem::size_of::<ArtifactOrigin>())?;
-        let existing = self
-            .artifacts
-            .get_mut(index)
-            .ok_or_else(|| io::Error::other("range artifact is missing"))?;
-        let previous_capacity = existing.origins.capacity();
-        existing
+        let required = existing
             .origins
-            .try_reserve_exact(growth)
-            .map_err(io::Error::other)?;
-        let extra = existing.origins.capacity() - previous_capacity - growth;
-        self.charge_report(extra * std::mem::size_of::<ArtifactOrigin>())?;
-        let existing = self
-            .artifacts
-            .get_mut(index)
-            .ok_or_else(|| io::Error::other("range artifact is missing"))?;
+            .len()
+            .checked_add(1)
+            .ok_or_else(|| io::Error::other("range origin count overflows"))?;
+        if let Some(lease) = self.report_memory.as_deref_mut() {
+            lease
+                .grow_vec(&mut existing.origins, required)
+                .map_err(map_lease_error)?;
+        } else {
+            existing.origins.try_reserve(1).map_err(io::Error::other)?;
+        }
         existing.origins.push(origin);
         Ok(())
     }
@@ -741,11 +762,11 @@ impl<'a> RangeState<'a> {
     }
 }
 
-fn vector_growth<T>(values: &Vec<T>) -> usize {
-    if values.len() == values.capacity() {
-        values.capacity().max(1)
-    } else {
-        0
+fn map_lease_error(error: LeaseAllocError) -> io::Error {
+    match error {
+        LeaseAllocError::Memory(error) => io::Error::other(error),
+        LeaseAllocError::Overflow => io::Error::other("range report memory overflows"),
+        LeaseAllocError::Allocation => io::Error::other("range report memory allocation failed"),
     }
 }
 
@@ -771,3 +792,7 @@ const fn validation_summary(
         structure_count,
     }
 }
+
+#[cfg(test)]
+#[path = "../../tests/artifact/range_analyzer_unit.rs"]
+mod tests;

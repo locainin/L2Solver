@@ -1,6 +1,6 @@
 //! Bounded provenance graph for retained source bytes and explicit observations
 
-mod bounded;
+pub(crate) mod bounded;
 mod case;
 mod error;
 mod model;

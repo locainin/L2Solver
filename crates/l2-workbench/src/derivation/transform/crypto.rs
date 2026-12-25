@@ -163,45 +163,15 @@ pub(super) fn sha256_counter_xor(
     output
         .try_reserve_exact(input.len())
         .map_err(|_| StepFailure::AllocationFailed)?;
-    output.resize(input.len(), 0);
-    let encoded_counter_length = counter_width.byte_length();
-    let seeded =
-        (seed_order == SeedCounterOrder::SeedThenCounter).then(|| Sha256::new().chain_update(seed));
-    let mut counter = initial_counter;
-
-    let (input_chunks, input_remainder) = input.as_chunks::<SHA256_BLOCK_BYTES>();
-    let (output_chunks, output_remainder) = output.as_chunks_mut::<SHA256_BLOCK_BYTES>();
-    for (input_block, output_block) in input_chunks.iter().zip(output_chunks.iter_mut()) {
-        let mask = counter_mask(
-            seeded.as_ref(),
-            seed,
-            counter,
-            encoded_counter_length,
-            counter_byte_order,
-            seed_order,
-        );
-        for ((out_byte, in_byte), mask_byte) in output_block.iter_mut().zip(input_block).zip(mask) {
-            *out_byte = *in_byte ^ mask_byte;
-        }
-        counter = counter.wrapping_add(1);
-    }
-
-    if !input_remainder.is_empty() {
-        let mask = counter_mask(
-            seeded.as_ref(),
-            seed,
-            counter,
-            encoded_counter_length,
-            counter_byte_order,
-            seed_order,
-        );
-        for ((out_byte, in_byte), mask_byte) in
-            output_remainder.iter_mut().zip(input_remainder).zip(mask)
-        {
-            *out_byte = *in_byte ^ mask_byte;
-        }
-    }
-
+    output.extend_from_slice(input);
+    sha256_counter_xor_in_place(
+        &mut output,
+        seed,
+        initial_counter,
+        counter_width,
+        counter_byte_order,
+        seed_order,
+    )?;
     Ok(output)
 }
 

@@ -248,10 +248,12 @@ fn classify_check(result: &DerivationReport, constraints_satisfied: bool) -> Hel
             }
         )
     });
-    let constraint_failed = result
-        .constraints
-        .iter()
-        .any(|check| matches!(check.status, ConstraintStatus::Violated { .. }));
+    let constraint_failed = result.constraints.iter().any(|check| {
+        matches!(
+            check.status,
+            ConstraintStatus::Violated { .. } | ConstraintStatus::Invalid { .. }
+        )
+    });
     if budget_exceeded {
         HeldoutCheckStatus::WorkBudgetExceeded
     } else if resource_limited {
@@ -285,5 +287,41 @@ fn omitted_check(
         status,
         role: frame.role,
         assumption: frame.assumption.clone(),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::derivation::{ChecksumByteOrder, Constraint, ConstraintFailure, ConstraintReport};
+
+    #[test]
+    fn classifies_invalid_constraint_as_constraint_failed() {
+        let report = DerivationReport {
+            input_length: 2,
+            input_sha256: String::new(),
+            output: vec![0, 1],
+            output_sha256: String::new(),
+            status: DerivationStatus::Completed,
+            work_bytes: 2,
+            intermediate_bytes: 0,
+            steps: Vec::new(),
+            constraints: vec![ConstraintReport {
+                constraint: Constraint::Crc32 {
+                    data_offset: 0,
+                    data_length: 10,
+                    checksum_offset: 10,
+                    byte_order: ChecksumByteOrder::BigEndian,
+                },
+                operand_provenance: Vec::new(),
+                status: ConstraintStatus::Invalid {
+                    reason: ConstraintFailure::InvalidChecksumParameters,
+                },
+            }],
+        };
+        assert_eq!(
+            classify_check(&report, false),
+            HeldoutCheckStatus::ConstraintFailed
+        );
     }
 }

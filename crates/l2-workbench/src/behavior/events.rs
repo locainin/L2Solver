@@ -1,8 +1,5 @@
 use crate::{evidence::SourceRange, sha256};
-use serde::{
-    Deserialize, Serialize,
-    de::{self, SeqAccess, Visitor},
-};
+use serde::{Deserialize, Serialize};
 use serde_json::value::RawValue;
 use std::{collections::HashSet, error::Error, fmt, ops::Range};
 
@@ -501,29 +498,7 @@ fn deserialize_raw_events<'de, D>(deserializer: D) -> Result<Vec<Box<RawValue>>,
 where
     D: serde::Deserializer<'de>,
 {
-    struct RawEventsVisitor;
-    impl<'de> Visitor<'de> for RawEventsVisitor {
-        type Value = Vec<Box<RawValue>>;
-
-        fn expecting(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
-            formatter.write_str("a bounded list of endpoint event objects")
-        }
-
-        fn visit_seq<A>(self, mut sequence: A) -> Result<Self::Value, A::Error>
-        where
-            A: SeqAccess<'de>,
-        {
-            let mut events = Vec::with_capacity(MAX_ENDPOINT_EVENTS);
-            while let Some(event) = sequence.next_element()? {
-                if events.len() == MAX_ENDPOINT_EVENTS {
-                    return Err(de::Error::custom("endpoint event count exceeds its limit"));
-                }
-                events.push(event);
-            }
-            Ok(events)
-        }
-    }
-    deserializer.deserialize_seq(RawEventsVisitor)
+    crate::evidence::bounded::deserialize_vec::<D, Box<RawValue>, MAX_ENDPOINT_EVENTS>(deserializer)
 }
 
 fn json_error(error: &serde_json::Error) -> EndpointEventError {

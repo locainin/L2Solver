@@ -3,12 +3,13 @@
 mod cohort;
 mod context;
 
-use self::context::case_context;
+use self::cohort::SelectedPacket;
+use self::context::{CachedPacket, PacketEndpoints, case_context, decode_packet_bytes};
 use super::{
-    engine::{discover, discover_case_to_sink, discover_for_cohort},
+    engine::discover_with_identity,
     model::{
-        DiscoveryError, DiscoveryMapping, DiscoveryPlan, DiscoveryReport, DiscoverySample,
-        DiscoveryView,
+        DiscoveryError, DiscoveryIdentity, DiscoveryMapping, DiscoveryPlan, DiscoveryReport,
+        DiscoverySample, DiscoveryView,
     },
     plan::{validate_mappings, validate_supporting_mappings},
     results::{
@@ -53,18 +54,16 @@ pub fn discover_case_with_view(
         nodes,
         identity,
         omitted_empty_sample_ids,
-    } = select_nodes(case, node_ids, view, plan.max_input_bytes)?;
+    } = select_nodes(&index, node_ids, view, plan.max_input_bytes)?;
     let samples = collect_samples(nodes, view, &index)?;
-    match identity {
-        Some((direction, local_identity)) => discover_for_cohort(
-            &samples,
-            plan,
-            direction,
-            local_identity,
-            omitted_empty_sample_ids,
-        ),
-        None => discover(&samples, plan),
-    }
+    let cohort_identity = build_cohort_identity(&samples, identity)?;
+    discover_with_identity(
+        &samples,
+        plan,
+        cohort_identity.as_ref(),
+        omitted_empty_sample_ids,
+        None,
+    )
 }
 
 /// Run native case discovery into a paged, disk-backed result store
@@ -87,20 +86,17 @@ pub fn discover_case_to_store(
         nodes,
         identity,
         omitted_empty_sample_ids,
-    } = select_nodes(case, node_ids, view, plan.max_input_bytes)?;
+    } = select_nodes(&index, node_ids, view, plan.max_input_bytes)?;
     let samples = collect_samples(nodes, view, &index)?;
+    let cohort_identity = build_cohort_identity(&samples, identity)?;
     let mut writer = StoreWriter::create(directory, options)?;
-    let report = match identity {
-        Some((direction, local_identity)) => discover_case_to_sink(
-            &samples,
-            plan,
-            direction,
-            local_identity,
-            omitted_empty_sample_ids,
-            &mut writer,
-        )?,
-        None => super::engine::discover_to_sink(&samples, plan, &mut writer)?,
-    };
+    let report = discover_with_identity(
+        &samples,
+        plan,
+        cohort_identity.as_ref(),
+        omitted_empty_sample_ids,
+        Some(&mut writer),
+    )?;
     writer.finish(&report)
 }
 
@@ -121,29 +117,38 @@ pub fn replay_case_candidate(
     }
     let index = CaseIndex::new(case);
     let CaseSelection {
-        nodes, identity, ..
-    } = select_nodes(case, node_ids, view, plan.max_input_bytes)?;
+        nodes,
+        identity,
+        omitted_empty_sample_ids,
+    } = select_nodes(&index, node_ids, view, plan.max_input_bytes)?;
     let samples = collect_samples(nodes, view, &index)?;
-    let replay_identity = if let Some((direction, local_identity)) = identity {
-        let source_scope = samples
-            .first()
-            .map(|sample| sample.source_scope.clone())
-            .ok_or(DiscoveryError::InvalidSelection)?;
-        Some(super::model::DiscoveryIdentity {
-            source_scope,
-            direction,
-            local_identity,
-        })
-    } else {
-        None
-    };
+    let replay_identity = build_cohort_identity(&samples, identity)?;
     replay_candidate_with_identity(
         &samples,
         plan,
         store,
         candidate_id,
         replay_identity.as_ref(),
+        Some(&omitted_empty_sample_ids),
     )
+}
+
+fn build_cohort_identity(
+    samples: &[DiscoverySample<'_>],
+    identity: Option<(String, String)>,
+) -> Result<Option<DiscoveryIdentity>, DiscoveryError> {
+    let Some((direction, local_identity)) = identity else {
+        return Ok(None);
+    };
+    let source_scope = samples
+        .first()
+        .map(|sample| sample.source_scope.clone())
+        .ok_or(DiscoveryError::InvalidSelection)?;
+    Ok(Some(DiscoveryIdentity {
+        source_scope,
+        direction,
+        local_identity,
+    }))
 }
 
 struct CaseIndex<'a> {
@@ -151,6 +156,8 @@ struct CaseIndex<'a> {
     packet_episodes: HashMap<u64, Vec<u64>>,
     mapped_by: HashMap<u64, Vec<u64>>,
     contains: HashMap<u64, Vec<u64>>,
+    includes_connection: HashMap<u64, Vec<u64>>,
+    series_packets: HashMap<u64, Vec<u64>>,
 }
 
 #[derive(Clone, Copy)]
@@ -172,19 +179,32 @@ impl<'a> CaseIndex<'a> {
         let mut packet_episodes: HashMap<u64, Vec<u64>> = HashMap::new();
         let mut mapped_by: HashMap<u64, Vec<u64>> = HashMap::new();
         let mut contains: HashMap<u64, Vec<u64>> = HashMap::new();
-        // Build child-oriented indexes once so selected samples do not rescan all graph edges
+        let mut includes_connection: HashMap<u64, Vec<u64>> = HashMap::new();
+        let mut series_packets: HashMap<u64, Vec<u64>> = HashMap::new();
+        // Build child-oriented indexes once so selected samples and cohorts do not rescan edges
         for edge in case.edges() {
             match edge.relation.as_str() {
-                "supports"
-                    if matches!(scope, IndexScope::Context)
-                        && case
-                            .node(edge.to)
-                            .is_some_and(|node| node.kind == "tcp_episode") =>
-                {
-                    let members = packet_episodes.entry(edge.from).or_default();
-                    if !members.contains(&edge.to) {
-                        members.push(edge.to);
+                "supports" if matches!(scope, IndexScope::Context) => {
+                    if let Some(target) = case.node(edge.to) {
+                        match target.kind.as_str() {
+                            "tcp_episode" => {
+                                let members = packet_episodes.entry(edge.from).or_default();
+                                if !members.contains(&edge.to) {
+                                    members.push(edge.to);
+                                }
+                            }
+                            "carrier_series" => {
+                                series_packets.entry(edge.to).or_default().push(edge.from);
+                            }
+                            _ => {}
+                        }
                     }
+                }
+                "includes_connection" if matches!(scope, IndexScope::Context) => {
+                    includes_connection
+                        .entry(edge.from)
+                        .or_default()
+                        .push(edge.to);
                 }
                 "mapped_by" => mapped_by.entry(edge.from).or_default().push(edge.to),
                 "contains" if matches!(scope, IndexScope::Context) => {
@@ -198,22 +218,25 @@ impl<'a> CaseIndex<'a> {
             packet_episodes,
             mapped_by,
             contains,
+            includes_connection,
+            series_packets,
         }
     }
 }
 
 struct CaseSelection {
-    nodes: Vec<(u64, Option<u64>)>,
+    nodes: Vec<SelectedPacket>,
     identity: Option<(String, String)>,
     omitted_empty_sample_ids: Vec<u64>,
 }
 
 fn select_nodes(
-    case: &Case,
+    index: &CaseIndex<'_>,
     node_ids: &[u64],
     view: DiscoveryView,
     max_input_bytes: usize,
 ) -> Result<CaseSelection, DiscoveryError> {
+    let case = index.case;
     let selected_cohort = if node_ids.len() == 1 {
         let Some(node_id) = node_ids.first().copied() else {
             return Err(DiscoveryError::InvalidSelection);
@@ -230,7 +253,14 @@ fn select_nodes(
         None
     };
     if let Some(cohort) = selected_cohort {
-        let selection = cohort::members(case, cohort, view, max_input_bytes)?;
+        let selection = cohort::members(
+            case,
+            cohort,
+            view,
+            max_input_bytes,
+            &index.includes_connection,
+            &index.series_packets,
+        )?;
         return Ok(CaseSelection {
             nodes: selection.packets,
             identity: Some((selection.direction, selection.local_identity)),
@@ -247,7 +277,11 @@ fn select_nodes(
     selected
         .try_reserve_exact(node_ids.len())
         .map_err(|_| DiscoveryError::AllocationFailed)?;
-    selected.extend(node_ids.iter().map(|id| (*id, None)));
+    selected.extend(node_ids.iter().map(|id| SelectedPacket {
+        node_id: *id,
+        session_fallback: None,
+        cached_packet: None,
+    }));
     Ok(CaseSelection {
         nodes: selected,
         identity: None,
@@ -256,7 +290,7 @@ fn select_nodes(
 }
 
 fn collect_samples<'a>(
-    selected: Vec<(u64, Option<u64>)>,
+    selected: Vec<SelectedPacket>,
     view: DiscoveryView,
     index: &CaseIndex<'a>,
 ) -> Result<Vec<DiscoverySample<'a>>, DiscoveryError> {
@@ -267,11 +301,18 @@ fn collect_samples<'a>(
     samples
         .try_reserve_exact(selected.len())
         .map_err(|_| DiscoveryError::AllocationFailed)?;
-    for (node_id, session_fallback) in selected {
+    for item in selected {
+        let node_id = item.node_id;
         if !seen.insert(node_id) {
             return Err(DiscoveryError::InvalidSelection);
         }
-        let mapped = mapped_node_indexed(node_id, index, view, MappingCoverage::Exact)?;
+        let (mapped, decoded_endpoints) = mapped_node_indexed(
+            node_id,
+            index,
+            view,
+            MappingCoverage::Exact,
+            item.cached_packet,
+        )?;
         let node = mapped.node;
         if !matches!(
             node.kind.as_str(),
@@ -285,7 +326,8 @@ fn collect_samples<'a>(
             &index.packet_episodes,
             &index.contains,
             &mapped.mappings,
-            session_fallback,
+            item.session_fallback,
+            decoded_endpoints,
         )?;
         samples.push(DiscoverySample {
             id: node.id,
@@ -334,7 +376,8 @@ pub fn mapped_node_with_view(
     view: DiscoveryView,
 ) -> Result<MappedNode<'_>, DiscoveryError> {
     let index = CaseIndex::mappings(case);
-    mapped_node_indexed(node_id, &index, view, MappingCoverage::Exact)
+    let (mapped, _) = mapped_node_indexed(node_id, &index, view, MappingCoverage::Exact, None)?;
+    Ok(mapped)
 }
 
 /// Resolve retained bytes with every supporting source range, including overlaps
@@ -348,12 +391,14 @@ pub fn mapped_node_with_supporting_mappings(
     node_id: u64,
 ) -> Result<MappedNode<'_>, DiscoveryError> {
     let index = CaseIndex::mappings(case);
-    mapped_node_indexed(
+    let (mapped, _) = mapped_node_indexed(
         node_id,
         &index,
         DiscoveryView::Bytes,
         MappingCoverage::Supporting,
-    )
+        None,
+    )?;
+    Ok(mapped)
 }
 
 #[derive(Clone, Copy)]
@@ -367,7 +412,8 @@ fn mapped_node_indexed<'a>(
     index: &CaseIndex<'a>,
     view: DiscoveryView,
     coverage: MappingCoverage,
-) -> Result<MappedNode<'a>, DiscoveryError> {
+    cached_packet: Option<CachedPacket>,
+) -> Result<(MappedNode<'a>, Option<PacketEndpoints>), DiscoveryError> {
     let node = index
         .case
         .node(node_id)
@@ -384,7 +430,7 @@ fn mapped_node_indexed<'a>(
             validate_supporting_mappings(node.id, blob.bytes.len(), &mappings)?;
         }
     }
-    apply_view(node_id, node, &blob.bytes, mappings, view)
+    apply_view(node_id, node, &blob.bytes, mappings, view, cached_packet)
 }
 
 fn apply_view<'a>(
@@ -393,22 +439,28 @@ fn apply_view<'a>(
     bytes: &'a [u8],
     mappings: Vec<DiscoveryMapping>,
     view: DiscoveryView,
-) -> Result<MappedNode<'a>, DiscoveryError> {
-    let (bytes, mappings) = match view {
-        DiscoveryView::Bytes => (bytes, mappings),
+    cached_packet: Option<CachedPacket>,
+) -> Result<(MappedNode<'a>, Option<PacketEndpoints>), DiscoveryError> {
+    let (bytes, mappings, endpoints) = match view {
+        DiscoveryView::Bytes => (bytes, mappings, cached_packet.map(|c| c.endpoints)),
         DiscoveryView::Payload if node.kind == "packet" => {
-            packet_payload_view(node_id, node, bytes, &mappings)?
+            let (payload, payload_mappings, endpoints) =
+                packet_payload_view(node_id, node, bytes, &mappings, cached_packet)?;
+            (payload, payload_mappings, Some(endpoints))
         }
-        DiscoveryView::Payload if is_payload_node_kind(&node.kind) => (bytes, mappings),
+        DiscoveryView::Payload if is_payload_node_kind(&node.kind) => (bytes, mappings, None),
         DiscoveryView::Payload => {
             return Err(DiscoveryError::UnsupportedNodeKind { node_id });
         }
     };
-    Ok(MappedNode {
-        node,
-        bytes,
-        mappings,
-    })
+    Ok((
+        MappedNode {
+            node,
+            bytes,
+            mappings,
+        },
+        endpoints,
+    ))
 }
 
 pub(super) fn is_payload_node_kind(kind: &str) -> bool {
@@ -423,52 +475,18 @@ fn packet_payload_view<'a>(
     node: &Node,
     bytes: &'a [u8],
     mappings: &[DiscoveryMapping],
-) -> Result<(&'a [u8], Vec<DiscoveryMapping>), DiscoveryError> {
-    if node.kind != "packet"
-        || node
-            .details
-            .get("link_type")
-            .and_then(serde_json::Value::as_u64)
-            != Some(1)
-        || node
-            .details
-            .get("truncated")
-            .and_then(serde_json::Value::as_bool)
-            == Some(true)
-        || node
-            .details
-            .get("fragmented")
-            .and_then(serde_json::Value::as_bool)
-            == Some(true)
-    {
-        return Err(DiscoveryError::InvalidPacketPayload { node_id });
-    }
-    let frame =
-        l2_core::decode(bytes).map_err(|_| DiscoveryError::InvalidPacketPayload { node_id })?;
-    let ip = l2_discovery::ip_packet(&frame)
-        .filter(|packet| !packet.fragmented)
+    cached_packet: Option<CachedPacket>,
+) -> Result<(&'a [u8], Vec<DiscoveryMapping>, PacketEndpoints), DiscoveryError> {
+    let decoded = match cached_packet {
+        Some(cached) if cached.payload_range.is_some() => cached,
+        _ => decode_packet_bytes(node, bytes, DiscoveryView::Payload)?,
+    };
+    let (payload_start, payload_end) = decoded
+        .payload_range
         .ok_or(DiscoveryError::InvalidPacketPayload { node_id })?;
-    let transport = ip
-        .transport
-        .ok_or(DiscoveryError::InvalidPacketPayload { node_id })?;
-    if transport.payload.is_empty() {
-        return Err(DiscoveryError::InvalidPacketPayload { node_id });
-    }
-    let frame_header_length = 14_usize
-        .checked_add(
-            frame
-                .vlan_tags
-                .len()
-                .checked_mul(4)
-                .ok_or(DiscoveryError::InvalidPacketPayload { node_id })?,
-        )
-        .ok_or(DiscoveryError::InvalidPacketPayload { node_id })?;
-    let payload_start = frame_header_length
-        .checked_add(transport.payload_offset)
-        .ok_or(DiscoveryError::InvalidPacketPayload { node_id })?;
-    let payload_end = payload_start
-        .checked_add(transport.payload.len())
-        .filter(|end| *end <= bytes.len())
+    let payload = bytes
+        .get(payload_start..payload_end)
+        .filter(|slice| !slice.is_empty())
         .ok_or(DiscoveryError::InvalidPacketPayload { node_id })?;
     let mut payload_mappings = Vec::new();
     for mapping in mappings {
@@ -500,8 +518,8 @@ fn packet_payload_view<'a>(
             },
         });
     }
-    validate_mappings(node_id, transport.payload.len(), &payload_mappings)?;
-    Ok((transport.payload, payload_mappings))
+    validate_mappings(node_id, payload.len(), &payload_mappings)?;
+    Ok((payload, payload_mappings, decoded.endpoints))
 }
 fn case_mappings(
     node: &Node,
@@ -564,3 +582,7 @@ fn unique_mapping_receipt(
     }
     Ok(receipt_id)
 }
+
+#[cfg(test)]
+#[path = "../../../tests/carrier/discovery/case_unit.rs"]
+mod tests;

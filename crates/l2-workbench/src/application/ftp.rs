@@ -240,9 +240,11 @@ fn scan_multiline(
         }
         line_count += 1;
         if response_terminates(next_bytes, code) {
+            // Exclude trailing CRLF to match single-line reply text_range semantics
+            let text_end = next_line.offset + next_line.length;
             return ReplyScan {
                 range: ByteRange::new(start, next_cursor - start),
-                text_range: ByteRange::new(text_start, next_cursor - text_start),
+                text_range: ByteRange::new(text_start, text_end - text_start),
                 next: next_cursor,
                 multiline: true,
                 status: ParseStatus::Complete,
@@ -588,4 +590,32 @@ const fn tail_error(bytes: &[u8], start: usize, status: ParseStatus) -> ParseErr
 
 const fn set_item_status(item: &mut FtpItem, status: ParseStatus) {
     item.status = status;
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn multiline_reply_text_range_excludes_trailing_crlf() -> Result<(), &'static str> {
+        let bytes = b"220-Hello\r\n220 Ready\r\n";
+        let report = decode_ftp(
+            bytes,
+            ParseContext {
+                start_known: true,
+                end_observed: true,
+            },
+        );
+        assert_eq!(report.findings.len(), 1);
+        let finding = report.findings.first().ok_or("missing finding")?;
+        let FtpKind::Reply(reply) = &finding.kind else {
+            return Err("expected reply");
+        };
+        assert!(reply.multiline);
+        assert_eq!(
+            reply.text_range.slice(bytes),
+            Some(&b"Hello\r\n220 Ready"[..])
+        );
+        Ok(())
+    }
 }

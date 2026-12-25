@@ -166,10 +166,12 @@ fn parse_run(bytes: &[u8], mappings: &[Mapping]) -> Result<RunOutput, Box<dyn Er
     let mut candidates = Vec::new();
     let mut unparsed = Vec::new();
     let mut offset = 0_usize;
-    let mut framed_prefix = false;
+    let mut smb2_seen = false;
     while offset < bytes.len() {
         let Some((message_start, message_end)) = netbios_message(bytes, offset) else {
-            if framed_prefix || (offset == 0 && bytes.first() == Some(&0)) {
+            let truncated_smb2_prefix =
+                offset == 0 && bytes.first() == Some(&0) && bytes.get(4..8) == Some(b"\xfeSMB");
+            if smb2_seen || truncated_smb2_prefix {
                 unparsed.push(UnparsedInput {
                     offset,
                     length: bytes.len() - offset,
@@ -178,8 +180,10 @@ fn parse_run(bytes: &[u8], mappings: &[Mapping]) -> Result<RunOutput, Box<dyn Er
             }
             break;
         };
-        framed_prefix = true;
         if bytes.get(offset) == Some(&0) {
+            if bytes.get(message_start..message_start + 4) == Some(b"\xfeSMB") {
+                smb2_seen = true;
+            }
             if let Some(candidate) =
                 parse_set_info(bytes, offset, message_start, message_end, mappings)?
             {
@@ -254,9 +258,14 @@ fn unparsed_finding(
 
 fn netbios_message(bytes: &[u8], offset: usize) -> Option<(usize, usize)> {
     let header = bytes.get(offset..offset.checked_add(4)?)?;
+    let message_type = *header.first()?;
     let length = (usize::from(*header.get(1)?) << 16)
         | (usize::from(*header.get(2)?) << 8)
         | usize::from(*header.get(3)?);
+    // Only NetBIOS Session Message (0x00) and zero-length Keepalive (0x85) are valid frames
+    if message_type != 0x00 && !(message_type == 0x85 && length == 0) {
+        return None;
+    }
     let start = offset.checked_add(4)?;
     let end = start.checked_add(length)?;
     (end <= bytes.len()).then_some((start, end))
@@ -383,11 +392,7 @@ fn candidate_finding(node: &Node, candidate: &Candidate) -> BehaviorFinding {
         .collect::<Vec<_>>();
     packet_numbers.sort_unstable();
     packet_numbers.dedup();
-    let mut file_id = String::with_capacity(candidate.file_id.len() * 2);
-    for byte in &candidate.file_id {
-        use std::fmt::Write as _;
-        let _ = write!(file_id, "{byte:02x}");
-    }
+    let file_id = crate::hex::encode_lower(&candidate.file_id);
     let source_mapping_complete = candidate.file_id_mapping_complete
         && candidate
             .timestamp_mapping_complete
@@ -487,20 +492,35 @@ fn map_range(
     Ok(ranges)
 }
 
+fn read_array<const N: usize>(bytes: &[u8], offset: usize) -> Option<[u8; N]> {
+    bytes.get(offset..offset.checked_add(N)?)?.try_into().ok()
+}
+
 fn read_u16(bytes: &[u8], offset: usize) -> Option<u16> {
-    Some(u16::from_le_bytes(
-        bytes.get(offset..offset.checked_add(2)?)?.try_into().ok()?,
-    ))
+    Some(u16::from_le_bytes(read_array(bytes, offset)?))
 }
 
 fn read_u32(bytes: &[u8], offset: usize) -> Option<u32> {
-    Some(u32::from_le_bytes(
-        bytes.get(offset..offset.checked_add(4)?)?.try_into().ok()?,
-    ))
+    Some(u32::from_le_bytes(read_array(bytes, offset)?))
 }
 
 fn read_u64(bytes: &[u8], offset: usize) -> Option<u64> {
-    Some(u64::from_le_bytes(
-        bytes.get(offset..offset.checked_add(8)?)?.try_into().ok()?,
-    ))
+    Some(u64::from_le_bytes(read_array(bytes, offset)?))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn non_smb2_stream_does_not_emit_false_unparsed_range() -> Result<(), Box<dyn Error>> {
+        let non_smb = [0x00, 0x00, 0x00, 0x04, 0xde, 0xad, 0xbe, 0xef, 0x01, 0x02];
+        let output = parse_run(&non_smb, &[])?;
+        assert!(output.candidates.is_empty());
+        assert!(output.unparsed.is_empty());
+
+        let nonzero_type = [0x47, 0x45, 0x54, 0x20, 0x2f, 0x20];
+        assert!(netbios_message(&nonzero_type, 0).is_none());
+        Ok(())
+    }
 }

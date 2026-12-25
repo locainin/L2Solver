@@ -4,7 +4,7 @@ use super::super::model::{
     RelationalLengthField, RelationalOperationTemplate, RelationalOutputMapping,
     RelationalParserScope, RelationalRecordSample, RelationalSessionCheck,
     RelationalSha256CounterXor, RelationalTransformError, RelationalTransformLimits,
-    RelationalTransformRule, RelationalTransformStatus, Selector,
+    RelationalTransformRule, RelationalTransformStatus,
 };
 use super::{
     input::{SelectorIndex, SessionGroup, group_sessions},
@@ -210,66 +210,236 @@ fn one_session_group(
     ))
 }
 
-fn replay_seed<'a>(
+enum MatchedSamples<'a> {
+    Slice(&'a [usize]),
+    Single([usize; 1]),
+    Owned(Vec<usize>),
+}
+
+impl MatchedSamples<'_> {
+    fn as_slice(&self) -> &[usize] {
+        match self {
+            Self::Slice(slice) => slice,
+            Self::Single(single) => single,
+            Self::Owned(owned) => owned,
+        }
+    }
+}
+
+enum LocateFailure {
+    SeedMessageCount {
+        seed_sample: Option<u64>,
+        observed: usize,
+    },
+    MissingSeedLength {
+        seed_sample: u64,
+    },
+    SeedLengthExceedsLimit {
+        seed_sample: u64,
+        length: usize,
+        limit: usize,
+    },
+    SeedLengthMismatch {
+        seed_sample: u64,
+        expected: usize,
+        observed: Option<u64>,
+    },
+    SeedRangeOverflow {
+        seed_sample: u64,
+    },
+    SeedRangeUnavailable {
+        seed_sample: u64,
+    },
+    NoPayloadMessages {
+        seed_sample: u64,
+    },
+    PayloadRangeUnavailable {
+        seed_sample: u64,
+        payload_samples: Vec<u64>,
+    },
+    EmptyPayloadRange {
+        seed_sample: u64,
+        payload_samples: Vec<u64>,
+    },
+    PayloadLengthExceedsLimit {
+        seed_sample: u64,
+        payload_samples: Vec<u64>,
+        length: usize,
+        limit: usize,
+    },
+    PayloadLengthMismatch {
+        seed_sample: u64,
+        payload_samples: Vec<u64>,
+        expected: usize,
+        observed: Option<u64>,
+    },
+}
+
+impl LocateFailure {
+    fn into_contradiction(self) -> RelationalTransformError {
+        let message = match self {
+            Self::SeedMessageCount { observed, .. } => {
+                format!("seed locator selected {observed} messages")
+            }
+            Self::MissingSeedLength { .. } => "seed locator has no fixed seed length".to_owned(),
+            Self::SeedLengthExceedsLimit { length, limit, .. } => {
+                format!("seed length {length} exceeds replay limit {limit}")
+            }
+            Self::SeedLengthMismatch {
+                expected, observed, ..
+            } => format!("seed length field decoded to {observed:?}, expected {expected}"),
+            Self::SeedRangeOverflow { .. } => "seed range overflowed".to_owned(),
+            Self::SeedRangeUnavailable { .. } => "located seed range is unavailable".to_owned(),
+            Self::NoPayloadMessages { .. } => "payload locator selected no messages".to_owned(),
+            Self::PayloadRangeUnavailable { .. } => {
+                "located payload range is unavailable".to_owned()
+            }
+            Self::EmptyPayloadRange { .. } => "located payload range is empty".to_owned(),
+            Self::PayloadLengthExceedsLimit { length, limit, .. } => {
+                format!("payload length {length} exceeds replay limit {limit}")
+            }
+            Self::PayloadLengthMismatch {
+                expected, observed, ..
+            } => format!("payload length field decoded to {observed:?}, expected {expected}"),
+        };
+        RelationalTransformError::RuleContradicted(message)
+    }
+
+    fn into_session_check(self, group: &SessionGroup) -> RelationalSessionCheck {
+        match self {
+            Self::SeedMessageCount {
+                seed_sample,
+                observed,
+            } => failed_check(
+                group,
+                seed_sample,
+                Vec::new(),
+                RelationalFalsification::SeedMessageCount { observed },
+            ),
+            Self::MissingSeedLength { seed_sample }
+            | Self::SeedLengthExceedsLimit { seed_sample, .. }
+            | Self::SeedRangeOverflow { seed_sample }
+            | Self::SeedRangeUnavailable { seed_sample } => failed_check(
+                group,
+                Some(seed_sample),
+                Vec::new(),
+                RelationalFalsification::SeedRangeUnavailable,
+            ),
+            Self::SeedLengthMismatch {
+                seed_sample,
+                expected,
+                observed,
+            } => failed_check(
+                group,
+                Some(seed_sample),
+                Vec::new(),
+                RelationalFalsification::SeedLengthMismatch { expected, observed },
+            ),
+            Self::NoPayloadMessages { seed_sample } => failed_check(
+                group,
+                Some(seed_sample),
+                Vec::new(),
+                RelationalFalsification::NoPayloadMessages,
+            ),
+            Self::PayloadRangeUnavailable {
+                seed_sample,
+                payload_samples,
+            }
+            | Self::EmptyPayloadRange {
+                seed_sample,
+                payload_samples,
+            }
+            | Self::PayloadLengthExceedsLimit {
+                seed_sample,
+                payload_samples,
+                ..
+            } => failed_check(
+                group,
+                Some(seed_sample),
+                payload_samples,
+                RelationalFalsification::EmptyPayloadRange,
+            ),
+            Self::PayloadLengthMismatch {
+                seed_sample,
+                payload_samples,
+                expected,
+                observed,
+            } => failed_check(
+                group,
+                Some(seed_sample),
+                payload_samples,
+                RelationalFalsification::PayloadLengthMismatch { expected, observed },
+            ),
+        }
+    }
+}
+
+fn locate_seed<'a>(
     samples: &[RelationalRecordSample<'a>],
     group: &SessionGroup,
+    index: Option<&SelectorIndex>,
     rule: &RelationalTransformRule,
     limits: RelationalTransformLimits,
-) -> Result<LocatedSeed<'a>, RelationalTransformError> {
-    let seed_matches = locator_matches(samples, group, None, &rule.seed_locator)?;
-    if seed_matches.len() != 1 {
-        return Err(RelationalTransformError::RuleContradicted(format!(
-            "seed locator selected {} messages",
-            seed_matches.len()
-        )));
-    }
-    let seed_index =
-        seed_matches
+) -> Result<Result<LocatedSeed<'a>, LocateFailure>, RelationalTransformError> {
+    validate_rule_coordinates(rule)?;
+    let seed_matches = locator_matches(samples, group, index, &rule.seed_locator)?;
+    let matched = seed_matches.as_slice();
+    if matched.len() != 1 {
+        let seed_sample = matched
             .first()
-            .copied()
-            .ok_or(RelationalTransformError::InvalidInput(
-                "seed locator count changed during replay",
-            ))?;
+            .and_then(|sample_index| samples.get(*sample_index))
+            .map(|sample| sample.sample);
+        return Ok(Err(LocateFailure::SeedMessageCount {
+            seed_sample,
+            observed: matched.len(),
+        }));
+    }
+    let Some(&seed_index) = matched.first() else {
+        return Err(RelationalTransformError::InvalidInput(
+            "seed locator count changed during replay",
+        ));
+    };
     let seed_sample = samples
         .get(seed_index)
         .ok_or(RelationalTransformError::InvalidInput(
             "seed locator references a missing message",
         ))?;
-    let seed_length = rule.seed_locator.value_length.ok_or_else(|| {
-        RelationalTransformError::RuleContradicted(
-            "seed locator has no fixed seed length".to_owned(),
-        )
-    })?;
+    let Some(seed_length) = rule.seed_locator.value_length else {
+        return Ok(Err(LocateFailure::MissingSeedLength {
+            seed_sample: seed_sample.sample,
+        }));
+    };
     if seed_length > limits.max_seed_bytes {
-        return Err(RelationalTransformError::RuleContradicted(format!(
-            "seed length {seed_length} exceeds replay limit {}",
-            limits.max_seed_bytes
-        )));
+        return Ok(Err(LocateFailure::SeedLengthExceedsLimit {
+            seed_sample: seed_sample.sample,
+            length: seed_length,
+            limit: limits.max_seed_bytes,
+        }));
     }
     if let Some(field) = rule.seed_locator.declared_length {
         let observed = declared_length_value(seed_sample.bytes, field);
         if observed != u64::try_from(seed_length).ok() {
-            return Err(RelationalTransformError::RuleContradicted(format!(
-                "seed length field decoded to {observed:?}, expected {seed_length}"
-            )));
+            return Ok(Err(LocateFailure::SeedLengthMismatch {
+                seed_sample: seed_sample.sample,
+                expected: seed_length,
+                observed,
+            }));
         }
     }
-    let seed_end = rule
-        .seed_locator
-        .value_offset
-        .checked_add(seed_length)
-        .ok_or_else(|| {
-            RelationalTransformError::RuleContradicted("seed range overflowed".to_owned())
-        })?;
-    let seed = seed_sample
+    let Some(seed_end) = rule.seed_locator.value_offset.checked_add(seed_length) else {
+        return Ok(Err(LocateFailure::SeedRangeOverflow {
+            seed_sample: seed_sample.sample,
+        }));
+    };
+    let Some(seed) = seed_sample
         .bytes
         .get(rule.seed_locator.value_offset..seed_end)
-        .ok_or_else(|| {
-            RelationalTransformError::RuleContradicted(
-                "located seed range is unavailable".to_owned(),
-            )
-        })?;
-    Ok(LocatedSeed {
+    else {
+        return Ok(Err(LocateFailure::SeedRangeUnavailable {
+            seed_sample: seed_sample.sample,
+        }));
+    };
+    Ok(Ok(LocatedSeed {
         sample: seed_sample.sample,
         sample_index: seed_index,
         range: crate::protocol::ByteRange {
@@ -277,7 +447,19 @@ fn replay_seed<'a>(
             end: seed_end,
         },
         bytes: seed,
-    })
+    }))
+}
+
+fn replay_seed<'a>(
+    samples: &[RelationalRecordSample<'a>],
+    group: &SessionGroup,
+    rule: &RelationalTransformRule,
+    limits: RelationalTransformLimits,
+) -> Result<LocatedSeed<'a>, RelationalTransformError> {
+    match locate_seed(samples, group, None, rule, limits)? {
+        Ok(seed) => Ok(seed),
+        Err(failure) => Err(failure.into_contradiction()),
+    }
 }
 
 fn reserve_exact<T>(values: &mut Vec<T>, len: usize) -> Result<(), RelationalTransformError> {
@@ -286,60 +468,70 @@ fn reserve_exact<T>(values: &mut Vec<T>, len: usize) -> Result<(), RelationalTra
         .map_err(|_| RelationalTransformError::AllocationFailed)
 }
 
-fn replay_payloads<'a>(
+fn locate_payloads<'a>(
     samples: &[RelationalRecordSample<'a>],
     group: &SessionGroup,
+    index: Option<&SelectorIndex>,
     rule: &RelationalTransformRule,
     limits: RelationalTransformLimits,
     seed: &LocatedSeed<'_>,
-) -> Result<Vec<LocatedPayload<'a>>, RelationalTransformError> {
-    let payload_matches = payload_locator_matches(samples, group, None, rule, seed)?;
-    if payload_matches.is_empty() {
-        return Err(RelationalTransformError::RuleContradicted(
-            "payload locator selected no messages".to_owned(),
-        ));
+) -> Result<Result<Vec<LocatedPayload<'a>>, LocateFailure>, RelationalTransformError> {
+    let payload_matches = payload_locator_matches(samples, group, index, rule, seed)?;
+    let matched = payload_matches.as_slice();
+    if matched.is_empty() {
+        return Ok(Err(LocateFailure::NoPayloadMessages {
+            seed_sample: seed.sample,
+        }));
     }
     let mut payloads = Vec::new();
-    reserve_exact(&mut payloads, payload_matches.len())?;
+    reserve_exact(&mut payloads, matched.len())?;
     let mut payload_length = 0_usize;
-    for sample_index in payload_matches {
+    for &sample_index in matched {
         let sample = samples
             .get(sample_index)
             .ok_or(RelationalTransformError::InvalidInput(
                 "payload locator references a missing message",
             ))?;
-        let source_range = payload_source_range(&rule.payload_locator, seed, sample.bytes.len())
-            .ok_or_else(|| {
-                RelationalTransformError::RuleContradicted(
-                    "located payload range is unavailable".to_owned(),
-                )
-            })?;
-        let bytes = sample
+        let Some(source_range) =
+            payload_source_range(&rule.payload_locator, seed, sample.bytes.len())
+        else {
+            return Ok(Err(LocateFailure::PayloadRangeUnavailable {
+                seed_sample: seed.sample,
+                payload_samples: payload_sample_ids(&payloads)?,
+            }));
+        };
+        let Some(bytes) = sample
             .bytes
             .get(source_range.start..source_range.end)
             .filter(|range| !range.is_empty())
-            .ok_or_else(|| {
-                RelationalTransformError::RuleContradicted(
-                    "located payload range is empty".to_owned(),
-                )
-            })?;
-        payload_length = payload_length.checked_add(bytes.len()).ok_or_else(|| {
-            RelationalTransformError::RuleContradicted("payload length overflowed".to_owned())
-        })?;
+        else {
+            return Ok(Err(LocateFailure::EmptyPayloadRange {
+                seed_sample: seed.sample,
+                payload_samples: payload_sample_ids(&payloads)?,
+            }));
+        };
+        payload_length = payload_length.checked_add(bytes.len()).ok_or(
+            RelationalTransformError::InvalidInput("located payload length overflowed"),
+        )?;
         if payload_length > limits.max_total_bytes {
-            return Err(RelationalTransformError::RuleContradicted(format!(
-                "payload length {payload_length} exceeds replay limit {}",
-                limits.max_total_bytes
-            )));
+            return Ok(Err(LocateFailure::PayloadLengthExceedsLimit {
+                seed_sample: seed.sample,
+                payload_samples: payload_sample_ids(&payloads)?,
+                length: payload_length,
+                limit: limits.max_total_bytes,
+            }));
         }
         if rule.payload_locator.declared_length.is_some() {
             let expected = bytes.len();
             let observed =
                 locator_declared_length_value(sample.bytes, &rule.payload_locator, seed.range.end);
             if observed != u64::try_from(expected).ok() {
-                return Err(RelationalTransformError::RuleContradicted(format!(
-                    "payload length field decoded to {observed:?}, expected {expected}"
-                )));
+                return Ok(Err(LocateFailure::PayloadLengthMismatch {
+                    seed_sample: seed.sample,
+                    payload_samples: payload_sample_ids(&payloads)?,
+                    expected,
+                    observed,
+                }));
             }
         }
         payloads.push(LocatedPayload {
@@ -349,7 +541,20 @@ fn replay_payloads<'a>(
             bytes,
         });
     }
-    Ok(payloads)
+    Ok(Ok(payloads))
+}
+
+fn replay_payloads<'a>(
+    samples: &[RelationalRecordSample<'a>],
+    group: &SessionGroup,
+    rule: &RelationalTransformRule,
+    limits: RelationalTransformLimits,
+    seed: &LocatedSeed<'_>,
+) -> Result<Vec<LocatedPayload<'a>>, RelationalTransformError> {
+    match locate_payloads(samples, group, None, rule, limits, seed)? {
+        Ok(payloads) => Ok(payloads),
+        Err(failure) => Err(failure.into_contradiction()),
+    }
 }
 
 /// Resolve the rule's training selections and operation-dependent capacity checks
@@ -644,13 +849,13 @@ fn capacity_supports_full_payloads(
     }
 }
 
-fn payload_locator_matches(
+fn payload_locator_matches<'a>(
     samples: &[RelationalRecordSample<'_>],
     group: &SessionGroup,
-    index: Option<&SelectorIndex>,
+    index: Option<&'a SelectorIndex>,
     rule: &RelationalTransformRule,
     seed: &LocatedSeed<'_>,
-) -> Result<Vec<usize>, RelationalTransformError> {
+) -> Result<MatchedSamples<'a>, RelationalTransformError> {
     if rule.payload_locator.coordinate_basis == RelationalCoordinateBasis::MessageStartV1 {
         return locator_matches(samples, group, index, &rule.payload_locator);
     }
@@ -670,12 +875,9 @@ fn payload_locator_matches(
         direction_matches_payload && same_seed_sample && marker_matches
     });
     if !matches {
-        return Ok(Vec::new());
+        return Ok(MatchedSamples::Slice(&[]));
     }
-    let mut retained = Vec::new();
-    reserve_exact(&mut retained, 1)?;
-    retained.push(seed.sample_index);
-    Ok(retained)
+    Ok(MatchedSamples::Single([seed.sample_index]))
 }
 
 fn resolve_coordinate_offset(
@@ -837,6 +1039,16 @@ fn validate_output_coverage(
     Ok(())
 }
 
+#[derive(Clone, Copy, Eq, PartialEq)]
+pub(super) enum SplitHashMode {
+    Always,
+    DeferUntilSupported,
+}
+
+#[expect(
+    clippy::too_many_arguments,
+    reason = "evaluate one split with explicit limits and deferred-hash policy"
+)]
 pub(super) fn evaluate_split(
     samples: &[RelationalRecordSample<'_>],
     groups: &[SessionGroup],
@@ -845,6 +1057,7 @@ pub(super) fn evaluate_split(
     limits: RelationalTransformLimits,
     work_bytes: &mut usize,
     capture_outputs: bool,
+    hash_mode: SplitHashMode,
 ) -> Result<EvaluatedSplit, RelationalTransformError> {
     let mut checks = Vec::new();
     reserve_exact(&mut checks, groups.len())?;
@@ -852,6 +1065,8 @@ pub(super) fn evaluate_split(
     if capture_outputs {
         reserve_exact(&mut outputs, groups.len())?;
     }
+    let mut any_supported = hash_mode == SplitHashMode::Always;
+    let mut deferred_hashes: Vec<(usize, Vec<u8>)> = Vec::new();
     for (group_index, group) in groups.iter().enumerate() {
         let context = SessionCheckContext {
             samples,
@@ -860,11 +1075,31 @@ pub(super) fn evaluate_split(
             limits,
             work_remaining: limits.max_work_bytes.saturating_sub(*work_bytes),
             capture_output: capture_outputs,
+            defer_rejected_hash: !any_supported,
         };
         let evaluated = check_session(group, context, work_bytes)?;
+        let is_supported = matches!(
+            evaluated.check.status,
+            RelationalFitStatus::ConstraintsSatisfied
+                | RelationalFitStatus::TransformConstraintsSatisfied
+        );
+        let check_index = checks.len();
         checks.push(evaluated.check);
         if let Some(output) = evaluated.output {
             outputs.push(output);
+        }
+        if is_supported {
+            if !any_supported {
+                any_supported = true;
+                for (index, bytes) in std::mem::take(&mut deferred_hashes) {
+                    if let Some(check) = checks.get_mut(index) {
+                        check.output_sha256 = Some(sha256(&bytes));
+                    }
+                }
+            }
+        } else if let Some(bytes) = evaluated.deferred_hash_output {
+            reserve_exact(&mut deferred_hashes, 1)?;
+            deferred_hashes.push((check_index, bytes));
         }
     }
     Ok(EvaluatedSplit {
@@ -881,6 +1116,7 @@ pub(super) struct EvaluatedSplit {
 struct EvaluatedSessionCheck {
     check: RelationalSessionCheck,
     output: Option<RelationalAppliedOutput>,
+    deferred_hash_output: Option<Vec<u8>>,
 }
 
 #[derive(Clone, Copy)]
@@ -891,6 +1127,7 @@ struct SessionCheckContext<'a, 'bytes> {
     limits: RelationalTransformLimits,
     work_remaining: usize,
     capture_output: bool,
+    defer_rejected_hash: bool,
 }
 
 fn check_session(
@@ -910,6 +1147,7 @@ fn check_session(
             return Ok(EvaluatedSessionCheck {
                 check,
                 output: None,
+                deferred_hash_output: None,
             });
         }
     };
@@ -929,6 +1167,7 @@ fn check_session(
                 },
             ),
             output: None,
+            deferred_hash_output: None,
         });
     };
     if estimate > context.work_remaining {
@@ -939,6 +1178,7 @@ fn check_session(
                 payload_sample_ids(&inputs.payloads)?,
             ),
             output: None,
+            deferred_hash_output: None,
         });
     }
     let transformed = apply_transform(
@@ -957,7 +1197,14 @@ fn check_session(
     } else {
         None
     };
-    check_transformed_session(group, inputs, context.rule, transformed, output_mappings)
+    check_transformed_session(
+        group,
+        inputs,
+        context.rule,
+        transformed,
+        output_mappings,
+        context.defer_rejected_hash,
+    )
 }
 
 pub(super) struct SessionTransformInputs<'a> {
@@ -972,13 +1219,13 @@ fn prepare_session_inputs<'a>(
     rule: &RelationalTransformRule,
     limits: RelationalTransformLimits,
 ) -> SessionCheckResult<SessionTransformInputs<'a>> {
-    let seed = match locate_session_seed(samples, group, index, rule)? {
+    let seed = match locate_seed(samples, group, index, rule, limits)? {
         Ok(seed) => seed,
-        Err(failure) => return Ok(Err(failure)),
+        Err(failure) => return Ok(Err(failure.into_session_check(group))),
     };
-    let payloads = match locate_session_payloads(samples, group, index, rule, limits, &seed)? {
+    let payloads = match locate_payloads(samples, group, index, rule, limits, &seed)? {
         Ok(payloads) => payloads,
-        Err(failure) => return Ok(Err(failure)),
+        Err(failure) => return Ok(Err(failure.into_session_check(group))),
     };
     Ok(Ok(SessionTransformInputs { seed, payloads }))
 }
@@ -1006,84 +1253,6 @@ pub(super) fn saved_output_inputs<'a>(
     Ok(matches.then_some(inputs))
 }
 
-fn locate_session_seed<'a>(
-    samples: &[RelationalRecordSample<'a>],
-    group: &SessionGroup,
-    index: Option<&SelectorIndex>,
-    rule: &RelationalTransformRule,
-) -> SessionCheckResult<LocatedSeed<'a>> {
-    validate_rule_coordinates(rule)?;
-    let seed_matches = locator_matches(samples, group, index, &rule.seed_locator)?;
-    if seed_matches.len() != 1 {
-        return Ok(Err(failed_check(
-            group,
-            seed_matches
-                .first()
-                .and_then(|sample_index| samples.get(*sample_index))
-                .map(|sample| sample.sample),
-            Vec::new(),
-            RelationalFalsification::SeedMessageCount {
-                observed: seed_matches.len(),
-            },
-        )));
-    }
-    let Some(seed_sample_index) = seed_matches.first().copied() else {
-        return Err(RelationalTransformError::InvalidInput(
-            "seed locator count changed during session evaluation",
-        ));
-    };
-    let seed_sample =
-        samples
-            .get(seed_sample_index)
-            .ok_or(RelationalTransformError::InvalidInput(
-                "seed locator references a missing message",
-            ))?;
-    if let Some(field) = rule.seed_locator.declared_length {
-        let expected = rule.seed_locator.value_length.unwrap_or_default();
-        let observed = declared_length_value(seed_sample.bytes, field);
-        if observed != u64::try_from(expected).ok() {
-            return Ok(Err(failed_check(
-                group,
-                Some(seed_sample.sample),
-                Vec::new(),
-                RelationalFalsification::SeedLengthMismatch { expected, observed },
-            )));
-        }
-    }
-    let seed_end = rule
-        .seed_locator
-        .value_offset
-        .checked_add(rule.seed_locator.value_length.unwrap_or_default());
-    let Some(seed_end) = seed_end else {
-        return Ok(Err(failed_check(
-            group,
-            Some(seed_sample.sample),
-            Vec::new(),
-            RelationalFalsification::SeedRangeUnavailable,
-        )));
-    };
-    let Some(seed) = seed_sample
-        .bytes
-        .get(rule.seed_locator.value_offset..seed_end)
-    else {
-        return Ok(Err(failed_check(
-            group,
-            Some(seed_sample.sample),
-            Vec::new(),
-            RelationalFalsification::SeedRangeUnavailable,
-        )));
-    };
-    Ok(Ok(LocatedSeed {
-        sample: seed_sample.sample,
-        sample_index: seed_sample_index,
-        range: crate::protocol::ByteRange {
-            start: rule.seed_locator.value_offset,
-            end: seed_end,
-        },
-        bytes: seed,
-    }))
-}
-
 fn declared_length_value(
     bytes: &[u8],
     field: super::super::model::RelationalLengthField,
@@ -1095,99 +1264,25 @@ fn declared_length_value(
     )
 }
 
-fn locate_session_payloads<'a>(
-    samples: &[RelationalRecordSample<'a>],
-    group: &SessionGroup,
-    index: Option<&SelectorIndex>,
-    rule: &RelationalTransformRule,
-    limits: RelationalTransformLimits,
-    seed: &LocatedSeed<'_>,
-) -> SessionCheckResult<Vec<LocatedPayload<'a>>> {
-    let payload_matches = payload_locator_matches(samples, group, index, rule, seed)?;
-    if payload_matches.is_empty() {
-        return Ok(Err(failed_check(
-            group,
-            Some(seed.sample),
-            Vec::new(),
-            RelationalFalsification::NoPayloadMessages,
-        )));
-    }
-    let mut payloads = Vec::new();
-    reserve_exact(&mut payloads, payload_matches.len())?;
-    let mut payload_length = 0_usize;
-    let fail = |payloads: &[LocatedPayload<'_>], falsification| -> SessionCheckResult<_> {
-        Ok(Err(failed_check(
-            group,
-            Some(seed.sample),
-            payload_sample_ids(payloads)?,
-            falsification,
-        )))
-    };
-    for sample_index in payload_matches {
-        let sample = samples
-            .get(sample_index)
-            .ok_or(RelationalTransformError::InvalidInput(
-                "payload locator references a missing message",
-            ))?;
-        let Some(source_range) =
-            payload_source_range(&rule.payload_locator, seed, sample.bytes.len())
-        else {
-            return fail(&payloads, RelationalFalsification::EmptyPayloadRange);
-        };
-        let Some(payload) = sample
-            .bytes
-            .get(source_range.start..source_range.end)
-            .filter(|bytes| !bytes.is_empty())
-        else {
-            return fail(&payloads, RelationalFalsification::EmptyPayloadRange);
-        };
-        payload_length = payload_length.checked_add(payload.len()).ok_or(
-            RelationalTransformError::InvalidInput("located payload length overflowed"),
-        )?;
-        if payload_length > limits.max_total_bytes {
-            return fail(&payloads, RelationalFalsification::EmptyPayloadRange);
-        }
-        if rule.payload_locator.declared_length.is_some() {
-            let observed =
-                locator_declared_length_value(sample.bytes, &rule.payload_locator, seed.range.end);
-            if observed != u64::try_from(payload.len()).ok() {
-                return fail(
-                    &payloads,
-                    RelationalFalsification::PayloadLengthMismatch {
-                        expected: payload.len(),
-                        observed,
-                    },
-                );
-            }
-        }
-        payloads.push(LocatedPayload {
-            sample: sample.sample,
-            sample_index,
-            source_range,
-            bytes: payload,
-        });
-    }
-    Ok(Ok(payloads))
-}
-
 fn check_transformed_session(
     group: &SessionGroup,
     inputs: SessionTransformInputs<'_>,
     rule: &RelationalTransformRule,
     transformed: TransformOutput,
     output_mappings: Option<Vec<RelationalOutputMapping>>,
+    defer_rejected_hash: bool,
 ) -> Result<EvaluatedSessionCheck, RelationalTransformError> {
     let SessionTransformInputs { seed, payloads } = inputs;
     let seed_sample = seed.sample;
     let Some(output) = transformed.output else {
         return check_missing_transform_output(group, seed_sample, &payloads, transformed);
     };
-    let output_sha256 = sha256(&output);
     let payload_samples = payload_sample_ids(&payloads)?;
     if let Some(mappings) = output_mappings.as_deref() {
         validate_output_coverage(mappings, output.len())?;
     }
     if rule.parser_scope == RelationalParserScope::AcrossSessions {
+        let output_sha256 = sha256(&output);
         return Ok(EvaluatedSessionCheck {
             check: RelationalSessionCheck {
                 session: group.id.clone(),
@@ -1208,18 +1303,14 @@ fn check_transformed_session(
                     true,
                 )
             }),
+            deferred_hash_output: None,
         });
     }
-    let check = validate_session_output(
-        group,
-        seed_sample,
-        payload_samples,
-        rule,
-        &output,
-        output_sha256,
-    );
-    let retained_output = if check.status == RelationalFitStatus::ConstraintsSatisfied {
-        output_mappings.map(|mappings| {
+    let (mut check, validated) =
+        validate_session_output(group, seed_sample, payload_samples, rule, &output);
+    let (retained_output, deferred_hash_output) = if validated {
+        check.output_sha256 = Some(sha256(&output));
+        let retained = output_mappings.map(|mappings| {
             captured_session_output(
                 group,
                 seed_sample,
@@ -1228,13 +1319,19 @@ fn check_transformed_session(
                 transformed.work_bytes,
                 false,
             )
-        })
+        });
+        (retained, None)
+    } else if defer_rejected_hash {
+        // Defer hashing until a later session in this split succeeds; dropped if all sessions fail
+        (None, Some(output))
     } else {
-        None
+        check.output_sha256 = Some(sha256(&output));
+        (None, None)
     };
     Ok(EvaluatedSessionCheck {
         check,
         output: retained_output,
+        deferred_hash_output,
     })
 }
 
@@ -1264,6 +1361,7 @@ fn check_missing_transform_output(
     Ok(EvaluatedSessionCheck {
         check,
         output: None,
+        deferred_hash_output: None,
     })
 }
 
@@ -1292,8 +1390,7 @@ fn validate_session_output(
     payload_samples: Vec<u64>,
     rule: &RelationalTransformRule,
     output: &[u8],
-    output_sha256: String,
-) -> RelationalSessionCheck {
+) -> (RelationalSessionCheck, bool) {
     let format = rule.parser_format;
     let (status, falsification) = match ArtifactValidator::default().validate_as(format, output) {
         ArtifactValidationOutcome::Validated { range, .. }
@@ -1326,15 +1423,19 @@ fn validate_session_output(
             Some(RelationalFalsification::ParserUnsupported { format }),
         ),
     };
-    RelationalSessionCheck {
-        session: group.id.clone(),
-        seed_sample: Some(seed_sample),
-        payload_samples,
-        status,
-        output_length: Some(output.len()),
-        output_sha256: Some(output_sha256),
-        falsification,
-    }
+    let validated = status == RelationalFitStatus::ConstraintsSatisfied;
+    (
+        RelationalSessionCheck {
+            session: group.id.clone(),
+            seed_sample: Some(seed_sample),
+            payload_samples,
+            status,
+            output_length: Some(output.len()),
+            output_sha256: None,
+            falsification,
+        },
+        validated,
+    )
 }
 
 struct TransformOutput {
@@ -1369,13 +1470,21 @@ fn apply_transform(
     }
     let operation = operation_template.sha256_counter_xor();
     let outcome = match reset {
-        RelationalCounterReset::Continuous => run_transform_slices(
-            std::iter::once(output.as_mut_slice()),
-            seed,
-            operation,
-            max_output_bytes,
-            work_limit,
-        )?,
+        RelationalCounterReset::Continuous => {
+            let mut work_bytes = 0_usize;
+            let failure = run_transform_step(
+                output.as_mut_slice(),
+                seed,
+                operation,
+                max_output_bytes,
+                work_limit,
+                &mut work_bytes,
+            )?;
+            TransformSliceOutcome {
+                work_bytes,
+                failure,
+            }
+        }
         RelationalCounterReset::PerRecord => run_transform_per_record(
             &mut output,
             payloads,
@@ -1484,35 +1593,6 @@ fn run_transform_per_record(
     })
 }
 
-fn run_transform_slices<'a>(
-    slices: impl IntoIterator<Item = &'a mut [u8]>,
-    seed: &[u8],
-    operation: RelationalSha256CounterXor,
-    max_output_bytes: usize,
-    work_limit: usize,
-) -> Result<TransformSliceOutcome, RelationalTransformError> {
-    let mut work_bytes = 0_usize;
-    for slice in slices {
-        if let Some(failure) = run_transform_step(
-            slice,
-            seed,
-            operation,
-            max_output_bytes,
-            work_limit,
-            &mut work_bytes,
-        )? {
-            return Ok(TransformSliceOutcome {
-                work_bytes,
-                failure: Some(failure),
-            });
-        }
-    }
-    Ok(TransformSliceOutcome {
-        work_bytes,
-        failure: None,
-    })
-}
-
 pub(super) fn transform_work_estimate(
     payloads: &[LocatedPayload<'_>],
     seed_length: usize,
@@ -1524,10 +1604,10 @@ pub(super) fn transform_work_estimate(
             let total_length = payloads.iter().try_fold(0_usize, |total, payload| {
                 total.checked_add(payload.bytes.len())
             })?;
-            single_transform_work(total_length, seed_length, counter_width)
+            derivation::sha256_counter_xor_work(total_length, seed_length, counter_width)
         }
         RelationalCounterReset::PerRecord => payloads.iter().try_fold(0_usize, |total, payload| {
-            total.checked_add(single_transform_work(
+            total.checked_add(derivation::sha256_counter_xor_work(
                 payload.bytes.len(),
                 seed_length,
                 counter_width,
@@ -1536,36 +1616,18 @@ pub(super) fn transform_work_estimate(
     }
 }
 
-fn single_transform_work(
-    input_length: usize,
-    seed_length: usize,
-    counter_width: CounterWidth,
-) -> Option<usize> {
-    derivation::sha256_counter_xor_work(input_length, seed_length, counter_width)
-}
-
-fn locator_matches(
+fn locator_matches<'a>(
     samples: &[RelationalRecordSample<'_>],
     group: &SessionGroup,
-    index: Option<&SelectorIndex>,
+    index: Option<&'a SelectorIndex>,
     locator: &RelationalByteRangeLocator,
-) -> Result<Vec<usize>, RelationalTransformError> {
+) -> Result<MatchedSamples<'a>, RelationalTransformError> {
     if let Some(index) = index {
-        let mut marker = Vec::new();
-        reserve_exact(&mut marker, locator.marker.len())?;
-        marker.extend_from_slice(&locator.marker);
-        let selector = Selector {
-            direction: locator.direction,
-            marker_offset: locator.marker_offset,
-            marker,
-        };
-        let Some(matches) = index.get(&selector) else {
-            return Ok(Vec::new());
-        };
-        let mut retained = Vec::new();
-        reserve_exact(&mut retained, matches.len())?;
-        retained.extend_from_slice(matches);
-        return Ok(retained);
+        return Ok(MatchedSamples::Slice(
+            index
+                .get_parts(locator.direction, locator.marker_offset, &locator.marker)
+                .unwrap_or(&[]),
+        ));
     }
     let mut retained = Vec::new();
     reserve_exact(&mut retained, group.sample_indices.len())?;
@@ -1582,7 +1644,7 @@ fn locator_matches(
             retained.push(*sample_index);
         }
     }
-    Ok(retained)
+    Ok(MatchedSamples::Owned(retained))
 }
 
 fn failed_check(
@@ -1727,3 +1789,7 @@ pub(super) fn candidate_status(
         },
     }
 }
+
+#[cfg(test)]
+#[path = "../../../../tests/protocol/relational/search/replay_unit.rs"]
+mod unit_tests;

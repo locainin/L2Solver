@@ -726,15 +726,20 @@ fn repeated_markers(
     report: &crate::protocol::observation::ObservationReport,
     views: &[SeedView<'_>],
 ) -> Vec<RepeatedMarker> {
-    let expected_samples: Vec<u64> = views.iter().map(|view| view.sample).collect();
-    let mut ranges: Vec<ByteRange> = report.regions.iter().map(|region| region.range).collect();
-    ranges.sort_unstable();
-    ranges.dedup();
-    ranges
+    let expected_samples: std::collections::BTreeSet<u64> =
+        views.iter().map(|view| view.sample).collect();
+    let mut regions_by_range: BTreeMap<ByteRange, Vec<&RegionObservation>> = BTreeMap::new();
+    for region in &report.regions {
+        regions_by_range
+            .entry(region.range)
+            .or_default()
+            .push(region);
+    }
+    regions_by_range
         .into_iter()
-        .filter_map(|range| {
+        .filter_map(|(range, regions)| {
             repeated_region_value(
-                &report.regions,
+                &regions,
                 &report.byte_observations,
                 range,
                 &expected_samples,
@@ -745,13 +750,13 @@ fn repeated_markers(
 }
 
 fn repeated_region_value(
-    regions: &[RegionObservation],
+    regions: &[&RegionObservation],
     observations: &[crate::protocol::observation::ByteObservation],
     range: ByteRange,
-    expected_samples: &[u64],
+    expected_samples: &std::collections::BTreeSet<u64>,
 ) -> Option<Vec<u8>> {
     let mut sample_values = BTreeMap::new();
-    for region in regions.iter().filter(|region| region.range == range) {
+    for region in regions {
         for value in &region.values {
             for observation_index in &value.observation_indices {
                 let observation = observations.get(*observation_index)?;
@@ -766,10 +771,6 @@ fn repeated_region_value(
     }
     let first = *sample_values.values().next()?;
     (sample_values.len() == expected_samples.len()
-        && expected_samples.iter().all(|sample| {
-            sample_values
-                .get(sample)
-                .is_some_and(|value| **value == *first)
-        }))
+        && sample_values.values().all(|value| **value == *first))
     .then(|| first.to_vec())
 }

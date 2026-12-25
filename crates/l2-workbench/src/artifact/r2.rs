@@ -1,5 +1,7 @@
 use serde::Deserialize;
 
+use super::bytes::encode_hex;
+use super::code_links::{IndexedRangeMatch, RangeLookupIndex};
 use super::{
     AnalysisFunction, AnalysisImport, AnalysisReceipt, AnalysisTool, ArtifactError, ArtifactReport,
     EntryPoint, ExternalObservation, FunctionRejectionReason, MAX_R2_CODE_BYTES,
@@ -71,7 +73,8 @@ pub fn import_r2_json(
     imports_json: &[u8],
     xrefs_json: &[u8],
 ) -> Result<AnalysisReceipt, ArtifactError> {
-    if crate::sha256(source) != expected_source_sha256 {
+    let source_sha256 = crate::sha256(source);
+    if source_sha256 != expected_source_sha256 {
         return Err(ArtifactError::SourceHashMismatch);
     }
     if tool_version.is_empty() || tool_version.len() > MAX_TOOL_VERSION_BYTES {
@@ -80,7 +83,7 @@ pub fn import_r2_json(
         });
     }
     check_json_budget(&[entrypoints_json, functions_json, imports_json, xrefs_json])?;
-    let report = super::inspect(source)?;
+    let report = super::inspect::inspect_with_sha256(source, &source_sha256)?;
     let entrypoints = parse_entrypoints(&report, entrypoints_json)?;
     let function_records = parse_functions(functions_json)?;
     let import_records = parse_imports(imports_json)?;
@@ -222,10 +225,17 @@ fn bind_xrefs(
     mut functions: Vec<BoundFunction>,
     xrefs: Vec<R2Xref>,
 ) -> Result<(Vec<AnalysisFunction>, Vec<ExternalObservation>), ArtifactError> {
+    let function_index = RangeLookupIndex::from_ranges(
+        functions
+            .iter()
+            .enumerate()
+            .map(|(index, function)| (function.address, function.end, index)),
+    );
+    let mapping_index = build_mapping_index(report);
     let mut unassociated = Vec::new();
     for xref in xrefs {
-        let observation = external_observation(report, xref)?;
-        if let Some(index) = unique_containing_function(&functions, observation.from_address) {
+        let observation = external_observation(report, mapping_index.as_ref(), xref)?;
+        if let IndexedRangeMatch::Unique(index) = function_index.lookup(observation.from_address) {
             let function = functions
                 .get_mut(index)
                 .ok_or(ArtifactError::InvalidR2Json {
@@ -240,6 +250,19 @@ fn bind_xrefs(
         functions.into_iter().map(|bound| bound.function).collect(),
         unassociated,
     ))
+}
+
+fn build_mapping_index(report: &ArtifactReport) -> Option<RangeLookupIndex> {
+    let mut ranges = Vec::with_capacity(report.mappings.len());
+    for (index, mapping) in report.mappings.iter().enumerate() {
+        if mapping.file_size == 0 {
+            continue;
+        }
+        let size = u64::try_from(mapping.file_size).ok()?;
+        let end = mapping.address.checked_add(size)?;
+        ranges.push((mapping.address, end, index));
+    }
+    Some(RangeLookupIndex::from_ranges(ranges))
 }
 
 fn bind_functions(
@@ -355,19 +378,9 @@ fn rejection(record: R2Function, reason: FunctionRejectionReason) -> RejectedFun
     }
 }
 
-fn unique_containing_function(functions: &[BoundFunction], address: u64) -> Option<usize> {
-    let mut containing = functions
-        .iter()
-        .enumerate()
-        .filter_map(|(index, function)| {
-            (function.address <= address && address < function.end).then_some(index)
-        });
-    let first = containing.next()?;
-    containing.next().is_none().then_some(first)
-}
-
 fn external_observation(
     report: &ArtifactReport,
+    mapping_index: Option<&RangeLookupIndex>,
     xref: R2Xref,
 ) -> Result<ExternalObservation, ArtifactError> {
     if xref
@@ -379,9 +392,22 @@ fn external_observation(
             field: "cross-reference name",
         });
     }
+    let source_file_offset = mapping_index.map_or_else(
+        || report.file_offset_for_address(xref.from, 1).ok(),
+        |index| match index.lookup(xref.from) {
+            IndexedRangeMatch::Unique(mapping_idx) => {
+                report.mappings.get(mapping_idx).and_then(|mapping| {
+                    usize::try_from(xref.from.checked_sub(mapping.address)?)
+                        .ok()
+                        .and_then(|delta| mapping.file_offset.checked_add(delta))
+                })
+            }
+            IndexedRangeMatch::Missing | IndexedRangeMatch::Ambiguous => None,
+        },
+    );
     Ok(ExternalObservation {
         from_address: xref.from,
-        source_file_offset: report.file_offset_for_address(xref.from, 1).ok(),
+        source_file_offset,
         target_address: xref.addr,
         reference_type: xref.reference_type,
         reference_name: xref.refname,
@@ -406,14 +432,4 @@ fn parse_json<T: serde::de::DeserializeOwned>(
     field: &'static str,
 ) -> Result<T, ArtifactError> {
     serde_json::from_slice(json).map_err(|_| ArtifactError::InvalidR2Json { field })
-}
-
-fn encode_hex(bytes: &[u8]) -> String {
-    use std::fmt::Write;
-
-    let mut output = String::with_capacity(bytes.len().saturating_mul(2));
-    for byte in bytes {
-        let _ = write!(output, "{byte:02x}");
-    }
-    output
 }

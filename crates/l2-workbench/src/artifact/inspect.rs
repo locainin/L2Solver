@@ -24,7 +24,16 @@ const STATIC_LIMITATION: &str = "Header, section, symbol, and import facts are s
 /// Returns an error for unsupported formats, malformed ranges, or resource-limit violations
 pub fn inspect(bytes: &[u8]) -> Result<ArtifactReport, ArtifactError> {
     let mut admission = Admission::unlimited();
-    inspect_inner(bytes, &mut admission).map_err(legacy_error)
+    inspect_inner(bytes, None, &mut admission).map_err(legacy_error)
+}
+
+/// Inspect a bounded PE or ELF image reusing a verified lowercase SHA-256 digest
+pub(super) fn inspect_with_sha256(
+    bytes: &[u8],
+    source_sha256: &str,
+) -> Result<ArtifactReport, ArtifactError> {
+    let mut admission = Admission::unlimited();
+    inspect_inner(bytes, Some(source_sha256), &mut admission).map_err(legacy_error)
 }
 
 #[derive(Debug)]
@@ -82,7 +91,7 @@ pub(super) fn inspect_with_memory(
     let mut admission = Admission {
         scratch: Some(memory.try_sibling(0).map_err(InspectMemoryError::Memory)?),
     };
-    let result = inspect_inner(bytes, &mut admission);
+    let result = inspect_inner(bytes, None, &mut admission);
     let report = result?;
     let retained = report_bytes(&report)?;
     if let Some(mut scratch) = admission.scratch.take() {
@@ -104,6 +113,7 @@ pub(super) fn inspect_with_memory(
 
 fn inspect_inner(
     bytes: &[u8],
+    source_sha256: Option<&str>,
     admission: &mut Admission,
 ) -> Result<ArtifactReport, InspectMemoryError> {
     if bytes.len() > MAX_ARTIFACT_BYTES {
@@ -119,10 +129,14 @@ fn inspect_inner(
         None => return Err(ArtifactError::UnsupportedFormat.into()),
     };
     // Reserve the complete digest before formatting so its buffer cannot grow mid-write
-    let mut digest = admission.string(64)?;
-    write!(&mut digest, "{:x}", Sha256::digest(bytes))
-        .map_err(|_| InspectMemoryError::Allocation)?;
-    report.sha256 = digest;
+    report.sha256 = if let Some(existing) = source_sha256 {
+        admission.copy_str(existing)?
+    } else {
+        let mut digest = admission.string(64)?;
+        write!(&mut digest, "{:x}", Sha256::digest(bytes))
+            .map_err(|_| InspectMemoryError::Allocation)?;
+        digest
+    };
     admission.grow_vec(&mut report.limitations, 1)?;
     report.limitations.push(STATIC_LIMITATION);
     Ok(report)

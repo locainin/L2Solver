@@ -152,7 +152,7 @@ pub struct MessageFamilySelector {
 /// Aggregate input, work, and selector coverage for one family pass
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct MessageFamilyReport {
-    /// Retained selector alternatives, ordered by byte range and cohort
+    /// Retained selector alternatives, ordered by cohort and byte range
     pub selectors: Vec<MessageFamilySelector>,
     /// Raw region observations and source provenance used by the selectors
     pub observations: super::observation::ObservationReport,
@@ -362,31 +362,28 @@ fn finish_family_report(
 
     let omitted_by_selector_limit = selectors.len().saturating_sub(limits.max_selectors);
     selectors.truncate(limits.max_selectors);
-    let metadata_bytes = selectors.iter().try_fold(0_usize, |total, selector| {
-        total.checked_add(selector_size(selector))
-    });
     let mut complete = observations.coverage.complete
         && omissions.range_limit == 0
         && omissions.report_budget == 0;
     let mut report_bytes_retained = observations.coverage.report_bytes_retained;
     let mut omitted_selectors = omitted_by_selector_limit;
-    let mut retained_selectors = selectors;
-    if let Some(metadata_bytes) = metadata_bytes {
-        if report_bytes_retained
-            .checked_add(metadata_bytes)
-            .is_some_and(|total| total <= limits.max_report_bytes)
-        {
-            report_bytes_retained += metadata_bytes;
-        } else {
-            omitted_selectors = omitted_selectors.saturating_add(retained_selectors.len());
-            retained_selectors.clear();
-            complete = false;
+    let mut keep_count = 0_usize;
+    for selector in &selectors {
+        let Some(next_total) = report_bytes_retained.checked_add(selector_size(selector)) else {
+            break;
+        };
+        if next_total > limits.max_report_bytes {
+            break;
         }
-    } else {
-        omitted_selectors = omitted_selectors.saturating_add(retained_selectors.len());
-        retained_selectors.clear();
+        report_bytes_retained = next_total;
+        keep_count += 1;
+    }
+    if keep_count < selectors.len() {
+        omitted_selectors = omitted_selectors.saturating_add(selectors.len() - keep_count);
+        selectors.truncate(keep_count);
         complete = false;
     }
+    let retained_selectors = selectors;
     if omitted_selectors > 0
         || observation_coverage.omitted_samples > 0
         || retained_selectors
@@ -471,15 +468,21 @@ fn observation_inputs<'a>(
             field: "message-family observation inputs",
         })?;
     for sample in samples {
-        inputs.push(ObservationInput {
-            message: sample.clone(),
-            provenance: ObservationProvenance::Derived {
+        // Derived provenance requires a non-empty byte range; empty samples carry no observable ranges
+        let provenance = if sample.bytes.is_empty() {
+            ObservationProvenance::Literal { mappings: &[] }
+        } else {
+            ObservationProvenance::Derived {
                 identity: FAMILY_INPUT_IDENTITY,
                 range: ByteRange {
                     start: 0,
                     end: sample.bytes.len(),
                 },
-            },
+            }
+        };
+        inputs.push(ObservationInput {
+            message: sample.clone(),
+            provenance,
         });
     }
     Ok(inputs)
@@ -668,17 +671,18 @@ fn selector_from_region(
     let omitted_families = families
         .len()
         .saturating_sub(limits.max_families_per_selector);
-    let omitted_values = families
-        .iter()
-        .skip(limits.max_families_per_selector)
-        .map(|family| family.value.clone())
-        .collect::<Vec<_>>();
-    families.truncate(limits.max_families_per_selector);
+    let omitted_values = if families.len() > limits.max_families_per_selector {
+        families
+            .drain(limits.max_families_per_selector..)
+            .map(|family| family.value)
+            .collect::<Vec<_>>()
+    } else {
+        Vec::new()
+    };
     let retained_samples = observations_by_sample(region, byte_observations)?;
-    let training_coverage_complete = omitted_training_samples == 0
-        && seen_training.len() == training_cohort
-        && region.coverage.omitted_occurrences == 0
-        && region.coverage.untestable_occurrences == 0;
+    // Training-only isolation: held-out omissions or short messages must not discard training selectors
+    let training_coverage_complete =
+        omitted_training_samples == 0 && seen_training.len() == training_cohort;
     if !training_coverage_complete {
         return Ok(None);
     }
@@ -713,7 +717,7 @@ fn training_cohort_size(
                 && sample
                     .context
                     .as_ref()
-                    .is_some_and(|context| ObservationCohort::from(context) == *cohort)
+                    .is_some_and(|context| cohort.matches(context))
         })
         .count()
 }
@@ -803,7 +807,11 @@ fn observations_for_value(
         let observation = byte_observations
             .get(*index)
             .ok_or(MessageFamilyError::InvalidObservationReport)?;
-        if observation.context.as_ref().map(ObservationCohort::from) != Some(cohort.clone()) {
+        if !observation
+            .context
+            .as_ref()
+            .is_some_and(|context| cohort.matches(context))
+        {
             continue;
         }
         if training_ids.contains(&observation.sample) {
@@ -877,11 +885,12 @@ fn unassigned_observations(
         sample
             .context
             .as_ref()
-            .is_some_and(|context| ObservationCohort::from(context) == *cohort)
+            .is_some_and(|context| cohort.matches(context))
     }) {
         let fact = retained_samples
-            .iter()
-            .find(|(sample_id, _, _)| *sample_id == sample.sample);
+            .binary_search_by_key(&sample.sample, |(sample_id, _, _)| *sample_id)
+            .ok()
+            .and_then(|index| retained_samples.get(index));
         if fact.is_some_and(|(_, _, value)| families.iter().any(|family| family.value == *value)) {
             continue;
         }
@@ -942,16 +951,141 @@ fn selector_size(selector: &MessageFamilySelector) -> usize {
         total.saturating_add(observation.value.as_ref().map_or(0, Vec::len))
     });
     selector.families.iter().fold(base, |total, family| {
-        total.saturating_add(family.value.len()).saturating_add(
-            family
-                .training_samples
-                .len()
-                .saturating_add(family.training_sessions.len())
-                .saturating_add(family.heldout_samples.len())
-                .saturating_add(family.heldout_sessions.len())
-                .saturating_add(family.training_observation_indices.len())
-                .saturating_add(family.heldout_observation_indices.len())
-                .saturating_mul(size_of::<usize>()),
-        )
+        total
+            .saturating_add(family.value.len())
+            .saturating_add(
+                family
+                    .training_samples
+                    .len()
+                    .saturating_add(family.training_sessions.len())
+                    .saturating_add(family.heldout_samples.len())
+                    .saturating_add(family.heldout_sessions.len())
+                    .saturating_mul(size_of::<u64>()),
+            )
+            .saturating_add(
+                family
+                    .training_observation_indices
+                    .len()
+                    .saturating_add(family.heldout_observation_indices.len())
+                    .saturating_mul(size_of::<usize>()),
+            )
     })
+}
+
+#[cfg(test)]
+mod b9_tests {
+    use super::*;
+    use crate::protocol::{Direction, MessageContext, MessageRole};
+
+    type TestResult = Result<(), Box<dyn Error>>;
+
+    fn sample(id: u64, bytes: &[u8], session: u64) -> MessageSample<'_> {
+        MessageSample {
+            sample: id,
+            role: MessageRole::Unclassified,
+            bytes,
+            context: Some(MessageContext {
+                source: "source-a".to_owned(),
+                scope: "scope-a".to_owned(),
+                session,
+                direction: Direction::FirstToSecond,
+            }),
+        }
+    }
+
+    #[test]
+    fn short_and_empty_heldout_samples_keep_training_selector_and_report_range_unavailable()
+    -> TestResult {
+        let samples = [
+            sample(1, b"AA", 10),
+            sample(2, b"AA", 11),
+            sample(3, b"BB", 12),
+            sample(4, b"BB", 13),
+            sample(5, b"A", 14),
+            sample(6, b"", 15),
+        ];
+        let limits = MessageFamilyLimits {
+            max_selector_offset: 0,
+            max_selector_width: 2,
+            ..MessageFamilyLimits::default()
+        };
+        let report = discover_message_families(&samples, &[1, 2, 3, 4], limits)?;
+        let two_byte = report
+            .selectors
+            .iter()
+            .find(|selector| selector.range == ByteRange { start: 0, end: 2 })
+            .ok_or("2-byte training selector dropped by short/empty held-out samples")?;
+        assert!(two_byte.training_coverage_complete);
+        assert_eq!(two_byte.families.len(), 2);
+        assert!(two_byte.unassigned.iter().any(|item| {
+            item.sample == 5
+                && item.reason == UnassignedFamilyReason::RangeUnavailable
+                && item.value.is_none()
+        }));
+        assert!(two_byte.unassigned.iter().any(|item| {
+            item.sample == 6
+                && item.reason == UnassignedFamilyReason::RangeUnavailable
+                && item.value.is_none()
+        }));
+        Ok(())
+    }
+
+    #[test]
+    fn finish_family_report_keeps_fitting_selector_prefix_under_tight_budget() -> TestResult {
+        let samples = [
+            sample(1, b"AX", 10),
+            sample(2, b"AX", 11),
+            sample(3, b"BY", 12),
+            sample(4, b"BY", 13),
+        ];
+        let base_limits = MessageFamilyLimits {
+            max_selector_offset: 1,
+            max_selector_width: 1,
+            ..MessageFamilyLimits::default()
+        };
+        let training_ids = training_id_set(&samples, &[1, 2, 3, 4])?;
+        let admitted = admit_samples(&samples, &training_ids, base_limits.max_samples)?;
+        let inputs = observation_inputs(admitted.samples.as_slice())?;
+        let range_plan = candidate_ranges(admitted.samples.as_slice(), base_limits)?;
+        let obs_limits = observation_limits(base_limits, range_plan.ranges.len());
+        let observations = observe_regions(
+            &inputs,
+            &ObservationPlan {
+                region_ranges: range_plan.ranges,
+                limits: obs_limits,
+            },
+        )?;
+        let full = finish_family_report(
+            &samples,
+            &training_ids,
+            &admitted,
+            observations.clone(),
+            range_plan.omissions,
+            base_limits,
+        )?;
+        assert_eq!(full.selectors.len(), 2);
+        let first_selector = full.selectors.first().ok_or("first selector missing")?;
+        let first_size = selector_size(first_selector);
+        let obs_bytes = observations.coverage.report_bytes_retained;
+        // Budget fits observation storage plus exactly the first selector, but not the second
+        let one_selector_budget = obs_bytes + first_size;
+        let tight = finish_family_report(
+            &samples,
+            &training_ids,
+            &admitted,
+            observations,
+            range_plan.omissions,
+            MessageFamilyLimits {
+                max_report_bytes: one_selector_budget,
+                ..base_limits
+            },
+        )?;
+        assert_eq!(tight.selectors.len(), 1);
+        let retained_first = tight.selectors.first().ok_or("retained selector missing")?;
+        assert_eq!(retained_first.range, first_selector.range);
+        assert_eq!(tight.omitted_selectors, 1);
+        assert!(!tight.complete);
+        assert_eq!(tight.report_bytes_retained, one_selector_budget);
+        Ok(())
+    }
 }

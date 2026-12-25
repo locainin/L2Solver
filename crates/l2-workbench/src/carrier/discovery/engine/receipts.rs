@@ -8,6 +8,10 @@ use crate::{evidence::SourceRange, serialization::CountWriter};
 use serde::Serialize;
 use std::{collections::HashSet, io::Write};
 
+// All SHA-256 hex strings encode to the same 64 unescaped ASCII bytes in JSON
+const SHA256_HEX_PLACEHOLDER: &str =
+    "0000000000000000000000000000000000000000000000000000000000000000";
+
 pub(super) fn retained_source_receipts(
     samples: &[DiscoverySample<'_>],
     partitions: &Partitions,
@@ -18,7 +22,7 @@ pub(super) fn retained_source_receipts(
     let remaining = maximum
         .checked_sub(omitted_bytes)
         .ok_or(DiscoveryError::ReportBudgetExceeded { limit: maximum })?;
-    let (receipts, bytes) = sample_receipts(samples, partitions, remaining)?;
+    let (receipts, bytes) = sample_receipts(samples, partitions, remaining, maximum)?;
     Ok((receipts, bytes + omitted_bytes))
 }
 
@@ -65,7 +69,7 @@ struct SampleReceiptRef<'a> {
     direction: &'a str,
     local_identity: &'a str,
     input_length: usize,
-    input_sha256: String,
+    input_sha256: &'a str,
     mappings: &'a [DiscoveryMapping],
     source_bit_start: usize,
     source_bit_count: usize,
@@ -74,7 +78,8 @@ struct SampleReceiptRef<'a> {
 fn sample_receipts(
     samples: &[DiscoverySample<'_>],
     partitions: &Partitions,
-    maximum_bytes: usize,
+    remaining_bytes: usize,
+    report_limit: usize,
 ) -> Result<(Vec<DiscoverySampleReceipt>, usize), DiscoveryError> {
     let mut control_indexes = HashSet::new();
     control_indexes
@@ -82,20 +87,15 @@ fn sample_receipts(
         .map_err(|_| DiscoveryError::AllocationFailed)?;
     control_indexes.extend(partitions.control.iter().copied());
 
-    // Count the encoded receipts before cloning their source maps into the retained report
-    let mut writer = CountWriter::new(maximum_bytes);
-    writer
-        .write_all(b"[")
-        .map_err(|_| DiscoveryError::ReportBudgetExceeded {
-            limit: maximum_bytes,
-        })?;
+    // Count the encoded receipts before hashing or cloning source maps into the retained report
+    let budget_exceeded = |_| DiscoveryError::ReportBudgetExceeded {
+        limit: report_limit,
+    };
+    let mut writer = CountWriter::new(remaining_bytes);
+    writer.write_all(b"[").map_err(budget_exceeded)?;
     for (index, sample) in samples.iter().enumerate() {
         if index > 0 {
-            writer
-                .write_all(b",")
-                .map_err(|_| DiscoveryError::ReportBudgetExceeded {
-                    limit: maximum_bytes,
-                })?;
+            writer.write_all(b",").map_err(budget_exceeded)?;
         }
         let bit_count = sample
             .bytes
@@ -115,47 +115,31 @@ fn sample_receipts(
             direction: &sample.direction,
             local_identity: &sample.local_identity,
             input_length: sample.bytes.len(),
-            input_sha256: crate::sha256(sample.bytes),
+            input_sha256: SHA256_HEX_PLACEHOLDER,
             mappings: &sample.mappings,
             source_bit_start: 0,
             source_bit_count: bit_count,
         };
         serde_json::to_writer(&mut writer, &receipt).map_err(|_| {
             DiscoveryError::ReportBudgetExceeded {
-                limit: maximum_bytes,
+                limit: report_limit,
             }
         })?;
     }
-    writer
-        .write_all(b"]")
-        .map_err(|_| DiscoveryError::ReportBudgetExceeded {
-            limit: maximum_bytes,
-        })?;
+    writer.write_all(b"]").map_err(budget_exceeded)?;
 
-    // The complete source receipt set fits, so retained maps are cloned with checked reserves
+    // The complete source receipt set fits, so hash each sample once and clone retained maps
     let mut receipts = Vec::new();
     receipts
         .try_reserve_exact(samples.len())
         .map_err(|_| DiscoveryError::AllocationFailed)?;
     for (index, sample) in samples.iter().enumerate() {
-        receipts.push(DiscoverySampleReceipt {
-            sample_id: sample.id,
-            session_id: sample.session_id,
-            partition: if control_indexes.contains(&index) {
-                Partition::Control
-            } else {
-                Partition::Discovery
-            },
-            sequence: sample.sequence,
-            source_scope: clone_string(&sample.source_scope)?,
-            direction: clone_string(&sample.direction)?,
-            local_identity: clone_string(&sample.local_identity)?,
-            input_length: sample.bytes.len(),
-            input_sha256: crate::sha256(sample.bytes),
-            mappings: clone_mappings(&sample.mappings)?,
-            source_bit_start: 0,
-            source_bit_count: sample.bytes.len() * 8,
-        });
+        let partition = if control_indexes.contains(&index) {
+            Partition::Control
+        } else {
+            Partition::Discovery
+        };
+        receipts.push(sample_receipt(sample, partition)?);
     }
     Ok((receipts, writer.written()))
 }
@@ -187,4 +171,46 @@ pub(super) fn clone_string(value: &str) -> Result<String, DiscoveryError> {
         .map_err(|_| DiscoveryError::AllocationFailed)?;
     cloned.push_str(value);
     Ok(cloned)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::carrier::Ambiguity;
+
+    #[test]
+    fn report_budget_exceeded_reports_plan_limit_not_remainder() {
+        let bytes = b"hello";
+        let sample = DiscoverySample {
+            id: 1,
+            session_id: 1,
+            sequence: 1,
+            source_scope: "scope".to_owned(),
+            direction: "dir".to_owned(),
+            local_identity: "local".to_owned(),
+            bytes,
+            mappings: vec![DiscoveryMapping {
+                offset: 0,
+                range: SourceRange {
+                    source: format!("sha256:{}", crate::sha256(bytes)),
+                    packet: Some(1),
+                    offset: 0,
+                    length: bytes.len() as u64,
+                },
+            }],
+            ambiguity: Ambiguity::None,
+        };
+        let partitions = Partitions {
+            discovery: vec![0],
+            control: Vec::new(),
+        };
+        // Omitted IDs fit in 64 bytes, while full sample receipts exceed the remainder
+        let omitted = [10, 20, 30];
+        let plan_limit = 64;
+        let result = retained_source_receipts(&[sample], &partitions, &omitted, plan_limit);
+        assert_eq!(
+            result,
+            Err(DiscoveryError::ReportBudgetExceeded { limit: plan_limit })
+        );
+    }
 }

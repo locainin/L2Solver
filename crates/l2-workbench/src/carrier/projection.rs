@@ -97,27 +97,13 @@ fn project_bits(bytes: &[u8], order: super::BitOrder) -> Projection {
         .checked_mul(8)
         .and_then(|length| u64::try_from(length).ok())
         .ok_or(OmissionReason::FieldOutOfBounds)?;
-    let mut packed = Vec::with_capacity(bytes.len());
-    let mut current = 0_u8;
-    let mut used = 0_u8;
     // Source bit order is caller-selected; packed output always fills from its high bit
-    for byte in bytes.iter().copied() {
-        match order {
-            super::BitOrder::MostSignificantFirst => {
-                for position in (0..8).rev() {
-                    append_bit(&mut packed, &mut current, &mut used, (byte >> position) & 1);
-                }
-            }
-            super::BitOrder::LeastSignificantFirst => {
-                for position in 0..8 {
-                    append_bit(&mut packed, &mut current, &mut used, (byte >> position) & 1);
-                }
-            }
+    let packed = match order {
+        super::BitOrder::MostSignificantFirst => bytes.to_vec(),
+        super::BitOrder::LeastSignificantFirst => {
+            bytes.iter().map(|byte| byte.reverse_bits()).collect()
         }
-    }
-    if used != 0 {
-        packed.push(current);
-    }
+    };
     Ok((
         None,
         Value::Bits {
@@ -130,16 +116,6 @@ fn project_bits(bytes: &[u8], order: super::BitOrder) -> Projection {
     ))
 }
 
-fn append_bit(packed: &mut Vec<u8>, current: &mut u8, used: &mut u8, bit: u8) {
-    *current |= bit << (7 - *used);
-    *used += 1;
-    if *used == 8 {
-        packed.push(*current);
-        *current = 0;
-        *used = 0;
-    }
-}
-
 fn project_field(bytes: &[u8], field: &Field) -> Projection {
     let width = field.width.bytes();
     let end = field
@@ -149,29 +125,11 @@ fn project_field(bytes: &[u8], field: &Field) -> Projection {
     let field_bytes = bytes
         .get(field.offset..end)
         .ok_or(OmissionReason::FieldOutOfBounds)?;
-    let mut value = 0_u64;
-    // Read exactly the requested width so no upper bytes are silently discarded
-    match field.byte_order {
-        super::NumericByteOrder::BigEndian => {
-            for byte in field_bytes.iter().copied() {
-                value = value
-                    .checked_mul(256)
-                    .and_then(|number| number.checked_add(u64::from(byte)))
-                    .ok_or(OmissionReason::FieldOutOfBounds)?;
-            }
-        }
-        super::NumericByteOrder::LittleEndian => {
-            for (index, byte) in field_bytes.iter().copied().enumerate() {
-                let shift = u32::try_from(index)
-                    .ok()
-                    .and_then(|position| position.checked_mul(8))
-                    .ok_or(OmissionReason::FieldOutOfBounds)?;
-                value |= u64::from(byte)
-                    .checked_shl(shift)
-                    .ok_or(OmissionReason::FieldOutOfBounds)?;
-            }
-        }
-    }
+    let value = crate::integer::decode_unsigned(
+        field_bytes,
+        field.byte_order == super::NumericByteOrder::LittleEndian,
+    )
+    .ok_or(OmissionReason::FieldOutOfBounds)?;
     Ok((None, Value::Unsigned { value }, field.offset, width))
 }
 

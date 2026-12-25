@@ -1,15 +1,16 @@
 //! Bounded row access and streaming integrity checks for result stores
 
-use super::super::model::{
-    DiscoveryCandidate, DiscoveryError, DiscoveryIdentity, DiscoveryLimit, Partition,
-    PartitionSummary,
+use super::super::model::{DiscoveryCandidate, DiscoveryIdentity, DiscoveryLimit, PrintableRun};
+use super::model::StoredDiscoverySummary;
+pub(super) use super::rows::{
+    checked_metadata_value, checked_output_digest, decode_metadata, decode_row, invalid_store,
+    page_limit, partition_name, partition_summary, put_metadata, read_bounded_payload,
+    read_candidate_digest_indexes, sql_byte_limit, store_error, validate_schema, visit_output_blob,
 };
-use super::model::{RESULTS_SCHEMA, StoredDiscoverySummary};
-use crate::hashing::is_sha256_digest as valid_sha256;
-use rusqlite::{Connection, OptionalExtension, params};
-use serde::{Serialize, de::DeserializeOwned};
+use rusqlite::Connection;
+use serde::Serialize;
 use sha2::{Digest, Sha256};
-use std::{error::Error, fmt::Display, io};
+use std::error::Error;
 
 #[derive(Serialize)]
 struct DigestSummary<'a> {
@@ -35,11 +36,11 @@ struct DigestSummary<'a> {
     limits: &'a [DiscoveryLimit],
 }
 
-pub(super) fn content_digest(
+fn init_content_digest(
     connection: &Connection,
     summary: &StoredDiscoverySummary,
     max_record_bytes: u64,
-) -> Result<String, Box<dyn Error>> {
+) -> Result<Sha256, Box<dyn Error>> {
     let summary_bytes = serde_json::to_vec(&DigestSummary {
         schema_version: summary.schema_version,
         plan_sha256: &summary.plan_sha256,
@@ -66,23 +67,134 @@ pub(super) fn content_digest(
     digest.update(b"l2solver-carrier-discovery-results-v1\0");
     digest.update(summary_bytes);
     digest.update(checked_metadata_value(connection, "plan", max_record_bytes)?.as_bytes());
-    digest_rows(
-        connection,
-        "sample_receipts",
-        "sample_id",
-        max_record_bytes,
-        &mut digest,
-    )?;
+    Ok(digest)
+}
+
+/// Full verification digest reading and re-hashing every stored payload and index column
+///
+/// Preserves the exact `l2solver-carrier-discovery-results-v1` digest byte stream for
+/// compatibility with existing v1 stores while authenticating index columns against their
+/// SHA-256-verified JSON receipts
+pub(super) fn content_digest(
+    connection: &Connection,
+    summary: &StoredDiscoverySummary,
+    max_record_bytes: u64,
+) -> Result<String, Box<dyn Error>> {
+    let mut digest = init_content_digest(connection, summary, max_record_bytes)?;
+    digest_sample_receipt_rows(connection, max_record_bytes, &mut digest)?;
     digest_candidate_rows(connection, max_record_bytes, &mut digest)?;
-    digest_rows(
-        connection,
-        "printable_runs",
-        "run_id",
-        max_record_bytes,
-        &mut digest,
-    )?;
+    digest_printable_run_rows(connection, max_record_bytes, &mut digest)?;
     digest_output_rows(connection, &mut digest)?;
     Ok(format!("{:x}", digest.finalize()))
+}
+
+/// Index-only digest for `StoreWriter::finish` inside its exclusive write transaction
+///
+/// Produces the exact same digest as [`content_digest`] without re-reading or re-hashing
+/// payload JSON text or output BLOBs that the writer just hashed and inserted
+pub(super) fn writer_content_digest(
+    connection: &Connection,
+    summary: &StoredDiscoverySummary,
+    max_record_bytes: u64,
+) -> Result<String, Box<dyn Error>> {
+    let mut digest = init_content_digest(connection, summary, max_record_bytes)?;
+
+    digest.update(b"sample_receipts");
+    {
+        let mut statement = connection
+            .prepare("SELECT sample_id, payload_sha256 FROM sample_receipts ORDER BY sample_id")?;
+        let mut rows = statement.query([])?;
+        while let Some(row) = rows.next()? {
+            let id = row.get::<_, i64>(0)?;
+            let stored_digest = row.get_ref(1)?.as_str()?;
+            digest.update(u64::try_from(id)?.to_le_bytes());
+            digest.update(stored_digest.as_bytes());
+        }
+    }
+
+    digest.update(b"candidates");
+    {
+        let mut statement = connection.prepare(
+            "SELECT candidate_id, payload_sha256, discovery_sha256, control_sha256 \
+             FROM candidates ORDER BY candidate_id",
+        )?;
+        let mut rows = statement.query([])?;
+        while let Some(row) = rows.next()? {
+            let id = row.get::<_, i64>(0)?;
+            let stored_digest = row.get_ref(1)?.as_str()?;
+            let discovery_digest = row.get_ref(2)?.as_str_or_null()?;
+            let control_digest = row.get_ref(3)?.as_str_or_null()?;
+            digest.update(u64::try_from(id)?.to_le_bytes());
+            digest.update(stored_digest.as_bytes());
+            if let Some(value) = discovery_digest {
+                digest.update(value.as_bytes());
+            }
+            if let Some(value) = control_digest {
+                digest.update(value.as_bytes());
+            }
+        }
+    }
+
+    digest.update(b"printable_runs");
+    {
+        let mut statement = connection
+            .prepare("SELECT run_id, payload_sha256 FROM printable_runs ORDER BY run_id")?;
+        let mut rows = statement.query([])?;
+        while let Some(row) = rows.next()? {
+            let id = row.get::<_, i64>(0)?;
+            let stored_digest = row.get_ref(1)?.as_str()?;
+            digest.update(u64::try_from(id)?.to_le_bytes());
+            digest.update(stored_digest.as_bytes());
+        }
+    }
+
+    digest.update(b"outputs");
+    {
+        let mut statement = connection.prepare(
+            "SELECT candidate_id, partition, unit_index, payload_sha256 \
+             FROM outputs ORDER BY candidate_id, partition, unit_index",
+        )?;
+        let mut rows = statement.query([])?;
+        while let Some(row) = rows.next()? {
+            let candidate_id = row.get::<_, usize>(0)?;
+            let partition = row.get_ref(1)?.as_str()?;
+            let unit_index = row.get::<_, usize>(2)?;
+            let stored_digest = row.get_ref(3)?.as_str()?;
+            digest.update(u64::try_from(candidate_id)?.to_le_bytes());
+            digest.update(partition.as_bytes());
+            digest.update(u64::try_from(unit_index)?.to_le_bytes());
+            digest.update(stored_digest.as_bytes());
+        }
+    }
+
+    Ok(format!("{:x}", digest.finalize()))
+}
+
+fn digest_sample_receipt_rows(
+    connection: &Connection,
+    max_record_bytes: u64,
+    digest: &mut Sha256,
+) -> Result<(), Box<dyn Error>> {
+    let mut statement = connection.prepare(
+        "SELECT sample_id, \
+                length(CAST(payload AS BLOB)), \
+                length(CAST(payload_sha256 AS BLOB)), \
+                CASE WHEN length(CAST(payload AS BLOB)) <= ?1 THEN payload ELSE NULL END, \
+                CASE WHEN length(CAST(payload_sha256 AS BLOB)) = 64 THEN payload_sha256 ELSE NULL END \
+         FROM sample_receipts ORDER BY sample_id",
+    )?;
+    let mut rows = statement.query([sql_byte_limit(max_record_bytes)])?;
+    digest.update(b"sample_receipts");
+    while let Some(row) = rows.next()? {
+        let id = row.get::<_, i64>(0)?;
+        let (payload, stored_digest) = read_bounded_payload(row, 1, 2, 3, 4, max_record_bytes)?;
+        if crate::sha256(payload.as_bytes()) != stored_digest {
+            return Err(invalid_store("stored result row digest does not match"));
+        }
+        digest.update(u64::try_from(id)?.to_le_bytes());
+        digest.update(stored_digest.as_bytes());
+    }
+    Ok(())
 }
 
 fn digest_candidate_rows(
@@ -90,20 +202,24 @@ fn digest_candidate_rows(
     max_record_bytes: u64,
     digest: &mut Sha256,
 ) -> Result<(), Box<dyn Error>> {
-    let mut statement =
-        connection.prepare("SELECT candidate_id FROM candidates ORDER BY candidate_id")?;
-    let mut rows = statement.query([])?;
+    let mut statement = connection.prepare(
+        "SELECT candidate_id, \
+                length(CAST(payload AS BLOB)), \
+                length(CAST(payload_sha256 AS BLOB)), \
+                CASE WHEN length(CAST(payload AS BLOB)) <= ?1 THEN payload ELSE NULL END, \
+                CASE WHEN length(CAST(payload_sha256 AS BLOB)) = 64 THEN payload_sha256 ELSE NULL END, \
+                length(CAST(discovery_sha256 AS BLOB)), \
+                CASE WHEN length(CAST(discovery_sha256 AS BLOB)) = 64 THEN discovery_sha256 ELSE NULL END, \
+                length(CAST(control_sha256 AS BLOB)), \
+                CASE WHEN length(CAST(control_sha256 AS BLOB)) = 64 THEN control_sha256 ELSE NULL END \
+         FROM candidates ORDER BY candidate_id",
+    )?;
+    let mut rows = statement.query([sql_byte_limit(max_record_bytes)])?;
     digest.update(b"candidates");
     while let Some(row) = rows.next()? {
         let id = row.get::<_, i64>(0)?;
-        let (payload, stored_digest) = checked_row_payload(
-            connection,
-            "candidates",
-            "candidate_id",
-            id,
-            max_record_bytes,
-        )?;
-        let (discovery_digest, control_digest) = candidate_digest_indexes(connection, id)?;
+        let (payload, stored_digest) = read_bounded_payload(row, 1, 2, 3, 4, max_record_bytes)?;
+        let (discovery_digest, control_digest) = read_candidate_digest_indexes(row, 5, 6, 7, 8)?;
         if crate::sha256(payload.as_bytes()) != stored_digest {
             return Err(invalid_store("stored candidate row digest does not match"));
         }
@@ -135,23 +251,40 @@ fn digest_candidate_rows(
     Ok(())
 }
 
-fn digest_rows(
+fn digest_printable_run_rows(
     connection: &Connection,
-    table: &str,
-    key: &str,
     max_record_bytes: u64,
     digest: &mut Sha256,
 ) -> Result<(), Box<dyn Error>> {
-    let sql = format!("SELECT {key} FROM {table} ORDER BY {key}");
-    let mut statement = connection.prepare(&sql)?;
-    let mut rows = statement.query([])?;
-    digest.update(table.as_bytes());
+    let mut statement = connection.prepare(
+        "SELECT run_id, candidate_id, partition, \
+                length(CAST(payload AS BLOB)), \
+                length(CAST(payload_sha256 AS BLOB)), \
+                CASE WHEN length(CAST(payload AS BLOB)) <= ?1 THEN payload ELSE NULL END, \
+                CASE WHEN length(CAST(payload_sha256 AS BLOB)) = 64 THEN payload_sha256 ELSE NULL END \
+         FROM printable_runs ORDER BY run_id",
+    )?;
+    let mut rows = statement.query([sql_byte_limit(max_record_bytes)])?;
+    digest.update(b"printable_runs");
     while let Some(row) = rows.next()? {
         let id = row.get::<_, i64>(0)?;
-        let (payload, stored_digest) =
-            checked_row_payload(connection, table, key, id, max_record_bytes)?;
+        let candidate_id = row.get::<_, i64>(1)?;
+        let partition = row.get_ref(2)?.as_str()?;
+        if !matches!(partition, "discovery" | "control") {
+            return Err(invalid_store("stored printable-run partition is invalid"));
+        }
+        let (payload, stored_digest) = read_bounded_payload(row, 3, 4, 5, 6, max_record_bytes)?;
         if crate::sha256(payload.as_bytes()) != stored_digest {
             return Err(invalid_store("stored result row digest does not match"));
+        }
+        let run: PrintableRun = serde_json::from_str(&payload)?;
+        if run.run_id != usize::try_from(id)?
+            || run.candidate_id != usize::try_from(candidate_id)?
+            || partition_name(run.partition) != partition
+        {
+            return Err(invalid_store(
+                "printable-run index columns do not match its receipt",
+            ));
         }
         digest.update(u64::try_from(id)?.to_le_bytes());
         digest.update(stored_digest.as_bytes());
@@ -189,226 +322,6 @@ fn digest_output_rows(connection: &Connection, digest: &mut Sha256) -> Result<()
     Ok(())
 }
 
-pub(super) fn validate_schema(
-    connection: &Connection,
-    max_record_bytes: u64,
-) -> Result<(), Box<dyn Error>> {
-    let version = checked_metadata_value(connection, "schema_version", max_record_bytes)?;
-    if version != RESULTS_SCHEMA.to_string() {
-        return Err(invalid_store("unsupported result store schema"));
-    }
-    Ok(())
-}
-
-pub(super) fn checked_metadata_value(
-    connection: &Connection,
-    key: &str,
-    max_record_bytes: u64,
-) -> Result<String, Box<dyn Error>> {
-    let length: u64 = connection
-        .query_row(
-            "SELECT length(CAST(value AS BLOB)) FROM metadata WHERE key = ?1",
-            [key],
-            |row| row.get(0),
-        )
-        .optional()?
-        .ok_or_else(|| invalid_store("required result metadata is missing"))?;
-    if length > max_record_bytes {
-        return Err(invalid_store(
-            "stored result metadata record exceeds reader limit",
-        ));
-    }
-    let value: String =
-        connection.query_row("SELECT value FROM metadata WHERE key = ?1", [key], |row| {
-            row.get(0)
-        })?;
-    if u64::try_from(value.len())? != length {
-        return Err(invalid_store("stored result metadata length changed"));
-    }
-    Ok(value)
-}
-
-pub(super) fn checked_row_payload(
-    connection: &Connection,
-    table: &str,
-    key: &str,
-    id: i64,
-    max_record_bytes: u64,
-) -> Result<(String, String), Box<dyn Error>> {
-    let sql = format!(
-        "SELECT length(CAST(payload AS BLOB)), length(CAST(payload_sha256 AS BLOB)) FROM {table} WHERE {key} = ?1"
-    );
-    let (payload_length, digest_length): (u64, Option<u64>) = connection
-        .query_row(&sql, [id], |row| Ok((row.get(0)?, row.get(1)?)))
-        .optional()?
-        .ok_or_else(|| invalid_store("stored result row is missing"))?;
-    if payload_length > max_record_bytes {
-        return Err(invalid_store("stored result record exceeds reader limit"));
-    }
-    if digest_length != Some(64) {
-        return Err(invalid_store(
-            "stored result row digest has an invalid length",
-        ));
-    }
-    let sql = format!("SELECT payload, payload_sha256 FROM {table} WHERE {key} = ?1");
-    let (payload, digest): (String, String) =
-        connection.query_row(&sql, [id], |row| Ok((row.get(0)?, row.get(1)?)))?;
-    if u64::try_from(payload.len())? != payload_length || !valid_sha256(&digest) {
-        return Err(invalid_store("stored result row identity is invalid"));
-    }
-    Ok((payload, digest))
-}
-
-pub(super) fn candidate_digest_indexes(
-    connection: &Connection,
-    candidate_id: i64,
-) -> Result<(Option<String>, Option<String>), Box<dyn Error>> {
-    let lengths: (Option<u64>, Option<u64>) = connection.query_row(
-        "SELECT length(CAST(discovery_sha256 AS BLOB)), length(CAST(control_sha256 AS BLOB)) \
-         FROM candidates WHERE candidate_id = ?1",
-        [candidate_id],
-        |row| Ok((row.get(0)?, row.get(1)?)),
-    )?;
-    if lengths.0.is_some_and(|length| length != 64) || lengths.1.is_some_and(|length| length != 64)
-    {
-        return Err(invalid_store(
-            "candidate output digest index has an invalid length",
-        ));
-    }
-    let indexes: (Option<String>, Option<String>) = connection.query_row(
-        "SELECT discovery_sha256, control_sha256 FROM candidates WHERE candidate_id = ?1",
-        [candidate_id],
-        |row| Ok((row.get(0)?, row.get(1)?)),
-    )?;
-    if indexes
-        .0
-        .as_deref()
-        .is_some_and(|digest| !valid_sha256(digest))
-        || indexes
-            .1
-            .as_deref()
-            .is_some_and(|digest| !valid_sha256(digest))
-    {
-        return Err(invalid_store("candidate output digest index is invalid"));
-    }
-    Ok(indexes)
-}
-
-pub(super) fn checked_output_digest(
-    value: rusqlite::types::ValueRef<'_>,
-) -> Result<String, Box<dyn Error>> {
-    let digest = value.as_str()?;
-    if !valid_sha256(digest) {
-        return Err(invalid_store(
-            "stored output digest has an invalid identity",
-        ));
-    }
-    Ok(digest.to_owned())
-}
-
-pub(super) fn visit_output_blob(
-    connection: &Connection,
-    row_id: i64,
-    expected_length: u64,
-    buffer: &mut [u8],
-    mut visit: impl FnMut(&[u8]) -> Result<(), Box<dyn Error>>,
-) -> Result<String, Box<dyn Error>> {
-    if buffer.is_empty() {
-        return Err(invalid_store("output reader buffer must be nonempty"));
-    }
-    let mut blob = connection.blob_open("main", "outputs", "payload", row_id, true)?;
-    if u64::try_from(blob.size())? != expected_length {
-        return Err(invalid_store(
-            "stored output length changed inside its snapshot",
-        ));
-    }
-    let mut row_digest = Sha256::new();
-    let mut consumed = 0_u64;
-    loop {
-        let count = io::Read::read(&mut blob, buffer)?;
-        if count == 0 {
-            break;
-        }
-        let chunk = buffer
-            .get(..count)
-            .ok_or_else(|| invalid_store("output reader returned an invalid byte count"))?;
-        consumed = consumed
-            .checked_add(u64::try_from(count)?)
-            .ok_or_else(|| invalid_store("stored output byte count overflowed"))?;
-        row_digest.update(chunk);
-        visit(chunk)?;
-    }
-    blob.close()?;
-    if consumed != expected_length {
-        return Err(invalid_store("stored output bytes are truncated"));
-    }
-    Ok(format!("{:x}", row_digest.finalize()))
-}
-
-pub(super) fn put_metadata<T: Serialize>(
-    connection: &Connection,
-    key: &str,
-    value: &T,
-) -> Result<(), Box<dyn Error>> {
-    let value = serde_json::to_string(value)?;
-    connection.execute(
-        "INSERT INTO metadata(key, value) VALUES(?1, ?2) \
-         ON CONFLICT(key) DO UPDATE SET value = excluded.value",
-        params![key, value],
-    )?;
-    Ok(())
-}
-
-pub(super) fn decode_metadata<T: DeserializeOwned>(
-    connection: &Connection,
-    key: &str,
-    max_record_bytes: u64,
-) -> Result<T, Box<dyn Error>> {
-    Ok(serde_json::from_str(&checked_metadata_value(
-        connection,
-        key,
-        max_record_bytes,
-    )?)?)
-}
-
-pub(super) fn decode_row<T: DeserializeOwned>(
-    payload: &str,
-    digest: &str,
-) -> Result<T, Box<dyn Error>> {
-    if crate::sha256(payload.as_bytes()) != digest {
-        return Err(invalid_store("stored result row digest does not match"));
-    }
-    Ok(serde_json::from_str(payload)?)
-}
-
-pub(super) fn page_limit(limit: usize) -> Result<i64, Box<dyn Error>> {
-    if limit == 0 {
-        return Err(invalid_store("result page size must be positive"));
-    }
-    Ok(i64::try_from(limit)?)
-}
-
-pub(super) const fn partition_name(partition: Partition) -> &'static str {
-    match partition {
-        Partition::Discovery => "discovery",
-        Partition::Control => "control",
-    }
-}
-
-pub(super) const fn partition_summary(
-    candidate: &DiscoveryCandidate,
-    partition: Partition,
-) -> Option<&PartitionSummary> {
-    match partition {
-        Partition::Discovery => candidate.discovery.as_ref(),
-        Partition::Control => candidate.control.as_ref(),
-    }
-}
-
-pub(super) fn invalid_store(message: &str) -> Box<dyn Error> {
-    io::Error::new(io::ErrorKind::InvalidData, message).into()
-}
-
-pub(super) fn store_error(error: impl Display) -> DiscoveryError {
-    DiscoveryError::ResultStore(error.to_string())
-}
+#[cfg(test)]
+#[path = "../../../../tests/carrier/discovery/results/integrity_unit.rs"]
+mod tests;

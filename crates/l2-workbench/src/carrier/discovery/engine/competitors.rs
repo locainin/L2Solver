@@ -37,23 +37,22 @@ pub(super) fn competing_outputs(candidates: &[DiscoveryCandidate]) -> Vec<Compet
         .collect()
 }
 
-pub(super) fn apply_competitor_counts(candidates: &mut [DiscoveryCandidate]) {
-    let mut counts = BTreeMap::new();
-    for digest in candidates.iter().filter_map(|candidate| {
-        candidate
-            .discovery
-            .as_ref()
-            .and_then(|summary| summary.output_sha256.as_ref())
-    }) {
-        *counts.entry(digest.clone()).or_default() += 1;
-    }
-    for candidate in candidates {
-        if let Some(digest) = candidate
-            .discovery
-            .as_ref()
-            .and_then(|summary| summary.output_sha256.as_ref())
-        {
-            candidate.competitor_count = counts.get(digest).copied().unwrap_or(0);
+pub(super) fn apply_competitor_counts(
+    candidates: &mut [DiscoveryCandidate],
+    groups: &[CompetingOutput],
+) {
+    for group in groups {
+        if group.partition != Partition::Discovery {
+            continue;
+        }
+        let count = group.candidate_ids.len();
+        for &candidate_id in &group.candidate_ids {
+            if let Some(candidate) = candidates
+                .get_mut(candidate_id)
+                .filter(|candidate| candidate.id == candidate_id)
+            {
+                candidate.competitor_count = count;
+            }
         }
     }
 }

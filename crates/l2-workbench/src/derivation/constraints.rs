@@ -27,10 +27,14 @@ pub fn check_constraints(
         });
     }
     execute::validate_constraint_parameter_size(constraints)?;
+    let output_sha256 = constraints
+        .iter()
+        .any(|constraint| matches!(constraint, Constraint::Sha256 { .. }))
+        .then(|| crate::sha256(bytes));
     Ok(evaluate(
         constraints,
         bytes,
-        &crate::sha256(bytes),
+        output_sha256.as_deref().unwrap_or(""),
         None,
         MAX_OUTPUT_BYTES,
     ))

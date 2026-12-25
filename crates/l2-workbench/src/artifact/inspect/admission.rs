@@ -3,7 +3,15 @@
 use std::{fmt::Write, mem::size_of};
 
 use super::InspectMemoryError;
-use crate::job::MemoryLease;
+use crate::artifact::lease;
+use crate::job::{LeaseAllocError, MemoryLease};
+
+const fn map_lease_error(error: LeaseAllocError) -> InspectMemoryError {
+    match error {
+        LeaseAllocError::Memory(error) => InspectMemoryError::Memory(error),
+        LeaseAllocError::Overflow | LeaseAllocError::Allocation => InspectMemoryError::Allocation,
+    }
+}
 
 // The scratch lease represents all parser-owned buffers until the report is returned
 pub(in crate::artifact) struct Admission {
@@ -17,28 +25,14 @@ impl Admission {
 
     pub(in crate::artifact) fn reserve(&mut self, bytes: usize) -> Result<(), InspectMemoryError> {
         if let Some(scratch) = &mut self.scratch {
-            let amount = u64::try_from(bytes).map_err(|_| InspectMemoryError::Allocation)?;
-            let total = scratch
-                .bytes()
-                .checked_add(amount)
-                .ok_or(InspectMemoryError::Allocation)?;
-            scratch
-                .try_resize(total)
-                .map_err(InspectMemoryError::Memory)?;
+            scratch.reserve_usize(bytes).map_err(map_lease_error)?;
         }
         Ok(())
     }
 
     pub(in crate::artifact) fn release(&mut self, bytes: usize) -> Result<(), InspectMemoryError> {
         if let Some(scratch) = &mut self.scratch {
-            let amount = u64::try_from(bytes).map_err(|_| InspectMemoryError::Allocation)?;
-            let total = scratch
-                .bytes()
-                .checked_sub(amount)
-                .ok_or(InspectMemoryError::Allocation)?;
-            scratch
-                .try_resize(total)
-                .map_err(InspectMemoryError::Memory)?;
+            scratch.release_usize(bytes).map_err(map_lease_error)?;
         }
         Ok(())
     }
@@ -47,14 +41,9 @@ impl Admission {
         &mut self,
         capacity: usize,
     ) -> Result<Vec<T>, InspectMemoryError> {
-        let requested = array_bytes::<T>(capacity)?;
-        self.reserve(requested)?;
-        // Rust 1.96 records the exact request; reconcile if a later toolchain changes this
         let mut values = Vec::new();
-        values
-            .try_reserve_exact(capacity)
-            .map_err(|_| InspectMemoryError::Allocation)?;
-        self.reconcile(requested, array_bytes::<T>(values.capacity())?)?;
+        lease::grow_vec_exact_opt(&mut values, capacity, self.scratch.as_mut())
+            .map_err(map_lease_error)?;
         Ok(values)
     }
 
@@ -70,35 +59,43 @@ impl Admission {
         if required <= values.capacity() {
             return Ok(());
         }
-        let wanted = values.capacity().saturating_mul(2).max(4).max(required);
-        let old_bytes = array_bytes::<T>(values.capacity())?;
-        // Both buffers stay charged while their records move to the replacement
-        let mut replacement = self.vec(wanted)?;
-        replacement.append(values);
-        *values = replacement;
-        self.release(old_bytes)
+        if let Some(scratch) = &mut self.scratch {
+            scratch.grow_vec(values, required).map_err(map_lease_error)
+        } else {
+            values
+                .try_reserve(additional)
+                .map_err(|_| InspectMemoryError::Allocation)
+        }
     }
 
     pub(in crate::artifact) fn string(
         &mut self,
         capacity: usize,
     ) -> Result<String, InspectMemoryError> {
-        self.reserve(capacity)?;
-        let mut value = String::new();
-        value
-            .try_reserve_exact(capacity)
-            .map_err(|_| InspectMemoryError::Allocation)?;
-        self.reconcile(capacity, value.capacity())?;
-        Ok(value)
+        if let Some(scratch) = &mut self.scratch {
+            lease::alloc_string(capacity, scratch).map_err(map_lease_error)
+        } else {
+            let mut value = String::new();
+            value
+                .try_reserve_exact(capacity)
+                .map_err(|_| InspectMemoryError::Allocation)?;
+            Ok(value)
+        }
     }
 
     pub(in crate::artifact) fn copy_str(
         &mut self,
         value: &str,
     ) -> Result<String, InspectMemoryError> {
-        let mut copy = self.string(value.len())?;
-        copy.push_str(value);
-        Ok(copy)
+        if let Some(scratch) = &mut self.scratch {
+            lease::copy_string(value, scratch).map_err(map_lease_error)
+        } else {
+            let mut copy = String::new();
+            copy.try_reserve_exact(value.len())
+                .map_err(|_| InspectMemoryError::Allocation)?;
+            copy.push_str(value);
+            Ok(copy)
+        }
     }
 
     pub(in crate::artifact) fn number_name(
@@ -148,14 +145,6 @@ impl Admission {
             }
         }
         Ok(value)
-    }
-
-    fn reconcile(&mut self, requested: usize, actual: usize) -> Result<(), InspectMemoryError> {
-        if actual > requested {
-            self.reserve(actual - requested)
-        } else {
-            self.release(requested - actual)
-        }
     }
 }
 

@@ -209,10 +209,7 @@ fn append_candidate_runs(
     candidate: &AssociationCandidate<'_>,
     counts: &mut DataCandidateCount,
 ) -> Result<bool, Box<dyn Error>> {
-    let Some(session) = sessions
-        .iter()
-        .find(|session| session.session_index == candidate.session_candidate.session_index)
-    else {
+    let Some(session) = find_session(sessions, candidate.session_candidate.session_index) else {
         context.incomplete = true;
         return Ok(false);
     };
@@ -317,7 +314,8 @@ struct SupportedRange {
 fn collect_events<'a>(
     sessions: &'a [SessionNodes<'a>],
 ) -> Result<(Vec<EventBinding<'a>>, usize, usize), Box<dyn Error>> {
-    let mut earliest = BinaryHeap::with_capacity(MAX_CONTROL_EVENTS);
+    // Allocate lazily so captures without FTP findings do not reserve ~1 MiB upfront
+    let mut earliest = BinaryHeap::new();
     let mut supported_events = 0_usize;
     let mut unlocated_events = 0_usize;
 
@@ -669,7 +667,7 @@ fn add_data_candidate(
             "address_source": endpoint.address_source,
             "connection_direction_node": connection_direction_node,
             "transfer_available_at_record": binding.event.packet,
-            "control_episode": session.control_episode,
+            "control_episode": binding.event.control_episode,
             "transfer_candidate_node": transfer_node,
             "tcp_episode_node": session.id,
             "tcp_direction_node": direction.id,
@@ -783,13 +781,25 @@ fn source_ranges(mappings: &[MappedRange]) -> Vec<crate::evidence::SourceRange> 
         .collect()
 }
 
+fn find_session<'b, 'a>(
+    sessions: &'b [SessionNodes<'a>],
+    index: usize,
+) -> Option<&'b SessionNodes<'a>> {
+    sessions
+        .get(index)
+        .filter(|session| session.session_index == index)
+        .or_else(|| {
+            sessions
+                .iter()
+                .find(|session| session.session_index == index)
+        })
+}
+
 fn session_nodes<'b, 'a>(
     sessions: &'b [SessionNodes<'a>],
     index: usize,
 ) -> Result<&'b SessionNodes<'a>, Box<dyn Error>> {
-    sessions
-        .iter()
-        .find(|session| session.session_index == index)
+    find_session(sessions, index)
         .ok_or_else(|| "FTP association references an omitted TCP episode".into())
 }
 
@@ -812,3 +822,7 @@ fn run_nodes<'b, 'a>(
         .get(index)
         .ok_or_else(|| "FTP control run is absent".into())
 }
+
+#[cfg(test)]
+#[path = "../../tests/investigation/ftp_unit.rs"]
+mod tests;

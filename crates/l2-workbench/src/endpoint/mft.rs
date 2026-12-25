@@ -1,6 +1,6 @@
 use super::common::{
-    EndpointImportError, MAX_ENDPOINT_RECORDS, error, read_bytes, read_u8, read_u16, read_u32,
-    read_u64, source_range,
+    EndpointImportError, MAX_ENDPOINT_RECORDS, decode_utf16, error, read_bytes, read_u8, read_u16,
+    read_u32, read_u64, source_range,
 };
 use serde::Serialize;
 use sha2::{Digest, Sha256};
@@ -117,42 +117,13 @@ pub fn parse_mft(bytes: &[u8]) -> Result<MftReport, EndpointImportError> {
 /// # Errors
 /// Rejects malformed records, partial slots, or reader failures
 pub fn parse_mft_reader<R: Read>(mut reader: R) -> Result<MftReport, EndpointImportError> {
-    let mut next_header = read_record_header(&mut reader)?;
-    let first_header = next_header
-        .as_ref()
-        .ok_or_else(|| error("MFT input does not begin with a FILE record"))?;
-    let (record_size, record_size_field) = record_size_from_header(first_header)?;
-    let mut report = empty_report(record_size_field);
-    let mut hasher = Sha256::new();
-    let mut source_length = 0_u64;
-    let mut record_offset = 0_usize;
     let mut retained_bytes = 0_usize;
-    let mut references = HashSet::new();
-    while let Some(header) = next_header.take() {
-        let raw = read_stream_record(&mut reader, header, record_size, &mut hasher)?;
-        source_length = source_length
-            .checked_add(
-                u64::try_from(record_size).map_err(|_| error("MFT record size exceeds u64"))?,
-            )
-            .ok_or_else(|| error("MFT source length overflows u64"))?;
-        if raw.iter().all(|byte| *byte == 0) {
-            report.empty_slots = report.empty_slots.saturating_add(1);
-        } else {
-            let fixed = apply_fixups(&raw)?;
-            let record = parse_record(&fixed, record_offset, "")?;
-            check_reference(&mut references, &mut report, record.file_reference)?;
-            report.records_seen = report.records_seen.saturating_add(1);
-            if record.timestamps_differ_from_file_name {
-                report.timestamp_differences = report.timestamp_differences.saturating_add(1);
-            }
-            retain_record(&mut report, record, &mut retained_bytes);
-        }
-        record_offset = record_offset
-            .checked_add(record_size)
-            .ok_or_else(|| error("MFT record offset overflows"))?;
-        next_header = read_record_header(&mut reader)?;
-    }
-    report.source_sha256 = format!("sha256:{:x}", hasher.finalize());
+    let (mut report, source_sha256, source_length) =
+        stream_mft_records(&mut reader, "", |report, record| {
+            retain_record(report, record, &mut retained_bytes);
+            Ok::<(), EndpointImportError>(())
+        })?;
+    report.source_sha256 = source_sha256;
     report.source_length = source_length;
     assign_source_identity(&mut report);
     report.complete = report.omitted_records == 0 && report.reference_checks_omitted == 0;
@@ -174,43 +145,67 @@ where
     reader
         .seek(SeekFrom::Start(0))
         .map_err(|read_error| source_read_error(&read_error))?;
-    let mut next_header = read_record_header(reader).map_err(MftVisitError::Source)?;
-    let first_header = next_header.as_ref().ok_or_else(|| {
-        MftVisitError::Source(error("MFT input does not begin with a FILE record"))
-    })?;
-    let (record_size, record_size_field) =
-        record_size_from_header(first_header).map_err(MftVisitError::Source)?;
-    let mut report = empty_report(record_size_field);
-    report.source_sha256.clone_from(&expected_source);
-    report.source_length = expected_length;
-    let mut second_hasher = Sha256::new();
-    let mut second_length = 0_u64;
-    let mut record_offset = 0_usize;
-    let mut references = HashSet::new();
-    while let Some(header) = next_header.take() {
-        let raw = read_stream_record(reader, header, record_size, &mut second_hasher)
-            .map_err(MftVisitError::Source)?;
-        second_length =
-            checked_mft_length(second_length, record_size).map_err(MftVisitError::Source)?;
-        visit_record(
-            &raw,
-            record_offset,
-            &expected_source,
-            &mut references,
-            &mut report,
-            &mut visitor,
-        )?;
-        record_offset = record_offset
-            .checked_add(record_size)
-            .ok_or_else(|| MftVisitError::Source(error("MFT record offset overflows")))?;
-        next_header = read_record_header(reader).map_err(MftVisitError::Source)?;
-    }
-    let second_source = format!("sha256:{:x}", second_hasher.finalize());
+    let (mut report, second_source, second_length) =
+        stream_mft_records(reader, &expected_source, |report, record| {
+            report.streamed_records = report.streamed_records.saturating_add(1);
+            visitor(&record).map_err(MftVisitError::Visitor)
+        })?;
     if second_length != expected_length || second_source != expected_source {
         return Err(MftVisitError::SourceChanged);
     }
+    report.source_sha256 = expected_source;
+    report.source_length = expected_length;
     report.complete = report.reference_checks_omitted == 0;
     Ok(report)
+}
+
+fn stream_mft_records<R, E, F>(
+    reader: &mut R,
+    source: &str,
+    mut on_record: F,
+) -> Result<(MftReport, String, u64), E>
+where
+    R: Read,
+    E: From<EndpointImportError>,
+    F: FnMut(&mut MftReport, MftRecord) -> Result<(), E>,
+{
+    let mut next_header = read_record_header(reader)?;
+    let first_header = next_header
+        .as_ref()
+        .ok_or_else(|| error("MFT input does not begin with a FILE record"))?;
+    let (record_size, record_size_field) = record_size_from_header(first_header)?;
+    let mut report = empty_report(record_size_field);
+    let mut hasher = Sha256::new();
+    let mut source_length = 0_u64;
+    let mut record_offset = 0_usize;
+    let mut references = HashSet::new();
+    let mut record_buffer = vec![0_u8; record_size];
+    while let Some(header) = next_header.take() {
+        read_stream_record(reader, header, &mut record_buffer, &mut hasher)?;
+        source_length = checked_mft_length(source_length, record_size)?;
+        if record_buffer.iter().all(|byte| *byte == 0) {
+            report.empty_slots = report.empty_slots.saturating_add(1);
+        } else {
+            // Fixups mutate the reused buffer in place after raw bytes were hashed
+            apply_fixups_in_place(&mut record_buffer)?;
+            let record = parse_record(&record_buffer, record_offset, source)?;
+            check_reference(&mut references, &mut report, record.file_reference)?;
+            report.records_seen = report.records_seen.saturating_add(1);
+            if record.timestamps_differ_from_file_name {
+                report.timestamp_differences = report.timestamp_differences.saturating_add(1);
+            }
+            on_record(&mut report, record)?;
+        }
+        record_offset = record_offset
+            .checked_add(record_size)
+            .ok_or_else(|| error("MFT record offset overflows"))?;
+        next_header = read_record_header(reader)?;
+    }
+    Ok((
+        report,
+        format!("sha256:{:x}", hasher.finalize()),
+        source_length,
+    ))
 }
 
 /// Failure while parsing an MFT source or writing one streamed record
@@ -231,6 +226,12 @@ impl fmt::Display for MftVisitError {
             Self::SourceChanged => formatter.write_str("MFT source changed during parsing"),
             Self::Visitor(visitor_error) => visitor_error.fmt(formatter),
         }
+    }
+}
+
+impl From<EndpointImportError> for MftVisitError {
+    fn from(source: EndpointImportError) -> Self {
+        Self::Source(source)
     }
 }
 
@@ -280,32 +281,6 @@ fn checked_mft_length(length: u64, record_size: usize) -> Result<u64, EndpointIm
     length
         .checked_add(u64::try_from(record_size).map_err(|_| error("MFT record size exceeds u64"))?)
         .ok_or_else(|| error("MFT source length overflows u64"))
-}
-
-fn visit_record<F>(
-    raw: &[u8],
-    offset: usize,
-    source: &str,
-    references: &mut HashSet<u64>,
-    report: &mut MftReport,
-    visitor: &mut F,
-) -> Result<(), MftVisitError>
-where
-    F: FnMut(&MftRecord) -> io::Result<()>,
-{
-    if raw.iter().all(|byte| *byte == 0) {
-        report.empty_slots = report.empty_slots.saturating_add(1);
-        return Ok(());
-    }
-    let fixed = apply_fixups(raw).map_err(MftVisitError::Source)?;
-    let record = parse_record(&fixed, offset, source).map_err(MftVisitError::Source)?;
-    check_reference(references, report, record.file_reference).map_err(MftVisitError::Source)?;
-    report.records_seen = report.records_seen.saturating_add(1);
-    report.streamed_records = report.streamed_records.saturating_add(1);
-    if record.timestamps_differ_from_file_name {
-        report.timestamp_differences = report.timestamp_differences.saturating_add(1);
-    }
-    visitor(&record).map_err(MftVisitError::Visitor)
 }
 
 fn check_reference(
@@ -363,10 +338,9 @@ fn record_size_from_header(
 fn read_stream_record<R: Read>(
     reader: &mut R,
     header: [u8; FILE_RECORD_HEADER_SIZE],
-    record_size: usize,
+    record: &mut [u8],
     hasher: &mut Sha256,
-) -> Result<Vec<u8>, EndpointImportError> {
-    let mut record = vec![0_u8; record_size];
+) -> Result<(), EndpointImportError> {
     let header_region = record
         .get_mut(..FILE_RECORD_HEADER_SIZE)
         .ok_or_else(|| error("MFT record header destination is invalid"))?;
@@ -377,8 +351,8 @@ fn read_stream_record<R: Read>(
     reader
         .read_exact(body)
         .map_err(|_| error("MFT input ends within a record body"))?;
-    hasher.update(&record);
-    Ok(record)
+    hasher.update(record);
+    Ok(())
 }
 
 fn empty_report(record_size: u32) -> MftReport {
@@ -431,22 +405,21 @@ fn retain_record(report: &mut MftReport, record: MftRecord, retained_bytes: &mut
     }
 }
 
-fn apply_fixups(raw: &[u8]) -> Result<Vec<u8>, EndpointImportError> {
-    if read_bytes(raw, 0, 4)? != b"FILE" {
+fn apply_fixups_in_place(record: &mut [u8]) -> Result<(), EndpointImportError> {
+    if read_bytes(record, 0, 4)? != b"FILE" {
         return Err(error("MFT record signature is invalid"));
     }
-    let array_offset = usize::from(read_u16(raw, UPDATE_SEQUENCE_OFFSET)?);
-    let count = usize::from(read_u16(raw, UPDATE_SEQUENCE_COUNT_OFFSET)?);
-    let first_attribute = usize::from(read_u16(raw, 20)?);
-    validate_fixup_shape(raw.len(), array_offset, count, first_attribute)?;
-    let sequence = read_u16(raw, array_offset)?;
-    let mut fixed = raw.to_vec();
+    let array_offset = usize::from(read_u16(record, UPDATE_SEQUENCE_OFFSET)?);
+    let count = usize::from(read_u16(record, UPDATE_SEQUENCE_COUNT_OFFSET)?);
+    let first_attribute = usize::from(read_u16(record, 20)?);
+    validate_fixup_shape(record.len(), array_offset, count, first_attribute)?;
+    let sequence = read_u16(record, array_offset)?;
     for sector_index in 1..count {
         let trailer = sector_index
             .checked_mul(NTFS_SECTOR_SIZE)
             .and_then(|value| value.checked_sub(2))
             .ok_or_else(|| error("MFT update sequence trailer offset overflows"))?;
-        if read_u16(raw, trailer)? != sequence {
+        if read_u16(record, trailer)? != sequence {
             return Err(error("MFT update sequence trailer does not match"));
         }
         let replacement_offset = array_offset
@@ -456,13 +429,15 @@ fn apply_fixups(raw: &[u8]) -> Result<Vec<u8>, EndpointImportError> {
                     .ok_or_else(|| error("MFT update sequence replacement offset overflows"))?,
             )
             .ok_or_else(|| error("MFT update sequence replacement offset overflows"))?;
-        let replacement = read_bytes(raw, replacement_offset, 2)?;
-        let target = fixed
+        let replacement: [u8; 2] = read_bytes(record, replacement_offset, 2)?
+            .try_into()
+            .map_err(|_| error("MFT update sequence replacement is truncated"))?;
+        let target = record
             .get_mut(trailer..trailer + 2)
             .ok_or_else(|| error("MFT update sequence target exceeds record"))?;
-        target.copy_from_slice(replacement);
+        target.copy_from_slice(&replacement);
     }
-    Ok(fixed)
+    Ok(())
 }
 
 fn validate_fixup_shape(
@@ -553,18 +528,20 @@ fn parse_attributes(
     let mut cursor = usize::from(read_u16(record, 20)?);
     let end = usize::try_from(read_u32(record, 24)?)
         .map_err(|_| error("MFT bytes-in-use value exceeds the platform limit"))?;
+    // Bound all attribute reads to bytes_in_use so slack bytes cannot be parsed as attributes
+    let active = read_bytes(record, 0, end)?;
     let mut terminated = false;
     while cursor < end {
-        let attribute_type = read_u32(record, cursor)?;
+        let attribute_type = read_u32(active, cursor)?;
         if attribute_type == ATTRIBUTE_END {
             terminated = true;
             break;
         }
-        let length = usize::try_from(read_u32(record, cursor + 4)?)
+        let length = usize::try_from(read_u32(active, cursor + 4)?)
             .map_err(|_| error("MFT attribute length exceeds the platform limit"))?;
-        validate_attribute(record, cursor, length)?;
+        validate_attribute(active, cursor, length)?;
         parse_known_attribute(
-            record,
+            active,
             source,
             record_offset,
             cursor,
@@ -590,12 +567,11 @@ fn validate_attribute(
     let end = offset
         .checked_add(length)
         .ok_or_else(|| error("MFT attribute range overflows"))?;
-    let bytes_in_use = usize::try_from(read_u32(record, 24)?)
-        .map_err(|_| error("MFT bytes-in-use value exceeds the platform limit"))?;
-    if length < 16 || end > record.len() || end > bytes_in_use {
+    if length < 16 || end > record.len() {
         return Err(error("MFT attribute range or length is invalid"));
     }
-    let name_length = usize::from(read_u16(record, offset + 9)?);
+    // Attribute name length is a single byte (UTF-16 code units); name_offset starts at +10
+    let name_length = usize::from(read_u8(record, offset + 9)?);
     if name_length > 0 {
         let name_offset = usize::from(read_u16(record, offset + 10)?);
         let name_bytes = name_length
@@ -697,7 +673,7 @@ fn parse_filename_attribute(
         .checked_mul(2)
         .ok_or_else(|| error("MFT filename length overflows"))?;
     let encoded_name = read_bytes(value, 66, name_bytes)?;
-    let name = decode_utf16(encoded_name)?;
+    let name = decode_utf16(encoded_name, "MFT filename")?;
     parsed.file_names.push(MftFileName {
         parent_file_reference: read_u64(value, 0)?,
         name,
@@ -717,19 +693,6 @@ fn read_timestamps(bytes: &[u8], offset: usize) -> Result<MftTimestampSet, Endpo
     })
 }
 
-fn decode_utf16(bytes: &[u8]) -> Result<String, EndpointImportError> {
-    if !bytes.len().is_multiple_of(2) {
-        return Err(error("MFT filename has an odd byte length"));
-    }
-    let words = bytes
-        .as_chunks::<2>()
-        .0
-        .iter()
-        .map(|pair| u16::from_le_bytes(*pair))
-        .collect::<Vec<_>>();
-    String::from_utf16(&words).map_err(|_| error("MFT filename has invalid UTF-16"))
-}
-
 fn timestamps_differ(
     standard_information: Option<&MftTimestampSet>,
     file_names: &[MftFileName],
@@ -742,4 +705,92 @@ fn timestamps_differ(
                 || standard.accessed != file_name.timestamps.accessed
         })
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn put_slice(buf: &mut [u8], offset: usize, data: &[u8]) -> Result<(), &'static str> {
+        let target = buf
+            .get_mut(offset..offset + data.len())
+            .ok_or("test buffer slice out of bounds")?;
+        target.copy_from_slice(data);
+        Ok(())
+    }
+
+    fn build_record_with_attributes(
+        attributes: &[u8],
+        extra_bytes_in_use: usize,
+    ) -> Result<Vec<u8>, &'static str> {
+        let mut record = vec![0_u8; 1024];
+        put_slice(&mut record, 0, b"FILE")?;
+        // Update sequence array at offset 48, 3 entries (sequence + 2 sectors)
+        put_slice(&mut record, 4, &48_u16.to_le_bytes())?;
+        put_slice(&mut record, 6, &3_u16.to_le_bytes())?;
+        put_slice(&mut record, 16, &1_u16.to_le_bytes())?;
+        put_slice(&mut record, 20, &56_u16.to_le_bytes())?;
+        put_slice(&mut record, 22, &1_u16.to_le_bytes())?;
+        let bytes_in_use =
+            u32::try_from(56 + attributes.len() + extra_bytes_in_use).map_err(|_| "u32")?;
+        put_slice(&mut record, 24, &bytes_in_use.to_le_bytes())?;
+        put_slice(&mut record, 28, &1024_u32.to_le_bytes())?;
+        put_slice(&mut record, 44, &5_u32.to_le_bytes())?;
+        put_slice(&mut record, 56, attributes)?;
+        let usa_seq: u16 = 0x1234;
+        put_slice(&mut record, 48, &usa_seq.to_le_bytes())?;
+        let s1: [u8; 2] = record
+            .get(510..512)
+            .ok_or("s1")?
+            .try_into()
+            .map_err(|_| "s1")?;
+        let s2: [u8; 2] = record
+            .get(1022..1024)
+            .ok_or("s2")?
+            .try_into()
+            .map_err(|_| "s2")?;
+        put_slice(&mut record, 50, &s1)?;
+        put_slice(&mut record, 52, &s2)?;
+        put_slice(&mut record, 510, &usa_seq.to_le_bytes())?;
+        put_slice(&mut record, 1022, &usa_seq.to_le_bytes())?;
+        Ok(record)
+    }
+
+    #[test]
+    fn parses_named_index_root_attribute_u8_name_length() -> Result<(), Box<dyn std::error::Error>>
+    {
+        // Construct a resident $INDEX_ROOT (0x90) named "$I30" (4 UTF-16 chars, name_offset = 0x18)
+        let mut attrs = Vec::new();
+        let mut named = vec![0_u8; 40];
+        put_slice(&mut named, 0, &0x90_u32.to_le_bytes())?;
+        put_slice(&mut named, 4, &40_u32.to_le_bytes())?;
+        put_slice(&mut named, 8, &[0, 4])?; // resident, name_length = 4
+        put_slice(&mut named, 10, &24_u16.to_le_bytes())?; // name_offset = 0x18
+        for (i, ch) in "$I30".encode_utf16().enumerate() {
+            put_slice(&mut named, 24 + i * 2, &ch.to_le_bytes())?;
+        }
+        attrs.extend_from_slice(&named);
+        attrs.extend_from_slice(&ATTRIBUTE_END.to_le_bytes());
+
+        let raw = build_record_with_attributes(&attrs, 0)?;
+        let report = parse_mft(&raw)?;
+        assert_eq!(report.records_seen, 1);
+        assert_eq!(report.records.len(), 1);
+        assert_eq!(
+            report.records.first().map(|record| record.record_number),
+            Some(5)
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn rejects_slack_bytes_past_bytes_in_use_as_end_marker() -> Result<(), &'static str> {
+        let mut attrs = vec![0_u8; 24];
+        put_slice(&mut attrs, 0, &0x80_u32.to_le_bytes())?;
+        put_slice(&mut attrs, 4, &24_u32.to_le_bytes())?;
+        let mut raw = build_record_with_attributes(&attrs, 2)?;
+        put_slice(&mut raw, 56 + 24, &ATTRIBUTE_END.to_le_bytes())?;
+        assert!(parse_mft(&raw).is_err());
+        Ok(())
+    }
 }

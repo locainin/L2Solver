@@ -3,6 +3,7 @@
 mod integrity;
 mod model;
 mod reader;
+mod rows;
 mod writer;
 
 pub use model::{
@@ -33,7 +34,7 @@ pub fn replay_candidate(
     store: &DiscoveryResultStore,
     candidate_id: usize,
 ) -> Result<ReplayReceipt, Box<dyn Error>> {
-    replay_candidate_with_identity(samples, plan, store, candidate_id, None)
+    replay_candidate_with_identity(samples, plan, store, candidate_id, None, None)
 }
 
 pub(super) fn replay_candidate_with_identity(
@@ -42,6 +43,7 @@ pub(super) fn replay_candidate_with_identity(
     store: &DiscoveryResultStore,
     candidate_id: usize,
     cohort_identity: Option<&DiscoveryIdentity>,
+    expected_omitted_empty: Option<&[u64]>,
 ) -> Result<ReplayReceipt, Box<dyn Error>> {
     // Opening already verified this store and pins the same read snapshot for replay
     let plan_bytes = serde_json::to_vec(plan)?;
@@ -49,6 +51,11 @@ pub(super) fn replay_candidate_with_identity(
         return Err(invalid_store(
             "discovery plan identity does not match stored results",
         ));
+    }
+    if let Some(omitted) = expected_omitted_empty
+        && omitted != store.summary().omitted_empty_sample_ids.as_slice()
+    {
+        return Err(invalid_store("omitted empty sample set changed"));
     }
     store.verify_sample_receipts(samples)?;
     let expected_identity = if let Some(identity) = cohort_identity {

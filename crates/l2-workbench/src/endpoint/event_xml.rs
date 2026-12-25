@@ -8,6 +8,7 @@ use std::collections::BTreeMap;
 const MAX_EVENT_XML_BYTES: usize = 16 * 1024 * 1024;
 const MAX_EVENT_FIELDS: usize = 256;
 const MAX_EVENT_TEXT_BYTES: usize = 4096;
+const MAX_EVENT_XML_DEPTH: usize = 128;
 
 /// Sysmon Event 2 fields retained as source-reported text
 #[derive(Clone, Debug, Eq, PartialEq, Serialize)]
@@ -62,10 +63,6 @@ pub struct EventXmlReport {
     pub limitations: Vec<String>,
 }
 
-struct EventXmlOutput {
-    report: EventXmlReport,
-}
-
 /// Parse exported Windows Event XML without converting timestamps or asserting authenticity
 ///
 /// # Errors
@@ -74,13 +71,12 @@ pub fn parse_event_xml(bytes: &[u8]) -> Result<EventXmlReport, EndpointImportErr
     if bytes.len() > MAX_EVENT_XML_BYTES {
         return Err(error("event XML source exceeds its byte limit"));
     }
-    let report = empty_report(bytes)?;
+    let mut report = empty_report(bytes)?;
     let mut reader = Reader::from_reader(bytes);
     reader.config_mut().trim_text(false);
     let mut buffer = Vec::new();
     let mut path = Vec::new();
     let mut active: Option<EventBuilder> = None;
-    let mut output = EventXmlOutput { report };
     loop {
         let event_start = reader_offset(&reader)?;
         let event = reader
@@ -92,7 +88,7 @@ pub fn parse_event_xml(bytes: &[u8]) -> Result<EventXmlReport, EndpointImportErr
             &reader,
             &mut path,
             &mut active,
-            &mut output,
+            &mut report,
         )? {
             break;
         }
@@ -101,8 +97,8 @@ pub fn parse_event_xml(bytes: &[u8]) -> Result<EventXmlReport, EndpointImportErr
     if active.is_some() || !path.is_empty() {
         return Err(error("event XML ended with an open element"));
     }
-    output.report.complete = output.report.omitted_events == 0;
-    Ok(output.report)
+    report.complete = report.omitted_events == 0;
+    Ok(report)
 }
 
 fn reader_offset(reader: &Reader<&[u8]>) -> Result<usize, EndpointImportError> {
@@ -116,7 +112,7 @@ fn process_xml_event(
     reader: &Reader<&[u8]>,
     path: &mut Vec<String>,
     active: &mut Option<EventBuilder>,
-    output: &mut EventXmlOutput,
+    report: &mut EventXmlReport,
 ) -> Result<bool, EndpointImportError> {
     match event {
         Event::Start(start) => {
@@ -132,7 +128,7 @@ fn process_xml_event(
                 event_start,
                 reader_offset(reader)?,
                 reader,
-                output,
+                report,
             )?;
         }
         Event::Text(text) => {
@@ -159,7 +155,7 @@ fn process_xml_event(
             }
         }
         Event::End(end) => {
-            close_element(&end, path, active, reader_offset(reader)?, output)?;
+            close_element(&end, path, active, reader_offset(reader)?, report)?;
         }
         Event::Eof => return Ok(false),
         Event::Decl(_) | Event::Comment(_) | Event::PI(_) | Event::DocType(_) => {}
@@ -262,6 +258,9 @@ fn process_start(
     event_start: usize,
     reader: &Reader<&[u8]>,
 ) -> Result<(), EndpointImportError> {
+    if path.len() >= MAX_EVENT_XML_DEPTH {
+        return Err(error("event XML nesting depth exceeds its limit"));
+    }
     let name = local_name(element.name().as_ref())?;
     if name == "Event" {
         begin_event(active, event_start)?;
@@ -292,21 +291,28 @@ fn process_empty(
     start: usize,
     end: usize,
     reader: &Reader<&[u8]>,
-    output: &mut EventXmlOutput,
+    report: &mut EventXmlReport,
 ) -> Result<(), EndpointImportError> {
+    if path.len() >= MAX_EVENT_XML_DEPTH {
+        return Err(error("event XML nesting depth exceeds its limit"));
+    }
     let name = local_name(element.name().as_ref())?;
     if name == "Event" {
         begin_event(active, start)?;
         let builder = active
             .take()
             .ok_or_else(|| error("empty Event builder is missing"))?;
-        push_event(builder, end, output)?;
+        push_event(builder, end, report)?;
         return Ok(());
     }
     path.push(name);
     if let Some(builder) = active.as_mut() {
         read_element_attributes(element, path, builder, reader)?;
-        if path_is(path, &["Event", "EventData", "Data"]) {
+        if path_is(path, &["Event", "System", "EventID"]) {
+            set_unique(&mut builder.event_id, "")?;
+        } else if path_is(path, &["Event", "System", "EventRecordID"]) {
+            set_unique(&mut builder.record_id, "")?;
+        } else if path_is(path, &["Event", "EventData", "Data"]) {
             builder.finish_capture()?;
             let field_name = attribute(element, b"Name", reader)?
                 .ok_or_else(|| error("event XML Data element has no Name attribute"))?;
@@ -316,6 +322,9 @@ fn process_empty(
                 .is_some()
             {
                 return Err(error("event XML named data field is duplicated"));
+            }
+            if builder.named_data.len() > MAX_EVENT_FIELDS {
+                return Err(error("event XML field count exceeds its limit"));
             }
         }
     }
@@ -370,7 +379,7 @@ fn close_element(
     path: &mut Vec<String>,
     active: &mut Option<EventBuilder>,
     end: usize,
-    output: &mut EventXmlOutput,
+    report: &mut EventXmlReport,
 ) -> Result<(), EndpointImportError> {
     let name = local_name(element.name().as_ref())?;
     if path.last().is_none_or(|open| open != &name) {
@@ -389,7 +398,7 @@ fn close_element(
         let builder = active
             .take()
             .ok_or_else(|| error("Event element has no active parser state"))?;
-        push_event(builder, end, output)?;
+        push_event(builder, end, report)?;
     }
     Ok(())
 }
@@ -397,7 +406,7 @@ fn close_element(
 fn push_event(
     mut builder: EventBuilder,
     end: usize,
-    output: &mut EventXmlOutput,
+    report: &mut EventXmlReport,
 ) -> Result<(), EndpointImportError> {
     builder.finish_capture()?;
     if end < builder.start {
@@ -415,16 +424,12 @@ fn push_event(
         system_time: builder.system_time,
         named_data: builder.named_data,
         sysmon_time_change,
-        source_range: source_range(
-            &output.report.source_sha256,
-            builder.start,
-            end - builder.start,
-        )?,
+        source_range: source_range(&report.source_sha256, builder.start, end - builder.start)?,
     };
-    if output.report.events.len() < MAX_ENDPOINT_RECORDS {
-        output.report.events.push(event);
+    if report.events.len() < MAX_ENDPOINT_RECORDS {
+        report.events.push(event);
     } else {
-        output.report.omitted_events = output.report.omitted_events.saturating_add(1);
+        report.omitted_events = report.omitted_events.saturating_add(1);
     }
     Ok(())
 }
@@ -478,6 +483,9 @@ fn attribute(
             let value = item
                 .decoded_and_normalized_value(quick_xml::XmlVersion::Implicit1_0, reader.decoder())
                 .map_err(|_| error("event XML attribute value is invalid"))?;
+            if value.len() > MAX_EVENT_TEXT_BYTES {
+                return Err(error("event XML attribute exceeds its text limit"));
+            }
             if found.replace(value.into_owned()).is_some() {
                 return Err(error("event XML attribute is duplicated"));
             }
@@ -505,5 +513,43 @@ fn decode_reference(
         "apos" => Ok("'".to_owned()),
         "quot" => Ok("\"".to_owned()),
         _ => Err(error("event XML declares an unsupported entity")),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::fmt::Write as _;
+
+    #[test]
+    fn enforces_field_limit_on_empty_data_elements() {
+        let mut xml = String::from("<Events><Event><EventData>");
+        for index in 0..=MAX_EVENT_FIELDS {
+            let _ = write!(xml, "<Data Name=\"f{index}\"/>");
+        }
+        xml.push_str("</EventData></Event></Events>");
+        assert!(parse_event_xml(xml.as_bytes()).is_err());
+    }
+
+    #[test]
+    fn enforces_attribute_text_limit_and_nesting_depth() {
+        let oversized = "a".repeat(MAX_EVENT_TEXT_BYTES + 1);
+        let xml = format!(
+            "<Events><Event><System><Provider Name=\"{oversized}\"/></System></Event></Events>"
+        );
+        assert!(parse_event_xml(xml.as_bytes()).is_err());
+
+        let deep = format!(
+            "{}{}",
+            "<a>".repeat(MAX_EVENT_XML_DEPTH + 1),
+            "</a>".repeat(MAX_EVENT_XML_DEPTH + 1)
+        );
+        assert!(parse_event_xml(deep.as_bytes()).is_err());
+    }
+
+    #[test]
+    fn rejects_duplicate_self_closing_event_id() {
+        let xml = "<Events><Event><System><EventID/><EventID>2</EventID></System></Event></Events>";
+        assert!(parse_event_xml(xml.as_bytes()).is_err());
     }
 }

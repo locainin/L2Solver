@@ -8,7 +8,8 @@ use crate::{
 };
 
 use super::super::{
-    AnalysisFunction, ArtifactReport, MAX_R2_FUNCTION_BYTES, MAX_R2_FUNCTIONS, inspect,
+    AnalysisFunction, ArtifactReport, MAX_R2_CODE_BYTES, MAX_R2_FUNCTION_BYTES, MAX_R2_FUNCTIONS,
+    inspect,
 };
 use super::model::{CodeLinkError, CodeLinkLimits, RuntimeModuleMap, RuntimeModuleMapping};
 
@@ -32,7 +33,7 @@ pub(super) struct ValidatedRuntimeRange {
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub(super) enum IndexedRangeMatch {
+pub(in crate::artifact) enum IndexedRangeMatch {
     Missing,
     Unique(usize),
     Ambiguous,
@@ -51,13 +52,15 @@ struct RangeBoundary {
 }
 
 /// Partition valid ranges into non-overlapping spans for binary-search lookups
-pub(super) struct RangeLookupIndex {
+pub(in crate::artifact) struct RangeLookupIndex {
     segments: Vec<RangeSegment>,
 }
 
 impl RangeLookupIndex {
     /// Build disjoint lookup spans while retaining the original range positions
-    pub(super) fn from_ranges(ranges: impl IntoIterator<Item = (u64, u64, usize)>) -> Self {
+    pub(in crate::artifact) fn from_ranges(
+        ranges: impl IntoIterator<Item = (u64, u64, usize)>,
+    ) -> Self {
         let mut boundaries = Vec::new();
         for (start, end, range_index) in ranges {
             boundaries.push(RangeBoundary {
@@ -123,7 +126,7 @@ impl RangeLookupIndex {
         Self { segments }
     }
 
-    pub(super) fn lookup(&self, address: u64) -> IndexedRangeMatch {
+    pub(in crate::artifact) fn lookup(&self, address: u64) -> IndexedRangeMatch {
         // Locate the last span that starts no later than the requested address
         let partition = self
             .segments
@@ -203,6 +206,7 @@ pub(super) struct IndexedTraceEvent<'event, 'correlation> {
 pub(super) fn validate_functions<'a>(
     functions: &'a [AnalysisFunction],
     binary_source: Option<&[u8]>,
+    binary_sha256: Option<&str>,
 ) -> Result<Vec<ValidatedFunction<'a>>, CodeLinkError> {
     if functions.len() > MAX_R2_FUNCTIONS {
         return Err(CodeLinkError::LimitExceeded {
@@ -211,21 +215,32 @@ pub(super) fn validate_functions<'a>(
         });
     }
     let binary_report = binary_source
-        .map(inspect)
+        .map(|bytes| {
+            binary_sha256.map_or_else(
+                || inspect(bytes),
+                |digest| super::super::inspect::inspect_with_sha256(bytes, digest),
+            )
+        })
         .transpose()
         .map_err(CodeLinkError::Artifact)?;
-    functions
-        .iter()
-        .enumerate()
-        .map(|(index, function)| {
-            validate_function(function, index, binary_source, binary_report.as_ref())
-        })
-        .collect()
+    let mut total_code_bytes = 0_usize;
+    let mut validated = Vec::with_capacity(functions.len());
+    for (index, function) in functions.iter().enumerate() {
+        validated.push(validate_function(
+            function,
+            index,
+            &mut total_code_bytes,
+            binary_source,
+            binary_report.as_ref(),
+        )?);
+    }
+    Ok(validated)
 }
 
 fn validate_function<'a>(
     function: &'a AnalysisFunction,
     index: usize,
+    total_code_bytes: &mut usize,
     binary_source: Option<&[u8]>,
     binary_report: Option<&ArtifactReport>,
 ) -> Result<ValidatedFunction<'a>, CodeLinkError> {
@@ -234,14 +249,19 @@ fn validate_function<'a>(
         || function.code_length == 0
         || function.code_length > MAX_R2_FUNCTION_BYTES
         || function.code_length.checked_mul(2) != Some(function.code_bytes_hex.len())
-        || function.code_sha256.len() != 64
-        || !function
-            .code_sha256
-            .bytes()
-            .all(|byte| byte.is_ascii_hexdigit())
+        || validate_sha256(&function.code_sha256, "function code").is_err()
     {
         return Err(invalid());
     }
+    // Enforce the aggregate receipt code budget before hex decoding or hashing
+    let next_total = total_code_bytes
+        .checked_add(function.code_length)
+        .filter(|total| *total <= MAX_R2_CODE_BYTES)
+        .ok_or(CodeLinkError::LimitExceeded {
+            field: "static function code bytes",
+            maximum: MAX_R2_CODE_BYTES,
+        })?;
+    *total_code_bytes = next_total;
     let code = decode_hex(&function.code_bytes_hex).ok_or_else(invalid)?;
     if !crate::sha256(&code).eq_ignore_ascii_case(&function.code_sha256) {
         return Err(invalid());
@@ -287,17 +307,17 @@ fn decode_hex(value: &str) -> Option<Vec<u8>> {
 }
 
 #[derive(Eq, Ord, PartialEq, PartialOrd)]
-struct SourceKey {
-    source: String,
+struct SourceKey<'a> {
+    source: &'a str,
     packet: Option<u64>,
     offset: u64,
     length: u64,
 }
 
-impl From<&SourceRange> for SourceKey {
-    fn from(range: &SourceRange) -> Self {
+impl<'a> From<&'a SourceRange> for SourceKey<'a> {
+    fn from(range: &'a SourceRange) -> Self {
         Self {
-            source: range.source.clone(),
+            source: range.source.as_str(),
             packet: range.packet,
             offset: range.offset,
             length: range.length,
@@ -370,4 +390,36 @@ pub(super) fn validate_packet_ranges(ranges: &[TracePacketRange]) -> Result<(), 
         }
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::super::super::{AnalysisFunction, MAX_R2_CODE_BYTES, MAX_R2_FUNCTION_BYTES};
+    use super::super::model::CodeLinkError;
+    use super::validate_functions;
+
+    #[test]
+    fn validate_functions_enforces_aggregate_r2_code_byte_limit() {
+        let count = MAX_R2_CODE_BYTES / MAX_R2_FUNCTION_BYTES + 1;
+        let hex_code = "00".repeat(MAX_R2_FUNCTION_BYTES);
+        let code_sha256 = crate::sha256(&vec![0_u8; MAX_R2_FUNCTION_BYTES]);
+        let functions: Vec<AnalysisFunction> = (0..count)
+            .map(|index| AnalysisFunction {
+                name: format!("fn_{index}"),
+                address: 0x1000 + u64::try_from(index * MAX_R2_FUNCTION_BYTES).unwrap_or(0),
+                file_offset: index * MAX_R2_FUNCTION_BYTES,
+                code_length: MAX_R2_FUNCTION_BYTES,
+                code_bytes_hex: hex_code.clone(),
+                code_sha256: code_sha256.clone(),
+                external_observations: Vec::new(),
+            })
+            .collect();
+        assert_eq!(
+            validate_functions(&functions, None, None).err(),
+            Some(CodeLinkError::LimitExceeded {
+                field: "static function code bytes",
+                maximum: MAX_R2_CODE_BYTES,
+            })
+        );
+    }
 }

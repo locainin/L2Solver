@@ -151,3 +151,22 @@ pub(super) fn machine_name(
     };
     admission.copy_str(name)
 }
+
+/// Convert a four-bit nibble to its lowercase ASCII hexadecimal byte
+pub(in crate::artifact) const fn hex_digit(nibble: u8) -> u8 {
+    if nibble < 10 {
+        b'0' + nibble
+    } else {
+        b'a' + nibble - 10
+    }
+}
+
+/// Encode bytes as lowercase hexadecimal text without formatting overhead
+pub(in crate::artifact) fn encode_hex(bytes: &[u8]) -> String {
+    let mut output = Vec::with_capacity(bytes.len().saturating_mul(2));
+    for &byte in bytes {
+        output.push(hex_digit(byte >> 4));
+        output.push(hex_digit(byte & 0x0f));
+    }
+    String::from_utf8(output).unwrap_or_default()
+}

@@ -10,6 +10,7 @@ mod parser;
 mod planning;
 mod report_budget;
 
+pub(super) use mapping::{clip_origin_overlap, ranges_cover};
 pub use model::{
     MessageOrigin, MessageRecord, StreamExtractionReport, StreamMessageParser, StreamTransition,
     StreamTransitionState,

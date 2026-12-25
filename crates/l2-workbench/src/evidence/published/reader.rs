@@ -126,9 +126,12 @@ fn read_case<R: BufRead, W: Write>(
     // Ordered sections prevent a reference from arriving before its source table
     let sources = read_sources(reader, &mut canonical, header.counts.sources)?;
     canonical.write_all(b"],\"blobs\":[")?;
-    let blobs = read_blobs(reader, &mut canonical, header, &sources)?;
+    let mut blobs = read_blobs(reader, &mut canonical, header, &sources)?;
     canonical.write_all(b"],\"nodes\":[")?;
-    read_nodes(reader, &mut canonical, header, &sources, &blobs)?;
+    read_nodes(reader, &mut canonical, header, &sources, &mut blobs)?;
+    if blobs.referenced_count != blobs.ordered.len() {
+        return Err(invalid("orphan evidence blob"));
+    }
     canonical.write_all(b"],\"edges\":[")?;
     read_edges(reader, &mut canonical, header)?;
     canonical.write_all(b"],\"limitations\":[")?;
@@ -177,30 +180,47 @@ fn read_sources<R: BufRead, W: Write>(
 }
 
 struct Blobs {
-    lengths: HashMap<Rc<str>, usize>,
+    // Map each blob ID to (index, byte_length) for O(1) lookup and reference marking
+    entries: HashMap<Rc<str>, (usize, usize)>,
     ordered: Vec<Rc<str>>,
+    referenced: Vec<bool>,
+    referenced_count: usize,
 }
 
 impl Blobs {
+    fn mark_referenced(&mut self, index: usize) {
+        if let Some(slot) = self.referenced.get_mut(index)
+            && !*slot
+        {
+            *slot = true;
+            self.referenced_count += 1;
+        }
+    }
+
     fn resolve_reference(
-        &self,
+        &mut self,
         reference: Option<BlobReference>,
         version: u32,
     ) -> io::Result<Option<String>> {
         match reference {
             None => Ok(None),
             Some(BlobReference::Id(id)) => {
-                if !self.lengths.contains_key(id.as_str()) {
-                    return Err(invalid("missing node blob"));
-                }
+                let &(index, _) = self
+                    .entries
+                    .get(id.as_str())
+                    .ok_or_else(|| invalid("missing node blob"))?;
+                self.mark_referenced(index);
                 Ok(Some(id))
             }
-            Some(BlobReference::Index(index)) if version >= INDEX_VERSION => Ok(Some(
-                self.ordered
+            Some(BlobReference::Index(index)) if version >= INDEX_VERSION => {
+                let resolved = self
+                    .ordered
                     .get(index)
                     .ok_or_else(|| invalid("missing node blob reference"))?
-                    .to_string(),
-            )),
+                    .to_string();
+                self.mark_referenced(index);
+                Ok(Some(resolved))
+            }
             Some(BlobReference::Index(_)) => {
                 Err(invalid("node blob reference requires version five"))
             }
@@ -215,17 +235,24 @@ fn read_blobs<R: BufRead, W: Write>(
     sources: &[Source],
 ) -> io::Result<Blobs> {
     let mut blobs = Blobs {
-        lengths: HashMap::new(),
+        entries: HashMap::new(),
         ordered: Vec::new(),
+        referenced: Vec::new(),
+        referenced_count: 0,
     };
     blobs
-        .lengths
+        .entries
         .try_reserve(header.counts.blobs)
         .map_err(io::Error::other)?;
     blobs
         .ordered
         .try_reserve_exact(header.counts.blobs)
         .map_err(io::Error::other)?;
+    blobs
+        .referenced
+        .try_reserve_exact(header.counts.blobs)
+        .map_err(io::Error::other)?;
+    let mut total_blob_bytes = 0_usize;
     for index in 0..header.counts.blobs {
         let Record::Blob(blob) = reader.required()? else {
             return Err(invalid("expected blob record"));
@@ -234,28 +261,40 @@ fn read_blobs<R: BufRead, W: Write>(
         if header.version == LEGACY_VERSION && blob.schema_payload.is_some() {
             return Err(invalid("version three cannot contain schema payloads"));
         }
+        total_blob_bytes = total_blob_bytes
+            .checked_add(blob.byte_length)
+            .ok_or_else(|| invalid("evidence blob byte total overflow"))?;
+        if header
+            .metadata
+            .blob_byte_limit
+            .is_some_and(|maximum| total_blob_bytes > maximum)
+        {
+            return Err(invalid("evidence blobs exceed declared blob byte limit"));
+        }
         let id = Rc::<str>::from(blob.id.as_str());
         if blobs
-            .lengths
-            .insert(Rc::clone(&id), blob.byte_length)
+            .entries
+            .insert(Rc::clone(&id), (index, blob.byte_length))
             .is_some()
         {
             return Err(invalid("duplicate evidence blob"));
         }
         // Share the validated ID between ordered and keyed lookups
         blobs.ordered.push(id);
+        blobs.referenced.push(false);
         comma(canonical, index)?;
         json(canonical, &blob)?;
     }
     for source in sources {
         if let Some(id) = &source.blob {
-            let size = blobs
-                .lengths
+            let &(index, size) = blobs
+                .entries
                 .get(id.as_str())
                 .ok_or_else(|| invalid("missing source blob"))?;
-            if id != &source.id || u64::try_from(*size).ok() != Some(source.length) {
+            if id != &source.id || u64::try_from(size).ok() != Some(source.length) {
                 return Err(invalid("source blob identity or size differs"));
             }
+            blobs.mark_referenced(index);
         }
     }
     Ok(blobs)
@@ -266,7 +305,7 @@ fn read_nodes<R: BufRead, W: Write>(
     canonical: &mut CanonicalWriter<'_, W>,
     header: &Header,
     sources: &[Source],
-    blobs: &Blobs,
+    blobs: &mut Blobs,
 ) -> io::Result<()> {
     let mut total_ranges = 0_usize;
     let mut total_details = 0_usize;
@@ -445,6 +484,7 @@ fn validate_header(header: &Header, version: u32) -> io::Result<()> {
     } = header.counts;
     if header.version != version
         || header.metadata.schema_version != SCHEMA_VERSION
+        || header.metadata.blob_byte_limit == Some(0)
         || header.ordinal == 0
         || sources > MAX_SOURCES
         || blobs > MAX_BLOBS
@@ -548,5 +588,36 @@ impl<R: BufRead> RecordReader<R> {
     fn required(&mut self) -> io::Result<Record> {
         self.next()?
             .ok_or_else(|| invalid("incomplete evidence Case"))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::io::Cursor;
+
+    #[test]
+    fn rejects_zero_blob_limit_and_orphan_blobs() {
+        let valid_id = format!("sha256:{}", "a".repeat(64));
+        let case_id = format!("case-{}", "0".repeat(64));
+        let limits = PublishedEvidenceLimits::new(1024 * 1024, 64 * 1024);
+
+        // blob_byte_limit == 0 must be rejected
+        let zero_limit = format!(
+            "{{\"record\":\"header\",\"value\":{{\"version\":6,\"ordinal\":1,\"case_id\":\"{case_id}\",\"scope\":{{\"kind\":\"run\"}},\"metadata\":{{\"schema_version\":{SCHEMA_VERSION},\"collection_complete\":true,\"blob_byte_limit\":0}},\"strings\":[],\"counts\":{{\"sources\":0,\"blobs\":0,\"nodes\":0,\"edges\":0,\"limitations\":0}}}}}}\n{{\"record\":\"end\"}}\n"
+        );
+        assert!(decode_published_evidence(6, Cursor::new(zero_limit), Vec::new(), limits).is_err());
+
+        // Blob exceeding blob_byte_limit must be rejected
+        let over_limit = format!(
+            "{{\"record\":\"header\",\"value\":{{\"version\":6,\"ordinal\":1,\"case_id\":\"{case_id}\",\"scope\":{{\"kind\":\"run\"}},\"metadata\":{{\"schema_version\":{SCHEMA_VERSION},\"collection_complete\":true,\"blob_byte_limit\":4}},\"strings\":[],\"counts\":{{\"sources\":0,\"blobs\":1,\"nodes\":0,\"edges\":0,\"limitations\":0}}}}}}\n{{\"record\":\"blob\",\"value\":{{\"id\":\"{valid_id}\",\"byte_length\":8,\"representation\":\"omitted\"}}}}\n{{\"record\":\"end\"}}\n"
+        );
+        assert!(decode_published_evidence(6, Cursor::new(over_limit), Vec::new(), limits).is_err());
+
+        // Unreferenced (orphan) blob must be rejected
+        let orphan = format!(
+            "{{\"record\":\"header\",\"value\":{{\"version\":6,\"ordinal\":1,\"case_id\":\"{case_id}\",\"scope\":{{\"kind\":\"run\"}},\"metadata\":{{\"schema_version\":{SCHEMA_VERSION},\"collection_complete\":true,\"blob_byte_limit\":16}},\"strings\":[],\"counts\":{{\"sources\":0,\"blobs\":1,\"nodes\":0,\"edges\":0,\"limitations\":0}}}}}}\n{{\"record\":\"blob\",\"value\":{{\"id\":\"{valid_id}\",\"byte_length\":4,\"representation\":\"omitted\"}}}}\n{{\"record\":\"end\"}}\n"
+        );
+        assert!(decode_published_evidence(6, Cursor::new(orphan), Vec::new(), limits).is_err());
     }
 }

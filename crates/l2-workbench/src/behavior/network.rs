@@ -7,7 +7,11 @@ use crate::{
     },
 };
 use serde_json::{Value, json};
-use std::{collections::BTreeMap, error::Error, net::IpAddr};
+use std::{
+    collections::{BTreeMap, HashSet},
+    error::Error,
+    net::IpAddr,
+};
 
 #[derive(Clone, Debug, Eq, Ord, PartialEq, PartialOrd)]
 struct FlowKey {
@@ -41,8 +45,8 @@ struct DirectionKey {
 struct FlowMeasurements<'a> {
     intervals: Vec<Value>,
     deltas: Vec<(&'a PacketFacts, &'a PacketFacts, Option<u64>)>,
-    anomalies: Vec<Value>,
-    mismatches: Vec<Value>,
+    anomalies: Vec<(&'a PacketFacts, &'a PacketFacts, Value)>,
+    mismatches: Vec<(&'a PacketFacts, &'a PacketFacts, Value)>,
 }
 
 impl FlowMeasurements<'_> {
@@ -292,8 +296,8 @@ fn measure_flow(
         };
         record_interval(from, to, config, &mut measurements);
     }
-    report_clock_anomalies(packets, measurements.anomalies, report)?;
-    report_clock_mismatches(packets, measurements.mismatches, report)?;
+    report_clock_anomalies(measurements.anomalies, report)?;
+    report_clock_mismatches(measurements.mismatches, report)?;
     interval_summary(
         packets,
         &measurements.intervals,
@@ -319,12 +323,16 @@ fn record_interval<'a>(
         return;
     };
     if !same_clock(left, right) {
-        measurements.mismatches.push(json!({
-            "from_packet":from.packet_number,
-            "to_packet":to.packet_number,
-            "from_clock":clock_value(left),
-            "to_clock":clock_value(right),
-        }));
+        measurements.mismatches.push((
+            from,
+            to,
+            json!({
+                "from_packet":from.packet_number,
+                "to_packet":to.packet_number,
+                "from_clock":clock_value(left),
+                "to_clock":clock_value(right),
+            }),
+        ));
         measurements.intervals.push(json!({
             "from_packet":from.packet_number,
             "to_packet":to.packet_number,
@@ -337,16 +345,20 @@ fn record_interval<'a>(
     let delta = right.ticks.checked_sub(left.ticks);
     let reason = anomaly_reason(delta, config.large_forward_gap_ticks);
     if let Some(reason) = reason {
-        measurements.anomalies.push(json!({
-            "from_packet":from.packet_number,
-            "to_packet":to.packet_number,
-            "from_ticks":left.ticks,
-            "to_ticks":right.ticks,
-            "delta_ticks":delta,
-            "reason":reason,
-            "from_timestamp_source_ranges":from.timestamp_source_ranges,
-            "to_timestamp_source_ranges":to.timestamp_source_ranges,
-        }));
+        measurements.anomalies.push((
+            from,
+            to,
+            json!({
+                "from_packet":from.packet_number,
+                "to_packet":to.packet_number,
+                "from_ticks":left.ticks,
+                "to_ticks":right.ticks,
+                "delta_ticks":delta,
+                "reason":reason,
+                "from_timestamp_source_ranges":from.timestamp_source_ranges,
+                "to_timestamp_source_ranges":to.timestamp_source_ranges,
+            }),
+        ));
     }
     measurements.intervals.push(json!({
         "from_packet":from.packet_number,
@@ -369,17 +381,16 @@ fn anomaly_reason(delta: Option<u64>, large_gap: Option<u64>) -> Option<&'static
 }
 
 fn report_clock_anomalies(
-    packets: &[&PacketFacts],
-    anomalies: Vec<Value>,
+    anomalies: Vec<(&PacketFacts, &PacketFacts, Value)>,
     report: &mut FindingVisitor<'_>,
 ) -> Result<(), Box<dyn Error>> {
-    for anomaly in anomalies {
-        let selected = packets_for_numbers(packets, &anomaly);
+    for (from, to, anomaly) in anomalies {
+        let selected = [from, to];
         let finding = BehaviorFinding {
             kind: BehaviorKind::CaptureClockAnomaly,
             status: EvidenceStatus::Observed,
             node_ids: Vec::new(),
-            packet_numbers: anomaly_packets(&anomaly),
+            packet_numbers: vec![from.packet_number, to.packet_number],
             source_ranges: ranges_for_packets(&selected),
             details: json!({
                 "anomaly":anomaly,
@@ -393,17 +404,16 @@ fn report_clock_anomalies(
 }
 
 fn report_clock_mismatches(
-    packets: &[&PacketFacts],
-    mismatches: Vec<Value>,
+    mismatches: Vec<(&PacketFacts, &PacketFacts, Value)>,
     report: &mut FindingVisitor<'_>,
 ) -> Result<(), Box<dyn Error>> {
-    for mismatch in mismatches {
-        let selected = packets_for_numbers(packets, &mismatch);
+    for (from, to, mismatch) in mismatches {
+        let selected = [from, to];
         report.push(BehaviorFinding {
             kind: BehaviorKind::TimestampClockMismatch,
             status: EvidenceStatus::Unresolved,
             node_ids: Vec::new(),
-            packet_numbers: anomaly_packets(&mismatch),
+            packet_numbers: vec![from.packet_number, to.packet_number],
             source_ranges: ranges_for_packets(&selected),
             details: json!({
                 "comparison":mismatch,
@@ -464,28 +474,21 @@ fn clock_value(clock: &PacketTimestamp) -> Value {
     json!({"source":clock.source,"radix":clock.radix,"exponent":clock.exponent,"offset_seconds":clock.offset_seconds})
 }
 
-fn anomaly_packets(value: &Value) -> Vec<u64> {
-    [value.get("from_packet"), value.get("to_packet")]
-        .into_iter()
-        .flatten()
-        .filter_map(Value::as_u64)
-        .collect()
-}
-
-fn packets_for_numbers<'a>(packets: &[&'a PacketFacts], value: &Value) -> Vec<&'a PacketFacts> {
-    let numbers = anomaly_packets(value);
-    packets
-        .iter()
-        .copied()
-        .filter(|packet| numbers.contains(&packet.packet_number))
-        .collect()
+const fn range_key(range: &SourceRange) -> (&str, Option<u64>, u64, u64) {
+    (
+        range.source.as_str(),
+        range.packet,
+        range.offset,
+        range.length,
+    )
 }
 
 fn ranges_for_packets(packets: &[&PacketFacts]) -> Vec<SourceRange> {
+    let mut seen = HashSet::new();
     let mut ranges = Vec::new();
     for packet in packets {
         for range in &packet.ranges {
-            if !ranges.contains(range) {
+            if seen.insert(range_key(range)) {
                 ranges.push(range.clone());
             }
         }
@@ -494,6 +497,7 @@ fn ranges_for_packets(packets: &[&PacketFacts]) -> Vec<SourceRange> {
 }
 
 fn timestamp_locator(packets: &[&PacketFacts]) -> Value {
+    let mut seen = HashSet::new();
     let mut ranges = Vec::new();
     let mut unlocated_packets = Vec::new();
     let mut invalid_locator_packets = Vec::new();
@@ -505,7 +509,7 @@ fn timestamp_locator(packets: &[&PacketFacts]) -> Value {
             invalid_locator_packets.push(packet.packet_number);
         }
         for range in &packet.timestamp_source_ranges {
-            if !ranges.contains(range) {
+            if seen.insert(range_key(range)) {
                 ranges.push(range.clone());
             }
         }

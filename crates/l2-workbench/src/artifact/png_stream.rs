@@ -5,8 +5,8 @@ use std::{
     io::{self, Read},
 };
 
-use super::{FileRange, PNG_SIGNATURE, PngError, PngLimits};
-use crate::job::{MemoryError, MemoryLease};
+use super::{FileRange, PNG_SIGNATURE, PngError, PngLimits, lease};
+use crate::job::{LeaseAllocError, MemoryError, MemoryLease};
 
 const READ_BUFFER_BYTES: usize = 16 * 1024;
 const IHDR_LENGTH: usize = 13;
@@ -95,7 +95,7 @@ pub fn parse_png_from_reader(
     source_length: usize,
     limits: PngLimits,
 ) -> Result<PngRangeReport, PngReadError> {
-    parse_png_inner(reader, source_length, limits, None, 0)
+    parse_png_inner(reader, source_length, limits, None)
 }
 
 /// Validate a PNG while charging retained chunk metadata to a shared lease
@@ -110,12 +110,11 @@ pub fn parse_png_from_reader_with_memory(
     limits: PngLimits,
     memory: &mut MemoryLease,
 ) -> Result<PngRangeReport, PngReadError> {
-    let before = memory.bytes();
-    let result = parse_png_inner(reader, source_length, limits, Some(memory), before);
-    if result.is_err() {
-        memory.try_resize(before).map_err(PngReadError::Memory)?;
-    }
-    result
+    // Charge into a sibling lease so failures leave the caller's lease untouched
+    let mut pending = memory.try_sibling(0).map_err(PngReadError::Memory)?;
+    let report = parse_png_inner(reader, source_length, limits, Some(&mut pending))?;
+    memory.absorb(pending);
+    Ok(report)
 }
 
 fn parse_png_inner(
@@ -123,7 +122,6 @@ fn parse_png_inner(
     source_length: usize,
     limits: PngLimits,
     mut memory: Option<&mut MemoryLease>,
-    before: u64,
 ) -> Result<PngRangeReport, PngReadError> {
     if limits.max_input_bytes == 0 || limits.max_chunks == 0 {
         return Err(PngError::InvalidLimits.into());
@@ -165,12 +163,8 @@ fn parse_png_inner(
             &mut buffer,
         )?;
         let is_iend = chunk.type_code == *b"IEND";
-        reserve_chunk(
-            &mut chunks,
-            limits.max_chunks,
-            memory.as_deref_mut(),
-            before,
-        )?;
+        lease::grow_vec_capped(&mut chunks, limits.max_chunks, memory.as_deref_mut())
+            .map_err(map_lease_error)?;
         chunks.push(chunk);
         if is_iend {
             return Ok(PngRangeReport {
@@ -185,38 +179,13 @@ fn parse_png_inner(
     }
 }
 
-fn reserve_chunk(
-    chunks: &mut Vec<PngRangeChunk>,
-    maximum: usize,
-    memory: Option<&mut MemoryLease>,
-    before: u64,
-) -> Result<(), PngReadError> {
-    if chunks.len() < chunks.capacity() {
-        return Ok(());
+fn map_lease_error(error: LeaseAllocError) -> PngReadError {
+    match error {
+        LeaseAllocError::Memory(error) => PngReadError::Memory(error),
+        LeaseAllocError::Overflow | LeaseAllocError::Allocation => {
+            PngError::AllocationFailure.into()
+        }
     }
-    let next = chunks.capacity().saturating_mul(2).max(4).min(maximum);
-    let bytes = next
-        .checked_mul(std::mem::size_of::<PngRangeChunk>())
-        .and_then(|bytes| u64::try_from(bytes).ok())
-        .and_then(|bytes| before.checked_add(bytes))
-        .ok_or(PngError::AllocationFailure)?;
-    let mut memory = memory;
-    if let Some(lease) = memory.as_deref_mut() {
-        lease.try_resize(bytes).map_err(PngReadError::Memory)?;
-    }
-    chunks
-        .try_reserve_exact(next - chunks.len())
-        .map_err(|_| PngError::AllocationFailure)?;
-    if let Some(lease) = memory {
-        let actual = chunks
-            .capacity()
-            .checked_mul(std::mem::size_of::<PngRangeChunk>())
-            .and_then(|bytes| u64::try_from(bytes).ok())
-            .and_then(|bytes| before.checked_add(bytes))
-            .ok_or(PngError::AllocationFailure)?;
-        lease.try_resize(actual).map_err(PngReadError::Memory)?;
-    }
-    Ok(())
 }
 
 fn read_chunk(
@@ -322,4 +291,63 @@ fn validate_chunk(type_code: [u8; 4], length: usize, is_first: bool) -> Result<(
         return Err(PngError::InvalidIendLength);
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::job::{MemoryBudget, MemoryClass};
+    use std::{error::Error, io::Cursor, mem::size_of};
+
+    type TestResult = Result<(), Box<dyn Error>>;
+
+    fn push_chunk(out: &mut Vec<u8>, kind: [u8; 4], payload: &[u8]) {
+        let len = u32::try_from(payload.len()).unwrap_or(0);
+        out.extend_from_slice(&len.to_be_bytes());
+        out.extend_from_slice(&kind);
+        out.extend_from_slice(payload);
+        let mut crc = crc32fast::Hasher::new();
+        crc.update(&kind);
+        crc.update(payload);
+        out.extend_from_slice(&crc.finalize().to_be_bytes());
+    }
+
+    #[test]
+    fn chunk_vec_reallocation_charges_overlapping_buffers() -> TestResult {
+        let mut png = PNG_SIGNATURE.to_vec();
+        let mut ihdr = [0_u8; 13];
+        if let Some(slot) = ihdr.get_mut(3) {
+            *slot = 1;
+        }
+        if let Some(slot) = ihdr.get_mut(7) {
+            *slot = 1;
+        }
+        if let Some(slot) = ihdr.get_mut(8) {
+            *slot = 8;
+        }
+        if let Some(slot) = ihdr.get_mut(9) {
+            *slot = 2;
+        }
+        push_chunk(&mut png, *b"IHDR", &ihdr);
+        for _ in 0..3 {
+            push_chunk(&mut png, *b"abCd", &[]);
+        }
+        push_chunk(&mut png, *b"IEND", &[]);
+
+        // 5 chunks forces reallocation from capacity 4 -> 8, overlapping 4 + 8 = 12 slots
+        let budget = MemoryBudget::new(64 * 1024);
+        let mut lease = budget.try_reserve(MemoryClass::Executor, 0)?;
+        let report = parse_png_from_reader_with_memory(
+            &mut Cursor::new(&png),
+            png.len(),
+            PngLimits::default(),
+            &mut lease,
+        )?;
+        assert_eq!(report.chunks.len(), 5);
+        let overlap = u64::try_from(12 * size_of::<PngRangeChunk>())?;
+        let retained = u64::try_from(report.chunks.capacity() * size_of::<PngRangeChunk>())?;
+        assert!(budget.snapshot()?.peak_bytes >= overlap);
+        assert_eq!(lease.bytes(), retained);
+        Ok(())
+    }
 }

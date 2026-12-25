@@ -1,6 +1,6 @@
 //! Write one Case using bounded shared strings and compact graph references
 
-use super::super::{Case, Source, SourceRange, record::RecordRef};
+use super::super::{Case, SourceRange, record::RecordRef};
 use super::{
     PublishedCaseUsage,
     canonical::{BlobRecords, CanonicalRecord, HASH_DOMAIN, Metadata, PLACEHOLDER},
@@ -142,7 +142,7 @@ fn write_graph<W: Write>(
     for node in case.nodes() {
         let ranges = Ranges {
             values: &node.ranges,
-            sources: case.sources(),
+            case,
         };
         // Case already indexes blob IDs in their stable serialization order
         let blob = node
@@ -313,7 +313,7 @@ impl Serialize for DetailEntries<'_> {
 
 struct Ranges<'a> {
     values: &'a [SourceRange],
-    sources: &'a [Source],
+    case: &'a Case,
 }
 
 impl Serialize for Ranges<'_> {
@@ -321,9 +321,8 @@ impl Serialize for Ranges<'_> {
         let mut sequence = serializer.serialize_seq(Some(self.values.len()))?;
         for range in self.values {
             let index = self
-                .sources
-                .iter()
-                .position(|source| source.id == range.source)
+                .case
+                .source_position(&range.source)
                 .ok_or_else(|| serde::ser::Error::custom("missing evidence source"))?;
             sequence.serialize_element(&(index, range.packet, range.offset, range.length))?;
         }

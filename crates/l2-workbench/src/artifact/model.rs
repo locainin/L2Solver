@@ -127,7 +127,7 @@ impl ArtifactReport {
         address: u64,
         length: usize,
     ) -> Result<usize, ArtifactError> {
-        self.find_file_offset(address, length, false)
+        map_address(&self.mappings, address, length, false)
     }
 
     /// Map one complete address range only when the image marks it executable
@@ -139,40 +139,41 @@ impl ArtifactReport {
         address: u64,
         length: usize,
     ) -> Result<usize, ArtifactError> {
-        self.find_file_offset(address, length, true)
+        map_address(&self.mappings, address, length, true)
     }
+}
 
-    fn find_file_offset(
-        &self,
-        address: u64,
-        length: usize,
-        executable_only: bool,
-    ) -> Result<usize, ArtifactError> {
-        let length_u64 = u64::try_from(length)
-            .map_err(|_| ArtifactError::UnmappedAddress { address, length })?;
-        let mut offsets = self.mappings.iter().filter_map(|mapping| {
-            if executable_only && !mapping.executable {
-                return None;
-            }
-            let displacement = address.checked_sub(mapping.address)?;
-            let end = displacement.checked_add(length_u64)?;
-            let file_size = u64::try_from(mapping.file_size).ok()?;
-            if end <= file_size {
-                usize::try_from(displacement)
-                    .ok()
-                    .and_then(|delta| mapping.file_offset.checked_add(delta))
-            } else {
-                None
-            }
-        });
-        let first = offsets
-            .next()
-            .ok_or(ArtifactError::UnmappedAddress { address, length })?;
-        if offsets.next().is_some() {
-            return Err(ArtifactError::AmbiguousAddress { address });
+/// Map one complete virtual address range to a unique file offset across `mappings`
+pub(super) fn map_address(
+    mappings: &[FileMapping],
+    address: u64,
+    length: usize,
+    executable_only: bool,
+) -> Result<usize, ArtifactError> {
+    let length_u64 =
+        u64::try_from(length).map_err(|_| ArtifactError::UnmappedAddress { address, length })?;
+    let mut offsets = mappings.iter().filter_map(|mapping| {
+        if executable_only && !mapping.executable {
+            return None;
         }
-        Ok(first)
+        let displacement = address.checked_sub(mapping.address)?;
+        let end = displacement.checked_add(length_u64)?;
+        let file_size = u64::try_from(mapping.file_size).ok()?;
+        if end <= file_size {
+            usize::try_from(displacement)
+                .ok()
+                .and_then(|delta| mapping.file_offset.checked_add(delta))
+        } else {
+            None
+        }
+    });
+    let first = offsets
+        .next()
+        .ok_or(ArtifactError::UnmappedAddress { address, length })?;
+    if offsets.next().is_some() {
+        return Err(ArtifactError::AmbiguousAddress { address });
     }
+    Ok(first)
 }
 
 /// Tool identity attached to one imported static analysis report

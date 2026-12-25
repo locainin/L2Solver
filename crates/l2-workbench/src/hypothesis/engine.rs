@@ -71,12 +71,14 @@ pub fn search_with_limits(
         .map_err(|_| SearchError::AllocationFailed)?;
     initial.extend_from_slice(input);
     let mut pending = VecDeque::from([(0, initial)]);
+    let baseline_length = baseline.output.len();
     report.candidates.push(candidate(
         0,
         None,
         Vec::new(),
         Vec::new(),
         baseline,
+        baseline_length,
         None,
         plan,
     ));
@@ -184,24 +186,24 @@ fn attempt(
             *after_step = recipe.len() - 1;
         }
     }
+    let output_length = result.output.len();
     let duplicate = (result.status == DerivationStatus::Completed)
         .then(|| seen.get(&result.output_sha256).copied())
         .flatten();
     let expandable = result.status == DerivationStatus::Completed && duplicate.is_none();
     if expandable {
         seen.insert(result.output_sha256.clone(), id);
-        if result.output.len() <= limits.max_input_bytes {
-            let mut next = Vec::new();
-            next.try_reserve_exact(result.output.len())
-                .map_err(|_| SearchError::AllocationFailed)?;
-            next.extend_from_slice(&result.output);
-            pending.push_back((id, next));
-        } else if recipe.len() < report.plan.max_depth {
-            limit(
-                &mut report.limits,
-                &mut report.search_exhaustive_within_plan,
-                SearchLimit::ExpansionBytes,
-            );
+        // Only queue buffers that can still be expanded; leaf outputs at max_depth are never popped
+        if recipe.len() < report.plan.max_depth {
+            if output_length <= limits.max_input_bytes {
+                pending.push_back((id, std::mem::take(&mut result.output)));
+            } else {
+                limit(
+                    &mut report.limits,
+                    &mut report.search_exhaustive_within_plan,
+                    SearchLimit::ExpansionBytes,
+                );
+            }
         }
     }
     steps.extend(result.steps.iter().cloned());
@@ -211,6 +213,7 @@ fn attempt(
         recipe,
         steps,
         result,
+        output_length,
         duplicate,
         &report.plan,
     ));
@@ -246,12 +249,17 @@ const fn derivation_limits(
     }
 }
 
+#[expect(
+    clippy::too_many_arguments,
+    reason = "internal candidate constructor receives pre-captured output_length before moving output"
+)]
 fn candidate(
     id: usize,
     parent: Option<usize>,
     operations: Vec<Operation>,
     steps: Vec<crate::derivation::StepReport>,
     result: DerivationReport,
+    output_length: usize,
     duplicate_of: Option<usize>,
     plan: &SearchPlan,
 ) -> Candidate {
@@ -274,7 +282,7 @@ fn candidate(
             constraints: plan.constraints.clone(),
         },
         status,
-        output_length: result.output.len(),
+        output_length,
         output_sha256: result.output_sha256,
         steps,
         constraints: result.constraints,
@@ -286,5 +294,85 @@ pub(super) fn limit(limits: &mut Vec<SearchLimit>, exhaustive: &mut bool, limit:
     *exhaustive = false;
     if !limits.contains(&limit) {
         limits.push(limit);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::hypothesis::Family;
+
+    #[test]
+    fn attempt_does_not_queue_leaf_buffers_at_max_depth() -> Result<(), SearchError> {
+        let input = b"hello";
+        let plan = SearchPlan {
+            families: vec![Family::Reverse],
+            constraints: vec![Constraint::Length { bytes: 5 }],
+            max_depth: 1,
+            max_candidates: 8,
+        };
+        let limits = SearchLimits::default();
+        let baseline = validate::plan(input, &plan, limits)?;
+        let mut report = SearchReport {
+            input_length: input.len(),
+            input_sha256: baseline.input_sha256.clone(),
+            plan: plan.clone(),
+            resources: limits,
+            candidates: Vec::new(),
+            key_tests: Vec::new(),
+            work_bytes: 0,
+            search_exhaustive_within_plan: true,
+            limits: Vec::new(),
+            limitations: Vec::new(),
+        };
+        let mut seen = BTreeMap::from([(baseline.output_sha256.clone(), 0)]);
+        let baseline_len = baseline.output.len();
+        report.candidates.push(candidate(
+            0,
+            None,
+            Vec::new(),
+            Vec::new(),
+            baseline,
+            baseline_len,
+            None,
+            &plan,
+        ));
+        let mut pending = VecDeque::new();
+        attempt(
+            input,
+            0,
+            Operation::Reverse {},
+            &mut report,
+            &mut seen,
+            &mut pending,
+            limits,
+        )?;
+        assert!(pending.is_empty(), "leaf at max_depth must not be queued");
+        assert_eq!(
+            report.candidates.get(1).map(|entry| entry.output_length),
+            Some(5)
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn preserves_output_length_when_moving_non_leaf_buffer()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let plan = SearchPlan {
+            families: vec![Family::Reverse, Family::ByteAdd],
+            constraints: vec![Constraint::Prefix {
+                bytes: b"olleh".to_vec(),
+            }],
+            max_depth: 2,
+            max_candidates: 16,
+        };
+        let report = search(b"hello", &plan)?;
+        let reversed = report
+            .candidates
+            .iter()
+            .find(|c| c.recipe.steps == vec![Operation::Reverse {}])
+            .ok_or("reversed candidate missing")?;
+        assert_eq!(reversed.output_length, 5);
+        Ok(())
     }
 }

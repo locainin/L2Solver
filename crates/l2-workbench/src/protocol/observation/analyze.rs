@@ -316,17 +316,7 @@ fn store_byte_fact(
             field: "byte observations",
         })?;
     let observation_index = report.byte_observations.len();
-    if field_ranges.contains(&observation.range) {
-        retain_integer_interpretations(
-            observation.range,
-            observation_index,
-            &observation.bytes,
-            limits,
-            report,
-            &mut indexes.interpretations,
-        )?;
-    }
-    indexes.facts.push((observation.range, observation_index));
+    // Charge the byte fact before retaining integer interpretations so report_bytes_retained stays bounded
     report.coverage.report_bytes_retained = report
         .coverage
         .report_bytes_retained
@@ -337,6 +327,17 @@ fn store_byte_fact(
         .coverage
         .origins_retained
         .saturating_add(observation.origins.len());
+    if field_ranges.binary_search(&observation.range).is_ok() {
+        retain_integer_interpretations(
+            observation.range,
+            observation_index,
+            &observation.bytes,
+            limits,
+            report,
+            &mut indexes.interpretations,
+        )?;
+    }
+    indexes.facts.push((observation.range, observation_index));
     report.byte_observations.push(observation);
     Ok(())
 }
@@ -387,4 +388,64 @@ fn observe_sample_constraints(
         report.partial_constraints.push(constraint);
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod b8_tests {
+    use super::*;
+    use crate::protocol::observation::model::ObservationProvenance;
+    use crate::protocol::{MessageRole, MessageSample};
+    use std::error::Error;
+
+    #[test]
+    fn byte_fact_and_integer_interpretations_never_exceed_max_report_bytes()
+    -> Result<(), Box<dyn Error>> {
+        let bytes = [0x04_u8, 0xaa, 0xbb, 0xcc];
+        let input = ObservationInput {
+            message: MessageSample {
+                sample: 1,
+                role: MessageRole::Unclassified,
+                bytes: &bytes,
+                context: None,
+            },
+            provenance: ObservationProvenance::Literal { mappings: &[] },
+        };
+        let baseline = observe(
+            std::slice::from_ref(&input),
+            &ObservationPlan {
+                region_ranges: Vec::new(),
+                limits: ObservationLimits {
+                    max_prefix_offset: 0,
+                    max_hypotheses: 1,
+                    ..ObservationLimits::default()
+                },
+            },
+        )?;
+        assert_eq!(baseline.byte_observations.len(), 1);
+        assert_eq!(baseline.integer_interpretations.len(), 1);
+        let first_fact = baseline
+            .byte_observations
+            .first()
+            .ok_or("baseline fact missing")?;
+        let fact_cost = byte_observation_cost(first_fact);
+        // Budget fits the byte fact itself, but not an extra integer interpretation on top
+        let report = observe(
+            &[input],
+            &ObservationPlan {
+                region_ranges: Vec::new(),
+                limits: ObservationLimits {
+                    max_prefix_offset: 0,
+                    max_hypotheses: 1,
+                    max_report_bytes: fact_cost,
+                    ..ObservationLimits::default()
+                },
+            },
+        )?;
+        assert!(report.coverage.report_bytes_retained <= fact_cost);
+        assert_eq!(report.byte_observations.len(), 1);
+        assert_eq!(report.integer_interpretations.len(), 0);
+        assert_eq!(report.coverage.omitted_integer_interpretations, 1);
+        assert!(!report.coverage.complete);
+        Ok(())
+    }
 }

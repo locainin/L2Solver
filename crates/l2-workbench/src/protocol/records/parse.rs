@@ -182,10 +182,6 @@ pub(super) const fn validate_limits(limits: RecordLimits) -> Result<(), RecordEr
     Ok(())
 }
 
-pub(super) const fn validate_assembly_limits(limits: RecordLimits) -> Result<(), RecordError> {
-    validate_limits(limits)
-}
-
 pub(super) fn validate_schema(
     schema: &RecordSchema,
     limits: RecordLimits,

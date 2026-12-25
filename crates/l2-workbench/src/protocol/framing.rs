@@ -93,7 +93,7 @@ fn generate_candidates(
         .checked_add(1)
         .ok_or(ProtocolError::InvalidLimits)?;
     let prefix_count = offset_count
-        .checked_mul(10)
+        .checked_mul(length_prefix_variants_per_offset(&[1, 2, 4]))
         .ok_or(ProtocolError::InvalidLimits)?;
     let total_count = kinds
         .len()
@@ -102,29 +102,47 @@ fn generate_candidates(
     let target = total_count.min(maximum);
     let omitted = total_count - target;
     kinds.truncate(target);
+    extend_length_prefix_hypotheses(&mut kinds, max_prefix_offset, &[1, 2, 4], target);
+    Ok((kinds, omitted))
+}
+
+pub(super) const fn length_prefix_variants_per_offset(mut widths: &[usize]) -> usize {
+    let mut count = 0;
+    while let [width, rest @ ..] = widths {
+        count += if *width == 1 { 2 } else { 4 };
+        widths = rest;
+    }
+    count
+}
+
+pub(super) fn extend_length_prefix_hypotheses(
+    out: &mut Vec<FramingKind>,
+    max_prefix_offset: usize,
+    widths: &[usize],
+    limit: usize,
+) {
     'offsets: for offset in 0..=max_prefix_offset {
-        for width in [1_usize, 2, 4] {
-            let byte_orders = if width == 1 {
-                &[ByteOrder::BigEndian][..]
+        for &width in widths {
+            let byte_orders: &[ByteOrder] = if width == 1 {
+                &[ByteOrder::BigEndian]
             } else {
-                &[ByteOrder::BigEndian, ByteOrder::LittleEndian][..]
+                &[ByteOrder::BigEndian, ByteOrder::LittleEndian]
             };
-            for byte_order in byte_orders {
+            for &byte_order in byte_orders {
                 for meaning in [LengthMeaning::WholeMessage, LengthMeaning::BytesAfterField] {
-                    if kinds.len() == target {
+                    if out.len() >= limit {
                         break 'offsets;
                     }
-                    kinds.push(FramingKind::LengthPrefix {
+                    out.push(FramingKind::LengthPrefix {
                         offset,
                         width,
-                        byte_order: *byte_order,
+                        byte_order,
                         meaning,
                     });
                 }
             }
         }
     }
-    Ok((kinds, omitted))
 }
 
 fn evaluate_candidate(kind: &FramingKind, samples: &[&MessageSample<'_>]) -> FitSummary {
@@ -175,7 +193,10 @@ fn evaluate_candidate(kind: &FramingKind, samples: &[&MessageSample<'_>]) -> Fit
 }
 
 fn delimiter_fit(byte: u8, bytes: &[u8]) -> (Option<u64>, Option<u64>) {
-    let expected = u64::try_from(bytes.len().saturating_sub(1)).ok();
+    let expected = bytes
+        .len()
+        .checked_sub(1)
+        .and_then(|value| u64::try_from(value).ok());
     let observed = bytes
         .iter()
         .position(|candidate| *candidate == byte)
@@ -205,4 +226,57 @@ fn length_prefix_fit(
 
 fn sample_ids(samples: &[&MessageSample<'_>]) -> Vec<u64> {
     samples.iter().map(|sample| sample.sample).collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::protocol::MessageRole;
+    use std::error::Error;
+
+    #[test]
+    fn delimiter_fit_marks_empty_sample_untestable() -> Result<(), Box<dyn Error>> {
+        assert_eq!(delimiter_fit(b'\n', b""), (None, None));
+        let samples = [
+            MessageSample {
+                sample: 1,
+                role: MessageRole::Unclassified,
+                bytes: b"a\n",
+                context: None,
+            },
+            MessageSample {
+                sample: 2,
+                role: MessageRole::Unclassified,
+                bytes: b"",
+                context: None,
+            },
+            MessageSample {
+                sample: 3,
+                role: MessageRole::Unclassified,
+                bytes: b"b\n",
+                context: None,
+            },
+            MessageSample {
+                sample: 4,
+                role: MessageRole::Unclassified,
+                bytes: b"",
+                context: None,
+            },
+        ];
+        let report = infer_framing(&samples)?;
+        let newline = report
+            .candidates
+            .iter()
+            .find(|candidate| candidate.kind == FramingKind::Delimiter { byte: b'\n' })
+            .ok_or("newline delimiter candidate missing")?;
+        assert_eq!(newline.discovery.compared, 1);
+        assert_eq!(newline.discovery.supported, 1);
+        assert_eq!(newline.discovery.counterexample_count, 0);
+        assert_eq!(newline.discovery.untestable_samples, 1);
+        assert_eq!(newline.holdout.compared, 1);
+        assert_eq!(newline.holdout.supported, 1);
+        assert_eq!(newline.holdout.counterexample_count, 0);
+        assert_eq!(newline.holdout.untestable_samples, 1);
+        Ok(())
+    }
 }

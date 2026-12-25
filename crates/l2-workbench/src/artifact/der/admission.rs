@@ -1,8 +1,18 @@
 //! Admit DER inventories and retained values as the parser grows them
 
 use super::{DerError, DerNode};
-use crate::job::{MemoryError, MemoryLease};
+use crate::artifact::lease;
+use crate::job::{LeaseAllocError, MemoryError, MemoryLease};
 use std::{fmt, io::Write};
+
+const fn map_lease_error(error: LeaseAllocError) -> DerMemoryError {
+    match error {
+        LeaseAllocError::Memory(error) => DerMemoryError::Memory(error),
+        LeaseAllocError::Overflow | LeaseAllocError::Allocation => {
+            DerMemoryError::Format(DerError::AllocationFailure)
+        }
+    }
+}
 
 pub(super) trait Admission {
     type Error: From<DerError>;
@@ -73,31 +83,14 @@ impl Admission for Metered<'_> {
     }
 
     fn copy_preview(&mut self, bytes: &[u8]) -> Result<Vec<u8>, Self::Error> {
-        let requested = u64::try_from(bytes.len()).map_err(|_| DerError::AllocationFailure)?;
-        let mut pending = self.0.try_sibling(requested)?;
-        let mut preview = Vec::new();
-        preview
-            .try_reserve_exact(bytes.len())
-            .map_err(|_| DerError::AllocationFailure)?;
-        pending.try_resize(
-            u64::try_from(preview.capacity()).map_err(|_| DerError::AllocationFailure)?,
-        )?;
-        preview.extend_from_slice(bytes);
-        self.0.absorb(pending);
-        Ok(preview)
+        lease::copy_bytes(bytes, self.0).map_err(map_lease_error)
     }
 
     fn format_oid(&mut self, value: &impl fmt::Display) -> Result<String, Self::Error> {
         let length = formatted_length(value)?;
-        let requested = u64::try_from(length).map_err(|_| DerError::AllocationFailure)?;
-        let mut pending = self.0.try_sibling(requested)?;
-        let mut output = string_with_capacity(length)?;
-        pending.try_resize(
-            u64::try_from(output.capacity()).map_err(|_| DerError::AllocationFailure)?,
-        )?;
+        let mut output = lease::alloc_string(length, self.0).map_err(map_lease_error)?;
         fmt::write(&mut output, format_args!("{value}"))
             .map_err(|_| DerError::AllocationFailure)?;
-        self.0.absorb(pending);
         Ok(output)
     }
 }

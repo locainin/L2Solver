@@ -1,6 +1,8 @@
 use super::{
     ByteRange, FramingBootstrapReport, FramingBootstrapRunReport, MessageContext, ProtocolError,
-    ProtocolLimits, bootstrap_framing_with_limits, sampling::validate_limits,
+    ProtocolLimits, bootstrap_framing_with_limits,
+    sampling::validate_limits,
+    stream::{clip_origin_overlap, ranges_cover},
 };
 use crate::reconstruction::{Origin, ReconstructionReport, Stream};
 use serde::Serialize;
@@ -319,27 +321,14 @@ impl ReconstructedFramingRun<'_> {
         }
         let mut origins = Vec::new();
         for origin in self.origins {
-            let origin_end = origin
-                .offset
-                .checked_add(origin.length)
-                .ok_or(ProtocolError::StreamOffsetOverflow)?;
-            let start = origin.offset.max(stream_range.start);
-            let end = origin_end.min(stream_range.end);
-            if start >= end {
-                continue;
+            if let Some(clipped) =
+                clip_origin_overlap(origin, stream_range.start, stream_range.end)?
+            {
+                origins
+                    .try_reserve(1)
+                    .map_err(|_| ProtocolError::AllocationFailed)?;
+                origins.push(clipped);
             }
-            origins
-                .try_reserve(1)
-                .map_err(|_| ProtocolError::AllocationFailed)?;
-            origins.push(Origin {
-                packet: origin.packet,
-                frame_offset: origin
-                    .frame_offset
-                    .checked_add(start - origin.offset)
-                    .ok_or(ProtocolError::StreamOffsetOverflow)?,
-                offset: start,
-                length: end - start,
-            });
         }
         origins.sort_unstable_by_key(|origin| {
             (
@@ -350,21 +339,15 @@ impl ReconstructedFramingRun<'_> {
             )
         });
         origins.dedup();
-        let mut covered_to = stream_range.start;
-        for origin in &origins {
-            let origin_end = origin
-                .offset
-                .checked_add(origin.length)
-                .ok_or(ProtocolError::StreamOffsetOverflow)?;
-            if origin.offset > covered_to {
-                return Err(ProtocolError::IncompleteSourceMap);
-            }
-            covered_to = covered_to.max(origin_end);
-            if covered_to >= stream_range.end {
-                break;
-            }
-        }
-        if covered_to < stream_range.end {
+        // Every clipped origin satisfies offset + length <= stream_range.end
+        let covered = ranges_cover(
+            stream_range.start,
+            stream_range.end,
+            origins
+                .iter()
+                .map(|origin| (origin.offset, origin.offset + origin.length)),
+        );
+        if !covered {
             return Err(ProtocolError::IncompleteSourceMap);
         }
         Ok(ReconstructedSourceMapping {

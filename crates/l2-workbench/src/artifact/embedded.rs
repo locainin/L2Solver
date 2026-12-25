@@ -557,55 +557,32 @@ fn retain_marker(
     Ok(())
 }
 
+use super::lease;
+use crate::job::LeaseAllocError;
+
+fn map_lease_error(error: LeaseAllocError) -> EmbeddedDiscoveryMemoryError {
+    match error {
+        LeaseAllocError::Memory(error) => EmbeddedDiscoveryMemoryError::Memory(error),
+        LeaseAllocError::Overflow | LeaseAllocError::Allocation => {
+            EmbeddedDiscoveryError::AllocationFailure.into()
+        }
+    }
+}
+
 fn reserve_next<T>(
     values: &mut Vec<T>,
     maximum: usize,
     memory: Option<&mut MemoryLease>,
 ) -> Result<(), EmbeddedDiscoveryMemoryError> {
-    if values.len() < values.capacity() {
-        return Ok(());
-    }
-    let next = values.capacity().saturating_mul(2).max(4).min(maximum);
-    reserve_vec(values, next, memory)
+    lease::grow_vec_capped(values, maximum, memory).map_err(map_lease_error)
 }
 
 fn reserve_vec<T>(
     values: &mut Vec<T>,
     required: usize,
-    mut memory: Option<&mut MemoryLease>,
+    memory: Option<&mut MemoryLease>,
 ) -> Result<(), EmbeddedDiscoveryMemoryError> {
-    let old_capacity = values.capacity();
-    if old_capacity >= required {
-        return Ok(());
-    }
-    let before = memory.as_deref().map_or(0, MemoryLease::bytes);
-    if let Some(lease) = memory.as_deref_mut() {
-        lease.try_resize(grown_vec_charge::<T>(before, old_capacity, required)?)?;
-    }
-    values
-        .try_reserve_exact(required - values.len())
-        .map_err(|_| EmbeddedDiscoveryError::AllocationFailure)?;
-    if let Some(lease) = memory {
-        lease.try_resize(grown_vec_charge::<T>(
-            before,
-            old_capacity,
-            values.capacity(),
-        )?)?;
-    }
-    Ok(())
-}
-
-fn grown_vec_charge<T>(
-    before: u64,
-    old_capacity: usize,
-    new_capacity: usize,
-) -> Result<u64, EmbeddedDiscoveryError> {
-    new_capacity
-        .checked_sub(old_capacity)
-        .and_then(|growth| growth.checked_mul(std::mem::size_of::<T>()))
-        .and_then(|bytes| u64::try_from(bytes).ok())
-        .and_then(|bytes| before.checked_add(bytes))
-        .ok_or(EmbeddedDiscoveryError::AllocationFailure)
+    lease::grow_vec_exact_opt(values, required, memory).map_err(map_lease_error)
 }
 
 fn zip_end_boundary(bytes: &[u8], offset: usize, scan_length: usize) -> Option<usize> {
@@ -895,7 +872,8 @@ fn inspect_zip_boundary(
         Ok(mut report) => {
             // Keep the copied hash charged while the rest of the ZIP report is dropped
             let archive_sha256 = if let Some(admission) = context.memory.as_deref_mut() {
-                copy_retained_string(&report.archive_sha256, admission.retained)?
+                lease::copy_string(&report.archive_sha256, admission.retained)
+                    .map_err(map_lease_error)?
             } else {
                 std::mem::take(&mut report.archive_sha256)
             };
@@ -913,29 +891,6 @@ fn inspect_zip_boundary(
     // Reports are dropped before their parser charge is released
     drop(parser_memory);
     Ok(outcome)
-}
-
-fn copy_retained_string(
-    value: &str,
-    memory: &mut MemoryLease,
-) -> Result<String, EmbeddedDiscoveryMemoryError> {
-    let before = memory.bytes();
-    let requested = u64::try_from(value.len())
-        .ok()
-        .and_then(|bytes| before.checked_add(bytes))
-        .ok_or(EmbeddedDiscoveryError::AllocationFailure)?;
-    memory.try_resize(requested)?;
-    let mut copied = String::new();
-    copied
-        .try_reserve_exact(value.len())
-        .map_err(|_| EmbeddedDiscoveryError::AllocationFailure)?;
-    let actual = u64::try_from(copied.capacity())
-        .ok()
-        .and_then(|bytes| before.checked_add(bytes))
-        .ok_or(EmbeddedDiscoveryError::AllocationFailure)?;
-    memory.try_resize(actual)?;
-    copied.push_str(value);
-    Ok(copied)
 }
 
 const fn range_through_scan(offset: usize, scan_end: usize) -> FileRange {

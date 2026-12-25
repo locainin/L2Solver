@@ -138,7 +138,7 @@ impl SourceHasher {
             let search = bytes
                 .get(start..end)
                 .ok_or_else(|| io::Error::other("ZIP scan range is invalid"))?;
-            let Some(relative) = search.iter().position(|byte| *byte == b'P') else {
+            let Some(relative) = memchr::memchr(b'P', search) else {
                 zip.next_offset = stop;
                 break;
             };

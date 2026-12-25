@@ -6,9 +6,9 @@ use super::super::model::{
 };
 use super::{
     integrity::{
-        candidate_digest_indexes, checked_metadata_value, checked_output_digest,
-        checked_row_payload, content_digest, decode_metadata, decode_row, invalid_store,
-        page_limit, partition_name, partition_summary, validate_schema, visit_output_blob,
+        checked_metadata_value, checked_output_digest, content_digest, decode_metadata, decode_row,
+        invalid_store, page_limit, partition_name, partition_summary, read_bounded_payload,
+        read_candidate_digest_indexes, sql_byte_limit, validate_schema, visit_output_blob,
     },
     model::{
         DEFAULT_MAX_RESULT_PAGE_BYTES, DEFAULT_MAX_RESULT_RECORD_BYTES, RESULTS_FILE,
@@ -17,7 +17,8 @@ use super::{
 };
 use crate::hashing::is_sha256_digest as valid_sha256;
 use crate::store::paths::Directory;
-use rusqlite::{Connection, OpenFlags, params};
+use rusqlite::{Connection, OpenFlags, OptionalExtension, Params, Row, params};
+use serde::de::DeserializeOwned;
 use sha2::{Digest, Sha256};
 use std::{error::Error, fs, io::Write, path::Path};
 
@@ -110,6 +111,43 @@ impl DiscoveryResultStore {
         &self.summary
     }
 
+    fn read_page<T: DeserializeOwned, C: Copy>(
+        &self,
+        sql: &str,
+        query_params: impl Params,
+        limit: usize,
+        mut check_row: impl FnMut(&Row<'_>, i64, &T) -> Result<C, Box<dyn Error>>,
+    ) -> Result<ResultPage<T, C>, Box<dyn Error>> {
+        let mut statement = self.connection.prepare(sql)?;
+        let mut rows = statement.query(query_params)?;
+        let mut items = Vec::new();
+        let mut last_cursor = None;
+        let mut page_bytes = 0_u64;
+        while let Some(row) = rows.next()? {
+            let row_id = row.get::<_, i64>(0)?;
+            let row_budget = self
+                .max_record_bytes
+                .min(self.max_page_bytes.saturating_sub(page_bytes));
+            let (payload, digest) = read_bounded_payload(row, 1, 2, 3, 4, row_budget)?;
+            page_bytes = page_bytes
+                .checked_add(u64::try_from(payload.len())?)
+                .ok_or_else(|| invalid_store("result page size overflowed"))?;
+            let item: T = decode_row(&payload, &digest)?;
+            let cursor = check_row(row, row_id, &item)?;
+            last_cursor = Some(cursor);
+            items.push(item);
+        }
+        let next_after = if items.len() == limit {
+            last_cursor
+        } else {
+            None
+        };
+        Ok(ResultPage {
+            rows: items,
+            next_after,
+        })
+    }
+
     /// Read candidate summaries after an optional candidate identifier
     ///
     /// # Errors
@@ -119,48 +157,33 @@ impl DiscoveryResultStore {
         after: Option<usize>,
         limit: usize,
     ) -> Result<ResultPage<DiscoveryCandidate>, Box<dyn Error>> {
-        let limit = page_limit(limit)?;
-        let mut statement = self.connection.prepare(
-            "SELECT candidate_id FROM candidates \
+        let sql_limit = page_limit(limit)?;
+        let bound = sql_byte_limit(self.max_record_bytes.min(self.max_page_bytes));
+        self.read_page(
+            "SELECT candidate_id, \
+                    length(CAST(payload AS BLOB)), \
+                    length(CAST(payload_sha256 AS BLOB)), \
+                    CASE WHEN length(CAST(payload AS BLOB)) <= ?3 THEN payload ELSE NULL END, \
+                    CASE WHEN length(CAST(payload_sha256 AS BLOB)) = 64 THEN payload_sha256 ELSE NULL END, \
+                    length(CAST(discovery_sha256 AS BLOB)), \
+                    CASE WHEN length(CAST(discovery_sha256 AS BLOB)) = 64 THEN discovery_sha256 ELSE NULL END, \
+                    length(CAST(control_sha256 AS BLOB)), \
+                    CASE WHEN length(CAST(control_sha256 AS BLOB)) = 64 THEN control_sha256 ELSE NULL END \
+             FROM candidates \
              WHERE (?1 IS NULL OR candidate_id > ?1) ORDER BY candidate_id LIMIT ?2",
-        )?;
-        let mut rows = statement.query(params![after.map(i64::try_from).transpose()?, limit])?;
-        let mut candidates = Vec::new();
-        let mut page_bytes = 0_u64;
-        while let Some(row) = rows.next()? {
-            let row_id = row.get::<_, i64>(0)?;
-            let id = usize::try_from(row_id)?;
-            let row_budget = self
-                .max_record_bytes
-                .min(self.max_page_bytes.saturating_sub(page_bytes));
-            let (payload, digest) = checked_row_payload(
-                &self.connection,
-                "candidates",
-                "candidate_id",
-                row_id,
-                row_budget,
-            )?;
-            page_bytes = page_bytes
-                .checked_add(u64::try_from(payload.len())?)
-                .ok_or_else(|| invalid_store("result page size overflowed"))?;
-            candidate_digest_indexes(&self.connection, row_id)?;
-            let candidate: DiscoveryCandidate = decode_row(&payload, &digest)?;
-            if candidate.id != id {
-                return Err(invalid_store(
-                    "candidate row identifier does not match its receipt",
-                ));
-            }
-            candidates.push(candidate);
-        }
-        let next_after = if candidates.len() == usize::try_from(limit)? {
-            candidates.last().map(|candidate| candidate.id)
-        } else {
-            None
-        };
-        Ok(ResultPage {
-            rows: candidates,
-            next_after,
-        })
+            params![after.map(i64::try_from).transpose()?, sql_limit, bound],
+            limit,
+            |row, row_id, candidate: &DiscoveryCandidate| {
+                let id = usize::try_from(row_id)?;
+                read_candidate_digest_indexes(row, 5, 6, 7, 8)?;
+                if candidate.id != id {
+                    return Err(invalid_store(
+                        "candidate row identifier does not match its receipt",
+                    ));
+                }
+                Ok(candidate.id)
+            },
+        )
     }
 
     /// Retrieve one complete candidate summary by stable identifier
@@ -169,14 +192,61 @@ impl DiscoveryResultStore {
     /// Rejects missing candidates or changed row contents
     pub fn candidate(&self, candidate_id: usize) -> Result<DiscoveryCandidate, Box<dyn Error>> {
         let candidate_key = i64::try_from(candidate_id)?;
-        let (payload, digest) = checked_row_payload(
-            &self.connection,
-            "candidates",
-            "candidate_id",
-            candidate_key,
-            self.max_record_bytes,
-        )?;
-        candidate_digest_indexes(&self.connection, candidate_key)?;
+        let max_bytes = self.max_record_bytes;
+        let candidate = self
+            .connection
+            .query_row(
+                "SELECT length(CAST(payload AS BLOB)), \
+                        length(CAST(payload_sha256 AS BLOB)), \
+                        CASE WHEN length(CAST(payload AS BLOB)) <= ?2 THEN payload ELSE NULL END, \
+                        CASE WHEN length(CAST(payload_sha256 AS BLOB)) = 64 THEN payload_sha256 ELSE NULL END, \
+                        length(CAST(discovery_sha256 AS BLOB)), \
+                        CASE WHEN length(CAST(discovery_sha256 AS BLOB)) = 64 THEN discovery_sha256 ELSE NULL END, \
+                        length(CAST(control_sha256 AS BLOB)), \
+                        CASE WHEN length(CAST(control_sha256 AS BLOB)) = 64 THEN control_sha256 ELSE NULL END \
+                 FROM candidates WHERE candidate_id = ?1",
+                params![candidate_key, sql_byte_limit(max_bytes)],
+                |row| {
+                    Ok((
+                        row.get::<_, u64>(0)?,
+                        row.get::<_, Option<u64>>(1)?,
+                        row.get::<_, Option<String>>(2)?,
+                        row.get::<_, Option<String>>(3)?,
+                        row.get::<_, Option<u64>>(4)?,
+                        row.get::<_, Option<String>>(5)?,
+                        row.get::<_, Option<u64>>(6)?,
+                        row.get::<_, Option<String>>(7)?,
+                    ))
+                },
+            )
+            .optional()?
+            .ok_or_else(|| invalid_store("stored result row is missing"))?;
+        let (payload_len, digest_len, payload, digest, disc_len, disc, ctrl_len, ctrl) = candidate;
+        if payload_len > max_bytes {
+            return Err(invalid_store("stored result record exceeds reader limit"));
+        }
+        if digest_len != Some(64) {
+            return Err(invalid_store(
+                "stored result row digest has an invalid length",
+            ));
+        }
+        let payload =
+            payload.ok_or_else(|| invalid_store("stored result record exceeds reader limit"))?;
+        let digest = digest
+            .ok_or_else(|| invalid_store("stored result row digest has an invalid length"))?;
+        if u64::try_from(payload.len())? != payload_len || !valid_sha256(&digest) {
+            return Err(invalid_store("stored result row identity is invalid"));
+        }
+        if disc_len.is_some_and(|len| len != 64) || ctrl_len.is_some_and(|len| len != 64) {
+            return Err(invalid_store(
+                "candidate output digest index has an invalid length",
+            ));
+        }
+        if disc.as_deref().is_some_and(|d| !valid_sha256(d))
+            || ctrl.as_deref().is_some_and(|d| !valid_sha256(d))
+        {
+            return Err(invalid_store("candidate output digest index is invalid"));
+        }
         let candidate: DiscoveryCandidate = decode_row(&payload, &digest)?;
         if candidate.id != candidate_id {
             return Err(invalid_store(
@@ -195,50 +265,32 @@ impl DiscoveryResultStore {
         after_sample_id: Option<u64>,
         limit: usize,
     ) -> Result<ResultPage<DiscoverySampleReceipt, u64>, Box<dyn Error>> {
-        let limit = page_limit(limit)?;
-        let mut statement = self.connection.prepare(
-            "SELECT sample_id FROM sample_receipts \
+        let sql_limit = page_limit(limit)?;
+        let bound = sql_byte_limit(self.max_record_bytes.min(self.max_page_bytes));
+        self.read_page(
+            "SELECT sample_id, \
+                    length(CAST(payload AS BLOB)), \
+                    length(CAST(payload_sha256 AS BLOB)), \
+                    CASE WHEN length(CAST(payload AS BLOB)) <= ?3 THEN payload ELSE NULL END, \
+                    CASE WHEN length(CAST(payload_sha256 AS BLOB)) = 64 THEN payload_sha256 ELSE NULL END \
+             FROM sample_receipts \
              WHERE (?1 IS NULL OR sample_id > ?1) ORDER BY sample_id LIMIT ?2",
-        )?;
-        let mut rows = statement.query(params![
-            after_sample_id.map(i64::try_from).transpose()?,
-            limit
-        ])?;
-        let mut receipts = Vec::new();
-        let mut page_bytes = 0_u64;
-        while let Some(row) = rows.next()? {
-            let row_id = row.get::<_, i64>(0)?;
-            let id = u64::try_from(row_id)?;
-            let row_budget = self
-                .max_record_bytes
-                .min(self.max_page_bytes.saturating_sub(page_bytes));
-            let (payload, digest) = checked_row_payload(
-                &self.connection,
-                "sample_receipts",
-                "sample_id",
-                row_id,
-                row_budget,
-            )?;
-            page_bytes = page_bytes
-                .checked_add(u64::try_from(payload.len())?)
-                .ok_or_else(|| invalid_store("result page size overflowed"))?;
-            let receipt: DiscoverySampleReceipt = decode_row(&payload, &digest)?;
-            if receipt.sample_id != id {
-                return Err(invalid_store(
-                    "source receipt identifier does not match its row",
-                ));
-            }
-            receipts.push(receipt);
-        }
-        let next_after = if receipts.len() == usize::try_from(limit)? {
-            receipts.last().map(|receipt| receipt.sample_id)
-        } else {
-            None
-        };
-        Ok(ResultPage {
-            rows: receipts,
-            next_after,
-        })
+            params![
+                after_sample_id.map(i64::try_from).transpose()?,
+                sql_limit,
+                bound
+            ],
+            limit,
+            |_row, row_id, receipt: &DiscoverySampleReceipt| {
+                let id = u64::try_from(row_id)?;
+                if receipt.sample_id != id {
+                    return Err(invalid_store(
+                        "source receipt identifier does not match its row",
+                    ));
+                }
+                Ok(receipt.sample_id)
+            },
+        )
     }
 
     /// Read exact printable-run receipts in stable run identifier order
@@ -252,54 +304,39 @@ impl DiscoveryResultStore {
         after_run_id: Option<usize>,
         limit: usize,
     ) -> Result<ResultPage<PrintableRun>, Box<dyn Error>> {
-        let limit = page_limit(limit)?;
-        let mut statement = self.connection.prepare(
-            "SELECT run_id FROM printable_runs \
+        let sql_limit = page_limit(limit)?;
+        let bound = sql_byte_limit(self.max_record_bytes.min(self.max_page_bytes));
+        self.read_page(
+            "SELECT run_id, \
+                    length(CAST(payload AS BLOB)), \
+                    length(CAST(payload_sha256 AS BLOB)), \
+                    CASE WHEN length(CAST(payload AS BLOB)) <= ?5 THEN payload ELSE NULL END, \
+                    CASE WHEN length(CAST(payload_sha256 AS BLOB)) = 64 THEN payload_sha256 ELSE NULL END \
+             FROM printable_runs \
              WHERE candidate_id = ?1 AND partition = ?2 \
                AND (?3 IS NULL OR run_id > ?3) \
              ORDER BY run_id LIMIT ?4",
-        )?;
-        let mut rows = statement.query(params![
-            candidate_id,
-            partition_name(partition),
-            after_run_id.map(i64::try_from).transpose()?,
-            limit
-        ])?;
-        let mut runs = Vec::new();
-        let mut page_bytes = 0_u64;
-        while let Some(row) = rows.next()? {
-            let row_id = row.get::<_, i64>(0)?;
-            let id = usize::try_from(row_id)?;
-            let row_budget = self
-                .max_record_bytes
-                .min(self.max_page_bytes.saturating_sub(page_bytes));
-            let (payload, digest) = checked_row_payload(
-                &self.connection,
-                "printable_runs",
-                "run_id",
-                row_id,
-                row_budget,
-            )?;
-            page_bytes = page_bytes
-                .checked_add(u64::try_from(payload.len())?)
-                .ok_or_else(|| invalid_store("result page size overflowed"))?;
-            let run: PrintableRun = decode_row(&payload, &digest)?;
-            if run.run_id != id || run.candidate_id != candidate_id || run.partition != partition {
-                return Err(invalid_store(
-                    "printable-run row identity does not match its receipt",
-                ));
-            }
-            runs.push(run);
-        }
-        let next_after = if runs.len() == usize::try_from(limit)? {
-            runs.last().map(|run| run.run_id)
-        } else {
-            None
-        };
-        Ok(ResultPage {
-            rows: runs,
-            next_after,
-        })
+            params![
+                candidate_id,
+                partition_name(partition),
+                after_run_id.map(i64::try_from).transpose()?,
+                sql_limit,
+                bound
+            ],
+            limit,
+            |_row, row_id, run: &PrintableRun| {
+                let id = usize::try_from(row_id)?;
+                if run.run_id != id
+                    || run.candidate_id != candidate_id
+                    || run.partition != partition
+                {
+                    return Err(invalid_store(
+                        "printable-run row identity does not match its receipt",
+                    ));
+                }
+                Ok(run.run_id)
+            },
+        )
     }
 
     /// Write the stored transformed output for one candidate and partition
@@ -320,36 +357,11 @@ impl DiscoveryResultStore {
                 "candidate output is incomplete for the requested partition",
             ));
         }
-        self.validate_output_rows(candidate_id, partition, summary)?;
-        let mut statement = self.connection.prepare(
-            "SELECT rowid, unit_index, length(payload), payload_sha256 \
-             FROM outputs \
-             WHERE candidate_id = ?1 AND partition = ?2 ORDER BY unit_index",
-        )?;
-        let mut rows = statement.query(params![candidate_id, partition_name(partition)])?;
-        let mut total = 0_u64;
-        let mut buffer = vec![0; 64 * 1024];
-        while let Some(row) = rows.next()? {
-            let row_id = row.get::<_, i64>(0)?;
-            let unit_index = row.get::<_, usize>(1)?;
-            if unit_index >= summary.unit_count {
-                return Err(invalid_store("stored output unit index is out of range"));
-            }
-            let length = row.get::<_, u64>(2)?;
-            let digest = checked_output_digest(row.get_ref(3)?)?;
-            let length_actual =
-                visit_output_blob(&self.connection, row_id, length, &mut buffer, |bytes| {
-                    output.write_all(bytes)?;
-                    Ok(())
-                })?;
-            if length_actual != digest {
-                return Err(invalid_store("stored output unit digest does not match"));
-            }
-            total = total
-                .checked_add(length)
-                .ok_or_else(|| invalid_store("stored output byte count overflowed"))?;
-        }
-        Ok(total)
+        // Stream, hash, and write each output blob in a single pass over the pinned snapshot
+        self.stream_output_rows(candidate_id, partition, summary, |bytes| {
+            output.write_all(bytes)?;
+            Ok(())
+        })
     }
 
     pub(super) fn validate_output_rows(
@@ -358,13 +370,24 @@ impl DiscoveryResultStore {
         partition: Partition,
         summary: &PartitionSummary,
     ) -> Result<(), Box<dyn Error>> {
+        self.stream_output_rows(candidate_id, partition, summary, |_| Ok(()))?;
+        Ok(())
+    }
+
+    fn stream_output_rows(
+        &self,
+        candidate_id: usize,
+        partition: Partition,
+        summary: &PartitionSummary,
+        mut visit: impl FnMut(&[u8]) -> Result<(), Box<dyn Error>>,
+    ) -> Result<u64, Box<dyn Error>> {
         let mut statement = self.connection.prepare(
             "SELECT rowid, unit_index, length(payload), payload_sha256 FROM outputs \
              WHERE candidate_id = ?1 AND partition = ?2 ORDER BY unit_index",
         )?;
         let mut rows = statement.query(params![candidate_id, partition_name(partition)])?;
         let mut hasher = Sha256::new();
-        let mut total = 0_usize;
+        let mut total = 0_u64;
         let mut units = 0_usize;
         let mut buffer = vec![0; 64 * 1024];
         while let Some(row) = rows.next()? {
@@ -378,7 +401,7 @@ impl DiscoveryResultStore {
             let actual_row_digest =
                 visit_output_blob(&self.connection, row_id, length, &mut buffer, |bytes| {
                     hasher.update(bytes);
-                    Ok(())
+                    visit(bytes)
                 })?;
             if actual_row_digest != row_digest {
                 return Err(invalid_store("stored output unit digest does not match"));
@@ -387,7 +410,7 @@ impl DiscoveryResultStore {
                 .checked_add(1)
                 .ok_or_else(|| invalid_store("stored output unit count overflowed"))?;
             total = total
-                .checked_add(usize::try_from(length)?)
+                .checked_add(length)
                 .ok_or_else(|| invalid_store("stored output byte count overflowed"))?;
         }
         let expected_units = summary
@@ -395,7 +418,7 @@ impl DiscoveryResultStore {
             .checked_sub(summary.failed_units)
             .ok_or_else(|| invalid_store("candidate failed-unit count exceeds its unit count"))?;
         if units != expected_units
-            || total != summary.output_length
+            || usize::try_from(total)? != summary.output_length
             || summary.output_sha256.as_deref().is_some_and(|expected| {
                 !valid_sha256(expected) || format!("{:x}", hasher.finalize()) != expected
             })
@@ -404,7 +427,7 @@ impl DiscoveryResultStore {
                 "stored output rows do not match their candidate summary",
             ));
         }
-        Ok(())
+        Ok(total)
     }
 
     /// Recompute every stored row digest and the aggregate result digest
@@ -434,14 +457,42 @@ impl DiscoveryResultStore {
                 "source sample count does not match stored results",
             ));
         }
+        let bound = sql_byte_limit(self.max_record_bytes);
+        let mut statement = self.connection.prepare(
+            "SELECT length(CAST(payload AS BLOB)), \
+                    length(CAST(payload_sha256 AS BLOB)), \
+                    CASE WHEN length(CAST(payload AS BLOB)) <= ?2 THEN payload ELSE NULL END, \
+                    CASE WHEN length(CAST(payload_sha256 AS BLOB)) = 64 THEN payload_sha256 ELSE NULL END \
+             FROM sample_receipts WHERE sample_id = ?1",
+        )?;
         for sample in samples {
-            let (payload, digest) = checked_row_payload(
-                &self.connection,
-                "sample_receipts",
-                "sample_id",
-                i64::try_from(sample.id)?,
-                self.max_record_bytes,
-            )?;
+            let row = statement
+                .query_row(params![i64::try_from(sample.id)?, bound], |row| {
+                    Ok((
+                        row.get::<_, u64>(0)?,
+                        row.get::<_, Option<u64>>(1)?,
+                        row.get::<_, Option<String>>(2)?,
+                        row.get::<_, Option<String>>(3)?,
+                    ))
+                })
+                .optional()?
+                .ok_or_else(|| invalid_store("stored result row is missing"))?;
+            let (payload_len, digest_len, payload, digest) = row;
+            if payload_len > self.max_record_bytes {
+                return Err(invalid_store("stored result record exceeds reader limit"));
+            }
+            if digest_len != Some(64) {
+                return Err(invalid_store(
+                    "stored result row digest has an invalid length",
+                ));
+            }
+            let payload = payload
+                .ok_or_else(|| invalid_store("stored result record exceeds reader limit"))?;
+            let digest = digest
+                .ok_or_else(|| invalid_store("stored result row digest has an invalid length"))?;
+            if u64::try_from(payload.len())? != payload_len || !valid_sha256(&digest) {
+                return Err(invalid_store("stored result row identity is invalid"));
+            }
             let receipt: DiscoverySampleReceipt = decode_row(&payload, &digest)?;
             if receipt.session_id != sample.session_id
                 || receipt.sequence != sample.sequence

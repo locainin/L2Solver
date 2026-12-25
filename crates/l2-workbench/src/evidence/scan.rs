@@ -1,7 +1,4 @@
-use super::{
-    Case, EvidenceError, MAX_NODE_RANGES, MAX_NODES, MAX_SOURCE_ALIASES, MAX_SOURCES,
-    case::encoded_details_length, model::SourceRange,
-};
+use super::{Case, EvidenceError, model::SourceRange};
 use crate::{artifact, sha256};
 use serde::Serialize;
 use serde_json::{Value, json};
@@ -137,15 +134,6 @@ struct RetainedFindings {
     omitted: u64,
 }
 
-struct PreparedImport {
-    digest: String,
-    report: ImportScanReport,
-    candidates: CandidateScan,
-    ranges: Vec<SourceRange>,
-    initial_details: Value,
-    finding_node_ids: Vec<u64>,
-}
-
 impl Case {
     /// Retain a full import and apply caller-selected optional scan budgets
     ///
@@ -161,261 +149,80 @@ impl Case {
         bytes: &[u8],
         options: ImportScanOptions,
     ) -> Result<ImportScanReport, EvidenceError> {
-        let prepared = self.prepare_import(label, kind, bytes, options)?;
-        self.commit_import(label, kind, bytes, prepared)
-    }
-
-    fn prepare_import(
-        &self,
-        label: &str,
-        kind: &str,
-        bytes: &[u8],
-        options: ImportScanOptions,
-    ) -> Result<PreparedImport, EvidenceError> {
         let digest = sha256(bytes);
         let source_id = format!("sha256:{digest}");
-        self.validate_source_insert(label, kind, bytes, &source_id)?;
         let source_length =
             u64::try_from(bytes.len()).map_err(|_| EvidenceError::SourceMetadataConflict)?;
         let (scanned_bytes, unscanned_bytes, candidates) = scan_import_bytes(bytes, options)?;
-        let candidate_finding_count = candidates.findings.len();
-        let blob_retained = self.can_retain_blob(bytes, &source_id)?;
-        let blob_id = blob_retained.then_some(source_id.as_str());
-
-        // Validate the root before changing source or blob state
         let ranges = source_range(&source_id, bytes.len())?;
-        let mut report = ImportScanReport {
-            source_id: source_id.clone(),
-            source_node_id: 0,
-            source_length,
-            blob_retained,
-            source_complete: blob_retained,
-            scan_mode: options.mode,
-            scanned_offset: 0,
-            scanned_bytes,
-            unscanned_bytes,
-            max_scan_bytes: options.max_scan_bytes,
-            max_findings: options.max_findings,
-            scan_complete: false,
-            ipv4_literals: candidates.ipv4,
-            ipv6_literals: candidates.ipv6,
-            ascii_strings: candidates.ascii,
-            file_signatures: candidates.signatures,
-            retained_findings: candidate_finding_count,
-            omitted_findings: u64::MAX,
-            node_ids: Vec::new(),
-            limitations: Vec::new(),
-        };
-        let initial_details = source_details(kind, &report);
-        self.validate_import_root(blob_id, &ranges, &initial_details)?;
-        let (expected_retained, expected_omitted) = self.expected_import_omissions(
-            &initial_details,
-            ranges.len(),
-            &candidates,
-            options.max_findings,
-        )?;
-        let planned_limitations = import_limitations(
-            options,
-            blob_retained,
-            source_length,
-            scanned_bytes,
-            unscanned_bytes,
-            expected_omitted,
-        );
-        self.validate_limitations(&planned_limitations)?;
-        let mut finding_node_ids = Vec::new();
-        finding_node_ids
-            .try_reserve(expected_retained)
-            .map_err(|_| EvidenceError::AllocationFailed {
-                field: "import finding identifiers",
-            })?;
-        report.limitations = planned_limitations;
-
-        Ok(PreparedImport {
-            digest,
-            report,
-            candidates,
-            ranges,
-            initial_details,
-            finding_node_ids,
-        })
-    }
-
-    fn commit_import(
-        &mut self,
-        label: &str,
-        kind: &str,
-        bytes: &[u8],
-        prepared: PreparedImport,
-    ) -> Result<ImportScanReport, EvidenceError> {
-        let PreparedImport {
-            digest,
-            mut report,
-            mut candidates,
-            ranges,
-            initial_details,
-            finding_node_ids,
-        } = prepared;
-        let source_id = report.source_id.clone();
-        let blob_id = report.blob_retained.then_some(source_id.as_str());
-        self.record_source(
-            label,
-            kind,
-            bytes,
-            &digest,
-            &source_id,
-            report.blob_retained,
-        )?;
-        report.source_node_id =
-            self.add_node("imported_source", blob_id, ranges, initial_details)?;
-        let retained = self.retain_findings(
-            &source_id,
-            blob_id,
-            std::mem::take(&mut candidates.findings),
-            finding_node_ids,
-            report.max_findings,
-        )?;
-        report.omitted_findings = candidates.omitted.checked_add(retained.omitted).ok_or(
-            EvidenceError::QuotaExceeded {
-                field: "scan findings",
-                maximum: report.max_findings,
-            },
-        )?;
-        report.retained_findings = retained.node_ids.len();
-        report.scan_complete = report.scan_mode != ImportScanMode::None
-            && report.unscanned_bytes == 0
-            && report.omitted_findings == 0;
-        report.node_ids = retained.node_ids;
-
-        // Fill the source summary after optional nodes reveal case-level omissions
-        let final_details = source_details(kind, &report);
-        self.replace_node_details(report.source_node_id, final_details)?;
-        for limitation in &report.limitations {
-            if *limitation == SOURCE_RETENTION_LIMITATION {
-                self.mark_incomplete(limitation)?;
-            } else {
-                self.add_limitation(limitation)?;
-            }
-        }
-
-        Ok(report)
-    }
-
-    fn validate_import_root(
-        &self,
-        blob_id: Option<&str>,
-        ranges: &[SourceRange],
-        details: &Value,
-    ) -> Result<(), EvidenceError> {
-        if ranges.len() > MAX_NODE_RANGES {
-            return Err(EvidenceError::QuotaExceeded {
-                field: "node source ranges",
-                maximum: MAX_NODE_RANGES,
-            });
-        }
-        if ranges.len() > self.remaining_range_capacity() {
-            return Err(EvidenceError::QuotaExceeded {
-                field: "source ranges",
-                maximum: super::MAX_TOTAL_SOURCE_RANGES,
-            });
-        }
-        // The source record is intentionally committed after this quota preflight
-        self.validate_node("imported_source", blob_id, blob_id, &[], details)
-    }
-
-    fn plan_import_findings(
-        &self,
-        root_details: &Value,
-        root_ranges: usize,
-        findings: &[Finding],
-    ) -> Result<usize, EvidenceError> {
-        let root_detail_bytes = encoded_details_length(root_details)?;
-        let mut detail_bytes = self.details_bytes.checked_add(root_detail_bytes).ok_or(
-            EvidenceError::TotalDetailsTooLarge {
-                length: usize::MAX,
-                maximum: super::MAX_TOTAL_DETAILS_BYTES,
-            },
-        )?;
-        let mut remaining_nodes = MAX_NODES.saturating_sub(self.nodes.len() + 1);
-        let mut remaining_ranges = self.remaining_range_capacity().saturating_sub(root_ranges);
-        let mut retained = 0;
-        for finding in findings {
-            let next_detail_bytes = detail_bytes
-                .checked_add(encoded_details_length(&finding.details)?)
-                .ok_or(EvidenceError::TotalDetailsTooLarge {
-                    length: usize::MAX,
-                    maximum: super::MAX_TOTAL_DETAILS_BYTES,
-                })?;
-            if remaining_nodes == 0
-                || remaining_ranges == 0
-                || next_detail_bytes > super::MAX_TOTAL_DETAILS_BYTES
-            {
-                continue;
-            }
-            detail_bytes = next_detail_bytes;
-            remaining_nodes -= 1;
-            remaining_ranges -= 1;
-            retained += 1;
-        }
-        Ok(retained)
-    }
-
-    fn expected_import_omissions(
-        &self,
-        root_details: &Value,
-        root_ranges: usize,
-        candidates: &CandidateScan,
-        finding_budget: usize,
-    ) -> Result<(usize, u64), EvidenceError> {
-        let candidate_count = candidates.findings.len();
-        let retained =
-            self.plan_import_findings(root_details, root_ranges, &candidates.findings)?;
-        let case_omissions = u64::try_from(candidate_count - retained).map_err(|_| {
-            EvidenceError::QuotaExceeded {
-                field: "scan findings",
-                maximum: finding_budget,
-            }
-        })?;
-        let omitted =
-            candidates
-                .omitted
-                .checked_add(case_omissions)
-                .ok_or(EvidenceError::QuotaExceeded {
+        // Run all mutations inside one transaction so quota or memory failures never leave orphan blobs
+        self.transaction(|case| {
+            let blob_retained = case.can_retain_blob(bytes, &source_id)?;
+            let blob_id = blob_retained.then_some(source_id.as_str());
+            let mut report = ImportScanReport {
+                source_id: source_id.clone(),
+                source_node_id: 0,
+                source_length,
+                blob_retained,
+                source_complete: blob_retained,
+                scan_mode: options.mode,
+                scanned_offset: 0,
+                scanned_bytes,
+                unscanned_bytes,
+                max_scan_bytes: options.max_scan_bytes,
+                max_findings: options.max_findings,
+                scan_complete: false,
+                ipv4_literals: candidates.ipv4,
+                ipv6_literals: candidates.ipv6,
+                ascii_strings: candidates.ascii,
+                file_signatures: candidates.signatures,
+                retained_findings: candidates.findings.len(),
+                omitted_findings: u64::MAX,
+                node_ids: Vec::new(),
+                limitations: Vec::new(),
+            };
+            let initial_details = source_details(kind, &report);
+            case.record_source(label, kind, bytes, &digest, &source_id, blob_retained)?;
+            report.source_node_id =
+                case.add_node("imported_source", blob_id, ranges, initial_details)?;
+            let retained = case.retain_findings(
+                &source_id,
+                blob_id,
+                candidates.findings,
+                report.max_findings,
+            )?;
+            report.omitted_findings = candidates.omitted.checked_add(retained.omitted).ok_or(
+                EvidenceError::QuotaExceeded {
                     field: "scan findings",
-                    maximum: finding_budget,
-                })?;
-        Ok((retained, omitted))
-    }
+                    maximum: report.max_findings,
+                },
+            )?;
+            report.retained_findings = retained.node_ids.len();
+            report.scan_complete = report.scan_mode != ImportScanMode::None
+                && report.unscanned_bytes == 0
+                && report.omitted_findings == 0;
+            report.node_ids = retained.node_ids;
+            report.limitations = import_limitations(
+                options,
+                blob_retained,
+                source_length,
+                scanned_bytes,
+                unscanned_bytes,
+                report.omitted_findings,
+            );
 
-    fn validate_source_insert(
-        &self,
-        label: &str,
-        kind: &str,
-        bytes: &[u8],
-        source_id: &str,
-    ) -> Result<(), EvidenceError> {
-        super::case::validate_import_source_label(label, kind)?;
-        let length =
-            u64::try_from(bytes.len()).map_err(|_| EvidenceError::SourceMetadataConflict)?;
-        if let Some(source) = self.source(source_id) {
-            if source.length != length || source.kind != kind {
-                return Err(EvidenceError::SourceMetadataConflict);
+            // Replace placeholder summary once optional nodes reveal case-level omissions
+            let final_details = source_details(kind, &report);
+            case.replace_node_details(report.source_node_id, final_details)?;
+            for limitation in &report.limitations {
+                if *limitation == SOURCE_RETENTION_LIMITATION {
+                    case.mark_incomplete(limitation)?;
+                } else {
+                    case.add_limitation(limitation)?;
+                }
             }
-            let needs_alias =
-                source.label != label && !source.aliases.iter().any(|alias| alias == label);
-            if needs_alias && source.aliases.len() == MAX_SOURCE_ALIASES {
-                return Err(EvidenceError::QuotaExceeded {
-                    field: "source aliases",
-                    maximum: MAX_SOURCE_ALIASES,
-                });
-            }
-        } else if self.sources.len() == MAX_SOURCES {
-            return Err(EvidenceError::QuotaExceeded {
-                field: "sources",
-                maximum: MAX_SOURCES,
-            });
-        }
-        Ok(())
+            Ok(report)
+        })
     }
 
     fn can_retain_blob(&self, bytes: &[u8], source_id: &str) -> Result<bool, EvidenceError> {
@@ -462,30 +269,11 @@ impl Case {
         source_id: &str,
         blob_id: Option<&str>,
         findings: Vec<Finding>,
-        mut node_ids: Vec<u64>,
         finding_budget: usize,
     ) -> Result<RetainedFindings, EvidenceError> {
+        let mut node_ids = Vec::new();
         let mut omitted = 0_u64;
-        let mut detail_bytes = self.details_bytes;
-        let mut remaining_nodes = MAX_NODES.saturating_sub(self.nodes.len());
-        let mut remaining_ranges = self.remaining_range_capacity();
         for finding in findings {
-            let next_detail_bytes = detail_bytes
-                .checked_add(encoded_details_length(&finding.details)?)
-                .ok_or(EvidenceError::TotalDetailsTooLarge {
-                    length: usize::MAX,
-                    maximum: super::MAX_TOTAL_DETAILS_BYTES,
-                })?;
-            if remaining_nodes == 0
-                || remaining_ranges == 0
-                || next_detail_bytes > super::MAX_TOTAL_DETAILS_BYTES
-            {
-                omitted = omitted.checked_add(1).ok_or(EvidenceError::QuotaExceeded {
-                    field: "scan findings",
-                    maximum: finding_budget,
-                })?;
-                continue;
-            }
             let range = SourceRange {
                 source: source_id.to_owned(),
                 packet: None,
@@ -494,11 +282,29 @@ impl Case {
                 length: u64::try_from(finding.length)
                     .map_err(|_| EvidenceError::InvalidSourceRange)?,
             };
-            let id = self.add_node(finding.kind, blob_id, vec![range], finding.details)?;
-            node_ids.push(id);
-            detail_bytes = next_detail_bytes;
-            remaining_nodes -= 1;
-            remaining_ranges -= 1;
+            match self.add_node(finding.kind, blob_id, vec![range], finding.details) {
+                Ok(id) => {
+                    node_ids
+                        .try_reserve(1)
+                        .map_err(|_| EvidenceError::AllocationFailed {
+                            field: "import finding identifiers",
+                        })?;
+                    node_ids.push(id);
+                }
+                Err(
+                    EvidenceError::QuotaExceeded {
+                        field: "nodes" | "source ranges",
+                        ..
+                    }
+                    | EvidenceError::TotalDetailsTooLarge { .. },
+                ) => {
+                    omitted = omitted.checked_add(1).ok_or(EvidenceError::QuotaExceeded {
+                        field: "scan findings",
+                        maximum: finding_budget,
+                    })?;
+                }
+                Err(error) => return Err(error),
+            }
         }
         Ok(RetainedFindings { node_ids, omitted })
     }
@@ -878,4 +684,32 @@ fn address_boundary(bytes: &[u8], start: usize, end: usize) -> bool {
             .checked_sub(1)
             .and_then(|index| bytes.get(index).copied()),
     ) && !is_word(bytes.get(end).copied())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::job::MemoryBudget;
+
+    #[test]
+    fn scan_import_rolls_back_atomically_on_memory_error() {
+        // Choose a budget that admits the initial source blob but fails when retaining findings/root
+        let mut payload = b"192.0.2.1 hello_world ".to_vec();
+        payload.extend_from_slice(&[b'A'; 1024]);
+        let tight = MemoryBudget::new(2 * 1024);
+        let Ok(mut case) = Case::with_memory_budget(&tight) else {
+            return;
+        };
+        let err = case
+            .scan_import_with_options("sample.bin", "raw", &payload, ImportScanOptions::default())
+            .err();
+        assert!(matches!(err, Some(EvidenceError::Memory(_))));
+        assert!(case.blobs().is_empty(), "orphan blob must not remain");
+        assert!(case.sources().is_empty(), "source must be rolled back");
+        assert!(
+            case.nodes().is_empty(),
+            "root node with u64::MAX must be rolled back"
+        );
+        assert!(case.validate().is_ok());
+    }
 }

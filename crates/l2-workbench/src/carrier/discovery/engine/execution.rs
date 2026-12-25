@@ -8,7 +8,7 @@ use super::{
             DiscoveryCandidate, DiscoveryError, DiscoveryLimit, DiscoveryReport, DiscoverySample,
             LengthHypothesis, Partition, PartitionSummary, ResetMode, SampleOrder,
         },
-        plan::{Partitions, ValidatedPlan, WorkUnit, make_units, units_work},
+        plan::{ValidatedPlan, WorkUnit, units_work},
     },
     printable::{PrintableRunBudget, PrintableRunContext, append_printable_runs},
 };
@@ -36,9 +36,14 @@ pub(super) struct SummarySpec<'a> {
     pub(super) candidate_id: usize,
 }
 
+#[expect(
+    clippy::too_many_arguments,
+    reason = "evaluate one candidate using precomputed partition work units"
+)]
 pub(super) fn evaluate_parameter(
     samples: &[DiscoverySample<'_>],
-    partitions: &Partitions,
+    discovery_units: &[WorkUnit],
+    control_units: &[WorkUnit],
     plan: &ValidatedPlan,
     coordinates: CandidateCoordinates,
     report: &mut DiscoveryReport,
@@ -54,12 +59,9 @@ pub(super) fn evaluate_parameter(
         width,
         phase,
         start_offset,
-        reset_mode,
-        sample_order,
+        ..
     } = coordinates;
-    let discovery_units = make_units(samples, &partitions.discovery, reset_mode, sample_order)?;
-    let control_units = make_units(samples, &partitions.control, reset_mode, sample_order)?;
-    let estimated_work = candidate_work(&discovery_units, &control_units, coordinates, plan)?;
+    let estimated_work = candidate_work(discovery_units, control_units, coordinates, plan)?;
     let Some(next_work_bytes) = report
         .work_bytes
         .checked_add(estimated_work)
@@ -84,7 +86,7 @@ pub(super) fn evaluate_parameter(
     };
     let discovery = summarize_partition(
         samples,
-        &discovery_units,
+        discovery_units,
         spec,
         &mut report.attempted_transforms,
         budget,
@@ -95,7 +97,7 @@ pub(super) fn evaluate_parameter(
     } else {
         Some(summarize_partition(
             samples,
-            &control_units,
+            control_units,
             SummarySpec {
                 partition: Partition::Control,
                 ..spec

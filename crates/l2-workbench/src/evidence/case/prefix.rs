@@ -185,6 +185,10 @@ impl CasePrefixBinding {
             {
                 return Ok(false);
             }
+            // Skip allocating and hashing current aliases when no prefix aliases must be preserved
+            if saved.aliases.is_empty() {
+                continue;
+            }
             let bytes = super::memory::map_bytes::<[u8; 32], ()>(source.aliases.len())?;
             let _scratch = self
                 .memory

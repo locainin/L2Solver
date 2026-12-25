@@ -6,18 +6,23 @@ use super::model::{
 };
 use crate::evidence::EvidenceStatus;
 use crate::measurement::{ByteOrder, LengthMeaning};
+use crate::protocol::framing::{
+    extend_length_prefix_hypotheses, length_prefix_variants_per_offset,
+};
+use crate::protocol::model::byte_order_rank;
 use crate::protocol::{ByteRange, FramingKind};
 use std::mem::size_of;
 pub(super) fn length_hypotheses(
     limits: ObservationLimits,
     coverage: &mut ObservationCoverage,
 ) -> Result<Vec<FramingKind>, ObservationError> {
+    const WIDTHS: [usize; 4] = [1, 2, 4, 8];
     let offset_count = limits
         .max_prefix_offset
         .checked_add(1)
         .ok_or(ObservationError::InvalidLimits)?;
     let possible = offset_count
-        .checked_mul(14)
+        .checked_mul(length_prefix_variants_per_offset(&WIDTHS))
         .ok_or(ObservationError::InvalidLimits)?;
     let retained = possible.min(limits.max_hypotheses);
     let mut candidates = Vec::new();
@@ -26,28 +31,7 @@ pub(super) fn length_hypotheses(
         .map_err(|_| ObservationError::AllocationFailed {
             field: "length hypotheses",
         })?;
-    'offsets: for offset in 0..offset_count {
-        for width in [1_usize, 2, 4, 8] {
-            let byte_orders: &[ByteOrder] = if width == 1 {
-                &[ByteOrder::BigEndian]
-            } else {
-                &[ByteOrder::BigEndian, ByteOrder::LittleEndian]
-            };
-            for byte_order in byte_orders {
-                for meaning in [LengthMeaning::WholeMessage, LengthMeaning::BytesAfterField] {
-                    if candidates.len() >= retained {
-                        break 'offsets;
-                    }
-                    candidates.push(FramingKind::LengthPrefix {
-                        offset,
-                        width,
-                        byte_order: *byte_order,
-                        meaning,
-                    });
-                }
-            }
-        }
-    }
+    extend_length_prefix_hypotheses(&mut candidates, limits.max_prefix_offset, &WIDTHS, retained);
     coverage.hypotheses_retained = candidates.len();
     coverage.omitted_hypotheses = possible.saturating_sub(candidates.len());
     if coverage.omitted_hypotheses > 0 {
@@ -181,11 +165,15 @@ pub(super) fn make_constraint(
         start: *offset,
         end: field_end,
     };
+    let target_order = byte_order_rank(*byte_order);
     let integer_interpretation = interpretation_indices
-        .iter()
-        .find(|(candidate_range, candidate_order, _)| {
-            *candidate_range == range && *candidate_order == *byte_order
+        .binary_search_by(|(candidate_range, candidate_order, _)| {
+            candidate_range
+                .cmp(&range)
+                .then_with(|| byte_order_rank(*candidate_order).cmp(&target_order))
         })
+        .ok()
+        .and_then(|position| interpretation_indices.get(position))
         .map(|(_, _, index)| *index)
         .filter(|index| interpretations.get(*index).is_some());
     let outcome = match (expected, observed) {

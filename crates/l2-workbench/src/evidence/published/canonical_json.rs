@@ -195,112 +195,68 @@ pub(super) struct RawObject<'a> {
 
 impl<'a> RawObject<'a> {
     pub(super) fn parse(raw: &'a RawValue, scratch: &'a Scratch) -> io::Result<Self> {
-        let (count, key_bytes) = object_keys(raw.get())?;
-        let cost = u64::try_from(count)
-            .ok()
-            .and_then(|n| n.checked_mul(128))
-            .and_then(|n| {
-                u64::try_from(key_bytes)
-                    .ok()
-                    .and_then(|keys| keys.checked_mul(3))
-                    .and_then(|keys| n.checked_add(keys))
-            })
-            .and_then(|n| n.checked_add(256))
-            .ok_or_else(|| io::Error::other("receipt object size overflow"))?;
-        let charge = scratch.claim(cost)?;
-        let mut fields = Vec::new();
-        fields.try_reserve_exact(count).map_err(io::Error::other)?;
+        // Charge incrementally while serde_json scans direct entries once, avoiding O(D*N) pre-scans
+        let mut charge = scratch.claim(256)?;
         let mut deserializer = serde_json::Deserializer::from_str(raw.get());
         let mut fields = deserializer
             .deserialize_map(ObjectVisitor {
-                fields,
+                fields: Vec::new(),
+                charge: &mut charge,
                 marker: PhantomData,
             })
             .map_err(|error| scratch.error(error))?;
         deserializer.end().map_err(io::Error::other)?;
-        // Stable ordering retains the last occurrence of each duplicate key
+        // Stable sort followed by in-place compaction keeps the last occurrence of duplicate keys
         fields.sort_by(|left, right| left.0.cmp(&right.0));
+        let mut write = 0_usize;
+        for read in 0..fields.len() {
+            let is_last_for_key = fields
+                .get(read + 1)
+                .is_none_or(|next| fields.get(read).is_some_and(|cur| next.0 != cur.0));
+            if is_last_for_key {
+                if write != read {
+                    fields.swap(write, read);
+                }
+                write += 1;
+            }
+        }
+        fields.truncate(write);
         Ok(Self {
             fields,
             _charge: charge,
         })
     }
 
+    pub(super) const fn len(&self) -> usize {
+        self.fields.len()
+    }
+
     pub(super) fn unique(&self) -> impl Iterator<Item = (&str, &'a RawValue)> {
         self.fields
             .iter()
-            .enumerate()
-            .filter_map(|(index, (key, value))| {
-                self.fields
-                    .get(index + 1)
-                    .is_none_or(|next| next.0 != *key)
-                    .then_some((key.as_str(), *value))
-            })
+            .map(|(key, value)| (key.as_str(), *value))
     }
 }
 
-// Count direct object keys before allocating their strings and sorting workspace
-fn object_keys(text: &str) -> io::Result<(usize, usize)> {
-    let bytes = text.as_bytes();
-    let mut index = 0;
-    let mut depth = 0_usize;
-    let mut count = 0_usize;
-    let mut length = 0_usize;
-    while let Some(&byte) = bytes.get(index) {
-        match byte {
-            b'{' | b'[' => {
-                depth += 1;
-                index += 1;
-            }
-            b'}' | b']' => {
-                depth = depth.saturating_sub(1);
-                index += 1;
-            }
-            b'"' => {
-                let start = index;
-                index += 1;
-                while let Some(&byte) = bytes.get(index) {
-                    match byte {
-                        b'\\' => index = index.saturating_add(2),
-                        b'"' => {
-                            index += 1;
-                            break;
-                        }
-                        _ => index += 1,
-                    }
-                }
-                if depth == 1 {
-                    let mut next = index;
-                    while bytes.get(next).is_some_and(u8::is_ascii_whitespace) {
-                        next += 1;
-                    }
-                    if bytes.get(next) == Some(&b':') {
-                        count = count
-                            .checked_add(1)
-                            .ok_or_else(|| io::Error::other("receipt key count overflow"))?;
-                        length = length
-                            .checked_add(index - start)
-                            .ok_or_else(|| io::Error::other("receipt key size overflow"))?;
-                    }
-                }
-            }
-            _ => index += 1,
-        }
-    }
-    Ok((count, length))
-}
-
-struct ObjectVisitor<'a> {
+struct ObjectVisitor<'a, 'c> {
     fields: Vec<(String, &'a RawValue)>,
+    charge: &'c mut Charge<'a>,
     marker: PhantomData<&'a RawValue>,
 }
-impl<'de: 'a, 'a> Visitor<'de> for ObjectVisitor<'a> {
+impl<'de: 'a, 'a> Visitor<'de> for ObjectVisitor<'a, '_> {
     type Value = Vec<(String, &'a RawValue)>;
     fn expecting(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
         formatter.write_str("a receipt object")
     }
     fn visit_map<M: MapAccess<'de>>(mut self, mut map: M) -> Result<Self::Value, M::Error> {
         while let Some((key, value)) = map.next_entry::<String, &'de RawValue>()? {
+            let entry_cost = u64::try_from(key.len())
+                .ok()
+                .and_then(|len| len.checked_mul(3))
+                .and_then(|bytes| bytes.checked_add(128))
+                .ok_or_else(|| de::Error::custom("receipt object size overflow"))?;
+            self.charge.grow(entry_cost).map_err(de::Error::custom)?;
+            self.fields.try_reserve(1).map_err(de::Error::custom)?;
             self.fields.push((key, value));
         }
         Ok(self.fields)

@@ -696,18 +696,6 @@ impl Case {
         Ok(self.commit_node(kind, blob, ranges, details, plan))
     }
 
-    pub(super) fn validate_node(
-        &self,
-        kind: &str,
-        blob: Option<&str>,
-        uncommitted_blob: Option<&str>,
-        ranges: &[SourceRange],
-        details: &Value,
-    ) -> Result<(), EvidenceError> {
-        self.plan_node(kind, blob, uncommitted_blob, ranges, details)
-            .map(|_| ())
-    }
-
     pub(super) fn replace_node_details(
         &mut self,
         id: u64,
@@ -763,38 +751,6 @@ impl Case {
             && before > after
         {
             memory.release_graph(before - after)?;
-        }
-        Ok(())
-    }
-
-    pub(super) fn validate_limitations(&self, planned: &[String]) -> Result<(), EvidenceError> {
-        let mut additional = 0_usize;
-        for (index, limitation) in planned.iter().enumerate() {
-            validate_text(limitation, MAX_LIMITATION_BYTES, "limitation")?;
-            if self.limitations.iter().any(|saved| saved == limitation)
-                || planned
-                    .iter()
-                    .take(index)
-                    .any(|previous| previous == limitation)
-            {
-                continue;
-            }
-            additional = additional
-                .checked_add(1)
-                .ok_or(EvidenceError::ArithmeticOverflow {
-                    field: "limitations",
-                })?;
-        }
-        let total = self.limitations.len().checked_add(additional).ok_or(
-            EvidenceError::ArithmeticOverflow {
-                field: "limitations",
-            },
-        )?;
-        if total > MAX_LIMITATIONS {
-            return Err(EvidenceError::QuotaExceeded {
-                field: "limitations",
-                maximum: MAX_LIMITATIONS,
-            });
         }
         Ok(())
     }
@@ -907,10 +863,27 @@ impl Case {
         details: Value,
         plan: NodePlan,
     ) -> u64 {
+        self.commit_owned_node(
+            kind.to_owned(),
+            blob.map(str::to_owned),
+            ranges,
+            details,
+            plan,
+        )
+    }
+
+    fn commit_owned_node(
+        &mut self,
+        kind: String,
+        blob: Option<String>,
+        ranges: Vec<SourceRange>,
+        details: Value,
+        plan: NodePlan,
+    ) -> u64 {
         self.nodes.push(Node {
             id: plan.id,
-            kind: kind.to_owned(),
-            blob: blob.map(str::to_owned),
+            kind,
+            blob,
             ranges,
             details,
         });
@@ -1005,6 +978,10 @@ impl Case {
     /// # Errors
     /// Returns an error when any source, node, edge, hash, or quota invariant is broken
     pub fn validate(&self) -> Result<(), EvidenceError> {
+        self.validate_inner(true).map(|_| ())
+    }
+
+    fn validate_inner(&self, check_counts: bool) -> Result<(usize, usize), EvidenceError> {
         if self.schema_version != SCHEMA_VERSION {
             return Err(EvidenceError::UnsupportedSchema {
                 found: self.schema_version,
@@ -1034,9 +1011,9 @@ impl Case {
         }
         let mut referenced_blobs =
             validation::BlobReferences::new(self.blobs.len(), self.memory.as_ref())?;
-        self.validate_blobs()?;
+        let total_blob_bytes = self.validate_blobs(check_counts)?;
         self.validate_sources(&mut referenced_blobs)?;
-        self.validate_nodes(&mut referenced_blobs)?;
+        let total_details = self.validate_nodes(&mut referenced_blobs, check_counts)?;
         self.validate_edges()?;
         for limitation in &self.limitations {
             validate_text(limitation, MAX_LIMITATION_BYTES, "limitation")?;
@@ -1044,10 +1021,10 @@ impl Case {
         if referenced_blobs.len() != self.blobs.len() {
             return Err(EvidenceError::OrphanBlob);
         }
-        Ok(())
+        Ok((total_blob_bytes, total_details))
     }
 
-    fn validate_blobs(&self) -> Result<(), EvidenceError> {
+    fn validate_blobs(&self, check_count: bool) -> Result<usize, EvidenceError> {
         let mut total_bytes = 0_usize;
         for (index, blob) in self.blobs.iter().enumerate() {
             validate_content_id(&blob.id)?;
@@ -1065,7 +1042,7 @@ impl Case {
                 },
             )?;
         }
-        if total_bytes != self.blob_bytes {
+        if check_count && total_bytes != self.blob_bytes {
             return Err(EvidenceError::InconsistentResourceCount {
                 field: "blob bytes",
             });
@@ -1080,7 +1057,7 @@ impl Case {
                 maximum: self.resource_limits.blob_bytes.unwrap_or(usize::MAX),
             });
         }
-        Ok(())
+        Ok(total_bytes)
     }
 
     fn validate_sources(
@@ -1137,7 +1114,8 @@ impl Case {
     fn validate_nodes(
         &self,
         referenced_blobs: &mut validation::BlobReferences,
-    ) -> Result<(), EvidenceError> {
+        check_count: bool,
+    ) -> Result<usize, EvidenceError> {
         let mut total_details = 0_usize;
         let mut total_ranges = 0_usize;
         for (index, node) in self.nodes.iter().enumerate() {
@@ -1184,10 +1162,15 @@ impl Case {
                     maximum: MAX_TOTAL_DETAILS_BYTES,
                 })?;
         }
-        if total_details > MAX_TOTAL_DETAILS_BYTES || total_details != self.details_bytes {
+        if total_details > MAX_TOTAL_DETAILS_BYTES {
             return Err(EvidenceError::TotalDetailsTooLarge {
                 length: total_details,
                 maximum: MAX_TOTAL_DETAILS_BYTES,
+            });
+        }
+        if check_count && total_details != self.details_bytes {
+            return Err(EvidenceError::InconsistentResourceCount {
+                field: "details bytes",
             });
         }
         if total_ranges != self.range_count {
@@ -1195,7 +1178,7 @@ impl Case {
                 field: "source ranges",
             });
         }
-        Ok(())
+        Ok(total_details)
     }
 
     fn validate_edges(&self) -> Result<(), EvidenceError> {
@@ -1217,8 +1200,6 @@ impl Case {
         super::preflight::check_details(bytes)?;
         let wire: CaseWire =
             serde_json::from_slice(bytes).map_err(|_| EvidenceError::InvalidJson)?;
-        let blob_bytes = total_blob_bytes(&wire.blobs)?;
-        let details_bytes = total_details_bytes(&wire.nodes)?;
         let mut case = Self {
             schema_version: wire.schema_version,
             collection_complete: wire.collection_complete,
@@ -1228,8 +1209,8 @@ impl Case {
             nodes: wire.nodes,
             edges: wire.edges,
             limitations: wire.limitations,
-            blob_bytes,
-            details_bytes,
+            blob_bytes: 0,
+            details_bytes: 0,
             blob_index: HashMap::new(),
             edge_index: HashMap::new(),
             edge_links: Vec::new(),
@@ -1241,7 +1222,9 @@ impl Case {
             memory: None,
         };
         case.rebuild_indexes()?;
-        case.validate()?;
+        let (blob_bytes, details_bytes) = case.validate_inner(false)?;
+        case.blob_bytes = blob_bytes;
+        case.details_bytes = details_bytes;
         Ok(case)
     }
 
@@ -1307,6 +1290,10 @@ impl Case {
 
     pub(super) fn blob_position(&self, id: &str) -> Option<usize> {
         self.blob_index.get(id).copied()
+    }
+
+    pub(super) fn source_position(&self, id: &str) -> Option<usize> {
+        self.source_index.get(id).copied()
     }
 
     /// Check whether a relation with these endpoints and status is retained
@@ -1381,10 +1368,6 @@ impl Case {
         self.source_index
             .get(id)
             .and_then(|index| self.sources.get(*index))
-    }
-
-    pub(super) const fn remaining_range_capacity(&self) -> usize {
-        MAX_TOTAL_SOURCE_RANGES.saturating_sub(self.range_count)
     }
 
     fn rebuild_indexes(&mut self) -> Result<(), EvidenceError> {
@@ -1580,24 +1563,23 @@ pub(super) fn encoded_details_length(details: &Value) -> Result<usize, EvidenceE
     Ok(writer.written())
 }
 
-fn total_blob_bytes(blobs: &[Blob]) -> Result<usize, EvidenceError> {
-    blobs.iter().try_fold(0_usize, |total, blob| {
-        total
-            .checked_add(blob.bytes.len())
-            .ok_or(EvidenceError::ArithmeticOverflow {
-                field: "blob bytes",
-            })
-    })
-}
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
 
-fn total_details_bytes(nodes: &[Node]) -> Result<usize, EvidenceError> {
-    nodes.iter().try_fold(0_usize, |total, node| {
-        let node_bytes = encoded_details_length(&node.details)?;
-        total
-            .checked_add(node_bytes)
-            .ok_or(EvidenceError::TotalDetailsTooLarge {
-                length: usize::MAX,
-                maximum: MAX_TOTAL_DETAILS_BYTES,
+    #[test]
+    fn validate_reports_inconsistent_details_bytes_instead_of_too_large()
+    -> Result<(), EvidenceError> {
+        let mut case = Case::new();
+        case.add_node("observation", None, Vec::new(), json!({"a": 1}))?;
+        case.details_bytes = 0;
+        assert!(matches!(
+            case.validate(),
+            Err(EvidenceError::InconsistentResourceCount {
+                field: "details bytes"
             })
-    })
+        ));
+        Ok(())
+    }
 }

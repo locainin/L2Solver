@@ -1,10 +1,12 @@
 use sha2::{Digest, Sha256};
+use std::collections::BTreeMap;
 
 mod next;
 use super::{
-    BoundaryAliasGroup, BoundaryCandidate, BoundaryExtractionReport, BoundaryStatus, ByteOrder,
-    ByteRange, ByteRunSample, FramingKind, LengthMeaning, MessageContext, ProtocolError,
-    ProtocolLimits, sampling::validate_limits,
+    BoundaryAliasGroup, BoundaryCandidate, BoundaryExtractionReport, BoundaryStatus, ByteRange,
+    ByteRunSample, FramingKind, MessageContext, ProtocolError, ProtocolLimits,
+    framing::{extend_length_prefix_hypotheses, length_prefix_variants_per_offset},
+    sampling::validate_limits,
 };
 pub(super) use next::{NextBoundary, next_boundary, next_boundary_parts};
 
@@ -208,9 +210,11 @@ pub(super) fn validate_run_fields(
             maximum: limits.max_total_bytes,
         });
     }
-    if run.context.as_ref().is_some_and(|context| {
-        context.source.is_empty() || context.scope.is_empty() || context.session == 0
-    }) {
+    if run
+        .context
+        .as_ref()
+        .is_some_and(|context| !context.is_valid())
+    {
         return Err(ProtocolError::InvalidContext { sample: run.sample });
     }
     Ok(())
@@ -243,7 +247,7 @@ pub(super) fn inferred_hypotheses(
         .checked_add(1)
         .ok_or(ProtocolError::InvalidLimits)?;
     let prefix_count = offset_count
-        .checked_mul(14)
+        .checked_mul(length_prefix_variants_per_offset(&[1, 2, 4, 8]))
         .ok_or(ProtocolError::InvalidLimits)?;
     let total_count = delimiters
         .len()
@@ -256,45 +260,9 @@ pub(super) fn inferred_hypotheses(
         .try_reserve_exact(target)
         .map_err(|_| ProtocolError::AllocationFailed)?;
     hypotheses.extend(delimiters.into_iter().take(target));
-    'standard_prefixes: for offset in 0..=max_prefix_offset {
-        for width in [1_usize, 2, 4] {
-            let byte_orders = if width == 1 {
-                &[ByteOrder::BigEndian][..]
-            } else {
-                &[ByteOrder::BigEndian, ByteOrder::LittleEndian][..]
-            };
-            for byte_order in byte_orders {
-                for meaning in [LengthMeaning::WholeMessage, LengthMeaning::BytesAfterField] {
-                    if hypotheses.len() == target {
-                        break 'standard_prefixes;
-                    }
-                    hypotheses.push(FramingKind::LengthPrefix {
-                        offset,
-                        width,
-                        byte_order: *byte_order,
-                        meaning,
-                    });
-                }
-            }
-        }
-    }
-    if hypotheses.len() < target {
-        'wide_prefixes: for offset in 0..=max_prefix_offset {
-            for byte_order in [ByteOrder::BigEndian, ByteOrder::LittleEndian] {
-                for meaning in [LengthMeaning::WholeMessage, LengthMeaning::BytesAfterField] {
-                    if hypotheses.len() == target {
-                        break 'wide_prefixes;
-                    }
-                    hypotheses.push(FramingKind::LengthPrefix {
-                        offset,
-                        width: 8,
-                        byte_order,
-                        meaning,
-                    });
-                }
-            }
-        }
-    }
+    // Prioritize 1-, 2-, and 4-byte prefixes across all offsets before 8-byte prefixes
+    extend_length_prefix_hypotheses(&mut hypotheses, max_prefix_offset, &[1, 2, 4], target);
+    extend_length_prefix_hypotheses(&mut hypotheses, max_prefix_offset, &[8], target);
     Ok((hypotheses, omitted))
 }
 
@@ -306,7 +274,7 @@ fn extract_candidates(
 ) -> Result<CandidateDetails, ProtocolError> {
     let mut budget = ReportBudget::new(limits.max_report_bytes);
     let mut candidates = Vec::new();
-    let mut aliases = Vec::<AliasGroupWork>::new();
+    let mut aliases = BTreeMap::<AliasKey, Vec<AliasBucket>>::new();
     let candidate_metadata_bytes = std::mem::size_of::<BoundaryCandidate>();
     let retained_candidate_count =
         (limits.max_report_bytes / candidate_metadata_bytes).min(hypotheses.len());
@@ -328,16 +296,22 @@ fn extract_candidates(
         } else {
             0
         };
+        let fingerprint_mode = if keep_candidate {
+            FingerprintMode::Compute
+        } else {
+            FingerprintMode::Skip
+        };
 
-        let (candidate, fingerprint) = extract_one(bytes, kind, maximum_frames, &mut budget)?;
+        let (candidate, fingerprint) =
+            extract_one(bytes, kind, maximum_frames, fingerprint_mode, &mut budget)?;
         if let Some(values) = statuses.as_deref_mut() {
             *values
                 .get_mut(candidate_index)
                 .ok_or(ProtocolError::InvalidLimits)? = candidate.status;
         }
-        if !keep_candidate {
+        let Some(fingerprint) = fingerprint else {
             continue;
-        }
+        };
 
         let candidate_index = candidates.len();
         candidates.push(candidate);
@@ -363,12 +337,19 @@ fn extract_candidates(
     })
 }
 
+#[derive(Clone, Copy)]
+enum FingerprintMode {
+    Compute,
+    Skip,
+}
+
 fn extract_one(
     bytes: &[u8],
     kind: &FramingKind,
     maximum_frames: usize,
+    fingerprint_mode: FingerprintMode,
     budget: &mut ReportBudget,
-) -> Result<(BoundaryCandidate, [u8; 32]), ProtocolError> {
+) -> Result<(BoundaryCandidate, Option<[u8; 32]>), ProtocolError> {
     let mut result = BoundaryCandidate {
         kind: kind.clone(),
         frames: Vec::new(),
@@ -378,25 +359,30 @@ fn extract_one(
         status: BoundaryStatus::Complete,
         issue_offset: None,
     };
-    let mut signature = Sha256::new();
+    // Skip SHA-256 hashing when the candidate details will not be retained
+    let mut signature = matches!(fingerprint_mode, FingerprintMode::Compute).then(Sha256::new);
     let mut cursor = 0_usize;
     while cursor < bytes.len() {
         let next = next_boundary(bytes, cursor, kind);
         match next {
             NextBoundary::Frame(end) => {
                 // Keep a digest of every range, including ranges omitted from the report
-                signature.update([0]);
-                signature.update(cursor.to_be_bytes());
-                signature.update(end.to_be_bytes());
+                if let Some(signature) = &mut signature {
+                    signature.update([0]);
+                    signature.update(cursor.to_be_bytes());
+                    signature.update(end.to_be_bytes());
+                }
                 retain_boundary(&mut result, cursor, end, maximum_frames, budget)?;
                 cursor = end;
             }
             NextBoundary::Incomplete => {
                 result.status = BoundaryStatus::IncompleteTail;
                 result.issue_offset = Some(cursor);
-                signature.update([1]);
-                signature.update(cursor.to_be_bytes());
-                signature.update(bytes.len().to_be_bytes());
+                if let Some(signature) = &mut signature {
+                    signature.update([1]);
+                    signature.update(cursor.to_be_bytes());
+                    signature.update(bytes.len().to_be_bytes());
+                }
                 result.trailing = Some(ByteRange {
                     start: cursor,
                     end: bytes.len(),
@@ -406,9 +392,11 @@ fn extract_one(
             NextBoundary::Invalid => {
                 result.status = BoundaryStatus::InvalidCandidate;
                 result.issue_offset = Some(cursor);
-                signature.update([2]);
-                signature.update(cursor.to_be_bytes());
-                signature.update(bytes.len().to_be_bytes());
+                if let Some(signature) = &mut signature {
+                    signature.update([2]);
+                    signature.update(cursor.to_be_bytes());
+                    signature.update(bytes.len().to_be_bytes());
+                }
                 result.trailing = Some(ByteRange {
                     start: cursor,
                     end: bytes.len(),
@@ -417,13 +405,16 @@ fn extract_one(
             }
         }
     }
-    signature.update([match result.status {
-        BoundaryStatus::Complete => 3,
-        BoundaryStatus::IncompleteTail => 4,
-        BoundaryStatus::InvalidCandidate => 5,
-    }]);
-    signature.update(result.frame_count.to_be_bytes());
-    Ok((result, signature.finalize().into()))
+    let fingerprint = signature.map(|mut signature| {
+        signature.update([match result.status {
+            BoundaryStatus::Complete => 3,
+            BoundaryStatus::IncompleteTail => 4,
+            BoundaryStatus::InvalidCandidate => 5,
+        }]);
+        signature.update(result.frame_count.to_be_bytes());
+        signature.finalize().into()
+    });
+    Ok((result, fingerprint))
 }
 
 fn retain_boundary(
@@ -455,7 +446,7 @@ fn retain_boundary(
     }
     result
         .frames
-        .try_reserve_exact(1)
+        .try_reserve(1)
         .map_err(|_| ProtocolError::AllocationFailed)?;
     result.frames.push(ByteRange { start, end });
     Ok(())
@@ -464,7 +455,7 @@ fn retain_boundary(
 fn retain_alias_membership(
     bytes: &[u8],
     candidates: &[BoundaryCandidate],
-    groups: &mut Vec<AliasGroupWork>,
+    groups: &mut BTreeMap<AliasKey, Vec<AliasBucket>>,
     candidate_index: usize,
     fingerprint: [u8; 32],
 ) -> Result<(), ProtocolError> {
@@ -479,60 +470,49 @@ fn retain_alias_membership(
     };
 
     // Fingerprints narrow lookup; the boundary walk confirms that retained candidates really match
-    let first_equal = groups.partition_point(|group| group.key < key);
-    let mut insertion_index = first_equal;
-    while let Some(group) = groups.get_mut(insertion_index) {
-        if group.key != key {
-            break;
-        }
+    let buckets = groups.entry(key).or_default();
+    for bucket in buckets.iter_mut() {
         let representative = candidates
-            .get(group.representative)
+            .get(bucket.representative)
             .ok_or(ProtocolError::InvalidLimits)?;
         if same_partition(bytes, &representative.kind, &candidate.kind) {
-            if let Some(members) = group.members.as_mut() {
+            if let Some(members) = bucket.members.as_mut() {
                 members
-                    .try_reserve_exact(1)
+                    .try_reserve(1)
                     .map_err(|_| ProtocolError::AllocationFailed)?;
                 members.push(candidate_index);
             } else {
                 let mut members = Vec::new();
                 members
-                    .try_reserve_exact(2)
+                    .try_reserve(2)
                     .map_err(|_| ProtocolError::AllocationFailed)?;
-                members.push(group.representative);
+                members.push(bucket.representative);
                 members.push(candidate_index);
-                group.members = Some(members);
+                bucket.members = Some(members);
             }
             return Ok(());
         }
-        insertion_index = insertion_index
-            .checked_add(1)
-            .ok_or(ProtocolError::InvalidLimits)?;
     }
 
-    groups
-        .try_reserve_exact(1)
+    buckets
+        .try_reserve(1)
         .map_err(|_| ProtocolError::AllocationFailed)?;
-    groups.insert(
-        insertion_index,
-        AliasGroupWork {
-            key,
-            representative: candidate_index,
-            members: None,
-        },
-    );
+    buckets.push(AliasBucket {
+        representative: candidate_index,
+        members: None,
+    });
     Ok(())
 }
 
 fn retain_alias_groups(
-    groups: Vec<AliasGroupWork>,
+    groups: BTreeMap<AliasKey, Vec<AliasBucket>>,
     budget: &mut ReportBudget,
 ) -> Result<(Vec<BoundaryAliasGroup>, usize), ProtocolError> {
     let mut aliases = Vec::new();
     let mut omitted_alias_candidates = 0_usize;
 
-    for group in groups {
-        let Some(candidate_indices) = group.members else {
+    for bucket in groups.into_values().flatten() {
+        let Some(candidate_indices) = bucket.members else {
             continue;
         };
         let index_bytes = candidate_indices
@@ -544,7 +524,7 @@ fn retain_alias_groups(
             .ok_or(ProtocolError::InvalidLimits)?;
         if budget.try_charge(group_bytes) {
             aliases
-                .try_reserve_exact(1)
+                .try_reserve(1)
                 .map_err(|_| ProtocolError::AllocationFailed)?;
             aliases.push(BoundaryAliasGroup { candidate_indices });
         } else {
@@ -612,8 +592,7 @@ struct AliasKey {
     fingerprint: [u8; 32],
 }
 
-struct AliasGroupWork {
-    key: AliasKey,
+struct AliasBucket {
     representative: usize,
     members: Option<Vec<usize>>,
 }

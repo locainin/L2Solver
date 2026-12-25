@@ -29,6 +29,10 @@ pub(super) fn normalized_region_ranges(
     plan: &ObservationPlan,
     coverage: &mut ObservationCoverage,
 ) -> Result<Vec<SampleRange>, ObservationError> {
+    // Always validate caller ranges before dropping oversized region lists
+    for sample_range in &plan.region_ranges {
+        validate_range(sample_range.range)?;
+    }
     if plan.region_ranges.len() > MAX_REGION_RANGES {
         coverage.omitted_region_ranges = plan.region_ranges.len();
         coverage.complete = false;
@@ -40,10 +44,7 @@ pub(super) fn normalized_region_ranges(
             field: "requested region ranges",
         }
     })?;
-    for sample_range in &plan.region_ranges {
-        validate_range(sample_range.range)?;
-        ranges.push(*sample_range);
-    }
+    ranges.extend_from_slice(&plan.region_ranges);
     ranges.sort_unstable();
     ranges.dedup();
     let unique_count = ranges.len();
@@ -125,4 +126,35 @@ pub(super) fn account_unadmitted_region_ranges(
         }
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn oversized_region_range_list_still_rejects_invalid_ranges() {
+        let mut region_ranges = vec![
+            SampleRange {
+                sample: 1,
+                range: ByteRange { start: 0, end: 1 },
+            };
+            MAX_REGION_RANGES
+        ];
+        region_ranges.push(SampleRange {
+            sample: 2,
+            range: ByteRange { start: 3, end: 3 },
+        });
+        let plan = ObservationPlan {
+            region_ranges,
+            limits: ObservationLimits::default(),
+        };
+        let mut coverage = ObservationCoverage::default();
+        assert_eq!(
+            normalized_region_ranges(&plan, &mut coverage),
+            Err(ObservationError::InvalidRange {
+                range: ByteRange { start: 3, end: 3 },
+            })
+        );
+    }
 }

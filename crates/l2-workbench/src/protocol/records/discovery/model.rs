@@ -7,41 +7,12 @@ use std::collections::HashSet;
 #[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
 pub(super) struct CandidateKey {
     records_offset: usize,
-    count: CandidateCountKey,
-    identifier_offset: usize,
-    identifier_width: usize,
-    sequence_offset: usize,
-    sequence_width: usize,
-    sequence_byte_order: CandidateByteOrder,
-    length_offset: usize,
-    length_width: usize,
-    length_byte_order: CandidateByteOrder,
+    count: RecordCount,
+    identifier: ByteField,
+    sequence: IntegerField,
+    length: IntegerField,
     data_offset: usize,
-    length_meaning: CandidateLengthMeaning,
-}
-
-#[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
-enum CandidateCountKey {
-    UntilEnd,
-    Exact(u64),
-    Field {
-        offset: usize,
-        width: usize,
-        byte_order: CandidateByteOrder,
-    },
-}
-
-#[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
-enum CandidateByteOrder {
-    BigEndian,
-    LittleEndian,
-}
-
-#[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
-enum CandidateLengthMeaning {
-    PayloadBytes,
-    WholeRecord,
-    BytesAfterLengthField,
+    length_meaning: RecordLengthMeaning,
 }
 
 /// Caller-selected finite domains for repeated framed records
@@ -173,7 +144,7 @@ impl RecordDiscoveryLimits {
         {
             return Err(RecordDiscoveryError::InvalidLimits);
         }
-        super::super::parse::validate_assembly_limits(self.record_limits)
+        super::super::parse::validate_limits(self.record_limits)
             .map_err(RecordDiscoveryError::RecordOperation)
     }
 }
@@ -281,17 +252,12 @@ pub struct RecordSchemaDiscoveryReport {
 pub(super) const fn candidate_key(schema: &RecordSchema) -> CandidateKey {
     CandidateKey {
         records_offset: schema.records_offset,
-        count: count_key(schema.count),
-        identifier_offset: schema.identifier.offset,
-        identifier_width: schema.identifier.width,
-        sequence_offset: schema.sequence.offset,
-        sequence_width: schema.sequence.width,
-        sequence_byte_order: byte_order_key(schema.sequence.byte_order),
-        length_offset: schema.length.offset,
-        length_width: schema.length.width,
-        length_byte_order: byte_order_key(schema.length.byte_order),
+        count: schema.count,
+        identifier: schema.identifier,
+        sequence: schema.sequence,
+        length: schema.length,
         data_offset: schema.data_offset,
-        length_meaning: length_meaning_key(schema.length_meaning),
+        length_meaning: schema.length_meaning,
     }
 }
 
@@ -307,31 +273,4 @@ pub(super) fn seen_candidate(
         RecordDiscoveryError::RecordOperation(super::super::RecordError::AllocationFailed)
     })?;
     Ok(seen.insert(key))
-}
-
-const fn count_key(value: RecordCount) -> CandidateCountKey {
-    match value {
-        RecordCount::UntilEnd => CandidateCountKey::UntilEnd,
-        RecordCount::Exact { records } => CandidateCountKey::Exact(records),
-        RecordCount::Field { field } => CandidateCountKey::Field {
-            offset: field.offset,
-            width: field.width,
-            byte_order: byte_order_key(field.byte_order),
-        },
-    }
-}
-
-const fn byte_order_key(value: super::super::super::ByteOrder) -> CandidateByteOrder {
-    match value {
-        super::super::super::ByteOrder::BigEndian => CandidateByteOrder::BigEndian,
-        super::super::super::ByteOrder::LittleEndian => CandidateByteOrder::LittleEndian,
-    }
-}
-
-const fn length_meaning_key(value: RecordLengthMeaning) -> CandidateLengthMeaning {
-    match value {
-        RecordLengthMeaning::PayloadBytes => CandidateLengthMeaning::PayloadBytes,
-        RecordLengthMeaning::WholeRecord => CandidateLengthMeaning::WholeRecord,
-        RecordLengthMeaning::BytesAfterLengthField => CandidateLengthMeaning::BytesAfterLengthField,
-    }
 }

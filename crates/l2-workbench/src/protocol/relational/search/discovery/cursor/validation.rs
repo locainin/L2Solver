@@ -18,7 +18,7 @@ use std::collections::BTreeSet;
 pub(super) fn restoration_scratch_bytes<T>(
     prepared: &PreparedSearch,
     payloads: &[LocatorCandidate],
-    search: &SearchState<'_, T>,
+    search: &SearchState<T>,
     position: &Position,
     pre_evaluated_count: usize,
 ) -> Result<u64, RelationalTransformError> {
@@ -120,7 +120,7 @@ pub(super) fn schedule_memory_bytes(seeds: usize, payloads: usize) -> Option<usi
 )]
 pub(super) fn validate_cursor<T>(
     samples: &[RelationalRecordSample<'_>],
-    search: &SearchState<'_, T>,
+    search: &SearchState<T>,
     prepared: &PreparedSearch,
     initial: &[(usize, usize)],
     pre_evaluated: &BTreeSet<CandidateId>,

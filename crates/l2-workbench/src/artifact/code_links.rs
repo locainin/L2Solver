@@ -10,3 +10,4 @@ pub use model::{
     CodeLinkSourceVerification, CodeLinkStatus, MAX_CODE_LINKS, MAX_RUNTIME_MODULE_MAPPINGS,
     RuntimeModuleMap, RuntimeModuleMapping,
 };
+pub(super) use validation::{IndexedRangeMatch, RangeLookupIndex};

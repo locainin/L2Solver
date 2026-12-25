@@ -270,15 +270,6 @@ fn copy_mapping_source(
     Ok(copy)
 }
 
-struct Checkpoint {
-    blobs: usize,
-    nodes: usize,
-    edges: usize,
-    blob_bytes: usize,
-    details_bytes: usize,
-    ranges: usize,
-}
-
 impl Case {
     /// Add literal bytes and any required output-offset receipt as one graph change
     ///
@@ -299,27 +290,8 @@ impl Case {
                 return Err(EvidenceError::InvalidSourceRange);
             }
         }
-        let checkpoint = Checkpoint {
-            blobs: self.blobs.len(),
-            nodes: self.nodes.len(),
-            edges: self.edges.len(),
-            blob_bytes: self.blob_bytes,
-            details_bytes: self.details_bytes,
-            ranges: self.range_count,
-        };
-        let result = self.insert_mapped_bytes(kind, bytes, mappings, details);
-        if result.is_err() {
-            // Remove only this attempted addition, without cloning retained capture bytes
-            for blob in self.blobs.drain(checkpoint.blobs..) {
-                self.blob_index.remove(&blob.id);
-            }
-            self.nodes.truncate(checkpoint.nodes);
-            self.truncate_edges(checkpoint.edges);
-            self.blob_bytes = checkpoint.blob_bytes;
-            self.details_bytes = checkpoint.details_bytes;
-            self.range_count = checkpoint.ranges;
-        }
-        result
+        // Delegate rollback to Case::transaction so CaseMemory leases are restored on error
+        self.transaction(|case| case.insert_mapped_bytes(kind, bytes, mappings, details))
     }
 
     fn insert_mapped_bytes(
@@ -357,5 +329,61 @@ impl Case {
             })?;
         }
         Ok(id)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{evidence::SourceRange, job::MemoryBudget};
+
+    #[test]
+    fn mapped_bytes_rollback_releases_memory_leases() -> Result<(), Box<dyn std::error::Error>> {
+        // Tightly cap evidence memory so primary 4 KiB blob fits, then receipt blob fails admission
+        let tight = MemoryBudget::new(6 * 1024);
+        let mut tight_case = Case::with_memory_budget(&tight)?;
+        let tight_source = tight_case.add_source(
+            "capture.bin",
+            "raw",
+            4096,
+            &crate::sha256(&[1_u8; 4096]),
+            None,
+        )?;
+        let before_snapshot = tight.snapshot()?;
+
+        // Non-zero offset forces a byte_mapping_receipt blob after the primary 4096-byte blob
+        let mappings = vec![ByteMapping {
+            offset: 1,
+            range: SourceRange {
+                source: tight_source,
+                packet: None,
+                offset: 0,
+                length: 4,
+            },
+        }];
+        let err = tight_case
+            .add_mapped_bytes_node("decoded", &[2_u8; 4096], &mappings, json!({}))
+            .err();
+        assert!(matches!(err, Some(EvidenceError::Memory(_))));
+        assert_eq!(tight_case.blobs().len(), 0);
+        assert_eq!(tight_case.nodes().len(), 0);
+        assert!(tight_case.validate().is_ok());
+        let after_first = tight.snapshot()?;
+        // Retained Vec/HashMap capacity stays bounded well below the 4096-byte rolled-back blob
+        assert!(
+            after_first.used_bytes < before_snapshot.used_bytes + 4096,
+            "primary blob memory lease leaked on rollback (before={}, after={})",
+            before_snapshot.used_bytes,
+            after_first.used_bytes
+        );
+
+        // Repeating the failed call must not accumulate any additional memory charge
+        let err_second = tight_case
+            .add_mapped_bytes_node("decoded", &[2_u8; 4096], &mappings, json!({}))
+            .err();
+        assert!(matches!(err_second, Some(EvidenceError::Memory(_))));
+        let after_second = tight.snapshot()?;
+        assert_eq!(after_second.used_bytes, after_first.used_bytes);
+        Ok(())
     }
 }

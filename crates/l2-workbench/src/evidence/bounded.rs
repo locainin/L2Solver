@@ -4,9 +4,7 @@ use serde::{
 };
 use std::{fmt, marker::PhantomData};
 
-pub(super) fn deserialize_vec<'de, D, T, const MAXIMUM: usize>(
-    deserializer: D,
-) -> Result<Vec<T>, D::Error>
+pub fn deserialize_vec<'de, D, T, const MAXIMUM: usize>(deserializer: D) -> Result<Vec<T>, D::Error>
 where
     D: Deserializer<'de>,
     T: Deserialize<'de>,

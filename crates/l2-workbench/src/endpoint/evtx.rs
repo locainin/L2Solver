@@ -223,13 +223,11 @@ fn parse_records(
     let mut offsets = Vec::new();
     let mut cursor = CHUNK_HEADER_SIZE;
     while record_signature_at(chunk, cursor, free_offset)? {
-        let record = parse_record(chunk, chunk_offset, cursor, free_offset, report)?;
-        offsets.push((cursor, record.record_id));
+        let (record_id, record_size) =
+            parse_record(chunk, chunk_offset, cursor, free_offset, report)?;
+        offsets.push((cursor, record_id));
         cursor = cursor
-            .checked_add(
-                usize::try_from(record.source_range.length)
-                    .map_err(|_| error("EVTX record length exceeds the platform limit"))?,
-            )
+            .checked_add(record_size)
             .ok_or_else(|| error("EVTX record offset overflows"))?;
     }
     if cursor < free_offset
@@ -264,7 +262,7 @@ fn parse_record(
     offset: usize,
     free_offset: usize,
     report: &mut EvtxReport,
-) -> Result<EvtxRecordEnvelope, EndpointImportError> {
+) -> Result<(u64, usize), EndpointImportError> {
     let record_size = usize::try_from(read_u32(chunk, offset + 4)?)
         .map_err(|_| error("EVTX record size exceeds the platform limit"))?;
     let end = offset
@@ -284,19 +282,20 @@ fn parse_record(
     let content_length = record_size
         .checked_sub(28)
         .ok_or_else(|| error("EVTX record content length underflows"))?;
-    let record = EvtxRecordEnvelope {
-        record_id: read_u64(chunk, offset + 8)?,
-        filetime_ticks: read_u64(chunk, offset + 16)?,
-        source_range: source_range(&report.source_sha256, record_offset, record_size)?,
-        binxml_range: source_range(&report.source_sha256, record_offset + 24, content_length)?,
-    };
+    let record_id = read_u64(chunk, offset + 8)?;
+    let filetime_ticks = read_u64(chunk, offset + 16)?;
     report.records_seen = report.records_seen.saturating_add(1);
     if report.records.len() < MAX_ENDPOINT_RECORDS {
-        report.records.push(record.clone());
+        report.records.push(EvtxRecordEnvelope {
+            record_id,
+            filetime_ticks,
+            source_range: source_range(&report.source_sha256, record_offset, record_size)?,
+            binxml_range: source_range(&report.source_sha256, record_offset + 24, content_length)?,
+        });
     } else {
         report.omitted_records = report.omitted_records.saturating_add(1);
     }
-    Ok(record)
+    Ok((record_id, record_size))
 }
 
 fn validate_last_record_pointer(

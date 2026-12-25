@@ -129,7 +129,7 @@ fn record_group_work_stopped(
     Ok(())
 }
 
-const fn split_field_check_budget(
+pub(super) const fn split_field_check_budget(
     limits: RecordSchemaProposalLimits,
 ) -> (RecordSchemaProposalLimits, RecordSchemaProposalLimits) {
     let raw = limits.max_field_checks_per_domain / 2 + limits.max_field_checks_per_domain % 2;

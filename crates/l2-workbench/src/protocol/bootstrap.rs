@@ -208,15 +208,17 @@ fn prepare_hypotheses(
     discovery_indices: &[usize],
     limits: ProtocolLimits,
 ) -> Result<HypothesisPlan, ProtocolError> {
-    let (mut hypotheses, mut discovery_omissions) =
-        collect_hypotheses(runs, discovery_indices, limits)?;
+    let mut collected = collect_hypotheses(runs, discovery_indices, limits)?;
     append_fixed_size_hypotheses(
         runs,
         discovery_indices,
         limits,
-        &mut hypotheses,
-        &mut discovery_omissions,
+        &mut collected.hypotheses,
+        &mut collected.seen,
+        &mut collected.omissions,
     )?;
+    let hypotheses = collected.hypotheses;
+    let discovery_omissions = collected.omissions;
     // Keep a small preview of the search plan while reserving most report space for run details
     let hypothesis_report_share = limits.max_report_bytes / HYPOTHESIS_REPORT_SHARE_DIVISOR;
     let retained_hypothesis_count =
@@ -274,6 +276,7 @@ fn append_fixed_size_hypotheses(
     discovery_indices: &[usize],
     limits: ProtocolLimits,
     hypotheses: &mut Vec<FramingKind>,
+    seen: &mut HashSet<FramingKind>,
     omissions: &mut [usize],
 ) -> Result<(), ProtocolError> {
     let Some(first_index) = discovery_indices.first().copied() else {
@@ -290,17 +293,12 @@ fn append_fixed_size_hypotheses(
         sizes.retain(|size| run.bytes.len() / 2 >= *size && run.bytes.len().is_multiple_of(*size));
     }
 
-    let mut seen = HashSet::new();
-    seen.try_reserve(hypotheses.len())
-        .map_err(|_| ProtocolError::AllocationFailed)?;
-    seen.extend(hypotheses.iter().map(FramingKindKey::from));
     let first_omission_slot = omissions
         .get_mut(first_index)
         .ok_or(ProtocolError::InsufficientRuns { count: runs.len() })?;
     for size in sizes {
         let kind = FramingKind::FixedSize { bytes: size };
-        let key = FramingKindKey::from(&kind);
-        if seen.contains(&key) {
+        if seen.contains(&kind) {
             continue;
         }
         if hypotheses.len() == limits.max_candidates {
@@ -314,7 +312,7 @@ fn append_fixed_size_hypotheses(
             .map_err(|_| ProtocolError::AllocationFailed)?;
         seen.try_reserve(1)
             .map_err(|_| ProtocolError::AllocationFailed)?;
-        seen.insert(key);
+        seen.insert(kind.clone());
         hypotheses.push(kind);
     }
     Ok(())
@@ -349,11 +347,17 @@ fn fixed_size_divisors(
     Ok(sizes)
 }
 
+struct CollectedHypotheses {
+    hypotheses: Vec<FramingKind>,
+    seen: HashSet<FramingKind>,
+    omissions: Vec<usize>,
+}
+
 fn collect_hypotheses(
     runs: &[ByteRunSample<'_>],
     discovery_indices: &[usize],
     limits: ProtocolLimits,
-) -> Result<(Vec<FramingKind>, Vec<usize>), ProtocolError> {
+) -> Result<CollectedHypotheses, ProtocolError> {
     let mut hypotheses = Vec::new();
     let mut seen = HashSet::new();
     let mut omissions = Vec::new();
@@ -370,8 +374,7 @@ fn collect_hypotheses(
         let mut omitted_for_run = inferred_omissions;
 
         for candidate in inferred {
-            let key = FramingKindKey::from(&candidate);
-            if seen.contains(&key) {
+            if seen.contains(&candidate) {
                 continue;
             }
             if hypotheses.len() == limits.max_candidates {
@@ -384,7 +387,7 @@ fn collect_hypotheses(
                     .map_err(|_| ProtocolError::AllocationFailed)?;
                 seen.try_reserve(1)
                     .map_err(|_| ProtocolError::AllocationFailed)?;
-                seen.insert(key);
+                seen.insert(candidate.clone());
                 hypotheses.push(candidate);
             }
         }
@@ -397,7 +400,11 @@ fn collect_hypotheses(
     if hypotheses.is_empty() {
         return Err(ProtocolError::NoFramingCandidates);
     }
-    Ok((hypotheses, omissions))
+    Ok(CollectedHypotheses {
+        hypotheses,
+        seen,
+        omissions,
+    })
 }
 
 fn materialize_runs(
@@ -632,54 +639,4 @@ fn limits_for_one_report(
         .ok_or(ProtocolError::InvalidLimits)?;
     limits.max_report_bytes = per_run_report_bytes.max(1);
     Ok(limits)
-}
-
-#[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
-enum FramingKindKey {
-    Delimiter(u8),
-    FixedSize(usize),
-    LengthPrefix {
-        offset: usize,
-        width: usize,
-        byte_order: ByteOrderKey,
-        meaning: LengthMeaningKey,
-    },
-}
-
-#[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
-enum ByteOrderKey {
-    BigEndian,
-    LittleEndian,
-}
-
-#[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
-enum LengthMeaningKey {
-    WholeMessage,
-    BytesAfterField,
-}
-
-impl From<&FramingKind> for FramingKindKey {
-    fn from(kind: &FramingKind) -> Self {
-        match kind {
-            FramingKind::Delimiter { byte } => Self::Delimiter(*byte),
-            FramingKind::FixedSize { bytes } => Self::FixedSize(*bytes),
-            FramingKind::LengthPrefix {
-                offset,
-                width,
-                byte_order,
-                meaning,
-            } => Self::LengthPrefix {
-                offset: *offset,
-                width: *width,
-                byte_order: match byte_order {
-                    super::ByteOrder::BigEndian => ByteOrderKey::BigEndian,
-                    super::ByteOrder::LittleEndian => ByteOrderKey::LittleEndian,
-                },
-                meaning: match meaning {
-                    super::LengthMeaning::WholeMessage => LengthMeaningKey::WholeMessage,
-                    super::LengthMeaning::BytesAfterField => LengthMeaningKey::BytesAfterField,
-                },
-            },
-        }
-    }
 }

@@ -27,7 +27,7 @@ impl StreamMessageParser {
                 .start
                 .checked_add(pending.bytes.len())
                 .ok_or(ProtocolError::StreamOffsetOverflow)?;
-            let origin_count = self.map_sources(pending.start, end)?.len();
+            let origin_count = self.count_sources(pending.start, end)?;
             for _ in &self.candidates {
                 tail_count = checked_count(tail_count, maximum)?;
                 tail_metadata = add_storage(
@@ -52,7 +52,7 @@ impl StreamMessageParser {
                     .buffer_start
                     .checked_add(candidate.buffer.len())
                     .ok_or(ProtocolError::StreamOffsetOverflow)?;
-                let origin_count = self.map_sources(candidate.buffer_start, end)?.len();
+                let origin_count = self.count_sources(candidate.buffer_start, end)?;
                 tail_count = checked_count(tail_count, maximum)?;
                 tail_metadata = add_storage(
                     tail_metadata,

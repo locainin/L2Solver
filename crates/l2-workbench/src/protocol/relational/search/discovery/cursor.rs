@@ -1,14 +1,14 @@
 //! Candidate-boundary continuation for across-session relational searches
 
 use super::{
-    CandidateId, CandidateParameters, INITIAL_RANK_ORDERED_PAIR_WINDOW, LocatorCandidate,
-    LocatorPair, LocatorPairSchedule, PairStreamRow, PayloadFamilyIndex, PayloadHeaderGroup,
-    PayloadRankGroup, PreparedSearch, RankedLocatorFamily, RankedPairEntry, RankedPayloadLocator,
-    RelationalAppliedOutput, RelationalCandidateEvaluation, RelationalCandidateEvaluationReport,
-    RelationalCandidateOutputs, RelationalEvaluationError, RelationalFit, RelationalFitStatus,
-    RelationalOperationTemplate, RelationalRecordSample, RelationalReplayHistory,
-    RelationalSessionId, RelationalSha256CounterXor, RelationalTransformCandidate,
-    RelationalTransformError, RelationalTransformEvaluationContext,
+    CandidateId, CandidateOutcome, CandidateParameters, INITIAL_RANK_ORDERED_PAIR_WINDOW,
+    LocatorCandidate, LocatorPair, LocatorPairSchedule, PairStreamRow, PayloadFamilyIndex,
+    PayloadHeaderGroup, PayloadRankGroup, PreparedSearch, RankedLocatorFamily, RankedPairEntry,
+    RankedPayloadLocator, RelationalAppliedOutput, RelationalCandidateEvaluation,
+    RelationalCandidateEvaluationReport, RelationalCandidateOutputs, RelationalEvaluationError,
+    RelationalFit, RelationalFitStatus, RelationalOperationTemplate, RelationalRecordSample,
+    RelationalReplayHistory, RelationalSessionId, RelationalSha256CounterXor,
+    RelationalTransformCandidate, RelationalTransformError, RelationalTransformEvaluationContext,
     RelationalTransformEvaluationOptions, RelationalTransformPlan, RelationalTransformRule,
     RelationalTransformStatus, RetainedCandidate, RetentionMode, SearchContext, SearchSettings,
     SearchState, SeedHeaderGroup, SeedRankGroup, SessionGroup, build_report, candidate_parameters,
@@ -46,7 +46,7 @@ pub use partition::{
 pub struct RelationalSearchCursor<T> {
     identity: [u8; 32],
     session_id: u64,
-    search: SearchState<'static, T>,
+    search: SearchState<T>,
     prepared: PreparedSearch,
     schedule: Option<LocatorPairSchedule>,
     initial_pairs: Vec<(usize, usize)>,
@@ -488,48 +488,10 @@ fn identity(
     Ok(writer.finalize())
 }
 
-macro_rules! move_search {
-    ($old:expr, $candidates:expr, $history:expr) => {{
-        let old = $old;
-        SearchState {
-            candidates: $candidates,
-            history: $history,
-            candidates_examined: old.candidates_examined,
-            history_reused_rejections: old.history_reused_rejections,
-            history_reused_published: old.history_reused_published,
-            history_recording_omissions: old.history_recording_omissions,
-            equivalent_candidate_aliases: old.equivalent_candidate_aliases,
-            omitted_candidates: old.omitted_candidates,
-            omitted_candidates_exact: old.omitted_candidates_exact,
-            work_bytes: old.work_bytes,
-            search_exhaustive: old.search_exhaustive,
-            search_limit: old.search_limit,
-            search_limits: old.search_limits,
-            locator_candidates_examined: old.locator_candidates_examined,
-            prefix_probe_hypotheses_examined: old.prefix_probe_hypotheses_examined,
-            prefix_probes_examined: old.prefix_probes_examined,
-            prefix_probe_cache_reuses: old.prefix_probe_cache_reuses,
-            prefix_probe_candidates_with_novelty: old.prefix_probe_candidates_with_novelty,
-            prefix_probe_work_bytes: old.prefix_probe_work_bytes,
-            prefix_probe_complete: old.prefix_probe_complete,
-            output_bytes_retained: old.output_bytes_retained,
-            output_capture_omissions: old.output_capture_omissions,
-        }
-    }};
-}
-
 mod checkpoint;
 pub(super) use checkpoint::deserialize_candidate;
 mod output_codec;
 pub(super) use output_codec::deserialize_outputs;
-
-fn attach_history<'h, T>(
-    mut search: SearchState<'_, T>,
-    history: Option<&'h mut RelationalReplayHistory>,
-) -> SearchState<'h, T> {
-    let candidates = std::mem::take(&mut search.candidates);
-    move_search!(search, candidates, history)
-}
 
 fn history_identity(
     history: Option<&RelationalReplayHistory>,
@@ -562,7 +524,8 @@ struct StepBounds {
 )]
 fn drive<T, E, F>(
     context: &SearchContext<'_, '_>,
-    search: &mut SearchState<'_, T>,
+    search: &mut SearchState<T>,
+    mut history: Option<&mut RelationalReplayHistory>,
     initial: &[(usize, usize)],
     pre_evaluated: &BTreeSet<CandidateId>,
     position: &mut Position,
@@ -687,13 +650,15 @@ where
                 let pair = context
                     .locator_pair(current.seed, current.payload)
                     .ok_or(invalid_cursor())?;
-                if !context.try_candidate(
+                if context.try_candidate(
                     search,
+                    history.as_deref_mut(),
                     pair.seed_locator,
                     pair.payload_locator,
                     parameters,
                     evaluator,
-                )? {
+                )? != CandidateOutcome::Continue
+                {
                     return Ok(true);
                 }
             }

@@ -48,8 +48,9 @@ fn accept_client(
     loop {
         remaining(deadline)?;
         match listener.accept() {
-            Ok((server, _)) if server.peer_addr()? == client_address => return Ok(server),
+            Ok((server, peer)) if peer == client_address => return Ok(server),
             Ok(_) => {}
+            Err(error) if error.kind() == io::ErrorKind::Interrupted => {}
             Err(error) if error.kind() == io::ErrorKind::WouldBlock => {
                 thread::sleep(POLL_INTERVAL);
             }
@@ -71,6 +72,7 @@ fn pump_bytes(
     let mut sent = 0;
     let mut write_closed = false;
     let mut server_closed = false;
+    let mut chunk = [0_u8; RECEIVE_CHUNK_BYTES];
     while !server_closed {
         remaining(deadline)?;
         let mut progressed = false;
@@ -91,7 +93,11 @@ fn pump_bytes(
                         .ok_or_else(|| io::Error::other("loopback send length overflow"))?;
                     progressed = true;
                 }
-                Err(error) if error.kind() == io::ErrorKind::WouldBlock => {}
+                Err(error)
+                    if matches!(
+                        error.kind(),
+                        io::ErrorKind::WouldBlock | io::ErrorKind::Interrupted
+                    ) => {}
                 Err(error) => return Err(error),
             }
         } else if !write_closed {
@@ -100,7 +106,6 @@ fn pump_bytes(
             progressed = true;
         }
 
-        let mut chunk = [0_u8; RECEIVE_CHUNK_BYTES];
         match server.read(&mut chunk) {
             Ok(0) => server_closed = true,
             Ok(length) => {
@@ -111,7 +116,11 @@ fn pump_bytes(
                 );
                 progressed = true;
             }
-            Err(error) if error.kind() == io::ErrorKind::WouldBlock => {}
+            Err(error)
+                if matches!(
+                    error.kind(),
+                    io::ErrorKind::WouldBlock | io::ErrorKind::Interrupted
+                ) => {}
             Err(error) => return Err(error),
         }
         if !progressed {

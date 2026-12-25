@@ -7,7 +7,7 @@ use super::catalogue::{
 use super::model::{
     FileSignatureCatalogue, FileSignatureMatch, FileSignatureMatchKind, FileSignatureReport,
 };
-use crate::artifact::FileRange;
+use crate::artifact::{FileRange, bytes::hex_digit};
 
 const EXACT_INTERPRETATION: &str = "The bytes match a published signature at its declared offset and support a format candidate; this does not prove a complete object, structural validity, delivery, execution, or malicious intent";
 const AMBIGUOUS_INTERPRETATION: &str = "The bytes match a shared or container signature at its declared offset and support a candidate; this does not prove an application subtype, complete object, structural validity, delivery, execution, or malicious intent";
@@ -272,11 +272,4 @@ fn hex_bytes(bytes: impl Iterator<Item = Option<u8>>) -> impl Iterator<Item = u8
             .into_iter()
             .flatten()
     })
-}
-
-const fn hex_digit(nibble: u8) -> u8 {
-    match nibble {
-        0..=9 => b'0' + nibble,
-        _ => b'a' + nibble - 10,
-    }
 }

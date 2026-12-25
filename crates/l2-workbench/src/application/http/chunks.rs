@@ -212,13 +212,8 @@ fn parse_chunk_size(line: &[u8]) -> Option<usize> {
     if digits.is_empty() || !valid_chunk_extension(line.get(size_end..)?) {
         return None;
     }
-    digits.iter().try_fold(0_usize, |value, digit| {
-        let nibble = match digit {
-            b'0'..=b'9' => usize::from(digit - b'0'),
-            b'a'..=b'f' => usize::from(digit - b'a' + 10),
-            b'A'..=b'F' => usize::from(digit - b'A' + 10),
-            _ => return None,
-        };
+    digits.iter().try_fold(0_usize, |value, &digit| {
+        let nibble = usize::from(crate::hex::decode_nibble(digit)?);
         value.checked_mul(16)?.checked_add(nibble)
     })
 }

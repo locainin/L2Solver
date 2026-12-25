@@ -24,13 +24,15 @@ fn findings(report: &Value) -> Result<&[Value], Box<dyn Error>> {
         .ok_or_else(|| "pattern report has no findings array".into())
 }
 
+// An incomplete NetBIOS-framed SMB2 header produces one bounded timestamp finding
+const TRUNCATED_SMB2_FRAME: [u8; 8] = [0, 0, 0, 5, 0xfe, b'S', b'M', b'B'];
+
 fn smb_case(count: usize) -> Result<Case, Box<dyn Error>> {
     let mut case = Case::new();
     for _ in 0..count {
-        // An incomplete generic NetBIOS frame produces one bounded timestamp finding
         case.add_bytes_node(
             "tcp_byte_run",
-            &[0, 0, 0, 1],
+            &TRUNCATED_SMB2_FRAME,
             Vec::new(),
             json!({"start_known": true}),
         )?;
@@ -134,7 +136,7 @@ fn timestamp_budget_findings_category_filtering() -> Result<(), Box<dyn Error>> 
     }
     let selected = case.add_bytes_node(
         "tcp_byte_run",
-        &[0, 0, 0, 1],
+        &TRUNCATED_SMB2_FRAME,
         Vec::new(),
         json!({"start_known": true}),
     )?;
@@ -286,8 +288,14 @@ fn pattern_largest_not_findings_vector() -> Result<(), Box<dyn Error>> {
 #[test]
 fn pattern_byte_findings_oversized_finding() -> Result<(), Box<dyn Error>> {
     let mut case = Case::new();
-    let bytes = [0, 0, 0, 1];
-    let source = case.add_source("generic.bin", "file", 4, &sha256(&bytes), None)?;
+    let bytes = TRUNCATED_SMB2_FRAME;
+    let source = case.add_source(
+        "generic.bin",
+        "file",
+        u64::try_from(bytes.len())?,
+        &sha256(&bytes),
+        None,
+    )?;
     case.add_bytes_node(
         "tcp_byte_run",
         &bytes,
@@ -295,7 +303,7 @@ fn pattern_byte_findings_oversized_finding() -> Result<(), Box<dyn Error>> {
             source,
             packet: None,
             offset: 0,
-            length: 4,
+            length: u64::try_from(bytes.len())?,
         }],
         json!({"start_known": true}),
     )?;

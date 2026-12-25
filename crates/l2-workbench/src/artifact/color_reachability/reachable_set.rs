@@ -119,23 +119,15 @@ impl ReachableRgbSet {
             });
         }
         colors.resize(REACHABLE_RGB_SET_BYTES, 0);
-        let mut unique_color_count = 0_usize;
-
-        // The input index encodes the full Y, Cb, and Cr Cartesian product
-        for input in 0..TOTAL_YCBCR_INPUTS {
-            let y = u8::try_from((input >> 16) & 0xff)
-                .map_err(|_| RgbReachabilityError::InvalidImageData)?;
-            let cb = u8::try_from((input >> 8) & 0xff)
-                .map_err(|_| RgbReachabilityError::InvalidImageData)?;
-            let cr =
-                u8::try_from(input & 0xff).map_err(|_| RgbReachabilityError::InvalidImageData)?;
-            let color = model.convert(y, cb, cr);
-            if mark_color(&mut colors, color)? {
-                unique_color_count = unique_color_count
-                    .checked_add(1)
-                    .ok_or(RgbReachabilityError::InvalidImageData)?;
-            }
-        }
+        populate_reachable_bitmap(model, &mut colors)?;
+        let unique_color_count = colors
+            .iter()
+            .try_fold(0_usize, |total, byte| {
+                usize::try_from(byte.count_ones())
+                    .ok()
+                    .and_then(|bits| total.checked_add(bits))
+            })
+            .ok_or(RgbReachabilityError::InvalidImageData)?;
 
         Ok(Self {
             model,
@@ -172,13 +164,59 @@ impl ReachableRgbSet {
     }
 }
 
-fn mark_color(bitmap: &mut [u8], color: RgbColor) -> Result<bool, RgbReachabilityError> {
-    let bit = color.bitmap_index();
-    let mask = 1_u8 << (bit % 8);
-    let byte = bitmap
-        .get_mut(bit / 8)
-        .ok_or(RgbReachabilityError::InvalidImageData)?;
-    let was_unmarked = *byte & mask == 0;
-    *byte |= mask;
-    Ok(was_unmarked)
+fn populate_reachable_bitmap(
+    model: FixedPointYcbcrModel,
+    bitmap: &mut [u8],
+) -> Result<(), RgbReachabilityError> {
+    let coefficients = model.coefficients();
+    let chroma_offset = i64::from(model.chroma_offset());
+    let y_coeff = i64::from(coefficients.y);
+    let red_cr_coeff = i64::from(coefficients.red_cr);
+    let blue_green_coeff = i64::from(coefficients.green_cb);
+    let red_green_coeff = i64::from(coefficients.green_cr);
+    let blue_cb_coeff = i64::from(coefficients.blue_cb);
+    let rounding_bias = i64::from(model.rounding_bias());
+    let shift = u32::from(model.fractional_bits());
+
+    // Precompute chroma-only products so the 16.7M inner loop performs one add and shift
+    let red_cr_terms = core::array::from_fn::<_, 256, _>(|cr| {
+        (i64::try_from(cr).unwrap_or(0) - chroma_offset) * red_cr_coeff
+    });
+    let red_green_terms = core::array::from_fn::<_, 256, _>(|cr| {
+        (i64::try_from(cr).unwrap_or(0) - chroma_offset) * red_green_coeff
+    });
+    let blue_green_terms = core::array::from_fn::<_, 256, _>(|cb| {
+        (i64::try_from(cb).unwrap_or(0) - chroma_offset) * blue_green_coeff
+    });
+    let blue_cb_terms = core::array::from_fn::<_, 256, _>(|cb| {
+        (i64::try_from(cb).unwrap_or(0) - chroma_offset) * blue_cb_coeff
+    });
+
+    for y in 0..=u8::MAX {
+        let y_base = i64::from(y) * y_coeff + rounding_bias;
+        // Red depends only on Y and Cr; pre-shift into the bitmap byte index layout
+        let red_bytes = core::array::from_fn::<_, 256, _>(|cr| {
+            let red_term = red_cr_terms.get(cr).copied().unwrap_or(0);
+            usize::from(clamp_channel((y_base + red_term) >> shift)) << 13
+        });
+        for (&green_cb, &blue_cb) in blue_green_terms.iter().zip(&blue_cb_terms) {
+            let blue = usize::from(clamp_channel((y_base + blue_cb) >> shift));
+            let blue_byte = blue >> 3;
+            let blue_mask = 1_u8 << (blue & 7);
+            let green_y_cb = y_base + green_cb;
+            for (&red_byte, &green_cr) in red_bytes.iter().zip(&red_green_terms) {
+                let green = usize::from(clamp_channel((green_y_cb + green_cr) >> shift));
+                let byte_index = red_byte | (green << 5) | blue_byte;
+                let slot = bitmap
+                    .get_mut(byte_index)
+                    .ok_or(RgbReachabilityError::InvalidImageData)?;
+                *slot |= blue_mask;
+            }
+        }
+    }
+    Ok(())
+}
+
+fn clamp_channel(value: i64) -> u8 {
+    u8::try_from(value.clamp(0, i64::from(u8::MAX))).unwrap_or(0)
 }

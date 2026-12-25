@@ -94,7 +94,7 @@ fn build_report(evidence: WorkflowEvidence<'_>) -> Result<WorkflowReport, Workfl
     let discovery_sessions = discovery.iter().copied().collect();
     let heldout_sessions = holdout.iter().copied().collect();
     let holdout_basis = has_eligible_sessions.then_some(HoldoutBasis::CompleteSessions);
-    let effective_plan_sha256 = crate::sha256(&serde_json::to_vec(plan)?);
+    let effective_plan_sha256 = crate::hashing::sha256_json(plan)?;
     // One budget covers discovery transformations, held-out checks, and retained report rows
     let mut budget = WorkflowBudget::new(limits);
     let search_output =

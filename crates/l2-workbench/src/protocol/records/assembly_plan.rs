@@ -4,7 +4,7 @@ use super::{
         AssemblyPlanBudget, PhysicalPart, PreparedGroup, RecordMetadataInput,
         finish_receipt_identity, materialize_layout, prepare_record_groups,
     },
-    parse::{validate_assembly_limits, validate_schema},
+    parse::{validate_limits, validate_schema},
 };
 use std::{
     collections::{HashMap, HashSet},
@@ -195,7 +195,7 @@ impl RecordAssemblyPlan {
                 compiler.add_model(model, None)?;
             }
         }
-        compiler.finish(input_count, &mut control)
+        Ok(compiler.finish(input_count))
     }
 
     /// Return the number of semantic interpretations in the plan
@@ -420,6 +420,7 @@ const fn minimum_model_bytes(input_count: usize) -> usize {
 
 struct PlanCompiler {
     maximum_retained_bytes: usize,
+    retained_bytes: usize,
     compiler_workspace_bytes: usize,
     shared_inputs: Vec<SharedInputExpectation>,
     compiled_models: Vec<CompiledModel>,
@@ -433,6 +434,7 @@ impl PlanCompiler {
     fn new(model_count: usize, maximum_retained_bytes: usize) -> Self {
         Self {
             maximum_retained_bytes,
+            retained_bytes: std::mem::size_of::<RecordAssemblyPlan>(),
             compiler_workspace_bytes: 0,
             shared_inputs: Vec::new(),
             compiled_models: Vec::new(),
@@ -449,17 +451,17 @@ impl PlanCompiler {
     fn add_model(
         &mut self,
         model: RecordAssemblyHeaderModel,
-        mut control: Option<&mut dyn FnMut(usize) -> Result<(), RecordError>>,
+        control: Option<&mut dyn FnMut(usize) -> Result<(), RecordError>>,
     ) -> Result<(), RecordError> {
         let RecordAssemblyHeaderModel {
             schema,
             limits,
             templates,
         } = model;
-        validate_assembly_limits(limits)?;
+        validate_limits(limits)?;
         validate_schema(&schema, limits)?;
         let base_bytes = self
-            .current_retained_bytes(&mut control)?
+            .retained_bytes
             .saturating_add(self.compiler_workspace_bytes)
             .saturating_add(minimum_model_bytes(templates.len()));
         let mut budget = AssemblyPlanBudget::new(base_bytes, self.maximum_retained_bytes, control)?;
@@ -469,6 +471,7 @@ impl PlanCompiler {
             &mut self.shared_input_lookup,
             &frames,
             &mut budget,
+            &mut self.retained_bytes,
             &mut self.compiler_workspace_bytes,
         )?;
 
@@ -481,6 +484,17 @@ impl PlanCompiler {
         )?;
         let compiled_inputs = compile_inputs(&frames, &self.shared_input_lookup, &mut budget)?;
         let compiled_groups = self.compile_groups(prepared.groups, &frames, &mut budget)?;
+        let model_bytes = std::mem::size_of::<CompiledModel>()
+            .saturating_add(
+                compiled_inputs
+                    .len()
+                    .saturating_mul(std::mem::size_of::<CompiledInput>()),
+            )
+            .saturating_add(compiled_groups.iter().fold(0_usize, |total, group| {
+                total
+                    .saturating_add(std::mem::size_of::<CompiledGroup>())
+                    .saturating_add(receipt_retained_bytes(&group.receipt))
+            }));
         self.compiled_models
             .try_reserve(1)
             .map_err(|_| RecordError::AllocationFailed)?;
@@ -490,6 +504,7 @@ impl PlanCompiler {
             inputs: compiled_inputs,
             groups: compiled_groups,
         });
+        self.retained_bytes = self.retained_bytes.saturating_add(model_bytes);
         Ok(())
     }
 
@@ -515,47 +530,83 @@ impl PlanCompiler {
                 output_length,
             } = group;
             let layout = globalize_layout(layout, frames, budget)?;
-            let layout_id = intern_layout(
-                layout,
-                output_length,
-                &mut self.layouts,
-                &mut self.layout_buckets,
-                &mut self.stats.layout_reuses,
-                budget,
-                &mut self.compiler_workspace_bytes,
-            )?;
+            let layout_id = self.intern_layout(layout, output_length, budget)?;
             compiled.push(CompiledGroup { receipt, layout_id });
             self.stats.groups = self.stats.groups.saturating_add(1);
         }
         Ok(compiled)
     }
 
-    fn current_retained_bytes(
-        &self,
-        control: &mut Option<&mut dyn FnMut(usize) -> Result<(), RecordError>>,
+    fn intern_layout(
+        &mut self,
+        parts: Vec<PhysicalPart>,
+        output_length: usize,
+        budget: &mut AssemblyPlanBudget,
     ) -> Result<usize, RecordError> {
-        retained_plan_bytes(
-            &self.shared_inputs,
-            &self.compiled_models,
-            &self.layouts,
-            control,
-        )
+        let parts_bytes = parts
+            .len()
+            .saturating_mul(std::mem::size_of::<PhysicalPart>());
+        budget.checkpoint(parts_bytes)?;
+        let hash = layout_hash(&parts);
+        if let Some(layout_ids) = self.layout_buckets.get(&hash)
+            && let Some(layout_id) = layout_ids.iter().copied().find(|layout_id| {
+                self.layouts
+                    .get(*layout_id)
+                    .is_some_and(|layout| layout.parts == parts)
+            })
+        {
+            self.stats.layout_reuses = self.stats.layout_reuses.saturating_add(1);
+            return Ok(layout_id);
+        }
+        let layout_id = self.layouts.len();
+        let new_bucket = !self.layout_buckets.contains_key(&hash);
+        let bucket_workspace_bytes = std::mem::size_of::<usize>().saturating_add(if new_bucket {
+            std::mem::size_of::<(u64, Vec<usize>)>()
+                .saturating_add(4_usize.saturating_mul(std::mem::size_of::<usize>()))
+        } else {
+            0
+        });
+        // The layout enters the final plan; the bucket storage stays in the compiler
+        let bucket_bytes =
+            std::mem::size_of::<PhysicalLayout>().saturating_add(bucket_workspace_bytes);
+        budget.charge_workspace(bucket_bytes)?;
+        if new_bucket {
+            self.layout_buckets
+                .try_reserve(1)
+                .map_err(|_| RecordError::AllocationFailed)?;
+        }
+        let bucket = self.layout_buckets.entry(hash).or_default();
+        bucket
+            .try_reserve(1)
+            .map_err(|_| RecordError::AllocationFailed)?;
+        self.layouts
+            .try_reserve(1)
+            .map_err(|_| RecordError::AllocationFailed)?;
+        bucket.push(layout_id);
+        self.layouts.push(PhysicalLayout {
+            parts,
+            output_length,
+        });
+        self.retained_bytes = self
+            .retained_bytes
+            .saturating_add(std::mem::size_of::<PhysicalLayout>())
+            .saturating_add(parts_bytes);
+        self.compiler_workspace_bytes = self
+            .compiler_workspace_bytes
+            .saturating_add(bucket_workspace_bytes);
+        Ok(layout_id)
     }
 
-    fn finish(
-        mut self,
-        input_count: usize,
-        control: &mut Option<&mut dyn FnMut(usize) -> Result<(), RecordError>>,
-    ) -> Result<RecordAssemblyPlan, RecordError> {
+    fn finish(mut self, input_count: usize) -> RecordAssemblyPlan {
         self.stats.layouts = self.layouts.len();
-        self.stats.retained_bytes = self.current_retained_bytes(control)?;
-        Ok(RecordAssemblyPlan {
+        self.stats.retained_bytes = self.retained_bytes;
+        RecordAssemblyPlan {
             input_count,
             inputs: self.shared_inputs,
             models: self.compiled_models,
             layouts: self.layouts,
             stats: self.stats,
-        })
+        }
     }
 }
 
@@ -678,6 +729,7 @@ fn update_shared_expectations(
     shared_lookup: &mut HashMap<usize, usize>,
     frames: &[IndexedTemplate],
     budget: &mut AssemblyPlanBudget,
+    retained_bytes: &mut usize,
     compiler_workspace_bytes: &mut usize,
 ) -> Result<(), RecordError> {
     for frame in frames {
@@ -717,6 +769,7 @@ fn update_shared_expectations(
                 expected.preserved_prefix = try_clone_bytes(&frame.preserved_header, budget)?;
                 budget.release_workspace(frame.preserved_header.len());
                 budget.retain(additional)?;
+                *retained_bytes = (*retained_bytes).saturating_add(additional);
             }
         } else {
             let additional = std::mem::size_of::<SharedInputExpectation>()
@@ -740,6 +793,7 @@ fn update_shared_expectations(
                 length: frame.input_length,
                 preserved_prefix: try_clone_bytes(&frame.preserved_header, budget)?,
             });
+            *retained_bytes = (*retained_bytes).saturating_add(additional);
             if shared_lookup.insert(global_index, shared_index).is_some() {
                 return Err(RecordError::InvalidReport);
             }
@@ -761,63 +815,6 @@ fn globalize_layout(
             .global_input_index;
     }
     Ok(layout)
-}
-
-fn intern_layout(
-    parts: Vec<PhysicalPart>,
-    output_length: usize,
-    layouts: &mut Vec<PhysicalLayout>,
-    buckets: &mut HashMap<u64, Vec<usize>>,
-    layout_reuses: &mut usize,
-    budget: &mut AssemblyPlanBudget,
-    compiler_workspace_bytes: &mut usize,
-) -> Result<usize, RecordError> {
-    budget.checkpoint(
-        parts
-            .len()
-            .saturating_mul(std::mem::size_of::<PhysicalPart>()),
-    )?;
-    let hash = layout_hash(&parts);
-    if let Some(layout_ids) = buckets.get(&hash)
-        && let Some(layout_id) = layout_ids.iter().copied().find(|layout_id| {
-            layouts
-                .get(*layout_id)
-                .is_some_and(|layout| layout.parts == parts)
-        })
-    {
-        *layout_reuses = layout_reuses.saturating_add(1);
-        return Ok(layout_id);
-    }
-    let layout_id = layouts.len();
-    let new_bucket = !buckets.contains_key(&hash);
-    let bucket_workspace_bytes = std::mem::size_of::<usize>().saturating_add(if new_bucket {
-        std::mem::size_of::<(u64, Vec<usize>)>()
-            .saturating_add(4_usize.saturating_mul(std::mem::size_of::<usize>()))
-    } else {
-        0
-    });
-    // The layout enters the final plan; the bucket storage stays in the compiler
-    let bucket_bytes = std::mem::size_of::<PhysicalLayout>().saturating_add(bucket_workspace_bytes);
-    budget.charge_workspace(bucket_bytes)?;
-    if new_bucket {
-        buckets
-            .try_reserve(1)
-            .map_err(|_| RecordError::AllocationFailed)?;
-    }
-    let bucket = buckets.entry(hash).or_default();
-    bucket
-        .try_reserve(1)
-        .map_err(|_| RecordError::AllocationFailed)?;
-    layouts
-        .try_reserve(1)
-        .map_err(|_| RecordError::AllocationFailed)?;
-    bucket.push(layout_id);
-    layouts.push(PhysicalLayout {
-        parts,
-        output_length,
-    });
-    *compiler_workspace_bytes = (*compiler_workspace_bytes).saturating_add(bucket_workspace_bytes);
-    Ok(layout_id)
 }
 
 fn layout_hash(layout: &[PhysicalPart]) -> u64 {
@@ -877,66 +874,6 @@ fn model_status(
         }
     }
     Ok((RecordAssemblyModelStatus::Ready, checks))
-}
-
-fn retained_plan_bytes(
-    inputs: &[SharedInputExpectation],
-    models: &[CompiledModel],
-    layouts: &[PhysicalLayout],
-    control: &mut Option<&mut dyn FnMut(usize) -> Result<(), RecordError>>,
-) -> Result<usize, RecordError> {
-    // The size scan reads metadata and lengths without reading stored header contents
-    let mut input_bytes = 0_usize;
-    for input in inputs {
-        if let Some(control) = control.as_deref_mut() {
-            control(std::mem::size_of::<SharedInputExpectation>())?;
-        }
-        input_bytes = input_bytes
-            .saturating_add(std::mem::size_of::<SharedInputExpectation>())
-            .saturating_add(input.preserved_prefix.len());
-    }
-    let mut model_bytes = 0_usize;
-    for model in models {
-        if let Some(control) = control.as_deref_mut() {
-            control(std::mem::size_of::<CompiledModel>())?;
-        }
-        let mut groups = 0_usize;
-        for group in &model.groups {
-            if let Some(control) = control.as_deref_mut() {
-                control(std::mem::size_of::<CompiledGroup>())?;
-            }
-            groups = groups
-                .saturating_add(std::mem::size_of::<CompiledGroup>())
-                .saturating_add(receipt_retained_bytes(&group.receipt));
-        }
-        model_bytes = model_bytes
-            .saturating_add(std::mem::size_of::<CompiledModel>())
-            .saturating_add(
-                model
-                    .inputs
-                    .len()
-                    .saturating_mul(std::mem::size_of::<CompiledInput>()),
-            )
-            .saturating_add(groups);
-    }
-    let mut layout_bytes = 0_usize;
-    for layout in layouts {
-        if let Some(control) = control.as_deref_mut() {
-            control(std::mem::size_of::<PhysicalLayout>())?;
-        }
-        layout_bytes = layout_bytes
-            .saturating_add(std::mem::size_of::<PhysicalLayout>())
-            .saturating_add(
-                layout
-                    .parts
-                    .len()
-                    .saturating_mul(std::mem::size_of::<PhysicalPart>()),
-            );
-    }
-    Ok(std::mem::size_of::<RecordAssemblyPlan>()
-        .saturating_add(input_bytes)
-        .saturating_add(model_bytes)
-        .saturating_add(layout_bytes))
 }
 
 const fn receipt_retained_bytes(receipt: &RecordGroupReceipt) -> usize {
