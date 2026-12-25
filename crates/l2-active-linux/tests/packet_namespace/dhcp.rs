@@ -1,5 +1,3 @@
-#![cfg(target_os = "linux")]
-
 use l2_active::{
     ActiveLink, Limits, StopReason,
     dhcp::{DhcpProbe, DhcpStatus},
@@ -15,14 +13,13 @@ use std::{
     time::{Duration, Instant},
 };
 
-#[path = "support/probe_fixture.rs"]
-mod support;
+use crate::probe_fixture as support;
 
-const PARENT_TEST: &str = "owned_veth_carries_one_typed_discover_and_correlated_offer";
+const PARENT_TEST: &str = "dhcp::owned_veth_carries_one_typed_discover_and_correlated_offer";
 
 #[test]
 fn owned_veth_carries_one_typed_discover_and_correlated_offer() -> Result<(), Box<dyn Error>> {
-    if support::child_mode::selected(PARENT_TEST)? {
+    if support::selected(PARENT_TEST)? {
         return owned_namespace_child_performs_one_dhcp_discover();
     }
     support::run_fixture(

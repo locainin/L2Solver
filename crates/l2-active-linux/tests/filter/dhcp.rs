@@ -18,7 +18,7 @@ fn server_program() -> std::io::Result<Vec<rscap::filter::BpfInstruction>> {
             program,
             68,
             67,
-            Some((0x1234_5678, [2, 0, 0, 0, 0, 1])),
+            (0x1234_5678, [2, 0, 0, 0, 0, 1]),
             [2, 0, 0, 0, 0, 2],
         );
     })

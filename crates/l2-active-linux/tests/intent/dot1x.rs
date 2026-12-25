@@ -6,10 +6,6 @@ use l2_active::{
 use l2_core::MacAddress;
 use std::{error::Error, io, time::Duration};
 
-fn interface() -> Result<crate::InterfaceInfo, Box<dyn Error>> {
-    test_fixture::ethernet(0x1001)
-}
-
 #[test]
 fn relay_intents_are_typed_single_send_and_receive_only() -> Result<(), Box<dyn Error>> {
     let limits = Limits::new(Duration::from_secs(1), 10, 4_096)?;
@@ -29,7 +25,7 @@ fn relay_intents_are_typed_single_send_and_receive_only() -> Result<(), Box<dyn 
     assert_eq!(transmit.expected_frame(0), Some(probe.frame()));
     assert_eq!(transmit.expected_frame(1), None);
     assert!(matches!(transmit.kind(), IntentKind::Dot1xRelay { .. }));
-    transmit.validate(&interface()?)?;
+    transmit.validate(&test_fixture::ethernet(0x1001)?)?;
 
     let listen = Intent::listen(local, limits, ListenKind::Dot1xRelay);
     assert_eq!(listen.tag(), 28);
@@ -38,7 +34,7 @@ fn relay_intents_are_typed_single_send_and_receive_only() -> Result<(), Box<dyn 
         super::IntentKind::Listen(ListenKind::Dot1xRelay)
     ));
     assert_eq!(listen.expected_frame(0), None);
-    listen.validate(&interface()?)?;
+    listen.validate(&test_fixture::ethernet(0x1001)?)?;
     Ok(())
 }
 
@@ -61,7 +57,7 @@ fn transparent_relay_pins_interface_admission_but_preserves_peer_source()
             ..
         }
     ));
-    intent.validate(&interface()?)?;
+    intent.validate(&test_fixture::ethernet(0x1001)?)?;
     Ok(())
 }
 
@@ -79,7 +75,7 @@ fn transparent_relay_rejects_a_peer_identity_equal_to_the_interface() -> Result<
     let intent = Intent::dot1x_relay_on(&probe, local)?;
     assert_eq!(
         intent
-            .validate(&interface()?)
+            .validate(&test_fixture::ethernet(0x1001)?)
             .err()
             .map(|error| error.kind()),
         Some(io::ErrorKind::InvalidInput)
@@ -98,7 +94,7 @@ fn intent() -> Result<Intent, Box<dyn Error>> {
 #[test]
 fn start_admission_accepts_the_selected_mac_without_any_ip_assignment() -> Result<(), Box<dyn Error>>
 {
-    let info = interface()?;
+    let info = test_fixture::ethernet(0x1001)?;
     assert_eq!(info.ipv4_assignments(), []);
     intent()?.validate(&info)?;
     Ok(())
@@ -106,7 +102,7 @@ fn start_admission_accepts_the_selected_mac_without_any_ip_assignment() -> Resul
 
 #[test]
 fn start_admission_rejects_a_different_mac_or_down_interface() -> Result<(), Box<dyn Error>> {
-    let mut info = interface()?;
+    let mut info = test_fixture::ethernet(0x1001)?;
     let intent = intent()?;
     info.mac = [2, 0, 0, 0, 0, 2];
     assert_eq!(
@@ -124,7 +120,7 @@ fn start_admission_rejects_a_different_mac_or_down_interface() -> Result<(), Box
 
 #[test]
 fn start_admission_requires_ethernet_and_a_sufficient_payload_mtu() -> Result<(), Box<dyn Error>> {
-    let mut info = interface()?;
+    let mut info = test_fixture::ethernet(0x1001)?;
     let intent = intent()?;
     info.hardware_type = 772;
     assert_eq!(
@@ -144,7 +140,7 @@ fn start_admission_requires_ethernet_and_a_sufficient_payload_mtu() -> Result<()
 
 #[test]
 fn start_admission_requires_multicast_capability() -> Result<(), Box<dyn Error>> {
-    let mut info = interface()?;
+    let mut info = test_fixture::ethernet(0x1001)?;
     info.flags = 1;
     let error = intent()?
         .validate(&info)

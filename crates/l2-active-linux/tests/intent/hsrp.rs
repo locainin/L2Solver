@@ -3,10 +3,6 @@ use l2_active::{Limits, first_hop::hsrp::HsrpActiveProbe};
 use l2_core::MacAddress;
 use std::{net::Ipv4Addr, time::Duration};
 
-fn interface() -> Result<crate::InterfaceInfo, Box<dyn std::error::Error>> {
-    test_fixture::ipv4(0x1001)
-}
-
 #[test]
 fn hsrp_intent_retains_only_typed_claim_fields() -> Result<(), Box<dyn std::error::Error>> {
     let probe = HsrpActiveProbe::new(
@@ -41,6 +37,6 @@ fn hsrp_intent_retains_only_typed_claim_fields() -> Result<(), Box<dyn std::erro
     assert_eq!(*source, Ipv4Addr::new(192, 0, 2, 10));
     assert_eq!(*virtual_ip, Ipv4Addr::new(192, 0, 2, 1));
     assert_eq!(*group, 7);
-    intent.validate(&interface()?)?;
+    intent.validate(&test_fixture::ipv4(0x1001)?)?;
     Ok(())
 }

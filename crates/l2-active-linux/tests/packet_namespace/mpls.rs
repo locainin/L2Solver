@@ -1,18 +1,15 @@
-#![cfg(target_os = "linux")]
-
 use std::{error::Error, sync::atomic::AtomicBool};
 
 use l2_active::mpls::{MplsEvidence, MplsLabel, MplsMonitor, MplsStatus, MplsUnsupported};
 use l2_active_linux::HelperLink;
 
-#[path = "support/receive_only.rs"]
-mod support;
+use crate::receive_only as support;
 
-const PARENT_TEST: &str = "owned_veth_helper_observes_local_mpls_without_sending";
+const PARENT_TEST: &str = "mpls::owned_veth_helper_observes_local_mpls_without_sending";
 
 #[test]
 fn owned_veth_helper_observes_local_mpls_without_sending() -> Result<(), Box<dyn Error>> {
-    if support::child_mode::selected(PARENT_TEST)? {
+    if support::selected(PARENT_TEST)? {
         return owned_namespace_child_observes_mpls_without_sending();
     }
     support::run_fixture(

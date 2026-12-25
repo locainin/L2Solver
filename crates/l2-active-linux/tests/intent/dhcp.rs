@@ -3,10 +3,6 @@ use l2_active::{Limits, dhcp::DhcpProbe};
 use l2_core::MacAddress;
 use std::{io, num::NonZeroU32, time::Duration};
 
-fn fixture() -> Result<crate::InterfaceInfo, Box<dyn std::error::Error>> {
-    test_fixture::ethernet(1)
-}
-
 fn probe() -> Result<DhcpProbe, Box<dyn std::error::Error>> {
     let mac = MacAddress::new([2, 0, 0, 0, 0, 1])?;
     let transaction = NonZeroU32::new(0x1234_5678).ok_or("zero transaction")?;
@@ -19,7 +15,7 @@ fn discover_uses_the_actual_mac_without_requiring_an_ipv4_assignment()
 -> Result<(), Box<dyn std::error::Error>> {
     let probe = probe()?;
     let intent = Intent::dhcp(&probe)?;
-    intent.validate(&fixture()?)?;
+    intent.validate(&test_fixture::ethernet(1)?)?;
     assert_eq!(intent.frame(), probe.frame());
     assert_eq!(intent.frame().len(), 342);
     Ok(())
@@ -28,7 +24,7 @@ fn discover_uses_the_actual_mac_without_requiring_an_ipv4_assignment()
 #[test]
 fn admission_rejects_a_vlan_with_header_reordering_disabled()
 -> Result<(), Box<dyn std::error::Error>> {
-    let mut info = fixture()?;
+    let mut info = test_fixture::ethernet(1)?;
     info.vlan = Some(crate::VlanInfo {
         id: 37,
         protocol: crate::VlanProtocol::Ieee8021Q,
@@ -47,7 +43,7 @@ fn admission_rejects_a_vlan_with_header_reordering_disabled()
 fn discover_rejects_a_foreign_mac_non_ethernet_link_or_small_mtu()
 -> Result<(), Box<dyn std::error::Error>> {
     let intent = Intent::dhcp(&probe()?)?;
-    let mut info = fixture()?;
+    let mut info = test_fixture::ethernet(1)?;
     info.mac = [2, 0, 0, 0, 0, 2];
     assert_eq!(
         intent.validate(&info).err().map(|error| error.kind()),

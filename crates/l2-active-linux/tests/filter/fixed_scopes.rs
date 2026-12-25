@@ -57,16 +57,22 @@ pub(super) fn check_child(instructions: Vec<BpfInstruction>) -> Result<(), Box<d
     let interface = std::env::var("L2_TEST_FILTER_INTERFACE")?;
     let directory =
         std::env::var_os("L2_TEST_FILTER_DIRECTORY").ok_or("missing fixture directory")?;
-    let directory = Path::new(&directory);
-    let count: usize = std::fs::read_to_string(directory.join("count"))?.parse()?;
-    let expected = (0..count)
-        .map(|index| std::fs::read(directory.join(format!("expected-{index}"))))
-        .collect::<Result<Vec<_>, _>>()?;
+    verify_filter_socket(&interface, Path::new(&directory), "", |socket| {
+        let mut filter = PacketFilter::from_vec(instructions);
+        socket.set_filter(&mut filter)?;
+        socket.lock_filter()
+    })
+}
+
+pub(super) fn verify_filter_socket(
+    interface: &str,
+    directory: &Path,
+    suffix: &str,
+    attach: impl FnOnce(&L2Socket) -> io::Result<()>,
+) -> Result<(), Box<dyn Error>> {
     let socket = L2Socket::new()?;
     socket.set_nonblocking(true)?;
-    let mut filter = PacketFilter::from_vec(instructions);
-    socket.set_filter(&mut filter)?;
-    socket.lock_filter()?;
+    attach(&socket)?;
     let mut replacement = PacketFilter::accept_all();
     assert_eq!(
         socket
@@ -76,8 +82,13 @@ pub(super) fn check_child(instructions: Vec<BpfInstruction>) -> Result<(), Box<d
         Some(io::ErrorKind::PermissionDenied)
     );
     let all = u16::try_from(nix::libc::ETH_P_ALL)?.to_be();
-    socket.bind(Interface::new(&interface)?, L2Protocol::Other(all))?;
-    std::fs::write(directory.join("ready"), b"ready")?;
+    socket.bind(Interface::new(interface)?, L2Protocol::Other(all))?;
+    std::fs::write(directory.join(format!("ready{suffix}")), b"ready")?;
+    let count: usize =
+        std::fs::read_to_string(directory.join(format!("count{suffix}")))?.parse()?;
+    let expected = (0..count)
+        .map(|item| std::fs::read(directory.join(format!("expected{suffix}-{item}"))))
+        .collect::<Result<Vec<_>, _>>()?;
     let mut seen = Vec::new();
     let deadline = Instant::now() + Duration::from_secs(3);
     let mut bytes = [0; 4_096];
@@ -91,7 +102,7 @@ pub(super) fn check_child(instructions: Vec<BpfInstruction>) -> Result<(), Box<d
     // Frame bytes can contain payload or authentication data
     assert!(
         seen == expected,
-        "unexpected filter admissions: received {}, expected {}",
+        "unexpected filter admissions{suffix}: received {}, expected {}",
         seen.len(),
         expected.len()
     );
@@ -102,6 +113,6 @@ pub(super) fn check_child(instructions: Vec<BpfInstruction>) -> Result<(), Box<d
         Some(io::ErrorKind::WouldBlock)
     );
     drop(socket);
-    std::fs::write(directory.join("observed"), b"observed")?;
+    std::fs::write(directory.join(format!("observed{suffix}")), b"observed")?;
     Ok(())
 }

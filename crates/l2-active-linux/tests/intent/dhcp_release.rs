@@ -3,10 +3,6 @@ use l2_active::{Limits, dhcp::DhcpReleaseProbe};
 use l2_core::MacAddress;
 use std::{net::Ipv4Addr, num::NonZeroU32, time::Duration};
 
-fn interface() -> Result<crate::InterfaceInfo, Box<dyn std::error::Error>> {
-    test_fixture::ipv4(0x1001)
-}
-
 #[test]
 fn release_intent_retains_only_typed_endpoints() -> Result<(), Box<dyn std::error::Error>> {
     let probe = DhcpReleaseProbe::new(
@@ -35,7 +31,7 @@ fn release_intent_retains_only_typed_endpoints() -> Result<(), Box<dyn std::erro
     assert_eq!(*server_mac, probe.server_mac());
     assert_eq!(*server_ip, probe.server_ip());
     assert_eq!(*transaction, probe.transaction());
-    intent.validate(&interface()?)?;
+    intent.validate(&test_fixture::ipv4(0x1001)?)?;
     Ok(())
 }
 
@@ -50,7 +46,7 @@ fn release_intent_rejects_an_unassigned_client() -> Result<(), Box<dyn std::erro
         Limits::new(Duration::from_secs(2), 10, 4096)?,
     )?;
     let error = Intent::dhcp_release(&probe)?
-        .validate(&interface()?)
+        .validate(&test_fixture::ipv4(0x1001)?)
         .err()
         .ok_or("unassigned client was accepted")?;
     assert_eq!(error.kind(), std::io::ErrorKind::InvalidInput);

@@ -6,12 +6,6 @@ use l2_active::{
 use l2_core::MacAddress;
 use std::{io, time::Duration};
 
-fn interface(
-    vlan: Option<crate::VlanInfo>,
-) -> Result<crate::InterfaceInfo, Box<dyn std::error::Error>> {
-    test_fixture::with_vlan(vlan)
-}
-
 fn tx() -> Result<CanaryTx, Box<dyn std::error::Error>> {
     Ok(CanaryTx::from_double_tagged_payload(
         MacAddress::new([2, 0, 0, 0, 0, 1])?,
@@ -47,7 +41,7 @@ fn single_tag_intent_retains_only_typed_vlan_and_exact_frame()
             ..
         }
     ));
-    intent.validate(&interface(None)?)?;
+    intent.validate(&test_fixture::with_vlan(None)?)?;
     Ok(())
 }
 
@@ -59,7 +53,7 @@ fn single_tag_listener_retains_exact_vlan_scope() -> Result<(), Box<dyn std::err
         super::ListenKind::CanarySingleTagged { vlan: 37 },
     );
     assert_eq!(intent.tag(), 33);
-    intent.validate(&interface(None)?)?;
+    intent.validate(&test_fixture::with_vlan(None)?)?;
 
     let invalid = Intent::listen(
         MacAddress::new([2, 0, 0, 0, 0, 1])?,
@@ -68,7 +62,7 @@ fn single_tag_listener_retains_exact_vlan_scope() -> Result<(), Box<dyn std::err
     );
     assert_eq!(
         invalid
-            .validate(&interface(None)?)
+            .validate(&test_fixture::with_vlan(None)?)
             .err()
             .map(|error| error.kind()),
         Some(io::ErrorKind::InvalidInput)
@@ -93,7 +87,7 @@ fn double_tag_intent_retains_only_typed_vlan_fields_and_exact_frame()
             ..
         }
     ));
-    intent.validate(&interface(None)?)?;
+    intent.validate(&test_fixture::with_vlan(None)?)?;
     Ok(())
 }
 
@@ -108,11 +102,30 @@ fn double_tag_intent_rejects_a_vlan_subinterface() -> Result<(), Box<dyn std::er
     };
     assert_eq!(
         Intent::canary_tx(&tx()?)?
-            .validate(&interface(Some(vlan))?)
+            .validate(&test_fixture::with_vlan(Some(vlan))?)
             .err()
             .map(|error| error.kind()),
         Some(io::ErrorKind::Unsupported)
     );
+    let mac = MacAddress::new([2, 0, 0, 0, 0, 1])?;
+    let limits = Limits::new(Duration::from_secs(1), 10, 4_096)?;
+    for kind in [
+        super::ListenKind::CanarySingleTagged { vlan: 37 },
+        super::ListenKind::CanaryDoubleTagged {
+            outer_vlan: 10,
+            inner_vlan: 20,
+        },
+    ] {
+        let listener = Intent::listen(mac, limits, kind);
+        assert_eq!(listener.max_sends(), 0);
+        assert_eq!(
+            listener
+                .validate(&test_fixture::with_vlan(Some(vlan))?)
+                .err()
+                .map(|error| error.kind()),
+            Some(io::ErrorKind::Unsupported)
+        );
+    }
     Ok(())
 }
 
@@ -127,7 +140,7 @@ fn double_tag_listener_retains_exact_vlan_scope() -> Result<(), Box<dyn std::err
         },
     );
     assert_eq!(intent.tag(), 21);
-    intent.validate(&interface(None)?)?;
+    intent.validate(&test_fixture::with_vlan(None)?)?;
 
     let invalid = Intent::listen(
         MacAddress::new([2, 0, 0, 0, 0, 1])?,
@@ -139,7 +152,7 @@ fn double_tag_listener_retains_exact_vlan_scope() -> Result<(), Box<dyn std::err
     );
     assert_eq!(
         invalid
-            .validate(&interface(None)?)
+            .validate(&test_fixture::with_vlan(None)?)
             .err()
             .map(|error| error.kind()),
         Some(io::ErrorKind::InvalidInput)

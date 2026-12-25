@@ -1,5 +1,3 @@
-#![cfg(target_os = "linux")]
-
 use std::{
     error::Error,
     io,
@@ -14,14 +12,13 @@ use l2_active::{
 use l2_active_linux::{HelperLink, InterfaceSelector, discover};
 use l2_core::MacAddress;
 
-#[path = "support/probe_fixture.rs"]
-mod support;
+use crate::probe_fixture as support;
 
-const PARENT_TEST: &str = "owned_veth_carries_one_typed_start_and_observes_request";
+const PARENT_TEST: &str = "dot1x::owned_veth_carries_one_typed_start_and_observes_request";
 
 #[test]
 fn owned_veth_carries_one_typed_start_and_observes_request() -> Result<(), Box<dyn Error>> {
-    if support::child_mode::selected(PARENT_TEST)? {
+    if support::selected(PARENT_TEST)? {
         return owned_namespace_child_performs_one_eapol_start();
     }
     support::run_fixture(
@@ -51,7 +48,8 @@ fn owned_namespace_child_performs_one_eapol_start() -> Result<(), Box<dyn Error>
     let selector = InterfaceSelector::new(&std::env::var("L2_TEST_DOT1X_INTERFACE")?)?;
     let info = discover(&selector)?;
     assert_eq!(info.ipv4_assignments(), []);
-    let limits = Limits::new(Duration::from_millis(900), 256, 65_536)?;
+    // Allow headroom for the Python fixture's lazy scapy import after Start arrives
+    let limits = Limits::new(Duration::from_secs(4), 256, 65_536)?;
     let probe = Dot1xProbe::new(MacAddress::new(info.mac())?, limits)?;
     let helper = support::helper_path()?;
     let cancelled = AtomicBool::new(false);

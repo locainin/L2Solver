@@ -1,5 +1,3 @@
-#![cfg(target_os = "linux")]
-
 use l2_active::{ArpProbe, Limits, dhcp::DhcpProbe, dot1x::Dot1xProbe};
 use l2_active_linux::{HelperLink, InterfaceSelector, discover, select_arp_source};
 use l2_core::MacAddress;

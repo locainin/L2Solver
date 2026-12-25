@@ -9,10 +9,6 @@ use l2_active::{
 use l2_core::MacAddress;
 use std::{net::Ipv4Addr, time::Duration};
 
-fn interface() -> Result<crate::InterfaceInfo, Box<dyn std::error::Error>> {
-    test_fixture::ethernet(0x1041)
-}
-
 fn transaction_fixture()
 -> Result<(MacAddress, Limits, VtpDatabaseSnapshot, VtpEthernetVlan), Box<dyn std::error::Error>> {
     let source = MacAddress::new([2, 0, 0, 0, 0, 1])?;
@@ -60,7 +56,7 @@ fn vtp_intent_retains_only_the_typed_vlan_record() -> Result<(), Box<dyn std::er
     assert_eq!(*revision, 7);
     assert_eq!(*vlan_id, 37);
     assert_eq!(vlan_name, b"AUDIT");
-    intent.validate(&interface()?)?;
+    intent.validate(&test_fixture::ethernet(0x1041)?)?;
     Ok(())
 }
 
@@ -81,7 +77,7 @@ fn add_transaction_authorizes_exact_summary_then_subset() -> Result<(), Box<dyn 
     assert_eq!(intent.expected_frame(0), Some(probe.frames()[0].as_slice()));
     assert_eq!(intent.expected_frame(1), Some(probe.frames()[1].as_slice()));
     assert_eq!(intent.expected_frame(2), None);
-    intent.validate(&interface()?)?;
+    intent.validate(&test_fixture::ethernet(0x1041)?)?;
     Ok(())
 }
 
@@ -112,6 +108,6 @@ fn delete_transaction_retains_complete_snapshot() -> Result<(), Box<dyn std::err
     assert_eq!(intent.max_sends(), 2);
     assert_eq!(intent.expected_frame(0), Some(probe.frames()[0].as_slice()));
     assert_eq!(intent.expected_frame(1), Some(probe.frames()[1].as_slice()));
-    intent.validate(&interface()?)?;
+    intent.validate(&test_fixture::ethernet(0x1041)?)?;
     Ok(())
 }

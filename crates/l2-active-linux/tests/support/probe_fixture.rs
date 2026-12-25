@@ -4,9 +4,7 @@ use std::{
     process::Command,
 };
 
-#[path = "child_mode.rs"]
-pub mod child_mode;
-pub use child_mode::assert_owned;
+pub use crate::child_mode::{ENV, assert_owned, selected};
 
 pub fn helper_path() -> Result<PathBuf, Box<dyn Error>> {
     Ok(std::env::var_os("L2_TEST_ACTIVE_HELPER")
@@ -26,7 +24,7 @@ pub fn run_fixture(
         .arg(fixture)
         .arg("--")
         .arg(std::env::current_exe()?)
-        .env(child_mode::ENV, parent)
+        .env(ENV, parent)
         .args(["--exact", parent, "--nocapture"])
         .env(
             "L2_TEST_ACTIVE_HELPER",

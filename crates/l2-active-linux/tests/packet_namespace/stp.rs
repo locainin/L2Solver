@@ -1,22 +1,20 @@
-#![cfg(target_os = "linux")]
-
 use std::{error::Error, sync::atomic::AtomicBool};
 
 use l2_active::stp::StpMonitor;
 use l2_active_linux::HelperLink;
 
-const CONFIGURATION: &[u8] = include_bytes!("../../l2-active/tests/fixtures/stp-configuration.bin");
+const CONFIGURATION: &[u8] =
+    include_bytes!("../../../l2-active/tests/fixtures/stp-configuration.bin");
 const PEER_MAC: [u8; 6] = [2, 0, 0, 0, 0, 2];
 
-#[path = "support/receive_only.rs"]
-mod support;
+use crate::receive_only as support;
 
-const PARENT_TEST: &str = "owned_veth_receives_stp_without_transmitting_and_confirms_cleanup";
+const PARENT_TEST: &str = "stp::owned_veth_receives_stp_without_transmitting_and_confirms_cleanup";
 
 #[test]
 fn owned_veth_receives_stp_without_transmitting_and_confirms_cleanup() -> Result<(), Box<dyn Error>>
 {
-    if support::child_mode::selected(PARENT_TEST)? {
+    if support::selected(PARENT_TEST)? {
         return owned_namespace_child_observes_stp_without_sending();
     }
     support::run_fixture(

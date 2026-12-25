@@ -1,13 +1,20 @@
 use std::{collections::HashSet, error::Error, io};
 
-use super::{DISCOVERY_GROUPS, MembershipError, checked_ifindex, isl_groups, join_groups};
+use super::{DISCOVERY_GROUPS, MembershipError, checked_ifindex, isl_groups, join_with};
 
-use crate::{child_mode, intent::ListenKind, listen};
+use crate::{
+    child_mode,
+    intent::{ListenKind, MembershipPlan},
+    listen,
+};
 
 #[test]
 fn joins_exactly_the_four_required_multicast_groups_in_order() -> Result<(), Box<dyn Error>> {
     let mut joined = Vec::new();
-    join_groups(DISCOVERY_GROUPS, |address| {
+    let entries = DISCOVERY_GROUPS
+        .into_iter()
+        .map(|address| (address, nix::libc::PACKET_MR_MULTICAST));
+    join_with(entries, |address, _| {
         joined.push(address);
         Ok(())
     })?;
@@ -28,7 +35,10 @@ fn joins_exactly_the_four_required_multicast_groups_in_order() -> Result<(), Box
 fn partial_membership_failure_names_the_group_and_stops_further_joins() -> Result<(), Box<dyn Error>>
 {
     let mut attempts = 0_usize;
-    let result = join_groups(DISCOVERY_GROUPS, |_| {
+    let entries = DISCOVERY_GROUPS
+        .into_iter()
+        .map(|address| (address, nix::libc::PACKET_MR_MULTICAST));
+    let result = join_with(entries, |_, _| {
         attempts += 1;
         if attempts == 3 {
             Err(io::Error::from(io::ErrorKind::PermissionDenied))
@@ -86,7 +96,7 @@ fn owned_veth_memberships_are_released_on_socket_close() -> Result<(), Box<dyn E
 }
 
 fn owned_namespace_child_joins_and_releases_only_fixed_groups() -> Result<(), Box<dyn Error>> {
-    use super::{join_discovery, join_pae, join_stp};
+    use super::join_multicast;
     use rscap::{
         Interface,
         linux::{addr::L2Protocol, l2::L2Socket},
@@ -116,7 +126,7 @@ fn owned_namespace_child_joins_and_releases_only_fixed_groups() -> Result<(), Bo
     )?;
     let rejected_fd = rejected.as_raw_fd();
     assert!(matches!(
-        join_discovery(rejected, peer),
+        join_multicast(rejected, peer, DISCOVERY_GROUPS),
         Err(MembershipError::Binding(_))
     ));
     assert!(!Path::new(&format!("/proc/self/fd/{rejected_fd}")).exists());
@@ -127,7 +137,7 @@ fn owned_namespace_child_joins_and_releases_only_fixed_groups() -> Result<(), Bo
         Interface::new("l2src0")?,
         L2Protocol::Other(u16::try_from(nix::libc::ETH_P_ALL)?.to_be()),
     )?;
-    let joined = join_discovery(socket, ifindex)?;
+    let joined = join_multicast(socket, ifindex, DISCOVERY_GROUPS)?;
     let during = membership_entries(ifindex)?;
     for address in DISCOVERY_GROUPS {
         assert!(during.contains(&address), "missing group {address:02x?}");
@@ -145,20 +155,6 @@ fn owned_namespace_child_joins_and_releases_only_fixed_groups() -> Result<(), Bo
     );
     assert_eq!(interface_flags()? & 0x300, before_flags & 0x300);
 
-    check_single_group(
-        ifindex,
-        &before,
-        before_flags,
-        [1, 0x80, 0xc2, 0, 0, 0],
-        join_stp,
-    )?;
-    check_single_group(
-        ifindex,
-        &before,
-        before_flags,
-        [1, 0x80, 0xc2, 0, 0, 3],
-        join_pae,
-    )?;
     check_listen_plan_wrappers(ifindex, peer, &before, before_flags)?;
     Ok(())
 }
@@ -202,7 +198,7 @@ fn check_listen_plan_wrappers(
     before_flags: u32,
 ) -> Result<(), Box<dyn Error>> {
     assert_eq!(
-        listen::join_pae(bound_source_socket()?, peer)
+        listen::join_plan(bound_source_socket()?, peer, MembershipPlan::Pae, &[])
             .err()
             .map(|error| error.kind()),
         Some(io::ErrorKind::InvalidInput)
@@ -237,38 +233,43 @@ fn check_listen_kind_plans(
     ];
     for (kind, added) in cases {
         check_plan_group(ifindex, before, before_flags, added, |s, i| {
-            listen::join(s, i, kind)
+            listen::join_plan(s, i, MembershipPlan::Listen(kind), &[])
         })?;
     }
     let isl: Vec<[u8; 6]> = isl_groups().collect();
     check_plan_group(ifindex, before, before_flags, &isl, |s, i| {
-        listen::join(s, i, ListenKind::Isl)
+        listen::join_plan(s, i, MembershipPlan::Listen(ListenKind::Isl), &[])
     })
 }
-
-type DirectJoinFn = fn(rscap::linux::l2::L2Socket, u32) -> io::Result<rscap::linux::l2::L2Socket>;
 
 fn check_direct_plan_wrappers(
     ifindex: u32,
     before: &[[u8; 6]],
     before_flags: u32,
 ) -> Result<(), Box<dyn Error>> {
-    let fixed: [(&[[u8; 6]], DirectJoinFn); 7] = [
-        (&[[1, 0x80, 0xc2, 0, 0, 3]], listen::join_pae),
-        (&[[1, 0, 0x0c, 0xcc, 0xcc, 0xcd]], listen::join_pvst),
-        (&[[1, 0x80, 0xc2, 0, 0, 2]], listen::join_lacp),
-        (&[[1, 0, 0x0c, 0xcc, 0xcc, 0xcc]], listen::join_cisco),
-        (&[[0x33, 0x33, 0, 0, 0, 0x12]], listen::join_vrrp_v6),
-        (&[[1, 0, 0x5e, 0, 0, 0x66]], listen::join_glbp),
-        (&[[0x33, 0x33, 0, 0, 0, 1]], listen::join_ipv6_all_nodes),
+    let fixed: [(&[[u8; 6]], MembershipPlan); 8] = [
+        (&[], MembershipPlan::None),
+        (&[[1, 0x80, 0xc2, 0, 0, 3]], MembershipPlan::Pae),
+        (&[[1, 0, 0x0c, 0xcc, 0xcc, 0xcd]], MembershipPlan::Pvst),
+        (&[[1, 0x80, 0xc2, 0, 0, 2]], MembershipPlan::Lacp),
+        (&[[1, 0, 0x0c, 0xcc, 0xcc, 0xcc]], MembershipPlan::Cisco),
+        (&[[0x33, 0x33, 0, 0, 0, 0x12]], MembershipPlan::VrrpV6),
+        (&[[1, 0, 0x5e, 0, 0, 0x66]], MembershipPlan::Glbp),
+        (&[[0x33, 0x33, 0, 0, 0, 1]], MembershipPlan::Ipv6AllNodes),
     ];
-    for (added, join) in fixed {
-        check_plan_group(ifindex, before, before_flags, added, join)?;
+    for (added, plan) in fixed {
+        check_plan_group(ifindex, before, before_flags, added, |s, i| {
+            listen::join_plan(s, i, plan, &[])
+        })?;
     }
     // PACKET_MR_UNICAST falls back to temporary promiscuity on veth (no IFF_UNICAST_FLT),
     // so check multicast table during hold and full flag/table cleanup after socket drop
-    let pae_unicast =
-        listen::join_pae_and_unicast(bound_source_socket()?, ifindex, [2, 0, 0, 0, 0, 9])?;
+    let pae_unicast = listen::join_plan(
+        bound_source_socket()?,
+        ifindex,
+        MembershipPlan::PaeAndUnicast([2, 0, 0, 0, 0, 9]),
+        &[],
+    )?;
     let mut expected = before.to_vec();
     expected.push([1, 0x80, 0xc2, 0, 0, 3]);
     expected.sort_unstable();
@@ -278,9 +279,10 @@ fn check_direct_plan_wrappers(
     assert_eq!(membership_entries(ifindex)?, before);
     assert_eq!(interface_flags()? & 0x300, before_flags & 0x300);
 
-    let unicast = listen::join_unicast(
+    let unicast = listen::join_plan(
         bound_source_socket()?,
         ifindex,
+        MembershipPlan::Unicast,
         &[[2, 0, 0, 0, 0, 8], [2, 0, 0, 0, 0, 9]],
     )?;
     assert_eq!(membership_entries(ifindex)?, before);
@@ -331,37 +333,6 @@ fn isl_multicast_groups() {
         assert!(unique.contains(&[1, 0, 0x0c, 0, 0, user]));
         assert!(unique.contains(&[3, 0, 0x0c, 0, 0, user]));
     }
-}
-
-fn check_single_group(
-    ifindex: u32,
-    before: &[[u8; 6]],
-    before_flags: u32,
-    group: [u8; 6],
-    join: fn(
-        rscap::linux::l2::L2Socket,
-        u32,
-    ) -> Result<rscap::linux::l2::L2Socket, MembershipError>,
-) -> Result<(), Box<dyn Error>> {
-    use rscap::{
-        Interface,
-        linux::{addr::L2Protocol, l2::L2Socket},
-    };
-
-    let socket = L2Socket::new()?;
-    socket.bind(
-        Interface::new("l2src0")?,
-        L2Protocol::Other(u16::try_from(nix::libc::ETH_P_ALL)?.to_be()),
-    )?;
-    let joined = join(socket, ifindex)?;
-    let mut expected = before.to_vec();
-    expected.push(group);
-    expected.sort_unstable();
-    assert_eq!(membership_entries(ifindex)?, expected);
-    assert_eq!(interface_flags()? & 0x300, before_flags & 0x300);
-    drop(joined);
-    assert_eq!(membership_entries(ifindex)?, before);
-    Ok(())
 }
 
 fn membership_entries(index: u32) -> Result<Vec<[u8; 6]>, Box<dyn Error>> {

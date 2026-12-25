@@ -1,9 +1,12 @@
-use super::open_request;
 use crate::{
     InterfaceSelector, discover,
     wire::{self, Writer},
 };
-use std::io;
+use std::{io, sync::atomic::AtomicBool};
+
+fn open_request(bytes: &[u8]) -> io::Result<(super::DirectLink, std::time::Instant)> {
+    super::open_request(bytes, &AtomicBool::new(false))
+}
 
 fn prefix(kind: u8, profile: u16) -> io::Result<Writer> {
     let selector = InterfaceSelector::new("lo")?;
@@ -202,101 +205,99 @@ fn cdp_load_worker_rejects_truncated_identity_fields() -> io::Result<()> {
 }
 
 #[test]
-fn active_workers_reject_missing_disruption_acknowledgement() -> io::Result<()> {
-    let mut double_tag = prefix(17, 0)?;
-    double_tag.bytes(&[0xff; 6]);
-    double_tag.bytes(&[0; l2_canary::WIRE_LEN]);
-    double_tag.u8(0);
-    assert_ack_rejected(double_tag)?;
+fn active_workers_reject_missing_disruption_acknowledgement()
+-> Result<(), Box<dyn std::error::Error>> {
+    use std::time::{Duration, Instant};
 
-    let mut dtp = prefix(18, 0)?;
-    dtp.u8(3);
-    dtp.bytes(b"LAB");
-    dtp.u16(100);
-    dtp.u8(0);
-    assert_ack_rejected(dtp)?;
-
-    let mut stp = prefix(19, 0)?;
-    stp.u8(0);
-    assert_ack_rejected(stp)?;
-
-    let mut cdp = prefix(20, 0)?;
-    cdp.u8(6);
-    cdp.bytes(b"switch");
-    cdp.u8(5);
-    cdp.bytes(b"Test0");
-    cdp.u8(0);
-    assert_ack_rejected(cdp)?;
-
-    let mut hsrp = prefix(22, 8)?;
-    hsrp.bytes(&[192, 0, 2, 10]);
-    hsrp.bytes(&[192, 0, 2, 1]);
-    hsrp.u8(7);
-    hsrp.bytes(b"cisco\0\0\0");
-    hsrp.u8(0);
-    assert_ack_rejected(hsrp)?;
-
-    let mut release = prefix(23, 0)?;
-    release.bytes(&[192, 0, 2, 10]);
-    release.bytes(&[2, 0, 0, 0, 0, 2]);
-    release.bytes(&[192, 0, 2, 1]);
-    release.u32(1);
-    release.u8(0);
-    assert_ack_rejected(release)?;
-
-    let mut tcn = prefix(24, 0)?;
-    tcn.u8(0);
-    assert_ack_rejected(tcn)?;
-
-    let mut vtp = prefix(25, 0)?;
-    vtp.u8(3);
-    vtp.bytes(b"LAB");
-    vtp.u32(7);
-    vtp.u16(37);
-    vtp.u8(5);
-    vtp.bytes(b"AUDIT");
-    vtp.u8(0);
-    assert_ack_rejected(vtp)?;
-
-    let mut dhcp_load = prefix(36, 0)?;
-    dhcp_load.u32(0x1234_5678);
-    dhcp_load.u8(2);
-    dhcp_load.u8(0);
-    assert_ack_rejected(dhcp_load)?;
-
-    let mut dhcp_server = prefix(37, 0)?;
-    dhcp_server.bytes(&[2, 0, 0, 0, 0, 1]);
-    dhcp_server.bytes(&[192, 0, 2, 1]);
-    dhcp_server.bytes(&[2, 0, 0, 0, 0, 2]);
-    dhcp_server.u32(0x1234_5678);
-    dhcp_server.bytes(&[192, 0, 2, 50]);
-    dhcp_server.bytes(&[255, 255, 255, 0]);
-    dhcp_server.bytes(&[192, 0, 2, 1]);
-    dhcp_server.bytes(&[192, 0, 2, 53]);
-    dhcp_server.u32(3_600);
-    dhcp_server.u32(1_800);
-    dhcp_server.u8(15);
-    dhcp_server.bytes(b"assessment.test");
-    dhcp_server.u8(1);
-    dhcp_server.u8(0);
-    assert_ack_rejected(dhcp_server)
+    let selector = InterfaceSelector::new("lo")?;
+    let info = discover(&selector)?;
+    let deadline = crate::deadline::encode_deadline(
+        Instant::now() + Duration::from_secs(1),
+        Duration::from_secs(1),
+    )?;
+    for (intent, ack_from_end) in ack_required_intents()? {
+        let mut record = crate::client::open_record(&selector, &info, &intent, deadline)?;
+        let ack_index = record
+            .len()
+            .checked_sub(ack_from_end)
+            .ok_or("record shorter than ack offset")?;
+        let slot = record.get_mut(ack_index).ok_or("missing ack slot")?;
+        assert_eq!(*slot, 1, "expected ack byte=1 for tag {}", intent.tag());
+        *slot = 0;
+        assert_eq!(
+            open_request(&record).err().map(|error| error.kind()),
+            Some(io::ErrorKind::PermissionDenied),
+            "tag {} admitted without ack",
+            intent.tag()
+        );
+    }
+    Ok(())
 }
 
-fn assert_ack_rejected(mut writer: Writer) -> io::Result<()> {
-    writer.u32(1000);
-    writer.u32(10);
-    writer.u64(4096);
-    writer.u64(crate::deadline::encode_deadline(
-        std::time::Instant::now() + std::time::Duration::from_secs(1),
-        std::time::Duration::from_secs(1),
-    )?);
-    assert_eq!(
-        open_request(&writer.finish())
-            .err()
-            .map(|error| error.kind()),
-        Some(io::ErrorKind::PermissionDenied)
-    );
-    Ok(())
+fn ack_required_intents() -> Result<[(crate::intent::Intent, usize); 10], Box<dyn std::error::Error>>
+{
+    use crate::intent::Intent;
+    use l2_active::{
+        Limits,
+        canary::{BROADCAST_MAC, CanaryTx},
+        dhcp::{
+            DhcpDiscoverLoadProbe, DhcpReleaseProbe, DhcpRogueServerProbe, DhcpServerFinalResponse,
+            DhcpServerLease, DhcpServerScope,
+        },
+        discovery::CdpAdvertiseProbe,
+        first_hop::hsrp::HsrpActiveProbe,
+        stp::{StpGuardProbe, StpTcnProbe},
+        switching::{dtp::DtpProbe, vtp::VtpAddVlanProbe},
+    };
+    use std::{net::Ipv4Addr, num::NonZeroU32, time::Duration};
+
+    let (mac, peer) = (crate::test_fixtures::mac(1)?, crate::test_fixtures::mac(2)?);
+    let lim = Limits::new(Duration::from_secs(1), 10, 4_096)?;
+    let xid = NonZeroU32::new(0x1234_5678).ok_or("zero xid")?;
+    let ack = crate::test_fixtures::ack()?;
+    let (ip1, ip2) = (Ipv4Addr::new(192, 0, 2, 10), Ipv4Addr::new(192, 0, 2, 1));
+    let lease = DhcpServerLease::new(
+        Ipv4Addr::new(192, 0, 2, 50),
+        Ipv4Addr::new(255, 255, 255, 0),
+        ip2,
+        Ipv4Addr::new(192, 0, 2, 53),
+        3_600,
+        1_800,
+        "assessment.test",
+    )?;
+    let canary = CanaryTx::from_double_tagged_payload(
+        mac,
+        BROADCAST_MAC,
+        10,
+        20,
+        [0; l2_canary::WIRE_LEN],
+        lim,
+    )?;
+    let dtp = DtpProbe::new(mac, b"LAB", Duration::from_millis(100), lim)?;
+    let cdp = CdpAdvertiseProbe::new(mac, b"switch", b"Test0", lim)?;
+    let hsrp = HsrpActiveProbe::new(mac, ip1, ip2, 7, *b"cisco\0\0\0", lim)?;
+    let release = DhcpReleaseProbe::new(mac, ip1, peer, ip2, xid, lim)?;
+    let vtp = VtpAddVlanProbe::new(mac, b"LAB", 7, 37, b"AUDIT", lim)?;
+    let load = DhcpDiscoverLoadProbe::new(mac, xid, 2, lim)?;
+    let rogue = DhcpRogueServerProbe::new(
+        DhcpServerScope::new(mac, ip2, peer, xid)?,
+        lease,
+        DhcpServerFinalResponse::Ack,
+        lim,
+    )?;
+    // Pair each validly encoded Intent with the byte offset from the end holding its ack byte
+    Ok([
+        (Intent::canary_tx(&canary)?, 29),
+        (Intent::dtp_probe(&dtp)?, 25),
+        (Intent::stp_guard_probe(&StpGuardProbe::new(mac, lim)?)?, 25),
+        (Intent::cdp_advertise_probe(&cdp)?, 25),
+        (Intent::hsrp_active_probe(&hsrp)?, 25),
+        (Intent::dhcp_release(&release)?, 25),
+        (Intent::stp_tcn_probe(&StpTcnProbe::new(mac, lim)?)?, 25),
+        (Intent::vtp_add_vlan_probe(&vtp)?, 25),
+        (Intent::dhcp_discover_load(&load, ack)?, 25),
+        (Intent::dhcp_rogue_server(&rogue, ack)?, 25),
+    ])
 }
 
 #[test]
@@ -344,5 +345,43 @@ fn worker_parses_the_full_valid_first_hop_selector_range() -> io::Result<()> {
             "kind {kind} profile {profile}"
         );
     }
+    Ok(())
+}
+
+#[test]
+fn open_request_honors_cancellation_during_admission() -> io::Result<()> {
+    let mut writer = prefix(4, 0)?;
+    writer.u32(1000);
+    writer.u32(10);
+    writer.u64(4096);
+    writer.u64(crate::deadline::encode_deadline(
+        std::time::Instant::now() + std::time::Duration::from_secs(1),
+        std::time::Duration::from_secs(1),
+    )?);
+    let cancelled = AtomicBool::new(true);
+    assert_eq!(
+        super::open_request(&writer.finish(), &cancelled)
+            .err()
+            .map(|error| error.kind()),
+        Some(io::ErrorKind::Interrupted)
+    );
+    Ok(())
+}
+
+#[test]
+fn cancellation_monitor_observes_control_pipe_signal() -> Result<(), Box<dyn std::error::Error>> {
+    use nix::{fcntl::OFlag, unistd::pipe2};
+    use std::sync::{Arc, atomic::Ordering};
+
+    let (read_end, write_end) = pipe2(OFlag::O_CLOEXEC | OFlag::O_NONBLOCK)?;
+    let cancelled = Arc::new(AtomicBool::new(false));
+    super::start_cancellation_monitor(read_end, Arc::clone(&cancelled))?;
+    assert!(!cancelled.load(Ordering::Acquire));
+    let _written = nix::unistd::write(&write_end, b"c")?;
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(1);
+    while !cancelled.load(Ordering::Acquire) && std::time::Instant::now() < deadline {
+        std::thread::sleep(std::time::Duration::from_millis(5));
+    }
+    assert!(cancelled.load(Ordering::Acquire));
     Ok(())
 }

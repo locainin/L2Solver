@@ -1,5 +1,3 @@
-#![cfg(target_os = "linux")]
-
 use l2_active::{Limits, NeighborStatus, StopReason};
 use l2_active_linux::{HelperLink, InterfaceSelector, ndp};
 use l2_core::MacAddress;
@@ -12,10 +10,10 @@ use std::{
     time::{Duration, Instant},
 };
 
-#[path = "support/probe_fixture.rs"]
-mod support;
+use crate::probe_fixture as support;
 
-const PARENT_TEST: &str = "global_direct_route_sends_one_solicitation_and_observes_a_reply";
+const PARENT_TEST: &str =
+    "ndp_global::global_direct_route_sends_one_solicitation_and_observes_a_reply";
 
 fn run_fixture(case: &str) -> Result<(), Box<dyn Error>> {
     support::run_fixture(
@@ -28,7 +26,7 @@ fn run_fixture(case: &str) -> Result<(), Box<dyn Error>> {
 
 #[test]
 fn global_direct_route_sends_one_solicitation_and_observes_a_reply() -> Result<(), Box<dyn Error>> {
-    if support::child_mode::selected(PARENT_TEST)? {
+    if support::selected(PARENT_TEST)? {
         return owned_global_ndp_child();
     }
     run_fixture("direct")

@@ -1,25 +1,14 @@
 use super::{Intent, IntentKind, test_fixture};
+use crate::test_fixtures::canary_context;
 use l2_active::{
     Limits,
     mpls::{MplsIcmpEchoProbe, MplsProbeLabels, MplsTcpSynProbe, MplsUdpProbe},
 };
-use l2_canary::{AgentId, AgentKey, Canary, CanaryIdentity, RunId, SessionKey};
 use l2_core::MacAddress;
 use std::{net::Ipv4Addr, num::NonZeroU16, time::Duration};
 
-fn interface() -> Result<crate::InterfaceInfo, Box<dyn std::error::Error>> {
-    test_fixture::ipv4(0x1001)
-}
-
 fn probe() -> Result<MplsUdpProbe, Box<dyn std::error::Error>> {
-    let source_agent = AgentId::new([0x22; 16])?;
-    let identity = CanaryIdentity::new(
-        RunId::from_recorded([0x11; 16])?,
-        source_agent,
-        AgentId::new([0x33; 16])?,
-    )?;
-    let canary = Canary::new(identity, 1, [0x44; 16])?;
-    let key = SessionKey::derive(&AgentKey::new(source_agent, &[0x55; 32])?, &identity)?;
+    let (_, canary, key) = canary_context(1, [0x44; 16])?;
     Ok(MplsUdpProbe::new(
         MacAddress::new([2, 0, 0, 0, 0, 1])?,
         MacAddress::new([2, 0, 0, 0, 0, 2])?,
@@ -70,7 +59,7 @@ fn mpls_intent_retains_typed_fields_and_one_send() -> Result<(), Box<dyn std::er
     assert_eq!(*destination_port, probe.destination_port());
     assert_eq!(*canary_identity, probe.canary_identity());
     assert_eq!(payload, probe.payload());
-    intent.validate(&interface()?)?;
+    intent.validate(&test_fixture::ipv4(0x1001)?)?;
     Ok(())
 }
 
@@ -104,7 +93,7 @@ fn mpls_tcp_intent_retains_typed_fields_and_one_send() -> Result<(), Box<dyn std
     assert_eq!(*source_port, probe.source_port());
     assert_eq!(*destination_port, probe.destination_port());
     assert_eq!(*sequence, 0x0102_0304);
-    intent.validate(&interface()?)?;
+    intent.validate(&test_fixture::ipv4(0x1001)?)?;
     Ok(())
 }
 
@@ -144,7 +133,7 @@ fn mpls_icmp_intent_retains_typed_fields_and_one_send() -> Result<(), Box<dyn st
     );
     assert_eq!(*identifier, 0x1234);
     assert_eq!(*sequence, 0x5678);
-    intent.validate(&interface()?)?;
+    intent.validate(&test_fixture::ipv4(0x1001)?)?;
     Ok(())
 }
 
@@ -163,7 +152,7 @@ fn mpls_intents_allow_remote_encapsulated_ipv4_destinations_and_reject_unassigne
         0x0102_0304,
         Limits::new(Duration::from_secs(1), 16, 4096)?,
     )?;
-    Intent::mpls_tcp_syn_probe(&probe)?.validate(&interface()?)?;
+    Intent::mpls_tcp_syn_probe(&probe)?.validate(&test_fixture::ipv4(0x1001)?)?;
 
     let unassigned_source = MplsTcpSynProbe::new(
         MacAddress::new([2, 0, 0, 0, 0, 1])?,
@@ -178,7 +167,7 @@ fn mpls_intents_allow_remote_encapsulated_ipv4_destinations_and_reject_unassigne
     )?;
     assert!(
         Intent::mpls_tcp_syn_probe(&unassigned_source)?
-            .validate(&interface()?)
+            .validate(&test_fixture::ipv4(0x1001)?)
             .is_err()
     );
     Ok(())

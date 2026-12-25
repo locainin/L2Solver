@@ -1,5 +1,3 @@
-#![cfg(target_os = "linux")]
-
 use l2_active::{ActiveLink, ArpProbe, Limits, NeighborStatus, ReceiveEvent, StopReason};
 use l2_active_linux::{HelperLink, InterfaceInfo, InterfaceSelector, discover};
 use l2_core::MacAddress;
@@ -13,8 +11,7 @@ use std::{
     time::{Duration, Instant},
 };
 
-#[path = "support/child_mode.rs"]
-mod child_mode;
+use crate::child_mode;
 
 const PARENT_TEST: &str = "owned_veth_carries_one_real_arp_probe_and_confirms_cleanup";
 const CHILD_MODE: &str = "arp";
@@ -61,8 +58,7 @@ fn arp_child_mode_rejects_an_unknown_selector() -> Result<(), Box<dyn Error>> {
     Ok(())
 }
 
-#[test]
-fn owned_veth_carries_one_real_arp_probe_and_confirms_cleanup() -> Result<(), Box<dyn Error>> {
+pub fn run_arp_probe() -> Result<(), Box<dyn Error>> {
     // The fixture sets child mode only after it proves the private network
     if child_mode::selected(CHILD_MODE)? {
         return owned_namespace_child_performs_one_arp_probe();

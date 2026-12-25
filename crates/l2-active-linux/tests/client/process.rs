@@ -488,3 +488,73 @@ fn repeated_receive_interruptions_leave_startup_cancellable()
     );
     Ok(())
 }
+
+#[test]
+fn late_ipc_frame_at_deadline_returns_clean_timeout_event() -> Result<(), Box<dyn std::error::Error>>
+{
+    let identity = l2_capture::LinuxInterfaceIdentity::new(1, 2, 3, 4, 5)?;
+    let mut writer = wire::Writer::new(wire::FRAME);
+    writer.u8(1);
+    writer.u8(1);
+    writer.u8(0);
+    writer.u32(60);
+    writer.bytes(&[0xab; 60]);
+    let record = writer.finish();
+
+    let now = Instant::now();
+    let future = now + Duration::from_secs(1);
+    let past_early = earlier(now, 20)?;
+    let past_late = earlier(now, 10)?;
+
+    // Before both deadlines, the frame is delivered normally
+    let delivered = super::decode_receive_reply(&record, now, future, future, identity, 60)?;
+    assert!(matches!(delivered, Some(ReceiveEvent::Frame(frame)) if frame.bytes().len() == 60));
+
+    // At or past the caller deadline, a late IPC frame returns TimedOut (not Err(TimedOut))
+    let caller_expired = super::decode_receive_reply(&record, now, now, future, identity, 60)?;
+    assert!(matches!(caller_expired, Some(ReceiveEvent::TimedOut)));
+
+    // When the backend deadline elapsed first, BackendTimedOut is preserved
+    let backend_expired =
+        super::decode_receive_reply(&record, now, past_late, past_early, identity, 60)?;
+    assert!(matches!(
+        backend_expired,
+        Some(ReceiveEvent::BackendTimedOut)
+    ));
+    Ok(())
+}
+
+#[test]
+fn helper_send_allows_mandatory_cleanup_after_cancellation()
+-> Result<(), Box<dyn std::error::Error>> {
+    use nix::sys::socket::{MsgFlags, send};
+
+    let deadline = Instant::now() + Duration::from_secs(2);
+    let (mut link, remote) = link_for_deadline(deadline)?;
+    let limits = Limits::new(Duration::from_secs(2), 16, 4_096)?;
+    let assessment = l2_active::dot1q::TaggedArpAssessment::new(
+        MacAddress::new([2, 0, 0, 0, 0, 1])?,
+        MacAddress::new([2, 0, 0, 0, 0, 2])?,
+        MacAddress::new([2, 0, 0, 0, 0, 3])?,
+        Ipv4Addr::new(192, 0, 2, 10),
+        Ipv4Addr::new(192, 0, 2, 20),
+        37,
+        limits,
+    )?;
+    let ack = crate::ActiveAssessmentAcknowledgement::new(true, true)?;
+    link.intent = crate::intent::Intent::tagged_arp(&assessment, ack)?;
+
+    // Initial stimulus is rejected when cancelled
+    let cancelled = AtomicBool::new(true);
+    assert_eq!(
+        err_kind(link.send(assessment.claim_frame(), deadline, &cancelled)),
+        Some(io::ErrorKind::Interrupted)
+    );
+
+    // Once the stimulus was confirmed, the mandatory restoration frame proceeds even if cancelled
+    link.send_confirmations = 1;
+    send(remote.as_raw_fd(), &[wire::OK], MsgFlags::empty())?;
+    link.send(assessment.restoration_frame(), deadline, &cancelled)?;
+    assert_eq!(link.send_confirmations, 2);
+    Ok(())
+}

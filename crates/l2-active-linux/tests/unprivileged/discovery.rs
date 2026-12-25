@@ -1,5 +1,3 @@
-#![cfg(target_os = "linux")]
-
 use l2_active_linux::{InterfaceSelector, discover};
 use std::{
     sync::atomic::AtomicBool,

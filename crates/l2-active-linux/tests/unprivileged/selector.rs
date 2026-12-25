@@ -29,6 +29,7 @@ fn invalid_names_cannot_select_an_interface() {
         "eth\t0",
         "eth\r0",
         "eth\n0",
+        "eth\x0b0",
         "eth\x0c0",
         "eth\0x",
         "abcdefghijklmnop",

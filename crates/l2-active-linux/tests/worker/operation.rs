@@ -69,7 +69,14 @@ fn owned_namespace_child_checks_raw_operations() -> Result<(), Box<dyn Error>> {
     check_indexed_send_request(&selector, &info, limits, deadline, &cancelled)?;
     check_dhcp_open_round_trips(&selector, &info, limits, deadline, &cancelled)?;
     let intent = Intent::listen(MacAddress::new(info.mac())?, limits, ListenKind::Discovery);
-    let mut link = DirectLink::open(&selector, info.identity(), info.vlan(), intent, deadline)?;
+    let mut link = DirectLink::open(
+        &selector,
+        info.identity(),
+        info.vlan(),
+        intent,
+        deadline,
+        &cancelled,
+    )?;
     let worker_bound = link.deadline_bound();
     let mut request = Writer::new(wire::RECEIVE);
     request.u64(0);
@@ -77,28 +84,18 @@ fn owned_namespace_child_checks_raw_operations() -> Result<(), Box<dyn Error>> {
     let expired = request.finish();
 
     // Unknown operations and malformed records cannot reach the capture socket
-    assert_eq!(
-        dispatch(&mut link, &cancelled, &[0xfe])
-            .err()
-            .map(|error| error.kind()),
-        Some(io::ErrorKind::InvalidData)
-    );
     let mut truncated = Writer::new(wire::RECEIVE);
     truncated.u64(0);
-    assert_eq!(
-        dispatch(&mut link, &cancelled, &truncated.finish())
-            .err()
-            .map(|error| error.kind()),
-        Some(io::ErrorKind::InvalidData)
-    );
     let mut trailing = expired.clone();
     trailing.push(1);
-    assert_eq!(
-        dispatch(&mut link, &cancelled, &trailing)
-            .err()
-            .map(|error| error.kind()),
-        Some(io::ErrorKind::InvalidData)
-    );
+    for invalid in [vec![0xfe], truncated.finish(), trailing] {
+        assert_eq!(
+            dispatch(&mut link, &cancelled, &invalid)
+                .err()
+                .map(|error| error.kind()),
+            Some(io::ErrorKind::InvalidData)
+        );
+    }
 
     signal_fixture("L2_TEST_DISCOVERY_READY", b"ready")?;
     let sent = std::env::var_os("L2_TEST_DISCOVERY_SENT").ok_or("missing sent path")?;
@@ -148,7 +145,7 @@ fn check_dhcp_open_round_trips(
     let load_intent = Intent::dhcp_discover_load(&load, acknowledgement)?;
     let encoded = crate::deadline::encode_deadline(deadline, limits.timeout())?;
     let record = crate::client::open_record(selector, info, &load_intent, encoded)?;
-    let (mut load_link, _) = super::open_request(&record)?;
+    let (mut load_link, _) = super::open_request(&record, cancelled)?;
     assert_eq!(load_link.request_tag(), 36);
     for (attempt, frame) in load.frames().iter().enumerate() {
         let attempt = u8::try_from(attempt)?;
@@ -187,7 +184,7 @@ fn check_dhcp_open_round_trips(
     let server = DhcpRogueServerProbe::new(scope, lease, DhcpServerFinalResponse::Ack, limits)?;
     let server_intent = Intent::dhcp_rogue_server(&server, acknowledgement)?;
     let record = crate::client::open_record(selector, info, &server_intent, encoded)?;
-    let (mut server_link, _) = super::open_request(&record)?;
+    let (mut server_link, _) = super::open_request(&record, cancelled)?;
     assert_eq!(server_link.request_tag(), 37);
     for (attempt, frame) in [server.offer_frame(), server.ack_frame()]
         .into_iter()
@@ -219,7 +216,14 @@ fn check_indexed_send_request(
     let source = MacAddress::new(info.mac())?;
     let probe = CdpLoadProbe::new(source, b"audit", b"Test0", 2, limits)?;
     let intent = Intent::cdp_load_probe(&probe)?;
-    let mut link = DirectLink::open(selector, info.identity(), info.vlan(), intent, deadline)?;
+    let mut link = DirectLink::open(
+        selector,
+        info.identity(),
+        info.vlan(),
+        intent,
+        deadline,
+        cancelled,
+    )?;
     let mut out_of_order = Writer::new(wire::SEND);
     out_of_order.u8(1);
     out_of_order.u64(crate::deadline::encode_deadline(

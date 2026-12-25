@@ -10,8 +10,7 @@ use l2_active::{
     Limits, NeighborOverrideAssessment,
     dhcpv6::{Dhcpv6ClientTransaction, Dhcpv6ServerMessage, Dhcpv6ShieldAssessment},
     discovery::{
-        CdpProfile, CdpRefreshProbe, DcbxApplication, DcbxApplicationSelector, DcbxEts, DcbxPfc,
-        DcbxProbe, DcbxProfile, DcbxTsa, LldpMedApplication, LldpMedProbe, LldpMedProfile,
+        CdpProfile, CdpRefreshProbe, DcbxProbe, LldpMedApplication, LldpMedProbe, LldpMedProfile,
     },
     dot1q::{
         ProviderQinQMonitor, ProviderQinQProbe, QinQStack, QinQTag, QinQTpid, TaggedArpAssessment,
@@ -32,7 +31,7 @@ use l2_active::{
     udld::{UdldFlags, UdldIdentity, UdldOpcode, UdldProbe},
     vxlan::{VxlanCanaryStep, VxlanEndpoint, VxlanProbe},
 };
-use l2_canary::{AgentId, AgentKey, Canary, CanaryIdentity, RunId, SessionKey};
+use l2_canary::{Canary, SessionKey};
 use l2_core::MacAddress;
 
 use super::{
@@ -40,28 +39,8 @@ use super::{
 };
 use crate::{
     EXTENDED_LINUX_CAPABILITIES, Ipv4Assignment, Ipv6PrefixAssignment, extended_linux_tags,
+    test_fixtures::{TestResult, canary_context, dcbx_profile, eapol_key, mac as test_mac},
 };
-
-fn dcbx_profile() -> Result<DcbxProfile, Box<dyn std::error::Error>> {
-    Ok(DcbxProfile::new(
-        b"Audit0",
-        4,
-        DcbxEts::new(
-            true,
-            false,
-            8,
-            [0, 1, 2, 3, 4, 5, 6, 7],
-            [25, 25, 25, 25, 0, 0, 0, 0],
-            [DcbxTsa::Strict; 8],
-        )?,
-        DcbxPfc::new(true, false, 8, 0x0c)?,
-        vec![DcbxApplication::new(
-            3,
-            DcbxApplicationSelector::EtherType,
-            0x8906,
-        )?],
-    )?)
-}
 
 struct ExtendedIntentCase {
     tag: u8,
@@ -317,40 +296,13 @@ fn extended_validation_rejects_vlan_subinterfaces_offlink_vips_and_zero_ipv6_pre
     Ok(())
 }
 
-type TestResult<T = ()> = Result<T, Box<dyn std::error::Error>>;
-
-fn test_mac(last: u8) -> TestResult<MacAddress> {
-    Ok(MacAddress::new([2, 0, 0, 0, 0, last])?)
-}
-
 fn canary_pair(seq: u64, nonce: [u8; 16]) -> TestResult<(Canary, SessionKey)> {
-    let source_agent = AgentId::new([0x22; 16])?;
-    let identity = CanaryIdentity::new(
-        RunId::from_recorded([0x11; 16])?,
-        source_agent,
-        AgentId::new([0x33; 16])?,
-    )?;
-    let canary = Canary::new(identity, seq, nonce)?;
-    let key = SessionKey::derive(&AgentKey::new(source_agent, &[0x55; 32])?, &identity)?;
+    let (_, canary, key) = canary_context(seq, nonce)?;
     Ok((canary, key))
 }
 
 fn eapol_key_bytes(acknowledgement: bool) -> TestResult<Vec<u8>> {
-    let mut body = vec![0_u8; 95];
-    *body.first_mut().ok_or("missing descriptor type")? = 2;
-    let info: u16 = 2 | (1 << 3) | if acknowledgement { 1 << 7 } else { 1 << 8 };
-    body.get_mut(1..3)
-        .ok_or("missing key-info")?
-        .copy_from_slice(&info.to_be_bytes());
-    body.get_mut(3..5)
-        .ok_or("missing key-len")?
-        .copy_from_slice(&16_u16.to_be_bytes());
-    body.get_mut(5..13)
-        .ok_or("missing replay")?
-        .copy_from_slice(&7_u64.to_be_bytes());
-    let mut output = vec![2, 3, 0, 95];
-    output.extend_from_slice(&body);
-    Ok(output)
+    eapol_key(2, 7, acknowledgement)
 }
 
 fn dual_stack_interface(vlan: Option<crate::VlanInfo>) -> TestResult<crate::InterfaceInfo> {

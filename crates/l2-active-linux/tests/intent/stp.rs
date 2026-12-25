@@ -6,10 +6,6 @@ use l2_active::{
 use l2_core::MacAddress;
 use std::time::Duration;
 
-fn interface() -> Result<crate::InterfaceInfo, Box<dyn std::error::Error>> {
-    test_fixture::ethernet(0x1041)
-}
-
 #[test]
 fn tcn_intent_reconstructs_the_fixed_three_frame_profile() -> Result<(), Box<dyn std::error::Error>>
 {
@@ -26,7 +22,7 @@ fn tcn_intent_reconstructs_the_fixed_three_frame_profile() -> Result<(), Box<dyn
     assert_eq!(intent.max_sends(), 3);
     assert_eq!(intent.minimum_send_interval(), Duration::from_millis(100));
     assert!(matches!(intent.kind(), IntentKind::StpTcnProbe));
-    intent.validate(&interface()?)?;
+    intent.validate(&test_fixture::ethernet(0x1041)?)?;
     Ok(())
 }
 
@@ -43,6 +39,6 @@ fn stp_intent_reconstructs_the_fixed_three_frame_profile() -> Result<(), Box<dyn
     assert_eq!(intent.max_sends(), 3);
     assert_eq!(intent.minimum_send_interval(), Duration::from_millis(100));
     assert!(matches!(intent.kind(), IntentKind::StpGuardProbe));
-    intent.validate(&interface()?)?;
+    intent.validate(&test_fixture::ethernet(0x1041)?)?;
     Ok(())
 }
