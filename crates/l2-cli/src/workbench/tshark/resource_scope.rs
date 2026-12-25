@@ -2,7 +2,7 @@
 
 use super::{
     sandbox::{Launch, trusted_system_executable},
-    secure_files::descriptor_source,
+    secure_files::{descriptor_source, open_proc_file},
 };
 mod kernel;
 
@@ -32,7 +32,6 @@ use std::{
 #[path = "../../../tests/workbench/tshark/resource_scope.rs"]
 mod tests;
 
-const PROC_SUPER_MAGIC: u64 = 0x9fa0;
 const MAX_PROC_BYTES: u64 = 64 * 1024;
 const MAX_MOUNTINFO_BYTES: u64 = 1024 * 1024;
 const GATE_SCRIPT: &str = "[[ $PPID == \"$1\" ]] || exit 126; shift; IFS= read -r token && [[ $token == scope ]] || exit 126; exec \"$@\"";
@@ -66,10 +65,11 @@ impl Limits {
         if memory_max == 0 {
             return Err(invalid("TShark memory limit is smaller than a page"));
         }
-        let high = memory_max - memory_max / 4;
+        let high = (memory_max - memory_max / 4) / page * page;
         Ok(Self {
             memory_max,
-            memory_high: high / page * page,
+            // Never throttle down to 0 when memory_max is a single page
+            memory_high: high.max(page),
             swap_max: swap / page * page,
             tasks_max: tasks.get(),
         })
@@ -277,6 +277,26 @@ impl Gate {
         self.verified.as_ref().map(|scope| scope.receipt)
     }
 
+    /// Snapshot live cgroup counters before the scope can be removed by systemd
+    pub(super) fn sample_usage(&mut self) {
+        if self.stopped {
+            return;
+        }
+        let Some(scope) = self.verified.as_mut() else {
+            return;
+        };
+        if scope
+            .receipt
+            .usage
+            .is_some_and(|usage| usage.observed_while_frozen)
+        {
+            return;
+        }
+        if let Some(usage) = observe_usage(&scope.directory, false) {
+            scope.receipt.usage = Some(usage);
+        }
+    }
+
     /// Ask the kernel to stop every task in the verified child scope
     pub(super) fn request_freeze(&mut self) -> io::Result<()> {
         let stopped = self.stopped;
@@ -345,15 +365,12 @@ impl Gate {
             .as_ref()
             .filter(|_| !self.stopped)
             .ok_or_else(|| invalid("TShark scope was not verified"))?;
-        let file = File::from(fs::openat(
+        let file = open_proc_file(
             process,
-            "cgroup",
-            OFlags::RDONLY | OFlags::NOFOLLOW | OFlags::CLOEXEC,
-            Mode::empty(),
-        )?);
-        if u64::try_from(fs::fstatfs(&file)?.f_type).ok() != Some(PROC_SUPER_MAGIC) {
-            return Err(invalid("TShark bootstrap metadata is not procfs"));
-        }
+            Path::new("cgroup"),
+            io::ErrorKind::InvalidData,
+            "TShark bootstrap metadata is not procfs",
+        )?;
         let groups = read_bounded(file, MAX_PROC_BYTES)?;
         let mounts = proc_text(Path::new("/proc/self/mountinfo"), MAX_MOUNTINFO_BYTES)?;
         let paths = hierarchy(&groups, &mounts)?;
@@ -377,6 +394,14 @@ impl Gate {
             .verified
             .as_mut()
             .ok_or_else(|| invalid("TShark scope was not verified"))?;
+        let frozen_sample = scope
+            .receipt
+            .usage
+            .is_some_and(|usage| usage.observed_while_frozen);
+        // Sample usage before mountinfo/parent checks so systemd --collect cannot race ahead
+        if !frozen_sample && let Some(usage) = observe_usage(&scope.directory, false) {
+            scope.receipt.usage = Some(usage);
+        }
         let scope_stat = match fs::fstat(&scope.directory) {
             Ok(stat) => stat,
             Err(error) => {
@@ -391,13 +416,6 @@ impl Gate {
         // The parent may have moved since startup, so check again before signalling
         let mounts = proc_text(Path::new("/proc/self/mountinfo"), MAX_MOUNTINFO_BYTES)?;
         ensure_parent_outside(&parent_cgroups(&mounts)?, &scope_stat)?;
-        let frozen_sample = scope
-            .receipt
-            .usage
-            .is_some_and(|usage| usage.observed_while_frozen);
-        if !frozen_sample {
-            scope.receipt.usage = observe_usage(&scope.directory, false);
-        }
         if let Err(error) = scope.kill.write_all(b"1") {
             if scope_removed(&error) {
                 self.stopped = true;
@@ -468,4 +486,84 @@ fn runtime_micros(remaining: Duration) -> io::Result<u64> {
         return Err(invalid("TShark runtime limit must be finite and positive"));
     }
     Ok(micros)
+}
+
+#[cfg(test)]
+mod regression_tests {
+    use super::*;
+
+    #[test]
+    fn single_page_memory_limit_keeps_nonzero_memory_high() -> io::Result<()> {
+        let page = 4096;
+        let limits = Limits::new(
+            NonZeroU64::new(page).ok_or_else(|| invalid("zero"))?,
+            0,
+            NonZeroU64::new(4).ok_or_else(|| invalid("zero"))?,
+            page,
+        )?;
+        assert_eq!(limits.memory_max, page);
+        assert_eq!(limits.memory_high, page);
+        Ok(())
+    }
+
+    #[test]
+    fn stop_verified_scope_preserves_sampled_usage_after_scope_removal() -> io::Result<()> {
+        let temporary = tempfile::tempdir()?;
+        let dir = File::open(temporary.path())?;
+        let control = tempfile::tempfile()?;
+        std::fs::write(
+            temporary.path().join("memory.events"),
+            "low 0\nhigh 0\nmax 1\noom 1\noom_kill 1\n",
+        )?;
+        std::fs::write(temporary.path().join("pids.events"), "max 2\n")?;
+        let mut gate = Gate {
+            unit: String::from("test.scope"),
+            limits: Limits::new(
+                NonZeroU64::new(8192).ok_or_else(|| invalid("zero"))?,
+                0,
+                NonZeroU64::new(8).ok_or_else(|| invalid("zero"))?,
+                4096,
+            )?,
+            verified: Some(VerifiedScope {
+                child_pid: std::process::id(),
+                directory: dir,
+                kill: control.try_clone()?,
+                freeze: control,
+                freeze_requested: false,
+                frozen: false,
+                receipt: ScopeReceipt {
+                    memory_max_bytes: 8192,
+                    memory_high_bytes: 4096,
+                    swap_max_bytes: 0,
+                    tasks_max: 8,
+                    effective_memory_max_bytes: 8192,
+                    effective_memory_high_bytes: 4096,
+                    effective_swap_max_bytes: 0,
+                    effective_tasks_max: 8,
+                    usage: None,
+                },
+            }),
+            stopped: false,
+            claimed: true,
+        };
+        gate.sample_usage();
+        let sampled = gate.receipt().and_then(|receipt| receipt.usage);
+        assert!(
+            sampled
+                .and_then(|usage| usage.memory_events)
+                .is_some_and(|events| events.oom_kill == 1)
+        );
+        // Simulate systemd --collect removing the counter files before stop completes
+        std::fs::remove_file(temporary.path().join("memory.events"))?;
+        std::fs::remove_file(temporary.path().join("pids.events"))?;
+        gate.sample_usage();
+        let preserved = gate.receipt().and_then(|receipt| receipt.usage);
+        assert!(
+            preserved
+                .and_then(|usage| usage.memory_events)
+                .is_some_and(|events| events.oom_kill == 1)
+        );
+        assert_eq!(preserved.and_then(|usage| usage.tasks_max_events), Some(2));
+        Ok(())
+    }
 }

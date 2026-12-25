@@ -2,9 +2,9 @@
 
 mod presentation;
 
-use super::{carrier_plan::parse_view, input, load, read_bounded};
+use super::{carrier_plan::parse_view, input, load, read_json};
 use crate::{
-    arguments::{CarrierResultsArgs, CarrierResultsCommand, OutputFormat},
+    arguments::{CarrierResultsArgs, CarrierResultsCommand},
     publish,
 };
 use l2_workbench::carrier::discovery::{
@@ -13,88 +13,12 @@ use l2_workbench::carrier::discovery::{
 };
 use std::{error::Error, fs::File, io::Write, path::Path};
 
-#[derive(Clone, Copy)]
-struct DiscoverRequest<'a> {
-    case_path: &'a Path,
-    nodes: &'a [u64],
-    view: &'a str,
-    plan_path: &'a Path,
-    destination: &'a Path,
-    format: OutputFormat,
-    max_plan_bytes: usize,
-    store_options: StoreOptions,
-}
-
-#[derive(Clone, Copy)]
-struct ReplayRequest<'a> {
-    case_path: &'a Path,
-    nodes: &'a [u64],
-    view: &'a str,
-    plan_path: &'a Path,
-    directory: &'a Path,
-    candidate_id: usize,
-    max_plan_bytes: usize,
-    read_options: ResultReadOptions,
-}
-
-#[derive(Clone, Copy)]
-struct ListRequest<'a> {
-    directory: &'a Path,
-    after: Option<usize>,
-    limit: usize,
-    format: OutputFormat,
-    read_options: ResultReadOptions,
-}
-
-#[derive(Clone, Copy)]
-struct ShowRequest<'a> {
-    directory: &'a Path,
-    candidate_id: usize,
-    after_run_id: Option<usize>,
-    limit: usize,
-    partition: &'a str,
-    format: OutputFormat,
-    read_options: ResultReadOptions,
-}
-
-#[derive(Clone, Copy)]
-struct SourcesRequest<'a> {
-    directory: &'a Path,
-    after_sample_id: Option<u64>,
-    limit: usize,
-    format: OutputFormat,
-    read_options: ResultReadOptions,
-}
-
-#[derive(Clone, Copy)]
-struct ExportRequest<'a> {
-    directory: &'a Path,
-    candidate_id: usize,
-    partition: &'a str,
-    read_options: ResultReadOptions,
-}
-
 /// Run one durable result operation
 pub(super) fn run(
     args: &CarrierResultsArgs,
     output: &mut impl Write,
 ) -> Result<bool, Box<dyn Error>> {
     match &args.operation {
-        CarrierResultsCommand::Discover { .. } | CarrierResultsCommand::Replay { .. } => {
-            run_case_operations(&args.operation, output)
-        }
-        CarrierResultsCommand::List { .. }
-        | CarrierResultsCommand::Show { .. }
-        | CarrierResultsCommand::Sources { .. }
-        | CarrierResultsCommand::Export { .. } => run_result_operations(&args.operation, output),
-    }
-}
-
-fn run_case_operations(
-    operation: &CarrierResultsCommand,
-    output: &mut impl Write,
-) -> Result<bool, Box<dyn Error>> {
-    match operation {
         CarrierResultsCommand::Discover {
             case,
             nodes,
@@ -105,22 +29,25 @@ fn run_case_operations(
             max_plan_bytes,
             max_output_bytes,
             max_disk_bytes,
-        } => discover(
-            DiscoverRequest {
-                case_path: case,
-                nodes,
-                view,
-                plan_path: plan,
-                destination: directory,
-                format: *format,
-                max_plan_bytes: *max_plan_bytes,
-                store_options: StoreOptions {
-                    max_output_bytes: *max_output_bytes,
-                    max_disk_bytes: *max_disk_bytes,
-                },
-            },
-            output,
-        ),
+        } => {
+            super::validate_directory_format(*format)?;
+            let store_options = StoreOptions {
+                max_output_bytes: *max_output_bytes,
+                max_disk_bytes: *max_disk_bytes,
+            };
+            let (case, view, plan) = load_case_inputs(case, view, plan, *max_plan_bytes)?;
+            let summary = publish::create_directory(directory, |staging| {
+                let summary =
+                    discover_case_to_store(&case, nodes, view, &plan, staging, store_options)?;
+                let mut manifest = File::create_new(staging.join("manifest.json"))?;
+                serde_json::to_writer(&mut manifest, &summary)?;
+                manifest.sync_all()?;
+                File::open(staging)?.sync_all()?;
+                Ok(summary)
+            })?;
+            presentation::created(output, *format, directory, &summary)?;
+            Ok(case.collection_complete() && summary.enumeration_complete)
+        }
         CarrierResultsCommand::Replay {
             case,
             nodes,
@@ -131,32 +58,20 @@ fn run_case_operations(
             max_plan_bytes,
             max_disk_bytes,
             max_record_bytes,
-        } => replay(
-            ReplayRequest {
-                case_path: case,
-                nodes,
-                view,
-                plan_path: plan,
+        } => {
+            let (case, view, plan) = load_case_inputs(case, view, plan, *max_plan_bytes)?;
+            let store = open_store(
                 directory,
-                candidate_id: *candidate,
-                max_plan_bytes: *max_plan_bytes,
-                read_options: read_options(
+                read_options(
                     *max_disk_bytes,
                     *max_record_bytes,
                     DEFAULT_MAX_RESULT_PAGE_BYTES,
                 ),
-            },
-            output,
-        ),
-        _ => Err("expected a carrier result discover or replay operation".into()),
-    }
-}
-
-fn run_result_operations(
-    operation: &CarrierResultsCommand,
-    output: &mut impl Write,
-) -> Result<bool, Box<dyn Error>> {
-    match operation {
+            )?;
+            let receipt = replay_case_candidate(&case, nodes, view, &plan, &store, *candidate)?;
+            serde_json::to_writer(output, &receipt)?;
+            Ok(receipt.matches_stored_output && case.collection_complete())
+        }
         CarrierResultsCommand::List {
             directory,
             after,
@@ -165,16 +80,24 @@ fn run_result_operations(
             max_disk_bytes,
             max_record_bytes,
             max_page_bytes,
-        } => list(
-            ListRequest {
+        } => {
+            let store = open_store(
                 directory,
-                after: *after,
-                limit: *limit,
-                format: *format,
-                read_options: read_options(*max_disk_bytes, *max_record_bytes, *max_page_bytes),
-            },
-            output,
-        ),
+                read_options(*max_disk_bytes, *max_record_bytes, *max_page_bytes),
+            )?;
+            let page = store.list_candidates(*after, *limit)?;
+            presentation::list(output, *format, store.summary(), &page)?;
+            Ok(true)
+        }
+        other => run_item_query(other, output),
+    }
+}
+
+fn run_item_query(
+    operation: &CarrierResultsCommand,
+    output: &mut impl Write,
+) -> Result<bool, Box<dyn Error>> {
+    match operation {
         CarrierResultsCommand::Show {
             directory,
             candidate,
@@ -185,18 +108,21 @@ fn run_result_operations(
             max_disk_bytes,
             max_record_bytes,
             max_page_bytes,
-        } => show(
-            ShowRequest {
+        } => {
+            let store = open_store(
                 directory,
-                candidate_id: *candidate,
-                after_run_id: *after_run_id,
-                limit: *limit,
-                partition,
-                format: *format,
-                read_options: read_options(*max_disk_bytes, *max_record_bytes, *max_page_bytes),
-            },
-            output,
-        ),
+                read_options(*max_disk_bytes, *max_record_bytes, *max_page_bytes),
+            )?;
+            let candidate_row = store.candidate(*candidate)?;
+            let runs = store.printable_runs(
+                *candidate,
+                parse_partition(partition)?,
+                *after_run_id,
+                *limit,
+            )?;
+            presentation::candidate(output, *format, &candidate_row, &runs)?;
+            Ok(true)
+        }
         CarrierResultsCommand::Sources {
             directory,
             after_sample_id,
@@ -205,37 +131,56 @@ fn run_result_operations(
             max_disk_bytes,
             max_record_bytes,
             max_page_bytes,
-        } => sources(
-            SourcesRequest {
+        } => {
+            let store = open_store(
                 directory,
-                after_sample_id: *after_sample_id,
-                limit: *limit,
-                format: *format,
-                read_options: read_options(*max_disk_bytes, *max_record_bytes, *max_page_bytes),
-            },
-            output,
-        ),
+                read_options(*max_disk_bytes, *max_record_bytes, *max_page_bytes),
+            )?;
+            let page = store.sample_receipts(*after_sample_id, *limit)?;
+            presentation::sources(output, *format, store.summary(), &page)?;
+            Ok(true)
+        }
         CarrierResultsCommand::Export {
             directory,
             candidate,
             partition,
             max_disk_bytes,
             max_record_bytes,
-        } => export(
-            ExportRequest {
+        } => {
+            let store = open_store(
                 directory,
-                candidate_id: *candidate,
-                partition,
-                read_options: read_options(
+                read_options(
                     *max_disk_bytes,
                     *max_record_bytes,
                     DEFAULT_MAX_RESULT_PAGE_BYTES,
                 ),
-            },
-            output,
-        ),
-        _ => Err("expected a carrier result retrieval or export operation".into()),
+            )?;
+            store.export_output(*candidate, parse_partition(partition)?, output)?;
+            Ok(true)
+        }
+        CarrierResultsCommand::Discover { .. }
+        | CarrierResultsCommand::Replay { .. }
+        | CarrierResultsCommand::List { .. } => Err("unexpected carrier result operation".into()),
     }
+}
+
+fn load_case_inputs(
+    case_path: &Path,
+    view: &str,
+    plan_path: &Path,
+    max_plan_bytes: usize,
+) -> Result<
+    (
+        l2_workbench::evidence::Case,
+        l2_workbench::carrier::discovery::DiscoveryView,
+        l2_workbench::carrier::discovery::DiscoveryPlan,
+    ),
+    Box<dyn Error>,
+> {
+    let view = parse_view(view)?;
+    let plan = read_plan(plan_path, max_plan_bytes)?;
+    let case = load(case_path)?;
+    Ok((case, view, plan))
 }
 
 const fn read_options(
@@ -257,84 +202,6 @@ fn open_store(
     DiscoveryResultStore::open_with_options(directory, options)
 }
 
-fn list(request: ListRequest<'_>, output: &mut impl Write) -> Result<bool, Box<dyn Error>> {
-    let store = open_store(request.directory, request.read_options)?;
-    let page = store.list_candidates(request.after, request.limit)?;
-    presentation::list(output, request.format, store.summary(), &page)?;
-    Ok(true)
-}
-
-fn show(request: ShowRequest<'_>, output: &mut impl Write) -> Result<bool, Box<dyn Error>> {
-    let store = open_store(request.directory, request.read_options)?;
-    let candidate = store.candidate(request.candidate_id)?;
-    let runs = store.printable_runs(
-        request.candidate_id,
-        parse_partition(request.partition)?,
-        request.after_run_id,
-        request.limit,
-    )?;
-    presentation::candidate(output, request.format, &candidate, &runs)?;
-    Ok(true)
-}
-
-fn sources(request: SourcesRequest<'_>, output: &mut impl Write) -> Result<bool, Box<dyn Error>> {
-    let store = open_store(request.directory, request.read_options)?;
-    let page = store.sample_receipts(request.after_sample_id, request.limit)?;
-    presentation::sources(output, request.format, store.summary(), &page)?;
-    Ok(true)
-}
-
-fn export(request: ExportRequest<'_>, output: &mut impl Write) -> Result<bool, Box<dyn Error>> {
-    let store = open_store(request.directory, request.read_options)?;
-    store.export_output(
-        request.candidate_id,
-        parse_partition(request.partition)?,
-        output,
-    )?;
-    Ok(true)
-}
-
-fn discover(request: DiscoverRequest<'_>, output: &mut impl Write) -> Result<bool, Box<dyn Error>> {
-    super::validate_directory_format(request.format)?;
-    let view = parse_view(request.view)?;
-    let plan = read_plan(request.plan_path, request.max_plan_bytes)?;
-    let case = load(request.case_path)?;
-    let summary = publish::create_directory(request.destination, |staging| {
-        let summary = discover_case_to_store(
-            &case,
-            request.nodes,
-            view,
-            &plan,
-            staging,
-            request.store_options,
-        )?;
-        let mut manifest = File::create_new(staging.join("manifest.json"))?;
-        serde_json::to_writer(&mut manifest, &summary)?;
-        manifest.sync_all()?;
-        File::open(staging)?.sync_all()?;
-        Ok(summary)
-    })?;
-    presentation::created(output, request.format, request.destination, &summary)?;
-    Ok(case.collection_complete() && summary.enumeration_complete)
-}
-
-fn replay(request: ReplayRequest<'_>, output: &mut impl Write) -> Result<bool, Box<dyn Error>> {
-    let view = parse_view(request.view)?;
-    let plan = read_plan(request.plan_path, request.max_plan_bytes)?;
-    let case = load(request.case_path)?;
-    let store = open_store(request.directory, request.read_options)?;
-    let receipt = replay_case_candidate(
-        &case,
-        request.nodes,
-        view,
-        &plan,
-        &store,
-        request.candidate_id,
-    )?;
-    serde_json::to_writer(output, &receipt)?;
-    Ok(receipt.matches_stored_output && case.collection_complete())
-}
-
 fn read_plan(
     path: &Path,
     maximum: usize,
@@ -342,8 +209,7 @@ fn read_plan(
     if maximum == 0 || maximum.checked_add(1).is_none() {
         return Err("max-plan-bytes must be positive and allow oversize detection".into());
     }
-    let bytes = read_bounded(input::regular_no_follow(path)?, maximum)?;
-    Ok(serde_json::from_slice(&bytes)?)
+    read_json(input::regular_no_follow(path)?, maximum)
 }
 
 fn parse_partition(value: &str) -> Result<Partition, Box<dyn Error>> {

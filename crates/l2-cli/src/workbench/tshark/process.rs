@@ -14,12 +14,13 @@ use nix::{
 use std::os::unix::process::CommandExt;
 use std::{
     cmp::Ordering,
+    collections::VecDeque,
     error::Error,
     ffi::OsString,
     fmt,
     fs::{self, File},
     io::{self, Read, Write},
-    path::Path,
+    path::{Path, PathBuf},
     process::{Child, Command, ExitStatus, Stdio},
     sync::{Arc, Mutex, MutexGuard, mpsc},
     thread::{self, JoinHandle},
@@ -73,23 +74,90 @@ impl ObjectExportTimeout {
             use fmt::Write as _;
             let _ = write!(issue, " after child exit status {status}");
         }
-        let diagnostic = String::from_utf8_lossy(&self.stderr);
-        if !diagnostic.trim().is_empty() {
-            issue.push_str(": ");
-            issue.push_str(diagnostic.trim());
-        }
-        if self.stderr_truncated {
-            issue.push_str(" [diagnostic output truncated]");
-        } else if !self.stderr_complete {
-            issue.push_str(" [diagnostic output incomplete at timeout]");
-        }
+        append_diagnostic_summary(
+            &mut issue,
+            &self.stderr,
+            self.stderr_truncated,
+            self.stderr_complete,
+            "at timeout",
+        );
         issue
+    }
+}
+
+#[derive(Debug)]
+pub(super) struct ObjectExportResourceLimit {
+    pub limit: ResourceLimit,
+    pub stderr: Vec<u8>,
+    pub stderr_truncated: bool,
+    pub stderr_complete: bool,
+    pub usage: ObjectExportUsage,
+    pub stable_objects: Vec<StableObject>,
+}
+
+impl ObjectExportResourceLimit {
+    pub(super) fn describe(&self) -> String {
+        let mut issue = String::from(match self.limit {
+            ResourceLimit::Memory => {
+                "TShark object export reached an out-of-memory condition in its resource scope"
+            }
+            ResourceLimit::Tasks => {
+                "TShark object export reached the task limit in its resource scope"
+            }
+        });
+        append_diagnostic_summary(
+            &mut issue,
+            &self.stderr,
+            self.stderr_truncated,
+            self.stderr_complete,
+            "at resource limit",
+        );
+        issue
+    }
+
+    pub(super) fn diagnostic_issue(&self) -> Option<String> {
+        let diagnostic = String::from_utf8_lossy(&self.stderr);
+        if diagnostic.trim().is_empty() && !self.stderr_truncated {
+            return None;
+        }
+        let mut issue = String::from("TShark object export diagnostics before resource limit");
+        append_diagnostic_summary(
+            &mut issue,
+            &self.stderr,
+            self.stderr_truncated,
+            self.stderr_complete,
+            "at resource limit",
+        );
+        Some(issue)
+    }
+}
+
+fn append_diagnostic_summary(
+    issue: &mut String,
+    stderr: &[u8],
+    truncated: bool,
+    complete: bool,
+    incomplete_context: &str,
+) {
+    let diagnostic = String::from_utf8_lossy(stderr);
+    if !diagnostic.trim().is_empty() {
+        issue.push_str(": ");
+        issue.push_str(diagnostic.trim());
+    }
+    if truncated {
+        issue.push_str(" [diagnostic output truncated]");
+    } else if !complete {
+        use fmt::Write as _;
+        let _ = write!(
+            issue,
+            " [diagnostic output incomplete {incomplete_context}]"
+        );
     }
 }
 
 #[derive(Default)]
 struct DiagnosticState {
-    stderr: Vec<u8>,
+    stderr: VecDeque<u8>,
     truncated: bool,
     complete: bool,
     error: Option<String>,
@@ -125,6 +193,10 @@ trait WorkerSpawner {
 trait ProcessGate {
     fn verify(&mut self, child: u32) -> io::Result<bool>;
     fn stop(&mut self, deadline: Instant) -> io::Result<()>;
+    fn sample_usage(&mut self) {}
+    fn receipt(&self) -> Option<l2_workbench::tshark::ScopeReceipt> {
+        None
+    }
     #[cfg(target_os = "linux")]
     fn verify_member(&self, process: &File) -> io::Result<()>;
     #[cfg(target_os = "linux")]
@@ -142,6 +214,12 @@ impl ProcessGate for super::resource_scope::Gate {
     }
     fn stop(&mut self, deadline: Instant) -> io::Result<()> {
         self.stop_verified_scope(deadline)
+    }
+    fn sample_usage(&mut self) {
+        self.sample_usage();
+    }
+    fn receipt(&self) -> Option<l2_workbench::tshark::ScopeReceipt> {
+        self.receipt()
     }
     fn verify_member(&self, process: &File) -> io::Result<()> {
         self.verify_member(process)
@@ -202,6 +280,22 @@ impl<'a> ScopeSession<'a> {
             drop(child.stdin.take());
         }
         Ok(())
+    }
+
+    fn sample_usage(&mut self) {
+        if self.verified
+            && !self.stopped
+            && let Some(gate) = self.gate.as_deref_mut()
+        {
+            gate.sample_usage();
+        }
+    }
+
+    fn receipt(&self) -> Option<l2_workbench::tshark::ScopeReceipt> {
+        if !self.verified {
+            return None;
+        }
+        self.gate.as_deref().and_then(ProcessGate::receipt)
     }
 
     fn stop(&mut self) -> Result<(), io::Error> {
@@ -326,7 +420,7 @@ fn abort_with_workers<const WORKERS: usize>(
     workers: [JoinHandle<()>; WORKERS],
     primary: ProcessError,
 ) -> ProcessError {
-    abort_workers_then(scope, child, workers, primary, |error| error)
+    abort_workers_then(scope, child, workers, primary, |_, error| error)
 }
 
 fn abort_workers_then<const WORKERS: usize>(
@@ -334,7 +428,7 @@ fn abort_workers_then<const WORKERS: usize>(
     child: &mut Child,
     workers: [JoinHandle<()>; WORKERS],
     primary: ProcessError,
-    map_error: impl FnOnce(ProcessError) -> ProcessError,
+    map_error: impl FnOnce(&ScopeSession<'_>, ProcessError) -> ProcessError,
 ) -> ProcessError {
     let lost = matches!(&primary, ProcessError::Read(source) if lost_child(source));
     let cleanup = scope.stop();
@@ -342,7 +436,7 @@ fn abort_workers_then<const WORKERS: usize>(
         stop_and_reap(child);
     }
     join_workers_after_stop(workers);
-    with_cleanup_error(map_error(primary), cleanup)
+    with_cleanup_error(map_error(scope, primary), cleanup)
 }
 
 struct ThreadSpawner;
@@ -379,6 +473,7 @@ pub(super) enum ProcessError {
     OutputLimit,
     ObjectExportLimit(ObjectExportLimit),
     ObjectExportTimeout(ObjectExportTimeout),
+    ObjectExportResourceLimit(ObjectExportResourceLimit),
 }
 
 impl fmt::Display for ProcessError {
@@ -423,6 +518,7 @@ impl fmt::Display for ProcessError {
             Self::OutputLimit => formatter.write_str("TShark output exceeded its byte budget"),
             Self::ObjectExportLimit(limit) => formatter.write_str(&limit.describe()),
             Self::ObjectExportTimeout(timeout) => formatter.write_str(&timeout.describe()),
+            Self::ObjectExportResourceLimit(limit) => formatter.write_str(&limit.describe()),
         }
     }
 }
@@ -624,7 +720,8 @@ fn run_capture(
         scope.gate.is_some(),
     )?;
     let (stdout, stderr) = (|| -> Result<_, ProcessError> {
-        scope.enter(&mut child, deadline, job, false)?;
+        // Keep stdin open so the sandbox supervisor holds the scope until usage is sampled
+        scope.enter(&mut child, deadline, job, scope.gate.is_some())?;
         let stdout = child
             .stdout
             .take()
@@ -693,6 +790,17 @@ fn wait_for_capture(
             }
             if status.is_none() {
                 status = observe_exit(child).map_err(ProcessError::Read)?;
+                if status.is_some() {
+                    scope.sample_usage();
+                }
+            }
+            if stdout_result.is_some() && stderr_result.is_some() && child.stdin.is_some() {
+                // Sample live counters before releasing the supervisor to exit the scope
+                scope.sample_usage();
+                drop(child.stdin.take());
+                if status.is_none() {
+                    status = observe_exit(child).map_err(ProcessError::Read)?;
+                }
             }
             if status.is_some() && stdout_result.is_some() && stderr_result.is_some() {
                 return Ok(());
@@ -831,9 +939,18 @@ fn run_streaming_with_spawner(
     )
 }
 
-fn map_timeout(error: ProcessError, timeout: impl FnOnce() -> ProcessError) -> ProcessError {
+fn map_streaming_error(
+    scope: &ScopeSession<'_>,
+    monitor: &StreamingMonitor,
+    error: ProcessError,
+) -> ProcessError {
+    if matches!(error, ProcessError::Containment(_))
+        && let Some(limit) = scope.receipt().as_ref().and_then(resource_limit)
+    {
+        return ProcessError::ObjectExportResourceLimit(monitor.resource_limit_receipt(limit));
+    }
     if matches!(error, ProcessError::TimedOut) {
-        timeout()
+        ProcessError::ObjectExportTimeout(monitor.timeout_receipt())
     } else {
         error
     }
@@ -874,7 +991,11 @@ fn run_streaming_inner(
         scope.gate.is_some(),
     )?;
     if let Err(error) = scope.enter(&mut child, policy.deadline, policy.job, output_bootstrap) {
-        let error = map_timeout(error, || empty_stream_timeout(policy));
+        let error = if matches!(error, ProcessError::TimedOut) {
+            empty_stream_timeout(policy)
+        } else {
+            error
+        };
         return Err(stop_after_error(&mut scope, &mut child, error));
     }
     let (worker, diagnostics) = start_diagnostic_worker(&mut child, policy, &mut scope, spawner)?;
@@ -884,10 +1005,13 @@ fn run_streaming_inner(
         match bootstrap_output(&mut child, storage, &scope, policy.deadline, policy.job) {
             Ok((root, control)) => (Some(root), Some(control)),
             Err(error) => {
-                let error = map_timeout(error, || {
-                    ProcessError::ObjectExportTimeout(monitor.timeout_receipt())
-                });
-                return Err(abort_with_workers(&mut scope, &mut child, [worker], error));
+                return Err(abort_workers_then(
+                    &mut scope,
+                    &mut child,
+                    [worker],
+                    error,
+                    |scope, error| map_streaming_error(scope, &monitor, error),
+                ));
             }
         }
     } else {
@@ -979,19 +1103,23 @@ fn wait_for_streaming(
                     }
                 };
                 if let Err(error) = check_budget(policy.deadline, policy.job) {
-                    return Err(map_timeout(error, || {
+                    return Err(if matches!(error, ProcessError::TimedOut) {
                         ProcessError::ObjectExportTimeout(monitor.timeout_receipt())
-                    }));
+                    } else {
+                        error
+                    });
                 }
                 return Ok(output);
             }
             Ok(None) => thread::sleep(POLL_SLEEP),
             Err(error) => {
-                return Err(abort_workers_then(scope, child, [worker], error, |error| {
-                    map_timeout(error, || {
-                        ProcessError::ObjectExportTimeout(monitor.timeout_receipt())
-                    })
-                }));
+                return Err(abort_workers_then(
+                    scope,
+                    child,
+                    [worker],
+                    error,
+                    |scope, error| map_streaming_error(scope, monitor, error),
+                ));
             }
         }
     }
@@ -1017,13 +1145,23 @@ fn poll_output_control(
     let Some(control) = control else {
         return Ok(());
     };
-    if let Some(status) = control.poll(policy.deadline, policy.job)? {
-        scope.finish_output(child.id(), policy.deadline, policy.job)?;
-        monitor.status = Some(ExitStatus::from_raw(i32::from(status) << 8));
-    } else if !control.complete && observe_exit(child).map_err(ProcessError::Read)?.is_some() {
-        return Err(invalid_control(
-            "sandbox supervisor exited before completion",
-        ));
+    match control.poll(policy.deadline, policy.job) {
+        Ok(Some(status)) => {
+            scope.finish_output(child.id(), policy.deadline, policy.job)?;
+            monitor.status = Some(ExitStatus::from_raw(i32::from(status) << 8));
+        }
+        Ok(None) => {
+            if !control.complete && observe_exit(child).map_err(ProcessError::Read)?.is_some() {
+                scope.sample_usage();
+                return Err(invalid_control(
+                    "sandbox supervisor exited before completion",
+                ));
+            }
+        }
+        Err(error) => {
+            scope.sample_usage();
+            return Err(error);
+        }
     }
     Ok(())
 }
@@ -1080,15 +1218,16 @@ impl<R: Read> OutputControl<R> {
         }
         loop {
             check_budget(deadline, job)?;
-            let mut byte = [0_u8; 1];
-            match self.reader.read(&mut byte) {
-                Ok(0) => return Err(invalid_control("sandbox control ended before completion")),
-                Ok(_) => {
+            match read_nonblocking_byte(&mut self.reader)? {
+                NonblockingByte::WouldBlock => return Ok(None),
+                NonblockingByte::Eof => {
+                    return Err(invalid_control("sandbox control ended before completion"));
+                }
+                NonblockingByte::Byte(byte) => {
                     self.bytes += 1;
                     if self.bytes > MAX_CONTROL_BYTES {
                         return Err(invalid_control("sandbox control exceeded its byte limit"));
                     }
-                    let [byte] = byte;
                     if byte == b'\n' {
                         if let Some(status) = self.finish_line()? {
                             self.complete = true;
@@ -1098,9 +1237,6 @@ impl<R: Read> OutputControl<R> {
                         self.line.push(byte);
                     }
                 }
-                Err(error) if error.kind() == io::ErrorKind::Interrupted => {}
-                Err(error) if error.kind() == io::ErrorKind::WouldBlock => return Ok(None),
-                Err(error) => return Err(ProcessError::Containment(error)),
             }
         }
     }
@@ -1196,6 +1332,29 @@ fn bootstrap_output(
 }
 
 #[cfg(target_os = "linux")]
+enum NonblockingByte {
+    Byte(u8),
+    WouldBlock,
+    Eof,
+}
+
+#[cfg(target_os = "linux")]
+fn read_nonblocking_byte(reader: &mut impl Read) -> Result<NonblockingByte, ProcessError> {
+    let mut byte = [0_u8; 1];
+    loop {
+        match reader.read(&mut byte) {
+            Ok(0) => return Ok(NonblockingByte::Eof),
+            Ok(_) => return Ok(NonblockingByte::Byte(byte[0])),
+            Err(error) if error.kind() == io::ErrorKind::Interrupted => {}
+            Err(error) if error.kind() == io::ErrorKind::WouldBlock => {
+                return Ok(NonblockingByte::WouldBlock);
+            }
+            Err(error) => return Err(ProcessError::Containment(error)),
+        }
+    }
+}
+
+#[cfg(target_os = "linux")]
 fn read_bootstrap_line(
     reader: &mut impl Read,
     deadline: Instant,
@@ -1205,16 +1364,15 @@ fn read_bootstrap_line(
     let mut line = Vec::new();
     loop {
         check_budget(deadline, job)?;
-        let mut byte = [0_u8; 1];
-        match reader.read(&mut byte) {
-            Ok(0) => {
+        match read_nonblocking_byte(reader)? {
+            NonblockingByte::Eof => {
                 return Err(ProcessError::Containment(io::Error::new(
                     io::ErrorKind::UnexpectedEof,
                     "sandbox bootstrap ended early",
                 )));
             }
-            Ok(_) => {
-                let [byte] = byte;
+            NonblockingByte::WouldBlock => thread::sleep(POLL_SLEEP),
+            NonblockingByte::Byte(byte) => {
                 line.push(byte);
                 if byte == b'\n' {
                     return Ok(line);
@@ -1223,9 +1381,6 @@ fn read_bootstrap_line(
                     return Err(invalid_control("sandbox status line is too long"));
                 }
             }
-            Err(error) if error.kind() == io::ErrorKind::Interrupted => {}
-            Err(error) if error.kind() == io::ErrorKind::WouldBlock => thread::sleep(POLL_SLEEP),
-            Err(error) => return Err(ProcessError::Containment(error)),
         }
     }
 }
@@ -1294,12 +1449,12 @@ impl StreamingMonitor {
             stop_group_before_final_scan(child, policy)?;
             #[cfg(all(test, target_os = "linux", not(target_env = "uclibc")))]
             tests::before_final_scan();
-            self.scan_objects(policy)?;
+            self.scan_objects_mode(policy, true)?;
             check_budget(policy.deadline, policy.job)?;
             return self.finish().map(Some);
         }
         if Instant::now() >= self.next_scan {
-            self.scan_objects(policy)?;
+            self.scan_objects_mode(policy, false)?;
             self.next_scan = Instant::now() + Duration::from_millis(50);
             check_budget(policy.deadline, policy.job)?;
         }
@@ -1316,22 +1471,33 @@ impl StreamingMonitor {
         }
         let diagnostics = state
             .complete
-            .then(|| (state.stderr.clone(), state.truncated));
+            .then(|| (diagnostic_bytes(&state), state.truncated));
         drop(state);
         self.diagnostics = diagnostics;
         Ok(())
     }
 
+    #[cfg(test)]
     fn scan_objects(&mut self, policy: StreamingPolicy<'_>) -> Result<(), ProcessError> {
-        match observe_object_tree(policy, &mut self.usage) {
+        self.scan_objects_mode(policy, true)
+    }
+
+    fn scan_objects_mode(
+        &mut self,
+        policy: StreamingPolicy<'_>,
+        final_scan: bool,
+    ) -> Result<(), ProcessError> {
+        match observe_object_tree_mode(policy, &mut self.usage, final_scan) {
             Ok(current) => {
-                // Every non-directory must be a private regular file in a protocol directory
-                self.unsafe_entries = usize::try_from(current.files).ok()
-                    != Some(current.stable_objects.len())
-                    || current.entries - current.files != policy.protocol_directory_count;
-                self.stable_objects =
-                    intersect_object_scans(&self.previous_objects, &current.stable_objects);
-                self.previous_objects = current.stable_objects;
+                if !current.transient_change {
+                    // Every non-directory must be a private regular file in a protocol directory
+                    self.unsafe_entries = usize::try_from(current.files).ok()
+                        != Some(current.stable_objects.len())
+                        || current.entries - current.files != policy.protocol_directory_count;
+                    self.stable_objects =
+                        intersect_object_scans(&self.previous_objects, &current.stable_objects);
+                    self.previous_objects = current.stable_objects;
+                }
                 Ok(())
             }
             Err(ProcessError::ObjectExportLimit(mut limit)) => {
@@ -1370,7 +1536,7 @@ impl StreamingMonitor {
     fn timeout_receipt(&self) -> ObjectExportTimeout {
         let state = lock_diagnostics(&self.diagnostic_state);
         ObjectExportTimeout {
-            stderr: state.stderr.clone(),
+            stderr: diagnostic_bytes(&state),
             stderr_truncated: state.truncated,
             stderr_complete: state.complete && state.error.is_none(),
             status: self.status,
@@ -1378,29 +1544,90 @@ impl StreamingMonitor {
             stable_objects: self.stable_objects.clone(),
         }
     }
+
+    fn resource_limit_receipt(&self, limit: ResourceLimit) -> ObjectExportResourceLimit {
+        let state = lock_diagnostics(&self.diagnostic_state);
+        ObjectExportResourceLimit {
+            limit,
+            stderr: diagnostic_bytes(&state),
+            stderr_truncated: state.truncated,
+            stderr_complete: state.complete && state.error.is_none(),
+            usage: self.usage,
+            stable_objects: self.stable_objects.clone(),
+        }
+    }
 }
 
+fn diagnostic_bytes(state: &DiagnosticState) -> Vec<u8> {
+    state.stderr.iter().copied().collect()
+}
+
+const MAX_PINNED_DIRECTORIES: usize = 32;
+
+#[cfg(test)]
 fn observe_object_tree(
     policy: StreamingPolicy<'_>,
     usage: &mut ObjectExportUsage,
 ) -> Result<ObjectTreeScan, ProcessError> {
+    observe_object_tree_mode(policy, usage, true)
+}
+
+fn observe_object_tree_mode(
+    policy: StreamingPolicy<'_>,
+    usage: &mut ObjectExportUsage,
+    final_scan: bool,
+) -> Result<ObjectTreeScan, ProcessError> {
     usage.temporary_scan_complete = false;
     check_budget(policy.deadline, policy.job)?;
     let root_directory = open_tree_directory(policy.object_root).map_err(ProcessError::Read)?;
-    let mut directories = vec![(std::path::PathBuf::new(), root_directory)];
+    // Cap pinned directory descriptors so adversarial subdirs cannot exhaust parent FDs
+    let mut directories: Vec<(PathBuf, Option<File>)> = vec![(
+        PathBuf::new(),
+        Some(root_directory.try_clone().map_err(ProcessError::Read)?),
+    )];
     let maximum_entries = policy
         .object_budget
         .temporary_files
         .checked_add(policy.protocol_directory_count)
         .ok_or_else(|| read_other("TShark object entry budget overflow"))?;
     let mut scan = ObjectTreeScan::default();
-    while let Some((relative_directory, directory)) = directories.pop() {
+    while let Some((relative_directory, pinned_directory)) = directories.pop() {
         check_budget(policy.deadline, policy.job)?;
+        let directory = match pinned_directory {
+            Some(directory) => directory,
+            None => match open_relative_tree_directory(&root_directory, &relative_directory) {
+                Ok(directory) => directory,
+                Err(error) if !final_scan && is_transient_scan_error(&error) => {
+                    scan.transient_change = true;
+                    continue;
+                }
+                Err(error) => return Err(ProcessError::Read(error)),
+            },
+        };
         // Each descriptor pins its directory even if the child replaces its name
         let directory_path = tree_directory_source(&directory).map_err(ProcessError::Read)?;
-        for entry in fs::read_dir(directory_path).map_err(ProcessError::Read)? {
+        let entries = match fs::read_dir(directory_path) {
+            Ok(entries) => entries,
+            Err(error)
+                if !final_scan
+                    && !relative_directory.as_os_str().is_empty()
+                    && is_transient_scan_error(&error) =>
+            {
+                scan.transient_change = true;
+                continue;
+            }
+            Err(error) => return Err(ProcessError::Read(error)),
+        };
+        for entry in entries {
             check_budget(policy.deadline, policy.job)?;
-            let entry = entry.map_err(ProcessError::Read)?;
+            let entry = match entry {
+                Ok(entry) => entry,
+                Err(error) if !final_scan && is_transient_scan_error(&error) => {
+                    scan.transient_change = true;
+                    continue;
+                }
+                Err(error) => return Err(ProcessError::Read(error)),
+            };
             observe_tree_entry(
                 &entry,
                 &mut directories,
@@ -1409,6 +1636,7 @@ fn observe_object_tree(
                 maximum_entries,
                 policy.object_budget,
                 usage,
+                final_scan,
             )?;
             #[cfg(all(test, target_os = "linux"))]
             tests::after_tree_entry();
@@ -1420,7 +1648,7 @@ fn observe_object_tree(
     scan.stable_objects
         .sort_by(|left, right| left.relative_path.cmp(&right.relative_path));
     check_budget(policy.deadline, policy.job)?;
-    usage.temporary_scan_complete = true;
+    usage.temporary_scan_complete = !scan.transient_change;
     Ok(scan)
 }
 
@@ -1429,7 +1657,15 @@ struct ObjectTreeScan {
     bytes: u64,
     files: u64,
     entries: u64,
+    transient_change: bool,
     stable_objects: Vec<StableObject>,
+}
+
+fn is_transient_scan_error(error: &io::Error) -> bool {
+    matches!(
+        error.kind(),
+        io::ErrorKind::NotFound | io::ErrorKind::NotADirectory
+    )
 }
 
 fn bump_peak(
@@ -1459,24 +1695,36 @@ const fn check_limit(
     Ok(())
 }
 
+#[expect(
+    clippy::too_many_arguments,
+    reason = "tree entry observation updates scan counters and directory queue in place"
+)]
 fn observe_tree_entry(
     entry: &fs::DirEntry,
-    directories: &mut Vec<(std::path::PathBuf, File)>,
+    directories: &mut Vec<(PathBuf, Option<File>)>,
     relative_directory: &Path,
     scan: &mut ObjectTreeScan,
     maximum_entries: u64,
     budget: ObjectExportBudget,
     usage: &mut ObjectExportUsage,
+    final_scan: bool,
 ) -> Result<(), ProcessError> {
+    let path = entry.path();
+    let relative_path = relative_directory.join(entry.file_name());
+    let metadata = match fs::symlink_metadata(&path) {
+        Ok(metadata) => metadata,
+        Err(error) if !final_scan && is_transient_scan_error(&error) => {
+            scan.transient_change = true;
+            return Ok(());
+        }
+        Err(error) => return Err(ProcessError::Read(error)),
+    };
     bump_peak(
         &mut scan.entries,
         1,
         &mut usage.temporary_tree_entries_peak,
         "TShark tree entry count overflow",
     )?;
-    let path = entry.path();
-    let relative_path = relative_directory.join(entry.file_name());
-    let metadata = fs::symlink_metadata(&path).map_err(ProcessError::Read)?;
     if metadata.file_type().is_dir() {
         check_limit(
             scan.entries,
@@ -1484,10 +1732,19 @@ fn observe_tree_entry(
             ObjectExportResource::TreeEntries,
             *usage,
         )?;
-        directories.push((
-            relative_path,
-            open_tree_directory(&path).map_err(ProcessError::Read)?,
-        ));
+        let pinned = if directories.len() < MAX_PINNED_DIRECTORIES {
+            match open_tree_directory(&path) {
+                Ok(directory) => Some(directory),
+                Err(error) if !final_scan && is_transient_scan_error(&error) => {
+                    scan.transient_change = true;
+                    return Ok(());
+                }
+                Err(error) => return Err(ProcessError::Read(error)),
+            }
+        } else {
+            None
+        };
+        directories.push((relative_path, pinned));
         return Ok(());
     }
     bump_peak(
@@ -1554,6 +1811,25 @@ fn open_tree_directory(path: &Path) -> io::Result<File> {
         .open(path)
 }
 
+#[cfg(target_os = "linux")]
+fn open_relative_tree_directory(root: &File, relative: &Path) -> io::Result<File> {
+    use rustix::fs::{Mode, OFlags, openat};
+    use std::path::Component;
+
+    let flags = OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC;
+    let mut current = root.try_clone()?;
+    for component in relative.components() {
+        let Component::Normal(name) = component else {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "invalid relative object directory path",
+            ));
+        };
+        current = File::from(openat(&current, name, flags, Mode::empty())?);
+    }
+    Ok(current)
+}
+
 #[cfg(not(target_os = "linux"))]
 fn unsupported_scan() -> io::Error {
     io::Error::new(
@@ -1564,6 +1840,11 @@ fn unsupported_scan() -> io::Error {
 
 #[cfg(not(target_os = "linux"))]
 fn open_tree_directory(_path: &Path) -> io::Result<File> {
+    Err(unsupported_scan())
+}
+
+#[cfg(not(target_os = "linux"))]
+fn open_relative_tree_directory(_root: &File, _relative: &Path) -> io::Result<File> {
     Err(unsupported_scan())
 }
 
@@ -1632,13 +1913,13 @@ fn append_diagnostic_tail(
         state.stderr.clear();
         skip
     } else {
-        state.stderr.drain(..excess);
+        drop(state.stderr.drain(..excess));
         0
     };
     let slice = buffer
         .get(start..count)
         .ok_or_else(|| io::Error::other("diagnostic buffer range is invalid"))?;
-    state.stderr.extend_from_slice(slice);
+    state.stderr.extend(slice.iter().copied());
     drop(state);
     Ok(())
 }
@@ -1707,7 +1988,7 @@ fn check_sigchld_policy(status: &str) -> io::Result<()> {
     Ok(())
 }
 
-fn capture(mut reader: impl Read, maximum: usize) -> Result<Vec<u8>, ProcessError> {
+pub(super) fn capture(mut reader: impl Read, maximum: usize) -> Result<Vec<u8>, ProcessError> {
     let mut bytes = Vec::new();
     let mut scratch = [0_u8; 8192];
     loop {
@@ -1716,7 +1997,10 @@ fn capture(mut reader: impl Read, maximum: usize) -> Result<Vec<u8>, ProcessErro
         let read_size = remaining.clamp(1, scratch.len());
         let (buffer, _) = scratch.split_at_mut(read_size);
         let count = match reader.read(buffer) {
-            Ok(0) => return Ok(bytes),
+            Ok(0) => {
+                bytes.shrink_to_fit();
+                return Ok(bytes);
+            }
             Ok(count) => count,
             Err(error) if error.kind() == io::ErrorKind::Interrupted => continue,
             Err(error) => return Err(ProcessError::Read(error)),
@@ -2019,4 +2303,180 @@ fn parse_process_group_stat(stat: &str) -> io::Result<(&str, u32, u32)> {
         .and_then(|value| value.parse().ok())
         .ok_or_else(|| io::Error::other("invalid process thread count"))?;
     Ok((state, group, threads))
+}
+
+#[cfg(all(test, target_os = "linux"))]
+mod regression_tests {
+    use super::*;
+    use l2_workbench::{
+        job::CgroupMemoryEvents,
+        tshark::{ScopeReceipt, ScopeUsage},
+    };
+
+    #[test]
+    fn observe_object_tree_bounds_open_fds_with_many_subdirectories() -> Result<(), Box<dyn Error>>
+    {
+        let temp = tempfile::tempdir()?;
+        let root = temp.path().join("objects");
+        let protocol = root.join("http");
+        fs::create_dir_all(&protocol)?;
+        // Create far more directories than MAX_PINNED_DIRECTORIES to verify no EMFILE
+        for index in 0..128 {
+            fs::create_dir(protocol.join(format!("dir-{index}")))?;
+        }
+        let mut usage = ObjectExportUsage::default();
+        let scan = observe_object_tree_mode(
+            StreamingPolicy {
+                stderr_maximum: 64,
+                deadline: Instant::now() + Duration::from_secs(5),
+                object_root: &root,
+                protocol_directory_count: 1,
+                object_budget: ObjectExportBudget {
+                    temporary_bytes: 1024 * 1024,
+                    temporary_files: 512,
+                },
+                job: None,
+            },
+            &mut usage,
+            true,
+        )?;
+        assert_eq!(scan.entries, 129);
+        assert!(usage.temporary_scan_complete);
+        Ok(())
+    }
+
+    #[test]
+    fn live_scan_tolerates_transient_entry_removal() -> Result<(), Box<dyn Error>> {
+        let temp = tempfile::tempdir()?;
+        let root = temp.path().join("objects");
+        let protocol = root.join("http");
+        fs::create_dir_all(&protocol)?;
+        let vanished = protocol.join("vanished.bin");
+        fs::write(&vanished, b"transient")?;
+        let entry = fs::read_dir(&protocol)?
+            .next()
+            .ok_or("missing directory entry")??;
+        // Remove the file after read_dir yielded it, simulating a concurrent writer rename/unlink
+        fs::remove_file(&vanished)?;
+        let mut directories = Vec::new();
+        let mut scan = ObjectTreeScan::default();
+        let mut usage = ObjectExportUsage::default();
+        observe_tree_entry(
+            &entry,
+            &mut directories,
+            Path::new("http"),
+            &mut scan,
+            16,
+            ObjectExportBudget::default(),
+            &mut usage,
+            false,
+        )?;
+        assert!(scan.transient_change);
+        assert_eq!(scan.files, 0);
+        // Final post-stop scans must still report missing entries as read errors
+        let final_result = observe_tree_entry(
+            &entry,
+            &mut directories,
+            Path::new("http"),
+            &mut scan,
+            16,
+            ObjectExportBudget::default(),
+            &mut usage,
+            true,
+        );
+        assert!(matches!(final_result, Err(ProcessError::Read(_))));
+        Ok(())
+    }
+
+    struct OomGate {
+        receipt: ScopeReceipt,
+    }
+
+    impl ProcessGate for OomGate {
+        fn verify(&mut self, _child: u32) -> io::Result<bool> {
+            Ok(true)
+        }
+        fn stop(&mut self, _deadline: Instant) -> io::Result<()> {
+            self.receipt.usage = Some(ScopeUsage {
+                memory_peak_bytes: Some(4096),
+                tasks_peak: Some(1),
+                memory_events: Some(CgroupMemoryEvents {
+                    oom: 1,
+                    oom_kill: 1,
+                    ..CgroupMemoryEvents::default()
+                }),
+                tasks_max_events: Some(0),
+                observed_after_stop: true,
+                observed_while_frozen: false,
+            });
+            Ok(())
+        }
+        fn receipt(&self) -> Option<ScopeReceipt> {
+            Some(self.receipt)
+        }
+        fn verify_member(&self, _process: &File) -> io::Result<()> {
+            Ok(())
+        }
+        fn request_freeze(&mut self) -> io::Result<()> {
+            Ok(())
+        }
+        fn poll_frozen(&mut self) -> io::Result<bool> {
+            Ok(true)
+        }
+        fn verify_only_members(&mut self, _outer_pid: u32) -> io::Result<()> {
+            Ok(())
+        }
+    }
+
+    #[test]
+    fn streaming_oom_kill_converts_containment_eof_to_resource_limit() -> Result<(), Box<dyn Error>>
+    {
+        let temp = tempfile::tempdir()?;
+        let root = temp.path().join("objects");
+        let protocol = root.join("http");
+        fs::create_dir_all(&protocol)?;
+        let file = protocol.join("partial.bin");
+        fs::write(&file, b"ok")?;
+        let scan_policy = StreamingPolicy {
+            stderr_maximum: 64,
+            deadline: Instant::now() + Duration::from_secs(5),
+            object_root: &root,
+            protocol_directory_count: 1,
+            object_budget: ObjectExportBudget::default(),
+            job: None,
+        };
+        let mut monitor = StreamingMonitor::new(scan_policy, Arc::default());
+        // Run two scans so partial.bin is verified stable before OOM
+        monitor.scan_objects_mode(scan_policy, false)?;
+        monitor.scan_objects_mode(scan_policy, false)?;
+        assert_eq!(monitor.stable_objects.len(), 1);
+
+        let mut gate = OomGate {
+            receipt: ScopeReceipt {
+                memory_max_bytes: 4096,
+                memory_high_bytes: 2048,
+                swap_max_bytes: 0,
+                tasks_max: 8,
+                effective_memory_max_bytes: 4096,
+                effective_memory_high_bytes: 2048,
+                effective_swap_max_bytes: 0,
+                effective_tasks_max: 8,
+                usage: None,
+            },
+        };
+        let mut scope = ScopeSession::new(Some(&mut gate));
+        scope.verified = true;
+        scope.stop()?;
+        let mapped = map_streaming_error(
+            &scope,
+            &monitor,
+            invalid_control("sandbox control ended before completion"),
+        );
+        let ProcessError::ObjectExportResourceLimit(stopped) = mapped else {
+            return Err(format!("expected ObjectExportResourceLimit, got {mapped:?}").into());
+        };
+        assert_eq!(stopped.limit, ResourceLimit::Memory);
+        assert_eq!(stopped.stable_objects.len(), 1);
+        Ok(())
+    }
 }

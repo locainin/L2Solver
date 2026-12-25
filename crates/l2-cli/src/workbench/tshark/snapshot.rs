@@ -231,31 +231,15 @@ pub(super) fn hash_file(
 ) -> io::Result<(u64, String)> {
     control.check()?;
     file.seek(SeekFrom::Start(0))?;
-    let mut hasher = Sha256::new();
-    let mut length = 0_u64;
-    let mut buffer = crate::input::io_buffer()?;
-    loop {
-        control.check()?;
-        let count = file.read(&mut buffer)?;
-        control.check()?;
-        if count == 0 {
-            break;
-        }
-        length = length
-            .checked_add(u64::try_from(count).map_err(io::Error::other)?)
-            .ok_or_else(|| io::Error::other("source length overflow"))?;
-        if length > maximum {
-            return Err(io::Error::new(
+    super::super::hash_reader(
+        file,
+        maximum,
+        || {
+            io::Error::new(
                 io::ErrorKind::InvalidData,
                 "source bytes changed while TShark was running",
-            ));
-        }
-        hasher.update(
-            buffer
-                .get(..count)
-                .ok_or_else(|| io::Error::other("source read exceeded its fixed buffer"))?,
-        );
-    }
-    control.check()?;
-    Ok((length, format!("{:x}", hasher.finalize())))
+            )
+        },
+        || control.check(),
+    )
 }

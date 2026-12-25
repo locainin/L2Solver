@@ -1,6 +1,6 @@
-use super::{capture::HashingReader, input, label, read_bounded};
+use super::{capture::read_capture_prefix, input, label, read_bounded};
 use l2_capture::CaptureLocator;
-use l2_pcap::{CaptureLimits, CaptureSource, CollectionSummary};
+use l2_pcap::CollectionSummary;
 use l2_workbench::{
     endpoint::{
         MftReport, TraceCorrelation, TraceIoReport, TraceMatchStatus, correlate_trace_with_capture,
@@ -13,7 +13,6 @@ use l2_workbench::{
 };
 use serde::Serialize;
 use serde_json::json;
-use sha2::{Digest, Sha256};
 use std::{
     error::Error,
     io::{self, Write},
@@ -152,63 +151,33 @@ struct TraceCaptureSummary {
 fn read_trace_capture(
     path: &Path,
 ) -> Result<(TraceCaptureSummary, ReconstructionReport, Case), Box<dyn Error>> {
-    let limits = Limits::default();
-    let mut hash = Sha256::new();
-    let mut source_length = 0_u64;
-    let hashing = HashingReader {
-        inner: input::capture(path)?,
-        hash: &mut hash,
-        length: &mut source_length,
-    };
-    let mut capture = CaptureSource::with_limits(hashing, CaptureLimits::STREAMING)?;
-    let mut records = Vec::new();
-    let mut frames_seen = 0_u64;
-    let mut retained_bytes = 0_usize;
-    let mut truncated_frames = 0_u64;
-    let mut frozen = false;
-    while let Some(frame) = capture.next_packet()? {
-        frames_seen = frames_seen
-            .checked_add(1)
-            .ok_or("capture count overflows u64")?;
-        truncated_frames = truncated_frames.saturating_add(u64::from(frame.is_truncated()));
-        if !frozen
-            && frames_seen <= limits.frames
-            && frame.bytes().len() <= limits.bytes - retained_bytes
-        {
-            retained_bytes += frame.bytes().len();
-            records.push(Record {
-                number: u32::try_from(frames_seen)?,
-                frame,
-            });
-        } else {
-            frozen = true;
-        }
-    }
-    let collection_summary = capture.collection_summary();
-    let digest = format!("{:x}", hash.finalize());
-    let source_sha256 = format!("sha256:{digest}");
+    let prefix = read_capture_prefix(path, Limits::default(), Into::into)?;
+    let frames_seen = u64::from(prefix.frames_seen);
+    let source_sha256 = format!("sha256:{}", prefix.digest);
     let (case, mut reconstruction) = build_trace_case(
         path,
-        &digest,
+        &prefix.digest,
         &source_sha256,
-        source_length,
+        prefix.length,
         frames_seen,
-        &records,
+        &prefix.records,
     )?;
-    let retained_records = u64::try_from(records.len())?;
+    let retained_records = u64::try_from(prefix.records.len())?;
     let input_complete = frames_seen == retained_records
-        && truncated_frames == 0
-        && !l2_workbench::capture_collection::reports_incomplete_collection(collection_summary)
+        && prefix.truncated_frames == 0
+        && !l2_workbench::capture_collection::reports_incomplete_collection(
+            prefix.collection_summary,
+        )
         && reconstruction.unsupported_frames == 0;
     reconstruction.complete &= input_complete;
     Ok((
         TraceCaptureSummary {
             source_sha256,
-            source_length,
+            source_length: prefix.length,
             records_seen: frames_seen,
             retained_records,
-            truncated_frames,
-            collection_summary,
+            truncated_frames: prefix.truncated_frames,
+            collection_summary: prefix.collection_summary,
             complete: reconstruction.complete,
         },
         reconstruction,

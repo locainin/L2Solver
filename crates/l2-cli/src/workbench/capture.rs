@@ -1,5 +1,5 @@
 use super::{input, label};
-use l2_pcap::{CaptureLimits, CaptureSource};
+use l2_pcap::{CaptureLimits, CaptureSource, CollectionSummary, Error as CaptureError};
 use l2_workbench::{
     investigation::{self, BuildInput, Record},
     reconstruction::Limits,
@@ -10,6 +10,69 @@ use std::{
     io::{self, Read, Write},
     path::Path,
 };
+
+pub(super) struct CapturePrefix {
+    pub records: Vec<Record>,
+    pub frames_seen: u32,
+    pub truncated_frames: u64,
+    pub length: u64,
+    pub digest: String,
+    pub collection_summary: CollectionSummary,
+}
+
+/// Stream a capture to EOF, hashing every byte while retaining only the bounded prefix
+pub(super) fn read_capture_prefix(
+    path: &Path,
+    limits: Limits,
+    map_error: impl Fn(CaptureError) -> Box<dyn Error>,
+) -> Result<CapturePrefix, Box<dyn Error>> {
+    let mut hash = Sha256::new();
+    let mut length = 0;
+    let mut records = Vec::new();
+    let mut frames_seen = 0_u32;
+    let mut truncated_frames = 0_u64;
+    let mut retained_bytes = 0;
+    let mut frozen = false;
+    let collection_summary = {
+        let reader = HashingReader {
+            inner: input::capture(path)?,
+            hash: &mut hash,
+            length: &mut length,
+        };
+        let mut capture =
+            CaptureSource::with_limits(reader, CaptureLimits::STREAMING).map_err(&map_error)?;
+        while let Some(frame) = capture.next_packet().map_err(&map_error)? {
+            frames_seen = frames_seen
+                .checked_add(1)
+                .ok_or("capture record count exceeds 32-bit numbering")?;
+            truncated_frames = truncated_frames.saturating_add(u64::from(frame.is_truncated()));
+            // Freeze the prefix after a skipped frame while still validating the source to EOF
+            if frozen
+                || u64::from(frames_seen) > limits.frames
+                || frame.bytes().len() > limits.bytes - retained_bytes
+            {
+                frozen = true;
+                continue;
+            }
+            retained_bytes += frame.bytes().len();
+            records.push(Record {
+                number: frames_seen,
+                frame,
+            });
+        }
+        capture.collection_summary()
+    };
+    // Hash finalization follows clean EOF, including records omitted from analysis
+    let digest = format!("{:x}", hash.finalize());
+    Ok(CapturePrefix {
+        records,
+        frames_seen,
+        truncated_frames,
+        length,
+        digest,
+        collection_summary,
+    })
+}
 
 #[cfg(test)]
 #[path = "../../tests/workbench/hashing.rs"]
@@ -29,57 +92,23 @@ pub(super) fn run(
 }
 
 pub fn build(path: &Path, limits: Limits) -> Result<investigation::BuildResult, Box<dyn Error>> {
-    let mut hash = Sha256::new();
-    let mut length = 0;
-    let mut records = Vec::new();
-    let mut frames_seen = 0_u32;
-    let mut retained_bytes = 0;
-    let mut frozen = false;
-    let quality = {
-        let reader = HashingReader {
-            inner: input::capture(path)?,
-            hash: &mut hash,
-            length: &mut length,
-        };
-        let mut capture = CaptureSource::with_limits(reader, CaptureLimits::STREAMING)
-            .map_err(|error| input::capture_error(path, error))?;
-        while let Some(frame) = capture
-            .next_packet()
-            .map_err(|error| input::capture_error(path, error))?
-        {
-            frames_seen = frames_seen
-                .checked_add(1)
-                .ok_or("capture record count exceeds 32-bit numbering")?;
-            // Freeze the prefix after a skipped frame while still validating the source to EOF
-            if frozen
-                || u64::from(frames_seen) > limits.frames
-                || frame.bytes().len() > limits.bytes - retained_bytes
-            {
-                frozen = true;
-                continue;
-            }
-            retained_bytes += frame.bytes().len();
-            records.push(Record {
-                number: frames_seen,
-                frame,
-            });
-        }
-        capture.collection_summary()
-    };
-    // Hash finalization follows clean EOF, including records omitted from analysis
-    let digest = format!("{:x}", hash.finalize());
+    let prefix = read_capture_prefix(path, limits, |error| input::capture_error(path, error))?;
     let mut result = investigation::build_with_limits(
         BuildInput {
             label: label(path, "capture"),
-            length,
-            sha256_hex: &digest,
-            records: &records,
-            frames_seen: u64::from(frames_seen),
+            length: prefix.length,
+            sha256_hex: &prefix.digest,
+            records: &prefix.records,
+            frames_seen: u64::from(prefix.frames_seen),
         },
         limits,
     )?;
-    let source = format!("sha256:{digest}");
-    l2_workbench::capture_collection::apply_to_case(&mut result, &source, quality)?;
+    let source = format!("sha256:{}", prefix.digest);
+    l2_workbench::capture_collection::apply_to_case(
+        &mut result,
+        &source,
+        prefix.collection_summary,
+    )?;
     Ok(result)
 }
 

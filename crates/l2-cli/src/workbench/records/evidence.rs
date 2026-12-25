@@ -119,7 +119,7 @@ pub(super) fn record_groups(
                 terminal_sequence: analysis.assembly.report().terminal_sequence,
                 force_unresolved: false,
             };
-            let group_node = add_complete_group(case, &context, bytes)?;
+            let group_node = add_group(case, &context, bytes, GroupKind::Complete)?;
             group_nodes.push(group_node);
         } else {
             let context = GroupContext {
@@ -132,7 +132,12 @@ pub(super) fn record_groups(
                     .flatten(),
                 force_unresolved,
             };
-            let group_node = add_candidate_group(case, &context, group.candidate_bytes())?;
+            let group_node = add_group(
+                case,
+                &context,
+                group.candidate_bytes(),
+                GroupKind::Candidate,
+            )?;
             group_nodes.push(group_node);
             // The full receipt already keeps every group and its exact contradictions
             if matches!(issues, RecordGroupIssues::Individual)
@@ -247,61 +252,56 @@ pub(super) fn add_receipt_edges(
     Ok(())
 }
 
-fn add_complete_group(
-    case: &mut Case,
-    context: &GroupContext<'_>,
-    bytes: &[u8],
-) -> Result<u64, Box<dyn Error>> {
-    let object = case.add_bytes_node("record_object", bytes, Vec::new(), group_details(context))?;
-    file_signatures::add(case, object, bytes)?;
-    for input_node in context.input_nodes {
-        case.add_edge(Edge {
-            from: *input_node,
-            to: object,
-            relation: "assembled_from".to_owned(),
-            status: EvidenceStatus::Observed,
-            reason: "The parse receipt maps this source's exact payload ranges to intervals in the complete assembled object".to_owned(),
-        })?;
-    }
-    case.add_edge(Edge {
-        from: context.receipt_node,
-        to: object,
-        relation: "produced".to_owned(),
-        status: EvidenceStatus::Observed,
-        reason: "The complete group receipt maps every output interval to one parsed input part and payload range".to_owned(),
-    })?;
-    Ok(object)
+#[derive(Clone, Copy)]
+enum GroupKind {
+    Complete,
+    Candidate,
 }
 
-fn add_candidate_group(
+fn add_group(
     case: &mut Case,
     context: &GroupContext<'_>,
     bytes: &[u8],
+    kind: GroupKind,
 ) -> Result<u64, Box<dyn Error>> {
-    let candidate = case.add_bytes_node(
-        "record_candidate",
-        bytes,
-        Vec::new(),
-        group_details(context),
-    )?;
-    file_signatures::add(case, candidate, bytes)?;
+    let (node_kind, input_relation, input_reason, receipt_relation, receipt_status, receipt_reason) =
+        match kind {
+            GroupKind::Complete => (
+                "record_object",
+                "assembled_from",
+                "The parse receipt maps this source's exact payload ranges to intervals in the complete assembled object",
+                "produced",
+                EvidenceStatus::Observed,
+                "The complete group receipt maps every output interval to one parsed input part and payload range",
+            ),
+            GroupKind::Candidate => (
+                "record_candidate",
+                "candidate_from",
+                "The parse receipt maps the retained candidate bytes to observed payload ranges from this source",
+                "retained_candidate",
+                EvidenceStatus::Unresolved,
+                "Observed payloads are preserved for downstream checks without establishing a complete object boundary",
+            ),
+        };
+    let node = case.add_bytes_node(node_kind, bytes, Vec::new(), group_details(context))?;
+    file_signatures::add(case, node, bytes)?;
     for input_node in context.input_nodes {
         case.add_edge(Edge {
             from: *input_node,
-            to: candidate,
-            relation: "candidate_from".to_owned(),
+            to: node,
+            relation: input_relation.to_owned(),
             status: EvidenceStatus::Observed,
-            reason: "The parse receipt maps the retained candidate bytes to observed payload ranges from this source".to_owned(),
+            reason: input_reason.to_owned(),
         })?;
     }
     case.add_edge(Edge {
         from: context.receipt_node,
-        to: candidate,
-        relation: "retained_candidate".to_owned(),
-        status: EvidenceStatus::Unresolved,
-        reason: "Observed payloads are preserved for downstream checks without establishing a complete object boundary".to_owned(),
+        to: node,
+        relation: receipt_relation.to_owned(),
+        status: receipt_status,
+        reason: receipt_reason.to_owned(),
     })?;
-    Ok(candidate)
+    Ok(node)
 }
 
 fn add_group_issue(case: &mut Case, context: &GroupContext<'_>) -> Result<u64, Box<dyn Error>> {

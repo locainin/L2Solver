@@ -41,8 +41,11 @@ mod tshark;
 mod visit;
 
 use crate::input;
-pub use dispatch::{export_tshark_objects_with_job, run};
-use dispatch::{label, load, load_with_limit, read_bounded, validate_directory_format};
+pub use dispatch::run;
+use dispatch::{
+    hash_reader, label, load, load_with_limit, read_bounded, read_json, read_regular_exact,
+    try_admit_json_bytes, validate_directory_format,
+};
 #[cfg(test)]
 pub use recovery_executor::record_discovery_tests::build_session_relative_fixture_named;
 #[cfg(test)]
@@ -53,5 +56,6 @@ pub use recovery_executor::{
 };
 #[cfg(test)]
 pub use tshark::Workspace;
+pub use tshark::export_objects_with_job as export_tshark_objects_with_job;
 pub use tshark::tshark_cache_identity;
 pub use tshark::{ExportObjectSet, ObjectExportBudget, ObjectExportStatus, ObjectExportUsage};

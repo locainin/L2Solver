@@ -252,21 +252,52 @@ fn untrusted(reason: &'static str) -> io::Error {
     io::Error::new(io::ErrorKind::PermissionDenied, reason)
 }
 
+#[cfg(target_os = "linux")]
+pub(super) const PROC_SUPER_MAGIC: u64 = 0x9fa0;
+
+/// Reject handles whose backing filesystem is not procfs
+#[cfg(target_os = "linux")]
+pub(super) fn verify_procfs(
+    file: &impl AsFd,
+    kind: io::ErrorKind,
+    message: &'static str,
+) -> io::Result<()> {
+    if u64::try_from(fs::fstatfs(file)?.f_type).ok() != Some(PROC_SUPER_MAGIC) {
+        return Err(io::Error::new(kind, message));
+    }
+    Ok(())
+}
+
+/// Open a procfs directory without following symlinks and verify its filesystem magic
+#[cfg(target_os = "linux")]
+pub(super) fn open_proc_directory(path: &Path, message: &'static str) -> io::Result<File> {
+    let flags = OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC;
+    let directory = File::from(fs::openat(CWD, path, flags, Mode::empty())?);
+    verify_procfs(&directory, io::ErrorKind::Unsupported, message)?;
+    Ok(directory)
+}
+
+/// Open a procfs file without following symlinks and verify its filesystem magic
+#[cfg(target_os = "linux")]
+pub(super) fn open_proc_file(
+    parent: &impl AsFd,
+    path: &Path,
+    kind: io::ErrorKind,
+    message: &'static str,
+) -> io::Result<File> {
+    let flags = OFlags::RDONLY | OFlags::NOFOLLOW | OFlags::CLOEXEC;
+    let file = File::from(fs::openat(parent, path, flags, Mode::empty())?);
+    verify_procfs(&file, kind, message)?;
+    Ok(file)
+}
+
 /// Return a procfs path that refers to the same inode as the held descriptor
 #[cfg(target_os = "linux")]
 pub(super) fn descriptor_source(file: &impl AsFd) -> io::Result<PathBuf> {
     use std::os::fd::AsRawFd;
 
-    const PROC_SUPER_MAGIC: u64 = 0x9fa0;
     let proc_directory = PathBuf::from(format!("/proc/{}/fd", std::process::id()));
-    let flags = OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC;
-    let proc_fd = fs::openat(CWD, &proc_directory, flags, Mode::empty())?;
-    if u64::try_from(fs::fstatfs(&proc_fd)?.f_type).ok() != Some(PROC_SUPER_MAGIC) {
-        return Err(io::Error::new(
-            io::ErrorKind::Unsupported,
-            "descriptor directory is not procfs",
-        ));
-    }
+    let proc_fd = open_proc_directory(&proc_directory, "descriptor directory is not procfs")?;
     let name = file.as_fd().as_raw_fd().to_string();
     let held = fs::fstat(file)?;
     let resolved = fs::statat(&proc_fd, name.as_str(), AtFlags::empty())?;

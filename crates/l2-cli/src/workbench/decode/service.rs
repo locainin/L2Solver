@@ -686,23 +686,21 @@ fn report_operand_nodes(report: &DerivationReport) -> Result<Vec<u64>, Box<dyn E
     result
         .try_reserve_exact(provenance_count)
         .map_err(|_| "decode operand edge allocation failed")?;
-    for provider in report
-        .steps
-        .iter()
-        .flat_map(|step| &step.operand_provenance)
-        .chain(
-            report
-                .constraints
-                .iter()
-                .flat_map(|constraint| &constraint.operand_provenance),
-        )
-        .map(|operand| operand.provider_node)
-    {
-        if !result.contains(&provider) {
-            result.push(provider);
-        }
-    }
+    result.extend(
+        report
+            .steps
+            .iter()
+            .flat_map(|step| &step.operand_provenance)
+            .chain(
+                report
+                    .constraints
+                    .iter()
+                    .flat_map(|constraint| &constraint.operand_provenance),
+            )
+            .map(|operand| operand.provider_node),
+    );
     result.sort_unstable();
+    result.dedup();
     Ok(result)
 }
 

@@ -1,9 +1,9 @@
-use super::{input, label, load};
+use super::{input, label, load, read_regular_exact};
 use l2_workbench::evidence::{Case, Edge, EvidenceStatus, ImportScanMode, ImportScanOptions};
 use std::{
     collections::{BTreeMap, BTreeSet},
     error::Error,
-    io::{Read, Write},
+    io::Write,
     path::Path,
 };
 
@@ -48,7 +48,11 @@ pub(super) fn run(
 }
 
 fn add(case: &mut Case, path: &Path, options: &Options<'_>) -> Result<(), Box<dyn Error>> {
-    let bytes = read_import_bytes(input::regular(path)?, options.max_input_bytes)?;
+    let bytes = read_regular_exact(
+        input::regular(path)?,
+        options.max_input_bytes,
+        "import source",
+    )?;
     let mode = match options.scan_mode {
         "none" => ImportScanMode::None,
         "literal-signature" => ImportScanMode::LiteralsAndSignatures,
@@ -68,56 +72,30 @@ fn add(case: &mut Case, path: &Path, options: &Options<'_>) -> Result<(), Box<dy
     link_import_relationships(case, scan.source_node_id, scan.node_ids.iter().copied())
 }
 
-fn read_import_bytes(
-    mut file: input::InputFile,
-    maximum: Option<usize>,
-) -> Result<Vec<u8>, Box<dyn Error>> {
-    let initial_length = file.metadata()?.len();
-    let length = usize::try_from(initial_length)
-        .map_err(|_| "import source length does not fit this platform")?;
-    if let Some(ceiling) = maximum
-        && length > ceiling
-    {
-        return Err(format!(
-            "import source has {length} bytes; exceeds the input byte ceiling {ceiling}"
-        )
-        .into());
-    }
-
-    // Reserve against the opened file's observed size before reading its bytes
-    let mut bytes = Vec::new();
-    bytes
-        .try_reserve_exact(length)
-        .map_err(|_| "could not reserve memory for the import source")?;
-    bytes.resize(length, 0);
-    file.read_exact(&mut bytes)?;
-
-    // A one-byte read detects growth after the initial metadata check
-    let mut extra = [0_u8; 1];
-    match file.read_exact(&mut extra) {
-        Ok(()) => return Err("import source length changed while it was being read".into()),
-        Err(error) if error.kind() == std::io::ErrorKind::UnexpectedEof => {}
-        Err(error) => return Err(error.into()),
-    }
-    if file.metadata()?.len() != initial_length {
-        return Err("import source length changed while it was being read".into());
-    }
-    Ok(bytes)
-}
-
 fn link_import_relationships(
     case: &mut Case,
     source_node: u64,
     imported_nodes: impl Iterator<Item = u64>,
 ) -> Result<(), Box<dyn Error>> {
-    let addresses = packet_addresses(case);
     let imported_ids: BTreeSet<_> = imported_nodes.collect();
-    let signature_nodes: Vec<_> = case
+    let mut signature_nodes = Vec::new();
+    let mut ip_literal_nodes = Vec::new();
+    for node in case
         .nodes()
         .iter()
-        .filter(|node| imported_ids.contains(&node.id) && node.kind == "file_signature_match")
-        .map(|node| node.id)
-        .collect();
+        .filter(|node| imported_ids.contains(&node.id))
+    {
+        if node.kind == "file_signature_match" {
+            signature_nodes.push(node.id);
+        } else if matches!(node.kind.as_str(), "ipv4_literal" | "ipv6_literal")
+            && let Some(value) = node
+                .details
+                .get("parsed")
+                .and_then(serde_json::Value::as_str)
+        {
+            ip_literal_nodes.push((node.id, value));
+        }
+    }
     let mut pairs = BTreeSet::new();
     let available = l2_workbench::evidence::MAX_EDGES - case.edges().len();
     // Preserve direct object provenance before adding optional cross-source correlations
@@ -125,33 +103,27 @@ fn link_import_relationships(
     let signature_relationships_omitted = retained_signature_nodes != signature_nodes.len();
     let address_capacity = available.saturating_sub(retained_signature_nodes);
     let mut address_relationships_omitted = false;
-    for node in case
-        .nodes()
-        .iter()
-        .filter(|node| imported_ids.contains(&node.id))
-    {
-        if matches!(node.kind.as_str(), "ipv4_literal" | "ipv6_literal")
-            && let Some(value) = node
-                .details
-                .get("parsed")
-                .and_then(serde_json::Value::as_str)
-            && let Some(matches) = addresses.get(value)
-        {
-            for target in matches {
-                let pair = (node.id, *target);
-                // Source and destination fields can name the same packet and address
-                if pairs.contains(&pair) {
-                    continue;
+    // Skip decoding every packet in the case when no imported IP literals can be linked
+    if !ip_literal_nodes.is_empty() && address_capacity > 0 {
+        let addresses = packet_addresses(case);
+        for (node_id, value) in ip_literal_nodes {
+            if let Some(matches) = addresses.get(value) {
+                for target in matches {
+                    let pair = (node_id, *target);
+                    // Source and destination fields can name the same packet and address
+                    if pairs.contains(&pair) {
+                        continue;
+                    }
+                    if pairs.len() == address_capacity {
+                        address_relationships_omitted = true;
+                        break;
+                    }
+                    pairs.insert(pair);
                 }
-                if pairs.len() == address_capacity {
-                    address_relationships_omitted = true;
-                    break;
-                }
-                pairs.insert(pair);
             }
-        }
-        if address_relationships_omitted {
-            break;
+            if address_relationships_omitted {
+                break;
+            }
         }
     }
     for target in signature_nodes.into_iter().take(retained_signature_nodes) {
@@ -181,11 +153,6 @@ fn link_import_relationships(
 }
 
 fn packet_addresses(case: &Case) -> BTreeMap<String, Vec<u64>> {
-    let blobs: BTreeMap<_, _> = case
-        .blobs()
-        .iter()
-        .map(|blob| (blob.id.as_str(), blob.bytes.as_slice()))
-        .collect();
     let mut addresses: BTreeMap<String, Vec<u64>> = BTreeMap::new();
     for node in case.nodes().iter().filter(|node| node.kind == "packet") {
         if node
@@ -196,10 +163,12 @@ fn packet_addresses(case: &Case) -> BTreeMap<String, Vec<u64>> {
         {
             continue;
         }
-        let Some(blob_id) = node.blob.as_deref() else {
-            continue;
-        };
-        let Some(bytes) = blobs.get(blob_id).copied() else {
+        let Some(bytes) = node
+            .blob
+            .as_deref()
+            .and_then(|blob_id| case.blob(blob_id))
+            .map(|blob| blob.bytes.as_slice())
+        else {
             continue;
         };
         let Ok(frame) = l2_core::decode(bytes) else {

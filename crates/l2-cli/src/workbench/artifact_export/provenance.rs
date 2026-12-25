@@ -19,24 +19,14 @@ impl ArtifactProvenance {
     pub const fn validated_as(&self) -> Option<&'static str> {
         match &self.structural_validation {
             StructuralValidation::Validated { format, .. } => Some(format),
-            StructuralValidation::NotChecked
-            | StructuralValidation::Rejected { .. }
-            | StructuralValidation::BoundaryUnproven { .. }
-            | StructuralValidation::Unsupported { .. }
-            | StructuralValidation::Omitted { .. }
-            | StructuralValidation::Unknown { .. } => None,
+            StructuralValidation::NotChecked | StructuralValidation::NonValidated { .. } => None,
         }
     }
 
     pub const fn validation_evidence_node(&self) -> Option<u64> {
         match &self.structural_validation {
             StructuralValidation::Validated { evidence_node, .. } => *evidence_node,
-            StructuralValidation::NotChecked
-            | StructuralValidation::Rejected { .. }
-            | StructuralValidation::BoundaryUnproven { .. }
-            | StructuralValidation::Unsupported { .. }
-            | StructuralValidation::Omitted { .. }
-            | StructuralValidation::Unknown { .. } => None,
+            StructuralValidation::NotChecked | StructuralValidation::NonValidated { .. } => None,
         }
     }
 }

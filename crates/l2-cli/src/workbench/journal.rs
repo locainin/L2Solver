@@ -12,7 +12,7 @@ mod review;
 mod write;
 pub(super) use review::write_html_entry;
 
-use super::{input, load, read_bounded};
+use super::{hash_reader, input, load, read_bounded, read_json as read_bounded_json};
 use crate::arguments::{JournalArgs, JournalCommand};
 use l2_workbench::journal::{Journal, JournalOptions};
 use std::{error::Error, io::Write, path::Path};
@@ -84,8 +84,5 @@ fn read_json<T: serde::de::DeserializeOwned>(
     path: &Path,
     budget: usize,
 ) -> Result<T, Box<dyn Error>> {
-    Ok(serde_json::from_slice(&read_bounded(
-        input::regular(path)?,
-        budget,
-    )?)?)
+    read_bounded_json(input::regular(path)?, budget)
 }

@@ -2,9 +2,13 @@
 
 #[cfg(target_os = "linux")]
 use {
-    super::secure_files::descriptor_source,
-    rustix::fs::{self, AtFlags, CWD, Mode, OFlags},
-    std::{fs::File, io, path::PathBuf},
+    super::secure_files::{descriptor_source, open_proc_directory},
+    rustix::fs::{self, AtFlags, Mode, OFlags},
+    std::{
+        fs::File,
+        io,
+        path::{Path, PathBuf},
+    },
 };
 
 #[cfg(all(test, target_os = "linux"))]
@@ -25,23 +29,14 @@ pub(super) struct SandboxProcess {
 impl SandboxProcess {
     /// Bind the reported PID to its original process and mount namespace
     pub(super) fn pin(pid: u32, mount_namespace: u64) -> io::Result<Self> {
-        const PROC_SUPER_MAGIC: u64 = 0x9fa0;
-
         if pid == 0 || mount_namespace == 0 {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidInput,
                 "invalid sandbox process identity",
             ));
         }
+        let proc = open_proc_directory(Path::new("/proc"), "sandbox process view is not procfs")?;
         let flags = OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC;
-        let proc = File::from(fs::openat(CWD, "/proc", flags, Mode::empty())?);
-        if u64::try_from(fs::fstatfs(&proc)?.f_type).ok() != Some(PROC_SUPER_MAGIC) {
-            return Err(io::Error::new(
-                io::ErrorKind::Unsupported,
-                "sandbox process view is not procfs",
-            ));
-        }
-
         let directory = File::from(fs::openat(&proc, pid.to_string(), flags, Mode::empty())?);
         let namespace = fs::statat(&directory, "ns/mnt", AtFlags::empty())?;
         if namespace.st_ino != mount_namespace {

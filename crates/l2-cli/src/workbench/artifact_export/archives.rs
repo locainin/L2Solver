@@ -18,7 +18,7 @@ use l2_workbench::{
     evidence::{Case, EvidenceStatus, Node},
     job::MemoryError,
 };
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 
 pub(super) fn add_validated_archives<'a>(
     case: &'a Case,
@@ -90,8 +90,9 @@ pub(super) fn add_validated_archives<'a>(
     Ok(())
 }
 
-fn archive_structures(case: &Case) -> HashMap<u64, Vec<&Node>> {
-    let mut structures_by_archive: HashMap<u64, Vec<&Node>> = HashMap::new();
+fn archive_structures(case: &Case) -> BTreeMap<u64, Vec<&Node>> {
+    // BTreeMap keeps archive validation order deterministic under tight MemoryBudget limits
+    let mut structures_by_archive: BTreeMap<u64, Vec<&Node>> = BTreeMap::new();
     for structure in case
         .nodes()
         .iter()
@@ -360,4 +361,43 @@ fn validated_zip_report<'cache, 'case>(
             other => Err(non_validated_structural_outcome(other, "zip_structure")),
         },
     )
+}
+
+#[cfg(test)]
+mod regression_tests {
+    use super::*;
+    use l2_workbench::evidence::Edge;
+    use serde_json::json;
+
+    #[test]
+    fn archive_structures_iterate_in_deterministic_node_id_order()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let mut case = Case::new();
+        let mut expected_ids = Vec::new();
+        for index in 0_u8..12 {
+            let archive_id =
+                case.add_bytes_node("candidate", &[index, 1, 2, 3], Vec::new(), json!({}))?;
+            let blob = case
+                .node(archive_id)
+                .and_then(|node| node.blob.clone())
+                .ok_or("missing archive blob")?;
+            let structure_id = case.add_node(
+                "archive_structure",
+                Some(&blob),
+                Vec::new(),
+                json!({"input_node": archive_id}),
+            )?;
+            case.add_edge(Edge {
+                from: archive_id,
+                to: structure_id,
+                relation: "parsed_as".to_owned(),
+                status: EvidenceStatus::Observed,
+                reason: "test".to_owned(),
+            })?;
+            expected_ids.push(archive_id);
+        }
+        let ordered: Vec<u64> = archive_structures(&case).into_keys().collect();
+        assert_eq!(ordered, expected_ids);
+        Ok(())
+    }
 }

@@ -30,9 +30,19 @@ const VERSION_STDERR_MAXIMUM: usize = 4 * 1024;
 /// Return a cache identity even when `TShark` is absent or its version is unavailable
 pub fn identity(job: Option<&Job>) -> Value {
     let search_path = env::var_os("PATH");
-    let mut identity = identity_for_path(search_path.as_deref(), job);
     let configuration =
         resources::operator_configuration(Some(super::ObjectExportBudget::DEFAULT), env::var_os);
+    // Reuse the parsed operator configuration for the version probe when valid
+    let probe_configuration =
+        configuration
+            .as_ref()
+            .ok()
+            .map(|cfg| resources::OperatorConfiguration {
+                objects: None,
+                ..*cfg
+            });
+    let mut identity =
+        identity_for_path_with_configuration(search_path.as_deref(), job, probe_configuration);
     let requests = match configuration {
         Ok(configuration) => configuration_identity(configuration),
         Err(error) => json!({"error": error.to_string()}),
@@ -58,7 +68,16 @@ fn configuration_identity(configuration: resources::OperatorConfiguration) -> Va
     })
 }
 
+#[cfg(test)]
 fn identity_for_path(search_path: Option<&OsStr>, job: Option<&Job>) -> Value {
+    identity_for_path_with_configuration(search_path, job, None)
+}
+
+fn identity_for_path_with_configuration(
+    search_path: Option<&OsStr>,
+    job: Option<&Job>,
+    configuration: Option<resources::OperatorConfiguration>,
+) -> Value {
     let Some(search_path) = search_path else {
         let executable = json!({"status": "missing"});
         let version = unavailable("path_unset");
@@ -127,7 +146,7 @@ fn identity_for_path(search_path: Option<&OsStr>, job: Option<&Job>) -> Value {
 
     // File metadata keeps this lookup quick; it does not claim to be a content hash
     let executable_metadata = executable_metadata(&verified.path, &metadata);
-    let version = version_identity(&verified, job);
+    let version = version_identity(&verified, job, configuration);
     cache_identity(&executable_metadata, &version)
 }
 
@@ -172,7 +191,11 @@ fn executable_metadata(path: &Path, metadata: &fs::Metadata) -> Value {
     value
 }
 
-fn version_identity(executable: &VerifiedExecutable, job: Option<&Job>) -> Value {
+fn version_identity(
+    executable: &VerifiedExecutable,
+    job: Option<&Job>,
+    parsed_configuration: Option<resources::OperatorConfiguration>,
+) -> Value {
     let Some(deadline) = Instant::now().checked_add(VERSION_PROBE_TIMEOUT) else {
         return unavailable("timed_out");
     };
@@ -188,7 +211,9 @@ fn version_identity(executable: &VerifiedExecutable, job: Option<&Job>) -> Value
             return json!({"status":"unavailable", "reason":"resource_plan_unavailable", "error":error.to_string()});
         }
     };
-    let configuration = match resources::operator_configuration(None, env::var_os) {
+    let configuration = match parsed_configuration
+        .map_or_else(|| resources::operator_configuration(None, env::var_os), Ok)
+    {
         Ok(configuration) => configuration,
         Err(error) => {
             return json!({"status":"unavailable", "reason":"resource_plan_unavailable", "error":error.to_string()});
@@ -288,9 +313,9 @@ fn process_unavailable(error: &process::ProcessError) -> Value {
         ProcessError::ScopeCleanup { .. } => {
             json!({"status":"unavailable", "reason":"containment_cleanup_failed", "error":error.to_string()})
         }
-        ProcessError::ObjectExportLimit(_) | ProcessError::ObjectExportTimeout(_) => {
-            unavailable("unexpected_process_result")
-        }
+        ProcessError::ObjectExportLimit(_)
+        | ProcessError::ObjectExportTimeout(_)
+        | ProcessError::ObjectExportResourceLimit(_) => unavailable("unexpected_process_result"),
     }
 }
 

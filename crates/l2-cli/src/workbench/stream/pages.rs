@@ -34,7 +34,7 @@ pub(super) fn write_pages(
     let mut disk_bytes = 0;
     {
         let reader = HashingReader {
-            inner: BufReader::new(file),
+            inner: BufReader::with_capacity(64 * 1024, file),
             hash: &mut hash,
             length: &mut length,
         };

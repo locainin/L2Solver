@@ -1,7 +1,7 @@
 //! Read and validate the kernel controls behind a sandbox scope
 
-use super::super::secure_files::descriptor_source;
-use super::{Limits, MAX_PROC_BYTES, PROC_SUPER_MAGIC, invalid};
+use super::super::secure_files::{descriptor_source, open_proc_file};
+use super::{Limits, MAX_PROC_BYTES, invalid};
 use crate::recovery_job::system_memory::{field, hierarchy, read_bounded};
 use l2_workbench::{
     job::CgroupMemoryEvents,
@@ -65,15 +65,12 @@ pub(super) fn ensure_parent_outside(
 }
 
 pub(super) fn proc_text(path: &Path, maximum: u64) -> io::Result<String> {
-    let file = File::from(fs::openat(
-        CWD,
+    let file = open_proc_file(
+        &CWD,
         path,
-        OFlags::RDONLY | OFlags::NOFOLLOW | OFlags::CLOEXEC,
-        Mode::empty(),
-    )?);
-    if u64::try_from(fs::fstatfs(&file)?.f_type).ok() != Some(PROC_SUPER_MAGIC) {
-        return Err(invalid("TShark scope process metadata is not procfs"));
-    }
+        io::ErrorKind::InvalidData,
+        "TShark scope process metadata is not procfs",
+    )?;
     read_bounded(file, maximum)
 }
 

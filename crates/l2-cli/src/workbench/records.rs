@@ -8,17 +8,16 @@ pub mod service;
 #[path = "../../tests/workbench/records_service.rs"]
 mod service_tests;
 
-use super::{input, load, read_bounded};
+use super::{input, load, read_json};
 use crate::arguments::RecordsArgs;
 use std::{error::Error, io::Write};
 
 pub(super) fn run(args: &RecordsArgs, output: &mut impl Write) -> Result<bool, Box<dyn Error>> {
     let mut case = load(&args.case)?;
-    let schema_bytes = read_bounded(
+    let schema = read_json(
         input::regular_no_follow(&args.schema)?,
         args.max_schema_bytes.get(),
     )?;
-    let schema = serde_json::from_slice(&schema_bytes)?;
     service::apply(
         &mut case,
         &service::RecordServiceInput {

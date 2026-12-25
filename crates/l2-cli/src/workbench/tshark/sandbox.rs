@@ -6,8 +6,8 @@ use std::{ffi::OsString, fs::File, io, path::PathBuf, time::Instant};
 
 #[cfg(target_os = "linux")]
 use {
-    super::secure_files::descriptor_source,
-    rustix::fs::{self, CWD, Mode, OFlags},
+    super::secure_files::{descriptor_source, open_proc_directory, open_proc_file},
+    rustix::fs,
     std::{
         ffi::OsStr,
         io::{Read, Write},
@@ -36,7 +36,11 @@ const BRIDGE: &str = concat!(
     "if [[ -n $6 ]]; then exec 8<\"$6\" || exit 126; fi; ",
     "if [[ $7 == 1 ]]; then exec 9>&1 || exit 126; fi; ",
     "output=$7; shift 7; ",
-    "if [[ $output != 1 ]]; then exec \"$@\"; fi; ",
+    "if [[ $output != 1 ]]; then ",
+    "\"$@\" </dev/null & child=$!; ",
+    "wait \"$child\"; status=$?; ",
+    "exec 1>&- 2>&-; ",
+    "IFS= read -r || :; exit \"$status\"; fi; ",
     "\"$@\" <&0 & child=$!; ",
     "wait \"$child\"; status=$?; ",
     "printf 'L2_EXPORT_DONE:%d\\n' \"$status\" || exit 126; ",
@@ -447,24 +451,18 @@ impl Sandbox {
 pub(super) fn check_privileges() -> io::Result<()> {
     #[cfg(target_os = "linux")]
     {
-        const PROC_SUPER_MAGIC: u64 = 0x9fa0;
         const MAX_STATUS_BYTES: u64 = 65_536;
-        let flags = OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC;
-        let proc_directory = File::from(fs::openat(CWD, "/proc", flags, Mode::empty())?);
-        if u64::try_from(fs::fstatfs(&proc_directory)?.f_type).ok() != Some(PROC_SUPER_MAGIC) {
-            return Err(unsupported());
-        }
+        let proc_directory = open_proc_directory(
+            Path::new("/proc"),
+            "mandatory TShark sandbox is unavailable",
+        )?;
         // thread-self reports the exact calling thread even if another thread changed credentials
-        let flags = OFlags::RDONLY | OFlags::NOFOLLOW | OFlags::CLOEXEC;
-        let status = File::from(fs::openat(
+        let status = open_proc_file(
             &proc_directory,
-            "thread-self/status",
-            flags,
-            Mode::empty(),
-        )?);
-        if u64::try_from(fs::fstatfs(&status)?.f_type).ok() != Some(PROC_SUPER_MAGIC) {
-            return Err(unsupported());
-        }
+            Path::new("thread-self/status"),
+            io::ErrorKind::Unsupported,
+            "mandatory TShark sandbox is unavailable",
+        )?;
         let mut contents = String::new();
         status
             .take(MAX_STATUS_BYTES)
@@ -607,6 +605,7 @@ fn seccomp_filter() -> io::Result<Vec<u8>> {
     const KILL_PROCESS: u32 = 0x8000_0000;
     const RETURN_ERRNO: u32 = 0x0005_0000;
     const ALLOW: u32 = 0x7fff_0000;
+    const CLONE_NEWTIME: libc::c_int = 0x80;
     #[cfg(target_arch = "x86_64")]
     const ARCH: u32 = 0xc000_003e;
     #[cfg(target_arch = "aarch64")]
@@ -643,7 +642,8 @@ fn seccomp_filter() -> io::Result<Vec<u8>> {
         | libc::CLONE_NEWIPC
         | libc::CLONE_NEWUSER
         | libc::CLONE_NEWPID
-        | libc::CLONE_NEWNET;
+        | libc::CLONE_NEWNET
+        | CLONE_NEWTIME;
     push_instruction(
         &mut instructions,
         JUMP_BITS_SET,

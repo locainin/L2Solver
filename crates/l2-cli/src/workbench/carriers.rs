@@ -1,4 +1,4 @@
-use super::{input, read_bounded};
+use super::{input, read_json};
 use l2_workbench::{
     carrier::{
         self, Ambiguity, ClockSample, CompositionReceipt, CompositionRecipe, MAX_COMPOSITION_PARTS,
@@ -6,7 +6,7 @@ use l2_workbench::{
         MAX_TOTAL_RANGES, Report, Rule, Sample, SourceReader,
     },
     derivation::{self, ConstraintStatus, DerivationReport, Recipe},
-    evidence::{ByteMapping, SourceRange},
+    evidence::ByteMapping,
     hypothesis::{SearchPlan, SearchReport},
     measurement::Clock,
 };
@@ -47,18 +47,11 @@ pub(super) struct SamplePlan {
     pub(super) event_id: Option<String>,
     pub(super) sequence: Option<u64>,
     pub(super) length: usize,
-    pub(super) mappings: Vec<MappingPlan>,
+    pub(super) mappings: Vec<ByteMapping>,
     #[serde(default)]
     pub(super) time: Option<ClockInput>,
     #[serde(default)]
     pub(super) ambiguity: Ambiguity,
-}
-
-#[derive(Deserialize, Serialize)]
-#[serde(deny_unknown_fields)]
-pub(super) struct MappingPlan {
-    pub(super) offset: usize,
-    pub(super) range: SourceRange,
 }
 
 #[derive(Deserialize, Serialize)]
@@ -158,8 +151,7 @@ pub(super) fn validate_generated_plan_size(plan: &CarrierPlan) -> Result<(), Box
 
 /// Extract source-backed carrier values and optionally analyze their composition
 pub(super) fn run(plan_path: &Path, output: &mut impl Write) -> Result<bool, Box<dyn Error>> {
-    let plan_bytes = read_bounded(input::regular_no_follow(plan_path)?, MAX_PLAN_BYTES)?;
-    let plan: CarrierPlan = serde_json::from_slice(&plan_bytes)?;
+    let plan: CarrierPlan = read_json(input::regular_no_follow(plan_path)?, MAX_PLAN_BYTES)?;
     let plan = validate_plan(plan)?;
     let mut sources = open_sources(&plan.sources, &plan.samples, plan_path)?;
     let samples: Vec<_> = plan.samples.iter().map(OwnedSample::view).collect();
@@ -182,7 +174,7 @@ pub(super) fn run(plan_path: &Path, output: &mut impl Write) -> Result<bool, Box
 fn validate_plan(plan: CarrierPlan) -> Result<ValidatedPlan, Box<dyn Error>> {
     validate_plan_counts(&plan)?;
     let source_lengths = validate_sources(&plan.sources)?;
-    let samples = validate_samples(&plan.samples, &source_lengths)?;
+    let samples = validate_samples(plan.samples, &source_lengths)?;
     validate_selection(
         plan.composition.as_ref(),
         plan.action.as_ref(),
@@ -235,7 +227,7 @@ fn validate_sources(sources: &[SourcePlan]) -> Result<HashMap<String, u64>, Box<
 }
 
 fn validate_samples(
-    samples: &[SamplePlan],
+    samples: Vec<SamplePlan>,
     source_lengths: &HashMap<String, u64>,
 ) -> Result<Vec<OwnedSample>, Box<dyn Error>> {
     let mut ids = HashSet::with_capacity(samples.len());
@@ -244,7 +236,7 @@ fn validate_samples(
     let mut total_mapped_bytes = 0_usize;
     let mut validated = Vec::with_capacity(samples.len());
     for sample in samples {
-        let mapped_bytes = validate_sample(sample, source_lengths, &mut ids)?;
+        let mapped_bytes = validate_sample(&sample, source_lengths, &mut ids)?;
         total_bytes = add_limit(total_bytes, sample.length, MAX_INPUT_BYTES)?;
         total_ranges = add_limit(total_ranges, sample.mappings.len(), MAX_TOTAL_RANGES)?;
         total_mapped_bytes = add_limit(total_mapped_bytes, mapped_bytes, MAX_INPUT_BYTES)?;
@@ -305,7 +297,7 @@ fn validate_mappings(
 
 fn validate_mapping(
     sample_length: usize,
-    mapping: &MappingPlan,
+    mapping: &ByteMapping,
     source_length: u64,
 ) -> Result<(), Box<dyn Error>> {
     let output_length = usize::try_from(mapping.range.length)?;
@@ -346,22 +338,14 @@ fn validate_coverage(
     Ok(())
 }
 
-fn own_sample(sample: &SamplePlan) -> Result<OwnedSample, Box<dyn Error>> {
+fn own_sample(sample: SamplePlan) -> Result<OwnedSample, Box<dyn Error>> {
     let time = sample.time.as_ref().map(own_clock).transpose()?;
-    let mappings = sample
-        .mappings
-        .iter()
-        .map(|mapping| ByteMapping {
-            offset: mapping.offset,
-            range: mapping.range.clone(),
-        })
-        .collect();
     Ok(OwnedSample {
         id: sample.id,
-        event_id: sample.event_id.clone(),
+        event_id: sample.event_id,
         sequence: sample.sequence,
         length: sample.length,
-        mappings,
+        mappings: sample.mappings,
         time,
         ambiguity: sample.ambiguity,
     })

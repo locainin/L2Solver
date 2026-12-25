@@ -22,7 +22,7 @@ pub(super) fn scan(file: &mut (impl Read + Seek), path: &Path) -> Result<Source,
     let mut frames = 0_u32;
     let collection_summary = {
         let reader = HashingReader {
-            inner: BufReader::new(file),
+            inner: BufReader::with_capacity(64 * 1024, file),
             hash: &mut hash,
             length: &mut length,
         };
