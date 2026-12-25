@@ -431,5 +431,5 @@ def test_workbench_without_image_analysis(workflow_doc, step_named):
     # The shared test archive enables every feature, including the optional PNG decoder
     assert shlex.split(gate["run"]) == [
         "cargo", "test", "--locked", "-p", "l2-workbench", "--no-default-features",
-        "--lib", "--test", "artifact",
+        "--lib", "--test", "workbench", "artifact::",
     ]
