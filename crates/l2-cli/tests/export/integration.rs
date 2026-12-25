@@ -1,9 +1,4 @@
-use std::{
-    error::Error,
-    fs,
-    path::{Path, PathBuf},
-    process::Command,
-};
+use std::{error::Error, fs, path::Path, process::Command};
 
 #[path = "artifacts.rs"]
 mod artifacts;
