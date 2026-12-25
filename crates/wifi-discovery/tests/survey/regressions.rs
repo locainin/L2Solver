@@ -1,5 +1,6 @@
 use wifi_discovery::{
-    DiagnosticKind, ObservationContext, ObservationStatus, Survey, SurveyLimits, WirelessInput,
+    DiagnosticKind, FrequencyBand, ObservationContext, ObservationStatus, Survey, SurveyLimits,
+    WirelessInput, band_channel_from_frequency, channel_from_frequency,
 };
 
 use super::common::{
@@ -190,7 +191,7 @@ fn untimed_watermark_group_identities_and_diagnostic_budget() -> TestResult {
     let grp = survey_one(&grp_beacon, 1, ObservationStatus::NonCanonical)?;
     assert_eq!((grp.access_points().len(), grp.diagnostics().len()), (0, 1));
 
-    let bad_sec = beacon_frame(AP, b"", 0x0010, None, &[48, 2, 1, 0]);
+    let bad_sec = beacon_frame(AP, b"", 0x0010, None, &[48, 1, 1]);
     let mut limited = Survey::new(SurveyLimits::new(1, 1, 1, 1)?)?;
     obs_ie(&mut limited, &bad_sec, 1, ObservationStatus::Malformed);
     obs_ie(
@@ -272,5 +273,79 @@ fn diagnostic_limit_truncated() -> TestResult {
     assert_eq!(first_sta(&fresh)?.frames(), 1);
     assert_eq!(fresh.diagnostics(), []);
     assert!(!fresh.inventory_incomplete());
+    Ok(())
+}
+
+#[test]
+fn ht_operation_channel_band_mapping_and_self_addressed_mgmt() -> TestResult {
+    // Frequency-to-band/channel mapping distinguishes bands and rejects invalid 6 GHz channels
+    assert_eq!(
+        band_channel_from_frequency(2_412),
+        Some((FrequencyBand::Ghz2, 1))
+    );
+    assert_eq!(
+        band_channel_from_frequency(2_484),
+        Some((FrequencyBand::Ghz2, 14))
+    );
+    assert_eq!(
+        band_channel_from_frequency(5_180),
+        Some((FrequencyBand::Ghz5, 36))
+    );
+    assert_eq!(
+        band_channel_from_frequency(5_935),
+        Some((FrequencyBand::Ghz6, 2))
+    );
+    assert_eq!(
+        band_channel_from_frequency(5_955),
+        Some((FrequencyBand::Ghz6, 1))
+    );
+    assert_eq!(
+        band_channel_from_frequency(5_975),
+        Some((FrequencyBand::Ghz6, 5))
+    );
+    assert_eq!(band_channel_from_frequency(5_960), None);
+    assert_eq!(channel_from_frequency(5_960), None);
+
+    // 5 GHz raw 802.11 beacon without DS Parameter Set extracts primary channel from HT Operation (IE 61)
+    let mut ht_op = vec![61_u8, 22, 149];
+    ht_op.resize(24, 0);
+    let beacon_5g = beacon_frame(AP, b"FiveG", 0, None, &ht_op);
+    let s = survey_one(&beacon_5g, 1, ObservationStatus::Observed)?;
+    assert_eq!(first_ap(&s)?.channel(), Some(149));
+    assert_eq!(s.diagnostics(), []);
+
+    // Same channel number (ch 1) across 2.4 GHz (2412) and 6 GHz (5955) flags band drift
+    let bare = beacon_frame(AP, b"Dual", 0, None, &[]);
+    let mut cross = Survey::new(SurveyLimits::default())?;
+    obs_rt(
+        &mut cross,
+        &radiotap_at(&bare, 2_412),
+        1,
+        ObservationStatus::Observed,
+    );
+    obs_rt(
+        &mut cross,
+        &radiotap_at(&bare, 5_955),
+        2,
+        ObservationStatus::Observed,
+    );
+    assert!(first_ap(&cross)?.channel_changed());
+    assert_eq!(first_ap(&cross)?.band(), Some(FrequencyBand::Ghz6));
+
+    // 2.4 GHz DS ch 1 inside a 6 GHz (5955 MHz ch 1) radiotap frame is inconsistent
+    let ds_ch1 = beacon_frame(AP, b"Dual", 0, Some(1), &[]);
+    let mut conflict = Survey::new(SurveyLimits::default())?;
+    obs_rt(
+        &mut conflict,
+        &radiotap_at(&ds_ch1, 5_955),
+        1,
+        ObservationStatus::NonCanonical,
+    );
+    assert!(first_ap(&conflict)?.channel_inconsistent());
+
+    // Self-addressed management frame (RA == TA == BSSID) must not record the AP as a station
+    let self_auth = mgmt_frame(11, AP, AP, AP, &[0, 0, 1, 0, 0, 0]);
+    let s_self = survey_one(&self_auth, 1, ObservationStatus::Unsupported)?;
+    assert_eq!(s_self.stations().len(), 0);
     Ok(())
 }

@@ -1,37 +1,81 @@
 use crate::{ElementKind, InformationElement, MAX_INFORMATION_ELEMENTS, ManagementError};
 
-pub fn parse_elements(input: &[u8]) -> Result<Vec<InformationElement<'_>>, ManagementError> {
-    let mut elements = Vec::new();
-    let mut offset = 0_usize;
-    while offset < input.len() {
-        if elements.len() == MAX_INFORMATION_ELEMENTS {
+/// Zero-allocation iterator over bounded IEEE 802.11 information elements
+#[derive(Clone, Debug)]
+pub struct ElementIter<'a> {
+    bytes: &'a [u8],
+    offset: usize,
+    count: usize,
+}
+
+impl<'a> ElementIter<'a> {
+    #[must_use]
+    pub const fn new(bytes: &'a [u8]) -> Self {
+        Self {
+            bytes,
+            offset: 0,
+            count: 0,
+        }
+    }
+
+    fn next_element(&mut self) -> Result<InformationElement<'a>, ManagementError> {
+        if self.count == MAX_INFORMATION_ELEMENTS {
             return Err(ManagementError::ElementLimit {
                 maximum: MAX_INFORMATION_ELEMENTS,
             });
         }
-        let id = read_byte(input, offset)?;
-        let length_offset = offset
+        let id = read_byte(self.bytes, self.offset)?;
+        let length_offset = self
+            .offset
             .checked_add(1)
             .ok_or(ManagementError::LengthOverflow)?;
-        let length = usize::from(read_byte(input, length_offset)?);
-        let value_offset = offset
+        let length = usize::from(read_byte(self.bytes, length_offset)?);
+        let value_offset = self
+            .offset
             .checked_add(2)
             .ok_or(ManagementError::LengthOverflow)?;
         let end = value_offset
             .checked_add(length)
             .ok_or(ManagementError::LengthOverflow)?;
-        let bytes = input
+        let bytes = self
+            .bytes
             .get(value_offset..end)
             .ok_or(ManagementError::TruncatedElement {
-                offset,
+                offset: self.offset,
                 needed: end,
-                available: input.len(),
+                available: self.bytes.len(),
             })?;
         let kind = classify(id, bytes)?;
-        elements.push(InformationElement::new(id, bytes, kind));
-        offset = end;
+        self.offset = end;
+        self.count += 1;
+        Ok(InformationElement::new(id, bytes, kind))
     }
-    Ok(elements)
+}
+
+impl<'a> Iterator for ElementIter<'a> {
+    type Item = Result<InformationElement<'a>, ManagementError>;
+
+    fn next(&mut self) -> Option<Self::Item> {
+        if self.offset >= self.bytes.len() {
+            return None;
+        }
+        let result = self.next_element();
+        if result.is_err() {
+            // Fuse on the first framing error so callers cannot observe repeated failures
+            self.offset = self.bytes.len();
+        }
+        Some(result)
+    }
+}
+
+/// Iterate over bounded IEEE 802.11 information elements without allocating
+#[must_use]
+pub const fn iter_elements(input: &[u8]) -> ElementIter<'_> {
+    ElementIter::new(input)
+}
+
+pub fn parse_elements(input: &[u8]) -> Result<Vec<InformationElement<'_>>, ManagementError> {
+    ElementIter::new(input).collect()
 }
 
 fn read_byte(input: &[u8], offset: usize) -> Result<u8, ManagementError> {

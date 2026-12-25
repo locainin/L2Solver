@@ -2,6 +2,7 @@ use crate::{
     AkmSuite, CipherSuite, ElementKind, GroupManagementCipherSuite, InformationElement,
     MAX_SECURITY_LIST_ENTRIES, PmfMode, SecurityError, SecurityProfile, SecurityProtocol,
 };
+use wifi_core::wire::{WireCursor, WireReadError};
 
 /// Decode a bounded RSN or WPA security element
 ///
@@ -26,14 +27,28 @@ pub fn parse_security(element: &InformationElement<'_>) -> Result<SecurityProfil
         ),
         _ => return Err(SecurityError::WrongElement),
     };
-    let mut cursor = Cursor::new(bytes);
-    let version = cursor.read_u16("security version")?;
+    let mut cursor = WireCursor::new(bytes);
+    let version = read_u16(&mut cursor, "security version")?;
     if version != 1 {
         return Err(SecurityError::UnsupportedVersion(version));
     }
-    let group_cipher = cipher(cursor.read_suite("group cipher")?);
-    let pairwise_ciphers = parse_ciphers(&mut cursor)?;
-    let akms = parse_akms(&mut cursor)?;
+    // Per IEEE 802.11-2020 section 9.4.2.24.1, RSN fields after Version may be omitted
+    // at field boundaries, falling back to CCMP-128 / 802.1X / PMF disabled / BIP-CMAC-128
+    let group_cipher = if protocol == SecurityProtocol::Rsn && cursor.remaining() == 0 {
+        CipherSuite::Ccmp128
+    } else {
+        cipher(read_suite(&mut cursor, "group cipher")?)
+    };
+    let pairwise_ciphers = if protocol == SecurityProtocol::Rsn && cursor.remaining() == 0 {
+        vec![CipherSuite::Ccmp128]
+    } else {
+        parse_ciphers(&mut cursor)?
+    };
+    let akms = if protocol == SecurityProtocol::Rsn && cursor.remaining() == 0 {
+        vec![AkmSuite::Ieee8021x]
+    } else {
+        parse_akms(&mut cursor)?
+    };
     let (pmf, group_management_cipher) = parse_tail(&mut cursor, protocol)?;
     Ok(SecurityProfile::new(
         protocol,
@@ -45,28 +60,28 @@ pub fn parse_security(element: &InformationElement<'_>) -> Result<SecurityProfil
     ))
 }
 
-fn parse_ciphers(cursor: &mut Cursor<'_>) -> Result<Vec<CipherSuite>, SecurityError> {
+fn parse_ciphers(cursor: &mut WireCursor<'_>) -> Result<Vec<CipherSuite>, SecurityError> {
     // Validate the count before reserving memory from untrusted input
     let count = list_count(cursor, "pairwise cipher")?;
     let mut suites = Vec::with_capacity(count);
     for _ in 0..count {
-        suites.push(cipher(cursor.read_suite("pairwise cipher")?));
+        suites.push(cipher(read_suite(cursor, "pairwise cipher")?));
     }
     Ok(suites)
 }
 
-fn parse_akms(cursor: &mut Cursor<'_>) -> Result<Vec<AkmSuite>, SecurityError> {
+fn parse_akms(cursor: &mut WireCursor<'_>) -> Result<Vec<AkmSuite>, SecurityError> {
     // AKM lists use the same bounded count rule as cipher lists
     let count = list_count(cursor, "AKM")?;
     let mut suites = Vec::with_capacity(count);
     for _ in 0..count {
-        suites.push(akm(cursor.read_suite("AKM")?));
+        suites.push(akm(read_suite(cursor, "AKM")?));
     }
     Ok(suites)
 }
 
-fn list_count(cursor: &mut Cursor<'_>, context: &'static str) -> Result<usize, SecurityError> {
-    let count = usize::from(cursor.read_u16(context)?);
+fn list_count(cursor: &mut WireCursor<'_>, context: &'static str) -> Result<usize, SecurityError> {
+    let count = usize::from(read_u16(cursor, context)?);
     if count == 0 {
         return Err(SecurityError::EmptySuiteList(context));
     }
@@ -81,13 +96,13 @@ fn list_count(cursor: &mut Cursor<'_>, context: &'static str) -> Result<usize, S
 }
 
 fn parse_tail(
-    cursor: &mut Cursor<'_>,
+    cursor: &mut WireCursor<'_>,
     protocol: SecurityProtocol,
 ) -> Result<(PmfMode, Option<GroupManagementCipherSuite>), SecurityError> {
     if protocol == SecurityProtocol::WpaLegacy {
         // WPA may append one two-byte capabilities field after its AKM list
         if cursor.remaining() == 2 {
-            let _ = cursor.read_u16("WPA capabilities")?;
+            let _ = read_u16(cursor, "WPA capabilities")?;
         }
         ensure_empty(cursor)?;
         return Ok((PmfMode::Disabled, None));
@@ -98,7 +113,7 @@ fn parse_tail(
             Some(GroupManagementCipherSuite::BipCmac128),
         ));
     }
-    let capabilities = cursor.read_u16("RSN capabilities")?;
+    let capabilities = read_u16(cursor, "RSN capabilities")?;
     let capable = capabilities & 0x0080 != 0;
     let required = capabilities & 0x0040 != 0;
     // Required PMF without capable PMF is internally inconsistent
@@ -117,12 +132,12 @@ fn parse_tail(
 }
 
 fn parse_optional_pmkids(
-    cursor: &mut Cursor<'_>,
+    cursor: &mut WireCursor<'_>,
 ) -> Result<GroupManagementCipherSuite, SecurityError> {
     if cursor.remaining() == 0 {
         return Ok(GroupManagementCipherSuite::BipCmac128);
     }
-    let count = usize::from(cursor.read_u16("PMKID count")?);
+    let count = usize::from(read_u16(cursor, "PMKID count")?);
     if count > MAX_SECURITY_LIST_ENTRIES {
         return Err(SecurityError::ListLimit {
             context: "PMKID",
@@ -132,11 +147,12 @@ fn parse_optional_pmkids(
     }
     // Each PMKID is exactly sixteen bytes on the wire
     let bytes = count.checked_mul(16).ok_or(SecurityError::LengthOverflow)?;
-    cursor.skip(bytes, "PMKID list")?;
-    let group_management_cipher = if cursor.remaining() == 4 {
-        group_management_cipher(cursor.read_suite("group management cipher")?)
-    } else {
+    map_err(cursor.skip(bytes), "PMKID list")?;
+    // Any remaining bytes after PMKIDs begin the 4-byte group management cipher suite
+    let group_management_cipher = if cursor.remaining() == 0 {
         GroupManagementCipherSuite::BipCmac128
+    } else {
+        group_management_cipher(read_suite(cursor, "group management cipher")?)
     };
     ensure_empty(cursor)?;
     Ok(group_management_cipher)
@@ -153,7 +169,7 @@ const fn group_management_cipher(selector: [u8; 4]) -> GroupManagementCipherSuit
     }
 }
 
-const fn ensure_empty(cursor: &Cursor<'_>) -> Result<(), SecurityError> {
+const fn ensure_empty(cursor: &WireCursor<'_>) -> Result<(), SecurityError> {
     if cursor.remaining() != 0 {
         return Err(SecurityError::TrailingBytes(cursor.remaining()));
     }
@@ -169,6 +185,7 @@ const fn cipher(selector: [u8; 4]) -> CipherSuite {
         [0x00, 0x0f, 0xac, 4] | [0x00, 0x50, 0xf2, 4] => CipherSuite::Ccmp128,
         [0x00, 0x0f, 0xac, 5] | [0x00, 0x50, 0xf2, 5] => CipherSuite::Wep104,
         [0x00, 0x0f, 0xac, 6] => CipherSuite::BipCmac128,
+        [0x00, 0x0f, 0xac, 7] => CipherSuite::NoGroupAddressedTraffic,
         [0x00, 0x0f, 0xac, 8] => CipherSuite::Gcmp128,
         [0x00, 0x0f, 0xac, 9] => CipherSuite::Gcmp256,
         [0x00, 0x0f, 0xac, 10] => CipherSuite::Ccmp256,
@@ -183,72 +200,37 @@ const fn akm(selector: [u8; 4]) -> AkmSuite {
         [0x00, 0x0f, 0xac, 2] | [0x00, 0x50, 0xf2, 2] => AkmSuite::Psk,
         [0x00, 0x0f, 0xac, 3] => AkmSuite::FtIeee8021x,
         [0x00, 0x0f, 0xac, 4] => AkmSuite::FtPsk,
+        [0x00, 0x0f, 0xac, 5] => AkmSuite::Ieee8021xSha256,
+        [0x00, 0x0f, 0xac, 6] => AkmSuite::PskSha256,
         [0x00, 0x0f, 0xac, 8] => AkmSuite::Sae,
         [0x00, 0x0f, 0xac, 9] => AkmSuite::FtSae,
         [0x00, 0x0f, 0xac, 11] => AkmSuite::SuiteB,
         [0x00, 0x0f, 0xac, 12] => AkmSuite::SuiteB192,
         [0x00, 0x0f, 0xac, 18] => AkmSuite::Owe,
+        [0x00, 0x0f, 0xac, 24] => AkmSuite::SaeExtKey,
         other => AkmSuite::Unknown(other),
     }
 }
 
-struct Cursor<'a> {
-    bytes: &'a [u8],
-    offset: usize,
+fn read_u16(cursor: &mut WireCursor<'_>, context: &'static str) -> Result<u16, SecurityError> {
+    map_err(cursor.read_u16_le(), context)
 }
 
-impl<'a> Cursor<'a> {
-    const fn new(bytes: &'a [u8]) -> Self {
-        Self { bytes, offset: 0 }
-    }
+fn read_suite(
+    cursor: &mut WireCursor<'_>,
+    context: &'static str,
+) -> Result<[u8; 4], SecurityError> {
+    map_err(cursor.read_array(), context)
+}
 
-    const fn remaining(&self) -> usize {
-        self.bytes.len().saturating_sub(self.offset)
-    }
-
-    fn read_u16(&mut self, context: &'static str) -> Result<u16, SecurityError> {
-        let value: [u8; 2] = self.read_array(context)?;
-        Ok(u16::from_le_bytes(value))
-    }
-
-    fn read_suite(&mut self, context: &'static str) -> Result<[u8; 4], SecurityError> {
-        self.read_array(context)
-    }
-
-    fn read_array<const N: usize>(
-        &mut self,
-        context: &'static str,
-    ) -> Result<[u8; N], SecurityError> {
-        // The cursor advances only across a checked exact-width slice
-        let end = self
-            .offset
-            .checked_add(N)
-            .ok_or(SecurityError::LengthOverflow)?;
-        let value = self
-            .bytes
-            .get(self.offset..end)
-            .ok_or(SecurityError::Truncated {
-                context,
-                needed: end,
-                available: self.bytes.len(),
-            })?;
-        self.offset = end;
-        value.try_into().map_err(|_| SecurityError::LengthOverflow)
-    }
-
-    fn skip(&mut self, count: usize, context: &'static str) -> Result<(), SecurityError> {
-        let end = self
-            .offset
-            .checked_add(count)
-            .ok_or(SecurityError::LengthOverflow)?;
-        if self.bytes.get(self.offset..end).is_none() {
-            return Err(SecurityError::Truncated {
-                context,
-                needed: end,
-                available: self.bytes.len(),
-            });
-        }
-        self.offset = end;
-        Ok(())
+fn map_err<T>(result: Result<T, WireReadError>, context: &'static str) -> Result<T, SecurityError> {
+    match result {
+        Ok(value) => Ok(value),
+        Err(WireReadError::Truncated { needed, available }) => Err(SecurityError::Truncated {
+            context,
+            needed,
+            available,
+        }),
+        Err(WireReadError::Overflow) => Err(SecurityError::LengthOverflow),
     }
 }

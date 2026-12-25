@@ -1,3 +1,4 @@
+use crate::ElementIter;
 use serde::{Deserialize, Serialize};
 use wifi_core::{MacAddress, ManagementSubtype};
 
@@ -104,6 +105,51 @@ impl<'a> BeaconBody<'a> {
     }
 }
 
+/// Zero-allocation view of beacon or probe-response fixed fields and elements
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct BeaconView<'a> {
+    timestamp: u64,
+    beacon_interval: u16,
+    capability: u16,
+    element_bytes: &'a [u8],
+}
+
+impl<'a> BeaconView<'a> {
+    pub(crate) const fn new(
+        timestamp: u64,
+        beacon_interval: u16,
+        capability: u16,
+        element_bytes: &'a [u8],
+    ) -> Self {
+        Self {
+            timestamp,
+            beacon_interval,
+            capability,
+            element_bytes,
+        }
+    }
+
+    #[must_use]
+    pub const fn timestamp(&self) -> u64 {
+        self.timestamp
+    }
+
+    #[must_use]
+    pub const fn beacon_interval(&self) -> u16 {
+        self.beacon_interval
+    }
+
+    #[must_use]
+    pub const fn capability(&self) -> u16 {
+        self.capability
+    }
+
+    #[must_use]
+    pub const fn elements(&self) -> ElementIter<'a> {
+        ElementIter::new(self.element_bytes)
+    }
+}
+
 /// Management body whose complete payload is an element sequence
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct ElementsBody<'a> {
@@ -150,6 +196,8 @@ pub struct AuthenticationBody<'a> {
     pub sequence: u16,
     pub status: u16,
     pub elements: Vec<InformationElement<'a>>,
+    /// Raw fixed cryptographic payload for non-IE authentication algorithms such as WPA3 SAE
+    pub payload: &'a [u8],
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -224,6 +272,7 @@ pub enum CipherSuite {
     Gcmp256,
     Ccmp256,
     BipCmac128,
+    NoGroupAddressedTraffic,
     Unknown([u8; 4]),
 }
 
@@ -245,11 +294,14 @@ pub enum AkmSuite {
     Psk,
     FtIeee8021x,
     FtPsk,
+    Ieee8021xSha256,
+    PskSha256,
     Sae,
     FtSae,
     SuiteB,
     SuiteB192,
     Owe,
+    SaeExtKey,
     Unknown([u8; 4]),
 }
 

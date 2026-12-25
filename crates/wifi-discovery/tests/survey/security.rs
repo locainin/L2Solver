@@ -25,14 +25,35 @@ fn observe_sec(elements: &[u8]) -> TestResult<Survey> {
 
 #[test]
 fn suite_classification_and_completeness_matrix() -> TestResult {
-    for (akms, expected) in [
-        (&[4][..], SecurityMode::Wpa2Personal),
-        (&[4, 8][..], SecurityMode::Wpa2Wpa3PersonalTransition),
+    for (group, pairwise, akms, expected) in [
+        (4_u8, &[4_u8][..], &[4_u8][..], SecurityMode::Wpa2Personal),
+        (4, &[4], &[4, 8], SecurityMode::Wpa2Wpa3PersonalTransition),
+        // 802.11w SHA-256 AKMs, SAE-EXT-KEY, and NoGroupAddressedTraffic group cipher
+        (4, &[4], &[5], SecurityMode::Wpa2Enterprise),
+        (4, &[4], &[1, 5], SecurityMode::Wpa2Enterprise),
+        (4, &[4], &[6], SecurityMode::Wpa2Personal),
+        (4, &[4], &[6, 8], SecurityMode::Wpa2Wpa3PersonalTransition),
+        (4, &[8], &[24], SecurityMode::Wpa3Personal),
+        (7, &[4], &[8], SecurityMode::Wpa3Personal),
     ] {
-        let s = observe_sec(&rsn_profile(0x00c0, 4, &[4], akms, None))?;
+        let s = observe_sec(&rsn_profile(0x00c0, group, pairwise, akms, None))?;
         let ap = first_ap(&s)?;
         assert_eq!((ap.security(), ap.security_complete()), (expected, true));
     }
+
+    // NoGroupAddressedTraffic is invalid in the pairwise cipher slot
+    let bad_pairwise = observe_sec(&rsn_profile(0x00c0, 4, &[7], &[8], None))?;
+    assert_eq!(
+        (
+            first_ap(&bad_pairwise)?.security(),
+            first_ap(&bad_pairwise)?.security_complete()
+        ),
+        (SecurityMode::UnknownProtected, false)
+    );
+
+    // WEP-in-RSN preserves WEP cipher evidence even though mode is UnknownProtected
+    let wep_rsn = observe_sec(&rsn_profile(0, 1, &[4], &[2], None))?;
+    assert!(first_ap(&wep_rsn)?.wep());
 
     let unclassified: &[(u8, &[u8], &[u8])] = &[
         (4, &[4], &[1, 2]),
@@ -268,7 +289,7 @@ fn beacon_drift_and_error_persistence() -> TestResult {
 
     let psk0 = sec_beacon(&rsn_psk(0, false));
     let psk_cap = sec_beacon(&rsn_psk(0x0080, false));
-    let malformed = sec_beacon(&[48, 2, 1, 0]);
+    let malformed = sec_beacon(&[48, 1, 1]);
     let mut drift = Survey::new(SurveyLimits::default())?;
     obs_ie(&mut drift, &psk0, 60, ObservationStatus::Observed);
     obs_ie(&mut drift, &psk_cap, 61, ObservationStatus::NonCanonical);
@@ -420,7 +441,7 @@ fn truncation_max_ssid_and_malformed_rsn() -> TestResult {
         (SecurityMode::Unknown, false, 1)
     );
 
-    let malformed = sec_beacon(&[48, 2, 1, 0]);
+    let malformed = sec_beacon(&[48, 1, 1]);
     let bad = survey_one(&malformed, 81, ObservationStatus::Malformed)?;
     assert_eq!(
         (

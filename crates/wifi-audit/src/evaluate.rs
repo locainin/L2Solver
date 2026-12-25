@@ -1,6 +1,6 @@
 use crate::{
     Assessment, AuditError, Coverage, CoverageStatus, Exposure, Finding, PmfRequirement, Severity,
-    Verdict, WirelessPolicy, catalog::active_catalog, model::FindingInput,
+    Verdict, WirelessNetworkPolicy, WirelessPolicy, catalog::active_catalog,
 };
 use wifi_core::MacAddress;
 use wifi_discovery::{AccessPoint, ChannelCoverage, SecurityMode, Survey};
@@ -40,35 +40,64 @@ pub fn assess(
 fn assess_exposures(access_point: &AccessPoint, output: &mut Vec<Exposure>) {
     let evidence = evidence(access_point);
     let bssid = access_point.bssid();
-    if access_point.ssid_inconsistent() {
-        output.push(exposure(
+    for (present, id, severity, title) in [
+        (
+            access_point.ssid_inconsistent(),
             "WIFI-IDENTITY-DRIFT",
             Severity::High,
             "One BSSID advertised conflicting SSID identities",
-            bssid,
-            &evidence,
-        ));
-    }
-    if access_point.channel_changed() {
-        output.push(exposure(
+        ),
+        (
+            access_point.channel_changed(),
             "WIFI-CHANNEL-DRIFT",
             Severity::Low,
             "Access point channel changed during the survey",
-            bssid,
-            &evidence,
-        ));
-    }
-    if access_point.security_inconsistent() {
-        output.push(exposure(
+        ),
+        (
+            access_point.security_inconsistent(),
             "WIFI-SECURITY-DRIFT",
             Severity::High,
             "Access point security advertisement changed during the survey",
+        ),
+        (
+            access_point.tkip(),
+            "WIFI-ENC-TKIP",
+            Severity::High,
+            "TKIP cipher advertised",
+        ),
+        (
+            access_point.security_complete()
+                && pmf_is_applicable(access_point.security())
+                && !access_point.pmf_capable(),
+            "WIFI-PMF-001",
+            Severity::Medium,
+            "Protected management frames are not advertised",
+        ),
+        (
+            access_point.wps(),
+            "WIFI-WPS-001",
+            Severity::Medium,
+            "WPS is advertised",
+        ),
+    ] {
+        if present {
+            output.push(exposure(id, severity, title, bssid, &evidence));
+        }
+    }
+    let mut emitted_wep = false;
+    if let Some((id, severity, title)) = security_exposure(access_point.security()) {
+        emitted_wep = id == "WIFI-ENC-WEP";
+        output.push(exposure(id, severity, title, bssid, &evidence));
+    }
+    if access_point.wep() && !emitted_wep {
+        // WEP cipher suites embedded inside RSN/WPA degrade mode to UnknownProtected, so emit explicitly
+        output.push(exposure(
+            "WIFI-ENC-WEP",
+            Severity::Critical,
+            "WEP cipher advertised in security element",
             bssid,
             &evidence,
         ));
-    }
-    if let Some((id, severity, title)) = security_exposure(access_point.security()) {
-        output.push(exposure(id, severity, title, bssid, &evidence));
     }
     if let Some(sequence) = access_point.psk_sae_sequence() {
         output.push(exposure(
@@ -77,37 +106,6 @@ fn assess_exposures(access_point: &AccessPoint, output: &mut Vec<Exposure>) {
             "WPA2 PSK and WPA3 SAE are both advertised",
             bssid,
             &[sequence],
-        ));
-    }
-    if access_point.tkip() {
-        output.push(exposure(
-            "WIFI-ENC-TKIP",
-            Severity::High,
-            "TKIP cipher advertised",
-            bssid,
-            &evidence,
-        ));
-    }
-    if access_point.security_complete()
-        && pmf_is_applicable(access_point.security())
-        && !access_point.pmf_capable()
-    {
-        // PMF absence is meaningful only for a complete RSN advertisement
-        output.push(exposure(
-            "WIFI-PMF-001",
-            Severity::Medium,
-            "Protected management frames are not advertised",
-            bssid,
-            &evidence,
-        ));
-    }
-    if access_point.wps() {
-        output.push(exposure(
-            "WIFI-WPS-001",
-            Severity::Medium,
-            "WPS is advertised",
-            bssid,
-            &evidence,
         ));
     }
 }
@@ -154,26 +152,67 @@ fn assess_policy(access_point: &AccessPoint, policy: &WirelessPolicy, output: &m
         }
         return;
     };
+    let start = output.len();
+    assess_ssid_policy(access_point, ssid, policy, start, output);
+    // Also check any conflicting SSID advertised by the same BSSID so identity drift cannot bypass policy
+    if let Some(conflict) = access_point.ssid_conflict() {
+        assess_ssid_policy(access_point, conflict, policy, start, output);
+    }
+}
+
+fn assess_ssid_policy(
+    access_point: &AccessPoint,
+    ssid: &[u8],
+    policy: &WirelessPolicy,
+    ap_findings_start: usize,
+    output: &mut Vec<Finding>,
+) {
     let Some(network) = policy.network(ssid) else {
         if policy.unlisted_ssids_forbidden() {
-            output.push(finding(
-                "WIFI-SSID-POLICY-001",
-                Verdict::Fail,
-                Severity::High,
-                "Unlisted SSID observed",
-                "only policy-listed SSIDs",
-                &format!("SSID {}", display_ssid(ssid)),
-                access_point,
-            ));
+            push_unique_finding(
+                output,
+                ap_findings_start,
+                finding(
+                    "WIFI-SSID-POLICY-001",
+                    Verdict::Fail,
+                    Severity::High,
+                    "Unlisted SSID observed",
+                    "only policy-listed SSIDs",
+                    &format!("SSID {}", display_ssid(ssid)),
+                    access_point,
+                ),
+            );
         }
         return;
     };
+    assess_network(access_point, network, ap_findings_start, output);
+}
 
-    assess_bssid(access_point, network.allowed_bssids(), output);
-    assess_security(access_point, network.security_modes(), output);
-    assess_pmf(access_point, network.pmf(), output);
-    assess_wps(access_point, network.wps_allowed(), output);
-    assess_channel(access_point, network.allowed_channels(), output);
+fn assess_network(
+    access_point: &AccessPoint,
+    network: &WirelessNetworkPolicy,
+    ap_findings_start: usize,
+    output: &mut Vec<Finding>,
+) {
+    let mut candidate = Vec::new();
+    assess_bssid(access_point, network.allowed_bssids(), &mut candidate);
+    assess_security(access_point, network.security_modes(), &mut candidate);
+    assess_pmf(access_point, network.pmf(), &mut candidate);
+    assess_wps(access_point, network.wps_allowed(), &mut candidate);
+    assess_channel(access_point, network.allowed_channels(), &mut candidate);
+    for item in candidate {
+        push_unique_finding(output, ap_findings_start, item);
+    }
+}
+
+fn push_unique_finding(output: &mut Vec<Finding>, start: usize, item: Finding) {
+    if output
+        .get(start..)
+        .is_some_and(|existing| existing.iter().any(|found| found.id() == item.id()))
+    {
+        return;
+    }
+    output.push(item);
 }
 
 fn assess_bssid(access_point: &AccessPoint, allowed: &[MacAddress], output: &mut Vec<Finding>) {
@@ -184,7 +223,7 @@ fn assess_bssid(access_point: &AccessPoint, allowed: &[MacAddress], output: &mut
             Severity::Critical,
             "SSID observed from an unapproved BSSID",
             "an approved BSSID",
-            &format!("BSSID {}", display_mac(access_point.bssid())),
+            &format!("BSSID {}", access_point.bssid()),
             access_point,
         ));
     }
@@ -479,7 +518,7 @@ fn finding(
     observed: &str,
     access_point: &AccessPoint,
 ) -> Finding {
-    Finding::new(FindingInput {
+    Finding {
         id,
         verdict,
         severity,
@@ -488,7 +527,7 @@ fn finding(
         observed: observed.into(),
         bssid: access_point.bssid(),
         evidence_sequences: evidence(access_point),
-    })
+    }
 }
 
 fn evidence(access_point: &AccessPoint) -> Vec<u64> {
@@ -509,9 +548,4 @@ fn display_ssid(ssid: &[u8]) -> String {
         }
     }
     output
-}
-
-fn display_mac(address: MacAddress) -> String {
-    let [first, second, third, fourth, fifth, sixth] = address.octets();
-    format!("{first:02x}:{second:02x}:{third:02x}:{fourth:02x}:{fifth:02x}:{sixth:02x}")
 }

@@ -21,6 +21,12 @@ impl RadiotapFlags {
         self.0 & 0x10 != 0
     }
 
+    /// Return whether header-to-payload 32-bit alignment padding is present (`IEEE80211_RADIOTAP_F_DATAPAD`)
+    #[must_use]
+    pub const fn has_datapad(self) -> bool {
+        self.0 & 0x20 != 0
+    }
+
     #[must_use]
     pub const fn bad_fcs(self) -> bool {
         self.0 & 0x40 != 0

@@ -13,7 +13,7 @@ pub use model::{
     ObservationStatus, PmfStatus, SecurityEvidence, SecurityMode, Station, SurveyLimits,
     WirelessInput,
 };
-pub use survey::Survey;
+pub use survey::{FrequencyBand, Survey, band_channel_from_frequency, channel_from_frequency};
 
 /// Absolute access-point inventory ceiling
 pub const ABSOLUTE_MAX_ACCESS_POINTS: usize = 4_096;

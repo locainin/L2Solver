@@ -74,30 +74,17 @@ impl Exposure {
 /// Evidence-backed wireless policy mismatch
 #[derive(Clone, Debug, Eq, PartialEq, Serialize)]
 pub struct Finding {
-    id: &'static str,
-    verdict: Verdict,
-    severity: Severity,
-    title: String,
-    expected: String,
-    observed: String,
-    bssid: MacAddress,
-    evidence_sequences: Vec<u64>,
+    pub(crate) id: &'static str,
+    pub(crate) verdict: Verdict,
+    pub(crate) severity: Severity,
+    pub(crate) title: String,
+    pub(crate) expected: String,
+    pub(crate) observed: String,
+    pub(crate) bssid: MacAddress,
+    pub(crate) evidence_sequences: Vec<u64>,
 }
 
 impl Finding {
-    pub(crate) fn new(input: FindingInput) -> Self {
-        Self {
-            id: input.id,
-            verdict: input.verdict,
-            severity: input.severity,
-            title: input.title,
-            expected: input.expected,
-            observed: input.observed,
-            bssid: input.bssid,
-            evidence_sequences: input.evidence_sequences,
-        }
-    }
-
     #[must_use]
     pub const fn id(&self) -> &'static str {
         self.id
@@ -137,17 +124,6 @@ impl Finding {
     pub fn evidence_sequences(&self) -> &[u64] {
         &self.evidence_sequences
     }
-}
-
-pub struct FindingInput {
-    pub id: &'static str,
-    pub verdict: Verdict,
-    pub severity: Severity,
-    pub title: String,
-    pub expected: String,
-    pub observed: String,
-    pub bssid: MacAddress,
-    pub evidence_sequences: Vec<u64>,
 }
 
 /// Coverage state stays separate from findings

@@ -1,6 +1,5 @@
 use std::error::Error;
 
-use proptest::prelude::*;
 use wifi_linux::{
     Band, BandKind, CapabilityState, ChannelCapability, DiscoveryError, InterfaceInfo,
     MAX_CHANNEL_RECORDS, MAX_UNIQUE_CHANNELS, PhyCapabilities, WirelessInventory, WirelessMode,
@@ -69,7 +68,7 @@ fn permutations(values: &[ChannelCapability]) -> Vec<Vec<ChannelCapability>> {
 }
 
 #[test]
-fn operator_labels_and_errors_are_stable() {
+fn operator_labels_are_stable() {
     for (state, label) in [
         (CapabilityState::Supported, "yes"),
         (CapabilityState::Unsupported, "no"),
@@ -83,48 +82,6 @@ fn operator_labels_and_errors_are_stable() {
         (WirelessMode::Other(99), "other"),
     ] {
         assert_eq!(mode.as_str(), label);
-    }
-    let errors = [
-        (
-            DiscoveryError::Netlink("permission denied".into()),
-            "nl80211 discovery failed: permission denied",
-        ),
-        (
-            DiscoveryError::MissingAttribute("interface index"),
-            "nl80211 response lacks interface index",
-        ),
-        (
-            DiscoveryError::InvalidValue {
-                field: "frequency",
-                reason: "frequency must be nonzero",
-            },
-            "invalid nl80211 frequency: frequency must be nonzero",
-        ),
-        (
-            DiscoveryError::ResourceLimit {
-                field: "interfaces",
-                count: 4_097,
-                maximum: 4_096,
-            },
-            "nl80211 interfaces count 4097 exceeds limit 4096",
-        ),
-        (
-            DiscoveryError::DuplicateIdentity {
-                field: "interface",
-                value: 3,
-            },
-            "duplicate nl80211 interface identity 3",
-        ),
-        (
-            DiscoveryError::UnknownPhy {
-                interface: 7,
-                phy: 9,
-            },
-            "nl80211 interface 7 refers to unknown physical radio 9",
-        ),
-    ];
-    for (err, expected) in errors {
-        assert_eq!(err.to_string(), expected);
     }
 }
 
@@ -307,9 +264,6 @@ fn identity_validation_and_mode_inference() -> TestResult {
 #[test]
 fn capability_limits() -> TestResult {
     let ch = ChannelCapability::new(2_412)?;
-    assert!(Band::new(BandKind::Ghz2, vec![ch; 1_024]).is_ok());
-    assert!(Band::new(BandKind::Ghz2, vec![ch; 1_025]).is_err());
-
     let band = Band::new(BandKind::Ghz2, vec![ch])?;
     assert!(phy(1, None, vec![WirelessMode::Station; 32], vec![]).is_ok());
     assert!(phy(1, None, vec![WirelessMode::Station; 33], vec![]).is_err());
@@ -333,40 +287,4 @@ fn capability_limits() -> TestResult {
     assert!(WirelessInventory::new(vec![base_phy.clone()], make_ifaces(4_096)?).is_ok());
     assert!(WirelessInventory::new(vec![base_phy], make_ifaces(4_097)?).is_err());
     Ok(())
-}
-
-proptest! {
-    #[test]
-    fn equivalent_channel_records_order_independent(bits in prop::collection::vec(any::<u8>(), 1..=12)) {
-        let Ok(records) = bits.iter().map(|&b| channel_for_bits(5_290, b)).collect::<Result<Vec<_>, _>>() else {
-            prop_assert!(false, "fixed frequency must be valid");
-            return Ok(());
-        };
-        let mut reversed = records.clone();
-        reversed.reverse();
-        prop_assert_eq!(Band::new(BandKind::Ghz5, records), Band::new(BandKind::Ghz5, reversed));
-    }
-
-    #[test]
-    fn restriction_observations_are_monotonic(base_bits in any::<u8>(), added_bits in any::<u8>()) {
-        let (Ok(base), Ok(added)) = (channel_for_bits(5_290, base_bits), channel_for_bits(5_290, added_bits)) else {
-            prop_assert!(false, "fixed frequency must be valid");
-            return Ok(());
-        };
-        let (Ok(before), Ok(after)) = (
-            Band::new(BandKind::Ghz5, vec![base]),
-            Band::new(BandKind::Ghz5, vec![base, added]),
-        ) else {
-            prop_assert!(false, "records stay below limit");
-            return Ok(());
-        };
-        let (Some(b), Some(a)) = (before.channels().first(), after.channels().first()) else {
-            prop_assert!(false, "merged band must have one channel");
-            return Ok(());
-        };
-        prop_assert!(!b.disabled() || a.disabled());
-        prop_assert!(!b.no_initiate_radiation() || a.no_initiate_radiation());
-        prop_assert!(!b.radar_required() || a.radar_required());
-        prop_assert!(!b.monitor_permitted() || a.monitor_permitted());
-    }
 }

@@ -8,20 +8,30 @@ use wifi_core::MacAddress;
 
 use super::Survey;
 
+pub(super) enum StoreAccessPointOutcome {
+    Stored { security_conflict: bool },
+    ResourceLimited,
+}
+
 impl Survey {
-    pub(super) fn store_access_point(&mut self, observation: AccessPointObservation) -> bool {
+    pub(super) fn store_access_point(
+        &mut self,
+        observation: AccessPointObservation<'_>,
+    ) -> StoreAccessPointOutcome {
         let bssid = observation.bssid;
         if let Some(existing) = self.access_points.get_mut(&bssid) {
-            existing.update(observation);
-            return true;
+            let security_conflict = existing.update(observation);
+            return StoreAccessPointOutcome::Stored { security_conflict };
         }
         if self.access_points.len() == self.limits.access_points {
             self.inventory_incomplete = true;
-            return false;
+            return StoreAccessPointOutcome::ResourceLimited;
         }
         self.access_points
             .insert(bssid, AccessPoint::from_observation(observation));
-        true
+        StoreAccessPointOutcome::Stored {
+            security_conflict: false,
+        }
     }
 
     pub(super) fn store_station(

@@ -1,6 +1,7 @@
 //! Access-point inventory records and observation updates
 
 use super::{PmfStatus, SecurityEvidence, SecurityMode, fingerprint::SecurityFingerprint};
+use crate::FrequencyBand;
 use serde::Serialize;
 use wifi_core::MacAddress;
 
@@ -13,6 +14,9 @@ pub struct AccessPoint {
     ssid_conflict: Option<Vec<u8>>,
     channel: Option<u16>,
     observed_channels: Vec<u16>,
+    // Track operating band to detect cross-band collisions (e.g. 2.4 GHz ch 1 vs 6 GHz ch 1)
+    #[serde(skip)]
+    band: Option<FrequencyBand>,
     // Retain this derived flag in the serialized inventory for schema compatibility
     channel_changed: bool,
     channel_inconsistent: bool,
@@ -57,13 +61,19 @@ impl AccessPoint {
         self.channel
     }
 
+    /// Return the frequency band derived from radio metadata, when observed
+    #[must_use]
+    pub const fn band(&self) -> Option<FrequencyBand> {
+        self.band
+    }
+
     /// Return every distinct channel retained in canonical order
     #[must_use]
     pub fn observed_channels(&self) -> &[u16] {
         &self.observed_channels
     }
 
-    /// Return whether the advertised channel changed during this survey
+    /// Return whether the advertised channel or band changed during this survey
     #[must_use]
     pub const fn channel_changed(&self) -> bool {
         self.channel_changed
@@ -99,6 +109,12 @@ impl AccessPoint {
     #[must_use]
     pub const fn tkip(&self) -> bool {
         self.security.tkip()
+    }
+
+    /// Return whether a WEP cipher suite appeared in a security element
+    #[must_use]
+    pub const fn wep(&self) -> bool {
+        self.security.wep()
     }
 
     #[must_use]
@@ -144,15 +160,16 @@ impl AccessPoint {
         self.frames
     }
 
-    pub fn update(&mut self, observed: AccessPointObservation) {
+    /// Apply one observation in-place and return whether its security fingerprint conflicted
+    pub fn update(&mut self, observed: AccessPointObservation<'_>) -> bool {
         let security_conflict = self.security_conflicts_with(&observed);
         if let Some(observed_ssid) = observed.ssid {
-            match self.ssid.as_ref() {
-                None => self.ssid = Some(observed_ssid),
-                Some(current) if current != &observed_ssid => {
+            match self.ssid.as_deref() {
+                None => self.ssid = Some(observed_ssid.to_vec()),
+                Some(current) if current != observed_ssid => {
                     // Preserve the first identity and one concrete conflicting value
                     if self.ssid_conflict.is_none() {
-                        self.ssid_conflict = Some(observed_ssid);
+                        self.ssid_conflict = Some(observed_ssid.to_vec());
                     }
                 }
                 Some(_) => {}
@@ -163,10 +180,18 @@ impl AccessPoint {
                 self.observed_channels.push(observed_channel);
                 self.observed_channels.sort_unstable();
             }
-            self.channel_changed = self.observed_channels.len() > 1;
+            if self.observed_channels.len() > 1 {
+                self.channel_changed = true;
+            }
             // The latest channel represents the end of the observed interval
             self.channel = Some(observed_channel);
         }
+        if let (Some(previous_band), Some(next_band)) = (self.band, observed.band)
+            && previous_band != next_band
+        {
+            self.channel_changed = true;
+        }
+        self.band = observed.band.or(self.band);
         self.channel_inconsistent |= observed.channel_inconsistent;
         self.frequency_mhz = observed.frequency_mhz.or(self.frequency_mhz);
         self.signal_dbm = observed.signal_dbm.or(self.signal_dbm);
@@ -176,27 +201,28 @@ impl AccessPoint {
             self.security = self.security.mark_inconsistent();
         }
         if self.security_fingerprint.is_none() {
-            self.security_fingerprint
-                .clone_from(&observed.security_fingerprint);
+            self.security_fingerprint = observed.security_fingerprint;
         }
         self.last_sequence = observed.sequence;
         self.frames = self.frames.saturating_add(1);
+        security_conflict
     }
 
-    pub(crate) fn security_conflicts_with(&self, observed: &AccessPointObservation) -> bool {
+    pub(crate) fn security_conflicts_with(&self, observed: &AccessPointObservation<'_>) -> bool {
         self.security_fingerprint
             .as_ref()
             .zip(observed.security_fingerprint.as_ref())
             .is_some_and(|(current, next)| current != next)
     }
 
-    pub(crate) fn from_observation(observation: AccessPointObservation) -> Self {
+    pub(crate) fn from_observation(observation: AccessPointObservation<'_>) -> Self {
         Self {
             bssid: observation.bssid,
-            ssid: observation.ssid,
+            ssid: observation.ssid.map(<[u8]>::to_vec),
             ssid_conflict: None,
             channel: observation.channel,
             observed_channels: observation.channel.into_iter().collect(),
+            band: observation.band,
             channel_changed: false,
             channel_inconsistent: observation.channel_inconsistent,
             frequency_mhz: observation.frequency_mhz,
@@ -211,10 +237,11 @@ impl AccessPoint {
     }
 }
 
-pub struct AccessPointObservation {
+pub struct AccessPointObservation<'a> {
     pub bssid: MacAddress,
-    pub ssid: Option<Vec<u8>>,
+    pub ssid: Option<&'a [u8]>,
     pub channel: Option<u16>,
+    pub band: Option<FrequencyBand>,
     pub channel_inconsistent: bool,
     pub frequency_mhz: Option<u16>,
     pub signal_dbm: Option<i8>,

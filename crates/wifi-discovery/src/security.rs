@@ -2,19 +2,17 @@ use wifi_codecs::{
     AkmSuite, CipherSuite, GroupManagementCipherSuite, PmfMode, SecurityProfile, SecurityProtocol,
 };
 
-use crate::{PmfStatus, SecurityMode, model::fingerprint::SecurityFingerprint};
+use crate::{PmfStatus, SecurityEvidence, SecurityMode, model::fingerprint::SecurityFingerprint};
 
 pub struct SecuritySummary {
-    pub mode: SecurityMode,
+    pub evidence: SecurityEvidence,
     pub psk_sae_advertised: bool,
-    pub tkip: bool,
-    pub pmf: PmfStatus,
-    pub suites_classified: bool,
     pub(crate) fingerprint: SecurityFingerprint,
 }
 
 pub fn summarize(
     privacy: bool,
+    wps: bool,
     profiles: &[SecurityProfile],
     absence_is_complete: bool,
 ) -> SecuritySummary {
@@ -37,6 +35,15 @@ pub fn summarize(
     let tkip = profiles.iter().any(|profile| {
         profile.group_cipher() == CipherSuite::Tkip
             || profile.pairwise_ciphers().contains(&CipherSuite::Tkip)
+    });
+    let wep = profiles.iter().any(|profile| {
+        matches!(
+            profile.group_cipher(),
+            CipherSuite::Wep40 | CipherSuite::Wep104
+        ) || profile
+            .pairwise_ciphers()
+            .iter()
+            .any(|suite| matches!(suite, CipherSuite::Wep40 | CipherSuite::Wep104))
     });
     let has_wpa = profiles
         .iter()
@@ -71,12 +78,13 @@ pub fn summarize(
         None if absence_is_complete => PmfStatus::Disabled,
         None => PmfStatus::Unknown,
     };
+    let security_complete = absence_is_complete && suites_classified;
+    let evidence = SecurityEvidence::new(mode, tkip, wps, pmf)
+        .with_wep(wep)
+        .with_complete(security_complete);
     SecuritySummary {
-        mode,
+        evidence,
         psk_sae_advertised: personal_transition_advertised,
-        tkip,
-        pmf,
-        suites_classified,
         fingerprint: SecurityFingerprint::from_profiles(profiles, mode),
     }
 }
@@ -89,30 +97,42 @@ fn rsn_mode(profiles: &[SecurityProfile]) -> (SecurityMode, bool) {
     };
     let has_psk = rsn_profiles()
         .flat_map(SecurityProfile::akms)
-        .any(|akm| matches!(akm, AkmSuite::Psk | AkmSuite::FtPsk));
+        .any(|akm| matches!(akm, AkmSuite::Psk | AkmSuite::FtPsk | AkmSuite::PskSha256));
     let has_sae = rsn_profiles()
         .flat_map(SecurityProfile::akms)
-        .any(|akm| matches!(akm, AkmSuite::Sae | AkmSuite::FtSae));
+        .any(|akm| matches!(akm, AkmSuite::Sae | AkmSuite::FtSae | AkmSuite::SaeExtKey));
     let has_owe = rsn_profiles().any(|profile| profile.akms().contains(&AkmSuite::Owe));
     let has_suite_b = rsn_profiles()
         .flat_map(SecurityProfile::akms)
         .any(|akm| matches!(akm, AkmSuite::SuiteB | AkmSuite::SuiteB192));
-    let has_legacy_enterprise = rsn_profiles()
-        .flat_map(SecurityProfile::akms)
-        .any(|akm| matches!(akm, AkmSuite::Ieee8021x | AkmSuite::FtIeee8021x));
+    let has_legacy_enterprise = rsn_profiles().flat_map(SecurityProfile::akms).any(|akm| {
+        matches!(
+            akm,
+            AkmSuite::Ieee8021x | AkmSuite::FtIeee8021x | AkmSuite::Ieee8021xSha256
+        )
+    });
     let has_enterprise = has_suite_b || has_legacy_enterprise;
+    // NoGroupAddressedTraffic is valid as a group data cipher but never as a pairwise cipher
     let incompatible_cipher = rsn_profiles().any(|profile| {
-        std::iter::once(profile.group_cipher())
-            .chain(profile.pairwise_ciphers().iter().copied())
-            .any(|cipher| {
-                matches!(
-                    cipher,
-                    CipherSuite::UseGroup
-                        | CipherSuite::Wep40
-                        | CipherSuite::Wep104
-                        | CipherSuite::BipCmac128
-                ) || (has_sae && cipher == CipherSuite::Tkip)
-            })
+        let group = profile.group_cipher();
+        let bad_group = matches!(
+            group,
+            CipherSuite::UseGroup
+                | CipherSuite::Wep40
+                | CipherSuite::Wep104
+                | CipherSuite::BipCmac128
+        ) || (has_sae && group == CipherSuite::Tkip);
+        let bad_pairwise = profile.pairwise_ciphers().iter().any(|&cipher| {
+            matches!(
+                cipher,
+                CipherSuite::UseGroup
+                    | CipherSuite::Wep40
+                    | CipherSuite::Wep104
+                    | CipherSuite::BipCmac128
+                    | CipherSuite::NoGroupAddressedTraffic
+            ) || (has_sae && cipher == CipherSuite::Tkip)
+        });
+        bad_group || bad_pairwise
     });
     let personal_transition_advertised = has_psk && has_sae;
     // The single-mode model cannot claim one of several incompatible AKM families

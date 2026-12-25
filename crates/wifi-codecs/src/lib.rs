@@ -8,11 +8,12 @@ mod management;
 mod model;
 mod security;
 
+pub use element::{ElementIter, iter_elements};
 pub use error::{ManagementError, SecurityError};
-pub use management::parse_management;
+pub use management::{parse_beacon_view, parse_management};
 pub use model::{
     ActionBody, AkmSuite, AssociationRequestBody, AssociationResponseBody, AuthenticationBody,
-    BeaconBody, CipherSuite, ElementKind, ElementsBody, GroupManagementCipherSuite,
+    BeaconBody, BeaconView, CipherSuite, ElementKind, ElementsBody, GroupManagementCipherSuite,
     InformationElement, ManagementBody, ManagementFrame, PmfMode, ReasonBody,
     ReassociationRequestBody, SecurityProfile, SecurityProtocol,
 };

@@ -35,11 +35,7 @@ impl WirelessNetworkPolicy {
     ///
     /// Returns [`AuditError`] when the SSID is outside the 1..=32 octet range
     pub fn new(ssid: Vec<u8>) -> Result<Self, AuditError> {
-        if ssid.is_empty() || ssid.len() > 32 {
-            return Err(AuditError::InvalidPolicy(
-                "SSID length must be in 1..=32 octets",
-            ));
-        }
+        validate_ssid(&ssid)?;
         Ok(Self {
             ssid,
             allowed_bssids: Vec::new(),
@@ -107,14 +103,26 @@ impl WirelessNetworkPolicy {
         Ok(self)
     }
 
+    /// Validate deserialized or constructed network policy in-place without allocating
     pub(crate) fn validate(&self) -> Result<(), AuditError> {
-        let checked = Self::new(self.ssid.clone())?
-            .with_allowed_bssids(self.allowed_bssids.clone())?
-            .with_security_modes(self.security_modes.clone())?
-            .with_allowed_channels(self.allowed_channels.clone())?;
-        if checked.allowed_bssids.len() != self.allowed_bssids.len()
-            || checked.security_modes.len() != self.security_modes.len()
-            || checked.allowed_channels.len() != self.allowed_channels.len()
+        validate_ssid(&self.ssid)?;
+        validate_count("BSSIDs", self.allowed_bssids.len(), MAX_BSSIDS_PER_NETWORK)?;
+        validate_count(
+            "security modes",
+            self.security_modes.len(),
+            MAX_SECURITY_MODES,
+        )?;
+        validate_count(
+            "channels",
+            self.allowed_channels.len(),
+            MAX_CHANNELS_PER_NETWORK,
+        )?;
+        if self.allowed_channels.contains(&0) {
+            return Err(AuditError::InvalidPolicy("wireless channel cannot be zero"));
+        }
+        if has_duplicates(&self.allowed_bssids)
+            || has_duplicates(&self.security_modes)
+            || has_duplicates(&self.allowed_channels)
         {
             return Err(AuditError::InvalidPolicy(
                 "duplicate network expectations are not permitted",
@@ -188,9 +196,13 @@ impl WirelessPolicy {
         self
     }
 
+    /// Validate all network rules and SSID uniqueness in-place without cloning
     pub(crate) fn validate(&self) -> Result<(), AuditError> {
-        let checked = Self::new(self.networks.clone())?;
-        if checked.networks.len() != self.networks.len() {
+        validate_count("networks", self.networks.len(), MAX_NETWORKS)?;
+        for network in &self.networks {
+            network.validate()?;
+        }
+        if has_duplicate_ssids(&self.networks) {
             return Err(AuditError::InvalidPolicy("duplicate SSID policy"));
         }
         Ok(())
@@ -203,6 +215,15 @@ impl WirelessPolicy {
     pub(crate) const fn unlisted_ssids_forbidden(&self) -> bool {
         self.unlisted_ssids_forbidden
     }
+}
+
+const fn validate_ssid(ssid: &[u8]) -> Result<(), AuditError> {
+    if ssid.is_empty() || ssid.len() > 32 {
+        return Err(AuditError::InvalidPolicy(
+            "SSID length must be in 1..=32 octets",
+        ));
+    }
+    Ok(())
 }
 
 const fn validate_count(
@@ -218,4 +239,101 @@ const fn validate_count(
         });
     }
     Ok(())
+}
+
+fn has_duplicates<T: Ord>(values: &[T]) -> bool {
+    // Programmatically constructed policies are sorted: verify uniqueness in O(n) first
+    let mut strictly_ascending = true;
+    for pair in values.windows(2) {
+        let Some((left, right)) = pair.first().zip(pair.get(1)) else {
+            continue;
+        };
+        if left == right {
+            return true;
+        }
+        if left > right {
+            strictly_ascending = false;
+            break;
+        }
+    }
+    if strictly_ascending {
+        return false;
+    }
+    // Unsorted deserialized policies are bounded by <=256 entries, so pairwise check avoids allocation
+    for (index, left) in values.iter().enumerate() {
+        if values
+            .get(index + 1..)
+            .is_some_and(|rest| rest.contains(left))
+        {
+            return true;
+        }
+    }
+    false
+}
+
+fn has_duplicate_ssids(networks: &[WirelessNetworkPolicy]) -> bool {
+    let mut strictly_ascending = true;
+    for pair in networks.windows(2) {
+        let Some((left, right)) = pair.first().zip(pair.get(1)) else {
+            continue;
+        };
+        if left.ssid == right.ssid {
+            return true;
+        }
+        if left.ssid > right.ssid {
+            strictly_ascending = false;
+            break;
+        }
+    }
+    if strictly_ascending {
+        return false;
+    }
+    for (index, left) in networks.iter().enumerate() {
+        if networks
+            .get(index + 1..)
+            .is_some_and(|rest| rest.iter().any(|right| right.ssid == left.ssid))
+        {
+            return true;
+        }
+    }
+    false
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn in_place_validation_rejects_sorted_and_unsorted_duplicates() -> Result<(), AuditError> {
+        let addr1 = MacAddress::new([2, 0, 0, 0, 0, 1]);
+        let addr2 = MacAddress::new([2, 0, 0, 0, 0, 2]);
+        let wpa3 = SecurityMode::Wpa3Personal;
+        let wpa2 = SecurityMode::Wpa2Personal;
+        let cases = [
+            (vec![addr1, addr1], vec![wpa3], vec![36]),
+            (vec![addr2, addr1, addr2], vec![wpa3], vec![36]),
+            (vec![addr1], vec![wpa3, wpa2, wpa3], vec![36]),
+            (vec![addr1], vec![wpa3], vec![36, 1, 36]),
+        ];
+        for (allowed_bssids, security_modes, allowed_channels) in cases {
+            let network = WirelessNetworkPolicy {
+                ssid: b"Corp".to_vec(),
+                allowed_bssids,
+                security_modes,
+                pmf: PmfRequirement::Optional,
+                wps_allowed: false,
+                allowed_channels,
+            };
+            assert!(network.validate().is_err());
+        }
+
+        let corp = WirelessNetworkPolicy::new(b"Corp".to_vec())?;
+        let guest = WirelessNetworkPolicy::new(b"Guest".to_vec())?;
+        let unsorted_dup = WirelessPolicy {
+            networks: vec![guest, corp.clone(), corp],
+            unlisted_ssids_forbidden: false,
+        };
+        assert!(unsorted_dup.validate().is_err());
+        Ok(())
+    }
 }
