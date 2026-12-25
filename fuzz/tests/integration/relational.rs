@@ -11,10 +11,8 @@ const DECOY_DER_OUTPUT_LENGTH: [u8; 28] = [
     0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff,
 ];
 
-#[path = "../fuzz_targets/workbench/relational.rs"]
-mod relational;
-#[path = "../fuzz_targets/workbench/invariant_support.rs"]
-mod support;
+#[path = "../../fuzz_targets/workbench/relational.rs"]
+pub mod target;
 
 #[test]
 fn preserved_relational_oracle_cases_pass() {
@@ -23,6 +21,6 @@ fn preserved_relational_oracle_cases_pass() {
         INCOMPLETE_CANDIDATE_SEARCH.as_slice(),
         DECOY_DER_OUTPUT_LENGTH.as_slice(),
     ] {
-        relational::exercise(input);
+        target::exercise(input);
     }
 }

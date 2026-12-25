@@ -1,7 +1,5 @@
 //! Exercise command dispatch and Cargo status handling without writing to the user's prefix
 
-#![cfg(target_os = "linux")]
-
 use std::{
     error::Error,
     fs,

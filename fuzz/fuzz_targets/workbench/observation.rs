@@ -8,6 +8,7 @@ use l2_workbench::protocol::{
     ByteRange, Direction, FramingKind, MessageContext, MessageFamilyLimits, MessageFamilyReport,
     MessageRole, MessageSample, discover_message_families,
 };
+use l2solver_fuzz::support::{byte_at, fail, require};
 
 const SUPPORTED_SAMPLE_ID: u64 = 1;
 const CONTRADICTED_SAMPLE_ID: u64 = 2;
@@ -665,18 +666,4 @@ const fn message_role(value: u8) -> MessageRole {
         1 => MessageRole::Response,
         _ => MessageRole::Unclassified,
     }
-}
-
-fn byte_at(input: &[u8], index: usize) -> u8 {
-    input.get(index).copied().unwrap_or_default()
-}
-
-fn require(condition: bool) {
-    if !condition {
-        fail();
-    }
-}
-
-fn fail() -> ! {
-    std::process::abort()
 }

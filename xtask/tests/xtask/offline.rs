@@ -1,7 +1,5 @@
 //! Check the actual custom harness, including Cargo's benchmark target selection
 
-#![cfg(target_os = "linux")]
-
 use std::{error::Error, process::Command};
 
 #[test]

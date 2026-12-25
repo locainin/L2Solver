@@ -1,6 +1,6 @@
-#[path = "../../tests/fixtures/cooked.rs"]
+#[path = "../../../tests/fixtures/cooked.rs"]
 mod cooked_fixture;
-#[path = "../fuzz_targets/pcap/reader.rs"]
+#[path = "../../fuzz_targets/pcap/reader.rs"]
 mod reader;
 
 use l2_capture::{

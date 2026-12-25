@@ -4,9 +4,7 @@ use l2_workbench::{
 };
 use serde_json::json;
 
-#[path = "invariant_support.rs"]
-mod invariant;
-pub use invariant::{fail, require};
+pub use l2solver_fuzz::support::{fail, require};
 
 pub fn add_bytes_node(case: &mut Case, kind: &str, bytes: &[u8]) -> u64 {
     case.add_bytes_node(kind, bytes, Vec::new(), json!({}))

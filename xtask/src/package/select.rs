@@ -273,6 +273,9 @@ fn visit_directory_unix(
             });
         }
         let bytes = read_bounded_fd(&path, file)?;
+        if looks_like_secret(&bytes) {
+            continue;
+        }
         *source_bytes = source_bytes
             .checked_add(
                 u64::try_from(bytes.len()).map_err(|_| PackageError::ArchiveFieldOverflow)?,
@@ -286,9 +289,6 @@ fn visit_directory_unix(
                 size: *source_bytes,
                 maximum: MAX_SOURCE_BYTES,
             });
-        }
-        if looks_like_secret(&bytes) {
-            continue;
         }
         entries.push(Entry {
             path: relative,
@@ -356,86 +356,104 @@ fn relative_path(root: &Path, path: &Path) -> Result<String, PackageError> {
 }
 
 #[cfg(unix)]
+const PEM_MARKERS: &[(&[u8], &[u8])] = &[
+    (b"-----BEGIN PRIVATE KEY-----", b"-----END PRIVATE KEY-----"),
+    (
+        b"-----BEGIN RSA PRIVATE KEY-----",
+        b"-----END RSA PRIVATE KEY-----",
+    ),
+    (
+        b"-----BEGIN EC PRIVATE KEY-----",
+        b"-----END EC PRIVATE KEY-----",
+    ),
+];
+
+#[cfg(unix)]
+const ASSIGNMENT_MARKERS: &[&[u8]] = &[
+    b"AWS_SECRET_ACCESS_KEY=",
+    b"GITHUB_TOKEN=",
+    b"API_KEY=",
+    b"PASSWORD=",
+    b"SECRET_KEY=",
+];
+
+#[cfg(unix)]
 fn looks_like_secret(bytes: &[u8]) -> bool {
-    ["PRIVATE KEY", "RSA PRIVATE KEY", "EC PRIVATE KEY"]
-        .iter()
-        .any(|label| has_pem_block(bytes, label))
-        || [
-            "AWS_SECRET_ACCESS_KEY=",
-            "GITHUB_TOKEN=",
-            "API_KEY=",
-            "PASSWORD=",
-            "SECRET_KEY=",
-        ]
-        .iter()
-        .any(|marker| has_assignment_value(bytes, marker.as_bytes()))
-}
-
-#[cfg(unix)]
-fn contains_ascii_case_insensitive(haystack: &[u8], needle: &[u8]) -> bool {
-    haystack.windows(needle.len()).any(|window| {
-        window
-            .iter()
-            .zip(needle)
-            .all(|(left, right)| left.eq_ignore_ascii_case(right))
-    })
-}
-
-#[cfg(unix)]
-fn has_pem_block(bytes: &[u8], label: &str) -> bool {
-    let begin = format!("-----BEGIN {label}-----");
-    let end = format!("-----END {label}-----");
-    contains_ascii_case_insensitive(bytes, begin.as_bytes())
-        && contains_ascii_case_insensitive(bytes, end.as_bytes())
-}
-
-#[cfg(unix)]
-fn has_assignment_value(bytes: &[u8], marker: &[u8]) -> bool {
-    let mut offset = 0_usize;
-    while let Some(tail) = bytes.get(offset..) {
-        let Some(relative) = tail.windows(marker.len()).position(|window| {
-            window
-                .iter()
-                .zip(marker)
-                .all(|(left, right)| left.eq_ignore_ascii_case(right))
-        }) else {
-            break;
-        };
-        let value_start = offset + relative + marker.len();
-        let mut value_start = value_start;
-        while bytes
-            .get(value_start)
-            .is_some_and(|byte| matches!(byte, b' ' | b'\t' | b'\r' | b'\n'))
+    let mut pem_begin = 0_u8;
+    let mut pem_end = 0_u8;
+    for (index, byte) in bytes.iter().enumerate() {
+        if *byte == b'-'
+            && let Some(tail) = bytes.get(index..)
         {
-            value_start += 1;
-        }
-        let Some(first) = bytes.get(value_start) else {
-            break;
-        };
-        if matches!(first, b'"' | b'\'' | b'`') {
-            let content_start = value_start.saturating_add(1);
-            if let Some(tail) = bytes.get(content_start..) {
-                for (length, byte) in tail.iter().enumerate() {
-                    if *byte == *first {
-                        if length > 0 {
-                            return true;
-                        }
-                        break;
-                    }
-                    if matches!(byte, b'\r' | b'\n') {
-                        break;
-                    }
+            for (bit, (begin, end)) in PEM_MARKERS.iter().enumerate() {
+                if starts_with_ignore_ascii_case(tail, begin) {
+                    pem_begin |= 1_u8 << bit;
+                } else if starts_with_ignore_ascii_case(tail, end) {
+                    pem_end |= 1_u8 << bit;
                 }
             }
-        } else {
+            if (pem_begin & pem_end) != 0 {
+                return true;
+            }
+        } else if *byte == b'='
+            && let Some(prefix) = bytes.get(..=index)
+            && ASSIGNMENT_MARKERS
+                .iter()
+                .any(|marker| ends_with_ignore_ascii_case(prefix, marker))
+            && has_assignment_value_at(bytes, index.saturating_add(1))
+        {
             return true;
-        }
-        offset = value_start.saturating_add(1);
-        if offset >= bytes.len() {
-            return false;
         }
     }
     false
+}
+
+#[cfg(unix)]
+fn starts_with_ignore_ascii_case(haystack: &[u8], needle: &[u8]) -> bool {
+    haystack
+        .get(..needle.len())
+        .is_some_and(|prefix| prefix.eq_ignore_ascii_case(needle))
+}
+
+#[cfg(unix)]
+fn ends_with_ignore_ascii_case(haystack: &[u8], needle: &[u8]) -> bool {
+    haystack
+        .len()
+        .checked_sub(needle.len())
+        .and_then(|start| haystack.get(start..))
+        .is_some_and(|suffix| suffix.eq_ignore_ascii_case(needle))
+}
+
+#[cfg(unix)]
+fn has_assignment_value_at(bytes: &[u8], mut value_start: usize) -> bool {
+    // Stay on the same line so an empty assignment before a newline does not match the next variable
+    while bytes
+        .get(value_start)
+        .is_some_and(|byte| matches!(byte, b' ' | b'\t'))
+    {
+        value_start += 1;
+    }
+    let Some(first) = bytes.get(value_start) else {
+        return false;
+    };
+    if matches!(first, b'\r' | b'\n') {
+        return false;
+    }
+    if matches!(first, b'"' | b'\'' | b'`') {
+        let Some(tail) = bytes.get(value_start.saturating_add(1)..) else {
+            return false;
+        };
+        for (length, byte) in tail.iter().enumerate() {
+            if *byte == *first {
+                return length > 0;
+            }
+            if matches!(byte, b'\r' | b'\n') {
+                return false;
+            }
+        }
+        return false;
+    }
+    true
 }
 
 fn is_review_output_name(name: &str) -> bool {

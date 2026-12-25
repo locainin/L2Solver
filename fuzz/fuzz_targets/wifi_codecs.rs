@@ -1,10 +1,10 @@
 #![no_main]
 
+use l2solver_fuzz::support::seeded_beacon;
 use libfuzzer_sys::fuzz_target;
 use wifi_codecs::{ElementKind, InformationElement, ManagementBody};
 
 const MAX_FRAME_BYTES: usize = 4_096;
-const MAX_ELEMENT_VALUE_BYTES: usize = u8::MAX as usize;
 
 // Decode the raw frame first so management parsing sees the same borrowed body
 fuzz_target!(|data: &[u8]| {
@@ -16,7 +16,11 @@ fuzz_target!(|data: &[u8]| {
 
     // A seeded beacon keeps information-element and RSN paths reachable while
     // the raw input still supplies arbitrary element bytes
-    let seeded = seeded_beacon(input);
+    let seeded = seeded_beacon(input, |frame| {
+        // Include representative information-element classes before fuzzed RSN data
+        frame.extend_from_slice(&[0, 0, 3, 1, 6, 255, 1, 35]);
+        frame.extend_from_slice(&[221, 4, 0x00, 0x50, 0xf2, 1]);
+    });
     exercise_management(&seeded);
 });
 
@@ -58,40 +62,4 @@ fn visit_elements(elements: &[InformationElement<'_>]) {
             let _ = wifi_codecs::parse_security(element);
         }
     }
-}
-
-fn seeded_beacon(input: &[u8]) -> Vec<u8> {
-    let mut frame = Vec::with_capacity(320);
-
-    // Build a valid three-address beacon header around fuzzed body material
-    frame.extend_from_slice(&(8_u16 << 4).to_le_bytes());
-    frame.extend_from_slice(&[0_u8; 2]);
-    frame.extend_from_slice(&[0x02, 0, 0, 0, 0, 1]);
-    frame.extend_from_slice(&[0x02, 0, 0, 0, 0, 2]);
-    frame.extend_from_slice(&[0x02, 0, 0, 0, 0, 3]);
-    frame.extend_from_slice(&[0_u8; 2]);
-
-    // Beacon fixed fields are timestamp, interval, and capability
-    frame.extend_from_slice(&[0_u8; 8]);
-    frame.extend_from_slice(&100_u16.to_le_bytes());
-    frame.extend_from_slice(&0x0010_u16.to_le_bytes());
-
-    // Include representative information-element classes before fuzzed RSN data
-    frame.extend_from_slice(&[0, 0, 3, 1, 6, 255, 1, 35]);
-    frame.extend_from_slice(&[221, 4, 0x00, 0x50, 0xf2, 1]);
-
-    let value_length = input.len().min(MAX_ELEMENT_VALUE_BYTES);
-    let Ok(value_length) = u8::try_from(value_length) else {
-        return frame;
-    };
-    frame.extend_from_slice(&[48, value_length]);
-    if let Some(value) = input.get(..usize::from(value_length)) {
-        frame.extend_from_slice(value);
-    }
-
-    // A valid RSN element exercises the successful suite and PMF path
-    frame.extend_from_slice(&[
-        48, 20, 1, 0, 0, 15, 172, 4, 1, 0, 0, 15, 172, 4, 1, 0, 0, 15, 172, 2, 128, 0,
-    ]);
-    frame
 }

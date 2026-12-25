@@ -41,16 +41,17 @@ fn build_spec_features() -> Result<(), Box<dyn Error>> {
     let features = args
         .get(features_index + 1)
         .ok_or("--features must have a value")?;
-    for required in [
-        "l2-cli/workbench",
-        "l2-cli/image-analysis",
-        "l2-cli/playbook",
-        "l2-cli/live",
-        "l2-cli/daemon",
-        "l2-helper/live",
-    ] {
-        assert!(features.contains(required), "missing feature {required}");
-    }
+    let feature_set = features.split(',').collect::<Vec<_>>();
+    assert_eq!(
+        feature_set,
+        [
+            "l2-cli/workbench",
+            "l2-cli/live",
+            "l2-cli/playbook",
+            "l2-cli/daemon",
+            "l2-helper/live",
+        ]
+    );
     for binary in BINARIES {
         assert!(
             args.windows(2).any(|pair| {

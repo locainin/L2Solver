@@ -75,6 +75,19 @@ fn forbidden(error: DependencyPolicyError, from: &str, to: &str) -> Result<(), B
 }
 
 #[test]
+fn rejects_unclassified_workspace_crate() -> Result<(), Box<dyn Error>> {
+    let json = metadata(&[empty_package("l2-unclassified-crate")])?;
+    let error = validate_metadata(&json)
+        .err()
+        .ok_or_else(|| std::io::Error::other("unclassified crate must fail closed"))?;
+    assert!(matches!(
+        error,
+        DependencyPolicyError::Unclassified(ref name) if name == "l2-unclassified-crate"
+    ));
+    Ok(())
+}
+
+#[test]
 fn rejects_optional_target_io_dependency() -> Result<(), Box<dyn Error>> {
     let json = metadata(&[
         package(
@@ -90,52 +103,24 @@ fn rejects_optional_target_io_dependency() -> Result<(), Box<dyn Error>> {
 }
 
 #[test]
-fn foundation_rejects_indirect_io_dependency() -> Result<(), Box<dyn Error>> {
-    let json = metadata(&[
-        package("l2-core", &dependency("l2-capture", false, None, None)),
-        package("l2-capture", &dependency("l2-live", false, None, None)),
-        empty_package("l2-live"),
-    ])?;
-    let error = validate_metadata(&json)
-        .err()
-        .ok_or_else(|| std::io::Error::other("indirect I/O dependency must be checked"))?;
-    forbidden(error, "l2-core", "l2-live")?;
-    Ok(())
-}
-
-#[test]
-fn audit_helper_dependency_rejected() -> Result<(), Box<dyn Error>> {
+fn indirect_forbidden_dependency_is_rejected() -> Result<(), Box<dyn Error>> {
+    // l2-audit may reach l2-active-linux directly, and l2-active-linux may reach l2-helper,
+    // so only the transitive path l2-audit -> l2-active-linux -> l2-helper violates policy
     let json = metadata(&[
         package(
             "l2-audit",
-            &format!(
-                "{}, {}",
-                dependency("l2-helper-protocol", false, None, None),
-                dependency("l2-helper", false, None, None),
-            ),
+            &dependency("l2-active-linux", false, None, None),
         ),
-        empty_package("l2-helper-protocol"),
+        package(
+            "l2-active-linux",
+            &dependency("l2-helper", false, None, None),
+        ),
         empty_package("l2-helper"),
     ])?;
     let error = validate_metadata(&json)
         .err()
-        .ok_or_else(|| std::io::Error::other("audit must not reach helper"))?;
+        .ok_or_else(|| std::io::Error::other("indirect helper dependency must be checked"))?;
     forbidden(error, "l2-audit", "l2-helper")
-}
-
-#[test]
-fn helper_rejects_protocol_decoder_stack() -> Result<(), Box<dyn Error>> {
-    let json = metadata(&[
-        package(
-            "l2-helper",
-            &dependency("l2-codecs", false, None, Some("dev")),
-        ),
-        empty_package("l2-codecs"),
-    ])?;
-    let error = validate_metadata(&json)
-        .err()
-        .ok_or_else(|| std::io::Error::other("helper must stay below decoder layers"))?;
-    forbidden(error, "l2-helper", "l2-codecs")
 }
 
 #[test]
@@ -158,7 +143,11 @@ fn foundations_reject_upper_layer_dependencies() -> Result<(), Box<dyn Error>> {
         ("wifi-codecs", "wifi-audit"),
         ("l2-helper-protocol", "l2-segmentation"),
         ("l2-core", "l2-engine"),
+        ("l2-core", "l2-workbench"),
+        ("l2-core", "l2-active"),
         ("l2-codecs", "l2-discovery"),
+        ("l2-capture", "l2-live"),
+        ("l2-canary", "l2-active-linux"),
     ] {
         let json = metadata(&[
             package(
@@ -177,7 +166,13 @@ fn foundations_reject_upper_layer_dependencies() -> Result<(), Box<dyn Error>> {
 
 #[test]
 fn audit_layers_reject_helper_implementation() -> Result<(), Box<dyn Error>> {
-    for from in ["wifi-audit", "l2-segmentation"] {
+    for from in [
+        "l2-active",
+        "l2-audit",
+        "l2-segmentation",
+        "l2-workbench",
+        "wifi-audit",
+    ] {
         let json = metadata(&[
             package(from, &dependency("l2-helper", false, None, None)),
             empty_package("l2-helper"),
@@ -191,8 +186,14 @@ fn audit_layers_reject_helper_implementation() -> Result<(), Box<dyn Error>> {
 }
 
 #[test]
-fn helper_rejects_decoder_layer_dependencies() -> Result<(), Box<dyn Error>> {
+fn helper_rejects_forbidden_dependencies() -> Result<(), Box<dyn Error>> {
     for to in [
+        "l2-active",
+        "l2-active-cli",
+        "l2-active-linux",
+        "l2-canary",
+        "l2-codecs",
+        "l2-workbench",
         "wifi-core",
         "wifi-codecs",
         "wifi-radiotap",
@@ -205,7 +206,7 @@ fn helper_rejects_decoder_layer_dependencies() -> Result<(), Box<dyn Error>> {
         ])?;
         let error = validate_metadata(&json)
             .err()
-            .ok_or_else(|| std::io::Error::other("helper must not reach wireless layers"))?;
+            .ok_or_else(|| std::io::Error::other("helper must stay below protocol stacks"))?;
         forbidden(error, "l2-helper", to)?;
     }
     Ok(())
@@ -217,24 +218,5 @@ fn current_workspace_graph_obeys_policy() -> Result<(), Box<dyn Error>> {
         .parent()
         .ok_or_else(|| std::io::Error::other("xtask has a workspace parent"))?;
     xtask::dependency_policy::check(root)?;
-    Ok(())
-}
-
-#[test]
-fn workbench_decoder_authority_boundary() -> Result<(), Box<dyn Error>> {
-    for (from, to) in [
-        ("l2-core", "l2-workbench"),
-        ("l2-workbench", "l2-helper"),
-        ("l2-helper", "l2-workbench"),
-    ] {
-        let json = metadata(&[
-            package(from, &dependency(to, false, None, None)),
-            empty_package(to),
-        ])?;
-        let error = validate_metadata(&json)
-            .err()
-            .ok_or("workbench dependency direction must be checked")?;
-        forbidden(error, from, to)?;
-    }
     Ok(())
 }

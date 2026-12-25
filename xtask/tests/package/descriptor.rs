@@ -1,22 +1,20 @@
 use super::{
-    Entry, MAX_TRAVERSAL_ENTRIES, PackageError, open_nofollow, open_root,
+    Entry, MAX_TRAVERSAL_ENTRIES, PackageError, looks_like_secret, open_nofollow, open_root,
     reserve_traversal_entry, visit_directory_unix,
 };
 use rustix::fs::OFlags;
 use std::ffi::OsStr;
 use std::fs;
-use std::path::{Path, PathBuf};
 
 #[test]
-fn pinned_directory_ignores_path_replacement()
--> Result<(), Box<dyn std::error::Error>> {
-    let root = test_root("pinned-directory")?;
-    let original = root.join("workspace");
+fn pinned_directory_ignores_path_replacement() -> Result<(), Box<dyn std::error::Error>> {
+    let root = tempfile::tempdir()?;
+    let original = root.path().join("workspace");
     fs::create_dir_all(original.join("source"))?;
     fs::write(original.join("source/original.txt"), b"original")?;
 
     let directory_fd = open_root(&original)?;
-    fs::rename(&original, root.join("renamed"))?;
+    fs::rename(&original, root.path().join("renamed"))?;
     fs::create_dir_all(original.join("replacement"))?;
     fs::write(original.join("replacement/replacement.txt"), b"replacement")?;
 
@@ -39,7 +37,6 @@ fn pinned_directory_ignores_path_replacement()
     assert_eq!(entries.len(), 1);
     assert_eq!(entry.path(), "source/original.txt");
     assert_eq!(entry.bytes(), b"original");
-    remove_test_root(&root)?;
     Ok(())
 }
 
@@ -57,12 +54,12 @@ fn raw_directory_budget_enforced_collection() {
 
 #[test]
 fn nofollow_rejects_replaced_symlink() -> Result<(), Box<dyn std::error::Error>> {
-    let root = test_root("replaced-entry")?;
-    let selected = root.join("selected.txt");
-    let outside = root.join("outside.txt");
+    let root = tempfile::tempdir()?;
+    let selected = root.path().join("selected.txt");
+    let outside = root.path().join("outside.txt");
     fs::write(&selected, b"selected")?;
     fs::write(&outside, b"outside")?;
-    let directory_fd = open_root(&root)?;
+    let directory_fd = open_root(root.path())?;
 
     fs::remove_file(&selected)?;
     std::os::unix::fs::symlink(&outside, &selected)?;
@@ -77,25 +74,19 @@ fn nofollow_rejects_replaced_symlink() -> Result<(), Box<dyn std::error::Error>>
         result,
         Err(PackageError::Symlink(path)) if path == selected
     ));
-    remove_test_root(&root)?;
     Ok(())
 }
 
-fn test_root(name: &str) -> Result<PathBuf, Box<dyn std::error::Error>> {
-    let root = std::env::temp_dir().join(format!(
-        "l2solver-xtask-descriptor-test-{name}-{}",
-        std::process::id()
+#[test]
+fn secret_scanner_handles_newlines_and_case_insensitivity() {
+    // An empty assignment before a newline must not treat the next line as a secret value
+    assert!(!looks_like_secret(b"PASSWORD=\nNEXT_VAR=1\n"));
+    assert!(!looks_like_secret(b"API_KEY=   \r\nOTHER=ok\n"));
+    assert!(!looks_like_secret(b"SECRET_KEY=\"\"\n"));
+    assert!(!looks_like_secret(b"-----BEGIN PRIVATE KEY-----\n"));
+    assert!(looks_like_secret(b"password=   super-secret\n"));
+    assert!(looks_like_secret(b"API_KEY=\"nonempty\"\n"));
+    assert!(looks_like_secret(
+        b"-----begin rsa private key-----\nbody\n-----end rsa private key-----\n"
     ));
-    if let Err(error) = fs::remove_dir_all(&root)
-        && error.kind() != std::io::ErrorKind::NotFound
-    {
-        return Err(error.into());
-    }
-    fs::create_dir_all(&root)?;
-    Ok(root)
-}
-
-fn remove_test_root(root: &Path) -> Result<(), Box<dyn std::error::Error>> {
-    fs::remove_dir_all(root)?;
-    Ok(())
 }

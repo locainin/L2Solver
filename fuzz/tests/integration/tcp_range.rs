@@ -1,4 +1,4 @@
-#[path = "../fuzz_targets/tcp_range.rs"]
+#[path = "../../fuzz_targets/tcp_range.rs"]
 pub mod target;
 
 use l2_workbench::{

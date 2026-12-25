@@ -13,144 +13,91 @@ fn check_commands_keep_execution_order() {
     assert_eq!(
         subcommands,
         [
-            "fmt", "deny", "deny", "check", "clippy", "clippy", "clippy", "clippy", "build",
-            "nextest", "test",
+            "fmt", "deny", "deny", "clippy", "clippy", "clippy", "clippy", "build", "nextest",
+            "test",
         ]
         .map(|command| Some(OsStr::new(command)))
     );
 }
 
 #[test]
-fn covers_frozen_dependency_audits() {
+fn check_gates_are_offline_locked_and_cover_all_variants() {
     let commands = specifications();
-    let dependency_audits = commands
-        .iter()
-        .filter(|command| command.arguments().first().is_some_and(|arg| arg == "deny"))
-        .collect::<Vec<_>>();
-    let expected: &[&[&str]] = &[
-        &["deny", "--frozen", "check"],
-        &[
-            "deny",
-            "--frozen",
-            "--manifest-path",
-            "fuzz/Cargo.toml",
-            "check",
-        ],
-    ];
-
-    assert_eq!(dependency_audits.len(), expected.len());
-    for (command, arguments) in dependency_audits.into_iter().zip(expected) {
+    for command in &commands {
         assert_eq!(command.program(), "cargo");
-        assert_eq!(command.arguments(), *arguments);
+        let args = command.arguments();
+        // Every non-fmt/non-deny step must stay offline and locked
+        if matches!(
+            args.first().and_then(|arg| arg.to_str()),
+            Some("clippy" | "build" | "nextest" | "test")
+        ) {
+            assert!(args.iter().any(|arg| arg == "--offline"), "{args:?}");
+            assert!(args.iter().any(|arg| arg == "--locked"), "{args:?}");
+        }
     }
-}
 
-#[test]
-fn preserves_workspace_coverage() {
-    let commands = specifications();
-    let workspace_commands = commands
-        .iter()
-        .filter(|command| command.arguments().iter().any(|arg| arg == "--workspace"))
-        .collect::<Vec<_>>();
-    let expected: &[&[&str]] = &[
-        &[
-            "check",
-            "--workspace",
-            "--all-targets",
-            "--all-features",
-            "--offline",
-            "--locked",
-        ],
-        &[
-            "clippy",
-            "--workspace",
-            "--all-targets",
-            "--all-features",
-            "--offline",
-            "--locked",
-            "--",
-            "-D",
-            "warnings",
-        ],
-        &[
-            "nextest",
-            "run",
-            "--workspace",
-            "--all-targets",
-            "--all-features",
-            "--offline",
-            "--locked",
-            "--status-level",
-            "skip",
-            "--final-status-level",
-            "skip",
-        ],
-        &[
-            "test",
-            "--workspace",
-            "--all-features",
-            "--doc",
-            "--offline",
-            "--locked",
-        ],
-    ];
-
-    assert_eq!(workspace_commands.len(), expected.len());
-    for (command, arguments) in workspace_commands.into_iter().zip(expected) {
-        assert_eq!(command.program(), "cargo");
-        assert_eq!(command.arguments(), *arguments);
-    }
-}
-
-#[test]
-fn covers_offline_cli() {
-    let commands = specifications();
-    assert!(commands.iter().any(|command| {
-        command.program() == "cargo"
-            && command.arguments()
-                == [
-                    "clippy",
-                    "--package",
-                    "l2-cli",
-                    "--all-targets",
-                    "--no-default-features",
-                    "--offline",
-                    "--locked",
-                    "--",
-                    "-D",
-                    "warnings",
-                ]
-    }));
-}
-
-#[test]
-fn covers_locked_fuzz() {
-    let commands = specifications();
-    assert!(commands.iter().any(|command| {
-        command.program() == "cargo"
-            && command.arguments()
-                == [
-                    "clippy",
-                    "--manifest-path",
-                    "fuzz/Cargo.toml",
-                    "--all-targets",
-                    "--offline",
-                    "--locked",
-                    "--",
-                    "-D",
-                    "warnings",
-                ]
-    }));
-}
-
-#[test]
-fn lean_build_and_capture_sibling_are_checked() {
-    let specs = specifications();
-    for expected in ["live", "l2-capture-helper"] {
-        assert!(
-            specs
+    let has = |needle: &[&str]| {
+        commands.iter().any(|command| {
+            needle
                 .iter()
-                .any(|cmd| cmd.arguments().iter().any(|arg| arg == expected))
-        );
-    }
+                .all(|expected| command.arguments().iter().any(|arg| arg == expected))
+        })
+    };
+
+    assert!(has(&["deny", "--frozen", "check"]));
+    assert!(has(&[
+        "deny",
+        "--frozen",
+        "--manifest-path",
+        "fuzz/Cargo.toml",
+        "check"
+    ]));
+    assert!(has(&[
+        "clippy",
+        "--workspace",
+        "--all-targets",
+        "--all-features",
+        "-D",
+        "warnings"
+    ]));
+    assert!(has(&[
+        "clippy",
+        "--package",
+        "l2-cli",
+        "--no-default-features",
+        "-D",
+        "warnings"
+    ]));
+    assert!(has(&[
+        "clippy",
+        "--package",
+        "l2-cli",
+        "--no-default-features",
+        "--features",
+        "live",
+        "-D",
+        "warnings"
+    ]));
+    assert!(has(&[
+        "clippy",
+        "--manifest-path",
+        "fuzz/Cargo.toml",
+        "--all-targets",
+        "-D",
+        "warnings"
+    ]));
+    assert!(has(&[
+        "build",
+        "--package",
+        "l2-helper",
+        "l2-capture-helper"
+    ]));
+    assert!(has(&[
+        "nextest",
+        "run",
+        "--workspace",
+        "--all-targets",
+        "--all-features"
+    ]));
+    assert!(has(&["test", "--workspace", "--all-features", "--doc"]));
 }
