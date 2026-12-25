@@ -5,7 +5,7 @@ use crate::workbench::recovery_executor::{
 use l2_workbench::protocol::{FramingBootstrapReport, ProtocolLimits};
 use serde_json::{Value, json};
 
-pub(super) const REPORT_VERSION: u16 = 1;
+const REPORT_VERSION: u16 = 1;
 
 pub(super) fn build_framing_report(
     context: &FramingDiscoveryContext,
