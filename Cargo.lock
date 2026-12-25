@@ -809,7 +809,7 @@ version = "0.1.0"
 dependencies = [
  "clap",
  "ctrlc",
- "getrandom 0.3.4",
+ "getrandom 0.4.3",
  "l2-active",
  "l2-active-linux",
  "l2-canary",
@@ -860,7 +860,7 @@ dependencies = [
 name = "l2-canary"
 version = "0.1.0"
 dependencies = [
- "getrandom 0.3.4",
+ "getrandom 0.4.3",
  "hmac",
  "sha2",
  "zeroize",

@@ -3,8 +3,6 @@
 use l2_capture::{CaptureMetadata, CapturedFrame, InterfaceId};
 use l2_workbench::{
     application,
-    derivation::{Base64Alphabet, Base64Padding, Constraint, HexCase, Operation, Recipe, run},
-    evidence::{ByteMapping, Case, SourceRange},
     measurement::{
         Clock, MessageSample, TimedSample, evaluate_constant_prefix, evaluate_length_fields,
         measure_bytes, measure_timing,
@@ -16,6 +14,10 @@ use libfuzzer_sys::fuzz_target;
 
 #[path = "../../crates/l2-workbench/tests/protocol/assembly_plan_fuzz.rs"]
 mod assembly_plan_fuzz;
+#[path = "workbench/derivations.rs"]
+mod derivations;
+#[path = "workbench/evidence.rs"]
+mod evidence;
 #[path = "workbench/extensions.rs"]
 mod extensions;
 #[path = "workbench/observation.rs"]
@@ -28,15 +30,14 @@ mod recovery;
 mod stream_messages;
 
 const MAX_FUZZ_INPUT_BYTES: usize = 4_096;
-const MAX_RECIPE_INPUT_BYTES: usize = 512;
 const MAX_RECONSTRUCTION_PAYLOAD_BYTES: usize = 1_024;
 
 fuzz_target!(|data: &[u8]| {
     let input = bounded_input(data);
     exercise_application(input);
     exercise_measurements(input);
-    exercise_derivations(input);
-    exercise_evidence(input);
+    derivations::exercise(input);
+    evidence::exercise(input);
     exercise_reconstruction(input);
     extensions::exercise(input);
     observation::exercise(input);
@@ -160,343 +161,6 @@ fn exercise_measurements(input: &[u8]) {
         },
     ];
     let _timing = measure_timing(&samples);
-}
-
-fn exercise_derivations(input: &[u8]) {
-    let recipe_input = input
-        .get(..input.len().min(MAX_RECIPE_INPUT_BYTES))
-        .unwrap_or_default();
-    let constraints = generated_constraints(recipe_input);
-
-    // Run each operation alone so one rejected encoding cannot skip later paths
-    for operation in generated_operations(input, recipe_input) {
-        let recipe = Recipe {
-            steps: vec![operation],
-            constraints: constraints.clone(),
-        };
-        let report = run(recipe_input, &recipe)
-            .unwrap_or_else(|_| panic!("bounded generated recipe exceeded its limits"));
-        assert_eq!(report.steps.len(), 1);
-        assert_eq!(report.constraints.len(), constraints.len());
-        assert!(report.output.len() <= l2_workbench::derivation::MAX_OUTPUT_BYTES);
-    }
-}
-
-fn generated_constraints(input: &[u8]) -> Vec<Constraint> {
-    let prefix = input
-        .get(..input.len().min(16))
-        .unwrap_or_default()
-        .to_vec();
-    vec![
-        Constraint::Length { bytes: input.len() },
-        Constraint::Prefix { bytes: prefix },
-        Constraint::Sha256 {
-            expected_hex: l2_workbench::sha256(input),
-        },
-        Constraint::Utf8 {},
-        Constraint::Json {},
-    ]
-}
-
-fn generated_operations(input: &[u8], recipe_input: &[u8]) -> [Operation; 14] {
-    let selection = input
-        .iter()
-        .take(32)
-        .map(|byte| usize::from(*byte) % recipe_input.len().saturating_add(1))
-        .collect();
-    let permutation = (0..recipe_input.len()).rev().collect();
-    let bit_indices = input
-        .iter()
-        .take(32)
-        .map(|byte| usize::from(*byte) % recipe_input.len().saturating_mul(8).saturating_add(1))
-        .collect();
-    let key = input
-        .get(..input.len().min(32))
-        .unwrap_or_default()
-        .to_vec();
-    let start = input
-        .first()
-        .map(|byte| usize::from(*byte) % recipe_input.len().saturating_add(1))
-        .unwrap_or_default();
-    let slice_length = input.get(1).map_or(recipe_input.len(), |byte| {
-        usize::from(*byte) % recipe_input.len().saturating_add(2)
-    });
-    let alphabet = if input.first().is_some_and(|byte| byte & 1 != 0) {
-        Base64Alphabet::UrlSafe
-    } else {
-        Base64Alphabet::Standard
-    };
-    let padding = if input.get(1).is_some_and(|byte| byte & 1 != 0) {
-        Base64Padding::Forbidden
-    } else {
-        Base64Padding::Required
-    };
-    [
-        Operation::HexDecode {},
-        Operation::HexEncode {
-            case: if input.first().is_some_and(|byte| byte & 1 != 0) {
-                HexCase::Upper
-            } else {
-                HexCase::Lower
-            },
-        },
-        Operation::Base64Decode { alphabet, padding },
-        Operation::Base64Encode { alphabet, padding },
-        Operation::XorRepeat {
-            key,
-            offset: input.first().map_or(0, |byte| usize::from(*byte)),
-        },
-        Operation::ByteAdd {
-            value: input.first().copied().unwrap_or_default(),
-        },
-        Operation::RotateBits {
-            count: input.get(1).copied().unwrap_or_default(),
-        },
-        Operation::Slice {
-            start,
-            length: Some(slice_length),
-        },
-        Operation::Select { indices: selection },
-        Operation::SelectBits {
-            indices: bit_indices,
-            bits_per_byte: input.get(2).copied().unwrap_or_default() % 10,
-        },
-        Operation::Reverse {},
-        Operation::Permute {
-            indices: permutation,
-        },
-        Operation::GzipDecompress {},
-        Operation::ZlibDecompress {},
-    ]
-}
-
-fn exercise_evidence(input: &[u8]) {
-    if let Ok(case) = Case::from_json(input) {
-        assert!(case.validate().is_ok());
-        let encoded = case.to_json();
-        assert!(encoded.is_ok());
-        if let Ok(encoded) = encoded {
-            assert!(Case::from_json(&encoded).is_ok());
-        }
-    }
-
-    let mut case = Case::new();
-    let blob_id = case
-        .add_blob(input)
-        .unwrap_or_else(|_| panic!("bounded input did not fit an empty evidence case"));
-    let Ok(length) = u64::try_from(input.len()) else {
-        return;
-    };
-    let source_id = case.add_source(
-        "fuzz-input.bin",
-        "fuzz_input",
-        length,
-        &l2_workbench::sha256(input),
-        Some(&blob_id),
-    );
-    let source_id = source_id
-        .unwrap_or_else(|_| panic!("known source metadata was rejected for its retained blob"));
-    exercise_mapped_evidence(&mut case, &source_id, input);
-    assert!(case.validate().is_ok());
-
-    let encoded = case.to_json();
-    assert!(encoded.is_ok());
-    if let Ok(encoded) = encoded {
-        let restored = Case::from_json(&encoded);
-        assert!(
-            restored
-                .as_ref()
-                .is_ok_and(|loaded| loaded.validate().is_ok())
-        );
-    }
-}
-
-fn exercise_mapped_evidence(case: &mut Case, source_id: &str, input: &[u8]) {
-    let Some((output, mappings)) = reordered_mapping(source_id, input) else {
-        return;
-    };
-    let node_id = case
-        .add_mapped_bytes_node(
-            "fuzz-reordered-bytes",
-            &output,
-            &mappings,
-            serde_json::json!({"mapping":"two reordered input ranges"}),
-        )
-        .unwrap_or_else(|_| panic!("valid bounded mapping was rejected"));
-    check_mapped_receipt(case, node_id, source_id, &output, &mappings, input.len());
-
-    // Keep an independent snapshot to check that rejected mappings leave no changes
-    let before_failure = match case.try_clone() {
-        Ok(snapshot) => snapshot,
-        Err(error) => panic!("bounded evidence snapshot was rejected: {error}"),
-    };
-    let Some(invalid_range) = mappings.first().map(|mapping| mapping.range.clone()) else {
-        return;
-    };
-    let invalid_mapping = [ByteMapping {
-        offset: output.len().saturating_add(1),
-        range: invalid_range,
-    }];
-    assert!(
-        case.add_mapped_bytes_node(
-            "invalid-fuzz-mapping",
-            &output,
-            &invalid_mapping,
-            serde_json::json!({})
-        )
-        .is_err()
-    );
-    assert_eq!(case, &before_failure);
-}
-
-fn reordered_mapping(source_id: &str, input: &[u8]) -> Option<(Vec<u8>, [ByteMapping; 2])> {
-    if input.len() < 2 {
-        return None;
-    }
-    let split = input.len() / 2;
-    let later = input.get(split..)?;
-    let earlier = input.get(..split)?;
-    let split_offset = u64::try_from(split).ok()?;
-    let later_length = u64::try_from(later.len()).ok()?;
-    let earlier_length = u64::try_from(earlier.len()).ok()?;
-
-    // Reordering two input slices forces a receipt with distinct output offsets
-    let mut output = Vec::with_capacity(input.len());
-    output.extend_from_slice(later);
-    output.extend_from_slice(earlier);
-    let mappings = [
-        ByteMapping {
-            offset: 0,
-            range: SourceRange {
-                source: source_id.to_owned(),
-                packet: None,
-                offset: split_offset,
-                length: later_length,
-            },
-        },
-        ByteMapping {
-            offset: later.len(),
-            range: SourceRange {
-                source: source_id.to_owned(),
-                packet: None,
-                offset: 0,
-                length: earlier_length,
-            },
-        },
-    ];
-    Some((output, mappings))
-}
-
-fn check_mapped_receipt(
-    case: &Case,
-    node_id: u64,
-    source_id: &str,
-    output: &[u8],
-    mappings: &[ByteMapping; 2],
-    input_length: usize,
-) {
-    let output_node = case
-        .nodes()
-        .iter()
-        .find(|node| node.id == node_id)
-        .unwrap_or_else(|| panic!("mapped output node was not retained"));
-    let output_blob_id = output_node
-        .blob
-        .as_deref()
-        .unwrap_or_else(|| panic!("mapped output node has no blob"));
-    let output_blob = case
-        .blobs()
-        .iter()
-        .find(|blob| blob.id == output_blob_id)
-        .unwrap_or_else(|| panic!("mapped output blob was not retained"));
-    assert_eq!(output_blob.bytes, output);
-
-    let receipt_id = case
-        .edges()
-        .iter()
-        .find(|edge| edge.from == node_id && edge.relation == "mapped_by")
-        .unwrap_or_else(|| panic!("reordered mapping has no receipt edge"))
-        .to;
-    let receipt_node = case
-        .nodes()
-        .iter()
-        .find(|node| node.id == receipt_id)
-        .unwrap_or_else(|| panic!("mapping receipt node was not retained"));
-    assert_eq!(receipt_node.kind, "byte_mapping_receipt");
-    assert_eq!(
-        receipt_node
-            .details
-            .get("output_node")
-            .and_then(serde_json::Value::as_u64),
-        Some(node_id)
-    );
-    let receipt_blob_id = receipt_node
-        .blob
-        .as_deref()
-        .unwrap_or_else(|| panic!("mapping receipt has no blob"));
-    let receipt_blob = case
-        .blobs()
-        .iter()
-        .find(|blob| blob.id == receipt_blob_id)
-        .unwrap_or_else(|| panic!("mapping receipt blob was not retained"));
-    let receipt: serde_json::Value = serde_json::from_slice(&receipt_blob.bytes)
-        .unwrap_or_else(|_| panic!("mapping receipt is not valid JSON"));
-    let entries = receipt
-        .as_array()
-        .unwrap_or_else(|| panic!("mapping receipt is not an array"));
-    assert_eq!(entries.len(), mappings.len());
-    let input_length =
-        u64::try_from(input_length).unwrap_or_else(|_| panic!("generated input length is invalid"));
-    let output_length = u64::try_from(output.len())
-        .unwrap_or_else(|_| panic!("generated output length is invalid"));
-    for (entry, expected) in entries.iter().zip(mappings) {
-        assert!(receipt_entry_matches(
-            entry,
-            expected,
-            source_id,
-            output_length,
-            input_length
-        ));
-    }
-}
-
-fn receipt_entry_matches(
-    entry: &serde_json::Value,
-    expected: &ByteMapping,
-    source_id: &str,
-    output_length: u64,
-    input_length: u64,
-) -> bool {
-    let Some(output_offset) = entry.get("offset").and_then(serde_json::Value::as_u64) else {
-        return false;
-    };
-    let Ok(expected_offset) = u64::try_from(expected.offset) else {
-        return false;
-    };
-    let Some(range) = entry.get("range") else {
-        return false;
-    };
-    let Some(receipt_source) = range.get("source").and_then(serde_json::Value::as_str) else {
-        return false;
-    };
-    let Some(source_offset) = range.get("offset").and_then(serde_json::Value::as_u64) else {
-        return false;
-    };
-    let Some(length) = range.get("length").and_then(serde_json::Value::as_u64) else {
-        return false;
-    };
-
-    output_offset == expected_offset
-        && receipt_source == source_id
-        && range.get("packet").is_some_and(serde_json::Value::is_null)
-        && source_offset == expected.range.offset
-        && length == expected.range.length
-        && output_offset
-            .checked_add(length)
-            .is_some_and(|end| end <= output_length)
-        && source_offset
-            .checked_add(length)
-            .is_some_and(|end| end <= input_length)
 }
 
 fn exercise_reconstruction(input: &[u8]) {
