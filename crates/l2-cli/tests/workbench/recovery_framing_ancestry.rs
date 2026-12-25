@@ -91,17 +91,7 @@ fn add_tcp_run(
 }
 
 fn add_episode(case: &mut Case, endpoints: &serde_json::Value) -> TestResult<u64> {
-    Ok(case.add_node(
-        "tcp_episode",
-        None,
-        Vec::new(),
-        json!({
-            "scope":{"interface":"eth0","link_type":1},
-            "endpoints":endpoints,
-            "first_packet":1,
-            "generation_ambiguous":false
-        }),
-    )?)
+    crate::workbench::recovery_executor::test_support::add_tcp_episode(case, "eth0", endpoints, 1)
 }
 
 #[test]

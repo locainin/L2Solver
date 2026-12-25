@@ -15,27 +15,7 @@ struct PacketCaseFixture {
 }
 
 fn tcp_frame(payload: &[u8]) -> Result<Vec<u8>, Box<dyn Error>> {
-    let tcp_length = 20 + payload.len();
-    let ip_length = 20 + tcp_length;
-    let mut frame = vec![0; 12];
-    frame.extend_from_slice(&[0x08, 0x00]);
-    frame.extend_from_slice(&[0x45, 0x00]);
-    frame.extend_from_slice(&u16::try_from(ip_length)?.to_be_bytes());
-    frame.extend_from_slice(&1_u16.to_be_bytes());
-    frame.extend_from_slice(&0_u16.to_be_bytes());
-    frame.extend_from_slice(&[64, 6, 0, 0]);
-    frame.extend_from_slice(&[192, 0, 2, 10]);
-    frame.extend_from_slice(&[192, 0, 2, 20]);
-    frame.extend_from_slice(&40000_u16.to_be_bytes());
-    frame.extend_from_slice(&443_u16.to_be_bytes());
-    frame.extend_from_slice(&1_u32.to_be_bytes());
-    frame.extend_from_slice(&0_u32.to_be_bytes());
-    frame.extend_from_slice(&[0x50, 0x18]);
-    frame.extend_from_slice(&1024_u16.to_be_bytes());
-    frame.extend_from_slice(&0_u16.to_be_bytes());
-    frame.extend_from_slice(&0_u16.to_be_bytes());
-    frame.extend_from_slice(payload);
-    Ok(frame)
+    crate::packet_support::tcp_frame_on_connection(40_000, 443, false, 1, 0, 0x18, payload)
 }
 
 fn save_case_with_packets(
@@ -668,6 +648,7 @@ fn carrier_results_identity_no_overwrite() -> Result<(), Box<dyn Error>> {
         b"",
     )?;
     assert!(!changed_plan.status.success());
+    assert_ne!(changed_plan.stderr, b"");
 
     let duplicate_destination = run(
         &[
@@ -686,5 +667,6 @@ fn carrier_results_identity_no_overwrite() -> Result<(), Box<dyn Error>> {
         b"",
     )?;
     assert!(!duplicate_destination.status.success());
+    assert_ne!(duplicate_destination.stderr, b"");
     Ok(())
 }

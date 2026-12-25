@@ -154,6 +154,7 @@ fn helper_launch(mode: &str, marker: &Path) -> Result<Launch, Box<dyn std::error
             std::env::current_exe()?.into_os_string(),
             OsString::from("--exact"),
             OsString::from(harness_name(module_path!(), "scope_fixture")),
+            OsString::from("--ignored"),
             OsString::from("--nocapture"),
         ],
         environment: vec![
@@ -190,6 +191,7 @@ fn in_unlimited_parent_at(module: &str, test: &str) -> Result<bool, Box<dyn std:
 }
 
 #[test]
+#[ignore = "child-only re-exec fixture spawned by resource scope pressure tests"]
 fn scope_fixture() -> TestResult {
     let Some(mode) = std::env::var_os(HELPER_MODE) else {
         return Ok(());
@@ -405,16 +407,43 @@ fn detached_cleanup() -> TestResult {
     probe
         .gate
         .verify_member(&fs::File::open(format!("/proc/{detached}"))?)?;
+    let detached_start_time = process_start_time(detached)?;
     probe.gate.request_freeze()?;
     wait_frozen(&mut probe.gate)?;
     assert!(probe.gate.verify_only_members(probe.child.id()).is_err());
     probe.finish()?;
-    thread::sleep(Duration::from_millis(2300));
+    wait_process_exit(detached, detached_start_time, Duration::from_secs(3))?;
     assert!(
         !marker.with_extension("escaped").exists(),
         "detached child survived cgroup cleanup"
     );
     Ok(())
+}
+
+fn process_start_time(pid: u32) -> Result<u64, Box<dyn std::error::Error>> {
+    let stat = fs::read_to_string(format!("/proc/{pid}/stat"))?;
+    let (_, fields) = stat.rsplit_once(") ").ok_or("invalid process stat")?;
+    // Field 22 (starttime) is index 19 after ") "
+    let start_time = fields
+        .split_whitespace()
+        .nth(19)
+        .ok_or("missing process start time")?
+        .parse()?;
+    Ok(start_time)
+}
+
+fn wait_process_exit(pid: u32, start_time: u64, timeout: Duration) -> TestResult {
+    let deadline = Instant::now() + timeout;
+    loop {
+        match process_start_time(pid) {
+            Ok(current) if current == start_time => {}
+            _ => return Ok(()),
+        }
+        if Instant::now() >= deadline {
+            return Err("detached child process did not exit after cgroup cleanup".into());
+        }
+        thread::sleep(Duration::from_millis(5));
+    }
 }
 
 #[test]

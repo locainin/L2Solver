@@ -1,4 +1,4 @@
-use super::super::{ObjectExportBudget, ObjectExportUsage, observe_object_tree};
+use super::super::{ObjectExportBudget, ObjectExportUsage, ProcessError, observe_object_tree};
 use std::{
     cell::Cell,
     error::Error,
@@ -38,12 +38,26 @@ fn directory_swap() -> Result<(), Box<dyn Error>> {
     );
 
     assert!(swapped.get(), "directory swap did not run");
-    if let Ok(scan) = scan {
-        assert!(
-            scan.stable_objects.is_empty(),
-            "followed a replaced directory"
-        );
-        assert_eq!(usage.temporary_files_peak, 0, "counted an external file");
+    match scan {
+        Ok(scan) => {
+            assert!(
+                scan.stable_objects.is_empty(),
+                "followed a replaced directory"
+            );
+        }
+        Err(ProcessError::Read(error)) => {
+            assert!(
+                matches!(
+                    error.raw_os_error(),
+                    Some(libc::ENOTDIR | libc::ELOOP | libc::ENOENT)
+                ),
+                "unexpected scan error after symlink swap: {error}"
+            );
+        }
+        Err(other) => {
+            return Err(format!("unexpected scan failure after symlink swap: {other}").into());
+        }
     }
+    assert_eq!(usage.temporary_files_peak, 0, "counted an external file");
     Ok(())
 }

@@ -133,7 +133,7 @@ fn indexed_messages_fixture() -> Result<IndexedMessageFixture, Box<dyn Error>> {
 }
 
 fn segmented_tcp_capture() -> Result<Vec<u8>, Box<dyn Error>> {
-    classic_pcap(&[
+    crate::packet_support::pcap_from_frames(&[
         tcp_frame(false, 1_000, 0, 0x02, b"")?,
         tcp_frame(true, 5_000, 1_001, 0x12, b"")?,
         tcp_frame(false, 1_001, 5_001, 0x10, b"")?,
@@ -143,22 +143,6 @@ fn segmented_tcp_capture() -> Result<Vec<u8>, Box<dyn Error>> {
         tcp_frame(true, 5_001, 1_010, 0x11, b"")?,
         tcp_frame(false, 1_010, 5_002, 0x10, b"")?,
     ])
-}
-
-fn classic_pcap(frames: &[Vec<u8>]) -> Result<Vec<u8>, Box<dyn Error>> {
-    let mut bytes = vec![0xd4, 0xc3, 0xb2, 0xa1, 2, 0, 4, 0];
-    bytes.extend_from_slice(&[0; 8]);
-    bytes.extend_from_slice(&65_535_u32.to_le_bytes());
-    bytes.extend_from_slice(&1_u32.to_le_bytes());
-    for (index, frame) in frames.iter().enumerate() {
-        bytes.extend_from_slice(&1_u32.to_le_bytes());
-        bytes.extend_from_slice(&u32::try_from(index)?.to_le_bytes());
-        let length = u32::try_from(frame.len())?;
-        bytes.extend_from_slice(&length.to_le_bytes());
-        bytes.extend_from_slice(&length.to_le_bytes());
-        bytes.extend_from_slice(frame);
-    }
-    Ok(bytes)
 }
 
 fn tcp_frame(

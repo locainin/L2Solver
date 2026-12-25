@@ -4,7 +4,7 @@ use crate::workbench::recovery_executor::framing_discovery::{
 };
 use l2_workbench::{
     application::{ParseContext, http::decode_http},
-    evidence::{ByteMapping, Edge, EvidenceStatus, SourceRange},
+    evidence::{Edge, EvidenceStatus},
     protocol::ProtocolLimits,
 };
 use serde_json::json;
@@ -580,65 +580,15 @@ fn add_tcp_run_with_end_observed(
         {"address":"192.0.2.1","port":1000},
         {"address":"192.0.2.2","port":2000}
     ]);
-    let episode = case.add_node(
-        "tcp_episode",
-        None,
-        Vec::new(),
-        json!({
-            "scope":{"interface":"test","link_type":1},
-            "endpoints":endpoints,
-            "first_packet":first_packet,
-            "generation_ambiguous":false
-        }),
-    )?;
-    let endpoints = endpoints.as_array().ok_or("endpoints are not an array")?;
-    let first_endpoint = endpoints.first().ok_or("first endpoint is missing")?;
-    let second_endpoint = endpoints.get(1).ok_or("second endpoint is missing")?;
-    let direction = case.add_node(
-        "tcp_direction",
-        None,
-        Vec::new(),
-        json!({
-            "source":first_endpoint,
-            "destination":second_endpoint,
-            "sequence_ambiguous":false
-        }),
-    )?;
-    case.add_edge(Edge {
-        from: episode,
-        to: direction,
-        relation: "contains".to_owned(),
-        status: EvidenceStatus::Observed,
-        reason: "Direction belongs to the episode".to_owned(),
-    })?;
-    let run = case.add_mapped_bytes_node(
-        "tcp_byte_run",
+    crate::workbench::recovery_executor::test_support::add_tcp_run(
+        case,
+        source,
+        "test",
+        &endpoints,
+        first_packet,
         bytes,
-        &[ByteMapping {
-            offset: 0,
-            range: SourceRange {
-                source: source.to_owned(),
-                packet: Some(first_packet),
-                offset: first_packet.checked_mul(10_000).ok_or("offset overflow")?,
-                length: u64::try_from(bytes.len())?,
-            },
-        }],
-        json!({
-            "offset":0,
-            "length":bytes.len(),
-            "start_known":true,
-            "end_observed":end_observed,
-            "generation_ambiguous":false
-        }),
-    )?;
-    case.add_edge(Edge {
-        from: direction,
-        to: run,
-        relation: "contains".to_owned(),
-        status: EvidenceStatus::Observed,
-        reason: "Run belongs to the direction".to_owned(),
-    })?;
-    Ok((episode, direction, run))
+        end_observed,
+    )
 }
 
 fn add_native_http_evidence(

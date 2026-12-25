@@ -1,6 +1,7 @@
 use super::collect_plan;
+use crate::workbench::recovery_executor::test_support;
 use l2_workbench::{
-    evidence::{ByteMapping, Case, Edge, EvidenceStatus, SourceRange},
+    evidence::{Case, Edge, EvidenceStatus},
     protocol::ProtocolLimits,
 };
 use serde_json::json;
@@ -31,68 +32,15 @@ fn add_tcp_run(
         {"address":"endpoint-a","port":1000},
         {"address":"endpoint-b","port":2000}
     ]);
-    let episode = case.add_node(
-        "tcp_episode",
-        None,
-        Vec::new(),
-        json!({
-            "scope":{"interface":"identity-test","link_type":1},
-            "endpoints":endpoints,
-            "first_packet":first_packet,
-            "generation_ambiguous":false
-        }),
-    )?;
-    let [first_endpoint, second_endpoint] = endpoints
-        .as_array()
-        .ok_or("endpoint pair is not an array")?
-        .as_slice()
-    else {
-        return Err("endpoint pair does not contain two endpoints".into());
-    };
-    let direction = case.add_node(
-        "tcp_direction",
-        None,
-        Vec::new(),
-        json!({
-            "source":first_endpoint,
-            "destination":second_endpoint,
-            "sequence_ambiguous":false
-        }),
-    )?;
-    case.add_edge(Edge {
-        from: episode,
-        to: direction,
-        relation: "contains".to_owned(),
-        status: EvidenceStatus::Observed,
-        reason: "Direction belongs to the episode".to_owned(),
-    })?;
-    let run = case.add_mapped_bytes_node(
-        "tcp_byte_run",
+    let (_, _, run) = test_support::add_tcp_run(
+        case,
+        source,
+        "identity-test",
+        &endpoints,
+        first_packet,
         bytes,
-        &[ByteMapping {
-            offset: 0,
-            range: SourceRange {
-                source: source.to_owned(),
-                packet: Some(first_packet),
-                offset: first_packet * 10_000,
-                length: u64::try_from(bytes.len())?,
-            },
-        }],
-        json!({
-            "offset":0,
-            "length":bytes.len(),
-            "start_known":true,
-            "end_observed":true,
-            "generation_ambiguous":false
-        }),
+        true,
     )?;
-    case.add_edge(Edge {
-        from: direction,
-        to: run,
-        relation: "contains".to_owned(),
-        status: EvidenceStatus::Observed,
-        reason: "Run belongs to the direction".to_owned(),
-    })?;
     Ok(run)
 }
 

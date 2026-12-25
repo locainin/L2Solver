@@ -61,83 +61,75 @@ fn analysis_details_retain_omitted_views_and_training_boundary_cues() {
     );
 }
 
-#[test]
-fn training_boundary_at_offset_sixteen_is_admitted_without_using_another_frame() -> TestResult {
-    let frames = [frame(1, Some(16)), frame(2, Some(3))];
-    let messages = LearningMessages {
-        training: vec![frames[0].bytes.as_slice()],
+fn single_training_messages(
+    frames: &[DecodedFrameOutput],
+    training_data_offsets: Vec<usize>,
+    all_training_indices: Vec<usize>,
+) -> Result<LearningMessages<'_>, Box<dyn Error>> {
+    let first = frames.first().ok_or("missing fixture frame")?;
+    let selected = first.bytes.len();
+    let full = frames.iter().map(|item| item.bytes.len()).sum();
+    let eligible = if all_training_indices.len() == frames.len() {
+        full
+    } else {
+        selected
+    };
+    Ok(LearningMessages {
+        training: vec![first.bytes.as_slice()],
         heldout: Vec::new(),
         training_indices: vec![0],
         heldout_indices: Vec::new(),
-        all_training_indices: vec![0],
+        all_training_indices,
         all_heldout_indices: Vec::new(),
-        training_data_offsets: vec![16],
-        learning_bytes: frames[0].bytes.len(),
-        eligible_input_bytes: frames[0].bytes.len(),
-        full_input_bytes: frames.iter().map(|item| item.bytes.len()).sum(),
+        training_data_offsets,
+        learning_bytes: selected,
+        eligible_input_bytes: eligible,
+        full_input_bytes: full,
         training_session_count: 1,
-    };
-
-    let limits = prepare_schema_limits(
-        RecordSchemaProposalLimits::default(),
-        &frames,
-        &[0],
-        &messages,
-        SchemaOffsetScope::PreservedHeader,
-    )?;
-
-    assert_eq!(limits.max_field_offset, 16);
-    Ok(())
+    })
 }
 
 #[test]
-fn empty_preserved_prefix_does_not_cap_inferred_fields_at_zero() -> TestResult {
-    let frames = [frame(1, Some(0))];
-    let messages = LearningMessages {
-        training: vec![frames[0].bytes.as_slice()],
-        heldout: Vec::new(),
-        training_indices: vec![0],
-        heldout_indices: Vec::new(),
-        all_training_indices: vec![0],
-        all_heldout_indices: Vec::new(),
-        training_data_offsets: Vec::new(),
-        learning_bytes: frames[0].bytes.len(),
-        eligible_input_bytes: frames[0].bytes.len(),
-        full_input_bytes: frames[0].bytes.len(),
-        training_session_count: 1,
-    };
+fn prepare_schema_limits_respects_offsets_scopes_and_eligible_bytes() -> TestResult {
+    let default_offset = RecordSchemaProposalLimits::default().max_field_offset;
 
-    let limits = prepare_schema_limits(
-        RecordSchemaProposalLimits::default(),
-        &frames,
-        &[0],
-        &messages,
-        SchemaOffsetScope::PreservedHeader,
-    )?;
+    for (label, frames, offsets, scope, expected_offset) in [
+        (
+            "offset 16 admitted without other frame",
+            vec![frame(1, Some(16)), frame(2, Some(3))],
+            vec![16],
+            SchemaOffsetScope::PreservedHeader,
+            16,
+        ),
+        (
+            "empty preserved prefix does not cap at zero",
+            vec![frame(1, Some(0))],
+            Vec::new(),
+            SchemaOffsetScope::PreservedHeader,
+            15,
+        ),
+        (
+            "full input scope preserves default offset",
+            vec![frame(1, Some(10))],
+            vec![10],
+            SchemaOffsetScope::CompleteInput,
+            default_offset,
+        ),
+    ] {
+        let messages = single_training_messages(&frames, offsets, vec![0])?;
+        let limits = prepare_schema_limits(
+            RecordSchemaProposalLimits::default(),
+            &frames,
+            &[0],
+            &messages,
+            scope,
+        )?;
+        assert_eq!(limits.max_field_offset, expected_offset, "{label}");
+    }
 
-    assert_eq!(limits.max_field_offset, 15);
-    Ok(())
-}
-
-#[test]
-fn parser_limits_cover_full_eligible_frames_after_sampled_learning() -> TestResult {
     let frames = [frame(1, None), frame(2, None)];
-    let selected_bytes = frames[0].bytes.len();
     let eligible_bytes = frames.iter().map(|item| item.bytes.len()).sum::<usize>();
-    let messages = LearningMessages {
-        training: vec![frames[0].bytes.as_slice()],
-        heldout: Vec::new(),
-        training_indices: vec![0],
-        heldout_indices: Vec::new(),
-        all_training_indices: vec![0, 1],
-        all_heldout_indices: Vec::new(),
-        training_data_offsets: Vec::new(),
-        learning_bytes: selected_bytes,
-        eligible_input_bytes: eligible_bytes,
-        full_input_bytes: eligible_bytes,
-        training_session_count: 1,
-    };
-
+    let messages = single_training_messages(&frames, Vec::new(), vec![0, 1])?;
     let limits = prepare_schema_limits(
         RecordSchemaProposalLimits::default(),
         &frames,
@@ -145,7 +137,6 @@ fn parser_limits_cover_full_eligible_frames_after_sampled_learning() -> TestResu
         &messages,
         SchemaOffsetScope::PreservedHeader,
     )?;
-
     assert_eq!(
         limits.discovery.record_limits.max_input_bytes,
         eligible_bytes
@@ -153,38 +144,6 @@ fn parser_limits_cover_full_eligible_frames_after_sampled_learning() -> TestResu
     assert_eq!(
         limits.discovery.record_limits.max_output_bytes,
         eligible_bytes
-    );
-    Ok(())
-}
-
-#[test]
-fn full_input_scope_keeps_candidate_fields_after_the_preserved_prefix() -> TestResult {
-    let frames = [frame(1, Some(10))];
-    let messages = LearningMessages {
-        training: vec![frames[0].bytes.as_slice()],
-        heldout: Vec::new(),
-        training_indices: vec![0],
-        heldout_indices: Vec::new(),
-        all_training_indices: vec![0],
-        all_heldout_indices: Vec::new(),
-        training_data_offsets: vec![10],
-        learning_bytes: frames[0].bytes.len(),
-        eligible_input_bytes: frames[0].bytes.len(),
-        full_input_bytes: frames[0].bytes.len(),
-        training_session_count: 1,
-    };
-
-    let limits = prepare_schema_limits(
-        RecordSchemaProposalLimits::default(),
-        &frames,
-        &[0],
-        &messages,
-        SchemaOffsetScope::CompleteInput,
-    )?;
-
-    assert_eq!(
-        limits.max_field_offset,
-        RecordSchemaProposalLimits::default().max_field_offset
     );
     Ok(())
 }
@@ -240,19 +199,7 @@ fn proposal() -> RecordSchemaProposalReport {
 }
 
 fn empty_report() -> RecordSchemaDiscoveryReport {
-    RecordSchemaDiscoveryReport {
-        validation_basis: RecordDiscoveryValidationBasis::TrainingOnly,
-        candidate_combinations: Some(0),
-        examined_combinations: 0,
-        unexamined_combinations: Some(0),
-        search_exhaustive_within_plan: true,
-        report_details_complete: true,
-        surviving: Vec::new(),
-        omitted_survivors: 0,
-        falsifications: Vec::new(),
-        falsified_count: 0,
-        omitted_falsification_examples: 0,
-        work_limit_reached: false,
-        resource_limited_candidates: 0,
-    }
+    crate::workbench::recovery_executor::test_support::empty_record_discovery_report(
+        RecordDiscoveryValidationBasis::TrainingOnly,
+    )
 }

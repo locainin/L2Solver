@@ -6,13 +6,15 @@ use super::{
 };
 use crate::arguments::{RecoveryOptions, RecoveryProfile};
 use l2_workbench::{
-    evidence::{Case, Edge, EvidenceStatus, MAX_EDGES, MAX_NODES, Node},
+    derivation::{Base64Alphabet, Base64Padding, Operation, Recipe},
+    evidence::{ByteMapping, Case, Edge, EvidenceStatus, MAX_EDGES, MAX_NODES, Node, SourceRange},
     job::{
         Counter, Job, MemoryBudget, MemoryError,
         cache::{Cache, ExecutionCheckpointLimits, ExecutionGeneration, SourceIdentity, StageKey},
     },
     protocol::{
-        ByteField, ByteOrder, IntegerField, RecordCount, RecordLengthMeaning, RecordSchema,
+        ByteField, ByteOrder, IntegerField, RecordCount, RecordDiscoveryValidationBasis,
+        RecordLengthMeaning, RecordSchema, RecordSchemaDiscoveryReport,
     },
 };
 use serde_json::{Value, json};
@@ -25,7 +27,7 @@ use std::{
 pub(in crate::workbench::recovery_executor) type TestResult<T = ()> = Result<T, Box<dyn Error>>;
 pub(in crate::workbench::recovery_executor) const MIB: u64 = 1024 * 1024;
 
-pub(super) fn test_schema() -> RecordSchema {
+pub(in crate::workbench::recovery_executor) fn test_schema() -> RecordSchema {
     RecordSchema {
         records_offset: 0,
         count: RecordCount::UntilEnd,
@@ -186,6 +188,13 @@ pub(in crate::workbench::recovery_executor) fn tiny_png() -> TestResult<Vec<u8>>
     tiny_png_rgb([1, 2, 3])
 }
 
+pub(in crate::workbench::recovery_executor) fn stored_zip(
+    name: &[u8],
+    payload: &[u8],
+) -> TestResult<Vec<u8>> {
+    stored_zip_entries(&[(name, payload)])
+}
+
 pub(in crate::workbench::recovery_executor) fn stored_zip_entries(
     entries: &[(&[u8], &[u8])],
 ) -> TestResult<Vec<u8>> {
@@ -197,6 +206,136 @@ pub(in crate::workbench::recovery_executor) fn stored_zip_entries(
         writer.write_all(payload)?;
     }
     Ok(writer.finish()?.into_inner())
+}
+
+pub(in crate::workbench::recovery_executor) fn aligned_stored_zip(
+    name: &[u8],
+    contents: &[u8],
+    pad_byte: u8,
+    width: usize,
+) -> TestResult<Vec<u8>> {
+    for padding in 0..width {
+        let mut member = contents.to_vec();
+        member.resize(member.len() + padding, pad_byte);
+        let archive = stored_zip(name, &member)?;
+        if archive.len().is_multiple_of(width) {
+            return Ok(archive);
+        }
+    }
+    Err("could not align stored ZIP length to the requested record payload width".into())
+}
+
+pub(in crate::workbench::recovery_executor) fn base64_decode_recipe() -> Recipe {
+    Recipe {
+        steps: vec![Operation::Base64Decode {
+            alphabet: Base64Alphabet::Standard,
+            padding: Base64Padding::Required,
+        }],
+        constraints: Vec::new(),
+    }
+}
+
+pub(in crate::workbench::recovery_executor) fn add_tcp_episode(
+    case: &mut Case,
+    interface: &str,
+    endpoints: &Value,
+    first_packet: u64,
+) -> TestResult<u64> {
+    Ok(case.add_node(
+        "tcp_episode",
+        None,
+        Vec::new(),
+        json!({
+            "scope": {"interface": interface, "link_type": 1},
+            "endpoints": endpoints,
+            "first_packet": first_packet,
+            "generation_ambiguous": false
+        }),
+    )?)
+}
+
+pub(in crate::workbench::recovery_executor) fn add_tcp_run(
+    case: &mut Case,
+    source: &str,
+    interface: &str,
+    endpoints: &Value,
+    first_packet: u64,
+    bytes: &[u8],
+    end_observed: bool,
+) -> TestResult<(u64, u64, u64)> {
+    let episode = add_tcp_episode(case, interface, endpoints, first_packet)?;
+    let endpoint_array = endpoints
+        .as_array()
+        .ok_or("endpoint pair is not an array")?;
+    let first_endpoint = endpoint_array.first().ok_or("first endpoint is missing")?;
+    let second_endpoint = endpoint_array.get(1).ok_or("second endpoint is missing")?;
+    let direction = case.add_node(
+        "tcp_direction",
+        None,
+        Vec::new(),
+        json!({
+            "source": first_endpoint,
+            "destination": second_endpoint,
+            "sequence_ambiguous": false
+        }),
+    )?;
+    add_edge(
+        case,
+        episode,
+        direction,
+        "contains",
+        EvidenceStatus::Observed,
+        "Direction belongs to the episode",
+    )?;
+    let run = case.add_mapped_bytes_node(
+        "tcp_byte_run",
+        bytes,
+        &[ByteMapping {
+            offset: 0,
+            range: SourceRange {
+                source: source.to_owned(),
+                packet: Some(first_packet),
+                offset: first_packet.checked_mul(10_000).ok_or("offset overflow")?,
+                length: u64::try_from(bytes.len())?,
+            },
+        }],
+        json!({
+            "offset": 0,
+            "length": bytes.len(),
+            "start_known": true,
+            "end_observed": end_observed,
+            "generation_ambiguous": false
+        }),
+    )?;
+    add_edge(
+        case,
+        direction,
+        run,
+        "contains",
+        EvidenceStatus::Observed,
+        "Run belongs to the direction",
+    )?;
+    Ok((episode, direction, run))
+}
+
+pub(in crate::workbench::recovery_executor) const fn empty_record_discovery_report(
+    validation_basis: RecordDiscoveryValidationBasis,
+) -> RecordSchemaDiscoveryReport {
+    RecordSchemaDiscoveryReport {
+        validation_basis,
+        candidate_combinations: Some(0),
+        examined_combinations: 0,
+        unexamined_combinations: Some(0),
+        search_exhaustive_within_plan: true,
+        report_details_complete: true,
+        surviving: Vec::new(),
+        omitted_survivors: 0,
+        falsifications: Vec::new(),
+        falsified_count: 0,
+        omitted_falsification_examples: 0,
+        work_limit_reached: false,
+        resource_limited_candidates: 0,
+    }
 }
 
 pub(in crate::workbench::recovery_executor) fn tcp_coverage(length: usize) -> Value {

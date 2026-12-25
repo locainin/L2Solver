@@ -84,6 +84,7 @@ fn failed_index_never_replaces_directory() -> Result<(), Box<dyn Error>> {
         b"",
     )?;
     assert!(!result.status.success());
+    assert_ne!(result.stderr, b"");
     assert!(!directory.exists());
     fs::create_dir(&directory)?;
     fs::write(directory.join("keep"), b"original")?;
@@ -98,6 +99,7 @@ fn failed_index_never_replaces_directory() -> Result<(), Box<dyn Error>> {
         b"",
     )?;
     assert!(!result.status.success());
+    assert_ne!(result.stderr, b"");
     assert_eq!(fs::read(directory.join("keep"))?, b"original");
     assert!(!directory.join("index.sqlite").exists());
     Ok(())

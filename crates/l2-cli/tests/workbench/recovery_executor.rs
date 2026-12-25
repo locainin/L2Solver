@@ -4314,13 +4314,7 @@ fn hex_recipe() -> Recipe {
 }
 
 fn base64_decode_recipe() -> Recipe {
-    Recipe {
-        steps: vec![Operation::Base64Decode {
-            alphabet: Base64Alphabet::Standard,
-            padding: Base64Padding::Required,
-        }],
-        constraints: Vec::new(),
-    }
+    super::test_support::base64_decode_recipe()
 }
 
 fn only_transform<'a>(

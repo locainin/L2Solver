@@ -145,9 +145,13 @@ fn extraction_parses_recovery_controls_and_binary_byte_units()
 
 #[test]
 fn recovery_workers_must_be_nonzero() {
-    let result = parse_from(["l2solver", "extract", "traffic.pcapng", "--jobs", "0"]);
-
-    assert!(result.is_err());
+    let error = parse_from(["l2solver", "extract", "traffic.pcapng", "--jobs", "0"])
+        .err()
+        .map(|err| err.to_string());
+    assert!(
+        error.as_deref().is_some_and(|text| text.contains("--jobs")),
+        "{error:?}"
+    );
 }
 
 #[test]

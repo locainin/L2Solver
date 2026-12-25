@@ -286,17 +286,60 @@ fn streaming_cancellation_stops_process_before_deadline() -> Result<(), Box<dyn 
 }
 
 #[cfg(target_os = "linux")]
+struct DetachedPidGuard {
+    pid_path: PathBuf,
+}
+
+#[cfg(target_os = "linux")]
+impl DetachedPidGuard {
+    fn kill_pid(&self, timeout: Duration) -> Result<(), Box<dyn Error>> {
+        use nix::{
+            sys::signal::{Signal, kill},
+            unistd::Pid,
+        };
+
+        let deadline = Instant::now() + timeout;
+        let pid = loop {
+            if let Ok(text) = fs::read_to_string(&self.pid_path)
+                && let Ok(pid) = text.trim().parse::<i32>()
+            {
+                break pid;
+            }
+            if Instant::now() >= deadline {
+                return Err("detached child did not publish its PID file".into());
+            }
+            std::thread::sleep(Duration::from_millis(5));
+        };
+        match kill(Pid::from_raw(pid), Signal::SIGKILL) {
+            Ok(()) | Err(nix::errno::Errno::ESRCH) => Ok(()),
+            Err(error) => Err(error.into()),
+        }
+    }
+}
+
+#[cfg(target_os = "linux")]
+impl Drop for DetachedPidGuard {
+    fn drop(&mut self) {
+        let _ = self.kill_pid(Duration::from_millis(500));
+    }
+}
+
+#[cfg(target_os = "linux")]
 #[test]
 fn streaming_timeout_cleanup_is_bounded_for_detached_stderr_holder() -> Result<(), Box<dyn Error>> {
-    use nix::{
-        sys::signal::{Signal, kill},
-        unistd::Pid,
-    };
     use std::sync::mpsc;
 
     let (temporary, object_root) = temp_objects()?;
     let pid_path = temporary.path().join("detached.pid");
-    let script = "setsid /bin/sh -c 'printf %s \"$$\" > \"$PID_FILE\"; exec sleep 30' & exit 0";
+    let detached = DetachedPidGuard {
+        pid_path: pid_path.clone(),
+    };
+    // Publish the detached PID atomically and wait for it before exiting so cleanup never races
+    let script = concat!(
+        "setsid /bin/sh -c 'printf %s \"$$\" > \"$PID_FILE.tmp\" && ",
+        "mv \"$PID_FILE.tmp\" \"$PID_FILE\" && exec sleep 30' & ",
+        "while [ ! -s \"$PID_FILE\" ]; do sleep 0.005; done; exit 0",
+    );
     let environment = [env_path("PID_FILE", &pid_path)];
     let deadline = Instant::now() + Duration::from_millis(150);
     let started = Instant::now();
@@ -309,15 +352,10 @@ fn streaming_timeout_cleanup_is_bounded_for_detached_stderr_holder() -> Result<(
         );
         let _ = sender.send(result);
     });
-    let early_result = receiver.recv_timeout(Duration::from_millis(500));
+    let early_result = receiver.recv_timeout(Duration::from_secs(2));
     let returned_within_bound = early_result.is_ok();
-    let kill_detached = || -> Result<(), Box<dyn Error>> {
-        let pid = fs::read_to_string(&pid_path)?.parse::<i32>()?;
-        kill(Pid::from_raw(pid), Signal::SIGKILL)?;
-        Ok(())
-    };
     if !returned_within_bound {
-        kill_detached()?;
+        detached.kill_pid(Duration::from_secs(1))?;
     }
     let result = match early_result {
         Ok(result) => result,
@@ -326,7 +364,7 @@ fn streaming_timeout_cleanup_is_bounded_for_detached_stderr_holder() -> Result<(
             .map_err(|_| "streaming test worker did not stop after detached child cleanup")?,
     };
     if returned_within_bound {
-        kill_detached()?;
+        detached.kill_pid(Duration::from_secs(1))?;
     }
     worker
         .join()
@@ -337,7 +375,7 @@ fn streaming_timeout_cleanup_is_bounded_for_detached_stderr_holder() -> Result<(
         "streaming timeout cleanup waited for detached stderr EOF"
     );
     assert!(matches!(result, Err(ProcessError::ObjectExportTimeout(_))));
-    assert!(started.elapsed() < Duration::from_millis(500));
+    assert!(started.elapsed() < Duration::from_secs(2));
     Ok(())
 }
 

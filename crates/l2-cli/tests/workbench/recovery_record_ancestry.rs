@@ -7,17 +7,7 @@ use std::error::Error;
 type TestResult<T> = Result<T, Box<dyn Error>>;
 
 fn add_episode(case: &mut Case, endpoints: &serde_json::Value) -> TestResult<u64> {
-    Ok(case.add_node(
-        "tcp_episode",
-        None,
-        Vec::new(),
-        json!({
-            "scope":{"interface":"eth0","link_type":1},
-            "endpoints":endpoints,
-            "first_packet":1,
-            "generation_ambiguous":false
-        }),
-    )?)
+    crate::workbench::recovery_executor::test_support::add_tcp_episode(case, "eth0", endpoints, 1)
 }
 
 fn complete_direction_context() -> serde_json::Value {
@@ -201,95 +191,55 @@ fn record_discovery_keeps_unique_hypothesized_episode_ancestry() -> TestResult<(
 }
 
 #[test]
-fn record_discovery_rejects_competing_episode_ancestry() -> TestResult<()> {
-    let (case, _, frame_id) = materialized_run(
-        &[EvidenceStatus::Hypothesis, EvidenceStatus::Observed],
-        EvidenceStatus::Observed,
-        complete_direction_context(),
-    )?;
-
-    let plan = collect_plan(&case, RecordSchemaProposalLimits::default())?;
-
-    assert!(plan.cohorts.is_empty());
-    assert!(plan.omissions.values().any(|omissions| {
-        omissions.examples.iter().any(|example| {
-            example
-                .get("frame_node_id")
-                .and_then(serde_json::Value::as_u64)
-                == Some(frame_id)
-                && example.get("reason").and_then(serde_json::Value::as_str)
-                    == Some("ambiguous_conversation_context")
-        })
-    }));
-    Ok(())
-}
-
-#[test]
-fn record_discovery_rejects_invalid_episode_ancestry_status() -> TestResult<()> {
-    let (case, _, frame_id) = materialized_run(
-        &[EvidenceStatus::ConstraintFailed],
-        EvidenceStatus::Observed,
-        complete_direction_context(),
-    )?;
-
-    let plan = collect_plan(&case, RecordSchemaProposalLimits::default())?;
-
-    assert!(plan.cohorts.is_empty());
-    assert!(plan.omissions.values().any(|omissions| {
-        omissions.examples.iter().any(|example| {
-            example
-                .get("frame_node_id")
-                .and_then(serde_json::Value::as_u64)
-                == Some(frame_id)
-                && example.get("reason").and_then(serde_json::Value::as_str)
-                    == Some("invalid_conversation_context")
-        })
-    }));
-    Ok(())
-}
-
-#[test]
-fn record_discovery_rejects_missing_episode_ancestry() -> TestResult<()> {
-    let (case, _, frame_id) =
-        materialized_run(&[], EvidenceStatus::Observed, complete_direction_context())?;
-
-    let plan = collect_plan(&case, RecordSchemaProposalLimits::default())?;
-
-    assert!(plan.cohorts.is_empty());
-    assert!(plan.omissions.values().any(|omissions| {
-        omissions.examples.iter().any(|example| {
-            example
-                .get("frame_node_id")
-                .and_then(serde_json::Value::as_u64)
-                == Some(frame_id)
-                && example.get("reason").and_then(serde_json::Value::as_str)
-                    == Some("missing_conversation_context")
-        })
-    }));
-    Ok(())
-}
-
-#[test]
-fn record_discovery_rejects_hypothesized_direction_to_run_link() -> TestResult<()> {
-    let (case, _, frame_id) = materialized_run(
-        &[EvidenceStatus::Observed],
-        EvidenceStatus::Hypothesis,
-        complete_direction_context(),
-    )?;
-
-    let plan = collect_plan(&case, RecordSchemaProposalLimits::default())?;
-
-    assert!(plan.cohorts.is_empty());
-    assert!(plan.omissions.values().any(|omissions| {
-        omissions.examples.iter().any(|example| {
-            example
-                .get("frame_node_id")
-                .and_then(serde_json::Value::as_u64)
-                == Some(frame_id)
-                && example.get("reason").and_then(serde_json::Value::as_str)
-                    == Some("invalid_conversation_context")
-        })
-    }));
+fn record_discovery_rejects_invalid_or_ambiguous_episode_ancestry() -> TestResult<()> {
+    let cases: [(&str, &[EvidenceStatus], EvidenceStatus, &str); 4] = [
+        (
+            "competing episodes",
+            &[EvidenceStatus::Hypothesis, EvidenceStatus::Observed],
+            EvidenceStatus::Observed,
+            "ambiguous_conversation_context",
+        ),
+        (
+            "constraint-failed episode",
+            &[EvidenceStatus::ConstraintFailed],
+            EvidenceStatus::Observed,
+            "invalid_conversation_context",
+        ),
+        (
+            "missing episode",
+            &[],
+            EvidenceStatus::Observed,
+            "missing_conversation_context",
+        ),
+        (
+            "hypothesized direction-to-run link",
+            &[EvidenceStatus::Observed],
+            EvidenceStatus::Hypothesis,
+            "invalid_conversation_context",
+        ),
+    ];
+    for (label, episode_statuses, direction_status, expected_reason) in cases {
+        let (case, _, frame_id) = materialized_run(
+            episode_statuses,
+            direction_status,
+            complete_direction_context(),
+        )?;
+        let plan = collect_plan(&case, RecordSchemaProposalLimits::default())?;
+        assert!(plan.cohorts.is_empty(), "{label}");
+        assert!(
+            plan.omissions.values().any(|omissions| {
+                omissions.examples.iter().any(|example| {
+                    example
+                        .get("frame_node_id")
+                        .and_then(serde_json::Value::as_u64)
+                        == Some(frame_id)
+                        && example.get("reason").and_then(serde_json::Value::as_str)
+                            == Some(expected_reason)
+                })
+            }),
+            "{label}: missing expected reason {expected_reason}"
+        );
+    }
     Ok(())
 }
 

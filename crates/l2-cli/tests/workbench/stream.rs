@@ -134,6 +134,7 @@ fn streaming_failure_no_partial_publish() -> Result<(), Box<dyn Error>> {
         b"",
     )?;
     assert!(!output.status.success());
+    assert_ne!(output.stderr, b"");
     assert!(!destination.exists());
     fs::write(&input, ipv4_capture(1))?;
     fs::create_dir(&destination)?;
@@ -148,6 +149,7 @@ fn streaming_failure_no_partial_publish() -> Result<(), Box<dyn Error>> {
         b"",
     )?;
     assert!(!output.status.success());
+    assert_ne!(output.stderr, b"");
     assert_eq!(fs::read(destination.join("marker"))?, b"keep");
     Ok(())
 }

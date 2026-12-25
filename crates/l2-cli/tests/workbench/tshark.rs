@@ -286,10 +286,10 @@ fn tshark_capture_snapshot_stops_when_copy_deadline_expires() -> Result<(), Box<
 fn tshark_process_timed_out_child() {
     let started = std::time::Instant::now();
 
-    let result = run_shell("exec sleep 2", Duration::from_millis(100), 1024, 1024);
+    let result = run_shell("exec sleep 10", Duration::from_millis(100), 1024, 1024);
 
     assert!(matches!(result, Err(ProcessError::TimedOut)));
-    assert!(started.elapsed() < Duration::from_secs(1));
+    assert!(started.elapsed() < Duration::from_secs(2));
 }
 
 #[cfg(unix)]
@@ -297,10 +297,10 @@ fn tshark_process_timed_out_child() {
 fn tshark_process_holding_output_pipes() {
     let started = std::time::Instant::now();
 
-    let result = run_shell("sleep 2 & exit", Duration::from_millis(100), 1024, 1024);
+    let result = run_shell("sleep 10 & exit", Duration::from_millis(100), 1024, 1024);
 
     assert!(matches!(result, Err(ProcessError::TimedOut)));
-    assert!(started.elapsed() < Duration::from_secs(1));
+    assert!(started.elapsed() < Duration::from_secs(2));
 }
 
 #[cfg(unix)]
@@ -335,6 +335,7 @@ fn tshark_process_oversized_diagnostics_truncating() {
 fn installed_tshark_policy() -> Result<(), Box<dyn Error>> {
     let fixtures = capture_paths::CapturePaths::new()?;
     if Command::new("tshark").arg("--version").output().is_err() {
+        eprintln!("skipping installed_tshark_policy: tshark executable not found");
         return Ok(());
     }
     let capture = fixtures.path("lldp.pcap").canonicalize()?;

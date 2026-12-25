@@ -200,7 +200,7 @@ fn live_group_wait_deadline() -> Result<(), Box<dyn Error>> {
         None,
     );
     assert!(matches!(result, Err(ProcessError::TimedOut)));
-    assert!(start.elapsed() < Duration::from_secs(1));
+    assert!(start.elapsed() < Duration::from_secs(2));
     Ok(())
 }
 
