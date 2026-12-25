@@ -13,26 +13,9 @@ tar -cJf "$scratch_dir/source.tar.xz" -C "$fixture_dir" bubblewrap-0.13.1
 real_tar=$(command -v tar)
 real_sha256sum=$(command -v sha256sum)
 
-stub curl <<'COMMAND'
-printf '%s\n' "$@" > "$TRACE_DIR/curl"
-[[ $TEST_CASE != download_failure ]] || exit 28
-while [[ $# -gt 0 ]]; do
-  if [[ $1 == --output ]]; then cp -- "$FIXTURE_ARCHIVE" "$2"; exit; fi
-  shift
-done
-exit 1
-COMMAND
-
-stub sha256sum <<'COMMAND'
-[[ $TEST_CASE == wrong_hash ]] && exec "$REAL_SHA256SUM" "$@"
-cat > "$TRACE_DIR/checksum"
-[[ $TEST_CASE != checksum_failure ]]
-COMMAND
-
-stub tar <<'COMMAND'
-touch "$TRACE_DIR/tar"
-exec "$REAL_TAR" "$@"
-COMMAND
+stub_curl_copy
+stub_sha256sum_passthrough
+stub_tar_passthrough
 
 stub meson <<'COMMAND'
 printf '%s\n' "$*" >> "$TRACE_DIR/meson"

@@ -19,15 +19,7 @@ stub dpkg <<'COMMAND'
 [[ $TEST_CASE == wrong_arch ]] && printf '%s\n' arm64 || printf '%s\n' amd64
 COMMAND
 
-stub curl <<'COMMAND'
-printf '%s\n' "$@" > "$TRACE_DIR/curl"
-[[ $TEST_CASE != download_failure ]] || exit 28
-while [[ $# -gt 0 ]]; do
-  if [[ $1 == --output ]]; then printf '%s\n' 'fixture key' > "$2"; exit; fi
-  shift
-done
-exit 1
-COMMAND
+stub_curl_text 'fixture key'
 
 stub gpg <<'COMMAND'
 case " $* " in

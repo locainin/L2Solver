@@ -116,18 +116,27 @@ def iter_packets(data):
         cursor = end
 
 
+BATCH_RECORDS = 1024
+
+
 def write_capture(path, records):
     # Repeat the two fixture frames with increasing microsecond timestamps
     fixture = http_capture()
     frames = [
         fixture[p.offset - 8 : p.offset + p.length] for p in iter_packets(fixture)
     ]
+    pack_ts = struct.Struct("<II").pack
+    frame_count = len(frames)
     with path.open("xb", buffering=1024 * 1024) as output:
         output.write(fixture[:24])
-        for index in range(records):
-            seconds, micros = divmod(index, 1_000_000)
-            output.write(struct.pack("<II", 1 + seconds, micros))
-            output.write(frames[index % len(frames)])
+        for start in range(0, records, BATCH_RECORDS):
+            end = min(start + BATCH_RECORDS, records)
+            chunk = []
+            for index in range(start, end):
+                seconds, micros = divmod(index, 1_000_000)
+                chunk.append(pack_ts(1 + seconds, micros))
+                chunk.append(frames[index % frame_count])
+            output.write(b"".join(chunk))
 
 
 def _block(kind, body):
@@ -172,13 +181,27 @@ def write_pcapng(path, records, kind):
             )
         )
     interfaces = 2 if kind == "multi" else 1
+    # Precompute each template frame's constant block size, padding, and trailer once
+    pack_epb = struct.Struct("<IIIIIII").pack
+    templates = []
+    for frame in frames:
+        length = len(frame)
+        padded_len = (length + 3) & ~3
+        size = 32 + padded_len
+        suffix = frame + bytes(padded_len - length) + struct.pack("<I", size)
+        templates.append((size, length, suffix))
+    template_count = len(templates)
     with path.open("xb", buffering=1024 * 1024) as output:
         output.write(_block(0x0A0D0D0A, struct.pack("<IHHq", 0x1A2B3C4D, 1, 0, -1)))
         output.write(_block(1, struct.pack("<HHI", 1, 0, 65535)) * interfaces)
-        for index in range(records):
-            frame = frames[index % len(frames)]
-            high, low = divmod(1_000_000 + index, 1 << 32)
-            header = struct.pack(
-                "<IIIII", index % interfaces, high, low, len(frame), len(frame)
-            )
-            output.write(_block(6, header + frame))
+        for start in range(0, records, BATCH_RECORDS):
+            end = min(start + BATCH_RECORDS, records)
+            chunk = []
+            for index in range(start, end):
+                size, length, suffix = templates[index % template_count]
+                high, low = divmod(1_000_000 + index, 1 << 32)
+                chunk.append(
+                    pack_epb(6, size, index % interfaces, high, low, length, length)
+                )
+                chunk.append(suffix)
+            output.write(b"".join(chunk))

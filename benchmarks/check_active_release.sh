@@ -32,9 +32,13 @@ fi
 export L2_TEST_MAIN_BINARY="$qualified/l2solver"
 export L2_TEST_ACTIVE_HELPER="$qualified/l2solver-active-helper"
 
+# Pre-build both qualification test binaries once in parallel before running serial fixtures
+cargo nextest run --no-run --locked --package l2-cli --features live --test live_integration
+cargo nextest run --no-run --locked --package l2-active-cli --test cli
+
 run_passive() {
     # The test supplies the archived binary to the owned network-namespace lab
-    CARGO_BUILD_JOBS=1 cargo nextest run --locked --package l2-cli \
+    cargo nextest run --locked --package l2-cli \
         --features live --test live_integration --no-tests fail --test-threads 1 \
         -E 'test(=live_namespace)'
 }
@@ -45,7 +49,7 @@ run_selected() {
     shift
     for case_name in "$@"; do
         # Run each exact parent separately so an absent test fails the gate
-        CARGO_BUILD_JOBS=1 cargo nextest run --locked --package l2-active-cli \
+        cargo nextest run --locked --package l2-active-cli \
             --test "$target" --no-tests fail --test-threads 1 \
             -E "test(=$case_name)"
     done

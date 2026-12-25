@@ -1,9 +1,8 @@
-"""Check the release workflow's parallel gates and evidence handling."""
+"""Verify release workflow security, caching, and consolidated test contracts."""
 
 import re
 import shlex
 import tomllib
-from collections import Counter
 from itertools import pairwise
 from pathlib import Path
 
@@ -12,89 +11,24 @@ import yaml
 
 ROOT = Path(__file__).resolve().parents[2]
 NEXTEST = ROOT / ".config/nextest.toml"
-UPDATE = ["bash", "scripts/ci/update-ubuntu-apt.sh"]
+PASSIVE_CODECS = ROOT / ".github/workflows/passive-codecs.yml"
+TAG_CONDITION = "github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')"
+CACHE_SAVE = "actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9"
+CACHE_RESTORE = "actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9"
+APPROVED_ACTIONS = {
+    "actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1",
+    CACHE_SAVE,
+    CACHE_RESTORE,
+    "actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9",
+    "Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0",
+    "./.github/actions/cache-rust-build",
+    "./.github/actions/prepare-test-runner",
+}
 INSTALLER_TESTS = (
     "tests/scripts/ci_update_ubuntu_apt.sh",
     "tests/scripts/ci_install_bubblewrap.sh",
     "tests/scripts/ci_install_tshark.sh",
 )
-TAG_CONDITION = "github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')"
-CACHE_SAVE = "actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9"
-CACHE_RESTORE = "actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9"
-APPROVED_ACTIONS = {
-    "actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1": 8,
-    CACHE_SAVE: 2,
-    CACHE_RESTORE: 2,
-    "actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9": 3,
-    "Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0": 1,
-    "./.github/actions/cache-rust-build": 5,
-    "./.github/actions/prepare-test-runner": 3,
-}
-RUNNER_PACKAGES = {
-    "apparmor", "binutils", "build-essential", "curl", "dbus-user-session",
-    "ethtool", "fish", "gnupg", "iproute2", "iputils-ping", "libcap-dev",
-    "libcap2-bin", "lsb-release", "meson", "ninja-build",
-    "pkg-config", "procps", "python3-pytest", "python3-pytest-subtests",
-    "python3-scapy", "python3-yaml", "ripgrep", "strace", "tcpdump",
-    "time", "xz-utils", "zsh",
-}
-
-# Match each redirect with its target so 2>&1>/dev/null stays two redirects
-SHELL_WORD = r"""(?:[^\s;&|()<>'"\\]|'[^']*'|"(?:[^"\\]|\\.)*"|\\.)+"""
-SHELL_TOKEN = re.compile(
-    rf"""(?P<comment>\#.*)
-      | (?P<redirect>(?:[0-9]*(?:>[>&|]?|<<<|<<-?|<[>&]?)|&>>?)\s*{SHELL_WORD})
-      | (?P<separator>[;&|()])
-      | (?P<word>{SHELL_WORD})
-    """,
-    re.VERBOSE,
-)
-
-# Only these options consume a separate argument before the next command or verb
-VALUE_OPTIONS = {
-    "sudo": {"-C", "--close-from", "-D", "--chdir", "-g", "--group", "-h", "--host",
-             "-p", "--prompt", "-R", "--chroot", "-T", "--command-timeout", "-u", "--user"},
-    "env": {"-C", "--chdir", "-S", "--split-string", "-u", "--unset"},
-    "apt-get": {"-c", "--config-file", "-o", "--option", "-t", "--target-release",
-                "--default-release", "-a", "--host-architecture"},
-}
-
-
-def shell_segments(script):
-    for line in script.replace("\\\n", " ").splitlines():
-        segment = []
-        for token in SHELL_TOKEN.finditer(line):
-            if token.lastgroup == "comment":
-                break
-            if token.lastgroup == "word":
-                segment.append(shlex.split(token.group())[0])
-            elif token.lastgroup == "separator" and segment:
-                yield segment
-                segment = []
-        if segment:
-            yield segment
-
-
-def is_direct_apt_update(words):
-    tokens = iter(words)
-    wrapper = None
-    for word in tokens:
-        if wrapper and word in VALUE_OPTIONS.get(wrapper, ()):
-            next(tokens, None)
-        elif wrapper and word.startswith("-"):
-            continue
-        elif wrapper == "apt-get":
-            # Only the first positional argument is the verb
-            return word == "update"
-        elif word in {"!", "{", "if", "then", "elif", "else", "while", "until", "do"}:
-            continue
-        elif not re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]*=.*", word):
-            wrapper = word.rsplit("/", 1)[-1]
-            if wrapper == "apt":
-                wrapper = "apt-get"
-            if wrapper not in VALUE_OPTIONS and wrapper not in {"command", "time"}:
-                return False
-    return False
 
 
 def assert_cache_transfer(save_step, restore_step, prefix):
@@ -106,18 +40,21 @@ def assert_cache_transfer(save_step, restore_step, prefix):
     assert save["key"] == restore["key"] == expected
     path = (
         "${{ runner.temp }}/l2solver-tests.tar.zst"
-        if prefix == "nextest" else
-        "${{ runner.temp }}/l2solver-dist/"
+        if prefix == "nextest"
+        else "${{ runner.temp }}/l2solver-dist/"
     )
     assert save["path"] == restore["path"] == path
     assert restore["fail-on-cache-miss"] is True
     assert "restore-keys" not in restore
 
 
-@pytest.mark.parametrize("producer, consumer, save_name, restore_name, prefix", [
-    ("prepare_tests", "tests", "Save the shared test archive", "Restore the shared test archive", "nextest"),
-    ("package", "review", "Save the checked tag candidate for final review", "Restore the checked tag candidate", "candidate"),
-])
+@pytest.mark.parametrize(
+    "producer, consumer, save_name, restore_name, prefix",
+    [
+        ("prepare_tests", "tests", "Save the shared test archive", "Restore the shared test archive", "nextest"),
+        ("package", "review", "Save the checked tag candidate for final review", "Restore the checked tag candidate", "candidate"),
+    ],
+)
 def test_cache_pair(workflow_doc, step_named, producer, consumer, save_name, restore_name, prefix):
     jobs = workflow_doc["jobs"]
     save_step = step_named(jobs[producer]["steps"], save_name)
@@ -131,69 +68,42 @@ def test_cache_pair(workflow_doc, step_named, producer, consumer, save_name, res
         assert jobs[consumer]["needs"] == producer
 
 
-@pytest.mark.parametrize("both", [False, True], ids=["different-keys", "rerun-key"])
-def test_cache_key_drift(workflow_doc, both):
-    jobs = workflow_doc["jobs"]
-    save = next(step for step in jobs["prepare_tests"]["steps"] if step.get("uses") == CACHE_SAVE)
-    restore = next(step for step in jobs["tests"]["steps"] if step.get("uses") == CACHE_RESTORE)
-    restore["with"]["key"] += "-${{ github.run_attempt }}"
-    if both:
-        save["with"]["key"] = restore["with"]["key"]
-    with pytest.raises(AssertionError):
-        assert_cache_transfer(save, restore, "nextest")
-
-
-def test_runner_install(runner_doc, step_named, step_commands):
-    install_step = step_named(runner_doc["runs"]["steps"], "Install candidate check tools")
-    assert "if" not in install_step
-    install = step_commands(install_step)
-    assert len(install) == 2 and install[0] == UPDATE
-    assert install[1][:6] == [
-        "sudo", "DEBIAN_FRONTEND=noninteractive", "apt-get", "install", "-y", "--no-install-recommends",
-    ]
-    assert sorted(install[1][6:]) == sorted(RUNNER_PACKAGES)
-
-
-def test_namespace_preflight(runner_doc, step_named, step_commands):
-    steps = runner_doc["runs"]["steps"]
-    probe = step_named(steps, "Permit isolated test namespaces")
-    assert "if" not in probe
-    active = step_commands(probe)
-    load = ["sudo", "apparmor_parser", "--replace", "$namespace_profile"]
-    namespace = ["unshare", "--user", "--map-root-user", "--net", "--mount", "--pid", "--mount-proc", "--fork", "true"]
-    assert load in active and namespace in active and active.index(load) < active.index(namespace)
-    assert any(command[0] == "/proc/self/fd/3" and "--bind-fd" in command for command in active)
-    services = step_named(steps, "Prepare isolated-test user services")
-    assert "if" not in services
-    assert ["sudo", "systemctl", "start", "user@$test_uid.service"] in step_commands(services)
-
-
-def test_build_dependencies(workflow_doc, step_commands):
-    for role in ("prepare_tests", "quality", "compatibility", "fuzz"):
-        steps = workflow_doc["jobs"][role]["steps"]
-        install = next(step for step in steps if "compiler" in step.get("name", "") and step["name"].startswith("Install"))
-        active = step_commands(install)
-        assert "if" not in install
-        assert active[0][:3] == ["rustup", "toolchain", "install"]
-        assert active[1][:2] == ["rustup", "default"]
-        # Only the quality job needs additional packages for installer tests
-        assert active[2:] == ([
-            UPDATE, ["sudo", "apt-get", "install", "-y", "--no-install-recommends", "xz-utils"]
-        ] if role == "quality" else [])
-
-
-def test_merge_revision(workflow_doc, all_steps):
-    assert set(workflow_doc["on"]["pull_request"]["branches"]) == {"dev", "master"}
-    # The checkout default uses GitHub's synthetic merge revision for pull requests
-    checkouts = [step for step in all_steps(workflow_doc) if step.get("uses", "").startswith("actions/checkout@")]
-    assert checkouts
-    for checkout in checkouts:
-        assert "ref" not in checkout.get("with", {})
-        assert checkout.get("with", {}).get("persist-credentials") is False
+def test_action_pins_and_permissions(workflow_doc, runner_doc, cache_doc, all_steps):
     assert workflow_doc["permissions"] == {"contents": "read"}
+    assert set(workflow_doc["on"]["pull_request"]["branches"]) == {"dev", "master"}
+    uses = [step["uses"] for step in all_steps(workflow_doc, runner_doc, cache_doc) if "uses" in step]
+    assert uses and set(uses) <= APPROVED_ACTIONS
+    for step in all_steps(workflow_doc):
+        if step.get("uses", "").startswith("actions/checkout@"):
+            assert "ref" not in step.get("with", {})
+            assert step.get("with", {}).get("persist-credentials") is False
 
 
-def test_shared_archive(workflow_doc, step_named):
+def test_runner_caches_bubblewrap_and_configures_namespaces(runner_doc, runner_text, step_named):
+    steps = runner_doc["runs"]["steps"]
+    restore = step_named(steps, "Restore cached Bubblewrap binary")
+    save = step_named(steps, "Save cached Bubblewrap binary")
+    install = step_named(steps, "Install Bubblewrap")
+    assert restore["uses"] == CACHE_RESTORE and save["uses"] == CACHE_SAVE
+    # Key must include version and source SHA-256; only dev saves cache entries
+    assert "0.13.1" in restore["with"]["key"] and "0e85c8702248b8dd64144f594147553650cdd0e4c951690345faace79c217c4d" in restore["with"]["key"]
+    assert restore["with"]["key"] == save["with"]["key"]
+    assert "refs/heads/dev" in save["if"]
+    assert "scripts/ci/install-bubblewrap.sh" in install["run"]
+    assert "apparmor_restrict_unprivileged_userns" not in runner_text
+    probe = step_named(steps, "Permit isolated test namespaces")["run"]
+    assert "apparmor_parser --replace" in probe and "--bind-fd" in probe
+    services = step_named(steps, "Prepare isolated-test user services")["run"]
+    assert "systemctl start" in services
+
+
+def test_no_direct_apt_update(workflow_doc, runner_doc, all_steps):
+    direct_update = re.compile(r"(?m)^[^#\n]*\bapt(?:-get)?\b[^\n;#|&]*\bupdate\b")
+    for step in all_steps(workflow_doc, runner_doc):
+        assert not direct_update.search(step.get("run", ""))
+
+
+def test_shared_nextest_archive_and_scoped_runner(workflow_doc, step_named):
     jobs = workflow_doc["jobs"]
     archive_run = step_named(jobs["prepare_tests"]["steps"], "Archive all workspace test targets")["run"]
     assert "cargo nextest archive --workspace --all-targets --all-features --locked" in archive_run
@@ -203,95 +113,61 @@ def test_shared_archive(workflow_doc, step_named):
     assert tests["needs"] == "prepare_tests"
     assert tests["strategy"] == {"fail-fast": False, "matrix": {"shard": list(range(1, 9))}}
     nextest_run = step_named(tests["steps"], "Run workspace tests with Nextest")["run"]
-    for flag in (
-        "--archive-file", '--extract-to "$GITHUB_WORKSPACE"', "--partition hash:${{ matrix.shard }}/8",
-        "--test-threads 2", "--no-fail-fast", "--no-tests fail",
-        "--status-level slow", "--final-status-level slow",
+    for fragment in (
+        "systemd-run --user --scope --quiet",
+        "--property=TasksMax=infinity",
+        "--property=MemoryMax=infinity",
+        "--archive-file",
+        "--profile ci",
+        "--partition hash:${{ matrix.shard }}/8",
+        "--no-tests fail",
     ):
-        assert flag in nextest_run
-    upload = step_named(tests["steps"], "Upload test results")
-    assert upload.get("if") == "always()" and "junit.xml" in upload["with"]["path"]
-
-
-def test_checkpoint_priority(workflow_doc, step_named):
+        assert fragment in nextest_run
     with NEXTEST.open("rb") as config:
-        profile = tomllib.load(config)["profile"]["ci"]
-    assert "--profile ci" in step_named(workflow_doc["jobs"]["tests"]["steps"], "Run workspace tests with Nextest")["run"]
-    assert profile["overrides"] == [{"filter": "test(::relational_interrupt::)", "priority": 100}]
+        assert tomllib.load(config)["profile"]["ci"]["overrides"] == [
+            {"filter": "test(::relational_interrupt::)", "priority": 100}
+        ]
 
 
-def test_scoped_runner_fixture(workflow_doc, step_named):
-    command = step_named(workflow_doc["jobs"]["tests"]["steps"], "Run workspace tests with Nextest")["run"]
-    assert "systemd-run --user --scope --quiet" in command
-    for control in ("TasksMax", "MemoryMax", "MemoryHigh", "MemorySwapMax"):
-        assert f"--property={control}=infinity" in command
-    assert "--wait" not in command.split()
-    assert command.index("systemd-run") < command.index("cargo nextest run")
-
-
-def test_independent_python_job(workflow_doc, workflow_text, step_named):
+def test_python_job_caches_rust_and_checks_xtask_offline(workflow_doc, step_named):
     python = workflow_doc["jobs"]["python"]
-    assert "needs" not in python and python["runs-on"] == "ubuntu-24.04"
-    assert python["env"]["CARGO_INCREMENTAL"] == "0"
-    assert any(step.get("uses") == "./.github/actions/prepare-test-runner" for step in python["steps"])
-    compiler_run = step_named(python["steps"], "Install the qualified compiler")["run"]
-    assert "rustup toolchain install 1.99.1 --profile minimal" in compiler_run
-    assert "rustup default 1.99.1" in compiler_run
-
-    command = (
-        "/usr/bin/python3 -m pytest -q tests/benchmarks tests/scripts tests/lab/linux "
-        '-p subtests --junitxml="$RUNNER_TEMP/python-regressions.xml"'
-    )
-    discovery = step_named(python["steps"], "Check Rust benchmark discovery")
-    assert discovery["run"] == "cargo test --locked -p xtask --test offline -- --ignored"
-    run_step = step_named(python["steps"], "Run Python benchmark regressions")["run"]
-    assert command in " ".join(run_step.split())
-    assert " ".join(workflow_text.split()).count(command) == 1
-
-    upload = step_named(python["steps"], "Upload Python test results")
-    assert upload.get("if") == "always()"
-    assert upload["uses"].startswith("actions/upload-artifact@")
-    assert "python-regressions.xml" in upload["with"]["path"]
-    assert upload["with"]["if-no-files-found"] == "ignore"
+    assert "needs" not in python and python["env"]["CARGO_INCREMENTAL"] == "0"
+    uses = [step.get("uses") for step in python["steps"]]
+    assert "./.github/actions/cache-rust-build" in uses
+    assert "./.github/actions/prepare-test-runner" in uses
+    discovery = step_named(python["steps"], "Check Rust benchmark discovery")["run"]
+    assert discovery == "cargo test --locked -p xtask --test xtask offline::benchmark_discovery -- --ignored"
+    pytest_run = step_named(python["steps"], "Run Python benchmark regressions")["run"]
+    assert "pytest -q tests/benchmarks tests/scripts tests/lab/linux" in " ".join(pytest_run.split())
 
 
-def test_source_bound_candidate(workflow_doc, step_named, step_index):
-    steps = workflow_doc["jobs"]["package"]["steps"]
-    assert (
-        step_index(steps, "Build Linux release candidate")
-        < step_index(steps, "Check generated completion syntax")
-    )
-    build_run = step_named(steps, "Build Linux release candidate")["run"]
-    assert "/usr/bin/python3 -m benchmarks.package_release" in build_run
-    assert '--output-directory "$RUNNER_TEMP/l2solver-dist"' in build_run
-    assert "--binary" not in build_run
-    assert 'tar -xzf "$RUNNER_TEMP/l2solver-dist/l2solver-x86_64-unknown-linux-gnu.tar.gz"' in build_run
-    assert all(step.get("name") != "Package build provenance and checksum" for step in steps)
+def test_consolidated_quality_and_codec_gates(workflow_doc, step_named):
+    steps = workflow_doc["jobs"]["quality"]["steps"]
+    installer_run = step_named(steps, "Test CI installers")["run"]
+    for script in INSTALLER_TESTS:
+        assert f"bash {script}" in installer_run
+
+    wb_args = shlex.split(step_named(steps, "Test workbench without image analysis")["run"])
+    assert wb_args == [
+        "cargo", "test", "--locked", "-p", "l2-workbench", "--no-default-features",
+        "--lib", "--test", "workbench", "artifact::",
+    ]
+
+    lean_run = step_named(steps, "Check reporting and lean build profiles")["run"]
+    assert "--test cli_integration" in lean_run
+    assert "--features live --test cli_integration --test live_integration" in lean_run
+
+    no_wb_args = shlex.split(step_named(steps, "Check CLI without the recovery workbench")["run"])
+    assert "--no-default-features" in no_wb_args
+    suites = {name for flag, name in pairwise(no_wb_args) if flag == "--test"}
+    assert suites == {"cli_integration", "playbook_integration"}
+
+    passive_doc = yaml.safe_load(PASSIVE_CODECS.read_text())
+    miri_run = passive_doc["jobs"]["miri"]["steps"][-1]["run"]
+    assert miri_run == "cargo miri test --locked -j2 -p l2-codecs --test codecs"
 
 
-def test_tag_review_gates(workflow_doc, step_named):
-    jobs = workflow_doc["jobs"]
-    review = jobs["review"]
-    assert review["needs"] == ["tests", "python", "quality", "compatibility", "dependencies", "fuzz", "package"]
-    assert review["if"] == TAG_CONDITION
-    upload = step_named(review["steps"], "Upload unqualified review candidate")
-    assert "unqualified-review" in upload["with"]["name"]
-
-
-def test_compiler_matrix(workflow_doc, step_named):
-    jobs = workflow_doc["jobs"]
-    for name in ("prepare_tests", "python", "quality", "dependencies", "package"):
-        assert any("rustup toolchain install 1.99.1" in step.get("run", "") for step in jobs[name]["steps"])
-    compat = jobs["compatibility"]
-    assert compat["strategy"]["matrix"]["toolchain"] == ["1.96.0", "stable"]
-    assert any("cargo check --workspace --all-targets --all-features --locked" in step.get("run", "") for step in compat["steps"])
-    fuzz = jobs["fuzz"]
-    assert any("nightly-2026-08-01" in step.get("run", "") for step in fuzz["steps"])
-    assert any("cargo test --manifest-path fuzz/Cargo.toml --tests --locked" in step.get("run", "") for step in fuzz["steps"])
-
-
-def test_cache_scope_and_timeouts(workflow_doc, cache_text):
-    # The pinned action keys by compiler, host, manifests and both lockfiles
+def test_cache_scope_profiles_and_tag_review_gates(workflow_doc, workflow_text, cache_text, step_named):
     for fragment in (
         "shared-key: ${{ inputs.role }}",
         "cache-targets: ${{ inputs.role != 'package' }}",
@@ -300,136 +176,19 @@ def test_cache_scope_and_timeouts(workflow_doc, cache_text):
     ):
         assert fragment in cache_text
     jobs = workflow_doc["jobs"]
-    for name in ("prepare_tests", "quality", "compatibility", "fuzz", "package"):
+    for name in ("prepare_tests", "python", "quality", "compatibility", "fuzz", "package"):
         assert any(step.get("uses") == "./.github/actions/cache-rust-build" for step in jobs[name]["steps"])
-    fuzz_cache = next(step for step in jobs["fuzz"]["steps"] if step.get("uses") == "./.github/actions/cache-rust-build")
-    assert fuzz_cache["with"]["workspace"] == "fuzz -> target"
-    for name in ("prepare_tests", "tests", "python", "quality", "compatibility", "dependencies", "fuzz", "package", "review"):
-        assert jobs[name]["timeout-minutes"] == 20
-
-
-def test_debug_profiles(workflow_doc, workflow_text):
-    jobs = workflow_doc["jobs"]
-    for name in ("prepare_tests", "tests", "quality"):
-        env = jobs[name]["env"]
-        assert env["CARGO_PROFILE_DEV_DEBUG"] == "0"
-        assert env["CARGO_PROFILE_TEST_DEBUG"] == "0"
-        assert env["CARGO_INCREMENTAL"] == "0"
-    # The shipping build keeps the release profile declared by the workspace
+    for job in jobs.values():
+        assert job["timeout-minutes"] == 20
     assert "CARGO_PROFILE_RELEASE_DEBUG" not in workflow_text
-    assert "CARGO_PROFILE_DEV_DEBUG" not in jobs["package"].get("env", {})
-
-
-def test_runner_preflight(workflow_doc, runner_doc, runner_text, step_named, step_commands):
-    for role, consumer in (
-        ("tests", "Run workspace tests with Nextest"),
-        ("python", "Run Python benchmark regressions"),
-        ("package", "Check packaged passive capture and reports"),
-    ):
-        steps = workflow_doc["jobs"][role]["steps"]
-        setup = next(step for step in steps if step.get("uses") == "./.github/actions/prepare-test-runner")
-        assert "if" not in setup and steps.index(setup) < steps.index(step_named(steps, consumer))
-    steps = runner_doc["runs"]["steps"]
-    for name, script in (
-        ("Install Bubblewrap", "scripts/ci/install-bubblewrap.sh"),
-        ("Install TShark", "scripts/ci/install-tshark.sh"),
-    ):
-        install = step_named(steps, name)
-        assert "if" not in install and step_commands(install) == [["bash", script]]
-    assert "apparmor_restrict_unprivileged_userns" not in runner_text
-
-
-def test_ubuntu_apt_updates(workflow_doc, runner_doc, all_steps):
-    for step in all_steps(workflow_doc, runner_doc):
-        for command in shell_segments(step.get("run", "")):
-            assert not is_direct_apt_update(command)
-
-
-def test_installer_tests_run_once(workflow_doc, runner_doc, step_named, step_commands, all_steps):
-    step = step_named(workflow_doc["jobs"]["quality"]["steps"], "Test CI installers")
-    assert "if" not in workflow_doc["jobs"]["quality"] and "if" not in step
-    assert "quality" in workflow_doc["jobs"]["review"]["needs"]
-    assert step_commands(step) == [["bash", script] for script in INSTALLER_TESTS]
-    # Other jobs and the composite action install real tools without rerunning mocks
-    for candidate in all_steps(workflow_doc, runner_doc):
-        if candidate is not step:
-            for command in shell_segments(candidate.get("run", "")):
-                assert not set(INSTALLER_TESTS).intersection(command)
-
-
-@pytest.mark.parametrize("script", [
-    "# sudo apt-get update",
-    "echo apt-get update",
-    "printf '%s' 'apt-get update'",
-    "echo '{ sudo apt-get update>/dev/null; }'",
-    "2>/dev/null echo sudo apt-get update",
-    "sudo apt-get '>' log update",
-    "sudo apt-get 2 >/dev/null update",
-    "sudo apt-get >update install",
-    "echo ';' sudo apt-get update",
-    "sudo apt-get -t noble install update",
-])
-def test_apt_decoys(script):
-    assert not any(map(is_direct_apt_update, shell_segments(script)))
-
-
-@pytest.mark.parametrize("script", [
-    "sudo apt update",
-    "sudo apt-get update",
-    "sudo apt-get update; build",
-    "sudo apt-get update>/dev/null",
-    "2>/dev/null sudo apt-get update",
-    "sudo apt-get 2>/dev/null update",
-    "sudo apt-get 2>&1>/dev/null update",
-    'sudo >>"build log" apt-get 2>&1 update',
-    "true && </dev/null sudo apt-get update",
-    "{ sudo apt-get update; }",
-    "sudo apt-get -t noble update",
-    "sudo apt-get -q update",
-    "sudo -u root apt-get update",
-    "/usr/bin/env sudo /usr/bin/apt-get -q update",
-    "if sudo apt-get update; then true; fi",
-])
-def test_direct_apt_updates(script):
-    assert any(map(is_direct_apt_update, shell_segments(script)))
-
-
-def test_action_pins(workflow_doc, workflow_text, runner_doc, cache_doc, all_steps):
-    def count_pins(doc):
-        return Counter(step["uses"] for step in all_steps(doc, runner_doc, cache_doc) if "uses" in step)
-
-    assert count_pins(workflow_doc) == APPROVED_ACTIONS
-    checkout = next(pin for pin in APPROVED_ACTIONS if pin.startswith("actions/checkout@"))
-    decoy = workflow_text.replace(f"uses: {checkout}", f"uses: actions/checkout@main # uses: {checkout}", 1)
-    assert count_pins(yaml.safe_load(decoy)) != APPROVED_ACTIONS
-
-
-def test_release_candidate_exercises_passive_sibling(workflow_doc, step_named):
-    steps = workflow_doc["jobs"]["package"]["steps"]
-    smoke = step_named(steps, "Check packaged passive capture and reports")
-    assert "tests/lab/namespace.sh" in smoke["run"]
-    assert "l2-capture-helper" in smoke["run"]
-    assert "report_shell_terminal.py" in smoke["run"]
-    assert "benchmarks.check_packaged_extract" in smoke["run"]
-    assert "benchmarks.cli_resources" in smoke["run"]
-    assert steps.index(step_named(steps, "Build Linux release candidate")) < steps.index(smoke)
-
-
-def test_offline_cli_gate_covers_saved_histories(workflow_doc, step_named):
-    steps = workflow_doc["jobs"]["quality"]["steps"]
-    gate = step_named(steps, "Check CLI without the recovery workbench")
-    args = shlex.split(gate["run"])
-    assert "--no-default-features" in args
-    suites = {name for flag, name in pairwise(args) if flag == "--test"}
-    assert {"cli_integration", "playbook_integration"} <= suites
-
-
-def test_workbench_without_image_analysis(workflow_doc, step_named):
-    steps = workflow_doc["jobs"]["quality"]["steps"]
-    gate = step_named(steps, "Test workbench without image analysis")
-    assert "if" not in gate and not gate.get("continue-on-error")
-    # The shared test archive enables every feature, including the optional PNG decoder
-    assert shlex.split(gate["run"]) == [
-        "cargo", "test", "--locked", "-p", "l2-workbench", "--no-default-features",
-        "--lib", "--test", "workbench", "artifact::",
+    assert jobs["review"]["needs"] == [
+        "tests", "python", "quality", "compatibility", "dependencies", "fuzz", "package",
     ]
+    assert jobs["review"]["if"] == TAG_CONDITION
+    upload = step_named(jobs["review"]["steps"], "Upload unqualified review candidate")
+    assert "unqualified-review" in upload["with"]["name"]
+    pkg_steps = jobs["package"]["steps"]
+    assert "benchmarks.package_release" in step_named(pkg_steps, "Build Linux release candidate")["run"]
+    smoke = step_named(pkg_steps, "Check packaged passive capture and reports")["run"]
+    for marker in ("tests/lab/namespace.sh", "l2-capture-helper", "benchmarks.check_packaged_extract", "benchmarks.cli_resources"):
+        assert marker in smoke

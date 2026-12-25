@@ -33,7 +33,11 @@ def profile(directory, archive, variant, kind, command, frames=None):
             env=env,
             check=True,
         )
-        (trace,) = root.glob("trace.*")
+        traces = sorted(root.glob("trace.*"))
+        if not traces:
+            raise ValueError("missing heaptrack trace")
+        # Heaptrack writes one file per child process; select the largest trace
+        trace = max(traces, key=lambda path: (path.stat().st_size, path.name))
         report = subprocess.check_output(
             [
                 "heaptrack_print",

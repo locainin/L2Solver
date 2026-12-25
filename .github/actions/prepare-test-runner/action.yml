@@ -12,9 +12,31 @@ runs:
           libcap-dev libcap2-bin lsb-release meson ninja-build pkg-config procps python3-pytest \
           python3-pytest-subtests python3-scapy python3-yaml ripgrep strace tcpdump time xz-utils zsh
 
+    - name: Restore cached Bubblewrap binary
+      id: bwrap-cache
+      uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9
+      with:
+        path: ${{ runner.temp }}/bwrap-cache/bwrap
+        key: bwrap-${{ runner.os }}-0.13.1-0e85c8702248b8dd64144f594147553650cdd0e4c951690345faace79c217c4d
+
     - name: Install Bubblewrap
       shell: bash
-      run: bash scripts/ci/install-bubblewrap.sh
+      run: |
+        cached="$RUNNER_TEMP/bwrap-cache/bwrap"
+        if [[ -x "$cached" ]] && [[ $("$cached" --version) == "bubblewrap 0.13.1" ]]; then
+          sudo install -m 0755 -- "$cached" /usr/bin/bwrap
+        else
+          bash scripts/ci/install-bubblewrap.sh
+          mkdir -p "$RUNNER_TEMP/bwrap-cache"
+          install -m 0755 -- /usr/bin/bwrap "$cached"
+        fi
+
+    - name: Save cached Bubblewrap binary
+      if: steps.bwrap-cache.outputs.cache-hit != 'true' && github.ref == 'refs/heads/dev'
+      uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9
+      with:
+        path: ${{ runner.temp }}/bwrap-cache/bwrap
+        key: bwrap-${{ runner.os }}-0.13.1-0e85c8702248b8dd64144f594147553650cdd0e4c951690345faace79c217c4d
 
     - name: Install TShark
       shell: bash

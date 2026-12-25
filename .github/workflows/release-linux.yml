@@ -134,10 +134,14 @@ jobs:
           rustup toolchain install 1.99.1 --profile minimal
           rustup default 1.99.1
 
+      - uses: ./.github/actions/cache-rust-build
+        with:
+          role: python
+
       - uses: ./.github/actions/prepare-test-runner
 
       - name: Check Rust benchmark discovery
-        run: cargo test --locked -p xtask --test offline -- --ignored
+        run: cargo test --locked -p xtask --test xtask offline::benchmark_discovery -- --ignored
 
       - name: Run Python benchmark regressions
         run: >-
