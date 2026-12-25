@@ -3,7 +3,7 @@
 
 use super::timing::MAX_KEYS;
 use l2_capture::{CapturedFrame, InterfaceId};
-use l2_codecs::{CdpLimits, MAX_CDP_BYTES, decode_cdp, decode_lldp, passive};
+use l2_codecs::{CdpLimits, LldpFrame, MAX_CDP_BYTES, decode_cdp, passive};
 use l2_core::{EthernetFrame, FrameField, MAX_VLAN_TAGS, VlanTag};
 use serde::Serialize;
 use std::collections::{BTreeMap, btree_map::Entry};
@@ -138,6 +138,7 @@ impl Changes {
         packet: &CapturedFrame,
         frame: &EthernetFrame<'_>,
         fields: &Fields,
+        lldp: Option<&LldpFrame<'_>>,
     ) -> [Option<&'static str>; 2] {
         if packet.is_truncated() {
             return [None, None];
@@ -157,7 +158,7 @@ impl Changes {
                 "vlan_stack_change",
             )
         });
-        [stack_event, self.control(sender, frame, fields)]
+        [stack_event, self.control(sender, frame, fields, lldp)]
     }
 
     fn control(
@@ -165,10 +166,11 @@ impl Changes {
         sender: Sender,
         frame: &EthernetFrame<'_>,
         fields: &Fields,
+        lldp: Option<&LldpFrame<'_>>,
     ) -> Option<&'static str> {
         let data = frame.payload;
         if frame.field == FrameField::EtherType(0x88cc) || fields.contains_key("cdp.version") {
-            return self.discovery(sender, frame);
+            return self.discovery(sender, frame, lldp);
         }
         if let Some(&revision) = fields.get("vtp.revision") {
             let key = domain(sender, data, fields)?;
@@ -233,11 +235,16 @@ impl Changes {
         )
     }
 
-    fn discovery(&mut self, sender: Sender, frame: &EthernetFrame<'_>) -> Option<&'static str> {
+    fn discovery(
+        &mut self,
+        sender: Sender,
+        frame: &EthernetFrame<'_>,
+        decoded_lldp: Option<&LldpFrame<'_>>,
+    ) -> Option<&'static str> {
         // Compare each advertisement with the most recent opposite protocol
         // in file order. Withdrawals and incompatible subtypes clear that side
         let lldp = frame.field == FrameField::EtherType(0x88cc);
-        let name = port_name(lldp, frame.payload).ok()?;
+        let name = port_name(lldp, frame.payload, decoded_lldp).ok()?;
         let ports = if name.is_some() {
             self.lldp_cdp_port.slot(&mut self.previous.ports, sender)?
         } else {
@@ -265,9 +272,13 @@ fn domain(sender: Sender, data: &[u8], fields: &Fields) -> Option<Domain> {
 
 // Decode errors leave the previous observation intact, while a valid
 // withdrawal replaces the previous name with an empty value
-fn port_name(lldp: bool, payload: &[u8]) -> Result<Option<&[u8]>, ()> {
+fn port_name<'a>(
+    lldp: bool,
+    payload: &'a [u8],
+    decoded_lldp: Option<&'a LldpFrame<'a>>,
+) -> Result<Option<&'a [u8]>, ()> {
     if lldp {
-        let message = decode_lldp(payload).map_err(|_| ())?;
+        let message = decoded_lldp.ok_or(())?;
         let ttl = message.ttl_seconds().ok_or(())?;
         Ok(message
             .find_tlv(2)

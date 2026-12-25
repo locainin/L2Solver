@@ -21,12 +21,12 @@ pub struct CodeLinksArgs {
     #[arg(long, value_name = "MAPPING_SOURCE")]
     pub mapping_source: Option<PathBuf>,
     /// Maximum bytes read from each JSON document and optional mapping source
-    #[arg(long, default_value_t = 64 * 1024 * 1024)]
+    #[arg(long, default_value_t = 64 * 1024 * 1024, value_parser = super::value::positive_usize)]
     pub max_input_bytes: usize,
     /// Maximum runtime mapping ranges accepted
-    #[arg(long, default_value_t = MAX_RUNTIME_MODULE_MAPPINGS)]
+    #[arg(long, default_value_t = MAX_RUNTIME_MODULE_MAPPINGS, value_parser = super::value::positive_usize)]
     pub max_mappings: usize,
     /// Maximum stack-frame links retained in the report
-    #[arg(long, default_value_t = MAX_CODE_LINKS)]
+    #[arg(long, default_value_t = MAX_CODE_LINKS, value_parser = super::value::positive_usize)]
     pub max_links: usize,
 }

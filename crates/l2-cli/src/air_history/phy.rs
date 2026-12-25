@@ -107,13 +107,9 @@ fn he_widths(bytes: &[u8]) -> Option<u8> {
 }
 
 fn eht_width(bytes: &[u8], he: u8) -> Option<bool> {
-    // AP advertisements use three bytes per supported MCS/NSS bandwidth
+    // Per IEEE 802.11be §9.4.2.313.4, APs always carry the <=80 MHz map plus optional 160 MHz (HE bits 3/4) and 320 MHz maps
     let wide = bytes.get(3)? & 2 != 0;
-    let maps = if he & 2 != 0 {
-        1
-    } else {
-        (usize::from(he & 4 != 0) + usize::from(he & 8 != 0) + usize::from(wide)).max(1)
-    };
+    let maps = 1 + usize::from(he & 0x18 != 0) + usize::from(wide);
     let tail = bytes.get(12 + 3 * maps..)?;
     if bytes.get(8)? & 8 == 0 {
         return tail.is_empty().then_some(wide);
@@ -128,4 +124,35 @@ fn ppe_fits(tail: &[u8], header: u32, nss_minus_one: u8, ru_mask: u16) -> bool {
     // Each indicated resource unit has two three-bit thresholds per stream
     let bits = header + 6 * (1 + u32::from(nss_minus_one)) * ru_mask.count_ones();
     usize::try_from(bits.div_ceil(8)) == Ok(tail.len())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn eht_capabilities(wide_320: bool, maps: usize) -> Vec<u8> {
+        let mut bytes = vec![0_u8; 12 + 3 * maps];
+        if let Some(slot) = bytes.first_mut() {
+            *slot = 108;
+        }
+        if wide_320 && let Some(slot) = bytes.get_mut(3) {
+            *slot = 2;
+        }
+        bytes
+    }
+
+    #[test]
+    fn eht_width_counts_maps_for_dual_band_and_multi_bw_aps() {
+        // Dual-band AP advertising 40 MHz in 2.4 GHz (he & 2), 160 MHz (he & 8), and 320 MHz (wide) => 3 maps
+        let three_maps = eht_capabilities(true, 3);
+        assert_eq!(eht_width(&three_maps, 2 | 4 | 8), Some(true));
+        // 160 MHz AP without HE 80 MHz bit set still carries <=80 MHz + 160 MHz => 2 maps
+        let two_maps = eht_capabilities(false, 2);
+        assert_eq!(eht_width(&two_maps, 8), Some(false));
+        assert_eq!(eht_width(&two_maps, 16), Some(false));
+        // 20/40/80 MHz AP carries 1 map
+        let one_map = eht_capabilities(false, 1);
+        assert_eq!(eht_width(&one_map, 2), Some(false));
+        assert_eq!(eht_width(&one_map, 0), Some(false));
+    }
 }

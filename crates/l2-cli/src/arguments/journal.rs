@@ -9,13 +9,14 @@ pub struct JournalArgs {
     #[arg(long,default_value_t=64,global=true,value_parser=clap::value_parser!(u32).range(1..))]
     pub cache_mib: u32,
     /// Per-record metadata read/allocation budget, adjustable for larger analyst plans
-    #[arg(long, default_value_t = 1_048_576, global = true)]
+    #[arg(long, default_value_t = 1_048_576, global = true, value_parser = super::value::positive_usize)]
     pub max_entry_bytes: usize,
     /// Maximum retained `TShark` report bytes loaded for integrity checks
     #[arg(
         long,
         default_value_t = l2_workbench::journal::DEFAULT_MAX_TOOL_REPORT_BYTES,
-        global = true
+        global = true,
+        value_parser = super::value::positive_usize
     )]
     pub max_tool_report_bytes: usize,
     #[arg(long, global = true)]
@@ -41,6 +42,7 @@ pub enum JournalCommand {
     Derive {
         #[arg(
             long,
+            value_parser = clap::value_parser!(u64).range(1..),
             conflicts_with = "hypothesis",
             required_unless_present = "hypothesis"
         )]
@@ -68,7 +70,7 @@ pub enum JournalCommand {
     /// Summarize evidence, active models, failures and unresolved assumptions
     Review {
         /// Choose text, JSON, or HTML report output
-        #[arg(long, default_value = "text", value_parser = super::value::output_format)]
+        #[arg(long, value_enum, default_value_t = OutputFormat::Text)]
         format: OutputFormat,
         #[arg(long)]
         limit: Option<u64>,

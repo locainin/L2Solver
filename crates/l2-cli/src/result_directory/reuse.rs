@@ -15,14 +15,18 @@ pub(super) fn reuse(
     reuse_with_source_observer(directory, identity, current_input, strict, job, |_| {})
 }
 
-pub(super) fn reuse_with_source_observer(
-    directory: &ResultDirectory,
+struct PreparedReuse<'a> {
+    prepared: &'a crate::publish::PreparedDirectoryReplacement,
+    manifest: &'a super::manifest::OwnedManifest,
+    receipt: &'a super::manifest::ResultReceipt,
+    manifest_identity: super::manifest::ManifestFileIdentity,
+}
+
+fn prepare_owned_reuse<'a>(
+    directory: &'a ResultDirectory,
     identity: &ResultIdentity,
-    current_input: Option<&Path>,
-    strict: bool,
     job: &Job,
-    mut observe: impl FnMut(usize),
-) -> Result<Option<ReusedResult>, Box<dyn Error>> {
+) -> Result<Option<PreparedReuse<'a>>, Box<dyn Error>> {
     job.check_cancelled()?;
     let (prepared, manifest, receipt, manifest_identity) = match &directory.state {
         DirectoryState::Missing => return Ok(None),
@@ -36,16 +40,37 @@ pub(super) fn reuse_with_source_observer(
             manifest,
             receipt,
             manifest_identity,
-        } => (prepared, manifest, receipt, *manifest_identity),
+        } => (prepared, manifest, receipt.as_ref(), *manifest_identity),
     };
-
     prepared.check_location()?;
     ensure_policy_matches(directory, identity, receipt)?;
+    Ok(Some(PreparedReuse {
+        prepared,
+        manifest,
+        receipt,
+        manifest_identity,
+    }))
+}
+
+pub(super) fn reuse_with_source_observer(
+    directory: &ResultDirectory,
+    identity: &ResultIdentity,
+    current_input: Option<&Path>,
+    strict: bool,
+    job: &Job,
+    mut observe: impl FnMut(usize),
+) -> Result<Option<ReusedResult>, Box<dyn Error>> {
+    let Some(PreparedReuse {
+        prepared,
+        manifest,
+        receipt,
+        manifest_identity,
+    }) = prepare_owned_reuse(directory, identity, job)?
+    else {
+        return Ok(None);
+    };
     if receipt.source_identity_sha256.is_none() {
-        return Err(actionable_conflict(
-            "source identity is unavailable; use --refresh or a different output",
-        )
-        .into());
+        return Err(actionable_conflict("source identity is unavailable").into());
     }
     verify_source(&identity.source, receipt, current_input, job, &mut observe)?;
 
@@ -60,23 +85,15 @@ pub(super) fn reuse_refinement(
     job: &Job,
     strong_source: impl FnOnce() -> Result<SourceIdentity, Box<dyn Error>>,
 ) -> Result<Option<ReusedResult>, Box<dyn Error>> {
-    job.check_cancelled()?;
-    let (prepared, manifest, receipt, manifest_identity) = match &directory.state {
-        DirectoryState::Missing => return Ok(None),
-        DirectoryState::Legacy { .. } => {
-            return Err(
-                actionable_conflict("legacy extraction has no reusable result receipt").into(),
-            );
-        }
-        DirectoryState::Owned {
-            prepared,
-            manifest,
-            receipt,
-            manifest_identity,
-        } => (prepared, manifest, receipt, *manifest_identity),
+    let Some(PreparedReuse {
+        prepared,
+        manifest,
+        receipt,
+        manifest_identity,
+    }) = prepare_owned_reuse(directory, identity, job)?
+    else {
+        return Ok(None);
     };
-    prepared.check_location()?;
-    ensure_policy_matches(directory, identity, receipt)?;
     if manifest.source_labels.len() != labels.len()
         || manifest
             .source_labels
@@ -92,10 +109,7 @@ pub(super) fn reuse_refinement(
     if receipt.source_identity_sha256.is_none()
         || matches!(identity.source, SourceIdentity::Unavailable)
     {
-        return Err(actionable_conflict(
-            "source identity is unavailable; use --refresh or a different output",
-        )
-        .into());
+        return Err(actionable_conflict("source identity is unavailable").into());
     }
     if !matches!(identity.source, SourceIdentity::Fast(_)) {
         return Err(invalid_source("refinement source hint is not a fast identity").into());

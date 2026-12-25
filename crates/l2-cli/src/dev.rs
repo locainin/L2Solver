@@ -41,7 +41,7 @@ fn read_json(path: &Path) -> Result<serde_json::Value, Box<dyn Error>> {
 fn decode(command: &DevDecodeCommand, output: &mut impl Write) -> Result<(), Box<dyn Error>> {
     match command {
         DevDecodeCommand::Ethernet { hex } => {
-            let bytes = decode_hex(hex)?;
+            let bytes = l2_cli::arguments::decode_hex(hex)?;
             let frame = l2_core::decode(&bytes)?;
             writeln!(output, "{frame:#?}")?;
         }
@@ -171,31 +171,4 @@ fn read_bounded(path: &Path) -> Result<Vec<u8>, Box<dyn Error>> {
         return Err("developer input exceeds 1 MiB".into());
     }
     Ok(bytes)
-}
-
-fn decode_hex(value: &str) -> Result<Vec<u8>, &'static str> {
-    // ASCII validation makes two-byte chunk boundaries unambiguous
-    if !value.len().is_multiple_of(2) || !value.bytes().all(|byte| byte.is_ascii_hexdigit()) {
-        return Err("hex input must contain an even number of ASCII hexadecimal digits");
-    }
-    value
-        .as_bytes()
-        .as_chunks::<2>()
-        .0
-        .iter()
-        .map(|&[high, low]| {
-            let high = hex_nibble(high)?;
-            let low = hex_nibble(low)?;
-            Ok((high << 4) | low)
-        })
-        .collect()
-}
-
-const fn hex_nibble(value: u8) -> Result<u8, &'static str> {
-    match value {
-        b'0'..=b'9' => Ok(value - b'0'),
-        b'a'..=b'f' => Ok(value - b'a' + 10),
-        b'A'..=b'F' => Ok(value - b'A' + 10),
-        _ => Err("hex input contains an invalid digit"),
-    }
 }

@@ -13,7 +13,7 @@ use std::{
     collections::VecDeque,
     io::{self, BufRead, IsTerminal, Read, Write},
     path::Path,
-    time::Duration,
+    time::{Duration, Instant},
 };
 
 const HELP: &[(&str, &str)] = &[
@@ -209,6 +209,32 @@ fn idle_limit(input: &io::Stdin) -> Result<Option<Duration>> {
     Ok(Some(Duration::from_secs(seconds)))
 }
 
+fn poll_ready_until(input: &io::Stdin, deadline: Instant) -> Result<bool> {
+    loop {
+        let Some(remaining) = deadline.checked_duration_since(Instant::now()) else {
+            return Ok(false);
+        };
+        let mut fds = [PollFd::new(input, PollFlags::IN)];
+        match poll(&mut fds, Some(&remaining.try_into()?)) {
+            Ok(0) => return Ok(false),
+            Ok(_) => return Ok(true),
+            Err(rustix::io::Errno::INTR) => {}
+            Err(error) => return Err(error.into()),
+        }
+    }
+}
+
+fn read_retrying_eintr(
+    mut read_once: impl FnMut() -> std::result::Result<usize, rustix::io::Errno>,
+) -> std::result::Result<usize, rustix::io::Errno> {
+    loop {
+        match read_once() {
+            Err(rustix::io::Errno::INTR) => {}
+            result => return result,
+        }
+    }
+}
+
 fn terminal_line(
     input: &io::Stdin,
     limit: Duration,
@@ -219,8 +245,8 @@ fn terminal_line(
         write!(output, "reports> ")?;
     }
     output.flush()?;
-    let mut fds = [PollFd::new(input, PollFlags::IN)];
-    if poll(&mut fds, Some(&limit.try_into()?))? == 0 {
+    let deadline = Instant::now() + limit;
+    if !poll_ready_until(input, deadline)? {
         // Discard unfinished input before returning control to the login shell
         tcflush(input, QueueSelector::IFlush)?;
         if machine {
@@ -235,7 +261,7 @@ fn terminal_line(
     }
     // A canonical read returns one line, including a partial line on Ctrl-D
     let mut bytes = [0; 4096];
-    let count = rustix::io::read(input, &mut bytes[..])?;
+    let count = read_retrying_eintr(|| rustix::io::read(input, &mut bytes[..]))?;
     // Linux discards excess bytes on long canonical lines. Never execute a
     // possibly truncated destination at the terminal buffer boundary
     if count == bytes.len() {
@@ -332,5 +358,25 @@ pub(super) fn browse(
         if let Err(error) = result {
             writeln!(output, "error {error}")?;
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn read_retrying_eintr_recovers_after_signal_interrupt() {
+        let mut attempts = 0_u8;
+        let result = read_retrying_eintr(|| {
+            attempts += 1;
+            if attempts < 3 {
+                Err(rustix::io::Errno::INTR)
+            } else {
+                Ok(5)
+            }
+        });
+        assert_eq!(result, Ok(5));
+        assert_eq!(attempts, 3);
     }
 }

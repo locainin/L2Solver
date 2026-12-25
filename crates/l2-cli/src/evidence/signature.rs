@@ -7,17 +7,26 @@ use std::{
 };
 use tempfile::NamedTempFile;
 
-fn command(key: &Path) -> Result<Command> {
-    // An absolute filename prevents OpenSSL from interpreting a key as a URI
-    input::regular_no_follow(key)?;
+const MAX_KEY_BYTES: u64 = 64 * 1024;
+
+fn command(key: &Path) -> Result<(Command, NamedTempFile)> {
+    // Snapshot the key through the O_NOFOLLOW descriptor so OpenSSL never follows a raced symlink
+    let mut key_bytes = Vec::new();
+    input::regular_no_follow(key)?
+        .take(MAX_KEY_BYTES + 1)
+        .read_to_end(&mut key_bytes)?;
+    if key_bytes.is_empty() || key_bytes.len() as u64 > MAX_KEY_BYTES {
+        return Err("invalid signing key size".into());
+    }
+    let key_file = snapshot(&key_bytes)?;
     let mut command = Command::new("openssl");
     command
         .args(["pkeyutl", "-rawin", "-inkey"])
-        .arg(key.canonicalize()?)
+        .arg(key_file.path())
         .args(["-passin", "pass:"])
         .stdin(Stdio::null())
         .stderr(Stdio::null());
-    Ok(command)
+    Ok((command, key_file))
 }
 
 fn snapshot(bytes: &[u8]) -> Result<NamedTempFile> {
@@ -29,10 +38,8 @@ fn snapshot(bytes: &[u8]) -> Result<NamedTempFile> {
 pub(super) fn sign(directory: &Path, bytes: &[u8], key: &Path, signature: &Path) -> Result<()> {
     let parent = super::external_parent(directory, signature)?;
     let manifest = snapshot(bytes)?;
-    let result = command(key)?
-        .args(["-sign", "-in"])
-        .arg(manifest.path())
-        .output()?;
+    let (mut cmd, _key_file) = command(key)?;
+    let result = cmd.args(["-sign", "-in"]).arg(manifest.path()).output()?;
     if !result.status.success() || result.stdout.is_empty() {
         return Err("OpenSSL signing failed".into());
     }
@@ -53,7 +60,8 @@ pub(super) fn verify(bytes: &[u8], key: &Path, signature: &Path) -> Result<()> {
     }
     let detached = snapshot(&data)?;
     let manifest = snapshot(bytes)?;
-    let status = command(key)?
+    let (mut cmd, _key_file) = command(key)?;
+    let status = cmd
         .args(["-verify", "-pubin", "-sigfile"])
         .arg(detached.path())
         .arg("-in")

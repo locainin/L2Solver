@@ -22,20 +22,26 @@ pub(super) struct RefinePolicy {
 
 impl RefinePolicy {
     pub(super) fn new(recovery: &RecoveryOptions, salvage: bool) -> Result<Self, Box<dyn Error>> {
-        let memory_limit = memory_budget(recovery.memory_limit)?;
-        let input_limit = (memory_limit / 4).clamp(1, MAX_ANALYSIS_FILE_BYTES);
+        let memory_limit = usize::try_from(recovery.memory_limit).unwrap_or(usize::MAX);
+        if memory_limit < 12 {
+            return Err(invalid_input(
+                "recovery memory limit is too small for file refinement",
+            ));
+        }
+        let total_input_limit = memory_limit / 4;
+        let per_file_limit = total_input_limit.clamp(1, MAX_ANALYSIS_FILE_BYTES);
         let output_limit = (memory_limit / 3).max(1);
         let stream_output_limit = usize::try_from(recovery.source_read_limit).unwrap_or(usize::MAX);
         Ok(Self {
             memory_limit,
             source_read_limit: recovery.source_read_limit,
-            total_input_limit: memory_limit / 4,
-            per_file_limit: input_limit,
-            case_blob_limit: (memory_limit / 3).max(1),
+            total_input_limit,
+            per_file_limit,
+            case_blob_limit: output_limit,
             // Disk-backed bytes have separate operation-wide limits from retained Case bytes
             stream_output_limit,
             stream_work_limit: stream_output_limit.saturating_mul(4),
-            analyzer: analyzer_options(recovery, salvage, input_limit, output_limit),
+            analyzer: analyzer_options(recovery, salvage, per_file_limit, output_limit),
         })
     }
 }
@@ -46,12 +52,11 @@ pub(super) fn analyzer_options(
     max_input_bytes: usize,
     max_total_output_bytes: usize,
 ) -> ArtifactAnalysisOptions {
+    let memory_limit = usize::try_from(recovery.memory_limit).unwrap_or(usize::MAX);
     let mut limits = AnalyzerLimits::default();
     limits.max_input_bytes = limits.max_input_bytes.min(max_input_bytes);
     limits.max_total_output_bytes = max_total_output_bytes.max(limits.max_input_bytes);
-    limits.max_total_work_bytes = usize::try_from(recovery.memory_limit)
-        .unwrap_or(usize::MAX)
-        .min(limits.max_total_work_bytes);
+    limits.max_total_work_bytes = memory_limit.min(limits.max_total_work_bytes);
     limits.max_signature_scan_bytes = limits
         .max_signature_scan_bytes
         .min(limits.max_input_bytes.saturating_mul(2));
@@ -68,13 +73,14 @@ pub(super) fn analyzer_options(
             limits.max_total_work_bytes = limits
                 .max_total_work_bytes
                 .max(512 * 1024 * 1024)
-                .min(usize::try_from(recovery.memory_limit).unwrap_or(usize::MAX));
-            limits.max_zip_expanded_bytes = limits
-                .max_zip_expanded_bytes
-                .max(128 * 1024 * 1024)
-                .min(max_total_output_bytes);
+                .min(memory_limit);
+            limits.max_zip_expanded_bytes = limits.max_zip_expanded_bytes.max(128 * 1024 * 1024);
         }
     }
+    // Clamp ZIP expansion uniformly across profiles so Deep is never smaller than Normal or Fast
+    limits.max_zip_expanded_bytes = limits
+        .max_zip_expanded_bytes
+        .min(limits.max_total_output_bytes);
     ArtifactAnalysisOptions {
         limits,
         recovery: if salvage {
@@ -85,12 +91,47 @@ pub(super) fn analyzer_options(
     }
 }
 
-pub(super) fn memory_budget(memory_limit: u64) -> Result<usize, Box<dyn Error>> {
-    let memory = usize::try_from(memory_limit).unwrap_or(usize::MAX);
-    if memory < 12 {
-        return Err(invalid_input(
-            "recovery memory limit is too small for file refinement",
-        ));
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn deep_profile_never_has_smaller_zip_expansion_limit_than_normal_or_fast()
+    -> Result<(), Box<dyn Error>> {
+        for memory_limit in [
+            12,
+            1024 * 1024,
+            32 * 1024 * 1024,
+            128 * 1024 * 1024,
+            512 * 1024 * 1024,
+        ] {
+            let policy_for = |profile| -> Result<RefinePolicy, Box<dyn Error>> {
+                RefinePolicy::new(
+                    &RecoveryOptions {
+                        profile,
+                        memory_limit,
+                        ..RecoveryOptions::default()
+                    },
+                    false,
+                )
+            };
+            let fast = policy_for(RecoveryProfile::Fast)?
+                .analyzer
+                .limits
+                .max_zip_expanded_bytes;
+            let normal = policy_for(RecoveryProfile::Normal)?
+                .analyzer
+                .limits
+                .max_zip_expanded_bytes;
+            let deep = policy_for(RecoveryProfile::Deep)?
+                .analyzer
+                .limits
+                .max_zip_expanded_bytes;
+            assert!(
+                fast <= normal && normal <= deep,
+                "limit inversion at memory_limit={memory_limit}: fast={fast} normal={normal} deep={deep}"
+            );
+        }
+        Ok(())
     }
-    Ok(memory)
 }

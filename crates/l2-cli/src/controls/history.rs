@@ -217,17 +217,17 @@ impl History {
             .chain([current])
             .map(|(metadata, rows)| {
                 delta = prior.replace(rows).map(|old| changes(rows, old));
+                let (mut complete, mut incomplete, mut conflicts) = (0_usize, 0_usize, 0_usize);
+                for row in rows.values() {
+                    complete += usize::from(row.disposition == "complete");
+                    incomplete += usize::from(row.disposition == "incomplete");
+                    conflicts += usize::from(row.status == "conflict");
+                }
                 Point {
                     metadata,
-                    complete: rows
-                        .values()
-                        .filter(|r| r.disposition == "complete")
-                        .count(),
-                    incomplete: rows
-                        .values()
-                        .filter(|r| r.disposition == "incomplete")
-                        .count(),
-                    conflicts: rows.values().filter(|r| r.status == "conflict").count(),
+                    complete,
+                    incomplete,
+                    conflicts,
                     policy_changes: delta.iter().flatten().filter_map(rule_change).collect(),
                     changed: delta.as_ref().map(Vec::len),
                     regressed: delta

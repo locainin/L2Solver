@@ -9,7 +9,7 @@ use std::{num::NonZeroUsize, path::PathBuf};
 #[derive(Clone, Debug, PartialEq, Eq, Args)]
 pub struct ExpandArgs {
     /// Evidence case containing the selected byte node
-    #[arg(value_name = "CASE", allow_hyphen_values = true)]
+    #[arg(value_name = "CASE")]
     pub case: PathBuf,
     /// Retained byte node to expand
     #[arg(long, value_parser = clap::value_parser!(u64).range(1..))]

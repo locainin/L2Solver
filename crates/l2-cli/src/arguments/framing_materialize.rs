@@ -11,7 +11,7 @@ use std::{num::NonZeroUsize, path::PathBuf};
 ))]
 pub struct MaterializeFramesArgs {
     /// Evidence case containing the selected TCP byte run
-    #[arg(value_name = "CASE", allow_hyphen_values = true)]
+    #[arg(value_name = "CASE")]
     pub case: PathBuf,
     /// Retained contiguous TCP byte run to frame
     #[arg(long, value_parser = clap::value_parser!(u64).range(1..))]

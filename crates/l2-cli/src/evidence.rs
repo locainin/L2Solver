@@ -103,7 +103,15 @@ fn measure(
     let mut hash = Sha256::new();
     let start = *remaining;
     // Keep opaque captures streaming. Only retain a bounded JSON candidate
-    let mut json = (!id.starts_with("capture:")).then(Vec::new);
+    let mut json = (!id.starts_with("capture:")).then(|| {
+        let hint = source
+            .metadata()
+            .ok()
+            .and_then(|meta| usize::try_from(meta.len()).ok())
+            .filter(|&len| len <= crate::output::MAX_SURVEY_JSON_BYTES)
+            .unwrap_or(0);
+        Vec::with_capacity(hint)
+    });
     let mut buffer = [0; 16384];
     loop {
         let count = source.read(&mut buffer)?;

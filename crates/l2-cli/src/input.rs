@@ -80,8 +80,11 @@ impl<R: Seek> Seek for InputFile<R> {
     }
 }
 
-#[cfg(feature = "workbench")]
 impl InputFile<File> {
+    /// Inspect filesystem metadata for the opened regular file
+    ///
+    /// # Errors
+    /// Returns an I/O error with the file path attached if inspecting metadata fails
     pub fn metadata(&self) -> io::Result<std::fs::Metadata> {
         with_path(&self.path, "inspect", self.inner.metadata())
     }

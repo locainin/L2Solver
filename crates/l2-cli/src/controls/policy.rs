@@ -33,7 +33,7 @@ pub(super) struct Exception {
     expires: NonZeroU64,
 }
 
-#[derive(Deserialize, Serialize, PartialEq, Eq)]
+#[derive(Clone, Copy, Deserialize, Serialize, PartialEq, Eq)]
 #[serde(rename_all = "snake_case")]
 enum Reason {
     PendingReview,
@@ -41,7 +41,7 @@ enum Reason {
     RecordsUnavailable,
 }
 
-#[derive(Deserialize, Serialize, PartialEq, Eq)]
+#[derive(Clone, Copy, Deserialize, Serialize, PartialEq, Eq)]
 #[serde(deny_unknown_fields)]
 pub(super) struct Decision {
     justification: Reason,

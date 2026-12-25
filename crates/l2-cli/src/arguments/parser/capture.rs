@@ -29,29 +29,7 @@ pub(super) enum CaptureCommand {
     Fields(crate::arguments::CaptureFieldsOptions),
     #[cfg(feature = "workbench")]
     /// Reconstruct a bounded TCP payload range while preserving gaps and conflicting bytes
-    TcpRange(CaptureTcpArgs),
-}
-
-#[cfg(feature = "workbench")]
-#[derive(Debug, Args)]
-pub(super) struct CaptureTcpArgs {
-    /// Capture path or - for standard input
-    #[arg(value_name = "CAPTURE")]
-    capture: PathBuf,
-    /// First included record; selects directed IP endpoints, ports, and capture/VLAN scope
-    #[arg(long, value_parser = value::capture_packet_index)]
-    packet: u32,
-    /// Inclusive last included record; omitted windows extend through end of capture
-    #[arg(long, value_parser = value::capture_packet_index)]
-    last_packet: Option<u32>,
-    /// Raw payload sequence origin; defaults to the selected packet's first payload byte
-    #[arg(long)]
-    sequence: Option<u32>,
-    /// Number of payload sequence positions, from 1 to 65535
-    #[arg(long, value_parser = value::byte_length)]
-    length: usize,
-    #[arg(long, default_value = "text", value_parser = value::compare_format)]
-    format: OutputFormat,
+    TcpRange(CaptureTcpOptions),
 }
 
 #[derive(Debug, Args)]
@@ -128,24 +106,17 @@ impl CaptureCommand {
                 }))
             }
             #[cfg(feature = "workbench")]
-            Self::TcpRange(arguments) => {
-                if arguments
+            Self::TcpRange(options) => {
+                if options
                     .last_packet
-                    .is_some_and(|last| last < arguments.packet)
+                    .is_some_and(|last| last < options.packet)
                 {
                     return Err(clap::Error::raw(
                         ErrorKind::ValueValidation,
                         "last packet must be at or after the selected first packet",
                     ));
                 }
-                Ok(Command::CaptureTcp(CaptureTcpOptions {
-                    capture: arguments.capture,
-                    packet: arguments.packet,
-                    last_packet: arguments.last_packet,
-                    sequence: arguments.sequence,
-                    length: arguments.length,
-                    format: arguments.format,
-                }))
+                Ok(Command::CaptureTcp(options))
             }
         }
     }

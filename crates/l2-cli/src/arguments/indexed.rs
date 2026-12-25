@@ -25,7 +25,7 @@ pub enum IndexedCommand {
     },
     /// Stream exact values shared by at least two distinct capture sources
     SharedGroups {
-        #[arg(long, requires = "after_key_hex")]
+        #[arg(long, value_parser = ["ip_address", "dns_question", "packet_bytes"], requires = "after_key_hex")]
         after_kind: Option<String>,
         #[arg(long, requires = "after_kind")]
         after_key_hex: Option<String>,

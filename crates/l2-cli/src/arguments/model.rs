@@ -1,8 +1,8 @@
 #[cfg(feature = "workbench")]
 use super::WorkbenchCommand;
-use clap::ValueEnum;
 #[cfg(feature = "workbench")]
-use clap::{Args, Subcommand};
+use clap::Subcommand;
+use clap::{ArgAction, Args, ValueEnum};
 use l2_audit::{AssessmentProfile, SourceLabelMap, SourceLabelMapError};
 use l2_capture::InterfaceId;
 #[cfg(feature = "workbench")]
@@ -11,7 +11,7 @@ use std::{path::PathBuf, time::Duration};
 
 pub use l2_audit::MAX_SOURCE_LABEL_BYTES;
 
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, ValueEnum)]
 pub enum OutputFormat {
     #[default]
     Text,
@@ -20,7 +20,7 @@ pub enum OutputFormat {
 }
 
 // Presentation choices never alter assessment or evidence state
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, ValueEnum)]
 pub enum ColorChoice {
     #[default]
     Auto,
@@ -69,12 +69,22 @@ pub enum SurveyInput {
 }
 
 // Report controls remain shared by wired and wireless assessment
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Debug, Default, PartialEq, Eq, Args)]
 pub struct ReportOptions {
+    /// Write the report to FILE instead of standard output
+    #[arg(long, value_name = "FILE")]
     pub output: Option<PathBuf>,
+    /// Set text report color: auto, always, or never
+    #[arg(long, value_enum, default_value_t = ColorChoice::Auto)]
     pub color: ColorChoice,
+    /// Increase report detail; repeat for more detail
+    #[arg(short = 'v', action = ArgAction::Count)]
     pub verbosity: u8,
+    /// Include packet references and the evidence index in text reports
+    #[arg(long)]
     pub evidence: bool,
+    /// Exit with status 4 when the assessment has confirmed findings
+    #[arg(long, alias = "ci")]
     pub fail_on_findings: bool,
 }
 
@@ -174,13 +184,24 @@ pub struct CaptureCompareOptions {
 
 #[cfg(feature = "workbench")]
 /// A directional TCP payload range within an explicit capture-record window
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, Args)]
 pub struct CaptureTcpOptions {
+    /// Capture path or - for standard input
+    #[arg(value_name = "CAPTURE")]
     pub capture: PathBuf,
+    /// First included record; selects directed IP endpoints, ports, and capture/VLAN scope
+    #[arg(long, value_parser = super::value::capture_packet_index)]
     pub packet: u32,
+    /// Inclusive last included record; omitted windows extend through end of capture
+    #[arg(long, value_parser = super::value::capture_packet_index)]
     pub last_packet: Option<u32>,
+    /// Raw payload sequence origin; defaults to the selected packet's first payload byte
+    #[arg(long)]
     pub sequence: Option<u32>,
+    /// Number of payload sequence positions, from 1 to 65535
+    #[arg(long, value_parser = super::value::byte_length)]
     pub length: usize,
+    #[arg(long, default_value = "text", value_parser = super::value::compare_format)]
     pub format: OutputFormat,
 }
 
@@ -200,12 +221,17 @@ pub fn valid_source_label(label: &str) -> bool {
 
 #[cfg(feature = "workbench")]
 /// Recover files and other complete byte objects from one capture
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, Args)]
 pub struct ExportOptions {
+    #[arg(value_name = "CAPTURE")]
     pub capture: PathBuf,
+    /// Write to DIRECTORY instead of CAPTURE.export; reuse matching owned results
+    #[arg(short, long, value_name = "DIRECTORY")]
     pub output: Option<PathBuf>,
-    /// Require optional `TShark` enrichment to finish before reporting success
+    /// Return status 3 if `TShark` enrichment is missing, skipped, or incomplete
+    #[arg(long)]
     pub require_tshark: bool,
+    #[command(flatten)]
     pub recovery: RecoveryOptions,
 }
 
@@ -487,7 +513,7 @@ pub enum Operations {
         file: PathBuf,
         #[arg(long)]
         previous: Option<PathBuf>,
-        #[arg(long,default_value="json",value_parser=super::value::output_format)]
+        #[arg(long, value_enum, default_value_t = OutputFormat::Json)]
         format: OutputFormat,
     },
     /// Show the installed version and optional build features

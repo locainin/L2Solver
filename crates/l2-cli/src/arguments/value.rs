@@ -1,4 +1,4 @@
-use super::model::{ColorChoice, LiveLimit, OutputFormat, SourceMapping};
+use super::model::{LiveLimit, OutputFormat, SourceMapping};
 use l2_audit::AssessmentProfile;
 use std::time::Duration;
 
@@ -21,12 +21,19 @@ const BYTE_UNITS: &[(&str, u64)] = &[
 ];
 
 #[cfg(feature = "workbench")]
+pub(super) fn positive_usize(value: &str) -> Result<usize, String> {
+    value
+        .parse::<std::num::NonZeroUsize>()
+        .map(std::num::NonZeroUsize::get)
+        .map_err(|_| String::from("value must be a positive integer"))
+}
+
+#[cfg(feature = "workbench")]
 pub(super) fn nonzero_jobs(value: &str) -> Result<usize, String> {
     value
-        .parse::<usize>()
-        .ok()
-        .filter(|count| *count > 0)
-        .ok_or_else(|| String::from("worker count must be a positive integer"))
+        .parse::<std::num::NonZeroUsize>()
+        .map(std::num::NonZeroUsize::get)
+        .map_err(|_| String::from("worker count must be a positive integer"))
 }
 
 #[cfg(feature = "workbench")]
@@ -47,23 +54,13 @@ pub fn parse_byte_size(value: &str) -> Result<u64, String> {
     let count = digits
         .parse::<u64>()
         .map_err(|_| String::from("byte size is too large"))?;
-    let unit = unit.to_ascii_lowercase();
     let multiplier = BYTE_UNITS
         .iter()
-        .find_map(|(suffix, multiplier)| (*suffix == unit).then_some(*multiplier))
+        .find_map(|(suffix, multiplier)| suffix.eq_ignore_ascii_case(unit).then_some(*multiplier))
         .ok_or_else(|| String::from("byte size unit must be B, KB/MB/GB/TB, or KiB/MiB/GiB/TiB"))?;
     count
         .checked_mul(multiplier)
         .ok_or_else(|| String::from("byte size is too large"))
-}
-
-pub(super) fn output_format(value: &str) -> Result<OutputFormat, String> {
-    match value {
-        "text" => Ok(OutputFormat::Text),
-        "json" => Ok(OutputFormat::Json),
-        "html" => Ok(OutputFormat::Html),
-        _ => Err(String::from("format must be text, json, or html")),
-    }
 }
 
 pub(super) fn compare_format(value: &str) -> Result<OutputFormat, String> {
@@ -103,23 +100,34 @@ pub(super) fn byte_length(value: &str) -> Result<usize, String> {
         .ok_or_else(|| String::from("byte length must be from 1 to 65535"))
 }
 
-pub(super) fn xor_key(value: &str) -> Result<Vec<u8>, String> {
+/// Decode an even-length ASCII hexadecimal string into raw bytes
+///
+/// # Errors
+/// Returns an error if the length is odd or any byte is not an ASCII hex digit
+pub fn decode_hex(value: &str) -> Result<Vec<u8>, &'static str> {
     let bytes = value.as_bytes();
-    if bytes.is_empty() || !bytes.len().is_multiple_of(2) {
+    if !bytes.len().is_multiple_of(2) {
+        return Err("hex input must contain an even number of ASCII hexadecimal digits");
+    }
+    let mut output = Vec::with_capacity(bytes.len() / 2);
+    for &[high, low] in bytes.as_chunks::<2>().0 {
+        let high = hex_nibble(high).ok_or("hex input contains an invalid digit")?;
+        let low = hex_nibble(low).ok_or("hex input contains an invalid digit")?;
+        output.push((high << 4) | low);
+    }
+    Ok(output)
+}
+
+pub(super) fn xor_key(value: &str) -> Result<Vec<u8>, String> {
+    if value.is_empty() || !value.len().is_multiple_of(2) {
         return Err(String::from(
             "XOR key must be nonempty even-length hexadecimal",
         ));
     }
-    if bytes.len() > crate::byte_compare::MAX_XOR_KEY_BYTES * 2 {
+    if value.len() > crate::byte_compare::MAX_XOR_KEY_BYTES * 2 {
         return Err(String::from("XOR key must contain at most 256 bytes"));
     }
-    let mut key = Vec::with_capacity(bytes.len() / 2);
-    for &[high, low] in bytes.as_chunks::<2>().0 {
-        let high = hex_nibble(high).ok_or_else(|| String::from(INVALID_XOR_HEX))?;
-        let low = hex_nibble(low).ok_or_else(|| String::from(INVALID_XOR_HEX))?;
-        key.push((high << 4) | low);
-    }
-    Ok(key)
+    decode_hex(value).map_err(|_| String::from(INVALID_XOR_HEX))
 }
 
 const fn hex_nibble(value: u8) -> Option<u8> {
@@ -128,15 +136,6 @@ const fn hex_nibble(value: u8) -> Option<u8> {
         b'a'..=b'f' => Some(value - b'a' + 10),
         b'A'..=b'F' => Some(value - b'A' + 10),
         _ => None,
-    }
-}
-
-pub(super) fn color(value: &str) -> Result<ColorChoice, String> {
-    match value {
-        "auto" => Ok(ColorChoice::Auto),
-        "always" => Ok(ColorChoice::Always),
-        "never" => Ok(ColorChoice::Never),
-        _ => Err(String::from("color must be auto, always, or never")),
     }
 }
 
@@ -187,11 +186,7 @@ pub(super) fn source_mapping(value: &str) -> Result<SourceMapping, String> {
     let (section, index) = capture_source
         .split_once(':')
         .ok_or_else(|| String::from("source mapping must use SECTION:INDEX=LABEL"))?;
-    if !super::model::valid_source_label(label) {
-        return Err(String::from(
-            "source label must use 1 to 64 ASCII letters, digits, '.', '_', ':', '/', or '-'",
-        ));
-    }
+    let label = source_label(label)?;
     Ok(SourceMapping {
         section: section
             .parse()
@@ -199,7 +194,7 @@ pub(super) fn source_mapping(value: &str) -> Result<SourceMapping, String> {
         index: index
             .parse()
             .map_err(|_| String::from("source index must be a u32"))?,
-        label: label.to_owned(),
+        label,
     })
 }
 

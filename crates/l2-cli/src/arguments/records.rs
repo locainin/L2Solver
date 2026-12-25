@@ -95,7 +95,7 @@ fn set_once<T>(slot: &mut Option<T>, value: T, name: &str) -> Result<(), String>
 #[derive(Clone, Debug, PartialEq, Eq, Args)]
 pub struct RecordsArgs {
     /// Evidence case containing the selected byte nodes
-    #[arg(value_name = "CASE", allow_hyphen_values = true)]
+    #[arg(value_name = "CASE")]
     pub case: PathBuf,
     /// Retained byte node to parse, repeat in source order
     #[arg(long = "node", required = true, value_parser = clap::value_parser!(u64).range(1..))]

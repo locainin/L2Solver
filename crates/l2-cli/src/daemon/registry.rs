@@ -1,6 +1,8 @@
 //! Version one serves only precomputed responses and pinned report bytes
 
-use super::{Endpoint, Envelope, MAX_SURVEY_JSON_BYTES, StopSignal, retry, send, snapshot};
+use super::{
+    Endpoint, Envelope, MAX_SURVEY_JSON_BYTES, StopSignal, read_until_eof, retry, send, snapshot,
+};
 use crate::arguments::reports::{Access, Publication};
 use rustix::{event::PollFlags, net::sockopt::socket_peercred, process::geteuid};
 use serde::{Deserialize, Serialize};
@@ -8,7 +10,7 @@ use sha2::{Digest, Sha256};
 use std::{
     collections::BTreeMap,
     error::Error,
-    io::{self, Read, Write},
+    io::{self, Write},
     os::unix::net::UnixStream,
     path::Path,
     sync::{
@@ -103,10 +105,7 @@ pub(super) fn digest(bytes: &[u8]) -> String {
 }
 
 pub(super) fn valid_id(id: &str) -> bool {
-    id.len() == 64
-        && id
-            .bytes()
-            .all(|b| b.is_ascii_hexdigit() && !b.is_ascii_uppercase())
+    crate::safe_filename::is_lowercase_sha256(id)
 }
 
 impl Metadata {
@@ -276,17 +275,7 @@ impl Registry {
         stream.set_nonblocking(true)?;
         // A full buffer cannot be a valid request. Require EOF to reject suffixes
         let mut buffer = [0; 96];
-        let mut used = 0;
-        while used < buffer.len() {
-            let tail = buffer.split_at_mut(used).1;
-            let count = retry(stream, PollFlags::IN, Some(stop), deadline, || {
-                (&*stream).read(tail)
-            })?;
-            if count == 0 {
-                break;
-            }
-            used += count;
-        }
+        let used = read_until_eof(stream, &mut buffer, stop, deadline)?;
         let Some(command) = std::str::from_utf8(buffer.split_at(used).0)
             .ok()
             .and_then(|line| line.strip_prefix(PREFIX)?.strip_suffix('\n'))

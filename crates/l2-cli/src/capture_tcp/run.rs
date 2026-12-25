@@ -28,11 +28,17 @@ pub fn run(options: &CaptureTcpOptions, output: &mut impl Write) -> Result<bool,
 }
 
 fn collect(options: &CaptureTcpOptions) -> Result<CaptureTcpReport, Box<dyn Error>> {
-    let mut capture = CaptureSource::new(input::capture(&options.capture)?)?;
+    let mut capture = CaptureSource::new(input::capture(&options.capture)?)
+        .map_err(|error| input::capture_error(&options.capture, error))?;
     let mut packet_index = 0_u32;
     let mut selection = None;
-    while let Some(packet) = capture.next_packet()? {
-        packet_index += 1;
+    while let Some(packet) = capture
+        .next_packet()
+        .map_err(|error| input::capture_error(&options.capture, error))?
+    {
+        packet_index = packet_index
+            .checked_add(1)
+            .ok_or("capture exceeds the supported packet index range")?;
         if packet_index < options.packet
             || options.last_packet.is_some_and(|last| packet_index > last)
         {

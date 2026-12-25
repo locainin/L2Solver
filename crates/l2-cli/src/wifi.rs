@@ -2,7 +2,7 @@
 
 use crate::{
     arguments::{ColorChoice, OutputFormat, ReportOptions, SurveyInput, WifiOptions},
-    bounded_json, html_report, input,
+    bounded_json, input,
     outcome::AssessmentOutcome,
     wifi_report::{Summary, collection_complete, count_status, render, render_json},
 };
@@ -22,7 +22,8 @@ pub fn run(
     let source = source_label(&options.input);
     match &options.input {
         SurveyInput::File(path) => {
-            let mut link = ReplayLink::new(input::capture(path)?)?;
+            let mut link = ReplayLink::new(input::capture(path)?)
+                .map_err(|error| input::capture_error(path, error))?;
             survey(
                 &mut link,
                 &policy,
@@ -31,6 +32,7 @@ pub fn run(
                 &source,
                 output,
             )
+            .map_err(|error| input::boxed_capture_error(path, error))
         }
         SurveyInput::Live { interface, limit } => live(
             interface,
@@ -132,37 +134,34 @@ fn finish(
             .any(|finding| finding.verdict() == wifi_audit::Verdict::Fail),
     };
     // Semantic status is fixed before a downstream reader can close the output pipe
-    (|| -> Result<(), Box<dyn Error>> {
-        match options.format {
-            OutputFormat::Text => render(
-                output,
-                summary,
-                inventory,
-                &assessment,
-                options.report_options,
-                options.source,
-                complete,
-            ),
-            OutputFormat::Json => render_json(output, summary, inventory, &assessment, complete),
-            OutputFormat::Html => {
-                // Terminal color sequences must never enter the HTML source
-                let mut text = Vec::new();
-                let mut html_options = options.report_options.clone();
-                html_options.color = ColorChoice::Never;
+    match options.format {
+        OutputFormat::Text => render(
+            output,
+            summary,
+            inventory,
+            &assessment,
+            options.report_options,
+            options.source,
+            complete,
+        )?,
+        OutputFormat::Json => render_json(output, summary, inventory, &assessment, complete)?,
+        OutputFormat::Html => {
+            // Terminal color sequences must never enter the HTML source
+            let mut html_options = options.report_options.clone();
+            html_options.color = ColorChoice::Never;
+            crate::survey::write_html_from_text(output, |text| {
                 render(
-                    &mut text,
+                    text,
                     summary,
                     inventory,
                     &assessment,
                     &html_options,
                     options.source,
                     complete,
-                )?;
-                html_report::write(output, &String::from_utf8(text)?)?;
-                Ok(())
-            }
+                )
+            })?;
         }
-    })()?;
+    }
     Ok(outcome)
 }
 

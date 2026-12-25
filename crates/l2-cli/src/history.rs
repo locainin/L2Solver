@@ -119,6 +119,7 @@ impl Recorder<'_> {
         frame: &CapturedFrame,
         is_isl: bool,
         envelope: Option<&l2_codecs::passive::link::NetworkEnvelope<'_>>,
+        lldp: Option<&l2_codecs::LldpFrame<'_>>,
     ) -> (bool, bool) {
         let fields = if is_isl {
             l2_codecs::review::fields(frame.metadata().link_type(), frame.bytes())
@@ -133,7 +134,7 @@ impl Recorder<'_> {
             for event in self
                 .totals
                 .changes
-                .observe(frame, ethernet, &fields)
+                .observe(frame, ethernet, &fields, lldp)
                 .into_iter()
                 .flatten()
             {
@@ -189,14 +190,22 @@ impl Recorder<'_> {
         let is_isl =
             link == l2_capture::LinkType::Ethernet && l2_codecs::isl::has_isl_prefix(frame.bytes());
         let envelope = l2_codecs::passive::link::decode_network_frame(link, frame.bytes());
-        let (tree_decoded, eap_decoded) = self.project(frame, is_isl, envelope.as_ref());
+        let lldp = envelope
+            .as_ref()
+            .and_then(l2_codecs::passive::link::NetworkEnvelope::ethernet)
+            .filter(|ethernet| ethernet.field == l2_core::FrameField::EtherType(0x88cc))
+            .and_then(|ethernet| l2_codecs::decode_lldp(ethernet.payload).ok());
+        let (tree_decoded, eap_decoded) =
+            self.project(frame, is_isl, envelope.as_ref(), lldp.as_ref());
         let Some(ethernet) = envelope
             .as_ref()
             .and_then(l2_codecs::passive::link::NetworkEnvelope::ethernet)
         else {
             return;
         };
-        let Some(observation) = events::classify(frame, ethernet, self, tree_decoded) else {
+        let Some(observation) =
+            events::classify(frame, ethernet, self, tree_decoded, lldp.as_ref())
+        else {
             return;
         };
         if let Some(bin) = &mut self.bin {
@@ -226,11 +235,15 @@ pub fn run(path: &Path, window_ms: u64, output: &mut impl Write) -> Result<bool,
     if path == Path::new("-") {
         return Err("history requires a saved capture file".into());
     }
-    let mut source = CaptureSource::new(input::capture(path)?)?;
+    let mut source = CaptureSource::new(input::capture(path)?)
+        .map_err(|error| input::capture_error(path, error))?;
     let mut timeline = Timeline::default();
     let mut summary = Summary::default();
     let width = i128::from(window_ms) * 1_000_000;
-    while let Some(frame) = source.next_packet()? {
+    while let Some(frame) = source
+        .next_packet()
+        .map_err(|error| input::capture_error(path, error))?
+    {
         let time = frame.metadata().timestamp().map(replay_time::nanoseconds);
         let bin = timeline.record(time, width, &mut summary);
         Recorder {

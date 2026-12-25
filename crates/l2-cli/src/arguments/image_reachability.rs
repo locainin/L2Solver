@@ -75,7 +75,7 @@ impl ImageConnectivity {
 #[derive(Clone, Debug, PartialEq, Eq, Args)]
 pub struct ImageReachabilityArgs {
     /// Evidence case containing the selected PNG byte node
-    #[arg(value_name = "CASE", allow_hyphen_values = true)]
+    #[arg(value_name = "CASE")]
     pub case: PathBuf,
     /// Retained PNG byte node supplied to the decoder
     #[arg(long, value_parser = clap::value_parser!(u64).range(1..))]

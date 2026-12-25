@@ -1,6 +1,5 @@
-use crate::output::BoundedWriter;
 use l2_workbench::job::cache::SourceIdentity;
-use l2_workbench::job::{JobSnapshot, MemoryBudget, MemoryClass};
+use l2_workbench::job::{JobSnapshot, MemoryBudget};
 use serde::{Deserialize, Deserializer, de};
 use std::{error::Error, fmt, io, marker::PhantomData};
 
@@ -22,7 +21,6 @@ const MAX_JOB_SNAPSHOT_DEPTH: usize = 8;
 const MAX_JOB_SNAPSHOT_STRING_BYTES: usize = 4 * 1024;
 const MAX_JOB_SNAPSHOT_TOTAL_STRING_BYTES: usize = 128 * 1024;
 const MAX_JOB_SNAPSHOT_ENCODED_BYTES: usize = 1024 * 1024;
-const JSON_VALUE_MEMORY_PER_NODE: usize = 256;
 const MAX_FILE_NAME_BYTES: usize = 255;
 const MAX_SOURCE_ID_BYTES: usize = 7 + 64;
 
@@ -452,54 +450,279 @@ where
 
 pub(super) fn job_snapshot_fits(
     snapshot: &JobSnapshot,
-    memory: Option<&MemoryBudget>,
+    _memory: Option<&MemoryBudget>,
 ) -> Result<bool, Box<dyn Error>> {
-    let mut counter =
-        BoundedWriter::named(io::sink(), MAX_JOB_SNAPSHOT_ENCODED_BYTES, "job snapshot");
-    if let Err(error) = serde_json::to_writer(&mut counter, snapshot) {
-        // The sink cannot fail, so an I/O error means the encoding limit was reached
-        return if error.is_io() {
-            Ok(false)
-        } else {
-            Err(error.into())
-        };
+    // Stream serialized JSON directly into a zero-alloc structural and byte counter
+    let mut counter = JsonBudgetWriter::new(JOB_SNAPSHOT_LIMITS, MAX_JOB_SNAPSHOT_ENCODED_BYTES);
+    match serde_json::to_writer(&mut counter, snapshot) {
+        Ok(()) => Ok(!counter.limit_reached),
+        Err(error) if error.is_io() && counter.limit_reached => Ok(false),
+        Err(error) => Err(error.into()),
     }
-    let encoded_bytes = counter.written();
-    // JSON needs at least two encoded bytes per node, including its separators
-    let nodes = (encoded_bytes / 2 + 1).min(MAX_JOB_SNAPSHOT_NODES);
-    // Cover map and array slots, string allocations, and the encoded buffer
-    let charge = encoded_bytes
-        + nodes * JSON_VALUE_MEMORY_PER_NODE
-        + encoded_bytes.min(MAX_JOB_SNAPSHOT_TOTAL_STRING_BYTES);
-    let charge_bytes = u64::try_from(charge)?;
-    let mut lease = memory
-        .map(|budget| budget.try_reserve(MemoryClass::Publication, charge_bytes))
-        .transpose()?;
-    let mut bytes = Vec::new();
-    bytes
-        .try_reserve_exact(encoded_bytes)
-        .map_err(io::Error::other)?;
-    if let Some(lease) = &mut lease {
-        lease.try_resize(u64::try_from(charge + bytes.capacity() - encoded_bytes)?)?;
-    }
-    {
-        let mut writer = BoundedWriter::named(&mut bytes, encoded_bytes, "job snapshot");
-        serde_json::to_writer(&mut writer, snapshot)?;
-        if writer.written() != encoded_bytes {
-            return Err(io::Error::other("job snapshot encoding changed during validation").into());
+}
+
+#[derive(Clone, Copy)]
+enum ContainerState {
+    Array { items: usize, expect_value: bool },
+    Object { items: usize, expect_key: bool },
+}
+
+enum StringState {
+    Outside,
+    Inside {
+        len: usize,
+        escaped: bool,
+        unicode_digits: u8,
+        unicode_value: u16,
+        pending_high_surrogate: bool,
+    },
+}
+
+struct JsonBudgetWriter {
+    limits: ValueLimits,
+    max_encoded_bytes: usize,
+    encoded_bytes: usize,
+    nodes: usize,
+    string_bytes: usize,
+    limit_reached: bool,
+    in_primitive: bool,
+    string: StringState,
+    stack: [ContainerState; MAX_JOB_SNAPSHOT_DEPTH + 1],
+    depth: usize,
+}
+
+impl JsonBudgetWriter {
+    const fn new(limits: ValueLimits, max_encoded_bytes: usize) -> Self {
+        Self {
+            limits,
+            max_encoded_bytes,
+            encoded_bytes: 0,
+            nodes: 0,
+            string_bytes: 0,
+            limit_reached: false,
+            in_primitive: false,
+            string: StringState::Outside,
+            stack: [ContainerState::Array {
+                items: 0,
+                expect_value: false,
+            }; MAX_JOB_SNAPSHOT_DEPTH + 1],
+            depth: 0,
         }
     }
-    let mut deserializer = serde_json::Deserializer::from_slice(&bytes);
-    let mut budget = ValueBudget::new(JOB_SNAPSHOT_LIMITS);
-    match (BoundedValueSeed {
-        budget: &mut budget,
-        depth: 0,
-    })
-    .deserialize(&mut deserializer)
-    {
-        Ok(_) => Ok(true),
-        Err(_) if budget.limit_reached => Ok(false),
-        Err(error) => Err(error.into()),
+
+    fn fail_limit(&mut self) -> io::Error {
+        self.limit_reached = true;
+        io::Error::other("job snapshot budget exceeded")
+    }
+
+    fn record_node(&mut self) -> io::Result<()> {
+        if self.depth > self.limits.depth {
+            return Err(self.fail_limit());
+        }
+        let Some(nodes) = self.nodes.checked_add(1) else {
+            return Err(self.fail_limit());
+        };
+        if nodes > self.limits.nodes {
+            return Err(self.fail_limit());
+        }
+        self.nodes = nodes;
+        Ok(())
+    }
+
+    fn record_string(&mut self, length: usize) -> io::Result<()> {
+        self.record_node()?;
+        if length > self.limits.string_bytes {
+            return Err(self.fail_limit());
+        }
+        let Some(total) = self.string_bytes.checked_add(length) else {
+            return Err(self.fail_limit());
+        };
+        if total > self.limits.total_string_bytes {
+            return Err(self.fail_limit());
+        }
+        self.string_bytes = total;
+        Ok(())
+    }
+
+    fn record_item_start(&mut self) -> io::Result<()> {
+        let Some(top) = self
+            .depth
+            .checked_sub(1)
+            .and_then(|i| self.stack.get_mut(i))
+        else {
+            return Ok(());
+        };
+        match top {
+            ContainerState::Array {
+                items,
+                expect_value,
+            } if *expect_value => {
+                *expect_value = false;
+                *items += 1;
+                if *items > self.limits.items {
+                    return Err(self.fail_limit());
+                }
+            }
+            ContainerState::Object { items, expect_key } if *expect_key => {
+                *expect_key = false;
+                *items += 1;
+                if *items > self.limits.items {
+                    return Err(self.fail_limit());
+                }
+            }
+            _ => {}
+        }
+        Ok(())
+    }
+
+    fn push_container(&mut self, container: ContainerState) -> io::Result<()> {
+        self.record_item_start()?;
+        self.record_node()?;
+        let Some(slot) = self.stack.get_mut(self.depth) else {
+            return Err(self.fail_limit());
+        };
+        *slot = container;
+        self.depth += 1;
+        Ok(())
+    }
+
+    fn feed_string_byte(&mut self, byte: u8) -> io::Result<()> {
+        let StringState::Inside {
+            ref mut len,
+            ref mut escaped,
+            ref mut unicode_digits,
+            ref mut unicode_value,
+            ref mut pending_high_surrogate,
+        } = self.string
+        else {
+            return Ok(());
+        };
+        if *unicode_digits > 0 {
+            let nibble = match byte {
+                b'0'..=b'9' => u16::from(byte - b'0'),
+                b'a'..=b'f' => u16::from(byte - b'a' + 10),
+                b'A'..=b'F' => u16::from(byte - b'A' + 10),
+                _ => return Err(io::Error::new(io::ErrorKind::InvalidData, "invalid hex")),
+            };
+            *unicode_value = (*unicode_value << 4) | nibble;
+            *unicode_digits -= 1;
+            if *unicode_digits == 0 {
+                let code = *unicode_value;
+                if *pending_high_surrogate {
+                    *pending_high_surrogate = false;
+                    *len += 4;
+                } else if (0xD800..=0xDBFF).contains(&code) {
+                    *pending_high_surrogate = true;
+                } else if code <= 0x7F {
+                    *len += 1;
+                } else if code <= 0x7FF {
+                    *len += 2;
+                } else {
+                    *len += 3;
+                }
+            }
+            return Ok(());
+        }
+        if *escaped {
+            *escaped = false;
+            if byte == b'u' {
+                *unicode_digits = 4;
+                *unicode_value = 0;
+            } else {
+                *len += 1;
+            }
+            return Ok(());
+        }
+        match byte {
+            b'\\' => *escaped = true,
+            b'"' => {
+                let string_len = *len;
+                self.string = StringState::Outside;
+                self.record_string(string_len)?;
+            }
+            _ => *len += 1,
+        }
+        Ok(())
+    }
+
+    fn feed_byte(&mut self, byte: u8) -> io::Result<()> {
+        if matches!(self.string, StringState::Inside { .. }) {
+            return self.feed_string_byte(byte);
+        }
+        match byte {
+            b'"' => {
+                self.in_primitive = false;
+                self.record_item_start()?;
+                self.string = StringState::Inside {
+                    len: 0,
+                    escaped: false,
+                    unicode_digits: 0,
+                    unicode_value: 0,
+                    pending_high_surrogate: false,
+                };
+            }
+            b'{' => {
+                self.in_primitive = false;
+                self.push_container(ContainerState::Object {
+                    items: 0,
+                    expect_key: true,
+                })?;
+            }
+            b'[' => {
+                self.in_primitive = false;
+                self.push_container(ContainerState::Array {
+                    items: 0,
+                    expect_value: true,
+                })?;
+            }
+            b'}' | b']' => {
+                self.in_primitive = false;
+                self.depth = self.depth.saturating_sub(1);
+            }
+            b',' => {
+                self.in_primitive = false;
+                if let Some(top) = self
+                    .depth
+                    .checked_sub(1)
+                    .and_then(|i| self.stack.get_mut(i))
+                {
+                    match top {
+                        ContainerState::Array { expect_value, .. } => *expect_value = true,
+                        ContainerState::Object { expect_key, .. } => *expect_key = true,
+                    }
+                }
+            }
+            b':' | b' ' | b'\n' | b'\r' | b'\t' => {
+                self.in_primitive = false;
+            }
+            _ if !self.in_primitive => {
+                self.in_primitive = true;
+                self.record_item_start()?;
+                self.record_node()?;
+            }
+            _ => {}
+        }
+        Ok(())
+    }
+}
+
+impl io::Write for JsonBudgetWriter {
+    fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+        let Some(next) = self.encoded_bytes.checked_add(buf.len()) else {
+            return Err(self.fail_limit());
+        };
+        if next > self.max_encoded_bytes {
+            return Err(self.fail_limit());
+        }
+        self.encoded_bytes = next;
+        for &byte in buf {
+            self.feed_byte(byte)?;
+        }
+        Ok(buf.len())
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        Ok(())
     }
 }
 
@@ -518,20 +741,44 @@ where
     .deserialize(deserializer)
 }
 
-pub(super) fn deserialize_artifacts<'de, D, T>(deserializer: D) -> Result<Vec<T>, D::Error>
+pub(super) fn deserialize_limited_seq<'de, D, T, const MAXIMUM: usize>(
+    deserializer: D,
+) -> Result<Vec<T>, D::Error>
 where
     D: Deserializer<'de>,
     T: Deserialize<'de>,
 {
-    deserialize_sequence::<D, T, { super::manifest::MAX_RESULT_ARTIFACTS }>(deserializer)
+    LimitedSequence::<T, MAXIMUM>::deserialize(deserializer).map(|sequence| sequence.0)
 }
 
-pub(super) fn deserialize_output_stamps<'de, D, T>(deserializer: D) -> Result<Vec<T>, D::Error>
+pub(super) fn deserialize_optional_seq<'de, D, T, const MAXIMUM: usize>(
+    deserializer: D,
+) -> Result<Option<Vec<T>>, D::Error>
 where
     D: Deserializer<'de>,
     T: Deserialize<'de>,
 {
-    deserialize_sequence::<D, T, { super::manifest::MAX_RESULT_OUTPUT_STAMPS }>(deserializer)
+    Option::<LimitedSequence<T, MAXIMUM>>::deserialize(deserializer)
+        .map(|items| items.map(|items| items.0))
+}
+
+pub(super) fn deserialize_limited_string<'de, D, const MAXIMUM: usize>(
+    deserializer: D,
+) -> Result<String, D::Error>
+where
+    D: Deserializer<'de>,
+{
+    LimitedString::<MAXIMUM>::deserialize(deserializer).map(|value| value.0)
+}
+
+pub(super) fn deserialize_optional_limited_string<'de, D, const MAXIMUM: usize>(
+    deserializer: D,
+) -> Result<Option<String>, D::Error>
+where
+    D: Deserializer<'de>,
+{
+    Option::<LimitedString<MAXIMUM>>::deserialize(deserializer)
+        .map(|value| value.map(|value| value.0))
 }
 
 pub(super) fn deserialize_source_digests<'de, D>(
@@ -553,38 +800,18 @@ where
         .collect()
 }
 
-pub(super) fn deserialize_optional_sources<'de, D, T>(
-    deserializer: D,
-) -> Result<Option<Vec<T>>, D::Error>
-where
-    D: Deserializer<'de>,
-    T: Deserialize<'de>,
-{
-    Option::<LimitedSequence<T, { super::manifest::MAX_RESULT_SOURCES }>>::deserialize(deserializer)
-        .map(|sources| sources.map(|sources| sources.0))
-}
-
 pub(super) fn deserialize_file_name<'de, D>(deserializer: D) -> Result<String, D::Error>
 where
     D: Deserializer<'de>,
 {
-    LimitedString::<MAX_FILE_NAME_BYTES>::deserialize(deserializer).map(|file| file.0)
+    deserialize_limited_string::<D, MAX_FILE_NAME_BYTES>(deserializer)
 }
 
 pub(super) fn deserialize_source_id<'de, D>(deserializer: D) -> Result<String, D::Error>
 where
     D: Deserializer<'de>,
 {
-    LimitedString::<MAX_SOURCE_ID_BYTES>::deserialize(deserializer).map(|source| source.0)
-}
-
-pub(super) fn deserialize_optional_source_label<'de, D>(
-    deserializer: D,
-) -> Result<Option<String>, D::Error>
-where
-    D: Deserializer<'de>,
-{
-    Option::<LimitedString<1024>>::deserialize(deserializer).map(|label| label.map(|label| label.0))
+    deserialize_limited_string::<D, MAX_SOURCE_ID_BYTES>(deserializer)
 }
 
 pub(super) fn deserialize_optional_sha256<'de, D>(
@@ -598,21 +825,8 @@ where
         .transpose()
 }
 
-pub(super) fn deserialize_status<'de, D>(deserializer: D) -> Result<Option<String>, D::Error>
-where
-    D: Deserializer<'de>,
-{
-    Option::<LimitedString<8>>::deserialize(deserializer).map(|status| status.map(|v| v.0))
-}
-
-fn deserialize_sequence<'de, D, T, const MAXIMUM: usize>(
-    deserializer: D,
-) -> Result<Vec<T>, D::Error>
-where
-    D: Deserializer<'de>,
-    T: Deserialize<'de>,
-{
-    LimitedSequence::<T, MAXIMUM>::deserialize(deserializer).map(|sequence| sequence.0)
+pub(super) fn is_lowercase_sha256(digest: &str) -> bool {
+    crate::safe_filename::is_lowercase_sha256(digest)
 }
 
 fn validate_sha256<E: de::Error>(digest: String) -> Result<String, E> {
@@ -621,11 +835,7 @@ fn validate_sha256<E: de::Error>(digest: String) -> Result<String, E> {
 }
 
 fn validate_sha256_value<E: de::Error>(digest: &str) -> Result<(), E> {
-    if digest.len() != 64
-        || !digest
-            .bytes()
-            .all(|byte| byte.is_ascii_hexdigit() && !byte.is_ascii_uppercase())
-    {
+    if !is_lowercase_sha256(digest) {
         return Err(E::custom("metadata contains an invalid SHA-256 digest"));
     }
     Ok(())
@@ -647,3 +857,22 @@ fn copy_bounded_string<E: de::Error>(value: &str) -> Result<String, E> {
 #[cfg(test)]
 #[path = "../../tests/result_directory/recovery_transition_snapshot.rs"]
 mod recovery_transition_snapshot_tests;
+
+#[cfg(test)]
+mod streaming_budget_tests {
+    use super::*;
+    use l2_workbench::job::Job;
+
+    #[test]
+    fn streaming_job_snapshot_fits_matches_deserializer_limits() -> Result<(), Box<dyn Error>> {
+        let job = Job::new("normal job");
+        let snapshot = job.snapshot()?;
+        assert!(job_snapshot_fits(&snapshot, None)?);
+
+        // Oversized string field (> 4 KiB) must be rejected without allocating a Value DOM
+        let mut oversized = snapshot;
+        oversized.label = "x".repeat(MAX_JOB_SNAPSHOT_STRING_BYTES + 1);
+        assert!(!job_snapshot_fits(&oversized, None)?);
+        Ok(())
+    }
+}

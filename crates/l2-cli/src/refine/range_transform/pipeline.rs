@@ -96,12 +96,8 @@ pub(in crate::refine) fn append_streams(
     while let Some(object) = queue.pop_front() {
         context.job.check_cancelled()?;
         let files_before = context.analysis.file_artifacts.len();
-        let Some(object) = png::inspect_png(&mut context, object)? else {
-            continue;
-        };
-        let Some(object) = inspect_archive(&mut context, object)? else {
-            continue;
-        };
+        png::inspect_png(&mut context, &object)?;
+        inspect_archive(&mut context, &object)?;
         let retained_prefix = context.analysis.file_artifacts.len() > files_before;
         let found_ranges = ranges::inspect_ranges(&mut context, &object)?;
         let operations = object.observation.operations()?;
@@ -138,6 +134,23 @@ pub(in crate::refine) fn append_streams(
     Ok(())
 }
 
+fn reserve_attempt(
+    context: &mut StreamContext<'_>,
+    length: usize,
+    operation: &Operation,
+) -> Result<Option<(Reservation, MemoryLease)>, Box<dyn Error>> {
+    let Some(reservation) = context.budget.reserve(length, operation) else {
+        omit(
+            context,
+            Some(operation.clone()),
+            "stream output or work budget is exhausted",
+        )?;
+        return Ok(None);
+    };
+    let memory = reserve_stream_object(context.memory)?;
+    Ok(Some((reservation, memory)))
+}
+
 pub(super) fn transform_source(
     context: &mut StreamContext<'_>,
     operation: &Operation,
@@ -154,19 +167,21 @@ pub(super) fn transform_source(
         )?;
         return Ok(None);
     }
-    let Some(reservation) = context.budget.reserve(length, operation) else {
-        omit(
-            context,
-            Some(operation.clone()),
-            "stream output or work budget is exhausted",
-        )?;
+    let Some((reservation, memory)) = reserve_attempt(context, length, operation)? else {
         return Ok(None);
     };
     // The queued observation, receipts, and streaming I/O buffer must fit before decoding starts
-    let memory = reserve_stream_object(context.memory)?;
     let io_buffer = context
         .memory
         .try_reserve(MemoryClass::Executor, STREAM_IO_BUFFER_BYTES as u64)?;
+    // Base64Decode reads small chunks; buffer source reads when memory permits
+    let reader_buffer = matches!(operation, Operation::Base64Decode { .. })
+        .then(|| {
+            context
+                .memory
+                .try_reserve(MemoryClass::Executor, STREAM_IO_BUFFER_BYTES as u64)
+        })
+        .transpose()?;
     let mut spool = tempfile::tempfile()?;
     let mut writer = ObservingWriter::new(
         BufWriter::with_capacity(STREAM_IO_BUFFER_BYTES, &mut spool),
@@ -182,8 +197,9 @@ pub(super) fn transform_source(
         context.source_index,
         context.job,
         |reader| {
-            stream_transform(
+            run_source_reader(
                 reader,
+                reader_buffer.is_some(),
                 &mut writer,
                 operation,
                 input,
@@ -192,15 +208,9 @@ pub(super) fn transform_source(
             )
         },
     )?;
-    let result = match result {
-        Some(Ok(receipt)) => match writer.flush() {
-            Ok(()) => Some(Ok(receipt)),
-            Err(error) => Some(Err(StreamTransformError::Io(error))),
-        },
-        other => other,
-    };
+    let result = result.map(|outcome| flush_transform_outcome(outcome, &mut writer));
     let observation = writer.finish();
-    drop(io_buffer);
+    drop((reader_buffer, io_buffer));
     let Some(result) = result else {
         context.budget.refund(reservation, None)?;
         omit(
@@ -233,15 +243,9 @@ pub(in crate::refine) fn transform_object(
         .last()
         .ok_or("stream receipt is missing")?;
     let length = receipt.output_length;
-    let Some(reservation) = context.budget.reserve(length, operation) else {
-        omit(
-            context,
-            Some(operation.clone()),
-            "stream output or work budget is exhausted",
-        )?;
+    let Some((reservation, memory)) = reserve_attempt(context, length, operation)? else {
         return Ok(None);
     };
-    let memory = reserve_stream_object(context.memory)?;
     let io_buffers = context
         .memory
         .try_reserve(MemoryClass::Executor, (2 * STREAM_IO_BUFFER_BYTES) as u64)?;
@@ -259,24 +263,20 @@ pub(in crate::refine) fn transform_object(
         BufWriter::with_capacity(STREAM_IO_BUFFER_BYTES, &mut spool),
         context.job,
     );
-    let result = stream_transform(
-        &mut reader,
+    let result = flush_transform_outcome(
+        stream_transform(
+            &mut reader,
+            &mut writer,
+            operation,
+            StreamInput {
+                length,
+                sha256: &receipt.output_sha256,
+            },
+            operation_limits(length, reservation),
+            context.memory,
+        ),
         &mut writer,
-        operation,
-        StreamInput {
-            length,
-            sha256: &receipt.output_sha256,
-        },
-        operation_limits(length, reservation),
-        context.memory,
     );
-    let result = match result {
-        Ok(receipt) => match writer.flush() {
-            Ok(()) => Ok(receipt),
-            Err(error) => Err(StreamTransformError::Io(error)),
-        },
-        err => err,
-    };
     let observation = writer.finish();
     drop(reader);
     drop(io_buffers);
@@ -290,6 +290,32 @@ pub(in crate::refine) fn transform_object(
         reservation,
         memory,
     )
+}
+
+fn run_source_reader<R: std::io::Read, W: Write>(
+    reader: &mut R,
+    buffered: bool,
+    writer: &mut W,
+    operation: &Operation,
+    input: StreamInput<'_>,
+    limits: StreamLimits,
+    memory: &MemoryBudget,
+) -> Result<StreamReceipt, StreamTransformError> {
+    if buffered {
+        let mut reader = BufReader::with_capacity(STREAM_IO_BUFFER_BYTES, reader);
+        stream_transform(&mut reader, writer, operation, input, limits, memory)
+    } else {
+        stream_transform(reader, writer, operation, input, limits, memory)
+    }
+}
+
+fn flush_transform_outcome<W: Write>(
+    result: Result<StreamReceipt, StreamTransformError>,
+    writer: &mut W,
+) -> Result<StreamReceipt, StreamTransformError> {
+    let receipt = result?;
+    writer.flush().map_err(StreamTransformError::Io)?;
+    Ok(receipt)
 }
 
 const fn operation_limits(length: usize, reservation: Reservation) -> StreamLimits {

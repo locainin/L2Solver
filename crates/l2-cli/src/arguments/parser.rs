@@ -4,13 +4,13 @@ mod capture;
 use super::model::{CacheCommand, ExportOptions, RecoveryOptions, RefineOptions};
 use super::{
     model::{
-        ColorChoice, Command, CompletionShell, ReportOptions, SurveyInput, SurveyOptions,
+        Command, CompletionShell, OutputFormat, ReportOptions, SurveyInput, SurveyOptions,
         WifiOptions,
     },
     value,
 };
 use capture::CaptureCommand;
-use clap::{ArgAction, Args, CommandFactory, Parser, Subcommand, error::ErrorKind};
+use clap::{Args, CommandFactory, Parser, Subcommand, error::ErrorKind};
 use l2_audit::AssessmentProfile;
 use std::{
     ffi::{OsStr, OsString},
@@ -142,7 +142,7 @@ enum TopCommand {
         long_about = "Recover complete native HTTP bodies and FTP transfer candidates. Recursively validated archive members are published with their parent archives. TShark on PATH adds objects with safe generated names. TShark objects do not include packet provenance; native provenance is retained in the export reports.",
         after_help = EXTRACT_HELP
     )]
-    Extract(ExportArgs),
+    Extract(ExportOptions),
     #[cfg(feature = "workbench")]
     /// Refine an ordinary file or export directory without requiring a capture
     #[command(
@@ -227,21 +227,6 @@ struct CapturePath {
 
 #[cfg(feature = "workbench")]
 #[derive(Debug, Args)]
-struct ExportArgs {
-    #[arg(value_name = "CAPTURE")]
-    capture: PathBuf,
-    /// Write to DIRECTORY instead of CAPTURE.export; reuse matching owned results
-    #[arg(short, long, value_name = "DIRECTORY")]
-    output: Option<PathBuf>,
-    /// Return status 3 if `TShark` enrichment is missing, skipped, or incomplete
-    #[arg(long)]
-    require_tshark: bool,
-    #[command(flatten)]
-    recovery: RecoveryOptions,
-}
-
-#[cfg(feature = "workbench")]
-#[derive(Debug, Args)]
 struct RefineArgs {
     /// Input file or export directory to refine
     #[arg(value_name = "INPUT")]
@@ -316,35 +301,10 @@ struct AssessmentArgs {
 #[derive(Clone, Debug, Args)]
 struct RawReportOptions {
     /// Choose text, JSON, or HTML report output
-    #[arg(long, default_value = "text", value_parser = value::output_format)]
-    format: super::model::OutputFormat,
-    /// Write the report to FILE instead of standard output
-    #[arg(long, value_name = "FILE")]
-    output: Option<PathBuf>,
-    /// Set text report color: auto, always, or never
-    #[arg(long, default_value = "auto", value_parser = value::color)]
-    color: ColorChoice,
-    /// Increase report detail; repeat for more detail
-    #[arg(short = 'v', action = ArgAction::Count)]
-    verbosity: u8,
-    /// Include packet references and the evidence index in text reports
-    #[arg(long)]
-    evidence: bool,
-    /// Exit with status 4 when the assessment has confirmed findings
-    #[arg(long, alias = "ci")]
-    fail_on_findings: bool,
-}
-
-impl RawReportOptions {
-    fn finish(self) -> ReportOptions {
-        ReportOptions {
-            output: self.output,
-            color: self.color,
-            verbosity: self.verbosity,
-            evidence: self.evidence,
-            fail_on_findings: self.fail_on_findings,
-        }
-    }
+    #[arg(long, value_enum, default_value_t = OutputFormat::Text)]
+    format: OutputFormat,
+    #[command(flatten)]
+    report: ReportOptions,
 }
 
 #[derive(Debug, Subcommand)]
@@ -482,12 +442,7 @@ impl TopCommand {
             #[cfg(all(target_os = "linux", feature = "daemon"))]
             Self::Daemon(options) => Ok(Command::Daemon(options)),
             #[cfg(feature = "workbench")]
-            Self::Extract(arguments) => Ok(Command::Export(ExportOptions {
-                capture: arguments.capture,
-                output: arguments.output,
-                require_tshark: arguments.require_tshark,
-                recovery: arguments.recovery,
-            })),
+            Self::Extract(options) => Ok(Command::Export(options)),
             #[cfg(feature = "workbench")]
             Self::Refine(arguments) => {
                 let mut recovery = arguments.recovery;
@@ -551,15 +506,14 @@ impl TopCommand {
 impl AssessmentArgs {
     fn finish(self) -> Result<SurveyOptions, clap::Error> {
         let input = self.source.finish()?;
-        let format = self.report.format;
         Ok(SurveyOptions {
             input,
             policy: self.policy,
             sources: self.sources,
             source_label: self.source_label,
-            format,
+            format: self.report.format,
             profile: self.profile,
-            report: self.report.finish(),
+            report: self.report.report,
         })
     }
 }
@@ -567,12 +521,11 @@ impl AssessmentArgs {
 impl WifiAssessmentArgs {
     fn finish(self) -> Result<WifiOptions, clap::Error> {
         let input = self.source.finish()?;
-        let format = self.report.format;
         Ok(WifiOptions {
             input,
             policy: self.policy,
-            format,
-            report: self.report.finish(),
+            format: self.report.format,
+            report: self.report.report,
         })
     }
 }
@@ -647,4 +600,38 @@ impl PolicyCommand {
 
 fn usage_error(message: &'static str) -> clap::Error {
     Cli::command().error(ErrorKind::MissingRequiredArgument, message)
+}
+
+#[cfg(all(test, feature = "workbench"))]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn workbench_positionals_reject_typo_flags_and_accept_stdin_dash() {
+        let err = parse_from(["l2solver", "workbench", "inspect", "--formatt"]);
+        assert!(err.is_err());
+        assert_eq!(
+            err.err().map(|e| e.kind()),
+            Some(ErrorKind::UnknownArgument)
+        );
+
+        let err = parse_from([
+            "l2solver",
+            "workbench",
+            "decode",
+            "--bogus",
+            "--node",
+            "1",
+            "--recipe",
+            "r.json",
+        ]);
+        assert!(err.is_err());
+        assert_eq!(
+            err.err().map(|e| e.kind()),
+            Some(ErrorKind::UnknownArgument)
+        );
+
+        let stdin_case = parse_from(["l2solver", "workbench", "inspect", "-"]);
+        assert!(stdin_case.is_ok());
+    }
 }

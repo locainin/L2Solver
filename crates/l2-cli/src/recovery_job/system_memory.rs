@@ -35,8 +35,7 @@ impl Reader {
 
     pub fn sample(&self) -> io::Result<SystemMemorySnapshot> {
         let status = text(&self.status, MAX_PROC_BYTES)?;
-        let rss = status_bytes(&status, "VmRSS:")?;
-        let peak_rss = status_bytes(&status, "VmHWM:")?;
+        let (rss, peak_rss) = parse_status_rss(&status)?;
         Ok(SystemMemorySnapshot {
             process_rss_bytes: rss,
             process_peak_rss_bytes: peak_rss,
@@ -56,25 +55,47 @@ impl Reader {
         };
         let stat = text(&leaf.join("memory.stat"), MAX_PROC_BYTES)?;
         let events = text(&leaf.join("memory.events"), MAX_PROC_BYTES)?;
+        let [
+            anonymous_bytes,
+            file_bytes,
+            kernel_bytes,
+            shared_bytes,
+            dirty_file_bytes,
+            writeback_file_bytes,
+            inactive_file_bytes,
+        ] = parse_fields(
+            &stat,
+            &[
+                "anon",
+                "file",
+                "kernel",
+                "shmem",
+                "file_dirty",
+                "file_writeback",
+                "inactive_file",
+            ],
+        )?;
+        let [high, max, oom, oom_kill] =
+            parse_fields(&events, &["high", "max", "oom", "oom_kill"])?;
         let mut sample = CgroupMemorySnapshot {
             current_bytes: current,
             peak_bytes: optional_integer(&leaf.join("memory.peak"))?,
-            anonymous_bytes: field(&stat, "anon")?,
-            file_bytes: field(&stat, "file")?,
-            kernel_bytes: field(&stat, "kernel")?,
-            shared_bytes: field(&stat, "shmem")?,
-            dirty_file_bytes: field(&stat, "file_dirty")?,
-            writeback_file_bytes: field(&stat, "file_writeback")?,
-            inactive_file_bytes: field(&stat, "inactive_file")?,
+            anonymous_bytes,
+            file_bytes,
+            kernel_bytes,
+            shared_bytes,
+            dirty_file_bytes,
+            writeback_file_bytes,
+            inactive_file_bytes,
             effective_max_bytes: None,
             effective_high_bytes: None,
             max_headroom_bytes: None,
             high_headroom_bytes: None,
             events: CgroupMemoryEvents {
-                high: field(&events, "high")?.ok_or_else(invalid)?,
-                max: field(&events, "max")?.ok_or_else(invalid)?,
-                oom: field(&events, "oom")?.ok_or_else(invalid)?,
-                oom_kill: field(&events, "oom_kill")?.ok_or_else(invalid)?,
+                high: high.ok_or_else(invalid)?,
+                max: max.ok_or_else(invalid)?,
+                oom: oom.ok_or_else(invalid)?,
+                oom_kill: oom_kill.ok_or_else(invalid)?,
             },
         };
         for (index, directory) in self.hierarchy.iter().enumerate() {
@@ -197,7 +218,8 @@ fn text(path: &Path, maximum: u64) -> io::Result<String> {
 
 pub fn read_bounded(file: File, maximum: u64) -> io::Result<String> {
     let mut value = String::new();
-    file.take(maximum + 1).read_to_string(&mut value)?;
+    file.take(maximum.saturating_add(1))
+        .read_to_string(&mut value)?;
     if u64::try_from(value.len()).map_err(|_| invalid())? > maximum {
         return Err(invalid());
     }
@@ -227,30 +249,57 @@ fn limit(path: &Path, mount_root: bool) -> io::Result<Option<u64>> {
 }
 
 pub fn field(text: &str, name: &str) -> io::Result<Option<u64>> {
-    let mut found = None;
-    for line in text.lines() {
-        let mut words = line.split_whitespace();
-        if words.next() == Some(name) {
-            if found.is_some() {
-                return Err(invalid());
-            }
-            found = Some(integer(words.next().ok_or_else(invalid)?)?);
-            if words.next().is_some() {
-                return Err(invalid());
-            }
-        }
-    }
-    Ok(found)
+    let [value] = parse_fields(text, &[name])?;
+    Ok(value)
 }
 
-fn status_bytes(text: &str, name: &str) -> io::Result<u64> {
-    let mut lines = text.lines().filter_map(|line| line.strip_prefix(name));
-    let mut words = lines.next().ok_or_else(invalid)?.split_whitespace();
-    let amount = integer(words.next().ok_or_else(invalid)?)?;
-    if words.next() != Some("kB") || words.next().is_some() || lines.next().is_some() {
-        return Err(invalid());
+fn parse_fields<const N: usize>(text: &str, names: &[&str; N]) -> io::Result<[Option<u64>; N]> {
+    let mut values = [None; N];
+    for line in text.lines() {
+        let mut words = line.split_whitespace();
+        let Some(key) = words.next() else {
+            continue;
+        };
+        let Some(slot) = names
+            .iter()
+            .position(|&name| name == key)
+            .and_then(|index| values.get_mut(index))
+        else {
+            continue;
+        };
+        if slot.is_some() {
+            return Err(invalid());
+        }
+        *slot = Some(integer(words.next().ok_or_else(invalid)?)?);
+        if words.next().is_some() {
+            return Err(invalid());
+        }
     }
-    amount.checked_mul(1024).ok_or_else(invalid)
+    Ok(values)
+}
+
+fn parse_status_rss(text: &str) -> io::Result<(u64, u64)> {
+    let mut rss = None;
+    let mut peak_rss = None;
+    for line in text.lines() {
+        let (target, rest) = if let Some(rest) = line.strip_prefix("VmRSS:") {
+            (&mut rss, rest)
+        } else if let Some(rest) = line.strip_prefix("VmHWM:") {
+            (&mut peak_rss, rest)
+        } else {
+            continue;
+        };
+        if target.is_some() {
+            return Err(invalid());
+        }
+        let mut words = rest.split_whitespace();
+        let amount = integer(words.next().ok_or_else(invalid)?)?;
+        if words.next() != Some("kB") || words.next().is_some() {
+            return Err(invalid());
+        }
+        *target = Some(amount.checked_mul(1024).ok_or_else(invalid)?);
+    }
+    Ok((rss.ok_or_else(invalid)?, peak_rss.ok_or_else(invalid)?))
 }
 
 fn inherit(effective: &mut Option<u64>, value: Option<u64>) {

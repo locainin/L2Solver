@@ -56,6 +56,16 @@ enum ArchiveParent<'a> {
     Source(&'a str),
 }
 
+pub(super) fn retained_output_bytes(report: &ArtifactAnalysis) -> Result<usize, Box<dyn Error>> {
+    report
+        .artifacts
+        .iter()
+        .try_fold(0_usize, |sum, artifact| {
+            sum.checked_add(artifact.bytes.len())
+        })
+        .ok_or_else(|| "retained artifact output overflows".into())
+}
+
 fn append_archive_entries(
     report: &mut ArtifactAnalysis,
     entries: Vec<ZipArtifactEntry>,
@@ -64,6 +74,7 @@ fn append_archive_entries(
     options: ArtifactAnalysisOptions,
     omission_memory: &mut MemoryLease,
 ) -> Result<(), Box<dyn Error>> {
+    let used_output = retained_output_bytes(report)?;
     let signature_used = report
         .artifacts
         .iter()
@@ -90,6 +101,7 @@ fn append_archive_entries(
         parent,
         archive_length,
         next_index,
+        used_output,
         zip_remaining: options
             .limits
             .max_zip_expanded_bytes
@@ -112,6 +124,7 @@ struct MemberMerger<'a> {
     parent: ArchiveParent<'a>,
     archive_length: usize,
     next_index: usize,
+    used_output: usize,
     zip_remaining: usize,
     signature_remaining: usize,
 }
@@ -124,19 +137,11 @@ impl MemberMerger<'_> {
         let Some(bytes) = entry.content else {
             return Ok(());
         };
-        let used_output = self
-            .report
-            .artifacts
-            .iter()
-            .try_fold(0_usize, |sum, artifact| {
-                sum.checked_add(artifact.bytes.len())
-            })
-            .ok_or("artifact output size overflows")?;
         let remaining_output = self
             .options
             .limits
             .max_total_output_bytes
-            .saturating_sub(used_output);
+            .saturating_sub(self.used_output);
         let parent_count = usize::from(matches!(self.parent, ArchiveParent::Artifact(_)));
         let remaining_count = self
             .options
@@ -149,7 +154,8 @@ impl MemberMerger<'_> {
             })?;
             return Ok(());
         }
-        if bytes.len() > remaining_output {
+        // Zero-byte members still cannot enter child analysis when remaining_output is zero
+        if remaining_output == 0 || bytes.len() > remaining_output {
             self.push_omission(self.output_omission(
                 entry.metadata.index,
                 bytes.len(),
@@ -180,7 +186,7 @@ impl MemberMerger<'_> {
             || bytes.len() > self.options.limits.max_input_bytes
             || self.signature_remaining == 0
         {
-            return self.append_unanalyzed(bytes, origin, entry.metadata.index);
+            return self.append_unanalyzed(bytes, origin);
         }
         self.append_analyzed(
             &bytes,
@@ -222,31 +228,16 @@ impl MemberMerger<'_> {
         &mut self,
         bytes: Vec<u8>,
         origin: ArtifactOrigin,
-        entry_index: usize,
     ) -> Result<(), Box<dyn Error>> {
-        let remaining = self
-            .options
-            .limits
-            .max_total_work_bytes
-            .saturating_sub(self.report.work_bytes);
-        if bytes.len() > remaining {
-            return self.push_omission(self.work_omission(entry_index, bytes.len(), remaining));
-        }
         // Member identity needs a complete byte pass even when inspection is skipped
         self.report.work_bytes += bytes.len();
-        let index = self.next_index;
-        self.next_index = self
-            .next_index
-            .checked_add(1)
-            .ok_or("artifact index overflows")?;
         let length = bytes.len();
-        super::analysis_memory::grow_vec(&mut self.report.artifacts, self.omission_memory, 1)?;
         let mut origins = Vec::new();
         super::analysis_memory::grow_vec(&mut origins, self.omission_memory, 1)?;
         origins.push(origin);
         super::analysis_memory::charge(self.omission_memory, 128)?;
-        self.report.artifacts.push(AnalyzedArtifact {
-            index,
+        let index = self.merge_artifact(AnalyzedArtifact {
+            index: 0,
             origins,
             sha256: l2_workbench::sha256(&bytes),
             signature_match_count: 0,
@@ -259,7 +250,7 @@ impl MemberMerger<'_> {
                 structure_count: 0,
             },
             bytes,
-        });
+        })?;
         let omission = if self.options.limits.max_depth == 0 {
             AnalysisOmission::DepthLimit {
                 artifact_index: index,
@@ -396,8 +387,13 @@ impl MemberMerger<'_> {
                 .checked_add(1)
                 .ok_or("artifact index overflows")?;
             artifact.index = index;
+            let added_bytes = artifact.bytes.len();
             super::analysis_memory::grow_vec(&mut self.report.artifacts, self.omission_memory, 1)?;
             self.report.artifacts.push(artifact);
+            self.used_output = self
+                .used_output
+                .checked_add(added_bytes)
+                .ok_or("artifact output size overflows")?;
             Ok(index)
         }
     }
@@ -539,4 +535,84 @@ fn rebase_omission(
         };
     }
     Ok(omission)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use l2_workbench::{
+        artifact::{analyze_artifacts, zip::inspect_zip},
+        job::{MemoryBudget, MemoryClass},
+    };
+    use std::io::{Cursor, Write};
+    use zip::{CompressionMethod, ZipWriter, write::SimpleFileOptions};
+
+    fn zip_with_entries(entries: &[(&str, &[u8])]) -> Result<Vec<u8>, Box<dyn Error>> {
+        let mut cursor = Cursor::new(Vec::new());
+        {
+            let mut writer = ZipWriter::new(&mut cursor);
+            let options =
+                SimpleFileOptions::default().compression_method(CompressionMethod::Stored);
+            for (name, bytes) in entries {
+                writer.start_file(*name, options)?;
+                writer.write_all(bytes)?;
+            }
+            writer.finish()?;
+        }
+        Ok(cursor.into_inner())
+    }
+
+    #[test]
+    fn empty_zip_member_when_output_budget_is_full_records_omission_without_error()
+    -> Result<(), Box<dyn Error>> {
+        let archive = inspect_zip(&zip_with_entries(&[
+            ("first.bin", b"abcd"),
+            ("empty.bin", b""),
+        ])?)?;
+        let mut options = ArtifactAnalysisOptions::default();
+        options.limits.max_total_output_bytes = 4;
+        let mut report = analyze_artifacts(b"", ArtifactAnalysisOptions::default())?;
+        report.artifacts.clear();
+        report.omissions.clear();
+        report.work_bytes = 0;
+        let budget = MemoryBudget::new(1024 * 1024);
+        let mut omissions = budget.try_reserve(MemoryClass::Executor, 0)?;
+        append_members(&mut report, archive, 0, options, &mut omissions)?;
+        assert_eq!(report.artifacts.len(), 1);
+        assert!(report.omissions.iter().any(|omission| matches!(
+            omission,
+            AnalysisOmission::OutputLimit {
+                parent_index: 0,
+                length: 0,
+                remaining: 0,
+            }
+        )));
+        Ok(())
+    }
+
+    #[test]
+    fn unanalyzed_duplicate_members_deduplicate_artifacts() -> Result<(), Box<dyn Error>> {
+        let archive = inspect_zip(&zip_with_entries(&[
+            ("a.bin", b"duplicate"),
+            ("b.bin", b"duplicate"),
+        ])?)?;
+        let mut options = ArtifactAnalysisOptions::default();
+        options.limits.max_depth = 0;
+        let mut report = analyze_artifacts(b"", ArtifactAnalysisOptions::default())?;
+        report.artifacts.clear();
+        report.omissions.clear();
+        report.work_bytes = 0;
+        let budget = MemoryBudget::new(1024 * 1024);
+        let mut omissions = budget.try_reserve(MemoryClass::Executor, 0)?;
+        append_members(&mut report, archive, 0, options, &mut omissions)?;
+        assert_eq!(report.artifacts.len(), 1);
+        assert_eq!(
+            report
+                .artifacts
+                .first()
+                .map(|artifact| artifact.origins.len()),
+            Some(2)
+        );
+        Ok(())
+    }
 }

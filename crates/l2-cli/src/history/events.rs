@@ -16,6 +16,7 @@ pub(super) struct Observation<'a, 'f> {
     scope: Scope,
     frame: &'f EthernetFrame<'a>,
     version: Option<Version>,
+    dhcp_udp: Option<(&'a [u8], passive::NetworkAddress)>,
 }
 
 pub(super) fn classify<'a, 'f>(
@@ -23,21 +24,26 @@ pub(super) fn classify<'a, 'f>(
     frame: &'f EthernetFrame<'a>,
     recorder: &mut Recorder<'_>,
     tree_decoded: bool,
+    lldp: Option<&l2_codecs::LldpFrame<'_>>,
 ) -> Option<Observation<'a, 'f>> {
     if let Ok(depth) = u16::try_from(frame.vlan_tags.len()) {
         recorder.sample("ethernet.vlan_count", depth);
     }
-    let (protocol, mut status) = fingerprint(frame, recorder, tree_decoded)?;
+    let (protocol, mut status) = fingerprint(frame, recorder, tree_decoded, lldp)?;
     let version = match (protocol, frame.field) {
         (Protocol::Hsrp | Protocol::Vrrp, FrameField::EtherType(kind)) => {
             passive::redundancy_version(kind, frame.payload)
         }
         _ => None,
     };
+    let mut dhcp_udp = None;
     if protocol == Protocol::Dhcpv6 && status == Status::Observed {
-        status = match udp_body(frame)? {
+        let ip = passive::ip_packet(frame)?;
+        let body = ip.transport?.payload;
+        status = match body {
             [1..=11, _, _, _, options @ ..] => {
                 if dhcpv6_options_bounded(options) {
+                    dhcp_udp = Some((body, ip.destination));
                     Status::Observed
                 } else {
                     Status::Malformed
@@ -53,6 +59,7 @@ pub(super) fn classify<'a, 'f>(
         scope: Scope::new(packet.metadata().interface(), &frame.vlan_tags),
         frame,
         version,
+        dhcp_udp,
     })
 }
 
@@ -60,12 +67,13 @@ fn fingerprint(
     frame: &EthernetFrame<'_>,
     recorder: &mut Recorder<'_>,
     tree_decoded: bool,
+    lldp: Option<&l2_codecs::LldpFrame<'_>>,
 ) -> Option<(Protocol, Status)> {
     Some(match frame.field {
         FrameField::EtherType(0x88cc) => (
             Protocol::Lldp,
-            match l2_codecs::decode_lldp(frame.payload) {
-                Ok(value) if value.validity == l2_codecs::Validity::Valid => {
+            match lldp {
+                Some(value) if value.validity == l2_codecs::Validity::Valid => {
                     if let Some(ttl) = value.ttl_seconds() {
                         recorder.sample("lldp.ttl_seconds", ttl);
                     }
@@ -90,10 +98,6 @@ fn fingerprint(
     })
 }
 
-fn udp_body<'a>(frame: &EthernetFrame<'a>) -> Option<&'a [u8]> {
-    Some(passive::ip_packet(frame)?.transport?.payload)
-}
-
 // Reject truncated option headers or lengths extending past the UDP payload before recording events
 fn dhcpv6_options_bounded(mut data: &[u8]) -> bool {
     while !data.is_empty() {
@@ -112,10 +116,11 @@ impl Observation<'_, '_> {
     pub(super) fn record(self, summary: &mut Recorder<'_>, time: Option<i128>, eap_decoded: bool) {
         match self.protocol {
             Protocol::Dhcp | Protocol::Dhcpv6 => {
-                if let Some(ip) = passive::ip_packet(self.frame)
-                    && let Some(udp) = ip.transport
-                {
-                    self.dhcp(summary, udp.payload, ip.destination, time);
+                if let Some((body, destination)) = self.dhcp_udp.or_else(|| {
+                    let ip = passive::ip_packet(self.frame)?;
+                    Some((ip.transport?.payload, ip.destination))
+                }) {
+                    self.dhcp(summary, body, destination, time);
                 }
             }
             Protocol::Hsrp | Protocol::Vrrp => self.advertisement(summary, time),

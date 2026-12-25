@@ -20,7 +20,7 @@ pub const DEFAULT_MAX_DECODE_REPORT_BYTES: usize = 4 * 1024 * 1024;
 #[derive(Clone, Debug, PartialEq, Eq, Args)]
 pub struct DecodeArgs {
     /// Evidence case containing the selected byte node
-    #[arg(value_name = "CASE", allow_hyphen_values = true)]
+    #[arg(value_name = "CASE")]
     pub case: PathBuf,
     /// Retained byte node supplied to the recipe; repeat to decode several nodes
     #[arg(long = "node", required = true, value_parser = clap::value_parser!(u64).range(1..))]

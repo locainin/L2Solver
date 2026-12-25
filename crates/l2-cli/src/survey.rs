@@ -4,7 +4,7 @@
 use crate::survey_stats;
 use crate::{
     arguments::{ColorChoice, OutputFormat, SurveyInput, SurveyOptions},
-    bounded_json, html_report, input,
+    bounded_json, input,
     outcome::AssessmentOutcome,
     output as output_limits, survey_report,
 };
@@ -20,19 +20,12 @@ pub struct PreparedAssessment {
 }
 
 pub fn from_file(path: &Path, policy: &Policy) -> Result<Report, Box<dyn Error>> {
-    from_file_with_profile(path, policy, AssessmentProfile::Opportunistic)
-}
-
-fn from_file_with_profile(
-    path: &Path,
-    policy: &Policy,
-    profile: AssessmentProfile,
-) -> Result<Report, Box<dyn Error>> {
-    // Replay uses the same receive event model as a live source
-    let mut link = ReplayLink::new(input::capture(path)?)?;
-    collect(&mut link)?
-        .finish_with_profile(policy, profile)
-        .map_err(Into::into)
+    from_file_with_profile_and_source_labels(
+        path,
+        policy,
+        AssessmentProfile::Opportunistic,
+        &SourceLabelMap::default(),
+    )
 }
 
 fn from_file_with_profile_and_source_labels(
@@ -41,9 +34,11 @@ fn from_file_with_profile_and_source_labels(
     profile: AssessmentProfile,
     labels: &SourceLabelMap,
 ) -> Result<Report, Box<dyn Error>> {
-    // Stable labels replace capture ordinals before policy evaluation
-    let mut link = ReplayLink::new(input::capture(path)?)?;
-    collect(&mut link)?
+    // Replay uses the same receive event model as a live source
+    let mut link = ReplayLink::new(input::capture(path)?)
+        .map_err(|error| input::capture_error(path, error))?;
+    collect(&mut link)
+        .map_err(|error| input::boxed_capture_error(path, error))?
         .finish_with_profile_and_source_labels(policy, profile, labels)
         .map_err(Into::into)
 }
@@ -161,19 +156,30 @@ pub fn render(
             output_limits::write_json(&report, output, output_limits::MAX_SURVEY_JSON_BYTES)?;
         }
         OutputFormat::Html => {
-            let mut text = Vec::new();
             let mut report_options = options.report.clone();
             report_options.color = ColorChoice::Never;
-            survey_report::text_with_interface(
-                &assessment.report,
-                &report_options,
-                &assessment.source_label,
-                assessment.interface.as_deref(),
-                &mut text,
-            )?;
-            html_report::write(output, &String::from_utf8(text)?)?;
+            write_html_from_text(output, |text| {
+                survey_report::text_with_interface(
+                    &assessment.report,
+                    &report_options,
+                    &assessment.source_label,
+                    assessment.interface.as_deref(),
+                    text,
+                )?;
+                Ok(())
+            })?;
         }
     }
+    Ok(())
+}
+
+pub fn write_html_from_text(
+    output: &mut impl Write,
+    render_text: impl FnOnce(&mut Vec<u8>) -> Result<(), Box<dyn Error>>,
+) -> Result<(), Box<dyn Error>> {
+    let mut text = Vec::new();
+    render_text(&mut text)?;
+    crate::html_report::write(output, &String::from_utf8(text)?)?;
     Ok(())
 }
 

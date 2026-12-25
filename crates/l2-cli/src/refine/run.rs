@@ -41,7 +41,6 @@ pub(super) fn run_with_memory_budget(
     memory: &MemoryBudget,
 ) -> Result<bool, Box<dyn Error>> {
     job.check_cancelled()?;
-    let mut publication_buffer = publication_memory::PublicationBuffer::try_new(memory)?;
     let destination = options
         .output
         .clone()
@@ -120,7 +119,6 @@ pub(super) fn run_with_memory_budget(
             sampled: &sampled,
             cache: cache.cache(),
             memory,
-            publication_buffer: &mut publication_buffer,
         })
     })();
     cache.finish(result, job)
@@ -201,7 +199,6 @@ struct AnalysisPublishContext<'a, W: Write> {
     sampled: &'a input::FingerprintedSources,
     cache: Option<&'a Cache>,
     memory: &'a MemoryBudget,
-    publication_buffer: &'a mut publication_memory::PublicationBuffer,
 }
 
 #[expect(
@@ -224,7 +221,6 @@ fn analyze_and_publish<W: Write>(
         sampled,
         cache,
         memory,
-        publication_buffer,
     } = context;
     job.check_cancelled()?;
     let analyzed = analysis::analyze_sources(
@@ -265,13 +261,18 @@ fn analyze_and_publish<W: Write>(
         job.check_cancelled()?;
         let ((), retained) = result_directory.publish(identity, job, |staging| {
             artifact_export::write_artifacts_into(staging, &selected)?;
-            write_file_artifacts(
-                input_set,
-                &analyzed.file_artifacts,
-                staging,
-                job,
-                publication_buffer.bytes_mut(),
-            )?;
+            if !analyzed.file_artifacts.is_empty() {
+                let mut publication_buffer =
+                    publication_memory::PublicationBuffer::try_new(memory)?;
+                for artifact in &analyzed.file_artifacts {
+                    input_set.write_file_artifact(
+                        artifact,
+                        staging,
+                        job,
+                        publication_buffer.bytes_mut(),
+                    )?;
+                }
+            }
             output::write_manifest(staging, &manifest)?;
             output::write_summary_file(
                 staging,
@@ -281,7 +282,12 @@ fn analyze_and_publish<W: Write>(
                 &analyzed.source_records,
                 analyzed.complete,
             )?;
-            if !analyzed.file_artifacts.is_empty() {
+            // Only source-backed file artifacts reserve the extra post-publication recheck budget
+            if analyzed
+                .file_artifacts
+                .iter()
+                .any(|artifact| matches!(artifact.backing, file_artifact::FileBacking::Source))
+            {
                 ensure_input_unchanged(input_set, sampled, policy, job)?;
             }
             Ok(())
@@ -302,19 +308,6 @@ fn analyze_and_publish<W: Write>(
         )?;
     }
     Ok(analyzed.complete)
-}
-
-fn write_file_artifacts(
-    input: &input::InputSet,
-    artifacts: &[file_artifact::FileArtifact],
-    staging: &Path,
-    job: &Job,
-    buffer: &mut [u8],
-) -> Result<(), Box<dyn Error>> {
-    for artifact in artifacts {
-        input.write_file_artifact(artifact, staging, job, buffer)?;
-    }
-    Ok(())
 }
 
 pub(super) fn ensure_input_unchanged(
@@ -349,18 +342,14 @@ fn record_source_counters(
 }
 
 fn start_input_phases(job: &Job, source_count: usize) -> Result<(), Box<dyn Error>> {
-    complete_phase(job, Phase::Preparation, Some(1))?;
-    job.start(Phase::Ingestion, Some(u64::try_from(source_count)?))?;
-    for _ in 0..source_count {
-        job.advance(Phase::Ingestion, 1)?;
+    job.start(Phase::Preparation, Some(1))?;
+    job.finish(Phase::Preparation, PhaseOutcome::Completed)?;
+    let count = u64::try_from(source_count)?;
+    job.start(Phase::Ingestion, Some(count))?;
+    if count > 0 {
+        job.advance(Phase::Ingestion, count)?;
     }
     job.finish(Phase::Ingestion, PhaseOutcome::Completed)?;
-    Ok(())
-}
-
-fn complete_phase(job: &Job, phase: Phase, total: Option<u64>) -> Result<(), Box<dyn Error>> {
-    job.start(phase, total)?;
-    job.finish(phase, PhaseOutcome::Completed)?;
     Ok(())
 }
 
@@ -390,4 +379,51 @@ fn skip_file_irrelevant_phases(job: &Job) -> Result<(), Box<dyn Error>> {
 
 pub(super) fn invalid_input(message: &'static str) -> Box<dyn Error> {
     io::Error::new(io::ErrorKind::InvalidInput, message).into()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::arguments::{RecoveryOptions, RefineOptions};
+    use flate2::{Compression, write::GzEncoder};
+    use l2_workbench::job::cache::SourceFingerprint;
+    use std::{fs, io::Write};
+
+    #[test]
+    fn spool_only_file_artifact_publishes_without_fourth_source_recheck()
+    -> Result<(), Box<dyn Error>> {
+        // Build a gzipped PNG larger than per_file_limit (512 KiB) so it streams into a spool FileArtifact
+        let png = super::super::tests::structural_png()?;
+        let mut encoder = GzEncoder::new(Vec::new(), Compression::none());
+        encoder.write_all(&png)?;
+        encoder.write_all(&vec![0_u8; 600 * 1024])?;
+        let compressed = encoder.finish()?;
+        let length = u64::try_from(compressed.len())?;
+
+        let dir = tempfile::tempdir()?;
+        let input = dir.path().join("streamed.gz");
+        let output = dir.path().join("out");
+        fs::write(&input, &compressed)?;
+
+        // Exact budget: initial 3 fingerprints + 1 analysis read + 1 transform read, NO 4th recheck
+        let sample = SourceFingerprint::sample_read_bytes(length);
+        let exact_budget = sample * 3 + (length + 1) * 2;
+        let options = RefineOptions {
+            input,
+            output: Some(output.clone()),
+            dry_run: false,
+            salvage: false,
+            recovery: RecoveryOptions {
+                no_cache: true,
+                quiet: true,
+                memory_limit: 2 * 1024 * 1024,
+                source_read_limit: exact_budget,
+                ..RecoveryOptions::default()
+            },
+        };
+        let job = Job::new("spool-only-budget");
+        let _ = run_with_job(&options, &mut Vec::new(), &job)?;
+        assert!(output.join("manifest.json").is_file());
+        Ok(())
+    }
 }

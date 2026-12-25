@@ -26,7 +26,7 @@ use serde_json::json;
 use std::{
     error::Error,
     fs::File,
-    io::{self, Write},
+    io::{self, BufWriter, Write},
     ops::Deref,
 };
 
@@ -169,8 +169,15 @@ fn analyze_file_source(context: FileAnalysis<'_>) -> Result<SourceReport, Box<dy
         memory,
         observation_work.is_some(),
     )?;
-    let retained =
-        retain_source_formats(analysis, source_index, source, range, options, streaming)?;
+    let retained = retain_source_formats(
+        analysis,
+        source_index,
+        source,
+        range,
+        options,
+        streaming,
+        job,
+    )?;
     let mut source_report = SourceReport {
         report: retained.report,
         _source_digest_memory: Some(retained.source_digest_memory),
@@ -249,6 +256,7 @@ fn retain_source_formats(
     range: super::input::RangeAnalysis,
     options: ArtifactAnalysisOptions,
     streaming: &mut super::range_transform::StreamingBudget,
+    job: &Job,
 ) -> Result<RetainedSource, Box<dyn Error>> {
     let mut omission_memory = range.omission_memory;
     let mut report = range.report;
@@ -266,6 +274,7 @@ fn retain_source_formats(
                 &report.source_sha256,
                 &archive,
             )?;
+            job.increment(Counter::ValidatedArtifacts, 1)?;
             super::range_members::append_members(
                 &mut report,
                 archive,
@@ -302,6 +311,7 @@ fn retain_source_formats(
             &report.source_sha256,
             png,
         )?;
+        job.increment(Counter::ValidatedArtifacts, 1)?;
     }
     streaming.charge_zip_work(report.zip_expanded_work_bytes)?;
     Ok(RetainedSource {
@@ -429,6 +439,26 @@ impl AnalyzedSources {
         self.push_file_artifact(file)
     }
 
+    fn append_stream_file(
+        &mut self,
+        source_index: usize,
+        artifact_index: usize,
+        source: &LoadedSource,
+        source_sha256: &str,
+        derived: DerivedArtifact,
+        build: impl FnOnce(u64, DerivedArtifact) -> Result<FileArtifact, Box<dyn Error>>,
+    ) -> Result<(), Box<dyn Error>> {
+        let node_id = self.append_stream_node(
+            source_index,
+            artifact_index,
+            source,
+            source_sha256,
+            &derived.file.steps,
+        )?;
+        let file = build(node_id, derived)?;
+        self.push_file_artifact(file)
+    }
+
     pub(super) fn append_stream_archive(
         &mut self,
         source_index: usize,
@@ -438,22 +468,23 @@ impl AnalyzedSources {
         archive: &l2_workbench::artifact::zip::ZipArtifactReport,
         derived: DerivedArtifact,
     ) -> Result<(), Box<dyn Error>> {
-        let node_id = self.append_stream_node(
+        self.append_stream_file(
             source_index,
             artifact_index,
             source,
             source_sha256,
-            &derived.file.steps,
-        )?;
-        let file = FileArtifact::derived_zip(
-            node_id,
-            source_index,
-            artifact_index,
-            archive,
-            source.length(),
             derived,
-        )?;
-        self.push_file_artifact(file)
+            |node_id, derived| {
+                FileArtifact::derived_zip(
+                    node_id,
+                    source_index,
+                    artifact_index,
+                    archive,
+                    source.length(),
+                    derived,
+                )
+            },
+        )
     }
 
     pub(super) fn append_stream_png(
@@ -465,22 +496,23 @@ impl AnalyzedSources {
         boundary: l2_workbench::artifact::StreamPngBoundary,
         derived: DerivedArtifact,
     ) -> Result<(), Box<dyn Error>> {
-        let node_id = self.append_stream_node(
+        self.append_stream_file(
             source_index,
             artifact_index,
             source,
             source_sha256,
-            &derived.file.steps,
-        )?;
-        let file = FileArtifact::derived_png(
-            node_id,
-            source_index,
-            artifact_index,
-            boundary,
-            source.length(),
             derived,
-        )?;
-        self.push_file_artifact(file)
+            |node_id, derived| {
+                FileArtifact::derived_png(
+                    node_id,
+                    source_index,
+                    artifact_index,
+                    boundary,
+                    source.length(),
+                    derived,
+                )
+            },
+        )
     }
 
     pub(super) fn append_stream_ranges(
@@ -492,22 +524,23 @@ impl AnalyzedSources {
         artifact: &l2_workbench::artifact::AnalyzedArtifact,
         derived: DerivedArtifact,
     ) -> Result<(), Box<dyn Error>> {
-        let node_id = self.append_stream_node(
+        self.append_stream_file(
             source_index,
             artifact_index,
             source,
             source_sha256,
-            &derived.file.steps,
-        )?;
-        let file = FileArtifact::derived_ranges(
-            node_id,
-            source_index,
-            artifact_index,
-            source.length(),
-            artifact,
             derived,
-        )?;
-        self.push_file_artifact(file)
+            |node_id, derived| {
+                FileArtifact::derived_ranges(
+                    node_id,
+                    source_index,
+                    artifact_index,
+                    source.length(),
+                    artifact,
+                    derived,
+                )
+            },
+        )
     }
 
     fn append_source_artifact_node(
@@ -1140,13 +1173,15 @@ fn store_cached_analysis(
         artifact_lengths,
         analysis: report,
     };
-    let mut receipt_file = File::options()
+    let receipt_file = File::options()
         .write(true)
         .create_new(true)
         .open(directory.join("analysis.json"))?;
-    serde_json::to_writer(&mut receipt_file, &receipt)?;
-    receipt_file.write_all(b"\n")?;
-    receipt_file.sync_all()?;
+    let mut receipt_writer = BufWriter::new(receipt_file);
+    serde_json::to_writer(&mut receipt_writer, &receipt)?;
+    receipt_writer.write_all(b"\n")?;
+    receipt_writer.flush()?;
+    receipt_writer.into_inner()?.sync_all()?;
 
     for artifact in &report.artifacts {
         let mut file = File::options()
@@ -1210,10 +1245,10 @@ fn read_cache_receipt(
 
     let receipt_path = entry.directory().join("analysis.json");
     let before = report_memory.bytes();
-    let (receipt_bytes, receipt_sha256) = super::input::read_snapshot_with_memory(
+    // Receipt integrity is validated by parsing and content checks; avoid a discarded SHA-256 pass
+    let receipt_bytes = super::input::read_snapshot_bytes_with_memory(
         crate::input::regular_no_follow(&receipt_path)?,
         MAX_CACHE_RECEIPT_BYTES,
-        None,
         None,
         report_memory,
     )?;
@@ -1227,7 +1262,6 @@ fn read_cache_receipt(
         return Err("cache JSON memory scope differs from its report".into());
     }
     drop(receipt_bytes);
-    drop(receipt_sha256);
     let remaining = report_memory
         .bytes()
         .checked_sub(read_charge)
@@ -1293,7 +1327,7 @@ fn restore_cached_artifact_bytes(
             crate::input::regular_no_follow(&artifact_path)?,
             expected_length,
             Some(expected_length),
-            Some(&artifact.sha256),
+            None,
             report_memory,
         )?;
         if digest != artifact.sha256 {
@@ -1316,16 +1350,17 @@ fn validate_cached_source_artifact(
     report: &l2_workbench::artifact::ArtifactAnalysis,
     source: &LoadedSource,
 ) -> Result<(), Box<dyn Error>> {
-    if let Some(source_artifact) = report.artifacts.first()
-        && source_artifact
+    for artifact in &report.artifacts {
+        if artifact
             .origins
             .iter()
             .any(|origin| matches!(origin, ArtifactOrigin::Source))
-        && source.bytes() != Some(source_artifact.bytes.as_slice())
-    {
-        return Err(invalid_cache_entry(
-            "cached source artifact bytes do not match the input",
-        ));
+            && source.bytes() != Some(artifact.bytes.as_slice())
+        {
+            return Err(invalid_cache_entry(
+                "cached source artifact bytes do not match the input",
+            ));
+        }
     }
     Ok(())
 }
@@ -1382,4 +1417,60 @@ fn cache_artifact_file_name(index: usize) -> String {
 
 fn invalid_cache_entry(message: &'static str) -> Box<dyn Error> {
     io::Error::new(io::ErrorKind::InvalidData, message).into()
+}
+
+#[cfg(test)]
+mod unit_tests {
+    use super::*;
+    use crate::refine::input::{LoadedSource, SourceData};
+    use l2_workbench::artifact::{AnalyzedArtifact, ArtifactAnalysis, ValidationSummary};
+
+    #[test]
+    fn validate_cached_source_artifact_checks_non_first_entries() {
+        let source = LoadedSource {
+            label: String::from("input.bin"),
+            data: SourceData::Memory {
+                bytes: b"expected".to_vec(),
+                sha256: l2_workbench::sha256(b"expected"),
+                _memory: None,
+            },
+        };
+        let empty_validation = ValidationSummary {
+            state: ArtifactValidationState::Unsupported,
+            format: None,
+            boundary: None,
+            range: None,
+            structure_count: 0,
+        };
+        let report = ArtifactAnalysis {
+            source_sha256: l2_workbench::sha256(b"expected"),
+            source_length: 8,
+            artifacts: vec![
+                AnalyzedArtifact {
+                    index: 0,
+                    origins: Vec::new(),
+                    sha256: l2_workbench::sha256(b"other"),
+                    signature_match_count: 0,
+                    signatures_scanned: false,
+                    validation: empty_validation,
+                    bytes: b"other".to_vec(),
+                },
+                AnalyzedArtifact {
+                    index: 1,
+                    origins: vec![ArtifactOrigin::Source],
+                    sha256: l2_workbench::sha256(b"tampered"),
+                    signature_match_count: 0,
+                    signatures_scanned: false,
+                    validation: empty_validation,
+                    bytes: b"tampered".to_vec(),
+                },
+            ],
+            status: AnalysisStatus::Complete,
+            omissions: Vec::new(),
+            region_transform_reports: Vec::new(),
+            work_bytes: 0,
+            zip_expanded_work_bytes: 0,
+        };
+        assert!(validate_cached_source_artifact(&report, &source).is_err());
+    }
 }
