@@ -9,6 +9,7 @@ use serde_json::{Value, json};
 use super as output;
 use crate::{
     ActiveOutcome, OutputFormat,
+    fixture_assert::assert_pointers,
     mock_link::{MockLink, captured_with_direction},
     test_support,
 };
@@ -69,12 +70,6 @@ fn link_with_replies(senders: &[[u8; 6]]) -> Result<MockLink, Box<dyn StdError>>
         .map(|sender| reply_frame(*sender).map(ReceiveEvent::Frame))
         .collect::<Result<Vec<_>, _>>()?;
     MockLink::new(events)
-}
-
-fn assert_pointers(value: &Value, expected: &[(&str, Value)], label: &str) {
-    for (pointer, want) in expected {
-        assert_eq!(value.pointer(pointer), Some(want), "{label}: {pointer}");
-    }
 }
 
 #[test]

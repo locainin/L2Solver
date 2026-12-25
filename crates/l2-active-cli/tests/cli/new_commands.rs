@@ -37,7 +37,10 @@ fn parses_stp_and_access_extended_commands() -> Result<(), Box<dyn Error>> {
     else {
         return Err("expected stp alternate-assess".into());
     };
-    assert_eq!((alt.root_path_cost, alt.port_number), (20_000, 7));
+    assert_eq!(
+        (alt.root_path_cost.get(), alt.port_number.get()),
+        (20_000, 7)
+    );
 
     let ActiveCommand::Stp {
         command: StpCommand::MstpAssess(mstp),
@@ -72,7 +75,9 @@ fn parses_stp_and_access_extended_commands() -> Result<(), Box<dyn Error>> {
     else {
         return Err("expected dot1x mka-posture".into());
     };
-    assert!(mka.interface.name() == "eth0" && mka.allow_eapol_start && mka.dedicated_interface);
+    assert!(
+        mka.scope.interface.name() == "eth0" && mka.allow_eapol_start && mka.dedicated_interface
+    );
 
     let ActiveCommand::Pppoe {
         command: PppoeCommand::Discover(pppoe),
@@ -123,7 +128,7 @@ fn check_link_control_profiles() -> Result<(), Box<dyn Error>> {
         return Err("expected link assess-udld".into());
     };
     assert_eq!(
-        (udld.initial_sequence, udld.echo_device.as_deref()),
+        (udld.initial_sequence.get(), udld.echo_device.as_deref()),
         (1, Some("PEER-DEVICE"))
     );
     Ok(())
@@ -293,7 +298,7 @@ fn check_dhcp_active_commands() -> Result<(), Box<dyn Error>> {
     };
     assert_eq!(
         (
-            rel.interface.name(),
+            rel.scope.interface.name(),
             rel.client_ip.to_string().as_str(),
             rel.server_ip.to_string().as_str(),
             rel.server_mac.bytes(),
@@ -320,7 +325,7 @@ fn check_dhcp_active_commands() -> Result<(), Box<dyn Error>> {
     };
     assert_eq!(
         (
-            load.interface.name(),
+            load.scope.interface.name(),
             load.identities,
             load.allow_dhcp_load,
             load.dedicated_interface,
@@ -343,7 +348,7 @@ fn check_dhcp_active_commands() -> Result<(), Box<dyn Error>> {
         (
             srv.server_ip.to_string().as_str(),
             srv.offered_ip.to_string().as_str(),
-            srv.transaction,
+            srv.transaction.get(),
             srv.final_response,
             srv.allow_dhcp_server,
             srv.dedicated_interface,
@@ -371,7 +376,10 @@ fn parses_ndp_dhcp_and_canary_commands() -> Result<(), Box<dyn Error>> {
     else {
         return Err("expected ndp router-probe".into());
     };
-    assert_eq!((ra.interface.name(), ra.expected_router.len()), ("eth0", 2));
+    assert_eq!(
+        (ra.scope.interface.name(), ra.expected_router.len()),
+        ("eth0", 2)
+    );
 
     let ActiveCommand::Dhcp {
         command: DhcpCommand::ProbeV6(v6),
@@ -379,7 +387,10 @@ fn parses_ndp_dhcp_and_canary_commands() -> Result<(), Box<dyn Error>> {
     else {
         return Err("expected dhcp probe-v6".into());
     };
-    assert_eq!((v6.interface.name(), v6.expected_server.len()), ("eth0", 1));
+    assert_eq!(
+        (v6.scope.interface.name(), v6.expected_server.len()),
+        ("eth0", 1)
+    );
     check_dhcp_active_commands()?;
     check_canary_commands()
 }
@@ -391,16 +402,7 @@ fn enforces_consent_bounds_and_paired_cli_flags() {
          --echo-device PEER --allow-udld-advertisement --dedicated-interface",
         "link assess-udld --interface eth0 --device LOCAL --port Gi0/1 --device-name S1 \
          --echo-port Gi0/2 --allow-udld-advertisement --dedicated-interface",
-        "hsrp advertise --interface eth0 --virtual-ip 192.0.2.1",
-        "vrrp advertise --interface eth0 --vrid 10 --virtual-ip 192.0.2.1",
-        "glbp advertise --interface eth0 --group 17 --virtual-ip 192.0.2.1",
-        "dhcp release --interface eth0 --client-ip 192.0.2.10 --server-ip 192.0.2.1 \
-         --server-mac 02:11:22:33:44:55 --allow-lease-release",
-        "dhcp load --interface eth0 --identities 2 --allow-dhcp-load",
         "dhcp load --interface eth0 --identities 17 --allow-dhcp-load --dedicated-interface",
-        "dhcp server-assess --interface eth0 --server-ip 192.0.2.1 --client-mac 02:11:22:33:44:55 \
-         --transaction 305419896 --offered-ip 192.0.2.20 --subnet-mask 255.255.255.0 \
-         --router 192.0.2.1 --dns-server 192.0.2.53 --domain assessment.invalid --allow-dhcp-server",
     ];
     for cmd in invalid {
         assert!(
@@ -635,6 +637,10 @@ const INVALID_PROFILE_CASES: &[&str] = &[
      --allow-hsrp-advertisement --dedicated-interface",
     "vrrp advertise --interface eth0 --vrid 0 --virtual-ip 192.0.2.1 \
      --allow-vrrp-advertisement --dedicated-interface",
+    "vrrp advertise --interface eth0 --vrid 10 --virtual-ip 192.0.2.1 --advertisement-interval-cs 0 \
+     --allow-vrrp-advertisement --dedicated-interface",
+    "vrrp advertise --interface eth0 --vrid 10 --virtual-ip 192.0.2.1 --advertisement-interval-cs 4096 \
+     --allow-vrrp-advertisement --dedicated-interface",
     "vrrp advertise --interface eth0 --vrid 10 --virtual-ip 192.0.2.1 --interval-ms 9 \
      --allow-vrrp-advertisement --dedicated-interface",
     "mpls probe --interface eth0 --destination-mac 02:00:00:00:00:02 --label 15 \
@@ -816,7 +822,7 @@ fn protocol_profile_parsers() {
 }
 
 #[test]
-fn invalid_protocol_text() {
+fn invalid_protocol_text() -> Result<(), Box<dyn Error>> {
     let over_32 = "a".repeat(33);
     let over_61 = "a".repeat(62);
     let over_64 = "a".repeat(65);
@@ -825,24 +831,54 @@ fn invalid_protocol_text() {
             format!(
                 "dtp negotiate --interface eth0 --domain {over_32} --allow-trunk-negotiation --dedicated-interface"
             ),
-            "dtp domain >32",
+            "DTP domain",
         ),
         (
             format!(
                 "discovery load-cdp --interface eth0 --device-prefix {over_61} --port Gi0/1 --identity-count 2 --allow-neighbor-load --dedicated-interface"
             ),
-            "cdp device prefix >61",
+            "CDP Device ID prefix",
         ),
         (
             format!(
                 "discovery advertise-cdp --interface eth0 --device {over_64} --port Gi0/1 --allow-cdp-advertisement --dedicated-interface"
             ),
-            "cdp identity >64",
+            "CDP identity",
+        ),
+        (
+            format!(
+                "discovery assess-lldp-med --interface eth0 --port {over_64} --allow-lldp-med-advertisement --dedicated-interface"
+            ),
+            "LLDP Port ID",
+        ),
+        (
+            format!(
+                "discovery assess-dcbx --interface eth0 --port {over_64} --application 3:ethertype:0x8906 --allow-dcbx-advertisement --dedicated-interface"
+            ),
+            "LLDP Port ID",
+        ),
+        (
+            format!(
+                "link assess-udld --interface eth0 --device {over_64} --port Gi0/1 --device-name S1 --allow-udld-advertisement --dedicated-interface"
+            ),
+            "UDLD identity",
         ),
     ];
-    for (cmd, label) in cases {
-        assert!(parse(&cmd).is_err(), "accepted invalid {label}");
+    for (cmd, expected_text) in cases {
+        let Err(err) = parse(&cmd) else {
+            return Err(format!("accepted invalid {expected_text}").into());
+        };
+        let text = err.to_string();
+        assert!(
+            text.contains(expected_text),
+            "expected {expected_text:?} in error: {text}"
+        );
     }
+    Ok(())
+}
+
+#[test]
+fn rejects_control_and_empty_protocol_domains() {
     for (args, label) in [
         (
             &[

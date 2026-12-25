@@ -255,17 +255,39 @@ fn error_variant_formatting() -> Result<(), Box<dyn Error>> {
 }
 
 #[test]
-fn error_text_escaping() -> Result<(), Box<dyn Error>> {
-    // Text formatting escapes terminal controls and newlines so diagnostics stay single-line
-    let dirty = ActiveError::Scope(std::io::Error::other("bad\u{1b}[31m\n\u{202e}detail"));
+fn error_text_and_json_escaping() -> Result<(), Box<dyn Error>> {
+    // Both text and JSON escape terminal controls, C1 controls, and Unicode bidi overrides
+    let dirty = ActiveError::Scope(std::io::Error::other(
+        "bad\u{1b}[31m\n\u{0085}\u{202e}detail",
+    ));
     let mut text = Vec::new();
     write_error(&dirty, OutputFormat::Text, &mut text)?;
     let rendered = String::from_utf8(text)?;
     assert!(rendered.starts_with("error: "));
     assert!(rendered.ends_with('\n'));
     assert_eq!(rendered.lines().count(), 1);
-    for control in ['\u{1b}', '\u{202e}'] {
+    for control in ['\u{1b}', '\u{0085}', '\u{202e}'] {
         assert!(!rendered.contains(control), "raw {control:?} in {rendered}");
     }
+
+    let mut json_bytes = Vec::new();
+    write_error(&dirty, OutputFormat::Json, &mut json_bytes)?;
+    let json_text = String::from_utf8(json_bytes)?;
+    assert_eq!(json_text.lines().count(), 1);
+    for control in ['\u{1b}', '\u{0085}', '\u{202e}'] {
+        assert!(
+            !json_text.contains(control),
+            "raw {control:?} leaked in JSON {json_text}"
+        );
+    }
+    assert!(json_text.contains("\\u202e"), "{json_text}");
+    assert!(json_text.contains("\\u0085"), "{json_text}");
+    let decoded: serde_json::Value = serde_json::from_str(&json_text)?;
+    assert!(
+        decoded
+            .get("message")
+            .and_then(serde_json::Value::as_str)
+            .is_some_and(|msg| msg.contains('\u{202e}'))
+    );
     Ok(())
 }

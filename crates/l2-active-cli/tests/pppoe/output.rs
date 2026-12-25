@@ -4,7 +4,7 @@ use l2_active::{Limits, ReceiveEvent, pppoe::PppoeDiscoveryProbe};
 use l2_core::MacAddress;
 
 use crate::{
-    ActiveOutcome, OutputFormat, PppoeDiscoverArgs, SessionArgs,
+    ActiveOutcome, InterfaceSessionArgs, OutputFormat, PppoeDiscoverArgs, SessionArgs,
     test_support::{self, Link},
 };
 
@@ -38,15 +38,17 @@ fn json_reports_correlated_offer_without_disclosing_cookie_or_relay_token()
     )?;
     let report = probe.run(&mut link, &AtomicBool::new(false))?;
     let options = PppoeDiscoverArgs {
-        interface: l2_active_linux::InterfaceSelector::new("veth0")?,
+        scope: InterfaceSessionArgs {
+            interface: l2_active_linux::InterfaceSelector::new("veth0")?,
+            session: SessionArgs {
+                helper: None,
+                timeout_ms: 20,
+                max_received_packets: 32,
+                max_received_bytes: 65_536,
+            },
+        },
         service_name: Some("managed-service".to_owned()),
         expected_access_concentrator: vec![expected],
-        session: SessionArgs {
-            helper: None,
-            timeout_ms: 20,
-            max_received_packets: 32,
-            max_received_bytes: 65_536,
-        },
     };
     let mut output = Vec::new();
     let outcome = crate::pppoe_output::write(

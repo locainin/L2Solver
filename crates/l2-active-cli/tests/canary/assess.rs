@@ -13,8 +13,8 @@ use l2_capture::{
 use l2_core::MacAddress;
 
 use super::{
-    ActiveOutcome, BROADCAST_MAC, CanaryExpectation, CanaryMonitor, CanaryTx, HelperStage,
-    PreflightStop, SetupStop, classify_discovery_error, classify_open_error, evaluate_outcome,
+    ActiveOutcome, BROADCAST_MAC, CanaryExpectation, CanaryMonitor, CanaryTx, Error, HelperStage,
+    PreflightStop, SetupStop, classify_open_error, combine_cleanup_errors, evaluate_outcome,
     fresh_canary, validate_encapsulation_args,
 };
 
@@ -180,22 +180,48 @@ fn incomplete_receive_window_never_declares_canary_isolation() -> Result<(), Box
 fn setup_interruption_maps_to_cancelled_only_when_flag_is_set() {
     let cancelled = AtomicBool::new(true);
     assert!(matches!(
-        classify_discovery_error(io::Error::from(io::ErrorKind::Interrupted), &cancelled),
-        SetupStop::Preflight(PreflightStop::Cancelled, HelperStage::NotStarted)
-    ));
-    assert!(matches!(
         classify_open_error(io::Error::from(io::ErrorKind::Interrupted), &cancelled),
         SetupStop::Preflight(PreflightStop::Cancelled, HelperStage::Opening)
     ));
 
     let running = AtomicBool::new(false);
     assert!(matches!(
-        classify_discovery_error(io::Error::from(io::ErrorKind::Interrupted), &running),
-        SetupStop::Error(_)
-    ));
-    assert!(matches!(
         classify_open_error(io::Error::from(io::ErrorKind::Interrupted), &running),
         SetupStop::Error(_)
+    ));
+}
+
+#[test]
+fn combine_cleanup_errors_never_swallows_tx_or_rx_close_failures() {
+    assert!(matches!(
+        combine_cleanup_errors(l2_active::RunError::Allocation, Ok(()), Ok(())),
+        Error::Run(l2_active::RunError::Allocation)
+    ));
+    assert!(matches!(
+        combine_cleanup_errors(
+            l2_active::RunError::Allocation,
+            Err(io::Error::other("tx close failed")),
+            Ok(()),
+        ),
+        Error::Cleanup { .. }
+    ));
+    assert!(matches!(
+        combine_cleanup_errors(
+            l2_active::RunError::Allocation,
+            Ok(()),
+            Err(io::Error::other("rx close failed")),
+        ),
+        Error::Cleanup { .. }
+    ));
+    assert!(matches!(
+        combine_cleanup_errors(
+            l2_active::RunError::Allocation,
+            Err(io::Error::other("tx close failed")),
+            Err(io::Error::other("rx close failed")),
+        ),
+        Error::Cleanup { ref close, .. }
+            if close.to_string().contains("TX close failed")
+                && close.to_string().contains("RX close failed")
     ));
 }
 

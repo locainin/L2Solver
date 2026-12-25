@@ -30,7 +30,7 @@ fn options(interface: &str, timeout: &str) -> Result<crate::ObserveArgs, Box<dyn
 #[test]
 fn observer_budget_precedes_lookup() -> Result<(), Box<dyn Error>> {
     let mut observer = options("l2s-no-test", "500")?;
-    observer.session.timeout_ms = 0;
+    observer.scope.session.timeout_ms = 0;
     let result = prepare(&observer, &AtomicBool::new(false));
     assert!(matches!(
         result,

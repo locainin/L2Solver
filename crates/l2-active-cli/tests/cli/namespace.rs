@@ -290,6 +290,67 @@ pub fn run_cli_json(
     Ok((report, text))
 }
 
+/// Specification for an isolated veth CLI integration test
+pub struct CliCase<'a> {
+    pub fixture: &'a str,
+    pub mode: &'a str,
+    pub test: &'a str,
+    pub interface_env: &'a str,
+    pub args: &'a str,
+    pub timeout_ms: &'a str,
+    pub operation: &'a str,
+    pub status: &'a str,
+    pub sends: u64,
+    pub check_delivery_unconfirmed: bool,
+    pub evidence_ptr: Option<&'a str>,
+    pub extra_env: &'a [(&'a str, &'a str)],
+    pub markers: &'a [&'a str],
+}
+
+/// Run a parent/child isolated veth CLI case and assert its JSON report contract
+///
+/// # Errors
+/// Returns an error when the child environment or fixture execution fails
+///
+/// # Panics
+/// Panics when the JSON report fails any contract assertion
+pub fn run_cli_case(case: &CliCase<'_>) -> Result<(), Box<dyn Error>> {
+    if child_mode(case.mode)? {
+        let interface = std::env::var(case.interface_env)?;
+        let mut full: Vec<&str> = case.args.split_whitespace().collect();
+        full.extend(["--interface", interface.as_str()]);
+        let (report, _) = run_cli_json(&full, case.timeout_ms)?;
+        assert_eq!(crate::json_str(&report, "/operation")?, case.operation);
+        assert_eq!(crate::json_str(&report, "/status")?, case.status);
+        assert_eq!(crate::json_str(&report, "/completion")?, "complete");
+        assert_eq!(
+            crate::json_u64(&report, "/tx/accepted_packets")?,
+            case.sends
+        );
+        if case.check_delivery_unconfirmed {
+            assert!(!crate::json_bool(&report, "/tx/delivery_confirmed")?);
+        }
+        assert!(crate::json_bool(&report, "/cleanup/confirmed")?);
+        if let Some(pointer) = case.evidence_ptr {
+            let evidence = report.pointer(pointer).ok_or("missing peer evidence")?;
+            assert!(
+                evidence.as_u64().is_some_and(|value| value != 0)
+                    || evidence.as_array().is_some_and(|items| !items.is_empty()),
+                "assessment did not retain peer evidence at {pointer}: {report}"
+            );
+        }
+        return Ok(());
+    }
+    run_veth_fixture(
+        case.fixture,
+        case.mode,
+        case.test,
+        case.extra_env,
+        case.markers,
+    )?;
+    Ok(())
+}
+
 /// Encode bytes as lowercase hex for passing fixtures over environment variables
 #[must_use]
 pub fn hex_encode(bytes: &[u8]) -> String {

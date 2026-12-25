@@ -49,6 +49,8 @@ fn json_array<'a>(
 mod cancellation;
 #[path = "cli/capabilities.rs"]
 mod capabilities;
+#[path = "cli/coverage.rs"]
+mod coverage;
 #[path = "cli/dhcp.rs"]
 mod dhcp;
 #[cfg(target_os = "linux")]
@@ -80,8 +82,13 @@ mod mpls;
 #[cfg(target_os = "linux")]
 #[path = "cli/namespace.rs"]
 mod namespace;
+#[cfg(target_os = "linux")]
+#[path = "vlan_assessment/namespace.rs"]
+mod namespace_tests;
 #[path = "cli/ndp.rs"]
 mod ndp;
+#[path = "cli/new_commands.rs"]
+mod new_commands;
 #[path = "cli/output.rs"]
 mod output;
 #[cfg(target_os = "linux")]

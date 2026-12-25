@@ -4,7 +4,7 @@ use l2_active::{Limits, ReceiveEvent, mka::MkaPostureProbe};
 use l2_core::MacAddress;
 
 use crate::{
-    ActiveOutcome, Dot1xProbeArgs, OutputFormat, SessionArgs,
+    ActiveOutcome, Dot1xProbeArgs, InterfaceSessionArgs, OutputFormat, SessionArgs,
     test_support::{self, Link},
 };
 
@@ -28,15 +28,17 @@ fn json_reports_posture_without_raw_mka_or_key_material() -> Result<(), Box<dyn 
     )?;
     let report = probe.run(&mut link, &AtomicBool::new(false))?;
     let options = Dot1xProbeArgs {
-        interface: l2_active_linux::InterfaceSelector::new("veth0")?,
+        scope: InterfaceSessionArgs {
+            interface: l2_active_linux::InterfaceSelector::new("veth0")?,
+            session: SessionArgs {
+                helper: None,
+                timeout_ms: 20,
+                max_received_packets: 32,
+                max_received_bytes: 65_536,
+            },
+        },
         allow_eapol_start: true,
         dedicated_interface: true,
-        session: SessionArgs {
-            helper: None,
-            timeout_ms: 20,
-            max_received_packets: 32,
-            max_received_bytes: 65_536,
-        },
     };
     let mut output = Vec::new();
     let outcome = crate::mka_output::write(
