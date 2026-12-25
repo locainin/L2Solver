@@ -201,7 +201,7 @@ fn copy_verified_range(
         digest.update(part);
         remaining -= count;
     }
-    if format!("{:x}", digest.finalize()) != artifact.sha256 {
+    if l2_core::hex::encode_hex(&digest.finalize()) != artifact.sha256 {
         return Err(invalid_input("artifact changed while it was published"));
     }
     Ok(())

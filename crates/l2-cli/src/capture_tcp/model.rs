@@ -32,7 +32,7 @@ impl FrameSource {
             packet_index,
             captured_length: packet.captured_len(),
             original_length: packet.metadata().original_len(),
-            captured_sha256: format!("{:x}", Sha256::digest(packet.bytes())),
+            captured_sha256: l2_core::hex::encode_hex(&Sha256::digest(packet.bytes())),
         }
     }
 }

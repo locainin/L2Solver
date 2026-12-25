@@ -420,7 +420,7 @@ impl DiscoveryResultStore {
         if units != expected_units
             || usize::try_from(total)? != summary.output_length
             || summary.output_sha256.as_deref().is_some_and(|expected| {
-                !valid_sha256(expected) || format!("{:x}", hasher.finalize()) != expected
+                !valid_sha256(expected) || l2_core::hex::encode_hex(&hasher.finalize()) != expected
             })
         {
             return Err(invalid_store(

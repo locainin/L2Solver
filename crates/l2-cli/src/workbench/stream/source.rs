@@ -40,7 +40,7 @@ pub(super) fn scan(file: &mut (impl Read + Seek), path: &Path) -> Result<Source,
         source.collection_summary()
     };
     Ok(Source {
-        id: format!("sha256:{:x}", hash.finalize()),
+        id: format!("sha256:{}", l2_core::hex::encode_hex(&hash.finalize())),
         label: label(path, "capture").to_owned(),
         length,
         frames,

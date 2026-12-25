@@ -141,7 +141,11 @@ fn read_case<R: BufRead, W: Write>(
     }
     canonical.write_all(b"]}\n")?;
     // The canonical digest covers the complete graph, including limitations and receipts
-    if format!("case-{:x}", canonical.digest.finalize()) != header.case_id {
+    if format!(
+        "case-{}",
+        l2_core::hex::encode_hex(&canonical.digest.finalize())
+    ) != header.case_id
+    {
         return Err(invalid("evidence Case identity does not match its graph"));
     }
     Ok(())

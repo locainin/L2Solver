@@ -157,7 +157,7 @@ impl<'a, R> WorkHashReader<'a, R> {
     }
 
     fn finish(self) -> (usize, String) {
-        (self.work, format!("{:x}", self.digest.finalize()))
+        (self.work, l2_core::hex::encode_hex(&self.digest.finalize()))
     }
 }
 

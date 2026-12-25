@@ -165,7 +165,7 @@ fn selection_report(
         captured_length: packet.captured_len(),
         original_length: metadata.original_len(),
         truncated: packet.is_truncated(),
-        captured_sha256: format!("{:x}", Sha256::digest(packet.bytes())),
+        captured_sha256: l2_core::hex::encode_hex(&Sha256::digest(packet.bytes())),
         captured_frame_offset: offset,
         selected_length,
     }

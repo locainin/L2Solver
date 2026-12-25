@@ -717,7 +717,7 @@ fn finish_component(mut component: ComponentWriter) -> Result<(Component, Writte
     let digest = Component {
         directory: None,
         bytes: component.bytes,
-        sha256: format!("{:x}", component.hash.finalize()),
+        sha256: l2_core::hex::encode_hex(&component.hash.finalize()),
     };
     Ok((
         digest,
@@ -837,7 +837,7 @@ fn verified_component(directory: &HeldDirectory, name: &str, expected: &Componen
     let named = directory.open_file(name)?.metadata()?;
     if !same_content_identity(&before, &after)
         || !same_content_identity(&after, &named)
-        || format!("{:x}", hasher.finalize()) != expected.sha256
+        || l2_core::hex::encode_hex(&hasher.finalize()) != expected.sha256
     {
         return Err(corrupt());
     }

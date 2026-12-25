@@ -79,7 +79,7 @@ impl SourceHasher {
         }
         let prefix_sha256 = checkpoint
             .filter(|offset| *offset == 0)
-            .map(|_| format!("{:x}", Sha256::new().finalize()));
+            .map(|_| l2_core::hex::encode_hex(&Sha256::new().finalize()));
         Ok(Self {
             hasher: Sha256::new(),
             source_length,
@@ -123,7 +123,7 @@ impl SourceHasher {
     pub(super) fn current_digest(&self) -> String {
         let mut current = self.hasher.clone();
         current.update(&self.pending);
-        format!("{:x}", current.finalize())
+        l2_core::hex::encode_hex(&current.finalize())
     }
 
     fn observe(&mut self, bytes: &[u8]) -> io::Result<()> {
@@ -181,7 +181,7 @@ impl SourceHasher {
                 .ok_or_else(|| io::Error::other("source hash boundary is invalid"))?;
             self.hasher.update(part);
             self.committed = boundary;
-            let digest = format!("{:x}", self.hasher.clone().finalize());
+            let digest = l2_core::hex::encode_hex(&self.hasher.clone().finalize());
             if self.checkpoint == Some(boundary) {
                 self.prefix_sha256 = Some(digest.clone());
                 self.checkpoint = None;
@@ -259,7 +259,7 @@ impl SourceHasher {
             None
         };
         Ok(HashResult {
-            source_sha256: format!("{:x}", self.hasher.finalize()),
+            source_sha256: l2_core::hex::encode_hex(&self.hasher.finalize()),
             prefix_sha256: self.prefix_sha256,
             zip_observation,
         })

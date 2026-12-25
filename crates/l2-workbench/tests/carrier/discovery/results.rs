@@ -307,7 +307,7 @@ struct DigestWriter {
 
 impl DigestWriter {
     fn finish(self) -> String {
-        format!("{:x}", self.hasher.finalize())
+        l2_core::hex::encode_hex(&self.hasher.finalize())
     }
 }
 

@@ -288,7 +288,7 @@ impl ArtifactCollection {
         provenance: &ArtifactProvenance,
         memory: Option<&MemoryBudget>,
     ) -> Result<AddOutcome, Box<dyn Error>> {
-        let digest = format!("{:x}", Sha256::digest(bytes));
+        let digest = l2_core::hex::encode_hex(&Sha256::digest(bytes));
         self.add_bytes_with_digest(bytes, &digest, suggested_name, provenance, memory)
     }
 
@@ -932,7 +932,7 @@ impl ArtifactCollection {
 
     fn origin_index_path(origin_directory: &Path, canonical_origin: &[u8]) -> PathBuf {
         let digest = Sha256::digest(canonical_origin);
-        origin_directory.join(format!("{digest:x}"))
+        origin_directory.join(l2_core::hex::encode_hex(&digest))
     }
 
     fn unique_file_name(&self, suggested: &str) -> io::Result<String> {
@@ -1247,7 +1247,7 @@ fn scan_open_file(
     source
         .seek(SeekFrom::Start(0))
         .map_err(|_| OpenFileCopyError::Source)?;
-    Ok((length, format!("{:x}", hasher.finalize())))
+    Ok((length, l2_core::hex::encode_hex(&hasher.finalize())))
 }
 
 fn valid_sha256(value: &str) -> bool {

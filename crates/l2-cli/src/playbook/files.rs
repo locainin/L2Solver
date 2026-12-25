@@ -11,7 +11,7 @@ use std::{
 };
 
 pub(super) fn digest(bytes: &[u8]) -> String {
-    format!("{:x}", Sha256::digest(bytes))
+    l2_core::hex::encode_hex(&Sha256::digest(bytes))
 }
 
 pub(super) fn destination(path: &Path, resume: bool) -> Result<bool> {
@@ -34,12 +34,12 @@ pub(super) fn check_size(path: &Path, limit: u64) -> Result<u64> {
 }
 
 fn hash_file(path: &Path, limit: u64) -> Result<String> {
-    let mut hash = Sha256::new();
+    let mut hash = crate::io_writers::DigestWriter::new();
     let mut reader = input::regular_no_follow(path)?.take(limit + 1);
     if io::copy(&mut reader, &mut hash)? > limit {
         return Err(format!("{} exceeds {limit} bytes", path.display()).into());
     }
-    Ok(format!("{:x}", hash.finalize()))
+    Ok(hash.finish())
 }
 
 fn verify_bytes(path: &Path, bytes: &[u8]) -> Result<()> {

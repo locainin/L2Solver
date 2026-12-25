@@ -11,7 +11,7 @@ pub(super) fn identity(hypothesis: &str, value: &[u8], evidence: &str) -> Result
         digest.update(u64::try_from(part.len())?.to_be_bytes());
         digest.update(part);
     }
-    Ok(format!("{:x}", digest.finalize()))
+    Ok(l2_core::hex::encode_hex(&digest.finalize()))
 }
 
 /// Check the digest before decoding the value that can affect a conclusion

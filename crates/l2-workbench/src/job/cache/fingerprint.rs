@@ -386,7 +386,7 @@ fn sample_digest(file: &mut (impl Read + Seek), size_bytes: u64) -> Result<Strin
             remaining -= read_length;
         }
     }
-    Ok(format!("{:x}", hasher.finalize()))
+    Ok(l2_core::hex::encode_hex(&hasher.finalize()))
 }
 
 fn sample_ranges(size_bytes: u64) -> Vec<(u64, u64)> {
@@ -428,7 +428,7 @@ fn full_digest(
     if file.read(&mut extra)? != 0 {
         return Err(CacheError::SourceChanged);
     }
-    Ok(format!("{:x}", hasher.finalize()))
+    Ok(l2_core::hex::encode_hex(&hasher.finalize()))
 }
 
 pub(super) fn metadata_identity(metadata: &Metadata) -> MetadataIdentity {

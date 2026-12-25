@@ -311,7 +311,7 @@ fn record_case_identity(
     let mut digest = EvidenceDigest::default();
     flow.result.case.write_json(&mut digest)?;
     let identity = json!({
-        "evidence_sha256": format!("{:x}", digest.hasher.finalize()),
+        "evidence_sha256": l2_core::hex::encode_hex(&digest.hasher.finalize()),
         "evidence_bytes": digest.bytes,
         "coverage": recovered.recovery.coverage,
         "omissions": recovered.recovery.omissions,

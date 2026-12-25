@@ -160,7 +160,7 @@ fn changed_output_with_matching_hash_is_not_a_valid_rule_result() -> TestResult<
     let mut raw = STANDARD.decode(payload.as_str().ok_or("invalid output encoding")?)?;
     *raw.first_mut().ok_or("empty output")? ^= 1;
     *payload = json!(STANDARD.encode(&raw));
-    let digest = format!("{:x}", Sha256::digest(&raw));
+    let digest = l2_core::hex::encode_hex(&Sha256::digest(&raw));
     let check = candidate
         .pointer_mut("/candidate/discovery/checks")
         .and_then(Value::as_array_mut)

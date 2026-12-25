@@ -12,4 +12,4 @@ path = "src/lib.rs"
 workspace = true
 
 [dependencies]
-l2-capture = { version = "=0.1.0", path = "../l2-capture" }
+l2-capture.workspace = true

@@ -40,5 +40,5 @@ pub fn file_sha256(file: &mut File) -> TestResult<String> {
         }
         digest.update(buffer.get(..count).ok_or("digest buffer length invalid")?);
     }
-    Ok(format!("{:x}", digest.finalize()))
+    Ok(l2_core::hex::encode_hex(&digest.finalize()))
 }

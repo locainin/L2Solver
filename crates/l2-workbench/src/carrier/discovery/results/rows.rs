@@ -157,7 +157,7 @@ pub(super) fn visit_output_blob(
     if consumed != expected_length {
         return Err(invalid_store("stored output bytes are truncated"));
     }
-    Ok(format!("{:x}", row_digest.finalize()))
+    Ok(l2_core::hex::encode_hex(&row_digest.finalize()))
 }
 
 pub(super) fn put_metadata<T: Serialize>(

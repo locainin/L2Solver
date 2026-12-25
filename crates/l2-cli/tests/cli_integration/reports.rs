@@ -88,7 +88,7 @@ fn registry_pins_bytes_and_audits_requests() -> Result {
     }
     assert!(start.elapsed() < Duration::from_secs(2));
     drop(stalled);
-    let id = format!("{:x}", Sha256::digest(SAMPLE));
+    let id = l2_core::hex::encode_hex(&Sha256::digest(SAMPLE));
     let mut download = client(dir);
     download.args(["download", &id, "saved"]);
     assert!(download.output()?.status.success());
@@ -113,8 +113,8 @@ fn shell_browses_snapshots_without_running_commands() -> Result {
     let temp = tempfile::tempdir()?;
     let dir = temp.path();
     let service = start(dir, "2", "6")?;
-    let id = format!("{:x}", Sha256::digest(SAMPLE));
-    let other = format!("{:x}", Sha256::digest([SAMPLE, b" "].concat()));
+    let id = l2_core::hex::encode_hex(&Sha256::digest(SAMPLE));
+    let other = l2_core::hex::encode_hex(&Sha256::digest([SAMPLE, b" "].concat()));
     let mut shell = client(dir)
         .arg("shell")
         .stdin(Stdio::piped())
@@ -147,7 +147,7 @@ fn shell_browses_snapshots_without_running_commands() -> Result {
 fn rejects_substitution_and_existing_destinations() -> Result {
     let temp = tempfile::tempdir()?;
     let dir = temp.path();
-    let id = format!("{:x}", Sha256::digest(SAMPLE));
+    let id = l2_core::hex::encode_hex(&Sha256::digest(SAMPLE));
     let (server, _shutdown) = fake_service(dir, vec![Some(b"{}".to_vec()), Some(SAMPLE.to_vec())])?;
     let mut download = client(dir);
     download.args(["download", &id, "saved"]);
@@ -172,7 +172,7 @@ fn idle_service_expires() -> Result {
 #[test]
 fn receive_and_verify_require_the_expected_digest() -> Result {
     let dir = tempfile::tempdir()?;
-    let id = format!("{:x}", Sha256::digest(SAMPLE));
+    let id = l2_core::hex::encode_hex(&Sha256::digest(SAMPLE));
     let mut receiver = cli(dir.path())
         .args(["receive", &id, "copy"])
         .stdin(Stdio::piped())
@@ -304,7 +304,7 @@ fn client_limits_untrusted_responses() -> Result {
 fn access_controls_discovery_and_direct_download() -> Result {
     let temp = tempfile::tempdir()?;
     let dir = temp.path();
-    let id = format!("{:x}", Sha256::digest(SAMPLE));
+    let id = l2_core::hex::encode_hex(&Sha256::digest(SAMPLE));
     for access in ["health", "metadata"] {
         let service = configured(dir, "4", "5", &["--access", access])?;
         assert!(client(dir).arg("health").output()?.status.success());

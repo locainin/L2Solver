@@ -203,7 +203,7 @@ where
     }
     Ok((
         report,
-        format!("sha256:{:x}", hasher.finalize()),
+        format!("sha256:{}", l2_core::hex::encode_hex(&hasher.finalize())),
         source_length,
     ))
 }
@@ -270,7 +270,10 @@ fn hash_reader<R: Read + Seek>(reader: &mut R) -> Result<(String, u64), MftVisit
             )
             .ok_or_else(|| MftVisitError::Source(error("MFT source length overflows u64")))?;
     }
-    Ok((format!("sha256:{:x}", hasher.finalize()), source_length))
+    Ok((
+        format!("sha256:{}", l2_core::hex::encode_hex(&hasher.finalize())),
+        source_length,
+    ))
 }
 
 fn source_read_error(read_error: &io::Error) -> MftVisitError {

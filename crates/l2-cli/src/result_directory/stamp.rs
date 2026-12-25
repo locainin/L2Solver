@@ -239,7 +239,7 @@ impl<'a> OutputHasher<'a> {
             }
         }
         self.job.check_cancelled().map_err(io::Error::other)?;
-        Ok(format!("{:x}", hasher.finalize()))
+        Ok(l2_core::hex::encode_hex(&hasher.finalize()))
     }
 
     fn prepare_buffer(&mut self) -> io::Result<()> {

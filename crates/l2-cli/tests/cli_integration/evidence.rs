@@ -528,7 +528,10 @@ fn verifies_policy_even_after_manifest_reencoding() -> Result {
         .collect::<String>();
     fs::write(
         path,
-        edited.replace(checksum, &format!("{:x}", Sha256::digest(compact))),
+        edited.replace(
+            checksum,
+            &l2_core::hex::encode_hex(&Sha256::digest(compact)),
+        ),
     )?;
     cli(root, &["verify", "out"], false)
 }

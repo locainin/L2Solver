@@ -370,7 +370,7 @@ fn installed_tshark_policy() -> Result<(), Box<dyn Error>> {
     let report: serde_json::Value = serde_json::from_slice(&output)?;
     serde_json::from_value::<l2_workbench::tshark::TsharkReport>(report.clone())?.validate()?;
     let source_bytes = fs::read(capture)?;
-    let expected_source_hash = format!("{:x}", Sha256::digest(&source_bytes));
+    let expected_source_hash = l2_core::hex::encode_hex(&Sha256::digest(&source_bytes));
     assert_source_and_provenance(&report, &expected_source_hash)?;
     assert_tool_receipt(&report, &keylog)?;
     Ok(())
@@ -470,7 +470,7 @@ fn assert_tool_receipt(report: &serde_json::Value, keylog: &Path) -> Result<(), 
     }));
     let profile = json_field(tool, "profile")?;
     let tls_keylog = json_field(profile, "tls_keylog")?;
-    let expected_keylog_hash = format!("{:x}", Sha256::digest(fs::read(keylog)?));
+    let expected_keylog_hash = l2_core::hex::encode_hex(&Sha256::digest(fs::read(keylog)?));
     assert_eq!(
         json_field(tls_keylog, "sha256")?.as_str(),
         Some(expected_keylog_hash.as_str())

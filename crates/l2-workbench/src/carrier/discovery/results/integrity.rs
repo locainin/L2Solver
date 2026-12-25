@@ -85,7 +85,7 @@ pub(super) fn content_digest(
     digest_candidate_rows(connection, max_record_bytes, &mut digest)?;
     digest_printable_run_rows(connection, max_record_bytes, &mut digest)?;
     digest_output_rows(connection, &mut digest)?;
-    Ok(format!("{:x}", digest.finalize()))
+    Ok(l2_core::hex::encode_hex(&digest.finalize()))
 }
 
 /// Index-only digest for `StoreWriter::finish` inside its exclusive write transaction
@@ -167,7 +167,7 @@ pub(super) fn writer_content_digest(
         }
     }
 
-    Ok(format!("{:x}", digest.finalize()))
+    Ok(l2_core::hex::encode_hex(&digest.finalize()))
 }
 
 fn digest_sample_receipt_rows(

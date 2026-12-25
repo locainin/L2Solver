@@ -117,7 +117,7 @@ impl Journal {
                     .ok_or_else(|| invalid("object reader returned an invalid byte count"))?,
             );
         }
-        if format!("{:x}", digest.finalize()) != expected {
+        if l2_core::hex::encode_hex(&digest.finalize()) != expected {
             return Err(invalid("journal evidence object hash mismatch"));
         }
         Ok(())

@@ -196,6 +196,9 @@ fn v1_content_digest_matches_legacy_hash_format() -> Result<(), Box<dyn std::err
     legacy.update(summary_bytes);
     legacy.update(plan.as_bytes());
     legacy_v1_table_digests(&db, &mut legacy)?;
-    assert_eq!(format!("{:x}", legacy.finalize()), summary.result_sha256);
+    assert_eq!(
+        l2_core::hex::encode_hex(&legacy.finalize()),
+        summary.result_sha256
+    );
     Ok(())
 }

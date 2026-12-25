@@ -95,7 +95,7 @@ fn copy_base_case(
         output.write_all(bytes)?;
     }
     output.sync_all()?;
-    if format!("{:x}", digest.finalize()) != expected_hash {
+    if l2_core::hex::encode_hex(&digest.finalize()) != expected_hash {
         return Err(invalid("base case changed before journal migration"));
     }
     Ok(())
