@@ -109,6 +109,8 @@ mod switching {
     mod vtp_probe;
 }
 
+#[path = "suites/canary.rs"]
+mod canary;
 #[path = "suites/dot1q.rs"]
 mod dot1q;
 #[path = "suites/first_hop_glbp.rs"]
@@ -125,8 +127,8 @@ mod pagp;
 mod pppoe;
 #[path = "suites/regressions.rs"]
 mod regressions;
-#[path = "suites/router_dhcpv6_canary.rs"]
-mod router_dhcpv6_canary;
+#[path = "suites/router_dhcpv6.rs"]
+mod router_dhcpv6;
 #[path = "suites/udld.rs"]
 mod udld;
 #[path = "suites/vxlan.rs"]
