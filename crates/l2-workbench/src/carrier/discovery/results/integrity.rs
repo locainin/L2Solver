@@ -69,17 +69,11 @@ fn init_content_digest(
     Ok(digest)
 }
 
-fn update_optional_digest(digest: &mut Sha256, value: Option<&str>) {
-    match value {
-        Some(value) => {
-            digest.update([1]);
-            digest.update(value.as_bytes());
-        }
-        None => digest.update([0]),
-    }
-}
-
 /// Full verification digest reading and re-hashing every stored payload and index column
+///
+/// Preserves the exact `l2solver-carrier-discovery-results-v1` digest byte stream for
+/// compatibility with existing v1 stores while authenticating index columns against their
+/// SHA-256-verified JSON receipts
 pub(super) fn content_digest(
     connection: &Connection,
     summary: &StoredDiscoverySummary,
@@ -131,26 +125,24 @@ pub(super) fn writer_content_digest(
             let control_digest = row.get_ref(3)?.as_str_or_null()?;
             digest.update(u64::try_from(id)?.to_le_bytes());
             digest.update(stored_digest.as_bytes());
-            update_optional_digest(&mut digest, discovery_digest);
-            update_optional_digest(&mut digest, control_digest);
+            if let Some(value) = discovery_digest {
+                digest.update(value.as_bytes());
+            }
+            if let Some(value) = control_digest {
+                digest.update(value.as_bytes());
+            }
         }
     }
 
     digest.update(b"printable_runs");
     {
-        let mut statement = connection.prepare(
-            "SELECT run_id, candidate_id, partition, payload_sha256 \
-             FROM printable_runs ORDER BY run_id",
-        )?;
+        let mut statement = connection
+            .prepare("SELECT run_id, payload_sha256 FROM printable_runs ORDER BY run_id")?;
         let mut rows = statement.query([])?;
         while let Some(row) = rows.next()? {
             let id = row.get::<_, i64>(0)?;
-            let candidate_id = row.get::<_, i64>(1)?;
-            let partition = row.get_ref(2)?.as_str()?;
-            let stored_digest = row.get_ref(3)?.as_str()?;
+            let stored_digest = row.get_ref(1)?.as_str()?;
             digest.update(u64::try_from(id)?.to_le_bytes());
-            digest.update(u64::try_from(candidate_id)?.to_le_bytes());
-            digest.update(partition.as_bytes());
             digest.update(stored_digest.as_bytes());
         }
     }
@@ -310,8 +302,12 @@ fn digest_candidate_rows(
         }
         digest.update(u64::try_from(id)?.to_le_bytes());
         digest.update(stored_digest.as_bytes());
-        update_optional_digest(digest, discovery_digest.as_deref());
-        update_optional_digest(digest, control_digest.as_deref());
+        if let Some(value) = discovery_digest {
+            digest.update(value.as_bytes());
+        }
+        if let Some(value) = control_digest {
+            digest.update(value.as_bytes());
+        }
     }
     Ok(())
 }
@@ -352,8 +348,6 @@ fn digest_printable_run_rows(
             ));
         }
         digest.update(u64::try_from(id)?.to_le_bytes());
-        digest.update(u64::try_from(candidate_id)?.to_le_bytes());
-        digest.update(partition.as_bytes());
         digest.update(stored_digest.as_bytes());
     }
     Ok(())
@@ -641,6 +635,114 @@ mod tests {
         )?;
         drop(db2);
         assert!(DiscoveryResultStore::open(dir2.path(), 2 * 1024 * 1024).is_err());
+        Ok(())
+    }
+
+    fn legacy_v1_table_digests(
+        db: &Connection,
+        legacy: &mut sha2::Sha256,
+    ) -> Result<(), Box<dyn std::error::Error>> {
+        use sha2::Digest;
+
+        legacy.update(b"sample_receipts");
+        {
+            let mut stmt = db.prepare(
+                "SELECT sample_id, payload_sha256 FROM sample_receipts ORDER BY sample_id",
+            )?;
+            let mut rows = stmt.query([])?;
+            while let Some(row) = rows.next()? {
+                legacy.update(u64::try_from(row.get::<_, i64>(0)?)?.to_le_bytes());
+                legacy.update(row.get_ref(1)?.as_str()?.as_bytes());
+            }
+        }
+        legacy.update(b"candidates");
+        {
+            let mut stmt = db.prepare(
+                "SELECT candidate_id, payload_sha256, discovery_sha256, control_sha256 \
+                 FROM candidates ORDER BY candidate_id",
+            )?;
+            let mut rows = stmt.query([])?;
+            while let Some(row) = rows.next()? {
+                legacy.update(u64::try_from(row.get::<_, i64>(0)?)?.to_le_bytes());
+                legacy.update(row.get_ref(1)?.as_str()?.as_bytes());
+                if let Some(value) = row.get_ref(2)?.as_str_or_null()? {
+                    legacy.update(value.as_bytes());
+                }
+                if let Some(value) = row.get_ref(3)?.as_str_or_null()? {
+                    legacy.update(value.as_bytes());
+                }
+            }
+        }
+        legacy.update(b"printable_runs");
+        {
+            let mut stmt =
+                db.prepare("SELECT run_id, payload_sha256 FROM printable_runs ORDER BY run_id")?;
+            let mut rows = stmt.query([])?;
+            while let Some(row) = rows.next()? {
+                legacy.update(u64::try_from(row.get::<_, i64>(0)?)?.to_le_bytes());
+                legacy.update(row.get_ref(1)?.as_str()?.as_bytes());
+            }
+        }
+        legacy.update(b"outputs");
+        {
+            let mut stmt = db.prepare(
+                "SELECT candidate_id, partition, unit_index, payload_sha256 \
+                 FROM outputs ORDER BY candidate_id, partition, unit_index",
+            )?;
+            let mut rows = stmt.query([])?;
+            while let Some(row) = rows.next()? {
+                legacy.update(u64::try_from(row.get::<_, usize>(0)?)?.to_le_bytes());
+                legacy.update(row.get_ref(1)?.as_str()?.as_bytes());
+                legacy.update(u64::try_from(row.get::<_, usize>(2)?)?.to_le_bytes());
+                legacy.update(row.get_ref(3)?.as_str()?.as_bytes());
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn v1_content_digest_matches_legacy_hash_format() -> Result<(), Box<dyn std::error::Error>> {
+        use sha2::{Digest, Sha256};
+
+        let dir = make_store_with_printable_runs()?;
+        let store = DiscoveryResultStore::open(dir.path(), 2 * 1024 * 1024)?;
+        let summary = store.summary();
+        let db = Connection::open_with_flags(
+            dir.path().join(RESULTS_FILE),
+            OpenFlags::SQLITE_OPEN_READ_ONLY,
+        )?;
+        let summary_bytes = serde_json::to_vec(&super::DigestSummary {
+            schema_version: summary.schema_version,
+            plan_sha256: &summary.plan_sha256,
+            identity: &summary.identity,
+            sample_receipt_count: summary.sample_receipt_count,
+            omitted_empty_sample_ids: &summary.omitted_empty_sample_ids,
+            parameter_space_size: summary.parameter_space_size,
+            input_bytes: summary.input_bytes,
+            input_budget_bytes: summary.input_budget_bytes,
+            attempted_parameters: summary.attempted_parameters,
+            attempted_transforms: summary.attempted_transforms,
+            work_bytes: summary.work_bytes,
+            work_budget_bytes: summary.work_budget_bytes,
+            candidate_budget: summary.candidate_budget,
+            output_bytes: summary.output_bytes,
+            output_budget_bytes: summary.output_budget_bytes,
+            disk_budget_bytes: summary.disk_budget_bytes,
+            candidate_count: summary.candidate_count,
+            printable_run_count: summary.printable_run_count,
+            enumeration_complete: summary.enumeration_complete,
+            limits: &summary.limits,
+        })?;
+        let plan: String =
+            db.query_row("SELECT value FROM metadata WHERE key = 'plan'", [], |row| {
+                row.get(0)
+            })?;
+        let mut legacy = Sha256::new();
+        legacy.update(b"l2solver-carrier-discovery-results-v1\0");
+        legacy.update(summary_bytes);
+        legacy.update(plan.as_bytes());
+        legacy_v1_table_digests(&db, &mut legacy)?;
+        assert_eq!(format!("{:x}", legacy.finalize()), summary.result_sha256);
         Ok(())
     }
 }

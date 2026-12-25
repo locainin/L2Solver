@@ -32,6 +32,15 @@ pub fn discover_samples_to_store(
     writer.finish(&report)
 }
 
+const COMPETITOR_UPDATE_BATCH: usize = 64;
+
+struct CompetitorUpdate {
+    candidate_id: usize,
+    previous_len: usize,
+    encoded: String,
+    encoded_digest: String,
+}
+
 pub(in crate::carrier::discovery) struct StoreWriter {
     connection: Connection,
     directory: Directory,
@@ -267,50 +276,117 @@ impl StoreWriter {
         Ok(())
     }
 
-    fn finalize_competitor_counts(&mut self) -> Result<(), Box<dyn Error>> {
-        let groups: Vec<(String, usize)> = {
-            let mut statement = self.connection.prepare(
+    fn next_competitor_group_batch(
+        &self,
+        after_digest: Option<&str>,
+    ) -> Result<Vec<(String, usize)>, Box<dyn Error>> {
+        let limit = i64::try_from(COMPETITOR_UPDATE_BATCH)?;
+        let mut groups = Vec::with_capacity(COMPETITOR_UPDATE_BATCH);
+        if let Some(cursor) = after_digest {
+            let mut statement = self.connection.prepare_cached(
+                "SELECT discovery_sha256, COUNT(*) FROM candidates \
+                 WHERE discovery_sha256 IS NOT NULL AND discovery_sha256 > ?1 \
+                 GROUP BY discovery_sha256 HAVING COUNT(*) > 1 \
+                 ORDER BY discovery_sha256 LIMIT ?2",
+            )?;
+            let mut rows = statement.query(params![cursor, limit])?;
+            while let Some(row) = rows.next()? {
+                groups.push((row.get::<_, String>(0)?, row.get::<_, usize>(1)?));
+            }
+        } else {
+            let mut statement = self.connection.prepare_cached(
                 "SELECT discovery_sha256, COUNT(*) FROM candidates \
                  WHERE discovery_sha256 IS NOT NULL \
                  GROUP BY discovery_sha256 HAVING COUNT(*) > 1 \
-                 ORDER BY discovery_sha256",
+                 ORDER BY discovery_sha256 LIMIT ?1",
             )?;
-            let rows = statement.query_map([], |row| {
-                Ok((row.get::<_, String>(0)?, row.get::<_, usize>(1)?))
-            })?;
-            rows.collect::<Result<Vec<_>, _>>()?
-        };
-        if groups.is_empty() {
-            return Ok(());
+            let mut rows = statement.query([limit])?;
+            while let Some(row) = rows.next()? {
+                groups.push((row.get::<_, String>(0)?, row.get::<_, usize>(1)?));
+            }
         }
-        let mut updates: Vec<(usize, usize, String, String)> = Vec::new();
-        {
-            let mut select_stmt = self.connection.prepare(
-                "SELECT candidate_id, payload FROM candidates \
-                 WHERE discovery_sha256 = ?1 ORDER BY candidate_id",
-            )?;
-            for (digest, count) in groups {
-                let mut rows = select_stmt.query([&digest])?;
+        Ok(groups)
+    }
+
+    fn finalize_competitor_group(
+        &mut self,
+        discovery_digest: &str,
+        competitor_count: usize,
+        updates: &mut Vec<CompetitorUpdate>,
+    ) -> Result<(), Box<dyn Error>> {
+        let limit = i64::try_from(COMPETITOR_UPDATE_BATCH)?;
+        // Candidate IDs are non-negative integers so -1 starts before candidate_id 0
+        let mut after_candidate_id: i64 = -1;
+        loop {
+            updates.clear();
+            {
+                let mut select_stmt = self.connection.prepare_cached(
+                    "SELECT candidate_id, payload FROM candidates \
+                     WHERE discovery_sha256 = ?1 AND candidate_id > ?2 \
+                     ORDER BY candidate_id LIMIT ?3",
+                )?;
+                let mut rows =
+                    select_stmt.query(params![discovery_digest, after_candidate_id, limit])?;
                 while let Some(row) = rows.next()? {
                     let candidate_id = row.get::<_, usize>(0)?;
                     let payload = row.get::<_, String>(1)?;
                     let mut candidate: DiscoveryCandidate = serde_json::from_str(&payload)?;
-                    candidate.competitor_count = count;
+                    candidate.competitor_count = competitor_count;
                     let encoded = serde_json::to_string(&candidate)?;
                     let encoded_digest = crate::sha256(encoded.as_bytes());
-                    updates.push((candidate_id, payload.len(), encoded, encoded_digest));
+                    updates.push(CompetitorUpdate {
+                        candidate_id,
+                        previous_len: payload.len(),
+                        encoded,
+                        encoded_digest,
+                    });
                 }
             }
+            let Some(last) = updates.last() else {
+                break;
+            };
+            let last_candidate_id = i64::try_from(last.candidate_id)?;
+            let batch_full = updates.len() == COMPETITOR_UPDATE_BATCH;
+            for update in updates.iter() {
+                self.replace_logical_bytes(update.previous_len, update.encoded.len())
+                    .map_err(store_error)?;
+            }
+            {
+                let mut update_stmt = self.connection.prepare_cached(
+                    "UPDATE candidates SET payload = ?1, payload_sha256 = ?2 WHERE candidate_id = ?3",
+                )?;
+                for update in updates.drain(..) {
+                    update_stmt.execute(params![
+                        update.encoded,
+                        update.encoded_digest,
+                        update.candidate_id
+                    ])?;
+                }
+            }
+            if !batch_full {
+                break;
+            }
+            after_candidate_id = last_candidate_id;
         }
-        for (_, previous_len, encoded, _) in &updates {
-            self.replace_logical_bytes(*previous_len, encoded.len())
-                .map_err(store_error)?;
-        }
-        let mut update_stmt = self.connection.prepare(
-            "UPDATE candidates SET payload = ?1, payload_sha256 = ?2 WHERE candidate_id = ?3",
-        )?;
-        for (candidate_id, _, encoded, encoded_digest) in updates {
-            update_stmt.execute(params![encoded, encoded_digest, candidate_id])?;
+        Ok(())
+    }
+
+    fn finalize_competitor_counts(&mut self) -> Result<(), Box<dyn Error>> {
+        let mut after_digest: Option<String> = None;
+        let mut updates = Vec::with_capacity(COMPETITOR_UPDATE_BATCH);
+        loop {
+            let groups = self.next_competitor_group_batch(after_digest.as_deref())?;
+            if groups.is_empty() {
+                break;
+            }
+            let batch_full = groups.len() == COMPETITOR_UPDATE_BATCH;
+            after_digest = groups.last().map(|(digest, _)| digest.clone());
+            for (digest, count) in groups {
+                self.finalize_competitor_group(&digest, count, &mut updates)?;
+            }
+            if !batch_full {
+                break;
+            }
         }
         Ok(())
     }
@@ -366,5 +442,139 @@ impl engine::DiscoveryResultSink for StoreWriter {
 
     fn candidate(&mut self, candidate: &DiscoveryCandidate) -> Result<(), DiscoveryError> {
         self.insert_candidate(candidate)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{
+        COMPETITOR_UPDATE_BATCH, DiscoveryCandidate, DiscoveryPlan, DiscoverySample, StoreOptions,
+        StoreWriter, discover_samples_to_store,
+    };
+    use crate::{
+        carrier::{
+            Ambiguity,
+            discovery::{DiscoveryMapping, DiscoveryResultStore, ResetMode, SampleOrder},
+        },
+        derivation::BitRemainder,
+        evidence::SourceRange,
+    };
+
+    fn seed_candidate_template(
+        opts: StoreOptions,
+    ) -> Result<DiscoveryCandidate, Box<dyn std::error::Error>> {
+        let seed_dir = tempfile::tempdir()?;
+        let bytes = [0xAA_u8; 16];
+        let sample = DiscoverySample {
+            id: 1,
+            session_id: 1,
+            sequence: 1,
+            source_scope: "scope".to_owned(),
+            direction: "dir".to_owned(),
+            local_identity: "local".to_owned(),
+            bytes: &bytes,
+            mappings: vec![DiscoveryMapping {
+                offset: 0,
+                range: SourceRange {
+                    source: format!("sha256:{}", crate::sha256(&bytes)),
+                    packet: Some(1),
+                    offset: 0,
+                    length: bytes.len() as u64,
+                },
+            }],
+            ambiguity: Ambiguity::None,
+        };
+        let plan = DiscoveryPlan {
+            widths: vec![8],
+            phases: vec![0],
+            start_offsets: vec![0],
+            reset_modes: vec![ResetMode::PerSample],
+            sample_orders: vec![SampleOrder::InputOrder],
+            remainder: BitRemainder::Drop,
+            constraints: Vec::new(),
+            max_input_bytes: 4096,
+            max_work_bytes: 1024 * 1024,
+            max_candidates: 4,
+            minimum_printable_run_bytes: 4,
+            max_report_bytes: 64 * 1024,
+        };
+        discover_samples_to_store(&[sample], &plan, seed_dir.path(), opts)?;
+        DiscoveryResultStore::open(seed_dir.path(), opts.max_disk_bytes)?.candidate(0)
+    }
+
+    #[test]
+    fn finalize_competitor_counts_paginates_groups_and_candidates()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let opts = StoreOptions {
+            max_output_bytes: 1024 * 1024,
+            max_disk_bytes: 4 * 1024 * 1024,
+        };
+        let template = seed_candidate_template(opts)?;
+        let dir = tempfile::tempdir()?;
+        let mut writer = StoreWriter::create(dir.path(), opts)?;
+        let mut next_id = 0_usize;
+
+        // Exceed COMPETITOR_UPDATE_BATCH candidates inside a single competing group
+        let big_group_size = COMPETITOR_UPDATE_BATCH + 6;
+        let big_digest = crate::sha256(b"big-group");
+        for _ in 0..big_group_size {
+            let mut candidate = template.clone();
+            candidate.id = next_id;
+            if let Some(discovery) = candidate.discovery.as_mut() {
+                discovery.output_sha256 = Some(big_digest.clone());
+            }
+            writer.insert_candidate(&candidate)?;
+            next_id += 1;
+        }
+
+        // Exceed COMPETITOR_UPDATE_BATCH distinct competing groups to exercise outer pagination
+        let extra_groups = COMPETITOR_UPDATE_BATCH + 2;
+        for group_index in 0..extra_groups {
+            let group_digest = crate::sha256(format!("pair-group-{group_index}").as_bytes());
+            for _ in 0..2 {
+                let mut candidate = template.clone();
+                candidate.id = next_id;
+                if let Some(discovery) = candidate.discovery.as_mut() {
+                    discovery.output_sha256 = Some(group_digest.clone());
+                }
+                writer.insert_candidate(&candidate)?;
+                next_id += 1;
+            }
+        }
+
+        // Keep one unique candidate that must remain at competitor_count == 1
+        let singleton_id = next_id;
+        let mut singleton = template;
+        singleton.id = singleton_id;
+        if let Some(discovery) = singleton.discovery.as_mut() {
+            discovery.output_sha256 = Some(crate::sha256(b"singleton"));
+        }
+        writer.insert_candidate(&singleton)?;
+
+        writer.finalize_competitor_counts()?;
+
+        let mut stmt = writer.connection.prepare(
+            "SELECT candidate_id, payload, payload_sha256 FROM candidates ORDER BY candidate_id",
+        )?;
+        let mut rows = stmt.query([])?;
+        let mut checked = 0_usize;
+        while let Some(row) = rows.next()? {
+            let id = row.get::<_, usize>(0)?;
+            let payload = row.get::<_, String>(1)?;
+            let stored_sha = row.get::<_, String>(2)?;
+            assert_eq!(crate::sha256(payload.as_bytes()), stored_sha);
+            let parsed: DiscoveryCandidate = serde_json::from_str(&payload)?;
+            let expected = if id < big_group_size {
+                big_group_size
+            } else if id < singleton_id {
+                2
+            } else {
+                1
+            };
+            assert_eq!(parsed.competitor_count, expected);
+            checked += 1;
+        }
+        assert_eq!(checked, singleton_id + 1);
+        Ok(())
     }
 }
