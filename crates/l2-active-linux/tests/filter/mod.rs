@@ -1,4 +1,5 @@
 mod extended;
+mod extended_protocols;
 mod vm;
 
 use super as filter;
