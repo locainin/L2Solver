@@ -35,7 +35,7 @@ export L2_TEST_ACTIVE_HELPER="$qualified/l2solver-active-helper"
 run_passive() {
     # The test supplies the archived binary to the owned network-namespace lab
     CARGO_BUILD_JOBS=1 cargo nextest run --locked --package l2-cli \
-        --features live --test live --no-tests fail --test-threads 1 \
+        --features live --test live_integration --no-tests fail --test-threads 1 \
         -E 'test(=live_namespace)'
 }
 

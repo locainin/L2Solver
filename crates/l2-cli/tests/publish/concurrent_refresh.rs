@@ -133,6 +133,7 @@ fn parent_lock_contention_fails_closed_and_releases_for_retry() -> TestResult {
 }
 
 #[test]
+#[ignore = "child-only re-exec helper spawned by concurrent_refresh tests"]
 fn paused_refresh_child() -> TestResult {
     let Some(root) = std::env::var_os("L2_TEST_REFRESH_CRASH_ROOT") else {
         return Ok(());
@@ -159,7 +160,11 @@ fn process_contention_and_killed_lock_owner_preserve_the_previous_result() -> Te
     publish::create_directory(&destination, |staging| write_output(staging, "original"))?;
     let mut child = OwnedChild(
         Command::new(std::env::current_exe()?)
-            .args(["--exact", "concurrent_refresh::paused_refresh_child"])
+            .args([
+                "--exact",
+                "publish::test_hooks::suite::concurrent_refresh::paused_refresh_child",
+                "--ignored",
+            ])
             .env("L2_TEST_REFRESH_CRASH_ROOT", root.path())
             .stdout(Stdio::null())
             .stderr(Stdio::null())

@@ -10,15 +10,7 @@ use l2_workbench::{
 };
 
 fn aligned_archive(contents: &[u8]) -> TestResult<Vec<u8>> {
-    for padding in 0..5 {
-        let mut member = contents.to_vec();
-        member.resize(member.len() + padding, b'~');
-        let archive = super::super::tests::stored_zip_entries(&[(b"data.bin", &member)])?;
-        if archive.len().is_multiple_of(5) {
-            return Ok(archive);
-        }
-    }
-    Err("archive could not be aligned to the independent record payload".into())
+    super::super::test_support::aligned_stored_zip(b"data.bin", contents, b'~', 5)
 }
 
 fn message_parts(archive: &[u8], identifier: [u8; 3]) -> TestResult<Vec<Vec<u8>>> {

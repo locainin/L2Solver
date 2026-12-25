@@ -3,31 +3,21 @@ use l2_workbench::evidence::Case;
 use serde_json::{Value, json};
 use std::{error::Error, fs, path::Path};
 
-#[path = "../capture_tcp/frame.rs"]
-mod tcp_support;
+use crate::capture_tcp::support as tcp_support;
 
 const MANIFEST_LIMITATION: &str = "Acquisition note retained only in the bundle manifest";
 
 fn capture_with_context_only_tcp_run() -> Result<Vec<u8>, Box<dyn Error>> {
     let mut bytes = empty_capture();
     let tcp = tcp_support::frame(100, 0x02, b"abc", Vec::new(), 0)?;
-    append_record(&mut bytes, tcp.bytes(), 1)?;
-    append_record(
+    crate::pcap_support::append_pcap_record(&mut bytes, 1, 0, tcp.bytes())?;
+    crate::pcap_support::append_pcap_record(
         &mut bytes,
-        &ipv4_header_frame([192, 0, 2, 2], [192, 0, 2, 1]),
         2,
+        0,
+        &ipv4_header_frame([192, 0, 2, 2], [192, 0, 2, 1]),
     )?;
     Ok(bytes)
-}
-
-fn append_record(bytes: &mut Vec<u8>, frame: &[u8], timestamp: u32) -> Result<(), Box<dyn Error>> {
-    let length = u32::try_from(frame.len())?;
-    bytes.extend_from_slice(&timestamp.to_le_bytes());
-    bytes.extend_from_slice(&0_u32.to_le_bytes());
-    bytes.extend_from_slice(&length.to_le_bytes());
-    bytes.extend_from_slice(&length.to_le_bytes());
-    bytes.extend_from_slice(frame);
-    Ok(())
 }
 
 fn stream_bundle(input: &Path, bundle: &Path, capture: &[u8]) -> Result<(), Box<dyn Error>> {

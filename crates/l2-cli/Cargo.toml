@@ -89,41 +89,17 @@ name = "offline"
 harness = false
 
 [[test]]
-name = "arguments"
+name = "workbench_integration"
 required-features = ["workbench"]
 
 [[test]]
-name = "cache"
-required-features = ["workbench"]
+name = "playbook_integration"
+required-features = ["playbook"]
 
 [[test]]
-name = "capture_tcp"
-required-features = ["workbench"]
+name = "live_integration"
+required-features = ["live"]
 
 [[test]]
-name = "collection"
-required-features = ["workbench"]
-
-[[test]]
-name = "collection_authority"
-required-features = ["workbench"]
-
-[[test]]
-name = "collection_loss"
-required-features = ["workbench"]
-
-[[test]]
-name = "export"
-required-features = ["workbench"]
-
-[[test]]
-name = "export_help"
-required-features = ["workbench"]
-
-[[test]]
-name = "publish"
-required-features = ["workbench"]
-
-[[test]]
-name = "workbench"
-required-features = ["workbench"]
+name = "dev_integration"
+required-features = ["dev-tools"]

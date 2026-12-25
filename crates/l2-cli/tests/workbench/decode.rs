@@ -60,99 +60,65 @@ fn imported_bytes_decoded_reproducible_receipt() -> Result<(), Box<dyn Error>> {
 }
 
 #[test]
-fn failed_recipe_receipt_incomplete() -> Result<(), Box<dyn Error>> {
-    let directory = tempfile::tempdir()?;
-    let imported = directory.path().join("candidate.bin");
-    let recipe = directory.path().join("recipe.json");
-    fs::write(&imported, b"4g")?;
-    fs::write(
-        &recipe,
-        br#"{"steps":[{"kind":"hex_decode"}],"constraints":[]}"#,
-    )?;
-    let imported_case = run(
-        &["import", "-", path_arg(&imported)?, "--kind", "binary"],
-        &Case::new().to_json()?,
-    )?;
-    assert!(imported_case.status.success());
-    let case = Case::from_json(&imported_case.stdout)?;
-    let input_node = case
-        .nodes()
-        .iter()
-        .find(|node| node.kind == "imported_source")
-        .ok_or("missing imported source node")?;
-    let id = input_node.id.to_string();
-
-    let output = run(
-        &["decode", "-", "--node", &id, "--recipe", path_arg(&recipe)?],
-        &imported_case.stdout,
-    )?;
-
-    assert_eq!(output.status.code(), Some(3));
-    let case = Case::from_json(&output.stdout)?;
-    let receipt = receipt(&case)?;
-    assert_eq!(
-        receipt.pointer("/status/status").and_then(Value::as_str),
-        Some("failed")
-    );
-    assert_eq!(
-        receipt
-            .pointer("/steps/0/status/status")
-            .and_then(Value::as_str),
-        Some("failed")
-    );
-    assert!(
-        case.nodes()
+fn failed_and_violated_recipes_retain_receipt_and_incomplete_status() -> Result<(), Box<dyn Error>>
+{
+    let cases = [
+        (
+            b"4g".as_slice(),
+            br#"{"steps":[{"kind":"hex_decode"}],"constraints":[]}"#.as_slice(),
+            "failed",
+            "/steps/0/status/status",
+            "failed",
+        ),
+        (
+            b"bytes",
+            br#"{"steps":[{"kind":"reverse"}],"constraints":[{"kind":"length","bytes":99}]}"#,
+            "completed",
+            "/constraints/0/status/status",
+            "violated",
+        ),
+    ];
+    for (input_bytes, recipe_bytes, expected_status, detail_pointer, expected_detail) in cases {
+        let directory = tempfile::tempdir()?;
+        let imported = directory.path().join("candidate.bin");
+        let recipe = directory.path().join("recipe.json");
+        fs::write(&imported, input_bytes)?;
+        fs::write(&recipe, recipe_bytes)?;
+        let imported_case = run(
+            &["import", "-", path_arg(&imported)?, "--kind", "binary"],
+            &Case::new().to_json()?,
+        )?;
+        assert!(imported_case.status.success());
+        let case = Case::from_json(&imported_case.stdout)?;
+        let input_node = case
+            .nodes()
             .iter()
-            .any(|node| node.kind == "decoding_output")
-    );
-    Ok(())
-}
+            .find(|node| node.kind == "imported_source")
+            .ok_or("missing imported source node")?;
+        let id = input_node.id.to_string();
 
-#[test]
-fn violated_constraint_completed_recipe_receipt() -> Result<(), Box<dyn Error>> {
-    let directory = tempfile::tempdir()?;
-    let imported = directory.path().join("candidate.bin");
-    let recipe = directory.path().join("recipe.json");
-    fs::write(&imported, b"bytes")?;
-    fs::write(
-        &recipe,
-        br#"{"steps":[{"kind":"reverse"}],"constraints":[{"kind":"length","bytes":99}]}"#,
-    )?;
-    let imported_case = run(
-        &["import", "-", path_arg(&imported)?, "--kind", "binary"],
-        &Case::new().to_json()?,
-    )?;
-    let case = Case::from_json(&imported_case.stdout)?;
-    let input_node = case
-        .nodes()
-        .iter()
-        .find(|node| node.kind == "imported_source")
-        .ok_or("missing imported source node")?;
-    let id = input_node.id.to_string();
+        let output = run(
+            &["decode", "-", "--node", &id, "--recipe", path_arg(&recipe)?],
+            &imported_case.stdout,
+        )?;
 
-    let output = run(
-        &["decode", "-", "--node", &id, "--recipe", path_arg(&recipe)?],
-        &imported_case.stdout,
-    )?;
-
-    assert_eq!(output.status.code(), Some(3));
-    let case = Case::from_json(&output.stdout)?;
-    let receipt = receipt(&case)?;
-    assert_eq!(
-        receipt.pointer("/status/status").and_then(Value::as_str),
-        Some("completed")
-    );
-    assert_eq!(
-        receipt
-            .pointer("/constraints/0/status/status")
-            .and_then(Value::as_str),
-        Some("violated")
-    );
-    assert!(
-        case.nodes()
-            .iter()
-            .any(|node| node.kind == "decoding_output")
-    );
+        assert_eq!(output.status.code(), Some(3));
+        let case = Case::from_json(&output.stdout)?;
+        let receipt = receipt(&case)?;
+        assert_eq!(
+            receipt.pointer("/status/status").and_then(Value::as_str),
+            Some(expected_status)
+        );
+        assert_eq!(
+            receipt.pointer(detail_pointer).and_then(Value::as_str),
+            Some(expected_detail)
+        );
+        assert!(
+            case.nodes()
+                .iter()
+                .any(|node| node.kind == "decoding_output")
+        );
+    }
     Ok(())
 }
 

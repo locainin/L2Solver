@@ -1,12 +1,9 @@
+use crate::help_support::render_help;
 use std::process::Command;
 
 #[test]
 fn short_help_developer_namespace_hidden() -> Result<(), Box<dyn std::error::Error>> {
-    let output = Command::new(env!("CARGO_BIN_EXE_l2solver"))
-        .arg("-h")
-        .output()?;
-    assert!(output.status.success());
-    let text = String::from_utf8(output.stdout)?;
+    let text = render_help(&["-h"])?;
     assert!(!text.contains("l2solver dev --help"));
     assert!(!text.contains("Internal diagnostics"));
     Ok(())
@@ -14,10 +11,12 @@ fn short_help_developer_namespace_hidden() -> Result<(), Box<dyn std::error::Err
 
 #[test]
 fn long_help_matches_enabled_diagnostics() -> Result<(), Box<dyn std::error::Error>> {
+    // Keep one binary smoke test to confirm stdout/exit-status wiring for --help
     let output = Command::new(env!("CARGO_BIN_EXE_l2solver"))
         .arg("--help")
         .output()?;
     assert!(output.status.success());
+    assert_eq!(output.stderr, b"");
     let text = String::from_utf8(output.stdout)?;
     assert_eq!(
         text.contains("l2solver dev --help"),
@@ -47,11 +46,7 @@ fn long_help_matches_enabled_diagnostics() -> Result<(), Box<dyn std::error::Err
 
 #[test]
 fn subcommand_help_is_scoped() -> Result<(), Box<dyn std::error::Error>> {
-    let output = Command::new(env!("CARGO_BIN_EXE_l2solver"))
-        .args(["capture", "--help"])
-        .output()?;
-    assert!(output.status.success());
-    let text = String::from_utf8(output.stdout)?;
+    let text = render_help(&["capture", "--help"])?;
     assert!(text.contains("inspect"));
     assert!(text.contains("observe"));
     assert!(text.contains("dump"));
@@ -61,11 +56,7 @@ fn subcommand_help_is_scoped() -> Result<(), Box<dyn std::error::Error>> {
 
 #[test]
 fn root_help_uses_capture_inspect() -> Result<(), Box<dyn std::error::Error>> {
-    let output = Command::new(env!("CARGO_BIN_EXE_l2solver"))
-        .arg("--help")
-        .output()?;
-    assert!(output.status.success());
-    let text = String::from_utf8(output.stdout)?;
+    let text = render_help(&["--help"])?;
     assert!(text.contains("l2solver capture inspect traffic.pcapng"));
     assert!(text.contains("l2solver capture inspect -- -trace.pcap"));
     assert!(!text.contains("l2solver inspect "));
@@ -88,26 +79,14 @@ fn report_defaults_text() -> Result<(), Box<dyn std::error::Error>> {
         &["workbench", "carrier-results", "show", "--help"][..],
         &["workbench", "carrier-results", "sources", "--help"][..],
     ] {
-        let output = Command::new(env!("CARGO_BIN_EXE_l2solver"))
-            .args(args)
-            .output()?;
-        assert!(output.status.success());
-        let text = String::from_utf8(output.stdout)?;
+        let text = render_help(args)?;
         assert!(text.contains("[default: text]"), "{args:?}: {text}");
     }
-    let carrier = Command::new(env!("CARGO_BIN_EXE_l2solver"))
-        .args(["workbench", "carrier-results", "--help"])
-        .output()?;
-    assert!(carrier.status.success());
-    let carrier = String::from_utf8(carrier.stdout)?;
+    let carrier = render_help(&["workbench", "carrier-results", "--help"])?;
     assert!(carrier.contains("report pages or exported bytes"));
     assert!(!carrier.contains("JSON pages"));
 
-    let review = Command::new(env!("CARGO_BIN_EXE_l2solver"))
-        .args(["workbench", "review", "--help"])
-        .output()?;
-    assert!(review.status.success());
-    let review = String::from_utf8(review.stdout)?;
+    let review = render_help(&["workbench", "review", "--help"])?;
     assert!(review.contains("Choose text, JSON, or HTML report output"));
     Ok(())
 }
@@ -120,11 +99,7 @@ fn directory_commands_explain_formats() -> Result<(), Box<dyn std::error::Error>
         &["workbench", "stream", "--help"][..],
         &["workbench", "carrier-results", "discover", "--help"][..],
     ] {
-        let output = Command::new(env!("CARGO_BIN_EXE_l2solver"))
-            .args(args)
-            .output()?;
-        assert!(output.status.success());
-        let text = String::from_utf8(output.stdout)?;
+        let text = render_help(args)?;
         assert!(text.contains("[default: text]"), "{args:?}: {text}");
         assert!(
             text.contains("text summary") && text.contains("JSON receipt"),
@@ -136,12 +111,7 @@ fn directory_commands_explain_formats() -> Result<(), Box<dyn std::error::Error>
 
 #[test]
 fn assess_help() -> Result<(), Box<dyn std::error::Error>> {
-    let output = Command::new(env!("CARGO_BIN_EXE_l2solver"))
-        .args(["assess", "--help"])
-        .output()?;
-    assert!(output.status.success());
-    assert_eq!(output.stderr.len(), 0);
-    let text = String::from_utf8(output.stdout)?
+    let text = render_help(&["assess", "--help"])?
         .split_whitespace()
         .collect::<Vec<_>>()
         .join(" ");
@@ -168,11 +138,7 @@ fn assess_help() -> Result<(), Box<dyn std::error::Error>> {
 
 #[test]
 fn observe_help_is_specific() -> Result<(), Box<dyn std::error::Error>> {
-    let output = Command::new(env!("CARGO_BIN_EXE_l2solver"))
-        .args(["capture", "observe", "--help"])
-        .output()?;
-    assert!(output.status.success());
-    let text = String::from_utf8(output.stdout)?
+    let text = render_help(&["capture", "observe", "--help"])?
         .split_whitespace()
         .collect::<Vec<_>>()
         .join(" ");
@@ -186,12 +152,7 @@ fn observe_help_is_specific() -> Result<(), Box<dyn std::error::Error>> {
 #[test]
 fn help_explains_incomplete_exit_status() -> Result<(), Box<dyn std::error::Error>> {
     for help in ["-h", "--help"] {
-        let output = Command::new(env!("CARGO_BIN_EXE_l2solver"))
-            .args(["workbench", "export", help])
-            .output()?;
-        assert!(output.status.success());
-        assert_eq!(output.stderr.len(), 0);
-        let text = String::from_utf8(output.stdout)?
+        let text = render_help(&["workbench", "export", help])?
             .split_whitespace()
             .collect::<Vec<_>>()
             .join(" ");
@@ -208,12 +169,7 @@ fn help_explains_incomplete_exit_status() -> Result<(), Box<dyn std::error::Erro
 #[cfg(feature = "workbench")]
 #[test]
 fn extract_all_help_describes_retained_case_artifacts() -> Result<(), Box<dyn std::error::Error>> {
-    let output = Command::new(env!("CARGO_BIN_EXE_l2solver"))
-        .args(["workbench", "extract-all", "--help"])
-        .output()?;
-    assert!(output.status.success());
-    assert_eq!(output.stderr.len(), 0);
-    let text = String::from_utf8(output.stdout)?
+    let text = render_help(&["workbench", "extract-all", "--help"])?
         .split_whitespace()
         .collect::<Vec<_>>()
         .join(" ");
@@ -229,11 +185,7 @@ fn extract_all_help_describes_retained_case_artifacts() -> Result<(), Box<dyn st
 #[cfg(feature = "workbench")]
 #[test]
 fn help_reconstruction_defaults_complete_routes() -> Result<(), Box<dyn std::error::Error>> {
-    let output = Command::new(env!("CARGO_BIN_EXE_l2solver"))
-        .args(["workbench", "build", "--help"])
-        .output()?;
-    assert!(output.status.success());
-    let text = String::from_utf8(output.stdout)?;
+    let text = render_help(&["workbench", "build", "--help"])?;
     for option in [
         "--max-frames",
         "--max-bytes",
@@ -257,11 +209,7 @@ fn help_reconstruction_defaults_complete_routes() -> Result<(), Box<dyn std::err
 #[cfg(feature = "workbench")]
 #[test]
 fn expand_help_explains_zip_budget() -> Result<(), Box<dyn std::error::Error>> {
-    let output = Command::new(env!("CARGO_BIN_EXE_l2solver"))
-        .args(["workbench", "expand", "--help"])
-        .output()?;
-    assert!(output.status.success());
-    let text = String::from_utf8(output.stdout)?
+    let text = render_help(&["workbench", "expand", "--help"])?
         .split_whitespace()
         .collect::<Vec<_>>()
         .join(" ");
@@ -276,18 +224,10 @@ fn expand_help_explains_zip_budget() -> Result<(), Box<dyn std::error::Error>> {
 #[cfg(feature = "workbench")]
 #[test]
 fn tshark_journal_count_budget_precisely() -> Result<(), Box<dyn std::error::Error>> {
-    let tshark = Command::new(env!("CARGO_BIN_EXE_l2solver"))
-        .args(["workbench", "tshark", "--help"])
-        .output()?;
-    assert!(tshark.status.success());
-    let tshark = String::from_utf8(tshark.stdout)?;
+    let tshark = render_help(&["workbench", "tshark", "--help"])?;
     assert!(tshark.contains("source-frame-count output"), "{tshark}");
 
-    let journal = Command::new(env!("CARGO_BIN_EXE_l2solver"))
-        .args(["workbench", "journal", "import-tshark", "--help"])
-        .output()?;
-    assert!(journal.status.success());
-    let journal = String::from_utf8(journal.stdout)?;
+    let journal = render_help(&["workbench", "journal", "import-tshark", "--help"])?;
     for text in ["L2Solver", "TShark", "receipt", "source hash and length"] {
         assert!(journal.contains(text), "missing {text}: {journal}");
     }

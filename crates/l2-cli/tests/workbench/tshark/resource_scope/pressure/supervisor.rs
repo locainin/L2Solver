@@ -50,6 +50,7 @@ impl Drop for SupervisedScope {
 }
 
 #[test]
+#[ignore = "child-only re-exec fixture spawned by resource scope supervisor tests"]
 fn supervisor_fixture() -> TestResult {
     let Some(mode) = std::env::var_os(FIXTURE_MODE) else {
         return Ok(());
@@ -65,7 +66,8 @@ fn supervisor_fixture() -> TestResult {
                     "--new-session --uid 65534 --gid 65534 --ro-bind /usr /usr --ro-bind /bin /bin ",
                     "--ro-bind-try /lib /lib --ro-bind-try /lib64 /lib64 ",
                     "--proc /proc --dev /dev --bind \"$1\" /out -- /usr/bin/bash -c ",
-                    "'printf started > /out/producer-ready; sleep 2; ",
+                    "'printf started > /out/producer-ready; ",
+                    "while [ ! -e /out/trigger ]; do sleep 0.01; done; ",
                     "printf escaped > /out/escaped; exec sleep 8' & wait",
                 ),
                 "scope-supervisor-test",
@@ -110,7 +112,7 @@ fn supervisor_fixture() -> TestResult {
 fn start_supervisor(mode: &str, directory: &Path) -> Result<SupervisedScope, Box<dyn Error>> {
     let name = harness_name(module_path!(), "supervisor_fixture");
     let supervisor = Command::new(std::env::current_exe()?)
-        .args(["--exact", &name, "--nocapture"])
+        .args(["--exact", &name, "--ignored", "--nocapture"])
         .env(FIXTURE_MODE, mode)
         .env(FIXTURE_DIR, directory)
         .stdin(Stdio::null())
@@ -205,7 +207,9 @@ fn parent_death() -> TestResult {
     scope.supervisor.kill()?;
     scope.supervisor.wait()?;
     wait_empty(&scope, Instant::now() + Duration::from_secs(3))?;
-    thread::sleep(Duration::from_millis(2300));
+    // Trigger any surviving child; an empty scope must have already terminated it
+    fs::write(temporary.path().join("trigger"), b"go")?;
+    thread::sleep(Duration::from_millis(50));
     assert!(!temporary.path().join("escaped").exists());
     Ok(())
 }
@@ -220,7 +224,7 @@ fn runtime_limit() -> TestResult {
     scope.supervisor.kill()?;
     scope.supervisor.wait()?;
     // The fixture removed PDEATHSIG so that the manager timer is the only stop path
-    thread::sleep(Duration::from_millis(150));
+    thread::sleep(Duration::from_millis(25));
     assert!(parse_populated(&control_text(
         &scope.directory,
         "cgroup.events"

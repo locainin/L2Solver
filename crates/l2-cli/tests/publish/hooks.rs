@@ -240,3 +240,35 @@ mod tests {
         }
     }
 }
+
+#[cfg(test)]
+#[path = "."]
+mod suite {
+    pub(super) use super::super as publish;
+
+    pub(super) struct OwnedChild(pub(super) std::process::Child);
+
+    impl Drop for OwnedChild {
+        fn drop(&mut self) {
+            if matches!(self.0.try_wait(), Ok(None)) {
+                let _ = self.0.kill();
+                let _ = self.0.wait();
+            }
+        }
+    }
+
+    #[path = "directory.rs"]
+    mod directory;
+
+    #[path = "concurrent_refresh.rs"]
+    mod concurrent_refresh;
+
+    #[path = "faults.rs"]
+    mod faults;
+
+    #[path = "trust.rs"]
+    mod trust;
+
+    #[path = "linux.rs"]
+    mod linux;
+}

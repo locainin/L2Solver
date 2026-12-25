@@ -3,8 +3,7 @@ use crate::workbench::recovery_executor::relational::DecodedFrameOutput;
 use l2_workbench::{
     artifact::{ArtifactValidationFormat, ArtifactValidationPolicy},
     protocol::{
-        ByteField, ByteOrder, ByteRange, Direction, IntegerField, MessageContext, RecordCount,
-        RecordDiscoveryValidationBasis, RecordLengthMeaning, RecordSchema,
+        ByteRange, Direction, MessageContext, RecordDiscoveryValidationBasis, RecordSchema,
         RecordSchemaDiscoveryReport, RecordSchemaHypothesis, RecordSchemaProposalLimits,
     },
 };
@@ -295,21 +294,9 @@ fn schema_plan(
 }
 
 fn empty_exhaustive_report() -> RecordSchemaDiscoveryReport {
-    RecordSchemaDiscoveryReport {
-        validation_basis: RecordDiscoveryValidationBasis::HeldOutMessages,
-        candidate_combinations: Some(0),
-        examined_combinations: 0,
-        unexamined_combinations: Some(0),
-        search_exhaustive_within_plan: true,
-        report_details_complete: true,
-        surviving: Vec::new(),
-        omitted_survivors: 0,
-        falsifications: Vec::new(),
-        falsified_count: 0,
-        omitted_falsification_examples: 0,
-        work_limit_reached: false,
-        resource_limited_candidates: 0,
-    }
+    crate::workbench::recovery_executor::test_support::empty_record_discovery_report(
+        RecordDiscoveryValidationBasis::HeldOutMessages,
+    )
 }
 
 fn clear_header_frame() -> DecodedFrameOutput {
@@ -462,26 +449,5 @@ fn incomplete_surviving_report(training_message_count: usize) -> RecordSchemaDis
 }
 
 fn structural_schema() -> RecordSchema {
-    RecordSchema {
-        records_offset: 0,
-        count: RecordCount::UntilEnd,
-        identifier: ByteField {
-            offset: 0,
-            width: 1,
-        },
-        sequence: IntegerField {
-            offset: 1,
-            width: 1,
-            byte_order: ByteOrder::BigEndian,
-        },
-        length: IntegerField {
-            offset: 2,
-            width: 1,
-            byte_order: ByteOrder::BigEndian,
-        },
-        data_offset: 3,
-        length_meaning: RecordLengthMeaning::PayloadBytes,
-        sequence_base: 0,
-        terminal_sequence: None,
-    }
+    crate::workbench::recovery_executor::test_support::test_schema()
 }

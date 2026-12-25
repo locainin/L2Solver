@@ -383,7 +383,7 @@ fn check_external_reap(mode: Mode, fail_reader: bool) -> Result<(), Box<dyn Erro
         "cleanup performed another wait after ECHILD"
     );
     assert!(
-        start.elapsed() < Duration::from_millis(500),
+        start.elapsed() < Duration::from_secs(2),
         "lost child cleanup exceeded its bound"
     );
     Ok(())

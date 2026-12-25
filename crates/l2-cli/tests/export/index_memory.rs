@@ -64,117 +64,73 @@ fn retained_context() -> ArtifactSourceContext {
     context
 }
 
-#[test]
-fn signature_reference_index_rejects_insufficient_shared_memory() -> TestResult {
-    let case = case_with_signature_candidates()?;
+fn run_collection(
+    case: &Case,
+    budget_bytes: u64,
+    retained: bool,
+) -> Result<(u64, u64, u64), Box<dyn Error>> {
     let temporary = tempfile::tempdir()?;
     let mut artifacts = super::super::ArtifactCollection::new(
         temporary.path(),
         super::super::ArtifactLimits::default(),
     )?;
-    let budget = MemoryBudget::new(4 * 1024);
-    let error = super::super::collect_case_artifacts_with_context(
+    let budget = MemoryBudget::new(budget_bytes);
+    let result = super::super::collect_case_artifacts_with_context(
         &mut artifacts,
-        &case,
+        case,
         Some(&budget),
-        |_, _| Ok(retained_context()),
-    )
-    .err()
-    .ok_or("signature reference index ignored shared publication memory")?;
-    assert!(matches!(
-        crate::memory_error::find(error.as_ref()),
-        Some(MemoryError::Limit { .. })
-    ));
-    assert_eq!(artifacts.coverage().references_selected, 0);
-    assert_eq!(budget.snapshot()?.used_bytes, 0);
-    Ok(())
+        |_, _| {
+            Ok(if retained {
+                retained_context()
+            } else {
+                context()
+            })
+        },
+    );
+    let snapshot = budget.snapshot()?;
+    assert_eq!(snapshot.used_bytes, 0);
+    result?;
+    Ok((
+        artifacts.coverage().references_selected,
+        snapshot.peak_bytes,
+        snapshot.used_bytes,
+    ))
 }
 
 #[test]
-fn signature_reference_index_releases_its_charge_after_collection() -> TestResult {
-    let case = case_with_signature_candidates()?;
-    let temporary = tempfile::tempdir()?;
-    let mut artifacts = super::super::ArtifactCollection::new(
-        temporary.path(),
-        super::super::ArtifactLimits::default(),
-    )?;
-    let budget = MemoryBudget::new(8 * 1024 * 1024);
-    super::super::collect_case_artifacts_with_context(
-        &mut artifacts,
-        &case,
-        Some(&budget),
-        |_, _| Ok(retained_context()),
-    )?;
-    assert_eq!(artifacts.coverage().references_selected, 1);
-    assert!(budget.snapshot()?.peak_bytes >= u64::try_from(SIGNATURES * size_of::<&()>())?);
-    assert_eq!(budget.snapshot()?.used_bytes, 0);
-    Ok(())
-}
+fn index_memory_budgets_enforce_limits_and_release_charges() -> TestResult {
+    let min_peak = u64::try_from(SIGNATURES * size_of::<&()>())?;
+    let signature_case = case_with_signature_candidates()?;
+    let mapping_case = case_with_mapping_receipts()?;
 
-#[test]
-fn omitted_case_does_not_build_an_unused_signature_index() -> TestResult {
-    let case = case_with_signature_candidates()?;
-    let temporary = tempfile::tempdir()?;
-    let mut artifacts = super::super::ArtifactCollection::new(
-        temporary.path(),
-        super::super::ArtifactLimits::default(),
-    )?;
-    let budget = MemoryBudget::new(4 * 1024);
-    super::super::collect_case_artifacts_with_context(
-        &mut artifacts,
-        &case,
-        Some(&budget),
-        |_, _| Ok(context()),
-    )?;
-    assert_eq!(artifacts.coverage().references_selected, 1);
-    assert_eq!(budget.snapshot()?.used_bytes, 0);
-    Ok(())
-}
+    // Insufficient shared memory must fail with MemoryError::Limit and leave 0 bytes used
+    for (label, case, retained) in [
+        ("signature reference index", &signature_case, true),
+        ("mapping receipt index", &mapping_case, false),
+    ] {
+        let error = run_collection(case, 4 * 1024, retained)
+            .err()
+            .ok_or_else(|| format!("{label} ignored shared publication memory"))?;
+        assert!(
+            matches!(
+                crate::memory_error::find(error.as_ref()),
+                Some(MemoryError::Limit { .. })
+            ),
+            "{label}: {error}"
+        );
+    }
 
-#[test]
-fn mapping_receipt_index_rejects_insufficient_shared_memory() -> TestResult {
-    let case = case_with_mapping_receipts()?;
-    let temporary = tempfile::tempdir()?;
-    let mut artifacts = super::super::ArtifactCollection::new(
-        temporary.path(),
-        super::super::ArtifactLimits::default(),
-    )?;
-    let budget = MemoryBudget::new(4 * 1024);
-    let error = super::super::collect_case_artifacts_with_context(
-        &mut artifacts,
-        &case,
-        Some(&budget),
-        |_, _| Ok(context()),
-    )
-    .err()
-    .ok_or("mapping receipt index ignored shared publication memory")?;
-    assert!(matches!(
-        crate::memory_error::find(error.as_ref()),
-        Some(MemoryError::Limit { .. })
-    ));
-    assert_eq!(artifacts.coverage().references_selected, 0);
-    assert_eq!(budget.snapshot()?.used_bytes, 0);
-    Ok(())
-}
+    // Sufficient memory and unretained signature cases succeed and release their charges
+    let (selected, peak, _) = run_collection(&signature_case, 8 * 1024 * 1024, true)?;
+    assert_eq!(selected, 1);
+    assert!(peak >= min_peak);
 
-#[test]
-fn mapping_receipt_index_releases_its_charge_after_collection() -> TestResult {
-    let case = case_with_mapping_receipts()?;
-    let temporary = tempfile::tempdir()?;
-    let mut artifacts = super::super::ArtifactCollection::new(
-        temporary.path(),
-        super::super::ArtifactLimits::default(),
-    )?;
-    let budget = MemoryBudget::new(2 * 1024 * 1024);
-    super::super::collect_case_artifacts_with_context(
-        &mut artifacts,
-        &case,
-        Some(&budget),
-        |_, _| Ok(context()),
-    )?;
-    assert_eq!(artifacts.coverage().references_selected, 0);
-    assert!(budget.snapshot()?.peak_bytes >= u64::try_from(SIGNATURES * size_of::<&()>())?);
-    assert_eq!(budget.snapshot()?.used_bytes, 0);
+    let (selected, _, _) = run_collection(&signature_case, 4 * 1024, false)?;
+    assert_eq!(selected, 1);
+
+    let (selected, peak, _) = run_collection(&mapping_case, 2 * 1024 * 1024, false)?;
+    assert_eq!(selected, 0);
+    assert!(peak >= min_peak);
     Ok(())
 }
 

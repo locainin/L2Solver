@@ -6,7 +6,7 @@ use crate::workbench::recovery_executor::{
     },
 };
 use l2_workbench::{
-    derivation::{Base64Alphabet, Base64Padding, Operation, Recipe},
+    derivation::{Operation, Recipe},
     evidence::{ByteMapping, Case, EvidenceStatus, MAX_EDGES, Node, SourceRange},
     protocol::FramingKind,
     recovery::{
@@ -43,13 +43,7 @@ fn base64_encode(bytes: &[u8]) -> Vec<u8> {
 }
 
 fn base64_decode_recipe() -> Recipe {
-    Recipe {
-        steps: vec![Operation::Base64Decode {
-            alphabet: Base64Alphabet::Standard,
-            padding: Base64Padding::Required,
-        }],
-        constraints: Vec::new(),
-    }
+    super::super::test_support::base64_decode_recipe()
 }
 
 fn merged_context_policy() -> super::RecoveryExecutionPolicy {

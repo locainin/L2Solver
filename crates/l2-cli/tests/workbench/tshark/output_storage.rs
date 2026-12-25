@@ -89,7 +89,7 @@ fn tmpfs_survives_namespace_exit() -> Result<(), Box<dyn Error>> {
         printf 'stable object' > /output/object
         /usr/bin/setsid /usr/bin/bash -c '
             printf ready > /output/child-ready
-            sleep 1
+            while [[ ! -e /output/trigger ]]; do sleep 0.01; done
             printf changed > /output/object
         ' </dev/null >/dev/null 2>&1 &
         while [[ ! -e /output/child-ready ]]; do sleep 0.01; done
@@ -106,8 +106,9 @@ fn tmpfs_survives_namespace_exit() -> Result<(), Box<dyn Error>> {
     assert!(status.success(), "sandbox failed: {status}");
     assert!(process.output().is_err());
 
-    // The detached writer must die with namespace PID 1 before the snapshot is read
-    thread::sleep(Duration::from_millis(1200));
+    // Trigger any surviving detached writer; PID 1 exit must have already killed it
+    fs::write(root.join("trigger"), b"go")?;
+    thread::sleep(Duration::from_millis(50));
     assert_eq!(fs::read(root.join("object"))?, b"stable object");
     let overflow = fs::write(root.join("full"), vec![1_u8; 1024 * 1024]);
     assert_eq!(

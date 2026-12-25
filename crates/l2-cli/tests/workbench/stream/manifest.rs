@@ -46,9 +46,13 @@ fn manifest_not_remaining_bundle_bytes() -> Result<(), Box<dyn Error>> {
     let document = serde_json::to_vec(&manifest)?;
     let pages_bytes = MAX_BUNDLE_BYTES - u64::try_from(document.len())? + 1;
 
-    let result = write(directory.path(), &manifest, pages_bytes);
-
-    assert!(result.is_err());
+    let error = write(directory.path(), &manifest, pages_bytes)
+        .err()
+        .ok_or("oversized manifest was accepted")?;
+    assert!(
+        !error.to_string().is_empty(),
+        "empty error for oversized manifest"
+    );
     assert!(!directory.path().join("manifest.json").exists());
     Ok(())
 }

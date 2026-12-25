@@ -164,6 +164,7 @@ fn privilege_status_rejections() {
 }
 
 #[test]
+#[ignore = "child-only re-exec probe spawned by sandbox_filesystem_network_credentials"]
 fn sandbox_probe() -> Result<(), Box<dyn Error>> {
     if std::env::var_os(PROBE_VARIABLE).is_none() {
         return Ok(());
@@ -248,6 +249,7 @@ fn sandbox_filesystem_network_credentials() -> Result<(), Box<dyn Error>> {
     let arguments = [
         OsString::from("--exact"),
         OsString::from(exact_test_name("sandbox_probe")?),
+        OsString::from("--ignored"),
         OsString::from("--nocapture"),
     ];
     let host_file = parent.path().join("outside");

@@ -217,44 +217,24 @@ fn quiescent_busy_observer_is_retried_without_assuming_healthy_memory() -> TestR
 }
 
 #[test]
-fn persistent_missing_observation_has_a_bounded_quiescent_failure() -> TestResult {
+fn missing_observation_bounds_rechecks_by_active_workers() -> TestResult {
     let memory = MemoryBudget::new(512 * MIB);
     memory.observe_system_memory(None)?;
     let missing = memory.snapshot()?;
-    let mut observations = 0;
-    let result = check_admission_pressure(0, 32 * MIB, None, || {
-        observations += 1;
-        Ok(missing)
-    });
-    let error = result
+    for (active_workers, expected_observations) in [(0, 3), (2, 1)] {
+        let mut observations = 0;
+        let error = check_admission_pressure(active_workers, 32 * MIB, None, || {
+            observations += 1;
+            Ok(missing)
+        })
         .err()
         .ok_or("missing observation allowed admission")?;
-    assert!(matches!(
-        crate::memory_error::find(error.as_ref()),
-        Some(MemoryError::SystemObservationUnavailable { .. })
-    ));
-    assert_eq!(observations, 3);
-    Ok(())
-}
-
-#[test]
-fn active_workers_are_not_joined_inside_an_unavailable_observation_check() -> TestResult {
-    let memory = MemoryBudget::new(512 * MIB);
-    memory.observe_system_memory(None)?;
-    let missing = memory.snapshot()?;
-    let mut observations = 0;
-    let result = check_admission_pressure(2, 32 * MIB, None, || {
-        observations += 1;
-        Ok(missing)
-    });
-    let error = result
-        .err()
-        .ok_or("missing observation allowed admission")?;
-    assert!(matches!(
-        crate::memory_error::find(error.as_ref()),
-        Some(MemoryError::SystemObservationUnavailable { .. })
-    ));
-    assert_eq!(observations, 1);
+        assert!(matches!(
+            crate::memory_error::find(error.as_ref()),
+            Some(MemoryError::SystemObservationUnavailable { .. })
+        ));
+        assert_eq!(observations, expected_observations);
+    }
     Ok(())
 }
 
@@ -321,36 +301,22 @@ fn busy_observer_defers_actual_admission_while_a_worker_is_active() -> TestResul
 }
 
 #[test]
-fn persistent_quiescent_pressure_returns_a_typed_failure_after_bounded_rechecks() -> TestResult {
+fn persistent_pressure_bounds_rechecks_by_active_workers() -> TestResult {
     let pressured = observed_budget(460 * MIB, None)?.snapshot()?;
-    let mut observations = 0;
-    let result = check_admission_pressure(0, 32 * MIB, None, || {
-        observations += 1;
-        Ok(pressured)
-    });
-    let error = result.err().ok_or("persistent pressure was ignored")?;
-    assert!(matches!(
-        crate::memory_error::find(error.as_ref()),
-        Some(MemoryError::Pressure { .. })
-    ));
-    assert_eq!(observations, 3);
-    Ok(())
-}
-
-#[test]
-fn active_workers_return_pressure_immediately_so_the_collector_can_release_results() -> TestResult {
-    let pressured = observed_budget(460 * MIB, None)?.snapshot()?;
-    let mut observations = 0;
-    let result = check_admission_pressure(2, 32 * MIB, None, || {
-        observations += 1;
-        Ok(pressured)
-    });
-    let error = result.err().ok_or("pressure must defer another worker")?;
-    assert!(matches!(
-        crate::memory_error::find(error.as_ref()),
-        Some(MemoryError::Pressure { .. })
-    ));
-    assert_eq!(observations, 1);
+    for (active_workers, expected_observations) in [(0, 3), (2, 1)] {
+        let mut observations = 0;
+        let error = check_admission_pressure(active_workers, 32 * MIB, None, || {
+            observations += 1;
+            Ok(pressured)
+        })
+        .err()
+        .ok_or("persistent pressure was ignored")?;
+        assert!(matches!(
+            crate::memory_error::find(error.as_ref()),
+            Some(MemoryError::Pressure { .. })
+        ));
+        assert_eq!(observations, expected_observations);
+    }
     Ok(())
 }
 

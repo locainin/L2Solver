@@ -85,7 +85,10 @@ fn relative_path_checks_cwd_ancestry() -> TestResult {
     set_mode(shared.path(), 0o775)?;
     // The child can choose a working directory without changing it for other tests
     let output = Command::new(std::env::current_exe()?)
-        .args(["--exact", "trust::relative_path_checks_cwd_ancestry"])
+        .args([
+            "--exact",
+            "publish::test_hooks::suite::trust::relative_path_checks_cwd_ancestry",
+        ])
         .env(CHILD, "1")
         .current_dir(private)
         .output()?;
@@ -132,7 +135,7 @@ fn relative_output_through_search_only_ancestor() -> TestResult {
     let result = Command::new(std::env::current_exe()?)
         .args([
             "--exact",
-            "trust::relative_output_through_search_only_ancestor",
+            "publish::test_hooks::suite::trust::relative_output_through_search_only_ancestor",
         ])
         .env(CHILD, "1")
         .current_dir(&parent)
@@ -252,7 +255,10 @@ fn foreign_directories_are_rejected() -> TestResult {
         ])
         .arg(root.path())
         .arg(std::env::current_exe()?)
-        .args(["--exact", "trust::foreign_directories_are_rejected"])
+        .args([
+            "--exact",
+            "publish::test_hooks::suite::trust::foreign_directories_are_rejected",
+        ])
         .env(CHILD_ROOT, root.path())
         .output()?;
     assert!(

@@ -160,15 +160,7 @@ enum HeldoutChange {
 }
 
 fn aligned_archive(contents: &[u8]) -> TestResult<Vec<u8>> {
-    for padding in 0..PAYLOAD_BYTES {
-        let mut member = contents.to_vec();
-        member.resize(member.len() + padding, b'~');
-        let archive = super::super::tests::stored_zip_entries(&[(b"payload.bin", &member)])?;
-        if archive.len().is_multiple_of(PAYLOAD_BYTES) {
-            return Ok(archive);
-        }
-    }
-    Err("could not align the independently generated archive".into())
+    super::super::test_support::aligned_stored_zip(b"payload.bin", contents, b'~', PAYLOAD_BYTES)
 }
 
 fn mixed_messages(archive: &[u8], session: u8) -> TestResult<Vec<Vec<u8>>> {

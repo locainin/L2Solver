@@ -180,37 +180,7 @@ fn assert_unknown_transfer_end(destination: &Path, expected: &[u8]) -> Result<()
     Ok(())
 }
 
-fn add_packet_checksums(frame: &mut [u8]) -> Result<(), Box<dyn Error>> {
-    // These fixture packets have a fourteen-byte Ethernet header and a plain IPv4 header
-    let ip_checksum = internet_checksum(frame.get(14..34).ok_or("missing fixture IPv4 header")?);
-    frame
-        .get_mut(24..26)
-        .ok_or("missing fixture IPv4 checksum")?
-        .copy_from_slice(&ip_checksum.to_be_bytes());
-    let tcp = frame.get(34..).ok_or("missing fixture TCP segment")?;
-    let mut pseudo = frame
-        .get(26..34)
-        .ok_or("missing fixture IP addresses")?
-        .to_vec();
-    pseudo.extend_from_slice(&[0, 6]);
-    pseudo.extend_from_slice(&u16::try_from(tcp.len())?.to_be_bytes());
-    pseudo.extend_from_slice(tcp);
-    let tcp_checksum = internet_checksum(&pseudo);
-    frame
-        .get_mut(50..52)
-        .ok_or("missing fixture TCP checksum")?
-        .copy_from_slice(&tcp_checksum.to_be_bytes());
-    Ok(())
-}
-
-fn internet_checksum(bytes: &[u8]) -> u16 {
-    let sum = bytes.iter().enumerate().fold(0_u16, |sum, (index, byte)| {
-        let word = u16::from(*byte) << if index % 2 == 0 { 8 } else { 0 };
-        let (sum, carry) = sum.overflowing_add(word);
-        sum.wrapping_add(u16::from(carry))
-    });
-    !sum
-}
+use crate::packet_support::add_ipv4_tcp_checksums as add_packet_checksums;
 
 fn artifact_chunks<'a>(
     artifact: &'a [u8],

@@ -421,7 +421,7 @@ def test_offline_cli_gate_covers_saved_histories(workflow_doc, step_named):
     args = shlex.split(gate["run"])
     assert "--no-default-features" in args
     suites = {name for flag, name in pairwise(args) if flag == "--test"}
-    assert {"cli", "history", "dhcp_history", "change_history", "air_history"} <= suites
+    assert {"cli_integration", "playbook_integration"} <= suites
 
 
 def test_workbench_without_image_analysis(workflow_doc, step_named):

@@ -1,9 +1,11 @@
 use super::common::{TestResult, run_cli};
+use crate::help_support::{parse_usage_error, render_help};
 use l2_cli::arguments::{self, CompletionShell};
 use std::{fs, io, io::Write, process::Command};
 
 #[test]
 fn empty_and_subcommand_help_succeed() -> TestResult {
+    // Keep one binary smoke test confirming empty args print root help with exit status 0
     let output = run_cli(&[])?;
     assert_eq!(output.status.code(), Some(0));
     assert_eq!(output.stderr.len(), 0);
@@ -22,10 +24,7 @@ fn empty_and_subcommand_help_succeed() -> TestResult {
     assert!(!help.contains("Developer:"));
 
     for spelling in ["extract", "export"] {
-        let output = run_cli(&[spelling])?;
-        assert_eq!(output.status.code(), Some(0), "{spelling}");
-        assert!(output.stderr.is_empty(), "{spelling}");
-        let help = String::from_utf8(output.stdout)?;
+        let help = render_help(&[spelling, "--help"])?;
         for detail in ["Usage: l2solver", "--profile", "Examples:"] {
             assert!(help.contains(detail), "{spelling}: {help}");
         }
@@ -35,6 +34,12 @@ fn empty_and_subcommand_help_succeed() -> TestResult {
 
 #[test]
 fn invalid_invocations_and_unknown_options_return_usage_status() -> TestResult {
+    // Keep one binary smoke test confirming clap parse errors map to exit status 2 on stderr
+    let smoke = run_cli(&["not-a-command"])?;
+    assert_eq!(smoke.status.code(), Some(2));
+    assert_eq!(smoke.stdout, b"");
+    assert_ne!(smoke.stderr, b"");
+
     for args in [
         &["not-a-command"][..],
         &["extract", "--jobs", "2"][..],
@@ -42,10 +47,8 @@ fn invalid_invocations_and_unknown_options_return_usage_status() -> TestResult {
         &["export", "-o"][..],
         &["refine", "-o"][..],
     ] {
-        let output = run_cli(args)?;
-        assert_eq!(output.status.code(), Some(2), "{args:?}");
-        assert!(output.stdout.is_empty(), "{args:?}");
-        assert!(!output.stderr.is_empty(), "{args:?}");
+        let error = parse_usage_error(args)?;
+        assert!(!error.to_string().is_empty(), "{args:?}");
     }
 
     for command in ["extract", "export", "refine"] {
@@ -56,10 +59,7 @@ fn invalid_invocations_and_unknown_options_return_usage_status() -> TestResult {
                 } else {
                     vec![command, flag]
                 };
-                let output = run_cli(&args)?;
-                assert_eq!(output.status.code(), Some(2), "{args:?}");
-                assert!(output.stdout.is_empty(), "{args:?}");
-                let error = String::from_utf8(output.stderr)?;
+                let error = parse_usage_error(&args)?.to_string();
                 assert!(
                     error.contains("Usage:") && error.contains(flag),
                     "{args:?}: {error}"
@@ -117,9 +117,8 @@ fn separator_allows_real_hyphenated_inputs_for_recovery_commands() -> TestResult
 #[test]
 fn refinement_only_accepts_serial_jobs() -> TestResult {
     arguments::parse_from(["l2solver", "refine", "input.bin", "--jobs", "1"])?;
-    let output = run_cli(&["refine", "input.bin", "--jobs", "4", "--dry-run"])?;
-    assert_eq!(output.status.code(), Some(2));
-    let error = String::from_utf8(output.stderr)?;
+    let error =
+        parse_usage_error(&["refine", "input.bin", "--jobs", "4", "--dry-run"])?.to_string();
     assert!(
         error.contains("--jobs") && error.contains("serial"),
         "{error}"
@@ -129,9 +128,7 @@ fn refinement_only_accepts_serial_jobs() -> TestResult {
 
 #[test]
 fn refine_help_describes_supported_inputs_and_owned_results() -> TestResult {
-    let output = run_cli(&["refine", "--help"])?;
-    assert!(output.status.success());
-    let help = String::from_utf8(output.stdout)?;
+    let help = render_help(&["refine", "--help"])?;
     let normalized = help.split_whitespace().collect::<Vec<_>>().join(" ");
     for detail in [
         "ordinary file or export directory",

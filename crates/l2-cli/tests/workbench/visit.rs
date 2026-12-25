@@ -288,45 +288,39 @@ fn bundle_visiting_accepts_empty_capture() -> Result<(), Box<dyn Error>> {
 }
 
 #[test]
-fn bundle_visiting_page_hash_mismatch() -> Result<(), Box<dyn Error>> {
-    let directory = tempfile::tempdir()?;
-    let (bundle, mut manifest) = create_bundle(directory.path(), 3)?;
-    set_field(
-        first_page_mut(&mut manifest)?,
-        "sha256",
-        json!("00".repeat(32)),
-    )?;
-    write_manifest(&bundle, &manifest)?;
-    let output = run_query(&bundle)?;
-    assert_eq!(output.status.code(), Some(1));
-    assert_eq!(output.stdout.len(), 0);
-    Ok(())
-}
-
-#[test]
-fn bundle_visiting_noncanonical_page_paths() -> Result<(), Box<dyn Error>> {
-    let directory = tempfile::tempdir()?;
-    let (bundle, mut manifest) = create_bundle(directory.path(), 3)?;
-    set_field(
-        first_page_mut(&mut manifest)?,
-        "path",
-        json!("../outside.json"),
-    )?;
-    write_manifest(&bundle, &manifest)?;
-    let output = run_query(&bundle)?;
-    assert_eq!(output.status.code(), Some(1));
-    assert_eq!(output.stdout.len(), 0);
-    Ok(())
-}
-
-#[test]
-fn bundle_visiting_rejects_missing_pages() -> Result<(), Box<dyn Error>> {
-    let directory = tempfile::tempdir()?;
-    let (bundle, _) = create_bundle(directory.path(), 3)?;
-    fs::remove_file(bundle.join("pages/000002.json"))?;
-    let output = run_query(&bundle)?;
-    assert_eq!(output.status.code(), Some(1));
-    assert_eq!(output.stdout.len(), 0);
+fn bundle_visiting_rejects_tampered_manifest_and_missing_pages() -> Result<(), Box<dyn Error>> {
+    type TamperFn = fn(&Path, &mut Value) -> Result<(), Box<dyn Error>>;
+    let cases: [(&str, TamperFn); 5] = [
+        ("page hash mismatch", |_, manifest| {
+            set_field(first_page_mut(manifest)?, "sha256", json!("00".repeat(32)))
+        }),
+        ("noncanonical page path", |_, manifest| {
+            set_field(first_page_mut(manifest)?, "path", json!("../outside.json"))
+        }),
+        ("missing page", |bundle, _| {
+            fs::remove_file(bundle.join("pages/000002.json"))?;
+            Ok(())
+        }),
+        ("inaccurate raw completeness", |_, manifest| {
+            set_field(manifest, "raw_collection_complete", json!(false))
+        }),
+        ("page completeness mismatch", |_, manifest| {
+            set_field(
+                first_page_mut(manifest)?,
+                "collection_complete",
+                json!(false),
+            )
+        }),
+    ];
+    for (label, tamper) in cases {
+        let directory = tempfile::tempdir()?;
+        let (bundle, mut manifest) = create_bundle(directory.path(), 3)?;
+        tamper(&bundle, &mut manifest)?;
+        write_manifest(&bundle, &manifest)?;
+        let output = run_query(&bundle)?;
+        assert_eq!(output.status.code(), Some(1), "{label}");
+        assert_eq!(output.stdout.len(), 0, "{label}");
+    }
     Ok(())
 }
 
@@ -410,34 +404,6 @@ fn bundle_visiting_summary_window_gaps() -> Result<(), Box<dyn Error>> {
         first_page_mut(&mut manifest)?,
         "sha256",
         json!(sha256(&document)),
-    )?;
-    write_manifest(&bundle, &manifest)?;
-    let output = run_query(&bundle)?;
-    assert_eq!(output.status.code(), Some(1));
-    assert_eq!(output.stdout.len(), 0);
-    Ok(())
-}
-
-#[test]
-fn bundle_visiting_inaccurate_raw_completeness() -> Result<(), Box<dyn Error>> {
-    let directory = tempfile::tempdir()?;
-    let (bundle, mut manifest) = create_bundle(directory.path(), 3)?;
-    set_field(&mut manifest, "raw_collection_complete", json!(false))?;
-    write_manifest(&bundle, &manifest)?;
-    let output = run_query(&bundle)?;
-    assert_eq!(output.status.code(), Some(1));
-    assert_eq!(output.stdout.len(), 0);
-    Ok(())
-}
-
-#[test]
-fn bundle_visiting_page_completeness_mismatch() -> Result<(), Box<dyn Error>> {
-    let directory = tempfile::tempdir()?;
-    let (bundle, mut manifest) = create_bundle(directory.path(), 3)?;
-    set_field(
-        first_page_mut(&mut manifest)?,
-        "collection_complete",
-        json!(false),
     )?;
     write_manifest(&bundle, &manifest)?;
     let output = run_query(&bundle)?;

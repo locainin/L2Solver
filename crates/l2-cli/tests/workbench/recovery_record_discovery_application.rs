@@ -257,15 +257,7 @@ fn execute_bounded_learning_archive_fixture(
 }
 
 fn aligned_stored_zip(member: &[u8]) -> TestResult<Vec<u8>> {
-    for padding in 0..5 {
-        let mut contents = member.to_vec();
-        contents.resize(contents.len() + padding, b'!');
-        let archive = super::super::tests::stored_zip_entries(&[(b"member.bin", &contents)])?;
-        if archive.len().is_multiple_of(5) {
-            return Ok(archive);
-        }
-    }
-    Err("could not align stored ZIP length to the record payload width".into())
+    super::super::test_support::aligned_stored_zip(b"member.bin", member, b'!', 5)
 }
 
 fn archive_record_messages(archive: &[u8]) -> TestResult<Vec<Vec<u8>>> {

@@ -156,6 +156,7 @@ fn real_read_only_filesystem_preserves_the_existing_directory() -> TestResult {
 }
 
 #[test]
+#[ignore = "child-only re-exec helper spawned by publish fault tests"]
 fn directory_crash_child() -> TestResult {
     let Some(base) = std::env::var_os("L2_TEST_DIRECTORY_CRASH_ROOT") else {
         return Ok(());
@@ -187,7 +188,12 @@ fn killing_the_publisher_before_commit_preserves_the_previous_directory() -> Tes
     old_output(&destination)?;
     let mut child = OwnedChild(
         Command::new(std::env::current_exe()?)
-            .args(["--exact", "faults::directory_crash_child", "--nocapture"])
+            .args([
+                "--exact",
+                "publish::test_hooks::suite::faults::directory_crash_child",
+                "--ignored",
+                "--nocapture",
+            ])
             .env("L2_TEST_DIRECTORY_CRASH_ROOT", root.path())
             .stdout(Stdio::null())
             .stderr(Stdio::null())
