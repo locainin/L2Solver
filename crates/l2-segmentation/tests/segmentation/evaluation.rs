@@ -148,6 +148,17 @@ fn absence_receipt_requires_complete_uncancelled_deny_to_pass() -> TestResult {
         let cancelled_result = first_result(&cancelled)?;
         assert_eq!(cancelled_result.status(), EvaluationStatus::Inconclusive);
         assert_eq!(cancelled_result.absence_evidence().len(), 1);
+        if expectation == RuleExpectation::Deny && attempts == 1 {
+            assert_eq!(
+                cancelled_result.limitations(),
+                ["observation was cancelled before completion"]
+            );
+            let dropped = evaluator.evaluate(&ctx(true, true, CaptureQuality::Dropped, false));
+            assert_eq!(
+                first_result(&dropped)?.limitations(),
+                ["capture reported dropped observations"]
+            );
+        }
     }
     Ok(())
 }

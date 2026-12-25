@@ -421,6 +421,56 @@ fn event_ledger_run_scope() -> TestResult {
 }
 
 #[test]
+fn event_ledger_enforces_capacity_bound() -> TestResult {
+    let mut ledger = ControllerEventLedger::default();
+    let full_bundles = ControllerEventLedger::MAX_EVENTS / 4;
+    let mut last_bundle = None;
+    for index in 0..full_bundles - 1 {
+        let seq = u64::try_from(index + 1)?;
+        let base = seq * 4;
+        let tx = ledger_tx(RUN, seq, base + 1)?;
+        let win = ledger_win(RUN, seq, [base, base + 2, base + 3])?;
+        ledger.reserve_transmit_and_window(tx, win)?;
+        last_bundle = Some((tx, win));
+    }
+
+    // Reserve two of the remaining four slots, then verify a 4-event bundle fails atomically
+    let near_seq = u64::try_from(full_bundles)?;
+    let near_base = near_seq * 4;
+    ledger.reserve_transmit(ledger_tx(RUN, near_seq, near_base)?)?;
+    ledger.reserve_transmit(ledger_tx(RUN, near_seq, near_base + 1)?)?;
+    let overflow_seq = near_seq + 1;
+    let overflow_base = overflow_seq * 4;
+    assert_eq!(
+        ledger.reserve_transmit_and_window(
+            ledger_tx(RUN, overflow_seq, overflow_base + 1)?,
+            ledger_win(
+                RUN,
+                overflow_seq,
+                [overflow_base, overflow_base + 2, overflow_base + 3]
+            )?,
+        ),
+        Err(ReceiptError::ControllerEventLimitExceeded {
+            maximum: ControllerEventLedger::MAX_EVENTS,
+        })
+    );
+
+    // Atomic rejection left the final two slots free, and idempotent replays still pass at capacity
+    ledger.reserve_transmit(ledger_tx(RUN, near_seq, near_base + 2)?)?;
+    ledger.reserve_transmit(ledger_tx(RUN, near_seq, near_base + 3)?)?;
+    if let Some((tx, win)) = last_bundle {
+        ledger.reserve_transmit_and_window(tx, win)?;
+    }
+    assert_eq!(
+        ledger.reserve_transmit(ledger_tx(RUN, overflow_seq, overflow_base)?),
+        Err(ReceiptError::ControllerEventLimitExceeded {
+            maximum: ControllerEventLedger::MAX_EVENTS,
+        })
+    );
+    Ok(())
+}
+
+#[test]
 fn evaluator_invalid_receipts() -> TestResult {
     let planned = deny_plan()?;
     let probe = probe_at(&planned, 0)?;

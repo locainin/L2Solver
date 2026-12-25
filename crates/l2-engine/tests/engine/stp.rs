@@ -88,21 +88,33 @@ fn time_regressions_without_state() -> Result<(), Box<dyn Error>> {
 
 #[test]
 fn reports_interface_removal_separately_age() -> Result<(), Box<dyn Error>> {
-    let interface = interface(0, 4);
-    let root = BridgeId::from_wire(0x8000, [1; 6]);
-    let bridge = BridgeId::from_wire(0x9000, [2; 6]);
-    let bytes = configuration_bpdu(root, bridge);
-    let bpdu = decode_stp(&bytes)?;
+    let iface_a = interface(0, 4);
+    let iface_b = interface(0, 5);
+    let root_a = BridgeId::from_wire(0x8000, [1; 6]);
+    let root_b = BridgeId::from_wire(0x8000, [2; 6]);
+    let bridge = BridgeId::from_wire(0x9000, [3; 6]);
+    let bytes_a = configuration_bpdu(root_a, bridge);
+    let bytes_b = configuration_bpdu(root_b, bridge);
+    let bpdu_a = decode_stp(&bytes_a)?;
+    let bpdu_b = decode_stp(&bytes_b)?;
     let mut observer = StpObserver::new(Duration::from_secs(5))?;
-    observer.observe(MonoTime::from_nanos(1), interface, &bpdu)?;
+    observer.observe(MonoTime::from_nanos(1), iface_a, &bpdu_a)?;
+    observer.observe(MonoTime::from_nanos(2), iface_b, &bpdu_b)?;
     assert_eq!(
-        observer.interface_down(MonoTime::from_nanos(2), interface)?,
+        observer.interface_down(MonoTime::from_nanos(3), iface_b)?,
         StpUpdate::InterfaceRemoved {
-            previous: Some(root),
+            previous: Some(root_b),
+            current: Some(root_a),
+        }
+    );
+    assert_eq!(
+        observer.interface_down(MonoTime::from_nanos(4), iface_a)?,
+        StpUpdate::InterfaceRemoved {
+            previous: Some(root_a),
             current: None,
         }
     );
-    assert_eq!(observer.interface_root(interface), None);
+    assert_eq!(observer.interface_root(iface_a), None);
     Ok(())
 }
 
@@ -167,6 +179,33 @@ fn ages_root_after_topology_change() -> Result<(), Box<dyn Error>> {
     );
     assert_eq!(observer.current_root(), Some(root));
     assert_eq!(observer.sample_count(), 1);
+    assert_eq!(
+        observer.observe(MonoTime::from_nanos(6), interface, &tcn)?,
+        StpUpdate::RootAged { root }
+    );
+    assert_eq!(observer.current_root(), None);
+    Ok(())
+}
+
+#[test]
+fn interface_down_after_root_expiry_reports_root_aged() -> Result<(), Box<dyn Error>> {
+    let tracked = interface(0, 1);
+    let untracked = interface(0, 2);
+    let root = BridgeId::from_wire(0x8000, [9; 6]);
+    let bridge = BridgeId::from_wire(0x9000, [10; 6]);
+    let bytes = configuration_bpdu(root, bridge);
+    let bpdu = decode_stp(&bytes)?;
+
+    for target in [untracked, tracked] {
+        let mut observer = StpObserver::new(Duration::from_nanos(5))?;
+        observer.observe(MonoTime::from_nanos(1), tracked, &bpdu)?;
+        assert_eq!(
+            observer.interface_down(MonoTime::from_nanos(6), target)?,
+            StpUpdate::RootAged { root }
+        );
+        assert_eq!(observer.current_root(), None);
+        assert_eq!(observer.sample_count(), 0);
+    }
     Ok(())
 }
 
@@ -191,11 +230,19 @@ fn tracks_latest_root_interface_roots() -> Result<(), Box<dyn Error>> {
             current: Some(second_root),
         }
     );
-    assert_eq!(observer.current_root(), Some(second_root));
+    // Refreshing an older interface moves it ahead of the previously latest one
+    assert_eq!(
+        observer.observe(MonoTime::from_nanos(3), first_interface, &first)?,
+        StpUpdate::RootChanged {
+            previous: Some(second_root),
+            current: Some(first_root),
+        }
+    );
+    assert_eq!(observer.current_root(), Some(first_root));
     assert_eq!(observer.interface_root(first_interface), Some(first_root));
     assert_eq!(observer.interface_root(second_interface), Some(second_root));
     assert_eq!(observer.sample_count(), 2);
-    assert_eq!(observer.root_changes(), 2);
+    assert_eq!(observer.root_changes(), 3);
     Ok(())
 }
 
@@ -241,15 +288,6 @@ fn ages_by_elapsed_capture_time() -> Result<(), Box<dyn Error>> {
     );
     assert_eq!(observer.current_root(), Some(root));
     assert_eq!(observer.sample_count(), 1);
+    assert_ne!(l2_engine::StpObserverError::InvalidAge.to_string(), "");
     Ok(())
-}
-
-#[test]
-fn preserves_observer_clock_sources() {
-    let error = l2_engine::StpObserverError::InvalidAge;
-    assert_ne!(error.to_string(), "");
-    let clock = l2_engine::ClockError::DurationTooLarge { nanos: 9 };
-    let wrapped = l2_engine::StpObserverError::Clock(clock);
-    assert_ne!(wrapped.to_string(), "");
-    assert!(std::error::Error::source(&wrapped).is_some());
 }

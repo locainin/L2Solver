@@ -48,3 +48,24 @@ fn explicit_past_deadlines_remain_rejected() -> Result<(), Box<dyn Error>> {
     assert_eq!(engine.pending_timers(), 0);
     Ok(())
 }
+
+#[test]
+fn cancelled_engine_does_not_read_clock_on_at_methods() -> Result<(), Box<dyn Error>> {
+    let mut engine = EventEngine::new(AdvancingClock(Cell::new(1)), EngineConfig::default())?;
+    assert!(engine.request_cancel()?);
+    // Cancel read tick 1, so any clock read by rejected calls would advance past tick 2
+    assert_eq!(
+        engine.enqueue(Event::SourceClosed),
+        Err(EngineError::Cancelled)
+    );
+    assert_eq!(
+        engine.enqueue_at(MonoTime::ZERO, Event::SourceClosed),
+        Err(EngineError::Cancelled)
+    );
+    assert_eq!(
+        engine.set_timer_at(MonoTime::ZERO),
+        Err(EngineError::Cancelled)
+    );
+    assert_eq!(engine.clock().now(), MonoTime::from_nanos(2));
+    Ok(())
+}
