@@ -25,12 +25,12 @@ use l2_core::MacAddress;
 use super::super::{ActiveAssessmentAcknowledgement, Intent, test_fixture};
 use super::cases::{access_and_discovery_cases, first_hop_control_intents, stp_cases};
 use super::helpers::{
-    canary_pair, dual_stack_interface, eapol_key_bytes, encapsulation_intents, fresh_nonce,
-    ipv6_arp_intents, vlan_tag,
+    canary_pair, dual_stack_interface, eapol_key_bytes, encapsulation_intents, ipv6_arp_intents,
+    vlan_tag,
 };
 use crate::{
     Ipv4Assignment,
-    test_fixtures::{TestResult, mac as test_mac},
+    test_fixtures::{TestResult, fresh_nonce, mac as test_mac},
 };
 
 #[test]

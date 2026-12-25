@@ -1,4 +1,5 @@
 use super::*;
+use crate::workbench::recovery_executor::test_support::node_blob_bytes;
 use l2_workbench::evidence::{ByteMapping, Edge, SourceRange};
 use serde_json::json;
 use std::error::Error;
@@ -177,31 +178,14 @@ fn missing_episode_ancestry_remains_a_missing_context_omission() -> TestResult<(
 #[test]
 fn standard_recovery_flow_keeps_hypothesized_episode_provenance() -> TestResult<()> {
     let mut case = Case::new();
-    let (_, episode_id, run_id) = add_tcp_run(&mut case, &[EvidenceStatus::Hypothesis])?;
+    let (source_id, episode_id, run_id) = add_tcp_run(&mut case, &[EvidenceStatus::Hypothesis])?;
 
     super::super::super::recover_case(&mut case)?;
 
-    assert_framing_report_context(&case, run_id)?;
+    assert_framing_report_context(&case, &source_id, run_id)?;
     assert_materialized_context(&case, episode_id, run_id)?;
     assert_record_report_context(&case, run_id)?;
     Ok(())
-}
-
-fn report_json(case: &Case, kind: &str) -> TestResult<serde_json::Value> {
-    let report = case
-        .nodes()
-        .iter()
-        .find(|node| node.kind == kind)
-        .ok_or_else(|| format!("standard recovery omitted {kind}"))?;
-    let blob = case
-        .blob(
-            report
-                .blob
-                .as_deref()
-                .ok_or("recovery report has no blob")?,
-        )
-        .ok_or("recovery report blob is missing")?;
-    Ok(serde_json::from_slice(&blob.bytes)?)
 }
 
 fn report_input<'a>(
@@ -221,8 +205,25 @@ fn report_input<'a>(
         .ok_or_else(|| format!("report omitted node {id} in {list_field}").into())
 }
 
-fn assert_framing_report_context(case: &Case, run_id: u64) -> TestResult<()> {
-    let report = report_json(case, "recovery_framing_discovery_report")?;
+fn assert_framing_report_context(case: &Case, source_id: &str, run_id: u64) -> TestResult<()> {
+    let node = case
+        .nodes()
+        .iter()
+        .find(|node| node.kind == "recovery_framing_discovery_report")
+        .ok_or("standard recovery omitted the framing report")?;
+    let bytes = node_blob_bytes(case, node).ok_or("framing report blob is missing")?;
+    // Every extra field in the persisted receipt consumes the shared evidence quota
+    assert_eq!(
+        node.details,
+        json!({
+            "case_scope": "current_case",
+            "source_id": source_id,
+            "input_run_count": 1,
+            "report_bytes": bytes.len(),
+        })
+    );
+    let report: serde_json::Value = serde_json::from_slice(bytes)?;
+    assert_eq!(report.get("version"), Some(&json!(1)));
     let input = report_input(&report, "input_runs", "node_id", run_id)?;
     assert_eq!(
         input

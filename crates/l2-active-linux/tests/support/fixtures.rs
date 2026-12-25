@@ -23,6 +23,15 @@ pub fn limits(secs: u64) -> TestResult<Limits> {
     Ok(Limits::new(Duration::from_secs(secs), 32, 65_536)?)
 }
 
+// Test fixtures need distinct opaque values without depending on specific bytes
+pub fn fresh_nonce(tag: u64) -> [u8; l2_canary::NONCE_LEN] {
+    use std::{collections::hash_map::RandomState, hash::BuildHasher};
+    let state = RandomState::new();
+    let hi = state.hash_one(tag);
+    let lo = state.hash_one(tag ^ u64::MAX);
+    ((u128::from(hi) << 64) | u128::from(lo)).to_be_bytes()
+}
+
 pub fn canary_context(
     seq: u64,
     nonce: [u8; 16],
