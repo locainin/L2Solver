@@ -1,6 +1,6 @@
-use super::{
-    HandshakeStatus, IoDirection, ReconstructionReport, SocketTuple, Stream, TraceIoEvent,
-    TraceTransport, UdpMessage,
+use crate::{
+    endpoint::strace::{IoDirection, SocketTuple, TraceIoEvent, TraceTransport},
+    reconstruction::{HandshakeStatus, ReconstructionReport, Stream, UdpMessage},
 };
 use l2_discovery::NetworkAddress;
 use std::net::IpAddr;
