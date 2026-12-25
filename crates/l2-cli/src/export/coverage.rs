@@ -454,29 +454,8 @@ fn component_omissions(
         ..
     } = *inputs;
     [
-        incomplete_if(flows, "flow_analysis", || {
-            format!(
-                "{} incomplete flows, {} omitted records, and {} range-omission flows",
-                coverage.analysis.incomplete_flows,
-                coverage.analysis.omitted_flow_records,
-                coverage.analysis.range_omission_flows
-            )
-        }),
-        incomplete_if(cohorts, "cohort_analysis", || {
-            coverage.cohort_analysis.map_or_else(
-                || String::from("cohort analysis was not run"),
-                |cohorts| {
-                    format!(
-                        "{} incomplete groups, {} split groups, {} omitted records, {} singleton chunks skipped, and {} oversized flows skipped",
-                        cohorts.incomplete_groups,
-                        cohorts.split_groups,
-                        cohorts.omitted_records,
-                        cohorts.singleton_chunks_skipped,
-                        cohorts.oversized_flows_skipped
-                    )
-                },
-            )
-        }),
+        incomplete_if(flows, "flow_analysis", || flow_analysis_reason(coverage)),
+        incomplete_if(cohorts, "cohort_analysis", || cohort_analysis_reason(coverage)),
         incomplete_if(recovery_ok, "recovery", || {
             format!(
                 "{} flow Cases with incomplete Case evidence collection, {} with incomplete discovery input coverage, {} with non-exhaustive search, and {} with incomplete report details; {} cohort Cases with incomplete Case evidence collection, {} with incomplete discovery input coverage, {} with non-exhaustive search, and {} with incomplete report details; {} framing input runs and {} record input frames omitted, {} total recovery omissions",
@@ -504,9 +483,10 @@ fn component_omissions(
         }),
         incomplete_if(evidence_ok, "case_evidence", || {
             format!(
-                "{} of {} Case records omitted from evidence.jsonl ({} encoded bytes omitted; {} byte aggregate budget)",
+                "{} of {} Case records omitted from {} ({} compressed bytes omitted; {} byte aggregate budget)",
                 evidence.omitted_cases,
                 evidence.selected_cases,
+                super::evidence::SIDECAR_FILE_NAME,
                 evidence.omitted_bytes,
                 evidence.budget_bytes
             )
@@ -519,6 +499,92 @@ fn component_omissions(
     .flatten()
 }
 
+fn flow_analysis_reason(coverage: &workbench::full_source::FullSourceCoverage) -> String {
+    let flow_recon_incomplete =
+        !reconstruction_is_complete(&flow_reconstruction_coverage(coverage))
+            || !reconstruction_is_complete(
+                &coverage
+                    .analysis
+                    .supplementary_pages
+                    .reconstruction_omissions,
+            );
+    let source_incomplete = l2_workbench::capture_collection::reports_incomplete_collection(
+        coverage.source.collection_summary,
+    );
+    format!(
+        "{} incomplete flows, {} omitted records, {} range-omission flows, reconstruction_incomplete={}, source_collection_incomplete={}",
+        coverage.analysis.incomplete_flows,
+        coverage.analysis.omitted_flow_records,
+        coverage.analysis.range_omission_flows,
+        flow_recon_incomplete,
+        source_incomplete
+    )
+}
+
+fn cohort_analysis_reason(coverage: &workbench::full_source::FullSourceCoverage) -> String {
+    coverage.cohort_analysis.map_or_else(
+        || String::from("cohort analysis was not run"),
+        |cohorts| {
+            let recon_incomplete = !reconstruction_is_complete(&coverage.cohort_reconstruction);
+            format!(
+                "{} incomplete groups, {} split groups, {} incomplete chunks, {} omitted records, {} singleton chunks skipped, {} oversized flows skipped, reconstruction_incomplete={}",
+                cohorts.incomplete_groups,
+                cohorts.split_groups,
+                cohorts.incomplete_chunks,
+                cohorts.omitted_records,
+                cohorts.singleton_chunks_skipped,
+                cohorts.oversized_flows_skipped,
+                recon_incomplete
+            )
+        },
+    )
+}
+
+pub(super) fn source_collection_drop_counts(
+    collection: l2_pcap::CollectionSummary,
+) -> [(u64, &'static str, &'static str, &'static str); 6] {
+    [
+        (
+            collection.incomplete_sections,
+            "incomplete collection sections",
+            "Source reports ",
+            " incomplete collection sections",
+        ),
+        (
+            collection.packet_block_packets_dropped,
+            "packets reported dropped between obsolete Packet Blocks",
+            "Obsolete Packet Blocks report ",
+            " packets dropped between captured packets",
+        ),
+        (
+            collection.packet_blocks_with_unavailable_drop_count,
+            "obsolete Packet Blocks have unavailable drop counts",
+            "",
+            " obsolete Packet Blocks have an unavailable drop count",
+        ),
+        (
+            collection.enhanced_packet_packets_dropped.unwrap_or(0),
+            "packets reported dropped between enhanced packets",
+            "Enhanced Packet Blocks report ",
+            " packets dropped between captured packets",
+        ),
+        (
+            collection
+                .interface_statistics_interface_dropped
+                .unwrap_or(0),
+            "interface drops reported in cumulative statistics",
+            "Interface Statistics Blocks report ",
+            " cumulative interface drops",
+        ),
+        (
+            collection.interface_statistics_os_dropped.unwrap_or(0),
+            "operating-system drops reported in cumulative statistics",
+            "Interface Statistics Blocks report ",
+            " cumulative operating-system drops",
+        ),
+    ]
+}
+
 fn source_incomplete_components(
     coverage: &workbench::full_source::FullSourceCoverage,
 ) -> Vec<IncompleteComponent> {
@@ -526,38 +592,11 @@ fn source_incomplete_components(
     if !l2_workbench::capture_collection::reports_incomplete_collection(collection) {
         return Vec::new();
     }
-    let mut reasons: Vec<String> = [
-        (
-            collection.incomplete_sections,
-            "incomplete collection sections",
-        ),
-        (
-            collection.packet_block_packets_dropped,
-            "packets reported dropped between obsolete Packet Blocks",
-        ),
-        (
-            collection.packet_blocks_with_unavailable_drop_count,
-            "obsolete Packet Blocks have unavailable drop counts",
-        ),
-        (
-            collection.enhanced_packet_packets_dropped.unwrap_or(0),
-            "packets reported dropped between enhanced packets",
-        ),
-        (
-            collection
-                .interface_statistics_interface_dropped
-                .unwrap_or(0),
-            "interface drops reported in cumulative statistics",
-        ),
-        (
-            collection.interface_statistics_os_dropped.unwrap_or(0),
-            "operating-system drops reported in cumulative statistics",
-        ),
-    ]
-    .into_iter()
-    .filter(|(count, _)| *count != 0)
-    .map(|(count, label)| format!("{count} {label}"))
-    .collect();
+    let mut reasons: Vec<String> = source_collection_drop_counts(collection)
+        .into_iter()
+        .filter(|(count, ..)| *count != 0)
+        .map(|(count, label, ..)| format!("{count} {label}"))
+        .collect();
     if reasons.is_empty() {
         reasons.push("source-declared packet loss".into());
     }

@@ -2,13 +2,13 @@ use super::super::framing_materialize::{self, FramingSelectionBasis, PreparedFra
 use super::derived_discovery::MaterializedFrameRegistration;
 use super::evidence::{add_transaction_edge, add_transaction_links};
 use super::{
-    DERIVED_REASON, Executor, RecoveryCandidateId, RecoveryExecutionError, RecoveryOmission,
-    RecoveryStage, RecoveryTask,
+    DERIVED_REASON, Executor, RecoveryCandidateId, RecoveryExecutionError, RecoveryStage,
+    RecoveryTask,
 };
 use l2_workbench::{
     evidence::{EvidenceError, EvidenceStatus},
     protocol::FramingKind,
-    recovery::{RecoveryResource, RecoveryResult},
+    recovery::RecoveryResult,
 };
 use std::error::Error;
 
@@ -34,11 +34,14 @@ impl Executor<'_> {
         };
         let materialized = match self.commit_framing(candidate_id, origins, prepared) {
             Ok(materialized) => materialized,
-            Err(RecoveryExecutionError::Evidence(EvidenceError::QuotaExceeded {
-                field,
-                maximum,
-            })) => return self.finish_framing_quota(candidate_id, origins, rule, field, maximum),
-            Err(error) => return Err(error),
+            Err(error) => {
+                return self.finish_case_evidence_quota(
+                    candidate_id,
+                    RecoveryTask::MaterializeFraming(rule.clone()),
+                    origins,
+                    error,
+                );
+            }
         };
         if derived_input {
             self.derived_discovery.register_materialized_frames(
@@ -101,9 +104,7 @@ impl Executor<'_> {
                 EvidenceStatus::Observed,
                 "The receipt records the exact selected framing rule and its byte ranges",
             )?;
-            let mut outputs = outcome.frame_nodes.clone();
-            outputs.extend(outcome.tail_node);
-            for frame_node in outputs {
+            for frame_node in outcome.frame_nodes.iter().copied().chain(outcome.tail_node) {
                 add_transaction_edge(
                     case,
                     l2_workbench::evidence::Edge {
@@ -123,45 +124,6 @@ impl Executor<'_> {
                 },
             ))
         })
-    }
-
-    fn finish_framing_quota(
-        &mut self,
-        candidate_id: RecoveryCandidateId,
-        origins: &[u64],
-        rule: &FramingKind,
-        field: &'static str,
-        maximum: usize,
-    ) -> Result<(), RecoveryExecutionError> {
-        let resource = match field {
-            "edges" => RecoveryResource::EvidenceEdges,
-            "nodes" => RecoveryResource::EvidenceNodes,
-            _ => {
-                return Err(RecoveryExecutionError::Evidence(
-                    EvidenceError::QuotaExceeded { field, maximum },
-                ));
-            }
-        };
-        // Case rejects the next single item only after its resource reaches the ceiling
-        let used = maximum;
-        let requested = 1;
-        self.omissions.push(RecoveryOmission::ResourceExhausted {
-            task: RecoveryTask::MaterializeFraming(rule.clone()),
-            input_node_ids: origins.to_vec(),
-            resource,
-            limit: maximum,
-            used,
-            requested,
-        });
-        self.finish(
-            candidate_id,
-            RecoveryResult::ResourceExhausted {
-                resource,
-                limit: maximum,
-                used,
-                requested,
-            },
-        )
     }
 }
 

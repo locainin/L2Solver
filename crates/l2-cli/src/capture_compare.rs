@@ -86,13 +86,13 @@ pub fn run(options: &CaptureCompareOptions, output: &mut impl Write) -> Result<(
             &left_packet,
             options.left_offset,
             left_selected_length,
-        )?,
+        ),
         right: selection_report(
             options.right_packet,
             &right_packet,
             options.right_offset,
             right_selected_length,
-        )?,
+        ),
         comparison,
         supplied_xor_key_hex,
         interpretation: "This report describes selected captured bytes only; it does not infer encryption, concealment, or intent",
@@ -148,11 +148,11 @@ fn selection_report(
     packet: &CapturedFrame,
     offset: usize,
     selected_length: usize,
-) -> Result<PacketSelectionReport, std::fmt::Error> {
+) -> PacketSelectionReport {
     let metadata = packet.metadata();
     let interface: InterfaceId = metadata.interface();
     let link_type: LinkType = metadata.link_type();
-    Ok(PacketSelectionReport {
+    PacketSelectionReport {
         packet_index,
         interface: InterfaceReport {
             section: interface.section,
@@ -165,14 +165,10 @@ fn selection_report(
         captured_length: packet.captured_len(),
         original_length: metadata.original_len(),
         truncated: packet.is_truncated(),
-        captured_sha256: sha256_hex(packet.bytes())?,
+        captured_sha256: format!("{:x}", Sha256::digest(packet.bytes())),
         captured_frame_offset: offset,
         selected_length,
-    })
-}
-
-fn sha256_hex(bytes: &[u8]) -> Result<String, std::fmt::Error> {
-    hex_encode(&Sha256::digest(bytes))
+    }
 }
 
 fn hex_encode(bytes: &[u8]) -> Result<String, std::fmt::Error> {

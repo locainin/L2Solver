@@ -3,10 +3,7 @@
 use super::{
     artifact_collection::{ArtifactCollection, ArtifactLimits},
     collection::collect_export,
-    coverage::{
-        ExportCompletionInputs, cohort_analysis_complete, discovery_coverage, export_completion,
-        flow_analysis_complete, tshark_is_complete,
-    },
+    coverage::{ExportCompletionInputs, discovery_coverage, export_completion, tshark_is_complete},
     evidence,
     limitations::write_limitations,
     manifest::write_manifest,
@@ -162,7 +159,7 @@ fn build_export(
     context: &RecoveryContext<'_>,
     publication_sample: Option<&Cell<RecoveryPublicationSample>>,
 ) -> Result<(u64, bool), Box<dyn Error>> {
-    let mut collected = collect_export(staging, options, limits, context)?;
+    let collected = collect_export(staging, options, limits, context)?;
     let artifact_coverage = collected.artifacts.coverage();
     let evidence_coverage = collected.evidence.coverage();
     let tshark_complete = tshark_is_complete(&collected.tshark, collected.tshark_error.as_deref());
@@ -184,13 +181,14 @@ fn build_export(
         blocking_limitations: collected.limitations.blocking_count,
         evidence: evidence_coverage,
     });
-    let has_limitations = collected.limitations.count != 0
-        || !flow_analysis_complete(&collected.coverage)
-        || !cohort_analysis_complete(&collected.coverage)
-        || artifact_coverage.references_omitted != 0
-        || evidence_coverage.omitted_cases != 0
-        || !collected.recovery.is_complete()
-        || !tshark_complete;
+    let has_limitations = super::limitations::limitations_required_for(
+        collected.limitations.count,
+        &collected.coverage,
+        artifact_coverage.references_omitted,
+        evidence_coverage.omitted_cases,
+        collected.recovery.is_complete(),
+        tshark_complete,
+    );
     let complete = completion.complete;
     let artifact_count = artifact_coverage.unique_artifacts_retained;
     if let Some(job) = context.job {
@@ -198,12 +196,46 @@ fn build_export(
         job.start(Phase::Reports, None)?;
         job.set_current(Phase::Reports, "writing manifest and source evidence")?;
     }
+    let report_result = finalize_staged_reports(
+        staging,
+        options,
+        &completion,
+        &discovery,
+        collected,
+        has_limitations,
+        artifact_count,
+        publication_sample,
+    );
+    if let Err(error) = report_result {
+        finish_phase_on_error(context.job, Phase::Reports, error.as_ref());
+        return Err(error);
+    }
+    if let Some(job) = context.job {
+        job.finish(Phase::Reports, PhaseOutcome::Completed)?;
+    }
+    Ok((artifact_count, complete))
+}
+
+#[expect(
+    clippy::too_many_arguments,
+    reason = "report finalization consumes the already-assembled staging state"
+)]
+fn finalize_staged_reports(
+    staging: &Path,
+    options: &ExportOptions,
+    completion: &super::coverage::ExportCompletion,
+    discovery: &super::coverage::DiscoveryCoverage,
+    mut collected: super::collection::CollectedExport,
+    has_limitations: bool,
+    artifact_count: u64,
+    publication_sample: Option<&Cell<RecoveryPublicationSample>>,
+) -> Result<(), Box<dyn Error>> {
     {
         let mut summary = Summary {
             capture: &options.capture,
-            completion: &completion,
+            completion,
             coverage: &collected.coverage,
-            discovery,
+            discovery: *discovery,
             artifacts: &mut collected.artifacts,
             evidence: collected.evidence.coverage(),
             tshark: &collected.tshark,
@@ -235,10 +267,18 @@ fn build_export(
     collected.artifacts.cleanup_index()?;
     validate_stage(staging, &expected_names)?;
     File::open(staging)?.sync_all()?;
-    if let Some(job) = context.job {
-        job.finish(Phase::Reports, PhaseOutcome::Completed)?;
+    Ok(())
+}
+
+fn finish_phase_on_error(job: Option<&Job>, phase: Phase, error: &(dyn Error + 'static)) {
+    if let Some(job) = job {
+        let outcome = if crate::recovery_job::is_cancellation(error) {
+            PhaseOutcome::Cancelled
+        } else {
+            PhaseOutcome::Failed
+        };
+        let _ = job.finish(phase, outcome);
     }
-    Ok((artifact_count, complete))
 }
 
 fn capture_publication_sample(
@@ -273,9 +313,13 @@ fn run_standard_input(
     job: &Job,
     destination: &Path,
 ) -> Result<bool, Box<dyn Error>> {
-    let memory = MemoryBudget::new(options.recovery.memory_limit);
+    // Reuse the caller's job-owned OS-monitored memory budget when available
+    let fallback_memory = job
+        .memory_budget()
+        .is_none()
+        .then(|| MemoryBudget::new(options.recovery.memory_limit));
     let context = RecoveryContext {
-        memory: Some(&memory),
+        memory: job.memory_budget().or(fallback_memory.as_ref()),
         cache: None,
         job: Some(job),
         options: &options.recovery,
@@ -283,6 +327,7 @@ fn run_standard_input(
     job.start(Phase::Preparation, None)?;
     job.finish(Phase::Preparation, PhaseOutcome::Completed)?;
     let publication_sample = Cell::new(crate::publication_transition::initial_sample(None));
+    let publication_started = Cell::new(false);
     let publication = publish::create_directory_with_precommit(
         destination,
         |staging| {
@@ -295,6 +340,7 @@ fn run_standard_input(
             )?;
             job.check_cancelled()?;
             job.start(Phase::Publication, None)?;
+            publication_started.set(true);
             Ok(result)
         },
         || {
@@ -303,7 +349,15 @@ fn run_standard_input(
         },
     );
     crate::publication_transition::record_result(job, &publication, publication_sample.get());
-    let (count, complete) = publication?;
+    let (count, complete) = match publication {
+        Ok(result) => result,
+        Err(error) => {
+            if publication_started.get() {
+                finish_phase_on_error(Some(job), Phase::Publication, &error);
+            }
+            return Err(error.into());
+        }
+    };
     job.finish(Phase::Publication, PhaseOutcome::Completed)?;
     print_completion(output, options, destination, count, complete)?;
     Ok(complete)

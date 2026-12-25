@@ -135,15 +135,26 @@ struct IndexedArtifact {
     byte_length: u64,
 }
 
-#[derive(Deserialize, Serialize)]
-struct StoredProvenanceRecord {
-    canonical_origin: Vec<u8>,
+#[derive(Deserialize)]
+struct StoredProvenanceOrigin<'a> {
+    #[serde(borrow)]
+    canonical_origin: &'a serde_json::value::RawValue,
+}
+
+#[derive(Deserialize)]
+struct StoredProvenanceRaw<'a> {
+    #[serde(borrow)]
+    provenance: &'a serde_json::value::RawValue,
+}
+
+#[derive(Deserialize)]
+struct StoredProvenanceOnly {
     provenance: ArtifactProvenance,
 }
 
 #[derive(Serialize)]
 struct StoredProvenanceRecordRef<'a> {
-    canonical_origin: &'a [u8],
+    canonical_origin: &'a serde_json::value::RawValue,
     provenance: &'a ArtifactProvenance,
 }
 
@@ -226,9 +237,9 @@ pub(super) struct ArtifactCollection {
     staging: PathBuf,
     index: PathBuf,
     ordered_records_path: PathBuf,
-    ordered_records: Option<File>,
+    ordered_records: Option<io::BufWriter<File>>,
     omitted_records_path: PathBuf,
-    omitted_records: Option<File>,
+    omitted_records: Option<io::BufWriter<File>>,
     limits: ArtifactLimits,
     coverage: ArtifactCoverage,
 }
@@ -245,15 +256,19 @@ impl ArtifactCollection {
         let index = staging.join(INDEX_DIRECTORY);
         fs::create_dir(&index)?;
         let ordered_records_path = index.join("ordered-artifacts.jsonl");
-        let ordered_records = File::options()
-            .write(true)
-            .create_new(true)
-            .open(&ordered_records_path)?;
+        let ordered_records = io::BufWriter::new(
+            File::options()
+                .write(true)
+                .create_new(true)
+                .open(&ordered_records_path)?,
+        );
         let omitted_records_path = index.join("omitted-artifacts.jsonl");
-        let omitted_records = File::options()
-            .write(true)
-            .create_new(true)
-            .open(&omitted_records_path)?;
+        let omitted_records = io::BufWriter::new(
+            File::options()
+                .write(true)
+                .create_new(true)
+                .open(&omitted_records_path)?,
+        );
         Ok(Self {
             staging: staging.to_owned(),
             index,
@@ -439,16 +454,24 @@ impl ArtifactCollection {
         if let Some(records) = self.ordered_records.as_mut() {
             records.flush()?;
         }
-        for record in self.ordered_records()? {
+        let mut ordered = BufReader::new(File::open(&self.ordered_records_path)?);
+        let mut ordered_line = String::new();
+        let mut provenance_line = String::new();
+        loop {
+            ordered_line.clear();
+            if ordered.read_line(&mut ordered_line)? == 0 {
+                break;
+            }
+            let record: IndexedArtifact = serde_json::from_str(ordered_line.trim_end())?;
             let path = self.provenance_path(&record);
             let mut lines = BufReader::new(File::open(path)?);
-            let mut line = String::new();
             loop {
-                line.clear();
-                if lines.read_line(&mut line)? == 0 {
+                provenance_line.clear();
+                if lines.read_line(&mut provenance_line)? == 0 {
                     break;
                 }
-                let stored: StoredProvenanceRecord = serde_json::from_str(line.trim_end())?;
+                let stored: StoredProvenanceOnly =
+                    serde_json::from_str(provenance_line.trim_end())?;
                 visitor(&record.file_name, record.byte_length, &stored.provenance)?;
             }
         }
@@ -463,14 +486,16 @@ impl ArtifactCollection {
     }
 
     pub(super) const fn remaining_provenance_entries(&self) -> u64 {
-        self.limits.provenance_entries - self.coverage.references_retained
+        self.limits
+            .provenance_entries
+            .saturating_sub(self.coverage.references_retained)
     }
 
     pub(super) fn write_manifest_artifacts(
         &mut self,
         output: &mut impl Write,
     ) -> Result<(), Box<dyn Error>> {
-        self.sync_index()?;
+        self.flush_index()?;
         let ordered = File::open(&self.ordered_records_path)?;
         let mut ordered = BufReader::new(ordered);
         let mut line = String::new();
@@ -545,10 +570,8 @@ impl ArtifactCollection {
     }
 
     pub(super) fn cleanup_index(&mut self) -> Result<(), Box<dyn Error>> {
-        if let Some(mut records) = self.ordered_records.take() {
-            records.flush()?;
-            records.sync_all()?;
-        }
+        // Ephemeral index files are removed immediately before publication; syncing them is wasted I/O
+        drop(self.ordered_records.take());
         drop(self.omitted_records.take());
         fs::remove_dir_all(&self.index)?;
         Ok(())
@@ -678,6 +701,8 @@ impl ArtifactCollection {
             .ok_or_else(|| invalid("artifact index is already closed"))?;
         serde_json::to_writer(&mut *ordered, &record)?;
         ordered.write_all(b"\n")?;
+        // Flush each completed JSONL line so read-only index readers (`file_names`, `first_artifact_sample`) see it immediately
+        ordered.flush()?;
         bump(&mut self.coverage.unique_artifacts_retained, 1)?;
         bump(&mut self.coverage.artifact_bytes_retained, byte_length)?;
         self.retain_provenance(provenance_record.len(), category)?;
@@ -699,9 +724,10 @@ impl ArtifactCollection {
             bump(&mut self.coverage.same_origin_references_suppressed, 1)?;
             return Ok(AddOutcome::SameOrigin);
         }
+        let canonical_raw = raw_json_value(&canonical_origin.bytes)?;
         let encoded = encode_bounded(
             &StoredProvenanceRecordRef {
-                canonical_origin: &canonical_origin.bytes,
+                canonical_origin: canonical_raw,
                 provenance,
             },
             memory,
@@ -755,7 +781,12 @@ impl ArtifactCollection {
         if self.coverage.unique_artifacts_retained >= self.limits.artifacts {
             return Some(OmissionReason::ArtifactCount);
         }
-        if artifact_length > self.limits.artifact_bytes - self.coverage.artifact_bytes_retained {
+        if artifact_length
+            > self
+                .limits
+                .artifact_bytes
+                .saturating_sub(self.coverage.artifact_bytes_retained)
+        {
             return Some(OmissionReason::ArtifactBytes);
         }
         None
@@ -765,9 +796,19 @@ impl ArtifactCollection {
         if self.coverage.references_retained >= self.limits.provenance_entries {
             return Some(OmissionReason::ProvenanceCount);
         }
-        let line_length = u64::try_from(json_length).ok()?.checked_add(1)?;
-        (line_length > self.limits.provenance_bytes - self.coverage.provenance_bytes_retained)
-            .then_some(OmissionReason::ProvenanceBytes)
+        // Treat overflow as exceeding the byte budget rather than silently admitting
+        let Some(line_length) = u64::try_from(json_length)
+            .ok()
+            .and_then(|length| length.checked_add(1))
+        else {
+            return Some(OmissionReason::ProvenanceBytes);
+        };
+        (line_length
+            > self
+                .limits
+                .provenance_bytes
+                .saturating_sub(self.coverage.provenance_bytes_retained))
+        .then_some(OmissionReason::ProvenanceBytes)
     }
 
     fn omit_outcome(
@@ -919,32 +960,9 @@ impl ArtifactCollection {
         }
     }
 
-    fn sync_index(&mut self) -> Result<(), Box<dyn Error>> {
+    fn flush_index(&mut self) -> Result<(), Box<dyn Error>> {
         if let Some(mut records) = self.ordered_records.take() {
             records.flush()?;
-            records.sync_all()?;
-        }
-        let ordered = BufReader::new(File::open(&self.ordered_records_path)?);
-        for line in ordered.lines() {
-            let record: IndexedArtifact = serde_json::from_str(&line?)?;
-            let provenance_path = self.provenance_path(&record);
-            OpenOptions::new()
-                .append(true)
-                .open(provenance_path)?
-                .sync_all()?;
-            let origin_directory =
-                Self::origin_directory(&self.index.join(&record.bucket_name), record.entry_id);
-            for entry in fs::read_dir(origin_directory)? {
-                OpenOptions::new()
-                    .append(true)
-                    .open(entry?.path())?
-                    .sync_all()?;
-            }
-            File::open(Self::record_path(
-                &self.index.join(&record.bucket_name),
-                record.entry_id,
-            ))?
-            .sync_all()?;
         }
         Ok(())
     }
@@ -993,11 +1011,16 @@ fn next_entry_id(bucket: &Path) -> io::Result<u64> {
 }
 
 fn write_json_line(path: &Path, value: &impl Serialize) -> Result<(), Box<dyn Error>> {
-    let mut file = File::options().write(true).create_new(true).open(path)?;
-    serde_json::to_writer(&mut file, value)?;
-    file.write_all(b"\n")?;
-    file.sync_all()?;
+    let file = File::options().write(true).create_new(true).open(path)?;
+    let mut writer = io::BufWriter::new(file);
+    serde_json::to_writer(&mut writer, value)?;
+    writer.write_all(b"\n")?;
+    writer.flush()?;
     Ok(())
+}
+
+fn raw_json_value(bytes: &[u8]) -> Result<&serde_json::value::RawValue, Box<dyn Error>> {
+    serde_json::from_slice(bytes).map_err(Into::into)
 }
 
 fn encode_provenance_record(
@@ -1005,9 +1028,10 @@ fn encode_provenance_record(
     memory: Option<&MemoryBudget>,
 ) -> Result<(BoundedBuffer, BoundedBuffer), Box<dyn Error>> {
     let canonical_origin = encode_bounded(&provenance.canonical_origin, memory)?;
+    let canonical_raw = raw_json_value(&canonical_origin.bytes)?;
     let record = encode_bounded(
         &StoredProvenanceRecordRef {
-            canonical_origin: &canonical_origin.bytes,
+            canonical_origin: canonical_raw,
             provenance,
         },
         memory,
@@ -1092,8 +1116,8 @@ fn origin_index_contains(
         if record.last() == Some(&b'\n') {
             record.pop();
         }
-        let stored: StoredProvenanceRecord = serde_json::from_slice(&record)?;
-        if stored.canonical_origin == expected {
+        let stored: StoredProvenanceOrigin<'_> = serde_json::from_slice(&record)?;
+        if stored.canonical_origin.get().as_bytes() == expected {
             return Ok(true);
         }
     }
@@ -1109,12 +1133,13 @@ fn write_provenance_json_lines(output: &mut impl Write, path: &Path) -> Result<(
         if lines.read_line(&mut line)? == 0 {
             break;
         }
-        let stored: StoredProvenanceRecord = serde_json::from_str(line.trim_end())?;
+        // Stream the stored provenance JSON directly without deserializing and re-encoding it
+        let stored: StoredProvenanceRaw<'_> = serde_json::from_str(line.trim_end())?;
         if !first {
             output.write_all(b",")?;
         }
         first = false;
-        serde_json::to_writer(&mut *output, &stored.provenance)?;
+        output.write_all(stored.provenance.get().as_bytes())?;
     }
     Ok(())
 }
@@ -1144,6 +1169,22 @@ fn file_matches_bytes(path: &Path, expected: &[u8]) -> io::Result<bool> {
     }
 }
 
+fn read_chunk_or_eof(reader: &mut impl Read, buffer: &mut [u8]) -> io::Result<usize> {
+    let mut filled = 0_usize;
+    while filled < buffer.len() {
+        let Some(slice) = buffer.get_mut(filled..) else {
+            break;
+        };
+        match reader.read(slice) {
+            Ok(0) => break,
+            Ok(count) => filled += count,
+            Err(error) if error.kind() == io::ErrorKind::Interrupted => {}
+            Err(error) => return Err(error),
+        }
+    }
+    Ok(filled)
+}
+
 fn file_matches_open(source: &mut File, stored_path: &Path) -> io::Result<bool> {
     let mut stored = File::open(stored_path)?;
     if source.metadata()?.len() != stored.metadata()?.len() {
@@ -1154,8 +1195,8 @@ fn file_matches_open(source: &mut File, stored_path: &Path) -> io::Result<bool> 
         let mut source_buffer = [0_u8; 16 * 1024];
         let mut stored_buffer = [0_u8; 16 * 1024];
         loop {
-            let source_count = source.read(&mut source_buffer)?;
-            let stored_count = stored.read(&mut stored_buffer)?;
+            let source_count = read_chunk_or_eof(source, &mut source_buffer)?;
+            let stored_count = read_chunk_or_eof(&mut stored, &mut stored_buffer)?;
             if source_count != stored_count {
                 return Ok(false);
             }
@@ -1229,4 +1270,64 @@ fn bump(counter: &mut u64, increment: u64) -> io::Result<()> {
 
 fn invalid(message: &'static str) -> io::Error {
     io::Error::new(io::ErrorKind::InvalidData, message)
+}
+
+#[cfg(test)]
+mod regression_tests {
+    use super::{ArtifactCollection, ArtifactLimits, OmissionReason, read_chunk_or_eof};
+    use std::io::{self, Read};
+
+    struct ShortReadSource<'a> {
+        data: &'a [u8],
+        offset: usize,
+        interrupt_next: bool,
+    }
+
+    impl Read for ShortReadSource<'_> {
+        fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+            if self.interrupt_next {
+                self.interrupt_next = false;
+                return Err(io::Error::from(io::ErrorKind::Interrupted));
+            }
+            self.interrupt_next = true;
+            let remaining = self.data.get(self.offset..).unwrap_or(&[]);
+            if remaining.is_empty() || buf.is_empty() {
+                return Ok(0);
+            }
+            let take = remaining.len().min(buf.len()).min(3);
+            if let (Some(dst), Some(src)) = (buf.get_mut(..take), remaining.get(..take)) {
+                dst.copy_from_slice(src);
+                self.offset += take;
+                return Ok(take);
+            }
+            Ok(0)
+        }
+    }
+
+    #[test]
+    fn read_chunk_or_eof_merges_short_reads_and_eintr() -> io::Result<()> {
+        let payload = b"abcdefghij1234567890";
+        let mut reader = ShortReadSource {
+            data: payload,
+            offset: 0,
+            interrupt_next: true,
+        };
+        let mut buffer = [0_u8; 32];
+        let count = read_chunk_or_eof(&mut reader, &mut buffer)?;
+        assert_eq!(count, payload.len());
+        assert_eq!(buffer.get(..count), Some(payload.as_slice()));
+        Ok(())
+    }
+
+    #[test]
+    fn provenance_omission_reason_treats_overflow_as_omitted()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let dir = tempfile::tempdir()?;
+        let collection = ArtifactCollection::new(dir.path(), ArtifactLimits::default())?;
+        assert_eq!(
+            collection.provenance_omission_reason(usize::MAX),
+            Some(OmissionReason::ProvenanceBytes)
+        );
+        Ok(())
+    }
 }

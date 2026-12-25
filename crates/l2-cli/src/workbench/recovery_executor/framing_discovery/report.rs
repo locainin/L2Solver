@@ -398,7 +398,6 @@ impl Executor<'_> {
             "input_run_count": context.inputs.len(),
             "report_bytes": report_bytes.len(),
         });
-        let requested_details_bytes = serialize_report(&details)?.len();
         let report_node = match self.receipt_node_bytes_and_finish(
             candidate_id,
             REPORT_KIND,
@@ -414,7 +413,13 @@ impl Executor<'_> {
                 let requested = match resource {
                     RecoveryResource::EvidenceEdges => origins.len(),
                     RecoveryResource::EvidenceBlobBytes => report_bytes.len(),
-                    RecoveryResource::EvidenceTotalDetailsBytes => requested_details_bytes,
+                    RecoveryResource::EvidenceTotalDetailsBytes => match error {
+                        l2_workbench::evidence::EvidenceError::TotalDetailsTooLarge {
+                            length,
+                            ..
+                        } => length,
+                        _ => 1,
+                    },
                     _ => 1,
                 };
                 self.finish_resource_exhausted(

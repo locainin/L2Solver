@@ -36,10 +36,14 @@ pub(super) fn collect<T: fmt::Display>(
         resize(&mut memory, requested)?;
         let mut text = String::new();
         text.try_reserve_exact(length.bytes)?;
-        retained = retained
-            .checked_add(text.capacity())
-            .ok_or("omission text size overflow")?;
-        resize(&mut memory, retained)?;
+        if text.capacity() == length.bytes {
+            retained = requested;
+        } else {
+            retained = retained
+                .checked_add(text.capacity())
+                .ok_or("omission text size overflow")?;
+            resize(&mut memory, retained)?;
+        }
         write!(&mut text, "{entry}")?;
         values.push(text);
     }

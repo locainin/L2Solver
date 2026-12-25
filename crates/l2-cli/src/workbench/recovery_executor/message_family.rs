@@ -1,13 +1,12 @@
 //! Shared resource limits and helpers for source-backed message-family discovery
 
-use super::{RecoveryExecutionError, RecoveryStage};
+use super::{RecoveryExecutionError, RecoveryStage, case_input};
 use l2_workbench::protocol::{
     DEFAULT_MAX_FAMILY_RANGES, DEFAULT_MAX_FAMILY_REPORT_BYTES, DEFAULT_MAX_FAMILY_SAMPLES,
     Direction, MAX_MESSAGE_BYTES, MAX_PROTOCOL_BYTES, MessageContext, MessageFamilyLimits,
     MessageFamilyReport, MessageSample, RecordSchemaProposalLimits,
 };
 use serde_json::{Value, json};
-use std::io;
 
 pub(super) const MAX_SELECTORS: usize = 8;
 pub(super) const MAX_VALUES: usize = 4;
@@ -37,14 +36,7 @@ pub(super) fn reserve_exact_vec<T>(
     stage: RecoveryStage,
     message: &'static str,
 ) -> Result<Vec<T>, RecoveryExecutionError> {
-    let mut values = Vec::new();
-    values
-        .try_reserve_exact(len)
-        .map_err(|source| RecoveryExecutionError::Operational {
-            stage,
-            source: Box::new(io::Error::other(format!("{message}: {source}"))),
-        })?;
-    Ok(values)
+    case_input::vec_with_exact(len, stage, message)
 }
 
 pub(super) fn training_sample_ids(
@@ -102,10 +94,15 @@ pub(super) fn context_details(context: Option<&MessageContext>) -> Value {
 }
 
 pub(super) fn encode_hex(bytes: &[u8]) -> String {
+    const HEX: &[u8; 16] = b"0123456789abcdef";
     let mut encoded = String::with_capacity(bytes.len().saturating_mul(2));
-    for byte in bytes {
-        use std::fmt::Write as _;
-        let _ = write!(encoded, "{byte:02x}");
+    for &byte in bytes {
+        if let Some(&high) = HEX.get(usize::from(byte >> 4)) {
+            encoded.push(char::from(high));
+        }
+        if let Some(&low) = HEX.get(usize::from(byte & 0x0f)) {
+            encoded.push(char::from(low));
+        }
     }
     encoded
 }

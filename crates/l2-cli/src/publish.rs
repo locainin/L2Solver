@@ -489,6 +489,19 @@ fn is_unsupported_sync_error(error: &io::Error) -> bool {
         )
 }
 
+#[cfg(feature = "workbench")]
+pub fn escape_retained_path(path: &Path) -> String {
+    #[expect(
+        clippy::unnecessary_debug_formatting,
+        reason = "Debug preserves non-Unicode path bytes"
+    )]
+    if path.to_str().is_some() {
+        path.display().to_string().escape_debug().to_string()
+    } else {
+        format!("{:?}", path.as_os_str())
+    }
+}
+
 #[cfg(target_os = "linux")]
 fn stage_error(stage: &str, error: &io::Error) -> io::Error {
     io::Error::new(error.kind(), format!("{stage}: {error}"))

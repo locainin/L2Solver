@@ -264,7 +264,18 @@ fn replace_directory_linux<T>(
 }
 
 #[cfg(target_os = "linux")]
-fn lock_replacement_parent(parent: &rustix::fd::OwnedFd) -> io::Result<rustix::fd::OwnedFd> {
+struct ParentLockGuard(rustix::fd::OwnedFd);
+
+#[cfg(target_os = "linux")]
+impl Drop for ParentLockGuard {
+    fn drop(&mut self) {
+        // Explicit unlock releases the open file description even if a concurrent fork() inherited the fd
+        let _ = rustix::fs::flock(&self.0, rustix::fs::FlockOperation::Unlock);
+    }
+}
+
+#[cfg(target_os = "linux")]
+fn lock_replacement_parent(parent: &rustix::fd::OwnedFd) -> io::Result<ParentLockGuard> {
     use rustix::fs::{FlockOperation, Mode, OFlags, flock, openat};
 
     // A separate open creates an independent lock even for callers sharing a parent
@@ -281,7 +292,7 @@ fn lock_replacement_parent(parent: &rustix::fd::OwnedFd) -> io::Result<rustix::f
             format!("cannot lock output parent for directory replacement: {error}"),
         )
     })?;
-    Ok(lock)
+    Ok(ParentLockGuard(lock))
 }
 
 #[cfg(target_os = "linux")]
@@ -373,15 +384,7 @@ struct RetainedAfterSyncFailure {
 #[cfg(target_os = "linux")]
 impl std::fmt::Display for RetainedAfterSyncFailure {
     fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        #[expect(
-            clippy::unnecessary_debug_formatting,
-            reason = "Debug preserves non-Unicode path bytes"
-        )]
-        let path = if self.path.to_str().is_some() {
-            self.path.display().to_string().escape_debug().to_string()
-        } else {
-            format!("{:?}", self.path.as_os_str())
-        };
+        let path = super::escape_retained_path(&self.path);
         write!(
             formatter,
             "{}; previous output retained at {path}",
@@ -418,28 +421,16 @@ fn retained_display_path(
 }
 
 #[cfg(target_os = "linux")]
+use super::unsupported_filesystem;
+
+#[cfg(target_os = "linux")]
 fn is_unsupported_rename(error: &io::Error) -> bool {
-    error.kind() == io::ErrorKind::Unsupported
-        || matches!(
-            error.raw_os_error(),
-            Some(code) if code == libc::EINVAL || code == libc::EOPNOTSUPP || code == libc::ENOSYS
-        )
+    super::is_unsupported_sync_error(error)
 }
 
 #[cfg(target_os = "linux")]
 fn unsupported_directory_exchange(path: &Path) -> io::Error {
     unsupported_filesystem(path, "atomic directory replacement (RENAME_EXCHANGE)")
-}
-
-#[cfg(target_os = "linux")]
-fn unsupported_filesystem(path: &Path, feature: &str) -> io::Error {
-    io::Error::new(
-        io::ErrorKind::Unsupported,
-        format!(
-            "destination filesystem does not support {feature}: {}",
-            path.display()
-        ),
-    )
 }
 
 #[cfg(not(target_os = "linux"))]
@@ -448,4 +439,31 @@ fn unsupported_platform() -> io::Error {
         io::ErrorKind::Unsupported,
         "secure directory publication and replacement require Linux",
     )
+}
+
+#[cfg(all(test, target_os = "linux"))]
+mod lock_tests {
+    use super::*;
+
+    #[test]
+    fn dropping_parent_lock_unlocks_even_with_duplicated_fd() -> Result<(), Box<dyn Error>> {
+        use rustix::fs::{Mode, OFlags, openat};
+
+        let dir = tempfile::tempdir()?;
+        let parent = openat(
+            rustix::fs::CWD,
+            dir.path(),
+            OFlags::RDONLY | OFlags::DIRECTORY | OFlags::CLOEXEC,
+            Mode::empty(),
+        )?;
+        let guard = lock_replacement_parent(&parent)?;
+        // Simulate a concurrent fork() holding a duplicated descriptor before execve()
+        let inherited = guard.0.try_clone()?;
+        drop(guard);
+
+        let reacquired = lock_replacement_parent(&parent)?;
+        drop(reacquired);
+        drop(inherited);
+        Ok(())
+    }
 }

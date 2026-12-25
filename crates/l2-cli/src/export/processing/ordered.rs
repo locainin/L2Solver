@@ -106,20 +106,39 @@ where
                     io::Error::other("recovery worker stopped before producing all results")
                 })?;
                 active -= 1;
-                let result = result.map_err(|error| error as Box<dyn Error>);
-                store_result(&mut waiting, index, result)?;
+                store_result(&mut waiting, index, result.map_err(|e| e as Box<dyn Error>))?;
             }
             Ok(())
         })();
         drop(sender);
-        match outcome {
-            Err(error) if crate::recovery_job::is_cancellation(error.as_ref()) => {
-                finish_cancelled(waiting, receiver, error)
-            }
-            // Scope teardown joins workers even when a fatal failure ends publication
-            other => other,
-        }
+        finish_ordered_outcome(outcome, waiting, receiver)
     })
+}
+
+fn finish_ordered_outcome<T>(
+    outcome: CollectedResult<()>,
+    mut waiting: Vec<Option<CollectedResult<T>>>,
+    receiver: mpsc::Receiver<(usize, WorkerResult<T>)>,
+) -> CollectedResult<()> {
+    match outcome {
+        Err(error) if crate::recovery_job::is_cancellation(error.as_ref()) => {
+            finish_cancelled(waiting, receiver, error)
+        }
+        Err(error) => {
+            release_retained_results(&mut waiting);
+            Err(error)
+        }
+        Ok(()) => Ok(()),
+    }
+}
+
+fn release_retained_results<T>(waiting: &mut [Option<CollectedResult<T>>]) {
+    // Release retained Cases before waiting for workers that may need their memory
+    for slot in waiting {
+        if matches!(slot, Some(Ok(_))) {
+            slot.take();
+        }
+    }
 }
 
 fn finish_cancelled<T>(
@@ -127,12 +146,7 @@ fn finish_cancelled<T>(
     receiver: mpsc::Receiver<(usize, WorkerResult<T>)>,
     cancellation: Box<dyn Error>,
 ) -> CollectedResult<()> {
-    // Release retained Cases before waiting for workers that may need their memory
-    for slot in &mut waiting {
-        if matches!(slot, Some(Ok(_))) {
-            slot.take();
-        }
-    }
+    release_retained_results(&mut waiting);
     // Each admitted worker owns one sender; closure proves every completion was observed
     for (index, result) in receiver {
         if let Err(error) = result {

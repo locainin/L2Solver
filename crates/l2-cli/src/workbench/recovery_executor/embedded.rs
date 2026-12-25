@@ -1,4 +1,4 @@
-use super::evidence::{add_transaction_edge, add_transaction_links, case_evidence_quota};
+use super::evidence::{add_transaction_edge, add_transaction_links};
 use super::{
     DERIVED_REASON, Executor, RecoveryCandidateId, RecoveryExecutionError, RecoveryOmission,
     RecoveryStage, RecoveryTask,
@@ -43,7 +43,12 @@ impl Executor<'_> {
         let (result, children) = match committed {
             Ok(committed) => committed,
             Err(error) => {
-                self.finish_embedded_case_quota(candidate_id, origins, error)?;
+                self.finish_case_evidence_quota(
+                    candidate_id,
+                    RecoveryTask::EmbeddedDiscovery,
+                    origins,
+                    error,
+                )?;
                 return Ok(());
             }
         };
@@ -117,39 +122,6 @@ impl Executor<'_> {
             validated_count,
             outputs,
         }))
-    }
-
-    fn finish_embedded_case_quota(
-        &mut self,
-        candidate_id: RecoveryCandidateId,
-        origins: &[u64],
-        error: RecoveryExecutionError,
-    ) -> Result<(), RecoveryExecutionError> {
-        let RecoveryExecutionError::Evidence(evidence_error) = &error else {
-            return Err(error);
-        };
-        let Some((resource, limit, used)) = case_evidence_quota(self.case, evidence_error) else {
-            return Err(error);
-        };
-        let requested = 1;
-        self.finish(
-            candidate_id,
-            RecoveryResult::ResourceExhausted {
-                resource,
-                limit,
-                used,
-                requested,
-            },
-        )?;
-        self.omissions.push(RecoveryOmission::ResourceExhausted {
-            task: RecoveryTask::EmbeddedDiscovery,
-            input_node_ids: origins.to_vec(),
-            resource,
-            limit,
-            used,
-            requested,
-        });
-        Ok(())
     }
 
     fn discover_embedded(

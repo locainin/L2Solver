@@ -1,5 +1,5 @@
 use super::super::records as record_service;
-use super::evidence::{add_transaction_edge, add_transaction_links, case_evidence_quota};
+use super::evidence::{add_transaction_edge, add_transaction_links};
 use super::{
     DERIVED_REASON, Executor, RECORD_SCHEMA_SELECTED_FROM_REASON, RecoveryCandidateId,
     RecoveryExecutionError, RecoveryOmission, RecoveryStage, RecoveryTask,
@@ -79,25 +79,12 @@ impl Executor<'_> {
             return Ok(());
         }
         if input_length > self.policy.record_limits.max_input_bytes {
-            let resource = RecoveryResource::TotalInputBytes;
-            let limit = self.policy.record_limits.max_input_bytes;
-            let requested = input_length;
-            self.omissions.push(RecoveryOmission::ResourceExhausted {
-                task,
-                input_node_ids: origin_node_ids,
-                resource,
-                limit,
-                used: 0,
-                requested,
-            });
-            return self.finish(
+            return self.finish_resource_exhausted(
                 candidate_id,
-                RecoveryResult::ResourceExhausted {
-                    resource,
-                    limit,
-                    used: 0,
-                    requested,
-                },
+                task,
+                &origin_node_ids,
+                RecoveryResource::TotalInputBytes,
+                (self.policy.record_limits.max_input_bytes, 0, input_length),
             );
         }
         self.run_records(candidate_id, &input_node_ids, &origin_node_ids, schema)
@@ -138,27 +125,14 @@ impl Executor<'_> {
         schema: &RecordSchema,
     ) -> Result<Option<record_service::service::PreparedRecordService>, RecoveryExecutionError>
     {
-        let remaining_work = self.coordinator.remaining_work_bytes();
+        let (remaining_work, work_limit, work_used) = self.record_phase_work_budget()?;
         if remaining_work == 0 {
-            let resource = RecoveryResource::WorkBytes;
-            let limit = self.policy.resources.max_work_bytes;
-            let used = self.coordinator.work_bytes_charged();
-            self.omissions.push(RecoveryOmission::ResourceExhausted {
-                task: RecoveryTask::AssembleRecords(schema.clone()),
-                input_node_ids: origins.to_vec(),
-                resource,
-                limit,
-                used,
-                requested: 1,
-            });
-            self.finish(
+            self.finish_resource_exhausted(
                 candidate_id,
-                RecoveryResult::ResourceExhausted {
-                    resource,
-                    limit,
-                    used,
-                    requested: 1,
-                },
+                RecoveryTask::AssembleRecords(schema.clone()),
+                origins,
+                RecoveryResource::WorkBytes,
+                (work_limit, work_used, 1),
             )?;
             return Ok(None);
         }
@@ -217,26 +191,14 @@ impl Executor<'_> {
             )? {
                 return Ok(None);
             }
-            let resource = RecoveryResource::WorkBytes;
-            let limit = self.policy.resources.max_work_bytes;
-            let used = self.coordinator.work_bytes_charged();
+            let (_, limit, used) = self.record_phase_work_budget()?;
             let additional = requested.saturating_sub(remaining_work);
-            self.omissions.push(RecoveryOmission::ResourceExhausted {
-                task: RecoveryTask::AssembleRecords(schema.clone()),
-                input_node_ids: origins.to_vec(),
-                resource,
-                limit,
-                used,
-                requested: additional,
-            });
-            self.finish(
+            self.finish_resource_exhausted(
                 candidate_id,
-                RecoveryResult::ResourceExhausted {
-                    resource,
-                    limit,
-                    used,
-                    requested: additional,
-                },
+                RecoveryTask::AssembleRecords(schema.clone()),
+                origins,
+                RecoveryResource::WorkBytes,
+                (limit, used, additional),
             )?;
             return Ok(None);
         }
@@ -285,15 +247,15 @@ impl Executor<'_> {
             issues,
         ) {
             Ok(committed) => committed,
-            Err(RecoveryExecutionError::Evidence(evidence_error)) => {
-                let Some((resource, limit, used)) = case_evidence_quota(self.case, &evidence_error)
-                else {
-                    return Err(RecoveryExecutionError::Evidence(evidence_error));
-                };
-                self.finish_record_quota(candidate_id, schema, origins, resource, limit, used)?;
+            Err(error) => {
+                self.finish_case_evidence_quota(
+                    candidate_id,
+                    RecoveryTask::AssembleRecords(schema.clone()),
+                    origins,
+                    error,
+                )?;
                 return Ok(());
             }
-            Err(error) => return Err(error),
         };
         if let Some(progress) = &self.job {
             progress.parsed_records_committed(parsed_record_count)?;
@@ -403,35 +365,6 @@ impl Executor<'_> {
         })
     }
 
-    fn finish_record_quota(
-        &mut self,
-        candidate_id: RecoveryCandidateId,
-        schema: &RecordSchema,
-        origins: &[u64],
-        resource: RecoveryResource,
-        limit: usize,
-        used: usize,
-    ) -> Result<(), RecoveryExecutionError> {
-        let task = RecoveryTask::AssembleRecords(schema.clone());
-        self.omissions.push(RecoveryOmission::ResourceExhausted {
-            task,
-            input_node_ids: origins.to_vec(),
-            resource,
-            limit,
-            used,
-            requested: 1,
-        });
-        self.finish(
-            candidate_id,
-            RecoveryResult::ResourceExhausted {
-                resource,
-                limit,
-                used,
-                requested: 1,
-            },
-        )
-    }
-
     fn handle_record_error(
         &mut self,
         candidate_id: RecoveryCandidateId,
@@ -453,37 +386,26 @@ impl Executor<'_> {
             | RecordError::TrailingBytes { .. } => {
                 let details =
                     json!({"input_nodes":input_node_ids,"reason":format!("{record_error:?}")});
-                let receipt_bytes = serde_json::to_vec(&details).map_err(|source| {
-                    RecoveryExecutionError::Operational {
+                self.finish_json_receipt(
+                    candidate_id,
+                    origins,
+                    super::runner::JsonReceiptSpec {
                         stage: RecoveryStage::AssembleRecords,
-                        source: Box::new(source),
-                    }
-                })?;
-                self.case_transaction_and_finish(candidate_id, |case| {
-                    let issue = case.add_bytes_node(
-                        "record_schema_rejected",
-                        &receipt_bytes,
-                        Vec::new(),
+                        node_kind: "record_schema_rejected",
                         details,
-                    )?;
-                    add_transaction_links(
-                        case,
-                        issue,
-                        origins,
-                        "record_parse_rejected",
-                        EvidenceStatus::ConstraintFailed,
-                        "The strict record parser found bytes that contradict the exact supplied schema",
-                    )?;
-                    Ok(((), RecoveryResult::Rejected { node_id: issue }))
-                })
+                        relation: "record_parse_rejected",
+                        status: EvidenceStatus::ConstraintFailed,
+                        reason: "The strict record parser found bytes that contradict the exact supplied schema",
+                    },
+                    |node_id| RecoveryResult::Rejected { node_id },
+                )
             }
             RecordError::InputTooLarge { .. }
             | RecordError::IdentifierTooLarge { .. }
             | RecordError::TooManyRecords { .. }
             | RecordError::ReportTooLarge { .. }
             | RecordError::TooManyGroups { .. }
-            | RecordError::OutputTooLarge { .. }
-            | RecordError::AllocationFailed => {
+            | RecordError::OutputTooLarge { .. } => {
                 self.omissions.push(RecoveryOmission::RecordService {
                     input_node_ids: input_node_ids.to_vec(),
                     error: record_error,
@@ -523,3 +445,74 @@ fn record_children(case: &Case, group_node_ids: &[u64]) -> Vec<u64> {
 #[cfg(test)]
 #[path = "../../../tests/workbench/recovery_executor_records.rs"]
 mod tests;
+
+#[cfg(test)]
+mod regression_tests {
+    use super::super::{
+        RecoveryExecutionError, RecoveryPlan, RecoveryStage, normal_policy, runner::new_executor,
+    };
+    use l2_workbench::{
+        evidence::Case,
+        protocol::{
+            ByteField, ByteOrder, IntegerField, RecordCount, RecordError, RecordLengthMeaning,
+            RecordSchema,
+        },
+        recovery::RecoveryTask,
+    };
+
+    #[test]
+    fn handle_record_error_propagates_allocation_failed_as_fatal()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let mut case = Case::new();
+        let node =
+            case.add_bytes_node("tcp_byte_run", b"abcd", Vec::new(), serde_json::json!({}))?;
+        let plan = RecoveryPlan::default();
+        let policy = normal_policy(&case)?;
+        let mut executor = new_executor(&mut case, &plan, policy, true, None, None)?;
+        let schema = RecordSchema {
+            records_offset: 0,
+            count: RecordCount::UntilEnd,
+            identifier: ByteField {
+                offset: 0,
+                width: 1,
+            },
+            sequence: IntegerField {
+                offset: 1,
+                width: 1,
+                byte_order: ByteOrder::BigEndian,
+            },
+            length: IntegerField {
+                offset: 2,
+                width: 1,
+                byte_order: ByteOrder::BigEndian,
+            },
+            data_offset: 3,
+            length_meaning: RecordLengthMeaning::PayloadBytes,
+            sequence_base: 0,
+            terminal_sequence: None,
+        };
+        let enqueue = executor.coordinator.enqueue(
+            executor.case,
+            node,
+            RecoveryTask::AssembleRecords(schema),
+        )?;
+        let Some(candidate_id) = super::super::scheduler::enqueue_candidate_id(&enqueue) else {
+            return Err("expected candidate id".into());
+        };
+        let outcome = executor.handle_record_error(
+            candidate_id,
+            &[node],
+            &[node],
+            Box::new(RecordError::AllocationFailed),
+        );
+        assert!(matches!(
+            outcome,
+            Err(RecoveryExecutionError::Operational {
+                stage: RecoveryStage::AssembleRecords,
+                ..
+            })
+        ));
+        assert_eq!(executor.omissions.len(), 0);
+        Ok(())
+    }
+}

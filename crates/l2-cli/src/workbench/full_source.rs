@@ -534,33 +534,37 @@ fn analyze_indexed_flows(
             add_flow_coverage(analysis, &flow_coverage)?;
             let flow_id = flow.id;
             let retained_prefix_records = flow_coverage.retained_records;
-            let page_flow = flow.clone();
+            let has_post_prefix = flow_coverage.omitted_records != 0;
+            let page_flow = has_post_prefix.then(|| flow.clone());
             visitor(FullSourceItem::Flow(Box::new(FlowAnalysis {
                 flow,
                 result,
                 coverage: flow_coverage,
             })))?;
-            let page_reconstruction = &mut analysis.supplementary_pages.reconstruction_omissions;
-            let page_coverage = store.visit_flow_pages_after_prefix(
-                flow_id,
-                retained_prefix_records,
-                options.limits,
-                |page| {
-                    page_reconstruction
-                        .record(reconstruction_case_omissions(&page.result.case)?)?;
-                    visitor(FullSourceItem::FlowPage(Box::new(SupplementaryFlowPage {
-                        flow: page_flow.clone(),
-                        page_index: page.page_index,
-                        first_packet: page.first_packet,
-                        last_packet: page.last_packet,
-                        selected_records: page.selected_records,
-                        retained_records: page.retained_records,
-                        omitted_records: page.omitted_records,
-                        result: page.result,
-                    })))
-                },
-            )?;
-            add_supplementary_page_coverage(&mut analysis.supplementary_pages, page_coverage)?;
+            if let Some(page_flow) = page_flow {
+                let page_reconstruction =
+                    &mut analysis.supplementary_pages.reconstruction_omissions;
+                let page_coverage = store.visit_flow_pages_after_prefix(
+                    flow_id,
+                    retained_prefix_records,
+                    options.limits,
+                    |page| {
+                        page_reconstruction
+                            .record(reconstruction_case_omissions(&page.result.case)?)?;
+                        visitor(FullSourceItem::FlowPage(Box::new(SupplementaryFlowPage {
+                            flow: page_flow.clone(),
+                            page_index: page.page_index,
+                            first_packet: page.first_packet,
+                            last_packet: page.last_packet,
+                            selected_records: page.selected_records,
+                            retained_records: page.retained_records,
+                            omitted_records: page.omitted_records,
+                            result: page.result,
+                        })))
+                    },
+                )?;
+                add_supplementary_page_coverage(&mut analysis.supplementary_pages, page_coverage)?;
+            }
         }
         after = page_end;
     }

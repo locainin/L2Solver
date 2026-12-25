@@ -135,7 +135,11 @@ pub(super) fn discovery_input_coverage_complete(omissions: &[RecoveryOmission]) 
         RecoveryOmission::FramingDiscoveryInputs { omitted_runs, .. } => *omitted_runs == 0,
         RecoveryOmission::RecordDiscoveryInputs { omitted_frames, .. } => *omitted_frames == 0,
         RecoveryOmission::ResourceExhausted {
-            task: RecoveryTask::FramingDiscovery | RecoveryTask::RecordDiscovery,
+            task:
+                RecoveryTask::FramingDiscovery
+                | RecoveryTask::RecordDiscovery
+                | RecoveryTask::RelationalTransformDiscovery
+                | RecoveryTask::RelationalTransformDiscoveryIncremental,
             resource,
             ..
         } => is_report_retention_resource(*resource),
@@ -173,7 +177,9 @@ pub(super) fn search_exhaustive_within_plan(omissions: &[RecoveryOmission]) -> b
             task:
                 RecoveryTask::TransformDiscovery
                 | RecoveryTask::FramingDiscovery
-                | RecoveryTask::RecordDiscovery,
+                | RecoveryTask::RecordDiscovery
+                | RecoveryTask::RelationalTransformDiscovery
+                | RecoveryTask::RelationalTransformDiscoveryIncremental,
             resource,
             ..
         } => is_report_retention_resource(*resource),
@@ -206,7 +212,9 @@ pub(super) fn report_details_complete(omissions: &[RecoveryOmission]) -> bool {
             task:
                 RecoveryTask::TransformDiscovery
                 | RecoveryTask::FramingDiscovery
-                | RecoveryTask::RecordDiscovery,
+                | RecoveryTask::RecordDiscovery
+                | RecoveryTask::RelationalTransformDiscovery
+                | RecoveryTask::RelationalTransformDiscoveryIncremental,
             resource,
             ..
         } => !is_report_retention_resource(*resource),
@@ -363,6 +371,7 @@ pub(super) fn new_executor<'case>(
         job: job.cloned(),
         validated_artifacts: HashSet::new(),
         transform_cohorts: Vec::new(),
+        transform_cohort_candidates: HashSet::new(),
         derived_discovery: derived_discovery::DerivedDiscovery::default(),
         transform_discoveries: HashMap::new(),
         framing_selection_bases: HashMap::new(),
@@ -404,7 +413,7 @@ pub(super) fn execute_cursor(
                 .filter(|_| cursor.begun_relational.is_none())
             {
                 // No operation has begun, so the prior committed boundary is still safe
-                let _ = active.save(executor, cursor);
+                let _ = active.save_at_cancel_boundary(executor, cursor);
             }
             return Err(error);
         }
@@ -573,6 +582,7 @@ pub(super) struct Executor<'a> {
     pub(super) job: Option<JobProgress>,
     pub(super) validated_artifacts: HashSet<String>,
     pub(super) transform_cohorts: Vec<TransformCohort>,
+    pub(super) transform_cohort_candidates: HashSet<RecoveryCandidateId>,
     pub(super) derived_discovery: derived_discovery::DerivedDiscovery,
     pub(super) transform_discoveries: HashMap<RecoveryCandidateId, TransformDiscoveryState>,
     pub(super) framing_selection_bases: HashMap<RecoveryCandidateId, FramingSelectionBasis>,
@@ -775,6 +785,89 @@ impl Executor<'_> {
             },
         )
     }
+
+    pub(super) fn finish_case_evidence_quota(
+        &mut self,
+        candidate_id: RecoveryCandidateId,
+        task: RecoveryTask,
+        origins: &[u64],
+        error: RecoveryExecutionError,
+    ) -> Result<(), RecoveryExecutionError> {
+        let evidence_error = match &error {
+            RecoveryExecutionError::Evidence(evidence_error) => Some(evidence_error),
+            RecoveryExecutionError::Operational {
+                stage: RecoveryStage::RecursiveExpansion,
+                source,
+            } => source
+                .source()
+                .and_then(|cause| cause.downcast_ref::<l2_workbench::evidence::EvidenceError>()),
+            _ => None,
+        };
+        let Some((resource, limit, used)) = evidence_error.and_then(|evidence_error| {
+            super::evidence::case_evidence_quota(self.case, evidence_error)
+        }) else {
+            return Err(error);
+        };
+        self.finish_resource_exhausted(candidate_id, task, origins, resource, (limit, used, 1))
+    }
+
+    pub(super) fn record_phase_work_budget(
+        &self,
+    ) -> Result<(usize, usize, usize), RecoveryExecutionError> {
+        let record_remaining = self
+            .policy
+            .record_phase_work_limit
+            .checked_sub(self.record_phase_work_charged)
+            .ok_or(RecoveryError::InvariantFailure)?;
+        let global_remaining = self.coordinator.remaining_work_bytes();
+        if record_remaining <= global_remaining {
+            Ok((
+                record_remaining,
+                self.policy.record_phase_work_limit,
+                self.record_phase_work_charged,
+            ))
+        } else {
+            Ok((
+                global_remaining,
+                self.policy.resources.max_work_bytes,
+                self.coordinator.work_bytes_charged(),
+            ))
+        }
+    }
+
+    pub(super) fn finish_json_receipt(
+        &mut self,
+        candidate_id: RecoveryCandidateId,
+        origins: &[u64],
+        spec: JsonReceiptSpec,
+        build_result: impl FnOnce(u64) -> l2_workbench::recovery::RecoveryResult,
+    ) -> Result<(), RecoveryExecutionError> {
+        let receipt_bytes = serde_json::to_vec(&spec.details).map_err(|source| {
+            super::case_input::operational(spec.stage, "receipt serialization failed", source)
+        })?;
+        self.case_transaction_and_finish(candidate_id, |case| {
+            let receipt =
+                case.add_bytes_node(spec.node_kind, &receipt_bytes, Vec::new(), spec.details)?;
+            super::evidence::add_transaction_links(
+                case,
+                receipt,
+                origins,
+                spec.relation,
+                spec.status,
+                spec.reason,
+            )?;
+            Ok(((), build_result(receipt)))
+        })
+    }
+}
+
+pub(super) struct JsonReceiptSpec {
+    pub(super) stage: RecoveryStage,
+    pub(super) node_kind: &'static str,
+    pub(super) details: serde_json::Value,
+    pub(super) relation: &'static str,
+    pub(super) status: EvidenceStatus,
+    pub(super) reason: &'static str,
 }
 
 pub(super) type ContextualDecodingViewKey = ([u8; 32], u64, u64);
@@ -932,11 +1025,11 @@ impl CaseIndex {
         Ok((work, roots))
     }
 
-    fn index_new_nodes(
+    fn index_new_nodes<'case>(
         &mut self,
-        case: &Case,
+        case: &'case Case,
         collect_seeds: bool,
-        seeds: &mut Vec<RootSeed>,
+        seeds: &mut Vec<RootSeed<'case>>,
         end: usize,
     ) -> Result<usize, RecoveryExecutionError> {
         let mut work = 0_usize;
@@ -975,7 +1068,7 @@ impl CaseIndex {
             }
             if collect_seeds
                 && let (Some(priority), Some(blob_id)) =
-                    (source_priority(&node.kind), node.blob.as_ref())
+                    (source_priority(&node.kind), node.blob.as_deref())
             {
                 seeds.try_reserve(1).map_err(index_allocation_error)?;
                 work = work
@@ -987,8 +1080,8 @@ impl CaseIndex {
                 seeds.push(RootSeed {
                     priority,
                     node_id: node.id,
-                    kind: node.kind.clone(),
-                    blob_id: blob_id.clone(),
+                    kind: node.kind.as_str(),
+                    blob_id,
                 });
             }
         }
@@ -1062,15 +1155,15 @@ pub(super) fn index_allocation_error(
     }
 }
 
-struct RootSeed {
+struct RootSeed<'case> {
     priority: (u8, u8),
     node_id: u64,
-    kind: String,
-    blob_id: String,
+    kind: &'case str,
+    blob_id: &'case str,
 }
 
 fn sort_root_seeds(
-    seeds: &[RootSeed],
+    seeds: &[RootSeed<'_>],
 ) -> Result<(Vec<(u64, String)>, usize), RecoveryExecutionError> {
     if seeds.len() <= 1 {
         return collect_root_seed_order(seeds, 0..seeds.len(), 0);
@@ -1081,13 +1174,42 @@ fn sort_root_seeds(
         .try_reserve_exact(seeds.len())
         .map_err(index_allocation_error)?;
     order.extend(0..seeds.len());
+    // Small root sets avoid 81 radix passes and 256-entry bucket scans
+    if seeds.len() <= 64 {
+        let mut comparisons = 0_usize;
+        order.sort_unstable_by(|left, right| {
+            comparisons = comparisons.saturating_add(1);
+            let left = seeds.get(*left);
+            let right = seeds.get(*right);
+            match (left, right) {
+                (Some(left), Some(right)) => left
+                    .priority
+                    .cmp(&right.priority)
+                    .then_with(|| left.blob_id.cmp(right.blob_id))
+                    .then_with(|| left.node_id.cmp(&right.node_id)),
+                _ => std::cmp::Ordering::Equal,
+            }
+        });
+        return collect_root_seed_order(seeds, order, comparisons);
+    }
     let mut scratch = Vec::new();
     scratch
         .try_reserve_exact(seeds.len())
         .map_err(index_allocation_error)?;
     scratch.resize(seeds.len(), 0_usize);
     let mut work = 0_usize;
+    let skip_sha256_prefix = seeds
+        .iter()
+        .all(|seed| seed.blob_id.as_bytes().starts_with(b"sha256:"));
     for pass in 0..INDEX_RADIX_PASSES {
+        // The constant "sha256:" prefix occupies the final 7 content-id passes
+        if skip_sha256_prefix
+            && (std::mem::size_of::<u64>() + CONTENT_ID_BYTES - 7
+                ..std::mem::size_of::<u64>() + CONTENT_ID_BYTES)
+                .contains(&pass)
+        {
+            continue;
+        }
         let mut counts = root_seed_bucket_offsets(seeds, &order, pass)?;
         distribute_root_seed_pass(seeds, &order, &mut counts, &mut scratch, pass)?;
         std::mem::swap(&mut order, &mut scratch);
@@ -1105,7 +1227,7 @@ fn sort_root_seeds(
 }
 
 fn root_seed_bucket_offsets(
-    seeds: &[RootSeed],
+    seeds: &[RootSeed<'_>],
     order: &[usize],
     pass: usize,
 ) -> Result<[usize; 256], RecoveryExecutionError> {
@@ -1132,7 +1254,7 @@ fn root_seed_bucket_offsets(
 }
 
 fn distribute_root_seed_pass(
-    seeds: &[RootSeed],
+    seeds: &[RootSeed<'_>],
     order: &[usize],
     counts: &mut [usize; 256],
     scratch: &mut [usize],
@@ -1156,7 +1278,7 @@ fn distribute_root_seed_pass(
 }
 
 fn collect_root_seed_order(
-    seeds: &[RootSeed],
+    seeds: &[RootSeed<'_>],
     order: impl IntoIterator<Item = usize>,
     mut work: usize,
 ) -> Result<(Vec<(u64, String)>, usize), RecoveryExecutionError> {
@@ -1166,7 +1288,7 @@ fn collect_root_seed_order(
         .map_err(index_allocation_error)?;
     for index in order {
         let seed = seeds.get(index).ok_or(RecoveryError::InvariantFailure)?;
-        roots.push((seed.node_id, seed.kind.clone()));
+        roots.push((seed.node_id, seed.kind.to_owned()));
         work = work
             .checked_add(seed.kind.len())
             .ok_or(RecoveryError::InvariantFailure)?;
@@ -1174,7 +1296,7 @@ fn collect_root_seed_order(
     Ok((roots, work))
 }
 
-fn root_seed_sort_byte(seed: &RootSeed, pass: usize) -> Result<u8, RecoveryExecutionError> {
+fn root_seed_sort_byte(seed: &RootSeed<'_>, pass: usize) -> Result<u8, RecoveryExecutionError> {
     const NODE_ID_BYTES: usize = std::mem::size_of::<u64>();
     if pass < NODE_ID_BYTES {
         let byte = seed
@@ -1205,4 +1327,45 @@ fn root_seed_sort_byte(seed: &RootSeed, pass: usize) -> Result<u8, RecoveryExecu
         return Ok(seed.priority.0);
     }
     Err(RecoveryError::InvariantFailure.into())
+}
+
+#[cfg(test)]
+mod regression_tests {
+    use super::{
+        RecoveryOmission, RecoveryTask, discovery_input_coverage_complete, report_details_complete,
+        search_exhaustive_within_plan,
+    };
+    use l2_workbench::recovery::RecoveryResource;
+
+    #[test]
+    fn relational_resource_exhausted_marks_completeness_flags_incomplete() {
+        for task in [
+            RecoveryTask::RelationalTransformDiscovery,
+            RecoveryTask::RelationalTransformDiscoveryIncremental,
+        ] {
+            let work_omission = [RecoveryOmission::ResourceExhausted {
+                task: task.clone(),
+                input_node_ids: vec![1],
+                resource: RecoveryResource::WorkBytes,
+                limit: 100,
+                used: 100,
+                requested: 10,
+            }];
+            assert!(!discovery_input_coverage_complete(&work_omission));
+            assert!(!search_exhaustive_within_plan(&work_omission));
+            assert!(report_details_complete(&work_omission));
+
+            let evidence_omission = [RecoveryOmission::ResourceExhausted {
+                task,
+                input_node_ids: vec![1],
+                resource: RecoveryResource::EvidenceNodes,
+                limit: 10,
+                used: 10,
+                requested: 1,
+            }];
+            assert!(discovery_input_coverage_complete(&evidence_omission));
+            assert!(search_exhaustive_within_plan(&evidence_omission));
+            assert!(!report_details_complete(&evidence_omission));
+        }
+    }
 }

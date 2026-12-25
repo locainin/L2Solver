@@ -145,6 +145,12 @@ impl State {
             .iter()
             .try_fold(0_usize, |count, group| count.checked_add(group.len()))
             .ok_or(RecoveryError::InvalidCheckpoint)?;
+        let mut transform_cohort_candidates = HashSet::new();
+        for cohort in &self.transform_cohorts {
+            for slot in &cohort.slots {
+                transform_cohort_candidates.insert(slot.candidate);
+            }
+        }
         Ok(Executor {
             memory: memory.cloned(),
             checkpoint_memory: None,
@@ -162,6 +168,7 @@ impl State {
             snapshot_candidates: self.snapshot_candidates,
             validated_artifacts: self.validated_artifacts,
             transform_cohorts: self.transform_cohorts,
+            transform_cohort_candidates,
             derived_discovery: self.derived_discovery,
             transform_discoveries: self.transform_discoveries,
             framing_selection_bases: self.framing_selection_bases,

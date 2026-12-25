@@ -28,6 +28,9 @@ impl Buffer {
     }
 
     fn grow(&mut self, required: usize) -> Result<(), RecoveryExecutionError> {
+        if required > self.maximum {
+            return Err(super::unavailable(super::CheckpointUnavailable::SizeLimit));
+        }
         if required <= self.bytes.capacity() {
             return Ok(());
         }
@@ -45,8 +48,11 @@ impl Buffer {
                 .ok_or(RecoveryError::AllocationFailed)?;
             memory.try_resize(peak).map_err(operational)?;
         }
+        let additional = capacity
+            .checked_sub(self.bytes.len())
+            .ok_or(RecoveryError::AllocationFailed)?;
         self.bytes
-            .try_reserve_exact(capacity - self.bytes.len())
+            .try_reserve_exact(additional)
             .map_err(|_| RecoveryError::AllocationFailed)?;
         if let Some(memory) = &mut self.memory {
             memory
@@ -62,7 +68,11 @@ impl Buffer {
 
 impl Write for Buffer {
     fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
-        if let Err(error) = self.grow(self.bytes.len() + bytes.len()) {
+        let Some(required) = self.bytes.len().checked_add(bytes.len()) else {
+            self.failure = Some(super::unavailable(super::CheckpointUnavailable::SizeLimit));
+            return Err(io::Error::other("checkpoint buffer size overflowed"));
+        };
+        if let Err(error) = self.grow(required) {
             self.failure = Some(error);
             return Err(io::Error::other("checkpoint buffer growth failed"));
         }

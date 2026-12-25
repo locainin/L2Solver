@@ -545,7 +545,11 @@ fn case_graph_work(
     nodes: &HashMap<u64, &Node>,
 ) -> Result<(usize, NativeHttpEvidenceIndex), RecoveryExecutionError> {
     let node_work = case.nodes().iter().try_fold(0_usize, |total, node| {
-        let details = serde_json::to_vec(&node.details).map_err(framing_op)?;
+        let details_len = case_input::serialized_json_len(
+            &node.details,
+            RecoveryStage::FramingDiscovery,
+            "framing discovery node details could not be counted",
+        )?;
         let range_work = node.ranges.iter().try_fold(0_usize, |subtotal, range| {
             subtotal
                 .checked_add(range.source.len())
@@ -554,8 +558,7 @@ fn case_graph_work(
         })?;
         // Details are serialized once for accounting and selected sub-values are serialized
         // again while resolving a TCP conversation
-        details
-            .len()
+        details_len
             .checked_mul(2)
             .and_then(|details_work| total.checked_add(details_work))
             .and_then(|value| value.checked_add(node.kind.len()))

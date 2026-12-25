@@ -7,7 +7,7 @@ use super::super::diagnostics::{
     record_funnel_schema_report, register_funnel_cohort,
 };
 use super::super::discovery::OrderedUnique;
-use super::super::evidence::{add_transaction_links, case_evidence_quota};
+use super::super::evidence::add_transaction_links;
 use super::super::{
     Executor, RecoveryCandidateId, RecoveryExecutionError, RecoveryOmission, RecoveryStage,
     RecoveryTask,
@@ -816,21 +816,15 @@ impl Executor<'_> {
     ) -> Result<Option<Vec<u64>>, RecoveryExecutionError> {
         match self.retain_record_reports(candidate_id, origins, reports) {
             Ok(node_ids) => Ok(Some(node_ids)),
-            Err(RecoveryExecutionError::Evidence(evidence_error)) => {
-                let Some((resource, limit, used)) = case_evidence_quota(self.case, &evidence_error)
-                else {
-                    return Err(RecoveryExecutionError::Evidence(evidence_error));
-                };
-                self.finish_resource_exhausted(
+            Err(error) => {
+                self.finish_case_evidence_quota(
                     candidate_id,
                     RecoveryTask::RecordDiscovery,
                     origins,
-                    resource,
-                    (limit, used, 1),
+                    error,
                 )?;
                 Ok(None)
             }
-            Err(error) => Err(error),
         }
     }
 
@@ -1623,10 +1617,7 @@ fn operational(
     message: &'static str,
     source: impl std::error::Error + 'static,
 ) -> RecoveryExecutionError {
-    RecoveryExecutionError::Operational {
-        stage: RecoveryStage::RecordDiscovery,
-        source: Box::new(std::io::Error::other(format!("{message}: {source}"))),
-    }
+    super::super::case_input::operational(RecoveryStage::RecordDiscovery, message, source)
 }
 
 fn invalid_discovery_policy(message: impl std::fmt::Display) -> RecoveryExecutionError {

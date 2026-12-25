@@ -202,13 +202,17 @@ impl DerivedDiscovery {
         // Decoded output has its own exact byte origin and begins at offset zero
         input.stream_offset = 0;
         let generation = generation_id(&input, ancestry_id);
-        if !self.generations.insert(generation) {
+        if self.generations.contains(&generation) {
             return Ok(false);
         }
         if self.contexts_by_node.len() >= maximum_contexts {
             self.record_omission(&parent_context.input.source_id, "derived_context_limit")?;
             return Ok(false);
         }
+        self.contexts_by_node
+            .try_reserve(1)
+            .map_err(|source| operational("derived context allocation failed", source))?;
+        self.generations.insert(generation);
         let context = DerivedByteContext {
             cohort: parent_context.cohort.clone(),
             input,
@@ -270,13 +274,17 @@ impl DerivedDiscovery {
                 continue;
             };
             let generation = generation_id(&context.input, ancestry_id);
-            if !self.generations.insert(generation) {
+            if self.generations.contains(&generation) {
                 continue;
             }
             if self.contexts_by_node.len() >= maximum_contexts {
                 self.record_omission(&parent_context.input.source_id, "derived_context_limit")?;
                 continue;
             }
+            self.contexts_by_node
+                .try_reserve(1)
+                .map_err(|source| operational("derived context allocation failed", source))?;
+            self.generations.insert(generation);
             self.contexts_by_node
                 .insert(*frame_node_id, context.clone());
             if !discover_records {
@@ -617,12 +625,9 @@ fn record_frame_input(
 
 fn operational(
     message: &'static str,
-    source: impl std::error::Error + Send + Sync + 'static,
+    source: impl std::error::Error + 'static,
 ) -> RecoveryExecutionError {
-    RecoveryExecutionError::Operational {
-        stage: RecoveryStage::FramingDiscovery,
-        source: format!("{message}: {source}").into(),
-    }
+    super::case_input::operational(RecoveryStage::FramingDiscovery, message, source)
 }
 
 fn invalid_work(message: &'static str) -> RecoveryExecutionError {

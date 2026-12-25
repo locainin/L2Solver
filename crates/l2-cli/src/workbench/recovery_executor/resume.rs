@@ -277,10 +277,30 @@ impl<'lease> RecoveryResume<'lease> {
         executor: &Executor<'_>,
         cursor: &SchedulerCursor,
     ) -> Result<(), RecoveryExecutionError> {
+        self.save_with_cancellation(executor, cursor, SaveCancellation::Respect)
+    }
+
+    pub(super) fn save_at_cancel_boundary(
+        &mut self,
+        executor: &Executor<'_>,
+        cursor: &SchedulerCursor,
+    ) -> Result<(), RecoveryExecutionError> {
+        // Persist the last committed boundary without aborting on the already-set cancel flag
+        self.save_with_cancellation(executor, cursor, SaveCancellation::PersistBoundary)
+    }
+
+    fn save_with_cancellation(
+        &mut self,
+        executor: &Executor<'_>,
+        cursor: &SchedulerCursor,
+        cancellation_mode: SaveCancellation,
+    ) -> Result<(), RecoveryExecutionError> {
         if self.disabled {
             return Ok(());
         }
-        executor.check_cancelled()?;
+        if cancellation_mode == SaveCancellation::Respect {
+            executor.check_cancelled()?;
+        }
         executor.case.validate_memory_budget(&self.session_memory)?;
         if !self
             .initial
@@ -293,7 +313,10 @@ impl<'lease> RecoveryResume<'lease> {
         let (snapshot, work) = checkpoint_progress(executor)?;
         let mut codec_error = None;
         let mut saved_usage = None;
-        let job = executor.job.as_ref().map(|progress| &progress.job);
+        let job = match cancellation_mode {
+            SaveCancellation::Respect => executor.job.as_ref().map(|progress| &progress.job),
+            SaveCancellation::PersistBoundary => None,
+        };
         #[cfg(test)]
         let cancel_after_case = std::mem::take(&mut self.test_hooks.cancel_after_case_snapshot);
         let result = self
@@ -314,25 +337,17 @@ impl<'lease> RecoveryResume<'lease> {
                     if cancel_after_case && let Some(job) = job {
                         job.request_cancel();
                     }
-                    if let Err(error) = checkpoint::write_with_memory(
+                    encode_executor_state(
                         executor,
                         cursor,
                         &mut state,
                         self.executor_limit,
-                        Some(&self.session_memory),
-                    ) {
-                        codec_error = Some(error);
-                        return Err(std::io::Error::other("checkpoint encoding failed").into());
-                    }
+                        &self.session_memory,
+                        &mut codec_error,
+                    )?;
                     Ok(usage)
                 });
-                let usage = match encoded {
-                    Ok(usage) => usage,
-                    Err(error) => {
-                        codec_error = Some(codec_failure(error, codec_error.take()));
-                        return Err(CacheError::CorruptCheckpoint);
-                    }
-                };
+                let usage = unpack_encoded(encoded, &mut codec_error)?;
                 saved_usage = Some(usage);
                 Ok(MetadataRef {
                     version: METADATA_VERSION,
@@ -341,14 +356,9 @@ impl<'lease> RecoveryResume<'lease> {
                 })
             });
         // Cache quotas and I/O errors explain the writer failure more precisely than the codec
-        match (result, codec_error) {
-            (Err(CacheError::CorruptCheckpoint), Some(error)) => return Err(error),
-            (Err(error), _) => return Err(cache_error(error)),
-            (Ok(generation), _) => {
-                self.generation = Some(generation);
-                self.usage = saved_usage;
-            }
-        }
+        let generation = unpack_save_result(result, codec_error)?;
+        self.generation = Some(generation);
+        self.usage = saved_usage;
         self.last_save = Some(Instant::now());
         Ok(())
     }
@@ -379,33 +389,23 @@ impl<'lease> RecoveryResume<'lease> {
                 .update_active_executor(generation, &snapshot, self.store_limits, |state| {
                     let encoded = crate::case_snapshot::with_cancellation(job, |cancellation| {
                         let mut state = cancellation.wrap(state);
-                        if let Err(error) = checkpoint::write_with_memory(
+                        encode_executor_state(
                             executor,
                             cursor,
                             &mut state,
                             executor_limit,
-                            Some(&self.session_memory),
-                        ) {
-                            codec_error = Some(error);
-                            return Err(std::io::Error::other("checkpoint encoding failed").into());
-                        }
-                        Ok(())
+                            &self.session_memory,
+                            &mut codec_error,
+                        )
                     });
-                    if let Err(error) = encoded {
-                        codec_error = Some(codec_failure(error, codec_error.take()));
-                        return Err(CacheError::CorruptCheckpoint);
-                    }
+                    unpack_encoded(encoded, &mut codec_error)?;
                     Ok(MetadataRef {
                         version: METADATA_VERSION,
                         usage,
                         work: work.as_ref(),
                     })
                 });
-        match (result, codec_error) {
-            (Err(CacheError::CorruptCheckpoint), Some(error)) => return Err(error),
-            (Err(error), _) => return Err(cache_error(error)),
-            (Ok(()), _) => {}
-        }
+        unpack_save_result(result, codec_error)?;
         self.last_save = Some(Instant::now());
         Ok(())
     }
@@ -706,6 +706,54 @@ fn admit_metadata(
     Ok(metadata)
 }
 
+#[derive(Clone, Copy, Eq, PartialEq)]
+enum SaveCancellation {
+    Respect,
+    PersistBoundary,
+}
+
+fn encode_executor_state<W: std::io::Write>(
+    executor: &Executor<'_>,
+    cursor: &SchedulerCursor,
+    state: &mut W,
+    executor_limit: usize,
+    session_memory: &MemoryBudget,
+    codec_error: &mut Option<RecoveryExecutionError>,
+) -> Result<(), Box<dyn std::error::Error>> {
+    if let Err(error) = checkpoint::write_with_memory(
+        executor,
+        cursor,
+        state,
+        executor_limit,
+        Some(session_memory),
+    ) {
+        *codec_error = Some(error);
+        return Err(std::io::Error::other("checkpoint encoding failed").into());
+    }
+    Ok(())
+}
+
+fn unpack_encoded<T>(
+    encoded: Result<T, Box<dyn std::error::Error>>,
+    codec_error: &mut Option<RecoveryExecutionError>,
+) -> Result<T, CacheError> {
+    encoded.map_err(|error| {
+        *codec_error = Some(codec_failure(error, codec_error.take()));
+        CacheError::CorruptCheckpoint
+    })
+}
+
+fn unpack_save_result<T>(
+    result: Result<T, CacheError>,
+    codec_error: Option<RecoveryExecutionError>,
+) -> Result<T, RecoveryExecutionError> {
+    match (result, codec_error) {
+        (Err(CacheError::CorruptCheckpoint), Some(error)) => Err(error),
+        (Err(error), _) => Err(cache_error(error)),
+        (Ok(value), _) => Ok(value),
+    }
+}
+
 fn codec_failure(
     error: Box<dyn std::error::Error>,
     codec_error: Option<RecoveryExecutionError>,
@@ -726,5 +774,86 @@ fn operational(source: Box<dyn std::error::Error>) -> RecoveryExecutionError {
     RecoveryExecutionError::Operational {
         stage: RecoveryStage::TransformDiscovery,
         source,
+    }
+}
+
+#[cfg(test)]
+mod regression_tests {
+    use super::{RecoveryResume, SchedulerCursor, is_runtime_failure};
+    use crate::{
+        arguments::RecoveryOptions,
+        workbench::recovery_executor::{
+            JobProgress, RecoveryExecutionError, RecoveryPlan, RecoveryStage, case_input,
+            message_family, normal_policy, runner::new_executor, test_support,
+        },
+    };
+    use l2_workbench::{
+        evidence::Case,
+        job::{Job, JobError, MemoryError},
+    };
+
+    #[test]
+    fn operational_helpers_preserve_runtime_failure_source_chain() {
+        let memory_err = case_input::operational(
+            RecoveryStage::RecordDiscovery,
+            "record discovery failed",
+            MemoryError::IncompatibleWorkingSet,
+        );
+        assert!(is_runtime_failure(&memory_err));
+
+        let reserve_err: Result<Vec<u8>, RecoveryExecutionError> =
+            message_family::reserve_exact_vec(
+                usize::MAX,
+                RecoveryStage::RecordDiscovery,
+                "family allocation failed",
+            );
+        assert!(reserve_err.is_err_and(|error| is_runtime_failure(&error)));
+    }
+
+    #[test]
+    fn cancel_boundary_save_persists_checkpoint_when_job_is_already_cancelled()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let tmp = tempfile::tempdir()?;
+        let options = RecoveryOptions::default();
+        let cache = test_support::open_cache(tmp.path(), options.cache_max_bytes)?;
+        let key = test_support::stage_key(
+            "cancel-boundary-test",
+            "a",
+            &serde_json::json!({"case": "cancel-boundary"}),
+        )?;
+        let mut lease = cache.lease(&key)?;
+        let mut resume = RecoveryResume::new(&mut lease, &options, None);
+        let mut case = Case::new();
+        case.add_bytes_node("http_body", b"hello", Vec::new(), serde_json::json!({}))?;
+        resume.prepare(&mut case)?;
+        let session_memory = resume.session_memory();
+        let plan = RecoveryPlan::default();
+        let policy = normal_policy(&case)?;
+        let job = Job::with_memory_budget("cancel boundary persistence", &session_memory)
+            .work_scope(key.as_str())?;
+        job.request_cancel();
+        let progress = JobProgress::new(job);
+        let executor = new_executor(
+            &mut case,
+            &plan,
+            policy,
+            true,
+            Some(&progress),
+            Some(&session_memory),
+        )?;
+        let cursor = SchedulerCursor::default();
+
+        // Normal periodic save still aborts when cancelled
+        let normal_save = resume.save(&executor, &cursor);
+        assert!(matches!(
+            normal_save,
+            Err(RecoveryExecutionError::Job(JobError::Cancelled))
+        ));
+
+        // Cancel-boundary save must persist the last committed boundary so resume can load it
+        resume.save_at_cancel_boundary(&executor, &cursor)?;
+        let loaded = resume.load()?;
+        assert!(loaded.is_some());
+        Ok(())
     }
 }

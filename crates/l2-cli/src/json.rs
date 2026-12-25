@@ -4,11 +4,23 @@
 mod ip;
 
 use crate::report;
-use l2_capture::{CaptureMetadata, CaptureTimestamp, CapturedFrame};
+use l2_capture::{
+    CaptureMetadata, CaptureTimestamp, CapturedFrame, Direction, FcsStatus, LinkType,
+    TimestampSource,
+};
 use l2_discovery::link::{CookedFrame, CookedPacketType, CookedVersion};
 use l2_io::LinkIo;
-use serde::Serialize;
-use std::{error::Error, io::Write};
+use serde::{Serialize, Serializer};
+use std::{error::Error, fmt, io::Write};
+
+// Stream Debug representations directly into JSON strings without intermediate String allocations
+struct DebugAsString<T>(T);
+
+impl<T: fmt::Debug> Serialize for DebugAsString<T> {
+    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        serializer.collect_str(&format_args!("{:?}", self.0))
+    }
+}
 
 #[derive(Serialize)]
 struct Timestamp {
@@ -16,7 +28,7 @@ struct Timestamp {
     radix: u8,
     exponent: u8,
     offset_seconds: i64,
-    source: String,
+    source: DebugAsString<TimestampSource>,
 }
 
 impl From<CaptureTimestamp> for Timestamp {
@@ -27,7 +39,7 @@ impl From<CaptureTimestamp> for Timestamp {
             radix: resolution.radix(),
             exponent: resolution.exponent(),
             offset_seconds: time.offset_seconds(),
-            source: format!("{:?}", time.source()),
+            source: DebugAsString(time.source()),
         }
     }
 }
@@ -40,11 +52,11 @@ struct Record<'input> {
     captured_len: usize,
     original_len: u32,
     truncated: bool,
-    link_type: String,
+    link_type: DebugAsString<LinkType>,
     link_type_raw: u16,
     timestamp: Option<Timestamp>,
-    direction: String,
-    fcs: String,
+    direction: DebugAsString<Direction>,
+    fcs: DebugAsString<FcsStatus>,
     vlan_aux: Option<(u16, u16)>,
     status: report::Status,
     diagnostic: Option<String>,
@@ -113,11 +125,11 @@ fn record(sequence: u64, packet: &CapturedFrame) -> Record<'_> {
         captured_len: packet.captured_len(),
         original_len,
         truncated: packet.is_truncated(),
-        link_type: format!("{link_type:?}"),
+        link_type: DebugAsString(link_type),
         link_type_raw: link_type.raw(),
         timestamp: timestamp.map(Timestamp::from),
-        direction: format!("{direction:?}"),
-        fcs: format!("{fcs:?}"),
+        direction: DebugAsString(direction),
+        fcs: DebugAsString(fcs),
         vlan_aux: vlan.map(|tag| (tag.tpid, tag.tci)),
         status: assessment.status,
         diagnostic: assessment.diagnostic,

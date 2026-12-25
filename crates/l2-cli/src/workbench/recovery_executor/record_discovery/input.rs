@@ -397,11 +397,11 @@ fn index_edges(case: &Case) -> Result<(EdgeIndex, usize), RecoveryExecutionError
 fn graph_scan_work(case: &Case) -> Result<usize, RecoveryExecutionError> {
     let mut work = 0_usize;
     for node in case.nodes() {
-        let details_bytes = serde_json::to_vec(&node.details)
-            .map_err(|error| {
-                operational("record discovery node details could not be counted", error)
-            })?
-            .len();
+        let details_bytes = case_input::serialized_json_len(
+            &node.details,
+            RecoveryStage::RecordDiscovery,
+            "record discovery node details could not be counted",
+        )?;
         let details_work = details_bytes
             .checked_mul(2)
             .ok_or_else(|| invalid_work("record discovery node details work overflowed"))?;

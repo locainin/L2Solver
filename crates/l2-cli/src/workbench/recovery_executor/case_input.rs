@@ -192,3 +192,14 @@ pub(super) fn add_work(
         .checked_add(delta)
         .ok_or_else(|| invalid_policy(message))
 }
+
+pub(super) fn serialized_json_len(
+    value: &impl serde::Serialize,
+    stage: RecoveryStage,
+    message: &'static str,
+) -> Result<usize, RecoveryExecutionError> {
+    let mut counter = crate::io_writers::BoundedCounter::new(usize::MAX, "json");
+    serde_json::to_writer(&mut counter, value)
+        .map_err(|source| operational(stage, message, source))?;
+    Ok(counter.written())
+}

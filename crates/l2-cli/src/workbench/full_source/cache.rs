@@ -539,6 +539,28 @@ fn publish_ingested_index(
     }
 }
 
+fn lookup_after_wait<T>(
+    cache: &Cache,
+    key: &StageKey,
+    job: Option<&Job>,
+    deadline: Instant,
+    count_contention: bool,
+    mut attempt: impl FnMut() -> Result<T>,
+) -> Result<WaitedCacheLookup<T>> {
+    loop {
+        match attempt() {
+            Ok(value) => return Ok(WaitedCacheLookup::Ready(value)),
+            Err(error) if is_cache_lock_busy(error.as_ref()) => {
+                if wait_for_cache_key(cache, key, job, deadline, count_contention)? {
+                    continue;
+                }
+                return Ok(WaitedCacheLookup::Busy);
+            }
+            Err(error) => return Err(error),
+        }
+    }
+}
+
 fn lookup_content_index(
     cache: &Cache,
     key: &StageKey,
@@ -546,20 +568,14 @@ fn lookup_content_index(
     job: Option<&Job>,
     deadline: Instant,
 ) -> Result<ContentIndexLookup> {
-    loop {
-        match cached_index(cache, key, source_id) {
-            Ok(Some((entry, receipt))) => {
-                return Ok(ContentIndexLookup::Cached(Box::new(entry), receipt));
-            }
-            Ok(None) => return Ok(ContentIndexLookup::Missing),
-            Err(error) if is_cache_lock_busy(error.as_ref()) => {
-                if wait_for_cache_key(cache, key, job, deadline, false)? {
-                    continue;
-                }
-                return Ok(ContentIndexLookup::Busy);
-            }
-            Err(error) => return Err(error),
+    match lookup_after_wait(cache, key, job, deadline, false, || {
+        cached_index(cache, key, source_id)
+    })? {
+        WaitedCacheLookup::Ready(Some((entry, receipt))) => {
+            Ok(ContentIndexLookup::Cached(Box::new(entry), receipt))
         }
+        WaitedCacheLookup::Ready(None) => Ok(ContentIndexLookup::Missing),
+        WaitedCacheLookup::Busy => Ok(ContentIndexLookup::Busy),
     }
 }
 
@@ -760,18 +776,11 @@ fn lookup_alias_after_wait(
     job: Option<&Job>,
     deadline: Instant,
 ) -> Result<WaitedCacheLookup<Option<CacheEntry>>> {
-    loop {
-        match cache.lookup(key, CacheReadPolicy::CompleteOnly) {
-            Ok(entry) => return Ok(WaitedCacheLookup::Ready(entry)),
-            Err(CacheError::LockBusy) => {
-                if wait_for_cache_key(cache, key, job, deadline, true)? {
-                    continue;
-                }
-                return Ok(WaitedCacheLookup::Busy);
-            }
-            Err(error) => return Err(error.into()),
-        }
-    }
+    lookup_after_wait(cache, key, job, deadline, true, || {
+        cache
+            .lookup(key, CacheReadPolicy::CompleteOnly)
+            .map_err(Into::into)
+    })
 }
 
 fn lookup_index_after_wait(
@@ -781,18 +790,9 @@ fn lookup_index_after_wait(
     job: Option<&Job>,
     deadline: Instant,
 ) -> Result<WaitedCacheLookup<Option<(CacheEntry, IngestReceipt)>>> {
-    loop {
-        match cached_index(cache, key, source_id) {
-            Ok(index) => return Ok(WaitedCacheLookup::Ready(index)),
-            Err(error) if is_cache_lock_busy(error.as_ref()) => {
-                if wait_for_cache_key(cache, key, job, deadline, true)? {
-                    continue;
-                }
-                return Ok(WaitedCacheLookup::Busy);
-            }
-            Err(error) => return Err(error),
-        }
-    }
+    lookup_after_wait(cache, key, job, deadline, true, || {
+        cached_index(cache, key, source_id)
+    })
 }
 
 fn verified_source_id(
@@ -804,8 +804,16 @@ fn verified_source_id(
 ) -> Result<Option<String>> {
     let alias_valid = match alias_entry {
         Some(entry) => {
-            if serde_json::from_value::<SourceAliasMetadata>(entry.metadata().clone()).is_ok() {
+            if serde::Deserialize::deserialize(entry.metadata())
+                .map(|_: SourceAliasMetadata| ())
+                .is_ok()
+            {
                 true
+            } else if strict_cache {
+                return Err(CacheError::CorruptEntry(
+                    "capture source alias metadata is invalid".to_owned(),
+                )
+                .into());
             } else {
                 if let Some(job) = job {
                     job.record_cache_fallback(
@@ -878,9 +886,8 @@ fn receipt_from_index_entry(entry: &CacheEntry, expected_source_id: &str) -> Res
     let receipt = entry
         .metadata()
         .get("receipt")
-        .cloned()
         .ok_or_else(|| invalid("cached capture index is missing its receipt"))?;
-    let receipt: IngestReceipt = serde_json::from_value(receipt)?;
+    let receipt: IngestReceipt = serde::Deserialize::deserialize(receipt)?;
     if receipt.source_id != expected_source_id {
         return Err(invalid(
             "cached capture index receipt has the wrong source identity",

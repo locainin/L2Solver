@@ -571,28 +571,19 @@ impl Executor<'_> {
             "format":validation_format(format),
             "range":input_range
         });
-        let receipt_bytes =
-            serde_json::to_vec(&details).map_err(|source| RecoveryExecutionError::Operational {
+        self.finish_json_receipt(
+            candidate_id,
+            origins,
+            super::runner::JsonReceiptSpec {
                 stage: RecoveryStage::StructuralValidation,
-                source: Box::new(source),
-            })?;
-        self.case_transaction_and_finish(candidate_id, |case| {
-            let receipt = case.add_bytes_node(
-                "artifact_validation_receipt",
-                &receipt_bytes,
-                Vec::new(),
+                node_kind: "artifact_validation_receipt",
                 details,
-            )?;
-            add_transaction_links(
-                case,
-                receipt,
-                origins,
-                "validation_hypothesis",
-                EvidenceStatus::Hypothesis,
-                "The parser inspected the selected executable structures but did not establish a whole-file boundary",
-            )?;
-            Ok(((), RecoveryResult::Hypothesis { node_id: receipt }))
-        })
+                relation: "validation_hypothesis",
+                status: EvidenceStatus::Hypothesis,
+                reason: "The parser inspected the selected executable structures but did not establish a whole-file boundary",
+            },
+            |node_id| RecoveryResult::Hypothesis { node_id },
+        )
     }
 
     fn finish_validation_rejected(
@@ -611,28 +602,19 @@ impl Executor<'_> {
             "range":input_range,
             "reason":reason
         });
-        let receipt_bytes =
-            serde_json::to_vec(&details).map_err(|source| RecoveryExecutionError::Operational {
+        self.finish_json_receipt(
+            candidate_id,
+            origins,
+            super::runner::JsonReceiptSpec {
                 stage: RecoveryStage::StructuralValidation,
-                source: Box::new(source),
-            })?;
-        self.case_transaction_and_finish(candidate_id, |case| {
-            let receipt = case.add_bytes_node(
-                "artifact_validation_receipt",
-                &receipt_bytes,
-                Vec::new(),
+                node_kind: "artifact_validation_receipt",
                 details,
-            )?;
-            add_transaction_links(
-                case,
-                receipt,
-                origins,
-                "validation_rejected",
-                EvidenceStatus::ConstraintFailed,
-                "The existing structural parser rejected this exact candidate range",
-            )?;
-            Ok(((), RecoveryResult::Rejected { node_id: receipt }))
-        })
+                relation: "validation_rejected",
+                status: EvidenceStatus::ConstraintFailed,
+                reason: "The existing structural parser rejected this exact candidate range",
+            },
+            |node_id| RecoveryResult::Rejected { node_id },
+        )
     }
 }
 

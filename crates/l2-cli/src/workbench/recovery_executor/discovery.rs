@@ -406,6 +406,8 @@ impl Executor<'_> {
         input_node: u64,
         proposal_report: &TransformProposalReport,
     ) {
+        // Region discovery is a bounded supplement to whole-input proposals; its routine scan caps
+        // are reported in the retained region report rather than treated as search incompleteness
         if proposal_report.omissions.candidates != 0 || proposal_report.omissions.reports != 0 {
             self.omissions
                 .push(RecoveryOmission::TransformDiscoveryAnalysis {
@@ -464,12 +466,6 @@ impl Executor<'_> {
         report_bytes: &[u8],
         details: serde_json::Value,
     ) -> Result<Option<u64>, RecoveryExecutionError> {
-        let requested_details_bytes = serde_json::to_vec(&details)
-            .map_err(|source| RecoveryExecutionError::Operational {
-                stage: RecoveryStage::TransformDiscovery,
-                source: Box::new(source),
-            })?
-            .len();
         match self.receipt_node_bytes_and_finish(
             candidate_id,
             REPORT_KIND,
@@ -491,13 +487,25 @@ impl Executor<'_> {
                         .origin_node_ids()
                         .len(),
                     RecoveryResource::EvidenceBlobBytes => report_bytes.len(),
-                    RecoveryResource::EvidenceTotalDetailsBytes => requested_details_bytes,
+                    RecoveryResource::EvidenceTotalDetailsBytes => match error {
+                        l2_workbench::evidence::EvidenceError::TotalDetailsTooLarge {
+                            length,
+                            ..
+                        } => length,
+                        _ => 1,
+                    },
                     RecoveryResource::EvidenceBlobs | RecoveryResource::EvidenceNodes => 1,
                     RecoveryResource::EvidenceSourceRanges
                     | RecoveryResource::EvidenceLimitations => 0,
                     _ => return Err(RecoveryExecutionError::Evidence(error)),
                 };
-                self.finish_case_quota(candidate_id, input_node, resource, limit, used, requested)?;
+                self.finish_resource_exhausted(
+                    candidate_id,
+                    RecoveryTask::TransformDiscovery,
+                    &[input_node],
+                    resource,
+                    (limit, used, requested),
+                )?;
                 Ok(None)
             }
             Err(error) => Err(error),
@@ -662,33 +670,37 @@ impl Executor<'_> {
         self.finish(candidate_id, RecoveryResult::Omitted)
     }
 
-    fn finish_case_quota(
+    fn admit_proposal_association(
         &mut self,
-        candidate_id: RecoveryCandidateId,
+        report_node: u64,
         input_node: u64,
-        resource: RecoveryResource,
-        limit: usize,
-        used: usize,
-        requested: usize,
-    ) -> Result<(), RecoveryExecutionError> {
-        self.finish(
-            candidate_id,
-            RecoveryResult::ResourceExhausted {
-                resource,
+        recipe: &Recipe,
+        remaining_count: usize,
+    ) -> Result<bool, RecoveryExecutionError> {
+        match self
+            .coordinator
+            .admit_transform_proposal_association(report_node, recipe)?
+        {
+            TransformProposalAssociationOutcome::Admitted
+            | TransformProposalAssociationOutcome::AlreadyRetained => Ok(true),
+            TransformProposalAssociationOutcome::ResourceExhausted {
                 limit,
                 used,
                 requested,
-            },
-        )?;
-        self.omissions.push(RecoveryOmission::ResourceExhausted {
-            task: RecoveryTask::TransformDiscovery,
-            input_node_ids: vec![input_node],
-            resource,
-            limit,
-            used,
-            requested,
-        });
-        Ok(())
+                ..
+            } => {
+                self.omissions
+                    .push(RecoveryOmission::TransformProposalAssociations {
+                        report_node_id: report_node,
+                        input_node_id: input_node,
+                        used,
+                        limit,
+                        requested,
+                        omitted_count: remaining_count,
+                    });
+                Ok(false)
+            }
+        }
     }
 
     fn enqueue_proposals_for_context(
@@ -700,29 +712,13 @@ impl Executor<'_> {
     ) -> Result<(), RecoveryExecutionError> {
         for (index, recipe) in recipes.iter().enumerate() {
             // Reuse each retained report pair when a context arrives after discovery
-            match self
-                .coordinator
-                .admit_transform_proposal_association(report_node, recipe)?
-            {
-                TransformProposalAssociationOutcome::Admitted
-                | TransformProposalAssociationOutcome::AlreadyRetained => {}
-                TransformProposalAssociationOutcome::ResourceExhausted {
-                    limit,
-                    used,
-                    requested,
-                    ..
-                } => {
-                    self.omissions
-                        .push(RecoveryOmission::TransformProposalAssociations {
-                            report_node_id: report_node,
-                            input_node_id: context.input_node,
-                            used,
-                            limit,
-                            requested,
-                            omitted_count: recipes.len() - index,
-                        });
-                    break;
-                }
+            if !self.admit_proposal_association(
+                report_node,
+                context.input_node,
+                recipe,
+                recipes.len() - index,
+            )? {
+                break;
             }
             let task = RecoveryTask::Transform(recipe.clone());
             let result = match context.byte_parent {
@@ -762,41 +758,21 @@ impl Executor<'_> {
         input_node: u64,
         recipes: &[Recipe],
     ) -> Result<Vec<Recipe>, RecoveryExecutionError> {
-        let mut admitted = Vec::new();
-        admitted
-            .try_reserve_exact(recipes.len())
-            .map_err(|source| RecoveryExecutionError::Operational {
-                stage: RecoveryStage::TransformDiscovery,
-                source: Box::new(source),
-            })?;
-
+        let mut admitted = super::case_input::vec_with_exact(
+            recipes.len(),
+            RecoveryStage::TransformDiscovery,
+            "transform proposal list allocation failed",
+        )?;
         for (index, recipe) in recipes.iter().enumerate() {
-            match self
-                .coordinator
-                .admit_transform_proposal_association(report_node, recipe)?
-            {
-                TransformProposalAssociationOutcome::Admitted
-                | TransformProposalAssociationOutcome::AlreadyRetained => {
-                    admitted.push(recipe.clone());
-                }
-                TransformProposalAssociationOutcome::ResourceExhausted {
-                    limit,
-                    used,
-                    requested,
-                    ..
-                } => {
-                    self.omissions
-                        .push(RecoveryOmission::TransformProposalAssociations {
-                            report_node_id: report_node,
-                            input_node_id: input_node,
-                            used,
-                            limit,
-                            requested,
-                            omitted_count: recipes.len() - index,
-                        });
-                    break;
-                }
+            if !self.admit_proposal_association(
+                report_node,
+                input_node,
+                recipe,
+                recipes.len() - index,
+            )? {
+                break;
             }
+            admitted.push(recipe.clone());
         }
         Ok(admitted)
     }
