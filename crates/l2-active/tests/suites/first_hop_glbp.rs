@@ -8,8 +8,7 @@ use l2_core::MacAddress;
 use l2_core::{EthernetFrame, TPID_8021Q, VlanTag};
 use smoltcp::wire::{IpAddress, IpProtocol, Ipv4Packet, UdpPacket};
 
-#[path = "support/mod.rs"]
-mod support;
+use crate::support;
 
 fn limits() -> Result<Limits, Box<dyn Error>> {
     Ok(Limits::new(Duration::from_secs(8), 32, 65_536)?)

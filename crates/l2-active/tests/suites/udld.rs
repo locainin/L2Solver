@@ -11,8 +11,7 @@ use l2_active::{
 };
 use l2_core::MacAddress;
 
-#[path = "support/mod.rs"]
-mod support;
+use crate::support;
 
 fn limits() -> Result<Limits, Box<dyn Error>> {
     Ok(Limits::new(Duration::from_millis(450), 32, 65_536)?)
@@ -295,26 +294,11 @@ fn udld_schedule_errors() -> Result<(), Box<dyn Error>> {
     Ok(())
 }
 
-fn udld_checksum(pdu: &[u8]) -> u16 {
-    let mut sum = 0_u32;
-    let (chunks, remainder) = pdu.as_chunks::<2>();
-    for &[high, low] in chunks {
-        sum = sum.saturating_add(u32::from(u16::from_be_bytes([high, low])));
-    }
-    if let Some(byte) = remainder.first() {
-        sum = sum.saturating_add(u32::from(*byte));
-    }
-    while sum >> 16 != 0 {
-        sum = (sum & 0xffff) + (sum >> 16);
-    }
-    !u16::try_from(sum).unwrap_or(u16::MAX)
-}
-
 fn wrap_udld_pdu(source: [u8; 6], mut pdu: Vec<u8>) -> Result<Vec<u8>, Box<dyn Error>> {
     pdu.get_mut(2..4)
         .ok_or("missing checksum field")?
         .copy_from_slice(&[0, 0]);
-    let sum = udld_checksum(&pdu);
+    let sum = l2_codecs::checksum::cdp_checksum(&pdu);
     pdu.get_mut(2..4)
         .ok_or("missing checksum field")?
         .copy_from_slice(&sum.to_be_bytes());

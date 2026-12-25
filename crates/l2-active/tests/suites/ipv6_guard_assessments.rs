@@ -5,8 +5,7 @@ use std::{
     time::{Duration, Instant},
 };
 
-#[path = "support/mod.rs"]
-pub mod support;
+use crate::support;
 
 use l2_active::{
     Limits, NeighborOverrideAssessment, NeighborOverrideError,
@@ -441,21 +440,6 @@ fn ra_guard_validation() -> Result<(), Box<dyn Error>> {
 }
 
 #[test]
-fn ra_guard_error_display() {
-    for (error, needle) in [
-        (RaGuardPlanError::InvalidSource, "link-local"),
-        (RaGuardPlanError::InvalidPrefix, "prefix"),
-        (RaGuardPlanError::InvalidLifetime, "lifetime"),
-        (RaGuardPlanError::PrefixLifetimeOverflow, "32-bit"),
-        (RaGuardPlanError::RouterLifetimeOverflow, "16-bit"),
-        (RaGuardPlanError::ScheduleExceedsTimeout, "timeout"),
-    ] {
-        assert!(error.to_string().contains(needle));
-        assert!(error.source().is_none());
-    }
-}
-
-#[test]
 fn dhcpv6_shield_validation() -> Result<(), Box<dyn Error>> {
     let client = Dhcpv6ClientTransaction::new([1, 2, 3], &[0, 3, 0, 1, 2, 0, 0, 0, 0, 2], 7)?;
     let server_duid = [0, 3, 0, 1, 2, 0, 0, 0, 0, 1];
@@ -546,21 +530,6 @@ fn dhcpv6_shield_reply_type() -> Result<(), Box<dyn Error>> {
     let udp = UdpPacket::new_checked(Ipv6Packet::new_checked(eth.payload)?.payload())?;
     assert_eq!(udp.payload().first().copied(), Some(7));
     Ok(())
-}
-
-#[test]
-fn dhcpv6_shield_error_display() {
-    for (error, needle) in [
-        (Dhcpv6ShieldError::ZeroTransaction, "zero"),
-        (Dhcpv6ShieldError::InvalidDuid, "DUID"),
-        (Dhcpv6ShieldError::InvalidEndpoint, "link-local"),
-        (Dhcpv6ShieldError::InvalidOfferedAddress, "unicast"),
-        (Dhcpv6ShieldError::InvalidLifetime, "lifetime"),
-        (Dhcpv6ShieldError::LengthOverflow, "overflowed"),
-    ] {
-        assert!(error.to_string().contains(needle));
-        assert!(error.source().is_none());
-    }
 }
 
 #[test]

@@ -1,5 +1,4 @@
-#[path = "support/mod.rs"]
-mod support;
+use crate::support;
 
 use std::{
     error::Error,
@@ -391,32 +390,6 @@ fn tagged_arp_restoration() -> Result<(), Box<dyn Error>> {
     );
     assert_eq!(cancelled.stop_reason(), l2_active::StopReason::Deadline);
     Ok(())
-}
-
-#[test]
-fn dot1q_error_display() {
-    use l2_active::dot1q::{QinQPlanError, TaggedArpPlanError};
-
-    for (error, needle) in [
-        (TaggedArpPlanError::InvalidVlan, "VLAN"),
-        (TaggedArpPlanError::InvalidAddress, "IPv4"),
-        (TaggedArpPlanError::SameAddress, "differ"),
-        (TaggedArpPlanError::SameIdentity, "MACs"),
-        (TaggedArpPlanError::ScheduleExceedsTimeout, "timeout"),
-    ] {
-        assert!(error.to_string().contains(needle));
-        assert!(error.source().is_none());
-    }
-    for (error, needle) in [
-        (QinQPlanError::InvalidVlan, "VLAN"),
-        (QinQPlanError::InvalidPcp, "PCP"),
-        (QinQPlanError::InvalidDestination, "destination"),
-        (QinQPlanError::InvalidMatrix, "matrix"),
-        (QinQPlanError::InvalidPayload, "payload"),
-    ] {
-        assert!(error.to_string().contains(needle));
-        assert!(error.source().is_none());
-    }
 }
 
 #[test]

@@ -1,13 +1,12 @@
-use std::{error::Error, sync::atomic::AtomicBool, time::Instant};
+use std::{error::Error, sync::atomic::AtomicBool};
 
-use l2_active::{ActiveLink, Limits, NdpProbe, NdpReport, NeighborStatus, RunSummary, StopReason};
+use l2_active::{NdpProbe, NdpReport, NeighborStatus, StopReason};
 use l2_core::MacAddress;
 
-use crate::{
-    fixture::{LOCAL_MAC, OTHER_MAC, REMOTE_MAC, RESPONSE, event, fix_checksum, probe, with_mac},
-    probe_invariants::ProbeHarness,
-    support::Link,
+use super::fixture::{
+    LOCAL_MAC, OTHER_MAC, REMOTE_MAC, RESPONSE, event, fix_checksum, probe, with_mac,
 };
+use crate::support::Link;
 
 #[test]
 fn observed_advertisement_retains_actual_frame_and_distinct_mac_claims()
@@ -224,64 +223,28 @@ fn distinct_claims_stop_at_the_bounded_observation_capacity() -> Result<(), Box<
     Ok(())
 }
 
-struct NdpHarness;
-
-impl ProbeHarness for NdpHarness {
-    type Report = NdpReport;
-    fn run(
-        &self,
-        limits: Limits,
-        link: &mut impl ActiveLink,
-        cancelled: &AtomicBool,
-    ) -> Result<Self::Report, Box<dyn Error>> {
-        Ok(NdpProbe::new(
-            MacAddress::new(LOCAL_MAC)?,
-            "fe80::1".parse()?,
-            64,
-            "fe80::2".parse()?,
-            None,
-            limits,
-        )?
-        .run(link, cancelled)?)
-    }
-    fn run_until(
-        &self,
-        limits: Limits,
-        link: &mut impl ActiveLink,
-        cancelled: &AtomicBool,
-        deadline: Instant,
-    ) -> Result<Self::Report, Box<dyn Error>> {
-        Ok(NdpProbe::new(
-            MacAddress::new(LOCAL_MAC)?,
-            "fe80::1".parse()?,
-            64,
-            "fe80::2".parse()?,
-            None,
-            limits,
-        )?
-        .run_until(link, cancelled, deadline)?)
-    }
-    fn summary(report: &Self::Report) -> &RunSummary {
-        report.summary()
-    }
-    fn observations(report: &Self::Report) -> usize {
-        report.observations().len()
-    }
-    fn is_observed(report: &Self::Report) -> bool {
-        report.status() == NeighborStatus::Observed
-    }
-    fn is_inconclusive(report: &Self::Report) -> bool {
-        report.status() == NeighborStatus::Inconclusive
-    }
-    fn valid_frame(&self) -> Vec<u8> {
-        RESPONSE.to_vec()
-    }
-    fn unrelated_frame(&self) -> Vec<u8> {
-        vec![0; 60]
-    }
-}
-
 #[test]
 fn shared_probe_invariants_hold() -> Result<(), Box<dyn Error>> {
-    crate::probe_invariants::verify(&NdpHarness)
+    crate::probe_invariants::verify(&crate::probe_invariants::ProbeSpec {
+        run: &|limits, link, cancelled, deadline| {
+            let p = NdpProbe::new(
+                MacAddress::new(LOCAL_MAC)?,
+                "fe80::1".parse()?,
+                64,
+                "fe80::2".parse()?,
+                None,
+                limits,
+            )?;
+            Ok(match deadline {
+                Some(d) => p.run_until(link, cancelled, d)?,
+                None => p.run(link, cancelled)?,
+            })
+        },
+        summary: NdpReport::summary,
+        observations: |r| r.observations().len(),
+        is_observed: |r| r.status() == NeighborStatus::Observed,
+        is_inconclusive: |r| r.status() == NeighborStatus::Inconclusive,
+        valid_frame: RESPONSE.to_vec(),
+        unrelated_frame: vec![0; 60],
+    })
 }

@@ -10,7 +10,8 @@ use l2_active::{
 use l2_core::MacAddress;
 use smoltcp::wire::{IpAddress, Ipv4Packet, UdpPacket};
 
-use crate::{fixture, support};
+use super::fixture;
+use crate::support;
 
 fn probe() -> Result<HsrpActiveProbe, Box<dyn Error>> {
     Ok(HsrpActiveProbe::new(

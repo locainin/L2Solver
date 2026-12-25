@@ -9,7 +9,8 @@ use l2_active::{
 };
 use l2_core::MacAddress;
 
-use crate::{fixture, support::Link};
+use super::fixture;
+use crate::support::Link;
 
 #[test]
 fn cdp_probe_sends_three_checksum_valid_virtual_device_advertisements() -> Result<(), Box<dyn Error>>

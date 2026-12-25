@@ -1,14 +1,12 @@
-use std::{error::Error, sync::atomic::AtomicBool, time::Instant};
+use std::{error::Error, sync::atomic::AtomicBool};
 
-use l2_active::{
-    ActiveLink, Limits, RunSummary,
-    switching::{
-        dtp::{DtpEvidence, DtpMalformed, DtpMonitor, DtpObservation, DtpReport},
-        vtp::{VtpMonitor, VtpReport},
-    },
+use l2_active::switching::{
+    dtp::{DtpEvidence, DtpMalformed, DtpMonitor, DtpObservation, DtpReport},
+    vtp::{VtpMonitor, VtpReport},
 };
 
-use crate::{fixture, listen_invariants::ListenHarness, support::Link};
+use super::fixture;
+use crate::support::Link;
 
 #[test]
 fn filters_scope_for_wrong_destination_and_pid() -> Result<(), Box<dyn Error>> {
@@ -87,70 +85,34 @@ fn malformed_envelopes_require_the_selected_destination_length_and_snap()
     Ok(())
 }
 
-struct DtpHarness;
-impl ListenHarness for DtpHarness {
-    type Report = DtpReport;
-    fn run(
-        &self,
-        limits: Limits,
-        link: &mut impl ActiveLink,
-        cancelled: &AtomicBool,
-    ) -> Result<Self::Report, Box<dyn Error>> {
-        Ok(DtpMonitor::new(limits).run(link, cancelled)?)
-    }
-    fn run_until(
-        &self,
-        limits: Limits,
-        link: &mut impl ActiveLink,
-        cancelled: &AtomicBool,
-        deadline: Instant,
-    ) -> Result<Self::Report, Box<dyn Error>> {
-        Ok(DtpMonitor::new(limits).run_until(link, cancelled, deadline)?)
-    }
-    fn summary(report: &Self::Report) -> &RunSummary {
-        report.summary()
-    }
-    fn observations(report: &Self::Report) -> usize {
-        report.observations().len()
-    }
-    fn sample_frame(&self, _index: u8) -> Result<Vec<u8>, Box<dyn Error>> {
-        Ok(fixture::DTP.to_vec())
-    }
-}
-
-struct VtpHarness;
-impl ListenHarness for VtpHarness {
-    type Report = VtpReport;
-    fn run(
-        &self,
-        limits: Limits,
-        link: &mut impl ActiveLink,
-        cancelled: &AtomicBool,
-    ) -> Result<Self::Report, Box<dyn Error>> {
-        Ok(VtpMonitor::new(limits).run(link, cancelled)?)
-    }
-    fn run_until(
-        &self,
-        limits: Limits,
-        link: &mut impl ActiveLink,
-        cancelled: &AtomicBool,
-        deadline: Instant,
-    ) -> Result<Self::Report, Box<dyn Error>> {
-        Ok(VtpMonitor::new(limits).run_until(link, cancelled, deadline)?)
-    }
-    fn summary(report: &Self::Report) -> &RunSummary {
-        report.summary()
-    }
-    fn observations(report: &Self::Report) -> usize {
-        report.observations().len()
-    }
-    fn sample_frame(&self, _index: u8) -> Result<Vec<u8>, Box<dyn Error>> {
-        Ok(fixture::SUMMARY.to_vec())
-    }
-}
-
 #[test]
 fn dtp_and_vtp_shared_listen_invariants_hold() -> Result<(), Box<dyn Error>> {
-    crate::listen_invariants::verify(&DtpHarness)?;
-    crate::listen_invariants::verify(&VtpHarness)
+    crate::listen_invariants::verify(&crate::listen_invariants::ListenSpec {
+        run: &|limits, link, cancelled, deadline| {
+            let m = DtpMonitor::new(limits);
+            Ok(match deadline {
+                Some(d) => m.run_until(link, cancelled, d)?,
+                None => m.run(link, cancelled)?,
+            })
+        },
+        summary: DtpReport::summary,
+        observations: |r| r.observations().len(),
+        is_observed: None,
+        is_inconclusive: None,
+        sample_frame: &|_| Ok(fixture::DTP.to_vec()),
+    })?;
+    crate::listen_invariants::verify(&crate::listen_invariants::ListenSpec {
+        run: &|limits, link, cancelled, deadline| {
+            let m = VtpMonitor::new(limits);
+            Ok(match deadline {
+                Some(d) => m.run_until(link, cancelled, d)?,
+                None => m.run(link, cancelled)?,
+            })
+        },
+        summary: VtpReport::summary,
+        observations: |r| r.observations().len(),
+        is_observed: None,
+        is_inconclusive: None,
+        sample_frame: &|_| Ok(fixture::SUMMARY.to_vec()),
+    })
 }

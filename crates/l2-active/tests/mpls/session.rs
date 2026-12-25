@@ -1,21 +1,18 @@
-use std::{error::Error, sync::atomic::AtomicBool, time::Instant};
+use std::{error::Error, sync::atomic::AtomicBool};
 
 use l2_active::{
-    ActiveLink, Limits, ReceiveEvent, RunSummary,
+    Limits, ReceiveEvent,
     mpls::{
         MplsEvidence, MplsLabel, MplsMalformed, MplsMonitor, MplsReport, MplsStatus,
         MplsUnsupported,
     },
 };
 
-use crate::{
-    fixture::{
-        BAD_ALERT, BAD_NULL, DESTINATION, ELI, EXTENSION, IMPLICIT_NULL, MAX_DEPTH, MNA,
-        NO_PAYLOAD, NULL_V4, NULL_V6, OVER_DEPTH, SHORT, VALID, ZERO_TTL, capture, monitor,
-    },
-    listen_invariants::ListenHarness,
-    support::{Link, identity},
+use super::fixture::{
+    BAD_ALERT, BAD_NULL, DESTINATION, ELI, EXTENSION, IMPLICIT_NULL, MAX_DEPTH, MNA, NO_PAYLOAD,
+    NULL_V4, NULL_V6, OVER_DEPTH, SHORT, VALID, ZERO_TTL, capture, monitor,
 };
+use crate::support::{Link, identity};
 
 #[test]
 fn independently_encoded_stack_exposes_labels_without_sending_or_payload()
@@ -290,47 +287,22 @@ fn vlan_auxiliary_metadata_is_unscoped_even_when_frame_bytes_are_untagged()
     Ok(())
 }
 
-struct MplsHarness;
-
-impl ListenHarness for MplsHarness {
-    type Report = MplsReport;
-    fn run(
-        &self,
-        limits: Limits,
-        link: &mut impl ActiveLink,
-        cancelled: &AtomicBool,
-    ) -> Result<Self::Report, Box<dyn Error>> {
-        Ok(MplsMonitor::new(DESTINATION, None, limits)?.run(link, cancelled)?)
-    }
-    fn run_until(
-        &self,
-        limits: Limits,
-        link: &mut impl ActiveLink,
-        cancelled: &AtomicBool,
-        deadline: Instant,
-    ) -> Result<Self::Report, Box<dyn Error>> {
-        Ok(MplsMonitor::new(DESTINATION, None, limits)?.run_until(link, cancelled, deadline)?)
-    }
-    fn summary(report: &Self::Report) -> &RunSummary {
-        report.summary()
-    }
-    fn observations(report: &Self::Report) -> usize {
-        report.observations().len()
-    }
-    fn is_observed(report: &Self::Report) -> bool {
-        report.status() == MplsStatus::Observed
-    }
-    fn is_inconclusive(report: &Self::Report) -> bool {
-        report.status() == MplsStatus::Inconclusive
-    }
-    fn sample_frame(&self, _index: u8) -> Result<Vec<u8>, Box<dyn Error>> {
-        Ok(VALID.to_vec())
-    }
-}
-
 #[test]
 fn shared_listen_invariants_and_error_redaction_hold() -> Result<(), Box<dyn Error>> {
-    crate::listen_invariants::verify(&MplsHarness)?;
+    crate::listen_invariants::verify(&crate::listen_invariants::ListenSpec {
+        run: &|limits, link, cancelled, deadline| {
+            let m = MplsMonitor::new(DESTINATION, None, limits)?;
+            Ok(match deadline {
+                Some(d) => m.run_until(link, cancelled, d)?,
+                None => m.run(link, cancelled)?,
+            })
+        },
+        summary: MplsReport::summary,
+        observations: |r| r.observations().len(),
+        is_observed: Some(|r| r.status() == MplsStatus::Observed),
+        is_inconclusive: Some(|r| r.status() == MplsStatus::Inconclusive),
+        sample_frame: &|_| Ok(VALID.to_vec()),
+    })?;
     crate::sensitive_error::verify_redaction(
         |link| Ok(monitor(None, 1, 4_096)?.run(link, &AtomicBool::new(false))?),
         MplsReport::summary,

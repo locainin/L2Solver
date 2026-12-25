@@ -3,14 +3,15 @@ use std::{error::Error, sync::atomic::AtomicBool};
 use l2_active::stp::{StpEvidence, StpMonitor};
 use l2_codecs::{BridgeId, StpBpduType};
 
-use crate::{fixture, support::Link};
+use super::fixture;
+use crate::support::Link;
 
 // Serialized independently with Scapy Dot3, LLC, and STP
 const SCAPY_CONFIGURATION: &[u8] = include_bytes!("../fixtures/stp-configuration.bin");
 
 #[test]
 fn independent_scapy_configuration_is_decoded_as_the_expected_root() -> Result<(), Box<dyn Error>> {
-    let mut link = Link::new(vec![fixture::event(SCAPY_CONFIGURATION.to_vec())?], Some(0))?;
+    let mut link = Link::new(vec![fixture::event(SCAPY_CONFIGURATION)?], Some(0))?;
     let report =
         StpMonitor::new(fixture::limits(8, 4096)?).run(&mut link, &AtomicBool::new(false))?;
     let observation = report
@@ -35,7 +36,7 @@ fn every_shortened_independent_frame_is_never_reported_as_a_decoded_bpdu()
     let mut packets = Vec::new();
     for end in 0..SCAPY_CONFIGURATION.len() {
         let prefix = SCAPY_CONFIGURATION.get(..end).ok_or("invalid prefix")?;
-        packets.push(fixture::event(prefix.to_vec())?);
+        packets.push(fixture::event(prefix)?);
     }
     let mut link = Link::new(packets, Some(0))?;
     let report =

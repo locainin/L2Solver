@@ -2,7 +2,8 @@ use std::{error::Error, net::Ipv4Addr, sync::atomic::AtomicBool};
 
 use l2_active::switching::vtp::{VtpEvidence, VtpMessageKind, VtpMonitor, VtpObservation};
 
-use crate::{fixture, support::Link};
+use super::fixture;
+use crate::support::Link;
 
 #[test]
 fn scapy_vtp_summary_subset_and_request_are_structured_claims() -> Result<(), Box<dyn Error>> {

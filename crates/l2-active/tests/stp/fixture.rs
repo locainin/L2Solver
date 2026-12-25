@@ -1,15 +1,13 @@
-use std::{error::Error, time::Duration};
+use std::error::Error;
 
 use l2_active::{Limits, ReceiveEvent};
-
-use crate::support::{captured, identity};
 
 pub const SOURCE: [u8; 6] = [0x02, 0, 0, 0, 0, 1];
 pub const ROOT: [u8; 6] = [0x02, 0x11, 0x22, 0x33, 0x44, 0x55];
 pub const BRIDGE: [u8; 6] = [0x02, 0x77, 0x88, 0x99, 0xaa, 0xbb];
 
 pub fn limits(packets: u32, bytes: u64) -> Result<Limits, Box<dyn Error>> {
-    Ok(Limits::new(Duration::from_millis(40), packets, bytes)?)
+    crate::support::limits_ms(40, packets, bytes)
 }
 
 pub fn frame(source: [u8; 6], root: [u8; 6], rapid: bool) -> Vec<u8> {
@@ -34,11 +32,6 @@ pub fn frame(source: [u8; 6], root: [u8; 6], rapid: bool) -> Vec<u8> {
     result
 }
 
-pub fn event(bytes: Vec<u8>) -> Result<ReceiveEvent, Box<dyn Error>> {
-    let length = u32::try_from(bytes.len())?;
-    Ok(ReceiveEvent::Frame(captured(
-        bytes,
-        Some(identity()?),
-        length,
-    )?))
+pub fn event(bytes: impl AsRef<[u8]>) -> Result<ReceiveEvent, Box<dyn Error>> {
+    crate::support::event(bytes.as_ref())
 }

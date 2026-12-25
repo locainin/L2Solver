@@ -1,7 +1,6 @@
 //! Wire and session regressions for bounded `PPPoE` Access Concentrator discovery
 
-#[path = "support/mod.rs"]
-mod support;
+use crate::support;
 
 use std::{error::Error, sync::atomic::AtomicBool, time::Duration};
 

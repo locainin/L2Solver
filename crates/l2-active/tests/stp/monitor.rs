@@ -1,16 +1,10 @@
-use std::{error::Error, io, sync::atomic::AtomicBool, time::Instant};
+use std::{error::Error, io, sync::atomic::AtomicBool};
 
-use l2_active::{
-    ActiveLink, Limits, RunSummary,
-    stp::{MalformedStp, StpEvidence, StpMonitor, StpReport},
-};
+use l2_active::stp::{MalformedStp, StpEvidence, StpMonitor, StpReport};
 use l2_codecs::{BridgeId, StpVersion};
 
-use crate::{
-    fixture::{self, BRIDGE, ROOT, SOURCE},
-    listen_invariants::ListenHarness,
-    support::Link,
-};
+use super::fixture::{self, BRIDGE, ROOT, SOURCE};
+use crate::support::Link;
 
 #[test]
 fn captures_stp_and_rstp_fields_without_transmitting() -> Result<(), Box<dyn Error>> {
@@ -206,41 +200,24 @@ fn repeated_frames_are_deduplicated_but_all_capture_work_is_charged() -> Result<
     Ok(())
 }
 
-struct StpHarness;
-
-impl ListenHarness for StpHarness {
-    type Report = StpReport;
-    fn run(
-        &self,
-        limits: Limits,
-        link: &mut impl ActiveLink,
-        cancelled: &AtomicBool,
-    ) -> Result<Self::Report, Box<dyn Error>> {
-        Ok(StpMonitor::new(limits).run(link, cancelled)?)
-    }
-    fn run_until(
-        &self,
-        limits: Limits,
-        link: &mut impl ActiveLink,
-        cancelled: &AtomicBool,
-        deadline: Instant,
-    ) -> Result<Self::Report, Box<dyn Error>> {
-        Ok(StpMonitor::new(limits).run_until(link, cancelled, deadline)?)
-    }
-    fn summary(report: &Self::Report) -> &RunSummary {
-        report.summary()
-    }
-    fn observations(report: &Self::Report) -> usize {
-        report.observations().len()
-    }
-    fn sample_frame(&self, index: u8) -> Result<Vec<u8>, Box<dyn Error>> {
-        let mut root = ROOT;
-        root[5] = index;
-        Ok(fixture::frame(SOURCE, root, false))
-    }
-}
-
 #[test]
 fn shared_listen_invariants_hold() -> Result<(), Box<dyn Error>> {
-    crate::listen_invariants::verify(&StpHarness)
+    crate::listen_invariants::verify(&crate::listen_invariants::ListenSpec {
+        run: &|limits, link, cancelled, deadline| {
+            let m = StpMonitor::new(limits);
+            Ok(match deadline {
+                Some(d) => m.run_until(link, cancelled, d)?,
+                None => m.run(link, cancelled)?,
+            })
+        },
+        summary: StpReport::summary,
+        observations: |r| r.observations().len(),
+        is_observed: None,
+        is_inconclusive: None,
+        sample_frame: &|index| {
+            let mut root = ROOT;
+            root[5] = index;
+            Ok(fixture::frame(SOURCE, root, false))
+        },
+    })
 }

@@ -6,8 +6,7 @@ use l2_active::{
 };
 use l2_core::MacAddress;
 
-#[path = "support/mod.rs"]
-mod support;
+use crate::support;
 
 fn limits() -> Result<Limits, Box<dyn Error>> {
     Ok(Limits::new(Duration::from_millis(450), 32, 65_536)?)

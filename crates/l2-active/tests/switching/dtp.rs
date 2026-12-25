@@ -6,7 +6,8 @@ use l2_active::switching::dtp::{
 };
 use l2_core::MacAddress;
 
-use crate::{fixture, support::Link};
+use super::fixture;
+use crate::support::Link;
 
 #[test]
 fn active_probe_sends_three_desirable_advertisements_and_collects_response()

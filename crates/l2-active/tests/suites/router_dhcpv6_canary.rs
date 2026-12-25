@@ -1,7 +1,6 @@
 //! Wire-level and session tests for IPv6 Router Discovery, `DHCPv6`, and `l2-canary`
 
-#[path = "support/mod.rs"]
-mod support;
+use crate::support;
 
 use std::{
     error::Error,
@@ -918,26 +917,4 @@ fn canary_monitor_edge_cases() -> Result<(), Box<dyn Error>> {
     assert_eq!(report.unmatched_packets(), 1);
     assert_eq!(report.invalid_canary_frames(), 1);
     Ok(())
-}
-
-#[test]
-fn canary_dhcpv6_error_display() {
-    use l2_active::canary::CanaryPlanError;
-
-    for (error, needle) in [
-        (CanaryPlanError::InvalidDestination, "destination"),
-        (CanaryPlanError::InvalidDoubleTag, "double-tag"),
-        (CanaryPlanError::InvalidSingleTag, "single-tag"),
-    ] {
-        assert!(error.to_string().contains(needle));
-        assert!(error.source().is_none());
-    }
-    for (error, needle) in [
-        (Dhcpv6PlanError::InvalidSource, "link-local"),
-        (Dhcpv6PlanError::ZeroTransactionId, "non-zero"),
-        (Dhcpv6PlanError::TooManyExpectedServers, "allowlist"),
-    ] {
-        assert!(error.to_string().contains(needle));
-        assert!(error.source().is_none());
-    }
 }

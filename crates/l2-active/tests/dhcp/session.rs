@@ -1,7 +1,7 @@
-use std::{error::Error, num::NonZeroU32, sync::atomic::AtomicBool, time::Instant};
+use std::{error::Error, num::NonZeroU32, sync::atomic::AtomicBool};
 
 use l2_active::{
-    ActiveLink, Limits, ReceiveEvent, RunSummary, StopReason,
+    ReceiveEvent, StopReason,
     dhcp::{DhcpProbe, DhcpReport, DhcpStatus},
 };
 use l2_core::MacAddress;
@@ -14,10 +14,7 @@ use super::fixture::{
     TRUNCATED_OPTION, UNEXPECTED_SERVER, UNICAST_OFFER, WRONG_CLIENT, WRONG_PORT, WRONG_XID,
     ZERO_OVERLOAD, ZERO_UDP_CHECKSUM, capture, probe,
 };
-use crate::{
-    probe_invariants::ProbeHarness,
-    support::{Link, captured, identity},
-};
+use crate::support::{Link, captured, identity};
 
 #[test]
 fn correlated_scapy_offer_is_preserved_with_source_and_request_accounting()
@@ -308,56 +305,22 @@ fn wrong_link_or_internet_endpoints_and_fragment_offsets_are_rejected() -> Resul
     Ok(())
 }
 
-struct DhcpHarness;
-
-impl ProbeHarness for DhcpHarness {
-    type Report = DhcpReport;
-    fn run(
-        &self,
-        limits: Limits,
-        link: &mut impl ActiveLink,
-        cancelled: &AtomicBool,
-    ) -> Result<Self::Report, Box<dyn Error>> {
-        let xid = NonZeroU32::new(TRANSACTION).ok_or("nonzero xid")?;
-        Ok(
-            DhcpProbe::new(MacAddress::new(CLIENT_MAC)?, xid, None, limits)?
-                .run(link, cancelled)?,
-        )
-    }
-    fn run_until(
-        &self,
-        limits: Limits,
-        link: &mut impl ActiveLink,
-        cancelled: &AtomicBool,
-        deadline: Instant,
-    ) -> Result<Self::Report, Box<dyn Error>> {
-        let xid = NonZeroU32::new(TRANSACTION).ok_or("nonzero xid")?;
-        Ok(
-            DhcpProbe::new(MacAddress::new(CLIENT_MAC)?, xid, None, limits)?
-                .run_until(link, cancelled, deadline)?,
-        )
-    }
-    fn summary(report: &Self::Report) -> &RunSummary {
-        report.summary()
-    }
-    fn observations(report: &Self::Report) -> usize {
-        report.observations().len()
-    }
-    fn is_observed(report: &Self::Report) -> bool {
-        report.status() == DhcpStatus::Observed
-    }
-    fn is_inconclusive(report: &Self::Report) -> bool {
-        report.status() == DhcpStatus::Inconclusive
-    }
-    fn valid_frame(&self) -> Vec<u8> {
-        OFFER.to_vec()
-    }
-    fn unrelated_frame(&self) -> Vec<u8> {
-        WRONG_XID.to_vec()
-    }
-}
-
 #[test]
 fn shared_probe_invariants_hold() -> Result<(), Box<dyn Error>> {
-    crate::probe_invariants::verify(&DhcpHarness)
+    crate::probe_invariants::verify(&crate::probe_invariants::ProbeSpec {
+        run: &|limits, link, cancelled, deadline| {
+            let xid = NonZeroU32::new(TRANSACTION).ok_or("nonzero xid")?;
+            let p = DhcpProbe::new(MacAddress::new(CLIENT_MAC)?, xid, None, limits)?;
+            Ok(match deadline {
+                Some(d) => p.run_until(link, cancelled, d)?,
+                None => p.run(link, cancelled)?,
+            })
+        },
+        summary: DhcpReport::summary,
+        observations: |r| r.observations().len(),
+        is_observed: |r| r.status() == DhcpStatus::Observed,
+        is_inconclusive: |r| r.status() == DhcpStatus::Inconclusive,
+        valid_frame: OFFER.to_vec(),
+        unrelated_frame: WRONG_XID.to_vec(),
+    })
 }

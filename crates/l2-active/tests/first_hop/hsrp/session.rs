@@ -1,13 +1,11 @@
-use std::{error::Error, sync::atomic::AtomicBool, time::Instant};
+use std::{error::Error, sync::atomic::AtomicBool};
 
-use l2_active::{
-    ActiveLink, Limits, RunSummary,
-    first_hop::hsrp::{
-        HsrpEvidence, HsrpMalformed, HsrpMonitor, HsrpOpcode, HsrpReport, HsrpState, HsrpStatus,
-    },
+use l2_active::first_hop::hsrp::{
+    HsrpEvidence, HsrpMalformed, HsrpMonitor, HsrpOpcode, HsrpReport, HsrpState, HsrpStatus,
 };
 
-use crate::{fixture, listen_invariants::ListenHarness, support::Link};
+use super::fixture;
+use crate::support::Link;
 
 #[test]
 fn independently_encoded_hsrp_claim_is_observed_without_sending() -> Result<(), Box<dyn Error>> {
@@ -441,47 +439,22 @@ fn every_truncated_prefix_is_unmatched_or_malformed_never_a_claim() -> Result<()
     Ok(())
 }
 
-struct HsrpHarness;
-
-impl ListenHarness for HsrpHarness {
-    type Report = HsrpReport;
-    fn run(
-        &self,
-        limits: Limits,
-        link: &mut impl ActiveLink,
-        cancelled: &AtomicBool,
-    ) -> Result<Self::Report, Box<dyn Error>> {
-        Ok(HsrpMonitor::new(None, limits).run(link, cancelled)?)
-    }
-    fn run_until(
-        &self,
-        limits: Limits,
-        link: &mut impl ActiveLink,
-        cancelled: &AtomicBool,
-        deadline: Instant,
-    ) -> Result<Self::Report, Box<dyn Error>> {
-        Ok(HsrpMonitor::new(None, limits).run_until(link, cancelled, deadline)?)
-    }
-    fn summary(report: &Self::Report) -> &RunSummary {
-        report.summary()
-    }
-    fn observations(report: &Self::Report) -> usize {
-        report.observations().len()
-    }
-    fn is_observed(report: &Self::Report) -> bool {
-        report.status() == HsrpStatus::Observed
-    }
-    fn is_inconclusive(report: &Self::Report) -> bool {
-        report.status() == HsrpStatus::Inconclusive
-    }
-    fn sample_frame(&self, _index: u8) -> Result<Vec<u8>, Box<dyn Error>> {
-        Ok(fixture::ADVERTISEMENT.to_vec())
-    }
-}
-
 #[test]
 fn shared_listen_invariants_and_error_redaction_hold() -> Result<(), Box<dyn Error>> {
-    crate::listen_invariants::verify(&HsrpHarness)?;
+    crate::listen_invariants::verify(&crate::listen_invariants::ListenSpec {
+        run: &|limits, link, cancelled, deadline| {
+            let m = HsrpMonitor::new(None, limits);
+            Ok(match deadline {
+                Some(d) => m.run_until(link, cancelled, d)?,
+                None => m.run(link, cancelled)?,
+            })
+        },
+        summary: HsrpReport::summary,
+        observations: |r| r.observations().len(),
+        is_observed: Some(|r| r.status() == HsrpStatus::Observed),
+        is_inconclusive: Some(|r| r.status() == HsrpStatus::Inconclusive),
+        sample_frame: &|_| Ok(fixture::ADVERTISEMENT.to_vec()),
+    })?;
     crate::sensitive_error::verify_redaction(
         |link| Ok(HsrpMonitor::new(None, fixture::limits()?).run(link, &AtomicBool::new(false))?),
         HsrpReport::summary,

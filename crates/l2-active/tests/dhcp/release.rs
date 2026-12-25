@@ -4,7 +4,8 @@ use l2_active::{Limits, dhcp::DhcpReleaseProbe};
 use l2_core::MacAddress;
 use smoltcp::wire::{DhcpMessageType, DhcpPacket, DhcpRepr, IpAddress, Ipv4Packet, UdpPacket};
 
-use crate::{fixture, support};
+use super::fixture;
+use crate::support;
 
 fn limits() -> Result<Limits, Box<dyn Error>> {
     Ok(Limits::new(Duration::from_secs(1), 8, 4096)?)

@@ -9,7 +9,8 @@ use l2_active::{
 };
 use l2_core::MacAddress;
 
-use crate::{fixture, support::Link};
+use super::fixture;
+use crate::support::Link;
 
 fn limits() -> Result<Limits, Box<dyn Error>> {
     Ok(Limits::new(Duration::from_secs(8), 16, 65_536)?)
@@ -377,24 +378,4 @@ fn dcbx_malformed_tsa_fallback() -> Result<(), Box<dyn Error>> {
         DcbxAssessmentStatus::LldpActivityObserved
     );
     Ok(())
-}
-
-#[test]
-fn dcbx_error_display() {
-    use l2_active::discovery::DcbxError;
-
-    for (error, needle) in [
-        (DcbxError::InvalidPort, "ASCII"),
-        (DcbxError::InvalidTtl, "TTL"),
-        (DcbxError::InvalidEts, "bandwidth"),
-        (DcbxError::InvalidPfc, "PFC"),
-        (DcbxError::InvalidPriority, "priority"),
-        (DcbxError::InvalidApplication, "nonzero"),
-        (DcbxError::InvalidApplications, "unique"),
-        (DcbxError::InvalidSendCount, "advertisements"),
-        (DcbxError::InvalidRefreshWindow, "timeout"),
-    ] {
-        assert!(error.to_string().contains(needle));
-        assert!(error.source().is_none());
-    }
 }

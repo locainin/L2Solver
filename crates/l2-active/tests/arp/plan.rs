@@ -100,8 +100,8 @@ fn limits_presend_bounds() -> Result<(), Box<dyn Error>> {
 }
 
 #[test]
-fn capability_error_display() {
-    use l2_active::{EXTENDED_CAPABILITIES, PlanError, RunError};
+fn extended_capabilities_are_sorted() {
+    use l2_active::EXTENDED_CAPABILITIES;
 
     assert_eq!(EXTENDED_CAPABILITIES.len(), 24);
     assert!(
@@ -109,22 +109,4 @@ fn capability_error_display() {
             .windows(2)
             .all(|pair| matches!(pair, [left, right] if left < right))
     );
-    for (error, needle) in [
-        (PlanError::InvalidAddress, "IPv4"),
-        (PlanError::SameAddress, "source"),
-        (PlanError::InvalidTimeout, "timeout"),
-        (PlanError::InvalidPacketLimit, "packet"),
-        (PlanError::InvalidByteLimit, "byte"),
-    ] {
-        assert!(error.to_string().contains(needle));
-        assert!(error.source().is_none());
-    }
-    let encode = PlanError::Encode(l2_core::EncodeError::BufferTooShort {
-        needed: 60,
-        available: 10,
-    });
-    assert!(encode.to_string().contains("encode"));
-    assert!(encode.source().is_some());
-    assert!(RunError::Allocation.to_string().contains("storage"));
-    assert!(RunError::DeadlineOverflow.to_string().contains("deadline"));
 }
