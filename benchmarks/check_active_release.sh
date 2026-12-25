@@ -67,8 +67,7 @@ run_selected cli \
     switching::real_dtp_cli_observes_claims_without_transmission_or_raw_disclosure \
     switching::real_vtp_cli_observes_claims_without_transmission_or_raw_disclosure \
     switching::real_isl_cli_observes_claims_without_transmission_or_raw_disclosure \
-    mpls::owned_veth_mpls_cli_observes_scoped_frames_and_honors_raw_opt_in
-run_selected vlan_assessment \
+    mpls::owned_veth_mpls_cli_observes_scoped_frames_and_honors_raw_opt_in \
     namespace_tests::real_vlan_canary_assessment_observes_forwarding_and_keeps_silence_inconclusive
 
 # Exercise the standalone CLI and packaged helper against the same owned DHCP fixture
