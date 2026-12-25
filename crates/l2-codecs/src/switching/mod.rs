@@ -1,7 +1,7 @@
 //! Canonical Cisco DTP v1 and VTP v1/v2 decoders
 
-mod dtp;
-mod vtp;
+pub(crate) mod dtp;
+pub(crate) mod vtp;
 
 pub use dtp::{DTP_MAX_DOMAIN_BYTES, DTP_MAX_TLVS, DtpError, DtpFrame, decode_dtp};
 pub use vtp::{

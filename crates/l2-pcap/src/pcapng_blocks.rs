@@ -1,11 +1,11 @@
-//! PCAPNG block framing and section validation.
+//! PCAPNG block framing and section validation
 
 use std::io::Read;
 
 use crate::{
     Error, MAX_BLOCK_LENGTH,
     header::{ByteOrder, decode_u16, decode_u32, field},
-    pcapng_options::{OptionScope, parse_options},
+    pcapng_options::{OptionScope, visit_options},
     reader::{read_exact_counted, read_optional_header},
 };
 
@@ -27,20 +27,25 @@ pub const BLOCK_TRAILER_LENGTH: usize = 4;
 
 #[derive(Clone, Copy)]
 pub struct Block {
-    pub block_type: u32,
+    pub kind: u32,
     pub order: ByteOrder,
+    pub length: usize,
 }
 
-/// Validate the fixed section header and its option list before use.
+pub fn invalid_block_length(block_type: u32, length: usize) -> Error {
+    Error::InvalidBlockLength {
+        block_type,
+        length: u32::try_from(length).unwrap_or(u32::MAX),
+    }
+}
+
+/// Validate the fixed section header and its option list before use
 pub fn parse_section_header(
     bytes: &[u8],
     order: ByteOrder,
 ) -> Result<(Option<u64>, Option<crate::CollectionReport>), Error> {
     if bytes.len() < SECTION_HEADER_MIN_LENGTH {
-        return Err(Error::InvalidBlockLength {
-            block_type: SECTION_HEADER_BLOCK,
-            length: u32::try_from(bytes.len()).unwrap_or(u32::MAX),
-        });
+        return Err(invalid_block_length(SECTION_HEADER_BLOCK, bytes.len()));
     }
     let byte_order_magic = read_u32(bytes, 8, order)?;
     if byte_order_magic != BYTE_ORDER_MAGIC {
@@ -66,25 +71,23 @@ pub fn parse_section_header(
     let body_end = bytes
         .len()
         .checked_sub(BLOCK_TRAILER_LENGTH)
-        .ok_or_else(|| Error::InvalidBlockLength {
-            block_type: SECTION_HEADER_BLOCK,
-            length: u32::try_from(bytes.len()).unwrap_or(u32::MAX),
-        })?;
-    let options = parse_options(
+        .ok_or_else(|| invalid_block_length(SECTION_HEADER_BLOCK, bytes.len()))?;
+    let mut report = None;
+    visit_options(
         SECTION_HEADER_BLOCK,
         bytes.get(24..body_end).ok_or(Error::InvalidHeaderLayout)?,
         OptionScope::Section,
         order,
+        |code, value| {
+            if code == 1
+                && let Some(parsed) = crate::pcapng_collection::decode(value)?
+                && report.replace(parsed).is_some()
+            {
+                return Err(Error::InvalidCollectionReport);
+            }
+            Ok(())
+        },
     )?;
-    let mut report = None;
-    for option in options {
-        if option.code == 1
-            && let Some(value) = crate::pcapng_collection::decode(&option.value)?
-            && report.replace(value).is_some()
-        {
-            return Err(Error::InvalidCollectionReport);
-        }
-    }
     Ok((remaining, report))
 }
 
@@ -178,26 +181,9 @@ pub fn read_block_into<R: Read>(
         });
     }
 
-    bytes.clear();
-    if bytes.capacity() > BLOCK_BUFFER_RETAIN_LIMIT
-        && declared_length_usize <= BLOCK_BUFFER_RETAIN_LIMIT
-    {
-        bytes.shrink_to(BLOCK_BUFFER_RETAIN_LIMIT);
-    }
-    bytes.reserve(declared_length_usize);
-    bytes.extend_from_slice(&header);
-    if prefix_length == SECTION_PREFIX_LENGTH {
-        // The magic was read separately to identify the section byte order
-        let magic = match order {
-            ByteOrder::Little => BYTE_ORDER_MAGIC.to_le_bytes(),
-            ByteOrder::Big => BYTE_ORDER_MAGIC.to_be_bytes(),
-        };
-        bytes.extend_from_slice(&magic);
-    }
-    // Read into the reused block buffer so each body is copied only by the reader
-    bytes.resize(declared_length_usize, 0);
+    prepare_block_buffer(bytes, header, order, prefix_length, declared_length_usize)?;
     let body = bytes
-        .get_mut(prefix_length..)
+        .get_mut(prefix_length..declared_length_usize)
         .ok_or(Error::InvalidHeaderLayout)?;
     read_exact_counted(
         reader,
@@ -206,7 +192,7 @@ pub fn read_block_into<R: Read>(
         "PCAPNG block body",
         max_input_bytes,
     )?;
-    let trailing = read_u32(bytes, bytes.len() - BLOCK_TRAILER_LENGTH, order)?;
+    let trailing = read_u32(bytes, declared_length_usize - BLOCK_TRAILER_LENGTH, order)?;
     if trailing != declared_length {
         return Err(Error::BlockLengthMismatch {
             block_type,
@@ -214,7 +200,45 @@ pub fn read_block_into<R: Read>(
             trailing,
         });
     }
-    Ok(Some(Block { block_type, order }))
+    Ok(Some(Block {
+        kind: block_type,
+        order,
+        length: declared_length_usize,
+    }))
+}
+
+fn prepare_block_buffer(
+    bytes: &mut Vec<u8>,
+    header: [u8; GENERAL_HEADER_LENGTH],
+    order: ByteOrder,
+    prefix_length: usize,
+    declared_length: usize,
+) -> Result<(), Error> {
+    // Retain initialized length up to the cap to avoid zero-filling every block
+    if bytes.capacity() > BLOCK_BUFFER_RETAIN_LIMIT && declared_length <= BLOCK_BUFFER_RETAIN_LIMIT
+    {
+        bytes.truncate(BLOCK_BUFFER_RETAIN_LIMIT);
+        bytes.shrink_to(BLOCK_BUFFER_RETAIN_LIMIT);
+    }
+    if bytes.len() < declared_length {
+        bytes.resize(declared_length, 0);
+    }
+    bytes
+        .get_mut(..GENERAL_HEADER_LENGTH)
+        .ok_or(Error::InvalidHeaderLayout)?
+        .copy_from_slice(&header);
+    if prefix_length == SECTION_PREFIX_LENGTH {
+        // The magic was read separately to identify the section byte order
+        let magic = match order {
+            ByteOrder::Little => BYTE_ORDER_MAGIC.to_le_bytes(),
+            ByteOrder::Big => BYTE_ORDER_MAGIC.to_be_bytes(),
+        };
+        bytes
+            .get_mut(GENERAL_HEADER_LENGTH..SECTION_PREFIX_LENGTH)
+            .ok_or(Error::InvalidHeaderLayout)?
+            .copy_from_slice(&magic);
+    }
+    Ok(())
 }
 
 fn read_block_header<R: Read>(
@@ -300,7 +324,12 @@ fn validate_block_length(block_type: u32, length: u32) -> Result<(), Error> {
     if !length.is_multiple_of(4) {
         return Err(Error::BlockLengthNotAligned { block_type, length });
     }
-    if usize::try_from(length).unwrap_or(usize::MAX) > MAX_BLOCK_LENGTH {
+    let length_usize = usize::try_from(length).unwrap_or(usize::MAX);
+    // Reject impossibly short section headers before the magic word is mistaken for a trailer
+    if block_type == SECTION_HEADER_BLOCK && length_usize < SECTION_HEADER_MIN_LENGTH {
+        return Err(Error::InvalidBlockLength { block_type, length });
+    }
+    if length_usize > MAX_BLOCK_LENGTH {
         return Err(Error::BlockLengthExceeded {
             block_type,
             length,

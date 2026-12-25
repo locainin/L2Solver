@@ -1,7 +1,7 @@
-//! Bounded, endian-aware PCAPNG option parsing
+//! Bounded, endian-aware PCAPNG option visiting
 
+use crate::Error;
 use crate::header::{ByteOrder, decode_u16, field};
-use crate::{Error, pcapng_model::PcapNgOption};
 
 const MAX_OPTIONS: u32 = 128;
 
@@ -21,6 +21,56 @@ struct OptionRule {
     repeatable: bool,
 }
 
+impl OptionRule {
+    const fn exact(length: usize) -> Self {
+        Self {
+            exact_length: Some(length),
+            minimum_length: None,
+            repeatable: false,
+        }
+    }
+
+    const fn exact_repeatable(length: usize) -> Self {
+        Self {
+            exact_length: Some(length),
+            minimum_length: None,
+            repeatable: true,
+        }
+    }
+
+    const fn min(length: usize) -> Self {
+        Self {
+            exact_length: None,
+            minimum_length: Some(length),
+            repeatable: false,
+        }
+    }
+
+    const fn min_repeatable(length: usize) -> Self {
+        Self {
+            exact_length: None,
+            minimum_length: Some(length),
+            repeatable: true,
+        }
+    }
+
+    const fn any() -> Self {
+        Self {
+            exact_length: None,
+            minimum_length: None,
+            repeatable: false,
+        }
+    }
+
+    const fn any_repeatable() -> Self {
+        Self {
+            exact_length: None,
+            minimum_length: None,
+            repeatable: true,
+        }
+    }
+}
+
 struct OptionSpan {
     code: u16,
     length: usize,
@@ -29,44 +79,48 @@ struct OptionSpan {
     value_start: usize,
 }
 
-pub fn parse_options(
+/// Validate and stream options without allocating per-option buffers
+pub fn visit_options(
     block_type: u32,
     bytes: &[u8],
     scope: OptionScope,
     order: ByteOrder,
-) -> Result<Vec<PcapNgOption>, Error> {
+    mut visit: impl FnMut(u16, &[u8]) -> Result<(), Error>,
+) -> Result<(), Error> {
     let mut cursor = 0;
     let mut option_count: u32 = 0;
-    let mut seen_known = Vec::new();
-    let mut output = Vec::new();
-    // Count headers before retaining values so empty options still consume the budget
+    // All non-repeatable known option codes are below 64, so a u64 bitmask tracks duplicates
+    let mut seen_non_repeatable: u64 = 0;
+    let mut terminated = false;
+    // Count headers before visiting values so empty options still consume the budget
     while cursor < bytes.len() {
         option_count += 1;
         if option_count > MAX_OPTIONS {
             return Err(Error::OptionLimitExceeded { limit: MAX_OPTIONS });
         }
         let span = option_span(bytes, cursor, order)?;
-        // The terminator must be final and has its own duplicate rule
+        // The terminator must be final and zero-length
         if span.code == 0 {
-            validate_terminator(block_type, bytes.len(), &span, &mut seen_known)?;
+            validate_terminator(block_type, bytes.len(), &span)?;
+            terminated = true;
             break;
         }
         validate_known_option(
             block_type,
             &span,
             option_rule(span.code, scope),
-            &mut seen_known,
+            &mut seen_non_repeatable,
         )?;
-        output.push(PcapNgOption {
-            code: span.code,
-            value: bytes
-                .get(span.value_start..span.value_end)
-                .ok_or(Error::InvalidHeaderLayout)?
-                .to_vec(),
-        });
+        let value = bytes
+            .get(span.value_start..span.value_end)
+            .ok_or(Error::InvalidHeaderLayout)?;
+        visit(span.code, value)?;
         cursor = span.option_end;
     }
-    Ok(output)
+    if !bytes.is_empty() && !terminated {
+        return Err(Error::MissingOptionTerminator { block_type });
+    }
+    Ok(())
 }
 
 fn option_span(bytes: &[u8], cursor: usize, order: ByteOrder) -> Result<OptionSpan, Error> {
@@ -94,10 +148,6 @@ fn option_span(bytes: &[u8], cursor: usize, order: ByteOrder) -> Result<OptionSp
             received: bytes.len(),
         });
     }
-    // Padding is bounded independently from the retained option value
-    let _padding = bytes
-        .get(value_end..option_end)
-        .ok_or(Error::InvalidHeaderLayout)?;
     Ok(OptionSpan {
         code,
         length,
@@ -107,11 +157,10 @@ fn option_span(bytes: &[u8], cursor: usize, order: ByteOrder) -> Result<OptionSp
     })
 }
 
-fn validate_terminator(
+const fn validate_terminator(
     block_type: u32,
     input_length: usize,
     span: &OptionSpan,
-    seen_known: &mut Vec<u16>,
 ) -> Result<(), Error> {
     if span.length != 0 {
         return Err(Error::InvalidOptionLength {
@@ -122,34 +171,33 @@ fn validate_terminator(
             minimum: None,
         });
     }
-    if seen_known.contains(&span.code) {
-        return Err(Error::DuplicateOption {
-            block_type,
-            code: span.code,
-        });
-    }
-    seen_known.push(span.code);
     if span.option_end != input_length {
         return Err(Error::OptionAfterTerminator { block_type });
     }
     Ok(())
 }
 
-fn validate_known_option(
+const fn validate_known_option(
     block_type: u32,
     span: &OptionSpan,
     rule: Option<OptionRule>,
-    seen_known: &mut Vec<u16>,
+    seen_non_repeatable: &mut u64,
 ) -> Result<(), Error> {
     // Unknown options remain evidence while known options receive semantic checks
     let Some(rule) = rule else {
         return Ok(());
     };
-    if seen_known.contains(&span.code) && !rule.repeatable {
-        return Err(Error::DuplicateOption {
-            block_type,
-            code: span.code,
-        });
+    if !rule.repeatable {
+        let Some(bit) = 1_u64.checked_shl(span.code as u32) else {
+            return Err(Error::InvalidHeaderLayout);
+        };
+        if *seen_non_repeatable & bit != 0 {
+            return Err(Error::DuplicateOption {
+                block_type,
+                code: span.code,
+            });
+        }
+        *seen_non_repeatable |= bit;
     }
     if let Some(expected) = rule.exact_length
         && span.length != expected
@@ -173,140 +221,51 @@ fn validate_known_option(
             minimum: Some(minimum),
         });
     }
-    seen_known.push(span.code);
     Ok(())
 }
 
-pub fn is_known_option(code: u16, scope: OptionScope) -> bool {
+pub const fn is_known_option(code: u16, scope: OptionScope) -> bool {
     option_rule(code, scope).is_some()
 }
 
-fn option_rule(code: u16, scope: OptionScope) -> Option<OptionRule> {
+const fn option_rule(code: u16, scope: OptionScope) -> Option<OptionRule> {
     // Common option codes keep the same meaning in every supported block
-    let common = match code {
-        1 => Some(OptionRule {
-            exact_length: None,
-            minimum_length: None,
-            repeatable: true,
-        }),
-        2988 | 2989 | 19372 | 19373 => Some(OptionRule {
-            exact_length: None,
-            minimum_length: Some(4),
-            repeatable: true,
-        }),
-        _ => None,
-    };
-    common.or_else(|| match scope {
-        OptionScope::Section => section_rule(code),
-        OptionScope::Interface => interface_rule(code),
-        OptionScope::PacketBlock => packet_block_rule(code),
-        OptionScope::EnhancedPacket => enhanced_packet_rule(code),
-        OptionScope::InterfaceStatistics => statistics_rule(code),
-    })
-}
-
-const fn statistics_rule(code: u16) -> Option<OptionRule> {
     match code {
-        2..=8 => Some(OptionRule {
-            exact_length: Some(8),
-            minimum_length: None,
-            repeatable: false,
-        }),
-        _ => None,
+        1 => return Some(OptionRule::any_repeatable()),
+        2988 | 2989 | 19372 | 19373 => return Some(OptionRule::min_repeatable(4)),
+        _ => {}
     }
-}
-
-const fn section_rule(code: u16) -> Option<OptionRule> {
-    match code {
-        2..=4 => Some(OptionRule {
-            exact_length: None,
-            minimum_length: None,
-            repeatable: false,
-        }),
-        _ => None,
-    }
-}
-
-const fn interface_rule(code: u16) -> Option<OptionRule> {
-    match code {
-        2 | 3 | 12 | 15 | 18 => Some(OptionRule {
-            exact_length: None,
-            minimum_length: None,
-            repeatable: false,
-        }),
-        4 => Some(OptionRule {
-            exact_length: Some(8),
-            minimum_length: None,
-            repeatable: true,
-        }),
-        5 => Some(OptionRule {
-            exact_length: Some(17),
-            minimum_length: None,
-            repeatable: true,
-        }),
-        6 => Some(OptionRule {
-            exact_length: Some(6),
-            minimum_length: None,
-            repeatable: false,
-        }),
-        7 | 8 | 14 | 16 | 17 => Some(OptionRule {
-            exact_length: Some(8),
-            minimum_length: None,
-            repeatable: false,
-        }),
-        9 | 13 => Some(OptionRule {
-            exact_length: Some(1),
-            minimum_length: None,
-            repeatable: false,
-        }),
-        10 => Some(OptionRule {
-            exact_length: Some(4),
-            minimum_length: None,
-            repeatable: false,
-        }),
-        11 => Some(OptionRule {
-            exact_length: None,
-            minimum_length: Some(1),
-            repeatable: false,
-        }),
-        _ => None,
-    }
-}
-
-const fn packet_block_rule(code: u16) -> Option<OptionRule> {
-    match code {
-        2 => Some(OptionRule {
-            exact_length: Some(4),
-            minimum_length: None,
-            repeatable: false,
-        }),
-        3 => Some(OptionRule {
-            exact_length: None,
-            minimum_length: Some(1),
-            repeatable: true,
-        }),
-        _ => None,
-    }
-}
-
-const fn enhanced_packet_rule(code: u16) -> Option<OptionRule> {
-    match code {
-        2 | 6 => Some(OptionRule {
-            exact_length: Some(4),
-            minimum_length: None,
-            repeatable: false,
-        }),
-        3 | 7 => Some(OptionRule {
-            exact_length: None,
-            minimum_length: Some(1),
-            repeatable: true,
-        }),
-        4 | 5 | 8 => Some(OptionRule {
-            exact_length: Some(8),
-            minimum_length: None,
-            repeatable: false,
-        }),
-        _ => None,
+    match scope {
+        OptionScope::Section => match code {
+            2..=4 => Some(OptionRule::any()),
+            _ => None,
+        },
+        OptionScope::Interface => match code {
+            2 | 3 | 12 | 15 | 18 => Some(OptionRule::any()),
+            4 => Some(OptionRule::exact_repeatable(8)),
+            5 => Some(OptionRule::exact_repeatable(17)),
+            6 => Some(OptionRule::exact(6)),
+            7 | 8 | 14 | 16 | 17 => Some(OptionRule::exact(8)),
+            9 | 13 => Some(OptionRule::exact(1)),
+            10 => Some(OptionRule::exact(4)),
+            11 => Some(OptionRule::min(1)),
+            _ => None,
+        },
+        OptionScope::PacketBlock => match code {
+            2 => Some(OptionRule::exact(4)),
+            3 => Some(OptionRule::min_repeatable(1)),
+            _ => None,
+        },
+        OptionScope::EnhancedPacket => match code {
+            2 | 6 => Some(OptionRule::exact(4)),
+            3 | 7 => Some(OptionRule::min_repeatable(1)),
+            4 | 5 | 8 => Some(OptionRule::exact(8)),
+            _ => None,
+        },
+        OptionScope::InterfaceStatistics => match code {
+            2..=8 => Some(OptionRule::exact(8)),
+            _ => None,
+        },
     }
 }
 

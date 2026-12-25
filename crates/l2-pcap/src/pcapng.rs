@@ -5,7 +5,7 @@ use std::io::Read;
 use l2_capture::{CapturedFrame, InterfaceId};
 
 use crate::{
-    CaptureLimits, Error,
+    CaptureLimits, Error, MAX_CONSECUTIVE_NON_PACKET_BLOCKS,
     header::ByteOrder,
     pcapng_blocks::{
         Block, ENHANCED_PACKET_BLOCK, INTERFACE_DESCRIPTION_BLOCK, INTERFACE_STATISTICS_BLOCK,
@@ -84,7 +84,7 @@ impl<R: Read> PcapNgReader<R> {
                 received: 0,
             });
         };
-        if block.block_type != SECTION_HEADER_BLOCK {
+        if block.kind != SECTION_HEADER_BLOCK {
             return Err(Error::SectionHeaderRequired);
         }
         capture.order = block.order;
@@ -128,6 +128,7 @@ impl<R: Read> PcapNgReader<R> {
     }
 
     fn read_next_packet(&mut self) -> Result<Option<CapturedFrame>, Error> {
+        let mut skipped_non_packet: u32 = 0;
         loop {
             let Some(block) = read_block_into(
                 &mut self.reader,
@@ -142,72 +143,97 @@ impl<R: Read> PcapNgReader<R> {
                 return Ok(None);
             };
             let block_length =
-                u64::try_from(self.block_buffer.len()).map_err(|_| Error::InvalidHeaderLayout)?;
+                u64::try_from(block.length).map_err(|_| Error::InvalidHeaderLayout)?;
             let block_offset = self
                 .input_bytes
                 .checked_sub(block_length)
                 .ok_or(Error::InvalidHeaderLayout)?;
 
             // A section header starts the next section and does not count in its length
-            if block.block_type != SECTION_HEADER_BLOCK
+            if block.kind != SECTION_HEADER_BLOCK
                 && let Some(remaining) = &mut self.section_remaining
             {
                 *remaining -= block_length;
             }
 
-            match block.block_type {
-                SECTION_HEADER_BLOCK => {
-                    self.order = block.order;
-                    self.start_section(block, true)?;
+            if let Some(frame) = self.decode_packet_block_if_packet(block, block_offset)? {
+                self.records_read += 1;
+                return Ok(Some(frame));
+            }
+            // Bound consecutive non-packet blocks to prevent streaming spin DoS
+            if skipped_non_packet >= MAX_CONSECUTIVE_NON_PACKET_BLOCKS {
+                return Err(Error::NonPacketBlockLimitExceeded {
+                    limit: MAX_CONSECUTIVE_NON_PACKET_BLOCKS,
+                });
+            }
+            skipped_non_packet += 1;
+            self.handle_non_packet_block(block)?;
+        }
+    }
+
+    fn decode_packet_block_if_packet(
+        &mut self,
+        block: Block,
+        block_offset: u64,
+    ) -> Result<Option<CapturedFrame>, Error> {
+        let block_bytes = self
+            .block_buffer
+            .get(..block.length)
+            .ok_or(Error::InvalidHeaderLayout)?;
+        match block.kind {
+            PACKET_BLOCK => {
+                let decoded = decode_packet_block(
+                    block_bytes,
+                    block.order,
+                    self.section,
+                    &self.current_interfaces,
+                    block_offset,
+                )?;
+                self.collection_summary
+                    .observe_packet_block_drops(decoded.drops_count);
+                Ok(Some(decoded.frame))
+            }
+            ENHANCED_PACKET_BLOCK => {
+                let packet = decode_enhanced_packet(
+                    block_bytes,
+                    block.order,
+                    self.section,
+                    &self.current_interfaces,
+                    block_offset,
+                )?;
+                if let Some(drops) = packet.drops_count {
+                    let total = self
+                        .collection_summary
+                        .enhanced_packet_packets_dropped
+                        .unwrap_or(0)
+                        .checked_add(drops)
+                        .ok_or(Error::LossCounterOverflow)?;
+                    self.collection_summary.enhanced_packet_packets_dropped = Some(total);
                 }
-                INTERFACE_DESCRIPTION_BLOCK => self.add_interface(block.order)?,
-                PACKET_BLOCK => {
-                    let decoded = decode_packet_block(
-                        &self.block_buffer,
-                        block.order,
-                        self.section,
-                        &self.current_interfaces,
-                        block_offset,
-                    )?;
-                    self.collection_summary
-                        .observe_packet_block_drops(decoded.drops_count);
-                    self.records_read += 1;
-                    return Ok(Some(decoded.frame));
-                }
-                ENHANCED_PACKET_BLOCK => {
-                    let packet = decode_enhanced_packet(
-                        &self.block_buffer,
-                        block.order,
-                        self.section,
-                        &self.current_interfaces,
-                        block_offset,
-                    )?;
-                    if let Some(drops) = packet.drops_count {
-                        let total = self
-                            .collection_summary
-                            .enhanced_packet_packets_dropped
-                            .unwrap_or(0)
-                            .checked_add(drops)
-                            .ok_or(Error::LossCounterOverflow)?;
-                        self.collection_summary.enhanced_packet_packets_dropped = Some(total);
-                    }
-                    self.records_read += 1;
-                    return Ok(Some(packet.frame));
-                }
-                INTERFACE_STATISTICS_BLOCK => self.observe_statistics(block.order)?,
-                SIMPLE_PACKET_BLOCK => {
-                    let packet = decode_simple_packet(
-                        &self.block_buffer,
-                        block.order,
-                        &self.current_interfaces,
-                        block_offset,
-                    )?;
-                    self.records_read += 1;
-                    return Ok(Some(packet));
-                }
-                _ => {
-                    // Unknown blocks are safely skippable after their framing was validated
-                }
+                Ok(Some(packet.frame))
+            }
+            SIMPLE_PACKET_BLOCK => decode_simple_packet(
+                block_bytes,
+                block.order,
+                &self.current_interfaces,
+                block_offset,
+            )
+            .map(Some),
+            _ => Ok(None),
+        }
+    }
+
+    fn handle_non_packet_block(&mut self, block: Block) -> Result<(), Error> {
+        match block.kind {
+            SECTION_HEADER_BLOCK => {
+                self.order = block.order;
+                self.start_section(block, true)
+            }
+            INTERFACE_DESCRIPTION_BLOCK => self.add_interface(block),
+            INTERFACE_STATISTICS_BLOCK => self.observe_statistics(block),
+            _ => {
+                // Unknown blocks are safely skippable after their framing was validated
+                Ok(())
             }
         }
     }
@@ -222,7 +248,11 @@ impl<R: Read> PcapNgReader<R> {
                         limit: self.limits.max_input_bytes(),
                     })?;
         }
-        let (remaining, report) = parse_section_header(&self.block_buffer, block.order)?;
+        let block_bytes = self
+            .block_buffer
+            .get(..block.length)
+            .ok_or(Error::InvalidHeaderLayout)?;
+        let (remaining, report) = parse_section_header(block_bytes, block.order)?;
         self.section_remaining = remaining;
         self.collection_summary.observe(report);
         self.current_interfaces.clear();
@@ -230,7 +260,7 @@ impl<R: Read> PcapNgReader<R> {
         Ok(())
     }
 
-    fn add_interface(&mut self, order: ByteOrder) -> Result<(), Error> {
+    fn add_interface(&mut self, block: Block) -> Result<(), Error> {
         let current_index = u32::try_from(self.current_interfaces.len()).map_err(|_| {
             Error::InterfaceLimitExceeded {
                 limit: MAX_INTERFACES,
@@ -241,9 +271,13 @@ impl<R: Read> PcapNgReader<R> {
                 limit: MAX_INTERFACES,
             });
         }
+        let block_bytes = self
+            .block_buffer
+            .get(..block.length)
+            .ok_or(Error::InvalidHeaderLayout)?;
         let description = parse_interface(
-            &self.block_buffer,
-            order,
+            block_bytes,
+            block.order,
             InterfaceId {
                 section: self.section,
                 index: current_index,
@@ -254,8 +288,12 @@ impl<R: Read> PcapNgReader<R> {
         Ok(())
     }
 
-    fn observe_statistics(&mut self, order: ByteOrder) -> Result<(), Error> {
-        let (index, statistics) = pcapng_statistics::decode(&self.block_buffer, order)?;
+    fn observe_statistics(&mut self, block: Block) -> Result<(), Error> {
+        let block_bytes = self
+            .block_buffer
+            .get(..block.length)
+            .ok_or(Error::InvalidHeaderLayout)?;
+        let (index, statistics) = pcapng_statistics::decode(block_bytes, block.order)?;
         let position = usize::try_from(index).map_err(|_| Error::UnknownInterface {
             section: self.section,
             index,

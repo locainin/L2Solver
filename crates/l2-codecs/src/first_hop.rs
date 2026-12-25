@@ -13,6 +13,7 @@ pub use glbp::{GlbpAuthPosture, GlbpError, GlbpGatewayState, GlbpHello, decode_g
 pub const HSRP_V1_LEN: usize = 20;
 /// Fixed wire size of a VRRP header before the address list
 pub const VRRP_HEADER_LEN: usize = 8;
+const MAX_HSRP_TLVS: usize = 64;
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum FirstHopError {
@@ -132,13 +133,18 @@ fn parse_hsrp_v2(payload: &[u8]) -> Result<(HsrpHeader, HsrpAuthPosture), FirstH
     if opcode > 2 || state > 6 || group > 4095 {
         return Err(FirstHopError::Malformed);
     }
-    let mut posture = HsrpAuthPosture::NoneOrEmpty;
+    let mut auth_posture: Option<HsrpAuthPosture> = None;
+    let mut tlv_count = 0_usize;
     while !tail.is_empty() {
+        if tlv_count == MAX_HSRP_TLVS {
+            return Err(FirstHopError::Malformed);
+        }
+        tlv_count += 1;
         let [kind, length, value_and_rest @ ..] = tail else {
             return Err(FirstHopError::Truncated);
         };
         let len = usize::from(*length);
-        // Reject a second group and validate known extension sizes while tracking auth posture
+        // Reject a second group, duplicate/mixed auth TLVs, and invalid extension sizes
         match (*kind, len) {
             (2, 4) => {
                 if value_and_rest.len() < 4 {
@@ -146,18 +152,24 @@ fn parse_hsrp_v2(payload: &[u8]) -> Result<(HsrpHeader, HsrpAuthPosture), FirstH
                 }
             }
             (3, 8) => {
+                if auth_posture.is_some() {
+                    return Err(FirstHopError::Malformed);
+                }
                 let auth: [u8; 8] = value_and_rest
                     .get(..8)
                     .ok_or(FirstHopError::Truncated)?
                     .try_into()
                     .map_err(|_| FirstHopError::Malformed)?;
-                posture = classify_hsrp_text_auth(auth);
+                auth_posture = Some(classify_hsrp_text_auth(auth));
             }
             (4, 28) => {
+                if auth_posture.is_some() {
+                    return Err(FirstHopError::Malformed);
+                }
                 if value_and_rest.len() < 28 {
                     return Err(FirstHopError::Truncated);
                 }
-                posture = HsrpAuthPosture::Md5;
+                auth_posture = Some(HsrpAuthPosture::Md5);
             }
             (1..=4, _) => return Err(FirstHopError::Malformed),
             _ => return Err(FirstHopError::Unsupported),
@@ -171,7 +183,7 @@ fn parse_hsrp_v2(payload: &[u8]) -> Result<(HsrpHeader, HsrpAuthPosture), FirstH
             group,
             family,
         },
-        posture,
+        auth_posture.unwrap_or(HsrpAuthPosture::NoneOrEmpty),
     ))
 }
 
@@ -322,7 +334,12 @@ pub fn classify_hsrp_v1_auth(payload: &[u8]) -> Option<HsrpAuthPosture> {
     let (header, mut tail) = payload.split_at_checked(HSRP_V1_LEN)?;
     let auth: [u8; 8] = header.get(8..16)?.try_into().ok()?;
     let mut has_md5 = false;
+    let mut tlv_count = 0_usize;
     while !tail.is_empty() {
+        if tlv_count == MAX_HSRP_TLVS {
+            return None;
+        }
+        tlv_count += 1;
         let [kind, length, rest @ ..] = tail else {
             return None;
         };
@@ -330,7 +347,7 @@ pub fn classify_hsrp_v1_auth(payload: &[u8]) -> Option<HsrpAuthPosture> {
         let value = rest.get(..len)?;
         if *kind == 4 {
             // Cisco/Scapy HSRPv1 MD5 extension carries algorithm=1 (MD5) with 26- or 28-byte body
-            if !matches!(len, 26 | 28) || value.first() != Some(&1) {
+            if has_md5 || !matches!(len, 26 | 28) || value.first() != Some(&1) {
                 return None;
             }
             has_md5 = true;

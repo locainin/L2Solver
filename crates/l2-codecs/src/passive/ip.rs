@@ -1,7 +1,7 @@
 //! Shared IP length boundaries and literal endpoint observations
 
 use super::{
-    MAX_IPV6_EXTENSION_HEADERS, NetworkAddress, TransportPacket,
+    NetworkAddress, TransportPacket,
     bytes::{read_u8, read_u16, take},
     ipv6, transport,
 };
@@ -191,23 +191,10 @@ pub fn truncated_tcp_tuple_from_payload(
 }
 
 fn walk_ipv6(packet: &[u8], header: &mut IpHeader) -> Option<()> {
-    let mut count = 0;
-    while matches!(header.protocol, 0 | 43 | 44 | 51 | 60) {
-        if count == MAX_IPV6_EXTENSION_HEADERS {
-            return None;
-        }
-        // A complete extension can identify the next protocol even when later body bytes are missing
-        let available_end = header.total_len.min(packet.len());
-        let (following, length, fragmented) =
-            ipv6::extension_span(packet, header.protocol, header.header_len, available_end)?;
-        header.protocol = following;
-        header.header_len += length;
-        header.fragmented |= fragmented;
-        count += 1;
-        // A fragment body may start halfway through another header
-        if fragmented {
-            break;
-        }
-    }
+    let available_end = header.total_len.min(packet.len());
+    let walk = ipv6::walk_extensions(packet, header.protocol, header.header_len, available_end)?;
+    header.protocol = walk.protocol;
+    header.header_len = walk.offset;
+    header.fragmented = walk.fragmented;
     Some(())
 }

@@ -86,34 +86,24 @@ pub fn fragment_packet_from_payload(protocol: u16, payload: &[u8]) -> Option<Fra
 
 fn ipv6_fragment(bytes: &[u8]) -> Option<(IpFamily, ip::IpHeader, u32, u8, usize, bool, usize)> {
     let header = ip::ipv6_header(bytes)?;
-    let mut protocol = header.protocol;
-    let mut offset = 40;
-    for _ in 0..MAX_IPV6_EXTENSION_HEADERS {
-        if !matches!(protocol, 0 | 43 | 44 | 51 | 60) {
-            return None;
-        }
-        let (following, length, fragmented) =
-            ipv6::extension_span(bytes, protocol, offset, header.total_len.min(bytes.len()))?;
-        if protocol == 44 {
-            if !fragmented {
-                return None;
-            }
-            let flags = read_u16(bytes, offset + 2)?;
-            let identification = read_u32(bytes, offset + 4)?;
-            return Some((
-                IpFamily::V6,
-                header,
-                identification,
-                following,
-                usize::from(flags & 0xfff8),
-                flags & 1 != 0,
-                offset + length,
-            ));
-        }
-        protocol = following;
-        offset += length;
-    }
-    None
+    let walk = ipv6::walk_extensions(
+        bytes,
+        header.protocol,
+        40,
+        header.total_len.min(bytes.len()),
+    )?;
+    let frag_offset = walk.fragment_header_offset?;
+    let flags = read_u16(bytes, frag_offset + 2)?;
+    let identification = read_u32(bytes, frag_offset + 4)?;
+    Some((
+        IpFamily::V6,
+        header,
+        identification,
+        walk.protocol,
+        usize::from(flags & 0xfff8),
+        flags & 1 != 0,
+        walk.offset,
+    ))
 }
 
 /// Decode a uniquely reconstructed payload through the same transport parser as IP packets

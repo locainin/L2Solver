@@ -3,15 +3,18 @@ use crate::{FirstHopError, IpFamily, decode_hsrp_v1, decode_vrrp};
 
 fn hsrp_version(payload: &[u8], family: IpFamily) -> Result<RedundancyVersion, FirstHopError> {
     // A group state TLV is distinct from the zero version byte in the fixed layout
-    if payload.first() == Some(&1) {
-        if crate::decode_hsrp_v2(payload)?.family != family {
-            return Err(FirstHopError::Malformed);
+    match payload.first() {
+        None => Err(FirstHopError::Truncated),
+        Some(&1) => {
+            if crate::decode_hsrp_v2(payload)?.family != family {
+                return Err(FirstHopError::Malformed);
+            }
+            Ok(RedundancyVersion::HsrpV2)
         }
-        Ok(RedundancyVersion::HsrpV2)
-    } else if family == IpFamily::V4 {
-        decode_hsrp_v1(payload).map(|_| RedundancyVersion::HsrpV1)
-    } else {
-        Err(FirstHopError::Unsupported)
+        Some(_) if family == IpFamily::V4 => {
+            decode_hsrp_v1(payload).map(|_| RedundancyVersion::HsrpV1)
+        }
+        Some(_) => Err(FirstHopError::Unsupported),
     }
 }
 

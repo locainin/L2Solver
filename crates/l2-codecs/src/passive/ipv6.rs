@@ -1,7 +1,7 @@
 use super::{
     Fingerprint, MAX_IPV6_EXTENSION_HEADERS, Protocol,
     bytes::{read_u8, read_u16, take},
-    first_hop, ip, mld, udp,
+    first_hop, igmp, ip, udp,
 };
 
 const IPV6_HEADER_LEN: usize = 40;
@@ -13,6 +13,65 @@ const NEXT_HEADER_DESTINATION: u8 = 60;
 const NEXT_HEADER_UDP: u8 = 17;
 const NEXT_HEADER_ICMPV6: u8 = 58;
 const NEXT_HEADER_VRRP: u8 = 112;
+
+/// Outcome of walking bounded IPv6 extension headers
+#[derive(Clone, Copy)]
+pub struct ExtensionWalk {
+    pub protocol: u8,
+    pub offset: usize,
+    pub fragmented: bool,
+    pub fragment_header_offset: Option<usize>,
+}
+
+pub const fn is_extension_header(kind: u8) -> bool {
+    matches!(
+        kind,
+        NEXT_HEADER_HOP_BY_HOP
+            | NEXT_HEADER_ROUTING
+            | NEXT_HEADER_FRAGMENT
+            | NEXT_HEADER_AH
+            | NEXT_HEADER_DESTINATION
+    )
+}
+
+/// Walk supported IPv6 extension headers, skipping atomic Fragment Headers
+///
+/// Stops at the first non-extension header or the first real fragment header
+pub fn walk_extensions(
+    packet: &[u8],
+    start_protocol: u8,
+    start_offset: usize,
+    limit: usize,
+) -> Option<ExtensionWalk> {
+    let mut protocol = start_protocol;
+    let mut offset = start_offset;
+    let mut count = 0;
+    while is_extension_header(protocol) {
+        if count == MAX_IPV6_EXTENSION_HEADERS {
+            return None;
+        }
+        let (following, length, fragmented) = extension_span(packet, protocol, offset, limit)?;
+        let header_offset = offset;
+        protocol = following;
+        offset = offset.checked_add(length)?;
+        count += 1;
+        // A fragment body may start halfway through another header
+        if fragmented {
+            return Some(ExtensionWalk {
+                protocol,
+                offset,
+                fragmented: true,
+                fragment_header_offset: Some(header_offset),
+            });
+        }
+    }
+    Some(ExtensionWalk {
+        protocol,
+        offset,
+        fragmented: false,
+        fragment_header_offset: None,
+    })
+}
 
 /// Fingerprint IPv6 control protocols after a bounded extension-header walk
 pub fn fingerprint(packet: &[u8]) -> Option<Fingerprint> {
@@ -59,18 +118,14 @@ pub fn fingerprint(packet: &[u8]) -> Option<Fingerprint> {
                     capture_truncated,
                 ));
             }
-            NEXT_HEADER_HOP_BY_HOP
-            | NEXT_HEADER_ROUTING
-            | NEXT_HEADER_FRAGMENT
-            | NEXT_HEADER_AH
-            | NEXT_HEADER_DESTINATION => {
+            kind if is_extension_header(kind) => {
                 if extension_count >= MAX_IPV6_EXTENSION_HEADERS {
                     return None;
                 }
                 let (following, length, is_fragmented) =
-                    extension_span(packet, next_header, offset, available_end)?;
+                    extension_span(packet, kind, offset, available_end)?;
                 // Later fragments begin inside the payload, not at a protocol header
-                if next_header == NEXT_HEADER_FRAGMENT
+                if kind == NEXT_HEADER_FRAGMENT
                     && read_u16(packet, offset.checked_add(2)?)? & 0xfff8 != 0
                 {
                     return None;
@@ -151,9 +206,9 @@ fn icmpv6_fingerprint(
     // MLD queries and v2 reports carry nested lengths that need bounded validation
     if matches!(message_type, 130 | 143) {
         let status = if message_type == 130 {
-            mld::query_status(payload, capture_truncated)
+            igmp::mld_query_status(payload, capture_truncated || fragmented)
         } else {
-            mld::report_status(payload)
+            igmp::mld_report_status(payload)
         };
         if status != super::FingerprintStatus::Observed {
             return Some(Fingerprint { protocol, status });

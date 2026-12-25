@@ -57,5 +57,8 @@ pub const MAX_BLOCK_LENGTH: usize = 1024 * 1024;
 /// Maximum consecutive `Interrupted` results tolerated from an input reader
 pub const MAX_CONSECUTIVE_INTERRUPTS: u32 = 32;
 
+/// Maximum consecutive non-packet PCAPNG blocks skipped in one `next_packet` call
+pub const MAX_CONSECUTIVE_NON_PACKET_BLOCKS: u32 = 1_024;
+
 /// Canonical frame name retained for source compatibility with the first reader API
 pub use l2_capture::CapturedFrame as Packet;

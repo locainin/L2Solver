@@ -486,18 +486,6 @@ impl AnalysisState {
                 .map_or(effective_seq, |prev| prev.max(effective_seq)),
         );
         let is_sticky = observation.mobility.is_some_and(MacMobility::sticky);
-        if is_sticky {
-            if !same_owner(prior_owner, owner) {
-                self.findings.push(EvpnFinding::StickyMacViolation {
-                    mac,
-                    pinned: prior_owner.0,
-                    observed: observation.vtep,
-                });
-            }
-            if mac_state.sticky_owner.is_none() {
-                mac_state.sticky_owner = Some((owner, effective_seq));
-            }
-        }
         if let Some((pinned, pinned_seq)) = mac_state.sticky_owner {
             if !same_owner(pinned, owner) {
                 self.findings.push(EvpnFinding::StickyMacViolation {
@@ -509,6 +497,15 @@ impl AnalysisState {
                 // Refresh sticky owner identity on a non-regressing same-VTEP ESI update
                 mac_state.sticky_owner = Some((owner, effective_seq));
             }
+        } else if is_sticky {
+            if !same_owner(prior_owner, owner) {
+                self.findings.push(EvpnFinding::StickyMacViolation {
+                    mac,
+                    pinned: prior_owner.0,
+                    observed: observation.vtep,
+                });
+            }
+            mac_state.sticky_owner = Some((owner, effective_seq));
         }
         record_oscillation(mac, owner, effective_seq, mac_state, &mut self.findings);
     }

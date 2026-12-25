@@ -21,3 +21,11 @@ pub fn take(input: &[u8], offset: usize, length: usize) -> Option<&[u8]> {
     let end = offset.checked_add(length)?;
     input.get(offset..end)
 }
+
+/// Read one BE16 `(kind, length)` TLV whose length includes its four-byte header
+pub fn read_be16_tlv(input: &[u8]) -> Option<(u16, &[u8], &[u8])> {
+    let (&[a, b, c, d], data) = input.split_first_chunk::<4>()?;
+    let value_len = usize::from(u16::from_be_bytes([c, d]).checked_sub(4)?);
+    let (value, rest) = data.split_at_checked(value_len)?;
+    Some((u16::from_be_bytes([a, b]), value, rest))
+}

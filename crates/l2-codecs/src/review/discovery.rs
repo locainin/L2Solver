@@ -2,8 +2,8 @@
 
 mod ieee;
 
-use super::{Fields, cisco};
-use crate::{Validity, decode_lldp};
+use super::Fields;
+use crate::{MAX_CDP_BYTES, Validity, decode_lldp, passive::bytes::read_be16_tlv};
 
 #[derive(Default)]
 struct Diagnostics {
@@ -169,8 +169,7 @@ struct Cdp {
 }
 
 impl Cdp {
-    fn record(&mut self, item: &cisco::Tlv<'_>) {
-        let cisco::Tlv { kind, value } = *item;
+    fn record(&mut self, kind: u16, value: &[u8]) {
         // Ignore recognized opaque fields, including addresses and VTP domain
         match kind {
             1..=3 | 7..=9 | 14 | 15 | 18..=22 | 24 | 27 | 29 | 31 => (),
@@ -232,13 +231,38 @@ fn power_count(value: &[u8]) -> Option<u64> {
 }
 
 pub(super) fn cdp(data: &[u8]) -> Option<Fields> {
-    // An observed CDP fingerprint already passed decode_cdp including checksum
-    let (&[version, hold, _, _], mut rest) = data.split_first_chunk::<4>()?;
+    if data.len() > MAX_CDP_BYTES {
+        return None;
+    }
+    let (&[version @ (1 | 2), hold, _, _], mut rest) = data.split_first_chunk::<4>()? else {
+        return None;
+    };
+    if !crate::checksum::verify_cdp_checksum(data) {
+        return None;
+    }
+    // Validate identity uniqueness and project review fields in one TLV pass
+    let max_tlvs = (MAX_CDP_BYTES / 4) as u64;
     let mut summary = Cdp::default();
-    let mut count = 0;
+    let mut count = 0_u64;
+    let mut device_seen = false;
+    let mut port_seen = false;
     while !rest.is_empty() {
-        summary.record(&cisco::tlv(&mut rest)?);
+        if count >= max_tlvs {
+            return None;
+        }
+        let (kind, value, next) = read_be16_tlv(rest)?;
+        match kind {
+            1 if !device_seen && !value.is_empty() => device_seen = true,
+            3 if !port_seen && !value.is_empty() => port_seen = true,
+            1 | 3 => return None,
+            _ => {}
+        }
+        summary.record(kind, value);
         count += 1;
+        rest = next;
+    }
+    if !device_seen || !port_seen {
+        return None;
     }
     let mut result = summary.extensions;
     result.extend([

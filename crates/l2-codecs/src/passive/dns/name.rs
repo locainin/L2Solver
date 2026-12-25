@@ -1,28 +1,92 @@
 use super::{DnsError, DnsErrorKind, DnsName};
 
+// Eight 64-bit words track every offset in standard 512-byte UDP DNS messages on the stack
+const INLINE_WORDS: usize = 8;
+const INLINE_BITS: usize = INLINE_WORDS * 64;
+// A valid 255-byte DNS wire name has at most 127 one-byte labels plus root or one pointer
+const MAX_NAME_OFFSETS: usize = 128;
+
+enum BoundaryBits {
+    Inline([u64; INLINE_WORDS]),
+    Heap(Vec<u64>),
+}
+
+impl BoundaryBits {
+    fn new(message_length: usize) -> Self {
+        if message_length <= INLINE_BITS {
+            Self::Inline([0; INLINE_WORDS])
+        } else {
+            Self::Heap(vec![0; message_length.div_ceil(64)])
+        }
+    }
+
+    fn as_slice(&self) -> &[u64] {
+        match self {
+            Self::Inline(words) => words,
+            Self::Heap(words) => words,
+        }
+    }
+
+    fn as_mut_slice(&mut self) -> &mut [u64] {
+        match self {
+            Self::Inline(words) => words,
+            Self::Heap(words) => words,
+        }
+    }
+}
+
 /// Message-local offsets that were already decoded as DNS name boundaries
 pub(super) struct NameContext {
-    // A message-sized bitmap keeps target checks constant-time and bounded
-    boundaries: Vec<bool>,
+    boundaries: BoundaryBits,
+    message_length: usize,
+    // Reused across every decoded name in the message so individual names allocate only `wire`
+    scratch: [u16; MAX_NAME_OFFSETS],
+    scratch_len: usize,
 }
 
 impl NameContext {
     pub(super) fn new(message_length: usize) -> Self {
         Self {
-            boundaries: vec![false; message_length],
+            boundaries: BoundaryBits::new(message_length),
+            message_length,
+            scratch: [0; MAX_NAME_OFFSETS],
+            scratch_len: 0,
         }
     }
 
     fn contains(&self, offset: usize) -> bool {
-        self.boundaries.get(offset).copied().unwrap_or(false)
+        if offset >= self.message_length {
+            return false;
+        }
+        let Some(&word) = self.boundaries.as_slice().get(offset / 64) else {
+            return false;
+        };
+        word & (1_u64 << (offset % 64)) != 0
     }
 
-    fn register(&mut self, offsets: &[usize]) {
-        for &offset in offsets {
-            if let Some(boundary) = self.boundaries.get_mut(offset) {
-                *boundary = true;
+    fn push_scratch(&mut self, offset: usize) {
+        if let Some(slot) = self.scratch.get_mut(self.scratch_len)
+            && let Ok(narrow) = u16::try_from(offset)
+        {
+            *slot = narrow;
+            self.scratch_len += 1;
+        }
+    }
+
+    fn commit_scratch(&mut self) {
+        let len = self.scratch_len;
+        let words = self.boundaries.as_mut_slice();
+        if let Some(offsets) = self.scratch.get(..len) {
+            for &offset in offsets {
+                let offset = usize::from(offset);
+                if offset < self.message_length
+                    && let Some(word) = words.get_mut(offset / 64)
+                {
+                    *word |= 1_u64 << (offset % 64);
+                }
             }
         }
+        self.scratch_len = 0;
     }
 }
 
@@ -35,7 +99,7 @@ pub(super) fn decode(
     let mut cursor = start;
     let mut encoded_end = None;
     let mut wire = Vec::new();
-    let mut boundaries = Vec::new();
+    names.scratch_len = 0;
     loop {
         // Before a jump, the encoded name must fit its own field as well as the message
         let limit = if encoded_end.is_some() {
@@ -53,7 +117,7 @@ pub(super) fn decode(
             })?;
         if encoded_end.is_none() {
             // Only offsets in this encoded field can become new targets
-            boundaries.push(cursor);
+            names.push_scratch(cursor);
         }
         match lead & 0xc0 {
             0xc0 => {
@@ -96,7 +160,7 @@ pub(super) fn decode(
                 cursor = end;
                 if lead == 0 {
                     // Commit boundaries only after the full name has decoded
-                    names.register(&boundaries);
+                    names.commit_scratch();
                     return Ok((DnsName { wire }, encoded_end.unwrap_or(cursor)));
                 }
             }
