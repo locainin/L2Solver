@@ -1,4 +1,4 @@
-use super::{DnsAddressUse, DnsObservation, DnsResponseMatch, PendingAddress, QueryKey};
+use super::{DnsAddressUse, DnsObservation, DnsResponseMatch};
 use crate::{
     ResourceLimit, ResourceLimitStatus,
     forensics::{ForensicTracker, model::ScopeKey},
@@ -7,6 +7,63 @@ use l2_discovery::{
     IpPacket, NetworkAddress,
     dns::{DnsDecoding, DnsMessage, DnsName, DnsSection, DnsValue},
 };
+use std::collections::HashMap;
+
+#[derive(Eq, Hash, PartialEq)]
+struct QueryKey {
+    scope: ScopeKey,
+    client: NetworkAddress,
+    server: NetworkAddress,
+    client_port: u16,
+    server_port: u16,
+    id: u16,
+    questions: Vec<(Vec<u8>, u16, u16)>,
+}
+
+struct PendingAddress {
+    query: u64,
+    response: u64,
+    record: usize,
+    requester: NetworkAddress,
+    // These two bits bound followups to the first observation in each client category
+    same_seen: bool,
+    other_seen: bool,
+}
+
+pub struct DnsTracker {
+    pub(in crate::forensics) observations: Vec<DnsObservation>,
+    pub(in crate::forensics) matches: Vec<DnsResponseMatch>,
+    pub(in crate::forensics) uses: Vec<DnsAddressUse>,
+    pending: HashMap<QueryKey, Vec<u64>>,
+    addresses: HashMap<(ScopeKey, NetworkAddress), Vec<PendingAddress>>,
+    max_messages: usize,
+    pub(in crate::forensics) candidates_seen: u64,
+    pub(in crate::forensics) messages_parsed: u64,
+}
+
+impl DnsTracker {
+    pub fn new(max_messages: usize) -> Self {
+        Self {
+            observations: Vec::new(),
+            matches: Vec::new(),
+            uses: Vec::new(),
+            pending: HashMap::new(),
+            addresses: HashMap::new(),
+            max_messages,
+            candidates_seen: 0,
+            messages_parsed: 0,
+        }
+    }
+
+    pub fn count(&mut self, decoding: &DnsDecoding) {
+        self.candidates_seen += 1;
+        self.messages_parsed += u64::from(matches!(decoding, DnsDecoding::Decoded { .. }));
+    }
+
+    pub const fn record_count(&self) -> usize {
+        self.observations.len() + self.matches.len() + self.uses.len()
+    }
+}
 
 impl ForensicTracker {
     pub(in crate::forensics) fn dns_observe(
