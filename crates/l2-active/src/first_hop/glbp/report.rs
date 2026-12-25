@@ -1,6 +1,6 @@
 //! Bounded GLBP claims and their capture provenance
 
-use std::{fmt, net::Ipv4Addr};
+use std::net::Ipv4Addr;
 
 use l2_capture::CapturedFrame;
 use l2_codecs::GlbpHello;
@@ -42,15 +42,10 @@ pub struct GlbpObservation {
     pub(super) claim: GlbpClaim,
 }
 
-impl fmt::Debug for GlbpObservation {
-    fn fmt(&self, output: &mut fmt::Formatter<'_>) -> fmt::Result {
-        output
-            .debug_struct("GlbpObservation")
-            .field("claim", &self.claim)
-            .field("captured_len", &self.frame.captured_len())
-            .finish_non_exhaustive()
-    }
-}
+impl_redacted_debug!(GlbpObservation, |s| {
+    "claim" => s.claim,
+    "captured_len" => s.frame.captured_len(),
+});
 
 impl GlbpObservation {
     /// Borrow the exact captured frame
@@ -74,17 +69,12 @@ pub struct GlbpReport {
     pub(super) summary: RunSummary,
 }
 
-impl fmt::Debug for GlbpReport {
-    fn fmt(&self, output: &mut fmt::Formatter<'_>) -> fmt::Result {
-        output
-            .debug_struct("GlbpReport")
-            .field("observations", &self.observations)
-            .field("malformed_packets", &self.malformed_packets)
-            .field("unmatched_packets", &self.unmatched_packets)
-            .field("stop_reason", &self.summary.stop_reason())
-            .finish_non_exhaustive()
-    }
-}
+impl_redacted_debug!(GlbpReport, |s| {
+    "observations" => s.observations,
+    "malformed_packets" => s.malformed_packets,
+    "unmatched_packets" => s.unmatched_packets,
+    "stop_reason" => s.summary.stop_reason(),
+});
 
 impl GlbpReport {
     /// Borrow valid packet-backed peer claims in capture order

@@ -1,9 +1,6 @@
 //! Decoded RFC 5171 UDLD types, peer claims, and assessment reports
 
-use std::{
-    fmt,
-    num::{NonZeroU8, NonZeroU32},
-};
+use std::num::{NonZeroU8, NonZeroU32};
 
 use l2_capture::CapturedFrame;
 use l2_core::MacAddress;
@@ -153,15 +150,10 @@ pub struct UdldObservation {
     pub(super) claim: UdldClaim,
 }
 
-impl fmt::Debug for UdldObservation {
-    fn fmt(&self, output: &mut fmt::Formatter<'_>) -> fmt::Result {
-        output
-            .debug_struct("UdldObservation")
-            .field("claim", &self.claim)
-            .field("captured_len", &self.frame.captured_len())
-            .finish_non_exhaustive()
-    }
-}
+impl_redacted_debug!(UdldObservation, |s| {
+    "claim" => s.claim,
+    "captured_len" => s.frame.captured_len(),
+});
 
 impl UdldObservation {
     /// Borrow the decoded peer claim

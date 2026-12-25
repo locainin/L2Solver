@@ -1,6 +1,6 @@
 //! Validate one link-local IPv6 source and prepare a `DHCPv6` Solicit frame
 
-use std::{fmt, net::Ipv6Addr};
+use std::{fmt, net::Ipv6Addr, sync::Arc};
 
 use l2_core::MacAddress;
 
@@ -57,7 +57,7 @@ pub struct Dhcpv6Probe {
     pub(super) source_mac: MacAddress,
     pub(super) source_ip: Ipv6Addr,
     pub(super) transaction: [u8; 3],
-    pub(super) expected: Option<Vec<MacAddress>>,
+    pub(super) expected: Option<Arc<[MacAddress]>>,
     pub(super) limits: Limits,
     frame: [u8; wire::SOLICIT_FRAME_LEN],
 }
@@ -91,7 +91,7 @@ impl Dhcpv6Probe {
             source_mac,
             source_ip,
             transaction,
-            expected,
+            expected: expected.map(Arc::from),
             limits,
             frame,
         })

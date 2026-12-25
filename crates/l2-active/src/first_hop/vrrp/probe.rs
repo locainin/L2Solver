@@ -203,16 +203,13 @@ impl VrrpV3Probe {
             Family::Ipv4 { addresses, .. } => addresses.len(),
             Family::Ipv6 { addresses, .. } => addresses.len(),
         };
-        let gaps = u32::from(repetitions.get().saturating_sub(1));
         if count == 0
             || count > MAX_ADDRESSES
             || interval_centiseconds.get() > 0x0fff
             || repetitions.get() > MAX_SENDS
             || send_interval < Duration::from_millis(10)
             || !send_interval.subsec_nanos().is_multiple_of(1_000_000)
-            || send_interval
-                .checked_mul(gaps)
-                .is_none_or(|needed| needed >= limits.timeout())
+            || !crate::wire::fits_burst_timeout(repetitions.get(), send_interval, limits.timeout())
         {
             return Err(VrrpProbeError::InvalidProfile);
         }
@@ -439,16 +436,23 @@ fn peer_v4(frame: &EthernetFrame<'_>, vrid: NonZeroU8, local: Ipv4Addr) -> bool 
     if frame.field != FrameField::EtherType(0x0800)
         || frame.destination != IPV4_DESTINATION_MAC
         || !frame.vlan_tags.is_empty()
+        || MacAddress::new(frame.source).is_err()
     {
         return false;
     }
     let Ok(ip) = Ipv4Packet::new_checked(frame.payload) else {
         return false;
     };
-    ip.hop_limit() == 255
+    let reserved_flag = frame.payload.get(6).is_none_or(|byte| byte & 0x80 != 0);
+    ip.version() == 4
+        && !reserved_flag
+        && !ip.more_frags()
+        && ip.frag_offset() == 0
+        && ip.hop_limit() == 255
         && ip.next_header() == IpProtocol::Unknown(VRRP_PROTOCOL)
         && ip.dst_addr() == IPV4_DESTINATION
         && ip.src_addr() != local
+        && crate::validate_ipv4_target(ip.src_addr()).is_ok()
         && ip.verify_checksum()
         // Pre-filter VRID and decode header without allocating the address list
         && ip.payload().get(1) == Some(&vrid.get())
@@ -465,13 +469,15 @@ fn peer_v6(frame: &EthernetFrame<'_>, vrid: NonZeroU8, local: Ipv6Addr) -> bool 
     if frame.field != FrameField::EtherType(0x86dd)
         || frame.destination != IPV6_DESTINATION_MAC
         || !frame.vlan_tags.is_empty()
+        || MacAddress::new(frame.source).is_err()
     {
         return false;
     }
     let Ok(ip) = Ipv6Packet::new_checked(frame.payload) else {
         return false;
     };
-    ip.hop_limit() == 255
+    ip.version() == 6
+        && ip.hop_limit() == 255
         && ip.next_header() == IpProtocol::Unknown(VRRP_PROTOCOL)
         && ip.dst_addr() == IPV6_DESTINATION
         && ip.src_addr() != local
@@ -492,10 +498,4 @@ fn peer_v6(frame: &EthernetFrame<'_>, vrid: NonZeroU8, local: Ipv6Addr) -> bool 
         })
 }
 
-fn unique<T: Eq>(values: &[T]) -> bool {
-    values.iter().enumerate().all(|(index, value)| {
-        values
-            .get(index + 1..)
-            .is_none_or(|rest| !rest.contains(value))
-    })
-}
+use crate::wire::unique;

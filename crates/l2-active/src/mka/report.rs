@@ -1,7 +1,5 @@
 //! Structurally checked MKA posture observations and report types
 
-use std::fmt;
-
 use l2_capture::CapturedFrame;
 use l2_core::MacAddress;
 
@@ -107,16 +105,11 @@ pub struct MkaObservation {
     pub(super) posture: MkaPosture,
 }
 
-impl fmt::Debug for MkaObservation {
-    fn fmt(&self, output: &mut fmt::Formatter<'_>) -> fmt::Result {
-        output
-            .debug_struct("MkaObservation")
-            .field("source", &self.source)
-            .field("posture", &self.posture)
-            .field("captured_len", &self.frame.captured_len())
-            .finish_non_exhaustive()
-    }
-}
+impl_redacted_debug!(MkaObservation, |s| {
+    "source" => s.source,
+    "posture" => s.posture,
+    "captured_len" => s.frame.captured_len(),
+});
 
 impl MkaObservation {
     /// Return the unauthenticated Ethernet source claim

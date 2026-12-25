@@ -482,15 +482,20 @@ impl DhcpRogueServerProbe {
         cancelled: &AtomicBool,
         deadline: Instant,
     ) -> Result<(RunSummary, Option<CapturedFrame>), RunError> {
+        // Refuse to proceed with an unbounded Request phase when pre-send accounting is unavailable
+        let Some(offer_pre_send) = offer.pre_send_usage() else {
+            return Ok((
+                session::exhausted_listen(link, crate::StopReason::AccountingUnavailable),
+                None,
+            ));
+        };
         // Carry the remaining shared capture budget into the Request phase instead of resetting Limits
-        let used_packets = discovery.received_packets().saturating_add(
-            offer
-                .pre_send_usage()
-                .map_or(0, crate::PreSendUsage::packets),
-        );
+        let used_packets = discovery
+            .received_packets()
+            .saturating_add(offer_pre_send.packets());
         let used_bytes = discovery
             .received_bytes()
-            .saturating_add(offer.pre_send_usage().map_or(0, crate::PreSendUsage::bytes));
+            .saturating_add(offer_pre_send.bytes());
         let remaining_packets = self
             .limits
             .max_received_packets()

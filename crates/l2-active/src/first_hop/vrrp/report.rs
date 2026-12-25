@@ -1,6 +1,6 @@
 //! Captured VRRP candidates and their bounded interpretation
 
-use std::{fmt, net::Ipv4Addr, num::NonZeroU8, ops::Range};
+use std::{net::Ipv4Addr, num::NonZeroU8, ops::Range};
 
 use l2_capture::CapturedFrame;
 use l2_core::MacAddress;
@@ -114,15 +114,10 @@ pub struct VrrpObservation {
     pub(super) evidence: VrrpEvidence,
 }
 
-impl fmt::Debug for VrrpObservation {
-    fn fmt(&self, output: &mut fmt::Formatter<'_>) -> fmt::Result {
-        output
-            .debug_struct("VrrpObservation")
-            .field("evidence", &self.evidence)
-            .field("captured_len", &self.frame.captured_len())
-            .finish_non_exhaustive()
-    }
-}
+impl_redacted_debug!(VrrpObservation, |s| {
+    "evidence" => s.evidence,
+    "captured_len" => s.frame.captured_len(),
+});
 
 impl VrrpObservation {
     /// Borrow the actual captured frame, including any unverified padding
@@ -160,21 +155,12 @@ pub struct VrrpReport {
 }
 
 // Backend errors may include attacker-controlled or sensitive text
-impl fmt::Debug for VrrpReport {
-    fn fmt(&self, output: &mut fmt::Formatter<'_>) -> fmt::Result {
-        output
-            .debug_struct("VrrpReport")
-            .field("status", &self.status())
-            .field("observations", &self.observations)
-            .field("unrelated_packets", &self.unrelated_packets)
-            .field("stop_reason", &self.summary.stop_reason())
-            .field("received_packets", &self.summary.received_packets())
-            .field("received_bytes", &self.summary.received_bytes())
-            .field("capture_loss", &self.summary.capture_loss())
-            .field("capture_backlog", &self.summary.capture_backlog())
-            .finish_non_exhaustive()
-    }
-}
+impl_redacted_report_debug!(VrrpReport, |s| {
+    "status" => s.status(),
+    "observations" => s.observations,
+    "unrelated_packets" => s.unrelated_packets,
+    "capture_backlog" => s.summary.capture_backlog(),
+});
 
 impl VrrpReport {
     /// Classify observations without treating silence as evidence of absence

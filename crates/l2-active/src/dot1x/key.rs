@@ -8,7 +8,7 @@ use l2_core::{EthernetFrame, FrameField};
 
 use crate::{ActiveLink, Limits, RunError, RunSummary, session};
 
-const PAE_GROUP: [u8; 6] = [0x01, 0x80, 0xc2, 0, 0, 0x03];
+use crate::wire::PAE_GROUP;
 const KEY_DESCRIPTOR_FIXED_LEN: usize = 95;
 const NONCE_LEN: usize = 32;
 const MIC_OFFSET: usize = 77;
@@ -449,17 +449,12 @@ pub struct EapolKeyCapture {
     summary: RunSummary,
 }
 
-impl fmt::Debug for EapolKeyCapture {
-    fn fmt(&self, output: &mut fmt::Formatter<'_>) -> fmt::Result {
-        output
-            .debug_struct("EapolKeyCapture")
-            .field("frame", &self.frame)
-            .field("rejected_frames", &self.rejected_frames)
-            .field("stop_reason", &self.summary.stop_reason())
-            .field("received_packets", &self.summary.received_packets())
-            .finish_non_exhaustive()
-    }
-}
+impl_redacted_debug!(EapolKeyCapture, |s| {
+    "frame" => s.frame,
+    "rejected_frames" => s.rejected_frames,
+    "stop_reason" => s.summary.stop_reason(),
+    "received_packets" => s.summary.received_packets(),
+});
 
 impl EapolKeyCapture {
     /// Borrow the first admitted key frame
@@ -499,20 +494,15 @@ pub struct EapolKeyRelayProbe {
     limits: Limits,
 }
 
-impl fmt::Debug for EapolKeyRelayProbe {
-    fn fmt(&self, output: &mut fmt::Formatter<'_>) -> fmt::Result {
-        output
-            .debug_struct("EapolKeyRelayProbe")
-            .field("authenticator", &self.authenticator)
-            .field("supplicant", &self.supplicant)
-            .field("direction", &self.direction)
-            .field("posture", &self.posture)
-            .field("eapol_len", &self.eapol.len())
-            .field("frame_len", &self.frame.len())
-            .field("limits", &self.limits)
-            .finish_non_exhaustive()
-    }
-}
+impl_redacted_debug!(EapolKeyRelayProbe, |s| {
+    "authenticator" => s.authenticator,
+    "supplicant" => s.supplicant,
+    "direction" => s.direction,
+    "posture" => s.posture,
+    "eapol_len" => s.eapol.len(),
+    "frame_len" => s.frame.len(),
+    "limits" => s.limits,
+});
 
 impl EapolKeyRelayProbe {
     /// Reconstruct one exact peer-directed frame from typed peer roles and declared EAPOL bytes
@@ -643,21 +633,16 @@ pub struct EapolKeyRelay {
     last_eapol: Vec<u8>,
 }
 
-impl fmt::Debug for EapolKeyRelay {
-    fn fmt(&self, output: &mut fmt::Formatter<'_>) -> fmt::Result {
-        output
-            .debug_struct("EapolKeyRelay")
-            .field("authenticator", &self.authenticator)
-            .field("supplicant", &self.supplicant)
-            .field("max_frames", &self.max_frames)
-            .field("accepted_frames", &self.accepted_frames)
-            .field("retransmissions", &self.retransmissions)
-            .field("last_direction", &self.last_direction)
-            .field("last_replay", &self.last_replay)
-            .field("last_eapol_len", &self.last_eapol.len())
-            .finish_non_exhaustive()
-    }
-}
+impl_redacted_debug!(EapolKeyRelay, |s| {
+    "authenticator" => s.authenticator,
+    "supplicant" => s.supplicant,
+    "max_frames" => s.max_frames,
+    "accepted_frames" => s.accepted_frames,
+    "retransmissions" => s.retransmissions,
+    "last_direction" => s.last_direction,
+    "last_replay" => s.last_replay,
+    "last_eapol_len" => s.last_eapol.len(),
+});
 
 impl EapolKeyRelay {
     /// Prepare a finite relay between exactly two distinct peer identities
@@ -730,6 +715,7 @@ impl EapolKeyRelay {
             return Err(EapolKeyError::WrongDestination);
         }
         let replay = posture.replay_counter();
+        let mut is_retransmission = false;
         if let Some(previous) = self.last_replay {
             if replay < previous {
                 return Err(EapolKeyError::ReplayRegression {
@@ -741,7 +727,7 @@ impl EapolKeyRelay {
                 if replay != previous || eapol != self.last_eapol.as_slice() {
                     return Err(EapolKeyError::DirectionSequence);
                 }
-                self.retransmissions = self.retransmissions.saturating_add(1);
+                is_retransmission = true;
             } else if direction == EapolKeyRelayDirection::SupplicantToAuthenticator
                 && replay != previous
             {
@@ -751,6 +737,9 @@ impl EapolKeyRelay {
             return Err(EapolKeyError::DirectionSequence);
         }
         let frame = encode_peer_frame(source, destination, eapol)?;
+        if is_retransmission {
+            self.retransmissions = self.retransmissions.saturating_add(1);
+        }
         self.accepted_frames = self.accepted_frames.saturating_add(1);
         self.last_direction = Some(direction);
         self.last_replay = Some(replay);

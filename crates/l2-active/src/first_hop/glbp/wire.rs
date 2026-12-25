@@ -39,16 +39,18 @@ pub(super) fn classify(bytes: &[u8], selected_group: Option<u16>) -> Candidate {
     if ip.version() != 4 || ip.next_header() != IpProtocol::Udp || ip.dst_addr() != DESTINATION_IP {
         return Candidate::Unmatched;
     }
-    // Separate GLBP (UDP/3222) from unrelated 224.0.0.102 traffic such as HSRPv2 (UDP/1985)
-    if !ip.more_frags() && ip.frag_offset() == 0 {
-        let Ok(udp) = UdpPacket::new_checked(ip.payload()) else {
-            return Candidate::Malformed;
-        };
-        if udp.src_port() != PORT || udp.dst_port() != PORT {
-            return Candidate::Unmatched;
-        }
+    // Fragmented datagrams cannot be authenticated as GLBP and are malformed directly
+    if ip.more_frags() || ip.frag_offset() != 0 {
+        return Candidate::Malformed;
     }
-    match decode_claim(&frame, &ip) {
+    // Parse UDP once to separate GLBP (UDP/3222) from unrelated 224.0.0.102 traffic (e.g. HSRPv2)
+    let Ok(udp) = UdpPacket::new_checked(ip.payload()) else {
+        return Candidate::Malformed;
+    };
+    if udp.src_port() != PORT || udp.dst_port() != PORT {
+        return Candidate::Unmatched;
+    }
+    match decode_claim(&frame, &ip, &udp) {
         Some(claim) if selected_group.is_some_and(|group| claim.hello.group != group) => {
             Candidate::Unmatched
         }
@@ -57,21 +59,17 @@ pub(super) fn classify(bytes: &[u8], selected_group: Option<u16>) -> Candidate {
     }
 }
 
-fn decode_claim(frame: &EthernetFrame<'_>, ip: &Ipv4Packet<&[u8]>) -> Option<GlbpClaim> {
+fn decode_claim(
+    frame: &EthernetFrame<'_>,
+    ip: &Ipv4Packet<&[u8]>,
+    udp: &UdpPacket<&[u8]>,
+) -> Option<GlbpClaim> {
     let source_mac = MacAddress::new(frame.source).ok()?;
-    // Reject fragmented, non-link-local TTL, or reserved-flag datagrams directly
+    // Reject non-link-local TTL or reserved-flag datagrams directly
     if ip.hop_limit() != 255
-        || ip.more_frags()
-        || ip.frag_offset() != 0
         || frame.payload.get(6).is_none_or(|flags| flags & 0x80 != 0)
         || !ip.verify_checksum()
         || crate::validate_ipv4_target(ip.src_addr()).is_err()
-    {
-        return None;
-    }
-    let udp = UdpPacket::new_checked(ip.payload()).ok()?;
-    if udp.src_port() != PORT
-        || udp.dst_port() != PORT
         || usize::from(udp.len()) != ip.payload().len()
         || udp.checksum() == 0
         || !udp.verify_checksum(

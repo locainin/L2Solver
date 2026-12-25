@@ -1,6 +1,6 @@
 //! `DHCPv6` Advertise observations and server allowlist comparison
 
-use std::net::Ipv6Addr;
+use std::{net::Ipv6Addr, sync::Arc};
 
 use l2_capture::CapturedFrame;
 use l2_core::MacAddress;
@@ -51,7 +51,7 @@ pub enum Dhcpv6Status {
 /// Bounded result of one `DHCPv6` Solicit probe
 #[derive(Debug)]
 pub struct Dhcpv6Report {
-    pub(super) expected: Option<Vec<MacAddress>>,
+    pub(super) expected: Option<Arc<[MacAddress]>>,
     pub(super) observations: Vec<Dhcpv6Observation>,
     pub(super) unmatched_packets: u32,
     pub(super) summary: RunSummary,

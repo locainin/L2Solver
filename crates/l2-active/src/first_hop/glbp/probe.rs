@@ -194,11 +194,7 @@ impl GlbpProbe {
             return Err(GlbpProbeError::InvalidProfile);
         }
         let interval = Duration::from_millis(u64::from(profile.hello_millis));
-        let gaps = u32::from(repetitions.get().saturating_sub(1));
-        if interval
-            .checked_mul(gaps)
-            .is_none_or(|required| required >= limits.timeout())
-        {
+        if !crate::wire::fits_burst_timeout(repetitions.get(), interval, limits.timeout()) {
             return Err(GlbpProbeError::InvalidSchedule);
         }
         let frame = wire::encode(source_mac, source_ip, profile)?;

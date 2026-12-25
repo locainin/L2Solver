@@ -1,7 +1,7 @@
 //! Exact observed BPDU candidates and capture quality
 
 use l2_capture::CapturedFrame;
-use l2_codecs::{StpError, StpFrame};
+use l2_codecs::{BridgeId, PortId, StpError, StpFrame};
 use l2_core::DecodeError;
 
 use crate::RunSummary;
@@ -30,11 +30,20 @@ pub enum StpEvidence {
     Unsupported(StpError),
 }
 
+#[derive(Clone, Copy, Debug)]
+pub(super) struct SenderRootClaim {
+    pub(super) source: [u8; 6],
+    pub(super) bridge: BridgeId,
+    pub(super) port: PortId,
+    pub(super) root: BridgeId,
+}
+
 /// One distinct candidate and its original capture metadata
 #[derive(Debug)]
 pub struct StpObservation {
     pub(super) frame: CapturedFrame,
     pub(super) evidence: StpEvidence,
+    pub(super) sender_root: Option<SenderRootClaim>,
 }
 
 impl StpObservation {
@@ -87,29 +96,22 @@ impl StpReport {
     /// a topology change or identifying the cause
     #[must_use]
     pub fn has_sender_root_changes(&self) -> bool {
-        // Decode each observation once and detect root conflicts per (source, bridge, port)
-        let mut seen = Vec::with_capacity(self.observations.len());
+        // Use root claims cached during classification instead of re-decoding each frame
+        let mut seen: Vec<SenderRootClaim> = Vec::with_capacity(self.observations.len());
         for current in &self.observations {
-            let Some(decoded) = current.decoded() else {
+            let Some(claim) = current.sender_root else {
                 continue;
             };
-            let (Some(root), Some(bridge), Some(port)) =
-                (decoded.root, decoded.bridge, decoded.port)
-            else {
-                continue;
-            };
-            let Some(source) = current.frame.bytes().get(6..12) else {
-                continue;
-            };
-            if let Some((_, _, _, prior_root)) = seen
-                .iter()
-                .find(|(s, b, p, _)| *s == source && *b == bridge && *p == port)
-            {
-                if *prior_root != root {
+            if let Some(prior) = seen.iter().find(|prior| {
+                prior.source == claim.source
+                    && prior.bridge == claim.bridge
+                    && prior.port == claim.port
+            }) {
+                if prior.root != claim.root {
                     return true;
                 }
             } else {
-                seen.push((source, bridge, port, root));
+                seen.push(claim);
             }
         }
         false

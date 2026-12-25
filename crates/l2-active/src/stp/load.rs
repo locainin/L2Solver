@@ -175,8 +175,12 @@ impl StpLoadProbe {
             deadline,
             MAX_OBSERVATIONS,
             |frame, _| {
-                wire::classify(&frame).map_or(CollectAction::Unmatched, |evidence| {
-                    CollectAction::Retain(StpObservation { frame, evidence })
+                wire::classify(&frame).map_or(CollectAction::Unmatched, |classified| {
+                    CollectAction::Retain(StpObservation {
+                        frame,
+                        evidence: classified.evidence,
+                        sender_root: classified.sender_root,
+                    })
                 })
             },
         )?;

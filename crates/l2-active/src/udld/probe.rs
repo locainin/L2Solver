@@ -311,9 +311,7 @@ fn validate_schedule(
             .get()
             .checked_add(u32::from(repetitions.get().saturating_sub(1)))
             .is_none()
-        || interval
-            .checked_mul(u32::from(repetitions.get().saturating_sub(1)))
-            .is_none_or(|required| required >= limits.timeout())
+        || !crate::wire::fits_burst_timeout(repetitions.get(), interval, limits.timeout())
     {
         return Err(UdldError::InvalidSchedule);
     }

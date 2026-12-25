@@ -82,6 +82,80 @@ impl std::error::Error for MplsProbeError {
     }
 }
 
+/// Forward common Ethernet/MPLS/IPv4/limit accessors and bounded session runners to `self.base`
+macro_rules! impl_mpls_base_methods {
+    ($ty:ty) => {
+        impl $ty {
+            /// Return the selected Ethernet source
+            #[must_use]
+            pub const fn source_mac(&self) -> MacAddress {
+                self.base.source_mac
+            }
+
+            /// Return the selected unicast Ethernet destination
+            #[must_use]
+            pub const fn destination_mac(&self) -> MacAddress {
+                self.base.destination_mac
+            }
+
+            /// Borrow the label stack in wire order
+            #[must_use]
+            pub fn labels(&self) -> &[u32] {
+                self.base.labels()
+            }
+
+            /// Return the inner IPv4 source
+            #[must_use]
+            pub const fn source_ip(&self) -> Ipv4Addr {
+                self.base.source_ip
+            }
+
+            /// Return the inner IPv4 destination
+            #[must_use]
+            pub const fn destination_ip(&self) -> Ipv4Addr {
+                self.base.destination_ip
+            }
+
+            /// Return the admitted limits
+            #[must_use]
+            pub const fn limits(&self) -> Limits {
+                self.base.limits
+            }
+
+            /// Borrow the exact FCS-free Ethernet frame
+            #[must_use]
+            pub fn frame(&self) -> &[u8] {
+                &self.base.frame
+            }
+
+            /// Send the exact frame once and collect scoped MPLS responses
+            ///
+            /// # Errors
+            /// Returns an allocation or deadline error before the operation begins
+            pub fn run(
+                &self,
+                link: &mut impl ActiveLink,
+                cancelled: &AtomicBool,
+            ) -> Result<MplsReport, RunError> {
+                self.run_until(link, cancelled, deadline_for(self.base.limits)?)
+            }
+
+            /// Run under a shared absolute deadline
+            ///
+            /// # Errors
+            /// Returns an allocation or deadline error before the operation begins
+            pub fn run_until(
+                &self,
+                link: &mut impl ActiveLink,
+                cancelled: &AtomicBool,
+                deadline: Instant,
+            ) -> Result<MplsReport, RunError> {
+                self.base.run_until(link, cancelled, deadline)
+            }
+        }
+    };
+}
+
 /// One authenticated UDP payload beneath one or two MPLS labels
 #[derive(Clone, Debug)]
 pub struct MplsUdpProbe {
@@ -113,7 +187,7 @@ impl MplsUdpProbe {
         key: &SessionKey,
         limits: Limits,
     ) -> Result<Self, MplsProbeError> {
-        validate_addresses(source_ip, destination_ip)?;
+        validate_endpoints(source_mac, destination_mac, source_ip, destination_ip)?;
         let payload = l2_canary::encode(canary, key).map_err(MplsProbeError::Key)?;
         Self::build(
             source_mac,
@@ -126,6 +200,7 @@ impl MplsUdpProbe {
             canary.identity(),
             payload,
             limits,
+            false,
         )
     }
 
@@ -153,7 +228,7 @@ impl MplsUdpProbe {
         payload: [u8; l2_canary::WIRE_LEN],
         limits: Limits,
     ) -> Result<Self, MplsProbeError> {
-        validate_addresses(source_ip, destination_ip)?;
+        validate_endpoints(source_mac, destination_mac, source_ip, destination_ip)?;
         if !valid_canary_payload(&payload, canary_identity) {
             return Err(MplsProbeError::InvalidPayload);
         }
@@ -168,6 +243,7 @@ impl MplsUdpProbe {
             canary_identity,
             payload,
             limits,
+            false,
         )
     }
 
@@ -186,14 +262,16 @@ impl MplsUdpProbe {
         canary_identity: CanaryIdentity,
         payload: [u8; l2_canary::WIRE_LEN],
         limits: Limits,
+        check_endpoints: bool,
     ) -> Result<Self, MplsProbeError> {
-        let base = MplsProbeBase::new(
+        let base = MplsProbeBase::new_inner(
             source_mac,
             destination_mac,
             labels,
             source_ip,
             destination_ip,
             limits,
+            check_endpoints,
             |label_values| {
                 encode_udp(
                     source_mac,
@@ -214,36 +292,6 @@ impl MplsUdpProbe {
             canary_identity,
             payload,
         })
-    }
-
-    /// Return the selected Ethernet source
-    #[must_use]
-    pub const fn source_mac(&self) -> MacAddress {
-        self.base.source_mac
-    }
-
-    /// Return the selected unicast Ethernet destination
-    #[must_use]
-    pub const fn destination_mac(&self) -> MacAddress {
-        self.base.destination_mac
-    }
-
-    /// Borrow the one- or two-entry label stack in wire order
-    #[must_use]
-    pub fn labels(&self) -> &[u32] {
-        self.base.labels()
-    }
-
-    /// Return the inner IPv4 source
-    #[must_use]
-    pub const fn source_ip(&self) -> Ipv4Addr {
-        self.base.source_ip
-    }
-
-    /// Return the inner IPv4 destination
-    #[must_use]
-    pub const fn destination_ip(&self) -> Ipv4Addr {
-        self.base.destination_ip
     }
 
     /// Return the inner UDP source port
@@ -269,44 +317,9 @@ impl MplsUdpProbe {
     pub const fn payload(&self) -> &[u8; l2_canary::WIRE_LEN] {
         &self.payload
     }
-
-    /// Return the admitted limits
-    #[must_use]
-    pub const fn limits(&self) -> Limits {
-        self.base.limits
-    }
-
-    /// Borrow the exact FCS-free Ethernet frame
-    #[must_use]
-    pub fn frame(&self) -> &[u8] {
-        &self.base.frame
-    }
-
-    /// Send the exact frame once and collect scoped MPLS responses
-    ///
-    /// # Errors
-    /// Returns an allocation or deadline error before the operation begins
-    pub fn run(
-        &self,
-        link: &mut impl ActiveLink,
-        cancelled: &AtomicBool,
-    ) -> Result<MplsReport, RunError> {
-        self.run_until(link, cancelled, deadline_for(self.base.limits)?)
-    }
-
-    /// Run under a shared absolute deadline
-    ///
-    /// # Errors
-    /// Returns an allocation or deadline error before the operation begins
-    pub fn run_until(
-        &self,
-        link: &mut impl ActiveLink,
-        cancelled: &AtomicBool,
-        deadline: Instant,
-    ) -> Result<MplsReport, RunError> {
-        self.base.run_until(link, cancelled, deadline)
-    }
 }
+
+impl_mpls_base_methods!(MplsUdpProbe);
 
 #[derive(Clone, Debug)]
 struct MplsProbeBase {
@@ -330,7 +343,35 @@ impl MplsProbeBase {
         limits: Limits,
         encode_transport: impl FnOnce(&[u32]) -> Result<Vec<u8>, MplsProbeError>,
     ) -> Result<Self, MplsProbeError> {
-        validate_addresses(source_ip, destination_ip)?;
+        Self::new_inner(
+            source_mac,
+            destination_mac,
+            labels,
+            source_ip,
+            destination_ip,
+            limits,
+            true,
+            encode_transport,
+        )
+    }
+
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "shared MPLS base constructor keeps endpoint validation and encoder explicit"
+    )]
+    fn new_inner(
+        source_mac: MacAddress,
+        destination_mac: MacAddress,
+        labels: MplsProbeLabels,
+        source_ip: Ipv4Addr,
+        destination_ip: Ipv4Addr,
+        limits: Limits,
+        check_endpoints: bool,
+        encode_transport: impl FnOnce(&[u32]) -> Result<Vec<u8>, MplsProbeError>,
+    ) -> Result<Self, MplsProbeError> {
+        if check_endpoints {
+            validate_endpoints(source_mac, destination_mac, source_ip, destination_ip)?;
+        }
         let (labels, label_count) = label_values(labels)?;
         let label_slice = labels
             .get(..usize::from(label_count))
@@ -446,36 +487,6 @@ impl MplsTcpSynProbe {
         })
     }
 
-    /// Return the selected Ethernet source
-    #[must_use]
-    pub const fn source_mac(&self) -> MacAddress {
-        self.base.source_mac
-    }
-
-    /// Return the selected unicast Ethernet destination
-    #[must_use]
-    pub const fn destination_mac(&self) -> MacAddress {
-        self.base.destination_mac
-    }
-
-    /// Borrow the label stack in wire order
-    #[must_use]
-    pub fn labels(&self) -> &[u32] {
-        self.base.labels()
-    }
-
-    /// Return the inner IPv4 source
-    #[must_use]
-    pub const fn source_ip(&self) -> Ipv4Addr {
-        self.base.source_ip
-    }
-
-    /// Return the inner IPv4 destination
-    #[must_use]
-    pub const fn destination_ip(&self) -> Ipv4Addr {
-        self.base.destination_ip
-    }
-
     /// Return the TCP source port
     #[must_use]
     pub const fn source_port(&self) -> NonZeroU16 {
@@ -493,44 +504,9 @@ impl MplsTcpSynProbe {
     pub const fn sequence(&self) -> u32 {
         self.sequence
     }
-
-    /// Return the admitted limits
-    #[must_use]
-    pub const fn limits(&self) -> Limits {
-        self.base.limits
-    }
-
-    /// Borrow the exact FCS-free Ethernet frame
-    #[must_use]
-    pub fn frame(&self) -> &[u8] {
-        &self.base.frame
-    }
-
-    /// Send the exact frame once and collect scoped MPLS responses
-    ///
-    /// # Errors
-    /// Returns an allocation or deadline error before the operation begins
-    pub fn run(
-        &self,
-        link: &mut impl ActiveLink,
-        cancelled: &AtomicBool,
-    ) -> Result<MplsReport, RunError> {
-        self.run_until(link, cancelled, deadline_for(self.base.limits)?)
-    }
-
-    /// Run under a shared absolute deadline
-    ///
-    /// # Errors
-    /// Returns an allocation or deadline error before the operation begins
-    pub fn run_until(
-        &self,
-        link: &mut impl ActiveLink,
-        cancelled: &AtomicBool,
-        deadline: Instant,
-    ) -> Result<MplsReport, RunError> {
-        self.base.run_until(link, cancelled, deadline)
-    }
 }
+
+impl_mpls_base_methods!(MplsTcpSynProbe);
 
 /// One minimal IPv4 ICMP Echo Request beneath one or two MPLS labels
 #[derive(Clone, Debug)]
@@ -585,36 +561,6 @@ impl MplsIcmpEchoProbe {
         })
     }
 
-    /// Return the selected Ethernet source
-    #[must_use]
-    pub const fn source_mac(&self) -> MacAddress {
-        self.base.source_mac
-    }
-
-    /// Return the selected unicast Ethernet destination
-    #[must_use]
-    pub const fn destination_mac(&self) -> MacAddress {
-        self.base.destination_mac
-    }
-
-    /// Borrow the label stack in wire order
-    #[must_use]
-    pub fn labels(&self) -> &[u32] {
-        self.base.labels()
-    }
-
-    /// Return the inner IPv4 source
-    #[must_use]
-    pub const fn source_ip(&self) -> Ipv4Addr {
-        self.base.source_ip
-    }
-
-    /// Return the inner IPv4 destination
-    #[must_use]
-    pub const fn destination_ip(&self) -> Ipv4Addr {
-        self.base.destination_ip
-    }
-
     /// Return the ICMP Echo identifier
     #[must_use]
     pub const fn identifier(&self) -> u16 {
@@ -626,44 +572,9 @@ impl MplsIcmpEchoProbe {
     pub const fn sequence(&self) -> u16 {
         self.sequence
     }
-
-    /// Return the admitted limits
-    #[must_use]
-    pub const fn limits(&self) -> Limits {
-        self.base.limits
-    }
-
-    /// Borrow the exact FCS-free Ethernet frame
-    #[must_use]
-    pub fn frame(&self) -> &[u8] {
-        &self.base.frame
-    }
-
-    /// Send the exact frame once and collect scoped MPLS responses
-    ///
-    /// # Errors
-    /// Returns an allocation or deadline error before the operation begins
-    pub fn run(
-        &self,
-        link: &mut impl ActiveLink,
-        cancelled: &AtomicBool,
-    ) -> Result<MplsReport, RunError> {
-        self.run_until(link, cancelled, deadline_for(self.base.limits)?)
-    }
-
-    /// Run under a shared absolute deadline
-    ///
-    /// # Errors
-    /// Returns an allocation or deadline error before the operation begins
-    pub fn run_until(
-        &self,
-        link: &mut impl ActiveLink,
-        cancelled: &AtomicBool,
-        deadline: Instant,
-    ) -> Result<MplsReport, RunError> {
-        self.base.run_until(link, cancelled, deadline)
-    }
 }
+
+impl_mpls_base_methods!(MplsIcmpEchoProbe);
 
 fn label_values(labels: MplsProbeLabels) -> Result<([u32; 2], u8), MplsProbeError> {
     let (values, count) = match labels {
@@ -680,8 +591,14 @@ fn label_values(labels: MplsProbeLabels) -> Result<([u32; 2], u8), MplsProbeErro
     Ok((values, count))
 }
 
-fn validate_addresses(source_ip: Ipv4Addr, destination_ip: Ipv4Addr) -> Result<(), MplsProbeError> {
-    if source_ip == destination_ip
+fn validate_endpoints(
+    source_mac: MacAddress,
+    destination_mac: MacAddress,
+    source_ip: Ipv4Addr,
+    destination_ip: Ipv4Addr,
+) -> Result<(), MplsProbeError> {
+    if source_mac == destination_mac
+        || source_ip == destination_ip
         || crate::validate_ipv4_target(source_ip).is_err()
         || crate::validate_ipv4_target(destination_ip).is_err()
     {
@@ -810,7 +727,8 @@ fn encode_ipv4_mpls(
     let total = transport_offset
         .checked_add(transport.len())
         .ok_or(MplsProbeError::Length)?;
-    let mut frame = vec![0_u8; total];
+    // Pad short Ethernet frames (e.g. ICMP Echo and 1-label TCP SYN) to the 60-byte minimum
+    let mut frame = vec![0_u8; total.max(60)];
     write_ethernet_header(
         &mut frame,
         destination_mac.bytes(),
@@ -828,11 +746,13 @@ fn encode_ipv4_mpls(
             .copy_from_slice(&entry.to_be_bytes());
     }
     frame
-        .get_mut(transport_offset..)
+        .get_mut(transport_offset..total)
         .ok_or(MplsProbeError::Length)?
         .copy_from_slice(transport);
     fill_ipv4_header(
-        frame.get_mut(ip_offset..).ok_or(MplsProbeError::Length)?,
+        frame
+            .get_mut(ip_offset..total)
+            .ok_or(MplsProbeError::Length)?,
         source_ip,
         destination_ip,
         64,

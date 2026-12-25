@@ -221,6 +221,10 @@ pub fn run_sequence_until<'a>(
         return Ok(summary);
     }
     let total = u32::try_from(frames.len()).unwrap_or(u32::MAX);
+    if total == 0 {
+        record_quality(link, &mut summary);
+        return Ok(summary);
+    }
     summary.send_attempted = true;
     let mut pre_send_valid = false;
     for (index, frame) in frames.enumerate() {
@@ -277,6 +281,10 @@ pub fn run_cleanup_sequence_until(
     if Instant::now() >= stimulus_deadline {
         return Ok(summary);
     }
+    if stimuli.is_empty() {
+        record_quality(link, &mut summary);
+        return Ok(summary);
+    }
     summary.send_attempted = true;
     let mut interrupted = None;
     for (index, frame) in stimuli.iter().enumerate() {
@@ -318,8 +326,12 @@ pub fn run_cleanup_sequence_until(
             true,
         );
         summary.cleanup_transmitted = sent;
-        let _ = pre_send_accounted(link, limits, sent, &mut summary);
-        if sent && let Some(reason) = interrupted {
+        let cleanup_accounted = pre_send_accounted(link, limits, sent, &mut summary);
+        // Preserve cleanup accounting failures instead of masking them with an earlier interruption
+        if sent
+            && cleanup_accounted
+            && let Some(reason) = interrupted
+        {
             summary.stop_reason = reason;
         }
     }
@@ -508,6 +520,7 @@ pub fn send_only_until(
         summary.send_attempted = true;
         let sent = send_frame(link, frame, cancelled, deadline, &mut summary, false);
         let _ = pre_send_accounted(link, limits, sent, &mut summary);
+        record_quality(link, &mut summary);
     }
     Ok(summary)
 }

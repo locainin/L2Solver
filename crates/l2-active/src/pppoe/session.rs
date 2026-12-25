@@ -1,6 +1,6 @@
 //! Send one PADI and retain only PADO responses correlated by Host-Uniq
 
-use std::{sync::atomic::AtomicBool, time::Instant};
+use std::{sync::Arc, sync::atomic::AtomicBool, time::Instant};
 
 use crate::{
     ActiveLink, RunError,
@@ -19,8 +19,7 @@ impl PppoeDiscoveryProbe {
         link: &mut impl ActiveLink,
         cancelled: &AtomicBool,
     ) -> Result<PppoeDiscoveryReport, RunError> {
-        let deadline = session::deadline_for(self.limits)?;
-        self.run_until(link, cancelled, deadline)
+        self.run_until(link, cancelled, session::deadline_for(self.limits)?)
     }
 
     /// Run within an absolute deadline shared with interface and helper setup
@@ -33,17 +32,6 @@ impl PppoeDiscoveryProbe {
         cancelled: &AtomicBool,
         deadline: Instant,
     ) -> Result<PppoeDiscoveryReport, RunError> {
-        let expected = match &self.expected {
-            Some(list) => {
-                let mut cloned = Vec::new();
-                cloned
-                    .try_reserve_exact(list.len())
-                    .map_err(|_| RunError::Allocation)?;
-                cloned.extend_from_slice(list);
-                Some(cloned)
-            }
-            None => None,
-        };
         let collected = session::collect_single_until(
             link,
             self.frame(),
@@ -68,7 +56,7 @@ impl PppoeDiscoveryProbe {
             },
         )?;
         Ok(PppoeDiscoveryReport {
-            expected,
+            expected: self.expected.as_ref().map(Arc::clone),
             observations: collected.observations,
             unmatched_packets: collected.unmatched_packets,
             summary: collected.summary,

@@ -1,12 +1,13 @@
 //! Send one `DHCPv6` Solicit and retain correlated Advertise responses
 
-use std::{sync::atomic::AtomicBool, time::Instant};
+use std::{sync::Arc, sync::atomic::AtomicBool, time::Instant};
 
-use crate::{ActiveLink, RunError, session};
+use crate::{
+    ActiveLink, RunError,
+    session::{CollectAction, MAX_OBSERVATIONS, collect_single_until, deadline_for},
+};
 
 use super::{Dhcpv6Observation, Dhcpv6Probe, Dhcpv6Report, wire};
-
-const MAX_OBSERVATIONS: usize = 64;
 
 impl Dhcpv6Probe {
     /// Submit the prepared `DHCPv6` Solicit and collect correlated Advertise offers
@@ -18,8 +19,7 @@ impl Dhcpv6Probe {
         link: &mut impl ActiveLink,
         cancelled: &AtomicBool,
     ) -> Result<Dhcpv6Report, RunError> {
-        let deadline = session::deadline_for(self.limits)?;
-        self.run_until(link, cancelled, deadline)
+        self.run_until(link, cancelled, deadline_for(self.limits)?)
     }
 
     /// Run within an absolute deadline shared with interface and helper setup
@@ -32,46 +32,28 @@ impl Dhcpv6Probe {
         cancelled: &AtomicBool,
         deadline: Instant,
     ) -> Result<Dhcpv6Report, RunError> {
-        let mut observations = Vec::new();
-        observations
-            .try_reserve_exact(MAX_OBSERVATIONS)
-            .map_err(|_| RunError::Allocation)?;
-        let expected = if let Some(servers) = &self.expected {
-            let mut copy = Vec::new();
-            copy.try_reserve_exact(servers.len())
-                .map_err(|_| RunError::Allocation)?;
-            copy.extend_from_slice(servers);
-            Some(copy)
-        } else {
-            None
-        };
-        let mut unmatched_packets = 0_u32;
-        let summary = session::run_single_until(
+        let collected = collect_single_until(
             link,
             self.frame(),
             self.limits,
             cancelled,
             deadline,
-            |frame| {
+            MAX_OBSERVATIONS,
+            |frame, observations: &[Dhcpv6Observation]| {
                 let Some(advertise) = wire::advertise(self, frame.bytes()) else {
-                    unmatched_packets += 1;
-                    return false;
+                    return CollectAction::Unmatched;
                 };
-                if observations
-                    .iter()
-                    .any(|item: &Dhcpv6Observation| item.advertise == advertise)
-                {
-                    return false;
+                if observations.iter().any(|item| item.advertise == advertise) {
+                    return CollectAction::Ignore;
                 }
-                observations.push(Dhcpv6Observation { advertise, frame });
-                observations.len() == MAX_OBSERVATIONS
+                CollectAction::Retain(Dhcpv6Observation { advertise, frame })
             },
         )?;
         Ok(Dhcpv6Report {
-            expected,
-            observations,
-            unmatched_packets,
-            summary,
+            expected: self.expected.as_ref().map(Arc::clone),
+            observations: collected.observations,
+            unmatched_packets: collected.unmatched_packets,
+            summary: collected.summary,
         })
     }
 }

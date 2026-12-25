@@ -3,7 +3,7 @@
 use l2_core::MacAddress;
 use l2_core::{EthernetFrame, FrameField};
 
-use super::{LacpClaim, LacpError, LacpParticipant, LacpState};
+use super::{LacpClaim, LacpError, LacpParticipant, LacpState, LacpSystem};
 
 const SLOW_PROTOCOLS_ETHERTYPE: u16 = 0x8809;
 const SLOW_PROTOCOLS_GROUP: [u8; 6] = [0x01, 0x80, 0xc2, 0, 0, 0x02];
@@ -81,10 +81,12 @@ pub(super) fn decode(bytes: &[u8], local: MacAddress) -> Option<LacpClaim> {
         return None;
     }
     let source = MacAddress::new(ethernet.source).ok()?;
-    let actor = decode_participant(ethernet.payload.get(2..22)?, 1)?;
-    let partner = decode_participant(ethernet.payload.get(22..42)?, 2)?;
+    let actor = decode_actor(ethernet.payload.get(2..22)?)?;
+    let partner = decode_partner(ethernet.payload.get(22..42)?)?;
+    // Collector TLV header (type 3, len 16) plus 12 reserved zero bytes at offsets 46..58
     if ethernet.payload.get(42..44)? != [3, 16]
-        || ethernet.payload.get(46..)?.iter().any(|byte| *byte != 0)
+        || ethernet.payload.get(46..58)?.iter().any(|byte| *byte != 0)
+        || !valid_trailing_tlvs(ethernet.payload.get(58..)?)
     {
         return None;
     }
@@ -97,8 +99,8 @@ pub(super) fn decode(bytes: &[u8], local: MacAddress) -> Option<LacpClaim> {
     })
 }
 
-fn decode_participant(input: &[u8], kind: u8) -> Option<LacpParticipant> {
-    if input.get(..2)? != [kind, 20] || input.get(17..20)?.iter().any(|byte| *byte != 0) {
+fn decode_actor(input: &[u8]) -> Option<LacpParticipant> {
+    if input.get(..2)? != [1, 20] || input.get(17..20)?.iter().any(|byte| *byte != 0) {
         return None;
     }
     LacpParticipant::new(
@@ -110,4 +112,42 @@ fn decode_participant(input: &[u8], kind: u8) -> Option<LacpParticipant> {
         LacpState(*input.get(16)?),
     )
     .ok()
+}
+
+// IEEE 802.1AX switches in initial/Defaulted state send all-zero Partner TLVs before syncing
+fn decode_partner(input: &[u8]) -> Option<LacpParticipant> {
+    if input.get(..2)? != [2, 20] || input.get(17..20)?.iter().any(|byte| *byte != 0) {
+        return None;
+    }
+    let system = LacpSystem::from_wire_partner(input.get(4..10)?.try_into().ok()?)?;
+    Some(LacpParticipant::from_decoded_partner(
+        u16::from_be_bytes(input.get(2..4)?.try_into().ok()?),
+        system,
+        u16::from_be_bytes(input.get(10..12)?.try_into().ok()?),
+        u16::from_be_bytes(input.get(12..14)?.try_into().ok()?),
+        u16::from_be_bytes(input.get(14..16)?.try_into().ok()?),
+        LacpState(*input.get(16)?),
+    ))
+}
+
+// Accept optional vendor/extension TLVs followed by the IEEE 802.1AX Terminator TLV (type 0, len 0)
+fn valid_trailing_tlvs(tail: &[u8]) -> bool {
+    let mut cursor = 0_usize;
+    while let Some(&[kind, length]) = tail.get(cursor..cursor + 2) {
+        if kind == 0 {
+            return length == 0;
+        }
+        let tlv_len = usize::from(length);
+        if tlv_len < 2 {
+            return false;
+        }
+        let Some(next) = cursor.checked_add(tlv_len) else {
+            return false;
+        };
+        if next > tail.len() {
+            return false;
+        }
+        cursor = next;
+    }
+    false
 }

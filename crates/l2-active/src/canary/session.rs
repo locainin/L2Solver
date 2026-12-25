@@ -61,7 +61,7 @@ impl CanaryMonitor {
                 unmatched_packets += 1;
                 return false;
             };
-            if !matches_encapsulation(&ethernet.vlan_tags, encapsulation)
+            if !matches_encapsulation(frame.metadata().vlan(), &ethernet.vlan_tags, encapsulation)
                 || ethernet.field != FrameField::EtherType(ETHER_TYPE)
                 || (ethernet.destination != BROADCAST_MAC && ethernet.destination != receiver_bytes)
             {
@@ -133,30 +133,42 @@ impl CanaryMonitor {
     }
 }
 
-const fn matches_encapsulation(tags: &[VlanTag], expected: super::CanaryEncapsulation) -> bool {
+const fn matches_dot1q(tpid: u16, tci: u16, vlan: u16) -> bool {
+    tpid == TPID_8021Q && tci & 0x0fff == vlan
+}
+
+const fn matches_encapsulation(
+    auxiliary: Option<l2_capture::VlanAuxData>,
+    tags: &[VlanTag],
+    expected: super::CanaryEncapsulation,
+) -> bool {
     match expected {
-        super::CanaryEncapsulation::Untagged => tags.is_empty(),
-        super::CanaryEncapsulation::SingleTagged { vlan } => match tags {
+        super::CanaryEncapsulation::Untagged => auxiliary.is_none() && tags.is_empty(),
+        super::CanaryEncapsulation::SingleTagged { vlan } => match (auxiliary, tags) {
             // An access-port receiver can see the authenticated payload after tag removal
-            [] => true,
-            // A trunk or directly connected peer retains the transmitted tag
-            [tag] => tag.tpid == TPID_8021Q && tag.tci & 0x0fff == vlan,
+            (None, []) => true,
+            // A trunk or directly connected peer retains the transmitted tag inline or via RX offload
+            (None, [tag]) => matches_dot1q(tag.tpid, tag.tci, vlan),
+            (Some(aux), []) => matches_dot1q(aux.tpid, aux.tci, vlan),
             _ => false,
         },
         super::CanaryEncapsulation::DoubleTagged {
             outer_vlan,
             inner_vlan,
-        } => match tags {
+        } => match (auxiliary, tags) {
             // An access-port receiver sees the authenticated payload without a tag
-            [] => true,
-            // A trunk receiver can retain the target VLAN after the outer tag is removed
-            [inner] => inner.tpid == TPID_8021Q && inner.tci & 0x0fff == inner_vlan,
-            // A directly connected capture peer retains the transmitted stack
-            [outer, inner] => {
-                outer.tpid == TPID_8021Q
-                    && outer.tci & 0x0fff == outer_vlan
-                    && inner.tpid == TPID_8021Q
-                    && inner.tci & 0x0fff == inner_vlan
+            (None, []) => true,
+            // A trunk receiver can retain only the target inner VLAN (inline or via RX offload)
+            (None, [inner]) => matches_dot1q(inner.tpid, inner.tci, inner_vlan),
+            (Some(aux), []) => matches_dot1q(aux.tpid, aux.tci, inner_vlan),
+            // A directly connected capture peer retains both tags (with optional outer RX offload)
+            (Some(outer), [inner]) => {
+                matches_dot1q(outer.tpid, outer.tci, outer_vlan)
+                    && matches_dot1q(inner.tpid, inner.tci, inner_vlan)
+            }
+            (None, [outer, inner]) => {
+                matches_dot1q(outer.tpid, outer.tci, outer_vlan)
+                    && matches_dot1q(inner.tpid, inner.tci, inner_vlan)
             }
             _ => false,
         },

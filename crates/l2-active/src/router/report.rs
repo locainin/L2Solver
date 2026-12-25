@@ -1,6 +1,6 @@
 //! Router Advertisement observations and allowlist comparison
 
-use std::net::Ipv6Addr;
+use std::{net::Ipv6Addr, sync::Arc};
 
 use l2_capture::CapturedFrame;
 use l2_core::MacAddress;
@@ -97,7 +97,7 @@ pub enum RouterStatus {
 /// Bounded result of one IPv6 Router Solicitation probe
 #[derive(Debug)]
 pub struct RouterReport {
-    pub(super) expected: Option<Vec<MacAddress>>,
+    pub(super) expected: Option<Arc<[MacAddress]>>,
     pub(super) observations: Vec<RouterObservation>,
     pub(super) unmatched_packets: u32,
     pub(super) summary: RunSummary,

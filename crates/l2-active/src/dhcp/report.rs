@@ -1,6 +1,6 @@
 //! Actual source-backed DHCP offer claims and bounded execution accounting
 
-use std::net::Ipv4Addr;
+use std::{net::Ipv4Addr, sync::Arc};
 
 use l2_capture::CapturedFrame;
 use l2_core::MacAddress;
@@ -84,7 +84,7 @@ impl DhcpObservation {
 #[derive(Debug)]
 pub struct DhcpReport {
     pub(super) summary: RunSummary,
-    pub(super) allowed: Option<Vec<Ipv4Addr>>,
+    pub(super) allowed: Option<Arc<[Ipv4Addr]>>,
     pub(super) observations: Vec<DhcpObservation>,
 }
 

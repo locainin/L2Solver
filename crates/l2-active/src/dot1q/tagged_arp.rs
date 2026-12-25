@@ -8,7 +8,7 @@ use std::{
 };
 
 use l2_core::MacAddress;
-use l2_core::{EthernetFrame, FrameField, TPID_8021Q, VlanTag};
+use l2_core::{FrameField, TPID_8021Q, VlanTag};
 
 use crate::{
     ActiveLink, Limits, RunError, RunSummary,
@@ -122,7 +122,7 @@ impl TaggedArpAssessment {
         {
             return Err(TaggedArpPlanError::SameIdentity);
         }
-        if limits.timeout() < TAGGED_ARP_INTERVAL + crate::session::CLEANUP_SEND_RESERVE {
+        if limits.timeout() <= TAGGED_ARP_INTERVAL + crate::session::CLEANUP_SEND_RESERVE {
             return Err(TaggedArpPlanError::ScheduleExceedsTimeout);
         }
 
@@ -260,18 +260,18 @@ fn encode_reply(
         target_ip,
     );
 
-    let ethernet = EthernetFrame {
-        destination: target_mac.bytes(),
-        source: sender_mac.bytes(),
-        vlan_tags: vec![VlanTag {
+    crate::wire::encode_ethernet_array::<FRAME_LEN>(
+        target_mac.bytes(),
+        sender_mac.bytes(),
+        &[VlanTag {
             tpid: TPID_8021Q,
             tci: vlan,
         }],
-        field: FrameField::EtherType(0x0806),
-        payload: &payload,
-        padding: &[0; 14],
-    };
-    let mut frame = [0_u8; FRAME_LEN];
-    l2_core::encode(&ethernet, &mut frame).map_err(TaggedArpPlanError::Encode)?;
-    Ok(frame)
+        FrameField::EtherType(crate::wire::ARP_ETHER_TYPE),
+        &payload,
+        14,
+    )
+    .ok_or(TaggedArpPlanError::Encode(
+        l2_core::EncodeError::LengthOverflow,
+    ))
 }

@@ -1,7 +1,5 @@
 //! Typed LACP participant descriptors, peer claims, and bounded reports
 
-use std::fmt;
-
 use l2_capture::CapturedFrame;
 use l2_core::MacAddress;
 
@@ -53,11 +51,74 @@ impl LacpState {
     }
 }
 
+/// Six-octet LACP system identifier, which may be all zeroes for an initial/Defaulted partner
+#[derive(Clone, Copy, Debug, Eq, Hash, Ord, PartialEq, PartialOrd)]
+pub struct LacpSystem([u8; 6]);
+
+impl LacpSystem {
+    /// Return the raw six-octet system identifier
+    #[must_use]
+    pub const fn bytes(self) -> [u8; 6] {
+        self.0
+    }
+
+    /// Borrow the raw six-octet system identifier
+    #[must_use]
+    pub const fn as_bytes(&self) -> &[u8; 6] {
+        &self.0
+    }
+
+    /// Convert to a checked unicast MAC when the system identifier is populated
+    #[must_use]
+    pub const fn as_mac(self) -> Option<MacAddress> {
+        match MacAddress::new(self.0) {
+            Ok(mac) => Some(mac),
+            Err(_) => None,
+        }
+    }
+
+    /// Return whether the system identifier is all zeroes (initial/Defaulted partner state)
+    #[must_use]
+    pub const fn is_unspecified(self) -> bool {
+        matches!(self.0, [0, 0, 0, 0, 0, 0])
+    }
+
+    pub(super) const fn from_mac(mac: MacAddress) -> Self {
+        Self(mac.bytes())
+    }
+
+    pub(super) const fn from_wire_partner(bytes: [u8; 6]) -> Option<Self> {
+        if matches!(bytes, [0, 0, 0, 0, 0, 0]) || MacAddress::new(bytes).is_ok() {
+            Some(Self(bytes))
+        } else {
+            None
+        }
+    }
+}
+
+impl From<MacAddress> for LacpSystem {
+    fn from(mac: MacAddress) -> Self {
+        Self::from_mac(mac)
+    }
+}
+
+impl PartialEq<MacAddress> for LacpSystem {
+    fn eq(&self, other: &MacAddress) -> bool {
+        self.0 == other.bytes()
+    }
+}
+
+impl PartialEq<LacpSystem> for MacAddress {
+    fn eq(&self, other: &LacpSystem) -> bool {
+        self.bytes() == other.0
+    }
+}
+
 /// One typed LACP actor or partner description
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct LacpParticipant {
     system_priority: u16,
-    system: MacAddress,
+    system: LacpSystem,
     key: u16,
     port_priority: u16,
     port: u16,
@@ -82,7 +143,7 @@ impl LacpParticipant {
         }
         Ok(Self {
             system_priority,
-            system,
+            system: LacpSystem::from_mac(system),
             key,
             port_priority,
             port,
@@ -90,9 +151,28 @@ impl LacpParticipant {
         })
     }
 
+    /// Construct a decoded partner participant that permits initial/Defaulted zero fields
+    pub(super) const fn from_decoded_partner(
+        system_priority: u16,
+        system: LacpSystem,
+        key: u16,
+        port_priority: u16,
+        port: u16,
+        state: LacpState,
+    ) -> Self {
+        Self {
+            system_priority,
+            system,
+            key,
+            port_priority,
+            port,
+            state,
+        }
+    }
+
     /// Return the advertised system identity
     #[must_use]
-    pub const fn system(self) -> MacAddress {
+    pub const fn system(self) -> LacpSystem {
         self.system
     }
     /// Return the advertised system priority
@@ -160,15 +240,10 @@ pub struct LacpObservation {
     pub(super) claim: LacpClaim,
 }
 
-impl fmt::Debug for LacpObservation {
-    fn fmt(&self, output: &mut fmt::Formatter<'_>) -> fmt::Result {
-        output
-            .debug_struct("LacpObservation")
-            .field("claim", &self.claim)
-            .field("captured_len", &self.frame.captured_len())
-            .finish_non_exhaustive()
-    }
-}
+impl_redacted_debug!(LacpObservation, |s| {
+    "claim" => s.claim,
+    "captured_len" => s.frame.captured_len(),
+});
 
 impl LacpObservation {
     /// Borrow the decoded unauthenticated claim

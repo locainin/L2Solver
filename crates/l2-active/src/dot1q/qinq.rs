@@ -5,7 +5,7 @@ use std::{fmt, sync::atomic::AtomicBool, time::Instant};
 use l2_canary::{Canary, CanaryIdentity, ETHER_TYPE, SessionKey, UnverifiedCanary, WIRE_LEN};
 use l2_capture::CapturedFrame;
 use l2_core::MacAddress;
-use l2_core::{EthernetFrame, FrameField, TPID_8021AD, TPID_8021Q, VlanTag};
+use l2_core::{FrameField, TPID_8021AD, TPID_8021Q, VlanTag};
 
 use crate::{ActiveLink, Limits, RunError, RunSummary, session};
 
@@ -207,12 +207,7 @@ impl ProviderQinQMatrix {
     /// # Errors
     /// Rejects an empty matrix, more than eight cells, or duplicate profiles
     pub fn new(cells: Vec<QinQStack>) -> Result<Self, QinQPlanError> {
-        if cells.is_empty()
-            || cells.len() > PROVIDER_QINQ_MAX_CELLS
-            || cells
-                .iter()
-                .enumerate()
-                .any(|(index, cell)| cells.iter().take(index).any(|previous| previous == cell))
+        if cells.is_empty() || cells.len() > PROVIDER_QINQ_MAX_CELLS || !crate::wire::unique(&cells)
         {
             return Err(QinQPlanError::InvalidMatrix);
         }
@@ -325,18 +320,16 @@ impl ProviderQinQProbe {
         if destination != BROADCAST_MAC && MacAddress::new(destination).is_err() {
             return Err(QinQPlanError::InvalidDestination);
         }
-        let tags = vec![stack.outer.wire(), stack.inner.wire()];
-        let ethernet = EthernetFrame {
+        let tags = [stack.outer.wire(), stack.inner.wire()];
+        let frame = crate::wire::encode_ethernet_vec(
             destination,
-            source: source_mac.bytes(),
-            vlan_tags: tags,
-            field: FrameField::EtherType(ETHER_TYPE),
-            payload: &payload,
-            padding: &[],
-        };
-        let length = l2_core::encoded_len(&ethernet).map_err(QinQPlanError::Encode)?;
-        let mut frame = vec![0_u8; length];
-        l2_core::encode(&ethernet, &mut frame).map_err(QinQPlanError::Encode)?;
+            source_mac.bytes(),
+            &tags,
+            ETHER_TYPE,
+            &payload,
+            0,
+        )
+        .ok_or(QinQPlanError::Encode(l2_core::EncodeError::LengthOverflow))?;
         Ok(Self {
             source_mac,
             destination,

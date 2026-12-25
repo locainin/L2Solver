@@ -4,7 +4,7 @@ use std::fmt;
 
 use l2_canary::{Canary, CanaryIdentity, ETHER_TYPE, SessionKey, WIRE_LEN};
 use l2_core::MacAddress;
-use l2_core::{EthernetFrame, FrameField, TPID_8021Q, VlanTag};
+use l2_core::{TPID_8021Q, VlanTag};
 
 use crate::Limits;
 
@@ -224,37 +224,45 @@ impl CanaryTx {
         if destination != BROADCAST_MAC && MacAddress::new(destination).is_err() {
             return Err(CanaryPlanError::InvalidDestination);
         }
-        let vlan_tags = match encapsulation {
-            CanaryEncapsulation::Untagged => Vec::new(),
-            CanaryEncapsulation::SingleTagged { vlan } => vec![VlanTag {
-                tpid: TPID_8021Q,
-                tci: vlan,
-            }],
+        let single_tag;
+        let double_tags;
+        let tags: &[VlanTag] = match encapsulation {
+            CanaryEncapsulation::Untagged => &[],
+            CanaryEncapsulation::SingleTagged { vlan } => {
+                single_tag = [VlanTag {
+                    tpid: TPID_8021Q,
+                    tci: vlan,
+                }];
+                &single_tag
+            }
             CanaryEncapsulation::DoubleTagged {
                 outer_vlan,
                 inner_vlan,
-            } => vec![
-                VlanTag {
-                    tpid: TPID_8021Q,
-                    tci: outer_vlan,
-                },
-                VlanTag {
-                    tpid: TPID_8021Q,
-                    tci: inner_vlan,
-                },
-            ],
+            } => {
+                double_tags = [
+                    VlanTag {
+                        tpid: TPID_8021Q,
+                        tci: outer_vlan,
+                    },
+                    VlanTag {
+                        tpid: TPID_8021Q,
+                        tci: inner_vlan,
+                    },
+                ];
+                &double_tags
+            }
         };
-        let ethernet = EthernetFrame {
+        let frame = crate::wire::encode_ethernet_vec(
             destination,
-            source: source_mac.bytes(),
-            vlan_tags,
-            field: FrameField::EtherType(ETHER_TYPE),
-            payload: &payload,
-            padding: &[],
-        };
-        let length = l2_core::encoded_len(&ethernet).map_err(CanaryPlanError::Encode)?;
-        let mut frame = vec![0_u8; length];
-        l2_core::encode(&ethernet, &mut frame).map_err(CanaryPlanError::Encode)?;
+            source_mac.bytes(),
+            tags,
+            ETHER_TYPE,
+            &payload,
+            0,
+        )
+        .ok_or(CanaryPlanError::Encode(
+            l2_core::EncodeError::LengthOverflow,
+        ))?;
         Ok(Self {
             source_mac,
             destination,

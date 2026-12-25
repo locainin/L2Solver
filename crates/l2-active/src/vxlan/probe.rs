@@ -255,6 +255,37 @@ impl fmt::Debug for PreparedStep {
     }
 }
 
+/// Zero-allocation view over the prepared Ethernet frames in a [`VxlanProbe`]
+#[derive(Clone, Copy, Debug)]
+pub struct VxlanFrames<'a>(&'a [PreparedStep]);
+
+impl<'a> IntoIterator for VxlanFrames<'a> {
+    type Item = &'a [u8];
+    type IntoIter = VxlanFramesIter<'a>;
+
+    fn into_iter(self) -> Self::IntoIter {
+        VxlanFramesIter(self.0.iter())
+    }
+}
+
+/// Iterator over borrowed Ethernet frames in a [`VxlanProbe`]
+#[derive(Clone, Debug)]
+pub struct VxlanFramesIter<'a>(std::slice::Iter<'a, PreparedStep>);
+
+impl<'a> Iterator for VxlanFramesIter<'a> {
+    type Item = &'a [u8];
+
+    fn next(&mut self) -> Option<Self::Item> {
+        self.0.next().map(|step| step.frame.as_slice())
+    }
+
+    fn size_hint(&self) -> (usize, Option<usize>) {
+        self.0.size_hint()
+    }
+}
+
+impl ExactSizeIterator for VxlanFramesIter<'_> {}
+
 /// A finite authenticated VXLAN injection or MAC-mobility assessment
 #[derive(Clone)]
 pub struct VxlanProbe {
@@ -268,20 +299,15 @@ pub struct VxlanProbe {
     steps: Vec<PreparedStep>,
 }
 
-impl fmt::Debug for VxlanProbe {
-    fn fmt(&self, output: &mut fmt::Formatter<'_>) -> fmt::Result {
-        output
-            .debug_struct("VxlanProbe")
-            .field("destination", &self.destination)
-            .field("vni", &self.vni)
-            .field("inner_source", &self.inner_source)
-            .field("inner_destination", &self.inner_destination)
-            .field("interval", &self.interval)
-            .field("limits", &self.limits)
-            .field("step_count", &self.steps.len())
-            .finish_non_exhaustive()
-    }
-}
+impl_redacted_debug!(VxlanProbe, |s| {
+    "destination" => s.destination,
+    "vni" => s.vni,
+    "inner_source" => s.inner_source,
+    "inner_destination" => s.inner_destination,
+    "interval" => s.interval,
+    "limits" => s.limits,
+    "step_count" => s.steps.len(),
+});
 
 impl VxlanProbe {
     /// Build one authenticated VXLAN data-plane canary
@@ -306,12 +332,13 @@ impl VxlanProbe {
         // Validate endpoints, VNI, and identities before performing HMAC authentication
         validate_scope(&step, destination, vni, inner_source, inner_destination)?;
         let payload = l2_canary::encode(canary, key).map_err(VxlanProbeError::Key)?;
-        Self::from_authenticated_steps(
-            &[VxlanAuthenticatedStep::new(source, payload)?],
+        Self::build_prepared(
+            std::iter::once((source, *canary, payload)),
             destination,
             vni,
             inner_source,
             inner_destination,
+            canary.identity(),
             Duration::ZERO,
             limits,
         )
@@ -341,22 +368,36 @@ impl VxlanProbe {
         // Validate schedule, scope, and sequence ordering before performing HMAC authentication
         validate_schedule(steps.len(), interval, limits)?;
         validate_scope(steps, destination, vni, inner_source, inner_destination)?;
-        let _ = validate_sequences(steps)?;
-        let mut authenticated = Vec::with_capacity(steps.len());
+        let identity = validate_sequences(steps)?;
+        let mut prepared = Vec::with_capacity(steps.len());
         for step in steps {
             let canary = step.canary();
             let payload = l2_canary::encode(&canary, key).map_err(VxlanProbeError::Key)?;
-            authenticated.push(VxlanAuthenticatedStep::new(step.source(), payload)?);
+            prepared.push(PreparedStep {
+                source: step.source(),
+                sequence: canary.sequence(),
+                nonce: canary.nonce(),
+                payload,
+                frame: encode_frame(
+                    step.source(),
+                    destination,
+                    vni,
+                    inner_source,
+                    inner_destination,
+                    &payload,
+                )?,
+            });
         }
-        Self::from_authenticated_steps(
-            &authenticated,
+        Ok(Self {
             destination,
             vni,
             inner_source,
             inner_destination,
+            identity,
             interval,
             limits,
-        )
+            steps: prepared,
+        })
     }
 
     /// Reconstruct one finite assessment from typed endpoints and fixed authenticated payloads
@@ -396,21 +437,49 @@ impl VxlanProbe {
         let semantic = semantic?;
         validate_scope(&semantic, destination, vni, inner_source, inner_destination)?;
         let identity = validate_sequences(&semantic)?;
-        let mut prepared = Vec::with_capacity(steps.len());
-        for (authenticated, decoded) in steps.iter().zip(&semantic) {
-            let canary = decoded.canary();
+        Self::build_prepared(
+            steps
+                .iter()
+                .zip(&semantic)
+                .map(|(auth, decoded)| (auth.source, decoded.canary(), auth.payload)),
+            destination,
+            vni,
+            inner_source,
+            inner_destination,
+            identity,
+            interval,
+            limits,
+        )
+    }
+
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "prepared VXLAN builder keeps outer, inner, identity, and schedule fields explicit"
+    )]
+    fn build_prepared(
+        items: impl ExactSizeIterator<Item = (VxlanEndpoint, Canary, [u8; l2_canary::WIRE_LEN])>,
+        destination: VxlanEndpoint,
+        vni: u32,
+        inner_source: MacAddress,
+        inner_destination: MacAddress,
+        identity: CanaryIdentity,
+        interval: Duration,
+        limits: Limits,
+    ) -> Result<Self, VxlanProbeError> {
+        let mut prepared = Vec::with_capacity(items.len());
+        for (source, canary, payload) in items {
             prepared.push(PreparedStep {
-                source: authenticated.source,
+                source,
                 sequence: canary.sequence(),
                 nonce: canary.nonce(),
-                payload: authenticated.payload,
+                payload,
                 frame: encode_frame(
-                    authenticated.source,
+                    source,
                     destination,
                     vni,
                     inner_source,
                     inner_destination,
-                    &authenticated.payload,
+                    &payload,
                 )?,
             });
         }
@@ -480,13 +549,10 @@ impl VxlanProbe {
         self.steps.first().map_or(&[], |step| step.frame.as_slice())
     }
 
-    /// Borrow the exact finite frame sequence
+    /// Borrow the exact finite frame sequence without allocating
     #[must_use]
-    pub fn frames(&self) -> Vec<&[u8]> {
-        self.steps
-            .iter()
-            .map(|step| step.frame.as_slice())
-            .collect()
+    pub fn frames(&self) -> VxlanFrames<'_> {
+        VxlanFrames(&self.steps)
     }
 
     /// Iterate over the typed authenticated steps needed for independent helper reconstruction
@@ -665,20 +731,15 @@ impl VxlanObservation {
     }
 }
 
-impl fmt::Debug for VxlanObservation {
-    fn fmt(&self, output: &mut fmt::Formatter<'_>) -> fmt::Result {
-        output
-            .debug_struct("VxlanObservation")
-            .field("outer_source", &self.outer_source)
-            .field("outer_destination", &self.outer_destination)
-            .field("originating_vtep", &self.originating_vtep)
-            .field("inner_source", &self.inner_source)
-            .field("inner_destination", &self.inner_destination)
-            .field("vni", &self.vni)
-            .field("sequence", &self.sequence())
-            .finish_non_exhaustive()
-    }
-}
+impl_redacted_debug!(VxlanObservation, |s| {
+    "outer_source" => s.outer_source,
+    "outer_destination" => s.outer_destination,
+    "originating_vtep" => s.originating_vtep,
+    "inner_source" => s.inner_source,
+    "inner_destination" => s.inner_destination,
+    "vni" => s.vni,
+    "sequence" => s.sequence(),
+});
 
 /// Conservative outcome of one bounded VXLAN assessment
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -773,7 +834,10 @@ fn decode_envelope(bytes: &[u8]) -> Option<DecodedEnvelope<'_>> {
         return None;
     }
     let ip = Ipv4Packet::new_checked(outer.payload).ok()?;
-    if !ip.verify_checksum()
+    let reserved_flag = outer.payload.get(6).is_none_or(|byte| byte & 0x80 != 0);
+    if ip.version() != 4
+        || reserved_flag
+        || !ip.verify_checksum()
         || ip.next_header() != IpProtocol::Udp
         || ip.more_frags()
         || ip.frag_offset() != 0
@@ -783,6 +847,7 @@ fn decode_envelope(bytes: &[u8]) -> Option<DecodedEnvelope<'_>> {
     let udp = UdpPacket::new_checked(ip.payload()).ok()?;
     // IPv4 permits an omitted UDP checksum, but authenticated evidence requires one
     if udp.dst_port() != VXLAN_UDP_PORT
+        || usize::from(udp.len()) != ip.payload().len()
         || udp.checksum() == 0
         || !udp.verify_checksum(
             &IpAddress::Ipv4(ip.src_addr()),
@@ -887,12 +952,8 @@ fn validate_schedule(
     if interval < VXLAN_MIN_INTERVAL {
         return Err(VxlanProbeError::InvalidInterval);
     }
-    let waits = u32::try_from(count.saturating_sub(1))
-        .map_err(|_| VxlanProbeError::ScheduleExceedsTimeout)?;
-    let required = interval
-        .checked_mul(waits)
-        .ok_or(VxlanProbeError::ScheduleExceedsTimeout)?;
-    if required >= limits.timeout() {
+    let count = u8::try_from(count).map_err(|_| VxlanProbeError::ScheduleExceedsTimeout)?;
+    if !crate::wire::fits_burst_timeout(count, interval, limits.timeout()) {
         return Err(VxlanProbeError::ScheduleExceedsTimeout);
     }
     Ok(())

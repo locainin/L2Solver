@@ -9,7 +9,7 @@ use l2_core::{EthernetFrame, FrameField};
 
 use super::{Dot1xDestination, MalformedReason};
 
-const PAE_GROUP: [u8; 6] = [0x01, 0x80, 0xc2, 0, 0, 0x03];
+use crate::wire::PAE_GROUP;
 pub(super) const START_LEN: usize = 60;
 
 pub(super) fn start(source: MacAddress) -> Result<[u8; START_LEN], l2_core::EncodeError> {

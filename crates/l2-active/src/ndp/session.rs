@@ -2,11 +2,12 @@
 
 use std::{sync::atomic::AtomicBool, time::Instant};
 
-use crate::{ActiveLink, RunError, session};
+use crate::{
+    ActiveLink, RunError,
+    session::{CollectAction, MAX_OBSERVATIONS, collect_single_until, deadline_for},
+};
 
 use super::{NdpObservation, NdpProbe, NdpReport, wire};
-
-const MAX_OBSERVATIONS: usize = 64;
 
 impl NdpProbe {
     /// Send the prepared frame and retain qualifying actual advertisements
@@ -20,10 +21,7 @@ impl NdpProbe {
         link: &mut impl ActiveLink,
         cancelled: &AtomicBool,
     ) -> Result<NdpReport, RunError> {
-        let deadline = Instant::now()
-            .checked_add(self.limits.timeout())
-            .ok_or(RunError::DeadlineOverflow)?;
-        self.run_until(link, cancelled, deadline)
+        self.run_until(link, cancelled, deadline_for(self.limits)?)
     }
 
     /// Run under an absolute deadline shared with interface and helper setup
@@ -38,41 +36,33 @@ impl NdpProbe {
         cancelled: &AtomicBool,
         deadline: Instant,
     ) -> Result<NdpReport, RunError> {
-        let mut observations = Vec::new();
-        observations
-            .try_reserve_exact(MAX_OBSERVATIONS)
-            .map_err(|_| RunError::Allocation)?;
-        let mut unmatched_packets = 0_u32;
         // Shared accounting includes unrelated frames before protocol matching
-        let summary = session::run_single_until(
+        let collected = collect_single_until(
             link,
             self.frame(),
             self.limits,
             cancelled,
             deadline,
-            |frame| {
+            MAX_OBSERVATIONS,
+            |frame, observations: &[NdpObservation]| {
                 let Some((mac, source_ip)) = wire::advertisement(self, frame.bytes()) else {
-                    unmatched_packets += 1;
-                    return false;
+                    return CollectAction::Unmatched;
                 };
-                if !observations
-                    .iter()
-                    .any(|item: &NdpObservation| item.mac == mac)
-                {
-                    observations.push(NdpObservation {
-                        mac,
-                        source_ip,
-                        frame,
-                    });
+                if observations.iter().any(|item| item.mac == mac) {
+                    return CollectAction::Ignore;
                 }
-                observations.len() == MAX_OBSERVATIONS
+                CollectAction::Retain(NdpObservation {
+                    mac,
+                    source_ip,
+                    frame,
+                })
             },
         )?;
         Ok(NdpReport {
             expected: self.expected,
-            observations,
-            unmatched_packets,
-            summary,
+            observations: collected.observations,
+            unmatched_packets: collected.unmatched_packets,
+            summary: collected.summary,
         })
     }
 }
