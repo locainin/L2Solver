@@ -1,6 +1,7 @@
 use super::super::super::RecoveryExecutionError;
-use super::super::DecodedFrameOutput;
-use super::super::{invalid_policy, operational};
+use super::super::{
+    DecodedFrameOutput, check_cancelled, invalid_policy, operational, reserve_exact,
+};
 use l2_workbench::{
     artifact::{ArtifactValidationFormat, ArtifactValidationPolicy},
     job::Job,
@@ -41,6 +42,40 @@ impl SchemaHeaderKey {
         self.retained_bytes
     }
 
+    pub(super) fn matches_header(
+        &self,
+        frames: &[DecodedFrameOutput],
+        report: &RelationalTransformReport,
+        format: ArtifactValidationFormat,
+        policy: ArtifactValidationPolicy,
+        limits: RecordSchemaProposalLimits,
+        retained_bytes: usize,
+    ) -> bool {
+        self.retained_bytes == retained_bytes
+            && self.validation_format == format
+            && self.frames.len() == frames.len()
+            && self.split_basis == split_basis_key(report.split_basis)
+            && self.schema_limits == limits
+            && self.validation_policy == policy
+            && sessions_match(&self.discovery_sessions, &report.discovery_sessions)
+            && sessions_match(&self.heldout_sessions, &report.heldout_sessions)
+            && self.frames.iter().zip(frames).all(|(key, frame)| {
+                key.input_node_id == frame.input_node_id
+                    && key.seed_sample == frame.seed_sample
+                    && key.direction_node_id == frame.direction_node_id
+                    && key.episode_node_id == frame.episode_node_id
+                    && key.session == frame.context.session
+                    && key.direction == direction_key(frame.context.direction)
+                    && key.session_order == frame.session_order
+                    && key.stream_offset == frame.stream_offset
+                    && key.frame_length == frame.bytes.len()
+                    && key.parser_format == validation_format_key(frame.parser_format)
+                    && key.source == frame.context.source
+                    && key.scope == frame.context.scope
+                    && key.expected_session_orders == frame.expected_session_orders
+            })
+    }
+
     pub(super) fn verify_replay(
         &self,
         frames: &[DecodedFrameOutput],
@@ -50,21 +85,14 @@ impl SchemaHeaderKey {
         limits: RecordSchemaProposalLimits,
         job: Option<&Job>,
     ) -> Result<(), RecoveryExecutionError> {
-        if self.schema_limits != limits
-            || self.validation_format != format
-            || self.validation_policy != policy
-            || schema_header_key(
-                frames,
-                report,
-                self.validation_format,
-                self.validation_policy,
-                self.schema_limits,
-                self.retained_bytes,
-                job,
-            )?
-            .as_ref()
-                != Some(self)
-        {
+        let Some(retained_bytes) = (!frames.is_empty())
+            .then(|| header_key_size(frames, report, self.retained_bytes, job))
+            .transpose()?
+            .flatten()
+        else {
+            return Err(l2_workbench::recovery::RecoveryError::InvalidCheckpoint.into());
+        };
+        if !self.matches_header(frames, report, format, policy, limits, retained_bytes) {
             return Err(l2_workbench::recovery::RecoveryError::InvalidCheckpoint.into());
         }
         Ok(())
@@ -72,6 +100,36 @@ impl SchemaHeaderKey {
 }
 
 impl SchemaLayoutKey {
+    pub(super) fn matches_layout(
+        &self,
+        frames: &[DecodedFrameOutput],
+        report: &RelationalTransformReport,
+        format: ArtifactValidationFormat,
+        policy: ArtifactValidationPolicy,
+        limits: RecordSchemaProposalLimits,
+        work_limit: usize,
+    ) -> bool {
+        self.work_limit == work_limit
+            && self.validation_format == format
+            && self.frames.len() == frames.len()
+            && self.schema_limits == limits
+            && self.validation_policy == policy
+            && sessions_match(&self.discovery_sessions, &report.discovery_sessions)
+            && sessions_match(&self.heldout_sessions, &report.heldout_sessions)
+            && self.frames.iter().zip(frames).all(|(key, frame)| {
+                key.input_node_id == frame.input_node_id
+                    && key.session == frame.context.session
+                    && key.direction == direction_key(frame.context.direction)
+                    && key.session_order == frame.session_order
+                    && key.frame_length == frame.bytes.len()
+                    && key.transformed_payload_start == frame.payload_range.start
+                    && key.preserved_header_end == frame.preserved_header_end
+                    && key.source == frame.context.source
+                    && key.scope == frame.context.scope
+                    && key.transformed_output_sha256 == frame.transformed_output_sha256
+            })
+    }
+
     pub(super) fn verify_replay(
         &self,
         frames: &[DecodedFrameOutput],
@@ -80,18 +138,8 @@ impl SchemaLayoutKey {
         policy: ArtifactValidationPolicy,
         limits: RecordSchemaProposalLimits,
     ) -> Result<(), RecoveryExecutionError> {
-        if self.schema_limits != limits
-            || self.validation_format != format
-            || self.validation_policy != policy
-            || schema_layout_key(
-                frames,
-                report,
-                self.validation_format,
-                self.validation_policy,
-                self.schema_limits,
-                self.work_limit,
-            )? != *self
-        {
+        validate_layout_frames(frames)?;
+        if !self.matches_layout(frames, report, format, policy, limits, self.work_limit) {
             return Err(l2_workbench::recovery::RecoveryError::InvalidCheckpoint.into());
         }
         Ok(())
@@ -151,18 +199,9 @@ struct FrameHeaderKey {
     parser_format: u8,
 }
 
-pub(super) fn schema_layout_key(
+pub(super) fn validate_layout_frames(
     frames: &[DecodedFrameOutput],
-    report: &RelationalTransformReport,
-    parser_format: ArtifactValidationFormat,
-    artifact_policy: ArtifactValidationPolicy,
-    schema_limits: RecordSchemaProposalLimits,
-    work_limit: usize,
-) -> Result<SchemaLayoutKey, RecoveryExecutionError> {
-    let mut frame_keys = Vec::new();
-    frame_keys
-        .try_reserve_exact(frames.len())
-        .map_err(|source| operational("record gate layout key allocation failed", source))?;
+) -> Result<(), RecoveryExecutionError> {
     for frame in frames {
         if let Some(prefix_end) = frame.preserved_header_end
             && frame.bytes.get(..prefix_end).is_none()
@@ -185,15 +224,27 @@ pub(super) fn schema_layout_key(
                 "record gate transformed payload does not cover the frame tail",
             ));
         }
+    }
+    Ok(())
+}
+
+pub(super) fn schema_layout_key(
+    frames: &[DecodedFrameOutput],
+    report: &RelationalTransformReport,
+    parser_format: ArtifactValidationFormat,
+    artifact_policy: ArtifactValidationPolicy,
+    schema_limits: RecordSchemaProposalLimits,
+    work_limit: usize,
+) -> Result<SchemaLayoutKey, RecoveryExecutionError> {
+    validate_layout_frames(frames)?;
+    let mut frame_keys = reserve_exact(frames.len(), "record gate layout key allocation failed")?;
+    for frame in frames {
         frame_keys.push(FrameLayoutKey {
             input_node_id: frame.input_node_id,
             source: frame.context.source.clone(),
             scope: frame.context.scope.clone(),
             session: frame.context.session,
-            direction: match frame.context.direction {
-                Direction::FirstToSecond => 0,
-                Direction::SecondToFirst => 1,
-            },
+            direction: direction_key(frame.context.direction),
             session_order: frame.session_order,
             frame_length: frame.bytes.len(),
             transformed_payload_start: frame.payload_range.start,
@@ -229,21 +280,13 @@ pub(super) fn schema_header_key(
         return Ok(None);
     };
 
-    let mut frame_keys = Vec::new();
-    frame_keys
-        .try_reserve_exact(frames.len())
-        .map_err(|source| operational("record gate header key allocation failed", source))?;
+    let mut frame_keys = reserve_exact(frames.len(), "record gate header key allocation failed")?;
     for frame in frames {
-        if let Some(job) = job {
-            job.check_cancelled()?;
-        }
+        check_cancelled(job)?;
         frame_keys.push(frame_header_key(frame)?);
     }
     Ok(Some(SchemaHeaderKey {
-        split_basis: match report.split_basis {
-            HoldoutBasis::SampleOrder => 0,
-            HoldoutBasis::CompleteSessions => 1,
-        },
+        split_basis: split_basis_key(report.split_basis),
         discovery_sessions: try_session_ids(&report.discovery_sessions, job)?,
         heldout_sessions: try_session_ids(&report.heldout_sessions, job)?,
         frames: frame_keys,
@@ -254,7 +297,7 @@ pub(super) fn schema_header_key(
     }))
 }
 
-fn header_key_size(
+pub(super) fn header_key_size(
     frames: &[DecodedFrameOutput],
     report: &RelationalTransformReport,
     maximum_retained_bytes: usize,
@@ -273,9 +316,7 @@ fn header_key_size(
         )
         .saturating_add(session_bytes);
     for frame in frames {
-        if let Some(job) = job {
-            job.check_cancelled()?;
-        }
+        check_cancelled(job)?;
         retained_bytes = retained_bytes
             .saturating_add(frame.context.source.len())
             .saturating_add(frame.context.scope.len())
@@ -304,10 +345,7 @@ fn frame_header_key(frame: &DecodedFrameOutput) -> Result<FrameHeaderKey, Recove
         source: try_clone_string(&frame.context.source)?,
         scope: try_clone_string(&frame.context.scope)?,
         session: frame.context.session,
-        direction: match frame.context.direction {
-            Direction::FirstToSecond => 0,
-            Direction::SecondToFirst => 1,
-        },
+        direction: direction_key(frame.context.direction),
         session_order: frame.session_order,
         expected_session_orders: try_copy_slice(&frame.expected_session_orders)?,
         stream_offset: frame.stream_offset,
@@ -322,10 +360,10 @@ fn try_clone_string(value: &str) -> Result<String, RecoveryExecutionError> {
 }
 
 fn try_copy_slice<T: Copy>(values: &[T]) -> Result<Vec<T>, RecoveryExecutionError> {
-    let mut copy = Vec::new();
-    copy.try_reserve_exact(values.len()).map_err(|source| {
-        operational("record gate header key metadata allocation failed", source)
-    })?;
+    let mut copy = reserve_exact(
+        values.len(),
+        "record gate header key metadata allocation failed",
+    )?;
     copy.extend_from_slice(values);
     Ok(copy)
 }
@@ -334,16 +372,34 @@ fn try_session_ids(
     sessions: &[RelationalSessionId],
     job: Option<&Job>,
 ) -> Result<Vec<u64>, RecoveryExecutionError> {
-    let mut ids = Vec::new();
-    ids.try_reserve_exact(sessions.len())
-        .map_err(|source| operational("record gate session key allocation failed", source))?;
+    let mut ids = reserve_exact(sessions.len(), "record gate session key allocation failed")?;
     for session in sessions {
-        if let Some(job) = job {
-            job.check_cancelled()?;
-        }
+        check_cancelled(job)?;
         ids.push(session.session);
     }
     Ok(ids)
+}
+
+const fn direction_key(direction: Direction) -> u8 {
+    match direction {
+        Direction::FirstToSecond => 0,
+        Direction::SecondToFirst => 1,
+    }
+}
+
+const fn split_basis_key(basis: HoldoutBasis) -> u8 {
+    match basis {
+        HoldoutBasis::SampleOrder => 0,
+        HoldoutBasis::CompleteSessions => 1,
+    }
+}
+
+fn sessions_match(saved: &[u64], sessions: &[RelationalSessionId]) -> bool {
+    saved.len() == sessions.len()
+        && saved
+            .iter()
+            .zip(sessions)
+            .all(|(&id, session)| id == session.session)
 }
 
 const fn validation_format_key(format: ArtifactValidationFormat) -> u8 {

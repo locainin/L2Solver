@@ -1,9 +1,12 @@
 //! Keep the producing rules for all positive completed-cohort claims
 
-use super::super::{application::AppliedCandidates, operational, record_gate::StructuralAdmission};
+use super::super::{
+    application::AppliedCandidates, operational, record_gate::StructuralAdmission, reserve_exact,
+    reserve_executor_memory,
+};
 use crate::workbench::recovery_executor::RecoveryExecutionError;
 use l2_workbench::{
-    job::{MemoryClass, MemoryLease},
+    job::MemoryLease,
     protocol::{RelationalTransformCandidate, RelationalTransformRule},
     recovery::RecoveryError,
 };
@@ -18,10 +21,10 @@ pub(in crate::workbench::recovery_executor::relational) fn collect_producer_rule
 ) -> Result<(Producers, Option<MemoryLease>), RecoveryExecutionError> {
     // One bounded slot per retained candidate avoids allocating a second rule set
     let mut slots_memory = reserve(admission, candidates.len())?;
-    let mut selected = Vec::new();
-    selected
-        .try_reserve_exact(candidates.len())
-        .map_err(|error| operational("relational producer index allocation failed", error))?;
+    let mut selected = reserve_exact(
+        candidates.len(),
+        "relational producer index allocation failed",
+    )?;
     resize(&mut slots_memory, selected.capacity())?;
     selected.resize(candidates.len(), false);
 
@@ -81,10 +84,7 @@ pub(in crate::workbench::recovery_executor::relational) fn collect_producer_rule
         .ok_or(RecoveryError::InvalidCheckpoint)?;
     // Reserve both rule storage and marker copies before cloning either
     let mut producers_memory = reserve(admission, bytes)?;
-    let mut producers = Vec::new();
-    producers
-        .try_reserve_exact(count)
-        .map_err(|error| operational("relational producer allocation failed", error))?;
+    let mut producers = reserve_exact(count, "relational producer allocation failed")?;
     let actual_bytes = producers
         .capacity()
         .checked_mul(size_of::<(usize, RelationalTransformRule)>())
@@ -143,13 +143,11 @@ fn reserve(
 ) -> Result<Option<MemoryLease>, RecoveryExecutionError> {
     admission
         .map(|admission| {
-            admission
-                .memory
-                .try_reserve(
-                    MemoryClass::Executor,
-                    u64::try_from(bytes).map_err(|_| RecoveryError::InvalidCheckpoint)?,
-                )
-                .map_err(|error| operational("relational producer admission failed", error))
+            reserve_executor_memory(
+                admission.memory,
+                bytes,
+                "relational producer admission failed",
+            )
         })
         .transpose()
 }

@@ -8,7 +8,7 @@ use super::super::peer_cohort::{self, PeerCohort};
 use super::{
     Executor, RAW_RUN_FRAMING_RULE, RawRelationalRunInput, RecordCohortKey, RecordCohortOrigin,
     RecordFrameInput, RecoveryExecutionError, RecoveryStage, RelationalCohortKey, RelationalLane,
-    SampleCohort, StoredSample, admit_sample_views, operational, try_clone_string,
+    SampleCohort, StoredSample, append_framed_samples, operational, try_clone_string,
 };
 use l2_workbench::{
     evidence::Case,
@@ -100,7 +100,13 @@ impl Executor<'_> {
                 .get_mut(index)
                 .ok_or(RecoveryError::InvariantFailure)?;
             update_coverage(cohort)?;
-            admit_sample_views(self.case, Some(cohort), None, incoming, normal_limits)?;
+            append_framed_samples(
+                self.case,
+                cohort,
+                incoming,
+                normal_limits,
+                RelationalLane::Normal,
+            )?;
         }
         if let (Some(key), Some(limits)) = (incremental_key, incremental_limits)
             && let Some(index) = self.incremental_cohort_index(key, visited_count)?
@@ -111,12 +117,12 @@ impl Executor<'_> {
                 .get_mut(index)
                 .ok_or(RecoveryError::InvariantFailure)?;
             let result = update_coverage(cohort).and_then(|()| {
-                admit_sample_views(
+                append_framed_samples(
                     self.case,
-                    None,
-                    Some((cohort, limits)),
+                    cohort,
                     incoming,
-                    normal_limits,
+                    limits,
+                    RelationalLane::Incremental,
                 )
             });
             self.handle_incremental_allocation(result)?;
@@ -325,7 +331,7 @@ impl Executor<'_> {
     }
 }
 
-// Account conservatively for retained samples, scheduled copies, indexes, and cohort keys
+// Account linearly for new cohorts and incoming batches without quadratic re-charging
 fn incremental_metadata_bound(
     key: &RelationalCohortKey,
     samples: &[StoredSample],
@@ -333,34 +339,24 @@ fn incremental_metadata_bound(
     visited_count: usize,
 ) -> Option<usize> {
     const COHORT_COPIES: usize = 8;
-    const SAMPLE_COPIES: usize = 12;
+    const SAMPLE_COPIES: usize = 22;
     const INDEX_BYTES_PER_ITEM: usize = 512;
     const COHORT_OVERHEAD: usize = 4_096;
-    let key_bytes = key
-        .source_id
-        .capacity()
-        .checked_add(key.scope_json.capacity())?
-        .checked_add(key.endpoints_json.capacity())?
-        .checked_add(key.framing_rule_json.capacity())?
-        .checked_add(key.schema_json.capacity())?
-        .checked_add(std::mem::size_of::<SampleCohort>())?;
-    let retained_index_entries = retained.map_or(Some(0), |cohort| {
-        cohort
-            .incomplete_sessions
-            .len()
-            .checked_add(cohort.omitted_sample_ids.len())
-    })?;
-    let mut total = key_bytes
-        .checked_mul(COHORT_COPIES)?
-        .checked_add(COHORT_OVERHEAD)?
-        .checked_add(
-            visited_count
-                .checked_add(retained_index_entries)?
-                .checked_mul(INDEX_BYTES_PER_ITEM)?,
-        )?;
-    // A later search may copy the retained samples again as well as the new batch
-    let retained_samples = retained.into_iter().flat_map(|cohort| &cohort.samples);
-    for sample in samples.iter().chain(retained_samples) {
+    let mut total = visited_count.checked_mul(INDEX_BYTES_PER_ITEM)?;
+    if retained.is_none() {
+        let key_bytes = key
+            .source_id
+            .capacity()
+            .checked_add(key.scope_json.capacity())?
+            .checked_add(key.endpoints_json.capacity())?
+            .checked_add(key.framing_rule_json.capacity())?
+            .checked_add(key.schema_json.capacity())?
+            .checked_add(std::mem::size_of::<SampleCohort>())?;
+        total = total
+            .checked_add(key_bytes.checked_mul(COHORT_COPIES)?)?
+            .checked_add(COHORT_OVERHEAD)?;
+    }
+    for sample in samples {
         let bytes = std::mem::size_of::<StoredSample>()
             .checked_add(sample.context.source.capacity())?
             .checked_add(sample.context.scope.capacity())?
@@ -411,18 +407,36 @@ fn update_raw_coverage(
         omitted_runs,
         "relational raw-run omission overflowed",
     )?;
-    cohort.omitted_sessions = add_work(
-        cohort.omitted_sessions,
-        incomplete_sessions.len(),
-        "relational raw-session omission overflowed",
-    )?;
     cohort
         .incomplete_sessions
         .try_reserve(incomplete_sessions.len())
         .map_err(|source| operational("relational session omission allocation failed", source))?;
-    cohort
-        .incomplete_sessions
-        .extend(incomplete_sessions.iter().copied());
+    for &session_id in incomplete_sessions {
+        if cohort.incomplete_sessions.insert(session_id) {
+            cohort.omitted_sessions = add_work(
+                cohort.omitted_sessions,
+                1,
+                "relational raw-session omission overflowed",
+            )?;
+            let mut prior_samples = 0_usize;
+            for sample in &cohort.samples {
+                if sample.context.session == session_id {
+                    cohort.omitted_sample_ids.try_reserve(1).map_err(|source| {
+                        operational("relational omitted sample index allocation failed", source)
+                    })?;
+                    if cohort.omitted_sample_ids.insert(sample.node_id) {
+                        prior_samples =
+                            add_work(prior_samples, 1, "relational raw-run omission overflowed")?;
+                    }
+                }
+            }
+            cohort.omitted_samples = add_work(
+                cohort.omitted_samples,
+                prior_samples,
+                "relational raw-run omission overflowed",
+            )?;
+        }
+    }
     Ok(())
 }
 
@@ -605,4 +619,76 @@ fn native_http_covered_frame(
         .as_u64()?;
     let message_ranges = plan?.native_http_message_ranges(input_node_id)?;
     range_covered_by_native_messages(frame.stream_range, message_ranges).then_some(input_node_id)
+}
+
+#[cfg(test)]
+mod regression_tests {
+    use super::*;
+    use std::error::Error;
+
+    fn key() -> RelationalCohortKey {
+        RelationalCohortKey {
+            source_id: "source".into(),
+            scope_json: "scope".into(),
+            endpoints_json: "{}".into(),
+            direction: Direction::FirstToSecond,
+            framing_rule_json: RAW_RUN_FRAMING_RULE.into(),
+            schema_json: "{}".into(),
+        }
+    }
+
+    fn sample(node_id: u64, session: u64) -> StoredSample {
+        StoredSample {
+            node_id,
+            context: MessageContext {
+                source: "source".into(),
+                scope: "scope".into(),
+                session,
+                direction: Direction::FirstToSecond,
+            },
+            session_order: session,
+            direction_node_id: session,
+            episode_node_id: session,
+            stream_offset: 0,
+        }
+    }
+
+    #[test]
+    fn repeated_incomplete_session_is_counted_once_with_its_prior_samples()
+    -> Result<(), Box<dyn Error>> {
+        let mut cohort = SampleCohort::new(key());
+        cohort.samples.push(sample(10, 5));
+        cohort.samples.push(sample(11, 6));
+        let incomplete = BTreeSet::from([5]);
+        update_raw_coverage(&mut cohort, 0, &incomplete, 1)?;
+        update_raw_coverage(&mut cohort, 0, &incomplete, 1)?;
+        assert_eq!(cohort.omitted_sessions, 1);
+        // Two omitted runs plus the one admitted sample from the newly incomplete session
+        assert_eq!(cohort.omitted_samples, 3);
+        assert!(cohort.omitted_sample_ids.contains(&10));
+        assert_eq!(
+            cohort
+                .active_samples()
+                .map(|sample| sample.node_id)
+                .collect::<Vec<_>>(),
+            vec![11]
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn incremental_bound_does_not_recharge_retained_samples() -> Result<(), Box<dyn Error>> {
+        let key = key();
+        let mut retained = SampleCohort::new(key.clone());
+        retained.samples = (0..64).map(|node| sample(node, node)).collect();
+        let incoming = [sample(100, 100)];
+        let first = incremental_metadata_bound(&key, &incoming, None, 1).ok_or("overflow")?;
+        let growth =
+            incremental_metadata_bound(&key, &incoming, Some(&retained), 1).ok_or("overflow")?;
+        // A growing cohort is charged only for the new batch, never again for its retained samples
+        assert!(growth < first);
+        let empty = incremental_metadata_bound(&key, &[], Some(&retained), 0).ok_or("overflow")?;
+        assert_eq!(empty, 0);
+        Ok(())
+    }
 }

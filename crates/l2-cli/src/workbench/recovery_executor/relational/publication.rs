@@ -4,12 +4,12 @@ use super::{
     CommittedRelationalOutputs, DECODED_FRAME_KIND, DECODED_FRAME_REASON, OUTPUT_KIND,
     OUTPUT_REASON, PreparedRelationalCohort, REPORT_KIND, REPORT_VERSION, RecordCohortKey,
     RecordCohortOrigin, RecordFrameInput, RecoveryExecutionError, RecoveryResult, invalid_policy,
+    operational, reserve_exact,
 };
 use l2_workbench::{
     evidence::{Case, Edge, EvidenceStatus},
     protocol::ByteRange,
     recovery::RecoveryError,
-    sha256,
 };
 use serde_json::json;
 use std::collections::BTreeMap;
@@ -19,13 +19,10 @@ pub(super) fn publish_prepared_cohorts(
     case: &mut Case,
     prepared: &[PreparedRelationalCohort],
 ) -> Result<(CommittedRelationalOutputs, RecoveryResult), RecoveryExecutionError> {
-    let mut report_nodes = Vec::new();
+    let mut report_nodes =
+        reserve_exact(prepared.len(), "relational report node allocation failed")?;
     let mut output_node_ids = Vec::new();
     let mut decoded_record_inputs = Vec::new();
-    let mut accepted_record_schemas = Vec::new();
-    report_nodes
-        .try_reserve_exact(prepared.len())
-        .map_err(|source| operational("relational report node allocation failed", source))?;
     decoded_record_inputs
         .try_reserve(prepared.len())
         .map_err(|source| operational("decoded record cohort allocation failed", source))?;
@@ -35,9 +32,10 @@ pub(super) fn publish_prepared_cohorts(
             total.checked_add(cohort.accepted_schemas.len())
         })
         .ok_or_else(|| invalid_policy("accepted schema request count overflowed"))?;
-    accepted_record_schemas
-        .try_reserve_exact(accepted_schema_count)
-        .map_err(|source| operational("accepted record schema allocation failed", source))?;
+    let mut accepted_record_schemas = reserve_exact(
+        accepted_schema_count,
+        "accepted record schema allocation failed",
+    )?;
 
     // Preserve cohort order so report edges match the admitted work order
     for cohort in prepared {
@@ -281,10 +279,10 @@ fn route_record_inputs(
                 .saturating_add(accepted_by_candidate.len()),
         )
         .map_err(|source| operational("decoded record cohort allocation failed", source))?;
-    let mut accepted_record_schemas = Vec::new();
-    accepted_record_schemas
-        .try_reserve_exact(accepted_by_candidate.len())
-        .map_err(|source| operational("accepted record schema allocation failed", source))?;
+    let mut accepted_record_schemas = reserve_exact(
+        accepted_by_candidate.len(),
+        "accepted record schema allocation failed",
+    )?;
     for (candidate_index, accepted) in accepted_by_candidate {
         let frames = published_frames
             .by_candidate
@@ -298,14 +296,14 @@ fn route_record_inputs(
         {
             return Err(RecoveryError::InvariantFailure.into());
         }
-        let mut accepted_input_node_ids = Vec::new();
-        accepted_input_node_ids
-            .try_reserve_exact(accepted.frame_indices.len())
-            .map_err(|source| operational("accepted schema input allocation failed", source))?;
-        let mut remaining_inputs = Vec::new();
-        remaining_inputs
-            .try_reserve_exact(frames.len().saturating_sub(accepted.frame_indices.len()))
-            .map_err(|source| operational("unassigned record input allocation failed", source))?;
+        let mut accepted_input_node_ids = reserve_exact(
+            accepted.frame_indices.len(),
+            "accepted schema input allocation failed",
+        )?;
+        let mut remaining_inputs = reserve_exact(
+            frames.len().saturating_sub(accepted.frame_indices.len()),
+            "unassigned record input allocation failed",
+        )?;
         for (frame_index, frame_input) in frames.into_iter().enumerate() {
             if accepted.frame_indices.binary_search(&frame_index).is_ok() {
                 accepted_input_node_ids.push(frame_input.node_id);
@@ -360,6 +358,11 @@ fn publish_decoded_frame(
     source_id: &str,
     frame: &super::DecodedFrameOutput,
 ) -> Result<(u64, String), RecoveryExecutionError> {
+    // Store the blob once and reuse its SHA-256 identity instead of hashing the bytes twice
+    let blob_id = case.add_blob(&frame.bytes)?;
+    let frame_sha256 = blob_id
+        .strip_prefix("sha256:")
+        .ok_or(RecoveryError::InvariantFailure)?;
     let frame_details = json!({
         "representation":"raw_bytes",
         "relational_decoded_frame":true,
@@ -377,10 +380,14 @@ fn publish_decoded_frame(
         "seed_sample":frame.seed_sample,
         "payload_range":frame.payload_range,
         "length":frame.bytes.len(),
-        "sha256":sha256(&frame.bytes),
+        "sha256":frame_sha256,
     });
-    let decoded_node =
-        case.add_bytes_node(DECODED_FRAME_KIND, &frame.bytes, Vec::new(), frame_details)?;
+    let decoded_node = case.add_node(
+        DECODED_FRAME_KIND,
+        Some(blob_id.as_str()),
+        Vec::new(),
+        frame_details,
+    )?;
     let mut parents = vec![frame.input_node_id, frame.seed_sample];
     parents.sort_unstable();
     parents.dedup();
@@ -402,16 +409,5 @@ fn publish_decoded_frame(
             reason: DECODED_FRAME_REASON.to_owned(),
         },
     )?;
-    let blob_id = case
-        .node(decoded_node)
-        .and_then(|node| node.blob.clone())
-        .ok_or(RecoveryError::InvariantFailure)?;
     Ok((decoded_node, blob_id))
-}
-
-fn operational(
-    context: &'static str,
-    source: impl std::error::Error + Send + Sync + 'static,
-) -> RecoveryExecutionError {
-    super::operational(context, source)
 }

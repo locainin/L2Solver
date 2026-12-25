@@ -1,26 +1,34 @@
 //! Continue one queued relational candidate across durable search boundaries
 
 use super::{ActiveSearch, RelationalProgress};
-use crate::workbench::recovery_executor::relational::{
-    GateAssessment, PreparedRelationalCohort, RelationalDiscoveryContext, operational,
-    record_gate::{
-        GateStatus, SchemaCacheRestoreContext, SchemaPlanCache, verify_assessment,
-        verify_structural_assessment,
+use crate::{
+    io_writers::BoundedCounter,
+    workbench::recovery_executor::{
+        Executor, RecoveryCandidateId, RecoveryError, RecoveryExecutionError,
+        checkpoint::{self as executor_checkpoint, CheckpointUnavailable},
+        execution_state::SchedulerCursor,
+        relational::{
+            GateAssessment, PreparedRelationalCohort, RelationalDiscoveryContext, check_cancelled,
+            operational,
+            record_gate::{
+                GateStatus, SchemaCacheRestoreContext, SchemaPlanCache, verify_assessment,
+                verify_structural_assessment,
+            },
+            reserve_exact, reserve_executor_memory,
+            search::{self, CandidateGate, FinishEvaluationContext},
+        },
+        resume::RecoveryResume,
     },
-    search::{self, CandidateGate, FinishEvaluationContext},
-};
-use crate::workbench::recovery_executor::{
-    Executor, RecoveryCandidateId, RecoveryError, RecoveryExecutionError,
-    checkpoint as executor_checkpoint, execution_state::SchedulerCursor, resume::RecoveryResume,
 };
 use l2_workbench::{
     job::{MemoryBudget, MemoryClass, MemoryLease, admit_json},
     protocol::{
-        RelationalCursorError, RelationalEvaluationError, RelationalReplayHistory,
-        RelationalRestoreBudget, RelationalSearchSession, RelationalSearchStep,
-        RelationalTransformEvaluationContext, RelationalTransformEvaluationOptions,
+        RelationalCursorError, RelationalReplayHistory, RelationalRestoreBudget,
+        RelationalSearchSession, RelationalSearchStep, RelationalTransformEvaluationContext,
+        RelationalTransformEvaluationOptions,
     },
 };
+use serde_json::Value;
 
 // Bound the amount of search between opportunities to save a completed candidate
 const SEARCH_SLICE: usize = 32;
@@ -93,11 +101,7 @@ pub(in crate::workbench::recovery_executor) fn prepare(
             search::prepare_cohort_inputs(executor.case, &context, &base_plan, remaining)?;
         let mut history = if preparation.preflight.is_none() {
             let limits = executor.policy.relational_transform_plan.limits;
-            let records_history = executor.policy.relational_incremental_plan.is_some()
-                && executor
-                    .relational_samples
-                    .incremental_metadata_stop
-                    .is_none();
+            let records_history = search::records_history(executor);
             take_history(
                 &mut executor.relational_samples.histories,
                 limits.max_cohorts,
@@ -238,13 +242,11 @@ fn prepare_one(
     let _preparation = memory
         .try_reserve(MemoryClass::Executor, preparation_bytes)
         .map_err(|error| operational("relational preparation admission failed", error))?;
-    let _retained = memory
-        .try_reserve(
-            MemoryClass::Executor,
-            u64::try_from(plan.limits.max_total_bytes)
-                .map_err(|_| RecoveryError::InvalidCheckpoint)?,
-        )
-        .map_err(|error| operational("relational search admission failed", error))?;
+    let _retained = reserve_executor_memory(
+        memory,
+        plan.limits.max_total_bytes,
+        "relational search admission failed",
+    )?;
     let job = executor.job.as_ref().map(|progress| &progress.job);
     let mut session = RelationalSearchSession::new(
         &samples,
@@ -255,15 +257,8 @@ fn prepare_one(
         },
         history,
     )?;
-    let mut gate = CandidateGate::new(
-        &samples,
-        &context.samples,
-        context.key.framing_rule_json == super::super::RAW_RUN_FRAMING_RULE,
-        executor.policy.record_schema_proposal_limits,
-        executor.policy.artifact_validation_policy,
-        job,
-    )
-    .with_structural_admission(memory, resume.executor_limit());
+    let mut gate = CandidateGate::for_cohort(executor, context, &samples, job)?
+        .with_structural_admission(memory, resume.executor_limit());
     let mut assessment_memory = Vec::new();
     let mut restored_memory = None;
     let mut search_cursor = if let Some(saved) = saved {
@@ -274,11 +269,21 @@ fn prepare_one(
                 memory,
                 restore_work,
                 |evaluation_context, candidate, _outputs, value, work| {
-                    let encoded =
-                        executor_checkpoint::encode(&value, resume.executor_limit(), Some(memory))
-                            .map_err(RelationalCursorError::Assessment)?;
-                    let admission =
-                        admit_json(&encoded.0, memory, MemoryClass::Executor).map_err(|error| {
+                    // Measure and admit the parsed Value directly without serializing a temporary Vec
+                    let mut counter =
+                        BoundedCounter::new(resume.executor_limit(), "relational assessment");
+                    serde_json::to_writer(&mut counter, &value).map_err(|error| {
+                        RelationalCursorError::Assessment(if counter.exceeded() {
+                            executor_checkpoint::unavailable(CheckpointUnavailable::SizeLimit)
+                        } else {
+                            operational("relational assessment encoding failed", error)
+                        })
+                    })?;
+                    let retained_bytes = json_value_retained_bytes(&value)
+                        .ok_or(RelationalCursorError::InvalidCheckpoint)?;
+                    let retained_lease = memory
+                        .try_reserve(MemoryClass::Executor, retained_bytes)
+                        .map_err(|error| {
                             RelationalCursorError::Assessment(operational(
                                 "relational assessment admission failed",
                                 error,
@@ -291,21 +296,18 @@ fn prepare_one(
                         || assessment.structural_evidence.is_some()
                     {
                         let report = search::empty_gate_report(evaluation_context);
-                        let mut validation = SchemaCacheRestoreContext {
-                            raw_directional_run: context.key.framing_rule_json
-                                == super::super::RAW_RUN_FRAMING_RULE,
-                            samples: &samples,
-                            stored_samples: &context.samples,
-                            report: &report,
-                            relational_limits: plan.limits,
-                            schema_limits: executor.policy.record_schema_proposal_limits,
-                            artifact_policy: executor.policy.artifact_validation_policy,
-                            maximum_checkpoint_bytes: resume.executor_limit(),
-                            maximum_workspace_bytes: resume.executor_limit(),
+                        let mut validation = SchemaCacheRestoreContext::for_cohort(
+                            executor,
+                            context,
+                            &samples,
+                            &report,
+                            plan.limits,
+                            resume.executor_limit(),
+                            resume.executor_limit(),
                             memory,
                             work,
                             job,
-                        };
+                        );
                         if let Some(accepted) = &assessment.accepted_schema {
                             verify_assessment(&candidate.rule, accepted, &mut validation)
                                 .map_err(RelationalCursorError::Assessment)?;
@@ -319,7 +321,7 @@ fn prepare_one(
                             .map_err(RelationalCursorError::Assessment)?;
                         }
                     }
-                    assessment_memory.push(admission.into_retained());
+                    assessment_memory.push(retained_lease);
                     Ok(assessment)
                 },
             )
@@ -335,21 +337,18 @@ fn prepare_one(
         });
         gate.schema_plan_cache = SchemaPlanCache::restore_checkpoint(
             &saved.gate,
-            SchemaCacheRestoreContext {
-                raw_directional_run: context.key.framing_rule_json
-                    == super::super::RAW_RUN_FRAMING_RULE,
-                samples: &samples,
-                stored_samples: &context.samples,
-                report: &report,
-                relational_limits: plan.limits,
-                schema_limits: executor.policy.record_schema_proposal_limits,
-                artifact_policy: executor.policy.artifact_validation_policy,
-                maximum_checkpoint_bytes: resume.executor_limit(),
-                maximum_workspace_bytes: resume.executor_limit(),
+            SchemaCacheRestoreContext::for_cohort(
+                executor,
+                context,
+                &samples,
+                &report,
+                plan.limits,
+                resume.executor_limit(),
+                resume.executor_limit(),
                 memory,
-                work: restore_work,
+                restore_work,
                 job,
-            },
+            ),
         )?;
         #[cfg(test)]
         resume.check_relational_allocation_test_failure()?;
@@ -370,7 +369,7 @@ fn prepare_one(
                     gate.evaluate(evaluation_context, candidate, discovery, heldout)
                 },
             )
-            .map_err(evaluation_error)?;
+            .map_err(search::evaluation_error)?;
         match step {
             RelationalSearchStep::Complete(evaluation) => {
                 let result = search::finish_evaluation(
@@ -433,16 +432,85 @@ fn admit_prepared(
             .limit_bytes,
     )
     .map_err(|_| RecoveryError::InvalidCheckpoint)?;
-    // Charge the retained data by its actual bounded representation, not the cohort maximum
-    let encoded = executor_checkpoint::encode(&*cohort, limit, Some(memory))?;
-    let admission = admit_json(&encoded.0, memory, MemoryClass::Executor)
-        .map_err(|error| operational("relational cohort admission failed", error))?;
-    cohort.retained_memory = Some(admission.into_retained());
+    // Count serialized JSON bytes without allocating a throwaway Vec<u8> buffer
+    let mut counter = BoundedCounter::new(limit, "relational cohort");
+    serde_json::to_writer(&mut counter, &*cohort).map_err(|error| {
+        if counter.exceeded() {
+            executor_checkpoint::unavailable(CheckpointUnavailable::SizeLimit)
+        } else {
+            operational("relational cohort encoding failed", error)
+        }
+    })?;
+    let retained_bytes = counter
+        .written()
+        .checked_mul(2)
+        .ok_or(RecoveryError::InvalidCheckpoint)?;
+    let lease =
+        reserve_executor_memory(memory, retained_bytes, "relational cohort admission failed")?;
+    cohort.retained_memory = Some(lease);
     cohort.producer_memory = None;
     for (_, evidence) in &mut cohort.structural_evidence {
         evidence.release_capture_admission();
     }
     Ok(())
+}
+
+fn json_value_retained_bytes(value: &Value) -> Option<u64> {
+    let value_bytes = u64::try_from(4 * size_of::<Value>() + 2 * size_of::<usize>()).ok()?;
+    let mut total = 0_u64;
+    let mut stack = vec![value];
+    while let Some(node) = stack.pop() {
+        total = total.checked_add(value_bytes)?;
+        match node {
+            Value::Null | Value::Bool(_) | Value::Number(_) => {}
+            Value::String(text) => {
+                let bytes = u64::try_from(text.len()).ok()?.checked_mul(2)?;
+                total = total.checked_add(bytes)?;
+            }
+            Value::Array(items) => stack.extend(items),
+            Value::Object(entries) => {
+                for (key, entry_value) in entries {
+                    let key_bytes = u64::try_from(key.len()).ok()?.checked_mul(2)?;
+                    total = total.checked_add(value_bytes)?.checked_add(key_bytes)?;
+                    stack.push(entry_value);
+                }
+            }
+        }
+    }
+    Some(total)
+}
+
+fn prepared_cohorts_have_complete_structural_evidence(
+    prepared: &[PreparedRelationalCohort],
+) -> bool {
+    prepared.iter().all(|cohort| {
+        let Ok(value) = serde_json::from_slice::<Value>(&cohort.report_bytes) else {
+            return false;
+        };
+        let Some(checks) = value
+            .get("application_evidence_checks")
+            .and_then(Value::as_array)
+        else {
+            return true;
+        };
+        checks.iter().all(|check| {
+            let structural = check.get("structurally_supported") == Some(&Value::Bool(true))
+                || check.get("status").and_then(Value::as_str) == Some("structurally_supported");
+            if !structural {
+                return true;
+            }
+            check
+                .get("candidate_index")
+                .and_then(Value::as_u64)
+                .and_then(|id| usize::try_from(id).ok())
+                .is_some_and(|index| {
+                    cohort
+                        .structural_evidence
+                        .binary_search_by_key(&index, |(candidate, _)| *candidate)
+                        .is_ok()
+                })
+        })
+    })
 }
 
 fn save_boundary(
@@ -454,6 +522,15 @@ fn save_boundary(
     search_cursor: &l2_workbench::protocol::RelationalSearchCursor<GateAssessment>,
     gate: &CandidateGate<'_>,
 ) -> Result<(), RecoveryExecutionError> {
+    if let Some(progress) = &cursor.active_relational
+        && !prepared_cohorts_have_complete_structural_evidence(&progress.prepared)
+    {
+        resume.unrepresentable_or_error(
+            executor,
+            executor_checkpoint::unavailable(CheckpointUnavailable::SizeLimit),
+        )?;
+        return Ok(());
+    }
     let limit = resume.executor_limit();
     let Some(cursor_buffer) = encode_cursor(executor, resume, memory, session, search_cursor)?
     else {
@@ -504,10 +581,7 @@ fn save_boundary(
         .active_relational
         .as_mut()
         .ok_or(RecoveryError::InvariantFailure)?;
-    let mut leases = Vec::new();
-    leases
-        .try_reserve_exact(3)
-        .map_err(|error| operational("relational checkpoint charge allocation failed", error))?;
+    let mut leases = reserve_exact(3, "relational checkpoint charge allocation failed")?;
     leases.push(cursor_buffer.1);
     leases.extend(gate_buffer.1);
     leases.extend(history_buffer.1);
@@ -540,6 +614,14 @@ fn encode_cursor(
     #[cfg(not(test))]
     let limit = resume.executor_limit();
     let encoded = session.encode_checkpoint(search_cursor, limit, memory, |assessment, writer| {
+        if assessment.status == GateStatus::StructurallySupported
+            && assessment.structural_evidence.is_none()
+        {
+            // Structural evidence that could not fit in the capture budget cannot be checkpointed
+            return Err(executor_checkpoint::unavailable(
+                CheckpointUnavailable::SizeLimit,
+            ));
+        }
         validate_saved_assessment(None, assessment)
             .map_err(|_| RecoveryError::InvalidCheckpoint)?;
         serde_json::to_writer(writer, assessment)
@@ -552,6 +634,13 @@ fn encode_cursor(
                 executor,
                 operational("relational cursor encoding failed", error),
             )?;
+            Ok(None)
+        }
+        Err(RelationalCursorError::Assessment(error))
+            if executor_checkpoint::unavailable_reason(&error)
+                == Some(CheckpointUnavailable::SizeLimit) =>
+        {
+            resume.unrepresentable_or_error(executor, error)?;
             Ok(None)
         }
         Err(error) => Err(operational("relational cursor encoding failed", error)),
@@ -608,10 +697,8 @@ fn cursor_error(
     error: RelationalCursorError<RecoveryExecutionError>,
     job: Option<&l2_workbench::job::Job>,
 ) -> RecoveryExecutionError {
-    if let Some(job) = job
-        && let Err(cancelled) = job.check_cancelled()
-    {
-        return cancelled.into();
+    if let Err(cancelled) = check_cancelled(job) {
+        return cancelled;
     }
     match error {
         RelationalCursorError::Assessment(error) => error,
@@ -634,15 +721,75 @@ fn validate_saved_assessment(
     Ok(())
 }
 
-fn evaluation_error(
-    error: RelationalEvaluationError<RecoveryExecutionError>,
-) -> RecoveryExecutionError {
-    match error {
-        RelationalEvaluationError::Search(error) => error.into(),
-        RelationalEvaluationError::Evaluator(error) => error,
-        RelationalEvaluationError::EvaluatorWorkLimit { .. } => {
-            super::super::invalid_policy("relational record gate exceeded its shared work budget")
+#[cfg(test)]
+mod regression_tests {
+    use super::*;
+    use crate::workbench::recovery_executor::relational::{RelationalCohortKey, RelationalLane};
+    use l2_workbench::protocol::Direction;
+
+    fn cohort(check: &Value) -> PreparedRelationalCohort {
+        PreparedRelationalCohort {
+            context: RelationalDiscoveryContext {
+                lane: RelationalLane::Normal,
+                key: RelationalCohortKey {
+                    source_id: "source".into(),
+                    scope_json: "scope".into(),
+                    endpoints_json: "{}".into(),
+                    direction: Direction::FirstToSecond,
+                    framing_rule_json: "framed".into(),
+                    schema_json: "{}".into(),
+                },
+                sample_node_ids: Vec::new(),
+                samples: Vec::new(),
+                sessions_available: 2,
+                omitted_sessions: 0,
+                omitted_samples: 0,
+                source_eligibility_omissions: 0,
+                input_coverage_complete: true,
+            },
+            report_bytes: serde_json::to_vec(
+                &serde_json::json!({"application_evidence_checks":[check]}),
+            )
+            .unwrap_or_default(),
+            outputs: Vec::new(),
+            decoded_frames: Vec::new(),
+            accepted_schemas: Vec::new(),
+            structural_evidence: Vec::new(),
+            producer_rules: Vec::new(),
+            producer_memory: None,
+            published_rules: Vec::new(),
+            history_used: false,
+            report_details_complete: true,
+            search_exhaustive_within_plan: false,
+            candidate_limit_remaining: 0,
+            locator_candidate_limit_remaining: 0,
+            work_bytes_remaining: 0,
+            reason: None,
+            retained_memory: None,
         }
-        _ => super::super::invalid_policy("relational candidate evaluation failed unexpectedly"),
+    }
+
+    #[test]
+    fn structural_claim_without_captured_evidence_is_not_checkpointable() {
+        let structural = serde_json::json!({
+            "candidate_index":0,"status":"structurally_supported","structurally_supported":true,
+        });
+        let pending = serde_json::json!({
+            "candidate_index":0,"status":"pending","structurally_supported":false,
+        });
+        // Saving this cohort would produce a checkpoint that restore must reject
+        assert!(!prepared_cohorts_have_complete_structural_evidence(&[
+            cohort(&structural)
+        ]));
+        assert!(prepared_cohorts_have_complete_structural_evidence(&[
+            cohort(&pending)
+        ]));
+    }
+
+    #[test]
+    fn assessment_value_charge_covers_strings_and_nesting() {
+        let small = json_value_retained_bytes(&serde_json::json!({"a":1}));
+        let large = json_value_retained_bytes(&serde_json::json!({"a":[{"b":"x".repeat(64)}]}));
+        assert!(small.zip(large).is_some_and(|(small, large)| small < large));
     }
 }

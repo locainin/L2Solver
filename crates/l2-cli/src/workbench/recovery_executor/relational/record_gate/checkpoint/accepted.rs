@@ -5,12 +5,12 @@ use crate::workbench::recovery_executor::{
     RecoveryExecutionError,
     relational::{
         DecodedFrameOutput, aggregate_validator, application::validate_accepted_record_schema,
-        operational, record_gate::AcceptedRecordSchema,
+        check_cancelled, operational, record_gate::AcceptedRecordSchema, reserve_exact,
+        reserve_executor_memory,
     },
 };
 use l2_workbench::{
-    artifact::{ArtifactValidationOutcome, PngChunk},
-    job::MemoryClass,
+    artifact::{ArtifactValidationFormat, ArtifactValidationOutcome, PngChunk},
     protocol::{
         RecordAssemblyInput, RecordInput, RecordLimits, RecordParseReport, RecordWorkBudget,
         assemble_record_groups_from_inputs,
@@ -29,14 +29,11 @@ pub(in crate::workbench::recovery_executor::relational) fn verify(
         return Err(RecoveryError::InvalidCheckpoint.into());
     }
     // Parsing, assembly, and validation share one bounded temporary workspace
-    let _memory = context
-        .memory
-        .try_reserve(
-            MemoryClass::Executor,
-            u64::try_from(context.maximum_workspace_bytes)
-                .map_err(|_| RecoveryError::InvalidCheckpoint)?,
-        )
-        .map_err(|error| operational("schema checkpoint validation admission failed", error))?;
+    let _memory = reserve_executor_memory(
+        context.memory,
+        context.maximum_workspace_bytes,
+        "schema checkpoint validation admission failed",
+    )?;
     let logical_workspace = context.maximum_workspace_bytes / 16;
     let frame_storage = accepted
         .frame_indices
@@ -56,17 +53,12 @@ pub(in crate::workbench::recovery_executor::relational) fn verify(
     limits.max_report_bytes = limits.max_report_bytes.min(logical_workspace);
     limits.max_output_bytes = limits.max_output_bytes.min(logical_workspace);
     let inputs = collect_inputs(accepted, frames)?;
-    let mut reports = Vec::new();
-    reports
-        .try_reserve_exact(inputs.len())
-        .map_err(|error| operational("schema checkpoint report allocation failed", error))?;
+    let mut reports = reserve_exact(inputs.len(), "schema checkpoint report allocation failed")?;
     let mut work = RecordWorkBudget::new(context.work.remaining_verification_work_bytes());
     let mut metadata_bytes = 0_usize;
     let parsed = (|| {
         for input in &inputs {
-            if let Some(job) = context.job {
-                job.check_cancelled()?;
-            }
+            check_cancelled(context.job)?;
             let mut parse_limits = limits;
             parse_limits.max_report_bytes = limits.max_report_bytes - metadata_bytes;
             let report = input
@@ -105,10 +97,10 @@ fn collect_inputs<'a>(
     accepted: &AcceptedRecordSchema,
     frames: &'a [DecodedFrameOutput],
 ) -> Result<Vec<RecordInput<'a>>, RecoveryExecutionError> {
-    let mut inputs = Vec::new();
-    inputs
-        .try_reserve_exact(accepted.frame_indices.len())
-        .map_err(|error| operational("schema checkpoint input allocation failed", error))?;
+    let mut inputs = reserve_exact(
+        accepted.frame_indices.len(),
+        "schema checkpoint input allocation failed",
+    )?;
     for index in &accepted.frame_indices {
         let frame = frames.get(*index).ok_or(RecoveryError::InvalidCheckpoint)?;
         inputs.push(RecordInput::new(&frame.bytes));
@@ -125,10 +117,8 @@ fn verify_assembly(
     logical_workspace: usize,
     context: &mut SchemaCacheRestoreContext<'_, '_>,
 ) -> Result<(), RecoveryExecutionError> {
-    let mut assembly_inputs = Vec::new();
-    assembly_inputs
-        .try_reserve_exact(inputs.len())
-        .map_err(|error| operational("schema checkpoint assembly allocation failed", error))?;
+    let mut assembly_inputs =
+        reserve_exact(inputs.len(), "schema checkpoint assembly allocation failed")?;
     let mut input_bytes = 0_usize;
     for (input, report) in inputs.iter().zip(reports) {
         input_bytes = input_bytes
@@ -153,9 +143,26 @@ fn verify_assembly(
         .ok_or(RecoveryError::InvalidCheckpoint)?;
     let bytes = group.candidate_bytes();
     replay::charge(context, bytes.len())?;
-    if let Some(job) = context.job {
-        job.check_cancelled()?;
-    }
+    check_cancelled(context.job)?;
+    let (outcome, _) = run_checkpoint_artifact_validator(
+        accepted.artifact_format,
+        bytes,
+        logical_workspace,
+        context,
+    )?;
+    require_exact_checkpoint_artifact(
+        &outcome,
+        bytes.len(),
+        "saved artifact verification was resource limited",
+    )
+}
+
+pub(in crate::workbench::recovery_executor::relational) fn run_checkpoint_artifact_validator<'a>(
+    format: ArtifactValidationFormat,
+    bytes: &'a [u8],
+    logical_workspace: usize,
+    context: &mut SchemaCacheRestoreContext<'_, '_>,
+) -> Result<(ArtifactValidationOutcome<'a>, usize), RecoveryExecutionError> {
     // The same structural parser must establish the same complete object boundary again
     let mut policy = context.artifact_policy;
     policy.png_limits.max_chunks = policy
@@ -166,20 +173,25 @@ fn verify_assembly(
         logical_workspace.min(context.work.remaining_verification_work_bytes());
     let validator = aggregate_validator(policy, bytes.len(), expansion_allowance)?;
     let mut expansion_remaining = expansion_allowance;
-    let outcome = validator.validate_as_with_zip_budget(
-        accepted.artifact_format,
-        bytes,
-        &mut expansion_remaining,
-    );
-    replay::charge(context, expansion_allowance - expansion_remaining)?;
+    let outcome = validator.validate_as_with_zip_budget(format, bytes, &mut expansion_remaining);
+    let expansion_work = expansion_allowance - expansion_remaining;
+    replay::charge(context, expansion_work)?;
+    Ok((outcome, expansion_work))
+}
+
+pub(in crate::workbench::recovery_executor::relational) fn require_exact_checkpoint_artifact(
+    outcome: &ArtifactValidationOutcome<'_>,
+    expected_length: usize,
+    omitted_message: &'static str,
+) -> Result<(), RecoveryExecutionError> {
     match outcome {
         ArtifactValidationOutcome::Validated { range, .. }
-            if range.offset == 0 && range.length == bytes.len() =>
+            if range.offset == 0 && range.length == expected_length =>
         {
             Ok(())
         }
         ArtifactValidationOutcome::Omitted { reason, .. } => Err(operational(
-            "saved artifact verification was resource limited",
+            omitted_message,
             std::io::Error::other(format!("{reason:?}")),
         )),
         _ => Err(RecoveryError::InvalidCheckpoint.into()),

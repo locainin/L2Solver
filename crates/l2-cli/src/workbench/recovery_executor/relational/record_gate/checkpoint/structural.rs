@@ -4,13 +4,14 @@ use super::SchemaCacheRestoreContext;
 use crate::workbench::recovery_executor::{
     RecoveryExecutionError,
     relational::{
-        DecodedFrameOutput, operational,
+        DecodedFrameOutput, charge_verification, check_cancelled, operational,
         record_gate::{SchemaPlan, screen},
+        reserve_exact, reserve_executor_memory,
     },
 };
 use l2_workbench::{
-    job::{Job, MemoryBudget, MemoryClass, MemoryLease},
-    protocol::{ByteRange, RecordSchema},
+    job::{Job, MemoryBudget, MemoryLease},
+    protocol::{ByteRange, RecordSchema, RecordSchemaProposalLimits},
     recovery::RecoveryError,
 };
 use std::sync::Arc;
@@ -89,16 +90,9 @@ pub(in crate::workbench::recovery_executor::relational) fn capture_witness(
                 .ok_or(RecoveryError::InvalidCheckpoint)?,
         )
         .ok_or(RecoveryError::InvalidCheckpoint)?;
-    let mut lease = memory
-        .try_reserve(
-            MemoryClass::Executor,
-            u64::try_from(temporary).map_err(|_| RecoveryError::InvalidCheckpoint)?,
-        )
-        .map_err(|error| operational("structural witness admission failed", error))?;
-    let mut frame_indices = Vec::new();
-    frame_indices
-        .try_reserve_exact(indices.len())
-        .map_err(|error| operational("structural witness allocation failed", error))?;
+    let mut lease =
+        reserve_executor_memory(memory, temporary, "structural witness admission failed")?;
+    let mut frame_indices = reserve_exact(indices.len(), "structural witness allocation failed")?;
     frame_indices.extend_from_slice(indices);
     let frame_indices: Arc<[usize]> = Arc::from(frame_indices);
     lease
@@ -158,12 +152,11 @@ pub(in crate::workbench::recovery_executor::relational) fn capture_evidence(
     if total_bytes > maximum {
         return Ok(None);
     }
-    let lease = memory
-        .try_reserve(
-            MemoryClass::Executor,
-            u64::try_from(wrapper_bytes).map_err(|_| RecoveryError::InvalidCheckpoint)?,
-        )
-        .map_err(|error| operational("structural evidence admission failed", error))?;
+    let lease = reserve_executor_memory(
+        memory,
+        wrapper_bytes,
+        "structural evidence admission failed",
+    )?;
     let has_uniform = witnesses
         .iter()
         .any(|witness| !witness.family && covers_all(witness, frames.len()));
@@ -183,7 +176,9 @@ pub(in crate::workbench::recovery_executor::relational) fn capture_evidence(
     if !has_uniform && (plan.has_unassigned_family_messages || !plan.family_search_complete) {
         return Ok(None);
     }
-    let Some(family_selectors) = capture_family_selectors(plan, frames, job)? else {
+    let max_field_offset = plan_max_field_offset(plan);
+    let Some(family_selectors) = capture_family_selectors(plan, frames, max_field_offset, job)?
+    else {
         return Ok(None);
     };
     let evidence = StructuralEvidence {
@@ -191,15 +186,25 @@ pub(in crate::workbench::recovery_executor::relational) fn capture_evidence(
         family_selectors,
         capture_memory: Some(Arc::new(lease)),
     };
-    if !family_coverage(&evidence, frames, job, !has_uniform)? {
+    if !family_coverage(&evidence, frames, max_field_offset, job, !has_uniform)? {
         return Ok(None);
     }
     Ok(Some(evidence))
 }
 
+fn plan_max_field_offset(plan: &SchemaPlan) -> usize {
+    // Selectors were discovered under the widest field-offset limit used by this plan
+    plan.alternatives
+        .iter()
+        .map(|alternative| alternative.limits.max_field_offset)
+        .max()
+        .unwrap_or_else(|| RecordSchemaProposalLimits::default().max_field_offset)
+}
+
 fn capture_family_selectors(
     plan: &SchemaPlan,
     frames: &[DecodedFrameOutput],
+    max_field_offset: usize,
     job: Option<&Job>,
 ) -> Result<Option<Vec<FamilySelector>>, RecoveryExecutionError> {
     let Some(selectors) = plan
@@ -212,14 +217,9 @@ fn capture_family_selectors(
     if selectors.is_empty() || selectors.len() > MAX_SELECTORS {
         return Ok(None);
     }
-    let mut family_selectors = Vec::new();
-    family_selectors
-        .try_reserve_exact(selectors.len())
-        .map_err(|error| operational("family witness allocation failed", error))?;
+    let mut family_selectors = reserve_exact(selectors.len(), "family witness allocation failed")?;
     for selector in selectors {
-        if let Some(job) = job {
-            job.check_cancelled()?;
-        }
+        check_cancelled(job)?;
         let Some(start) = selector
             .pointer("/range/start")
             .and_then(serde_json::Value::as_u64)
@@ -235,7 +235,7 @@ fn capture_family_selectors(
             return Ok(None);
         };
         let range = ByteRange { start, end };
-        if !valid_range(range) {
+        if !valid_range(range, max_field_offset) {
             return Ok(None);
         }
         let Some(families) = selector
@@ -261,14 +261,9 @@ fn capture_family_values(
     range: ByteRange,
     job: Option<&Job>,
 ) -> Result<Option<Vec<Vec<u8>>>, RecoveryExecutionError> {
-    let mut values = Vec::new();
-    values
-        .try_reserve_exact(families.len())
-        .map_err(|error| operational("family value allocation failed", error))?;
+    let mut values = reserve_exact(families.len(), "family value allocation failed")?;
     for family in families {
-        if let Some(job) = job {
-            job.check_cancelled()?;
-        }
+        check_cancelled(job)?;
         let Some(sample) = family
             .get("training_samples")
             .and_then(serde_json::Value::as_array)
@@ -279,9 +274,7 @@ fn capture_family_values(
         };
         let mut found = None;
         for frame in frames {
-            if let Some(job) = job {
-                job.check_cancelled()?;
-            }
+            check_cancelled(job)?;
             if frame.input_node_id == sample {
                 found = Some(frame);
                 break;
@@ -317,14 +310,13 @@ pub(in crate::workbench::recovery_executor::relational) fn verify(
         return Err(RecoveryError::InvalidCheckpoint.into());
     }
     let checks = membership_work(evidence, frames, context)?;
-    if !context.work.try_charge_verification(checks) {
-        return Err(operational("structural membership work limit reached",
-            l2_workbench::protocol::RelationalCursorError::<std::convert::Infallible>::RestoreWorkLimit));
-    }
+    charge_verification(
+        context.work,
+        checks,
+        "structural membership work limit reached",
+    )?;
     for frame in frames {
-        if let Some(job) = context.job {
-            job.check_cancelled()?;
-        }
+        check_cancelled(context.job)?;
         let belongs = |session: &l2_workbench::protocol::RelationalSessionId| {
             session.source == frame.context.source
                 && session.scope == frame.context.scope
@@ -349,12 +341,14 @@ pub(in crate::workbench::recovery_executor::relational) fn verify(
             .witnesses
             .iter()
             .any(|witness| !witness.family && covers_all(witness, frames.len()));
-        if evidence
-            .family_selectors
-            .iter()
-            .any(|selector| selector.range.start > context.schema_limits.max_field_offset)
-            || !family_coverage(evidence, frames, context.job, !has_uniform)?
-        {
+        // Header-restricted plans may admit one source boundary byte past the policy offset
+        if !family_coverage(
+            evidence,
+            frames,
+            context.schema_limits.max_field_offset.saturating_add(1),
+            context.job,
+            !has_uniform,
+        )? {
             return Err(RecoveryError::InvalidCheckpoint.into());
         }
         verify_training_families(evidence, frames, context)?;
@@ -378,15 +372,14 @@ pub(in crate::workbench::recovery_executor::relational) fn verify_witness(
         .len()
         .checked_mul(2 * size_of::<usize>())
         .ok_or(RecoveryError::InvalidCheckpoint)?;
-    if !context.work.try_charge_verification(index_work) {
-        return Err(operational("structural index work limit reached",
-            l2_workbench::protocol::RelationalCursorError::<std::convert::Infallible>::RestoreWorkLimit));
-    }
+    charge_verification(
+        context.work,
+        index_work,
+        "structural index work limit reached",
+    )?;
     let mut previous = None;
     for index in witness.frame_indices.iter().copied() {
-        if let Some(job) = context.job {
-            job.check_cancelled()?;
-        }
+        check_cancelled(context.job)?;
         if index >= frames.len() || previous.is_some_and(|prior| prior >= index) {
             return Err(RecoveryError::InvalidCheckpoint.into());
         }
@@ -399,8 +392,10 @@ fn covers_all(witness: &StructuralWitness, length: usize) -> bool {
     witness.frame_indices.iter().copied().eq(0..length)
 }
 
-const fn valid_range(range: ByteRange) -> bool {
-    range.start <= 15 && range.end > range.start && range.end - range.start <= MAX_SELECTOR_WIDTH
+const fn valid_range(range: ByteRange, max_field_offset: usize) -> bool {
+    range.start <= max_field_offset
+        && range.end > range.start
+        && range.end - range.start <= MAX_SELECTOR_WIDTH
 }
 
 fn membership_work(
@@ -416,9 +411,7 @@ fn membership_work(
     let mut session_count = 0_usize;
     let mut session_bytes = 0_usize;
     for session in sessions {
-        if let Some(job) = context.job {
-            job.check_cancelled()?;
-        }
+        check_cancelled(context.job)?;
         session_count = session_count
             .checked_add(1)
             .ok_or(RecoveryError::InvalidCheckpoint)?;
@@ -430,9 +423,7 @@ fn membership_work(
     }
     let mut frame_bytes = 0_usize;
     for frame in frames {
-        if let Some(job) = context.job {
-            job.check_cancelled()?;
-        }
+        check_cancelled(context.job)?;
         frame_bytes = frame_bytes
             .checked_add(frame.context.source.len())
             .and_then(|bytes| bytes.checked_add(frame.context.scope.len()))
@@ -485,9 +476,7 @@ fn verify_training_families(
             let mut first = None;
             let mut independent = false;
             for frame in frames {
-                if let Some(job) = context.job {
-                    job.check_cancelled()?;
-                }
+                check_cancelled(context.job)?;
                 if frame.bytes.get(selector.range.start..selector.range.end)
                     != Some(value.as_slice())
                 {
@@ -523,6 +512,7 @@ fn verify_training_families(
 fn family_coverage(
     evidence: &StructuralEvidence,
     frames: &[DecodedFrameOutput],
+    max_field_offset: usize,
     job: Option<&Job>,
     require_coverage: bool,
 ) -> Result<bool, RecoveryExecutionError> {
@@ -530,10 +520,8 @@ fn family_coverage(
         return Ok(false);
     }
     for selector in &evidence.family_selectors {
-        if let Some(job) = job {
-            job.check_cancelled()?;
-        }
-        if !valid_range(selector.range)
+        check_cancelled(job)?;
+        if !valid_range(selector.range, max_field_offset)
             || selector.values.is_empty()
             || selector.values.len() > MAX_VALUES
             || selector
@@ -552,9 +540,7 @@ fn family_coverage(
         }
         if require_coverage {
             for frame in frames {
-                if let Some(job) = job {
-                    job.check_cancelled()?;
-                }
+                check_cancelled(job)?;
                 if frame
                     .bytes
                     .get(selector.range.start..selector.range.end)
@@ -578,9 +564,7 @@ fn family_coverage(
                 let mut expected = witness.frame_indices.iter();
                 let mut equal = true;
                 for (index, frame) in frames.iter().enumerate() {
-                    if let Some(job) = job {
-                        job.check_cancelled()?;
-                    }
+                    check_cancelled(job)?;
                     if frame.bytes.get(selector.range.start..selector.range.end)
                         == Some(value.as_slice())
                         && expected.next().copied() != Some(index)
@@ -603,4 +587,19 @@ fn family_coverage(
         }
     }
     Ok(true)
+}
+
+#[cfg(test)]
+mod regression_tests {
+    use super::*;
+
+    #[test]
+    fn selector_range_follows_the_configured_field_offset() {
+        let late = ByteRange { start: 16, end: 18 };
+        // The selector bound follows the schema field-offset limit rather than a fixed offset
+        assert!(valid_range(late, 20));
+        assert!(!valid_range(late, 15));
+        assert!(!valid_range(ByteRange { start: 0, end: 5 }, 20));
+        assert!(!valid_range(ByteRange { start: 2, end: 2 }, 20));
+    }
 }

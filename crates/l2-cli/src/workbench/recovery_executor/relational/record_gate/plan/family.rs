@@ -6,10 +6,10 @@ use super::super::super::super::{
         limits as family_limits, reserve_exact_vec, training_sample_ids,
     },
 };
-use super::super::super::{DecodedFrameOutput, invalid_policy};
-use super::super::SchemaAlternative;
+use super::super::super::{DecodedFrameOutput, check_cancelled, invalid_policy};
 use super::super::screen::SchemaObserverOptions;
 use super::super::selection::LearningSelection;
+use super::super::{GateStatus, SchemaAlternative, SchemaGateReport};
 use super::analysis::{AnalysisRequest, analyze_group};
 use super::{LearningMessages, SchemaOffsetScope, prepare_schema_limits};
 use l2_workbench::{
@@ -20,7 +20,10 @@ use l2_workbench::{
     },
 };
 use serde_json::{Value, json};
-use std::{collections::BTreeSet, sync::Arc};
+use std::{
+    collections::{BTreeSet, HashMap, HashSet},
+    sync::Arc,
+};
 
 const STAGE: RecoveryStage = RecoveryStage::TransformDiscovery;
 
@@ -168,14 +171,15 @@ fn analyze_family_groups(
     )?;
     let (mut work_bytes, mut work_limited, mut complete) = (0_usize, false, true);
     for group in groups {
-        if let Some(job) = request.job {
-            job.check_cancelled()?;
-        }
-        let group_analysis = analyze_family_group(group, request, per_group_budget)?;
+        check_cancelled(request.job)?;
+        let remaining_budget = group_work_limit.saturating_sub(work_bytes);
+        let group_budget = per_group_budget.min(remaining_budget);
+        let group_analysis = analyze_family_group(group, request, group_budget)?;
         let next_work = work_bytes
             .checked_add(group_analysis.work_bytes)
             .ok_or_else(|| invalid_policy("family schema work count overflowed"))?;
         if next_work > group_work_limit {
+            work_bytes = group_work_limit;
             complete = false;
             work_limited = true;
             group_details.push(json!({
@@ -183,7 +187,7 @@ fn analyze_family_groups(
                 "reason": "record_schema_work_limit",
                 "family": group.details,
                 "requested_work_bytes": group_analysis.work_bytes,
-                "remaining_work_bytes": group_work_limit.saturating_sub(work_bytes),
+                "remaining_work_bytes": remaining_budget,
             }));
             break;
         }
@@ -208,14 +212,54 @@ fn analyze_family_group(
     work_limit: usize,
 ) -> Result<GroupAnalysis<Value>, RecoveryExecutionError> {
     let messages = collect_group_messages(request.frames, group)?;
+    let mut retained = reserve_exact_vec(
+        group.frames.len(),
+        STAGE,
+        "family frame index allocation failed",
+    )?;
+    retained.extend_from_slice(&group.frames);
     let observer = (request.selection.omitted_messages == 0)
         .then_some(request.observer)
         .flatten();
-    let analysis_budget = if observer.is_some() {
-        work_limit / 2
-    } else {
-        work_limit
-    };
+    // Skip schema discovery when omitted learning messages force evaluate_alternative to discard it
+    if observer.is_none() {
+        let details = json!({
+            "label": group.label,
+            "family": group.details,
+            "reason": "schema_full_application_incomplete",
+            "omitted_learning_messages": request.selection.omitted_messages,
+            "work_bytes": 0,
+            "work_limit": work_limit,
+            "search_exhaustive": false,
+        });
+        let alternative = SchemaAlternative {
+            label: format!("{}:fixed_layout", group.label),
+            frame_indices: Some(Arc::from(retained)),
+            discovery_report: Some(SchemaGateReport {
+                surviving: Vec::new(),
+                omitted_survivors: 0,
+                unexamined_combinations: None,
+            }),
+            limits: request.base_limits,
+            discovery_work_bytes: 0,
+            learning_message_count: messages.training.len(),
+            heldout_message_count: messages.heldout.len(),
+            omitted_learning_messages: request.selection.omitted_messages,
+            learning_session_count: messages.training_session_count,
+            proposal_search_exhaustive: false,
+            status: GateStatus::Pending,
+            observed: None,
+            details: details.clone(),
+        };
+        return Ok(GroupAnalysis {
+            alternatives: vec![alternative],
+            details,
+            work_bytes: 0,
+            work_limited: false,
+            complete: false,
+        });
+    }
+    let analysis_budget = work_limit / 2;
     let limits = prepare_schema_limits(
         request.base_limits,
         request.frames,
@@ -223,12 +267,6 @@ fn analyze_family_group(
         &messages,
         request.offset_scope,
     )?;
-    let mut retained = reserve_exact_vec(
-        group.frames.len(),
-        STAGE,
-        "family frame index allocation failed",
-    )?;
-    retained.extend_from_slice(&group.frames);
     let analysis = analyze_group(&AnalysisRequest {
         label: &group.label,
         family_details: Some(&group.details),
@@ -446,13 +484,18 @@ fn family_report_details(
         })
         .copied()
         .collect();
+    let training_set: HashSet<u64> = training_samples.iter().copied().collect();
+    let sample_contexts: HashMap<u64, Option<&l2_workbench::protocol::MessageContext>> = samples
+        .iter()
+        .map(|sample| (sample.sample, sample.context.as_ref()))
+        .collect();
     let unassigned_samples: Vec<_> = samples
         .iter()
         .filter(|sample| !assigned_samples.contains(&sample.sample))
         .map(|sample| {
             json!({
                 "sample": sample.sample,
-                "partition": if training_samples.contains(&sample.sample) { "training" } else { "heldout" },
+                "partition": if training_set.contains(&sample.sample) { "training" } else { "heldout" },
                 "reason": "not_assigned_to_retained_family",
                 "context": context_details(sample.context.as_ref()),
             })
@@ -485,8 +528,9 @@ fn family_report_details(
                 "sample": sample.sample,
                 "value_hex": sample.value.as_deref().map(encode_hex),
                 "reason": sample.reason.as_str(),
-                "context": samples.iter().find(|input| input.sample == sample.sample)
-                    .map_or(Value::Null, |input| context_details(input.context.as_ref())),
+                "context": sample_contexts
+                    .get(&sample.sample)
+                    .map_or(Value::Null, |context| context_details(*context)),
             })).collect::<Vec<_>>(),
             "training_coverage_complete": selector.training_coverage_complete,
             "omitted_families": selector.omitted_families,

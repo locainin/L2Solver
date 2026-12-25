@@ -315,28 +315,23 @@ pub(super) fn fit_json(fit: &l2_workbench::protocol::RelationalFit) -> Value {
     })
 }
 
-pub(super) fn insufficient_sessions_report(
+fn preflight_base_report(
     context: &RelationalDiscoveryContext,
     plan: &RelationalTransformPlan,
+    result: &'static str,
+    exhaustive: Option<bool>,
 ) -> Value {
     let mut report = json!({
         "version":REPORT_VERSION,
         "case_scope":"current_case",
         "claim_scope":"bounded_hypothesis_space",
-        "result":"not_eligible_for_independent_session_checks",
-        "eligible_for_relational_search":false,
-        "independent_corroboration":"unavailable",
-        "minimum_independent_sessions":2,
+        "result":result,
         "sessions_available":context.sessions_available,
         "input_sample_node_ids":context.sample_node_ids,
-        "omitted_sessions":context.omitted_sessions,
-        "omitted_samples":context.omitted_samples,
-        "source_eligibility_omissions":context.source_eligibility_omissions,
-        "input_coverage_complete":context.input_coverage_complete,
         "candidate_limit_remaining":plan.limits.max_candidates,
         "locator_candidate_limit_remaining":plan.limits.max_locator_candidates.saturating_mul(2),
         "work_bytes_remaining":plan.limits.max_work_bytes,
-        "search_exhaustive_within_plan":null,
+        "search_exhaustive_within_plan":exhaustive,
         "retained_rules":[],
     });
     if context.lane == super::RelationalLane::Incremental
@@ -347,29 +342,47 @@ pub(super) fn insufficient_sessions_report(
     report
 }
 
+pub(super) fn insufficient_sessions_report(
+    context: &RelationalDiscoveryContext,
+    plan: &RelationalTransformPlan,
+) -> Value {
+    let mut report = preflight_base_report(
+        context,
+        plan,
+        "not_eligible_for_independent_session_checks",
+        None,
+    );
+    if let Some(fields) = report.as_object_mut() {
+        fields.extend([
+            ("eligible_for_relational_search".to_owned(), json!(false)),
+            ("independent_corroboration".to_owned(), json!("unavailable")),
+            ("minimum_independent_sessions".to_owned(), json!(2)),
+            (
+                "omitted_sessions".to_owned(),
+                json!(context.omitted_sessions),
+            ),
+            ("omitted_samples".to_owned(), json!(context.omitted_samples)),
+            (
+                "source_eligibility_omissions".to_owned(),
+                json!(context.source_eligibility_omissions),
+            ),
+            (
+                "input_coverage_complete".to_owned(),
+                json!(context.input_coverage_complete),
+            ),
+        ]);
+    }
+    report
+}
+
 pub(super) fn budget_report(
     context: &RelationalDiscoveryContext,
     plan: &RelationalTransformPlan,
     reason: &'static str,
 ) -> Value {
-    let mut report = json!({
-        "version":REPORT_VERSION,
-        "case_scope":"current_case",
-        "claim_scope":"bounded_hypothesis_space",
-        "result":"unresolved_on_budget",
-        "reason":reason,
-        "sessions_available":context.sessions_available,
-        "input_sample_node_ids":context.sample_node_ids,
-        "candidate_limit_remaining":plan.limits.max_candidates,
-        "locator_candidate_limit_remaining":plan.limits.max_locator_candidates.saturating_mul(2),
-        "work_bytes_remaining":plan.limits.max_work_bytes,
-        "search_exhaustive_within_plan":false,
-        "retained_rules":[],
-    });
-    if context.lane == super::RelationalLane::Incremental
-        && let Some(fields) = report.as_object_mut()
-    {
-        fields.insert("search_lane".to_owned(), json!("incremental"));
+    let mut report = preflight_base_report(context, plan, "unresolved_on_budget", Some(false));
+    if let Some(fields) = report.as_object_mut() {
+        fields.insert("reason".to_owned(), json!(reason));
     }
     report
 }

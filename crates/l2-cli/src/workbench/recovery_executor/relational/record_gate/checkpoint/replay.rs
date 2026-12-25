@@ -5,8 +5,8 @@ use crate::workbench::recovery_executor::{
     RecoveryExecutionError,
     relational::{
         DecodedFrameOutput,
-        application::{DecodedFrameContext, decoded_payload_frames},
-        operational,
+        application::{DecodedFrameContext, SampleIndex, decoded_payload_frames_indexed},
+        charge_verification, check_cancelled, operational, reserve_exact,
     },
 };
 use l2_workbench::{
@@ -44,9 +44,7 @@ pub(in crate::workbench::recovery_executor::relational) fn replay(
         .checked_mul(2 * size_of::<RelationalRecordSample<'_>>())
         .ok_or(RecoveryError::InvalidCheckpoint)?;
     charge(context, scan_work)?;
-    if let Some(job) = context.job {
-        job.check_cancelled()?;
-    }
+    check_cancelled(context.job)?;
     let admitted_bytes = replay_memory(context.samples, session_count)?;
     let memory = context
         .memory
@@ -77,10 +75,8 @@ fn scan_samples(
     let mut context_bytes = 0_usize;
     let mut longest_context = 0_usize;
     for (index, sample) in context.samples.iter().enumerate() {
-        if index.is_multiple_of(256)
-            && let Some(job) = context.job
-        {
-            job.check_cancelled()?;
+        if index.is_multiple_of(256) {
+            check_cancelled(context.job)?;
         }
         let strings = sample
             .context
@@ -109,19 +105,17 @@ fn replay_outputs(
     context: &mut SchemaCacheRestoreContext<'_, '_>,
     bounds: &ReplayBounds,
 ) -> Result<Vec<RelationalAppliedOutput>, RecoveryExecutionError> {
-    let mut outputs = Vec::new();
-    outputs
-        .try_reserve_exact(bounds.session_count)
-        .map_err(|error| operational("schema checkpoint output allocation failed", error))?;
+    let mut outputs = reserve_exact(
+        bounds.session_count,
+        "schema checkpoint output allocation failed",
+    )?;
     for session in context
         .report
         .discovery_sessions
         .iter()
         .chain(&context.report.heldout_sessions)
     {
-        if let Some(job) = context.job {
-            job.check_cancelled()?;
-        }
+        check_cancelled(context.job)?;
         let lookup = context
             .samples
             .len()
@@ -136,17 +130,16 @@ fn replay_outputs(
             .and_then(|bytes| bytes.checked_add(bounds.context_bytes))
             .ok_or(RecoveryError::InvalidCheckpoint)?;
         charge(context, lookup)?;
-        let mut samples = Vec::new();
-        samples
-            .try_reserve_exact(context.samples.len())
-            .map_err(|error| operational("schema checkpoint input allocation failed", error))?;
-        for sample in context.samples {
-            if sample.context.source == session.source
+        let session_match = |sample: &&RelationalRecordSample<'_>| {
+            sample.context.source == session.source
                 && sample.context.scope == session.scope
                 && sample.context.session == session.session
-            {
-                samples.push(sample.clone());
-            }
+        };
+        let matching_count = context.samples.iter().filter(session_match).count();
+        let mut samples =
+            reserve_exact(matching_count, "schema checkpoint input allocation failed")?;
+        for sample in context.samples.iter().filter(session_match) {
+            samples.push(sample.clone());
         }
         // The existing executor checks this exclusive allowance before transforming bytes
         let allowance = context.work.remaining_verification_work_bytes();
@@ -180,11 +173,9 @@ fn materialize_frames(
     bounds: &ReplayBounds,
     outputs: &[RelationalAppliedOutput],
 ) -> Result<Vec<DecodedFrameOutput>, RecoveryExecutionError> {
-    let mut orders = Vec::new();
-    orders
-        .try_reserve_exact(outputs.len())
-        .map_err(|error| operational("schema checkpoint order allocation failed", error))?;
+    let mut orders = reserve_exact(outputs.len(), "schema checkpoint order allocation failed")?;
     orders.extend(outputs.iter().map(|output| output.session_order));
+    let sample_index = SampleIndex::build(context.samples, context.stored_samples)?;
     let frame_context = DecodedFrameContext {
         samples: context.samples,
         stored_samples: context.stored_samples,
@@ -195,9 +186,7 @@ fn materialize_frames(
     };
     let mut frames = Vec::new();
     for output in outputs {
-        if let Some(job) = context.job {
-            job.check_cancelled()?;
-        }
+        check_cancelled(context.job)?;
         let per_frame = context
             .samples
             .len()
@@ -218,7 +207,13 @@ fn materialize_frames(
         // Each mapped payload searches the source indexes and copies a full framed record
         charge(context, materialization_work)?;
         let digest = l2_workbench::sha256(&output.bytes);
-        let mut decoded = decoded_payload_frames(&frame_context, output, rule, &digest)?;
+        let mut decoded = decoded_payload_frames_indexed(
+            &frame_context,
+            Some(&sample_index),
+            output,
+            rule,
+            &digest,
+        )?;
         frames
             .try_reserve(decoded.len())
             .map_err(|error| operational("schema checkpoint frame allocation failed", error))?;
@@ -264,11 +259,9 @@ pub(in crate::workbench::recovery_executor::relational) fn charge(
     context: &mut SchemaCacheRestoreContext<'_, '_>,
     bytes: usize,
 ) -> Result<(), RecoveryExecutionError> {
-    if !context.work.try_charge_verification(bytes) {
-        return Err(operational(
-            "schema checkpoint verification work limit reached",
-            l2_workbench::protocol::RelationalCursorError::<std::convert::Infallible>::RestoreWorkLimit,
-        ));
-    }
-    Ok(())
+    charge_verification(
+        context.work,
+        bytes,
+        "schema checkpoint verification work limit reached",
+    )
 }

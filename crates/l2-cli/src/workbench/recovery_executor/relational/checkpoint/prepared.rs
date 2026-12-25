@@ -8,8 +8,8 @@ pub(in crate::workbench::recovery_executor::relational) use candidate::{
 };
 
 use super::super::{
-    PreparedRelationalCohort, RecoveryTask, operational, record_gate::SchemaCacheRestoreContext,
-    search,
+    PreparedRelationalCohort, RecoveryTask, charge_verification, check_cancelled, operational,
+    record_gate::SchemaCacheRestoreContext, reserve_executor_memory, search,
 };
 use super::{Executor, RelationalProgress};
 use crate::workbench::recovery_executor::RecoveryExecutionError;
@@ -72,12 +72,8 @@ pub(in crate::workbench::recovery_executor::relational) fn validate_prepared(
     }
     let plan_bytes = plan_clone_bytes(source_plan)?;
     charge(work, plan_bytes)?;
-    let _base_plan_memory = memory
-        .try_reserve(
-            MemoryClass::Executor,
-            u64::try_from(plan_bytes).map_err(|_| RecoveryError::InvalidCheckpoint)?,
-        )
-        .map_err(|error| operational("saved relational plan admission failed", error))?;
+    let _base_plan_memory =
+        reserve_executor_memory(memory, plan_bytes, "saved relational plan admission failed")?;
     let (_, base_plan) = executor.relational_task_plan(progress.candidate_id)?;
     let mut context = PreparedContext {
         executor,
@@ -123,9 +119,7 @@ fn validate_cohort(
     let maximum_checkpoint_bytes = context.maximum_checkpoint_bytes;
     let maximum_workspace_bytes = context.maximum_workspace_bytes;
     let job = executor.job.as_ref().map(|progress| &progress.job);
-    if let Some(job) = job {
-        job.check_cancelled()?;
-    }
+    check_cancelled(job)?;
     let (_json_memory, value) = admit_report(cohort, memory, work, maximum_checkpoint_bytes)?;
     // The projection allowance also covers the cloned cohort plan and preflight report
     let report_workspace =
@@ -137,14 +131,11 @@ fn validate_cohort(
         ));
     }
     charge(work, report_workspace)?;
-    let _report_workspace = memory
-        .try_reserve(
-            MemoryClass::Executor,
-            u64::try_from(report_workspace).map_err(|_| RecoveryError::InvalidCheckpoint)?,
-        )
-        .map_err(|error| {
-            operational("saved relational report workspace admission failed", error)
-        })?;
+    let _report_workspace = reserve_executor_memory(
+        memory,
+        report_workspace,
+        "saved relational report workspace admission failed",
+    )?;
     let sample_memory = cohort
         .context
         .samples
@@ -157,12 +148,11 @@ fn validate_cohort(
         })
         .ok_or(RecoveryError::InvalidCheckpoint)?;
     charge(work, sample_memory)?;
-    let _sample_memory = memory
-        .try_reserve(
-            MemoryClass::Executor,
-            u64::try_from(sample_memory).map_err(|_| RecoveryError::InvalidCheckpoint)?,
-        )
-        .map_err(|error| operational("saved relational sample admission failed", error))?;
+    let _sample_memory = reserve_executor_memory(
+        memory,
+        sample_memory,
+        "saved relational sample admission failed",
+    )?;
     let samples = search::samples_for_context(executor.case, &cohort.context)?;
     let (plan, cohort_work_budget, sample_bytes) =
         search::configure_cohort(&cohort.context, &samples, base_plan, before)?;
@@ -243,10 +233,8 @@ fn validate_searched_cohort(
     )?;
     let mut canonical_bytes = 0_usize;
     for (index, session) in discovery.iter().chain(heldout).enumerate() {
-        if index.is_multiple_of(256)
-            && let Some(job) = job
-        {
-            job.check_cancelled()?;
+        if index.is_multiple_of(256) {
+            check_cancelled(job)?;
         }
         canonical_bytes = canonical_bytes
             .checked_add(2 * size_of::<l2_workbench::protocol::RelationalSessionId>())
@@ -255,12 +243,11 @@ fn validate_searched_cohort(
             .ok_or(RecoveryError::InvalidCheckpoint)?;
     }
     charge(work, canonical_bytes)?;
-    let _canonical_memory = memory
-        .try_reserve(
-            MemoryClass::Executor,
-            u64::try_from(canonical_bytes).map_err(|_| RecoveryError::InvalidCheckpoint)?,
-        )
-        .map_err(|error| operational("saved session report admission failed", error))?;
+    let _canonical_memory = reserve_executor_memory(
+        memory,
+        canonical_bytes,
+        "saved session report admission failed",
+    )?;
     let canonical = search::empty_gate_report(&RelationalTransformEvaluationContext {
         discovery_sessions: discovery,
         heldout_sessions: heldout,
@@ -340,21 +327,18 @@ fn verify_producers(
             "accepted",
             "accepted",
         )?;
-        let mut context = SchemaCacheRestoreContext {
-            raw_directional_run: cohort.context.key.framing_rule_json
-                == super::super::RAW_RUN_FRAMING_RULE,
+        let mut context = SchemaCacheRestoreContext::for_cohort(
+            executor,
+            &cohort.context,
             samples,
-            stored_samples: &cohort.context.samples,
-            report: canonical,
-            relational_limits: plan.limits,
-            schema_limits: executor.policy.record_schema_proposal_limits,
-            artifact_policy: executor.policy.artifact_validation_policy,
+            canonical,
+            plan.limits,
             maximum_checkpoint_bytes,
             maximum_workspace_bytes,
             memory,
-            work: &mut *work,
+            &mut *work,
             job,
-        };
+        );
         verify_candidate(
             CandidateVerification {
                 candidate_index: *index,
@@ -470,9 +454,7 @@ fn charge_context_comparisons(
     )?;
     let job = executor.job.as_ref().map(|progress| &progress.job);
     for cohort in &progress.prepared {
-        if let Some(job) = job {
-            job.check_cancelled()?;
-        }
+        check_cancelled(job)?;
         let context = &cohort.context;
         let key = &context.key;
         let mut bytes = context
@@ -501,10 +483,8 @@ fn charge_context_comparisons(
         }
         charge(work, bytes)?;
         for (index, sample) in context.samples.iter().enumerate() {
-            if index.is_multiple_of(256)
-                && let Some(job) = job
-            {
-                job.check_cancelled()?;
+            if index.is_multiple_of(256) {
+                check_cancelled(job)?;
             }
             let bytes = sample
                 .context
@@ -592,11 +572,7 @@ fn verify_published(
 }
 
 fn charge(work: &mut RelationalRestoreBudget, bytes: usize) -> Result<(), RecoveryExecutionError> {
-    if !work.try_charge_verification(bytes) {
-        return Err(operational("saved cohort verification work limit reached",
-            l2_workbench::protocol::RelationalCursorError::<std::convert::Infallible>::RestoreWorkLimit));
-    }
-    Ok(())
+    charge_verification(work, bytes, "saved cohort verification work limit reached")
 }
 
 fn cursor_error(
