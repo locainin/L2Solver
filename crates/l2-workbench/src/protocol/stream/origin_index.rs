@@ -64,13 +64,6 @@ impl SourceOriginIndex {
         self.intervals.len()
     }
 
-    /// Read all origins in interval order without keeping a second copy
-    pub(super) fn iter(&self) -> impl Iterator<Item = Origin> + '_ {
-        self.intervals
-            .iter()
-            .map(|(interval, ())| origin_from_interval(*interval))
-    }
-
     /// Return complete source ranges that intersect a half-open byte interval
     pub(super) fn query_overlapping(
         &self,

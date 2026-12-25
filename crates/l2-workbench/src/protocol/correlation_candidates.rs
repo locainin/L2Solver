@@ -1,17 +1,18 @@
 use std::{
-    collections::{BTreeMap, BTreeSet},
+    collections::{BTreeMap, BTreeSet, HashMap, HashSet},
     fmt::Write as _,
 };
 
 use super::{
     CorrelationAlias, CorrelationCandidate, CorrelationCandidateFit, CorrelationCandidateReport,
-    CorrelationCounterexample, Direction, MessageContext, MessageRole, MessageSample,
-    ProtocolError, ProtocolLimits,
+    CorrelationCounterexample, Direction, MessageRole, MessageSample, ProtocolError,
+    ProtocolLimits,
     sampling::{field, groups_for_indices, split_indices, validate_samples},
 };
 
 const MIN_SAMPLES: usize = 4;
 const MAX_FIELD_OFFSET: usize = 32;
+const _: () = assert!(MAX_FIELD_OFFSET <= u32::BITS as usize);
 const CANDIDATE_WIDTHS: [usize; 4] = [1, 2, 4, 8];
 const MAX_CANDIDATE_COUNTEREXAMPLES: usize = 16;
 const MAX_CANDIDATE_ALIASES: usize = 16;
@@ -36,15 +37,15 @@ pub fn infer_correlation_candidates(
 ) -> Result<CorrelationCandidateReport, ProtocolError> {
     let contextual = validate_samples(samples, MIN_SAMPLES, limits)?;
     let split = split_indices(samples, contextual)?;
-    let hypotheses = discover_hypotheses(samples, &split.discovery, contextual)?;
+    let discovery_groups = groups_for_indices(samples, &split.discovery, contextual)?;
+    let holdout_groups = groups_for_indices(samples, &split.holdout, contextual)?;
+    let hypotheses = discover_hypotheses(samples, &discovery_groups)?;
     let omitted_candidates = hypotheses.len().saturating_sub(limits.max_candidates);
     let retained = hypotheses
         .into_iter()
         .take(limits.max_candidates)
         .collect::<Vec<_>>();
 
-    let discovery_groups = groups_for_indices(samples, &split.discovery, contextual)?;
-    let holdout_groups = groups_for_indices(samples, &split.holdout, contextual)?;
     let mut evaluated = BTreeMap::new();
     for hypothesis in retained {
         let (discovery, discovery_signature) =
@@ -87,10 +88,11 @@ pub fn infer_correlation_candidates(
 fn candidates_with_aliases(
     evaluated: &BTreeMap<FieldHypothesis, EvaluatedCandidate>,
 ) -> Vec<CorrelationCandidate> {
-    let mut aliases = BTreeMap::<CandidateSignature, Vec<FieldHypothesis>>::new();
+    // Borrow signatures while grouping identical cohort outcome vectors across candidates
+    let mut aliases = BTreeMap::<&CandidateSignature, Vec<FieldHypothesis>>::new();
     for (hypothesis, candidate) in evaluated {
         aliases
-            .entry(candidate.signature.clone())
+            .entry(&candidate.signature)
             .or_default()
             .push(*hypothesis);
     }
@@ -134,15 +136,13 @@ fn candidates_with_aliases(
 
 fn discover_hypotheses(
     samples: &[MessageSample<'_>],
-    indices: &[usize],
-    contextual: bool,
+    groups: &[Vec<usize>],
 ) -> Result<Vec<FieldHypothesis>, ProtocolError> {
-    let groups = groups_for_indices(samples, indices, contextual)?;
     let mut hypotheses = BTreeSet::new();
     for group in groups {
-        let mut prior_requests =
-            BTreeMap::<(Option<Direction>, usize, Vec<u8>), BTreeSet<usize>>::new();
-        for index in group {
+        // Borrow request slices and pack offsets in 0..32 into a bitmask to avoid per-field allocations
+        let mut prior_requests = HashMap::<(Option<Direction>, usize, &[u8]), u32>::new();
+        for &index in group {
             let sample = samples
                 .get(index)
                 .ok_or(ProtocolError::InsufficientSamples {
@@ -154,10 +154,8 @@ fn discover_hypotheses(
                     for width in CANDIDATE_WIDTHS {
                         for offset in 0..MAX_FIELD_OFFSET {
                             if let Some(value) = field(sample.bytes, offset, width) {
-                                prior_requests
-                                    .entry((direction, width, value.to_vec()))
-                                    .or_default()
-                                    .insert(offset);
+                                *prior_requests.entry((direction, width, value)).or_insert(0) |=
+                                    1_u32 << offset;
                             }
                         }
                     }
@@ -169,14 +167,17 @@ fn discover_hypotheses(
                             let Some(value) = field(sample.bytes, response_offset, width) else {
                                 continue;
                             };
-                            let Some(request_offsets) =
-                                prior_requests.get(&(request_direction, width, value.to_vec()))
+                            let Some(&offset_mask) =
+                                prior_requests.get(&(request_direction, width, value))
                             else {
                                 continue;
                             };
-                            for request_offset in request_offsets {
+                            let mut bits = offset_mask;
+                            while bits != 0 {
+                                let request_offset = bits.trailing_zeros() as usize;
+                                bits &= bits - 1;
                                 hypotheses.insert(FieldHypothesis {
-                                    request_offset: *request_offset,
+                                    request_offset,
                                     response_offset,
                                     width,
                                 });
@@ -196,7 +197,7 @@ fn evaluate_hypothesis(
     groups: &[Vec<usize>],
     hypothesis: FieldHypothesis,
     contextual: bool,
-) -> Result<(CorrelationCandidateFit, Vec<CohortOutcome>), ProtocolError> {
+) -> Result<(CorrelationCandidateFit, Vec<Option<bool>>), ProtocolError> {
     let mut fit = CorrelationCandidateFit {
         session_count: groups.len(),
         compared_sessions: 0,
@@ -209,15 +210,12 @@ fn evaluate_hypothesis(
     let mut signature = Vec::with_capacity(groups.len());
     for group in groups {
         match evaluate_group(samples, group, hypothesis, contextual)? {
-            GroupOutcome::Supported(key) => {
+            GroupOutcome::Supported => {
                 fit.compared_sessions += 1;
                 fit.supported_sessions += 1;
-                signature.push(CohortOutcome {
-                    key,
-                    supported: Some(true),
-                });
+                signature.push(Some(true));
             }
-            GroupOutcome::Counterexample(key, example) => {
+            GroupOutcome::Counterexample(example) => {
                 fit.compared_sessions += 1;
                 fit.counterexample_count += 1;
                 if fit.counterexamples.len() < MAX_CANDIDATE_COUNTEREXAMPLES {
@@ -225,21 +223,20 @@ fn evaluate_hypothesis(
                 } else {
                     fit.omitted_counterexamples += 1;
                 }
-                signature.push(CohortOutcome {
-                    key,
-                    supported: Some(false),
-                });
+                signature.push(Some(false));
             }
-            GroupOutcome::Untestable(key) => {
+            GroupOutcome::Untestable => {
                 fit.untestable_sessions += 1;
-                signature.push(CohortOutcome {
-                    key,
-                    supported: None,
-                });
+                signature.push(None);
             }
         }
     }
     Ok((fit, signature))
+}
+
+struct PriorRequests<'a> {
+    first: (u64, &'a [u8]),
+    values: HashSet<&'a [u8]>,
 }
 
 fn evaluate_group(
@@ -248,17 +245,17 @@ fn evaluate_group(
     hypothesis: FieldHypothesis,
     contextual: bool,
 ) -> Result<GroupOutcome, ProtocolError> {
-    let group_context = group
+    let group_session = group
         .first()
         .and_then(|index| samples.get(*index))
-        .and_then(|sample| sample.context.as_ref());
-    let key = CohortKey::from_context(group_context);
-    let mut prior_requests = BTreeMap::<Option<Direction>, Vec<(u64, Vec<u8>)>>::new();
+        .and_then(|sample| sample.context.as_ref())
+        .map(|context| context.session);
+    let mut prior_requests = BTreeMap::<Option<Direction>, PriorRequests<'_>>::new();
     let mut first_mismatch = None;
     let mut compared = false;
-    for index in group {
+    for &index in group {
         let sample = samples
-            .get(*index)
+            .get(index)
             .ok_or(ProtocolError::InsufficientSamples {
                 count: samples.len(),
             })?;
@@ -274,8 +271,17 @@ fn evaluate_group(
                 {
                     prior_requests
                         .entry(direction)
-                        .or_default()
-                        .push((sample.sample, value.to_vec()));
+                        .and_modify(|entry| {
+                            entry.values.insert(value);
+                        })
+                        .or_insert_with(|| {
+                            let mut values = HashSet::new();
+                            values.insert(value);
+                            PriorRequests {
+                                first: (sample.sample, value),
+                                values,
+                            }
+                        });
                 }
             }
             MessageRole::Response => {
@@ -287,20 +293,15 @@ fn evaluate_group(
                 let Some(requests) = prior_requests.get(&request_direction) else {
                     continue;
                 };
-                let Some((request_sample, request_value)) = requests.first() else {
-                    continue;
-                };
                 compared = true;
-                if requests
-                    .iter()
-                    .any(|(_, candidate)| candidate.as_slice() == value)
-                {
-                    return Ok(GroupOutcome::Supported(key));
+                if requests.values.contains(value) {
+                    return Ok(GroupOutcome::Supported);
                 }
                 if first_mismatch.is_none() {
+                    let (request_sample, request_value) = requests.first;
                     first_mismatch = Some(CorrelationCounterexample {
-                        session: group_context.map(|context| context.session),
-                        request_sample: *request_sample,
+                        session: group_session,
+                        request_sample,
                         response_sample: sample.sample,
                         request_value_hex: hex(request_value),
                         response_value_hex: hex(value),
@@ -311,8 +312,8 @@ fn evaluate_group(
         }
     }
     match (compared, first_mismatch) {
-        (true, Some(example)) => Ok(GroupOutcome::Counterexample(key, example)),
-        _ => Ok(GroupOutcome::Untestable(key)),
+        (true, Some(example)) => Ok(GroupOutcome::Counterexample(example)),
+        _ => Ok(GroupOutcome::Untestable),
     }
 }
 
@@ -352,35 +353,12 @@ struct EvaluatedCandidate {
 
 #[derive(Clone, Debug, Eq, Ord, PartialEq, PartialOrd)]
 struct CandidateSignature {
-    discovery: Vec<CohortOutcome>,
-    holdout: Vec<CohortOutcome>,
-}
-
-#[derive(Clone, Debug, Eq, Ord, PartialEq, PartialOrd)]
-struct CohortOutcome {
-    key: CohortKey,
-    supported: Option<bool>,
-}
-
-#[derive(Clone, Debug, Eq, Ord, PartialEq, PartialOrd)]
-struct CohortKey {
-    source: Option<String>,
-    scope: Option<String>,
-    session: Option<u64>,
-}
-
-impl CohortKey {
-    fn from_context(context: Option<&MessageContext>) -> Self {
-        Self {
-            source: context.map(|context| context.source.clone()),
-            scope: context.map(|context| context.scope.clone()),
-            session: context.map(|context| context.session),
-        }
-    }
+    discovery: Vec<Option<bool>>,
+    holdout: Vec<Option<bool>>,
 }
 
 enum GroupOutcome {
-    Supported(CohortKey),
-    Counterexample(CohortKey, CorrelationCounterexample),
-    Untestable(CohortKey),
+    Supported,
+    Counterexample(CorrelationCounterexample),
+    Untestable,
 }

@@ -1,5 +1,5 @@
 use super::super::{FramingKind, ProtocolError, sampling::validate_limits};
-use super::mapping::{message_origins_cover, source_map_covers};
+use super::mapping::message_origins_cover;
 use super::model::{
     CANDIDATE_ASSUMPTION, CURRENT_CHECKPOINT_VERSION, StreamMessageParser, StreamTransitionState,
 };
@@ -7,7 +7,6 @@ use super::origin_index::SourceOriginIndex;
 use super::parser::validate_stream_framings;
 use super::report_budget::parser_base_storage;
 use crate::protocol::report_size::estimate_records;
-use crate::reconstruction::Origin;
 
 impl StreamMessageParser {
     pub(super) fn validate_state(&mut self) -> Result<(), ProtocolError> {
@@ -16,10 +15,9 @@ impl StreamMessageParser {
         }
         self.validate_checkpoint_header()?;
         self.migrate_delimiter_scan_offsets()?;
-        let source_origins = self.source_origins.iter().collect::<Vec<_>>();
-        let raw_bytes = self.validate_candidate_buffers(&source_origins)?;
+        let raw_bytes = self.validate_candidate_buffers()?;
         let raw_bytes = self.validate_messages(raw_bytes)?;
-        let raw_bytes = self.validate_pending_tail(raw_bytes, &source_origins)?;
+        let raw_bytes = self.validate_pending_tail(raw_bytes)?;
         if self.checkpoint_version == 0 && raw_bytes != self.retained_bytes {
             return Err(ProtocolError::InvalidParserState);
         }
@@ -86,10 +84,10 @@ impl StreamMessageParser {
         if self.checkpoint_version > CURRENT_CHECKPOINT_VERSION {
             return Err(invalid());
         }
-        if self.context.source.is_empty()
-            || self.context.scope.is_empty()
-            || self.context.session == 0
-            || self.candidates.is_empty()
+        if !self.context.is_valid() {
+            return Err(invalid());
+        }
+        if self.candidates.is_empty()
             || self.next_offset < self.total_input_bytes
             || self.total_input_bytes > self.limits.max_run_bytes
             || self.total_input_bytes > self.limits.max_total_bytes
@@ -117,10 +115,7 @@ impl StreamMessageParser {
         Ok(())
     }
 
-    fn validate_candidate_buffers(
-        &self,
-        source_origins: &[Origin],
-    ) -> Result<usize, ProtocolError> {
+    fn validate_candidate_buffers(&self) -> Result<usize, ProtocolError> {
         let invalid = || ProtocolError::InvalidParserState;
         let mut retained_bytes = 0_usize;
         for candidate in &self.candidates {
@@ -132,7 +127,8 @@ impl StreamMessageParser {
                 || candidate.buffer.len() > self.limits.max_message_bytes
                 || (!candidate.active && !candidate.buffer.is_empty())
                 || (!candidate.buffer.is_empty()
-                    && !source_map_covers(candidate.buffer_start, end, source_origins)
+                    && !self
+                        .source_map_covers(candidate.buffer_start, end)
                         .map_err(|_| invalid())?)
             {
                 return Err(invalid());
@@ -196,11 +192,7 @@ impl StreamMessageParser {
         Ok(retained_bytes)
     }
 
-    fn validate_pending_tail(
-        &self,
-        mut retained_bytes: usize,
-        source_origins: &[Origin],
-    ) -> Result<usize, ProtocolError> {
+    fn validate_pending_tail(&self, mut retained_bytes: usize) -> Result<usize, ProtocolError> {
         let Some(pending) = self.pending_unparsed.as_ref() else {
             if self.has_sequence_gap() && !self.finalized {
                 return Err(ProtocolError::InvalidParserState);
@@ -216,7 +208,9 @@ impl StreamMessageParser {
             || self.finalized
             || pending.bytes.is_empty()
             || end != self.next_offset
-            || !source_map_covers(pending.start, end, source_origins).map_err(|_| invalid())?
+            || !self
+                .source_map_covers(pending.start, end)
+                .map_err(|_| invalid())?
             || self
                 .candidates
                 .iter()

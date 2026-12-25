@@ -316,6 +316,14 @@ pub struct ObservationReport {
     pub coverage: ObservationCoverage,
 }
 
+impl ObservationCohort {
+    pub(in crate::protocol) fn matches(&self, context: &MessageContext) -> bool {
+        self.direction == context.direction
+            && self.source == context.source
+            && self.scope == context.scope
+    }
+}
+
 impl From<&MessageContext> for ObservationCohort {
     fn from(context: &MessageContext) -> Self {
         Self {

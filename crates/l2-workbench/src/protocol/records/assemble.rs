@@ -1,7 +1,7 @@
 use super::{
     ParsedRecord, RecordAssemblyInput, RecordAssemblyOutcome, RecordAssemblyPart, RecordError,
     RecordGroupOutcome, RecordGroupReceipt, RecordInput, RecordLimits, RecordParseReport,
-    model::parsed_record_metadata_bytes, parse::validate_assembly_limits,
+    model::parsed_record_metadata_bytes, parse::validate_limits,
 };
 use crate::sha256;
 use std::collections::{BTreeMap, btree_map::Entry};
@@ -32,7 +32,7 @@ pub fn assemble_record_groups_from_inputs(
     inputs: &[RecordAssemblyInput<'_>],
     limits: RecordLimits,
 ) -> Result<RecordAssemblyOutcome, RecordError> {
-    validate_assembly_limits(limits)?;
+    validate_limits(limits)?;
     let (input_length, sequence_base, terminal_sequence, report_bytes) =
         validate_inputs(inputs, limits)?;
     let mut metadata_inputs = Vec::new();
@@ -380,18 +380,26 @@ fn validate_record_ranges(
 ) -> Result<(), RecordError> {
     for (expected_index, record) in records.iter().enumerate() {
         checkpoint_plan_budget(plan_budget, std::mem::size_of::<ParsedRecord>())?;
-        let record_valid = record.index == expected_index
-            && record.record.start <= record.payload.start
-            && record.payload.start <= record.payload.end
-            && record.payload.end == record.record.end
-            && record.record.end <= input_length
-            && !record.identifier.is_empty()
-            && record.identifier.len() <= limits.max_identifier_bytes;
-        if !record_valid {
+        if !is_valid_record(record, expected_index, input_length, limits) {
             return Err(RecordError::InvalidReport);
         }
     }
     Ok(())
+}
+
+const fn is_valid_record(
+    record: &ParsedRecord,
+    expected_index: usize,
+    input_length: usize,
+    limits: RecordLimits,
+) -> bool {
+    record.index == expected_index
+        && record.record.start <= record.payload.start
+        && record.payload.start <= record.payload.end
+        && record.payload.end == record.record.end
+        && record.record.end <= input_length
+        && !record.identifier.is_empty()
+        && record.identifier.len() <= limits.max_identifier_bytes
 }
 
 struct GroupedMetadataInputs<'a> {
@@ -591,14 +599,7 @@ fn validate_report(
         });
     }
     for (expected_index, record) in parsed.records.iter().enumerate() {
-        let record_valid = record.index == expected_index
-            && record.record.start <= record.payload.start
-            && record.payload.start <= record.payload.end
-            && record.payload.end == record.record.end
-            && record.record.end <= bytes.len()
-            && !record.identifier.is_empty()
-            && record.identifier.len() <= limits.max_identifier_bytes;
-        if !record_valid {
+        if !is_valid_record(record, expected_index, bytes.len(), limits) {
             return Err(RecordError::InvalidReport);
         }
     }

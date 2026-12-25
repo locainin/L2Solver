@@ -120,7 +120,7 @@ impl RecordSchemaProposalLimits {
         {
             return Err(super::super::RecordDiscoveryError::InvalidLimits);
         }
-        super::super::parse::validate_assembly_limits(self.discovery.record_limits)
+        super::super::parse::validate_limits(self.discovery.record_limits)
             .map_err(super::super::RecordDiscoveryError::RecordOperation)
     }
 }

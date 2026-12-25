@@ -67,6 +67,16 @@ impl StreamMessageParser {
         plans: &[CandidatePlan],
     ) -> Result<usize, ProtocolError> {
         let maximum = self.limits.max_report_bytes;
+        // Filter out already-indexed origins once so per-frame estimates avoid repeated tree lookups
+        let mut new_origins = Vec::new();
+        for origin in source_origins {
+            if !self.source_origins.contains(origin) {
+                new_origins
+                    .try_reserve(1)
+                    .map_err(|_| ProtocolError::AllocationFailed)?;
+                new_origins.push(origin);
+            }
+        }
         // Preflight the exact plan that push_chunk will commit
         let (retained_after, message_count, transition_count) = if let Some(gap) = gap {
             (
@@ -81,13 +91,10 @@ impl StreamMessageParser {
                 0,
             )
         } else {
-            self.estimate_candidate_plans(plans, bytes.len(), source_origins)?
+            self.estimate_candidate_plans(plans, bytes.len(), &new_origins)?
         };
         // Distinct full source ranges can clip to equal message rows
-        let new_origin_count = source_origins
-            .iter()
-            .filter(|origin| !self.source_origins.contains(origin))
-            .count();
+        let new_origin_count = new_origins.len();
         let source_storage = SourceOriginIndex::estimated_storage_bytes(self.source_origins.len())
             .and_then(|current| {
                 SourceOriginIndex::estimated_storage_bytes(new_origin_count)
@@ -133,7 +140,7 @@ impl StreamMessageParser {
         &self,
         plans: &[CandidatePlan],
         chunk_length: usize,
-        incoming_origins: &[Origin],
+        new_origins: &[&Origin],
     ) -> Result<(usize, usize, usize), ProtocolError> {
         let maximum = self.limits.max_report_bytes;
         let mut estimate = PlanEstimate::default();
@@ -142,8 +149,7 @@ impl StreamMessageParser {
                 .candidates
                 .get(plan.candidate_index)
                 .ok_or(ProtocolError::InvalidParserState)?;
-            let candidate_estimate =
-                self.estimate_candidate_plan(candidate, plan, incoming_origins)?;
+            let candidate_estimate = self.estimate_candidate_plan(candidate, plan, new_origins)?;
             estimate.metadata_bytes = add_storage(
                 estimate.metadata_bytes,
                 candidate_estimate.metadata_bytes,
@@ -183,7 +189,7 @@ impl StreamMessageParser {
         &self,
         candidate: &CandidateState,
         plan: &CandidatePlan,
-        incoming_origins: &[Origin],
+        new_origins: &[&Origin],
     ) -> Result<PlanEstimate, ProtocolError> {
         let maximum = self.limits.max_report_bytes;
         let mut estimate = PlanEstimate::default();
@@ -192,7 +198,7 @@ impl StreamMessageParser {
         for frame_end in &plan.frame_ends {
             let start = absolute_offset(candidate.buffer_start, consumed)?;
             let end = absolute_offset(candidate.buffer_start, *frame_end)?;
-            let origins = self.estimated_origin_count(start, end, incoming_origins)?;
+            let origins = self.estimated_origin_count(start, end, new_origins)?;
             estimate.metadata_bytes = self.add_frame_metadata(estimate.metadata_bytes, origins)?;
             estimate.message_count = checked_count(estimate.message_count, maximum)?;
             estimate.transition_count = checked_count(estimate.transition_count, maximum)?;
@@ -204,7 +210,7 @@ impl StreamMessageParser {
         if plan.terminal.is_some() {
             let start = absolute_offset(candidate.buffer_start, consumed)?;
             let end = absolute_offset(candidate.buffer_start, plan.combined_length)?;
-            let origin_count = self.estimated_origin_count(start, end, incoming_origins)?;
+            let origin_count = self.estimated_origin_count(start, end, new_origins)?;
             estimate.metadata_bytes = add_storage(
                 estimate.metadata_bytes,
                 transition_metadata_bytes(
@@ -252,16 +258,14 @@ impl StreamMessageParser {
         &self,
         start: usize,
         end: usize,
-        incoming_origins: &[Origin],
+        new_origins: &[&Origin],
     ) -> Result<usize, ProtocolError> {
         let mut count = self
             .source_origins
             .query_overlapping(start, end)
             .map_or(0, Iterator::count);
-        for origin in incoming_origins {
-            if !self.source_origins.contains(origin)
-                && map_origin_overlap(origin, start, end)?.is_some()
-            {
+        for origin in new_origins {
+            if map_origin_overlap(origin, start, end)?.is_some() {
                 count = checked_count(count, self.limits.max_report_bytes)?;
             }
         }

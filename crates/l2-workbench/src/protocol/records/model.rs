@@ -1,5 +1,7 @@
-use crate::protocol::{ByteOrder, ByteRange};
+use crate::protocol::{ByteOrder, ByteRange, model::byte_order_rank};
 use serde::{Deserialize, Serialize, ser::SerializeStruct};
+use std::cmp::Ordering;
+use std::hash::{Hash, Hasher};
 
 /// Default selected input ceiling for one explicit record parse
 pub const DEFAULT_MAX_RECORD_INPUT_BYTES: usize = 64 * 1024 * 1024;
@@ -17,7 +19,7 @@ pub const DEFAULT_MAX_RECORD_OUTPUT_BYTES: usize = 64 * 1024 * 1024;
 pub const DEFAULT_MAX_RECORD_ISSUE_EXAMPLES: usize = 64;
 
 /// A byte field relative to the beginning of one record
-#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[derive(Clone, Copy, Debug, Eq, Hash, Ord, PartialEq, PartialOrd, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct ByteField {
     /// Zero-based field offset
@@ -38,8 +40,32 @@ pub struct IntegerField {
     pub byte_order: ByteOrder,
 }
 
+impl Hash for IntegerField {
+    fn hash<H: Hasher>(&self, state: &mut H) {
+        self.offset.hash(state);
+        self.width.hash(state);
+        byte_order_rank(self.byte_order).hash(state);
+    }
+}
+
+impl Ord for IntegerField {
+    fn cmp(&self, other: &Self) -> Ordering {
+        (self.offset, self.width, byte_order_rank(self.byte_order)).cmp(&(
+            other.offset,
+            other.width,
+            byte_order_rank(other.byte_order),
+        ))
+    }
+}
+
+impl PartialOrd for IntegerField {
+    fn partial_cmp(&self, other: &Self) -> Option<Ordering> {
+        Some(self.cmp(other))
+    }
+}
+
 /// How the parser determines the number of repeated records
-#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[derive(Clone, Copy, Debug, Eq, Hash, Ord, PartialEq, PartialOrd, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
 pub enum RecordCount {
     /// Parse records until every selected input byte is consumed
@@ -57,7 +83,7 @@ pub enum RecordCount {
 }
 
 /// Relationship between a decoded length and one complete record
-#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[derive(Clone, Copy, Debug, Eq, Hash, Ord, PartialEq, PartialOrd, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum RecordLengthMeaning {
     /// The value is the payload length beginning at `data_offset`
@@ -401,8 +427,9 @@ impl RecordAssemblyOutcome {
     #[must_use]
     pub fn group(&self, identifier: &[u8]) -> Option<&RecordGroupOutcome> {
         self.groups
-            .iter()
-            .find(|group| group.receipt.identifier == identifier)
+            .binary_search_by(|group| group.receipt.identifier.as_slice().cmp(identifier))
+            .ok()
+            .and_then(|index| self.groups.get(index))
     }
 }
 

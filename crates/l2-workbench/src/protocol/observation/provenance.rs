@@ -4,10 +4,9 @@ use super::model::{
     ByteObservation, ObservationCoverage, ObservationInput, ObservationLimits, ObservationOrigin,
     validate_range,
 };
-use crate::evidence::clip_byte_mappings;
+use crate::evidence::SourceRange;
 use crate::protocol::ByteRange;
 use std::mem::size_of;
-use std::ops::Range;
 pub(super) fn validate_input(
     input: &ObservationInput<'_>,
     limits: ObservationLimits,
@@ -130,19 +129,21 @@ fn literal_byte_origins(
             omitted = omitted.saturating_add(1);
             continue;
         }
-        let clipped = clip_byte_mappings(
-            std::slice::from_ref(mapping),
-            Range {
-                start: range.start,
-                end: range.end,
-            },
-        )
-        .map_err(|_| ObservationError::InvalidProvenance { sample })?;
-        let clipped_mapping = clipped
-            .into_iter()
-            .next()
+        let delta = u64::try_from(first - mapping.offset)
+            .map_err(|_| ObservationError::InvalidProvenance { sample })?;
+        let offset = mapping
+            .range
+            .offset
+            .checked_add(delta)
             .ok_or(ObservationError::InvalidProvenance { sample })?;
-        origins.push(ObservationOrigin::Literal(clipped_mapping.range));
+        let clipped_length = u64::try_from(last - first)
+            .map_err(|_| ObservationError::InvalidProvenance { sample })?;
+        origins.push(ObservationOrigin::Literal(SourceRange {
+            source: mapping.range.source.clone(),
+            packet: mapping.range.packet,
+            offset,
+            length: clipped_length,
+        }));
     }
     let intervals_checked = reserve_work(coverage, intervals.len(), limits.max_work_units);
     if intervals_checked {

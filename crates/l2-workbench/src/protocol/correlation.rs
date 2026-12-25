@@ -1,4 +1,5 @@
 use std::collections::BTreeMap;
+use std::collections::btree_map::Entry;
 
 use super::model::{
     CorrelationReport, CorrelationSplit, CorrelationStatus, FieldTransition, MessageContext,
@@ -95,26 +96,23 @@ fn validate_hypothesis(
     Ok(())
 }
 
-fn correlate_split(
-    samples: &[&MessageSample<'_>],
+fn correlate_split<'a>(
+    samples: &[&'a MessageSample<'a>],
     request_offset: usize,
     response_offset: usize,
     width: usize,
 ) -> CorrelationSplit {
-    let mut pending = BTreeMap::<Vec<u8>, Vec<PendingRequest>>::new();
+    let mut pending = BTreeMap::<&'a [u8], Vec<PendingRequest<'a>>>::new();
     let mut transitions = Vec::new();
     let mut untestable_requests = 0;
     for sample in samples {
         match sample.role {
             MessageRole::Request => {
                 if let Some(value) = field(sample.bytes, request_offset, width) {
-                    pending
-                        .entry(value.to_vec())
-                        .or_default()
-                        .push(PendingRequest {
-                            sample: sample.sample,
-                            context: sample.context.clone(),
-                        });
+                    pending.entry(value).or_default().push(PendingRequest {
+                        sample: sample.sample,
+                        context: sample.context.as_ref(),
+                    });
                 } else {
                     untestable_requests += 1;
                 }
@@ -136,19 +134,19 @@ fn correlate_split(
     }
 }
 
-fn response_transition(
-    sample: &MessageSample<'_>,
-    pending: &mut BTreeMap<Vec<u8>, Vec<PendingRequest>>,
+fn response_transition<'a>(
+    sample: &MessageSample<'a>,
+    pending: &mut BTreeMap<&'a [u8], Vec<PendingRequest<'a>>>,
     offset: usize,
     width: usize,
 ) -> FieldTransition {
     let Some(value) = field(sample.bytes, offset, width) else {
         return empty_transition(sample.sample, CorrelationStatus::Untestable);
     };
-    let Some(requests) = pending.get(value) else {
+    let Entry::Occupied(mut entry) = pending.entry(value) else {
         return empty_transition(sample.sample, CorrelationStatus::Unmatched);
     };
-    let context = classify_matches(requests, sample.context.as_ref());
+    let context = classify_matches(entry.get(), sample.context.as_ref());
     match context.compatible_ids.as_slice() {
         [] => FieldTransition {
             response_sample: sample.sample,
@@ -169,11 +167,10 @@ fn response_transition(
             omitted_candidate_requests: 0,
         },
         [request] => {
-            if let Some(requests) = pending.get_mut(value) {
-                requests.retain(|candidate| candidate.sample != *request);
-                if requests.is_empty() {
-                    pending.remove(value);
-                }
+            let requests = entry.get_mut();
+            requests.retain(|candidate| candidate.sample != *request);
+            if requests.is_empty() {
+                entry.remove();
             }
             FieldTransition {
                 response_sample: sample.sample,
@@ -238,28 +235,26 @@ struct ClassifiedMatches {
 }
 
 fn classify_matches(
-    requests: &[PendingRequest],
+    requests: &[PendingRequest<'_>],
     response: Option<&MessageContext>,
 ) -> ClassifiedMatches {
-    let compatible_ids = requests
-        .iter()
-        .filter(|request| compatible(request.context.as_ref(), response))
-        .map(|request| request.sample)
-        .collect::<Vec<_>>();
-    let outside = requests
-        .iter()
-        .filter(|request| !compatible(request.context.as_ref(), response))
-        .collect::<Vec<_>>();
-    let cross_session_equal_count = outside
-        .iter()
-        .filter(|request| different_session_in_scope(request.context.as_ref(), response))
-        .count();
-    let equal_outside_context_requests = outside
-        .iter()
-        .take(super::MAX_MATCH_CANDIDATES)
-        .map(|request| request.sample)
-        .collect::<Vec<_>>();
-    let equal_outside_context_count = outside.len();
+    let mut compatible_ids = Vec::new();
+    let mut equal_outside_context_count = 0_usize;
+    let mut cross_session_equal_count = 0_usize;
+    let mut equal_outside_context_requests = Vec::new();
+    for request in requests {
+        if compatible(request.context, response) {
+            compatible_ids.push(request.sample);
+        } else {
+            equal_outside_context_count += 1;
+            if different_session_in_scope(request.context, response) {
+                cross_session_equal_count += 1;
+            }
+            if equal_outside_context_requests.len() < super::MAX_MATCH_CANDIDATES {
+                equal_outside_context_requests.push(request.sample);
+            }
+        }
+    }
     ClassifiedMatches {
         compatible_ids,
         equal_outside_context_count,
@@ -270,10 +265,10 @@ fn classify_matches(
     }
 }
 
-#[derive(Clone)]
-struct PendingRequest {
+#[derive(Clone, Copy)]
+struct PendingRequest<'a> {
     sample: u64,
-    context: Option<MessageContext>,
+    context: Option<&'a MessageContext>,
 }
 
 fn compatible(request: Option<&MessageContext>, response: Option<&MessageContext>) -> bool {

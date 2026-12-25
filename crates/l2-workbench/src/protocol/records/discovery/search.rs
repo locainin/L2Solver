@@ -640,7 +640,7 @@ fn evaluate_partition(
     let mut record_count = 0_usize;
     let mut reports = Vec::new();
     for (message_index, input) in inputs.iter().enumerate() {
-        if capture_reports && reports.try_reserve_exact(1).is_err() {
+        if capture_reports && reports.try_reserve(1).is_err() {
             return Ok(PartitionEvaluation::Rejected(
                 CandidateEvaluation::ResourceLimited { stop_search: true },
             ));

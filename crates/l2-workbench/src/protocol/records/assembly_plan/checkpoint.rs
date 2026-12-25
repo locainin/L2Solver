@@ -50,74 +50,62 @@ struct ModelInputDescription {
 struct DescriptionRef<'a> {
     version: u32,
     limits: RecordLimits,
-    inputs: InputRefs<'a>,
-    models: ModelRefs<'a>,
+    inputs: MappedSeq<'a, SharedInputExpectation, fn(&SharedInputExpectation) -> InputRef<'_>>,
+    models: MappedSeq<'a, CompiledModel, fn(&CompiledModel) -> ModelRef<'_>>,
 }
 
-struct InputRefs<'a>(&'a [SharedInputExpectation]);
+struct MappedSeq<'a, T, F>(&'a [T], F);
 
-impl Serialize for InputRefs<'_> {
+impl<'a, T, U: Serialize, F: Fn(&'a T) -> U> Serialize for MappedSeq<'a, T, F> {
     fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
-        #[derive(Serialize)]
-        struct InputRef<'a> {
-            index: usize,
-            input_length: usize,
-            header: &'a [u8],
-        }
-
         let mut sequence = serializer.serialize_seq(Some(self.0.len()))?;
-        for input in self.0 {
-            sequence.serialize_element(&InputRef {
-                index: input.global_input_index,
-                input_length: input.length,
-                header: &input.preserved_prefix,
-            })?;
+        for item in self.0 {
+            sequence.serialize_element(&(self.1)(item))?;
         }
         sequence.end()
     }
 }
 
-struct ModelRefs<'a>(&'a [CompiledModel]);
+#[derive(Serialize)]
+struct InputRef<'a> {
+    index: usize,
+    input_length: usize,
+    header: &'a [u8],
+}
 
-impl Serialize for ModelRefs<'_> {
-    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
-        #[derive(Serialize)]
-        struct ModelRef<'a> {
-            schema: &'a RecordSchema,
-            limits: RecordLimits,
-            inputs: ModelInputRefs<'a>,
-        }
+#[derive(Serialize)]
+struct ModelRef<'a> {
+    schema: &'a RecordSchema,
+    limits: RecordLimits,
+    inputs: MappedSeq<'a, CompiledInput, fn(&CompiledInput) -> ModelInputRef>,
+}
 
-        let mut sequence = serializer.serialize_seq(Some(self.0.len()))?;
-        for model in self.0 {
-            sequence.serialize_element(&ModelRef {
-                schema: &model.schema,
-                limits: model.limits,
-                inputs: ModelInputRefs(&model.inputs),
-            })?;
-        }
-        sequence.end()
+#[derive(Serialize)]
+struct ModelInputRef {
+    shared_index: usize,
+    header_length: usize,
+}
+
+fn input_ref(input: &SharedInputExpectation) -> InputRef<'_> {
+    InputRef {
+        index: input.global_input_index,
+        input_length: input.length,
+        header: &input.preserved_prefix,
     }
 }
 
-struct ModelInputRefs<'a>(&'a [CompiledInput]);
+fn model_ref(model: &CompiledModel) -> ModelRef<'_> {
+    ModelRef {
+        schema: &model.schema,
+        limits: model.limits,
+        inputs: MappedSeq(&model.inputs, model_input_ref),
+    }
+}
 
-impl Serialize for ModelInputRefs<'_> {
-    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
-        #[derive(Serialize)]
-        struct ModelInputRef {
-            shared_index: usize,
-            header_length: usize,
-        }
-
-        let mut sequence = serializer.serialize_seq(Some(self.0.len()))?;
-        for input in self.0 {
-            sequence.serialize_element(&ModelInputRef {
-                shared_index: input.shared_input_index,
-                header_length: input.expected_prefix_length,
-            })?;
-        }
-        sequence.end()
+const fn model_input_ref(input: &CompiledInput) -> ModelInputRef {
+    ModelInputRef {
+        shared_index: input.shared_input_index,
+        header_length: input.expected_prefix_length,
     }
 }
 
@@ -136,7 +124,7 @@ impl RecordAssemblyPlan {
         limits: RecordLimits,
         maximum_description_bytes: usize,
     ) -> Result<impl Serialize + '_, RecordError> {
-        super::validate_assembly_limits(limits)?;
+        super::validate_limits(limits)?;
         let needed = description_minimum_size(self)?;
         check_size(needed, maximum_description_bytes)?;
         for model in &self.models {
@@ -158,8 +146,8 @@ impl RecordAssemblyPlan {
         Ok(DescriptionRef {
             version: VERSION,
             limits,
-            inputs: InputRefs(&self.inputs),
-            models: ModelRefs(&self.models),
+            inputs: MappedSeq(&self.inputs, input_ref),
+            models: MappedSeq(&self.models, model_ref),
         })
     }
 }
@@ -212,7 +200,7 @@ impl RecordAssemblyPlanDescription {
         if self.version != VERSION || self.limits != expected_limits {
             return Err(RecordError::InvalidReport);
         }
-        super::validate_assembly_limits(expected_limits)?;
+        super::validate_limits(expected_limits)?;
         self.check_size(maximum_description_bytes, control)?;
         for model in &self.models {
             control(mem::size_of::<ModelDescription>())?;

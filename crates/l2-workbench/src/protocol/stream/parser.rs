@@ -16,6 +16,7 @@ use crate::protocol::report_size::{
     SHA256_HEX_BYTES, message_metadata_bytes, transition_metadata_bytes,
 };
 use crate::reconstruction::Origin;
+use std::collections::HashSet;
 
 struct PreparedChunk {
     end: usize,
@@ -42,7 +43,7 @@ impl StreamMessageParser {
         limits: ProtocolLimits,
     ) -> Result<Self, ProtocolError> {
         validate_limits(limits)?;
-        if context.source.is_empty() || context.scope.is_empty() || context.session == 0 {
+        if !context.is_valid() {
             return Err(ProtocolError::InvalidContext {
                 sample: context.session,
             });
@@ -126,6 +127,8 @@ impl StreamMessageParser {
             for plan in prepared.candidate_plans {
                 self.apply_candidate_plan(bytes, plan)?;
             }
+            // Preflight budgeted the net post-release total across all candidates in this chunk
+            self.check_retained_budget(self.retained_bytes)?;
             debug_assert_eq!(self.retained_bytes, prepared.retained_bytes_after);
         }
         self.needs_validation = false;
@@ -235,7 +238,7 @@ impl StreamMessageParser {
                 .buffer_start
                 .checked_add(state.buffer.len())
                 .ok_or(ProtocolError::StreamOffsetOverflow)?;
-            let origin_count = self.map_sources(state.buffer_start, end)?.len();
+            let origin_count = self.count_sources(state.buffer_start, end)?;
             added_metadata = add_storage(
                 added_metadata,
                 transition_metadata_bytes(
@@ -406,7 +409,12 @@ impl StreamMessageParser {
             self.limits.max_report_bytes,
         )?;
         let retained_after =
-            add_storage(self.retained_bytes, metadata, self.limits.max_report_bytes)?;
+            self.retained_bytes
+                .checked_add(metadata)
+                .ok_or(ProtocolError::TotalBytesTooLarge {
+                    total: usize::MAX,
+                    maximum: self.limits.max_report_bytes,
+                })?;
         self.messages
             .try_reserve(1)
             .map_err(|_| ProtocolError::AllocationFailed)?;
@@ -523,18 +531,23 @@ impl StreamMessageParser {
                 .ok_or(ProtocolError::StreamOffsetOverflow)?;
             self.build_transition(index, reason, state.buffer_start, end, Some(&state.buffer))?
         };
-        self.add_transition_record(transition)?;
-        let state = self
-            .candidates
-            .get_mut(index)
-            .ok_or(ProtocolError::InvalidFramingCandidate)?;
+        // Release the terminated candidate's buffered bytes before recording its terminal transition
+        let released = {
+            let state = self
+                .candidates
+                .get_mut(index)
+                .ok_or(ProtocolError::InvalidFramingCandidate)?;
+            let released = state.buffer.len();
+            state.buffer = Vec::new();
+            state.delimiter_scanned_to = state.delimiter_scanned_to.map(|_| 0);
+            state.active = false;
+            released
+        };
         self.retained_bytes = self
             .retained_bytes
-            .checked_sub(state.buffer.len())
+            .checked_sub(released)
             .ok_or(ProtocolError::InvalidParserState)?;
-        state.buffer = Vec::new();
-        state.delimiter_scanned_to = state.delimiter_scanned_to.map(|_| 0);
-        state.active = false;
+        self.add_transition_record(transition)?;
         Ok(())
     }
 
@@ -570,18 +583,20 @@ impl StreamMessageParser {
     }
 
     fn add_transition_record(&mut self, transition: StreamTransition) -> Result<(), ProtocolError> {
-        let retained_after = add_storage(
-            self.retained_bytes,
-            transition_metadata_bytes(
-                &transition.context,
-                transition.origins.len(),
-                &transition.assumption,
-                transition.evidence_sha256.as_ref().map_or(0, String::len),
-                self.limits.max_report_bytes,
-            )?,
+        let metadata = transition_metadata_bytes(
+            &transition.context,
+            transition.origins.len(),
+            &transition.assumption,
+            transition.evidence_sha256.as_ref().map_or(0, String::len),
             self.limits.max_report_bytes,
         )?;
-        self.check_retained_budget(retained_after)?;
+        let retained_after =
+            self.retained_bytes
+                .checked_add(metadata)
+                .ok_or(ProtocolError::TotalBytesTooLarge {
+                    total: usize::MAX,
+                    maximum: self.limits.max_report_bytes,
+                })?;
         self.transitions
             .try_reserve(1)
             .map_err(|_| ProtocolError::AllocationFailed)?;
@@ -604,13 +619,13 @@ pub fn validate_stream_framings(
             maximum: limits.max_candidates,
         });
     }
-    if framings.iter().enumerate().any(|(index, framing)| {
-        invalid_framing(framing, limits.max_message_bytes)
-            || framings
-                .get(..index)
-                .is_some_and(|prior| prior.contains(framing))
-    }) {
-        return Err(ProtocolError::InvalidFramingCandidate);
+    let mut seen = HashSet::new();
+    seen.try_reserve(framings.len())
+        .map_err(|_| ProtocolError::AllocationFailed)?;
+    for framing in framings {
+        if invalid_framing(framing, limits.max_message_bytes) || !seen.insert(framing) {
+            return Err(ProtocolError::InvalidFramingCandidate);
+        }
     }
     Ok(())
 }
@@ -630,3 +645,130 @@ const fn invalid_framing(framing: &FramingKind, max_message_bytes: usize) -> boo
 #[cfg(test)]
 #[path = "../../../tests/protocol/stream/allocation.rs"]
 mod allocation_tests;
+
+#[cfg(test)]
+mod b7_tests {
+    use super::*;
+    use crate::protocol::Direction;
+    use std::error::Error;
+
+    type TestResult = Result<(), Box<dyn Error>>;
+
+    fn test_context() -> MessageContext {
+        MessageContext {
+            source: "b7-source".into(),
+            scope: "b7-scope".into(),
+            session: 1,
+            direction: Direction::FirstToSecond,
+        }
+    }
+
+    fn origin(offset: usize, length: usize) -> Origin {
+        Origin {
+            packet: 1,
+            frame_offset: offset,
+            offset,
+            length,
+        }
+    }
+
+    #[test]
+    fn tight_budget_candidate_termination_does_not_poison_parser() -> TestResult {
+        // First chunk buffers 2000 bytes for a delimiter candidate that stops on the second chunk
+        let framing = FramingKind::Delimiter { byte: b'\n' };
+        let initial_limits = ProtocolLimits {
+            max_message_bytes: 2_000,
+            max_report_bytes: 1_000_000,
+            ..ProtocolLimits::default()
+        };
+        let mut probe = StreamMessageParser::new(
+            test_context(),
+            false,
+            false,
+            vec![framing.clone()],
+            initial_limits,
+        )?;
+        let first = vec![b'a'; 2_000];
+        let second = b"b";
+        probe.push_chunk(0, &first, &[origin(0, first.len())])?;
+        let after_first_retained = probe.retained_bytes;
+        probe.push_chunk(first.len(), second, &[origin(first.len(), second.len())])?;
+        let source_storage = SourceOriginIndex::estimated_storage_bytes(probe.source_origins.len())
+            .ok_or("source storage overflow")?;
+        let exact_post_release_budget = probe.retained_bytes + source_storage;
+        // Budget fits after releasing the 2000-byte buffer, but would fail before releasing it
+        let tight_budget = exact_post_release_budget.max(after_first_retained + source_storage);
+        assert!(
+            tight_budget < after_first_retained + second.len() + 300 + source_storage,
+            "tight budget should exercise pre-release overshoot"
+        );
+
+        let tight_limits = ProtocolLimits {
+            max_message_bytes: 2_000,
+            max_report_bytes: tight_budget,
+            ..ProtocolLimits::default()
+        };
+        let mut parser =
+            StreamMessageParser::new(test_context(), false, false, vec![framing], tight_limits)?;
+        parser.push_chunk(0, &first, &[origin(0, first.len())])?;
+        parser.push_chunk(first.len(), second, &[origin(first.len(), second.len())])?;
+        assert!(!parser.needs_validation);
+        let report = parser.into_report()?;
+        assert!(
+            report
+                .transitions
+                .iter()
+                .any(|transition| transition.state == StreamTransitionState::ResourceOmitted)
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn tight_budget_message_before_peer_termination_does_not_poison_parser() -> TestResult {
+        // Candidate 0 emits a message while candidate 1 terminates and frees a large buffer
+        let framings = vec![
+            FramingKind::Delimiter { byte: b'\n' },
+            FramingKind::Delimiter { byte: 0 },
+        ];
+        let chunk1 = vec![b'a'; 1_999];
+        let chunk2 = b"\nab";
+
+        let probe_limits = ProtocolLimits {
+            max_message_bytes: 2_000,
+            max_report_bytes: 1_000_000,
+            ..ProtocolLimits::default()
+        };
+        let mut probe =
+            StreamMessageParser::new(test_context(), false, false, framings.clone(), probe_limits)?;
+        probe.push_chunk(0, &chunk1, &[origin(0, chunk1.len())])?;
+        let after_chunk1 = probe.retained_bytes;
+        probe.push_chunk(chunk1.len(), chunk2, &[origin(chunk1.len(), chunk2.len())])?;
+        let source_storage = SourceOriginIndex::estimated_storage_bytes(probe.source_origins.len())
+            .ok_or("source storage overflow")?;
+        // Final retained bytes after chunk 2 is smaller than after_chunk1 because candidate 1 freed 1999 bytes
+        let tight_budget =
+            (probe.retained_bytes + source_storage).max(after_chunk1 + source_storage);
+        assert!(
+            probe.retained_bytes < after_chunk1,
+            "net retained bytes should drop when candidate 1 releases its buffer"
+        );
+
+        let tight_limits = ProtocolLimits {
+            max_message_bytes: 2_000,
+            max_report_bytes: tight_budget,
+            ..ProtocolLimits::default()
+        };
+        let mut parser =
+            StreamMessageParser::new(test_context(), false, false, framings, tight_limits)?;
+        parser.push_chunk(0, &chunk1, &[origin(0, chunk1.len())])?;
+        parser.push_chunk(chunk1.len(), chunk2, &[origin(chunk1.len(), chunk2.len())])?;
+        assert!(!parser.needs_validation);
+        let report = parser.into_report()?;
+        assert_eq!(report.messages.len(), 1);
+        assert!(report.transitions.iter().any(|transition| {
+            transition.framing_index == 1
+                && transition.state == StreamTransitionState::ResourceOmitted
+        }));
+        Ok(())
+    }
+}

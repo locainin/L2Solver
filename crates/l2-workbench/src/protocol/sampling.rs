@@ -1,13 +1,6 @@
 use super::{HoldoutBasis, MessageSample, ProtocolError, ProtocolLimits};
 use std::collections::BTreeMap;
 
-#[derive(Clone, Debug, Eq, Ord, PartialEq, PartialOrd)]
-struct SessionKey {
-    source: String,
-    scope: String,
-    session: u64,
-}
-
 /// Sample indices and split provenance shared by all protocol analyses
 pub(super) struct SampleSplit {
     pub discovery: Vec<usize>,
@@ -106,7 +99,7 @@ pub(super) fn validate_samples(
                     sample: sample.sample,
                 });
             };
-            if context.source.is_empty() || context.scope.is_empty() || context.session == 0 {
+            if !context.is_valid() {
                 return Err(ProtocolError::InvalidContext {
                     sample: sample.sample,
                 });
@@ -130,36 +123,7 @@ pub(super) fn split_indices(
         });
     }
 
-    let mut group_indexes = BTreeMap::<SessionKey, usize>::new();
-    let mut groups = Vec::<Vec<usize>>::new();
-    for (index, sample) in samples.iter().enumerate() {
-        let context = sample
-            .context
-            .as_ref()
-            .ok_or(ProtocolError::IncompleteContext {
-                sample: sample.sample,
-            })?;
-        let key = SessionKey {
-            source: context.source.clone(),
-            scope: context.scope.clone(),
-            session: context.session,
-        };
-        let group_index = match group_indexes.entry(key) {
-            std::collections::btree_map::Entry::Occupied(entry) => *entry.get(),
-            std::collections::btree_map::Entry::Vacant(entry) => {
-                let group_index = groups.len();
-                groups.push(Vec::new());
-                entry.insert(group_index);
-                group_index
-            }
-        };
-        groups
-            .get_mut(group_index)
-            .ok_or(ProtocolError::InvalidContext {
-                sample: sample.sample,
-            })?
-            .push(index);
-    }
+    let groups = group_by_session(samples, 0..samples.len(), samples.len())?;
     if groups.len() < 2 {
         return Err(ProtocolError::InsufficientSessionGroups {
             count: groups.len(),
@@ -195,13 +159,21 @@ pub(super) fn groups_for_indices(
     if !contextual {
         return Ok(vec![indices.to_vec()]);
     }
-    let mut positions = BTreeMap::<SessionKey, usize>::new();
+    group_by_session(samples, indices.iter().copied(), indices.len())
+}
+
+fn group_by_session(
+    samples: &[MessageSample<'_>],
+    indices: impl IntoIterator<Item = usize>,
+    missing_count: usize,
+) -> Result<Vec<Vec<usize>>, ProtocolError> {
+    let mut positions = BTreeMap::<(&str, &str, u64), usize>::new();
     let mut groups = Vec::<Vec<usize>>::new();
     for index in indices {
         let sample = samples
-            .get(*index)
+            .get(index)
             .ok_or(ProtocolError::InsufficientSamples {
-                count: indices.len(),
+                count: missing_count,
             })?;
         let context = sample
             .context
@@ -209,11 +181,11 @@ pub(super) fn groups_for_indices(
             .ok_or(ProtocolError::IncompleteContext {
                 sample: sample.sample,
             })?;
-        let key = SessionKey {
-            source: context.source.clone(),
-            scope: context.scope.clone(),
-            session: context.session,
-        };
+        let key = (
+            context.source.as_str(),
+            context.scope.as_str(),
+            context.session,
+        );
         let group_index = match positions.entry(key) {
             std::collections::btree_map::Entry::Occupied(entry) => *entry.get(),
             std::collections::btree_map::Entry::Vacant(entry) => {
@@ -228,7 +200,7 @@ pub(super) fn groups_for_indices(
             .ok_or(ProtocolError::InvalidContext {
                 sample: sample.sample,
             })?
-            .push(*index);
+            .push(index);
     }
     Ok(groups)
 }

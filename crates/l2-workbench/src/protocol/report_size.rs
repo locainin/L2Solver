@@ -65,24 +65,27 @@ pub fn message_metadata_bytes(
     digest_bytes: usize,
     maximum: usize,
 ) -> Result<usize, ProtocolError> {
-    let origin_bytes = origin_count
-        .checked_mul(size_of::<MessageOrigin>())
-        .ok_or_else(|| report_limit_error(usize::MAX, maximum))?;
-    let context_bytes = context_owned_bytes(context, maximum)?;
-    add_all(
-        [
-            size_of::<MessageRecord>(),
-            origin_bytes,
-            context_bytes,
-            assumption.len(),
-            digest_bytes,
-        ],
-        maximum,
-    )
+    record_metadata_bytes::<MessageRecord>(context, origin_count, assumption, digest_bytes, maximum)
 }
 
 /// Estimate the fixed and owned-string storage for one state transition
 pub fn transition_metadata_bytes(
+    context: &MessageContext,
+    origin_count: usize,
+    assumption: &str,
+    digest_bytes: usize,
+    maximum: usize,
+) -> Result<usize, ProtocolError> {
+    record_metadata_bytes::<StreamTransition>(
+        context,
+        origin_count,
+        assumption,
+        digest_bytes,
+        maximum,
+    )
+}
+
+fn record_metadata_bytes<T>(
     context: &MessageContext,
     origin_count: usize,
     assumption: &str,
@@ -95,7 +98,7 @@ pub fn transition_metadata_bytes(
     let context_bytes = context_owned_bytes(context, maximum)?;
     add_all(
         [
-            size_of::<StreamTransition>(),
+            size_of::<T>(),
             origin_bytes,
             context_bytes,
             assumption.len(),

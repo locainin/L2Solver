@@ -10,8 +10,6 @@ pub enum RecordDiscoveryError {
     EmptyDomain { field: &'static str },
     /// Candidate generation requires at least one training message
     NoTrainingMessages { held_out: usize },
-    /// At least two training messages are required
-    InsufficientMessages { training: usize, held_out: usize },
     /// Total training and held-out messages exceed the discovery ceiling
     TooManyMessages { count: usize, maximum: usize },
     /// Aggregate framed message bytes exceed the configured record input limit
@@ -31,10 +29,6 @@ impl fmt::Display for RecordDiscoveryError {
             Self::NoTrainingMessages { held_out } => write!(
                 formatter,
                 "record schema proposal needs a training message; got {held_out} held-out messages"
-            ),
-            Self::InsufficientMessages { training, held_out } => write!(
-                formatter,
-                "record discovery needs at least two training messages; got {training} with {held_out} held-out messages"
             ),
             Self::TooManyMessages { count, maximum } => write!(
                 formatter,

@@ -1,6 +1,21 @@
 use serde::{Deserialize, Serialize};
+use std::hash::{Hash, Hasher};
 
 pub use crate::measurement::{ByteOrder, LengthMeaning};
+
+pub(super) const fn byte_order_rank(order: ByteOrder) -> u8 {
+    match order {
+        ByteOrder::BigEndian => 0,
+        ByteOrder::LittleEndian => 1,
+    }
+}
+
+pub(super) const fn length_meaning_rank(meaning: LengthMeaning) -> u8 {
+    match meaning {
+        LengthMeaning::WholeMessage => 0,
+        LengthMeaning::BytesAfterField => 1,
+    }
+}
 
 /// One caller-labeled message in the supplied capture order
 #[derive(Clone, Debug)]
@@ -28,8 +43,14 @@ pub struct MessageContext {
     pub direction: Direction,
 }
 
+impl MessageContext {
+    pub(super) const fn is_valid(&self) -> bool {
+        !self.source.is_empty() && !self.scope.is_empty() && self.session != 0
+    }
+}
+
 /// Direction label that does not assign client or server roles
-#[derive(Clone, Copy, Debug, Eq, Ord, PartialEq, PartialOrd, Serialize, Deserialize)]
+#[derive(Clone, Copy, Debug, Eq, Hash, Ord, PartialEq, PartialOrd, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum Direction {
     /// First canonical endpoint to second canonical endpoint
@@ -135,6 +156,27 @@ pub enum FramingKind {
         /// Relationship between the integer and full message size
         meaning: LengthMeaning,
     },
+}
+
+impl Hash for FramingKind {
+    fn hash<H: Hasher>(&self, state: &mut H) {
+        std::mem::discriminant(self).hash(state);
+        match self {
+            Self::Delimiter { byte } => byte.hash(state),
+            Self::FixedSize { bytes } => bytes.hash(state),
+            Self::LengthPrefix {
+                offset,
+                width,
+                byte_order,
+                meaning,
+            } => {
+                offset.hash(state);
+                width.hash(state);
+                byte_order_rank(*byte_order).hash(state);
+                length_meaning_rank(*meaning).hash(state);
+            }
+        }
+    }
 }
 
 /// One captured mismatch between a candidate and a message sample

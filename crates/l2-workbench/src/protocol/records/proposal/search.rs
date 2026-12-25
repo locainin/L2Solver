@@ -503,12 +503,22 @@ fn work_delta(start: Option<usize>, work: &Option<&mut RecordWorkBudget>) -> Opt
 fn split_strategy_limits(
     limits: RecordSchemaProposalLimits,
 ) -> Option<(RecordSchemaProposalLimits, RecordSchemaProposalLimits)> {
+    // Repeated-boundary search splits its field checks across raw and header domains,
+    // so it needs at least 2 field checks alongside fixed-layout's minimum of 1
+    if limits.max_field_checks_per_domain < 3 {
+        return None;
+    }
     let mut fixed = limits;
     let mut repeated = limits;
-    split_limit(
-        &mut fixed.max_field_checks_per_domain,
-        &mut repeated.max_field_checks_per_domain,
-    )?;
+    if limits.max_field_checks_per_domain == 3 {
+        fixed.max_field_checks_per_domain = 1;
+        repeated.max_field_checks_per_domain = 2;
+    } else {
+        split_limit(
+            &mut fixed.max_field_checks_per_domain,
+            &mut repeated.max_field_checks_per_domain,
+        )?;
+    }
     split_limit(&mut fixed.max_pair_checks, &mut repeated.max_pair_checks)?;
     split_limit(
         &mut fixed.max_length_checks,
@@ -651,8 +661,8 @@ struct SupportedPairCollection {
     identifiers: Vec<ByteField>,
     sequences: Vec<IntegerField>,
     supported: Vec<SupportedPair>,
-    seen_identifiers: HashSet<(usize, usize)>,
-    seen_sequences: HashSet<(usize, usize, u8)>,
+    seen_identifiers: HashSet<ByteField>,
+    seen_sequences: HashSet<IntegerField>,
 }
 
 impl SupportedPairCollection {
@@ -663,22 +673,12 @@ impl SupportedPairCollection {
         evidence: SequenceEvidence,
         layout_group: Option<usize>,
     ) -> Result<(), RecordDiscoveryError> {
-        push_unique_by(
+        push_unique(
             &mut self.identifiers,
             &mut self.seen_identifiers,
             identifier,
-            (identifier.offset, identifier.width),
         )?;
-        push_unique_by(
-            &mut self.sequences,
-            &mut self.seen_sequences,
-            sequence,
-            (
-                sequence.offset,
-                sequence.width,
-                byte_order_order(sequence.byte_order),
-            ),
-        )?;
+        push_unique(&mut self.sequences, &mut self.seen_sequences, sequence)?;
         // Unique input dimensions and one visit per index pair make each relation tuple unique
         push(
             &mut self.supported,
@@ -730,9 +730,9 @@ struct RepeatedViewGroup {
 
 #[derive(Default)]
 struct LengthFieldMembership {
-    fields: HashSet<(usize, usize, u8)>,
+    fields: HashSet<IntegerField>,
     data_offsets: HashSet<usize>,
-    meanings: HashSet<u8>,
+    meanings: HashSet<super::super::RecordLengthMeaning>,
 }
 
 impl LengthFields {
@@ -741,29 +741,13 @@ impl LengthFields {
         seen: &mut LengthFieldMembership,
         layout: SupportedLength,
     ) -> Result<(), RecordDiscoveryError> {
-        let field = layout.field;
-        push_unique_by(
-            &mut self.fields,
-            &mut seen.fields,
-            field,
-            (
-                field.offset,
-                field.width,
-                byte_order_order(field.byte_order),
-            ),
-        )?;
-        push_unique_by(
+        push_unique(&mut self.fields, &mut seen.fields, layout.field)?;
+        push_unique(
             &mut self.data_offsets,
             &mut seen.data_offsets,
             layout.data_offset,
-            layout.data_offset,
         )?;
-        push_unique_by(
-            &mut self.meanings,
-            &mut seen.meanings,
-            layout.meaning,
-            length_meaning_order(layout.meaning),
-        )?;
+        push_unique(&mut self.meanings, &mut seen.meanings, layout.meaning)?;
         // Both strategies visit each field, boundary, and meaning combination once
         push(&mut self.supported, layout)
     }
@@ -957,11 +941,8 @@ fn supported_pair_order(pair: &SupportedPair, prioritize_evidence: bool) -> Supp
         fallback_ordinal_span_holes,
         maximum_field_end: identifier_end.max(sequence_end),
         offset_sum: pair.identifier.offset.saturating_add(pair.sequence.offset),
-        identifier_offset: pair.identifier.offset,
-        identifier_width: pair.identifier.width,
-        sequence_offset: pair.sequence.offset,
-        sequence_width: pair.sequence.width,
-        sequence_byte_order: byte_order_order(pair.sequence.byte_order),
+        identifier: pair.identifier,
+        sequence: pair.sequence,
     }
 }
 
@@ -977,11 +958,8 @@ struct SupportedPairOrder {
     fallback_ordinal_span_holes: u128,
     maximum_field_end: usize,
     offset_sum: usize,
-    identifier_offset: usize,
-    identifier_width: usize,
-    sequence_offset: usize,
-    sequence_width: usize,
-    sequence_byte_order: u8,
+    identifier: ByteField,
+    sequence: IntegerField,
 }
 
 fn first_compatible_pair(
@@ -1058,21 +1036,6 @@ fn compatible_pair_counts(
         summaries.push(summary);
     }
     Ok(Some((summaries, candidate_count)))
-}
-
-const fn byte_order_order(order: ByteOrder) -> u8 {
-    match order {
-        ByteOrder::BigEndian => 0,
-        ByteOrder::LittleEndian => 1,
-    }
-}
-
-const fn length_meaning_order(meaning: super::super::RecordLengthMeaning) -> u8 {
-    match meaning {
-        super::super::RecordLengthMeaning::PayloadBytes => 0,
-        super::super::RecordLengthMeaning::WholeRecord => 1,
-        super::super::RecordLengthMeaning::BytesAfterLengthField => 2,
-    }
 }
 
 fn generate_candidates(
@@ -1985,22 +1948,60 @@ fn push<T>(values: &mut Vec<T>, value: T) -> Result<(), RecordDiscoveryError> {
     Ok(())
 }
 
-fn push_unique_by<T: Copy, K: Copy + Eq + Hash>(
+fn push_unique<T: Copy + Eq + Hash>(
     values: &mut Vec<T>,
-    seen: &mut HashSet<K>,
+    seen: &mut HashSet<T>,
     value: T,
-    key: K,
 ) -> Result<(), RecordDiscoveryError> {
-    if seen.contains(&key) {
+    if seen.contains(&value) {
         return Ok(());
     }
     seen.try_reserve(1).map_err(|_| allocation_error())?;
     values.try_reserve(1).map_err(|_| allocation_error())?;
-    seen.insert(key);
+    seen.insert(value);
     values.push(value);
     Ok(())
 }
 
 const fn allocation_error() -> RecordDiscoveryError {
     RecordDiscoveryError::RecordOperation(RecordError::AllocationFailed)
+}
+
+#[cfg(test)]
+mod field_budget_tests {
+    use super::*;
+    use std::error::Error;
+
+    #[test]
+    fn split_strategy_limits_prevents_zero_header_checks_for_repeated_boundaries()
+    -> Result<(), Box<dyn Error>> {
+        let limits_two = RecordSchemaProposalLimits {
+            max_field_checks_per_domain: 2,
+            ..RecordSchemaProposalLimits::default()
+        };
+        assert!(split_strategy_limits(limits_two).is_none());
+
+        let limits_three = RecordSchemaProposalLimits {
+            max_field_checks_per_domain: 3,
+            ..RecordSchemaProposalLimits::default()
+        };
+        let (fixed, repeated) = split_strategy_limits(limits_three).ok_or("3 splits cleanly")?;
+        assert_eq!(fixed.max_field_checks_per_domain, 1);
+        assert_eq!(repeated.max_field_checks_per_domain, 2);
+        let (raw, header) = repeated::split_field_check_budget(repeated);
+        assert_eq!(raw.max_field_checks_per_domain, 1);
+        assert_eq!(header.max_field_checks_per_domain, 1);
+
+        let limits_four = RecordSchemaProposalLimits {
+            max_field_checks_per_domain: 4,
+            ..RecordSchemaProposalLimits::default()
+        };
+        let (fixed, repeated) = split_strategy_limits(limits_four).ok_or("4 splits evenly")?;
+        assert_eq!(fixed.max_field_checks_per_domain, 2);
+        assert_eq!(repeated.max_field_checks_per_domain, 2);
+        let (raw, header) = repeated::split_field_check_budget(repeated);
+        assert_eq!(raw.max_field_checks_per_domain, 1);
+        assert_eq!(header.max_field_checks_per_domain, 1);
+        Ok(())
+    }
 }

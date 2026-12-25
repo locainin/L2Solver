@@ -1,5 +1,6 @@
 use super::super::{MessageOrigin, ProtocolError};
 use super::model::StreamMessageParser;
+use super::report_budget::checked_count;
 use crate::reconstruction::Origin;
 
 impl StreamMessageParser {
@@ -22,6 +23,61 @@ impl StreamMessageParser {
         mapped.sort_by_key(|origin| (origin.message_offset, origin.packet, origin.frame_offset));
         Ok(mapped)
     }
+
+    pub(super) fn count_sources(&self, start: usize, end: usize) -> Result<usize, ProtocolError> {
+        let mut count = 0_usize;
+        if let Some(origins) = self.source_origins.query_overlapping(start, end) {
+            for origin in origins {
+                if source_overlap_range(&origin, start, end)?.is_some() {
+                    count = checked_count(count, self.limits.max_report_bytes)?;
+                }
+            }
+        }
+        Ok(count)
+    }
+
+    pub(super) fn source_map_covers(
+        &self,
+        start: usize,
+        end: usize,
+    ) -> Result<bool, ProtocolError> {
+        let mut ranges = Vec::new();
+        if let Some(origins) = self.source_origins.query_overlapping(start, end) {
+            for origin in origins {
+                if let Some(range) = source_overlap_range(&origin, start, end)? {
+                    ranges.push(range);
+                }
+            }
+        }
+        ranges.sort_unstable();
+        Ok(ranges_cover(start, end, ranges))
+    }
+}
+
+pub(in crate::protocol) fn clip_origin_overlap(
+    origin: &Origin,
+    start: usize,
+    end: usize,
+) -> Result<Option<Origin>, ProtocolError> {
+    let origin_end = origin
+        .offset
+        .checked_add(origin.length)
+        .ok_or(ProtocolError::StreamOffsetOverflow)?;
+    let overlap_start = origin.offset.max(start);
+    let overlap_end = origin_end.min(end);
+    if overlap_start >= overlap_end {
+        return Ok(None);
+    }
+    let frame_offset = origin
+        .frame_offset
+        .checked_add(overlap_start - origin.offset)
+        .ok_or(ProtocolError::StreamOffsetOverflow)?;
+    Ok(Some(Origin {
+        packet: origin.packet,
+        frame_offset,
+        offset: overlap_start,
+        length: overlap_end - overlap_start,
+    }))
 }
 
 pub(super) fn map_origin_overlap(
@@ -32,28 +88,18 @@ pub(super) fn map_origin_overlap(
     if origin.packet == 0 || origin.length == 0 {
         return Ok(None);
     }
-    let origin_end = origin
-        .offset
-        .checked_add(origin.length)
-        .ok_or(ProtocolError::StreamOffsetOverflow)?;
     origin
         .frame_offset
         .checked_add(origin.length)
         .ok_or(ProtocolError::StreamOffsetOverflow)?;
-    let overlap_start = start.max(origin.offset);
-    let overlap_end = end.min(origin_end);
-    if overlap_start >= overlap_end {
+    let Some(clipped) = clip_origin_overlap(origin, start, end)? else {
         return Ok(None);
-    }
-    let frame_offset = origin
-        .frame_offset
-        .checked_add(overlap_start - origin.offset)
-        .ok_or(ProtocolError::StreamOffsetOverflow)?;
+    };
     Ok(Some(MessageOrigin {
-        packet: origin.packet,
-        frame_offset,
-        message_offset: overlap_start - start,
-        length: overlap_end - overlap_start,
+        packet: clipped.packet,
+        frame_offset: clipped.frame_offset,
+        message_offset: clipped.offset - start,
+        length: clipped.length,
     }))
 }
 
@@ -95,21 +141,6 @@ pub(super) fn collect_source_origins(
     Ok(intersecting)
 }
 
-pub(super) fn source_map_covers(
-    start: usize,
-    end: usize,
-    origins: &[Origin],
-) -> Result<bool, ProtocolError> {
-    let mut ranges = Vec::new();
-    for origin in origins {
-        if let Some(range) = source_overlap_range(origin, start, end)? {
-            ranges.push(range);
-        }
-    }
-    ranges.sort_unstable();
-    Ok(ranges_cover(start, end, ranges))
-}
-
 fn source_overlap_range(
     origin: &Origin,
     start: usize,
@@ -131,7 +162,7 @@ fn source_overlap_range(
     Ok((overlap_start < overlap_end).then_some((overlap_start, overlap_end)))
 }
 
-fn ranges_cover(
+pub(in crate::protocol) fn ranges_cover(
     start: usize,
     end: usize,
     ranges: impl IntoIterator<Item = (usize, usize)>,
