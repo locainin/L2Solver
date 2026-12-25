@@ -89,6 +89,8 @@ mod namespace_tests;
 mod ndp;
 #[path = "cli/new_commands.rs"]
 mod new_commands;
+#[path = "cli/new_commands_validation.rs"]
+mod new_commands_validation;
 #[path = "cli/output.rs"]
 mod output;
 #[cfg(target_os = "linux")]
