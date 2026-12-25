@@ -497,3 +497,43 @@ def test_history_preserves_baseline(tmp_path, monkeypatch):
 def test_iter_packets_malformed(bad_data):
     with pytest.raises(ValueError):
         list(iter_packets(bad_data))
+
+
+def test_measure_median_discards_warmup_and_takes_median(tmp_path, monkeypatch):
+    samples = iter([
+        {"wall_seconds": 9.0, "user_seconds": 8.0, "system_seconds": 1.0, "max_rss_kib": 999},
+        {"wall_seconds": 3.0, "user_seconds": 2.0, "system_seconds": 0.5, "max_rss_kib": 300},
+        {"wall_seconds": 1.0, "user_seconds": 0.8, "system_seconds": 0.1, "max_rss_kib": 100},
+        {"wall_seconds": 2.0, "user_seconds": 1.4, "system_seconds": 0.3, "max_rss_kib": 200},
+    ])
+    monkeypatch.setattr(profile, "measure", lambda *args, **kwargs: next(samples))
+    result = profile.measure_median(["true"], tmp_path, warmup=1, samples=3)
+    assert result == {
+        "wall_seconds": 2.0,
+        "user_seconds": 1.4,
+        "system_seconds": 0.3,
+        "max_rss_kib": 200,
+    }
+
+
+def test_heaptrack_profile_selects_largest_trace_when_multiple_exist(tmp_path, monkeypatch):
+    from benchmarks import cli_heap
+
+    def fake_run(command, **kwargs):
+        output_prefix = command[command.index("-o") + 1]
+        output_prefix.with_name("trace.100.zst").write_bytes(b"small")
+        output_prefix.with_name("trace.200.zst").write_bytes(b"larger target trace")
+
+    seen = []
+
+    def fake_check_output(command, **kwargs):
+        seen.append(command[-1].name)
+        stacks = command[command.index("-F") + 1]
+        stacks.write_text("main;alloc; 64\n")
+        return "calls to allocation functions: 8 (8/s)\n"
+
+    monkeypatch.setattr(cli_heap.subprocess, "run", fake_run)
+    monkeypatch.setattr(cli_heap.subprocess, "check_output", fake_check_output)
+    result = cli_heap.profile(tmp_path, None, "reporting", "mixed", ["true"], frames=2)
+    assert seen == ["trace.200.zst"]
+    assert result == {"allocations": 8, "peak_heap_bytes": 64, "allocations_per_frame": 4.0}

@@ -383,7 +383,7 @@ fn history(paths: &CapturePaths) -> Result<Value> {
     *later.get_mut("analysis_complete").ok_or("completion")? = json!(false);
     fs::write(paths.path("b"), later.to_string())?;
     fs::copy(paths.path("a"), paths.path("c"))?;
-    let digest = format!("{:x}", Sha256::digest(fs::read(paths.path("a"))?));
+    let digest = l2_core::hex::encode_hex(&Sha256::digest(fs::read(paths.path("a"))?));
     Ok(json!({"schema_version":1,"windows":[
         {"label":"first","sensor_id":"west","clock":"utc","start_ms":0,"end_ms":100,"uncertainty_ms":0,"expected_sha256":digest},
         {"label":"later","sensor_id":"west","clock":"utc","start_ms":100,"end_ms":200,"uncertainty_ms":0},

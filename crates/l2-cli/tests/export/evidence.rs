@@ -408,7 +408,7 @@ fn case_id_matches_the_digest_of_its_persisted_record() -> Result<(), Box<dyn Er
     digest.update(HASH_DOMAIN);
     digest.update(1_u64.to_be_bytes());
     digest.update(encoded);
-    let recomputed_id = format!("case-{:x}", digest.finalize());
+    let recomputed_id = format!("case-{}", l2_core::hex::encode_hex(&digest.finalize()));
 
     assert_eq!(record.case_id, recomputed_id);
     Ok(())

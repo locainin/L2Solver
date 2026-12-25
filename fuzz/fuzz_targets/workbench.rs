@@ -11,6 +11,7 @@ use l2_workbench::{
     },
     reconstruction::{Limits, Reconstructor},
 };
+use l2solver_fuzz::support::byte_at;
 use libfuzzer_sys::fuzz_target;
 
 #[path = "../../crates/l2-workbench/tests/protocol/assembly_plan_fuzz.rs"]
@@ -626,8 +627,4 @@ fn ipv4_frame(
         ),
     )
     .ok()
-}
-
-fn byte_at(input: &[u8], offset: usize) -> u8 {
-    input.get(offset).copied().unwrap_or_default()
 }

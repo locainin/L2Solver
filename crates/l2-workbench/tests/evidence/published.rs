@@ -145,7 +145,7 @@ fn canonical(case: &Case, scope: &Value, ordinal: u64) -> TestResult<(String, Ve
     hash.update(b"l2solver-export-case-v2\0");
     hash.update(ordinal.to_be_bytes());
     hash.update(&encoded);
-    let id = format!("case-{:x}", hash.finalize());
+    let id = format!("case-{}", l2_core::hex::encode_hex(&hash.finalize()));
     record.case_id = &id;
     encoded = serde_json::to_vec(&record)?;
     encoded.push(b'\n');
@@ -448,7 +448,7 @@ fn decoder_rejects_a_forged_case_with_an_invalid_source_id() -> TestResult {
     digest.update(b"l2solver-export-case-v2\0");
     digest.update(1_u64.to_be_bytes());
     digest.update(forged_canonical);
-    let id = format!("case-{:x}", digest.finalize());
+    let id = format!("case-{}", l2_core::hex::encode_hex(&digest.finalize()));
 
     let (_, encoded) = encode_case(&case, &json!({}), 1)?;
     let forged = replace(&encoded, "source", "/value/id", json!("bad-source-id"))?;

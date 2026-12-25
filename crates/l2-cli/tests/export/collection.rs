@@ -320,10 +320,9 @@ fn colliding_origin_index_still_compares_exact_identity() -> TestResult {
         .join(format!("{:020}-{digest}", b"same bytes".len()))
         .join("entry-00000000000000000000.origins");
     let hash = |p: &ArtifactProvenance| -> TestResult<String> {
-        Ok(format!(
-            "{:x}",
-            Sha256::digest(serde_json::to_vec(&p.canonical_origin)?)
-        ))
+        Ok(l2_core::hex::encode_hex(&Sha256::digest(
+            serde_json::to_vec(&p.canonical_origin)?,
+        )))
     };
     fs::copy(odir.join(hash(&first)?), odir.join(hash(&second)?))?;
     assert_eq!(

@@ -11,7 +11,7 @@ path = "src/lib.rs"
 [dependencies]
 
 [dev-dependencies]
-proptest = "1.11"
+proptest.workspace = true
 
 [lints]
 workspace = true

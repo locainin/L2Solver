@@ -101,7 +101,7 @@ pub(super) struct Metadata {
 }
 
 pub(super) fn digest(bytes: &[u8]) -> String {
-    format!("{:x}", Sha256::digest(bytes))
+    l2_core::hex::encode_hex(&Sha256::digest(bytes))
 }
 
 pub(super) fn valid_id(id: &str) -> bool {

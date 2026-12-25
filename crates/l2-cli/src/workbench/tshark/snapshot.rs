@@ -180,7 +180,7 @@ fn copy_snapshot(
         snapshot_file,
         snapshot_path,
         length,
-        format!("{:x}", hasher.finalize()),
+        l2_core::hex::encode_hex(&hasher.finalize()),
     ))
 }
 

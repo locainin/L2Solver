@@ -17,7 +17,7 @@ fn reuse_checks_output_permissions_in_both_modes() -> Result<(), Box<dyn Error>>
         fs::write(&path, b"content")?;
         fs::set_permissions(&path, fs::Permissions::from_mode(mode))?;
         let metadata = fs::File::open(&path)?.metadata()?;
-        let digest = format!("{:x}", Sha256::digest(b"content"));
+        let digest = l2_core::hex::encode_hex(&Sha256::digest(b"content"));
         let stamp = super::metadata_stamp("output.txt".into(), Some(digest), &metadata);
         let prepared = crate::publish::prepare_directory_replacement(root.path())?;
 
@@ -49,7 +49,7 @@ fn reuse_rejects_metadata_change_during_hashing() -> Result<(), Box<dyn Error>> 
         let path = root.path().join("output.txt");
         fs::write(&path, b"content")?;
         let metadata = fs::File::open(&path)?.metadata()?;
-        let digest = format!("{:x}", Sha256::digest(b"content"));
+        let digest = l2_core::hex::encode_hex(&Sha256::digest(b"content"));
         let stamp = super::metadata_stamp("output.txt".into(), Some(digest), &metadata);
         let prepared = crate::publish::prepare_directory_replacement(root.path())?;
         let job = Job::new("reuse");
@@ -75,7 +75,7 @@ fn output_hash_stops_at_the_captured_length_when_the_file_grows() -> Result<(), 
     file.write_all(b"abc-extra")?;
     let job = Job::new("bounded output hash");
     let digest = OutputHasher::new(&job).hash_file(&mut file, 3)?;
-    assert_eq!(digest, format!("{:x}", Sha256::digest(b"abc")));
+    assert_eq!(digest, l2_core::hex::encode_hex(&Sha256::digest(b"abc")));
     assert_eq!(file.stream_position()?, 3);
     assert_eq!(job.snapshot()?.counters.get(&Counter::Bytes), Some(&3));
     Ok(())

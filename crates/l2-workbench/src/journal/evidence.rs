@@ -77,7 +77,7 @@ impl Journal {
             digest.update(chunk);
             Ok(())
         })?;
-        if format!("{:x}", digest.finalize()) != hash {
+        if l2_core::hex::encode_hex(&digest.finalize()) != hash {
             return Err(invalid("journal evidence object hash mismatch"));
         }
 

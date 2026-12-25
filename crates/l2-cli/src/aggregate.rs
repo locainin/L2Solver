@@ -402,7 +402,7 @@ pub fn read(file: input::InputFile, label: &str) -> Result<Sensor<'_>, Box<dyn E
     // Hash the same bounded bytes that are parsed, even if the source changes on disk
     let bytes = bounded_json::read_bytes(file, u64::try_from(output::MAX_SURVEY_JSON_BYTES)?)?;
     let report: Report = serde_json::from_slice(&bytes).map_err(|_| "invalid assessment report")?;
-    report.summarize(label, format!("{:x}", Sha256::digest(&bytes)))
+    report.summarize(label, l2_core::hex::encode_hex(&Sha256::digest(&bytes)))
 }
 
 #[cfg(feature = "playbook")]

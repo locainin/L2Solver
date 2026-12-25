@@ -150,7 +150,7 @@ fn measure(
     Ok(Artifact {
         id,
         bytes: start - *remaining,
-        sha256: format!("{:x}", hash.finalize()),
+        sha256: l2_core::hex::encode_hex(&hash.finalize()),
         schema_version,
         provenance,
     })
@@ -180,7 +180,7 @@ impl Manifest {
     fn encode(&mut self) -> Result<Vec<u8>> {
         validate_links(self)?;
         self.checksum.clear();
-        self.checksum = format!("{:x}", Sha256::digest(serde_json::to_vec(self)?));
+        self.checksum = l2_core::hex::encode_hex(&Sha256::digest(serde_json::to_vec(self)?));
         let bytes = serde_json::to_vec_pretty(self)?;
         if bytes.len() as u64 > MAX_MANIFEST {
             return Err("manifest too large".into());

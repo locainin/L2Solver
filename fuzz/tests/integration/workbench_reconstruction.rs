@@ -1,10 +1,10 @@
-#[path = "../../crates/l2-workbench/tests/reconstruction/fragment.rs"]
+#[path = "../../../crates/l2-workbench/tests/reconstruction/fragment.rs"]
 mod fragment;
-#[path = "../../crates/l2-workbench/tests/reconstruction/ipv4.rs"]
+#[path = "../../../crates/l2-workbench/tests/reconstruction/ipv4.rs"]
 mod ipv4;
-#[path = "../fuzz_targets/workbench/reconstruction.rs"]
+#[path = "../../fuzz_targets/workbench/reconstruction.rs"]
 mod reconstruction;
-#[path = "../../crates/l2-workbench/tests/reconstruction/tcp.rs"]
+#[path = "../../../crates/l2-workbench/tests/reconstruction/tcp.rs"]
 mod tcp;
 
 use l2_capture::CapturedFrame;

@@ -16,7 +16,7 @@ fn hashing_reader_through_clean_eof() -> Result<(), Box<dyn std::error::Error>> 
     assert_eq!(length, 4);
     assert_eq!(output, b"1234");
     assert_eq!(
-        format!("{:x}", hash.finalize()),
+        l2_core::hex::encode_hex(&hash.finalize()),
         l2_workbench::sha256(b"1234")
     );
     Ok(())

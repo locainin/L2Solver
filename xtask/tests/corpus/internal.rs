@@ -1,37 +1,5 @@
 use super::{CorpusLimits, copy_corpus_with_limits};
-use std::{
-    fs,
-    path::PathBuf,
-    sync::atomic::{AtomicU64, Ordering},
-};
-
-static NEXT_FIXTURE: AtomicU64 = AtomicU64::new(0);
-
-struct Fixture {
-    root: PathBuf,
-}
-
-impl Fixture {
-    fn new() -> Result<Self, Box<dyn std::error::Error>> {
-        let sequence = NEXT_FIXTURE.fetch_add(1, Ordering::Relaxed);
-        let root = std::env::temp_dir().join(format!(
-            "l2solver-corpus-test-{}-{sequence}",
-            std::process::id()
-        ));
-        fs::create_dir(&root)?;
-        Ok(Self { root })
-    }
-
-    fn path(&self, name: &str) -> PathBuf {
-        self.root.join(name)
-    }
-}
-
-impl Drop for Fixture {
-    fn drop(&mut self) {
-        let _ = fs::remove_dir_all(&self.root);
-    }
-}
+use std::fs;
 
 fn limits(entries: usize, files: usize, bytes: u64, depth: usize) -> CorpusLimits {
     CorpusLimits {
@@ -56,9 +24,9 @@ fn copy_failure(
 
 #[test]
 fn raw_entry_traversal_respects_limit() -> Result<(), Box<dyn std::error::Error>> {
-    let fixture = Fixture::new()?;
-    let source = fixture.path("source");
-    let destination = fixture.path("destination");
+    let fixture = tempfile::tempdir()?;
+    let source = fixture.path().join("source");
+    let destination = fixture.path().join("destination");
     fs::create_dir(&source)?;
     fs::create_dir(&destination)?;
     for name in ["a", "b", "c"] {
@@ -78,9 +46,9 @@ fn raw_entry_traversal_respects_limit() -> Result<(), Box<dyn std::error::Error>
 
 #[test]
 fn actual_bytes_checked_while_copying() -> Result<(), Box<dyn std::error::Error>> {
-    let fixture = Fixture::new()?;
-    let source = fixture.path("source");
-    let destination = fixture.path("destination");
+    let fixture = tempfile::tempdir()?;
+    let source = fixture.path().join("source");
+    let destination = fixture.path().join("destination");
     fs::create_dir(&source)?;
     fs::create_dir(&destination)?;
     fs::write(source.join("seed"), b"12345")?;
@@ -98,9 +66,9 @@ fn actual_bytes_checked_while_copying() -> Result<(), Box<dyn std::error::Error>
 
 #[test]
 fn nested_corpus_depth_is_bounded() -> Result<(), Box<dyn std::error::Error>> {
-    let fixture = Fixture::new()?;
-    let source = fixture.path("source");
-    let destination = fixture.path("destination");
+    let fixture = tempfile::tempdir()?;
+    let source = fixture.path().join("source");
+    let destination = fixture.path().join("destination");
     fs::create_dir_all(source.join("one/two"))?;
     fs::create_dir(&destination)?;
 
@@ -120,10 +88,10 @@ fn nested_corpus_depth_is_bounded() -> Result<(), Box<dyn std::error::Error>> {
 fn source_symlink_is_never_followed() -> Result<(), Box<dyn std::error::Error>> {
     use std::os::unix::fs::symlink;
 
-    let fixture = Fixture::new()?;
-    let source = fixture.path("source");
-    let destination = fixture.path("destination");
-    let outside = fixture.path("outside");
+    let fixture = tempfile::tempdir()?;
+    let source = fixture.path().join("source");
+    let destination = fixture.path().join("destination");
+    let outside = fixture.path().join("outside");
     fs::create_dir(&source)?;
     fs::create_dir(&destination)?;
     fs::write(&outside, b"outside")?;
@@ -143,9 +111,9 @@ fn source_symlink_is_never_followed() -> Result<(), Box<dyn std::error::Error>> 
 
 #[test]
 fn nested_regular_files_copy_exactly() -> Result<(), Box<dyn std::error::Error>> {
-    let fixture = Fixture::new()?;
-    let source = fixture.path("source");
-    let destination = fixture.path("destination");
+    let fixture = tempfile::tempdir()?;
+    let source = fixture.path().join("source");
+    let destination = fixture.path().join("destination");
     fs::create_dir_all(source.join("nested"))?;
     fs::create_dir(&destination)?;
     fs::write(source.join("nested/seed"), b"fuzz-seed")?;

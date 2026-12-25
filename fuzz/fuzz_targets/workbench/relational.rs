@@ -1,6 +1,6 @@
-use super::support::{fail, require};
+use l2solver_fuzz::support::{byte_at, fail, require};
 #[path = "relational_ranges.rs"]
-mod ranges;
+pub mod ranges;
 use l2_workbench::{
     artifact::ArtifactValidationFormat,
     derivation::{
@@ -643,8 +643,4 @@ fn exercise_tighter_limits(
         return;
     };
     check_report(samples, &constrained, &report);
-}
-
-fn byte_at(input: &[u8], offset: usize) -> u8 {
-    input.get(offset).copied().unwrap_or_default()
 }

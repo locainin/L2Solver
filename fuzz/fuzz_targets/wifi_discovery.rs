@@ -1,5 +1,6 @@
 #![no_main]
 
+use l2solver_fuzz::support::seeded_beacon;
 use libfuzzer_sys::fuzz_target;
 use wifi_discovery::{ObservationContext, Survey, SurveyLimits, WirelessInput};
 
@@ -37,7 +38,17 @@ fuzz_target!(|data: &[u8]| {
         let _ = context.monotonic_ns();
         let _ = survey.observe(WirelessInput::Ieee80211(chunk), context);
 
-        let beacon = seeded_beacon(chunk);
+        let beacon = seeded_beacon(chunk, |frame| {
+            // Bound the SSID at the protocol maximum and retain arbitrary bytes
+            let ssid_length = chunk.len().min(32);
+            if let Ok(ssid_length) = u8::try_from(ssid_length) {
+                frame.extend_from_slice(&[0, ssid_length]);
+                if let Some(ssid) = chunk.get(..usize::from(ssid_length)) {
+                    frame.extend_from_slice(ssid);
+                }
+            }
+            frame.extend_from_slice(&[3, 1, 6]);
+        });
         let beacon_context = ObservationContext::new(
             sequence.saturating_add(1),
             sequence.saturating_add(1).saturating_mul(1_000),
@@ -98,46 +109,6 @@ fuzz_target!(|data: &[u8]| {
     }
     let _ = survey.inventory_incomplete();
 });
-
-fn seeded_beacon(input: &[u8]) -> Vec<u8> {
-    let mut frame = Vec::with_capacity(320);
-
-    // Three-address management header with a stable BSSID
-    frame.extend_from_slice(&(8_u16 << 4).to_le_bytes());
-    frame.extend_from_slice(&[0_u8; 2]);
-    frame.extend_from_slice(&[0x02, 0, 0, 0, 0, 1]);
-    frame.extend_from_slice(&[0x02, 0, 0, 0, 0, 2]);
-    frame.extend_from_slice(&[0x02, 0, 0, 0, 0, 3]);
-    frame.extend_from_slice(&[0_u8; 2]);
-    frame.extend_from_slice(&[0_u8; 8]);
-    frame.extend_from_slice(&100_u16.to_le_bytes());
-    frame.extend_from_slice(&0x0010_u16.to_le_bytes());
-
-    // Bound the SSID at the protocol maximum and retain arbitrary bytes
-    let ssid_length = input.len().min(32);
-    let Ok(ssid_length) = u8::try_from(ssid_length) else {
-        return frame;
-    };
-    frame.extend_from_slice(&[0, ssid_length]);
-    if let Some(ssid) = input.get(..usize::from(ssid_length)) {
-        frame.extend_from_slice(ssid);
-    }
-    frame.extend_from_slice(&[3, 1, 6]);
-
-    // A malformed fuzzed RSN element is followed by a valid one for both paths
-    let security_length = input.len().min(255);
-    let Ok(security_length) = u8::try_from(security_length) else {
-        return frame;
-    };
-    frame.extend_from_slice(&[48, security_length]);
-    if let Some(security) = input.get(..usize::from(security_length)) {
-        frame.extend_from_slice(security);
-    }
-    frame.extend_from_slice(&[
-        48, 20, 1, 0, 0, 15, 172, 4, 1, 0, 0, 15, 172, 4, 1, 0, 0, 15, 172, 2, 128, 0,
-    ]);
-    frame
-}
 
 fn seeded_radiotap(wifi: &[u8], marker: u8) -> Vec<u8> {
     let has_fcs = marker & 1 != 0;

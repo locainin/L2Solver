@@ -1,6 +1,6 @@
-#[path = "../fuzz_targets/workbench/queue_priority.rs"]
+#[path = "../../fuzz_targets/workbench/queue_priority.rs"]
 mod queue_priority;
-#[path = "../fuzz_targets/workbench/recovery_support.rs"]
+#[path = "../../fuzz_targets/workbench/recovery_support.rs"]
 mod support;
 
 fn seed(settings: [u8; 4], operations: &[(u8, u8, u8)]) -> Vec<u8> {

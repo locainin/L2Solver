@@ -229,9 +229,9 @@ fn verify_existing_source(sources: &Directory, source_id: &str, expected_bytes: 
         return Err(invalid("occupied source path has a different length"));
     }
 
-    let mut hash = Sha256::new();
+    let mut hash = crate::serialization::Sha256Writer::new();
     let bytes = io::copy(&mut file, &mut hash)?;
-    let actual_source_id = EvidenceSourceId::from_bytes(hash.finalize().into()).to_string();
+    let actual_source_id = EvidenceSourceId::from_bytes(hash.finalize()).to_string();
     if bytes != expected_bytes || actual_source_id != source_id {
         return Err(invalid(
             "occupied source path does not match incoming source",

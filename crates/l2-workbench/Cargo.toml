@@ -12,30 +12,30 @@ workspace = true
 image-analysis = ["dep:png"]
 
 [dependencies]
-l2-audit = { version = "=0.2.0", path = "../l2-audit" }
-l2-capture = { version = "=0.1.0", path = "../l2-capture" }
-l2-core = { version = "=0.1.0", path = "../l2-core" }
-l2-pcap = { version = "=0.1.0", path = "../l2-pcap" }
-l2-discovery = { version = "=0.1.0", path = "../l2-discovery" }
+l2-audit.workspace = true
+l2-capture.workspace = true
+l2-core.workspace = true
+l2-pcap.workspace = true
+l2-discovery.workspace = true
 augmented-rbtree = { version = "=0.3.0", default-features = false, features = ["alloc", "interval-tree"] }
 aes-gcm = { version = "=0.11.1", default-features = false, features = ["aes", "alloc"] }
 scrypt = { version = "=0.12.0", default-features = false }
-serde = { version = "1", features = ["derive"] }
-serde_json = { version = "1", features = ["raw_value"] }
-sha2 = "0.10.9"
-base64 = { version = "0.23", default-features = false, features = ["std"] }
-flate2 = { version = "1.1", default-features = false, features = ["zlib-rs"] }
-rusqlite = { version = "0.41.0", features = ["bundled", "fallible_uint", "limits", "hooks", "blob", "backup"] }
-tempfile = "3"
-crc32fast = "1.5"
+serde.workspace = true
+serde_json = { workspace = true, features = ["raw_value"] }
+sha2.workspace = true
+base64.workspace = true
+flate2.workspace = true
+rusqlite = { workspace = true, features = ["bundled", "fallible_uint", "limits", "hooks", "blob", "backup"] }
+tempfile.workspace = true
+crc32fast.workspace = true
 memchr = "2.8"
-png = { version = "=0.18.1", optional = true }
+png = { workspace = true, optional = true }
 der = { version = "=0.8.2", default-features = false, features = ["oid"] }
 # Keep the duplicate-attribute check on the patched linear-time parser
 quick-xml = "0.41"
-rustix = { version = "1", features = ["fs"] }
-zip = { version = "=9.0.5", default-features = false, features = ["deflate-flate2-zlib-rs"] }
+rustix = { workspace = true, features = ["fs"] }
+zip = { workspace = true, features = ["deflate-flate2-zlib-rs"] }
 
 [dev-dependencies]
 # Ordinary recovery tests also encode small PNG fixtures
-png = "=0.18.1"
+png.workspace = true

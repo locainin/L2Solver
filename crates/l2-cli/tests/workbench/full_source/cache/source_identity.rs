@@ -93,7 +93,10 @@ fn missing_verified_index_is_built() -> Result<(), Box<dyn Error>> {
     )?;
     assert_eq!(
         indexed.receipt.source_id,
-        format!("sha256:{:x}", Sha256::digest(LLDP_CAPTURE))
+        format!(
+            "sha256:{}",
+            l2_core::hex::encode_hex(&Sha256::digest(LLDP_CAPTURE))
+        )
     );
     let snapshot = job.snapshot()?;
     assert_eq!(

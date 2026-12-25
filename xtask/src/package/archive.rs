@@ -28,7 +28,7 @@ pub(super) fn build_zip(entries: &[Entry]) -> Result<Vec<u8>, PackageError> {
             u32::try_from(entry.bytes.len()).map_err(|_| PackageError::ArchiveFieldOverflow)?;
         let offset =
             u32::try_from(archive.len()).map_err(|_| PackageError::ArchiveFieldOverflow)?;
-        let crc = crc32(&entry.bytes);
+        let crc = crc32fast::hash(&entry.bytes);
 
         write_u32(&mut archive, 0x0403_4b50);
         write_u16(&mut archive, 20);
@@ -146,25 +146,10 @@ fn write_u32(output: &mut Vec<u8>, value: u32) {
     output.extend_from_slice(&value.to_le_bytes());
 }
 
-fn crc32(bytes: &[u8]) -> u32 {
-    let mut crc = u32::MAX;
-    for byte in bytes {
-        crc ^= u32::from(*byte);
-        for _ in 0..8 {
-            let bit = crc & 1;
-            crc >>= 1;
-            if bit != 0 {
-                crc ^= 0xedb8_8320;
-            }
-        }
-    }
-    !crc
-}
-
 fn hex_digit(value: u8) -> char {
-    match value {
-        0..=9 => char::from(b'0' + value),
-        10..=15 => char::from(b'a' + (value - 10)),
-        _ => '?',
-    }
+    const DIGITS: &[u8; 16] = b"0123456789abcdef";
+    DIGITS
+        .get(usize::from(value))
+        .copied()
+        .map_or('?', char::from)
 }

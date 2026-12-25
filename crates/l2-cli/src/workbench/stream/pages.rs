@@ -74,7 +74,7 @@ pub(super) fn write_pages(
     }
     if number != manifest.source.frames
         || length != manifest.source.length
-        || format!("sha256:{:x}", hash.finalize()) != manifest.source.id
+        || format!("sha256:{}", l2_core::hex::encode_hex(&hash.finalize())) != manifest.source.id
     {
         return Err("capture changed between source verification and streaming analysis".into());
     }

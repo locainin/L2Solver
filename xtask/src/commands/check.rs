@@ -21,7 +21,7 @@ pub(super) fn run(root: &Path) -> Result<(), Box<dyn std::error::Error>> {
     Ok(())
 }
 
-fn specifications() -> [CommandSpec; 11] {
+fn specifications() -> [CommandSpec; 10] {
     [
         CommandSpec::new("cargo").args(["fmt", "--all", "--", "--check"]),
         // Frozen audits cover both independently resolved lockfiles without network access
@@ -33,9 +33,7 @@ fn specifications() -> [CommandSpec; 11] {
             "fuzz/Cargo.toml",
             "check",
         ]),
-        CommandSpec::new("cargo")
-            .arg("check")
-            .args(WORKSPACE_OPTIONS.iter().copied()),
+        // Clippy type-checks every target and feature, superseding a separate cargo check
         clippy(WORKSPACE_OPTIONS),
         // Feature-gated code also needs the minimal CLI build checked
         clippy(&[

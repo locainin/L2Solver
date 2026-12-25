@@ -63,7 +63,7 @@ pub(super) fn read_capture_prefix(
         capture.collection_summary()
     };
     // Hash finalization follows clean EOF, including records omitted from analysis
-    let digest = format!("{:x}", hash.finalize());
+    let digest = l2_core::hex::encode_hex(&hash.finalize());
     Ok(CapturePrefix {
         records,
         frames_seen,

@@ -188,7 +188,7 @@ pub fn stream_transform<R: Read, W: Write>(
         input_length: input.length,
         input_sha256: input.sha256.to_owned(),
         output_length,
-        output_sha256: format!("{:x}", output.digest.finalize()),
+        output_sha256: l2_core::hex::encode_hex(&output.digest.finalize()),
         work_bytes: work_base + output_length,
     })
 }
@@ -310,7 +310,7 @@ impl<R: Read> CheckedInput<'_, R> {
         }
         let mut extra = [0_u8; 1];
         if read_source(self.reader, &mut extra)? != 0
-            || format!("{:x}", self.digest.finalize()) != expected
+            || l2_core::hex::encode_hex(&self.digest.finalize()) != expected
         {
             return Err(StreamTransformError::InputChanged);
         }

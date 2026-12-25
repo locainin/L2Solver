@@ -334,7 +334,7 @@ pub(super) fn hash_reader(
         );
     }
     check()?;
-    Ok((length, format!("{:x}", hasher.finalize())))
+    Ok((length, l2_core::hex::encode_hex(&hasher.finalize())))
 }
 
 fn read_to_end_fallible(mut reader: impl Read) -> Result<Vec<u8>, Box<dyn Error>> {

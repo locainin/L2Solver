@@ -1,5 +1,4 @@
-#[path = "../fuzz_targets/workbench/relational_ranges.rs"]
-mod relational_ranges;
+use super::relational::target::ranges as relational_ranges;
 
 use l2_workbench::{
     artifact::ArtifactValidationFormat,

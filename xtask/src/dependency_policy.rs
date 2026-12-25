@@ -12,6 +12,8 @@ use crate::process::{self, CommandSpec};
 
 // These are the wire-facing crates that must stay independent of upper layers
 const FOUNDATION_CRATES: &[&str] = &[
+    "l2-canary",
+    "l2-capture",
     "l2-helper-protocol",
     "l2-core",
     "l2-codecs",
@@ -21,6 +23,9 @@ const FOUNDATION_CRATES: &[&str] = &[
 ];
 // These crates own I/O, discovery, planning, authority, or presentation
 const HIGH_LAYER_CRATES: &[&str] = &[
+    "l2-active",
+    "l2-active-cli",
+    "l2-active-linux",
     "l2-workbench",
     "l2-pcap",
     "l2-io",
@@ -35,10 +40,22 @@ const HIGH_LAYER_CRATES: &[&str] = &[
     "wifi-audit",
     "wifi-discovery",
 ];
+// Workspace maintenance tools stay outside all library and runtime layers
+const TOOLING_CRATES: &[&str] = &["xtask"];
 // These layers evaluate or plan observations and cannot own helper authority
-const AUDIT_CRATES: &[&str] = &["l2-audit", "l2-segmentation", "wifi-audit", "l2-workbench"];
+const AUDIT_CRATES: &[&str] = &[
+    "l2-active",
+    "l2-audit",
+    "l2-segmentation",
+    "wifi-audit",
+    "l2-workbench",
+];
 // The helper implementation stays below all protocol and audit stacks
 const HELPER_FORBIDDEN_CRATES: &[&str] = &[
+    "l2-active",
+    "l2-active-cli",
+    "l2-active-linux",
+    "l2-canary",
     "l2-workbench",
     "l2-core",
     "l2-codecs",
@@ -50,6 +67,7 @@ const HELPER_FORBIDDEN_CRATES: &[&str] = &[
     "wifi-radiotap",
     "wifi-discovery",
     "wifi-audit",
+    "xtask",
 ];
 
 /// Failure while reading or validating the workspace dependency graph
@@ -63,6 +81,8 @@ pub enum DependencyPolicyError {
     MetadataJson(String),
     /// Cargo metadata did not contain a required field
     MetadataShape(&'static str),
+    /// A workspace package is not assigned to any policy layer
+    Unclassified(String),
     /// A workspace package crossed a forbidden layer boundary
     Forbidden {
         /// Package that declared or reached the forbidden dependency
@@ -95,6 +115,10 @@ impl fmt::Display for DependencyPolicyError {
             Self::MetadataShape(field) => {
                 write!(formatter, "Cargo workspace metadata is missing {field}")
             }
+            Self::Unclassified(package) => write!(
+                formatter,
+                "workspace dependency policy does not classify package {package}"
+            ),
             Self::Forbidden { from, to, path } => write!(
                 formatter,
                 "workspace dependency policy forbids {from} from reaching {to}: {}",
@@ -236,6 +260,12 @@ fn parse_graph(document: &Value) -> Result<DependencyGraph, DependencyPolicyErro
 }
 
 fn validate_graph(graph: &DependencyGraph) -> Result<(), DependencyPolicyError> {
+    // Default-deny any new workspace crate until it is assigned to a policy layer
+    for name in graph.keys() {
+        if !is_classified(name) {
+            return Err(DependencyPolicyError::Unclassified(name.clone()));
+        }
+    }
     for from in graph.keys() {
         let forbidden = forbidden_targets(from);
         if forbidden.is_empty() {
@@ -250,6 +280,12 @@ fn validate_graph(graph: &DependencyGraph) -> Result<(), DependencyPolicyError> 
         }
     }
     Ok(())
+}
+
+fn is_classified(name: &str) -> bool {
+    FOUNDATION_CRATES.contains(&name)
+        || HIGH_LAYER_CRATES.contains(&name)
+        || TOOLING_CRATES.contains(&name)
 }
 
 fn forbidden_targets(from: &str) -> &'static [&'static str] {

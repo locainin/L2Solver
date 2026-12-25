@@ -20,6 +20,46 @@ stub() {
   chmod 755 "$path"
 }
 
+stub_curl_copy() {
+  stub curl <<'COMMAND'
+printf '%s\n' "$@" > "$TRACE_DIR/curl"
+[[ $TEST_CASE != download_failure ]] || exit 28
+while [[ $# -gt 0 ]]; do
+  if [[ $1 == --output ]]; then cp -- "$FIXTURE_ARCHIVE" "$2"; exit; fi
+  shift
+done
+exit 1
+COMMAND
+}
+
+stub_curl_text() {
+  local payload=$1
+  stub curl <<COMMAND
+printf '%s\n' "\$@" > "\$TRACE_DIR/curl"
+[[ \$TEST_CASE != download_failure ]] || exit 28
+while [[ \$# -gt 0 ]]; do
+  if [[ \$1 == --output ]]; then printf '%s\n' '$payload' > "\$2"; exit; fi
+  shift
+done
+exit 1
+COMMAND
+}
+
+stub_sha256sum_passthrough() {
+  stub sha256sum <<'COMMAND'
+[[ $TEST_CASE == wrong_hash ]] && exec "$REAL_SHA256SUM" "$@"
+cat > "$TRACE_DIR/checksum"
+[[ $TEST_CASE != checksum_failure ]]
+COMMAND
+}
+
+stub_tar_passthrough() {
+  stub tar <<'COMMAND'
+touch "$TRACE_DIR/tar"
+exec "$REAL_TAR" "$@"
+COMMAND
+}
+
 fail() {
   printf '%s test failed: %s\n' "$test_label" "$1" >&2
   exit 1

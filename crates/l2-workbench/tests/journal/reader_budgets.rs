@@ -222,7 +222,7 @@ fn verify_rejects_tampered_identities_and_missing_event_source() -> TestResult {
                 j.record_event(&changed)?;
                 changed.source.clear();
                 let value = serde_json::to_string(&changed)?;
-                let identity = format!("{:x}", Sha256::digest(value.as_bytes()));
+                let identity = l2_core::hex::encode_hex(&Sha256::digest(value.as_bytes()));
                 db.execute(
                     "UPDATE events SET identity=?1,source=?2,value=?3",
                     rusqlite::params![identity, changed.source, value],
@@ -346,7 +346,7 @@ fn evidence_larger_metadata_budget_exported() -> TestResult {
         },
         &evidence,
     )?;
-    let evidence_hash = format!("{:x}", Sha256::digest(&evidence));
+    let evidence_hash = l2_core::hex::encode_hex(&Sha256::digest(&evidence));
 
     assert!(evidence.len() > READER_BUDGET);
     for reference in ["1", evidence_hash.as_str()] {

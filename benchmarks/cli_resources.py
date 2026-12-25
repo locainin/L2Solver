@@ -16,6 +16,7 @@ import json
 import math
 import os
 import platform
+import statistics
 import subprocess
 import tempfile
 import time
@@ -64,6 +65,27 @@ def measure(command, directory, expected=0, *, cwd=None):
     }
 
 
+def measure_median(
+    command, directory, expected=0, *, warmup=1, samples=3, cwd=None, after_run=None
+):
+    # Discard warmup runs so page caches and CPU frequency settle before sampling
+    for _ in range(warmup):
+        measure(command, directory, expected=expected, cwd=cwd)
+        if after_run is not None:
+            after_run()
+    runs = []
+    for _ in range(samples):
+        runs.append(measure(command, directory, expected=expected, cwd=cwd))
+        if after_run is not None:
+            after_run()
+    return {
+        "wall_seconds": statistics.median(item["wall_seconds"] for item in runs),
+        "user_seconds": statistics.median(item["user_seconds"] for item in runs),
+        "system_seconds": statistics.median(item["system_seconds"] for item in runs),
+        "max_rss_kib": int(statistics.median(item["max_rss_kib"] for item in runs)),
+    }
+
+
 def validate_report(report, records, kind="http"):
     frames = [item.get("frames") for item in report.get("interfaces", [])]
     counts = [(records + 1) // 2, records // 2] if kind == "multi" else [records]
@@ -94,6 +116,13 @@ def validate_quality(report, malformed, kind):
         or report["analysis_complete"] is not (malformed == 0)
     ):
         raise ValueError(f"{kind}: unexpected assessment quality")
+
+
+def nonnegative(value):
+    count = int(value)
+    if count < 0:
+        raise argparse.ArgumentTypeError("expected a nonnegative integer")
+    return count
 
 
 def positive(value):
@@ -148,7 +177,9 @@ def build(directory, variant, jobs, profile, sample, crates=()):
     return directory / variant / profile / "l2solver"
 
 
-def suite(binary, directory, records, sample, heap):
+def suite(
+    binary, directory, records, sample, heap, *, warmup=1, samples=3, check_binary=None
+):
     info = json.loads(
         subprocess.check_output([binary, "version", "--features", "--json"])
     )
@@ -160,10 +191,13 @@ def suite(binary, directory, records, sample, heap):
     for kind in KINDS:
         path = directory / f"{kind}.pcapng"
         command = [binary, "assess", path, "--format", "json"]
-        timing = measure(
+        timing = measure_median(
             command,
             directory,
             expected=3 if kind == "malformed" else 0,
+            warmup=warmup,
+            samples=samples,
+            after_run=check_binary,
         )
         validate_report(json.loads(output.read_bytes()), records, kind)
         sample[kind] = {
@@ -179,7 +213,15 @@ def suite(binary, directory, records, sample, heap):
         if heap and kind != "malformed":
             sample.setdefault("heap", {})[kind] = heap(kind, command, records)
 
-    sample["aggregate"] = aggregate(binary, directory, records, heap)
+    sample["aggregate"] = aggregate(
+        binary,
+        directory,
+        records,
+        heap,
+        warmup=warmup,
+        samples=samples,
+        check_binary=check_binary,
+    )
     sample["reports"] = (
         download(binary, directory / "diverse.json")
         if "daemon" in sample["features"]
@@ -187,7 +229,9 @@ def suite(binary, directory, records, sample, heap):
     )
 
 
-def aggregate(binary, directory, records, heap):
+def aggregate(
+    binary, directory, records, heap, *, warmup=1, samples=3, check_binary=None
+):
     # Saturate the sensor limit using separate files as required by the CLI
     command = [binary, "aggregate"]
     labels = [f"sensor-{i:02}" for i in range(16)]
@@ -196,7 +240,9 @@ def aggregate(binary, directory, records, heap):
         path = directory / f"{label}.json"
         path.write_bytes(data)
         command.extend(["--sensor", f"{label}={path}"])
-    timing = measure(command, directory)
+    timing = measure_median(
+        command, directory, warmup=warmup, samples=samples, after_run=check_binary
+    )
     report = json.loads((directory / "stdout").read_bytes())
     if (
         report["totals"]["frames"] != len(labels) * records
@@ -222,9 +268,18 @@ def binary_identity(binary):
 
 def replay(binary, directory, args, sample, variant):
     identity = binary_identity(binary)
+
+    def check_binary():
+        if binary_identity(binary) != identity:
+            raise ValueError("binary changed during profiling")
+
     sample["binary_bytes"] = identity[-1]
-    runtime = measure(
-        [binary, "assess", directory / "fixture.pcap", "--format", "json"], directory
+    runtime = measure_median(
+        [binary, "assess", directory / "fixture.pcap", "--format", "json"],
+        directory,
+        warmup=args.warmup,
+        samples=args.samples,
+        after_run=check_binary,
     )
     validate_report(json.loads((directory / "stdout").read_bytes()), args.records)
     sample["runtime"] = runtime
@@ -235,11 +290,19 @@ def replay(binary, directory, args, sample, variant):
             if args.heap
             else None
         )
-        suite(binary, directory, args.records, sample, heap)
+        suite(
+            binary,
+            directory,
+            args.records,
+            sample,
+            heap,
+            warmup=args.warmup,
+            samples=args.samples,
+            check_binary=check_binary,
+        )
     with binary.open("rb") as stream:
         sample["sha256"] = hashlib.file_digest(stream, "sha256").hexdigest()
-    if binary_identity(binary) != identity:
-        raise ValueError("binary changed during profiling")
+    check_binary()
 
 
 def run(args, directory):
@@ -307,6 +370,8 @@ def baseline_limits(path, variants, profile):
 def parse_args():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--records", type=positive, default=1_000_000)
+    parser.add_argument("--warmup", type=nonnegative, default=1)
+    parser.add_argument("--samples", type=positive, default=3)
     parser.add_argument("--jobs", type=positive, default=2)
     parser.add_argument("--profile", choices=("debug", "release"), default="debug")
     source = parser.add_mutually_exclusive_group()

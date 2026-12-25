@@ -188,8 +188,10 @@ fn corpus_minimize(root: &Path) -> Result<(), Box<dyn std::error::Error>> {
     }
 
     for (target, source, minimized) in corpora {
-        let prefix = format!("l2solver-xtask-corpus-{target}");
-        let temporary = TemporaryDirectory::new_in(&corpus_root, &prefix)?;
+        let prefix = format!("l2solver-xtask-corpus-{target}-");
+        let temporary = tempfile::Builder::new()
+            .prefix(&prefix)
+            .tempdir_in(&corpus_root)?;
         corpus::copy_corpus(&source, temporary.path())?;
         run(
             root,
@@ -200,6 +202,8 @@ fn corpus_minimize(root: &Path) -> Result<(), Box<dyn std::error::Error>> {
                 .arg(temporary.path()),
         )?;
         publish_minimized_corpus(temporary.path(), &minimized)?;
+        // Disarm automatic deletion once the temporary directory has been atomically published
+        let _ = temporary.keep();
         println!("minimized {target} corpus into {}", minimized.display());
     }
     Ok(())
@@ -273,48 +277,4 @@ fn display_args(arguments: &[std::ffi::OsString]) -> String {
         .map(|argument| argument.to_string_lossy().into_owned())
         .collect::<Vec<_>>()
         .join(" ")
-}
-
-struct TemporaryDirectory {
-    path: PathBuf,
-    parent: PathBuf,
-    prefix: String,
-}
-
-impl TemporaryDirectory {
-    fn new_in(parent: &Path, prefix: &str) -> Result<Self, Box<dyn std::error::Error>> {
-        let process = std::process::id();
-        for sequence in 0..1_024_u32 {
-            let path = parent.join(format!("{prefix}-{process}-{sequence}"));
-            match fs::create_dir(&path) {
-                Ok(()) => {
-                    return Ok(Self {
-                        path,
-                        parent: parent.to_owned(),
-                        prefix: prefix.to_owned(),
-                    });
-                }
-                Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {}
-                Err(error) => return Err(error.into()),
-            }
-        }
-        Err("could not allocate a private temporary corpus directory".into())
-    }
-
-    fn path(&self) -> &Path {
-        &self.path
-    }
-}
-
-impl Drop for TemporaryDirectory {
-    fn drop(&mut self) {
-        let valid_name = self
-            .path
-            .file_name()
-            .and_then(|value| value.to_str())
-            .is_some_and(|value| value.starts_with(&self.prefix));
-        if valid_name && self.path.parent() == Some(self.parent.as_path()) {
-            let _ = fs::remove_dir_all(&self.path);
-        }
-    }
 }

@@ -331,7 +331,7 @@ fn hash_reader<R: Read, W: Write>(
         remaining -= u64::try_from(count).map_err(|_| CarrierError::RangeTooLarge)?;
     }
     let digest = hash.finalize();
-    Ok(format!("{digest:x}"))
+    Ok(l2_core::hex::encode_hex(&digest))
 }
 
 fn verify_block_hash(

@@ -19,7 +19,8 @@ use serde_json::Value;
 use crate::process::CommandSpec;
 
 const PACKAGES: &[&str] = &["l2-cli", "l2-helper", "l2-active-cli", "l2-active-linux"];
-const FEATURES: &str = "l2-cli/workbench,l2-cli/image-analysis,l2-cli/live,l2-cli/playbook,l2-cli/daemon,l2-helper/live";
+// Match the official Linux release production feature set (benchmarks/package_release.py)
+const FEATURES: &str = "l2-cli/workbench,l2-cli/live,l2-cli/playbook,l2-cli/daemon,l2-helper/live";
 const BINARIES: &[&str] = &[
     "l2solver",
     "l2-capture-helper",
@@ -341,18 +342,21 @@ fn publish_staged(
 
     let commit = (|| -> Result<(), Box<dyn Error>> {
         for (index, (name, destination, staged_path)) in staged.iter().enumerate() {
-            if existed.get(name).copied().unwrap_or(false) {
+            let replaced = existed.get(name).copied().unwrap_or(false);
+            if replaced {
                 let backup = temp_path(bin_dir, name, "bak", index)?;
                 fs::rename(destination, &backup).map_err(|error| {
                     format!("could not back up {}: {error}", destination.display())
                 })?;
                 backups.push((destination.clone(), backup));
-            } else {
-                created.push(destination.clone());
             }
             // Atomic rename avoids ETXTBSY when replacing an executable that is currently running
             fs::rename(staged_path, destination)
                 .map_err(|error| format!("could not install {}: {error}", destination.display()))?;
+            if !replaced {
+                // Record newly created destinations only after rename succeeds so rollback never deletes an unmanaged file
+                created.push(destination.clone());
+            }
             installed.push(destination.clone());
         }
         let marker = bin_dir.join(MARKER_NAME);

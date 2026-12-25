@@ -19,7 +19,7 @@ impl DigestWriter {
     }
 
     pub fn finish(self) -> String {
-        format!("{:x}", self.0.finalize())
+        l2_core::hex::encode_hex(&self.0.finalize())
     }
 }
 

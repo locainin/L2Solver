@@ -255,7 +255,7 @@ fn summarize_partition(
         failed_units,
         output_length,
         output_sha256: (failed_units == 0 && !units.is_empty())
-            .then(|| format!("{:x}", output_hasher.finalize())),
+            .then(|| l2_core::hex::encode_hex(&output_hasher.finalize())),
         lengths: length_hypothesis(&input_lengths, &successful_lengths, equal_length_units),
         case,
         constraints: constraint_counts,

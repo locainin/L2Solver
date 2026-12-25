@@ -1,4 +1,4 @@
-use std::{fmt, fmt::Write};
+use std::fmt;
 
 mod admission;
 
@@ -133,8 +133,10 @@ fn inspect_inner(
         admission.copy_str(existing)?
     } else {
         let mut digest = admission.string(64)?;
-        write!(&mut digest, "{:x}", Sha256::digest(bytes))
-            .map_err(|_| InspectMemoryError::Allocation)?;
+        for byte in Sha256::digest(bytes) {
+            digest.push(char::from(l2_core::hex::hex_digit(byte >> 4)));
+            digest.push(char::from(l2_core::hex::hex_digit(byte)));
+        }
         digest
     };
     admission.grow_vec(&mut report.limitations, 1)?;

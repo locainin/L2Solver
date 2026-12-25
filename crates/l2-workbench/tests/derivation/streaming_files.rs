@@ -30,7 +30,7 @@ fn file_sha256(path: &Path) -> Result<String, Box<dyn Error>> {
         }
         hash.update(block.get(..read).ok_or("invalid hash buffer")?);
     }
-    Ok(format!("{:x}", hash.finalize()))
+    Ok(l2_core::hex::encode_hex(&hash.finalize()))
 }
 
 fn test_png() -> Result<Vec<u8>, Box<dyn Error>> {

@@ -15,6 +15,7 @@ use l2_workbench::{
         RecoveryResourcePolicy, RecoveryResult, RecoveryTask,
     },
 };
+use l2solver_fuzz::support::byte_at;
 mod queue_priority;
 mod relational;
 #[path = "recovery_support.rs"]
@@ -1171,8 +1172,4 @@ fn protocol_limits(input_length: usize, sample_count: usize) -> ProtocolLimits {
         max_retained_frames: MAX_FRAMES,
         max_report_bytes: 4_096,
     }
-}
-
-fn byte_at(bytes: &[u8], offset: usize) -> u8 {
-    bytes.get(offset).copied().unwrap_or_default()
 }
