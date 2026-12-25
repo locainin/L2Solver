@@ -19,7 +19,7 @@ NAMES = ("user", "mnt", "net", "pid")
 PARENT_FDS = "L2_TEST_ENDPOINT_PARENT_FDS"
 PARENT_UID = "L2_TEST_ENDPOINT_PARENT_UID"
 CHILD_MODE = "L2_TEST_ENDPOINT_NAMESPACE_CHILD"
-TEST_NAME = "endpoint::strace_correlate_io_captured_packets"
+TEST_NAME = "endpoint::artifacts::strace_correlate_io_captured_packets"
 
 
 def prove_scope(fds, parent_uid):
