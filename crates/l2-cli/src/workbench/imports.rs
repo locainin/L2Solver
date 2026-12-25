@@ -103,8 +103,9 @@ fn link_import_relationships(
     let signature_relationships_omitted = retained_signature_nodes != signature_nodes.len();
     let address_capacity = available.saturating_sub(retained_signature_nodes);
     let mut address_relationships_omitted = false;
-    // Skip decoding every packet in the case when no imported IP literals can be linked
-    if !ip_literal_nodes.is_empty() && address_capacity > 0 {
+    // Skip decoding every packet in the case when no imported IP literals exist;
+    // still check when address_capacity == 0 so omitted cross-source matches are recorded
+    if !ip_literal_nodes.is_empty() {
         let addresses = packet_addresses(case);
         for (node_id, value) in ip_literal_nodes {
             if let Some(matches) = addresses.get(value) {
@@ -185,4 +186,52 @@ fn packet_addresses(case: &Case) -> BTreeMap<String, Vec<u64>> {
         }
     }
     addresses
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{LINK_TYPE_ETHERNET, link_import_relationships};
+    use l2_workbench::evidence::{Case, Edge, EvidenceStatus, MAX_EDGES};
+    use serde_json::json;
+
+    #[test]
+    fn zero_address_capacity_records_omitted_cross_source_address_limitation()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let mut case = Case::new();
+        // Minimal Ethernet + IPv4 header carrying 192.0.2.1 -> 198.51.100.2
+        let frame: [u8; 34] = [
+            0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0x08, 0x00, 0x45, 0, 0, 20, 0, 0, 0, 0, 64, 17, 0,
+            0, 192, 0, 2, 1, 198, 51, 100, 2,
+        ];
+        let packet_node = case.add_bytes_node(
+            "packet",
+            &frame,
+            Vec::new(),
+            json!({ "link_type": LINK_TYPE_ETHERNET }),
+        )?;
+        let source_node = case.add_node("imported_file", None, Vec::new(), json!({}))?;
+        let ip_node = case.add_node(
+            "ipv4_literal",
+            None,
+            Vec::new(),
+            json!({ "parsed": "192.0.2.1" }),
+        )?;
+
+        // Exhaust the edge budget before linking so address_capacity == 0
+        for _ in 0..MAX_EDGES {
+            case.add_edge(Edge {
+                from: source_node,
+                to: packet_node,
+                relation: "filler".to_owned(),
+                status: EvidenceStatus::Observed,
+                reason: "fill edge budget".to_owned(),
+            })?;
+        }
+
+        link_import_relationships(&mut case, source_node, std::iter::once(ip_node))?;
+        assert!(case.limitations().iter().any(|item| {
+            item == "Some cross-source address relationships were omitted after the relationship budget"
+        }));
+        Ok(())
+    }
 }

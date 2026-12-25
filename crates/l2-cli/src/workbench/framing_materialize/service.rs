@@ -54,14 +54,13 @@ struct Selection {
     mappings: Vec<ByteMapping>,
 }
 
-/// Exact selected boundaries and output size before frame evidence is committed
+/// Exact output size and verified provenance before frame evidence is committed
 pub(in crate::workbench) struct PreparedFraming {
     input_node: u64,
     selection: Selection,
     rule: FramingKind,
     basis: FramingSelectionBasis,
     verified_report_blob: Option<String>,
-    boundaries: Vec<FrameBoundary>,
     output_bytes: usize,
 }
 
@@ -134,7 +133,6 @@ pub(in crate::workbench) fn prepare_recovery_with_basis(
     let verified_report_blob = validate_selection_basis(case, basis)?;
     let selection = select_input(case, input_node)?;
     let mut output_bytes = 0_usize;
-    let mut boundaries = Vec::new();
     for boundary in protocol::frame_boundaries(&selection.input_bytes, rule) {
         let range = match boundary {
             FrameBoundary::Frame(range) | FrameBoundary::Tail { range, .. } => range,
@@ -146,8 +144,6 @@ pub(in crate::workbench) fn prepare_recovery_with_basis(
         output_bytes = output_bytes
             .checked_add(range_length)
             .ok_or("framing output length overflowed")?;
-        boundaries.try_reserve(1)?;
-        boundaries.push(boundary);
     }
     Ok(PreparedFraming {
         input_node,
@@ -155,7 +151,6 @@ pub(in crate::workbench) fn prepare_recovery_with_basis(
         rule: rule.clone(),
         basis,
         verified_report_blob,
-        boundaries,
         output_bytes,
     })
 }
@@ -171,7 +166,6 @@ pub(in crate::workbench) fn commit_recovery(
         rule,
         basis,
         verified_report_blob,
-        boundaries,
         ..
     } = prepared;
     case.transaction(|case| {
@@ -187,7 +181,7 @@ pub(in crate::workbench) fn commit_recovery(
                 validate_selection_basis(case, basis)?;
             }
         }
-        let materialized = materialize(case, input_node, &selection, &boundaries)?;
+        let materialized = materialize(case, input_node, &selection, &rule)?;
         let receipt_node = add_receipt(case, input_node, &selection, &rule, basis, &materialized)?;
         link_receipt(case, input_node, receipt_node, basis, &materialized)?;
         case.add_limitation(FRAMING_LIMITATION)?;
@@ -314,7 +308,7 @@ fn materialize(
     case: &mut Case,
     input_node: u64,
     selection: &Selection,
-    boundaries: &[FrameBoundary],
+    rule: &FramingKind,
 ) -> Result<MaterializedFrames, Box<dyn Error>> {
     let context = MaterializationContext {
         input_node,
@@ -327,7 +321,7 @@ fn materialize(
         tail_node: None,
     };
     let mut cursor = CheckedByteMappingCursor::new(&selection.mappings)?;
-    for &boundary in boundaries {
+    for boundary in protocol::frame_boundaries(&selection.input_bytes, rule) {
         match boundary {
             FrameBoundary::Frame(range) => {
                 let frame_index = result.nodes.len();
