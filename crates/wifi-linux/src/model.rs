@@ -217,7 +217,7 @@ impl Band {
     pub fn new(kind: BandKind, channels: Vec<ChannelCapability>) -> Result<Self, DiscoveryError> {
         Ok(Self {
             kind,
-            channels: normalize_channels(channels, true)?,
+            channels: normalize_channels(channels)?,
         })
     }
 
@@ -231,31 +231,83 @@ impl Band {
         &self.channels
     }
 
-    pub(crate) fn merge(&mut self, other: Self) -> Result<(), DiscoveryError> {
-        // Each fragment was bounded before parsing, so only the normalized result is limited here
-        let combined = self
-            .channels
-            .iter()
-            .copied()
-            .chain(other.channels)
-            .collect();
-        let normalized = normalize_channels(combined, false)?;
-        self.channels = normalized;
+    pub(crate) fn merge(&mut self, other: &Self) -> Result<(), DiscoveryError> {
+        // Both channel slices are already sorted and deduplicated by frequency_mhz
+        let merged = merge_sorted_channels(&self.channels, &other.channels)?;
+        self.channels = merged;
         Ok(())
     }
+
+    /// Count frequencies in `other` that do not already appear in `self`
+    pub(crate) fn count_new_channels(&self, other: &Self) -> usize {
+        let mut left = self.channels.iter().peekable();
+        let mut right = other.channels.iter().peekable();
+        let mut added = 0_usize;
+        while let Some(&rhs) = right.peek() {
+            match left.peek() {
+                Some(&lhs) if lhs.frequency_mhz < rhs.frequency_mhz => {
+                    left.next();
+                }
+                Some(&lhs) if lhs.frequency_mhz == rhs.frequency_mhz => {
+                    left.next();
+                    right.next();
+                }
+                _ => {
+                    added += 1;
+                    right.next();
+                }
+            }
+        }
+        added
+    }
+}
+
+fn merge_sorted_channels(
+    left: &[ChannelCapability],
+    right: &[ChannelCapability],
+) -> Result<Vec<ChannelCapability>, DiscoveryError> {
+    let mut merged = Vec::with_capacity(left.len().max(right.len()));
+    let mut left_iter = left.iter().copied().peekable();
+    let mut right_iter = right.iter().copied().peekable();
+    loop {
+        let next = match (left_iter.peek(), right_iter.peek()) {
+            (Some(lhs), Some(rhs)) => match lhs.frequency_mhz.cmp(&rhs.frequency_mhz) {
+                std::cmp::Ordering::Less => left_iter.next(),
+                std::cmp::Ordering::Greater => right_iter.next(),
+                std::cmp::Ordering::Equal => {
+                    let Some(mut combined) = left_iter.next() else {
+                        break;
+                    };
+                    if let Some(duplicate) = right_iter.next() {
+                        combined.merge(duplicate);
+                    }
+                    Some(combined)
+                }
+            },
+            (Some(_), None) => left_iter.next(),
+            (None, Some(_)) => right_iter.next(),
+            (None, None) => break,
+        };
+        if let Some(channel) = next {
+            merged.push(channel);
+        }
+    }
+    validate_count(
+        "unique channel frequencies per band",
+        merged.len(),
+        MAX_UNIQUE_CHANNELS,
+    )?;
+    Ok(merged)
 }
 
 fn normalize_channels(
     mut channels: Vec<ChannelCapability>,
-    enforce_record_limit: bool,
 ) -> Result<Vec<ChannelCapability>, DiscoveryError> {
-    if enforce_record_limit {
-        validate_count(
-            "channel records per band",
-            channels.len(),
-            MAX_CHANNEL_RECORDS,
-        )?;
-    }
+    validate_count(
+        "channel records per band",
+        channels.len(),
+        MAX_CHANNEL_RECORDS,
+    )?;
     channels.sort_by_key(|channel| channel.frequency_mhz);
     let mut normalized: Vec<ChannelCapability> = Vec::with_capacity(channels.len());
     for channel in channels {
@@ -322,13 +374,8 @@ impl PhyCapabilities {
         monitor_mode: CapabilityState,
         injection: CapabilityState,
     ) -> Result<Self, DiscoveryError> {
-        if name.as_ref().is_some_and(|value| {
-            value.is_empty() || value.len() > MAX_PHY_NAME || value.contains('\0')
-        }) {
-            return Err(DiscoveryError::InvalidValue {
-                field: "physical radio name",
-                reason: "name must be 1..=64 bytes without NUL",
-            });
+        if let Some(value) = name.as_deref() {
+            validate_phy_name(value)?;
         }
         validate_count("modes per physical radio", modes.len(), MAX_MODES_PER_PHY)?;
         validate_count("bands per physical radio", bands.len(), MAX_BANDS_PER_PHY)?;
@@ -351,7 +398,7 @@ impl PhyCapabilities {
             if let Some(existing) = merged_bands.last_mut()
                 && existing.kind == band.kind
             {
-                existing.merge(band)?;
+                existing.merge(&band)?;
             } else {
                 merged_bands.push(band);
             }
@@ -526,6 +573,16 @@ fn reject_duplicate_ids<T>(
                 value: id(first),
             });
         }
+    }
+    Ok(())
+}
+
+pub fn validate_phy_name(value: &str) -> Result<(), DiscoveryError> {
+    if value.is_empty() || value.len() > MAX_PHY_NAME || value.contains('\0') {
+        return Err(DiscoveryError::InvalidValue {
+            field: "physical radio name",
+            reason: "name must be 1..=64 bytes without NUL",
+        });
     }
     Ok(())
 }

@@ -44,6 +44,9 @@ impl PmfStatus {
 pub struct SecurityEvidence {
     mode: SecurityMode,
     tkip: bool,
+    // Track WEP cipher suites inside RSN/WPA without changing the serialized inventory schema
+    #[serde(skip)]
+    wep: bool,
     wps: bool,
     pmf: PmfStatus,
     quality: SecurityQuality,
@@ -63,6 +66,7 @@ impl SecurityEvidence {
         Self {
             mode,
             tkip,
+            wep: false,
             wps,
             pmf,
             quality: SecurityQuality::Complete,
@@ -75,10 +79,18 @@ impl SecurityEvidence {
         Self {
             mode: SecurityMode::Unknown,
             tkip: false,
+            wep: false,
             wps: false,
             pmf: PmfStatus::Unknown,
             quality: SecurityQuality::Incomplete,
         }
+    }
+
+    /// Record whether a WEP cipher suite appeared in a security element
+    #[must_use]
+    pub const fn with_wep(mut self, value: bool) -> Self {
+        self.wep = value;
+        self
     }
 
     /// Mark whether security evidence supports a definitive result
@@ -100,6 +112,12 @@ impl SecurityEvidence {
     #[must_use]
     pub const fn tkip(self) -> bool {
         self.tkip
+    }
+
+    /// Return whether a WEP cipher suite was advertised in a security element
+    #[must_use]
+    pub const fn wep(self) -> bool {
+        self.wep
     }
 
     #[must_use]
@@ -135,6 +153,7 @@ impl SecurityEvidence {
         Self {
             mode: weaker_mode(self.mode, observed.mode),
             tkip: self.tkip || observed.tkip,
+            wep: self.wep || observed.wep,
             wps: self.wps || observed.wps,
             pmf: weaker_pmf(self.pmf, observed.pmf),
             quality: merged_security_quality(self.quality, observed.quality, mode_changed),

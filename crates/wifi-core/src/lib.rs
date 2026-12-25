@@ -8,8 +8,9 @@
 mod decode;
 mod error;
 mod model;
+pub mod wire;
 
-pub use decode::decode;
+pub use decode::{decode, decode_with_datapad};
 pub use error::DecodeError;
 pub use model::{
     ControlSubtype, DataSubtype, FrameControl, FrameKind, FrameType, MacAddress, ManagementSubtype,

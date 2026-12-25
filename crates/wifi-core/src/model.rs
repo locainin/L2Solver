@@ -1,8 +1,19 @@
+use core::fmt;
 use serde::{Deserialize, Serialize};
 
 /// Six-byte address carried by an IEEE 802.11 MAC header
 #[derive(Clone, Copy, Debug, Deserialize, Eq, Hash, Ord, PartialEq, PartialOrd, Serialize)]
 pub struct MacAddress([u8; 6]);
+
+impl fmt::Display for MacAddress {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let [b0, b1, b2, b3, b4, b5] = self.0;
+        write!(
+            formatter,
+            "{b0:02x}:{b1:02x}:{b2:02x}:{b3:02x}:{b4:02x}:{b5:02x}"
+        )
+    }
+}
 
 impl MacAddress {
     /// Preserve all six address octets without normalization

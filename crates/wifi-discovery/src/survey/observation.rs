@@ -2,7 +2,10 @@
 
 use super::{
     Survey,
-    parsing::{channel_from_frequency, combine_status, ds_channel, ssid},
+    inventory::StoreAccessPointOutcome,
+    parsing::{
+        FrequencyBand, advertised_channel, band_channel_from_frequency, combine_status, ssid,
+    },
 };
 use crate::{
     DiagnosticKind, ObservationContext, ObservationStatus, SecurityEvidence, WirelessInput,
@@ -10,8 +13,8 @@ use crate::{
     security::summarize,
 };
 use wifi_codecs::{
-    BeaconBody, ElementKind, InformationElement, ManagementBody, ManagementError, ManagementFrame,
-    SecurityProfile, parse_management, parse_security,
+    BeaconView, ElementIter, ElementKind, ManagementBody, ManagementError, SecurityProfile,
+    parse_beacon_view, parse_management, parse_security,
 };
 use wifi_core::{FrameKind, MacAddress, ManagementSubtype, WifiFrame};
 
@@ -34,7 +37,12 @@ impl Survey {
             Ok(None) => return input_quality,
             Err(status) => return combine_status(input_quality, status),
         };
-        let frame = match wifi_core::decode(selected.bytes) {
+        let decoded = if selected.datapad {
+            wifi_core::decode_with_datapad(selected.bytes)
+        } else {
+            wifi_core::decode(selected.bytes)
+        };
+        let frame = match decoded {
             Ok(frame) => frame,
             Err(wifi_core::DecodeError::UnsupportedVersion(_)) => {
                 let status = self.diagnostic(
@@ -120,6 +128,7 @@ impl Survey {
             WirelessInput::Ieee80211(bytes) => Ok(Some(SelectedWireless {
                 bytes,
                 radio: RadioMetadata::default(),
+                datapad: false,
                 quality,
             })),
             WirelessInput::Radiotap(bytes) => {
@@ -206,6 +215,7 @@ impl Survey {
                     .map(wifi_radiotap::Channel::frequency_mhz),
                 signal_dbm: frame.fields().signal_dbm(),
             },
+            datapad: flags.is_some_and(wifi_radiotap::RadiotapFlags::has_datapad),
             quality,
         }))
     }
@@ -265,14 +275,9 @@ impl Survey {
                 ObservationStatus::NonCanonical,
             );
         }
-        let decoded = match self.decode_advertisement(frame, bssid, radio, context) {
-            Ok(decoded) => decoded,
+        let beacon = match self.decode_advertisement(frame, bssid, radio, context) {
+            Ok(beacon) => beacon,
             Err(status) => return status,
-        };
-        let (ManagementBody::Beacon(beacon) | ManagementBody::ProbeResponse(beacon)) =
-            decoded.body()
-        else {
-            return ObservationStatus::Unsupported;
         };
         self.observe_beacon(bssid, beacon, radio, context)
     }
@@ -283,9 +288,9 @@ impl Survey {
         bssid: MacAddress,
         radio: RadioMetadata,
         context: ObservationContext,
-    ) -> Result<ManagementFrame<'a>, ObservationStatus> {
-        match parse_management(frame) {
-            Ok(decoded) => Ok(decoded),
+    ) -> Result<BeaconView<'a>, ObservationStatus> {
+        match parse_beacon_view(frame) {
+            Ok(beacon) => Ok(beacon),
             Err(ManagementError::ProtectedBody) => {
                 if self.store_partial_access_point(bssid, radio, context.sequence()) {
                     Err(ObservationStatus::Protected)
@@ -310,7 +315,7 @@ impl Survey {
     fn observe_beacon(
         &mut self,
         bssid: MacAddress,
-        beacon: &BeaconBody<'_>,
+        beacon: BeaconView<'_>,
         radio: RadioMetadata,
         context: ObservationContext,
     ) -> ObservationStatus {
@@ -320,13 +325,16 @@ impl Survey {
                 Err(status) => return status,
             };
         let advertisement_complete = !malformed_security && !context.capture_truncated();
+        let wps = beacon
+            .elements()
+            .flatten()
+            .any(|element| element.kind() == ElementKind::Wps);
         let summary = summarize(
             beacon.capability() & 0x0010 != 0,
+            wps,
             &profiles,
             advertisement_complete,
         );
-        // Unknown selectors remain valid evidence but cannot support a definite policy result
-        let security_complete = advertisement_complete && summary.suites_classified;
         let mut status = if malformed_security {
             ObservationStatus::Malformed
         } else {
@@ -336,30 +344,21 @@ impl Survey {
             Ok(value) => value,
             Err(status) => return status,
         };
-        let (channel, channel_inconsistent) =
+        let (channel, band, channel_inconsistent) =
             match self.advertisement_channel(beacon.elements(), radio, context, &mut status) {
                 Ok(value) => value,
                 Err(status) => return status,
             };
-        let security = SecurityEvidence::new(
-            summary.mode,
-            summary.tkip,
-            beacon
-                .elements()
-                .iter()
-                .any(|element| element.kind() == ElementKind::Wps),
-            summary.pmf,
-        )
-        .with_complete(security_complete);
         self.commit_access_point(
             AccessPointObservation {
                 bssid,
                 ssid,
                 channel,
+                band,
                 channel_inconsistent,
                 frequency_mhz: radio.frequency_mhz,
                 signal_dbm: radio.signal_dbm,
-                security,
+                security: summary.evidence,
                 psk_sae_sequence: summary.psk_sae_advertised.then_some(context.sequence()),
                 security_fingerprint: advertisement_complete.then_some(summary.fingerprint),
                 sequence: context.sequence(),
@@ -369,12 +368,12 @@ impl Survey {
         )
     }
 
-    fn advertisement_ssid(
+    fn advertisement_ssid<'a>(
         &mut self,
-        elements: &[InformationElement<'_>],
+        elements: ElementIter<'a>,
         context: ObservationContext,
         status: &mut ObservationStatus,
-    ) -> Result<Option<Vec<u8>>, ObservationStatus> {
+    ) -> Result<Option<&'a [u8]>, ObservationStatus> {
         match ssid(elements) {
             Ok(value) => Ok(value),
             Err(message) => {
@@ -395,26 +394,43 @@ impl Survey {
 
     fn advertisement_channel(
         &mut self,
-        elements: &[InformationElement<'_>],
+        elements: ElementIter<'_>,
         radio: RadioMetadata,
         context: ObservationContext,
         status: &mut ObservationStatus,
-    ) -> Result<(Option<u16>, bool), ObservationStatus> {
-        match ds_channel(elements) {
+    ) -> Result<(Option<u16>, Option<FrequencyBand>, bool), ObservationStatus> {
+        let captured = radio.frequency_mhz.and_then(band_channel_from_frequency);
+        let captured_band = captured.map(|(band, _)| band);
+        let captured_channel = captured.map(|(_, ch)| ch);
+        match advertised_channel(elements) {
             Ok(advertised) => {
-                let captured = radio.frequency_mhz.and_then(channel_from_frequency);
-                let inconsistent = advertised
-                    .zip(captured)
-                    .is_some_and(|(advertised, captured)| advertised != captured);
-                if let (Some(advertised), Some(captured)) = (advertised, captured)
-                    && inconsistent
+                let Some(adv) = advertised else {
+                    return Ok((captured_channel, captured_band, false));
+                };
+                // DS Parameter Set (IE 3) channels 1..=14 are 2.4 GHz and conflict with 6 GHz captures
+                let ds_6ghz_conflict =
+                    adv.from_ds && adv.channel <= 14 && captured_band == Some(FrequencyBand::Ghz6);
+                let channel_mismatch =
+                    captured_channel.is_some_and(|cap| adv.channel != cap) || ds_6ghz_conflict;
+                if let Some(cap) = captured_channel
+                    && channel_mismatch
                 {
+                    let source = if adv.from_ds { "DS" } else { "HT Operation" };
+                    let message = if ds_6ghz_conflict && adv.channel == cap {
+                        format!(
+                            "{source} advertised channel {} conflicts with 6 GHz radiotap channel {cap}",
+                            adv.channel
+                        )
+                    } else {
+                        format!(
+                            "{source} advertised channel {} differs from radiotap channel {cap}",
+                            adv.channel
+                        )
+                    };
                     let diagnostic = self.diagnostic(
                         context,
                         DiagnosticKind::Management,
-                        format!(
-                            "DS advertised channel {advertised} differs from radiotap channel {captured}"
-                        ),
+                        message,
                         ObservationStatus::NonCanonical,
                     );
                     if diagnostic == ObservationStatus::ResourceLimited {
@@ -422,7 +438,7 @@ impl Survey {
                     }
                     *status = combine_status(*status, diagnostic);
                 }
-                Ok((advertised.or(captured), inconsistent))
+                Ok((Some(adv.channel), captured_band, channel_mismatch))
             }
             Err(message) => {
                 let diagnostic = self.diagnostic(
@@ -435,35 +451,32 @@ impl Survey {
                     return Err(diagnostic);
                 }
                 *status = combine_status(*status, diagnostic);
-                Ok((radio.frequency_mhz.and_then(channel_from_frequency), false))
+                Ok((captured_channel, captured_band, false))
             }
         }
     }
 
     fn commit_access_point(
         &mut self,
-        observation: AccessPointObservation,
+        observation: AccessPointObservation<'_>,
         mut status: ObservationStatus,
         context: ObservationContext,
     ) -> ObservationStatus {
-        let bssid = observation.bssid;
-        let security_conflict = self
-            .access_points
-            .get(&bssid)
-            .is_some_and(|item| item.security_conflicts_with(&observation));
-        if !self.store_access_point(observation) {
-            return ObservationStatus::ResourceLimited;
+        match self.store_access_point(observation) {
+            StoreAccessPointOutcome::ResourceLimited => ObservationStatus::ResourceLimited,
+            StoreAccessPointOutcome::Stored { security_conflict } => {
+                if security_conflict {
+                    let diagnostic = self.diagnostic(
+                        context,
+                        DiagnosticKind::Security,
+                        "BSSID advertised inconsistent security profiles".into(),
+                        ObservationStatus::NonCanonical,
+                    );
+                    status = combine_status(status, diagnostic);
+                }
+                status
+            }
         }
-        if security_conflict {
-            let diagnostic = self.diagnostic(
-                context,
-                DiagnosticKind::Security,
-                "BSSID advertised inconsistent security profiles".into(),
-                ObservationStatus::NonCanonical,
-            );
-            status = combine_status(status, diagnostic);
-        }
-        status
     }
 
     fn store_partial_access_point(
@@ -472,29 +485,34 @@ impl Survey {
         radio: RadioMetadata,
         sequence: u64,
     ) -> bool {
-        self.store_access_point(AccessPointObservation {
-            bssid,
-            ssid: None,
-            channel: radio.frequency_mhz.and_then(channel_from_frequency),
-            channel_inconsistent: false,
-            frequency_mhz: radio.frequency_mhz,
-            signal_dbm: radio.signal_dbm,
-            security: SecurityEvidence::unknown(),
-            psk_sae_sequence: None,
-            security_fingerprint: None,
-            sequence,
-        })
+        let captured = radio.frequency_mhz.and_then(band_channel_from_frequency);
+        matches!(
+            self.store_access_point(AccessPointObservation {
+                bssid,
+                ssid: None,
+                channel: captured.map(|(_, ch)| ch),
+                band: captured.map(|(band, _)| band),
+                channel_inconsistent: false,
+                frequency_mhz: radio.frequency_mhz,
+                signal_dbm: radio.signal_dbm,
+                security: SecurityEvidence::unknown(),
+                psk_sae_sequence: None,
+                security_fingerprint: None,
+                sequence,
+            }),
+            StoreAccessPointOutcome::Stored { .. }
+        )
     }
 
     fn security_profiles(
         &mut self,
-        elements: &[InformationElement<'_>],
+        elements: ElementIter<'_>,
         context: ObservationContext,
     ) -> Result<(Vec<SecurityProfile>, bool), ObservationStatus> {
         let mut profiles = Vec::new();
         let mut malformed = false;
         for element in elements
-            .iter()
+            .flatten()
             .filter(|element| matches!(element.kind(), ElementKind::Rsn | ElementKind::Wpa))
         {
             if profiles.len() == MAX_SECURITY_PROFILES {
@@ -510,7 +528,7 @@ impl Survey {
                 malformed = true;
                 break;
             }
-            match parse_security(element) {
+            match parse_security(&element) {
                 Ok(profile) => profiles.push(profile),
                 Err(error) => {
                     malformed = true;
@@ -641,6 +659,10 @@ fn infrastructure_management_station(
     let bssid = frame.address3()?;
     let receiver = frame.receiver()?;
     let transmitter = frame.transmitter()?;
+    // Self-addressed AP management frames do not identify a client station
+    if receiver == bssid && transmitter == bssid {
+        return None;
+    }
     if transmitter == bssid {
         Some((receiver, Some(bssid)))
     } else if receiver == bssid {
@@ -659,5 +681,6 @@ struct RadioMetadata {
 struct SelectedWireless<'a> {
     bytes: &'a [u8],
     radio: RadioMetadata,
+    datapad: bool,
     quality: ObservationStatus,
 }

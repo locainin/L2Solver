@@ -1,7 +1,8 @@
 use std::future::Future;
 
 use crate::model::{
-    MAX_BANDS_PER_PHY, MAX_INTERFACES, MAX_MODES_PER_PHY, MAX_PHYS, validate_count,
+    MAX_BANDS_PER_PHY, MAX_INTERFACES, MAX_MODES_PER_PHY, MAX_PHYS, MAX_UNIQUE_CHANNELS,
+    validate_count, validate_phy_name,
 };
 use crate::{
     CapabilityState, DiscoveryError, InterfaceInfo, PhyCapabilities, WirelessInventory,
@@ -136,7 +137,6 @@ fn validate_dump_termination(error: Option<Nl80211Error>) -> Result<(), Discover
     Ok(())
 }
 
-#[derive(Clone)]
 struct RawPhy {
     id: u32,
     name: Option<String>,
@@ -151,9 +151,10 @@ struct PhysicalAccumulator {
 }
 
 impl PhysicalAccumulator {
-    fn new() -> Self {
+    const fn new() -> Self {
+        // Avoid pre-allocating MAX_PHYS upfront when typical systems have 1-4 radios
         Self {
-            records: Vec::with_capacity(MAX_PHYS),
+            records: Vec::new(),
             fragments: 0,
         }
     }
@@ -181,26 +182,14 @@ impl PhysicalAccumulator {
             "physical radio ID",
         )?
         .ok_or(DiscoveryError::MissingAttribute("physical radio ID"))?;
-        let position = self.records.iter().position(|item| item.id == id);
-        let mut candidate = if let Some(position) = position {
-            self.records
-                .get(position)
-                .cloned()
-                .ok_or(DiscoveryError::MissingAttribute("physical radio record"))?
+        // Parse and validate the incoming fragment before mutating any accumulated record
+        if let Some(existing) = self.records.iter_mut().find(|item| item.id == id) {
+            existing.merge(attributes)?;
         } else {
             validate_count("physical radios", self.records.len() + 1, MAX_PHYS)?;
-            RawPhy::new(id)
-        };
-        // A malformed fragment cannot leave part of its fields behind
-        candidate.merge(attributes)?;
-        if let Some(position) = position {
-            let existing = self
-                .records
-                .get_mut(position)
-                .ok_or(DiscoveryError::MissingAttribute("physical radio record"))?;
-            *existing = candidate;
-        } else {
-            self.records.push(candidate);
+            let mut record = RawPhy::new(id);
+            record.merge(attributes)?;
+            self.records.push(record);
         }
         self.fragments = next_fragments;
         Ok(())
@@ -221,9 +210,10 @@ enum InterfaceRecord {
 }
 
 impl InterfaceAccumulator {
-    fn new() -> Self {
+    const fn new() -> Self {
+        // Avoid pre-allocating MAX_INTERFACES (~200 KB) upfront on every discovery call
         Self {
-            records: Vec::with_capacity(MAX_INTERFACES),
+            records: Vec::new(),
         }
     }
 
@@ -264,56 +254,122 @@ impl RawPhy {
     }
 
     fn merge(&mut self, attributes: Vec<Nl80211Attr>) -> Result<(), DiscoveryError> {
+        let fragment = Self::parse_fragment(attributes)?;
+        self.validate_fragment(&fragment)?;
+        self.apply_fragment(fragment)
+    }
+
+    fn parse_fragment(attributes: Vec<Nl80211Attr>) -> Result<Self, DiscoveryError> {
+        let mut fragment = Self::new(0);
         for attribute in attributes {
             match attribute {
                 Nl80211Attr::WiphyName(value) => {
-                    if value.is_empty() || value.len() > 64 || value.contains('\0') {
-                        return Err(DiscoveryError::InvalidValue {
-                            field: "physical radio name",
-                            reason: "name must be 1..=64 bytes without NUL",
-                        });
-                    }
+                    validate_phy_name(&value)?;
                     // Split records describe one snapshot, not a last-writer-wins rename
-                    if self.name.as_ref().is_some_and(|name| name != &value) {
+                    if fragment.name.as_ref().is_some_and(|name| name != &value) {
                         return Err(DiscoveryError::InvalidValue {
                             field: "physical radio name",
                             reason: "conflicting names for one physical radio",
                         });
                     }
-                    self.name = Some(value);
+                    fragment.name = Some(value);
                 }
                 Nl80211Attr::SupportedIftypes(values) => {
-                    self.supported_iftypes_seen = true;
+                    fragment.supported_iftypes_seen = true;
                     for mode in values.into_iter().map(supported_mode) {
-                        add_mode(&mut self.modes, mode)?;
+                        add_mode(&mut fragment.modes, mode)?;
                     }
                 }
                 Nl80211Attr::SoftwareIftypes(values) => {
                     // Software-managed modes are a subset, not a complete list
                     for mode in values.into_iter().map(interface_mode) {
-                        add_mode(&mut self.modes, mode)?;
+                        add_mode(&mut fragment.modes, mode)?;
                     }
                 }
                 Nl80211Attr::WiphyBands(values) => {
                     for value in values {
                         let value = band(value)?;
-                        if let Some(existing) = self
+                        if let Some(existing) = fragment
                             .bands
                             .iter_mut()
                             .find(|existing| existing.kind() == value.kind())
                         {
-                            existing.merge(value)?;
+                            existing.merge(&value)?;
                         } else {
                             validate_count(
                                 "bands per physical radio",
-                                self.bands.len() + 1,
+                                fragment.bands.len() + 1,
                                 MAX_BANDS_PER_PHY,
                             )?;
-                            self.bands.push(value);
+                            fragment.bands.push(value);
                         }
                     }
                 }
                 _ => {}
+            }
+        }
+        Ok(fragment)
+    }
+
+    /// Check all merge invariants up front so a rejected fragment leaves `self` untouched
+    fn validate_fragment(&self, fragment: &Self) -> Result<(), DiscoveryError> {
+        if let (Some(existing), Some(incoming)) = (self.name.as_deref(), fragment.name.as_deref())
+            && existing != incoming
+        {
+            return Err(DiscoveryError::InvalidValue {
+                field: "physical radio name",
+                reason: "conflicting names for one physical radio",
+            });
+        }
+        let added_modes = fragment
+            .modes
+            .iter()
+            .filter(|mode| !self.modes.contains(mode))
+            .count();
+        validate_count(
+            "modes per physical radio",
+            self.modes.len() + added_modes,
+            MAX_MODES_PER_PHY,
+        )?;
+        let mut added_bands = 0_usize;
+        for incoming in &fragment.bands {
+            if let Some(existing) = self.bands.iter().find(|b| b.kind() == incoming.kind()) {
+                let added_channels = existing.count_new_channels(incoming);
+                validate_count(
+                    "unique channel frequencies per band",
+                    existing.channels().len() + added_channels,
+                    MAX_UNIQUE_CHANNELS,
+                )?;
+            } else {
+                added_bands += 1;
+            }
+        }
+        validate_count(
+            "bands per physical radio",
+            self.bands.len() + added_bands,
+            MAX_BANDS_PER_PHY,
+        )
+    }
+
+    fn apply_fragment(&mut self, fragment: Self) -> Result<(), DiscoveryError> {
+        if let Some(name) = fragment.name {
+            self.name = Some(name);
+        }
+        self.supported_iftypes_seen |= fragment.supported_iftypes_seen;
+        for mode in fragment.modes {
+            if !self.modes.contains(&mode) {
+                self.modes.push(mode);
+            }
+        }
+        for incoming in fragment.bands {
+            if let Some(existing) = self
+                .bands
+                .iter_mut()
+                .find(|existing| existing.kind() == incoming.kind())
+            {
+                existing.merge(&incoming)?;
+            } else {
+                self.bands.push(incoming);
             }
         }
         Ok(())
