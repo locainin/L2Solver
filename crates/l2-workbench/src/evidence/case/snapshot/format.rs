@@ -3,12 +3,9 @@
 use super::super::super::bounded;
 use super::super::super::model::EvidenceStatus;
 use super::super::{CaseResourceLimits, MAX_NODE_RANGES, MAX_SOURCE_ALIASES};
-use serde::{
-    Deserialize, Deserializer, Serialize,
-    de::{IgnoredAny, Visitor},
-};
+use serde::{Deserialize, Serialize, de::IgnoredAny};
 use serde_json::value::RawValue;
-use std::{borrow::Cow, fmt, marker::PhantomData};
+use std::borrow::Cow;
 
 pub(super) const SNAPSHOT_FORMAT_VERSION: u32 = 1;
 pub(super) const MAX_SNAPSHOT_RECORD_BYTES: usize = 256 * 1024;
@@ -116,69 +113,7 @@ pub(super) struct RawEdge<'a> {
     pub(super) reason: SnapshotText<'a>,
 }
 
-pub(super) struct SnapshotText<'a>(Cow<'a, str>);
-
-impl SnapshotText<'_> {
-    pub(super) fn as_str(&self) -> &str {
-        self.0.as_ref()
-    }
-
-    pub(super) fn into_string(self) -> String {
-        self.0.into_owned()
-    }
-}
-
-impl<'de: 'a, 'a> Deserialize<'de> for SnapshotText<'a> {
-    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
-    where
-        D: Deserializer<'de>,
-    {
-        struct SnapshotTextVisitor<'a>(PhantomData<&'a str>);
-
-        impl<'de: 'a, 'a> Visitor<'de> for SnapshotTextVisitor<'a> {
-            type Value = SnapshotText<'a>;
-
-            fn expecting(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
-                formatter.write_str("bounded snapshot text")
-            }
-
-            fn visit_borrowed_str<E>(self, value: &'de str) -> Result<Self::Value, E>
-            where
-                E: serde::de::Error,
-            {
-                if value.len() > MAX_SNAPSHOT_RECORD_BYTES {
-                    return Err(E::custom("snapshot text exceeds its record bound"));
-                }
-                Ok(SnapshotText(Cow::Borrowed(value)))
-            }
-
-            fn visit_str<E>(self, value: &str) -> Result<Self::Value, E>
-            where
-                E: serde::de::Error,
-            {
-                let mut owned = String::new();
-                if value.len() > MAX_SNAPSHOT_RECORD_BYTES {
-                    return Err(E::custom("snapshot text exceeds its record bound"));
-                }
-                owned.try_reserve_exact(value.len()).map_err(E::custom)?;
-                owned.push_str(value);
-                Ok(SnapshotText(Cow::Owned(owned)))
-            }
-
-            fn visit_string<E>(self, value: String) -> Result<Self::Value, E>
-            where
-                E: serde::de::Error,
-            {
-                if value.len() > MAX_SNAPSHOT_RECORD_BYTES {
-                    return Err(E::custom("snapshot text exceeds its record bound"));
-                }
-                Ok(SnapshotText(Cow::Owned(value)))
-            }
-        }
-
-        deserializer.deserialize_str(SnapshotTextVisitor(PhantomData))
-    }
-}
+pub(super) type SnapshotText<'a> = Cow<'a, str>;
 
 pub(super) struct RangeCount(pub(super) usize);
 

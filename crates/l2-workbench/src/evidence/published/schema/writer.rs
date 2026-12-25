@@ -94,28 +94,33 @@ impl<'a> Schemas<'a> {
     }
 
     fn find(&self, fields: &RawObject<'_>) -> Option<usize> {
+        self.find_by_hash(fields, shape_hash(fields))
+    }
+
+    fn find_by_hash(&self, fields: &RawObject<'_>, hash: u64) -> Option<usize> {
+        let count = fields.len();
         // Schema IDs follow encounter order, never hash-table iteration order
-        self.lookup
-            .get(&shape_hash(fields))?
-            .iter()
-            .copied()
-            .find(|index| {
-                self.shapes.get(*index).is_some_and(|shape| {
-                    shape.len() == fields.unique().count()
-                        && shape
-                            .iter()
-                            .map(String::as_str)
-                            .eq(fields.unique().map(|(key, _)| key))
-                })
+        self.lookup.get(&hash)?.iter().copied().find(|index| {
+            self.shapes.get(*index).is_some_and(|shape| {
+                shape.len() == count
+                    && shape
+                        .iter()
+                        .map(String::as_str)
+                        .eq(fields.unique().map(|(key, _)| key))
             })
+        })
     }
 
     fn add(&mut self, fields: &RawObject<'_>) -> io::Result<()> {
-        if self.find(fields).is_some() || self.shapes.len() == MAX_SCHEMAS {
+        if self.shapes.len() == MAX_SCHEMAS {
             return Ok(());
         }
-        let count = fields.unique().count();
+        let count = fields.len();
         if count > MAX_SCHEMA_FIELDS {
+            return Ok(());
+        }
+        let hash = shape_hash(fields);
+        if self.find_by_hash(fields, hash).is_some() {
             return Ok(());
         }
         let bytes = fields
@@ -152,7 +157,6 @@ impl<'a> Schemas<'a> {
         }
         self.shapes.try_reserve(1).map_err(io::Error::other)?;
         self.lookup.try_reserve(1).map_err(io::Error::other)?;
-        let hash = shape_hash(fields);
         let bucket = self.lookup.entry(hash).or_default();
         bucket.try_reserve(1).map_err(io::Error::other)?;
         bucket.push(self.shapes.len());

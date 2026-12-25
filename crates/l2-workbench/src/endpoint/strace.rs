@@ -340,9 +340,8 @@ fn parse_io_line(
     let arguments = line
         .get(open + 1..)
         .ok_or_else(|| error("strace argument range is invalid"))?;
-    // The descriptor is the first argument; syscall data is only the second
-    let first_comma = arguments
-        .find(',')
+    // The descriptor is the first argument; skip commas inside `-yy` `<...>` path annotations
+    let first_comma = find_first_argument_comma(arguments)
         .ok_or_else(|| error("strace syscall descriptor argument is missing"))?;
     let first_argument = arguments
         .get(..first_comma)
@@ -367,7 +366,12 @@ fn parse_io_line(
     } else {
         (Vec::new(), false, None)
     };
-    let return_value = parse_return_value(line);
+    // Search for `) =` strictly after any quoted payload so payload bytes cannot spoof a return value
+    let return_tail = match data_bounds {
+        Some((_, string_end)) => arguments.get(string_end..).unwrap_or(""),
+        None => arguments,
+    };
+    let return_value = parse_return_value(return_tail);
     let (actual_bytes, bytes_complete) = transferred_bytes(&mut bytes, return_value, truncated);
     let line_length = line.len();
     let line_range = source_range(source, line_offset, line_length)?;
@@ -482,9 +486,22 @@ fn decode_hex_escape(
         .ok_or_else(|| error("strace escape cursor overflows"))
 }
 
-fn parse_return_value(line: &str) -> Option<i64> {
-    let end = line.rfind(") =")?;
-    let value = line.get(end + 3..)?.split_whitespace().next()?;
+fn find_first_argument_comma(arguments: &str) -> Option<usize> {
+    let mut angle_depth = 0_usize;
+    for (index, byte) in arguments.bytes().enumerate() {
+        match byte {
+            b'<' => angle_depth = angle_depth.saturating_add(1),
+            b'>' => angle_depth = angle_depth.saturating_sub(1),
+            b',' if angle_depth == 0 => return Some(index),
+            _ => {}
+        }
+    }
+    None
+}
+
+fn parse_return_value(tail: &str) -> Option<i64> {
+    let end = tail.rfind(") =")?;
+    let value = tail.get(end + 3..)?.split_whitespace().next()?;
     value.parse().ok()
 }
 
@@ -511,10 +528,13 @@ fn transferred_bytes(
 
 fn parse_pid(prefix: &str) -> Option<u32> {
     let value = prefix.trim();
-    if let Some(bracketed) = value.strip_prefix("[pid ") {
+    if let Some((_, bracketed)) = value.split_once("[pid ") {
         return bracketed.split(']').next()?.trim().parse().ok();
     }
-    value.split_whitespace().last()?.parse().ok()
+    // Prefer a pure-integer PID token so `-f -t`/`-r` timestamps after the PID do not mask it
+    value
+        .split_whitespace()
+        .find_map(|token| token.parse::<u32>().ok())
 }
 
 fn parse_fd(argument: &str) -> Option<i32> {
@@ -537,11 +557,16 @@ fn descriptor_text(argument: &str) -> &str {
 }
 
 fn parse_socket_tuple(descriptor: &str) -> Option<SocketTuple> {
-    let (transport, prefix) = if let Some(rest) = descriptor.strip_prefix("TCP:[") {
-        (TraceTransport::Tcp, rest)
-    } else {
-        (TraceTransport::Udp, descriptor.strip_prefix("UDP:[")?)
-    };
+    let (transport, prefix) = descriptor
+        .strip_prefix("TCP:[")
+        .or_else(|| descriptor.strip_prefix("TCPv6:["))
+        .map(|rest| (TraceTransport::Tcp, rest))
+        .or_else(|| {
+            descriptor
+                .strip_prefix("UDP:[")
+                .or_else(|| descriptor.strip_prefix("UDPv6:["))
+                .map(|rest| (TraceTransport::Udp, rest))
+        })?;
     let tuple = prefix.strip_suffix(']')?;
     let (local, peer) = tuple.split_once("->")?;
     Some(SocketTuple {
@@ -576,4 +601,63 @@ const fn retain_trace_event(
     }
     *retained_bytes = next_bytes;
     true
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::net::{IpAddr, Ipv6Addr};
+
+    #[test]
+    fn ignores_return_marker_inside_quoted_payload_on_unfinished_line()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let trace = b"123 write(3, \"x) = 1\", 6 <unfinished ...>\n";
+        let report = parse_strace(trace)?;
+        let event = report.events.first().ok_or("missing event")?;
+        assert_eq!(report.events.len(), 1);
+        assert_eq!(event.return_value, None);
+        assert!(!event.bytes_complete);
+        assert_eq!(event.bytes, b"x) = 1");
+        assert_eq!(report.incomplete_events, 1);
+        Ok(())
+    }
+
+    #[test]
+    fn parses_ipv6_socket_descriptors() -> Result<(), Box<dyn std::error::Error>> {
+        let trace = b"42 sendto(5<TCPv6:[[::1]:54321->[2001:db8::1]:443]>, \"\\x68\\x69\", 2, 0, NULL, 0) = 2\n\
+                      42 recvfrom(6<UDPv6:[[::1]:5000->[fe80::1]:53]>, \"\\x6f\\x6b\", 2, 0, NULL, NULL) = 2\n";
+        let report = parse_strace(trace)?;
+        assert_eq!(report.events.len(), 2);
+        let tcp = report
+            .events
+            .first()
+            .and_then(|event| event.socket.as_ref())
+            .ok_or("missing TCPv6 socket")?;
+        assert_eq!(tcp.transport, TraceTransport::Tcp);
+        assert_eq!(tcp.local.address, IpAddr::V6(Ipv6Addr::LOCALHOST));
+        assert_eq!(tcp.local.port, 54321);
+        assert_eq!(tcp.peer.port, 443);
+        let udp = report
+            .events
+            .get(1)
+            .and_then(|event| event.socket.as_ref())
+            .ok_or("missing UDPv6 socket")?;
+        assert_eq!(udp.transport, TraceTransport::Udp);
+        assert_eq!(udp.peer.port, 53);
+        Ok(())
+    }
+
+    #[test]
+    fn parses_pid_with_timestamps_and_comma_in_descriptor_path()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let trace = b"9876 12:34:56.789 write(3</tmp/a,b,c>, \"\\x41\\x42\", 2) = 2\n";
+        let report = parse_strace(trace)?;
+        let event = report.events.first().ok_or("missing event")?;
+        assert_eq!(report.events.len(), 1);
+        assert_eq!(event.pid, Some(9876));
+        assert_eq!(event.fd, Some(3));
+        assert_eq!(event.bytes, b"AB");
+        assert!(event.bytes_complete);
+        Ok(())
+    }
 }

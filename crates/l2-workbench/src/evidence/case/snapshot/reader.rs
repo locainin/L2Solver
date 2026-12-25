@@ -226,21 +226,11 @@ impl<'a, G: Read> SnapshotGraphReader<'a, G> {
     ) -> Result<(), EvidenceError> {
         self.maximum_decoded_bytes = maximum_decoded_bytes;
         let graph_input = &mut **self.reader.get_mut().get_mut();
-        let buffered_bytes = u64::try_from(
-            graph_input
-                .fill_buf()
-                .map_err(|error| read_error(&error))?
-                .len(),
-        )
-        .map_err(|_| EvidenceError::ArithmeticOverflow {
-            field: "snapshot compressed buffer",
-        })?;
-        let maximum_fetched = maximum_graph_storage_bytes
-            .checked_add(buffered_bytes)
-            .ok_or(EvidenceError::ArithmeticOverflow {
-                field: "snapshot graph storage limit",
-            })?;
-        if graph_input.get_mut().set_maximum(maximum_fetched) {
+        // CountingReader already accounts for buffered bytes, so set the exact storage ceiling
+        if graph_input
+            .get_mut()
+            .set_maximum(maximum_graph_storage_bytes)
+        {
             return Ok(());
         }
         Err(case_too_large(
@@ -405,13 +395,7 @@ impl<'a, G: Read> SnapshotGraphReader<'a, G> {
                         field: "snapshot nodes",
                     })?;
             }
-            case.commit_node(
-                &node.kind,
-                node.blob.as_deref(),
-                node.ranges,
-                node.details,
-                plan,
-            );
+            case.commit_owned_node(node.kind, node.blob, node.ranges, node.details, plan);
         }
         Ok(())
     }
@@ -445,13 +429,13 @@ impl<'a, G: Read> SnapshotGraphReader<'a, G> {
             };
             let RawLimitation(limitation) = serde_json::from_str::<RawLimitation>(raw.get())
                 .map_err(|_| EvidenceError::InvalidJson)?;
-            validate_text(limitation.as_str(), MAX_LIMITATION_BYTES, "limitation")?;
+            validate_text(limitation.as_ref(), MAX_LIMITATION_BYTES, "limitation")?;
             if case.memory.is_some() {
                 super::super::memory::grow_vec(&mut case.memory, &mut case.limitations)?;
                 if let Some(memory) = &mut case.memory {
-                    memory.reserve_graph(limitation.as_str().len())?;
+                    memory.reserve_graph(limitation.len())?;
                 }
-                let value = limitation.into_string();
+                let value = limitation.into_owned();
                 if let Some(memory) = &mut case.memory {
                     memory.reserve_graph(value.capacity() - value.len())?;
                 }
@@ -463,7 +447,7 @@ impl<'a, G: Read> SnapshotGraphReader<'a, G> {
                 .map_err(|_| EvidenceError::AllocationFailed {
                     field: "snapshot limitations",
                 })?;
-            case.limitations.push(limitation.into_string());
+            case.limitations.push(limitation.into_owned());
         }
         Ok(())
     }
@@ -538,9 +522,9 @@ impl NodeReadAccounting {
         if node.id != expected_id {
             return Err(EvidenceError::InvalidNodeId);
         }
-        validate_text(node.kind.as_str(), MAX_NODE_KIND_BYTES, "node kind")?;
+        validate_text(node.kind.as_ref(), MAX_NODE_KIND_BYTES, "node kind")?;
         if let Some(blob_id) = node.blob.as_ref() {
-            validate_content_id(blob_id.as_str())?;
+            validate_content_id(blob_id.as_ref())?;
         }
         let RangeCount(ranges) =
             serde_json::from_str(node.ranges.get()).map_err(|_| EvidenceError::InvalidJson)?;
@@ -575,7 +559,7 @@ impl NodeReadAccounting {
                 maximum: MAX_TOTAL_DETAILS_BYTES,
             });
         }
-        if node.kind.as_str() == FLOW_SELECTION_KIND
+        if node.kind.as_ref() == FLOW_SELECTION_KIND
             && !receipt_verification::raw_flow_selection_details_are_valid(node.details)
         {
             return Err(EvidenceError::InvalidJson);
@@ -657,13 +641,13 @@ fn checked_count(value: u64, maximum: usize, field: &'static str) -> Result<usiz
 fn preflight_source(raw: &RawValue) -> Result<(), EvidenceError> {
     let source =
         serde_json::from_str::<RawSource>(raw.get()).map_err(|_| EvidenceError::InvalidJson)?;
-    validate_content_id(source.id.as_str())?;
-    validate_import_source_label(source.label.as_str(), source.kind.as_str())?;
+    validate_content_id(source.id.as_ref())?;
+    validate_import_source_label(source.label.as_ref(), source.kind.as_ref())?;
     for alias in source.aliases {
-        validate_label(alias.as_str())?;
+        validate_label(alias.as_ref())?;
     }
     if let Some(blob) = source.blob {
-        validate_content_id(blob.as_str())?;
+        validate_content_id(blob.as_ref())?;
     }
     Ok(())
 }
@@ -671,9 +655,9 @@ fn preflight_source(raw: &RawValue) -> Result<(), EvidenceError> {
 fn preflight_edge(raw: &RawValue) -> Result<(), EvidenceError> {
     let edge =
         serde_json::from_str::<RawEdge>(raw.get()).map_err(|_| EvidenceError::InvalidJson)?;
-    validate_text(edge.relation.as_str(), MAX_RELATION_BYTES, "relationship")?;
+    validate_text(edge.relation.as_ref(), MAX_RELATION_BYTES, "relationship")?;
     validate_text(
-        edge.reason.as_str(),
+        edge.reason.as_ref(),
         MAX_REASON_BYTES,
         "relationship reason",
     )?;

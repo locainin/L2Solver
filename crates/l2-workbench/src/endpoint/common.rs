@@ -54,43 +54,43 @@ pub(super) fn read_bytes(
         .ok_or_else(|| error("source range exceeds input"))
 }
 
-pub(super) fn read_u16(bytes: &[u8], offset: usize) -> Result<u16, EndpointImportError> {
-    let raw = read_bytes(bytes, offset, 2)?;
-    let array = raw
+fn read_array<const N: usize>(bytes: &[u8], offset: usize) -> Result<[u8; N], EndpointImportError> {
+    read_bytes(bytes, offset, N)?
         .try_into()
-        .map_err(|_| error("16-bit field is truncated"))?;
-    Ok(u16::from_le_bytes(array))
+        .map_err(|_| error("fixed-width field is truncated"))
 }
 
 pub(super) fn read_u8(bytes: &[u8], offset: usize) -> Result<u8, EndpointImportError> {
-    read_bytes(bytes, offset, 1)?
-        .first()
-        .copied()
-        .ok_or_else(|| error("8-bit field is truncated"))
+    Ok(read_array::<1>(bytes, offset)?[0])
+}
+
+pub(super) fn read_u16(bytes: &[u8], offset: usize) -> Result<u16, EndpointImportError> {
+    Ok(u16::from_le_bytes(read_array(bytes, offset)?))
 }
 
 pub(super) fn read_u32(bytes: &[u8], offset: usize) -> Result<u32, EndpointImportError> {
-    let raw = read_bytes(bytes, offset, 4)?;
-    let array = raw
-        .try_into()
-        .map_err(|_| error("32-bit field is truncated"))?;
-    Ok(u32::from_le_bytes(array))
+    Ok(u32::from_le_bytes(read_array(bytes, offset)?))
 }
 
 pub(super) fn read_u64(bytes: &[u8], offset: usize) -> Result<u64, EndpointImportError> {
-    let raw = read_bytes(bytes, offset, 8)?;
-    let array = raw
-        .try_into()
-        .map_err(|_| error("64-bit field is truncated"))?;
-    Ok(u64::from_le_bytes(array))
+    Ok(u64::from_le_bytes(read_array(bytes, offset)?))
 }
 
 pub(super) fn read_u128(bytes: &[u8], offset: usize) -> Result<u128, EndpointImportError> {
-    let raw = read_bytes(bytes, offset, 16)?;
-    let array = raw
-        .try_into()
-        .map_err(|_| error("128-bit field is truncated"))?;
-    Ok(u128::from_le_bytes(array))
+    Ok(u128::from_le_bytes(read_array(bytes, offset)?))
+}
+
+pub(super) fn decode_utf16(bytes: &[u8], label: &str) -> Result<String, EndpointImportError> {
+    if !bytes.len().is_multiple_of(2) {
+        return Err(error(&format!("{label} has an odd byte length")));
+    }
+    let words = bytes
+        .as_chunks::<2>()
+        .0
+        .iter()
+        .map(|pair| u16::from_le_bytes(*pair))
+        .collect::<Vec<_>>();
+    String::from_utf16(&words).map_err(|_| error(&format!("{label} has invalid UTF-16")))
 }
 
 pub(super) fn error(message: &str) -> EndpointImportError {

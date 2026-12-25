@@ -1,6 +1,6 @@
 use super::common::{
-    EndpointImportError, MAX_ENDPOINT_RECORDS, error, read_bytes, read_u16, read_u32, read_u64,
-    read_u128, source_id, source_length, source_range,
+    EndpointImportError, MAX_ENDPOINT_RECORDS, decode_utf16, error, read_bytes, read_u16, read_u32,
+    read_u64, read_u128, source_id, source_length, source_range,
 };
 use serde::Serialize;
 
@@ -101,7 +101,7 @@ pub fn parse_usn_device_buffer(bytes: &[u8]) -> Result<UsnReport, EndpointImport
             "USN device buffer is shorter than its next-USN prefix",
         ));
     }
-    let next_usn = read_u64(bytes, 0)?;
+    let next_usn = read_nonnegative_usn(bytes, 0)?;
     parse_usn_at(bytes, USN_BUFFER_PREFIX_SIZE, Some(next_usn))
 }
 
@@ -218,7 +218,7 @@ fn parse_supported_record(
         reason: read_u32(raw, fields_offset + 16)?,
         source_info: read_u32(raw, fields_offset + 20)?,
         file_attributes: read_u32(raw, fields_offset + 28)?,
-        file_name: decode_utf16(encoded_name)?,
+        file_name: decode_utf16(encoded_name, "USN filename")?,
         source_range: range,
     })
 }
@@ -266,16 +266,6 @@ fn validate_name_range(
     Ok(())
 }
 
-fn decode_utf16(bytes: &[u8]) -> Result<String, EndpointImportError> {
-    let words = bytes
-        .as_chunks::<2>()
-        .0
-        .iter()
-        .map(|pair| u16::from_le_bytes(*pair))
-        .collect::<Vec<_>>();
-    String::from_utf16(&words).map_err(|_| error("USN filename has invalid UTF-16"))
-}
-
 fn retain_record(report: &mut UsnReport, record: UsnRecord) {
     if report.records.len() < MAX_ENDPOINT_RECORDS {
         report.records.push(record);
@@ -298,5 +288,16 @@ fn retain_unsupported(
         });
     } else {
         report.omitted_unsupported = report.omitted_unsupported.saturating_add(1);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn rejects_negative_next_usn_in_device_buffer() {
+        let bytes = (-1_i64).to_le_bytes();
+        assert!(parse_usn_device_buffer(&bytes).is_err());
     }
 }

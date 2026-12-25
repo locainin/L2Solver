@@ -8,12 +8,12 @@ use crate::{
         ByteRange, ParseContext, ParseReport, ParseStatus,
         dns_tcp::decode_dns_tcp,
         ftp::{FtpItem, decode_ftp},
-        http::{HttpBody, HttpRequestMethod, decode_http_with_methods},
+        http::{HttpBody, HttpMessage, HttpRequestMethod, decode_http_with_methods},
     },
-    evidence::EvidenceStatus,
+    evidence::{CheckedByteMappingCursor, EvidenceStatus},
 };
 use serde_json::json;
-use std::error::Error;
+use std::{borrow::Cow, error::Error};
 
 pub(super) fn add(
     context: &mut Context<'_>,
@@ -22,9 +22,11 @@ pub(super) fn add(
     mappings: &[MappedRange],
     parse_context: ParseContext,
     request_methods: &[Option<HttpRequestMethod>],
+    predecoded_http: Option<ParseReport<HttpMessage>>,
 ) -> Result<ParseReport<FtpItem>, Box<dyn Error>> {
     let dns = decode_dns_tcp(bytes, parse_context);
-    let http = decode_http_with_methods(bytes, parse_context, request_methods);
+    let http = predecoded_http
+        .unwrap_or_else(|| decode_http_with_methods(bytes, parse_context, request_methods));
     let ftp = decode_ftp(bytes, parse_context);
     if !dns.budget_omissions.is_empty()
         || !http.budget_omissions.is_empty()
@@ -141,21 +143,40 @@ fn body(
     status: ParseStatus,
     complete: bool,
 ) -> Result<(), Box<dyn Error>> {
-    let mut bytes = Vec::new();
-    let mut origins = Vec::new();
-    for chunk in chunks {
-        let data = chunk
+    let (bytes, origins): (Cow<'_, [u8]>, Vec<MappedRange>) = if let [single] = chunks {
+        let data = single
             .slice(input)
             .ok_or("HTTP body range exceeds its input")?;
-        let start = bytes.len();
-        origins.extend(clip(mappings, chunk.offset, chunk.length)?.into_iter().map(
-            |mut mapping| {
+        let clipped = clip(mappings, single.offset, single.length)?;
+        (Cow::Borrowed(data), clipped)
+    } else {
+        let mut cursor = CheckedByteMappingCursor::new(mappings)?;
+        let mut bytes = Vec::new();
+        let mut origins = Vec::new();
+        for chunk in chunks {
+            let data = chunk
+                .slice(input)
+                .ok_or("HTTP body range exceeds its input")?;
+            let start = bytes.len();
+            let end = chunk
+                .offset
+                .checked_add(chunk.length)
+                .ok_or("HTTP chunk range overflow")?;
+            let clipped = match cursor.as_mut() {
+                Some(active) => match active.clip_range(chunk.offset..end)? {
+                    Some(clipped) => clipped,
+                    None => clip(mappings, chunk.offset, chunk.length)?,
+                },
+                None => clip(mappings, chunk.offset, chunk.length)?,
+            };
+            origins.extend(clipped.into_iter().map(|mut mapping| {
                 mapping.offset += start;
                 mapping
-            },
-        ));
-        bytes.extend_from_slice(data);
-    }
+            }));
+            bytes.extend_from_slice(data);
+        }
+        (Cow::Owned(bytes), origins)
+    };
     let id = context.case.add_mapped_bytes_node("http_body", &bytes, &origins, json!({
         "status": status, "framing_complete": complete, "body_length": bytes.len(), "input_ranges": chunks,
         "interpretation": "Body bytes under this framing candidate; content encoding and authenticity are unresolved",

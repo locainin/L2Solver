@@ -1,7 +1,7 @@
 use super::{MAX_MUTATIONS, MAX_OUTPUT_BYTES, MAX_PLAN_BYTES};
 use serde::{
     Deserialize, Deserializer, Serialize,
-    de::{self, SeqAccess, Visitor},
+    de::{self, Visitor},
 };
 use std::fmt;
 
@@ -81,31 +81,7 @@ fn deserialize_mutations<'de, D>(deserializer: D) -> Result<Vec<Mutation>, D::Er
 where
     D: Deserializer<'de>,
 {
-    struct MutationsVisitor;
-
-    impl<'de> Visitor<'de> for MutationsVisitor {
-        type Value = Vec<Mutation>;
-
-        fn expecting(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
-            write!(formatter, "at most {MAX_MUTATIONS} mutation operations")
-        }
-
-        fn visit_seq<A>(self, mut sequence: A) -> Result<Self::Value, A::Error>
-        where
-            A: SeqAccess<'de>,
-        {
-            let mut mutations = Vec::new();
-            while let Some(mutation) = sequence.next_element()? {
-                if mutations.len() == MAX_MUTATIONS {
-                    return Err(de::Error::custom("mutation count exceeds its limit"));
-                }
-                mutations.push(mutation);
-            }
-            Ok(mutations)
-        }
-    }
-
-    deserializer.deserialize_seq(MutationsVisitor)
+    crate::evidence::bounded::deserialize_vec::<D, Mutation, MAX_MUTATIONS>(deserializer)
 }
 
 fn deserialize_key_hex<'de, D>(deserializer: D) -> Result<String, D::Error>

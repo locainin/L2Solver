@@ -115,19 +115,19 @@ pub struct PredictionCounterexample {
 
 /// Exact tested, matching, conflicting, and untestable sample counts
 #[derive(Clone, Debug, Eq, PartialEq, Serialize)]
-pub struct FitSummary {
+pub struct FitSummary<T = PredictionCounterexample> {
     /// Number of supplied samples in this split
     pub sample_count: usize,
     /// Samples with enough bytes to test the candidate
     pub compared: usize,
-    /// Samples whose field matches the stated relationship
+    /// Samples that satisfy the stated candidate
     pub supported: usize,
-    /// Samples that contradict the stated relationship
+    /// Samples that contradict the stated candidate
     pub counterexample_count: usize,
-    /// Samples too short to test the candidate field
+    /// Samples too short to test the candidate
     pub untestable_samples: usize,
     /// Bounded examples of counterexamples
-    pub counterexamples: Vec<PredictionCounterexample>,
+    pub counterexamples: Vec<T>,
     /// Whether tested samples satisfy or contradict this candidate
     pub status: EvidenceStatus,
 }
@@ -170,23 +170,7 @@ pub struct PrefixMismatch {
 }
 
 /// Bounded counts and counterexamples for one constant-prefix sample split
-#[derive(Clone, Debug, Eq, PartialEq, Serialize)]
-pub struct PrefixFitSummary {
-    /// Number of samples in this split
-    pub sample_count: usize,
-    /// Samples long enough to compare
-    pub compared: usize,
-    /// Samples with the same prefix as the discovery reference
-    pub supported: usize,
-    /// Samples with a prefix mismatch
-    pub counterexample_count: usize,
-    /// Samples shorter than the requested prefix
-    pub untestable_samples: usize,
-    /// Bounded examples of prefix mismatches
-    pub counterexamples: Vec<PrefixMismatch>,
-    /// Whether the tested samples satisfy or contradict the candidate
-    pub status: EvidenceStatus,
-}
+pub type PrefixFitSummary = FitSummary<PrefixMismatch>;
 
 /// Explicit constant-prefix comparison with held-out sample evidence
 #[derive(Clone, Debug, Eq, PartialEq, Serialize)]
@@ -311,10 +295,16 @@ pub fn evaluate_constant_prefix(
     })
 }
 
-fn fit_length_field(
+enum SampleOutcome<T> {
+    Untestable,
+    Supported,
+    Counterexample(T),
+}
+
+fn fit_samples<T, E>(
     samples: &[MessageSample<'_>],
-    candidate: LengthFieldCandidate,
-) -> Result<FitSummary, MeasurementError> {
+    mut evaluate: impl FnMut(&MessageSample<'_>) -> Result<SampleOutcome<T>, E>,
+) -> Result<FitSummary<T>, E> {
     let mut summary = FitSummary {
         sample_count: samples.len(),
         compared: 0,
@@ -325,26 +315,18 @@ fn fit_length_field(
         status: EvidenceStatus::Unresolved,
     };
     for sample in samples {
-        let Some((expected_length, observed)) = candidate.values(sample.bytes) else {
-            summary.untestable_samples += 1;
-            continue;
-        };
-        let expected =
-            u64::try_from(expected_length).map_err(|_| MeasurementError::TotalBytesExceeded {
-                length: expected_length,
-                maximum: MAX_MEASURED_BYTES,
-            })?;
-        summary.compared += 1;
-        if observed == expected {
-            summary.supported += 1;
-        } else {
-            summary.counterexample_count += 1;
-            if summary.counterexamples.len() < MAX_LAYOUT_COUNTEREXAMPLES {
-                summary.counterexamples.push(PredictionCounterexample {
-                    sample: sample.sample,
-                    observed,
-                    expected,
-                });
+        match evaluate(sample)? {
+            SampleOutcome::Untestable => summary.untestable_samples += 1,
+            SampleOutcome::Supported => {
+                summary.compared += 1;
+                summary.supported += 1;
+            }
+            SampleOutcome::Counterexample(counterexample) => {
+                summary.compared += 1;
+                summary.counterexample_count += 1;
+                if summary.counterexamples.len() < MAX_LAYOUT_COUNTEREXAMPLES {
+                    summary.counterexamples.push(counterexample);
+                }
             }
         }
     }
@@ -356,49 +338,56 @@ fn fit_length_field(
     Ok(summary)
 }
 
-fn fit_prefix(samples: &[MessageSample<'_>], reference: &[u8], width: usize) -> PrefixFitSummary {
-    let mut summary = PrefixFitSummary {
-        sample_count: samples.len(),
-        compared: 0,
-        supported: 0,
-        counterexample_count: 0,
-        untestable_samples: 0,
-        counterexamples: Vec::new(),
-        status: EvidenceStatus::Unresolved,
-    };
-    for sample in samples {
-        let Some(prefix) = sample.bytes.get(..width) else {
-            summary.untestable_samples += 1;
-            continue;
+fn fit_length_field(
+    samples: &[MessageSample<'_>],
+    candidate: LengthFieldCandidate,
+) -> Result<FitSummary, MeasurementError> {
+    fit_samples(samples, |sample| {
+        let Some((expected_length, observed)) = candidate.values(sample.bytes) else {
+            return Ok(SampleOutcome::Untestable);
         };
-        summary.compared += 1;
-        if prefix == reference {
-            summary.supported += 1;
+        let expected =
+            u64::try_from(expected_length).map_err(|_| MeasurementError::TotalBytesExceeded {
+                length: expected_length,
+                maximum: MAX_MEASURED_BYTES,
+            })?;
+        if observed == expected {
+            Ok(SampleOutcome::Supported)
         } else {
-            summary.counterexample_count += 1;
-            if summary.counterexamples.len() < MAX_LAYOUT_COUNTEREXAMPLES {
-                let difference = reference
-                    .iter()
-                    .zip(prefix)
-                    .position(|(expected, observed)| expected != observed)
-                    .unwrap_or(0);
-                let expected = reference.get(difference).copied().unwrap_or_default();
-                let observed = prefix.get(difference).copied().unwrap_or_default();
-                summary.counterexamples.push(PrefixMismatch {
-                    sample: sample.sample,
-                    offset: difference,
-                    expected,
-                    observed,
-                });
-            }
+            Ok(SampleOutcome::Counterexample(PredictionCounterexample {
+                sample: sample.sample,
+                observed,
+                expected,
+            }))
         }
+    })
+}
+
+fn fit_prefix(samples: &[MessageSample<'_>], reference: &[u8], width: usize) -> PrefixFitSummary {
+    match fit_samples::<PrefixMismatch, std::convert::Infallible>(samples, |sample| {
+        let Some(prefix) = sample.bytes.get(..width) else {
+            return Ok(SampleOutcome::Untestable);
+        };
+        if prefix == reference {
+            Ok(SampleOutcome::Supported)
+        } else {
+            let difference = reference
+                .iter()
+                .zip(prefix)
+                .position(|(expected, observed)| expected != observed)
+                .unwrap_or(0);
+            let expected = reference.get(difference).copied().unwrap_or_default();
+            let observed = prefix.get(difference).copied().unwrap_or_default();
+            Ok(SampleOutcome::Counterexample(PrefixMismatch {
+                sample: sample.sample,
+                offset: difference,
+                expected,
+                observed,
+            }))
+        }
+    }) {
+        Ok(summary) => summary,
     }
-    summary.status = fit_status(
-        summary.compared,
-        summary.counterexample_count,
-        summary.untestable_samples,
-    );
-    summary
 }
 
 const fn fit_status(compared: usize, counterexamples: usize, untestable: usize) -> EvidenceStatus {

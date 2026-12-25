@@ -208,17 +208,49 @@ fn build_scoped_case(
     if let Err(error) = retained {
         if quota_error(error.as_ref()) {
             complete = false;
-            context.case.add_limitation(&format!("Case analysis stopped after an evidence resource budget ({error}); remaining results were omitted"))?;
+            record_quota_stop(context.case, error.as_ref())?;
         } else {
             return Err(error);
         }
     }
     complete &= !context.incomplete;
     if !complete {
-        case.mark_incomplete("Some capture evidence or analysis is incomplete; case limitations identify omitted or unsupported inputs")?;
+        mark_incomplete_gracefully(&mut case)?;
     }
     case.validate()?;
     Ok(BuildResult { case, complete })
+}
+
+fn record_quota_stop(case: &mut Case, error: &dyn Error) -> Result<(), EvidenceError> {
+    let message = format!(
+        "Case analysis stopped after an evidence resource budget ({error}); remaining results were omitted"
+    );
+    match case.add_limitation(&message) {
+        Ok(())
+        | Err(EvidenceError::QuotaExceeded {
+            field: "limitations",
+            ..
+        }) => Ok(()),
+        Err(other) => Err(other),
+    }
+}
+
+fn mark_incomplete_gracefully(case: &mut Case) -> Result<(), EvidenceError> {
+    let reason = "Some capture evidence or analysis is incomplete; case limitations identify omitted or unsupported inputs";
+    match case.mark_incomplete(reason) {
+        Ok(()) => Ok(()),
+        Err(EvidenceError::QuotaExceeded {
+            field: "limitations",
+            ..
+        }) => {
+            // Reusing an existing limitation marks the case incomplete when the quota is full
+            if let Some(existing) = case.limitations().first().cloned() {
+                case.mark_incomplete(&existing)?;
+            }
+            Ok(())
+        }
+        Err(other) => Err(other),
+    }
 }
 
 fn populate(
@@ -244,11 +276,13 @@ fn populate(
         "omitted_fragment_observations": report.omitted_fragment_observations,
         "omitted_state_observations": report.omitted_state_observations,
     }))?;
-    network::packets(context)?;
-    network::forensics(context)?;
+    // Decode each retained frame once and share envelopes across packet, forensic, and carrier passes
+    let decoded = network::decode_records(context.records);
+    network::packets(context, &decoded)?;
+    network::forensics(context, &decoded)?;
     let sessions = network::reconstruction(context, report)?;
     ftp::add(context, report, &sessions)?;
-    carriers::add(context)?;
+    carriers::add(context, &decoded)?;
     Ok(())
 }
 

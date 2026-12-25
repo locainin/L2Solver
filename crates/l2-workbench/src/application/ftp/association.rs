@@ -258,11 +258,26 @@ pub fn associate_data_sessions(
     let session_slice = sessions.get(..considered_sessions).unwrap_or_default();
     let session_index = index_sessions(session_slice);
     let mut budget = CandidateBudget::default();
+    // Pre-index endpoint advertisements by control episode so assessment avoids O(E^2) scans
+    let mut advertisements_by_episode: BTreeMap<(&ForensicScope, u32), Vec<EndpointEvent<'_>>> =
+        BTreeMap::new();
+    for advertisement in event_slice.iter().filter_map(endpoint_event) {
+        advertisements_by_episode
+            .entry((
+                &advertisement.event.scope,
+                advertisement.event.control_episode,
+            ))
+            .or_default()
+            .push(advertisement);
+    }
 
     for transfer in event_slice.iter().filter_map(transfer_event) {
+        let episode_advertisements = advertisements_by_episode
+            .get(&(&transfer.event.scope, transfer.event.control_episode))
+            .map_or(&[][..], Vec::as_slice);
         let assessment = assess_transfer(
             transfer,
-            event_slice,
+            episode_advertisements,
             &session_index,
             omitted_events != 0 || omitted_sessions != 0,
             &mut budget,
@@ -300,7 +315,7 @@ struct CandidateBudget {
 
 fn assess_transfer(
     transfer: TransferEvent<'_>,
-    events: &[FtpControlEvent],
+    advertisements: &[EndpointEvent<'_>],
     session_index: &BTreeMap<DataTuple, Vec<IndexedSession>>,
     inputs_truncated: bool,
     budget: &mut CandidateBudget,
@@ -315,9 +330,8 @@ fn assess_transfer(
         truncated: inputs_truncated,
         endpoint_candidates: Vec::new(),
     };
-    for advertisement in events
+    for &advertisement in advertisements
         .iter()
-        .filter_map(endpoint_event)
         .filter(|event| same_control_conversation(event, transfer.event))
         .filter(|event| event_precedes(event, transfer.event))
     {

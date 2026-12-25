@@ -86,18 +86,14 @@ fn completed_search(
     let mut effective_plan = plan.search_plan.clone();
     let mut search_limits = limits.search;
     search_limits.max_work_bytes = budget.remaining_work_bytes;
-    // Reserve output rows for configured key checks before candidate enumeration
-    let possible_key_tests =
-        configured_key_test_count(&effective_plan).min(search_limits.max_key_tests);
-    let retained_key_test_limit =
-        possible_key_tests.min(budget.remaining_result_rows.saturating_sub(1));
-    if possible_key_tests != 0 {
-        search_limits.max_key_tests = retained_key_test_limit;
-    }
-    // Keep one row for the search's baseline candidate, even with key checks enabled
-    effective_plan.max_candidates = effective_plan
-        .max_candidates
-        .min(budget.remaining_result_rows - retained_key_test_limit);
+    // Reserve output rows for configured key checks across all expandable BFS depths
+    let (candidate_limit, key_test_limit) = effective_row_limits(
+        &effective_plan,
+        search_limits.max_key_tests,
+        budget.remaining_result_rows,
+    );
+    effective_plan.max_candidates = candidate_limit;
+    search_limits.max_key_tests = key_test_limit;
     let report = search_with_limits(&frame.bytes, &effective_plan, search_limits)?;
     budget.charge_work(report.work_bytes)?;
     let row_count = report
@@ -124,8 +120,7 @@ fn record_candidate_assessments(
             if candidate.status != CandidateStatus::ConstraintsSatisfied {
                 continue;
             }
-            let encoded = serde_json::to_vec(&candidate.recipe)?;
-            let recipe_sha256 = crate::sha256(&encoded);
+            let recipe_sha256 = crate::hashing::sha256_json(&candidate.recipe)?;
             let key = format!("{recipe_sha256}:{}", serde_json::to_string(&frame.framing)?);
             let builder = assessments.entry(key).or_insert_with(|| AssessmentBuilder {
                 recipe_sha256,
@@ -163,4 +158,77 @@ fn configured_key_test_count(plan: &SearchPlan) -> usize {
             _ => None,
         })
         .fold(0, usize::saturating_add)
+}
+
+fn effective_row_limits(
+    plan: &SearchPlan,
+    configured_max_key_tests: usize,
+    remaining_result_rows: usize,
+) -> (usize, usize) {
+    let per_node = configured_key_test_count(plan);
+    if per_node == 0 || plan.max_depth == 0 {
+        return (
+            plan.max_candidates.min(remaining_result_rows),
+            configured_max_key_tests,
+        );
+    }
+    let max_expandable = if plan.max_depth == 1 {
+        1
+    } else {
+        plan.max_candidates
+    };
+    let possible_key_tests = per_node
+        .saturating_mul(max_expandable)
+        .min(configured_max_key_tests);
+    if plan.max_candidates.saturating_add(possible_key_tests) <= remaining_result_rows {
+        return (plan.max_candidates, configured_max_key_tests);
+    }
+    // When rows are constrained, keep at least one baseline candidate while sharing rows across depths
+    let max_candidates = if plan.max_depth == 1 {
+        let reserved_key_tests = possible_key_tests.min(remaining_result_rows.saturating_sub(1));
+        plan.max_candidates
+            .min(remaining_result_rows.saturating_sub(reserved_key_tests))
+    } else {
+        let proportional = remaining_result_rows / per_node.saturating_add(1);
+        let after_key_cap = remaining_result_rows.saturating_sub(configured_max_key_tests);
+        proportional
+            .max(after_key_cap)
+            .clamp(1, plan.max_candidates)
+    };
+    let max_key_tests =
+        configured_max_key_tests.min(remaining_result_rows.saturating_sub(max_candidates));
+    (max_candidates, max_key_tests)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{derivation::Constraint, hypothesis::Family};
+
+    #[test]
+    fn multi_depth_plan_does_not_clamp_key_tests_to_depth_zero_count() {
+        let plan = SearchPlan {
+            families: vec![
+                Family::Hex,
+                Family::KnownPlaintextXor {
+                    offset: 0,
+                    bytes: b"hi".to_vec(),
+                    key_lengths: vec![1],
+                },
+            ],
+            constraints: vec![Constraint::Prefix {
+                bytes: b"hi".to_vec(),
+            }],
+            max_depth: 2,
+            max_candidates: 16,
+        };
+        let (candidates, key_tests) = effective_row_limits(&plan, 64, 100);
+        assert_eq!(candidates, 16);
+        assert_eq!(key_tests, 64);
+
+        let (tight_candidates, tight_key_tests) = effective_row_limits(&plan, 64, 10);
+        assert!(tight_candidates >= 1);
+        assert!(tight_candidates + tight_key_tests <= 10);
+        assert!(tight_key_tests >= 2);
+    }
 }

@@ -6,10 +6,11 @@ use crate::{
     application::{
         ParseContext, ParseReport, ParseStatus,
         ftp::FtpItem,
-        http::{HttpRequestMethod, HttpStart, decode_http},
+        http::{HttpMessage, HttpRequestMethod, HttpStart, decode_http},
     },
     evidence::{Edge, EvidenceStatus, MAX_NODE_DETAILS_BYTES, MAX_NODE_RANGES, SourceRange},
     reconstruction::{Endpoint, Origin, ReconstructionReport, Stream},
+    serialization::{BoundedWriter, Sink},
 };
 use l2_audit::{ForensicScope, ForensicTracker, ResourceLimitStatus};
 use l2_capture::{CapturedFrame, LinkType};
@@ -54,22 +55,48 @@ pub(super) struct RunNodes<'a> {
     pub ftp: ParseReport<FtpItem>,
 }
 
-pub(super) fn packets(context: &mut Context<'_>) -> Result<(), Box<dyn Error>> {
+pub(super) struct DecodedRecord<'a> {
+    pub number: u32,
+    pub frame: &'a CapturedFrame,
+    pub envelope: Option<NetworkEnvelope<'a>>,
+}
+
+pub(super) fn decode_records<'a>(
+    records: &BTreeMap<u32, &'a CapturedFrame>,
+) -> Vec<DecodedRecord<'a>> {
+    records
+        .iter()
+        .map(|(&number, &frame)| DecodedRecord {
+            number,
+            frame,
+            envelope: decode_network_frame(frame.metadata().link_type(), frame.bytes()),
+        })
+        .collect()
+}
+
+pub(super) fn packets(
+    context: &mut Context<'_>,
+    decoded_records: &[DecodedRecord<'_>],
+) -> Result<(), Box<dyn Error>> {
     let mut unsupported_link_type_seen = false;
     let mut opaque_cooked_seen = false;
     let mut cooked_seen = false;
-    for (&number, frame) in context.records {
+    for record in decoded_records {
+        let number = record.number;
+        let frame = record.frame;
         let link_type = frame.metadata().link_type();
         unsupported_link_type_seen |= !matches!(
             link_type,
             LinkType::Ethernet | LinkType::LinuxSll | LinkType::LinuxSll2
         );
-        let decoded = decode_network_frame(link_type, frame.bytes());
         if matches!(link_type, LinkType::LinuxSll | LinkType::LinuxSll2) {
             cooked_seen = true;
-            opaque_cooked_seen |= decoded.as_ref().is_none_or(|frame| frame.field().is_none());
+            opaque_cooked_seen |= record
+                .envelope
+                .as_ref()
+                .is_none_or(|frame| frame.field().is_none());
         }
-        let details = packet_details(context.source, number, frame, decoded.as_ref())?;
+        let details = packet_details(context.source, number, frame, record.envelope.as_ref())?;
         let mapping = context.mappings(&[crate::reconstruction::Origin {
             packet: number,
             frame_offset: 0,
@@ -206,13 +233,21 @@ fn network_details(
     Ok(())
 }
 
-pub(super) fn forensics(context: &mut Context<'_>) -> Result<(), Box<dyn Error>> {
+pub(super) fn forensics(
+    context: &mut Context<'_>,
+    decoded_records: &[DecodedRecord<'_>],
+) -> Result<(), Box<dyn Error>> {
     let mut tracker = ForensicTracker::new(4096, 2048);
     let mut status = ResourceLimitStatus::default();
-    for (&number, captured) in context.records {
-        if let Some(frame) = decode_network_frame(captured.metadata().link_type(), captured.bytes())
-        {
-            tracker.observe_network(captured, &frame, u64::from(number), true, &mut status);
+    for record in decoded_records {
+        if let Some(frame) = &record.envelope {
+            tracker.observe_network(
+                record.frame,
+                frame,
+                u64::from(record.number),
+                true,
+                &mut status,
+            );
         }
     }
     let report = tracker.finish();
@@ -295,25 +330,22 @@ pub(super) fn value_node(
     details: Value,
     mappings: &[MappedRange],
 ) -> Result<u64, Box<dyn Error>> {
-    let bytes = serde_json::to_vec(&details)?;
-    if bytes.len() <= MAX_NODE_DETAILS_BYTES {
-        Ok(context.case.add_node(
-            kind,
-            None,
-            mappings
-                .iter()
-                .map(|mapping| mapping.range.clone())
-                .collect(),
-            details,
-        )?)
+    // Measure serialized size without allocating a Vec unless the payload exceeds the inline limit
+    let limit = u64::try_from(MAX_NODE_DETAILS_BYTES).unwrap_or(u64::MAX);
+    let mut counter = BoundedWriter::new(Sink, limit);
+    let fits_inline = serde_json::to_writer(&mut counter, &details).is_ok() && !counter.exceeded();
+    let ranges: Vec<SourceRange> = mappings
+        .iter()
+        .map(|mapping| mapping.range.clone())
+        .collect();
+    if fits_inline {
+        Ok(context.case.add_node(kind, None, ranges, details)?)
     } else {
+        let bytes = serde_json::to_vec(&details)?;
         Ok(context.case.add_bytes_node(
             kind,
             &bytes,
-            mappings
-                .iter()
-                .map(|mapping| mapping.range.clone())
-                .collect(),
+            ranges,
             json!({"representation": "json_blob", "bytes": bytes.len()}),
         )?)
     }
@@ -457,22 +489,16 @@ fn tcp_sessions<'a>(
         {
             fragment_edge(context, datagrams, *candidate, id)?;
         }
-        let first = session
-            .directions
-            .first()
-            .ok_or("missing first TCP direction")?;
-        let second = session
-            .directions
-            .get(1)
-            .ok_or("missing second TCP direction")?;
-        let first_methods = request_methods(second, session.generation_ambiguous);
-        let second_methods = request_methods(first, session.generation_ambiguous);
+        let [first, second] = &session.directions;
+        let (first_methods, second_http) = request_methods(second, session.generation_ambiguous);
+        let (second_methods, first_http) = request_methods(first, session.generation_ambiguous);
         let first_nodes = add_stream(
             context,
             id,
             first,
             session.generation_ambiguous,
             &first_methods,
+            first_http,
         )?;
         let second_nodes = add_stream(
             context,
@@ -480,6 +506,7 @@ fn tcp_sessions<'a>(
             second,
             session.generation_ambiguous,
             &second_methods,
+            second_http,
         )?;
         session_nodes.push(SessionNodes {
             session_index,
@@ -529,7 +556,11 @@ fn udp_messages(
             context.packet_edges(
                 message.trailing_origins.iter().map(|origin| origin.packet),
                 trailing,
-                EvidenceStatus::Observed,
+                if from_fragments {
+                    EvidenceStatus::Hypothesis
+                } else {
+                    EvidenceStatus::Observed
+                },
             )?;
             if let Some(candidate) = message.fragment_candidate {
                 fragment_edge(context, datagrams, candidate, trailing)?;
@@ -552,18 +583,24 @@ fn fragment_edge(
         "This fragment candidate supplies transport header fields and bytes; datagram generation and receiver policy remain unresolved")
 }
 
-fn request_methods(stream: &Stream, generation_ambiguous: bool) -> Vec<Option<HttpRequestMethod>> {
+fn request_methods(
+    stream: &Stream,
+    generation_ambiguous: bool,
+) -> (
+    Vec<Option<HttpRequestMethod>>,
+    Option<ParseReport<HttpMessage>>,
+) {
     if generation_ambiguous || !stream.start_known || stream.sequence_ambiguous {
-        return Vec::new();
+        return (Vec::new(), None);
     }
     let Some(coverage) = &stream.coverage else {
-        return Vec::new();
+        return (Vec::new(), None);
     };
     if !coverage.unique() {
-        return Vec::new();
+        return (Vec::new(), None);
     }
     let Some(run) = stream.iter_runs().next().filter(|run| run.offset == 0) else {
-        return Vec::new();
+        return (Vec::new(), None);
     };
     let parsed = decode_http(
         run.bytes,
@@ -572,7 +609,7 @@ fn request_methods(stream: &Stream, generation_ambiguous: bool) -> Vec<Option<Ht
             end_observed: stream.end_observed,
         },
     );
-    parsed
+    let methods = parsed
         .findings
         .iter()
         .map(|message| {
@@ -588,7 +625,8 @@ fn request_methods(stream: &Stream, generation_ambiguous: bool) -> Vec<Option<Ht
                 _ => HttpRequestMethod::Other,
             })
         })
-        .collect()
+        .collect();
+    (methods, Some(parsed))
 }
 
 fn add_stream<'a>(
@@ -597,6 +635,7 @@ fn add_stream<'a>(
     stream: &'a Stream,
     generation_ambiguous: bool,
     methods: &[Option<HttpRequestMethod>],
+    mut predecoded_http: Option<ParseReport<HttpMessage>>,
 ) -> Result<DirectionNodes<'a>, Box<dyn Error>> {
     let id = context.case.add_node("tcp_direction", None, Vec::new(), json!({
         "source": stream.source, "destination": stream.destination, "start_sequence": stream.start_sequence,
@@ -614,6 +653,11 @@ fn add_stream<'a>(
     let mappings = context.mappings(&stream.origins)?;
     let mut runs = Vec::new();
     for run in stream.iter_runs() {
+        let cached_http = if run.offset == 0 && methods.is_empty() {
+            predecoded_http.take()
+        } else {
+            None
+        };
         runs.push(add_run(
             context,
             id,
@@ -621,6 +665,7 @@ fn add_stream<'a>(
             &run,
             generation_ambiguous,
             methods,
+            cached_http,
             &mappings,
         )?);
     }
@@ -635,6 +680,10 @@ fn add_stream<'a>(
     })
 }
 
+#[expect(
+    clippy::too_many_arguments,
+    reason = "internal TCP run helper passes predecoded HTTP report alongside stream metadata"
+)]
 fn add_run<'a>(
     context: &mut Context<'_>,
     direction: u64,
@@ -642,6 +691,7 @@ fn add_run<'a>(
     run: &crate::reconstruction::ByteRun<'a>,
     generation_ambiguous: bool,
     methods: &[Option<HttpRequestMethod>],
+    predecoded_http: Option<ParseReport<HttpMessage>>,
     stream_mappings: &[MappedRange],
 ) -> Result<RunNodes<'a>, Box<dyn Error>> {
     let mapped = clip(stream_mappings, run.offset, run.bytes.len())?;
@@ -672,6 +722,12 @@ fn add_run<'a>(
         EvidenceStatus::Observed,
         "Contiguous positions have one retained value and no relevant quota omission",
     )?;
+    // Reuse predecoded HTTP only when ParseContext matches request_methods's parameters
+    let reusable_http = if start_known && end_observed == stream.end_observed {
+        predecoded_http
+    } else {
+        None
+    };
     let ftp = applications::add(
         context,
         run_id,
@@ -682,6 +738,7 @@ fn add_run<'a>(
             end_observed,
         },
         if start_known { methods } else { &[] },
+        reusable_http,
     )?;
     let blob = context
         .case

@@ -45,8 +45,9 @@ pub fn run(
         }],
     };
     let mut current = input.to_vec();
-    apply_plan(&mut report, &mut current, plan, mode)?;
-    report.final_sha256 = sha256(&current);
+    let mut current_hash = report.final_sha256.clone();
+    apply_plan(&mut report, &mut current, &mut current_hash, plan, mode)?;
+    report.final_sha256 = current_hash;
     report.status = summarize_status(&report.steps);
     Ok(report)
 }
@@ -82,6 +83,7 @@ fn validate_input_and_plan(input: &[u8], plan: &MutationPlan) -> Result<(), Expe
 fn apply_plan(
     report: &mut ExperimentReport,
     current: &mut Vec<u8>,
+    current_hash: &mut String,
     plan: &MutationPlan,
     mode: ExperimentMode,
 ) -> Result<(), ExperimentError> {
@@ -95,7 +97,8 @@ fn apply_plan(
                         report,
                         sequence,
                         mutation,
-                        current,
+                        current.len(),
+                        current_hash,
                         MutationFailure::TotalBytesExceeded,
                     );
                     continue;
@@ -105,7 +108,8 @@ fn apply_plan(
                         report,
                         sequence,
                         mutation,
-                        current,
+                        current.len(),
+                        current_hash,
                         MutationFailure::TotalBytesExceeded,
                     );
                     continue;
@@ -115,12 +119,20 @@ fn apply_plan(
                     sequence,
                     mutation,
                     current,
+                    current_hash,
                     candidate,
                     mode,
                     inspected_total,
                 )?;
             }
-            Err(reason) => push_failed(report, sequence, mutation, current, reason),
+            Err(reason) => push_failed(
+                report,
+                sequence,
+                mutation,
+                current.len(),
+                current_hash,
+                reason,
+            ),
         }
     }
     Ok(())
@@ -130,33 +142,37 @@ fn push_failed(
     report: &mut ExperimentReport,
     sequence: usize,
     mutation: &Mutation,
-    current: &[u8],
+    current_length: usize,
+    current_hash: &str,
     reason: MutationFailure,
 ) {
-    let hash = sha256(current);
     report.steps.push(ExperimentStep {
         sequence,
         mutation: Some(mutation.clone()),
         outcome: ExperimentOutcome::Failed { reason },
-        input_length: current.len(),
-        output_length: current.len(),
-        input_sha256: hash.clone(),
-        output_sha256: hash,
+        input_length: current_length,
+        output_length: current_length,
+        input_sha256: current_hash.to_owned(),
+        output_sha256: current_hash.to_owned(),
         parser: None,
         transport: None,
     });
 }
 
+#[expect(
+    clippy::too_many_arguments,
+    reason = "internal step commit helper keeps disjoint mutable borrows explicit"
+)]
 fn append_applied(
     report: &mut ExperimentReport,
     sequence: usize,
     mutation: &Mutation,
     current: &mut Vec<u8>,
+    current_hash: &mut String,
     candidate: Vec<u8>,
     mode: ExperimentMode,
     inspected_total: usize,
 ) -> Result<(), ExperimentError> {
-    let input_hash = sha256(current);
     let output_hash = sha256(&candidate);
     let (parser, transport) = inspect_candidate(&candidate, mode)?;
     report.steps.push(ExperimentStep {
@@ -165,7 +181,7 @@ fn append_applied(
         outcome: ExperimentOutcome::Applied,
         input_length: current.len(),
         output_length: candidate.len(),
-        input_sha256: input_hash,
+        input_sha256: std::mem::replace(current_hash, output_hash.clone()),
         output_sha256: output_hash,
         parser: Some(parser),
         transport,

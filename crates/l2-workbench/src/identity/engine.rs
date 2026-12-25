@@ -11,9 +11,7 @@ use std::collections::{BTreeMap, BTreeSet};
 /// # Errors
 /// Rejects event values that cannot be serialized
 pub fn event_identity(event: &Event) -> Result<String> {
-    Ok(crate::sha256(
-        &serde_json::to_vec(event).map_err(|e| invalid(e.to_string()))?,
-    ))
+    crate::hashing::sha256_json(event).map_err(|e| invalid(e.to_string()))
 }
 
 /// Resolve supplied identity and time evidence without inferring device ownership
@@ -72,7 +70,7 @@ pub fn correlate(
     let omitted_events = events.len() - resolved.len();
     let header_associations = super::observations::header_associations(&resolved);
     Ok(CorrelationReport {
-        plan_sha256: crate::sha256(&serde_json::to_vec(plan).map_err(|e| invalid(e.to_string()))?),
+        plan_sha256: crate::hashing::sha256_json(plan).map_err(|e| invalid(e.to_string()))?,
         bindings: plan.bindings.clone(),
         calibrations: plan.calibrations.clone(),
         events: resolved,

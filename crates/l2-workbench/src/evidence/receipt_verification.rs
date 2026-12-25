@@ -131,13 +131,13 @@ struct FlowSelectionDetails {
     selected_records: u64,
     retained_input_records: u64,
     omitted_records: u64,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "deserialize_optional_non_null")]
     retention_status: Option<RecordRetentionStatus>,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "deserialize_optional_non_null")]
     retention_limits: Option<Vec<RecordRetentionLimit>>,
     source_id: String,
     predicate: String,
-    #[serde(default, deserialize_with = "deserialize_optional_non_null_i64")]
+    #[serde(default, deserialize_with = "deserialize_optional_non_null")]
     flow_id: Option<i64>,
 }
 
@@ -145,14 +145,15 @@ pub(super) fn raw_flow_selection_details_are_valid(raw: &RawValue) -> bool {
     serde_json::from_str::<FlowSelectionDetails>(raw.get()).is_ok()
 }
 
-fn deserialize_optional_non_null_i64<'de, D>(deserializer: D) -> Result<Option<i64>, D::Error>
+fn deserialize_optional_non_null<'de, T, D>(deserializer: D) -> Result<Option<T>, D::Error>
 where
+    T: Deserialize<'de>,
     D: Deserializer<'de>,
 {
     // Missing means absent, while an explicit null is not a valid generated claim
-    Option::<i64>::deserialize(deserializer)?
+    Option::<T>::deserialize(deserializer)?
         .map(Some)
-        .ok_or_else(|| de::Error::custom("flow_id must not be null"))
+        .ok_or_else(|| de::Error::custom("optional receipt field must not be null"))
 }
 
 #[derive(Clone, Copy)]
@@ -437,11 +438,8 @@ fn select_receipt(
     node_id: u64,
     maximum_bytes: Option<usize>,
 ) -> Result<ReceiptInput<'_>, ReceiptVerificationError> {
-    let node = node_id
-        .checked_sub(1)
-        .and_then(|index| usize::try_from(index).ok())
-        .and_then(|index| case.nodes().get(index))
-        .filter(|node| node.id == node_id)
+    let node = case
+        .node(node_id)
         .ok_or(ReceiptVerificationError::MissingNode { node: node_id })?;
     if node.kind != FLOW_SELECTION_KIND {
         return Err(ReceiptVerificationError::UnsupportedKind {
@@ -479,8 +477,8 @@ fn select_receipt(
 fn decode_details(
     value: &serde_json::Value,
 ) -> Result<FlowSelectionDetails, ReceiptVerificationError> {
-    let details: FlowSelectionDetails =
-        serde_json::from_value(value.clone()).map_err(|_| ReceiptVerificationError::DetailsJson)?;
+    let details = FlowSelectionDetails::deserialize(value)
+        .map_err(|_| ReceiptVerificationError::DetailsJson)?;
     if details.representation != "json_blob" {
         return Err(ReceiptVerificationError::UnsupportedFormat { version: None });
     }

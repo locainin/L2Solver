@@ -1,4 +1,7 @@
-use super::{graph::Context, network::value_node};
+use super::{
+    graph::Context,
+    network::{DecodedRecord, value_node},
+};
 use crate::{
     evidence::EvidenceStatus,
     measurement::{
@@ -48,11 +51,15 @@ struct Sample<'a> {
     time: TimedSample,
 }
 
-pub(super) fn add(context: &mut Context<'_>) -> Result<(), Box<dyn Error>> {
+pub(super) fn add(
+    context: &mut Context<'_>,
+    decoded_records: &[DecodedRecord<'_>],
+) -> Result<(), Box<dyn Error>> {
     let mut groups: BTreeMap<Key, Vec<Sample<'_>>> = BTreeMap::new();
+    let mut scope_ids: BTreeMap<ForensicScope, String> = BTreeMap::new();
     let mut omitted = 0;
-    for (&packet, captured) in context.records {
-        let Some((key, sample)) = sample(captured, packet)? else {
+    for record in decoded_records {
+        let Some((key, sample)) = sample(record, &mut scope_ids)? else {
             continue;
         };
         if !groups.contains_key(&key) && groups.len() == 2048 {
@@ -88,25 +95,37 @@ pub(super) fn add(context: &mut Context<'_>) -> Result<(), Box<dyn Error>> {
     Ok(())
 }
 
-fn sample(
-    captured: &l2_capture::CapturedFrame,
-    packet: u32,
-) -> Result<Option<(Key, Sample<'_>)>, Box<dyn Error>> {
+fn sample<'a>(
+    record: &DecodedRecord<'a>,
+    scope_ids: &mut BTreeMap<ForensicScope, String>,
+) -> Result<Option<(Key, Sample<'a>)>, Box<dyn Error>> {
+    let captured = record.frame;
+    let packet = record.number;
     // The source link type defines the byte layout, even when another parser could accept it
     if !captured.metadata().link_type().is_ethernet() {
         return Ok(None);
     }
-    let Ok(frame) = l2_core::decode(captured.bytes()) else {
+    let Some(frame) = record
+        .envelope
+        .as_ref()
+        .and_then(l2_discovery::link::NetworkEnvelope::ethernet)
+    else {
         return Ok(None);
     };
-    let Some(ip) = ip_packet(&frame) else {
+    let Some(ip) = ip_packet(frame) else {
         return Ok(None);
     };
     let Some(transport) = ip.transport else {
         return Ok(None);
     };
-    let scope = ForensicScope::new(captured.metadata(), &frame);
-    let scope_id = serde_json::to_string(&scope)?;
+    let scope = ForensicScope::new(captured.metadata(), frame);
+    let scope_id = if let Some(cached) = scope_ids.get(&scope) {
+        cached.clone()
+    } else {
+        let encoded = serde_json::to_string(&scope)?;
+        scope_ids.insert(scope.clone(), encoded.clone());
+        encoded
+    };
     let timestamp = captured.metadata().timestamp();
     let (radix, exponent, offset) = timestamp.map_or((10, 0, 0), |time| {
         (
