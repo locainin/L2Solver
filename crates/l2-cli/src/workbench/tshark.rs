@@ -5,6 +5,7 @@ mod decode;
 mod executable;
 mod inspection;
 mod model;
+mod object_tree;
 mod objects;
 mod output_storage;
 mod phase;

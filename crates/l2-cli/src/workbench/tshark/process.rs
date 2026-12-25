@@ -1,6 +1,11 @@
-use super::budget::{
-    ObjectExportBudget, ObjectExportLimit, ObjectExportResource, ObjectExportUsage,
-    ObjectFileSnapshot, StableObject,
+#[cfg(test)]
+use super::{
+    budget::ObjectExportResource,
+    object_tree::{ObjectTreeScan, observe_object_tree, observe_tree_entry, open_tree_directory},
+};
+use super::{
+    budget::{ObjectExportBudget, ObjectExportLimit, ObjectExportUsage, StableObject},
+    object_tree::{intersect_object_scans, observe_object_tree_mode},
 };
 use l2_workbench::job::Job;
 #[cfg(all(target_os = "linux", not(target_env = "uclibc")))]
@@ -13,14 +18,13 @@ use nix::{
 #[cfg(unix)]
 use std::os::unix::process::CommandExt;
 use std::{
-    cmp::Ordering,
     collections::VecDeque,
     error::Error,
     ffi::OsString,
     fmt,
     fs::{self, File},
     io::{self, Read, Write},
-    path::{Path, PathBuf},
+    path::Path,
     process::{Child, Command, ExitStatus, Stdio},
     sync::{Arc, Mutex, MutexGuard, mpsc},
     thread::{self, JoinHandle},
@@ -34,7 +38,7 @@ const GROUP_STOP_WAIT: Duration = Duration::from_millis(500);
 
 #[cfg(test)]
 #[path = "../../../tests/workbench/tshark/process.rs"]
-mod tests;
+pub(super) mod tests;
 
 /// Captured output and final child status
 pub(super) struct Output {
@@ -373,7 +377,7 @@ fn poll_until(
     }
 }
 
-fn check_budget(deadline: Instant, job: Option<&Job>) -> Result<(), ProcessError> {
+pub(super) fn check_budget(deadline: Instant, job: Option<&Job>) -> Result<(), ProcessError> {
     if job.is_some_and(Job::is_cancelled) {
         return Err(ProcessError::Cancelled);
     }
@@ -387,7 +391,7 @@ fn containment_other(message: &'static str) -> ProcessError {
     ProcessError::Containment(io::Error::other(message))
 }
 
-fn read_other(message: &'static str) -> ProcessError {
+pub(super) fn read_other(message: &'static str) -> ProcessError {
     ProcessError::Read(io::Error::other(message))
 }
 
@@ -1562,325 +1566,6 @@ fn diagnostic_bytes(state: &DiagnosticState) -> Vec<u8> {
     state.stderr.iter().copied().collect()
 }
 
-const MAX_PINNED_DIRECTORIES: usize = 32;
-
-#[cfg(test)]
-fn observe_object_tree(
-    policy: StreamingPolicy<'_>,
-    usage: &mut ObjectExportUsage,
-) -> Result<ObjectTreeScan, ProcessError> {
-    observe_object_tree_mode(policy, usage, true)
-}
-
-fn observe_object_tree_mode(
-    policy: StreamingPolicy<'_>,
-    usage: &mut ObjectExportUsage,
-    final_scan: bool,
-) -> Result<ObjectTreeScan, ProcessError> {
-    usage.temporary_scan_complete = false;
-    check_budget(policy.deadline, policy.job)?;
-    let root_directory = open_tree_directory(policy.object_root).map_err(ProcessError::Read)?;
-    // Cap pinned directory descriptors so adversarial subdirs cannot exhaust parent FDs
-    let mut directories: Vec<(PathBuf, Option<File>)> = vec![(
-        PathBuf::new(),
-        Some(root_directory.try_clone().map_err(ProcessError::Read)?),
-    )];
-    let maximum_entries = policy
-        .object_budget
-        .temporary_files
-        .checked_add(policy.protocol_directory_count)
-        .ok_or_else(|| read_other("TShark object entry budget overflow"))?;
-    let mut scan = ObjectTreeScan::default();
-    while let Some((relative_directory, pinned_directory)) = directories.pop() {
-        check_budget(policy.deadline, policy.job)?;
-        let directory = match pinned_directory {
-            Some(directory) => directory,
-            None => match open_relative_tree_directory(&root_directory, &relative_directory) {
-                Ok(directory) => directory,
-                Err(error) if !final_scan && is_transient_scan_error(&error) => {
-                    scan.transient_change = true;
-                    continue;
-                }
-                Err(error) => return Err(ProcessError::Read(error)),
-            },
-        };
-        // Each descriptor pins its directory even if the child replaces its name
-        let directory_path = tree_directory_source(&directory).map_err(ProcessError::Read)?;
-        let entries = match fs::read_dir(directory_path) {
-            Ok(entries) => entries,
-            Err(error)
-                if !final_scan
-                    && !relative_directory.as_os_str().is_empty()
-                    && is_transient_scan_error(&error) =>
-            {
-                scan.transient_change = true;
-                continue;
-            }
-            Err(error) => return Err(ProcessError::Read(error)),
-        };
-        for entry in entries {
-            check_budget(policy.deadline, policy.job)?;
-            let entry = match entry {
-                Ok(entry) => entry,
-                Err(error) if !final_scan && is_transient_scan_error(&error) => {
-                    scan.transient_change = true;
-                    continue;
-                }
-                Err(error) => return Err(ProcessError::Read(error)),
-            };
-            observe_tree_entry(
-                &entry,
-                &mut directories,
-                &relative_directory,
-                &mut scan,
-                maximum_entries,
-                policy.object_budget,
-                usage,
-                final_scan,
-            )?;
-            #[cfg(all(test, target_os = "linux"))]
-            tests::after_tree_entry();
-        }
-    }
-    check_budget(policy.deadline, policy.job)?;
-    usage.temporary_bytes_peak = usage.temporary_bytes_peak.max(scan.bytes);
-    usage.temporary_files_peak = usage.temporary_files_peak.max(scan.files);
-    scan.stable_objects
-        .sort_by(|left, right| left.relative_path.cmp(&right.relative_path));
-    check_budget(policy.deadline, policy.job)?;
-    usage.temporary_scan_complete = !scan.transient_change;
-    Ok(scan)
-}
-
-#[derive(Default)]
-struct ObjectTreeScan {
-    bytes: u64,
-    files: u64,
-    entries: u64,
-    transient_change: bool,
-    stable_objects: Vec<StableObject>,
-}
-
-fn is_transient_scan_error(error: &io::Error) -> bool {
-    matches!(
-        error.kind(),
-        io::ErrorKind::NotFound | io::ErrorKind::NotADirectory
-    )
-}
-
-fn bump_peak(
-    counter: &mut u64,
-    delta: u64,
-    peak: &mut u64,
-    overflow_msg: &'static str,
-) -> Result<(), ProcessError> {
-    *counter = counter
-        .checked_add(delta)
-        .ok_or_else(|| read_other(overflow_msg))?;
-    *peak = (*peak).max(*counter);
-    Ok(())
-}
-
-const fn check_limit(
-    observed: u64,
-    maximum: u64,
-    resource: ObjectExportResource,
-    usage: ObjectExportUsage,
-) -> Result<(), ProcessError> {
-    if observed > maximum {
-        return Err(ProcessError::ObjectExportLimit(ObjectExportLimit::new(
-            resource, maximum, observed, usage,
-        )));
-    }
-    Ok(())
-}
-
-#[expect(
-    clippy::too_many_arguments,
-    reason = "tree entry observation updates scan counters and directory queue in place"
-)]
-fn observe_tree_entry(
-    entry: &fs::DirEntry,
-    directories: &mut Vec<(PathBuf, Option<File>)>,
-    relative_directory: &Path,
-    scan: &mut ObjectTreeScan,
-    maximum_entries: u64,
-    budget: ObjectExportBudget,
-    usage: &mut ObjectExportUsage,
-    final_scan: bool,
-) -> Result<(), ProcessError> {
-    let path = entry.path();
-    let relative_path = relative_directory.join(entry.file_name());
-    let metadata = match fs::symlink_metadata(&path) {
-        Ok(metadata) => metadata,
-        Err(error) if !final_scan && is_transient_scan_error(&error) => {
-            scan.transient_change = true;
-            return Ok(());
-        }
-        Err(error) => return Err(ProcessError::Read(error)),
-    };
-    bump_peak(
-        &mut scan.entries,
-        1,
-        &mut usage.temporary_tree_entries_peak,
-        "TShark tree entry count overflow",
-    )?;
-    if metadata.file_type().is_dir() {
-        check_limit(
-            scan.entries,
-            maximum_entries,
-            ObjectExportResource::TreeEntries,
-            *usage,
-        )?;
-        let pinned = if directories.len() < MAX_PINNED_DIRECTORIES {
-            match open_tree_directory(&path) {
-                Ok(directory) => Some(directory),
-                Err(error) if !final_scan && is_transient_scan_error(&error) => {
-                    scan.transient_change = true;
-                    return Ok(());
-                }
-                Err(error) => return Err(ProcessError::Read(error)),
-            }
-        } else {
-            None
-        };
-        directories.push((relative_path, pinned));
-        return Ok(());
-    }
-    bump_peak(
-        &mut scan.files,
-        1,
-        &mut usage.temporary_files_peak,
-        "TShark object file count overflow",
-    )?;
-    check_limit(
-        scan.files,
-        budget.temporary_files,
-        ObjectExportResource::Files,
-        *usage,
-    )?;
-    if metadata.file_type().is_file() {
-        bump_peak(
-            &mut scan.bytes,
-            metadata.len(),
-            &mut usage.temporary_bytes_peak,
-            "TShark object byte count overflow",
-        )?;
-        check_limit(
-            scan.bytes,
-            budget.temporary_bytes,
-            ObjectExportResource::Bytes,
-            *usage,
-        )?;
-    }
-    check_limit(
-        scan.entries,
-        maximum_entries,
-        ObjectExportResource::TreeEntries,
-        *usage,
-    )?;
-    if let Some(relative_path) = eligible_object_path(&relative_path)
-        && let Some(snapshot) = ObjectFileSnapshot::from_metadata(&metadata)
-    {
-        scan.stable_objects.push(StableObject {
-            relative_path,
-            snapshot,
-        });
-    }
-    Ok(())
-}
-
-fn eligible_object_path(relative_path: &Path) -> Option<std::path::PathBuf> {
-    use std::path::Component;
-
-    let mut components = relative_path.components();
-    matches!(
-        (components.next(), components.next(), components.next()),
-        (Some(Component::Normal(_)), Some(Component::Normal(_)), None)
-    )
-    .then(|| relative_path.to_owned())
-}
-
-#[cfg(target_os = "linux")]
-fn open_tree_directory(path: &Path) -> io::Result<File> {
-    use std::{fs::OpenOptions, os::unix::fs::OpenOptionsExt};
-
-    OpenOptions::new()
-        .read(true)
-        .custom_flags(libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC)
-        .open(path)
-}
-
-#[cfg(target_os = "linux")]
-fn open_relative_tree_directory(root: &File, relative: &Path) -> io::Result<File> {
-    use rustix::fs::{Mode, OFlags, openat};
-    use std::path::Component;
-
-    let flags = OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC;
-    let mut current = root.try_clone()?;
-    for component in relative.components() {
-        let Component::Normal(name) = component else {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidInput,
-                "invalid relative object directory path",
-            ));
-        };
-        current = File::from(openat(&current, name, flags, Mode::empty())?);
-    }
-    Ok(current)
-}
-
-#[cfg(not(target_os = "linux"))]
-fn unsupported_scan() -> io::Error {
-    io::Error::new(
-        io::ErrorKind::Unsupported,
-        "safe TShark object scanning requires Linux",
-    )
-}
-
-#[cfg(not(target_os = "linux"))]
-fn open_tree_directory(_path: &Path) -> io::Result<File> {
-    Err(unsupported_scan())
-}
-
-#[cfg(not(target_os = "linux"))]
-fn open_relative_tree_directory(_root: &File, _relative: &Path) -> io::Result<File> {
-    Err(unsupported_scan())
-}
-
-#[cfg(target_os = "linux")]
-fn tree_directory_source(directory: &File) -> io::Result<std::path::PathBuf> {
-    super::secure_files::descriptor_source(directory)
-}
-
-#[cfg(not(target_os = "linux"))]
-fn tree_directory_source(_directory: &File) -> io::Result<std::path::PathBuf> {
-    Err(unsupported_scan())
-}
-
-fn intersect_object_scans(
-    previous: &[StableObject],
-    current: &[StableObject],
-) -> Vec<StableObject> {
-    let mut stable = Vec::new();
-    let (mut previous_index, mut current_index) = (0, 0);
-    while let (Some(before), Some(now)) = (previous.get(previous_index), current.get(current_index))
-    {
-        match before.relative_path.cmp(&now.relative_path) {
-            Ordering::Less => previous_index += 1,
-            Ordering::Greater => current_index += 1,
-            Ordering::Equal => {
-                if before.snapshot == now.snapshot {
-                    stable.push(now.clone());
-                }
-                previous_index += 1;
-                current_index += 1;
-            }
-        }
-    }
-    stable
-}
-
 fn drain_tail(
     mut reader: impl Read,
     maximum: usize,
@@ -2306,177 +1991,5 @@ fn parse_process_group_stat(stat: &str) -> io::Result<(&str, u32, u32)> {
 }
 
 #[cfg(all(test, target_os = "linux"))]
-mod regression_tests {
-    use super::*;
-    use l2_workbench::{
-        job::CgroupMemoryEvents,
-        tshark::{ScopeReceipt, ScopeUsage},
-    };
-
-    #[test]
-    fn observe_object_tree_bounds_open_fds_with_many_subdirectories() -> Result<(), Box<dyn Error>>
-    {
-        let temp = tempfile::tempdir()?;
-        let root = temp.path().join("objects");
-        let protocol = root.join("http");
-        fs::create_dir_all(&protocol)?;
-        // Create far more directories than MAX_PINNED_DIRECTORIES to verify no EMFILE
-        for index in 0..128 {
-            fs::create_dir(protocol.join(format!("dir-{index}")))?;
-        }
-        let mut usage = ObjectExportUsage::default();
-        let scan = observe_object_tree_mode(
-            StreamingPolicy {
-                stderr_maximum: 64,
-                deadline: Instant::now() + Duration::from_secs(5),
-                object_root: &root,
-                protocol_directory_count: 1,
-                object_budget: ObjectExportBudget {
-                    temporary_bytes: 1024 * 1024,
-                    temporary_files: 512,
-                },
-                job: None,
-            },
-            &mut usage,
-            true,
-        )?;
-        assert_eq!(scan.entries, 129);
-        assert!(usage.temporary_scan_complete);
-        Ok(())
-    }
-
-    #[test]
-    fn live_scan_tolerates_transient_entry_removal() -> Result<(), Box<dyn Error>> {
-        let temp = tempfile::tempdir()?;
-        let root = temp.path().join("objects");
-        let protocol = root.join("http");
-        fs::create_dir_all(&protocol)?;
-        let vanished = protocol.join("vanished.bin");
-        fs::write(&vanished, b"transient")?;
-        let entry = fs::read_dir(&protocol)?
-            .next()
-            .ok_or("missing directory entry")??;
-        // Remove the file after read_dir yielded it, simulating a concurrent writer rename/unlink
-        fs::remove_file(&vanished)?;
-        let mut directories = Vec::new();
-        let mut scan = ObjectTreeScan::default();
-        let mut usage = ObjectExportUsage::default();
-        observe_tree_entry(
-            &entry,
-            &mut directories,
-            Path::new("http"),
-            &mut scan,
-            16,
-            ObjectExportBudget::default(),
-            &mut usage,
-            false,
-        )?;
-        assert!(scan.transient_change);
-        assert_eq!(scan.files, 0);
-        // Final post-stop scans must still report missing entries as read errors
-        let final_result = observe_tree_entry(
-            &entry,
-            &mut directories,
-            Path::new("http"),
-            &mut scan,
-            16,
-            ObjectExportBudget::default(),
-            &mut usage,
-            true,
-        );
-        assert!(matches!(final_result, Err(ProcessError::Read(_))));
-        Ok(())
-    }
-
-    struct OomGate {
-        receipt: ScopeReceipt,
-    }
-
-    impl ProcessGate for OomGate {
-        fn verify(&mut self, _child: u32) -> io::Result<bool> {
-            Ok(true)
-        }
-        fn stop(&mut self, _deadline: Instant) -> io::Result<()> {
-            self.receipt.usage = Some(ScopeUsage {
-                memory_peak_bytes: Some(4096),
-                tasks_peak: Some(1),
-                memory_events: Some(CgroupMemoryEvents {
-                    oom: 1,
-                    oom_kill: 1,
-                    ..CgroupMemoryEvents::default()
-                }),
-                tasks_max_events: Some(0),
-                observed_after_stop: true,
-                observed_while_frozen: false,
-            });
-            Ok(())
-        }
-        fn receipt(&self) -> Option<ScopeReceipt> {
-            Some(self.receipt)
-        }
-        fn verify_member(&self, _process: &File) -> io::Result<()> {
-            Ok(())
-        }
-        fn request_freeze(&mut self) -> io::Result<()> {
-            Ok(())
-        }
-        fn poll_frozen(&mut self) -> io::Result<bool> {
-            Ok(true)
-        }
-        fn verify_only_members(&mut self, _outer_pid: u32) -> io::Result<()> {
-            Ok(())
-        }
-    }
-
-    #[test]
-    fn streaming_oom_kill_converts_containment_eof_to_resource_limit() -> Result<(), Box<dyn Error>>
-    {
-        let temp = tempfile::tempdir()?;
-        let root = temp.path().join("objects");
-        let protocol = root.join("http");
-        fs::create_dir_all(&protocol)?;
-        let file = protocol.join("partial.bin");
-        fs::write(&file, b"ok")?;
-        let scan_policy = StreamingPolicy {
-            stderr_maximum: 64,
-            deadline: Instant::now() + Duration::from_secs(5),
-            object_root: &root,
-            protocol_directory_count: 1,
-            object_budget: ObjectExportBudget::default(),
-            job: None,
-        };
-        let mut monitor = StreamingMonitor::new(scan_policy, Arc::default());
-        // Run two scans so partial.bin is verified stable before OOM
-        monitor.scan_objects_mode(scan_policy, false)?;
-        monitor.scan_objects_mode(scan_policy, false)?;
-        assert_eq!(monitor.stable_objects.len(), 1);
-
-        let mut gate = OomGate {
-            receipt: ScopeReceipt {
-                memory_max_bytes: 4096,
-                memory_high_bytes: 2048,
-                swap_max_bytes: 0,
-                tasks_max: 8,
-                effective_memory_max_bytes: 4096,
-                effective_memory_high_bytes: 2048,
-                effective_swap_max_bytes: 0,
-                effective_tasks_max: 8,
-                usage: None,
-            },
-        };
-        let mut scope = ScopeSession::new(Some(&mut gate));
-        scope.verified = true;
-        scope.stop()?;
-        let mapped = map_streaming_error(
-            &scope,
-            &monitor,
-            invalid_control("sandbox control ended before completion"),
-        );
-        let ProcessError::ObjectExportResourceLimit(stopped) = mapped else {
-            return Err(format!("expected ObjectExportResourceLimit, got {mapped:?}").into());
-        };
-        assert_eq!(stopped.limit, ResourceLimit::Memory);
-        assert_eq!(stopped.stable_objects.len(), 1);
-        Ok(())
-    }
-}
+#[path = "../../../tests/workbench/tshark/process_regressions.rs"]
+mod regression_tests;
