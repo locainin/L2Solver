@@ -15,9 +15,9 @@ use super::{
 #[derive(Clone, Debug, Eq, PartialEq, Subcommand)]
 pub enum VlanCommand {
     /// Compare an ARP canary across control and test interfaces
-    Assess(VlanAssessmentArgs),
+    Assess(Box<VlanAssessmentArgs>),
     /// Execute one through eight authenticated provider-QinQ matrix cells
-    ProviderQinq(ProviderQinQArgs),
+    ProviderQinq(Box<ProviderQinQArgs>),
 }
 
 /// Expected provider-edge transformation for each authenticated matrix cell

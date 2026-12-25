@@ -395,9 +395,9 @@ impl CapturedFrameView {
     }
 }
 
-pub fn map_entries<T, U>(
-    items: &[T],
-    mut f: impl FnMut(&T) -> Result<U, Error>,
+pub fn map_entries<'a, T, U>(
+    items: &'a [T],
+    mut f: impl FnMut(&'a T) -> Result<U, Error>,
 ) -> Result<Vec<U>, Error> {
     let mut values = Vec::new();
     values

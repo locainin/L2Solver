@@ -22,14 +22,14 @@ pub fn prepare(options: &ObserveArgs, cancelled: &AtomicBool) -> Result<Prepared
     if cancelled.load(Ordering::Acquire) {
         return Err(Error::Discovery(std::io::ErrorKind::Interrupted.into()));
     }
-    let (limits, deadline) = session_options::start(&options.session)?;
+    let (limits, deadline) = session_options::start(&options.scope.session)?;
     let lookup = preflight::lookup_deadline(deadline)?;
-    let info = l2_active_linux::discover_until(&options.interface, lookup, cancelled)
+    let info = l2_active_linux::discover_until(&options.scope.interface, lookup, cancelled)
         .map_err(Error::Discovery)?;
     if cancelled.load(Ordering::Acquire) {
         return Err(Error::Discovery(std::io::ErrorKind::Interrupted.into()));
     }
-    let helper = session_options::helper(options.session.helper.as_deref())?;
+    let helper = session_options::helper(options.scope.session.helper.as_deref())?;
     Ok(Prepared {
         info,
         limits,

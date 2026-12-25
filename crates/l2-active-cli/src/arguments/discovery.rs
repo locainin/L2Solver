@@ -3,14 +3,13 @@
 use std::net::Ipv4Addr;
 
 use clap::{Args, Subcommand};
-use l2_active_linux::InterfaceSelector;
 
 use super::{
     parsers::{
         cdp_device_prefix, cdp_identity, dcbx_algorithms, dcbx_application, dcbx_u8_array,
-        interface_selector, ipv4_address, lldp_med_application,
+        ipv4_address, lldp_med_application, lldp_port_id,
     },
-    root::{ListenArgs, SessionArgs},
+    root::{InterfaceSessionArgs, ListenArgs},
 };
 
 /// Supported discovery observation and active advertisement operations
@@ -23,19 +22,19 @@ pub enum DiscoveryCommand {
     /// Advertise a bounded sequence of distinct `CDPv2` virtual neighbors
     LoadCdp(CdpLoadArgs),
     /// Refresh a complete typed CDP profile for a finite lifecycle window
-    RefreshCdp(CdpRefreshArgs),
+    RefreshCdp(Box<CdpRefreshArgs>),
     /// Advertise and assess one typed LLDP-MED voice network policy
-    AssessLldpMed(LldpMedArgs),
+    AssessLldpMed(Box<LldpMedArgs>),
     /// Advertise and compare one complete IEEE DCBX posture
-    AssessDcbx(DcbxArgs),
+    AssessDcbx(Box<DcbxArgs>),
 }
 
 /// Explicit interface and identity fields for a CDP virtual-device assessment
 #[derive(Clone, Debug, Eq, Args, PartialEq)]
 pub struct CdpAdvertiseArgs {
-    /// Dedicated physical interface connected to the assessed switch port
-    #[arg(long, value_name = "INTERFACE", value_parser = interface_selector)]
-    pub interface: InterfaceSelector,
+    /// Dedicated physical interface and finite observation budgets
+    #[command(flatten)]
+    pub scope: InterfaceSessionArgs,
 
     /// Printable CDP Device ID, up to 64 bytes
     #[arg(long, value_name = "ASCII", value_parser = cdp_identity)]
@@ -52,18 +51,14 @@ pub struct CdpAdvertiseArgs {
     /// Assert that the selected interface is dedicated to this assessment
     #[arg(long, required = true, action = clap::ArgAction::SetTrue)]
     pub dedicated_interface: bool,
-
-    /// Shared helper selection and finite observation budgets
-    #[command(flatten)]
-    pub session: SessionArgs,
 }
 
 /// Explicit scope for a bounded CDP neighbor-table load assessment
 #[derive(Clone, Debug, Eq, Args, PartialEq)]
 pub struct CdpLoadArgs {
-    /// Dedicated physical interface connected to the assessed switch port
-    #[arg(long, value_name = "INTERFACE", value_parser = interface_selector)]
-    pub interface: InterfaceSelector,
+    /// Dedicated physical interface and finite observation budgets
+    #[command(flatten)]
+    pub scope: InterfaceSessionArgs,
 
     /// Printable Device ID prefix, up to 61 bytes before the fixed index suffix
     #[arg(long, value_name = "ASCII", value_parser = cdp_device_prefix)]
@@ -84,18 +79,14 @@ pub struct CdpLoadArgs {
     /// Assert that the selected interface is dedicated to this assessment
     #[arg(long, required = true, action = clap::ArgAction::SetTrue)]
     pub dedicated_interface: bool,
-
-    /// Shared helper selection and finite observation budgets
-    #[command(flatten)]
-    pub session: SessionArgs,
 }
 
 /// Complete bounded CDP lifecycle refresh profile
 #[derive(Clone, Debug, Eq, Args, PartialEq)]
 pub struct CdpRefreshArgs {
-    /// Dedicated physical interface connected to the assessed switch port
-    #[arg(long, value_name = "INTERFACE", value_parser = interface_selector)]
-    pub interface: InterfaceSelector,
+    /// Dedicated physical interface and finite observation budgets
+    #[command(flatten)]
+    pub scope: InterfaceSessionArgs,
     /// Printable CDP Device ID
     #[arg(long, value_name = "ASCII", value_parser = cdp_identity)]
     pub device: String,
@@ -129,19 +120,16 @@ pub struct CdpRefreshArgs {
     /// Assert that the selected interface is dedicated to this assessment
     #[arg(long, required = true, action = clap::ArgAction::SetTrue)]
     pub dedicated_interface: bool,
-    /// Shared helper selection and finite observation budgets
-    #[command(flatten)]
-    pub session: SessionArgs,
 }
 
 /// Complete bounded LLDP-MED network-policy profile
 #[derive(Clone, Debug, Eq, Args, PartialEq)]
 pub struct LldpMedArgs {
-    /// Dedicated physical interface connected to the assessed switch port
-    #[arg(long, value_name = "INTERFACE", value_parser = interface_selector)]
-    pub interface: InterfaceSelector,
+    /// Dedicated physical interface and finite observation budgets
+    #[command(flatten)]
+    pub scope: InterfaceSessionArgs,
     /// Printable LLDP Port ID
-    #[arg(long, value_name = "ASCII", value_parser = cdp_identity)]
+    #[arg(long, value_name = "ASCII", value_parser = lldp_port_id)]
     pub port: String,
     /// LLDP time-to-live in seconds
     #[arg(long, default_value_t = 4, value_parser = clap::value_parser!(u16).range(1..=i64::from(u16::MAX)))]
@@ -170,9 +158,6 @@ pub struct LldpMedArgs {
     /// Assert that the selected interface is dedicated to this assessment
     #[arg(long, required = true, action = clap::ArgAction::SetTrue)]
     pub dedicated_interface: bool,
-    /// Shared helper selection and finite observation budgets
-    #[command(flatten)]
-    pub session: SessionArgs,
 }
 
 /// Complete bounded IEEE DCBX posture profile
@@ -182,11 +167,11 @@ pub struct LldpMedArgs {
     reason = "the independent DCBX posture and consent flags map directly to CLI options"
 )]
 pub struct DcbxArgs {
-    /// Dedicated physical interface connected to the assessed switch port
-    #[arg(long, value_name = "INTERFACE", value_parser = interface_selector)]
-    pub interface: InterfaceSelector,
+    /// Dedicated physical interface and finite observation budgets
+    #[command(flatten)]
+    pub scope: InterfaceSessionArgs,
     /// Printable LLDP Port ID
-    #[arg(long, value_name = "ASCII", value_parser = cdp_identity)]
+    #[arg(long, value_name = "ASCII", value_parser = lldp_port_id)]
     pub port: String,
     /// LLDP time-to-live in seconds
     #[arg(long, default_value_t = 4, value_parser = clap::value_parser!(u16).range(1..=i64::from(u16::MAX)))]
@@ -233,7 +218,4 @@ pub struct DcbxArgs {
     /// Assert that the selected interface is dedicated to this assessment
     #[arg(long, required = true, action = clap::ArgAction::SetTrue)]
     pub dedicated_interface: bool,
-    /// Shared helper selection and finite observation budgets
-    #[command(flatten)]
-    pub session: SessionArgs,
 }

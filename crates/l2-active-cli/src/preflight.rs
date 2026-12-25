@@ -250,8 +250,7 @@ pub fn write_stopped(
                 },
                 cleanup: PreflightCleanup { state: cleanup },
             };
-            serde_json::to_writer(&mut *output, &report).map_err(Error::Json)?;
-            writeln!(output).map_err(Error::Output)?;
+            crate::safe_json::write_compact_line(output, &report)?;
         }
     }
     Ok(outcome)

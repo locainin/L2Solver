@@ -27,7 +27,7 @@ pub fn run(
     if cancelled.load(Ordering::Acquire) {
         return crate::preflight::write_stopped(
             OPERATION,
-            &options.interface,
+            &options.scope.interface,
             None,
             format,
             output,
@@ -56,13 +56,13 @@ mod linux {
     };
 
     use l2_active::{
-        Limits, RunSummary, StopReason,
+        Limits,
         switching::vtp::{
             VtpDatabaseAcquisitionMonitor, VtpDatabaseRequestProbe, VtpDatabaseRequestScope,
             VtpDatabaseSnapshot, VtpMonitor,
         },
     };
-    use l2_active_linux::{ActiveAssessmentAcknowledgement, HelperLink, InterfaceInfo};
+    use l2_active_linux::{HelperLink, InterfaceInfo};
     use l2_core::MacAddress;
     use serde::Serialize;
 
@@ -70,6 +70,8 @@ mod linux {
     use crate::{
         ActiveOutcome, Error, MacText, OutputFormat, VtpAcquireArgs,
         preflight::{HelperStage, PreflightStop},
+        report_common::map_entries,
+        session_options::{self, PhaseKind, PhaseTotals},
     };
 
     const LIMITATION: &str = "VTP version 1 and 2 advertisements are unauthenticated; the result proves only that one pinned Ethernet peer supplied an internally consistent Summary/Subset sequence, while kernel send acceptance does not prove request delivery or any device-state change";
@@ -80,8 +82,11 @@ mod linux {
         cancelled: &AtomicBool,
     ) -> Result<crate::preflight::Step<(InterfaceInfo, MacAddress)>, Error> {
         let lookup = crate::preflight::lookup_deadline(deadline)?;
-        let info = match crate::preflight::discover_or_stop(&options.interface, lookup, cancelled)?
-        {
+        let info = match crate::preflight::discover_or_stop(
+            &options.scope.interface,
+            lookup,
+            cancelled,
+        )? {
             crate::preflight::Step::Stopped(stop) => {
                 return Ok(crate::preflight::Step::Stopped(stop));
             }
@@ -112,7 +117,7 @@ mod linux {
     ) -> Result<ActiveOutcome, Error> {
         crate::preflight::write_stopped(
             OPERATION,
-            &options.interface,
+            &options.scope.interface,
             None,
             format,
             output,
@@ -127,8 +132,8 @@ mod linux {
         cancelled: &AtomicBool,
         output: &mut impl Write,
     ) -> Result<ActiveOutcome, Error> {
-        let helper = crate::session_options::helper(options.session.helper.as_deref())?;
-        let (limits, deadline) = crate::session_options::start(&options.session)?;
+        let helper = crate::session_options::helper(options.scope.session.helper.as_deref())?;
+        let (limits, deadline) = crate::session_options::start(&options.scope.session)?;
         let (info, source) = match discover_scope(options, deadline, cancelled)? {
             crate::preflight::Step::Stopped(stop) => {
                 return write_stopped(options, format, output, stop, HelperStage::NotStarted);
@@ -136,8 +141,8 @@ mod linux {
             crate::preflight::Step::Ready(pair) => *pair,
         };
 
-        let mut totals = Totals::new(cancelled);
-        let Some(initial_limits) = remaining_limits(limits, deadline, &totals)? else {
+        let mut totals = PhaseTotals::new(cancelled);
+        let Some(initial_limits) = totals.remaining_limits(limits, deadline)? else {
             return write_stopped(
                 options,
                 format,
@@ -165,7 +170,7 @@ mod linux {
             && !cancelled.load(Ordering::Acquire)
             && !totals.cancelled
             && let Some(scope) = request_scope
-            && let Some(request_limits) = remaining_limits(limits, deadline, &totals)?
+            && let Some(request_limits) = totals.remaining_limits(limits, deadline)?
         {
             let context = RequestContext {
                 helper: &helper,
@@ -203,7 +208,7 @@ mod linux {
         initial_limits: Limits,
         deadline: Instant,
         cancelled: &AtomicBool,
-        totals: &mut Totals,
+        totals: &mut PhaseTotals,
     ) -> Result<InitialOutcome, Error> {
         let initial = VtpDatabaseAcquisitionMonitor::new(
             options.peer_mac,
@@ -214,7 +219,7 @@ mod linux {
         let listener = VtpMonitor::new(initial_limits);
         let mut link = match HelperLink::open_vtp(
             helper,
-            &options.interface,
+            &options.scope.interface,
             info,
             &listener,
             deadline,
@@ -229,14 +234,10 @@ mod linux {
         let admitted = link.deadline();
         let result = initial.run_until(&mut link, cancelled, admitted);
         let close = link.close();
-        let (report, close_error) = crate::session_options::finish(result, close)?;
-        totals.cleanup_errors = totals
-            .cleanup_errors
-            .saturating_add(u32::from(close_error.is_some()));
-        totals.rejected_messages = totals
-            .rejected_messages
-            .saturating_add(report.rejected_messages());
-        totals.record(report.summary(), Phase::Receive);
+        let (report, close_error) = session_options::finish(result, close)?;
+        totals.record_close_error(close_error.as_ref());
+        totals.rejected = totals.rejected.saturating_add(report.rejected_messages());
+        totals.record(report.summary(), PhaseKind::Receive);
         Ok(InitialOutcome::Completed(
             report.snapshot().cloned(),
             report.request().cloned(),
@@ -257,21 +258,19 @@ mod linux {
         scope: VtpDatabaseRequestScope,
         request_limits: Limits,
         cancelled: &AtomicBool,
-        totals: &mut Totals,
+        totals: &mut PhaseTotals,
     ) -> Result<Option<VtpDatabaseSnapshot>, Error> {
         let request = VtpDatabaseRequestProbe::new(context.source, scope, request_limits)
             .map_err(Error::encoding)?;
-        let acknowledgement = ActiveAssessmentAcknowledgement::new(
-            context.options.allow_database_request,
-            context.options.dedicated_interface,
-        )
-        .map_err(Error::Helper)?;
-        let mut request_link = match HelperLink::open_extended(
+        let mut request_link = match session_options::open_consented(
             context.helper,
-            &context.options.interface,
+            &context.options.scope.interface,
             context.info,
             &request,
-            Some(acknowledgement),
+            (
+                context.options.allow_database_request,
+                context.options.dedicated_interface,
+            ),
             context.deadline,
             cancelled,
         ) {
@@ -293,11 +292,9 @@ mod linux {
                 };
             }
         };
-        totals.record(&sent, Phase::Send);
+        totals.record(&sent, PhaseKind::Send);
         if sent.sent_packets() != 1 || cancelled.load(Ordering::Acquire) {
-            totals.cleanup_errors = totals
-                .cleanup_errors
-                .saturating_add(u32::from(request_link.close().is_err()));
+            totals.record_close(request_link.close());
             return Ok(None);
         }
         collect_after_request(context, request_link, admitted, cancelled, totals)
@@ -308,14 +305,12 @@ mod linux {
         mut request_link: HelperLink,
         admitted: Instant,
         cancelled: &AtomicBool,
-        totals: &mut Totals,
+        totals: &mut PhaseTotals,
     ) -> Result<Option<VtpDatabaseSnapshot>, Error> {
-        let response_limits = match remaining_limits(context.limits, context.deadline, totals) {
+        let response_limits = match totals.remaining_limits(context.limits, context.deadline) {
             Ok(Some(value)) => value,
             Ok(None) => {
-                totals.cleanup_errors = totals
-                    .cleanup_errors
-                    .saturating_add(u32::from(request_link.close().is_err()));
+                totals.record_close(request_link.close());
                 return Ok(None);
             }
             Err(error) => {
@@ -337,130 +332,11 @@ mod linux {
         let response_result =
             response.run_until(&mut request_link, cancelled, admitted.min(context.deadline));
         let close = request_link.close();
-        let (report, close_error) = crate::session_options::finish(response_result, close)?;
-        totals.cleanup_errors = totals
-            .cleanup_errors
-            .saturating_add(u32::from(close_error.is_some()));
-        totals.rejected_messages = totals
-            .rejected_messages
-            .saturating_add(report.rejected_messages());
-        totals.record(report.summary(), Phase::Receive);
+        let (report, close_error) = session_options::finish(response_result, close)?;
+        totals.record_close_error(close_error.as_ref());
+        totals.rejected = totals.rejected.saturating_add(report.rejected_messages());
+        totals.record(report.summary(), PhaseKind::Receive);
         Ok(report.snapshot().cloned())
-    }
-
-    #[derive(Clone, Copy)]
-    enum Phase {
-        Send,
-        Receive,
-    }
-
-    struct Totals {
-        send_attempted: bool,
-        sent_packets: u32,
-        sent_bytes: u64,
-        received_packets: u32,
-        received_bytes: u64,
-        outbound_packets: u32,
-        truncated_packets: u32,
-        unscoped_packets: u32,
-        capture_loss: Option<u64>,
-        final_backlog: Option<bool>,
-        rejected_messages: u32,
-        phase_errors: u32,
-        cleanup_errors: u32,
-        cancelled: bool,
-    }
-
-    impl Totals {
-        fn new(cancelled: &AtomicBool) -> Self {
-            Self {
-                send_attempted: false,
-                sent_packets: 0,
-                sent_bytes: 0,
-                received_packets: 0,
-                received_bytes: 0,
-                outbound_packets: 0,
-                truncated_packets: 0,
-                unscoped_packets: 0,
-                capture_loss: Some(0),
-                final_backlog: Some(false),
-                rejected_messages: 0,
-                phase_errors: 0,
-                cleanup_errors: 0,
-                cancelled: cancelled.load(Ordering::Acquire),
-            }
-        }
-
-        fn record(&mut self, summary: &RunSummary, phase: Phase) {
-            self.send_attempted |= summary.send_attempted();
-            self.sent_packets = self.sent_packets.saturating_add(summary.sent_packets());
-            self.sent_bytes = self.sent_bytes.saturating_add(summary.sent_bytes());
-            self.received_packets = self
-                .received_packets
-                .saturating_add(summary.received_packets());
-            self.received_bytes = self.received_bytes.saturating_add(summary.received_bytes());
-            if let Some(usage) = summary.pre_send_usage() {
-                self.received_packets = self.received_packets.saturating_add(usage.packets());
-                self.received_bytes = self.received_bytes.saturating_add(usage.bytes());
-            }
-            self.outbound_packets = self
-                .outbound_packets
-                .saturating_add(summary.outbound_packets());
-            self.truncated_packets = self
-                .truncated_packets
-                .saturating_add(summary.truncated_packets());
-            self.unscoped_packets = self
-                .unscoped_packets
-                .saturating_add(summary.unscoped_packets());
-            self.cancelled |= summary.stop_reason() == StopReason::Cancelled;
-
-            let mut degraded = crate::report_common::has_errors(summary)
-                || summary.total_received_packets().is_none()
-                || summary.total_received_bytes().is_none();
-            match phase {
-                Phase::Send => {
-                    degraded |= summary.sent_packets() != 1
-                        || !matches!(
-                            summary.stop_reason(),
-                            StopReason::Deadline | StopReason::Cancelled
-                        );
-                }
-                Phase::Receive => {
-                    self.capture_loss = match (self.capture_loss, summary.capture_loss()) {
-                        (Some(total), Some(value)) => Some(total.saturating_add(value)),
-                        _ => None,
-                    };
-                    self.final_backlog = match (self.final_backlog, summary.capture_backlog()) {
-                        (Some(existing), Some(current)) => Some(existing || current),
-                        _ => None,
-                    };
-                    degraded |= summary.capture_loss() != Some(0)
-                        || summary.capture_backlog() != Some(false)
-                        || summary.truncated_packets() != 0
-                        || summary.unscoped_packets() != 0
-                        || !matches!(
-                            summary.stop_reason(),
-                            StopReason::ObservationLimit
-                                | StopReason::Deadline
-                                | StopReason::Cancelled
-                        );
-                }
-            }
-            self.phase_errors = self.phase_errors.saturating_add(u32::from(degraded));
-        }
-    }
-
-    fn remaining_limits(
-        limits: Limits,
-        deadline: Instant,
-        totals: &Totals,
-    ) -> Result<Option<Limits>, Error> {
-        crate::session_options::remaining_limits(
-            limits,
-            deadline,
-            totals.received_packets,
-            totals.received_bytes,
-        )
     }
 
     #[derive(Serialize)]
@@ -544,7 +420,7 @@ mod linux {
         options: &VtpAcquireArgs,
         source: MacAddress,
         limits: Limits,
-        totals: &Totals,
+        totals: &PhaseTotals,
         snapshot: Option<&VtpDatabaseSnapshot>,
         format: OutputFormat,
         output: &mut impl Write,
@@ -574,7 +450,7 @@ mod linux {
             status,
             completion: crate::report_common::completion_name(outcome),
             scope: Scope {
-                interface: options.interface.name(),
+                interface: options.scope.interface.name(),
                 source_mac: MacText(source.bytes()),
                 peer_mac: MacText(options.peer_mac.bytes()),
                 domain: &options.domain,
@@ -595,7 +471,7 @@ mod linux {
                 unscoped_packets: totals.unscoped_packets,
                 capture_loss: totals.capture_loss,
                 final_backlog: totals.final_backlog,
-                rejected_messages: totals.rejected_messages,
+                rejected_messages: totals.rejected,
                 phase_errors: totals.phase_errors,
             },
             cleanup: Cleanup {
@@ -607,40 +483,28 @@ mod linux {
         };
         match format {
             OutputFormat::Text => write_text(&report, output)?,
-            OutputFormat::Json => {
-                crate::safe_json::write_json(output, &report, serde_json::ser::CompactFormatter)
-                    .map_err(Error::Json)?;
-                writeln!(output).map_err(Error::Output)?;
-            }
+            OutputFormat::Json => crate::safe_json::write_compact_line(output, &report)?,
         }
         Ok(outcome)
     }
 
     fn snapshot_view(snapshot: &VtpDatabaseSnapshot) -> Result<Snapshot, Error> {
-        let mut vlans = Vec::new();
-        vlans
-            .try_reserve_exact(snapshot.vlans().len())
-            .map_err(|_| Error::Allocation)?;
-        for vlan in snapshot.vlans() {
-            let mut tlvs = Vec::new();
-            tlvs.try_reserve_exact(vlan.tlvs().len())
-                .map_err(|_| Error::Allocation)?;
-            for tlv in vlan.tlvs() {
-                tlvs.push(Tlv {
-                    tag: tlv.tag,
-                    values: tlv.values.clone(),
-                });
-            }
-            vlans.push(VlanEntry {
+        let vlans = map_entries(snapshot.vlans(), |vlan| {
+            Ok(VlanEntry {
                 id: vlan.id(),
                 status: vlan.status(),
                 vlan_type: vlan.vlan_type(),
                 mtu: vlan.mtu(),
                 said: vlan.said(),
                 name_hex: crate::report_common::frame_hex(vlan.name())?,
-                tlvs,
-            });
-        }
+                tlvs: map_entries(vlan.tlvs(), |tlv| {
+                    Ok(Tlv {
+                        tag: tlv.tag,
+                        values: tlv.values.clone(),
+                    })
+                })?,
+            })
+        })?;
         Ok(Snapshot {
             source_mac: MacText(snapshot.source_mac().bytes()),
             version: match snapshot.version() {

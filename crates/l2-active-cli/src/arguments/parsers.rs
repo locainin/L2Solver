@@ -1,6 +1,9 @@
 //! Clap value parsers shared across active CLI argument modules
 
-use std::net::Ipv4Addr;
+use std::{
+    net::Ipv4Addr,
+    num::{NonZeroU8, NonZeroU16, NonZeroU32},
+};
 
 use l2_active_linux::InterfaceSelector;
 use l2_core::MacAddress;
@@ -67,20 +70,75 @@ pub(super) fn vxlan_mobility_source(value: &str) -> Result<VxlanMobilitySource, 
     })
 }
 
-pub(super) fn dtp_domain(value: &str) -> Result<String, String> {
-    if value.len() <= 32 && value.bytes().all(|byte| (0x20..=0x7e).contains(&byte)) {
+fn printable_ascii(value: &str, min: usize, max: usize, label: &str) -> Result<String, String> {
+    if (min..=max).contains(&value.len()) && value.bytes().all(|byte| (0x20..=0x7e).contains(&byte))
+    {
         Ok(value.to_owned())
+    } else if min == 0 {
+        Err(format!(
+            "{label} must be at most {max} printable ASCII bytes"
+        ))
     } else {
-        Err("DTP domain must be at most 32 printable ASCII bytes".into())
+        Err(format!(
+            "{label} must contain {min} through {max} printable ASCII bytes"
+        ))
     }
 }
 
+pub(super) fn dtp_domain(value: &str) -> Result<String, String> {
+    printable_ascii(value, 0, 32, "DTP domain")
+}
+
 pub(super) fn stp_region(value: &str) -> Result<String, String> {
-    if (1..=32).contains(&value.len()) && value.bytes().all(|byte| (0x20..=0x7e).contains(&byte)) {
-        Ok(value.to_owned())
-    } else {
-        Err("MST region must contain 1 through 32 printable ASCII bytes".into())
+    printable_ascii(value, 1, 32, "MST region")
+}
+
+pub(super) fn vtp_text(value: &str) -> Result<String, String> {
+    printable_ascii(value, 1, 32, "VTP text")
+}
+
+pub(super) fn cdp_identity(value: &str) -> Result<String, String> {
+    printable_ascii(value, 1, 64, "CDP identity")
+}
+
+pub(super) fn cdp_device_prefix(value: &str) -> Result<String, String> {
+    printable_ascii(value, 1, 61, "CDP Device ID prefix")
+}
+
+pub(super) fn lldp_port_id(value: &str) -> Result<String, String> {
+    printable_ascii(value, 1, 64, "LLDP Port ID")
+}
+
+pub(super) fn udld_identity(value: &str) -> Result<String, String> {
+    printable_ascii(value, 1, 64, "UDLD identity")
+}
+
+pub fn nonzero_u8_range<const MIN: u8, const MAX: u8>(value: &str) -> Result<NonZeroU8, String> {
+    let parsed = value.parse::<u8>().map_err(|error| error.to_string())?;
+    if !(MIN..=MAX).contains(&parsed) {
+        return Err(format!("{parsed} is not in {MIN}..={MAX}"));
     }
+    NonZeroU8::new(parsed).ok_or_else(|| format!("value must be in {MIN}..={MAX}"))
+}
+
+pub fn nonzero_u16_range<const MIN: u16, const MAX: u16>(
+    value: &str,
+) -> Result<NonZeroU16, String> {
+    let parsed = value.parse::<u16>().map_err(|error| error.to_string())?;
+    if !(MIN..=MAX).contains(&parsed) {
+        return Err(format!("{parsed} is not in {MIN}..={MAX}"));
+    }
+    NonZeroU16::new(parsed).ok_or_else(|| format!("value must be in {MIN}..={MAX}"))
+}
+
+pub fn nonzero_u32_range<const MIN: u32, const MAX: u32>(
+    value: &str,
+) -> Result<NonZeroU32, String> {
+    let parsed = value.parse::<u32>().map_err(|error| error.to_string())?;
+    if !(MIN..=MAX).contains(&parsed) {
+        return Err(format!("{parsed} is not in {MIN}..={MAX}"));
+    }
+    NonZeroU32::new(parsed).ok_or_else(|| format!("value must be in {MIN}..={MAX}"))
 }
 
 pub(super) fn hex_16(value: &str) -> Result<[u8; 16], String> {
@@ -128,30 +186,6 @@ const fn hex_nibble(value: u8) -> Option<u8> {
         b'a'..=b'f' => Some(value - b'a' + 10),
         b'A'..=b'F' => Some(value - b'A' + 10),
         _ => None,
-    }
-}
-
-pub(super) fn vtp_text(value: &str) -> Result<String, String> {
-    if (1..=32).contains(&value.len()) && value.bytes().all(|byte| (0x20..=0x7e).contains(&byte)) {
-        Ok(value.to_owned())
-    } else {
-        Err("VTP text must contain 1 through 32 printable ASCII bytes".into())
-    }
-}
-
-pub(super) fn cdp_identity(value: &str) -> Result<String, String> {
-    if (1..=64).contains(&value.len()) && value.bytes().all(|byte| (0x20..=0x7e).contains(&byte)) {
-        Ok(value.to_owned())
-    } else {
-        Err("CDP identity must contain 1 through 64 printable ASCII bytes".to_owned())
-    }
-}
-
-pub(super) fn cdp_device_prefix(value: &str) -> Result<String, String> {
-    if (1..=61).contains(&value.len()) && value.bytes().all(|byte| (0x20..=0x7e).contains(&byte)) {
-        Ok(value.to_owned())
-    } else {
-        Err("CDP Device ID prefix must contain 1 through 61 printable ASCII bytes".to_owned())
     }
 }
 

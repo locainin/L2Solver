@@ -38,6 +38,9 @@ mod observer_session_tests;
 #[path = "../../l2-active/tests/support/mod.rs"]
 mod test_support;
 
+#[cfg(all(test, target_os = "linux"))]
+use test_support as support;
+
 mod arguments;
 #[cfg(target_os = "linux")]
 mod arp_output;
@@ -106,7 +109,6 @@ mod report_common;
 mod router_output;
 mod router_probe;
 mod runner;
-#[cfg(target_os = "linux")]
 mod safe_json;
 #[cfg(target_os = "linux")]
 mod session_options;
@@ -131,12 +133,13 @@ pub use arguments::{
     DhcpDiscoverLoadArgs, DhcpProbeArgs, DhcpReleaseArgs, DhcpRogueServerArgs, DhcpServerResponse,
     Dhcpv6Duid, Dhcpv6ProbeArgs, Dhcpv6ShieldArgs, Dhcpv6ShieldMessage, DiscoveryCommand,
     Dot1xCommand, Dot1xProbeArgs, Dot1xRelayArgs, DtpCommand, DtpNegotiateArgs, EapolKeyRelayArgs,
-    InterfaceArgs, IslCanaryArgs, IslCommand, LacpArgs, LinkControlCommand, ListenArgs,
-    ListenCommand, LldpMedArgs, MstpArgs, NdpCommand, NdpProbeArgs, NeighborOverrideArgs,
+    InterfaceArgs, InterfaceSessionArgs, IslCanaryArgs, IslCommand, LacpArgs, LinkControlCommand,
+    ListenArgs, LldpMedArgs, MstpArgs, NdpCommand, NdpProbeArgs, NeighborOverrideArgs,
     OutputFormat, PagpArgs, PppoeCommand, PppoeDiscoverArgs, PvstArgs, RaGuardArgs,
     RouterProbeArgs, SessionArgs, StpAlternateArgs, StpCommand, StpGuardArgs, StpLoadArgs,
     StpLoadMode, StpTcnArgs, TaggedArpArgs, UdldArgs, VtpAcquireArgs, VtpAddVlanArgs, VtpCommand,
-    VtpDeleteAllVlansArgs, VtpDeleteVlanArgs, VxlanAssessArgs, VxlanCommand, VxlanMobilitySource,
+    VtpDeleteAllVlansArgs, VtpDeleteVlanArgs, VtpTransactionArgs, VxlanAssessArgs, VxlanCommand,
+    VxlanMobilitySource,
 };
 #[doc(hidden)]
 pub use coverage::{EXTENDED_CLI_CAPABILITIES, cli_subcommand_paths};
@@ -146,8 +149,8 @@ pub use l2_io::BrokenPipeWriter;
 pub use observer_arguments::{
     GlbpAdvertiseArgs, GlbpCommand, GlbpObserveArgs, GlbpStateArg, HsrpAdvertiseArgs,
     HsrpClaimActiveArgs, HsrpCommand, HsrpObserveArgs, HsrpOpcodeArg, HsrpStateArg, MplsCommand,
-    MplsIcmpEchoProbeArgs, MplsObserveArgs, MplsProbeArgs, MplsTcpSynProbeArgs, ObserveArgs,
-    ObserveCommand, VrrpAdvertiseArgs, VrrpCommand, VrrpObserveArgs,
+    MplsCommonArgs, MplsIcmpEchoProbeArgs, MplsObserveArgs, MplsProbeArgs, MplsTcpSynProbeArgs,
+    ObserveArgs, VrrpAdvertiseArgs, VrrpCommand, VrrpObserveArgs,
 };
 pub use vlan_arguments::{
     ProviderQinQArgs, QinQCellArgs, QinQExpectedTransformation, QinQTagArgs, VlanAssessmentArgs,
@@ -206,9 +209,4 @@ impl serde::Serialize for MacText {
         let text = std::str::from_utf8(&bytes).map_err(serde::ser::Error::custom)?;
         serializer.serialize_str(text)
     }
-}
-
-pub(crate) fn format_mac(bytes: [u8; 6]) -> String {
-    let ascii = MacText(bytes).to_ascii();
-    String::from_utf8(ascii.to_vec()).unwrap_or_default()
 }

@@ -6,13 +6,13 @@ use l2_active_linux::VlanInfo;
 use serde::Serialize;
 
 use crate::{
-    ActiveOutcome, Error, LacpArgs, OutputFormat, PagpArgs, UdldArgs, format_mac,
+    ActiveOutcome, Error, LacpArgs, MacText, OutputFormat, PagpArgs, UdldArgs,
     report_common::{self, Evidence, ProbeHeader, SendMode, map_entries},
 };
 
 #[derive(Serialize)]
 struct Participant {
-    system: String,
+    system: MacText,
     system_priority: u16,
     key: u16,
     port_priority: u16,
@@ -22,7 +22,7 @@ struct Participant {
 
 #[derive(Serialize)]
 struct LacpScope {
-    source_mac: String,
+    source_mac: MacText,
     actor: Participant,
     partner: Participant,
     collector_max_delay: u16,
@@ -30,7 +30,7 @@ struct LacpScope {
 
 #[derive(Serialize)]
 struct LacpPeer {
-    source_mac: String,
+    source_mac: MacText,
     actor: Participant,
     partner: Participant,
     collector_max_delay: u16,
@@ -40,7 +40,7 @@ struct LacpPeer {
 
 #[derive(Serialize)]
 struct PagpParticipantView {
-    device_id: String,
+    device_id: MacText,
     learn_capability: &'static str,
     port_priority: u8,
     sent_port_ifindex: u32,
@@ -50,7 +50,7 @@ struct PagpParticipantView {
 
 #[derive(Serialize)]
 struct PagpScope {
-    source_mac: String,
+    source_mac: MacText,
     flags: u8,
     local: PagpParticipantView,
     partner: Option<PagpParticipantView>,
@@ -59,7 +59,7 @@ struct PagpScope {
 
 #[derive(Serialize)]
 struct PagpPeer {
-    source_mac: String,
+    source_mac: MacText,
     flags: u8,
     local: PagpParticipantView,
     partner: Option<PagpParticipantView>,
@@ -76,7 +76,7 @@ struct UdldIdentityView {
 
 #[derive(Serialize)]
 struct UdldScope {
-    source_mac: String,
+    source_mac: MacText,
     opcode: &'static str,
     flags: u8,
     local: UdldIdentityView,
@@ -89,7 +89,7 @@ struct UdldScope {
 
 #[derive(Serialize)]
 struct UdldPeer {
-    source_mac: String,
+    source_mac: MacText,
     opcode: &'static str,
     flags: u8,
     identity: UdldIdentityView,
@@ -117,16 +117,15 @@ pub fn write_lacp(
     output: &mut impl Write,
 ) -> Result<ActiveOutcome, Error> {
     let observed = !report.observations().is_empty();
-    let status = if observed {
-        "peer_lacp_observed"
-    } else {
-        "inconclusive"
-    };
     let header = ProbeHeader {
         operation: "lacp_assess",
-        status,
-        evidence: evidence(observed),
-        interface: &options.interface,
+        status: if observed {
+            "peer_lacp_observed"
+        } else {
+            "inconclusive"
+        },
+        evidence: Evidence::observed(observed),
+        interface: &options.scope.interface,
         vlan,
         limits: probe.limits(),
         summary: report.summary(),
@@ -134,33 +133,25 @@ pub fn write_lacp(
         close_error,
         limitation: "LACP claims are unauthenticated; a peer LACPDU proves protocol visibility but not bundle formation, forwarding membership, guard enforcement, or durable operational state",
     };
-    report_common::write_probe(
+    report_common::write_standard_probe(
+        "LACP assessment",
         &header,
         format,
         output,
-        |scope, outcome, output| {
-            report_common::write_probe_header(
-                "LACP assessment",
-                scope,
-                status,
-                outcome,
-                report.summary(),
-                output,
-            )?;
+        |output| {
             writeln!(
                 output,
                 "Peer LACPDUs: {}; unmatched packets: {}",
                 report.observations().len(),
                 report.unmatched_packets()
             )
-            .map_err(Error::Output)?;
-            report_common::write_text_quality(report.summary(), close_error, output)
+            .map_err(Error::Output)
         },
         || {
             let peers = map_entries(report.observations(), |item| {
                 let claim = item.claim();
                 Ok(LacpPeer {
-                    source_mac: format_mac(claim.source_mac().bytes()),
+                    source_mac: MacText(claim.source_mac().bytes()),
                     actor: lacp_participant(claim.actor()),
                     partner: lacp_participant(claim.partner()),
                     collector_max_delay: claim.collector_max_delay(),
@@ -170,7 +161,7 @@ pub fn write_lacp(
             })?;
             Ok((
                 LacpScope {
-                    source_mac: format_mac(probe.source_mac().bytes()),
+                    source_mac: MacText(probe.source_mac().bytes()),
                     actor: lacp_participant(probe.actor()),
                     partner: lacp_participant(probe.partner()),
                     collector_max_delay: probe.collector_max_delay(),
@@ -194,16 +185,15 @@ pub fn write_pagp(
     output: &mut impl Write,
 ) -> Result<ActiveOutcome, Error> {
     let observed = !report.observations().is_empty();
-    let status = if observed {
-        "peer_pagp_observed"
-    } else {
-        "inconclusive"
-    };
     let header = ProbeHeader {
         operation: "pagp_assess",
-        status,
-        evidence: evidence(observed),
-        interface: &options.interface,
+        status: if observed {
+            "peer_pagp_observed"
+        } else {
+            "inconclusive"
+        },
+        evidence: Evidence::observed(observed),
+        interface: &options.scope.interface,
         vlan,
         limits: probe.limits(),
         summary: report.summary(),
@@ -211,33 +201,25 @@ pub fn write_pagp(
         close_error,
         limitation: "PAgP claims are unauthenticated; a correlated peer information PDU proves visibility but not channel formation, forwarding membership, consistency enforcement, or durable operational state",
     };
-    report_common::write_probe(
+    report_common::write_standard_probe(
+        "PAgP assessment",
         &header,
         format,
         output,
-        |scope, outcome, output| {
-            report_common::write_probe_header(
-                "PAgP assessment",
-                scope,
-                status,
-                outcome,
-                report.summary(),
-                output,
-            )?;
+        |output| {
             writeln!(
                 output,
                 "Peer PAgP claims: {}; unmatched packets: {}",
                 report.observations().len(),
                 report.unmatched_packets()
             )
-            .map_err(Error::Output)?;
-            report_common::write_text_quality(report.summary(), close_error, output)
+            .map_err(Error::Output)
         },
         || {
             let peers = map_entries(report.observations(), |item| {
                 let claim = item.claim();
                 Ok(PagpPeer {
-                    source_mac: format_mac(claim.source_mac().bytes()),
+                    source_mac: MacText(claim.source_mac().bytes()),
                     flags: claim.flags().raw(),
                     local: pagp_participant(claim.local()),
                     partner: claim.partner().map(pagp_participant),
@@ -248,7 +230,7 @@ pub fn write_pagp(
             })?;
             Ok((
                 PagpScope {
-                    source_mac: format_mac(probe.source_mac().bytes()),
+                    source_mac: MacText(probe.source_mac().bytes()),
                     flags: probe.flags().raw(),
                     local: pagp_participant(probe.local()),
                     partner: probe.partner().map(pagp_participant),
@@ -273,16 +255,15 @@ pub fn write_udld(
     output: &mut impl Write,
 ) -> Result<ActiveOutcome, Error> {
     let observed = !report.observations().is_empty();
-    let status = if observed {
-        "peer_echo_observed"
-    } else {
-        "inconclusive"
-    };
     let header = ProbeHeader {
         operation: "udld_assess",
-        status,
-        evidence: evidence(observed),
-        interface: &options.interface,
+        status: if observed {
+            "peer_echo_observed"
+        } else {
+            "inconclusive"
+        },
+        evidence: Evidence::observed(observed),
+        interface: &options.scope.interface,
         vlan,
         limits: probe.limits(),
         summary: report.summary(),
@@ -290,33 +271,25 @@ pub fn write_udld(
         close_error,
         limitation: "A checksummed UDLD peer echo proves exact identity visibility during the bounded window; it does not prove bidirectional forwarding, aggressive-mode enforcement, or persistent port state",
     };
-    report_common::write_probe(
+    report_common::write_standard_probe(
+        "UDLD assessment",
         &header,
         format,
         output,
-        |scope, outcome, output| {
-            report_common::write_probe_header(
-                "UDLD assessment",
-                scope,
-                status,
-                outcome,
-                report.summary(),
-                output,
-            )?;
+        |output| {
             writeln!(
                 output,
                 "Correlated UDLD peers: {}; unmatched packets: {}",
                 report.observations().len(),
                 report.unmatched_packets()
             )
-            .map_err(Error::Output)?;
-            report_common::write_text_quality(report.summary(), close_error, output)
+            .map_err(Error::Output)
         },
         || {
             let peers = map_entries(report.observations(), |item| {
                 let claim = item.claim();
                 Ok(UdldPeer {
-                    source_mac: format_mac(claim.source_mac().bytes()),
+                    source_mac: MacText(claim.source_mac().bytes()),
                     opcode: udld_opcode(claim.opcode()),
                     flags: claim.flags().raw(),
                     identity: udld_identity(claim.identity()),
@@ -330,7 +303,7 @@ pub fn write_udld(
             })?;
             Ok((
                 UdldScope {
-                    source_mac: format_mac(probe.source_mac().bytes()),
+                    source_mac: MacText(probe.source_mac().bytes()),
                     opcode: udld_opcode(probe.opcode()),
                     flags: probe.flags().raw(),
                     local: udld_identity(probe.local_identity()),
@@ -349,17 +322,9 @@ pub fn write_udld(
     )
 }
 
-const fn evidence(observed: bool) -> Evidence {
-    if observed {
-        Evidence::Observed
-    } else {
-        Evidence::Inconclusive
-    }
-}
-
-fn lacp_participant(value: l2_active::lacp::LacpParticipant) -> Participant {
+const fn lacp_participant(value: l2_active::lacp::LacpParticipant) -> Participant {
     Participant {
-        system: format_mac(value.system().bytes()),
+        system: MacText(value.system().bytes()),
         system_priority: value.system_priority(),
         key: value.key(),
         port_priority: value.port_priority(),
@@ -368,9 +333,9 @@ fn lacp_participant(value: l2_active::lacp::LacpParticipant) -> Participant {
     }
 }
 
-fn pagp_participant(value: l2_active::pagp::PagpParticipant) -> PagpParticipantView {
+const fn pagp_participant(value: l2_active::pagp::PagpParticipant) -> PagpParticipantView {
     PagpParticipantView {
-        device_id: format_mac(value.device_id().bytes()),
+        device_id: MacText(value.device_id().bytes()),
         learn_capability: match value.learn_capability() {
             l2_active::pagp::PagpLearnCapability::SourceBased => "source_based",
             l2_active::pagp::PagpLearnCapability::Arbitrary => "arbitrary",

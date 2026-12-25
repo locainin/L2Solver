@@ -1,14 +1,13 @@
 //! Encapsulation CLI arguments for Cisco ISL and VXLAN assessments
 
-use std::net::Ipv4Addr;
+use std::{net::Ipv4Addr, num::NonZeroU16};
 
 use clap::{Args, Subcommand};
-use l2_active_linux::InterfaceSelector;
 use l2_core::MacAddress;
 
 use super::{
-    parsers::{interface_selector, ipv4_address, mac_address, vxlan_mobility_source},
-    root::SessionArgs,
+    parsers::{ipv4_address, mac_address, nonzero_u16_range, vxlan_mobility_source},
+    root::InterfaceSessionArgs,
 };
 use crate::observer_arguments::ObserveArgs;
 
@@ -24,9 +23,9 @@ pub enum IslCommand {
 /// Explicit Cisco ISL envelope scope and disruption acknowledgements
 #[derive(Clone, Debug, Eq, Args, PartialEq)]
 pub struct IslCanaryArgs {
-    /// Dedicated physical interface connected to the assessed trunk
-    #[arg(long, value_name = "INTERFACE", value_parser = interface_selector)]
-    pub interface: InterfaceSelector,
+    /// Dedicated physical interface and finite observation budgets
+    #[command(flatten)]
+    pub scope: InterfaceSessionArgs,
 
     /// Inner Ethernet destination controlled by the assessment operator
     #[arg(long, value_name = "MAC", value_parser = mac_address)]
@@ -41,8 +40,8 @@ pub struct IslCanaryArgs {
     pub priority: u8,
 
     /// Nonzero ISL source-port index claim
-    #[arg(long, value_name = "PORT", value_parser = clap::value_parser!(u16).range(1..))]
-    pub port_index: u16,
+    #[arg(long, value_name = "PORT", value_parser = nonzero_u16_range::<1, { u16::MAX }>)]
+    pub port_index: NonZeroU16,
 
     /// Acknowledge that an ISL envelope will be transmitted on the selected interface
     #[arg(long, required = true, action = clap::ArgAction::SetTrue)]
@@ -51,17 +50,13 @@ pub struct IslCanaryArgs {
     /// Assert that the selected interface is dedicated to this assessment
     #[arg(long, required = true, action = clap::ArgAction::SetTrue)]
     pub dedicated_interface: bool,
-
-    /// Shared helper selection and finite observation budgets
-    #[command(flatten)]
-    pub session: SessionArgs,
 }
 
 /// Supported authenticated VXLAN data-plane operations
 #[derive(Clone, Debug, Eq, PartialEq, Subcommand)]
 pub enum VxlanCommand {
     /// Send one canary or a two-through-eight-step MAC-mobility sequence
-    Assess(VxlanAssessArgs),
+    Assess(Box<VxlanAssessArgs>),
 }
 
 /// One additional locally assigned virtual VTEP used by a mobility sequence
@@ -88,9 +83,9 @@ impl VxlanMobilitySource {
 /// Explicit VTEP, VNI, inner identities, and consent for one bounded assessment
 #[derive(Clone, Debug, Eq, Args, PartialEq)]
 pub struct VxlanAssessArgs {
-    /// Dedicated non-VLAN interface carrying the VXLAN frames
-    #[arg(long, value_name = "INTERFACE", value_parser = interface_selector)]
-    pub interface: InterfaceSelector,
+    /// Dedicated non-VLAN interface and finite observation budgets
+    #[command(flatten)]
+    pub scope: InterfaceSessionArgs,
 
     /// IPv4 address assigned to the selected interface and used by the first step
     #[arg(long, value_name = "IPV4", value_parser = ipv4_address)]
@@ -131,8 +126,4 @@ pub struct VxlanAssessArgs {
     /// Assert that the selected interface and all named VTEPs are controlled for this assessment
     #[arg(long, required = true, action = clap::ArgAction::SetTrue)]
     pub dedicated_interface: bool,
-
-    /// Shared helper selection and finite observation budgets
-    #[command(flatten)]
-    pub session: SessionArgs,
 }

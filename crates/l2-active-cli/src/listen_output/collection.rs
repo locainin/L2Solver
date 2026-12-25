@@ -79,7 +79,7 @@ impl<'a> Context<'a> {
         close_error: Option<&'a io::Error>,
     ) -> Self {
         Self {
-            interface: &options.interface,
+            interface: &options.scope.interface,
             vlan,
             limits,
             close_error,

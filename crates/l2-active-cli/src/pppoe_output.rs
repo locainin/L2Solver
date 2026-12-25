@@ -62,7 +62,7 @@ pub fn write(
         operation: "pppoe_discover",
         status,
         evidence,
-        interface: &options.interface,
+        interface: &options.scope.interface,
         vlan,
         limits: probe.limits(),
         summary: report.summary(),

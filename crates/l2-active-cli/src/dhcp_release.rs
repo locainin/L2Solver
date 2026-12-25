@@ -1,112 +1,59 @@
 //! Execute one explicitly scoped `DHCPRELEASE` lease-control assessment
 
-use std::{
-    io::{self, Write},
-    sync::atomic::AtomicBool,
-};
-
+#[cfg(target_os = "linux")]
 use serde::Serialize;
 
+use crate::{DhcpReleaseArgs, runner::define_interface_probe};
+#[cfg(target_os = "linux")]
 use crate::{
-    ActiveOutcome, DhcpReleaseArgs, Error, MacText, OutputFormat,
+    Error, MacText,
     preflight::require_acknowledgements,
     report_common::{self, Evidence, ProbeHeader, SendMode},
-    runner::{InterfaceProbe, run_interface_probe},
 };
 
+#[cfg(target_os = "linux")]
 const LIMITATION: &str = "Kernel send acceptance proves only that the exact DHCPRELEASE entered the selected interface; DHCP does not acknowledge RELEASE, so server-side lease removal must be verified independently";
 
-pub fn run(
-    options: &DhcpReleaseArgs,
-    format: OutputFormat,
-    cancelled: &AtomicBool,
-    output: &mut impl Write,
-) -> Result<ActiveOutcome, Error> {
-    run_interface_probe(&DhcpReleaseRunner(options), format, cancelled, output)
-}
-
-struct DhcpReleaseRunner<'a>(&'a DhcpReleaseArgs);
-
-impl InterfaceProbe for DhcpReleaseRunner<'_> {
-    fn operation(&self) -> &'static str {
-        "dhcp_release"
-    }
-    fn interface(&self) -> &l2_active_linux::InterfaceSelector {
-        &self.0.interface
-    }
-    #[cfg(target_os = "linux")]
-    type Plan = l2_active::dhcp::DhcpReleaseProbe;
-    #[cfg(target_os = "linux")]
-    type Report = l2_active::RunSummary;
-    #[cfg(target_os = "linux")]
-    fn session(&self) -> &crate::SessionArgs {
-        &self.0.session
-    }
-    #[cfg(target_os = "linux")]
-    fn prepare(
-        &self,
-        info: &l2_active_linux::InterfaceInfo,
-        limits: l2_active::Limits,
-    ) -> Result<Self::Plan, Error> {
+define_interface_probe! {
+    run: run,
+    runner: DhcpReleaseRunner,
+    args: DhcpReleaseArgs,
+    operation: "dhcp_release",
+    plan: l2_active::dhcp::DhcpReleaseProbe,
+    report: l2_active::RunSummary,
+    prepare: |options, info, limits| {
         require_acknowledgements(
-            self.0.allow_lease_release,
-            self.0.dedicated_interface,
+            options.allow_lease_release,
+            options.dedicated_interface,
             "DHCPRELEASE",
         )?;
         // The route check simultaneously proves that the selected client address is assigned
         // and that the server is directly reachable through this interface
         let client_ip =
-            l2_active_linux::select_arp_source(info, Some(self.0.client_ip), self.0.server_ip)
+            l2_active_linux::select_arp_source(info, Some(options.client_ip), options.server_ip)
                 .map_err(Error::Scope)?;
         let source_mac = l2_core::MacAddress::new(info.mac()).map_err(Error::Address)?;
         l2_active::dhcp::DhcpReleaseProbe::new(
             source_mac,
             client_ip,
-            self.0.server_mac,
-            self.0.server_ip,
+            options.server_mac,
+            options.server_ip,
             crate::dhcp_probe::transaction()?,
             limits,
         )
-        .map_err(|error| Error::Encoding(io::Error::other(error)))
-    }
-    #[cfg(target_os = "linux")]
-    fn open(
-        &self,
-        helper: &std::path::Path,
-        info: &l2_active_linux::InterfaceInfo,
-        plan: &Self::Plan,
-        deadline: std::time::Instant,
-        cancelled: &AtomicBool,
-    ) -> io::Result<l2_active_linux::HelperLink> {
+        .map_err(Error::encoding)
+    },
+    open: |options, helper, info, plan, deadline, cancelled| {
         l2_active_linux::HelperLink::open_dhcp_release(
             helper,
-            &self.0.interface,
+            &options.scope.interface,
             info,
             plan,
             deadline,
             cancelled,
         )
-    }
-    #[cfg(target_os = "linux")]
-    fn collect(
-        &self,
-        plan: &Self::Plan,
-        link: &mut l2_active_linux::HelperLink,
-        cancelled: &AtomicBool,
-        deadline: std::time::Instant,
-    ) -> Result<Self::Report, l2_active::RunError> {
-        plan.run_until(link, cancelled, deadline)
-    }
-    #[cfg(target_os = "linux")]
-    fn write(
-        &self,
-        info: &l2_active_linux::InterfaceInfo,
-        plan: &Self::Plan,
-        report: &Self::Report,
-        close_error: Option<&io::Error>,
-        format: OutputFormat,
-        output: &mut impl Write,
-    ) -> Result<ActiveOutcome, Error> {
+    },
+    write: |options, info, plan, report, close_error, format, output| {
         let submitted = report.sent_packets() == 1 && !report_common::has_errors(report);
         let status = if submitted {
             "release_submitted"
@@ -116,12 +63,8 @@ impl InterfaceProbe for DhcpReleaseRunner<'_> {
         let header = ProbeHeader {
             operation: "dhcp_release",
             status,
-            evidence: if submitted {
-                Evidence::Observed
-            } else {
-                Evidence::Inconclusive
-            },
-            interface: &self.0.interface,
+            evidence: Evidence::observed(submitted),
+            interface: &options.scope.interface,
             vlan: info.vlan(),
             limits: plan.limits(),
             summary: report,
@@ -129,19 +72,12 @@ impl InterfaceProbe for DhcpReleaseRunner<'_> {
             close_error,
             limitation: LIMITATION,
         };
-        report_common::write_probe(
+        report_common::write_standard_probe(
+            "DHCP release",
             &header,
             format,
             output,
-            |scope, outcome, output| {
-                report_common::write_probe_header(
-                    "DHCP release",
-                    scope,
-                    status,
-                    outcome,
-                    report,
-                    output,
-                )?;
+            |output| {
                 writeln!(
                     output,
                     "Client: {}  server: {} ({})",
@@ -149,8 +85,7 @@ impl InterfaceProbe for DhcpReleaseRunner<'_> {
                     plan.server_ip(),
                     MacText(plan.server_mac().bytes()),
                 )
-                .map_err(Error::Output)?;
-                report_common::write_text_quality(report, close_error, output)
+                .map_err(Error::Output)
             },
             || {
                 Ok((
@@ -165,9 +100,10 @@ impl InterfaceProbe for DhcpReleaseRunner<'_> {
                 ))
             },
         )
-    }
+    },
 }
 
+#[cfg(target_os = "linux")]
 #[derive(Serialize)]
 struct Scope {
     client_ip: std::net::Ipv4Addr,
@@ -175,17 +111,19 @@ struct Scope {
     server_mac: MacText,
 }
 
+#[cfg(target_os = "linux")]
 #[derive(Serialize)]
 struct Body {
     server_acknowledgement: bool,
 }
 
-#[cfg(test)]
+#[cfg(all(test, target_os = "linux"))]
 mod tests {
     use super::*;
+    use crate::ActiveOutcome;
     use l2_active::{Limits, PreSendUsage, dhcp::DhcpReleaseProbe};
     use l2_core::MacAddress;
-    use std::{net::Ipv4Addr, num::NonZeroU32, time::Duration};
+    use std::{io, net::Ipv4Addr, num::NonZeroU32, sync::atomic::AtomicBool, time::Duration};
 
     #[test]
     fn send_only_release_completes_when_accepted_and_stays_inconclusive_when_unsent()

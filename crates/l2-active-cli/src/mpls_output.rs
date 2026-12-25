@@ -66,37 +66,33 @@ struct Details {
 }
 
 #[derive(Serialize)]
-struct UdpProbeDetails<'a> {
+struct ProbeDetails<'a, P> {
     labels: &'a [u32],
     source_ip: std::net::Ipv4Addr,
     destination_ip: std::net::Ipv4Addr,
-    source_port: u16,
-    destination_port: u16,
+    #[serde(flatten)]
+    payload: P,
     destination_mac: MacText,
     unrelated_packets: u32,
 }
 
 #[derive(Serialize)]
-struct TcpProbeDetails<'a> {
-    labels: &'a [u32],
-    source_ip: std::net::Ipv4Addr,
-    destination_ip: std::net::Ipv4Addr,
+struct UdpPayload {
+    source_port: u16,
+    destination_port: u16,
+}
+
+#[derive(Serialize)]
+struct TcpPayload {
     source_port: u16,
     destination_port: u16,
     sequence: u32,
-    destination_mac: MacText,
-    unrelated_packets: u32,
 }
 
 #[derive(Serialize)]
-struct IcmpProbeDetails<'a> {
-    labels: &'a [u32],
-    source_ip: std::net::Ipv4Addr,
-    destination_ip: std::net::Ipv4Addr,
+struct IcmpPayload {
     identifier: u16,
     sequence: u16,
-    destination_mac: MacText,
-    unrelated_packets: u32,
 }
 
 pub fn write(
@@ -155,12 +151,14 @@ pub fn write_probe(
         report,
         "mpls_udp_probe",
         "The probe submits one authenticated UDP canary beneath the selected MPLS stack. Kernel acceptance and MPLS traffic observed during the window do not prove label-switch-path installation, forwarding causality, or remote payload delivery",
-        UdpProbeDetails {
+        ProbeDetails {
             labels: probe.labels(),
             source_ip: probe.source_ip(),
             destination_ip: probe.destination_ip(),
-            source_port: probe.source_port().get(),
-            destination_port: probe.destination_port().get(),
+            payload: UdpPayload {
+                source_port: probe.source_port().get(),
+                destination_port: probe.destination_port().get(),
+            },
             destination_mac: MacText(probe.destination_mac().bytes()),
             unrelated_packets: report.unrelated_packets(),
         },
@@ -181,13 +179,15 @@ pub fn write_tcp_probe(
         report,
         "mpls_tcp_syn_probe",
         "The probe submits one minimal TCP SYN beneath the selected MPLS stack. Kernel acceptance and MPLS traffic observed during the window do not prove label-switch-path installation, forwarding causality, TCP reachability, or remote delivery",
-        TcpProbeDetails {
+        ProbeDetails {
             labels: probe.labels(),
             source_ip: probe.source_ip(),
             destination_ip: probe.destination_ip(),
-            source_port: probe.source_port().get(),
-            destination_port: probe.destination_port().get(),
-            sequence: probe.sequence(),
+            payload: TcpPayload {
+                source_port: probe.source_port().get(),
+                destination_port: probe.destination_port().get(),
+                sequence: probe.sequence(),
+            },
             destination_mac: MacText(probe.destination_mac().bytes()),
             unrelated_packets: report.unrelated_packets(),
         },
@@ -208,12 +208,14 @@ pub fn write_icmp_probe(
         report,
         "mpls_icmp_echo_probe",
         "The probe submits one minimal ICMP Echo Request beneath the selected MPLS stack. Kernel acceptance and MPLS traffic observed during the window do not prove label-switch-path installation, forwarding causality, reachability, or remote delivery",
-        IcmpProbeDetails {
+        ProbeDetails {
             labels: probe.labels(),
             source_ip: probe.source_ip(),
             destination_ip: probe.destination_ip(),
-            identifier: probe.identifier(),
-            sequence: probe.sequence(),
+            payload: IcmpPayload {
+                identifier: probe.identifier(),
+                sequence: probe.sequence(),
+            },
             destination_mac: MacText(probe.destination_mac().bytes()),
             unrelated_packets: report.unrelated_packets(),
         },

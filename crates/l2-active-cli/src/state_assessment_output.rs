@@ -10,14 +10,14 @@ use l2_active_linux::VlanInfo;
 use serde::Serialize;
 
 use crate::{
-    ActiveOutcome, Dhcpv6ShieldArgs, Error, IslCanaryArgs, NeighborOverrideArgs, OutputFormat,
-    RaGuardArgs, TaggedArpArgs, format_mac,
+    ActiveOutcome, Dhcpv6ShieldArgs, Error, IslCanaryArgs, MacText, NeighborOverrideArgs,
+    OutputFormat, RaGuardArgs, TaggedArpArgs,
     report_common::{self, Evidence, ProbeHeader, SendMode},
 };
 
 #[derive(Serialize)]
 struct RaGuardScope {
-    source_mac: String,
+    source_mac: MacText,
     source_ip: std::net::Ipv6Addr,
     prefix: std::net::Ipv6Addr,
     prefix_len: u8,
@@ -34,9 +34,9 @@ struct RaGuardBody {
 
 #[derive(Serialize)]
 struct TaggedArpScope {
-    assessor_mac: String,
-    legitimate_owner_mac: String,
-    target_mac: String,
+    assessor_mac: MacText,
+    legitimate_owner_mac: MacText,
+    target_mac: MacText,
     claimed_ip: std::net::Ipv4Addr,
     target_ip: std::net::Ipv4Addr,
     vlan: u16,
@@ -54,10 +54,10 @@ struct Dhcpv6ShieldScope {
     transaction: [u8; 3],
     client_duid_bytes: usize,
     iaid: u32,
-    server_mac: String,
+    server_mac: MacText,
     server_ip: std::net::Ipv6Addr,
     server_duid_bytes: usize,
-    client_mac: String,
+    client_mac: MacText,
     client_ip: std::net::Ipv6Addr,
     offered_address: std::net::Ipv6Addr,
     preferred_lifetime_seconds: u64,
@@ -71,11 +71,11 @@ struct Dhcpv6ShieldBody {
 
 #[derive(Serialize)]
 struct NeighborOverrideScope {
-    observer_mac: String,
+    observer_mac: MacText,
     observer_ip: std::net::Ipv6Addr,
     target_ip: std::net::Ipv6Addr,
-    claimant_mac: String,
-    legitimate_owner_mac: String,
+    claimant_mac: MacText,
+    legitimate_owner_mac: MacText,
     prefix_len: u8,
 }
 
@@ -87,8 +87,8 @@ struct NeighborOverrideBody {
 
 #[derive(Serialize)]
 struct IslCanaryScope {
-    source_mac: String,
-    destination_mac: String,
+    source_mac: MacText,
+    destination_mac: MacText,
     vlan: u16,
     priority: u8,
     port_index: u16,
@@ -112,20 +112,15 @@ pub fn write_ra_guard(
     output: &mut impl Write,
 ) -> Result<ActiveOutcome, Error> {
     let complete_sequence = summary.sent_packets() == 3;
-    let status = if complete_sequence {
-        "sequence_transmitted"
-    } else {
-        "incomplete"
-    };
     let header = ProbeHeader {
         operation: "ra_guard_assess",
-        status,
-        evidence: if complete_sequence {
-            Evidence::Observed
+        status: if complete_sequence {
+            "sequence_transmitted"
         } else {
-            Evidence::Inconclusive
+            "incomplete"
         },
-        interface: &options.interface,
+        evidence: Evidence::observed(complete_sequence),
+        interface: &options.scope.interface,
         vlan,
         limits: plan.limits(),
         summary,
@@ -133,32 +128,24 @@ pub fn write_ra_guard(
         close_error,
         limitation: "Kernel acceptance confirms only the bounded standard, extension-header, and withdrawal sequence; it does not prove host receipt or RA Guard enforcement without independent device evidence",
     };
-    report_common::write_probe(
+    report_common::write_standard_probe(
+        "RA Guard assessment",
         &header,
         format,
         output,
-        |scope, outcome, output| {
-            report_common::write_probe_header(
-                "RA Guard assessment",
-                scope,
-                status,
-                outcome,
-                summary,
-                output,
-            )?;
+        |output| {
             writeln!(
                 output,
                 "Accepted sequence frames: {}; withdrawal transmitted: {}",
                 summary.sent_packets(),
                 summary.cleanup_transmitted()
             )
-            .map_err(Error::Output)?;
-            report_common::write_text_quality(summary, close_error, output)
+            .map_err(Error::Output)
         },
         || {
             Ok((
                 RaGuardScope {
-                    source_mac: format_mac(plan.source_mac().bytes()),
+                    source_mac: MacText(plan.source_mac().bytes()),
                     source_ip: plan.source_ip(),
                     prefix: plan.prefix(),
                     prefix_len: plan.prefix_len(),
@@ -185,20 +172,15 @@ pub fn write_tagged_arp(
     output: &mut impl Write,
 ) -> Result<ActiveOutcome, Error> {
     let complete_sequence = summary.sent_packets() == 2;
-    let status = if complete_sequence {
-        "sequence_transmitted"
-    } else {
-        "incomplete"
-    };
     let header = ProbeHeader {
         operation: "tagged_arp_assess",
-        status,
-        evidence: if complete_sequence {
-            Evidence::Observed
+        status: if complete_sequence {
+            "sequence_transmitted"
         } else {
-            Evidence::Inconclusive
+            "incomplete"
         },
-        interface: &options.interface,
+        evidence: Evidence::observed(complete_sequence),
+        interface: &options.scope.interface,
         vlan,
         limits: plan.limits(),
         summary,
@@ -206,34 +188,26 @@ pub fn write_tagged_arp(
         close_error,
         limitation: "Kernel acceptance confirms only the directed tagged claim and mandatory restoration sequence; it does not prove neighbor receipt, cache mutation, forwarding impact, or restoration without independent device evidence",
     };
-    report_common::write_probe(
+    report_common::write_standard_probe(
+        "Tagged ARP assessment",
         &header,
         format,
         output,
-        |scope, outcome, output| {
-            report_common::write_probe_header(
-                "Tagged ARP assessment",
-                scope,
-                status,
-                outcome,
-                summary,
-                output,
-            )?;
+        |output| {
             writeln!(
                 output,
                 "Accepted sequence frames: {}; restoration transmitted: {}",
                 summary.sent_packets(),
                 summary.cleanup_transmitted()
             )
-            .map_err(Error::Output)?;
-            report_common::write_text_quality(summary, close_error, output)
+            .map_err(Error::Output)
         },
         || {
             Ok((
                 TaggedArpScope {
-                    assessor_mac: format_mac(plan.assessor_mac().bytes()),
-                    legitimate_owner_mac: format_mac(plan.legitimate_owner_mac().bytes()),
-                    target_mac: format_mac(plan.target_mac().bytes()),
+                    assessor_mac: MacText(plan.assessor_mac().bytes()),
+                    legitimate_owner_mac: MacText(plan.legitimate_owner_mac().bytes()),
+                    target_mac: MacText(plan.target_mac().bytes()),
                     claimed_ip: plan.claimed_ip(),
                     target_ip: plan.target_ip(),
                     vlan: plan.vlan(),
@@ -257,20 +231,15 @@ pub fn write_dhcpv6_shield(
     output: &mut impl Write,
 ) -> Result<ActiveOutcome, Error> {
     let transmitted = summary.sent_packets() == 1;
-    let status = if transmitted {
-        "response_transmitted"
-    } else {
-        "incomplete"
-    };
     let header = ProbeHeader {
         operation: "dhcpv6_shield_assess",
-        status,
-        evidence: if transmitted {
-            Evidence::Observed
+        status: if transmitted {
+            "response_transmitted"
         } else {
-            Evidence::Inconclusive
+            "incomplete"
         },
-        interface: &options.interface,
+        evidence: Evidence::observed(transmitted),
+        interface: &options.scope.interface,
         vlan,
         limits: plan.limits(),
         summary,
@@ -278,22 +247,12 @@ pub fn write_dhcpv6_shield(
         close_error,
         limitation: "Kernel acceptance confirms only one response tied to the selected transaction; it does not prove client receipt, lease installation, DHCPv6 Shield enforcement, or a forwarding change",
     };
-    report_common::write_probe(
+    report_common::write_standard_probe(
+        "DHCPv6 Shield assessment",
         &header,
         format,
         output,
-        |scope, outcome, output| {
-            report_common::write_probe_header(
-                "DHCPv6 Shield assessment",
-                scope,
-                status,
-                outcome,
-                summary,
-                output,
-            )?;
-            writeln!(output, "Response transmitted: {transmitted}").map_err(Error::Output)?;
-            report_common::write_text_quality(summary, close_error, output)
-        },
+        |output| writeln!(output, "Response transmitted: {transmitted}").map_err(Error::Output),
         || {
             Ok((
                 Dhcpv6ShieldScope {
@@ -304,10 +263,10 @@ pub fn write_dhcpv6_shield(
                     transaction: plan.client().transaction(),
                     client_duid_bytes: plan.client().duid().len(),
                     iaid: plan.client().iaid(),
-                    server_mac: format_mac(plan.server_mac().bytes()),
+                    server_mac: MacText(plan.server_mac().bytes()),
                     server_ip: plan.server_ip(),
                     server_duid_bytes: plan.server_duid().len(),
-                    client_mac: format_mac(plan.client_mac().bytes()),
+                    client_mac: MacText(plan.client_mac().bytes()),
                     client_ip: plan.client_ip(),
                     offered_address: plan.offered_address(),
                     preferred_lifetime_seconds: plan.preferred_lifetime().as_secs(),
@@ -331,20 +290,15 @@ pub fn write_neighbor_override(
     output: &mut impl Write,
 ) -> Result<ActiveOutcome, Error> {
     let complete_sequence = summary.sent_packets() == 2;
-    let status = if complete_sequence {
-        "sequence_transmitted"
-    } else {
-        "incomplete"
-    };
     let header = ProbeHeader {
         operation: "neighbor_override_assess",
-        status,
-        evidence: if complete_sequence {
-            Evidence::Observed
+        status: if complete_sequence {
+            "sequence_transmitted"
         } else {
-            Evidence::Inconclusive
+            "incomplete"
         },
-        interface: &options.interface,
+        evidence: Evidence::observed(complete_sequence),
+        interface: &options.scope.interface,
         vlan,
         limits: plan.limits(),
         summary,
@@ -352,36 +306,28 @@ pub fn write_neighbor_override(
         close_error,
         limitation: "Kernel acceptance confirms only the directed override and mandatory restoration sequence; it does not prove neighbor receipt, cache mutation, forwarding impact, or restoration without independent endpoint evidence",
     };
-    report_common::write_probe(
+    report_common::write_standard_probe(
+        "Neighbor override assessment",
         &header,
         format,
         output,
-        |scope, outcome, output| {
-            report_common::write_probe_header(
-                "Neighbor override assessment",
-                scope,
-                status,
-                outcome,
-                summary,
-                output,
-            )?;
+        |output| {
             writeln!(
                 output,
                 "Accepted sequence frames: {}; restoration transmitted: {}",
                 summary.sent_packets(),
                 summary.cleanup_transmitted()
             )
-            .map_err(Error::Output)?;
-            report_common::write_text_quality(summary, close_error, output)
+            .map_err(Error::Output)
         },
         || {
             Ok((
                 NeighborOverrideScope {
-                    observer_mac: format_mac(plan.observer_mac().bytes()),
+                    observer_mac: MacText(plan.observer_mac().bytes()),
                     observer_ip: plan.observer_ip(),
                     target_ip: plan.target_ip(),
-                    claimant_mac: format_mac(plan.claimant_mac().bytes()),
-                    legitimate_owner_mac: format_mac(plan.legitimate_owner_mac().bytes()),
+                    claimant_mac: MacText(plan.claimant_mac().bytes()),
+                    legitimate_owner_mac: MacText(plan.legitimate_owner_mac().bytes()),
                     prefix_len: plan.prefix_len(),
                 },
                 NeighborOverrideBody {
@@ -403,16 +349,11 @@ pub fn write_isl_canary(
     output: &mut impl Write,
 ) -> Result<ActiveOutcome, Error> {
     let observed = report.status() == IslStatus::Observed;
-    let status = if observed { "observed" } else { "no_response" };
     let header = ProbeHeader {
         operation: "isl_canary_assess",
-        status,
-        evidence: if observed {
-            Evidence::Observed
-        } else {
-            Evidence::Inconclusive
-        },
-        interface: &options.interface,
+        status: if observed { "observed" } else { "no_response" },
+        evidence: Evidence::observed(observed),
+        interface: &options.scope.interface,
         vlan,
         limits: plan.limits(),
         summary: report.summary(),
@@ -420,19 +361,12 @@ pub fn write_isl_canary(
         close_error,
         limitation: "The transmitted inner canary is authenticated, but received ISL envelopes are structural peer claims; kernel acceptance and packet visibility do not prove trunk forwarding, VLAN admission, or peer authentication",
     };
-    report_common::write_probe(
+    report_common::write_standard_probe(
+        "ISL canary assessment",
         &header,
         format,
         output,
-        |scope, outcome, output| {
-            report_common::write_probe_header(
-                "ISL canary assessment",
-                scope,
-                status,
-                outcome,
-                report.summary(),
-                output,
-            )?;
+        |output| {
             writeln!(
                 output,
                 "Authenticated canary transmitted: {}; observed ISL envelopes: {}; unmatched packets: {}",
@@ -440,14 +374,13 @@ pub fn write_isl_canary(
                 report.observations().len(),
                 report.unmatched_packets(),
             )
-            .map_err(Error::Output)?;
-            report_common::write_text_quality(report.summary(), close_error, output)
+            .map_err(Error::Output)
         },
         || {
             Ok((
                 IslCanaryScope {
-                    source_mac: format_mac(plan.source_mac().bytes()),
-                    destination_mac: format_mac(plan.destination_mac().bytes()),
+                    source_mac: MacText(plan.source_mac().bytes()),
+                    destination_mac: MacText(plan.destination_mac().bytes()),
                     vlan: plan.vlan_id(),
                     priority: plan.priority(),
                     port_index: plan.port_index().get(),

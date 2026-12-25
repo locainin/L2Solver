@@ -14,7 +14,7 @@ use l2_active_linux::VlanInfo;
 use serde::Serialize;
 
 use super::{
-    ActiveOutcome, DhcpProbeArgs, Error, OutputFormat, format_mac,
+    ActiveOutcome, DhcpProbeArgs, Error, MacText, OutputFormat,
     report_common::{
         self, CapturedFrameView, Evidence, ProbeHeader, SendMode, expected_match_label, map_entries,
     },
@@ -24,7 +24,7 @@ const LIMITATION: &str = "DHCP offers and server identifiers are unauthenticated
 
 #[derive(Serialize)]
 struct Scope<'a> {
-    source_mac: String,
+    source_mac: MacText,
     transaction_id: u32,
     expected_servers: Option<&'a [Ipv4Addr]>,
 }
@@ -34,7 +34,7 @@ struct Offer {
     server_identifier: Ipv4Addr,
     offered_address: Ipv4Addr,
     lease_seconds: u32,
-    source_mac: String,
+    source_mac: MacText,
     source_ip: Ipv4Addr,
     relay_ip: Ipv4Addr,
     udp_checksum_present: bool,
@@ -67,7 +67,7 @@ pub fn write(
             DhcpStatus::UnexpectedServer => Evidence::Findings,
             DhcpStatus::Inconclusive => Evidence::Inconclusive,
         },
-        interface: &options.interface,
+        interface: &options.scope.interface,
         vlan,
         limits: probe.limits(),
         summary: report.summary(),
@@ -75,19 +75,12 @@ pub fn write(
         close_error,
         limitation: LIMITATION,
     };
-    report_common::write_probe(
+    report_common::write_standard_probe(
+        "DHCP probe",
         &header,
         format,
         output,
-        |scope, outcome, output| {
-            report_common::write_probe_header(
-                "DHCP probe",
-                scope,
-                status,
-                outcome,
-                report.summary(),
-                output,
-            )?;
+        |output| {
             for offer in report.observations() {
                 writeln!(
                     output,
@@ -99,7 +92,7 @@ pub fn write(
                 )
                 .map_err(Error::Output)?;
             }
-            report_common::write_text_quality(report.summary(), close_error, output)
+            Ok(())
         },
         || {
             let offers = map_entries(report.observations(), |observation| {
@@ -107,7 +100,7 @@ pub fn write(
                     server_identifier: observation.server_identifier(),
                     offered_address: observation.offered_address(),
                     lease_seconds: observation.lease_seconds(),
-                    source_mac: format_mac(observation.source_mac().bytes()),
+                    source_mac: MacText(observation.source_mac().bytes()),
                     source_ip: observation.source_ip(),
                     relay_ip: observation.relay_ip(),
                     udp_checksum_present: observation.udp_checksum_present(),
@@ -117,7 +110,7 @@ pub fn write(
             })?;
             Ok((
                 Scope {
-                    source_mac: format_mac(probe.source_mac().bytes()),
+                    source_mac: MacText(probe.source_mac().bytes()),
                     transaction_id: probe.transaction().get(),
                     expected_servers: (!options.expected_server.is_empty())
                         .then_some(options.expected_server.as_slice()),

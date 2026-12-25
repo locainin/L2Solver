@@ -74,7 +74,7 @@ pub fn write(
         operation: "vxlan_assess",
         status,
         evidence,
-        interface: &options.interface,
+        interface: &options.scope.interface,
         vlan,
         limits: probe.limits(),
         summary: report.summary(),

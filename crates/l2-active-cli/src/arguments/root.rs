@@ -101,9 +101,9 @@ pub enum ActiveCommand {
         #[command(subcommand)]
         command: Dot1xCommand,
     },
-    /// Observe IPv4 VRRP version 3 advertisements without transmitting
+    /// Observe or actively assess VRRP version 3 advertisements
     Vrrp {
-        /// Select the bounded receive-only operation
+        /// Select observation or a bounded `VRRPv3` advertisement
         #[command(subcommand)]
         command: VrrpCommand,
     },
@@ -133,11 +133,11 @@ pub enum ActiveCommand {
     },
     /// Observe or actively assess MPLS forwarding with authenticated payloads
     Mpls {
-        /// Select the bounded receive-only operation
+        /// Select observation or a bounded active MPLS probe
         #[command(subcommand)]
         command: MplsCommand,
     },
-    /// Observe Cisco ISL encapsulation without transmitting
+    /// Observe or actively assess Cisco ISL encapsulation
     Isl {
         /// Select observation or an authenticated ISL canary assessment
         #[command(subcommand)]
@@ -197,17 +197,10 @@ pub struct SessionArgs {
     pub max_received_bytes: u64,
 }
 
-/// Supported receive-only operations
-#[derive(Clone, Debug, Eq, PartialEq, Subcommand)]
-pub enum ListenCommand {
-    /// Collect bounded observations on a selected interface
-    Observe(ListenArgs),
-}
-
-/// A selected interface and finite receive-only limits
+/// Shared explicit interface and finite observation/operation budgets
 #[derive(Clone, Debug, Eq, Args, PartialEq)]
-pub struct ListenArgs {
-    /// Explicit interface to observe
+pub struct InterfaceSessionArgs {
+    /// Explicit Linux network interface carrying the operation
     #[arg(long, value_name = "INTERFACE", value_parser = interface_selector)]
     pub interface: InterfaceSelector,
 
@@ -216,11 +209,19 @@ pub struct ListenArgs {
     pub session: SessionArgs,
 }
 
+/// A selected interface and finite receive-only limits
+#[derive(Clone, Debug, Eq, Args, PartialEq)]
+pub struct ListenArgs {
+    /// Explicit interface and finite observation budgets
+    #[command(flatten)]
+    pub scope: InterfaceSessionArgs,
+}
+
 /// Supported authenticated two-interface canary operations
 #[derive(Clone, Debug, Eq, PartialEq, Subcommand)]
 pub enum CanaryCommand {
     /// Transmit one signed canary on a source interface and verify receipt on a target interface
-    Assess(CanaryAssessArgs),
+    Assess(Box<CanaryAssessArgs>),
 }
 
 /// Expected isolation behavior between source and receive interfaces

@@ -1,14 +1,16 @@
 //! `DHCPv4` and `DHCPv6` discovery, server-assessment, release, and Shield CLI arguments
 
-use std::net::{Ipv4Addr, Ipv6Addr};
+use std::{
+    net::{Ipv4Addr, Ipv6Addr},
+    num::NonZeroU32,
+};
 
 use clap::{Args, Subcommand, ValueEnum};
-use l2_active_linux::InterfaceSelector;
 use l2_core::MacAddress;
 
 use super::{
-    parsers::{duid, hex_3, interface_selector, ipv4_address, ipv4_literal, mac_address},
-    root::SessionArgs,
+    parsers::{duid, hex_3, ipv4_address, ipv4_literal, mac_address, nonzero_u32_range},
+    root::InterfaceSessionArgs,
 };
 
 /// Supported bounded DHCP operations
@@ -19,11 +21,11 @@ pub enum DhcpCommand {
     /// Send two through sixteen deterministic Discover identities and correlate offers
     Load(DhcpDiscoverLoadArgs),
     /// Serve one explicitly identified client with one fixed Offer and ACK or NAK
-    ServerAssess(DhcpRogueServerArgs),
+    ServerAssess(Box<DhcpRogueServerArgs>),
     /// Send one `DHCPv6` Solicit and collect correlated Advertise responses
     ProbeV6(Dhcpv6ProbeArgs),
     /// Send one exact transaction-correlated `DHCPv6` server response
-    ShieldV6Assess(Dhcpv6ShieldArgs),
+    ShieldV6Assess(Box<Dhcpv6ShieldArgs>),
     /// Send one scoped `DHCPRELEASE` for an explicitly identified lease
     Release(DhcpReleaseArgs),
 }
@@ -31,25 +33,21 @@ pub enum DhcpCommand {
 /// An explicit interface, optional server expectations, and receive limits
 #[derive(Clone, Debug, Eq, Args, PartialEq)]
 pub struct DhcpProbeArgs {
-    /// Explicit interface carrying the discovery request
-    #[arg(long, value_name = "INTERFACE", value_parser = interface_selector)]
-    pub interface: InterfaceSelector,
+    /// Explicit interface and finite observation budgets
+    #[command(flatten)]
+    pub scope: InterfaceSessionArgs,
 
     /// Compare offered server identifiers with this allowlist; repeat for multiple IDs
     #[arg(long, value_name = "IPV4", value_parser = ipv4_address)]
     pub expected_server: Vec<Ipv4Addr>,
-
-    /// Shared helper selection and finite observation budgets
-    #[command(flatten)]
-    pub session: SessionArgs,
 }
 
 /// Finite DHCP Discover sequence with deterministic virtual-client identities
 #[derive(Clone, Debug, Eq, Args, PartialEq)]
 pub struct DhcpDiscoverLoadArgs {
-    /// Dedicated interface carrying the bounded Discover sequence
-    #[arg(long, value_name = "INTERFACE", value_parser = interface_selector)]
-    pub interface: InterfaceSelector,
+    /// Dedicated interface and finite operation budgets
+    #[command(flatten)]
+    pub scope: InterfaceSessionArgs,
 
     /// Exact number of distinct client identities to send
     #[arg(long, value_name = "COUNT", value_parser = clap::value_parser!(u8).range(2..=16))]
@@ -62,10 +60,6 @@ pub struct DhcpDiscoverLoadArgs {
     /// Assert that the selected interface is dedicated to this assessment
     #[arg(long, required = true, action = clap::ArgAction::SetTrue)]
     pub dedicated_interface: bool,
-
-    /// Shared helper selection and finite operation budgets
-    #[command(flatten)]
-    pub session: SessionArgs,
 }
 
 /// Terminal response for one explicitly scoped DHCP server assessment
@@ -80,9 +74,9 @@ pub enum DhcpServerResponse {
 /// One client identity and one fixed lease for a finite DHCP server exchange
 #[derive(Clone, Debug, Eq, Args, PartialEq)]
 pub struct DhcpRogueServerArgs {
-    /// Dedicated interface carrying the isolated server assessment
-    #[arg(long, value_name = "INTERFACE", value_parser = interface_selector)]
-    pub interface: InterfaceSelector,
+    /// Dedicated interface and finite operation budgets
+    #[command(flatten)]
+    pub scope: InterfaceSessionArgs,
 
     /// IPv4 address assigned to the selected server interface
     #[arg(long, value_name = "IPV4", value_parser = ipv4_address)]
@@ -93,8 +87,8 @@ pub struct DhcpRogueServerArgs {
     pub client_mac: MacAddress,
 
     /// Only client transaction identifier admitted by the exchange
-    #[arg(long, value_name = "XID", value_parser = clap::value_parser!(u32).range(1..=i64::from(u32::MAX)))]
-    pub transaction: u32,
+    #[arg(long, value_name = "XID", value_parser = nonzero_u32_range::<1, { u32::MAX }>)]
+    pub transaction: NonZeroU32,
 
     /// Single IPv4 address offered to the authorized client
     #[arg(long, value_name = "IPV4", value_parser = ipv4_address)]
@@ -135,18 +129,14 @@ pub struct DhcpRogueServerArgs {
     /// Assert that the selected interface is dedicated to this assessment
     #[arg(long, required = true, action = clap::ArgAction::SetTrue)]
     pub dedicated_interface: bool,
-
-    /// Shared helper selection and finite operation budgets
-    #[command(flatten)]
-    pub session: SessionArgs,
 }
 
 /// Exact client lease and server identity for one bounded `DHCPRELEASE`
 #[derive(Clone, Debug, Eq, Args, PartialEq)]
 pub struct DhcpReleaseArgs {
-    /// Dedicated interface carrying the identified client lease
-    #[arg(long, value_name = "INTERFACE", value_parser = interface_selector)]
-    pub interface: InterfaceSelector,
+    /// Dedicated interface and finite operation budgets
+    #[command(flatten)]
+    pub scope: InterfaceSessionArgs,
 
     /// IPv4 address currently assigned to the client interface
     #[arg(long, value_name = "IPV4", value_parser = ipv4_address)]
@@ -167,18 +157,14 @@ pub struct DhcpReleaseArgs {
     /// Assert that the selected interface is dedicated to this assessment
     #[arg(long, required = true, action = clap::ArgAction::SetTrue)]
     pub dedicated_interface: bool,
-
-    /// Shared helper selection and finite operation budgets
-    #[command(flatten)]
-    pub session: SessionArgs,
 }
 
 /// Link-local `DHCPv6` discovery arguments
 #[derive(Clone, Debug, Eq, Args, PartialEq)]
 pub struct Dhcpv6ProbeArgs {
-    /// Explicit interface carrying the `DHCPv6` Solicit
-    #[arg(long, value_name = "INTERFACE", value_parser = interface_selector)]
-    pub interface: InterfaceSelector,
+    /// Explicit interface and finite observation budgets
+    #[command(flatten)]
+    pub scope: InterfaceSessionArgs,
 
     /// Select a specific link-local IPv6 source when multiple exist
     #[arg(long, value_name = "IPV6")]
@@ -187,10 +173,6 @@ pub struct Dhcpv6ProbeArgs {
     /// Compare responding `DHCPv6` server MAC addresses with this allowlist; repeat for multiple
     #[arg(long, value_name = "MAC", value_parser = mac_address)]
     pub expected_server: Vec<MacAddress>,
-
-    /// Shared helper selection and finite observation budgets
-    #[command(flatten)]
-    pub session: SessionArgs,
 }
 
 /// `DHCPv6` server response used for a Shield assessment
@@ -217,9 +199,9 @@ impl Dhcpv6Duid {
 /// One exact transaction-correlated `DHCPv6` Shield assessment response
 #[derive(Clone, Debug, Eq, Args, PartialEq)]
 pub struct Dhcpv6ShieldArgs {
-    /// Dedicated interface acting as the controlled `DHCPv6` server endpoint
-    #[arg(long, value_name = "INTERFACE", value_parser = interface_selector)]
-    pub interface: InterfaceSelector,
+    /// Dedicated interface and finite operation budgets
+    #[command(flatten)]
+    pub scope: InterfaceSessionArgs,
 
     /// Standards-shaped response type
     #[arg(long, value_enum)]
@@ -272,8 +254,4 @@ pub struct Dhcpv6ShieldArgs {
     /// Assert that the selected interface is dedicated to this assessment
     #[arg(long, required = true, action = clap::ArgAction::SetTrue)]
     pub dedicated_interface: bool,
-
-    /// Shared helper selection and finite operation budgets
-    #[command(flatten)]
-    pub session: SessionArgs,
 }

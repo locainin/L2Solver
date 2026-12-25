@@ -209,7 +209,9 @@ where
     Fut: Future<Output = Result<WirelessInventory, DiscoveryError>>,
 {
     // A dedicated thread also permits the synchronous API inside another Tokio runtime
-    let deadline = Instant::now() + timeout;
+    let deadline = Instant::now().checked_add(timeout).ok_or_else(|| {
+        QueryFailure::Runtime(io::Error::other("wireless query deadline overflow"))
+    })?;
     thread::scope(|scope| {
         let worker = thread::Builder::new()
             .name("wireless-inventory".into())

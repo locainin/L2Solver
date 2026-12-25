@@ -63,7 +63,7 @@ pub fn write(
         operation: "mka_posture",
         status: if observed { "observed" } else { "no_posture" },
         evidence: Evidence::observed(observed),
-        interface: &options.interface,
+        interface: &options.scope.interface,
         vlan,
         limits: probe.limits(),
         summary: report.summary(),

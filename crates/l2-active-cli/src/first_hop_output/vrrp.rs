@@ -6,13 +6,13 @@ use l2_active::first_hop::vrrp::{VrrpEvidence, VrrpMalformed, VrrpReport};
 use serde::Serialize;
 
 use super::Context;
-use crate::{ActiveOutcome, Error, OutputFormat, format_mac};
+use crate::{ActiveOutcome, Error, MacText, OutputFormat};
 
 #[derive(Serialize)]
 #[serde(tag = "disposition", rename_all = "snake_case")]
 enum Claim {
     Advertisement {
-        source_mac: String,
+        source_mac: MacText,
         source_ip: Ipv4Addr,
         vrid: u8,
         priority: u8,
@@ -64,7 +64,7 @@ pub fn write(
                     .map_err(|_| Error::Allocation)?;
                 retained.extend(addresses);
                 Claim::Advertisement {
-                    source_mac: format_mac(claim.source_mac().bytes()),
+                    source_mac: MacText(claim.source_mac().bytes()),
                     source_ip: claim.source_ip(),
                     vrid: claim.vrid().get(),
                     priority: claim.priority(),

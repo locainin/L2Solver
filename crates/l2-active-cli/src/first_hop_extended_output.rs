@@ -11,14 +11,15 @@ use l2_active_linux::VlanInfo;
 use serde::Serialize;
 
 use crate::{
-    ActiveOutcome, Error, GlbpAdvertiseArgs, HsrpAdvertiseArgs, OutputFormat, VrrpAdvertiseArgs,
-    format_mac,
-    report_common::{self, Evidence, ProbeHeader, SendMode},
+    ActiveOutcome, Error, GlbpAdvertiseArgs, HsrpAdvertiseArgs, MacText, OutputFormat,
+    VrrpAdvertiseArgs,
+    first_hop_output::hsrp,
+    report_common::{self, Evidence, ProbeHeader, SendMode, map_entries},
 };
 
 #[derive(Serialize)]
 struct HsrpScope {
-    source_mac: String,
+    source_mac: MacText,
     source_ip: std::net::Ipv4Addr,
     virtual_ip: std::net::Ipv4Addr,
     group: u8,
@@ -57,8 +58,8 @@ pub fn write_hsrp(
         } else {
             "inconclusive"
         },
-        evidence: evidence(observed),
-        interface: &options.interface,
+        evidence: Evidence::observed(observed),
+        interface: &options.scope.interface,
         vlan,
         limits: probe.limits(),
         summary: report.summary(),
@@ -66,37 +67,29 @@ pub fn write_hsrp(
         close_error,
         limitation: "HSRPv1 messages and authentication fields are unauthenticated claims; peer traffic proves protocol visibility but not election ownership, forwarding, or a durable state transition",
     };
-    report_common::write_probe(
+    report_common::write_standard_probe(
+        "HSRP advertisement assessment",
         &header,
         format,
         output,
-        |scope, outcome, output| {
-            report_common::write_probe_header(
-                "HSRP advertisement assessment",
-                scope,
-                header.status,
-                outcome,
-                report.summary(),
-                output,
-            )?;
+        |output| {
             writeln!(
                 output,
                 "Peer advertisements: {peers}; malformed candidates: {malformed}"
             )
-            .map_err(Error::Output)?;
-            report_common::write_text_quality(report.summary(), close_error, output)
+            .map_err(Error::Output)
         },
         || {
             let profile = probe.profile();
             Ok((
                 HsrpScope {
-                    source_mac: format_mac(probe.source_mac().bytes()),
+                    source_mac: MacText(probe.source_mac().bytes()),
                     source_ip: probe.source_ip(),
                     virtual_ip: profile.virtual_ip(),
                     group: profile.group(),
                     priority: profile.priority(),
-                    opcode: hsrp_opcode(profile.opcode()),
-                    state: hsrp_state(profile.state()),
+                    opcode: hsrp::opcode(profile.opcode()),
+                    state: hsrp::state(profile.state()),
                 },
                 HsrpBody {
                     peer_advertisements: peers,
@@ -113,7 +106,7 @@ struct VrrpScope {
     family: &'static str,
     source_ip: IpAddr,
     virtual_addresses: Vec<IpAddr>,
-    virtual_source_mac: String,
+    virtual_source_mac: MacText,
     vrid: u8,
     priority: u8,
     interval_centiseconds: u16,
@@ -141,8 +134,8 @@ pub fn write_vrrp(
         } else {
             "inconclusive"
         },
-        evidence: evidence(observed),
-        interface: &options.interface,
+        evidence: Evidence::observed(observed),
+        interface: &options.scope.interface,
         vlan,
         limits: probe.limits(),
         summary: report.summary(),
@@ -150,43 +143,33 @@ pub fn write_vrrp(
         close_error,
         limitation: "VRRPv3 advertisements are unauthenticated; a checksum-valid peer response proves protocol visibility but not master election, failover, forwarding ownership, or durable state",
     };
-    report_common::write_probe(
+    report_common::write_standard_probe(
+        "VRRPv3 advertisement assessment",
         &header,
         format,
         output,
-        |scope, outcome, output| {
-            report_common::write_probe_header(
-                "VRRPv3 advertisement assessment",
-                scope,
-                header.status,
-                outcome,
-                report.summary(),
-                output,
-            )?;
+        |output| {
             writeln!(
                 output,
                 "Peer advertisements: {}",
                 report.peer_advertisements()
             )
-            .map_err(Error::Output)?;
-            report_common::write_text_quality(report.summary(), close_error, output)
+            .map_err(Error::Output)
         },
         || {
             let (family, source_ip, virtual_addresses) =
                 if let Some((source, addresses)) = probe.ipv4_scope() {
-                    let mut mapped = Vec::new();
-                    mapped
-                        .try_reserve_exact(addresses.len())
-                        .map_err(|_| Error::Allocation)?;
-                    mapped.extend(addresses.iter().copied().map(IpAddr::V4));
-                    ("ipv4", IpAddr::V4(source), mapped)
+                    (
+                        "ipv4",
+                        IpAddr::V4(source),
+                        map_entries(addresses, |&addr| Ok(IpAddr::V4(addr)))?,
+                    )
                 } else if let Some((source, addresses)) = probe.ipv6_scope() {
-                    let mut mapped = Vec::new();
-                    mapped
-                        .try_reserve_exact(addresses.len())
-                        .map_err(|_| Error::Allocation)?;
-                    mapped.extend(addresses.iter().copied().map(IpAddr::V6));
-                    ("ipv6", IpAddr::V6(source), mapped)
+                    (
+                        "ipv6",
+                        IpAddr::V6(source),
+                        map_entries(addresses, |&addr| Ok(IpAddr::V6(addr)))?,
+                    )
                 } else {
                     return Err(Error::Encoding(io::Error::other(
                         "VRRPv3 probe has no address family",
@@ -197,7 +180,7 @@ pub fn write_vrrp(
                     family,
                     source_ip,
                     virtual_addresses,
-                    virtual_source_mac: format_mac(probe.source_mac().bytes()),
+                    virtual_source_mac: MacText(probe.source_mac().bytes()),
                     vrid: probe.vrid().get(),
                     priority: probe.priority(),
                     interval_centiseconds: probe.interval_centiseconds().get(),
@@ -219,10 +202,10 @@ struct GlbpScope {
 
 #[derive(Serialize)]
 struct GlbpClaimView {
-    source_mac: String,
+    source_mac: MacText,
     source_ip: std::net::Ipv4Addr,
     group: u16,
-    owner_id: String,
+    owner_id: MacText,
     state: &'static str,
     priority: u8,
     virtual_ip: std::net::Ipv4Addr,
@@ -238,7 +221,7 @@ pub fn write_glbp_monitor(
     format: OutputFormat,
     output: &mut impl Write,
 ) -> Result<ActiveOutcome, Error> {
-    let observations = report_common::map_entries(report.observations(), |item| {
+    let observations = map_entries(report.observations(), |item| {
         context.observation(item.frame(), glbp_claim(item.claim()))
     })?;
     let decoded = observations.len();
@@ -260,7 +243,7 @@ pub fn write_glbp_monitor(
 
 #[derive(Serialize)]
 struct GlbpProbeScope {
-    source_mac: String,
+    source_mac: MacText,
     source_ip: std::net::Ipv4Addr,
     group: u16,
     virtual_ip: std::net::Ipv4Addr,
@@ -292,8 +275,8 @@ pub fn write_glbp_probe(
         } else {
             "inconclusive"
         },
-        evidence: evidence(observed),
-        interface: &options.interface,
+        evidence: Evidence::observed(observed),
+        interface: &options.scope.interface,
         vlan,
         limits: probe.limits(),
         summary: report.summary(),
@@ -301,19 +284,12 @@ pub fn write_glbp_probe(
         close_error,
         limitation: "GLBP Hello messages are unauthenticated unless a separately configured authentication scheme is verified; a peer Hello proves protocol visibility but not preemption, AVG ownership, forwarder assignment, or forwarding",
     };
-    report_common::write_probe(
+    report_common::write_standard_probe(
+        "GLBP advertisement assessment",
         &header,
         format,
         output,
-        |scope, outcome, output| {
-            report_common::write_probe_header(
-                "GLBP advertisement assessment",
-                scope,
-                header.status,
-                outcome,
-                report.summary(),
-                output,
-            )?;
+        |output| {
             writeln!(
                 output,
                 "Peer Hellos: {}; malformed packets: {}; unmatched packets: {}",
@@ -321,17 +297,14 @@ pub fn write_glbp_probe(
                 report.malformed_packets(),
                 report.unmatched_packets()
             )
-            .map_err(Error::Output)?;
-            report_common::write_text_quality(report.summary(), close_error, output)
+            .map_err(Error::Output)
         },
         || {
             let profile = probe.profile();
-            let peers = report_common::map_entries(report.observations(), |item| {
-                Ok(glbp_claim(item.claim()))
-            })?;
+            let peers = map_entries(report.observations(), |item| Ok(glbp_claim(item.claim())))?;
             Ok((
                 GlbpProbeScope {
-                    source_mac: format_mac(probe.source_mac().bytes()),
+                    source_mac: MacText(probe.source_mac().bytes()),
                     source_ip: probe.source_ip(),
                     group: profile.group(),
                     virtual_ip: profile.virtual_ip(),
@@ -348,13 +321,13 @@ pub fn write_glbp_probe(
     )
 }
 
-fn glbp_claim(claim: &l2_active::first_hop::glbp::GlbpClaim) -> GlbpClaimView {
+const fn glbp_claim(claim: &l2_active::first_hop::glbp::GlbpClaim) -> GlbpClaimView {
     let hello = claim.hello();
     GlbpClaimView {
-        source_mac: format_mac(claim.source_mac().bytes()),
+        source_mac: MacText(claim.source_mac().bytes()),
         source_ip: claim.source_ip(),
         group: hello.group,
-        owner_id: format_mac(hello.owner_id),
+        owner_id: MacText(hello.owner_id),
         state: glbp_state(hello.state),
         priority: hello.priority,
         virtual_ip: hello.virtual_ip,
@@ -366,33 +339,6 @@ fn glbp_claim(claim: &l2_active::first_hop::glbp::GlbpClaim) -> GlbpClaimView {
             GlbpAuthPosture::Md5String => "md5_string_redacted",
             GlbpAuthPosture::Md5Chain => "md5_chain_redacted",
         },
-    }
-}
-
-const fn evidence(observed: bool) -> Evidence {
-    if observed {
-        Evidence::Observed
-    } else {
-        Evidence::Inconclusive
-    }
-}
-
-const fn hsrp_opcode(value: l2_active::first_hop::hsrp::HsrpOpcode) -> &'static str {
-    match value {
-        l2_active::first_hop::hsrp::HsrpOpcode::Hello => "hello",
-        l2_active::first_hop::hsrp::HsrpOpcode::Coup => "coup",
-        l2_active::first_hop::hsrp::HsrpOpcode::Resign => "resign",
-    }
-}
-
-const fn hsrp_state(value: l2_active::first_hop::hsrp::HsrpState) -> &'static str {
-    match value {
-        l2_active::first_hop::hsrp::HsrpState::Initial => "initial",
-        l2_active::first_hop::hsrp::HsrpState::Learn => "learn",
-        l2_active::first_hop::hsrp::HsrpState::Listen => "listen",
-        l2_active::first_hop::hsrp::HsrpState::Speak => "speak",
-        l2_active::first_hop::hsrp::HsrpState::Standby => "standby",
-        l2_active::first_hop::hsrp::HsrpState::Active => "active",
     }
 }
 

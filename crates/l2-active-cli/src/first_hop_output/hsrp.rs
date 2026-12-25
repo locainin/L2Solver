@@ -193,7 +193,7 @@ const fn malformed(reason: HsrpMalformed) -> &'static str {
     }
 }
 
-const fn opcode(value: HsrpOpcode) -> &'static str {
+pub const fn opcode(value: HsrpOpcode) -> &'static str {
     match value {
         HsrpOpcode::Hello => "hello",
         HsrpOpcode::Coup => "coup",
@@ -201,7 +201,7 @@ const fn opcode(value: HsrpOpcode) -> &'static str {
     }
 }
 
-const fn state(value: HsrpState) -> &'static str {
+pub const fn state(value: HsrpState) -> &'static str {
     match value {
         HsrpState::Initial => "initial",
         HsrpState::Learn => "learn",

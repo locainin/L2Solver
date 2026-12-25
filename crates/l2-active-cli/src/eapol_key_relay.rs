@@ -70,20 +70,20 @@ mod linux {
     };
 
     use l2_active::{
-        Limits, RunSummary, StopReason,
+        Limits,
         dot1x::{
             EapolKeyMonitor, EapolKeyRelay, EapolKeyRelayDirection, EapolKeyRelayFrame,
             EapolKeyRelayProbe,
         },
     };
-    use l2_active_linux::{ActiveAssessmentAcknowledgement, HelperLink, InterfaceInfo};
+    use l2_active_linux::{HelperLink, InterfaceInfo};
     use serde::Serialize;
 
     use super::OPERATION;
     use crate::{
         ActiveOutcome, EapolKeyRelayArgs, Error, MacText, OutputFormat,
         preflight::{HelperStage, PreflightStop},
-        session_options,
+        session_options::{self, PairIdentityCheck, PhaseKind, PhaseTotals},
     };
 
     const LIMITATION: &str = "EAPOL-Key descriptors and peer roles are structurally validated, but the relay does not possess the negotiated key and cannot verify MIC authenticity; kernel send acceptance does not prove peer receipt, successful key installation, authorization, or port-state change";
@@ -136,17 +136,6 @@ mod linux {
         cleanup_errors: u32,
         entries: Vec<KeyEntry>,
         limitation: &'static str,
-    }
-
-    #[derive(Default)]
-    struct Totals {
-        rejected_frames: u32,
-        received_packets: u32,
-        received_bytes: u64,
-        capture_loss: Option<u64>,
-        phase_errors: u32,
-        cleanup_errors: u32,
-        cancelled: bool,
     }
 
     struct RelayContext<'a> {
@@ -208,10 +197,7 @@ mod linux {
         entries
             .try_reserve_exact(usize::from(options.max_relay_frames))
             .map_err(|_| Error::Allocation)?;
-        let mut totals = Totals {
-            cancelled: cancelled.load(Ordering::Acquire),
-            ..Totals::default()
-        };
+        let mut totals = PhaseTotals::new(cancelled);
         let context = RelayContext {
             helper: &helper,
             options,
@@ -235,7 +221,7 @@ mod linux {
                 break;
             };
             let Ok(admitted) = relay.accept(captured.frame()) else {
-                totals.rejected_frames = totals.rejected_frames.saturating_add(1);
+                totals.rejected = totals.rejected.saturating_add(1);
                 break;
             };
             current = relay_one(&context, &admitted, &mut entries, cancelled, &mut totals)?;
@@ -259,9 +245,9 @@ mod linux {
     fn capture_initial(
         context: &RelayContext<'_>,
         cancelled: &AtomicBool,
-        totals: &mut Totals,
+        totals: &mut PhaseTotals,
     ) -> Result<InitialStep, Error> {
-        let Some(initial_limits) = remaining_limits(context.limits, context.deadline, totals)?
+        let Some(initial_limits) = totals.remaining_limits(context.limits, context.deadline)?
         else {
             return Ok(InitialStep::Stopped(PreflightStop::DiscoveryTimeout));
         };
@@ -290,13 +276,9 @@ mod linux {
         let result = monitor.run_until(&mut link, cancelled, initial_deadline);
         let close = link.close();
         let (initial, close_error) = session_options::finish(result, close)?;
-        totals.cleanup_errors = totals
-            .cleanup_errors
-            .saturating_add(u32::from(close_error.is_some()));
-        totals.rejected_frames = totals
-            .rejected_frames
-            .saturating_add(initial.rejected_frames());
-        record_summary(initial.summary(), true, totals);
+        totals.record_close_error(close_error.as_ref());
+        totals.rejected = totals.rejected.saturating_add(initial.rejected_frames());
+        totals.record(initial.summary(), PhaseKind::Receive);
         Ok(InitialStep::Frame(initial.frame().cloned()))
     }
 
@@ -305,9 +287,9 @@ mod linux {
         admitted: &EapolKeyRelayFrame,
         entries: &mut Vec<KeyEntry>,
         cancelled: &AtomicBool,
-        totals: &mut Totals,
+        totals: &mut PhaseTotals,
     ) -> Result<Option<EapolKeyRelayFrame>, Error> {
-        let Some(phase_limits) = remaining_limits(context.limits, context.deadline, totals)? else {
+        let Some(phase_limits) = totals.remaining_limits(context.limits, context.deadline)? else {
             return Ok(None);
         };
         let probe = EapolKeyRelayProbe::from_eapol(
@@ -328,17 +310,15 @@ mod linux {
                 context.authenticator_info,
             ),
         };
-        let acknowledgement = ActiveAssessmentAcknowledgement::new(
-            context.options.allow_eapol_key_relay,
-            context.options.dedicated_interfaces,
-        )
-        .map_err(Error::Helper)?;
-        let mut sender = match HelperLink::open_extended(
+        let mut sender = match session_options::open_consented(
             context.helper,
             selector,
             info,
             &probe,
-            Some(acknowledgement),
+            (
+                context.options.allow_eapol_key_relay,
+                context.options.dedicated_interfaces,
+            ),
             context.deadline,
             cancelled,
         ) {
@@ -360,20 +340,16 @@ mod linux {
                 };
             }
         };
-        record_summary(&sent, false, totals);
+        totals.record(&sent, PhaseKind::Send);
         if sent.sent_packets() != 1 {
-            totals.cleanup_errors = totals
-                .cleanup_errors
-                .saturating_add(u32::from(sender.close().is_err()));
+            totals.record_close(sender.close());
             return Ok(None);
         }
         entries.push(entry(admitted));
         if entries.len() == usize::from(context.options.max_relay_frames)
             || cancelled.load(Ordering::Acquire)
         {
-            totals.cleanup_errors = totals
-                .cleanup_errors
-                .saturating_add(u32::from(sender.close().is_err()));
+            totals.record_close(sender.close());
             return Ok(None);
         }
         collect_opposite(
@@ -392,14 +368,12 @@ mod linux {
         next_direction: EapolKeyRelayDirection,
         sender_deadline: Instant,
         cancelled: &AtomicBool,
-        totals: &mut Totals,
+        totals: &mut PhaseTotals,
     ) -> Result<Option<EapolKeyRelayFrame>, Error> {
-        let next_limits = match remaining_limits(context.limits, context.deadline, totals) {
+        let next_limits = match totals.remaining_limits(context.limits, context.deadline) {
             Ok(Some(value)) => value,
             Ok(None) => {
-                totals.cleanup_errors = totals
-                    .cleanup_errors
-                    .saturating_add(u32::from(sender.close().is_err()));
+                totals.record_close(sender.close());
                 return Ok(None);
             }
             Err(error) => {
@@ -422,13 +396,9 @@ mod linux {
         let capture_result = monitor.run_until(&mut sender, cancelled, sender_deadline);
         let close = sender.close();
         let (capture, close_error) = session_options::finish(capture_result, close)?;
-        totals.cleanup_errors = totals
-            .cleanup_errors
-            .saturating_add(u32::from(close_error.is_some()));
-        totals.rejected_frames = totals
-            .rejected_frames
-            .saturating_add(capture.rejected_frames());
-        record_summary(capture.summary(), true, totals);
+        totals.record_close_error(close_error.as_ref());
+        totals.rejected = totals.rejected.saturating_add(capture.rejected_frames());
+        totals.record(capture.summary(), PhaseKind::Receive);
         Ok(capture.frame().cloned())
     }
 
@@ -437,20 +407,12 @@ mod linux {
         authenticator: &InterfaceInfo,
         supplicant: &InterfaceInfo,
     ) -> Result<(), Error> {
-        if authenticator.identity() == supplicant.identity()
-            || authenticator.mac() == supplicant.mac()
-        {
-            return Err(Error::Scope(io::Error::new(
-                io::ErrorKind::InvalidInput,
-                "relay selectors must resolve to distinct Ethernet interfaces",
-            )));
-        }
-        if authenticator.vlan().is_some() || supplicant.vlan().is_some() {
-            return Err(Error::Scope(io::Error::new(
-                io::ErrorKind::Unsupported,
-                "EAPOL-Key relay requires physical non-VLAN interfaces",
-            )));
-        }
+        session_options::validate_distinct_physical_pair(
+            authenticator,
+            supplicant,
+            PairIdentityCheck::DistinctInterfaceAndMac,
+            "EAPOL-Key relay",
+        )?;
         if [authenticator.mac(), supplicant.mac()].contains(&options.authenticator_mac.bytes())
             || [authenticator.mac(), supplicant.mac()].contains(&options.supplicant_mac.bytes())
         {
@@ -460,60 +422,6 @@ mod linux {
             )));
         }
         Ok(())
-    }
-
-    fn remaining_limits(
-        limits: Limits,
-        deadline: Instant,
-        totals: &Totals,
-    ) -> Result<Option<Limits>, Error> {
-        session_options::remaining_limits(
-            limits,
-            deadline,
-            totals.received_packets,
-            totals.received_bytes,
-        )
-    }
-
-    fn record_summary(summary: &RunSummary, receive_phase: bool, totals: &mut Totals) {
-        totals.received_packets = totals
-            .received_packets
-            .saturating_add(summary.received_packets());
-        totals.received_bytes = totals
-            .received_bytes
-            .saturating_add(summary.received_bytes());
-        if let Some(usage) = summary.pre_send_usage() {
-            totals.received_packets = totals.received_packets.saturating_add(usage.packets());
-            totals.received_bytes = totals.received_bytes.saturating_add(usage.bytes());
-        }
-        if receive_phase {
-            totals.capture_loss = match (totals.capture_loss, summary.capture_loss()) {
-                (Some(total), Some(value)) => Some(total.saturating_add(value)),
-                (None, Some(value)) if totals.phase_errors == 0 => Some(value),
-                _ => None,
-            };
-        }
-        totals.cancelled |= summary.stop_reason() == StopReason::Cancelled;
-        let degraded = crate::report_common::has_errors(summary)
-            || summary.total_received_packets().is_none()
-            || summary.total_received_bytes().is_none()
-            || if receive_phase {
-                summary.capture_loss() != Some(0)
-                    || summary.capture_backlog() != Some(false)
-                    || summary.truncated_packets() != 0
-                    || summary.unscoped_packets() != 0
-                    || !matches!(
-                        summary.stop_reason(),
-                        StopReason::ObservationLimit | StopReason::Deadline | StopReason::Cancelled
-                    )
-            } else {
-                summary.sent_packets() != 1
-                    || !matches!(
-                        summary.stop_reason(),
-                        StopReason::Deadline | StopReason::Cancelled
-                    )
-            };
-        totals.phase_errors = totals.phase_errors.saturating_add(u32::from(degraded));
     }
 
     const fn opposite(direction: EapolKeyRelayDirection) -> EapolKeyRelayDirection {
@@ -563,7 +471,7 @@ mod linux {
         options: &EapolKeyRelayArgs,
         entries: Vec<KeyEntry>,
         retransmissions: u8,
-        totals: &Totals,
+        totals: &PhaseTotals,
         format: OutputFormat,
         output: &mut impl Write,
     ) -> Result<ActiveOutcome, Error> {
@@ -603,7 +511,7 @@ mod linux {
             relayed_frames: entries.len(),
             retransmissions,
             bidirectional,
-            rejected_frames: totals.rejected_frames,
+            rejected_frames: totals.rejected,
             received_packets: totals.received_packets,
             received_bytes: totals.received_bytes,
             capture_loss: totals.capture_loss,
@@ -613,11 +521,7 @@ mod linux {
             limitation: LIMITATION,
         };
         match format {
-            OutputFormat::Json => {
-                crate::safe_json::write_json(output, &result, serde_json::ser::CompactFormatter)
-                    .map_err(Error::Json)?;
-                writeln!(output).map_err(Error::Output)?;
-            }
+            OutputFormat::Json => crate::safe_json::write_compact_line(output, &result)?,
             OutputFormat::Text => write_text(&result, output)?,
         }
         Ok(outcome)

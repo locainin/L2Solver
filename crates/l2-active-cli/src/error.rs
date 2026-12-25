@@ -188,8 +188,7 @@ pub fn write_error(error: &Error, format: OutputFormat, output: &mut impl Write)
                 stage: error.stage(),
                 message: error.to_string(),
             };
-            serde_json::to_writer(&mut *output, &report).map_err(io::Error::other)?;
-            writeln!(output)
+            crate::safe_json::write_compact_line_io(output, &report)
         }
     }
 }

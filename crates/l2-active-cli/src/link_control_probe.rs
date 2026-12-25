@@ -1,153 +1,59 @@
 //! Execute bounded typed link aggregation and integrity assessments
 
 #[cfg(target_os = "linux")]
-use std::{
-    io,
-    num::{NonZeroU8, NonZeroU32},
-    time::Duration,
-};
-use std::{io::Write, sync::atomic::AtomicBool};
+use std::{io, time::Duration};
 
-use crate::{
-    ActiveOutcome, Error, LacpArgs, OutputFormat, PagpArgs, UdldArgs,
-    runner::{InterfaceProbe, run_interface_probe},
-};
 #[cfg(target_os = "linux")]
-use crate::{preflight::require_acknowledgements, session_options::open_consented};
+use crate::{Error, preflight::require_acknowledgements};
+use crate::{LacpArgs, PagpArgs, UdldArgs, runner::define_interface_probe};
 
-pub fn run_lacp(
-    options: &LacpArgs,
-    format: OutputFormat,
-    cancelled: &AtomicBool,
-    output: &mut impl Write,
-) -> Result<ActiveOutcome, Error> {
-    run_interface_probe(&LacpRunner(options), format, cancelled, output)
-}
-
-pub fn run_pagp(
-    options: &PagpArgs,
-    format: OutputFormat,
-    cancelled: &AtomicBool,
-    output: &mut impl Write,
-) -> Result<ActiveOutcome, Error> {
-    run_interface_probe(&PagpRunner(options), format, cancelled, output)
-}
-
-pub fn run_udld(
-    options: &UdldArgs,
-    format: OutputFormat,
-    cancelled: &AtomicBool,
-    output: &mut impl Write,
-) -> Result<ActiveOutcome, Error> {
-    run_interface_probe(&UdldRunner(options), format, cancelled, output)
-}
-
-struct LacpRunner<'a>(&'a LacpArgs);
-
-impl InterfaceProbe for LacpRunner<'_> {
-    fn operation(&self) -> &'static str {
-        "lacp_assess"
-    }
-
-    fn interface(&self) -> &l2_active_linux::InterfaceSelector {
-        &self.0.interface
-    }
-
-    #[cfg(target_os = "linux")]
-    type Plan = l2_active::lacp::LacpProbe;
-    #[cfg(target_os = "linux")]
-    type Report = l2_active::lacp::LacpReport;
-
-    #[cfg(target_os = "linux")]
-    fn session(&self) -> &crate::SessionArgs {
-        &self.0.session
-    }
-
-    #[cfg(target_os = "linux")]
-    fn prepare(
-        &self,
-        info: &l2_active_linux::InterfaceInfo,
-        limits: l2_active::Limits,
-    ) -> Result<Self::Plan, Error> {
+define_interface_probe! {
+    run: run_lacp,
+    runner: LacpRunner,
+    args: LacpArgs,
+    operation: "lacp_assess",
+    plan: l2_active::lacp::LacpProbe,
+    report: l2_active::lacp::LacpReport,
+    prepare: |options, info, limits| {
         require_acknowledgements(
-            self.0.allow_lacp_advertisement,
-            self.0.dedicated_interface,
+            options.allow_lacp_advertisement,
+            options.dedicated_interface,
             "LACP assessment",
         )?;
         let source = l2_core::MacAddress::new(info.mac()).map_err(Error::Address)?;
         let actor = l2_active::lacp::LacpParticipant::new(
-            self.0.actor_system_priority,
-            self.0.actor_system.unwrap_or(source),
-            self.0.actor_key,
-            self.0.actor_port_priority,
-            self.0.actor_port,
-            lacp_state(self.0.actor_state),
+            options.actor_system_priority,
+            options.actor_system.unwrap_or(source),
+            options.actor_key,
+            options.actor_port_priority,
+            options.actor_port,
+            lacp_state(options.actor_state),
         )
         .map_err(Error::encoding)?;
         let partner = l2_active::lacp::LacpParticipant::new(
-            self.0.partner_system_priority,
-            self.0.partner_system,
-            self.0.partner_key,
-            self.0.partner_port_priority,
-            self.0.partner_port,
-            lacp_state(self.0.partner_state),
+            options.partner_system_priority,
+            options.partner_system,
+            options.partner_key,
+            options.partner_port_priority,
+            options.partner_port,
+            lacp_state(options.partner_state),
         )
         .map_err(Error::encoding)?;
         l2_active::lacp::LacpProbe::new(
             source,
             actor,
             partner,
-            self.0.collector_max_delay,
-            nonzero_u8(self.0.sends, "LACP send count")?,
-            Duration::from_millis(u64::from(self.0.interval_ms)),
+            options.collector_max_delay,
+            options.sends,
+            Duration::from_millis(u64::from(options.interval_ms)),
             limits,
         )
         .map_err(Error::encoding)
-    }
-
-    #[cfg(target_os = "linux")]
-    fn open(
-        &self,
-        helper: &std::path::Path,
-        info: &l2_active_linux::InterfaceInfo,
-        plan: &Self::Plan,
-        deadline: std::time::Instant,
-        cancelled: &AtomicBool,
-    ) -> io::Result<l2_active_linux::HelperLink> {
-        open_consented(
-            helper,
-            &self.0.interface,
-            info,
-            plan,
-            (self.0.allow_lacp_advertisement, self.0.dedicated_interface),
-            deadline,
-            cancelled,
-        )
-    }
-
-    #[cfg(target_os = "linux")]
-    fn collect(
-        &self,
-        plan: &Self::Plan,
-        link: &mut l2_active_linux::HelperLink,
-        cancelled: &AtomicBool,
-        deadline: std::time::Instant,
-    ) -> Result<Self::Report, l2_active::RunError> {
-        plan.run_until(link, cancelled, deadline)
-    }
-
-    #[cfg(target_os = "linux")]
-    fn write(
-        &self,
-        info: &l2_active_linux::InterfaceInfo,
-        plan: &Self::Plan,
-        report: &Self::Report,
-        close_error: Option<&io::Error>,
-        format: OutputFormat,
-        output: &mut impl Write,
-    ) -> Result<ActiveOutcome, Error> {
+    },
+    open_consented: |options| (options.allow_lacp_advertisement, options.dedicated_interface),
+    write: |options, info, plan, report, close_error, format, output| {
         crate::link_control_output::write_lacp(
-            self.0,
+            options,
             info.vlan(),
             plan,
             report,
@@ -155,62 +61,42 @@ impl InterfaceProbe for LacpRunner<'_> {
             format,
             output,
         )
-    }
+    },
 }
 
-struct PagpRunner<'a>(&'a PagpArgs);
-
-impl InterfaceProbe for PagpRunner<'_> {
-    fn operation(&self) -> &'static str {
-        "pagp_assess"
-    }
-
-    fn interface(&self) -> &l2_active_linux::InterfaceSelector {
-        &self.0.interface
-    }
-
-    #[cfg(target_os = "linux")]
-    type Plan = l2_active::pagp::PagpProbe;
-    #[cfg(target_os = "linux")]
-    type Report = l2_active::pagp::PagpReport;
-
-    #[cfg(target_os = "linux")]
-    fn session(&self) -> &crate::SessionArgs {
-        &self.0.session
-    }
-
-    #[cfg(target_os = "linux")]
-    fn prepare(
-        &self,
-        info: &l2_active_linux::InterfaceInfo,
-        limits: l2_active::Limits,
-    ) -> Result<Self::Plan, Error> {
+define_interface_probe! {
+    run: run_pagp,
+    runner: PagpRunner,
+    args: PagpArgs,
+    operation: "pagp_assess",
+    plan: l2_active::pagp::PagpProbe,
+    report: l2_active::pagp::PagpReport,
+    prepare: |options, info, limits| {
         require_acknowledgements(
-            self.0.allow_pagp_advertisement,
-            self.0.dedicated_interface,
+            options.allow_pagp_advertisement,
+            options.dedicated_interface,
             "PAgP assessment",
         )?;
         let source = l2_core::MacAddress::new(info.mac()).map_err(Error::Address)?;
         let local = l2_active::pagp::PagpParticipant::new(
-            self.0.local_device.unwrap_or(source),
-            self.0.local_learn,
-            self.0.local_port_priority,
-            self.0.local_port_ifindex,
-            self.0.local_group_capability,
-            self.0.local_group_ifindex,
+            options.local_device.unwrap_or(source),
+            options.local_learn,
+            options.local_port_priority,
+            options.local_port_ifindex,
+            options.local_group_capability,
+            options.local_group_ifindex,
         )
         .map_err(Error::encoding)?;
-        let partner = self
-            .0
+        let partner = options
             .partner_device
             .map(|device| {
                 l2_active::pagp::PagpParticipant::new(
                     device,
-                    self.0.partner_learn,
-                    self.0.partner_port_priority,
-                    self.0.partner_port_ifindex,
-                    self.0.partner_group_capability,
-                    self.0.partner_group_ifindex,
+                    options.partner_learn,
+                    options.partner_port_priority,
+                    options.partner_port_ifindex,
+                    options.partner_group_capability,
+                    options.partner_group_ifindex,
                 )
             })
             .transpose()
@@ -218,63 +104,23 @@ impl InterfaceProbe for PagpRunner<'_> {
         l2_active::pagp::PagpProbe::new(
             source,
             l2_active::pagp::PagpFlags::new(
-                self.0.slow_hello,
-                self.0.auto_mode,
-                self.0.consistent_state,
+                options.slow_hello,
+                options.auto_mode,
+                options.consistent_state,
             ),
             local,
             partner,
-            self.0.partner_count,
-            nonzero_u8(self.0.sends, "PAgP send count")?,
-            Duration::from_millis(u64::from(self.0.interval_ms)),
+            options.partner_count,
+            options.sends,
+            Duration::from_millis(u64::from(options.interval_ms)),
             limits,
         )
         .map_err(Error::encoding)
-    }
-
-    #[cfg(target_os = "linux")]
-    fn open(
-        &self,
-        helper: &std::path::Path,
-        info: &l2_active_linux::InterfaceInfo,
-        plan: &Self::Plan,
-        deadline: std::time::Instant,
-        cancelled: &AtomicBool,
-    ) -> io::Result<l2_active_linux::HelperLink> {
-        open_consented(
-            helper,
-            &self.0.interface,
-            info,
-            plan,
-            (self.0.allow_pagp_advertisement, self.0.dedicated_interface),
-            deadline,
-            cancelled,
-        )
-    }
-
-    #[cfg(target_os = "linux")]
-    fn collect(
-        &self,
-        plan: &Self::Plan,
-        link: &mut l2_active_linux::HelperLink,
-        cancelled: &AtomicBool,
-        deadline: std::time::Instant,
-    ) -> Result<Self::Report, l2_active::RunError> {
-        plan.run_until(link, cancelled, deadline)
-    }
-
-    #[cfg(target_os = "linux")]
-    fn write(
-        &self,
-        info: &l2_active_linux::InterfaceInfo,
-        plan: &Self::Plan,
-        report: &Self::Report,
-        close_error: Option<&io::Error>,
-        format: OutputFormat,
-        output: &mut impl Write,
-    ) -> Result<ActiveOutcome, Error> {
+    },
+    open_consented: |options| (options.allow_pagp_advertisement, options.dedicated_interface),
+    write: |options, info, plan, report, close_error, format, output| {
         crate::link_control_output::write_pagp(
-            self.0,
+            options,
             info.vlan(),
             plan,
             report,
@@ -282,46 +128,27 @@ impl InterfaceProbe for PagpRunner<'_> {
             format,
             output,
         )
-    }
+    },
 }
 
-struct UdldRunner<'a>(&'a UdldArgs);
-
-impl InterfaceProbe for UdldRunner<'_> {
-    fn operation(&self) -> &'static str {
-        "udld_assess"
-    }
-
-    fn interface(&self) -> &l2_active_linux::InterfaceSelector {
-        &self.0.interface
-    }
-
-    #[cfg(target_os = "linux")]
-    type Plan = l2_active::udld::UdldProbe;
-    #[cfg(target_os = "linux")]
-    type Report = l2_active::udld::UdldReport;
-
-    #[cfg(target_os = "linux")]
-    fn session(&self) -> &crate::SessionArgs {
-        &self.0.session
-    }
-
-    #[cfg(target_os = "linux")]
-    fn prepare(
-        &self,
-        info: &l2_active_linux::InterfaceInfo,
-        limits: l2_active::Limits,
-    ) -> Result<Self::Plan, Error> {
+define_interface_probe! {
+    run: run_udld,
+    runner: UdldRunner,
+    args: UdldArgs,
+    operation: "udld_assess",
+    plan: l2_active::udld::UdldProbe,
+    report: l2_active::udld::UdldReport,
+    prepare: |options, info, limits| {
         require_acknowledgements(
-            self.0.allow_udld_advertisement,
-            self.0.dedicated_interface,
+            options.allow_udld_advertisement,
+            options.dedicated_interface,
             "UDLD assessment",
         )?;
         let source = l2_core::MacAddress::new(info.mac()).map_err(Error::Address)?;
         let local =
-            l2_active::udld::UdldIdentity::new(self.0.device.as_bytes(), self.0.port.as_bytes())
+            l2_active::udld::UdldIdentity::new(options.device.as_bytes(), options.port.as_bytes())
                 .map_err(Error::encoding)?;
-        let echo_peer = match (&self.0.echo_device, &self.0.echo_port) {
+        let echo_peer = match (&options.echo_device, &options.echo_port) {
             (Some(device), Some(port)) => Some(
                 l2_active::udld::UdldIdentity::new(device.as_bytes(), port.as_bytes())
                     .map_err(Error::encoding)?,
@@ -336,72 +163,24 @@ impl InterfaceProbe for UdldRunner<'_> {
         };
         l2_active::udld::UdldProbe::new(
             source,
-            self.0.opcode,
-            l2_active::udld::UdldFlags::new(self.0.recommended_timeout, self.0.resynchronize),
+            options.opcode,
+            l2_active::udld::UdldFlags::new(options.recommended_timeout, options.resynchronize),
             local,
-            self.0.device_name.as_bytes(),
+            options.device_name.as_bytes(),
             echo_peer,
-            nonzero_u8(self.0.message_interval, "UDLD message interval")?,
-            self.0
-                .timeout_interval
-                .map(|value| nonzero_u8(value, "UDLD timeout interval"))
-                .transpose()?,
-            NonZeroU32::new(self.0.initial_sequence).ok_or_else(|| {
-                Error::Encoding(io::Error::new(
-                    io::ErrorKind::InvalidInput,
-                    "UDLD sequence is zero",
-                ))
-            })?,
-            nonzero_u8(self.0.sends, "UDLD send count")?,
-            Duration::from_millis(u64::from(self.0.interval_ms)),
+            options.message_interval,
+            options.timeout_interval,
+            options.initial_sequence,
+            options.sends,
+            Duration::from_millis(u64::from(options.interval_ms)),
             limits,
         )
         .map_err(Error::encoding)
-    }
-
-    #[cfg(target_os = "linux")]
-    fn open(
-        &self,
-        helper: &std::path::Path,
-        info: &l2_active_linux::InterfaceInfo,
-        plan: &Self::Plan,
-        deadline: std::time::Instant,
-        cancelled: &AtomicBool,
-    ) -> io::Result<l2_active_linux::HelperLink> {
-        open_consented(
-            helper,
-            &self.0.interface,
-            info,
-            plan,
-            (self.0.allow_udld_advertisement, self.0.dedicated_interface),
-            deadline,
-            cancelled,
-        )
-    }
-
-    #[cfg(target_os = "linux")]
-    fn collect(
-        &self,
-        plan: &Self::Plan,
-        link: &mut l2_active_linux::HelperLink,
-        cancelled: &AtomicBool,
-        deadline: std::time::Instant,
-    ) -> Result<Self::Report, l2_active::RunError> {
-        plan.run_until(link, cancelled, deadline)
-    }
-
-    #[cfg(target_os = "linux")]
-    fn write(
-        &self,
-        info: &l2_active_linux::InterfaceInfo,
-        plan: &Self::Plan,
-        report: &Self::Report,
-        close_error: Option<&io::Error>,
-        format: OutputFormat,
-        output: &mut impl Write,
-    ) -> Result<ActiveOutcome, Error> {
+    },
+    open_consented: |options| (options.allow_udld_advertisement, options.dedicated_interface),
+    write: |options, info, plan, report, close_error, format, output| {
         crate::link_control_output::write_udld(
-            self.0,
+            options,
             info.vlan(),
             plan,
             report,
@@ -409,17 +188,7 @@ impl InterfaceProbe for UdldRunner<'_> {
             format,
             output,
         )
-    }
-}
-
-#[cfg(target_os = "linux")]
-fn nonzero_u8(value: u8, label: &str) -> Result<NonZeroU8, Error> {
-    NonZeroU8::new(value).ok_or_else(|| {
-        Error::Encoding(io::Error::new(
-            io::ErrorKind::InvalidInput,
-            format!("{label} is zero"),
-        ))
-    })
+    },
 }
 
 #[cfg(target_os = "linux")]

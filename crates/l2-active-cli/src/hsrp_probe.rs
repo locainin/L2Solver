@@ -1,114 +1,57 @@
 //! Execute the bounded `HSRPv1` maximum-priority Active-role assessment
 
-use std::{
-    io::{self, Read, Write},
-    sync::atomic::AtomicBool,
-};
+use std::io::{self, Read};
 
 #[cfg(target_os = "linux")]
 use crate::preflight::require_acknowledgements;
-use crate::{
-    ActiveOutcome, Error, HsrpClaimActiveArgs, OutputFormat,
-    runner::{InterfaceProbe, run_interface_probe},
-};
+use crate::{Error, HsrpClaimActiveArgs, runner::define_interface_probe};
 
-pub fn run(
-    options: &HsrpClaimActiveArgs,
-    format: OutputFormat,
-    cancelled: &AtomicBool,
-    output: &mut impl Write,
-) -> Result<ActiveOutcome, Error> {
-    run_interface_probe(&HsrpRunner(options), format, cancelled, output)
-}
-
-struct HsrpRunner<'a>(&'a HsrpClaimActiveArgs);
-
-impl InterfaceProbe for HsrpRunner<'_> {
-    fn operation(&self) -> &'static str {
-        "hsrp_claim_active"
-    }
-    fn interface(&self) -> &l2_active_linux::InterfaceSelector {
-        &self.0.interface
-    }
-    #[cfg(target_os = "linux")]
-    type Plan = l2_active::first_hop::hsrp::HsrpActiveProbe;
-    #[cfg(target_os = "linux")]
-    type Report = l2_active::first_hop::hsrp::HsrpReport;
-    #[cfg(target_os = "linux")]
-    fn session(&self) -> &crate::SessionArgs {
-        &self.0.session
-    }
-    #[cfg(target_os = "linux")]
-    fn prepare(
-        &self,
-        info: &l2_active_linux::InterfaceInfo,
-        limits: l2_active::Limits,
-    ) -> Result<Self::Plan, Error> {
+define_interface_probe! {
+    run: run,
+    runner: HsrpRunner,
+    args: HsrpClaimActiveArgs,
+    operation: "hsrp_claim_active",
+    plan: l2_active::first_hop::hsrp::HsrpActiveProbe,
+    report: l2_active::first_hop::hsrp::HsrpReport,
+    prepare: |options, info, limits| {
         require_acknowledgements(
-            self.0.allow_active_claim,
-            self.0.dedicated_interface,
+            options.allow_active_claim,
+            options.dedicated_interface,
             "HSRP Active-role assessment",
         )?;
         let source_mac = l2_core::MacAddress::new(info.mac()).map_err(Error::Address)?;
         let source_ip =
-            l2_active_linux::select_arp_source(info, self.0.source_ip, self.0.virtual_ip)
+            l2_active_linux::select_arp_source(info, options.source_ip, options.virtual_ip)
                 .map_err(Error::Scope)?;
         l2_active::first_hop::hsrp::HsrpActiveProbe::new(
             source_mac,
             source_ip,
-            self.0.virtual_ip,
-            self.0.group,
-            authentication_file(self.0.authentication_file.as_deref())?,
+            options.virtual_ip,
+            options.group,
+            authentication_file(options.authentication_file.as_deref())?,
             limits,
         )
-        .map_err(|error| Error::Encoding(io::Error::other(error)))
-    }
-    #[cfg(target_os = "linux")]
-    fn open(
-        &self,
-        helper: &std::path::Path,
-        info: &l2_active_linux::InterfaceInfo,
-        plan: &Self::Plan,
-        deadline: std::time::Instant,
-        cancelled: &AtomicBool,
-    ) -> io::Result<l2_active_linux::HelperLink> {
+        .map_err(Error::encoding)
+    },
+    open: |options, helper, info, plan, deadline, cancelled| {
         l2_active_linux::HelperLink::open_hsrp_active_probe(
             helper,
-            &self.0.interface,
+            &options.scope.interface,
             info,
             plan,
             deadline,
             cancelled,
         )
-    }
-    #[cfg(target_os = "linux")]
-    fn collect(
-        &self,
-        plan: &Self::Plan,
-        link: &mut l2_active_linux::HelperLink,
-        cancelled: &AtomicBool,
-        deadline: std::time::Instant,
-    ) -> Result<Self::Report, l2_active::RunError> {
-        plan.run_until(link, cancelled, deadline)
-    }
-    #[cfg(target_os = "linux")]
-    fn write(
-        &self,
-        info: &l2_active_linux::InterfaceInfo,
-        plan: &Self::Plan,
-        report: &Self::Report,
-        close_error: Option<&io::Error>,
-        format: OutputFormat,
-        output: &mut impl Write,
-    ) -> Result<ActiveOutcome, Error> {
+    },
+    write: |options, info, plan, report, close_error, format, output| {
         let context = crate::listen_output::collection::Context::active(
-            &self.0.interface,
+            &options.scope.interface,
             info.vlan(),
             plan.limits(),
             close_error,
         );
         crate::first_hop_output::write_hsrp_probe(&context, plan, report, format, output)
-    }
+    },
 }
 
 pub fn authentication_file(path: Option<&std::path::Path>) -> Result<[u8; 8], Error> {

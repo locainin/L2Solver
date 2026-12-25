@@ -66,7 +66,7 @@ enum Collected {
 
 impl ProbeSpec for ListenRunner<'_> {
     fn preflight(&self) -> Preflight<'_> {
-        Preflight::new(self.0.operation(), &self.1.interface)
+        Preflight::new(self.0.operation(), &self.1.scope.interface)
     }
 
     #[cfg(target_os = "linux")]
@@ -78,7 +78,7 @@ impl ProbeSpec for ListenRunner<'_> {
 
     #[cfg(target_os = "linux")]
     fn session(&self) -> &crate::SessionArgs {
-        &self.1.session
+        &self.1.scope.session
     }
 
     #[cfg(target_os = "linux")]
@@ -87,7 +87,7 @@ impl ProbeSpec for ListenRunner<'_> {
         lookup: std::time::Instant,
         cancelled: &AtomicBool,
     ) -> std::io::Result<Self::Info> {
-        l2_active_linux::discover_until(&self.1.interface, lookup, cancelled)
+        l2_active_linux::discover_until(&self.1.scope.interface, lookup, cancelled)
     }
 
     #[cfg(target_os = "linux")]
@@ -108,7 +108,7 @@ impl ProbeSpec for ListenRunner<'_> {
         match self.0 {
             Kind::Stp => l2_active_linux::HelperLink::open_stp(
                 helper,
-                &self.1.interface,
+                &self.1.scope.interface,
                 info,
                 *limits,
                 deadline,
@@ -116,7 +116,7 @@ impl ProbeSpec for ListenRunner<'_> {
             ),
             Kind::Discovery => l2_active_linux::HelperLink::open_discovery(
                 helper,
-                &self.1.interface,
+                &self.1.scope.interface,
                 info,
                 *limits,
                 deadline,
@@ -155,7 +155,7 @@ impl ProbeSpec for ListenRunner<'_> {
     ) -> Result<ActiveOutcome, Error> {
         match report {
             Collected::Stp(report) => crate::listen_output::write_stp(
-                &self.1.interface,
+                &self.1.scope.interface,
                 info.vlan(),
                 *limits,
                 report,
@@ -164,7 +164,7 @@ impl ProbeSpec for ListenRunner<'_> {
                 output,
             ),
             Collected::Discovery(report) => crate::listen_output::write_discovery(
-                &self.1.interface,
+                &self.1.scope.interface,
                 info.vlan(),
                 *limits,
                 report,
