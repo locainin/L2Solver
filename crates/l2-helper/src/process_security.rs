@@ -322,5 +322,5 @@ fn invalid_fd_entry() -> io::Error {
 }
 
 #[cfg(test)]
-#[path = "../tests/process_security/mod.rs"]
+#[path = "../tests/process_security/cases.rs"]
 mod tests;
