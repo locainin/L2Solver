@@ -149,7 +149,7 @@ def test_release_gate_runs_every_exact_parent_with_the_archived_pair(tmp_path):
     main, active, helper, jobs, args = entries[0].split("|", 4)
     assert Path(main).name == "l2solver" and not active and Path(helper).name == "l2solver-active-helper"
     assert jobs == "1"
-    assert all(part in args for part in ("--package l2-cli", "--features live", "--test live", f"test(={PASSIVE_PARENT})"))
+    assert all(part in args for part in ("--package l2-cli", "--features live", "--test live_integration", f"test(={PASSIVE_PARENT})"))
 
     for parent, entry in zip(REQUIRED_PARENTS, entries[1:-1], strict=True):
         main, active, helper, jobs, args = entry.split("|", 4)
