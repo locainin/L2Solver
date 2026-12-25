@@ -43,7 +43,20 @@ impl JsonEventTracker {
     }
 
     pub(super) fn mark_emitted(&mut self, event: JsonEvent) {
-        self.emitted.push(event);
+        if !self.emitted.contains(&event) {
+            self.emitted.push(event);
+        }
+    }
+
+    pub(super) fn mark_snapshot_events(&mut self, snapshot: &JobSnapshot) {
+        if snapshot.cancel_requested {
+            self.mark_emitted(JsonEvent::CancellationRequested);
+        }
+        for phase in &snapshot.phases {
+            if matches!(phase.state, PhaseState::Failed | PhaseState::Cancelled) {
+                self.mark_emitted(JsonEvent::TerminalPhase(phase.phase, phase.state));
+            }
+        }
     }
 }
 

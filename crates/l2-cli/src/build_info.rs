@@ -122,15 +122,7 @@ pub fn run(
     output: &mut impl Write,
 ) -> Result<(), Box<dyn Error>> {
     let version = env!("CARGO_PKG_VERSION");
-    let features = features();
-    let mut report = json!({"version":version,"features":features,"os":env::consts::OS,"arch":env::consts::ARCH});
-    if doctor && let Some(map) = report.as_object_mut() {
-        map.insert("runtime".into(), runtime());
-    }
-    if json {
-        serde_json::to_writer(&mut *output, &report)?;
-        writeln!(output)?;
-    } else {
+    if !json {
         writeln!(
             output,
             "l2solver {version} ({} {})",
@@ -138,13 +130,28 @@ pub fn run(
             env::consts::ARCH
         )?;
         if show_features {
-            writeln!(output, "features [{}]", features.join(", "))?;
+            writeln!(output, "features [{}]", features().join(", "))?;
         }
-        if let Some(runtime) = report.get("runtime").and_then(serde_json::Value::as_object) {
-            for (name, value) in runtime {
-                writeln!(output, "{name} {value}")?;
+        if doctor {
+            let runtime = runtime();
+            if let Some(entries) = runtime.as_object() {
+                for (name, value) in entries {
+                    writeln!(output, "{name} {value}")?;
+                }
             }
         }
+        return Ok(());
     }
+    let mut report = json!({
+        "version": version,
+        "features": features(),
+        "os": env::consts::OS,
+        "arch": env::consts::ARCH,
+    });
+    if doctor && let Some(map) = report.as_object_mut() {
+        map.insert("runtime".into(), runtime());
+    }
+    serde_json::to_writer(&mut *output, &report)?;
+    writeln!(output)?;
     Ok(())
 }

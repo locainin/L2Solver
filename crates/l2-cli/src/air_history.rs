@@ -150,9 +150,13 @@ pub fn run(path: &Path, window_ms: u64, output: &mut impl Write) -> Result<bool,
     if window_ms == 0 {
         return Err("window must be positive".into());
     }
-    let mut link = ReplayLink::new(input::capture(path)?)?;
+    let mut link = ReplayLink::new(input::capture(path)?)
+        .map_err(|error| input::capture_error(path, error))?;
     let mut history = History::default();
-    while let Some(frame) = link.recv()? {
+    while let Some(frame) = link
+        .recv()
+        .map_err(|error| input::capture_error(path, error))?
+    {
         let time = frame.metadata().timestamp().map(replay_time::nanoseconds);
         history.bin(time, window_ms).observe(&frame);
     }

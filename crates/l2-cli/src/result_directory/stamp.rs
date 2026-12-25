@@ -108,9 +108,8 @@ impl OutputFileStamp {
         {
             return Err(changed_output(&self.file));
         }
-        // The name must still refer to the file that was just verified
+        // The name must still refer to the file that was just verified (open_file rechecks location)
         verify_named_file(prepared, &self.file, &after)?;
-        prepared.check_location()?;
         Ok(())
     }
 }
@@ -205,14 +204,23 @@ impl<'a> OutputHasher<'a> {
     fn hash_file(&mut self, file: &mut std::fs::File, length: u64) -> io::Result<String> {
         self.job.check_cancelled().map_err(io::Error::other)?;
         file.seek(SeekFrom::Start(0))?;
+        self.hash_reader(file, length)
+    }
+
+    fn hash_reader(&mut self, reader: &mut impl Read, length: u64) -> io::Result<String> {
+        self.job.check_cancelled().map_err(io::Error::other)?;
         let mut hasher = Sha256::new();
         if length > 0 {
             self.prepare_buffer()?;
             // Bound the read even if the named file grows while it is being checked
-            let mut limited = file.take(length);
+            let mut limited = reader.take(length);
             while limited.limit() > 0 {
                 self.job.check_cancelled().map_err(io::Error::other)?;
-                let read = limited.read(&mut self.buffer)?;
+                let read = match limited.read(&mut self.buffer) {
+                    Ok(read) => read,
+                    Err(error) if error.kind() == io::ErrorKind::Interrupted => continue,
+                    Err(error) => return Err(error),
+                };
                 if read == 0 {
                     return Err(io::Error::new(
                         io::ErrorKind::UnexpectedEof,
@@ -308,14 +316,17 @@ fn metadata_stamp(file: String, sha256: Option<String>, metadata: &Metadata) -> 
         modified_nanoseconds,
         changed_seconds,
         changed_nanoseconds,
-    ) = (
-        None,
-        None,
-        modified_time(metadata.modified().ok()).map(|time| time.0),
-        modified_time(metadata.modified().ok()).map(|time| time.1),
-        None,
-        None,
-    );
+    ) = {
+        let modified = modified_time(metadata.modified().ok());
+        (
+            None,
+            None,
+            modified.map(|time| time.0),
+            modified.map(|time| time.1),
+            None,
+            None,
+        )
+    };
 
     OutputFileStamp {
         file,
@@ -351,7 +362,7 @@ fn same_file_identity(left: &Metadata, right: &Metadata) -> bool {
     }
 }
 
-fn single_link(metadata: &Metadata) -> bool {
+pub(super) fn single_link(metadata: &Metadata) -> bool {
     #[cfg(unix)]
     {
         use std::os::unix::fs::MetadataExt;
@@ -384,3 +395,44 @@ fn changed_output(file: &str) -> io::Error {
 #[cfg(test)]
 #[path = "../../tests/result_directory/stamp.rs"]
 mod tests;
+
+#[cfg(test)]
+mod eintr_tests {
+    use super::*;
+
+    struct InterruptingReader<'a> {
+        data: &'a [u8],
+        interrupted: bool,
+    }
+
+    impl Read for InterruptingReader<'_> {
+        fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+            if !self.interrupted {
+                self.interrupted = true;
+                return Err(io::Error::from(io::ErrorKind::Interrupted));
+            }
+            let count = self.data.len().min(buf.len());
+            if let (Some(dst), Some(src)) = (buf.get_mut(..count), self.data.get(..count)) {
+                dst.copy_from_slice(src);
+                self.data = self.data.get(count..).unwrap_or(&[]);
+                Ok(count)
+            } else {
+                Ok(0)
+            }
+        }
+    }
+
+    #[test]
+    fn output_hasher_retries_eintr_without_failing() -> io::Result<()> {
+        let job = Job::new("eintr-hash");
+        let mut hasher = OutputHasher::new(&job);
+        let payload = b"interrupted hash payload";
+        let mut reader = InterruptingReader {
+            data: payload,
+            interrupted: false,
+        };
+        let digest = hasher.hash_reader(&mut reader, u64::try_from(payload.len()).unwrap_or(0))?;
+        assert_eq!(digest, l2_workbench::sha256(payload));
+        Ok(())
+    }
+}

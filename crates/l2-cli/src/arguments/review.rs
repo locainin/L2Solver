@@ -1,4 +1,4 @@
-use super::{CorrelationResources, OutputFormat, value};
+use super::{CorrelationResources, OutputFormat};
 use clap::Args;
 use std::{
     num::{NonZeroU64, NonZeroUsize},
@@ -27,7 +27,7 @@ pub struct ReviewArgs {
     #[arg(long, default_value = "16777216")]
     pub max_report_bytes: NonZeroUsize,
     /// Choose text, JSON, or HTML report output
-    #[arg(long, default_value = "text", value_parser = value::output_format)]
+    #[arg(long, value_enum, default_value_t = OutputFormat::Text)]
     pub format: OutputFormat,
     /// Write the report to FILE instead of standard output
     #[arg(long, value_name = "FILE")]

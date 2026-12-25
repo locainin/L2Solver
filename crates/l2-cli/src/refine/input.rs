@@ -166,10 +166,10 @@ impl InputSet {
             FileBacking::Source => (&source, true),
             FileBacking::Spool(spool) => (&spool.file, false),
         };
-        let mut copy = backing_file.try_clone()?;
-        copy.seek(SeekFrom::Start(u64::try_from(artifact.range.offset)?))?;
+        let mut reader_file = backing_file;
+        reader_file.seek(SeekFrom::Start(u64::try_from(artifact.range.offset)?))?;
         let mut reader = CancellableReader {
-            inner: copy,
+            inner: reader_file,
             job,
             charge_source_reads: charge_reads,
         };
@@ -224,7 +224,7 @@ struct InputSpec {
 
 enum InputPath {
     Direct(PathBuf),
-    ManifestMember(String),
+    ManifestMember,
 }
 
 pub(super) struct LoadedSource {
@@ -1105,7 +1105,6 @@ fn prepare_export_directory(
         ));
     }
 
-    let mut seen_files = HashSet::new();
     let mut sources = Vec::new();
     sources
         .try_reserve_exact(manifest.artifacts.len())
@@ -1116,15 +1115,18 @@ fn prepare_export_directory(
                 "artifact manifest contains an unsafe file name",
             ));
         }
-        if !seen_files.insert(artifact.file.clone()) {
-            return Err(invalid_input("artifact manifest repeats a file name"));
-        }
         sources.push(InputSpec {
-            label: artifact.file.clone(),
-            path: InputPath::ManifestMember(artifact.file),
+            label: artifact.file,
+            path: InputPath::ManifestMember,
             expected_length: Some(artifact.byte_length),
             expected_sha256: artifact.sha256,
         });
+    }
+    let mut seen_files = HashSet::with_capacity(sources.len());
+    for source in &sources {
+        if !seen_files.insert(source.label.as_str()) {
+            return Err(invalid_input("artifact manifest repeats a file name"));
+        }
     }
     Ok(InputSet {
         sources,
@@ -1265,16 +1267,12 @@ pub(super) fn read_sources(
         )?;
         let length = plan.length;
         if length > per_file_limit {
-            // Keep the identity, then hash content as the analyzer reads it
-            let fingerprint = metadata_fingerprint(&file.metadata()?);
-            if fingerprint != plan.metadata {
-                return Err(invalid_input("input artifact changed during admission"));
-            }
+            // Keep the verified identity, then hash content as the analyzer reads it
             sources.push(LoadedSource {
                 label,
                 data: SourceData::File(RangeSource {
                     length,
-                    metadata: fingerprint,
+                    metadata: plan.metadata.clone(),
                 }),
             });
         } else {
@@ -1593,14 +1591,14 @@ fn checked_total(total: usize, length: usize, maximum: usize) -> Result<usize, B
 fn open_identity_source(input_set: &InputSet, spec: &InputSpec) -> Result<File, Box<dyn Error>> {
     match &spec.path {
         InputPath::Direct(path) => Ok(crate::input::regular_no_follow(path)?.into_inner()),
-        InputPath::ManifestMember(name) => {
+        InputPath::ManifestMember => {
             #[cfg(target_os = "linux")]
             {
-                read_directory_file(input_set, name)
+                read_directory_file(input_set, &spec.label)
             }
             #[cfg(not(target_os = "linux"))]
             {
-                Ok(read_directory_file(input_set, name)?.into_inner())
+                Ok(read_directory_file(input_set, &spec.label)?.into_inner())
             }
         }
     }
@@ -1640,22 +1638,48 @@ pub(super) fn read_snapshot_with_memory(
     )
 }
 
+pub(super) fn read_snapshot_bytes_with_memory(
+    file: impl Read + MetadataReader,
+    maximum: usize,
+    expected_length: Option<usize>,
+    memory: &mut MemoryLease,
+) -> Result<Vec<u8>, Box<dyn Error>> {
+    read_snapshot_bytes_inner(file, maximum, expected_length, Some(memory), 0, || Ok(()))
+}
+
 fn read_snapshot_inner(
-    mut file: impl Read + MetadataReader,
+    file: impl Read + MetadataReader,
     maximum: usize,
     expected_length: Option<usize>,
     expected_sha256: Option<&str>,
-    mut memory: Option<&mut MemoryLease>,
+    memory: Option<&mut MemoryLease>,
     before_read: impl FnOnce() -> Result<(), Box<dyn Error>>,
 ) -> Result<(Vec<u8>, String), Box<dyn Error>> {
+    // Reserve 128 extra bytes so the byte copy and digest string may coexist until returned
+    let bytes =
+        read_snapshot_bytes_inner(file, maximum, expected_length, memory, 128, before_read)?;
+    let digest = sha256(&bytes);
+    if expected_sha256.is_some_and(|expected| expected != digest) {
+        return Err(invalid_input("artifact hash does not match its manifest"));
+    }
+    Ok((bytes, digest))
+}
+
+fn read_snapshot_bytes_inner(
+    mut file: impl Read + MetadataReader,
+    maximum: usize,
+    expected_length: Option<usize>,
+    mut memory: Option<&mut MemoryLease>,
+    extra_charge: usize,
+    before_read: impl FnOnce() -> Result<(), Box<dyn Error>>,
+) -> Result<Vec<u8>, Box<dyn Error>> {
     let before = file.file_metadata()?;
     let length = checked_length(&before, expected_length, maximum)?;
 
     if let Some(lease) = memory.as_deref_mut() {
         let requested = length
-            .checked_add(128)
+            .checked_add(extra_charge)
             .ok_or("snapshot memory size overflows")?;
-        // The byte copy and digest formatting may coexist until both are returned
         super::analysis_memory::charge(lease, requested)?;
     }
     let mut bytes = Vec::new();
@@ -1686,11 +1710,7 @@ fn read_snapshot_inner(
     if metadata_fingerprint(&before) != metadata_fingerprint(&after) {
         return Err(invalid_input("input artifact changed while it was read"));
     }
-    let digest = sha256(&bytes);
-    if expected_sha256.is_some_and(|expected| expected != digest) {
-        return Err(invalid_input("artifact hash does not match its manifest"));
-    }
-    Ok((bytes, digest))
+    Ok(bytes)
 }
 
 pub(super) trait MetadataReader {
@@ -1709,7 +1729,7 @@ impl MetadataReader for File {
     }
 }
 
-#[derive(PartialEq, Eq, Serialize)]
+#[derive(Clone, PartialEq, Eq, Serialize)]
 struct MetadataFingerprint {
     length: u64,
     #[cfg(not(unix))]
@@ -1754,7 +1774,7 @@ fn metadata_fingerprint(metadata: &Metadata) -> MetadataFingerprint {
 #[cfg(target_os = "linux")]
 impl DirectoryAnchor {
     fn open(path: PathBuf) -> Result<Self, Box<dyn Error>> {
-        use rustix::fs::{Mode, OFlags, open};
+        use rustix::fs::{Mode, OFlags, fstat, open};
         use std::os::unix::fs::MetadataExt;
 
         let descriptor = open(
@@ -1762,16 +1782,16 @@ impl DirectoryAnchor {
             OFlags::RDONLY | OFlags::DIRECTORY | OFlags::CLOEXEC | OFlags::NOFOLLOW,
             Mode::empty(),
         )?;
-        let opened = File::from(descriptor.try_clone()?).metadata()?;
+        let opened = fstat(&descriptor)?;
         let named = fs::symlink_metadata(&path)?;
-        if !named.is_dir() || opened.dev() != named.dev() || opened.ino() != named.ino() {
+        if !named.is_dir() || opened.st_dev != named.dev() || opened.st_ino != named.ino() {
             return Err(invalid_input("input directory changed while it was opened"));
         }
         Ok(Self {
             descriptor,
             path,
-            device: opened.dev(),
-            inode: opened.ino(),
+            device: opened.st_dev,
+            inode: opened.st_ino,
         })
     }
 

@@ -2,7 +2,7 @@ use super::{
     ResultDirectory, ResultIdentity, ResultKind, bounded, manifest,
     stamp::{OutputFileStamp, OutputHasher},
 };
-use l2_workbench::job::{Job, JobError, JobSnapshot, Phase, PhaseOutcome, cache::SourceIdentity};
+use l2_workbench::job::{Job, JobError, JobSnapshot, Phase, PhaseOutcome};
 use l2_workbench::job::{
     RecoveryArtifactSample, RecoveryPublicationSample, RecoveryPublicationSourceBasis,
     RecoveryTransitionOutcome,
@@ -295,12 +295,12 @@ fn validate_identity(
         )
         .into());
     }
-    match (&identity.source, source_identity_sha256) {
-        (SourceIdentity::Unavailable, None) | (SourceIdentity::Fast(_), Some(_)) => Ok(()),
-        (SourceIdentity::Sha256(digest), Some(expected)) if digest == expected => Ok(()),
-        _ => Err(manifest::actionable_conflict(
+    if manifest::source_matches_manifest_digest(&identity.source, source_identity_sha256) {
+        Ok(())
+    } else {
+        Err(manifest::actionable_conflict(
             "result identity source differs from the generating manifest",
         )
-        .into()),
+        .into())
     }
 }

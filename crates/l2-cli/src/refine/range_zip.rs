@@ -99,6 +99,38 @@ pub(super) fn probe_tail(
     })
 }
 
+pub(super) fn zip_reader_limits(
+    length: usize,
+    options: ArtifactAnalysisOptions,
+    remaining_output: usize,
+    expanded_limit: usize,
+) -> ZipReaderLimits {
+    ZipReaderLimits {
+        archive: ZipArtifactLimits {
+            max_archive_bytes: length,
+            max_entry_expanded_bytes: ZipArtifactLimits::default()
+                .max_entry_expanded_bytes
+                .min(remaining_output.max(1)),
+            max_total_expanded_bytes: expanded_limit,
+            max_depth: options.limits.max_depth,
+            ..ZipArtifactLimits::default()
+        },
+        max_directory_bytes: ZipReaderLimits::default()
+            .max_directory_bytes
+            .min(options.limits.max_input_bytes),
+    }
+}
+
+pub(super) fn has_entry_or_depth_limit(archive: &ZipArtifactReport) -> bool {
+    archive.omissions.iter().any(|omission| {
+        matches!(
+            omission.reason,
+            l2_workbench::artifact::zip::ZipArtifactOmissionReason::EntryCountLimit
+                | l2_workbench::artifact::zip::ZipArtifactOmissionReason::DepthLimit
+        )
+    })
+}
+
 #[expect(
     clippy::too_many_arguments,
     reason = "the source checks share one job and report leases"
@@ -118,13 +150,7 @@ pub(super) fn inspect(
         .limits
         .max_total_work_bytes
         .saturating_sub(report.work_bytes);
-    let retained = report
-        .artifacts
-        .iter()
-        .try_fold(0_usize, |sum, artifact| {
-            sum.checked_add(artifact.bytes.len())
-        })
-        .ok_or("retained artifact size overflow")?;
+    let retained = super::range_members::retained_output_bytes(report)?;
     let remaining_output = options
         .limits
         .max_total_output_bytes
@@ -142,21 +168,7 @@ pub(super) fn inspect(
         read_bytes_remaining: read_limit,
         expanded_bytes_remaining: expanded_limit,
     };
-    let archive_limits = ZipArtifactLimits {
-        max_archive_bytes: length,
-        max_entry_expanded_bytes: ZipArtifactLimits::default()
-            .max_entry_expanded_bytes
-            .min(remaining_output.max(1)),
-        max_total_expanded_bytes: expanded_limit,
-        max_depth: options.limits.max_depth,
-        ..ZipArtifactLimits::default()
-    };
-    let limits = ZipReaderLimits {
-        archive: archive_limits,
-        max_directory_bytes: ZipReaderLimits::default()
-            .max_directory_bytes
-            .min(options.limits.max_input_bytes),
-    };
+    let limits = zip_reader_limits(length, options, remaining_output, expanded_limit);
     let mut reader = CancellableReader::new(file, job);
     let before = memory.bytes();
     let result = inspect_zip_from_reader_with_source_sha256_and_memory(
@@ -195,15 +207,7 @@ fn report_inspection_result(
     before: u64,
 ) -> Result<Option<ZipArtifactReport>, Box<dyn Error>> {
     match result {
-        Ok(archive)
-            if archive.omissions.iter().any(|omission| {
-                matches!(
-                    omission.reason,
-                    l2_workbench::artifact::zip::ZipArtifactOmissionReason::EntryCountLimit
-                        | l2_workbench::artifact::zip::ZipArtifactOmissionReason::DepthLimit
-                )
-            }) =>
-        {
+        Ok(archive) if has_entry_or_depth_limit(&archive) => {
             drop(archive);
             memory.try_resize(before)?;
             super::analysis_memory::reserve_omission(&mut report.omissions, omission_memory)?;

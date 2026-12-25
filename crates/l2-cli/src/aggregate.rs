@@ -389,7 +389,12 @@ impl Report {
 
 pub fn validate(path: &Path, output: &mut impl Write) -> Result<(), Box<dyn Error>> {
     let report = read(input::regular_no_follow(path)?, "report")?;
-    output::write_json(&report, output, output::MAX_SURVEY_JSON_BYTES)?;
+    output::write_json_named(
+        &report,
+        output,
+        output::MAX_SURVEY_JSON_BYTES,
+        "report JSON",
+    )?;
     Ok(())
 }
 
@@ -468,7 +473,12 @@ pub fn execute(
     };
     match options.format {
         AggregateFormat::Json => {
-            output::write_json(&aggregate, output, output::MAX_SURVEY_JSON_BYTES)?;
+            output::write_json_named(
+                &aggregate,
+                output,
+                output::MAX_SURVEY_JSON_BYTES,
+                "aggregate JSON",
+            )?;
         }
         AggregateFormat::Html => render::html(&aggregate, output)?,
         AggregateFormat::Csv => render::csv(&aggregate, output)?,

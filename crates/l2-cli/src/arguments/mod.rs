@@ -62,6 +62,7 @@ pub use model::{
     SurveyInput, SurveyOptions, WifiOptions, valid_source_label,
 };
 pub use parser::{command, parse, parse_from};
+pub use value::decode_hex;
 
 #[cfg(feature = "workbench")]
 pub use self::{

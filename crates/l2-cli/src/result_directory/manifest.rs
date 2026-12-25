@@ -101,15 +101,50 @@ pub(super) struct ResultReceipt {
     #[serde(deserialize_with = "bounded::deserialize_job_snapshot")]
     pub job: JobSnapshot,
     /// File stamps for every output except the manifest containing this receipt
-    #[serde(deserialize_with = "bounded::deserialize_output_stamps")]
+    #[serde(deserialize_with = "deserialize_output_stamps")]
     pub output_files: Vec<OutputFileStamp>,
+}
+
+fn deserialize_output_stamps<'de, D>(deserializer: D) -> Result<Vec<OutputFileStamp>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    bounded::deserialize_limited_seq::<D, OutputFileStamp, MAX_RESULT_OUTPUT_STAMPS>(deserializer)
+}
+
+fn deserialize_artifacts<'de, D>(deserializer: D) -> Result<Vec<ManifestArtifact>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    bounded::deserialize_limited_seq::<D, ManifestArtifact, MAX_RESULT_ARTIFACTS>(deserializer)
+}
+
+fn deserialize_optional_sources<'de, D>(deserializer: D) -> Result<Option<Vec<RawSource>>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    bounded::deserialize_optional_seq::<D, RawSource, MAX_RESULT_SOURCES>(deserializer)
+}
+
+fn deserialize_status<'de, D>(deserializer: D) -> Result<Option<String>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    bounded::deserialize_optional_limited_string::<D, 8>(deserializer)
+}
+
+fn deserialize_optional_source_label<'de, D>(deserializer: D) -> Result<Option<String>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    bounded::deserialize_optional_limited_string::<D, 1024>(deserializer)
 }
 
 #[derive(Deserialize)]
 struct RawManifest {
     schema_version: u32,
     #[serde(default)]
-    #[serde(deserialize_with = "bounded::deserialize_status")]
+    #[serde(deserialize_with = "deserialize_status")]
     export_status: Option<String>,
     #[serde(default)]
     complete: Option<bool>,
@@ -118,10 +153,10 @@ struct RawManifest {
     #[serde(default)]
     full_source_coverage: Option<RawFullSourceCoverage>,
     #[serde(default)]
-    #[serde(deserialize_with = "bounded::deserialize_optional_sources")]
+    #[serde(deserialize_with = "deserialize_optional_sources")]
     sources: Option<Vec<RawSource>>,
     #[serde(default)]
-    #[serde(deserialize_with = "bounded::deserialize_artifacts")]
+    #[serde(deserialize_with = "deserialize_artifacts")]
     artifacts: Vec<ManifestArtifact>,
     #[serde(default)]
     l2solver_result: Option<ResultReceipt>,
@@ -146,10 +181,7 @@ struct RawSourceIdentity {
 
 #[derive(Deserialize)]
 struct RawSource {
-    #[serde(
-        default,
-        deserialize_with = "bounded::deserialize_optional_source_label"
-    )]
+    #[serde(default, deserialize_with = "deserialize_optional_source_label")]
     label: Option<String>,
     byte_length: u64,
     #[serde(default, deserialize_with = "bounded::deserialize_optional_sha256")]
@@ -218,11 +250,44 @@ fn inspect_existing(
         )?;
     verify_named_manifest(&prepared, manifest_identity)?;
     inspect_prepared(path, kind, prepared, raw, manifest_identity).map_err(|error| {
-        actionable_conflict(&format!(
-            "existing result directory cannot be reused: {error}"
-        ))
-        .into()
+        // Preserve PermissionDenied and JobError/MemoryError directly without flattening source()
+        if error
+            .downcast_ref::<io::Error>()
+            .is_some_and(|io_err| io_err.kind() == io::ErrorKind::PermissionDenied)
+            || error.is::<JobError>()
+            || crate::memory_error::find(error.as_ref()).is_some()
+        {
+            error
+        } else {
+            Box::new(ReuseInspectionError(error)) as Box<dyn Error>
+        }
     })
+}
+
+#[derive(Debug)]
+struct ReuseInspectionError(Box<dyn Error>);
+
+impl fmt::Display for ReuseInspectionError {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let message = self.0.to_string();
+        if message.contains(CONFLICT_HINT) {
+            write!(
+                formatter,
+                "existing result directory cannot be reused: {message}"
+            )
+        } else {
+            write!(
+                formatter,
+                "existing result directory cannot be reused: {message}{CONFLICT_HINT}"
+            )
+        }
+    }
+}
+
+impl Error for ReuseInspectionError {
+    fn source(&self) -> Option<&(dyn Error + 'static)> {
+        Some(self.0.as_ref())
+    }
 }
 
 #[derive(Debug)]
@@ -275,7 +340,6 @@ fn inspect_prepared(
     raw: RawManifest,
     manifest_identity: ManifestFileIdentity,
 ) -> Result<super::ResultDirectory, Box<dyn Error>> {
-    prepared.check_location()?;
     let (manifest, receipt) = build_owned_manifest(raw, kind)?;
     let state = if let Some(receipt) = receipt {
         validate_receipt(&receipt, &manifest, kind)?;
@@ -298,10 +362,6 @@ fn inspect_prepared(
         )
         .into());
     };
-    if let DirectoryState::Owned { prepared, .. } | DirectoryState::Legacy { prepared, .. } = &state
-    {
-        prepared.check_location()?;
-    }
 
     Ok(super::ResultDirectory {
         path: path.to_owned(),
@@ -434,11 +494,11 @@ pub(super) fn verify_named_manifest(
     prepared: &publish::PreparedDirectoryReplacement,
     expected: ManifestFileIdentity,
 ) -> Result<(), Box<dyn Error>> {
+    // open_file already rechecks the directory location before opening the manifest
     let file = prepared.open_file(MANIFEST_FILE)?;
     let metadata = file.metadata()?;
     super::stamp::verify_reuse_file_permissions(prepared, &file, &metadata, MANIFEST_FILE)?;
     ensure_same_manifest_identity(expected, ManifestFileIdentity::from_metadata(&metadata)?)?;
-    prepared.check_location()?;
     Ok(())
 }
 
@@ -548,7 +608,7 @@ fn manifest_identity_facts(
                 .ok_or_else(|| invalid_result("extract manifest has no full-source identity"))?;
             let digest = source_id
                 .strip_prefix("sha256:")
-                .filter(|digest| is_sha256(digest))
+                .filter(|digest| bounded::is_lowercase_sha256(digest))
                 .ok_or_else(|| invalid_result("extract manifest has no strong source SHA-256"))?;
             Ok(SourceFacts {
                 complete,
@@ -619,7 +679,7 @@ fn validate_artifacts(
                     | GZIP_EVIDENCE_FILE
                     | LIMITATIONS_FILE
             )
-            || !names.insert(artifact.file.clone())
+            || !names.insert(artifact.file.as_str())
         {
             return Err(
                 invalid_result("result manifest has an unsafe or duplicate artifact name").into(),
@@ -628,7 +688,7 @@ fn validate_artifacts(
         if artifact
             .sha256
             .as_deref()
-            .is_some_and(|digest| !is_sha256(digest))
+            .is_some_and(|digest| !bounded::is_lowercase_sha256(digest))
         {
             return Err(
                 invalid_result("result manifest contains an invalid artifact SHA-256").into(),
@@ -686,41 +746,30 @@ fn validate_receipt(
         receipt.source_identity_sha256.as_deref(),
     )?;
 
-    let mut names = BTreeSet::new();
+    let mut output_stamps = BTreeMap::new();
     for stamp in &receipt.output_files {
         if !is_safe_flat_file_name(&stamp.file)
             || stamp.file == MANIFEST_FILE
-            || !names.insert(stamp.file.clone())
             || stamp
                 .sha256
                 .as_deref()
-                .is_some_and(|digest| !is_sha256(digest))
+                .is_some_and(|digest| !bounded::is_lowercase_sha256(digest))
+            || output_stamps.insert(stamp.file.as_str(), stamp).is_some()
         {
             return Err(invalid_result("result receipt contains an unsafe output stamp").into());
         }
     }
-    let allowed_output_names = expected_names(kind, manifest)
-        .into_iter()
-        .filter(|name| *name != MANIFEST_FILE)
-        .collect::<BTreeSet<_>>();
-    let required_output_names = required_names(kind, manifest)
-        .into_iter()
-        .filter(|name| *name != MANIFEST_FILE)
-        .collect::<BTreeSet<_>>();
-    if !names
-        .iter()
-        .all(|name| allowed_output_names.contains(name.as_str()))
-        || !required_output_names
+    let allowed_output_names = expected_names(kind, manifest);
+    if !output_stamps
+        .keys()
+        .all(|name| *name != MANIFEST_FILE && allowed_output_names.contains(name))
+        || !allowed_output_names
             .iter()
-            .all(|name| names.contains(*name))
+            .filter(|name| !matches!(**name, MANIFEST_FILE | LIMITATIONS_FILE))
+            .all(|name| output_stamps.contains_key(name))
     {
         return Err(invalid_result("result receipt contains an undeclared output file").into());
     }
-    let output_stamps = receipt
-        .output_files
-        .iter()
-        .map(|stamp| (stamp.file.as_str(), stamp))
-        .collect::<BTreeMap<_, _>>();
     for artifact in &manifest.artifacts {
         let stamp = output_stamps
             .get(artifact.file.as_str())
@@ -743,16 +792,27 @@ fn validate_receipt(
     Ok(())
 }
 
+pub(super) fn source_matches_manifest_digest(
+    source: &SourceIdentity,
+    source_identity_sha256: Option<&str>,
+) -> bool {
+    matches!(
+        (source, source_identity_sha256),
+        (SourceIdentity::Unavailable, None) | (SourceIdentity::Fast(_), Some(_))
+    ) || matches!(
+        (source, source_identity_sha256),
+        (SourceIdentity::Sha256(digest), Some(expected)) if digest == expected
+    )
+}
+
 fn validate_source_receipt(
     source: &SourceIdentity,
     source_identity_sha256: Option<&str>,
 ) -> Result<(), Box<dyn Error>> {
-    match (source, source_identity_sha256) {
-        (SourceIdentity::Unavailable, None) | (SourceIdentity::Fast(_), Some(_)) => Ok(()),
-        (SourceIdentity::Sha256(digest), Some(expected)) if digest == expected => Ok(()),
-        _ => {
-            Err(invalid_result("result identity disagrees with its manifest source SHA-256").into())
-        }
+    if source_matches_manifest_digest(source, source_identity_sha256) {
+        Ok(())
+    } else {
+        Err(invalid_result("result identity disagrees with its manifest source SHA-256").into())
     }
 }
 
@@ -794,13 +854,7 @@ pub(super) fn append_receipt(
     if source_len == 0 || source_len > MAX_MANIFEST_BYTES {
         return Err(invalid_result("generated result manifest has an unsafe size").into());
     }
-    let brace_offset = last_non_whitespace_offset(&mut source, source_len, job)?;
-    source.seek(SeekFrom::Start(brace_offset))?;
-    let mut closing = [0_u8; 1];
-    source.read_exact(&mut closing)?;
-    if closing[0] != b'}' {
-        return Err(invalid_result("generated result manifest does not end with an object").into());
-    }
+    let brace_offset = closing_brace_offset(&mut source, source_len, job)?;
 
     let temporary_path = manifest_path.with_extension("l2solver-tmp");
     let mut options = fs::OpenOptions::new();
@@ -840,18 +894,32 @@ pub(super) fn append_receipt(
     Ok(())
 }
 
-fn last_non_whitespace_offset(file: &mut fs::File, mut length: u64, job: &Job) -> io::Result<u64> {
+fn closing_brace_offset(file: &mut fs::File, length: u64, job: &Job) -> io::Result<u64> {
     use std::io::{Read, Seek, SeekFrom};
 
-    let mut byte = [0_u8; 1];
-    while length != 0 {
+    // Read small chunks from the tail to avoid 1-byte seek/read syscalls and re-reading '}'
+    let mut buffer = [0_u8; 64];
+    let mut end = length;
+    while end != 0 {
         job.check_cancelled().map_err(io::Error::other)?;
-        length -= 1;
-        file.seek(SeekFrom::Start(length))?;
-        file.read_exact(&mut byte)?;
-        if !byte[0].is_ascii_whitespace() {
-            return Ok(length);
+        let chunk_len = usize::try_from(end.min(buffer.len() as u64)).unwrap_or(buffer.len());
+        let start = end - chunk_len as u64;
+        file.seek(SeekFrom::Start(start))?;
+        let slice = buffer
+            .get_mut(..chunk_len)
+            .ok_or_else(|| io::Error::other("tail buffer slice out of range"))?;
+        file.read_exact(slice)?;
+        for (offset, &byte) in slice.iter().enumerate().rev() {
+            if !byte.is_ascii_whitespace() {
+                if byte != b'}' {
+                    return Err(invalid_result(
+                        "generated result manifest does not end with an object",
+                    ));
+                }
+                return Ok(start + offset as u64);
+            }
         }
+        end = start;
     }
     Err(invalid_result("generated result manifest is empty"))
 }
@@ -869,7 +937,7 @@ fn validate_staged_entries(
             .into_string()
             .map_err(|_| invalid_result("result directory contains a non-UTF-8 file name"))?;
         let metadata = fs::symlink_metadata(entry.path())?;
-        let valid = metadata.file_type().is_file() && staged_single_link(&metadata);
+        let valid = metadata.file_type().is_file() && super::stamp::single_link(&metadata);
         Ok((name, valid, metadata.len()))
     });
     validate_entries(iter, kind, manifest, receipt)
@@ -900,11 +968,7 @@ fn validate_entries(
     });
     for entry in entries {
         let (name, valid_file, length) = entry?;
-        if !valid_file
-            || !is_safe_flat_file_name(&name)
-            || !expected.contains(name.as_str())
-            || !observed.insert(name.clone())
-        {
+        if !valid_file || !is_safe_flat_file_name(&name) || !expected.contains(name.as_str()) {
             return Err(actionable_conflict(
                 "result directory contains an unexpected, unsafe, linked, or nested entry",
             )
@@ -922,44 +986,42 @@ fn validate_entries(
         {
             return Err(invalid_result("output length does not match its stored receipt").into());
         }
+        if !observed.insert(name) {
+            return Err(actionable_conflict(
+                "result directory contains an unexpected, unsafe, linked, or nested entry",
+            )
+            .into());
+        }
     }
-    if !required_names(kind, manifest)
+    if !expected_names(kind, manifest)
         .iter()
+        .filter(|name| **name != LIMITATIONS_FILE)
         .all(|name| observed.contains(*name))
     {
         return Err(invalid_result("result directory is missing a declared output file").into());
     }
-    let output_files = observed
-        .into_iter()
-        .filter(|name| name != MANIFEST_FILE)
-        .collect::<Vec<_>>();
-    if let Some(receipt) = receipt {
-        let stamped = receipt
-            .output_files
-            .iter()
-            .map(|stamp| stamp.file.as_str())
-            .collect::<BTreeSet<_>>();
-        let expected_stamps = output_files
-            .iter()
-            .map(String::as_str)
-            .collect::<BTreeSet<_>>();
-        if stamped != expected_stamps {
-            return Err(
-                invalid_result("result receipt does not cover the exact output file set").into(),
-            );
-        }
+    observed.remove(MANIFEST_FILE);
+    if let Some(receipt) = receipt
+        && (receipt.output_files.len() != observed.len()
+            || !receipt
+                .output_files
+                .iter()
+                .all(|stamp| observed.contains(stamp.file.as_str())))
+    {
+        return Err(
+            invalid_result("result receipt does not cover the exact output file set").into(),
+        );
     }
-    Ok(output_files)
+    Ok(observed.into_iter().collect())
 }
 
 fn expected_names(kind: ResultKind, manifest: &OwnedManifest) -> BTreeSet<&str> {
-    let mut expected = BTreeSet::from([MANIFEST_FILE, SUMMARY_FILE]);
+    let mut expected = BTreeSet::from([MANIFEST_FILE, SUMMARY_FILE, LIMITATIONS_FILE]);
     if kind == ResultKind::Extract
         && let Some(file) = manifest.evidence_file.as_deref()
     {
         expected.insert(file);
     }
-    expected.insert(LIMITATIONS_FILE);
     expected.extend(
         manifest
             .artifacts
@@ -967,26 +1029,6 @@ fn expected_names(kind: ResultKind, manifest: &OwnedManifest) -> BTreeSet<&str> 
             .map(|artifact| artifact.file.as_str()),
     );
     expected
-}
-
-fn required_names(kind: ResultKind, manifest: &OwnedManifest) -> BTreeSet<&str> {
-    expected_names(kind, manifest)
-        .into_iter()
-        .filter(|name| *name != LIMITATIONS_FILE)
-        .collect()
-}
-
-fn staged_single_link(metadata: &fs::Metadata) -> bool {
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::MetadataExt;
-        metadata.nlink() == 1
-    }
-    #[cfg(not(unix))]
-    {
-        let _ = metadata;
-        true
-    }
 }
 
 pub(super) fn actionable_conflict(message: &str) -> io::Error {
@@ -1005,13 +1047,6 @@ fn unrelated_output_directory() -> io::Error {
 
 fn invalid_result(message: &str) -> io::Error {
     io::Error::new(io::ErrorKind::InvalidData, message)
-}
-
-fn is_sha256(value: &str) -> bool {
-    value.len() == 64
-        && value
-            .bytes()
-            .all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte))
 }
 
 #[cfg(test)]

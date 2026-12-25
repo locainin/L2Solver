@@ -126,10 +126,7 @@ impl Drop for ActiveCancellation {
     fn drop(&mut self) {
         if self.active {
             // Drop cannot return lock errors, so poisoned state remains untouched
-            if let Ok(mut target) = self.target.lock() {
-                target.active_job = None;
-                target.first_interrupt_seen = false;
-            }
+            let _ = self.clear();
         }
     }
 }
@@ -147,13 +144,27 @@ fn handle_interrupt(target: &Arc<Mutex<HandlerTarget>>) {
 }
 
 pub(super) fn record_interrupt(target: &mut HandlerTarget) -> bool {
+    // Without an active job there is no cooperative cancellation target, so exit immediately
+    let Some(job) = &target.active_job else {
+        return false;
+    };
     if target.first_interrupt_seen {
         return false;
     }
 
     target.first_interrupt_seen = true;
-    if let Some(job) = &target.active_job {
-        job.request_cancel();
-    }
+    job.request_cancel();
     true
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn record_interrupt_exits_immediately_when_no_job_is_active() {
+        let mut target = HandlerTarget::default();
+        assert!(!record_interrupt(&mut target));
+        assert!(!target.first_interrupt_seen);
+    }
 }

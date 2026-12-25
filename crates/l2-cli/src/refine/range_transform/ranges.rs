@@ -136,14 +136,7 @@ fn scan_spool(
         return Ok(None);
     };
     let mut options = scan_options(context, length, remaining)?;
-    let retained = context
-        .report
-        .artifacts
-        .iter()
-        .try_fold(0_usize, |sum, artifact| {
-            sum.checked_add(artifact.bytes.len())
-        })
-        .ok_or("retained artifact bytes overflow")?;
+    let retained = super::super::range_members::retained_output_bytes(context.report)?;
     options.limits.max_total_output_bytes = options
         .limits
         .max_total_output_bytes

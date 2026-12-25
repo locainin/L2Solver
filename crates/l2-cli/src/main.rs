@@ -68,7 +68,6 @@ mod report;
 mod result_directory;
 #[cfg(feature = "workbench")]
 mod retained_memory;
-#[cfg(any(feature = "workbench", feature = "playbook"))]
 mod safe_filename;
 mod source_collection;
 mod stp_render;
@@ -173,8 +172,11 @@ fn execute(command: &Command, output: &mut impl Write) -> Result<RunOutcome, Box
         Command::Inspect(path) => inspect_capture(path, output),
         Command::Relationships(path) => Ok(completion_outcome(relationships::run(path, output)?)),
         Command::Json(path) => {
-            let mut link = l2_io::ReplayLink::new(input::capture(path)?)?;
-            Ok(completion_outcome(json::write(&mut link, output)?))
+            let mut link = l2_io::ReplayLink::new(input::capture(path)?)
+                .map_err(|error| input::capture_error(path, error))?;
+            Ok(completion_outcome(json::write(&mut link, output).map_err(
+                |error| input::boxed_capture_error(path, error),
+            )?))
         }
         Command::Observe(path) => observe_capture(path, output),
         Command::Wifi(options) => {

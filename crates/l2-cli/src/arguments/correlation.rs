@@ -1,4 +1,4 @@
-use super::{OutputFormat, value};
+use super::OutputFormat;
 use clap::Args;
 use std::{
     num::{NonZeroU32, NonZeroU64, NonZeroUsize},
@@ -14,7 +14,7 @@ pub struct CorrelationArgs {
     #[command(flatten)]
     pub resources: CorrelationResources,
     /// Choose text, JSON, or HTML report output
-    #[arg(long, default_value = "text", value_parser = value::output_format)]
+    #[arg(long, value_enum, default_value_t = OutputFormat::Text)]
     pub format: OutputFormat,
     #[arg(long)]
     pub output: Option<PathBuf>,

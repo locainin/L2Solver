@@ -97,7 +97,14 @@ pub fn write_json(
     output: &mut impl Write,
     limit: usize,
 ) -> Result<(), Box<dyn Error>> {
-    write_bounded(output, limit, "survey JSON", |doc| {
-        write_json_line(value, doc)
-    })
+    write_json_named(value, output, limit, "survey JSON")
+}
+
+pub fn write_json_named(
+    value: &impl serde::Serialize,
+    output: &mut impl Write,
+    limit: usize,
+    artifact: &'static str,
+) -> Result<(), Box<dyn Error>> {
+    write_bounded(output, limit, artifact, |doc| write_json_line(value, doc))
 }

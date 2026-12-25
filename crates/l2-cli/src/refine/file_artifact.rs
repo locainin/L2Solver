@@ -17,6 +17,7 @@ use std::{error::Error, fmt::Write, fs::File, mem::size_of, rc::Rc};
 // Derived origin capacity and the shared file-artifact vector are charged separately
 pub(super) const STREAM_METADATA_BYTES: u64 = 16 * 1024;
 const FILE_ORIGIN_KIND: &str = "file_range_artifact";
+const STREAM_ORIGIN_KIND: &str = "stream_transformation_artifact";
 
 pub(super) enum FileBacking {
     Source,
@@ -110,9 +111,12 @@ impl FileArtifact {
         entry_count: usize,
         memory: &MemoryBudget,
     ) -> Result<Self, Box<dyn Error>> {
-        let lease = source_metadata_lease(memory, node_id, sha256.len(), FileFormat::Zip)?;
+        let lease = memory.try_reserve(
+            MemoryClass::Executor,
+            source_metadata_bytes(node_id, sha256.len(), FileFormat::Zip)?,
+        )?;
         let digest = copy_text(sha256)?;
-        let result = Self::new(
+        let result = Self::build_source(
             node_id,
             source_index,
             artifact_index,
@@ -138,7 +142,7 @@ impl FileArtifact {
         // Grow the existing digest charge without reserving the same bytes twice
         admitted.memory.try_resize(required)?;
         let AdmittedPngBoundary { boundary, memory } = admitted;
-        let result = Self::new(
+        let result = Self::build_source(
             node_id,
             source_index,
             artifact_index,
@@ -159,19 +163,21 @@ impl FileArtifact {
         derived: DerivedArtifact,
     ) -> Result<Self, Box<dyn Error>> {
         let digest = copy_text(&archive.archive_sha256)?;
-        Ok(Self::new(
+        let range = FileRange {
+            offset: 0,
+            length: archive.archive_size,
+        };
+        Self::build_derived_single(
             node_id,
             source_index,
             artifact_index,
-            FileRange {
-                offset: 0,
-                length: archive.archive_size,
-            },
+            range,
             digest,
             archive.entry_count,
             FileFormat::Zip,
-        )?
-        .with_derived(source_length, derived))
+            source_length,
+            derived,
+        )
     }
 
     pub(super) fn derived_png(
@@ -182,7 +188,7 @@ impl FileArtifact {
         source_length: usize,
         derived: DerivedArtifact,
     ) -> Result<Self, Box<dyn Error>> {
-        Ok(Self::new(
+        Self::build_derived_single(
             node_id,
             source_index,
             artifact_index,
@@ -190,8 +196,9 @@ impl FileArtifact {
             boundary.sha256,
             boundary.chunk_count,
             FileFormat::Png,
-        )?
-        .with_derived(source_length, derived))
+            source_length,
+            derived,
+        )
     }
 
     pub(super) fn derived_ranges(
@@ -212,7 +219,7 @@ impl FileArtifact {
         let extra = origins
             .capacity()
             .saturating_sub(artifact.origins.len())
-            .checked_mul(std::mem::size_of::<FileOrigin>())
+            .checked_mul(size_of::<FileOrigin>())
             .ok_or("derived origin capacity overflows")?;
         let charge = derived
             .metadata
@@ -226,18 +233,10 @@ impl FileArtifact {
                 return Err("derived range origin is invalid".into());
             };
             first_range.get_or_insert(*range);
-            origins.push(FileOrigin::Stream(StreamOrigin {
-                kind: "stream_transformation",
-                input_range: FileRange {
-                    offset: 0,
-                    length: source_length,
-                },
-                output_range: *range,
-                steps: Rc::clone(&derived.file.steps),
-            }));
+            origins.push(stream_origin(source_length, *range, &derived.file.steps));
         }
         let range = first_range.ok_or("derived range has no origin")?;
-        let mut result = Self::new(
+        let mut result = Self::build(
             node_id,
             source_index,
             artifact_index,
@@ -245,9 +244,11 @@ impl FileArtifact {
             artifact.sha256.clone(),
             artifact.validation.structure_count,
             format,
-        )?
-        .with_derived(source_length, derived);
-        result.origins = origins;
+            origins,
+            STREAM_ORIGIN_KIND,
+            FileBacking::Spool(derived.file.spool),
+            Some(derived.metadata),
+        )?;
         result.validation = artifact.validation;
         result.signature_match_count = artifact.signature_match_count;
         result.signatures_scanned = artifact.signatures_scanned;
@@ -260,10 +261,7 @@ impl FileArtifact {
         source_length: usize,
         derived: &DerivedFile,
     ) -> Result<bool, Box<dyn Error>> {
-        let FileBacking::Spool(spool) = &self.backing else {
-            return Ok(false);
-        };
-        if !Rc::ptr_eq(spool, &derived.spool)
+        if !self.shares_spool(derived)
             || !artifact.origins.iter().any(|origin| {
                 matches!(origin, ArtifactOrigin::SourceRange { range, .. } if *range == self.range)
             })
@@ -273,13 +271,13 @@ impl FileArtifact {
         if self.sha256 != artifact.sha256 || self.validation.format != artifact.validation.format {
             return Err("derived range identity is inconsistent".into());
         }
-        let mut additional = 0_usize;
+        let mut new_ranges = Vec::new();
         for origin in &artifact.origins {
             let ArtifactOrigin::SourceRange { range, .. } = origin else {
                 return Err("derived range origin is invalid".into());
             };
-            if !self.contains_stream_range(*range) {
-                additional += 1;
+            if !self.contains_stream_range(*range) && !new_ranges.contains(range) {
+                new_ranges.push(*range);
             }
         }
         let memory = self
@@ -287,22 +285,10 @@ impl FileArtifact {
             .as_mut()
             .ok_or("derived metadata lease is missing")?;
         // Both origin buffers remain charged until the old one has been dropped
-        retained::grow_vec_exact(&mut self.origins, memory, additional)?;
-        for origin in &artifact.origins {
-            let ArtifactOrigin::SourceRange { range, .. } = origin else {
-                return Err("derived range origin is invalid".into());
-            };
-            if !self.contains_stream_range(*range) {
-                self.origins.push(FileOrigin::Stream(StreamOrigin {
-                    kind: "stream_transformation",
-                    input_range: FileRange {
-                        offset: 0,
-                        length: source_length,
-                    },
-                    output_range: *range,
-                    steps: Rc::clone(&derived.steps),
-                }));
-            }
+        retained::grow_vec_exact(&mut self.origins, memory, new_ranges.len())?;
+        for range in new_ranges {
+            self.origins
+                .push(stream_origin(source_length, range, &derived.steps));
         }
         if !self.signatures_scanned && artifact.signatures_scanned {
             self.signatures_scanned = true;
@@ -321,22 +307,71 @@ impl FileArtifact {
         )
     }
 
-    fn with_derived(mut self, source_length: usize, derived: DerivedArtifact) -> Self {
-        self.origins = vec![FileOrigin::Stream(StreamOrigin {
-            kind: "stream_transformation",
-            input_range: FileRange {
-                offset: 0,
-                length: source_length,
-            },
-            output_range: self.range,
-            steps: derived.file.steps,
-        })];
-        self.backing = FileBacking::Spool(derived.file.spool);
-        self.derived_memory = Some(derived.metadata);
-        if let Some(provenance) = self.provenance.first_mut() {
-            provenance.kind = String::from("stream_transformation_artifact");
-        }
-        self
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "single derived artifact construction avoids intermediate origin allocations"
+    )]
+    fn build_derived_single(
+        node_id: u64,
+        source_index: usize,
+        artifact_index: usize,
+        range: FileRange,
+        sha256: String,
+        structure_count: usize,
+        kind: FileFormat,
+        source_length: usize,
+        derived: DerivedArtifact,
+    ) -> Result<Self, Box<dyn Error>> {
+        let mut origins = Vec::new();
+        origins.try_reserve_exact(1)?;
+        origins.push(stream_origin(source_length, range, &derived.file.steps));
+        Self::build(
+            node_id,
+            source_index,
+            artifact_index,
+            range,
+            sha256,
+            structure_count,
+            kind,
+            origins,
+            STREAM_ORIGIN_KIND,
+            FileBacking::Spool(derived.file.spool),
+            Some(derived.metadata),
+        )
+    }
+
+    fn build_source(
+        node_id: u64,
+        source_index: usize,
+        artifact_index: usize,
+        range: FileRange,
+        sha256: String,
+        structure_count: usize,
+        kind: FileFormat,
+    ) -> Result<Self, Box<dyn Error>> {
+        let embedded = match kind {
+            FileFormat::Png => EmbeddedFormat::Png,
+            FileFormat::Zip => EmbeddedFormat::Zip,
+        };
+        let mut origins = Vec::new();
+        origins.try_reserve_exact(1)?;
+        origins.push(FileOrigin::Source(ArtifactOrigin::SourceRange {
+            range,
+            format: embedded,
+        }));
+        Self::build(
+            node_id,
+            source_index,
+            artifact_index,
+            range,
+            sha256,
+            structure_count,
+            kind,
+            origins,
+            FILE_ORIGIN_KIND,
+            FileBacking::Source,
+            None,
+        )
     }
 
     fn with_source_memory(mut self, mut memory: MemoryLease) -> Result<Self, Box<dyn Error>> {
@@ -380,7 +415,11 @@ impl FileArtifact {
         Ok(self)
     }
 
-    fn new(
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "shared constructor constructs source and derived file artifacts without double allocation"
+    )]
+    fn build(
         node_id: u64,
         source_index: usize,
         artifact_index: usize,
@@ -388,35 +427,30 @@ impl FileArtifact {
         sha256: String,
         structure_count: usize,
         kind: FileFormat,
+        origins: Vec<FileOrigin>,
+        provenance_kind: &str,
+        backing: FileBacking,
+        derived_memory: Option<MemoryLease>,
     ) -> Result<Self, Box<dyn Error>> {
-        let (format, boundary, embedded, extension, evidence) = match kind {
+        let (format, boundary, extension, evidence) = match kind {
             FileFormat::Png => (
                 AnalysisFormat::Png,
                 AnalysisBoundary::PngIend,
-                EmbeddedFormat::Png,
                 "png",
                 "png_structure",
             ),
             FileFormat::Zip => (
                 AnalysisFormat::Zip,
                 AnalysisBoundary::ZipEndRecord,
-                EmbeddedFormat::Zip,
                 "zip",
                 "zip_structure",
             ),
         };
-        // Every source-owned buffer was admitted before reaching these allocations
-        let mut origins = Vec::new();
-        origins.try_reserve_exact(1)?;
-        origins.push(FileOrigin::Source(ArtifactOrigin::SourceRange {
-            range,
-            format: embedded,
-        }));
         let mut provenance = Vec::new();
         provenance.try_reserve_exact(1)?;
         provenance.push(ArtifactProvenance {
             id: node_id,
-            kind: copy_text(FILE_ORIGIN_KIND)?,
+            kind: copy_text(provenance_kind)?,
             archive_path: None,
             completion_basis: None,
             reconstruction_status: ReconstructionStatus::Unknown,
@@ -444,13 +478,29 @@ impl FileArtifact {
             signature_match_count: 0,
             signatures_scanned: false,
             origins,
-            backing: FileBacking::Source,
+            backing,
             file_name,
             provenance,
-            derived_memory: None,
+            derived_memory,
             source_memory: None,
         })
     }
+}
+
+fn stream_origin(
+    source_length: usize,
+    output_range: FileRange,
+    steps: &Rc<Vec<StreamReceipt>>,
+) -> FileOrigin {
+    FileOrigin::Stream(StreamOrigin {
+        kind: "stream_transformation",
+        input_range: FileRange {
+            offset: 0,
+            length: source_length,
+        },
+        output_range,
+        steps: Rc::clone(steps),
+    })
 }
 
 #[derive(Clone, Copy)]
@@ -460,29 +510,13 @@ enum FileFormat {
 }
 
 fn file_name_length(node_id: u64, extension: &str) -> Result<usize, Box<dyn Error>> {
-    let digits = if node_id == 0 {
-        1
-    } else {
-        usize::try_from(node_id.ilog10() + 1)?
-    };
+    let digits = usize::try_from(node_id.checked_ilog10().unwrap_or(0) + 1)?;
     "artifact-"
         .len()
         .checked_add(digits)
         .and_then(|length| length.checked_add("-record.".len()))
         .and_then(|length| length.checked_add(extension.len()))
         .ok_or_else(|| "source artifact filename size overflows".into())
-}
-
-fn source_metadata_lease(
-    memory: &MemoryBudget,
-    node_id: u64,
-    digest_bytes: usize,
-    format: FileFormat,
-) -> Result<MemoryLease, Box<dyn Error>> {
-    Ok(memory.try_reserve(
-        MemoryClass::Executor,
-        source_metadata_bytes(node_id, digest_bytes, format)?,
-    )?)
 }
 
 fn source_metadata_bytes(

@@ -113,8 +113,9 @@ fn snapshot(path: &Path) -> Result<(Vec<u8>, Envelope), Box<dyn Error>> {
     if !metadata.is_file() || metadata.len() > limit {
         return Err("expected a regular assessment file up to 32 MiB".into());
     }
-    // Probe one extra byte in case the file grew after opening
-    let mut bytes = Vec::new();
+    // Probe one extra byte in case the file grew after opening; pre-reserve the observed length
+    let capacity = usize::try_from(metadata.len())?.saturating_add(1);
+    let mut bytes = Vec::with_capacity(capacity);
     file.take(limit + 1).read_to_end(&mut bytes)?;
     if bytes.len() > MAX_SURVEY_JSON_BYTES {
         return Err("assessment exceeds 32 MiB".into());
@@ -262,6 +263,26 @@ fn retry<T>(
     Err(io::ErrorKind::TimedOut.into())
 }
 
+fn read_until_eof(
+    stream: &UnixStream,
+    buffer: &mut [u8],
+    stop: &StopSignal,
+    deadline: Instant,
+) -> io::Result<usize> {
+    let mut used = 0;
+    while used < buffer.len() {
+        let tail = buffer.split_at_mut(used).1;
+        let count = retry(stream, PollFlags::IN, Some(stop), deadline, || {
+            (&*stream).read(tail)
+        })?;
+        if count == 0 {
+            break;
+        }
+        used += count;
+    }
+    Ok(used)
+}
+
 fn serve(
     stream: &UnixStream,
     report: &[u8],
@@ -274,17 +295,7 @@ fn serve(
     stream.set_nonblocking(true)?;
     // Require EOF after the request and reject any suffix with a single extra byte
     let mut request = [0; REQUEST.len() + 1];
-    let mut used = 0;
-    while used < request.len() {
-        let tail = request.split_at_mut(used).1;
-        let count = retry(stream, PollFlags::IN, Some(stop), deadline, || {
-            (&*stream).read(tail)
-        })?;
-        if count == 0 {
-            break;
-        }
-        used += count;
-    }
+    let used = read_until_eof(stream, &mut request, stop, deadline)?;
     if request.split_at(used).0 != REQUEST {
         return Ok(());
     }

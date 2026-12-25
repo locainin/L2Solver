@@ -359,12 +359,7 @@ impl Fields {
         ) {
             return Err("unknown control source");
         }
-        if self.sha256.len() != 64
-            || !self
-                .sha256
-                .bytes()
-                .all(|b| b.is_ascii_hexdigit() && !b.is_ascii_uppercase())
-        {
+        if !crate::safe_filename::is_lowercase_sha256(&self.sha256) {
             return Err("invalid control source SHA-256");
         }
         Ok(())

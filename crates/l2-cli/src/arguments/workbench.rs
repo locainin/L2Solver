@@ -29,7 +29,7 @@ pub enum WorkbenchCommand {
     /// Generate source-verified byte or transport-payload carrier selections
     CarrierPlan {
         case: PathBuf,
-        #[arg(long = "node", required = true)]
+        #[arg(long = "node", required = true, value_parser = clap::value_parser!(u64).range(1..))]
         nodes: Vec<u64>,
         #[arg(long, default_value = "bytes", value_parser = ["bytes", "payload"])]
         view: String,
@@ -41,14 +41,14 @@ pub enum WorkbenchCommand {
     /// Enumerate explicit carrier hypotheses with held-out source receipts
     CarrierDiscover {
         case: PathBuf,
-        #[arg(long = "node", required = true)]
+        #[arg(long = "node", required = true, value_parser = clap::value_parser!(u64).range(1..))]
         nodes: Vec<u64>,
         #[arg(long, default_value = "bytes", value_parser = ["bytes", "payload"])]
         view: String,
         #[arg(long)]
         plan: PathBuf,
         /// Reader allocation budget for the discovery plan JSON
-        #[arg(long, default_value_t = 1_048_576)]
+        #[arg(long, default_value_t = 1_048_576, value_parser = value::positive_usize)]
         max_plan_bytes: usize,
         #[arg(long)]
         output: Option<PathBuf>,
@@ -126,9 +126,9 @@ pub enum WorkbenchCommand {
     },
     /// Import file bytes and exact string/address observations
     Import {
-        #[arg(value_name = "CASE", allow_hyphen_values = true)]
+        #[arg(value_name = "CASE")]
         case: PathBuf,
-        #[arg(value_name = "FILE", allow_hyphen_values = true)]
+        #[arg(value_name = "FILE")]
         file: PathBuf,
         #[arg(long, default_value = "file", value_parser = ["file", "config", "binary", "key"])]
         kind: String,
@@ -160,7 +160,7 @@ pub enum WorkbenchCommand {
     ImageReachability(super::ImageReachabilityArgs),
     /// Validate a saved case and inspect its evidence inventory
     Inspect {
-        #[arg(value_name = "CASE", allow_hyphen_values = true)]
+        #[arg(value_name = "CASE")]
         case: PathBuf,
         #[arg(long, default_value = "text", value_parser = value::compare_format)]
         format: OutputFormat,
@@ -169,7 +169,7 @@ pub enum WorkbenchCommand {
     },
     /// Verify one supported built-in receipt against its retained case claims
     VerifyReceipt {
-        #[arg(value_name = "CASE", allow_hyphen_values = true)]
+        #[arg(value_name = "CASE")]
         case: PathBuf,
         #[arg(long, value_parser = clap::value_parser!(u64).range(1..))]
         node: u64,
@@ -192,7 +192,7 @@ pub enum WorkbenchCommand {
         after_help = "Writes exact bytes to binary stdout unless --output selects a new file. Notices use stderr.\nRetained bytes are also written from an incomplete case, followed by exit status 3."
     )]
     ExtractNode {
-        #[arg(value_name = "CASE", allow_hyphen_values = true)]
+        #[arg(value_name = "CASE")]
         case: PathBuf,
         #[arg(long, value_parser = clap::value_parser!(u64).range(1..))]
         node: u64,
@@ -202,14 +202,14 @@ pub enum WorkbenchCommand {
     },
     /// Materialize recovered artifacts already retained in a Case into a new directory
     ExtractAll {
-        #[arg(value_name = "CASE", allow_hyphen_values = true)]
+        #[arg(value_name = "CASE")]
         case: PathBuf,
         #[arg(long, value_name = "NEW_DIRECTORY")]
         directory: PathBuf,
     },
     /// Select retained evidence with explicit key=value filters
     Query {
-        #[arg(value_name = "CASE_OR_BUNDLE", allow_hyphen_values = true)]
+        #[arg(value_name = "CASE_OR_BUNDLE")]
         case: PathBuf,
         #[arg(long = "filter", value_name = "KEY=VALUE")]
         filters: Vec<String>,
@@ -218,14 +218,14 @@ pub enum WorkbenchCommand {
         /// Memory budget for retained match records, adjustable for complete exports
         #[arg(long, default_value = "8388608")]
         max_report_bytes: std::num::NonZeroUsize,
-        #[arg(long, default_value = "text", value_parser = value::output_format)]
+        #[arg(long, value_enum, default_value_t = OutputFormat::Text)]
         format: OutputFormat,
         #[arg(long)]
         output: Option<PathBuf>,
     },
     /// Report exact network behavior patterns without assigning actor identity
     Behavior {
-        #[arg(value_name = "CASE_OR_BUNDLE", allow_hyphen_values = true)]
+        #[arg(value_name = "CASE_OR_BUNDLE")]
         case: PathBuf,
         #[arg(long, value_name = "CIDR")]
         internal: Vec<String>,
@@ -238,7 +238,7 @@ pub enum WorkbenchCommand {
     },
     /// Compare capture clocks and normalized endpoint time-change evidence
     Timestamps {
-        #[arg(value_name = "CASE_OR_BUNDLE", allow_hyphen_values = true)]
+        #[arg(value_name = "CASE_OR_BUNDLE")]
         case: PathBuf,
         #[arg(long, value_name = "ENDPOINT_EVENTS_JSON")]
         events: Option<PathBuf>,
@@ -251,7 +251,7 @@ pub enum WorkbenchCommand {
     },
     /// Test framing and explicit request/response fields on ordered samples
     Protocol {
-        #[arg(value_name = "CASE", allow_hyphen_values = true)]
+        #[arg(value_name = "CASE")]
         case: PathBuf,
         #[arg(long = "sample", required = true, value_name = "NODE:ROLE")]
         samples: Vec<String>,
@@ -269,7 +269,7 @@ pub enum WorkbenchCommand {
     MaterializeFrames(MaterializeFramesArgs),
     /// Inspect file signatures, PE/ELF headers, or bounded read-only radare2 analysis
     Binary {
-        #[arg(value_name = "FILE", allow_hyphen_values = true)]
+        #[arg(value_name = "FILE")]
         file: PathBuf,
         #[arg(long, default_value = "headers", value_parser = ["signatures", "headers", "r2"])]
         engine: String,
@@ -281,7 +281,7 @@ pub enum WorkbenchCommand {
     },
     /// Search bounded decoding pipelines against explicit requirements
     Search {
-        #[arg(value_name = "CASE", allow_hyphen_values = true)]
+        #[arg(value_name = "CASE")]
         case: PathBuf,
         #[arg(long, value_parser = clap::value_parser!(u64).range(1..))]
         node: u64,
@@ -292,7 +292,7 @@ pub enum WorkbenchCommand {
     },
     /// Mutate bytes offline or through an owned loopback parser
     Experiment {
-        #[arg(value_name = "CASE", allow_hyphen_values = true)]
+        #[arg(value_name = "CASE")]
         case: PathBuf,
         #[arg(long, value_parser = clap::value_parser!(u64).range(1..))]
         node: u64,

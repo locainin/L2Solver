@@ -53,26 +53,71 @@ impl Saved {
 impl Entry<String> {
     fn restore(self, meta: &Metadata) -> Result<Entry, &'static str> {
         self.validate_rule(meta)?;
-        // Compare all derived fields, including expiration, against a fresh reconciliation
-        let expected = serde_json::to_value(&self).map_err(|_| "invalid saved row")?;
-        let key = (self.scope, self.control);
-        let claims = self
-            .claims
+        let Self {
+            scope,
+            control,
+            declared,
+            observed,
+            verified,
+            status,
+            claims: saved_claims,
+            quality: saved_quality,
+            required,
+            missing: saved_missing,
+            exception: saved_exception,
+            disposition,
+        } = self;
+        let key = (scope, control);
+        let claims = saved_claims
             .into_iter()
             .map(|claim| claim.restore(&key, meta))
             .collect::<Result<Vec<_>, _>>()?;
-        if claims.windows(2).any(|pair| matches!(pair,[a,b] if a>=b)) {
+        if claims
+            .windows(2)
+            .any(|pair| matches!(pair, [a, b] if a >= b))
+        {
             return Err("unsorted or duplicate saved claims");
         }
-        let mut exception = self.exception;
+        let mut exception = saved_exception;
         if let Some(decision) = &mut exception {
             decision.expired = Some(decision.expires()) <= meta.as_of;
         }
-        let row = Entry::reconcile(&key, claims, self.required, exception);
-        if serde_json::to_value(&row).map_err(|_| "invalid saved row")? != expected {
+        let row = Entry::reconcile(&key, claims, required, exception);
+        // Compare every derived field directly against the saved row without Value DOM round-trips
+        let quality_matches = row.quality.len() == saved_quality.len()
+            && row
+                .quality
+                .iter()
+                .all(|(role, state)| saved_quality.get(*role).map(String::as_str) == Some(*state));
+        if row.declared != declared
+            || row.observed != observed
+            || row.verified != verified
+            || row.status != status
+            || row.disposition != disposition
+            || row.missing != saved_missing
+            || row.exception != saved_exception
+            || !quality_matches
+        {
             return Err("inconsistent saved control report");
         }
         Ok(row)
+    }
+
+    fn validate_rule(&self, meta: &Metadata) -> Result<(), &'static str> {
+        if !identifier(&self.scope) || !identifier(&self.control) {
+            return Err("invalid saved control");
+        }
+        if self.required.is_empty() {
+            if self.exception.is_some() || self.claims.is_empty() {
+                return Err("unscoped saved control");
+            }
+        } else {
+            if meta.lineage.is_empty() || !self.required.is_sorted() {
+                return Err("invalid saved requirements");
+            }
+            validate_stages(&self.required)?;
+        }
+        Ok(())
     }
 }
 
@@ -114,23 +159,5 @@ impl Metadata {
             }
             _ => false,
         }
-    }
-}
-impl Entry<String> {
-    fn validate_rule(&self, meta: &Metadata) -> Result<(), &'static str> {
-        if !identifier(&self.scope) || !identifier(&self.control) {
-            return Err("invalid saved control");
-        }
-        if self.required.is_empty() {
-            if self.exception.is_some() || self.claims.is_empty() {
-                return Err("unscoped saved control");
-            }
-        } else {
-            if meta.lineage.is_empty() || !self.required.is_sorted() {
-                return Err("invalid saved requirements");
-            }
-            validate_stages(&self.required)?;
-        }
-        Ok(())
     }
 }

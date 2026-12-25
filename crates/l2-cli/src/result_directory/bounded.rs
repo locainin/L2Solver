@@ -1,8 +1,7 @@
-use crate::output::BoundedWriter;
+use l2_workbench::job::JobSnapshot;
 use l2_workbench::job::cache::SourceIdentity;
-use l2_workbench::job::{JobSnapshot, MemoryBudget, MemoryClass};
 use serde::{Deserialize, Deserializer, de};
-use std::{error::Error, fmt, io, marker::PhantomData};
+use std::{fmt, marker::PhantomData};
 
 use serde::de::{DeserializeSeed, IgnoredAny, MapAccess, SeqAccess, Visitor};
 
@@ -18,21 +17,20 @@ const MAX_SOURCE_IDENTITY_STRING_BYTES: usize = 256;
 const MAX_SOURCE_IDENTITY_TOTAL_STRING_BYTES: usize = 2 * 1024;
 const MAX_JOB_SNAPSHOT_NODES: usize = 8_192;
 const MAX_JOB_SNAPSHOT_ITEMS: usize = 128;
-const MAX_JOB_SNAPSHOT_DEPTH: usize = 8;
-const MAX_JOB_SNAPSHOT_STRING_BYTES: usize = 4 * 1024;
+pub(super) const MAX_JOB_SNAPSHOT_DEPTH: usize = 8;
+pub(super) const MAX_JOB_SNAPSHOT_STRING_BYTES: usize = 4 * 1024;
 const MAX_JOB_SNAPSHOT_TOTAL_STRING_BYTES: usize = 128 * 1024;
-const MAX_JOB_SNAPSHOT_ENCODED_BYTES: usize = 1024 * 1024;
-const JSON_VALUE_MEMORY_PER_NODE: usize = 256;
+pub(super) const MAX_JOB_SNAPSHOT_ENCODED_BYTES: usize = 1024 * 1024;
 const MAX_FILE_NAME_BYTES: usize = 255;
 const MAX_SOURCE_ID_BYTES: usize = 7 + 64;
 
 #[derive(Clone, Copy)]
-struct ValueLimits {
-    nodes: usize,
-    items: usize,
-    depth: usize,
-    string_bytes: usize,
-    total_string_bytes: usize,
+pub(super) struct ValueLimits {
+    pub(super) nodes: usize,
+    pub(super) items: usize,
+    pub(super) depth: usize,
+    pub(super) string_bytes: usize,
+    pub(super) total_string_bytes: usize,
 }
 
 const SETTINGS_LIMITS: ValueLimits = ValueLimits {
@@ -51,7 +49,7 @@ const SOURCE_IDENTITY_LIMITS: ValueLimits = ValueLimits {
     total_string_bytes: MAX_SOURCE_IDENTITY_TOTAL_STRING_BYTES,
 };
 
-const JOB_SNAPSHOT_LIMITS: ValueLimits = ValueLimits {
+pub(super) const JOB_SNAPSHOT_LIMITS: ValueLimits = ValueLimits {
     nodes: MAX_JOB_SNAPSHOT_NODES,
     items: MAX_JOB_SNAPSHOT_ITEMS,
     depth: MAX_JOB_SNAPSHOT_DEPTH,
@@ -450,58 +448,7 @@ where
     Ok(snapshot)
 }
 
-pub(super) fn job_snapshot_fits(
-    snapshot: &JobSnapshot,
-    memory: Option<&MemoryBudget>,
-) -> Result<bool, Box<dyn Error>> {
-    let mut counter =
-        BoundedWriter::named(io::sink(), MAX_JOB_SNAPSHOT_ENCODED_BYTES, "job snapshot");
-    if let Err(error) = serde_json::to_writer(&mut counter, snapshot) {
-        // The sink cannot fail, so an I/O error means the encoding limit was reached
-        return if error.is_io() {
-            Ok(false)
-        } else {
-            Err(error.into())
-        };
-    }
-    let encoded_bytes = counter.written();
-    // JSON needs at least two encoded bytes per node, including its separators
-    let nodes = (encoded_bytes / 2 + 1).min(MAX_JOB_SNAPSHOT_NODES);
-    // Cover map and array slots, string allocations, and the encoded buffer
-    let charge = encoded_bytes
-        + nodes * JSON_VALUE_MEMORY_PER_NODE
-        + encoded_bytes.min(MAX_JOB_SNAPSHOT_TOTAL_STRING_BYTES);
-    let charge_bytes = u64::try_from(charge)?;
-    let mut lease = memory
-        .map(|budget| budget.try_reserve(MemoryClass::Publication, charge_bytes))
-        .transpose()?;
-    let mut bytes = Vec::new();
-    bytes
-        .try_reserve_exact(encoded_bytes)
-        .map_err(io::Error::other)?;
-    if let Some(lease) = &mut lease {
-        lease.try_resize(u64::try_from(charge + bytes.capacity() - encoded_bytes)?)?;
-    }
-    {
-        let mut writer = BoundedWriter::named(&mut bytes, encoded_bytes, "job snapshot");
-        serde_json::to_writer(&mut writer, snapshot)?;
-        if writer.written() != encoded_bytes {
-            return Err(io::Error::other("job snapshot encoding changed during validation").into());
-        }
-    }
-    let mut deserializer = serde_json::Deserializer::from_slice(&bytes);
-    let mut budget = ValueBudget::new(JOB_SNAPSHOT_LIMITS);
-    match (BoundedValueSeed {
-        budget: &mut budget,
-        depth: 0,
-    })
-    .deserialize(&mut deserializer)
-    {
-        Ok(_) => Ok(true),
-        Err(_) if budget.limit_reached => Ok(false),
-        Err(error) => Err(error.into()),
-    }
-}
+pub(super) use super::budget_writer::job_snapshot_fits;
 
 fn deserialize_bounded_value<'de, D>(
     deserializer: D,
@@ -518,20 +465,44 @@ where
     .deserialize(deserializer)
 }
 
-pub(super) fn deserialize_artifacts<'de, D, T>(deserializer: D) -> Result<Vec<T>, D::Error>
+pub(super) fn deserialize_limited_seq<'de, D, T, const MAXIMUM: usize>(
+    deserializer: D,
+) -> Result<Vec<T>, D::Error>
 where
     D: Deserializer<'de>,
     T: Deserialize<'de>,
 {
-    deserialize_sequence::<D, T, { super::manifest::MAX_RESULT_ARTIFACTS }>(deserializer)
+    LimitedSequence::<T, MAXIMUM>::deserialize(deserializer).map(|sequence| sequence.0)
 }
 
-pub(super) fn deserialize_output_stamps<'de, D, T>(deserializer: D) -> Result<Vec<T>, D::Error>
+pub(super) fn deserialize_optional_seq<'de, D, T, const MAXIMUM: usize>(
+    deserializer: D,
+) -> Result<Option<Vec<T>>, D::Error>
 where
     D: Deserializer<'de>,
     T: Deserialize<'de>,
 {
-    deserialize_sequence::<D, T, { super::manifest::MAX_RESULT_OUTPUT_STAMPS }>(deserializer)
+    Option::<LimitedSequence<T, MAXIMUM>>::deserialize(deserializer)
+        .map(|items| items.map(|items| items.0))
+}
+
+pub(super) fn deserialize_limited_string<'de, D, const MAXIMUM: usize>(
+    deserializer: D,
+) -> Result<String, D::Error>
+where
+    D: Deserializer<'de>,
+{
+    LimitedString::<MAXIMUM>::deserialize(deserializer).map(|value| value.0)
+}
+
+pub(super) fn deserialize_optional_limited_string<'de, D, const MAXIMUM: usize>(
+    deserializer: D,
+) -> Result<Option<String>, D::Error>
+where
+    D: Deserializer<'de>,
+{
+    Option::<LimitedString<MAXIMUM>>::deserialize(deserializer)
+        .map(|value| value.map(|value| value.0))
 }
 
 pub(super) fn deserialize_source_digests<'de, D>(
@@ -553,38 +524,18 @@ where
         .collect()
 }
 
-pub(super) fn deserialize_optional_sources<'de, D, T>(
-    deserializer: D,
-) -> Result<Option<Vec<T>>, D::Error>
-where
-    D: Deserializer<'de>,
-    T: Deserialize<'de>,
-{
-    Option::<LimitedSequence<T, { super::manifest::MAX_RESULT_SOURCES }>>::deserialize(deserializer)
-        .map(|sources| sources.map(|sources| sources.0))
-}
-
 pub(super) fn deserialize_file_name<'de, D>(deserializer: D) -> Result<String, D::Error>
 where
     D: Deserializer<'de>,
 {
-    LimitedString::<MAX_FILE_NAME_BYTES>::deserialize(deserializer).map(|file| file.0)
+    deserialize_limited_string::<D, MAX_FILE_NAME_BYTES>(deserializer)
 }
 
 pub(super) fn deserialize_source_id<'de, D>(deserializer: D) -> Result<String, D::Error>
 where
     D: Deserializer<'de>,
 {
-    LimitedString::<MAX_SOURCE_ID_BYTES>::deserialize(deserializer).map(|source| source.0)
-}
-
-pub(super) fn deserialize_optional_source_label<'de, D>(
-    deserializer: D,
-) -> Result<Option<String>, D::Error>
-where
-    D: Deserializer<'de>,
-{
-    Option::<LimitedString<1024>>::deserialize(deserializer).map(|label| label.map(|label| label.0))
+    deserialize_limited_string::<D, MAX_SOURCE_ID_BYTES>(deserializer)
 }
 
 pub(super) fn deserialize_optional_sha256<'de, D>(
@@ -598,21 +549,8 @@ where
         .transpose()
 }
 
-pub(super) fn deserialize_status<'de, D>(deserializer: D) -> Result<Option<String>, D::Error>
-where
-    D: Deserializer<'de>,
-{
-    Option::<LimitedString<8>>::deserialize(deserializer).map(|status| status.map(|v| v.0))
-}
-
-fn deserialize_sequence<'de, D, T, const MAXIMUM: usize>(
-    deserializer: D,
-) -> Result<Vec<T>, D::Error>
-where
-    D: Deserializer<'de>,
-    T: Deserialize<'de>,
-{
-    LimitedSequence::<T, MAXIMUM>::deserialize(deserializer).map(|sequence| sequence.0)
+pub(super) fn is_lowercase_sha256(digest: &str) -> bool {
+    crate::safe_filename::is_lowercase_sha256(digest)
 }
 
 fn validate_sha256<E: de::Error>(digest: String) -> Result<String, E> {
@@ -621,11 +559,7 @@ fn validate_sha256<E: de::Error>(digest: String) -> Result<String, E> {
 }
 
 fn validate_sha256_value<E: de::Error>(digest: &str) -> Result<(), E> {
-    if digest.len() != 64
-        || !digest
-            .bytes()
-            .all(|byte| byte.is_ascii_hexdigit() && !byte.is_ascii_uppercase())
-    {
+    if !is_lowercase_sha256(digest) {
         return Err(E::custom("metadata contains an invalid SHA-256 digest"));
     }
     Ok(())

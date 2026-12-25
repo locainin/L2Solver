@@ -25,7 +25,7 @@ use serde_json::json;
 use std::{
     error::Error,
     fs::File,
-    io::{self, Write},
+    io::{self, BufWriter, Write},
     path::{Path, PathBuf},
 };
 
@@ -191,24 +191,16 @@ impl SourceIdentityWriter {
     }
 }
 
-pub(super) fn write_reused_summary(
+fn write_summary_frame(
     output: &mut impl Write,
-    destination: &Path,
     complete: bool,
-    output_file_count: usize,
     dry_run: bool,
+    body: std::fmt::Arguments<'_>,
 ) -> Result<(), Box<dyn Error>> {
     if dry_run {
         writeln!(output, "Dry run: no files were written")?;
     }
-    writeln!(
-        output,
-        "{} existing refined result at {} ({}; {} output file receipt(s))",
-        if dry_run { "Would reuse" } else { "Reused" },
-        destination.display().to_string().escape_debug(),
-        if complete { "complete" } else { "incomplete" },
-        output_file_count,
-    )?;
+    writeln!(output, "{body}")?;
     if !complete {
         writeln!(
             output,
@@ -216,6 +208,27 @@ pub(super) fn write_reused_summary(
         )?;
     }
     Ok(())
+}
+
+pub(super) fn write_reused_summary(
+    output: &mut impl Write,
+    destination: &Path,
+    complete: bool,
+    output_file_count: usize,
+    dry_run: bool,
+) -> Result<(), Box<dyn Error>> {
+    write_summary_frame(
+        output,
+        complete,
+        dry_run,
+        format_args!(
+            "{} existing refined result at {} ({}; {} output file receipt(s))",
+            if dry_run { "Would reuse" } else { "Reused" },
+            destination.display().to_string().escape_debug(),
+            if complete { "complete" } else { "incomplete" },
+            output_file_count,
+        ),
+    )
 }
 
 pub(super) fn make_manifest<'a>(
@@ -329,13 +342,15 @@ pub(super) fn write_manifest(
     staging: &Path,
     manifest: &RefineManifest<'_>,
 ) -> Result<(), Box<dyn Error>> {
-    let mut file = File::options()
+    let file = File::options()
         .write(true)
         .create_new(true)
         .open(staging.join("manifest.json"))?;
-    serde_json::to_writer(&mut file, manifest)?;
-    file.write_all(b"\n")?;
-    file.sync_all()?;
+    let mut writer = BufWriter::new(file);
+    serde_json::to_writer(&mut writer, manifest)?;
+    writer.write_all(b"\n")?;
+    writer.flush()?;
+    writer.into_inner()?.sync_all()?;
     Ok(())
 }
 
@@ -347,14 +362,15 @@ pub(super) fn write_summary_file(
     sources: &[SourceRecord],
     complete: bool,
 ) -> Result<(), Box<dyn Error>> {
-    let mut file = File::options()
+    let file = File::options()
         .write(true)
         .create_new(true)
         .open(staging.join("summary.txt"))?;
+    let mut writer = BufWriter::new(file);
     let status = if complete { "complete" } else { "incomplete" };
-    // Write each line directly so the full summary is never retained in memory
+    // Write each line through a bounded buffer so the full summary is never retained in memory
     writeln!(
-        file,
+        writer,
         "Refined artifacts\nDirectory: {}\nSources: {}; files: {}; status: {status}",
         destination.to_string_lossy().escape_debug(),
         sources.len(),
@@ -367,29 +383,30 @@ pub(super) fn write_summary_file(
             AnalysisStatus::Partial => "partial",
         };
         write!(
-            file,
+            writer,
             "Source: {}; SHA-256: {}; bytes: {}; analysis: {analysis}",
             source.label.escape_debug(),
             source.sha256.as_deref().unwrap_or("not read"),
             source.byte_length,
         )?;
         if let Some(reason) = &source.reason {
-            write!(file, "; reason: {}", reason.escape_debug())?;
+            write!(writer, "; reason: {}", reason.escape_debug())?;
         }
-        writeln!(file)?;
+        writeln!(writer)?;
     }
     for artifact in selected {
         writeln!(
-            file,
+            writer,
             "  {} <- {} source reference(s)",
             artifact.file_name(),
             artifact.provenance().len(),
         )?;
     }
     for artifact in file_artifacts {
-        writeln!(file, "  {} <- 1 source reference(s)", artifact.file_name)?;
+        writeln!(writer, "  {} <- 1 source reference(s)", artifact.file_name)?;
     }
-    file.sync_all()?;
+    writer.flush()?;
+    writer.into_inner()?.sync_all()?;
     Ok(())
 }
 
@@ -402,24 +419,18 @@ pub(super) fn write_summary(
     complete: bool,
     dry_run: bool,
 ) -> Result<(), Box<dyn Error>> {
-    if dry_run {
-        writeln!(output, "Dry run: no files were written")?;
-    }
-    writeln!(
+    write_summary_frame(
         output,
-        "{} {} source object(s) into {} artifact file(s) at {}",
-        if dry_run { "Would refine" } else { "Refined" },
-        sources.len(),
-        selected.len() + file_artifacts.len(),
-        destination.display().to_string().escape_debug()
-    )?;
-    if !complete {
-        writeln!(
-            output,
-            "Analysis is incomplete; the result is retained with status 3"
-        )?;
-    }
-    Ok(())
+        complete,
+        dry_run,
+        format_args!(
+            "{} {} source object(s) into {} artifact file(s) at {}",
+            if dry_run { "Would refine" } else { "Refined" },
+            sources.len(),
+            selected.len() + file_artifacts.len(),
+            destination.display().to_string().escape_debug()
+        ),
+    )
 }
 
 pub(super) fn default_output_path(input: &Path) -> PathBuf {

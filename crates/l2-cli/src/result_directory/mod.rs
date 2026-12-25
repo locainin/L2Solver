@@ -1,6 +1,7 @@
 //! Inspect, reuse, and atomically publish owned extraction and refinement directories
 
 mod bounded;
+mod budget_writer;
 mod handle;
 mod manifest;
 mod publish;

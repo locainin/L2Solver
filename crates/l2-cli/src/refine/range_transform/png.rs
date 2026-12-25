@@ -26,15 +26,15 @@ mod tests;
 
 pub(super) fn inspect_png(
     context: &mut StreamContext<'_>,
-    object: StreamObject,
-) -> Result<Option<StreamObject>, Box<dyn Error>> {
+    object: &StreamObject,
+) -> Result<(), Box<dyn Error>> {
     let prefix = object
         .observation
         .prefix
         .get(..object.observation.prefix_length)
         .ok_or("invalid stream prefix")?;
     if !prefix.starts_with(&PNG_SIGNATURE) {
-        return Ok(Some(object));
+        return Ok(());
     }
     let length = object
         .derived
@@ -75,7 +75,7 @@ pub(super) fn inspect_png(
                 None,
                 "derived PNG inspection exceeded the stream work limit",
             )?;
-            return Ok(Some(object));
+            return Ok(());
         }
         Err(PngReadError::Io(error)) => return Err(error.into()),
         Err(PngReadError::Memory(error)) => return Err(error.into()),
@@ -85,7 +85,7 @@ pub(super) fn inspect_png(
                 None,
                 format_args!("derived PNG validation failed: {error}"),
             )?;
-            return Ok(Some(object));
+            return Ok(());
         }
     };
     // The parser stops at IEND, so its read digest covers exactly the PNG prefix
@@ -100,8 +100,7 @@ pub(super) fn inspect_png(
     drop(parsed);
     drop(metadata);
     drop(scratch);
-    retain_png(context, &object, boundary)?;
-    Ok(Some(object))
+    retain_png(context, object, boundary)
 }
 
 fn retain_png(
