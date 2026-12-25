@@ -354,15 +354,5 @@ pub fn run_cli_case(case: &CliCase<'_>) -> Result<(), Box<dyn Error>> {
 /// Encode bytes as lowercase hex for passing fixtures over environment variables
 #[must_use]
 pub fn hex_encode(bytes: &[u8]) -> String {
-    let mut value = String::with_capacity(bytes.len() * 2);
-    for &byte in bytes {
-        for nibble in [byte >> 4, byte & 0x0f] {
-            value.push(char::from(if nibble < 10 {
-                b'0' + nibble
-            } else {
-                b'a' + nibble - 10
-            }));
-        }
-    }
-    value
+    l2_core::hex::encode_hex(bytes)
 }

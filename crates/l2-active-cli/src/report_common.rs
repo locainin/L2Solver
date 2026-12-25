@@ -294,16 +294,7 @@ fn code_only_diagnostic(error: &io::Error) -> Diagnostic {
 }
 
 pub fn frame_hex(bytes: &[u8]) -> Result<String, Error> {
-    let capacity = bytes.len().checked_mul(2).ok_or(Error::Allocation)?;
-    let mut output = Vec::new();
-    output
-        .try_reserve_exact(capacity)
-        .map_err(|_| Error::Allocation)?;
-    output.resize(capacity, 0);
-    for (pair, &byte) in output.as_chunks_mut::<2>().0.iter_mut().zip(bytes) {
-        *pair = [crate::hex_digit(byte >> 4), crate::hex_digit(byte)];
-    }
-    String::from_utf8(output).map_err(|_| Error::Allocation)
+    l2_core::hex::try_encode_hex(bytes).map_err(|_| Error::Allocation)
 }
 
 pub fn write_text_quality(

@@ -329,12 +329,14 @@ fn unavailable_error(reason: &str, error: &io::Error) -> Value {
 
 fn encode_path(path: &Path) -> String {
     // Hex preserves non-UTF-8 paths without lossy JSON conversion
-    let mut encoded = String::new();
-    for byte in path_bytes(path.as_os_str()) {
-        encoded.push(char::from(hex_digit(byte >> 4)));
-        encoded.push(char::from(hex_digit(byte & 0x0f)));
+    #[cfg(unix)]
+    {
+        l2_core::hex::encode_hex(path.as_os_str().as_bytes())
     }
-    encoded
+    #[cfg(not(unix))]
+    {
+        l2_core::hex::encode_hex(&path_bytes(path.as_os_str()))
+    }
 }
 
 #[cfg(unix)]
@@ -350,19 +352,6 @@ const fn path_encoding() -> &'static str {
 #[cfg(not(any(unix, windows)))]
 const fn path_encoding() -> &'static str {
     "lossy_utf8"
-}
-
-const fn hex_digit(nibble: u8) -> u8 {
-    if nibble < 10 {
-        b'0' + nibble
-    } else {
-        b'a' + (nibble - 10)
-    }
-}
-
-#[cfg(unix)]
-fn path_bytes(path: &OsStr) -> Vec<u8> {
-    path.as_bytes().to_vec()
 }
 
 #[cfg(windows)]

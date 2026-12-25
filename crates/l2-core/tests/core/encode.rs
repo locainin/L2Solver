@@ -1,9 +1,12 @@
 use super::{DESTINATION, SOURCE};
-use l2_core::{EncodeError, EthernetFrame, FrameField, VlanTag, decode, encode, encoded_len};
+use l2_core::{
+    EncodeError, EthernetFrame, FrameField, VlanTag, VlanTags, VlanTagsCapacityError, decode,
+    encode, encoded_len,
+};
 use proptest::prelude::*;
 
 const fn ethernet_frame<'a>(
-    vlan_tags: Vec<VlanTag>,
+    vlan_tags: VlanTags,
     field: FrameField,
     payload: &'a [u8],
     padding: &'a [u8],
@@ -21,7 +24,7 @@ const fn ethernet_frame<'a>(
 #[test]
 fn encodes_golden_tagged_frame_bytes() -> Result<(), Box<dyn std::error::Error>> {
     let frame = ethernet_frame(
-        vec![
+        VlanTags::from_slice(&[
             VlanTag {
                 tpid: 0x88a8,
                 tci: 0x0123,
@@ -30,7 +33,7 @@ fn encodes_golden_tagged_frame_bytes() -> Result<(), Box<dyn std::error::Error>>
                 tpid: 0x8100,
                 tci: 0x0abc,
             },
-        ],
+        ]),
         FrameField::EtherType(0x88cc),
         &[0xde, 0xad, 0xbe, 0xef],
         &[],
@@ -55,13 +58,12 @@ fn encodes_golden_tagged_frame_bytes() -> Result<(), Box<dyn std::error::Error>>
 #[test]
 fn accepts_output_type_length_boundaries() -> Result<(), Box<dyn std::error::Error>> {
     let four_tags = ethernet_frame(
-        vec![
-            VlanTag {
+        VlanTags::from_slice(
+            &[VlanTag {
                 tpid: 0x8100,
                 tci: 1,
-            };
-            4
-        ],
+            }; 4],
+        ),
         FrameField::EtherType(1_536),
         &[],
         &[],
@@ -73,12 +75,13 @@ fn accepts_output_type_length_boundaries() -> Result<(), Box<dyn std::error::Err
     assert_eq!(output.get(28..), Some([0x06, 0x00, 0xa5].as_slice()));
 
     let payload = [0; 1_500];
-    let maximum_length_frame = ethernet_frame(Vec::new(), FrameField::Length(1_500), &payload, &[]);
+    let maximum_length_frame =
+        ethernet_frame(VlanTags::new(), FrameField::Length(1_500), &payload, &[]);
     assert_eq!(encoded_len(&maximum_length_frame)?, 14 + 1_500);
 
     let maximum_payload = vec![0; l2_core::MAX_FRAME_LEN - 14];
     let maximum_frame = ethernet_frame(
-        Vec::new(),
+        VlanTags::new(),
         FrameField::EtherType(0x0800),
         &maximum_payload,
         &[],
@@ -90,7 +93,7 @@ fn accepts_output_type_length_boundaries() -> Result<(), Box<dyn std::error::Err
 #[test]
 fn round_trip_preserves_untagged_payload() -> Result<(), Box<dyn std::error::Error>> {
     let frame = ethernet_frame(
-        Vec::new(),
+        VlanTags::new(),
         FrameField::Length(3),
         &[0xaa, 0xbb, 0xcc],
         &[0x00, 0x00, 0x00, 0x00],
@@ -105,7 +108,12 @@ fn round_trip_preserves_untagged_payload() -> Result<(), Box<dyn std::error::Err
 
 #[test]
 fn short_output_buffer_left_unchanged() -> Result<(), Box<dyn std::error::Error>> {
-    let frame = ethernet_frame(Vec::new(), FrameField::EtherType(0x0800), &[1, 2, 3], &[]);
+    let frame = ethernet_frame(
+        VlanTags::new(),
+        FrameField::EtherType(0x0800),
+        &[1, 2, 3],
+        &[],
+    );
     let needed = encoded_len(&frame)?;
     let mut output = vec![0xa5; needed - 1];
     let before = output.clone();
@@ -128,7 +136,7 @@ fn invalid_field_range() {
         (FrameField::EtherType(1_535), 1_535),
         (FrameField::Length(1_536), 1_536),
     ] {
-        let frame = ethernet_frame(Vec::new(), field, &[], &[]);
+        let frame = ethernet_frame(VlanTags::new(), field, &[], &[]);
         assert_eq!(
             encoded_len(&frame),
             Err(EncodeError::ReservedField { value })
@@ -146,7 +154,10 @@ fn unsupported_tag_position() {
         tpid: 0x9100,
         tci: 0,
     };
-    for (tags, index) in [(vec![invalid], 0), (vec![valid, invalid], 1)] {
+    for (tags, index) in [
+        (VlanTags::from_slice(&[invalid]), 0),
+        (VlanTags::from_slice(&[valid, invalid]), 1),
+    ] {
         let frame = ethernet_frame(tags, FrameField::EtherType(0x0800), &[], &[]);
         let mut output = [0xa5; 22];
         assert_eq!(
@@ -162,54 +173,48 @@ fn unsupported_tag_position() {
 
 #[test]
 fn invalid_field_no_write() {
+    assert_eq!(
+        VlanTags::try_from_slice(
+            &[VlanTag {
+                tpid: 0x8100,
+                tci: 0,
+            }; 5]
+        ),
+        Err(VlanTagsCapacityError { max: 4 })
+    );
     let cases = [
         (
-            ethernet_frame(Vec::new(), FrameField::Length(0), &[1], &[]),
+            ethernet_frame(VlanTags::new(), FrameField::Length(0), &[1], &[]),
             EncodeError::LengthMismatch {
                 declared: 0,
                 payload: 1,
             },
         ),
         (
-            ethernet_frame(Vec::new(), FrameField::Length(1_501), &[], &[]),
+            ethernet_frame(VlanTags::new(), FrameField::Length(1_501), &[], &[]),
             EncodeError::ReservedField { value: 1_501 },
         ),
         (
-            ethernet_frame(
-                vec![
-                    VlanTag {
-                        tpid: 0x8100,
-                        tci: 0,
-                    };
-                    5
-                ],
-                FrameField::EtherType(0x0800),
-                &[],
-                &[],
-            ),
-            EncodeError::TooManyVlanTags { max: 4 },
-        ),
-        (
-            ethernet_frame(Vec::new(), FrameField::EtherType(1501), &[], &[]),
+            ethernet_frame(VlanTags::new(), FrameField::EtherType(1501), &[], &[]),
             EncodeError::ReservedField { value: 1501 },
         ),
         (
-            ethernet_frame(Vec::new(), FrameField::Length(3), &[1, 2], &[3]),
+            ethernet_frame(VlanTags::new(), FrameField::Length(3), &[1, 2], &[3]),
             EncodeError::LengthMismatch {
                 declared: 3,
                 payload: 2,
             },
         ),
         (
-            ethernet_frame(Vec::new(), FrameField::EtherType(0x8100), &[], &[]),
+            ethernet_frame(VlanTags::new(), FrameField::EtherType(0x8100), &[], &[]),
             EncodeError::VlanTpidAsFinalType { value: 0x8100 },
         ),
         (
             ethernet_frame(
-                vec![VlanTag {
+                VlanTags::from_slice(&[VlanTag {
                     tpid: 0x8100,
                     tci: 10,
-                }],
+                }]),
                 FrameField::EtherType(0x88a8),
                 &[],
                 &[],
@@ -231,7 +236,7 @@ fn invalid_field_no_write() {
 fn oversized_frame_preserves_output() {
     let oversized_payload = vec![0; l2_core::MAX_FRAME_LEN];
     let oversized = ethernet_frame(
-        Vec::new(),
+        VlanTags::new(),
         FrameField::EtherType(0x0800),
         &oversized_payload,
         &[],
@@ -250,7 +255,7 @@ fn oversized_frame_preserves_output() {
 #[test]
 fn padding_frame_limit() {
     let padding = vec![0; 65_522];
-    let oversized = ethernet_frame(Vec::new(), FrameField::Length(0), &[], &padding);
+    let oversized = ethernet_frame(VlanTags::new(), FrameField::Length(0), &[], &padding);
     let mut output = [0xa5; 128];
     assert_eq!(
         encode(&oversized, &mut output),
@@ -325,13 +330,10 @@ proptest! {
         payload in prop::collection::vec(any::<u8>(), 0..=128),
         padding in prop::collection::vec(any::<u8>(), 0..=128),
     ) {
-        let vlan_tags = tags
-            .into_iter()
-            .map(|(service, tci)| VlanTag {
-                tpid: if service { 0x88a8 } else { 0x8100 },
-                tci,
-            })
-            .collect();
+        let vlan_tags = VlanTags::from_iter_bounded(tags.into_iter().map(|(service, tci)| VlanTag {
+            tpid: if service { 0x88a8 } else { 0x8100 },
+            tci,
+        }));
         let frame = EthernetFrame {
             destination,
             source,
@@ -356,13 +358,10 @@ proptest! {
             .prop_filter("non-vlan ethertype", |v| !matches!(*v, 0x8100 | 0x88a8)),
         payload in prop::collection::vec(any::<u8>(), 0..=128),
     ) {
-        let vlan_tags: Vec<VlanTag> = tags
-            .into_iter()
-            .map(|(service, tci)| VlanTag {
-                tpid: if service { 0x88a8 } else { 0x8100 },
-                tci,
-            })
-            .collect();
+        let vlan_tags = VlanTags::from_iter_bounded(tags.into_iter().map(|(service, tci)| VlanTag {
+            tpid: if service { 0x88a8 } else { 0x8100 },
+            tci,
+        }));
         let frame = EthernetFrame {
             destination,
             source,

@@ -5,15 +5,12 @@ pub fn read_u8(input: &[u8], offset: usize) -> Option<u8> {
 
 /// Read one network-order 16-bit value without slicing past the input
 pub fn read_u16(input: &[u8], offset: usize) -> Option<u16> {
-    let (bytes, _) = input.get(offset..)?.split_first_chunk::<2>()?;
-    let [high, low] = *bytes;
-    Some(u16::from_be_bytes([high, low]))
+    l2_core::wire::read_u16_be(input, offset)
 }
 
 /// Read one network-order 32-bit value without reading past the input
 pub fn read_u32(input: &[u8], offset: usize) -> Option<u32> {
-    let (bytes, _) = input.get(offset..)?.split_first_chunk::<4>()?;
-    Some(u32::from_be_bytes(*bytes))
+    l2_core::wire::read_u32_be(input, offset)
 }
 
 /// Borrow a checked subrange without allocating or panicking

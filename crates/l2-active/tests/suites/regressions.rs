@@ -103,7 +103,7 @@ fn dhcpv6_rejects_zero_udp_checksum_and_udp_length_mismatch() -> Result<(), Box<
         let eth = EthernetFrame {
             destination: client_mac.bytes(),
             source: server_mac.bytes(),
-            vlan_tags: Vec::new(),
+            vlan_tags: l2_core::VlanTags::new(),
             field: FrameField::EtherType(0x86dd),
             payload: &ip_buf,
             padding: &[],
@@ -449,7 +449,7 @@ fn vtp_acquisition_superseding_zero_follower_summary_and_delete_constraints()
         let eth = EthernetFrame {
             destination: [1, 0, 0x0c, 0xcc, 0xcc, 0xcc],
             source: peer.bytes(),
-            vlan_tags: Vec::new(),
+            vlan_tags: l2_core::VlanTags::new(),
             field: FrameField::Length(u16::try_from(payload.len())?),
             payload: &payload,
             padding: &[],
@@ -624,7 +624,7 @@ fn mka_preserves_type_bit7_and_supports_32_byte_icv_indicator() -> Result<(), Bo
         let eth = EthernetFrame {
             destination: [1, 0x80, 0xc2, 0, 0, 3],
             source: mac(2)?.bytes(),
-            vlan_tags: Vec::new(),
+            vlan_tags: l2_core::VlanTags::new(),
             field: FrameField::EtherType(0x888e),
             payload: &eapol,
             padding: &[],

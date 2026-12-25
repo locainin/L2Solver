@@ -6,9 +6,9 @@ use std::error::Error;
 #[test]
 fn out_payload_frame_locations_hashes() -> Result<(), Box<dyn Error>> {
     let frames = [
-        frame(100, 0x10, b"ab", vec![], 0)?,
-        frame(104, 0x10, b"ef", vec![], 0)?,
-        frame(102, 0x10, b"cd", vec![], 0)?,
+        frame(100, 0x10, b"ab", &[], 0)?,
+        frame(104, 0x10, b"ef", &[], 0)?,
+        frame(102, 0x10, b"cd", &[], 0)?,
     ];
     let output = run(
         &frames,
@@ -26,10 +26,9 @@ fn out_payload_frame_locations_hashes() -> Result<(), Box<dyn Error>> {
         value.pointer("/range/observations/2/range_offset"),
         Some(&json!(2))
     );
-    let digest = format!(
-        "{:x}",
-        Sha256::digest(frames.first().ok_or("missing frame")?.bytes())
-    );
+    let digest = l2_core::hex::encode_hex(&Sha256::digest(
+        frames.first().ok_or("missing frame")?.bytes(),
+    ));
     assert_eq!(
         value.pointer("/sources/0/captured_sha256"),
         Some(&json!(digest))
@@ -41,7 +40,7 @@ fn out_payload_frame_locations_hashes() -> Result<(), Box<dyn Error>> {
 #[test]
 fn text_report_locations_omit_hashes() -> Result<(), Box<dyn Error>> {
     let output = run(
-        &[frame(100, 0x10, b"ab", vec![], 0)?],
+        &[frame(100, 0x10, b"ab", &[], 0)?],
         &["--packet", "1", "--length", "2"],
     )?;
     assert!(output.status.success());
@@ -55,8 +54,8 @@ fn text_report_locations_omit_hashes() -> Result<(), Box<dyn Error>> {
 fn conflicting_overlaps_remain_source_observations() -> Result<(), Box<dyn Error>> {
     let output = run(
         &[
-            frame(10, 0x10, b"abcd", vec![], 0)?,
-            frame(11, 0x10, b"XY", vec![], 0)?,
+            frame(10, 0x10, b"abcd", &[], 0)?,
+            frame(11, 0x10, b"XY", &[], 0)?,
         ],
         &["--packet", "1", "--length", "4", "--format", "json"],
     )?;
@@ -77,8 +76,8 @@ fn explicit_sequence_wrap_clips_prefix() -> Result<(), Box<dyn Error>> {
     let start = (u32::MAX - 1).to_string();
     let output = run(
         &[
-            frame(u32::MAX - 2, 0x10, b"zab", vec![], 0)?,
-            frame(0, 0x10, b"cde", vec![], 0)?,
+            frame(u32::MAX - 2, 0x10, b"zab", &[], 0)?,
+            frame(0, 0x10, b"cde", &[], 0)?,
         ],
         &[
             "--packet",
@@ -104,7 +103,7 @@ fn explicit_sequence_wrap_clips_prefix() -> Result<(), Box<dyn Error>> {
 #[test]
 fn syn_adjusts_without_creating_payload() -> Result<(), Box<dyn Error>> {
     let output = run(
-        &[frame(99, 0x02, b"abc", vec![], 0)?],
+        &[frame(99, 0x02, b"abc", &[], 0)?],
         &["--packet", "1", "--length", "3", "--format", "json"],
     )?;
     assert!(output.status.success());
@@ -117,9 +116,9 @@ fn syn_adjusts_without_creating_payload() -> Result<(), Box<dyn Error>> {
 #[test]
 fn packet_window_earlier_later_reuse() -> Result<(), Box<dyn Error>> {
     let frames = [
-        frame(10, 0x10, b"ZZ", vec![], 0)?,
-        frame(10, 0x10, b"ab", vec![], 0)?,
-        frame(10, 0x10, b"XY", vec![], 0)?,
+        frame(10, 0x10, b"ZZ", &[], 0)?,
+        frame(10, 0x10, b"ab", &[], 0)?,
+        frame(10, 0x10, b"XY", &[], 0)?,
     ];
     let output = run(
         &frames,

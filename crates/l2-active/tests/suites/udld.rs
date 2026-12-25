@@ -309,7 +309,7 @@ fn wrap_udld_pdu(source: [u8; 6], mut pdu: Vec<u8>) -> Result<Vec<u8>, Box<dyn E
     let eth = l2_core::EthernetFrame {
         destination: [1, 0, 0x0c, 0xcc, 0xcc, 0xcc],
         source,
-        vlan_tags: Vec::new(),
+        vlan_tags: l2_core::VlanTags::new(),
         field: l2_core::FrameField::Length(u16::try_from(payload.len())?),
         payload: &payload,
         padding: &padding,

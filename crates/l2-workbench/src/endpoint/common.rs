@@ -54,30 +54,27 @@ pub(super) fn read_bytes(
         .ok_or_else(|| error("source range exceeds input"))
 }
 
-fn read_array<const N: usize>(bytes: &[u8], offset: usize) -> Result<[u8; N], EndpointImportError> {
-    read_bytes(bytes, offset, N)?
-        .try_into()
-        .map_err(|_| error("fixed-width field is truncated"))
-}
-
 pub(super) fn read_u8(bytes: &[u8], offset: usize) -> Result<u8, EndpointImportError> {
-    Ok(read_array::<1>(bytes, offset)?[0])
+    bytes
+        .get(offset)
+        .copied()
+        .ok_or_else(|| error("source range exceeds input"))
 }
 
 pub(super) fn read_u16(bytes: &[u8], offset: usize) -> Result<u16, EndpointImportError> {
-    Ok(u16::from_le_bytes(read_array(bytes, offset)?))
+    l2_core::wire::read_u16_le(bytes, offset).ok_or_else(|| error("source range exceeds input"))
 }
 
 pub(super) fn read_u32(bytes: &[u8], offset: usize) -> Result<u32, EndpointImportError> {
-    Ok(u32::from_le_bytes(read_array(bytes, offset)?))
+    l2_core::wire::read_u32_le(bytes, offset).ok_or_else(|| error("source range exceeds input"))
 }
 
 pub(super) fn read_u64(bytes: &[u8], offset: usize) -> Result<u64, EndpointImportError> {
-    Ok(u64::from_le_bytes(read_array(bytes, offset)?))
+    l2_core::wire::read_u64_le(bytes, offset).ok_or_else(|| error("source range exceeds input"))
 }
 
 pub(super) fn read_u128(bytes: &[u8], offset: usize) -> Result<u128, EndpointImportError> {
-    Ok(u128::from_le_bytes(read_array(bytes, offset)?))
+    l2_core::wire::read_u128_le(bytes, offset).ok_or_else(|| error("source range exceeds input"))
 }
 
 pub(super) fn decode_utf16(bytes: &[u8], label: &str) -> Result<String, EndpointImportError> {

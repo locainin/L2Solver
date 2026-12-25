@@ -202,7 +202,7 @@ fn pado_accepts_multiple_advertised_service_name_tags() -> Result<(), Box<dyn Er
     let ethernet = EthernetFrame {
         destination: source()?.bytes(),
         source: access_concentrator()?.bytes(),
-        vlan_tags: Vec::new(),
+        vlan_tags: l2_core::VlanTags::new(),
         field: FrameField::EtherType(0x8863),
         payload: &payload,
         padding: &[],
@@ -256,7 +256,7 @@ fn pado(
     let ethernet = EthernetFrame {
         destination: source()?.bytes(),
         source: access_concentrator()?.bytes(),
-        vlan_tags: Vec::new(),
+        vlan_tags: l2_core::VlanTags::new(),
         field: FrameField::EtherType(0x8863),
         payload: &payload,
         padding: &padding,
@@ -280,7 +280,7 @@ fn encode_pado_tags(tags: &[u8]) -> Result<Vec<u8>, Box<dyn Error>> {
     let ethernet = EthernetFrame {
         destination: source()?.bytes(),
         source: access_concentrator()?.bytes(),
-        vlan_tags: Vec::new(),
+        vlan_tags: l2_core::VlanTags::new(),
         field: FrameField::EtherType(0x8863),
         payload: &payload,
         padding: &[],

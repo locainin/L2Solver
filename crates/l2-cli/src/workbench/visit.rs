@@ -417,12 +417,9 @@ fn page_path(number: usize) -> String {
 }
 
 fn valid_digest(value: &str, prefix: &str) -> bool {
-    value.strip_prefix(prefix).is_some_and(|digest| {
-        digest.len() == 64
-            && digest
-                .bytes()
-                .all(|byte| byte.is_ascii_hexdigit() && !byte.is_ascii_uppercase())
-    })
+    value
+        .strip_prefix(prefix)
+        .is_some_and(|digest| digest.len() == 64 && l2_core::hex::is_lowercase_hex(digest))
 }
 
 fn require_directory(path: &Path) -> Result<(), Box<dyn Error>> {

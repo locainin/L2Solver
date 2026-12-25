@@ -44,36 +44,6 @@ pub struct VlanObservation {
     pub packet: u64,
 }
 
-/// Fixed-capacity VLAN tag stack avoiding per-frame heap allocations on hot paths
-#[derive(Clone, Copy, Debug, Default, Eq, Hash, Ord, PartialEq, PartialOrd)]
-pub struct VlanStack {
-    tags: [(u16, u16); 4],
-    len: u8,
-}
-
-impl VlanStack {
-    pub fn from_iter(iter: impl Iterator<Item = (u16, u16)>) -> Self {
-        let mut stack = Self::default();
-        for pair in iter {
-            let index = usize::from(stack.len);
-            let Some(slot) = stack.tags.get_mut(index) else {
-                break;
-            };
-            *slot = pair;
-            stack.len += 1;
-        }
-        stack
-    }
-
-    pub fn as_slice(&self) -> &[(u16, u16)] {
-        self.tags.get(..usize::from(self.len)).unwrap_or(&self.tags)
-    }
-
-    pub fn to_vec(self) -> Vec<(u16, u16)> {
-        self.as_slice().to_vec()
-    }
-}
-
 /// A standards-valid VLAN identifier that cannot represent priority tags or reserved VID 4095
 #[derive(Clone, Copy, Debug, Eq, Ord, PartialEq, PartialOrd, Serialize)]
 #[serde(transparent)]

@@ -123,7 +123,7 @@ fn client_frame(
     let ethernet = EthernetFrame {
         destination: [0xff; 6],
         source,
-        vlan_tags: Vec::new(),
+        vlan_tags: l2_core::VlanTags::new(),
         field: FrameField::EtherType(0x0800),
         payload: &ip,
         padding: &[],

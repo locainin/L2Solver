@@ -49,7 +49,7 @@ fn encode_mka_ethernet(source: MacAddress, body: &[u8]) -> Result<Vec<u8>, Box<d
     let ethernet = EthernetFrame {
         destination: [1, 0x80, 0xc2, 0, 0, 3],
         source: source.bytes(),
-        vlan_tags: Vec::new(),
+        vlan_tags: l2_core::VlanTags::new(),
         field: FrameField::EtherType(0x888e),
         payload: &eapol,
         padding: &[],
@@ -171,7 +171,7 @@ fn encode_mka_to(
     let ethernet = EthernetFrame {
         destination,
         source,
-        vlan_tags: Vec::new(),
+        vlan_tags: l2_core::VlanTags::new(),
         field: FrameField::EtherType(0x888e),
         payload: &eapol,
         padding: &[],

@@ -3,15 +3,14 @@
 use crate::{
     BridgeIdentity, InterfaceObservation, Neighbor, ProtocolIdentityObservation,
     ProtocolObservation, ResourceLimit, ResourceLimitStatus, StpObservation, VlanObservation,
-    model::VlanStack,
 };
 use l2_capture::VlanAuxData;
 use l2_codecs::{LldpFrame, StpFrame};
-use l2_core::{EthernetFrame, VlanTag};
+use l2_core::{EthernetFrame, VlanTag, VlanTags};
 use l2_discovery::{Fingerprint, IdentityRole, NetworkAddress, Protocol, ProtocolIdentity};
 use std::collections::{HashMap, HashSet};
 
-type VlanKey = (u32, u32, VlanStack);
+type VlanKey = (u32, u32, VlanTags);
 
 #[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
 struct IdentityKey {
@@ -22,7 +21,7 @@ struct IdentityKey {
     source_mac: [u8; 6],
     claimed_mac: Option<[u8; 6]>,
     address: Option<NetworkAddress>,
-    vlan_tags: VlanStack,
+    vlan_tags: VlanTags,
     vlan_aux: Option<(u16, u16)>,
 }
 
@@ -85,8 +84,7 @@ fn reserve(
 }
 
 pub fn mac(address: [u8; 6]) -> String {
-    let [first, second, third, fourth, fifth, sixth] = address;
-    format!("{first:02x}:{second:02x}:{third:02x}:{fourth:02x}:{fifth:02x}:{sixth:02x}")
+    l2_core::format_mac(address)
 }
 
 pub fn ethernet(
@@ -113,7 +111,7 @@ pub fn ethernet(
         changed = true;
     }
     if !frame.vlan_tags.is_empty() {
-        let tags = VlanStack::from_iter(frame.vlan_tags.iter().map(|tag| (tag.tpid, tag.tci)));
+        let tags = VlanTags::from_slice(&frame.vlan_tags);
         let vlan_key = (scope.0, scope.1, tags);
         if !tracker.vlan_keys.contains(&vlan_key)
             && reserve(
@@ -125,7 +123,7 @@ pub fn ethernet(
         {
             tracker.vlan_keys.insert(vlan_key);
             interface.vlans.push(VlanObservation {
-                tags: tags.to_vec(),
+                tags: tags.iter().map(|tag| (tag.tpid, tag.tci)).collect(),
                 packet: sequence,
             });
             changed = true;
@@ -232,7 +230,7 @@ pub fn protocol_identity(
     tracker: &mut InventoryTracker,
     status: &mut ResourceLimitStatus,
 ) -> bool {
-    let vlan_tags = VlanStack::from_iter(vlan_context.0.iter().map(|tag| (tag.tpid, tag.tci)));
+    let vlan_tags = VlanTags::from_slice(vlan_context.0);
     // Identity keys retain source and VLAN scope to avoid cross-segment merging
     let key = IdentityKey {
         section: interface.section,
@@ -266,7 +264,7 @@ pub fn protocol_identity(
         source_mac: mac(identity.source_mac),
         claimed_mac: identity.claimed_mac.map(mac),
         address: identity.address,
-        vlan_tags: vlan_tags.to_vec(),
+        vlan_tags: vlan_tags.iter().map(|tag| (tag.tpid, tag.tci)).collect(),
         vlan_aux: key.vlan_aux,
         frames: 1,
         packet: sequence,

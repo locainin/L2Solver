@@ -29,7 +29,7 @@ pub(super) fn encode(
     let ethernet = EthernetFrame {
         destination: SLOW_PROTOCOLS_GROUP,
         source: source.bytes(),
-        vlan_tags: Vec::new(),
+        vlan_tags: l2_core::VlanTags::new(),
         field: FrameField::EtherType(SLOW_PROTOCOLS_ETHERTYPE),
         payload: &payload,
         padding: &[],

@@ -7,14 +7,7 @@ use crate::cdp_fixture::GOLDEN as CDP;
 const SNAP: &[u8] = &[0xaa, 0xaa, 3, 0, 0, 0x0c, 0x20, 0];
 
 fn hex(value: &str) -> Result<Vec<u8>, Box<dyn Error>> {
-    let (pairs, remainder) = value.as_bytes().as_chunks::<2>();
-    if !remainder.is_empty() {
-        return Err("hex fixture has an odd length".into());
-    }
-    pairs
-        .iter()
-        .map(|pair| Ok(u8::from_str_radix(std::str::from_utf8(pair)?, 16)?))
-        .collect()
+    Ok(l2_core::hex::decode_hex(value)?)
 }
 
 fn payload(body: &[u8]) -> Vec<u8> {
@@ -149,7 +142,7 @@ fn inconsistent_length() -> Result<(), Box<dyn Error>> {
         let frame = EthernetFrame {
             destination: [0xff; 6],
             source: [0; 6],
-            vlan_tags: Vec::new(),
+            vlan_tags: l2_core::VlanTags::new(),
             field: FrameField::Length(declared),
             payload: &payload,
             padding: &[],
@@ -169,7 +162,7 @@ fn captured_prefixes() -> Result<(), Box<dyn Error>> {
         let frame = EthernetFrame {
             destination: [0xff; 6],
             source: [0; 6],
-            vlan_tags: Vec::new(),
+            vlan_tags: l2_core::VlanTags::new(),
             field: FrameField::Length(declared),
             payload: payload.get(..end).ok_or("missing prefix")?,
             padding: &[],

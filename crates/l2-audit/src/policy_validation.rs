@@ -159,8 +159,5 @@ pub(super) fn validate_label(value: &str) -> Result<(), AuditError> {
 }
 
 fn is_canonical_mac(value: &str) -> bool {
-    value.split(':').count() == 6
-        && value
-            .split(':')
-            .all(|part| part.len() == 2 && part.bytes().all(|byte| byte.is_ascii_hexdigit()))
+    l2_core::parse_mac(value).is_ok()
 }

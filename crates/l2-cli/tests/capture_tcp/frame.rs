@@ -2,7 +2,7 @@ use l2_capture::{
     CaptureMetadata, CaptureTimestamp, CapturedFrame, Direction, FcsStatus, InterfaceId,
     TimestampSource,
 };
-use l2_core::{EthernetFrame, FrameField, VlanTag};
+use l2_core::{EthernetFrame, FrameField, VlanTag, VlanTags};
 use l2_pcap::TimestampResolution;
 use std::error::Error;
 
@@ -10,7 +10,7 @@ pub fn frame(
     sequence: u32,
     flags: u8,
     payload: &[u8],
-    tags: Vec<VlanTag>,
+    tags: &[VlanTag],
     interface: u32,
 ) -> Result<CapturedFrame, Box<dyn Error>> {
     let mut tcp = Vec::new();
@@ -31,7 +31,7 @@ pub fn frame(
     let ethernet = EthernetFrame {
         destination: [2, 0, 0, 0, 0, 2],
         source: [2, 0, 0, 0, 0, 1],
-        vlan_tags: tags,
+        vlan_tags: VlanTags::try_from_slice(tags)?,
         payload: &ip,
         padding: &[],
         field: FrameField::EtherType(0x0800),

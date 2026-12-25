@@ -614,17 +614,9 @@ fn indexed_device(prefix: &[u8], index: u8) -> Vec<u8> {
     let mut value = Vec::with_capacity(prefix.len() + 3);
     value.extend_from_slice(prefix);
     value.push(b'-');
-    value.push(hex_digit(index >> 4));
-    value.push(hex_digit(index & 0x0f));
+    value.push(l2_core::hex::hex_digit(index >> 4));
+    value.push(l2_core::hex::hex_digit(index));
     value
-}
-
-const fn hex_digit(value: u8) -> u8 {
-    if value < 10 {
-        b'0' + value
-    } else {
-        b'a' + value - 10
-    }
 }
 
 fn encode_profile(

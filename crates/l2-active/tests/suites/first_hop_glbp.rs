@@ -358,10 +358,10 @@ fn glbp_monitor_classification() -> Result<(), Box<dyn Error>> {
     let tagged_eth = EthernetFrame {
         destination: eth.destination,
         source: eth.source,
-        vlan_tags: vec![VlanTag {
+        vlan_tags: l2_core::VlanTags::from_slice(&[VlanTag {
             tpid: TPID_8021Q,
             tci: 10,
-        }],
+        }]),
         field: eth.field,
         payload: eth.payload,
         padding: &[],

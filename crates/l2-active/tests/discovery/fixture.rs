@@ -56,7 +56,7 @@ pub fn lldp(ttl: u16, scope: u8) -> Result<Vec<u8>, Box<dyn Error>> {
     let frame = EthernetFrame {
         destination: [1, 0x80, 0xc2, 0, 0, scope],
         source: [2, 0, 0, 0, 0, 1],
-        vlan_tags: Vec::new(),
+        vlan_tags: l2_core::VlanTags::new(),
         field: FrameField::EtherType(0x88cc),
         payload: &payload,
         padding: &[],

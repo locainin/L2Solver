@@ -60,13 +60,9 @@ pub(super) fn hex_encode(
 }
 
 const fn hex_digit(nibble: u8, case: HexCase) -> u8 {
-    if nibble < 10 {
-        b'0' + nibble
-    } else {
-        match case {
-            HexCase::Upper => b'A' + nibble - 10,
-            HexCase::Lower => b'a' + nibble - 10,
-        }
+    match case {
+        HexCase::Upper => l2_core::hex::hex_digit_upper(nibble),
+        HexCase::Lower => l2_core::hex::hex_digit(nibble),
     }
 }
 

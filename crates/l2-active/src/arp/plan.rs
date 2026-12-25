@@ -112,7 +112,7 @@ fn request(
     let ethernet = EthernetFrame {
         destination: [0xff; 6],
         source: source_mac.bytes(),
-        vlan_tags: Vec::new(),
+        vlan_tags: l2_core::VlanTags::new(),
         field: FrameField::EtherType(0x0806),
         payload: &payload,
         padding: &[0; 18],

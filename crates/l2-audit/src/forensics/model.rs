@@ -1,6 +1,5 @@
-use crate::model::VlanStack;
 use l2_capture::{CaptureMetadata, InterfaceId};
-use l2_core::EthernetFrame;
+use l2_core::{EthernetFrame, VlanTag, VlanTags};
 use l2_discovery::NetworkAddress;
 use l2_discovery::link::{CookedFrame, NetworkEnvelope};
 use serde::Serialize;
@@ -10,7 +9,7 @@ use serde::Serialize;
 pub(super) struct ScopeKey {
     section: u32,
     interface: u32,
-    vlan_ids: VlanStack,
+    vlan_ids: VlanTags,
     vlan_aux: Option<(u16, u16)>,
     cooked_ifindex: Option<u32>,
 }
@@ -19,7 +18,7 @@ impl ScopeKey {
     pub(super) fn from_ethernet(metadata: &CaptureMetadata, frame: &EthernetFrame<'_>) -> Self {
         Self::from_parts(
             metadata.interface(),
-            frame.vlan_tags.iter().map(|tag| (tag.tpid, tag.tci)),
+            frame.vlan_tags.iter().copied(),
             metadata.vlan().map(|tag| (tag.tpid, tag.tci)),
             None,
         )
@@ -42,14 +41,14 @@ impl ScopeKey {
 
     fn from_parts(
         source: InterfaceId,
-        tags: impl Iterator<Item = (u16, u16)>,
+        tags: impl Iterator<Item = VlanTag>,
         auxiliary: Option<(u16, u16)>,
         cooked_ifindex: Option<u32>,
     ) -> Self {
         Self {
             section: source.section,
             interface: source.index,
-            vlan_ids: VlanStack::from_iter(tags.map(|(tpid, tci)| (tpid, tci & 0x0fff))),
+            vlan_ids: VlanTags::from_iter_bounded(tags.map(VlanTag::with_vid_only)),
             vlan_aux: auxiliary.map(|(tpid, tci)| (tpid, tci & 0x0fff)),
             cooked_ifindex,
         }
@@ -59,17 +58,21 @@ impl ScopeKey {
         // Reserved VID 4095 cannot identify a valid VLAN membership
         !self
             .vlan_ids
-            .as_slice()
             .iter()
-            .chain(self.vlan_aux.iter())
-            .any(|(_, vid)| *vid == 4095)
+            .map(|tag| tag.tci)
+            .chain(self.vlan_aux.iter().map(|(_, vid)| *vid))
+            .any(|vid| vid == 4095)
     }
 
     pub(super) fn into_scope(self) -> ForensicScope {
         ForensicScope {
             section: self.section,
             interface: self.interface,
-            vlan_ids: self.vlan_ids.to_vec(),
+            vlan_ids: self
+                .vlan_ids
+                .iter()
+                .map(|tag| (tag.tpid, tag.tci))
+                .collect(),
             vlan_aux: self.vlan_aux,
             cooked_ifindex: self.cooked_ifindex,
         }

@@ -1,6 +1,6 @@
 use crate::error::{DecodeContext, DecodeError};
 use crate::ethernet::{EthernetFrame, FrameField};
-use crate::vlan::VlanTag;
+use crate::vlan::{VlanTag, VlanTags};
 use crate::{
     ETHERTYPE_MIN, LENGTH_FIELD_MAX, MAX_FRAME_LEN, MAX_VLAN_TAGS, TPID_8021AD, TPID_8021Q,
 };
@@ -88,8 +88,8 @@ pub fn decode(input: &[u8]) -> Result<EthernetFrame<'_>, DecodeError> {
 fn decode_vlan_tags(
     mut field_value: u16,
     mut remainder: &[u8],
-) -> Result<(u16, &[u8], Vec<VlanTag>), DecodeError> {
-    let mut vlan_tags = Vec::new();
+) -> Result<(u16, &[u8], VlanTags), DecodeError> {
+    let mut vlan_tags = VlanTags::new();
 
     // Each supported TPID is followed by TCI and the next type or length field
     while matches!(field_value, TPID_8021Q | TPID_8021AD) {
@@ -115,10 +115,15 @@ fn decode_vlan_tags(
             });
         };
         let [tci0, tci1, next_field0, next_field1] = *tag;
-        vlan_tags.push(VlanTag {
-            tpid: field_value,
-            tci: u16::from_be_bytes([tci0, tci1]),
-        });
+        if vlan_tags
+            .try_push(VlanTag {
+                tpid: field_value,
+                tci: u16::from_be_bytes([tci0, tci1]),
+            })
+            .is_err()
+        {
+            return Err(DecodeError::TooManyVlanTags { max: MAX_VLAN_TAGS });
+        }
         field_value = u16::from_be_bytes([next_field0, next_field1]);
         remainder = after_tag;
     }

@@ -779,15 +779,7 @@ fn is_zip(bytes: &[u8]) -> bool {
         || has_zip_end_record(bytes)
 }
 
-pub(in crate::workbench) fn encode_hex(bytes: &[u8]) -> String {
-    use fmt::Write as _;
-
-    let mut output = String::with_capacity(bytes.len().saturating_mul(2));
-    for byte in bytes {
-        let _ = write!(output, "{byte:02x}");
-    }
-    output
-}
+pub(in crate::workbench) use l2_core::hex::encode_hex;
 
 #[cfg(test)]
 mod regression_tests {

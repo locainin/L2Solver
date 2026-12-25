@@ -10,7 +10,7 @@ fn status(kind: u16, payload: &[u8]) -> Option<(Protocol, FingerprintStatus)> {
     fingerprint(&EthernetFrame {
         destination: [0; 6],
         source: [0; 6],
-        vlan_tags: Vec::new(),
+        vlan_tags: l2_core::VlanTags::new(),
         field: FrameField::EtherType(kind),
         payload,
         padding: &[],

@@ -398,10 +398,7 @@ impl PacketFacts {
 }
 
 pub fn mac_text(mac: Option<[u8; 6]>) -> Option<String> {
-    let [first, second, third, fourth, fifth, sixth] = mac?;
-    Some(format!(
-        "{first:02x}:{second:02x}:{third:02x}:{fourth:02x}:{fifth:02x}:{sixth:02x}"
-    ))
+    mac.map(l2_core::format_mac)
 }
 
 fn matches_display<T: fmt::Display>(value: Option<T>, expected: &str) -> bool {
@@ -409,12 +406,7 @@ fn matches_display<T: fmt::Display>(value: Option<T>, expected: &str) -> bool {
 }
 
 fn matches_mac(mac: Option<[u8; 6]>, expected: &str) -> bool {
-    mac.is_some_and(|[a, b, c, d, e, f]| {
-        matches_formatted(
-            expected,
-            format_args!("{a:02x}:{b:02x}:{c:02x}:{d:02x}:{e:02x}:{f:02x}"),
-        )
-    })
+    mac.is_some_and(|bytes| l2_core::format_mac_ascii(bytes).as_slice() == expected.as_bytes())
 }
 
 fn matches_formatted(expected: &str, args: fmt::Arguments<'_>) -> bool {

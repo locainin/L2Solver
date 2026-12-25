@@ -40,7 +40,7 @@ fn encode_eth(
     let frame = EthernetFrame {
         destination: dst,
         source: src,
-        vlan_tags: vlans.to_vec(),
+        vlan_tags: l2_core::VlanTags::try_from_slice(vlans)?,
         field,
         payload,
         padding: &[],

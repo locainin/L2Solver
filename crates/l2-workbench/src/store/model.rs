@@ -291,12 +291,5 @@ fn serialize_hex<S>(bytes: &[u8], serializer: S) -> std::result::Result<S::Ok, S
 where
     S: serde::Serializer,
 {
-    use serde::ser::Error;
-
-    let encoded = bytes.iter().try_fold(String::new(), |mut output, byte| {
-        use std::fmt::Write;
-        write!(output, "{byte:02x}").map_err(S::Error::custom)?;
-        Ok(output)
-    })?;
-    serializer.serialize_str(&encoded)
+    serializer.serialize_str(&l2_core::hex::encode_hex(bytes))
 }

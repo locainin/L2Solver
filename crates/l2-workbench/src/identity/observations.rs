@@ -22,12 +22,7 @@ pub(super) fn header_associations(events: &[ResolvedEvent]) -> Vec<HeaderAssocia
                 continue;
             };
             // A MAC next hop can carry many remote IPs, so this is never a host binding
-            if mac.len() == 17
-                && mac.split(':').count() == 6
-                && mac.split(':').all(|part| {
-                    part.len() == 2 && part.bytes().all(|byte| byte.is_ascii_hexdigit())
-                })
-            {
+            if l2_core::parse_mac(mac).is_ok() {
                 result.push(HeaderAssociation {
                     event_index,
                     role,

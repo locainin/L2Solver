@@ -93,16 +93,4 @@ pub(super) fn context_details(context: Option<&MessageContext>) -> Value {
     })
 }
 
-pub(super) fn encode_hex(bytes: &[u8]) -> String {
-    const HEX: &[u8; 16] = b"0123456789abcdef";
-    let mut encoded = String::with_capacity(bytes.len().saturating_mul(2));
-    for &byte in bytes {
-        if let Some(&high) = HEX.get(usize::from(byte >> 4)) {
-            encoded.push(char::from(high));
-        }
-        if let Some(&low) = HEX.get(usize::from(byte & 0x0f)) {
-            encoded.push(char::from(low));
-        }
-    }
-    encoded
-}
+pub(super) use l2_core::hex::encode_hex;

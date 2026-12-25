@@ -1,4 +1,4 @@
-use crate::vlan::VlanTag;
+use crate::vlan::VlanTags;
 
 // A decoded frame borrows payload bytes so parsing does not copy unbounded input
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -8,7 +8,7 @@ pub struct EthernetFrame<'a> {
     /// Source MAC address in wire order
     pub source: [u8; 6],
     /// Supported VLAN tags in their original nesting order
-    pub vlan_tags: Vec<VlanTag>,
+    pub vlan_tags: VlanTags,
     /// Protocol data, or the declared IEEE 802.3 data section
     pub payload: &'a [u8],
     /// Bytes after a declared IEEE 802.3 payload length

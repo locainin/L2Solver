@@ -11,7 +11,7 @@ const fn eth_field(field: FrameField, payload: &[u8]) -> EthernetFrame<'_> {
     EthernetFrame {
         destination: [0xff; 6],
         source: TEST_SOURCE,
-        vlan_tags: Vec::new(),
+        vlan_tags: l2_core::VlanTags::new(),
         payload,
         padding: &[],
         field,

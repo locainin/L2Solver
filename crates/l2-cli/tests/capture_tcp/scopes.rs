@@ -15,7 +15,7 @@ fn interface_vlan_without_pcp_identity() -> Result<(), Box<dyn Error>> {
         tci: 0xe007,
         ..vlan_7
     };
-    let mut reverse = frame(10, 0x10, b"XY", vec![vlan_7], 0)?.bytes().to_vec();
+    let mut reverse = frame(10, 0x10, b"XY", &[vlan_7], 0)?.bytes().to_vec();
     // Swap IPv4 endpoints and TCP ports while retaining a valid bounded layout
     for (left, right) in [(30, 34), (31, 35), (32, 36), (33, 37), (42, 44), (43, 45)] {
         reverse.swap(left, right);
@@ -23,11 +23,11 @@ fn interface_vlan_without_pcp_identity() -> Result<(), Box<dyn Error>> {
     let original = u32::try_from(reverse.len())?;
     let reverse = CapturedFrame::new(reverse, metadata(0, original))?;
     let frames = [
-        frame(10, 0x10, b"ab", vec![vlan_7], 0)?,
-        frame(10, 0x10, b"XY", vec![vlan_8], 0)?,
-        frame(10, 0x10, b"XY", vec![vlan_7], 1)?,
+        frame(10, 0x10, b"ab", &[vlan_7], 0)?,
+        frame(10, 0x10, b"XY", &[vlan_8], 0)?,
+        frame(10, 0x10, b"XY", &[vlan_7], 1)?,
         reverse,
-        frame(12, 0x10, b"cd", vec![priority_vlan_7], 0)?,
+        frame(12, 0x10, b"cd", &[priority_vlan_7], 0)?,
     ];
     let output = run(
         &frames,
@@ -55,7 +55,7 @@ fn interface_vlan_without_pcp_identity() -> Result<(), Box<dyn Error>> {
 
 #[test]
 fn unresolved_packet_blocks_complete_range() -> Result<(), Box<dyn Error>> {
-    let good = frame(10, 0x10, b"ab", vec![], 0)?;
+    let good = frame(10, 0x10, b"ab", &[], 0)?;
     let bytes = good
         .bytes()
         .get(..42)
@@ -84,7 +84,7 @@ fn unresolved_packet_blocks_complete_range() -> Result<(), Box<dyn Error>> {
 
 #[test]
 fn unresolved_references_bounded_counts_continue() -> Result<(), Box<dyn Error>> {
-    let good = frame(10, 0x10, b"ab", vec![], 0)?;
+    let good = frame(10, 0x10, b"ab", &[], 0)?;
     let prefix = good
         .bytes()
         .get(..42)
@@ -116,8 +116,8 @@ fn unresolved_references_bounded_counts_continue() -> Result<(), Box<dyn Error>>
 
 #[test]
 fn same_ip_cannot_fill_gap() -> Result<(), Box<dyn Error>> {
-    let first = frame(10, 0x10, b"ab", vec![], 0)?;
-    let mut bytes = frame(12, 0x10, b"cd", vec![], 0)?.bytes().to_vec();
+    let first = frame(10, 0x10, b"ab", &[], 0)?;
+    let mut bytes = frame(12, 0x10, b"cd", &[], 0)?.bytes().to_vec();
     *bytes.get_mut(38).ok_or("missing TCP port byte")? ^= 1;
     let other_port = CapturedFrame::new(bytes, first.metadata().clone())?;
     let output = run(
@@ -133,7 +133,7 @@ fn same_ip_cannot_fill_gap() -> Result<(), Box<dyn Error>> {
 
 #[test]
 fn truncated_arp_not_tcp_range() -> Result<(), Box<dyn Error>> {
-    let anchor = frame(10, 0x10, b"ab", vec![], 0)?;
+    let anchor = frame(10, 0x10, b"ab", &[], 0)?;
     let mut bytes = anchor
         .bytes()
         .get(..22)
@@ -164,7 +164,7 @@ fn truncated_arp_not_tcp_range() -> Result<(), Box<dyn Error>> {
 
 #[test]
 fn fragmented_udp_cannot_tcp_tuple() -> Result<(), Box<dyn Error>> {
-    let anchor = frame(10, 0x10, b"a", vec![], 0)?;
+    let anchor = frame(10, 0x10, b"a", &[], 0)?;
     let udp_fragment = ipv4_fragment(17)?;
     let output = run(
         &[anchor, udp_fragment],
@@ -185,7 +185,7 @@ fn fragmented_udp_cannot_tcp_tuple() -> Result<(), Box<dyn Error>> {
 
 #[test]
 fn truncated_udp_cannot_tcp_tuple() -> Result<(), Box<dyn Error>> {
-    let anchor = frame(10, 0x10, b"a", vec![], 0)?;
+    let anchor = frame(10, 0x10, b"a", &[], 0)?;
     let udp_packet = truncated_ipv4_packet(17)?;
     let output = run(
         &[anchor, udp_packet],
@@ -227,7 +227,7 @@ fn ipv6_fragment_cannot_tcp_tuple() -> Result<(), Box<dyn Error>> {
 
 #[test]
 fn fragmented_tcp_remains_unresolved() -> Result<(), Box<dyn Error>> {
-    let anchor = frame(10, 0x10, b"a", vec![], 0)?;
+    let anchor = frame(10, 0x10, b"a", &[], 0)?;
     let tcp_fragment = ipv4_fragment(6)?;
     let output = run(
         &[anchor, tcp_fragment],
@@ -264,7 +264,7 @@ fn ipv6_fragment_extension_remains_unresolved() -> Result<(), Box<dyn Error>> {
 }
 
 fn ipv4_fragment(protocol: u8) -> Result<CapturedFrame, Box<dyn Error>> {
-    let mut bytes = frame(10, 0x10, b"", vec![], 0)?.bytes().to_vec();
+    let mut bytes = frame(10, 0x10, b"", &[], 0)?.bytes().to_vec();
     let ip = 14;
     *bytes.get_mut(ip + 9).ok_or("missing IPv4 protocol")? = protocol;
     bytes
@@ -288,7 +288,7 @@ fn ipv4_fragment(protocol: u8) -> Result<CapturedFrame, Box<dyn Error>> {
 }
 
 fn truncated_ipv4_packet(protocol: u8) -> Result<CapturedFrame, Box<dyn Error>> {
-    let mut bytes = frame(10, 0x10, b"", vec![], 0)?.bytes().to_vec();
+    let mut bytes = frame(10, 0x10, b"", &[], 0)?.bytes().to_vec();
     let original_length = u32::try_from(bytes.len())?;
     let ip = 14;
     *bytes.get_mut(ip + 9).ok_or("missing IPv4 protocol")? = protocol;
@@ -348,7 +348,7 @@ fn ethernet_ipv6(ip: &[u8]) -> Result<CapturedFrame, Box<dyn Error>> {
     let ethernet = EthernetFrame {
         destination: [2, 0, 0, 0, 0, 2],
         source: [2, 0, 0, 0, 0, 1],
-        vlan_tags: vec![],
+        vlan_tags: l2_core::VlanTags::new(),
         payload: ip,
         padding: &[],
         field: FrameField::EtherType(0x86dd),

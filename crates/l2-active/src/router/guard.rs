@@ -374,7 +374,7 @@ fn ethernet<const N: usize>(
     let frame = EthernetFrame {
         destination: ALL_NODES_MAC,
         source: source_mac.bytes(),
-        vlan_tags: Vec::new(),
+        vlan_tags: l2_core::VlanTags::new(),
         field: FrameField::EtherType(0x86dd),
         payload,
         padding: &[],
