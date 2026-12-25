@@ -53,13 +53,14 @@ impl fmt::Display for StructureError {
 impl std::error::Error for StructureError {}
 
 /// Verify every Rust file under `crates/`, `xtask/`, and `fuzz/` satisfies the
-/// line ceiling and keeps `mod.rs` files strictly to declarations and re-exports
+/// line ceiling and keeps `mod.rs` files limited to module declarations,
+/// re-exports, and constant definitions
 ///
 /// # Errors
 ///
 /// Returns an error when any directory or file cannot be read, or returns
 /// [`StructureError`] when one or more files exceed [`MAX_RUST_FILE_LINES`] or
-/// a `mod.rs` file defines items beyond module declarations and re-exports
+/// a `mod.rs` file defines functions, types, `impl` blocks, statics, or macros
 pub fn check(root: &Path) -> Result<(), Box<dyn std::error::Error>> {
     let mut violations = Vec::new();
     let mut files = Vec::new();
@@ -112,9 +113,11 @@ fn collect_rust_files(dir: &Path, out: &mut Vec<PathBuf>) -> Result<(), std::io:
 }
 
 fn check_mod_file(relative: &Path, text: &str, violations: &mut Vec<String>) {
+    let mut block_comment_depth: usize = 0;
     for (index, raw_line) in text.lines().enumerate() {
-        let line = raw_line.trim_start();
-        if line.is_empty() || line.starts_with("//") || line.starts_with('#') {
+        let stripped = strip_comments(raw_line, &mut block_comment_depth);
+        let line = stripped.trim_start();
+        if line.is_empty() || line.starts_with('#') {
             continue;
         }
         let remainder = strip_leading_qualifiers(line);
@@ -125,11 +128,70 @@ fn check_mod_file(relative: &Path, text: &str, violations: &mut Vec<String>) {
         if DISALLOWED_MOD_KEYWORDS.contains(&first_token) {
             let line_number = index + 1;
             violations.push(format!(
-                "{}:{line_number}: mod.rs must contain only declarations and re-exports (found `{first_token}`)",
+                "{}:{line_number}: mod.rs must not define `{first_token}` items",
                 relative.display()
             ));
         }
     }
+}
+
+/// Remove line comments (`//`) and nested Rust block comments (`/* ... */`) from one line
+fn strip_comments(line: &str, block_depth: &mut usize) -> String {
+    let bytes = line.as_bytes();
+    let mut out = String::with_capacity(line.len());
+    let mut idx = 0;
+    let mut in_string = false;
+    let mut escaped = false;
+    while idx < bytes.len() {
+        let current = bytes.get(idx).copied();
+        let next = bytes.get(idx + 1).copied();
+        if *block_depth > 0 {
+            if current == Some(b'/') && next == Some(b'*') {
+                *block_depth += 1;
+                idx += 2;
+            } else if current == Some(b'*') && next == Some(b'/') {
+                *block_depth -= 1;
+                idx += 2;
+            } else {
+                idx += 1;
+            }
+            continue;
+        }
+        if in_string {
+            if let Some(ch) = line.get(idx..).and_then(|s| s.chars().next()) {
+                out.push(ch);
+                idx += ch.len_utf8();
+                if escaped {
+                    escaped = false;
+                } else if ch == '\\' {
+                    escaped = true;
+                } else if ch == '"' {
+                    in_string = false;
+                }
+            } else {
+                break;
+            }
+            continue;
+        }
+        if current == Some(b'/') && next == Some(b'/') {
+            break;
+        }
+        if current == Some(b'/') && next == Some(b'*') {
+            *block_depth += 1;
+            idx += 2;
+            continue;
+        }
+        if let Some(ch) = line.get(idx..).and_then(|s| s.chars().next()) {
+            if ch == '"' {
+                in_string = true;
+            }
+            out.push(ch);
+            idx += ch.len_utf8();
+        } else {
+            break;
+        }
+    }
+    out
 }
 
 fn strip_leading_qualifiers(mut line: &str) -> &str {
