@@ -1,3 +1,4 @@
+use crate::support::TestResult;
 use l2_workbench::{
     artifact::ArtifactValidationFormat,
     derivation::{
@@ -16,9 +17,6 @@ use l2_workbench::{
         infer_relational_transform_candidates_with_evaluator,
     },
 };
-use std::error::Error;
-
-type TestResult<T> = Result<T, Box<dyn Error>>;
 
 #[path = "relational/search/cursor_anchor.rs"]
 mod cursor_anchor;

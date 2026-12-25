@@ -1,4 +1,4 @@
-use crate::cooked_analysis;
+use crate::support::cooked_analysis;
 use l2_workbench::behavior::{BehaviorConfig, BehaviorKind, analyze_case};
 use std::error::Error;
 

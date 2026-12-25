@@ -1,5 +1,5 @@
 use super::support::tcp;
-use crate::{TestResult, first_stream};
+use super::{TestResult, first_stream};
 use l2_workbench::reconstruction::{InputSelection, Reconstructor};
 
 const SOURCE_ID: &str = "sha256:0000000000000000000000000000000000000000000000000000000000000000";

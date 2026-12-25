@@ -7,10 +7,6 @@ mod working_set;
 
 pub use helpers::LeaseAllocError;
 
-#[cfg(test)]
-#[path = "../../tests/job/memory/split.rs"]
-mod split_tests;
-
 pub use buffering::{BufferedCase, BufferedCaseSnapshot};
 pub use system::{CgroupMemoryEvents, CgroupMemorySnapshot, SystemMemorySnapshot};
 pub use working_set::{MemoryWorkingSet, ProcessWorkingSet, WorkingSetSnapshot};

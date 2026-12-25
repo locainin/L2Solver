@@ -1,4 +1,4 @@
-use crate::TestResult;
+use super::TestResult;
 use l2_workbench::{
     derivation::{Operation, run},
     job::{MemoryBudget, MemoryClass},

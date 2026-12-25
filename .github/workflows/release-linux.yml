@@ -195,7 +195,7 @@ jobs:
       - name: Test workbench without image analysis
         run: >-
           cargo test --locked -p l2-workbench --no-default-features
-          --lib --test artifact
+          --lib --test workbench artifact::
 
       - name: Check reporting and lean build profiles
         run: |

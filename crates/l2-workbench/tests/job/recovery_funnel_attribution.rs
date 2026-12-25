@@ -1,65 +1,27 @@
 use super::recovery_transition::sample;
+use crate::support::TestResult;
 use l2_workbench::job::{
-    Job, RecoveryCandidateSample, RecoveryFunnelAdmission, RecoveryTransition,
-    RecoveryTransitionOutcome, RecoveryTransitionSample, RecoveryTransitionStage,
+    Job, RecoveryArtifactSample, RecoveryCandidateSample, RecoveryFunnelAdmission,
+    RecoveryFunnelAttribution, RecoveryFunnelEvent, RecoveryFunnelIdentity, RecoveryFunnelInput,
+    RecoveryFunnelRegistration, RecoveryPublicationSample, RecoveryPublicationSourceBasis,
+    RecoveryTransition, RecoveryTransitionOutcome, RecoveryTransitionSample,
+    RecoveryTransitionStage, WorkSnapshot,
 };
-use std::error::Error;
+use serde_json::{Value, json};
 
-type TestResult = Result<(), Box<dyn Error>>;
 type CohortFixture = (Job, Vec<Job>, Vec<RecoveryCandidateSample>);
 
-#[test]
-fn source_registration_without_an_admission_outcome_stays_unknown() -> TestResult {
-    use l2_workbench::job::{
-        RecoveryFunnelIdentity, RecoveryFunnelInput, RecoveryFunnelRegistration,
-    };
-    let job = Job::new("unresolved cohort admission");
-    let input = RecoveryFunnelInput {
-        node_id: 20,
-        session_node_id: 30,
-    };
-    job.register_recovery_cohort(RecoveryFunnelRegistration {
-        identity: RecoveryFunnelIdentity {
-            source_sha256: [1; 32],
-            cohort_sha256: [2; 32],
-        },
-        inputs: &[input],
-        total_inputs: 1,
-        admission: RecoveryFunnelAdmission::Unknown,
-    })?;
-    let wire = serde_json::to_value(job.snapshot()?.recovery_transitions)?;
-    let cohort = wire.pointer("/cohorts/0").ok_or("cohort is missing")?;
-    assert_eq!(cohort.get("sessions"), Some(&serde_json::json!([30])));
-    assert_eq!(
-        cohort.get("last_viable_stage"),
-        Some(&serde_json::json!(null))
-    );
-    let stage = cohort
-        .get("stages")
-        .and_then(serde_json::Value::as_array)
-        .and_then(|stages| {
-            stages
-                .iter()
-                .find(|stage| stage.get("stage") == Some(&serde_json::json!("cohort")))
-        })
-        .ok_or("cohort stage is missing")?;
-    assert_eq!(
-        stage.get("candidates_with_survivors"),
-        Some(&serde_json::json!(0))
-    );
-    assert_eq!(stage.get("omitted_candidates"), Some(&serde_json::json!(0)));
-    assert_eq!(
-        stage.get("search_complete_within_plan"),
-        Some(&serde_json::json!(null))
-    );
-    Ok(())
+fn first_artifact(candidates: &[RecoveryCandidateSample]) -> TestResult<RecoveryArtifactSample> {
+    Ok(RecoveryArtifactSample {
+        sha256: candidates
+            .first()
+            .ok_or("candidate is missing")?
+            .input_blob_sha256,
+        byte_length: 5,
+    })
 }
 
-fn independently_validated_cohorts() -> Result<CohortFixture, Box<dyn Error>> {
-    use l2_workbench::job::{
-        RecoveryFunnelAttribution, RecoveryFunnelEvent, RecoveryFunnelIdentity,
-        RecoveryFunnelInput, RecoveryFunnelRegistration,
-    };
+fn independently_validated_cohorts() -> TestResult<CohortFixture> {
     let job = Job::new("independently validated cohorts");
     let mut workers = Vec::new();
     let mut candidates = Vec::new();
@@ -105,15 +67,15 @@ fn independently_validated_cohorts() -> Result<CohortFixture, Box<dyn Error>> {
     Ok((job, workers, candidates))
 }
 
-fn record_publication(
+fn record_publication_outcome(
     job: &Job,
-    artifact: Option<l2_workbench::job::RecoveryArtifactSample>,
+    outcome: RecoveryTransitionOutcome,
+    artifact: Option<RecoveryArtifactSample>,
     artifact_count: Option<u64>,
 ) -> TestResult {
-    use l2_workbench::job::{RecoveryPublicationSample, RecoveryPublicationSourceBasis};
     job.record_recovery_transition(RecoveryTransition {
         stage: RecoveryTransitionStage::Publication,
-        outcome: RecoveryTransitionOutcome::Published,
+        outcome,
         sample: Some(RecoveryTransitionSample::Publication(
             RecoveryPublicationSample {
                 source_set_sha256: None,
@@ -126,85 +88,118 @@ fn record_publication(
     Ok(())
 }
 
-fn assert_publication_is_a_lower_bound(wire: &serde_json::Value) -> TestResult {
+fn record_publication(
+    job: &Job,
+    artifact: Option<RecoveryArtifactSample>,
+    artifact_count: Option<u64>,
+) -> TestResult {
+    record_publication_outcome(
+        job,
+        RecoveryTransitionOutcome::Published,
+        artifact,
+        artifact_count,
+    )
+}
+
+fn assert_publication_lower_bound(wire: &Value, expected: bool) -> TestResult {
     let stage = wire
         .get("funnel_stages")
-        .and_then(serde_json::Value::as_array)
+        .and_then(Value::as_array)
         .and_then(|stages| {
             stages
                 .iter()
-                .find(|stage| stage.get("stage") == Some(&serde_json::json!("publication")))
+                .find(|s| s.get("stage") == Some(&json!("publication")))
         })
         .ok_or("publication stage is missing")?;
-    assert_eq!(
-        stage.get("counts_are_lower_bounds"),
-        Some(&serde_json::json!(true))
-    );
+    assert_eq!(stage.get("counts_are_lower_bounds"), Some(&json!(expected)));
     assert_eq!(
         wire.pointer("/publication_attribution/complete"),
-        Some(&serde_json::json!(false))
+        Some(&json!(!expected))
     );
     Ok(())
 }
 
 #[test]
-fn one_sample_from_a_published_set_reports_the_unrepresented_artifact() -> TestResult {
-    use l2_workbench::job::RecoveryArtifactSample;
-    let (job, _workers, candidates) = independently_validated_cohorts()?;
-    record_publication(
-        &job,
-        Some(RecoveryArtifactSample {
-            sha256: candidates
-                .first()
-                .ok_or("candidate is missing")?
-                .input_blob_sha256,
-            byte_length: 5,
-        }),
-        Some(2),
-    )?;
+fn source_registration_without_an_admission_outcome_stays_unknown() -> TestResult {
+    let job = Job::new("unresolved cohort admission");
+    let input = RecoveryFunnelInput {
+        node_id: 20,
+        session_node_id: 30,
+    };
+    job.register_recovery_cohort(RecoveryFunnelRegistration {
+        identity: RecoveryFunnelIdentity {
+            source_sha256: [1; 32],
+            cohort_sha256: [2; 32],
+        },
+        inputs: &[input],
+        total_inputs: 1,
+        admission: RecoveryFunnelAdmission::Unknown,
+    })?;
     let wire = serde_json::to_value(job.snapshot()?.recovery_transitions)?;
-    assert_publication_is_a_lower_bound(&wire)?;
+    let cohort = wire.pointer("/cohorts/0").ok_or("cohort is missing")?;
     assert_eq!(
-        wire.pointer("/publication_attribution/basis"),
-        Some(&serde_json::json!("artifact_digest")),
-        "a matching digest establishes published bytes, not source lineage"
+        (cohort.get("sessions"), cohort.get("last_viable_stage")),
+        (Some(&json!([30])), Some(&json!(null)))
     );
+    let stage = cohort
+        .get("stages")
+        .and_then(Value::as_array)
+        .and_then(|stages| {
+            stages
+                .iter()
+                .find(|s| s.get("stage") == Some(&json!("cohort")))
+        })
+        .ok_or("cohort stage is missing")?;
     assert_eq!(
-        wire.pointer("/publication_attribution/unrepresented_artifacts_at_least"),
-        Some(&serde_json::json!(1))
+        (
+            stage.get("candidates_with_survivors"),
+            stage.get("omitted_candidates"),
+            stage.get("search_complete_within_plan")
+        ),
+        (Some(&json!(0)), Some(&json!(0)), Some(&json!(null)))
     );
+    Ok(())
+}
+
+#[test]
+fn publication_samples_collapsed_events_and_omission_attribution() -> TestResult {
+    // 1. One sample from a 2-artifact set reports 1 unrepresented artifact & splits cohort stages
+    let (job, _workers, candidates) = independently_validated_cohorts()?;
+    record_publication(&job, Some(first_artifact(&candidates)?), Some(2))?;
+    let wire = serde_json::to_value(job.snapshot()?.recovery_transitions)?;
+    assert_publication_lower_bound(&wire, true)?;
     assert_eq!(
-        wire.pointer("/publication_attribution/unrepresented_events"),
-        Some(&serde_json::json!(0))
+        (
+            wire.pointer("/publication_attribution/basis"),
+            wire.pointer("/publication_attribution/unrepresented_artifacts_at_least"),
+            wire.pointer("/publication_attribution/unrepresented_events")
+        ),
+        (
+            Some(&json!("artifact_digest")),
+            Some(&json!(1)),
+            Some(&json!(0))
+        )
     );
     let stages = wire
         .get("cohorts")
-        .and_then(serde_json::Value::as_array)
+        .and_then(Value::as_array)
         .ok_or("cohorts missing")?;
     assert_eq!(
         stages
             .iter()
-            .filter(
-                |cohort| cohort.get("last_viable_stage") == Some(&serde_json::json!("publication"))
-            )
+            .filter(|c| c.get("last_viable_stage") == Some(&json!("publication")))
             .count(),
         1
     );
     assert_eq!(
         stages
             .iter()
-            .filter(
-                |cohort| cohort.get("last_viable_stage") == Some(&serde_json::json!("validation"))
-            )
+            .filter(|c| c.get("last_viable_stage") == Some(&json!("validation")))
             .count(),
         1
     );
-    Ok(())
-}
 
-#[test]
-fn collapsed_publication_events_do_not_claim_complete_cross_scope_attribution() -> TestResult {
-    use l2_workbench::job::RecoveryArtifactSample;
+    // 2. Collapsed cross-scope publication events stay lower-bounded
     let (job, _workers, candidates) = independently_validated_cohorts()?;
     for candidate in candidates {
         record_publication(
@@ -217,157 +212,115 @@ fn collapsed_publication_events_do_not_claim_complete_cross_scope_attribution() 
         )?;
     }
     let wire = serde_json::to_value(job.snapshot()?.recovery_transitions)?;
-    assert_publication_is_a_lower_bound(&wire)?;
+    assert_publication_lower_bound(&wire, true)?;
     assert_eq!(
-        wire.pointer("/publication_attribution/unrepresented_events"),
-        Some(&serde_json::json!(1))
-    );
-    assert_eq!(
-        wire.pointer("/publication_attribution/artifact_count_unknown_events"),
-        Some(&serde_json::json!(1))
+        (
+            wire.pointer("/publication_attribution/unrepresented_events"),
+            wire.pointer("/publication_attribution/artifact_count_unknown_events")
+        ),
+        (Some(&json!(1)), Some(&json!(1)))
     );
     Ok(())
 }
 
 #[test]
-fn missing_artifact_examples_distinguish_known_omissions_from_unknown_counts() -> TestResult {
-    for (count, omitted, unknown) in [(Some(2), 2, 0), (None, 0, 1)] {
-        let (job, _workers, _candidates) = independently_validated_cohorts()?;
-        record_publication(&job, None, count)?;
+fn publication_missing_failed_contradictory_and_exact_sets() -> TestResult {
+    // Missing examples, failed publications, and contradictory counts stay at validation
+    for (outcome, with_artifact, count, omitted, unknown, check_validation) in [
+        (
+            RecoveryTransitionOutcome::Published,
+            false,
+            Some(2),
+            Some(2),
+            Some(0),
+            false,
+        ),
+        (
+            RecoveryTransitionOutcome::Published,
+            false,
+            None,
+            Some(0),
+            Some(1),
+            false,
+        ),
+        (
+            RecoveryTransitionOutcome::PublicationFailed,
+            true,
+            Some(2),
+            Some(1),
+            None,
+            true,
+        ),
+        (
+            RecoveryTransitionOutcome::Published,
+            true,
+            Some(0),
+            None,
+            Some(1),
+            true,
+        ),
+    ] {
+        let (job, _workers, candidates) = independently_validated_cohorts()?;
+        let artifact = if with_artifact {
+            Some(first_artifact(&candidates)?)
+        } else {
+            None
+        };
+        record_publication_outcome(&job, outcome, artifact, count)?;
         let wire = serde_json::to_value(job.snapshot()?.recovery_transitions)?;
-        assert_publication_is_a_lower_bound(&wire)?;
-        assert_eq!(
-            wire.pointer("/publication_attribution/unrepresented_artifacts_at_least"),
-            Some(&serde_json::json!(omitted))
-        );
-        assert_eq!(
-            wire.pointer("/publication_attribution/artifact_count_unknown_events"),
-            Some(&serde_json::json!(unknown))
-        );
+        assert_publication_lower_bound(&wire, true)?;
+        if let Some(val) = omitted {
+            assert_eq!(
+                wire.pointer("/publication_attribution/unrepresented_artifacts_at_least"),
+                Some(&json!(val))
+            );
+        }
+        if let Some(val) = unknown {
+            assert_eq!(
+                wire.pointer("/publication_attribution/artifact_count_unknown_events"),
+                Some(&json!(val))
+            );
+        }
+        if check_validation {
+            let cohorts = wire
+                .get("cohorts")
+                .and_then(Value::as_array)
+                .ok_or("cohorts missing")?;
+            assert!(
+                !cohorts.is_empty()
+                    && cohorts
+                        .iter()
+                        .all(|c| c.get("last_viable_stage") == Some(&json!("validation")))
+            );
+        }
     }
-    Ok(())
-}
 
-#[test]
-fn failed_publication_reports_unrepresented_artifacts_without_claiming_success() -> TestResult {
-    use l2_workbench::job::{
-        RecoveryArtifactSample, RecoveryPublicationSample, RecoveryPublicationSourceBasis,
-    };
-    let (job, _workers, candidates) = independently_validated_cohorts()?;
-    job.record_recovery_transition(RecoveryTransition {
-        stage: RecoveryTransitionStage::Publication,
-        outcome: RecoveryTransitionOutcome::PublicationFailed,
-        sample: Some(RecoveryTransitionSample::Publication(
-            RecoveryPublicationSample {
-                source_set_sha256: None,
-                source_basis: RecoveryPublicationSourceBasis::Unavailable,
-                artifact: Some(RecoveryArtifactSample {
-                    sha256: candidates
-                        .first()
-                        .ok_or("candidate is missing")?
-                        .input_blob_sha256,
-                    byte_length: 5,
-                }),
-                artifact_count: Some(2),
-            },
-        )),
-    })?;
-    let wire = serde_json::to_value(job.snapshot()?.recovery_transitions)?;
-    assert_publication_is_a_lower_bound(&wire)?;
-    assert_eq!(
-        wire.pointer("/publication_attribution/unrepresented_artifacts_at_least"),
-        Some(&serde_json::json!(1))
-    );
-    let cohorts = wire
-        .get("cohorts")
-        .and_then(serde_json::Value::as_array)
-        .ok_or("cohorts missing")?;
-    assert!(cohorts.iter().all(|cohort| {
-        cohort.get("last_viable_stage") == Some(&serde_json::json!("validation"))
-    }));
-    Ok(())
-}
-
-#[test]
-fn contradictory_empty_set_and_artifact_sample_remain_unknown() -> TestResult {
-    use l2_workbench::job::RecoveryArtifactSample;
-    let (job, _workers, candidates) = independently_validated_cohorts()?;
-    record_publication(
-        &job,
-        Some(RecoveryArtifactSample {
-            sha256: candidates
-                .first()
-                .ok_or("candidate is missing")?
-                .input_blob_sha256,
-            byte_length: 5,
-        }),
-        Some(0),
-    )?;
-    let wire = serde_json::to_value(job.snapshot()?.recovery_transitions)?;
-    assert_publication_is_a_lower_bound(&wire)?;
-    assert_eq!(
-        wire.pointer("/publication_attribution/artifact_count_unknown_events"),
-        Some(&serde_json::json!(1))
-    );
-    let cohorts = wire
-        .get("cohorts")
-        .and_then(serde_json::Value::as_array)
-        .ok_or("cohorts missing")?;
-    assert!(cohorts.iter().all(|cohort| {
-        cohort.get("last_viable_stage") == Some(&serde_json::json!("validation"))
-    }));
-    Ok(())
-}
-
-#[test]
-fn an_exact_or_empty_publication_set_has_complete_sample_coverage() -> TestResult {
-    use l2_workbench::job::RecoveryArtifactSample;
+    // 4. Exact or empty publication sets report complete sample coverage
     for has_artifact in [true, false] {
         let (job, _workers, candidates) = independently_validated_cohorts()?;
-        let artifact = has_artifact.then_some(RecoveryArtifactSample {
-            sha256: candidates
-                .first()
-                .ok_or("candidate is missing")?
-                .input_blob_sha256,
-            byte_length: 5,
-        });
+        let artifact = if has_artifact {
+            Some(first_artifact(&candidates)?)
+        } else {
+            None
+        };
         record_publication(&job, artifact, Some(u64::from(has_artifact)))?;
         let wire = serde_json::to_value(job.snapshot()?.recovery_transitions)?;
-        assert_eq!(
-            wire.pointer("/publication_attribution/complete"),
-            Some(&serde_json::json!(true))
-        );
-        let stage = wire
-            .get("funnel_stages")
-            .and_then(serde_json::Value::as_array)
-            .and_then(|stages| {
-                stages
-                    .iter()
-                    .find(|stage| stage.get("stage") == Some(&serde_json::json!("publication")))
-            })
-            .ok_or("publication stage is missing")?;
-        assert_eq!(
-            stage.get("counts_are_lower_bounds"),
-            Some(&serde_json::json!(false))
-        );
+        assert_publication_lower_bound(&wire, false)?;
     }
     Ok(())
 }
 
 #[test]
-fn compacted_validation_identities_leave_publication_correlation_unknown() -> TestResult {
-    use l2_workbench::job::{
-        RecoveryArtifactSample, RecoveryFunnelIdentity, RecoveryFunnelInput,
-        RecoveryFunnelRegistration, WorkSnapshot,
-    };
+fn compacted_and_minimal_checkpoints_preserve_publication_attribution_bounds() -> TestResult {
+    // 1. Compacted validation identities leave publication correlation unknown
     let (_job, workers, candidates) = independently_validated_cohorts()?;
     let worker = workers.first().ok_or("worker is missing")?;
-    let inputs = (1000..1256)
+    let inputs: Vec<_> = (1000..1256)
         .map(|node_id| RecoveryFunnelInput {
             node_id,
             session_node_id: 31,
         })
-        .collect::<Vec<_>>();
+        .collect();
     worker.register_recovery_cohort(RecoveryFunnelRegistration {
         identity: RecoveryFunnelIdentity {
             source_sha256: [1; 32],
@@ -377,76 +330,50 @@ fn compacted_validation_identities_leave_publication_correlation_unknown() -> Te
         total_inputs: inputs.len(),
         admission: RecoveryFunnelAdmission::Unknown,
     })?;
-    let saved = worker.work_snapshot()?;
-    let projected = serde_json::to_value(saved.checkpoint_view(8 * 1024))?;
+    let projected = serde_json::to_value(worker.work_snapshot()?.checkpoint_view(8 * 1024))?;
     assert_eq!(
         projected.pointer("/counts/recovery_transitions/checkpoint_projection_version"),
-        Some(&serde_json::json!(1)),
+        Some(&json!(1)),
         "the test must exercise compact projection"
     );
     let resumed = Job::new("compacted validation");
-    let resumed_worker = resumed.work_scope(&format!("{:064x}", 1_u8))?;
-    resumed_worker.restore_work(serde_json::from_value::<WorkSnapshot>(projected)?)?;
-    record_publication(
-        &resumed,
-        Some(RecoveryArtifactSample {
-            sha256: candidates
-                .first()
-                .ok_or("candidate is missing")?
-                .input_blob_sha256,
-            byte_length: 5,
-        }),
-        Some(1),
-    )?;
+    resumed
+        .work_scope(&format!("{:064x}", 1_u8))?
+        .restore_work(serde_json::from_value::<WorkSnapshot>(projected)?)?;
+    record_publication(&resumed, Some(first_artifact(&candidates)?), Some(1))?;
     let wire = serde_json::to_value(resumed.snapshot()?.recovery_transitions)?;
-    assert_publication_is_a_lower_bound(&wire)?;
+    assert_publication_lower_bound(&wire, true)?;
     assert_eq!(
-        wire.pointer("/publication_attribution/validation_identities_unavailable"),
-        Some(&serde_json::json!(true))
+        (
+            wire.pointer("/publication_attribution/validation_identities_unavailable"),
+            wire.pointer("/cohorts/0/last_viable_stage")
+        ),
+        (Some(&json!(true)), Some(&json!("validation")))
     );
-    assert_eq!(
-        wire.pointer("/cohorts/0/last_viable_stage"),
-        Some(&serde_json::json!("validation"))
-    );
-    Ok(())
-}
 
-#[test]
-fn minimal_checkpoint_preserves_known_publication_omissions() -> TestResult {
-    use l2_workbench::job::{RecoveryArtifactSample, WorkSnapshot};
+    // 2. Minimal checkpoint preserves demonstrated missing artifacts
     let (_job, workers, candidates) = independently_validated_cohorts()?;
     let worker = workers.first().ok_or("worker is missing")?;
-    record_publication(
-        worker,
-        Some(RecoveryArtifactSample {
-            sha256: candidates
-                .first()
-                .ok_or("candidate is missing")?
-                .input_blob_sha256,
-            byte_length: 5,
-        }),
-        Some(2),
-    )?;
-    let saved = worker.work_snapshot()?;
-    let projected = serde_json::to_value(saved.checkpoint_view(0))?;
+    record_publication(worker, Some(first_artifact(&candidates)?), Some(2))?;
+    let projected = serde_json::to_value(worker.work_snapshot()?.checkpoint_view(0))?;
     assert_eq!(
         projected.pointer(
             "/counts/recovery_transitions/publication_attribution/unrepresented_artifacts_at_least"
         ),
-        Some(&serde_json::json!(1)),
+        Some(&json!(1)),
         "a minimal checkpoint must preserve a demonstrated missing artifact"
     );
     let resumed = Job::new("minimal publication checkpoint");
-    let resumed_worker = resumed.work_scope(&format!("{:064x}", 1_u8))?;
-    resumed_worker.restore_work(serde_json::from_value::<WorkSnapshot>(projected)?)?;
+    resumed
+        .work_scope(&format!("{:064x}", 1_u8))?
+        .restore_work(serde_json::from_value::<WorkSnapshot>(projected)?)?;
     let wire = serde_json::to_value(resumed.snapshot()?.recovery_transitions)?;
     assert_eq!(
-        wire.pointer("/publication_attribution/unrepresented_artifacts_at_least"),
-        Some(&serde_json::json!(1))
-    );
-    assert_eq!(
-        wire.pointer("/publication_attribution/complete"),
-        Some(&serde_json::json!(false))
+        (
+            wire.pointer("/publication_attribution/unrepresented_artifacts_at_least"),
+            wire.pointer("/publication_attribution/complete")
+        ),
+        (Some(&json!(1)), Some(&json!(false)))
     );
     Ok(())
 }

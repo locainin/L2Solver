@@ -1,4 +1,4 @@
-use crate::{TestResult, node};
+use super::{TestResult, node};
 use l2_workbench::evidence::{
     Case, ImportScanMode, ImportScanOptions, ImportScanReport, MAX_BLOB_TOTAL_BYTES,
     MAX_IMPORT_FINDINGS, Node, SourceRange,

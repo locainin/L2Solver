@@ -3,7 +3,6 @@ use l2_workbench::protocol::{
     RecordAssemblyHeaderModel, RecordAssemblyModelStatus, RecordAssemblyPlan, RecordCount,
     RecordError, RecordGroupReceipt, RecordInput, RecordLengthMeaning, RecordLimits, RecordSchema,
 };
-use std::error::Error;
 
 #[path = "assembly_plan_fuzz.rs"]
 mod bounded_fuzz;
@@ -11,8 +10,7 @@ mod bounded_fuzz;
 #[path = "assembly_plan/checkpoint.rs"]
 mod checkpoint;
 
-type TestResult<T = ()> = Result<T, Box<dyn Error>>;
-
+use crate::support::TestResult;
 const fn schema(identifier_offset: usize, sequence_offset: usize) -> RecordSchema {
     RecordSchema {
         records_offset: 0,

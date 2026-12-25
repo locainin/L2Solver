@@ -1,4 +1,4 @@
-use crate::{TestResult, bytes_node};
+use super::{TestResult, bytes_node};
 use l2_workbench::{
     evidence::{
         Case, EvidenceError, IndexFlowSelectionVerification, ReceiptVerificationError,

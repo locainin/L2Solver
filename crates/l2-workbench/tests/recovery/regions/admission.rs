@@ -6,70 +6,44 @@ use crate::{
 };
 use std::error::Error;
 
-fn proposals() -> TransformProposalBudget {
-    TransformProposalBudget {
-        max_candidates: 7,
-        max_reports: 7,
-    }
-}
+const PROPOSALS: TransformProposalBudget = TransformProposalBudget {
+    max_candidates: 7,
+    max_reports: 7,
+};
 
 #[test]
-fn region_scan_without_candidates_requires_no_heap_reservation() -> Result<(), Box<dyn Error>> {
-    let input = [0x91, 0x92];
-    let budget = MemoryBudget::new(1);
-    let blocker = budget.try_reserve(MemoryClass::Cache, 1)?;
-    let mut retained = budget.try_reserve(MemoryClass::Executor, 0)?;
+fn region_memory_admission_rollback_and_live_retention() -> Result<(), Box<dyn Error>> {
+    // Input without candidates needs no heap reservation even when budget is full
+    let empty_input = [0x91, 0x92];
+    let tight = MemoryBudget::new(1);
+    let blocker = tight.try_reserve(MemoryClass::Cache, 1)?;
+    let mut retained = tight.try_reserve(MemoryClass::Executor, 0)?;
     let report = propose_region_transforms_with_memory(
-        &input,
+        &empty_input,
         &[],
-        TransformRegionLimits::for_input(input.len()),
-        proposals(),
+        TransformRegionLimits::for_input(empty_input.len()),
+        PROPOSALS,
         &mut retained,
     )?;
-    assert_eq!(report.regions.len(), 0);
-    assert_eq!(retained.bytes(), 0);
+    assert_eq!((report.regions.len(), retained.bytes()), (0, 0));
     drop(report);
-    drop(retained);
-    drop(blocker);
-    Ok(())
-}
 
-#[test]
-fn region_candidate_memory_is_admitted_before_allocation() -> Result<(), Box<dyn Error>> {
+    // Candidate memory is admitted before allocation and rolls back on limit
     let input = b":4142:";
-    let budget = MemoryBudget::new(1);
-    let blocker = budget.try_reserve(MemoryClass::Cache, 1)?;
-    let mut retained = budget.try_reserve(MemoryClass::Executor, 0)?;
-    let result = propose_region_transforms_with_memory(
-        input,
-        &[],
-        TransformRegionLimits::for_input(input.len()),
-        proposals(),
-        &mut retained,
-    );
+    let limits = TransformRegionLimits::for_input(input.len());
     assert!(matches!(
-        result,
+        propose_region_transforms_with_memory(input, &[], limits, PROPOSALS, &mut retained),
         Err(RegionMemoryError::Memory(MemoryError::Limit { .. }))
     ));
     assert_eq!(retained.bytes(), 0);
-    drop(retained);
-    drop(blocker);
-    assert_eq!(budget.snapshot()?.used_bytes, 0);
-    Ok(())
-}
+    drop((retained, blocker));
+    assert_eq!(tight.snapshot()?.used_bytes, 0);
 
-#[test]
-fn region_report_keeps_admitted_origins_and_recipes_live() -> Result<(), Box<dyn Error>> {
-    let input = b":4142:";
-    let budget = MemoryBudget::new(64 * 1024);
-    let mut retained = budget.try_reserve(MemoryClass::Executor, 0)?;
-    let report = propose_region_transforms_with_memory(
-        input,
-        &[],
-        TransformRegionLimits::for_input(input.len()),
-        proposals(),
-        &mut retained,
-    )?;
+    // Sufficient budget keeps admitted origins and recipes live until drop
+    let ample = MemoryBudget::new(64 * 1024);
+    let mut retained = ample.try_reserve(MemoryClass::Executor, 0)?;
+    let report =
+        propose_region_transforms_with_memory(input, &[], limits, PROPOSALS, &mut retained)?;
     let region = report.regions.first().ok_or("region missing")?;
     assert_eq!(region.cue_origins.len(), 2);
     assert!(region.proposal_report.proposals.iter().any(|proposal| {
@@ -79,8 +53,7 @@ fn region_report_keeps_admitted_origins_and_recipes_live() -> Result<(), Box<dyn
         )
     }));
     assert!(retained.bytes() > 0);
-    drop(report);
-    drop(retained);
-    assert_eq!(budget.snapshot()?.used_bytes, 0);
+    drop((report, retained));
+    assert_eq!(ample.snapshot()?.used_bytes, 0);
     Ok(())
 }

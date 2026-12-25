@@ -1,3 +1,4 @@
+pub use crate::support::TestResult;
 use l2_workbench::{
     artifact::{ArtifactValidationFormat, ArtifactValidationOutcome, ArtifactValidator},
     derivation::{
@@ -18,7 +19,6 @@ use l2_workbench::{
         infer_relational_transform_candidates_with_job,
     },
 };
-use std::error::Error;
 
 #[path = "relational/search/cursor.rs"]
 mod cursor;
@@ -30,7 +30,6 @@ const PAYLOAD_MARKER: u8 = 0x82;
 const DECOY_MARKER: u8 = 0xee;
 const SEED_LENGTH: usize = 8;
 type OwnedRecord = (u32, Direction, Vec<u8>);
-type TestResult<T> = Result<T, Box<dyn Error>>;
 
 fn session_samples<'a>(
     samples: &[RelationalRecordSample<'a>],

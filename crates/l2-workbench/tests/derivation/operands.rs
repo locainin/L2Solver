@@ -1,14 +1,14 @@
 use super::support::{TestResult, ZERO_AES_GCM_CT_TAG, constrained, recipe};
+use crate::support::protocol;
 use l2_workbench::{
     derivation::{
-        AesGcmTagLayout, Constraint, ConstraintStatus, CounterByteOrder, CounterWidth,
-        DerivationError, DerivationLimits, OperandLocation, OperandRef, Operation,
-        SeedCounterOrder, run, run_with_case, run_with_selected_input,
+        AesGcmTagLayout, Constraint, ConstraintStatus, CounterWidth, DerivationError,
+        DerivationLimits, OperandLocation, OperandRef, Operation, run, run_with_case,
+        run_with_selected_input,
     },
     evidence::Case,
 };
 use serde_json::json;
-use std::error::Error;
 
 const fn node_range(node_id: u64, offset: u64, length: u64) -> OperandRef {
     OperandRef::NodeRange {
@@ -19,16 +19,10 @@ const fn node_range(node_id: u64, offset: u64, length: u64) -> OperandRef {
 }
 
 const fn sha256_counter_xor(seed: OperandRef) -> Operation {
-    Operation::Sha256CounterXor {
-        seed,
-        initial_counter: 0,
-        counter_width: CounterWidth::OneByte,
-        counter_byte_order: CounterByteOrder::BigEndian,
-        seed_order: SeedCounterOrder::SeedThenCounter,
-    }
+    protocol::sha256_counter_xor(seed, CounterWidth::OneByte)
 }
 
-fn node_blob(case: &Case, id: u64) -> Result<&str, Box<dyn Error>> {
+fn node_blob(case: &Case, id: u64) -> TestResult<&str> {
     case.nodes()
         .iter()
         .find(|node| node.id == id)
@@ -36,7 +30,7 @@ fn node_blob(case: &Case, id: u64) -> Result<&str, Box<dyn Error>> {
         .ok_or_else(|| "node has no retained blob".into())
 }
 
-fn aes_gcm_case() -> Result<(Case, u64, u64, u64), Box<dyn Error>> {
+fn aes_gcm_case() -> TestResult<(Case, u64, u64, u64)> {
     let mut case = Case::new();
     let key = case.add_bytes_node("key", &[0; 16], Vec::new(), json!({}))?;
     let nonce = case.add_bytes_node("nonce", &[0; 12], Vec::new(), json!({}))?;

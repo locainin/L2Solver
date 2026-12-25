@@ -15,8 +15,7 @@ use super::{
     zip_support::{self, FixtureEntry, build_zip},
 };
 
-type TestResult = Result<(), Box<dyn Error>>;
-
+use crate::support::TestResult;
 fn analyze(bytes: &[u8]) -> Result<ArtifactAnalysis, Box<dyn Error>> {
     Ok(analyze_artifacts(
         bytes,

@@ -1,20 +1,12 @@
 use l2_workbench::protocol::{
     self, BoundaryAliasGroup, BoundaryCandidate, BoundaryStatus, ByteRange, ByteRunSample,
     Direction, FramingBootstrapReport, FramingBootstrapRunReport, FramingKind,
-    FramingValidationBasis, HoldoutBasis, LengthMeaning, MessageContext, ProtocolError,
-    ProtocolLimits,
+    FramingValidationBasis, HoldoutBasis, LengthMeaning, ProtocolError, ProtocolLimits,
 };
-use std::error::Error;
 
-type TestResult<T = ()> = Result<T, Box<dyn Error>>;
-
+use crate::support::{TestResult, protocol as proto};
 const fn lp(offset: usize, width: usize, meaning: LengthMeaning) -> FramingKind {
-    FramingKind::LengthPrefix {
-        offset,
-        width,
-        byte_order: protocol::ByteOrder::BigEndian,
-        meaning,
-    }
+    proto::lp(offset, width, protocol::ByteOrder::BigEndian, meaning)
 }
 
 fn run(sample: u64, session: u64, bytes: &'static [u8]) -> ByteRunSample<'static> {
@@ -29,12 +21,12 @@ fn run_direction(
 ) -> ByteRunSample<'static> {
     ByteRunSample {
         sample,
-        context: Some(MessageContext {
-            source: "synthetic".to_owned(),
-            scope: "capture".to_owned(),
+        context: Some(proto::message_context(
+            "synthetic",
+            "capture",
             session,
             direction,
-        }),
+        )),
         bytes,
     }
 }
@@ -148,6 +140,7 @@ fn aliases_truncated_tails_and_holdout_contradictions_survive() -> TestResult {
     ]);
     let trunc_rep =
         protocol::bootstrap_framing_with_limits(&trunc_runs, ProtocolLimits::default())?;
+    assert_ne!(trunc_rep.holdout.len(), 0);
     for rr in &trunc_rep.holdout {
         let cand = find_candidate(rr, &kind)?;
         assert_eq!(cand.status, BoundaryStatus::IncompleteTail);
@@ -156,8 +149,11 @@ fn aliases_truncated_tails_and_holdout_contradictions_survive() -> TestResult {
 
     let bad_runs = scoped_runs(&[b"\x04one\x04two", b"\x04red\x04fox", b"\0xyz", b"\0abc"]);
     let bad_rep = protocol::bootstrap_framing_with_limits(&bad_runs, ProtocolLimits::default())?;
-    assert!(bad_rep.discovery_samples.iter().all(|&s| s <= 2));
-    assert!(bad_rep.holdout_samples.iter().all(|&s| s >= 3));
+    assert!(
+        !bad_rep.discovery_samples.is_empty() && bad_rep.discovery_samples.iter().all(|&s| s <= 2)
+    );
+    assert!(!bad_rep.holdout_samples.is_empty() && bad_rep.holdout_samples.iter().all(|&s| s >= 3));
+    assert_ne!(bad_rep.holdout.len(), 0);
     for rr in &bad_rep.holdout {
         let cand = find_candidate(rr, &kind)?;
         assert_eq!(cand.status, BoundaryStatus::InvalidCandidate);
@@ -181,16 +177,18 @@ fn candidate_and_detail_omissions_are_reported() -> TestResult {
     assert!(cand_rep.omitted_candidates > 0);
     assert!(!cand_rep.search_exhaustive_within_plan && cand_rep.report_details_complete);
     assert!(
-        cand_rep
-            .discovery
-            .iter()
-            .all(|r| r.candidate_generation_omissions.is_some_and(|n| n > 0))
+        !cand_rep.discovery.is_empty()
+            && cand_rep
+                .discovery
+                .iter()
+                .all(|r| r.candidate_generation_omissions.is_some_and(|n| n > 0))
     );
     assert!(
-        cand_rep
-            .holdout
-            .iter()
-            .all(|r| r.candidate_generation_omissions.is_none())
+        !cand_rep.holdout.is_empty()
+            && cand_rep
+                .holdout
+                .iter()
+                .all(|r| r.candidate_generation_omissions.is_none())
     );
 
     let detail_runs = scoped_runs(&[b"a\nb\nc\n", b"d\ne\nf\n", b"g\nh\ni\n", b"j\nk\nl\n"]);

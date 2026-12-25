@@ -1,14 +1,18 @@
 use super::support::{calibration, event};
+use crate::support::TestResult;
 use l2_workbench::identity::{
-    ComparisonRequest, CorrelationOptions, CorrelationPlan, TimeRelation, correlate, event_identity,
+    ClockCalibration, ComparisonRequest, CorrelationOptions, CorrelationPlan, TimeRelation,
+    correlate, event_identity,
 };
-use std::error::Error;
 
-#[test]
-fn unrelated_clock_order() -> Result<(), Box<dyn Error>> {
+fn compare_ab(
+    b_ticks: u64,
+    calibrations: Vec<ClockCalibration>,
+) -> TestResult<(TimeRelation, l2_workbench::identity::CorrelationReport)> {
     let a = event("capture-a", "vlan-7", 3);
-    let b = event("capture-b", "vlan-7", 20);
+    let b = event("capture-b", "vlan-7", b_ticks);
     let plan = CorrelationPlan {
+        calibrations,
         comparisons: vec![ComparisonRequest {
             left_event: event_identity(&a)?,
             right_event: event_identity(&b)?,
@@ -17,167 +21,119 @@ fn unrelated_clock_order() -> Result<(), Box<dyn Error>> {
         ..CorrelationPlan::default()
     };
     let report = correlate(&[a, b], &plan, CorrelationOptions::default())?;
-    assert_eq!(
-        report
-            .comparisons
-            .first()
-            .ok_or("missing comparison")?
-            .relation,
-        TimeRelation::Unmapped
-    );
+    let relation = report
+        .comparisons
+        .first()
+        .ok_or("missing comparison")?
+        .relation;
+    Ok((relation, report))
+}
+
+#[test]
+fn clock_calibration_ordering_uncertainty_and_ambiguity() -> TestResult {
+    let mut fractional = calibration("rate", 10, 0);
+    fractional.anchor_from = 4;
+    fractional.numerator = 1;
+    fractional.denominator = 2;
+
+    let cases = [
+        (20, Vec::new(), TimeRelation::Unmapped, None),
+        (
+            20,
+            vec![calibration("matched-clock", 10, 2)],
+            TimeRelation::Before,
+            None,
+        ),
+        (
+            20,
+            vec![calibration("matched-clock", 10, 10)],
+            TimeRelation::Overlapping,
+            None,
+        ),
+        (
+            20,
+            vec![calibration("first", 0, 0), calibration("second", 30, 0)],
+            TimeRelation::AmbiguousCalibration,
+            None,
+        ),
+        (
+            10,
+            vec![fractional],
+            TimeRelation::Overlapping,
+            Some((9_i128, 10_i128)),
+        ),
+    ];
+    for (b_ticks, cals, expected_relation, expected_interval) in cases {
+        let (relation, report) = compare_ab(b_ticks, cals)?;
+        assert_eq!(relation, expected_relation);
+        if let Some((earliest, latest)) = expected_interval {
+            let interval = report
+                .events
+                .first()
+                .ok_or("missing event")?
+                .times
+                .iter()
+                .find(|v| v.clock == "capture-b:clock")
+                .ok_or("missing mapped clock")?;
+            assert_eq!((interval.earliest, interval.latest), (earliest, latest));
+        }
+    }
     Ok(())
 }
 
 #[test]
-fn calibration_uncertainty_changes_order() -> Result<(), Box<dyn Error>> {
-    let a = event("capture-a", "vlan-7", 3);
-    let b = event("capture-b", "vlan-7", 20);
-    let mut plan = CorrelationPlan {
-        calibrations: vec![calibration("matched-clock", 10, 2)],
-        comparisons: vec![ComparisonRequest {
-            left_event: event_identity(&a)?,
-            right_event: event_identity(&b)?,
-            clock: "capture-b:clock".into(),
-        }],
-        ..CorrelationPlan::default()
-    };
+fn invalid_calibrations_are_rejected() {
+    let mut zero_den = calibration("invalid", 10, 0);
+    zero_den.denominator = 0;
+    let mut unsupported = calibration("unsupported", 10, 0);
+    unsupported.evidence.clear();
+
+    for mapping in [zero_den, unsupported] {
+        let plan = CorrelationPlan {
+            calibrations: vec![mapping],
+            ..CorrelationPlan::default()
+        };
+        assert!(correlate(&[], &plan, CorrelationOptions::default()).is_err());
+    }
+}
+
+#[test]
+fn calibration_validity_windows_and_overflow() -> TestResult {
+    // Expired calibration leaves event unmapped
+    let mut expired = calibration("expired", 10, 0);
+    expired.valid_through = Some(2);
     let report = correlate(
-        &[a.clone(), b.clone()],
-        &plan,
+        &[event("capture-a", "vlan-7", 3)],
+        &CorrelationPlan {
+            calibrations: vec![expired],
+            ..CorrelationPlan::default()
+        },
         CorrelationOptions::default(),
     )?;
-    assert_eq!(
-        report
-            .comparisons
-            .first()
-            .ok_or("missing comparison")?
-            .relation,
-        TimeRelation::Before
-    );
-    plan.calibrations
-        .first_mut()
-        .ok_or("missing calibration")?
-        .uncertainty_ticks = 10;
-    let report = correlate(&[a, b], &plan, CorrelationOptions::default())?;
-    assert_eq!(
-        report
-            .comparisons
-            .first()
-            .ok_or("missing comparison")?
-            .relation,
-        TimeRelation::Overlapping
-    );
-    Ok(())
-}
-
-#[test]
-fn competing_calibrations_preserve_incompatible_orderings() -> Result<(), Box<dyn Error>> {
-    let a = event("capture-a", "vlan-7", 3);
-    let b = event("capture-b", "vlan-7", 20);
-    let plan = CorrelationPlan {
-        calibrations: vec![calibration("first", 0, 0), calibration("second", 30, 0)],
-        comparisons: vec![ComparisonRequest {
-            left_event: event_identity(&a)?,
-            right_event: event_identity(&b)?,
-            clock: "capture-b:clock".into(),
-        }],
-        ..CorrelationPlan::default()
-    };
-    let report = correlate(&[a, b], &plan, CorrelationOptions::default())?;
-    assert_eq!(
-        report
-            .comparisons
-            .first()
-            .ok_or("missing comparison")?
-            .relation,
-        TimeRelation::AmbiguousCalibration
-    );
-    Ok(())
-}
-
-#[test]
-fn negative_fractional_deltas_round_outward() -> Result<(), Box<dyn Error>> {
-    let a = event("capture-a", "vlan-7", 3);
-    let b = event("capture-b", "vlan-7", 10);
-    let mut mapping = calibration("rate", 10, 0);
-    mapping.anchor_from = 4;
-    mapping.numerator = 1;
-    mapping.denominator = 2;
-    let plan = CorrelationPlan {
-        calibrations: vec![mapping],
-        comparisons: vec![ComparisonRequest {
-            left_event: event_identity(&a)?,
-            right_event: event_identity(&b)?,
-            clock: "capture-b:clock".into(),
-        }],
-        ..CorrelationPlan::default()
-    };
-    let report = correlate(&[a, b], &plan, CorrelationOptions::default())?;
-    let interval = report
-        .events
-        .first()
-        .ok_or("missing event")?
-        .times
-        .iter()
-        .find(|v| v.clock == "capture-b:clock")
-        .ok_or("missing mapped clock")?;
-    assert_eq!((interval.earliest, interval.latest), (9, 10));
-    assert_eq!(
-        report
-            .comparisons
-            .first()
-            .ok_or("missing comparison")?
-            .relation,
-        TimeRelation::Overlapping
-    );
-    Ok(())
-}
-
-#[test]
-fn zero_denominator_calibration_rejected() {
-    let mut mapping = calibration("invalid", 10, 0);
-    mapping.denominator = 0;
-    let plan = CorrelationPlan {
-        calibrations: vec![mapping],
-        ..CorrelationPlan::default()
-    };
-    assert!(correlate(&[], &plan, CorrelationOptions::default()).is_err());
-}
-
-#[test]
-fn expired_calibration_leaves_event_unmapped() -> Result<(), Box<dyn Error>> {
-    let a = event("capture-a", "vlan-7", 3);
-    let mut mapping = calibration("expired", 10, 0);
-    mapping.valid_through = Some(2);
-    let plan = CorrelationPlan {
-        calibrations: vec![mapping],
-        ..CorrelationPlan::default()
-    };
-    let report = correlate(&[a], &plan, CorrelationOptions::default())?;
     assert_eq!(report.events.first().ok_or("missing event")?.times.len(), 1);
-    Ok(())
-}
 
-#[test]
-fn calibration_maps_only_valid_ticks() -> Result<(), Box<dyn Error>> {
+    // Single-tick validity window maps only the matching boundary
     let events = [
         event("capture-a", "lan", 2),
         event("capture-a", "lan", 3),
         event("capture-a", "lan", 4),
     ];
-    let mut mapping = calibration("single-tick", 10, 0);
-    mapping.valid_from = 3;
-    mapping.valid_through = Some(3);
-    let plan = CorrelationPlan {
-        calibrations: vec![mapping],
-        ..CorrelationPlan::default()
-    };
-    let report = correlate(&events, &plan, CorrelationOptions::default())?;
+    let mut single = calibration("single-tick", 10, 0);
+    single.valid_from = 3;
+    single.valid_through = Some(3);
+    let report = correlate(
+        &events,
+        &CorrelationPlan {
+            calibrations: vec![single],
+            ..CorrelationPlan::default()
+        },
+        CorrelationOptions::default(),
+    )?;
     assert_eq!(
         report
             .events
             .iter()
-            .map(|event| event.times.len())
+            .map(|e| e.times.len())
             .collect::<Vec<_>>(),
         [1, 2, 1]
     );
@@ -187,20 +143,17 @@ fn calibration_maps_only_valid_ticks() -> Result<(), Box<dyn Error>> {
         .ok_or("missing boundary event")?
         .times
         .iter()
-        .find(|time| time.calibration_id.as_deref() == Some("single-tick"))
+        .find(|t| t.calibration_id.as_deref() == Some("single-tick"))
         .ok_or("valid boundary was not mapped")?;
     assert_eq!((mapped.earliest, mapped.latest), (13, 13));
-    Ok(())
-}
 
-#[test]
-fn clock_overflow_ticks_decimal_strings() -> Result<(), Box<dyn Error>> {
+    // Overflowing calibration is rejected; uncalibrated u64::MAX serializes as decimal string
     let a = event("capture-a", "vlan-7", u64::MAX);
-    let mut mapping = calibration("large", 0, 0);
-    mapping.valid_through = None;
-    mapping.numerator = u64::MAX;
+    let mut large = calibration("large", 0, 0);
+    large.valid_through = None;
+    large.numerator = u64::MAX;
     let mut plan = CorrelationPlan {
-        calibrations: vec![mapping],
+        calibrations: vec![large],
         ..CorrelationPlan::default()
     };
     assert!(
@@ -213,27 +166,15 @@ fn clock_overflow_ticks_decimal_strings() -> Result<(), Box<dyn Error>> {
     );
     plan.calibrations.clear();
     let report = correlate(&[a], &plan, CorrelationOptions::default())?;
-    let json = serde_json::to_value(&report)?;
     assert_eq!(
-        json.pointer("/events/0/times/0/earliest"),
+        serde_json::to_value(&report)?.pointer("/events/0/times/0/earliest"),
         Some(&serde_json::Value::String(u64::MAX.to_string()))
     );
     Ok(())
 }
 
 #[test]
-fn calibration_without_supporting_evidence_rejected() {
-    let mut mapping = calibration("unsupported", 10, 0);
-    mapping.evidence.clear();
-    let plan = CorrelationPlan {
-        calibrations: vec![mapping],
-        ..CorrelationPlan::default()
-    };
-    assert!(correlate(&[], &plan, CorrelationOptions::default()).is_err());
-}
-
-#[test]
-fn same_clock_event_overlap() -> Result<(), Box<dyn Error>> {
+fn same_clock_event_overlap() -> TestResult {
     let later = event("capture-a", "lan", 20);
     let earlier = event("capture-a", "lan", 10);
     let mut equal = event("capture-a", "lan", 30);
@@ -259,7 +200,7 @@ fn same_clock_event_overlap() -> Result<(), Box<dyn Error>> {
         report
             .comparisons
             .iter()
-            .map(|comparison| comparison.relation)
+            .map(|c| c.relation)
             .collect::<Vec<_>>(),
         [TimeRelation::After, TimeRelation::Overlapping]
     );

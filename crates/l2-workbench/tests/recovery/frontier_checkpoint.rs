@@ -1,4 +1,4 @@
-use crate::{Harness, TestResult, node, queued_id, recipe, sha256_xor, xor_task};
+use super::{Harness, TestResult, node, queued_id, recipe, sha256_xor, xor_task};
 use l2_workbench::{
     derivation::{AesGcmTagLayout, Constraint, CounterWidth, OperandRef, Operation, Recipe},
     evidence::{Case, CaseSnapshotLimits},

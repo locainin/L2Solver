@@ -10,8 +10,7 @@ use l2_workbench::job::{
 };
 use std::{error::Error, path::Path};
 
-type TestResult = Result<(), Box<dyn Error>>;
-
+use crate::support::TestResult;
 const LEGACY_FIXTURES: [(u32, &str, Counter, u64); 4] = [
     (
         1,

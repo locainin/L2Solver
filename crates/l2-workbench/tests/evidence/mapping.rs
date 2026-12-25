@@ -1,4 +1,4 @@
-use crate::{TestResult, byte_mapping, bytes_node, node, range};
+use super::{TestResult, byte_mapping, bytes_node, node, range};
 use l2_workbench::evidence::{
     ByteMapping, Case, CheckedByteMappingCursor, EvidenceError::InvalidSourceRange,
     MAX_BLOB_TOTAL_BYTES, MAX_NODES, SourceRange, clip_byte_mappings as clip,

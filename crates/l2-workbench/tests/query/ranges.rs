@@ -1,4 +1,4 @@
-use crate::behavior_support::{PacketSpec, case_with_packets, tcp_frame};
+use crate::behavior::support::{PacketSpec, case_with_packets, tcp_frame};
 use l2_workbench::{
     evidence::{Edge, EvidenceStatus, SourceRange},
     query::{Selector, select},

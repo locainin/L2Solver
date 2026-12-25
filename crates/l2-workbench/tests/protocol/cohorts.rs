@@ -2,10 +2,8 @@ use l2_workbench::protocol::{
     self, ByteOrder, CorrelationStatus, Direction, FramingKind, LengthMeaning, MessageContext,
     MessageRole, MessageSample, ProtocolError, ProtocolLimits,
 };
-use std::error::Error;
 
-type TestResult<T = ()> = Result<T, Box<dyn Error>>;
-
+use crate::support::TestResult;
 fn ctx(source: &str, session: u64, direction: Direction) -> MessageContext {
     MessageContext {
         source: source.to_owned(),

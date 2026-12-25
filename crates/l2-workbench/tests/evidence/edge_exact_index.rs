@@ -1,4 +1,4 @@
-use crate::{TestResult, assert_mem_limit, edge, encode_snapshot, node, snapshot_limits};
+use super::{TestResult, assert_mem_limit, edge, encode_snapshot, node, snapshot_limits};
 use l2_workbench::{
     evidence::{
         Case, Edge, EvidenceError,

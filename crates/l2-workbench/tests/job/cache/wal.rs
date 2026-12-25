@@ -16,16 +16,15 @@ use rusqlite::{Connection, config::DbConfig};
 
 use super::{cache_at, stage_key, write_entry};
 
-type TestResult = Result<(), Box<dyn Error>>;
-
+use crate::support::TestResult;
 const CHILD_ROOT: &str = "L2_TEST_CACHE_WAL_ROOT";
 const ROOT_MARKER: &str = "controlled-wal-test-root";
 const ROOT_MARKER_CONTENT: &[u8] = b"controlled cache WAL test";
-const REOPEN_TEST: &str = "cache::wal::committed_wal_survives_a_separate_process_reopen";
+const REOPEN_TEST: &str = "job::cache::wal::committed_wal_survives_a_separate_process_reopen";
 #[cfg(target_os = "linux")]
-const LRU_FULL_TEST: &str = "cache::wal::full_lru_write_keeps_hit";
+const LRU_FULL_TEST: &str = "job::cache::wal::full_lru_write_keeps_hit";
 #[cfg(target_os = "linux")]
-const CRASH_TEST: &str = "cache::wal::committed_wal_survives_a_killed_process";
+const CRASH_TEST: &str = "job::cache::wal::committed_wal_survives_a_killed_process";
 
 fn check_child_root(root: &Path) -> TestResult {
     // A child must never open a directory without the test's marker
@@ -79,6 +78,7 @@ fn full_lru_write_keeps_hit() -> TestResult {
             "inject=pwrite64:error=ENOSPC:when=1",
         ],
         LRU_FULL_TEST,
+        super::ChildTestKind::Normal,
         CHILD_ROOT,
         temporary.path(),
     )?;
@@ -492,7 +492,7 @@ fn sqlite_sidecar_directories_are_rejected_without_removing_them() -> TestResult
 #[cfg(target_os = "linux")]
 #[test]
 fn failed_lru_wal_sync_is_reported() -> TestResult {
-    failed_sync_keeps_live_generation("lookup", "cache::wal::failed_lru_wal_sync_is_reported")
+    failed_sync_keeps_live_generation("lookup", "job::cache::wal::failed_lru_wal_sync_is_reported")
 }
 
 #[cfg(target_os = "linux")]
@@ -500,7 +500,7 @@ fn failed_lru_wal_sync_is_reported() -> TestResult {
 fn failed_prune_wal_sync_keeps_the_live_generation() -> TestResult {
     failed_sync_keeps_live_generation(
         "prune",
-        "cache::wal::failed_prune_wal_sync_keeps_the_live_generation",
+        "job::cache::wal::failed_prune_wal_sync_keeps_the_live_generation",
     )
 }
 
@@ -509,14 +509,15 @@ fn failed_prune_wal_sync_keeps_the_live_generation() -> TestResult {
 fn failed_capacity_wal_sync_keeps_the_live_generation() -> TestResult {
     failed_sync_keeps_live_generation(
         "capacity",
-        "cache::wal::failed_capacity_wal_sync_keeps_the_live_generation",
+        "job::cache::wal::failed_capacity_wal_sync_keeps_the_live_generation",
     )
 }
 
 #[cfg(target_os = "linux")]
 #[test]
 fn failed_drop_checkpoint_keeps_the_committed_wal_recoverable() -> TestResult {
-    const TEST: &str = "cache::wal::failed_drop_checkpoint_keeps_the_committed_wal_recoverable";
+    const TEST: &str =
+        "job::cache::wal::failed_drop_checkpoint_keeps_the_committed_wal_recoverable";
     const LABEL_BYTES: usize = 128 * 1024;
 
     if let Some(root) = std::env::var_os(CHILD_ROOT) {
@@ -560,6 +561,7 @@ fn failed_drop_checkpoint_keeps_the_committed_wal_recoverable() -> TestResult {
             "inject=fdatasync:error=EIO:when=1+1",
         ],
         TEST,
+        super::ChildTestKind::Normal,
         CHILD_ROOT,
         temporary.path(),
     )?;
@@ -625,6 +627,7 @@ fn failed_sync_keeps_live_generation(action: &str, test: &str) -> TestResult {
             "inject=fdatasync:error=EIO:when=1",
         ],
         test,
+        super::ChildTestKind::Normal,
         CHILD_ROOT,
         temporary.path(),
     )?;

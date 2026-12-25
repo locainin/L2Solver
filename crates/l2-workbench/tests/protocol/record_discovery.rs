@@ -3,10 +3,8 @@ use l2_workbench::protocol::{
     RecordDiscoveryLimits, RecordDiscoveryValidationBasis, RecordError, RecordLengthMeaning,
     RecordLimits, RecordSchemaDiscoveryReport, RecordSchemaDiscoverySpace, discover_record_schemas,
 };
-use std::error::Error;
 
-type TestResult<T = ()> = Result<T, Box<dyn Error>>;
-
+use crate::support::TestResult;
 const fn int_f(offset: usize, width: usize, byte_order: ByteOrder) -> IntegerField {
     IntegerField {
         offset,
@@ -435,6 +433,7 @@ fn discovers_concatenated_and_exact_lists_rejects_corruption_and_reports_budgets
     );
     assert!(
         !bud.search_exhaustive_within_plan
+            && !bud.falsifications.is_empty()
             && bud
                 .falsifications
                 .iter()

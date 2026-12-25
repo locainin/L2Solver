@@ -11,7 +11,7 @@ use std::{
         mpsc,
     },
     thread,
-    time::Duration,
+    time::{Duration, Instant},
 };
 
 const fn observation(cgroup: Option<CgroupMemorySnapshot>) -> SystemMemorySnapshot {
@@ -92,8 +92,12 @@ fn overlapping_root_and_worker_observers_do_not_reorder_success_and_failure()
 #[test]
 fn sample_age_includes_time_spent_reading_the_provider() -> Result<(), Box<dyn Error>> {
     let budget = MemoryBudget::new(1000);
+    let min_wait = Duration::from_millis(40);
     budget.try_observe_system_memory_with(|| {
-        thread::sleep(Duration::from_millis(40));
+        let started = Instant::now();
+        while started.elapsed() < min_wait {
+            thread::sleep(min_wait.saturating_sub(started.elapsed()));
+        }
         Ok(observation(None))
     })?;
     assert!(

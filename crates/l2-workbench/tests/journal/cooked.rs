@@ -1,4 +1,4 @@
-use crate::{captures, cooked_analysis};
+use crate::support::{captures, cooked_analysis};
 use l2_workbench::{
     evidence::{Case, SourceRange},
     journal::{ChainDeadline, ChainPlan, EventSelector, Journal, JournalOptions},

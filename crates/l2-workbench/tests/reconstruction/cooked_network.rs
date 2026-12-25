@@ -1,5 +1,5 @@
 use super::support::{cooked, fragment, tcp};
-use crate::{TestResult, run_frames, udp_frag_hdr};
+use super::{TestResult, run_frames, udp_frag_hdr};
 use l2_capture::{CaptureMetadata, CapturedFrame, InterfaceId};
 use l2_workbench::reconstruction::Reconstructor;
 

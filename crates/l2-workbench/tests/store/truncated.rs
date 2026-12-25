@@ -1,5 +1,4 @@
-#[path = "../../../../tests/fixtures/truncated_tcp.rs"]
-mod fixture;
+use crate::support::truncated_tcp as fixture;
 
 use super::{TestResult, collect_flows, find_node, ingest_frames, open_db, temp_store};
 use l2_workbench::{

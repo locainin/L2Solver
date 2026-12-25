@@ -71,6 +71,7 @@ fn explicit_constraints_predicates_and_json() -> TestResult {
             ],
         ),
     )?;
+    assert_eq!(mismatched.constraints.len(), 2);
     assert!(
         mismatched
             .constraints

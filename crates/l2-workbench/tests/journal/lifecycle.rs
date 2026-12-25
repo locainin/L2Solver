@@ -1,5 +1,6 @@
+use super::support::{open_db, reverse_recipe};
+use crate::support::TestResult;
 use l2_workbench::{
-    derivation::{Operation, Recipe},
     evidence::Case,
     journal::{
         Check, CheckBindingOrigin, CheckKind, CheckOutcome, DerivationInput, Event, Hypothesis,
@@ -10,7 +11,6 @@ use l2_workbench::{
 use rusqlite::Connection;
 use serde_json::{Value, json};
 use std::{
-    error::Error,
     fs,
     io::{Cursor, Write},
 };
@@ -125,7 +125,7 @@ fn create_legacy_fixture(
     path: &std::path::Path,
     version: u32,
     outcome: CheckOutcome,
-) -> Result<(String, String), Box<dyn Error>> {
+) -> TestResult<(String, String)> {
     let mut case = Case::new();
     let node = case.add_bytes_node("sample", b"abc", Vec::new(), json!({}))?;
     let mut journal = Journal::create(path, &case, JournalOptions::default())?;
@@ -135,13 +135,7 @@ fn create_legacy_fixture(
         &check_with_outcome(outcome),
         b"retained check evidence",
     )?;
-    let derived = journal.derive(
-        DerivationInput::BaseNode(node),
-        &Recipe {
-            steps: vec![Operation::Reverse {}],
-            constraints: Vec::new(),
-        },
-    )?;
+    let derived = journal.derive(DerivationInput::BaseNode(node), &reverse_recipe())?;
     journal.record_event(&event(1))?;
     drop(journal);
 
@@ -149,48 +143,36 @@ fn create_legacy_fixture(
     Ok((hypothesis, derived))
 }
 
-fn downgrade_legacy_schema(path: &std::path::Path, version: u32) -> Result<(), Box<dyn Error>> {
-    let connection = Connection::open(path.join("journal.sqlite"))?;
+fn downgrade_legacy_schema(path: &std::path::Path, version: u32) -> TestResult {
+    let connection = open_db(path)?;
     connection.execute_batch(
         "PRAGMA foreign_keys=OFF;
          DROP TABLE event_receipts;
          DROP TABLE tool_receipts;",
     )?;
-    if version == 1 {
-        connection.execute_batch(
-            "ALTER TABLE checks RENAME TO checks_current;
-             CREATE TABLE checks(
-                 id INTEGER PRIMARY KEY CHECK(id>0),
-                 hypothesis TEXT NOT NULL REFERENCES hypotheses(id),
-                 value TEXT NOT NULL,
-                 evidence TEXT NOT NULL REFERENCES objects(sha256)
-             ) STRICT;
-             INSERT INTO checks(id,hypothesis,value,evidence)
-                 SELECT id,hypothesis,value,evidence FROM checks_current;
-             DROP TABLE checks_current;
-             PRAGMA user_version=1;",
-        )?;
+    let (cols, col_defs) = if version == 1 {
+        (
+            "id,hypothesis,value,evidence",
+            "id INTEGER PRIMARY KEY CHECK(id>0), hypothesis TEXT NOT NULL REFERENCES hypotheses(id), value TEXT NOT NULL, evidence TEXT NOT NULL REFERENCES objects(sha256)",
+        )
     } else {
-        connection.execute_batch(
-            "ALTER TABLE checks RENAME TO checks_current;
-             CREATE TABLE checks(
-                 id INTEGER PRIMARY KEY CHECK(id>0),
-                 hypothesis TEXT NOT NULL REFERENCES hypotheses(id),
-                 identity TEXT NOT NULL,
-                 value TEXT NOT NULL,
-                 evidence TEXT NOT NULL REFERENCES objects(sha256)
-             ) STRICT;
-             INSERT INTO checks(id,hypothesis,identity,value,evidence)
-                 SELECT id,hypothesis,identity,value,evidence FROM checks_current;
-             DROP TABLE checks_current;
-             PRAGMA user_version=2;",
-        )?;
-    }
+        (
+            "id,hypothesis,identity,value,evidence",
+            "id INTEGER PRIMARY KEY CHECK(id>0), hypothesis TEXT NOT NULL REFERENCES hypotheses(id), identity TEXT NOT NULL, value TEXT NOT NULL, evidence TEXT NOT NULL REFERENCES objects(sha256)",
+        )
+    };
+    connection.execute_batch(&format!(
+        "ALTER TABLE checks RENAME TO checks_current;
+         CREATE TABLE checks({col_defs}) STRICT;
+         INSERT INTO checks({cols}) SELECT {cols} FROM checks_current;
+         DROP TABLE checks_current;
+         PRAGMA user_version={version};"
+    ))?;
     Ok(())
 }
 
 #[test]
-fn check_evidence_identity_hash() -> Result<(), Box<dyn Error>> {
+fn check_evidence_identity_hash() -> TestResult {
     let directory = tempfile::tempdir()?;
     let mut journal = Journal::create(directory.path(), &Case::new(), JournalOptions::default())?;
     let hypothesis = journal.record(&model())?;
@@ -218,7 +200,7 @@ fn check_evidence_identity_hash() -> Result<(), Box<dyn Error>> {
 }
 
 #[test]
-fn writable_restores_identity_lookup_index() -> Result<(), Box<dyn Error>> {
+fn writable_restores_identity_lookup_index() -> TestResult {
     let directory = tempfile::tempdir()?;
     let journal = Journal::create(directory.path(), &Case::new(), JournalOptions::default())?;
     drop(journal);
@@ -259,8 +241,23 @@ fn writable_restores_identity_lookup_index() -> Result<(), Box<dyn Error>> {
     Ok(())
 }
 
+#[cfg(unix)]
+struct RestorePermissions {
+    dir: std::path::PathBuf,
+    db: std::path::PathBuf,
+}
+
+#[cfg(unix)]
+impl Drop for RestorePermissions {
+    fn drop(&mut self) {
+        use std::os::unix::fs::PermissionsExt;
+        let _ = fs::set_permissions(&self.dir, fs::Permissions::from_mode(0o700));
+        let _ = fs::set_permissions(&self.db, fs::Permissions::from_mode(0o600));
+    }
+}
+
 #[test]
-fn read_only_journal_verification() -> Result<(), Box<dyn Error>> {
+fn read_only_journal_verification() -> TestResult {
     let directory = tempfile::tempdir()?;
     let mut journal = Journal::create(directory.path(), &Case::new(), JournalOptions::default())?;
     let hypothesis = journal.record(&model())?;
@@ -269,40 +266,27 @@ fn read_only_journal_verification() -> Result<(), Box<dyn Error>> {
     drop(journal);
 
     #[cfg(unix)]
-    {
+    let _guard = {
         use std::os::unix::fs::PermissionsExt;
-        fs::set_permissions(
-            directory.path().join("journal.sqlite"),
-            fs::Permissions::from_mode(0o444),
-        )?;
-        fs::set_permissions(directory.path(), fs::Permissions::from_mode(0o555))?;
-    }
-    let result = (|| -> Result<(), Box<dyn Error>> {
-        let mut journal = Journal::open_readonly(directory.path(), JournalOptions::default())?;
-        journal.verify()?;
-        assert_eq!(journal.entry(&hypothesis)?.checks.len(), 1);
-        journal.visit_review(None, |_| Ok(()))?;
-        let mut exported = Cursor::new(Vec::new());
-        journal.write_evidence("1", &mut exported)?;
-        assert_eq!(exported.into_inner(), b"evidence");
-        assert!(journal.record_event(&event(1)).is_err());
-        Ok(())
-    })();
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        fs::set_permissions(directory.path(), fs::Permissions::from_mode(0o700))?;
-        fs::set_permissions(
-            directory.path().join("journal.sqlite"),
-            fs::Permissions::from_mode(0o600),
-        )?;
-    }
-    result?;
+        let dir = directory.path().to_path_buf();
+        let db = dir.join("journal.sqlite");
+        fs::set_permissions(&db, fs::Permissions::from_mode(0o444))?;
+        fs::set_permissions(&dir, fs::Permissions::from_mode(0o555))?;
+        RestorePermissions { dir, db }
+    };
+    let mut journal = Journal::open_readonly(directory.path(), JournalOptions::default())?;
+    journal.verify()?;
+    assert_eq!(journal.entry(&hypothesis)?.checks.len(), 1);
+    journal.visit_review(None, |_| Ok(()))?;
+    let mut exported = Cursor::new(Vec::new());
+    journal.write_evidence("1", &mut exported)?;
+    assert_eq!(exported.into_inner(), b"evidence");
+    assert!(journal.record_event(&event(1)).is_err());
     Ok(())
 }
 
 #[test]
-fn evidence_hash_bytes_reach_writer() -> Result<(), Box<dyn Error>> {
+fn evidence_hash_bytes_reach_writer() -> TestResult {
     let directory = tempfile::tempdir()?;
     let mut journal = Journal::create(directory.path(), &Case::new(), JournalOptions::default())?;
     let hypothesis = journal.record(&model())?;
@@ -331,7 +315,7 @@ fn evidence_hash_bytes_reach_writer() -> Result<(), Box<dyn Error>> {
 }
 
 #[test]
-fn v1_migration_legacy_binding_unverified() -> Result<(), Box<dyn Error>> {
+fn v1_migration_legacy_binding_unverified() -> TestResult {
     let source = tempfile::tempdir()?;
     let (hypothesis, derived) = create_legacy_fixture(source.path(), 1, CheckOutcome::Pass)?;
     let original_database = fs::read(source.path().join("journal.sqlite"))?;
@@ -379,7 +363,7 @@ fn v1_migration_legacy_binding_unverified() -> Result<(), Box<dyn Error>> {
 }
 
 #[test]
-fn migration_oversized_case_hash_loading() -> Result<(), Box<dyn Error>> {
+fn migration_oversized_case_hash_loading() -> TestResult {
     let source = tempfile::tempdir()?;
     create_legacy_fixture(source.path(), 2, CheckOutcome::Pass)?;
     let connection = Connection::open(source.path().join("journal.sqlite"))?;
@@ -406,7 +390,7 @@ fn migration_oversized_case_hash_loading() -> Result<(), Box<dyn Error>> {
 }
 
 #[test]
-fn legacy_failure_not_migrated_hypothesis() -> Result<(), Box<dyn Error>> {
+fn legacy_failure_not_migrated_hypothesis() -> TestResult {
     let source = tempfile::tempdir()?;
     let (hypothesis, _) = create_legacy_fixture(source.path(), 1, CheckOutcome::Fail)?;
     let destination = tempfile::tempdir()?;
@@ -428,7 +412,7 @@ fn legacy_failure_not_migrated_hypothesis() -> Result<(), Box<dyn Error>> {
 }
 
 #[test]
-fn recorded_checks_control_conclusion_migration() -> Result<(), Box<dyn Error>> {
+fn recorded_checks_control_conclusion_migration() -> TestResult {
     for (legacy_outcome, recorded_outcome, expected_conclusion) in [
         (
             CheckOutcome::Fail,
@@ -469,7 +453,7 @@ fn recorded_checks_control_conclusion_migration() -> Result<(), Box<dyn Error>> 
 }
 
 #[test]
-fn ranks_recorded_pass_legacy() -> Result<(), Box<dyn Error>> {
+fn ranks_recorded_pass_legacy() -> TestResult {
     let (legacy, recorded, reviewed) = review_order_for_migrated_pair(CheckOutcome::Pass, false)?;
     assert_eq!(reviewed.first(), Some(&recorded));
     assert!(reviewed.contains(&legacy));
@@ -477,7 +461,7 @@ fn ranks_recorded_pass_legacy() -> Result<(), Box<dyn Error>> {
 }
 
 #[test]
-fn not_rank_failure_recorded() -> Result<(), Box<dyn Error>> {
+fn not_rank_failure_recorded() -> TestResult {
     let (legacy, recorded, reviewed) = review_order_for_migrated_pair(CheckOutcome::Fail, true)?;
     assert_eq!(reviewed.first(), Some(&legacy));
     assert!(reviewed.contains(&recorded));
@@ -487,7 +471,7 @@ fn not_rank_failure_recorded() -> Result<(), Box<dyn Error>> {
 fn review_order_for_migrated_pair(
     outcome: CheckOutcome,
     legacy_is_larger: bool,
-) -> Result<(String, String, Vec<String>), Box<dyn Error>> {
+) -> TestResult<(String, String, Vec<String>)> {
     let source = tempfile::tempdir()?;
     let mut journal = Journal::create(source.path(), &Case::new(), JournalOptions::default())?;
     let mut first = model();
@@ -532,7 +516,7 @@ fn review_order_for_migrated_pair(
 }
 
 #[test]
-fn failed_v1_original_database_unchanged() -> Result<(), Box<dyn Error>> {
+fn failed_v1_original_database_unchanged() -> TestResult {
     let source = tempfile::tempdir()?;
     let (_hypothesis, _) = create_legacy_fixture(source.path(), 1, CheckOutcome::Pass)?;
     let connection = Connection::open(source.path().join("journal.sqlite"))?;
@@ -556,7 +540,7 @@ fn failed_v1_original_database_unchanged() -> Result<(), Box<dyn Error>> {
 }
 
 #[test]
-fn migration_oversized_hashes_loading() -> Result<(), Box<dyn Error>> {
+fn migration_oversized_hashes_loading() -> TestResult {
     let cases: &[(u32, &str)] = &[
         (1, "hypothesis"),
         (1, "evidence"),
@@ -593,7 +577,7 @@ fn migration_oversized_hashes_loading() -> Result<(), Box<dyn Error>> {
 }
 
 #[test]
-fn migration_oversized_values_decoding_json() -> Result<(), Box<dyn Error>> {
+fn migration_oversized_values_decoding_json() -> TestResult {
     for version in [1, 2] {
         let source = tempfile::tempdir()?;
         create_legacy_fixture(source.path(), version, CheckOutcome::Pass)?;
@@ -623,7 +607,7 @@ fn migration_oversized_values_decoding_json() -> Result<(), Box<dyn Error>> {
 }
 
 #[test]
-fn migration_accepts_exact_metadata_budget() -> Result<(), Box<dyn Error>> {
+fn migration_accepts_exact_metadata_budget() -> TestResult {
     for version in [1, 2] {
         let source = tempfile::tempdir()?;
         let mut journal = Journal::create(source.path(), &Case::new(), JournalOptions::default())?;
@@ -666,7 +650,7 @@ fn migration_accepts_exact_metadata_budget() -> Result<(), Box<dyn Error>> {
 }
 
 #[test]
-fn migration_accepts_exact_file_budget() -> Result<(), Box<dyn Error>> {
+fn migration_accepts_exact_file_budget() -> TestResult {
     let source = tempfile::tempdir()?;
     create_legacy_fixture(source.path(), 2, CheckOutcome::Pass)?;
     let base_path = source.path().join("base-case.json");
@@ -704,7 +688,7 @@ fn migration_accepts_exact_file_budget() -> Result<(), Box<dyn Error>> {
 }
 
 #[test]
-fn v2_migration_recorded_bindings() -> Result<(), Box<dyn Error>> {
+fn v2_migration_recorded_bindings() -> TestResult {
     let source = tempfile::tempdir()?;
     let (hypothesis, _derived) = create_legacy_fixture(source.path(), 2, CheckOutcome::Pass)?;
     let original_database = fs::read(source.path().join("journal.sqlite"))?;
@@ -731,7 +715,7 @@ fn v2_migration_recorded_bindings() -> Result<(), Box<dyn Error>> {
 }
 
 #[test]
-fn tshark_import_exact_source_raw() -> Result<(), Box<dyn Error>> {
+fn tshark_import_exact_source_raw() -> TestResult {
     let directory = tempfile::tempdir()?;
     let capture = b"capture";
     let capture_hash = sha256(capture);
@@ -772,7 +756,7 @@ fn tshark_import_exact_source_raw() -> Result<(), Box<dyn Error>> {
 }
 
 #[test]
-fn tool_receipt_over_configured_budget() -> Result<(), Box<dyn Error>> {
+fn tool_receipt_over_configured_budget() -> TestResult {
     let directory = tempfile::tempdir()?;
     let source_hash = sha256(b"capture");
     let mut report = tshark_report(&source_hash, &[1])?;
@@ -794,7 +778,7 @@ fn tool_receipt_over_configured_budget() -> Result<(), Box<dyn Error>> {
 }
 
 #[test]
-fn tshark_import_frames_without_partial() -> Result<(), Box<dyn Error>> {
+fn tshark_import_frames_without_partial() -> TestResult {
     let directory = tempfile::tempdir()?;
     let capture_hash = sha256(b"capture");
     let mut journal = Journal::create(directory.path(), &Case::new(), JournalOptions::default())?;
@@ -826,7 +810,7 @@ fn tshark_import_frames_without_partial() -> Result<(), Box<dyn Error>> {
 }
 
 #[test]
-fn tool_receipt_event_index_columns() -> Result<(), Box<dyn Error>> {
+fn tool_receipt_event_index_columns() -> TestResult {
     let directory = tempfile::tempdir()?;
     let source_hash = sha256(b"capture");
     let report = tshark_report(&source_hash, &[1])?;
@@ -844,7 +828,7 @@ fn tool_receipt_event_index_columns() -> Result<(), Box<dyn Error>> {
 }
 
 #[test]
-fn journal_event_canonical_keyset_limits() -> Result<(), Box<dyn Error>> {
+fn journal_event_canonical_keyset_limits() -> TestResult {
     let directory = tempfile::tempdir()?;
     let mut journal = Journal::create(directory.path(), &Case::new(), JournalOptions::default())?;
     journal.record_event(&event(3))?;
@@ -861,7 +845,7 @@ fn journal_event_canonical_keyset_limits() -> Result<(), Box<dyn Error>> {
 }
 
 #[test]
-fn nested_snapshots_same_journal_transaction() -> Result<(), Box<dyn Error>> {
+fn nested_snapshots_same_journal_transaction() -> TestResult {
     let directory = tempfile::tempdir()?;
     let mut journal = Journal::create(directory.path(), &Case::new(), JournalOptions::default())?;
     journal.record_event(&event(1))?;

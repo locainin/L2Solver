@@ -1,9 +1,9 @@
 use super::support::{binding, event};
+use crate::support::TestResult;
 use l2_workbench::identity::{CorrelationOptions, CorrelationPlan, ResolutionStatus, correlate};
-use std::error::Error;
 
 #[test]
-fn shared_layer_without_host_merging() -> Result<(), Box<dyn Error>> {
+fn shared_layer_without_host_merging() -> TestResult {
     let mut first = event("capture-a", "vlan-7", 3);
     first.fields = serde_json::json!({"source_mac":"02:00:00:00:00:01"});
     let mut second = event("capture-a", "vlan-7", 4);
@@ -28,118 +28,109 @@ fn shared_layer_without_host_merging() -> Result<(), Box<dyn Error>> {
 }
 
 #[test]
-fn address_reuse_produces_separate_identity() -> Result<(), Box<dyn Error>> {
-    let events = vec![
-        event("capture-a", "vlan-7", 3),
-        event("capture-a", "vlan-7", 12),
-    ];
-    let plan = CorrelationPlan {
-        bindings: vec![
-            binding("lease-a", "device-a", 1, 9),
-            binding("lease-b", "device-b", 10, 20),
+fn binding_resolution_grouping_ambiguity_and_scope_isolation() -> TestResult {
+    // Non-overlapping leases split address reuse into separate groups
+    let report = correlate(
+        &[
+            event("capture-a", "vlan-7", 3),
+            event("capture-a", "vlan-7", 12),
         ],
-        ..CorrelationPlan::default()
-    };
-    let report = correlate(&events, &plan, CorrelationOptions::default())?;
-    assert_eq!(report.groups.len(), 2);
-    assert_eq!(
-        report.groups.first().ok_or("missing group")?.event_indices,
-        vec![0]
-    );
+        &CorrelationPlan {
+            bindings: vec![
+                binding("lease-a", "device-a", 1, 9),
+                binding("lease-b", "device-b", 10, 20),
+            ],
+            ..CorrelationPlan::default()
+        },
+        CorrelationOptions::default(),
+    )?;
     assert_eq!(
         report
             .groups
-            .get(1)
-            .ok_or("missing second group")?
-            .event_indices,
-        vec![1]
+            .iter()
+            .map(|g| g.event_indices.as_slice())
+            .collect::<Vec<_>>(),
+        [&[0][..], &[1][..]]
     );
-    Ok(())
-}
 
-#[test]
-fn ambiguous_binding_identity_groups() -> Result<(), Box<dyn Error>> {
-    let plan = CorrelationPlan {
-        bindings: vec![
-            binding("a", "device-a", 1, 9),
-            binding("b", "device-b", 1, 9),
-        ],
-        ..CorrelationPlan::default()
-    };
-    let report = correlate(
-        &[event("capture-a", "vlan-7", 3)],
-        &plan,
-        CorrelationOptions::default(),
-    )?;
-    let actor = report
-        .events
-        .first()
-        .and_then(|e| e.actor.as_ref())
-        .ok_or("missing actor")?;
-    assert_eq!(actor.status, ResolutionStatus::Ambiguous);
-    assert_eq!(actor.candidates.len(), 2);
-    assert!(report.groups.is_empty());
-    Ok(())
-}
-
-#[test]
-fn equal_addresses_scopes_not_merged() -> Result<(), Box<dyn Error>> {
-    let plan = CorrelationPlan {
-        bindings: vec![binding("a", "device-a", 1, 9)],
-        ..CorrelationPlan::default()
-    };
-    let report = correlate(
-        &[
-            event("capture-b", "vlan-7", 3),
-            event("capture-a", "vlan-8", 3),
-        ],
-        &plan,
-        CorrelationOptions::default(),
-    )?;
-    assert!(report.groups.is_empty());
-    for event in report.events {
+    // Competing device bindings remain ambiguous; matching device bindings merge into one group
+    for (bindings, expected_status, expected_groups, expected_ids) in [
+        (
+            vec![
+                binding("a", "device-a", 1, 9),
+                binding("b", "device-b", 1, 9),
+            ],
+            ResolutionStatus::Ambiguous,
+            0,
+            None,
+        ),
+        (
+            vec![
+                binding("a", "device-a", 1, 9),
+                binding("b", "device-a", 1, 9),
+            ],
+            ResolutionStatus::Unique,
+            1,
+            Some(vec!["a", "b"]),
+        ),
+    ] {
+        let report = correlate(
+            &[event("capture-a", "vlan-7", 3)],
+            &CorrelationPlan {
+                bindings,
+                ..CorrelationPlan::default()
+            },
+            CorrelationOptions::default(),
+        )?;
+        let actor = report
+            .events
+            .first()
+            .and_then(|e| e.actor.as_ref())
+            .ok_or("missing actor")?;
         assert_eq!(
-            event.actor.ok_or("missing actor")?.status,
-            ResolutionStatus::Unmapped
+            (actor.status, report.groups.len()),
+            (expected_status, expected_groups)
         );
+        if let Some(ids) = expected_ids {
+            assert_eq!(
+                actor
+                    .candidates
+                    .first()
+                    .ok_or("missing candidate")?
+                    .binding_ids,
+                ids
+            );
+        } else {
+            assert_eq!(actor.candidates.len(), 2);
+        }
     }
     Ok(())
 }
 
 #[test]
-fn shared_bindings_create_one_group() -> Result<(), Box<dyn Error>> {
-    let plan = CorrelationPlan {
-        bindings: vec![
-            binding("a", "device-a", 1, 9),
-            binding("b", "device-a", 1, 9),
-        ],
-        ..CorrelationPlan::default()
-    };
+fn equal_addresses_across_distinct_scopes_stay_unmapped() -> TestResult {
     let report = correlate(
-        &[event("capture-a", "vlan-7", 3)],
-        &plan,
+        &[
+            event("capture-b", "vlan-7", 3),
+            event("capture-a", "vlan-8", 3),
+        ],
+        &CorrelationPlan {
+            bindings: vec![binding("a", "device-a", 1, 9)],
+            ..CorrelationPlan::default()
+        },
         CorrelationOptions::default(),
     )?;
-    let actor = report
-        .events
-        .first()
-        .and_then(|e| e.actor.as_ref())
-        .ok_or("missing actor")?;
-    assert_eq!(actor.status, ResolutionStatus::Unique);
-    assert_eq!(
-        actor
-            .candidates
-            .first()
-            .ok_or("missing candidate")?
-            .binding_ids,
-        vec!["a", "b"]
-    );
-    assert_eq!(report.groups.len(), 1);
+    assert!(report.groups.is_empty());
+    assert!(report.events.iter().all(|e| {
+        e.actor
+            .as_ref()
+            .is_some_and(|a| a.status == ResolutionStatus::Unmapped)
+    }));
     Ok(())
 }
 
 #[test]
-fn work_limit_rejects_partial_results() -> Result<(), Box<dyn Error>> {
+fn work_limit_rejects_partial_results() -> TestResult {
     let events = vec![
         event("capture-a", "vlan-7", 3),
         event("capture-a", "vlan-7", 4),
@@ -152,16 +143,14 @@ fn work_limit_rejects_partial_results() -> Result<(), Box<dyn Error>> {
             ..CorrelationOptions::default()
         },
     )?;
-    assert_eq!(report.omitted_events, 1);
-    assert!(!report.complete);
-    let plan = CorrelationPlan {
-        bindings: vec![binding("a", "device-a", 1, 9)],
-        ..CorrelationPlan::default()
-    };
+    assert_eq!((report.omitted_events, report.complete), (1, false));
     assert!(
         correlate(
             &events,
-            &plan,
+            &CorrelationPlan {
+                bindings: vec![binding("a", "device-a", 1, 9)],
+                ..CorrelationPlan::default()
+            },
             CorrelationOptions {
                 max_work_items: 1,
                 ..CorrelationOptions::default()

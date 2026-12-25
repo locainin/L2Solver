@@ -1,4 +1,4 @@
-use crate::{TestResult, bytes_node, edge, node};
+use super::{TestResult, bytes_node, edge, node};
 use l2_workbench::{
     evidence::{
         Case, EvidenceStatus::Observed, MAX_BLOB_TOTAL_BYTES, MAX_EDGES, MAX_NODE_DETAILS_BYTES,

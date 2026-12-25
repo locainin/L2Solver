@@ -1,4 +1,4 @@
-use crate::{
+use super::{
     TestResult, assert_mem_limit, bytes_node, edge, encode_snapshot, node, snapshot_limits,
 };
 use l2_workbench::{

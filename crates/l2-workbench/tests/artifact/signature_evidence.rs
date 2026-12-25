@@ -1,10 +1,7 @@
-use std::error::Error;
-
 use l2_workbench::artifact::{scan_file_signatures, signature_evidence_matches_start};
 use serde_json::{Value, json};
 
-type TestResult = Result<(), Box<dyn Error>>;
-
+use crate::support::TestResult;
 #[test]
 fn start_evidence_accepts_canonical_matches_and_rejects_mutations_or_interior_matches() -> TestResult
 {

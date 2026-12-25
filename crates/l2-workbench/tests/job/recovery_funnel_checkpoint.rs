@@ -7,8 +7,7 @@ use l2_workbench::job::{
 use serde_json::Value;
 use std::{error::Error, fmt::Write};
 
-type TestResult = Result<(), Box<dyn Error>>;
-
+use crate::support::TestResult;
 fn maximum_work_snapshot() -> Result<WorkSnapshot, Box<dyn Error>> {
     let mut wire = String::with_capacity(16 * 1024 * 1024);
     let digest = "0".repeat(64);

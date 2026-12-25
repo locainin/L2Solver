@@ -25,30 +25,42 @@ run_in_namespace() {
     local checkpoint_binary=$3
     local generation_binary=$4
     local case_buffer_binary=$5
-    local case_buffer_test='export::processing::case_buffer::tests::qualification::faults::real_full_tmpfs_spill_preserves_previous_output_and_cleans_private_files'
-    require_test() {
+    local full_test='' readonly_test='' checkpoint_test='' generation_test='' case_buffer_test=''
+
+    # Resolve each test by its unique suffix so both standalone and consolidated
+    # test binaries (workbench / cli_integration / workbench_integration) work seamlessly
+    resolve_test() {
         local binary_path=$1
-        local test_name=$2
-        if ! "$binary_path" --list --exact "$test_name" | grep -Fx -- "$test_name: test" > /dev/null; then
-            printf 'required test not found: %s\n' "$test_name" >&2
+        local suffix=$2
+        local match
+        local -a matches=()
+        while IFS= read -r match; do
+            matches+=("${match%: test}")
+        done < <("$binary_path" --list | grep -E -- "(^|::)${suffix}: test$" || true)
+        if [[ ${#matches[@]} -ne 1 ]]; then
+            printf 'required unique test not found (%d matches): %s\n' "${#matches[@]}" "$suffix" >&2
             return 1
         fi
+        printf '%s\n' "${matches[0]}"
     }
+
     if [[ -n "$binary" ]]; then
-        require_test "$binary" faults::real_full_filesystem_preserves_the_existing_directory
-        require_test "$binary" faults::real_read_only_filesystem_preserves_the_existing_directory
+        full_test=$(resolve_test "$binary" 'faults::real_full_filesystem_preserves_the_existing_directory')
+        readonly_test=$(resolve_test "$binary" 'faults::real_read_only_filesystem_preserves_the_existing_directory')
     fi
     if [[ -n "$checkpoint_binary" ]]; then
-        require_test "$checkpoint_binary" \
-            recovery_job::cache::tests::real_full_filesystem_preserves_prior_checkpoint_and_respects_strict_mode
+        checkpoint_test=$(resolve_test "$checkpoint_binary" \
+            'recovery_job::cache::tests::real_full_filesystem_preserves_prior_checkpoint_and_respects_strict_mode')
     fi
     if [[ -n "$generation_binary" ]]; then
-        require_test "$generation_binary" \
-            cache::execution::real_full_filesystem_preserves_the_committed_execution_generation
+        generation_test=$(resolve_test "$generation_binary" \
+            'cache::execution::real_full_filesystem_preserves_the_committed_execution_generation')
     fi
     if [[ -n "$case_buffer_binary" ]]; then
-        require_test "$case_buffer_binary" "$case_buffer_test"
+        case_buffer_test=$(resolve_test "$case_buffer_binary" \
+            'export::processing::case_buffer::tests::qualification::faults::real_full_tmpfs_spill_preserves_previous_output_and_cleans_private_files')
     fi
+
     l2_fault_area=$(mktemp -d "$root/l2-publish-faults.XXXXXXXX")
     l2_fault_full_mount="$l2_fault_area/full"
     l2_fault_readonly_mount="$l2_fault_area/read-only"
@@ -89,15 +101,15 @@ run_in_namespace() {
     mount -t tmpfs -o size=1m,mode=0700 tmpfs "$l2_fault_full_mount"
     if [[ -n "$binary" ]]; then
         L2_TEST_ENOSPC_ROOT="$l2_fault_full_mount" "$binary" \
-            --exact faults::real_full_filesystem_preserves_the_existing_directory --nocapture
+            --exact "$full_test" --nocapture
     fi
     if [[ -n "$checkpoint_binary" ]]; then
         L2_TEST_ENOSPC_ROOT="$l2_fault_full_mount" "$checkpoint_binary" \
-            --exact recovery_job::cache::tests::real_full_filesystem_preserves_prior_checkpoint_and_respects_strict_mode --nocapture
+            --exact "$checkpoint_test" --nocapture
     fi
     if [[ -n "$generation_binary" ]]; then
         L2_TEST_ENOSPC_ROOT="$l2_fault_full_mount" "$generation_binary" \
-            --exact cache::execution::real_full_filesystem_preserves_the_committed_execution_generation --nocapture
+            --exact "$generation_test" --nocapture
     fi
     if [[ -n "$case_buffer_binary" ]]; then
         L2_TEST_ENOSPC_ROOT="$l2_fault_full_mount" L2_TEST_ENOSPC_INNER=1 \
@@ -112,7 +124,7 @@ run_in_namespace() {
         mount --bind "$l2_fault_readonly_mount" "$l2_fault_readonly_mount"
         mount -o remount,bind,ro "$l2_fault_readonly_mount"
         L2_TEST_EROFS_ROOT="$l2_fault_readonly_mount" "$binary" \
-            --exact faults::real_read_only_filesystem_preserves_the_existing_directory --nocapture
+            --exact "$readonly_test" --nocapture
     fi
     cleanup
     trap - EXIT

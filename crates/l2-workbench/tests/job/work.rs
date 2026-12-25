@@ -5,8 +5,7 @@ use l2_workbench::job::{
     RecoveryTransitionRecord, RecoveryTransitionStage, WorkSnapshot,
 };
 
-type TestResult = Result<(), Box<dyn Error>>;
-
+use crate::support::TestResult;
 fn counter(job: &Job, counter: Counter) -> Result<u64, Box<dyn Error>> {
     Ok(job.snapshot()?.counters.get(&counter).copied().unwrap_or(0))
 }

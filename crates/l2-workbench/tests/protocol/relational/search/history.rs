@@ -344,9 +344,12 @@ fn bounded_and_distinct_cohort_histories_preserve_storage_and_isolation() -> Tes
         ),
         (0, first.report.candidates_examined)
     );
-    if let Some(c) = first.report.candidates.first() {
-        assert!(!zero.register_published_rule(&c.rule));
-    }
+    let first_candidate = first
+        .report
+        .candidates
+        .first()
+        .ok_or("zero-capacity search produced no candidates")?;
+    assert!(!zero.register_published_rule(&first_candidate.rule));
 
     // 2. Partially full history stays within its byte bound and replays unrecorded rules
     let mut partial = RelationalReplayHistory::new(1_024);
@@ -363,38 +366,86 @@ fn bounded_and_distinct_cohort_histories_preserve_storage_and_isolation() -> Tes
         p1.report.candidates_examined
     );
     assert!(partial.storage_bytes() <= 1_024);
-    if let Some(c) = p1.report.candidates.first() {
-        let mut oversized = c.rule.clone();
-        oversized.seed_locator.marker = vec![0; 2_048];
-        assert!(!partial.register_published_rule(&oversized) && partial.storage_bytes() <= 1_024);
-    }
+    let p1_candidate = p1
+        .report
+        .candidates
+        .first()
+        .ok_or("partial-history search produced no candidates")?;
+    let mut oversized = p1_candidate.rule.clone();
+    oversized.seed_locator.marker = vec![0; 2_048];
+    assert!(!partial.register_published_rule(&oversized) && partial.storage_bytes() <= 1_024);
+    Ok(())
+}
 
-    // 3. Distinct cohort history does not reuse another cohort's results
+#[test]
+fn distinct_cohort_histories_stay_isolated_from_each_other() -> TestResult<()> {
+    let records = same_message_sessions()?;
+    let samples = borrow_samples(&records)?;
+    let plan = same_message_plan();
+
+    // Populate and exercise the first cohort's history so isolation is non-vacuous
     let mut first_history = RelationalReplayHistory::new(1024 * 1024);
-    assert!(
-        search(&samples, &plan, Some(&mut first_history))?
-            .0
-            .report
-            .candidates_examined
-            > 0
-    );
-    let mut changed_records = records;
-    if let Some((_, _, bytes)) = changed_records.last_mut()
-        && let Some(byte) = bytes.last_mut()
-    {
-        *byte ^= 1;
+    let (first_run, _) = search(&samples, &plan, Some(&mut first_history))?;
+    assert!(first_run.report.candidates_examined > 0);
+    for candidate in &first_run.report.candidates {
+        assert!(first_history.register_published_rule(&candidate.rule));
     }
+    assert!(first_history.storage_bytes() > 0);
+    let (repeat_first, _) = search(&samples, &plan, Some(&mut first_history))?;
+    assert!(
+        repeat_first.history_reused_rejections > 0 || repeat_first.history_reused_published > 0,
+        "populated history must reuse prior cohort results"
+    );
+
+    let mut changed_records = records.clone();
+    let last_byte = changed_records
+        .last_mut()
+        .ok_or("missing sample record")?
+        .2
+        .last_mut()
+        .ok_or("missing sample byte")?;
+    *last_byte ^= 1;
     let changed_samples = borrow_samples(&changed_records)?;
+    let (cold, _) = search(&changed_samples, &plan, None)?;
+    assert!(cold.report.candidates_examined > 0);
+
+    // A dedicated history for the mutated cohort evaluates cold and matches uncached results
     let mut changed_history = RelationalReplayHistory::new(1024 * 1024);
     let (changed, _) = search(&changed_samples, &plan, Some(&mut changed_history))?;
-    let (cold, _) = search(&changed_samples, &plan, None)?;
     assert_eq!(
         (
             changed.history_reused_rejections,
             changed.history_reused_published,
-            changed.report.candidates_examined
+            changed.report.candidates_examined,
+            changed.report.candidates.len(),
         ),
-        (0, 0, cold.report.candidates_examined)
+        (
+            0,
+            0,
+            cold.report.candidates_examined,
+            cold.report.candidates.len(),
+        )
+    );
+    // Searching the mutated cohort with a separate history leaves the first cohort history intact
+    let (repeat_after, _) = search(&samples, &plan, Some(&mut first_history))?;
+    assert_eq!(
+        (
+            repeat_after.history_reused_rejections,
+            repeat_after.history_reused_published,
+            repeat_after.report.candidates_examined,
+        ),
+        (
+            repeat_first.history_reused_rejections,
+            repeat_first.history_reused_published,
+            repeat_first.report.candidates_examined,
+        )
+    );
+    // Passing the original cohort's history to the mutated cohort reuses stale rejections,
+    // demonstrating why callers must keep histories scoped per immutable cohort
+    let (stale, _) = search(&changed_samples, &plan, Some(&mut first_history))?;
+    assert!(
+        stale.history_reused_rejections > 0 || stale.history_reused_published > 0,
+        "original history had no reusable entries to isolate"
     );
     Ok(())
 }

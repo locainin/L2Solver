@@ -1,4 +1,4 @@
-use crate::{Harness, TestResult, queued_id, record_schema};
+use super::{Harness, TestResult, queued_id, record_schema};
 use l2_workbench::recovery::{
     EnqueueOutcome as Eo, RecoveryCandidateId, RecoveryError as Er, RecoveryResource as Res,
     RecoveryResult as RRes, RecoveryTask as T,

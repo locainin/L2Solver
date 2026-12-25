@@ -1,4 +1,4 @@
-use crate::{TestResult, edge, range};
+use super::{TestResult, edge, range};
 use l2_workbench::{
     evidence::{
         Case,

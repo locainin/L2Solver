@@ -4,14 +4,12 @@ use l2_workbench::{
     journal::{Chain, ChainDeadline, ChainPlan, EventJoin, EventSelector, Journal, JournalOptions},
 };
 use serde_json::json;
-use std::error::Error;
 use std::time::Duration;
 
 #[path = "chains/deadline.rs"]
 mod deadline;
 
-type TestResult<T = ()> = Result<T, Box<dyn Error>>;
-
+pub use crate::support::TestResult;
 fn new_journal() -> TestResult<(tempfile::TempDir, Journal)> {
     let dir = tempfile::tempdir()?;
     let journal = Journal::create(dir.path(), &Case::new(), JournalOptions::default())?;

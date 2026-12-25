@@ -1,25 +1,39 @@
+use crate::support::TestResult;
 use l2_workbench::experiment::{
-    ExperimentMode, ExperimentOutcome, MAX_INPUT_BYTES, MAX_MUTATIONS, MAX_OUTPUT_BYTES,
-    MAX_TOTAL_BYTES, Mutation, MutationFailure, MutationPlan, run,
+    ExperimentMode, ExperimentOutcome, ExperimentStatus, MAX_INPUT_BYTES, MAX_MUTATIONS,
+    MAX_OUTPUT_BYTES, MAX_TOTAL_BYTES, Mutation, MutationFailure, MutationPlan, run,
 };
-use std::error::Error;
+
+fn run_plan(
+    input: &[u8],
+    mutations: Vec<Mutation>,
+) -> TestResult<l2_workbench::experiment::ExperimentReport> {
+    Ok(run(
+        input,
+        &MutationPlan { mutations },
+        ExperimentMode::Offline,
+    )?)
+}
 
 #[test]
-fn input_plan_limits_rejected_analysis() {
-    let empty_plan = MutationPlan {
+fn input_plan_and_json_schema_limits_rejected() {
+    let empty = MutationPlan {
         mutations: Vec::new(),
     };
-    let oversized = vec![0_u8; MAX_INPUT_BYTES + 1];
-    assert!(run(&oversized, &empty_plan, ExperimentMode::Offline).is_err());
+    assert!(
+        run(
+            &vec![0_u8; MAX_INPUT_BYTES + 1],
+            &empty,
+            ExperimentMode::Offline
+        )
+        .is_err()
+    );
 
     let too_many = MutationPlan {
         mutations: vec![Mutation::Truncate { length: 0 }; MAX_MUTATIONS + 1],
     };
     assert!(run(b"data", &too_many, ExperimentMode::Offline).is_err());
-}
 
-#[test]
-fn strict_plan_entries_unknown_fields() {
     let mutation = r#"{"operation":"truncate","length":0}"#;
     let plan_json = format!(
         "{{\"mutations\":[{}]}}",
@@ -34,44 +48,73 @@ fn strict_plan_entries_unknown_fields() {
 }
 
 #[test]
-fn oversized_invalid_explicit_step_failures() -> Result<(), Box<dyn Error>> {
-    let insert = Mutation::Insert {
-        offset: 0,
-        bytes_hex: "aa".repeat(MAX_OUTPUT_BYTES + 1),
-    };
-    let invalid_key = Mutation::XorRange {
-        offset: 0,
-        length: 1,
-        key_hex: String::from("zz"),
-    };
-    let report = run(
+fn invalid_mutation_steps_preserve_input_and_report_explicit_failures() -> TestResult {
+    let report = run_plan(
         b"x",
-        &MutationPlan {
-            mutations: vec![insert, invalid_key],
-        },
-        ExperimentMode::Offline,
+        vec![
+            Mutation::Insert {
+                offset: 0,
+                bytes_hex: "aa".repeat(MAX_OUTPUT_BYTES + 1),
+            },
+            Mutation::XorRange {
+                offset: 0,
+                length: 1,
+                key_hex: String::from("zz"),
+            },
+            Mutation::FlipBit { offset: 0, bit: 8 },
+            Mutation::XorRange {
+                offset: usize::MAX,
+                length: 2,
+                key_hex: String::from("01"),
+            },
+            Mutation::Delete {
+                offset: usize::MAX,
+                length: 2,
+            },
+            Mutation::Delete {
+                offset: 0,
+                length: 0,
+            },
+            Mutation::Insert {
+                offset: 2,
+                bytes_hex: String::from("01"),
+            },
+            Mutation::Truncate { length: 2 },
+        ],
     )?;
-
-    assert!(matches!(
-        report.steps.get(1).map(|step| &step.outcome),
-        Some(ExperimentOutcome::Failed {
-            reason: MutationFailure::OutputTooLarge
-        })
-    ));
-    assert!(matches!(
-        report.steps.get(2).map(|step| &step.outcome),
-        Some(ExperimentOutcome::Failed {
-            reason: MutationFailure::InvalidHex
-        })
-    ));
-    assert_eq!(report.final_sha256, l2_workbench::sha256(b"x"));
+    let expected_hash = l2_workbench::sha256(b"x");
+    let expected_failures = [
+        MutationFailure::OutputTooLarge,
+        MutationFailure::InvalidHex,
+        MutationFailure::InvalidBit,
+        MutationFailure::RangeOutOfBounds,
+        MutationFailure::RangeOutOfBounds,
+        MutationFailure::EmptyRange,
+        MutationFailure::RangeOutOfBounds,
+        MutationFailure::InvalidTruncateLength,
+    ];
+    assert_eq!(report.steps.len(), expected_failures.len() + 1);
+    for (step, reason) in report.steps.iter().skip(1).zip(expected_failures) {
+        assert_eq!(
+            step.outcome,
+            ExperimentOutcome::Failed { reason },
+            "sequence {}",
+            step.sequence
+        );
+        assert_eq!(
+            (step.input_sha256.as_str(), step.output_sha256.as_str()),
+            (expected_hash.as_str(), expected_hash.as_str())
+        );
+    }
+    assert_eq!(report.final_sha256, expected_hash);
     Ok(())
 }
 
 #[test]
-fn xor_keys_empty_oversized() -> Result<(), Box<dyn Error>> {
-    let plan = MutationPlan {
-        mutations: [
+fn xor_keys_and_insert_capacity_boundaries() -> TestResult {
+    let report = run_plan(
+        b"x",
+        [
             String::new(),
             "ff".repeat(256),
             "ff".repeat(257),
@@ -84,14 +127,8 @@ fn xor_keys_empty_oversized() -> Result<(), Box<dyn Error>> {
             key_hex,
         })
         .collect(),
-    };
-    let report = run(b"x", &plan, ExperimentMode::Offline)?;
-    let outcomes = report
-        .steps
-        .iter()
-        .skip(1)
-        .map(|step| &step.outcome)
-        .collect::<Vec<_>>();
+    )?;
+    let outcomes: Vec<_> = report.steps.iter().skip(1).map(|s| &s.outcome).collect();
     assert_eq!(
         outcomes,
         vec![
@@ -108,161 +145,63 @@ fn xor_keys_empty_oversized() -> Result<(), Box<dyn Error>> {
         ]
     );
     assert_eq!(report.final_sha256, l2_workbench::sha256(&[b'x' ^ 0xff]));
-    Ok(())
-}
 
-#[test]
-fn insert_output_capacity() -> Result<(), Box<dyn Error>> {
-    let exact = Mutation::Insert {
-        offset: 0,
-        bytes_hex: "aa".repeat(MAX_OUTPUT_BYTES),
-    };
-    let accepted = run(
+    // Insert reaching exact capacity succeeds; 1 byte over fails
+    let max_hex = "aa".repeat(MAX_OUTPUT_BYTES);
+    let accepted = run_plan(
         b"",
-        &MutationPlan {
-            mutations: vec![exact],
-        },
-        ExperimentMode::Offline,
+        vec![Mutation::Insert {
+            offset: 0,
+            bytes_hex: max_hex.clone(),
+        }],
     )?;
     assert_eq!(
-        accepted.steps.get(1).map(|step| step.output_length),
-        Some(MAX_OUTPUT_BYTES)
+        accepted.steps.get(1).map(|s| (s.output_length, s.outcome)),
+        Some((MAX_OUTPUT_BYTES, ExperimentOutcome::Applied))
     );
-    assert!(matches!(
-        accepted.steps.get(1).map(|step| &step.outcome),
-        Some(ExperimentOutcome::Applied)
-    ));
 
-    let rejected = run(
+    let rejected = run_plan(
         b"x",
-        &MutationPlan {
-            mutations: vec![Mutation::Insert {
-                offset: 0,
-                bytes_hex: "aa".repeat(MAX_OUTPUT_BYTES),
-            }],
-        },
-        ExperimentMode::Offline,
+        vec![Mutation::Insert {
+            offset: 0,
+            bytes_hex: max_hex,
+        }],
     )?;
-    assert!(matches!(
-        rejected.steps.get(1).map(|step| &step.outcome),
+    assert_eq!(
+        rejected.steps.get(1).map(|s| s.outcome),
         Some(ExperimentOutcome::Failed {
             reason: MutationFailure::OutputTooLarge
         })
-    ));
+    );
     assert_eq!(rejected.final_sha256, l2_workbench::sha256(b"x"));
     Ok(())
 }
 
 #[test]
-fn invalid_bit_explicit_step_failures() -> Result<(), Box<dyn Error>> {
-    let plan = MutationPlan {
-        mutations: vec![
-            Mutation::FlipBit { offset: 0, bit: 8 },
-            Mutation::XorRange {
-                offset: usize::MAX,
-                length: 2,
-                key_hex: String::from("01"),
-            },
-            Mutation::Delete {
-                offset: usize::MAX,
-                length: 2,
-            },
-        ],
-    };
-
-    let report = run(b"input", &plan, ExperimentMode::Offline)?;
-
-    for (step, reason) in report.steps.iter().skip(1).zip([
-        MutationFailure::InvalidBit,
-        MutationFailure::RangeOutOfBounds,
-        MutationFailure::RangeOutOfBounds,
-    ]) {
-        assert_eq!(
-            step.outcome,
-            ExperimentOutcome::Failed { reason },
-            "sequence {}",
-            step.sequence
-        );
-    }
-    assert_eq!(report.final_sha256, l2_workbench::sha256(b"input"));
-    Ok(())
-}
-
-#[test]
-fn empty_out_mutations_current_bytes() -> Result<(), Box<dyn Error>> {
-    let plan = MutationPlan {
-        mutations: vec![
-            Mutation::Delete {
-                offset: 0,
-                length: 0,
-            },
-            Mutation::Insert {
-                offset: 2,
-                bytes_hex: String::from("01"),
-            },
-            Mutation::Truncate { length: 2 },
-        ],
-    };
-
-    let report = run(b"x", &plan, ExperimentMode::Offline)?;
-
-    for (step, reason) in report.steps.iter().skip(1).zip([
-        MutationFailure::EmptyRange,
-        MutationFailure::RangeOutOfBounds,
-        MutationFailure::InvalidTruncateLength,
-    ]) {
-        assert_eq!(step.outcome, ExperimentOutcome::Failed { reason });
-        assert_eq!(step.input_sha256, l2_workbench::sha256(b"x"));
-        assert_eq!(step.output_sha256, l2_workbench::sha256(b"x"));
-    }
-    assert_eq!(report.final_sha256, l2_workbench::sha256(b"x"));
-    Ok(())
-}
-
-#[test]
-fn cumulative_inspection_later_operation_failed() -> Result<(), Box<dyn Error>> {
+fn cumulative_and_parser_budgets_mark_experiment_partial() -> TestResult {
     let input = vec![b'a'; MAX_INPUT_BYTES];
-    let plan = MutationPlan {
-        mutations: vec![Mutation::FlipBit { offset: 0, bit: 0 }; MAX_TOTAL_BYTES / MAX_INPUT_BYTES],
-    };
-
-    let report = run(&input, &plan, ExperimentMode::Offline)?;
-
+    let report = run_plan(
+        &input,
+        vec![Mutation::FlipBit { offset: 0, bit: 0 }; MAX_TOTAL_BYTES / MAX_INPUT_BYTES],
+    )?;
     let last = report.steps.last().ok_or("last experiment step missing")?;
-    assert!(matches!(
+    assert_eq!(
         last.outcome,
         ExperimentOutcome::Failed {
             reason: MutationFailure::TotalBytesExceeded
         }
-    ));
-    assert!(report.inspected_bytes <= MAX_TOTAL_BYTES);
-    assert_eq!(
-        report.status,
-        l2_workbench::experiment::ExperimentStatus::Partial
     );
-    Ok(())
-}
+    assert!(report.inspected_bytes <= MAX_TOTAL_BYTES);
+    assert_eq!(report.status, ExperimentStatus::Partial);
 
-#[test]
-fn parser_budget_omission_experiment_partial() -> Result<(), Box<dyn Error>> {
-    let input = b"NOOP\r\n".repeat(l2_workbench::application::MAX_ENTRIES + 1);
-    let report = run(
-        &input,
-        &MutationPlan {
-            mutations: Vec::new(),
-        },
-        ExperimentMode::Offline,
-    )?;
-
+    let ftp_input = b"NOOP\r\n".repeat(l2_workbench::application::MAX_ENTRIES + 1);
+    let report = run_plan(&ftp_input, Vec::new())?;
     let parser = report
         .steps
         .first()
-        .and_then(|step| step.parser.as_ref())
+        .and_then(|s| s.parser.as_ref())
         .ok_or("baseline parser summary missing")?;
     assert!(parser.ftp.budget_omissions > 0);
-    assert_eq!(
-        report.status,
-        l2_workbench::experiment::ExperimentStatus::Partial
-    );
+    assert_eq!(report.status, ExperimentStatus::Partial);
     Ok(())
 }

@@ -3,8 +3,7 @@ use std::error::Error;
 use super::image_support::structural_png;
 use l2_workbench::artifact::{self, FileRange, PNG_SIGNATURE, PngError, PngLimits};
 
-type TestResult = Result<(), Box<dyn Error>>;
-
+use crate::support::TestResult;
 #[test]
 fn png_unknown_ranges_bytes_iend() -> TestResult {
     let payload = [0x21, 0x22, 0x23];

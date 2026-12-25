@@ -1,5 +1,5 @@
 use super::support;
-use crate::{TestResult, with_ack};
+use super::{TestResult, with_ack};
 use l2_workbench::{
     derivation::Constraint,
     hypothesis::{

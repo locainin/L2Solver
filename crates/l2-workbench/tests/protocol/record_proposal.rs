@@ -10,10 +10,9 @@ use l2_workbench::protocol::{
     assemble_record_groups_from_inputs, discover_record_schemas, parse_records_with_limits,
     propose_record_schema_space,
 };
-use std::error::Error;
 use std::ops::ControlFlow;
 
-type TestResult<T = ()> = Result<T, Box<dyn Error>>;
+use crate::support::TestResult;
 type RepeatedTrainingRecords = [[Vec<u8>; 2]; 4];
 
 fn proposal_limits(max_candidates: usize) -> RecordSchemaProposalLimits {
@@ -679,6 +678,7 @@ fn discovery_only_holdout_falsification_random_bytes_and_proposal_budgets() -> T
             && s.sequence.offset == 3
             && s.length.offset == 5
     };
+    // Held-out falsification may leave `rep.surviving` empty; any survivor must match the layout
     assert!(rep.surviving.iter().all(|c| matches_layout(&c.schema)));
     assert!(rep.falsifications.iter().any(|f| {
         f.partition == RecordDiscoveryPartition::HeldOut && matches_layout(&f.schema)

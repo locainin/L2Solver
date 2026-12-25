@@ -8,8 +8,7 @@ use std::error::Error;
 
 use super::image_support::encode_png;
 
-type TestResult = Result<(), Box<dyn Error>>;
-
+use crate::support::TestResult;
 #[test]
 fn fixed_point_scale_rounding_clamp() -> TestResult {
     let jpeg = FixedPointYcbcrModel::JPEG_BT601_FULL_RANGE;

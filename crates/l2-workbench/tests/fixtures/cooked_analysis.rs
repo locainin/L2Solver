@@ -1,8 +1,6 @@
 //! Shared cooked TCP fixtures for consumers of retained packet facts
 
-#[path = "../../../../tests/fixtures/cooked.rs"]
-mod cooked;
-use crate::{case_support::located_records, tcp};
+use crate::support::{case_support::located_records, cooked, tcp};
 use l2_capture::{CapturedFrame, InterfaceId};
 use l2_workbench::{
     investigation::{BuildInput, BuildResult, build},

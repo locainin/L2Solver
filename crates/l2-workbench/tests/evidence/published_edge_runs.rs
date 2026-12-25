@@ -1,5 +1,5 @@
+use super::{TestResult, bytes_node, edge, node};
 use super::{canonical, decode_bytes, decode_v, encode_case, parse_records, replace};
-use crate::{TestResult, bytes_node, edge, node};
 use l2_workbench::evidence::{
     Case,
     EvidenceStatus::{self, Hypothesis, Observed},
@@ -112,41 +112,20 @@ fn assert_bad_edge_runs(
 }
 
 #[test]
-fn edge_runs_reject_bad_steps_lengths_endpoints_and_declared_counts() -> TestResult {
+fn edge_runs_reject_bad_steps_lengths_endpoints_dictionary_refs_and_counts() -> TestResult {
     let (_, output) = encode_case(&fixture()?, &scope(), 1)?;
+    let bad_run = "invalid evidence edge run";
+    let bad_ep = "invalid evidence edge run endpoint";
+    let missing_dict = "missing evidence dictionary reference";
+    let over_count = "edge run exceeds declared edge count";
     assert_bad_edge_runs(
         &output,
         &[
-            (
-                "edge_run",
-                "/value/2",
-                json!(2),
-                "invalid evidence edge run",
-            ),
-            (
-                "edge_run",
-                "/value/3",
-                json!(-2),
-                "invalid evidence edge run",
-            ),
-            (
-                "edge_run",
-                "/value/4",
-                json!(0),
-                "invalid evidence edge run",
-            ),
-            (
-                "edge_run",
-                "/value/4",
-                json!(2),
-                "invalid evidence edge run",
-            ),
-            (
-                "edge_run",
-                "/value/4",
-                json!(MAX_EDGES),
-                "edge run exceeds declared edge count",
-            ),
+            ("edge_run", "/value/2", json!(2), bad_run),
+            ("edge_run", "/value/3", json!(-2), bad_run),
+            ("edge_run", "/value/4", json!(0), bad_run),
+            ("edge_run", "/value/4", json!(2), bad_run),
+            ("edge_run", "/value/4", json!(MAX_EDGES), over_count),
             ("edge_run", "/value/0", json!(0), "missing edge endpoint"),
             (
                 "edge_run",
@@ -154,46 +133,11 @@ fn edge_runs_reject_bad_steps_lengths_endpoints_and_declared_counts() -> TestRes
                 json!(u64::MAX),
                 "missing edge endpoint",
             ),
-        ],
-    )
-}
-
-#[test]
-fn edge_runs_reject_bad_endpoints_dictionary_refs_and_declared_counts() -> TestResult {
-    let (_, output) = encode_case(&fixture()?, &scope(), 1)?;
-    assert_bad_edge_runs(
-        &output,
-        &[
-            (
-                "edge_run",
-                "/value/3",
-                json!(-1),
-                "invalid evidence edge run endpoint",
-            ),
-            (
-                "edge_run",
-                "/value/4",
-                json!(25),
-                "invalid evidence edge run endpoint",
-            ),
-            (
-                "edge_run",
-                "/value/5",
-                json!(999_999),
-                "missing evidence dictionary reference",
-            ),
-            (
-                "edge_run",
-                "/value/7",
-                json!(999_999),
-                "missing evidence dictionary reference",
-            ),
-            (
-                "header",
-                "/value/counts/edges",
-                json!(1),
-                "edge run exceeds declared edge count",
-            ),
+            ("edge_run", "/value/3", json!(-1), bad_ep),
+            ("edge_run", "/value/4", json!(25), bad_ep),
+            ("edge_run", "/value/5", json!(999_999), missing_dict),
+            ("edge_run", "/value/7", json!(999_999), missing_dict),
+            ("header", "/value/counts/edges", json!(1), over_count),
         ],
     )?;
     let excessive = replace(

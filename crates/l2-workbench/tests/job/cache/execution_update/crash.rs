@@ -8,8 +8,7 @@ use std::{
 };
 
 const CHILD_ROOT: &str = "L2_TEST_EXECUTOR_UPDATE_CRASH_ROOT";
-const CHILD_TEST: &str =
-    "cache::execution_update::crash::killed_executor_update_preserves_the_last_committed_cursor";
+const CHILD_TEST: &str = "job::cache::execution_update::crash::killed_executor_update_preserves_the_last_committed_cursor";
 
 #[test]
 fn executor_fixture_entry_points_are_not_registered_as_tests() -> Result<(), Box<dyn Error>> {

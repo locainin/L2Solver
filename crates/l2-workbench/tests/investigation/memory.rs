@@ -7,10 +7,8 @@ use l2_workbench::{
     reconstruction::Limits,
     sha256,
 };
-use std::error::Error;
 
-type TestResult = Result<(), Box<dyn Error>>;
-
+use crate::support::TestResult;
 #[test]
 fn native_case_builder_charges_the_shared_budget_and_preserves_evidence() -> TestResult {
     let digest = sha256(b"");
