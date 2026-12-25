@@ -18,7 +18,7 @@ use super::super::{
 };
 use crate::{
     Ipv6PrefixAssignment,
-    test_fixtures::{TestResult, canary_context, eapol_key},
+    test_fixtures::{TestResult, canary_context, eapol_key, fresh_nonce},
 };
 
 pub(super) fn canary_pair(seq: u64, nonce: [u8; 16]) -> TestResult<(Canary, SessionKey)> {
@@ -131,14 +131,6 @@ pub(super) fn ipv6_arp_intents(
             MembershipPlan::None,
         ),
     ])
-}
-
-pub(super) fn fresh_nonce(tag: u64) -> [u8; l2_canary::NONCE_LEN] {
-    use std::{collections::hash_map::RandomState, hash::BuildHasher};
-    let state = RandomState::new();
-    let hi = state.hash_one(tag);
-    let lo = state.hash_one(tag ^ u64::MAX);
-    ((u128::from(hi) << 64) | u128::from(lo)).to_be_bytes()
 }
 
 pub(super) fn encapsulation_intents(
