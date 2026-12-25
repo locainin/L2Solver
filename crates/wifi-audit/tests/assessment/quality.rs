@@ -173,7 +173,7 @@ fn malformed_fragmented_unknown_and_truncated_frames() -> TestResult {
 #[test]
 fn malformed_and_truncated_frames_degrade_coverage() -> TestResult {
     let pol = q_policy()?;
-    let bad = q_beacon(Some(b"Corp"), Some(36), 0x0010, &[48, 2, 1, 0]);
+    let bad = q_beacon(Some(b"Corp"), Some(36), 0x0010, &[48, 1, 1]);
     let mut bad_survey = Survey::new(SurveyLimits::default())?;
     assert_eq!(
         bad_survey.observe(

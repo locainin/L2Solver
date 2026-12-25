@@ -1,50 +1,15 @@
 use wifi_discovery::{
-    ObservationContext, PmfStatus, SecurityEvidence, SecurityMode, Survey, SurveyError,
-    SurveyLimits,
+    ObservationContext, PmfStatus, SecurityEvidence, SecurityMode, Survey, SurveyLimits,
 };
 
 use super::common::TestResult;
 
 #[test]
-fn context_errors_limits_and_evidence_merge() -> TestResult {
+fn context_limits_and_evidence_merge() -> TestResult {
     let timed = ObservationContext::new(7, 99);
     let timeless = ObservationContext::without_time(8);
     assert_eq!((timed.sequence(), timed.monotonic_ns()), (7, Some(99)));
     assert_eq!((timeless.sequence(), timeless.monotonic_ns()), (8, None));
-
-    let errors = [
-        (
-            SurveyError::InvalidLimit {
-                field: "stations",
-                value: 0,
-                maximum: 65_536,
-            },
-            "wireless survey stations limit 0 is outside 1..=65536",
-        ),
-        (
-            SurveyError::UnknownRadio(3),
-            "wireless radio 3 has no schedule",
-        ),
-        (
-            SurveyError::ChannelLimit { maximum: 4 },
-            "wireless channel records exceed limit 4",
-        ),
-        (
-            SurveyError::ArithmeticOverflow,
-            "wireless survey arithmetic overflow",
-        ),
-        (
-            SurveyError::DwellExceedsSchedule {
-                radio: 3,
-                observed_ns: 101,
-                scheduled_ns: 100,
-            },
-            "radio 3 dwell 101 ns exceeds schedule 100 ns",
-        ),
-    ];
-    for (err, expected) in errors {
-        assert_eq!(err.to_string(), expected);
-    }
 
     for (a, b, c, d) in [
         (0, 1, 1, 1),

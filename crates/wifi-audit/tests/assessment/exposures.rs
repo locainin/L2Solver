@@ -88,7 +88,7 @@ fn advertisement_drift_remains_exposed() -> TestResult {
 }
 
 #[test]
-fn tkip_group_pairwise_suites() -> TestResult {
+fn tkip_and_wep_in_rsn_exposures_and_ssid_conflict_policy() -> TestResult {
     for selector in [7, 13] {
         let mut raw = rsn_sae();
         *raw.get_mut(selector).ok_or("missing cipher selector")? = 2;
@@ -100,5 +100,35 @@ fn tkip_group_pairwise_suites() -> TestResult {
         assert_eq!(exposure.severity(), Severity::High);
         assert_eq!(exposure.evidence_sequences(), [17]);
     }
+
+    // WEP-40/WEP-104 group cipher embedded inside an RSN IE still emits WIFI-ENC-WEP
+    for wep_selector in [1_u8, 5] {
+        let mut raw = rsn_sae();
+        *raw.get_mut(7).ok_or("missing group cipher")? = wep_selector;
+        let frame = super::support::beacon_with(EXPECTED_AP, b"Corp", 0x10, &raw);
+        let result = assess_frame(&frame, 18)?;
+        let exposure = result
+            .exposure("WIFI-ENC-WEP")
+            .ok_or("missing WEP-in-RSN exposure")?;
+        assert_eq!(exposure.severity(), Severity::Critical);
+    }
+
+    // Conflicting unlisted SSID on an approved BSSID still triggers WIFI-SSID-POLICY-001
+    let legit = beacon_raw(EXPECTED_AP, Some(b"Corp"), 0x0010, Some(36), &rsn_sae());
+    let rogue_ssid = beacon_raw(
+        EXPECTED_AP,
+        Some(b"EvilGuest"),
+        0x0010,
+        Some(36),
+        &rsn_sae(),
+    );
+    let survey = observe_frames(&[(1, 1_000, &legit), (2, 2_000, &rogue_ssid)])?;
+    let policy = super::support::policy_with(true, wifi_audit::PmfRequirement::Required)?;
+    let assessment = assess(&survey, &policy, &[])?;
+    let unlisted = assessment
+        .finding("WIFI-SSID-POLICY-001")
+        .ok_or("missing ssid_conflict unlisted finding")?;
+    assert_eq!(unlisted.verdict(), Verdict::Fail);
+    assert_eq!(unlisted.observed(), "SSID EvilGuest");
     Ok(())
 }

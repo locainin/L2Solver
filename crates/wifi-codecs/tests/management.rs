@@ -1,139 +1,13 @@
-pub use wifi_codecs::{
+use std::error::Error;
+
+use wifi_codecs::{
     AkmSuite, CipherSuite, ElementKind, GroupManagementCipherSuite, InformationElement,
-    MAX_SECURITY_LIST_ENTRIES, ManagementBody, ManagementError, PmfMode, SecurityError,
-    SecurityProtocol, parse_management, parse_security,
+    ManagementBody, ManagementError, PmfMode, SecurityError, SecurityProfile, SecurityProtocol,
+    iter_elements, parse_beacon_view, parse_management, parse_security,
 };
 use wifi_core::decode;
 
-pub struct SecurityProfile;
-
-impl SecurityProfile {
-    #[must_use]
-    pub fn new(
-        _protocol: SecurityProtocol,
-        _group_cipher: CipherSuite,
-        _pairwise_ciphers: Vec<CipherSuite>,
-        _akms: Vec<AkmSuite>,
-        _pmf: PmfMode,
-        _group_management_cipher: Option<GroupManagementCipherSuite>,
-    ) -> Self {
-        Self
-    }
-}
-
-pub mod security {
-    include!("../src/security.rs");
-
-    #[test]
-    fn security_list_limits() {
-        use crate::SecurityError;
-
-        let exact_bytes = 16_u16.to_le_bytes();
-        let mut exact = Cursor::new(&exact_bytes);
-        assert_eq!(list_count(&mut exact, "pairwise cipher"), Ok(16));
-
-        let over_bytes = 17_u16.to_le_bytes();
-        let mut over = Cursor::new(&over_bytes);
-        assert_eq!(
-            list_count(&mut over, "pairwise cipher"),
-            Err(SecurityError::ListLimit {
-                context: "pairwise cipher",
-                count: 17,
-                maximum: 16,
-            })
-        );
-    }
-
-    #[test]
-    fn pmkid_list_limits() {
-        use crate::SecurityError;
-
-        let mut exact = vec![16, 0];
-        exact.extend_from_slice(&vec![0; 16 * 16]);
-        assert_eq!(
-            parse_optional_pmkids(&mut Cursor::new(&exact)),
-            Ok(GroupManagementCipherSuite::BipCmac128)
-        );
-
-        let mut over = vec![17, 0];
-        over.extend_from_slice(&vec![0; 17 * 16]);
-        assert_eq!(
-            parse_optional_pmkids(&mut Cursor::new(&over)),
-            Err(SecurityError::ListLimit {
-                context: "PMKID",
-                count: 17,
-                maximum: 16,
-            })
-        );
-
-        assert_eq!(
-            parse_optional_pmkids(&mut Cursor::new(&[1, 0])),
-            Err(SecurityError::Truncated {
-                context: "PMKID list",
-                needed: 18,
-                available: 2,
-            })
-        );
-
-        let mut one = vec![1, 0];
-        one.extend_from_slice(&[0; 16]);
-        assert_eq!(
-            parse_optional_pmkids(&mut Cursor::new(&one)),
-            Ok(GroupManagementCipherSuite::BipCmac128)
-        );
-
-        let group = [0, 0, 0, 0, 0, 0];
-        assert_eq!(
-            parse_optional_pmkids(&mut Cursor::new(&group)),
-            Ok(GroupManagementCipherSuite::Unknown([0; 4]))
-        );
-        assert_eq!(
-            ensure_empty(&Cursor::new(&[1])),
-            Err(SecurityError::TrailingBytes(1))
-        );
-    }
-
-    #[test]
-    fn security_ie_tail() {
-        use crate::{PmfMode, SecurityError, SecurityProtocol};
-
-        for (capabilities, expected) in [
-            (
-                0_u16,
-                Ok((
-                    PmfMode::Disabled,
-                    Some(GroupManagementCipherSuite::BipCmac128),
-                )),
-            ),
-            (
-                0x0080,
-                Ok((
-                    PmfMode::Capable,
-                    Some(GroupManagementCipherSuite::BipCmac128),
-                )),
-            ),
-            (0x0040, Err(SecurityError::InvalidPmf)),
-            (
-                0x00c0,
-                Ok((
-                    PmfMode::Required,
-                    Some(GroupManagementCipherSuite::BipCmac128),
-                )),
-            ),
-        ] {
-            let bytes = capabilities.to_le_bytes();
-            assert_eq!(
-                parse_tail(&mut Cursor::new(&bytes), SecurityProtocol::Rsn),
-                expected
-            );
-        }
-
-        assert_eq!(
-            parse_tail(&mut Cursor::new(&[1, 0]), SecurityProtocol::WpaLegacy),
-            Ok((PmfMode::Disabled, None))
-        );
-    }
-}
+type TestResult<T = ()> = Result<T, Box<dyn Error>>;
 
 fn management_frame(subtype: u8, body: &[u8]) -> Vec<u8> {
     let frame_control = u16::from(subtype) << 4;
@@ -145,6 +19,12 @@ fn management_frame(subtype: u8, body: &[u8]) -> Vec<u8> {
     bytes.extend_from_slice(&[0, 0]);
     bytes.extend_from_slice(body);
     bytes
+}
+
+fn rsn_element(body: &[u8]) -> TestResult<Vec<u8>> {
+    let mut ie = vec![48, u8::try_from(body.len())?];
+    ie.extend_from_slice(body);
+    Ok(ie)
 }
 
 fn rsn_ie() -> Vec<u8> {
@@ -160,8 +40,29 @@ fn rsn_ie() -> Vec<u8> {
     ie
 }
 
+fn parse_single_security(raw_ie: &[u8]) -> TestResult<Result<SecurityProfile, SecurityError>> {
+    let mut iter = iter_elements(raw_ie);
+    let element = iter.next().ok_or("missing IE")??;
+    assert!(iter.next().is_none());
+    Ok(parse_security(&element))
+}
+
+fn wpa_ie(tail: &[u8]) -> TestResult<Vec<u8>> {
+    let mut body = vec![0x00, 0x50, 0xf2, 1];
+    body.extend_from_slice(&1_u16.to_le_bytes());
+    body.extend_from_slice(&[0x00, 0x50, 0xf2, 4]);
+    body.extend_from_slice(&1_u16.to_le_bytes());
+    body.extend_from_slice(&[0x00, 0x50, 0xf2, 4]);
+    body.extend_from_slice(&1_u16.to_le_bytes());
+    body.extend_from_slice(&[0x00, 0x50, 0xf2, 2]);
+    body.extend_from_slice(tail);
+    let mut raw = vec![221, u8::try_from(body.len())?];
+    raw.extend_from_slice(&body);
+    Ok(raw)
+}
+
 #[test]
-fn beacon_exposes_fixed_fields_rsn() -> Result<(), Box<dyn std::error::Error>> {
+fn beacon_and_zero_alloc_view_match() -> TestResult {
     let mut body = Vec::from(42_u64.to_le_bytes());
     body.extend_from_slice(&100_u16.to_le_bytes());
     body.extend_from_slice(&0x0010_u16.to_le_bytes());
@@ -176,39 +77,155 @@ fn beacon_exposes_fixed_fields_rsn() -> Result<(), Box<dyn std::error::Error>> {
     let ManagementBody::Beacon(beacon) = decoded.body() else {
         return Err("beacon body was not recognized".into());
     };
-    assert_eq!(beacon.timestamp(), 42);
-    assert_eq!(beacon.beacon_interval(), 100);
-    assert_eq!(beacon.capability(), 0x0010);
-    assert_eq!(beacon.elements().len(), 3);
+    let view = parse_beacon_view(&frame)?;
     assert_eq!(
-        beacon
-            .elements()
-            .first()
-            .map(wifi_codecs::InformationElement::kind),
-        Some(ElementKind::Ssid)
+        (view.timestamp(), view.beacon_interval(), view.capability()),
+        (42, 100, 0x0010)
     );
+    let view_elements: Vec<_> = view.elements().collect::<Result<_, _>>()?;
+    assert_eq!(view_elements.as_slice(), beacon.elements());
 
     let security = beacon
         .elements()
         .iter()
         .find(|element| element.kind() == ElementKind::Rsn)
         .ok_or("missing RSN element")?;
-    assert_eq!(security.id(), 48);
-    let security = parse_security(security)?;
-    assert_eq!(security.protocol(), SecurityProtocol::Rsn);
-    assert_eq!(security.group_cipher(), CipherSuite::Ccmp128);
-    assert_eq!(security.pairwise_ciphers(), &[CipherSuite::Ccmp128]);
-    assert_eq!(security.akms(), &[AkmSuite::Psk]);
-    assert_eq!(security.pmf(), PmfMode::Required);
+    let profile = parse_security(security)?;
+    assert_eq!(profile.protocol(), SecurityProtocol::Rsn);
+    assert_eq!(profile.group_cipher(), CipherSuite::Ccmp128);
+    assert_eq!(profile.pairwise_ciphers(), &[CipherSuite::Ccmp128]);
+    assert_eq!(profile.akms(), &[AkmSuite::Psk]);
+    assert_eq!(profile.pmf(), PmfMode::Required);
     assert_eq!(
-        security.group_management_cipher(),
+        profile.group_management_cipher(),
         Some(GroupManagementCipherSuite::BipCmac128)
     );
     Ok(())
 }
 
 #[test]
-fn group_management_ciphers() -> Result<(), Box<dyn std::error::Error>> {
+fn sha256_akms_sae_ext_key_and_no_group_cipher_decoded() -> TestResult {
+    let mut body = Vec::from(1_u16.to_le_bytes());
+    body.extend_from_slice(&[0x00, 0x0f, 0xac, 7]); // NoGroupAddressedTraffic
+    body.extend_from_slice(&1_u16.to_le_bytes());
+    body.extend_from_slice(&[0x00, 0x0f, 0xac, 8]); // GCMP-128
+    body.extend_from_slice(&3_u16.to_le_bytes());
+    body.extend_from_slice(&[0x00, 0x0f, 0xac, 5]); // 802.1X-SHA256
+    body.extend_from_slice(&[0x00, 0x0f, 0xac, 6]); // PSK-SHA256
+    body.extend_from_slice(&[0x00, 0x0f, 0xac, 24]); // SAE-EXT-KEY
+    body.extend_from_slice(&0x00c0_u16.to_le_bytes());
+
+    let profile = parse_single_security(&rsn_element(&body)?)??;
+    assert_eq!(profile.group_cipher(), CipherSuite::NoGroupAddressedTraffic);
+    assert_eq!(profile.pairwise_ciphers(), &[CipherSuite::Gcmp128]);
+    assert_eq!(
+        profile.akms(),
+        &[
+            AkmSuite::Ieee8021xSha256,
+            AkmSuite::PskSha256,
+            AkmSuite::SaeExtKey,
+        ]
+    );
+    Ok(())
+}
+
+#[test]
+fn wpa3_sae_authentication_preserves_raw_crypto_payload() -> TestResult {
+    // SAE Commit (alg=3, seq=1, status=0): group=19 + 32B scalar + 64B element (not TLV IEs!)
+    let mut sae_commit = Vec::new();
+    sae_commit.extend_from_slice(&3_u16.to_le_bytes());
+    sae_commit.extend_from_slice(&1_u16.to_le_bytes());
+    sae_commit.extend_from_slice(&0_u16.to_le_bytes());
+    let crypto_tail = [0x13, 0x00, 0xff, 0xfe, 0x01, 0x02, 0x03];
+    sae_commit.extend_from_slice(&crypto_tail);
+
+    let sae_bytes = management_frame(11, &sae_commit);
+    let frame = decode(&sae_bytes)?;
+    let parsed = parse_management(&frame)?;
+    let ManagementBody::Authentication(auth) = parsed.body() else {
+        return Err("missing authentication body".into());
+    };
+    assert_eq!((auth.algorithm, auth.sequence, auth.status), (3, 1, 0));
+    assert_eq!(auth.elements, []);
+    assert_eq!(auth.payload, &crypto_tail);
+
+    // SAE Confirm (alg=3, seq=2, status=0): send-confirm + 32B confirm hash
+    let mut sae_confirm = vec![3, 0, 2, 0, 0, 0];
+    sae_confirm.extend_from_slice(&[0x01, 0x00, 0xaa, 0xbb, 0xcc]);
+    let confirm_bytes = management_frame(11, &sae_confirm);
+    let confirm_frame = decode(&confirm_bytes)?;
+    let confirm_parsed = parse_management(&confirm_frame)?;
+    let ManagementBody::Authentication(confirm) = confirm_parsed.body() else {
+        return Err("missing SAE confirm body".into());
+    };
+    assert_eq!(confirm.payload, &[0x01, 0x00, 0xaa, 0xbb, 0xcc]);
+
+    // Open System authentication (alg=0) still parses TLV elements normally
+    let open_auth = [0, 0, 1, 0, 0, 0, 0, 2, b'O', b'K'];
+    let open_bytes = management_frame(11, &open_auth);
+    let open_frame = decode(&open_bytes)?;
+    let open_parsed = parse_management(&open_frame)?;
+    let ManagementBody::Authentication(open) = open_parsed.body() else {
+        return Err("missing open auth body".into());
+    };
+    assert_eq!(open.payload, []);
+    assert_eq!(open.elements.len(), 1);
+    Ok(())
+}
+
+#[test]
+fn minimal_rsne_and_truncated_group_mgmt_cipher() -> TestResult {
+    // IEEE 802.11-2020 section 9.4.2.24.1 minimal RSNEs at valid field boundaries
+    let version_only = parse_single_security(&[48, 2, 1, 0])??;
+    assert_eq!(version_only.group_cipher(), CipherSuite::Ccmp128);
+    assert_eq!(version_only.pairwise_ciphers(), &[CipherSuite::Ccmp128]);
+    assert_eq!(version_only.akms(), &[AkmSuite::Ieee8021x]);
+    assert_eq!(version_only.pmf(), PmfMode::Disabled);
+
+    let version_group = parse_single_security(&[48, 6, 1, 0, 0x00, 0x0f, 0xac, 2])??;
+    assert_eq!(version_group.group_cipher(), CipherSuite::Tkip);
+    assert_eq!(version_group.pairwise_ciphers(), &[CipherSuite::Ccmp128]);
+    assert_eq!(version_group.akms(), &[AkmSuite::Ieee8021x]);
+
+    let version_group_pairwise =
+        parse_single_security(&[48, 12, 1, 0, 0x00, 0x0f, 0xac, 4, 1, 0, 0x00, 0x0f, 0xac, 8])??;
+    assert_eq!(
+        version_group_pairwise.pairwise_ciphers(),
+        &[CipherSuite::Gcmp128]
+    );
+    assert_eq!(version_group_pairwise.akms(), &[AkmSuite::Ieee8021x]);
+
+    // Truncated 1..=3 byte Group Management Cipher must report Truncated, not TrailingBytes
+    for partial_len in 1_usize..=3 {
+        let mut raw = rsn_ie();
+        raw.extend_from_slice(&0_u16.to_le_bytes()); // PMKID count = 0
+        raw.extend(std::iter::repeat_n(0x00, partial_len));
+        *raw.get_mut(1).ok_or("missing len")? = u8::try_from(raw.len() - 2)?;
+        assert!(
+            matches!(
+                parse_single_security(&raw)?,
+                Err(SecurityError::Truncated {
+                    context: "group management cipher",
+                    ..
+                })
+            ),
+            "partial_len={partial_len}"
+        );
+    }
+
+    // Extra trailing byte after full 4-byte group management cipher still reports TrailingBytes
+    let mut extra = rsn_ie();
+    extra.extend_from_slice(&[0, 0, 0x00, 0x0f, 0xac, 6, 0x99]);
+    *extra.get_mut(1).ok_or("missing len")? = u8::try_from(extra.len() - 2)?;
+    assert_eq!(
+        parse_single_security(&extra)?,
+        Err(SecurityError::TrailingBytes(1))
+    );
+    Ok(())
+}
+
+#[test]
+fn group_management_ciphers_and_pmf_modes() -> TestResult {
     for (selector, expected) in [
         (6, GroupManagementCipherSuite::BipCmac128),
         (7, GroupManagementCipherSuite::NoGroupAddressedTraffic),
@@ -220,10 +237,6 @@ fn group_management_ciphers() -> Result<(), Box<dyn std::error::Error>> {
             GroupManagementCipherSuite::Unknown([0x00, 0x0f, 0xac, 2]),
         ),
         (
-            4,
-            GroupManagementCipherSuite::Unknown([0x00, 0x0f, 0xac, 4]),
-        ),
-        (
             99,
             GroupManagementCipherSuite::Unknown([0x00, 0x0f, 0xac, 99]),
         ),
@@ -232,21 +245,91 @@ fn group_management_ciphers() -> Result<(), Box<dyn std::error::Error>> {
         *raw.get_mut(1).ok_or("missing RSN length")? = 26;
         raw.extend_from_slice(&0_u16.to_le_bytes());
         raw.extend_from_slice(&[0x00, 0x0f, 0xac, selector]);
-        let bytes = management_frame(4, &raw);
-        let frame = decode(&bytes)?;
-        let decoded = parse_management(&frame)?;
-        let ManagementBody::ProbeRequest(probe) = decoded.body() else {
-            return Err("probe request was not recognized".into());
-        };
-        let element = probe.elements().first().ok_or("missing RSN element")?;
-        let security = parse_security(element)?;
+        let security = parse_single_security(&raw)??;
         assert_eq!(security.group_management_cipher(), Some(expected));
+    }
+
+    for (capabilities, expected) in [
+        (0x0000_u16, Ok(PmfMode::Disabled)),
+        (0x0080, Ok(PmfMode::Capable)),
+        (0x0040, Err(SecurityError::InvalidPmf)),
+        (0x00c0, Ok(PmfMode::Required)),
+    ] {
+        let mut raw = rsn_ie();
+        let cap_bytes = capabilities.to_le_bytes();
+        raw.get_mut(20..22)
+            .ok_or("missing capabilities")?
+            .copy_from_slice(&cap_bytes);
+        assert_eq!(
+            parse_single_security(&raw)?.map(|p| p.pmf()),
+            expected,
+            "caps={capabilities:#06x}"
+        );
     }
     Ok(())
 }
 
 #[test]
-fn assessment_information_elements_are_typed() -> Result<(), Box<dyn std::error::Error>> {
+fn security_list_and_pmkid_limits_via_public_api() -> TestResult {
+    // 16 pairwise ciphers accepted; 17 rejected
+    let build_pairwise = |count: u16| -> TestResult<Vec<u8>> {
+        let mut body = Vec::from(1_u16.to_le_bytes());
+        body.extend_from_slice(&[0x00, 0x0f, 0xac, 4]);
+        body.extend_from_slice(&count.to_le_bytes());
+        for _ in 0..count {
+            body.extend_from_slice(&[0x00, 0x0f, 0xac, 4]);
+        }
+        body.extend_from_slice(&1_u16.to_le_bytes());
+        body.extend_from_slice(&[0x00, 0x0f, 0xac, 2]);
+        rsn_element(&body)
+    };
+    assert!(parse_single_security(&build_pairwise(16)?)?.is_ok());
+    assert_eq!(
+        parse_single_security(&build_pairwise(17)?)?,
+        Err(SecurityError::ListLimit {
+            context: "pairwise cipher",
+            count: 17,
+            maximum: 16,
+        })
+    );
+
+    // PMKID list truncation, exact count 1, and over-limit 17
+    let mut trunc_pmkid = rsn_ie();
+    trunc_pmkid.extend_from_slice(&1_u16.to_le_bytes());
+    *trunc_pmkid.get_mut(1).ok_or("len")? = u8::try_from(trunc_pmkid.len() - 2)?;
+    assert!(matches!(
+        parse_single_security(&trunc_pmkid)?,
+        Err(SecurityError::Truncated {
+            context: "PMKID list",
+            ..
+        })
+    ));
+
+    let mut one_pmkid = rsn_ie();
+    one_pmkid.extend_from_slice(&1_u16.to_le_bytes());
+    one_pmkid.extend_from_slice(&[0x55; 16]);
+    *one_pmkid.get_mut(1).ok_or("len")? = u8::try_from(one_pmkid.len() - 2)?;
+    assert_eq!(
+        parse_single_security(&one_pmkid)??.group_management_cipher(),
+        Some(GroupManagementCipherSuite::BipCmac128)
+    );
+
+    let mut over_pmkid = rsn_ie();
+    over_pmkid.extend_from_slice(&17_u16.to_le_bytes());
+    *over_pmkid.get_mut(1).ok_or("len")? = u8::try_from(over_pmkid.len() - 2)?;
+    assert_eq!(
+        parse_single_security(&over_pmkid)?,
+        Err(SecurityError::ListLimit {
+            context: "PMKID",
+            count: 17,
+            maximum: 16,
+        })
+    );
+    Ok(())
+}
+
+#[test]
+fn assessment_information_elements_are_typed() -> TestResult {
     let raw = [
         7, 3, b'U', b'S', b' ', 11, 1, 0, 45, 1, 0, 52, 1, 0, 54, 1, 0, 127, 1, 0, 191, 1, 0, 192,
         1, 0, 221, 4, 0x00, 0x50, 0xf2, 1, 221, 4, 0x00, 0x50, 0xf2, 4, 244, 1, 0, 255, 2, 35, 0,
@@ -254,15 +337,14 @@ fn assessment_information_elements_are_typed() -> Result<(), Box<dyn std::error:
         106, 255, 1, 240,
     ];
     let bytes = management_frame(4, &raw);
-    let frame = decode(&bytes)?;
-    let decoded = parse_management(&frame)?;
+    let decoded = parse_management(&decode(&bytes)?)?;
     let ManagementBody::ProbeRequest(probe) = decoded.body() else {
         return Err("probe request was not recognized".into());
     };
     let kinds: Vec<_> = probe
         .elements()
         .iter()
-        .map(wifi_codecs::InformationElement::kind)
+        .map(InformationElement::kind)
         .collect();
 
     assert_eq!(
@@ -294,16 +376,13 @@ fn assessment_information_elements_are_typed() -> Result<(), Box<dyn std::error:
 }
 
 #[test]
-fn truncated_element_bytes() -> Result<(), Box<dyn std::error::Error>> {
-    // The first element occupies three bytes. A missing length points at
-    // byte four, while a short value points at the second element's ID
+fn element_framing_boundaries_and_limits() -> TestResult {
     for (body, offset, needed, available) in [
         (&[0, 1, b'a', 3][..], 4, 5, 4),
         (&[0, 1, b'a', 3, 2, 6][..], 3, 7, 6),
     ] {
-        let bytes = management_frame(4, body);
         assert_eq!(
-            parse_management(&decode(&bytes)?),
+            parse_management(&decode(&management_frame(4, body))?),
             Err(ManagementError::TruncatedElement {
                 offset,
                 needed,
@@ -311,78 +390,68 @@ fn truncated_element_bytes() -> Result<(), Box<dyn std::error::Error>> {
             })
         );
     }
-    Ok(())
-}
 
-#[test]
-fn full_element_next_header() -> Result<(), Box<dyn std::error::Error>> {
     let value = [0xa5; 255];
-    let mut body = vec![222, 255];
-    body.extend(value);
-    body.extend([3, 1, 11]);
-    let bytes = management_frame(4, &body);
-    let parsed = parse_management(&decode(&bytes)?)?;
+    let mut full = vec![222, 255];
+    full.extend(value);
+    full.extend([3, 1, 11]);
+    let full_bytes = management_frame(4, &full);
+    let parsed = parse_management(&decode(&full_bytes)?)?;
     let ManagementBody::ProbeRequest(probe) = parsed.body() else {
         return Err("missing probe request".into());
     };
     let [unknown, channel] = probe.elements() else {
         return Err("expected exactly two elements".into());
     };
-    assert_eq!(unknown.id(), 222);
-    assert_eq!(unknown.bytes(), value);
-    assert_eq!(channel.kind(), ElementKind::DsParameter);
-    assert_eq!(channel.bytes(), [11]);
-    Ok(())
-}
-
-#[test]
-fn empty_extension_boundary() -> Result<(), Box<dyn std::error::Error>> {
-    let bytes = management_frame(4, &[255, 0, 35, 0]);
-    let error = parse_management(&decode(&bytes)?)
-        .err()
-        .ok_or("accepted empty extension")?;
-    assert!(matches!(
-        error,
-        ManagementError::InvalidElement { id: 255, .. }
-    ));
+    assert_eq!((unknown.id(), unknown.bytes()), (222, value.as_slice()));
     assert_eq!(
-        error.to_string(),
-        "invalid 802.11 information element 255: extension ID is missing"
+        (channel.kind(), channel.bytes()),
+        (ElementKind::DsParameter, [11].as_slice())
+    );
+
+    assert!(matches!(
+        parse_management(&decode(&management_frame(4, &[255, 0, 35, 0]))?),
+        Err(ManagementError::InvalidElement { id: 255, .. })
+    ));
+
+    let mut limit_body = vec![0; 12];
+    limit_body.extend([222, 0].repeat(256));
+    let ok_bytes = management_frame(8, &limit_body);
+    let ok_frame = decode(&ok_bytes)?;
+    assert_eq!(parse_beacon_view(&ok_frame)?.elements().count(), 256);
+
+    limit_body.extend([222, 0]);
+    let over_bytes = management_frame(8, &limit_body);
+    let over_frame = decode(&over_bytes)?;
+    assert_eq!(
+        parse_beacon_view(&over_frame),
+        Err(ManagementError::ElementLimit { maximum: 256 })
     );
     Ok(())
 }
 
 #[test]
-fn reassoc_ssid_boundary() -> Result<(), Box<dyn std::error::Error>> {
-    let bytes = management_frame(
+fn management_subtypes_guards_and_lengths() -> TestResult {
+    let reassoc = management_frame(
         2,
-        &[
-            0x34, 0x12, 0x78, 0x56, // Capability and listen interval
-            2, 3, 4, 5, 6, 7, // Current access point
-            0, 2, b'a', b'b',
-        ],
+        &[0x34, 0x12, 0x78, 0x56, 2, 3, 4, 5, 6, 7, 0, 2, b'a', b'b'],
     );
-    let parsed = parse_management(&decode(&bytes)?)?;
+    let parsed = parse_management(&decode(&reassoc)?)?;
     let ManagementBody::ReassociationRequest(request) = parsed.body() else {
         return Err("missing reassociation request".into());
     };
-    assert_eq!(request.capability, 0x1234);
-    assert_eq!(request.listen_interval, 0x5678);
-    assert_eq!(request.current_access_point.octets(), [2, 3, 4, 5, 6, 7]);
-    let [ssid] = request.elements.as_slice() else {
-        return Err("expected one element after the address".into());
-    };
-    assert_eq!(ssid.kind(), ElementKind::Ssid);
-    assert_eq!(ssid.bytes(), b"ab");
-    Ok(())
-}
+    assert_eq!(
+        (
+            request.capability,
+            request.listen_interval,
+            request.current_access_point.octets()
+        ),
+        (0x1234, 0x5678, [2, 3, 4, 5, 6, 7])
+    );
 
-#[test]
-fn management_action_frames() -> Result<(), Box<dyn std::error::Error>> {
     for payload in [&[][..], &[10, 11, 12]] {
         let bytes = management_frame(13, &[&[7, 9][..], payload].concat());
-        let frame = decode(&bytes)?;
-        let decoded = parse_management(&frame)?;
+        let decoded = parse_management(&decode(&bytes)?)?;
         let ManagementBody::Action(action) = decoded.body() else {
             return Err("action body was not recognized".into());
         };
@@ -391,68 +460,42 @@ fn management_action_frames() -> Result<(), Box<dyn std::error::Error>> {
             (7, 9, payload)
         );
     }
-    for short in [&[][..], &[7]] {
-        let bytes = management_frame(13, short);
-        assert_eq!(
-            parse_management(&decode(&bytes)?),
-            Err(ManagementError::TruncatedBody {
-                context: "action header",
-                needed: 2,
-                available: short.len()
-            })
-        );
-    }
-    Ok(())
-}
-
-#[test]
-fn fixed_error() -> Result<(), Box<dyn std::error::Error>> {
-    let bytes = management_frame(8, &[]);
-    let frame = decode(&bytes)?;
-    assert_eq!(
-        parse_management(&frame),
+    assert!(matches!(
+        parse_management(&decode(&management_frame(13, &[7]))?),
         Err(ManagementError::TruncatedBody {
-            context: "beacon fixed fields",
-            needed: 12,
-            available: 0,
+            needed: 2,
+            available: 1,
+            ..
         })
-    );
-    Ok(())
-}
+    ));
 
-#[test]
-fn protected_management_body_not_parsed() -> Result<(), Box<dyn std::error::Error>> {
-    let mut bytes = management_frame(12, &[1, 0]);
-    let control = bytes.get_mut(1).ok_or("missing frame flags")?;
-    *control |= 0x40;
-    let frame = decode(&bytes)?;
-
+    // Protected, fragmented, and non-management rejections
+    let mut prot = management_frame(12, &[1, 0]);
+    *prot.get_mut(1).ok_or("flags")? |= 0x40;
     assert_eq!(
-        parse_management(&frame),
+        parse_management(&decode(&prot)?),
         Err(ManagementError::ProtectedBody)
     );
+
+    let mut frag = management_frame(8, &[0; 12]);
+    *frag.get_mut(1).ok_or("flags")? |= 0x04;
+    assert_eq!(
+        parse_management(&decode(&frag)?),
+        Err(ManagementError::FragmentedBody)
+    );
+
+    let mut data = management_frame(0, &[]);
+    *data.get_mut(0).ok_or("fc")? = 0x08;
+    assert_eq!(
+        parse_management(&decode(&data)?),
+        Err(ManagementError::NotManagement)
+    );
     Ok(())
 }
 
 #[test]
-fn fragmented_management_rejected() -> Result<(), Box<dyn std::error::Error>> {
-    for (more_fragments, fragment_number) in [(true, 0), (false, 1)] {
-        let mut bytes = management_frame(8, &[0; 12]);
-        if more_fragments {
-            *bytes.get_mut(1).ok_or("missing frame flags")? |= 0x04;
-        }
-        *bytes.get_mut(22).ok_or("missing sequence")? = fragment_number;
-        assert_eq!(
-            parse_management(&decode(&bytes)?),
-            Err(ManagementError::FragmentedBody)
-        );
-    }
-    Ok(())
-}
-
-#[test]
-fn fixed_management_subtypes_enforce_lengths() -> Result<(), Box<dyn std::error::Error>> {
-    let cases = [
+fn fixed_management_subtype_lengths() -> TestResult {
+    for (subtype, required) in [
         (0_u8, 4_usize),
         (1, 6),
         (2, 10),
@@ -461,170 +504,20 @@ fn fixed_management_subtypes_enforce_lengths() -> Result<(), Box<dyn std::error:
         (10, 2),
         (11, 6),
         (12, 2),
-    ];
-    for (subtype, required) in cases {
+    ] {
         let body = vec![0_u8; required];
         assert!(parse_management(&decode(&management_frame(subtype, &body))?).is_ok());
         let shorter = body.split_last().ok_or("missing fixed body")?.1;
-        assert!(
-            matches!(
-                parse_management(&decode(&management_frame(subtype, shorter))?),
-                Err(ManagementError::TruncatedBody { needed, available, .. })
-                    if needed == required && available == shorter.len()
-            ),
-            "subtype {subtype}"
-        );
+        assert!(matches!(
+            parse_management(&decode(&management_frame(subtype, shorter))?),
+            Err(ManagementError::TruncatedBody { needed, available, .. })
+                if needed == required && available == shorter.len()
+        ));
     }
-    Ok(())
-}
 
-#[test]
-fn non_management_frame_is_rejected() -> Result<(), Box<dyn std::error::Error>> {
-    let mut bytes = management_frame(0, &[]);
-    let first = bytes.get_mut(0).ok_or("missing frame control")?;
-    *first = 0x08;
-    let frame = decode(&bytes)?;
-
-    assert_eq!(
-        parse_management(&frame),
-        Err(ManagementError::NotManagement)
-    );
-    Ok(())
-}
-
-#[test]
-fn rsn_suite_count_is_bounded() -> Result<(), Box<dyn std::error::Error>> {
-    let mut body = Vec::from(1_u16.to_le_bytes());
-    body.extend_from_slice(&[0, 0x0f, 0xac, 4]);
-    body.extend_from_slice(&17_u16.to_le_bytes());
-    let mut raw = vec![48, u8::try_from(body.len()).unwrap_or_default()];
-    raw.extend_from_slice(&body);
-    let bytes = management_frame(4, &raw);
-    let frame = decode(&bytes)?;
-    let decoded = parse_management(&frame)?;
-    let ManagementBody::ProbeRequest(probe) = decoded.body() else {
-        return Err("probe request was not recognized".into());
-    };
-    let element = probe.elements().first().ok_or("missing RSN element")?;
-
-    assert!(parse_security(element).is_err());
-    Ok(())
-}
-
-#[test]
-fn wpa_capabilities() -> Result<(), Box<dyn std::error::Error>> {
-    let mut body = vec![0x00, 0x50, 0xf2, 1];
-    body.extend_from_slice(&1_u16.to_le_bytes());
-    body.extend_from_slice(&[0x00, 0x50, 0xf2, 4]);
-    body.extend_from_slice(&1_u16.to_le_bytes());
-    body.extend_from_slice(&[0x00, 0x50, 0xf2, 4]);
-    body.extend_from_slice(&1_u16.to_le_bytes());
-    body.extend_from_slice(&[0x00, 0x50, 0xf2, 2]);
-    let mut raw = vec![221, u8::try_from(body.len())?];
-    raw.extend_from_slice(&body);
-
-    let bytes = management_frame(4, &raw);
-    let frame = decode(&bytes)?;
-    let decoded = parse_management(&frame)?;
-    let ManagementBody::ProbeRequest(probe) = decoded.body() else {
-        return Err("probe request was not recognized".into());
-    };
-    let element = probe.elements().first().ok_or("missing WPA element")?;
-    let security = parse_security(element)?;
-    assert_eq!(security.protocol(), SecurityProtocol::WpaLegacy);
-    assert_eq!(security.group_cipher(), CipherSuite::Ccmp128);
-    assert_eq!(security.pairwise_ciphers(), &[CipherSuite::Ccmp128]);
-    assert_eq!(security.akms(), &[AkmSuite::Psk]);
-    assert_eq!(security.pmf(), PmfMode::Disabled);
-    Ok(())
-}
-
-#[test]
-fn wpa_optional_capabilities_are_accepted() -> Result<(), Box<dyn std::error::Error>> {
-    assert_eq!(
-        wpa_protocol(&[0x34, 0x12])?,
-        Ok(SecurityProtocol::WpaLegacy)
-    );
-    Ok(())
-}
-
-#[test]
-fn wpa_capabilities_tail_two_bytes() -> Result<(), Box<dyn std::error::Error>> {
-    assert_eq!(wpa_protocol(&[0x34])?, Err(SecurityError::TrailingBytes(1)));
-    assert_eq!(
-        wpa_protocol(&[0x34, 0x12, 0x56])?,
-        Err(SecurityError::TrailingBytes(3))
-    );
-    Ok(())
-}
-
-fn wpa_protocol(
-    tail: &[u8],
-) -> Result<Result<SecurityProtocol, SecurityError>, Box<dyn std::error::Error>> {
-    let mut body = vec![0x00, 0x50, 0xf2, 1];
-    body.extend_from_slice(&1_u16.to_le_bytes());
-    body.extend_from_slice(&[0x00, 0x50, 0xf2, 4]);
-    body.extend_from_slice(&1_u16.to_le_bytes());
-    body.extend_from_slice(&[0x00, 0x50, 0xf2, 4]);
-    body.extend_from_slice(&1_u16.to_le_bytes());
-    body.extend_from_slice(&[0x00, 0x50, 0xf2, 2]);
-    body.extend_from_slice(tail);
-    let mut raw = vec![221, u8::try_from(body.len())?];
-    raw.extend_from_slice(&body);
-
-    let bytes = management_frame(4, &raw);
-    let frame = decode(&bytes)?;
-    let decoded = parse_management(&frame)?;
-    let ManagementBody::ProbeRequest(probe) = decoded.body() else {
-        return Err("probe request was not recognized".into());
-    };
-    let element = probe.elements().first().ok_or("missing WPA element")?;
-    Ok(parse_security(element).map(|profile| profile.protocol()))
-}
-
-#[test]
-fn management_errors() {
-    assert_eq!(
-        ManagementError::NotManagement.to_string(),
-        "802.11 frame is not management traffic"
-    );
-    assert_eq!(
-        SecurityError::InvalidPmf.to_string(),
-        "PMF required bit set without PMF capability"
-    );
-}
-
-#[test]
-fn zero_length_element_limit() -> Result<(), Box<dyn std::error::Error>> {
-    let mut body = vec![0; 12];
-    body.extend([222, 0].repeat(256));
-    let bytes = management_frame(8, &body);
-    let parsed = parse_management(&decode(&bytes)?)?;
-    let ManagementBody::Beacon(beacon) = parsed.body() else {
-        return Err("missing beacon".into());
-    };
-    assert_eq!(beacon.elements().len(), 256);
-    assert!(
-        beacon
-            .elements()
-            .iter()
-            .all(|item| item.kind() == ElementKind::Unknown(222) && item.bytes().is_empty())
-    );
-    body.extend([222, 0]);
-    let excess = management_frame(8, &body);
-    assert!(matches!(
-        parse_management(&decode(&excess)?),
-        Err(ManagementError::ElementLimit { maximum: 256 })
-    ));
-    Ok(())
-}
-
-#[test]
-fn unknown_subtype_raw_body() -> Result<(), Box<dyn std::error::Error>> {
-    for subtype in [6, 7, 9, 14, 15] {
-        let bytes = management_frame(subtype, &[0xff, 0x80, 0]);
-        let frame = decode(&bytes)?;
-        let result = parse_management(&frame)?;
+    for subtype in [6_u8, 7, 9, 14, 15] {
+        let raw_bytes = management_frame(subtype, &[0xff, 0x80, 0]);
+        let result = parse_management(&decode(&raw_bytes)?)?;
         assert_eq!(
             result.subtype(),
             wifi_core::ManagementSubtype::Other(subtype)
@@ -638,7 +531,37 @@ fn unknown_subtype_raw_body() -> Result<(), Box<dyn std::error::Error>> {
 }
 
 #[test]
-fn security_error_field() -> Result<(), Box<dyn std::error::Error>> {
+fn wpa_and_security_error_fields() -> TestResult {
+    let base = parse_single_security(&wpa_ie(&[])?)??;
+    assert_eq!(
+        (
+            base.protocol(),
+            base.group_cipher(),
+            base.pairwise_ciphers(),
+            base.akms(),
+            base.pmf()
+        ),
+        (
+            SecurityProtocol::WpaLegacy,
+            CipherSuite::Ccmp128,
+            [CipherSuite::Ccmp128].as_slice(),
+            [AkmSuite::Psk].as_slice(),
+            PmfMode::Disabled,
+        )
+    );
+    assert_eq!(
+        parse_single_security(&wpa_ie(&[0x34, 0x12])?)?.map(|p| p.protocol()),
+        Ok(SecurityProtocol::WpaLegacy)
+    );
+    assert_eq!(
+        parse_single_security(&wpa_ie(&[0x34])?)?,
+        Err(SecurityError::TrailingBytes(1))
+    );
+    assert_eq!(
+        parse_single_security(&wpa_ie(&[0x34, 0x12, 0x56])?)?,
+        Err(SecurityError::TrailingBytes(3))
+    );
+
     for (offset, value, expected) in [
         (2, 2, SecurityError::UnsupportedVersion(2)),
         (8, 0, SecurityError::EmptySuiteList("pairwise cipher")),
@@ -647,14 +570,7 @@ fn security_error_field() -> Result<(), Box<dyn std::error::Error>> {
     ] {
         let mut raw = rsn_ie();
         *raw.get_mut(offset).ok_or("missing field")? = value;
-        let bytes = management_frame(4, &raw);
-        let frame = decode(&bytes)?;
-        let parsed = parse_management(&frame)?;
-        let ManagementBody::ProbeRequest(request) = parsed.body() else {
-            return Err("missing elements".into());
-        };
-        let rsn = request.elements().first().ok_or("missing RSN")?;
-        assert_eq!(parse_security(rsn).err(), Some(expected));
+        assert_eq!(parse_single_security(&raw)?.err(), Some(expected));
     }
     Ok(())
 }

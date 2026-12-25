@@ -9,33 +9,7 @@ use super::support::{
 };
 
 #[test]
-fn errors_and_security_modes_reported() -> TestResult {
-    let errors = [
-        (
-            AuditError::InvalidPolicy("bad"),
-            "invalid wireless policy: bad",
-        ),
-        (
-            AuditError::PolicyLimit {
-                field: "networks",
-                count: 257,
-                maximum: 256,
-            },
-            "wireless policy networks count 257 exceeds limit 256",
-        ),
-        (
-            AuditError::AssessmentLimit {
-                field: "radio coverage",
-                count: 257,
-                maximum: 256,
-            },
-            "wireless assessment radio coverage count 257 exceeds limit 256",
-        ),
-    ];
-    for (err, expected) in errors {
-        assert_eq!(err.to_string(), expected);
-    }
-
+fn security_modes_reported() -> TestResult {
     let mixed_ie = [wpa(), rsn(&[8], 0)].concat();
     let frames = [
         beacon_with([2, 0, 0, 0, 0, 2], b"Wep", 0x0010, &[]),

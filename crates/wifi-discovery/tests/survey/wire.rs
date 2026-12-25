@@ -19,7 +19,8 @@ fn psdu_and_radiotap_wire_cases() -> TestResult {
     assert_eq!(s2.diagnostics().len(), 1);
 
     let frame = beacon_frame(AP, b"Corp", 0, None, &[]);
-    let presence = (1_u32 << 3) | (1_u32 << 16);
+    // Bit 18 is unassigned in the standard radiotap namespace
+    let presence = (1_u32 << 3) | (1_u32 << 18);
     let mut unsupported = vec![0, 0, 12, 0];
     unsupported.extend_from_slice(&presence.to_le_bytes());
     unsupported.extend_from_slice(&2_437_u16.to_le_bytes());
@@ -28,6 +29,37 @@ fn psdu_and_radiotap_wire_cases() -> TestResult {
     let mut s3 = Survey::new(SurveyLimits::default())?;
     obs_rt(&mut s3, &unsupported, 103, ObservationStatus::NonCanonical);
     assert_eq!((s3.access_points().len(), s3.diagnostics().len()), (1, 1));
+
+    // Multi-antenna radiotap (bit 29 RADIOTAP_NAMESPACE) + RTS retries (bit 16) decodes cleanly
+    let word0 = (1_u32 << 3) | (1 << 5) | (1 << 11) | (1 << 16) | (1 << 29) | (1 << 31);
+    let word1 = (1_u32 << 5) | (1 << 11);
+    // 4B prefix + 8B words + 4B channel + 1B signal + 1B antenna + 1B rts_retries + 2B chain = 21
+    let mut multi = vec![0_u8, 0, 21, 0];
+    multi.extend_from_slice(&word0.to_le_bytes());
+    multi.extend_from_slice(&word1.to_le_bytes());
+    multi.extend_from_slice(&5_180_u16.to_le_bytes());
+    multi.extend_from_slice(&0x0140_u16.to_le_bytes());
+    multi.extend_from_slice(&(-41_i8).to_ne_bytes());
+    multi.push(0); // primary antenna
+    multi.push(2); // RTS retries
+    multi.extend_from_slice(&(-46_i8).to_ne_bytes());
+    multi.push(1); // second antenna
+    multi.extend_from_slice(&frame);
+    let mut s4 = Survey::new(SurveyLimits::default())?;
+    obs_rt(&mut s4, &multi, 104, ObservationStatus::Observed);
+    assert_eq!(s4.diagnostics(), []);
+    let ap4 = first_ap(&s4)?;
+    assert_eq!((ap4.channel(), ap4.signal_dbm()), (Some(36), Some(-41)));
+
+    // Radiotap DATAPAD (0x20) on 26B QoS Data frame strips 2B padding cleanly
+    let mut qos_data = super::frames::frame_header(0x0188, AP, STATION, AP, &[]);
+    qos_data.extend_from_slice(&0x0001_u16.to_le_bytes()); // QoS control (header=26B)
+    qos_data.extend_from_slice(&[0x00, 0x00, 0xaa, 0xbb]); // 2B datapad + payload
+    let datapad_rt = super::frames::radiotap_with_flags(&qos_data, 0x20);
+    let mut s5 = Survey::new(SurveyLimits::default())?;
+    obs_rt(&mut s5, &datapad_rt, 105, ObservationStatus::Observed);
+    assert_eq!(s5.diagnostics(), []);
+    assert_eq!(first_sta(&s5)?.address().octets(), STATION);
     Ok(())
 }
 
