@@ -187,7 +187,7 @@ fn build_probes(
                 }
                 for attempt in MIN_ATTEMPTS_PER_RULE..=rule.attempts {
                     // Sequence and nonce together identify one planned attempt
-                    let nonce = nonce_for(sequence)?;
+                    let nonce = nonce_for(sequence);
                     probes.push(Probe {
                         run_id,
                         source: *source,
@@ -254,16 +254,10 @@ fn count_probes(agents: &[Agent], rules: &[DirectedRule]) -> Result<usize, PlanE
     Ok(total)
 }
 
-fn nonce_for(sequence: u64) -> Result<[u8; NONCE_LEN], PlanError> {
-    let mut nonce = [0_u8; NONCE_LEN];
-    let sequence_bytes = sequence.to_be_bytes();
-    let Some(prefix) = nonce.get_mut(..sequence_bytes.len()) else {
-        return Err(PlanError::SequenceOverflow);
-    };
-    prefix.copy_from_slice(&sequence_bytes);
-    let Some(suffix) = nonce.get_mut(sequence_bytes.len()..) else {
-        return Err(PlanError::SequenceOverflow);
-    };
-    suffix.copy_from_slice(&NONCE_MARKER);
-    Ok(nonce)
+const fn nonce_for(sequence: u64) -> [u8; NONCE_LEN] {
+    let [s0, s1, s2, s3, s4, s5, s6, s7] = sequence.to_be_bytes();
+    let [m0, m1, m2, m3, m4, m5, m6, m7] = NONCE_MARKER;
+    [
+        s0, s1, s2, s3, s4, s5, s6, s7, m0, m1, m2, m3, m4, m5, m6, m7,
+    ]
 }

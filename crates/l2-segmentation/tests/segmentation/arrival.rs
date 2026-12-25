@@ -374,3 +374,41 @@ fn observe_wire_rejections() -> TestResult {
     assert_eq!(healthy_status(&evaluator)?, EvaluationStatus::Inconclusive);
     Ok(())
 }
+
+#[test]
+fn duplicate_wire_returns_duplicate_before_window_conflict() -> TestResult {
+    let (plan, first, canary, key, wire) = setup(RuleExpectation::Allow, 1)?;
+    let dest = first.destination_agent_id();
+    let mut evaluator = Evaluator::new(&plan);
+    record_transmit(&mut evaluator, &canary, &key, &wire)?;
+
+    let initial_window = default_window(first, dest, 2, 0x2c, [11, 15, 17])?;
+    assert_eq!(
+        evaluator.observe_wire(
+            &wire,
+            &key,
+            initial_window,
+            iface(2)?,
+            clock(0x2c, 150)?,
+            packet_ref(0x88, 70)?,
+        )?,
+        ObservationDisposition::Accepted
+    );
+
+    // A duplicate arrival observed in a causal conflicting or non-causal window stays Duplicate
+    for events in [[11, 16, 17], [21, 25, 27]] {
+        let conflicting_window = default_window(first, dest, 2, 0x2c, events)?;
+        assert_eq!(
+            evaluator.observe_wire(
+                &wire,
+                &key,
+                conflicting_window,
+                iface(2)?,
+                clock(0x2c, 150)?,
+                packet_ref(0x88, 71)?,
+            )?,
+            ObservationDisposition::Ignored(ObservationRejection::Duplicate)
+        );
+    }
+    Ok(())
+}

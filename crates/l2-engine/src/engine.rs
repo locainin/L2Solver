@@ -77,9 +77,10 @@ impl<C: Clock> EventEngine<C> {
     ///
     /// Returns a bounded queue, cancellation, time, or validation error
     pub fn enqueue(&mut self, event: Event) -> Result<(), EngineError> {
-        self.ensure_running()?;
+        self.ensure_accepting()?;
+        Self::validate_event(&event)?;
         let now = self.clock.now();
-        self.enqueue_validated_time(now, event)
+        self.queue_pending(now, event)
     }
 
     /// Queue an event for a current or future engine instant
@@ -91,17 +92,10 @@ impl<C: Clock> EventEngine<C> {
     ///
     /// Returns without mutation when validation or capacity checks fail
     pub fn enqueue_at(&mut self, at: MonoTime, event: Event) -> Result<(), EngineError> {
-        self.ensure_running()?;
+        self.ensure_accepting()?;
         let now = self.clock.now();
         if at < now {
             return Err(EngineError::DeadlineInPast { deadline: at, now });
-        }
-        self.enqueue_validated_time(at, event)
-    }
-
-    fn enqueue_validated_time(&mut self, at: MonoTime, event: Event) -> Result<(), EngineError> {
-        if self.cancel_requested {
-            return Err(EngineError::Cancelled);
         }
         Self::validate_event(&event)?;
         self.queue_pending(at, event)
@@ -113,10 +107,7 @@ impl<C: Clock> EventEngine<C> {
     ///
     /// Returns without mutation when clock or capacity checks fail
     pub fn set_timer(&mut self, delay: Duration) -> Result<TimerId, EngineError> {
-        self.ensure_running()?;
-        if self.cancel_requested {
-            return Err(EngineError::Cancelled);
-        }
+        self.ensure_accepting()?;
         // The relative deadline and its validation share one clock snapshot
         let now = self.clock.now();
         let deadline = now.checked_add(delay)?;
@@ -129,13 +120,10 @@ impl<C: Clock> EventEngine<C> {
     ///
     /// Returns without mutation when the deadline or capacity is invalid
     pub fn set_timer_at(&mut self, deadline: MonoTime) -> Result<TimerId, EngineError> {
-        self.ensure_running()?;
+        self.ensure_accepting()?;
         let now = self.clock.now();
         if deadline < now {
             return Err(EngineError::DeadlineInPast { deadline, now });
-        }
-        if self.cancel_requested {
-            return Err(EngineError::Cancelled);
         }
         self.insert_timer(deadline)
     }
@@ -284,6 +272,16 @@ impl<C: Clock> EventEngine<C> {
     const fn ensure_running(&self) -> Result<(), EngineError> {
         if self.cleaned_up {
             return Err(EngineError::CleanedUp);
+        }
+        Ok(())
+    }
+
+    const fn ensure_accepting(&self) -> Result<(), EngineError> {
+        if self.cleaned_up {
+            return Err(EngineError::CleanedUp);
+        }
+        if self.cancel_requested {
+            return Err(EngineError::Cancelled);
         }
         Ok(())
     }

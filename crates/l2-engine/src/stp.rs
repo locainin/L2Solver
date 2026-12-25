@@ -1,9 +1,13 @@
 //! Passive STP root observation over decoded codec frames
 
-use crate::clock::{ClockError, MonoTime};
+use crate::clock::MonoTime;
 use l2_capture::InterfaceId;
 use l2_codecs::{BridgeId, StpFrame};
-use std::{collections::BTreeMap, fmt, time::Duration};
+use std::{
+    collections::{BTreeMap, HashMap},
+    fmt,
+    time::Duration,
+};
 
 /// Absolute ceiling for interface samples retained by one observer
 pub const ABSOLUTE_MAX_STP_SAMPLES: usize = 4_096;
@@ -46,8 +50,6 @@ pub enum StpObserverError {
         /// Rejected observation instant
         current: MonoTime,
     },
-    /// Checked monotonic subtraction failed
-    Clock(ClockError),
     /// The observer's monotonic sample-order counter is exhausted
     SampleSequenceExhausted,
     /// The observer has reached its configured interface-sample limit
@@ -68,7 +70,6 @@ impl fmt::Display for StpObserverError {
                     "STP observation time moved backwards from {previous} to {current}"
                 )
             }
-            Self::Clock(error) => error.fmt(formatter),
             Self::SampleSequenceExhausted => {
                 formatter.write_str("STP observation sequence counter is exhausted")
             }
@@ -88,25 +89,18 @@ impl fmt::Display for StpObserverError {
     }
 }
 
-impl std::error::Error for StpObserverError {
-    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
-        match self {
-            Self::Clock(error) => Some(error),
-            _ => None,
-        }
-    }
-}
-
-impl From<ClockError> for StpObserverError {
-    fn from(error: ClockError) -> Self {
-        Self::Clock(error)
-    }
-}
+impl std::error::Error for StpObserverError {}
 
 #[derive(Clone, Copy, Debug)]
 struct Sample {
-    seen_at: MonoTime,
     order: u64,
+    root: BridgeId,
+}
+
+#[derive(Clone, Copy, Debug)]
+struct OrderedSample {
+    seen_at: MonoTime,
+    interface: InterfaceId,
     root: BridgeId,
 }
 
@@ -119,7 +113,10 @@ struct Sample {
 pub struct StpObserver {
     max_age_nanos: u64,
     max_samples: usize,
-    samples: BTreeMap<InterfaceId, Sample>,
+    samples: HashMap<InterfaceId, Sample>,
+    // Arrival order matches monotonic seen_at, so expiry pops from the front
+    // and the latest visible root is always the last entry
+    by_order: BTreeMap<u64, OrderedSample>,
     current_root: Option<BridgeId>,
     last_time: Option<MonoTime>,
     next_order: u64,
@@ -156,7 +153,8 @@ impl StpObserver {
         Ok(Self {
             max_age_nanos,
             max_samples,
-            samples: BTreeMap::new(),
+            samples: HashMap::new(),
+            by_order: BTreeMap::new(),
             current_root: None,
             last_time: None,
             next_order: 0,
@@ -209,12 +207,10 @@ impl StpObserver {
     ) -> Result<StpUpdate, StpObserverError> {
         self.validate_time(at)?;
         let previous = self.current_root;
-        if let Some(root) = frame.root {
-            // A new interface sample is checked before stale samples are
-            // removed so a rejected update cannot mutate the observer
-            if !self.samples.contains_key(&interface)
-                && self.live_sample_count(at) >= self.max_samples
-            {
+        let cause = if let Some(root) = frame.root {
+            // Check capacity before removing stale samples so a rejected update
+            // cannot mutate observer state
+            if !self.samples.contains_key(&interface) && !self.has_capacity_at(at) {
                 return Err(StpObserverError::SampleLimitReached {
                     limit: self.max_samples,
                 });
@@ -224,24 +220,29 @@ impl StpObserver {
                 .checked_add(1)
                 .ok_or(StpObserverError::SampleSequenceExhausted)?;
             self.expire_samples(at);
-            self.samples.insert(
-                interface,
-                Sample {
+            if let Some(old) = self.samples.insert(interface, Sample { order, root }) {
+                self.by_order.remove(&old.order);
+            }
+            self.by_order.insert(
+                order,
+                OrderedSample {
                     seen_at: at,
-                    order,
+                    interface,
                     root,
                 },
             );
             self.next_order = order;
+            UpdateCause::Observation
         } else {
-            // A topology-change notification has no root sample and must not
-            // consume the sample-order counter
+            // A topology-change notification carries no root sample, so any
+            // root loss at this timestamp is due to expiry
             self.expire_samples(at);
-        }
+            UpdateCause::Age
+        };
         let current = self.select_latest_root();
         self.current_root = current;
         self.last_time = Some(at);
-        Ok(self.root_update(previous, current, UpdateCause::Observation))
+        Ok(self.root_update(previous, current, cause))
     }
 
     /// Expire observations at a monotonic instant
@@ -273,11 +274,22 @@ impl StpObserver {
         self.validate_time(at)?;
         let previous = self.current_root;
         self.expire_samples(at);
-        self.samples.remove(&interface);
+        let removed = if let Some(sample) = self.samples.remove(&interface) {
+            self.by_order.remove(&sample.order);
+            true
+        } else {
+            false
+        };
         let current = self.select_latest_root();
         self.current_root = current;
         self.last_time = Some(at);
-        Ok(self.root_update(previous, current, UpdateCause::InterfaceDown))
+        // Only attribute root loss to interface removal when a live sample was removed
+        let cause = if removed {
+            UpdateCause::InterfaceDown
+        } else {
+            UpdateCause::Age
+        };
+        Ok(self.root_update(previous, current, cause))
     }
 
     fn validate_time(&self, at: MonoTime) -> Result<(), StpObserverError> {
@@ -292,17 +304,36 @@ impl StpObserver {
         Ok(())
     }
 
+    // Because samples are ordered by non-decreasing seen_at, at least one entry
+    // will expire if and only if the oldest entry is expired at `at`
+    fn has_capacity_at(&self, at: MonoTime) -> bool {
+        if self.samples.len() < self.max_samples {
+            return true;
+        }
+        self.by_order
+            .first_key_value()
+            .is_some_and(|(_, oldest)| self.is_expired(oldest.seen_at, at))
+    }
+
+    const fn is_expired(&self, seen_at: MonoTime, at: MonoTime) -> bool {
+        at.nanos() - seen_at.nanos() >= self.max_age_nanos
+    }
+
     fn expire_samples(&mut self, at: MonoTime) {
         let max_age_nanos = self.max_age_nanos;
-        self.samples
-            .retain(|_, sample| at.nanos() - sample.seen_at.nanos() < max_age_nanos);
+        while let Some(entry) = self.by_order.first_entry() {
+            if at.nanos() - entry.get().seen_at.nanos() < max_age_nanos {
+                break;
+            }
+            let expired = entry.remove();
+            self.samples.remove(&expired.interface);
+        }
     }
 
     fn select_latest_root(&self) -> Option<BridgeId> {
-        self.samples
-            .values()
-            .max_by_key(|sample| (sample.seen_at, sample.order))
-            .map(|sample| sample.root)
+        self.by_order
+            .last_key_value()
+            .map(|(_, sample)| sample.root)
     }
 
     fn root_update(
@@ -324,15 +355,6 @@ impl StpObserver {
             return StpUpdate::InterfaceRemoved { previous, current };
         }
         StpUpdate::RootChanged { previous, current }
-    }
-}
-
-impl StpObserver {
-    fn live_sample_count(&self, at: MonoTime) -> usize {
-        self.samples
-            .values()
-            .filter(|sample| at.nanos() - sample.seen_at.nanos() < self.max_age_nanos)
-            .count()
     }
 }
 

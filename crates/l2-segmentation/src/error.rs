@@ -203,7 +203,14 @@ impl fmt::Display for EvaluationError {
     }
 }
 
-impl std::error::Error for EvaluationError {}
+impl std::error::Error for EvaluationError {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        match self {
+            Self::Verification(error) => Some(error),
+            Self::Receipt(error) => Some(error),
+        }
+    }
+}
 
 impl From<l2_canary::DecodeError> for EvaluationError {
     fn from(error: l2_canary::DecodeError) -> Self {
@@ -256,6 +263,8 @@ pub enum ReceiptError {
     ControllerSequenceMismatch,
     /// A controller ordinal is already owned by another event in this consumer
     ControllerEventReuse { ordinal: u64 },
+    /// The controller event ledger has reached its bounded capacity
+    ControllerEventLimitExceeded { maximum: usize },
     /// A local observation interval used two clock domains
     ClockDomainMismatch,
     /// Observation close time precedes its armed time
@@ -327,6 +336,10 @@ impl fmt::Display for ReceiptError {
             Self::ControllerEventReuse { ordinal } => write!(
                 output,
                 "controller event ordinal {ordinal} is already assigned to another operation"
+            ),
+            Self::ControllerEventLimitExceeded { maximum } => write!(
+                output,
+                "controller event ledger reached its maximum of {maximum} events"
             ),
             Self::ClockDomainMismatch => {
                 output.write_str("observation window local stamps use different clock domains")

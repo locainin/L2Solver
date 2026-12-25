@@ -1,11 +1,9 @@
-//! Authenticated, bounded canary and UDP marker payloads
+//! Authenticated, bounded canary payloads
 //!
 //! The crate only builds and verifies a fixed payload. It does not open an
 //! interface, send an Ethernet frame, manage a socket, or retain network
 //! authority. The surrounding Ethernet header carries [`ETHER_TYPE`]; that
 //! value is included in the Ethernet HMAC transcript to prevent cross-protocol reuse
-//! UDP markers use a separate protocol domain and carry an authenticated IPv4
-//! socket tuple that must be compared with the observed packet headers
 
 #![forbid(unsafe_code)]
 
@@ -14,7 +12,6 @@ mod key;
 mod model;
 mod replay;
 mod run_id;
-mod udp;
 mod wire;
 
 pub use error::{
@@ -24,7 +21,6 @@ pub use key::{AgentKey, SessionKey};
 pub use model::{AgentId, Canary, CanaryIdentity, UnverifiedCanary, VerifiedCanary};
 pub use replay::ReplayGuard;
 pub use run_id::{RunId, RunIdError};
-pub use udp::{UDP_VERSION, UDP_WIRE_LEN, UdpMarker, VerifiedUdpMarker, encode_udp, verify_udp};
 pub use wire::{encode, verify, verify_for};
 
 /// Experimental `EtherType` assigned to canary payloads

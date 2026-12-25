@@ -128,6 +128,27 @@ fn mismatched_canary_fields_are_ignored() -> TestResult {
 }
 
 #[test]
+fn reverse_direction_canary_classifies_as_wrong_direction() -> TestResult {
+    let planned = plan_with_rule(RuleExpectation::Allow, 1)?;
+    let forward = probe_at(&planned, 0)?.canary()?;
+    let reverse = Canary::new(
+        CanaryIdentity::new(
+            forward.run_id(),
+            forward.destination_agent_id(),
+            forward.source_agent_id(),
+        )?,
+        forward.sequence(),
+        forward.nonce(),
+    )?;
+    let mut evaluator = Evaluator::new(&planned);
+    assert_eq!(
+        observe(&mut evaluator, &reverse, 90)?,
+        ObservationDisposition::Ignored(ObservationRejection::WrongDirection)
+    );
+    Ok(())
+}
+
+#[test]
 fn planner_enforces_resource_bounds() -> TestResult {
     assert!(agent(0, 1).is_err());
 

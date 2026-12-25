@@ -55,9 +55,8 @@ impl PlannedCanaryFrame {
         }
 
         // Hash the exact complete bytes retained for the eventual send call
-        let frame_hash: [u8; 32] = Sha256::digest(frame).into();
-        let frame_length =
-            u64::try_from(frame.len()).map_err(|_| PlannedFrameError::FrameLengthOverflow)?;
+        let (frame_hash, frame_length) =
+            frame_digest_and_len(frame).ok_or(PlannedFrameError::FrameLengthOverflow)?;
         Ok(Self {
             canary,
             bytes: frame.to_vec(),
@@ -89,4 +88,9 @@ impl PlannedCanaryFrame {
     pub const fn frame_length(&self) -> u64 {
         self.frame_length
     }
+}
+
+pub fn frame_digest_and_len(frame: &[u8]) -> Option<([u8; 32], u64)> {
+    let length = u64::try_from(frame.len()).ok()?;
+    Some((Sha256::digest(frame).into(), length))
 }
