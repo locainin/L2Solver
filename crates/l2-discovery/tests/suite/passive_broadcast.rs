@@ -1,22 +1,9 @@
-use l2_core::{EthernetFrame, FrameField, VlanTag};
+use crate::eth as ethernet;
+use l2_core::EthernetFrame;
 use l2_discovery::{
     Fingerprint, FingerprintStatus, IdentityRole, NetworkAddress, Protocol, discover, fingerprint,
 };
 use std::error::Error;
-
-const DESTINATION: [u8; 6] = [0x01, 0x00, 0x5e, 0x00, 0x00, 0xfb];
-const SOURCE: [u8; 6] = [0x02, 0x11, 0x22, 0x33, 0x44, 0x55];
-
-const fn ethernet(ether_type: u16, payload: &[u8]) -> EthernetFrame<'_> {
-    EthernetFrame {
-        destination: DESTINATION,
-        source: SOURCE,
-        vlan_tags: Vec::<VlanTag>::new(),
-        payload,
-        padding: &[],
-        field: FrameField::EtherType(ether_type),
-    }
-}
 
 const fn expected(protocol: Protocol, status: FingerprintStatus) -> Fingerprint {
     Fingerprint { protocol, status }

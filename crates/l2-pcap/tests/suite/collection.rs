@@ -1,6 +1,4 @@
-pub mod common;
-
-use common::pcapng::{
+use crate::common::pcapng::{
     BE, LE, TestResult, concat, drain_summary, first_frame, section_header_with_options,
 };
 use l2_capture::{
@@ -284,7 +282,7 @@ fn unreserved_update_intact() -> TestResult {
     writer.finish()?;
     assert_eq!(
         writer.into_inner().into_inner(),
-        common::pcapng::section_header_without_options(LE, -1)
+        crate::common::pcapng::section_header_without_options(LE, -1)
     );
     Ok(())
 }

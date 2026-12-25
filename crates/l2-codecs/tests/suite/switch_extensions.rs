@@ -1,9 +1,8 @@
 //! Saved, synthetic switch bodies exercise the public scalar projection
 
-mod lldp_fixture;
+use crate::lldp_fixture::{CHASSIS, PORT, TTL, lldp};
 use l2_capture::LinkType;
 use l2_codecs::review::fields;
-use lldp_fixture::{CHASSIS, PORT, TTL, lldp};
 use std::collections::BTreeMap;
 
 type Fields = BTreeMap<&'static str, u64>;

@@ -260,3 +260,110 @@ fn membership_query_bounds() -> Result<(), Box<dyn Error>> {
     }
     Ok(())
 }
+
+#[test]
+fn truncated_igmpv3_and_fragmented_mldv2_queries_report_truncated() -> Result<(), Box<dyn Error>> {
+    use FingerprintStatus::{Malformed, Truncated};
+
+    // Snaplen-truncated 9..=11B IGMPv3 queries must be Truncated, not Malformed
+    for len in 9..=11_usize {
+        let query = vec![0x11; len];
+        let mut packet = vec![
+            0x45, 0, 0, 32, 0, 0, 0, 0, 1, 2, 0, 0, 192, 0, 2, 1, 224, 0, 0, 1,
+        ];
+        packet.extend_from_slice(&query);
+        assert_eq!(status(0x0800, &packet), Some((Protocol::Igmp, Truncated)));
+
+        // Complete IPv4 envelopes with 9..=11B IGMP queries remain Malformed
+        *packet.get_mut(3).ok_or("missing total length")? = u8::try_from(20 + len)?;
+        assert_eq!(status(0x0800, &packet), Some((Protocol::Igmp, Malformed)));
+    }
+
+    // Fragmented 25..=27B IPv6 MLDv2 first fragments must be Truncated, not Malformed
+    for len in 25..=27_usize {
+        let mut mld = vec![0_u8; len];
+        *mld.first_mut().ok_or("missing mld type")? = 130;
+        let payload_len = u16::try_from(8 + len)?;
+        let packet = [
+            &[0x60, 0, 0, 0][..],
+            &payload_len.to_be_bytes(),
+            &[44, 1],
+            &[0; 32],
+            // Fragment header: next=58 (ICMPv6), offset=0, M=1
+            &[58, 0, 0, 1, 0, 0, 0, 7],
+            &mld,
+        ]
+        .concat();
+        assert_eq!(status(0x86dd, &packet), Some((Protocol::Mld, Truncated)));
+    }
+    Ok(())
+}
+
+#[test]
+fn empty_ipv6_hsrp_and_misaligned_mka_icv_indicator_classify_accurately() {
+    use FingerprintStatus::{Malformed, Observed, Truncated, Unsupported};
+
+    // Empty UDP payload on IPv6 HSRP port 2029 must be Truncated rather than Unsupported
+    let empty_hsrp_v6 = [
+        &[0x60, 0, 0, 0, 0, 8, 17, 1][..],
+        &[0; 32],
+        &2029_u16.to_be_bytes(),
+        &2029_u16.to_be_bytes(),
+        &[0, 8, 0, 0],
+    ]
+    .concat();
+    assert_eq!(
+        status(0x86dd, &empty_hsrp_v6),
+        Some((Protocol::Hsrp, Truncated))
+    );
+
+    // Misaligned ICV Indicator body lengths (13..=15) must be Malformed, not Unsupported
+    let make_mka = |icv_len: u8, icv_bytes: usize| {
+        let mut body = vec![3, 0, 0, 28];
+        body.resize(32, 0x11);
+        body.extend_from_slice(&[255, 0, 0, icv_len]);
+        body.extend(std::iter::repeat_n(0xaa, icv_bytes));
+        let len = u16::try_from(body.len()).unwrap_or_default();
+        [&[3, 5][..], &len.to_be_bytes(), &body].concat()
+    };
+    for bad_len in [13_u8, 14, 15] {
+        assert_eq!(
+            status(0x888e, &make_mka(bad_len, 16)),
+            Some((Protocol::Mka, Malformed))
+        );
+    }
+    assert_eq!(
+        status(0x888e, &make_mka(16, 16)),
+        Some((Protocol::Mka, Observed))
+    );
+    assert_eq!(
+        status(0x888e, &make_mka(32, 32)),
+        Some((Protocol::Mka, Unsupported))
+    );
+}
+
+#[test]
+fn atomic_ipv6_fragment_header_followed_by_real_fragment_is_consistent()
+-> Result<(), Box<dyn Error>> {
+    use l2_codecs::passive::fragment_packet_from_payload;
+
+    // Atomic Fragment Header (Next=44, offset=0, M=0) -> Real Fragment Header (Next=17, offset=0, M=1)
+    let packet = [
+        &[0x60, 0, 0, 0, 0, 24, 44, 64][..],
+        &[0; 32],
+        &[44, 0, 0, 0, 0, 0, 0, 1],             // atomic fragment header
+        &[17, 0, 0, 1, 0x12, 0x34, 0x56, 0x78], // real fragment header
+        &[1, 2, 3, 4, 5, 6, 7, 8],
+    ]
+    .concat();
+    let header = ip_header_from_payload(0x86dd, &packet).ok_or("missing IPv6 header")?;
+    assert!(header.fragmented);
+    let fragment =
+        fragment_packet_from_payload(0x86dd, &packet).ok_or("missing chained IPv6 fragment")?;
+    assert_eq!(fragment.identification, 0x1234_5678);
+    assert_eq!(fragment.protocol, 17);
+    assert_eq!(fragment.offset, 0);
+    assert!(fragment.more);
+    assert_eq!(fragment.payload, &[1, 2, 3, 4, 5, 6, 7, 8]);
+    Ok(())
+}

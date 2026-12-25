@@ -1,20 +1,8 @@
-use l2_core::{EthernetFrame, FrameField, VlanTag};
+use crate::{TEST_SOURCE as OUTER_SOURCE, eth_field as ethernet};
+use l2_core::FrameField;
 use l2_discovery::{
     FingerprintStatus, IdentityRole, NetworkAddress, Protocol, ProtocolIdentity, discover,
 };
-
-const OUTER_SOURCE: [u8; 6] = [0x02, 0x11, 0x22, 0x33, 0x44, 0x55];
-
-const fn ethernet(field: FrameField, payload: &[u8]) -> EthernetFrame<'_> {
-    EthernetFrame {
-        destination: [0xff; 6],
-        source: OUTER_SOURCE,
-        vlan_tags: Vec::<VlanTag>::new(),
-        payload,
-        padding: &[],
-        field,
-    }
-}
 
 fn ipv4_udp(source_port: u16, destination_port: u16, body: &[u8]) -> Vec<u8> {
     let udp_length = u16::try_from(8 + body.len()).unwrap_or(u16::MAX);

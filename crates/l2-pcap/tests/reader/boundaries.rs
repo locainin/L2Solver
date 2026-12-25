@@ -1,5 +1,5 @@
-use super::common::{BoundaryCapture, LE, TestResult, global_header, le_packet, record_header};
-use l2_pcap::{CaptureReader, Error, MAX_FRAME_LENGTH, MAX_INPUT_BYTES, MAX_RECORD_COUNT};
+use super::common::{LE, TestResult, global_header, le_packet, record_header};
+use l2_pcap::{CaptureLimits, CaptureReader, Error, MAX_FRAME_LENGTH};
 use std::io::Cursor;
 
 #[test]
@@ -43,58 +43,71 @@ fn snaplen_and_length_boundaries() -> TestResult {
 
 #[test]
 fn record_count_limit_is_enforced() -> TestResult {
+    let limit = 64_u32;
     let mut capture = global_header(LE, false, 64, 1);
     let header = record_header(LE, 1, 0, 0, 0);
-    for _ in 0..=MAX_RECORD_COUNT {
+    for _ in 0..=limit {
         capture.extend_from_slice(&header);
     }
-    let mut reader = CaptureReader::new(Cursor::new(capture))?;
-    for _ in 0..MAX_RECORD_COUNT {
+    let limits = CaptureLimits::new(u64::try_from(capture.len())?, limit)?;
+    let mut reader = CaptureReader::with_limits(Cursor::new(capture), limits)?;
+    for _ in 0..limit {
         assert!(reader.next_packet()?.is_some());
     }
     assert!(matches!(
         reader.next_packet(),
-        Err(Error::RecordLimitExceeded { .. })
+        Err(Error::RecordLimitExceeded { limit: actual }) if actual == limit
     ));
     Ok(())
 }
 
 #[test]
 fn input_budget_accepts_eof_and_rejects_excess() -> TestResult {
-    // The budget divides into 4095 maximum packets and one final 4071-byte packet
-    for extra_byte in [false, true] {
-        let mut reader = CaptureReader::new(BoundaryCapture::new(extra_byte))?;
-        for record in 0..4_096 {
-            let packet = reader.next_packet()?.ok_or("missing generated packet")?;
-            let expected = if record == 4_095 {
-                4_071
-            } else {
-                usize::try_from(MAX_FRAME_LENGTH)?
-            };
-            assert_eq!(packet.bytes().len(), expected);
-        }
-        if extra_byte {
-            assert!(matches!(
-                reader.next_packet(),
-                Err(Error::InputLimitExceeded { attempted, limit })
-                    if attempted == MAX_INPUT_BYTES + 1 && limit == MAX_INPUT_BYTES
-            ));
-        } else {
-            assert!(reader.next_packet()?.is_none());
-        }
+    let mut base = global_header(LE, false, 65_535, 1);
+    for len in [128_u32, 256, 64] {
+        base.extend_from_slice(&record_header(LE, 1, 0, len, len));
+        base.extend(std::iter::repeat_n(0xab, usize::try_from(len)?));
     }
+    let exact = u64::try_from(base.len())?;
+    let limits = CaptureLimits::new(exact, 16)?;
 
-    let mut source = BoundaryCapture::new(true);
-    // The extra byte belongs to the last declared payload instead of another record header
-    source.final_captured += 1;
-    let mut reader = CaptureReader::new(source)?;
-    for _ in 0..4_095 {
+    // Exact boundary ends cleanly at EOF
+    let mut reader = CaptureReader::with_limits(Cursor::new(base.clone()), limits)?;
+    for expected in [128_usize, 256, 64] {
+        assert_eq!(
+            reader.next_packet()?.ok_or("missing packet")?.bytes().len(),
+            expected
+        );
+    }
+    assert!(reader.next_packet()?.is_none());
+
+    // One trailing byte past the exact budget fails on the next record header probe
+    let mut trailing = base.clone();
+    trailing.push(0);
+    let mut reader = CaptureReader::with_limits(Cursor::new(trailing), limits)?;
+    for _ in 0..3 {
         assert!(reader.next_packet()?.is_some());
     }
     assert!(matches!(
         reader.next_packet(),
         Err(Error::InputLimitExceeded { attempted, limit })
-            if attempted == MAX_INPUT_BYTES + 1 && limit == MAX_INPUT_BYTES
+            if attempted == exact + 1 && limit == exact
+    ));
+
+    // One extra byte declared inside the final packet payload fails before allocating it
+    let mut over_payload = global_header(LE, false, 65_535, 1);
+    for len in [128_u32, 256, 65] {
+        over_payload.extend_from_slice(&record_header(LE, 1, 0, len, len));
+        over_payload.extend(std::iter::repeat_n(0xab, usize::try_from(len)?));
+    }
+    let mut reader = CaptureReader::with_limits(Cursor::new(over_payload), limits)?;
+    for _ in 0..2 {
+        assert!(reader.next_packet()?.is_some());
+    }
+    assert!(matches!(
+        reader.next_packet(),
+        Err(Error::InputLimitExceeded { attempted, limit })
+            if attempted == exact + 1 && limit == exact
     ));
     assert!(matches!(reader.next_packet(), Err(Error::ReaderTerminated)));
     Ok(())

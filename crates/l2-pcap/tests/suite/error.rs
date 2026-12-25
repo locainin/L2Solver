@@ -206,6 +206,14 @@ fn pcapng_packet_and_option_errors_preserve_context() {
         "PCAPNG block 0x00000006 contains an option after opt_endofopt",
     );
     check(
+        &E::MissingOptionTerminator { block_type: 1 },
+        "PCAPNG block 0x00000001 is missing opt_endofopt",
+    );
+    check(
+        &E::NonPacketBlockLimitExceeded { limit: 1_024 },
+        "PCAPNG consecutive non-packet block limit exceeded: maximum 1024 blocks",
+    );
+    check(
         &E::LossCounterOverflow,
         "PCAPNG reported packet-loss counter overflow",
     );

@@ -1,7 +1,5 @@
-pub mod common;
-
-use common::pcapng::{
-    BE, ByteOrder, LE, TestResult, cap, enhanced_packet, enhanced_packet_without_options,
+use crate::common::pcapng::{
+    BE, ByteOrder, LE, TestResult, concat, enhanced_packet, enhanced_packet_without_options,
     first_frame, interface, interface_without_options, next_res, open, packet_block,
     packet_block_raw, read_one, section_header, section_header_without_options, shb_idb,
     simple_packet,
@@ -14,16 +12,16 @@ use l2_pcap::{CaptureLimits, Error, MAX_FRAME_LENGTH, PcapNgReader};
 use std::io::Cursor;
 
 fn le_one(snap: u32, block: Vec<u8>) -> Vec<u8> {
-    cap(&[shb_idb(LE, snap, &[]), block])
+    concat(&[shb_idb(LE, snap, &[]), block])
 }
 
 #[test]
 fn preserves_empty_packet_evidence() -> TestResult {
-    let base = cap(&[
+    let base = concat(&[
         section_header_without_options(LE, -1),
         interface_without_options(LE, 64),
     ]);
-    let mut r = open(cap(&[
+    let mut r = open(concat(&[
         base.clone(),
         enhanced_packet_without_options(LE, 0, 0, &[], 0),
     ]))?;
@@ -35,7 +33,7 @@ fn preserves_empty_packet_evidence() -> TestResult {
     assert!(r.next_packet()?.is_none());
 
     let payload = [0x5a; 32];
-    let mut r = open(cap(&[
+    let mut r = open(concat(&[
         base.clone(),
         enhanced_packet_without_options(LE, 0, 0, &payload, 32),
     ]))?;
@@ -43,7 +41,7 @@ fn preserves_empty_packet_evidence() -> TestResult {
     assert!(r.next_packet()?.is_none());
 
     let sp = [0x6b; 16];
-    let mut r = open(cap(&[
+    let mut r = open(concat(&[
         base,
         simple_packet(LE, &[], 0),
         simple_packet(LE, &sp, 16),
@@ -127,7 +125,7 @@ fn reads_obsolete_packet_block_metadata_and_exact_lengths() -> TestResult {
 #[test]
 fn packet_block_uses_section_endianness_and_selected_interface() -> TestResult {
     let ts_off = 12_i64.to_be_bytes();
-    let buf = cap(&[
+    let buf = concat(&[
         section_header(BE, -1),
         interface(BE, 64, &[]),
         interface(BE, 64, &[(9, &[0x8a]), (14, &ts_off)]),
@@ -230,7 +228,7 @@ fn legacy_flags_hash_repeats() -> TestResult {
 
 #[test]
 fn packet_block_record_limit_and_drop_counters() -> TestResult {
-    let limited = cap(&[
+    let limited = concat(&[
         shb_idb(LE, 64, &[]),
         packet_block(LE, 0, 0, 1, &[0xaa], 1, &[]),
         enhanced_packet(LE, 0, 2, &[0xbb], 1, &[]),
@@ -243,7 +241,7 @@ fn packet_block_record_limit_and_drop_counters() -> TestResult {
         Err(Error::RecordLimitExceeded { limit: 1 })
     ));
 
-    let drops = cap(&[
+    let drops = concat(&[
         shb_idb(LE, 64, &[]),
         packet_block(LE, 0, 0, 0, &[0xaa], 1, &[]),
         packet_block(LE, 0, 7, 1, &[0xbb], 1, &[]),
@@ -288,12 +286,34 @@ fn reports_and_validates_packet_flags() -> TestResult {
         );
         assert_eq!(read_one(c)?.metadata().direction(), dir);
     }
-    for raw in [3_u32, 0x1000] {
+    // Valid reception types (0..=4) and link-layer error bits (16..=31) remain accepted
+    for raw in [1_u32 << 2, 2 << 2, 3 << 2, 4 << 2, 0x0001_0000, 0xffff_0001] {
         let c = le_one(
             64,
             enhanced_packet(LE, 0, 0, &[0xaa], 1, &[(2, &raw.to_le_bytes())]),
         );
-        assert!(matches!(next_res(c), Err(Error::InvalidPacketFlags { flags }) if flags == raw));
+        assert_eq!(read_one(c)?.bytes(), [0xaa], "flags 0x{raw:08x}");
+    }
+    // Reject direction=3, undefined reception types 5..=7, and reserved bits 9..=15
+    for raw in [
+        3_u32,
+        5 << 2,
+        6 << 2,
+        7 << 2,
+        0x0200,
+        0x0400,
+        0x0800,
+        0x1000,
+        0x8000,
+    ] {
+        let c = le_one(
+            64,
+            enhanced_packet(LE, 0, 0, &[0xaa], 1, &[(2, &raw.to_le_bytes())]),
+        );
+        assert!(
+            matches!(next_res(c), Err(Error::InvalidPacketFlags { flags }) if flags == raw),
+            "flags 0x{raw:08x}"
+        );
     }
     Ok(())
 }
@@ -309,7 +329,7 @@ fn checks_packet_interface_and_length_prerequisites() {
         })
     ));
 
-    let no_if = cap(&[section_header(LE, -1), simple_packet(LE, &[0xaa], 1)]);
+    let no_if = concat(&[section_header(LE, -1), simple_packet(LE, &[0xaa], 1)]);
     assert!(matches!(
         next_res(no_if),
         Err(Error::SimplePacketWithoutInterface)
@@ -349,7 +369,7 @@ fn honors_simple_packet_snaplen_and_first_interface() -> TestResult {
     );
 
     // SPB has no interface id and always belongs to the section's first IDB
-    let multi = cap(&[
+    let multi = concat(&[
         section_header(LE, -1),
         interface(LE, 1, &[]),
         interface(LE, 64, &[]),
@@ -422,7 +442,7 @@ fn packet_fcs_override_interface_state() -> TestResult {
             let if_opts: Vec<_> = fv.iter().map(|v| (13, v.as_slice())).collect();
             let fb = raw_flags.map(|f| o.u32(f));
             let pkt_opts: Vec<_> = fb.iter().map(|b| (2, b.as_slice())).collect();
-            let c = cap(&[
+            let c = concat(&[
                 shb_idb(o, 64, &if_opts),
                 enhanced_packet(o, 0, 0, &[0xaa], 1, &pkt_opts),
             ]);

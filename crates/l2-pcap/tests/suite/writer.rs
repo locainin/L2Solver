@@ -119,6 +119,25 @@ fn preflights_interface_and_rejects_invalid_packet() -> TestResult {
         (prospective, 1, 1)
     );
 
+    // Verify zero-alloc preflight sizing matches actual output with Linux identity and FCS options
+    let linux_id = LinuxInterfaceIdentity::new(10, 200_000, 30, 400_000, 7)?;
+    let linux_cfg = cfg(FcsStatus::present(4)?)?.with_linux_interface(linux_id);
+    let linux_pkt = CapturedFrame::new(
+        vec![0xaa, 0xbb, 0xcc],
+        pkt(
+            &[0xaa, 0xbb, 0xcc],
+            Direction::Outbound,
+            FcsStatus::present(4)?,
+        )?
+        .metadata()
+        .clone()
+        .with_linux_interface(linux_id),
+    )?;
+    let mut linux_w = vec_writer(MAX)?;
+    let expected_len = linux_w.preflight_interface_and_frame(SRC, linux_cfg, &linux_pkt)?;
+    linux_w.add_interface_and_write_frame(SRC, linux_cfg, &linux_pkt)?;
+    assert_eq!(linux_w.bytes_written(), expected_len);
+
     let bad = pkt(&[1], Direction::Outbound, FcsStatus::Absent)?;
     let w = vec_writer(MAX)?;
     let b = w.bytes_written();
@@ -249,13 +268,27 @@ fn rejects_mismatched_and_lossy_metadata() -> TestResult {
 
 #[test]
 fn config_snaplen_and_timestamps() -> TestResult {
-    assert!(matches!(
-        InterfaceConfig::new(65_536, US, 0, UNK_F),
-        Err(WriterError::InvalidSnaplen {
-            snaplen: 65_536,
-            maximum: 65_535
-        })
-    ));
+    // Standard snaplens above 65,535 (e.g. tcpdump's 262,144) round-trip matching PcapNgReader
+    for snaplen in [65_536_u32, 262_144, u32::MAX] {
+        let config = InterfaceConfig::new(snaplen, US, -2, UNK_F)?;
+        assert_eq!(config.snaplen(), snaplen);
+        let mut writer = vec_writer(MAX)?;
+        writer.add_interface_and_write_frame(SRC, config, &pkt(&[1, 2, 3], UNK_D, UNK_F)?)?;
+        writer.finish()?;
+        let mut reader = PcapNgReader::new(Cursor::new(writer.into_inner()))?;
+        assert_eq!(
+            reader.next_packet()?.ok_or("missing packet")?.bytes(),
+            [1, 2, 3]
+        );
+        assert_eq!(
+            reader
+                .interface_descriptions()
+                .first()
+                .ok_or("missing interface")?
+                .snaplen,
+            snaplen
+        );
+    }
     let (fcs, bin) = (FcsStatus::present(4)?, TimestampResolution::binary(10)?);
     let c = InterfaceConfig::new(64, bin, -7, fcs)?;
     assert_eq!(

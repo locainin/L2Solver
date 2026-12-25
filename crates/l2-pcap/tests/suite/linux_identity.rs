@@ -1,7 +1,5 @@
-pub mod common;
-
-use common::pcapng::{
-    BE, LE, TestResult, concat, enhanced_packet, read_one, shb_idb, simple_packet,
+use crate::common::pcapng::{
+    BE, LE, TestResult, concat, enhanced_packet, first_frame, read_one, shb_idb, simple_packet,
 };
 use l2_capture::LinuxInterfaceIdentity;
 use l2_pcap::{Error, PcapNgReader};
@@ -19,7 +17,7 @@ fn linux_identity_declared_byte() -> TestResult {
             enhanced_packet(order, 0, 12, &[1, 2], 2, &[]),
         ]);
         let mut reader = PcapNgReader::new(Cursor::new(capture))?;
-        let frame = common::pcapng::first_frame(&mut reader)?;
+        let frame = first_frame(&mut reader)?;
         assert_eq!(
             frame.metadata().linux_interface(),
             Some(LinuxInterfaceIdentity::new(1, 2, 3, 4, 5)?)

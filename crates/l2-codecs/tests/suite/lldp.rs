@@ -1,7 +1,5 @@
-mod lldp_fixture;
-
+use crate::lldp_fixture::{CHASSIS, PORT, TTL, lldp};
 use l2_codecs::{DecodeError, MAX_FRAME_LEN, MAX_TLVS, Tlv, Validity, decode_lldp};
-use lldp_fixture::{CHASSIS, PORT, TTL, lldp};
 
 #[test]
 fn decodes_golden_lldp_with_offsets() -> Result<(), Box<dyn std::error::Error>> {

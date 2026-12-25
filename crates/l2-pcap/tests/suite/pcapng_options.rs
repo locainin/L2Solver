@@ -1,8 +1,6 @@
-pub mod common;
-
-use common::pcapng::{
-    LE, TestResult, block, concat, enhanced_packet, section_header, section_header_with_options,
-    shb_idb,
+use crate::common::pcapng::{
+    LE, TestResult, block, concat, enhanced_packet, option, section_header,
+    section_header_with_options, shb_idb,
 };
 use l2_pcap::{Error, PcapNgReader};
 use std::io::Cursor;
@@ -145,5 +143,50 @@ fn comment_options_known_repeatable() -> TestResult {
             .unknown_options(),
         []
     );
+    Ok(())
+}
+
+#[test]
+fn rejects_non_empty_options_missing_terminator() -> TestResult {
+    // Non-empty SHB options without opt_endofopt
+    let mut shb_body = Vec::new();
+    shb_body.extend_from_slice(&0x1a2b_3c4d_u32.to_le_bytes());
+    shb_body.extend_from_slice(&1_u16.to_le_bytes());
+    shb_body.extend_from_slice(&0_u16.to_le_bytes());
+    shb_body.extend_from_slice(&(-1_i64).to_le_bytes());
+    shb_body.extend_from_slice(&option(LE, 1, b"note"));
+    assert!(matches!(
+        PcapNgReader::new(Cursor::new(block(LE, 0x0a0d_0d0a, &shb_body))),
+        Err(Error::MissingOptionTerminator {
+            block_type: 0x0a0d_0d0a
+        })
+    ));
+
+    // Non-empty IDB options without opt_endofopt
+    let mut idb_body = Vec::new();
+    idb_body.extend_from_slice(&1_u16.to_le_bytes());
+    idb_body.extend_from_slice(&0_u16.to_le_bytes());
+    idb_body.extend_from_slice(&64_u32.to_le_bytes());
+    idb_body.extend_from_slice(&option(LE, 9, &[6]));
+    let idb_capture = concat(&[section_header(LE, -1), block(LE, 1, &idb_body)]);
+    assert!(matches!(
+        PcapNgReader::new(Cursor::new(idb_capture))?.next_packet(),
+        Err(Error::MissingOptionTerminator { block_type: 1 })
+    ));
+
+    // Non-empty EPB options without opt_endofopt
+    let mut epb_body = Vec::new();
+    epb_body.extend_from_slice(&0_u32.to_le_bytes());
+    epb_body.extend_from_slice(&0_u32.to_le_bytes());
+    epb_body.extend_from_slice(&1_u32.to_le_bytes());
+    epb_body.extend_from_slice(&1_u32.to_le_bytes());
+    epb_body.extend_from_slice(&1_u32.to_le_bytes());
+    epb_body.extend_from_slice(&[0xaa, 0, 0, 0]);
+    epb_body.extend_from_slice(&option(LE, 2, &1_u32.to_le_bytes()));
+    let epb_capture = concat(&[shb_idb(LE, 64, &[]), block(LE, 6, &epb_body)]);
+    assert!(matches!(
+        PcapNgReader::new(Cursor::new(epb_capture))?.next_packet(),
+        Err(Error::MissingOptionTerminator { block_type: 6 })
+    ));
     Ok(())
 }

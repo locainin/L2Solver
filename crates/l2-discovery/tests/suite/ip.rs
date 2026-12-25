@@ -1,19 +1,8 @@
-use l2_core::{EthernetFrame, FrameField};
+use crate::eth as ethernet;
 use l2_discovery::{
     NetworkAddress, TransportHeader, ip_header, ip_packet, tcp_prefix_from_payload,
     truncated_tcp_tuple_from_payload,
 };
-
-const fn ethernet(field: u16, payload: &[u8]) -> EthernetFrame<'_> {
-    EthernetFrame {
-        destination: [2, 0, 0, 0, 0, 2],
-        source: [2, 0, 0, 0, 0, 1],
-        vlan_tags: Vec::new(),
-        payload,
-        padding: &[],
-        field: FrameField::EtherType(field),
-    }
-}
 
 fn ipv4(protocol: u8, body: &[u8]) -> Vec<u8> {
     let mut packet = vec![0x45, 0];
@@ -63,8 +52,8 @@ fn ordinary_udp_addresses_ports_trailer() -> Result<(), &'static str> {
     assert_eq!(transport.ports, (12345, 443));
     assert_eq!(transport.header, TransportHeader::Udp);
     assert_eq!(transport.payload_offset, packet.declared_len);
-    assert_eq!(transport.payload, []);
-    assert_eq!(transport.trailing_bytes, []);
+    assert_eq!(transport.payload, [0_u8; 0]);
+    assert_eq!(transport.trailing_bytes, [0_u8; 0]);
     Ok(())
 }
 
@@ -94,7 +83,7 @@ fn empty_ipv4_within_declared_envelope() -> Result<(), &'static str> {
     let frame = ethernet(0x0800, &bytes);
     let packet = ip_packet(&frame).ok_or("missing header-only IPv4 packet")?;
     assert_eq!(packet.declared_len, 20);
-    assert_eq!(packet.trailing_bytes, []);
+    assert_eq!(packet.trailing_bytes, [0_u8; 0]);
     assert_eq!(packet.ports(), None);
     assert!(packet.transport.is_none());
     Ok(())
@@ -148,7 +137,7 @@ fn tcp_fields_ip_options() -> Result<(), &'static str> {
     );
     assert_eq!(transport.payload_offset, 48);
     assert_eq!(transport.payload, [0xde, 0xad]);
-    assert_eq!(transport.trailing_bytes, []);
+    assert_eq!(transport.trailing_bytes, [0_u8; 0]);
     assert_eq!(
         transport.payload_offset + transport.payload.len(),
         packet.declared_len
@@ -328,7 +317,7 @@ fn atomic_ipv6_fragment_excludes_padding() -> Result<(), &'static str> {
     assert_eq!(transport.ports, (12345, 53));
     assert_eq!(transport.payload_offset, 56);
     assert_eq!(transport.payload, [0xde, 0xad]);
-    assert_eq!(transport.trailing_bytes, []);
+    assert_eq!(transport.trailing_bytes, [0_u8; 0]);
     assert_eq!(
         transport.payload_offset + transport.payload.len() + transport.trailing_bytes.len(),
         packet.declared_len

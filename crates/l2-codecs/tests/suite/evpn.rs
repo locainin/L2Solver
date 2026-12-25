@@ -381,3 +381,64 @@ fn absent_mobility_community_normalizes_to_sequence_zero() -> Result<(), Box<dyn
     );
     Ok(())
 }
+
+#[test]
+fn sticky_mac_violation_is_emitted_once_per_conflicting_sticky_observation()
+-> Result<(), Box<dyn std::error::Error>> {
+    let mac = [0x02, 0, 0, 0, 0, 0x17];
+    let ip = [192, 0, 2, 17];
+    let vtep_a = IpAddr::V4(Ipv4Addr::new(10, 0, 0, 1));
+    let vtep_b = IpAddr::V4(Ipv4Addr::new(10, 0, 0, 2));
+    let vtep_c = IpAddr::V4(Ipv4Addr::new(10, 0, 0, 3));
+
+    // Pinned on VTEP A, then a sticky advertisement arrives from VTEP B: must emit exactly once
+    let routes = vec![
+        observation(mac, ip, 17, 1700, [10, 0, 0, 1], 1, true)?,
+        observation(mac, ip, 17, 1700, [10, 0, 0, 2], 2, true)?,
+    ];
+    let report = analyze_route_observations(&routes, &[])?;
+    let violations: Vec<_> = report
+        .findings()
+        .iter()
+        .filter(|item| matches!(item, EvpnFinding::StickyMacViolation { .. }))
+        .copied()
+        .collect();
+    assert_eq!(
+        violations,
+        vec![EvpnFinding::StickyMacViolation {
+            mac,
+            pinned: vtep_a,
+            observed: vtep_b,
+        }]
+    );
+
+    // A third sticky advertisement from VTEP C still reports one violation against pinned VTEP A
+    let three = vec![
+        observation(mac, ip, 17, 1700, [10, 0, 0, 1], 1, true)?,
+        observation(mac, ip, 17, 1700, [10, 0, 0, 2], 2, true)?,
+        observation(mac, ip, 17, 1700, [10, 0, 0, 3], 3, true)?,
+    ];
+    let report = analyze_route_observations(&three, &[])?;
+    let violations: Vec<_> = report
+        .findings()
+        .iter()
+        .filter(|item| matches!(item, EvpnFinding::StickyMacViolation { .. }))
+        .copied()
+        .collect();
+    assert_eq!(
+        violations,
+        vec![
+            EvpnFinding::StickyMacViolation {
+                mac,
+                pinned: vtep_a,
+                observed: vtep_b,
+            },
+            EvpnFinding::StickyMacViolation {
+                mac,
+                pinned: vtep_a,
+                observed: vtep_c,
+            },
+        ]
+    );
+    Ok(())
+}

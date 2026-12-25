@@ -1,16 +1,5 @@
-use l2_core::{EthernetFrame, FrameField};
+use crate::eth as ethernet;
 use l2_discovery::{IpFamily, fragment_packet, fragment_transport};
-
-const fn ethernet(field: u16, payload: &[u8]) -> EthernetFrame<'_> {
-    EthernetFrame {
-        destination: [2, 0, 0, 0, 0, 2],
-        source: [2, 0, 0, 0, 0, 1],
-        vlan_tags: Vec::new(),
-        payload,
-        padding: &[],
-        field: FrameField::EtherType(field),
-    }
-}
 
 fn ipv4(flags: u16, payload: &[u8]) -> Result<Vec<u8>, &'static str> {
     let mut bytes = vec![0x45, 0];

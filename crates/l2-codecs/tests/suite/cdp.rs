@@ -2,10 +2,7 @@ use std::error::Error;
 
 use l2_codecs::{CdpError, CdpLimits, decode_cdp};
 
-#[path = "../../../tests/fixtures/cdp.rs"]
-mod cdp_fixture;
-
-use cdp_fixture::GOLDEN;
+use crate::cdp_fixture::GOLDEN;
 
 const LIMITS: CdpLimits = CdpLimits::new(128, 255);
 

@@ -1,7 +1,8 @@
 use l2_codecs::{
     FirstHopError::{Malformed, Truncated, Unsupported},
-    GlbpAuthPosture, GlbpGatewayState, HsrpHeader, IpFamily, VrrpHeader, decode_glbp_hello,
-    decode_hsrp_v1, decode_hsrp_v2, decode_vrrp,
+    GlbpAuthPosture, GlbpGatewayState, HsrpAuthPosture, HsrpHeader, IpFamily, VrrpHeader,
+    classify_hsrp_v1_auth, classify_hsrp_v2_auth, decode_glbp_hello, decode_hsrp_v1,
+    decode_hsrp_v2, decode_vrrp,
 };
 
 fn glbp_hello() -> Vec<u8> {
@@ -213,5 +214,66 @@ fn hsrp_v2_bounds_opaque_extension() {
             group: 256,
             family: l2_codecs::passive::IpFamily::V4,
         })
+    );
+}
+
+#[test]
+fn hsrp_v2_rejects_duplicate_or_mixed_auth_tlvs_and_bounds_tlv_count() {
+    let mut base = [0_u8; 42];
+    base[..8].copy_from_slice(&[1, 40, 2, 0, 6, 4, 0, 1]);
+    let text_zero = [3, 8, 0, 0, 0, 0, 0, 0, 0, 0];
+    let md5 = [
+        4, 28, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+    ];
+
+    // Single MD5 TLV classifies as Md5; adding a trailing text TLV must not downgrade it
+    let single_md5 = [base.as_slice(), &md5].concat();
+    assert_eq!(
+        classify_hsrp_v2_auth(&single_md5),
+        Some(HsrpAuthPosture::Md5)
+    );
+
+    for combined in [
+        [base.as_slice(), &md5, &text_zero].concat(),
+        [base.as_slice(), &text_zero, &md5].concat(),
+        [base.as_slice(), &text_zero, &text_zero].concat(),
+        [base.as_slice(), &md5, &md5].concat(),
+    ] {
+        assert_eq!(decode_hsrp_v2(&combined), Err(Malformed));
+        assert_eq!(classify_hsrp_v2_auth(&combined), None);
+    }
+
+    // HSRP v2 TLV budget accepts 64 extensions and rejects 65
+    let iface_tlv = [2_u8, 4, 0, 1, 0, 0];
+    let at_limit = [base.as_slice(), &iface_tlv.repeat(64)].concat();
+    assert!(decode_hsrp_v2(&at_limit).is_ok());
+    let over_limit = [base.as_slice(), &iface_tlv.repeat(65)].concat();
+    assert_eq!(decode_hsrp_v2(&over_limit), Err(Malformed));
+}
+
+#[test]
+fn hsrp_v1_auth_bounds_tlv_count_and_rejects_duplicate_md5() {
+    let header = [
+        0_u8, 0, 16, 3, 10, 100, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 192, 0, 2, 1,
+    ];
+    let mut md5 = vec![4_u8, 28, 1];
+    md5.resize(30, 0);
+    assert_eq!(
+        classify_hsrp_v1_auth(&[header.as_slice(), &md5].concat()),
+        Some(HsrpAuthPosture::Md5)
+    );
+    assert_eq!(
+        classify_hsrp_v1_auth(&[header.as_slice(), &md5, &md5].concat()),
+        None
+    );
+
+    let unknown_tlv = [9_u8, 0];
+    assert_eq!(
+        classify_hsrp_v1_auth(&[header.as_slice(), &unknown_tlv.repeat(64)].concat()),
+        Some(HsrpAuthPosture::NoneOrEmpty)
+    );
+    assert_eq!(
+        classify_hsrp_v1_auth(&[header.as_slice(), &unknown_tlv.repeat(65)].concat()),
+        None
     );
 }

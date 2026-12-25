@@ -1,6 +1,4 @@
-pub mod common;
-
-use common::pcapng::{
+use crate::common::pcapng::{
     BE, LE, TestResult, block, concat, drain_summary, enhanced_packet, interface, shb_idb,
     statistics,
 };

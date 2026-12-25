@@ -2,10 +2,7 @@ use l2_core::{EthernetFrame, FrameField, decode};
 use l2_discovery::{FingerprintStatus, IdentityRole, Protocol, discover};
 use std::error::Error;
 
-#[path = "../../../tests/fixtures/cdp.rs"]
-mod cdp_fixture;
-
-use cdp_fixture::GOLDEN as CDP;
+use crate::cdp_fixture::GOLDEN as CDP;
 
 const SNAP: &[u8] = &[0xaa, 0xaa, 3, 0, 0, 0x0c, 0x20, 0];
 

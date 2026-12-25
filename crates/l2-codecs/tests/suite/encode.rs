@@ -1,11 +1,8 @@
-mod lldp_fixture;
-
+use crate::lldp_fixture::{CHASSIS, PORT, TTL, lldp};
 use l2_codecs::{
     EncodeError, LldpFrame, MAX_FRAME_LEN, MAX_TLVS, Tlv, Validity, decode_lldp, encode_lldp,
     lldp_encoded_len,
 };
-
-use lldp_fixture::{CHASSIS, PORT, TTL, lldp};
 
 fn valid_lldp() -> Vec<u8> {
     let mut bytes = lldp(&[CHASSIS, PORT, TTL, (127, &[0xde, 0xad])]);

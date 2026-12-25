@@ -2,20 +2,19 @@ use l2_capture::{CaptureLocator, Direction, InterfaceId, TimestampResolution};
 use l2_pcap::{CaptureSource, Error, MAX_BLOCK_LENGTH, MAX_FRAME_LENGTH, PcapNgReader};
 use std::io::{self, Cursor, Read};
 
-pub mod common;
+pub use crate::common;
+pub use crate::support;
 use common::pcapng::{
-    BE, LE, TestResult, block, cap, enhanced_packet, first_frame, interface,
+    BE, LE, TestResult, block, concat, enhanced_packet, first_frame, interface,
     interface_without_options, next_res, open, section_header, section_header_without_options,
     shb_idb, simple_packet,
 };
 
-mod support;
-
-#[path = "pcapng/perf.rs"]
+#[path = "../pcapng/perf.rs"]
 mod perf;
-#[path = "pcapng/sections.rs"]
+#[path = "../pcapng/sections.rs"]
 mod sections;
-#[path = "pcapng/stream.rs"]
+#[path = "../pcapng/stream.rs"]
 mod stream;
 
 #[test]
@@ -88,7 +87,7 @@ fn reads_enhanced_packet_metadata() -> TestResult {
 
 #[test]
 fn preserves_timestamp_and_interface_identity() -> TestResult {
-    let buf = cap(&[
+    let buf = concat(&[
         shb_idb(BE, 64, &[(9, &[0x8a])]),
         enhanced_packet(BE, 0, u64::MAX - 1, &[1, 2, 3, 4], 4, &[]),
         shb_idb(LE, 64, &[]),
@@ -128,7 +127,7 @@ fn malformed_options_trailers_and_padding() -> TestResult {
 
     let mut pkt = enhanced_packet(LE, 0, 0, &[0xaa, 0xbb], 2, &[]);
     *pkt.last_mut().ok_or("empty packet block")? = 1;
-    assert!(next_res(cap(&[shb_idb(LE, 64, &[]), pkt])).is_err());
+    assert!(next_res(concat(&[shb_idb(LE, 64, &[]), pkt])).is_err());
 
     // Nonzero option and frame alignment padding must be accepted
     let mut idb = interface(LE, 64, &[(99, &[0xaa])]);
@@ -137,7 +136,7 @@ fn malformed_options_trailers_and_padding() -> TestResult {
     let mut epb = enhanced_packet(LE, 0, 0, &[0xaa], 1, &[]);
     let frame_pad = epb.len() - 9;
     *epb.get_mut(frame_pad).ok_or("frame pad")? = 0x55;
-    let mut r = open(cap(&[section_header(LE, -1), idb, epb]))?;
+    let mut r = open(concat(&[section_header(LE, -1), idb, epb]))?;
     assert_eq!(first_frame(&mut r)?.bytes(), &[0xaa]);
     let opt = r
         .interface_descriptions()
@@ -197,7 +196,7 @@ fn block_limits_interrupts_and_section_headers() -> TestResult {
     ));
 
     // Minimum legal block has an eight-byte header and four-byte trailer
-    let min = cap(&[
+    let min = concat(&[
         section_header_without_options(LE, -1),
         block(LE, 0x8000_0001, &[]),
     ]);
@@ -208,7 +207,7 @@ fn block_limits_interrupts_and_section_headers() -> TestResult {
 #[test]
 fn preserves_snaplen_and_unknown_options() -> TestResult {
     for snap in [MAX_FRAME_LENGTH, 0, MAX_FRAME_LENGTH + 1, u32::MAX] {
-        let mut r = open(cap(&[
+        let mut r = open(concat(&[
             section_header(LE, -1),
             interface_without_options(LE, snap),
         ]))?;
@@ -233,7 +232,7 @@ fn preserves_snaplen_and_unknown_options() -> TestResult {
 fn short_fixed_fields_rejected() -> TestResult {
     // Each block has a matching trailer but lacks the final word of its fixed body
     for (ty, body_len) in [(1, 4), (2, 16), (3, 0), (6, 16)] {
-        let mut reader = open(cap(&[
+        let mut reader = open(concat(&[
             shb_idb(BE, 64, &[]),
             block(BE, ty, &vec![0; body_len]),
             simple_packet(BE, &[42], 1),
@@ -251,7 +250,7 @@ fn short_fixed_fields_rejected() -> TestResult {
 #[test]
 fn simple_packet_padding() {
     for bytes in [&[][..], &[1, 2, 3, 4, 5, 6, 7, 8]] {
-        let capture = cap(&[shb_idb(LE, 3, &[]), simple_packet(LE, bytes, 9)]);
+        let capture = concat(&[shb_idb(LE, 3, &[]), simple_packet(LE, bytes, 9)]);
         assert!(matches!(
             next_res(capture),
             Err(Error::InvalidBlockLength { block_type: 3, .. })
@@ -375,4 +374,30 @@ fn missing_section_vs_truncated() {
             received: 4
         })
     ));
+}
+
+#[test]
+fn short_section_header_reports_invalid_block_length() {
+    for order in [LE, BE] {
+        for length in [12_u32, 16, 20, 24] {
+            let mut shb = Vec::new();
+            shb.extend_from_slice(&0x0a0d_0d0a_u32.to_be_bytes());
+            shb.extend_from_slice(&order.u32(length));
+            shb.extend_from_slice(&order.u32(0x1a2b_3c4d));
+            if length > 12 {
+                shb.resize(usize::try_from(length).unwrap_or(0).saturating_sub(4), 0);
+                shb.extend_from_slice(&order.u32(length));
+            }
+            assert!(
+                matches!(
+                    open(shb),
+                    Err(Error::InvalidBlockLength {
+                        block_type: 0x0a0d_0d0a,
+                        length: actual
+                    }) if actual == length
+                ),
+                "shb length {length}"
+            );
+        }
+    }
 }

@@ -1,6 +1,6 @@
 use l2_discovery::dns::{DnsErrorKind, DnsValue, decode};
 
-use crate::support::{append_question, append_record, header, labels, pointer, range_bytes};
+use super::support::{append_question, append_record, header, labels, pointer, range_bytes};
 
 #[test]
 fn empty_message_preserves_header_fields() -> Result<(), &'static str> {

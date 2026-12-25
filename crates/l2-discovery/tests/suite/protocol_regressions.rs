@@ -1,20 +1,8 @@
-use l2_core::{EthernetFrame, FrameField, VlanTag};
+use crate::eth_field as ethernet;
+use l2_core::FrameField;
 use l2_discovery::{
     Discovery, FingerprintStatus, IdentityRole, NetworkAddress, Protocol, discover,
 };
-
-const SOURCE_MAC: [u8; 6] = [0x02, 0x11, 0x22, 0x33, 0x44, 0x55];
-
-const fn ethernet(field: FrameField, payload: &[u8]) -> EthernetFrame<'_> {
-    EthernetFrame {
-        destination: [0xff; 6],
-        source: SOURCE_MAC,
-        vlan_tags: Vec::<VlanTag>::new(),
-        payload,
-        padding: &[],
-        field,
-    }
-}
 
 fn ipv4(protocol: u8, body: &[u8]) -> Vec<u8> {
     let total_length = u16::try_from(20 + body.len()).unwrap_or(u16::MAX);

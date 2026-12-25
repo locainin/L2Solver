@@ -1,13 +1,11 @@
 use super::common::{LE, TestResult, global_header, le_packet, record_header};
-#[path = "../common/pcapng_records.rs"]
-mod pcapng;
+use crate::common::pcapng::{
+    ByteOrder as NgOrder, block, enhanced_packet_without_options, interface_without_options,
+    section_header_without_options,
+};
 use l2_pcap::{
     ABSOLUTE_MAX_INPUT_BYTES, ABSOLUTE_MAX_RECORD_COUNT, CaptureLimits, CaptureReader,
     CaptureSource, Error, MAX_FRAME_LENGTH, MAX_INPUT_BYTES, MAX_RECORD_COUNT, PcapNgReader,
-};
-use pcapng::{
-    ByteOrder as NgOrder, block, enhanced_packet_without_options, interface_without_options,
-    section_header_without_options,
 };
 use std::io::Cursor;
 
