@@ -1,7 +1,5 @@
-use super::{
-    IoDirection, SocketTuple, TraceCorrelation, TraceIoEvent, TraceTransport,
-    index::MIN_INDEXED_LOOKUPS,
-};
+use super::{TraceCorrelation, index::MIN_INDEXED_LOOKUPS};
+use crate::endpoint::strace::{IoDirection, SocketTuple, TraceIoEvent, TraceTransport};
 
 // Four slots cover alternating syscall patterns without heap allocation or byte hashing
 const CACHE_ENTRIES: usize = 4;
